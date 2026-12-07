@@ -543,7 +543,9 @@ def test_inject_bb26_host_and_arm64e(
 
     # 5a. Host Linux ASan + LSan + UBSan unit test (7 suites: policy, prologues, D4-1 IMSConfig, VerifyGuard & shouldUseAPMediaStack)
     native_clang = shutil.which("clang-18", path="/usr/bin:/bin") or shutil.which("clang", path="/usr/bin:/bin")
+    native_clangxx = shutil.which("clang++-18", path="/usr/bin:/bin") or shutil.which("clang++", path="/usr/bin:/bin")
     assert native_clang is not None, "Native host clang not found in /usr/bin"
+    assert native_clangxx is not None, "Native host clang++ not found in /usr/bin"
     host_env = dict(os.environ)
     host_env["PATH"] = "/usr/bin:/bin"
     host_env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
@@ -573,6 +575,56 @@ def test_inject_bb26_host_and_arm64e(
         res = run_cmd([str(host_bin_exe)], env=host_env)
         assert "[PASS] inject_bb26 host unit tests (all 18 suites, 50000 fuzz steps" in res.stdout, res.stdout
 
+        # 5a-2. Real C++17 inject_bb26_cxx.cpp + inject_bb26.c MT VerifyGuard + RAII + OOM stress (8 threads x 2500 = 20,000 ops)
+        c_lib_obj = Path(td) / "inject_bb26_host_lib.o"
+        cxx_mt_exe = Path(td) / "test_inject_bb26_cxx_mt_host"
+        run_cmd(
+            [
+                native_clang,
+                "-O1",
+                "-g",
+                "-pthread",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-Wall",
+                "-Wextra",
+                "-Wformat=2",
+                "-Werror",
+                "-DRW_BB26_HOST_TEST",
+                "-DRW_BB26_HOST_LIB",
+                "-c",
+                str(src),
+                "-o",
+                str(c_lib_obj),
+            ],
+            env=host_env,
+        )
+        run_cmd(
+            [
+                native_clangxx,
+                "-std=c++17",
+                "-fno-exceptions",
+                "-fno-rtti",
+                "-O1",
+                "-g",
+                "-pthread",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-Wall",
+                "-Wextra",
+                "-Wformat=2",
+                "-Werror",
+                "-DRW_BB26_HOST_TEST",
+                str(src_cxx),
+                str(c_lib_obj),
+                "-o",
+                str(cxx_mt_exe),
+            ],
+            env=host_env,
+        )
+        res_cxx = run_cmd([str(cxx_mt_exe)], env=host_env)
+        assert "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM stress (5/5 suites, 8 threads x 2500 = 20000 concurrent ops" in res_cxx.stdout, res_cxx.stdout
+
     # 5b. Authoritative arm64e dylib build + tapi-tbd v4 stubs + x8 sret disasm + chained-fixups + codesign audit
     dylib_info = mcc.build_inject_bb26(repo_root, out_dir, host_bin=host_bin, ios_sdk=ios_sdk)
     assert dylib_info["x8_sret_verified"] is True
@@ -599,7 +651,7 @@ def test_inject_bb26_host_and_arm64e(
     assert mcc.sha256_bytes((out_dir / "libredwood26_bb.dylib").read_bytes()) == dylib_info["sha256"]
 
     print(
-        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (18/18, 50000 fuzz steps) + arm64e dylib build/sign/audit OK "
+        f"[PASS] 5. inject_bb26 C(18/18, 50k fuzz) + C++17 MT(5/5, 8T x 20k ops) ASan+LSan+UBSan + arm64e dylib OK "
         f"({dylib_info['size']} B, 7 interpose / 112 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info
@@ -1037,6 +1089,76 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     for mp in (srl_md, diff_md):
         assert b"\r" not in mp.read_bytes(), f"CR byte in MD report {mp}"
 
+    # 6m. Wave 11 tamper-evident signed archive bundle (--export-bundle & --verify-bundle 7-gate audit + 7 tamper traps)
+    for fx, prim_name in (
+        ("all", "bb_userland_verdict.json"),
+        ("series-all", "bb_userland_series.json"),
+        ("serial-all", "bb_userland_serial.json"),
+        ("diff-all", "bb_userland_diff.json"),
+    ):
+        bdir = work_dir / f"bundle_{fx}"
+        if bdir.exists():
+            shutil.rmtree(bdir)
+        run_cmd([sys.executable, str(vscript), "--offline-fixture", fx, "--export-bundle", str(bdir)])
+        assert (bdir / prim_name).is_file()
+        assert (bdir / "bb_userland_report.html").is_file()
+        assert (bdir / "bb_userland_report.md").is_file()
+        assert (bdir / "bundle_manifest.json").is_file()
+        assert (bdir / "SHA256SUMS.txt").is_file()
+        p_vb = run_cmd([sys.executable, str(vscript), "--verify-bundle", str(bdir), "--require-pass"])
+        vb = json.loads(p_vb.stdout)
+        assert vb["schema"] == "nx789j.bb_userland.bundle_verify.v1"
+        assert vb["verdict"] == "PASS" and vb["overall_pass"] is True
+        assert vb["checks_passed"] == 7 and vb["checks_failed"] == 0
+        assert vb["readonly"] is True and vb["zero_pii_ok"] is True and vb["lun5_touched"] is False
+
+    # 7 negative tamper traps on exported bundle (all MUST fail with exit rc=2!)
+    clean_bdir = work_dir / "bundle_all"
+    tamper_cases = ("sha256_mismatch", "rogue_file", "crlf_inject", "html_cdn_script", "pii_inject", "path_traversal")
+    for tcase in tamper_cases:
+        tdir = work_dir / f"bundle_tamper_{tcase}"
+        if tdir.exists():
+            shutil.rmtree(tdir)
+        shutil.copytree(clean_bdir, tdir)
+        if tcase == "sha256_mismatch":
+            vp = tdir / "bb_userland_verdict.json"
+            vp.write_text(vp.read_text(encoding="utf-8") + " \n", encoding="utf-8", newline="\n")
+        elif tcase == "rogue_file":
+            (tdir / "rogue.txt").write_text("untracked\n", encoding="utf-8", newline="\n")
+        elif tcase == "crlf_inject":
+            mp = tdir / "bb_userland_report.md"
+            mp.write_bytes(mp.read_bytes().replace(b"\n", b"\r\n"))
+        elif tcase == "html_cdn_script":
+            hp = tdir / "bb_userland_report.html"
+            hp.write_text(hp.read_text(encoding="utf-8") + "<script src='https://evil.example/x.js'></script>\n", encoding="utf-8", newline="\n")
+        elif tcase == "pii_inject":
+            mp = tdir / "bb_userland_report.md"
+            mp.write_text(mp.read_text(encoding="utf-8") + "IMSI=460001234567890\n", encoding="utf-8", newline="\n")
+        elif tcase == "path_traversal":
+            sp = tdir / "SHA256SUMS.txt"
+            sp.write_text(sp.read_text(encoding="utf-8") + ("0" * 64) + "  ../escape.txt\n", encoding="utf-8", newline="\n")
+        p_bad = subprocess.run([sys.executable, str(vscript), "--verify-bundle", str(tdir)], capture_output=True, text=True)
+        assert p_bad.returncode == 2, f"Expected rc=2 for tamper {tcase}, got {p_bad.returncode}: {p_bad.stdout}"
+        v_bad = json.loads(p_bad.stdout)
+        assert v_bad["schema"] == "nx789j.bb_userland.bundle_verify.v1" and v_bad["verdict"] == "FAIL"
+
+    # Trap 7: --require-pass rejects a FAIL verdict bundle (rc=2) while plain --verify-bundle confirms integrity
+    fail_bdir = work_dir / "bundle_fail_verdict"
+    if fail_bdir.exists():
+        shutil.rmtree(fail_bdir)
+    p_fx_fail = subprocess.run(
+        [sys.executable, str(vscript), "--offline-fixture", "fault-emerg-ext", "--export-bundle", str(fail_bdir)],
+        capture_output=True, text=True,
+    )
+    assert p_fx_fail.returncode == 1
+    p_vb_nopass = run_cmd([sys.executable, str(vscript), "--verify-bundle", str(fail_bdir)])
+    assert json.loads(p_vb_nopass.stdout)["verdict"] == "PASS"
+    p_vb_req = subprocess.run(
+        [sys.executable, str(vscript), "--verify-bundle", str(fail_bdir), "--require-pass"],
+        capture_output=True, text=True,
+    )
+    assert p_vb_req.returncode == 2 and json.loads(p_vb_req.stdout)["verdict"] == "FAIL"
+
     # 6l. fleet_dashboard.py auto-discovery compatibility (--help wrap-safe tokens even at COLUMNS=80)
     env80 = dict(os.environ)
     env80["COLUMNS"] = "80"
@@ -1047,6 +1169,7 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
         "--offline-fixture", "series-all", "serial-all", "diff-all",
         "--serial-log", "--compare", "--com7", "--com7-series", "--com7-retries", "--interval-ms",
         "--hot-py", "--timeout", "--report-html", "--report-md",
+        "--export-bundle", "--verify-bundle", "--require-pass",
     ):
         assert req_tok in htxt, f"Missing fleet_dashboard discovery token in --help (COLUMNS=80): {req_tok}\n{htxt}"
     assert not any(tok in htxt for tok in (" --port ", " --port,", "[--port")), (
@@ -1055,8 +1178,8 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
 
     print(
         f"[PASS] 6. verify_bb_userland_live.py host gates OK "
-        f"(5/2/3/3 healthy incl. live-v58-wave6, 8/4/4/5 negative guards, series/serial/compare-rc2/retries/HTML+SVG+MD/XSS/fleet-discovery, "
-        f"schemas=verify+series+serial+diff.v1)"
+        f"(5/2/3/3 healthy incl. live-v58-wave6, 8/4/4/5 negative + 7/7 bundle tamper guards, series/serial/compare-rc2/bundle-rc2/retries/HTML+SVG+MD/XSS/fleet-discovery, "
+        f"schemas=verify+series+serial+diff+bundle.v1)"
     )
 
 

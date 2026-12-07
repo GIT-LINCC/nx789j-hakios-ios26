@@ -9,8 +9,39 @@
  * Compiled with -fno-exceptions -fno-rtti so zero C++ runtime dylibs are pulled in.
  */
 
+#ifndef RW_BB26_HOST_TEST
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdint.h>
+#else
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <pthread.h>
+#include <type_traits>
+
+typedef const void *CFTypeRef;
+typedef const void *CFDictionaryRef;
+
+extern "C" {
+void rw_bb26_host_cf_release(CFTypeRef cf);
+bool rw_bb26_in_cb_verify(void);
+void rw_bb26_host_set_gates(int ap_active, int sms_active);
+void rw_bb26_host_set_oom_after(int fail_after);
+int rw_bb26_host_live_cf_objs(void);
+void rw_bb26_host_reset_counters(void);
+void rw_bb26_host_get_counters(uint32_t *ims_cnt, uint32_t *sms_cnt, uint32_t *bypass_cnt);
+CFDictionaryRef rw_bb26_host_make_ims_plist(int with_sms, int enable_ap_false);
+CFDictionaryRef rw_bb26_host_make_non_ims_plist(void);
+bool rw_bb26_host_verify_patched(CFTypeRef plist, int expect_ap, int expect_sms);
+bool rw_bb26_host_verify_unmodified(CFTypeRef plist);
+}
+
+static inline void
+CFRelease(CFTypeRef cf) noexcept
+{
+	rw_bb26_host_cf_release(cf);
+}
+#endif
 
 extern "C" {
 CFTypeRef rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src);
@@ -45,6 +76,7 @@ struct rw_cf_shared_dict {
 	rw_cf_shared_dict &operator=(const rw_cf_shared_dict &) = delete;
 };
 
+#ifndef RW_BB26_HOST_TEST
 extern rw_cf_shared_dict orig_dictAfterMergingPlistsAtPath(const void *path, const void *files)
     __asm__("__Z28dictAfterMergingPlistsAtPathRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEERKNS_6vectorIS5_NS3_IS5_EEEE");
 
@@ -53,6 +85,11 @@ extern bool orig_VerifyCarrierBundleSignature(const void *path, uint64_t sig_typ
 
 extern bool orig_VerifyCarrierBundleSignatureForType(const void *path, uint64_t sig_type)
     __asm__("__Z35VerifyCarrierBundleSignatureForTypeRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE15CBSignatureType");
+#else
+static rw_cf_shared_dict orig_dictAfterMergingPlistsAtPath(const void *path, const void *files);
+static bool orig_VerifyCarrierBundleSignature(const void *path, uint64_t sig_type, uint64_t key_type);
+static bool orig_VerifyCarrierBundleSignatureForType(const void *path, uint64_t sig_type);
+#endif
 
 static rw_cf_shared_dict
 rw_dictAfterMergingPlistsAtPath(const void *path, const void *files)
@@ -79,6 +116,7 @@ rw_VerifyCarrierBundleSignatureForType(const void *path, uint64_t sig_type)
 	return orig_VerifyCarrierBundleSignatureForType(path, sig_type);
 }
 
+#ifndef RW_BB26_HOST_TEST
 __attribute__((used))
 static const struct {
 	const void *replacement;
@@ -105,3 +143,251 @@ static const struct {
 	(const void *)(uintptr_t)&rw_VerifyCarrierBundleSignatureForType,
 	(const void *)(uintptr_t)&orig_VerifyCarrierBundleSignatureForType,
 };
+#else /* RW_BB26_HOST_TEST: C++17 RAII + OOM + 8-Thread Concurrent VerifyGuard Stress */
+
+/* CXX-5: Compile-time ARM64e x8 indirect sret & move-only RAII ABI locks */
+static_assert(!std::is_trivially_destructible<rw_cf_shared_dict>::value,
+    "rw_cf_shared_dict must be non-trivially destructible for ARM64e x8 indirect sret ABI");
+static_assert(!std::is_copy_constructible<rw_cf_shared_dict>::value,
+    "rw_cf_shared_dict must be move-only");
+static_assert(!std::is_copy_assignable<rw_cf_shared_dict>::value,
+    "rw_cf_shared_dict must not be copy-assignable");
+static_assert(std::is_nothrow_move_constructible<rw_cf_shared_dict>::value,
+    "rw_cf_shared_dict move constructor must be noexcept");
+static_assert(sizeof(rw_cf_shared_dict) == sizeof(void *),
+    "rw_cf_shared_dict layout must match single CFDictionaryRef slot");
+static_assert(!std::is_copy_constructible<rw_cb_verify_scope>::value,
+    "rw_cb_verify_scope must be non-copyable");
+
+#define CXX_ASSERT(cond) \
+	do { \
+		if (!(cond)) { \
+			std::fprintf(stderr, "CXX_FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+			return 1; \
+		} \
+	} while (0)
+
+static thread_local int g_tls_merge_mode = 0; /* 0=IMS+SMS, 1=IMS-only, 2=non-IMS, 3=nullptr */
+static thread_local int g_tls_verify_fail = 0;
+static std::atomic<uint32_t> g_mt_failures{0u};
+
+static rw_cf_shared_dict
+orig_dictAfterMergingPlistsAtPath(const void *path, const void *files)
+{
+	(void)path;
+	(void)files;
+	int mode = g_tls_merge_mode;
+	if (mode == 3) {
+		return rw_cf_shared_dict(nullptr);
+	}
+	if (mode == 2) {
+		return rw_cf_shared_dict(rw_bb26_host_make_non_ims_plist());
+	}
+	return rw_cf_shared_dict(rw_bb26_host_make_ims_plist(mode == 0 ? 1 : 0, 1));
+}
+
+static bool
+orig_VerifyCarrierBundleSignatureForType(const void *path, uint64_t sig_type)
+{
+	if (!rw_bb26_in_cb_verify()) {
+		g_tls_verify_fail = 1;
+		return false;
+	}
+	/* Model VerifyCarrierBundleSignature reading IMSConfig via CFPropertyListCreateWithStream */
+	CFDictionaryRef pl = rw_bb26_host_make_ims_plist(1, 1);
+	CFTypeRef ret = rw_bb26_patch_ims_config_plist(pl, "CFPropertyListCreateWithStream");
+	if (ret != pl || !rw_bb26_host_verify_unmodified(ret)) {
+		g_tls_verify_fail = 1;
+		CFRelease(ret);
+		return false;
+	}
+	CFRelease(ret);
+	if (sig_type > 1uLL) {
+		return rw_VerifyCarrierBundleSignatureForType(path, sig_type - 1uLL);
+	}
+	return true;
+}
+
+static bool
+orig_VerifyCarrierBundleSignature(const void *path, uint64_t sig_type, uint64_t key_type)
+{
+	(void)key_type;
+	if (!rw_bb26_in_cb_verify()) {
+		g_tls_verify_fail = 1;
+		return false;
+	}
+	if (!rw_VerifyCarrierBundleSignatureForType(path, sig_type)) {
+		return false;
+	}
+	/* Also prove dictAfterMergingPlistsAtPath called during verify leaves IMSConfig untouched */
+	g_tls_merge_mode = 0;
+	rw_cf_shared_dict merged = rw_dictAfterMergingPlistsAtPath(path, nullptr);
+	if (merged.p == nullptr || !rw_bb26_host_verify_unmodified(merged.p)) {
+		g_tls_verify_fail = 1;
+		return false;
+	}
+	return true;
+}
+
+struct mt_worker_cfg {
+	uint32_t tid;
+	bool     is_verifier;
+	uint32_t iters;
+};
+
+static void *
+mt_worker_entry(void *arg)
+{
+	const mt_worker_cfg *cfg = static_cast<const mt_worker_cfg *>(arg);
+	uint64_t rng = 0x4242323657313100uLL ^ ((uint64_t)cfg->tid * 0x9E3779B97F4A7C15uLL);
+	auto next_u32 = [&rng]() -> uint32_t {
+		uint64_t z = (rng += 0x9E3779B97F4A7C15uLL);
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9uLL;
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EBuLL;
+		return static_cast<uint32_t>((z ^ (z >> 31)) >> 32);
+	};
+
+	for (uint32_t i = 0u; i < cfg->iters; i++) {
+		if (cfg->is_verifier) {
+			g_tls_verify_fail = 0;
+			uint64_t depth = 1uLL + static_cast<uint64_t>(next_u32() % 3u);
+			bool ok = (i & 1u) == 0u
+			    ? rw_VerifyCarrierBundleSignature(nullptr, depth, 1uLL)
+			    : rw_VerifyCarrierBundleSignatureForType(nullptr, depth);
+			if (!ok || g_tls_verify_fail != 0 || rw_bb26_in_cb_verify()) {
+				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+				return nullptr;
+			}
+		} else {
+			if (rw_bb26_in_cb_verify()) {
+				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+				return nullptr;
+			}
+			int mode = static_cast<int>(next_u32() % 4u);
+			g_tls_merge_mode = mode;
+			rw_cf_shared_dict d = rw_dictAfterMergingPlistsAtPath(nullptr, nullptr);
+			if (mode == 3) {
+				if (d.p != nullptr) {
+					g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+					return nullptr;
+				}
+			} else if (mode == 2) {
+				if (d.p == nullptr) {
+					g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+					return nullptr;
+				}
+			} else {
+				/* Exercise move-constructor transfer before validating patched contents */
+				rw_cf_shared_dict moved(static_cast<rw_cf_shared_dict &&>(d));
+				if (d.p != nullptr || moved.p == nullptr ||
+				    !rw_bb26_host_verify_patched(moved.p, 1, mode == 0 ? 1 : 0)) {
+					g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+					return nullptr;
+				}
+			}
+		}
+	}
+	return nullptr;
+}
+
+int
+main(void)
+{
+	rw_bb26_host_set_gates(1, 1);
+	rw_bb26_host_set_oom_after(-1);
+	rw_bb26_host_reset_counters();
+	CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+
+	/* CXX-1: rw_cf_shared_dict RAII, move semantics, nullptr & non-IMS passthrough */
+	{
+		rw_cf_shared_dict empty_d;
+		CXX_ASSERT(empty_d.p == nullptr);
+
+		g_tls_merge_mode = 3;
+		{
+			rw_cf_shared_dict null_d = rw_dictAfterMergingPlistsAtPath(nullptr, nullptr);
+			CXX_ASSERT(null_d.p == nullptr);
+		}
+		CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+
+		g_tls_merge_mode = 2;
+		{
+			rw_cf_shared_dict non_ims = rw_dictAfterMergingPlistsAtPath(nullptr, nullptr);
+			CXX_ASSERT(non_ims.p != nullptr);
+			rw_cf_shared_dict moved(static_cast<rw_cf_shared_dict &&>(non_ims));
+			CXX_ASSERT(non_ims.p == nullptr && moved.p != nullptr);
+		}
+		CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+
+		g_tls_merge_mode = 0;
+		{
+			rw_cf_shared_dict patched = rw_dictAfterMergingPlistsAtPath(nullptr, nullptr);
+			CXX_ASSERT(patched.p != nullptr && rw_bb26_host_verify_patched(patched.p, 1, 1));
+			rw_cf_shared_dict moved(static_cast<rw_cf_shared_dict &&>(patched));
+			CXX_ASSERT(patched.p == nullptr && rw_bb26_host_verify_patched(moved.p, 1, 1));
+		}
+		CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+	}
+
+	/* CXX-2: OOM unwind across all 6 CF allocation slots inside rw_dictAfterMergingPlistsAtPath */
+	for (int fail_slot = 0; fail_slot < 6; fail_slot++) {
+		g_tls_merge_mode = 0;
+		{
+			/* Allocate input plist first without OOM, then inject OOM on patcher allocation */
+			CFDictionaryRef raw_pl = rw_bb26_host_make_ims_plist(1, 1);
+			rw_cf_shared_dict holder(raw_pl);
+			rw_bb26_host_set_oom_after(fail_slot);
+			holder.p = static_cast<CFDictionaryRef>(
+			    rw_bb26_patch_ims_config_plist(holder.p, "dictAfterMergingPlistsAtPath"));
+			rw_bb26_host_set_oom_after(-1);
+			CXX_ASSERT(holder.p == raw_pl && rw_bb26_host_verify_unmodified(holder.p));
+		}
+		CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+	}
+
+	/* CXX-3: Nested RAII rw_cb_verify_scope depth 1..4 unwinds cleanly and re-enables patching */
+	for (uint64_t depth = 1uLL; depth <= 4uLL; depth++) {
+		g_tls_verify_fail = 0;
+		CXX_ASSERT(!rw_bb26_in_cb_verify());
+		CXX_ASSERT(rw_VerifyCarrierBundleSignature(nullptr, depth, 2uLL));
+		CXX_ASSERT(g_tls_verify_fail == 0 && !rw_bb26_in_cb_verify());
+		CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+
+		/* Immediately outside verify scope, patching must succeed */
+		g_tls_merge_mode = 0;
+		{
+			rw_cf_shared_dict after = rw_dictAfterMergingPlistsAtPath(nullptr, nullptr);
+			CXX_ASSERT(after.p != nullptr && rw_bb26_host_verify_patched(after.p, 1, 1));
+		}
+		CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+	}
+
+	/* CXX-4: 8-thread concurrent VerifyGuard (4 threads) + dictAfterMergingPlistsAtPath (4 threads) = 20,000 ops */
+	rw_bb26_host_reset_counters();
+	g_mt_failures.store(0u, std::memory_order_relaxed);
+	pthread_t threads[8];
+	mt_worker_cfg cfgs[8];
+	for (uint32_t t = 0u; t < 8u; t++) {
+		cfgs[t].tid = t;
+		cfgs[t].is_verifier = (t < 4u);
+		cfgs[t].iters = 2500u;
+		CXX_ASSERT(pthread_create(&threads[t], nullptr, mt_worker_entry, &cfgs[t]) == 0);
+	}
+	for (uint32_t t = 0u; t < 8u; t++) {
+		CXX_ASSERT(pthread_join(threads[t], nullptr) == 0);
+	}
+	CXX_ASSERT(g_mt_failures.load(std::memory_order_acquire) == 0u);
+	CXX_ASSERT(!rw_bb26_in_cb_verify());
+	CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+
+	uint32_t ims_cnt = 0u, sms_cnt = 0u, bypass_cnt = 0u;
+	rw_bb26_host_get_counters(&ims_cnt, &sms_cnt, &bypass_cnt);
+	CXX_ASSERT(bypass_cnt >= 10000u);
+	CXX_ASSERT(ims_cnt >= 4000u && sms_cnt >= 2000u);
+
+	std::printf(
+	    "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM stress (5/5 suites, 8 threads x 2500 = 20000 concurrent ops, ims=%u sms=%u verify_bypass=%u, 0 leaks, ASan+LSan+UBSan clean)\n",
+	    ims_cnt, sms_cnt, bypass_cnt);
+	return 0;
+}
+#endif /* RW_BB26_HOST_TEST */

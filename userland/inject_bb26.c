@@ -1270,6 +1270,7 @@ struct mock_cf_obj {
 	size_t cap;
 };
 
+static pthread_mutex_t g_mock_cf_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_mock_cf_live_objs;
 static int g_mock_cf_fail_after = -1; /* <0 disables host OOM fault injection; 0 fails next alloc */
 static struct mock_cf_obj g_mock_true = { MOCK_CF_TYPE_BOOL, 1, true, NULL, true, NULL, 0, 0 };
@@ -1286,12 +1287,16 @@ static size_t g_mock_str_pool_used;
 static CFStringRef
 mock_cfstr(const char *s)
 {
+	pthread_mutex_lock(&g_mock_cf_lock);
 	for (size_t i = 0; i < g_mock_str_pool_used; i++) {
 		if (strcmp(g_mock_str_pool[i].str_val, s) == 0) {
-			return &g_mock_str_pool[i];
+			CFStringRef hit = &g_mock_str_pool[i];
+			pthread_mutex_unlock(&g_mock_cf_lock);
+			return hit;
 		}
 	}
 	if (g_mock_str_pool_used >= 64u) {
+		pthread_mutex_unlock(&g_mock_cf_lock);
 		abort();
 	}
 	struct mock_cf_obj *o = &g_mock_str_pool[g_mock_str_pool_used++];
@@ -1299,6 +1304,7 @@ mock_cfstr(const char *s)
 	o->refcount = 1;
 	o->immortal = true;
 	o->str_val = s;
+	pthread_mutex_unlock(&g_mock_cf_lock);
 	return o;
 }
 
@@ -1327,10 +1333,10 @@ CFRetain(CFTypeRef cf)
 	}
 	struct mock_cf_obj *o = (struct mock_cf_obj *)(uintptr_t)cf;
 	if (!o->immortal) {
-		if (o->refcount <= 0) {
+		int prev = __atomic_fetch_add(&o->refcount, 1, __ATOMIC_RELAXED);
+		if (prev <= 0) {
 			abort();
 		}
-		o->refcount++;
 	}
 	return cf;
 }
@@ -1345,11 +1351,11 @@ CFRelease(CFTypeRef cf)
 	if (o->immortal) {
 		return;
 	}
-	if (o->refcount <= 0) {
+	int prev = __atomic_fetch_sub(&o->refcount, 1, __ATOMIC_ACQ_REL);
+	if (prev <= 0) {
 		abort();
 	}
-	o->refcount--;
-	if (o->refcount == 0) {
+	if (prev == 1) {
 		if (o->type_id == MOCK_CF_TYPE_DICT) {
 			for (size_t i = 0; i < o->count; i++) {
 				CFRelease(o->entries[i].key);
@@ -1358,7 +1364,7 @@ CFRelease(CFTypeRef cf)
 			free(o->entries);
 		}
 		free(o);
-		g_mock_cf_live_objs--;
+		(void)__atomic_sub_fetch(&g_mock_cf_live_objs, 1, __ATOMIC_RELAXED);
 	}
 }
 
@@ -1369,12 +1375,19 @@ CFDictionaryCreateMutable(CFAllocatorRef alloc, CFIndex capacity, const void *kc
 	(void)capacity;
 	(void)kcb;
 	(void)vcb;
+	bool fail_now = false;
+	pthread_mutex_lock(&g_mock_cf_lock);
 	if (g_mock_cf_fail_after >= 0) {
 		if (g_mock_cf_fail_after == 0) {
 			g_mock_cf_fail_after = -1;
-			return NULL;
+			fail_now = true;
+		} else {
+			g_mock_cf_fail_after--;
 		}
-		g_mock_cf_fail_after--;
+	}
+	pthread_mutex_unlock(&g_mock_cf_lock);
+	if (fail_now) {
+		return NULL;
 	}
 	struct mock_cf_obj *d = (struct mock_cf_obj *)calloc(1, sizeof(*d));
 	if (d == NULL) {
@@ -1383,7 +1396,7 @@ CFDictionaryCreateMutable(CFAllocatorRef alloc, CFIndex capacity, const void *kc
 	d->type_id = MOCK_CF_TYPE_DICT;
 	d->refcount = 1;
 	d->immortal = false;
-	g_mock_cf_live_objs++;
+	(void)__atomic_add_fetch(&g_mock_cf_live_objs, 1, __ATOMIC_RELAXED);
 	return d;
 }
 
@@ -1455,9 +1468,166 @@ static void
 bb_log(const char *fmt, ...)
 {
 	va_list ap;
+	pthread_mutex_lock(&g_mock_cf_lock);
 	va_start(ap, fmt);
 	(void)vsnprintf(g_mock_last_log, sizeof(g_mock_last_log), fmt, ap);
 	va_end(ap);
+	pthread_mutex_unlock(&g_mock_cf_lock);
+}
+
+/* Host-only bridge helpers exported for C++17 inject_bb26_cxx.cpp MT + RAII stress tests */
+void rw_bb26_host_set_gates(int ap_active, int sms_active);
+void rw_bb26_host_set_oom_after(int fail_after);
+int rw_bb26_host_live_cf_objs(void);
+void rw_bb26_host_reset_counters(void);
+void rw_bb26_host_get_counters(uint32_t *ims_cnt, uint32_t *sms_cnt, uint32_t *bypass_cnt);
+CFDictionaryRef rw_bb26_host_make_ims_plist(int with_sms, int enable_ap_false);
+CFDictionaryRef rw_bb26_host_make_non_ims_plist(void);
+bool rw_bb26_host_verify_patched(CFTypeRef plist, int expect_ap, int expect_sms);
+bool rw_bb26_host_verify_unmodified(CFTypeRef plist);
+void rw_bb26_host_cf_release(CFTypeRef cf);
+
+void
+rw_bb26_host_set_gates(int ap_active, int sms_active)
+{
+	__atomic_store_n(&g_ap_media_active, ap_active ? 1 : 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_sms_fallback_active, sms_active ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+void
+rw_bb26_host_set_oom_after(int fail_after)
+{
+	pthread_mutex_lock(&g_mock_cf_lock);
+	g_mock_cf_fail_after = fail_after;
+	pthread_mutex_unlock(&g_mock_cf_lock);
+}
+
+int
+rw_bb26_host_live_cf_objs(void)
+{
+	return __atomic_load_n(&g_mock_cf_live_objs, __ATOMIC_ACQUIRE);
+}
+
+void
+rw_bb26_host_reset_counters(void)
+{
+	__atomic_store_n(&g_ims_patch_count, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_sms_fallback_patch_count, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_verify_bypass_count, 0u, __ATOMIC_RELEASE);
+}
+
+void
+rw_bb26_host_get_counters(uint32_t *ims_cnt, uint32_t *sms_cnt, uint32_t *bypass_cnt)
+{
+	if (ims_cnt != NULL) {
+		*ims_cnt = __atomic_load_n(&g_ims_patch_count, __ATOMIC_ACQUIRE);
+	}
+	if (sms_cnt != NULL) {
+		*sms_cnt = __atomic_load_n(&g_sms_fallback_patch_count, __ATOMIC_ACQUIRE);
+	}
+	if (bypass_cnt != NULL) {
+		*bypass_cnt = __atomic_load_n(&g_verify_bypass_count, __ATOMIC_ACQUIRE);
+	}
+}
+
+CFDictionaryRef
+rw_bb26_host_make_ims_plist(int with_sms, int enable_ap_false)
+{
+	CFMutableDictionaryRef root = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFMutableDictionaryRef ims = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFMutableDictionaryRef media = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFMutableDictionaryRef voap = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFDictionarySetValue(voap, CFSTR("EnableAPOnlyMode"), enable_ap_false ? kCFBooleanFalse : kCFBooleanTrue);
+	CFDictionarySetValue(voap, CFSTR("KeepExistingKey"), CFSTR("preserved"));
+	CFDictionarySetValue(media, CFSTR("VoiceOnAP"), voap);
+	CFRelease(voap);
+	CFDictionarySetValue(ims, CFSTR("Media"), media);
+	CFRelease(media);
+	if (with_sms) {
+		CFMutableDictionaryRef sms = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFDictionarySetValue(sms, CFSTR("TransportFallback"), kCFBooleanFalse);
+		CFDictionarySetValue(sms, CFSTR("allowCSFBInVolteMode"), kCFBooleanTrue);
+		CFDictionarySetValue(ims, CFSTR("SMS"), sms);
+		CFRelease(sms);
+	}
+	CFDictionarySetValue(root, CFSTR("IMSConfig"), ims);
+	CFRelease(ims);
+	CFDictionarySetValue(root, CFSTR("CarrierName"), CFSTR("HostMT"));
+	return root;
+}
+
+CFDictionaryRef
+rw_bb26_host_make_non_ims_plist(void)
+{
+	CFMutableDictionaryRef info = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFDictionarySetValue(info, CFSTR("CFBundleIdentifier"), CFSTR("com.apple.Unicom_cn"));
+	return info;
+}
+
+bool
+rw_bb26_host_verify_patched(CFTypeRef plist, int expect_ap, int expect_sms)
+{
+	if (plist == NULL || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFDictionaryRef root = (CFDictionaryRef)plist;
+	if (CFDictionaryGetValue(root, CFSTR("CarrierName")) != CFSTR("HostMT")) {
+		return false;
+	}
+	CFDictionaryRef ims = (CFDictionaryRef)CFDictionaryGetValue(root, CFSTR("IMSConfig"));
+	if (ims == NULL || CFGetTypeID(ims) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	if (expect_ap) {
+		CFDictionaryRef media = (CFDictionaryRef)CFDictionaryGetValue(ims, CFSTR("Media"));
+		CFDictionaryRef voap = media != NULL ? (CFDictionaryRef)CFDictionaryGetValue(media, CFSTR("VoiceOnAP")) : NULL;
+		CFDictionaryRef intern = (CFDictionaryRef)CFDictionaryGetValue(ims, CFSTR("Internal"));
+		if (voap == NULL || intern == NULL) {
+			return false;
+		}
+		if (CFDictionaryGetValue(voap, CFSTR("EnableAPOnlyMode")) != kCFBooleanTrue ||
+		    CFDictionaryGetValue(voap, CFSTR("KeepExistingKey")) != CFSTR("preserved") ||
+		    CFDictionaryGetValue(intern, CFSTR("UseAPMediaStack")) != kCFBooleanTrue ||
+		    CFDictionaryGetValue(intern, CFSTR("AllowRTPStackHandover")) != kCFBooleanFalse) {
+			return false;
+		}
+	}
+	if (expect_sms) {
+		CFDictionaryRef sms = (CFDictionaryRef)CFDictionaryGetValue(ims, CFSTR("SMS"));
+		if (sms == NULL ||
+		    CFDictionaryGetValue(sms, CFSTR("TransportFallback")) != kCFBooleanTrue ||
+		    CFDictionaryGetValue(sms, CFSTR("allowCSFBInVolteMode")) != kCFBooleanTrue) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool
+rw_bb26_host_verify_unmodified(CFTypeRef plist)
+{
+	if (plist == NULL || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFDictionaryRef root = (CFDictionaryRef)plist;
+	CFDictionaryRef ims = (CFDictionaryRef)CFDictionaryGetValue(root, CFSTR("IMSConfig"));
+	if (ims == NULL) {
+		return false;
+	}
+	CFDictionaryRef media = (CFDictionaryRef)CFDictionaryGetValue(ims, CFSTR("Media"));
+	CFDictionaryRef voap = media != NULL ? (CFDictionaryRef)CFDictionaryGetValue(media, CFSTR("VoiceOnAP")) : NULL;
+	if (voap == NULL || CFDictionaryGetValue(voap, CFSTR("EnableAPOnlyMode")) != kCFBooleanFalse) {
+		return false;
+	}
+	return CFDictionaryGetValue(ims, CFSTR("Internal")) == NULL;
+}
+
+void
+rw_bb26_host_cf_release(CFTypeRef cf)
+{
+	if (cf != NULL) {
+		CFRelease(cf);
+	}
 }
 
 #else /* !RW_BB26_HOST_TEST */
@@ -3144,8 +3314,10 @@ fuzz_suite18_rbtree_refcount(uint64_t *rng, uint32_t *out_steps)
 	return 0;
 }
 
+int rw_bb26_host_run_all_c_suites(void);
+
 int
-main(void)
+rw_bb26_host_run_all_c_suites(void)
 {
 	/* 1. Process gating (CommCenter-only AP media hooks vs CommCenter+abm-helper target) */
 	ASSERT_TRUE(rw_bb26_is_commcenter("CommCenter"));
@@ -4124,5 +4296,13 @@ main(void)
 	printf("[PASS] inject_bb26 host unit tests (all 18 suites, 50000 fuzz steps, D4-1 IMSConfig+OOM+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6-10, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
+
+#ifndef RW_BB26_HOST_LIB
+int
+main(void)
+{
+	return rw_bb26_host_run_all_c_suites();
+}
+#endif
 
 #endif /* RW_BB26_HOST_TEST */

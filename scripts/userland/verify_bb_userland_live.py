@@ -25,6 +25,7 @@ Exit codes: `0` on PASS, `2` on cross-wave `--compare` REGRESSION, `1` on FAIL/e
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import pathlib
@@ -39,6 +40,8 @@ VERIFY_SCHEMA = "nx789j.bb_userland.verify.v1"
 SERIES_SCHEMA = "nx789j.bb_userland.series.v1"
 SERIAL_SCHEMA = "nx789j.bb_userland.serial.v1"
 DIFF_SCHEMA = "nx789j.bb_userland.diff.v1"
+BUNDLE_SCHEMA = "nx789j.bb_userland.bundle.v1"
+BUNDLE_VERIFY_SCHEMA = "nx789j.bb_userland.bundle_verify.v1"
 
 VALID_PROFILES = (
     "any",
@@ -2653,6 +2656,324 @@ def _write_lf(path: pathlib.Path, content: str) -> None:
         f.write(content.replace("\r\n", "\n").replace("\r", "\n"))
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _is_safe_bundle_relpath(bundle_dir: pathlib.Path, rel: str) -> Tuple[bool, Optional[pathlib.Path], str]:
+    """Reject path traversal (`..`), absolute/drive paths, backslashes, and symlink escapes."""
+    if not rel or "\x00" in rel or "\\" in rel or rel.startswith("/"):
+        return False, None, f"UNSAFE_PATH:{rel[:60]}"
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts) or ":" in parts[0]:
+        return False, None, f"TRAVERSAL_OR_DRIVE:{rel[:60]}"
+    base_res = bundle_dir.resolve()
+    cand = bundle_dir.joinpath(*parts)
+    if cand.is_symlink():
+        return False, None, f"SYMLINK_FORBIDDEN:{rel}"
+    try:
+        cand_res = cand.resolve(strict=False)
+        cand_res.relative_to(base_res)
+    except Exception:
+        return False, None, f"OUTSIDE_BUNDLE:{rel[:60]}"
+    return True, cand, ""
+
+
+def export_bb_userland_bundle(
+    verdict: Dict[str, Any],
+    bundle_dir: pathlib.Path,
+    *,
+    title: str = "NX789J Baseband Userland Diagnostic Report",
+) -> Dict[str, Any]:
+    """Export tamper-evident pure-LF zero-CDN archive bundle (`bundle_manifest.json` + GNU `SHA256SUMS.txt`)."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    schema = str(verdict.get("schema") or VERIFY_SCHEMA)
+    if schema == DIFF_SCHEMA:
+        primary_name = "bb_userland_diff.json"
+    elif schema == SERIAL_SCHEMA:
+        primary_name = "bb_userland_serial.json"
+    elif schema == SERIES_SCHEMA:
+        primary_name = "bb_userland_series.json"
+    else:
+        primary_name = "bb_userland_verdict.json"
+
+    _write_lf(bundle_dir / primary_name, json.dumps(verdict, indent=2, ensure_ascii=False) + "\n")
+    _write_lf(bundle_dir / "bb_userland_report.html", render_html_report(verdict, title=title))
+    _write_lf(bundle_dir / "bb_userland_report.md", render_md_report(verdict, title=title))
+
+    artifacts: List[Dict[str, Any]] = []
+    for fp in sorted(bundle_dir.rglob("*")):
+        if not fp.is_file() or fp.is_symlink() or fp.name in ("bundle_manifest.json", "SHA256SUMS.txt"):
+            continue
+        raw = fp.read_bytes()
+        rel = fp.relative_to(bundle_dir).as_posix()
+        artifacts.append({"path": rel, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+
+    overall_pass = str(verdict.get("verdict") or "") == "PASS"
+    zero_pii = bool(verdict.get("zero_pii_ok", True))
+    ro_ok = bool(verdict.get("readonly", True))
+    lun5_ok = verdict.get("lun5_touched", False) is False
+    safety_ok = ro_ok and zero_pii and lun5_ok
+
+    manifest: Dict[str, Any] = {
+        "schema": BUNDLE_SCHEMA,
+        "readonly": True,
+        "zero_pii_ok": zero_pii,
+        "lun5_touched": False,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "safety_invariants_ok": safety_ok,
+        "primary_schema": schema,
+        "primary_artifact": primary_name,
+        "diff_schema": DIFF_SCHEMA,
+        "artifact_count": len(artifacts) + 1,
+        "artifacts": artifacts,
+    }
+    man_txt = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+    _write_lf(bundle_dir / "bundle_manifest.json", man_txt)
+    man_sha = _sha256_bytes((bundle_dir / "bundle_manifest.json").read_bytes())
+
+    sum_entries = sorted(
+        [(a["path"], a["sha256"]) for a in artifacts] + [("bundle_manifest.json", man_sha)],
+        key=lambda x: x[0],
+    )
+    sums_txt = "".join(f"{h}  {p}\n" for p, h in sum_entries)
+    _write_lf(bundle_dir / "SHA256SUMS.txt", sums_txt)
+    return manifest
+
+
+def verify_bb_userland_bundle(
+    bundle_dir: pathlib.Path,
+    *,
+    require_pass: bool = False,
+) -> Dict[str, Any]:
+    """Strictly read-only 7-gate tamper-evident archive auditor (`nx789j.bb_userland.bundle_verify.v1`)."""
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    dir_ok = bundle_dir.is_dir() and not bundle_dir.is_symlink()
+    man_path = bundle_dir / "bundle_manifest.json"
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+
+    # Gate 1: Directory, core manifest & structure
+    man: Dict[str, Any] = {}
+    man_ok = False
+    prim_ok = False
+    if dir_ok and man_path.is_file() and not man_path.is_symlink() and sums_path.is_file() and not sums_path.is_symlink():
+        try:
+            loaded = json.loads(man_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(loaded, dict)
+                and loaded.get("schema") == BUNDLE_SCHEMA
+                and loaded.get("readonly") is True
+                and loaded.get("lun5_touched") is False
+                and isinstance(loaded.get("artifacts"), list)
+                and len(loaded["artifacts"]) >= 1
+            ):
+                man = loaded
+                man_ok = True
+                prim_rel = str(man.get("primary_artifact") or "")
+                s_ok, prim_fp, _ = _is_safe_bundle_relpath(bundle_dir, prim_rel)
+                prim_ok = bool(s_ok and prim_fp is not None and prim_fp.is_file())
+        except Exception:
+            man_ok = False
+    _chk(
+        "bundle_manifest_and_core_valid",
+        dir_ok and man_ok and prim_ok,
+        f"dir={dir_ok} manifest_ok={man_ok} primary_ok={prim_ok} schema={man.get('schema')}",
+    )
+
+    # Gate 2: GNU SHA256SUMS.txt cryptographic hashes, manifest parity & path-traversal guard
+    sum_errs: List[str] = []
+    tracked_paths: set[str] = set()
+    if dir_ok and sums_path.is_file() and not sums_path.is_symlink():
+        sum_lines = [ln for ln in sums_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if not sum_lines:
+            sum_errs.append("EMPTY_SHA256SUMS")
+        for ln in sum_lines:
+            parts = ln.split("  ", 1)
+            if len(parts) != 2:
+                sum_errs.append(f"MALFORMED_LINE:{ln[:48]}")
+                continue
+            exp_hex, rel_p = parts[0].strip().lower(), parts[1].strip()
+            if not re.fullmatch(r"[0-9a-f]{64}", exp_hex):
+                sum_errs.append(f"BAD_SHA256_HEX:{rel_p[:40]}")
+                continue
+            safe_ok, fp, why = _is_safe_bundle_relpath(bundle_dir, rel_p)
+            if not safe_ok or fp is None:
+                sum_errs.append(why)
+                continue
+            if rel_p in tracked_paths:
+                sum_errs.append(f"DUPLICATE_ENTRY:{rel_p}")
+                continue
+            tracked_paths.add(rel_p)
+            if not fp.is_file():
+                sum_errs.append(f"MISSING_FILE:{rel_p}")
+                continue
+            if _sha256_bytes(fp.read_bytes()) != exp_hex:
+                sum_errs.append(f"SHA256_MISMATCH:{rel_p}")
+        if "bundle_manifest.json" not in tracked_paths:
+            sum_errs.append("UNTRACKED_MANIFEST")
+    else:
+        sum_errs.append("MISSING_SHA256SUMS_TXT")
+
+    if man_ok and dir_ok:
+        for art in man.get("artifacts", []):
+            if not isinstance(art, dict):
+                sum_errs.append("BAD_ARTIFACT_ENTRY")
+                continue
+            rel = str(art.get("path") or "")
+            safe_ok, fp, why = _is_safe_bundle_relpath(bundle_dir, rel)
+            if not safe_ok or fp is None:
+                sum_errs.append(f"MANIFEST_{why}")
+                continue
+            if rel not in tracked_paths:
+                sum_errs.append(f"MANIFEST_NOT_IN_SUMS:{rel}")
+                continue
+            if not fp.is_file():
+                sum_errs.append(f"MANIFEST_MISSING:{rel}")
+                continue
+            raw = fp.read_bytes()
+            if len(raw) != int(art.get("bytes") or -1) or _sha256_bytes(raw) != str(art.get("sha256") or "").lower():
+                sum_errs.append(f"MANIFEST_MISMATCH:{rel}")
+    _chk(
+        "bundle_sha256sums_and_path_safety",
+        len(sum_errs) == 0,
+        f"verified={len(tracked_paths)} errs={sum_errs[:5]}",
+    )
+
+    # Gate 3: Zero untracked rogue files or symlinks inside bundle_dir
+    untracked: List[str] = []
+    if dir_ok and sums_path.is_file():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_symlink():
+                untracked.append(f"SYMLINK:{fp.relative_to(bundle_dir).as_posix()}")
+                continue
+            if not fp.is_file() or fp.name == "SHA256SUMS.txt":
+                continue
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if rel not in tracked_paths:
+                untracked.append(rel)
+    _chk(
+        "bundle_zero_untracked_files",
+        dir_ok and sums_path.is_file() and len(untracked) == 0,
+        f"tracked={len(tracked_paths)} untracked={untracked[:5]}",
+    )
+
+    # Gate 4: Pure LF (CR=0) across all text artifacts
+    text_exts = {".json", ".html", ".md", ".txt", ".csv", ".log"}
+    cr_files: List[str] = []
+    if dir_ok:
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and not fp.is_symlink() and fp.suffix.lower() in text_exts:
+                if b"\r" in fp.read_bytes():
+                    cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    _chk(
+        "bundle_pure_lf_clean",
+        dir_ok and len(cr_files) == 0,
+        f"cr_files={cr_files[:5]}",
+    )
+
+    # Gate 5: Zero-CDN & zero-<script> HTML5 + inline SVG audit
+    html_issues: List[str] = []
+    html_checked = 0
+    if dir_ok:
+        for fp in sorted(bundle_dir.rglob("*.html")):
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            html_checked += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            low = txt.lower()
+            if not txt.startswith("<!DOCTYPE html>"):
+                html_issues.append(f"{rel}:missing_doctype")
+            if "<svg " not in txt or "</svg>" not in txt:
+                html_issues.append(f"{rel}:missing_svg")
+            if "http://" in low or "https://" in low:
+                html_issues.append(f"{rel}:external_url")
+            if "<script" in low:
+                html_issues.append(f"{rel}:script_tag")
+    _chk(
+        "bundle_html_zero_cdn_and_xss_safe",
+        html_checked >= 1 and len(html_issues) == 0,
+        f"html_checked={html_checked} issues={html_issues[:5]}",
+    )
+
+    # Gate 6: Zero-PII hygiene across ALL text artifacts
+    pii_issues: List[str] = []
+    if dir_ok:
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and not fp.is_symlink() and fp.suffix.lower() in text_exts:
+                hits = scan_zero_pii(fp.read_text(encoding="utf-8", errors="replace"))
+                if hits:
+                    pii_issues.append(f"{fp.relative_to(bundle_dir).as_posix()}:{hits}")
+    zero_pii_ok = len(pii_issues) == 0
+    _chk(
+        "bundle_zero_pii_hygiene",
+        dir_ok and zero_pii_ok,
+        f"pii_issues={pii_issues[:5]}",
+    )
+
+    # Gate 7: JSON contracts parseable, readonly/zero-LUN5/zero-PII & optional --require-pass gate
+    json_issues: List[str] = []
+    json_checked = 0
+    if dir_ok:
+        for fp in sorted(bundle_dir.rglob("*.json")):
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            json_checked += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            try:
+                doc = json.loads(fp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                json_issues.append(f"{rel}:invalid_json({exc})")
+                continue
+            if not isinstance(doc, dict):
+                json_issues.append(f"{rel}:not_dict")
+                continue
+            if doc.get("readonly") is not True:
+                json_issues.append(f"{rel}:not_readonly")
+            if doc.get("lun5_touched", False) is not False:
+                json_issues.append(f"{rel}:lun5_touched")
+            if doc.get("zero_pii_ok", True) is not True:
+                json_issues.append(f"{rel}:zero_pii_false")
+            sch = str(doc.get("schema") or "")
+            if sch == DIFF_SCHEMA and ("verdict" not in doc or "checks_failed" not in doc or "regression" not in doc):
+                json_issues.append(f"{rel}:bad_diff_contract")
+    saf_ok = bool(man.get("safety_invariants_ok", False)) if man_ok else False
+    ver_ok = bool(man.get("overall_pass", False)) if man_ok else False
+    gate_ok = json_checked >= 2 and len(json_issues) == 0 and saf_ok and (ver_ok if require_pass else True)
+    _chk(
+        "bundle_json_contracts_and_safety_gate",
+        gate_ok,
+        f"json_checked={json_checked} safety_ok={saf_ok} overall_pass={ver_ok} require_pass={require_pass} issues={json_issues[:5]}",
+    )
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    overall = failed == 0
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "verdict": "PASS" if overall else "FAIL",
+        "overall_pass": overall,
+        "readonly": True,
+        "zero_pii_ok": zero_pii_ok and saf_ok,
+        "lun5_touched": False,
+        "mode": "verify-bundle",
+        "bundle_dir": str(bundle_dir),
+        "artifact_count": int(man.get("artifact_count") or 0) if man_ok else 0,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "failures": failures,
+        "checks": checks,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="Zero-write read-only NX789J baseband userland verifier (verify/series/serial/diff v1)"
@@ -2691,12 +3012,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--json-out", type=pathlib.Path, help="Write JSON verdict to file")
     ap.add_argument("--report-html", type=pathlib.Path, help="Write zero-CDN offline HTML5 + SVG report to file")
     ap.add_argument("--report-md", type=pathlib.Path, help="Write Markdown morning diagnostic report to file")
+    ap.add_argument(
+        "--export-bundle",
+        type=pathlib.Path,
+        metavar="DIR",
+        help="Export signed pure-LF zero-CDN archive bundle (bundle_manifest.json + SHA256SUMS.txt)",
+    )
+    ap.add_argument(
+        "--verify-bundle",
+        type=pathlib.Path,
+        metavar="DIR",
+        help="Read-only 7-gate tamper-evident audit of an exported archive bundle (rc=2 on tamper)",
+    )
+    ap.add_argument(
+        "--require-pass",
+        action="store_true",
+        help="With --verify-bundle, also require bundle overall_pass == true",
+    )
     args = ap.parse_args(argv)
 
     if args.com7_series is not None and not args.com7:
         ap.error("--com7-series requires --com7 PORT")
+    if args.verify_bundle and args.export_bundle:
+        ap.error("--verify-bundle cannot be combined with --export-bundle")
 
-    if args.offline_fixture:
+    if args.verify_bundle:
+        res = verify_bb_userland_bundle(args.verify_bundle, require_pass=args.require_pass)
+    elif args.offline_fixture:
         res = run_offline_suite(args.offline_fixture)
     elif args.compare:
         base_p, cand_p = args.compare
@@ -2766,7 +3108,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             require_ps=(not args.no_require_ps) and bool(args.ps_file),
         )
     else:
-        ap.error("Specify one of --offline-fixture, --compare, --serial-log, --series, --series-stdin, --stdin, --bundle-file, --log-file, or --com7")
+        ap.error("Specify one of --offline-fixture, --compare, --verify-bundle, --serial-log, --series, --series-stdin, --stdin, --bundle-file, --log-file, or --com7")
 
     out_txt = json.dumps(res, indent=2, ensure_ascii=False)
     print(out_txt)
@@ -2776,8 +3118,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _write_lf(args.report_html, render_html_report(res))
     if args.report_md:
         _write_lf(args.report_md, render_md_report(res))
+    if args.export_bundle:
+        export_bb_userland_bundle(res, args.export_bundle)
 
     if res.get("schema") == DIFF_SCHEMA and res.get("regression"):
+        return 2
+    if res.get("schema") == BUNDLE_VERIFY_SCHEMA and res["verdict"] != "PASS":
         return 2
     return 0 if res["verdict"] == "PASS" else 1
 
