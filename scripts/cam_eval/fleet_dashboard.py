@@ -752,6 +752,89 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
     return "\n".join(lines) + "\n"
 
 
+def render_live_digest_markdown(
+    fleet: Dict[str, Any],
+    title: Optional[str] = None,
+    bundle_manifest: Optional[Dict[str, Any]] = None,
+    verify_res: Optional[Dict[str, Any]] = None,
+    max_blockers: int = 6,
+) -> str:
+    """Render ultra-compact post-flash live COM7 / overnight fleet digest Markdown (pure LF)."""
+    c = fleet.get("counts") or {}
+    v = str(fleet.get("verdict") or "UNKNOWN").upper()
+    wave = str(fleet.get("wave_name") or (bundle_manifest or {}).get("wave_name") or "latest")
+    hdr = title or f"NX789J Live Fleet Digest ({wave})"
+    subs = fleet.get("subsystems") or []
+    assertions = sum(int(s.get("checks_passed") or 0) for s in subs if isinstance(s, dict))
+    cb_v = (fleet.get("camera_batch_diff") or {}).get("verdict") or "-"
+    saf = "OK" if fleet.get("safety_invariants_ok", True) else "BREACH"
+
+    lines = [
+        f"## {hdr} — **{v}**",
+        (
+            f"- **Fleet**: Subsystems `{c.get('subsystems_pass', 0)}/{c.get('subsystems_total', 0)} PASS` "
+            f"(`warn={c.get('subsystems_warn', 0)}`, `fail={c.get('subsystems_fail', 0)}`) | "
+            f"Assertions: `{assertions}` | Diffs: `{c.get('diffs_pass', 0)}/{c.get('diffs_total', 0)}` | "
+            f"Safety: `{saf}` | CamBatch: `{cb_v}`"
+        ),
+    ]
+
+    lv_runs = fleet.get("live_com7_runs") or []
+    if lv_runs:
+        lv_sum = fleet.get("live_com7_summary") or summarize_live_com7_runs(lv_runs)
+        lines.append(
+            f"- **COM7 Live KPI**: `{lv_sum['jobs_pass']}/{lv_sum['jobs_total']} PASS` | "
+            f"Wall: `{lv_sum['total_elapsed_ms']} ms` (slowest `{lv_sum['max_elapsed_ms']} ms` `{lv_sum['slowest_job'] or '-'}`) | "
+            f"Retried: `{lv_sum['jobs_retried']}` (`retries={lv_sum['total_retries']}`, `timeouts={lv_sum['timeouts']}`)"
+        )
+        ok_tags = []
+        notable = []
+        for lr in lv_runs:
+            lv_v = str(lr.get("verdict") or "UNKNOWN").upper()
+            tag = str(lr.get("tag") or "")
+            short_tag = tag.rsplit("/", 1)[-1]
+            att = int(lr.get("attempts") or 1)
+            if lv_v in ("PASS", "OK") and att <= 1:
+                ok_tags.append(short_tag)
+            else:
+                badge = lv_v if lv_v not in ("PASS", "OK") else "RETRIED-PASS"
+                notable.append(
+                    f"  - `[{badge}]` `{short_tag}` (`rc={lr.get('rc', 0)}`, `att={att}`, `{lr.get('elapsed_ms', 0)} ms`): "
+                    f"{lr.get('error_summary') or 'ok'}"
+                )
+        if ok_tags:
+            lines.append(f"- **COM7 Clean PASS ({len(ok_tags)})**: " + ", ".join(f"`{t}`" for t in ok_tags))
+        if notable:
+            lines.append("- **COM7 Attention Items**:")
+            lines.extend(notable)
+
+    blockers = [a for a in (fleet.get("action_items") or []) if a.get("severity") in ("P0_CRITICAL", "P1_HIGH")]
+    if blockers:
+        lines.append(f"- **Blockers ({len(blockers)} P0/P1)**:")
+        for b in blockers[:max(1, int(max_blockers))]:
+            lines.append(f"  - `[{b['severity']}]` **{b['domain']}** `{b['code']}`: {str(b['detail'])[:160]}")
+        if len(blockers) > max_blockers:
+            lines.append(f"  - ... and {len(blockers) - max_blockers} more blocker(s)")
+    else:
+        lines.append("- **Blockers**: `0 P0/P1` — READY TO PROMOTE")
+
+    if isinstance(bundle_manifest, dict):
+        v_str = ""
+        if isinstance(verify_res, dict):
+            vp = int(verify_res.get("checks_passed") or 0)
+            vt = vp + int(verify_res.get("checks_failed") or 0)
+            v_str = f", `verify={vp}/{vt} {verify_res.get('verdict', 'UNKNOWN')}`"
+        elif bundle_manifest.get("self_verify_summary"):
+            v_str = f", `verify={bundle_manifest['self_verify_summary']}`"
+        lines.append(
+            f"- **Signed Bundle**: `wave={bundle_manifest.get('wave_name')}`, "
+            f"`verdict={bundle_manifest.get('verdict')}`, `artifacts={bundle_manifest.get('artifact_count')}`, "
+            f"`diff={bundle_manifest.get('diff_verdict')}`{v_str}"
+        )
+
+    return "\n".join(lines) + "\n"
+
+
 def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Master Fleet Dashboard") -> str:
     """Render single-file zero-CDN offline HTML5 executive fleet & camera IQ dashboard."""
     esc = html.escape
@@ -2699,6 +2782,9 @@ def export_morning_bundle(
     (bundle_dir / "fleet_dashboard.html").write_text(
         render_fleet_html(fleet_obj, title=title), encoding="utf-8", newline="\n"
     )
+    (bundle_dir / "live_digest.md").write_text(
+        render_live_digest_markdown(fleet_obj), encoding="utf-8", newline="\n"
+    )
 
     # 2. Load prior history snapshots (excluding current wave_id for idempotent reruns) & archive current snapshot
     prior_snaps = [(lbl, obj) for lbl, obj in discover_fleet_snapshots(hist_dir) if lbl != wave_id]
@@ -2801,7 +2887,14 @@ def export_morning_bundle(
     )
     sums_text = "".join(f"{h}  {p}\n" for p, h in sum_entries)
     (bundle_dir / "SHA256SUMS.txt").write_text(sums_text, encoding="utf-8", newline="\n")
-    return manifest
+
+    # Read-only in-memory post-export integrity self-verification (never mutates signed files)
+    sv = verify_morning_bundle(bundle_dir, require_pass=False)
+    sv_tot = int(sv.get("checks_passed") or 0) + int(sv.get("checks_failed") or 0)
+    ret_manifest = dict(manifest)
+    ret_manifest["self_verify_ok"] = bool(sv.get("overall_pass"))
+    ret_manifest["self_verify_summary"] = f"{sv.get('checks_passed', 0)}/{sv_tot} {sv.get('verdict', 'UNKNOWN')}"
+    return ret_manifest
 
 
 def _make_offline_fleet_fixtures() -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]]]:
@@ -3076,6 +3169,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--prev-fleet", type=pathlib.Path, default=None, help="Optional baseline nx789j.fleet.dashboard.v1 JSON for --export-bundle regression diff")
     ap.add_argument("--html-out", type=pathlib.Path, help="Write single-file offline HTML5 fleet dashboard")
     ap.add_argument("--md-out", type=pathlib.Path, help="Write Markdown executive summary")
+    ap.add_argument("--live-digest-md", type=pathlib.Path, help="Write ultra-compact post-flash live COM7 / fleet digest Markdown")
     ap.add_argument("--json-out", type=pathlib.Path, help="Write normalized JSON fleet summary")
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 if fleet verdict is FAIL")
     args = ap.parse_args(argv)
@@ -3210,8 +3304,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.json_out.write_text(json.dumps(fleet, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 
     bundle_ok = True
+    bundle_man: Optional[Dict[str, Any]] = None
     if args.export_bundle:
-        man = export_morning_bundle(
+        bundle_man = export_morning_bundle(
             fleet=fleet,
             bundle_dir=args.export_bundle,
             wave_name=args.wave_name,
@@ -3220,12 +3315,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             title=args.title,
             max_parity_drop=args.max_parity_drop,
         )
-        bundle_ok = bool(man["overall_pass"])
+        bundle_ok = bool(bundle_man["overall_pass"] and bundle_man.get("self_verify_ok", True))
         print(
             f"MORNING_BUNDLE_EXPORTED: {args.export_bundle} "
-            f"(wave={man['wave_name']}, verdict={man['verdict']}, waves={man['waves_in_trend']}, "
-            f"artifacts={man['artifact_count']}, diff={man['diff_verdict']})"
+            f"(wave={bundle_man['wave_name']}, verdict={bundle_man['verdict']}, waves={bundle_man['waves_in_trend']}, "
+            f"artifacts={bundle_man['artifact_count']}, diff={bundle_man['diff_verdict']}, "
+            f"verify={bundle_man.get('self_verify_summary', '-')})"
         )
+
+    if args.live_digest_md:
+        digest_md = render_live_digest_markdown(fleet, bundle_manifest=bundle_man)
+        args.live_digest_md.parent.mkdir(parents=True, exist_ok=True)
+        args.live_digest_md.write_text(digest_md, encoding="utf-8", newline="\n")
 
     if args.fail_on_regression and (not fleet["overall_pass"] or not bundle_ok):
         return 2

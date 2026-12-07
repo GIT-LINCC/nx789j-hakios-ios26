@@ -355,6 +355,9 @@ def parse_cam3ad_diag_json(text: str) -> Dict[str, Any]:
         "stock_libs_checked": None,
         "daemon_ping_ok": None,
         "daemon_m3_status_ok": None,
+        "daemon_mfnr_ready": None,
+        "daemon_hdr_ready": None,
+        "daemon_udc_ready": None,
         "daemon_svm_live_kb": None,
         "daemon_cur_rss_kb": None,
         "daemon_mf_shots": None,
@@ -431,6 +434,13 @@ def parse_cam3ad_diag_json(text: str) -> Dict[str, Any]:
     ):
         if ik in obj and isinstance(obj[ik], int) and not isinstance(obj[ik], bool):
             out[ik] = obj[ik]
+    for cap_k in ("daemon_mfnr_ready", "daemon_hdr_ready", "daemon_udc_ready"):
+        if cap_k in obj:
+            v = obj[cap_k]
+            if isinstance(v, bool):
+                out[cap_k] = 1 if v else 0
+            elif isinstance(v, int):
+                out[cap_k] = v
     for bk in ("daemon_ping_ok", "daemon_m3_status_ok"):
         if bk in obj:
             out[bk] = bool(obj[bk])
@@ -648,6 +658,26 @@ def verify_camera_live(
             f"jetsam={j_soft}/{j_hard}MB m3={diag['m3_ready']} m4={diag['m4_ready']} "
             f"resident_threads={diag['resident_threads']}",
         )
+        # 4c. Live daemon M3 memory watermark & capability guard (Wave 9 ZERO_SVM_LEAK & Jetsam budget)
+        if diag["valid_json"] and diag["daemon_m3_status_ok"] is True:
+            rss_limit_kb = int(j_soft if (j_soft is not None and j_soft > 0) else 384) * 1024
+            cur_rss = diag["daemon_cur_rss_kb"]
+            svm_live = diag["daemon_svm_live_kb"]
+            idle_cam = bool(stats.get("present") and stats.get("live_on") == 0 and stats.get("active") == 0)
+            rss_ok = (cur_rss is None) or (0 <= cur_rss <= rss_limit_kb)
+            svm_ok = (svm_live is None) or (svm_live == 0 if idle_cam else (0 <= svm_live <= 131072))
+            caps_ok = (
+                diag["daemon_mfnr_ready"] != 0
+                and diag["daemon_hdr_ready"] != 0
+                and diag["daemon_udc_ready"] != 0
+            )
+            _chk(
+                "cam3ad_diag_live_daemon_memory_ok",
+                rss_ok and svm_ok and caps_ok,
+                f"rss={cur_rss}KB/{rss_limit_kb}KB svm_live={svm_live}KB(idle={idle_cam}) "
+                f"mfnr={diag['daemon_mfnr_ready']} hdr={diag['daemon_hdr_ready']} "
+                f"udc={diag['daemon_udc_ready']} shots={diag['daemon_mf_shots']}",
+            )
 
     # 5. Profile-specific invariants
     if stats["present"]:
@@ -1552,10 +1582,27 @@ def compare_camera_reports(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[s
                 diag_bad.append(f"neon_kernels:{bnk}->{cnk}")
             elif cnk > bnk:
                 improvements.append(f"DIAG_NEON_KERNELS({bnk}->{cnk})")
+        if isinstance(cnk, int) and cnk >= 11 and (bnk is None or int(bnk) < 11):
+            improvements.append(f"DIAG_WAVE9_NEON_11PLUS({bnk}->{cnk})")
         cjsoft = c_diag.get("jetsam_soft_mb")
         cjhard = c_diag.get("jetsam_hard_mb")
         if (cjsoft is not None and int(cjsoft) < 256) or (cjhard is not None and int(cjhard) < 384):
             diag_bad.append(f"jetsam={cjsoft}/{cjhard}MB")
+        if c_diag.get("daemon_m3_status_ok") is True:
+            c_rss_lim = int(cjsoft if (cjsoft is not None and int(cjsoft) > 0) else 384) * 1024
+            c_rss = c_diag.get("daemon_cur_rss_kb")
+            b_rss = b_diag.get("daemon_cur_rss_kb") if b_diag.get("present") else None
+            c_svm_live = c_diag.get("daemon_svm_live_kb")
+            c_idle_d = (c_live_on == 0) if c_live_on is not None else False
+            if c_svm_live is not None and ((c_idle_d and int(c_svm_live) > 0) or int(c_svm_live) > 131072):
+                diag_bad.append(f"daemon_svm_live_kb={c_svm_live}")
+            if c_rss is not None and int(c_rss) > c_rss_lim:
+                diag_bad.append(f"daemon_cur_rss_kb={c_rss}(>{c_rss_lim})")
+            elif c_rss is not None and b_rss is not None and int(c_rss) > int(b_rss) + 131072:
+                diag_bad.append(f"daemon_rss_spike:{b_rss}->{c_rss}KB")
+            for cap_k in ("daemon_mfnr_ready", "daemon_hdr_ready", "daemon_udc_ready"):
+                if c_diag.get(cap_k) == 0:
+                    diag_bad.append(f"{cap_k}=0")
     elif b_diag.get("present") and c_diag and not c_diag.get("present"):
         diag_bad.append("diag_json_lost")
     _chk(
@@ -1862,6 +1909,16 @@ def render_report_markdown(res: Dict[str, Any], title: str = "NX789J Camera Live
                 f"resident_threads={dg_blk.get('resident_threads')}",
             ]
             lines.append(f"| `cam3ad --diag-json` | `{' '.join(dg_parts)}` |")
+            if dg_blk.get("daemon_m3_status_ok") is True:
+                lm3_parts = [
+                    f"mfnr={dg_blk.get('daemon_mfnr_ready')}",
+                    f"hdr={dg_blk.get('daemon_hdr_ready')}",
+                    f"udc={dg_blk.get('daemon_udc_ready')}",
+                    f"rss_kb={dg_blk.get('daemon_cur_rss_kb')}",
+                    f"svm_live_kb={dg_blk.get('daemon_svm_live_kb')}",
+                    f"mf_shots={dg_blk.get('daemon_mf_shots')}",
+                ]
+                lines.append(f"| `cam3ad live M3` | `{' '.join(lm3_parts)}` |")
 
     if isinstance(res.get("checks"), list) and res["checks"]:
         lines.extend(["", "## Contract Invariants", "| Check | Result | Detail |", "| --- | :---: | --- |"])
@@ -1935,6 +1992,16 @@ def render_report_html(res: Dict[str, Any], title: str = "NX789J Camera Live Hea
                 f"resident_threads={dg_blk.get('resident_threads')}",
             ]
             t_rows.append(f"<tr><td><code>cam3ad --diag-json</code></td><td><code>{esc(' '.join(dg_kv))}</code></td></tr>")
+            if dg_blk.get("daemon_m3_status_ok") is True:
+                lm3_kv = [
+                    f"mfnr={dg_blk.get('daemon_mfnr_ready')}",
+                    f"hdr={dg_blk.get('daemon_hdr_ready')}",
+                    f"udc={dg_blk.get('daemon_udc_ready')}",
+                    f"rss_kb={dg_blk.get('daemon_cur_rss_kb')}",
+                    f"svm_live_kb={dg_blk.get('daemon_svm_live_kb')}",
+                    f"mf_shots={dg_blk.get('daemon_mf_shots')}",
+                ]
+                t_rows.append(f"<tr><td><code>cam3ad live M3</code></td><td><code>{esc(' '.join(lm3_kv))}</code></td></tr>")
         if res.get("diag_probe_status"):
             t_rows.append(f"<tr><td><code>diag_probe_status</code></td><td><code>{esc(res.get('diag_probe_status'))}</code></td></tr>")
         sections.append(

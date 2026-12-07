@@ -4199,6 +4199,187 @@ class TestEvalIQ(unittest.TestCase):
             self.assertNotIn("http://", ht)
             self.assertNotIn("https://", ht)
 
+    def test_89_verify_cam_live_wave9_live_m3_memory_watermarks_and_guards(self) -> None:
+        import verify_cam_live as vcl
+
+        ping, stats, ps, crashes, log, prof = vcl._make_fixture("post-capture")
+        diag_w9 = {
+            "schema": "nx789j.cam3ad.diag.v1",
+            "readonly": True,
+            "status": 0,
+            "arch": "arm64",
+            "neon_enabled": True,
+            "neon_kernels": 11,
+            "max_workers": 4,
+            "job_pool_supported": True,
+            "resident_threads": 0,
+            "svm_cache_bytes": 0,
+            "ocl_kernels": 32,
+            "m3_ready": True,
+            "m4_ready": True,
+            "jetsam_soft_mb": 384,
+            "jetsam_hard_mb": 512,
+            "daemon_ping_ok": True,
+            "daemon_m3_status_ok": True,
+            "daemon_mfnr_ready": 1,
+            "daemon_hdr_ready": 1,
+            "daemon_udc_ready": 1,
+            "daemon_cur_rss_kb": 185000,
+            "daemon_svm_live_kb": 0,
+            "daemon_mf_shots": 12,
+        }
+        res_ok = vcl.verify_camera_live(
+            ping, stats, ps, crashes, log, expect_profile=prof, diag_json_text=json.dumps(diag_w9)
+        )
+        self.assertEqual(res_ok["verdict"], "PASS", res_ok)
+        chk_names = {c["name"] for c in res_ok["checks"]}
+        self.assertIn("cam3ad_diag_live_daemon_memory_ok", chk_names)
+        md = vcl.render_report_markdown(res_ok)
+        ht = vcl.render_report_html(res_ok)
+        self.assertIn("cam3ad live M3", md)
+        self.assertIn("rss_kb=185000", md)
+        self.assertIn("cam3ad live M3", ht)
+        self.assertIn("mf_shots=12", ht)
+
+        # Negative guards: idle SVM leak, RSS > jetsam_soft_mb, M3 capability dropped
+        for mut in (
+            {"daemon_svm_live_kb": 24576},
+            {"daemon_cur_rss_kb": 420000},
+            {"daemon_mfnr_ready": 0},
+            {"daemon_hdr_ready": 0},
+            {"daemon_udc_ready": 0},
+        ):
+            r_bad = vcl.verify_camera_live(
+                ping, stats, ps, crashes, log, expect_profile=prof, diag_json_text=json.dumps(dict(diag_w9, **mut))
+            )
+            self.assertEqual(r_bad["verdict"], "FAIL", f"Guard missed {mut}")
+
+    def test_90_verify_cam_live_compare_wave9_neon11_improvement_and_rss_spike(self) -> None:
+        import verify_cam_live as vcl
+
+        ping, stats, ps, crashes, log, prof = vcl._make_fixture("post-capture")
+        d_w8 = {
+            "schema": "nx789j.cam3ad.diag.v1", "readonly": True, "status": 0, "arch": "arm64",
+            "neon_enabled": True, "neon_kernels": 6, "max_workers": 4, "job_pool_supported": True,
+            "resident_threads": 0, "svm_cache_bytes": 0, "ocl_kernels": 32,
+            "m3_ready": True, "m4_ready": True, "jetsam_soft_mb": 384, "jetsam_hard_mb": 512,
+            "daemon_m3_status_ok": True, "daemon_mfnr_ready": 1, "daemon_hdr_ready": 1, "daemon_udc_ready": 1,
+            "daemon_cur_rss_kb": 140000, "daemon_svm_live_kb": 0, "daemon_mf_shots": 4,
+        }
+        d_w9 = dict(d_w8, neon_kernels=11, daemon_cur_rss_kb=185000, daemon_mf_shots=12)
+        base_r = vcl.verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof, diag_json_text=json.dumps(d_w8))
+        cand_r = vcl.verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof, diag_json_text=json.dumps(d_w9))
+
+        diff_up = vcl.compare_camera_reports(base_r, cand_r)
+        self.assertEqual(diff_up["verdict"], "PASS", diff_up)
+        self.assertIn("DIAG_NEON_KERNELS(6->11)", diff_up["improvements"])
+        self.assertIn("DIAG_WAVE9_NEON_11PLUS(6->11)", diff_up["improvements"])
+
+        # Regressions vs Wave 9 baseline: NEON downgrade, +160MiB RSS spike, SVM leak, HDR lost
+        for mut in (
+            {"neon_kernels": 6},
+            {"daemon_cur_rss_kb": 340000},
+            {"daemon_svm_live_kb": 8192},
+            {"daemon_hdr_ready": 0},
+        ):
+            bad_r = vcl.verify_camera_live(
+                ping, stats, ps, crashes, log, expect_profile=prof, diag_json_text=json.dumps(dict(d_w9, **mut))
+            )
+            d_bad = vcl.compare_camera_reports(cand_r, bad_r)
+            self.assertEqual(d_bad["verdict"], "REGRESSED", f"Diff missed {mut}")
+
+    def test_91_fleet_live_digest_md_compact_pass_and_attention_items(self) -> None:
+        import fleet_dashboard as fd
+
+        green_in, deg_in, _ = fd._make_offline_fleet_fixtures()
+        f_ok = fd.build_fleet_summary(green_in)
+        f_ok["wave_name"] = "v58-w28"
+        f_ok["live_com7_runs"] = [
+            {"tag": "scripts/cam_eval/verify_cam_live.py:com7", "schema": "nx789j.cam.verify.v1", "verdict": "PASS", "rc": 0, "attempts": 1, "retried": False, "elapsed_ms": 620, "error_summary": "ok"},
+            {"tag": "userland/cc_fan/verify_cc_fan_live.py:com7", "schema": "nx789j.fan.verify.v1", "verdict": "PASS", "rc": 0, "attempts": 2, "retried": True, "elapsed_ms": 940, "error_summary": "ok"},
+        ]
+        f_ok["live_com7_summary"] = fd.summarize_live_com7_runs(f_ok["live_com7_runs"])
+
+        with tempfile.TemporaryDirectory(prefix="test_digest_") as td:
+            bdir = pathlib.Path(td) / "bundle"
+            man = fd.export_morning_bundle(fleet=f_ok, bundle_dir=bdir, wave_name="v58-w28")
+            self.assertTrue(man["self_verify_ok"])
+            self.assertIn("7/7 PASS", man["self_verify_summary"])
+            self.assertTrue((bdir / "live_digest.md").is_file())
+
+            dig = fd.render_live_digest_markdown(f_ok, bundle_manifest=man)
+            self.assertNotIn("\r", dig)
+            self.assertLessEqual(len(dig.splitlines()), 14)
+            self.assertIn("COM7 Live KPI", dig)
+            self.assertIn("COM7 Clean PASS (1)", dig)
+            self.assertIn("[RETRIED-PASS]", dig)
+            self.assertIn("0 P0/P1", dig)
+            self.assertIn("verify=7/7 PASS", dig)
+
+            bres = fd.verify_morning_bundle(bdir, require_pass=True)
+            self.assertEqual(bres["verdict"], "PASS", bres)
+
+        f_bad = fd.build_fleet_summary(deg_in)
+        dig_bad = fd.render_live_digest_markdown(f_bad)
+        self.assertIn("Blockers (", dig_bad)
+        self.assertIn("P0_CRITICAL", dig_bad)
+
+    def test_92_fleet_run_live_com7_and_export_bundle_with_digest_e2e(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_live_bundle_e2e_") as td:
+            tdp = pathlib.Path(td)
+            repo = tdp / "repo"
+            (repo / "scripts" / "host").mkdir(parents=True)
+            (repo / "scripts" / "host" / "hot.py").write_text("# stub\n", encoding="utf-8")
+            (repo / "scripts" / "verify_cam_mock_live.py").write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--com7')\n"
+                "ap.add_argument('--hot-py')\n"
+                "ap.add_argument('--timeout')\n"
+                "ap.add_argument('--json', action='store_true')\n"
+                "ap.parse_args()\n"
+                "print(json.dumps({'schema': 'nx789j.cam.verify.v1', 'verdict': 'PASS', 'readonly': True, 'checks_passed': 14, 'checks_failed': 0}))\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "verify_fan_mock_live.py").write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--com7')\n"
+                "ap.add_argument('--hot-py')\n"
+                "ap.add_argument('--timeout')\n"
+                "ap.add_argument('--json', action='store_true')\n"
+                "ap.parse_args()\n"
+                "print(json.dumps({'schema': 'nx789j.fan.verify.v1', 'verdict': 'PASS', 'readonly': True, 'checks_passed': 16, 'checks_failed': 0}))\n",
+                encoding="utf-8",
+            )
+            bdir = tdp / "live_bundle"
+            d_md = tdp / "digest.md"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--run-live-com7", "COM7", "--com7-retries", "1", "--inter-job-delay-ms", "0",
+                    "--repo-root", str(repo), "--wave-name", "v58-w28-live",
+                    "--export-bundle", str(bdir), "--live-digest-md", str(d_md),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("verify=7/7 PASS", r.stdout)
+            d_txt = d_md.read_text(encoding="utf-8")
+            self.assertNotIn("\r", d_txt)
+            self.assertIn("COM7 Live KPI", d_txt)
+            self.assertIn("2/2 PASS", d_txt)
+            self.assertIn("Signed Bundle", d_txt)
+            self.assertIn("verify=7/7 PASS", d_txt)
+            man = json.loads((bdir / "bundle_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(man["live_com7_summary"]["jobs_pass"], 2)
+            rv = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(bdir), "--require-pass"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)
