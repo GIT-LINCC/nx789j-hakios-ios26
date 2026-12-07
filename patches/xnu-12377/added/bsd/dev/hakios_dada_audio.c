@@ -194,6 +194,9 @@ struct hakios_dada_mic_hw_plan {
 
 #define HAKIOS_AEC_TAPS         64u
 #define HAKIOS_AEC_DTD_HOLD     480u    /* 10 ms @ 48 kHz double-talk freeze hold */
+#define HAKIOS_AEC_MIN_ENERGY   65536LL /* far-end energy floor (RMS >= 32 over 64 taps) */
+#define HAKIOS_AEC_MAX_DW       4096    /* single-sample Q15 weight delta clamp (anti-burst) */
+#define HAKIOS_AEC_DIV_STREAK   32u     /* 0.67 ms consecutive divergence window before guard */
 
 struct hakios_dada_aec_state {
 	int32_t  w[HAKIOS_AEC_TAPS];    /* Q15 adaptive FIR weights (clamped [-65536, 65536]) */
@@ -206,6 +209,10 @@ struct hakios_dada_aec_state {
 	uint64_t frames_processed;
 	uint64_t near_energy_acc;       /* sum of |near| for integer ERLE telemetry */
 	uint64_t err_energy_acc;        /* sum of |err|  for integer ERLE telemetry */
+	uint32_t div_guard_triggers;    /* Wave-16: divergence protection & weight pullback count */
+	uint32_t div_bad_streak;        /* consecutive samples where |err| envelope > 1.25*|near| */
+	uint32_t near_win_env;          /* Q0 short-window |near| envelope (shift-IIR tau ~32) */
+	uint32_t err_win_env;           /* Q0 short-window |err|  envelope (shift-IIR tau ~32) */
 };
 
 void hakios_dada_voice_params_for(uint32_t mode, struct hakios_dada_voice_params *out);
@@ -215,6 +222,8 @@ bool hakios_dada_amp_should_power_on(uint32_t mode, bool amps_on, bool given_up,
 bool hakios_dada_amp_should_power_off(uint32_t mode, bool amps_on,
     uint64_t now_ticks, uint64_t sounded_ticks, uint64_t quiet_window_ticks);
 bool hakios_dada_mic_should_teardown(uint32_t mode, bool keep_warm, bool up, uint32_t wants, bool quiescing);
+uint32_t hakios_dada_mic_up_retry_plan(uint32_t consecutive_fails, uint32_t wants, bool quiescing,
+    uint32_t *backoff_ms_out);
 uint64_t hakios_dada_mring_adjust_read(uint32_t mode, uint64_t written, uint64_t *read_pos,
     bool *primed, uint64_t *skipped, uint64_t *dry, uint64_t want);
 void hakios_dada_audio_plan_route(uint32_t route, uint32_t vmode, struct hakios_dada_route_plan *out);
@@ -345,6 +354,32 @@ hakios_dada_mic_should_teardown(uint32_t mode, bool keep_warm, bool up, uint32_t
 	}
 	hakios_dada_voice_params_for(mode, &vp);
 	return !vp.hold_mic_warm_dtx;
+}
+
+/*
+ * Wave-16 WCD9395 cold-start retry & self-healing backoff planner:
+ *   - Return 0: stop retrying (quiescing or client already closed / wants==0 -> reset fails).
+ *   - Return 1: retry after *backoff_ms_out (200 ms -> 500 ms bounded backoff for transient PRM/SWR busy).
+ *   - Return 2: wait passively until all clients close (wants==0) and then reset mic_up_fails=0 so
+ *     the kernel mic_ios_thread NEVER permanently kills itself on a transient 3x bring-up failure.
+ */
+uint32_t
+hakios_dada_mic_up_retry_plan(uint32_t consecutive_fails, uint32_t wants, bool quiescing,
+    uint32_t *backoff_ms_out)
+{
+	if (backoff_ms_out != NULL) {
+		*backoff_ms_out = 0u;
+	}
+	if (quiescing || wants == 0u) {
+		return 0u;
+	}
+	if (consecutive_fails >= 3u) {
+		return 2u;
+	}
+	if (backoff_ms_out != NULL) {
+		*backoff_ms_out = (consecutive_fails <= 1u) ? 200u : 500u;
+	}
+	return 1u;
 }
 
 uint64_t
@@ -578,10 +613,38 @@ hakios_dada_aec_process(struct hakios_dada_aec_state *st, const struct redwood_a
 		int32_t y_hat = (int32_t)redwood_dsp_rshift_sym(acc, 15u);
 		int32_t err = d - y_hat;
 		int16_t err16 = sat_i16(err);
-		near_inout[n] = err16;
 
 		int32_t near_abs = d < 0 ? -d : d;
 		int32_t err_abs = err16 < 0 ? -(int32_t)err16 : (int32_t)err16;
+
+		/*
+		 * 2b. Wave-16 Divergence Guard (pure integer shift-IIR tau ~32 samples = 0.67 ms):
+		 *     if adaptive residual sustains > 1.25 * near_in + 512 during far-end playback
+		 *     (acoustic path jump or missed intense double-talk), fall back cleanly to raw
+		 *     near-end PCM and halve FIR weights so speakerphone NEVER howls or amplifies echo.
+		 */
+		st->near_win_env = (uint32_t)((int32_t)st->near_win_env +
+		    (((int32_t)near_abs - (int32_t)st->near_win_env) >> 5));
+		st->err_win_env = (uint32_t)((int32_t)st->err_win_env +
+		    (((int32_t)err_abs - (int32_t)st->err_win_env) >> 5));
+		if (far_peak > 64 &&
+		    st->err_win_env > st->near_win_env + (st->near_win_env >> 2) + 512u) {
+			if (++st->div_bad_streak >= HAKIOS_AEC_DIV_STREAK) {
+				for (uint32_t k = 0; k < HAKIOS_AEC_TAPS; k++) {
+					st->w[k] = (int32_t)redwood_dsp_rshift_sym((int64_t)st->w[k], 1u);
+				}
+				st->dtd_hold = HAKIOS_AEC_DTD_HOLD;
+				st->div_guard_triggers++;
+				st->div_bad_streak = 0u;
+				st->err_win_env = st->near_win_env;
+				err16 = sat_i16(d);
+				err_abs = err16 < 0 ? -(int32_t)err16 : (int32_t)err16;
+			}
+		} else {
+			st->div_bad_streak = 0u;
+		}
+
+		near_inout[n] = err16;
 		st->near_energy_acc += (uint64_t)near_abs;
 		st->err_energy_acc += (uint64_t)err_abs;
 		st->frames_processed++;
@@ -598,11 +661,15 @@ hakios_dada_aec_process(struct hakios_dada_aec_state *st, const struct redwood_a
 				st->dtd_hold--;
 			}
 		} else {
+			/* Decay DTD hold across far-end silence pauses so adaptation unfreezes cleanly. */
+			if (st->dtd_hold > 0u) {
+				st->dtd_hold--;
+			}
 			continue; /* far-end silent: skip adaptation to preserve converged weights */
 		}
 
-		/* 4. Normalized LMS adaptation (Q15 weights with tiny leak, single 64-bit sdiv) */
-		if (st->dtd_hold == 0u) {
+		/* 4. Normalized LMS adaptation (Q15 weights with tiny leak, energy floor & delta clamp) */
+		if (st->dtd_hold == 0u && energy >= HAKIOS_AEC_MIN_ENERGY) {
 			int64_t denom_s7 = (energy + (1LL << 22)) >> 7; /* >= 32768, guaranteed non-zero */
 			int64_t scale = 1LL << (24u - step_shift);
 			int64_t step_q24 = ((int64_t)err16 * scale) / denom_s7;
@@ -611,6 +678,11 @@ hakios_dada_aec_process(struct hakios_dada_aec_state *st, const struct redwood_a
 			for (uint32_t k = 0; k < HAKIOS_AEC_TAPS; k++) {
 				int32_t xk = (int32_t)st->x[idx];
 				int32_t dw = (int32_t)redwood_dsp_rshift_sym(step_q24 * (int64_t)xk, 16u);
+				if (dw > HAKIOS_AEC_MAX_DW) {
+					dw = HAKIOS_AEC_MAX_DW;
+				} else if (dw < -HAKIOS_AEC_MAX_DW) {
+					dw = -HAKIOS_AEC_MAX_DW;
+				}
 				int32_t leak = (int32_t)redwood_dsp_rshift_sym((int64_t)st->w[k], 15u);
 				int32_t wk = st->w[k] - leak + dw;
 
@@ -1155,6 +1227,17 @@ ref_ring_clear(void)
 	ref_written += REF_RING_FRAMES;
 	lck_spin_unlock(&ref_lock);
 	__atomic_store_n(&ref_active, 0u, __ATOMIC_RELEASE);
+}
+
+static void
+ref_ring_resync_cursor(uint64_t *cursor)
+{
+	if (cursor == NULL) {
+		return;
+	}
+	lck_spin_lock(&ref_lock);
+	*cursor = ref_written;
+	lck_spin_unlock(&ref_lock);
 }
 
 static void
@@ -3815,8 +3898,11 @@ static int
 mic_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
 	__atomic_add_fetch(&mic_closes, 1u, __ATOMIC_RELAXED);
-	__atomic_and_fetch(&mic_ios_wants, ~MIC_WANT_DEV, __ATOMIC_ACQ_REL);
+	uint32_t rem = __atomic_and_fetch(&mic_ios_wants, ~MIC_WANT_DEV, __ATOMIC_ACQ_REL);
 	wakeup(&mic_event);
+	if (rem == 0u) {
+		wakeup((void *)(uintptr_t)&mic_ios_wants);
+	}
 	return 0;
 }
 
@@ -3878,13 +3964,26 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 		if (!up) {
 			up = mic_swr_up(&plan);
 			if (!up) {
+				uint32_t backoff_ms = 0u;
+				uint32_t wants_now = __atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE);
+				uint32_t act;
+
 				mic_up_fails++;
-				say("mic: the microphone's path did not come up (attempt %u/3): iOS hears silence\n", mic_up_fails);
-				if (mic_up_fails >= 3) {
-					return;
-				}
-				for (unsigned w = 0; w < 20 && __atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing; w++) {
-					delay_for_interval(100, NSEC_PER_MSEC);
+				act = hakios_dada_mic_up_retry_plan(mic_up_fails, wants_now, mic_quiescing, &backoff_ms);
+				say("mic: the microphone's path did not come up (attempt %u/3, act=%u): iOS hears silence\n",
+				    mic_up_fails, act);
+				if (act == 2u) {
+					/* Self-healing park: wait for all clients to close so next open retries cleanly. */
+					while (__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) != 0u && !mic_quiescing) {
+						(void)tsleep((void *)(uintptr_t)&mic_ios_wants, PZERO, "micfail",
+						    MAX(1, (int)(200 * hz / 1000)));
+					}
+					mic_up_fails = 0u;
+				} else if (act == 1u && backoff_ms > 0u) {
+					(void)tsleep((void *)(uintptr_t)&mic_ios_wants, PZERO, "micretry",
+					    MAX(1, (int)(backoff_ms * (uint32_t)hz / 1000u)));
+				} else if (wants_now == 0u) {
+					mic_up_fails = 0u;
 				}
 				continue;
 			}
@@ -3892,14 +3991,11 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 			up_hw_ch = plan.channels;
 			applied_pri = plan.primary_amic;
 			applied_sec = plan.secondary_amic;
-			mic_select_amic_pair(plan.primary_amic, plan.secondary_amic, plan.channels);
-			if (swr_broken) {
-				say("mic: AMIC%u/%u select failed: rolling back\n", plan.primary_amic, plan.secondary_amic);
-				mic_swr_down();
-				up = false;
-				up_hw_ch = 0;
-				continue;
-			}
+			/*
+			 * Wave-16: mic_swr_up(&plan) already programmed WCD_TX_NEW_CH12_MUX to
+			 * plan.wcd_ch12_mux and waited >156 ms for TX macro / HPF settle; skip
+			 * redundant mic_select_amic_pair() (+150 ms) on cold start.
+			 */
 			say("mic: the path is up (ch=%u, AMIC%u%s%u)\n", plan.channels, plan.primary_amic,
 			    plan.channels >= 2u ? "+AMIC" : " secondary=", plan.secondary_amic);
 		} else if (applied_pri != plan.primary_amic || applied_sec != plan.secondary_amic) {
@@ -3937,6 +4033,9 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 		__atomic_store_n(&mring_dma_host_time, mach_absolute_time(), __ATOMIC_RELEASE);
 		__atomic_store_n(&mic_done, 0u, __ATOMIC_RELEASE);
 		hakios_dada_aec_reset(&aec_state);
+		ref_ring_resync_cursor(&ref_aec_read);
+		bool aec_was_active = false;
+		uint32_t aec_last_route = REDWOOD_AUDIO_ROUTE_SPEAKER;
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
 		say("mic: iOS records (%u, ch=%u): the graphs started in %llu ms\n",
 		    mic_recordings, plan.channels, ns / NSEC_PER_MSEC);
@@ -3987,6 +4086,12 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 					    __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE), &rp);
 					run_aec = (aec_now.enable != 0u || cfg.aec_enable != 0u) && rp.local_amp_allowed;
 					if (run_aec) {
+						if (!aec_was_active || rp.route != aec_last_route) {
+							hakios_dada_aec_reset(&aec_state);
+							ref_ring_resync_cursor(&ref_aec_read);
+							aec_was_active = true;
+							aec_last_route = rp.route;
+						}
 						uint32_t got_ref = ref_ring_pull_mono(aec_ref_tmp, nframes, &ref_aec_read);
 
 						if (got_ref < nframes) {
@@ -3994,6 +4099,8 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 							    (size_t)(nframes - got_ref) * sizeof(int16_t));
 						}
 						aec_now.enable = 1u;
+					} else if (aec_was_active) {
+						aec_was_active = false;
 					}
 					if (plan.channels >= 2u) {
 						bool beam_aec = (run_aec && cfg.mode == REDWOOD_MIC_MODE_DUAL_BEAM);
@@ -4107,8 +4214,10 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 			uint32_t rmode_now = __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);
 			struct hakios_dada_route_plan rp_idle;
 
-			for (unsigned w = 0; w < 200 && !__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing; w++) {
-				delay_for_interval(10, NSEC_PER_MSEC);
+			/* Event-driven 2000 ms idle grace: single sleep instead of 200 x 10 ms polling wakes. */
+			if (!__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing) {
+				(void)tsleep((void *)(uintptr_t)&mic_ios_wants, PZERO, "micgrace",
+				    MAX(1, (int)(2000 * hz / 1000)));
 			}
 			vmode_now = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
 			rmode_now = __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);

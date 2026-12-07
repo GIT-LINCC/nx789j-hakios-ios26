@@ -558,6 +558,7 @@ struct hakios_dada_aec_state {
 	int32_t hpf_x1, hpf_y1;
 	uint32_t dtd_hold, dtd_triggers;
 	uint64_t frames_processed, near_energy_acc, err_energy_acc;
+	uint32_t div_guard_triggers, div_bad_streak, near_win_env, err_win_env;
 };
 
 extern void hakios_dada_voice_params_for(uint32_t mode, struct hakios_dada_voice_params *out);
@@ -567,6 +568,8 @@ extern bool hakios_dada_amp_should_power_on(uint32_t mode, bool amps_on, bool gi
 extern bool hakios_dada_amp_should_power_off(uint32_t mode, bool amps_on,
     uint64_t now_ticks, uint64_t sounded_ticks, uint64_t quiet_window_ticks);
 extern bool hakios_dada_mic_should_teardown(uint32_t mode, bool keep_warm, bool up, uint32_t wants, bool quiescing);
+extern uint32_t hakios_dada_mic_up_retry_plan(uint32_t consecutive_fails, uint32_t wants, bool quiescing,
+    uint32_t *backoff_ms_out);
 extern uint64_t hakios_dada_mring_adjust_read(uint32_t mode, uint64_t written, uint64_t *read_pos,
     bool *primed, uint64_t *skipped, uint64_t *dry, uint64_t want);
 extern void hakios_dada_audio_plan_route(uint32_t route, uint32_t vmode, struct hakios_dada_route_plan *out);
@@ -1370,6 +1373,86 @@ main(void)
 		printf("  [PASS] Wave-15 zero-pop local->external amp-off de-pop gate verified\n");
 	}
 
+	/* 13. Wave-16: WCD9395 self-healing cold-start backoff + Q15 NLMS AEC DTD/low-energy/divergence guard */
+	{
+		/* 13a. hakios_dada_mic_up_retry_plan(): bounded 200ms -> 500ms -> passive wait (never kills mic thread) */
+		uint32_t bms = 999u;
+		assert(hakios_dada_mic_up_retry_plan(1u, 1u, false, &bms) == 1u && bms == 200u);
+		assert(hakios_dada_mic_up_retry_plan(2u, 1u, false, &bms) == 1u && bms == 500u);
+		assert(hakios_dada_mic_up_retry_plan(3u, 1u, false, &bms) == 2u && bms == 0u);
+		assert(hakios_dada_mic_up_retry_plan(7u, 1u, false, &bms) == 2u && bms == 0u);
+		assert(hakios_dada_mic_up_retry_plan(3u, 0u, false, &bms) == 0u && bms == 0u);
+		assert(hakios_dada_mic_up_retry_plan(1u, 2u, true,  &bms) == 0u && bms == 0u);
+		assert(hakios_dada_mic_up_retry_plan(1u, 1u, false, NULL) == 1u);
+
+		/* 13b. Far-end silence DTD hold countdown (previously froze dtd_hold during quiet gaps) */
+		struct hakios_dada_aec_state w16_st;
+		struct redwood_aec_config w16_ac = { .enable = 1u, .hpf_enable = 0u, .step_shift = 2u, .dtd_thresh_q8 = 218u };
+		hakios_dada_aec_reset(&w16_st);
+		w16_st.dtd_hold = 480u;
+		int16_t zfar[480], nsp[480];
+		memset(zfar, 0, sizeof(zfar));
+		for (int i = 0; i < 480; i++) nsp[i] = (int16_t)((i & 1) ? 4000 : -4000);
+		hakios_dada_aec_process(&w16_st, &w16_ac, zfar, nsp, 480u);
+		assert(w16_st.dtd_hold == 0u);
+
+		/* 13c. Low far-end energy floor (< 65536): single-tap weak spike MUST NOT corrupt converged weights */
+		hakios_dada_aec_reset(&w16_st);
+		w16_st.w[4] = 16384; /* +0.50 Q15 */
+		int32_t w_ref[HAKIOS_AEC_TAPS];
+		memcpy(w_ref, w16_st.w, sizeof(w_ref));
+		int16_t weak_far[128], burst_near[128];
+		memset(weak_far, 0, sizeof(weak_far));
+		for (int i = 0; i < 128; i++) {
+			/* Single sparse 80-LSB spike -> energy = 6400 < 65536 even though far_peak = 80 > 64 */
+			weak_far[i] = (i == 64) ? 80 : 0;
+			burst_near[i] = 40;
+		}
+		hakios_dada_aec_process(&w16_st, &w16_ac, weak_far, burst_near, 128u);
+		assert(memcmp(w_ref, w16_st.w, sizeof(w_ref)) == 0);
+
+		/* 13d. Divergence guard: converged +0.5 echo path (default step_shift=3) has 0 false trips during
+		 *      normal echo convergence, then sudden polarity inversion -> guard halves weights and
+		 *      falls back cleanly to raw near-end PCM without howling/amplifying echo! */
+		struct redwood_aec_config w16_def = { .enable = 1u, .hpf_enable = 0u, .step_shift = 3u, .dtd_thresh_q8 = 218u };
+		hakios_dada_aec_reset(&w16_st);
+		enum { W16_N = 960 * 6 };
+		static int16_t w16_far[W16_N];
+		static int16_t w16_near[W16_N];
+		uint32_t w16_lfsr = 0xbeefu;
+		for (int i = 0; i < W16_N; i++) {
+			w16_lfsr = (w16_lfsr >> 1) ^ (-(int32_t)(w16_lfsr & 1u) & 0xb400u);
+			w16_far[i] = (int16_t)(((int32_t)(w16_lfsr & 0x3fffu) - 8192));
+			w16_near[i] = (i >= 4) ? (int16_t)(w16_far[i - 4] / 2) : 0;
+		}
+		for (int f = 0; f < 4; f++) {
+			hakios_dada_aec_process(&w16_st, &w16_def, &w16_far[f * 960], &w16_near[f * 960], 960u);
+		}
+		assert(w16_st.w[4] > 12000 && w16_st.div_guard_triggers == 0u);
+		int32_t w4_peak = w16_st.w[4];
+		/* Sudden polarity inversion (acoustic path jump): y_hat = +0.5*x while d = -0.5*x -> |err| ~= 2*|d|! */
+		int16_t jump_near[512], jump_orig[512];
+		for (int i = 0; i < 512; i++) {
+			int32_t idx = 4 * 960 + i;
+			jump_orig[i] = (int16_t)(-(int32_t)w16_far[idx - 4] / 2);
+			jump_near[i] = jump_orig[i];
+		}
+		hakios_dada_aec_process(&w16_st, &w16_def, &w16_far[4 * 960], jump_near, 512u);
+		assert(w16_st.div_guard_triggers >= 1u);
+		assert(w16_st.w[4] <= w4_peak / 2 + 1024); /* weights pulled back smoothly */
+		/* After guard trips, tail samples fall back cleanly without runaway amplification */
+		int32_t tail_max = 0, orig_max = 0;
+		for (int i = 256; i < 512; i++) {
+			int32_t a = jump_near[i] < 0 ? -jump_near[i] : jump_near[i];
+			int32_t o = jump_orig[i] < 0 ? -jump_orig[i] : jump_orig[i];
+			if (a > tail_max) tail_max = a;
+			if (o > orig_max) orig_max = o;
+		}
+		assert(tail_max <= orig_max + (orig_max / 2) + 512);
+		printf("  [PASS] Wave-16 WCD9395 retry planner + Q15 NLMS AEC divergence guard (div_trig=%u, w4 %d->%d) verified\n",
+		    w16_st.div_guard_triggers, w4_peak, w16_st.w[4]);
+	}
+
 	printf("ALL_DAUDIO_ADV_TESTS_PASS\n");
 	return 0;
 }
@@ -1594,6 +1677,9 @@ static uint32_t g_kernel_vol_muted = 0;
 static uint32_t g_kernel_vol_calls = 0;
 static struct redwood_mic_config g_kernel_mic_cfg = { 0, 1, 1, 3, 0, 0 };
 static uint32_t g_kernel_mic_cfg_calls = 0;
+static uint32_t g_mic_open_seen_ch = 0;
+static uint32_t g_mic_open_seen_cfg_calls = 0;
+static bool g_fail_mic_cfg_ioctl = false;
 static uint32_t g_prop_changes = 0;
 static uint64_t g_clock = 1000000;
 static char g_mock_bt_audio_link[256] = "";
@@ -1627,7 +1713,13 @@ static int alloc_fd(enum fd_kind kind) {
 int host_open(const char *path, int flags) {
 	(void)flags;
 	if (strcmp(path, "/dev/redwood-audio") == 0) return alloc_fd(FD_AUDIO);
-	if (strcmp(path, "/dev/redwood-mic") == 0) return alloc_fd(FD_MIC);
+	if (strcmp(path, "/dev/redwood-mic") == 0) {
+		pthread_mutex_lock(&g_fd_mtx);
+		g_mic_open_seen_ch = g_kernel_mic_cfg.channels;
+		g_mic_open_seen_cfg_calls = g_kernel_mic_cfg_calls;
+		pthread_mutex_unlock(&g_fd_mtx);
+		return alloc_fd(FD_MIC);
+	}
 	if (strcmp(path, "/dev/dummy-reuse") == 0) return alloc_fd(FD_ADVERSARY);
 	errno = ENOENT;
 	return -1;
@@ -1732,6 +1824,11 @@ int host_ioctl(int fd, unsigned long req, ...) {
 	}
 	if (req == REDWOOD_AUDIO_SET_MIC_CONFIG) {
 		pthread_mutex_lock(&g_fd_mtx);
+		if (g_fail_mic_cfg_ioctl) {
+			pthread_mutex_unlock(&g_fd_mtx);
+			errno = EIO;
+			return -1;
+		}
 		g_kernel_mic_cfg = *(const struct redwood_mic_config *)arg;
 		g_kernel_mic_cfg_calls++;
 		pthread_mutex_unlock(&g_fd_mtx);
@@ -2594,6 +2691,52 @@ main(void)
 		    io_rd, io_wr, bt_polls, pll_steps, hfp_aec_zero);
 	}
 
+	/* 9b. Wave-16: Pre-open stereo mic_config ordering + atomic codec_hw_channels guard on ioctl failure */
+	{
+		AudioObjectPropertyAddress csrc16 = { 'scci', 'glob', 0 };
+		UInt32 imic16 = 'imic', ster16 = 'ster';
+		assert((*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc16, 0, NULL, sizeof(imic16), &imic16) == 0);
+		assert(g_kernel_mic_cfg.channels == 1u);
+
+		/* Inject ioctl failure when switching to 'ster': codec_hw_channels MUST stay 1u (no 1ch/2ch desync!) */
+		pthread_mutex_lock(&g_fd_mtx);
+		g_fail_mic_cfg_ioctl = true;
+		pthread_mutex_unlock(&g_fd_mtx);
+		assert((*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc16, 0, NULL, sizeof(ster16), &ster16) == 0);
+		assert(g_kernel_mic_cfg.channels == 1u);
+		assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0);
+		{
+			int16_t mbuf[16 * 4];
+			memset(mbuf, 0, sizeof(mbuf));
+			assert((*drv)->DoIOOperation(drv, OBJ_CODEC, OBJ_CODEC_IN, 1, 'read', 16, NULL, mbuf, NULL) == 0);
+			for (int i = 0; i < 16; i++) {
+				int16_t s = mbuf[i * 4];
+				assert(mbuf[i * 4 + 1] == s && mbuf[i * 4 + 2] == s && mbuf[i * 4 + 3] == s);
+			}
+		}
+		assert((*drv)->StopIO(drv, OBJ_CODEC, 1) == 0);
+
+		/* Re-enable ioctl: cold StartIO(OBJ_CODEC) with 'ster' MUST push 2ch config BEFORE open(/dev/redwood-mic)! */
+		pthread_mutex_lock(&g_fd_mtx);
+		g_fail_mic_cfg_ioctl = false;
+		uint32_t calls_before = g_kernel_mic_cfg_calls;
+		pthread_mutex_unlock(&g_fd_mtx);
+		assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0);
+		assert(g_mic_open_seen_cfg_calls >= calls_before + 1u && g_mic_open_seen_ch == 2u);
+		{
+			int16_t sbuf[16 * 4];
+			memset(sbuf, 0, sizeof(sbuf));
+			assert((*drv)->DoIOOperation(drv, OBJ_CODEC, OBJ_CODEC_IN, 1, 'read', 16, NULL, sbuf, NULL) == 0);
+			for (int i = 0; i < 16; i++) {
+				assert(sbuf[i * 4 + 0] == 1000 && sbuf[i * 4 + 1] == -2000);
+				assert(sbuf[i * 4 + 2] == 1000 && sbuf[i * 4 + 3] == -2000);
+			}
+		}
+		assert((*drv)->StopIO(drv, OBJ_CODEC, 1) == 0);
+		assert((*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc16, 0, NULL, sizeof(imic16), &imic16) == 0);
+		printf("  [PASS] Wave-16 HAL pre-open stereo mic_config ordering & failed-ioctl channel-stride rollback verified\n");
+	}
+
 	/* 10. Wave-12: 4-Thread 30,000-op Concurrent CoreAudio HAL Race-Freedom Stress (runs under ASan+UBSan & TSan) */
 	{
 		g_tsan_drv = drv;
@@ -2981,6 +3124,12 @@ def check_static_invariants() -> None:
     assert "hakios_dada_amp_watcher_sleep_ms_ex(" in dau
     assert "bt_pump_sleep_us_w14(" in btc
     assert "spk_ramp_crossfade" in plg
+
+    # Wave-16 WCD9395 cold-start self-healing, event-driven idle grace, AEC divergence guard & HAL stereo pre-config
+    assert "hakios_dada_mic_up_retry_plan(" in dau
+    assert '"micgrace"' in dau and "ref_ring_resync_cursor(" in dau
+    assert "HAKIOS_AEC_MIN_ENERGY" in dau and "div_guard_triggers" in dau
+    assert "bool pre_pushed = mic_config_to_kernel_locked();" in plg
 
     # redwood_audio.c ioctl forwarding for 5..13
     for tok in (

@@ -307,7 +307,21 @@ def test_static_redlines():
     obs_fn = strip_c_comments(extract_func(BT_C, "static void\nbt_h4_observe_tx_cmd("))
     assert "__atomic_store_n(&g_bt.s3_scan_en_mode, 0u" in obs_fn
 
-    print("[PASS] Static redline, s7i protection, SPMI-lock, 7-dict debug plist & Phase B1/B2/Wave-15 checks (18/18 PASS)")
+    # 19. Wave-16 BT 5.4 LE/SCO reconnect & disconnect cleanup invariants:
+    #     LE Enhanced Conn Complete v2 (0x29), Sync Conn Changed (0x2d), per-SCO tracker,
+    #     multi-disconnect burst list, blocking g_bt_lock in bt_kctl_connect, cdev close cleanup,
+    #     and BlueTool zero-link instant local route recovery.
+    assert "QCA_HCI_LE_SUB_ENH_CONN_COMP_V2" in code_only
+    assert "QCA_HCI_EVT_SYNC_CONN_CHANGED" in code_only
+    assert "struct redwood_bt_link_tracker" in code_only
+    assert "redwood_bt_filter_rx_stream_ex(" in code_only
+    assert "redwood_bt_link_tracker_saw_disconn(" in code_only
+    assert "lck_mtx_lock(&g_bt_lock);" in kctl_conn_fn and "lck_mtx_try_lock(&g_bt_lock)" not in kctl_conn_fn
+    dev_close_fn = strip_c_comments(extract_func(BT_C, "static int\nbt_dev_close("))
+    assert "bt_h4_ring_reset();" in dev_close_fn
+    assert "all_links_gone" in bt_tool_code
+
+    print("[PASS] Static redline, s7i protection, SPMI-lock, 7-dict debug plist & Phase B1/B2/Wave-15/16 checks (19/19 PASS)")
 
 
 def test_suite_protocol_and_policy():
@@ -344,9 +358,12 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static inline bool\nbt_ascii_ieq_at("),
         extract_func(BT_C, "static void\nredwood_bt_sanitize_log_name("),
         extract_func(BT_C, "static void\nredwood_bt_parse_ad_summary("),
+        extract_func(BT_C, "static bool\nbt_handle_list_contains("),
         extract_func(BT_C, "static void\nbt_handle_list_add("),
         extract_func(BT_C, "static bool\nbt_handle_list_remove("),
+        BT_C[BT_C.index("#define REDWOOD_BT_BURST_DISCONN_CAP"):BT_C.index("static void\nredwood_bt_rx_filter_clear_links(")],
         extract_func(BT_C, "static void\nredwood_bt_rx_filter_clear_links("),
+        extract_func(BT_C, "static void\nredwood_bt_filter_rx_stream_ex("),
         extract_func(BT_C, "static void\nredwood_bt_filter_rx_stream("),
         extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us("),
         extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_v26("),
@@ -384,6 +401,8 @@ def test_suite_protocol_and_policy():
 #define GENI_S_IRQ_RX_DRAIN_MASK    (GENI_S_IRQ_RX_FIFO_RD_ERR | GENI_S_IRQ_RX_FIFO_WR_ERR | \
                                      GENI_S_IRQ_RX_FIFO_WM | GENI_S_IRQ_RX_FIFO_LAST)
 #define REDWOOD_BT_H4_CMD_MAX_LEN   259u
+#define QCA_HCI_EVT_SYNC_CONN_CHANGED   0x2du
+#define QCA_HCI_LE_SUB_ENH_CONN_COMP_V2 0x29u
 #include "redwood_bt.h"
 
 ''' + "\n".join(funcs) + r'''
@@ -1434,6 +1453,89 @@ int main(void) {
         assert(bt_pump_sleep_us_w14(25000u, 0u, false, false, false, false, false, false) == 100000u);
         assert(bt_pump_sleep_us_w14(100000u, 0u, false, false, true, false, false, false) == 250000u);
         printf("[PASS] Wave-14 bt_pump_sleep_us_w14 bright-idle 50ms / detached 100-250ms / HFP<=4ms verified\n");
+    }
+
+    /* 17. Wave-16: BT 5.4 LE Enh Conn v2 (0x29), dual-SCO codec isolation, Legacy SCO CVSD clear,
+     *     multi-disconnect burst tracking, & BlueTool zero-link immediate local route recovery */
+    {
+        struct redwood_bt_rx_filter_state w16_rx;
+        struct redwood_bt_link_tracker w16_tr;
+        memset(&w16_rx, 0, sizeof(w16_rx));
+        memset(&w16_tr, 0, sizeof(w16_tr));
+
+        /* 17a. BT 5.4 LE Enhanced Connection Complete v2 (0x3e sub 0x29): handle=0x0052 across 1-byte chunks */
+        uint8_t le_v2[36];
+        memset(le_v2, 0, sizeof(le_v2));
+        le_v2[0] = 0x04u; le_v2[1] = 0x3eu; le_v2[2] = 33u;
+        le_v2[3] = 0x29u; le_v2[4] = 0x00u; le_v2[5] = 0x52u; le_v2[6] = 0x00u;
+        for (size_t i = 0; i < sizeof(le_v2); i++) {
+            redwood_bt_filter_rx_stream_ex(&w16_rx, &w16_tr, &le_v2[i], 1u);
+        }
+        assert(w16_rx.acl_handle_cnt == 1u && w16_rx.acl_handles[0] == 0x0052u);
+
+        /* 17b. Dual SCO (eSCO 0x0041 mSBC air_mode=3 + Legacy SCO 0x0042 CVSD ltype=0):
+         *      Legacy SCO clears air_mode=0 (zero stale mSBC pollution), and disconnecting 0x0042
+         *      restores surviving 0x0041 mSBC (air_mode=3); disconnecting 0x0041 first preserves CVSD! */
+        uint8_t esco41[20] = {
+            0x04, 0x2c, 0x11, 0x00, 0x41, 0x00, 1,2,3,4,5,6,
+            0x02, 0x0c, 0x02, 0x3c, 0x00, 0x3c, 0x00, 0x03
+        };
+        uint8_t lsco42[14] = {
+            0x04, 0x03, 0x0b, 0x00, 0x42, 0x00, 1,2,3,4,5,6, 0x00, 0x00
+        };
+        redwood_bt_filter_rx_stream_ex(&w16_rx, &w16_tr, esco41, sizeof(esco41));
+        assert(w16_rx.sco_handle_cnt == 1u && w16_rx.sco_air_mode == 3u && w16_rx.sco_link_type == 2u);
+        redwood_bt_filter_rx_stream_ex(&w16_rx, &w16_tr, lsco42, sizeof(lsco42));
+        assert(w16_rx.sco_handle_cnt == 2u && w16_rx.sco_air_mode == 0u && w16_rx.sco_link_type == 0u);
+        uint8_t disc41[7] = { 0x04, 0x05, 0x04, 0x00, 0x41, 0x00, 0x13 };
+        redwood_bt_filter_rx_stream_ex(&w16_rx, &w16_tr, disc41, sizeof(disc41));
+        assert(w16_rx.sco_handle_cnt == 1u && w16_rx.sco_handles[0] == 0x0042u &&
+               w16_rx.sco_air_mode == 0u && w16_rx.sco_link_type == 0u);
+        /* Re-add eSCO 0x0041, then disconnect 0x0042 -> surviving 0x0041 restores mSBC air_mode=3 */
+        redwood_bt_filter_rx_stream_ex(&w16_rx, &w16_tr, esco41, sizeof(esco41));
+        assert(w16_rx.sco_handle_cnt == 2u && w16_rx.sco_air_mode == 3u);
+        uint8_t disc42[7] = { 0x04, 0x05, 0x04, 0x00, 0x42, 0x00, 0x13 };
+        redwood_bt_filter_rx_stream_ex(&w16_rx, &w16_tr, disc42, sizeof(disc42));
+        assert(w16_rx.sco_handle_cnt == 1u && w16_rx.sco_handles[0] == 0x0041u &&
+               w16_rx.sco_air_mode == 3u && w16_rx.sco_link_type == 2u);
+
+        /* 17c. HCI Synchronous Connection Changed (0x2d) re-tracks a missing SCO handle */
+        uint8_t sync_chg[12] = { 0x04, 0x2d, 0x09, 0x00, 0x49, 0x00, 0x0c, 0x02, 0x3c, 0x00, 0x3c, 0x00 };
+        redwood_bt_filter_rx_stream_ex(&w16_rx, &w16_tr, sync_chg, sizeof(sync_chg));
+        assert(w16_rx.sco_handle_cnt == 2u && w16_rx.sco_handles[1] == 0x0049u);
+
+        /* 17d. Single-burst multi-disconnect [Disconn 0x0052][Disconn 0x0041][LE Enh Conn v2 0x0052]:
+         *      both handles captured in burst_disconn[] even when last_disconn_handle is overwritten! */
+        uint8_t burst[7 + 7 + sizeof(le_v2)];
+        uint8_t d52[7] = { 0x04, 0x05, 0x04, 0x00, 0x52, 0x00, 0x13 };
+        memcpy(burst, d52, 7u);
+        memcpy(burst + 7u, disc41, 7u);
+        memcpy(burst + 14u, le_v2, sizeof(le_v2));
+        redwood_bt_filter_rx_stream_ex(&w16_rx, &w16_tr, burst, (uint32_t)sizeof(burst));
+        assert(w16_rx.last_disconn_handle == 0x0041u);
+        assert(redwood_bt_link_tracker_saw_disconn(&w16_tr, 0x0052u));
+        assert(redwood_bt_link_tracker_saw_disconn(&w16_tr, 0x0041u));
+        assert(!redwood_bt_link_tracker_saw_disconn(&w16_tr, 0x0099u));
+        assert(w16_rx.acl_handle_cnt == 1u && w16_rx.acl_handles[0] == 0x0052u);
+
+        /* 17e. BlueTool route FSM: all physical links gone (acl=0,sco=0,iso=0,a2dp=0) exits in 0 ticks,
+         *      while connected headset (acl=1,a2dp=0) still enforces 3-tick (750 ms) anti-pop debounce! */
+        struct bt_route_fsm w16_fsm;
+        memset(&w16_fsm, 0, sizeof(w16_fsm));
+        bool w16_ap = false;
+        uint32_t w16_tgt = BT_AUDIO_ROUTE_SPEAKER;
+        struct bt_audio_link_state w16_a2dp = { .serving = 1u, .acl = 1u, .a2dp = 1u, .hint = 2u };
+        struct bt_audio_link_state w16_acl_idle = { .serving = 1u, .acl = 1u };
+        struct bt_audio_link_state w16_zero_links = { .serving = 1u };
+        bluetool_bt_audio_route_step(&w16_fsm, &w16_a2dp, BT_AUDIO_ROUTE_SPEAKER, &w16_ap, &w16_tgt);
+        assert(w16_ap && w16_tgt == BT_AUDIO_ROUTE_BT_A2DP);
+        /* Connected headset pauses A2DP (acl=1) -> debounced (no immediate switch) */
+        bluetool_bt_audio_route_step(&w16_fsm, &w16_acl_idle, BT_AUDIO_ROUTE_BT_A2DP, &w16_ap, &w16_tgt);
+        assert(!w16_ap);
+        /* Headset powers off completely (acl=0, sco=0, iso=0, a2dp=0) -> IMMEDIATE 0-tick restore! */
+        bluetool_bt_audio_route_step(&w16_fsm, &w16_zero_links, BT_AUDIO_ROUTE_BT_A2DP, &w16_ap, &w16_tgt);
+        assert(w16_ap && w16_tgt == BT_AUDIO_ROUTE_SPEAKER);
+        printf("[PASS] Wave-16 BT 5.4 LE Enh Conn v2, dual-SCO codec isolation, multi-disconn burst & 0-link route exit verified\n");
     }
 
     printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, RF-NVM, A2DP/HFP router & Stage 3 VSC/BlueTool (ASan+UBSan clean)\n");
@@ -2692,6 +2794,68 @@ int main(void) {
         printf("[PASS] Wave-14 Case 6c/6d: same-burst A2DP handle-reuse clear + HCI HW Error instant link purge verified\n");
     }
 
+    /* Case 6e (Wave-16): Same-burst [Disconn A2DP 0x0031][Disconn BLE 0x0032] clears A2DP immediately
+     * (never missed when trailing BLE disconnect overwrites last_disconn_handle!) + dual-SCO codec survival */
+    {
+        struct redwood_bt_audio_link al16;
+        uint8_t dr16[128];
+        uint8_t ev_c31[14] = { 0x04, 0x03, 0x0b, 0x00, 0x31, 0x00, 1,2,3,4,5,6, 0x01, 0x00 };
+        uint8_t ev_le32[36];
+        memset(ev_le32, 0, sizeof(ev_le32));
+        ev_le32[0] = 0x04u; ev_le32[1] = 0x3eu; ev_le32[2] = 33u;
+        ev_le32[3] = 0x29u; ev_le32[4] = 0x00u; ev_le32[5] = 0x32u; ev_le32[6] = 0x00u; /* LE Enh Conn v2 */
+        uint8_t acl_a2dp31[48];
+        memset(acl_a2dp31, 0, sizeof(acl_a2dp31));
+        acl_a2dp31[0] = QCA_HCI_PKT_ACL;
+        acl_a2dp31[1] = 0x31; acl_a2dp31[2] = 0x20;
+        acl_a2dp31[3] = 43u; acl_a2dp31[4] = 0u;
+        acl_a2dp31[5] = 39u; acl_a2dp31[6] = 0u;
+        acl_a2dp31[7] = 0x45; acl_a2dp31[8] = 0x00;
+        acl_a2dp31[9] = 0x80; acl_a2dp31[10] = 96u;
+        acl_a2dp31[21] = 0x47; acl_a2dp31[22] = 0xfc;
+
+        q_push(ev_c31, sizeof(ev_c31));
+        q_push(ev_le32, sizeof(ev_le32));
+        assert(bt_se14_pull() == sizeof(ev_c31) + sizeof(ev_le32));
+        assert(redwood_bt_sk_take(dr16, sizeof(dr16)) == sizeof(ev_c31) + sizeof(ev_le32));
+        redwood_bt_sk_put(acl_a2dp31, sizeof(acl_a2dp31));
+        redwood_bt_get_audio_link(&al16);
+        assert(al16.acl_active_cnt == 2u && al16.a2dp_active == 1u && al16.route_hint == REDWOOD_BT_ROUTE_HINT_A2DP);
+
+        /* Single RX burst: Disconn(0x0031 A2DP) followed immediately by Disconn(0x0032 BLE) */
+        uint8_t ev_d31[7] = { 0x04, 0x05, 0x04, 0x00, 0x31, 0x00, 0x13 };
+        uint8_t ev_d32[7] = { 0x04, 0x05, 0x04, 0x00, 0x32, 0x00, 0x13 };
+        q_push(ev_d31, sizeof(ev_d31));
+        q_push(ev_d32, sizeof(ev_d32));
+        assert(bt_se14_pull() == sizeof(ev_d31) + sizeof(ev_d32));
+        assert(redwood_bt_sk_take(dr16, sizeof(dr16)) == sizeof(ev_d31) + sizeof(ev_d32));
+        redwood_bt_get_audio_link(&al16);
+        assert(al16.acl_active_cnt == 0u && al16.a2dp_active == 0u && al16.route_hint == REDWOOD_BT_ROUTE_HINT_LOCAL);
+
+        /* Dual-SCO handoff: eSCO 0x0047 (mSBC) + Legacy SCO 0x0048 (CVSD) -> disconnect 0x0047 -> stays CVSD! */
+        uint8_t ev_s47[20] = { 0x04, 0x2c, 17u, 0x00, 0x47, 0x00, 1,2,3,4,5,6, 0x02, 12u, 1u, 60u, 0u, 60u, 0u, 0x03 };
+        uint8_t ev_s48[14] = { 0x04, 0x03, 11u, 0x00, 0x48, 0x00, 1,2,3,4,5,6, 0x00, 0x00 };
+        uint8_t ev_d47[7]  = { 0x04, 0x05, 4u,  0x00, 0x47, 0x00, 0x13 };
+        uint8_t ev_d48[7]  = { 0x04, 0x05, 4u,  0x00, 0x48, 0x00, 0x13 };
+        q_push(ev_s47, sizeof(ev_s47));
+        q_push(ev_s48, sizeof(ev_s48));
+        assert(bt_se14_pull() == sizeof(ev_s47) + sizeof(ev_s48));
+        assert(redwood_bt_sk_take(dr16, sizeof(dr16)) == sizeof(ev_s47) + sizeof(ev_s48));
+        redwood_bt_get_audio_link(&al16);
+        assert(al16.sco_active_cnt == 2u && al16.hfp_codec == REDWOOD_BT_HFP_CODEC_CVSD);
+        q_push(ev_d47, sizeof(ev_d47));
+        assert(bt_se14_pull() == sizeof(ev_d47));
+        assert(redwood_bt_sk_take(dr16, sizeof(dr16)) == sizeof(ev_d47));
+        redwood_bt_get_audio_link(&al16);
+        assert(al16.sco_active_cnt == 1u && al16.hfp_codec == REDWOOD_BT_HFP_CODEC_CVSD);
+        q_push(ev_d48, sizeof(ev_d48));
+        assert(bt_se14_pull() == sizeof(ev_d48));
+        assert(redwood_bt_sk_take(dr16, sizeof(dr16)) == sizeof(ev_d48));
+        redwood_bt_get_audio_link(&al16);
+        assert(al16.sco_active_cnt == 0u && al16.hfp_codec == REDWOOD_BT_HFP_CODEC_NONE);
+        printf("[PASS] Wave-16 Case 6e: same-burst multi-disconn A2DP clear + LE v2 + dual-SCO codec survival verified\n");
+    }
+
     /* Case 7: IRQ-off / panic redwood_bt_quiesce() -> ZERO sleeps, ZERO blocking locks, serving=0, BT_EN=0 */
     int spmi_ops_before = mock_spmi_lock_ops;
     int mtx_ops_before = mock_mtx_lock_ops;
@@ -3050,7 +3214,162 @@ int main(void) {
         subprocess.run(cmd, check=True, timeout=60)
         res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=90)
         if res.returncode != 0:
-            raise RuntimeError(f"{name} failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            raise RuntimeError(f"btsk_host failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        print(res.stdout.strip())
+
+
+def test_suite_bt_tsan():
+    """Wave-16 ThreadSanitizer (-fsanitize=thread) 2-thread 20,000-op concurrency test for
+    BT RX/TX H4 framing, LE/SCO link tracker, and BlueTool route FSM."""
+    clang = find_host_clang()
+    if clang.lower().endswith(".exe"):
+        return
+    funcs = [
+        extract_func(BT_C, "static inline uint16_t\nbt_le16("),
+        extract_func(BT_C, "static bool\nredwood_bt_h4_tx_step("),
+        BT_C[BT_C.index("struct redwood_bt_h4_cmd_reasm {"):BT_C.index("static bool\nredwood_bt_h4_tx_step_ex(")],
+        extract_func(BT_C, "static bool\nredwood_bt_h4_tx_step_ex("),
+        extract_func(BT_C, "static bool\nbt_handle_list_contains("),
+        extract_func(BT_C, "static void\nbt_handle_list_add("),
+        extract_func(BT_C, "static bool\nbt_handle_list_remove("),
+        BT_C[BT_C.index("#define REDWOOD_BT_BURST_DISCONN_CAP"):BT_C.index("static void\nredwood_bt_rx_filter_clear_links(")],
+        extract_func(BT_C, "static void\nredwood_bt_rx_filter_clear_links("),
+        extract_func(BT_C, "static void\nredwood_bt_filter_rx_stream_ex("),
+        extract_func(BT_C, "static uint8_t\nredwood_bt_compute_hfp_codec("),
+        extract_func(BT_C, "static uint8_t\nredwood_bt_compute_route_hint("),
+        BLUETOOL_C[BLUETOOL_C.index("enum bt_wait_action {"):BLUETOOL_C.index("static bool\nensure_kernel_bt_ready(")],
+    ]
+    code = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define REDWOOD_BT_H4_CMD_MAX_LEN   259u
+#define QCA_HCI_EVT_SYNC_CONN_CHANGED   0x2du
+#define QCA_HCI_LE_SUB_ENH_CONN_COMP_V2 0x29u
+#include "redwood_bt.h"
+
+''' + "\n".join(funcs) + r'''
+
+static pthread_mutex_t g_tsan_mtx = PTHREAD_MUTEX_INITIALIZER;
+static struct redwood_bt_rx_filter_state g_rx;
+static struct redwood_bt_link_tracker g_tr;
+static struct redwood_bt_h4_tx_state g_tx;
+static struct redwood_bt_h4_cmd_reasm g_cmd;
+static uint32_t g_a2dp_active = 0u;
+static uint16_t g_a2dp_handle = 0u;
+static uint32_t g_done_ops[2];
+
+static void *bt_tsan_rx_worker(void *arg) {
+    (void)arg;
+    for (uint32_t i = 0; i < 10000u; i++) {
+        uint16_t h = (uint16_t)(0x0010u + (i & 7u));
+        uint8_t pkt[36];
+        uint32_t plen = 0u;
+        uint32_t kind = i % 4u;
+        if (kind == 0u) {
+            memset(pkt, 0, 36u);
+            pkt[0] = 0x04u; pkt[1] = 0x3eu; pkt[2] = 33u; pkt[3] = 0x29u;
+            pkt[5] = (uint8_t)h; pkt[6] = (uint8_t)(h >> 8);
+            plen = 36u;
+        } else if (kind == 1u) {
+            uint8_t esco[20] = { 0x04, 0x2c, 17u, 0, (uint8_t)h, (uint8_t)(h >> 8), 1,2,3,4,5,6, 2u, 12u, 1u, 60u, 0, 60u, 0, (uint8_t)((i & 4u) ? 3u : 2u) };
+            memcpy(pkt, esco, 20u); plen = 20u;
+        } else if (kind == 2u) {
+            uint8_t disc[7] = { 0x04, 0x05, 4u, 0, (uint8_t)h, (uint8_t)(h >> 8), 0x13u };
+            memcpy(pkt, disc, 7u); plen = 7u;
+        } else {
+            uint8_t lsco[14] = { 0x04, 0x03, 11u, 0, (uint8_t)h, (uint8_t)(h >> 8), 1,2,3,4,5,6, 0u, 0u };
+            memcpy(pkt, lsco, 14u); plen = 14u;
+        }
+        pthread_mutex_lock(&g_tsan_mtx);
+        redwood_bt_filter_rx_stream_ex(&g_rx, &g_tr, pkt, plen);
+        if (g_a2dp_active && redwood_bt_link_tracker_saw_disconn(&g_tr, g_a2dp_handle)) {
+            g_a2dp_active = 0u;
+            g_a2dp_handle = 0u;
+        }
+        assert(g_rx.acl_handle_cnt <= REDWOOD_BT_MAX_ACL_HANDLES);
+        assert(g_rx.sco_handle_cnt <= REDWOOD_BT_MAX_SCO_HANDLES);
+        pthread_mutex_unlock(&g_tsan_mtx);
+    }
+    __atomic_store_n(&g_done_ops[0], 10000u, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void *bt_tsan_tx_fsm_worker(void *arg) {
+    (void)arg;
+    struct bt_route_fsm fsm;
+    memset(&fsm, 0, sizeof(fsm));
+    uint32_t cur_rt = BT_AUDIO_ROUTE_SPEAKER;
+    for (uint32_t i = 0; i < 10000u; i++) {
+        uint8_t cmd_rst[4] = { 0x01, 0x03, 0x0c, 0x00 };
+        uint8_t cmd_out[REDWOOD_BT_H4_CMD_MAX_LEN];
+        uint32_t span = 0u, cmd_len = 0u;
+        bool is_cmd = false, reasm = false;
+        struct bt_audio_link_state lnk;
+        memset(&lnk, 0, sizeof(lnk));
+
+        pthread_mutex_lock(&g_tsan_mtx);
+        assert(redwood_bt_h4_tx_step_ex(&g_tx, &g_cmd, cmd_rst, 2u, &span, &is_cmd, &reasm, cmd_out, &cmd_len));
+        assert(redwood_bt_h4_tx_step_ex(&g_tx, &g_cmd, cmd_rst + 2u, 2u, &span, &is_cmd, &reasm, cmd_out, &cmd_len));
+        assert(is_cmd && cmd_len == 4u);
+        if ((i & 31u) == 0u && g_rx.acl_handle_cnt > 0u) {
+            g_a2dp_active = 1u;
+            g_a2dp_handle = g_rx.acl_handles[0];
+        }
+        lnk.serving = 1u;
+        lnk.acl = g_rx.acl_handle_cnt;
+        lnk.sco = g_rx.sco_handle_cnt;
+        lnk.iso = g_rx.iso_handle_cnt;
+        lnk.a2dp = g_a2dp_active;
+        lnk.hfp_codec = redwood_bt_compute_hfp_codec(lnk.sco, g_rx.sco_air_mode);
+        lnk.hint = redwood_bt_compute_route_hint(1u, lnk.sco, lnk.a2dp);
+        pthread_mutex_unlock(&g_tsan_mtx);
+
+        bool ap = false;
+        uint32_t tgt = cur_rt;
+        bluetool_bt_audio_route_step(&fsm, &lnk, cur_rt, &ap, &tgt);
+        if (ap) cur_rt = tgt;
+        assert(cur_rt <= BT_AUDIO_ROUTE_USBC);
+    }
+    __atomic_store_n(&g_done_ops[1], 10000u, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+int main(void) {
+    pthread_t t0, t1;
+    assert(pthread_create(&t0, NULL, bt_tsan_rx_worker, NULL) == 0);
+    assert(pthread_create(&t1, NULL, bt_tsan_tx_fsm_worker, NULL) == 0);
+    assert(pthread_join(t0, NULL) == 0);
+    assert(pthread_join(t1, NULL) == 0);
+    assert(__atomic_load_n(&g_done_ops[0], __ATOMIC_ACQUIRE) == 10000u);
+    assert(__atomic_load_n(&g_done_ops[1], __ATOMIC_ACQUIRE) == 10000u);
+    printf("[PASS] Suite 5 Wave-16 2-Thread 20,000-op BT RX/TX/SCO/Route-FSM TSan stress (0 races)\n");
+    return 0;
+}
+'''
+    import os
+    with tempfile.TemporaryDirectory(prefix="t111-bt-tsan-") as td:
+        src = Path(td) / "bt_tsan.c"
+        exe = Path(td) / "bt_tsan"
+        src.write_text(code, encoding="utf-8")
+        cmd = [
+            clang, "-std=c11", "-O1", "-g", "-pthread",
+            "-fsanitize=thread", "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
+            "-I", str(BT_H_PATH.parent),
+            str(src), "-o", str(exe),
+        ]
+        subprocess.run(cmd, check=True, timeout=60)
+        tsan_env = dict(os.environ)
+        tsan_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        setarch_bin = shutil.which("setarch")
+        prefix = [setarch_bin, os.uname().machine, "-R"] if (setarch_bin and hasattr(os, "uname")) else []
+        res = subprocess.run(prefix + [str(exe)], capture_output=True, text=True, env=tsan_env, timeout=120)
+        if res.returncode != 0 or "WARNING: ThreadSanitizer" in res.stderr:
+            raise RuntimeError(f"bt_tsan failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
         print(res.stdout.strip())
 
 
@@ -3059,4 +3378,5 @@ if __name__ == "__main__":
     test_suite_protocol_and_policy()
     test_suite_fat_and_stage2_mock()
     test_suite_btsk_host()
+    test_suite_bt_tsan()
     print("ALL_BT_STAGE2_STAGE3_HOST_TESTS_PASS")

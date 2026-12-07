@@ -37,6 +37,7 @@ C_TEST = r'''
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -182,6 +183,7 @@ struct mock_cf_samplebuf {
 	CMBlockBufferRef bb;
 	CMFormatDescriptionRef fd;
 	CFMutableDictionaryRef att;
+	struct mock_cf_array att_arr;
 };
 typedef struct mock_cf_samplebuf *CMSampleBufferRef;
 
@@ -208,6 +210,11 @@ static struct mock_cf_bool g_cf_false = { { MOCK_CF_BOOLEAN, 1, true }, false };
 #define kCFBooleanFalse (&g_cf_false)
 
 static int g_cf_alloc_live = 0;
+static pthread_mutex_t g_cf_mock_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_enc_mock_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int g_enc_fd_live = 0;
+static CFTypeRef g_enc_reenter_obj = NULL;
+static uint32_t g_enc_reenter_calls = 0;
 
 static CFTypeID CFGetTypeID(CFTypeRef cf) { return ((const struct mock_cf_hdr *)cf)->tid; }
 static CFTypeID CFStringGetTypeID(void) { return MOCK_CF_STRING; }
@@ -221,7 +228,7 @@ CFRetain(CFTypeRef cf)
 {
 	if (!cf) return NULL;
 	struct mock_cf_hdr *h = (struct mock_cf_hdr *)(uintptr_t)cf;
-	if (!h->immortal) h->refcnt++;
+	if (!h->immortal) __atomic_add_fetch(&h->refcnt, 1, __ATOMIC_RELAXED);
 	return cf;
 }
 
@@ -231,10 +238,10 @@ CFRelease(CFTypeRef cf)
 	if (!cf) return;
 	struct mock_cf_hdr *h = (struct mock_cf_hdr *)(uintptr_t)cf;
 	if (h->immortal) return;
-	assert(h->refcnt > 0);
-	h->refcnt--;
-	if (h->refcnt > 0) return;
-	g_cf_alloc_live--;
+	int rem = __atomic_sub_fetch(&h->refcnt, 1, __ATOMIC_ACQ_REL);
+	assert(rem >= 0);
+	if (rem > 0) return;
+	__atomic_sub_fetch(&g_cf_alloc_live, 1, __ATOMIC_RELAXED);
 	switch (h->tid) {
 	case MOCK_CF_STRING: {
 		struct mock_cf_string *o = (struct mock_cf_string *)h;
@@ -300,15 +307,22 @@ mock_cfstr(const char *lit)
 {
 	static struct mock_cf_string pool[256];
 	static size_t used = 0;
+	pthread_mutex_lock(&g_cf_mock_mtx);
 	for (size_t i = 0; i < used; i++) {
-		if (strcmp(pool[i].s, lit) == 0) return &pool[i];
+		if (strcmp(pool[i].s, lit) == 0) {
+			CFStringRef ret = &pool[i];
+			pthread_mutex_unlock(&g_cf_mock_mtx);
+			return ret;
+		}
 	}
 	assert(used < 256);
 	pool[used].hdr.tid = MOCK_CF_STRING;
 	pool[used].hdr.refcnt = 1;
 	pool[used].hdr.immortal = true;
 	pool[used].s = (char *)(uintptr_t)lit;
-	return &pool[used++];
+	CFStringRef ret = &pool[used++];
+	pthread_mutex_unlock(&g_cf_mock_mtx);
+	return ret;
 }
 #define CFSTR(s) mock_cfstr(s)
 
@@ -350,7 +364,7 @@ CFStringCreateWithFormat(CFAllocatorRef alloc, CFDictionaryRef opts, CFStringRef
 	o->hdr.tid = MOCK_CF_STRING;
 	o->hdr.refcnt = 1;
 	o->s = strdup("IrisVTEncoder");
-	g_cf_alloc_live++;
+	__atomic_add_fetch(&g_cf_alloc_live, 1, __ATOMIC_RELAXED);
 	return o;
 }
 
@@ -371,7 +385,7 @@ CFNumberCreate(CFAllocatorRef alloc, int type, const void *val)
 		n->d = *(const double *)val;
 		n->i64 = (int64_t)n->d;
 	}
-	g_cf_alloc_live++;
+	__atomic_add_fetch(&g_cf_alloc_live, 1, __ATOMIC_RELAXED);
 	return n;
 }
 
@@ -394,7 +408,7 @@ CFDataCreate(CFAllocatorRef alloc, const uint8_t *bytes, CFIndex len)
 	d->len = (size_t)len;
 	d->bytes = malloc(d->len ? d->len : 1);
 	if (len > 0) memcpy(d->bytes, bytes, d->len);
-	g_cf_alloc_live++;
+	__atomic_add_fetch(&g_cf_alloc_live, 1, __ATOMIC_RELAXED);
 	return d;
 }
 
@@ -409,7 +423,7 @@ CFDictionaryCreateMutable(CFAllocatorRef alloc, CFIndex cap, const void *kcb, co
 	struct mock_cf_dict *d = calloc(1, sizeof(*d));
 	d->hdr.tid = MOCK_CF_DICT;
 	d->hdr.refcnt = 1;
-	g_cf_alloc_live++;
+	__atomic_add_fetch(&g_cf_alloc_live, 1, __ATOMIC_RELAXED);
 	return d;
 }
 
@@ -481,7 +495,7 @@ CFArrayCreate(CFAllocatorRef alloc, const void **vals, CFIndex cnt, const void *
 	assert(cnt >= 0 && cnt <= 32);
 	for (CFIndex i = 0; i < cnt; i++) a->items[i] = CFRetain(vals[i]);
 	a->n = (size_t)cnt;
-	g_cf_alloc_live++;
+	__atomic_add_fetch(&g_cf_alloc_live, 1, __ATOMIC_RELAXED);
 	return a;
 }
 static CFIndex CFArrayGetCount(CFArrayRef a) { return a ? (CFIndex)a->n : 0; }
@@ -558,7 +572,7 @@ CMBlockBufferCreateWithMemoryBlock(CFAllocatorRef a, void *mem, size_t len, CFAl
 	b->hdr.refcnt = 1;
 	b->buf = mem ? mem : calloc(1, len ? len : 1);
 	b->len = dlen;
-	g_cf_alloc_live++;
+	__atomic_add_fetch(&g_cf_alloc_live, 1, __ATOMIC_RELAXED);
 	*out = b;
 	return noErr;
 }
@@ -579,7 +593,7 @@ CMVideoFormatDescriptionCreateFromH264ParameterSets(CFAllocatorRef a, size_t cnt
 	fd->hdr.tid = MOCK_CF_FMTDESC;
 	fd->hdr.refcnt = 1;
 	fd->codec = kCMVideoCodecType_H264;
-	g_cf_alloc_live++;
+	__atomic_add_fetch(&g_cf_alloc_live, 1, __ATOMIC_RELAXED);
 	*out = fd;
 	return noErr;
 }
@@ -595,7 +609,7 @@ CMVideoFormatDescriptionCreateFromHEVCParameterSets(CFAllocatorRef a, size_t cnt
 	fd->hdr.refcnt = 1;
 	fd->codec = kCMVideoCodecType_HEVC;
 	if (ext) fd->ext = (CFDictionaryRef)CFRetain(ext);
-	g_cf_alloc_live++;
+	__atomic_add_fetch(&g_cf_alloc_live, 1, __ATOMIC_RELAXED);
 	*out = fd;
 	return noErr;
 }
@@ -618,7 +632,12 @@ CMSampleBufferCreateReady(CFAllocatorRef a, CMBlockBufferRef bb, CMFormatDescrip
 	sb->bb = (CMBlockBufferRef)CFRetain(bb);
 	sb->fd = (CMFormatDescriptionRef)CFRetain(fd);
 	sb->att = CFDictionaryCreateMutable(kCFAllocatorDefault, 4, NULL, NULL);
-	g_cf_alloc_live++;
+	sb->att_arr.hdr.tid = MOCK_CF_ARRAY;
+	sb->att_arr.hdr.refcnt = 1;
+	sb->att_arr.hdr.immortal = true;
+	sb->att_arr.items[0] = sb->att;
+	sb->att_arr.n = 1;
+	__atomic_add_fetch(&g_cf_alloc_live, 1, __ATOMIC_RELAXED);
 	*out = sb;
 	return noErr;
 }
@@ -627,14 +646,7 @@ static CFArrayRef
 CMSampleBufferGetSampleAttachmentsArray(CMSampleBufferRef sb, Boolean create)
 {
 	(void)create;
-	/* Return static non-owning wrapper pointing to sb->att */
-	static struct mock_cf_array arr;
-	arr.hdr.tid = MOCK_CF_ARRAY;
-	arr.hdr.refcnt = 1;
-	arr.hdr.immortal = true;
-	arr.items[0] = sb->att;
-	arr.n = 1;
-	return &arr;
+	return &sb->att_arr;
 }
 
 /* Include UAPI header */
@@ -657,7 +669,7 @@ CMDerivedObjectCreate(CFAllocatorRef alloc, const void *vtable, CFTypeID cls, CF
 	o->hdr.tid = MOCK_CF_ENCODER;
 	o->hdr.refcnt = 1;
 	o->vtable = vtable;
-	g_cf_alloc_live++;
+	__atomic_add_fetch(&g_cf_alloc_live, 1, __ATOMIC_RELAXED);
 	*out = o;
 	return noErr;
 }
@@ -675,7 +687,7 @@ VTEncoderSessionSetPixelBufferAttributes(VTEncoderSessionRef s, CFDictionaryRef 
 {
 	(void)s;
 	if (a != NULL && CFDictionaryGetValue(a, kCVPixelBufferIOSurfacePropertiesKey) != NULL) {
-		g_pb_attrs_saw_iosurface = true;
+		__atomic_store_n(&g_pb_attrs_saw_iosurface, true, __ATOMIC_RELEASE);
 	}
 	return noErr;
 }
@@ -692,7 +704,7 @@ VTEncoderSessionCreateVideoFormatDescription(VTEncoderSessionRef s, CMVideoCodec
 	fd->w = w;
 	fd->h = h;
 	if (ext) fd->ext = (CFDictionaryRef)CFRetain(ext);
-	g_cf_alloc_live++;
+	__atomic_add_fetch(&g_cf_alloc_live, 1, __ATOMIC_RELAXED);
 	*out = fd;
 	return noErr;
 }
@@ -704,6 +716,7 @@ static struct {
 	uint32_t rt_param_calls;
 	struct iris_enc_runtime_params last_rt_param;
 	uint32_t encode_calls;
+	uint32_t session_encode_calls;
 	uint32_t drain_calls;
 	bool     draining;
 	uint64_t queued_tag;
@@ -715,11 +728,23 @@ static struct {
 	CMFormatDescriptionRef last_fmt;
 } g_mock;
 
+static OSStatus iris_vt_enc_copy_property(CFTypeRef obj, CFStringRef key, CFAllocatorRef allocator, void *out_val);
+
 static OSStatus
 VTEncoderSessionEmitEncodedFrame(VTEncoderSessionRef s, VTEncodeFrameRef fref,
     OSStatus st, VTEncodeInfoFlags flags, CMSampleBufferRef sb)
 {
 	(void)s; (void)fref; (void)flags;
+	CFTypeRef re_obj = __atomic_load_n(&g_enc_reenter_obj, __ATOMIC_ACQUIRE);
+	if (re_obj != NULL) {
+		CFTypeRef pv = NULL;
+		OSStatus pst = iris_vt_enc_copy_property(re_obj, kVTCompressionPropertyKey_AverageBitRate,
+		    kCFAllocatorDefault, &pv);
+		assert(pst == noErr && pv != NULL);
+		CFRelease(pv);
+		__atomic_add_fetch(&g_enc_reenter_calls, 1u, __ATOMIC_RELAXED);
+	}
+	pthread_mutex_lock(&g_enc_mock_mtx);
 	g_mock.last_emit_status = st;
 	if (st == noErr && sb != NULL) {
 		g_mock.emitted_count++;
@@ -730,6 +755,7 @@ VTEncoderSessionEmitEncodedFrame(VTEncoderSessionRef s, VTEncodeFrameRef fref,
 		if (g_mock.last_fmt) CFRelease(g_mock.last_fmt);
 		g_mock.last_fmt = (CMFormatDescriptionRef)CFRetain(sb->fd);
 	}
+	pthread_mutex_unlock(&g_enc_mock_mtx);
 	return noErr;
 }
 
@@ -773,14 +799,24 @@ mock_pick_bs(bool is_kf, const uint8_t **bs_out, size_t *len_out)
 	}
 }
 
-static int iris_enc_sys_open(const char *p, int fl) { (void)p; (void)fl; return 77; }
-static int iris_enc_sys_close(int fd) { (void)fd; return 0; }
+static int iris_enc_sys_open(const char *p, int fl) {
+	(void)p; (void)fl;
+	__atomic_add_fetch(&g_enc_fd_live, 1, __ATOMIC_RELAXED);
+	return 77;
+}
+static int iris_enc_sys_close(int fd) {
+	(void)fd;
+	int rem = __atomic_sub_fetch(&g_enc_fd_live, 1, __ATOMIC_RELAXED);
+	assert(rem >= 0);
+	return 0;
+}
 static uint64_t iris_enc_now_us(void) { return 1000000ULL; }
 
 static int
 iris_enc_sys_ioctl(int fd, unsigned long cmd, void *arg)
 {
 	(void)fd;
+	pthread_mutex_lock(&g_enc_mock_mtx);
 	if (cmd == IRIS_IOC_GET_INFO) {
 		struct iris_device_info *in = (struct iris_device_info *)arg;
 		in->version = 1;
@@ -788,6 +824,7 @@ iris_enc_sys_ioctl(int fd, unsigned long cmd, void *arg)
 		    IRIS_INFO_ENCODER | IRIS_INFO_HEVC_MAIN10;
 		in->codecs_mask = IRIS_CODEC_MASK_HEVC | IRIS_CODEC_MASK_H264;
 		in->fw_size = 1024;
+		pthread_mutex_unlock(&g_enc_mock_mtx);
 		return 0;
 	}
 	if (cmd == IRIS_IOC_OPEN_SESSION) {
@@ -797,17 +834,22 @@ iris_enc_sys_ioctl(int fd, unsigned long cmd, void *arg)
 		sp->session_id = g_mock.open_calls;
 		g_mock.draining = false;
 		g_mock.has_queued = false;
+		g_mock.session_encode_calls = 0;
+		pthread_mutex_unlock(&g_enc_mock_mtx);
 		return 0;
 	}
 	if (cmd == IRIS_IOC_CLOSE_SESSION) {
 		g_mock.draining = false;
 		g_mock.has_queued = false;
+		g_mock.session_encode_calls = 0;
+		pthread_mutex_unlock(&g_enc_mock_mtx);
 		return 0;
 	}
 	if (cmd == IRIS_IOC_SET_ENC_PARAM) {
 		const struct iris_enc_runtime_params *rp = (const struct iris_enc_runtime_params *)arg;
 		g_mock.rt_param_calls++;
 		g_mock.last_rt_param = *rp;
+		pthread_mutex_unlock(&g_enc_mock_mtx);
 		return 0;
 	}
 	if (cmd == IRIS_IOC_ENCODE_FRAME) {
@@ -825,26 +867,31 @@ iris_enc_sys_ioctl(int fd, unsigned long cmd, void *arg)
 				ef->out_tag = g_mock.queued_tag;
 				ef->flags = IRIS_ENC_OUT_ENCODED | (g_mock.queued_kf ? IRIS_ENC_OUT_KEYFRAME : 0u);
 				g_mock.has_queued = false;
+				pthread_mutex_unlock(&g_enc_mock_mtx);
 				return 0;
 			}
 			/* Call 2 of drain: deliver EOS and clear s->draining (mirrors iris_enc_finish_drain) */
 			g_mock.draining = false;
 			ef->flags = IRIS_ENC_OUT_EOS;
 			ef->out_len = 0;
+			pthread_mutex_unlock(&g_enc_mock_mtx);
 			return 0;
 		}
 		if ((ef->flags & IRIS_ENC_FLAG_POLL) != 0) {
 			ef->flags = 0;
 			ef->out_len = 0;
+			pthread_mutex_unlock(&g_enc_mock_mtx);
 			return 0;
 		}
 		/* Normal encode frame: fail with EBUSY if previous drain never completed EOS! */
 		if (g_mock.draining) {
+			pthread_mutex_unlock(&g_enc_mock_mtx);
 			errno = EBUSY;
 			return -1;
 		}
 		g_mock.encode_calls++;
-		bool kf = ((ef->flags & IRIS_ENC_FLAG_FORCE_KEYFRAME) != 0) || (g_mock.encode_calls == 1u);
+		g_mock.session_encode_calls++;
+		bool kf = ((ef->flags & IRIS_ENC_FLAG_FORCE_KEYFRAME) != 0) || (g_mock.session_encode_calls == 1u);
 		if (g_mock.has_queued) {
 			/* 1-frame pipeline delay: emit previous frame now, queue current frame */
 			const uint8_t *bs = NULL;
@@ -861,8 +908,10 @@ iris_enc_sys_ioctl(int fd, unsigned long cmd, void *arg)
 		g_mock.queued_tag = ef->in_tag;
 		g_mock.queued_kf = kf;
 		g_mock.has_queued = true;
+		pthread_mutex_unlock(&g_enc_mock_mtx);
 		return 0;
 	}
+	pthread_mutex_unlock(&g_enc_mock_mtx);
 	errno = EINVAL;
 	return -1;
 }
@@ -1371,12 +1420,167 @@ test_wave10_encoder_fuzz_50k(void)
 	    dims_ok, annex_ok, enc_sess, enc_frames, rt_updates);
 }
 
+struct w16_enc_tsan_ctx {
+	CFTypeRef obj;
+	struct mock_cf_pixelbuf *pb;
+	volatile int stop;
+};
+
+static void *w16_enc_t_encode(void *arg) {
+	struct w16_enc_tsan_ctx *c = (struct w16_enc_tsan_ctx *)arg;
+	for (uint32_t i = 0; i < 48u && !__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE); i++) {
+		CMTime pts = { (int64_t)i, 60, 1, 0 }, dur = { 1, 60, 1, 0 };
+		VTEncodeInfoFlags fl = 0u;
+		(void)iris_vt_enc_encode_frame(c->obj, (VTEncodeFrameRef)(uintptr_t)(i + 1u),
+		    c->pb, &pts, &dur, NULL, &fl);
+		if ((i & 7u) == 0u) sched_yield();
+	}
+	return NULL;
+}
+
+static void *w16_enc_t_props(void *arg) {
+	struct w16_enc_tsan_ctx *c = (struct w16_enc_tsan_ctx *)arg;
+	for (uint32_t i = 0; i < 48u && !__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE); i++) {
+		int32_t br = 12000000 + (int32_t)(i * 100000u);
+		CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &br);
+		(void)iris_vt_enc_set_property(c->obj, kVTCompressionPropertyKey_AverageBitRate, n);
+		CFRelease(n);
+		CFTypeRef pv = NULL;
+		if (iris_vt_enc_copy_property(c->obj, kVTCompressionPropertyKey_ProfileLevel,
+		    kCFAllocatorDefault, &pv) == noErr && pv != NULL) {
+			CFRelease(pv);
+		}
+		if ((i & 15u) == 7u) {
+			(void)iris_vt_enc_complete_frames(c->obj, NULL);
+		}
+	}
+	return NULL;
+}
+
+static void *w16_enc_t_invalidate(void *arg) {
+	struct w16_enc_tsan_ctx *c = (struct w16_enc_tsan_ctx *)arg;
+	sched_yield();
+	assert(iris_vt_enc_invalidate(c->obj) == noErr);
+	__atomic_store_n(&c->stop, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void
+test_wave16_encoder_4k60_hlg_rebuild_and_tsan(void)
+{
+	/* Static 4K60 P010 scratch planes (7680 * 2160 = ~16.6 MB, zero heap churn) */
+	uint8_t *p_y = calloc(7680u, 2160u);
+	uint8_t *p_uv = calloc(7680u, 1080u);
+	assert(p_y != NULL && p_uv != NULL);
+
+	/* 1. 4K60 10-bit P010 HLG session followed by clean in-place start_session() rebuild to 1080p 8-bit SDR */
+	memset(&g_mock, 0, sizeof(g_mock));
+	CFTypeRef obj = NULL;
+	assert(iris_encoder_create_instance(kCMVideoCodecType_HEVC, kCFAllocatorDefault, &obj) == noErr && obj != NULL);
+	assert(iris_vt_enc_start_session(obj, (VTEncoderSessionRef)0x1, (CMVideoDimensions){ 3840, 2160 }, NULL) == noErr);
+	int32_t fps60 = 60;
+	CFNumberRef cf_fps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps60);
+	assert(iris_vt_enc_set_property(obj, kVTCompressionPropertyKey_ExpectedFrameRate, cf_fps) == noErr);
+	CFRelease(cf_fps);
+	assert(iris_vt_enc_set_property(obj, kVTCompressionPropertyKey_ProfileLevel, CFSTR("HEVC_Main10_AutoLevel")) == noErr);
+
+	struct mock_cf_pixelbuf *pb_hlg = make_pb(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+	    3840u, 2160u, 7680u, p_y, p_uv);
+	CFDictionarySetValue(pb_hlg->attachments, CFSTR("CVImageBufferColorPrimaries"), CFSTR("ITU_R_2020"));
+	CFDictionarySetValue(pb_hlg->attachments, CFSTR("CVImageBufferYCbCrMatrix"), CFSTR("ITU_R_2020"));
+	CFDictionarySetValue(pb_hlg->attachments, CFSTR("CVImageBufferTransferFunction"), CFSTR("ITU_R_2100_HLG"));
+	CMTime pts = { 0, 60, 1, 0 }, dur = { 1, 60, 1, 0 };
+	VTEncodeInfoFlags fl = 0u;
+	assert(iris_vt_enc_encode_frame(obj, (VTEncodeFrameRef)0x11, pb_hlg, &pts, &dur, NULL, &fl) == noErr);
+	pts.value = 1;
+	assert(iris_vt_enc_encode_frame(obj, (VTEncodeFrameRef)0x12, pb_hlg, &pts, &dur, NULL, &fl) == noErr);
+	assert(iris_vt_enc_complete_frames(obj, NULL) == noErr);
+	assert(((g_mock.last_open.color_full_range & IRIS_COLOR_SPACE_MASK) >> IRIS_COLOR_SPACE_SHIFT) == IRIS_COLOR_SPACE_BT2020_HLG);
+	assert((g_mock.last_open.color_full_range & IRIS_COLOR_FLAG_10BIT_P010) != 0u);
+	assert(g_mock.last_open.fps == 60u && g_mock.last_open.bitrate_bps >= 50000000u);
+	CFRelease(pb_hlg);
+
+	/* Rebuild SAME object for 1080p 8-bit SDR -> old 10-bit HLG state/CF props/hw session MUST be wiped cleanly! */
+	uint32_t opens_before = g_mock.open_calls;
+	assert(iris_vt_enc_start_session(obj, (VTEncoderSessionRef)0x2, (CMVideoDimensions){ 1920, 1080 }, NULL) == noErr);
+	struct mock_cf_pixelbuf *pb_sdr = make_pb(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+	    1920u, 1080u, 1920u, p_y, p_uv);
+	pts.value = 0;
+	assert(iris_vt_enc_encode_frame(obj, (VTEncodeFrameRef)0x21, pb_sdr, &pts, &dur, NULL, &fl) == noErr);
+	assert(iris_vt_enc_complete_frames(obj, NULL) == noErr);
+	assert(g_mock.open_calls == opens_before + 1u);
+	assert((g_mock.last_open.color_full_range & IRIS_COLOR_FLAG_10BIT_P010) == 0u);
+	assert(g_mock.last_open.width == 1920u && g_mock.last_open.height == 1080u);
+	CFRelease(pb_sdr);
+
+	/* Post-invalidate guards refuse all ops & never reopen FD */
+	assert(iris_vt_enc_invalidate(obj) == noErr);
+	assert(__atomic_load_n(&g_enc_fd_live, __ATOMIC_ACQUIRE) == 0);
+	assert(iris_vt_enc_start_session(obj, (VTEncoderSessionRef)0x3, (CMVideoDimensions){ 1920, 1080 }, NULL) == kVTVideoEncoderMalfunctionErr);
+	assert(iris_vt_enc_set_property(obj, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue) == kVTVideoEncoderMalfunctionErr);
+	assert(iris_vt_enc_complete_frames(obj, NULL) == kVTVideoEncoderMalfunctionErr);
+	assert(iris_vt_enc_prepare_to_encode_frames(obj) == kVTVideoEncoderMalfunctionErr);
+	assert(__atomic_load_n(&g_enc_fd_live, __ATOMIC_ACQUIRE) == 0);
+	if (g_mock.last_fmt) { CFRelease(g_mock.last_fmt); g_mock.last_fmt = NULL; }
+	iris_vt_enc_finalize(obj);
+	CFRelease(obj);
+	assert(__atomic_load_n(&g_cf_alloc_live, __ATOMIC_ACQUIRE) == 0);
+
+	/* 2. 4-thread concurrent encode + reentrant EmitEncodedFrame + props/drain + invalidate/finalize stress
+	 *    Proves ZERO deadlock, ZERO UAF, ZERO FD leak, ZERO race under ASan+UBSan+LSan & TSan! */
+	struct mock_cf_pixelbuf *pb_tsan = make_pb(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+	    640u, 360u, 1280u, p_y, p_uv);
+	CFDictionarySetValue(pb_tsan->attachments, CFSTR("CVImageBufferColorPrimaries"), CFSTR("ITU_R_2020"));
+	CFDictionarySetValue(pb_tsan->attachments, CFSTR("CVImageBufferYCbCrMatrix"), CFSTR("ITU_R_2020"));
+	CFDictionarySetValue(pb_tsan->attachments, CFSTR("CVImageBufferTransferFunction"), CFSTR("ITU_R_2100_HLG"));
+	__atomic_store_n(&g_enc_reenter_calls, 0u, __ATOMIC_RELEASE);
+
+	for (uint32_t round = 0; round < 20u; round++) {
+		pthread_mutex_lock(&g_enc_mock_mtx);
+		if (g_mock.last_fmt) { CFRelease(g_mock.last_fmt); g_mock.last_fmt = NULL; }
+		memset(&g_mock, 0, sizeof(g_mock));
+		pthread_mutex_unlock(&g_enc_mock_mtx);
+
+		CFTypeRef tobj = NULL;
+		assert(iris_encoder_create_instance(kCMVideoCodecType_HEVC, kCFAllocatorDefault, &tobj) == noErr && tobj != NULL);
+		assert(iris_vt_enc_start_session(tobj, (VTEncoderSessionRef)0x1, (CMVideoDimensions){ 640, 360 }, NULL) == noErr);
+		__atomic_store_n(&g_enc_reenter_obj, tobj, __ATOMIC_RELEASE);
+
+		struct w16_enc_tsan_ctx ctx = { tobj, pb_tsan, 0 };
+		pthread_t th[4];
+		assert(pthread_create(&th[0], NULL, w16_enc_t_encode, &ctx) == 0);
+		assert(pthread_create(&th[1], NULL, w16_enc_t_encode, &ctx) == 0);
+		assert(pthread_create(&th[2], NULL, w16_enc_t_props, &ctx) == 0);
+		assert(pthread_create(&th[3], NULL, w16_enc_t_invalidate, &ctx) == 0);
+		for (int k = 0; k < 4; k++) assert(pthread_join(th[k], NULL) == 0);
+		__atomic_store_n(&g_enc_reenter_obj, NULL, __ATOMIC_RELEASE);
+
+		assert(iris_vt_enc_encode_frame(tobj, (VTEncodeFrameRef)0x999, pb_tsan, &pts, &dur, NULL, &fl) == kVTVideoEncoderMalfunctionErr);
+		assert(__atomic_load_n(&g_enc_fd_live, __ATOMIC_ACQUIRE) == 0);
+
+		pthread_mutex_lock(&g_enc_mock_mtx);
+		if (g_mock.last_fmt) { CFRelease(g_mock.last_fmt); g_mock.last_fmt = NULL; }
+		pthread_mutex_unlock(&g_enc_mock_mtx);
+		iris_vt_enc_finalize(tobj);
+		CFRelease(tobj);
+	}
+	CFRelease(pb_tsan);
+	free(p_y);
+	free(p_uv);
+	assert(__atomic_load_n(&g_enc_reenter_calls, __ATOMIC_ACQUIRE) > 0u);
+	assert(__atomic_load_n(&g_enc_fd_live, __ATOMIC_ACQUIRE) == 0);
+	assert(__atomic_load_n(&g_cf_alloc_live, __ATOMIC_ACQUIRE) == 0);
+	printf("  [PASS] Wave-16 4K60 10-bit HLG->1080p rebuild + 4-thread reentrant/invalidate TSan stress (reenter=%u, fd_live=0, cf_leaks=0)\n",
+	    __atomic_load_n(&g_enc_reenter_calls, __ATOMIC_ACQUIRE));
+}
+
 int
 main(void)
 {
 	test_gap_a_union_getdirentries();
 	test_gap_b_encoder_lifecycle();
 	test_wave10_encoder_fuzz_50k();
+	test_wave16_encoder_4k60_hlg_rebuild_and_tsan();
 	printf("ALL GAP (a)+(b) HOST TESTS PASSED!\n");
 	return 0;
 }
@@ -1501,6 +1705,30 @@ def main() -> int:
             print(f"  [PASS] Compiler {pathlib.Path(cc).name} ASan+UBSan+LSan:")
             for line in res.stdout.strip().splitlines():
                 print(f"    {line}")
+
+        # Wave-16 ThreadSanitizer (-fsanitize=thread) 4-thread encoder + reentrant emit + invalidate proof
+        tsan_cc = next((c for c in compilers if "clang" in pathlib.Path(c).name), compilers[0])
+        out_tsan = td_p / "test_iris_venc_tsan"
+        cmd_tsan = [
+            tsan_cc, "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=thread", "-fno-omit-frame-pointer",
+            f"-I{td_p}", f"-I{inc_sys}", f"-I{repo}",
+            str(src), "-lpthread", "-lm", "-o", str(out_tsan),
+        ]
+        subprocess.run(cmd_tsan, check=True)
+        tsan_env = dict(os.environ)
+        tsan_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        setarch_bin = shutil.which("setarch")
+        prefix = [setarch_bin, os.uname().machine, "-R"] if (setarch_bin and hasattr(os, "uname")) else []
+        res_t = subprocess.run(prefix + [str(out_tsan)], env=tsan_env, capture_output=True, text=True)
+        if res_t.returncode != 0 or "WARNING: ThreadSanitizer" in res_t.stderr:
+            print(f"  [FAIL] TSan ({pathlib.Path(tsan_cc).name}) rc={res_t.returncode}:")
+            if res_t.stdout:
+                print(res_t.stdout)
+            if res_t.stderr:
+                print(res_t.stderr, file=sys.stderr)
+            return 1
+        print(f"  [PASS] ThreadSanitizer ({pathlib.Path(tsan_cc).name} -fsanitize=thread) 4-thread zero-race PASS")
 
         # 3. Wave-10: verify_bt_audio_iris_live.py --export-bundle / --verify-bundle (7-pt + 1-byte tamper) & --com7-retries
         verifier = repo / "scripts/kernel/verify_bt_audio_iris_live.py"

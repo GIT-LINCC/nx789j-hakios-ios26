@@ -478,7 +478,10 @@ struct iris_enc_pending_frame {
 
 struct iris_vt_encoder {
 	pthread_mutex_t  lock;
+	pthread_cond_t   emit_done_cond;
 	bool             lock_init;
+	bool             cond_init;
+	uint32_t         active_emits;
 	CMVideoCodecType codec;
 	uint32_t         iris_codec;
 	int              fd;
@@ -581,21 +584,108 @@ iris_enc_pending_any(const struct iris_vt_encoder *enc)
 	return false;
 }
 
-static void
-iris_enc_pending_abort_all(struct iris_vt_encoder *enc, OSStatus status)
+static uint32_t
+iris_enc_pending_take_all_locked(struct iris_vt_encoder *enc,
+    VTEncodeFrameRef out_refs[IRIS_VT_ENC_PENDING_MAX])
 {
+	uint32_t count = 0;
+
 	for (uint32_t i = 0; i < IRIS_VT_ENC_PENDING_MAX; i++) {
 		if (!enc->pending[i].in_use) {
 			continue;
 		}
 		VTEncodeFrameRef ref = enc->pending[i].frame_ref;
 		enc->pending[i].in_use = false;
-		if (enc->session != NULL && ref != NULL) {
-			(void)VTEncoderSessionEmitEncodedFrame(enc->session, ref,
-			    status != noErr ? status : kVTVideoEncoderMalfunctionErr,
-			    kVTEncodeInfo_FrameDropped, NULL);
+		if (ref != NULL) {
+			out_refs[count++] = ref;
 		}
 	}
+	return count;
+}
+
+/*
+ * Emit a single frame outside enc->lock while pinning active_emits so concurrent
+ * invalidate() waits for in-flight VT callbacks to return before session teardown
+ * (zero re-entrant mutex deadlock, zero session UAF).
+ */
+static OSStatus
+iris_enc_emit_unlocked(struct iris_vt_encoder *enc, VTEncodeFrameRef ref,
+    OSStatus emit_status, VTEncodeInfoFlags info_flags, CMSampleBufferRef sbuf)
+{
+	if (enc->invalidated || enc->session == NULL || ref == NULL) {
+		return emit_status;
+	}
+	VTEncoderSessionRef sess = enc->session;
+	enc->active_emits++;
+	pthread_mutex_unlock(&enc->lock);
+	OSStatus st = VTEncoderSessionEmitEncodedFrame(sess, ref, emit_status, info_flags, sbuf);
+	pthread_mutex_lock(&enc->lock);
+	if (enc->active_emits > 0u) {
+		enc->active_emits--;
+	}
+	if (enc->active_emits == 0u && enc->cond_init) {
+		pthread_cond_broadcast(&enc->emit_done_cond);
+	}
+	return st;
+}
+
+static void
+iris_enc_pending_abort_all(struct iris_vt_encoder *enc, OSStatus status)
+{
+	VTEncodeFrameRef refs[IRIS_VT_ENC_PENDING_MAX];
+	uint32_t count = iris_enc_pending_take_all_locked(enc, refs);
+	if (count == 0u || enc->session == NULL) {
+		return;
+	}
+	OSStatus err = status != noErr ? status : kVTVideoEncoderMalfunctionErr;
+	VTEncoderSessionRef sess = enc->session;
+	enc->active_emits++;
+	pthread_mutex_unlock(&enc->lock);
+	for (uint32_t i = 0; i < count; i++) {
+		(void)VTEncoderSessionEmitEncodedFrame(sess, refs[i],
+		    err, kVTEncodeInfo_FrameDropped, NULL);
+	}
+	pthread_mutex_lock(&enc->lock);
+	if (enc->active_emits > 0u) {
+		enc->active_emits--;
+	}
+	if (enc->active_emits == 0u && enc->cond_init) {
+		pthread_cond_broadcast(&enc->emit_done_cond);
+	}
+}
+
+static void
+iris_enc_release_cf_props_locked(struct iris_vt_encoder *enc)
+{
+	if (enc->fmt_desc != NULL) {
+		CFRelease(enc->fmt_desc);
+		enc->fmt_desc = NULL;
+	}
+	if (enc->profile_level != NULL) {
+		CFRelease(enc->profile_level);
+		enc->profile_level = NULL;
+	}
+	if (enc->color_primaries != NULL) {
+		CFRelease(enc->color_primaries);
+		enc->color_primaries = NULL;
+	}
+	if (enc->transfer_function != NULL) {
+		CFRelease(enc->transfer_function);
+		enc->transfer_function = NULL;
+	}
+	if (enc->ycbcr_matrix != NULL) {
+		CFRelease(enc->ycbcr_matrix);
+		enc->ycbcr_matrix = NULL;
+	}
+	if (enc->mastering_display != NULL) {
+		CFRelease(enc->mastering_display);
+		enc->mastering_display = NULL;
+	}
+	if (enc->content_light_level != NULL) {
+		CFRelease(enc->content_light_level);
+		enc->content_light_level = NULL;
+	}
+	enc->last_ps_len = 0;
 }
 
 static void
@@ -818,40 +908,32 @@ iris_enc_emit_output_locked(struct iris_vt_encoder *enc, const struct iris_encod
 	    enc->avcc_buf, enc->buf_cap, &parsed)) {
 		iris_enc_log("iris_vt_enc[%d]: annexb parse failed len=%u tag=%llu\n",
 		    getpid(), ef->out_len, (unsigned long long)ef->out_tag);
-		if (enc->session != NULL && pf.frame_ref != NULL) {
-			(void)VTEncoderSessionEmitEncodedFrame(enc->session, pf.frame_ref,
-			    kVTVideoEncoderMalfunctionErr, kVTEncodeInfo_FrameDropped, NULL);
-		}
+		(void)iris_enc_emit_unlocked(enc, pf.frame_ref,
+		    kVTVideoEncoderMalfunctionErr, kVTEncodeInfo_FrameDropped, NULL);
 		return kVTVideoEncoderMalfunctionErr;
 	}
 
 	OSStatus st = iris_enc_update_format_desc_locked(enc, &parsed);
 	if (st != noErr || enc->fmt_desc == NULL) {
-		if (enc->session != NULL && pf.frame_ref != NULL) {
-			(void)VTEncoderSessionEmitEncodedFrame(enc->session, pf.frame_ref,
-			    st != noErr ? st : kVTVideoEncoderMalfunctionErr,
-			    kVTEncodeInfo_FrameDropped, NULL);
-		}
-		return st != noErr ? st : kVTVideoEncoderMalfunctionErr;
+		OSStatus fail_st = st != noErr ? st : kVTVideoEncoderMalfunctionErr;
+		(void)iris_enc_emit_unlocked(enc, pf.frame_ref,
+		    fail_st, kVTEncodeInfo_FrameDropped, NULL);
+		return fail_st;
 	}
 
 	CMBlockBufferRef block = NULL;
 	st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, parsed.payload_len,
 	    kCFAllocatorDefault, NULL, 0, parsed.payload_len, 0, &block);
 	if (st != kCMBlockBufferNoErr || block == NULL) {
-		if (enc->session != NULL && pf.frame_ref != NULL) {
-			(void)VTEncoderSessionEmitEncodedFrame(enc->session, pf.frame_ref,
-			    memFullErr, kVTEncodeInfo_FrameDropped, NULL);
-		}
+		(void)iris_enc_emit_unlocked(enc, pf.frame_ref,
+		    memFullErr, kVTEncodeInfo_FrameDropped, NULL);
 		return memFullErr;
 	}
 	st = CMBlockBufferReplaceDataBytes(enc->avcc_buf, block, 0, parsed.payload_len);
 	if (st != kCMBlockBufferNoErr) {
 		CFRelease(block);
-		if (enc->session != NULL && pf.frame_ref != NULL) {
-			(void)VTEncoderSessionEmitEncodedFrame(enc->session, pf.frame_ref,
-			    st, kVTEncodeInfo_FrameDropped, NULL);
-		}
+		(void)iris_enc_emit_unlocked(enc, pf.frame_ref,
+		    st, kVTEncodeInfo_FrameDropped, NULL);
 		return st;
 	}
 
@@ -866,11 +948,10 @@ iris_enc_emit_output_locked(struct iris_vt_encoder *enc, const struct iris_encod
 	    1, 1, &timing, 1, &sample_size, &sbuf);
 	CFRelease(block);
 	if (st != noErr || sbuf == NULL) {
-		if (enc->session != NULL && pf.frame_ref != NULL) {
-			(void)VTEncoderSessionEmitEncodedFrame(enc->session, pf.frame_ref,
-			    st != noErr ? st : memFullErr, kVTEncodeInfo_FrameDropped, NULL);
-		}
-		return st != noErr ? st : memFullErr;
+		OSStatus fail_st = st != noErr ? st : memFullErr;
+		(void)iris_enc_emit_unlocked(enc, pf.frame_ref,
+		    fail_st, kVTEncodeInfo_FrameDropped, NULL);
+		return fail_st;
 	}
 
 	bool is_sync = parsed.is_keyframe || ((ef->flags & IRIS_ENC_OUT_KEYFRAME) != 0);
@@ -892,9 +973,7 @@ iris_enc_emit_output_locked(struct iris_vt_encoder *enc, const struct iris_encod
 	}
 	enc->last_frame_us = iris_enc_now_us();
 
-	if (enc->session != NULL && pf.frame_ref != NULL) {
-		st = VTEncoderSessionEmitEncodedFrame(enc->session, pf.frame_ref, noErr, 0, sbuf);
-	}
+	st = iris_enc_emit_unlocked(enc, pf.frame_ref, noErr, 0, sbuf);
 	CFRelease(sbuf);
 	return st;
 }
@@ -910,10 +989,23 @@ iris_vt_enc_invalidate(CFTypeRef obj)
 	}
 	pthread_mutex_lock(&enc->lock);
 	enc->invalidated = true;
-	iris_enc_pending_abort_all(enc, kVTVideoEncoderMalfunctionErr);
-	iris_enc_close_hw_locked(enc);
+	VTEncodeFrameRef refs[IRIS_VT_ENC_PENDING_MAX];
+	uint32_t count = iris_enc_pending_take_all_locked(enc, refs);
+	while (enc->active_emits > 0u && enc->cond_init) {
+		pthread_cond_wait(&enc->emit_done_cond, &enc->lock);
+	}
+	VTEncoderSessionRef sess = enc->session;
 	enc->session = NULL;
+	iris_enc_close_hw_locked(enc);
 	pthread_mutex_unlock(&enc->lock);
+
+	/* Emit dropped notifications outside enc->lock before returning to VideoToolbox. */
+	if (sess != NULL) {
+		for (uint32_t i = 0; i < count; i++) {
+			(void)VTEncoderSessionEmitEncodedFrame(sess, refs[i],
+			    kVTVideoEncoderMalfunctionErr, kVTEncodeInfo_FrameDropped, NULL);
+		}
+	}
 	return noErr;
 }
 
@@ -926,40 +1018,23 @@ iris_vt_enc_finalize(CFTypeRef obj)
 	}
 	if (enc->lock_init) {
 		pthread_mutex_lock(&enc->lock);
+		enc->invalidated = true;
+		while (enc->active_emits > 0u && enc->cond_init) {
+			pthread_cond_wait(&enc->emit_done_cond, &enc->lock);
+		}
+		enc->session = NULL;
 		iris_enc_close_hw_locked(enc);
-		if (enc->fmt_desc != NULL) {
-			CFRelease(enc->fmt_desc);
-			enc->fmt_desc = NULL;
-		}
-		if (enc->profile_level != NULL) {
-			CFRelease(enc->profile_level);
-			enc->profile_level = NULL;
-		}
-		if (enc->color_primaries != NULL) {
-			CFRelease(enc->color_primaries);
-			enc->color_primaries = NULL;
-		}
-		if (enc->transfer_function != NULL) {
-			CFRelease(enc->transfer_function);
-			enc->transfer_function = NULL;
-		}
-		if (enc->ycbcr_matrix != NULL) {
-			CFRelease(enc->ycbcr_matrix);
-			enc->ycbcr_matrix = NULL;
-		}
-		if (enc->mastering_display != NULL) {
-			CFRelease(enc->mastering_display);
-			enc->mastering_display = NULL;
-		}
-		if (enc->content_light_level != NULL) {
-			CFRelease(enc->content_light_level);
-			enc->content_light_level = NULL;
-		}
+		iris_enc_release_cf_props_locked(enc);
 		free(enc->annexb_buf);
 		free(enc->avcc_buf);
 		enc->annexb_buf = NULL;
 		enc->avcc_buf = NULL;
+		enc->buf_cap = 0;
 		pthread_mutex_unlock(&enc->lock);
+		if (enc->cond_init) {
+			pthread_cond_destroy(&enc->emit_done_cond);
+			enc->cond_init = false;
+		}
 		pthread_mutex_destroy(&enc->lock);
 		enc->lock_init = false;
 	}
@@ -1255,11 +1330,12 @@ static OSStatus
 iris_vt_enc_set_property(CFTypeRef obj, CFStringRef key, CFTypeRef val)
 {
 	struct iris_vt_encoder *enc = (struct iris_vt_encoder *)CMBaseObjectGetDerivedStorage(obj);
-	if (enc == NULL || key == NULL) {
+	if (enc == NULL || !enc->lock_init || key == NULL) {
 		return paramErr;
 	}
 	pthread_mutex_lock(&enc->lock);
-	OSStatus st = iris_vt_enc_apply_property_locked(enc, key, val);
+	OSStatus st = enc->invalidated ? kVTVideoEncoderMalfunctionErr :
+	    iris_vt_enc_apply_property_locked(enc, key, val);
 	pthread_mutex_unlock(&enc->lock);
 	return st;
 }
@@ -1362,6 +1438,15 @@ iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
 	}
 
 	pthread_mutex_lock(&enc->lock);
+	if (enc->invalidated) {
+		pthread_mutex_unlock(&enc->lock);
+		return kVTVideoEncoderMalfunctionErr;
+	}
+	if (enc->hw_opened || iris_enc_pending_any(enc)) {
+		iris_enc_pending_abort_all(enc, kVTVideoEncoderMalfunctionErr);
+		iris_enc_close_hw_locked(enc);
+	}
+	iris_enc_release_cf_props_locked(enc);
 	enc->session = session;
 	enc->width = (uint32_t)dimensions.width;
 	enc->height = (uint32_t)dimensions.height;
@@ -1371,8 +1456,17 @@ iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
 	enc->gop_duration_sec = 0.0;
 	enc->rc_mode = IRIS_RC_MODE_VBR;
 	enc->color_full_range = 0;
+	enc->color_space = IRIS_COLOR_SPACE_BT709;
+	enc->is_10bit = false;
 	enc->real_time = true;
 	enc->allow_reordering = false;
+	enc->ioctl_err_logged = false;
+	enc->frames_in = 0;
+	enc->frames_out = 0;
+	enc->total_hw_us = 0;
+	enc->max_hw_us = 0;
+	enc->first_frame_us = 0;
+	enc->last_frame_us = 0;
 	pthread_mutex_unlock(&enc->lock);
 
 	/* Advertise preferred NV12 8-bit ('420v'/'420f') + P010 10-bit ('x420'/'xf20' for HEVC Main10) */
@@ -1385,11 +1479,16 @@ iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
 	CFIndex nfmts = (enc->iris_codec == IRIS_CODEC_HEVC) ? 4 : 2;
 	CFNumberRef fn[4] = { NULL, NULL, NULL, NULL };
 	const void *fmt_vals[4] = { NULL, NULL, NULL, NULL };
+	bool fmt_ok = true;
 	for (CFIndex fi = 0; fi < nfmts; fi++) {
 		fn[fi] = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmts[fi]);
+		if (fn[fi] == NULL) {
+			fmt_ok = false;
+		}
 		fmt_vals[fi] = fn[fi];
 	}
-	CFArrayRef fmt_arr = CFArrayCreate(kCFAllocatorDefault, fmt_vals, nfmts, &kCFTypeArrayCallBacks);
+	CFArrayRef fmt_arr = fmt_ok ?
+	    CFArrayCreate(kCFAllocatorDefault, fmt_vals, nfmts, &kCFTypeArrayCallBacks) : NULL;
 
 	int32_t w = dimensions.width;
 	int32_t h = dimensions.height;
@@ -1397,18 +1496,23 @@ iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
 	CFNumberRef cf_h = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &h);
 	CFDictionaryRef iosurf_props = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	const void *pkeys[4] = {
-		kCVPixelBufferPixelFormatTypeKey,
-		kCVPixelBufferWidthKey,
-		kCVPixelBufferHeightKey,
-		kCVPixelBufferIOSurfacePropertiesKey,
-	};
-	const void *pvals[4] = { fmt_arr, cf_w, cf_h, iosurf_props };
-	CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals,
-	    iosurf_props != NULL ? 4 : 3,
-	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	OSStatus st = VTEncoderSessionSetPixelBufferAttributes(session, pb_attrs);
-	if (pb_attrs) CFRelease(pb_attrs);
+	OSStatus st = memFullErr;
+	if (fmt_arr != NULL && cf_w != NULL && cf_h != NULL) {
+		const void *pkeys[4] = {
+			kCVPixelBufferPixelFormatTypeKey,
+			kCVPixelBufferWidthKey,
+			kCVPixelBufferHeightKey,
+			kCVPixelBufferIOSurfacePropertiesKey,
+		};
+		const void *pvals[4] = { fmt_arr, cf_w, cf_h, iosurf_props };
+		CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals,
+		    iosurf_props != NULL ? 4 : 3,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		if (pb_attrs != NULL) {
+			st = VTEncoderSessionSetPixelBufferAttributes(session, pb_attrs);
+			CFRelease(pb_attrs);
+		}
+	}
 	if (iosurf_props) CFRelease(iosurf_props);
 	if (cf_w) CFRelease(cf_w);
 	if (cf_h) CFRelease(cf_h);
@@ -1500,13 +1604,17 @@ static OSStatus
 iris_vt_enc_set_properties(CFTypeRef encoder, CFDictionaryRef props)
 {
 	struct iris_vt_encoder *enc = (struct iris_vt_encoder *)CMBaseObjectGetDerivedStorage(encoder);
-	if (enc == NULL) {
+	if (enc == NULL || !enc->lock_init) {
 		return paramErr;
 	}
 	if (props == NULL) {
 		return noErr;
 	}
 	pthread_mutex_lock(&enc->lock);
+	if (enc->invalidated) {
+		pthread_mutex_unlock(&enc->lock);
+		return kVTVideoEncoderMalfunctionErr;
+	}
 	struct iris_set_props_ctx ctx = { enc };
 	CFDictionaryApplyFunction(props, iris_set_props_applier, &ctx);
 	pthread_mutex_unlock(&enc->lock);
@@ -1517,11 +1625,11 @@ static OSStatus
 iris_vt_enc_prepare_to_encode_frames(CFTypeRef encoder)
 {
 	struct iris_vt_encoder *enc = (struct iris_vt_encoder *)CMBaseObjectGetDerivedStorage(encoder);
-	if (enc == NULL) {
+	if (enc == NULL || !enc->lock_init) {
 		return paramErr;
 	}
 	pthread_mutex_lock(&enc->lock);
-	OSStatus st = iris_enc_ensure_hw_open_locked(enc);
+	OSStatus st = enc->invalidated ? kVTVideoEncoderMalfunctionErr : iris_enc_ensure_hw_open_locked(enc);
 	pthread_mutex_unlock(&enc->lock);
 	return st;
 }
@@ -1598,12 +1706,16 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 		*info_flags_out = 0;
 	}
 	struct iris_vt_encoder *enc = (struct iris_vt_encoder *)CMBaseObjectGetDerivedStorage(encoder);
-	if (enc == NULL || frame_ref == NULL || image_buffer == NULL) {
+	if (enc == NULL || !enc->lock_init || frame_ref == NULL || image_buffer == NULL) {
 		return paramErr;
 	}
 
 	OSStatus status = noErr;
 	pthread_mutex_lock(&enc->lock);
+	if (enc->invalidated || enc->session == NULL) {
+		status = kVTVideoEncoderMalfunctionErr;
+		goto failed_emit;
+	}
 
 	OSType pf = CVPixelBufferGetPixelFormatType(image_buffer);
 	bool is_nv12_8 = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
@@ -1727,7 +1839,8 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 		*info_flags_out |= kVTEncodeInfo_Asynchronous;
 	}
 	/* Poll any extra ready bitstream packet (e.g. if HW flushed multiple) */
-	for (uint32_t p = 0; p < 4u && status == noErr && iris_enc_pending_any(enc); p++) {
+	for (uint32_t p = 0; p < 4u && status == noErr && !enc->invalidated &&
+	    enc->hw_opened && enc->fd >= 0 && enc->session_id != 0 && iris_enc_pending_any(enc); p++) {
 		struct iris_encode_frame pf_req;
 		memset(&pf_req, 0, sizeof(pf_req));
 		pf_req.session_id = enc->session_id;
@@ -1748,10 +1861,7 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 	return status;
 
 failed_emit:
-	if (enc->session != NULL && frame_ref != NULL) {
-		(void)VTEncoderSessionEmitEncodedFrame(enc->session, frame_ref,
-		    status, kVTEncodeInfo_FrameDropped, NULL);
-	}
+	(void)iris_enc_emit_unlocked(enc, frame_ref, status, kVTEncodeInfo_FrameDropped, NULL);
 	if (info_flags_out != NULL) {
 		*info_flags_out |= kVTEncodeInfo_FrameDropped;
 	}
@@ -1764,14 +1874,22 @@ iris_vt_enc_complete_frames(CFTypeRef encoder, const CMTime *until_pts)
 {
 	(void)until_pts;
 	struct iris_vt_encoder *enc = (struct iris_vt_encoder *)CMBaseObjectGetDerivedStorage(encoder);
-	if (enc == NULL) {
+	if (enc == NULL || !enc->lock_init) {
 		return paramErr;
 	}
 	pthread_mutex_lock(&enc->lock);
 	OSStatus status = noErr;
+	if (enc->invalidated) {
+		pthread_mutex_unlock(&enc->lock);
+		return kVTVideoEncoderMalfunctionErr;
+	}
 
 	if (enc->hw_opened && enc->fd >= 0 && enc->session_id != 0 && iris_enc_pending_any(enc)) {
 		for (uint32_t step = 0; step < IRIS_VT_ENC_PENDING_MAX + 2u; step++) {
+			if (enc->invalidated || !enc->hw_opened || enc->fd < 0 || enc->session_id == 0) {
+				status = kVTVideoEncoderMalfunctionErr;
+				break;
+			}
 			struct iris_encode_frame ef;
 			memset(&ef, 0, sizeof(ef));
 			ef.session_id = enc->session_id;
@@ -1796,7 +1914,7 @@ iris_vt_enc_complete_frames(CFTypeRef encoder, const CMTime *until_pts)
 		}
 	}
 
-	if (iris_enc_pending_any(enc)) {
+	if (!enc->invalidated && iris_enc_pending_any(enc)) {
 		if (status == noErr) {
 			status = kVTVideoEncoderMalfunctionErr;
 		}
@@ -1870,6 +1988,9 @@ iris_encoder_create_instance(CMVideoCodecType codec_type, CFAllocatorRef allocat
 	memset(enc, 0, sizeof(*enc));
 	pthread_mutex_init(&enc->lock, NULL);
 	enc->lock_init = true;
+	if (pthread_cond_init(&enc->emit_done_cond, NULL) == 0) {
+		enc->cond_init = true;
+	}
 	enc->codec = codec_type;
 	enc->iris_codec = iris_codec;
 	enc->fd = -1;

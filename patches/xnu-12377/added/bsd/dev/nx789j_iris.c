@@ -66,11 +66,14 @@ iris_reap_dead_sessions(void)
 {
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		struct iris_session *s = &g_iris.sessions[i];
-		if (!s->active || s->owner_pid <= 0) {
+		if (!s->active) {
 			continue;
 		}
-		if (!iris_pid_alive(s->owner_pid)) {
-			iris_say("reaping orphaned slot=%u dead_pid=%d domain=%u\n",
+		bool dead_owner = (s->owner_pid > 0 && !iris_pid_alive(s->owner_pid));
+		bool retry_retained = (s->closing && (!s->opened || (g_iris.hw_ready && s->error == 0)));
+		if (dead_owner || retry_retained) {
+			iris_say("reaping %s slot=%u pid=%d domain=%u\n",
+			    dead_owner ? "orphaned" : "retained-closing",
 			    s->session_id, s->owner_pid, s->domain);
 			int res = iris_hfi_session_close(s);
 			if (res == 0) {
@@ -88,17 +91,53 @@ iris_active_session_count(void)
 	uint32_t count = 0;
 
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
-		if (g_iris.sessions[i].active) {
+		const struct iris_session *s = &g_iris.sessions[i];
+		/*
+		 * Wave-16: do not let a fault-retained closing slot with hw_ready==false
+		 * pin RPMh active indefinitely (mirrors Linux qcom-iris runtime PM leak fix).
+		 */
+		if (s->active && !(s->closing && !g_iris.hw_ready)) {
 			count++;
 		}
 	}
 	return count;
 }
 
+static bool
+iris_validate_open_params(const struct iris_session_params *params, int *err_out)
+{
+	if (params == NULL ||
+	    (params->codec_type != IRIS_CODEC_H264 && params->codec_type != IRIS_CODEC_HEVC) ||
+	    (params->domain != IRIS_DOMAIN_DECODER && params->domain != IRIS_DOMAIN_ENCODER) ||
+	    params->width < IRIS_MIN_DIM || params->width > IRIS_MAX_WIDTH ||
+	    params->height < IRIS_MIN_DIM || params->height > IRIS_MAX_HEIGHT ||
+	    (params->width & 1u) != 0 || (params->height & 1u) != 0) {
+		if (err_out != NULL) *err_out = EINVAL;
+		return false;
+	}
+	if (params->domain == IRIS_DOMAIN_ENCODER) {
+		if ((uint64_t)params->width * (uint64_t)params->height > 4096ULL * 2160ULL) {
+			if (err_out != NULL) *err_out = EINVAL;
+			return false;
+		}
+		bool want_10bit = ((params->color_full_range & IRIS_COLOR_FLAG_10BIT_P010) != 0u) ||
+		    (params->codec_type == IRIS_CODEC_HEVC && params->profile == IRIS_HEVC_PROFILE_MAIN10);
+		if (want_10bit && params->codec_type != IRIS_CODEC_HEVC) {
+			if (err_out != NULL) *err_out = EOPNOTSUPP;
+			return false;
+		}
+	}
+	if (err_out != NULL) *err_out = 0;
+	return true;
+}
+
 static void
 iris_sync_rpmh_activity(void)
 {
 	if (!g_iris.hw_ready) {
+		if (g_iris.rpmh_active) {
+			iris_hw_set_rpmh_active(false);
+		}
 		return;
 	}
 	iris_hw_set_rpmh_active(iris_active_session_count() > 0);
@@ -113,7 +152,18 @@ iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, str
 	iris_lock_acquire();
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		struct iris_session *s = &g_iris.sessions[i];
-		if (s->active && (pid == 0 || s->owner_pid == pid || !iris_pid_alive(s->owner_pid))) {
+		if (!s->active) {
+			continue;
+		}
+		/*
+		 * Wave-16: when d_close is invoked with p==NULL (pid==0, e.g. vnode reclaim),
+		 * NEVER kill live sessions owned by other active processes; only reap dead
+		 * owners, owner_pid==0, or retained-closing slots.
+		 */
+		bool match = (pid > 0) ?
+		    (s->owner_pid == pid || (s->owner_pid > 0 && !iris_pid_alive(s->owner_pid))) :
+		    (s->owner_pid == 0 || !iris_pid_alive(s->owner_pid) || s->closing);
+		if (match) {
 			int result = iris_hfi_session_close(s);
 			if (result == 0) {
 				memset(s, 0, sizeof(*s));
@@ -156,12 +206,9 @@ iris_ioctl_get_info(struct iris_device_info *info)
 static int
 iris_ioctl_open_session(struct iris_session_params *params, int pid)
 {
-	if ((params->codec_type != IRIS_CODEC_H264 && params->codec_type != IRIS_CODEC_HEVC) ||
-	    (params->domain != IRIS_DOMAIN_DECODER && params->domain != IRIS_DOMAIN_ENCODER) ||
-	    params->width < IRIS_MIN_DIM || params->width > IRIS_MAX_WIDTH ||
-	    params->height < IRIS_MIN_DIM || params->height > IRIS_MAX_HEIGHT ||
-	    (params->width & 1u) != 0 || (params->height & 1u) != 0) {
-		return EINVAL;
+	int val_err = 0;
+	if (!iris_validate_open_params(params, &val_err)) {
+		return val_err;
 	}
 	if (!iris_hw_ensure_ready()) {
 		return EOPNOTSUPP;
@@ -196,9 +243,13 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid)
 		if (fps > 240u) {
 			fps = 240u;
 		}
+		uint32_t clean_color_flags = params->color_full_range &
+		    (IRIS_COLOR_RANGE_FULL | IRIS_COLOR_SPACE_MASK | IRIS_COLOR_FLAG_10BIT_P010);
+		bool want_10bit = ((clean_color_flags & IRIS_COLOR_FLAG_10BIT_P010) != 0u) ||
+		    (slot->codec_type == IRIS_CODEC_HEVC && params->profile == IRIS_HEVC_PROFILE_MAIN10);
 		uint32_t bitrate = params->bitrate_bps;
 		if (bitrate == 0) {
-			/* Auto target bitrate by resolution & fps */
+			/* Auto target bitrate by resolution, fps & 10-bit HDR10/HLG uplift */
 			uint64_t pixels = (uint64_t)slot->width * (uint64_t)slot->height;
 			if (pixels >= 3840ULL * 2160ULL) {
 				bitrate = fps >= 50u ? 45000000u : 30000000u;
@@ -206,6 +257,9 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid)
 				bitrate = fps >= 100u ? 32000000u : (fps >= 50u ? 20000000u : 12000000u);
 			} else {
 				bitrate = 8000000u;
+			}
+			if (want_10bit) {
+				bitrate = (uint32_t)(((uint64_t)bitrate * 5ULL) / 4ULL);
 			}
 		}
 		if (bitrate < 250000u) {
@@ -223,16 +277,10 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid)
 		slot->enc_gop = gop;
 		slot->enc_rc_mode = params->rc_mode == IRIS_RC_MODE_CBR ? IRIS_RC_MODE_CBR : IRIS_RC_MODE_VBR;
 		slot->enc_stage = slot->enc_rc_mode == IRIS_RC_MODE_CBR ? 1u : 2u;
-		slot->enc_color_flags = params->color_full_range;
-		slot->enc_color_full_range = (params->color_full_range & IRIS_COLOR_RANGE_FULL) ? 1u : 0u;
+		slot->enc_color_flags = clean_color_flags;
+		slot->enc_color_full_range = (clean_color_flags & IRIS_COLOR_RANGE_FULL) ? 1u : 0u;
 		slot->enc_profile = params->profile;
 		slot->enc_level = params->level;
-		bool want_10bit = ((params->color_full_range & IRIS_COLOR_FLAG_10BIT_P010) != 0u) ||
-		    (slot->codec_type == IRIS_CODEC_HEVC && params->profile == IRIS_HEVC_PROFILE_MAIN10);
-		if (want_10bit && slot->codec_type != IRIS_CODEC_HEVC) {
-			memset(slot, 0, sizeof(*slot));
-			return EOPNOTSUPP;
-		}
 		slot->is_10bit = want_10bit;
 		if (want_10bit) {
 			slot->enc_profile = IRIS_HEVC_PROFILE_MAIN10;

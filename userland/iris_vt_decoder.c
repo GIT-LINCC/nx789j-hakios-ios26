@@ -115,7 +115,7 @@ iris_dec_sys_ioctl(int fd, unsigned long cmd, void *arg)
 #define IRIS_DEC_DEVICE_PATH                "/dev/redwood-iris"
 #define IRIS_DEC_CODEC_HEV1                 ((CMVideoCodecType)0x68657631u) /* 'hev1' */
 
-/* 23G90 CMBaseClass (v1, 0x60 bytes) — PAC discriminators verified in 23G90 DSC */
+/* 23G90 CMBaseClass (v1, 0x60 bytes = 12 pointers) — PAC discriminators verified in 23G90 DSC */
 struct iris_dec_cm_base_class {
 	size_t version;
 	size_t derived_storage_size;
@@ -128,7 +128,9 @@ struct iris_dec_cm_base_class {
 	OSStatus (* IRIS_DEC_PAC_IA(0x2724) set_property)(CFTypeRef obj, CFStringRef key, CFTypeRef val);
 	Boolean (* IRIS_DEC_PAC_IA(0xd563) equal)(CFTypeRef a, CFTypeRef b);
 	CFHashCode (* IRIS_DEC_PAC_IA(0x06e4) hash)(CFTypeRef obj);
+	void *reserved_base[2]; /* slots 10..11 (0x50..0x58) -> total 0x60 bytes */
 };
+_Static_assert(sizeof(struct iris_dec_cm_base_class) == 0x60u, "CMBaseClass size must be 0x60");
 
 /* 23G90 VTVideoDecoderClass (v2, 0x50 bytes) — PAC discriminators verified in 23G90 VideoToolbox */
 struct iris_dec_vt_class {
@@ -149,6 +151,7 @@ struct iris_dec_vt_class {
 	    VTDecoderSessionRef session, CMVideoFormatDescriptionRef format_desc);
 	void (* IRIS_DEC_PAC_IA(0xba86) slot_48)(void);
 };
+_Static_assert(sizeof(struct iris_dec_vt_class) == 0x50u, "VTVideoDecoderClass v2 size must be 0x50");
 
 struct iris_dec_cm_vtable {
 	uintptr_t reserved;
@@ -164,7 +167,11 @@ struct iris_dec_pending_frame {
 
 struct iris_vt_decoder {
 	pthread_mutex_t lock;
+	pthread_cond_t emit_done_cond;
 	bool lock_init;
+	bool cond_init;
+	bool invalidated;
+	uint32_t active_emits;
 	CMVideoCodecType codec;
 	uint32_t iris_codec;
 	int fd;
@@ -173,6 +180,7 @@ struct iris_vt_decoder {
 	uint32_t height;
 	uint8_t bit_depth;
 	bool full_range;
+	uint32_t color_sig;
 	uint8_t nal_len_size;
 	bool sent_params;
 	bool ioctl_error_reported;
@@ -561,25 +569,72 @@ iris_dec_pending_any(const struct iris_vt_decoder *dec)
 	return false;
 }
 
-static void
-iris_dec_pending_abort_all(struct iris_vt_decoder *dec, OSStatus err_status)
+static uint32_t
+iris_dec_pending_take_all_locked(struct iris_vt_decoder *dec,
+    VTDecodeFrameRef out_refs[IRIS_DEC_PENDING_MAX])
 {
+	uint32_t count = 0;
+
 	for (uint32_t i = 0; i < IRIS_DEC_PENDING_MAX; i++) {
 		if (dec->pending[i].in_use) {
 			VTDecodeFrameRef ref = dec->pending[i].frame_ref;
 			memset(&dec->pending[i], 0, sizeof(dec->pending[i]));
-			if (dec->session != NULL && ref != NULL) {
-				(void)VTDecoderSessionEmitDecodedFrame(dec->session, ref,
-				    err_status, kVTDecodeInfo_FrameDropped, NULL);
+			if (ref != NULL) {
+				out_refs[count++] = ref;
 			}
 		}
+	}
+	return count;
+}
+
+static OSStatus
+iris_dec_emit_unlocked(struct iris_vt_decoder *dec, VTDecodeFrameRef ref,
+    OSStatus emit_status, VTDecodeInfoFlags info_flags, CVImageBufferRef img)
+{
+	if (dec->invalidated || dec->session == NULL || ref == NULL) {
+		return emit_status;
+	}
+	VTDecoderSessionRef sess = dec->session;
+	dec->active_emits++;
+	pthread_mutex_unlock(&dec->lock);
+	OSStatus st = VTDecoderSessionEmitDecodedFrame(sess, ref, emit_status, info_flags, img);
+	pthread_mutex_lock(&dec->lock);
+	if (dec->active_emits > 0u) {
+		dec->active_emits--;
+	}
+	if (dec->active_emits == 0u && dec->cond_init) {
+		pthread_cond_broadcast(&dec->emit_done_cond);
+	}
+	return st;
+}
+
+static void
+iris_dec_pending_abort_all(struct iris_vt_decoder *dec, OSStatus err_status)
+{
+	VTDecodeFrameRef refs[IRIS_DEC_PENDING_MAX];
+	uint32_t count = iris_dec_pending_take_all_locked(dec, refs);
+	if (count == 0u || dec->session == NULL) {
+		return;
+	}
+	VTDecoderSessionRef sess = dec->session;
+	dec->active_emits++;
+	pthread_mutex_unlock(&dec->lock);
+	for (uint32_t i = 0; i < count; i++) {
+		(void)VTDecoderSessionEmitDecodedFrame(sess, refs[i],
+		    err_status, kVTDecodeInfo_FrameDropped, NULL);
+	}
+	pthread_mutex_lock(&dec->lock);
+	if (dec->active_emits > 0u) {
+		dec->active_emits--;
+	}
+	if (dec->active_emits == 0u && dec->cond_init) {
+		pthread_cond_broadcast(&dec->emit_done_cond);
 	}
 }
 
 static void
-iris_dec_close_hw_session(struct iris_vt_decoder *dec)
+iris_dec_close_hw_only_locked(struct iris_vt_decoder *dec)
 {
-	iris_dec_pending_abort_all(dec, kVTVideoDecoderMalfunctionErr);
 	if (dec->fd >= 0 && dec->session_id != 0) {
 		uint32_t sid = dec->session_id;
 		(void)iris_dec_sys_ioctl(dec->fd, IRIS_IOC_CLOSE_SESSION, &sid);
@@ -593,21 +648,38 @@ iris_dec_close_hw_session(struct iris_vt_decoder *dec)
 	dec->sent_params = false;
 }
 
+static void
+iris_dec_close_hw_session(struct iris_vt_decoder *dec)
+{
+	iris_dec_pending_abort_all(dec, kVTVideoDecoderMalfunctionErr);
+	iris_dec_close_hw_only_locked(dec);
+}
+
 /* ---- CMBaseClass & VTVideoDecoderClass Callbacks --------------------------------------------- */
 
 static OSStatus
 iris_dec_vt_invalidate(CFTypeRef obj)
 {
 	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(obj);
-	if (dec == NULL) {
+	if (dec == NULL || !dec->lock_init) {
 		return noErr;
 	}
-	if (dec->lock_init) {
-		pthread_mutex_lock(&dec->lock);
+	pthread_mutex_lock(&dec->lock);
+	dec->invalidated = true;
+	VTDecodeFrameRef refs[IRIS_DEC_PENDING_MAX];
+	uint32_t count = iris_dec_pending_take_all_locked(dec, refs);
+	while (dec->active_emits > 0u && dec->cond_init) {
+		pthread_cond_wait(&dec->emit_done_cond, &dec->lock);
 	}
-	iris_dec_close_hw_session(dec);
-	if (dec->lock_init) {
-		pthread_mutex_unlock(&dec->lock);
+	VTDecoderSessionRef sess = dec->session;
+	iris_dec_close_hw_only_locked(dec);
+	pthread_mutex_unlock(&dec->lock);
+
+	if (sess != NULL) {
+		for (uint32_t i = 0; i < count; i++) {
+			(void)VTDecoderSessionEmitDecodedFrame(sess, refs[i],
+			    kVTVideoDecoderMalfunctionErr, kVTDecodeInfo_FrameDropped, NULL);
+		}
 	}
 	return noErr;
 }
@@ -619,17 +691,27 @@ iris_dec_vt_finalize(CFTypeRef obj)
 	if (dec == NULL) {
 		return;
 	}
-	iris_dec_close_hw_session(dec);
-	free(dec->param_annexb);
-	dec->param_annexb = NULL;
-	dec->param_annexb_len = 0;
-	free(dec->annexb_buf);
-	dec->annexb_buf = NULL;
-	dec->annexb_cap = 0;
-	free(dec->uv_bounce_buf);
-	dec->uv_bounce_buf = NULL;
-	dec->uv_bounce_cap = 0;
 	if (dec->lock_init) {
+		pthread_mutex_lock(&dec->lock);
+		dec->invalidated = true;
+		while (dec->active_emits > 0u && dec->cond_init) {
+			pthread_cond_wait(&dec->emit_done_cond, &dec->lock);
+		}
+		iris_dec_close_hw_only_locked(dec);
+		free(dec->param_annexb);
+		dec->param_annexb = NULL;
+		dec->param_annexb_len = 0;
+		free(dec->annexb_buf);
+		dec->annexb_buf = NULL;
+		dec->annexb_cap = 0;
+		free(dec->uv_bounce_buf);
+		dec->uv_bounce_buf = NULL;
+		dec->uv_bounce_cap = 0;
+		pthread_mutex_unlock(&dec->lock);
+		if (dec->cond_init) {
+			pthread_cond_destroy(&dec->emit_done_cond);
+			dec->cond_init = false;
+		}
 		pthread_mutex_destroy(&dec->lock);
 		dec->lock_init = false;
 	}
@@ -742,12 +824,40 @@ iris_dec_format_full_range(CMFormatDescriptionRef format)
 	return false;
 }
 
+/*
+ * Compact colorimetry signature (SDR BT.709 vs HDR BT.2020 HLG/PQ vs P3) so
+ * can_accept_format() rejects same-resolution SDR <-> HLG/HDR10 ABR transitions
+ * and forces a clean reset_format().
+ */
+static uint32_t
+iris_dec_format_color_sig(CMFormatDescriptionRef format)
+{
+	uint32_t sig = 0u;
+	CFTypeRef cp = CMFormatDescriptionGetExtension(format, CFSTR("CVImageBufferColorPrimaries"));
+	CFTypeRef tf = CMFormatDescriptionGetExtension(format, CFSTR("CVImageBufferTransferFunction"));
+
+	if (cp != NULL) {
+		if (CFEqual(cp, CFSTR("ITU_R_2020"))) sig |= 0x01u;
+		else if (CFEqual(cp, CFSTR("P3_D65"))) sig |= 0x02u;
+		else if (CFEqual(cp, CFSTR("ITU_R_709_2"))) sig |= 0x03u;
+	}
+	if (tf != NULL) {
+		if (CFEqual(tf, CFSTR("ITU_R_2100_HLG"))) sig |= 0x10u;
+		else if (CFEqual(tf, CFSTR("SMPTE_ST_2084_PQ"))) sig |= 0x20u;
+		else if (CFEqual(tf, CFSTR("ITU_R_709_2"))) sig |= 0x30u;
+	}
+	return sig;
+}
+
 static OSStatus
 iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionRef session,
     CMVideoFormatDescriptionRef format_desc)
 {
 	if (session == NULL || format_desc == NULL) {
 		return paramErr;
+	}
+	if (dec->invalidated) {
+		return kVTVideoDecoderMalfunctionErr;
 	}
 	CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(format_desc);
 	if (dims.width < 64 || dims.height < 64 || dims.width > 4096 || dims.height > 4096 ||
@@ -821,11 +931,13 @@ iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionR
 	}
 
 	bool full_range = iris_dec_format_full_range(format_desc);
+	uint32_t color_sig = iris_dec_format_color_sig(format_desc);
 	dec->session_id = sp.session_id;
 	dec->width = (uint32_t)dims.width;
 	dec->height = (uint32_t)dims.height;
 	dec->bit_depth = bit_depth;
 	dec->full_range = full_range;
+	dec->color_sig = color_sig;
 	dec->sent_params = false;
 	dec->session = session;
 	dec->ioctl_error_reported = false;
@@ -847,17 +959,23 @@ iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionR
 	CFNumberRef cf_h = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &h_val);
 	CFDictionaryRef iosurf_props = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	const void *pkeys[4] = {
-		kCVPixelBufferPixelFormatTypeKey,
-		kCVPixelBufferWidthKey,
-		kCVPixelBufferHeightKey,
-		kCVPixelBufferIOSurfacePropertiesKey,
-	};
-	const void *pvals[4] = { cf_fmt, cf_w, cf_h, iosurf_props };
-	CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals, 4,
-	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	OSStatus attr_err = VTDecoderSessionSetPixelBufferAttributes(session, pb_attrs);
-	if (pb_attrs != NULL) CFRelease(pb_attrs);
+	OSStatus attr_err = memFullErr;
+	if (cf_fmt != NULL && cf_w != NULL && cf_h != NULL) {
+		const void *pkeys[4] = {
+			kCVPixelBufferPixelFormatTypeKey,
+			kCVPixelBufferWidthKey,
+			kCVPixelBufferHeightKey,
+			kCVPixelBufferIOSurfacePropertiesKey,
+		};
+		const void *pvals[4] = { cf_fmt, cf_w, cf_h, iosurf_props };
+		CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals,
+		    iosurf_props != NULL ? 4 : 3,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		if (pb_attrs != NULL) {
+			attr_err = VTDecoderSessionSetPixelBufferAttributes(session, pb_attrs);
+			CFRelease(pb_attrs);
+		}
+	}
 	if (iosurf_props != NULL) CFRelease(iosurf_props);
 	if (cf_h != NULL) CFRelease(cf_h);
 	if (cf_w != NULL) CFRelease(cf_w);
@@ -906,13 +1024,14 @@ iris_dec_vt_can_accept_format(CFTypeRef decoder, CMFormatDescriptionRef new_form
 	}
 	pthread_mutex_lock(&dec->lock);
 	bool accept = false;
-	if (dec->fd < 0 || dec->session_id == 0) {
+	if (dec->invalidated || dec->fd < 0 || dec->session_id == 0) {
 		goto out;
 	}
 	if (CMFormatDescriptionGetMediaSubType(new_format) != dec->codec) {
 		goto out;
 	}
-	if (iris_dec_format_full_range(new_format) != dec->full_range) {
+	if (iris_dec_format_full_range(new_format) != dec->full_range ||
+	    iris_dec_format_color_sig(new_format) != dec->color_sig) {
 		goto out;
 	}
 	CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions((CMVideoFormatDescriptionRef)new_format);
@@ -1068,7 +1187,7 @@ iris_dec_run_step_locked(struct iris_vt_decoder *dec, VTDecodeFrameRef alloc_fra
 		if (decoded) {
 			dec->frames_decoded++;
 		}
-		status = VTDecoderSessionEmitDecodedFrame(dec->session, target_ref,
+		status = iris_dec_emit_unlocked(dec, target_ref,
 		    corrupt ? kVTVideoDecoderBadDataErr : noErr,
 		    corrupt ? kVTDecodeInfo_FrameDropped : 0,
 		    corrupt ? NULL : pixbuf);
@@ -1119,7 +1238,7 @@ iris_dec_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref,
 		status = kVTVideoDecoderBadDataErr;
 		goto failed;
 	}
-	if (dec->fd < 0 || dec->session_id == 0 || dec->session == NULL) {
+	if (dec->invalidated || dec->fd < 0 || dec->session_id == 0 || dec->session == NULL) {
 		status = kVTVideoDecoderMalfunctionErr;
 		goto failed;
 	}
@@ -1214,7 +1333,8 @@ iris_dec_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref,
 	}
 
 	/* Only poll again when the kernel reports additional ready frame(s) in its FIFO. */
-	while (emitted && more_ready && iris_dec_pending_any(dec)) {
+	while (emitted && more_ready && !dec->invalidated && dec->fd >= 0 &&
+	    dec->session_id != 0 && dec->session != NULL && iris_dec_pending_any(dec)) {
 		emitted = false;
 		more_ready = false;
 		status = iris_dec_run_step_locked(dec, NULL, NULL, 0u, 0u, IRIS_FRAME_POLL,
@@ -1230,10 +1350,7 @@ iris_dec_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref,
 
 failed:
 	/* iOS 26 VideoToolbox requires EmitDecodedFrame even when decode_frame returns an error. */
-	if (dec->session != NULL) {
-		(void)VTDecoderSessionEmitDecodedFrame(dec->session, frame_ref, status,
-		    kVTDecodeInfo_FrameDropped, NULL);
-	}
+	(void)iris_dec_emit_unlocked(dec, frame_ref, status, kVTDecodeInfo_FrameDropped, NULL);
 	if (info_flags_out != NULL) {
 		*info_flags_out |= kVTDecodeInfo_FrameDropped;
 	}
@@ -1245,14 +1362,18 @@ static OSStatus
 iris_dec_vt_finish_delayed_frames(CFTypeRef decoder)
 {
 	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(decoder);
-	if (dec == NULL) {
+	if (dec == NULL || !dec->lock_init) {
 		return paramErr;
 	}
 	pthread_mutex_lock(&dec->lock);
 	OSStatus status = noErr;
-	if (dec->fd >= 0 && dec->session_id != 0 && dec->session != NULL) {
+	if (!dec->invalidated && dec->fd >= 0 && dec->session_id != 0 && dec->session != NULL) {
 		bool drain_completed = false;
 		for (uint32_t step = 0; step < IRIS_DEC_PENDING_MAX; step++) {
+			if (dec->invalidated || dec->fd < 0 || dec->session_id == 0 || dec->session == NULL) {
+				status = kVTVideoDecoderMalfunctionErr;
+				break;
+			}
 			if (!iris_dec_pending_any(dec)) {
 				/* AVPlayer invokes FinishDelayedFrames on idle/empty sessions; keep state intact. */
 				if (step == 0) {
@@ -1271,16 +1392,18 @@ iris_dec_vt_finish_delayed_frames(CFTypeRef decoder)
 				break;
 			}
 		}
-		if (!drain_completed) {
+		if (!drain_completed && !dec->invalidated && dec->fd >= 0 && dec->session_id != 0) {
 			uint32_t sid = dec->session_id;
 			if (iris_dec_sys_ioctl(dec->fd, IRIS_IOC_FLUSH_SESSION, &sid) != 0 && status == noErr) {
 				status = kVTVideoDecoderMalfunctionErr;
 			}
 		}
-		if (iris_dec_pending_any(dec) && status == noErr) {
+		if (!dec->invalidated && iris_dec_pending_any(dec) && status == noErr) {
 			status = kVTVideoDecoderMalfunctionErr;
 		}
-		iris_dec_pending_abort_all(dec, status);
+		if (!dec->invalidated) {
+			iris_dec_pending_abort_all(dec, status);
+		}
 		dec->sent_params = false;
 	}
 	pthread_mutex_unlock(&dec->lock);
@@ -1344,6 +1467,9 @@ iris_dec_create_instance(CMVideoCodecType codec_type, CFAllocatorRef allocator, 
 	memset(dec, 0, sizeof(*dec));
 	pthread_mutex_init(&dec->lock, NULL);
 	dec->lock_init = true;
+	if (pthread_cond_init(&dec->emit_done_cond, NULL) == 0) {
+		dec->cond_init = true;
+	}
 	dec->codec = codec_type;
 	dec->iris_codec = iris_codec;
 	dec->fd = -1;

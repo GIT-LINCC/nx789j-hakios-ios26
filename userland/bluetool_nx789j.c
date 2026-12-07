@@ -618,8 +618,11 @@ bluetool_bt_audio_route_step(struct bt_route_fsm *fsm, const struct bt_audio_lin
 
 	/* Downgrade (BT_HFP -> BT_A2DP) or exit (BT -> LOCAL) */
 	if (fsm->active_bt_route != 0u && want != fsm->active_bt_route) {
-		if (!bt_serving) {
-			/* Controller went down/reset: restore local route immediately */
+		bool all_links_gone = (link == NULL || !bt_serving ||
+		    (link->acl == 0u && link->sco == 0u && link->iso == 0u &&
+		     link->a2dp == 0u && link->hint == 0u));
+		if (all_links_gone) {
+			/* Controller went down or all physical BT links disconnected: restore local route immediately */
 			fsm->active_bt_route = 0u;
 			fsm->exit_debounce = 0u;
 			fsm->pending_route = want;

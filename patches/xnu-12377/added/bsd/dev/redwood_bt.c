@@ -162,6 +162,12 @@ extern struct nw_wifi_stats nw_wifi_stats __attribute__((weak));
 #define GENI_S_IRQ_RX_DRAIN_MASK    (GENI_S_IRQ_RX_FIFO_RD_ERR | GENI_S_IRQ_RX_FIFO_WR_ERR | \
                                      GENI_S_IRQ_RX_FIFO_WM | GENI_S_IRQ_RX_FIFO_LAST)
 #define REDWOOD_BT_H4_CMD_MAX_LEN   259u /* 1 B H4 type + 2 B opcode + 1 B plen + 255 B payload */
+#ifndef QCA_HCI_EVT_SYNC_CONN_CHANGED
+#define QCA_HCI_EVT_SYNC_CONN_CHANGED   0x2du
+#endif
+#ifndef QCA_HCI_LE_SUB_ENH_CONN_COMP_V2
+#define QCA_HCI_LE_SUB_ENH_CONN_COMP_V2 0x29u
+#endif
 
 #define UART_CTS_MASK           (1u << 1)
 #define UART_MANUAL_RFR_EN      (1u << 31)
@@ -1763,6 +1769,118 @@ bt_handle_list_remove(uint16_t *list, uint8_t *cnt, uint8_t cap, uint16_t handle
 	return false;
 }
 
+/*
+ * Wave-16 per-SCO attribute + multi-disconnect burst tracker (internal to redwood_bt.c;
+ * keeps redwood_bt.h struct redwood_bt_rx_filter_state ABI 100% unchanged):
+ *   - Tracks per-slot SCO air_mode / link_type so dual-SCO handoff/reconnection preserves
+ *     the surviving SCO codec when the older handle disconnects.
+ *   - Records every Disconnection Complete handle seen in a single RX burst so a same-burst
+ *     [Disconn A2DP][Disconn BLE] or [Disconn A2DP][Reconn same handle] NEVER misses A2DP teardown.
+ */
+#define REDWOOD_BT_BURST_DISCONN_CAP    8u
+
+struct redwood_bt_link_tracker {
+	uint8_t  sco_air_modes[REDWOOD_BT_MAX_SCO_HANDLES];
+	uint8_t  sco_link_types[REDWOOD_BT_MAX_SCO_HANDLES];
+	uint16_t burst_disconn[REDWOOD_BT_BURST_DISCONN_CAP];
+	uint8_t  burst_disconn_cnt;
+};
+
+static void
+redwood_bt_link_tracker_clear_links(struct redwood_bt_link_tracker *tr)
+{
+	if (tr == NULL) {
+		return;
+	}
+	memset(tr->sco_air_modes, 0, sizeof(tr->sco_air_modes));
+	memset(tr->sco_link_types, 0, sizeof(tr->sco_link_types));
+}
+
+static bool
+redwood_bt_link_tracker_saw_disconn(const struct redwood_bt_link_tracker *tr, uint16_t handle)
+{
+	if (tr == NULL) {
+		return false;
+	}
+	uint8_t n = tr->burst_disconn_cnt < REDWOOD_BT_BURST_DISCONN_CAP ?
+	    tr->burst_disconn_cnt : REDWOOD_BT_BURST_DISCONN_CAP;
+	for (uint8_t i = 0; i < n; i++) {
+		if (tr->burst_disconn[i] == handle) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+redwood_bt_sco_slot_upsert(struct redwood_bt_rx_filter_state *st,
+    struct redwood_bt_link_tracker *tr, uint16_t handle, uint8_t link_type, uint8_t air_mode)
+{
+	if (st == NULL) {
+		return;
+	}
+	uint8_t n = st->sco_handle_cnt < REDWOOD_BT_MAX_SCO_HANDLES ?
+	    st->sco_handle_cnt : REDWOOD_BT_MAX_SCO_HANDLES;
+	for (uint8_t i = 0; i < n; i++) {
+		if (st->sco_handles[i] == handle) {
+			if (tr != NULL) {
+				tr->sco_link_types[i] = link_type;
+				tr->sco_air_modes[i] = air_mode;
+			}
+			st->sco_link_type = link_type;
+			st->sco_air_mode = air_mode;
+			return;
+		}
+	}
+	if (n < REDWOOD_BT_MAX_SCO_HANDLES) {
+		st->sco_handles[n] = handle;
+		st->sco_handle_cnt = (uint8_t)(n + 1u);
+		if (tr != NULL) {
+			tr->sco_link_types[n] = link_type;
+			tr->sco_air_modes[n] = air_mode;
+		}
+	}
+	st->sco_link_type = link_type;
+	st->sco_air_mode = air_mode;
+}
+
+static bool
+redwood_bt_sco_slot_remove(struct redwood_bt_rx_filter_state *st,
+    struct redwood_bt_link_tracker *tr, uint16_t handle)
+{
+	if (st == NULL) {
+		return false;
+	}
+	uint8_t n = st->sco_handle_cnt < REDWOOD_BT_MAX_SCO_HANDLES ?
+	    st->sco_handle_cnt : REDWOOD_BT_MAX_SCO_HANDLES;
+	for (uint8_t i = 0; i < n; i++) {
+		if (st->sco_handles[i] == handle) {
+			for (uint8_t j = i; j + 1u < n; j++) {
+				st->sco_handles[j] = st->sco_handles[j + 1u];
+				if (tr != NULL) {
+					tr->sco_link_types[j] = tr->sco_link_types[j + 1u];
+					tr->sco_air_modes[j] = tr->sco_air_modes[j + 1u];
+				}
+			}
+			st->sco_handle_cnt = (uint8_t)(n - 1u);
+			st->sco_handles[st->sco_handle_cnt] = 0;
+			if (tr != NULL) {
+				tr->sco_link_types[st->sco_handle_cnt] = 0;
+				tr->sco_air_modes[st->sco_handle_cnt] = 0;
+			}
+			if (st->sco_handle_cnt == 0u) {
+				st->sco_air_mode = 0u;
+				st->sco_link_type = 0u;
+			} else if (tr != NULL) {
+				st->sco_link_type = tr->sco_link_types[0];
+				st->sco_air_mode = tr->sco_air_modes[0];
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 redwood_bt_rx_filter_clear_links(struct redwood_bt_rx_filter_state *st)
 {
@@ -1788,15 +1906,19 @@ redwood_bt_rx_filter_clear_links(struct redwood_bt_rx_filter_state *st)
  *      so payload bytes in ACL/SCO/ISO frames never desync event telemetry, and
  *      observes refused HCI commands, LE Advertising Reports (0x3e/0x02,0x0d),
  *      Classic Inquiry Results (0x02/0x22/0x2f), and live ACL/SCO/ISO link handles
- *      (0x03/0x05/0x2c/0x3e:0x01,0x0a,0x19) with ZERO payload mutation.
+ *      (0x03/0x05/0x2c/0x2d/0x3e:0x01,0x0a,0x19,0x29) with ZERO payload mutation.
  */
 static void
-redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf, uint32_t len)
+redwood_bt_filter_rx_stream_ex(struct redwood_bt_rx_filter_state *st,
+    struct redwood_bt_link_tracker *tr, uint8_t *buf, uint32_t len)
 {
 	static const uint8_t supp_hdr[7] = {
 		QCA_HCI_PKT_EVT, QCA_HCI_EVT_CMD_COMPLETE, 0x44u, 0x01u, 0x02u, 0x10u, 0x00u
 	};
 
+	if (tr != NULL) {
+		tr->burst_disconn_cnt = 0u;
+	}
 	if (st == NULL || buf == NULL || len == 0) {
 		return;
 	}
@@ -1919,7 +2041,8 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 							}
 						}
 					} else if ((sub == QCA_HCI_LE_SUB_CONN_COMPLETE ||
-					    sub == QCA_HCI_LE_SUB_ENH_CONN_COMP) &&
+					    sub == QCA_HCI_LE_SUB_ENH_CONN_COMP ||
+					    sub == QCA_HCI_LE_SUB_ENH_CONN_COMP_V2) &&
 					    st->evt_plen >= 4u && st->evt_hdr[1] == 0x00u) {
 						uint16_t h = (uint16_t)(bt_le16(st->evt_hdr + 2u) & 0x0fffu);
 						bt_handle_list_add(st->acl_handles, &st->acl_handle_cnt,
@@ -1936,9 +2059,8 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 					uint16_t h = (uint16_t)(bt_le16(st->evt_hdr + 1u) & 0x0fffu);
 					uint8_t ltype = st->evt_hdr[9];
 					if (ltype == 0x00u) {
-						bt_handle_list_add(st->sco_handles, &st->sco_handle_cnt,
-						    REDWOOD_BT_MAX_SCO_HANDLES, h);
-						st->sco_link_type = 0u;
+						/* Legacy SCO uses CVSD/PCM (never stale mSBC air_mode=3 from prior eSCO). */
+						redwood_bt_sco_slot_upsert(st, tr, h, 0u, 0u);
 						st->sync_conn_evts++;
 					} else {
 						bt_handle_list_add(st->acl_handles, &st->acl_handle_cnt,
@@ -1948,22 +2070,25 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 				} else if (st->evt_code == QCA_HCI_EVT_SYNC_CONN_COMPLETE &&
 				    st->evt_plen >= 17u && st->evt_hdr[0] == 0x00u) {
 					uint16_t h = (uint16_t)(bt_le16(st->evt_hdr + 1u) & 0x0fffu);
-					bt_handle_list_add(st->sco_handles, &st->sco_handle_cnt,
-					    REDWOOD_BT_MAX_SCO_HANDLES, h);
-					st->sco_link_type = st->evt_hdr[9];
-					st->sco_air_mode = st->evt_hdr[16];
+					redwood_bt_sco_slot_upsert(st, tr, h, st->evt_hdr[9], st->evt_hdr[16]);
 					st->sync_conn_evts++;
+				} else if (st->evt_code == QCA_HCI_EVT_SYNC_CONN_CHANGED &&
+				    st->evt_plen >= 9u && st->evt_hdr[0] == 0x00u) {
+					uint16_t h = (uint16_t)(bt_le16(st->evt_hdr + 1u) & 0x0fffu);
+					if (!bt_handle_list_contains(st->sco_handles, st->sco_handle_cnt,
+					    REDWOOD_BT_MAX_SCO_HANDLES, h)) {
+						redwood_bt_sco_slot_upsert(st, tr, h, 2u, st->sco_air_mode);
+					}
 				} else if (st->evt_code == QCA_HCI_EVT_DISCONN_COMPLETE &&
 				    st->evt_plen >= 4u && st->evt_hdr[0] == 0x00u) {
 					uint16_t h = (uint16_t)(bt_le16(st->evt_hdr + 1u) & 0x0fffu);
 					st->last_disconn_handle = h;
+					if (tr != NULL && tr->burst_disconn_cnt < REDWOOD_BT_BURST_DISCONN_CAP) {
+						tr->burst_disconn[tr->burst_disconn_cnt++] = h;
+					}
 					(void)bt_handle_list_remove(st->acl_handles, &st->acl_handle_cnt,
 					    REDWOOD_BT_MAX_ACL_HANDLES, h);
-					if (bt_handle_list_remove(st->sco_handles, &st->sco_handle_cnt,
-					    REDWOOD_BT_MAX_SCO_HANDLES, h) && st->sco_handle_cnt == 0) {
-						st->sco_air_mode = 0;
-						st->sco_link_type = 0;
-					}
+					(void)redwood_bt_sco_slot_remove(st, tr, h);
 					(void)bt_handle_list_remove(st->iso_handles, &st->iso_handle_cnt,
 					    REDWOOD_BT_MAX_ISO_HANDLES, h);
 					st->disconn_evts++;
@@ -1990,6 +2115,7 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 					st->last_hw_err = st->evt_hdr[0];
 					/* Controller fault drops all live links: never strand local audio muted on dead BT handle */
 					redwood_bt_rx_filter_clear_links(st);
+					redwood_bt_link_tracker_clear_links(tr);
 				}
 			} else if (st->h4_type == QCA_HCI_PKT_ACL) {
 				st->acl_rx_pkts++;
@@ -2001,6 +2127,12 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 			st->h4_type = 0;
 		}
 	}
+}
+
+__attribute__((unused)) static void
+redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf, uint32_t len)
+{
+	redwood_bt_filter_rx_stream_ex(st, NULL, buf, len);
 }
 
 /* ========================================================================== */
@@ -2565,6 +2697,7 @@ static uint8_t  g_h4_ring[BT_H4_RING_CAP];
 static uint32_t g_h4_in;
 static uint32_t g_h4_out;
 static struct redwood_bt_rx_filter_state g_h4_rx_filter;
+static struct redwood_bt_link_tracker g_h4_link_tracker;
 static struct redwood_bt_h4_rx_asm g_h4_rx_asm;
 static struct redwood_bt_h4_tx_state g_h4_tx_state;
 static struct redwood_bt_h4_cmd_reasm g_h4_tx_cmd_reasm;
@@ -4011,17 +4144,26 @@ static void bt_stage3_parse_boot_overrides(bool *pass_all_vsc,
     uint16_t short_ops[8], uint32_t *short_ops_cnt);
 
 static void
-bt_h4_ring_reset(void)
+bt_h4_ring_reset_locked(void)
 {
-	lck_mtx_lock(&g_h4_lock);
 	g_h4_in = 0;
 	g_h4_out = 0;
 	memset(&g_h4_rx_filter, 0, sizeof(g_h4_rx_filter));
+	memset(&g_h4_link_tracker, 0, sizeof(g_h4_link_tracker));
 	memset(&g_h4_rx_asm, 0, sizeof(g_h4_rx_asm));
 	memset(&g_h4_tx_state, 0, sizeof(g_h4_tx_state));
 	memset(&g_h4_tx_cmd_reasm, 0, sizeof(g_h4_tx_cmd_reasm));
+}
+
+static void
+bt_h4_ring_reset(void)
+{
+	lck_mtx_lock(&g_h4_lock);
+	bt_h4_ring_reset_locked();
 	lck_mtx_unlock(&g_h4_lock);
 	__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bt.s3_scan_enabled, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bt.s3_scan_en_mode, 0u, __ATOMIC_RELEASE);
 }
 
 static void
@@ -4138,6 +4280,7 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		uint32_t resets = __atomic_add_fetch(&g_bt.s3_hci_resets, 1u, __ATOMIC_RELAXED);
 		lck_mtx_lock(&g_h4_lock);
 		redwood_bt_rx_filter_clear_links(&g_h4_rx_filter);
+		redwood_bt_link_tracker_clear_links(&g_h4_link_tracker);
 		g_h4_tx_state.a2dp_codec = REDWOOD_BT_A2DP_CODEC_NONE;
 		g_h4_tx_state.has_a2dp_handle = 0u;
 		g_h4_tx_state.a2dp_acl_handle = 0u;
@@ -4335,11 +4478,12 @@ redwood_bt_sk_take(uint8_t *p, uint32_t most)
 	uint32_t hwe_before = g_h4_rx_filter.hw_err_evts;
 	bool clear_a2dp = false;
 	if (taken != 0) {
-		redwood_bt_filter_rx_stream(&g_h4_rx_filter, p, taken);
+		redwood_bt_filter_rx_stream_ex(&g_h4_rx_filter, &g_h4_link_tracker, p, taken);
 		bool hwe_fired = (g_h4_rx_filter.hw_err_evts != hwe_before);
 		bool same_burst_a2dp_disc = (g_h4_rx_filter.disconn_evts != disconn_before &&
 		    g_h4_tx_state.has_a2dp_handle != 0u &&
-		    g_h4_rx_filter.last_disconn_handle == g_h4_tx_state.a2dp_acl_handle);
+		    (g_h4_rx_filter.last_disconn_handle == g_h4_tx_state.a2dp_acl_handle ||
+		     redwood_bt_link_tracker_saw_disconn(&g_h4_link_tracker, g_h4_tx_state.a2dp_acl_handle)));
 		bool a2dp_gone = hwe_fired || same_burst_a2dp_disc ||
 		    (g_h4_rx_filter.acl_handle_cnt == 0) ||
 		    (g_h4_tx_state.has_a2dp_handle != 0u &&
@@ -5094,23 +5238,32 @@ bt_kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unit
 			return ENXIO;
 		}
 	}
-	/* Drain stale UART RX FIFO bytes from any prior daemon session before resetting H4 state. */
-	if (lck_mtx_try_lock(&g_bt_lock)) {
-		if (__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) &&
-		    g_bt.state == REDWOOD_BT_STATE_READY && g_se14 != 0) {
-			for (uint32_t d = 0; d < 256u; d++) {
-				if ((mmio_rd32(g_se14 + SE_GENI_RX_FIFO_STATUS) & 0x01ffffffu) == 0) {
-					break;
-				}
-				(void)mmio_rd32(g_se14 + SE_GENI_RX_FIFO);
+	/*
+	 * Wave-16: acquire g_bt_lock -> g_h4_lock (strict lock order) to reliably drain
+	 * stale UART RX FIFO bytes AND atomically reset H4 state + kctl unit ownership,
+	 * preventing a concurrent bt_pump_thread pull from splicing prior-session fragments.
+	 */
+	lck_mtx_lock(&g_bt_lock);
+	if (__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) &&
+	    g_bt.state == REDWOOD_BT_STATE_READY && g_se14 != 0) {
+		for (uint32_t d = 0; d < 256u; d++) {
+			if ((mmio_rd32(g_se14 + SE_GENI_RX_FIFO_STATUS) & 0x01ffffffu) == 0) {
+				break;
 			}
-			mmio_wr32(g_se14 + SE_GENI_S_IRQ_CLEAR, GENI_S_IRQ_RX_DRAIN_MASK);
+			(void)mmio_rd32(g_se14 + SE_GENI_RX_FIFO);
 		}
-		lck_mtx_unlock(&g_bt_lock);
+		mmio_wr32(g_se14 + SE_GENI_S_IRQ_CLEAR, GENI_S_IRQ_RX_DRAIN_MASK);
 	}
+	lck_mtx_lock(&g_h4_lock);
 	g_bt_kctl_unit = sac->sc_unit;
+	bt_h4_ring_reset_locked();
+	lck_mtx_unlock(&g_h4_lock);
+	lck_mtx_unlock(&g_bt_lock);
+
 	*unitinfo = NULL;
-	bt_h4_ring_reset();
+	__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bt.s3_scan_enabled, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bt.s3_scan_en_mode, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bt_kctl_up, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bt_last_io_at, mach_absolute_time(), __ATOMIC_RELEASE);
 	bt_pump_wake();
@@ -5123,9 +5276,20 @@ bt_kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unit
 static errno_t
 bt_kctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo)
 {
+	bool cleared = false;
+
+	lck_mtx_lock(&g_h4_lock);
 	if (unit == g_bt_kctl_unit) {
+		g_bt_kctl_unit = 0;
 		__atomic_store_n(&g_bt_kctl_up, 0u, __ATOMIC_RELEASE);
-		bt_h4_ring_reset();
+		bt_h4_ring_reset_locked();
+		cleared = true;
+	}
+	lck_mtx_unlock(&g_h4_lock);
+	if (cleared) {
+		__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bt.s3_scan_enabled, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bt.s3_scan_en_mode, 0u, __ATOMIC_RELEASE);
 	}
 	say("bt: s3 bluetoothd disconnected from com.apple.uart.sk.bluetooth (unit %u)\n", unit);
 	return 0;
@@ -5222,9 +5386,17 @@ static int
 bt_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
 	uint32_t cur = __atomic_load_n(&g_bt_cdev_active, __ATOMIC_ACQUIRE);
-	while (cur > 0u &&
-	    !__atomic_compare_exchange_n(&g_bt_cdev_active, &cur, cur - 1u, false,
-	        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+	uint32_t next = cur;
+	while (cur > 0u) {
+		next = cur - 1u;
+		if (__atomic_compare_exchange_n(&g_bt_cdev_active, &cur, next, false,
+		    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			break;
+		}
+	}
+	if (next == 0u && __atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE) == 0u) {
+		/* No kctl or cdev owner remains: clear any stranded ACL/SCO/ISO handles. */
+		bt_h4_ring_reset();
 	}
 	return 0;
 }

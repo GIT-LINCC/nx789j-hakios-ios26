@@ -739,21 +739,27 @@ mic_config_for_source(UInt32 src, uint32_t vmode, uint32_t route, struct redwood
 	    mc->mode != REDWOOD_MIC_MODE_STEREO) ? 1u : 0u;
 }
 
-static void
+static bool
 mic_config_to_kernel_locked(void)
 {
 	struct redwood_mic_config mc;
 	UInt32 src = __atomic_load_n(&codec_source, __ATOMIC_ACQUIRE);
 	uint32_t vmode = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+	bool pushed = false;
 
 	mic_config_for_source(src, vmode, kernel_audio_route, &mc);
-	__atomic_store_n(&codec_hw_channels, mc.channels, __ATOMIC_RELEASE);
 	if (sink >= 0 && ioctl(sink, REDWOOD_AUDIO_SET_MIC_CONFIG, &mc) == 0) {
+		pushed = true;
 		say("redwood: audio: mic_config -> mode=%u ch=%u amic=%u/%u aec=%u\n",
 		    mc.mode, mc.channels, mc.primary_amic, mc.secondary_amic, mc.aec_enable);
-		return;
+	} else if (mic_fd_ioctl(REDWOOD_AUDIO_SET_MIC_CONFIG, &mc) == 0) {
+		pushed = true;
 	}
-	(void)mic_fd_ioctl(REDWOOD_AUDIO_SET_MIC_CONFIG, &mc);
+	/* Update RT codec_read() channel stride AFTER kernel accepts the new mic config. */
+	if (pushed || (sink < 0 && mic < 0)) {
+		__atomic_store_n(&codec_hw_channels, mc.channels, __ATOMIC_RELEASE);
+	}
+	return pushed;
 }
 
 /* Recompute effective voice_mode & 5-way BT/USB-C/local route with lock held; returns true if latency/voice mode changed. */
@@ -2020,8 +2026,16 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 			say("redwood: audio: receiver playing\n");
 		}
 		if (d->object == OBJECT_CODEC) {
+			/*
+			 * Wave-16: push target mic_config (e.g. 2ch stereo 'ster') via /dev/redwood-audio
+			 * BEFORE opening /dev/redwood-mic so kernel mic_ios_thread brings up WCD9395
+			 * directly in the target channel count without a 1ch -> teardown -> 2ch double bring-up.
+			 */
+			bool pre_pushed = mic_config_to_kernel_locked();
 			codec_open();
-			mic_config_to_kernel_locked();
+			if (!pre_pushed) {
+				(void)mic_config_to_kernel_locked();
+			}
 		}
 		mode_changed = sync_voice_mode_locked(true);
 	}
