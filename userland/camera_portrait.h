@@ -70,6 +70,16 @@ struct camera_portrait_stats {
 	uint32_t last_bokeh_us;
 };
 
+/* Wave 15: Lock-free atomic scratch memory & Jetsam peak telemetry (TSan-clean). */
+struct camera_portrait_mem_stats {
+	uint64_t live_bytes;      /* currently resident portrait scratch/cache bytes (0 when idle) */
+	uint64_t peak_bytes;      /* high-water mark since init or last reset */
+	uint64_t alloc_calls;     /* successful tracked heap allocations */
+	uint64_t free_calls;      /* tracked heap frees */
+	uint32_t active_renders;  /* concurrent bokeh renders currently executing */
+	uint32_t oom_fallbacks;   /* graceful OOM / allocation fallback count */
+};
+
 /* Returns false when REDWOOD_PORTRAIT_SEG=0 or /private/var/tmp/redwood_portrait_seg_off exists. */
 bool camera_portrait_seg_enabled(void);
 
@@ -127,9 +137,11 @@ void camera_portrait_release_resources(void);
 void camera_portrait_set_threads(uint32_t max_threads);
 uint32_t camera_portrait_get_threads(void);
 
-/* Diagnostic stats helpers (thread-safe). */
+/* Diagnostic stats & memory telemetry helpers (thread-safe). */
 void camera_portrait_get_stats(struct camera_portrait_stats *out);
 void camera_portrait_reset_stats(void);
+void camera_portrait_get_mem_stats(struct camera_portrait_mem_stats *out);
+void camera_portrait_reset_mem_stats(void);
 
 #ifdef __cplusplus
 }

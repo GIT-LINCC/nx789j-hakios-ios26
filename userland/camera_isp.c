@@ -998,6 +998,68 @@ isp_set_ccm(struct isp *isp, const float m[9])
 	}
 }
 
+bool
+isp_reset_cross_sensor_color_state(struct isp *isp, const float dst_wb[3],
+    const float dst_ccm[9], float dst_drc, bool invalidate_lsc)
+{
+	if (isp == NULL || !isfinite(dst_drc)) {
+		return false;
+	}
+	float wr = 0.0f, wb = 0.0f;
+	if (dst_wb != NULL) {
+		if (!isfinite(dst_wb[0]) || !isfinite(dst_wb[2]) ||
+		    dst_wb[0] < 0.25f || dst_wb[2] < 0.25f) {
+			return false;
+		}
+		wr = dst_wb[0];
+		wb = dst_wb[2];
+		if (wr < 0.40f) wr = 0.40f;
+		if (wr > 6.00f) wr = 6.00f;
+		if (wb < 0.40f) wb = 0.40f;
+		if (wb > 6.00f) wb = 6.00f;
+	}
+	float norm_ccm[9] = { 1, 0, 0,  0, 1, 0,  0, 0, 1 };
+	if (dst_ccm != NULL) {
+		for (int i = 0; i < 9; i++) {
+			if (!isfinite(dst_ccm[i]) || fabsf(dst_ccm[i]) > 16.0f) {
+				return false;
+			}
+			norm_ccm[i] = dst_ccm[i];
+		}
+		for (int r = 0; r < 3; r++) {
+			float rsum = norm_ccm[r * 3 + 0] + norm_ccm[r * 3 + 1] + norm_ccm[r * 3 + 2];
+			if (!isfinite(rsum) || fabsf(rsum) < 0.25f) {
+				return false;
+			}
+			if (fabsf(rsum - 1.0f) > 1e-4f) {
+				float inv = 1.0f / rsum;
+				norm_ccm[r * 3 + 0] *= inv;
+				norm_ccm[r * 3 + 1] *= inv;
+				norm_ccm[r * 3 + 2] *= inv;
+			}
+		}
+	}
+	/* All inputs validated -> commit atomically */
+	if (dst_wb != NULL) {
+		isp->wb[0] = wr;
+		isp->wb[1] = 1.0f;
+		isp->wb[2] = wb;
+	}
+	isp_set_ccm(isp, norm_ccm);
+	if (dst_drc >= 1.0f && dst_drc <= 3.0f) {
+		isp_set_drc_direct(isp, dst_drc);
+	}
+	if (invalidate_lsc) {
+		isp->lsc.on = false;
+	}
+	/* Clear prior-sensor AE hold & AWB EMA drag so destination sensor locks cleanly on frame 0 */
+	isp->ae_wait = 0u;
+	isp->ae_settle = 0u;
+	isp->ae_steps = 0u;
+	isp->awb_frames = 0u;
+	return true;
+}
+
 /*
  * The colour matrix with the white balance's and AE's gains folded in, in the gamma table's steps
  * (per 10-bit step above black): out[c] = sum over j of m[c][j] * value[j] (each value lens-shaded).
@@ -8969,6 +9031,104 @@ isp_udc_stock_normalize_roi(const int32_t *roi_in, bool has_roi, uint32_t width,
 }
 
 bool
+isp_udc_stock_validate_nv12_format(uint32_t pixel_format, bool *video_range_out)
+{
+	if (pixel_format == ISP_UDC_FOURCC_420F) {
+		if (video_range_out != NULL) *video_range_out = false;
+		return true;
+	}
+	if (pixel_format == ISP_UDC_FOURCC_420V) {
+		if (video_range_out != NULL) *video_range_out = true;
+		return true;
+	}
+	return false;
+}
+
+void
+isp_udc_stock_transform_norm_roi(float nx, float ny, float nw, float nh,
+    int rotate_deg, bool turned, bool mirror_x, uint32_t width, uint32_t height,
+    int32_t roi_out[4], bool *valid_roi_out)
+{
+	if (valid_roi_out != NULL) {
+		*valid_roi_out = false;
+	}
+	if (roi_out == NULL) {
+		return;
+	}
+	roi_out[0] = -1;
+	roi_out[1] = -1;
+	roi_out[2] = -1;
+	roi_out[3] = -1;
+	if (!isfinite(nx) || !isfinite(ny) || !isfinite(nw) || !isfinite(nh) ||
+	    nw <= 0.0f || nh <= 0.0f || width < 16u || height < 16u ||
+	    width > ISP_UDC_STOCK_MAX_DIM || height > ISP_UDC_STOCK_MAX_DIM) {
+		return;
+	}
+	float x0 = udc_clampf(nx, 0.0f, 1.0f);
+	float y0 = udc_clampf(ny, 0.0f, 1.0f);
+	float x1 = udc_clampf(nx + nw, 0.0f, 1.0f);
+	float y1 = udc_clampf(ny + nh, 0.0f, 1.0f);
+	if (x1 <= x0 + 1e-5f || y1 <= y0 + 1e-5f) {
+		return;
+	}
+
+	/* Normalize total clockwise rotation into {0, 90, 180, 270} */
+	int rem = ((rotate_deg % 360) + 360) % 360;
+	int qrot = ((rem + 45) / 90) * 90;
+	if (turned) {
+		qrot += 180;
+	}
+	qrot %= 360;
+
+	float rx0 = x0, ry0 = y0, rx1 = x1, ry1 = y1;
+	if (qrot == 90) {
+		rx0 = 1.0f - y1;
+		ry0 = x0;
+		rx1 = 1.0f - y0;
+		ry1 = x1;
+	} else if (qrot == 180) {
+		rx0 = 1.0f - x1;
+		ry0 = 1.0f - y1;
+		rx1 = 1.0f - x0;
+		ry1 = 1.0f - y0;
+	} else if (qrot == 270) {
+		rx0 = y0;
+		ry0 = 1.0f - x1;
+		rx1 = y1;
+		ry1 = 1.0f - x0;
+	}
+	if (mirror_x) {
+		float mx0 = 1.0f - rx1;
+		float mx1 = 1.0f - rx0;
+		rx0 = mx0;
+		rx1 = mx1;
+	}
+
+	int32_t max_w = (int32_t)(width & ~1u);
+	int32_t max_h = (int32_t)(height & ~1u);
+	/* 1e-4 px epsilon prevents IEEE-754 float sum jitter (e.g. 0.1f+0.3f=0.400000006f) from
+	 * overshooting exact even 4:2:0 boundaries by +-2 px while keeping outward rounding for fractions. */
+	int32_t l = (int32_t)floorf(rx0 * (float)width + 1e-4f) & ~1;
+	int32_t t = (int32_t)floorf(ry0 * (float)height + 1e-4f) & ~1;
+	int32_t r = ((int32_t)ceilf(rx1 * (float)width - 1e-4f) + 1) & ~1;
+	int32_t b = ((int32_t)ceilf(ry1 * (float)height - 1e-4f) + 1) & ~1;
+	if (l < 0) l = 0;
+	if (t < 0) t = 0;
+	if (r > max_w) r = max_w;
+	if (b > max_h) b = max_h;
+	if (r - l < 2 || b - t < 2) {
+		return;
+	}
+	roi_out[0] = l;
+	roi_out[1] = t;
+	roi_out[2] = r;
+	roi_out[3] = b;
+	if (valid_roi_out != NULL) {
+		*valid_roi_out = true;
+	}
+}
+
+bool
 isp_udc_stock_bridge_set_default_ops(const struct isp_udc_stock_bridge_ops *ops)
 {
 	if (ops != NULL && ops->abi_version != ISP_UDC_STOCK_BRIDGE_ABI_V1) {
@@ -9183,12 +9343,28 @@ isp_udc_stock_dehaze_nv12(const struct isp_udc_stock_bridge_ops *ops,
 	res.eff_roi_reserve = eff_roi_res;
 	res.eff_manual_add = eff_manual;
 
-	const bool video_range = (cfg != NULL && cfg->video_range);
+	bool video_range = (cfg != NULL && cfg->video_range);
 	const bool allow_fallback = (cfg != NULL && cfg->allow_c_fallback);
 
-	/* 1. Validate frame pointers, even dimensions, strides & Jetsam repack cap. */
-	if (y == NULL || uv == NULL || width < 16u || height < 16u ||
-	    (width & 1u) != 0u || (height & 1u) != 0u || y_stride < width || uv_stride < width) {
+	/* 0. Strict NV12 FourCC gate when pixel_format is supplied (rejects P010/BGRA fail-closed). */
+	if (cfg != NULL && cfg->pixel_format != 0u) {
+		if (!isp_udc_stock_validate_nv12_format(cfg->pixel_format, &video_range)) {
+			res.stock_so_rc = ISP_UDC_STOCK_ERR_INVALID;
+			res.flags |= ISP_UDC_BRIDGE_F_FAIL_CLOSED;
+			snprintf(res.reason, sizeof(res.reason),
+			    "unsupported UDC pixel_format 0x%08x (require 420f/420v)", cfg->pixel_format);
+			udc_bridge_emit_diag(eff_ops, &res, width, height, "invalid_fmt");
+			udc_bridge_record_stats(&res);
+			if (res_out != NULL) *res_out = res;
+			return false;
+		}
+	}
+
+	/* 1. Validate frame pointers, even dimensions, strides, plane disjointness & Jetsam cap. */
+	if (y == NULL || uv == NULL || y == uv || width < 16u || height < 16u ||
+	    (width & 1u) != 0u || (height & 1u) != 0u ||
+	    y_stride < (size_t)width || uv_stride < (size_t)width ||
+	    y_stride > (size_t)UINT32_MAX || uv_stride > (size_t)UINT32_MAX) {
 		res.stock_so_rc = ISP_UDC_STOCK_ERR_INVALID;
 		res.flags |= ISP_UDC_BRIDGE_F_FAIL_CLOSED;
 		snprintf(res.reason, sizeof(res.reason), "invalid NV12 args (%ux%u stride=%zu/%zu)",
@@ -9221,6 +9397,31 @@ isp_udc_stock_dehaze_nv12(const struct isp_udc_stock_bridge_ops *ops,
 		if (res_out != NULL) *res_out = res;
 		return false;
 	}
+	const uint64_t y_span64 = (uint64_t)(height - 1u) * (uint64_t)y_stride + (uint64_t)width;
+	const uint64_t uv_span64 = (uint64_t)((height >> 1) - 1u) * (uint64_t)uv_stride + (uint64_t)width;
+	if (y_span64 > (512ULL * 1024ULL * 1024ULL) || uv_span64 > (256ULL * 1024ULL * 1024ULL)) {
+		res.stock_so_rc = ISP_UDC_STOCK_ERR_INVALID;
+		res.flags |= ISP_UDC_BRIDGE_F_FAIL_CLOSED;
+		snprintf(res.reason, sizeof(res.reason), "stride span overflow (%llu/%llu B)",
+		    (unsigned long long)y_span64, (unsigned long long)uv_span64);
+		udc_bridge_emit_diag(eff_ops, &res, width, height, "invalid_stride");
+		udc_bridge_record_stats(&res);
+		if (res_out != NULL) *res_out = res;
+		return false;
+	}
+	const uintptr_t y_lo = (uintptr_t)y;
+	const uintptr_t y_hi = y_lo + (size_t)y_span64;
+	const uintptr_t uv_lo = (uintptr_t)uv;
+	const uintptr_t uv_hi = uv_lo + (size_t)uv_span64;
+	if (y_hi < y_lo || uv_hi < uv_lo || (y_lo < uv_hi && uv_lo < y_hi)) {
+		res.stock_so_rc = ISP_UDC_STOCK_ERR_INVALID;
+		res.flags |= ISP_UDC_BRIDGE_F_FAIL_CLOSED;
+		snprintf(res.reason, sizeof(res.reason), "overlapping Y/UV planes rejected");
+		udc_bridge_emit_diag(eff_ops, &res, width, height, "overlap");
+		udc_bridge_record_stats(&res);
+		if (res_out != NULL) *res_out = res;
+		return false;
+	}
 
 	bool valid_roi = false;
 	isp_udc_stock_normalize_roi(cfg != NULL ? cfg->roi : NULL, cfg != NULL && cfg->has_roi,
@@ -9245,14 +9446,16 @@ isp_udc_stock_dehaze_nv12(const struct isp_udc_stock_bridge_ops *ops,
 		if (rpc_rc != 0) {
 			rc = (rpc_rc < 0) ? rpc_rc : ISP_UDC_STOCK_ERR_RUNTIME;
 			snprintf(res.reason, sizeof(res.reason), "cam3ad Stock RPC failed (rc=%d)", rpc_rc);
-		} else if ((bflags & ISP_UDC_BRIDGE_F_USED_STOCK_SO) == 0u) {
+		} else if ((bflags & ISP_UDC_BRIDGE_F_USED_STOCK_SO) == 0u ||
+		    (bflags & (ISP_UDC_BRIDGE_F_FALLBACK_C | ISP_UDC_BRIDGE_F_FAIL_CLOSED)) != 0u) {
 			rc = ISP_UDC_STOCK_ERR_ABI_FLAG;
 			snprintf(res.reason, sizeof(res.reason),
-			    "RPC returned ok without USED_STOCK_SO(0x08) (flags=0x%x)", bflags);
+			    "RPC returned invalid/contradictory Stock flags (flags=0x%x)", bflags);
 		} else {
 			rc = ISP_UDC_STOCK_OK;
 			res.flags |= ISP_UDC_BRIDGE_F_USED_STOCK_SO | ISP_UDC_BRIDGE_F_RPC_BACKEND;
-			if ((bflags & ISP_UDC_BRIDGE_F_REPACKED) != 0u) {
+			if ((bflags & ISP_UDC_BRIDGE_F_REPACKED) != 0u ||
+			    y_stride != (size_t)width || uv_stride != (size_t)width) {
 				res.flags |= ISP_UDC_BRIDGE_F_REPACKED;
 			}
 			snprintf(res.reason, sizeof(res.reason), "ok: cam3ad Stock libdehaze_nvx.so");

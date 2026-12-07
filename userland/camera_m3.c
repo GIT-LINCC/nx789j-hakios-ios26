@@ -303,11 +303,109 @@ cam_gyro_magnitude(const struct cam_gyro_sample *s)
  * 2. ZSL (Zero-Shutter-Lag) 8-Frame NV12 Ring Buffer & Burst Capture
  * ============================================================================ */
 
+static size_t
+cam_zsl_ring_eff_budget(const struct cam_zsl_ring *ring)
+{
+	if (ring == NULL || ring->max_ring_bytes == 0u) {
+		return (size_t)CAM_ZSL_DEFAULT_RING_BUDGET;
+	}
+	return ring->max_ring_bytes;
+}
+
+static size_t
+cam_zsl_ring_other_resident(const struct cam_zsl_ring *ring, uint32_t exclude_idx)
+{
+	size_t total = 0u;
+	for (uint32_t i = 0u; i < CAM_ZSL_RING_CAP; i++) {
+		if (i == exclude_idx) continue;
+		total += ring->slots[i].y_cap + ring->slots[i].uv_cap;
+	}
+	return total;
+}
+
+static uint32_t
+cam_zsl_ring_recount_valid(const struct cam_zsl_ring *ring)
+{
+	uint32_t cnt = 0u;
+	for (uint32_t i = 0u; i < CAM_ZSL_RING_CAP; i++) {
+		if (ring->slots[i].valid) cnt++;
+	}
+	return cnt;
+}
+
+static void
+cam_zsl_slot_release_bufs(struct cam_zsl_slot *sl, bool invalidate)
+{
+	free(sl->y);
+	free(sl->uv);
+	sl->y = NULL;
+	sl->uv = NULL;
+	sl->y_cap = 0u;
+	sl->uv_cap = 0u;
+	if (invalidate) {
+		sl->valid = false;
+		memset(&sl->meta, 0, sizeof(sl->meta));
+	}
+}
+
+static void
+cam_zsl_ring_evict_to_fit(struct cam_zsl_ring *ring, uint32_t exclude_idx, size_t needed_self_bytes)
+{
+	if (ring == NULL) return;
+	size_t budget = cam_zsl_ring_eff_budget(ring);
+	while (cam_zsl_ring_other_resident(ring, exclude_idx) + needed_self_bytes > budget) {
+		/* Pass 1: reclaim already-invalid slots holding stale buffers before evicting valid frames */
+		int victim = -1;
+		for (uint32_t i = 0u; i < CAM_ZSL_RING_CAP; i++) {
+			if (i == exclude_idx) continue;
+			if (!ring->slots[i].valid &&
+			    (ring->slots[i].y_cap > 0u || ring->slots[i].uv_cap > 0u)) {
+				victim = (int)i;
+				break;
+			}
+		}
+		if (victim >= 0) {
+			cam_zsl_slot_release_bufs(&ring->slots[victim], true);
+			continue;
+		}
+		/* Pass 2: evict oldest valid slot (lowest sequence, oldest ring age as tiebreaker) */
+		uint64_t best_seq = UINT64_MAX;
+		uint32_t best_age = CAM_ZSL_RING_CAP;
+		for (uint32_t i = 0u; i < CAM_ZSL_RING_CAP; i++) {
+			if (i == exclude_idx) continue;
+			const struct cam_zsl_slot *s = &ring->slots[i];
+			if (!s->valid || (s->y_cap == 0u && s->uv_cap == 0u)) continue;
+			uint32_t age = (i + CAM_ZSL_RING_CAP - (ring->head % CAM_ZSL_RING_CAP)) % CAM_ZSL_RING_CAP;
+			if (victim < 0 || s->meta.sequence < best_seq ||
+			    (s->meta.sequence == best_seq && age < best_age)) {
+				victim = (int)i;
+				best_seq = s->meta.sequence;
+				best_age = age;
+			}
+		}
+		if (victim < 0) {
+			break;
+		}
+		cam_zsl_slot_release_bufs(&ring->slots[victim], true);
+		ring->budget_evictions++;
+	}
+	ring->count = cam_zsl_ring_recount_valid(ring);
+}
+
 void
 cam_zsl_ring_init(struct cam_zsl_ring *ring)
 {
 	if (ring == NULL) return;
 	memset(ring, 0, sizeof(*ring));
+	ring->max_ring_bytes = (size_t)CAM_ZSL_DEFAULT_RING_BUDGET;
+}
+
+void
+cam_zsl_ring_set_budget(struct cam_zsl_ring *ring, size_t max_bytes)
+{
+	if (ring == NULL) return;
+	ring->max_ring_bytes = (max_bytes > 0u) ? max_bytes : (size_t)CAM_ZSL_DEFAULT_RING_BUDGET;
+	cam_zsl_ring_evict_to_fit(ring, CAM_ZSL_RING_CAP, 0u);
 }
 
 void
@@ -403,14 +501,24 @@ cam_zsl_ring_push(struct cam_zsl_ring *ring, const struct cam_zsl_meta *meta,
 	}
 	size_t y_need = (size_t)y_need64;
 	size_t uv_need = (size_t)uv_need64;
-	struct cam_zsl_slot *sl = &ring->slots[ring->head];
+	size_t slot_need = y_need + uv_need;
+	size_t budget = cam_zsl_ring_eff_budget(ring);
+	if (slot_need > budget) {
+		return false;
+	}
+	uint32_t slot_idx = ring->head % CAM_ZSL_RING_CAP;
+	cam_zsl_ring_evict_to_fit(ring, slot_idx, slot_need);
+	struct cam_zsl_slot *sl = &ring->slots[slot_idx];
+	size_t other_res = cam_zsl_ring_other_resident(ring, slot_idx);
+	bool strict_shrink = (other_res + sl->y_cap + sl->uv_cap > budget);
 
 	if (sl->y_cap < y_need) {
 		uint8_t *ny = (uint8_t *)realloc(sl->y, y_need);
 		if (ny == NULL) return false;
 		sl->y = ny;
 		sl->y_cap = y_need;
-	} else if (sl->y_cap > CAM_ZSL_SHRINK_THRESHOLD && y_need * 2u <= sl->y_cap) {
+	} else if ((sl->y_cap > CAM_ZSL_SHRINK_THRESHOLD && y_need * 2u <= sl->y_cap) ||
+	    (strict_shrink && sl->y_cap > y_need)) {
 		uint8_t *ny = (uint8_t *)realloc(sl->y, y_need);
 		if (ny != NULL) {
 			sl->y = ny;
@@ -419,10 +527,16 @@ cam_zsl_ring_push(struct cam_zsl_ring *ring, const struct cam_zsl_meta *meta,
 	}
 	if (sl->uv_cap < uv_need) {
 		uint8_t *nuv = (uint8_t *)realloc(sl->uv, uv_need);
-		if (nuv == NULL) return false;
+		if (nuv == NULL) {
+			/* Atomic rollback on UV OOM: never leave valid=true with stale meta & mismatched Y/UV */
+			cam_zsl_slot_release_bufs(sl, true);
+			ring->count = cam_zsl_ring_recount_valid(ring);
+			return false;
+		}
 		sl->uv = nuv;
 		sl->uv_cap = uv_need;
-	} else if (sl->uv_cap > (CAM_ZSL_SHRINK_THRESHOLD >> 1) && uv_need * 2u <= sl->uv_cap) {
+	} else if ((sl->uv_cap > (CAM_ZSL_SHRINK_THRESHOLD >> 1) && uv_need * 2u <= sl->uv_cap) ||
+	    (strict_shrink && sl->uv_cap > uv_need)) {
 		uint8_t *nuv = (uint8_t *)realloc(sl->uv, uv_need);
 		if (nuv != NULL) {
 			sl->uv = nuv;
@@ -447,10 +561,8 @@ cam_zsl_ring_push(struct cam_zsl_ring *ring, const struct cam_zsl_meta *meta,
 	sl->meta = *meta;
 	sl->valid = true;
 
-	ring->head = (ring->head + 1u) % CAM_ZSL_RING_CAP;
-	if (ring->count < CAM_ZSL_RING_CAP) {
-		ring->count++;
-	}
+	ring->head = (slot_idx + 1u) % CAM_ZSL_RING_CAP;
+	ring->count = cam_zsl_ring_recount_valid(ring);
 	ring->total_pushed++;
 	return true;
 }
@@ -647,6 +759,18 @@ cam_zoom_ctrl_init(struct cam_zoom_ctrl *zc, uint32_t initial_sensor)
 	zc->start_drc = 1.0f;
 }
 
+void
+cam_zoom_ctrl_set_sensor_otp(struct cam_zoom_ctrl *zc, uint32_t sensor,
+    const struct cam_sensor_otp_cal *otp)
+{
+	if (zc == NULL || sensor > 3u) return;
+	if (otp == NULL) {
+		memset(&zc->sensor_otp[sensor], 0, sizeof(zc->sensor_otp[sensor]));
+	} else {
+		zc->sensor_otp[sensor] = *otp;
+	}
+}
+
 /* ============================================================================
  * 3b. 4-Sensor Stock Chromatix refPtV1 Spectral Calibration & Cross-Sensor Handoff
  * ============================================================================ */
@@ -791,6 +915,29 @@ cam_sensor_estimate_cct_from_wb(uint32_t sensor, const float wb[3])
 	return 5000.0f;
 }
 
+static float
+cam_reconcile_cct_hint(uint32_t sensor, float cct_hint, const float wb_gold[3])
+{
+	bool wb_valid = (wb_gold != NULL && isfinite(wb_gold[0]) && isfinite(wb_gold[2]) &&
+	    wb_gold[0] > 0.1f && wb_gold[2] > 0.1f);
+	float est_cct = wb_valid ? cam_sensor_estimate_cct_from_wb(sensor, wb_gold) : 5000.0f;
+	if (isfinite(cct_hint) && cct_hint >= 1800.0f && cct_hint <= 12000.0f) {
+		if (!wb_valid) {
+			return cct_hint;
+		}
+		/* Stale-CCT consistency guard: preserve caller hint within +-1200K of WB-implied CCT,
+		 * and smoothly blend toward WB-implied CCT when hint diverges strongly (e.g. stale 6500K
+		 * hint carried into a 2800K tungsten room). */
+		float diff = fabsf(cct_hint - est_cct);
+		if (diff > 1200.0f) {
+			float w_est = m3_clampf((diff - 1200.0f) / 1200.0f, 0.0f, 0.85f);
+			return expf(logf(cct_hint) * (1.0f - w_est) + logf(est_cct) * w_est);
+		}
+		return cct_hint;
+	}
+	return est_cct;
+}
+
 bool
 cam_convert_wb_cross_sensor(uint32_t src_sensor, uint32_t dst_sensor, float cct_hint,
     const float src_wb[3], float dst_wb[3])
@@ -806,22 +953,7 @@ cam_convert_wb_cross_sensor(uint32_t src_sensor, uint32_t dst_sensor, float cct_
 		dst_wb[2] = m3_clampf(sb, 0.50f, 5.50f);
 		return true;
 	}
-	float est_cct = cam_sensor_estimate_cct_from_wb(src_sensor, src_wb);
-	float cct;
-	if (isfinite(cct_hint) && cct_hint >= 1800.0f && cct_hint <= 12000.0f) {
-		/* Stale-CCT consistency guard: preserve caller hint within +-1200K of WB-implied CCT,
-		 * and smoothly blend toward WB-implied CCT when hint diverges strongly (e.g. stale 6500K
-		 * hint carried into a 2800K tungsten room). */
-		float diff = fabsf(cct_hint - est_cct);
-		if (diff > 1200.0f) {
-			float w_est = m3_clampf((diff - 1200.0f) / 1200.0f, 0.0f, 0.85f);
-			cct = expf(logf(cct_hint) * (1.0f - w_est) + logf(est_cct) * w_est);
-		} else {
-			cct = cct_hint;
-		}
-	} else {
-		cct = est_cct;
-	}
+	float cct = cam_reconcile_cct_hint(src_sensor, cct_hint, src_wb);
 	float rg_src = 0.0f, bg_src = 0.0f, rg_dst = 0.0f, bg_dst = 0.0f;
 	if (!cam_sensor_golden_ref_at_cct(src_sensor, cct, &rg_src, &bg_src) ||
 	    !cam_sensor_golden_ref_at_cct(dst_sensor, cct, &rg_dst, &bg_dst) ||
@@ -923,8 +1055,7 @@ cam_warm_handoff_transfer(const struct cam_warm_handoff_in *in, struct cam_warm_
 		out->dst_wb[2] = 1.0f;
 	}
 	out->dst_lux = isfinite(in->src_lux) ? in->src_lux : -1.0f;
-	out->dst_cct = (isfinite(in->src_cct) && in->src_cct >= 1500.0f)
-	    ? in->src_cct : cam_sensor_estimate_cct_from_wb(in->src_sensor, in->src_wb);
+	out->dst_cct = cam_reconcile_cct_hint(in->src_sensor, in->src_cct, in->src_wb);
 	out->dst_drc = (isfinite(in->src_drc) && in->src_drc >= 1.0f && in->src_drc <= 3.0f)
 	    ? in->src_drc : 1.0f;
 	out->ev_ratio = ev_ratio;
@@ -962,6 +1093,24 @@ cam_otp_valid_ratios(const struct cam_sensor_otp_cal *otp, float *rg_ratio_out, 
 	if (rg_ratio_out != NULL) *rg_ratio_out = m3_clampf(r_rat, 0.65f, 1.55f);
 	if (bg_ratio_out != NULL) *bg_ratio_out = m3_clampf(b_rat, 0.65f, 1.55f);
 	return true;
+}
+
+float
+cam_sensor_estimate_cct_from_wb_otp(uint32_t sensor, const float wb[3],
+    const struct cam_sensor_otp_cal *otp)
+{
+	if (sensor > 3u || wb == NULL || !isfinite(wb[0]) || !isfinite(wb[2]) ||
+	    wb[0] <= 0.1f || wb[2] <= 0.1f) {
+		return 5000.0f;
+	}
+	float rg_rat = 1.0f, bg_rat = 1.0f;
+	(void)cam_otp_valid_ratios(otp, &rg_rat, &bg_rat);
+	float wb_gold[3] = {
+		m3_clampf(wb[0] * rg_rat, 0.40f, 6.00f),
+		1.0f,
+		m3_clampf(wb[2] * bg_rat, 0.40f, 6.00f),
+	};
+	return cam_sensor_estimate_cct_from_wb(sensor, wb_gold);
 }
 
 bool
@@ -1078,8 +1227,18 @@ cam_warm_handoff_transfer_ex(const struct cam_warm_handoff_ex_in *in,
 		out->base.dst_wb[2] = 1.0f;
 	}
 	out->base.dst_lux = isfinite(in->base.src_lux) ? in->base.src_lux : -1.0f;
-	out->base.dst_cct = (isfinite(in->base.src_cct) && in->base.src_cct >= 1500.0f)
-	    ? in->base.src_cct : cam_sensor_estimate_cct_from_wb(in->base.src_sensor, in->base.src_wb);
+	if (isfinite(in->base.src_wb[0]) && isfinite(in->base.src_wb[2]) &&
+	    in->base.src_wb[0] > 0.1f && in->base.src_wb[2] > 0.1f) {
+		float wb_src_gold[3] = {
+			m3_clampf(in->base.src_wb[0] * src_rg_rat, 0.40f, 6.00f),
+			1.0f,
+			m3_clampf(in->base.src_wb[2] * src_bg_rat, 0.40f, 6.00f),
+		};
+		out->base.dst_cct = cam_reconcile_cct_hint(in->base.src_sensor, in->base.src_cct, wb_src_gold);
+	} else {
+		out->base.dst_cct = (isfinite(in->base.src_cct) && in->base.src_cct >= 1800.0f &&
+		    in->base.src_cct <= 12000.0f) ? in->base.src_cct : 5000.0f;
+	}
 	out->base.dst_drc = (isfinite(in->base.src_drc) && in->base.src_drc >= 1.0f && in->base.src_drc <= 3.0f)
 	    ? in->base.src_drc : 1.0f;
 	out->base.ev_ratio = ev_ratio;
@@ -1087,6 +1246,274 @@ cam_warm_handoff_transfer_ex(const struct cam_warm_handoff_ex_in *in,
 	out->dst_ccm_invalidated = out->base.cross_sensor;
 	out->dst_exp_delay_frames = cam_sensor_exposure_delay_frames(in->base.dst_sensor);
 	return true;
+}
+
+static bool
+cam_validate_and_norm_ccm(const float in_ccm[9], float out_ccm[9])
+{
+	if (in_ccm == NULL || out_ccm == NULL) return false;
+	for (int i = 0; i < 9; i++) {
+		if (!isfinite(in_ccm[i]) || fabsf(in_ccm[i]) > 16.0f) {
+			return false;
+		}
+	}
+	float tmp[9];
+	for (int r = 0; r < 3; r++) {
+		float row_sum = in_ccm[r * 3 + 0] + in_ccm[r * 3 + 1] + in_ccm[r * 3 + 2];
+		if (!isfinite(row_sum) || fabsf(row_sum) <= 0.25f) {
+			return false;
+		}
+		float scale = (fabsf(row_sum - 1.0f) > 1e-4f) ? (1.0f / row_sum) : 1.0f;
+		tmp[r * 3 + 0] = in_ccm[r * 3 + 0] * scale;
+		tmp[r * 3 + 1] = in_ccm[r * 3 + 1] * scale;
+		tmp[r * 3 + 2] = in_ccm[r * 3 + 2] * scale;
+	}
+	memcpy(out_ccm, tmp, sizeof(tmp));
+	return true;
+}
+
+static void
+cam_set_identity_ccm(float ccm[9])
+{
+	static const float k_id[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+	memcpy(ccm, k_id, sizeof(k_id));
+}
+
+void
+cam_multicam_sync_init(struct cam_multicam_sync *ms, uint32_t initial_sensor, bool initial_isz)
+{
+	if (ms == NULL) return;
+	memset(ms, 0, sizeof(*ms));
+	ms->active_sensor = (initial_sensor <= 3u) ? initial_sensor : 1u;
+	ms->active_isz = (ms->active_sensor == 1u) && initial_isz;
+	ms->switch_epoch = 1ULL;
+	ms->live_exp_ns = 10000000ULL;
+	ms->live_gain_x = 1.0f;
+	ms->live_wb[0] = 1.0f;
+	ms->live_wb[1] = 1.0f;
+	ms->live_wb[2] = 1.0f;
+	ms->live_lux = 200.0f;
+	ms->live_cct = 5000.0f;
+	ms->live_drc = 1.0f;
+	cam_set_identity_ccm(ms->live_ccm);
+}
+
+void
+cam_multicam_sync_set_otp(struct cam_multicam_sync *ms, uint32_t sensor,
+    const struct cam_sensor_otp_cal *otp)
+{
+	if (ms == NULL || sensor > 3u) return;
+	if (otp == NULL) {
+		memset(&ms->sensor_otp[sensor], 0, sizeof(ms->sensor_otp[sensor]));
+	} else {
+		ms->sensor_otp[sensor] = *otp;
+	}
+}
+
+bool
+cam_multicam_sync_set_sensor_ccm(struct cam_multicam_sync *ms, uint32_t sensor,
+    const float ccm[9])
+{
+	if (ms == NULL || sensor > 3u || ccm == NULL) return false;
+	float norm[9];
+	if (!cam_validate_and_norm_ccm(ccm, norm)) {
+		return false;
+	}
+	memcpy(ms->sensor_ccm[sensor], norm, sizeof(norm));
+	ms->sensor_ccm_valid[sensor] = true;
+	if (sensor == ms->active_sensor && !ms->has_live_ccm) {
+		memcpy(ms->live_ccm, norm, sizeof(norm));
+		ms->has_live_ccm = true;
+	}
+	return true;
+}
+
+bool
+cam_multicam_sync_meta_matches(const struct cam_multicam_sync *ms, uint64_t epoch,
+    uint32_t sensor)
+{
+	return (ms != NULL && sensor <= 3u &&
+	    epoch == ms->switch_epoch && sensor == ms->active_sensor);
+}
+
+bool
+cam_multicam_sync_update_live(struct cam_multicam_sync *ms, uint64_t epoch,
+    uint32_t sensor, uint64_t exp_ns, float gain_x, const float wb[3], float lux,
+    float cct, float drc, const float ccm_opt[9])
+{
+	if (ms == NULL) return false;
+	if (!cam_multicam_sync_meta_matches(ms, epoch, sensor)) {
+		ms->stale_meta_rejected++;
+		return false;
+	}
+	if (exp_ns < 10000ULL || !isfinite(gain_x) || gain_x < 0.5f ||
+	    wb == NULL || !isfinite(wb[0]) || !isfinite(wb[2]) ||
+	    wb[0] < 0.25f || wb[2] < 0.25f) {
+		return false;
+	}
+	ms->live_exp_ns = exp_ns;
+	ms->live_gain_x = m3_clampf(gain_x, 0.5f, 64.0f);
+	ms->live_wb[0] = m3_clampf(wb[0], 0.40f, 6.00f);
+	ms->live_wb[1] = 1.0f;
+	ms->live_wb[2] = m3_clampf(wb[2], 0.40f, 6.00f);
+	if (isfinite(lux)) {
+		ms->live_lux = lux;
+	}
+	float rg_rat = 1.0f, bg_rat = 1.0f;
+	(void)cam_otp_valid_ratios(&ms->sensor_otp[sensor], &rg_rat, &bg_rat);
+	float wb_gold[3] = {
+		m3_clampf(ms->live_wb[0] * rg_rat, 0.40f, 6.00f),
+		1.0f,
+		m3_clampf(ms->live_wb[2] * bg_rat, 0.40f, 6.00f),
+	};
+	ms->live_cct = cam_reconcile_cct_hint(sensor, cct, wb_gold);
+	if (isfinite(drc) && drc >= 1.0f && drc <= 3.0f) {
+		ms->live_drc = drc;
+	}
+	if (ccm_opt != NULL) {
+		float norm[9];
+		if (cam_validate_and_norm_ccm(ccm_opt, norm)) {
+			memcpy(ms->live_ccm, norm, sizeof(norm));
+			ms->has_live_ccm = true;
+		}
+	}
+	ms->has_live = true;
+	return true;
+}
+
+bool
+cam_multicam_sync_switch(struct cam_multicam_sync *ms, uint32_t dst_sensor,
+    bool dst_isz, struct cam_multicam_switch_out *out)
+{
+	if (ms == NULL || dst_sensor > 3u) return false;
+	bool norm_dst_isz = (dst_sensor == 1u) && dst_isz;
+	uint32_t src_sensor = ms->active_sensor;
+	bool src_isz = ms->active_isz;
+
+	if (src_sensor == dst_sensor && src_isz == norm_dst_isz) {
+		if (out != NULL) {
+			memset(out, 0, sizeof(*out));
+			out->switch_epoch = ms->switch_epoch;
+			out->src_sensor = src_sensor;
+			out->src_isz = src_isz;
+			out->dst_sensor = dst_sensor;
+			out->dst_isz = norm_dst_isz;
+			out->handoff.base.dst_exp_ns = ms->live_exp_ns;
+			out->handoff.base.dst_gain_x = ms->live_gain_x;
+			memcpy(out->handoff.base.dst_wb, ms->live_wb, sizeof(ms->live_wb));
+			out->handoff.base.dst_lux = ms->live_lux;
+			out->handoff.base.dst_cct = ms->live_cct;
+			out->handoff.base.dst_drc = ms->live_drc;
+			out->handoff.base.ev_ratio = 1.0f;
+			out->handoff.base.cross_sensor = false;
+			out->handoff.dst_ccm_invalidated = false;
+			out->handoff.dst_exp_delay_frames = cam_sensor_exposure_delay_frames(dst_sensor);
+			out->handoff.otp_rg_scale = 1.0f;
+			out->handoff.otp_bg_scale = 1.0f;
+			memcpy(out->dst_ccm, ms->live_ccm, sizeof(ms->live_ccm));
+			out->dst_ccm_from_sensor = ms->sensor_ccm_valid[dst_sensor];
+		}
+		return true;
+	}
+
+	struct cam_warm_handoff_ex_in hi;
+	memset(&hi, 0, sizeof(hi));
+	hi.base.src_sensor = src_sensor;
+	hi.base.dst_sensor = dst_sensor;
+	hi.base.src_exp_ns = (ms->live_exp_ns >= 10000ULL) ? ms->live_exp_ns : 10000000ULL;
+	hi.base.src_gain_x = (isfinite(ms->live_gain_x) && ms->live_gain_x >= 0.5f) ? ms->live_gain_x : 1.0f;
+	hi.base.src_lux = ms->live_lux;
+	hi.base.src_cct = ms->live_cct;
+	hi.base.src_drc = ms->live_drc;
+	hi.src_isz = src_isz;
+	hi.dst_isz = norm_dst_isz;
+	hi.src_otp = ms->sensor_otp[src_sensor];
+	hi.dst_otp = ms->sensor_otp[dst_sensor];
+
+	if (ms->has_live) {
+		memcpy(hi.base.src_wb, ms->live_wb, sizeof(hi.base.src_wb));
+	} else {
+		/* Cold-switch before first live frame: derive physical D50 unit WB from Stock ref + OTP */
+		float srg = 0.5f, sbg = 0.5f;
+		(void)cam_sensor_golden_ref_at_cct(src_sensor, hi.base.src_cct, &srg, &sbg);
+		float rg_rat = 1.0f, bg_rat = 1.0f;
+		(void)cam_otp_valid_ratios(&hi.src_otp, &rg_rat, &bg_rat);
+		hi.base.src_wb[0] = m3_clampf((1.0f / srg) / rg_rat, 0.40f, 6.00f);
+		hi.base.src_wb[1] = 1.0f;
+		hi.base.src_wb[2] = m3_clampf((1.0f / sbg) / bg_rat, 0.40f, 6.00f);
+	}
+
+	struct cam_warm_handoff_ex_out ho;
+	if (!cam_warm_handoff_transfer_ex(&hi, &ho)) {
+		return false;
+	}
+
+	float dst_native_ccm[9];
+	if (ms->sensor_ccm_valid[dst_sensor]) {
+		memcpy(dst_native_ccm, ms->sensor_ccm[dst_sensor], sizeof(dst_native_ccm));
+	} else {
+		cam_set_identity_ccm(dst_native_ccm);
+	}
+
+	ms->switch_epoch++;
+	ms->switch_count++;
+	ms->active_sensor = dst_sensor;
+	ms->active_isz = norm_dst_isz;
+	ms->live_exp_ns = ho.base.dst_exp_ns;
+	ms->live_gain_x = ho.base.dst_gain_x;
+	memcpy(ms->live_wb, ho.base.dst_wb, sizeof(ms->live_wb));
+	ms->live_lux = ho.base.dst_lux;
+	ms->live_cct = ho.base.dst_cct;
+	ms->live_drc = ho.base.dst_drc;
+	ms->has_live = true;
+
+	bool cross = ho.base.cross_sensor;
+	if (cross) {
+		/* Cross-sensor switch: hard-invalidate incompatible source CCM/LSC and snap to target native CCM */
+		ms->ccm_ramp_step = 0u;
+		ms->ccm_ramp_total = 0u;
+		memcpy(ms->live_ccm, dst_native_ccm, sizeof(ms->live_ccm));
+		ms->has_live_ccm = ms->sensor_ccm_valid[dst_sensor];
+	} else {
+		/* Same-sensor 1x <-> 2x ISZ: preserve smooth 4-frame CCM ramp without hard discontinuity */
+		memcpy(ms->ccm_ramp_src, ms->live_ccm, sizeof(ms->ccm_ramp_src));
+		memcpy(ms->ccm_ramp_dst, dst_native_ccm, sizeof(ms->ccm_ramp_dst));
+		ms->ccm_ramp_step = 0u;
+		ms->ccm_ramp_total = CAM_ZOOM_ISZ_TRANSITION_FRAMES;
+	}
+
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+		out->switch_epoch = ms->switch_epoch;
+		out->src_sensor = src_sensor;
+		out->src_isz = src_isz;
+		out->dst_sensor = dst_sensor;
+		out->dst_isz = norm_dst_isz;
+		out->handoff = ho;
+		memcpy(out->dst_ccm, dst_native_ccm, sizeof(out->dst_ccm));
+		out->dst_ccm_from_sensor = ms->sensor_ccm_valid[dst_sensor];
+		out->lsc_invalidated = cross;
+		out->awb_reanchor_required = cross;
+	}
+	return true;
+}
+
+bool
+cam_multicam_sync_step_ccm(struct cam_multicam_sync *ms, float out_ccm[9])
+{
+	if (ms == NULL || out_ccm == NULL) return false;
+	if (ms->ccm_ramp_total > 0u && ms->ccm_ramp_step < ms->ccm_ramp_total) {
+		ms->ccm_ramp_step++;
+		float t = (float)ms->ccm_ramp_step / (float)ms->ccm_ramp_total;
+		float alpha = t * t * (3.0f - 2.0f * t);
+		if (!cam_blend_ccm_smooth(ms->ccm_ramp_src, ms->ccm_ramp_dst, alpha, out_ccm)) {
+			memcpy(out_ccm, ms->ccm_ramp_dst, sizeof(ms->ccm_ramp_dst));
+		}
+		memcpy(ms->live_ccm, out_ccm, sizeof(ms->live_ccm));
+		return true;
+	}
+	memcpy(out_ccm, ms->live_ccm, sizeof(ms->live_ccm));
+	return false;
 }
 
 static void
@@ -1183,8 +1610,17 @@ cam_zoom_ctrl_step_impl(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t
 		    : ev_ratio;
 		const float *wb_src = prev_in_trans ? cur_wb_inflight : wb_in;
 		if (spectral_convert) {
-			(void)cam_convert_wb_cross_sensor(prev_sensor, want_sensor, cur_cct,
-			    wb_src, zc->start_wb);
+			const struct cam_sensor_otp_cal *src_otp = (prev_sensor <= 3u && zc->sensor_otp[prev_sensor].valid)
+			    ? &zc->sensor_otp[prev_sensor] : NULL;
+			const struct cam_sensor_otp_cal *dst_otp = (want_sensor <= 3u && zc->sensor_otp[want_sensor].valid)
+			    ? &zc->sensor_otp[want_sensor] : NULL;
+			if (src_otp != NULL || dst_otp != NULL) {
+				(void)cam_convert_wb_cross_sensor_otp(prev_sensor, want_sensor, cur_cct,
+				    wb_src, src_otp, dst_otp, zc->start_wb);
+			} else {
+				(void)cam_convert_wb_cross_sensor(prev_sensor, want_sensor, cur_cct,
+				    wb_src, zc->start_wb);
+			}
 		} else {
 			zc->start_wb[0] = wb_src[0];
 			zc->start_wb[1] = 1.0f;
@@ -2430,7 +2866,11 @@ cam_pano_finish(struct cam_pano_ctx *ctx)
 {
 	if (ctx == NULL) return false;
 	if (ctx->state == CAM_PANO_CAPTURING || ctx->state == CAM_PANO_ARMED || ctx->state == CAM_PANO_FINISHING) {
-		ctx->state = (ctx->used_w > 0u) ? CAM_PANO_DONE : CAM_PANO_ABORTED;
+		if (ctx->used_w > 0u) {
+			ctx->state = CAM_PANO_DONE;
+		} else {
+			cam_pano_abort(ctx);
+		}
 	}
 	return ctx->state == CAM_PANO_DONE;
 }
@@ -2439,7 +2879,29 @@ void
 cam_pano_abort(struct cam_pano_ctx *ctx)
 {
 	if (ctx == NULL) return;
+	/* Reclaim up to 64 MiB panorama NV12 canvas immediately on abnormal exit / cancel. */
+	free(ctx->canvas_y);
+	free(ctx->canvas_uv);
+	ctx->canvas_y = NULL;
+	ctx->canvas_uv = NULL;
+	ctx->used_w = 0u;
 	ctx->state = CAM_PANO_ABORTED;
+}
+
+size_t
+cam_pano_resident_bytes(const struct cam_pano_ctx *ctx)
+{
+	if (ctx == NULL || ctx->max_canvas_w == 0u || ctx->canvas_h < 2u) {
+		return 0u;
+	}
+	size_t total = 0u;
+	if (ctx->canvas_y != NULL) {
+		total += (size_t)ctx->max_canvas_w * (size_t)ctx->canvas_h;
+	}
+	if (ctx->canvas_uv != NULL) {
+		total += (size_t)ctx->max_canvas_w * (size_t)(ctx->canvas_h / 2u);
+	}
+	return total;
 }
 
 bool

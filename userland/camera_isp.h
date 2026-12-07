@@ -378,6 +378,10 @@ void isp_render_full_nv12(const struct isp *isp, const struct redwood_camera_fra
  */
 bool isp_lsc_from_flat(struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, float *min_ratio);
 void isp_set_ccm(struct isp *isp, const float m[9]);
+/* Atomic cross-sensor ISP color/3A state reset (WB + row-normalized CCM + DRC + LSC invalidation)
+ * so rapid multi-cam switches (UW <-> Wide <-> 2x ISZ <-> UDC) never drag stale AWB/AE/LSC/CCM. */
+bool isp_reset_cross_sensor_color_state(struct isp *isp, const float dst_wb[3],
+    const float dst_ccm[9], float dst_drc, bool invalidate_lsc);
 /* the tuning in PATH in place of the one there was: false, and none, if it is not one */
 bool isp_load_tuning(struct isp *isp, const char *path);
 /* the colour matrix and lens shading for a scene of this lux index and colour temperature, from the tuning */
@@ -582,6 +586,8 @@ bool isp_udc_depurple_run_tiled_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, s
 
 #define ISP_UDC_STOCK_MAX_DIM                8192u
 #define ISP_UDC_STOCK_MAX_REPACK_BYTES       (48u * 1024u * 1024u)
+#define ISP_UDC_FOURCC_420F                  0x34323066u /* '420f' Full-range NV12 */
+#define ISP_UDC_FOURCC_420V                  0x34323076u /* '420v' Video-range NV12 */
 
 enum isp_udc_stock_rc {
 	ISP_UDC_STOCK_OK              =  0,
@@ -636,6 +642,7 @@ struct isp_udc_stock_bridge_cfg {
 	bool     allow_c_fallback; /* Stock-First default=false (fail-closed); true logs & runs C fallback */
 	bool     has_sensor;       /* true to honor explicit sensor below; false defaults to 2 (OV16A1Q) */
 	uint32_t sensor;           /* Sensor ID when has_sensor=true (default 2 = OV16A1Q UDC, N+2) */
+	uint32_t pixel_format;     /* Optional FourCC: 0=use video_range, '420f'=full, '420v'=video; other=fail-closed */
 };
 
 struct isp_udc_stock_bridge_result {
@@ -665,6 +672,16 @@ struct isp_udc_stock_bridge_stats {
 void isp_udc_stock_preset_params(uint32_t preset, float *sat_max, float *roi_reserve, float *manual_add);
 
 void isp_udc_stock_normalize_roi(const int32_t *roi_in, bool has_roi, uint32_t width, uint32_t height,
+    int32_t roi_out[4], bool *valid_roi_out);
+
+/* Validate NV12 FourCC ('420f'/'420v'); rejects P010 ('x420'/'xf20') and non-NV12 fail-closed. */
+bool isp_udc_stock_validate_nv12_format(uint32_t pixel_format, bool *video_range_out);
+
+/* Transform normalized [0..1] face ROI (nx,ny,nw,nh) through OV16A1Q rotation (rotate_deg + turned)
+ * and optional front selfie horizontal mirror (mirror_x) into even-4:2:0 upright NV12 pixels.
+ * Degenerate/invalid inputs fall back cleanly to Stock {-1, -1, -1, -1} sentinel. */
+void isp_udc_stock_transform_norm_roi(float nx, float ny, float nw, float nh,
+    int rotate_deg, bool turned, bool mirror_x, uint32_t width, uint32_t height,
     int32_t roi_out[4], bool *valid_roi_out);
 
 bool isp_udc_stock_bridge_set_default_ops(const struct isp_udc_stock_bridge_ops *ops);

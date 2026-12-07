@@ -39,8 +39,57 @@ extern void objc_autoreleasePoolPop(void *pool);
 #define PORTRAIT_MAX_THREADS      4u
 
 static pthread_mutex_t g_portrait_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_portrait_still_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct camera_portrait_stats g_stats;
 static _Atomic uint32_t g_portrait_threads_override = 0u; /* 0 = auto (4), 1..4 = explicit */
+
+/* Wave 15: Lock-free atomic scratch memory & Jetsam peak telemetry (TSan-clean). */
+static _Atomic uint64_t g_mem_live_bytes     = 0u;
+static _Atomic uint64_t g_mem_peak_bytes     = 0u;
+static _Atomic uint64_t g_mem_alloc_calls    = 0u;
+static _Atomic uint64_t g_mem_free_calls     = 0u;
+static _Atomic uint32_t g_mem_active_renders = 0u;
+static _Atomic uint32_t g_mem_oom_fallbacks  = 0u;
+
+static void *
+portrait_alloc_bytes(size_t bytes)
+{
+	if (bytes == 0u) {
+		return NULL;
+	}
+	void *p = malloc(bytes);
+	if (p == NULL) {
+		atomic_fetch_add_explicit(&g_mem_oom_fallbacks, 1u, memory_order_relaxed);
+		return NULL;
+	}
+	uint64_t cur = atomic_fetch_add_explicit(&g_mem_live_bytes, (uint64_t)bytes,
+	    memory_order_relaxed) + (uint64_t)bytes;
+	atomic_fetch_add_explicit(&g_mem_alloc_calls, 1u, memory_order_relaxed);
+	uint64_t prev_peak = atomic_load_explicit(&g_mem_peak_bytes, memory_order_relaxed);
+	while (cur > prev_peak &&
+	    !atomic_compare_exchange_weak_explicit(&g_mem_peak_bytes, &prev_peak, cur,
+	        memory_order_relaxed, memory_order_relaxed)) {
+	}
+	return p;
+}
+
+static void
+portrait_free_bytes(void *ptr, size_t bytes)
+{
+	if (ptr == NULL) {
+		return;
+	}
+	free(ptr);
+	atomic_fetch_add_explicit(&g_mem_free_calls, 1u, memory_order_relaxed);
+	uint64_t prev = atomic_load_explicit(&g_mem_live_bytes, memory_order_relaxed);
+	while (prev > 0u) {
+		uint64_t next = (prev >= (uint64_t)bytes) ? (prev - (uint64_t)bytes) : 0u;
+		if (atomic_compare_exchange_weak_explicit(&g_mem_live_bytes, &prev, next,
+		    memory_order_relaxed, memory_order_relaxed)) {
+			break;
+		}
+	}
+}
 
 void
 camera_portrait_set_threads(uint32_t max_threads)
@@ -219,6 +268,30 @@ camera_portrait_reset_stats(void)
 	pthread_mutex_lock(&g_portrait_lock);
 	memset(&g_stats, 0, sizeof(g_stats));
 	pthread_mutex_unlock(&g_portrait_lock);
+}
+
+void
+camera_portrait_get_mem_stats(struct camera_portrait_mem_stats *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	out->live_bytes     = atomic_load_explicit(&g_mem_live_bytes, memory_order_relaxed);
+	out->peak_bytes     = atomic_load_explicit(&g_mem_peak_bytes, memory_order_relaxed);
+	out->alloc_calls    = atomic_load_explicit(&g_mem_alloc_calls, memory_order_relaxed);
+	out->free_calls     = atomic_load_explicit(&g_mem_free_calls, memory_order_relaxed);
+	out->active_renders = atomic_load_explicit(&g_mem_active_renders, memory_order_relaxed);
+	out->oom_fallbacks  = atomic_load_explicit(&g_mem_oom_fallbacks, memory_order_relaxed);
+}
+
+void
+camera_portrait_reset_mem_stats(void)
+{
+	uint64_t live = atomic_load_explicit(&g_mem_live_bytes, memory_order_relaxed);
+	atomic_store_explicit(&g_mem_peak_bytes, live, memory_order_relaxed);
+	atomic_store_explicit(&g_mem_alloc_calls, 0u, memory_order_relaxed);
+	atomic_store_explicit(&g_mem_free_calls, 0u, memory_order_relaxed);
+	atomic_store_explicit(&g_mem_oom_fallbacks, 0u, memory_order_relaxed);
 }
 
 /* ---- Bilinear Grid Helpers ------------------------------------------------------------------------ */
@@ -532,7 +605,8 @@ vision_run_one_quality_locked(CVPixelBufferRef in_pb, unsigned long quality_leve
 			OSType fmt = CVPixelBufferGetPixelFormatType(mpb);
 			const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(mpb);
 			if (base != NULL && mw >= 16u && mh >= 16u && mw <= 4096u && mh <= 4096u) {
-				uint8_t *copy = (uint8_t *)malloc(mw * mh);
+				size_t copy_bytes = mw * mh;
+				uint8_t *copy = (uint8_t *)portrait_alloc_bytes(copy_bytes);
 				if (copy != NULL) {
 					if (fmt == kCVPixelFormatType_OneComponent8 && bpr >= mw) {
 						for (size_t r = 0; r < mh; r++) {
@@ -554,7 +628,7 @@ vision_run_one_quality_locked(CVPixelBufferRef in_pb, unsigned long quality_leve
 						*out_w = (uint32_t)mw;
 						*out_h = (uint32_t)mh;
 					} else {
-						free(copy);
+						portrait_free_bytes(copy, copy_bytes);
 					}
 				}
 			}
@@ -586,7 +660,7 @@ vision_segment_person_nv12(const uint8_t *y, size_t y_stride, const uint8_t *uv,
 	    g_vision.prev_frame_w == width && g_vision.prev_frame_h == height &&
 	    now_us >= g_vision.last_run_us && (now_us - g_vision.last_run_us) < 100000ULL) {
 		size_t sz = (size_t)g_vision.prev_w * g_vision.prev_h;
-		uint8_t *copy = (uint8_t *)malloc(sz);
+		uint8_t *copy = (uint8_t *)portrait_alloc_bytes(sz);
 		if (copy != NULL) {
 			memcpy(copy, g_vision.prev_mask, sz);
 			uint64_t sum = 0ULL;
@@ -616,13 +690,14 @@ vision_segment_person_nv12(const uint8_t *y, size_t y_stride, const uint8_t *uv,
 	if (in_w < 32u) in_w = 32u;
 	if (in_h < 32u) in_h = 32u;
 
-	uint8_t *tmp_y = (uint8_t *)malloc((size_t)in_w * in_h);
-	uint8_t *tmp_u = (uint8_t *)malloc((size_t)in_w * in_h);
-	uint8_t *tmp_v = (uint8_t *)malloc((size_t)in_w * in_h);
+	const size_t in_plane_bytes = (size_t)in_w * in_h;
+	uint8_t *tmp_y = (uint8_t *)portrait_alloc_bytes(in_plane_bytes);
+	uint8_t *tmp_u = (uint8_t *)portrait_alloc_bytes(in_plane_bytes);
+	uint8_t *tmp_v = (uint8_t *)portrait_alloc_bytes(in_plane_bytes);
 	if (tmp_y == NULL || tmp_u == NULL || tmp_v == NULL) {
-		free(tmp_y);
-		free(tmp_u);
-		free(tmp_v);
+		portrait_free_bytes(tmp_y, in_plane_bytes);
+		portrait_free_bytes(tmp_u, in_plane_bytes);
+		portrait_free_bytes(tmp_v, in_plane_bytes);
 		pthread_mutex_unlock(&g_portrait_lock);
 		return false;
 	}
@@ -632,9 +707,9 @@ vision_segment_person_nv12(const uint8_t *y, size_t y_stride, const uint8_t *uv,
 	CVReturn cvr = CVPixelBufferCreate(kCFAllocatorDefault, in_w, in_h,
 	    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, NULL, &in_pb);
 	if (cvr != kCVReturnSuccess || in_pb == NULL) {
-		free(tmp_y);
-		free(tmp_u);
-		free(tmp_v);
+		portrait_free_bytes(tmp_y, in_plane_bytes);
+		portrait_free_bytes(tmp_u, in_plane_bytes);
+		portrait_free_bytes(tmp_v, in_plane_bytes);
 		pthread_mutex_unlock(&g_portrait_lock);
 		return false;
 	}
@@ -662,9 +737,9 @@ vision_segment_person_nv12(const uint8_t *y, size_t y_stride, const uint8_t *uv,
 		}
 		CVPixelBufferUnlockBaseAddress(in_pb, 0);
 	}
-	free(tmp_y);
-	free(tmp_u);
-	free(tmp_v);
+	portrait_free_bytes(tmp_y, in_plane_bytes);
+	portrait_free_bytes(tmp_u, in_plane_bytes);
+	portrait_free_bytes(tmp_v, in_plane_bytes);
 
 	void *pool = objc_autoreleasePoolPush();
 	uint8_t *mask = NULL;
@@ -716,7 +791,7 @@ vision_segment_person_nv12(const uint8_t *y, size_t y_stride, const uint8_t *uv,
 	}
 	float fg_ratio = (float)sum / (255.0f * (float)msz);
 	if (fg_ratio < 0.015f || fg_ratio > 0.96f) {
-		free(mask);
+		portrait_free_bytes(mask, msz);
 		pthread_mutex_unlock(&g_portrait_lock);
 		return false;
 	}
@@ -730,8 +805,8 @@ vision_segment_person_nv12(const uint8_t *y, size_t y_stride, const uint8_t *uv,
 				g_vision.prev_mask[i] = (uint8_t)v;
 			}
 		} else {
-			free(g_vision.prev_mask);
-			g_vision.prev_mask = (uint8_t *)malloc(msz);
+			portrait_free_bytes(g_vision.prev_mask, (size_t)g_vision.prev_w * g_vision.prev_h);
+			g_vision.prev_mask = (uint8_t *)portrait_alloc_bytes(msz);
 			if (g_vision.prev_mask != NULL) {
 				memcpy(g_vision.prev_mask, mask, msz);
 				g_vision.prev_w = mw;
@@ -768,13 +843,14 @@ camera_portrait_release_resources(void)
 		objc_autoreleasePoolPop(pool);
 		g_vision.session = nil;
 	}
-	free(g_vision.prev_mask);
+	portrait_free_bytes(g_vision.prev_mask, (size_t)g_vision.prev_w * g_vision.prev_h);
 	g_vision.prev_mask = NULL;
 	g_vision.prev_w = 0u;
 	g_vision.prev_h = 0u;
 	g_vision.prev_frame_w = 0u;
 	g_vision.prev_frame_h = 0u;
 	g_vision.last_run_us = 0ULL;
+	g_vision.consec_errors = 0u;
 #endif
 	pthread_mutex_unlock(&g_portrait_lock);
 }
@@ -849,11 +925,13 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 	if (!isfinite(focus_cy) || focus_cy < 0.05f || focus_cy > 0.95f) focus_cy = 0.5f;
 
 	const size_t n = (size_t)mask_w * mask_h;
-	uint8_t *ry = (uint8_t *)malloc(n * 6u);
-	float *d_fg = (float *)malloc(n * 3u * sizeof(float));
+	const size_t ry_bytes = n * 6u;
+	const size_t dfg_bytes = n * 3u * sizeof(float);
+	uint8_t *ry = (uint8_t *)portrait_alloc_bytes(ry_bytes);
+	float *d_fg = (float *)portrait_alloc_bytes(dfg_bytes);
 	if (ry == NULL || d_fg == NULL) {
-		free(ry);
-		free(d_fg);
+		portrait_free_bytes(ry, ry_bytes);
+		portrait_free_bytes(d_fg, dfg_bytes);
 		return false;
 	}
 	uint8_t *ru = ry + n;
@@ -955,8 +1033,8 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 	}
 	/* Separation gate: flat or globally uniform-textured scene -> cleanly reject to focus-ellipse */
 	if (valid_buckets == 0u || sep_score < 20.0f) {
-		free(ry);
-		free(d_fg);
+		portrait_free_bytes(ry, ry_bytes);
+		portrait_free_bytes(d_fg, dfg_bytes);
 		return false;
 	}
 
@@ -1223,7 +1301,8 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 
 	/* Topological interior hole fill (O(N) border flood-fill): any background region (<128)
 	 * unreachable from the image border is enclosed inside the subject (e.g. eyeglass lenses). */
-	uint32_t *bfs_q = (uint32_t *)malloc(n * sizeof(uint32_t));
+	const size_t bfs_bytes = n * sizeof(uint32_t);
+	uint32_t *bfs_q = (uint32_t *)portrait_alloc_bytes(bfs_bytes);
 	if (bfs_q != NULL) {
 		uint8_t *vis = sv; /* reuse scratch buffer sv[n] */
 		memset(vis, 0, n);
@@ -1267,7 +1346,7 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 				out_mask[i] = 255u;
 			}
 		}
-		free(bfs_q);
+		portrait_free_bytes(bfs_q, bfs_bytes);
 	}
 
 	uint64_t fg_sum = 0ULL;
@@ -1280,8 +1359,8 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 		*fg_ratio_out = fg_ratio;
 	}
 	uint8_t center_val = out_mask[focal_idx];
-	free(ry);
-	free(d_fg);
+	portrait_free_bytes(ry, ry_bytes);
+	portrait_free_bytes(d_fg, dfg_bytes);
 
 	/* Plausibility check: foreground must occupy 2.5%..85% of frame and include the focal anchor */
 	return (fg_ratio >= 0.025f && fg_ratio <= 0.85f && center_val >= 140u);
@@ -1451,7 +1530,8 @@ camera_portrait_refine_guided_matte(const uint8_t *guide_y, uint32_t gw, uint32_
 	if (!isfinite(eps) || eps < 1e-5f) eps = 0.0025f;
 
 	const size_t n = (size_t)gw * gh;
-	float *buf = (float *)malloc(n * 8u * sizeof(float));
+	const size_t buf_bytes = n * 8u * sizeof(float);
+	float *buf = (float *)portrait_alloc_bytes(buf_bytes);
 	if (buf == NULL) {
 		/* Graceful identity fallback: alpha = coarse_mask */
 		upsample_mask_bilinear_f32(coarse_mask, mw, mh, out_b, gw, gh);
@@ -1499,7 +1579,7 @@ camera_portrait_refine_guided_matte(const uint8_t *guide_y, uint32_t gw, uint32_
 	uint32_t r_avg = (radius > 3u) ? (radius / 2u) : radius;
 	box_filter_f32(a_raw, out_a, tmp, gw, gh, r_avg);
 	box_filter_f32(corr_I, out_b, tmp, gw, gh, r_avg);
-	free(buf);
+	portrait_free_bytes(buf, buf_bytes);
 }
 
 struct guided_ycbcr_job_desc {
@@ -1679,7 +1759,8 @@ camera_portrait_refine_guided_matte_ycbcr(const uint8_t *guide_y, const uint8_t 
 
 	const size_t n = (size_t)gw * gh;
 	/* 16 working planes + PORTRAIT_MAX_THREADS (4) per-thread scratch planes (freed before bokeh!) */
-	float *buf = (float *)malloc(n * (16u + PORTRAIT_MAX_THREADS) * sizeof(float));
+	const size_t buf_bytes = n * (16u + PORTRAIT_MAX_THREADS) * sizeof(float);
+	float *buf = (float *)portrait_alloc_bytes(buf_bytes);
 	if (buf == NULL) {
 		memset(out_au, 0, n * sizeof(float));
 		memset(out_av, 0, n * sizeof(float));
@@ -1753,7 +1834,7 @@ camera_portrait_refine_guided_matte_ycbcr(const uint8_t *guide_y, const uint8_t 
 	};
 	struct guided_ycbcr_batch_ctx fin_ctx = { fin_jobs, tmp_pool, gw, gh, r_avg };
 	portrait_parallel_run(4u, 1u, guided_ycbcr_box_worker, &fin_ctx);
-	free(buf);
+	portrait_free_bytes(buf, buf_bytes);
 }
 
 /* ---- Step 3: Foreground-Excluded Two-Layer Optical Circular-Disk Bokeh Renderer ------------------- */
@@ -2051,7 +2132,8 @@ build_distance_coc_map(const uint8_t *fg_bin, uint8_t *coc_out, uint32_t w, uint
 		return;
 	}
 	const size_t n = (size_t)w * h;
-	uint16_t *dist = (uint16_t *)malloc(n * sizeof(uint16_t));
+	const size_t dist_bytes = n * sizeof(uint16_t);
+	uint16_t *dist = (uint16_t *)portrait_alloc_bytes(dist_bytes);
 	if (dist == NULL) {
 		memset(coc_out, 255, n);
 		return;
@@ -2119,7 +2201,7 @@ build_distance_coc_map(const uint8_t *fg_bin, uint8_t *coc_out, uint32_t w, uint
 		float s = 0.25f + 0.75f * (t * t * (3.0f - 2.0f * t));
 		coc_out[i] = (uint8_t)(s * 255.0f + 0.5f);
 	}
-	free(dist);
+	portrait_free_bytes(dist, dist_bytes);
 }
 
 struct coord_lut {
@@ -2199,9 +2281,11 @@ portrait_comp_2x2_worker(void *vctx, uint32_t tid, uint32_t ur_start, uint32_t u
 
 	int32_t stack_q16[384u * 4u];
 	int32_t *heap_q16 = NULL;
+	size_t heap_q16_bytes = 0u;
 	int32_t *row_q16 = stack_q16;
 	if (gw > 384u) {
-		heap_q16 = (int32_t *)malloc((size_t)gw * 4u * sizeof(int32_t));
+		heap_q16_bytes = (size_t)gw * 4u * sizeof(int32_t);
+		heap_q16 = (int32_t *)portrait_alloc_bytes(heap_q16_bytes);
 		if (heap_q16 == NULL) {
 			return;
 		}
@@ -2417,7 +2501,7 @@ portrait_comp_2x2_worker(void *vctx, uint32_t tid, uint32_t ur_start, uint32_t u
 			}
 		}
 	}
-	free(heap_q16);
+	portrait_free_bytes(heap_q16, heap_q16_bytes);
 }
 
 struct bg_xyzw_build_ctx {
@@ -2480,6 +2564,30 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
     uint32_t *refine_us_out, uint32_t *bokeh_us_out)
 {
 	const bool is_still = ((uint64_t)width * height > 2500000ULL);
+	/* Serialize high-res (>2.5MP) still renders to prevent 2x concurrent Jetsam RSS spikes,
+	 * while keeping <=2.5MP preview renders lock-free parallel. */
+	if (is_still) {
+		pthread_mutex_lock(&g_portrait_still_lock);
+	}
+	atomic_fetch_add_explicit(&g_mem_active_renders, 1u, memory_order_relaxed);
+
+	bool ok = false;
+	uint8_t *guide_yuv = NULL;
+	float *gcoef = NULL;
+	uint8_t *pyr_u8 = NULL;
+	float *bg_xyzw = NULL;
+	struct coord_lut *dgx = NULL;
+	struct coord_lut *dgy = NULL;
+	struct coord_lut *gx_lut = NULL;
+	struct coord_lut *gy_lut = NULL;
+	struct coord_lut *bx_lut = NULL;
+	struct coord_lut *by_lut = NULL;
+	size_t pyr_bytes = 0u;
+	size_t bg_xyzw_bytes = 0u;
+	size_t dgx_bytes = 0u;
+	size_t dgy_bytes = 0u;
+	const size_t w_lut_bytes = (size_t)width * sizeof(struct coord_lut);
+	const size_t h_lut_bytes = (size_t)height * sizeof(struct coord_lut);
 
 	/* 1. 3-Channel YCbCr Guided Filter working grid (<=384 still, <=256 preview; exact aspect) */
 	const uint32_t max_g = is_still ? 384u : 256u;
@@ -2495,12 +2603,12 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 	if (gh < 16u) gh = 16u;
 
 	const size_t gn = (size_t)gw * gh;
-	uint8_t *guide_yuv = (uint8_t *)malloc(gn * 3u);
-	float *gcoef = (float *)malloc(gn * 4u * sizeof(float));
+	const size_t guide_yuv_bytes = gn * 3u;
+	const size_t gcoef_bytes = gn * 4u * sizeof(float);
+	guide_yuv = (uint8_t *)portrait_alloc_bytes(guide_yuv_bytes);
+	gcoef = (float *)portrait_alloc_bytes(gcoef_bytes);
 	if (guide_yuv == NULL || gcoef == NULL) {
-		free(guide_yuv);
-		free(gcoef);
-		return false;
+		goto cleanup;
 	}
 	uint8_t *guide_y = guide_yuv + gn * 0u;
 	uint8_t *guide_u = guide_yuv + gn * 1u;
@@ -2527,7 +2635,7 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 		/* For low-res coarse masks (upscaled >=3x), run a tight 2nd color-guided snap pass
 		 * to pull shifted coarse contours cleanly onto 1-pixel hair, glasses & clothing edges. */
 		if (scale >= 3u) {
-			uint8_t *mid_mask = (uint8_t *)malloc(gn);
+			uint8_t *mid_mask = (uint8_t *)portrait_alloc_bytes(gn);
 			if (mid_mask != NULL) {
 				const float inv255_g = 1.0f / 255.0f;
 				for (size_t i = 0; i < gn; i++) {
@@ -2541,7 +2649,7 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 				}
 				camera_portrait_refine_guided_matte_ycbcr(guide_y, guide_u, guide_v, gw, gh,
 				    mid_mask, gw, gh, gay, gau, gav, gb, 4u, 0.0012f);
-				free(mid_mask);
+				portrait_free_bytes(mid_mask, gn);
 			}
 		}
 	} else {
@@ -2552,7 +2660,9 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 	if (refine_us_out != NULL) {
 		*refine_us_out = (t_ref1 >= t_ref0) ? (uint32_t)(t_ref1 - t_ref0) : 0u;
 	}
-	free(guide_yuv);
+	/* Stage 1 -> Stage 2 handoff: release guide_yuv immediately before bokeh allocations. */
+	portrait_free_bytes(guide_yuv, guide_yuv_bytes);
+	guide_yuv = NULL;
 
 	/* 2. Background bokeh pyramid grid: <=224 long edge for live 30fps preview, <=448 for 12MP still */
 	const uint32_t max_bok = is_still ? 448u : 224u;
@@ -2569,22 +2679,17 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 	if (dh < 16u) dh = 16u;
 
 	const size_t dn = (size_t)dw * dh;
-	uint8_t *pyr_u8 = (uint8_t *)malloc(dn * 11u); /* raw(3) + mid(3) + far(3) + fg_bin(1) + coc_map(1) */
-	float *bg_xyzw = (float *)malloc(dn * 4u * sizeof(float)); /* interleaved float4 AoS */
-	struct coord_lut *gx_lut = (struct coord_lut *)malloc((size_t)width * sizeof(struct coord_lut));
-	struct coord_lut *gy_lut = (struct coord_lut *)malloc((size_t)height * sizeof(struct coord_lut));
-	struct coord_lut *bx_lut = (struct coord_lut *)malloc((size_t)width * sizeof(struct coord_lut));
-	struct coord_lut *by_lut = (struct coord_lut *)malloc((size_t)height * sizeof(struct coord_lut));
-	if (pyr_u8 == NULL || bg_xyzw == NULL ||
-	    gx_lut == NULL || gy_lut == NULL || bx_lut == NULL || by_lut == NULL) {
-		free(gcoef);
-		free(pyr_u8);
-		free(bg_xyzw);
-		free(gx_lut);
-		free(gy_lut);
-		free(bx_lut);
-		free(by_lut);
-		return false;
+	pyr_bytes = dn * 11u;
+	bg_xyzw_bytes = dn * 4u * sizeof(float);
+	dgx_bytes = (size_t)dw * sizeof(struct coord_lut);
+	dgy_bytes = (size_t)dh * sizeof(struct coord_lut);
+
+	pyr_u8 = (uint8_t *)portrait_alloc_bytes(pyr_bytes); /* raw(3) + mid(3) + far(3) + fg_bin(1) + coc_map(1) */
+	bg_xyzw = (float *)portrait_alloc_bytes(bg_xyzw_bytes); /* interleaved float4 AoS */
+	dgx = (struct coord_lut *)portrait_alloc_bytes(dgx_bytes);
+	dgy = (struct coord_lut *)portrait_alloc_bytes(dgy_bytes);
+	if (pyr_u8 == NULL || bg_xyzw == NULL || dgx == NULL || dgy == NULL) {
+		goto cleanup;
 	}
 
 	uint8_t *raw_y   = pyr_u8 + dn *  0u;
@@ -2603,20 +2708,6 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 	downsample_nv12_planes(y, y_stride, uv, uv_stride, width, height, raw_y, raw_u, raw_v, dw, dh);
 
 	/* Evaluate 3-channel refined alpha on the bokeh grid to build strictly foreground-excluded weights! */
-	struct coord_lut *dgx = (struct coord_lut *)malloc((size_t)dw * sizeof(struct coord_lut));
-	struct coord_lut *dgy = (struct coord_lut *)malloc((size_t)dh * sizeof(struct coord_lut));
-	if (dgx == NULL || dgy == NULL) {
-		free(dgx);
-		free(dgy);
-		free(gcoef);
-		free(pyr_u8);
-		free(bg_xyzw);
-		free(gx_lut);
-		free(gy_lut);
-		free(bx_lut);
-		free(by_lut);
-		return false;
-	}
 	build_coord_lut(dgx, dw, gw);
 	build_coord_lut(dgy, dh, gh);
 
@@ -2624,8 +2715,10 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 		gay, gau, gav, gb, raw_y, raw_u, raw_v, fg_bin, bg_xyzw, dgx, dgy, gw, dw
 	};
 	portrait_parallel_run(dh, 24u, portrait_build_bg_xyzw_worker, &bctx);
-	free(dgx);
-	free(dgy);
+	portrait_free_bytes(dgx, dgx_bytes);
+	portrait_free_bytes(dgy, dgy_bytes);
+	dgx = NULL;
+	dgy = NULL;
 
 	/* 3. Smooth optical distance-falloff CoC map + two-layer SIMD circular-disk PSF bokeh */
 	build_distance_coc_map(fg_bin, coc_map, dw, dh);
@@ -2642,6 +2735,18 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 		dw, dh, mid_taps, n_mid, far_taps, n_far
 	};
 	portrait_parallel_run(dh, 24u, convolve_disk_dual_worker, &dctx);
+
+	/* Stage 2 -> Stage 3 handoff: release bg_xyzw (~2.4 MiB on 12MP) BEFORE allocating compositing LUTs! */
+	portrait_free_bytes(bg_xyzw, bg_xyzw_bytes);
+	bg_xyzw = NULL;
+
+	gx_lut = (struct coord_lut *)portrait_alloc_bytes(w_lut_bytes);
+	gy_lut = (struct coord_lut *)portrait_alloc_bytes(h_lut_bytes);
+	bx_lut = (struct coord_lut *)portrait_alloc_bytes(w_lut_bytes);
+	by_lut = (struct coord_lut *)portrait_alloc_bytes(h_lut_bytes);
+	if (gx_lut == NULL || gy_lut == NULL || bx_lut == NULL || by_lut == NULL) {
+		goto cleanup;
+	}
 
 	/* 4. 4-thread tiled single-pass 2x2 Q16 integer Y+UV compositing (bit-exact vs scalar 1-thread). */
 	build_coord_lut(gx_lut, width, gw);
@@ -2662,15 +2767,24 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 	if (bokeh_us_out != NULL) {
 		*bokeh_us_out = (t_bok1 >= t_bok0) ? (uint32_t)(t_bok1 - t_bok0) : 0u;
 	}
+	ok = true;
 
-	free(gcoef);
-	free(pyr_u8);
-	free(bg_xyzw);
-	free(gx_lut);
-	free(gy_lut);
-	free(bx_lut);
-	free(by_lut);
-	return true;
+cleanup:
+	portrait_free_bytes(guide_yuv, guide_yuv_bytes);
+	portrait_free_bytes(gcoef, gcoef_bytes);
+	portrait_free_bytes(pyr_u8, pyr_bytes);
+	portrait_free_bytes(bg_xyzw, bg_xyzw_bytes);
+	portrait_free_bytes(dgx, dgx_bytes);
+	portrait_free_bytes(dgy, dgy_bytes);
+	portrait_free_bytes(gx_lut, w_lut_bytes);
+	portrait_free_bytes(gy_lut, h_lut_bytes);
+	portrait_free_bytes(bx_lut, w_lut_bytes);
+	portrait_free_bytes(by_lut, h_lut_bytes);
+	atomic_fetch_sub_explicit(&g_mem_active_renders, 1u, memory_order_relaxed);
+	if (is_still) {
+		pthread_mutex_unlock(&g_portrait_still_lock);
+	}
+	return ok;
 }
 
 /* ---- Public High-Level Entry Points --------------------------------------------------------------- */
@@ -2782,7 +2896,7 @@ camera_portrait_apply_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_s
 		if (gw < 24u) gw = 24u;
 		if (gh < 24u) gh = 24u;
 
-		uint8_t *geo_mask = (uint8_t *)malloc((size_t)gw * gh);
+		uint8_t *geo_mask = (uint8_t *)portrait_alloc_bytes((size_t)gw * gh);
 		if (geo_mask != NULL) {
 			if (camera_portrait_segment_geodesic_nv12(y, y_stride, uv, uv_stride, width, height,
 			        focus_cx, focus_cy, geo_mask, gw, gh, &fg_ratio, &sep_score)) {
@@ -2812,7 +2926,7 @@ camera_portrait_apply_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_s
 	uint32_t ref_us = 0u, bok_us = 0u;
 	bool ok = render_optical_bokeh_nv12(y, y_stride, uv, uv_stride, width, height,
 	    mask, mw, mh, focus_cy, strength, use_guided, &ref_us, &bok_us);
-	free(mask);
+	portrait_free_bytes(mask, (size_t)mw * mh);
 	if (!ok) {
 		return false;
 	}

@@ -65,7 +65,8 @@ float cam_gyro_magnitude(const struct cam_gyro_sample *s);
 
 #define CAM_ZSL_RING_CAP                8u
 #define CAM_ZSL_DEFAULT_MAX_AGE_NS      500000000ULL /* 500 ms recency window */
-#define CAM_ZSL_MAX_SLOT_BYTES          (24ULL * 1024ULL * 1024ULL) /* <=16MP NV12; 8 slots <=192 MiB Jetsam cap */
+#define CAM_ZSL_MAX_SLOT_BYTES          (24ULL * 1024ULL * 1024ULL) /* <=16MP NV12 per slot */
+#define CAM_ZSL_DEFAULT_RING_BUDGET     (96ULL * 1024ULL * 1024ULL) /* <=96 MiB total ring Jetsam cap */
 #define CAM_ZSL_SHRINK_THRESHOLD        (4ULL * 1024ULL * 1024ULL)  /* shrink buffers when dropping >=50% */
 
 struct cam_zsl_meta {
@@ -107,11 +108,15 @@ struct cam_zsl_ring {
 	uint64_t            last_burst_seq;    /* deduplication watermark for burst capture */
 	uint32_t            picks_zsl;
 	uint32_t            bursts_exported;
+	size_t              max_ring_bytes;    /* 0 => CAM_ZSL_DEFAULT_RING_BUDGET (96 MiB) */
+	uint32_t            budget_evictions;  /* oldest slots evicted to keep total RSS <= budget */
 };
 
 void cam_zsl_ring_init(struct cam_zsl_ring *ring);
 void cam_zsl_ring_reset(struct cam_zsl_ring *ring);
 void cam_zsl_ring_destroy(struct cam_zsl_ring *ring);
+/* Configure total ring Jetsam RSS cap (0 restores default 96 MiB) and immediately trim excess oldest slots. */
+void cam_zsl_ring_set_budget(struct cam_zsl_ring *ring, size_t max_bytes);
 /* Invalidate cross-sensor stale slots on multi-cam switch; optionally free buffers to reclaim Jetsam RSS. */
 uint32_t cam_zsl_ring_trim_for_sensor(struct cam_zsl_ring *ring, uint32_t active_sensor,
     bool release_buffers);
@@ -179,6 +184,14 @@ struct cam_zoom_decision {
 	float    smooth_drc;             /* smoothly blended ADRC gain across handoff */
 };
 
+struct cam_sensor_otp_cal {
+	bool     valid;
+	uint16_t awb_rg;      /* Unit module R/G from factory EEPROM (0 = absent) */
+	uint16_t awb_bg;      /* Unit module B/G from factory EEPROM (0 = absent) */
+	uint16_t awb_gold_rg; /* Golden reference R/G from factory EEPROM (0 = absent) */
+	uint16_t awb_gold_bg; /* Golden reference B/G from factory EEPROM (0 = absent) */
+};
+
 struct cam_zoom_ctrl {
 	uint32_t active_sensor;          /* 1 (Wide) or 3 (UW) */
 	bool     isz_active;
@@ -193,9 +206,13 @@ struct cam_zoom_ctrl {
 	/* Telemetry */
 	uint32_t switch_count;
 	uint32_t hysteresis_blocked;
+	/* Optional per-sensor factory EEPROM OTP calibration for spectral handoff */
+	struct cam_sensor_otp_cal sensor_otp[4];
 };
 
 void cam_zoom_ctrl_init(struct cam_zoom_ctrl *zc, uint32_t initial_sensor);
+void cam_zoom_ctrl_set_sensor_otp(struct cam_zoom_ctrl *zc, uint32_t sensor,
+    const struct cam_sensor_otp_cal *otp);
 void cam_zoom_ctrl_step(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_ms,
     float cur_lux, const float cur_wb[3], float cur_drc, struct cam_zoom_decision *out);
 
@@ -263,16 +280,14 @@ struct cam_warm_handoff_out {
 bool cam_warm_handoff_transfer(const struct cam_warm_handoff_in *in, struct cam_warm_handoff_out *out);
 
 /*
- * Wave 13: Per-module EEPROM OTP AWB calibration, Stock sensormodule exposure delay lookup,
- * smooth row-sum-preserving CCM interpolation, and extended ISZ/OTP/CCM-aware warm handoff.
+ * Wave 13/15: Per-module EEPROM OTP AWB calibration, Stock sensormodule exposure delay lookup,
+ * smooth row-sum-preserving CCM interpolation, extended ISZ/OTP/CCM-aware warm handoff, and
+ * stateful 4-sensor + 2x ISZ rapid-switch synchronization coordinator.
  */
-struct cam_sensor_otp_cal {
-	bool     valid;
-	uint16_t awb_rg;      /* Unit module R/G from factory EEPROM (0 = absent) */
-	uint16_t awb_bg;      /* Unit module B/G from factory EEPROM (0 = absent) */
-	uint16_t awb_gold_rg; /* Golden reference R/G from factory EEPROM (0 = absent) */
-	uint16_t awb_gold_bg; /* Golden reference B/G from factory EEPROM (0 = absent) */
-};
+
+/* Estimate illuminant CCT after normalizing per-unit WB onto Stock golden reference via EEPROM OTP. */
+float cam_sensor_estimate_cct_from_wb_otp(uint32_t sensor, const float wb[3],
+    const struct cam_sensor_otp_cal *otp);
 
 /* Stock sensormodule exposure group-launch latency (OV50E40/OV50D40/OV16A1Q=2, OV02F10=1). */
 uint32_t cam_sensor_exposure_delay_frames(uint32_t sensor);
@@ -306,6 +321,67 @@ struct cam_warm_handoff_ex_out {
 
 bool cam_warm_handoff_transfer_ex(const struct cam_warm_handoff_ex_in *in,
     struct cam_warm_handoff_ex_out *out);
+
+/*
+ * Wave 15: Stateful 4-Sensor + 2x ISZ Rapid-Switch OTP/CCM/AWB Coordinator.
+ * Tracks monotonic switch_epoch to reject out-of-order / stale 3A metadata from the previous
+ * sensor during rapid switching (0.5x OV50D40 <-> 1x OV50E40 <-> 2x ISZ <-> Front UDC OV16A1Q),
+ * carries OTP-normalized + stale-CCT-guarded AWB/EV, invalidates incompatible cross-sensor CCM/LSC,
+ * and smoothly interpolates same-sensor 1x <-> 2x ISZ CCM transitions.
+ */
+struct cam_multicam_sync {
+	uint32_t                  active_sensor;        /* 0..3 */
+	bool                      active_isz;           /* OV50E40 2x ISZ optical crop */
+	uint64_t                  switch_epoch;         /* monotonic counter bumped on every switch */
+	bool                      has_live;
+	uint64_t                  live_exp_ns;
+	float                     live_gain_x;
+	float                     live_wb[3];
+	float                     live_lux;
+	float                     live_cct;
+	float                     live_drc;
+	float                     live_ccm[9];
+	bool                      has_live_ccm;
+	struct cam_sensor_otp_cal sensor_otp[4];
+	float                     sensor_ccm[4][9];
+	bool                      sensor_ccm_valid[4];
+	/* Smooth same-sensor (1x <-> 2x ISZ) CCM transition ramp */
+	uint32_t                  ccm_ramp_step;
+	uint32_t                  ccm_ramp_total;
+	float                     ccm_ramp_src[9];
+	float                     ccm_ramp_dst[9];
+	/* Diagnostics */
+	uint32_t                  switch_count;
+	uint32_t                  stale_meta_rejected;
+};
+
+struct cam_multicam_switch_out {
+	uint64_t                       switch_epoch;
+	uint32_t                       src_sensor;
+	bool                           src_isz;
+	uint32_t                       dst_sensor;
+	bool                           dst_isz;
+	struct cam_warm_handoff_ex_out handoff;
+	float                          dst_ccm[9];
+	bool                           dst_ccm_from_sensor;
+	bool                           lsc_invalidated;
+	bool                           awb_reanchor_required;
+};
+
+void cam_multicam_sync_init(struct cam_multicam_sync *ms, uint32_t initial_sensor,
+    bool initial_isz);
+void cam_multicam_sync_set_otp(struct cam_multicam_sync *ms, uint32_t sensor,
+    const struct cam_sensor_otp_cal *otp);
+bool cam_multicam_sync_set_sensor_ccm(struct cam_multicam_sync *ms, uint32_t sensor,
+    const float ccm[9]);
+bool cam_multicam_sync_meta_matches(const struct cam_multicam_sync *ms, uint64_t epoch,
+    uint32_t sensor);
+bool cam_multicam_sync_update_live(struct cam_multicam_sync *ms, uint64_t epoch,
+    uint32_t sensor, uint64_t exp_ns, float gain_x, const float wb[3], float lux,
+    float cct, float drc, const float ccm_opt[9]);
+bool cam_multicam_sync_switch(struct cam_multicam_sync *ms, uint32_t dst_sensor,
+    bool dst_isz, struct cam_multicam_switch_out *out);
+bool cam_multicam_sync_step_ccm(struct cam_multicam_sync *ms, float out_ccm[9]);
 
 /* ============================================================================
  * 4. DNG 1.4 / ProRAW Standard Encapsulation
@@ -449,6 +525,7 @@ bool cam_pano_feed_frame(struct cam_pano_ctx *ctx, uint64_t ts_ns,
 
 bool cam_pano_finish(struct cam_pano_ctx *ctx);
 void cam_pano_abort(struct cam_pano_ctx *ctx);
+size_t cam_pano_resident_bytes(const struct cam_pano_ctx *ctx);
 
 /*
  * Export tightly cropped NV12 panorama (ordered left-to-right regardless of pan direction).
