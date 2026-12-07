@@ -1815,10 +1815,10 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         f15 = json.loads(r15.stdout)
         assert f15["schema"] == "nx789j.dualboot.verify.v1" and f15["verdict"] == "PASS" and f15["readonly"] is True
-        assert f15["checks_passed"] == 22 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
+        assert f15["checks_passed"] == 25 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
         assert f15["boot_b_intact"] is True and f15["boot_a_retries_armed"] == 1
-        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 7
-        assert len(f15["negative_guards"]) == 12 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
+        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 8
+        assert len(f15["negative_guards"]) == 14 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
         md_bytes = fx_md.read_bytes()
         assert b"\r" not in md_bytes and b"Negative Tamper Guards" in md_bytes and b"**PASS**" in md_bytes
         fh_bytes = fx_html.read_bytes()
@@ -2137,18 +2137,186 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r28b.returncode != 0 and json.loads(r28b.stdout)["verdict"] == "FAIL"
 
-        # 29. Optional fleet_dashboard.py contract cross-check (when running inside full repo)
+        # 29. Signed RO archive bundle (--export-bundle + --prev-verdict) -> 7-check --verify-bundle --require-pass + idempotent re-export
+        signed_bdir = tmp / "signed_w15_bundle"
+        prev_v_json = tmp / "prev_w14_verdict.json"
+        prev_v_json.write_bytes(json_out.read_bytes())
+        r29a = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--image", str(db_path),
+                "--uefi-fd", str(fd_path),
+                "--stock-boot", str(stock_path),
+                "--audit-bds-efi", str(bds_ok_p),
+                "--ramoops-bin", str(ramoops_path),
+                "--expect-outcome", "direct-android",
+                "--wave-name", "v58-w15-test",
+                "--prev-verdict", str(prev_v_json),
+                "--export-bundle", str(signed_bdir),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert "VERIFY_V10_SLOT_A_OFFLINE_PASS" in r29a.stdout
+        assert (signed_bdir / "SHA256SUMS.txt").is_file() and (signed_bdir / "bundle_manifest.json").is_file()
+        assert (signed_bdir / "dualboot_diff.json").is_file() and (signed_bdir / "dualboot_diff.html").is_file()
+        bv_html = tmp / "bundle_audit.html"
+        bv_md = tmp / "bundle_audit.md"
+        r29b = subprocess.run(
+            [
+                sys.executable, str(verify_py),
+                "--verify-bundle", str(signed_bdir),
+                "--require-pass",
+                "--json",
+                "--report-html", str(bv_html),
+                "--report-md", str(bv_md),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        j29b = json.loads(r29b.stdout)
+        assert j29b["schema"] == "nx789j.dualboot.bundle_verify.v1" and j29b["readonly"] is True
+        assert j29b["overall_pass"] is True and j29b["checks_passed"] == 7 and j29b["checks_failed"] == 0
+        assert j29b["artifact_count"] == 7 and j29b["wave_name"] == "v58-w15-test"
+        assert b"\r" not in bv_html.read_bytes() and b"\r" not in bv_md.read_bytes()
+        assert b"<script" not in bv_html.read_bytes().lower() and b"http://" not in bv_html.read_bytes().lower()
+        assert b"nx789j.dualboot.bundle_verify.v1" in bv_md.read_bytes()
+
+        # Idempotent re-export without --prev-verdict MUST purge stale dualboot_diff.* and still pass 7/7
+        idemp_bdir = tmp / "signed_idemp"
+        shutil.copytree(signed_bdir, idemp_bdir)
+        subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--image", str(db_path),
+                "--wave-name", "v58-w15-nodiff",
+                "--export-bundle", str(idemp_bdir),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert not (idemp_bdir / "dualboot_diff.json").exists()
+        r29c = subprocess.run(
+            [sys.executable, str(verify_py), "--verify-bundle", str(idemp_bdir), "--require-pass"],
+            capture_output=True, text=True, check=True,
+        )
+        assert "VERIFY_V10_BUNDLE_AUDIT_PASS" in r29c.stdout
+
+        # 30. All 6 anti-tamper attacks caught by --verify-bundle (1B edit, rogue file, CRLF, <script>/URL, LUN5, FAIL+--require-pass)
+        def _resign_test_bundle(bdir_p: Path) -> None:
+            import hashlib as _hl
+            mp = bdir_p / "bundle_manifest.json"
+            mobj = json.loads(mp.read_text(encoding="utf-8"))
+            arts_n = []
+            for fp in sorted(bdir_p.rglob("*")):
+                if not fp.is_file() or fp.name in ("bundle_manifest.json", "SHA256SUMS.txt"):
+                    continue
+                raw_b = fp.read_bytes()
+                arts_n.append({"path": fp.relative_to(bdir_p).as_posix(), "bytes": len(raw_b), "sha256": _hl.sha256(raw_b).hexdigest()})
+            mobj["artifacts"] = arts_n
+            mobj["artifact_count"] = len(arts_n) + 1
+            mraw = (json.dumps(mobj, indent=2) + "\n").encode("utf-8")
+            mp.write_bytes(mraw)
+            sums_l = sorted([(a["path"], a["sha256"]) for a in arts_n] + [("bundle_manifest.json", _hl.sha256(mraw).hexdigest())], key=lambda x: x[0])
+            (bdir_p / "SHA256SUMS.txt").write_bytes("".join(f"{h}  {p}\n" for p, h in sums_l).encode("utf-8"))
+
+        tamper_specs = [
+            ("t1_sha", lambda d: (d / "dualboot_report.html").write_bytes((d / "dualboot_report.html").read_bytes() + b"x"), "sha256sums_and_manifest_verified", False),
+            ("t2_rogue", lambda d: (d / "rogue.txt").write_bytes(b"rogue\n"), "no_untracked_files_in_bundle", False),
+            ("t3_crlf", lambda d: ((d / "dualboot_report.md").write_bytes((d / "dualboot_report.md").read_bytes().replace(b"\n", b"\r\n")), _resign_test_bundle(d)), "pure_lf_all_text_artifacts", False),
+            ("t4_html", lambda d: ((d / "dualboot_report.html").write_bytes((d / "dualboot_report.html").read_bytes().replace(b"</body>", b'<script src="https://bad.invalid/a.js"></script></body>')), _resign_test_bundle(d)), "html_zero_external_urls_and_scripts", False),
+            ("t5_lun5", lambda d: ((d / "dualboot_verdict.json").write_bytes((json.dumps({**json.loads((d / "dualboot_verdict.json").read_text(encoding="utf-8")), "lun5_touched": True}, indent=2) + "\n").encode("utf-8")), _resign_test_bundle(d)), "json_contracts_parseable_and_readonly", False),
+        ]
+        t1_dir_saved: Path | None = None
+        for tname, mut_fn, exp_fail_chk, req_p in tamper_specs:
+            tdir = tmp / f"bundle_{tname}"
+            shutil.copytree(signed_bdir, tdir)
+            mut_fn(tdir)
+            if tname == "t1_sha":
+                t1_dir_saved = tdir
+            cmd_t = [sys.executable, str(verify_py), "--verify-bundle", str(tdir), "--json"]
+            if req_p:
+                cmd_t.append("--require-pass")
+            rt = subprocess.run(cmd_t, capture_output=True, text=True)
+            assert rt.returncode == 2, f"{tname} must fail --verify-bundle with rc=2 (got {rt.returncode})!"
+            jt = json.loads(rt.stdout)
+            failed_set = {c["name"] for c in jt["checks"] if not c["pass"]}
+            assert exp_fail_chk in failed_set, f"{tname}: expected {exp_fail_chk}, got {failed_set}"
+
+        # 6th tamper/gate case: FAIL verdict bundle passes integrity without --require-pass, fails with --require-pass
+        fail_bdir = tmp / "bundle_t6_fail_verdict"
+        r30_fail_exp = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--image", str(bad_path),
+                "--stock-boot", str(stock_path),
+                "--wave-name", "fail-gate-test",
+                "--export-bundle", str(fail_bdir),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r30_fail_exp.returncode != 0 and (fail_bdir / "SHA256SUMS.txt").is_file()
+        r30_no_req = subprocess.run(
+            [sys.executable, str(verify_py), "--verify-bundle", str(fail_bdir), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        assert json.loads(r30_no_req.stdout)["overall_pass"] is True
+        r30_req = subprocess.run(
+            [sys.executable, str(verify_py), "--verify-bundle", str(fail_bdir), "--require-pass", "--json"],
+            capture_output=True, text=True,
+        )
+        assert r30_req.returncode != 0
+        assert "manifest_safety_and_verdict_gate" in {c["name"] for c in json.loads(r30_req.stdout)["checks"] if not c["pass"]}
+
+        # 31. --offline-fixture bundle-all --json (2 profiles + 6 tamper guards = 8/8 PASS) + --live refusals
+        r31 = subprocess.run(
+            [sys.executable, str(verify_py), "--offline-fixture", "bundle-all", "--repo-root", str(repo), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        j31 = json.loads(r31.stdout)
+        assert j31["schema"] == "nx789j.dualboot.bundle_verify.v1" and j31["verdict"] == "PASS" and j31["readonly"] is True
+        assert j31["checks_passed"] == 8 and j31["checks_failed"] == 0
+        assert len(j31["profiles"]) == 2 and all(p["ok"] for p in j31["profiles"].values())
+        assert len(j31["negative_guards"]) == 6 and all(v == "CAUGHT" for v in j31["negative_guards"].values())
+
+        r31_live_exp = subprocess.run(
+            [sys.executable, str(verify_py), "--live", "--export-bundle", str(tmp / "never_live")],
+            capture_output=True, text=True,
+        )
+        assert r31_live_exp.returncode != 0 and "Refusing --export-bundle" in r31_live_exp.stderr
+        r31_live_ver = subprocess.run(
+            [sys.executable, str(verify_py), "--live", "--verify-bundle", str(signed_bdir)],
+            capture_output=True, text=True,
+        )
+        assert r31_live_ver.returncode != 0 and "Refusing --verify-bundle" in r31_live_ver.stderr
+
+        # 32. Optional fleet_dashboard.py contract & SHA256SUMS.txt interoperability cross-check
         fleet_py = repo / "scripts" / "cam_eval" / "fleet_dashboard.py"
         if fleet_py.is_file():
             sys.path.insert(0, str(fleet_py.parent))
-            import fleet_dashboard  # type: ignore
-            for payload_obj in (f15, f16, j26a, j27a, j28a):
-                norm = fleet_dashboard.normalize_subsystem_verdict(payload_obj, source="dualboot_test")
-                assert norm is not None and norm["status"] == "PASS" and not norm["safety_breaches"]
-            ndiff = fleet_dashboard.normalize_subsystem_diff(d23, source="dualboot_diff_test")
-            assert ndiff is not None and ndiff["verdict"] == "PASS" and ndiff["overall_pass"] is True
+            try:
+                import fleet_dashboard  # type: ignore
+            except ModuleNotFoundError as exc:
+                print(f"[SKIP] fleet_dashboard.py optional cross-check (missing optional dep: {exc})")
+                fleet_dashboard = None
+            if fleet_dashboard is not None:
+                for payload_obj in (f15, f16, j26a, j27a, j28a):
+                    norm = fleet_dashboard.normalize_subsystem_verdict(payload_obj, source="dualboot_test")
+                    assert norm is not None and norm["status"] == "PASS" and not norm["safety_breaches"]
+                ndiff = fleet_dashboard.normalize_subsystem_diff(d23, source="dualboot_diff_test")
+                assert ndiff is not None and ndiff["verdict"] == "PASS" and ndiff["overall_pass"] is True
+                ok_fc, errs_fc = fleet_dashboard.verify_bundle_checksums(signed_bdir)
+                assert ok_fc is True and errs_fc == [], f"fleet_dashboard checksum interop failed: {errs_fc}"
+                assert t1_dir_saved is not None
+                ok_ft, errs_ft = fleet_dashboard.verify_bundle_checksums(t1_dir_saved)
+                assert ok_ft is False and errs_ft, "fleet_dashboard must reject tampered DualBoot bundle"
+                if hasattr(fleet_dashboard, "verify_bundle_tree"):
+                    bt_ok = fleet_dashboard.verify_bundle_tree(signed_bdir, require_pass=True)
+                    assert bt_ok["overall_pass"] is True and bt_ok["bundles_pass"] == 1 and bt_ok["checks_passed"] == 7
+                    bt_bad = fleet_dashboard.verify_bundle_tree(t1_dir_saved, require_pass=True)
+                    assert bt_bad["overall_pass"] is False and bt_bad["bundles_fail"] == 1
 
-    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/bds-efi/v58-wave6-COM6/fixtures/MD+HTML-XSS/bundle/replay tests")
+    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/bundle.v1/bds-efi/v58-wave6-COM6/fixtures/MD+HTML-XSS/replay tests (32 suites)")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:

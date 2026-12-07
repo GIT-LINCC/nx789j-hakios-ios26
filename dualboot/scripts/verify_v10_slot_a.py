@@ -54,7 +54,17 @@ from typing import Any, Dict, List, Optional, Tuple
 VERIFY_SCHEMA = "nx789j.dualboot.verify.v1"
 SERIAL_SCHEMA = "nx789j.dualboot.serial.v1"
 DIFF_SCHEMA = "nx789j.dualboot.diff.v1"
-OFFLINE_FIXTURE_CHOICES = ("all", "direct-android", "ios", "panic-badge", "serial-all", "diff-all")
+BUNDLE_SCHEMA = "nx789j.dualboot.bundle.v1"
+BUNDLE_VERIFY_SCHEMA = "nx789j.dualboot.bundle_verify.v1"
+OFFLINE_FIXTURE_CHOICES = (
+    "all",
+    "direct-android",
+    "ios",
+    "panic-badge",
+    "serial-all",
+    "diff-all",
+    "bundle-all",
+)
 
 ANDROID_MAGIC = b"ANDROID!"
 VNDRBOOT_MAGIC = b"VNDRBOOT"
@@ -2001,6 +2011,168 @@ def _wrap_dbgc_ring(payload: bytes, ring_size: int = 4096) -> bytes:
 
 def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, Any]:
     """Run strictly read-only self-contained DualBoot v10 offline fixture matrix (zero device access)."""
+    if fixture_name == "bundle-all":
+        base_obj = run_offline_fixture_suite("all", repo_root)
+        profiles_b: Dict[str, Any] = {}
+        nguards_b: Dict[str, str] = {}
+        errs_b: List[str] = []
+        c_pass = 0
+        c_fail = 0
+
+        with tempfile.TemporaryDirectory(prefix="dbv10-bundle-fx-") as td:
+            tmp = Path(td)
+            prev_p = tmp / "prev_verdict.json"
+            prev_p.write_bytes((json.dumps(base_obj, indent=2) + "\n").encode("utf-8"))
+
+            b_clean = tmp / "clean_bundle"
+            man = export_dualboot_bundle(base_obj, b_clean, wave_name="fixture-w15", prev_json_path=prev_p)
+            vres = verify_dualboot_bundle(b_clean, require_pass=True)
+            ok_clean = bool(man["overall_pass"]) and bool(vres["overall_pass"]) and vres["checks_passed"] == 7 and vres["checks_failed"] == 0
+            profiles_b["bundle-export-verify-7of7"] = {
+                "ok": ok_clean,
+                "detail": f"7/7 checks, artifacts={vres['artifact_count']}, SHA256SUMS+diff+LF+0CDN",
+            }
+            c_pass += 1 if ok_clean else 0
+            c_fail += 0 if ok_clean else 1
+            if not ok_clean:
+                errs_b.extend(f"[bundle-clean] {e}" for e in vres.get("failures", ["export/verify mismatch"]))
+
+            # Render check on verify-bundle HTML & MD (pure LF, zero external URLs, zero <script>)
+            v_html = render_bundle_verify_html(vres)
+            v_md = render_bundle_verify_markdown(vres)
+            ok_ren = (
+                "\r" not in v_html
+                and "\r" not in v_md
+                and "<script" not in v_html.lower()
+                and "http://" not in v_html.lower()
+                and "https://" not in v_html.lower()
+                and BUNDLE_VERIFY_SCHEMA in v_md
+            )
+            profiles_b["bundle-verify-reports-ro"] = {
+                "ok": ok_ren,
+                "detail": "HTML+MD pure LF, 0 external URL, 0 <script>",
+            }
+            c_pass += 1 if ok_ren else 0
+            c_fail += 0 if ok_ren else 1
+            if not ok_ren:
+                errs_b.append("[bundle-reports] verify-bundle HTML/MD contract failed")
+
+            def _clone_and_resign(dst: Path, mutator: Any) -> None:
+                import shutil as _sh
+
+                _sh.copytree(b_clean, dst)
+                mutator(dst)
+
+            def _resign_bundle(bdir: Path) -> None:
+                mp = bdir / "bundle_manifest.json"
+                mobj = json.loads(mp.read_text(encoding="utf-8"))
+                arts_new: List[Dict[str, Any]] = []
+                for fp in sorted(bdir.rglob("*")):
+                    if not fp.is_file() or fp.name in ("bundle_manifest.json", "SHA256SUMS.txt"):
+                        continue
+                    raw = fp.read_bytes()
+                    arts_new.append({"path": fp.relative_to(bdir).as_posix(), "bytes": len(raw), "sha256": sha256_bytes(raw)})
+                mobj["artifacts"] = arts_new
+                mobj["artifact_count"] = len(arts_new) + 1
+                mbytes = (json.dumps(mobj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+                mp.write_bytes(mbytes)
+                sums = sorted(
+                    [(a["path"], a["sha256"]) for a in arts_new] + [("bundle_manifest.json", sha256_bytes(mbytes))],
+                    key=lambda x: x[0],
+                )
+                (bdir / "SHA256SUMS.txt").write_bytes("".join(f"{h}  {p}\n" for p, h in sums).encode("utf-8"))
+
+            neg_cases: List[Tuple[str, Any, str, bool]] = [
+                (
+                    "neg_bundle_tamper_sha256",
+                    lambda d: (d / "dualboot_report.html").write_bytes((d / "dualboot_report.html").read_bytes() + b"<!--tamper-->"),
+                    "sha256sums_and_manifest_verified",
+                    False,
+                ),
+                (
+                    "neg_bundle_untracked_file",
+                    lambda d: (d / "rogue.txt").write_bytes(b"untracked\n"),
+                    "no_untracked_files_in_bundle",
+                    False,
+                ),
+                (
+                    "neg_bundle_crlf_violation",
+                    lambda d: (
+                        (d / "dualboot_report.md").write_bytes((d / "dualboot_report.md").read_bytes().replace(b"\n", b"\r\n")),
+                        _resign_bundle(d),
+                    ),
+                    "pure_lf_all_text_artifacts",
+                    False,
+                ),
+                (
+                    "neg_bundle_html_script_cdn",
+                    lambda d: (
+                        (d / "dualboot_report.html").write_bytes(
+                            (d / "dualboot_report.html").read_bytes().replace(b"</body>", b'<script src="https://evil.example/x.js"></script></body>')
+                        ),
+                        _resign_bundle(d),
+                    ),
+                    "html_zero_external_urls_and_scripts",
+                    False,
+                ),
+                (
+                    "neg_bundle_lun5_breach",
+                    lambda d: (
+                        (d / "dualboot_verdict.json").write_bytes(
+                            (json.dumps({**base_obj, "lun5_touched": True}, indent=2) + "\n").encode("utf-8")
+                        ),
+                        _resign_bundle(d),
+                    ),
+                    "json_contracts_parseable_and_readonly",
+                    False,
+                ),
+                (
+                    "neg_bundle_require_pass_fail",
+                    lambda d: export_dualboot_bundle({**base_obj, "ok": False, "verdict": "FAIL"}, d, wave_name="fail-w15"),
+                    "manifest_safety_and_verdict_gate",
+                    True,
+                ),
+            ]
+            for gname, mut_fn, expect_chk, req_pass in neg_cases:
+                nb = tmp / gname
+                if gname == "neg_bundle_require_pass_fail":
+                    mut_fn(nb)
+                else:
+                    _clone_and_resign(nb, mut_fn)
+                vr = verify_dualboot_bundle(nb, require_pass=req_pass)
+                failed_names = {c["name"] for c in vr["checks"] if not c["pass"]}
+                if not vr["overall_pass"] and expect_chk in failed_names:
+                    nguards_b[gname] = "CAUGHT"
+                    c_pass += 1
+                else:
+                    nguards_b[gname] = "MISSED"
+                    c_fail += 1
+                    errs_b.append(f"[{gname}] expected check {expect_chk!r} to fail, got {sorted(failed_names)}")
+
+        ok_all = (c_fail == 0 and not errs_b)
+        return {
+            "schema": BUNDLE_VERIFY_SCHEMA,
+            "readonly": True,
+            "mode": "offline-fixture:bundle-all",
+            "fixture": "bundle-all",
+            "ok": ok_all,
+            "verdict": "PASS" if ok_all else "FAIL",
+            "boot_b_intact": True,
+            "boot_a_retries_armed": 1,
+            "lun5_touched": False,
+            "checks": {
+                "profiles": "pass" if all(p["ok"] for p in profiles_b.values()) else "fail",
+                "negative_guards": "pass" if all(v == "CAUGHT" for v in nguards_b.values()) else "fail",
+                "safety": "pass",
+            },
+            "profiles": profiles_b,
+            "negative_guards": nguards_b,
+            "checks_passed": c_pass,
+            "checks_failed": c_fail,
+            "errors": errs_b,
+            "failures": list(errs_b),
+        }
+
     if fixture_name == "diff-all":
         base_obj = run_offline_fixture_suite("all", repo_root)
         profiles_d: Dict[str, Any] = {}
@@ -2365,6 +2537,59 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
                     checks_failed += 1
                     errors.append(f"[neg:{gname}] failed to reject tampered binary artifact")
 
+            # 4. Signed archive bundle round-trip + 2 tamper guards inside `all`
+            snap = {
+                "schema": VERIFY_SCHEMA,
+                "readonly": True,
+                "mode": "offline-fixture:all-bundle-probe",
+                "ok": (checks_failed == 0 and len(errors) == 0),
+                "verdict": "PASS" if (checks_failed == 0 and len(errors) == 0) else "FAIL",
+                "boot_b_intact": bool(report["boot_b_intact"]),
+                "boot_a_retries_armed": report["boot_a_retries_armed"],
+                "lun5_touched": False,
+                "checks_passed": checks_passed,
+                "checks_failed": checks_failed,
+                "errors": list(errors),
+                "failures": list(errors),
+            }
+            b_ok_dir = tmp / "all_bundle_ok"
+            export_dualboot_bundle(snap, b_ok_dir, wave_name="fixture-all")
+            bv_ok = verify_dualboot_bundle(b_ok_dir, require_pass=True)
+            ok_bv = bool(bv_ok["overall_pass"]) and bv_ok["checks_passed"] == 7
+            profiles["bundle-export-verify"] = {
+                "ok": ok_bv,
+                "detail": f"7/7 RO signed bundle ({bv_ok['artifact_count']} artifacts)",
+            }
+            if ok_bv:
+                checks_passed += 1
+            else:
+                checks_failed += 1
+                errors.extend(f"[bundle-verify] {e}" for e in bv_ok["failures"])
+
+            b_tamper = tmp / "all_bundle_tamper"
+            export_dualboot_bundle(snap, b_tamper, wave_name="fixture-tamper")
+            (b_tamper / "dualboot_report.md").write_bytes((b_tamper / "dualboot_report.md").read_bytes() + b"tamper\n")
+            bv_t = verify_dualboot_bundle(b_tamper)
+            if not bv_t["overall_pass"]:
+                negative_guards["neg_bundle_tamper_sha256"] = "CAUGHT"
+                checks_passed += 1
+            else:
+                negative_guards["neg_bundle_tamper_sha256"] = "MISSED"
+                checks_failed += 1
+                errors.append("[neg:neg_bundle_tamper_sha256] failed to catch tampered bundle file")
+
+            b_rogue = tmp / "all_bundle_rogue"
+            export_dualboot_bundle(snap, b_rogue, wave_name="fixture-rogue")
+            (b_rogue / "rogue.txt").write_bytes(b"untracked\n")
+            bv_r = verify_dualboot_bundle(b_rogue)
+            if not bv_r["overall_pass"]:
+                negative_guards["neg_bundle_untracked_file"] = "CAUGHT"
+                checks_passed += 1
+            else:
+                negative_guards["neg_bundle_untracked_file"] = "MISSED"
+                checks_failed += 1
+                errors.append("[neg:neg_bundle_untracked_file] failed to catch untracked bundle file")
+
     all_ok = (checks_failed == 0 and len(errors) == 0 and report["boot_b_intact"])
     report["ok"] = all_ok
     report["verdict"] = "PASS" if all_ok else "FAIL"
@@ -2713,6 +2938,391 @@ def render_diff_markdown_report(diff: Dict[str, Any]) -> str:
     return ("\n".join(lines).rstrip("\n") + "\n").replace("\r\n", "\n").replace("\r", "\n")
 
 
+# ---------------------------------------------------------------------------
+# Read-Only Signed Archive Bundle Exporter (--export-bundle) & 7-Check
+# Tamper Auditor (--verify-bundle), 100% aligned with fleet_dashboard.py
+# ---------------------------------------------------------------------------
+
+
+def _is_safe_bundle_relpath(rel_path: str) -> bool:
+    if not rel_path or rel_path.startswith("/") or "\\" in rel_path:
+        return False
+    parts = Path(rel_path).parts
+    return bool(parts) and all(pt not in ("..", ".", "") for pt in parts)
+
+
+def verify_bundle_checksums(bundle_dir: Path) -> Tuple[bool, List[str]]:
+    """Verify every line of GNU `SHA256SUMS.txt` inside `bundle_dir` (strictly read-only)."""
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    if not sums_path.is_file():
+        return False, ["MISSING_SHA256SUMS_TXT"]
+    errors: List[str] = []
+    lines = [ln for ln in sums_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    if not lines:
+        return False, ["EMPTY_SHA256SUMS_TXT"]
+    for ln in lines:
+        parts = ln.split("  ", 1)
+        if len(parts) != 2:
+            errors.append(f"MALFORMED_LINE:{ln[:60]}")
+            continue
+        expected_hex, rel_path = parts[0].strip().lower(), parts[1].strip()
+        if not _is_safe_bundle_relpath(rel_path):
+            errors.append(f"UNSAFE_PATH:{rel_path[:60]}")
+            continue
+        target = bundle_dir / rel_path
+        if not target.is_file():
+            errors.append(f"MISSING_FILE:{rel_path}")
+            continue
+        actual_hex = sha256_bytes(target.read_bytes())
+        if actual_hex != expected_hex:
+            errors.append(f"SHA256_MISMATCH:{rel_path}")
+    return len(errors) == 0, errors
+
+
+def export_dualboot_bundle(
+    report: Dict[str, Any],
+    bundle_dir: Path,
+    wave_name: Optional[str] = None,
+    prev_json_path: Optional[Path] = None,
+    max_free_tail_drop: int = 262144,
+    min_free_tail_bytes: int = 131072,
+    allow_stock_change: bool = False,
+) -> Dict[str, Any]:
+    """Export pure-LF, zero-CDN, SHA-256 signed DualBoot archive bundle (`nx789j.dualboot.bundle.v1`)."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    wave_id = str(wave_name or report.get("wave_name") or "latest").strip() or "latest"
+    verdict_obj = dict(report)
+    verdict_obj["readonly"] = True
+    verdict_obj.setdefault("schema", VERIFY_SCHEMA)
+    verdict_obj["wave_name"] = wave_id
+
+    is_diff = verdict_obj.get("schema") == DIFF_SCHEMA
+    html_str = render_diff_html_report(verdict_obj) if is_diff else render_preflight_html_report(verdict_obj)
+    md_str = render_diff_markdown_report(verdict_obj) if is_diff else render_preflight_markdown_report(verdict_obj)
+    json_str = (json.dumps(verdict_obj, indent=2, ensure_ascii=False) + "\n").replace("\r\n", "\n").replace("\r", "\n")
+
+    (bundle_dir / "dualboot_verdict.json").write_bytes(json_str.encode("utf-8"))
+    (bundle_dir / "dualboot_report.html").write_bytes(html_str.encode("utf-8"))
+    (bundle_dir / "dualboot_report.md").write_bytes(md_str.encode("utf-8"))
+
+    # Remove stale diff artifacts on idempotent reruns when --prev-verdict is not supplied
+    diff_obj: Optional[Dict[str, Any]] = None
+    prev_label: Optional[str] = None
+    if prev_json_path is not None and not is_diff:
+        if not prev_json_path.is_file():
+            raise FileNotFoundError(f"Missing --prev-verdict JSON file: {prev_json_path}")
+        prev_obj = json.loads(prev_json_path.read_text(encoding="utf-8"))
+        prev_label = str(prev_obj.get("wave_name") or prev_json_path.name)
+        diff_obj = compare_preflight_reports(
+            prev_obj,
+            verdict_obj,
+            base_label=prev_label,
+            cand_label=wave_id,
+            max_free_tail_drop=max_free_tail_drop,
+            min_free_tail_bytes=min_free_tail_bytes,
+            allow_stock_change=allow_stock_change,
+        )
+        diff_json_s = (json.dumps(diff_obj, indent=2, ensure_ascii=False) + "\n").replace("\r\n", "\n").replace("\r", "\n")
+        (bundle_dir / "dualboot_diff.json").write_bytes(diff_json_s.encode("utf-8"))
+        (bundle_dir / "dualboot_diff.html").write_bytes(render_diff_html_report(diff_obj).encode("utf-8"))
+        (bundle_dir / "dualboot_diff.md").write_bytes(render_diff_markdown_report(diff_obj).encode("utf-8"))
+    else:
+        for stale in ("dualboot_diff.json", "dualboot_diff.html", "dualboot_diff.md"):
+            sp = bundle_dir / stale
+            if sp.is_file():
+                sp.unlink()
+
+    boot_b_intact = verdict_obj.get("boot_b_intact") is not False
+    lun5_clean = verdict_obj.get("lun5_touched") is not True
+    ro_ok = verdict_obj.get("readonly") is True
+    safety_ok = boot_b_intact and lun5_clean and ro_ok
+    verdict_ok = bool(verdict_obj.get("ok", False)) and str(verdict_obj.get("verdict", "")).upper() == "PASS"
+    diff_ok = (diff_obj is None) or bool(diff_obj.get("ok", False))
+    overall_pass = verdict_ok and diff_ok and safety_ok
+
+    artifacts: List[Dict[str, Any]] = []
+    for fp in sorted(bundle_dir.rglob("*")):
+        if not fp.is_file() or fp.name in ("bundle_manifest.json", "SHA256SUMS.txt"):
+            continue
+        raw = fp.read_bytes()
+        rel = fp.relative_to(bundle_dir).as_posix()
+        artifacts.append({"path": rel, "bytes": len(raw), "sha256": sha256_bytes(raw)})
+
+    manifest: Dict[str, Any] = {
+        "schema": BUNDLE_SCHEMA,
+        "readonly": True,
+        "wave_name": wave_id,
+        "prev_verdict": prev_label,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "verdict_schema": verdict_obj.get("schema"),
+        "verdict_status": verdict_obj.get("verdict"),
+        "diff_verdict": diff_obj.get("verdict") if diff_obj is not None else None,
+        "safety_invariants_ok": safety_ok,
+        "boot_b_intact": boot_b_intact,
+        "lun5_touched": not lun5_clean,
+        "artifact_count": len(artifacts) + 1,  # includes bundle_manifest.json
+        "artifacts": artifacts,
+    }
+    man_bytes = ((json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").replace("\r\n", "\n").replace("\r", "\n")).encode("utf-8")
+    (bundle_dir / "bundle_manifest.json").write_bytes(man_bytes)
+
+    sum_entries = sorted(
+        [(a["path"], a["sha256"]) for a in artifacts] + [("bundle_manifest.json", sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    sums_bytes = "".join(f"{h}  {p}\n" for p, h in sum_entries).encode("utf-8")
+    (bundle_dir / "SHA256SUMS.txt").write_bytes(sums_bytes)
+    return manifest
+
+
+def verify_dualboot_bundle(
+    bundle_dir: Path,
+    require_pass: bool = False,
+) -> Dict[str, Any]:
+    """Strictly read-only 7-check integrity, anti-tamper, zero-CDN/zero-script & pure-LF bundle auditor."""
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    required_core = (
+        "dualboot_verdict.json",
+        "dualboot_report.html",
+        "dualboot_report.md",
+        "bundle_manifest.json",
+        "SHA256SUMS.txt",
+    )
+
+    # 1. Directory, core files & manifest structure
+    man: Dict[str, Any] = {}
+    man_ok = False
+    missing_core: List[str] = []
+    if bundle_dir.is_dir():
+        missing_core = [f for f in required_core if not (bundle_dir / f).is_file()]
+        mp = bundle_dir / "bundle_manifest.json"
+        if mp.is_file():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                man_ok = (
+                    isinstance(man, dict)
+                    and man.get("schema") == BUNDLE_SCHEMA
+                    and man.get("readonly") is True
+                    and isinstance(man.get("artifacts"), list)
+                )
+            except Exception:
+                man_ok = False
+    _chk(
+        "bundle_dir_and_manifest_valid",
+        bundle_dir.is_dir() and man_ok and len(missing_core) == 0,
+        f"manifest_ok={man_ok} missing_core={missing_core}",
+    )
+
+    # 2. Cryptographic SHA256SUMS.txt & manifest artifacts consistency (bijective)
+    sums_ok, sums_errs = verify_bundle_checksums(bundle_dir) if bundle_dir.is_dir() else (False, ["BUNDLE_DIR_NOT_FOUND"])
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    sums_listed = set()
+    if bundle_dir.is_dir() and sums_path.is_file():
+        for ln in sums_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = ln.split("  ", 1)
+            if len(parts) == 2:
+                sums_listed.add(parts[1].strip())
+    man_mismatches: List[str] = []
+    if man_ok and bundle_dir.is_dir():
+        manifest_paths = {"bundle_manifest.json"}
+        for art in man.get("artifacts", []):
+            rel = str(art.get("path") or "")
+            if not _is_safe_bundle_relpath(rel):
+                man_mismatches.append(f"UNSAFE:{rel}")
+                continue
+            manifest_paths.add(rel)
+            fp = bundle_dir / rel
+            if not fp.is_file():
+                man_mismatches.append(f"MISSING:{rel}")
+                continue
+            raw = fp.read_bytes()
+            if len(raw) != int(art.get("bytes") or -1) or sha256_bytes(raw) != str(art.get("sha256") or ""):
+                man_mismatches.append(f"MISMATCH:{rel}")
+        if int(man.get("artifact_count") or -1) != len(man.get("artifacts", [])) + 1:
+            man_mismatches.append("ARTIFACT_COUNT_MISMATCH")
+        if sums_listed != manifest_paths:
+            man_mismatches.append("MANIFEST_SUMS_SET_DRIFT")
+    _chk(
+        "sha256sums_and_manifest_verified",
+        sums_ok and len(man_mismatches) == 0,
+        f"sums_errs={sums_errs[:4]} manifest_mismatches={man_mismatches[:4]}",
+    )
+
+    # 3. Zero untracked rogue files inside bundle_dir
+    untracked: List[str] = []
+    if bundle_dir.is_dir() and sums_path.is_file():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if not fp.is_file() or fp.name == "SHA256SUMS.txt":
+                continue
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if rel not in sums_listed:
+                untracked.append(rel)
+    _chk(
+        "no_untracked_files_in_bundle",
+        bundle_dir.is_dir() and sums_path.is_file() and len(untracked) == 0,
+        f"untracked={untracked[:5]}",
+    )
+
+    # 4. Pure LF (CR=0) across all text artifacts
+    cr_files: List[str] = []
+    text_exts = {".html", ".md", ".csv", ".json", ".txt"}
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and fp.suffix.lower() in text_exts:
+                if b"\r" in fp.read_bytes():
+                    cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    _chk(
+        "pure_lf_all_text_artifacts",
+        bundle_dir.is_dir() and len(cr_files) == 0,
+        f"cr_files={cr_files[:5]}",
+    )
+
+    # 5. Zero external URLs & zero <script> tags in all HTML artifacts
+    html_issues: List[str] = []
+    html_checked = 0
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*.html")):
+            if not fp.is_file():
+                continue
+            html_checked += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            low = txt.lower()
+            if not txt.startswith("<!DOCTYPE html>"):
+                html_issues.append(f"{rel}:missing_doctype")
+            if "http://" in low or "https://" in low:
+                html_issues.append(f"{rel}:external_url")
+            if "<script" in low:
+                html_issues.append(f"{rel}:script_tag")
+    _chk(
+        "html_zero_external_urls_and_scripts",
+        html_checked >= 1 and len(html_issues) == 0,
+        f"html_checked={html_checked} issues={html_issues[:5]}",
+    )
+
+    # 6. Core JSON contracts parseable, readonly=true, boot_b_intact!=false, lun5_touched!=true
+    json_issues: List[str] = []
+    valid_verdict_schemas = {VERIFY_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA}
+    json_targets: List[Tuple[str, set]] = [("dualboot_verdict.json", valid_verdict_schemas)]
+    if (bundle_dir / "dualboot_diff.json").is_file():
+        json_targets.append(("dualboot_diff.json", {DIFF_SCHEMA}))
+    for fname, allowed_schemas in json_targets:
+        fp = bundle_dir / fname
+        if not fp.is_file():
+            json_issues.append(f"{fname}:missing")
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+            if obj.get("schema") not in allowed_schemas:
+                json_issues.append(f"{fname}:bad_schema({obj.get('schema')})")
+            if obj.get("readonly") is not True:
+                json_issues.append(f"{fname}:not_readonly")
+            if obj.get("lun5_touched") is True:
+                json_issues.append(f"{fname}:lun5_breach")
+            if obj.get("boot_b_intact") is False:
+                json_issues.append(f"{fname}:boot_b_breach")
+        except Exception as exc:
+            json_issues.append(f"{fname}:parse_err({exc})")
+    _chk(
+        "json_contracts_parseable_and_readonly",
+        len(json_issues) == 0,
+        f"checked={len(json_targets)} issues={json_issues[:5]}",
+    )
+
+    # 7. Safety invariants intact (& optional --require-pass verdict gate)
+    saf_ok = bool(man.get("safety_invariants_ok")) if man_ok else False
+    ver_ok = bool(man.get("overall_pass")) if man_ok else False
+    gate_ok = saf_ok and (ver_ok if require_pass else True)
+    _chk(
+        "manifest_safety_and_verdict_gate",
+        gate_ok,
+        f"safety_invariants_ok={saf_ok} overall_pass={ver_ok} require_pass={require_pass}",
+    )
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    overall_pass = (failed == 0)
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "readonly": True,
+        "mode": "verify-bundle",
+        "ok": overall_pass,
+        "bundle_dir": str(bundle_dir),
+        "wave_name": man.get("wave_name") if man_ok else None,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "boot_b_intact": bool(man.get("boot_b_intact", True)) if man_ok else False,
+        "lun5_touched": bool(man.get("lun5_touched", False)) if man_ok else False,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "artifact_count": int(man.get("artifact_count") or 0) if man_ok else 0,
+        "errors": list(failures),
+        "failures": failures,
+        "checks": checks,
+    }
+
+
+def render_bundle_verify_markdown(res: Dict[str, Any]) -> str:
+    """Render concise pure-LF GFM Markdown audit summary for `--verify-bundle`."""
+    lines: List[str] = [
+        "# NX789J DualBoot Signed Bundle Integrity Audit",
+        "",
+        f"- **Verdict**: **{res['verdict']}** | **Schema**: `{res['schema']}` | **Wave**: `{res.get('wave_name')}` | **Checks**: `{res['checks_passed']}/{res['checks_passed'] + res['checks_failed']}` | **Artifacts**: `{res.get('artifact_count', 0)}`",
+        "",
+        "| Check | Result | Detail |",
+        "| --- | :---: | --- |",
+    ]
+    for c in res.get("checks", []):
+        det = str(c.get("detail", "")).replace("|", "\\|")
+        lines.append(f"| `{c['name']}` | **{'PASS' if c['pass'] else 'FAIL'}** | {det} |")
+    return ("\n".join(lines).rstrip("\n") + "\n").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def render_bundle_verify_html(res: Dict[str, Any]) -> str:
+    """Render zero-CDN, pure-LF, XSS-safe single-file HTML5 audit summary for `--verify-bundle`."""
+    ok = bool(res.get("overall_pass", False))
+    cls = "pass" if ok else "fail"
+    rows = "".join(
+        f"<tr><td><code>{_esc(c['name'])}</code></td>"
+        f"<td class=\"{'ok' if c['pass'] else 'bad'}\">{'PASS' if c['pass'] else 'FAIL'}</td>"
+        f"<td><code>{_esc(c.get('detail', ''))}</code></td></tr>"
+        for c in res.get("checks", [])
+    )
+    out = (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
+        f"<title>NX789J DualBoot Bundle Audit - {_esc(res.get('verdict', 'FAIL'))}</title>\n"
+        "<style>\n"
+        "body{margin:0;padding:24px;background:#0b0f14;color:#e5e7eb;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.45;}\n"
+        ".wrap{max-width:940px;margin:0 auto;}\n"
+        ".hdr{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;padding:18px 22px;border-radius:16px;background:#131a23;border:1px solid #263242;margin-bottom:18px;}\n"
+        ".hdr h1{margin:0;font-size:20px;}.meta{font-family:monospace;font-size:12px;color:#94a3b8;margin-top:4px;}\n"
+        ".badge{padding:8px 16px;border-radius:999px;font-family:monospace;font-weight:700;font-size:13px;}\n"
+        ".badge.pass{background:#132b1c;color:#8ad899;border:1px solid #8ad899;}\n"
+        ".badge.fail{background:#3a1417;color:#ff8a80;border:1px solid #ff6b62;}\n"
+        ".card{background:#131a23;border:1px solid #263242;border-radius:16px;padding:16px 20px;margin-bottom:16px;}\n"
+        "table{width:100%;border-collapse:collapse;font-size:13px;}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #1e293b;}\n"
+        "th{color:#94a3b8;}code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#e2e8f0;}\n"
+        ".ok{color:#8ad899;font-weight:700;}.bad{color:#ff8a80;font-weight:700;}\n"
+        "</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
+        f'<header class="hdr"><div><h1>NX789J DualBoot Signed Bundle Integrity Audit</h1>'
+        f'<div class="meta">schema={_esc(res.get("schema", BUNDLE_VERIFY_SCHEMA))} &middot; wave={_esc(res.get("wave_name", "-"))} &middot; artifacts={_esc(res.get("artifact_count", 0))} &middot; READ-ONLY</div></div>'
+        f'<div class="badge {cls}">{_esc(res.get("verdict", "FAIL"))} ({res.get("checks_passed", 0)}/{res.get("checks_passed", 0) + res.get("checks_failed", 0)})</div></header>\n'
+        f'<section class="card"><table><thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead><tbody>{rows}</tbody></table></section>\n'
+        "</div>\n</body>\n</html>\n"
+    )
+    return out.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Automated Slot-A trial validation for NX789J DualBoot v10.")
     mode_grp = ap.add_mutually_exclusive_group()
@@ -2797,7 +3407,35 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--offline-fixture",
         choices=OFFLINE_FIXTURE_CHOICES,
         default=None,
-        help="Run self-contained zero-device fixture matrix (all|direct-android|ios|panic-badge|serial-all|diff-all)",
+        help="Run self-contained zero-device fixture matrix (all|direct-android|ios|panic-badge|serial-all|diff-all|bundle-all)",
+    )
+    ap.add_argument(
+        "--export-bundle",
+        type=Path,
+        default=None,
+        help="Export pure-LF, zero-CDN, SHA-256 signed read-only archive bundle (SHA256SUMS.txt + bundle_manifest.json) to DIR",
+    )
+    ap.add_argument(
+        "--wave-name",
+        default=None,
+        help="Optional wave identifier recorded inside --export-bundle manifest (default: latest)",
+    )
+    ap.add_argument(
+        "--prev-verdict",
+        type=Path,
+        default=None,
+        help="Optional prior verdict JSON for automatic cross-wave dualboot_diff.{json,html,md} inside --export-bundle",
+    )
+    ap.add_argument(
+        "--verify-bundle",
+        type=Path,
+        default=None,
+        help="Run strictly read-only 7-check integrity, anti-tamper, zero-CDN & pure-LF audit on an exported bundle DIR",
+    )
+    ap.add_argument(
+        "--require-pass",
+        action="store_true",
+        help="With --verify-bundle, require the archived verdict itself to be PASS in addition to all integrity checks",
     )
     ap.add_argument(
         "--compare-preflight",
@@ -2844,6 +3482,36 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     repo_root = args.repo_root.resolve()
 
+    if args.verify_bundle is not None:
+        if args.live:
+            raise SystemExit("Refusing --verify-bundle together with --live.")
+        vres = verify_dualboot_bundle(args.verify_bundle.resolve(), require_pass=args.require_pass)
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_bytes((json.dumps(vres, indent=2) + "\n").encode("utf-8"))
+        if args.report_html is not None:
+            args.report_html.parent.mkdir(parents=True, exist_ok=True)
+            args.report_html.write_bytes(render_bundle_verify_html(vres).encode("utf-8"))
+        if args.report_md is not None:
+            args.report_md.parent.mkdir(parents=True, exist_ok=True)
+            args.report_md.write_bytes(render_bundle_verify_markdown(vres).encode("utf-8"))
+        if args.json:
+            print(json.dumps(vres, indent=2), flush=True)
+        elif not vres["overall_pass"]:
+            print(json.dumps(vres, indent=2), file=sys.stderr)
+            print("VERIFY_V10_BUNDLE_AUDIT_FAIL", file=sys.stderr)
+        else:
+            print(
+                f"[verify-v10] verify-bundle PASS "
+                f"(schema={BUNDLE_VERIFY_SCHEMA}, checks={vres['checks_passed']}/7, artifacts={vres['artifact_count']})",
+                flush=True,
+            )
+            print("VERIFY_V10_BUNDLE_AUDIT_PASS", flush=True)
+        return 0 if vres["overall_pass"] else 2
+
+    if args.export_bundle is not None and args.live:
+        raise SystemExit("Refusing --export-bundle together with --live (signed archive bundles are offline read-only).")
+
     if args.compare_preflight is not None:
         if args.live:
             raise SystemExit("Refusing --compare-preflight together with --live.")
@@ -2863,13 +3531,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(diff, indent=2) + "\n", encoding="utf-8")
+            args.json_out.write_bytes((json.dumps(diff, indent=2) + "\n").encode("utf-8"))
         if args.report_html is not None:
             args.report_html.parent.mkdir(parents=True, exist_ok=True)
             args.report_html.write_bytes(render_diff_html_report(diff).encode("utf-8"))
         if args.report_md is not None:
             args.report_md.parent.mkdir(parents=True, exist_ok=True)
             args.report_md.write_bytes(render_diff_markdown_report(diff).encode("utf-8"))
+        if args.export_bundle is not None:
+            export_dualboot_bundle(diff, args.export_bundle.resolve(), wave_name=args.wave_name)
         if args.json:
             print(json.dumps(diff, indent=2), flush=True)
         elif diff["regressed"]:
@@ -2890,13 +3560,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         report = run_offline_fixture_suite(args.offline_fixture, repo_root)
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            args.json_out.write_bytes((json.dumps(report, indent=2) + "\n").encode("utf-8"))
         if args.report_html is not None:
             args.report_html.parent.mkdir(parents=True, exist_ok=True)
             args.report_html.write_bytes(render_preflight_html_report(report).encode("utf-8"))
         if args.report_md is not None:
             args.report_md.parent.mkdir(parents=True, exist_ok=True)
             args.report_md.write_bytes(render_preflight_markdown_report(report).encode("utf-8"))
+        if args.export_bundle is not None:
+            export_dualboot_bundle(
+                report,
+                args.export_bundle.resolve(),
+                wave_name=args.wave_name,
+                prev_json_path=args.prev_verdict.resolve() if args.prev_verdict else None,
+                max_free_tail_drop=args.max_free_tail_drop,
+                min_free_tail_bytes=args.min_free_tail_bytes,
+                allow_stock_change=args.allow_stock_change,
+            )
         if args.json:
             print(json.dumps(report, indent=2), flush=True)
         elif not report["ok"]:
@@ -3018,13 +3698,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         finalize_report_summary(report)
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            args.json_out.write_bytes((json.dumps(report, indent=2) + "\n").encode("utf-8"))
         if args.report_html is not None:
             args.report_html.parent.mkdir(parents=True, exist_ok=True)
             args.report_html.write_bytes(render_preflight_html_report(report).encode("utf-8"))
         if args.report_md is not None:
             args.report_md.parent.mkdir(parents=True, exist_ok=True)
             args.report_md.write_bytes(render_preflight_markdown_report(report).encode("utf-8"))
+        if args.export_bundle is not None:
+            export_dualboot_bundle(
+                report,
+                args.export_bundle.resolve(),
+                wave_name=args.wave_name,
+                prev_json_path=args.prev_verdict.resolve() if args.prev_verdict else None,
+                max_free_tail_drop=args.max_free_tail_drop,
+                min_free_tail_bytes=args.min_free_tail_bytes,
+                allow_stock_change=args.allow_stock_change,
+            )
         if args.json:
             print(json.dumps(report, indent=2), flush=True)
             return 0 if report["ok"] else 1
@@ -3050,7 +3740,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         finalize_report_summary(report)
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            args.json_out.write_bytes((json.dumps(report, indent=2) + "\n").encode("utf-8"))
         if args.report_html is not None:
             args.report_html.parent.mkdir(parents=True, exist_ok=True)
             args.report_html.write_bytes(render_preflight_html_report(report).encode("utf-8"))
@@ -3066,7 +3756,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     finalize_report_summary(report)
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        args.json_out.write_bytes((json.dumps(report, indent=2) + "\n").encode("utf-8"))
     if args.report_html is not None:
         args.report_html.parent.mkdir(parents=True, exist_ok=True)
         args.report_html.write_bytes(render_preflight_html_report(report).encode("utf-8"))
