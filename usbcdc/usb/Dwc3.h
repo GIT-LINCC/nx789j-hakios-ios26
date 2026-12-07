@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* One caller-owned, contiguous device-DMA mapping. Never assume DMA == PA. */
-#define DWC3_DMA_BYTES 131072u
+#define DWC3_DMA_BYTES 196608u
 #define DWC3_DMA_ALIGNMENT 4096u
 #define DWC3_CONTEXT_ALIGNMENT 8u
 #define DWC3_CONTEXT_BYTES 557056u
@@ -72,6 +72,37 @@ size_t dwc3_data_rx_pending(const struct dwc3 *dev);
 size_t dwc3_data_tx_pending(const struct dwc3 *dev);
 size_t dwc3_data_tx_free(const struct dwc3 *dev);
 uint32_t dwc3_data_rx_generation(const struct dwc3 *dev);
+
+/* Third IAD function: USB-IF CDC-NCM 1.0 high-speed Ethernet (16 KiB NTB16). */
+struct dwc3_ncm_stats {
+    uint32_t enabled;
+    uint32_t link_up;
+    uint32_t alt_setting;
+    uint32_t speed_bps;
+    uint32_t ntb_in_max;
+    uint32_t pkt_filter;
+    uint32_t generation;
+    uint32_t txfifo_depth_words;
+    uint64_t rx_ntbs;
+    uint64_t rx_bytes;
+    uint64_t tx_ntbs;
+    uint64_t tx_bytes;
+    uint64_t tx_errors;
+    uint64_t rx_errors;
+};
+int dwc3_ncm_enabled(const struct dwc3 *dev);
+int dwc3_ncm_link_up(const struct dwc3 *dev);
+uint8_t dwc3_ncm_alt(const struct dwc3 *dev);
+uint32_t dwc3_ncm_speed_bps(const struct dwc3 *dev);
+uint32_t dwc3_ncm_generation(const struct dwc3 *dev);
+uint32_t dwc3_ncm_ntb_in_max(const struct dwc3 *dev);
+int dwc3_ncm_rx_ready(const struct dwc3 *dev);
+const uint8_t *dwc3_ncm_rx_peek(const struct dwc3 *dev, uint32_t *len_out);
+void dwc3_ncm_rx_consume(struct dwc3 *dev);
+int dwc3_ncm_tx_can_submit(const struct dwc3 *dev);
+uint8_t *dwc3_ncm_tx_buffer(struct dwc3 *dev, uint32_t *cap_out);
+int dwc3_ncm_tx_commit(struct dwc3 *dev, uint32_t ntb_bytes);
+void dwc3_ncm_get_stats(const struct dwc3 *dev, struct dwc3_ncm_stats *out);
 
 struct dwc3_snapshot {
     uint32_t events, commands, last_event, event_offset;

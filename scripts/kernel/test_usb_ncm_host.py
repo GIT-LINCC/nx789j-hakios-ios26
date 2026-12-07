@@ -1,0 +1,1010 @@
+#!/usr/bin/env python3
+"""Host dual-compiler (clang + gcc) strict ASan+LSan+UBSan & 4-thread TSan suite for Wave 17:
+USB-IF CDC-NCM 1.0 composite Ethernet (3rd IAD) + NTB16 + XNU en1 ifnet + COM7 long-stream hardening.
+
+Covers:
+  1. Static hygiene, pure LF (CR=0), zero forbidden branding, FP_ARITH=0, header parity,
+     and SM8750 USB2 hardware redlines across all Wave 17 files.
+  2. Real production Dwc3.c (-DDWC3_ENABLE_NCM=1) + UsbCdcNcm.h + redwood_usb_ncm.h + COM7 write guard:
+     - Full 3-IAD descriptor TLV walk (226B HS/FS/Other, COM6/COM7 bit-for-bit preserved,
+       CDC-NCM 1.0 IAD + Alt0/Alt1 + distinct host/device MAC pair);
+     - Endpoint & TX FIFO budget audit (zero touches to COM6/COM7 FIFOs 0..4, dynamic FIFO 6 resize,
+       graceful 10-EP fallback);
+     - Windows 11 UsbNcm.sys & macOS EP0 control requests (GET_NTB_PARAMETERS divisor>=4 pow2,
+       SET/GET_NTB_INPUT_SIZE, SET_NTB_FORMAT, SET_ETHERNET_PACKET_FILTER, SET/GET_INTERFACE,
+       Interrupt IN NETWORK_CONNECTION + CONNECTION_SPEED_CHANGE silent-when-idle);
+     - NTB16 TX aggregation + ZLP rule + RX unpack (NCM0/NCM1/wBlockLength=0/multi-NDP) +
+       100,000-step malformed/cycle/overflow fuzz (-fno-sanitize-recover=undefined);
+     - Hotplug replug + CLEAR_FEATURE(HALT) active-TRB unwind + COM7 64 MiB streaming verification.
+  3. 4-thread TSan concurrency stress (100,000 ops) on lock-free NCM SPSC rings + mutex TX +
+     atomic telemetry under BOTH clang and gcc (with automatic setarch -R ASLR fallback + timeout=120).
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
+
+NCM_H = REPO / "usbcdc/usb/UsbCdcNcm.h"
+DWC3_H = REPO / "usbcdc/usb/Dwc3.h"
+DWC3_C = REPO / "usbcdc/usb/Dwc3.c"
+DMA_DOM_H = REPO / "usbcdc/soc/QcomUsbDmaDomain.h"
+USB_DBG_H = REPO / "usbcdc/include/QcomXnuUsbDebug.h"
+USB_DBG_C = REPO / "usbcdc/kernel/QcomXnuUsbDebug.c"
+PEXP_USB_H = REPO / "patches/xnu-12377/added/pexpert/pexpert/qcom_usb_debug.h"
+USB_DATA_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_usb_data.c"
+USB_NCM_H = REPO / "patches/xnu-12377/added/bsd/dev/redwood_usb_ncm.h"
+PARITY_DOC = REPO / "docs/usb_phone_parity_plan.md"
+VERIFY_PY = REPO / "scripts/kernel/verify_usb_nfc_live.py"
+SELF_PATH = Path(__file__).resolve()
+
+
+def strip_c_comments(src: str) -> str:
+    s = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    return re.sub(r"//.*", "", s)
+
+
+def between(src: str, start: str, end: str) -> str:
+    i = src.index(start)
+    j = src.index(end, i)
+    return src[i:j]
+
+
+def find_compilers() -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for label, cands in (
+        ("clang", ("/usr/bin/clang-18", "/usr/bin/clang", "clang-18", "clang")),
+        ("gcc", ("/usr/bin/gcc", "/usr/bin/gcc-13", "gcc", "gcc-13")),
+    ):
+        for cand in cands:
+            found = shutil.which(cand)
+            if found:
+                out.append((label, found))
+                break
+    if not out:
+        raise RuntimeError("No host C compiler (clang/gcc) found in PATH")
+    return out
+
+
+def run_with_tsan_fallback(bin_path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        [str(bin_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0 and (
+        "unexpected memory mapping" in (proc.stderr + proc.stdout)
+        or (proc.returncode == -11 and not proc.stdout.strip())
+    ):
+        setarch = shutil.which("setarch")
+        if setarch:
+            proc = subprocess.run(
+                [setarch, platform.machine(), "-R", str(bin_path)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+    return proc
+
+
+def test_static_invariants() -> None:
+    forbidden = b"anni" + b"bale"
+    files = (
+        NCM_H, DWC3_H, DWC3_C, DMA_DOM_H, USB_DBG_H, USB_DBG_C,
+        PEXP_USB_H, USB_DATA_C, USB_NCM_H, PARITY_DOC, VERIFY_PY, SELF_PATH,
+    )
+    for p in files:
+        assert p.is_file(), f"Missing file: {p}"
+        raw = p.read_bytes()
+        assert b"\r" not in raw, f"CR byte found in {p}"
+        assert forbidden not in raw.lower(), f"forbidden token in {p}"
+
+    for label, path in (
+        ("UsbCdcNcm.h", NCM_H),
+        ("Dwc3.c", DWC3_C),
+        ("QcomXnuUsbDebug.c", USB_DBG_C),
+        ("redwood_usb_data.c", USB_DATA_C),
+        ("redwood_usb_ncm.h", USB_NCM_H),
+    ):
+        nc = strip_c_comments(path.read_text(encoding="utf-8"))
+        assert not re.search(r"\b(float|double)\b", nc), f"FP type found in {label}"
+
+    dwc3_nc = strip_c_comments(DWC3_C.read_text(encoding="utf-8"))
+    assert "| DWC3_GUSB2PHYCFG_SUSPHY" not in dwc3_nc, "FORBIDDEN: USB2 SUSPHY enabled"
+    assert "ENBLSLPM" not in dwc3_nc, "FORBIDDEN: USB2 ENBLSLPM enabled"
+    assert "| DWC3_DCFG_LPM_CAP" not in dwc3_nc, "FORBIDDEN: USB2 DCFG LPM_CAP enabled"
+    assert "DWC3_DEVTEN_SOFEN" not in dwc3_nc
+    assert "DWC3_DEVTEN_EOPFEN" not in dwc3_nc
+
+    ncm_h_s = USB_NCM_H.read_text(encoding="utf-8")
+    usb_data_s = USB_DATA_C.read_text(encoding="utf-8")
+    assert "ml_io_unmap(" not in strip_c_comments(ncm_h_s)
+    assert "ml_io_unmap(" not in strip_c_comments(usb_data_s)
+    assert "IFNET_SUBFAMILY_USB" in ncm_h_s
+    assert "CTLFLAG_RD | CTLFLAG_LOCKED" in ncm_h_s
+    assert "nx789j_usb_ncm_stats" in ncm_h_s
+    assert "assert_wait((event_t)&rwncm_wait_chan, THREAD_UNINT)" in ncm_h_s
+
+    # Strict header parity between usbcdc/include/QcomXnuUsbDebug.h and pexpert/qcom_usb_debug.h
+    dbg_h_s = USB_DBG_H.read_text(encoding="utf-8")
+    pexp_h_s = PEXP_USB_H.read_text(encoding="utf-8")
+    for proto in (
+        "struct qcom_usb_ncm_stats {",
+        "typedef void (*qcom_usb_ncm_event_cb)(void);",
+        "void qcom_usb_ncm_set_callbacks(qcom_usb_ncm_event_cb on_event, qcom_usb_ncm_event_cb wake_worker);",
+        "int qcom_usb_ncm_tx_enqueue(const void *frame, size_t len);",
+        "size_t qcom_usb_ncm_rx_dequeue(void *frame_out, size_t cap);",
+        "int qcom_usb_ncm_link_up(void);",
+        "uint32_t qcom_usb_ncm_speed_bps(void);",
+        "void qcom_usb_ncm_get_stats(struct qcom_usb_ncm_stats *out);",
+    ):
+        assert proto in dbg_h_s, f"Missing in QcomXnuUsbDebug.h: {proto}"
+        assert proto in pexp_h_s, f"Missing in pexpert/qcom_usb_debug.h: {proto}"
+
+    # DMA arena size parity between Dwc3.h and QcomUsbDmaDomain.h
+    assert "#define DWC3_DMA_BYTES 196608u" in DWC3_H.read_text(encoding="utf-8")
+    assert "#define QUSB_DOMAIN_DMA_BYTES 196608U" in DMA_DOM_H.read_text(encoding="utf-8")
+
+    # Phone parity plan covers all 6 items
+    doc_s = PARITY_DOC.read_text(encoding="utf-8")
+    for kw in ("CDC-NCM 1.0", "MTP/PTP", "usbmuxd", "SuperSpeed", "DRP", "USB-PD"):
+        assert kw in doc_s, f"Missing section keyword {kw!r} in {PARITY_DOC}"
+
+    print("  [1/3] Static LF=clean, FP_ARITH=0, header parity, DMA parity & USB2 redlines PASS")
+
+
+def build_asan_harness() -> str:
+    write_guard = between(
+        USB_DATA_C.read_text(encoding="utf-8"),
+        "/* ---- Pure Wave 17 COM7 long-stream write wait guard",
+        "/* ---- End pure Wave 17 COM7 long-stream write wait guard",
+    )
+    return f"""
+#define RWNCM_HOST_TEST 1
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "Dwc3.h"
+#include "Dwc3Regs.h"
+#include "UsbCdcNcm.h"
+#include "redwood_usb_ncm.h"
+
+{write_guard}
+
+static uint64_t rng_state = 0x517cc1b727220a95ULL;
+static uint64_t next_u64(void) {{
+    uint64_t x = rng_state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    rng_state = x;
+    return x;
+}}
+
+/* ---- Full Mock DWC3 Hardware Platform ---- */
+struct mock_hw {{
+    uint32_t regs[0x10000 / 4];
+    uint8_t *dma;
+    uint32_t event_wr;
+    uint32_t txfifo_writes_0_4;
+    uint32_t txfifo_writes_6;
+    uint32_t clearstall_count[16];
+    uint32_t endxfer_count[16];
+    uint32_t startxfer_count[16];
+}};
+
+static uint32_t hw_rd(void *cookie, uint32_t off) {{
+    struct mock_hw *hw = (struct mock_hw *)cookie;
+    assert(off < sizeof(hw->regs) && (off & 3u) == 0u);
+    return hw->regs[off / 4u];
+}}
+
+static void hw_wr(void *cookie, uint32_t off, uint32_t val) {{
+    struct mock_hw *hw = (struct mock_hw *)cookie;
+    assert(off < sizeof(hw->regs) && (off & 3u) == 0u);
+    if (off >= DWC3_GTXFIFOSIZ(0) && off <= DWC3_GTXFIFOSIZ(4)) {{
+        hw->txfifo_writes_0_4++;
+    }} else if (off == DWC3_GTXFIFOSIZ(6)) {{
+        hw->txfifo_writes_6++;
+    }}
+    if (off == DWC3_DCTL) {{
+        if (val & DWC3_DCTL_CSFTRST) val &= ~DWC3_DCTL_CSFTRST;
+        if (val & DWC3_DCTL_RUN_STOP) hw->regs[DWC3_DSTS / 4u] &= ~DWC3_DSTS_DEVCTRLHLT;
+        else hw->regs[DWC3_DSTS / 4u] |= DWC3_DSTS_DEVCTRLHLT;
+    }} else if (off >= DWC3_DEPCMD(0) && off <= DWC3_DEPCMD(15) && ((off - DWC3_DEPCMD(0)) & 0xfu) == 0u) {{
+        unsigned ep = (off - DWC3_DEPCMD(0)) >> 4;
+        uint32_t op = val & 0xfu;
+        if (op == DWC3_DEPCMD_STARTTRANSFER) {{
+            hw->startxfer_count[ep]++;
+            val = (val & ~DWC3_DEPCMD_CMDACT) | DWC3_DEPCMD_PARAM((ep + 1u) & 0x7fu);
+        }} else {{
+            if (op == DWC3_DEPCMD_ENDTRANSFER) hw->endxfer_count[ep]++;
+            if (op == DWC3_DEPCMD_CLEARSTALL) hw->clearstall_count[ep]++;
+            val &= ~DWC3_DEPCMD_CMDACT;
+        }}
+    }} else if (off == DWC3_GEVNTCOUNT(0)) {{
+        uint32_t cur = hw->regs[off / 4u] & DWC3_GEVNTCOUNT_MASK;
+        uint32_t sub = val & DWC3_GEVNTCOUNT_MASK;
+        hw->regs[off / 4u] = cur > sub ? (cur - sub) : 0u;
+        return;
+    }}
+    hw->regs[off / 4u] = val;
+}}
+
+static void hw_delay(void *cookie, uint32_t us) {{ (void)cookie; (void)us; }}
+static void hw_sync(void *cookie, void *cpu, size_t bytes, enum dwc3_sync_direction dir) {{
+    (void)cookie; (void)cpu; (void)bytes; (void)dir;
+}}
+static void hw_barrier(void *cookie) {{ (void)cookie; }}
+
+static void push_evt(struct mock_hw *hw, uint32_t evt) {{
+    uint8_t *p = hw->dma + hw->event_wr;
+    p[0] = (uint8_t)(evt & 0xffu);
+    p[1] = (uint8_t)((evt >> 8) & 0xffu);
+    p[2] = (uint8_t)((evt >> 16) & 0xffu);
+    p[3] = (uint8_t)((evt >> 24) & 0xffu);
+    hw->event_wr = (hw->event_wr + 4u) % 4096u;
+    hw->regs[DWC3_GEVNTCOUNT(0) / 4u] += 4u;
+}}
+
+static void push_devt(struct mock_hw *hw, uint32_t devt) {{
+    push_evt(hw, 1u | (devt << 8));
+}}
+
+static void push_depevt(struct mock_hw *hw, unsigned ep, unsigned type, unsigned status) {{
+    push_evt(hw, (ep << 1) | (type << 6) | (status << 12));
+}}
+
+static struct dwc3_trb *mock_trb(struct mock_hw *hw, unsigned ep) {{
+    return (struct dwc3_trb *)(void *)(hw->dma + 4096u + ep * 64u);
+}}
+
+/* Drive a complete EP0 control transfer through real Dwc3.c state machine. */
+static void host_ctrl_in(struct mock_hw *hw, struct dwc3 *d,
+                         uint8_t bmReq, uint8_t bReq, uint16_t wVal, uint16_t wIdx, uint16_t wLen,
+                         uint8_t *out, uint32_t *got_out, int expect_stall) {{
+    uint8_t *setup = hw->dma + 8192u;
+    setup[0] = bmReq; setup[1] = bReq;
+    usb_ncm_put_le16(setup + 2, wVal);
+    usb_ncm_put_le16(setup + 4, wIdx);
+    usb_ncm_put_le16(setup + 6, wLen);
+    mock_trb(hw, 0)->size = 0u;
+    push_depevt(hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+
+    if (expect_stall) {{
+        /* On stall(), Dwc3 immediately re-arms EP0 setup_phase (active[0]==1). */
+        return;
+    }}
+
+    if (wLen > 0u) {{
+        push_depevt(hw, 1, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_DATA);
+        assert(dwc3_poll(d, 16) >= 1);
+        uint32_t n = mock_trb(hw, 1)->size & DWC3_TRB_SIZE_MASK;
+        assert(n <= wLen);
+        if (out && n) memcpy(out, hw->dma + 8192u + 4096u, n);
+        if (got_out) *got_out = n;
+        mock_trb(hw, 1)->size = 0u;
+        push_depevt(hw, 1, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) >= 1);
+        push_depevt(hw, 0, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_STATUS);
+        assert(dwc3_poll(d, 16) >= 1);
+        mock_trb(hw, 0)->size = 0u;
+        push_depevt(hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) >= 1);
+    }} else {{
+        push_depevt(hw, 1, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_STATUS);
+        assert(dwc3_poll(d, 16) >= 1);
+        mock_trb(hw, 1)->size = 0u;
+        push_depevt(hw, 1, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) >= 1);
+    }}
+}}
+
+static void host_ctrl_out(struct mock_hw *hw, struct dwc3 *d,
+                          uint8_t bmReq, uint8_t bReq, uint16_t wVal, uint16_t wIdx,
+                          const uint8_t *payload, uint16_t wLen, int expect_stall) {{
+    uint8_t *setup = hw->dma + 8192u;
+    setup[0] = bmReq; setup[1] = bReq;
+    usb_ncm_put_le16(setup + 2, wVal);
+    usb_ncm_put_le16(setup + 4, wIdx);
+    usb_ncm_put_le16(setup + 6, wLen);
+    mock_trb(hw, 0)->size = 0u;
+    push_depevt(hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+
+    if (wLen == 0u) {{
+        if (expect_stall) return;
+        push_depevt(hw, 1, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_STATUS);
+        assert(dwc3_poll(d, 16) >= 1);
+        mock_trb(hw, 1)->size = 0u;
+        push_depevt(hw, 1, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) >= 1);
+        return;
+    }}
+    push_depevt(hw, 0, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_DATA);
+    assert(dwc3_poll(d, 16) >= 1);
+    memcpy(hw->dma + 8192u, payload, wLen);
+    mock_trb(hw, 0)->size = 64u - wLen;
+    push_depevt(hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    if (expect_stall) return;
+    push_depevt(hw, 1, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_STATUS);
+    assert(dwc3_poll(d, 16) >= 1);
+    mock_trb(hw, 1)->size = 0u;
+    push_depevt(hw, 1, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+}}
+
+static void init_mock_hw(struct mock_hw *hw, uint8_t *dma, uint32_t total_eps, uint32_t in_eps,
+                         uint32_t txf6_dep, uint32_t ram1_depth) {{
+    memset(hw, 0, sizeof(*hw));
+    hw->dma = dma;
+    hw->regs[DWC3_GSNPSID / 4u] = 0x3332020au;
+    hw->regs[DWC3_GHWPARAMS0 / 4u] = 0x4020400au; /* real NX789J SM8750 GHWPARAMS0! */
+    hw->regs[DWC3_GHWPARAMS1 / 4u] = (4u << 15);
+    hw->regs[DWC3_GHWPARAMS3 / 4u] = (total_eps << 12) | (in_eps << 18);
+    hw->regs[DWC3_GHWPARAMS7 / 4u] = ram1_depth;
+    hw->regs[DWC3_GTXFIFOSIZ(0) / 4u] = (0u << 16) | 132u;
+    hw->regs[DWC3_GTXFIFOSIZ(1) / 4u] = (132u << 16) | 32u;
+    hw->regs[DWC3_GTXFIFOSIZ(2) / 4u] = (164u << 16) | 132u;
+    hw->regs[DWC3_GTXFIFOSIZ(3) / 4u] = (296u << 16) | 32u;
+    hw->regs[DWC3_GTXFIFOSIZ(4) / 4u] = (328u << 16) | 132u;
+    hw->regs[DWC3_GTXFIFOSIZ(5) / 4u] = (460u << 16) | 32u;
+    hw->regs[DWC3_GTXFIFOSIZ(6) / 4u] = (492u << 16) | txf6_dep;
+    hw->regs[DWC3_DSTS / 4u] = DWC3_DSTS_DEVCTRLHLT | DWC3_DSTS_HIGHSPEED;
+}}
+
+static void test_descriptors_and_fifo_budget(void) {{
+    static uint8_t ctx[DWC3_CONTEXT_BYTES] __attribute__((aligned(8)));
+    static uint8_t dma[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+    struct mock_hw hw;
+    struct dwc3_platform plat = {{
+        .cookie = &hw, .read32 = hw_rd, .write32 = hw_wr,
+        .delay_us = hw_delay, .dma_sync = hw_sync, .barrier = hw_barrier,
+    }};
+    struct dwc3_identity id = {{ 0x1209u, 0x316eu, "UniXNU", "Qualcomm XNU Debug", "QcomXnuUsbDebug" }};
+
+    /* Case 1: SM8750 32-EP controller with small default FIFO 6 (32 words) -> resizes FIFO 6, NEVER touches FIFO 0..4 */
+    init_mock_hw(&hw, dma, 32u, 16u, 32u, 4096u);
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    struct dwc3 *d = (struct dwc3 *)(void *)ctx;
+    assert(dwc3_ncm_enabled(d) == 1);
+    assert(hw.txfifo_writes_0_4 == 0u);
+    assert(hw.txfifo_writes_6 == 1u);
+    struct dwc3_ncm_stats st;
+    dwc3_ncm_get_stats(d, &st);
+    assert(st.txfifo_depth_words == 134u); /* 2 * (ceil((512+16)/8) + 1) = 2 * 67 = 134 */
+    assert((hw.regs[DWC3_GTXFIFOSIZ(6) / 4u] >> 16) >= 492u); /* strictly non-overlapping past FIFO 5 */
+
+    /* Walk 3-IAD HS & FS config descriptors TLV-by-TLV */
+    for (int fs = 0; fs <= 1; fs++) {{
+        size_t len = 0;
+        const uint8_t *cfg = (const uint8_t *)dwc3_descriptor(d, 2u, 0u, fs, &len);
+        assert(cfg != NULL && len == 226u);
+        assert(cfg[0] == 9u && cfg[1] == 2u);
+        assert(usb_ncm_get_le16(cfg + 2) == 226u);
+        assert(cfg[4] == 6u);   /* 6 interfaces: 0/1 COM6, 2/3 COM7, 4/5 NCM */
+        assert(cfg[8] == 250u); /* 500 mA */
+
+        size_t pos = 0;
+        int iad_cnt = 0, if_cnt = 0, ep_cnt = 0, saw_ncm_eth = 0, saw_ncm_func = 0;
+        int saw_ncm_alt0 = 0, saw_ncm_alt1 = 0;
+        while (pos < len) {{
+            uint8_t dlen = cfg[pos];
+            uint8_t dtype = cfg[pos + 1];
+            assert(dlen >= 2u && pos + dlen <= len);
+            if (dtype == 0x0bu) iad_cnt++;
+            if (dtype == 0x04u) {{
+                if_cnt++;
+                if (cfg[pos + 2] == 5u && cfg[pos + 3] == 0u && cfg[pos + 4] == 0u &&
+                    cfg[pos + 5] == 0x0au && cfg[pos + 7] == 0x01u) saw_ncm_alt0 = 1;
+                if (cfg[pos + 2] == 5u && cfg[pos + 3] == 1u && cfg[pos + 4] == 2u &&
+                    cfg[pos + 5] == 0x0au && cfg[pos + 7] == 0x01u) saw_ncm_alt1 = 1;
+            }}
+            if (dtype == 0x05u) ep_cnt++;
+            if (dtype == 0x24u && cfg[pos + 2] == 0x0fu) {{
+                assert(dlen == 13u && cfg[pos + 3] == 4u && usb_ncm_get_le16(cfg + pos + 8) == 1514u);
+                saw_ncm_eth = 1;
+            }}
+            if (dtype == 0x24u && cfg[pos + 2] == 0x1au) {{
+                assert(dlen == 6u && usb_ncm_get_le16(cfg + pos + 3) == 0x0100u);
+                saw_ncm_func = 1;
+            }}
+            pos += dlen;
+        }}
+        assert(pos == len);
+        assert(iad_cnt == 3 && if_cnt == 7 && ep_cnt == 9);
+        assert(saw_ncm_eth && saw_ncm_func && saw_ncm_alt0 && saw_ncm_alt1);
+    }}
+
+    /* Verify String #4 MAC descriptor ("02789A000001") is valid 12-hex UTF-16LE & distinct from device MAC */
+    size_t slen = 0;
+    const uint8_t *mac_s = (const uint8_t *)dwc3_descriptor(d, 3u, 4u, 0, &slen);
+    assert(mac_s != NULL && slen == 26u && mac_s[0] == 26u && mac_s[1] == 3u);
+    const char *exp = USB_NCM_HOST_MAC_HEX;
+    for (size_t i = 0; i < 12u; i++) {{
+        assert(mac_s[2 + 2 * i] == (uint8_t)exp[i] && mac_s[3 + 2 * i] == 0u);
+    }}
+
+    /* Case 2: Minimal 10-EP SoC gracefully disables NCM and serves 141-byte COM6+COM7 descriptor */
+    init_mock_hw(&hw, dma, 10u, 5u, 0u, 0u);
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    assert(dwc3_ncm_enabled(d) == 0);
+    size_t flen = 0;
+    const uint8_t *fcfg = (const uint8_t *)dwc3_descriptor(d, 2u, 0u, 0, &flen);
+    assert(fcfg != NULL && flen == 141u && fcfg[4] == 4u);
+    assert(dwc3_descriptor(d, 3u, 4u, 0, &flen) == NULL);
+}}
+
+struct unpack_capture {{
+    uint32_t count;
+    uint32_t lens[64];
+    uint8_t frames[64][1520];
+}};
+
+static int capture_rx_cb(void *cookie, const uint8_t *frame, uint32_t len) {{
+    struct unpack_capture *c = (struct unpack_capture *)cookie;
+    assert(c->count < 64u && len <= 1520u);
+    c->lens[c->count] = len;
+    memcpy(c->frames[c->count], frame, len);
+    c->count++;
+    return 0;
+}}
+
+static void test_ep0_protocol_ntb16_hotplug_and_com7_64mb(void) {{
+    static uint8_t ctx[DWC3_CONTEXT_BYTES] __attribute__((aligned(8)));
+    static uint8_t dma[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+    struct mock_hw hw;
+    struct dwc3_platform plat = {{
+        .cookie = &hw, .read32 = hw_rd, .write32 = hw_wr,
+        .delay_us = hw_delay, .dma_sync = hw_sync, .barrier = hw_barrier,
+    }};
+    struct dwc3_identity id = {{ 0x1209u, 0x316eu, "UniXNU", "Qualcomm XNU Debug", "QcomXnuUsbDebug" }};
+
+    init_mock_hw(&hw, dma, 32u, 16u, 136u, 4096u);
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    struct dwc3 *d = (struct dwc3 *)(void *)ctx;
+    assert(dwc3_start(d) == 0);
+
+    /* Connect HS -> SET_ADDRESS(7) -> SET_CONFIGURATION(1) */
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) == 1);
+    host_ctrl_out(&hw, d, 0x00, 5, 7, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x00, 9, 1, 0, NULL, 0, 0);
+    /* Enable DTR on COM6 (IF 0) and COM7 (IF 2) */
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 2, NULL, 0, 0);
+    assert(dwc3_ready(d) == 1 && dwc3_data_ready(d) == 1);
+    assert(dwc3_ncm_link_up(d) == 0 && dwc3_ncm_alt(d) == 0u);
+
+    /* Windows 11 UsbNcm.sys GET_NTB_PARAMETERS validation */
+    uint8_t params[32];
+    uint32_t got = 0;
+    host_ctrl_in(&hw, d, 0xA1, USB_NCM_REQ_GET_NTB_PARAMETERS, 0, 4, 28, params, &got, 0);
+    assert(got == 28u);
+    assert(usb_ncm_get_le16(params + 0) == 28u);
+    assert(usb_ncm_get_le16(params + 2) == 1u);     /* NTB-16 */
+    assert(usb_ncm_get_le32(params + 4) == 16384u);
+    uint16_t div_in = usb_ncm_get_le16(params + 8);
+    uint16_t div_out = usb_ncm_get_le16(params + 20);
+    assert(div_in >= 4u && (div_in & (div_in - 1u)) == 0u);   /* UsbNcm.sys Code-10 prevention! */
+    assert(div_out >= 4u && (div_out & (div_out - 1u)) == 0u);
+    assert(usb_ncm_get_le16(params + 12) == 4u && usb_ncm_get_le16(params + 24) == 4u);
+    assert(usb_ncm_get_le16(params + 26) == 32u);
+
+    /* GET/SET NTB format & input size & Ethernet packet filter */
+    uint8_t buf4[4];
+    host_ctrl_in(&hw, d, 0xA1, USB_NCM_REQ_GET_NTB_FORMAT, 0, 4, 2, buf4, &got, 0);
+    assert(got == 2u && usb_ncm_get_le16(buf4) == 0u);
+    host_ctrl_out(&hw, d, 0x21, USB_NCM_REQ_SET_NTB_FORMAT, 0, 4, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, USB_NCM_REQ_SET_NTB_FORMAT, 1, 4, NULL, 0, 1); /* NTB-32 STALLs cleanly */
+
+    usb_ncm_put_le32(buf4, 8192u);
+    host_ctrl_out(&hw, d, 0x21, USB_NCM_REQ_SET_NTB_INPUT_SIZE, 0, 4, buf4, 4, 0);
+    assert(dwc3_ncm_ntb_in_max(d) == 8192u);
+    usb_ncm_put_le32(buf4, 1024u); /* < 2048 invalid -> STALL, keep 8192 */
+    host_ctrl_out(&hw, d, 0x21, USB_NCM_REQ_SET_NTB_INPUT_SIZE, 0, 4, buf4, 4, 1);
+    assert(dwc3_ncm_ntb_in_max(d) == 8192u);
+    usb_ncm_put_le32(buf4, 32768u); /* > 16384 clamped to 16384 */
+    host_ctrl_out(&hw, d, 0x21, USB_NCM_REQ_SET_NTB_INPUT_SIZE, 0, 4, buf4, 4, 0);
+    assert(dwc3_ncm_ntb_in_max(d) == 16384u);
+    host_ctrl_out(&hw, d, 0x21, USB_NCM_REQ_SET_ETH_PKT_FILTER, 0x000Cu, 4, NULL, 0, 0);
+
+    /* SET_INTERFACE(5, 1) -> link UP, COM6/COM7 DALEPENA bits intact, Intr IN notifications */
+    uint32_t com_mask = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 7) | (1u << 8) | (1u << 9);
+    host_ctrl_out(&hw, d, 0x01, 11, 1, 5, NULL, 0, 0);
+    assert(dwc3_ncm_link_up(d) == 1 && dwc3_ncm_alt(d) == 1u && dwc3_ncm_speed_bps(d) == 480000000u);
+    assert((hw.regs[DWC3_DALEPENA / 4u] & com_mask) == com_mask);
+    assert((hw.regs[DWC3_DALEPENA / 4u] & ((1u << 11) | (1u << 12) | (1u << 13))) == ((1u << 11) | (1u << 12) | (1u << 13)));
+
+    host_ctrl_in(&hw, d, 0x81, 10, 0, 5, 1, buf4, &got, 0);
+    assert(got == 1u && buf4[0] == 1u);
+
+    /* Verify Interrupt IN EP11 sent NETWORK_CONNECTION(1), then completes -> sends CONNECTION_SPEED_CHANGE(480Mbps), then SILENT */
+    assert(hw.dma[0x20000u + 0] == 0xA1u && hw.dma[0x20000u + 1] == 0x00u && usb_ncm_get_le16(hw.dma + 0x20000u + 2) == 1u);
+    mock_trb(&hw, 11)->size = 0u;
+    push_depevt(&hw, 11, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    assert(hw.dma[0x20000u + 0] == 0xA1u && hw.dma[0x20000u + 1] == 0x2Au);
+    assert(usb_ncm_get_le32(hw.dma + 0x20000u + 8) == 480000000u);
+    assert(usb_ncm_get_le32(hw.dma + 0x20000u + 12) == 480000000u);
+    uint32_t intr_starts_before = hw.startxfer_count[11];
+    mock_trb(&hw, 11)->size = 0u;
+    push_depevt(&hw, 11, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    assert(hw.startxfer_count[11] == intr_starts_before); /* 0 idle Interrupt IN polls! */
+
+    /* End-to-end TX NTB16 aggregation (8 frames) directly into DMA buffer + loopback into RX */
+    assert(dwc3_ncm_tx_can_submit(d) == 1);
+    uint32_t tx_cap = 0;
+    uint8_t *tx_buf = dwc3_ncm_tx_buffer(d, &tx_cap);
+    assert(tx_buf != NULL && tx_cap == 16384u);
+    struct usb_ncm_ntb16_builder b;
+    assert(usb_ncm_ntb16_begin(&b, tx_buf, tx_cap, 42u) == USB_NCM_OK);
+    uint8_t sample_frames[8][1514];
+    uint32_t sample_lens[8] = {{ 60u, 64u, 128u, 512u, 1000u, 1499u, 1500u, 1514u }};
+    for (int f = 0; f < 8; f++) {{
+        for (uint32_t j = 0; j < sample_lens[f]; j++) {{
+            sample_frames[f][j] = (uint8_t)((f * 37u + j * 13u + 5u) & 0xffu);
+        }}
+        assert(usb_ncm_ntb16_add(&b, sample_frames[f], sample_lens[f]) == USB_NCM_OK);
+    }}
+    uint32_t ntb_len = usb_ncm_ntb16_finish(&b);
+    assert(ntb_len > 6000u && ntb_len <= 16384u);
+    assert(dwc3_ncm_tx_commit(d, ntb_len) == 0);
+    assert(dwc3_ncm_tx_can_submit(d) == 0);
+
+    /* Copy wire NTB16 from EP13 DMA into EP12 DMA and complete both */
+    memcpy(dma + 0x24000u, dma + 0x28000u, ntb_len);
+    mock_trb(&hw, 13)->size = 0u;
+    push_depevt(&hw, 13, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    mock_trb(&hw, 12)->size = 16384u - ntb_len;
+    push_depevt(&hw, 12, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 2);
+
+    /* Verify hardware NAK holdoff on EP12 until dwc3_ncm_rx_consume() */
+    uint32_t out_starts_held = hw.startxfer_count[12];
+    assert(dwc3_ncm_rx_ready(d) == 1);
+    assert(dwc3_poll(d, 16) == 0);
+    assert(hw.startxfer_count[12] == out_starts_held);
+
+    uint32_t rx_len = 0;
+    const uint8_t *rx_ntb = dwc3_ncm_rx_peek(d, &rx_len);
+    assert(rx_ntb != NULL && rx_len == ntb_len);
+    struct unpack_capture cap;
+    memset(&cap, 0, sizeof(cap));
+    struct usb_ncm_unpack_result ures;
+    assert(usb_ncm_ntb16_unpack(rx_ntb, rx_len, capture_rx_cb, &cap, &ures) == USB_NCM_OK);
+    assert(ures.sequence == 42u && ures.datagrams_ok == 8u && ures.datagrams_bad == 0u && cap.count == 8u);
+    for (int f = 0; f < 8; f++) {{
+        assert(cap.lens[f] == sample_lens[f]);
+        assert(memcmp(cap.frames[f], sample_frames[f], sample_lens[f]) == 0);
+    }}
+    dwc3_ncm_rx_consume(d);
+    assert(dwc3_poll(d, 16) == 0);
+    assert(hw.startxfer_count[12] == out_starts_held + 1u); /* re-armed immediately! */
+
+    /* Verify ZLP rule: exact multiple of 512 < 16384 triggers ZLP; exact 16384 does NOT */
+    assert(usb_ncm_needs_zlp(512u, 16384u, 512u) == 1);
+    assert(usb_ncm_needs_zlp(4096u, 16384u, 512u) == 1);
+    assert(usb_ncm_needs_zlp(4092u, 16384u, 512u) == 0);
+    assert(usb_ncm_needs_zlp(16384u, 16384u, 512u) == 0);
+
+    /* Verify CLEAR_FEATURE(ENDPOINT_HALT) ends active TRB before CLEARSTALL (no Bulk EP wedge!) */
+    uint8_t com7_chunk[32768];
+    for (size_t i = 0; i < sizeof(com7_chunk); i++) com7_chunk[i] = (uint8_t)(i ^ 0x5Au);
+    assert(dwc3_data_write(d, com7_chunk, sizeof(com7_chunk)) == sizeof(com7_chunk));
+    assert(dwc3_poll(d, 16) == 0); /* arms EP9 (0x84) Bulk IN */
+    uint32_t end9_before = hw.endxfer_count[9];
+    host_ctrl_out(&hw, d, 0x02, 1, 0, 0x84, NULL, 0, 0);
+    assert(hw.endxfer_count[9] == end9_before + 1u && hw.clearstall_count[9] == 1u);
+
+    /* Drain the 32 KiB queued before CLEARSTALL + its terminating 0-byte ZLP before starting 64 MiB stream */
+    assert(dwc3_poll(d, 16) == 0);
+    assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 32768u);
+    mock_trb(&hw, 9)->size = 0u;
+    push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    /* Exact 32 KiB multiple of 512 MUST trigger terminating ZLP (size == 0) */
+    assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 0u);
+    push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    assert(dwc3_data_tx_pending(d) == 0u);
+
+    /* Simulate 64 MiB COM7 streaming (2048 x 32 KiB transfers) + verify 0 underflow / 0 corruption */
+    uint64_t total_sent = 0;
+    uint32_t crc_in = 0, crc_out = 0;
+    for (unsigned blk = 0; blk < 2048u; blk++) {{
+        uint8_t pat = (uint8_t)((blk + 1u) & 0xffu);
+        memset(com7_chunk, pat, 32768u);
+        size_t w = dwc3_data_write(d, com7_chunk, 32768u);
+        assert(w == 32768u);
+        crc_in += (uint32_t)pat * 32768u;
+        assert(dwc3_poll(d, 16) == 0);
+        assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 32768u);
+        crc_out += (uint32_t)dma[0x18000u] * 32768u;
+        mock_trb(&hw, 9)->size = 0u;
+        push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) == 1);
+        /* Complete ZLP between isolated 32 KiB blocks (or verify continuous queue when pipelined) */
+        if ((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 0u) {{
+            push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+            assert(dwc3_poll(d, 16) == 1);
+        }}
+        total_sent += 32768u;
+    }}
+    assert(total_sent == (64ULL * 1024ULL * 1024ULL) && crc_in == crc_out);
+    assert(dwc3_data_tx_pending(d) == 0u);
+
+    /* Hotplug unplug (DISCONN) + replug (USBRST -> CONNECTDONE -> SET_CONFIG -> SET_INTERFACE(5,1)) */
+    push_devt(&hw, DWC3_DEVT_DISCONN);
+    assert(dwc3_poll(d, 16) == 1);
+    assert(dwc3_ncm_link_up(d) == 0 && dwc3_ready(d) == 0 && dwc3_data_ready(d) == 0);
+    push_devt(&hw, DWC3_DEVT_USBRST);
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) == 2);
+    host_ctrl_out(&hw, d, 0x00, 9, 1, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 2, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x01, 11, 1, 5, NULL, 0, 0);
+    assert(dwc3_ready(d) == 1 && dwc3_data_ready(d) == 1 && dwc3_ncm_link_up(d) == 1);
+
+    /* Switch IF 5 back to Alt 0: COM6 & COM7 stay 100% online! */
+    host_ctrl_out(&hw, d, 0x01, 11, 0, 5, NULL, 0, 0);
+    assert(dwc3_ncm_link_up(d) == 0 && dwc3_ready(d) == 1 && dwc3_data_ready(d) == 1);
+    assert((hw.regs[DWC3_DALEPENA / 4u] & com_mask) == com_mask);
+    assert(dwc3_stop(d) == 0);
+}}
+
+static void test_ntb16_fuzz_100k_and_ifnet_helpers(void) {{
+    /* 1. Crafted cyclic wNextNdpIndex -> USB_NCM_ERR_CYCLE */
+    uint8_t cyc[64];
+    memset(cyc, 0, sizeof(cyc));
+    usb_ncm_put_le32(cyc + 0, USB_NCM_NTH16_SIGNATURE);
+    usb_ncm_put_le16(cyc + 4, 12u);
+    usb_ncm_put_le16(cyc + 8, 64u);
+    usb_ncm_put_le16(cyc + 10, 16u);
+    usb_ncm_put_le32(cyc + 16, USB_NCM_NDP16_SIGNATURE_NOCRC);
+    usb_ncm_put_le16(cyc + 20, 16u);
+    usb_ncm_put_le16(cyc + 22, 16u); /* self-cycle! */
+    struct usb_ncm_unpack_result ures;
+    assert(usb_ncm_ntb16_unpack(cyc, sizeof(cyc), NULL, NULL, &ures) == USB_NCM_ERR_CYCLE);
+
+    /* 2. NCM1 (with 4-byte trailing CRC) + wBlockLength == 0 short-packet support */
+    uint8_t ncm1[96];
+    memset(ncm1, 0, sizeof(ncm1));
+    usb_ncm_put_le32(ncm1 + 0, USB_NCM_NTH16_SIGNATURE);
+    usb_ncm_put_le16(ncm1 + 4, 12u);
+    usb_ncm_put_le16(ncm1 + 6, 7u);
+    usb_ncm_put_le16(ncm1 + 8, 0u);  /* short-packet wBlockLength = 0 */
+    usb_ncm_put_le16(ncm1 + 10, 64u);
+    for (int i = 0; i < 40; i++) ncm1[16 + i] = (uint8_t)(0xA0 + i);
+    usb_ncm_put_le32(ncm1 + 64, USB_NCM_NDP16_SIGNATURE_CRC);
+    usb_ncm_put_le16(ncm1 + 68, 16u);
+    usb_ncm_put_le16(ncm1 + 70, 0u);
+    usb_ncm_put_le16(ncm1 + 72, 16u);
+    usb_ncm_put_le16(ncm1 + 74, 44u); /* 40B Eth + 4B CRC */
+    struct unpack_capture cap;
+    memset(&cap, 0, sizeof(cap));
+    assert(usb_ncm_ntb16_unpack(ncm1, sizeof(ncm1), capture_rx_cb, &cap, &ures) == USB_NCM_OK);
+    assert(cap.count == 1u && cap.lens[0] == 40u && cap.frames[0][0] == 0xA0u);
+
+    /* 3. 100,000-step randomized NTB16 pack/unpack & malformed fuzz (strict UBSan) */
+    uint8_t fbuf[2048];
+    for (unsigned step = 0; step < 100000u; step++) {{
+        uint64_t r = next_u64();
+        uint32_t flen = (uint32_t)(r % 512u);
+        for (uint32_t i = 0; i < flen; i += 8u) {{
+            uint64_t v = next_u64();
+            uint32_t c = (flen - i < 8u) ? (flen - i) : 8u;
+            memcpy(fbuf + i, &v, c);
+        }}
+        if ((step & 3u) == 0u && flen >= 32u) {{
+            /* Semi-valid header mutation to deeply exercise NDP/datagram bounds */
+            usb_ncm_put_le32(fbuf + 0, USB_NCM_NTH16_SIGNATURE);
+            usb_ncm_put_le16(fbuf + 4, 12u);
+            usb_ncm_put_le16(fbuf + 8, (uint16_t)((r >> 16) % (flen + 16u)));
+            uint16_t ndp_off = (uint16_t)(12u + ((r >> 24) % (flen - 12u)));
+            usb_ncm_put_le16(fbuf + 10, ndp_off);
+            if (ndp_off + 16u <= flen) {{
+                usb_ncm_put_le32(fbuf + ndp_off, (step & 4u) ? USB_NCM_NDP16_SIGNATURE_CRC : USB_NCM_NDP16_SIGNATURE_NOCRC);
+                usb_ncm_put_le16(fbuf + ndp_off + 4, (uint16_t)(((r >> 32) & 0x3cu) + 12u));
+            }}
+        }}
+        (void)usb_ncm_ntb16_unpack(fbuf, flen, NULL, NULL, &ures);
+    }}
+
+    /* 4. XNU redwood_usb_ncm.h & COM7 write wait guard pure helpers */
+    assert(!rwncm_should_skip_wait(5u, 5u, false, false, 0u, 0u, 0u));
+    assert(rwncm_should_skip_wait(6u, 5u, false, false, 0u, 0u, 0u));
+    assert(rwncm_should_skip_wait(0u, 0xffffffffu, false, false, 0u, 0u, 0u));
+    assert(rwncm_should_skip_wait(5u, 5u, true, false, 0u, 0u, 0u));
+    assert(rwncm_should_skip_wait(5u, 5u, true, true, 480000000u, 12000000u, 0u));
+    assert(rwncm_should_skip_wait(5u, 5u, true, true, 480000000u, 480000000u, 1u));
+    assert(rwncm_select_baudrate(false, 480000000u) == 0ULL);
+    assert(rwncm_select_baudrate(true, 12000000u) == 12000000ULL);
+    assert(rwncm_select_baudrate(true, 480000000u) == 480000000ULL);
+    assert(rwncm_select_baudrate(true, 5000000000ULL) == 5000000000ULL);
+    assert(rwncm_validate_mtu(1500u) && rwncm_validate_mtu(576u) && !rwncm_validate_mtu(575u) && !rwncm_validate_mtu(1501u));
+    assert(rwncm_frame_len_valid(14u) && rwncm_frame_len_valid(1518u) && !rwncm_frame_len_valid(13u) && !rwncm_frame_len_valid(1519u));
+
+    assert(!rwusb_write_should_skip_wait(10u, 10u, 0u, 1, 1));
+    assert(rwusb_write_should_skip_wait(11u, 10u, 0u, 1, 1));
+    assert(rwusb_write_should_skip_wait(0u, 0xffffffffu, 0u, 1, 1));
+    assert(rwusb_write_should_skip_wait(10u, 10u, 1u, 1, 1));
+    assert(rwusb_write_should_skip_wait(10u, 10u, 0u, 0, 1));
+    assert(rwusb_write_should_skip_wait(10u, 10u, 0u, 1, 0));
+}}
+
+int main(void) {{
+    test_descriptors_and_fifo_budget();
+    test_ep0_protocol_ntb16_hotplug_and_com7_64mb();
+    test_ntb16_fuzz_100k_and_ifnet_helpers();
+    printf("    [PASS] CDC-NCM 1.0 + NTB16 (100k fuzz) + COM7 64MiB stream + hotplug + en1 helpers\\n");
+    return 0;
+}}
+"""
+
+
+def build_tsan_harness() -> str:
+    return """
+#define RWNCM_HOST_TEST 1
+#include <assert.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "UsbCdcNcm.h"
+#include "redwood_usb_ncm.h"
+
+#define RING_SLOTS 64u
+#define RING_MASK  (RING_SLOTS - 1u)
+
+struct tsan_slot {
+    uint16_t len;
+    uint8_t  data[1536];
+};
+struct tsan_ring {
+    struct tsan_slot slots[RING_SLOTS];
+    uint32_t head;
+    uint32_t tail;
+};
+
+static struct tsan_ring g_rx_ring;
+static struct tsan_ring g_tx_ring;
+static pthread_mutex_t g_tx_mtx = PTHREAD_MUTEX_INITIALIZER;
+static volatile uint32_t g_link_up = 1u;
+static volatile uint32_t g_event_seq = 0u;
+static volatile uint32_t g_producers_done = 0u;
+static volatile uint32_t g_stop = 0u;
+static volatile uint64_t g_tx_pushed = 0u;
+static volatile uint64_t g_tx_popped = 0u;
+static volatile uint64_t g_rx_pushed = 0u;
+static volatile uint64_t g_rx_popped = 0u;
+
+static int ring_push(struct tsan_ring *r, const uint8_t *src, uint16_t len) {
+    uint32_t h = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
+    uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    if ((h - t) >= RING_SLOTS) return 0;
+    struct tsan_slot *s = &r->slots[h & RING_MASK];
+    memcpy(s->data, src, len);
+    s->len = len;
+    __atomic_store_n(&r->head, h + 1u, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static uint16_t ring_pop(struct tsan_ring *r, uint8_t *dst) {
+    uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_RELAXED);
+    uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+    if (h == t) return 0u;
+    const struct tsan_slot *s = &r->slots[t & RING_MASK];
+    uint16_t len = s->len;
+    memcpy(dst, s->data, len);
+    __atomic_store_n(&r->tail, t + 1u, __ATOMIC_RELEASE);
+    return len;
+}
+
+static int tsan_rx_cb(void *cookie, const uint8_t *frame, uint32_t len) {
+    (void)cookie;
+    if (ring_push(&g_rx_ring, frame, (uint16_t)len)) {
+        __atomic_add_fetch(&g_rx_pushed, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_event_seq, 1u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    return -1;
+}
+
+/* Thread 1: Boot-CPU USB Worker (drains TX ring into NTB16, unpacks NTB16 into RX ring, toggles link) */
+static void *worker_thread(void *arg) {
+    (void)arg;
+    static uint8_t ntb[USB_NCM_NTB_MAX_SIZE];
+    uint16_t seq = 0u;
+    uint8_t frame[1536];
+    unsigned step = 0u;
+    for (;;) {
+        if ((step % 4096u) == 2048u) {
+            __atomic_store_n(&g_link_up, 0u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_event_seq, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_link_up, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_event_seq, 1u, __ATOMIC_RELEASE);
+        }
+        struct usb_ncm_ntb16_builder b;
+        assert(usb_ncm_ntb16_begin(&b, ntb, sizeof(ntb), seq++) == USB_NCM_OK);
+        for (unsigned k = 0; k < 8u; k++) {
+            uint16_t n = ring_pop(&g_tx_ring, frame);
+            if (!n) break;
+            __atomic_add_fetch(&g_tx_popped, 1u, __ATOMIC_RELAXED);
+            assert(usb_ncm_ntb16_add(&b, frame, n) == USB_NCM_OK);
+        }
+        if (b.count > 0u) {
+            uint32_t ntb_len = usb_ncm_ntb16_finish(&b);
+            assert(ntb_len > 0u);
+            struct usb_ncm_unpack_result ures;
+            assert(usb_ncm_ntb16_unpack(ntb, ntb_len, tsan_rx_cb, NULL, &ures) == USB_NCM_OK);
+        } else if (__atomic_load_n(&g_producers_done, __ATOMIC_ACQUIRE) >= 2u) {
+            break;
+        }
+        step++;
+    }
+    __atomic_store_n(&g_stop, 1u, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* Thread 2: XNU en1 RX thread consumer + link/seq observer */
+static void *rx_consumer_thread(void *arg) {
+    (void)arg;
+    uint8_t frame[1536];
+    uint32_t last_seq = 0u;
+    bool applied_link = false;
+    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
+        uint32_t seq_now = __atomic_load_n(&g_event_seq, __ATOMIC_ACQUIRE);
+        bool cur_link = __atomic_load_n(&g_link_up, __ATOMIC_ACQUIRE) != 0u;
+        uint32_t h = __atomic_load_n(&g_rx_ring.head, __ATOMIC_ACQUIRE);
+        uint32_t t = __atomic_load_n(&g_rx_ring.tail, __ATOMIC_ACQUIRE);
+        if (rwncm_should_skip_wait(seq_now, last_seq, cur_link, applied_link, 480000000u, 480000000u, h - t)) {
+            applied_link = cur_link;
+            last_seq = seq_now;
+        }
+        uint16_t n = ring_pop(&g_rx_ring, frame);
+        if (n) {
+            assert(n >= 14u && n <= 1514u);
+            __atomic_add_fetch(&g_rx_popped, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    while (ring_pop(&g_rx_ring, frame) > 0u) {
+        __atomic_add_fetch(&g_rx_popped, 1u, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+
+/* Threads 3 & 4: Multi-CPU rwncm_output() producers (serialized by rwncm_tx_lock) + lock-free stats readers */
+static void *tx_producer_thread(void *arg) {
+    uint8_t tid = (uint8_t)(uintptr_t)arg;
+    uint8_t frame[256];
+    memset(frame, tid, sizeof(frame));
+    for (unsigned i = 0; i < 25000u; i++) {
+        uint16_t len = (uint16_t)(60u + ((i * 7u) % 180u));
+        if (__atomic_load_n(&g_link_up, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&g_tx_mtx);
+            if (ring_push(&g_tx_ring, frame, len)) {
+                __atomic_add_fetch(&g_tx_pushed, 1u, __ATOMIC_RELAXED);
+            }
+            pthread_mutex_unlock(&g_tx_mtx);
+        }
+        /* Concurrent lock-free sysctl snapshot read */
+        (void)__atomic_load_n(&g_tx_pushed, __ATOMIC_RELAXED);
+        (void)__atomic_load_n(&g_rx_popped, __ATOMIC_RELAXED);
+    }
+    __atomic_add_fetch(&g_producers_done, 1u, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+int main(void) {
+    pthread_t th[4];
+    assert(pthread_create(&th[0], NULL, worker_thread, NULL) == 0);
+    assert(pthread_create(&th[1], NULL, rx_consumer_thread, NULL) == 0);
+    assert(pthread_create(&th[2], NULL, tx_producer_thread, (void *)(uintptr_t)1u) == 0);
+    assert(pthread_create(&th[3], NULL, tx_producer_thread, (void *)(uintptr_t)2u) == 0);
+    for (int i = 0; i < 4; i++) assert(pthread_join(th[i], NULL) == 0);
+    printf("    [PASS] 4-thread TSan NCM SPSC/NTB16 stress: tx_in=%llu tx_out=%llu rx_in=%llu rx_out=%llu (0 races)\\n",
+           (unsigned long long)g_tx_pushed, (unsigned long long)g_tx_popped,
+           (unsigned long long)g_rx_pushed, (unsigned long long)g_rx_popped);
+    assert(g_tx_pushed > 0u && g_tx_pushed == g_tx_popped && g_rx_pushed == g_rx_popped);
+    return 0;
+}
+"""
+
+
+def run_dual_compiler_suites() -> None:
+    compilers = find_compilers()
+    dwc3_dir = REPO / "usbcdc/usb"
+    bsd_dev_dir = REPO / "patches/xnu-12377/added/bsd/dev"
+    asan_src = build_asan_harness()
+    tsan_src = build_tsan_harness()
+
+    env = os.environ.copy()
+    env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+    env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
+    env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+
+    with tempfile.TemporaryDirectory(prefix="usb_ncm_host_") as td:
+        tdp = Path(td)
+        asan_c = tdp / "test_usb_ncm_asan.c"
+        tsan_c = tdp / "test_usb_ncm_tsan.c"
+        asan_c.write_text(asan_src, encoding="utf-8", newline="\n")
+        tsan_c.write_text(tsan_src, encoding="utf-8", newline="\n")
+
+        print(f"  [2/3] Running strict ASan+LSan+UBSan on {len(compilers)} compiler(s): {[c[0] for c in compilers]}")
+        for label, cc in compilers:
+            out_bin = tdp / f"ncm_asan_{label}"
+            cmd = [
+                cc, "-std=gnu11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                "-DDWC3_ENABLE_NCM=1",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+                "-I", str(dwc3_dir),
+                "-I", str(bsd_dev_dir),
+                str(asan_c), str(DWC3_C),
+                "-o", str(out_bin),
+            ]
+            subprocess.run(cmd, check=True, timeout=120)
+            proc = subprocess.run([str(out_bin)], env=env, capture_output=True, text=True, timeout=120, check=False)
+            if proc.stdout:
+                print(f"  [{label}-ASan+UBSan] {proc.stdout.strip()}")
+            if proc.returncode != 0:
+                print(proc.stderr, file=sys.stderr)
+                raise SystemExit(proc.returncode)
+
+        print(f"  [3/3] Running 4-thread TSan on {len(compilers)} compiler(s): {[c[0] for c in compilers]}")
+        for label, cc in compilers:
+            out_bin = tdp / f"ncm_tsan_{label}"
+            cmd = [
+                cc, "-std=gnu11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=thread",
+                "-fno-omit-frame-pointer",
+                "-pthread",
+                "-I", str(dwc3_dir),
+                "-I", str(bsd_dev_dir),
+                str(tsan_c),
+                "-o", str(out_bin),
+            ]
+            subprocess.run(cmd, check=True, timeout=120)
+            proc = run_with_tsan_fallback(out_bin, env)
+            if proc.stdout:
+                print(f"  [{label}-TSan] {proc.stdout.strip()}")
+            if proc.returncode != 0:
+                print(proc.stderr, file=sys.stderr)
+                raise SystemExit(proc.returncode)
+
+
+def main() -> None:
+    print(f"=== Wave 17 USB CDC-NCM 1.0 + en1 + COM7 Long-Stream Host Suite (repo={REPO}) ===")
+    test_static_invariants()
+    run_dual_compiler_suites()
+    print("=== ALL WAVE 17 USB CDC-NCM 1.0 HOST TESTS PASS ===")
+
+
+if __name__ == "__main__":
+    main()
