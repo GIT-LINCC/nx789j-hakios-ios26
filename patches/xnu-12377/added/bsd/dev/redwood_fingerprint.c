@@ -1022,11 +1022,20 @@ fp_hw_scm_probe_qtee_invoke_ex(__unused void *ctx, uint32_t fn_id,
 		return false;
 	}
 #if defined(__aarch64__) || defined(__arm64__)
+	const bool is_smc64 = (fn_id & 0x40000000u) != 0u;
 	vm_offset_t fallback_va = 0;
 	void *ext_va = (void *)g_fp_scm_ext_args;
 	uint64_t ext_pa = kvtophys((vm_offset_t)g_fp_scm_ext_args);
+	bool pa_valid = (ext_pa != 0ULL) && ((ext_pa & 0x3FULL) == 0ULL) &&
+	    (is_smc64 ? ((ext_pa >> 48) == 0ULL) : (ext_pa <= RW_FP_QTEE_DMA_MAX_PHYS));
 
-	if (ext_pa == 0ULL || ext_pa > RW_FP_QTEE_DMA_MAX_PHYS || (ext_pa & 0x3FULL) != 0ULL) {
+	if (!pa_valid) {
+		if (is_smc64) {
+			if (raw_rc_out != NULL) {
+				*raw_rc_out = -ENOMEM;
+			}
+			return false;
+		}
 		ppnum_t max_pnum = (ppnum_t)(0x100000000ULL >> PAGE_SHIFT);
 		if (kmem_alloc_contig(kernel_map, &fallback_va, PAGE_SIZE, PAGE_MASK, max_pnum, 0,
 		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
@@ -1325,6 +1334,7 @@ redwood_fingerprint_init(void)
 		    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0644,
 		        "redwood-fp") != NULL) {
 			g_fp_devfs_ready = true;
+			printf("redwood-fp: /dev/redwood-fp ready (phase=F1, tz_spi=exclusive, boot_off=1)\n");
 		}
 	}
 	lck_mtx_unlock(&fp_lock);

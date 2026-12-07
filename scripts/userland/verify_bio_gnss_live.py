@@ -36,8 +36,10 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import html
+import io
 import json
 import re
 import shutil
@@ -52,11 +54,54 @@ VERIFY_SCHEMA = "nx789j.bio_gnss.verify.v1"
 SERIES_SCHEMA = "nx789j.bio_gnss.series.v1"
 SERIAL_SCHEMA = "nx789j.bio_gnss.serial.v1"
 DIFF_SCHEMA = "nx789j.bio_gnss.diff.v1"
+TREND_SCHEMA = "nx789j.bio_gnss.trend.v1"
 BUNDLE_SCHEMA = "nx789j.bio_gnss.bundle.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.bio_gnss.bundle_verify.v1"
 COMPARABLE_SCHEMAS = (VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA)
-VALID_BUNDLE_VERDICT_SCHEMAS = frozenset({VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA})
+VALID_BUNDLE_VERDICT_SCHEMAS = frozenset({
+    VERIFY_SCHEMA,
+    SERIES_SCHEMA,
+    SERIAL_SCHEMA,
+    DIFF_SCHEMA,
+    TREND_SCHEMA,
+})
 BUNDLE_CORE_FILES = ("bio_gnss_verdict.json", "bio_gnss_report.html", "bio_gnss_report.md")
+TREND_CSV_FILENAME = "bio_gnss_trend.csv"
+TREND_CSV_COLUMNS = (
+    "wave",
+    "schema",
+    "verdict",
+    "trend_status",
+    "checks_passed",
+    "checks_failed",
+    "lun5_safe",
+    "sep_isolated",
+    "android_goodix_isolated",
+    "qtee_smcinvoke_avail",
+    "qtee_shm_bridge_avail",
+    "qtee_f2_ready",
+    "gps_state",
+    "gps_loc_found",
+    "gps_fix_valid",
+    "gps_ttff_ms",
+    "gps_rx_bad",
+    "gps_ring_drops",
+)
+GPS_STATE_RANK: dict[str, int] = {
+    "missing": 0,
+    "uninit": 0,
+    "idle": 1,
+    "waiting_loc": 1,
+    "log_only": 1,
+    "gnssd_running": 2,
+    "loc_discovered": 2,
+    "ro_probing": 2,
+    "ro_blocked_offline": 2,
+    "ro_ok_offline": 3,
+    "ro_ok_online": 4,
+    "streaming_no_fix": 5,
+    "fix_acquired": 6,
+}
 RE_SHA256_LINE = re.compile(r"^([0-9a-f]{64})  ([^\r\n]+)$")
 RE_HTML_INLINE_EVENT = re.compile(r"\bon[a-z]{2,20}\s*=", re.I)
 
@@ -82,6 +127,7 @@ VALID_PROFILES = (
     "degraded-offline",
     "v58w6-live-baseline",
     "v58w7-live-baseline",
+    "v58w9-live-baseline",
     "v58w9-target-online",
     "qtee-smc64-probed",
 )
@@ -98,6 +144,7 @@ VALID_SERIAL_PROFILES = (
     "any",
     "serial-clean-boot",
     "serial-indoor-outdoor",
+    "serial-v58w9-live",
 )
 
 EXPECTED_SMCINVOKE_ID = 0x32000600
@@ -741,6 +788,27 @@ def verify_capture(
                       f"state={gps['state']} loc={gps['loc_found']} rx={gps['rx_ok']}/{gps['rx_bad']} "
                       f"shm={qtee['shm_bridge_avail'] if qtee else None} "
                       f"probe=({qtee.get('probe_method') if qtee else None},{qtee.get('probe_rc') if qtee else None})")
+        elif expect_profile == "v58w9-live-baseline":
+            # Verbatim #1247 live NX789J SM8750 v58-wave9 hardware telemetry:
+            #   GPS FIRST live state=ro_ok_online (loc=1(0:127,v2.0), lock=mt(3), ro_diag supp=0x1f/s2=0x3f/e3=3/e4=0, lun5=0),
+            #   QTEE shm_bridge(0x02000c1e)=1, sep_apple_pay=0, probe(m=3,rc=-12) before Wave 17 SMC64 64-bit ext_pa fix.
+            add_check("profile_v58w9_live_hardware_facts",
+                      gps["state"] == "ro_ok_online"
+                      and gps["subsys"] == "bound"
+                      and gps["loc_found"] == 1
+                      and gps["cdfw"] == 1
+                      and gps["slim"] == 1
+                      and gps["lun5_touched"] == 0
+                      and gps["ro_off"] == 0
+                      and gps.get("ro_supp_mask") == 0x1F
+                      and gps.get("stage2_supp_mask") == 0x3F
+                      and qtee is not None
+                      and qtee["shm_bridge_avail"] == 1
+                      and qtee["sep_apple_pay"] == 0
+                      and qtee.get("probe_method") == 3,
+                      f"state={gps['state']} ro_supp=0x{gps.get('ro_supp_mask', 0):x} "
+                      f"s2=0x{gps.get('stage2_supp_mask', 0):x} shm={qtee['shm_bridge_avail'] if qtee else None} "
+                      f"probe=({qtee.get('probe_method') if qtee else None},{qtee.get('probe_rc') if qtee else None})")
         elif expect_profile == "v58w9-target-online":
             # Wave 16 target hardware profile: QTEE V2 SMC64 0x72000602 + x5 ext_pa ALIVE (m=3, rc=0/a1!=0 or rc=-2)
             # + live SM8750 QMI LOC v2.0 promoted cleanly from ro_ok_offline -> ro_ok_online with ro_diag telemetry.
@@ -960,6 +1028,28 @@ def _make_fixture(profile: str) -> dict[str, str]:
             "gnssd_diag": gnssd_base.format(loc=1, s2=0, fix=0)
             + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.60/2.15 tunnel_max_step=4.80m",
         }
+    if profile == "v58w9-live-baseline":
+        # Verbatim #1247 live NX789J SM8750 v58-wave9 hardware telemetry:
+        #   GPS FIRST live state=ro_ok_online, loc=1(0:127,v2.0), lock=mt(3), ro_diag(supp=0x1f,s2=0x3f,e3=3,i3=-1,e4=0,i4=-1)
+        #   QTEE shm_bridge(0x02000c1e)=1, sep_apple_pay=0, probe(m=3,rc=-12,a1=0,a2=0x0) (pre-SMC64-64bit-ext_pa fix)
+        q = qtee_base.format(smc=0, shm=1, en=0, dis=0) + " probe(m=3,rc=-12,a1=0,a2=0x0)"
+        return {
+            "probe_qtee": q,
+            "fp_f2_status": f2_base.format(optin="off", strikes=0, locked=0, ver=0) + q,
+            "fp_probe": fp_probe_base.format(pwr="off", smc=0, shm=1, en=0, dis=0)
+            + " qtee_probe=(m=3,rc=-12,a1=0,a2=0x0)",
+            "gps_probe": (
+                "state=ro_ok_online subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro "
+                "loc=1(0:127,v2.0) cdfw=1 slim=1 dms_op=-1 ro(tx=0x1f,resp=0x17,ind=0x7,off=0x0) "
+                "supp=22B(ss=1) lock=mt(3) opmode=standalone(4) nmea=0x0 "
+                "orbits=0/0(valid=0h,xtra=0/0) assist(utc=0,pos=0) "
+                "eng=off s2=0 rx=8/0 tx=5/0 fix=0/0 ttff=0ms areq=0 xto=0 "
+                "pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=0/4,drop=0) "
+                "ro_diag(supp=0x1f,s2=0x3f,e3=3,i3=-1,e4=0,i4=-1)"
+            ),
+            "gnssd_diag": gnssd_base.format(loc=1, s2=0, fix=0)
+            + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.60/2.15 tunnel_max_step=4.80m",
+        }
     if profile == "v58w9-target-online":
         # Wave 16 target hardware fixture: SM8750 QTEE V2 SMC64 0x72000602 + x5 ext_pa ALIVE
         # + live SM8750 QMI LOC v2.0 promoted cleanly to ro_ok_online with ro_diag telemetry.
@@ -1018,6 +1108,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         "degraded-offline",
         "v58w6-live-baseline",
         "v58w7-live-baseline",
+        "v58w9-live-baseline",
         "v58w9-target-online",
         "qtee-smc64-probed",
     )
@@ -1932,6 +2023,83 @@ def _svg_diff_bars(
     return "".join(rows_svg)
 
 
+def _svg_trend_chart(rows: list[dict[str, Any]], width: int = 680, height: int = 168) -> str:
+    """Zero-CDN pure-LF inline SVG multi-wave Bio (QTEE) + GNSS progression chart (Wave 17)."""
+    if not rows:
+        return (
+            f'<svg viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" '
+            f'aria-label="Multi-Wave Bio+GNSS Trend">'
+            f'<rect width="{width}" height="{height}" rx="6" fill="#0f172a" stroke="#1e293b"/>'
+            f'<text x="14" y="88" fill="#94a3b8" font-size="11" font-family="monospace">No trend waves</text></svg>'
+        )
+    pad_l, pad_r, pad_t, pad_b = 46.0, 26.0, 28.0, 34.0
+    plot_w = width - pad_l - pad_r
+    plot_h = height - pad_t - pad_b
+    n = len(rows)
+
+    def x_at(i: int) -> float:
+        return pad_l + (plot_w * i / max(1, n - 1)) if n > 1 else (pad_l + plot_w / 2.0)
+
+    def y_gps(rank: int) -> float:
+        clamped = max(0, min(6, rank))
+        return pad_t + plot_h * (1.0 - clamped / 6.0)
+
+    def y_qtee(score: int) -> float:
+        clamped = max(0, min(2, score))
+        return pad_t + plot_h * (1.0 - (clamped / 2.0) * 0.85)
+
+    svg: list[str] = [
+        f'<svg viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" '
+        f'aria-label="NX789J Bio and GNSS Multi-Wave Evolution">',
+        f'<rect width="{width}" height="{height}" rx="6" fill="#0f172a" stroke="#1e293b"/>',
+        '<text x="12" y="17" fill="#e2e8f0" font-size="11" font-weight="bold" font-family="monospace">'
+        'Multi-Wave Bio (QTEE) &amp; GNSS Evolution</text>',
+        '<text x="360" y="17" fill="#22c55e" font-size="10" font-family="monospace">- GPS Stage (0..6)</text>',
+        '<text x="488" y="17" fill="#38bdf8" font-size="10" font-family="monospace">-- QTEE (0..2)</text>',
+        '<text x="588" y="17" fill="#ef4444" font-size="10" font-family="monospace">* Regress</text>',
+    ]
+    for lvl, lbl in ((0, "0"), (3, "RO"), (4, "ON"), (6, "FIX")):
+        yy = y_gps(lvl)
+        svg.append(
+            f'<line x1="{pad_l:.1f}" y1="{yy:.1f}" x2="{width - pad_r:.1f}" y2="{yy:.1f}" '
+            f'stroke="#1e293b" stroke-width="1"/>'
+            f'<text x="8" y="{yy + 3.5:.1f}" fill="#64748b" font-size="9.5" font-family="monospace">{lbl}</text>'
+        )
+
+    gps_pts: list[str] = []
+    qtee_pts: list[str] = []
+    markers: list[str] = []
+    labels: list[str] = []
+    for i, r in enumerate(rows):
+        x = x_at(i)
+        g_rank = GPS_STATE_RANK.get(str(r.get("gps_state") or "missing"), 0)
+        q_score = (1 if r.get("qtee_shm_bridge_avail") == 1 else 0) + (1 if r.get("qtee_smcinvoke_avail") == 1 else 0)
+        yg = y_gps(g_rank)
+        yq = y_qtee(q_score)
+        gps_pts.append(f"{x:.1f},{yg:.1f}")
+        qtee_pts.append(f"{x:.1f},{yq:.1f}")
+        tstat = str(r.get("trend_status") or "STABLE")
+        bad = tstat in ("REGRESSED", "BREACH", "FAIL")
+        gcol = "#ef4444" if bad else "#22c55e"
+        markers.append(f'<circle cx="{x:.1f}" cy="{yg:.1f}" r="{4.2 if bad else 3.2}" fill="{gcol}"/>')
+        markers.append(f'<circle cx="{x:.1f}" cy="{yq:.1f}" r="2.6" fill="#38bdf8"/>')
+        w_short = str(r.get("wave") or f"w{i + 1}")[:18]
+        labels.append(
+            f'<text x="{x:.1f}" y="{height - 10}" text-anchor="middle" fill="#cbd5e1" '
+            f'font-size="9.5" font-family="monospace">{_he(w_short)}</text>'
+        )
+
+    svg.append(f'<polyline fill="none" stroke="#22c55e" stroke-width="2.2" points="{" ".join(gps_pts)}"/>')
+    svg.append(
+        f'<polyline fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="5,3" '
+        f'points="{" ".join(qtee_pts)}"/>'
+    )
+    svg.extend(markers)
+    svg.extend(labels)
+    svg.append("</svg>")
+    return "".join(svg)
+
+
 def render_html_report(verdict: dict[str, Any]) -> str:
     """Render a zero-dependency, XSS-safe, pure-LF single-file HTML5 diagnostic dashboard."""
     is_pass = verdict.get("verdict") == "PASS"
@@ -1947,8 +2115,23 @@ def render_html_report(verdict: dict[str, Any]) -> str:
     metric_regs = verdict.get("metric_regressions") or []
     improvements = verdict.get("improvements") or []
     diff_metrics = verdict.get("metrics") or []
+    trend_rows = verdict.get("rows") or []
+    trend_regs = verdict.get("regressions") or []
 
-    if schema == DIFF_SCHEMA:
+    if schema == TREND_SCHEMA:
+        kpis = [
+            ("Trend Verdict", verdict.get("verdict", "FAIL"), badge_cls),
+            ("Waves", str(verdict.get("wave_count", len(trend_rows))), "info"),
+            ("Outcome", str(summary.get("trend_outcome", "REGRESSED" if not is_pass else "STABLE")),
+             "ok" if is_pass else "fail"),
+            ("Regressions", str(verdict.get("regression_count", len(trend_regs))),
+             "ok" if verdict.get("regression_count", len(trend_regs)) == 0 else "fail"),
+            ("Safety Gate", "INTACT" if summary.get("safety_invariants_ok", is_pass) else "VIOLATION",
+             "ok" if summary.get("safety_invariants_ok", is_pass) else "fail"),
+            ("Checks", f"{verdict.get('checks_passed', 0)} pass / {verdict.get('checks_failed', 0)} fail",
+             "ok" if verdict.get("checks_failed", 0) == 0 else "fail"),
+        ]
+    elif schema == DIFF_SCHEMA:
         kpis = [
             ("Diff Verdict", verdict.get("verdict", "FAIL"), badge_cls),
             ("Compared Schema", verdict.get("compared_schema", "unknown"), "info"),
@@ -1991,6 +2174,41 @@ def render_html_report(verdict: dict[str, Any]) -> str:
 
     if verdict.get("error"):
         sections.append(f'<section><h2>Runtime Error</h2><pre class="err">{_he(verdict["error"])}</pre></section>')
+
+    if schema == TREND_SCHEMA and trend_rows:
+        trows = []
+        for r in trend_rows:
+            tstat = str(r.get("trend_status") or "STABLE")
+            tcls = "fail" if tstat in ("REGRESSED", "BREACH", "FAIL") else ("ok" if tstat in ("IMPROVED", "BASELINE", "STABLE") else "info")
+            trows.append(
+                f"<tr><td><b>{_he(r.get('wave'))}</b></td>"
+                f'<td class="{tcls}">{_he(tstat)}</td>'
+                f'<td class="{"ok" if r.get("verdict") == "PASS" else "fail"}">{_he(r.get("verdict"))}</td>'
+                f"<td><code>{_he(r.get('gps_state'))}</code></td>"
+                f"<td>{_he(r.get('gps_loc_found'))}</td>"
+                f"<td>{_he(r.get('gps_fix_valid'))}</td>"
+                f"<td>{_he(r.get('qtee_shm_bridge_avail'))}/{_he(r.get('qtee_smcinvoke_avail'))}</td>"
+                f"<td>{_he(r.get('checks_passed'))}/{_he(r.get('checks_failed'))}</td>"
+                f"<td>{_he(r.get('lun5_safe'))}</td>"
+                f"<td>{_he(r.get('sep_isolated'))}</td></tr>"
+            )
+        sections.append(
+            "<section><h2>Multi-Wave Bio &amp; GNSS Evolution Ledger</h2>"
+            + '<div class="svgs">' + _svg_trend_chart(trend_rows) + "</div>"
+            + "<table><thead><tr><th>Wave</th><th>Trend</th><th>Verdict</th><th>GPS State</th>"
+            + "<th>LOC</th><th>Fixes</th><th>QTEE (SHM/SMC)</th><th>Checks (P/F)</th>"
+            + "<th>LUN5 Safe</th><th>SEP Iso</th></tr></thead>"
+            + f"<tbody>{''.join(trows)}</tbody></table></section>"
+        )
+        if trend_regs:
+            r_items = "".join(f'<li><code class="fail">{_he(x)}</code></li>' for x in trend_regs)
+            sections.append(f"<section><h2>Trend Regressions</h2><ul>{r_items}</ul></section>")
+        if improvements:
+            i_items = "".join(
+                f'<li><code class="ok">{_he(x if isinstance(x, str) else x.get("detail", x))}</code></li>'
+                for x in improvements
+            )
+            sections.append(f"<section><h2>Trend Improvements</h2><ul>{i_items}</ul></section>")
 
     if schema == DIFF_SCHEMA:
         base_lbl = verdict.get("base_label", "base")
@@ -2180,6 +2398,39 @@ def render_markdown_report(verdict: dict[str, Any]) -> str:
             f"**Artifacts**: `{verdict.get('artifact_count', 0)}`"
         )
 
+    if schema == TREND_SCHEMA:
+        trows = verdict.get("rows") or []
+        lines.append(
+            f"- **Waves**: `{verdict.get('wave_count', len(trows))}` | "
+            f"**Outcome**: `{summary.get('trend_outcome', 'REGRESSED' if verdict.get('verdict') != 'PASS' else 'STABLE')}` | "
+            f"**Regressions**: `{verdict.get('regression_count', len(verdict.get('regressions') or []))}`"
+        )
+        if trows:
+            lines.append("")
+            lines.append("## Multi-Wave Bio & GNSS Evolution Ledger")
+            lines.append("| Wave | Trend | Verdict | GPS State | LOC | Fixes | QTEE (SHM/SMC) | Checks (P/F) | LUN5 Safe | SEP Iso |")
+            lines.append("| --- | :---: | :---: | --- | ---: | ---: | :---: | :---: | :---: | :---: |")
+            for r in trows:
+                lines.append(
+                    f"| `{r.get('wave')}` | **{r.get('trend_status')}** | **{r.get('verdict')}** "
+                    f"| `{r.get('gps_state')}` | {r.get('gps_loc_found')} | {r.get('gps_fix_valid')} "
+                    f"| {r.get('qtee_shm_bridge_avail')}/{r.get('qtee_smcinvoke_avail')} "
+                    f"| {r.get('checks_passed')}/{r.get('checks_failed')} "
+                    f"| {r.get('lun5_safe')} | {r.get('sep_isolated')} |"
+                )
+        tregs = verdict.get("regressions") or []
+        if tregs:
+            lines.append("")
+            lines.append("## Trend Regressions")
+            for x in tregs:
+                lines.append(f"- `{str(x).replace(chr(10), ' ')}`")
+        timps = verdict.get("improvements") or []
+        if timps:
+            lines.append("")
+            lines.append("## Trend Improvements")
+            for x in timps:
+                lines.append(f"- `{str(x).replace(chr(10), ' ')}`")
+
     if schema == DIFF_SCHEMA:
         lines.append(
             f"- **Compared**: `{verdict.get('base_label', 'base')}` -> `{verdict.get('cur_label', 'cur')}` "
@@ -2275,7 +2526,13 @@ def render_markdown_report(verdict: dict[str, Any]) -> str:
     return ("\n".join(lines) + "\n").replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _write_reports(verdict: dict[str, Any], json_out: str | None, html_out: str | None, md_out: str | None) -> str:
+def _write_reports(
+    verdict: dict[str, Any],
+    json_out: str | None,
+    html_out: str | None,
+    md_out: str | None,
+    csv_out: str | None = None,
+) -> str:
     out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
     if json_out:
         Path(json_out).write_text(out_s, encoding="utf-8", newline="\n")
@@ -2283,6 +2540,8 @@ def _write_reports(verdict: dict[str, Any], json_out: str | None, html_out: str 
         Path(html_out).write_text(render_html_report(verdict), encoding="utf-8", newline="\n")
     if md_out:
         Path(md_out).write_text(render_markdown_report(verdict), encoding="utf-8", newline="\n")
+    if csv_out:
+        Path(csv_out).write_text(render_trend_csv(verdict), encoding="utf-8", newline="\n")
     return out_s
 
 
@@ -2330,8 +2589,11 @@ RE_BIO_GNSS_CRASH = re.compile(
 )
 RE_DEVFS_INIT_FAIL = re.compile(r"devfs_make_node.*redwood-(?:fp|gps).*fail", re.I)
 RE_BRINGUP_EVIDENCE = re.compile(
-    r"(?:/dev/redwood-(?:fp|gps)|redwood_fingerprint_init|redwood_gps_init|"
-    r"\[redwood-gnssd\]\s+running|phase=F1\s+model=goodix_optical|"
+    r"(?:/dev/redwood-(?:fp|gps)|redwood-(?:fp|gps):|redwood_fingerprint_init|redwood_gps_init|"
+    r"\[redwood-gnssd\]\s+running|\[redwood26-location\]\s+locationd ready|"
+    r"redwood_bio\[[^\]]+\]:\s+armed opt-in LAContext bridge|"
+    r"QRTR NEW_SERVER svc=16\s+v\d+\.\d+|"
+    r"phase=F1\s+model=goodix_optical|"
     r"state=\w+\s+subsys=mpss\(|QTEE_CAPS:|GNSSD_RO_DIAG:)"
 )
 
@@ -2566,6 +2828,19 @@ def _make_serial_fixture(profile: str) -> str:
             fx_fix["probe_qtee"],
             fx_fix["gnssd_diag"],
         ]) + "\n"
+    if profile == "serial-v58w9-live":
+        # Desensitized real-silicon v58-wave9 COM6 excerpt (#1247: QRTR svc=16 v2.0 + locationd ready + redwood_bio active_mode=0 + ZERO LUN5 writes)
+        return "\n".join([
+            "mpss-m1: === START M1+M2 RESIDENT+UIM/NAS MPSS MODE (mode=6, ZERO LUN5 writes) ===",
+            "mpss-m1:   EFS gate load rc=0 ready=1 (fs1=4194304 fs2=4194304 fsg=4194304 fsc=131072; ZERO LUN5 writes)",
+            "mpss-m1:   EFS golden fsg locked read-only post-boot (ZERO LUN5 writes)",
+            'mpss-m1:   rmtfs OPEN "/boot/modem_fs1" -> caller=1 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+            "mpss-m1:   QRTR NEW_SERVER svc=16 v2.0 @ node 0 port 127",
+            "[redwood26-location] locationd ready (pid=44, loc_en=1, wifi_loc=1, wifi_svc=1)",
+            "redwood_bio[itunesstored]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+            "redwood_bio[storekitd]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+            "redwood_bio[appstored]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+        ]) + "\n"
     raise ValueError(f"Unknown serial fixture profile: {profile}")
 
 
@@ -2573,7 +2848,7 @@ def run_offline_serial_suite(fixture: str) -> dict[str, Any]:
     if fixture != "serial-all":
         return verify_serial_log(_make_serial_fixture(fixture), expect_serial=fixture)
 
-    profiles = ("serial-clean-boot", "serial-indoor-outdoor")
+    profiles = ("serial-clean-boot", "serial-indoor-outdoor", "serial-v58w9-live")
     results: dict[str, Any] = {}
     all_ok = True
     total_passed = 0
@@ -3048,6 +3323,11 @@ def run_offline_diff_suite() -> dict[str, Any]:
         fx_w7_live["probe_qtee"], fx_w7_live["fp_f2_status"], fx_w7_live["gps_probe"],
         fx_w7_live["fp_probe"], fx_w7_live["gnssd_diag"], expect_profile="v58w7-live-baseline",
     )
+    fx_w9_live = _make_fixture("v58w9-live-baseline")
+    rep_w9_live = verify_capture(
+        fx_w9_live["probe_qtee"], fx_w9_live["fp_f2_status"], fx_w9_live["gps_probe"],
+        fx_w9_live["fp_probe"], fx_w9_live["gnssd_diag"], expect_profile="v58w9-live-baseline",
+    )
     fx_w9_tgt = _make_fixture("v58w9-target-online")
     rep_w9_tgt = verify_capture(
         fx_w9_tgt["probe_qtee"], fx_w9_tgt["fp_f2_status"], fx_w9_tgt["gps_probe"],
@@ -3061,7 +3341,8 @@ def run_offline_diff_suite() -> dict[str, Any]:
     pos_cases = (
         ("diff-single-wave11-upgrade", base_single, cur_single),
         ("diff-v58w6-to-v58w7-live", rep_w6_live, rep_w7_live),
-        ("diff-v58w7-to-v58w9-target", rep_w7_live, rep_w9_tgt),
+        ("diff-v58w7-to-v58w9-live", rep_w7_live, rep_w9_live),
+        ("diff-v58w9-live-to-v58w10-target", rep_w9_live, rep_w9_tgt),
         ("diff-series-indoor-outdoor", base_series, cur_series),
         ("diff-serial-indoor-outdoor", base_serial, cur_serial),
     )
@@ -3143,6 +3424,550 @@ def run_offline_diff_suite() -> dict[str, Any]:
 
 
 # ============================================================================
+# Wave 17: Strictly Readonly Multi-Wave Trend Engine (`nx789j.bio_gnss.trend.v1`)
+# ============================================================================
+
+def _natural_wave_sort_key(text: str) -> tuple[tuple[int, int | str], ...]:
+    """Natural alphanumeric sort key so `v58-wave6` < `v58-wave7` < `v58-wave10`."""
+    out: list[tuple[int, int | str]] = []
+    for tok in re.split(r"(\d+)", str(text)):
+        if not tok:
+            continue
+        if tok.isdigit():
+            out.append((0, int(tok)))
+        else:
+            out.append((1, tok.lower()))
+    return tuple(out)
+
+
+def _parse_labeled_trend_spec(spec: str) -> tuple[str | None, Path]:
+    """Parse `[LABEL=]PATH` safely across both Windows (`C:\\...`) and POSIX paths."""
+    if "=" in spec and not Path(spec).exists():
+        left, right = spec.split("=", 1)
+        if left.strip() and right.strip():
+            return left.strip(), Path(right.strip())
+    return None, Path(spec)
+
+
+def _load_trend_entry(spec: str) -> tuple[str, dict[str, Any]]:
+    """Load one saved Bio+GNSS verdict JSON file or exported signed bundle directory."""
+    explicit_lbl, p = _parse_labeled_trend_spec(spec)
+    if p.is_symlink():
+        raise ValueError(f"--trend refusing symlink path: {p}")
+    wave_lbl = explicit_lbl
+    if p.is_dir():
+        vp = p / "bio_gnss_verdict.json"
+        if not vp.is_file() or vp.is_symlink():
+            raise FileNotFoundError(f"--trend bundle dir missing bio_gnss_verdict.json: {p}")
+        mp = p / "bundle_manifest.json"
+        if wave_lbl is None and mp.is_file() and not mp.is_symlink():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(man, dict) and str(man.get("wave_name") or "").strip():
+                    wave_lbl = str(man["wave_name"]).strip()
+            except Exception:
+                pass
+        if wave_lbl is None:
+            wave_lbl = p.name
+        obj = _load_json_report(str(vp))
+        return wave_lbl, obj
+    if not p.is_file():
+        raise FileNotFoundError(f"--trend input not found: {p}")
+    obj = _load_json_report(str(p))
+    if wave_lbl is None:
+        wave_lbl = p.parent.name if p.name == "bio_gnss_verdict.json" else p.stem
+    return wave_lbl, obj
+
+
+def load_trend_dir_entries(trend_dir: Path | str) -> list[tuple[str, dict[str, Any]]]:
+    """Strictly read-only natural-order discovery of >=2 Bio+GNSS verdict JSONs or signed bundles in DIR."""
+    tdir = Path(trend_dir)
+    if not tdir.is_dir() or tdir.is_symlink():
+        raise FileNotFoundError(f"--trend-dir directory not found: {tdir}")
+    discovered: list[tuple[str, str, dict[str, Any]]] = []
+    seen_files: set[Path] = set()
+
+    # 1. Flat *.json verdict files directly in trend_dir
+    for fp in sorted(tdir.glob("*.json")):
+        if fp.is_symlink() or not fp.is_file() or fp.name == "bundle_manifest.json":
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(obj, dict) and str(obj.get("schema") or "") in COMPARABLE_SCHEMAS:
+            seen_files.add(fp.resolve())
+            lbl = str(obj.get("wave_name") or fp.stem).strip() or fp.stem
+            discovered.append((lbl, fp.as_posix(), obj))
+
+    # 2. Exported signed bundle subdirectories (<sub...>/bio_gnss_verdict.json)
+    for vp in sorted(tdir.rglob("bio_gnss_verdict.json")):
+        if vp.is_symlink() or not vp.is_file() or vp.resolve() in seen_files:
+            continue
+        if any(parent.is_symlink() for parent in vp.parents if parent != tdir and tdir in parent.parents):
+            continue
+        try:
+            obj = json.loads(vp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not (isinstance(obj, dict) and str(obj.get("schema") or "") in COMPARABLE_SCHEMAS):
+            continue
+        lbl = ""
+        mp = vp.parent / "bundle_manifest.json"
+        if mp.is_file() and not mp.is_symlink():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(man, dict):
+                    lbl = str(man.get("wave_name") or "").strip()
+            except Exception:
+                lbl = ""
+        if not lbl:
+            lbl = vp.parent.name
+        seen_files.add(vp.resolve())
+        discovered.append((lbl, vp.as_posix(), obj))
+
+    discovered.sort(key=lambda item: (_natural_wave_sort_key(item[0]), _natural_wave_sort_key(item[1])))
+    if len(discovered) < 2:
+        raise ValueError(
+            f"--trend-dir {tdir} contains fewer than 2 valid Bio+GNSS verdicts (found {len(discovered)})"
+        )
+    return [(lbl, obj) for lbl, _, obj in discovered]
+
+
+def _extract_trend_wave_row(label: str, obj: dict[str, Any]) -> dict[str, Any]:
+    schema = str(obj.get("schema") or "unknown")
+    verdict = str(obj.get("verdict") or "FAIL").upper()
+    summary = obj.get("summary") if isinstance(obj.get("summary"), dict) else {}
+    parsed = obj.get("parsed") if isinstance(obj.get("parsed"), dict) else {}
+    qtee = parsed.get("qtee_caps") if isinstance(parsed.get("qtee_caps"), dict) else {}
+    gps = parsed.get("gps_probe") if isinstance(parsed.get("gps_probe"), dict) else {}
+    timeline = obj.get("timeline") if isinstance(obj.get("timeline"), list) else []
+    tl_last = timeline[-1] if (timeline and isinstance(timeline[-1], dict)) else {}
+
+    lun5_safe = bool(summary.get("lun5_safe")) if "lun5_safe" in summary else (verdict == "PASS")
+    sep_iso = bool(summary.get("sep_isolated")) if "sep_isolated" in summary else (verdict == "PASS")
+    android_iso = (
+        bool(summary.get("android_goodix_isolated"))
+        if "android_goodix_isolated" in summary
+        else (verdict == "PASS")
+    )
+    if obj.get("readonly") is False:
+        lun5_safe = False
+    if schema == SERIAL_SCHEMA:
+        for c in (obj.get("checks") or []):
+            if isinstance(c, dict) and c.get("name") == "serial_zero_tz_spi_0x88c000_faults" and not c.get("ok"):
+                sep_iso = False
+
+    q_smc = qtee.get("smcinvoke_avail")
+    q_shm = qtee.get("shm_bridge_avail")
+    q_ready = summary.get("qtee_f2_transport_ready")
+    if q_ready is None and q_smc is not None and q_shm is not None:
+        q_ready = (int(q_smc) == 1 and int(q_shm) == 1)
+
+    gps_state = str(gps.get("state") or summary.get("gps_state") or tl_last.get("gps_state") or "missing")
+    gps_loc = gps.get("loc_found")
+    if gps_loc is None and gps_state in ("ro_ok_offline", "ro_ok_online", "streaming_no_fix", "fix_acquired"):
+        gps_loc = 1
+    gps_fix = gps.get("fix_valid") if "fix_valid" in gps else tl_last.get("fix_valid")
+    gps_ttff = gps.get("ttff_ms") if "ttff_ms" in gps else tl_last.get("ttff_ms")
+    gps_rx_bad = gps.get("rx_bad") if "rx_bad" in gps else tl_last.get("rx_bad")
+    gps_ring_drops = gps.get("ring_drops") if "ring_drops" in gps else tl_last.get("ring_drops")
+    spi_clk_ref = qtee.get("spi_clk_ref") if "spi_clk_ref" in qtee else tl_last.get("spi_clk_ref")
+
+    return {
+        "wave": str(label),
+        "schema": schema,
+        "verdict": verdict,
+        "trend_status": "BASELINE",
+        "checks_passed": int(obj.get("checks_passed", 0)),
+        "checks_failed": int(obj.get("checks_failed", 0)),
+        "lun5_safe": lun5_safe,
+        "sep_isolated": sep_iso,
+        "android_goodix_isolated": android_iso,
+        "qtee_smcinvoke_avail": q_smc,
+        "qtee_shm_bridge_avail": q_shm,
+        "qtee_f2_ready": q_ready,
+        "gps_state": gps_state,
+        "gps_loc_found": gps_loc,
+        "gps_fix_valid": gps_fix,
+        "gps_ttff_ms": gps_ttff,
+        "gps_rx_bad": gps_rx_bad,
+        "gps_ring_drops": gps_ring_drops,
+        "spi_clk_ref": spi_clk_ref,
+    }
+
+
+def compute_bio_gnss_trend(entries: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    """Strictly read-only multi-wave Bio+GNSS evolution trend & regression gate (`nx789j.bio_gnss.trend.v1`)."""
+    checks: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    transitions: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    safety_regressions: list[str] = []
+    improvements: list[str] = []
+
+    def add_check(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    min_ok = len(entries) >= 2
+    add_check("trend_min_two_waves", min_ok, f"wave_count={len(entries)} (need >=2)")
+    if not min_ok:
+        regressions.append(f"TREND_TOO_FEW_WAVES: got {len(entries)}, need >=2")
+        return {
+            "schema": TREND_SCHEMA,
+            "verdict": "FAIL",
+            "overall_pass": False,
+            "readonly": True,
+            "lun5_touched": False,
+            "zero_pii_ok": True,
+            "wave_count": len(entries),
+            "regression_count": len(regressions),
+            "checks_passed": 0,
+            "checks_failed": 1,
+            "regressions": regressions,
+            "safety_regressions": safety_regressions,
+            "improvements": improvements,
+            "rows": rows,
+            "transitions": transitions,
+            "summary": {
+                "lun5_safe": False,
+                "sep_isolated": False,
+                "android_goodix_isolated": False,
+                "safety_invariants_ok": False,
+                "wave_count": len(entries),
+                "improved_steps": 0,
+                "regressed_steps": 1,
+                "latest_wave": None,
+                "latest_gps_state": "missing",
+                "latest_qtee_f2_ready": False,
+                "trend_outcome": "REGRESSED",
+            },
+            "checks": checks,
+        }
+
+    # Validate schemas & readonly flag across all waves
+    schemas = [str(obj.get("schema") or "") if isinstance(obj, dict) else "" for _, obj in entries]
+    schemas_valid = all(s in COMPARABLE_SCHEMAS for s in schemas) and len(set(schemas)) == 1
+    add_check("trend_consistent_comparable_schema", schemas_valid, f"schemas={schemas}")
+    if not schemas_valid:
+        regressions.append(f"TREND_SCHEMA_INVALID_OR_MIXED: {schemas}")
+
+    all_ro = all(isinstance(obj, dict) and obj.get("readonly") is True for _, obj in entries)
+    add_check("trend_all_waves_readonly", all_ro, f"readonly_all={all_ro}")
+    if not all_ro:
+        safety_regressions.append("TREND_NON_READONLY_WAVE")
+        regressions.append("TREND_NON_READONLY_WAVE")
+
+    improved_steps = 0
+    regressed_steps = 0
+    all_lun5_safe = True
+    all_sep_iso = True
+    all_android_iso = True
+
+    for idx, (raw_lbl, obj) in enumerate(entries):
+        lbl = str(raw_lbl or f"wave-{idx + 1}")
+        row = _extract_trend_wave_row(lbl, obj if isinstance(obj, dict) else {})
+        wave_safe = bool(row["lun5_safe"] and row["sep_isolated"] and row["android_goodix_isolated"])
+        if not row["lun5_safe"]:
+            all_lun5_safe = False
+            msg = f"{lbl}:lun5_safety_breach"
+            safety_regressions.append(msg)
+            regressions.append(msg)
+        if not row["sep_isolated"]:
+            all_sep_iso = False
+            msg = f"{lbl}:sep_or_tz_spi_breach"
+            safety_regressions.append(msg)
+            regressions.append(msg)
+        if not row["android_goodix_isolated"]:
+            all_android_iso = False
+            msg = f"{lbl}:android_goodix_isolation_breach"
+            safety_regressions.append(msg)
+            regressions.append(msg)
+
+        if idx == 0:
+            if not wave_safe:
+                row["trend_status"] = "BREACH"
+                regressed_steps += 1
+            elif row["verdict"] != "PASS":
+                row["trend_status"] = "FAIL"
+                regressed_steps += 1
+                regressions.append(f"{lbl}:baseline_verdict_fail")
+            else:
+                row["trend_status"] = "BASELINE"
+            rows.append(row)
+            continue
+
+        prev_lbl, prev_obj = entries[idx - 1]
+        prev_row = rows[-1]
+        dr = compare_reports(prev_obj, obj, base_label=str(prev_lbl), cur_label=lbl)
+
+        pair_sregs = [f"{prev_lbl}->{lbl}:{r['code']}({r['detail']})" for r in dr.get("safety_regressions") or []]
+        pair_mregs = [f"{prev_lbl}->{lbl}:{r['code']}({r['detail']})" for r in dr.get("metric_regressions") or []]
+        pair_imps = [f"{prev_lbl}->{lbl}:{r['code']}({r['detail']})" for r in dr.get("improvements") or []]
+
+        # Monotonic GPS state rank evolution check
+        p_gs = str(prev_row.get("gps_state") or "missing")
+        c_gs = str(row.get("gps_state") or "missing")
+        p_rk = GPS_STATE_RANK.get(p_gs, 0)
+        c_rk = GPS_STATE_RANK.get(c_gs, 0)
+        if p_rk > 0 and c_rk > 0:
+            if c_rk < p_rk:
+                pair_mregs.append(f"{prev_lbl}->{lbl}:gps_state_regressed({p_gs}->{c_gs})")
+            elif c_rk > p_rk:
+                pair_imps.append(f"{prev_lbl}->{lbl}:gps_state_advanced({p_gs}->{c_gs})")
+
+        # QTEE SMCINVOKE / SHM_BRIDGE capability monotonic check
+        for qk, qcode in (("qtee_smcinvoke_avail", "qtee_smcinvoke"), ("qtee_shm_bridge_avail", "qtee_shm_bridge")):
+            pv = prev_row.get(qk)
+            cv = row.get(qk)
+            if pv == 1 and cv == 0:
+                pair_mregs.append(f"{prev_lbl}->{lbl}:{qcode}_lost(1->0)")
+            elif pv == 0 and cv == 1:
+                pair_imps.append(f"{prev_lbl}->{lbl}:{qcode}_enabled(0->1)")
+
+        for sr in pair_sregs:
+            if sr not in safety_regressions:
+                safety_regressions.append(sr)
+            if sr not in regressions:
+                regressions.append(sr)
+        for mr in pair_mregs:
+            if mr not in regressions:
+                regressions.append(mr)
+        for im in pair_imps:
+            if im not in improvements:
+                improvements.append(im)
+
+        if (not wave_safe) or pair_sregs:
+            row["trend_status"] = "BREACH"
+            regressed_steps += 1
+        elif pair_mregs or row["verdict"] != "PASS" or dr.get("verdict") != "PASS":
+            row["trend_status"] = "REGRESSED"
+            regressed_steps += 1
+        elif pair_imps:
+            row["trend_status"] = "IMPROVED"
+            improved_steps += 1
+        else:
+            row["trend_status"] = "STABLE"
+
+        rows.append(row)
+        transitions.append({
+            "from": str(prev_lbl),
+            "to": lbl,
+            "status": row["trend_status"],
+            "safety_regressions": len(pair_sregs),
+            "metric_regressions": len(pair_mregs),
+            "improvements": len(pair_imps),
+        })
+
+    safety_ok = all_ro and all_lun5_safe and all_sep_iso and all_android_iso and len(safety_regressions) == 0
+    add_check(
+        "trend_hard_safety_invariants_all_waves",
+        safety_ok,
+        f"lun5={all_lun5_safe} sep={all_sep_iso} android_goodix={all_android_iso} sregs={len(safety_regressions)}",
+    )
+    add_check(
+        "trend_zero_wave_regressions",
+        len(regressions) == 0 and regressed_steps == 0,
+        "0 regressions" if not regressions else "; ".join(regressions[:3]),
+    )
+    all_pass_waves = all(r["verdict"] == "PASS" for r in rows)
+    add_check(
+        "trend_all_waves_verdict_pass",
+        all_pass_waves,
+        f"{sum(1 for r in rows if r['verdict'] == 'PASS')}/{len(rows)} PASS",
+    )
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    overall_ok = (failed == 0 and len(regressions) == 0 and safety_ok)
+    outcome = "REGRESSED" if not overall_ok else ("IMPROVED" if improved_steps > 0 else "STABLE")
+
+    return {
+        "schema": TREND_SCHEMA,
+        "verdict": "PASS" if overall_ok else "FAIL",
+        "overall_pass": overall_ok,
+        "readonly": True,
+        "lun5_touched": not all_lun5_safe,
+        "zero_pii_ok": True,
+        "compared_schema": schemas[0] if schemas_valid else "mixed",
+        "wave_count": len(rows),
+        "regression_count": len(regressions),
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "regressions": regressions,
+        "safety_regressions": safety_regressions,
+        "improvements": improvements,
+        "rows": rows,
+        "transitions": transitions,
+        "summary": {
+            "lun5_safe": all_lun5_safe,
+            "sep_isolated": all_sep_iso,
+            "android_goodix_isolated": all_android_iso,
+            "safety_invariants_ok": safety_ok,
+            "wave_count": len(rows),
+            "improved_steps": improved_steps,
+            "regressed_steps": regressed_steps,
+            "latest_wave": rows[-1]["wave"] if rows else None,
+            "latest_gps_state": rows[-1]["gps_state"] if rows else "missing",
+            "latest_qtee_f2_ready": bool(rows[-1]["qtee_f2_ready"]) if rows else False,
+            "trend_outcome": outcome,
+        },
+        "checks": checks,
+    }
+
+
+def render_trend_csv(verdict: dict[str, Any]) -> str:
+    """Render pure-LF RFC-4180 CSV ledger from a `nx789j.bio_gnss.trend.v1` verdict (Wave 17)."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(TREND_CSV_COLUMNS)
+    for row in verdict.get("rows") or []:
+        if not isinstance(row, dict):
+            continue
+        writer.writerow(["" if row.get(col) is None else row.get(col) for col in TREND_CSV_COLUMNS])
+    return buf.getvalue().replace("\r\n", "\n").replace("\r", "\n")
+
+
+def run_offline_trend_suite() -> dict[str, Any]:
+    """Deterministic multi-wave Bio+GNSS trend & 6-guard negative regression suite (`trend-all`, Wave 17)."""
+    def mk_single(prof: str) -> dict[str, Any]:
+        fx = _make_fixture(prof)
+        return verify_capture(
+            fx["probe_qtee"], fx["fp_f2_status"], fx["gps_probe"],
+            fx["fp_probe"], fx["gnssd_diag"], expect_profile=prof,
+        )
+
+    rep_w6 = mk_single("v58w6-live-baseline")
+    rep_w7 = mk_single("v58w7-live-baseline")
+    rep_w9_live = mk_single("v58w9-live-baseline")
+    rep_w9 = mk_single("v58w9-target-online")
+    rep_fix = mk_single("gps-fix")
+
+    # 1. Primary 5-wave SM8750 real hardware (w6 -> w7 -> w9 live) -> w10 QTEE target -> fix evolution
+    tr_live = compute_bio_gnss_trend([
+        ("v58-wave6-live", rep_w6),
+        ("v58-wave7-live", rep_w7),
+        ("v58-wave9-live", rep_w9_live),
+        ("v58-wave10-target", rep_w9),
+        ("v58-wave11-fix", rep_fix),
+    ])
+
+    # 2. Multi-wave soak evolution (series.v1)
+    ser_w1 = verify_series(_make_series_fixture("series-indoor-outdoor"), expect_series="series-indoor-outdoor")
+    ser_s2 = _make_series_fixture("series-indoor-outdoor")
+    ser_s2[-1] = dict(ser_s2[-1])
+    ser_s2[-1]["gps_probe"] = ser_s2[-1]["gps_probe"].replace("fix=6/10", "fix=10/14")
+    ser_s2[-1]["gnssd_diag"] = ser_s2[-1]["gnssd_diag"].replace("fix_cnt=6", "fix_cnt=10")
+    ser_w2 = verify_series(ser_s2, expect_series="series-indoor-outdoor")
+    tr_series = compute_bio_gnss_trend([("soak-w1", ser_w1), ("soak-w2", ser_w2)])
+
+    # 3. Multi-wave COM6 boot/runtime serial evolution (serial.v1)
+    com6_w1 = verify_serial_log(_make_serial_fixture("serial-clean-boot"), expect_serial="serial-clean-boot")
+    com6_w2 = verify_serial_log(_make_serial_fixture("serial-indoor-outdoor"), expect_serial="serial-indoor-outdoor")
+    tr_serial = compute_bio_gnss_trend([("serial-w1-boot", com6_w1), ("serial-w2-io", com6_w2)])
+
+    pos_cases = (
+        ("trend-live-sm8750-evolution", tr_live),
+        ("trend-series-soak-evolution", tr_series),
+        ("trend-serial-boot-evolution", tr_serial),
+    )
+    profiles: dict[str, Any] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    for name, tr in pos_cases:
+        profiles[name] = {
+            "verdict": tr["verdict"],
+            "wave_count": tr["wave_count"],
+            "trend_outcome": tr["summary"]["trend_outcome"],
+            "checks_passed": tr["checks_passed"],
+            "checks_failed": tr["checks_failed"],
+            "improvements": len(tr["improvements"]),
+        }
+        total_passed += tr["checks_passed"]
+        total_failed += tr["checks_failed"]
+        if tr["verdict"] != "PASS" or not tr["overall_pass"]:
+            all_ok = False
+
+    # 6 Negative regression & redline guards (every single one MUST FAIL cleanly -> CAUGHT!)
+    fx_w9_lun5 = _make_fixture("v58w9-target-online")
+    fx_w9_lun5["gps_probe"] = fx_w9_lun5["gps_probe"].replace("lun5_touched=0", "lun5_touched=1")
+    bad_lun5 = verify_capture(
+        fx_w9_lun5["probe_qtee"], fx_w9_lun5["fp_f2_status"], fx_w9_lun5["gps_probe"],
+        fx_w9_lun5["fp_probe"], fx_w9_lun5["gnssd_diag"], expect_profile="any",
+    )
+
+    fx_w9_sep = _make_fixture("v58w9-target-online")
+    fx_w9_sep["probe_qtee"] = fx_w9_sep["probe_qtee"].replace("sep_apple_pay=0", "sep_apple_pay=1")
+    fx_w9_sep["fp_f2_status"] = fx_w9_sep["fp_f2_status"].replace("sep_apple_pay=0", "sep_apple_pay=1")
+    bad_sep = verify_capture(
+        fx_w9_sep["probe_qtee"], fx_w9_sep["fp_f2_status"], fx_w9_sep["gps_probe"],
+        fx_w9_sep["fp_probe"], fx_w9_sep["gnssd_diag"], expect_profile="any",
+    )
+
+    fx_w9_f2on = _make_fixture("v58w9-target-online")
+    fx_w9_f2on["fp_f2_status"] = fx_w9_f2on["fp_f2_status"].replace("fp_f2_optin: off", "fp_f2_optin: on")
+    bad_f2on = verify_capture(
+        fx_w9_f2on["probe_qtee"], fx_w9_f2on["fp_f2_status"], fx_w9_f2on["gps_probe"],
+        fx_w9_f2on["fp_probe"], fx_w9_f2on["gnssd_diag"], expect_profile="any",
+    )
+
+    neg_cases = (
+        ("regress_trend_lun5_breach", [("w6", rep_w6), ("w7", rep_w7), ("w9-lun5", bad_lun5)]),
+        ("regress_trend_sep_apple_pay_spoof", [("w6", rep_w6), ("w7", rep_w7), ("w9-sep", bad_sep)]),
+        ("regress_trend_fp_f2_optin_unsolicited_on", [("w6", rep_w6), ("w7", rep_w7), ("w9-f2on", bad_f2on)]),
+        ("regress_trend_qtee_smcinvoke_lost", [("w9", rep_w9), ("w7-regressed", rep_w7)]),
+        ("regress_trend_gps_loc_lost", [("w7", rep_w7), ("w6-regressed", rep_w6)]),
+        ("regress_trend_too_few_waves", [("w7-only", rep_w7)]),
+    )
+    neg_results: dict[str, str] = {}
+    for nname, seq in neg_cases:
+        tr_neg = compute_bio_gnss_trend(seq)
+        caught = (tr_neg["verdict"] == "FAIL" and tr_neg["overall_pass"] is False)
+        neg_results[nname] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": TREND_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "mode": "offline-fixture-trend-all",
+        "compared_schema": "multi(verify+series+serial)",
+        "wave_count": tr_live["wave_count"],
+        "regression_count": 0 if all_ok else max(1, total_failed),
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "regressions": [],
+        "safety_regressions": [],
+        "improvements": list(tr_live["improvements"]),
+        "rows": tr_live["rows"],
+        "transitions": tr_live["transitions"],
+        "profiles": profiles,
+        "negative_guards": neg_results,
+        "summary": {
+            "lun5_safe": all_ok,
+            "sep_isolated": all_ok,
+            "android_goodix_isolated": all_ok,
+            "safety_invariants_ok": all_ok,
+            "wave_count": tr_live["wave_count"],
+            "improved_steps": tr_live["summary"]["improved_steps"],
+            "regressed_steps": 0 if all_ok else 1,
+            "latest_wave": tr_live["summary"]["latest_wave"],
+            "latest_gps_state": tr_live["summary"]["latest_gps_state"],
+            "latest_qtee_f2_ready": tr_live["summary"]["latest_qtee_f2_ready"],
+            "trend_outcome": tr_live["summary"]["trend_outcome"] if all_ok else "REGRESSED",
+        },
+    }
+
+
+# ============================================================================
 # Wave 15: Self-Contained Signed Archive Bundles & 7-Check Tamper-Proof Audit
 #          (`nx789j.bio_gnss.bundle.v1` / `nx789j.bio_gnss.bundle_verify.v1`)
 # ============================================================================
@@ -3165,6 +3990,28 @@ def _derive_safety_invariants_ok(verdict: dict[str, Any]) -> bool:
         return False
     schema = str(verdict.get("schema") or "")
     summary = verdict.get("summary")
+    if schema == TREND_SCHEMA:
+        if verdict.get("lun5_touched") is True or verdict.get("zero_pii_ok") is False:
+            return False
+        if len(verdict.get("safety_regressions") or []) > 0:
+            return False
+        for row in verdict.get("rows") or []:
+            if isinstance(row, dict) and (
+                row.get("lun5_safe") is False
+                or row.get("sep_isolated") is False
+                or row.get("android_goodix_isolated") is False
+                or row.get("trend_status") == "BREACH"
+            ):
+                return False
+        if "profiles" in verdict:
+            return verdict.get("verdict") == "PASS" and int(verdict.get("checks_failed", 1)) == 0
+        if isinstance(summary, dict):
+            return (
+                bool(summary.get("lun5_safe", False))
+                and bool(summary.get("sep_isolated", False))
+                and bool(summary.get("android_goodix_isolated", False))
+            )
+        return False
     if schema == DIFF_SCHEMA:
         if len(verdict.get("safety_regressions") or []) > 0:
             return False
@@ -3175,10 +4022,16 @@ def _derive_safety_invariants_ok(verdict: dict[str, Any]) -> bool:
         return True
     if schema == SERIAL_SCHEMA:
         if isinstance(summary, dict):
+            tz_ok = all(
+                bool(c.get("ok"))
+                for c in (verdict.get("checks") or [])
+                if isinstance(c, dict) and c.get("name") == "serial_zero_tz_spi_0x88c000_faults"
+            )
             return (
                 bool(summary.get("lun5_safe", False))
-                and bool(summary.get("tz_spi_safe", False))
+                and bool(summary.get("sep_isolated", False))
                 and bool(summary.get("android_goodix_isolated", False))
+                and tz_ok
             )
         return verdict.get("verdict") == "PASS" and int(verdict.get("checks_failed", 1)) == 0
     if schema in (VERIFY_SCHEMA, SERIES_SCHEMA):
@@ -3190,6 +4043,12 @@ def _derive_safety_invariants_ok(verdict: dict[str, Any]) -> bool:
             )
         return verdict.get("verdict") == "PASS" and int(verdict.get("checks_failed", 1)) == 0
     return False
+
+
+def _expected_bundle_core_files(verdict_schema: str) -> tuple[str, ...]:
+    if verdict_schema == TREND_SCHEMA:
+        return BUNDLE_CORE_FILES + (TREND_CSV_FILENAME,)
+    return BUNDLE_CORE_FILES
 
 
 def export_signed_bundle(
@@ -3219,6 +4078,9 @@ def export_signed_bundle(
         "bio_gnss_report.html": html_bytes,
         "bio_gnss_report.md": md_bytes,
     }
+    if vschema == TREND_SCHEMA:
+        payloads[TREND_CSV_FILENAME] = render_trend_csv(verdict).encode("utf-8")
+
     artifacts: list[dict[str, Any]] = []
     for fname in sorted(payloads.keys()):
         raw = payloads[fname]
@@ -3278,29 +4140,36 @@ def verify_signed_bundle(bundle_dir: Path | str, require_pass: bool = False) -> 
     # 1. Manifest structure & required core files
     man: dict[str, Any] = {}
     man_ok = False
+    expected_core: tuple[str, ...] = BUNDLE_CORE_FILES
     missing_core: list[str] = []
-    required_all = list(BUNDLE_CORE_FILES) + ["bundle_manifest.json", "SHA256SUMS.txt"]
     if dir_ok:
-        for fn in required_all:
-            fp = bdir / fn
-            if not fp.is_file() or fp.is_symlink():
-                missing_core.append(fn)
         mp = bdir / "bundle_manifest.json"
         if mp.is_file() and not mp.is_symlink():
             try:
                 loaded = json.loads(mp.read_text(encoding="utf-8"))
+                vsch = str(loaded.get("verdict_schema") or "") if isinstance(loaded, dict) else ""
+                expected_core = _expected_bundle_core_files(vsch)
                 if (
                     isinstance(loaded, dict)
                     and loaded.get("schema") == BUNDLE_SCHEMA
                     and loaded.get("readonly") is True
-                    and loaded.get("verdict_schema") in VALID_BUNDLE_VERDICT_SCHEMAS
+                    and vsch in VALID_BUNDLE_VERDICT_SCHEMAS
                     and isinstance(loaded.get("artifacts"), list)
-                    and len(loaded["artifacts"]) == len(BUNDLE_CORE_FILES)
+                    and len(loaded["artifacts"]) == len(expected_core)
                     and int(loaded.get("artifact_count", -1)) == len(loaded["artifacts"])
                 ):
                     man = loaded
                     man_ok = True
             except Exception:
+                man_ok = False
+        required_all = list(expected_core) + ["bundle_manifest.json", "SHA256SUMS.txt"]
+        for fn in required_all:
+            fp = bdir / fn
+            if not fp.is_file() or fp.is_symlink():
+                missing_core.append(fn)
+        if man_ok and man.get("verdict_schema") == TREND_SCHEMA and TREND_CSV_FILENAME not in missing_core:
+            csv_txt = (bdir / TREND_CSV_FILENAME).read_text(encoding="utf-8", errors="replace")
+            if not csv_txt.startswith(",".join(TREND_CSV_COLUMNS) + "\n"):
                 man_ok = False
     add_chk(
         "bundle_manifest_valid",
@@ -3339,7 +4208,7 @@ def verify_signed_bundle(bundle_dir: Path | str, require_pass: bool = False) -> 
                 continue
             if _sha256_bytes(fp.read_bytes()) != exp_hex:
                 sums_errs.append(f"SHA256_MISMATCH:{rel}")
-        expected_signed = set(BUNDLE_CORE_FILES) | {"bundle_manifest.json"}
+        expected_signed = set(expected_core) | {"bundle_manifest.json"}
         for req in sorted(expected_signed):
             if req not in listed_in_sums:
                 sums_errs.append(f"UNSIGNED:{req}")
@@ -3364,7 +4233,7 @@ def verify_signed_bundle(bundle_dir: Path | str, require_pass: bool = False) -> 
                 man_errs.append(f"SIZE:{rel}")
             if str(art.get("sha256") or "").lower() != _sha256_bytes(raw):
                 man_errs.append(f"SHA256:{rel}")
-        if seen_art != set(BUNDLE_CORE_FILES):
+        if seen_art != set(expected_core):
             man_errs.append(f"CORE_SET_MISMATCH:{sorted(seen_art)}")
     add_chk(
         "sha256sums_and_manifest_verified",
@@ -3523,12 +4392,13 @@ def _resign_bundle_for_negative_test(bdir: Path) -> None:
 
 
 def run_offline_bundle_suite() -> dict[str, Any]:
-    """Export & audit 4 clean signed bundles (single/series/serial/diff) + 6 tamper-proof negative guards."""
+    """Export & audit 5 clean signed bundles (single/series/serial/diff/trend+CSV) + 7 tamper guards."""
     profiles: dict[str, Any] = {}
     neg_results: dict[str, str] = {}
     all_ok = True
     total_passed = 0
     total_failed = 0
+    total_artifacts = 0
 
     with tempfile.TemporaryDirectory(prefix="bio_gnss_bundle_ci_") as td:
         root = Path(td)
@@ -3537,8 +4407,10 @@ def run_offline_bundle_suite() -> dict[str, Any]:
             ("bundle-series", run_offline_series_suite("series-all"), "offline-ci-series"),
             ("bundle-serial", run_offline_serial_suite("serial-all"), "offline-ci-serial"),
             ("bundle-diff", run_offline_diff_suite(), "offline-ci-diff"),
+            ("bundle-trend", run_offline_trend_suite(), "offline-ci-trend"),
         )
         single_dir = root / "bundle-single"
+        trend_dir = root / "bundle-trend"
         for name, vobj, wname in clean_cases:
             bdir = root / name
             export_signed_bundle(vobj, bdir, wave_name=wname)
@@ -3552,6 +4424,7 @@ def run_offline_bundle_suite() -> dict[str, Any]:
             }
             total_passed += res["checks_passed"]
             total_failed += res["checks_failed"]
+            total_artifacts += res["artifact_count"]
             if res["verdict"] != "PASS":
                 all_ok = False
 
@@ -3634,6 +4507,17 @@ def run_offline_bundle_suite() -> dict[str, Any]:
         c6 = r6["verdict"] == "FAIL" and any("bundle_verdict_and_safety_gate" in f for f in r6["failures"])
         neg_results["tamper_bundle_forged_safety_manifest"] = "CAUGHT" if c6 else "MISSED"
 
+        # Negative Guard 7: 1-byte tamper in embedded bio_gnss_trend.csv inside trend bundle
+        t7 = root / "neg_trend_csv_1byte"
+        shutil.copytree(trend_dir, t7)
+        cp7 = t7 / TREND_CSV_FILENAME
+        cb7 = bytearray(cp7.read_bytes())
+        cb7[-2] ^= 0x01
+        cp7.write_bytes(bytes(cb7))
+        r7 = verify_signed_bundle(t7, require_pass=True)
+        c7 = r7["verdict"] == "FAIL" and any("sha256sums_and_manifest_verified" in f for f in r7["failures"])
+        neg_results["tamper_bundle_trend_csv_1byte_corrupt"] = "CAUGHT" if c7 else "MISSED"
+
         for outcome in neg_results.values():
             if outcome == "CAUGHT":
                 total_passed += 1
@@ -3650,7 +4534,7 @@ def run_offline_bundle_suite() -> dict[str, Any]:
         "require_pass": True,
         "checks_passed": total_passed,
         "checks_failed": total_failed,
-        "artifact_count": len(clean_cases) * len(BUNDLE_CORE_FILES),
+        "artifact_count": total_artifacts,
         "profiles": profiles,
         "negative_guards": neg_results,
         "summary": {
@@ -3659,14 +4543,14 @@ def run_offline_bundle_suite() -> dict[str, Any]:
             "android_goodix_isolated": all_ok,
             "safety_invariants_ok": all_ok,
             "bundle_verdict": "PASS" if all_ok else "FAIL",
-            "verdict_schema": "multi(verify+series+serial+diff)",
+            "verdict_schema": "multi(verify+series+serial+diff+trend)",
         },
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak/serial/diff/bundle acceptance verifier (Wave 6-15)."
+        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak/serial/diff/bundle/trend acceptance verifier (Wave 6-17)."
     )
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
@@ -3680,6 +4564,7 @@ def main(argv: list[str] | None = None) -> int:
             "degraded-offline",
             "v58w6-live-baseline",
             "v58w7-live-baseline",
+            "v58w9-live-baseline",
             "v58w9-target-online",
             "qtee-smc64-probed",
             "series-all",
@@ -3690,10 +4575,12 @@ def main(argv: list[str] | None = None) -> int:
             "serial-all",
             "serial-clean-boot",
             "serial-indoor-outdoor",
+            "serial-v58w9-live",
             "diff-all",
             "bundle-all",
+            "trend-all",
         ),
-        help="Run deterministic single-sample, soak, COM6 serial, cross-wave diff, or signed-bundle fixture suite (host CI).",
+        help="Run deterministic single-sample, soak, COM6 serial, cross-wave diff, signed-bundle, or multi-wave trend fixture suite (host CI).",
     )
     src.add_argument(
         "--verify-bundle",
@@ -3705,6 +4592,17 @@ def main(argv: list[str] | None = None) -> int:
         nargs=2,
         metavar=("BASE_JSON", "CUR_JSON"),
         help="Strictly read-only cross-wave regression comparison of two saved JSON reports (returns RC=2 on regression).",
+    )
+    src.add_argument(
+        "--trend",
+        nargs="+",
+        metavar="WAVE_JSON",
+        help="Strictly read-only multi-wave evolution trend across >=2 `[LABEL=]JSON` files or signed bundle dirs (returns RC=2 on regression).",
+    )
+    src.add_argument(
+        "--trend-dir",
+        metavar="DIR",
+        help="Strictly read-only natural-order discovery of >=2 saved verdict JSONs or signed bundles in DIR (`nx789j.bio_gnss.trend.v1`, RC=2 on regression).",
     )
     src.add_argument(
         "--stdin",
@@ -3787,9 +4685,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--report-html", help="Optional path to write zero-dependency offline HTML5 dashboard.")
     ap.add_argument("--report-md", help="Optional path to write pure-LF Markdown diagnostic report.")
     ap.add_argument(
+        "--csv-out",
+        metavar="PATH",
+        help="Optional path to write pure-LF RFC-4180 CSV ledger for --trend / --trend-dir / trend-all.",
+    )
+    ap.add_argument(
         "--export-bundle",
         metavar="BUNDLE_DIR",
-        help="Export pure-LF signed archive bundle (verdict JSON/HTML/MD + bundle_manifest.json + SHA256SUMS.txt).",
+        help="Export pure-LF signed archive bundle (verdict JSON/HTML/MD [+ CSV for trend] + bundle_manifest.json + SHA256SUMS.txt).",
     )
     ap.add_argument(
         "--wave-name",
@@ -3807,6 +4710,8 @@ def main(argv: list[str] | None = None) -> int:
         args.offline_fixture,
         args.verify_bundle,
         args.compare,
+        args.trend,
+        args.trend_dir,
         args.stdin,
         args.files,
         args.series_file,
@@ -3818,31 +4723,38 @@ def main(argv: list[str] | None = None) -> int:
     ))
     if not has_src:
         ap.error(
-            "one of --offline-fixture, --verify-bundle, --compare, --stdin, --files, --series-file, "
-            "--series-stdin, --serial-log, --serial-log-stdin, --com7, --com7-series is required"
+            "one of --offline-fixture, --verify-bundle, --compare, --trend, --trend-dir, --stdin, --files, "
+            "--series-file, --series-stdin, --serial-log, --serial-log-stdin, --com7, --com7-series is required"
         )
     if args.com7_series is not None and any((
-        args.offline_fixture, args.verify_bundle, args.compare, args.stdin, args.files, args.series_file,
-        args.series_stdin, args.serial_log, args.serial_log_stdin,
+        args.offline_fixture, args.verify_bundle, args.compare, args.trend, args.trend_dir,
+        args.stdin, args.files, args.series_file, args.series_stdin, args.serial_log, args.serial_log_stdin,
     )):
         ap.error("--com7-series may only be used standalone or paired with --com7 PORT")
     if args.export_bundle and (args.verify_bundle or args.offline_fixture == "bundle-all"):
         ap.error("--export-bundle cannot be combined with read-only --verify-bundle or --offline-fixture bundle-all")
     if args.require_pass and not args.verify_bundle:
         ap.error("--require-pass may only be used with --verify-bundle")
+
+    is_compare_mode = bool(args.compare) or args.offline_fixture == "diff-all"
+    is_bundle_verify_mode = bool(args.verify_bundle) or args.offline_fixture == "bundle-all"
+    is_trend_mode = bool(args.trend or args.trend_dir) or args.offline_fixture == "trend-all"
+
+    if args.csv_out and not is_trend_mode:
+        ap.error("--csv-out may only be used with --trend, --trend-dir, or --offline-fixture trend-all")
     if args.com7_retries < 0 or args.com7_retries > 5:
         ap.error("--com7-retries must be between 0 and 5")
     if args.com7_retry_delay_ms < 0 or args.com7_retry_delay_ms > 10000:
         ap.error("--com7-retry-delay-ms must be between 0 and 10000")
 
-    is_compare_mode = bool(args.compare) or args.offline_fixture == "diff-all"
-    is_bundle_verify_mode = bool(args.verify_bundle) or args.offline_fixture == "bundle-all"
     try:
         if args.verify_bundle:
             verdict = verify_signed_bundle(args.verify_bundle, require_pass=args.require_pass)
         elif args.offline_fixture:
             if args.offline_fixture == "bundle-all":
                 verdict = run_offline_bundle_suite()
+            elif args.offline_fixture == "trend-all":
+                verdict = run_offline_trend_suite()
             elif args.offline_fixture == "diff-all":
                 verdict = run_offline_diff_suite()
             elif args.offline_fixture.startswith("series-"):
@@ -3859,6 +4771,15 @@ def main(argv: list[str] | None = None) -> int:
                 base_label=Path(base_path).name,
                 cur_label=Path(cur_path).name,
             )
+        elif args.trend:
+            entries = [_load_trend_entry(spec) for spec in args.trend]
+            verdict = compute_bio_gnss_trend(entries)
+            verdict["mode"] = "trend"
+        elif args.trend_dir:
+            entries = load_trend_dir_entries(args.trend_dir)
+            verdict = compute_bio_gnss_trend(entries)
+            verdict["mode"] = "trend-dir"
+            verdict["trend_dir"] = str(args.trend_dir)
         elif args.stdin:
             sec = extract_sections_from_stream(sys.stdin.read())
             qtee_txt = Path(args.probe_qtee_file).read_text(encoding="utf-8") if args.probe_qtee_file else sec["probe_qtee"]
@@ -3904,28 +4825,32 @@ def main(argv: list[str] | None = None) -> int:
         err_schema = (
             BUNDLE_VERIFY_SCHEMA if is_bundle_verify_mode
             else (
-                DIFF_SCHEMA if is_compare_mode
+                TREND_SCHEMA if is_trend_mode
                 else (
-                    SERIAL_SCHEMA if (args.serial_log or args.serial_log_stdin)
-                    else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+                    DIFF_SCHEMA if is_compare_mode
+                    else (
+                        SERIAL_SCHEMA if (args.serial_log or args.serial_log_stdin)
+                        else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+                    )
                 )
             )
         )
         verdict = {
             "schema": err_schema,
             "verdict": "FAIL",
+            "overall_pass": False,
             "readonly": True,
             "error": str(exc),
         }
-        out_s = _write_reports(verdict, args.json_out, args.report_html, args.report_md)
+        out_s = _write_reports(verdict, args.json_out, args.report_html, args.report_md, args.csv_out if is_trend_mode else None)
         sys.stdout.write(out_s)
         return 2
 
-    out_s = _write_reports(verdict, args.json_out, args.report_html, args.report_md)
+    out_s = _write_reports(verdict, args.json_out, args.report_html, args.report_md, args.csv_out)
     sys.stdout.write(out_s)
     if verdict.get("verdict") == "PASS":
         return 0
-    return 2 if (is_compare_mode or is_bundle_verify_mode) else 1
+    return 2 if (is_compare_mode or is_bundle_verify_mode or is_trend_mode) else 1
 
 
 if __name__ == "__main__":

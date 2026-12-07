@@ -1651,6 +1651,289 @@ int main(void) {
 }
 """
 
+C_TSAN_GPS_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "redwood_gps.h"
+
+static uint64_t ts_f64_bits(double v) {
+    uint64_t u = 0;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static uint32_t ts_f32_bits(float v) {
+    uint32_t u = 0;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static void ts_wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void ts_wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void ts_wr64(uint8_t *p, uint64_t v) {
+    ts_wr32(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    ts_wr32(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t ts_put_tlv(uint8_t *buf, uint32_t pos, uint8_t t, const void *v, uint16_t l) {
+    buf[pos] = t;
+    ts_wr16(buf + pos + 1, l);
+    if (l > 0) {
+        memcpy(buf + pos + 3, v, l);
+    }
+    return pos + 3u + (uint32_t)l;
+}
+
+static uint32_t ts_build_qmi(uint8_t *out, uint8_t flags, uint16_t txn, uint16_t msg_id,
+    const uint8_t *tlvs, uint16_t tlv_len) {
+    out[0] = flags;
+    ts_wr16(out + 1, txn);
+    ts_wr16(out + 3, msg_id);
+    ts_wr16(out + 5, tlv_len);
+    if (tlv_len > 0 && tlvs != NULL) {
+        memcpy(out + 7, tlvs, tlv_len);
+    }
+    return 7u + (uint32_t)tlv_len;
+}
+
+struct tsan_gps_tx {
+    uint32_t sent;
+    uint32_t fails;
+    bool     inject_fail;
+};
+
+static int tsan_gps_send(void *ctx, uint32_t src_port, uint32_t dst_node,
+    uint32_t dst_port, const uint8_t *qmi_pkt, uint32_t len) {
+    struct tsan_gps_tx *tx = (struct tsan_gps_tx *)ctx;
+    (void)src_port; (void)dst_node; (void)dst_port;
+    assert(qmi_pkt != NULL && len >= RW_GPS_QMI_HDR_LEN && len <= RW_GPS_MAX_XTRA_QMI_REQ);
+    if (tx->inject_fail) {
+        tx->fails++;
+        return EIO;
+    }
+    tx->sent++;
+    return 0;
+}
+
+static uint64_t tsan_gps_rng(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+struct tsan_gps_shared {
+    pthread_mutex_t          gps_mtx;
+    uint32_t                 quiesced; /* lockless atomic mirroring XNU g_gps_quiesced */
+    struct rw_gps_probe_state st;
+    struct rw_gps_ring       ring;
+    struct tsan_gps_tx       tx;
+    uint8_t                  xtra_scratch[RW_GPS_MAX_XTRA_QMI_REQ];
+    uint64_t                 mono_ms;
+    uint32_t                 ops_done[4];
+    uint32_t                 rx_fed;
+    uint32_t                 ev_popped;
+    uint32_t                 nmea_popped;
+    uint32_t                 probes_fmt;
+};
+
+struct tsan_gps_worker_arg {
+    struct tsan_gps_shared *sh;
+    uint32_t                tid;
+    uint32_t                iters;
+};
+
+static void *tsan_gps_worker(void *arg) {
+    struct tsan_gps_worker_arg *wa = (struct tsan_gps_worker_arg *)arg;
+    struct tsan_gps_shared *sh = wa->sh;
+    uint64_t rng = 0x695575A020260000ULL ^ ((uint64_t)(wa->tid + 1u) * 0x9E3779B97F4A7C15ULL);
+    uint8_t pkt[320], tlvs[256], b4[4], b8[8];
+    uint32_t local_rx = 0u, local_ev = 0u, local_nmea = 0u, local_fmt = 0u;
+
+    for (uint32_t step = 0u; step < wa->iters; step++) {
+        uint64_t r = tsan_gps_rng(&rng);
+        uint32_t q = __atomic_load_n(&sh->quiesced, __ATOMIC_ACQUIRE);
+
+        if (wa->tid == 0u) {
+            /* Producer: MPSS QRTR/QMI LOC RX (valid POSITION/SV/NMEA/XTRA + adversarial wire packets) */
+            uint32_t act = (uint32_t)((r >> 8) % 5u);
+            uint32_t plen = 0u;
+            if (act == 0u || act == 1u) {
+                uint32_t pos = 0u;
+                uint32_t sess = ((r >> 16) & 1u) ? RW_GPS_SESS_SUCCESS : RW_GPS_SESS_IN_PROGRESS;
+                uint8_t sid = (uint8_t)(1u + ((r >> 18) & 3u));
+                double lat = 31.2304 + (double)((r >> 20) % 100u) * 0.0001;
+                double lon = 121.4737 + (double)((r >> 28) % 100u) * 0.0001;
+                ts_wr32(b4, sess); pos = ts_put_tlv(tlvs, pos, 0x01u, b4, 4u);
+                pos = ts_put_tlv(tlvs, pos, 0x02u, &sid, 1u);
+                ts_wr64(b8, ts_f64_bits(lat)); pos = ts_put_tlv(tlvs, pos, 0x10u, b8, 8u);
+                ts_wr64(b8, ts_f64_bits(lon)); pos = ts_put_tlv(tlvs, pos, 0x11u, b8, 8u);
+                ts_wr32(b4, ts_f32_bits(3.5f)); pos = ts_put_tlv(tlvs, pos, 0x12u, b4, 4u);
+                plen = ts_build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0u,
+                    RW_GPS_LOC_EVENT_POSITION_REPORT_IND, tlvs, (uint16_t)pos);
+            } else if (act == 2u) {
+                const char *ns = ((r >> 16) & 1u) ?
+                    "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47" :
+                    "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*00";
+                uint32_t pos = ts_put_tlv(tlvs, 0u, 0x01u, (const uint8_t *)ns, (uint16_t)strlen(ns));
+                plen = ts_build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0u,
+                    RW_GPS_LOC_EVENT_NMEA_IND, tlvs, (uint16_t)pos);
+            } else if (act == 3u) {
+                ts_wr32(b4, 0u);
+                uint32_t pos = ts_put_tlv(tlvs, 0u, 0x01u, b4, 4u);
+                plen = ts_build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0u,
+                    RW_GPS_LOC_INJECT_PREDICTED_ORBITS, tlvs, (uint16_t)pos);
+            } else {
+                plen = (uint32_t)((r >> 16) % 96u);
+                for (uint32_t i = 0u; i < plen; i++) {
+                    pkt[i] = (uint8_t)(tsan_gps_rng(&rng) & 0xFFu);
+                }
+            }
+            pthread_mutex_lock(&sh->gps_mtx);
+            sh->mono_ms += 10ULL + (r % 90ULL);
+            if (q == 0u) {
+                (void)rw_gps_state_on_qmi_rx_ring(&sh->st, &sh->ring, pkt, plen, sh->mono_ms, sh->mono_ms);
+                local_rx++;
+            }
+            assert(!sh->st.lun5_touched);
+            pthread_mutex_unlock(&sh->gps_mtx);
+        } else if (wa->tid == 1u) {
+            /* Control: runtime poll, duty-cycle START/STOP, UTC/POS/XTRA & DMS/SSR churn */
+            pthread_mutex_lock(&sh->gps_mtx);
+            sh->mono_ms += 25ULL + (r % 500ULL);
+            sh->tx.inject_fail = ((r & 0x1Fu) == 0u);
+            if (q == 0u) {
+                uint32_t act = (uint32_t)((r >> 8) % 6u);
+                if (act == 0u) {
+                    (void)rw_gps_state_poll_runtime(&sh->st, tsan_gps_send, &sh->tx, sh->mono_ms);
+                } else if (act == 1u) {
+                    struct redwood_gps_ioctl_start cfg;
+                    memset(&cfg, 0, sizeof(cfg));
+                    cfg.session_id = 1u;
+                    cfg.reserved[0] = ((r >> 16) & 1u) ? (uint8_t)RW_GPS_ACCURACY_LOW : (uint8_t)RW_GPS_ACCURACY_HIGH;
+                    cfg.op_mode = RW_GPS_OPMODE_STANDALONE;
+                    cfg.nmea_mask = RW_GPS_NMEA_DEFAULT_MASK;
+                    cfg.min_interval_ms = ((r >> 16) & 1u) ? 5000u : 1000u;
+                    (void)rw_gps_state_start_configured(&sh->st, tsan_gps_send, &sh->tx, &cfg);
+                } else if (act == 2u) {
+                    (void)rw_gps_state_stop_stage2(&sh->st, tsan_gps_send, &sh->tx);
+                } else if (act == 3u) {
+                    struct redwood_gps_ioctl_utc utc = { 1795705500000ULL + sh->mono_ms, 1500u, RW_GPS_TIME_SRC_NTP };
+                    (void)rw_gps_state_inject_utc(&sh->st, tsan_gps_send, &sh->tx, &utc);
+                } else if (act == 4u) {
+                    struct redwood_gps_ioctl_xtra_part xp;
+                    memset(&xp, 0, sizeof(xp));
+                    xp.total_size = 1024u; xp.total_parts = 1u; xp.part_num = 1u; xp.data_len = 512u;
+                    (void)rw_gps_state_inject_xtra_part(&sh->st, tsan_gps_send, &sh->tx, &xp,
+                        sh->xtra_scratch, sizeof(sh->xtra_scratch));
+                } else {
+                    rw_gps_state_on_dms_op_mode(&sh->st, ((r >> 16) & 3u) == 0u ? 5 : 0);
+                    rw_gps_state_on_qrtr_server(&sh->st, 16u, 2u, 0u, 135u);
+                }
+            }
+            assert(!sh->st.lun5_touched);
+            pthread_mutex_unlock(&sh->gps_mtx);
+        } else if (wa->tid == 2u) {
+            /* Multi-PID /dev/redwood-gps event + NMEA ring consumer (6 PIDs -> 4-slot LRU) */
+            struct redwood_gps_event ev;
+            struct redwood_gps_nmea_record nr;
+            int32_t pid = (int32_t)(200 + ((r >> 8) % 6u));
+            pthread_mutex_lock(&sh->gps_mtx);
+            if (((r >> 16) & 7u) == 0u) {
+                rw_gps_ring_release_pid(&sh->ring, pid);
+            } else if (rw_gps_ring_has_event_for_pid(&sh->ring, pid)) {
+                for (int k = 0; k < 4 && rw_gps_ring_pop_event_for_pid(&sh->ring, pid, &ev); k++) {
+                    assert(ev.magic == RW_GPS_EVENT_MAGIC && ev.version == RW_GPS_EVENT_VERSION);
+                    local_ev++;
+                }
+            }
+            while (rw_gps_ring_pop_nmea(&sh->ring, &nr)) {
+                assert(nr.len < RW_GPS_MAX_NMEA_LEN);
+                local_nmea++;
+            }
+            (void)rw_gps_state_fill_last_fix(&sh->st, &ev);
+            pthread_mutex_unlock(&sh->gps_mtx);
+        } else {
+            /* Read-only hw.nx789j_gps_probe + status ioctl + lockless quiesce pulse */
+            char pbuf[640];
+            struct redwood_gps_ioctl_status gst;
+            if ((step % 500u) == 250u) {
+                __atomic_store_n(&sh->quiesced, 1u, __ATOMIC_RELEASE);
+            } else if ((step % 500u) == 260u) {
+                __atomic_store_n(&sh->quiesced, 0u, __ATOMIC_RELEASE);
+            }
+            pthread_mutex_lock(&sh->gps_mtx);
+            size_t n = rw_gps_format_probe_ex(&sh->st, &sh->ring, pbuf, sizeof(pbuf));
+            rw_gps_state_fill_status(&sh->st, &gst);
+            assert(n > 60u && n < sizeof(pbuf));
+            assert(strstr(pbuf, "lun5_touched=0") != NULL);
+            assert(strstr(pbuf, "efs=ram_shadow_ro") != NULL);
+            assert(gst.lun5_touched == 0u);
+            pthread_mutex_unlock(&sh->gps_mtx);
+            local_fmt++;
+        }
+    }
+
+    pthread_mutex_lock(&sh->gps_mtx);
+    sh->ops_done[wa->tid] = wa->iters;
+    sh->rx_fed += local_rx;
+    sh->ev_popped += local_ev;
+    sh->nmea_popped += local_nmea;
+    sh->probes_fmt += local_fmt;
+    pthread_mutex_unlock(&sh->gps_mtx);
+    return NULL;
+}
+
+int main(void) {
+    struct tsan_gps_shared sh;
+    memset(&sh, 0, sizeof(sh));
+    assert(pthread_mutex_init(&sh.gps_mtx, NULL) == 0);
+    rw_gps_state_reset(&sh.st);
+    rw_gps_ring_reset(&sh.ring);
+    sh.st.transport_bound = true;
+    rw_gps_state_on_qrtr_server(&sh.st, 16u, 2u, 0u, 135u);
+    sh.mono_ms = 1000ULL;
+
+    pthread_t th[4];
+    struct tsan_gps_worker_arg args[4];
+    for (uint32_t i = 0u; i < 4u; i++) {
+        args[i].sh = &sh;
+        args[i].tid = i;
+        args[i].iters = 6250u; /* 4 threads x 6,250 = 25,000 concurrent TSan steps */
+        assert(pthread_create(&th[i], NULL, tsan_gps_worker, &args[i]) == 0);
+    }
+    for (uint32_t i = 0u; i < 4u; i++) {
+        assert(pthread_join(th[i], NULL) == 0);
+    }
+    __atomic_store_n(&sh.quiesced, 0u, __ATOMIC_RELEASE);
+    assert(!sh.st.lun5_touched);
+    assert(sh.ops_done[0] + sh.ops_done[1] + sh.ops_done[2] + sh.ops_done[3] == 25000u);
+    assert(sh.rx_fed >= 4000u && sh.probes_fmt == 6250u);
+    pthread_mutex_destroy(&sh.gps_mtx);
+    printf("WAVE17_GPS_TSAN_4T_25K_PASS: steps=25000 threads=4 rx_fed=%u ev_pop=%u nmea_pop=%u probes=%u\n",
+           sh.rx_fed, sh.ev_popped, sh.nmea_popped, sh.probes_fmt);
+    return 0;
+}
+"""
+
 
 def check_pure_lf() -> None:
     print("[1/7] Checking pure LF (CR=0) across GNSS/location owned files...")
@@ -1680,7 +1963,8 @@ def check_static_invariants() -> None:
     assert "st->lun5_touched = false;" in src_c
     assert "void\nredwood_gps_quiesce(void)" in src_c
     assert '"redwood-gps"' in src_c
-    print("  PASS: 0 FP types, 0 __uint128_t, 0 UFS/LUN5/heap/MMIO calls, /dev/redwood-gps + read-only probe + lockless quiesce")
+    assert "lck_mtx_lock(&gps_lock);\n\tval = g_gps_ctrl_mode;\n\tlck_mtx_unlock(&gps_lock);" in src_c
+    print("  PASS: 0 FP types, 0 __uint128_t, 0 UFS/LUN5/heap/MMIO calls, /dev/redwood-gps + read-only probe + lockless quiesce + locked ctrl read")
 
 
 def pick_host_cc() -> str | None:
@@ -1742,6 +2026,32 @@ def check_asan_ubsan_c_tests() -> None:
         if run2.returncode != 0 or "GPS_USERLAND_HOST_TESTS_PASS" not in run2.stdout:
             print("STDOUT:\n" + run2.stdout + "\nSTDERR:\n" + run2.stderr)
             raise AssertionError(f"userland host C test execution failed (rc={run2.returncode})")
+
+        # 3b2. Wave 17: 4-thread ThreadSanitizer (-fsanitize=thread,undefined) 25,000-step concurrency stress
+        h_tsan = td_p / "harness_gps_tsan.c"
+        h_tsan.write_text(C_TSAN_GPS_HARNESS, encoding="utf-8")
+        e_tsan = td_p / "gps_tsan_test"
+        cmd_tsan = [
+            cc, "-std=c11", "-O2", "-g",
+            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+            "-fsanitize=thread,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+            "-pthread",
+            "-I", str(GPS_H.parent),
+            str(GPS_C), str(h_tsan), "-o", str(e_tsan), "-lm",
+        ]
+        res_ts = subprocess.run(cmd_tsan, capture_output=True, text=True)
+        if res_ts.returncode != 0:
+            print("GPS TSAN COMPILE STDERR:\n" + res_ts.stderr)
+            raise AssertionError(f"gps TSan C test compile failed (rc={res_ts.returncode})")
+        ts_env = dict(os.environ)
+        ts_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        run_ts = subprocess.run([str(e_tsan)], capture_output=True, text=True, env=ts_env)
+        if run_ts.returncode != 0 or "WAVE17_GPS_TSAN_4T_25K_PASS" not in run_ts.stdout:
+            print("GPS TSAN STDOUT:\n" + run_ts.stdout + "\nGPS TSAN STDERR:\n" + run_ts.stderr)
+            raise AssertionError(f"gps 4-thread TSan stress failed (rc={run_ts.returncode})")
+        for line in run_ts.stdout.splitlines():
+            if line.startswith("WAVE17_"):
+                print("  " + line)
 
         # 3c. Wave 7-8 C -> Python E2E verification (single + multi-sample indoor->outdoor soak + HTML/MD)
         gps_fix_line = next(

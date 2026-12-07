@@ -2610,6 +2610,7 @@ redwood_gps_init(void)
 		    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0644,
 		        "redwood-gps") != NULL) {
 			g_gps_devfs_ready = true;
+			printf("redwood-gps: /dev/redwood-gps ready (qmi_loc=svc16, lun5_writes=0)\n");
 		}
 	}
 	lck_mtx_unlock(&gps_lock);
@@ -2788,9 +2789,14 @@ static int
 sysctl_nx789j_gps_ctrl(__unused struct sysctl_oid *oidp, __unused void *arg1,
     __unused int arg2, struct sysctl_req *req)
 {
-	int val = g_gps_ctrl_mode;
-	int err = sysctl_io_number(req, val, sizeof(val), &val, NULL);
+	int val;
+	int err;
 
+	lck_mtx_lock(&gps_lock);
+	val = g_gps_ctrl_mode;
+	lck_mtx_unlock(&gps_lock);
+
+	err = sysctl_io_number(req, val, sizeof(val), &val, NULL);
 	if (err != 0 || req->newptr == USER_ADDR_NULL) {
 		return err;
 	}

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -764,6 +765,318 @@ int main(void) {
 }
 """
 
+C_TSAN_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "redwood_fingerprint.h"
+#include "redwood_bio_hal.h"
+
+struct tsan_fp_hw {
+    bool     pwr_on;
+    bool     rst_high;
+    bool     irq_low;
+    bool     panel_off;
+    uint32_t dbv;
+    uint32_t probe_calls;
+};
+
+static void ts_set_pwr(void *ctx, bool on) { ((struct tsan_fp_hw *)ctx)->pwr_on = on; }
+static void ts_set_rst(void *ctx, bool hi) { ((struct tsan_fp_hw *)ctx)->rst_high = hi; }
+static bool ts_read_irq(void *ctx) { return ((struct tsan_fp_hw *)ctx)->irq_low; }
+static void ts_delay_ms(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
+static bool ts_panel_off(void *ctx) { return ((struct tsan_fp_hw *)ctx)->panel_off; }
+static uint32_t ts_get_dbv(void *ctx) { return ((struct tsan_fp_hw *)ctx)->dbv; }
+static bool ts_set_dbv(void *ctx, uint32_t dbv) { ((struct tsan_fp_hw *)ctx)->dbv = dbv; return true; }
+
+static bool ts_scm_avail(void *ctx, uint32_t fn_id) {
+    struct tsan_fp_hw *h = (struct tsan_fp_hw *)ctx;
+    h->probe_calls++;
+    return (fn_id == RW_FP_QCOM_SMC_SHM_ENABLE ||
+            fn_id == RW_FP_QCOM_SMC_SHM_DELETE ||
+            fn_id == RW_FP_QCOM_SMC_SHM_CREATE);
+}
+
+static bool ts_scm_probe_ex(void *ctx, uint32_t fn_id,
+    int32_t *raw_rc_out, int64_t *res_a1_out, uint64_t *res_a2_out) {
+    struct tsan_fp_hw *h = (struct tsan_fp_hw *)ctx;
+    h->probe_calls++;
+    if (fn_id == RW_FP_QCOM_SMC_SMCINVOKE_V2_64) {
+        if (raw_rc_out) *raw_rc_out = 0;
+        if (res_a1_out) *res_a1_out = -22;
+        if (res_a2_out) *res_a2_out = 0u;
+        return true;
+    }
+    if (raw_rc_out) *raw_rc_out = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+    if (res_a1_out) *res_a1_out = 0;
+    if (res_a2_out) *res_a2_out = 0u;
+    return false;
+}
+
+static const struct rw_fp_hw_ops k_tsan_hw_ops = {
+    .gpio_set_pwr             = ts_set_pwr,
+    .gpio_set_rst             = ts_set_rst,
+    .gpio_read_irq_low        = ts_read_irq,
+    .delay_ms                 = ts_delay_ms,
+    .panel_is_off             = ts_panel_off,
+    .panel_get_dbv            = ts_get_dbv,
+    .panel_set_dbv            = ts_set_dbv,
+    .scm_is_call_avail        = ts_scm_avail,
+    .scm_probe_qtee_invoke_ex = ts_scm_probe_ex,
+};
+
+struct tsan_qsee {
+    bool     loaded;
+    bool     next_match;
+    uint32_t next_id;
+    uint32_t auth_cnt;
+};
+
+static bool ts_qsee_loaded(void *ctx) { return ((struct tsan_qsee *)ctx)->loaded; }
+static int ts_qsee_auth(void *ctx, uint32_t *out_id, uint32_t *out_conf) {
+    struct tsan_qsee *q = (struct tsan_qsee *)ctx;
+    q->auth_cnt++;
+    if (q->next_match) {
+        *out_id = q->next_id;
+        *out_conf = 95u;
+        return 0;
+    }
+    *out_id = 0u;
+    *out_conf = 10u;
+    return -1;
+}
+static void ts_qsee_cancel(void *ctx) { (void)ctx; }
+
+static const struct rw_bio_qsee_ops k_tsan_qsee_ops = {
+    .is_ta_loaded       = ts_qsee_loaded,
+    .authenticate_local = ts_qsee_auth,
+    .cancel             = ts_qsee_cancel,
+};
+
+static void ts_bio_cb(void *ctx, enum rw_bio_bk_event evt, const struct rw_bio_match_result *m) {
+    uint32_t *cnt = (uint32_t *)ctx;
+    (void)evt;
+    (void)m;
+    (*cnt)++;
+}
+
+static uint64_t tsan_rng(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+struct tsan_fp_shared {
+    pthread_mutex_t    fp_mtx;
+    pthread_mutex_t    hal_mtx;
+    uint32_t           quiesced; /* lockless atomic mirroring XNU g_fp_quiesced */
+    struct rw_fp_state st;
+    struct rw_fp_ring  ring;
+    struct tsan_fp_hw  hw;
+    struct rw_bio_hal  hal;
+    struct tsan_qsee   qsee;
+    uint32_t           cb_events;
+    uint64_t           mono_ms;
+    uint32_t           ops_done[4];
+    uint32_t           tz_denies;
+    uint32_t           sep_denies;
+    uint32_t           evts_popped;
+    uint32_t           probes_fmt;
+};
+
+struct tsan_worker_arg {
+    struct tsan_fp_shared *sh;
+    uint32_t               tid;
+    uint32_t               iters;
+};
+
+static void *tsan_fp_worker(void *arg) {
+    struct tsan_worker_arg *wa = (struct tsan_worker_arg *)arg;
+    struct tsan_fp_shared *sh = wa->sh;
+    uint64_t rng = 0x5A17F1B020260000ULL ^ ((uint64_t)(wa->tid + 1u) * 0x9E3779B97F4A7C15ULL);
+    uint32_t local_tz = 0u, local_sep = 0u, local_pop = 0u, local_fmt = 0u;
+
+    for (uint32_t step = 0u; step < wa->iters; step++) {
+        uint64_t r = tsan_rng(&rng);
+        uint32_t q = __atomic_load_n(&sh->quiesced, __ATOMIC_ACQUIRE);
+
+        if (wa->tid == 0u) {
+            /* Producer: GT9916 UFP touch + poll watchdog + TZ SPI denial */
+            pthread_mutex_lock(&sh->fp_mtx);
+            sh->mono_ms += 10ULL + (r % 180ULL);
+            uint64_t now = sh->mono_ms;
+            if (q == 0u) {
+                uint32_t act = (uint32_t)((r >> 8) % 5u);
+                if (act < 2u) {
+                    bool down = ((r >> 16) % 3u) != 0u;
+                    uint16_t x = (uint16_t)(520u + ((r >> 20) % 200u));
+                    uint16_t y = (uint16_t)(1930u + ((r >> 28) % 200u));
+                    uint16_t maj = (uint16_t)((r >> 36) % 80u);
+                    (void)rw_fp_on_touch(&sh->st, &sh->ring, &k_tsan_hw_ops, &sh->hw, x, y, maj, down, now, now);
+                } else if (act < 4u) {
+                    sh->hw.panel_off = ((r >> 16) & 3u) == 0u;
+                    sh->hw.irq_low = ((r >> 18) & 1u) != 0u;
+                    if (((r >> 20) & 7u) == 0u) {
+                        sh->mono_ms += 1600ULL;
+                        now = sh->mono_ms;
+                    }
+                    (void)rw_fp_poll_tick(&sh->st, &sh->ring, &k_tsan_hw_ops, &sh->hw, now, now);
+                    if (sh->hw.panel_off) {
+                        assert(!sh->st.hbm_active);
+                    }
+                } else {
+                    assert(rw_fp_probe_spi_boundary(&sh->st, &sh->ring, now, now) == EACCES);
+                    local_tz++;
+                }
+            }
+            assert(sh->st.spi_tz_exclusive);
+            pthread_mutex_unlock(&sh->fp_mtx);
+        } else if (wa->tid == 1u) {
+            /* Control: power, HBM policy, SPI clk bracketing, QTEE V2 probe & writer cleanup */
+            pthread_mutex_lock(&sh->fp_mtx);
+            sh->mono_ms += 5ULL + (r % 60ULL);
+            uint64_t now = sh->mono_ms;
+            if (q == 0u) {
+                uint32_t act = (uint32_t)((r >> 8) % 6u);
+                if (act == 0u) {
+                    bool on = ((r >> 16) & 1u) != 0u;
+                    assert(rw_fp_power_ctrl(&sh->st, &sh->ring, &k_tsan_hw_ops, &sh->hw, on, now, now) == 0);
+                } else if (act == 1u) {
+                    bool en = ((r >> 16) & 1u) != 0u;
+                    uint32_t max_ms = (uint32_t)((r >> 20) % 4000u);
+                    assert(rw_fp_set_hbm_policy(&sh->st, en, max_ms) == 0);
+                    assert(sh->st.hbm_max_pulse_ms >= 100u && sh->st.hbm_max_pulse_ms <= RW_FP_HBM_MAX_MS);
+                } else if (act == 2u || act == 3u) {
+                    bool en = ((r >> 16) & 1u) != 0u;
+                    int rc = rw_fp_spi_clk_ctrl(&sh->st, en);
+                    assert(rc == 0 || rc == ENODEV || rc == EBUSY);
+                } else if (act == 4u) {
+                    struct redwood_fp_qtee_caps qc;
+                    rw_fp_probe_qtee_caps(&sh->st, &k_tsan_hw_ops, &sh->hw, &qc);
+                    assert(qc.probed == 1u && qc.smcinvoke_avail == 1u && qc.shm_bridge_avail == 1u);
+                    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_V2_64);
+                    assert(qc.sep_apple_pay_supported == 0u && qc.dma_max_phys_addr == 0xFFFFFFFFULL);
+                } else {
+                    rw_fp_release_writer_cleanup(&sh->st, &sh->ring, &k_tsan_hw_ops, &sh->hw, now, now);
+                    assert(!sh->st.hbm_active && sh->st.spi_clk_refcnt == 0u);
+                }
+            }
+            assert(sh->st.spi_clk_enable_count >= sh->st.spi_clk_disable_count);
+            assert((sh->st.spi_clk_enable_count - sh->st.spi_clk_disable_count) == sh->st.spi_clk_refcnt);
+            pthread_mutex_unlock(&sh->fp_mtx);
+        } else if (wa->tid == 2u) {
+            /* Multi-PID /dev/redwood-fp ring reader -> BiometricKit HAL + SEP redline guard */
+            struct redwood_fp_event evs[4];
+            uint32_t got = 0u;
+            int32_t pid = (int32_t)(100 + ((r >> 8) % 6u));
+            pthread_mutex_lock(&sh->fp_mtx);
+            if (((r >> 16) & 7u) == 0u) {
+                rw_fp_ring_release_pid(&sh->ring, pid);
+            } else if (rw_fp_ring_has_pending_for_pid(&sh->ring, pid)) {
+                while (got < 4u && rw_fp_ring_pop_for_pid(&sh->ring, pid, &evs[got])) {
+                    assert(evs[got].magic == RW_FP_EVENT_MAGIC && evs[got].version == RW_FP_EVENT_VERSION);
+                    got++;
+                }
+            }
+            pthread_mutex_unlock(&sh->fp_mtx);
+
+            pthread_mutex_lock(&sh->hal_mtx);
+            assert(rw_bio_hal_start_operation(&sh->hal, RW_BIO_PURPOSE_APPLE_PAY) == RW_BIO_ERR_SEP_REQUIRED);
+            local_sep++;
+            if (sh->hal.locked_out) {
+                rw_bio_hal_clear_lockout_after_passcode(&sh->hal);
+            }
+            sh->qsee.next_match = ((r >> 20) & 1u) != 0u;
+            sh->qsee.next_id = 1u + (uint32_t)((r >> 22) % 3u);
+            if (sh->hal.active_purpose == RW_BIO_PURPOSE_NONE) {
+                (void)rw_bio_hal_start_operation(&sh->hal, RW_BIO_PURPOSE_LOCAL_UNLOCK);
+            }
+            for (uint32_t k = 0u; k < got; k++) {
+                (void)rw_bio_hal_consume_fp_event(&sh->hal, &evs[k]);
+                local_pop++;
+            }
+            pthread_mutex_unlock(&sh->hal_mtx);
+        } else {
+            /* Read-only sysctl hw.nx789j_fp_probe + state ioctl + lockless quiesce pulse */
+            char pbuf[512];
+            struct redwood_fp_ioctl_state ist;
+            struct redwood_fp_caps caps;
+            rw_fp_fill_caps(&caps);
+            assert(caps.sep_apple_pay_supported == 0u && caps.spi_boundary == RW_FP_BOUNDARY_TZ_EXCLUSIVE);
+
+            if ((step % 500u) == 250u) {
+                __atomic_store_n(&sh->quiesced, 1u, __ATOMIC_RELEASE);
+            } else if ((step % 500u) == 260u) {
+                __atomic_store_n(&sh->quiesced, 0u, __ATOMIC_RELEASE);
+            }
+
+            pthread_mutex_lock(&sh->fp_mtx);
+            size_t n = rw_fp_format_probe(&sh->st, pbuf, sizeof(pbuf));
+            rw_fp_fill_state(&sh->st, &ist);
+            assert(n > 60u && n < sizeof(pbuf));
+            assert(strstr(pbuf, "sep_apple_pay=0") != NULL);
+            assert(strstr(pbuf, "spi_boundary=tz_exclusive") != NULL);
+            assert(sh->st.spi_tz_exclusive && ist.tz_spi_denied_count == sh->st.tz_spi_denied_count);
+            pthread_mutex_unlock(&sh->fp_mtx);
+            local_fmt++;
+        }
+    }
+
+    pthread_mutex_lock(&sh->fp_mtx);
+    sh->ops_done[wa->tid] = wa->iters;
+    sh->tz_denies += local_tz;
+    sh->sep_denies += local_sep;
+    sh->evts_popped += local_pop;
+    sh->probes_fmt += local_fmt;
+    pthread_mutex_unlock(&sh->fp_mtx);
+    return NULL;
+}
+
+int main(void) {
+    struct tsan_fp_shared sh;
+    memset(&sh, 0, sizeof(sh));
+    assert(pthread_mutex_init(&sh.fp_mtx, NULL) == 0);
+    assert(pthread_mutex_init(&sh.hal_mtx, NULL) == 0);
+    rw_fp_state_reset(&sh.st);
+    rw_fp_ring_reset(&sh.ring);
+    sh.hw.dbv = 0x0400u;
+    sh.qsee.loaded = true;
+    sh.mono_ms = 1000ULL;
+    rw_bio_hal_init(&sh.hal, NULL, ts_bio_cb, &sh.cb_events);
+    rw_bio_hal_attach_qsee(&sh.hal, &k_tsan_qsee_ops, &sh.qsee);
+
+    pthread_t th[4];
+    struct tsan_worker_arg args[4];
+    for (uint32_t i = 0u; i < 4u; i++) {
+        args[i].sh = &sh;
+        args[i].tid = i;
+        args[i].iters = 6250u; /* 4 threads x 6,250 = 25,000 concurrent TSan steps */
+        assert(pthread_create(&th[i], NULL, tsan_fp_worker, &args[i]) == 0);
+    }
+    for (uint32_t i = 0u; i < 4u; i++) {
+        assert(pthread_join(th[i], NULL) == 0);
+    }
+    __atomic_store_n(&sh.quiesced, 0u, __ATOMIC_RELEASE);
+    rw_fp_release_writer_cleanup(&sh.st, &sh.ring, &k_tsan_hw_ops, &sh.hw, sh.mono_ms + 10ULL, sh.mono_ms + 10ULL);
+    assert(!sh.st.hbm_active && sh.st.spi_clk_refcnt == 0u && sh.st.spi_tz_exclusive);
+    assert(sh.ops_done[0] + sh.ops_done[1] + sh.ops_done[2] + sh.ops_done[3] == 25000u);
+    assert(sh.tz_denies >= 500u && sh.sep_denies == 6250u && sh.probes_fmt == 6250u);
+    pthread_mutex_destroy(&sh.hal_mtx);
+    pthread_mutex_destroy(&sh.fp_mtx);
+    printf("WAVE17_FP_TSAN_4T_25K_PASS: steps=25000 threads=4 tz_den=%u sep_den=%u popped=%u probes=%u\n",
+           sh.tz_denies, sh.sep_denies, sh.evts_popped, sh.probes_fmt);
+    return 0;
+}
+"""
+
 
 def check_pure_lf() -> None:
     print("[1/5] Checking pure LF (CR=0) across fingerprint/biometric owned files...")
@@ -793,6 +1106,7 @@ def check_static_invariants() -> None:
     assert "void\nredwood_fingerprint_quiesce(void)" in src_c
     assert "(fflag & FWRITE) == 0" in src_c, "mutating fp_dev_ioctl commands must enforce FWRITE permission"
     assert "FlushPoC_DcacheRegion(" in src_c and "kvtophys(" in src_c, "nargs>3 SCM probe must clean low-4G ext_args PA"
+    assert "const bool is_smc64 = (fn_id & 0x40000000u) != 0u;" in src_c, "SMC64 nargs=4 must accept 64-bit kernel ext_pa (>4GiB on SM8750)"
     assert "register uint64_t x5 __asm__(\"x5\") = ext_pa;" in src_c, "QTEE SMCINVOKE nargs=4 must pass ext_pa in x5 (never 0)"
     assert "RW_FP_QCOM_SMC_SMCINVOKE_V2_64" in src_c
     assert "RW_BIO_ERR_SEP_REQUIRED" in hal_c
@@ -843,7 +1157,37 @@ def check_asan_ubsan_c_tests() -> None:
         if run.returncode != 0 or "FP_HOST_C_TESTS_ALL_PASS" not in run.stdout:
             print("STDOUT:\n" + run.stdout + "\nSTDERR:\n" + run.stderr)
             raise AssertionError(f"fingerprint host C test execution failed (rc={run.returncode})")
-    print("  PASS: ASan+UBSan fingerprint + BiometricKit HAL unit tests 100% passed")
+        for line in run.stdout.splitlines():
+            if line.startswith(("WAVE13_", "WAVE16_")):
+                print("  " + line)
+
+        # Wave 17: 4-thread ThreadSanitizer (-fsanitize=thread,undefined) 25,000-step concurrency stress
+        h_tsan = td_p / "harness_tsan.c"
+        h_tsan.write_text(C_TSAN_HARNESS, encoding="utf-8")
+        exe_tsan = td_p / "fp_tsan_test"
+        cmd_tsan = [
+            cc, "-std=c11", "-O2", "-g",
+            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+            "-fsanitize=thread,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+            "-pthread",
+            "-I", str(FP_H.parent),
+            "-I", str(HAL_H.parent),
+            str(FP_C), str(HAL_C), str(h_tsan), "-o", str(exe_tsan),
+        ]
+        res_ts = subprocess.run(cmd_tsan, capture_output=True, text=True)
+        if res_ts.returncode != 0:
+            print("FP TSAN COMPILE STDERR:\n" + res_ts.stderr)
+            raise AssertionError(f"fingerprint TSan C test compile failed (rc={res_ts.returncode})")
+        ts_env = dict(os.environ)
+        ts_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        run_ts = subprocess.run([str(exe_tsan)], capture_output=True, text=True, env=ts_env)
+        if run_ts.returncode != 0 or "WAVE17_FP_TSAN_4T_25K_PASS" not in run_ts.stdout:
+            print("TSAN STDOUT:\n" + run_ts.stdout + "\nTSAN STDERR:\n" + run_ts.stderr)
+            raise AssertionError(f"fingerprint 4-thread TSan stress failed (rc={run_ts.returncode})")
+        for line in run_ts.stdout.splitlines():
+            if line.startswith("WAVE17_"):
+                print("  " + line)
+    print("  PASS: ASan+UBSan + 4-thread TSan+UBSan (25k) fingerprint + BiometricKit HAL tests 100% passed")
 
 
 def check_xnu_shadow_compile() -> None:
