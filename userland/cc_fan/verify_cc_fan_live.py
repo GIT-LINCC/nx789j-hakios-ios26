@@ -52,8 +52,10 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import html
+import io
 import json
 import re
 import shutil
@@ -3136,6 +3138,71 @@ def compute_wave_trend(entries: list[tuple[str, dict[str, Any]]]) -> dict[str, A
     }
 
 
+TREND_CSV_COLUMNS = (
+    "wave",
+    "schema",
+    "verdict",
+    "checks_passed",
+    "checks_failed",
+    "pass_rate_pct",
+    "spmi_errors",
+    "dark_pause",
+    "broken",
+    "duty",
+    "rpm",
+    "rpm_efficiency",
+    "spin_min",
+    "soc_dc",
+    "batt_dc",
+    "batt_soc",
+)
+
+
+def _natural_wave_sort_key(path: Path) -> tuple[tuple[int, int | str], ...]:
+    """Natural alphanumeric sort key so `v58-wave6` < `v58-wave7` < `v58-wave10` (Wave 26)."""
+    parts = re.split(r"(\d+)", path.stem.lower())
+    out: list[tuple[int, int | str]] = []
+    for tok in parts:
+        if not tok:
+            continue
+        if tok.isdigit():
+            out.append((0, int(tok)))
+        else:
+            out.append((1, tok))
+    return tuple(out)
+
+
+def load_trend_dir_entries(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    """Strictly read-only natural-order discovery of >=2 fan verdict JSONs inside `trend_dir` (Wave 26)."""
+    if not trend_dir.is_dir():
+        raise FileNotFoundError(f"--trend-dir directory not found: {trend_dir}")
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for fp in sorted(trend_dir.glob("*.json"), key=_natural_wave_sort_key):
+        if fp.is_symlink() or not fp.is_file() or fp.name == "bundle_manifest.json":
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(obj, dict) and str(obj.get("schema", "")) in VALID_COMPARE_SCHEMAS:
+            entries.append((fp.stem, obj))
+    if len(entries) < 2:
+        raise ValueError(f"--trend-dir {trend_dir} contains fewer than 2 valid fan verdict JSONs (found {len(entries)})")
+    return entries
+
+
+def render_trend_csv(verdict: dict[str, Any]) -> str:
+    """Render pure-LF RFC-4180 CSV trend ledger from a `nx789j.fan.trend.v1` verdict (Wave 26)."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(TREND_CSV_COLUMNS)
+    for row in verdict.get("rows") or []:
+        if not isinstance(row, dict):
+            continue
+        writer.writerow(["" if row.get(col) is None else row.get(col) for col in TREND_CSV_COLUMNS])
+    return buf.getvalue()
+
+
 def run_offline_trend_suite() -> dict[str, Any]:
     """Deterministic offline multi-wave trend suite (`nx789j.fan.trend.v1`, Wave 23)."""
     import copy
@@ -4211,6 +4278,7 @@ def _write_optional_outputs(
     json_out: str | None,
     report_html: str | None,
     report_md: str | None,
+    csv_out: str | None = None,
 ) -> str:
     out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
     if json_out:
@@ -4219,11 +4287,13 @@ def _write_optional_outputs(
         Path(report_html).write_text(render_report_html(verdict, report_samples), encoding="utf-8", newline="\n")
     if report_md:
         Path(report_md).write_text(render_report_markdown(verdict, report_samples), encoding="utf-8", newline="\n")
+    if csv_out:
+        Path(csv_out).write_text(render_trend_csv(verdict), encoding="utf-8", newline="\n")
     return out_s
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-25).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-26).")
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
         "--offline-fixture",
@@ -4260,6 +4330,11 @@ def main(argv: list[str] | None = None) -> int:
         nargs="+",
         metavar="WAVE_JSON",
         help="Read-only multi-wave 3-way trend evolution across >=2 wave verdicts (`nx789j.fan.trend.v1`, exit code 2 on regression).",
+    )
+    src.add_argument(
+        "--trend-dir",
+        metavar="DIR",
+        help="Strictly read-only natural-order discovery of >=2 wave verdict JSONs in DIR for trend evolution (`nx789j.fan.trend.v1`).",
     )
     src.add_argument(
         "--verify-bundle",
@@ -4316,6 +4391,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", help="Optional path to write the strict JSON verdict.")
     ap.add_argument("--report-html", help="Optional path to write standalone offline HTML report with inline dual-axis SVG.")
     ap.add_argument("--report-md", help="Optional path to write GitHub-Flavored Markdown verification report.")
+    ap.add_argument("--csv-out", help="Optional path to write pure-LF RFC-4180 CSV ledger for --trend / --trend-dir / trend-all.")
     ap.add_argument(
         "--export-bundle",
         metavar="DIR",
@@ -4436,6 +4512,11 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(f"--trend input {p_str} must be a JSON object")
                 entries.append((p.stem, obj))
             verdict = compute_wave_trend(entries)
+        elif args.trend_dir is not None:
+            entries = load_trend_dir_entries(Path(args.trend_dir))
+            verdict = compute_wave_trend(entries)
+            verdict["mode"] = "trend-dir"
+            verdict["trend_dir"] = str(args.trend_dir)
         elif args.com7:
             used_com7 = True
             verdict = run_com7_live(
@@ -4475,14 +4556,14 @@ def main(argv: list[str] | None = None) -> int:
             verdict["com7_transport"] = _make_com7_transport_summary(
                 args.com7_retries, args.com7_retry_delay_ms, com7_retry_stats
             )
-        out_s = _write_optional_outputs(verdict, report_samples, args.json_out, args.report_html, args.report_md)
+        out_s = _write_optional_outputs(verdict, report_samples, args.json_out, args.report_html, args.report_md, args.csv_out)
         sys.stdout.write(out_s)
         return 2
 
     if args.export_bundle:
         export_verification_bundle(Path(args.export_bundle), verdict, report_samples)
 
-    out_s = _write_optional_outputs(verdict, report_samples, args.json_out, args.report_html, args.report_md)
+    out_s = _write_optional_outputs(verdict, report_samples, args.json_out, args.report_html, args.report_md, args.csv_out)
     sys.stdout.write(out_s)
     v_state = verdict.get("verdict")
     if v_state == "PASS":

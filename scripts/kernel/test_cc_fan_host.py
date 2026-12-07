@@ -62,6 +62,7 @@ def extract_between(text: str, start_marker: str, end_marker: str) -> str:
 HOST_C_HARNESS_TEMPLATE = r"""
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2033,6 +2034,249 @@ static void test_wave24_efficiency_and_rpm_per_pct(void) {
     assert(strcmp(rw_fan_efficiency_grade(&t), "FAULT") == 0);
 }
 
+/* ---- Wave-26: 4-thread concurrent read-only telemetry & thermal control 50,000-op race stress ---- */
+static pthread_mutex_t g_w26_mtx = PTHREAD_MUTEX_INITIALIZER;
+static char g_w26_stats[384];
+static int g_w26_req_auto = 2;
+static int g_w26_req_manual = 0;
+static bool g_w26_req_off_reset = false;
+static uint32_t g_w26_ops[4];
+
+static void *w26_writer_thread(void *arg) {
+    (void)arg;
+    int ema_batt = 340;
+    int ema_soc = 520;
+    bool batt_act = false;
+    bool soc_act = false;
+    bool low_batt_cap = false;
+    struct fan_stall_fsm_w7 st;
+    struct fan_wear_w8 wr;
+    struct fan_thrash_w8 th;
+    memset(&st, 0, sizeof(st));
+    memset(&wr, 0, sizeof(wr));
+    memset(&th, 0, sizeof(th));
+
+    int active_duty = 0;
+    uint32_t starts = 0u;
+    uint32_t stops = 0u;
+    uint64_t sim_ms = 2000ULL;
+    uint32_t rng = 0x26C0FFEEu;
+
+    for (unsigned step = 0u; step < 12500u; step++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        uint32_t r2 = rng * 2654435761u;
+        sim_ms += 500ULL;
+
+        int auto_mode, manual;
+        bool req_reset;
+        assert(pthread_mutex_lock(&g_w26_mtx) == 0);
+        auto_mode = g_w26_req_auto;
+        manual = g_w26_req_manual;
+        req_reset = g_w26_req_off_reset;
+        g_w26_req_off_reset = false;
+        assert(pthread_mutex_unlock(&g_w26_mtx) == 0);
+
+        if (req_reset && st.stalled) {
+            fan_stall_reset_w7(&st, true);
+        }
+        int raw_soc = 420 + (int)(r2 % 480u);
+        int raw_batt = 320 + (int)((r2 >> 8) % 130u);
+        int batt_soc = 10 + (int)((r2 >> 16) % 86u);
+        bool chgr = ((r2 >> 24) & 3u) == 0u;
+
+        ema_soc = fan_temp_ema_step_w6(ema_soc, raw_soc, -200, 1300, 860);
+        ema_batt = fan_temp_ema_step_w6(ema_batt, raw_batt, -200, 900, 440);
+        bool urgent = (ema_soc >= 860) || (ema_batt >= 440);
+        int ad = (auto_mode > 0)
+            ? fan_adaptive_thermal_duty_w6(auto_mode, ema_batt, ema_soc, chgr, (ema_batt >= 450) ? 2 : 1, &batt_act, &soc_act)
+            : 0;
+        int ad_capped = (auto_mode > 0)
+            ? fan_low_batt_cap_w9(ad, batt_soc, chgr, urgent, &low_batt_cap)
+            : 0;
+        int want = fan_effective_duty_v54(manual, auto_mode, ad_capped);
+        if (st.stalled) want = 0;
+        if (active_duty == 0 && want > 0) {
+            if (fan_thrash_check_start_w8(&th, sim_ms, urgent) > 0u) want = 0;
+        }
+        bool imm_off = (manual == 0 && auto_mode == 0) || st.stalled;
+        int next_duty = fan_acoustic_ramp_step_w11(active_duty, want, auto_mode, manual, imm_off, urgent);
+        if (active_duty == 0 && next_duty > 0) {
+            starts++;
+            fan_thrash_record_start_w8(&th, sim_ms);
+        } else if (active_duty > 0 && next_duty == 0) {
+            stops++;
+            fan_thrash_on_stop_w8(&th, sim_ms);
+        }
+        active_duty = next_duty;
+
+        uint32_t rpm = 0u;
+        if (active_duty > 0) {
+            fan_wear_accum_spin_ns_w8(&wr, 500ULL * 1000000ULL);
+            bool sim_jam = ((step % 503u) == 0u);
+            bool sim_dust = (!sim_jam && (step % 97u) == 0u);
+            rpm = sim_jam ? 0u : (sim_dust ? (uint32_t)(active_duty * 72) : (uint32_t)(active_duty * 215));
+            enum fan_stall_action_w7 act = fan_stall_on_tach_w7(&st, active_duty, rpm);
+            if (act == FAN_STALL_ACT_FAIL_CLOSED) {
+                active_duty = 0;
+                rpm = 0u;
+                stops++;
+                fan_thrash_on_stop_w8(&th, sim_ms);
+            } else {
+                (void)fan_wear_on_tach_w8(&wr, active_duty, rpm, active_duty != want, act == FAN_STALL_ACT_KICK_RETRY);
+            }
+        }
+
+        char next_stats[384];
+        (void)snprintf(next_stats, sizeof(next_stats),
+            "ready=1 broken=0 duty=%d want=%d target=%d auto=%d auto_duty=%d running=%d "
+            "dark_pause=0 rpm=%u starts=%u stops=%u batt_dc=%d soc_dc=%d err=0 ramp=%d "
+            "chgr=%d stall=%d kicks=%u recov=%u degraded=%d spin_min=%u thrash=%u lowbatt=%d batt_soc=%d",
+            active_duty, want, manual, auto_mode, (auto_mode > 0 ? ad_capped : 0), active_duty > 0 ? 1 : 0,
+            rpm, starts, stops, ema_batt, ema_soc, (active_duty != want && active_duty > 0) ? 1 : 0,
+            chgr ? 1 : 0, st.stalled ? 1 : 0, st.total_kicks, st.total_recov,
+            wr.degraded ? 1 : 0, fan_wear_spin_minutes_w8(&wr), th.suppressed,
+            low_batt_cap ? 1 : 0, batt_soc);
+
+        assert(pthread_mutex_lock(&g_w26_mtx) == 0);
+        memcpy(g_w26_stats, next_stats, sizeof(g_w26_stats));
+        g_w26_ops[0]++;
+        assert(pthread_mutex_unlock(&g_w26_mtx) == 0);
+    }
+    return NULL;
+}
+
+static void *w26_ui_reader_thread(void *arg) {
+    (void)arg;
+    rw_fan_mode_t saved = RW_FAN_MODE_PERF;
+    uint32_t prev_starts = 0u;
+    uint32_t prev_stops = 0u;
+    uint32_t prev_spin = 0u;
+    uint32_t prev_kicks = 0u;
+
+    for (unsigned i = 0u; i < 12500u; i++) {
+        char snap[384];
+        assert(pthread_mutex_lock(&g_w26_mtx) == 0);
+        memcpy(snap, g_w26_stats, sizeof(snap));
+        assert(pthread_mutex_unlock(&g_w26_mtx) == 0);
+
+        rw_fan_telemetry_t t;
+        assert(rw_fan_parse_stats(snap, &t) && t.valid && t.ready && !t.dark_pause);
+        assert(t.starts >= t.stops);
+        assert(t.starts >= prev_starts && t.stops >= prev_stops);
+        assert(t.spin_minutes >= prev_spin && t.stall_kicks >= prev_kicks);
+        if (t.stalled) assert(t.duty == 0 && !t.running);
+        prev_starts = t.starts;
+        prev_stops = t.stops;
+        prev_spin = t.spin_minutes;
+        prev_kicks = t.stall_kicks;
+
+        rw_fan_mode_t m = rw_fan_classify_mode(&t);
+        saved = rw_fan_remember_on_mode(m, saved);
+        (void)rw_fan_next_toggle_mode(m, saved);
+
+        char cmp[64];
+        char exp[160];
+        rw_fan_format_compact_value(&t, (i & 1u) != 0u, cmp, sizeof(cmp));
+        rw_fan_format_expanded_subtitle(&t, (i & 1u) != 0u, exp, sizeof(exp));
+        assert(cmp[0] != '\0' && exp[0] != '\0');
+    }
+    assert(pthread_mutex_lock(&g_w26_mtx) == 0);
+    g_w26_ops[1] = 12500u;
+    assert(pthread_mutex_unlock(&g_w26_mtx) == 0);
+    return NULL;
+}
+
+static void *w26_cli_reader_thread(void *arg) {
+    (void)arg;
+    uint32_t prev_starts = 0u;
+    uint32_t prev_spin = 0u;
+
+    for (unsigned i = 0u; i < 12500u; i++) {
+        char snap[384];
+        assert(pthread_mutex_lock(&g_w26_mtx) == 0);
+        memcpy(snap, g_w26_stats, sizeof(snap));
+        assert(pthread_mutex_unlock(&g_w26_mtx) == 0);
+
+        rw_fan_telemetry_t t;
+        assert(rw_fan_parse_stats(snap, &t) && t.valid && t.ready && !t.dark_pause);
+        assert(t.starts >= t.stops && t.starts >= prev_starts && t.spin_minutes >= prev_spin);
+        prev_starts = t.starts;
+        prev_spin = t.spin_minutes;
+
+        char jbuf[1024];
+        char dbuf[768];
+        char ebuf[256];
+        rw_fan_format_json_report(&t, jbuf, sizeof(jbuf));
+        rw_fan_format_diag_report(&t, dbuf, sizeof(dbuf));
+        rw_fan_format_efficiency_report(&t, ebuf, sizeof(ebuf));
+        size_t jlen = strlen(jbuf);
+        assert(strncmp(jbuf, "{\"schema\":\"nx789j.fan.v1\",", 26) == 0);
+        assert(jlen > 40u && jbuf[jlen - 2] == '}' && jbuf[jlen - 1] == '\n');
+        assert(strstr(dbuf, "NX789J Cooling Fan Diagnostics") != NULL);
+        assert(strncmp(ebuf, "grade=", 6) == 0 && strstr(ebuf, "rpm_per_pct=") != NULL);
+        int x10 = rw_fan_rpm_per_pct_x10(&t);
+        if (t.duty > 0) assert(x10 >= 0);
+        else assert(x10 == -1);
+    }
+    assert(pthread_mutex_lock(&g_w26_mtx) == 0);
+    g_w26_ops[2] = 12500u;
+    assert(pthread_mutex_unlock(&g_w26_mtx) == 0);
+    return NULL;
+}
+
+static void *w26_mode_switch_thread(void *arg) {
+    (void)arg;
+    static const rw_fan_mode_t modes[6] = {
+        RW_FAN_MODE_OFF, RW_FAN_MODE_QUIET, RW_FAN_MODE_PERF,
+        RW_FAN_MODE_LOW, RW_FAN_MODE_MID, RW_FAN_MODE_MAX,
+    };
+    uint32_t rng = 0x5EED2626u;
+    for (unsigned i = 0u; i < 12500u; i++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        rw_fan_mode_t m = modes[rng % 6u];
+        int sa = -1, sd = -1;
+        bool df = false;
+        assert(rw_fan_mode_to_sysctls(m, &sa, &sd, &df));
+        const char *cli = rw_fan_mode_cli_name(m);
+        assert(cli != NULL);
+        const char *argv_m[2] = {"rw-fanctl", cli};
+        int pa = -1, pd = -1;
+        bool pdf = false;
+        assert(rw_fanctl_parse_args(2, argv_m, &pa, &pd, &pdf));
+        assert(pa == sa && pd == sd && pdf == df);
+
+        assert(pthread_mutex_lock(&g_w26_mtx) == 0);
+        g_w26_req_auto = sa;
+        g_w26_req_manual = sd;
+        if (m == RW_FAN_MODE_OFF) g_w26_req_off_reset = true;
+        g_w26_ops[3]++;
+        assert(pthread_mutex_unlock(&g_w26_mtx) == 0);
+    }
+    return NULL;
+}
+
+static void test_wave26_4thread_concurrent_telemetry_stress(void) {
+    memset(g_w26_ops, 0, sizeof(g_w26_ops));
+    g_w26_req_auto = 2;
+    g_w26_req_manual = 0;
+    g_w26_req_off_reset = false;
+    (void)snprintf(g_w26_stats, sizeof(g_w26_stats),
+        "ready=1 broken=0 duty=0 want=0 target=0 auto=0 auto_duty=0 running=0 "
+        "dark_pause=0 rpm=0 starts=0 stops=0 batt_dc=415 soc_dc=545 err=0 ramp=0 "
+        "chgr=0 stall=0 kicks=0 recov=0 degraded=0 spin_min=0 thrash=0 lowbatt=0 batt_soc=40");
+
+    pthread_t tids[4];
+    assert(pthread_create(&tids[0], NULL, w26_writer_thread, NULL) == 0);
+    assert(pthread_create(&tids[1], NULL, w26_ui_reader_thread, NULL) == 0);
+    assert(pthread_create(&tids[2], NULL, w26_cli_reader_thread, NULL) == 0);
+    assert(pthread_create(&tids[3], NULL, w26_mode_switch_thread, NULL) == 0);
+    for (int i = 0; i < 4; i++) {
+        assert(pthread_join(tids[i], NULL) == 0);
+    }
+    assert(g_w26_ops[0] == 12500u && g_w26_ops[1] == 12500u &&
+           g_w26_ops[2] == 12500u && g_w26_ops[3] == 12500u);
+}
+
 int main(void) {
     test_v54_kernel_policy();
     test_wave6_ema_and_adaptive_curve();
@@ -2047,6 +2291,7 @@ int main(void) {
     test_wave20_cc_ui_state_machine_fuzz();
     test_wave22_24h_long_soak_stress();
     test_wave24_efficiency_and_rpm_per_pct();
+    test_wave26_4thread_concurrent_telemetry_stress();
     test_stats_parsing();
     test_mode_transitions_and_sysctl_order();
     test_formatters();
@@ -2079,6 +2324,9 @@ def run_host_c_tests() -> tuple[list[tuple[str, str]], str, str]:
             "-O1", "-g",
             "-Wall", "-Wextra", "-Werror",
             "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=undefined",
+            "-fno-omit-frame-pointer",
+            "-pthread",
             "-I", str(CC_DIR),
             str(harness),
             "-o", str(exe),
@@ -2136,7 +2384,7 @@ def run_host_c_tests() -> tuple[list[tuple[str, str]], str, str]:
                 soak24h_lines.append(line)
         assert len(soak24h_lines) == 12, f"Expected 12 C->Python 24h long-soak NDJSON lines, got {len(soak24h_lines)}"
         soak24h_ndjson = "\n".join(soak24h_lines) + "\n"
-    print("[PASS] Host ASan+UBSan C tests (Wave-6..22 + 360k+ fuzz/24h long-soak + combined alarms/multi-size + RFC 8259 JSON + gate)")
+    print("[PASS] Host strict ASan+UBSan C tests (Wave-6..26 + 410k+ fuzz/24h soak/4-thread 50k race + RFC 8259 JSON + gate)")
     return e2e_blocks, series_ndjson, soak24h_ndjson
 
 
@@ -3545,6 +3793,59 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
         assert w23_chks.get("diag_json_parity") is True and "efficiency_json_parity" not in w23_chks
         assert vw23g["com7_transport"]["transient_retries_used"] == 0
 
+        # Wave-26: --trend-dir natural wave order discovery + pure-LF RFC-4180 --csv-out ledger
+        tdir = tdp / "trend_waves_dir"
+        tdir.mkdir()
+        (tdir / "v58-wave10.json").write_text(json.dumps(vw8) + "\n", encoding="utf-8", newline="\n")
+        (tdir / "v58-wave6.json").write_text(json.dumps(vw6) + "\n", encoding="utf-8", newline="\n")
+        (tdir / "v58-wave7.json").write_text(json.dumps(vw7) + "\n", encoding="utf-8", newline="\n")
+        # Non-verdict files in trend_dir MUST be skipped cleanly!
+        (tdir / "bundle_manifest.json").write_text('{"schema":"nx789j.fan.bundle_manifest.v1"}\n', encoding="utf-8", newline="\n")
+        (tdir / "notes.json").write_text('{"schema":"nx789j.fan.trend.v1"}\n', encoding="utf-8", newline="\n")
+        tdir_csv = tdp / "trend_dir.csv"
+        tdir_bundle = tdp / "bundle_trend_dir"
+        r_tdir = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--trend-dir", str(tdir),
+                "--csv-out", str(tdir_csv),
+                "--export-bundle", str(tdir_bundle),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_tdir.returncode == 0, f"--trend-dir failed:\n{r_tdir.stdout}\n{r_tdir.stderr}"
+        vtdir = json.loads(r_tdir.stdout)
+        assert vtdir["schema"] == "nx789j.fan.trend.v1" and vtdir["verdict"] == "PASS" and vtdir["mode"] == "trend-dir"
+        assert [r["wave"] for r in vtdir["rows"]] == ["v58-wave6", "v58-wave7", "v58-wave10"]
+        csv_raw = tdir_csv.read_bytes()
+        assert b"\r" not in csv_raw, "CR byte detected in --csv-out!"
+        csv_lines = csv_raw.decode("utf-8").splitlines()
+        assert len(csv_lines) == 4 and csv_lines[0].startswith("wave,schema,verdict,checks_passed,")
+        assert csv_lines[1].startswith("v58-wave6,") and csv_lines[2].startswith("v58-wave7,") and csv_lines[3].startswith("v58-wave10,")
+        r_tdir_aud = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(tdir_bundle), "--require-pass"],
+            capture_output=True, text=True,
+        )
+        assert r_tdir_aud.returncode == 0 and json.loads(r_tdir_aud.stdout)["checks_passed"] == 7
+
+        # --offline-fixture trend-all --csv-out produces exact pure-LF CSV ledger
+        tall_csv = tdp / "trend_all.csv"
+        r_tacsv = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "trend-all", "--csv-out", str(tall_csv)],
+            capture_output=True, text=True,
+        )
+        assert r_tacsv.returncode == 0
+        ta_csv_raw = tall_csv.read_bytes()
+        assert b"\r" not in ta_csv_raw and len(ta_csv_raw.decode("utf-8").splitlines()) == 4
+
+        # --trend-dir with <2 valid JSONs or nonexistent dir rejected cleanly with RC=2
+        empty_tdir = tdp / "trend_empty_dir"
+        empty_tdir.mkdir()
+        (empty_tdir / "v58-wave6.json").write_text(json.dumps(vw6) + "\n", encoding="utf-8", newline="\n")
+        for bad_td in (empty_tdir, tdp / "trend_missing_dir"):
+            r_btd = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(bad_td)], capture_output=True, text=True)
+            assert r_btd.returncode == 2 and json.loads(r_btd.stdout)["verdict"] == "FAIL"
+
         # Wave-22: C-generated 24-hour (172,800-tick) diurnal long-soak milestone NDJSON -> verify_series + signed bundle round-trip
         b_soak = tdp / "bundle_soak24h"
         r_soak = subprocess.run(
@@ -3658,6 +3959,8 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
     assert '"trend-all"' in v_src and '"--trend"' in v_src and "compute_wave_trend(" in v_src
     assert "expected_efficiency_grade(" in v_src and "parse_efficiency_text(" in v_src and "efficiency_json_parity" in v_src
     assert '"--efficiency-file"' in v_src and "trend_v58_3wave_live_silicon" in v_src
+    assert '"--trend-dir"' in v_src and '"--csv-out"' in v_src and "_natural_wave_sort_key(" in v_src
+    assert "load_trend_dir_entries(" in v_src and "render_trend_csv(" in v_src
     assert '"scripts" / "host" / "hot.py"' in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
     print("[PASS] verify_cc_fan_live.py offline suite (10 profiles incl. v58-w6/w7/w8 live + 3-source json/diag/efficiency parity + graceful legacy skip + C<->Py parser zero-drift + --com7-sysctl-only + --check-install RO stat + --com7-retries + signed --export/--verify-bundle + bundle-all + --trend/trend-all + 24h long-soak E2E + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")
