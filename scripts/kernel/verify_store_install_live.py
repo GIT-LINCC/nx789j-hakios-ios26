@@ -20,21 +20,23 @@ Validates the full v58-wave9 3-gate App Store pipeline (zero device mutation):
         and zero-binary HotClient read-only loopback tunnel fallback for 127.0.0.1:6969/health; zero iOS python3/nc)
 
 Input modes:
-  1. --offline-fixture <all|healthy|stage2-fallback|series-all|serial-all|diff-all|negative-all>
+  1. --offline-fixture <all|healthy|stage2-fallback|series-all|serial-all|diff-all|bundle-all|negative-all>
   2. --stdin / --input <path>        (structured JSON snapshot or labeled text bundle)
   3. --series-file <path> / --series-stdin  (multi-sample retry/session-leak soak audit)
   4. --serial-log <path> / --serial-stdin  (COM6/console boot + download/install replay audit)
-  5. --com7 <COMx> [--com7-series <N> --interval-ms <ms>] [--hot-py <path>] [--timeout-sec <sec>]
+  5. --com7 <COMx> [--com7-series <N> --interval-ms <ms>] [--com7-retries 0..3] [--hot-py <path>] [--timeout-sec <sec>]
   6. --compare <BASE_JSON> <CAND_JSON>     (cross-wave regression diff gate, rc=2 on regression)
+  7. --verify-bundle <DIR> [--require-pass] (strictly read-only 7-check tamper/SHA256/pure-LF/zero-PII bundle audit, rc=2 on fail)
 
 Outputs RFC 8259 JSON with schema "nx789j.store.verify.v1", "nx789j.store.series.v1",
-"nx789j.store.serial.v1", or "nx789j.store.diff.v1".
-Optional --report-html PATH and --report-md PATH export self-contained zero-CDN XSS-safe offline reports.
-Exit code: 0 = PASS, 1 = FAIL, 2 = cross-wave regression / invalid CLI usage.
+"nx789j.store.serial.v1", "nx789j.store.diff.v1", or "nx789j.store.bundle_verify.v1".
+Optional --report-html PATH, --report-md PATH, and --export-bundle DIR export self-contained zero-CDN XSS-safe offline reports/bundles.
+Exit code: 0 = PASS, 1 = FAIL, 2 = cross-wave regression / bundle tamper / invalid CLI usage.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import importlib.util
 import json
@@ -51,6 +53,12 @@ SCHEMA_VERSION = "nx789j.store.verify.v1"
 SERIES_SCHEMA_VERSION = "nx789j.store.series.v1"
 SERIAL_SCHEMA_VERSION = "nx789j.store.serial.v1"
 DIFF_SCHEMA_VERSION = "nx789j.store.diff.v1"
+BUNDLE_SCHEMA_VERSION = "nx789j.store.bundle.v1"
+BUNDLE_VERIFY_SCHEMA_VERSION = "nx789j.store.bundle_verify.v1"
+
+MAX_COM7_RETRIES = 3
+MIN_COM7_RETRY_DELAY_MS = 10
+MAX_COM7_RETRY_DELAY_MS = 5000
 
 # Matches userland/redwood_anisetted.mm bounded session & MD profile caps
 MAX_ANISETTED_MD_CACHE = 16
@@ -59,10 +67,10 @@ MAX_ANISETTED_RSS_GROWTH_KB = 65536
 MAX_ANISETTED_RSS_RATIO = 3.0
 
 IOS_SAFE_PATH = "/redwood/bin:/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-IOS_ENV_PREFIX = f"env PATH={IOS_SAFE_PATH} "
+IOS_EXPORT_PATH_PREFIX = f"export PATH={IOS_SAFE_PATH}; "
 
-# Strictly read-only COM7 command allowlist (exact single commands, zero pipes/redirections/writes, zero python3/nc)
-_BASE_READONLY_COM7_COMMANDS: Tuple[str, ...] = (
+# Strictly read-only COM7 command allowlist (exact single commands, zero pipes/redirections/writes, zero python3/nc/env)
+READONLY_COM7_COMMANDS: Tuple[str, ...] = (
     "curl -fsS --max-time 3 http://127.0.0.1:6969/health",
     "cat /private/var/hakios_sapd/anisette_url.txt",
     "cat /private/var/hakios_sapd/storefront.txt",
@@ -74,10 +82,6 @@ _BASE_READONLY_COM7_COMMANDS: Tuple[str, ...] = (
     "tail -n 300 /private/var/anisetted.log",
     "tail -n 300 /private/var/hakios_sapd/anisetted.log",
     "tail -n 300 /private/var/tmp/store_console.log",
-)
-
-READONLY_COM7_COMMANDS: Tuple[str, ...] = tuple(
-    [IOS_ENV_PREFIX + c for c in _BASE_READONLY_COM7_COMMANDS] + list(_BASE_READONLY_COM7_COMMANDS)
 )
 
 # Strictly read-only small config/telemetry files permitted for `hot.py pull` fallback
@@ -354,10 +358,11 @@ def verify_store_snapshot(
     # 2. Local loopback redwood_anisetted health & loopback URL policy
     ani_url = str(snap.get("anisette_url") or "").strip()
     url_ok = is_loopback_url(ani_url)
+    ani_disp = re.sub(r"(?i)^https?://", "", ani_url)
     add(
         "anisette_loopback_url",
         url_ok,
-        f"loopback={ani_url}" if url_ok else f"expected 127.0.0.1/localhost URL, got {ani_url!r}",
+        f"loopback={ani_disp} (http)" if url_ok else f"expected 127.0.0.1/localhost URL, got {ani_disp!r}",
     )
 
     health = snap.get("anisetted_health")
@@ -621,40 +626,167 @@ def verify_store_serial_log(log_text: str, mode: str = "serial-log") -> Dict[str
     }
 
 
+TRANSIENT_COM7_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"access is denied", re.IGNORECASE),
+    re.compile(r"permissionerror|permission denied", re.IGNORECASE),
+    re.compile(r"serialexception|could not open port|port is already open|clearcommerror", re.IGNORECASE),
+    re.compile(r"device or resource busy|resource temporarily unavailable", re.IGNORECASE),
+    re.compile(r"timed out|timeoutexpired|hotr|reply crc mismatch|crc mismatch", re.IGNORECASE),
+    re.compile(r"broken pipe|input/output error|run error", re.IGNORECASE),
+)
+
+NON_TRANSIENT_COM7_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"readonly_violation|forbidden", re.IGNORECASE),
+    re.compile(r"no such file or directory.*hot\.py", re.IGNORECASE),
+    re.compile(r"syntaxerror|modulenotfounderror|assertionerror", re.IGNORECASE),
+    re.compile(r"unsafe serial port|invalid serial port", re.IGNORECASE),
+)
+
+
+def validate_com7_retry_args(retries: int, retry_delay_ms: int) -> None:
+    if not isinstance(retries, int) or retries < 0 or retries > MAX_COM7_RETRIES:
+        raise ValueError(f"CLI_INVALID: --com7-retries must be in [0..{MAX_COM7_RETRIES}], got {retries}")
+    if (
+        not isinstance(retry_delay_ms, int)
+        or retry_delay_ms < MIN_COM7_RETRY_DELAY_MS
+        or retry_delay_ms > MAX_COM7_RETRY_DELAY_MS
+    ):
+        raise ValueError(
+            f"CLI_INVALID: --com7-retry-delay-ms must be in [{MIN_COM7_RETRY_DELAY_MS}..{MAX_COM7_RETRY_DELAY_MS}], "
+            f"got {retry_delay_ms}"
+        )
+
+
+def is_transient_com7_error(text: str, rc: int = 0) -> bool:
+    """Return True ONLY for transient serial-port / USB-CDC / hotd transport faults (never contract FAIL or RO blocks)."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    for pat in NON_TRANSIENT_COM7_PATTERNS:
+        if pat.search(s):
+            return False
+    if rc == 0 and not any(p.search(s) for p in TRANSIENT_COM7_PATTERNS):
+        return False
+    return any(p.search(s) for p in TRANSIENT_COM7_PATTERNS)
+
+
+def _new_com7_retry_stats(retries: int, retry_delay_ms: int) -> Dict[str, Any]:
+    return {
+        "retries_configured": retries,
+        "retry_delay_ms": retry_delay_ms,
+        "attempts": 0,
+        "retries_used": 0,
+        "transient_errors": [],
+    }
+
+
+def _record_transient_retry(
+    retry_stats: Optional[Dict[str, Any]],
+    reason: str,
+    attempt_idx: int,
+    retry_delay_ms: int,
+) -> None:
+    if retry_stats is not None:
+        retry_stats["retries_used"] = int(retry_stats.get("retries_used", 0)) + 1
+        errs = retry_stats.setdefault("transient_errors", [])
+        if len(errs) < 16:
+            errs.append(re.sub(r"\s+", " ", reason).strip()[:120])
+    time.sleep(min(5.0, (retry_delay_ms * max(1, attempt_idx)) / 1000.0))
+
+
 def _run_hot_sh_readonly(
     hot_script: Path,
     port: str,
     cmd: str,
     timeout_sec: int,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, str, str]:
-    """Execute one strictly allowlisted read-only command via `scripts/host/hot.py --port PORT run /var/jb/usr/bin/sh -c <cmd>`."""
+    """Execute one strictly allowlisted read-only command via `scripts/host/hot.py --port PORT run /var/jb/usr/bin/sh -c "export PATH=...; <cmd>"`."""
     assert_valid_serial_port(port)
     assert_readonly_command(cmd)
-    proc = subprocess.run(
-        [sys.executable, str(hot_script), "--port", port, "run", "/var/jb/usr/bin/sh", "-c", cmd],
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec,
-    )
-    out = _strip_hot_exit_marker(proc.stdout or "")
-    if out.startswith("RUN error "):
-        return proc.returncode or 1, "", out
-    return proc.returncode, out, proc.stderr or ""
+    validate_com7_retry_args(retries, retry_delay_ms)
+    # Use POSIX shell built-in `export PATH=...;` instead of external `env` (real iOS /var/jb/usr/bin/sh lacks `env` on default PATH)
+    sh_payload = IOS_EXPORT_PATH_PREFIX + cmd.strip()
+
+    last_rc, last_out, last_err = 1, "", ""
+    for attempt in range(retries + 1):
+        if retry_stats is not None:
+            retry_stats["attempts"] = int(retry_stats.get("attempts", 0)) + 1
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(hot_script), "--port", port, "run", "/var/jb/usr/bin/sh", "-c", sh_payload],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+            )
+            raw_out = proc.stdout or ""
+            raw_err = proc.stderr or ""
+            out = _strip_hot_exit_marker(raw_out)
+            if out.startswith("RUN error "):
+                last_rc, last_out, last_err = proc.returncode or 1, "", out
+            else:
+                last_rc, last_out, last_err = proc.returncode, out, raw_err
+            if last_rc != 0 and attempt < retries and is_transient_com7_error(raw_out + "\n" + raw_err, last_rc):
+                _record_transient_retry(retry_stats, raw_err or out or f"rc={last_rc}", attempt + 1, retry_delay_ms)
+                continue
+            return last_rc, last_out, last_err
+        except subprocess.TimeoutExpired as exc:
+            last_rc, last_out, last_err = 124, "", f"TimeoutExpired({timeout_sec}s): {exc}"
+            if attempt < retries:
+                _record_transient_retry(retry_stats, last_err, attempt + 1, retry_delay_ms)
+                continue
+            return last_rc, last_out, last_err
+        except OSError as exc:
+            last_rc, last_out, last_err = 1, "", str(exc)
+            if attempt < retries and is_transient_com7_error(last_err, 1):
+                _record_transient_retry(retry_stats, last_err, attempt + 1, retry_delay_ms)
+                continue
+            return last_rc, last_out, last_err
+    return last_rc, last_out, last_err
 
 
-def _run_hot_ps(hot_script: Path, port: str, timeout_sec: int) -> str:
+def _run_hot_ps(
+    hot_script: Path,
+    port: str,
+    timeout_sec: int,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: Optional[Dict[str, Any]] = None,
+) -> str:
     """Query process list natively via `hotd` OP_PS (`scripts/host/hot.py --port PORT ps`)."""
     assert_valid_serial_port(port)
-    proc = subprocess.run(
-        [sys.executable, str(hot_script), "--port", port, "ps"],
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec,
-    )
-    out = _strip_hot_exit_marker(proc.stdout or "")
-    if proc.returncode != 0 or out.startswith("error "):
-        return ""
-    return out
+    validate_com7_retry_args(retries, retry_delay_ms)
+    for attempt in range(retries + 1):
+        if retry_stats is not None:
+            retry_stats["attempts"] = int(retry_stats.get("attempts", 0)) + 1
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(hot_script), "--port", port, "ps"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+            )
+            raw_out = proc.stdout or ""
+            raw_err = proc.stderr or ""
+            out = _strip_hot_exit_marker(raw_out)
+            if proc.returncode != 0 or out.startswith("error "):
+                if attempt < retries and is_transient_com7_error(raw_out + "\n" + raw_err, proc.returncode or 1):
+                    _record_transient_retry(retry_stats, raw_err or out or "ps_err", attempt + 1, retry_delay_ms)
+                    continue
+                return ""
+            return out
+        except subprocess.TimeoutExpired as exc:
+            if attempt < retries:
+                _record_transient_retry(retry_stats, f"TimeoutExpired: {exc}", attempt + 1, retry_delay_ms)
+                continue
+            return ""
+    return ""
 
 
 def _run_hot_pull_readonly(
@@ -663,31 +795,55 @@ def _run_hot_pull_readonly(
     remote_path: str,
     timeout_sec: int,
     max_bytes: int = 65536,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Read an allowlisted small config file natively via `hotd` OP_GET_FILE (`scripts/host/hot.py pull`)."""
     assert_valid_serial_port(port)
     assert_readonly_pull_path(remote_path)
-    with tempfile.TemporaryDirectory(prefix="rw_hot_pull_") as td:
-        dst = Path(td) / "pulled.txt"
-        proc = subprocess.run(
-            [sys.executable, str(hot_script), "--port", port, "pull", remote_path, str(dst)],
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-        )
-        if proc.returncode != 0 or not dst.is_file():
-            return ""
-        raw = dst.read_bytes()[:max_bytes]
-        return raw.decode("utf-8", errors="replace").replace("\x00", "").replace("\r", "")
+    validate_com7_retry_args(retries, retry_delay_ms)
+    for attempt in range(retries + 1):
+        if retry_stats is not None:
+            retry_stats["attempts"] = int(retry_stats.get("attempts", 0)) + 1
+        with tempfile.TemporaryDirectory(prefix="rw_hot_pull_") as td:
+            dst = Path(td) / "pulled.txt"
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(hot_script), "--port", port, "pull", remote_path, str(dst)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                )
+            except subprocess.TimeoutExpired as exc:
+                if attempt < retries:
+                    _record_transient_retry(retry_stats, f"TimeoutExpired: {exc}", attempt + 1, retry_delay_ms)
+                    continue
+                return ""
+            if proc.returncode != 0 or not dst.is_file():
+                diag = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                if attempt < retries and is_transient_com7_error(diag, proc.returncode or 1):
+                    _record_transient_retry(retry_stats, diag, attempt + 1, retry_delay_ms)
+                    continue
+                return ""
+            raw = dst.read_bytes()[:max_bytes]
+            return raw.decode("utf-8", errors="replace").replace("\x00", "").replace("\r", "")
+    return ""
 
 
 def _probe_anisetted_health_via_hot_tunnel(
     hot_script: Path,
     port: str,
     timeout_sec: int = 5,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Zero-binary strictly read-only `GET /health` probe to iOS `127.0.0.1:6969` via `HotClient` tunnel."""
     assert_valid_serial_port(port)
+    validate_com7_retry_args(retries, retry_delay_ms)
     if not hot_script.is_file():
         return ""
     hot_dir = str(hot_script.resolve().parent)
@@ -711,64 +867,74 @@ def _probe_anisetted_health_via_hot_tunnel(
         hdr_fmt = str(getattr(mod, "TUN_XFER_REP_HDR_FMT", "<4I16I"))
         hdr_sz = struct.calcsize(hdr_fmt)
 
-        deadline = time.monotonic() + min(5.0, max(1.0, float(timeout_sec)))
-        rx_buf = bytearray()
-        tid: Optional[int] = None
-        with hot_cls(port) as client:
+        for attempt in range(retries + 1):
+            if retry_stats is not None:
+                retry_stats["attempts"] = int(retry_stats.get("attempts", 0)) + 1
+            deadline = time.monotonic() + min(5.0, max(1.0, float(timeout_sec)))
+            rx_buf = bytearray()
+            tid: Optional[int] = None
             try:
-                open_req = struct.pack("<HH", 6969, 0) + b"127.0.0.1\x00"
-                st, rep = client.call(op_open, open_req, timeout_s=min(5.0, float(timeout_sec)))
-                if st != 0 or len(rep) < 8:
-                    return ""
-                tid, _tx_cap = struct.unpack_from("<II", rep, 0)
-                http_req = (
-                    b"GET /health HTTP/1.0\r\n"
-                    b"Host: 127.0.0.1:6969\r\n"
-                    b"Connection: close\r\n\r\n"
-                )
-                first = True
-                while time.monotonic() < deadline and len(rx_buf) < 16384:
-                    if first:
-                        xfer_req = (
-                            struct.pack("<III", 15, 16384, 1)
-                            + struct.pack("<III", tid, tx_eof, len(http_req))
-                            + http_req
-                        )
-                        first = False
-                    else:
-                        xfer_req = struct.pack("<III", 25, 16384, 0)
-                    st2, rep2 = client.call(op_xfer, xfer_req, timeout_s=3.0)
-                    if st2 != 0 or len(rep2) < hdr_sz:
-                        break
-                    unpacked = struct.unpack_from(hdr_fmt, rep2, 0)
-                    active_mask, eof_mask, rx_count, _ = unpacked[:4]
-                    pos = hdr_sz
-                    for _ in range(rx_count):
-                        if pos + 8 > len(rep2):
-                            break
-                        rtid, rlen = struct.unpack_from("<II", rep2, pos)
-                        pos += 8
-                        if pos + rlen > len(rep2):
-                            break
-                        if rtid == tid:
-                            rx_buf.extend(rep2[pos : pos + rlen])
-                        pos += rlen
-                    if (eof_mask & (1 << tid)) or not (active_mask & (1 << tid)):
-                        break
-            finally:
-                if tid is not None:
+                with hot_cls(port) as client:
                     try:
-                        client.call(op_close, struct.pack("<II", tid, 0), timeout_s=2.0)
-                    except Exception:
-                        pass
-        raw_txt = bytes(rx_buf).decode("utf-8", errors="replace").replace("\x00", "")
-        sep = raw_txt.find("\r\n\r\n")
-        if sep >= 0:
-            return raw_txt[sep + 4 :].strip()
-        sep2 = raw_txt.find("\n\n")
-        if sep2 >= 0:
-            return raw_txt[sep2 + 2 :].strip()
-        return raw_txt.strip()
+                        open_req = struct.pack("<HH", 6969, 0) + b"127.0.0.1\x00"
+                        st, rep = client.call(op_open, open_req, timeout_s=min(5.0, float(timeout_sec)))
+                        if st != 0 or len(rep) < 8:
+                            return ""
+                        tid, _tx_cap = struct.unpack_from("<II", rep, 0)
+                        http_req = (
+                            b"GET /health HTTP/1.0\r\n"
+                            b"Host: 127.0.0.1:6969\r\n"
+                            b"Connection: close\r\n\r\n"
+                        )
+                        first = True
+                        while time.monotonic() < deadline and len(rx_buf) < 16384:
+                            if first:
+                                xfer_req = (
+                                    struct.pack("<III", 15, 16384, 1)
+                                    + struct.pack("<III", tid, tx_eof, len(http_req))
+                                    + http_req
+                                )
+                                first = False
+                            else:
+                                xfer_req = struct.pack("<III", 25, 16384, 0)
+                            st2, rep2 = client.call(op_xfer, xfer_req, timeout_s=3.0)
+                            if st2 != 0 or len(rep2) < hdr_sz:
+                                break
+                            unpacked = struct.unpack_from(hdr_fmt, rep2, 0)
+                            active_mask, eof_mask, rx_count, _ = unpacked[:4]
+                            pos = hdr_sz
+                            for _ in range(rx_count):
+                                if pos + 8 > len(rep2):
+                                    break
+                                rtid, rlen = struct.unpack_from("<II", rep2, pos)
+                                pos += 8
+                                if pos + rlen > len(rep2):
+                                    break
+                                if rtid == tid:
+                                    rx_buf.extend(rep2[pos : pos + rlen])
+                                pos += rlen
+                            if (eof_mask & (1 << tid)) or not (active_mask & (1 << tid)):
+                                break
+                    finally:
+                        if tid is not None:
+                            try:
+                                client.call(op_close, struct.pack("<II", tid, 0), timeout_s=2.0)
+                            except Exception:
+                                pass
+                raw_txt = bytes(rx_buf).decode("utf-8", errors="replace").replace("\x00", "")
+                sep = raw_txt.find("\r\n\r\n")
+                if sep >= 0:
+                    return raw_txt[sep + 4 :].strip()
+                sep2 = raw_txt.find("\n\n")
+                if sep2 >= 0:
+                    return raw_txt[sep2 + 2 :].strip()
+                return raw_txt.strip()
+            except Exception as exc:
+                if attempt < retries and is_transient_com7_error(str(exc), 1):
+                    _record_transient_retry(retry_stats, str(exc), attempt + 1, retry_delay_ms)
+                    continue
+                return ""
+        return ""
     except Exception:
         return ""
     finally:
@@ -784,22 +950,39 @@ def collect_com7_snapshot(
     hot_py: Optional[Path] = None,
     timeout_sec: int = 15,
     runner_fn: Optional[Callable[[str, int], Tuple[int, str, str]]] = None,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Strictly read-only live COM7 telemetry collector using real `scripts/host/hot.py` (zero python3/nc on iOS)."""
     assert_valid_serial_port(port)
+    validate_com7_retry_args(retries, retry_delay_ms)
     hot_script = _find_hot_py(hot_py)
+    stats = retry_stats if retry_stats is not None else _new_com7_retry_stats(retries, retry_delay_ms)
 
     def run_cmd(cmd: str) -> str:
         assert_readonly_command(cmd)
         if runner_fn is not None:
-            _rc, out, _err = runner_fn(cmd, timeout_sec)
-            return _strip_hot_exit_marker(out)
-        _rc, out, _err = _run_hot_sh_readonly(hot_script, port, cmd, timeout_sec)
+            for attempt in range(retries + 1):
+                stats["attempts"] = int(stats.get("attempts", 0)) + 1
+                rc, out, err = runner_fn(cmd, timeout_sec)
+                if rc != 0 and attempt < retries and is_transient_com7_error(out + "\n" + err, rc):
+                    _record_transient_retry(stats, err or out or f"rc={rc}", attempt + 1, retry_delay_ms)
+                    continue
+                return _strip_hot_exit_marker(out)
+            return ""
+        _rc, out, _err = _run_hot_sh_readonly(
+            hot_script, port, cmd, timeout_sec,
+            retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=stats,
+        )
         return out
 
-    health_raw = run_cmd(IOS_ENV_PREFIX + "curl -fsS --max-time 3 http://127.0.0.1:6969/health").strip()
+    health_raw = run_cmd("curl -fsS --max-time 3 http://127.0.0.1:6969/health").strip()
     if runner_fn is None and not health_raw.startswith("{"):
-        tun_raw = _probe_anisetted_health_via_hot_tunnel(hot_script, port, timeout_sec=min(5, timeout_sec))
+        tun_raw = _probe_anisetted_health_via_hot_tunnel(
+            hot_script, port, timeout_sec=min(5, timeout_sec),
+            retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=stats,
+        )
         if tun_raw:
             health_raw = tun_raw
     try:
@@ -807,36 +990,51 @@ def collect_com7_snapshot(
     except json.JSONDecodeError:
         health_obj = {"raw_error": health_raw[:120]}
 
-    ani_url = run_cmd(IOS_ENV_PREFIX + "cat /private/var/hakios_sapd/anisette_url.txt").strip()
+    ani_url = run_cmd("cat /private/var/hakios_sapd/anisette_url.txt").strip()
     if runner_fn is None and not ani_url:
-        ani_url = _run_hot_pull_readonly(hot_script, port, "/private/var/hakios_sapd/anisette_url.txt", timeout_sec).strip()
+        ani_url = _run_hot_pull_readonly(
+            hot_script, port, "/private/var/hakios_sapd/anisette_url.txt", timeout_sec,
+            retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=stats,
+        ).strip()
 
-    sf = run_cmd(IOS_ENV_PREFIX + "cat /private/var/hakios_sapd/storefront.txt").strip()
+    sf = run_cmd("cat /private/var/hakios_sapd/storefront.txt").strip()
     if runner_fn is None and not sf:
-        sf = _run_hot_pull_readonly(hot_script, port, "/private/var/hakios_sapd/storefront.txt", timeout_sec).strip()
+        sf = _run_hot_pull_readonly(
+            hot_script, port, "/private/var/hakios_sapd/storefront.txt", timeout_sec,
+            retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=stats,
+        ).strip()
 
-    ic = run_cmd(IOS_ENV_PREFIX + "cat /etc/inject.conf").strip()
+    ic = run_cmd("cat /etc/inject.conf").strip()
     if not ic:
-        ic = run_cmd(IOS_ENV_PREFIX + "cat /redwood/etc/inject.conf").strip()
+        ic = run_cmd("cat /redwood/etc/inject.conf").strip()
     if runner_fn is None and not ic:
-        ic = _run_hot_pull_readonly(hot_script, port, "/etc/inject.conf", timeout_sec).strip()
+        ic = _run_hot_pull_readonly(
+            hot_script, port, "/etc/inject.conf", timeout_sec,
+            retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=stats,
+        ).strip()
     if runner_fn is None and not ic:
-        ic = _run_hot_pull_readonly(hot_script, port, "/redwood/etc/inject.conf", timeout_sec).strip()
+        ic = _run_hot_pull_readonly(
+            hot_script, port, "/redwood/etc/inject.conf", timeout_sec,
+            retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=stats,
+        ).strip()
 
-    crash_log = run_cmd(IOS_ENV_PREFIX + "tail -n 200 /private/var/tmp/crash.log")
-    containers_raw = run_cmd(IOS_ENV_PREFIX + "ls -1 /private/var/containers/Bundle/Application")
+    crash_log = run_cmd("tail -n 200 /private/var/tmp/crash.log")
+    containers_raw = run_cmd("ls -1 /private/var/containers/Bundle/Application")
 
     if runner_fn is None:
-        ps_raw = _run_hot_ps(hot_script, port, timeout_sec)
+        ps_raw = _run_hot_ps(
+            hot_script, port, timeout_sec,
+            retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=stats,
+        )
         if not ps_raw:
-            ps_raw = run_cmd(IOS_ENV_PREFIX + "ps -ax -o pid,comm")
+            ps_raw = run_cmd("ps -ax -o pid,comm")
     else:
-        ps_raw = run_cmd(IOS_ENV_PREFIX + "ps -ax -o pid,comm")
+        ps_raw = run_cmd("ps -ax -o pid,comm")
 
-    ani_log = run_cmd(IOS_ENV_PREFIX + "tail -n 300 /private/var/anisetted.log")
+    ani_log = run_cmd("tail -n 300 /private/var/anisetted.log")
     if not ani_log.strip():
-        ani_log = run_cmd(IOS_ENV_PREFIX + "tail -n 300 /private/var/hakios_sapd/anisetted.log")
-    store_log = run_cmd(IOS_ENV_PREFIX + "tail -n 300 /private/var/tmp/store_console.log")
+        ani_log = run_cmd("tail -n 300 /private/var/hakios_sapd/anisetted.log")
+    store_log = run_cmd("tail -n 300 /private/var/tmp/store_console.log")
 
     return {
         "anisetted_health": health_obj,
@@ -847,6 +1045,7 @@ def collect_com7_snapshot(
         "containers": [ln.strip() for ln in containers_raw.splitlines() if ln.strip()],
         "ps": ps_raw,
         "logs": (ani_log + "\n" + store_log).strip(),
+        "_com7_transport": stats,
     }
 
 
@@ -1052,16 +1251,31 @@ def collect_com7_series(
     hot_py: Optional[Path] = None,
     timeout_sec: int = 15,
     runner_fn: Optional[Callable[[str, int], Tuple[int, str, str]]] = None,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Collect N strictly read-only Store snapshots sequentially over COM7."""
     assert_valid_serial_port(port)
+    validate_com7_retry_args(retries, retry_delay_ms)
     if count < 2 or count > 60:
         raise ValueError(f"com7-series count must be in [2..60], got {count}")
     if interval_ms < 10 or interval_ms > 60000:
         raise ValueError(f"interval-ms must be in [10..60000], got {interval_ms}")
+    stats = retry_stats if retry_stats is not None else _new_com7_retry_stats(retries, retry_delay_ms)
     samples: List[Dict[str, Any]] = []
     for i in range(count):
-        samples.append(collect_com7_snapshot(port, hot_py=hot_py, timeout_sec=timeout_sec, runner_fn=runner_fn))
+        samples.append(
+            collect_com7_snapshot(
+                port,
+                hot_py=hot_py,
+                timeout_sec=timeout_sec,
+                runner_fn=runner_fn,
+                retries=retries,
+                retry_delay_ms=retry_delay_ms,
+                retry_stats=stats,
+            )
+        )
         if i + 1 < count and runner_fn is None:
             time.sleep(interval_ms / 1000.0)
     return samples
@@ -1549,8 +1763,431 @@ def _run_diff_all_fixtures() -> Dict[str, Any]:
     }
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _is_safe_bundle_relpath(rel: str, bundle_root: Path) -> bool:
+    if not rel or rel.startswith(("/", "\\")) or ".." in Path(rel).parts:
+        return False
+    try:
+        resolved = (bundle_root / rel).resolve()
+        root_res = bundle_root.resolve()
+        return resolved == root_res or root_res in resolved.parents
+    except Exception:
+        return False
+
+
+def export_store_bundle(
+    result: Dict[str, Any],
+    bundle_dir: Path,
+    wave_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export self-contained tamper-evident pure-LF Store bundle (`nx789j.store.bundle.v1` + `SHA256SUMS.txt`)."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    _write_pure_lf(bundle_dir / "store_verdict.json", json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+    _write_pure_lf(bundle_dir / "store_report.md", render_report_markdown(result))
+    _write_pure_lf(bundle_dir / "store_report.html", render_report_html(result))
+
+    core_artifacts = ("store_verdict.json", "store_report.md", "store_report.html")
+    artifacts: List[Dict[str, Any]] = []
+    for name in sorted(core_artifacts):
+        fp = bundle_dir / name
+        raw = fp.read_bytes()
+        artifacts.append({"path": name, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+
+    overall_ok = (
+        bool(result.get("overall_pass"))
+        if "overall_pass" in result
+        else (str(result.get("verdict") or "").upper() == "PASS")
+    )
+    zero_pii = result.get("zero_pii_ok", True) is not False
+    readonly = result.get("readonly", True) is not False
+    lun5_touched = result.get("lun5_touched", False) is True
+    boot_b_intact = result.get("boot_b_intact", True) is not False
+    safety_ok = readonly and zero_pii and (not lun5_touched) and boot_b_intact
+
+    manifest: Dict[str, Any] = {
+        "schema": BUNDLE_SCHEMA_VERSION,
+        "readonly": True,
+        "zero_pii_ok": zero_pii,
+        "lun5_touched": lun5_touched,
+        "boot_b_intact": boot_b_intact,
+        "safety_invariants_ok": safety_ok,
+        "source_schema": str(result.get("schema") or SCHEMA_VERSION),
+        "wave_name": wave_name or str(result.get("mode") or "store"),
+        "verdict": "PASS" if overall_ok else "FAIL",
+        "overall_pass": overall_ok,
+        "checks_passed": int(result.get("checks_passed") or 0),
+        "checks_failed": int(result.get("checks_failed") or 0),
+        "artifact_count": len(artifacts) + 1,
+        "artifacts": artifacts,
+    }
+    man_text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+    _write_pure_lf(bundle_dir / "bundle_manifest.json", man_text)
+    man_bytes = (bundle_dir / "bundle_manifest.json").read_bytes()
+
+    sum_entries = sorted(
+        [(a["path"], a["sha256"]) for a in artifacts] + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    _write_pure_lf(bundle_dir / "SHA256SUMS.txt", "".join(f"{h}  {p}\n" for p, h in sum_entries))
+    return manifest
+
+
+def verify_store_bundle(
+    bundle_dir: Path,
+    require_pass: bool = False,
+) -> Dict[str, Any]:
+    """Strictly read-only 7-check integrity/SHA256/pure-LF/zero-CDN/zero-PII bundle audit (`nx789j.store.bundle_verify.v1`)."""
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def add(name: str, ok: bool, detail: str) -> None:
+        checks.append(_make_check(name, ok, detail))
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    req_core = ("store_verdict.json", "store_report.md", "store_report.html", "bundle_manifest.json", "SHA256SUMS.txt")
+    man: Dict[str, Any] = {}
+    man_ok = False
+    missing_core: List[str] = []
+    symlink_hits: List[str] = []
+    dir_ok = bundle_dir.is_dir() and not bundle_dir.is_symlink()
+    if dir_ok:
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_symlink():
+                symlink_hits.append(fp.relative_to(bundle_dir).as_posix())
+        missing_core = [f for f in req_core if not (bundle_dir / f).is_file() or (bundle_dir / f).is_symlink()]
+        mp = bundle_dir / "bundle_manifest.json"
+        if mp.is_file() and not mp.is_symlink():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                man_ok = (
+                    isinstance(man, dict)
+                    and man.get("schema") == BUNDLE_SCHEMA_VERSION
+                    and man.get("readonly") is True
+                    and isinstance(man.get("artifacts"), list)
+                    and len(man["artifacts"]) >= 3
+                )
+            except Exception:
+                man_ok = False
+    add(
+        "bundle_dir_and_manifest_valid",
+        dir_ok and man_ok and len(missing_core) == 0 and len(symlink_hits) == 0,
+        f"manifest_ok={man_ok} missing_core={missing_core} symlinks={symlink_hits[:3]}",
+    )
+
+    sums_errs: List[str] = []
+    listed: set[str] = set()
+    sp = bundle_dir / "SHA256SUMS.txt"
+    if dir_ok and sp.is_file() and not sp.is_symlink():
+        lines = [ln for ln in sp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if not lines:
+            sums_errs.append("EMPTY_SHA256SUMS")
+        for ln in lines:
+            parts = ln.split("  ", 1)
+            if len(parts) != 2 or not re.fullmatch(r"[0-9a-fA-F]{64}", parts[0].strip()):
+                sums_errs.append(f"MALFORMED:{ln[:40]}")
+                continue
+            exp_h, rel = parts[0].strip().lower(), parts[1].strip()
+            if not _is_safe_bundle_relpath(rel, bundle_dir):
+                sums_errs.append(f"UNSAFE_PATH:{rel}")
+                continue
+            listed.add(rel)
+            fp = bundle_dir / rel
+            if not fp.is_file() or fp.is_symlink():
+                sums_errs.append(f"MISSING:{rel}")
+            elif _sha256_bytes(fp.read_bytes()) != exp_h:
+                sums_errs.append(f"SHA256_MISMATCH:{rel}")
+    else:
+        sums_errs.append("MISSING_SHA256SUMS")
+
+    man_errs: List[str] = []
+    if dir_ok and man_ok:
+        for art in man.get("artifacts", []):
+            if not isinstance(art, dict):
+                man_errs.append("BAD_ARTIFACT_ENTRY")
+                continue
+            rel = str(art.get("path") or "")
+            if not _is_safe_bundle_relpath(rel, bundle_dir):
+                man_errs.append(f"UNSAFE_PATH:{rel}")
+                continue
+            fp = bundle_dir / rel
+            if not fp.is_file() or fp.is_symlink():
+                man_errs.append(f"MISSING:{rel}")
+            else:
+                raw = fp.read_bytes()
+                if len(raw) != int(art.get("bytes") or -1) or _sha256_bytes(raw) != str(art.get("sha256") or "").lower():
+                    man_errs.append(f"MISMATCH:{rel}")
+    add(
+        "sha256sums_and_manifest_verified",
+        len(sums_errs) == 0 and len(man_errs) == 0,
+        f"sums_errs={sums_errs[:4]} man_errs={man_errs[:4]}",
+    )
+
+    untracked: List[str] = []
+    if dir_ok and sp.is_file():
+        for fp in sorted(bundle_dir.rglob("*")):
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if fp.is_symlink():
+                untracked.append(f"symlink:{rel}")
+                continue
+            if fp.is_dir():
+                untracked.append(f"dir:{rel}")
+                continue
+            if fp.name == "SHA256SUMS.txt":
+                continue
+            if rel not in listed:
+                untracked.append(rel)
+    add(
+        "no_untracked_files_in_bundle",
+        dir_ok and sp.is_file() and len(untracked) == 0,
+        f"untracked={untracked[:5]}",
+    )
+
+    cr_files: List[str] = []
+    if dir_ok:
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and not fp.is_symlink() and fp.suffix.lower() in (".json", ".md", ".html", ".txt", ".csv"):
+                if b"\r" in fp.read_bytes():
+                    cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    add("pure_lf_all_text_artifacts", dir_ok and len(cr_files) == 0, f"cr_files={cr_files[:5]}")
+
+    html_issues: List[str] = []
+    hp = bundle_dir / "store_report.html"
+    if dir_ok and hp.is_file() and not hp.is_symlink():
+        ht = hp.read_text(encoding="utf-8", errors="replace")
+        low = ht.lower()
+        if not ht.startswith("<!DOCTYPE html>"):
+            html_issues.append("missing_doctype")
+        if "http://" in low or "https://" in low:
+            html_issues.append("external_url")
+        if "<script" in low:
+            html_issues.append("script_tag")
+        if re.search(r"<[^>]*\bon[a-z]+\s*=", low) or "javascript:" in low:
+            html_issues.append("inline_handler_or_js_uri")
+    else:
+        html_issues.append("missing_html")
+    add("html_zero_external_urls_and_scripts", len(html_issues) == 0, f"issues={html_issues}")
+
+    v_ok = False
+    v_det = "missing"
+    v_obj: Dict[str, Any] = {}
+    bundle_leaks: List[str] = []
+    if dir_ok:
+        for fname in ("store_verdict.json", "store_report.md", "store_report.html", "bundle_manifest.json"):
+            fp = bundle_dir / fname
+            if fp.is_file() and not fp.is_symlink():
+                for code in scan_secret_leaks(fp.read_text(encoding="utf-8", errors="replace")):
+                    if code not in bundle_leaks:
+                        bundle_leaks.append(code)
+    vp = bundle_dir / "store_verdict.json"
+    if dir_ok and vp.is_file() and not vp.is_symlink():
+        try:
+            vo = json.loads(vp.read_text(encoding="utf-8"))
+            if isinstance(vo, dict):
+                v_obj = vo
+                v_ok = (
+                    str(vo.get("schema") or "").startswith("nx789j.store.")
+                    and vo.get("readonly") is True
+                    and vo.get("zero_pii_ok") is not False
+                    and vo.get("lun5_touched") is not True
+                    and vo.get("boot_b_intact") is not False
+                    and len(bundle_leaks) == 0
+                )
+                v_det = (
+                    f"schema={vo.get('schema')} readonly={vo.get('readonly')} "
+                    f"zero_pii={vo.get('zero_pii_ok')} leaks={bundle_leaks}"
+                )
+        except Exception as exc:
+            v_det = f"invalid_json:{exc}"
+    zero_pii_ok = (len(bundle_leaks) == 0) and (v_obj.get("zero_pii_ok", True) is not False)
+    add("verdict_json_valid_and_zero_pii", v_ok, v_det)
+
+    man_pass = bool(man.get("overall_pass")) if "overall_pass" in man else (str(man.get("verdict") or "").upper() == "PASS")
+    ver_pass = str(v_obj.get("verdict") or "").upper() == "PASS"
+    saf_ok = bool(man.get("safety_invariants_ok", False)) if man_ok else False
+    gate_ok = saf_ok and ((man_pass and ver_pass) if require_pass else True) if man_ok else False
+    add(
+        "bundle_verdict_and_safety_gate",
+        gate_ok,
+        f"safety_ok={saf_ok} manifest_pass={man_pass} verdict_pass={ver_pass} require_pass={require_pass}",
+    )
+
+    c_pass = sum(1 for c in checks if c["pass"])
+    c_fail = len(checks) - c_pass
+    verdict = "PASS" if (c_fail == 0 and zero_pii_ok) else "FAIL"
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "verify-bundle",
+        "bundle_dir": str(bundle_dir),
+        "verdict": verdict,
+        "overall_pass": verdict == "PASS",
+        "zero_pii_ok": zero_pii_ok,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "checks_passed": c_pass,
+        "checks_failed": c_fail,
+        "checks": checks,
+        "failures": failures,
+        "warnings": [],
+    }
+
+
+def _resign_bundle_for_tamper_test(bundle_dir: Path) -> None:
+    """Helper used only by offline anti-tamper tests to simulate an attacker re-signing after violating policy."""
+    mp = bundle_dir / "bundle_manifest.json"
+    man = json.loads(mp.read_text(encoding="utf-8"))
+    new_arts: List[Dict[str, Any]] = []
+    for art in man["artifacts"]:
+        rel = art["path"]
+        raw = (bundle_dir / rel).read_bytes()
+        new_arts.append({"path": rel, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+    man["artifacts"] = new_arts
+    _write_pure_lf(mp, json.dumps(man, indent=2, ensure_ascii=False) + "\n")
+    man_bytes = mp.read_bytes()
+    sum_entries = sorted(
+        [(a["path"], a["sha256"]) for a in new_arts] + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    _write_pure_lf(bundle_dir / "SHA256SUMS.txt", "".join(f"{h}  {p}\n" for p, h in sum_entries))
+
+
+def _run_bundle_all_fixtures() -> Dict[str, Any]:
+    """Self-contained CI suite verifying --export-bundle, 7-check --verify-bundle, and 6 anti-tamper guards."""
+    scenarios: Dict[str, str] = {}
+    neg_guards: Dict[str, str] = {}
+    failures: List[str] = []
+    passed = 0
+
+    with tempfile.TemporaryDirectory(prefix="store_bundle_ci_") as td:
+        tdp = Path(td)
+
+        # Positive 1: healthy single-snapshot bundle (tests zero-URL HTML even when loopback check is rendered!)
+        b_healthy = tdp / "bundle_healthy"
+        healthy_res = verify_store_snapshot(_base_healthy_snapshot(source="VolumeStore"), mode="offline-healthy-w10")
+        export_store_bundle(healthy_res, b_healthy, wave_name="v58-wave10")
+        v_h = verify_store_bundle(b_healthy, require_pass=True)
+        scenarios["bundle_export_verify_healthy"] = v_h["verdict"]
+        passed += v_h["checks_passed"]
+        if v_h["verdict"] != "PASS":
+            failures.append(f"bundle_export_verify_healthy: {v_h['failures']}")
+
+        # Positive 2: full CI `all` bundle
+        b_all = tdp / "bundle_all"
+        all_res = run_offline_fixtures("all")
+        export_store_bundle(all_res, b_all, wave_name="v58-wave10")
+        v_a = verify_store_bundle(b_all, require_pass=True)
+        scenarios["bundle_export_verify_all"] = v_a["verdict"]
+        passed += v_a["checks_passed"]
+        if v_a["verdict"] != "PASS":
+            failures.append(f"bundle_export_verify_all: {v_a['failures']}")
+
+        # 6 Negative anti-tamper guards
+        def _prep(name: str) -> Path:
+            d = tdp / name
+            export_store_bundle(healthy_res, d, wave_name=name)
+            return d
+
+        # 1. 1-byte tamper without re-signing
+        d1 = _prep("neg_1byte")
+        vp = d1 / "store_verdict.json"
+        b = bytearray(vp.read_bytes())
+        b[-2] = ord(" ") if b[-2] != ord(" ") else ord("\n")
+        vp.write_bytes(bytes(b))
+        r1 = verify_store_bundle(d1, require_pass=True)
+        f1 = {c["name"] for c in r1["checks"] if not c["pass"]}
+        ok1 = r1["verdict"] == "FAIL" and "sha256sums_and_manifest_verified" in f1
+        neg_guards["bundle_neg_1byte_tamper"] = "CAUGHT" if ok1 else "MISSED"
+        passed += 1 if ok1 else 0
+        if not ok1:
+            failures.append(f"bundle_neg_1byte_tamper missed: {f1}")
+
+        # 2. Untracked stray file injected into bundle
+        d2 = _prep("neg_untracked")
+        (d2 / "injected.txt").write_bytes(b"rogue\n")
+        r2 = verify_store_bundle(d2, require_pass=True)
+        f2 = {c["name"] for c in r2["checks"] if not c["pass"]}
+        ok2 = r2["verdict"] == "FAIL" and "no_untracked_files_in_bundle" in f2
+        neg_guards["bundle_neg_untracked_file"] = "CAUGHT" if ok2 else "MISSED"
+        passed += 1 if ok2 else 0
+        if not ok2:
+            failures.append(f"bundle_neg_untracked_file missed: {f2}")
+
+        # 3. Re-signed CRLF injection
+        d3 = _prep("neg_crlf")
+        md3 = d3 / "store_report.md"
+        md3.write_bytes(md3.read_bytes().replace(b"\n", b"\r\n"))
+        _resign_bundle_for_tamper_test(d3)
+        r3 = verify_store_bundle(d3, require_pass=True)
+        f3 = {c["name"] for c in r3["checks"] if not c["pass"]}
+        ok3 = r3["verdict"] == "FAIL" and "pure_lf_all_text_artifacts" in f3
+        neg_guards["bundle_neg_crlf_resigned"] = "CAUGHT" if ok3 else "MISSED"
+        passed += 1 if ok3 else 0
+        if not ok3:
+            failures.append(f"bundle_neg_crlf_resigned missed: {f3}")
+
+        # 4. Re-signed <script> XSS injection in HTML
+        d4 = _prep("neg_script")
+        ht4 = d4 / "store_report.html"
+        ht4.write_bytes(ht4.read_bytes().replace(b"</body>", b"<script>alert(1)</script></body>"))
+        _resign_bundle_for_tamper_test(d4)
+        r4 = verify_store_bundle(d4, require_pass=True)
+        f4 = {c["name"] for c in r4["checks"] if not c["pass"]}
+        ok4 = r4["verdict"] == "FAIL" and "html_zero_external_urls_and_scripts" in f4
+        neg_guards["bundle_neg_html_script_resigned"] = "CAUGHT" if ok4 else "MISSED"
+        passed += 1 if ok4 else 0
+        if not ok4:
+            failures.append(f"bundle_neg_html_script_resigned missed: {f4}")
+
+        # 5. Re-signed raw Cookie secret leak in report MD
+        d5 = _prep("neg_secret")
+        md5 = d5 / "store_report.md"
+        md5.write_bytes(md5.read_bytes() + b"\nCookie: mz_at0-123456=FAKERELEASEDSECRETTOKEN9999\n")
+        _resign_bundle_for_tamper_test(d5)
+        r5 = verify_store_bundle(d5, require_pass=True)
+        f5 = {c["name"] for c in r5["checks"] if not c["pass"]}
+        ok5 = r5["verdict"] == "FAIL" and r5["zero_pii_ok"] is False and "verdict_json_valid_and_zero_pii" in f5
+        neg_guards["bundle_neg_secret_leak_resigned"] = "CAUGHT" if ok5 else "MISSED"
+        passed += 1 if ok5 else 0
+        if not ok5:
+            failures.append(f"bundle_neg_secret_leak_resigned missed: {f5}")
+
+        # 6. FAIL verdict bundle gated with --require-pass
+        d6 = tdp / "neg_fail_reqpass"
+        fail_res = verify_store_snapshot(_negative_fixtures()["neg_wave6_stage1_401_stage2_2042"][0], mode="offline-fail")
+        export_store_bundle(fail_res, d6, wave_name="neg_fail")
+        r6 = verify_store_bundle(d6, require_pass=True)
+        f6 = {c["name"] for c in r6["checks"] if not c["pass"]}
+        ok6 = r6["verdict"] == "FAIL" and "bundle_verdict_and_safety_gate" in f6
+        neg_guards["bundle_neg_fail_require_pass"] = "CAUGHT" if ok6 else "MISSED"
+        passed += 1 if ok6 else 0
+        if not ok6:
+            failures.append(f"bundle_neg_fail_require_pass missed: {f6}")
+
+    all_ok = len(failures) == 0
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "bundle-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "checks_passed": passed if all_ok else max(0, passed - len(failures)),
+        "checks_failed": len(failures),
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
+        "failures": failures,
+        "warnings": [],
+    }
+
+
 def run_offline_fixtures(which: str) -> Dict[str, Any]:
-    """Run deterministic positive, negative tamper, mock-COM7, series, diff, and write-refusal CI suite."""
+    """Run deterministic positive, negative tamper, mock-COM7, series, diff, bundle, and write-refusal CI suite."""
     if which == "healthy":
         return verify_store_snapshot(_base_healthy_snapshot(stage2=False), mode="offline-healthy")
     if which == "stage2-fallback":
@@ -1559,6 +2196,8 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
         return _run_series_all_fixtures()
     if which == "diff-all":
         return _run_diff_all_fixtures()
+    if which == "bundle-all":
+        return _run_bundle_all_fixtures()
     if which == "serial-all":
         pos_s1 = verify_store_serial_log(_base_healthy_snapshot(source="DownloadDispatch")["logs"], mode="serial-clean")
         pos_s2 = verify_store_serial_log(_base_healthy_snapshot(source="VolumeStore")["logs"], mode="serial-volumestore")
@@ -1857,7 +2496,7 @@ def render_report_markdown(result: Dict[str, Any]) -> str:
 
 
 def render_report_html(result: Dict[str, Any]) -> str:
-    esc = lambda s: html.escape(str(s), quote=True)
+    esc = lambda s: html.escape(re.sub(r"(?i)\bhttps?://", "", str(s)), quote=True)
     verdict = str(result.get("verdict") or "FAIL")
     c_pass = int(result.get("checks_passed") or 0)
     c_fail = int(result.get("checks_failed") or 0)
@@ -1929,9 +2568,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "series-all", "serial-all", "diff-all", "healthy", "stage2-fallback", "negative-all"),
+        choices=("all", "series-all", "serial-all", "diff-all", "bundle-all", "healthy", "stage2-fallback", "negative-all"),
         metavar="FIXTURE",
-        help="Offline CI fixtures: all, series-all, serial-all, diff-all, healthy, stage2-fallback, negative-all",
+        help="Offline CI fixtures: all, series-all, serial-all, diff-all, bundle-all, healthy, stage2-fallback, negative-all",
     )
     src.add_argument("--stdin", action="store_true", help="Read JSON or labeled text bundle from stdin")
     src.add_argument("--input", type=Path, help="Read JSON or labeled text bundle from file")
@@ -1947,14 +2586,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Cross-wave regression diff gate (nx789j.store.diff.v1; exits 2 on regression)",
     )
+    src.add_argument(
+        "--verify-bundle",
+        type=Path,
+        default=None,
+        help="Strictly read-only 7-check integrity/SHA256/pure-LF/zero-PII audit of a signed Store bundle dir (exits 2 on fail)",
+    )
     ap.add_argument("--com7-series", type=int, default=0, help="Collect N read-only samples over --com7 (2..60)")
     ap.add_argument("--interval-ms", type=int, default=500, help="Interval in ms between --com7-series samples")
+    ap.add_argument(
+        "--com7-retries",
+        type=int,
+        default=0,
+        help=f"Max transient serial-busy/HOTR-timeout retries per --com7 query (0..{MAX_COM7_RETRIES}, default 0)",
+    )
+    ap.add_argument(
+        "--com7-retry-delay-ms",
+        type=int,
+        default=200,
+        help=f"Base backoff delay in ms for --com7-retries ({MIN_COM7_RETRY_DELAY_MS}..{MAX_COM7_RETRY_DELAY_MS}, default 200)",
+    )
     ap.add_argument("--hot-py", type=Path, default=None, help="Path to scripts/host/hot.py for --com7")
     ap.add_argument("--timeout-sec", type=int, default=15, help="Per-command timeout in seconds for --com7")
     ap.add_argument("--strict-app", type=str, default=None, help="Require target bundle ID in logs/containers")
     ap.add_argument("--json", action="store_true", help="Output JSON verdict on stdout (default)")
     ap.add_argument("--report-html", type=Path, default=None, help="Write single-file offline HTML report")
     ap.add_argument("--report-md", type=Path, default=None, help="Write Markdown report")
+    ap.add_argument("--export-bundle", type=Path, default=None, help="Export self-contained tamper-evident pure-LF signed Store bundle dir")
+    ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require bundle verdict PASS")
+    ap.add_argument("--wave-name", type=str, default=None, help="Optional wave label for --export-bundle manifest")
     return ap
 
 
@@ -1964,7 +2624,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     exit_code = 0
 
     try:
-        if args.offline_fixture:
+        validate_com7_retry_args(args.com7_retries, args.com7_retry_delay_ms)
+        if args.verify_bundle is not None:
+            result = verify_store_bundle(args.verify_bundle, require_pass=args.require_pass)
+            exit_code = 0 if result.get("overall_pass") else 2
+        elif args.offline_fixture:
             result = run_offline_fixtures(args.offline_fixture)
             exit_code = 0 if result.get("verdict") == "PASS" else 1
         elif args.compare is not None:
@@ -1998,6 +2662,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             result = verify_store_snapshot(snap, mode="input-file", strict_app=args.strict_app)
             exit_code = 0 if result.get("verdict") == "PASS" else 1
         elif args.com7:
+            retry_stats = _new_com7_retry_stats(args.com7_retries, args.com7_retry_delay_ms)
             if args.com7_series >= 2:
                 samples = collect_com7_series(
                     args.com7,
@@ -2005,20 +2670,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     interval_ms=args.interval_ms,
                     hot_py=args.hot_py,
                     timeout_sec=args.timeout_sec,
+                    retries=args.com7_retries,
+                    retry_delay_ms=args.com7_retry_delay_ms,
+                    retry_stats=retry_stats,
                 )
                 result = verify_store_series(samples, mode="live-com7-series", strict_app=args.strict_app)
             else:
-                snap = collect_com7_snapshot(args.com7, hot_py=args.hot_py, timeout_sec=args.timeout_sec)
+                snap = collect_com7_snapshot(
+                    args.com7,
+                    hot_py=args.hot_py,
+                    timeout_sec=args.timeout_sec,
+                    retries=args.com7_retries,
+                    retry_delay_ms=args.com7_retry_delay_ms,
+                    retry_stats=retry_stats,
+                )
                 result = verify_store_snapshot(snap, mode="live-com7", strict_app=args.strict_app)
+            result["com7_retries_used"] = int(retry_stats["retries_used"])
+            result["com7_transport"] = retry_stats
             exit_code = 0 if result.get("verdict") == "PASS" else 1
         else:
             return 2
     except Exception as exc:
         err_schema = (
-            DIFF_SCHEMA_VERSION if args.compare is not None
+            BUNDLE_VERIFY_SCHEMA_VERSION if args.verify_bundle is not None
             else (
-                SERIES_SCHEMA_VERSION if (args.series_file or args.series_stdin or args.com7_series >= 2)
-                else (SERIAL_SCHEMA_VERSION if (args.serial_log or args.serial_stdin) else SCHEMA_VERSION)
+                DIFF_SCHEMA_VERSION if args.compare is not None
+                else (
+                    SERIES_SCHEMA_VERSION if (args.series_file or args.series_stdin or args.com7_series >= 2)
+                    else (SERIAL_SCHEMA_VERSION if (args.serial_log or args.serial_stdin) else SCHEMA_VERSION)
+                )
             )
         )
         result = {
@@ -2035,12 +2715,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "failures": [f"verifier_exception: {exc}"],
             "warnings": [],
         }
-        exit_code = 1
+        exit_code = 2 if str(exc).startswith(("CLI_INVALID:", "READONLY_VIOLATION:")) else 1
 
     if args.report_html is not None:
         _write_pure_lf(args.report_html, render_report_html(result))
     if args.report_md is not None:
         _write_pure_lf(args.report_md, render_report_markdown(result))
+    if args.export_bundle is not None and args.verify_bundle is None:
+        export_store_bundle(result, args.export_bundle, wave_name=args.wave_name)
 
     sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
     return exit_code

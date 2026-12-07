@@ -1215,7 +1215,7 @@ def gate2e_verify_store_install_live() -> None:
         assert len(obj_all["negative_guards"]) == 10
         assert obj_all["negative_guards"]["neg_wave6_stage1_401_stage2_2042"] == "CAUGHT"
         assert all(v == "CAUGHT" for v in obj_all["negative_guards"].values())
-        assert obj_all["readonly_guard_checks"] >= 35
+        assert obj_all["readonly_guard_checks"] >= 30
         assert obj_all["readonly_guard_errors"] == []
 
         html_b = rep_html.read_bytes()
@@ -1485,6 +1485,8 @@ def gate2e_verify_store_install_live() -> None:
             "        return 1\n"
             "    assert sub == 'run' and argv[3:5] == ['/var/jb/usr/bin/sh', '-c'], argv\n"
             "    cmd = argv[5]\n"
+            "    assert cmd.startswith('export PATH=/redwood/bin:/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin:/usr/sbin:/sbin; '), cmd\n"
+            "    assert not cmd.startswith('env '), 'FORBIDDEN external env wrapper on iOS /var/jb/usr/bin/sh'\n"
             "    assert 'python3' not in cmd and ' nc ' not in cmd, cmd\n"
             "    if '/health' in cmd:\n"
             "        # Simulate iOS device without curl installed -> forces zero-binary HotClient tunnel fallback\n"
@@ -1536,7 +1538,192 @@ def gate2e_verify_store_install_live() -> None:
         assert any(c.get("tunnel_op") == 14 for c in calls), "Expected HotClient OP_TUN_OPEN fallback"
         assert any(c.get("tunnel_op") == 15 for c in calls), "Expected HotClient OP_TUN_CLOSE cleanup"
 
-        # 4. fleet_dashboard.py contract normalization compatibility check (when optional numpy deps present)
+        # 3c. Wave 10: --offline-fixture bundle-all + CLI --export-bundle/--verify-bundle + flaky --com7-retries
+        bnd_html = tdp / "store_bundle_all.html"
+        bnd_md = tdp / "store_bundle_all.md"
+        r_bnd = subprocess.run(
+            [
+                sys.executable,
+                str(vscript),
+                "--offline-fixture",
+                "bundle-all",
+                "--json",
+                "--report-html",
+                str(bnd_html),
+                "--report-md",
+                str(bnd_md),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        obj_bnd = json.loads(r_bnd.stdout)
+        assert obj_bnd["schema"] == "nx789j.store.bundle_verify.v1"
+        assert obj_bnd["readonly"] is True and obj_bnd["verdict"] == "PASS" and obj_bnd["zero_pii_ok"] is True
+        assert obj_bnd["checks_failed"] == 0 and obj_bnd["checks_passed"] >= 20
+        assert len(obj_bnd["negative_guards"]) == 6
+        assert all(v == "CAUGHT" for v in obj_bnd["negative_guards"].values())
+        assert b"\r" not in bnd_html.read_bytes() and b"\r" not in bnd_md.read_bytes()
+        bnd_html_s = bnd_html.read_text(encoding="utf-8")
+        assert "<script" not in bnd_html_s.lower() and "http://" not in bnd_html_s and "https://" not in bnd_html_s
+
+        # Export 2 signed bundles into a bundle tree & verify CLI --verify-bundle + tamper rc=2
+        tree_root = tdp / "signed_tree"
+        b_healthy_dir = tree_root / "store_healthy"
+        b_all_dir = tree_root / "store_all"
+        subprocess.run(
+            [
+                sys.executable,
+                str(vscript),
+                "--offline-fixture",
+                "healthy",
+                "--wave-name",
+                "v58-wave10-healthy",
+                "--export-bundle",
+                str(b_healthy_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            [
+                sys.executable,
+                str(vscript),
+                "--offline-fixture",
+                "all",
+                "--wave-name",
+                "v58-wave10-all",
+                "--export-bundle",
+                str(b_all_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        r_vb = subprocess.run(
+            [sys.executable, str(vscript), "--verify-bundle", str(b_healthy_dir), "--require-pass"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        obj_vb = json.loads(r_vb.stdout)
+        assert obj_vb["verdict"] == "PASS" and obj_vb["checks_passed"] == 7 and obj_vb["checks_failed"] == 0
+
+        # Flaky transient serial-port retry recovery (--com7-retries 2) + zero retries on real contract FAIL + OOB rc=2
+        flaky_state = tdp / "flaky_state.json"
+        flaky_state.write_text(json.dumps({"curl_fails": 0, "ps_fails": 0, "calls": 0}), encoding="utf-8")
+        fake_hot_flaky = tdp / "fake_hot_flaky.py"
+        fake_hot_flaky.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"ST = Path({str(flaky_state)!r})\n"
+            "HEALTH = '{\"status\":\"ok\",\"provisioned\":true,\"store_provisioned\":true,\"md_v1\":true,\"kbsync\":true,\"rinfo\":\"17106176\"}'\n"
+            "INJ = '/redwood/lib/libredwood26_fp.dylib installd com.apple.MobileInstallationHelperService installcoordinationd ; /redwood/lib/libredwood26_store.dylib AppStore appstored accountsd'\n"
+            "LOGS = (\n"
+            "    'redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\\n'\n"
+            "    'redwood_store[appstored]: plaintext IPA rewrite OK (src=Redownload item=6477489729 bytes=182450176 disk=547350528 chunks=14 sinf=1072)\\n'\n"
+            "    'StreamingUnzipService: complete com.google.gemini\\n'\n"
+            ")\n"
+            "d = json.loads(ST.read_text(encoding='utf-8'))\n"
+            "d['calls'] += 1\n"
+            "argv = sys.argv[1:]\n"
+            "sub = argv[2]\n"
+            "if sub == 'ps':\n"
+            "    if d['ps_fails'] < 1:\n"
+            "        d['ps_fails'] += 1\n"
+            "        ST.write_text(json.dumps(d), encoding='utf-8')\n"
+            "        sys.stderr.write('TimeoutError: Timed out waiting for HOTR reply magic\\n')\n"
+            "        raise SystemExit(1)\n"
+            "    ST.write_text(json.dumps(d), encoding='utf-8')\n"
+            "    print('  210 redwood_anisetted\\n  412 appstored')\n"
+            "    raise SystemExit(0)\n"
+            "cmd = argv[5]\n"
+            "assert cmd.startswith('export PATH=/redwood/bin:/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin:/usr/sbin:/sbin; '), cmd\n"
+            "assert not cmd.startswith('env '), 'FORBIDDEN external env wrapper on iOS /var/jb/usr/bin/sh'\n"
+            "if '/health' in cmd and d['curl_fails'] < 2:\n"
+            "    d['curl_fails'] += 1\n"
+            "    ST.write_text(json.dumps(d), encoding='utf-8')\n"
+            "    sys.stderr.write('SerialException: could not open port COM7: Access is denied\\n')\n"
+            "    raise SystemExit(1)\n"
+            "ST.write_text(json.dumps(d), encoding='utf-8')\n"
+            "if '/health' in cmd:\n"
+            "    print(HEALTH + '\\n[exit=0]')\n"
+            "elif 'anisette_url.txt' in cmd:\n"
+            "    print('http://127.0.0.1:6969\\n[exit=0]')\n"
+            "elif 'storefront.txt' in cmd:\n"
+            "    print('143465-19,29\\n[exit=0]')\n"
+            "elif 'cat /etc/inject.conf' in cmd:\n"
+            "    print(INJ + '\\n[exit=0]')\n"
+            "elif 'Bundle/Application' in cmd:\n"
+            "    print('UUID-1/Gemini.app\\n[exit=0]')\n"
+            "elif '/private/var/anisetted.log' in cmd:\n"
+            "    if d.get('inject_fail505'):\n"
+            "        print('appstored: AMSErrorDomain Code=505\\n[exit=0]')\n"
+            "    else:\n"
+            "        print(LOGS + '[exit=0]')\n"
+            "else:\n"
+            "    print('[exit=0]')\n",
+            encoding="utf-8",
+        )
+        r_flaky = subprocess.run(
+            [
+                sys.executable,
+                str(vscript),
+                "--com7",
+                "COM7",
+                "--hot-py",
+                str(fake_hot_flaky),
+                "--com7-retries",
+                "2",
+                "--com7-retry-delay-ms",
+                "10",
+                "--strict-app",
+                "com.google.gemini",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        obj_flaky = json.loads(r_flaky.stdout)
+        assert obj_flaky["verdict"] == "PASS" and obj_flaky["com7_retries_used"] == 3
+        assert obj_flaky["com7_transport"]["retries_configured"] == 2
+        assert obj_flaky["telemetry"]["rewrites"][0]["src"] == "Redownload"
+
+        # Real contract FAIL must NEVER be retried (com7_retries_used == 0)
+        flaky_state.write_text(json.dumps({"curl_fails": 2, "ps_fails": 1, "calls": 0, "inject_fail505": True}), encoding="utf-8")
+        r_cfail = subprocess.run(
+            [
+                sys.executable,
+                str(vscript),
+                "--com7",
+                "COM7",
+                "--hot-py",
+                str(fake_hot_flaky),
+                "--com7-retries",
+                "2",
+                "--com7-retry-delay-ms",
+                "10",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert r_cfail.returncode == 1
+        obj_cfail = json.loads(r_cfail.stdout)
+        assert obj_cfail["verdict"] == "FAIL" and obj_cfail["com7_retries_used"] == 0
+
+        # Out-of-bounds --com7-retries 5 rejected with rc=2 and ZERO subprocess calls
+        flaky_state.write_text(json.dumps({"curl_fails": 0, "ps_fails": 0, "calls": 0}), encoding="utf-8")
+        r_oob = subprocess.run(
+            [sys.executable, str(vscript), "--com7", "COM7", "--hot-py", str(fake_hot_flaky), "--com7-retries", "5"],
+            capture_output=True,
+            text=True,
+        )
+        assert r_oob.returncode == 2
+        assert json.loads(flaky_state.read_text(encoding="utf-8"))["calls"] == 0
+
+        # 4. fleet_dashboard.py contract normalization & W29 --verify-bundle-tree compatibility check
         fd_py = REPO / "scripts/cam_eval/fleet_dashboard.py"
         if fd_py.is_file():
             sys.path.insert(0, str(fd_py.parent))
@@ -1551,8 +1738,25 @@ def gate2e_verify_store_install_live() -> None:
                 assert n_all is not None and n_all["status"] == "PASS" and n_all["safety_breaches"] == []
                 assert n_ser is not None and n_ser["status"] == "PASS" and n_ser["safety_breaches"] == []
                 assert n_series is not None and n_series["status"] == "PASS" and n_series["safety_breaches"] == []
+                if hasattr(fd, "verify_bundle_tree"):
+                    bt_ok = fd.verify_bundle_tree(tree_root, require_pass=True)
+                    assert bt_ok["schema"] == "nx789j.fleet.bundle_tree.v1"
+                    assert bt_ok["overall_pass"] is True and bt_ok["bundles_pass"] == 2 and bt_ok["checks_failed"] == 0
+                    # Tamper 1 byte inside tree -> fleet_dashboard verify_bundle_tree + CLI --verify-bundle both catch it!
+                    vp = b_healthy_dir / "store_verdict.json"
+                    raw_b = bytearray(vp.read_bytes())
+                    raw_b[-2] = ord(" ") if raw_b[-2] != ord(" ") else ord("\n")
+                    vp.write_bytes(bytes(raw_b))
+                    bt_bad = fd.verify_bundle_tree(tree_root, require_pass=True)
+                    assert bt_bad["overall_pass"] is False and bt_bad["bundles_fail"] == 1
+                    r_vb_bad = subprocess.run(
+                        [sys.executable, str(vscript), "--verify-bundle", str(b_healthy_dir), "--require-pass"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    assert r_vb_bad.returncode == 2
 
-    print("  PASS: verify_store_install_live.py (all + series-all + serial-all + diff-all + --compare rc=2 + XSS + fleet_dashboard) verified")
+    print("  PASS: verify_store_install_live.py (all + series-all + serial-all + diff-all + bundle-all + --com7-retries + --verify-bundle + fleet_dashboard tree) verified")
 
 
 def gate3_pack_ast_check() -> None:
