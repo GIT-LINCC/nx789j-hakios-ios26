@@ -655,7 +655,7 @@ for sym in \
   _pdaf_needs_glitch_confirm; do
   echo "$TORCH_SYMS" | grep -q "$sym" || {{ echo "MISSING SYM in torch26: $sym" >&2; exit 1; }}
 done
-grep -qa "v58-w7-arkit-binned-v1" "$BIN_OUT/libredwood-torch26.dylib"
+grep -qa "v58-w10-arkit-overcost-v1" "$BIN_OUT/libredwood-torch26.dylib"
 grep -qa "kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix" "$BIN_OUT/libredwood-torch26.dylib"
 grep -qa "pend=%u" "$BIN_OUT/libredwood-torch26.dylib"
 grep -qa "ofe_hw" "$BIN_OUT/libredwood-torch26.dylib"
