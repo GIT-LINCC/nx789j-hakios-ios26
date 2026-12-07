@@ -2909,8 +2909,8 @@ fuzz_suite15_arm64_decoders(uint64_t *rng, uint32_t *out_steps)
 	uint32_t rejected_malformed = 0u;
 	uint32_t rejected_wrap = 0u;
 
-	/* 15a. 5,000 steps: ADRP + BL instruction decoders (valid round-trip, random, misaligned, wraparound) */
-	for (uint32_t i = 0u; i < 5000u; i++) {
+	/* 15a. 6,000 steps: ADRP + BL instruction decoders (valid round-trip, random, misaligned, wraparound) */
+	for (uint32_t i = 0u; i < 6000u; i++) {
 		steps++;
 		uint32_t mode = i % 5u;
 		uint64_t out_v = 0uLL;
@@ -2974,8 +2974,8 @@ fuzz_suite15_arm64_decoders(uint64_t *rng, uint32_t *out_steps)
 		}
 	}
 
-	/* 15b. 5,000 steps: rw_bb26_decode_cap_bool_cache (7-word bool prologue) */
-	for (uint32_t i = 0u; i < 5000u; i++) {
+	/* 15b. 6,000 steps: rw_bb26_decode_cap_bool_cache (7-word bool prologue) */
+	for (uint32_t i = 0u; i < 6000u; i++) {
 		steps++;
 		uint32_t buf[RW_BB26_CAP_PROLOGUE_INSNS];
 		rw_bb26_cap_cache_t out;
@@ -3045,8 +3045,8 @@ fuzz_suite15_arm64_decoders(uint64_t *rng, uint32_t *out_steps)
 		}
 	}
 
-	/* 15c. 5,000 steps: rw_bb26_decode_cap_framed_scalar_cache (13-word width 1/4/8 prologue) */
-	for (uint32_t i = 0u; i < 5000u; i++) {
+	/* 15c. 6,000 steps: rw_bb26_decode_cap_framed_scalar_cache (13-word width 1/4/8 prologue) */
+	for (uint32_t i = 0u; i < 6000u; i++) {
 		steps++;
 		uint32_t buf[RW_BB26_CAP_FRAMED_INSNS];
 		rw_bb26_cap_scalar_cache_t sc;
@@ -3125,8 +3125,8 @@ fuzz_suite15_arm64_decoders(uint64_t *rng, uint32_t *out_steps)
 		}
 	}
 
-	/* 15d. 5,000 steps: featureflags (22-insn) + 4 libIPTelephony Belt #2 decoders + slot pair validator */
-	for (uint32_t i = 0u; i < 5000u; i++) {
+	/* 15d. 6,000 steps: featureflags (22-insn) + 4 libIPTelephony Belt #2 decoders + slot pair validator */
+	for (uint32_t i = 0u; i < 6000u; i++) {
 		steps++;
 		uint32_t sub = i % 5u;
 		if (sub == 0u) {
@@ -3198,12 +3198,12 @@ fuzz_suite15_arm64_decoders(uint64_t *rng, uint32_t *out_steps)
 		}
 	}
 
-	ASSERT_TRUE(steps == 20000u && valid_ok >= 3000u && rejected_malformed >= 5000u && rejected_wrap >= 1500u);
+	ASSERT_TRUE(steps == 24000u && valid_ok >= 3600u && rejected_malformed >= 6000u && rejected_wrap >= 1800u);
 	*out_steps += steps;
 	return 0;
 }
 
-/* Suite 16 (12,000 steps): IMSConfig CF plist mutator + OOM fault injection (all 6 allocs) + VerifyGuard depth */
+/* Suite 16 (14,000 steps): IMSConfig CF plist mutator + OOM fault injection (all 6 allocs) + VerifyGuard depth */
 static int
 fuzz_suite16_ims_plist_oom_verify(uint64_t *rng, uint32_t *out_steps)
 {
@@ -3216,7 +3216,7 @@ fuzz_suite16_ims_plist_oom_verify(uint64_t *rng, uint32_t *out_steps)
 	g_mock_cf_fail_after = -1;
 	g_mock_cf_live_objs = 0;
 
-	for (uint32_t i = 0u; i < 12000u; i++) {
+	for (uint32_t i = 0u; i < 14000u; i++) {
 		steps++;
 		bool do_ap = (fuzz_next_u32(rng) & 1u) != 0u;
 		bool do_sms = (fuzz_next_u32(rng) & 1u) != 0u;
@@ -3368,12 +3368,12 @@ fuzz_suite16_ims_plist_oom_verify(uint64_t *rng, uint32_t *out_steps)
 		ASSERT_TRUE(!rw_bb26_in_cb_verify());
 	}
 
-	ASSERT_TRUE(steps == 12000u && patched_ok >= 2000u && oom_unwinds >= 500u && verify_skips >= 500u && idemp_ok >= 500u);
+	ASSERT_TRUE(steps == 14000u && patched_ok >= 2400u && oom_unwinds >= 600u && verify_skips >= 600u && idemp_ok >= 600u);
 	*out_steps += steps;
 	return 0;
 }
 
-/* Suite 17 (10,000 steps): boot-args, env bool/u32 range, Wave 6-8 resolvers & canary-guarded FF string builder */
+/* Suite 17 (12,000 steps): boot-args, env bool/u32 range, Wave 6-8 resolvers & canary-guarded FF string builder */
 static int
 fuzz_suite17_policy_env_ff_strings(uint64_t *rng, uint32_t *out_steps)
 {
@@ -3395,8 +3395,8 @@ fuzz_suite17_policy_env_ff_strings(uint64_t *rng, uint32_t *out_steps)
 	};
 	uint32_t steps = 0u;
 
-	/* 17a. 4,000 steps: random boot-arg tokenization & last-valid-wins oracle */
-	for (uint32_t i = 0u; i < 4000u; i++) {
+	/* 17a. 4,800 steps: random boot-arg tokenization & last-valid-wins oracle */
+	for (uint32_t i = 0u; i < 4800u; i++) {
 		steps++;
 		char ba[256];
 		size_t pos = 0u;
@@ -3438,8 +3438,8 @@ fuzz_suite17_policy_env_ff_strings(uint64_t *rng, uint32_t *out_steps)
 		ASSERT_TRUE(pol.disable_emerg_qmi_ext == true);
 	}
 
-	/* 17b. 3,000 steps: env bool, env u32 range (incl. UINT32_MAX & random ascii) & Wave 6-8 resolvers */
-	for (uint32_t i = 0u; i < 3000u; i++) {
+	/* 17b. 3,600 steps: env bool, env u32 range (incl. UINT32_MAX & random ascii) & Wave 6-8 resolvers */
+	for (uint32_t i = 0u; i < 3600u; i++) {
 		steps++;
 		char rand_s[40];
 		const char *s;
@@ -3471,8 +3471,8 @@ fuzz_suite17_policy_env_ff_strings(uint64_t *rng, uint32_t *out_steps)
 		ASSERT_TRUE(pol.pdp_count <= RW_BB26_PDP_COUNT_MAX);
 	}
 
-	/* 17c. 3,000 steps: FEATUREFLAGS_DISABLED builder with out-of-bounds canary & dedup idempotency */
-	for (uint32_t i = 0u; i < 3000u; i++) {
+	/* 17c. 3,600 steps: FEATUREFLAGS_DISABLED builder with out-of-bounds canary & dedup idempotency */
+	for (uint32_t i = 0u; i < 3600u; i++) {
 		steps++;
 		char existing[128];
 		size_t epos = 0u;
@@ -3512,12 +3512,12 @@ fuzz_suite17_policy_env_ff_strings(uint64_t *rng, uint32_t *out_steps)
 		}
 	}
 
-	ASSERT_TRUE(steps == 10000u);
+	ASSERT_TRUE(steps == 12000u);
 	*out_steps += steps;
 	return 0;
 }
 
-/* Suite 18 (8,000 steps): Belt #2 RTPManager::m_controllers RB-tree & refcount state machine fuzz */
+/* Suite 18 (10,000 steps): Belt #2 RTPManager::m_controllers RB-tree & refcount state machine fuzz */
 static int
 fuzz_suite18_rbtree_refcount(uint64_t *rng, uint32_t *out_steps)
 {
@@ -3537,7 +3537,7 @@ fuzz_suite18_rbtree_refcount(uint64_t *rng, uint32_t *out_steps)
 	uint32_t not_ready_ok = 0u;
 	uint32_t invalid_ok = 0u;
 
-	for (uint32_t i = 0u; i < 8000u; i++) {
+	for (uint32_t i = 0u; i < 10000u; i++) {
 		steps++;
 		rw_bb26_ctrl_node_t nodes[20];
 		rw_bb26_shared_cntrl_t ctrls[4];
@@ -3702,7 +3702,7 @@ fuzz_suite18_rbtree_refcount(uint64_t *rng, uint32_t *out_steps)
 		}
 	}
 
-	ASSERT_TRUE(steps == 8000u && applied_ok == 1600u && already_ok == 1600u && not_ready_ok == 1600u && invalid_ok == 4800u);
+	ASSERT_TRUE(steps == 10000u && applied_ok == 2000u && already_ok == 2000u && not_ready_ok == 2000u && invalid_ok == 6000u);
 	*out_steps += steps;
 	return 0;
 }
@@ -4683,10 +4683,10 @@ rw_bb26_host_run_all_c_suites(void)
 		if (fuzz_suite18_rbtree_refcount(&rng, &total_fuzz_steps) != 0) {
 			return 1;
 		}
-		ASSERT_TRUE(total_fuzz_steps == 50000u);
+		ASSERT_TRUE(total_fuzz_steps == 60000u);
 	}
 
-	printf("[PASS] inject_bb26 host unit tests (all 18 suites, 50000 fuzz steps, D4-1 IMSConfig+OOM+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6-10, ASan+LSan+UBSan clean)\n");
+	printf("[PASS] inject_bb26 host unit tests (all 18 suites, 60000 fuzz steps, D4-1 IMSConfig+OOM+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6-14, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
 

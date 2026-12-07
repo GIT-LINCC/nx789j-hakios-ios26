@@ -541,63 +541,93 @@ def test_inject_bb26_host_and_arm64e(
     out_dir = work_dir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 5a. Host Linux ASan + LSan + UBSan unit test (7 suites: policy, prologues, D4-1 IMSConfig, VerifyGuard & shouldUseAPMediaStack)
+    # 5a. Host Linux strict ASan + LSan + UBSan (-fno-sanitize-recover=undefined) dual-compiler (clang-18 + gcc) + C++17 TSan
     native_clang = shutil.which("clang-18", path="/usr/bin:/bin") or shutil.which("clang", path="/usr/bin:/bin")
     native_clangxx = shutil.which("clang++-18", path="/usr/bin:/bin") or shutil.which("clang++", path="/usr/bin:/bin")
+    native_gcc = shutil.which("gcc", path="/usr/bin:/bin")
+    native_gxx = shutil.which("g++", path="/usr/bin:/bin")
     assert native_clang is not None, "Native host clang not found in /usr/bin"
     assert native_clangxx is not None, "Native host clang++ not found in /usr/bin"
     host_env = dict(os.environ)
     host_env["PATH"] = "/usr/bin:/bin"
     host_env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
     host_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+    tsan_env = dict(host_env)
+    tsan_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
 
+    strict_san_flags = [
+        "-O1",
+        "-g",
+        "-pthread",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+        "-fno-omit-frame-pointer",
+        "-Wall",
+        "-Wextra",
+        "-Wformat=2",
+        "-Werror",
+    ]
+    tsan_flags = [
+        "-O1",
+        "-g",
+        "-pthread",
+        "-fsanitize=thread",
+        "-fno-omit-frame-pointer",
+        "-Wall",
+        "-Wextra",
+        "-Wformat=2",
+        "-Werror",
+    ]
+
+    compilers_tested: list[str] = []
     with tempfile.TemporaryDirectory(prefix="bb26_host_", dir=str(work_dir)) as td:
-        host_bin_exe = Path(td) / "test_inject_bb26_host"
-        run_cmd(
-            [
-                native_clang,
-                "-O1",
-                "-g",
-                "-pthread",
-                "-fsanitize=address,undefined",
-                "-fno-omit-frame-pointer",
-                "-Wall",
-                "-Wextra",
-                "-Wformat=2",
-                "-Werror",
-                "-DRW_BB26_HOST_TEST",
-                str(src),
-                "-o",
-                str(host_bin_exe),
-            ],
-            env=host_env,
-        )
-        res = run_cmd([str(host_bin_exe)], env=host_env)
-        assert "[PASS] inject_bb26 host unit tests (all 18 suites, 50000 fuzz steps" in res.stdout, res.stdout
+        toolchains = [("clang", native_clang, native_clangxx)]
+        if native_gcc is not None and native_gxx is not None:
+            toolchains.append(("gcc", native_gcc, native_gxx))
 
-        # 5a-2. Real C++17 inject_bb26_cxx.cpp + inject_bb26.c MT VerifyGuard + RAII + OOM stress (8 threads x 2500 = 20,000 ops)
-        c_lib_obj = Path(td) / "inject_bb26_host_lib.o"
-        cxx_mt_exe = Path(td) / "test_inject_bb26_cxx_mt_host"
+        for tc_name, cc_bin, cxx_bin in toolchains:
+            host_bin_exe = Path(td) / f"test_inject_bb26_host_{tc_name}"
+            run_cmd(
+                [cc_bin, *strict_san_flags, "-DRW_BB26_HOST_TEST", str(src), "-o", str(host_bin_exe)],
+                env=host_env,
+            )
+            res = run_cmd([str(host_bin_exe)], env=host_env)
+            assert "[PASS] inject_bb26 host unit tests (all 18 suites, 60000 fuzz steps" in res.stdout, res.stdout
+
+            c_lib_obj = Path(td) / f"inject_bb26_host_lib_{tc_name}.o"
+            cxx_mt_exe = Path(td) / f"test_inject_bb26_cxx_mt_host_{tc_name}"
+            run_cmd(
+                [cc_bin, *strict_san_flags, "-DRW_BB26_HOST_TEST", "-DRW_BB26_HOST_LIB", "-c", str(src), "-o", str(c_lib_obj)],
+                env=host_env,
+            )
+            run_cmd(
+                [
+                    cxx_bin,
+                    "-std=c++17",
+                    "-fno-exceptions",
+                    "-fno-rtti",
+                    *strict_san_flags,
+                    "-DRW_BB26_HOST_TEST",
+                    str(src_cxx),
+                    str(c_lib_obj),
+                    "-o",
+                    str(cxx_mt_exe),
+                ],
+                env=host_env,
+            )
+            res_cxx = run_cmd([str(cxx_mt_exe)], env=host_env)
+            assert (
+                "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy stress "
+                "(6/6 suites, up to 16 threads, depth 1..8, 100000 concurrent ops"
+            ) in res_cxx.stdout, res_cxx.stdout
+            compilers_tested.append(tc_name)
+
+        # 5a-3. ThreadSanitizer (-fsanitize=thread) 16-thread 100,000-op zero-data-race verification
+        c_tsan_obj = Path(td) / "inject_bb26_host_lib_tsan.o"
+        cxx_tsan_exe = Path(td) / "test_inject_bb26_cxx_mt_tsan"
         run_cmd(
-            [
-                native_clang,
-                "-O1",
-                "-g",
-                "-pthread",
-                "-fsanitize=address,undefined",
-                "-fno-omit-frame-pointer",
-                "-Wall",
-                "-Wextra",
-                "-Wformat=2",
-                "-Werror",
-                "-DRW_BB26_HOST_TEST",
-                "-DRW_BB26_HOST_LIB",
-                "-c",
-                str(src),
-                "-o",
-                str(c_lib_obj),
-            ],
-            env=host_env,
+            [native_clang, *tsan_flags, "-DRW_BB26_HOST_TEST", "-DRW_BB26_HOST_LIB", "-c", str(src), "-o", str(c_tsan_obj)],
+            env=tsan_env,
         )
         run_cmd(
             [
@@ -605,28 +635,20 @@ def test_inject_bb26_host_and_arm64e(
                 "-std=c++17",
                 "-fno-exceptions",
                 "-fno-rtti",
-                "-O1",
-                "-g",
-                "-pthread",
-                "-fsanitize=address,undefined",
-                "-fno-omit-frame-pointer",
-                "-Wall",
-                "-Wextra",
-                "-Wformat=2",
-                "-Werror",
+                *tsan_flags,
                 "-DRW_BB26_HOST_TEST",
                 str(src_cxx),
-                str(c_lib_obj),
+                str(c_tsan_obj),
                 "-o",
-                str(cxx_mt_exe),
+                str(cxx_tsan_exe),
             ],
-            env=host_env,
+            env=tsan_env,
         )
-        res_cxx = run_cmd([str(cxx_mt_exe)], env=host_env)
+        res_tsan = run_cmd([str(cxx_tsan_exe)], env=tsan_env)
         assert (
             "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy stress "
-            "(6/6 suites, up to 16 threads, depth 1..8, 80000 concurrent ops"
-        ) in res_cxx.stdout, res_cxx.stdout
+            "(6/6 suites, up to 16 threads, depth 1..8, 100000 concurrent ops"
+        ) in res_tsan.stdout, res_tsan.stdout
 
     # 5b. Authoritative arm64e dylib build + tapi-tbd v4 stubs + x8 sret disasm + chained-fixups + codesign audit
     dylib_info = mcc.build_inject_bb26(repo_root, out_dir, host_bin=host_bin, ios_sdk=ios_sdk)
@@ -653,8 +675,9 @@ def test_inject_bb26_host_and_arm64e(
     )
     assert mcc.sha256_bytes((out_dir / "libredwood26_bb.dylib").read_bytes()) == dylib_info["sha256"]
 
+    tc_tag = "+".join(compilers_tested)
     print(
-        f"[PASS] 5. inject_bb26 C(18/18, 50k fuzz) + C++17 MT(6/6, 16T d1..8 x 80k ops = 130k ASan+LSan+UBSan) + arm64e dylib OK "
+        f"[PASS] 5. inject_bb26 [{tc_tag} strict-UBSan + clang-TSan] C(18/18, 60k fuzz) + C++17 MT(6/6, 16T d1..8 x 100k ops = 160k) + arm64e dylib OK "
         f"({dylib_info['size']} B, 7 interpose / 112 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info
@@ -1126,6 +1149,10 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
         assert (bdir / "bb_userland_report.md").is_file()
         assert (bdir / "bundle_manifest.json").is_file()
         assert (bdir / "SHA256SUMS.txt").is_file()
+        if fx == "trend-all":
+            tcsv = bdir / "bb_userland_trend.csv"
+            assert tcsv.is_file() and b"\r" not in tcsv.read_bytes()
+            assert tcsv.read_text(encoding="utf-8").splitlines()[0].startswith("wave,schema,verdict,")
         p_vb = run_cmd([sys.executable, str(vscript), "--verify-bundle", str(bdir), "--require-pass"])
         vb = json.loads(p_vb.stdout)
         assert vb["schema"] == "nx789j.bb_userland.bundle_verify.v1"
@@ -1211,25 +1238,28 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     assert b"http://" not in raw_bh.lower() and b"https://" not in raw_bh.lower()
     assert b"\r" not in bnd_md.read_bytes()
 
-    # 6o. Wave 13 multi-wave evolution trend engine (--offline-fixture trend-all & CLI --trend, rc=2 on regression)
+    # 6o. Wave 13-14 multi-wave evolution trend engine (--offline-fixture trend-all, --trend, --trend-dir, --report-csv, rc=2 on regression)
     tr_json = work_dir / "bb_userland_trend_all.json"
     tr_html = work_dir / "bb_userland_trend_all.html"
     tr_md = work_dir / "bb_userland_trend_all.md"
+    tr_csv = work_dir / "bb_userland_trend_all.csv"
     p_tr = run_cmd([
         sys.executable, str(vscript),
         "--offline-fixture", "trend-all",
         "--json-out", str(tr_json),
         "--report-html", str(tr_html),
         "--report-md", str(tr_md),
+        "--report-csv", str(tr_csv),
     ])
     v_tr = json.loads(p_tr.stdout)
     assert v_tr["schema"] == "nx789j.bb_userland.trend.v1"
     assert v_tr["verdict"] == "PASS" and v_tr["regression"] is False
-    assert v_tr["checks_passed"] == 8 and v_tr["checks_failed"] == 0
+    assert v_tr["checks_passed"] == 9 and v_tr["checks_failed"] == 0
     assert set(v_tr["profiles"]) == {
         "trend-v58-w6-to-w7-live",
         "trend-3wave-lifecycle",
         "trend-3wave-steady-volte",
+        "trend-dir-natural-order",
     }
     assert len(v_tr["negative_guards"]) == 5 and all(v == "CAUGHT" for v in v_tr["negative_guards"].values())
     assert v_tr["readonly"] is True and v_tr["zero_pii_ok"] is True and v_tr["lun5_touched"] is False
@@ -1238,8 +1268,10 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     assert b"\r" not in raw_th and b"<svg " in raw_th and b"<script" not in raw_th.lower()
     assert b"http://" not in raw_th.lower() and b"https://" not in raw_th.lower()
     assert b"\r" not in tr_md.read_bytes()
+    raw_tc = tr_csv.read_bytes()
+    assert b"\r" not in raw_tc and len(raw_tc.decode("utf-8").splitlines()) == 4
 
-    # CLI --trend across 3 chronological wave files + --export-bundle + rc=2 on regression + <2 rejection + XSS check
+    # CLI --trend & --trend-dir (natural wave order v58-wave6 < v58-wave7 < v58-wave10 + signed CSV bundle + rc=2 on regression)
     f_tw6 = work_dir / "wave6_live.json"
     f_twi = work_dir / "wave7_ims.json"
     f_tw7 = work_dir / "wave7_unicom.json"
@@ -1260,8 +1292,53 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     v_tr_cli = json.loads(p_tr_cli.stdout)
     assert v_tr_cli["schema"] == "nx789j.bb_userland.trend.v1"
     assert v_tr_cli["verdict"] == "PASS" and v_tr_cli["status"] == "IMPROVED" and v_tr_cli["wave_count"] == 3
+    assert (tr_bdir / "bb_userland_trend.csv").is_file()
     p_tr_vb = run_cmd([sys.executable, str(vscript), "--verify-bundle", str(tr_bdir), "--require-pass"])
     assert json.loads(p_tr_vb.stdout)["verdict"] == "PASS"
+
+    # CLI --trend-dir with natural numeric wave ordering + bundle subdir auto-discovery + --csv-out alias
+    tdir_ok = work_dir / "trend_dir_nat"
+    if tdir_ok.exists():
+        shutil.rmtree(tdir_ok)
+    tdir_ok.mkdir(parents=True)
+    (tdir_ok / "v58-wave10.json").write_text(json.dumps(v_w7), encoding="utf-8")
+    (tdir_ok / "v58-wave6.json").write_text(json.dumps(v_w6), encoding="utf-8")
+    vmod.export_bb_userland_bundle(vmod.run_offline_suite("ims-ready"), tdir_ok / "v58-wave7_bundle")
+    (tdir_ok / "bundle_manifest.json").write_text(json.dumps({"schema": "nx789j.bb_userland.bundle.v1"}), encoding="utf-8")
+    tdir_csv = work_dir / "trend_dir_out.csv"
+    tdir_bdir = work_dir / "bundle_trend_dir"
+    if tdir_bdir.exists():
+        shutil.rmtree(tdir_bdir)
+    p_td = run_cmd([
+        sys.executable, str(vscript),
+        "--trend-dir", str(tdir_ok),
+        "--csv-out", str(tdir_csv),
+        "--export-bundle", str(tdir_bdir),
+    ])
+    v_td = json.loads(p_td.stdout)
+    assert v_td["schema"] == "nx789j.bb_userland.trend.v1" and v_td["verdict"] == "PASS" and v_td["status"] == "IMPROVED"
+    assert [r["wave"] for r in v_td["rows"]] == ["v58-wave6", "v58-wave7_bundle", "v58-wave10"]
+    assert b"\r" not in tdir_csv.read_bytes() and len(tdir_csv.read_text(encoding="utf-8").splitlines()) == 4
+    assert json.loads(run_cmd([sys.executable, str(vscript), "--verify-bundle", str(tdir_bdir), "--require-pass"]).stdout)["verdict"] == "PASS"
+
+    # --trend-dir regression (rc=2) and <2 files rejection (rc=2)
+    tdir_reg = work_dir / "trend_dir_reg"
+    if tdir_reg.exists():
+        shutil.rmtree(tdir_reg)
+    tdir_reg.mkdir(parents=True)
+    (tdir_reg / "v58-wave6.json").write_text(json.dumps(v_w6), encoding="utf-8")
+    (tdir_reg / "v58-wave7.json").write_text(json.dumps(v_w7), encoding="utf-8")
+    (tdir_reg / "v58-wave8.json").write_text(json.dumps(vmod.run_offline_suite("fault-emerg-ext")), encoding="utf-8")
+    p_td_reg = subprocess.run([sys.executable, str(vscript), "--trend-dir", str(tdir_reg)], capture_output=True, text=True)
+    assert p_td_reg.returncode == 2 and json.loads(p_td_reg.stdout)["verdict"] == "REGRESSION"
+
+    tdir_one = work_dir / "trend_dir_one"
+    if tdir_one.exists():
+        shutil.rmtree(tdir_one)
+    tdir_one.mkdir(parents=True)
+    (tdir_one / "v58-wave6.json").write_text(json.dumps(v_w6), encoding="utf-8")
+    p_td_one = subprocess.run([sys.executable, str(vscript), "--trend-dir", str(tdir_one)], capture_output=True, text=True)
+    assert p_td_one.returncode == 2
 
     p_tr_reg = subprocess.run(
         [sys.executable, str(vscript), "--trend", str(f_tw6), str(f_tw7), str(f_tw_bad)],
@@ -1287,8 +1364,8 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     htxt = p_help.stdout + "\n" + p_help.stderr
     for req_tok in (
         "--offline-fixture", "series-all", "serial-all", "diff-all", "bundle-all", "trend-all",
-        "--serial-log", "--compare", "--trend", "--com7", "--com7-series", "--com7-retries", "--interval-ms",
-        "--hot-py", "--timeout", "--report-html", "--report-md",
+        "--serial-log", "--compare", "--trend", "--trend-dir", "--com7", "--com7-series", "--com7-retries", "--interval-ms",
+        "--hot-py", "--timeout", "--report-html", "--report-md", "--report-csv", "--csv-out",
         "--export-bundle", "--verify-bundle", "--require-pass",
     ):
         assert req_tok in htxt, f"Missing fleet_dashboard discovery token in --help (COLUMNS=80): {req_tok}\n{htxt}"
@@ -1298,7 +1375,7 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
 
     print(
         f"[PASS] 6. verify_bb_userland_live.py host gates OK "
-        f"(6/2/4/3/6/3 healthy incl. live-v58-wave7-unicom + trend-all 8/0, 8/4/4/5/7/5 negative + bundle-all 49/0, series/serial/compare-rc2/trend-rc2/bundle-rc2/retries/HTML+SVG+MD/XSS/fleet-discovery, "
+        f"(6/2/4/3/6/4 healthy incl. live-v58-wave7-unicom + trend-all 9/0 + trend-dir/CSV, 8/4/4/5/7/5 negative + bundle-all 49/0, series/serial/compare-rc2/trend-rc2/bundle-rc2/retries/HTML+SVG+MD+CSV/XSS/fleet-discovery, "
         f"schemas=verify+series+serial+diff+trend+bundle.v1)"
     )
 

@@ -27,8 +27,10 @@ Exit codes: `0` on PASS, `2` on cross-wave `--compare`/`--trend` REGRESSION or `
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import html
+import io
 import json
 import pathlib
 import re
@@ -1615,6 +1617,94 @@ def compute_bb_userland_trend(entries: Sequence[Tuple[str, Dict[str, Any]]]) -> 
     }
 
 
+TREND_CSV_COLUMNS = (
+    "wave",
+    "schema",
+    "verdict",
+    "checks_passed",
+    "checks_failed",
+    "pass_rate_pct",
+    "cap_override_count",
+    "ims_patch_count",
+    "sms_fb_patches",
+    "rtp_aliased",
+    "wave9_aligned",
+    "crash_count",
+    "warning_count",
+    "zero_pii_ok",
+)
+
+
+def _natural_wave_sort_key(name: str) -> Tuple[Tuple[int, Any], ...]:
+    """Natural numeric sort key so `v58-wave6 < v58-wave7 < v58-wave10`."""
+    parts = re.split(r"(\d+)", name.lower())
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p != "")
+
+
+def load_trend_dir_entries(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
+    """Read-only auto-discovery of chronological wave verdicts/bundles in `trend_dir` (natural wave order)."""
+    if not trend_dir.exists() or not trend_dir.is_dir() or trend_dir.is_symlink():
+        raise ValueError(f"--trend-dir path must be an existing non-symlink directory: {trend_dir}")
+
+    discovered: List[Tuple[str, Dict[str, Any]]] = []
+    for child in sorted(trend_dir.iterdir(), key=lambda p: _natural_wave_sort_key(p.name)):
+        if child.is_symlink() or child.name.startswith("."):
+            continue
+        if child.is_file():
+            if child.suffix.lower() != ".json" or child.name == "bundle_manifest.json":
+                continue
+            try:
+                obj = json.loads(child.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(obj, dict) and obj.get("schema") in VALID_TREND_INPUT_SCHEMAS:
+                discovered.append((child.stem, obj))
+        elif child.is_dir():
+            cand_files: List[pathlib.Path] = []
+            man_p = child / "bundle_manifest.json"
+            if man_p.is_file() and not man_p.is_symlink():
+                try:
+                    man = json.loads(man_p.read_text(encoding="utf-8"))
+                    prim_rel = str(man.get("primary_artifact") or "") if isinstance(man, dict) else ""
+                    s_ok, fp, _ = _is_safe_bundle_relpath(child, prim_rel)
+                    if s_ok and fp is not None and fp.is_file():
+                        cand_files.append(fp)
+                except Exception:
+                    pass
+            for pname in ("bb_userland_verdict.json", "bb_userland_series.json", "bb_userland_serial.json"):
+                fp = child / pname
+                if fp.is_file() and not fp.is_symlink() and fp not in cand_files:
+                    cand_files.append(fp)
+            for fp in cand_files:
+                try:
+                    obj = json.loads(fp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and obj.get("schema") in VALID_TREND_INPUT_SCHEMAS:
+                    discovered.append((child.name, obj))
+                    break
+
+    discovered.sort(key=lambda item: _natural_wave_sort_key(item[0]))
+    if len(discovered) < 2:
+        raise ValueError(
+            f"--trend-dir {trend_dir} requires at least 2 valid wave verdict JSONs, found {len(discovered)}"
+        )
+    return discovered
+
+
+def render_trend_csv(res: Dict[str, Any]) -> str:
+    """Render pure-LF RFC-4180 CSV ledger for `nx789j.bb_userland.trend.v1` reports (zero PII)."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(list(TREND_CSV_COLUMNS))
+    rows = res.get("rows") if isinstance(res.get("rows"), list) else []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        writer.writerow([r.get(col, "") for col in TREND_CSV_COLUMNS])
+    return buf.getvalue().replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _make_fixture(name: str) -> Tuple[str, str, str, str, str]:
     """Return (log, ps, crashes, bootargs, expect_profile) deterministic CI fixtures."""
     ps_ok = (
@@ -2257,6 +2347,41 @@ def run_offline_trend_suite(fixture: str) -> Dict[str, Any]:
             total_failed += 1
             all_ok = False
             failures.append(f"{name}: expected PASS/{exp_status}, got {res['verdict']}/{res['status']} ({res['failures']})")
+
+    # 4th positive suite: --trend-dir natural wave ordering (`v58-wave6 < v58-wave7 < v58-wave10`) + CSV pure-LF check
+    with tempfile.TemporaryDirectory(prefix="bb_trend_dir_ci_") as td:
+        troot = pathlib.Path(td)
+        _write_lf(troot / "v58-wave10.json", json.dumps(v_w7, indent=2) + "\n")
+        _write_lf(troot / "v58-wave6.json", json.dumps(v_w6, indent=2) + "\n")
+        export_bb_userland_bundle(v_ims, troot / "v58-wave7_bundle")
+        _write_lf(troot / "unrelated_note.json", json.dumps({"note": "skip_me"}) + "\n")
+        td_entries = load_trend_dir_entries(troot)
+        td_labels = [lbl for lbl, _ in td_entries]
+        td_res = compute_bb_userland_trend(td_entries)
+        td_csv = render_trend_csv(td_res)
+        td_csv_lines = td_csv.splitlines()
+        td_ok = (
+            td_labels == ["v58-wave6", "v58-wave7_bundle", "v58-wave10"]
+            and td_res["verdict"] == "PASS"
+            and td_res["status"] == "IMPROVED"
+            and "\r" not in td_csv
+            and len(td_csv_lines) == 4
+            and td_csv_lines[0] == ",".join(TREND_CSV_COLUMNS)
+        )
+        profiles["trend-dir-natural-order"] = {
+            "verdict": "PASS" if td_ok else "FAIL",
+            "status": td_res["status"],
+            "wave_count": td_res["wave_count"],
+            "checks_passed": td_res["checks_passed"],
+            "checks_failed": td_res["checks_failed"],
+        }
+        total_imps += int(td_res["improvement_count"])
+        if td_ok:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+            failures.append(f"trend-dir-natural-order: labels={td_labels} verdict={td_res['verdict']}")
 
     for name, entries, req_code in neg_specs:
         res = compute_bb_userland_trend(entries)
@@ -3229,6 +3354,11 @@ def export_bb_userland_bundle(
     _write_lf(bundle_dir / primary_name, json.dumps(verdict, indent=2, ensure_ascii=False) + "\n")
     _write_lf(bundle_dir / "bb_userland_report.html", render_html_report(verdict, title=title))
     _write_lf(bundle_dir / "bb_userland_report.md", render_md_report(verdict, title=title))
+    trend_csv_path = bundle_dir / "bb_userland_trend.csv"
+    if schema == TREND_SCHEMA:
+        _write_lf(trend_csv_path, render_trend_csv(verdict))
+    elif trend_csv_path.is_file() and not trend_csv_path.is_symlink():
+        trend_csv_path.unlink()
 
     artifacts: List[Dict[str, Any]] = []
     for fp in sorted(bundle_dir.rglob("*")):
@@ -3476,6 +3606,14 @@ def verify_bb_userland_bundle(
                 json_issues.append(f"{rel}:bad_diff_contract")
             if sch == TREND_SCHEMA and ("verdict" not in doc or "wave_count" not in doc or "regression" not in doc or not isinstance(doc.get("rows"), list)):
                 json_issues.append(f"{rel}:bad_trend_contract")
+    if man_ok and man.get("primary_schema") == TREND_SCHEMA:
+        tcsv = bundle_dir / "bb_userland_trend.csv"
+        if "bb_userland_trend.csv" not in tracked_paths or not tcsv.is_file():
+            json_issues.append("missing_signed_trend_csv")
+        else:
+            first_csv_ln = tcsv.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+            if not first_csv_ln or first_csv_ln[0] != ",".join(TREND_CSV_COLUMNS):
+                json_issues.append("bad_trend_csv_header")
     saf_ok = bool(man.get("safety_invariants_ok", False)) if man_ok else False
     ver_ok = bool(man.get("overall_pass", False)) if man_ok else False
     gate_ok = json_checked >= 2 and len(json_issues) == 0 and saf_ok and (ver_ok if require_pass else True)
@@ -3539,6 +3677,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=pathlib.Path,
         help="Multi-wave chronological trend (>=2 verdict JSONs, rc=2 on regression)",
     )
+    ap.add_argument(
+        "--trend-dir",
+        metavar="DIR",
+        type=pathlib.Path,
+        help="Auto-discover wave verdicts/bundles in DIR in natural order (rc=2 on regression)",
+    )
     ap.add_argument("--com7", help="Run strictly read-only live check via hot.py on COM port (e.g. COM7)")
     ap.add_argument("--com7-series", type=int, metavar="N", help="Capture N (2..60) sequential read-only COM7 samples")
     ap.add_argument("--com7-retries", type=int, default=1, metavar="R", help="Read-only transient COM7 retries (1..5, default: 1)")
@@ -3550,6 +3694,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--json-out", type=pathlib.Path, help="Write JSON verdict to file")
     ap.add_argument("--report-html", type=pathlib.Path, help="Write zero-CDN offline HTML5 + SVG report to file")
     ap.add_argument("--report-md", type=pathlib.Path, help="Write Markdown morning diagnostic report to file")
+    ap.add_argument(
+        "--report-csv",
+        "--csv-out",
+        dest="report_csv",
+        type=pathlib.Path,
+        help="Write pure-LF RFC-4180 CSV ledger for --trend / --trend-dir / trend-all",
+    )
     ap.add_argument(
         "--export-bundle",
         type=pathlib.Path,
@@ -3575,6 +3726,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.error("--verify-bundle cannot be combined with --export-bundle")
     if args.trend and (args.com7 or args.com7_series is not None):
         ap.error("--trend cannot be combined with --com7 or --com7-series")
+    if args.trend_dir and (args.com7 or args.com7_series is not None or args.trend):
+        ap.error("--trend-dir cannot be combined with --com7, --com7-series, or --trend")
     if args.trend is not None and len(args.trend) < 2:
         ap.error("--trend requires at least 2 verdict JSON files")
 
@@ -3582,6 +3735,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = verify_bb_userland_bundle(args.verify_bundle, require_pass=args.require_pass)
     elif args.offline_fixture:
         res = run_offline_suite(args.offline_fixture)
+    elif args.trend_dir:
+        try:
+            td_entries = load_trend_dir_entries(args.trend_dir)
+        except ValueError as exc:
+            ap.error(str(exc))
+        res = compute_bb_userland_trend(td_entries)
     elif args.trend:
         trend_entries: List[Tuple[str, Dict[str, Any]]] = []
         for wp in args.trend:
@@ -3670,6 +3829,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _write_lf(args.report_html, render_html_report(res))
     if args.report_md:
         _write_lf(args.report_md, render_md_report(res))
+    if args.report_csv:
+        if res.get("schema") != TREND_SCHEMA:
+            ap.error("--report-csv requires --trend, --trend-dir, or --offline-fixture trend-all")
+        _write_lf(args.report_csv, render_trend_csv(res))
     if args.export_bundle:
         export_bb_userland_bundle(res, args.export_bundle)
 
