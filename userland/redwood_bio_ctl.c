@@ -202,8 +202,40 @@ save_ufp_state(const struct rw_bio_ufp_state *st)
 	return n == (ssize_t)sizeof(*st) ? 0 : -3;
 }
 
+static const char *
+rw_fp_qtee_rc_name_local(int32_t rc)
+{
+	switch (rc) {
+	case 0: return "ok";
+	case -1: return "not_supported";
+	case -2: return "einval_arg";
+	case -3: return "einval_addr";
+	case -4: return "eopnotsupp";
+	case -5: return "enomem";
+	case -12: return "v2_ebusy";
+	case 2: return "waitq_sleep";
+	case (int32_t)0x80000001u: return "qtee_err_0x80000001";
+	default: return "qtee_rc_other";
+	}
+}
+
+static const char *
+rw_fp_qtee_method_name_local(uint32_t method)
+{
+	switch (method) {
+	case 0u: return "is_call_avail";
+	case 1u: return "smc64_0x72000600_bss";
+	case 2u: return "smc32_0x32000600_low4g";
+	case 3u: return "v2_64_0x72000602_bss";
+	case 4u: return "v2_32_0x32000602_low4g";
+	case 5u: return "v2_64_0x72000602_lowdma";
+	case 6u: return "smc64_0x72000600_lowdma";
+	default: return "unknown";
+	}
+}
+
 static int
-cmd_probe_qtee(void)
+cmd_probe_qtee_ex(bool verbose)
 {
 	int ffd = open(RW_FP_DEV_PATH_LOCAL, O_RDONLY | O_NONBLOCK);
 	if (ffd < 0) {
@@ -238,7 +270,20 @@ cmd_probe_qtee(void)
 		    qc.spi_clk_refcnt, qc.spi_clk_enable_count, qc.spi_clk_disable_count,
 		    qc.sep_apple_pay_supported);
 	}
+	if (verbose) {
+		printf("QTEE_DIAG: method=%u(%s) rc=%d(0x%08x,%s) resp_type_a1=%d result_a2=0x%x\n",
+		    qc.smcinvoke_probe_method, rw_fp_qtee_method_name_local(qc.smcinvoke_probe_method),
+		    (int)qc.smcinvoke_probe_rc, (unsigned)(uint32_t)qc.smcinvoke_probe_rc,
+		    rw_fp_qtee_rc_name_local(qc.smcinvoke_probe_rc),
+		    (int)qc.smcinvoke_probe_a1, (unsigned)qc.smcinvoke_probe_a2);
+	}
 	return 0;
+}
+
+static int
+cmd_probe_qtee(void)
+{
+	return cmd_probe_qtee_ex(false);
 }
 
 static int
@@ -655,6 +700,9 @@ main(int argc, char **argv)
 	}
 	if (strcmp(cmd, "probe-qtee") == 0) {
 		return cmd_probe_qtee();
+	}
+	if (strcmp(cmd, "probe-qtee-diag") == 0) {
+		return cmd_probe_qtee_ex(true);
 	}
 	if (strcmp(cmd, "fp-f2-status") == 0) {
 		struct rw_bio_ufp_state ust;

@@ -1748,7 +1748,7 @@ struct tsan_gps_shared {
     struct tsan_gps_tx       tx;
     uint8_t                  xtra_scratch[RW_GPS_MAX_XTRA_QMI_REQ];
     uint64_t                 mono_ms;
-    uint32_t                 ops_done[4];
+    uint32_t                 ops_done[8];
     uint32_t                 rx_fed;
     uint32_t                 ev_popped;
     uint32_t                 nmea_popped;
@@ -1772,7 +1772,8 @@ static void *tsan_gps_worker(void *arg) {
         uint64_t r = tsan_gps_rng(&rng);
         uint32_t q = __atomic_load_n(&sh->quiesced, __ATOMIC_ACQUIRE);
 
-        if (wa->tid == 0u) {
+        uint32_t role = wa->tid & 3u;
+        if (role == 0u) {
             /* Producer: MPSS QRTR/QMI LOC RX (valid POSITION/SV/NMEA/XTRA + adversarial wire packets) */
             uint32_t act = (uint32_t)((r >> 8) % 5u);
             uint32_t plen = 0u;
@@ -1815,7 +1816,7 @@ static void *tsan_gps_worker(void *arg) {
             }
             assert(!sh->st.lun5_touched);
             pthread_mutex_unlock(&sh->gps_mtx);
-        } else if (wa->tid == 1u) {
+        } else if (role == 1u) {
             /* Control: runtime poll, duty-cycle START/STOP, UTC/POS/XTRA & DMS/SSR churn */
             pthread_mutex_lock(&sh->gps_mtx);
             sh->mono_ms += 25ULL + (r % 500ULL);
@@ -1851,7 +1852,7 @@ static void *tsan_gps_worker(void *arg) {
             }
             assert(!sh->st.lun5_touched);
             pthread_mutex_unlock(&sh->gps_mtx);
-        } else if (wa->tid == 2u) {
+        } else if (role == 2u) {
             /* Multi-PID /dev/redwood-gps event + NMEA ring consumer (6 PIDs -> 4-slot LRU) */
             struct redwood_gps_event ev;
             struct redwood_gps_nmea_record nr;
@@ -1912,23 +1913,25 @@ int main(void) {
     rw_gps_state_on_qrtr_server(&sh.st, 16u, 2u, 0u, 135u);
     sh.mono_ms = 1000ULL;
 
-    pthread_t th[4];
-    struct tsan_gps_worker_arg args[4];
-    for (uint32_t i = 0u; i < 4u; i++) {
+    pthread_t th[8];
+    struct tsan_gps_worker_arg args[8];
+    for (uint32_t i = 0u; i < 8u; i++) {
         args[i].sh = &sh;
         args[i].tid = i;
-        args[i].iters = 6250u; /* 4 threads x 6,250 = 25,000 concurrent TSan steps */
+        args[i].iters = 6250u; /* 8 threads x 6,250 = 50,000 concurrent TSan steps */
         assert(pthread_create(&th[i], NULL, tsan_gps_worker, &args[i]) == 0);
     }
-    for (uint32_t i = 0u; i < 4u; i++) {
+    for (uint32_t i = 0u; i < 8u; i++) {
         assert(pthread_join(th[i], NULL) == 0);
     }
     __atomic_store_n(&sh.quiesced, 0u, __ATOMIC_RELEASE);
     assert(!sh.st.lun5_touched);
-    assert(sh.ops_done[0] + sh.ops_done[1] + sh.ops_done[2] + sh.ops_done[3] == 25000u);
-    assert(sh.rx_fed >= 4000u && sh.probes_fmt == 6250u);
+    uint32_t total_ops = 0u;
+    for (uint32_t i = 0u; i < 8u; i++) total_ops += sh.ops_done[i];
+    assert(total_ops == 50000u);
+    assert(sh.rx_fed >= 8000u && sh.probes_fmt == 12500u);
     pthread_mutex_destroy(&sh.gps_mtx);
-    printf("WAVE17_GPS_TSAN_4T_25K_PASS: steps=25000 threads=4 rx_fed=%u ev_pop=%u nmea_pop=%u probes=%u\n",
+    printf("WAVE18_GPS_TSAN_8T_50K_PASS: steps=50000 threads=8 rx_fed=%u ev_pop=%u nmea_pop=%u probes=%u\n",
            sh.rx_fed, sh.ev_popped, sh.nmea_popped, sh.probes_fmt);
     return 0;
 }
@@ -1979,8 +1982,36 @@ def pick_host_cc() -> str | None:
     return None
 
 
+def pick_host_compilers() -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for tag, cands in (
+        ("clang", ("/usr/bin/clang-18", "/usr/bin/clang", "clang")),
+        ("gcc", ("/usr/bin/gcc-13", "/usr/bin/gcc", "gcc")),
+    ):
+        for c in cands:
+            p = c if c.startswith("/") else shutil.which(c)
+            if p and Path(p).is_file():
+                found.append((tag, p))
+                break
+    if not found:
+        cc = pick_host_cc()
+        if cc:
+            found.append(("cc", cc))
+    return found
+
+
+def run_tsan_binary(exe: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
+    if run.returncode != 0 and "FATAL: ThreadSanitizer: unexpected memory mapping" in (run.stderr + run.stdout):
+        setarch = shutil.which("setarch")
+        if setarch:
+            arch = os.uname().machine if hasattr(os, "uname") else "x86_64"
+            run = subprocess.run([setarch, arch, "-R", str(exe)], capture_output=True, text=True, env=env)
+    return run
+
+
 def check_asan_ubsan_c_tests() -> None:
-    print("[3/7] Running ASan + UBSan host C tests on redwood_gps.c, inject_location26.c & redwood_gnssd.c...")
+    print("[3/7] Running ASan + UBSan + Dual-Compiler 8-thread TSan+UBSan host C tests on redwood_gps.c, inject_location26.c & redwood_gnssd.c...")
     cc = pick_host_cc()
     if cc is None:
         print("  SKIP (no host C compiler on this OS; run on xiaoxin)")
@@ -2027,31 +2058,36 @@ def check_asan_ubsan_c_tests() -> None:
             print("STDOUT:\n" + run2.stdout + "\nSTDERR:\n" + run2.stderr)
             raise AssertionError(f"userland host C test execution failed (rc={run2.returncode})")
 
-        # 3b2. Wave 17: 4-thread ThreadSanitizer (-fsanitize=thread,undefined) 25,000-step concurrency stress
+        # 3b2. Wave 18: Dual-Compiler (clang + gcc) 8-thread ThreadSanitizer (-fsanitize=thread,undefined) 50,000-step concurrency stress
         h_tsan = td_p / "harness_gps_tsan.c"
         h_tsan.write_text(C_TSAN_GPS_HARNESS, encoding="utf-8")
-        e_tsan = td_p / "gps_tsan_test"
-        cmd_tsan = [
-            cc, "-std=c11", "-O2", "-g",
-            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
-            "-fsanitize=thread,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
-            "-pthread",
-            "-I", str(GPS_H.parent),
-            str(GPS_C), str(h_tsan), "-o", str(e_tsan), "-lm",
-        ]
-        res_ts = subprocess.run(cmd_tsan, capture_output=True, text=True)
-        if res_ts.returncode != 0:
-            print("GPS TSAN COMPILE STDERR:\n" + res_ts.stderr)
-            raise AssertionError(f"gps TSan C test compile failed (rc={res_ts.returncode})")
         ts_env = dict(os.environ)
         ts_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
-        run_ts = subprocess.run([str(e_tsan)], capture_output=True, text=True, env=ts_env)
-        if run_ts.returncode != 0 or "WAVE17_GPS_TSAN_4T_25K_PASS" not in run_ts.stdout:
-            print("GPS TSAN STDOUT:\n" + run_ts.stdout + "\nGPS TSAN STDERR:\n" + run_ts.stderr)
-            raise AssertionError(f"gps 4-thread TSan stress failed (rc={run_ts.returncode})")
-        for line in run_ts.stdout.splitlines():
-            if line.startswith("WAVE17_"):
-                print("  " + line)
+        compilers = pick_host_compilers()
+        ran_tags: list[str] = []
+        for tag, comp in compilers:
+            e_tsan = td_p / f"gps_tsan_test_{tag}"
+            cmd_tsan = [
+                comp, "-std=c11", "-O2", "-g",
+                "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+                "-fsanitize=thread,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                "-pthread",
+                "-I", str(GPS_H.parent),
+                str(GPS_C), str(h_tsan), "-o", str(e_tsan), "-lm",
+            ]
+            res_ts = subprocess.run(cmd_tsan, capture_output=True, text=True)
+            if res_ts.returncode != 0:
+                print(f"GPS TSAN ({tag}={comp}) COMPILE STDERR:\n" + res_ts.stderr)
+                raise AssertionError(f"gps TSan ({tag}) compile failed (rc={res_ts.returncode})")
+            run_ts = run_tsan_binary(e_tsan, ts_env)
+            if run_ts.returncode != 0 or "WAVE18_GPS_TSAN_8T_50K_PASS" not in run_ts.stdout:
+                print(f"GPS TSAN ({tag}) STDOUT:\n" + run_ts.stdout + f"\nGPS TSAN ({tag}) STDERR:\n" + run_ts.stderr)
+                raise AssertionError(f"gps 8-thread TSan ({tag}) stress failed (rc={run_ts.returncode})")
+            ran_tags.append(tag)
+            for line in run_ts.stdout.splitlines():
+                if line.startswith("WAVE18_"):
+                    print(f"  [{tag}] {line}")
+        assert len(ran_tags) >= 1
 
         # 3c. Wave 7-8 C -> Python E2E verification (single + multi-sample indoor->outdoor soak + HTML/MD)
         gps_fix_line = next(

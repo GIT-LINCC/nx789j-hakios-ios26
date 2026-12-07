@@ -27,6 +27,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <miscfs/devfs/devfs.h>
+#include <pexpert/pexpert.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
@@ -43,6 +44,7 @@
 #include <vm/vm_kern_xnu.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
@@ -390,6 +392,33 @@ fp_clamp_i16(int64_t v)
 	return (int16_t)v;
 }
 
+const char *
+rw_fp_qtee_rc_name(int32_t rc)
+{
+	switch (rc) {
+	case 0:
+		return "ok";
+	case RW_FP_QCOM_SMCCC_NOT_SUPPORTED:
+		return "not_supported";
+	case RW_FP_QCOM_SCM_EINVAL_ARG:
+		return "einval_arg";
+	case RW_FP_QCOM_SCM_EINVAL_ADDR:
+		return "einval_addr";
+	case RW_FP_QCOM_SCM_EOPNOTSUPP:
+		return "eopnotsupp";
+	case RW_FP_QCOM_SCM_ENOMEM:
+		return "enomem";
+	case RW_FP_QCOM_SCM_V2_EBUSY:
+		return "v2_ebusy";
+	case RW_FP_QCOM_SCM_WAITQ_SLEEP:
+		return "waitq_sleep";
+	case RW_FP_QCOM_QTEE_ERR_FAILURE:
+		return "qtee_err_0x80000001";
+	default:
+		return "qtee_rc_other";
+	}
+}
+
 /*
  * Opt-in read-only SM8750 QTEE capability probe:
  *   - SHM Bridge (0x02000C1C..1E) lives in ARM_SMCCC_OWNER_SIP (0x02), so QCOM_SCM_SVC_INFO(0x06) /
@@ -427,16 +456,25 @@ rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, vo
 				{ RW_FP_QCOM_SMC_SMCINVOKE,       RW_FP_QTEE_PROBE_METHOD_SMC32 },
 			};
 			bool have_diag = false;
+			bool has_lowdma = (ops->scm_has_lowdma != NULL) ? ops->scm_has_lowdma(ops_ctx) : false;
 
 			for (unsigned i = 0u; i < 4u; i++) {
 				int32_t rc_i = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
 				int64_t a1_i = 0;
 				uint64_t a2_i = 0ULL;
+				uint32_t m_i = k_probes[i].method;
+				if (has_lowdma) {
+					if (m_i == RW_FP_QTEE_PROBE_METHOD_V2_64) {
+						m_i = RW_FP_QTEE_PROBE_METHOD_V2_64_LOWDMA;
+					} else if (m_i == RW_FP_QTEE_PROBE_METHOD_SMC64) {
+						m_i = RW_FP_QTEE_PROBE_METHOD_SMC64_LOWDMA;
+					}
+				}
 				bool ok_i = ops->scm_probe_qtee_invoke_ex(ops_ctx, k_probes[i].fn,
 				    &rc_i, &a1_i, &a2_i);
 				if (ok_i) {
 					smc_ok = true;
-					method = k_probes[i].method;
+					method = m_i;
 					raw_rc = rc_i;
 					raw_a1 = fp_clamp_i16(a1_i);
 					raw_a2 = (uint16_t)(a2_i & 0xFFFFu);
@@ -446,7 +484,7 @@ rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, vo
 				    (raw_rc == RW_FP_QCOM_SMCCC_NOT_SUPPORTED &&
 				     rc_i != RW_FP_QCOM_SMCCC_NOT_SUPPORTED)) {
 					have_diag = true;
-					method = k_probes[i].method;
+					method = m_i;
 					raw_rc = rc_i;
 					raw_a1 = fp_clamp_i16(a1_i);
 					raw_a2 = (uint16_t)(a2_i & 0xFFFFu);
@@ -862,6 +900,9 @@ static LCK_MTX_DECLARE(fp_lock, &fp_lck_grp);
 static struct rw_fp_state g_fp_state;
 static struct rw_fp_ring g_fp_ring;
 static vm_offset_t g_fp_tlmm;   /* permanently cached TLMM mapping (zero ml_io_unmap) */
+static vm_offset_t g_fp_lowdma_va; /* permanently cached <4 GiB lowdma WCOMB page (zero ml_io_unmap) */
+static uint64_t g_fp_lowdma_pa;
+static bool g_fp_lowdma_checked;
 static volatile uint32_t g_fp_quiesced;
 static bool g_fp_devfs_ready;
 static uint32_t g_fp_open_writers;
@@ -993,14 +1034,65 @@ fp_hw_scm_is_call_avail(__unused void *ctx, uint32_t target_fn_id)
 static uint64_t g_fp_scm_ext_args[8] __attribute__((aligned(64)));
 
 /*
+ * Lazily map a dedicated conflict-free 16 KiB <4 GiB lowdma staging page (+3.5 MiB) for SM8750
+ * Qualcomm SMC nargs > 3 extended-arg descriptors (protected by fp_lock, zero boot-time map,
+ * zero ml_io_unmap, aligned volatile Device-GRE/WCOMB stores only — never memset/DC ZVA).
+ */
+static bool
+fp_lowdma_ensure_mapped_locked(uint64_t *pa_out)
+{
+	if (!g_fp_lowdma_checked) {
+		uint64_t low = 0ULL;
+		uint32_t low_mb = 128u;
+		g_fp_lowdma_checked = true;
+		if (PE_parse_boot_argn("lowdma", &low, sizeof(low)) &&
+		    low != 0ULL && low < 0x100000000ULL) {
+			(void)PE_parse_boot_argn("lowdma_mb", &low_mb, sizeof(low_mb));
+			if (low_mb == 0u || low_mb > 1024u) {
+				low_mb = 128u;
+			}
+			uint64_t stage_pa = (low + RW_FP_LOWDMA_STAGE_OFF + (uint64_t)PAGE_MASK) &
+			    ~(uint64_t)PAGE_MASK;
+			uint64_t low_end = low + ((uint64_t)low_mb << 20);
+			if (stage_pa + PAGE_SIZE <= low_end &&
+			    stage_pa + PAGE_SIZE <= low + 0x00400000ULL &&
+			    stage_pa + PAGE_SIZE <= 0x100000000ULL &&
+			    (stage_pa & 0x3FULL) == 0ULL) {
+				vm_offset_t va = ml_io_map_wcomb((vm_offset_t)stage_pa, PAGE_SIZE);
+				if (va != 0) {
+					g_fp_lowdma_va = va;
+					g_fp_lowdma_pa = stage_pa;
+				}
+			}
+		}
+	}
+	if (g_fp_lowdma_va != 0 && g_fp_lowdma_pa != 0ULL) {
+		if (pa_out != NULL) {
+			*pa_out = g_fp_lowdma_pa;
+		}
+		return true;
+	}
+	return false;
+}
+
+static bool
+fp_hw_scm_has_lowdma(__unused void *ctx)
+{
+	return fp_lowdma_ensure_mapped_locked(NULL);
+}
+
+/*
  * Strictly read-only, zero-payload-DMA empty-buffer SMCINVOKE probe matching upstream mainline
  * Linux drivers/firmware/qcom/qcom_scm.c (qcom_scm_qtee_init -> qcom_scm_qtee_invoke_smc(0,0,0,0))
  * and qcom_scm-smc.c nargs > 3 extended-arg ABI:
  *   - Hard-whitelisted to {0x72000602, 0x72000600, 0x32000602, 0x32000600} with arginfo=0x224.
- *   - Because nargs=4 > 3, x5 MUST carry a valid < 4 GiB cache-cleaned physical address holding
- *     extra_args[0] = outbuf_size (0). Passing x5=0 causes SM8750 TZ to reject with QCOM_SCM_ERROR (-1).
+ *   - Wave 18: Prefers the dedicated <4 GiB lowdma WCOMB staging page (+3.5 MiB) for x5 (matching
+ *     SM8750 TZ <4 GiB descriptor requirements observed on PAS/assign_mem), falling back cleanly
+ *     to 48-bit BSS g_fp_scm_ext_args for SMC64 or kmem_alloc_contig for SMC32 when lowdma is absent.
+ *   - Implements upstream qcom_scm-smc.c QCOM_SCM_V2_EBUSY (-12) bounded retry and clean non-spinning
+ *     exit on QCOM_SCM_WAITQ_SLEEP (2).
  *   - Returns true iff QTEE responds with x0 != -1 (NOT_SUPPORTED/QCOM_SCM_ERROR) and x0 != -4 (EOPNOTSUPP),
- *     while exporting raw x0 (rc), x1 (result), and x2 (response_type) for deterministic telemetry.
+ *     while exporting raw x0 (rc), x1 (response_type), and x2 (result) for deterministic telemetry.
  */
 static bool
 fp_hw_scm_probe_qtee_invoke_ex(__unused void *ctx, uint32_t fn_id,
@@ -1024,76 +1116,108 @@ fp_hw_scm_probe_qtee_invoke_ex(__unused void *ctx, uint32_t fn_id,
 #if defined(__aarch64__) || defined(__arm64__)
 	const bool is_smc64 = (fn_id & 0x40000000u) != 0u;
 	vm_offset_t fallback_va = 0;
-	void *ext_va = (void *)g_fp_scm_ext_args;
-	uint64_t ext_pa = kvtophys((vm_offset_t)g_fp_scm_ext_args);
-	bool pa_valid = (ext_pa != 0ULL) && ((ext_pa & 0x3FULL) == 0ULL) &&
-	    (is_smc64 ? ((ext_pa >> 48) == 0ULL) : (ext_pa <= RW_FP_QTEE_DMA_MAX_PHYS));
+	uint64_t ext_pa = 0ULL;
+	bool used_lowdma = false;
 
-	if (!pa_valid) {
-		if (is_smc64) {
-			if (raw_rc_out != NULL) {
-				*raw_rc_out = -ENOMEM;
-			}
-			return false;
+	if (fp_lowdma_ensure_mapped_locked(&ext_pa)) {
+		/* Device-GRE/WCOMB safe aligned volatile 64-bit zeroing (never DC ZVA/memset) */
+		volatile uint64_t *vp = (volatile uint64_t *)g_fp_lowdma_va;
+		for (unsigned w = 0u; w < 8u; w++) {
+			vp[w] = 0ULL;
 		}
-		ppnum_t max_pnum = (ppnum_t)(0x100000000ULL >> PAGE_SHIFT);
-		if (kmem_alloc_contig(kernel_map, &fallback_va, PAGE_SIZE, PAGE_MASK, max_pnum, 0,
-		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-			if (raw_rc_out != NULL) {
-				*raw_rc_out = -ENOMEM;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		used_lowdma = true;
+	} else {
+		void *ext_va = (void *)g_fp_scm_ext_args;
+		ext_pa = kvtophys((vm_offset_t)g_fp_scm_ext_args);
+		bool pa_valid = (ext_pa != 0ULL) && ((ext_pa & 0x3FULL) == 0ULL) &&
+		    (is_smc64 ? ((ext_pa >> 48) == 0ULL) : (ext_pa <= RW_FP_QTEE_DMA_MAX_PHYS));
+
+		if (!pa_valid) {
+			if (is_smc64) {
+				if (raw_rc_out != NULL) {
+					*raw_rc_out = -ENOMEM;
+				}
+				return false;
 			}
-			return false;
-		}
-		ext_va = (void *)fallback_va;
-		ext_pa = kvtophys(fallback_va);
-		if (ext_pa == 0ULL || ext_pa > RW_FP_QTEE_DMA_MAX_PHYS) {
-			kmem_free(kernel_map, fallback_va, PAGE_SIZE);
-			if (raw_rc_out != NULL) {
-				*raw_rc_out = -ENOMEM;
+			ppnum_t max_pnum = (ppnum_t)(0x100000000ULL >> PAGE_SHIFT);
+			if (kmem_alloc_contig(kernel_map, &fallback_va, PAGE_SIZE, PAGE_MASK, max_pnum, 0,
+			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+				if (raw_rc_out != NULL) {
+					*raw_rc_out = -ENOMEM;
+				}
+				return false;
 			}
-			return false;
+			ext_va = (void *)fallback_va;
+			ext_pa = kvtophys(fallback_va);
+			if (ext_pa == 0ULL || ext_pa > RW_FP_QTEE_DMA_MAX_PHYS) {
+				kmem_free(kernel_map, fallback_va, PAGE_SIZE);
+				if (raw_rc_out != NULL) {
+					*raw_rc_out = -ENOMEM;
+				}
+				return false;
+			}
 		}
+
+		memset(ext_va, 0, sizeof(g_fp_scm_ext_args));
+		FlushPoC_DcacheRegion((vm_offset_t)ext_va, sizeof(g_fp_scm_ext_args));
+		__asm__ volatile ("dsb sy" ::: "memory");
 	}
-
-	memset(ext_va, 0, sizeof(g_fp_scm_ext_args));
-	FlushPoC_DcacheRegion((vm_offset_t)ext_va, sizeof(g_fp_scm_ext_args));
-	__asm__ volatile ("dsb sy" ::: "memory");
+	(void)used_lowdma;
 
 	const uint64_t fn = (uint64_t)fn_id;
-	uint64_t session = 0ULL;
 	bool alive = false;
 
-	for (int i = 0; i < 64; i++) {
-		register uint64_t x0 __asm__("x0") = (i == 0) ? fn : 1ULL;
-		register uint64_t x1 __asm__("x1") = (uint64_t)RW_FP_QCOM_SMC_SMCINVOKE_ARGI;
-		register uint64_t x2 __asm__("x2") = 0ULL; /* args[0]: inbuf = 0 (empty, zero DMA) */
-		register uint64_t x3 __asm__("x3") = 0ULL; /* args[1]: inbuf_size = 0 */
-		register uint64_t x4 __asm__("x4") = 0ULL; /* args[2]: outbuf = 0 */
-		register uint64_t x5 __asm__("x5") = ext_pa; /* extended-arg <4GiB PA holding args[3]=0 */
-		register uint64_t x6 __asm__("x6") = session;
-		register uint64_t x7 __asm__("x7") = 0ULL;
+	for (unsigned retry = 0u; retry <= RW_FP_QCOM_SMC_EBUSY_MAX_RETRY; retry++) {
+		uint64_t session = 0ULL;
+		int32_t rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+		int64_t a1 = 0;
+		uint64_t a2 = 0ULL;
+		bool completed = false;
 
-		__asm__ volatile ("smc #0"
-		    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3),
-		      "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
-		    :
-		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-		session = x6;
-		if (x0 != 1ULL) {
-			int32_t rc = (int32_t)(int64_t)x0;
-			if (raw_rc_out != NULL) {
-				*raw_rc_out = rc;
+		for (int i = 0; i < 64; i++) {
+			register uint64_t x0 __asm__("x0") = (i == 0) ? fn : 1ULL;
+			register uint64_t x1 __asm__("x1") = (uint64_t)RW_FP_QCOM_SMC_SMCINVOKE_ARGI;
+			register uint64_t x2 __asm__("x2") = 0ULL; /* args[0]: inbuf = 0 (empty, zero DMA) */
+			register uint64_t x3 __asm__("x3") = 0ULL; /* args[1]: inbuf_size = 0 */
+			register uint64_t x4 __asm__("x4") = 0ULL; /* args[2]: outbuf = 0 */
+			register uint64_t x5 __asm__("x5") = ext_pa; /* extended-arg PA holding args[3]=0 */
+			register uint64_t x6 __asm__("x6") = session;
+			register uint64_t x7 __asm__("x7") = 0ULL;
+
+			__asm__ volatile ("smc #0"
+			    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3),
+			      "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
+			    :
+			    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+			session = x6;
+			if (x0 != 1ULL) {
+				rc = (int32_t)(int64_t)x0;
+				a1 = (int64_t)x1;
+				a2 = x2;
+				completed = true;
+				break;
 			}
-			if (res_a1_out != NULL) {
-				*res_a1_out = (int64_t)x1;
-			}
-			if (res_a2_out != NULL) {
-				*res_a2_out = x2;
-			}
-			alive = (rc != RW_FP_QCOM_SMCCC_NOT_SUPPORTED &&
-			    rc != RW_FP_QCOM_SCM_EOPNOTSUPP);
+		}
+		if (!completed) {
 			break;
 		}
+		if (rc == RW_FP_QCOM_SCM_V2_EBUSY && retry < RW_FP_QCOM_SMC_EBUSY_MAX_RETRY) {
+			delay(1000u);
+			continue;
+		}
+		if (raw_rc_out != NULL) {
+			*raw_rc_out = rc;
+		}
+		if (res_a1_out != NULL) {
+			*res_a1_out = a1;
+		}
+		if (res_a2_out != NULL) {
+			*res_a2_out = a2;
+		}
+		alive = (rc != RW_FP_QCOM_SMCCC_NOT_SUPPORTED &&
+		    rc != RW_FP_QCOM_SCM_EOPNOTSUPP);
+		break;
 	}
 	if (fallback_va != 0) {
 		kmem_free(kernel_map, fallback_va, PAGE_SIZE);
@@ -1121,6 +1245,7 @@ static const struct rw_fp_hw_ops g_fp_hw_ops = {
 	.scm_is_call_avail        = fp_hw_scm_is_call_avail,
 	.scm_probe_qtee_invoke    = fp_hw_scm_probe_qtee_invoke,
 	.scm_probe_qtee_invoke_ex = fp_hw_scm_probe_qtee_invoke_ex,
+	.scm_has_lowdma           = fp_hw_scm_has_lowdma,
 };
 
 static void

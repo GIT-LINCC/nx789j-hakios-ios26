@@ -129,6 +129,8 @@ VALID_PROFILES = (
     "v58w7-live-baseline",
     "v58w9-live-baseline",
     "v58w9-target-online",
+    "v58w10-live-baseline",
+    "v58w11-live-baseline",
     "qtee-smc64-probed",
 )
 
@@ -145,6 +147,8 @@ VALID_SERIAL_PROFILES = (
     "serial-clean-boot",
     "serial-indoor-outdoor",
     "serial-v58w9-live",
+    "serial-v58w10-live",
+    "serial-v58w11-live",
 )
 
 EXPECTED_SMCINVOKE_ID = 0x32000600
@@ -809,8 +813,32 @@ def verify_capture(
                       f"state={gps['state']} ro_supp=0x{gps.get('ro_supp_mask', 0):x} "
                       f"s2=0x{gps.get('stage2_supp_mask', 0):x} shm={qtee['shm_bridge_avail'] if qtee else None} "
                       f"probe=({qtee.get('probe_method') if qtee else None},{qtee.get('probe_rc') if qtee else None})")
+        elif expect_profile in ("v58w10-live-baseline", "v58w11-live-baseline"):
+            # Verbatim live NX789J SM8750 v58-wave10 (#1294) / v58-wave11 (#1302) hardware telemetry:
+            #   FIRST live QTEE SMCInvoke lit up (smcinvoke=1, shm_bridge=1, probe(m=3,rc=-2147483647,a1=0,a2=0x0))
+            #   + GPS state=ro_ok_online (loc=1(0:128/135,v2.0), lock=mt(3), ro_diag supp=0x1f/s2=0x3f/e3=3/e4=0, lun5=0).
+            add_check("profile_v58w10_w11_live_qtee_and_gps_online",
+                      gps["state"] == "ro_ok_online"
+                      and gps["subsys"] == "bound"
+                      and gps["loc_found"] == 1
+                      and gps["cdfw"] == 1
+                      and gps["slim"] == 1
+                      and gps["lun5_touched"] == 0
+                      and gps["ro_off"] == 0
+                      and gps.get("ro_supp_mask") == 0x1F
+                      and gps.get("stage2_supp_mask") == 0x3F
+                      and qtee is not None
+                      and qtee["smcinvoke_avail"] == 1
+                      and qtee["shm_bridge_avail"] == 1
+                      and qtee["sep_apple_pay"] == 0
+                      and qtee.get("probe_method") in (3, 5)
+                      and qtee.get("probe_rc") not in (None, -1, -4),
+                      f"state={gps['state']} ro_supp=0x{gps.get('ro_supp_mask', 0):x} "
+                      f"s2=0x{gps.get('stage2_supp_mask', 0):x} smc={qtee['smcinvoke_avail'] if qtee else None} "
+                      f"shm={qtee['shm_bridge_avail'] if qtee else None} "
+                      f"probe=({qtee.get('probe_method') if qtee else None},{qtee.get('probe_rc') if qtee else None})")
         elif expect_profile == "v58w9-target-online":
-            # Wave 16 target hardware profile: QTEE V2 SMC64 0x72000602 + x5 ext_pa ALIVE (m=3, rc=0/a1!=0 or rc=-2)
+            # Wave 16-18 target hardware profile: QTEE V2 SMC64 0x72000602 + x5 ext_pa ALIVE (m=1..6, rc not -1/-4)
             # + live SM8750 QMI LOC v2.0 promoted cleanly from ro_ok_offline -> ro_ok_online with ro_diag telemetry.
             add_check("profile_v58w9_qtee_and_gps_online",
                       gps["state"] == "ro_ok_online"
@@ -823,7 +851,7 @@ def verify_capture(
                       and qtee["smcinvoke_avail"] == 1
                       and qtee["shm_bridge_avail"] == 1
                       and qtee["sep_apple_pay"] == 0
-                      and qtee.get("probe_method") in (1, 2, 3, 4)
+                      and qtee.get("probe_method") in (1, 2, 3, 4, 5, 6)
                       and qtee.get("probe_rc") not in (None, -1, -4),
                       f"state={gps['state']} ro_supp=0x{gps.get('ro_supp_mask', 0):x} "
                       f"smc={qtee['smcinvoke_avail'] if qtee else None} "
@@ -834,7 +862,7 @@ def verify_capture(
                       qtee is not None
                       and qtee["smcinvoke_avail"] == 1
                       and qtee["shm_bridge_avail"] == 1
-                      and qtee.get("probe_method") in (1, 2, 3, 4)
+                      and qtee.get("probe_method") in (1, 2, 3, 4, 5, 6)
                       and qtee.get("probe_rc") not in (None, -1, -4),
                       f"smc={qtee['smcinvoke_avail'] if qtee else None} "
                       f"m={qtee.get('probe_method') if qtee else None} "
@@ -1071,6 +1099,50 @@ def _make_fixture(profile: str) -> dict[str, str]:
             "gnssd_diag": gnssd_base.format(loc=1, s2=0, fix=0)
             + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.60/2.15 tunnel_max_step=4.80m",
         }
+    if profile == "v58w10-live-baseline":
+        # Verbatim #1294 live NX789J SM8750 v58-wave10 hardware telemetry (20261207-105325):
+        #   HISTORIC FIRST SM8750 QTEE SMCInvoke ALIVE: smcinvoke(0x32000600)=1, shm_bridge(0x02000c1e)=1,
+        #   probe(m=3,rc=-2147483647,a1=0,a2=0x0) + GPS ro_ok_online loc=1(0:128,v2.0) + 36/0 PASS.
+        q = qtee_base.format(smc=1, shm=1, en=0, dis=0) + " probe(m=3,rc=-2147483647,a1=0,a2=0x0)"
+        return {
+            "probe_qtee": q,
+            "fp_f2_status": f2_base.format(optin="off", strikes=0, locked=0, ver=0) + q,
+            "fp_probe": fp_probe_base.format(pwr="off", smc=1, shm=1, en=0, dis=0).replace("dbv=0x3ff", "dbv=0x0")
+            + " qtee_probe=(m=3,rc=-2147483647,a1=0,a2=0x0)",
+            "gps_probe": (
+                "state=ro_ok_online subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro "
+                "loc=1(0:128,v2.0) cdfw=1 slim=1 dms_op=-1 ro(tx=0x1f,resp=0x17,ind=0x7,off=0x0) "
+                "supp=22B(ss=1) lock=mt(3) opmode=standalone(4) nmea=0x0 "
+                "orbits=0/0(valid=0h,xtra=0/0) assist(utc=0,pos=0) "
+                "eng=unk s2=0 rx=8/0 tx=5/0 fix=0/0 ttff=0ms areq=0 xto=0 "
+                "pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=0/4,drop=0) "
+                "ro_diag(supp=0x1f,s2=0x3f,e3=3,i3=-1,e4=0,i4=-1)"
+            ),
+            "gnssd_diag": gnssd_base.format(loc=1, s2=0, fix=0)
+            + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.55/2.50 tunnel_max_step=6.14m",
+        }
+    if profile == "v58w11-live-baseline":
+        # Verbatim #1302 live NX789J SM8750 v58-wave11 hardware telemetry (20261207-110945):
+        #   Sustained QTEE smcinvoke=1, shm_bridge=1, probe(m=3,rc=-2147483647,a1=0,a2=0x0),
+        #   GPS ro_ok_online loc=1(0:135,v2.0), lun5_touched=0, sep_apple_pay=0, 36/0 PASS.
+        q = qtee_base.format(smc=1, shm=1, en=0, dis=0) + " probe(m=3,rc=-2147483647,a1=0,a2=0x0)"
+        return {
+            "probe_qtee": q,
+            "fp_f2_status": f2_base.format(optin="off", strikes=0, locked=0, ver=0) + q,
+            "fp_probe": fp_probe_base.format(pwr="off", smc=1, shm=1, en=0, dis=0).replace("dbv=0x3ff", "dbv=0x0")
+            + " qtee_probe=(m=3,rc=-2147483647,a1=0,a2=0x0)",
+            "gps_probe": (
+                "state=ro_ok_online subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro "
+                "loc=1(0:135,v2.0) cdfw=1 slim=1 dms_op=-1 ro(tx=0x1f,resp=0x17,ind=0x7,off=0x0) "
+                "supp=22B(ss=1) lock=mt(3) opmode=standalone(4) nmea=0x0 "
+                "orbits=0/0(valid=0h,xtra=0/0) assist(utc=0,pos=0) "
+                "eng=unk s2=0 rx=8/0 tx=5/0 fix=0/0 ttff=0ms areq=0 xto=0 "
+                "pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=0/4,drop=0) "
+                "ro_diag(supp=0x1f,s2=0x3f,e3=3,i3=-1,e4=0,i4=-1)"
+            ),
+            "gnssd_diag": gnssd_base.format(loc=1, s2=0, fix=0)
+            + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.55/2.50 tunnel_max_step=6.14m",
+        }
     if profile == "qtee-smc64-probed":
         # Wave 12 SM8750 empty-buffer SMC64 0x72000600 probe (raw_rc=-2 EINVAL_ARG -> handler ALIVE)
         q = qtee_base.format(smc=1, shm=1, en=0, dis=0) + " probe(m=1,rc=-2)"
@@ -1110,6 +1182,8 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         "v58w7-live-baseline",
         "v58w9-live-baseline",
         "v58w9-target-online",
+        "v58w10-live-baseline",
+        "v58w11-live-baseline",
         "qtee-smc64-probed",
     )
     results: dict[str, Any] = {}
@@ -2841,6 +2915,36 @@ def _make_serial_fixture(profile: str) -> str:
             "redwood_bio[storekitd]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
             "redwood_bio[appstored]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
         ]) + "\n"
+    if profile == "serial-v58w10-live":
+        # Verbatim desensitized real-silicon v58-wave10 COM6 boot excerpt (#1294, 6/6 PASS)
+        return "\n".join([
+            "redwood-gps: /dev/redwood-gps ready (qmi_loc=svc16, lun5_writes=0)",
+            "redwood-fp: /dev/redwood-fp ready (phase=F1, tz_spi=exclusive, boot_off=1)",
+            "mpss-m1: === START M1+M2 RESIDENT+UIM/NAS MPSS MODE (mode=6, ZERO LUN5 writes) ===",
+            "mpss-m1:   EFS gate load rc=0 ready=1 (fs1=4194304 fs2=4194304 fsg=4194304 fsc=131072; ZERO LUN5 writes)",
+            "mpss-m1:   EFS golden fsg locked read-only post-boot (ZERO LUN5 writes)",
+            'mpss-m1:   rmtfs OPEN "/boot/modem_fs1" -> caller=1 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+            "mpss-m1:   QRTR NEW_SERVER svc=16 v2.0 @ node 0 port 128",
+            "[redwood26-location] locationd ready (pid=44, loc_en=1, wifi_loc=1, wifi_svc=1)",
+            "redwood_bio[itunesstored]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+            "redwood_bio[storekitd]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+            "redwood_bio[appstored]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+        ]) + "\n"
+    if profile == "serial-v58w11-live":
+        # Verbatim desensitized real-silicon v58-wave11 COM6 boot excerpt (#1302, 6/6 PASS)
+        return "\n".join([
+            "redwood-gps: /dev/redwood-gps ready (qmi_loc=svc16, lun5_writes=0)",
+            "redwood-fp: /dev/redwood-fp ready (phase=F1, tz_spi=exclusive, boot_off=1)",
+            "mpss-m1: === START M1+M2 RESIDENT+UIM/NAS MPSS MODE (mode=6, ZERO LUN5 writes) ===",
+            "mpss-m1:   EFS gate load rc=0 ready=1 (fs1=4194304 fs2=4194304 fsg=4194304 fsc=131072; ZERO LUN5 writes)",
+            "mpss-m1:   EFS golden fsg locked read-only post-boot (ZERO LUN5 writes)",
+            'mpss-m1:   rmtfs OPEN "/boot/modem_fs1" -> caller=1 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+            "mpss-m1:   QRTR NEW_SERVER svc=16 v2.0 @ node 0 port 135",
+            "[redwood26-location] locationd ready (pid=44, loc_en=1, wifi_loc=1, wifi_svc=1)",
+            "redwood_bio[itunesstored]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+            "redwood_bio[storekitd]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+            "redwood_bio[appstored]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+        ]) + "\n"
     raise ValueError(f"Unknown serial fixture profile: {profile}")
 
 
@@ -2848,7 +2952,13 @@ def run_offline_serial_suite(fixture: str) -> dict[str, Any]:
     if fixture != "serial-all":
         return verify_serial_log(_make_serial_fixture(fixture), expect_serial=fixture)
 
-    profiles = ("serial-clean-boot", "serial-indoor-outdoor", "serial-v58w9-live")
+    profiles = (
+        "serial-clean-boot",
+        "serial-indoor-outdoor",
+        "serial-v58w9-live",
+        "serial-v58w10-live",
+        "serial-v58w11-live",
+    )
     results: dict[str, Any] = {}
     all_ok = True
     total_passed = 0
@@ -2936,8 +3046,39 @@ def run_offline_serial_suite(fixture: str) -> dict[str, Any]:
 # ============================================================================
 
 
+def _canonical_bio_gnss_wave_key(label: str) -> str:
+    """Canonicalize wave labels so `v58-wave10` and `v58-wave10_bundle` collide for dedup."""
+    s = str(label or "").strip()
+    s = re.sub(r"[_-]bundle$", "", s, flags=re.IGNORECASE)
+    return s.lower()
+
+
+def _detect_signed_bundle_dir(p: Path) -> Path | None:
+    """Return bundle directory if `p` is a signed bundle dir or a verdict file inside one."""
+    if p.is_dir():
+        if (p / "bundle_manifest.json").is_file() or (p / "SHA256SUMS.txt").is_file():
+            return p
+        return None
+    if p.is_file() and p.name == "bio_gnss_verdict.json":
+        parent = p.parent
+        if (parent / "bundle_manifest.json").is_file() or (parent / "SHA256SUMS.txt").is_file():
+            return parent
+    return None
+
+
+def _audit_signed_input_dir(bdir: Path) -> list[str]:
+    """Fail-closed 8-check cryptographic pre-audit of a signed bundle input."""
+    vres = verify_signed_bundle(bdir, require_pass=False)
+    if vres.get("verdict") == "PASS" and int(vres.get("checks_failed", 1)) == 0:
+        return []
+    fail_detail = "; ".join(vres.get("failures") or ["bundle_verify_failed"])
+    return [f"SIGNED_INPUT_TAMPERED:{bdir.name}:{fail_detail}"]
+
+
 def _load_json_report(path: str) -> dict[str, Any]:
     p = Path(path)
+    if p.is_symlink():
+        raise ValueError(f"compare report refusing symlink path: {path}")
     if not p.is_file():
         raise FileNotFoundError(f"compare report not found: {path}")
     data = json.loads(p.read_text(encoding="utf-8"))
@@ -2946,11 +3087,60 @@ def _load_json_report(path: str) -> dict[str, Any]:
     return data
 
 
+def _load_compare_entry(
+    path_str: str,
+    verify_signed: bool = False,
+    audit_errors: list[str] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Load one `--compare` input (flat JSON or signed bundle dir), with optional fail-closed bundle audit."""
+    p = Path(path_str)
+    if p.is_symlink():
+        raise ValueError(f"--compare refusing symlink path: {path_str}")
+    bdir = _detect_signed_bundle_dir(p) if verify_signed else None
+    if bdir is not None:
+        errs = _audit_signed_input_dir(bdir)
+        if errs:
+            if audit_errors is not None:
+                audit_errors.extend(errs)
+            else:
+                raise ValueError(errs[0])
+    if p.is_dir():
+        vp = p / "bio_gnss_verdict.json"
+        if not vp.is_file() or vp.is_symlink():
+            if audit_errors:
+                raise ValueError(audit_errors[0])
+            raise FileNotFoundError(f"--compare bundle dir missing bio_gnss_verdict.json: {path_str}")
+        lbl = p.name
+        mp = p / "bundle_manifest.json"
+        if mp.is_file() and not mp.is_symlink():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(man, dict) and str(man.get("wave_name") or "").strip():
+                    lbl = str(man["wave_name"]).strip()
+            except Exception:
+                pass
+        try:
+            obj = _load_json_report(str(vp))
+        except Exception as exc:
+            if audit_errors:
+                raise ValueError(f"{audit_errors[0]} (unparseable verdict: {exc})") from exc
+            raise
+        return lbl, obj
+    try:
+        obj = _load_json_report(path_str)
+    except Exception as exc:
+        if audit_errors:
+            raise ValueError(f"{audit_errors[0]} (unparseable verdict: {exc})") from exc
+        raise
+    return p.name, obj
+
+
 def compare_reports(
     base: dict[str, Any],
     cur: dict[str, Any],
     base_label: str = "base",
     cur_label: str = "cur",
+    input_integrity_errors: list[str] | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only cross-wave diff gate across verify.v1 / series.v1 / serial.v1."""
     checks: list[dict[str, Any]] = []
@@ -2984,7 +3174,10 @@ def compare_reports(
     )
     if not schema_valid:
         add_metric_reg("schema_mismatch", f"base={b_schema!r} vs cur={c_schema!r}")
-        return {
+        if input_integrity_errors:
+            for ierr in input_integrity_errors:
+                add_safety_reg("signed_input_tampered", ierr)
+        out_bad_schema: dict[str, Any] = {
             "schema": DIFF_SCHEMA,
             "verdict": "FAIL",
             "readonly": True,
@@ -3003,12 +3196,16 @@ def compare_reports(
                 "lun5_safe": False,
                 "sep_isolated": False,
                 "android_goodix_isolated": False,
-                "regression_count": len(metric_regressions),
-                "safety_regression_count": 0,
+                "regression_count": len(metric_regressions) + len(safety_regressions),
+                "safety_regression_count": len(safety_regressions),
                 "improvement_count": 0,
             },
             "checks": checks,
         }
+        if input_integrity_errors is not None:
+            out_bad_schema["input_integrity_errors"] = list(input_integrity_errors)
+            out_bad_schema["summary"]["signed_inputs_verified"] = len(input_integrity_errors) == 0
+        return out_bad_schema
 
     # 1. Verdict & aggregate check counts
     b_verdict = str(base.get("verdict", "FAIL"))
@@ -3256,6 +3453,16 @@ def compare_reports(
                 "improved" if (not b_sum.get("outdoor_recovered") and c_sum.get("outdoor_recovered")) else "unchanged",
             )
 
+    if input_integrity_errors is not None:
+        add_check(
+            "diff_signed_inputs_verified",
+            len(input_integrity_errors) == 0,
+            "all signed inputs verified" if not input_integrity_errors else "; ".join(input_integrity_errors[:3]),
+        )
+        for ierr in input_integrity_errors:
+            add_safety_reg("signed_input_tampered", ierr)
+            lun5_ok = False
+
     add_check(
         "diff_zero_safety_regressions",
         len(safety_regressions) == 0,
@@ -3271,7 +3478,7 @@ def compare_reports(
     failed = sum(1 for c in checks if not c["ok"])
     overall_ok = (failed == 0 and len(safety_regressions) == 0 and len(metric_regressions) == 0)
 
-    return {
+    out_diff: dict[str, Any] = {
         "schema": DIFF_SCHEMA,
         "verdict": "PASS" if overall_ok else "FAIL",
         "readonly": True,
@@ -3296,6 +3503,10 @@ def compare_reports(
         },
         "checks": checks,
     }
+    if input_integrity_errors is not None:
+        out_diff["input_integrity_errors"] = list(input_integrity_errors)
+        out_diff["summary"]["signed_inputs_verified"] = len(input_integrity_errors) == 0
+    return out_diff
 
 
 def run_offline_diff_suite() -> dict[str, Any]:
@@ -3328,6 +3539,16 @@ def run_offline_diff_suite() -> dict[str, Any]:
         fx_w9_live["probe_qtee"], fx_w9_live["fp_f2_status"], fx_w9_live["gps_probe"],
         fx_w9_live["fp_probe"], fx_w9_live["gnssd_diag"], expect_profile="v58w9-live-baseline",
     )
+    fx_w10_live = _make_fixture("v58w10-live-baseline")
+    rep_w10_live = verify_capture(
+        fx_w10_live["probe_qtee"], fx_w10_live["fp_f2_status"], fx_w10_live["gps_probe"],
+        fx_w10_live["fp_probe"], fx_w10_live["gnssd_diag"], expect_profile="v58w10-live-baseline",
+    )
+    fx_w11_live = _make_fixture("v58w11-live-baseline")
+    rep_w11_live = verify_capture(
+        fx_w11_live["probe_qtee"], fx_w11_live["fp_f2_status"], fx_w11_live["gps_probe"],
+        fx_w11_live["fp_probe"], fx_w11_live["gnssd_diag"], expect_profile="v58w11-live-baseline",
+    )
     fx_w9_tgt = _make_fixture("v58w9-target-online")
     rep_w9_tgt = verify_capture(
         fx_w9_tgt["probe_qtee"], fx_w9_tgt["fp_f2_status"], fx_w9_tgt["gps_probe"],
@@ -3342,6 +3563,8 @@ def run_offline_diff_suite() -> dict[str, Any]:
         ("diff-single-wave11-upgrade", base_single, cur_single),
         ("diff-v58w6-to-v58w7-live", rep_w6_live, rep_w7_live),
         ("diff-v58w7-to-v58w9-live", rep_w7_live, rep_w9_live),
+        ("diff-v58w9-live-to-v58w10-live", rep_w9_live, rep_w10_live),
+        ("diff-v58w10-live-to-v58w11-live", rep_w10_live, rep_w11_live),
         ("diff-v58w9-live-to-v58w10-target", rep_w9_live, rep_w9_tgt),
         ("diff-series-indoor-outdoor", base_series, cur_series),
         ("diff-serial-indoor-outdoor", base_serial, cur_serial),
@@ -3449,16 +3672,27 @@ def _parse_labeled_trend_spec(spec: str) -> tuple[str | None, Path]:
     return None, Path(spec)
 
 
-def _load_trend_entry(spec: str) -> tuple[str, dict[str, Any]]:
+def _load_trend_entry(
+    spec: str,
+    verify_signed: bool = False,
+    audit_errors: list[str] | None = None,
+) -> tuple[str, dict[str, Any]]:
     """Load one saved Bio+GNSS verdict JSON file or exported signed bundle directory."""
     explicit_lbl, p = _parse_labeled_trend_spec(spec)
     if p.is_symlink():
         raise ValueError(f"--trend refusing symlink path: {p}")
     wave_lbl = explicit_lbl
+    if verify_signed:
+        bdir = _detect_signed_bundle_dir(p)
+        if bdir is not None:
+            errs = _audit_signed_input_dir(bdir)
+            if errs:
+                if audit_errors is not None:
+                    audit_errors.extend(errs)
+                else:
+                    raise ValueError(errs[0])
     if p.is_dir():
         vp = p / "bio_gnss_verdict.json"
-        if not vp.is_file() or vp.is_symlink():
-            raise FileNotFoundError(f"--trend bundle dir missing bio_gnss_verdict.json: {p}")
         mp = p / "bundle_manifest.json"
         if wave_lbl is None and mp.is_file() and not mp.is_symlink():
             try:
@@ -3469,25 +3703,77 @@ def _load_trend_entry(spec: str) -> tuple[str, dict[str, Any]]:
                 pass
         if wave_lbl is None:
             wave_lbl = p.name
-        obj = _load_json_report(str(vp))
+        if not vp.is_file() or vp.is_symlink():
+            if audit_errors:
+                return wave_lbl, {
+                    "schema": VERIFY_SCHEMA,
+                    "verdict": "FAIL",
+                    "readonly": True,
+                    "checks_passed": 0,
+                    "checks_failed": 1,
+                    "summary": {"lun5_safe": False, "sep_isolated": False, "android_goodix_isolated": False},
+                    "error": audit_errors[-1],
+                }
+            raise FileNotFoundError(f"--trend bundle dir missing bio_gnss_verdict.json: {p}")
+        try:
+            obj = _load_json_report(str(vp))
+        except Exception as exc:
+            if audit_errors:
+                return wave_lbl, {
+                    "schema": VERIFY_SCHEMA,
+                    "verdict": "FAIL",
+                    "readonly": True,
+                    "checks_passed": 0,
+                    "checks_failed": 1,
+                    "summary": {"lun5_safe": False, "sep_isolated": False, "android_goodix_isolated": False},
+                    "error": f"{audit_errors[-1]} ({exc})",
+                }
+            raise
         return wave_lbl, obj
     if not p.is_file():
         raise FileNotFoundError(f"--trend input not found: {p}")
-    obj = _load_json_report(str(p))
+    try:
+        obj = _load_json_report(str(p))
+    except Exception as exc:
+        if audit_errors:
+            lbl = wave_lbl or (p.parent.name if p.name == "bio_gnss_verdict.json" else p.stem)
+            return lbl, {
+                "schema": VERIFY_SCHEMA,
+                "verdict": "FAIL",
+                "readonly": True,
+                "checks_passed": 0,
+                "checks_failed": 1,
+                "summary": {"lun5_safe": False, "sep_isolated": False, "android_goodix_isolated": False},
+                "error": f"{audit_errors[-1]} ({exc})",
+            }
+        raise
     if wave_lbl is None:
         wave_lbl = p.parent.name if p.name == "bio_gnss_verdict.json" else p.stem
     return wave_lbl, obj
 
 
-def load_trend_dir_entries(trend_dir: Path | str) -> list[tuple[str, dict[str, Any]]]:
-    """Strictly read-only natural-order discovery of >=2 Bio+GNSS verdict JSONs or signed bundles in DIR."""
+def load_trend_dir_entries(
+    trend_dir: Path | str,
+    verify_signed: bool = False,
+    dedup_same_wave: bool = True,
+    audit_errors: list[str] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Strictly read-only natural-order discovery of >=2 Bio+GNSS verdicts/bundles in DIR.
+
+    Wave 18 hardening:
+      - Canonical wave deduplication (`signed bundle [prio=2] > flat JSON [prio=1]`).
+      - Optional `--verify-signed-inputs` fail-closed 8-check pre-audit: a tampered or
+        unparseable signed bundle NEVER silently falls back to a flat JSON of the same wave.
+    """
     tdir = Path(trend_dir)
     if not tdir.is_dir() or tdir.is_symlink():
         raise FileNotFoundError(f"--trend-dir directory not found: {tdir}")
-    discovered: list[tuple[str, str, dict[str, Any]]] = []
+    # (priority, label, path_posix, obj)
+    discovered: list[tuple[int, str, str, dict[str, Any]]] = []
     seen_files: set[Path] = set()
+    seen_bundle_dirs: set[Path] = set()
 
-    # 1. Flat *.json verdict files directly in trend_dir
+    # 1. Flat *.json verdict files directly in trend_dir (priority = 1)
     for fp in sorted(tdir.glob("*.json")):
         if fp.is_symlink() or not fp.is_file() or fp.name == "bundle_manifest.json":
             continue
@@ -3498,22 +3784,33 @@ def load_trend_dir_entries(trend_dir: Path | str) -> list[tuple[str, dict[str, A
         if isinstance(obj, dict) and str(obj.get("schema") or "") in COMPARABLE_SCHEMAS:
             seen_files.add(fp.resolve())
             lbl = str(obj.get("wave_name") or fp.stem).strip() or fp.stem
-            discovered.append((lbl, fp.as_posix(), obj))
+            discovered.append((1, lbl, fp.as_posix(), obj))
 
-    # 2. Exported signed bundle subdirectories (<sub...>/bio_gnss_verdict.json)
-    for vp in sorted(tdir.rglob("bio_gnss_verdict.json")):
-        if vp.is_symlink() or not vp.is_file() or vp.resolve() in seen_files:
+    # 2. Exported signed bundle subdirectories (priority = 2) and nested verdict subdirs (priority = 1)
+    candidate_dirs: set[Path] = set()
+    for pat in ("bundle_manifest.json", "SHA256SUMS.txt", "bio_gnss_verdict.json"):
+        for marker in sorted(tdir.rglob(pat)):
+            if marker.is_symlink() or not marker.is_file():
+                continue
+            bdir = marker.parent
+            if bdir == tdir or bdir.is_symlink():
+                continue
+            if any(parent.is_symlink() for parent in marker.parents if parent != tdir and tdir in parent.parents):
+                continue
+            candidate_dirs.add(bdir)
+
+    for bdir in sorted(candidate_dirs, key=lambda d: _natural_wave_sort_key(d.as_posix())):
+        bdir_res = bdir.resolve()
+        if bdir_res in seen_bundle_dirs:
             continue
-        if any(parent.is_symlink() for parent in vp.parents if parent != tdir and tdir in parent.parents):
-            continue
-        try:
-            obj = json.loads(vp.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not (isinstance(obj, dict) and str(obj.get("schema") or "") in COMPARABLE_SCHEMAS):
-            continue
+        seen_bundle_dirs.add(bdir_res)
+        mp = bdir / "bundle_manifest.json"
+        sp = bdir / "SHA256SUMS.txt"
+        vp = bdir / "bio_gnss_verdict.json"
+        is_signed_bundle = (mp.is_file() and not mp.is_symlink()) or (sp.is_file() and not sp.is_symlink())
+        prio = 2 if is_signed_bundle else 1
+
         lbl = ""
-        mp = vp.parent / "bundle_manifest.json"
         if mp.is_file() and not mp.is_symlink():
             try:
                 man = json.loads(mp.read_text(encoding="utf-8"))
@@ -3522,16 +3819,66 @@ def load_trend_dir_entries(trend_dir: Path | str) -> list[tuple[str, dict[str, A
             except Exception:
                 lbl = ""
         if not lbl:
-            lbl = vp.parent.name
-        seen_files.add(vp.resolve())
-        discovered.append((lbl, vp.as_posix(), obj))
+            lbl = bdir.name
 
-    discovered.sort(key=lambda item: (_natural_wave_sort_key(item[0]), _natural_wave_sort_key(item[1])))
-    if len(discovered) < 2:
+        bundle_errs: list[str] = []
+        if verify_signed and is_signed_bundle:
+            bundle_errs = _audit_signed_input_dir(bdir)
+            if bundle_errs:
+                if audit_errors is not None:
+                    audit_errors.extend(bundle_errs)
+                else:
+                    raise ValueError(bundle_errs[0])
+
+        obj: dict[str, Any] | None = None
+        if vp.is_file() and not vp.is_symlink() and vp.resolve() not in seen_files:
+            try:
+                loaded = json.loads(vp.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and str(loaded.get("schema") or "") in COMPARABLE_SCHEMAS:
+                    obj = loaded
+                    seen_files.add(vp.resolve())
+            except Exception:
+                obj = None
+
+        if obj is None:
+            if bundle_errs:
+                # Fail-closed sentinel at priority=2 so tampered/corrupt signed bundle NEVER falls back to flat JSON!
+                obj = {
+                    "schema": VERIFY_SCHEMA,
+                    "verdict": "FAIL",
+                    "readonly": True,
+                    "checks_passed": 0,
+                    "checks_failed": 1,
+                    "summary": {
+                        "lun5_safe": False,
+                        "sep_isolated": False,
+                        "android_goodix_isolated": False,
+                    },
+                    "error": bundle_errs[0],
+                }
+            else:
+                continue
+
+        discovered.append((prio, lbl, bdir.as_posix(), obj))
+
+    if dedup_same_wave:
+        best_by_key: dict[str, tuple[int, str, str, dict[str, Any]]] = {}
+        for item in discovered:
+            prio, lbl, pstr, _ = item
+            ckey = _canonical_bio_gnss_wave_key(lbl)
+            prev = best_by_key.get(ckey)
+            if prev is None or (prio, pstr) > (prev[0], prev[2]):
+                best_by_key[ckey] = item
+        selected = list(best_by_key.values())
+    else:
+        selected = discovered
+
+    selected.sort(key=lambda item: (_natural_wave_sort_key(item[1]), _natural_wave_sort_key(item[2])))
+    if len(selected) < 2 and not (audit_errors and len(audit_errors) > 0):
         raise ValueError(
-            f"--trend-dir {tdir} contains fewer than 2 valid Bio+GNSS verdicts (found {len(discovered)})"
+            f"--trend-dir {tdir} contains fewer than 2 valid Bio+GNSS verdicts (found {len(selected)})"
         )
-    return [(lbl, obj) for lbl, _, obj in discovered]
+    return [(lbl, obj) for _, lbl, _, obj in selected]
 
 
 def _extract_trend_wave_row(label: str, obj: dict[str, Any]) -> dict[str, Any]:
@@ -3597,7 +3944,10 @@ def _extract_trend_wave_row(label: str, obj: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def compute_bio_gnss_trend(entries: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+def compute_bio_gnss_trend(
+    entries: list[tuple[str, dict[str, Any]]],
+    input_integrity_errors: list[str] | None = None,
+) -> dict[str, Any]:
     """Strictly read-only multi-wave Bio+GNSS evolution trend & regression gate (`nx789j.bio_gnss.trend.v1`)."""
     checks: list[dict[str, Any]] = []
     rows: list[dict[str, Any]] = []
@@ -3609,11 +3959,21 @@ def compute_bio_gnss_trend(entries: list[tuple[str, dict[str, Any]]]) -> dict[st
     def add_check(name: str, ok: bool, detail: str) -> None:
         checks.append({"name": name, "ok": bool(ok), "detail": detail})
 
+    if input_integrity_errors is not None:
+        add_check(
+            "trend_signed_inputs_verified",
+            len(input_integrity_errors) == 0,
+            "all signed inputs verified" if not input_integrity_errors else "; ".join(input_integrity_errors[:3]),
+        )
+        for ierr in input_integrity_errors:
+            safety_regressions.append(ierr)
+            regressions.append(ierr)
+
     min_ok = len(entries) >= 2
     add_check("trend_min_two_waves", min_ok, f"wave_count={len(entries)} (need >=2)")
     if not min_ok:
         regressions.append(f"TREND_TOO_FEW_WAVES: got {len(entries)}, need >=2")
-        return {
+        out_few: dict[str, Any] = {
             "schema": TREND_SCHEMA,
             "verdict": "FAIL",
             "overall_pass": False,
@@ -3622,8 +3982,8 @@ def compute_bio_gnss_trend(entries: list[tuple[str, dict[str, Any]]]) -> dict[st
             "zero_pii_ok": True,
             "wave_count": len(entries),
             "regression_count": len(regressions),
-            "checks_passed": 0,
-            "checks_failed": 1,
+            "checks_passed": sum(1 for c in checks if c["ok"]),
+            "checks_failed": sum(1 for c in checks if not c["ok"]),
             "regressions": regressions,
             "safety_regressions": safety_regressions,
             "improvements": improvements,
@@ -3644,6 +4004,10 @@ def compute_bio_gnss_trend(entries: list[tuple[str, dict[str, Any]]]) -> dict[st
             },
             "checks": checks,
         }
+        if input_integrity_errors is not None:
+            out_few["input_integrity_errors"] = list(input_integrity_errors)
+            out_few["summary"]["signed_inputs_verified"] = len(input_integrity_errors) == 0
+        return out_few
 
     # Validate schemas & readonly flag across all waves
     schemas = [str(obj.get("schema") or "") if isinstance(obj, dict) else "" for _, obj in entries]
@@ -3782,7 +4146,7 @@ def compute_bio_gnss_trend(entries: list[tuple[str, dict[str, Any]]]) -> dict[st
     overall_ok = (failed == 0 and len(regressions) == 0 and safety_ok)
     outcome = "REGRESSED" if not overall_ok else ("IMPROVED" if improved_steps > 0 else "STABLE")
 
-    return {
+    out_trend: dict[str, Any] = {
         "schema": TREND_SCHEMA,
         "verdict": "PASS" if overall_ok else "FAIL",
         "overall_pass": overall_ok,
@@ -3814,6 +4178,10 @@ def compute_bio_gnss_trend(entries: list[tuple[str, dict[str, Any]]]) -> dict[st
         },
         "checks": checks,
     }
+    if input_integrity_errors is not None:
+        out_trend["input_integrity_errors"] = list(input_integrity_errors)
+        out_trend["summary"]["signed_inputs_verified"] = len(input_integrity_errors) == 0
+    return out_trend
 
 
 def render_trend_csv(verdict: dict[str, Any]) -> str:
@@ -3829,7 +4197,7 @@ def render_trend_csv(verdict: dict[str, Any]) -> str:
 
 
 def run_offline_trend_suite() -> dict[str, Any]:
-    """Deterministic multi-wave Bio+GNSS trend & 6-guard negative regression suite (`trend-all`, Wave 17)."""
+    """Deterministic multi-wave Bio+GNSS trend & 8-guard negative regression suite (`trend-all`, Wave 18)."""
     def mk_single(prof: str) -> dict[str, Any]:
         fx = _make_fixture(prof)
         return verify_capture(
@@ -3840,16 +4208,19 @@ def run_offline_trend_suite() -> dict[str, Any]:
     rep_w6 = mk_single("v58w6-live-baseline")
     rep_w7 = mk_single("v58w7-live-baseline")
     rep_w9_live = mk_single("v58w9-live-baseline")
+    rep_w10_live = mk_single("v58w10-live-baseline")
+    rep_w11_live = mk_single("v58w11-live-baseline")
     rep_w9 = mk_single("v58w9-target-online")
     rep_fix = mk_single("gps-fix")
 
-    # 1. Primary 5-wave SM8750 real hardware (w6 -> w7 -> w9 live) -> w10 QTEE target -> fix evolution
+    # 1. Primary 6-wave SM8750 real silicon chain (w6 -> w7 -> w9 -> w10 -> w11 live) -> w12 outdoor fix
     tr_live = compute_bio_gnss_trend([
         ("v58-wave6-live", rep_w6),
         ("v58-wave7-live", rep_w7),
         ("v58-wave9-live", rep_w9_live),
-        ("v58-wave10-target", rep_w9),
-        ("v58-wave11-fix", rep_fix),
+        ("v58-wave10-live", rep_w10_live),
+        ("v58-wave11-live", rep_w11_live),
+        ("v58-wave12-fix", rep_fix),
     ])
 
     # 2. Multi-wave soak evolution (series.v1)
@@ -3866,10 +4237,54 @@ def run_offline_trend_suite() -> dict[str, Any]:
     com6_w2 = verify_serial_log(_make_serial_fixture("serial-indoor-outdoor"), expect_serial="serial-indoor-outdoor")
     tr_serial = compute_bio_gnss_trend([("serial-w1-boot", com6_w1), ("serial-w2-io", com6_w2)])
 
+    # 4. Dual-source canonical dedup (`signed bundle [prio=2] > flat JSON [prio=1]`) + signed verification
+    with tempfile.TemporaryDirectory(prefix="bio_gnss_trend_dedup_") as td_d:
+        td_root = Path(td_d)
+        (td_root / "v58-wave9.json").write_text(json.dumps(rep_w9_live, indent=2) + "\n", encoding="utf-8", newline="\n")
+        # Deliberately place older smcinvoke=0 baseline in flat v58-wave10.json and live smcinvoke=1 in signed bundle
+        (td_root / "v58-wave10.json").write_text(json.dumps(rep_w9_live, indent=2) + "\n", encoding="utf-8", newline="\n")
+        export_signed_bundle(rep_w10_live, td_root / "v58-wave10_bundle", wave_name="v58-wave10")
+        dedup_errs: list[str] = []
+        dedup_entries = load_trend_dir_entries(td_root, verify_signed=True, dedup_same_wave=True, audit_errors=dedup_errs)
+        tr_dedup = compute_bio_gnss_trend(dedup_entries, input_integrity_errors=dedup_errs)
+        if not (
+            tr_dedup["verdict"] == "PASS"
+            and tr_dedup["wave_count"] == 2
+            and tr_dedup["rows"][-1]["qtee_smcinvoke_avail"] == 1
+        ):
+            tr_dedup["verdict"] = "FAIL"
+            tr_dedup["overall_pass"] = False
+            tr_dedup["checks_failed"] = int(tr_dedup.get("checks_failed", 0)) + 1
+
+        # Negative Guard 7: Tampered signed bundle alongside clean flat JSON MUST FAIL (zero silent fallback)
+        td_t7 = td_root / "neg_tamper_signed_no_fallback"
+        td_t7.mkdir()
+        (td_t7 / "v58-wave9.json").write_text(json.dumps(rep_w9_live, indent=2) + "\n", encoding="utf-8", newline="\n")
+        (td_t7 / "v58-wave10.json").write_text(json.dumps(rep_w10_live, indent=2) + "\n", encoding="utf-8", newline="\n")
+        b_t7 = td_t7 / "v58-wave10_bundle"
+        export_signed_bundle(rep_w10_live, b_t7, wave_name="v58-wave10")
+        (b_t7 / "bio_gnss_report.md").write_bytes((b_t7 / "bio_gnss_report.md").read_bytes() + b"\n# tampered\n")
+        errs_t7: list[str] = []
+        ents_t7 = load_trend_dir_entries(td_t7, verify_signed=True, dedup_same_wave=True, audit_errors=errs_t7)
+        tr_neg_t7 = compute_bio_gnss_trend(ents_t7, input_integrity_errors=errs_t7)
+
+        # Negative Guard 8: Unparseable/corrupt JSON inside signed bundle alongside clean flat JSON MUST FAIL
+        td_t8 = td_root / "neg_corrupt_bundle_no_fallback"
+        td_t8.mkdir()
+        (td_t8 / "v58-wave9.json").write_text(json.dumps(rep_w9_live, indent=2) + "\n", encoding="utf-8", newline="\n")
+        (td_t8 / "v58-wave10.json").write_text(json.dumps(rep_w10_live, indent=2) + "\n", encoding="utf-8", newline="\n")
+        b_t8 = td_t8 / "v58-wave10_bundle"
+        export_signed_bundle(rep_w10_live, b_t8, wave_name="v58-wave10")
+        (b_t8 / "bio_gnss_verdict.json").write_bytes(b"{corrupt_json")
+        errs_t8: list[str] = []
+        ents_t8 = load_trend_dir_entries(td_t8, verify_signed=True, dedup_same_wave=True, audit_errors=errs_t8)
+        tr_neg_t8 = compute_bio_gnss_trend(ents_t8, input_integrity_errors=errs_t8)
+
     pos_cases = (
         ("trend-live-sm8750-evolution", tr_live),
         ("trend-series-soak-evolution", tr_series),
         ("trend-serial-boot-evolution", tr_serial),
+        ("trend-dir-dual-source-dedup", tr_dedup),
     )
     profiles: dict[str, Any] = {}
     all_ok = True
@@ -3889,7 +4304,7 @@ def run_offline_trend_suite() -> dict[str, Any]:
         if tr["verdict"] != "PASS" or not tr["overall_pass"]:
             all_ok = False
 
-    # 6 Negative regression & redline guards (every single one MUST FAIL cleanly -> CAUGHT!)
+    # 8 Negative regression & signed-input redline guards (every single one MUST FAIL cleanly -> CAUGHT!)
     fx_w9_lun5 = _make_fixture("v58w9-target-online")
     fx_w9_lun5["gps_probe"] = fx_w9_lun5["gps_probe"].replace("lun5_touched=0", "lun5_touched=1")
     bad_lun5 = verify_capture(
@@ -3924,6 +4339,22 @@ def run_offline_trend_suite() -> dict[str, Any]:
     for nname, seq in neg_cases:
         tr_neg = compute_bio_gnss_trend(seq)
         caught = (tr_neg["verdict"] == "FAIL" and tr_neg["overall_pass"] is False)
+        neg_results[nname] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    for nname, tr_neg in (
+        ("regress_trend_dir_signed_tamper_no_fallback", tr_neg_t7),
+        ("regress_trend_dir_corrupt_bundle_no_fallback", tr_neg_t8),
+    ):
+        caught = (
+            tr_neg["verdict"] == "FAIL"
+            and tr_neg["overall_pass"] is False
+            and any("SIGNED_INPUT_TAMPERED" in r for r in (tr_neg.get("regressions") or []))
+        )
         neg_results[nname] = "CAUGHT" if caught else "MISSED"
         if caught:
             total_passed += 1
@@ -4124,7 +4555,7 @@ def export_signed_bundle(
 
 
 def verify_signed_bundle(bundle_dir: Path | str, require_pass: bool = False) -> dict[str, Any]:
-    """Strictly read-only 7-check cryptographic & tamper-proof audit of a Bio/GNSS signed bundle."""
+    """Strictly read-only 8-check cryptographic & tamper-proof audit of a Bio/GNSS signed bundle (Wave 18)."""
     bdir = Path(bundle_dir)
     checks: list[dict[str, Any]] = []
     failures: list[str] = []
@@ -4350,6 +4781,32 @@ def verify_signed_bundle(bundle_dir: Path | str, require_pass: bool = False) -> 
         f"man_safety={man_safety} derived_safety={derived_safety} verdict_pass={verdict_pass} require_pass={require_pass}",
     )
 
+    # 8. Wave 18: Semantic cross-check that bio_gnss_trend.csv matches bio_gnss_verdict.json rows byte-for-byte
+    csv_match_ok = False
+    csv_match_detail = "bundle invalid"
+    if dir_ok and man_ok and bool(verdict_obj):
+        vsch = str(verdict_obj.get("schema") or "")
+        csv_p = bdir / TREND_CSV_FILENAME
+        if vsch == TREND_SCHEMA:
+            if not csv_p.is_file() or csv_p.is_symlink():
+                csv_match_detail = f"{TREND_CSV_FILENAME} missing"
+            else:
+                actual_csv = csv_p.read_text(encoding="utf-8", errors="replace")
+                expected_csv = render_trend_csv(verdict_obj)
+                if actual_csv == expected_csv:
+                    csv_match_ok = True
+                    row_n = len(verdict_obj.get("rows") or [])
+                    csv_match_detail = f"{TREND_CSV_FILENAME} matches bio_gnss_verdict.json ({row_n} rows)"
+                else:
+                    csv_match_detail = f"{TREND_CSV_FILENAME} content diverges from bio_gnss_verdict.json rows"
+        else:
+            if csv_p.exists() or csv_p.is_symlink():
+                csv_match_detail = f"unexpected {TREND_CSV_FILENAME} in non-trend bundle ({vsch})"
+            else:
+                csv_match_ok = True
+                csv_match_detail = f"n/a for {vsch} (no unexpected trend CSV)"
+    add_chk("trend_csv_matches_verdict_json", csv_match_ok, csv_match_detail)
+
     passed = sum(1 for c in checks if c["ok"])
     failed = len(checks) - passed
     return {
@@ -4392,7 +4849,7 @@ def _resign_bundle_for_negative_test(bdir: Path) -> None:
 
 
 def run_offline_bundle_suite() -> dict[str, Any]:
-    """Export & audit 5 clean signed bundles (single/series/serial/diff/trend+CSV) + 7 tamper guards."""
+    """Export & audit 5 clean signed bundles (single/series/serial/diff/trend+CSV, 8 checks each) + 8 tamper guards."""
     profiles: dict[str, Any] = {}
     neg_results: dict[str, str] = {}
     all_ok = True
@@ -4518,6 +4975,18 @@ def run_offline_bundle_suite() -> dict[str, Any]:
         c7 = r7["verdict"] == "FAIL" and any("sha256sums_and_manifest_verified" in f for f in r7["failures"])
         neg_results["tamper_bundle_trend_csv_1byte_corrupt"] = "CAUGHT" if c7 else "MISSED"
 
+        # Negative Guard 8: Re-signed forged bio_gnss_trend.csv diverging from bio_gnss_verdict.json (Wave 18)
+        t8 = root / "neg_trend_csv_resigned_mismatch"
+        shutil.copytree(trend_dir, t8)
+        cp8 = t8 / TREND_CSV_FILENAME
+        txt8 = cp8.read_text(encoding="utf-8")
+        assert ",IMPROVED," in txt8, "expected IMPROVED row in offline trend CSV"
+        cp8.write_text(txt8.replace(",IMPROVED,", ",STABLE,", 1), encoding="utf-8", newline="\n")
+        _resign_bundle_for_negative_test(t8)
+        r8 = verify_signed_bundle(t8, require_pass=True)
+        c8 = r8["verdict"] == "FAIL" and any("trend_csv_matches_verdict_json" in f for f in r8["failures"])
+        neg_results["tamper_bundle_resigned_trend_csv_json_mismatch"] = "CAUGHT" if c8 else "MISSED"
+
         for outcome in neg_results.values():
             if outcome == "CAUGHT":
                 total_passed += 1
@@ -4550,7 +5019,7 @@ def run_offline_bundle_suite() -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak/serial/diff/bundle/trend acceptance verifier (Wave 6-17)."
+        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak/serial/diff/bundle/trend acceptance verifier (Wave 6-18)."
     )
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
@@ -4565,6 +5034,8 @@ def main(argv: list[str] | None = None) -> int:
             "v58w6-live-baseline",
             "v58w7-live-baseline",
             "v58w9-live-baseline",
+            "v58w10-live-baseline",
+            "v58w11-live-baseline",
             "v58w9-target-online",
             "qtee-smc64-probed",
             "series-all",
@@ -4576,6 +5047,8 @@ def main(argv: list[str] | None = None) -> int:
             "serial-clean-boot",
             "serial-indoor-outdoor",
             "serial-v58w9-live",
+            "serial-v58w10-live",
+            "serial-v58w11-live",
             "diff-all",
             "bundle-all",
             "trend-all",
@@ -4585,7 +5058,7 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument(
         "--verify-bundle",
         metavar="BUNDLE_DIR",
-        help="Strictly read-only 7-check cryptographic & tamper-proof audit of an exported Bio/GNSS bundle dir (exits RC=2 on fail).",
+        help="Strictly read-only 8-check cryptographic & tamper-proof audit of an exported Bio/GNSS bundle dir (exits RC=2 on fail).",
     )
     src.add_argument(
         "--compare",
@@ -4704,6 +5177,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="With --verify-bundle, also require archived verdict == PASS (otherwise exit RC=2).",
     )
+    ap.add_argument(
+        "--verify-signed-inputs",
+        action="store_true",
+        help="With --compare, --trend, or --trend-dir, run fail-closed 8-check cryptographic pre-audit on every signed bundle input (RC=2 on tamper, zero fallback).",
+    )
     args = ap.parse_args(argv)
 
     has_src = any((
@@ -4735,6 +5213,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--export-bundle cannot be combined with read-only --verify-bundle or --offline-fixture bundle-all")
     if args.require_pass and not args.verify_bundle:
         ap.error("--require-pass may only be used with --verify-bundle")
+    if args.verify_signed_inputs and not (args.compare or args.trend or args.trend_dir):
+        ap.error("--verify-signed-inputs may only be used with --compare, --trend, or --trend-dir")
 
     is_compare_mode = bool(args.compare) or args.offline_fixture == "diff-all"
     is_bundle_verify_mode = bool(args.verify_bundle) or args.offline_fixture == "bundle-all"
@@ -4765,19 +5245,33 @@ def main(argv: list[str] | None = None) -> int:
                 verdict = run_offline_suite(args.offline_fixture)
         elif args.compare:
             base_path, cur_path = args.compare
+            cmp_audit: list[str] | None = [] if args.verify_signed_inputs else None
+            b_lbl, b_obj = _load_compare_entry(base_path, verify_signed=args.verify_signed_inputs, audit_errors=cmp_audit)
+            c_lbl, c_obj = _load_compare_entry(cur_path, verify_signed=args.verify_signed_inputs, audit_errors=cmp_audit)
             verdict = compare_reports(
-                _load_json_report(base_path),
-                _load_json_report(cur_path),
-                base_label=Path(base_path).name,
-                cur_label=Path(cur_path).name,
+                b_obj,
+                c_obj,
+                base_label=b_lbl,
+                cur_label=c_lbl,
+                input_integrity_errors=cmp_audit,
             )
         elif args.trend:
-            entries = [_load_trend_entry(spec) for spec in args.trend]
-            verdict = compute_bio_gnss_trend(entries)
+            tr_audit: list[str] | None = [] if args.verify_signed_inputs else None
+            entries = [
+                _load_trend_entry(spec, verify_signed=args.verify_signed_inputs, audit_errors=tr_audit)
+                for spec in args.trend
+            ]
+            verdict = compute_bio_gnss_trend(entries, input_integrity_errors=tr_audit)
             verdict["mode"] = "trend"
         elif args.trend_dir:
-            entries = load_trend_dir_entries(args.trend_dir)
-            verdict = compute_bio_gnss_trend(entries)
+            td_audit: list[str] | None = [] if args.verify_signed_inputs else None
+            entries = load_trend_dir_entries(
+                args.trend_dir,
+                verify_signed=args.verify_signed_inputs,
+                dedup_same_wave=True,
+                audit_errors=td_audit,
+            )
+            verdict = compute_bio_gnss_trend(entries, input_integrity_errors=td_audit)
             verdict["mode"] = "trend-dir"
             verdict["trend_dir"] = str(args.trend_dir)
         elif args.stdin:

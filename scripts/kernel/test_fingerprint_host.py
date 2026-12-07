@@ -752,6 +752,72 @@ static void test_wave16_qtee_ext_arg_v2_probe(void) {
     printf("WAVE16_QTEE_EXT_ARG_PROBE_PASS\n");
 }
 
+static bool hw_ex_has_lowdma_true(void *ctx) { (void)ctx; return true; }
+
+static void test_wave18_qtee_0x80000001_and_lowdma_probe(void) {
+    /* 1. Verify rw_fp_qtee_rc_name() covers all SM8750 SCM & live QTEE 0x80000001 codes */
+    assert(strcmp(rw_fp_qtee_rc_name(0), "ok") == 0);
+    assert(strcmp(rw_fp_qtee_rc_name(RW_FP_QCOM_SMCCC_NOT_SUPPORTED), "not_supported") == 0);
+    assert(strcmp(rw_fp_qtee_rc_name(RW_FP_QCOM_SCM_EINVAL_ARG), "einval_arg") == 0);
+    assert(strcmp(rw_fp_qtee_rc_name(RW_FP_QCOM_SCM_EINVAL_ADDR), "einval_addr") == 0);
+    assert(strcmp(rw_fp_qtee_rc_name(RW_FP_QCOM_SCM_EOPNOTSUPP), "eopnotsupp") == 0);
+    assert(strcmp(rw_fp_qtee_rc_name(RW_FP_QCOM_SCM_ENOMEM), "enomem") == 0);
+    assert(strcmp(rw_fp_qtee_rc_name(RW_FP_QCOM_SCM_V2_EBUSY), "v2_ebusy") == 0);
+    assert(strcmp(rw_fp_qtee_rc_name(RW_FP_QCOM_SCM_WAITQ_SLEEP), "waitq_sleep") == 0);
+    assert(strcmp(rw_fp_qtee_rc_name(RW_FP_QCOM_QTEE_ERR_FAILURE), "qtee_err_0x80000001") == 0);
+    assert(RW_FP_QCOM_QTEE_ERR_FAILURE == -2147483647);
+    assert(strcmp(rw_fp_qtee_rc_name(-999), "qtee_rc_other") == 0);
+
+    struct rw_fp_hw_ops ops_ex = k_mock_ops;
+    ops_ex.scm_is_call_avail = hw_ex_scm_is_call_avail;
+    ops_ex.scm_probe_qtee_invoke_ex = hw_ex_scm_probe_qtee_invoke_ex;
+
+    struct rw_fp_state st;
+    struct mock_qtee_ex_hw m;
+    struct redwood_fp_qtee_caps qc;
+    char pbuf[512];
+
+    /* 2. Verbatim v58-wave10/w11 live SM8750 replay: 0x72000602 returns 0x80000001 (-2147483647), a1=0, a2=0 */
+    rw_fp_state_reset(&st);
+    memset(&m, 0, sizeof(m));
+    m.rc[0] = RW_FP_QCOM_QTEE_ERR_FAILURE; m.a1[0] = 0; m.a2[0] = 0u;
+    m.rc[1] = -1; m.rc[2] = -1; m.rc[3] = -1;
+    m.shm_ok = true;
+    rw_fp_probe_qtee_caps(&st, &ops_ex, &m, &qc);
+    assert(qc.probed == 1u && qc.smcinvoke_avail == 1u && qc.shm_bridge_avail == 1u);
+    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_V2_64);
+    assert(qc.smcinvoke_probe_rc == -2147483647 && qc.smcinvoke_probe_a1 == 0 && qc.smcinvoke_probe_a2 == 0u);
+    assert(qc.sep_apple_pay_supported == 0u);
+    assert(rw_fp_format_probe(&st, pbuf, sizeof(pbuf)) > 80u);
+    assert(strstr(pbuf, "qtee_probe=(m=3,rc=-2147483647,a1=0,a2=0x0)") != NULL);
+
+    /* 3. Wave 18 <4 GiB lowdma staging promotion: V2_64 -> method=5 (V2_64_LOWDMA) */
+    ops_ex.scm_has_lowdma = hw_ex_has_lowdma_true;
+    rw_fp_state_reset(&st);
+    memset(&m, 0, sizeof(m));
+    m.rc[0] = RW_FP_QCOM_SCM_EINVAL_ARG; m.a1[0] = 0; m.a2[0] = 0u;
+    m.rc[1] = -1; m.rc[2] = -1; m.rc[3] = -1;
+    m.shm_ok = true;
+    rw_fp_probe_qtee_caps(&st, &ops_ex, &m, &qc);
+    assert(qc.probed == 1u && qc.smcinvoke_avail == 1u && qc.shm_bridge_avail == 1u);
+    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_V2_64_LOWDMA);
+    assert(qc.smcinvoke_probe_rc == -2 && qc.sep_apple_pay_supported == 0u);
+    assert(rw_fp_format_probe(&st, pbuf, sizeof(pbuf)) > 80u);
+    assert(strstr(pbuf, "qtee_probe=(m=5,rc=-2,a1=0,a2=0x0)") != NULL);
+
+    /* 4. Wave 18 lowdma fallback to legacy 0x72000600 -> method=6 (SMC64_LOWDMA) */
+    rw_fp_state_reset(&st);
+    memset(&m, 0, sizeof(m));
+    m.rc[0] = -1;
+    m.rc[1] = RW_FP_QCOM_SCM_EINVAL_ADDR; m.a1[1] = 1; m.a2[1] = 0x2u;
+    m.rc[2] = -1; m.rc[3] = -1;
+    m.shm_ok = true;
+    rw_fp_probe_qtee_caps(&st, &ops_ex, &m, &qc);
+    assert(qc.smcinvoke_avail == 1u && qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_SMC64_LOWDMA);
+    assert(qc.smcinvoke_probe_rc == -3 && qc.smcinvoke_probe_a1 == 1 && qc.smcinvoke_probe_a2 == 2u);
+    printf("WAVE18_QTEE_LOWDMA_AND_0X80000001_PASS\n");
+}
+
 int main(void) {
     test_dts_caps_and_ufp_geometry();
     test_gpio_tz_boundary_and_hbm_burnin_guard();
@@ -760,6 +826,7 @@ int main(void) {
     test_wave12_smc64_qtee_empty_buf_probe();
     test_wave13_fp_50k_concurrent_fuzz();
     test_wave16_qtee_ext_arg_v2_probe();
+    test_wave18_qtee_0x80000001_and_lowdma_probe();
     printf("FP_HOST_C_TESTS_ALL_PASS\n");
     return 0;
 }
@@ -818,6 +885,11 @@ static bool ts_scm_probe_ex(void *ctx, uint32_t fn_id,
     return false;
 }
 
+static bool ts_scm_has_lowdma(void *ctx) {
+    (void)ctx;
+    return true;
+}
+
 static const struct rw_fp_hw_ops k_tsan_hw_ops = {
     .gpio_set_pwr             = ts_set_pwr,
     .gpio_set_rst             = ts_set_rst,
@@ -828,6 +900,7 @@ static const struct rw_fp_hw_ops k_tsan_hw_ops = {
     .panel_set_dbv            = ts_set_dbv,
     .scm_is_call_avail        = ts_scm_avail,
     .scm_probe_qtee_invoke_ex = ts_scm_probe_ex,
+    .scm_has_lowdma           = ts_scm_has_lowdma,
 };
 
 struct tsan_qsee {
@@ -885,7 +958,7 @@ struct tsan_fp_shared {
     struct tsan_qsee   qsee;
     uint32_t           cb_events;
     uint64_t           mono_ms;
-    uint32_t           ops_done[4];
+    uint32_t           ops_done[8];
     uint32_t           tz_denies;
     uint32_t           sep_denies;
     uint32_t           evts_popped;
@@ -908,7 +981,8 @@ static void *tsan_fp_worker(void *arg) {
         uint64_t r = tsan_rng(&rng);
         uint32_t q = __atomic_load_n(&sh->quiesced, __ATOMIC_ACQUIRE);
 
-        if (wa->tid == 0u) {
+        uint32_t role = wa->tid & 3u;
+        if (role == 0u) {
             /* Producer: GT9916 UFP touch + poll watchdog + TZ SPI denial */
             pthread_mutex_lock(&sh->fp_mtx);
             sh->mono_ms += 10ULL + (r % 180ULL);
@@ -939,7 +1013,7 @@ static void *tsan_fp_worker(void *arg) {
             }
             assert(sh->st.spi_tz_exclusive);
             pthread_mutex_unlock(&sh->fp_mtx);
-        } else if (wa->tid == 1u) {
+        } else if (role == 1u) {
             /* Control: power, HBM policy, SPI clk bracketing, QTEE V2 probe & writer cleanup */
             pthread_mutex_lock(&sh->fp_mtx);
             sh->mono_ms += 5ULL + (r % 60ULL);
@@ -962,7 +1036,8 @@ static void *tsan_fp_worker(void *arg) {
                     struct redwood_fp_qtee_caps qc;
                     rw_fp_probe_qtee_caps(&sh->st, &k_tsan_hw_ops, &sh->hw, &qc);
                     assert(qc.probed == 1u && qc.smcinvoke_avail == 1u && qc.shm_bridge_avail == 1u);
-                    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_V2_64);
+                    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_V2_64_LOWDMA);
+                    assert(strcmp(rw_fp_qtee_rc_name(qc.smcinvoke_probe_rc), "ok") == 0);
                     assert(qc.sep_apple_pay_supported == 0u && qc.dma_max_phys_addr == 0xFFFFFFFFULL);
                 } else {
                     rw_fp_release_writer_cleanup(&sh->st, &sh->ring, &k_tsan_hw_ops, &sh->hw, now, now);
@@ -972,7 +1047,7 @@ static void *tsan_fp_worker(void *arg) {
             assert(sh->st.spi_clk_enable_count >= sh->st.spi_clk_disable_count);
             assert((sh->st.spi_clk_enable_count - sh->st.spi_clk_disable_count) == sh->st.spi_clk_refcnt);
             pthread_mutex_unlock(&sh->fp_mtx);
-        } else if (wa->tid == 2u) {
+        } else if (role == 2u) {
             /* Multi-PID /dev/redwood-fp ring reader -> BiometricKit HAL + SEP redline guard */
             struct redwood_fp_event evs[4];
             uint32_t got = 0u;
@@ -1053,25 +1128,27 @@ int main(void) {
     rw_bio_hal_init(&sh.hal, NULL, ts_bio_cb, &sh.cb_events);
     rw_bio_hal_attach_qsee(&sh.hal, &k_tsan_qsee_ops, &sh.qsee);
 
-    pthread_t th[4];
-    struct tsan_worker_arg args[4];
-    for (uint32_t i = 0u; i < 4u; i++) {
+    pthread_t th[8];
+    struct tsan_worker_arg args[8];
+    for (uint32_t i = 0u; i < 8u; i++) {
         args[i].sh = &sh;
         args[i].tid = i;
-        args[i].iters = 6250u; /* 4 threads x 6,250 = 25,000 concurrent TSan steps */
+        args[i].iters = 6250u; /* 8 threads x 6,250 = 50,000 concurrent TSan steps */
         assert(pthread_create(&th[i], NULL, tsan_fp_worker, &args[i]) == 0);
     }
-    for (uint32_t i = 0u; i < 4u; i++) {
+    for (uint32_t i = 0u; i < 8u; i++) {
         assert(pthread_join(th[i], NULL) == 0);
     }
     __atomic_store_n(&sh.quiesced, 0u, __ATOMIC_RELEASE);
     rw_fp_release_writer_cleanup(&sh.st, &sh.ring, &k_tsan_hw_ops, &sh.hw, sh.mono_ms + 10ULL, sh.mono_ms + 10ULL);
     assert(!sh.st.hbm_active && sh.st.spi_clk_refcnt == 0u && sh.st.spi_tz_exclusive);
-    assert(sh.ops_done[0] + sh.ops_done[1] + sh.ops_done[2] + sh.ops_done[3] == 25000u);
-    assert(sh.tz_denies >= 500u && sh.sep_denies == 6250u && sh.probes_fmt == 6250u);
+    uint32_t total_ops = 0u;
+    for (uint32_t i = 0u; i < 8u; i++) total_ops += sh.ops_done[i];
+    assert(total_ops == 50000u);
+    assert(sh.tz_denies >= 1000u && sh.sep_denies == 12500u && sh.probes_fmt == 12500u);
     pthread_mutex_destroy(&sh.hal_mtx);
     pthread_mutex_destroy(&sh.fp_mtx);
-    printf("WAVE17_FP_TSAN_4T_25K_PASS: steps=25000 threads=4 tz_den=%u sep_den=%u popped=%u probes=%u\n",
+    printf("WAVE18_FP_TSAN_8T_50K_PASS: steps=50000 threads=8 tz_den=%u sep_den=%u popped=%u probes=%u\n",
            sh.tz_denies, sh.sep_denies, sh.evts_popped, sh.probes_fmt);
     return 0;
 }
@@ -1105,7 +1182,10 @@ def check_static_invariants() -> None:
     assert "caps->sep_apple_pay_supported = 0u;" in src_c
     assert "void\nredwood_fingerprint_quiesce(void)" in src_c
     assert "(fflag & FWRITE) == 0" in src_c, "mutating fp_dev_ioctl commands must enforce FWRITE permission"
-    assert "FlushPoC_DcacheRegion(" in src_c and "kvtophys(" in src_c, "nargs>3 SCM probe must clean low-4G ext_args PA"
+    assert "FlushPoC_DcacheRegion(" in src_c and "kvtophys(" in src_c, "nargs>3 SCM probe must clean ext_args PA"
+    assert "RW_FP_LOWDMA_STAGE_OFF" in src_h and "ml_io_map_wcomb(" in src_c, "Wave 18 must prefer <4GiB lowdma WCOMB staging for x5"
+    assert "RW_FP_QCOM_QTEE_ERR_FAILURE" in src_h and "RW_FP_QCOM_SCM_V2_EBUSY" in src_h
+    assert "rw_fp_qtee_rc_name(" in src_c and "RW_FP_QTEE_PROBE_METHOD_V2_64_LOWDMA" in src_c
     assert "const bool is_smc64 = (fn_id & 0x40000000u) != 0u;" in src_c, "SMC64 nargs=4 must accept 64-bit kernel ext_pa (>4GiB on SM8750)"
     assert "register uint64_t x5 __asm__(\"x5\") = ext_pa;" in src_c, "QTEE SMCINVOKE nargs=4 must pass ext_pa in x5 (never 0)"
     assert "RW_FP_QCOM_SMC_SMCINVOKE_V2_64" in src_c
@@ -1130,8 +1210,36 @@ def pick_host_cc() -> str | None:
     return None
 
 
+def pick_host_compilers() -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for tag, cands in (
+        ("clang", ("/usr/bin/clang-18", "/usr/bin/clang", "clang")),
+        ("gcc", ("/usr/bin/gcc-13", "/usr/bin/gcc", "gcc")),
+    ):
+        for c in cands:
+            p = c if c.startswith("/") else shutil.which(c)
+            if p and Path(p).is_file():
+                found.append((tag, p))
+                break
+    if not found:
+        cc = pick_host_cc()
+        if cc:
+            found.append(("cc", cc))
+    return found
+
+
+def run_tsan_binary(exe: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
+    if run.returncode != 0 and "FATAL: ThreadSanitizer: unexpected memory mapping" in (run.stderr + run.stdout):
+        setarch = shutil.which("setarch")
+        if setarch:
+            arch = os.uname().machine if hasattr(os, "uname") else "x86_64"
+            run = subprocess.run([setarch, arch, "-R", str(exe)], capture_output=True, text=True, env=env)
+    return run
+
+
 def check_asan_ubsan_c_tests() -> None:
-    print("[3/5] Running ASan + UBSan host C tests on redwood_fingerprint.c & redwood_bio_hal.c...")
+    print("[3/5] Running ASan + UBSan + Dual-Compiler 8-thread TSan+UBSan host C tests on redwood_fingerprint.c & redwood_bio_hal.c...")
     cc = pick_host_cc()
     if cc is None:
         print("  SKIP (no host C compiler on this OS; run on xiaoxin)")
@@ -1158,36 +1266,41 @@ def check_asan_ubsan_c_tests() -> None:
             print("STDOUT:\n" + run.stdout + "\nSTDERR:\n" + run.stderr)
             raise AssertionError(f"fingerprint host C test execution failed (rc={run.returncode})")
         for line in run.stdout.splitlines():
-            if line.startswith(("WAVE13_", "WAVE16_")):
+            if line.startswith(("WAVE13_", "WAVE16_", "WAVE18_")):
                 print("  " + line)
 
-        # Wave 17: 4-thread ThreadSanitizer (-fsanitize=thread,undefined) 25,000-step concurrency stress
+        # Wave 18: Dual-Compiler (clang + gcc) 8-thread ThreadSanitizer (-fsanitize=thread,undefined) 50,000-step concurrency stress
         h_tsan = td_p / "harness_tsan.c"
         h_tsan.write_text(C_TSAN_HARNESS, encoding="utf-8")
-        exe_tsan = td_p / "fp_tsan_test"
-        cmd_tsan = [
-            cc, "-std=c11", "-O2", "-g",
-            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
-            "-fsanitize=thread,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
-            "-pthread",
-            "-I", str(FP_H.parent),
-            "-I", str(HAL_H.parent),
-            str(FP_C), str(HAL_C), str(h_tsan), "-o", str(exe_tsan),
-        ]
-        res_ts = subprocess.run(cmd_tsan, capture_output=True, text=True)
-        if res_ts.returncode != 0:
-            print("FP TSAN COMPILE STDERR:\n" + res_ts.stderr)
-            raise AssertionError(f"fingerprint TSan C test compile failed (rc={res_ts.returncode})")
         ts_env = dict(os.environ)
         ts_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
-        run_ts = subprocess.run([str(exe_tsan)], capture_output=True, text=True, env=ts_env)
-        if run_ts.returncode != 0 or "WAVE17_FP_TSAN_4T_25K_PASS" not in run_ts.stdout:
-            print("TSAN STDOUT:\n" + run_ts.stdout + "\nTSAN STDERR:\n" + run_ts.stderr)
-            raise AssertionError(f"fingerprint 4-thread TSan stress failed (rc={run_ts.returncode})")
-        for line in run_ts.stdout.splitlines():
-            if line.startswith("WAVE17_"):
-                print("  " + line)
-    print("  PASS: ASan+UBSan + 4-thread TSan+UBSan (25k) fingerprint + BiometricKit HAL tests 100% passed")
+        compilers = pick_host_compilers()
+        ran_tags: list[str] = []
+        for tag, comp in compilers:
+            exe_tsan = td_p / f"fp_tsan_test_{tag}"
+            cmd_tsan = [
+                comp, "-std=c11", "-O2", "-g",
+                "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+                "-fsanitize=thread,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                "-pthread",
+                "-I", str(FP_H.parent),
+                "-I", str(HAL_H.parent),
+                str(FP_C), str(HAL_C), str(h_tsan), "-o", str(exe_tsan),
+            ]
+            res_ts = subprocess.run(cmd_tsan, capture_output=True, text=True)
+            if res_ts.returncode != 0:
+                print(f"FP TSAN ({tag}={comp}) COMPILE STDERR:\n" + res_ts.stderr)
+                raise AssertionError(f"fingerprint TSan ({tag}) compile failed (rc={res_ts.returncode})")
+            run_ts = run_tsan_binary(exe_tsan, ts_env)
+            if run_ts.returncode != 0 or "WAVE18_FP_TSAN_8T_50K_PASS" not in run_ts.stdout:
+                print(f"TSAN ({tag}) STDOUT:\n" + run_ts.stdout + f"\nTSAN ({tag}) STDERR:\n" + run_ts.stderr)
+                raise AssertionError(f"fingerprint 8-thread TSan ({tag}) stress failed (rc={run_ts.returncode})")
+            ran_tags.append(tag)
+            for line in run_ts.stdout.splitlines():
+                if line.startswith("WAVE18_"):
+                    print(f"  [{tag}] {line}")
+        assert len(ran_tags) >= 1
+    print(f"  PASS: ASan+UBSan + Dual-Compiler ({'+'.join(ran_tags)}) 8-thread TSan+UBSan (50k) fingerprint + BiometricKit HAL tests 100% passed")
 
 
 def check_xnu_shadow_compile() -> None:

@@ -1760,6 +1760,8 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         assert all(v == "CAUGHT" for v in v_diff["negative_guards"].values())
         assert v_diff["profiles"]["diff-v58w6-to-v58w7-live"]["improvements"] >= 1
         assert v_diff["profiles"]["diff-v58w7-to-v58w9-live"]["verdict"] == "PASS"
+        assert v_diff["profiles"]["diff-v58w9-live-to-v58w10-live"]["improvements"] >= 1
+        assert v_diff["profiles"]["diff-v58w10-live-to-v58w11-live"]["verdict"] == "PASS"
         assert v_diff["profiles"]["diff-v58w9-live-to-v58w10-target"]["improvements"] >= 1
         d_html_txt = diff_html.read_text(encoding="utf-8")
         d_md_txt = diff_md.read_text(encoding="utf-8")
@@ -1918,7 +1920,7 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         after_retry_refuse = len([ln for ln in cmd_log.read_text(encoding="utf-8").splitlines() if ln.strip()])
         assert after_retry_refuse == before_retry_refuse, "refused write argv retried or spawned hot.py!"
 
-        # Wave 15 & 17: --offline-fixture bundle-all (5 clean bundles incl. trend+CSV + 7 tamper guards)
+        # Wave 15, 17 & 18: --offline-fixture bundle-all (5 clean bundles x 8 checks + 8 tamper guards = 48/0)
         b_html = td_p / "bundle_all.html"
         b_md = td_p / "bundle_all.md"
         r_ba = subprocess.run(
@@ -1933,8 +1935,8 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         assert r_ba.returncode == 0, f"bundle-all failed: {r_ba.stdout}\n{r_ba.stderr}"
         v_ba = json.loads(r_ba.stdout)
         assert v_ba["schema"] == "nx789j.bio_gnss.bundle_verify.v1" and v_ba["verdict"] == "PASS"
-        assert v_ba["checks_passed"] == 42 and v_ba["checks_failed"] == 0
-        assert len(v_ba["negative_guards"]) == 7 and all(v == "CAUGHT" for v in v_ba["negative_guards"].values())
+        assert v_ba["checks_passed"] == 48 and v_ba["checks_failed"] == 0
+        assert len(v_ba["negative_guards"]) == 8 and all(v == "CAUGHT" for v in v_ba["negative_guards"].values())
         bh_txt = b_html.read_text(encoding="utf-8")
         assert "\r" not in bh_txt and "\r" not in b_md.read_text(encoding="utf-8")
         assert "<script" not in bh_txt.lower() and "http://" not in bh_txt and "https://" not in bh_txt
@@ -1982,7 +1984,7 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
             )
             assert r_ver.returncode == 0, f"--verify-bundle {bsub} failed: {r_ver.stdout}\n{r_ver.stderr}"
             v_ver = json.loads(r_ver.stdout)
-            assert v_ver["schema"] == "nx789j.bio_gnss.bundle_verify.v1" and v_ver["checks_passed"] == 7 and v_ver["checks_failed"] == 0
+            assert v_ver["schema"] == "nx789j.bio_gnss.bundle_verify.v1" and v_ver["checks_passed"] == 8 and v_ver["checks_failed"] == 0
             after_files = {p.name: p.read_bytes() for p in sorted(bdir.iterdir())}
             assert after_files == before_files, "--verify-bundle mutated bundle_dir!"
 
@@ -2062,7 +2064,20 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         r_t7 = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(t_csv_1b)], capture_output=True, text=True)
         assert r_t7.returncode == 2 and json.loads(r_t7.stdout)["verdict"] == "FAIL"
 
-        # Wave 17: --offline-fixture trend-all + --trend [LABEL=]JSON + --trend-dir natural sort + --csv-out
+        # CLI Tamper 8 (Wave 18): Re-signed forged bio_gnss_trend.csv diverging from bio_gnss_verdict.json
+        t_csv_forged = td_p / "cli_tamper_resigned_trend_csv_json_mismatch"
+        shutil.copytree(tree_root / "trend", t_csv_forged)
+        p_csv8 = t_csv_forged / "bio_gnss_trend.csv"
+        txt_csv8 = p_csv8.read_text(encoding="utf-8")
+        assert ",IMPROVED," in txt_csv8
+        p_csv8.write_text(txt_csv8.replace(",IMPROVED,", ",STABLE,", 1), encoding="utf-8", newline="\n")
+        vmod._resign_bundle_for_negative_test(t_csv_forged)
+        r_t8 = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(t_csv_forged)], capture_output=True, text=True)
+        v_t8 = json.loads(r_t8.stdout)
+        assert r_t8.returncode == 2 and v_t8["verdict"] == "FAIL"
+        assert any("trend_csv_matches_verdict_json" in f for f in v_t8["failures"])
+
+        # Wave 17 & 18: --offline-fixture trend-all (6-wave chain + 8 guards) + --trend + --trend-dir + --verify-signed-inputs
         tr_html = td_p / "trend_all.html"
         tr_md = td_p / "trend_all.md"
         tr_csv = td_p / "trend_all.csv"
@@ -2079,13 +2094,13 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         assert r_tr.returncode == 0, f"trend-all failed: {r_tr.stdout}\n{r_tr.stderr}"
         v_tr = json.loads(r_tr.stdout)
         assert v_tr["schema"] == "nx789j.bio_gnss.trend.v1" and v_tr["verdict"] == "PASS" and v_tr["overall_pass"] is True
-        assert v_tr["wave_count"] == 5 and v_tr["checks_failed"] == 0 and v_tr["lun5_touched"] is False
-        assert len(v_tr["negative_guards"]) == 6 and all(v == "CAUGHT" for v in v_tr["negative_guards"].values())
+        assert v_tr["wave_count"] == 6 and v_tr["checks_failed"] == 0 and v_tr["lun5_touched"] is False
+        assert len(v_tr["negative_guards"]) == 8 and all(v == "CAUGHT" for v in v_tr["negative_guards"].values())
         tr_h_txt = tr_html.read_text(encoding="utf-8")
         assert "\r" not in tr_h_txt and "\r" not in tr_md.read_text(encoding="utf-8") and "\r" not in tr_csv.read_text(encoding="utf-8")
         assert "<svg " in tr_h_txt and "<script" not in tr_h_txt.lower() and "http://" not in tr_h_txt and "https://" not in tr_h_txt
         csv_lines = tr_csv.read_text(encoding="utf-8").splitlines()
-        assert len(csv_lines) == 6 and csv_lines[0].startswith("wave,schema,verdict,trend_status,")
+        assert len(csv_lines) == 7 and csv_lines[0].startswith("wave,schema,verdict,trend_status,")
 
         # Real CLI --trend & --trend-dir natural-order wave sorting (`wave6 < wave7 < wave9 < wave10`)
         tdir_flat = td_p / "trend_waves_flat"
@@ -2156,12 +2171,74 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         )
         assert r_treg.returncode == 2 and json.loads(r_treg.stdout)["verdict"] == "FAIL"
 
-        # Single-wave --trend & empty --trend-dir & --csv-out misuse MUST fail-closed RC=2
+        # Wave 18: Real CLI --verify-signed-inputs + --trend-dir dual-source dedup & tamper fail-closed (no fallback)
+        tdir_dual = td_p / "trend_dual_source"
+        tdir_dual.mkdir()
+        r_w9_j = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58w9-live-baseline", "--json-out", str(tdir_dual / "v58-wave9.json")],
+            capture_output=True, text=True,
+        )
+        assert r_w9_j.returncode == 0
+        # Flat v58-wave10.json deliberately holds stale w9 (smcinvoke=0), while signed v58-wave10_bundle holds live w10 (smcinvoke=1)
+        shutil.copy2(tdir_dual / "v58-wave9.json", tdir_dual / "v58-wave10.json")
+        r_w10_b = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58w10-live-baseline",
+                "--export-bundle", str(tdir_dual / "v58-wave10_bundle"), "--wave-name", "v58-wave10",
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_w10_b.returncode == 0
+        r_dual_ok = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(tdir_dual), "--verify-signed-inputs"],
+            capture_output=True, text=True,
+        )
+        assert r_dual_ok.returncode == 0, f"dual-source --trend-dir --verify-signed-inputs failed: {r_dual_ok.stdout}\n{r_dual_ok.stderr}"
+        v_dual_ok = json.loads(r_dual_ok.stdout)
+        assert v_dual_ok["verdict"] == "PASS" and v_dual_ok["wave_count"] == 2
+        assert v_dual_ok["rows"][1]["qtee_smcinvoke_avail"] == 1 and v_dual_ok["summary"]["signed_inputs_verified"] is True
+
+        # Tamper signed bundle inside dual-source dir alongside clean flat v58-wave10.json -> MUST fail RC=2, zero fallback!
+        tdir_dual_bad = td_p / "trend_dual_source_tampered"
+        shutil.copytree(tdir_dual, tdir_dual_bad)
+        (tdir_dual_bad / "v58-wave10_bundle" / "bio_gnss_report.md").write_bytes(
+            (tdir_dual_bad / "v58-wave10_bundle" / "bio_gnss_report.md").read_bytes() + b"\n# tamper\n"
+        )
+        r_dual_bad = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(tdir_dual_bad), "--verify-signed-inputs"],
+            capture_output=True, text=True,
+        )
+        assert r_dual_bad.returncode == 2, f"tampered signed bundle MUST fail RC=2, got {r_dual_bad.returncode}"
+        v_dual_bad = json.loads(r_dual_bad.stdout)
+        assert v_dual_bad["verdict"] == "FAIL" and any("SIGNED_INPUT_TAMPERED" in x for x in v_dual_bad["regressions"])
+
+        # --compare --verify-signed-inputs on clean vs tampered signed bundle dirs
+        r_cmp_sig_ok = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--compare", str(tdir_dual / "v58-wave9.json"), str(tdir_dual / "v58-wave10_bundle"),
+                "--verify-signed-inputs",
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_cmp_sig_ok.returncode == 0 and json.loads(r_cmp_sig_ok.stdout)["summary"]["signed_inputs_verified"] is True
+        r_cmp_sig_bad = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--compare", str(tdir_dual_bad / "v58-wave9.json"), str(tdir_dual_bad / "v58-wave10_bundle"),
+                "--verify-signed-inputs",
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_cmp_sig_bad.returncode == 2 and json.loads(r_cmp_sig_bad.stdout)["verdict"] == "FAIL"
+
+        # Single-wave --trend & empty --trend-dir & --csv-out / --verify-signed-inputs misuse MUST fail-closed RC=2
         empty_tdir = td_p / "trend_empty"
         empty_tdir.mkdir()
         for bad_bundle_cli in (
             ["--verify-bundle", str(src_clean), "--export-bundle", str(td_p / "x")],
             ["--offline-fixture", "all", "--require-pass"],
+            ["--offline-fixture", "all", "--verify-signed-inputs"],
             ["--offline-fixture", "bundle-all", "--export-bundle", str(td_p / "y")],
             ["--offline-fixture", "all", "--csv-out", str(td_p / "bad.csv")],
             ["--trend", str(wave_json_paths["v58-wave7"])],
@@ -2173,9 +2250,9 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
     print(
         f"  PASS: verify_bio_gnss_live.py (single {verdict['checks_passed']} + series {vs['checks_passed']} + "
         f"serial {v_ser['checks_passed']} + diff {v_diff['checks_passed']} + bundle {v_ba['checks_passed']} + "
-        f"trend {v_tr['checks_passed']} checks, 7+8+6+7+7+6 negative guards CAUGHT, 12+10+4 write/port refusals, "
-        f"mock --com7-series 3x5 + --com7-retries=2 PASS, --export-bundle/--verify-bundle 5x7 + 7 CLI tampers RC=2, "
-        f"--trend/--trend-dir/--csv-out natural-order & regression RC=2, XSS escaped, C->Py E2E PASS)"
+        f"trend {v_tr['checks_passed']} checks, 7+8+6+7+8+8 negative guards CAUGHT, 12+10+4 write/port refusals, "
+        f"mock --com7-series 3x5 + --com7-retries=2 PASS, --export-bundle/--verify-bundle 5x8 + 8 CLI tampers RC=2, "
+        f"--trend/--trend-dir/--verify-signed-inputs dual-source dedup & no-fallback RC=2, XSS escaped, C->Py E2E PASS)"
     )
 
 
