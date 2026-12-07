@@ -874,6 +874,7 @@ emu_rx_cb(void *ctx, uint8_t mux_id, uint8_t ip_ver, const uint8_t *pkt, size_t 
 	struct hw_emu *e = (struct hw_emu *)ctx;
 	assert(g_ipa_rx_lock_held == 0);
 	assert(len <= sizeof(e->rx_pkts[0].data));
+	pthread_mutex_lock(&e->emu_lock);
 	e->rx_total_cnt++;
 	if (e->rx_cnt < 64u) {
 		struct emu_rx_pkt *r = &e->rx_pkts[e->rx_cnt++];
@@ -883,6 +884,7 @@ emu_rx_cb(void *ctx, uint8_t mux_id, uint8_t ip_ver, const uint8_t *pkt, size_t 
 		r->len = len;
 		memcpy(r->data, pkt, len);
 	}
+	pthread_mutex_unlock(&e->emu_lock);
 }
 
 static void
@@ -1661,8 +1663,9 @@ test_full_lifecycle_and_data_plane(void)
 	emu_inject_modem_rx(e, dl_agg, doff);
 	hakios_ipa_handle_gsi_irq();
 	assert(e->rx_cnt == 2u); /* mux 2 IPv4 was dropped because pdp_ip1 is IPv6-only */
-	assert(e->rx_pkts[0].mux_id == 1u && e->rx_pkts[0].ip_ver == 4u);
-	assert(e->rx_pkts[1].mux_id == 2u && e->rx_pkts[1].ip_ver == 6u);
+	/* Wave 18 priority-first RX delivery: pdp_ip1 VoLTE (mux=2) preempts bulk pdp_ip0 (mux=1) */
+	assert(e->rx_pkts[0].mux_id == 2u && e->rx_pkts[0].ip_ver == 6u);
+	assert(e->rx_pkts[1].mux_id == 1u && e->rx_pkts[1].ip_ver == 4u);
 	assert(e->tx_wire_count == prev_tx_wire + 1u); /* Auto QMAPv5 (8B hdr) FLOW_ENABLE ACK transmitted */
 	assert(e->last_tx_wire[0] == (HAKIOS_QMAP_FLAG_CMD | HAKIOS_QMAP_FLAG_NEXT_HDR) &&
 	    (e->last_tx_wire[9] & 3u) == HAKIOS_QMAP_CMD_TYPE_ACK);
@@ -2057,7 +2060,28 @@ stress_rx_poll_worker(void *arg)
 		struct timespec ts = { 0, 100000L }; /* 100 us */
 		nanosleep(&ts, NULL);
 	}
-	__atomic_store_n(&sc->poll_iters, iters, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&sc->poll_iters, iters, __ATOMIC_RELAXED);
+	return NULL;
+}
+
+static void *
+stress_ro_sysctl_worker(void *arg)
+{
+	struct stress_ctx *sc = (struct stress_ctx *)arg;
+	char sbuf[768];
+	struct hakios_ipa_stats st;
+	uint32_t iters = 0u;
+	while (__atomic_load_n(&sc->stop, __ATOMIC_ACQUIRE) == 0) {
+		size_t n = hakios_ipa_format_stats(sbuf, sizeof(sbuf));
+		hakios_ipa_get_stats(&st);
+		assert(n > 40u && n < sizeof(sbuf));
+		assert(strstr(sbuf, "w9(") != NULL);
+		iters++;
+		if ((iters & 31u) == 0u) {
+			sched_yield();
+		}
+	}
+	__atomic_fetch_add(&sc->tx_err[1], iters, __ATOMIC_RELAXED);
 	return NULL;
 }
 
@@ -2074,17 +2098,22 @@ test_concurrent_tx_ctrl_quiesce_stress(void)
 	memset(&sc, 0, sizeof(sc));
 	sc.emu = e;
 
-	pthread_t t_tx0, t_tx1, t_rx;
-	assert(pthread_create(&t_tx0, NULL, stress_tx_worker, &sc) == 0);
-	assert(pthread_create(&t_tx1, NULL, stress_tx_worker, &sc) == 0);
-	assert(pthread_create(&t_rx, NULL, stress_rx_poll_worker, &sc) == 0);
+	/* Wave 18: 8 concurrent threads (4 TX + 2 RX/Poll + 2 RO Sysctl) across 5x MPSS SSR + full teardown */
+	pthread_t t_tx[4], t_rx[2], t_ro[2];
+	for (uint32_t i = 0u; i < 4u; i++) {
+		assert(pthread_create(&t_tx[i], NULL, stress_tx_worker, &sc) == 0);
+	}
+	for (uint32_t i = 0u; i < 2u; i++) {
+		assert(pthread_create(&t_rx[i], NULL, stress_rx_poll_worker, &sc) == 0);
+		assert(pthread_create(&t_ro[i], NULL, stress_ro_sysctl_worker, &sc) == 0);
+	}
 
-	/* Phase 1: sustained concurrent TX + ipa_pdp_output(tx_scratch) + QMAP ctrl ACK + poll */
+	/* Phase 1: sustained concurrent TX + ipa_pdp_output(tx_scratch) + QMAP ctrl ACK + dual poll + dual RO sysctl */
 	struct timespec phase_ts = { 0, 20000000L }; /* 20 ms */
 	nanosleep(&phase_ts, NULL);
 
-	/* Phase 2: 3 mid-flight MPSS SSR quiesce(false) + re-handshake cycles under live TX/poll load */
-	for (uint32_t cycle = 0; cycle < 3u; cycle++) {
+	/* Phase 2: 5 mid-flight MPSS SSR quiesce(false) + re-handshake cycles under 8-thread live load */
+	for (uint32_t cycle = 0; cycle < 5u; cycle++) {
 		assert(hakios_ipa_quiesce(false) == 0);
 		struct timespec gap = { 0, 5000000L }; /* 5 ms while quiesced (TX must cleanly ENETDOWN) */
 		nanosleep(&gap, NULL);
@@ -2093,26 +2122,30 @@ test_concurrent_tx_ctrl_quiesce_stress(void)
 		nanosleep(&run, NULL);
 	}
 
-	/* Phase 3: Full shutdown hakios_ipa_quiesce(true) while TX & poll threads still hammering */
+	/* Phase 3: Full shutdown hakios_ipa_quiesce(true) while all 8 threads still hammering */
 	assert(hakios_ipa_quiesce(true) == 0);
 	struct timespec post_ts = { 0, 10000000L }; /* 10 ms post-quiesce safety window */
 	nanosleep(&post_ts, NULL);
 
 	__atomic_store_n(&sc.stop, 1, __ATOMIC_RELEASE);
-	assert(pthread_join(t_tx0, NULL) == 0);
-	assert(pthread_join(t_tx1, NULL) == 0);
-	assert(pthread_join(t_rx, NULL) == 0);
+	for (uint32_t i = 0u; i < 4u; i++) {
+		assert(pthread_join(t_tx[i], NULL) == 0);
+	}
+	for (uint32_t i = 0u; i < 2u; i++) {
+		assert(pthread_join(t_rx[i], NULL) == 0);
+		assert(pthread_join(t_ro[i], NULL) == 0);
+	}
 
 	struct hakios_ipa_stats st;
 	hakios_ipa_get_stats(&st);
 	assert(e->stress_wire_bad == 0u);
-	assert(sc.tx_ok[0] > 0u && st.tx_pkts > 0u && st.qmap_ctrl_ack_tx > 0u);
+	assert(sc.tx_ok[0] > 0u && st.tx_pkts > 0u && st.qmap_ctrl_ack_tx > 0u && sc.tx_err[1] > 0u);
 	assert(st.state == HAKIOS_IPA_STATE_QUIESCED);
 	assert(e->dma_allocs > 0u && e->dma_allocs == e->dma_frees);
 	assert(e->smmu_lock_depth == 0);
-	printf("  [PASS] Suite J: 3-thread TX/QMAP-ctrl/poll + 3x SSR + full quiesce stress "
-	    "(tx_ok=%u ctrl_ack=%u rx_tot=%u wire_bad=0 allocs==frees==%u)\n",
-	    sc.tx_ok[0], st.qmap_ctrl_ack_tx, e->rx_total_cnt, e->dma_allocs);
+	printf("  [PASS] Suite J: 8-thread (4TX+2RX+2RO) + 5x SSR + full quiesce stress "
+	    "(tx_ok=%u ctrl_ack=%u rx_tot=%u ro_reads=%u wire_bad=0 allocs==frees==%u)\n",
+	    sc.tx_ok[0], st.qmap_ctrl_ack_tx, e->rx_total_cnt, sc.tx_err[1], e->dma_allocs);
 }
 
 /* ---- Suite K: SM8750 SMMU masked SMR conflict, gsi_num_ch<15 & EV_CNTXT_4 bounds/RO guard ---- */
@@ -2567,6 +2600,8 @@ v23_rx_irq_wake_cb(void *ctx)
 	wc->wakes++;
 }
 
+static void make_ipv6_udp_ports(uint8_t *buf, size_t len, uint16_t sport, uint16_t dport, uint8_t tag);
+
 static void
 test_v23_gsi_irq_rx32_and_pdp1_gaps(void)
 {
@@ -2608,9 +2643,9 @@ test_v23_gsi_irq_rx32_and_pdp1_gaps(void)
 	assert(hakios_ipa_gsi_irq_is_ready());
 	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1428u) == 0);
 
-	/* 1. 32-slot RX burst headroom (> old 16-slot limit) */
+	/* 1. 32-slot RX burst headroom (> old 16-slot limit) with real VoLTE UDP RTP media */
 	uint8_t rtp6[80];
-	make_ipv6_tcp(rtp6, sizeof(rtp6), 0x42u);
+	make_ipv6_udp_ports(rtp6, sizeof(rtp6), 20000u, 20002u, 0x42u);
 	uint8_t qframe[128];
 	size_t qflen = 0u;
 	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, rtp6, sizeof(rtp6),
@@ -2622,7 +2657,7 @@ test_v23_gsi_irq_rx32_and_pdp1_gaps(void)
 	hakios_ipa_get_stats(&st);
 	assert(st.pdp_rx_pkts[1] == 24u && st.rx_drops == 0u && st.rx_ev_max_batch == 24u);
 
-	/* 2. pdp_ip1 RX inter-arrival gap telemetry (ignores >5s inter-call idle gaps) */
+	/* 2. pdp_ip1 active VoLTE RTP inter-arrival gap telemetry (ignores >1s post-call idle gaps) */
 	e->now_ms_val = 1020ULL;
 	emu_inject_modem_rx(e, qframe, qflen);
 	assert(hakios_ipa_poll() == 1u);
@@ -2632,7 +2667,7 @@ test_v23_gsi_irq_rx32_and_pdp1_gaps(void)
 	e->now_ms_val = 1420ULL; /* +220 ms -> g60=2, mgap=220 */
 	emu_inject_modem_rx(e, qframe, qflen);
 	assert(hakios_ipa_poll() == 1u);
-	e->now_ms_val = 9500ULL; /* +8080 ms (>5000 ms idle) -> ignored */
+	e->now_ms_val = 9500ULL; /* +8080 ms (>1000 ms post-call idle) -> ignored & burst reset */
 	emu_inject_modem_rx(e, qframe, qflen);
 	assert(hakios_ipa_poll() == 1u);
 	e->now_ms_val = 9520ULL; /* +20 ms */
@@ -2640,9 +2675,10 @@ test_v23_gsi_irq_rx32_and_pdp1_gaps(void)
 	assert(hakios_ipa_poll() == 1u);
 	hakios_ipa_get_stats(&st);
 	assert(st.pdp1_rx_max_gap_ms == 220u && st.pdp1_rx_gaps_gt60ms == 2u);
-	char sbuf[512];
+	char sbuf[768];
 	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
 	assert(strstr(sbuf, "pdp1_gap(max=220,g60=2)") != NULL);
+	assert(strstr(sbuf, "w9(rtp=29,sig=0,sgap=0,p1imm=") != NULL);
 	assert(strstr(sbuf, "rx_mb=24") != NULL);
 	assert(strstr(sbuf, "gsi_irq(h=0,a=1,s=0,sp=0,un=0,rec=0)") != NULL);
 
@@ -3502,11 +3538,14 @@ test_v58_wave9_timeseries_telemetry_e2e(void)
 	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
 	printf("LIVE_IPA_SERIES_SAMPLE: %s\n", sbuf);
 
-	/* Sample 3 (t=50023..50043ms): steady VoLTE 20ms RTP (g60==0) + 2 VoLTE TX + 8-pkt 5G UL */
+	/* Sample 3 (t=50023..50063ms): steady VoLTE 20ms RTP burst (3 frames -> active RTP gap=20ms, g60==0) + 2 VoLTE TX + 8-pkt 5G UL */
 	e->now_ms_val = 50023ULL;
 	emu_inject_modem_rx(e, qrtp, qrtpl);
 	assert(hakios_ipa_poll() == 1u);
 	e->now_ms_val = 50043ULL;
+	emu_inject_modem_rx(e, qrtp, qrtpl);
+	assert(hakios_ipa_poll() == 1u);
+	e->now_ms_val = 50063ULL;
 	emu_inject_modem_rx(e, qrtp, qrtpl);
 	assert(hakios_ipa_poll() == 1u);
 	assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0);
@@ -3761,7 +3800,7 @@ test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(uint32_t max_steps)
 
 	uint64_t rng = 0x9E3779B97F4A7C15ULL;
 	uint32_t tx_ok = 0u, ssr_cnt = 0u, dark_wakes = 0u, enobufs_hits = 0u;
-	uint32_t ssr_stride = (max_steps >= 50000u) ? 8000u : 2500u;
+	uint32_t ssr_stride = (max_steps >= 50000u) ? 8000u : ((max_steps >= 25000u) ? 5000u : 2500u);
 	for (uint32_t step = 0u; step < max_steps; step++) {
 		rng ^= rng << 13;
 		rng ^= rng >> 7;
@@ -3859,8 +3898,131 @@ test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(uint32_t max_steps)
 	assert(hakios_ipa_quiesce(true) == 0);
 	assert(g_ipa.state == HAKIOS_IPA_STATE_QUIESCED);
 	assert(e->dma_allocs > 0u && e->dma_allocs == e->dma_frees && e->smmu_lock_depth == 0);
-	printf("  [PASS] Suite W: v58-wave16/17 %u-step strict UBSan/TSan coupled chaos + 2-thread RO sysctl (%u SSR, tx_ok=%u, wakes=%u, enobufs=%u, ro_reads=%u, allocs==frees==%u)\n",
+	printf("  [PASS] Suite W: v58-wave18 %u-step strict UBSan/TSan coupled chaos + 2-thread RO sysctl (%u SSR, tx_ok=%u, wakes=%u, enobufs=%u, ro_reads=%u, allocs==frees==%u)\n",
 	    max_steps, ssr_cnt, tx_ok, dark_wakes, enobufs_hits, tot_reads, e->dma_allocs);
+}
+
+static void
+make_ipv6_proto(uint8_t *buf, size_t len, uint8_t nh, uint8_t seed)
+{
+	memset(buf, 0, len);
+	buf[0] = 0x60u;
+	wr_be16(buf + 4u, (uint16_t)(len - 40u));
+	buf[6] = nh;
+	buf[7] = 64u;
+	buf[8] = 0x24u; buf[9] = 0x08u; buf[23] = 1u;
+	buf[24] = 0x24u; buf[25] = 0x08u; buf[39] = 2u;
+	for (size_t i = 40u; i < len; i++) {
+		buf[i] = (uint8_t)(seed + i);
+	}
+}
+
+static void
+test_v58_wave18_pdp1_rtp_vs_sip_and_priority_flush(void)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	struct hakios_ipa_stats st;
+	bring_up_data_ready(e, &ops);
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1400u) == 0);
+	assert(hakios_ipa_set_qmap_mode(HAKIOS_QMAP_MODE_V5, false, false) == 0);
+	e->now_ms_val = 10000ULL;
+
+	/* 1. Replay exact v58-wave14 idle IMS SIP trace (ICMPv6 RA, TCP 5060, ESP, IPv6 Frag, UDP 5060/4500/500, RTCP) */
+	uint8_t icmp6[80], tcp_sip[80], esp6[88], frag6[96], udp_sip[80], udp_ike[80], rtcp6[80];
+	make_ipv6_proto(icmp6, sizeof(icmp6), 58u, 0x10u);
+	make_ipv6_tcp(tcp_sip, sizeof(tcp_sip), 0x20u);
+	make_ipv6_esp(esp6, sizeof(esp6), 0x30u);
+	make_ipv6_proto(frag6, sizeof(frag6), 44u, 0x40u);
+	make_ipv6_udp_ports(udp_sip, sizeof(udp_sip), 5060u, 5060u, 0x50u);
+	make_ipv6_udp_ports(udp_ike, sizeof(udp_ike), 4500u, 500u, 0x60u);
+	make_ipv6_udp_ports(rtcp6, sizeof(rtcp6), 30001u, 40001u, 0x00u);
+	rtcp6[48] = 0x80u; rtcp6[49] = 200u; /* RTCP SR (PT=200) */
+
+	assert(ipa_pdp1_classify_pkt(icmp6, sizeof(icmp6)) == IPA_PDP1_PKT_SIGNALING);
+	assert(ipa_pdp1_classify_pkt(tcp_sip, sizeof(tcp_sip)) == IPA_PDP1_PKT_SIGNALING);
+	assert(ipa_pdp1_classify_pkt(esp6, sizeof(esp6)) == IPA_PDP1_PKT_SIGNALING);
+	assert(ipa_pdp1_classify_pkt(frag6, sizeof(frag6)) == IPA_PDP1_PKT_SIGNALING);
+	assert(ipa_pdp1_classify_pkt(udp_sip, sizeof(udp_sip)) == IPA_PDP1_PKT_SIGNALING);
+	assert(ipa_pdp1_classify_pkt(udp_ike, sizeof(udp_ike)) == IPA_PDP1_PKT_SIGNALING);
+	assert(ipa_pdp1_classify_pkt(rtcp6, sizeof(rtcp6)) == IPA_PDP1_PKT_SIGNALING);
+
+	const uint8_t *sig_pkts[7] = { icmp6, tcp_sip, esp6, frag6, udp_sip, udp_ike, rtcp6 };
+	const size_t sig_lens[7] = { sizeof(icmp6), sizeof(tcp_sip), sizeof(esp6), sizeof(frag6), sizeof(udp_sip), sizeof(udp_ike), sizeof(rtcp6) };
+	const uint64_t sig_dts[7] = { 0ULL, 120ULL, 450ULL, 880ULL, 1900ULL, 4688ULL, 2500ULL };
+	uint8_t qf[160];
+	size_t qfl = 0u;
+	for (uint32_t i = 0u; i < 7u; i++) {
+		e->now_ms_val += sig_dts[i];
+		assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, sig_pkts[i], sig_lens[i], qf, sizeof(qf), &qfl) == 0);
+		emu_inject_modem_rx(e, qf, qfl);
+		assert(hakios_ipa_poll() == 1u);
+	}
+	hakios_ipa_get_stats(&st);
+	assert(st.pdp1_rx_gaps_gt60ms == 0u && st.pdp1_rx_max_gap_ms == 0u);
+	assert(g_ipa.pdp1_rtp_rx_pkts == 0u && g_ipa.pdp1_sig_rx_pkts == 7u && g_ipa.pdp1_sig_max_gap_ms == 4688u);
+
+	/* 2. Isolated sporadic UDP keepalives (300ms spacing) must NOT false-alarm; real 20ms VoLTE RTP stalls MUST alert! */
+	uint8_t rtp6[80];
+	make_ipv6_udp_ports(rtp6, sizeof(rtp6), 30000u, 40000u, 0x80u);
+	rtp6[48] = 0x80u; rtp6[49] = 104u; /* RTPv2 AMR-WB dynamic PT=104 */
+	assert(ipa_pdp1_classify_pkt(rtp6, sizeof(rtp6)) == IPA_PDP1_PKT_RTP_MEDIA);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, rtp6, sizeof(rtp6), qf, sizeof(qf), &qfl) == 0);
+	for (uint32_t i = 0u; i < 4u; i++) {
+		e->now_ms_val += 300ULL;
+		emu_inject_modem_rx(e, qf, qfl);
+		assert(hakios_ipa_poll() == 1u);
+	}
+	hakios_ipa_get_stats(&st);
+	assert(st.pdp1_rx_gaps_gt60ms == 0u && !g_ipa.pdp1_rtp_active);
+
+	/* Active 20ms VoLTE RTP burst -> 85ms & 210ms mid-call jitter stalls -> 1500ms post-call silence reset */
+	const uint64_t rtp_dts[7] = { 20ULL, 20ULL, 20ULL, 85ULL, 210ULL, 1500ULL, 20ULL };
+	for (uint32_t i = 0u; i < 7u; i++) {
+		e->now_ms_val += rtp_dts[i];
+		emu_inject_modem_rx(e, qf, qfl);
+		assert(hakios_ipa_poll() == 1u);
+	}
+	hakios_ipa_get_stats(&st);
+	assert(st.pdp1_rx_gaps_gt60ms == 2u && st.pdp1_rx_max_gap_ms == 210u);
+	assert(!g_ipa.pdp1_rtp_active && g_ipa.pdp1_rtp_rx_pkts == 11u);
+
+	/* 3. Zero-coalescing pdp_ip1 TX holdoff cancel + priority-first pdp_ip1 RX flush ahead of 4 bulk pdp_ip0 pkts */
+	e->now_ms_val += 5000ULL;
+	__atomic_store_n(&g_ipa.gsi_irq_coalesce_until_ms, e->now_ms_val + IPA_COALESCE_HOLDOFF_MS, __ATOMIC_RELEASE);
+	assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0);
+	assert(__atomic_load_n(&g_ipa.gsi_irq_coalesce_until_ms, __ATOMIC_ACQUIRE) == 0ULL);
+	assert(g_ipa.tx_ul_volte_imm >= 1u);
+	(void)hakios_ipa_poll();
+
+	uint8_t bulk4[256];
+	make_ipv4_udp(bulk4, sizeof(bulk4), 0x77u);
+	uint8_t qmix[2048];
+	size_t moff = 0u, mfl = 0u;
+	for (uint32_t i = 0u; i < 4u; i++) {
+		assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 1u, bulk4, sizeof(bulk4), qmix + moff, sizeof(qmix) - moff, &mfl) == 0);
+		moff += mfl;
+	}
+	for (uint32_t i = 0u; i < 2u; i++) {
+		assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, rtp6, sizeof(rtp6), qmix + moff, sizeof(qmix) - moff, &mfl) == 0);
+		moff += mfl;
+	}
+	e->rx_cnt = 0u;
+	uint32_t imm0 = g_ipa.pdp1_rx_imm_flushes;
+	emu_inject_modem_rx(e, qmix, moff);
+	assert(hakios_ipa_poll() == 1u);
+	assert(e->rx_cnt == 6u);
+	assert(e->rx_pkts[0].mux_id == 2u && e->rx_pkts[1].mux_id == 2u);
+	assert(e->rx_pkts[2].mux_id == 1u && e->rx_pkts[5].mux_id == 1u);
+	assert(g_ipa.pdp1_rx_imm_flushes == imm0 + 1u);
+	assert(__atomic_load_n(&g_ipa.gsi_irq_coalesce_until_ms, __ATOMIC_ACQUIRE) == 0ULL);
+
+	char sbuf[768];
+	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
+	assert(strstr(sbuf, "w9(rtp=13,sig=7,sgap=4688,p1imm=") != NULL);
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(e->dma_allocs > 0u && e->dma_allocs == e->dma_frees);
+	printf("  [PASS] Suite X: v58-wave18 idle IMS SIP (0 false g60) vs active VoLTE RTP jitter (g60=2,max=210ms) & priority-first zero-coalescing pdp1 flush\n");
 }
 
 int
@@ -3873,7 +4035,7 @@ main(int argc, char **argv)
 
 	if (tsan_only) {
 		test_concurrent_tx_ctrl_quiesce_stress();
-		test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(10000u);
+		test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(25000u);
 		free(emu);
 		printf("ALL_IPA_V55_TSAN_PASS\n");
 		return 0;
@@ -3894,6 +4056,7 @@ main(int argc, char **argv)
 	test_v58_wave8_ul_batch_and_volte_imm();
 	test_v58_wave9_timeseries_telemetry_e2e();
 	test_v58_wave10_serial_e2e_and_fuzz();
+	test_v58_wave18_pdp1_rtp_vs_sip_and_priority_flush();
 	test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(50000u);
 
 	free(emu);
@@ -3911,6 +4074,9 @@ CPP_DSDS_HARNESS = r"""
 
 #define HAKIOS_BB_HOST_LOGIC_ONLY 1
 #include "HakiosBaseband.cpp"
+
+extern "C" void hakios_bb_qmux_reset_radio_stats(void);
+extern "C" size_t hakios_bb_qmux_format_radio_stats(char *buf, size_t cap);
 
 static void
 wr16(uint8_t *p, uint16_t v)
@@ -4081,6 +4247,105 @@ expect_4b_mask(struct hakios_bb_qmux *q, uint8_t expect_mask)
 	for (uint32_t i = 11U; i < 18U; i++) {
 		assert(sdu[i] == 0U);
 	}
+}
+
+static void
+test_v58_wave18_passive_radio_observer(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_reset_radio_stats();
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_UIM, 0x00010001U, 0U, 103U));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 0x00010001U, 0U, 102U));
+	activate_nas_pool_online(&q);
+
+	/* Allocate UIM host client via CTL GET_CLIENT_ID and resolve its QRTR local_port */
+	uint8_t ctl_uim[16] = {
+		0x01U, 0x0FU, 0x00U, 0x00U, 0x00U, 0x00U,
+		0x00U, 0x02U, 0x22U, 0x00U, 0x04U, 0x00U,
+		0x01U, 0x01U, 0x00U, HAKIOS_BB_SVC_UIM,
+	};
+	uint8_t h0[256], h1[256], m[256];
+	struct hakios_bb_qmux_result r_uim = hakios_bb_qmux_from_host(&q, 0U, ctl_uim, sizeof(ctl_uim),
+	    h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r_uim.action == HAKIOS_BB_ACT_TO_HOST && r_uim.host_count >= 1U);
+	uint32_t uim_port = 0U;
+	for (uint32_t i = 0U; i < HAKIOS_BB_MAX_CLIENTS; i++) {
+		if (q.clients[i].used != 0U && q.clients[i].service == HAKIOS_BB_SVC_UIM) {
+			uim_port = HAKIOS_BB_QRTR_PORT_BASE + i;
+			break;
+		}
+	}
+	assert(uim_port != 0U);
+
+	/* 1. Feed QMI UIM 0x002F GET_CARD_STATUS RSP with synthetic USIM AID (MUST NEVER appear in formatted stats!) */
+	uint8_t uim_sdu[96];
+	memset(uim_sdu, 0, sizeof(uim_sdu));
+	uint32_t up = 7U;
+	uim_sdu[up++] = 0x02U; wr16(uim_sdu + up, 4U); up += 2U; up += 4U; /* TLV 0x02 result=OK */
+	uim_sdu[up++] = 0x10U;
+	uint32_t t10_len_off = up; up += 2U;
+	uint32_t t10_start = up;
+	up += 8U; /* index_gw/1x pri/sec */
+	uim_sdu[up++] = 2U; /* 2 SIM slots */
+	/* Slot 0: present(1), 1 USIM(2) READY(7) app with 7-byte AID a0000000871002 */
+	uim_sdu[up++] = 1U; up += 4U; uim_sdu[up++] = 1U;
+	uim_sdu[up++] = 2U; uim_sdu[up++] = 7U; up += 4U; uim_sdu[up++] = 7U;
+	uim_sdu[up++] = 0xA0U; uim_sdu[up++] = 0x00U; uim_sdu[up++] = 0x00U; uim_sdu[up++] = 0x00U;
+	uim_sdu[up++] = 0x87U; uim_sdu[up++] = 0x10U; uim_sdu[up++] = 0x02U;
+	up += 7U; /* PIN fields */
+	/* Slot 1: absent(0), 0 apps */
+	uim_sdu[up++] = 0U; up += 4U; uim_sdu[up++] = 0U;
+	wr16(uim_sdu + t10_len_off, (uint16_t)(up - t10_start));
+	uim_sdu[0] = HAKIOS_BB_QMI_FLAG_RESP; wr16(uim_sdu + 1, 1U); wr16(uim_sdu + 3, 0x002FU); wr16(uim_sdu + 5, (uint16_t)(up - 7U));
+	struct hakios_bb_qmux_result ur = hakios_bb_qmux_from_modem(&q, uim_port, 0U, uim_sdu, up, h0, h1, sizeof(h0));
+	assert(ur.action == HAKIOS_BB_ACT_TO_HOST);
+
+	/* 2. Feed QMI NAS 0x004E SYS_INFO_IND (LTE full srv + ENDC=1/DCNR=0 -> NR5G_NSA) & 0x0051 SIG_INFO_IND (LTE+NR5G) */
+	uint8_t nas_ind[64];
+	memset(nas_ind, 0, sizeof(nas_ind));
+	uint32_t np = 7U;
+	nas_ind[np++] = 0x14U; wr16(nas_ind + np, 1U); np += 2U; nas_ind[np++] = 2U; /* LTE full service */
+	nas_ind[np++] = 0x50U; wr16(nas_ind + np, 1U); np += 2U; nas_ind[np++] = 1U; /* ENDC avail (IND TLV 0x50) */
+	nas_ind[np++] = 0x51U; wr16(nas_ind + np, 1U); np += 2U; nas_ind[np++] = 0U; /* DCNR unrestricted (IND TLV 0x51) */
+	nas_ind[0] = HAKIOS_BB_QMI_FLAG_IND; wr16(nas_ind + 1, 2U); wr16(nas_ind + 3, 0x004EU); wr16(nas_ind + 5, (uint16_t)(np - 7U));
+	struct hakios_bb_qmux_result nr1 = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, nas_ind, np, h0, h1, sizeof(h0));
+	assert(nr1.action == HAKIOS_BB_ACT_TO_HOST);
+
+	uint8_t sig_ind[64];
+	memset(sig_ind, 0, sizeof(sig_ind));
+	uint32_t sp = 7U;
+	/* LTE TLV 0x14: rssi=-60, rsrq=-9, rsrp=-88, snr=+14.2dB (142) */
+	sig_ind[sp++] = 0x14U; wr16(sig_ind + sp, 6U); sp += 2U;
+	sig_ind[sp++] = (uint8_t)(int8_t)-60; sig_ind[sp++] = (uint8_t)(int8_t)-9;
+	wr16(sig_ind + sp, (uint16_t)(int16_t)-88); sp += 2U;
+	wr16(sig_ind + sp, (uint16_t)(int16_t)142); sp += 2U;
+	/* NR5G TLV 0x17: ss_rsrp=-92, ss_snr=+18.5dB (185) + TLV 0x18 ss_rsrq=-10 */
+	sig_ind[sp++] = 0x17U; wr16(sig_ind + sp, 4U); sp += 2U;
+	wr16(sig_ind + sp, (uint16_t)(int16_t)-92); sp += 2U;
+	wr16(sig_ind + sp, (uint16_t)(int16_t)185); sp += 2U;
+	sig_ind[sp++] = 0x18U; wr16(sig_ind + sp, 2U); sp += 2U;
+	wr16(sig_ind + sp, (uint16_t)(int16_t)-10); sp += 2U;
+	sig_ind[0] = HAKIOS_BB_QMI_FLAG_IND; wr16(sig_ind + 1, 3U); wr16(sig_ind + 3, 0x0051U); wr16(sig_ind + 5, (uint16_t)(sp - 7U));
+	struct hakios_bb_qmux_result nr2 = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sig_ind, sp, h0, h1, sizeof(h0));
+	assert(nr2.action == HAKIOS_BB_ACT_TO_HOST);
+
+	char rbuf[256];
+	size_t rlen = hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf));
+	assert(rlen > 40U && rlen < sizeof(rbuf));
+	assert(strstr(rbuf, "uim(slots=2,pres=0x1,ready=0x1,obs=1)") != NULL);
+	assert(strstr(rbuf, "sub0(reg=1,srv=2,rat=NR5G_NSA,endc=1/0,obs=1)") != NULL);
+	assert(strstr(rbuf, "sig(obs=1,lte=1:-88/-9/14.2,nr=1:-92/-10/18.5,bars=3)") != NULL);
+	assert(strstr(rbuf, "a0000000") == NULL && strstr(rbuf, "A0000000") == NULL);
+
+	/* 3. SSR reset cleanly clears stale radio state */
+	uint8_t sbufs[HAKIOS_BB_QMUX_CHANNELS][32];
+	uint32_t slens[HAKIOS_BB_QMUX_CHANNELS];
+	assert(hakios_bb_qmux_ssr_reset(&q, sbufs, slens) == HAKIOS_BB_QMUX_CHANNELS);
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 20U);
+	assert(strstr(rbuf, "sub0(reg=0,srv=0,rat=NONE,endc=0/0,obs=0)") != NULL);
+	assert(strstr(rbuf, "sig(obs=0,lte=0:na,nr=0:na,bars=0)") != NULL);
+	printf("  [PASS] Suite Y: v58-wave18 passive zero-PII UIM/NAS/NR5G-NSA/RSRP-SNR observer & SSR reset\n");
 }
 
 int
@@ -4283,8 +4548,9 @@ main(void)
 		}
 	}
 	assert(emitted_4b > 500U && wobs.voice_ind_cnt > 100U && wobs.wms_ind_cnt > 100U);
+	test_v58_wave18_passive_radio_observer();
 
-	printf("  [PASS] Suite Q+V: Wave 6-11 DSDS anti-tune-away guard & VOICE/WMS wake (50,000-step fuzz: 4b_tx=%u, ssr=%u, active_call_breaches=0)\n",
+	printf("  [PASS] Suite Q+V+Y: Wave 6-18 DSDS anti-tune-away guard, VOICE/WMS wake & passive zero-PII radio observer (50,000-step fuzz: 4b_tx=%u, ssr=%u, active_call_breaches=0)\n",
 	    emitted_4b, ssr_resets);
 	printf("ALL_DSDS_BB_HOST_TESTS_PASS\n");
 	return 0;
@@ -4293,8 +4559,10 @@ main(void)
 
 
 def check_pure_lf() -> None:
-    print("[1/5] Checking pure LF (CR=0) across M4 owned files...")
+    print("[1/5] Checking pure LF (CR=0) across M4 & Wave 18 owned files...")
     targets = [IPA_H, IPA_C, THIS_PY]
+    if BB_QMUX_C.is_file():
+        targets.append(BB_QMUX_C)
     if VERIFY_LIVE_PY.is_file():
         targets.append(VERIFY_LIVE_PY)
     for p in targets:
@@ -4404,6 +4672,12 @@ def check_static_invariants() -> None:
     assert "ipa_tx_flush_ul_batch_locked(" in src, "missing ipa_tx_flush_ul_batch_locked in v58-wave8"
     assert "nx789j_ipa_ul_batch" in src, "missing hw.nx789j_ipa_ul_batch sysctl in v58-wave8"
     assert "w8(ub=%u/%u/%u,vi=%u)" in src, "missing Wave 8 telemetry format"
+    assert "w9(rtp=%u,sig=%u,sgap=%u,p1imm=%u)" in src, "missing Wave 18 w9 RTP/SIP & pdp1 priority-flush telemetry format"
+    assert "ipa_pdp1_classify_pkt(" in src, "missing Wave 18 zero-PII L3/L4 pdp_ip1 RTP vs IMS signaling classifier"
+    if BB_QMUX_C.is_file():
+        qmux_src = BB_QMUX_C.read_text(encoding="utf-8")
+        assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_bb_radio_stats," in qmux_src, "missing Wave 18 read-only hw.nx789j_bb_radio_stats sysctl"
+        assert "hakios_bb_qmux_format_radio_stats(" in qmux_src, "missing Wave 18 passive radio stats formatter"
     assert "IPA_GSI_IRQ_STORM_LIMIT         32u" in src, "IPA_GSI_IRQ_STORM_LIMIT must be 32u in v24"
     assert "IPA_GSI_IRQ_ST_DISARMING        2u" in src, "missing 3-state DISARMING constant in v24"
     assert "IPA_GSI_IRQ_COOLDOWN_MS         10000ULL" in src, "missing 10s cooldown constant in v24"
@@ -4463,7 +4737,7 @@ def run_dual_compiler_and_tsan_tests(
     clang_live_sample: str | None,
     clang_series_samples: list[str],
 ) -> None:
-    print("[3d/5] Running Wave 17 dual-compiler ThreadSanitizer (clang + gcc) & gcc/g++ strict UBSan byte-parity...")
+    print("[3d/5] Running Wave 18 dual-compiler ThreadSanitizer (clang + gcc, 8T+5xSSR+25k chaos) & gcc/g++ strict UBSan byte-parity...")
     clang = shutil.which("clang") or shutil.which("clang-18")
     gcc = shutil.which("gcc")
     gxx = shutil.which("g++")
@@ -4495,7 +4769,7 @@ def run_dual_compiler_and_tsan_tests(
             print(f"TSAN ({label}) STDOUT:\n" + run.stdout)
             print(f"TSAN ({label}) STDERR:\n" + run.stderr[:4000])
             raise AssertionError(f"TSan ({label}) zero-race check failed (rc={run.returncode})")
-        print(f"  [PASS] TSan ({label}, zero data race / zero deadlock): Suite J (3T+3xSSR) + Suite W (10k coupled chaos+2T RO sysctl)")
+        print(f"  [PASS] TSan ({label}, zero data race / zero deadlock): Suite J (8T: 4TX+2RX+2RO + 5xSSR) + Suite W (25k coupled chaos+2T RO sysctl)")
 
     with tempfile.TemporaryDirectory(prefix="ipa_v55_w17_dualcc_") as td:
         td_p = Path(td)
@@ -4634,14 +4908,14 @@ def run_verify_live_e2e_tests(
     series_samples: list[str],
     serial_lines: list[str],
 ) -> None:
-    print("[3c/5] Running Wave 8-17 verify_baseband_live.py fixtures, v58-w9 COM6/live baselines, bundle-all CI, trend-dir dedup/--verify-signed-inputs, hot.py retries, PII & E2E...")
+    print("[3c/5] Running Wave 8-18 verify_baseband_live.py fixtures, v58-w14 live/COM6 baselines, --live-cellular-e2e, Gate 8 CSV anti-tamper, atomic signed-trend & E2E...")
     if not VERIFY_LIVE_PY.is_file():
         print("  SKIP: verify_baseband_live.py not present")
         return
     py_chk = subprocess.run([sys.executable, "-m", "py_compile", str(VERIFY_LIVE_PY)], capture_output=True, text=True)
     assert py_chk.returncode == 0, f"verify_baseband_live.py py_compile failed: {py_chk.stderr}"
 
-    # 1. Offline fixtures (13 single + 6 series + 11 serial + 8 diff = 38/38) + bundle-all (43/43) + trend-all (4/4)
+    # 1. Offline fixtures (16 single + 6 series + 12 serial + 8 diff = 42/42) + bundle-all (57/57) + trend-all (5/5) + e2e-all (6/6)
     fx = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all", "--json"],
         capture_output=True,
@@ -4650,11 +4924,11 @@ def run_verify_live_e2e_tests(
     assert fx.returncode == 0, f"verify_baseband_live.py --offline-fixture all failed (rc={fx.returncode}): {fx.stdout}\n{fx.stderr}"
     fx_obj = json.loads(fx.stdout)
     assert fx_obj["schema"] == "nx789j.baseband.verify.v1"
-    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 38 and fx_obj["matched"] == 38
+    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 42 and fx_obj["matched"] == 42
     assert (
-        fx_obj["single_total"] == 13
+        fx_obj["single_total"] == 16
         and fx_obj["series_total"] == 6
-        and fx_obj["serial_total"] == 11
+        and fx_obj["serial_total"] == 12
         and fx_obj["diff_total"] == 8
     )
 
@@ -4676,7 +4950,7 @@ def run_verify_live_e2e_tests(
     assert fx_c.returncode == 0
     fx_cobj = json.loads(fx_c.stdout)
     assert fx_cobj["schema"] == "nx789j.baseband.serial.v1"
-    assert fx_cobj["status"] == "PASS" and fx_cobj["total"] == 11 and fx_cobj["matched"] == 11
+    assert fx_cobj["status"] == "PASS" and fx_cobj["total"] == 12 and fx_cobj["matched"] == 12
 
     fx_d = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "diff-all", "--json"],
@@ -4696,8 +4970,8 @@ def run_verify_live_e2e_tests(
     assert fx_b.returncode == 0, f"bundle-all failed: {fx_b.stdout}\n{fx_b.stderr}"
     fx_bobj = json.loads(fx_b.stdout)
     assert fx_bobj["schema"] == "nx789j.baseband.bundle_verify.v1"
-    assert fx_bobj["overall_pass"] is True and fx_bobj["checks_passed"] == 43 and fx_bobj["checks_failed"] == 0
-    assert len(fx_bobj["scenarios"]) == 5 and len(fx_bobj["negative_guards"]) == 8
+    assert fx_bobj["overall_pass"] is True and fx_bobj["checks_passed"] == 57 and fx_bobj["checks_failed"] == 0
+    assert len(fx_bobj["scenarios"]) == 6 and len(fx_bobj["negative_guards"]) == 9
     assert all(v == "CAUGHT" for v in fx_bobj["negative_guards"].values())
 
     fx_t = subprocess.run(
@@ -4708,8 +4982,18 @@ def run_verify_live_e2e_tests(
     assert fx_t.returncode == 0, f"trend-all failed: {fx_t.stdout}\n{fx_t.stderr}"
     fx_tobj = json.loads(fx_t.stdout)
     assert fx_tobj["schema"] == "nx789j.baseband.trend.v1"
-    assert fx_tobj["overall_pass"] is True and fx_tobj["matched"] == 4 and fx_tobj["total"] == 4
+    assert fx_tobj["overall_pass"] is True and fx_tobj["matched"] == 5 and fx_tobj["total"] == 5
     assert fx_tobj["trajectory"] == "IMPROVED"
+
+    fx_e2e = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "e2e-all", "--json"],
+        capture_output=True,
+        text=True,
+    )
+    assert fx_e2e.returncode == 0, f"e2e-all failed: {fx_e2e.stdout}\n{fx_e2e.stderr}"
+    fx_eobj = json.loads(fx_e2e.stdout)
+    assert fx_eobj["schema"] == "nx789j.baseband.cellular_e2e.v1"
+    assert fx_eobj["status"] == "PASS" and fx_eobj["matched"] == 6 and fx_eobj["total"] == 6
 
     # 2. Wave 8 single-snapshot C->Py E2E
     assert live_ipa_sample is not None, "missing live_ipa_sample for C->Py E2E"
@@ -5304,7 +5588,7 @@ def run_verify_live_e2e_tests(
         assert ver_ser.returncode == 0, f"Wave 14 series bundle verify failed: {ver_ser.stdout}\n{ver_ser.stderr}"
         v_obj = json.loads(ver_ser.stdout)
         assert v_obj["schema"] == "nx789j.baseband.bundle_verify.v1"
-        assert v_obj["overall_pass"] is True and v_obj["checks_passed"] == 7 and v_obj["checks_failed"] == 0
+        assert v_obj["overall_pass"] is True and v_obj["checks_passed"] == 8 and v_obj["checks_failed"] == 0
         assert v_obj["readonly"] is True and v_obj["lun5_touched"] is False and v_obj["zero_pii_ok"] is True
         assert v_obj["wave_name"] == "v58-wave14" and v_obj["artifact_count"] == 5 and (b_ser / "baseband_ledger.csv").is_file()
         v_html_raw = vb_html.read_bytes()
@@ -5332,7 +5616,7 @@ def run_verify_live_e2e_tests(
             capture_output=True,
             text=True,
         )
-        assert ver_com6.returncode == 0 and json.loads(ver_com6.stdout)["checks_passed"] == 7
+        assert ver_com6.returncode == 0 and json.loads(ver_com6.stdout)["checks_passed"] == 8
 
         b_diff = td_p / "bundle_diff"
         exp_diff = subprocess.run(
@@ -5352,7 +5636,7 @@ def run_verify_live_e2e_tests(
             capture_output=True,
             text=True,
         )
-        assert ver_diff.returncode == 0 and json.loads(ver_diff.stdout)["checks_passed"] == 7
+        assert ver_diff.returncode == 0 and json.loads(ver_diff.stdout)["checks_passed"] == 8
 
         def _resign_bundle(bdir: Path) -> None:
             man_p = bdir / "bundle_manifest.json"
@@ -5440,7 +5724,7 @@ def run_verify_live_e2e_tests(
             capture_output=True,
             text=True,
         )
-        assert v_fail_struct.returncode == 0 and json.loads(v_fail_struct.stdout)["checks_passed"] == 7
+        assert v_fail_struct.returncode == 0 and json.loads(v_fail_struct.stdout)["checks_passed"] == 8
         v_fail_req = subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_fail), "--require-pass", "--json"],
             capture_output=True,
@@ -5508,7 +5792,7 @@ def run_verify_live_e2e_tests(
         assert b"\r" not in tr_md.read_bytes() and "Multi-Wave Trend" in tr_md.read_text(encoding="utf-8")
         assert (tr_bundle / "baseband_trend.json").is_file()
         tr_vb = vmod.verify_baseband_bundle(tr_bundle, require_pass=True)
-        assert tr_vb["overall_pass"] is True and tr_vb["checks_passed"] == 7
+        assert tr_vb["overall_pass"] is True and tr_vb["checks_passed"] == 8
 
         # Regressed --trend (v58-wave7 active -> v58-wave6 quiesced) MUST fail-closed rc=2
         tr_reg = subprocess.run(
@@ -5625,6 +5909,188 @@ def run_verify_live_e2e_tests(
         dd_dobj = json.loads(dd_del.stdout)
         assert dd_dobj["overall_pass"] is False and any("trend_signed_input_tampered" in e for e in dd_dobj["errors"])
 
+        # 5j. Wave 18: v58-w14 live baseline (0 false warnings), w9 RTP vs SIP strict gate, --live-cellular-e2e mock COM7, Gate 8 CSV tamper & atomic signed-trend export
+        w14_fx = vmod.OFFLINE_FIXTURES["v58-wave14-live-unicom"]
+        w14_res = vmod.evaluate_snapshot(w14_fx["qmi"], w14_fx["ipa"], w14_fx["bb"], expect_profile="any")
+        assert w14_res["status"] == "PASS" and w14_res["diagnostic_tier"] == "ACTIVE_HEALTHY"
+        assert w14_res["warnings"] == [], f"v58-wave14 must produce 0 false warnings, got {w14_res['warnings']}"
+        assert w14_res["ipa"]["gsi_irq"]["pdp1_gap_classification"] == "idle_ims_sip_keepalive_calibrated"
+
+        w18_sip_fx = vmod.OFFLINE_FIXTURES["v58-wave18-volte-sip-idle-w9"]
+        w18_sip_res = vmod.evaluate_snapshot(w18_sip_fx["qmi"], w18_sip_fx["ipa"], w18_sip_fx["bb"], expect_profile="any")
+        assert w18_sip_res["status"] == "PASS" and w18_sip_res["warnings"] == []
+        assert w18_sip_res["ipa"]["gsi_irq"]["pdp1_gap_classification"] == "clean_zero_jitter"
+        assert w18_sip_res["ipa"]["w9"]["pdp1_sig_rx_pkts"] == 18 and w18_sip_res["ipa"]["w9"]["pdp1_rtp_rx_pkts"] == 0
+        assert w18_sip_res["ipa"]["w9"]["pdp1_rx_imm_flushes"] == 18
+
+        w18_rtp_fx = vmod.OFFLINE_FIXTURES["fail-wave18-volte-rtp-jitter"]
+        w18_rtp_res = vmod.evaluate_snapshot(w18_rtp_fx["qmi"], w18_rtp_fx["ipa"], w18_rtp_fx.get("bb"), expect_profile="volte-active")
+        assert w18_rtp_res["status"] == "FAIL" and w18_rtp_res["ipa"]["gsi_irq"]["pdp1_gap_classification"] == "active_volte_rtp_jitter"
+        assert "profile_volte_rx_gap_gt60ms_present" in w18_rtp_res["errors"]
+        assert "volte_pdp1_rx_gaps_gt60ms=3" in w18_rtp_res["warnings"]
+
+        w14_com6_fx = vmod.SERIAL_FIXTURES["serial-v58-wave14-live-com6"]
+        w14_com6_res = vmod.evaluate_serial_log(w14_com6_fx["log"], expect_profile="clean-boot")
+        assert w14_com6_res["status"] == "PASS" and len(w14_com6_res["phases_seen"]) == 7
+        assert w14_com6_res["hw_start_ok"] is True and w14_com6_res["data_ready_count"] == 1
+        assert w14_com6_res["zero_pii_ok"] is True and w14_com6_res["lun5_touched"] is False
+
+        tr5_fx = vmod.TREND_FIXTURES["trend-v58-5wave-live-silicon"]
+        tr5_res = vmod.evaluate_trend(tr5_fx["waves"])
+        assert tr5_res["overall_pass"] is True and tr5_res["wave_count"] == 5 and tr5_res["trajectory"] == "IMPROVED"
+
+        # Fail-closed cellular E2E argv & target validation guards
+        for bad_argv in (
+            ["/sbin/ifconfig", "en0", "down"],
+            ["/sbin/ping", "-c", "1", "223.5.5.5"],
+            ["/sbin/ping", "-b", "en0", "-c", "2", "223.5.5.5"],
+            ["/sbin/ping", "-b", "pdp_ip0", "-c", "99", "223.5.5.5"],
+            ["/bin/dd", "if=/dev/zero", "of=/dev/block/sdf"],
+        ):
+            e2e_rej = False
+            try:
+                vmod.assert_cellular_e2e_argv(bad_argv)
+            except ValueError:
+                e2e_rej = True
+            assert e2e_rej, f"cellular E2E guard failed to reject unsafe argv: {bad_argv}"
+
+        for bad_tgt in ("", "127.0.0.1", "192.168.1.1", "10.0.0.1", "223.5.5.5;reboot", "::1", "fe80::1"):
+            tgt_rej = False
+            try:
+                vmod.assert_cellular_e2e_target(bad_tgt)
+            except ValueError:
+                tgt_rej = True
+            assert tgt_rej, f"cellular E2E target guard failed to reject unsafe target: {bad_tgt!r}"
+
+        # Mock COM7 --live-cellular-e2e subprocess E2E + HTML/MD/CSV + 8-gate signed bundle verify
+        e2e_state = td_p / "e2e_call_cnt.txt"
+        e2e_state.write_text("0", encoding="utf-8")
+        mock_hot_e2e = td_p / "mock_hot_e2e.py"
+        mock_hot_e2e.write_text(
+            "import json, pathlib, sys\n"
+            f"STATE = pathlib.Path({json.dumps(str(e2e_state))})\n"
+            f"IPA_PRE = {json.dumps(w18_sip_fx['ipa'])}\n"
+            f"IPA_POST = {json.dumps(w18_sip_fx['ipa'].replace('tx(156/31928B,d=0) rx(115/51363B,d=0)', 'tx(160/32264B,d=0) rx(119/51699B,d=0)'))}\n"
+            f"QMI_STR = {json.dumps(w18_sip_fx['qmi'])}\n"
+            "RADIO_STR = 'uim(slots=2,pres=0x1,ready=0x1,obs=3) sub0(reg=1,srv=2,rat=NR5G_NSA,endc=1/0,obs=4) sub1(reg=0,srv=0,rat=NONE) sig(obs=5,lte=1:-86/-9/15.2,nr=1:-91/-10/18.4,bars=3)'\n"
+            "BB_STR = 'ready=1 in_reset=0 bootstage=2 servers=14 clients=18 dropped=0 qmux1_tx=100 qmux1_rx=100'\n"
+            "M1_STR = 'state=running keep=1 up_s=100 ssr(c=0,r=0/3,tot=0,hr=0) efs(rdy=1,vrc=0) proxy(held=0x0,ho=1,fb=0,dr=0,ce0b=0) guard(efs_fsg_ro=1,efs_rollbacks=0,efs_rb_err=0,efs_fsg_ro_rejects=0,gl_starve_recov=0,gl_stale_evict=0) crash=clean'\n"
+            "M2_STR = 'uim_cards=1 nas_reg=registered nas_rat=NR5G_NSA'\n"
+            "EFS_STR = 'en=1 rdy=1 epoch=0 dirty=0x1 tamper=0 fsg_ro=1 denied=0 v_ok=1 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=66 wr=1'\n"
+            "args = sys.argv[1:]\n"
+            "sub = args[2]\n"
+            "if sub == 'sysctl':\n"
+            "    key = args[3]\n"
+            "    assert '=' not in key\n"
+            "    out = sys.stdout.buffer\n"
+            "    if key == 'hw.nx789j_ipa_stats':\n"
+            "        n = int(STATE.read_text())\n"
+            "        STATE.write_text(str(n + 1))\n"
+            "        val = IPA_PRE if n == 0 else IPA_POST\n"
+            "        out.write(b'status=0: ' + val.encode('utf-8') + b'\\x00\\n')\n"
+            "    elif key == 'hw.nx789j_bb_qmi_stats':\n"
+            "        out.write(b'status=0: ' + QMI_STR.encode('utf-8') + b'\\x00\\n')\n"
+            "    elif key == 'hw.nx789j_bb_radio_stats':\n"
+            "        out.write(b'status=0: ' + RADIO_STR.encode('utf-8') + b'\\x00\\n')\n"
+            "    elif key == 'hw.nx789j_bb_stats':\n"
+            "        out.write(b'status=0: ' + BB_STR.encode('utf-8') + b'\\x00\\n')\n"
+            "    elif key == 'hw.nx789j_mpss_m1':\n"
+            "        out.write(b'status=0: ' + M1_STR.encode('utf-8') + b'\\x00\\n')\n"
+            "    elif key == 'hw.nx789j_mpss_m2':\n"
+            "        out.write(b'status=0: ' + M2_STR.encode('utf-8') + b'\\x00\\n')\n"
+            "    elif key == 'hw.nx789j_mpss_verify_efs':\n"
+            "        out.write(b'status=0: \\x00\\x00\\x00\\x00\\n')\n"
+            "    elif key == 'kern.hakios_bb_efs.status':\n"
+            "        out.write(b'status=0: ' + EFS_STR.encode('utf-8') + b'\\x00\\n')\n"
+            "    else:\n"
+            "        out.write(b'status=0: \\x01\\x00\\x00\\x00\\n')\n"
+            "elif sub == 'run':\n"
+            "    exe = args[3]\n"
+            "    rest = args[4:]\n"
+            "    if exe == '/sbin/ifconfig':\n"
+            "        if rest == ['pdp_ip0']:\n"
+            "            print('pdp_ip0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1420\\n\\tinet 10.123.45.6 --> 10.123.45.6 netmask 0xffffffff\\n[exit=0]')\n"
+            "        elif rest == ['pdp_ip1']:\n"
+            "            print('pdp_ip1: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\\n\\tinet6 2408:8456:1234:5678::1 prefixlen 64\\n[exit=0]')\n"
+            "        elif rest == ['en0']:\n"
+            "            print('en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\\n\\tinet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255\\n[exit=0]')\n"
+            "        elif rest == ['-l']:\n"
+            "            print('lo0 en0 pdp_ip0 pdp_ip1 ipsec0 ipsec4\\n[exit=0]')\n"
+            "        elif rest and rest[0].startswith('ipsec'):\n"
+            "            print(f'{rest[0]}: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\\n\\tinet6 fe80::4%{rest[0]} prefixlen 64\\n[exit=0]')\n"
+            "    elif exe == '/usr/sbin/netstat':\n"
+            "        print('Destination        Gateway            Flags               Netif\\ndefault            192.168.1.1        UGScg                 en0\\ndefault            link#12            UGScIg            pdp_ip0\\n[exit=0]')\n"
+            "    elif exe == '/sbin/ping':\n"
+            "        assert rest[:2] == ['-b', 'pdp_ip0']\n"
+            "        print('PING 223.5.5.5 (223.5.5.5): 56 data bytes\\n64 bytes from 223.5.5.5: icmp_seq=0 ttl=115 time=24.200 ms\\n64 bytes from 223.5.5.5: icmp_seq=1 ttl=115 time=25.800 ms\\n64 bytes from 223.5.5.5: icmp_seq=2 ttl=115 time=23.400 ms\\n64 bytes from 223.5.5.5: icmp_seq=3 ttl=115 time=26.100 ms\\n--- 223.5.5.5 ping statistics ---\\n4 packets transmitted, 4 packets received, 0.0% packet loss\\nround-trip min/avg/max/stddev = 23.400/24.875/26.100/1.100 ms\\n[exit=0]')\n"
+            "    else:\n"
+            "        raise SystemExit(2)\n"
+            "else:\n"
+            "    raise SystemExit(2)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        b_e2e = td_p / "bundle_cellular_e2e"
+        e2e_html = td_p / "cellular_e2e.html"
+        e2e_md = td_p / "cellular_e2e.md"
+        e2e_csv = td_p / "cellular_e2e.csv"
+        live_e2e_run = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--live-cellular-e2e", "COM7_MOCK",
+                "--hot-py", str(mock_hot_e2e),
+                "--e2e-target", "223.5.5.5",
+                "--e2e-ping-count", "4",
+                "--report-html", str(e2e_html),
+                "--report-md", str(e2e_md),
+                "--report-csv", str(e2e_csv),
+                "--export-bundle", str(b_e2e),
+                "--wave-name", "v58-wave18-e2e",
+                "--json",
+            ],
+            capture_output=True, text=True,
+        )
+        assert live_e2e_run.returncode == 0, f"--live-cellular-e2e mock failed: {live_e2e_run.stdout}\n{live_e2e_run.stderr}"
+        le_obj = json.loads(live_e2e_run.stdout)
+        assert le_obj["schema"] == "nx789j.baseband.cellular_e2e.v1" and le_obj["status"] == "PASS"
+        assert le_obj["readonly"] is True and le_obj["lun5_touched"] is False and le_obj["zero_pii_ok"] is True
+        assert le_obj["pdp0_data_plane"]["wifi_en0_uninterrupted"] is True
+        assert le_obj["pdp0_data_plane"]["probe"]["ipa_delta_tx_pkts"] == 4
+        assert le_obj["pdp0_data_plane"]["probe"]["ipa_delta_rx_pkts"] == 4
+        assert le_obj["sim_uim_nas"]["rat"] == "NR5G_NSA" and le_obj["sim_uim_nas"]["signal"]["bars"] == 3
+        assert le_obj["pdp1_volte_ims"]["ims_registered_evidence"] is True and le_obj["warnings"] == []
+        assert b"\r" not in e2e_html.read_bytes() and b"<svg " in e2e_html.read_bytes()
+        assert b"<script" not in e2e_html.read_bytes().lower() and b"http://" not in e2e_html.read_bytes().lower()
+        assert b"\r" not in e2e_md.read_bytes() and b"\r" not in e2e_csv.read_bytes()
+        vb_e2e = vmod.verify_baseband_bundle(b_e2e, require_pass=True)
+        assert vb_e2e["overall_pass"] is True and vb_e2e["checks_passed"] == 8 and vb_e2e["checks_failed"] == 0
+
+        # Gate 8 CSV semantic drift tamper (even after re-signing!) -> MUST FAIL
+        t_csv_drift = td_p / "tamper_csv_drift"
+        shutil.copytree(tr_bundle, t_csv_drift)
+        csv_p = t_csv_drift / "baseband_ledger.csv"
+        csv_lines_d = csv_p.read_text(encoding="utf-8").splitlines()
+        csv_p.write_bytes(("\n".join(csv_lines_d[:-1]) + "\n").encode("utf-8"))
+        _resign_bundle(t_csv_drift)
+        r_cd = vmod.verify_baseband_bundle(t_csv_drift, require_pass=True)
+        assert r_cd["overall_pass"] is False and any("csv_ledger_semantic_consistency" in e for e in r_cd["errors"])
+
+        # Atomic --trend-dir --verify-signed-inputs --export-bundle: tampered input MUST fail rc=2 AND leave NO partial output dir!
+        atomic_out = td_p / "atomic_must_not_exist"
+        dd_atomic = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--trend-dir", str(dedup_dir),
+                "--verify-signed-inputs",
+                "--export-bundle", str(atomic_out),
+                "--wave-name", "v58-wave18-atomic-fail",
+                "--json",
+            ],
+            capture_output=True, text=True,
+        )
+        assert dd_atomic.returncode == 2
+        assert not atomic_out.exists(), f"atomic pre-check violated: partial output dir created at {atomic_out}"
+
     # 6. Fail-closed zero-PII guard test on real C telemetry output
     pii_neg = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--ipa-only", "--json"],
@@ -5636,9 +6102,10 @@ def run_verify_live_e2e_tests(
     pii_obj = json.loads(pii_neg.stdout)
     assert pii_obj["status"] == "FAIL" and pii_obj["zero_pii_ok"] is False
     print(
-        "  PASS: verify_baseband_live.py (py_compile OK, 38/38 offline fixtures [13 single + 6 series + 11 serial + 8 diff] + "
-        "bundle-all 43/43 [5 scenarios + 8/8 tamper CAUGHT] + trend-all 4/4, v58-w9 COM6 mpss-ipa & 4-wave trend PASS, "
-        "--trend-dir dual-source dedup + --verify-signed-inputs tamper/strip-sums PASS, C->Py series/COM6-serial/--compare E2E PASS, real hot.py Tier1/2/3 + --com7-retries PASS, PII 8/8+8/8 PASS, readonly guard 6/6+5/5 PASS)"
+        "  PASS: verify_baseband_live.py (py_compile OK, 42/42 offline fixtures [16 single + 6 series + 12 serial + 8 diff] + "
+        "bundle-all 57/57 [6 scenarios x 8 gates + 9/9 tamper CAUGHT] + trend-all 5/5 + e2e-all 6/6, "
+        "v58-w14 live 0-warn & COM6/5-wave trend PASS, --live-cellular-e2e mock COM7 + Gate 8 CSV anti-tamper + atomic signed-trend PASS, "
+        "C->Py series/COM6-serial/--compare E2E PASS, real hot.py Tier1/2/3 + --com7-retries PASS, PII 8/8+8/8 PASS, readonly guard 6/6+5/5 PASS)"
     )
 
 
@@ -5764,8 +6231,10 @@ def check_xnu_shadow_compile() -> None:
 
 
 def print_digests() -> None:
-    print("[5/5] M4 owned file sizes & SHA-256 digests:")
+    print("[5/5] M4 & Wave 18 owned file sizes & SHA-256 digests:")
     targets = [IPA_H, IPA_C, THIS_PY]
+    if BB_QMUX_C.is_file():
+        targets.append(BB_QMUX_C)
     if VERIFY_LIVE_PY.is_file():
         targets.append(VERIFY_LIVE_PY)
     for p in targets:

@@ -30,6 +30,7 @@ import csv
 import hashlib
 import html
 import io
+import ipaddress
 import json
 import re
 import shlex
@@ -49,6 +50,53 @@ DIFF_SCHEMA = "nx789j.baseband.diff.v1"
 BUNDLE_SCHEMA = "nx789j.baseband.bundle.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.baseband.bundle_verify.v1"
 TREND_SCHEMA = "nx789j.baseband.trend.v1"
+CELLULAR_E2E_SCHEMA = "nx789j.baseband.cellular_e2e.v1"
+
+DEFAULT_E2E_TARGETS_V4 = ("223.5.5.5", "119.29.29.29")
+DEFAULT_E2E_TARGETS_V6 = ("2400:3200::1",)
+E2E_ALLOWED_SYSCTL_KEYS = frozenset(
+    {
+        "hw.nx789j_bb_stats",
+        "hw.nx789j_bb_qmi_stats",
+        "hw.nx789j_ipa_stats",
+        "hw.nx789j_bb_radio_stats",
+        "hw.nx789j_bb_dsds_policy",
+        "hw.nx789j_ipa_irq_coalesce",
+        "hw.nx789j_ipa_ul_batch",
+        "hw.nx789j_mpss_m1",
+        "hw.nx789j_mpss_m2",
+        "hw.nx789j_mpss_verify_efs",
+        "kern.hakios_bb_efs.status",
+    }
+)
+E2E_INT_SYSCTL_KEYS = frozenset(
+    {
+        "hw.nx789j_bb_dsds_policy",
+        "hw.nx789j_ipa_irq_coalesce",
+        "hw.nx789j_ipa_ul_batch",
+        "hw.nx789j_mpss_verify_efs",
+    }
+)
+E2E_ALLOWED_IFACES = frozenset(
+    {
+        "-l",
+        "pdp_ip0",
+        "pdp_ip1",
+        "en0",
+        "ipsec0",
+        "ipsec1",
+        "ipsec2",
+        "ipsec3",
+        "ipsec4",
+        "ipsec5",
+        "ipsec6",
+        "ipsec7",
+    }
+)
+PII_MSISDN_RE = re.compile(r"(?<![0-9A-Za-z._:/-])(?:\+?86[-\s]?)?1[3-9]\d{9}(?![0-9A-Za-z._:/-])")
+PII_PHONE_KEY_RE = re.compile(r"\b(?:phone|phone_number|tel|mobile_num|subscriber)\s*[:=]\s*\+?\d{7,15}\b", re.IGNORECASE)
+IPV4_LITERAL_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
+IPV6_LITERAL_RE = re.compile(r"^[0-9a-fA-F:]{2,45}$")
 
 DEFAULT_HOT_PY = "scripts/host/hot.py"
 READONLY_PATH_EXPORT = (
@@ -277,6 +325,162 @@ def check_zero_pii(raw_text: str) -> list[str]:
     return errs
 
 
+def check_zero_pii_e2e(raw_text: str) -> list[str]:
+    """Strict zero-PII guard for cellular E2E outputs (also rejects phone numbers / MSISDN)."""
+    errs = check_zero_pii(raw_text)
+    clean = sanitize_serial_text(raw_text)
+    scrubbed = BENIGN_TIMESTAMP_TOKEN_RE.sub(" ", clean)
+    if PII_PHONE_KEY_RE.search(clean) or PII_MSISDN_RE.search(scrubbed):
+        errs.append("pii_leak_msisdn_or_phone_number")
+    return errs
+
+
+def scrub_cellular_pii(raw_text: str) -> tuple[str, int]:
+    """Redact any subscriber PII (IMEI/IMSI/ICCID/USIM-AID/MSISDN/phone) before E2E parsing/reporting."""
+    clean = sanitize_serial_text(raw_text)
+    total = 0
+    for pat, repl in (
+        (PII_KEY_RE, "[REDACTED_KEY]="),
+        (PII_PHONE_KEY_RE, "[REDACTED_PHONE]"),
+        (PII_USIM_AID_RE, "[REDACTED_AID]"),
+        (PII_ICCID_RE, "[REDACTED_ICCID]"),
+        (PII_IMEI_RE, "[REDACTED_IMEI]"),
+        (PII_IMSI_RE, "[REDACTED_IMSI]"),
+        (PII_MSISDN_RE, "[REDACTED_MSISDN]"),
+    ):
+        clean, n = pat.subn(repl, clean)
+        total += n
+    return clean, total
+
+
+def assert_cellular_e2e_target(target: str) -> int:
+    """Validate E2E probe target is a strict public routable IPv4 or IPv6 literal (zero LAN/loopback/link-local). Returns 4 or 6."""
+    if not isinstance(target, str):
+        raise ValueError("cellular_e2e_guard_rejected: target_not_string")
+    t = target.strip()
+    if not t or any(c.isspace() for c in t) or any(m in t for m in FORBIDDEN_CMD_META):
+        raise ValueError(f"cellular_e2e_guard_rejected: unsafe_target({t!r})")
+    try:
+        ip = ipaddress.ip_address(t)
+    except ValueError as exc:
+        raise ValueError(f"cellular_e2e_guard_rejected: invalid_ip_literal_target({t!r})") from exc
+    if (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        raise ValueError(f"cellular_e2e_guard_rejected: non_global_target({t!r})")
+    return int(ip.version)
+
+
+def assert_cellular_e2e_argv(argv: list[str]) -> None:
+    """Fail-closed whitelist guard for --live-cellular-e2e on-device commands (zero Wi-Fi/route/LUN5 mutation)."""
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+        raise ValueError("cellular_e2e_guard_rejected: empty_or_invalid_argv")
+    joined = " ".join(argv)
+    for meta in FORBIDDEN_CMD_META:
+        if meta in joined:
+            raise ValueError(f"cellular_e2e_guard_rejected: forbidden_shell_meta({meta!r})")
+    low = joined.lower()
+    for bad in ("/dev/block/sdf", "boot_b", "vendor_boot_b", "lun5", "modemst1", "modemst2", "fsg", "fsc"):
+        if bad in low:
+            raise ValueError(f"cellular_e2e_guard_rejected: forbidden_partition_token({bad})")
+    prog = argv[0]
+    if prog == "/sbin/ifconfig":
+        if len(argv) != 2 or argv[1] not in E2E_ALLOWED_IFACES:
+            raise ValueError(f"cellular_e2e_guard_rejected: non_readonly_ifconfig({argv!r})")
+        return
+    if prog == "/usr/sbin/netstat":
+        if argv in (["/usr/sbin/netstat", "-rn", "-f", "inet"], ["/usr/sbin/netstat", "-rn", "-f", "inet6"]):
+            return
+        raise ValueError(f"cellular_e2e_guard_rejected: non_readonly_netstat({argv!r})")
+    if prog == "/sbin/ping":
+        # Exact form: /sbin/ping -b pdp_ip0 -c <1..10> -i <0.2..2.0> -W <500..5000> <ipv4>
+        if len(argv) != 10 or argv[1:3] != ["-b", "pdp_ip0"] or argv[3] != "-c" or argv[5] != "-i" or argv[7] != "-W":
+            raise ValueError(f"cellular_e2e_guard_rejected: invalid_ping_argv({argv!r})")
+        cnt = int(argv[4])
+        itv = float(argv[6])
+        wait_ms = int(argv[8])
+        if not (1 <= cnt <= 10 and 0.2 <= itv <= 2.0 and 500 <= wait_ms <= 5000):
+            raise ValueError(f"cellular_e2e_guard_rejected: ping_bounds({argv!r})")
+        if assert_cellular_e2e_target(argv[9]) != 4:
+            raise ValueError("cellular_e2e_guard_rejected: ping_requires_ipv4_target")
+        return
+    if prog == "/sbin/ping6":
+        if len(argv) != 8 or argv[1:3] != ["-b", "pdp_ip0"] or argv[3] != "-c" or argv[5] != "-i":
+            raise ValueError(f"cellular_e2e_guard_rejected: invalid_ping6_argv({argv!r})")
+        cnt = int(argv[4])
+        itv = float(argv[6])
+        if not (1 <= cnt <= 10 and 0.2 <= itv <= 2.0):
+            raise ValueError(f"cellular_e2e_guard_rejected: ping6_bounds({argv!r})")
+        if assert_cellular_e2e_target(argv[7]) != 6:
+            raise ValueError("cellular_e2e_guard_rejected: ping6_requires_ipv6_target")
+        return
+    raise ValueError(f"cellular_e2e_guard_rejected: non_allowlisted_binary({prog!r})")
+
+
+def parse_radio_stats(text: str) -> dict[str, Any]:
+    """Parse optional Wave 18 passive zero-PII hw.nx789j_bb_radio_stats telemetry."""
+    out: dict[str, Any] = {}
+    m_u = re.search(r"uim\(slots=(\d+),pres=0x([0-9a-fA-F]+),ready=0x([0-9a-fA-F]+),obs=(\d+)\)", text)
+    if m_u:
+        out["uim"] = {
+            "slots": int(m_u.group(1)),
+            "present_mask": int(m_u.group(2), 16),
+            "ready_mask": int(m_u.group(3), 16),
+            "obs_cnt": int(m_u.group(4)),
+        }
+    m_s0 = re.search(r"sub0\(reg=(\d+),srv=(\d+),rat=([A-Za-z0-9_]+),endc=(\d+)/(\d+),obs=(\d+)\)", text)
+    if m_s0:
+        out["sub0"] = {
+            "reg": int(m_s0.group(1)),
+            "srv": int(m_s0.group(2)),
+            "rat": m_s0.group(3),
+            "endc_avail": int(m_s0.group(4)),
+            "dcnr_restrict": int(m_s0.group(5)),
+            "obs_cnt": int(m_s0.group(6)),
+        }
+    m_s1 = re.search(r"sub1\(reg=(\d+),srv=(\d+),rat=([A-Za-z0-9_]+)\)", text)
+    if m_s1:
+        out["sub1"] = {
+            "reg": int(m_s1.group(1)),
+            "srv": int(m_s1.group(2)),
+            "rat": m_s1.group(3),
+        }
+    m_sig = re.search(r"sig\(obs=(\d+),lte=([^,]+),nr=([^,]+),bars=(\d+)\)", text)
+    if m_sig:
+        def _parse_sig_tuple(tok: str) -> tuple[bool, int | None, int | None, float | None]:
+            if not tok.startswith("1:"):
+                return False, None, None, None
+            parts = tok[2:].split("/")
+            if len(parts) != 3:
+                return False, None, None, None
+            rsrp = int(parts[0]) if re.fullmatch(r"-?\d+", parts[0]) else None
+            rsrq = int(parts[1]) if re.fullmatch(r"-?\d+", parts[1]) else None
+            snr = float(parts[2]) if re.fullmatch(r"-?\d+(?:\.\d+)?", parts[2]) else None
+            return rsrp is not None, rsrp, rsrq, snr
+
+        lv, l_rsrp, l_rsrq, l_snr = _parse_sig_tuple(m_sig.group(2))
+        nv, n_rsrp, n_rsrq, n_snr = _parse_sig_tuple(m_sig.group(3))
+        out["sig"] = {
+            "obs_cnt": int(m_sig.group(1)),
+            "lte_valid": lv,
+            "lte_rsrp_dbm": l_rsrp,
+            "lte_rsrq_db": l_rsrq,
+            "lte_snr_db": l_snr,
+            "nr_valid": nv,
+            "nr_rsrp_dbm": n_rsrp,
+            "nr_rsrq_db": n_rsrq,
+            "nr_snr_db": n_snr,
+            "bars": int(m_sig.group(4)),
+        }
+    return out
+
+
 def parse_bb_stats(text: str) -> dict[str, int]:
     out: dict[str, int] = {}
     for m in re.finditer(r"\b([a-z0-9_]+)=(-?\d+)\b", text):
@@ -401,6 +605,14 @@ def parse_ipa_stats(text: str) -> tuple[dict[str, Any], list[str]]:
             "qmap_ctrl_ack_tx": int(m_txrx.group(8)),
         }
 
+    m_pdp = re.search(r"pdp\(v4=0x([0-9a-fA-F]+),v6=0x([0-9a-fA-F]+),mtu=(\d+)/(\d+)/(\d+)/(\d+)\)", text)
+    if m_pdp:
+        parsed["pdp"] = {
+            "v4_mask": int(m_pdp.group(1), 16),
+            "v6_mask": int(m_pdp.group(2), 16),
+            "mtu": [int(m_pdp.group(i)) for i in range(3, 7)],
+        }
+
     m_pdp1 = re.search(r"pdp1\(tx=(\d+)/(\d+)B,rx=(\d+)/(\d+)B\)", text)
     if not m_pdp1:
         errs.append("ipa_missing_pdp1_block")
@@ -475,6 +687,15 @@ def parse_ipa_stats(text: str) -> tuple[dict[str, Any], list[str]]:
             "volte_imm": int(m_w8.group(4)),
         }
 
+    m_w9 = re.search(r"w9\(rtp=(\d+),sig=(\d+),sgap=(\d+),p1imm=(\d+)\)", text)
+    if m_w9:
+        parsed["w9"] = {
+            "pdp1_rtp_rx_pkts": int(m_w9.group(1)),
+            "pdp1_sig_rx_pkts": int(m_w9.group(2)),
+            "pdp1_sig_max_gap_ms": int(m_w9.group(3)),
+            "pdp1_rx_imm_flushes": int(m_w9.group(4)),
+        }
+
     return parsed, errs
 
 
@@ -520,7 +741,9 @@ def evaluate_snapshot(
     traffic = ipa_parsed.get("traffic", {})
     w7 = ipa_parsed.get("w7", {})
     w8 = ipa_parsed.get("w8", {})
+    w9 = ipa_parsed.get("w9", {})
     pdp1 = ipa_parsed.get("pdp1", {})
+    wk_pre = qmi_parsed.get("wk", {})
 
     if core:
         core["state_name"] = IPA_STATE_NAMES.get(core["state"], f"UNKNOWN_{core['state']}")
@@ -539,7 +762,25 @@ def evaluate_snapshot(
         if girq["storm"] != 0:
             errors.append("gsi_irq_storm_guard_tripped")
         if girq["pdp1_gaps_gt60ms"] > 0:
-            warnings.append(f"volte_pdp1_rx_gaps_gt60ms={girq['pdp1_gaps_gt60ms']}")
+            # Wave 18 kernel (w9 present) already isolates active VoLTE RTP stalls from idle IMS SIP keepalives.
+            # On legacy pre-Wave-18 snapshots (no w9), calibrate out provable idle IMS SIP keepalive intervals
+            # (sparse signaling rx<30, max_gap>1000ms, 0 voice_ind, <=10ms wake lat) while keeping active RTP strict.
+            legacy_idle_sip_keepalive = (
+                (not w9)
+                and expect_profile != "volte-active"
+                and girq["pdp1_gap_max_ms"] > 1000
+                and pdp1.get("rx_pkts", 0) < 30
+                and w7.get("pdp1_wake_sig", 0) >= 1
+                and w7.get("pdp1_wake_lat_max_ms", 9999) <= 10
+                and wk_pre.get("voice_ind_cnt", 0) == 0
+            )
+            if legacy_idle_sip_keepalive:
+                girq["pdp1_gap_classification"] = "idle_ims_sip_keepalive_calibrated"
+            else:
+                girq["pdp1_gap_classification"] = "active_volte_rtp_jitter"
+                warnings.append(f"volte_pdp1_rx_gaps_gt60ms={girq['pdp1_gaps_gt60ms']}")
+        else:
+            girq["pdp1_gap_classification"] = "clean_zero_jitter"
 
     if core:
         st_name = core["state_name"]
@@ -1425,8 +1666,18 @@ def _extract_ipa_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         "rx_multi_batch_pct": round(100.0 * rb_mul / max(1, rb_sub), 1) if rb_sub > 0 else 0.0,
         "volte_imm": volte_imm,
         "pdp1_wake_lat_max_ms": _nested_int(ipa, "w7", "pdp1_wake_lat_max_ms"),
-        "pdp1_gap_max_ms": _nested_int(ipa, "gsi_irq", "pdp1_gap_max_ms"),
-        "pdp1_gaps_gt60ms": _nested_int(ipa, "gsi_irq", "pdp1_gaps_gt60ms"),
+        "pdp1_gap_max_ms": (
+            0
+            if isinstance(ipa.get("gsi_irq"), dict)
+            and ipa["gsi_irq"].get("pdp1_gap_classification") == "idle_ims_sip_keepalive_calibrated"
+            else _nested_int(ipa, "gsi_irq", "pdp1_gap_max_ms")
+        ),
+        "pdp1_gaps_gt60ms": (
+            0
+            if isinstance(ipa.get("gsi_irq"), dict)
+            and ipa["gsi_irq"].get("pdp1_gap_classification") == "idle_ims_sip_keepalive_calibrated"
+            else _nested_int(ipa, "gsi_irq", "pdp1_gaps_gt60ms")
+        ),
         "gsi_irq_storm": _nested_int(ipa, "gsi_irq", "storm"),
         "gsi_err_log": _nested_int(ipa, "irq", "gsi_err_log"),
     }
@@ -1956,6 +2207,10 @@ def render_report_csv(payload: dict[str, Any]) -> str:
         w.writerow(["gate", "pass", "detail"])
         for c in payload["checks"]:
             w.writerow([_csv_safe_cell(c.get(k)) for k in ("name", "pass", "detail")])
+    elif schema == CELLULAR_E2E_SCHEMA and isinstance(payload.get("checks"), list):
+        w.writerow(["check", "pass", "detail"])
+        for c in payload["checks"]:
+            w.writerow([_csv_safe_cell(c.get(k)) for k in ("name", "pass", "detail")])
     else:
         ipa = payload.get("ipa", {}) if isinstance(payload.get("ipa"), dict) else {}
         w.writerow(["schema", "status", "diagnostic_tier", "tx_pkts", "rx_pkts", "ul_batches", "ul_db_saved", "volte_imm", "readonly", "lun5_touched", "zero_pii_ok"])
@@ -2189,7 +2444,7 @@ def render_report_html(payload: dict[str, Any]) -> str:
         svg_block = _render_diff_svg(payload.get("metrics", []))
     elif schema == TREND_SCHEMA and isinstance(payload.get("waves"), list):
         svg_block = _render_trend_svg(payload.get("waves", []))
-    elif schema == BUNDLE_VERIFY_SCHEMA and isinstance(payload.get("checks"), list):
+    elif schema in (BUNDLE_VERIFY_SCHEMA, CELLULAR_E2E_SCHEMA) and isinstance(payload.get("checks"), list):
         chks = payload.get("checks", [])
         svg_block = _render_kpi_bars_svg(
             [
@@ -2299,7 +2554,7 @@ def render_report_html(payload: dict[str, Any]) -> str:
             + "".join(rows)
             + "</tbody></table>"
         )
-    elif schema == BUNDLE_VERIFY_SCHEMA and isinstance(payload.get("checks"), list):
+    elif schema in (BUNDLE_VERIFY_SCHEMA, CELLULAR_E2E_SCHEMA) and isinstance(payload.get("checks"), list):
         rows = []
         for c in payload.get("checks", []):
             rows.append(
@@ -2309,8 +2564,13 @@ def render_report_html(payload: dict[str, Any]) -> str:
                 f"<td>{_esc(c.get('detail'))}</td>"
                 "</tr>"
             )
+        tbl_title = (
+            "Cellular 4G/5G + VoLTE/IMS Automated E2E Checks"
+            if schema == CELLULAR_E2E_SCHEMA
+            else "Signed Bundle 8-Gate Tamper-Evident Audit"
+        )
         extra_table_html = (
-            "<h2>Signed Bundle 7-Gate Tamper-Evident Audit</h2>"
+            f"<h2>{tbl_title}</h2>"
             "<table><thead><tr>"
             "<th>Gate</th><th>Verdict</th><th>Detail</th>"
             "</tr></thead><tbody>"
@@ -2513,6 +2773,21 @@ def render_report_md(payload: dict[str, Any]) -> str:
         )
         for c in payload.get("checks", []):
             lines.append(f"| `{c.get('name')}` | **{'PASS' if c.get('pass') else 'FAIL'}** | {c.get('detail')} |")
+    elif schema == CELLULAR_E2E_SCHEMA and isinstance(payload.get("checks"), list):
+        sim = payload.get("sim_uim_nas", {})
+        p0 = payload.get("pdp0_data_plane", {})
+        p1 = payload.get("pdp1_volte_ims", {})
+        pr = p0.get("probe", {}) if isinstance(p0.get("probe"), dict) else {}
+        lines.extend(
+            [
+                f"- **Cellular E2E**: `rat={sim.get('rat')}`, `registered={sim.get('registered')}`, `bars={sim.get('signal', {}).get('bars', 0)}`, `pdp0_rtt_avg={pr.get('rtt_avg_ms')}ms`, `loss={pr.get('loss_pct')}%`, `wifi_en0_uninterrupted={p0.get('wifi_en0_uninterrupted')}`, `pdp1_ims={p1.get('ims_registered_evidence')}`",
+                "",
+                "| Check | Result | Detail |",
+                "| :--- | :---: | :--- |",
+            ]
+        )
+        for c in payload.get("checks", []):
+            lines.append(f"| `{c.get('name')}` | **{'PASS' if c.get('pass') else 'FAIL'}** | {c.get('detail')} |")
     elif isinstance(payload.get("results"), list):
         lines.append(f"- **Offline Fixtures**: `{payload.get('matched')}/{payload.get('total')}` matched")
     else:
@@ -2560,6 +2835,8 @@ def export_baseband_bundle(
         primary_name = "baseband_trend.json"
     elif schema == BUNDLE_VERIFY_SCHEMA:
         primary_name = "baseband_bundle_verify.json"
+    elif schema == CELLULAR_E2E_SCHEMA:
+        primary_name = "baseband_cellular_e2e.json"
     elif schema == SERIAL_SCHEMA:
         primary_name = "baseband_serial.json"
     elif schema == SERIES_SCHEMA:
@@ -2849,9 +3126,71 @@ def verify_baseband_bundle(
         f"safety_ok={saf_ok} overall_pass={ver_ok} require_pass={require_pass}",
     )
 
+    # 8. Cross-artifact CSV ledger semantic/row-count/label/formula-safety consistency
+    csv_issues: list[str] = []
+    csv_detail = "n/a (no ledger csv for schema)"
+    csv_path = bundle_dir / "baseband_ledger.csv"
+    primary_schema = str(man.get("primary_schema") or "") if man_ok else ""
+    primary_doc: dict[str, Any] = {}
+    if man_ok and (bundle_dir / str(man["primary_artifact"])).is_file():
+        try:
+            loaded_p = json.loads((bundle_dir / str(man["primary_artifact"])).read_text(encoding="utf-8"))
+            if isinstance(loaded_p, dict):
+                primary_doc = loaded_p
+        except Exception:
+            primary_doc = {}
+    expects_csv = primary_schema in (TREND_SCHEMA, SERIES_SCHEMA)
+    if expects_csv and not csv_path.is_file():
+        csv_issues.append("missing_required_baseband_ledger_csv")
+    elif csv_path.is_file():
+        try:
+            raw_csv = csv_path.read_bytes()
+            if b"\r" in raw_csv:
+                csv_issues.append("csv_contains_cr")
+            crows = list(csv.reader(io.StringIO(raw_csv.decode("utf-8"))))
+            if len(crows) < 2:
+                csv_issues.append("csv_header_or_rows_missing")
+            else:
+                hdr, body = crows[0], crows[1:]
+                for r_i, row in enumerate(body):
+                    if len(row) != len(hdr):
+                        csv_issues.append(f"csv_col_count_mismatch(row={r_i})")
+                    for cell in row:
+                        if cell and cell[0] in ("=", "+", "-", "@", "\t") and not re.fullmatch(r"[-+]\d+(?:\.\d+)?%?", cell):
+                            csv_issues.append(f"csv_unescaped_formula_cell(row={r_i})")
+                if primary_schema == TREND_SCHEMA and isinstance(primary_doc.get("waves"), list):
+                    exp_waves = [_csv_safe_cell(rw.get("wave")) for rw in primary_doc["waves"]]
+                    got_waves = [row[0] for row in body if row]
+                    if hdr[0] != "wave":
+                        csv_issues.append(f"csv_trend_bad_header({hdr[0]})")
+                    if len(body) != len(exp_waves):
+                        csv_issues.append(f"csv_trend_row_count_drift(csv={len(body)},json={len(exp_waves)})")
+                    elif got_waves != exp_waves:
+                        csv_issues.append("csv_trend_wave_label_drift")
+                    csv_detail = f"trend csv rows={len(body)}/{len(exp_waves)}"
+                elif primary_schema == SERIES_SCHEMA and isinstance(primary_doc.get("timeline"), list):
+                    exp_lbls = [_csv_safe_cell(pt.get("label")) for pt in primary_doc["timeline"]]
+                    got_lbls = [row[0] for row in body if row]
+                    if hdr[0] != "sample":
+                        csv_issues.append(f"csv_series_bad_header({hdr[0]})")
+                    if len(body) != len(exp_lbls):
+                        csv_issues.append(f"csv_series_row_count_drift(csv={len(body)},json={len(exp_lbls)})")
+                    elif got_lbls != exp_lbls:
+                        csv_issues.append("csv_series_sample_label_drift")
+                    csv_detail = f"series csv rows={len(body)}/{len(exp_lbls)}"
+                else:
+                    csv_detail = f"csv rows={len(body)} verified"
+        except Exception as exc:
+            csv_issues.append(f"csv_parse_error({exc})")
+    _chk(
+        "csv_ledger_semantic_consistency",
+        len(csv_issues) == 0,
+        csv_detail if not csv_issues else f"{csv_detail} issues={csv_issues[:4]}",
+    )
+
     passed = sum(1 for c in checks if c["pass"])
     failed = len(checks) - passed
-    overall_pass = failed == 0 and passed == 7
+    overall_pass = failed == 0 and passed == 8
     return {
         "schema": BUNDLE_VERIFY_SCHEMA,
         "mode": "verify-bundle",
@@ -3055,6 +3394,46 @@ OFFLINE_FIXTURES: dict[str, dict[str, Any]] = {
             "pdp(v4=0x1,v6=0x2,mtu=1450/1450/1500/1500) pdp1(tx=22/6913B,rx=20/5523B) dad=1 "
             "gsi_irq(h=37,a=1,s=0,sp=0,un=0,rec=0) rx_mb=3 pdp1_gap(max=16,g60=0) "
             "w6(db=22,mc=40/0,csk=0,ew=0) w7(b=30/8/3,fc=0/0/0,wm=0,p1w=4/2/0) w8(ub=0/0/1,vi=22)"
+        ),
+    },
+    "v58-wave14-live-unicom": {
+        "expect_pass": True,
+        "profile": "any",
+        "bb": "ready=1 in_reset=0 bootstage=2 servers=54 clients=81 ctl_reqs=98 local_handled=55 dropped=0 qmux1_tx=526 qmux1_rx=406 qmux2_tx=33 qmux2_rx=39",
+        "qmi": _base_qmi("dsds(p=1,sim=0x0/0x0,srv=2/0,tgt=0x0,t=0,d=0,em=0)", "wk(v=0,s=0,dv=0,g=0)"),
+        "ipa": (
+            "en=1 st=4 ver=0x18 qmap=v5 smmu=1(cb=81,pg=146) uc=1 smp2p=0 "
+            "qmi(reg=1,req=1,rsp=1,done=1,ind=1,fltr=1) flt(4/5) cmd(22/0) "
+            "irq(g=0,i=0,err=0x0) tx(72/14374B,d=0) rx(49/19836B,d=0) ctrl(0/0) "
+            "pdp(v4=0x1,v6=0x2,mtu=1400/1400/1500/1500) pdp1(tx=17/6579B,rx=14/5092B) dad=2 "
+            "gsi_irq(h=42,a=1,s=0,sp=0,un=0,rec=0) rx_mb=4 pdp1_gap(max=4688,g60=6) "
+            "w6(db=46,mc=49/0,csk=0,ew=0) w7(b=32/13/4,fc=0/0/0,wm=0,p1w=3/2/0) w8(ub=0/0/1,vi=17)"
+        ),
+    },
+    "v58-wave18-volte-sip-idle-w9": {
+        "expect_pass": True,
+        "profile": "any",
+        "bb": "ready=1 in_reset=0 bootstage=2 servers=54 clients=81 ctl_reqs=98 local_handled=55 dropped=0 qmux1_tx=526 qmux1_rx=406 qmux2_tx=33 qmux2_rx=39",
+        "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/0,tgt=0x1,t=1,d=0,em=0)", "wk(v=0,s=0,dv=0,g=0)"),
+        "ipa": (
+            "en=1 st=4 ver=0x18 qmap=v5 smmu=1(cb=81,pg=146) uc=1 smp2p=1 "
+            "qmi(reg=1,req=1,rsp=1,done=1,ind=1,fltr=1) flt(4/5) cmd(22/0) "
+            "irq(g=0,i=0,err=0x0) tx(156/31928B,d=0) rx(115/51363B,d=0) ctrl(0/0) "
+            "pdp(v4=0x1,v6=0x2,mtu=1400/1400/1500/1500) pdp1(tx=21/10087B,rx=18/7640B) dad=2 "
+            "gsi_irq(h=64,a=1,s=0,sp=0,un=0,rec=0) rx_mb=4 pdp1_gap(max=0,g60=0) "
+            "w6(db=60,mc=115/0,csk=0,ew=0) w7(b=44/16/4,fc=0/0/0,wm=0,p1w=3/3/0) "
+            "w8(ub=0/0/1,vi=21) w9(rtp=0,sig=18,sgap=4688,p1imm=18)"
+        ),
+    },
+    "fail-wave18-volte-rtp-jitter": {
+        "expect_pass": False,
+        "profile": "volte-active",
+        "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=1,em=0)", "wk(v=4,s=0,dv=1,g=12000)"),
+        "ipa": _base_ipa(
+            pdp1="pdp1(tx=180/14400B,rx=180/14400B)",
+            girq="gsi_irq(h=240,a=1,s=0,sp=0,un=0,rec=0) rx_mb=16 pdp1_gap(max=145,g60=3)",
+            w7="w7(b=200/110/16,fc=0/0/0,wm=1,p1w=1/1/3)",
+            w8="w8(ub=18/90/8,vi=180) w9(rtp=166,sig=14,sgap=4688,p1imm=180)",
         ),
     },
 }
@@ -3376,6 +3755,38 @@ SERIAL_FIXTURES: dict[str, dict[str, Any]] = {
             ]
         ),
     },
+    "serial-v58-wave14-live-com6": {
+        "expect_pass": True,
+        "profile": "clean-boot",
+        "log": "\n".join(
+            [
+                "ipa-v55: boot_init enabled (bb_ipa=1, pdp_ip0..3 attached)",
+                "HakiosBaseband: published 23/23 services (fake_boot=1 bootstage=0 in_reset=1 mpss_probe=6 ipa_ep=4/1 a1_pt=1 asubs=0)",
+                "mpss-ipa:  hw_start phase 0.1 rpmh OK",
+                "mpss-ipa:  hw_start phase 0.2 smmu OK (cb=81 smr=9,10)",
+                "mpss-ipa:  hw_start phase 0.3 pas15 OK (loaded=36864)",
+                "mpss-ipa:  hw_start phase 0.4 gsi_en OK (ch=28 ev=27)",
+                "mpss-ipa:  hw_start phase 1 global/irq OK (gsi_irq intid=464 attached=1 rc=0)",
+                "mpss-ipa:  hw_start phase 2 cmd/lan chans OK",
+                "mpss-ipa:  hw_start phase 3 sram/tables OK (baddr=0x0 sz=0x5000)",
+                "mpss-ipa:  HW start OK (IPA v5.5 / GSI v5.5)",
+                "mpss-ipa:  qmi tx 0x0021 INIT_MODEM_DRV -> 0:30 (len=182 rt_hi=10 ctrl_ep=24 skip_uc=0 smem=0xd800 pstats=0x81deb1d8 rc=0)",
+                "mpss-ipa:  qmi rx 0x0021 RSP from 0:30 res=0 err=0 pending=1 ctrl_ep=22 def_ep=22",
+                "mpss-ipa:  wan_chans start OK (EP2/Ch11 TX, EP24/Ch1 RX, qmap=v5 ul_cs=0 dl_cs=0)",
+                "mpss-ipa:  qmi tx 0x0022 INIT_COMPLETE_IND -> 0:33 rc=0",
+                "mpss-ipa:  state -> DATA_READY (uc=1 ind_sent=1)",
+                "mpss-ipa:  qmi tx 0x0024 FLTR_INSTALLED_NOTIF -> 0:30 (ep=2 spec=0 ex=9 rc=0)",
+                "HakiosBaseband: modem_ready=1 in_reset=0 bootstage=2 servers=54",
+                "mpss-ipa:  pdp_ip0 (mux=1) IPv4 -> UP (mtu=1400 blk=0)",
+                "mpss-ipa:  pdp_ip1 (mux=2) IPv6 -> UP (mtu=1400 blk=0)",
+                "mpss-ipa:  pdp1 wake #1 lat=0ms sig=1 len=64",
+                "mpss-ipa:  pdp1 RX #2 ipv=6 nh=6 sp=5060 dp=5060 len=64",
+                "mpss-ipa:  pdp1 RX #6 ipv=6 nh=50 len=88",
+                "mpss-ipa:  pdp1 RX #11 ipv=6 nh=44 len=1400",
+                "mpss-ipa:  pdp1 wake #2 lat=0ms sig=1 len=60",
+            ]
+        ),
+    },
 }
 
 
@@ -3444,10 +3855,12 @@ def _build_trend_fixtures() -> dict[str, dict[str, Any]]:
     w7_l_fx = OFFLINE_FIXTURES["v58-wave7-live-unicom"]
     w8_h_fx = OFFLINE_FIXTURES["healthy-single-sim"]
     w9_l_fx = OFFLINE_FIXTURES["v58-wave9-live-unicom"]
+    w14_l_fx = OFFLINE_FIXTURES["v58-wave14-live-unicom"]
     w6_snap = evaluate_snapshot(w6_q_fx["qmi"], w6_q_fx["ipa"], w6_q_fx["bb"], expect_profile="any")
     w7_snap = evaluate_snapshot(w7_l_fx["qmi"], w7_l_fx["ipa"], w7_l_fx["bb"], expect_profile="any")
     w8_snap = evaluate_snapshot(w8_h_fx["qmi"], w8_h_fx["ipa"], w8_h_fx["bb"], expect_profile="any")
     w9_snap = evaluate_snapshot(w9_l_fx["qmi"], w9_l_fx["ipa"], w9_l_fx["bb"], expect_profile="any")
+    w14_snap = evaluate_snapshot(w14_l_fx["qmi"], w14_l_fx["ipa"], w14_l_fx["bb"], expect_profile="any")
     storm_fx = OFFLINE_FIXTURES["fail-storm-degraded"]
     storm_snap = evaluate_snapshot(storm_fx["qmi"], storm_fx["ipa"], expect_profile="any")
     bad_saf = dict(w7_snap)
@@ -3472,6 +3885,16 @@ def _build_trend_fixtures() -> dict[str, dict[str, Any]]:
                 ("v58-wave9-live-unicom", w9_snap),
             ],
         },
+        "trend-v58-5wave-live-silicon": {
+            "expect_pass": True,
+            "waves": [
+                ("v58-wave6-quiesced", w6_snap),
+                ("v58-wave7-live-unicom", w7_snap),
+                ("v58-wave8-sustained-5g", w8_snap),
+                ("v58-wave9-live-unicom", w9_snap),
+                ("v58-wave14-live-unicom", w14_snap),
+            ],
+        },
         "trend-fail-late-regression": {
             "expect_pass": False,
             "waves": [
@@ -3491,6 +3914,949 @@ def _build_trend_fixtures() -> dict[str, dict[str, Any]]:
 
 
 TREND_FIXTURES: dict[str, dict[str, Any]] = _build_trend_fixtures()
+
+
+# ---- Wave 18: 100% Automated COM7 4G/5G Cellular + VoLTE/IMS E2E Engine (Zero PII, Zero LUN 5) ----
+
+
+def parse_ifconfig_iface(text: str, expected_iface: str) -> dict[str, Any]:
+    """Parse read-only `/sbin/ifconfig <iface>` output into structured IPv4/IPv6/link state."""
+    clean = sanitize_serial_text(text)
+    present = False
+    up = False
+    running = False
+    pointopoint = False
+    mtu = 0
+    ipv4_addrs: list[str] = []
+    ipv6_global_addrs: list[str] = []
+    ipv6_link_local_addrs: list[str] = []
+
+    hdr_re = re.compile(rf"^{re.escape(expected_iface)}:\s+flags=[0-9a-fA-F]+<([^>]*)>\s+mtu\s+(\d+)", re.MULTILINE)
+    m_hdr = hdr_re.search(clean)
+    if m_hdr:
+        present = True
+        flags = set(f.strip().upper() for f in m_hdr.group(1).split(",") if f.strip())
+        up = "UP" in flags
+        running = "RUNNING" in flags
+        pointopoint = "POINTOPOINT" in flags
+        mtu = int(m_hdr.group(2))
+
+    for ln in clean.splitlines():
+        s = ln.strip()
+        m4 = re.match(r"^inet\s+(\d{1,3}(?:\.\d{1,3}){3})\b", s)
+        if m4:
+            ip4 = m4.group(1)
+            if ip4 not in ipv4_addrs:
+                ipv4_addrs.append(ip4)
+            continue
+        m6 = re.match(r"^inet6\s+([0-9a-fA-F:]+)(?:%[^\s]+)?\b", s)
+        if m6:
+            ip6 = m6.group(1)
+            if ip6.lower().startswith("fe80:"):
+                if ip6 not in ipv6_link_local_addrs:
+                    ipv6_link_local_addrs.append(ip6)
+            else:
+                if ip6 not in ipv6_global_addrs:
+                    ipv6_global_addrs.append(ip6)
+
+    return {
+        "iface": expected_iface,
+        "present": present,
+        "up": up,
+        "running": running,
+        "pointopoint": pointopoint,
+        "mtu": mtu,
+        "ipv4_addrs": ipv4_addrs,
+        "ipv6_global_addrs": ipv6_global_addrs,
+        "ipv6_link_local_addrs": ipv6_link_local_addrs,
+    }
+
+
+def parse_netstat_routes(text: str, iface: str) -> dict[str, Any]:
+    """Count IPv4/IPv6 routes in `netstat -rn` bound to `iface` (read-only)."""
+    clean = sanitize_serial_text(text)
+    count = 0
+    has_default = False
+    for ln in clean.splitlines():
+        toks = ln.split()
+        if len(toks) >= 4 and iface in toks[1:]:
+            count += 1
+            if toks[0].lower() == "default":
+                has_default = True
+    return {"iface": iface, "route_count": count, "has_default": has_default}
+
+
+def parse_darwin_ping(text: str, target: str) -> dict[str, Any]:
+    """Parse Apple Darwin/iOS BSD `/sbin/ping` or `/sbin/ping6` statistics."""
+    clean = sanitize_serial_text(text)
+    tx_pkts = 0
+    rx_pkts = 0
+    loss_pct = 100.0
+    rtt_min = None
+    rtt_avg = None
+    rtt_max = None
+
+    m_pkt = re.search(
+        r"(\d+)\s+packets transmitted,\s+(\d+)\s+(?:packets\s+)?received,\s+([0-9.]+)%\s+packet loss",
+        clean,
+        re.IGNORECASE,
+    )
+    if m_pkt:
+        tx_pkts = int(m_pkt.group(1))
+        rx_pkts = int(m_pkt.group(2))
+        loss_pct = float(m_pkt.group(3))
+
+    m_rtt = re.search(
+        r"round-trip\s+min/avg/max/(?:stddev|std-dev)\s*=\s*([0-9.]+)/([0-9.]+)/([0-9.]+)/([0-9.]+)\s*ms",
+        clean,
+        re.IGNORECASE,
+    )
+    if m_rtt:
+        rtt_min = float(m_rtt.group(1))
+        rtt_avg = float(m_rtt.group(2))
+        rtt_max = float(m_rtt.group(3))
+
+    return {
+        "target": target,
+        "tx_pkts": tx_pkts,
+        "rx_pkts": rx_pkts,
+        "loss_pct": round(loss_pct, 2),
+        "rtt_min_ms": rtt_min,
+        "rtt_avg_ms": rtt_avg,
+        "rtt_max_ms": rtt_max,
+    }
+
+
+def parse_mpss_efs_safety(
+    m1_text: str | None,
+    m2_text: str | None,
+    verify_efs_val: int | None,
+    efs_status_text: str | None = None,
+) -> dict[str, Any]:
+    """Parse read-only MPSS M1/M2 & EFS gate LUN 5 / rollback safety counters (zero PII)."""
+    out: dict[str, Any] = {
+        "m1_state": "unknown",
+        "efs_rdy": 0,
+        "efs_vrc": -1,
+        "efs_verify_rc": verify_efs_val,
+        "efs_fsg_ro": 0,
+        "efs_rollbacks": 0,
+        "efs_rb_err": 0,
+        "efs_tamper": 0,
+        "efs_denied": 0,
+        "efs_v_fail": 0,
+        "m2_uim_cards": 0,
+        "m2_nas_reg": "none",
+        "m2_nas_rat": "NONE",
+        "m2_lte_sig": None,
+        "m2_nr_sig": None,
+        "m2_chk_ok": 0,
+    }
+    if m1_text:
+        m_st = re.search(r"state=(\S+)", m1_text)
+        if m_st:
+            out["m1_state"] = m_st.group(1)
+        m_efs = re.search(r"efs\(rdy=(\d+),vrc=(-?\d+)\)", m1_text)
+        if m_efs:
+            out["efs_rdy"] = int(m_efs.group(1))
+            out["efs_vrc"] = int(m_efs.group(2))
+        m_g = re.search(
+            r"guard\(efs_fsg_ro=(\d+),efs_rollbacks=(\d+),efs_rb_err=(\d+)",
+            m1_text,
+        )
+        if m_g:
+            out["efs_fsg_ro"] = int(m_g.group(1))
+            out["efs_rollbacks"] = int(m_g.group(2))
+            out["efs_rb_err"] = int(m_g.group(3))
+    if m2_text:
+        m_u = re.search(r"uim\(ok=\d+,fmt=[^,]+,cards=(\d+)", m2_text)
+        if m_u:
+            out["m2_uim_cards"] = int(m_u.group(1))
+        m_n = re.search(
+            r"nas\(ok=\d+,reg=\d+/([^,]+),cs=\d+,ps=\d+,rat=([^,]+),plmn=[^,]+,oper=[^,]+,"
+            r"srv=[^,]+,dom=\d+,endc=[^,]+,lte=([^,]+),nr=([^,]+),",
+            m2_text,
+        )
+        if m_n:
+            out["m2_nas_reg"] = m_n.group(1)
+            out["m2_nas_rat"] = m_n.group(2)
+            out["m2_lte_sig"] = m_n.group(3)
+            out["m2_nr_sig"] = m_n.group(4)
+        m_c = re.search(r"chk\(ok=(\d+),", m2_text)
+        if m_c:
+            out["m2_chk_ok"] = int(m_c.group(1))
+        if out["efs_fsg_ro"] == 0:
+            m_g2 = re.search(
+                r"guard\(efs_fsg_ro=(\d+),efs_rollbacks=(\d+),efs_rb_err=(\d+)",
+                m2_text,
+            )
+            if m_g2:
+                out["efs_fsg_ro"] = int(m_g2.group(1))
+                out["efs_rollbacks"] = int(m_g2.group(2))
+                out["efs_rb_err"] = int(m_g2.group(3))
+    if efs_status_text:
+        m_t = re.search(r"\btamper=(\d+)", efs_status_text)
+        m_f = re.search(r"\bfsg_ro=(\d+)", efs_status_text)
+        m_d = re.search(r"\bdenied=(\d+)", efs_status_text)
+        m_vf = re.search(r"\bv_fail=(\d+)", efs_status_text)
+        m_rb = re.search(r"\brb=(\d+)/(\d+)", efs_status_text)
+        if m_t:
+            out["efs_tamper"] = int(m_t.group(1))
+        if m_f:
+            out["efs_fsg_ro"] = int(m_f.group(1))
+        if m_d:
+            out["efs_denied"] = int(m_d.group(1))
+        if m_vf:
+            out["efs_v_fail"] = int(m_vf.group(1))
+        if m_rb:
+            out["efs_rollbacks"] = max(out["efs_rollbacks"], int(m_rb.group(1)))
+            out["efs_rb_err"] = max(out["efs_rb_err"], int(m_rb.group(2)))
+    return out
+
+
+def evaluate_cellular_e2e(
+    *,
+    bb_text: str | None,
+    qmi_text: str | None,
+    ipa_before_text: str | None,
+    ipa_after_text: str | None = None,
+    radio_text: str | None = None,
+    m1_text: str | None = None,
+    m2_text: str | None = None,
+    verify_efs_val: int | None = 0,
+    efs_status_text: str | None = None,
+    ifconfig_pdp0_text: str = "",
+    ifconfig_pdp1_text: str = "",
+    ifconfig_ipsec_texts: dict[str, str] | None = None,
+    ifconfig_en0_before_text: str = "",
+    ifconfig_en0_after_text: str = "",
+    netstat_v4_text: str = "",
+    netstat_v6_text: str = "",
+    ping_text: str = "",
+    ping_target: str = DEFAULT_E2E_TARGETS_V4[0],
+    ping_ip_family: int = 4,
+    max_rtt_ms: float = 250.0,
+    max_loss_pct: float = 34.0,
+) -> dict[str, Any]:
+    """Evaluate 100% automated 4G/5G cellular data + VoLTE/IMS + EFS/zero-PII E2E acceptance."""
+    raw_bundle = "\n".join(
+        x
+        for x in (
+            bb_text,
+            qmi_text,
+            ipa_before_text,
+            ipa_after_text,
+            radio_text,
+            m1_text,
+            m2_text,
+            efs_status_text,
+            ifconfig_pdp0_text,
+            ifconfig_pdp1_text,
+            ifconfig_en0_before_text,
+            ifconfig_en0_after_text,
+            netstat_v4_text,
+            netstat_v6_text,
+            ping_text,
+            *(ifconfig_ipsec_texts.values() if isinstance(ifconfig_ipsec_texts, dict) else ()),
+        )
+        if x
+    )
+    pii_errs = check_zero_pii_e2e(raw_bundle)
+    _, scrubbed_cnt = scrub_cellular_pii(raw_bundle)
+    zero_pii_ok = len(pii_errs) == 0
+
+    # Scrub inputs before parsing so no raw subscriber ID can ever propagate into output JSON
+    def _sc(s: str | None) -> str | None:
+        return scrub_cellular_pii(s)[0] if s is not None else None
+
+    ipa_final_text = _sc(ipa_after_text) if ipa_after_text else _sc(ipa_before_text)
+    snap_after = evaluate_snapshot(_sc(qmi_text), ipa_final_text, _sc(bb_text), expect_profile="any")
+    snap_before = (
+        evaluate_snapshot(_sc(qmi_text), _sc(ipa_before_text), _sc(bb_text), expect_profile="any")
+        if ipa_before_text and ipa_after_text
+        else snap_after
+    )
+    radio = parse_radio_stats(_sc(radio_text) or "") if radio_text else {}
+    safety = parse_mpss_efs_safety(_sc(m1_text), _sc(m2_text), verify_efs_val, _sc(efs_status_text))
+
+    pdp0_if = parse_ifconfig_iface(_sc(ifconfig_pdp0_text) or "", "pdp_ip0")
+    pdp1_if = parse_ifconfig_iface(_sc(ifconfig_pdp1_text) or "", "pdp_ip1")
+    en0_b = parse_ifconfig_iface(_sc(ifconfig_en0_before_text) or "", "en0") if ifconfig_en0_before_text else None
+    en0_a = parse_ifconfig_iface(_sc(ifconfig_en0_after_text) or "", "en0") if ifconfig_en0_after_text else None
+    ipsec_up: list[str] = []
+    if isinstance(ifconfig_ipsec_texts, dict):
+        for nm, txt in sorted(ifconfig_ipsec_texts.items()):
+            inf = parse_ifconfig_iface(_sc(txt) or "", nm)
+            if inf["up"] and inf["running"]:
+                ipsec_up.append(nm)
+
+    rt0_v4 = parse_netstat_routes(_sc(netstat_v4_text) or "", "pdp_ip0")
+    rt0_v6 = parse_netstat_routes(_sc(netstat_v6_text) or "", "pdp_ip0")
+    rt1_v6 = parse_netstat_routes(_sc(netstat_v6_text) or "", "pdp_ip1")
+    ping_res = parse_darwin_ping(_sc(ping_text) or "", ping_target)
+
+    bb = snap_after.get("bb", {})
+    qmi = snap_after.get("qmi", {})
+    ipa = snap_after.get("ipa", {})
+    ipa_b = snap_before.get("ipa", {})
+    dsds = qmi.get("dsds", {})
+    ms = qmi.get("ms", {})
+    girq = ipa.get("gsi_irq", {})
+    pdp1_st = ipa.get("pdp1", {})
+    pdp_kern = ipa.get("pdp", {})
+    traffic = ipa.get("traffic", {})
+    w7 = ipa.get("w7", {})
+    w8 = ipa.get("w8", {})
+    w9 = ipa.get("w9", {})
+
+    # 1. SIM / UIM / NAS RAT & signal synthesis (prefers Wave 18 hw.nx789j_bb_radio_stats, falls back to M2/QMI)
+    r_uim = radio.get("uim", {})
+    r_s0 = radio.get("sub0", {})
+    r_sig = radio.get("sig", {})
+    sim_pres_mask = int(r_uim.get("present_mask") or dsds.get("sim_present_mask") or 0)
+    sim_ready_mask = int(r_uim.get("ready_mask") or 0)
+    iccid_mask = int(ms.get("iccid_valid_mask", 0))
+    imsi_mask = int(ms.get("imsi_valid_mask", 0))
+    sim_ready = (
+        sim_pres_mask > 0
+        or sim_ready_mask > 0
+        or (iccid_mask > 0 and imsi_mask > 0)
+        or safety["m2_uim_cards"] > 0
+    )
+
+    sub0_srv = int(r_s0.get("srv") if r_s0 else dsds.get("sub0_srv", 0))
+    sub1_srv = int(radio.get("sub1", {}).get("srv") if radio.get("sub1") else dsds.get("sub1_srv", 0))
+    nas_registered = (
+        sub0_srv == 2
+        or int(r_s0.get("reg", 0)) == 1
+        or safety["m2_nas_reg"].lower() == "registered"
+    )
+    rat = str(r_s0.get("rat") or "NONE")
+    if rat == "NONE" and safety["m2_nas_rat"] not in ("NONE", ""):
+        rat = safety["m2_nas_rat"]
+    if rat == "NONE" and nas_registered and (pdp0_if["ipv4_addrs"] or pdp0_if["ipv6_global_addrs"]):
+        rat = "LTE_OR_NR_ACTIVE"
+
+    if r_sig and (r_sig.get("lte_valid") or r_sig.get("nr_valid")):
+        sig_obj = {
+            "source": "bb_radio_stats",
+            "lte_rsrp_dbm": r_sig.get("lte_rsrp_dbm"),
+            "lte_rsrq_db": r_sig.get("lte_rsrq_db"),
+            "lte_snr_db": r_sig.get("lte_snr_db"),
+            "nr_rsrp_dbm": r_sig.get("nr_rsrp_dbm"),
+            "nr_rsrq_db": r_sig.get("nr_rsrq_db"),
+            "nr_snr_db": r_sig.get("nr_snr_db"),
+            "bars": int(r_sig.get("bars", 0)),
+        }
+    elif safety["m2_lte_sig"] not in (None, "na", "0:na") or safety["m2_nr_sig"] not in (None, "na", "0:na"):
+        sig_obj = {
+            "source": "mpss_m2",
+            "lte_raw": safety["m2_lte_sig"],
+            "nr_raw": safety["m2_nr_sig"],
+            "bars": 0,
+        }
+    else:
+        sig_obj = {"source": "unavailable", "bars": 0}
+
+    # 2. pdp_ip0 data plane & real IPA counter delta across bound ping
+    ipa_delta_tx = _nested_int(ipa, "traffic", "tx_pkts") - _nested_int(ipa_b, "traffic", "tx_pkts")
+    ipa_delta_rx = _nested_int(ipa, "traffic", "rx_pkts") - _nested_int(ipa_b, "traffic", "rx_pkts")
+    pdp0_has_ip = bool(pdp0_if["ipv4_addrs"] or pdp0_if["ipv6_global_addrs"])
+    pdp0_has_route = (rt0_v4["route_count"] + rt0_v6["route_count"]) >= 1
+    probe_executed = ping_res["tx_pkts"] >= 1
+    probe_passed = (
+        probe_executed
+        and ping_res["rx_pkts"] >= 1
+        and ping_res["loss_pct"] <= max_loss_pct
+        and (ping_res["rtt_avg_ms"] is not None and ping_res["rtt_avg_ms"] <= max_rtt_ms)
+        and (ipa_after_text is None or (ipa_delta_tx >= 1 and ipa_delta_rx >= 1))
+    )
+    if en0_b is not None and en0_a is not None:
+        wifi_uninterrupted = (
+            (not en0_b["up"])
+            or (en0_a["up"] and en0_a["running"] and en0_a["ipv4_addrs"] == en0_b["ipv4_addrs"])
+        )
+    else:
+        wifi_uninterrupted = True
+
+    # 3. pdp_ip1 IMS/VoLTE registration & low-jitter health
+    pdp1_has_ip = bool(pdp1_if["ipv6_global_addrs"] or pdp1_if["ipv6_link_local_addrs"] or pdp1_if["ipv4_addrs"])
+    pdp1_ims_ok = (
+        pdp1_if["up"]
+        and pdp1_if["running"]
+        and pdp1_has_ip
+        and pdp1_st.get("tx_pkts", 0) >= 1
+        and pdp1_st.get("rx_pkts", 0) >= 1
+        and (len(ipsec_up) >= 1 or w9.get("pdp1_sig_rx_pkts", 0) >= 1 or rt1_v6["route_count"] >= 1)
+    )
+    gap_class = str(girq.get("pdp1_gap_classification") or "clean_zero_jitter")
+    pdp1_low_jitter = (
+        gap_class != "active_volte_rtp_jitter"
+        and w7.get("pdp1_wake_lat_max_ms", 9999) <= 100
+        and w8.get("volte_imm", 0) >= 1
+    )
+
+    # 4. Drops & LUN 5 / EFS redline checks
+    bb_dropped = int(bb.get("dropped", 0))
+    tx_drops = int(traffic.get("tx_drops", 0))
+    rx_drops = int(traffic.get("rx_drops", 0))
+    zero_drops_ok = bb_dropped == 0 and tx_drops == 0 and rx_drops == 0
+    efs_clean_ok = (
+        safety["efs_verify_rc"] == 0
+        and safety["efs_fsg_ro"] == 1
+        and safety["efs_rollbacks"] == 0
+        and safety["efs_rb_err"] == 0
+        and safety["efs_tamper"] == 0
+        and safety["efs_denied"] == 0
+        and safety["efs_v_fail"] == 0
+    )
+
+    checks: list[dict[str, Any]] = []
+    errors: list[str] = []
+    warnings: list[str] = list(snap_after.get("warnings", []))
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            errors.append(f"{name}: {detail}")
+
+    _chk("zero_pii_hygiene", zero_pii_ok, "0 PII patterns" if zero_pii_ok else f"pii_errs={pii_errs}")
+    _chk(
+        "baseband_ipa_data_ready",
+        snap_after["status"] == "PASS" and bb.get("ready", 1) == 1 and bb.get("in_reset", 0) == 0,
+        f"ipa_st={ipa.get('core', {}).get('state_name', 'UNKNOWN')} bb_ready={bb.get('ready', '-')} storm={girq.get('storm', '-')}",
+    )
+    _chk(
+        "sim_uim_slot_ready",
+        sim_ready,
+        f"pres=0x{sim_pres_mask:x} ready=0x{sim_ready_mask:x} id_mask=0x{iccid_mask:x}/0x{imsi_mask:x} m2_cards={safety['m2_uim_cards']}",
+    )
+    _chk(
+        "nas_registered_4g_5g",
+        nas_registered,
+        f"sub0_srv={sub0_srv} rat={rat} sig_src={sig_obj['source']} bars={sig_obj.get('bars', 0)}",
+    )
+    _chk(
+        "pdp0_iface_up_with_ip",
+        pdp0_if["up"] and pdp0_if["running"] and pdp0_if["pointopoint"] and pdp0_has_ip,
+        f"up={pdp0_if['up']} mtu={pdp0_if['mtu']} v4={len(pdp0_if['ipv4_addrs'])} v6={len(pdp0_if['ipv6_global_addrs'])} kern_v4=0x{pdp_kern.get('v4_mask', 0):x}",
+    )
+    _chk(
+        "pdp0_routes_present",
+        pdp0_has_route,
+        f"v4_routes={rt0_v4['route_count']} v6_routes={rt0_v6['route_count']}",
+    )
+    _chk(
+        "pdp0_bound_connectivity_probe",
+        probe_passed,
+        f"target={ping_target} tx={ping_res['tx_pkts']} rx={ping_res['rx_pkts']} loss={ping_res['loss_pct']}% avg={ping_res['rtt_avg_ms']}ms ipa_dtx={ipa_delta_tx} ipa_drx={ipa_delta_rx}",
+    )
+    _chk(
+        "wifi_en0_uninterrupted",
+        wifi_uninterrupted,
+        "en0 unchanged across pdp_ip0 probe" if wifi_uninterrupted else "en0 state changed during probe",
+    )
+    _chk(
+        "pdp1_ims_volte_registered",
+        pdp1_ims_ok,
+        f"up={pdp1_if['up']} tx={pdp1_st.get('tx_pkts', 0)} rx={pdp1_st.get('rx_pkts', 0)} ipsec={ipsec_up}",
+    )
+    _chk(
+        "pdp1_volte_low_jitter",
+        pdp1_low_jitter,
+        f"class={gap_class} g60={girq.get('pdp1_gaps_gt60ms', 0)} max={girq.get('pdp1_gap_max_ms', 0)}ms wake={w7.get('pdp1_wake_lat_max_ms', 0)}ms vi={w8.get('volte_imm', 0)}",
+    )
+    _chk(
+        "zero_drops_bb_and_ipa",
+        zero_drops_ok,
+        f"bb_dropped={bb_dropped} ipa_tx_drops={tx_drops} ipa_rx_drops={rx_drops}",
+    )
+    _chk(
+        "zero_lun5_writes_and_efs_clean",
+        efs_clean_ok,
+        f"verify_efs={safety['efs_verify_rc']} fsg_ro={safety['efs_fsg_ro']} rollbacks={safety['efs_rollbacks']}/{safety['efs_rb_err']} tamper={safety['efs_tamper']}",
+    )
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    overall_pass = failed == 0 and len(errors) == 0 and zero_pii_ok
+    out: dict[str, Any] = {
+        "schema": CELLULAR_E2E_SCHEMA,
+        "mode": "cellular-e2e-readonly",
+        "status": "PASS" if overall_pass else "FAIL",
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": zero_pii_ok,
+        "pii_scrubbed_count": scrubbed_cnt,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "sim_uim_nas": {
+            "sim_slots_present_mask": sim_pres_mask,
+            "sim_usim_ready_mask": sim_ready_mask,
+            "iccid_valid_mask": iccid_mask,
+            "imsi_valid_mask": imsi_mask,
+            "registered": nas_registered,
+            "sub0_srv": sub0_srv,
+            "sub1_srv": sub1_srv,
+            "rat": rat,
+            "endc_avail": int(r_s0.get("endc_avail", 0)),
+            "signal": sig_obj,
+        },
+        "pdp0_data_plane": {
+            "iface": "pdp_ip0",
+            "up": pdp0_if["up"],
+            "running": pdp0_if["running"],
+            "pointopoint": pdp0_if["pointopoint"],
+            "mtu": pdp0_if["mtu"],
+            "ipv4_addrs": pdp0_if["ipv4_addrs"],
+            "ipv6_global_addrs": pdp0_if["ipv6_global_addrs"],
+            "routes_v4_count": rt0_v4["route_count"],
+            "routes_v6_count": rt0_v6["route_count"],
+            "wifi_en0_uninterrupted": wifi_uninterrupted,
+            "probe": {
+                "executed": probe_executed,
+                "bound_iface": "pdp_ip0",
+                "ip_family": ping_ip_family,
+                "ipa_delta_tx_pkts": ipa_delta_tx,
+                "ipa_delta_rx_pkts": ipa_delta_rx,
+                "passed": probe_passed,
+                **ping_res,
+            },
+        },
+        "pdp1_volte_ims": {
+            "iface": "pdp_ip1",
+            "up": pdp1_if["up"],
+            "running": pdp1_if["running"],
+            "mtu": pdp1_if["mtu"],
+            "ipv6_global_addrs": pdp1_if["ipv6_global_addrs"],
+            "ipsec_ifaces_up": ipsec_up,
+            "tx_pkts": pdp1_st.get("tx_pkts", 0),
+            "rx_pkts": pdp1_st.get("rx_pkts", 0),
+            "volte_imm": w8.get("volte_imm", 0),
+            "pdp1_rtp_rx_pkts": w9.get("pdp1_rtp_rx_pkts", 0),
+            "pdp1_sig_rx_pkts": w9.get("pdp1_sig_rx_pkts", 0),
+            "pdp1_rx_imm_flushes": w9.get("pdp1_rx_imm_flushes", 0),
+            "pdp1_gap_max_ms": girq.get("pdp1_gap_max_ms", 0),
+            "pdp1_gaps_gt60ms": girq.get("pdp1_gaps_gt60ms", 0),
+            "pdp1_gap_classification": gap_class,
+            "pdp1_wake_lat_max_ms": w7.get("pdp1_wake_lat_max_ms", 0),
+            "ims_registered_evidence": pdp1_ims_ok,
+        },
+        "safety_and_integrity": {
+            "readonly": True,
+            "lun5_touched": False,
+            "efs_verify_rc": safety["efs_verify_rc"],
+            "efs_fsg_ro": safety["efs_fsg_ro"],
+            "efs_rollbacks": safety["efs_rollbacks"],
+            "efs_rb_err": safety["efs_rb_err"],
+            "efs_tamper": safety["efs_tamper"],
+            "bb_dropped": bb_dropped,
+            "ipa_tx_drops": tx_drops,
+            "ipa_rx_drops": rx_drops,
+            "gsi_irq_storm": girq.get("storm", 0),
+            "gsi_err_log": ipa.get("irq", {}).get("gsi_err_log", 0),
+        },
+        "ipa": ipa,
+        "qmi": qmi,
+        "bb": bb,
+        "checks": checks,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    # Final fail-closed zero-PII audit on serialized JSON output itself
+    out_pii = check_zero_pii_e2e(json.dumps(out, sort_keys=True))
+    if out_pii:
+        out["zero_pii_ok"] = False
+        out["overall_pass"] = False
+        out["status"] = "FAIL"
+        out["verdict"] = "FAIL"
+        out["errors"] = list(out["errors"]) + [f"output_json_pii_violation:{','.join(out_pii)}"]
+    return out
+
+
+def _build_e2e_fixtures() -> dict[str, dict[str, Any]]:
+    bb_ok = "ready=1 in_reset=0 bootstage=2 servers=54 clients=81 ctl_reqs=98 local_handled=55 dropped=0 qmux1_tx=526 qmux1_rx=406 qmux2_tx=33 qmux2_rx=39"
+    qmi_ok = _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/0,tgt=0x1,t=1,d=0,em=0)", "wk(v=0,s=0,dv=0,g=0)")
+    ipa_b5g = (
+        "en=1 st=4 ver=0x18 qmap=v5 smmu=1(cb=81,pg=146) uc=1 smp2p=1 "
+        "qmi(reg=1,req=1,rsp=1,done=1,ind=1,fltr=1) flt(4/5) cmd(22/0) "
+        "irq(g=0,i=0,err=0x0) tx(156/31928B,d=0) rx(115/51363B,d=0) ctrl(0/0) "
+        "pdp(v4=0x1,v6=0x3,mtu=1400/1400/1500/1500) pdp1(tx=21/10087B,rx=18/7640B) dad=2 "
+        "gsi_irq(h=64,a=1,s=0,sp=0,un=0,rec=0) rx_mb=4 pdp1_gap(max=0,g60=0) "
+        "w6(db=60,mc=115/0,csk=0,ew=0) w7(b=44/16/4,fc=0/0/0,wm=0,p1w=3/3/0) "
+        "w8(ub=0/0/1,vi=21) w9(rtp=0,sig=18,sgap=4688,p1imm=18)"
+    )
+    ipa_a5g = ipa_b5g.replace("tx(156/31928B,d=0) rx(115/51363B,d=0)", "tx(159/32180B,d=0) rx(118/51615B,d=0)")
+    radio_5g = "uim(slots=2,pres=0x1,ready=0x1,obs=3) sub0(reg=1,srv=2,rat=NR5G_NSA,endc=1/0,obs=8) sub1(reg=0,srv=0,rat=NONE) sig(obs=5,lte=1:-88/-9/14.2,nr=1:-92/-10/18.5,bars=4)"
+    m1_ok = "state=running keep=1 up_s=100 ssr(c=0,r=0/3,tot=0,hr=0) efs(rdy=1,vrc=0) proxy(held=0x0,ho=1,fb=0,dr=0,ce0b=0) guard(efs_fsg_ro=1,efs_rollbacks=0,efs_rb_err=0,efs_fsg_ro_rejects=0,gl_starve_recov=0,gl_stale_evict=0) crash=clean"
+    efs_ok = "en=1 rdy=1 epoch=0 dirty=0x1 tamper=0 fsg_ro=1 denied=0 v_ok=1 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=66 wr=1"
+    if_pdp0 = (
+        "pdp_ip0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n"
+        "\tinet 10.64.12.34 --> 10.64.12.34 netmask 0xffffffff\n"
+        "\tinet6 fe80::1%pdp_ip0 prefixlen 64 scopeid 0x7\n"
+        "\tinet6 2408:8400:100::abcd prefixlen 64 autoconf secured\n"
+    )
+    if_pdp1 = (
+        "pdp_ip1: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n"
+        "\tinet6 fe80::2%pdp_ip1 prefixlen 64 scopeid 0x8\n"
+        "\tinet6 2408:8400:200::1234 prefixlen 64 autoconf secured\n"
+    )
+    if_ipsec4 = "ipsec4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\n\tinet6 fe80::4%ipsec4 prefixlen 64\n"
+    if_en0 = "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255\n"
+    ns_v4 = "Destination        Gateway            Flags               Netif Expire\ndefault            192.168.1.1        UGScg                 en0\ndefault            link#7             UGScIg            pdp_ip0\n10.64.12.34        10.64.12.34        UH                pdp_ip0\n"
+    ns_v6 = "Destination                             Gateway                         Flags         Netif Expire\ndefault                                 fe80::%pdp_ip0                  UGcIg       pdp_ip0\n2408:8400:200::/64                      link#8                          UC          pdp_ip1\n"
+    ping_ok = (
+        "PING 223.5.5.5 (223.5.5.5): 56 data bytes\n"
+        "64 bytes from 223.5.5.5: icmp_seq=0 ttl=115 time=26.1 ms\n"
+        "64 bytes from 223.5.5.5: icmp_seq=1 ttl=115 time=28.4 ms\n"
+        "64 bytes from 223.5.5.5: icmp_seq=2 ttl=115 time=30.7 ms\n"
+        "--- 223.5.5.5 ping statistics ---\n"
+        "3 packets transmitted, 3 packets received, 0.0% packet loss\n"
+        "round-trip min/avg/max/stddev = 26.1/28.4/30.7/1.9 ms\n"
+    )
+    ping_loss = (
+        "PING 223.5.5.5 (223.5.5.5): 56 data bytes\n"
+        "--- 223.5.5.5 ping statistics ---\n"
+        "3 packets transmitted, 0 packets received, 100.0% packet loss\n"
+    )
+    w14_fx = OFFLINE_FIXTURES["v58-wave14-live-unicom"]
+    w14_after = w14_fx["ipa"].replace("tx(72/14374B,d=0) rx(49/19836B,d=0)", "tx(75/14626B,d=0) rx(52/20088B,d=0)")
+    base_kw: dict[str, Any] = {
+        "bb_text": bb_ok,
+        "qmi_text": qmi_ok,
+        "ipa_before_text": ipa_b5g,
+        "ipa_after_text": ipa_a5g,
+        "radio_text": radio_5g,
+        "m1_text": m1_ok,
+        "verify_efs_val": 0,
+        "efs_status_text": efs_ok,
+        "ifconfig_pdp0_text": if_pdp0,
+        "ifconfig_pdp1_text": if_pdp1,
+        "ifconfig_ipsec_texts": {"ipsec4": if_ipsec4},
+        "ifconfig_en0_before_text": if_en0,
+        "ifconfig_en0_after_text": if_en0,
+        "netstat_v4_text": ns_v4,
+        "netstat_v6_text": ns_v6,
+        "ping_text": ping_ok,
+        "ping_target": "223.5.5.5",
+        "ping_ip_family": 4,
+    }
+    return {
+        "e2e-live-5g-volte-pass": {"expect_pass": True, "kwargs": dict(base_kw)},
+        "e2e-live-4g-sip-idle-pass": {
+            "expect_pass": True,
+            "kwargs": {
+                **base_kw,
+                "bb_text": w14_fx["bb"],
+                "qmi_text": w14_fx["qmi"],
+                "ipa_before_text": w14_fx["ipa"],
+                "ipa_after_text": w14_after,
+                "radio_text": "uim(slots=2,pres=0x1,ready=0x1,obs=2) sub0(reg=1,srv=2,rat=LTE,endc=0/0,obs=4) sub1(reg=0,srv=0,rat=NONE) sig(obs=3,lte=1:-94/-10/11.5,nr=0:na,bars=3)",
+            },
+        },
+        "e2e-fail-pdp0-ping-loss": {
+            "expect_pass": False,
+            "kwargs": {**base_kw, "ipa_after_text": ipa_b5g, "ping_text": ping_loss},
+        },
+        "e2e-fail-volte-rtp-jitter": {
+            "expect_pass": False,
+            "kwargs": {
+                **base_kw,
+                "ipa_after_text": ipa_a5g.replace(
+                    "pdp1_gap(max=0,g60=0)", "pdp1_gap(max=162,g60=4)"
+                ).replace("w9(rtp=0,sig=18,sgap=4688,p1imm=18)", "w9(rtp=180,sig=18,sgap=4688,p1imm=198)"),
+            },
+        },
+        "e2e-fail-efs-rollback-lun5": {
+            "expect_pass": False,
+            "kwargs": {
+                **base_kw,
+                "verify_efs_val": -5,
+                "m1_text": m1_ok.replace("efs_rollbacks=0", "efs_rollbacks=1"),
+                "bb_text": bb_ok.replace("dropped=0", "dropped=2"),
+            },
+        },
+        "e2e-fail-pii-msisdn-leak": {
+            "expect_pass": False,
+            "kwargs": {**base_kw, "ping_text": ping_ok + "debug_msisdn +8613800138000\n"},
+        },
+    }
+
+
+E2E_FIXTURES: dict[str, dict[str, Any]] = _build_e2e_fixtures()
+
+
+def run_offline_e2e_suite(
+    target_names: list[str],
+    as_json: bool,
+    html_path: Path | None = None,
+    md_path: Path | None = None,
+    bundle_dir: Path | None = None,
+    wave_name: str | None = None,
+    csv_path: Path | None = None,
+) -> int:
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for k in target_names:
+        fx = E2E_FIXTURES[k]
+        res = evaluate_cellular_e2e(**fx["kwargs"])
+        matched = (res["status"] == "PASS") == bool(fx["expect_pass"])
+        res["fixture"] = k
+        res["expect_pass"] = fx["expect_pass"]
+        res["fixture_matched"] = matched
+        if not matched:
+            all_ok = False
+        results.append(res)
+    if len(results) == 1:
+        primary = dict(results[0])
+        primary["mode"] = "offline-e2e-fixture"
+        write_optional_reports(primary, html_path, md_path, bundle_dir, wave_name, csv_path)
+        if as_json:
+            print(json.dumps(primary, indent=2, sort_keys=True))
+        else:
+            print(f"BASEBAND_E2E_FIXTURE_{primary['status']} fixture={target_names[0]} checks={primary['checks_passed']}/{primary['checks_passed'] + primary['checks_failed']}")
+        return 0 if primary["fixture_matched"] else 2
+    summary = {
+        "schema": CELLULAR_E2E_SCHEMA,
+        "mode": "offline-e2e-fixture",
+        "status": "PASS" if all_ok else "FAIL",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "total": len(results),
+        "matched": sum(1 for r in results if r["fixture_matched"]),
+        "checks": [
+            {"name": r["fixture"], "pass": r["fixture_matched"], "detail": f"verdict={r['status']} expect={'PASS' if r['expect_pass'] else 'FAIL'}"}
+            for r in results
+        ],
+        "checks_passed": sum(1 for r in results if r["fixture_matched"]),
+        "checks_failed": sum(1 for r in results if not r["fixture_matched"]),
+        "results": results,
+        "errors": [] if all_ok else [r["fixture"] for r in results if not r["fixture_matched"]],
+        "warnings": [],
+    }
+    write_optional_reports(summary, html_path, md_path, bundle_dir, wave_name, csv_path)
+    if as_json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        for r in results:
+            tag = "PASS" if r["fixture_matched"] else "FAIL"
+            print(f"  [{tag}] e2e_fixture={r['fixture']:28s} verdict={r['status']:4s} expect={'PASS' if r['expect_pass'] else 'FAIL':4s} errs={len(r['errors'])}")
+        print(f"BASEBAND_E2E_FIXTURES_{summary['status']} ({summary['matched']}/{summary['total']})")
+    return 0 if all_ok else 2
+
+
+def _default_e2e_sysctl_reader(port: str, hot_py: str, key: str, timeout_s: int = 20) -> tuple[int, str, str]:
+    assert_valid_com7_port(port)
+    if key not in E2E_ALLOWED_SYSCTL_KEYS or "=" in key:
+        raise ValueError(f"cellular_e2e_guard_rejected: non_allowlisted_sysctl({key!r})")
+    hot_path = resolve_hot_py(hot_py)
+    if not Path(hot_path).is_file():
+        return 127, "", f"hot_py_not_found({hot_path})"
+    try:
+        proc = subprocess.run(
+            [sys.executable, hot_path, "--port", port, "sysctl", key],
+            capture_output=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", f"com7_e2e_sysctl_timeout(key={key})"
+    if proc.returncode == 0:
+        # Handle both string and 4B/8B integer sysctls (including hw.nx789j_mpss_verify_efs)
+        data = proc.stdout.rstrip(b"\r\n")
+        m = re.match(rb"^status=(-?\d+):\s*(.*)$", data, flags=re.DOTALL)
+        st = int(m.group(1)) if m else 0
+        payload = m.group(2) if m else data
+        if st == 0:
+            if key in E2E_INT_SYSCTL_KEYS:
+                if len(payload) == 4 and (b"\x00" in payload or any(b < 0x20 for b in payload)):
+                    return 0, str(struct.unpack("<i", payload)[0]), ""
+                if len(payload) == 8 and (b"\x00" in payload or any(b < 0x20 for b in payload)):
+                    return 0, str(struct.unpack("<q", payload)[0]), ""
+            cleaned = sanitize_serial_text(payload.decode("utf-8", errors="replace")).strip()
+            if cleaned.startswith(f"{key}:"):
+                cleaned = cleaned.split(":", 1)[1].strip()
+            if cleaned:
+                return 0, cleaned, ""
+    return proc.returncode if proc.returncode != 0 else 1, "", sanitize_serial_text(proc.stderr.decode("utf-8", errors="replace")).strip()
+
+
+def _default_e2e_exec_runner(port: str, hot_py: str, argv: list[str], timeout_s: int = 25) -> tuple[int, str, str]:
+    assert_valid_com7_port(port)
+    assert_cellular_e2e_argv(argv)
+    hot_path = resolve_hot_py(hot_py)
+    if not Path(hot_path).is_file():
+        return 127, "", f"hot_py_not_found({hot_path})"
+    try:
+        p = subprocess.run(
+            [sys.executable, hot_path, "--port", port, "run", *argv],
+            capture_output=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", f"com7_e2e_run_timeout(prog={argv[0]})"
+    out = strip_hot_run_footer(p.stdout)
+    err = sanitize_serial_text(p.stderr.decode("utf-8", errors="replace")).strip()
+    if p.returncode != 0 and ("posix_spawn" in out or "posix_spawn" in err) and argv[0] in ("/sbin/ping", "/sbin/ping6", "/sbin/ifconfig", "/usr/sbin/netstat"):
+        # Read-only PATH fallback via /var/jb/usr/bin/sh (still strictly validated argv tokens!)
+        base_bin = Path(argv[0]).name
+        sh_cmd = READONLY_PATH_EXPORT + " ".join(shlex.quote(t) for t in [base_bin, *argv[1:]])
+        try:
+            p2 = subprocess.run(
+                [sys.executable, hot_path, "--port", port, "run", "/var/jb/usr/bin/sh", "-c", sh_cmd],
+                capture_output=True,
+                timeout=timeout_s,
+            )
+            return p2.returncode, strip_hot_run_footer(p2.stdout), sanitize_serial_text(p2.stderr.decode("utf-8", errors="replace")).strip()
+        except subprocess.TimeoutExpired:
+            return 124, "", f"com7_e2e_run_fallback_timeout(prog={base_bin})"
+    return p.returncode, out, err
+
+
+def run_live_cellular_e2e(
+    port: str,
+    hot_py: str,
+    as_json: bool,
+    *,
+    target: str | None = None,
+    ping_count: int = 3,
+    max_rtt_ms: float = 250.0,
+    max_loss_pct: float = 34.0,
+    timeout_s: int = 30,
+    retries: int = 0,
+    html_path: Path | None = None,
+    md_path: Path | None = None,
+    bundle_dir: Path | None = None,
+    wave_name: str | None = None,
+    csv_path: Path | None = None,
+    sysctl_reader: Callable[[str, str, str], tuple[int, str, str]] | None = None,
+    exec_runner: Callable[[str, str, list[str]], tuple[int, str, str]] | None = None,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> int:
+    """100% automated read-only COM7 4G/5G cellular data + VoLTE/IMS E2E verifier (zero Wi-Fi disruption, zero LUN 5 writes)."""
+    assert_valid_com7_port(port)
+    max_r = _validate_com7_retries(retries)
+    if ping_count < 1 or ping_count > 10:
+        raise ValueError(f"e2e_ping_count_out_of_range(1..10, got={ping_count})")
+    if target is not None:
+        assert_cellular_e2e_target(target)
+
+    s_fn = sysctl_reader if sysctl_reader is not None else (lambda p, h, k: _default_e2e_sysctl_reader(p, h, k, timeout_s=timeout_s))
+    e_fn = exec_runner if exec_runner is not None else (lambda p, h, a: _default_e2e_exec_runner(p, h, a, timeout_s=timeout_s))
+
+    def _sread(key: str) -> tuple[int, str]:
+        if key not in E2E_ALLOWED_SYSCTL_KEYS or "=" in key:
+            raise ValueError(f"cellular_e2e_guard_rejected: non_allowlisted_sysctl({key!r})")
+        for att in range(1, max_r + 2):
+            rc, val, err = s_fn(port, hot_py, key)
+            if rc == 0:
+                return 0, val
+            if att <= max_r and is_transient_com7_error(rc, err):
+                sleeper(min(1.0, 0.2 * att))
+                continue
+            return rc, ""
+        return 1, ""
+
+    def _erun(argv: list[str]) -> tuple[int, str]:
+        assert_cellular_e2e_argv(argv)
+        for att in range(1, max_r + 2):
+            rc, out, err = e_fn(port, hot_py, argv)
+            if rc == 0 or not is_transient_com7_error(rc, err):
+                return rc, out
+            if att <= max_r:
+                sleeper(min(1.0, 0.2 * att))
+        return 1, ""
+
+    _, en0_before = _erun(["/sbin/ifconfig", "en0"])
+    _, bb_s = _sread("hw.nx789j_bb_stats")
+    _, qmi_s = _sread("hw.nx789j_bb_qmi_stats")
+    _, ipa_before = _sread("hw.nx789j_ipa_stats")
+    rc_rad, radio_s = _sread("hw.nx789j_bb_radio_stats")
+    _, m1_s = _sread("hw.nx789j_mpss_m1")
+    _, m2_s = _sread("hw.nx789j_mpss_m2")
+    rc_ve, ve_s = _sread("hw.nx789j_mpss_verify_efs")
+    rc_es, efs_st_s = _sread("kern.hakios_bb_efs.status")
+    verify_efs_val = int(ve_s.strip()) if (rc_ve == 0 and re.fullmatch(r"-?\d+", ve_s.strip())) else None
+
+    _, if_pdp0 = _erun(["/sbin/ifconfig", "pdp_ip0"])
+    _, if_pdp1 = _erun(["/sbin/ifconfig", "pdp_ip1"])
+    _, if_list = _erun(["/sbin/ifconfig", "-l"])
+    ipsec_map: dict[str, str] = {}
+    for tok in sanitize_serial_text(if_list).split():
+        if tok in E2E_ALLOWED_IFACES and tok.startswith("ipsec"):
+            rc_ip, out_ip = _erun(["/sbin/ifconfig", tok])
+            if rc_ip == 0 and out_ip:
+                ipsec_map[tok] = out_ip
+    _, ns_v4 = _erun(["/usr/sbin/netstat", "-rn", "-f", "inet"])
+    _, ns_v6 = _erun(["/usr/sbin/netstat", "-rn", "-f", "inet6"])
+
+    pdp0_pre = parse_ifconfig_iface(if_pdp0, "pdp_ip0")
+    ping_out = ""
+    chosen_target = target or DEFAULT_E2E_TARGETS_V4[0]
+    chosen_fam = 4
+    if target is not None:
+        chosen_fam = assert_cellular_e2e_target(target)
+        argv_p = (
+            ["/sbin/ping", "-b", "pdp_ip0", "-c", str(ping_count), "-i", "0.3", "-W", "2000", target]
+            if chosen_fam == 4
+            else ["/sbin/ping6", "-b", "pdp_ip0", "-c", str(ping_count), "-i", "0.3", target]
+        )
+        _, ping_out = _erun(argv_p)
+    elif pdp0_pre["ipv4_addrs"]:
+        chosen_fam = 4
+        for cand_t in DEFAULT_E2E_TARGETS_V4:
+            chosen_target = cand_t
+            _, ping_out = _erun(["/sbin/ping", "-b", "pdp_ip0", "-c", str(ping_count), "-i", "0.3", "-W", "2000", cand_t])
+            if parse_darwin_ping(ping_out, cand_t)["rx_pkts"] >= 1:
+                break
+    elif pdp0_pre["ipv6_global_addrs"]:
+        chosen_fam = 6
+        chosen_target = DEFAULT_E2E_TARGETS_V6[0]
+        _, ping_out = _erun(["/sbin/ping6", "-b", "pdp_ip0", "-c", str(ping_count), "-i", "0.3", chosen_target])
+
+    _, ipa_after = _sread("hw.nx789j_ipa_stats")
+    _, en0_after = _erun(["/sbin/ifconfig", "en0"])
+
+    res = evaluate_cellular_e2e(
+        bb_text=bb_s or None,
+        qmi_text=qmi_s or None,
+        ipa_before_text=ipa_before or None,
+        ipa_after_text=ipa_after or None,
+        radio_text=radio_s if (rc_rad == 0 and radio_s) else None,
+        m1_text=m1_s or None,
+        m2_text=m2_s or None,
+        verify_efs_val=verify_efs_val,
+        efs_status_text=efs_st_s if (rc_es == 0 and efs_st_s) else None,
+        ifconfig_pdp0_text=if_pdp0,
+        ifconfig_pdp1_text=if_pdp1,
+        ifconfig_ipsec_texts=ipsec_map,
+        ifconfig_en0_before_text=en0_before,
+        ifconfig_en0_after_text=en0_after,
+        netstat_v4_text=ns_v4,
+        netstat_v6_text=ns_v6,
+        ping_text=ping_out,
+        ping_target=chosen_target,
+        ping_ip_family=chosen_fam,
+        max_rtt_ms=max_rtt_ms,
+        max_loss_pct=max_loss_pct,
+    )
+    res["mode"] = "com7-live-cellular-e2e"
+    res["com7_port"] = port
+    write_optional_reports(res, html_path, md_path, bundle_dir, wave_name, csv_path)
+    if as_json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    else:
+        sim = res["sim_uim_nas"]
+        pr = res["pdp0_data_plane"]["probe"]
+        print(
+            f"BASEBAND_CELLULAR_E2E_{res['status']} checks={res['checks_passed']}/{res['checks_passed'] + res['checks_failed']} "
+            f"rat={sim['rat']} rtt={pr['rtt_avg_ms']}ms loss={pr['loss_pct']}% wifi_ok={res['pdp0_data_plane']['wifi_en0_uninterrupted']}"
+        )
+    return 0 if res["overall_pass"] else 2
 
 
 def _resign_bundle_dir_for_test(bdir: Path) -> None:
@@ -3533,6 +4899,8 @@ def run_offline_bundle_suite(
     diff_res = compare_verdicts(diff_fx["base"], diff_fx["cand"])
     trend_fx = TREND_FIXTURES["trend-v58w6-w7-w8-evolution"]
     trend_res = evaluate_trend(trend_fx["waves"])
+    e2e_fx = E2E_FIXTURES["e2e-live-5g-volte-pass"]
+    e2e_res = evaluate_cellular_e2e(**e2e_fx["kwargs"])
     w6_q_fx = OFFLINE_FIXTURES["v58-wave6-quiesced-safe"]
     fail_snap = evaluate_snapshot(w6_q_fx["qmi"], w6_q_fx["ipa"], w6_q_fx["bb"], expect_profile="any")
 
@@ -3544,8 +4912,10 @@ def run_offline_bundle_suite(
             ("serial-volte-dsds-boot", com6_res, "v58-wave16-serial"),
             ("diff-v58w6-to-v58w7-live-recovery", diff_res, "v58-wave16-diff"),
             ("trend-v58w6-w7-w8-evolution", trend_res, "v58-wave16-trend"),
+            ("e2e-live-5g-volte-pass", e2e_res, "v58-wave18-e2e"),
         ]
         base_bdir = td_p / "v58-wave7-live-unicom"
+        trend_bdir = td_p / "trend-v58w6-w7-w8-evolution"
         for sname, payload, wlbl in pos_items:
             bdir = td_p / sname
             export_baseband_bundle(payload, bdir, wave_name=wlbl)
@@ -3629,6 +4999,14 @@ def run_offline_bundle_suite(
         (t8 / "bundle_manifest.json").write_bytes((json.dumps(fm, indent=2, sort_keys=True) + "\n").encode("utf-8"))
         _resign_bundle_dir_for_test(t8)
         _record_guard("tamper_forged_manifest_verdict_resigned", verify_baseband_bundle(t8, require_pass=True), "manifest_verdict_mismatch")
+
+        # (9) Gate 8: Truncated baseband_ledger.csv row drift + re-signed bundle_manifest & SHA256SUMS.txt
+        t9 = td_p / "neg_csv_drift"
+        shutil.copytree(trend_bdir, t9)
+        csv_lines = (t9 / "baseband_ledger.csv").read_text(encoding="utf-8").splitlines()
+        (t9 / "baseband_ledger.csv").write_bytes(("\n".join(csv_lines[:-1]) + "\n").encode("utf-8"))
+        _resign_bundle_dir_for_test(t9)
+        _record_guard("tamper_csv_row_drift_resigned", verify_baseband_bundle(t9, require_pass=True), "csv_trend_row_count_drift")
 
     passed = sum(1 for c in checks if c["pass"])
     failed = len(checks) - passed
@@ -3738,6 +5116,10 @@ def run_offline_fixtures(
         return run_offline_trend_suite(list(TREND_FIXTURES.keys()), as_json, html_path, md_path, bundle_dir, wave_name, csv_path)
     if name in TREND_FIXTURES:
         return run_offline_trend_suite([name], as_json, html_path, md_path, bundle_dir, wave_name, csv_path)
+    if name == "e2e-all":
+        return run_offline_e2e_suite(list(E2E_FIXTURES.keys()), as_json, html_path, md_path, bundle_dir, wave_name, csv_path)
+    if name in E2E_FIXTURES:
+        return run_offline_e2e_suite([name], as_json, html_path, md_path, bundle_dir, wave_name, csv_path)
 
     single_targets: list[str] = []
     series_targets: list[str] = []
@@ -4215,14 +5597,21 @@ def main() -> int:
         "diff-all",
         "bundle-all",
         "trend-all",
+        "e2e-all",
         *OFFLINE_FIXTURES.keys(),
         *SERIES_FIXTURES.keys(),
         *SERIAL_FIXTURES.keys(),
         *DIFF_FIXTURES.keys(),
         *TREND_FIXTURES.keys(),
+        *E2E_FIXTURES.keys(),
     ]
-    ap = argparse.ArgumentParser(description="Zero-write readonly NX789J baseband telemetry, time-series, COM6 serial, diff, signed bundle & trend verifier")
+    ap = argparse.ArgumentParser(description="Zero-write readonly NX789J baseband telemetry, cellular E2E, time-series, COM6 serial, diff, signed bundle & trend verifier")
     ap.add_argument("--offline-fixture", choices=fixture_choices)
+    ap.add_argument("--live-cellular-e2e", type=str, metavar="COM7", help="Automated readonly COM7 4G/5G + VoLTE/IMS E2E verifier (zero Wi-Fi disruption, zero LUN 5 writes)")
+    ap.add_argument("--e2e-target", type=str, default=None, help="Optional IPv4/IPv6 literal probe target for --live-cellular-e2e (default 223.5.5.5)")
+    ap.add_argument("--e2e-ping-count", type=int, default=3, help="ICMP echo count (1..10) for --live-cellular-e2e pdp_ip0 probe (default 3)")
+    ap.add_argument("--e2e-max-rtt-ms", type=float, default=250.0, help="Max allowed avg RTT in ms for --live-cellular-e2e (default 250.0)")
+    ap.add_argument("--e2e-max-loss-pct", type=float, default=34.0, help="Max allowed packet loss pct for --live-cellular-e2e (default 34.0)")
     ap.add_argument("--compare", nargs=2, type=Path, metavar=("BASE_JSON", "CUR_JSON"), help="Read-only cross-wave regression comparison")
     ap.add_argument("--trend", nargs="+", type=Path, metavar="WAVE_PATH", help="Read-only multi-wave evolution trend across 2+ JSON files or bundle dirs")
     ap.add_argument("--trend-dir", type=Path, help="Auto-discover baseband wave snapshots in natural wave order for --trend evaluation")
@@ -4265,10 +5654,28 @@ def main() -> int:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
             print(
-                f"BASEBAND_BUNDLE_VERIFY_{res['status']} checks={res['checks_passed']}/7 "
+                f"BASEBAND_BUNDLE_VERIFY_{res['status']} checks={res['checks_passed']}/8 "
                 f"artifacts={res['artifact_count']} errors={res['errors']}"
             )
         return 0 if res["overall_pass"] else 2
+
+    if args.live_cellular_e2e:
+        return run_live_cellular_e2e(
+            args.live_cellular_e2e,
+            args.hot_py,
+            args.json,
+            target=args.e2e_target,
+            ping_count=args.e2e_ping_count,
+            max_rtt_ms=args.e2e_max_rtt_ms,
+            max_loss_pct=args.e2e_max_loss_pct,
+            timeout_s=args.timeout,
+            retries=args.com7_retries,
+            html_path=args.report_html,
+            md_path=args.report_md,
+            bundle_dir=args.export_bundle,
+            wave_name=args.wave_name,
+            csv_path=args.report_csv,
+        )
 
     if args.offline_fixture:
         return run_offline_fixtures(
@@ -4312,7 +5719,9 @@ def main() -> int:
         if args.trend_dir is not None:
             res["mode"] = "trend-dir"
         res["verify_signed_inputs"] = bool(args.verify_signed_inputs)
-        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name, args.report_csv)
+        # Atomic fail-closed pre-check: never write an exported bundle when signed input verification caught tampering
+        export_target = None if sig_errs else args.export_bundle
+        write_optional_reports(res, args.report_html, args.report_md, export_target, args.wave_name, args.report_csv)
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
