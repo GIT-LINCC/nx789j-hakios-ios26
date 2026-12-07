@@ -126,6 +126,27 @@
 #define RW_FP_QTEE_FEATURE_VER_UID      2033u           /* QCOMTEE_FEATURE_VER_UID */
 #define RW_FP_QTEE_FEATURE_VER_OP_GET   0u              /* QCOMTEE_FEATURE_VER_OP_GET */
 #define RW_FP_QTEE_FEATURE_VER_QTEE_ID  10u             /* QCOMTEE_FEATURE_VER_OP_GET_QTEE_ID */
+/* Wave 20: Verified Qualcomm Mink IDL service UIDs & strictly read-only opcodes
+ * (github.com/qualcomm/minkipc ce145804 + live SM8750 QTEE 5.2.0):
+ *   - CQSEEComCompatAppLoader_UID = 0x7A (122): OP_lookupApp (op=2, counts=0x1011, RO!)
+ *   - CAppClient_UID              = 0x97 (151): OP_getAppObject (op=0, counts=0x1001, RO!)
+ *   - CAppLoader_UID              = 0x03 (3):   IClientEnv::open probe only (NEVER load*!)
+ *   - Legacy 0x82 probe           = 0x82 (130): IClientEnv::open diagnostic only
+ */
+#define RW_FP_QTEE_UID_APPLOADER_NATIVE     3u          /* CAppLoader_UID (0x03) */
+#define RW_FP_QTEE_UID_QSEECOMPAT_LOADER    0x7Au       /* CQSEEComCompatAppLoader_UID (122) */
+#define RW_FP_QTEE_UID_APPCLIENT_LEGACY     0x82u       /* legacy 0x82 diagnostic probe */
+#define RW_FP_QTEE_UID_APPCLIENT            0x97u       /* CAppClient_UID (151, Mink IDL) */
+#define RW_FP_QTEE_OP_QSEECOMPAT_LOOKUP_APP 2u          /* IQSEEComCompatAppLoader::lookupApp (RO) */
+#define RW_FP_QTEE_OP_APPCLIENT_GET_APP_OBJ 0u          /* IAppClient::getAppObject (RO) */
+#define RW_FP_QTEE_SVC_FLAG_OK              (1u << 0)
+#define RW_FP_QTEE_SVC_FLAG_QSEECOMPAT_AVAIL (1u << 1)
+#define RW_FP_QTEE_SVC_FLAG_APPCLIENT_AVAIL  (1u << 2)
+#define RW_FP_QTEE_SVC_FLAG_APPLOADER3_AVAIL (1u << 3)
+#define RW_FP_QTEE_SVC_FLAG_UID82_AVAIL      (1u << 4)
+#define RW_FP_QTEE_SVC_FLAG_GOODIX_QSEE_RES  (1u << 5)
+#define RW_FP_QTEE_SVC_FLAG_GOODIX_AC_RES    (1u << 6)
+#define RW_FP_QTEE_SVC_FLAG_USED_SHM         (1u << 7)
 #define RW_FP_QTEE_RESULT_INBOUND_REQ   3               /* QCOMTEE_RESULT_INBOUND_REQ_NEEDED */
 #define RW_FP_QTEE_MSG_ERROR_UNAVAIL    (-96)           /* QCOMTEE_MSG_ERROR_UNAVAIL */
 #define RW_FP_QTEE_VER_MAJOR(v)         (((uint32_t)(v) >> 22) & 0xFFu)
@@ -306,6 +327,26 @@ struct rw_fp_qtee_transport {
 	void    (*sync_buf)(void *ctx, void *va, size_t sz);
 };
 
+struct redwood_fp_qtee_services {
+	uint32_t abi_version;                   /* 1 */
+	uint32_t probed;                        /* 1 after opt-in read-only probe ran */
+	uint32_t method;                        /* 8=direct_lowdma, 9=shm_lowdma, 0=none */
+	uint32_t flags;                         /* RW_FP_QTEE_SVC_FLAG_* */
+	uint32_t client_env_id;                 /* transient client_env handle ID (released before return) */
+	uint32_t handles_opened;                /* total QTEE object handles opened during probe */
+	uint32_t handles_released;              /* total QTEE handles released via OP_RELEASE */
+	uint32_t all_released_ok;               /* 1 iff handles_opened > 0 && handles_released == handles_opened */
+	uint32_t shm_deleted_ok;                /* 1 iff zero leaked SHM bridges */
+	uint32_t goodix_arch;                   /* 0=none, 1=32bit, 2=64bit from lookupApp("goodixfp") */
+	int32_t  qseecompat_rc;                 /* IClientEnv::open(0x7a) rc */
+	int32_t  appclient_rc;                  /* IClientEnv::open(0x97) rc */
+	int32_t  apploader3_rc;                 /* IClientEnv::open(0x03) rc */
+	int32_t  uid82_rc;                      /* IClientEnv::open(0x82) rc */
+	int32_t  goodix_lookup_rc;              /* IQSEEComCompatAppLoader::lookupApp("goodixfp") rc */
+	int32_t  appclient_goodix_rc;           /* IAppClient::getAppObject("goodixfp") rc */
+};
+_Static_assert(sizeof(struct redwood_fp_qtee_services) == 64u, "redwood_fp_qtee_services ABI must be 64 bytes");
+
 #if defined(_IO) && defined(_IOR) && defined(_IOW)
 #define RW_FP_IOC_GET_CAPS              _IOR('F', 1, struct redwood_fp_caps)
 #define RW_FP_IOC_GET_STATE             _IOR('F', 2, struct redwood_fp_ioctl_state)
@@ -316,6 +357,7 @@ struct rw_fp_qtee_transport {
 #define RW_FP_IOC_PROBE_SPI_BOUNDARY    _IO('F', 7)
 #define RW_FP_IOC_GET_QTEE_CAPS         _IOR('F', 8, struct redwood_fp_qtee_caps)
 #define RW_FP_IOC_SPI_CLK_CTRL          _IOW('F', 9, uint32_t)
+#define RW_FP_IOC_PROBE_QTEE_SERVICES   _IOR('F', 10, struct redwood_fp_qtee_services)
 #endif
 
 /* Abstract hardware ops table (decouples core FSM from XNU MMIO/DSI for host ASan+UBSan tests) */
@@ -334,6 +376,8 @@ struct rw_fp_hw_ops {
 	bool     (*scm_has_lowdma)(void *ctx); /* optional <4 GiB lowdma staging page available */
 	bool     (*scm_qtee_handshake)(void *ctx, bool allow_shm,
 	             struct rw_fp_qtee_hs_result *out); /* Wave 19: read-only getClientEnv + ver + RELEASE */
+	bool     (*scm_qtee_probe_services)(void *ctx, bool allow_shm,
+	             struct redwood_fp_qtee_services *out); /* Wave 20: opt-in RO service/TA residency probe */
 };
 
 struct rw_fp_reader_slot {
@@ -398,6 +442,8 @@ struct rw_fp_state {
 	int32_t  qtee_hs_shm_create_rc;
 	uint32_t qtee_client_env_id;
 	uint32_t qtee_version_raw;
+	bool     qtee_svc_probed;
+	struct redwood_fp_qtee_services qtee_svc;
 	uint32_t spi_clk_refcnt;
 	uint32_t spi_clk_enable_count;
 	uint32_t spi_clk_disable_count;
@@ -420,8 +466,13 @@ const char *rw_fp_qtee_rc_name(int32_t rc);
 bool rw_fp_qtee_run_handshake(const struct rw_fp_qtee_transport *tr, void *tr_ctx,
     uint8_t *in_buf, uint64_t in_pa, uint8_t *out_buf, uint64_t out_pa, size_t buf_sz,
     bool allow_shm, struct rw_fp_qtee_hs_result *out);
+bool rw_fp_qtee_run_service_probe(const struct rw_fp_qtee_transport *tr, void *tr_ctx,
+    uint8_t *in_buf, uint64_t in_pa, uint8_t *out_buf, uint64_t out_pa, size_t buf_sz,
+    bool allow_shm, struct redwood_fp_qtee_services *out);
 void rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, void *ops_ctx,
     struct redwood_fp_qtee_caps *out);
+void rw_fp_probe_qtee_services(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, void *ops_ctx,
+    struct redwood_fp_qtee_services *out);
 int  rw_fp_spi_clk_ctrl(struct rw_fp_state *st, bool enable);
 void rw_fp_release_writer_cleanup(struct rw_fp_state *st, struct rw_fp_ring *ring,
     const struct rw_fp_hw_ops *ops, void *ops_ctx, uint64_t now_ms, uint64_t ts_abs);

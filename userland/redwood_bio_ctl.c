@@ -28,10 +28,31 @@
 #include "redwood_bio_cam.h"
 #include "redwood_bio_ui_geom.h"
 
-#define RW_FP_DEV_PATH_LOCAL    "/dev/redwood-fp"
-#define RW_FP_IOC_GET_CAPS      _IOR('F', 1, struct rw_fp_caps_local)
-#define RW_FP_IOC_GET_STATE     _IOR('F', 2, struct rw_fp_state_local)
-#define RW_FP_IOC_GET_QTEE_CAPS _IOR('F', 8, struct rw_fp_qtee_caps_local)
+#define RW_FP_DEV_PATH_LOCAL            "/dev/redwood-fp"
+#define RW_FP_IOC_GET_CAPS              _IOR('F', 1, struct rw_fp_caps_local)
+#define RW_FP_IOC_GET_STATE             _IOR('F', 2, struct rw_fp_state_local)
+#define RW_FP_IOC_GET_QTEE_CAPS         _IOR('F', 8, struct rw_fp_qtee_caps_local)
+#define RW_FP_IOC_PROBE_QTEE_SERVICES   _IOR('F', 10, struct rw_fp_qtee_services_local)
+
+struct rw_fp_qtee_services_local {
+	uint32_t abi_version;
+	uint32_t probed;
+	uint32_t method;
+	uint32_t flags;
+	uint32_t client_env_id;
+	uint32_t handles_opened;
+	uint32_t handles_released;
+	uint32_t all_released_ok;
+	uint32_t shm_deleted_ok;
+	uint32_t goodix_arch;
+	int32_t  qseecompat_rc;
+	int32_t  appclient_rc;
+	int32_t  apploader3_rc;
+	int32_t  uid82_rc;
+	int32_t  goodix_lookup_rc;
+	int32_t  appclient_goodix_rc;
+};
+_Static_assert(sizeof(struct rw_fp_qtee_services_local) == 64u, "rw_fp_qtee_services_local must be 64 B");
 
 struct rw_fp_qtee_caps_local {
 	uint32_t abi_version;
@@ -237,6 +258,46 @@ rw_fp_qtee_method_name_local(uint32_t method)
 	}
 }
 
+static void
+print_qtee_services_line(const struct rw_fp_qtee_services_local *sv)
+{
+	printf("QTEE_SVC: probed=%u method=%u(%s) ok=%u env=%u "
+	       "qseecompat(0x7a)=%u(rc=%d) appclient(0x97)=%u(rc=%d) "
+	       "apploader(0x03)=%u(rc=%d) uid82(0x82)=%u(rc=%d) "
+	       "goodix_ta(res=%u,arch=%u,lrc=%d,ac_res=%u,ac_rc=%d) "
+	       "handles=%u/%u(rel_ok=%u) shm=%u/%u sep_apple_pay=0\n",
+	    sv->probed, sv->method, rw_fp_qtee_method_name_local(sv->method),
+	    (sv->flags & (1u << 0)) ? 1u : 0u, sv->client_env_id,
+	    (sv->flags & (1u << 1)) ? 1u : 0u, (int)sv->qseecompat_rc,
+	    (sv->flags & (1u << 2)) ? 1u : 0u, (int)sv->appclient_rc,
+	    (sv->flags & (1u << 3)) ? 1u : 0u, (int)sv->apploader3_rc,
+	    (sv->flags & (1u << 4)) ? 1u : 0u, (int)sv->uid82_rc,
+	    (sv->flags & (1u << 5)) ? 1u : 0u, sv->goodix_arch, (int)sv->goodix_lookup_rc,
+	    (sv->flags & (1u << 6)) ? 1u : 0u, (int)sv->appclient_goodix_rc,
+	    sv->handles_released, sv->handles_opened, sv->all_released_ok,
+	    (sv->flags & (1u << 7)) ? 1u : 0u, sv->shm_deleted_ok);
+}
+
+static int
+cmd_probe_qtee_services(void)
+{
+	int ffd = open(RW_FP_DEV_PATH_LOCAL, O_RDONLY | O_NONBLOCK);
+	if (ffd < 0) {
+		printf("QTEE_SVC_FAIL: cannot open %s (%s)\n", RW_FP_DEV_PATH_LOCAL, strerror(errno));
+		return 2;
+	}
+	struct rw_fp_qtee_services_local sv;
+	memset(&sv, 0, sizeof(sv));
+	int rc = ioctl(ffd, RW_FP_IOC_PROBE_QTEE_SERVICES, &sv);
+	close(ffd);
+	if (rc != 0) {
+		printf("QTEE_SVC_FAIL: ioctl RC=%d (%s)\n", rc, strerror(errno));
+		return 1;
+	}
+	print_qtee_services_line(&sv);
+	return ((sv.flags & (1u << 0)) != 0u && sv.all_released_ok == 1u && sv.shm_deleted_ok == 1u) ? 0 : 1;
+}
+
 static int
 cmd_probe_qtee_ex(bool verbose)
 {
@@ -248,6 +309,14 @@ cmd_probe_qtee_ex(bool verbose)
 	struct rw_fp_qtee_caps_local qc;
 	memset(&qc, 0, sizeof(qc));
 	int rc = ioctl(ffd, RW_FP_IOC_GET_QTEE_CAPS, &qc);
+	struct rw_fp_qtee_services_local sv;
+	bool have_sv = false;
+	memset(&sv, 0, sizeof(sv));
+	if (rc == 0 && verbose) {
+		if (ioctl(ffd, RW_FP_IOC_PROBE_QTEE_SERVICES, &sv) == 0) {
+			have_sv = true;
+		}
+	}
 	close(ffd);
 	if (rc != 0) {
 		printf("QTEE_PROBE_FAIL: ioctl RC=%d (%s)\n", rc, strerror(errno));
@@ -289,6 +358,9 @@ cmd_probe_qtee_ex(bool verbose)
 			    (int)qc.smcinvoke_probe_rc, (unsigned)(uint32_t)qc.smcinvoke_probe_rc,
 			    rw_fp_qtee_rc_name_local(qc.smcinvoke_probe_rc),
 			    (int)qc.smcinvoke_probe_a1, (unsigned)qc.smcinvoke_probe_a2);
+		}
+		if (have_sv) {
+			print_qtee_services_line(&sv);
 		}
 	}
 	return 0;
@@ -718,6 +790,9 @@ main(int argc, char **argv)
 	if (strcmp(cmd, "probe-qtee-diag") == 0) {
 		return cmd_probe_qtee_ex(true);
 	}
+	if (strcmp(cmd, "probe-qtee-services") == 0) {
+		return cmd_probe_qtee_services();
+	}
 	if (strcmp(cmd, "fp-f2-status") == 0) {
 		struct rw_bio_ufp_state ust;
 		(void)load_ufp_state(&ust);
@@ -960,6 +1035,6 @@ main(int argc, char **argv)
 		close(fd);
 		return got_hold ? 0 : 1;
 	}
-	printf("Usage: redwood_bio_ctl <status|doctor|anisette|test-anisette|probe-front|enroll-face|verify-face|unlock-face|unlock-ufp|probe-qtee|fp-f2-status|clear-face|test-ufp|mode|lockscreen>\n");
+	printf("Usage: redwood_bio_ctl <status|doctor|anisette|test-anisette|probe-front|enroll-face|verify-face|unlock-face|unlock-ufp|probe-qtee|probe-qtee-diag|probe-qtee-services|fp-f2-status|clear-face|test-ufp|mode|lockscreen>\n");
 	return 2;
 }

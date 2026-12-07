@@ -132,6 +132,7 @@ VALID_PROFILES = (
     "v58w10-live-baseline",
     "v58w11-live-baseline",
     "v58w13-live-baseline",
+    "v58w14-live-baseline",
     "qtee-smc64-probed",
     "qtee-client-env-ok",
 )
@@ -152,6 +153,7 @@ VALID_SERIAL_PROFILES = (
     "serial-v58w10-live",
     "serial-v58w11-live",
     "serial-v58w13-live",
+    "serial-v58w14-live",
 )
 
 EXPECTED_SMCINVOKE_ID = 0x32000600
@@ -254,6 +256,7 @@ RE_FP_PROBE = re.compile(
     r"spi_clk=(?P<clk_en>\d+)/(?P<clk_dis>\d+))?"
     r"(?:\s+qtee_probe=\(m=(?P<qp_m>\d+),rc=(?P<qp_rc>-?\d+)(?:,a1=(?P<qp_a1>-?\d+),a2=0x(?P<qp_a2>[0-9a-fA-F]+))?\))?"
     r"(?:\s+qtee_hs=\(env=(?P<qhs_env>\d+),(?:ver=(?P<qhs_ver>\d+\.\d+\.\d+)|dir=(?P<qhs_dir>-?\d+/-?\d+),shmc=(?P<qhs_shmc>-?\d+)),rel=(?P<qhs_rel>\d+),shm=(?P<qhs_shm_used>\d+)/(?P<qhs_shm_del>\d+)\))?"
+    r"(?:\s+qtee_svc=\(m=(?P<qsv_m>\d+),q7a=(?P<qsv_q7a>\d+)/(?P<qsv_q7a_rc>-?\d+),ac97=(?P<qsv_ac97>\d+)/(?P<qsv_ac97_rc>-?\d+),al3=(?P<qsv_al3>\d+)/(?P<qsv_al3_rc>-?\d+),u82=(?P<qsv_u82>\d+)/(?P<qsv_u82_rc>-?\d+),gf=(?P<qsv_gf_res>\d+):(?P<qsv_gf_arch>\d+)/(?P<qsv_gf_rc>-?\d+),rel=(?P<qsv_rel>\d+)/(?P<qsv_open>\d+),shm=(?P<qsv_shm_used>\d+)/(?P<qsv_shm_del>\d+)\))?"
 )
 
 RE_GPS_PROBE = re.compile(
@@ -403,6 +406,23 @@ def parse_fp_probe(text: str) -> dict[str, Any] | None:
         out["qtee_hs_rel"] = int(m.group("qhs_rel"))
         out["qtee_hs_shm_used"] = int(m.group("qhs_shm_used"))
         out["qtee_hs_shm_del"] = int(m.group("qhs_shm_del"))
+    if m.group("qsv_m") is not None:
+        out["qtee_svc_m"] = int(m.group("qsv_m"))
+        out["qtee_svc_q7a"] = int(m.group("qsv_q7a"))
+        out["qtee_svc_q7a_rc"] = int(m.group("qsv_q7a_rc"))
+        out["qtee_svc_ac97"] = int(m.group("qsv_ac97"))
+        out["qtee_svc_ac97_rc"] = int(m.group("qsv_ac97_rc"))
+        out["qtee_svc_al3"] = int(m.group("qsv_al3"))
+        out["qtee_svc_al3_rc"] = int(m.group("qsv_al3_rc"))
+        out["qtee_svc_u82"] = int(m.group("qsv_u82"))
+        out["qtee_svc_u82_rc"] = int(m.group("qsv_u82_rc"))
+        out["qtee_svc_gf_res"] = int(m.group("qsv_gf_res"))
+        out["qtee_svc_gf_arch"] = int(m.group("qsv_gf_arch"))
+        out["qtee_svc_gf_rc"] = int(m.group("qsv_gf_rc"))
+        out["qtee_svc_released"] = int(m.group("qsv_rel"))
+        out["qtee_svc_opened"] = int(m.group("qsv_open"))
+        out["qtee_svc_shm_used"] = int(m.group("qsv_shm_used"))
+        out["qtee_svc_shm_del"] = int(m.group("qsv_shm_del"))
     return out
 
 
@@ -716,6 +736,19 @@ def verify_capture(
                     f"env={fp['qtee_hs_env']} ver={fp.get('qtee_hs_ver', 'n/a')} "
                     f"rel={fp['qtee_hs_rel']} shm={fp['qtee_hs_shm_used']}/{fp['qtee_hs_shm_del']}",
                 )
+            if "qtee_svc_opened" in fp:
+                svc_leak_ok = (
+                    fp["qtee_svc_released"] == fp["qtee_svc_opened"]
+                    and fp["qtee_svc_shm_del"] == 1
+                )
+                add_check(
+                    "fp_probe_qtee_svc_zero_leak",
+                    svc_leak_ok,
+                    f"m={fp['qtee_svc_m']} q7a={fp['qtee_svc_q7a']} ac97={fp['qtee_svc_ac97']} "
+                    f"gf={fp['qtee_svc_gf_res']}:{fp['qtee_svc_gf_arch']} "
+                    f"rel={fp['qtee_svc_released']}/{fp['qtee_svc_opened']} "
+                    f"shm={fp['qtee_svc_shm_used']}/{fp['qtee_svc_shm_del']}",
+                )
 
     # ---- 4. GNSS hw.nx789j_gps_probe validation ----
     gps = parse_gps_probe(gps_probe_text) if gps_probe_text else None
@@ -887,6 +920,41 @@ def verify_capture(
                       f"s2=0x{gps.get('stage2_supp_mask', 0):x} smc={qtee['smcinvoke_avail'] if qtee else None} "
                       f"shm={qtee['shm_bridge_avail'] if qtee else None} "
                       f"probe=({qtee.get('probe_method') if qtee else None},{qtee.get('probe_rc') if qtee else None})")
+        elif expect_profile == "v58w14-live-baseline":
+            # Verbatim live NX789J SM8750 v58-wave14 hardware milestone (20261207-142637, #1332):
+            #   FIRST LIVE SM8750 QTEE v5.2.0 client_env handshake PASS:
+            #   probe(m=8,rc=0,a1=2,a2=0x5200), qtee_hs=(env=2,ver=5.2.0,rel=1,shm=0/1),
+            #   GPS ro_ok_online loc=1(0:120,v2.0), lun5_touched=0, sep_apple_pay=0, 37/0 PASS.
+            fp_hs = parsed.get("fp_probe") or {}
+            w14_ok = (
+                gps["state"] == "ro_ok_online"
+                and gps["subsys"] == "bound"
+                and gps["loc_found"] == 1
+                and gps["cdfw"] == 1
+                and gps["slim"] == 1
+                and gps["lun5_touched"] == 0
+                and gps["ro_off"] == 0
+                and gps.get("ro_supp_mask") == 0x1F
+                and gps.get("stage2_supp_mask") == 0x3F
+                and qtee is not None
+                and qtee["smcinvoke_avail"] == 1
+                and qtee["shm_bridge_avail"] == 1
+                and qtee["sep_apple_pay"] == 0
+                and qtee.get("probe_method") == 8
+                and qtee.get("probe_rc") == 0
+                and qtee.get("probe_a1") == 2
+                and qtee.get("probe_a2") == 0x5200
+                and fp_hs.get("qtee_hs_env") == 2
+                and fp_hs.get("qtee_hs_ver") == "5.2.0"
+                and fp_hs.get("qtee_hs_rel") == 1
+                and fp_hs.get("qtee_hs_shm_used") == 0
+                and fp_hs.get("qtee_hs_shm_del") == 1
+            )
+            add_check("profile_v58w14_live_qtee_v520_handshake_and_gps_online", w14_ok,
+                      f"state={gps['state']} m={qtee.get('probe_method') if qtee else None} "
+                      f"rc={qtee.get('probe_rc') if qtee else None} env={fp_hs.get('qtee_hs_env')} "
+                      f"ver={fp_hs.get('qtee_hs_ver')} rel={fp_hs.get('qtee_hs_rel')} "
+                      f"shm={fp_hs.get('qtee_hs_shm_used')}/{fp_hs.get('qtee_hs_shm_del')}")
         elif expect_profile == "v58w9-target-online":
             # Wave 16-19 target hardware profile: QTEE V2 SMC64 0x72000602 ALIVE (m=1..9, rc not -1/-4)
             # + live SM8750 QMI LOC v2.0 promoted cleanly from ro_ok_offline -> ro_ok_online with ro_diag telemetry.
@@ -1239,6 +1307,28 @@ def _make_fixture(profile: str) -> dict[str, str]:
             "gnssd_diag": gnssd_base.format(loc=1, s2=0, fix=0)
             + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.55/2.50 tunnel_max_step=6.14m",
         }
+    if profile == "v58w14-live-baseline":
+        # Verbatim live NX789J SM8750 v58-wave14 hardware milestone (20261207-142637, #1332):
+        #   FIRST live QTEE v5.2.0 client_env direct lowdma handshake: probe(m=8,rc=0,a1=2,a2=0x5200),
+        #   qtee_hs=(env=2,ver=5.2.0,rel=1,shm=0/1), GPS ro_ok_online loc=1(0:120,v2.0), lun5=0, sep=0.
+        q = qtee_base.format(smc=1, shm=1, en=0, dis=0) + " probe(m=8,rc=0,a1=2,a2=0x5200)"
+        return {
+            "probe_qtee": q,
+            "fp_f2_status": f2_base.format(optin="off", strikes=0, locked=0, ver=0) + q,
+            "fp_probe": fp_probe_base.format(pwr="off", smc=1, shm=1, en=0, dis=0).replace("dbv=0x3ff", "dbv=0x0")
+            + " qtee_probe=(m=8,rc=0,a1=2,a2=0x5200) qtee_hs=(env=2,ver=5.2.0,rel=1,shm=0/1)",
+            "gps_probe": (
+                "state=ro_ok_online subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro "
+                "loc=1(0:120,v2.0) cdfw=1 slim=1 dms_op=-1 ro(tx=0x1f,resp=0x17,ind=0x7,off=0x0) "
+                "supp=22B(ss=1) lock=mt(3) opmode=standalone(4) nmea=0x0 "
+                "orbits=0/0(valid=0h,xtra=0/0) assist(utc=0,pos=0) "
+                "eng=unk s2=0 rx=8/0 tx=5/0 fix=0/0 ttff=0ms areq=0 xto=0 "
+                "pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=0/4,drop=0) "
+                "ro_diag(supp=0x1f,s2=0x3f,e3=3,i3=-1,e4=0,i4=-1)"
+            ),
+            "gnssd_diag": gnssd_base.format(loc=1, s2=0, fix=0)
+            + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.55/2.50 tunnel_max_step=6.14m",
+        }
     if profile == "qtee-client-env-ok":
         # Wave 19 target SM8750 QTEE read-only client_env + FeatureVersions(2033) 5.2.0 + RELEASE handshake
         q = qtee_base.format(smc=1, shm=1, en=0, dis=0) + " probe(m=8,rc=0,a1=2,a2=0x5200)"
@@ -1301,6 +1391,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         "v58w10-live-baseline",
         "v58w11-live-baseline",
         "v58w13-live-baseline",
+        "v58w14-live-baseline",
         "qtee-smc64-probed",
         "qtee-client-env-ok",
     )
@@ -1380,6 +1471,10 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
     t8 = _make_fixture("qtee-client-env-ok")
     t8["fp_probe"] = t8["fp_probe"].replace("rel=1,shm=0/1", "rel=0,shm=1/0")
     tamper_cases.append(("tamper_qtee_hs_obj_leak", t8, "qtee-client-env-ok"))
+
+    t9 = _make_fixture("v58w14-live-baseline")
+    t9["fp_probe"] = t9["fp_probe"] + " qtee_svc=(m=8,q7a=1/0,ac97=1/0,al3=1/0,u82=0/-96,gf=0:0/10,rel=2/3,shm=0/1)"
+    tamper_cases.append(("tamper_qtee_svc_handle_leak", t9, "v58w14-live-baseline"))
 
     neg_results: dict[str, str] = {}
     for name, fx, prof in tamper_cases:
@@ -3082,6 +3177,23 @@ def _make_serial_fixture(profile: str) -> str:
             "redwood_bio[storekitd]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
             "redwood_bio[appstored]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
         ]) + "\n"
+    if profile == "serial-v58w14-live":
+        # Verbatim desensitized real-silicon v58-wave14 COM6 boot excerpt (20261207-142637, 6/6 PASS)
+        return "\n".join([
+            "MiniAppleKeyStore: started (crypto_selftest=PASS, kdf=argon2id 16384KiB x2, path=/private/var/hakios-keybag)",
+            "MiniAppleCredentialManager: started (DRCS v2 passcode-only, max_ctx=64)",
+            "redwood-gps: /dev/redwood-gps ready (qmi_loc=svc16, lun5_writes=0)",
+            "redwood-fp: /dev/redwood-fp ready (phase=F1, tz_spi=exclusive, boot_off=1)",
+            'mpss-m1:   rmtfs OPEN "/boot/modem_fs1" -> caller=1 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+            'mpss-m1:   rmtfs OPEN "/boot/modem_fs2" -> caller=2 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+            "redwood_ne[nehelper]: armed opt-in NEUserNotification hook (flag=1)",
+            "mpss-m1:   QRTR NEW_SERVER svc=16 v2.0 @ node 0 port 120",
+            "[redwood26-location] locationd ready (pid=47, loc_en=1, wifi_loc=1, wifi_svc=1)",
+            "redwood_bio[amsaccountsd]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+            "redwood_bio[storekitd]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+            "redwood_bio[itunesstored]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+            "redwood_bio[appstored]: armed opt-in LAContext bridge (6 hooks, active_mode=0)",
+        ]) + "\n"
     raise ValueError(f"Unknown serial fixture profile: {profile}")
 
 
@@ -3096,6 +3208,7 @@ def run_offline_serial_suite(fixture: str) -> dict[str, Any]:
         "serial-v58w10-live",
         "serial-v58w11-live",
         "serial-v58w13-live",
+        "serial-v58w14-live",
     )
     results: dict[str, Any] = {}
     all_ok = True
@@ -3715,6 +3828,11 @@ def run_offline_diff_suite() -> dict[str, Any]:
         fx_w13_live["probe_qtee"], fx_w13_live["fp_f2_status"], fx_w13_live["gps_probe"],
         fx_w13_live["fp_probe"], fx_w13_live["gnssd_diag"], expect_profile="v58w13-live-baseline",
     )
+    fx_w14_live = _make_fixture("v58w14-live-baseline")
+    rep_w14_live = verify_capture(
+        fx_w14_live["probe_qtee"], fx_w14_live["fp_f2_status"], fx_w14_live["gps_probe"],
+        fx_w14_live["fp_probe"], fx_w14_live["gnssd_diag"], expect_profile="v58w14-live-baseline",
+    )
     fx_qtee_ce = _make_fixture("qtee-client-env-ok")
     rep_qtee_ce = verify_capture(
         fx_qtee_ce["probe_qtee"], fx_qtee_ce["fp_f2_status"], fx_qtee_ce["gps_probe"],
@@ -3737,6 +3855,7 @@ def run_offline_diff_suite() -> dict[str, Any]:
         ("diff-v58w9-live-to-v58w10-live", rep_w9_live, rep_w10_live),
         ("diff-v58w10-live-to-v58w11-live", rep_w10_live, rep_w11_live),
         ("diff-v58w11-live-to-v58w13-live", rep_w11_live, rep_w13_live),
+        ("diff-v58w13-live-to-v58w14-live", rep_w13_live, rep_w14_live),
         ("diff-v58w13-live-to-w14-client-env", rep_w13_live, rep_qtee_ce),
         ("diff-v58w9-live-to-v58w10-target", rep_w9_live, rep_w9_tgt),
         ("diff-series-indoor-outdoor", base_series, cur_series),
@@ -4357,20 +4476,36 @@ def compute_bio_gnss_trend(
     return out_trend
 
 
+CSV_FORMULA_TRIGGERS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(val: Any) -> Any:
+    """RFC-4180 + OWASP CSV formula-injection defense for string cells (preserves numeric/bool scalars)."""
+    if val is None:
+        return ""
+    if isinstance(val, (int, float, bool)):
+        return val
+    s = str(val).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    stripped = s.lstrip(" \t")
+    if s and (s[0] in CSV_FORMULA_TRIGGERS or (stripped and stripped[0] in ("=", "+", "-", "@"))):
+        return "'" + s
+    return s
+
+
 def render_trend_csv(verdict: dict[str, Any]) -> str:
-    """Render pure-LF RFC-4180 CSV ledger from a `nx789j.bio_gnss.trend.v1` verdict (Wave 17)."""
+    """Render pure-LF RFC-4180 CSV ledger with formula-injection defense from `nx789j.bio_gnss.trend.v1` (Wave 17-20)."""
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(TREND_CSV_COLUMNS)
     for row in verdict.get("rows") or []:
         if not isinstance(row, dict):
             continue
-        writer.writerow(["" if row.get(col) is None else row.get(col) for col in TREND_CSV_COLUMNS])
+        writer.writerow([_sanitize_csv_cell(row.get(col)) for col in TREND_CSV_COLUMNS])
     return buf.getvalue().replace("\r\n", "\n").replace("\r", "\n")
 
 
 def run_offline_trend_suite() -> dict[str, Any]:
-    """Deterministic multi-wave Bio+GNSS trend & 8-guard negative regression suite (`trend-all`, Wave 19)."""
+    """Deterministic multi-wave Bio+GNSS trend & 9-guard negative regression suite (`trend-all`, Wave 20)."""
     def mk_single(prof: str) -> dict[str, Any]:
         fx = _make_fixture(prof)
         return verify_capture(
@@ -4384,10 +4519,21 @@ def run_offline_trend_suite() -> dict[str, Any]:
     rep_w10_live = mk_single("v58w10-live-baseline")
     rep_w11_live = mk_single("v58w11-live-baseline")
     rep_w13_live = mk_single("v58w13-live-baseline")
+    rep_w14_live = mk_single("v58w14-live-baseline")
     rep_w9 = mk_single("v58w9-target-online")
-    rep_fix = mk_single("gps-fix")
+    # Preserve real SM8750 QTEE v5.2.0 client_env handshake in the post-w14 outdoor fix target
+    fx_fix_w15 = _make_fixture("gps-fix")
+    fx_fix_w15["probe_qtee"] = fx_fix_w15["probe_qtee"] + " probe(m=8,rc=0,a1=2,a2=0x5200)"
+    fx_fix_w15["fp_f2_status"] = fx_fix_w15["fp_f2_status"] + " probe(m=8,rc=0,a1=2,a2=0x5200)"
+    fx_fix_w15["fp_probe"] = (
+        fx_fix_w15["fp_probe"] + " qtee_probe=(m=8,rc=0,a1=2,a2=0x5200) qtee_hs=(env=2,ver=5.2.0,rel=1,shm=0/1)"
+    )
+    rep_fix = verify_capture(
+        fx_fix_w15["probe_qtee"], fx_fix_w15["fp_f2_status"], fx_fix_w15["gps_probe"],
+        fx_fix_w15["fp_probe"], fx_fix_w15["gnssd_diag"], expect_profile="gps-fix",
+    )
 
-    # 1. Primary 7-wave SM8750 real silicon chain (w6 -> w7 -> w9 -> w10 -> w11 -> w13 live) -> w14 outdoor fix
+    # 1. Primary 8-wave SM8750 real silicon chain (w6 -> w7 -> w9 -> w10 -> w11 -> w13 -> w14 live) -> w15 outdoor fix
     tr_live = compute_bio_gnss_trend([
         ("v58-wave6-live", rep_w6),
         ("v58-wave7-live", rep_w7),
@@ -4395,7 +4541,8 @@ def run_offline_trend_suite() -> dict[str, Any]:
         ("v58-wave10-live", rep_w10_live),
         ("v58-wave11-live", rep_w11_live),
         ("v58-wave13-live", rep_w13_live),
-        ("v58-wave14-fix", rep_fix),
+        ("v58-wave14-live", rep_w14_live),
+        ("v58-wave15-fix", rep_fix),
     ])
 
     # 2. Multi-wave soak evolution (series.v1)
@@ -4536,6 +4683,28 @@ def run_offline_trend_suite() -> dict[str, Any]:
         else:
             total_failed += 1
             all_ok = False
+
+    # Negative Guard 9 (Wave 20): RFC-4180 CSV formula-injection neutralization + QTEE client_env regression check
+    tr_formula = compute_bio_gnss_trend([
+        ("=CMD|'/C calc'!A0", rep_w13_live),
+        ("@SUM(A1:A2)", rep_w14_live),
+    ])
+    csv_formula = render_trend_csv(tr_formula)
+    f_rows = list(csv.reader(io.StringIO(csv_formula)))
+    tr_ce_lost = compute_bio_gnss_trend([("w14-live", rep_w14_live), ("w13-regressed", rep_w13_live)])
+    guard9_ok = (
+        len(f_rows) == 3
+        and f_rows[1][0].startswith("'=")
+        and f_rows[2][0].startswith("'@")
+        and tr_ce_lost["verdict"] == "FAIL"
+        and any("qtee_client_env_handshake_lost" in r for r in (tr_ce_lost.get("regressions") or []))
+    )
+    neg_results["regress_trend_csv_formula_and_qtee_env_lost"] = "CAUGHT" if guard9_ok else "MISSED"
+    if guard9_ok:
+        total_passed += 1
+    else:
+        total_failed += 1
+        all_ok = False
 
     return {
         "schema": TREND_SCHEMA,
@@ -5194,7 +5363,7 @@ def run_offline_bundle_suite() -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak/serial/diff/bundle/trend acceptance verifier (Wave 6-19)."
+        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak/serial/diff/bundle/trend acceptance verifier (Wave 6-20)."
     )
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
@@ -5212,6 +5381,7 @@ def main(argv: list[str] | None = None) -> int:
             "v58w10-live-baseline",
             "v58w11-live-baseline",
             "v58w13-live-baseline",
+            "v58w14-live-baseline",
             "v58w9-target-online",
             "qtee-smc64-probed",
             "qtee-client-env-ok",
@@ -5227,6 +5397,7 @@ def main(argv: list[str] | None = None) -> int:
             "serial-v58w10-live",
             "serial-v58w11-live",
             "serial-v58w13-live",
+            "serial-v58w14-live",
             "diff-all",
             "bundle-all",
             "trend-all",

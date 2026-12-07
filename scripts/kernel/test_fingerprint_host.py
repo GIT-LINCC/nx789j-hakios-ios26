@@ -840,6 +840,14 @@ struct mock_sm8750_qtee {
     uint32_t release_cnt;
     uint32_t next_env_id;
     uint32_t qtee_ver_raw;
+    /* Wave 20 service & resident-TA mock policy */
+    bool     allow_qseecompat;
+    bool     allow_appclient;
+    bool     allow_apploader3;
+    bool     allow_uid82;
+    bool     goodix_qsee_resident;
+    bool     goodix_ac_resident;
+    bool     inject_cb_on_ac_get;
 };
 
 static uint32_t m_rd32(const uint8_t *b, size_t off) {
@@ -943,18 +951,115 @@ static int32_t m_qtee_invoke(void *ctx, uint32_t fn_id,
     if (cxt == q->next_env_id && op == RW_FP_QTEE_CLIENT_ENV_OP_OPEN) {
         assert(counts == 0x1001u);
         assert(m_rd32(q->in_buf, 12u) == 32u && m_rd32(q->in_buf, 16u) == 4u);
-        assert(m_rd32(q->in_buf, 32u) == RW_FP_QTEE_FEATURE_VER_UID);
-        if (q->fail_feat_ver) {
+        uint32_t uid = m_rd32(q->in_buf, 32u);
+        if (uid == RW_FP_QTEE_FEATURE_VER_UID) {
+            if (q->fail_feat_ver) {
+                *resp_type_out = 0;
+                *qtee_res_out = 2; /* QCOMTEE_MSG_ERROR_INVALID */
+                return 0;
+            }
+            m_wr32(q->in_buf, 20u, 9u); /* feature_svc_id */
+            q->active_objs++;
             *resp_type_out = 0;
-            *qtee_res_out = 2; /* QCOMTEE_MSG_ERROR_INVALID */
+            *qtee_res_out = 0;
             return 0;
         }
-        m_wr32(q->in_buf, 20u, 9u); /* feature_svc_id */
+        if (uid == RW_FP_QTEE_UID_QSEECOMPAT_LOADER) {
+            if (!q->allow_qseecompat) {
+                *resp_type_out = 0;
+                *qtee_res_out = RW_FP_QTEE_MSG_ERROR_UNAVAIL;
+                return 0;
+            }
+            m_wr32(q->in_buf, 20u, 11u);
+            q->active_objs++;
+            *resp_type_out = 0;
+            *qtee_res_out = 0;
+            return 0;
+        }
+        if (uid == RW_FP_QTEE_UID_APPCLIENT) {
+            if (!q->allow_appclient) {
+                *resp_type_out = 0;
+                *qtee_res_out = RW_FP_QTEE_MSG_ERROR_UNAVAIL;
+                return 0;
+            }
+            m_wr32(q->in_buf, 20u, 12u);
+            q->active_objs++;
+            *resp_type_out = 0;
+            *qtee_res_out = 0;
+            return 0;
+        }
+        if (uid == RW_FP_QTEE_UID_APPLOADER_NATIVE) {
+            if (!q->allow_apploader3) {
+                *resp_type_out = 0;
+                *qtee_res_out = RW_FP_QTEE_MSG_ERROR_UNAVAIL;
+                return 0;
+            }
+            m_wr32(q->in_buf, 20u, 13u);
+            q->active_objs++;
+            *resp_type_out = 0;
+            *qtee_res_out = 0;
+            return 0;
+        }
+        if (uid == RW_FP_QTEE_UID_APPCLIENT_LEGACY) {
+            if (!q->allow_uid82) {
+                *resp_type_out = 0;
+                *qtee_res_out = RW_FP_QTEE_MSG_ERROR_UNAVAIL;
+                return 0;
+            }
+            m_wr32(q->in_buf, 20u, 14u);
+            q->active_objs++;
+            *resp_type_out = 0;
+            *qtee_res_out = 0;
+            return 0;
+        }
+        *resp_type_out = 0;
+        *qtee_res_out = RW_FP_QTEE_MSG_ERROR_UNAVAIL;
+        return 0;
+    }
+    if (cxt == 11u) {
+        /* Strictly read-only: IQSEEComCompatAppLoader MUST ONLY invoke lookupApp (op=2), NEVER load (0/1)! */
+        assert(op == RW_FP_QTEE_OP_QSEECOMPAT_LOOKUP_APP && counts == 0x1011u);
+        assert(m_rd32(q->in_buf, 12u) == 40u && m_rd32(q->in_buf, 16u) == 8u);
+        assert(memcmp(q->in_buf + 40u, "goodixfp", 8u) == 0);
+        if (!q->goodix_qsee_resident) {
+            *resp_type_out = 0;
+            *qtee_res_out = 10; /* ERROR_APP_NOT_FOUND */
+            return 0;
+        }
+        uint32_t ob_off = m_rd32(q->in_buf, 20u);
+        assert(ob_off == 80u && m_rd32(q->in_buf, 24u) == 4u);
+        m_wr32(q->in_buf, ob_off, 2u); /* 64-bit TA architecture */
+        m_wr32(q->in_buf, 28u, 21u);   /* resident goodixfp handle */
         q->active_objs++;
         *resp_type_out = 0;
         *qtee_res_out = 0;
         return 0;
     }
+    if (cxt == 12u) {
+        /* Strictly read-only: IAppClient::getAppObject (op=0) */
+        assert(op == RW_FP_QTEE_OP_APPCLIENT_GET_APP_OBJ && counts == 0x1001u);
+        assert(m_rd32(q->in_buf, 12u) == 32u && m_rd32(q->in_buf, 16u) == 8u);
+        assert(memcmp(q->in_buf + 32u, "goodixfp", 8u) == 0);
+        if (q->inject_cb_on_ac_get) {
+            m_wr32(q->out_buf, 0u, 0u);
+            m_wr32(q->out_buf, 4u, 0x80000002u);
+            *resp_type_out = RW_FP_QTEE_RESULT_INBOUND_REQ;
+            *qtee_res_out = 0;
+            return 0;
+        }
+        if (!q->goodix_ac_resident) {
+            *resp_type_out = 0;
+            *qtee_res_out = 10; /* IAppClient_ERROR_APP_NOT_FOUND */
+            return 0;
+        }
+        m_wr32(q->in_buf, 20u, 22u);
+        q->active_objs++;
+        *resp_type_out = 0;
+        *qtee_res_out = 0;
+        return 0;
+    }
+    /* CAppLoader (13) and legacy uid82 (14) MUST NEVER have any non-RELEASE op invoked! */
+    assert(cxt != 13u && cxt != 14u);
     if (cxt == 9u && op == RW_FP_QTEE_FEATURE_VER_OP_GET) {
         assert(counts == 0x0011u);
         assert(m_rd32(q->in_buf, 12u) == 32u && m_rd32(q->in_buf, 16u) == 4u);
@@ -1010,6 +1115,14 @@ static bool w19_scm_avail(void *ctx, uint32_t fn_id) {
 static bool w19_scm_handshake(void *ctx, bool allow_shm, struct rw_fp_qtee_hs_result *out) {
     struct mock_w19_hw_ctx *c = (struct mock_w19_hw_ctx *)ctx;
     return rw_fp_qtee_run_handshake(&k_mock_qtee_tr, c->qtee,
+        c->qtee->in_buf, c->qtee->in_pa,
+        c->qtee->out_buf, c->qtee->out_pa,
+        RW_FP_QTEE_MSG_BUF_SIZE, allow_shm, out);
+}
+
+static bool w20_scm_probe_services(void *ctx, bool allow_shm, struct redwood_fp_qtee_services *out) {
+    struct mock_w19_hw_ctx *c = (struct mock_w19_hw_ctx *)ctx;
+    return rw_fp_qtee_run_service_probe(&k_mock_qtee_tr, c->qtee,
         c->qtee->in_buf, c->qtee->in_pa,
         c->qtee->out_buf, c->qtee->out_pa,
         RW_FP_QTEE_MSG_BUF_SIZE, allow_shm, out);
@@ -1133,6 +1246,101 @@ static void test_wave19_qtee_client_env_and_shm_handshake(void) {
     printf("WAVE19_QTEE_CLIENT_ENV_HANDSHAKE_PASS\n");
 }
 
+static void test_wave20_qtee_service_probe_ro(void) {
+    assert(sizeof(struct redwood_fp_qtee_services) == 64u);
+
+    struct rw_fp_hw_ops ops = k_mock_ops;
+    ops.scm_is_call_avail       = w19_scm_avail;
+    ops.scm_qtee_handshake      = w19_scm_handshake;
+    ops.scm_qtee_probe_services = w20_scm_probe_services;
+
+    struct mock_sm8750_qtee q;
+    struct mock_w19_hw_ctx hctx;
+    struct rw_fp_state st;
+    struct redwood_fp_qtee_services sv;
+    char pbuf[768];
+
+    /* 1. Direct <4 GiB lowdma: 0x7a + 0x97 + 0x03 avail, 0x82 unavail, goodixfp resident (64-bit) */
+    memset(&q, 0, sizeof(q));
+    q.in_pa = 0xB9A08000ULL; q.out_pa = 0xB9A09000ULL;
+    q.next_env_id = 2u;
+    q.allow_qseecompat = true; q.allow_appclient = true; q.allow_apploader3 = true; q.allow_uid82 = false;
+    q.goodix_qsee_resident = true; q.goodix_ac_resident = true;
+    hctx.qtee = &q; hctx.shm_avail = true;
+    rw_fp_state_reset(&st);
+    rw_fp_probe_qtee_services(&st, &ops, &hctx, &sv);
+    assert(sv.abi_version == 1u && sv.probed == 1u && sv.method == RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_DIRECT);
+    assert((sv.flags & RW_FP_QTEE_SVC_FLAG_OK) != 0u);
+    assert((sv.flags & RW_FP_QTEE_SVC_FLAG_QSEECOMPAT_AVAIL) != 0u && sv.qseecompat_rc == 0);
+    assert((sv.flags & RW_FP_QTEE_SVC_FLAG_APPCLIENT_AVAIL) != 0u && sv.appclient_rc == 0);
+    assert((sv.flags & RW_FP_QTEE_SVC_FLAG_APPLOADER3_AVAIL) != 0u && sv.apploader3_rc == 0);
+    assert((sv.flags & RW_FP_QTEE_SVC_FLAG_UID82_AVAIL) == 0u && sv.uid82_rc == RW_FP_QTEE_MSG_ERROR_UNAVAIL);
+    assert((sv.flags & RW_FP_QTEE_SVC_FLAG_GOODIX_QSEE_RES) != 0u && sv.goodix_arch == 2u && sv.goodix_lookup_rc == 0);
+    assert((sv.flags & RW_FP_QTEE_SVC_FLAG_GOODIX_AC_RES) != 0u && sv.appclient_goodix_rc == 0);
+    assert((sv.flags & RW_FP_QTEE_SVC_FLAG_USED_SHM) == 0u && sv.shm_deleted_ok == 1u);
+    assert(sv.handles_opened == 6u && sv.handles_released == 6u && sv.all_released_ok == 1u);
+    assert(q.active_objs == 0u && q.release_cnt == 6u && q.shm_create_cnt == 0u);
+    assert(rw_fp_format_probe(&st, pbuf, sizeof(pbuf)) > 80u);
+    assert(strstr(pbuf, "qtee_svc=(m=8,q7a=1/0,ac97=1/0,al3=1/0,u82=0/-96,gf=1:2/0,rel=6/6,shm=0/1)") != NULL);
+
+    /* Caching idempotency: second call returns cached result with 0 extra SMCs */
+    uint32_t inv_before = q.invoke_cnt;
+    struct redwood_fp_qtee_services sv_cached;
+    rw_fp_probe_qtee_services(&st, &ops, &hctx, &sv_cached);
+    assert(q.invoke_cnt == inv_before && memcmp(&sv, &sv_cached, sizeof(sv)) == 0);
+
+    /* 2. goodixfp NOT loaded in TZ (ERROR_APP_NOT_FOUND=10): zero loading, 0 leaks */
+    memset(&q, 0, sizeof(q));
+    q.in_pa = 0xB9A08000ULL; q.out_pa = 0xB9A09000ULL;
+    q.next_env_id = 3u;
+    q.allow_qseecompat = true; q.allow_appclient = true; q.allow_apploader3 = false; q.allow_uid82 = false;
+    q.goodix_qsee_resident = false; q.goodix_ac_resident = false;
+    hctx.qtee = &q;
+    rw_fp_state_reset(&st);
+    rw_fp_probe_qtee_services(&st, &ops, &hctx, &sv);
+    assert((sv.flags & RW_FP_QTEE_SVC_FLAG_OK) != 0u);
+    assert((sv.flags & RW_FP_QTEE_SVC_FLAG_QSEECOMPAT_AVAIL) != 0u);
+    assert((sv.flags & RW_FP_QTEE_SVC_FLAG_GOODIX_QSEE_RES) == 0u && sv.goodix_arch == 0u && sv.goodix_lookup_rc == 10);
+    assert((sv.flags & RW_FP_QTEE_SVC_FLAG_GOODIX_AC_RES) == 0u && sv.appclient_goodix_rc == 10);
+    assert(sv.handles_opened == 3u && sv.handles_released == 3u && sv.all_released_ok == 1u && q.active_objs == 0u);
+
+    /* 3. Direct denied (0x80000001) -> paired SHM_BRIDGE_CREATE + DELETE fallback (method=9), 0 leaks */
+    memset(&q, 0, sizeof(q));
+    q.in_pa = 0xB9A08000ULL; q.out_pa = 0xB9A09000ULL;
+    q.require_shm = true; q.next_env_id = 4u;
+    q.allow_qseecompat = true; q.allow_appclient = false; q.goodix_qsee_resident = false;
+    assert(rw_fp_qtee_run_service_probe(&k_mock_qtee_tr, &q, q.in_buf, q.in_pa, q.out_buf, q.out_pa, 4096u, true, &sv));
+    assert(sv.method == RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_SHM && (sv.flags & RW_FP_QTEE_SVC_FLAG_USED_SHM) != 0u);
+    assert(sv.handles_opened == 2u && sv.handles_released == 2u && sv.all_released_ok == 1u);
+    assert(sv.shm_deleted_ok == 1u && q.shm_create_cnt == 2u && q.shm_delete_cnt == 2u && !q.shm_in_active && !q.shm_out_active);
+    assert(q.active_objs == 0u);
+
+    /* 4. INBOUND_REQ_NEEDED (3) during IAppClient::getAppObject (taautoload attempt) -> CB_RSP(-96) unwind, 0 leaks */
+    memset(&q, 0, sizeof(q));
+    q.in_pa = 0xB9A08000ULL; q.out_pa = 0xB9A09000ULL;
+    q.next_env_id = 5u;
+    q.allow_qseecompat = true; q.allow_appclient = true; q.inject_cb_on_ac_get = true;
+    assert(rw_fp_qtee_run_service_probe(&k_mock_qtee_tr, &q, q.in_buf, q.in_pa, q.out_buf, q.out_pa, 4096u, true, &sv));
+    assert(q.cb_rsp_cnt >= 1u && sv.appclient_goodix_rc == RW_FP_QTEE_MSG_ERROR_UNAVAIL);
+    assert(sv.handles_opened == 3u && sv.handles_released == 3u && sv.all_released_ok == 1u && q.active_objs == 0u);
+
+    /* 5. Partial SHM_BRIDGE_CREATE failure: 1st bridge STILL deleted cleanly */
+    memset(&q, 0, sizeof(q));
+    q.in_pa = 0xB9A08000ULL; q.out_pa = 0xB9A09000ULL;
+    q.require_shm = true; q.fail_second_shm_create = true;
+    assert(!rw_fp_qtee_run_service_probe(&k_mock_qtee_tr, &q, q.in_buf, q.in_pa, q.out_buf, q.out_pa, 4096u, true, &sv));
+    assert(q.shm_create_cnt == 2u && q.shm_delete_cnt == 1u && !q.shm_in_active && !q.shm_out_active && sv.shm_deleted_ok == 1u);
+
+    /* 6. Strict DMA boundary guards (<4 GiB, 4K aligned, non-overlap, >=4K size): 0 SMCs issued */
+    memset(&q, 0, sizeof(q));
+    assert(!rw_fp_qtee_run_service_probe(&k_mock_qtee_tr, &q, q.in_buf, 0x100000000ULL, q.out_buf, 0xB9A09000ULL, 4096u, true, &sv));
+    assert(!rw_fp_qtee_run_service_probe(&k_mock_qtee_tr, &q, q.in_buf, 0xB9A08000ULL, q.out_buf, 0xB9A08000ULL, 4096u, true, &sv));
+    assert(!rw_fp_qtee_run_service_probe(&k_mock_qtee_tr, &q, q.in_buf, 0xB9A08000ULL, q.out_buf, 0xB9A09000ULL, 1024u, true, &sv));
+    assert(q.invoke_cnt == 0u && q.shm_create_cnt == 0u);
+
+    printf("WAVE20_QTEE_SERVICE_PROBE_RO_PASS\n");
+}
+
 int main(void) {
     test_dts_caps_and_ufp_geometry();
     test_gpio_tz_boundary_and_hbm_burnin_guard();
@@ -1143,6 +1351,7 @@ int main(void) {
     test_wave16_qtee_ext_arg_v2_probe();
     test_wave18_qtee_0x80000001_and_lowdma_probe();
     test_wave19_qtee_client_env_and_shm_handshake();
+    test_wave20_qtee_service_probe_ro();
     printf("FP_HOST_C_TESTS_ALL_PASS\n");
     return 0;
 }
@@ -1221,11 +1430,28 @@ static int32_t ts_qtee_invoke(void *ctx, uint32_t fn_id,
         uint32_t eid = 2u;
         memcpy(h->in_buf + 20u, &eid, 4u);
     } else if (cxt == 2u && op == RW_FP_QTEE_CLIENT_ENV_OP_OPEN) {
-        uint32_t sid = 9u;
+        uint32_t uid = 0u;
+        memcpy(&uid, h->in_buf + 32u, 4u);
+        uint32_t sid = (uid == RW_FP_QTEE_FEATURE_VER_UID) ? 9u :
+                       (uid == RW_FP_QTEE_UID_QSEECOMPAT_LOADER) ? 11u :
+                       (uid == RW_FP_QTEE_UID_APPCLIENT) ? 12u : 0u;
+        if (sid == 0u) {
+            *resp_type_out = 0;
+            *qtee_res_out = RW_FP_QTEE_MSG_ERROR_UNAVAIL;
+            return 0;
+        }
         memcpy(h->in_buf + 20u, &sid, 4u);
     } else if (cxt == 9u && op == RW_FP_QTEE_FEATURE_VER_OP_GET) {
         uint32_t ver = (5u << 22) | (2u << 12) | 0u;
         memcpy(h->in_buf + 40u, &ver, 4u);
+    } else if (cxt == 11u && op == RW_FP_QTEE_OP_QSEECOMPAT_LOOKUP_APP) {
+        *resp_type_out = 0;
+        *qtee_res_out = 10; /* ERROR_APP_NOT_FOUND */
+        return 0;
+    } else if (cxt == 12u && op == RW_FP_QTEE_OP_APPCLIENT_GET_APP_OBJ) {
+        *resp_type_out = 0;
+        *qtee_res_out = 10; /* ERROR_APP_NOT_FOUND */
+        return 0;
     }
     *resp_type_out = 0;
     *qtee_res_out = 0;
@@ -1244,6 +1470,14 @@ static bool ts_scm_handshake(void *ctx, bool allow_shm, struct rw_fp_qtee_hs_res
         RW_FP_QTEE_MSG_BUF_SIZE, allow_shm, out);
 }
 
+static bool ts_scm_probe_services(void *ctx, bool allow_shm, struct redwood_fp_qtee_services *out) {
+    struct tsan_fp_hw *h = (struct tsan_fp_hw *)ctx;
+    h->probe_calls++;
+    return rw_fp_qtee_run_service_probe(&k_tsan_qtee_tr, h,
+        h->in_buf, 0xB9A08000ULL, h->out_buf, 0xB9A09000ULL,
+        RW_FP_QTEE_MSG_BUF_SIZE, allow_shm, out);
+}
+
 static const struct rw_fp_hw_ops k_tsan_hw_ops = {
     .gpio_set_pwr             = ts_set_pwr,
     .gpio_set_rst             = ts_set_rst,
@@ -1256,6 +1490,7 @@ static const struct rw_fp_hw_ops k_tsan_hw_ops = {
     .scm_probe_qtee_invoke_ex = ts_scm_probe_ex,
     .scm_has_lowdma           = ts_scm_has_lowdma,
     .scm_qtee_handshake       = ts_scm_handshake,
+    .scm_qtee_probe_services  = ts_scm_probe_services,
 };
 
 struct tsan_qsee {
@@ -1389,6 +1624,7 @@ static void *tsan_fp_worker(void *arg) {
                     assert(rc == 0 || rc == ENODEV || rc == EBUSY);
                 } else if (act == 4u) {
                     struct redwood_fp_qtee_caps qc;
+                    struct redwood_fp_qtee_services sv;
                     rw_fp_probe_qtee_caps(&sh->st, &k_tsan_hw_ops, &sh->hw, &qc);
                     assert(qc.probed == 1u && qc.smcinvoke_avail == 1u && qc.shm_bridge_avail == 1u);
                     assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_DIRECT);
@@ -1396,6 +1632,9 @@ static void *tsan_fp_worker(void *arg) {
                     assert(sh->st.qtee_hs_released_ok);
                     assert(strcmp(rw_fp_qtee_rc_name(qc.smcinvoke_probe_rc), "ok") == 0);
                     assert(qc.sep_apple_pay_supported == 0u && qc.dma_max_phys_addr == 0xFFFFFFFFULL);
+                    rw_fp_probe_qtee_services(&sh->st, &k_tsan_hw_ops, &sh->hw, &sv);
+                    assert(sv.probed == 1u && sv.all_released_ok == 1u && sv.shm_deleted_ok == 1u);
+                    assert(sv.handles_opened == sv.handles_released && sv.handles_opened >= 1u);
                 } else {
                     rw_fp_release_writer_cleanup(&sh->st, &sh->ring, &k_tsan_hw_ops, &sh->hw, now, now);
                     assert(!sh->st.hbm_active && sh->st.spi_clk_refcnt == 0u);
@@ -1438,7 +1677,7 @@ static void *tsan_fp_worker(void *arg) {
             pthread_mutex_unlock(&sh->hal_mtx);
         } else {
             /* Read-only sysctl hw.nx789j_fp_probe + state ioctl + lockless quiesce pulse */
-            char pbuf[640];
+            char pbuf[768];
             struct redwood_fp_ioctl_state ist;
             struct redwood_fp_caps caps;
             rw_fp_fill_caps(&caps);
@@ -1473,7 +1712,7 @@ static void *tsan_fp_worker(void *arg) {
 }
 
 int main(void) {
-    struct tsan_fp_shared sh;
+    static struct tsan_fp_shared sh;
     memset(&sh, 0, sizeof(sh));
     assert(pthread_mutex_init(&sh.fp_mtx, NULL) == 0);
     assert(pthread_mutex_init(&sh.hal_mtx, NULL) == 0);
@@ -1549,6 +1788,9 @@ def check_static_invariants() -> None:
     assert "RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_DIRECT" in src_c and "RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_SHM" in src_c
     assert "register uint64_t x5 __asm__(\"x5\") = a3;" in src_c, "upstream qcom_scm-smc.c nargs<=4 MUST pass a3 directly in x5"
     assert "RW_FP_QCOM_SMC_SMCINVOKE_V2_64" in src_c
+    assert "RW_FP_IOC_PROBE_QTEE_SERVICES" in src_c
+    assert "RW_FP_QTEE_UID_QSEECOMPAT_LOADER" in src_c and "RW_FP_QTEE_UID_APPCLIENT" in src_c
+    assert "loadFromBuffer" not in no_cmt and "loadFromRegion" not in no_cmt and "loadEmbedded" not in no_cmt
     assert "RW_BIO_ERR_SEP_REQUIRED" in hal_c
     assert "RW_BIO_PURPOSE_APPLE_PAY" in hal_c
     touch_c = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_touch.c"
@@ -1590,7 +1832,14 @@ def pick_host_compilers() -> list[tuple[str, str]]:
 
 def run_tsan_binary(exe: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
-    if run.returncode != 0 and "FATAL: ThreadSanitizer: unexpected memory mapping" in (run.stderr + run.stdout):
+    combined = (run.stderr or "") + (run.stdout or "")
+    # Linux 6.6+ high-entropy ASLR causes clang TSan to abort with "unexpected memory mapping"
+    # and gcc-13 libtsan2 to occasionally SIGSEGV (-11) before main() with empty output; retry
+    # with personality ADDR_NO_RANDOMIZE (setarch -R) to isolate ASLR from real code bugs.
+    if run.returncode != 0 and (
+        "FATAL: ThreadSanitizer: unexpected memory mapping" in combined
+        or (run.returncode == -11 and not combined.strip())
+    ):
         setarch = shutil.which("setarch")
         if setarch:
             arch = os.uname().machine if hasattr(os, "uname") else "x86_64"
@@ -1626,7 +1875,7 @@ def check_asan_ubsan_c_tests() -> None:
             print("STDOUT:\n" + run.stdout + "\nSTDERR:\n" + run.stderr)
             raise AssertionError(f"fingerprint host C test execution failed (rc={run.returncode})")
         for line in run.stdout.splitlines():
-            if line.startswith(("WAVE13_", "WAVE16_", "WAVE18_", "WAVE19_")):
+            if line.startswith(("WAVE13_", "WAVE16_", "WAVE18_", "WAVE19_", "WAVE20_")):
                 print("  " + line)
 
         # Wave 18: Dual-Compiler (clang + gcc) 8-thread ThreadSanitizer (-fsanitize=thread,undefined) 50,000-step concurrency stress
