@@ -307,6 +307,32 @@ surfaceMemory(vm_size_t bytes)
  * asks for again (a big picture made once) once stayed there for good, and then no frame's memory
  * was kept any more -- each made afresh and freed (2 to 4 ms, and 1 to 2) instead of 0.3 and 0.05.
  */
+/* ---- Pure v58-w22 kept-surface clear scheduling helper (host-testable, FP_ARITH=0) ---- */
+#define MINISURF_DARK_CLEAR_DELAY_MS_W22        500u
+#define MINISURF_DARK_CLEAR_LEEWAY_MS_W22       250u
+
+static inline void
+minisurf_clear_schedule_w22(bool panel_dark, uint32_t cfg_ms, uint32_t default_ms,
+    uint32_t *out_delay_ms, uint32_t *out_leeway_ms)
+{
+	uint32_t delay_ms = (cfg_ms >= 1u && cfg_ms <= 200u) ? cfg_ms : default_ms;
+	uint32_t leeway_ms = 0u;
+
+	if (panel_dark) {
+		delay_ms = MINISURF_DARK_CLEAR_DELAY_MS_W22;
+		leeway_ms = MINISURF_DARK_CLEAR_LEEWAY_MS_W22;
+	}
+	if (out_delay_ms != NULL) {
+		*out_delay_ms = delay_ms;
+	}
+	if (out_leeway_ms != NULL) {
+		*out_leeway_ms = leeway_ms;
+	}
+}
+/* ---- End pure v58-w22 kept-surface clear scheduling helper ---- */
+
+extern "C" bool hakios_dada_panel_is_off(void) __attribute__((weak));
+
 static void
 surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 {
@@ -344,10 +370,20 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 		if (memory == NULL) {
 			if (gSurfaceClear) {
 				AbsoluteTime deadline;
-				uint32_t delayMs = (gSurfaceClearMs >= 1u && gSurfaceClearMs <= 200u) ? gSurfaceClearMs : SURFACE_CLEAR_MS;
+				uint32_t delayMs = SURFACE_CLEAR_MS;
+				uint32_t leewayMs = 0u;
+				bool panelDark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
 
+				minisurf_clear_schedule_w22(panelDark, gSurfaceClearMs, SURFACE_CLEAR_MS, &delayMs, &leewayMs);
 				clock_interval_to_deadline(delayMs, kMillisecondScale, &deadline);
-				thread_call_enter_delayed(gSurfaceClearing, deadline);
+				if (leewayMs != 0u) {
+					uint64_t leewayAbs = 0;
+					nanoseconds_to_absolutetime((uint64_t) leewayMs * NSEC_PER_MSEC, &leewayAbs);
+					thread_call_enter_delayed_with_leeway(gSurfaceClearing, NULL, deadline, leewayAbs,
+					    THREAD_CALL_DELAY_SYS_BACKGROUND | THREAD_CALL_DELAY_LEEWAY);
+				} else {
+					thread_call_enter_delayed(gSurfaceClearing, deadline);
+				}
 			}
 			return;
 		}

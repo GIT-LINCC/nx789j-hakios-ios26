@@ -130,6 +130,88 @@ pandora_sink_next_hold_ns(struct pandora_hold_state *st, uint64_t now_ns)
 }
 /* PANDORA_SINK_HOLD_PURE_END */
 
+/* PANDORA_SINK_W22_PURE_START */
+#define PANDORA_LARGE_MSG_MAX_W22       (4u * 1024u * 1024u)  /* 4 MiB OOM cap on MACH_RCV_TOO_LARGE */
+#define PANDORA_LARGE_MSG_TIMEOUT_MS_W22 50u                  /* bounded drain timeout prevents hang */
+#define PANDORA_WAIT_MS_CAP_W22         60000u                /* cap mach_msg timeout at 60 s */
+
+static inline uint64_t
+pandora_sink_deadline_add_w22(uint64_t now_ns, uint64_t duration_ns)
+{
+	if (now_ns > UINT64_MAX - duration_ns) {
+		return UINT64_MAX;
+	}
+	return now_ns + duration_ns;
+}
+
+/*
+ * Bounded wait timeout in milliseconds for held-message expiration (returns 0 when no message is held,
+ * meaning caller should use MACH_MSG_TIMEOUT_NONE without MACH_RCV_TIMEOUT).
+ */
+static inline uint32_t
+pandora_sink_timeout_ms_w22(bool has_held, uint64_t next_deadline_ns, uint64_t now_ns)
+{
+	if (!has_held) {
+		return 0u;
+	}
+	if (next_deadline_ns <= now_ns) {
+		return 1u;
+	}
+	uint64_t delta_ms = (next_deadline_ns - now_ns) / 1000000ull + 1ull;
+	if (delta_ms > (uint64_t)PANDORA_WAIT_MS_CAP_W22) {
+		return PANDORA_WAIT_MS_CAP_W22;
+	}
+	return (uint32_t)delta_ms;
+}
+
+/*
+ * Clock-rollback-safe, saturation-safe immediate-reject burst guard (Wave 22):
+ * preserves exact 8 / 16 / 32 burst thresholds -> 50 / 200 / 500 ms micro-backoff.
+ */
+static inline uint64_t
+pandora_sink_imm_backoff_ns_w22(uint64_t *win_start_ns, uint32_t *burst_cnt, uint64_t now_ns)
+{
+	if (!win_start_ns || !burst_cnt) {
+		return 0ull;
+	}
+	if (*win_start_ns == 0ull || now_ns < *win_start_ns ||
+	    (now_ns - *win_start_ns) >= BURST_WINDOW_NS) {
+		*win_start_ns = now_ns;
+		*burst_cnt = 1u;
+		return 0ull;
+	}
+	if (*burst_cnt < UINT32_MAX) {
+		(*burst_cnt)++;
+	}
+	if (*burst_cnt > BURST_LIMIT * 4u) {
+		return BURST_BACKOFF_MAX;
+	}
+	if (*burst_cnt > BURST_LIMIT * 2u) {
+		return BURST_BACKOFF_MID;
+	}
+	if (*burst_cnt > BURST_LIMIT) {
+		return BURST_BACKOFF_MIN;
+	}
+	return 0ull;
+}
+
+/*
+ * Validate allocation size for MACH_RCV_TOO_LARGE drain: guards against uint32 wrap and >4 MiB OOM.
+ * Returns 0 when oversized/invalid so caller safely backs off instead of triggering Jetsam or spin.
+ */
+static inline uint32_t
+pandora_sink_large_alloc_size_w22(uint32_t msgh_size, uint32_t trailer_size)
+{
+	if (msgh_size == 0u || msgh_size > PANDORA_LARGE_MSG_MAX_W22) {
+		return 0u;
+	}
+	if (trailer_size > PANDORA_LARGE_MSG_MAX_W22 - msgh_size) {
+		return 0u;
+	}
+	return msgh_size + trailer_size;
+}
+/* PANDORA_SINK_W22_PURE_END */
+
 static mach_msg_header_t *held[HOLD_MAX];
 static uint64_t held_until[HOLD_MAX];
 static unsigned held_head, held_count;
@@ -175,7 +257,7 @@ hold_for(mach_msg_header_t *m, uint64_t now, uint64_t duration_ns)
 	if (held_count == HOLD_MAX) {
 		drop_oldest();
 	}
-	const uint64_t deadline = now + duration_ns;
+	const uint64_t deadline = pandora_sink_deadline_add_w22(now, duration_ns);
 	/* Insert sorted by deadline so short 5 ms burst-guard items never queue behind 1 s items. */
 	unsigned pos = held_count;
 	while (pos > 0) {
@@ -380,6 +462,10 @@ main(int argc, char **argv)
 		while (!g_stop) {
 			pause();
 		}
+		if (console_fd >= 0) {
+			close(console_fd);
+			console_fd = -1;
+		}
 		return 0;
 	}
 
@@ -391,9 +477,9 @@ main(int argc, char **argv)
 		} in;
 		const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		release_held(now);
-		const mach_msg_timeout_t wait = held_count ?
-		    (mach_msg_timeout_t)((held_until[held_head] > now ? held_until[held_head] - now : 0) / 1000000 + 1) :
-		    MACH_MSG_TIMEOUT_NONE;
+		const uint32_t wait_ms = pandora_sink_timeout_ms_w22(held_count != 0u,
+		    held_count ? held_until[held_head] : 0ull, now);
+		const mach_msg_timeout_t wait = (wait_ms != 0u) ? (mach_msg_timeout_t)wait_ms : MACH_MSG_TIMEOUT_NONE;
 		kern_return_t kr = mach_msg(&in.head, MACH_RCV_MSG | MACH_RCV_LARGE | (held_count ? MACH_RCV_TIMEOUT : 0),
 		    0, sizeof(in), set, wait, MACH_PORT_NULL);
 		if (g_stop) {
@@ -406,13 +492,19 @@ main(int argc, char **argv)
 			continue;
 		}
 		if (kr == MACH_RCV_TOO_LARGE) {
-			const mach_msg_size_t size = in.head.msgh_size + MAX_TRAILER_SIZE;
-			mach_msg_header_t *big = malloc(size);
-			if (big && mach_msg(big, MACH_RCV_MSG, 0, size, set, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) ==
-			    KERN_SUCCESS) {
-				mach_msg_destroy(big);
+			const uint32_t size = pandora_sink_large_alloc_size_w22(in.head.msgh_size, MAX_TRAILER_SIZE);
+			mach_msg_header_t *big = size != 0u ? malloc(size) : NULL;
+			if (big != NULL) {
+				kern_return_t lkr = mach_msg(big, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, size, set,
+				    PANDORA_LARGE_MSG_TIMEOUT_MS_W22, MACH_PORT_NULL);
+				if (lkr == KERN_SUCCESS) {
+					mach_msg_destroy(big);
+				}
+				free(big);
+			} else if (!g_stop) {
+				/* Bounded sleep prevents 100% CPU tight-spin on oversized/OOM Mach message. */
+				(void)usleep(PANDORA_LARGE_MSG_TIMEOUT_MS_W22 * 1000u);
 			}
-			free(big);
 			continue;
 		}
 		if (kr != KERN_SUCCESS) {
@@ -435,19 +527,8 @@ main(int argc, char **argv)
 		uint64_t imm_backoff_ns = 0;
 		uint64_t slow_hold_ns = HOLD_NS;
 		if (!mig && is_imm) {
-			if (burst_win_start[svc_idx] == 0 || msg_now - burst_win_start[svc_idx] >= BURST_WINDOW_NS) {
-				burst_win_start[svc_idx] = msg_now;
-				burst_count[svc_idx] = 1u;
-			} else {
-				burst_count[svc_idx]++;
-				if (burst_count[svc_idx] > BURST_LIMIT * 4u) {
-					imm_backoff_ns = BURST_BACKOFF_MAX;
-				} else if (burst_count[svc_idx] > BURST_LIMIT * 2u) {
-					imm_backoff_ns = BURST_BACKOFF_MID;
-				} else if (burst_count[svc_idx] > BURST_LIMIT) {
-					imm_backoff_ns = BURST_BACKOFF_MIN;
-				}
-			}
+			imm_backoff_ns = pandora_sink_imm_backoff_ns_w22(&burst_win_start[svc_idx],
+			    &burst_count[svc_idx], msg_now);
 		} else if (!mig && svc_idx >= 0) {
 			slow_hold_ns = pandora_sink_next_hold_ns(&hold_state[svc_idx], msg_now);
 		}
@@ -492,5 +573,9 @@ main(int argc, char **argv)
 		mach_msg_destroy(&in.head);
 	}
 	release_all_held();
+	if (console_fd >= 0) {
+		close(console_fd);
+		console_fd = -1;
+	}
 	return 0;
 }

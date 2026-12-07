@@ -57,19 +57,23 @@ SUITES_EXPECTING_REPO_ARG = frozenset({
     "test_sysopt_v56_cloudkit_storm_host.py",
     "test_sysopt_v58_cmdline_diet_host.py",
     "test_sysopt_w8_verify_host.py",
+    "test_sysopt_wave22_host.py",
 })
 
 # Fast tier: zero slow cross-compiles and 100% portable (no /mnt/h or /mnt/l mounts required);
 # covers static hygiene, cmdline diet, CloudKit/dasd storm, Wi-Fi/DDR/bright DVFS,
-# background /var GC, VSync/display wake, bright power, Vision MRC, and core sysopt contracts.
+# background /var GC, VSync/display wake, bright power, UFS/CPU Wave 22, Vision MRC, and core sysopt contracts.
 FAST_TIER_SUITES = frozenset({
     "test_sysopt_w8_verify_host.py",
     "test_sysopt_v58_cmdline_diet_host.py",
     "test_sysopt_v56_cloudkit_storm_host.py",
     "test_sysopt_v56_bright_dvfs_host.py",
     "test_sysopt_v57_bg_var_gc_host.py",
+    "test_sysopt_battery_pd_adapter_host.py",
     "test_sysopt_wave2_host.py",
     "test_sysopt_wave9_host.py",
+    "test_sysopt_wave22_host.py",
+    "test_v24_touch_ufs_pwr_host.py",
     "test_v54_bright_power_host.py",
     "test_fb_wake_v57_host.py",
     "test_sysopt_host.py",
@@ -153,7 +157,28 @@ CORE_TIER_SUITES = FAST_TIER_SUITES | frozenset({
     "test_eval_iq_host.py",
     "test_wifi_v16_ath12k_host.py",
     "test_wifi_apple80211_host.py",
+    "test_power_ufs_t127_host.py",
+    "test_xpc_sink_host.py",
+    "test_usb_mtp_host.py",
+    "test_usb_ncm_host.py",
+    "test_cam_exp_shadow_host.py",
+    "test_cam_v56_m3_client_host.py",
+    "test_fairplay_fpdec_host.py",
+    "test_fp_f2_host.py",
+    "test_sensors_compass_arkit_host.py",
+    "test_sensors_host.py",
 })
+
+# Auto-enroll naming prefixes into core tier so future Wave suites are immediately covered
+# by `--tier core` without manual list drift.
+AUTO_CORE_PREFIXES = (
+    "test_sysopt_wave",
+    "test_sysopt_v5",
+    "test_sysopt_v6",
+    "test_wifi_wcn7860",
+    "test_effaceable_",
+    "test_cam_udc_",
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -172,19 +197,19 @@ def classify_subsystem(rel_path: str) -> str:
         return "dualboot"
     if low.startswith("scripts/gpu2/") or "_gpu_" in name or "metallib" in name:
         return "gpu"
-    if low.startswith("scripts/cam_eval/") or any(k in name for k in ("_cam", "spectra", "af_t153", "iris_", "vision_mrc")):
+    if low.startswith("scripts/cam_eval/") or any(k in name for k in ("_cam", "spectra", "af_t153", "iris_", "vision_mrc", "udc_")):
         return "cam"
     if any(k in name for k in ("_bb_", "mpss", "ipa_v55", "ipsec_", "commcenter", "voice_audio")):
         return "bb"
-    if any(k in name for k in ("keystore", "acm_", "bio_", "fingerprint", "fp_f2", "gps_", "location_", "sensors_")):
+    if any(k in name for k in ("keystore", "acm_", "bio_", "fingerprint", "fp_f2", "gps_", "location_", "sensors_", "effaceable", "sep_")):
         return "bio"
     if any(k in name for k in ("_bt_", "btaudio", "audio_", "audiomxd", "hearing_mode")):
         return "bt"
     if any(k in name for k in ("usb", "nfc_", "battmgr", "battery_telemetry", "haptic", "bl_haptic")):
         return "usb"
-    if any(k in name for k in ("store26", "ne26", "fp_persona", "jb_t114", "poster_", "settings_", "cjk_")):
+    if any(k in name for k in ("store26", "ne26", "fp_persona", "fairplay_", "jb_t114", "poster_", "settings_", "cjk_")):
         return "store"
-    if any(k in name for k in ("sysopt", "fb_", "wifi_", "fan_", "ufs_", "hfs_", "xpc_sink", "hotd_", "shutdown", "bright_power", "power_ufs", "rpmh_", "touch_", "hid_", "pack_trial", "periph_", "system_full", "t109_", "p0_t123", "p1_t124", "b1_anim", "swift_clock")):
+    if any(k in name for k in ("sysopt", "fb_", "wifi_", "wcn7860", "fan_", "ufs_", "hfs_", "xpc_sink", "hotd_", "shutdown", "bright_power", "power_ufs", "rpmh_", "touch_", "hid_", "pack_trial", "periph_", "system_full", "t109_", "p0_t123", "p1_t124", "b1_anim", "swift_clock")):
         return "sysopt"
     return "other"
 
@@ -192,7 +217,7 @@ def classify_subsystem(rel_path: str) -> str:
 def classify_tier(name: str) -> str:
     if name in FAST_TIER_SUITES:
         return "fast"
-    if name in CORE_TIER_SUITES:
+    if name in CORE_TIER_SUITES or name.startswith(AUTO_CORE_PREFIXES):
         return "core"
     return "full"
 

@@ -1145,7 +1145,7 @@ sysctl_nx789j_ufs_power(__unused struct sysctl_oid *oidp, __unused void *arg1, _
     struct sysctl_req *req)
 {
 	extern int ufshc_v24_sysctl_append(char *buf, size_t cap);
-	char buf[384];
+	char buf[448];
 	int len = snprintf(buf, sizeof(buf),
 	    "enabled=%u axi_mhz=%d unipro_mhz=%d ice_mhz=%d corner=%u cx=%u mx=%u bw_on=%u bw_ons=%llu bw_offs=%llu",
 	    ufs_power_enabled ? 1u : 0u, ufs_axi_mhz, ufs_unipro_mhz, ufs_ice_mhz, ufs_corner_lvl,
@@ -1253,6 +1253,133 @@ ufs_v24_clamp_hold_ms(uint32_t ms)
 }
 /* ---- End pure v25 UFS dark downscale hold helpers ---- */
 
+/* ---- Pure v58-w22 UFS adaptive dark downscale hold & AH8 race-guard helpers (host-testable, FP_ARITH=0) ---- */
+#define UFS_V24_DARK_HOLD_NX789J_DEFAULT_MS     300u    /* NX789J safe default: coalesces dark 50..280 ms bursts */
+#define UFS_V24_DARK_HOLD_THRASH_WIN_US         2000000ULL /* consecutive dark upscales <=2 s = thrash burst */
+#define UFS_V24_DARK_HOLD_QUIET_RESET_US        10000000ULL /* >=10 s between dark upscales resets streak */
+#define UFS_V24_DARK_HOLD_THRASH_CAP_MS         1000u   /* adaptive burst extension ceiling (ms) */
+#define UFS_V24_DARK_HOLD_LEEWAY_MIN_US         25000ULL
+#define UFS_V24_DARK_HOLD_LEEWAY_MAX_US         250000ULL
+
+static inline uint32_t
+ufs_v24_default_hold_ms_w22(bool has_arg, uint32_t arg_ms, bool is_nx789j)
+{
+	if (has_arg) {
+		return ufs_v24_clamp_hold_ms(arg_ms);
+	}
+	return is_nx789j ? UFS_V24_DARK_HOLD_NX789J_DEFAULT_MS : UFS_V24_DARK_HOLD_MS_DEFAULT;
+}
+
+/*
+ * Adaptive burst-thrash dark hold (pure integer, FP_ARITH=0):
+ *   - base_ms == 0 always returns 0 (exact v24-r3 rollback).
+ *   - Tracks consecutive dark upscales within 2 s; extends hold 300 -> 600 -> 1000 ms (capped at
+ *     MAX(base_ms, 1000 ms) and UFS_V24_DARK_HOLD_MS_MAX) to quench NOM<->SVS flapping, and
+ *     decays cleanly back to base_ms once >=10 s elapse without a dark upscale.
+ */
+static inline uint32_t
+ufs_v24_adaptive_hold_ms_w22(uint32_t base_ms, uint64_t since_last_up_us, uint32_t *thrash_streak)
+{
+	uint32_t clamped = ufs_v24_clamp_hold_ms(base_ms);
+	uint32_t streak = (thrash_streak != NULL) ? *thrash_streak : 0u;
+
+	if (clamped == 0u) {
+		if (thrash_streak != NULL) {
+			*thrash_streak = 0u;
+		}
+		return 0u;
+	}
+	if (since_last_up_us >= UFS_V24_DARK_HOLD_QUIET_RESET_US) {
+		streak = 0u;
+		if (thrash_streak != NULL) {
+			*thrash_streak = 0u;
+		}
+	}
+	uint32_t cap_ms = (clamped > UFS_V24_DARK_HOLD_THRASH_CAP_MS) ? clamped : UFS_V24_DARK_HOLD_THRASH_CAP_MS;
+	uint32_t eff = clamped;
+	if (streak >= 2u) {
+		eff = cap_ms;
+	} else if (streak == 1u) {
+		uint32_t twice = (clamped <= UFS_V24_DARK_HOLD_MS_MAX / 2u) ? (clamped * 2u) : UFS_V24_DARK_HOLD_MS_MAX;
+		eff = (twice > cap_ms) ? cap_ms : twice;
+	}
+	return ufs_v24_clamp_hold_ms(eff);
+}
+
+static inline bool
+ufs_v24_note_dark_upscale_w22(uint32_t base_ms, uint64_t now_us, uint64_t *last_up_us, uint32_t *thrash_streak)
+{
+	if (last_up_us == NULL || thrash_streak == NULL) {
+		return false;
+	}
+	if (base_ms == 0u) {
+		*last_up_us = now_us;
+		*thrash_streak = 0u;
+		return false;
+	}
+	uint64_t prev = *last_up_us;
+	*last_up_us = now_us;
+	if (prev == 0ull || now_us < prev) {
+		*thrash_streak = 0u;
+		return false;
+	}
+	uint64_t gap = now_us - prev;
+	if (gap <= UFS_V24_DARK_HOLD_THRASH_WIN_US) {
+		if (*thrash_streak < 3u) {
+			(*thrash_streak)++;
+		}
+		return true;
+	}
+	if (gap >= UFS_V24_DARK_HOLD_QUIET_RESET_US) {
+		*thrash_streak = 0u;
+	} else if (*thrash_streak > 0u) {
+		(*thrash_streak)--;
+	}
+	return false;
+}
+
+static inline uint64_t
+ufs_v24_dark_hold_leeway_us_w22(uint64_t hold_rem_us)
+{
+	if (hold_rem_us < UFS_V24_DARK_HOLD_LEEWAY_MIN_US * 2ull) {
+		return 0ull;
+	}
+	uint64_t leeway = hold_rem_us / 4ull;
+	if (leeway < UFS_V24_DARK_HOLD_LEEWAY_MIN_US) {
+		leeway = UFS_V24_DARK_HOLD_LEEWAY_MIN_US;
+	}
+	if (leeway > UFS_V24_DARK_HOLD_LEEWAY_MAX_US) {
+		leeway = UFS_V24_DARK_HOLD_LEEWAY_MAX_US;
+	}
+	return leeway;
+}
+
+/*
+ * Wave-22 AH8-vs-deferred-hold safety guard:
+ *   NEVER enable UFS_HW_CLK_CTRL_EN / AHIT while a deferred dark RCG downscale is pending
+ *   (hold_pending==true), otherwise HWCG can gate GCC RCGs (ROOT_OFF=1) before the deferred
+ *   403->201.5 MHz CMD_UPDATE runs and permanently latch scale_err / scale_ready=false.
+ */
+static inline bool
+ufs_v24_can_program_ah8_w22(bool ah8_ready, bool hold_pending, bool panel_dark, uint64_t uptime_us,
+    uint32_t hc_inf, uint32_t io_inf, uint32_t utrldbr, uint32_t utmrldbr)
+{
+	if (hold_pending) {
+		return false;
+	}
+	return ufs_v24_can_program_ah8(ah8_ready, panel_dark, uptime_us, hc_inf, io_inf, utrldbr, utmrldbr);
+}
+/* ---- End pure v58-w22 UFS adaptive dark downscale hold & AH8 race-guard helpers ---- */
+
+extern const char *hakios_soc_device(void) __attribute__((weak));
+
+static bool
+ufs_is_nx789j_board(void)
+{
+	const char *dev = (hakios_soc_device != NULL) ? hakios_soc_device() : NULL;
+	return dev != NULL && strcmp(dev, "nx789j") == 0;
+}
+
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 
 static const uint32_t ufs_v24_rcg_offs[3] = { UFS_RCG_AXI, UFS_RCG_UNIPRO, UFS_RCG_ICE };
@@ -1272,8 +1399,12 @@ static uint64_t ufs_v24_scale_dn, ufs_v24_scale_up;
 static uint32_t ufs_v24_scale_err;
 static uint32_t ufs_v24_io_err_latch;
 static uint32_t ufs_v24_dark_hold_ms = UFS_V24_DARK_HOLD_MS_DEFAULT;
+static uint32_t ufs_v24_eff_hold_ms = UFS_V24_DARK_HOLD_MS_DEFAULT;
 static bool ufs_v24_hold_pending;               /* (ufs_power_lock) a deferred dark downscale is armed */
 static uint64_t ufs_v24_hold_defer;
+static uint64_t ufs_v24_last_dark_up_us;
+static uint32_t ufs_v24_thrash_streak;
+static uint64_t ufs_v24_thrash_ext;
 
 static bool ufs_v24_ah8_en;
 static bool ufs_v24_cap_ah8;
@@ -1408,6 +1539,15 @@ ufs_v24_apply_upscale_locked(bool force_full)
 		ufs_ice_mhz = ufs_v24_boot_mhz[2];
 		os_atomic_store(&ufs_v24_scaled_down, 0u, release);
 		ufs_v24_scale_up++;
+		if (panel_dark) {
+			uint64_t now_us = hc_us_since(ufs_v24_init_time);
+			if (ufs_v24_note_dark_upscale_w22(ufs_v24_dark_hold_ms, now_us,
+			    &ufs_v24_last_dark_up_us, &ufs_v24_thrash_streak)) {
+				ufs_v24_thrash_ext++;
+			}
+		} else {
+			ufs_v24_thrash_streak = 0u;
+		}
 		if (ufs_v24_scale_up == 1u) {
 			hc_say("ufs: v24: upscaled back to %d MHz + NOM (%u) (dark=%u)\n",
 			    ufs_axi_mhz, ufs_corner_lvl, panel_dark ? 1u : 0u);
@@ -1443,8 +1583,12 @@ ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 	PE_parse_boot_argn("ufs_ah8", &ah8_arg, sizeof(ah8_arg));
 	{
 		uint32_t hold_ms = UFS_V24_DARK_HOLD_MS_DEFAULT;
-		PE_parse_boot_argn("ufs_dark_hold_ms", &hold_ms, sizeof(hold_ms));
-		ufs_v24_dark_hold_ms = ufs_v24_clamp_hold_ms(hold_ms);
+		bool has_hold_arg = PE_parse_boot_argn("ufs_dark_hold_ms", &hold_ms, sizeof(hold_ms));
+		ufs_v24_dark_hold_ms = ufs_v24_default_hold_ms_w22(has_hold_arg, hold_ms, ufs_is_nx789j_board());
+		ufs_v24_eff_hold_ms = ufs_v24_dark_hold_ms;
+		ufs_v24_last_dark_up_us = 0ull;
+		ufs_v24_thrash_streak = 0u;
+		ufs_v24_thrash_ext = 0ull;
 	}
 	ufs_v24_init_time = mach_absolute_time();
 	ufs_v24_scale_en = (scale_arg != 0u);
@@ -1521,6 +1665,7 @@ ufshc_v24_hold_pending(void)
 void
 ufshc_v24_on_busy_locked(void)
 {
+	ufs_v24_hold_pending = false;
 	if (os_atomic_load(&ufs_v24_scaled_down, acquire) == 0u && !ufs_v24_ah8_active) {
 		return;
 	}
@@ -1565,18 +1710,30 @@ ufshc_v24_on_idle_locked(void)
 	uint64_t uptime_us = hc_us_since(ufs_v24_init_time);
 	bool can_dn = ufs_v24_can_downscale(ufs_v24_scale_ready, os_atomic_load(&ufs_v24_scaled_down, acquire) != 0u,
 	    panel_dark, uptime_us, hc_inf, io_inf, utrldbr, utmrldbr);
+	uint64_t since_up_us = (ufs_v24_last_dark_up_us != 0ull && uptime_us >= ufs_v24_last_dark_up_us)
+	    ? (uptime_us - ufs_v24_last_dark_up_us) : UFS_V24_DARK_HOLD_QUIET_RESET_US;
+	uint32_t eff_hold_ms = ufs_v24_adaptive_hold_ms_w22(ufs_v24_dark_hold_ms, since_up_us, &ufs_v24_thrash_streak);
+	ufs_v24_eff_hold_ms = eff_hold_ms;
 	uint64_t hold_rem = can_dn ? ufs_v24_dark_hold_remaining_us(hc_us_since(os_atomic_load(&ufs_bw_last, relaxed)),
-	    (uint64_t)ufs_v24_dark_hold_ms * 1000ULL) : 0u;
+	    (uint64_t)eff_hold_ms * 1000ULL) : 0u;
 
 	ufs_v24_hold_pending = false;
 	if (can_dn && hold_rem != 0u) {
-		/* v25: controller idle for less than the dark hold: come back when it has been (or never, if I/O resumes). */
+		/* v25+w22: controller idle for less than adaptive dark hold; coalesce wake with dark background leeway. */
 		ufs_v24_hold_pending = true;
 		ufs_v24_hold_defer++;
 		if (ufs_idle_call != NULL) {
 			uint64_t deadline = 0;
+			uint64_t leeway_us = ufs_v24_dark_hold_leeway_us_w22(hold_rem);
 			clock_interval_to_deadline((uint32_t)hold_rem, NSEC_PER_USEC, &deadline);
-			(void)thread_call_enter_delayed(ufs_idle_call, deadline);
+			if (leeway_us != 0ull) {
+				uint64_t leeway_abs = 0;
+				nanoseconds_to_absolutetime(leeway_us * NSEC_PER_USEC, &leeway_abs);
+				(void)thread_call_enter_delayed_with_leeway(ufs_idle_call, NULL, deadline, leeway_abs,
+				    THREAD_CALL_DELAY_SYS_BACKGROUND | THREAD_CALL_DELAY_LEEWAY);
+			} else {
+				(void)thread_call_enter_delayed(ufs_idle_call, deadline);
+			}
 		}
 	}
 	/* H7-1 (v24-r2): Dark-screen + post-boot (>=60 s) only: RCG 403->201.5 MHz FIRST, CX/MX NOM->SVS (128) SECOND */
@@ -1625,9 +1782,10 @@ ufshc_v24_on_idle_locked(void)
 		}
 	}
 
-	/* H7-2 (v24-r2): Opt-in (ufs_ah8=1) Auto-Hibern8, dark-screen + post-boot (>=60 s) only */
-	if (ufs_v24_hc != 0 && ufs_v24_can_program_ah8(ufs_v24_ah8_ready, panel_dark, uptime_us,
-	    hc_inf, io_inf, utrldbr, utmrldbr)) {
+	/* H7-2 (v24-r2 + w22): Opt-in (ufs_ah8=1) Auto-Hibern8, dark-screen + post-boot (>=60 s) only,
+	 * NEVER armed while a deferred dark RCG downscale is pending (avoids HWCG ROOT_OFF=1 race). */
+	if (ufs_v24_hc != 0 && ufs_v24_can_program_ah8_w22(ufs_v24_ah8_ready, ufs_v24_hold_pending,
+	    panel_dark, uptime_us, hc_inf, io_inf, utrldbr, utmrldbr)) {
 		uint32_t want = ufs_v24_target_ahit(ufs_v24_cap_ah8, ufs_v24_ah8_en, panel_dark, ufs_v24_boot_ahit);
 		if (!ufs_v24_ah8_active || ufs_v24_cur_ahit != want) {
 			uint32_t cfg = ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG);
@@ -1649,6 +1807,7 @@ void
 ufshc_v24_on_quiesce(void)
 {
 	lck_mtx_lock(&ufs_power_lock);
+	ufs_v24_hold_pending = false;
 	if (ufs_v24_hc != 0) {
 		uint64_t t0 = mach_absolute_time();
 		while ((ufs_v24_hc_rd(UFSHC_UTRLDBR) != 0u || ufs_v24_hc_rd(UFSHC_UTMRLDBR) != 0u) &&
@@ -1669,13 +1828,41 @@ ufshc_v24_sysctl_append(char *buf, size_t cap)
 
 	return snprintf(buf, cap,
 	    " scaled=%u scale_dn=%llu scale_up=%llu scale_err=%u io_err_latch=%u cap_ah8=%u ah8_en=%u ahit=0x%x ah8_cfg=0x%x hwcg=0x%x"
-	    " dark_hold_ms=%u hold_defer=%llu",
+	    " dark_hold_ms=%u hold_defer=%llu eff_hold_ms=%u thrash_ext=%llu",
 	    os_atomic_load(&ufs_v24_scaled_down, relaxed) ? 1u : 0u,
 	    (unsigned long long)ufs_v24_scale_dn, (unsigned long long)ufs_v24_scale_up,
 	    ufs_v24_scale_err, ufs_v24_io_err_latch, ufs_v24_cap_ah8 ? 1u : 0u,
 	    ufs_v24_ah8_active ? 1u : 0u, cur_ahit, cur_cfg, ufs_v24_hwcg_mask,
-	    ufs_v24_dark_hold_ms, (unsigned long long)ufs_v24_hold_defer);
+	    ufs_v24_dark_hold_ms, (unsigned long long)ufs_v24_hold_defer,
+	    ufs_v24_eff_hold_ms, (unsigned long long)ufs_v24_thrash_ext);
 }
+
+static int
+sysctl_nx789j_ufs_dark_hold_ms(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = (int)ufs_v24_dark_hold_ms;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || (uint32_t)val > UFS_V24_DARK_HOLD_MS_MAX) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&ufs_power_lock);
+	ufs_v24_dark_hold_ms = ufs_v24_clamp_hold_ms((uint32_t)val);
+	if (ufs_v24_dark_hold_ms == 0u) {
+		ufs_v24_thrash_streak = 0u;
+	}
+	ufs_v24_eff_hold_ms = ufs_v24_dark_hold_ms;
+	lck_mtx_unlock(&ufs_power_lock);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_ufs_dark_hold_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_ufs_dark_hold_ms, "I",
+    "NX789J UFS dark-screen downscale hold base hysteresis in ms (0=v24-r3 immediate, default 300, max 10000)");
 
 static struct hc_slot *
 hc_take(bool wait)

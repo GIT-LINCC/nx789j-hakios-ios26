@@ -555,6 +555,12 @@ static volatile uint32_t g_gov_touch_pending;
 static volatile uint32_t g_gov_panel_wake_pending;
 static volatile uint32_t g_gov_boost_armed;
 static volatile uint64_t g_stat_touch_wakes;
+static volatile int      g_cl5_backoff_en = 1;     /* 0=v54 legacy, 1=Wave-22 bright CL5 DENIED-storm backoff */
+static volatile uint32_t g_stat_cl5_backoff_lvl;   /* active bright CL5 storm backoff tier (0..3) */
+static volatile uint64_t g_stat_cl5_backoff_trips; /* total Wave-22 bright CL5 backoff activations */
+static volatile uint64_t g_stat_touch_dark_ignored;/* dark-screen stray touch hints dropped before PSCI/idle clobber */
+
+static inline bool dada_cpu_touch_hint_allowed_w22(bool gov_running, bool panel_dark);
 
 void hakios_dada_cpu_panel_wake(void);
 
@@ -576,8 +582,14 @@ hakios_dada_cpu_touch_hint(void)
 {
 	extern void hakios_psci_set_interactive(bool interactive, bool dark) __attribute__((weak));
 	extern void hakios_cpu_idle_set_quiet_light(bool quiet_light) __attribute__((weak));
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+	bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
 
-	if (!__atomic_load_n(&g_gov_running, __ATOMIC_ACQUIRE)) {
+	/* Wave-22: ignore stray dark-screen touch IRQs so panel_dark & 600us C4 floor are never clobbered. */
+	if (!dada_cpu_touch_hint_allowed_w22(__atomic_load_n(&g_gov_running, __ATOMIC_ACQUIRE), panel_dark)) {
+		if (panel_dark) {
+			__atomic_add_fetch(&g_stat_touch_dark_ignored, 1ull, __ATOMIC_RELAXED);
+		}
 		return;
 	}
 	/* v56: immediately clear quiet-bright Prime drain before scheduler places touch UI threads. */
@@ -2111,6 +2123,220 @@ dada_quiet_light_update_v56(int eff_mode, int profile, bool panel_dark, uint32_t
 
 /* ---- End pure v56 bright-screen light-load CPU DVFS, DDR tier & fan-thermal helpers ------------ */
 
+/* ---- Pure v58-w22 CPU CL5 anti-storm backoff, quiet-light & GPU ceiling helpers (host-testable, FP_ARITH=0) ---- */
+#define DADA_CL5_BO_WIN_MS_W22          1000u   /* 1 s sliding denied-rate observation window */
+#define DADA_CL5_BO_DEN_WIN_THRESH_W22  24u     /* >=24 CL5 DENIED in 1 s bright window arms backoff */
+#define DADA_CL5_BO_DEN_BURST_W22       12u     /* >=12 CL5 DENIED in a single sample arms immediately */
+#define DADA_CL5_BO_HOLD_L1_MS_W22      1500u   /* Tier 1 hold: 1.5 s */
+#define DADA_CL5_BO_HOLD_L2_MS_W22      3000u   /* Tier 2 hold: 3.0 s */
+#define DADA_CL5_BO_HOLD_L3_MS_W22      6000u   /* Tier 3 cap:  6.0 s */
+#define DADA_CL5_BO_DECAY_QUIET_MS_W22  4000u   /* 4 s quiet after hold clears tier back to 0 */
+#define DADA_CL5_BO_MAX_LVL_W22         3u
+
+struct dada_cl5_backoff_w22 {
+	uint64_t last_den;
+	uint64_t last_storm;
+	uint32_t win_ms;
+	uint32_t win_den;
+	uint32_t hold_ms;
+	uint32_t quiet_ms;
+	uint32_t lvl;
+	uint32_t inited;
+};
+
+static inline bool
+dada_cpu_touch_hint_allowed_w22(bool gov_running, bool panel_dark)
+{
+	return gov_running && !panel_dark;
+}
+
+/*
+ * Wave-22 NX789J GPU ceiling default resolver (cmdline-diet readiness):
+ *   - Explicit dadagpu_mhz=N (including 0 = unlimited or 660/832) always wins.
+ *   - Without explicit boot-arg: NX789J defaults to 1100 MHz; other boards keep 660 MHz.
+ */
+static inline uint32_t
+dada_gpu_max_mhz_resolve_w22(bool has_arg, uint32_t arg_mhz, bool is_nx789j)
+{
+	if (has_arg) {
+		return arg_mhz;
+	}
+	return is_nx789j ? 1100u : 660u;
+}
+
+static inline uint32_t
+dada_cl5_backoff_hold_for_lvl_w22(uint32_t lvl)
+{
+	if (lvl >= 3u) {
+		return DADA_CL5_BO_HOLD_L3_MS_W22;
+	}
+	if (lvl == 2u) {
+		return DADA_CL5_BO_HOLD_L2_MS_W22;
+	}
+	if (lvl == 1u) {
+		return DADA_CL5_BO_HOLD_L1_MS_W22;
+	}
+	return 0u;
+}
+
+/*
+ * Wave-22 bright-screen CL5 DENIED-storm hysteresis backoff (pure integer, FP_ARITH=0):
+ *   - NEVER activates while panel_dark==true (preserves dark Core-0/Cluster-0/1 CL5 residency and
+ *     c0_err=0 / c0_stray=0 invariants 100%).
+ *   - Monitors delta cl5_den and cl5_storm from psci_smp.c; when bright Prime OSI CL5 hits a
+ *     DENIED burst (>=12 in one sample, >=24 in 1 s, or storm_trips++), smoothly holds bright
+ *     interactive=true for 1.5 s -> 3.0 s -> 6.0 s so psci_cl5_bright_prime_only_block_pure()
+ *     suppresses redundant EL3 SMC DENIED traps before they happen.
+ *   - Decays cleanly back to lvl=0 after 4 s quiet (or immediately upon entering panel_dark) so
+ *     quiet-bright Prime CL5 and 1000 us C4 floor are restored with zero lingering wfiskip tax.
+ */
+static inline bool
+dada_cl5_backoff_update_w22(struct dada_cl5_backoff_w22 *st, bool enabled, bool panel_dark,
+    uint32_t window_ms, uint64_t cl5_den, uint64_t cl5_storm)
+{
+	if (st == NULL) {
+		return false;
+	}
+	if (!st->inited) {
+		st->last_den = cl5_den;
+		st->last_storm = cl5_storm;
+		st->win_ms = 0u;
+		st->win_den = 0u;
+		st->hold_ms = 0u;
+		st->quiet_ms = 0u;
+		st->lvl = 0u;
+		st->inited = 1u;
+		return false;
+	}
+	uint64_t d_den = (cl5_den >= st->last_den) ? (cl5_den - st->last_den) : 0ull;
+	uint64_t d_storm = (cl5_storm >= st->last_storm) ? (cl5_storm - st->last_storm) : 0ull;
+	st->last_den = cl5_den;
+	st->last_storm = cl5_storm;
+
+	if (!enabled || panel_dark) {
+		st->win_ms = 0u;
+		st->win_den = 0u;
+		st->hold_ms = 0u;
+		st->quiet_ms = 0u;
+		st->lvl = 0u;
+		return false;
+	}
+	if (window_ms == 0u) {
+		window_ms = WINDOW_MS;
+	}
+	if (window_ms > 60000u) {
+		window_ms = 60000u;
+	}
+	uint32_t d_den32 = (d_den > 0xffffffffull) ? 0xffffffffu : (uint32_t)d_den;
+	if (st->win_ms >= DADA_CL5_BO_WIN_MS_W22) {
+		st->win_ms = window_ms;
+		st->win_den = d_den32;
+	} else {
+		st->win_ms += window_ms;
+		st->win_den = (st->win_den > 0xffffffffu - d_den32) ? 0xffffffffu : (st->win_den + d_den32);
+	}
+
+	bool trip = (d_storm > 0ull) ||
+	    (d_den32 >= DADA_CL5_BO_DEN_BURST_W22) ||
+	    (st->win_den >= DADA_CL5_BO_DEN_WIN_THRESH_W22);
+	if (trip) {
+		if (st->lvl < DADA_CL5_BO_MAX_LVL_W22) {
+			st->lvl++;
+		}
+		st->hold_ms = dada_cl5_backoff_hold_for_lvl_w22(st->lvl);
+		st->quiet_ms = 0u;
+		st->win_ms = 0u;
+		st->win_den = 0u;
+		return true;
+	}
+
+	if (st->hold_ms > 0u) {
+		st->hold_ms = (window_ms >= st->hold_ms) ? 0u : (st->hold_ms - window_ms);
+		st->quiet_ms = 0u;
+	} else if (st->lvl > 0u) {
+		if (d_den32 == 0u) {
+			st->quiet_ms += window_ms;
+			if (st->quiet_ms >= DADA_CL5_BO_DECAY_QUIET_MS_W22) {
+				st->lvl = 0u;
+				st->quiet_ms = 0u;
+			}
+		} else {
+			st->quiet_ms = 0u;
+		}
+	}
+	return false;
+}
+
+/*
+ * Wave-22 PSCI interactive policy layered strictly over dada_psci_interactive_v54():
+ *   - While panel_dark==true: ALWAYS false (exact v54 / Core-0 parity).
+ *   - While bright: preserves v54 interactive, plus active CL5 storm backoff or Touch Stage-2
+ *     coast while Prime is still actively busy (>=15%), closing the 240..700 ms Prime CL5 race.
+ */
+static inline bool
+dada_psci_interactive_w22(int eff_mode, bool panel_dark, uint32_t touch_stage,
+    uint32_t gpu_busy, uint32_t gpu_ema, uint32_t prime_busy, bool cl5_backoff_active)
+{
+	if (panel_dark) {
+		return false;
+	}
+	if (dada_psci_interactive_v54(eff_mode, false, touch_stage, gpu_busy, gpu_ema)) {
+		return true;
+	}
+	if (cl5_backoff_active) {
+		return true;
+	}
+	if (eff_mode >= 1 && touch_stage == 2u && prime_busy >= 150u) {
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Wave-22 wall-time-normalized quiet-bright light-load detector (wraps v56):
+ *   - Under 20 ms sampling (window_ms <= 20 ms): bit-exact parity with dada_quiet_light_update_v56().
+ *   - Under Wave 10/17 slow bright-idle sampling (60/100 ms): scales quiet tick accumulation by wall
+ *     time so re-entry stays anchored at ~200 ms wall time instead of 600..1000 ms, trimming pmig
+ *     churn while keeping exact 0 ms instant exit on touch/heavy/dark/gaming.
+ */
+static inline bool
+dada_quiet_light_update_w22(int eff_mode, int profile, bool panel_dark, uint32_t touch_stage,
+    uint32_t perf_demand_khz, uint32_t prime_demand_khz, uint32_t gpu_ema,
+    uint32_t window_ms, uint32_t *quiet_ticks)
+{
+	if (window_ms <= WINDOW_MS) {
+		return dada_quiet_light_update_v56(eff_mode, profile, panel_dark, touch_stage,
+		    perf_demand_khz, prime_demand_khz, gpu_ema, quiet_ticks);
+	}
+	if (eff_mode <= 0 || profile == 2 || panel_dark || touch_stage != 0u ||
+	    gpu_ema >= 150u || perf_demand_khz >= 900000u || prime_demand_khz >= 450000u) {
+		*quiet_ticks = 0u;
+		return false;
+	}
+	if (perf_demand_khz < 650000u && prime_demand_khz < 400000u) {
+		uint32_t step = (window_ms + 10u) / WINDOW_MS;
+		if (step < 1u) {
+			step = 1u;
+		} else if (step > 5u) {
+			step = 5u;
+		}
+		uint32_t next = *quiet_ticks + step;
+		*quiet_ticks = (next > DADA_QUIET_LIGHT_CAP_V57) ? DADA_QUIET_LIGHT_CAP_V57 : next;
+		return (*quiet_ticks >= DADA_QUIET_LIGHT_TICKS_V56);
+	}
+	if (*quiet_ticks > DADA_QUIET_LIGHT_TICKS_V56) {
+		(*quiet_ticks)--;
+		return true;
+	}
+	if (*quiet_ticks == DADA_QUIET_LIGHT_TICKS_V56) {
+		*quiet_ticks = 0u;
+		return false;
+	}
+	*quiet_ticks = (*quiet_ticks >= 2u) ? (*quiet_ticks - 2u) : 0u;
+	return false;
+}
+/* ---- End pure v58-w22 CPU CL5 anti-storm backoff, quiet-light & GPU ceiling helpers ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -2168,6 +2394,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	int32_t batt_dc = -2730;
 	uint64_t gpu_submits_was = (hakios_dada_gpu_total_submits != NULL) ? hakios_dada_gpu_total_submits() : 0ull;
 	bool gpu_dark_idle = false, gpu_bright_idle = false, acv_dropped = false, quiet_light = false;
+	struct dada_cl5_backoff_w22 cl5_bo = { 0 };
 	uint32_t ddr_dark_arg = ddr_dark_ib;
 	bool ddr_dark_explicit = false;
 	(void)PE_parse_boot_argn("dadacpu_log", &gov_log, sizeof(gov_log));
@@ -2242,7 +2469,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			g_cpu_profile = dada_cpu_default_boot_profile(has_prof_arg, boot_prof_arg);
 		}
 		PE_parse_boot_argn("dadacpu_khz", &boot_max_khz, sizeof(boot_max_khz));
-		PE_parse_boot_argn("dadagpu_mhz", &max_mhz, sizeof(max_mhz));
+		{
+			bool has_gpu_mhz = PE_parse_boot_argn("dadagpu_mhz", &max_mhz, sizeof(max_mhz));
+			max_mhz = dada_gpu_max_mhz_resolve_w22(has_gpu_mhz, max_mhz, nx789j);
+		}
 		dada_cpu_profile_params(g_cpu_profile, boot_max_khz, g_cpu_max_khz_override,
 		    g_prime_max_khz_override, hot, cool, too_hot, therm_split != 0, &pcfg);
 		for (uint32_t d = 0; d < domains; d++) {
@@ -2289,6 +2519,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		uint32_t btherm_arg = 1u;
 		if (PE_parse_boot_argn("dadabatt_therm", &btherm_arg, sizeof(btherm_arg))) {
 			g_batt_therm_en = (btherm_arg != 0u) ? 1 : 0;
+		}
+		uint32_t cl5_bo_arg = 1u;
+		if (PE_parse_boot_argn("dadacl5_backoff", &cl5_bo_arg, sizeof(cl5_bo_arg))) {
+			g_cl5_backoff_en = (cl5_bo_arg != 0u) ? 1 : 0;
 		}
 	}
 	for (;;) {
@@ -2526,8 +2760,28 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		bool cpu_below_boost = false;
 		{
 			extern void hakios_psci_set_interactive(bool interactive, bool dark) __attribute__((weak));
+			extern void psci_smp_cl5_detail_stats(uint64_t *c0_cl5, uint64_t *c1_cl5, uint64_t *denied, uint32_t *osi_active) __attribute__((weak));
+			extern void psci_smp_cl5_guard_stats(uint64_t *trips, uint32_t *bright) __attribute__((weak));
+			if (!short_sample || panel_dark) {
+				uint64_t cl5_c0_s = 0, cl5_c1_s = 0, cl5_den_s = 0, cl5_st_s = 0;
+				uint32_t cl5_osi_s = 0, cl5_br_s = 0;
+				if (psci_smp_cl5_detail_stats != NULL) {
+					psci_smp_cl5_detail_stats(&cl5_c0_s, &cl5_c1_s, &cl5_den_s, &cl5_osi_s);
+				}
+				if (psci_smp_cl5_guard_stats != NULL) {
+					psci_smp_cl5_guard_stats(&cl5_st_s, &cl5_br_s);
+				}
+				if (dada_cl5_backoff_update_w22(&cl5_bo, g_cl5_backoff_en != 0, panel_dark,
+				    short_sample ? 0u : window_ms, cl5_den_s, cl5_st_s)) {
+					__atomic_add_fetch(&g_stat_cl5_backoff_trips, 1ull, __ATOMIC_RELAXED);
+				}
+				g_stat_cl5_backoff_lvl = (cl5_bo.hold_ms > 0u) ? cl5_bo.lvl : 0u;
+			}
 			if (hakios_psci_set_interactive != NULL) {
-				bool interactive = dada_psci_interactive_v54(eff_mode, panel_dark, touch_stage, gpu_busy, gpu_ema);
+				uint32_t prime_busy_now = (domains > 1) ? busy[1] : 0u;
+				bool base_interactive = dada_psci_interactive_v54(eff_mode, panel_dark, touch_stage, gpu_busy, gpu_ema);
+				bool interactive = base_interactive || dada_psci_interactive_w22(eff_mode, panel_dark, touch_stage,
+				    gpu_busy, gpu_ema, prime_busy_now, (g_cl5_backoff_en != 0 && cl5_bo.hold_ms > 0u));
 				hakios_psci_set_interactive(interactive, panel_dark);
 			}
 		}
@@ -2600,9 +2854,13 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		}
 		if (!short_sample || panel_dark || boosted || touch_woken) {
 			extern void hakios_cpu_idle_set_quiet_light(bool quiet_light) __attribute__((weak));
-			quiet_light = dada_quiet_light_update_v56(eff_mode, g_cpu_profile, panel_dark,
-			    touch_stage, domains > 0 ? cpu_demand_khz[0] : 0u,
-			    domains > 1 ? cpu_demand_khz[1] : 0u, gpu_ema, &quiet_light_ticks);
+			uint32_t p0_dem = domains > 0 ? cpu_demand_khz[0] : 0u;
+			uint32_t p1_dem = domains > 1 ? cpu_demand_khz[1] : 0u;
+			quiet_light = (window_ms <= WINDOW_MS)
+			    ? dada_quiet_light_update_v56(eff_mode, g_cpu_profile, panel_dark,
+			          touch_stage, p0_dem, p1_dem, gpu_ema, &quiet_light_ticks)
+			    : dada_quiet_light_update_w22(eff_mode, g_cpu_profile, panel_dark,
+			          touch_stage, p0_dem, p1_dem, gpu_ema, window_ms, &quiet_light_ticks);
 			if (hakios_cpu_idle_set_quiet_light != NULL) {
 				hakios_cpu_idle_set_quiet_light(quiet_light);
 			}
@@ -3054,6 +3312,15 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 			len += extra3;
 		}
 	}
+	if (len > 0 && (size_t)len < sizeof(buf) - 1u) {
+		int extra4 = snprintf(buf + len, sizeof(buf) - (size_t)len,
+		    " cl5_bo=%u/%llu td_ign=%llu", g_stat_cl5_backoff_lvl,
+		    (unsigned long long)__atomic_load_n(&g_stat_cl5_backoff_trips, __ATOMIC_RELAXED),
+		    (unsigned long long)__atomic_load_n(&g_stat_touch_dark_ignored, __ATOMIC_RELAXED));
+		if (extra4 > 0) {
+			len += extra4;
+		}
+	}
 	if (len < 0) {
 		return EINVAL;
 	}
@@ -3128,6 +3395,27 @@ sysctl_nx789j_batt_therm(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_batt_therm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_batt_therm, "I",
     "NX789J closed-loop battery/chassis thermal throttling (0=off, 1=on)");
+
+static int
+sysctl_nx789j_cl5_backoff(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = g_cl5_backoff_en;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	g_cl5_backoff_en = val;
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_cl5_backoff, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_cl5_backoff, "I",
+    "NX789J Wave-22 bright-screen CL5 DENIED-storm hysteresis backoff (0=off, 1=on)");
 
 void hakios_dada_cpu_init(void);
 

@@ -2599,8 +2599,8 @@ IOMobileFramebufferUserClient::armVSync(void)
 		return;
 	}
 	/* one refresh after the last; pace down to 0.5 Hz (2000 ms) while OLED is off; instant wake via hakios_fb_panel_wake() */
-	bool panelOff = hakios_dada_panel_is_off();
 	uint64_t period_ns = fb_vsync_period_ns(hakios_dada_panel_is_off(), refreshHz());
+	bool panelOff = (period_ns == 2000000000ULL);
 	uint64_t base_ns = period_ns;
 	if (!panelOff) {
 		/* v54: a static lit picture: 60 Hz after 2 s, fb_vsync_idle_hz after 5 s (ProMotion-like idle cadence) */
@@ -2621,6 +2621,9 @@ IOMobileFramebufferUserClient::armVSync(void)
 			if (__atomic_exchange_n(&gFBVsyncSlowed, 1u, __ATOMIC_ACQ_REL) == 0u) {
 				(void) __atomic_add_fetch(&gFBVsyncSlowArms, 1u, __ATOMIC_RELAXED);
 			}
+		} else if (__atomic_load_n(&gFBVsyncSlowed, __ATOMIC_RELAXED) != 0u) {
+			/* Wave-22: clear stale slowed flag once back at full 120 Hz to avoid redundant touch-kick thread_calls. */
+			__atomic_store_n(&gFBVsyncSlowed, 0u, __ATOMIC_RELEASE);
 		}
 	}
 	nanoseconds_to_absolutetime(period_ns, &period);
