@@ -1811,6 +1811,7 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 				} else if (st->evt_code == QCA_HCI_EVT_DISCONN_COMPLETE &&
 				    st->evt_plen >= 4u && st->evt_hdr[0] == 0x00u) {
 					uint16_t h = (uint16_t)(bt_le16(st->evt_hdr + 1u) & 0x0fffu);
+					st->last_disconn_handle = h;
 					(void)bt_handle_list_remove(st->acl_handles, &st->acl_handle_cnt,
 					    REDWOOD_BT_MAX_ACL_HANDLES, h);
 					if (bt_handle_list_remove(st->sco_handles, &st->sco_handle_cnt,
@@ -1842,6 +1843,8 @@ redwood_bt_filter_rx_stream(struct redwood_bt_rx_filter_state *st, uint8_t *buf,
 				} else if (st->evt_code == QCA_HCI_EVT_HW_ERROR && st->evt_plen >= 1u) {
 					st->hw_err_evts++;
 					st->last_hw_err = st->evt_hdr[0];
+					/* Controller fault drops all live links: never strand local audio muted on dead BT handle */
+					redwood_bt_rx_filter_clear_links(st);
 				}
 			} else if (st->h4_type == QCA_HCI_PKT_ACL) {
 				st->acl_rx_pkts++;
@@ -3930,7 +3933,7 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		g_bt.s3_scan_cmds++;
 		if ((op == QCA_HCI_OP_LE_SET_SCAN_ENABLE || op == QCA_HCI_OP_LE_SET_EXT_SCAN_ENA) &&
 		    len >= 5u) {
-			g_bt.s3_scan_enabled = cmd[4];
+			__atomic_store_n(&g_bt.s3_scan_enabled, cmd[4], __ATOMIC_RELEASE);
 		}
 		if (scan_logged < 16u) {
 			scan_logged++;
@@ -3976,6 +3979,7 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		g_h4_tx_state.a2dp_acl_handle = 0u;
 		lck_mtx_unlock(&g_h4_lock);
 		__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bt.s3_scan_enabled, 0u, __ATOMIC_RELEASE);
 		if (g_bt.s3_hci_resets <= 8u) {
 			say("bt: s3 host HCI_Reset (0x0c03) #%u (cleared active ACL/SCO/ISO handles)\n",
 			    g_bt.s3_hci_resets);
@@ -4152,15 +4156,23 @@ redwood_bt_sk_take(uint8_t *p, uint32_t most)
 		p[taken++] = g_h4_ring[g_h4_out++ & (BT_H4_RING_CAP - 1u)];
 	}
 	ref_before = g_h4_rx_filter.refused_cnt;
+	uint32_t disconn_before = g_h4_rx_filter.disconn_evts;
+	uint32_t hwe_before = g_h4_rx_filter.hw_err_evts;
 	bool clear_a2dp = false;
 	if (taken != 0) {
 		redwood_bt_filter_rx_stream(&g_h4_rx_filter, p, taken);
-		bool a2dp_gone = (g_h4_rx_filter.acl_handle_cnt == 0) ||
+		bool hwe_fired = (g_h4_rx_filter.hw_err_evts != hwe_before);
+		bool same_burst_a2dp_disc = (g_h4_rx_filter.disconn_evts != disconn_before &&
+		    g_h4_tx_state.has_a2dp_handle != 0u &&
+		    g_h4_rx_filter.last_disconn_handle == g_h4_tx_state.a2dp_acl_handle);
+		bool a2dp_gone = hwe_fired || same_burst_a2dp_disc ||
+		    (g_h4_rx_filter.acl_handle_cnt == 0) ||
 		    (g_h4_tx_state.has_a2dp_handle != 0u &&
 		     !bt_handle_list_contains(g_h4_rx_filter.acl_handles,
 		         g_h4_rx_filter.acl_handle_cnt, REDWOOD_BT_MAX_ACL_HANDLES,
 		         g_h4_tx_state.a2dp_acl_handle));
-		if (a2dp_gone && g_h4_tx_state.a2dp_codec != REDWOOD_BT_A2DP_CODEC_NONE) {
+		if (a2dp_gone && (g_h4_tx_state.a2dp_codec != REDWOOD_BT_A2DP_CODEC_NONE ||
+		    g_h4_tx_state.has_a2dp_handle != 0u)) {
 			g_h4_tx_state.a2dp_codec = REDWOOD_BT_A2DP_CODEC_NONE;
 			g_h4_tx_state.has_a2dp_handle = 0u;
 			g_h4_tx_state.a2dp_acl_handle = 0u;
@@ -4780,6 +4792,39 @@ bt_pump_voice_cap_us(uint32_t sleep_us, bool has_voice_link)
 	return (has_voice_link && sleep_us > 4000u) ? 4000u : sleep_us;
 }
 
+/*
+ * Wave-14 bright-idle & detached BT pump backoff (layered atop v26 without altering v26 invariants):
+ *   - Active voice (HFP SCO / LE Audio ISO): strictly capped <= 4 ms (0 leeway).
+ *   - Active RX burst, recent I/O (< 250 ms), active ACL/HID/A2DP link, or active LE scan: unchanged.
+ *   - Bright screen + bluetoothd attached + ZERO connected links + NOT scanning: 8 ms -> 50 ms (20 Hz, -84% wakeups;
+ *     event-woken in < 0.1 ms by bt_pump_wake() on any TX HCI command or scan start).
+ *   - Detached standby (bluetoothd disconnected): 100 ms bright / 250 ms dark.
+ */
+static inline uint32_t
+bt_pump_sleep_us_w14(uint32_t v26_us, uint32_t pulled, bool recent_io, bool client_attached,
+    bool dark, bool has_active_link, bool scan_active, bool has_voice_link)
+{
+	uint32_t out = v26_us;
+
+	if (has_voice_link) {
+		return bt_pump_voice_cap_us(out, true);
+	}
+	if (pulled >= 64u || recent_io || has_active_link || scan_active) {
+		return out;
+	}
+	if (client_attached) {
+		if (!dark && out < 50000u) {
+			out = 50000u;
+		}
+	} else {
+		uint32_t det = dark ? 250000u : 100000u;
+		if (out < det) {
+			out = det;
+		}
+	}
+	return out;
+}
+
 static volatile uint32_t g_bt_cdev_active;
 
 static void
@@ -4794,7 +4839,7 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 	nanoseconds_to_absolutetime(250ULL * NSEC_PER_MSEC, &active_window);
 	while (!__atomic_load_n(&g_bt_leaving, __ATOMIC_ACQUIRE)) {
 		if (!__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE)) {
-			bt_sleep_ms(100u);
+			bt_pump_wait_us(500000u, 100000u);
 			continue;
 		}
 		uint32_t pulled = 0;
@@ -4835,11 +4880,13 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 		bool client_attached = (__atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE) != 0 ||
 		    __atomic_load_n(&g_bt_cdev_active, __ATOMIC_ACQUIRE) != 0);
 		bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+		bool scan_active = (__atomic_load_n(&g_bt.s3_scan_enabled, __ATOMIC_ACQUIRE) != 0u);
 		bool coalesce = (v26_coal != 0u);
 		uint32_t base_us = bt_pump_sleep_us(pulled, recent_io, client_attached, dark);
 		uint32_t sleep_us = bt_pump_sleep_us_v26(base_us, pulled, recent_io, client_attached,
 		    dark, has_active_link, dark_idle_ms);
-		sleep_us = bt_pump_voice_cap_us(sleep_us, has_voice_link);
+		sleep_us = bt_pump_sleep_us_w14(sleep_us, pulled, recent_io, client_attached,
+		    dark, has_active_link, scan_active, has_voice_link);
 		if (sleep_us <= 1000u) {
 			bt_sleep_us(sleep_us);
 		} else {
@@ -5172,6 +5219,8 @@ bt_stage3_on_ready(void)
 			thread_deallocate(th);
 			g_bt.s3_pump_started = true;
 		}
+	} else {
+		bt_pump_wake();
 	}
 	say("bt: Stage 3 serving bluetoothd (com.apple.uart.sk.bluetooth + /dev/uart.bluetooth)\n");
 }

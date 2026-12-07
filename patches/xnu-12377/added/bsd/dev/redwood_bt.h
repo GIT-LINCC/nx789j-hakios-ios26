@@ -397,6 +397,7 @@ struct redwood_bt_rx_filter_state {
 	uint32_t conn_comp_evts;/* Connection Complete / LE Conn Complete events */
 	uint32_t sync_conn_evts;/* Synchronous Connection Complete events (0x2c, HFP SCO/eSCO) */
 	uint32_t disconn_evts;  /* Disconnection Complete events (0x05) */
+	uint16_t last_disconn_handle; /* most recently disconnected 12-bit HCI handle */
 	uint32_t acl_rx_pkts;   /* RX ACL frames (0x02, A2DP/HID/L2CAP/SDP) */
 	uint32_t sco_rx_pkts;   /* RX SCO/eSCO frames (0x03, HFP voice) */
 	uint32_t iso_rx_pkts;   /* RX ISO frames (0x05, LE Audio) */

@@ -579,6 +579,15 @@ extern uint32_t hakios_dada_aec_erle_x10(const struct hakios_dada_aec_state *st)
 extern void hakios_dada_mic_dual_beam_mix(const int16_t *stereo_in, int16_t *mono_out, uint32_t frames);
 extern uint32_t hakios_dada_ref_ring_adjust(uint64_t written, uint64_t *cursor, uint32_t want);
 extern uint32_t hakios_dada_effective_below(uint32_t base_below, uint32_t spk_hw_route, uint32_t vmode, uint32_t ios_extra);
+extern uint32_t hakios_dada_amp_watcher_sleep_ms_ex(bool amps_on, uint32_t vmode,
+    bool route_pending, uint32_t depop_wait_ticks, bool local_amp_allowed, bool panel_off);
+extern bool hakios_dada_feeder_can_park_ex(bool idle_en, bool panel_off, bool amps_on,
+    uint32_t vmode, uint32_t ring_avail, uint32_t mic_wants,
+    bool depop_busy, uint32_t silent_periods,
+    uint64_t now_ticks, uint64_t last_activity_ticks, uint64_t min_quiet_ticks,
+    bool local_amp_allowed);
+extern bool hakios_dada_depop_local_ready(bool local_amp_allowed, bool has_nx_amp,
+    uint32_t want_spk_route, uint32_t hw_spk_route);
 struct hakios_dada_adv_snapshot {
 	uint32_t route, rchg, spk_route, mic_mode, mic_ch, mic_hw_ch;
 	uint32_t primary_amic, secondary_amic, aec_enable, mic_aec_enable;
@@ -1234,6 +1243,120 @@ main(void)
 		assert(dsp_blocks == 5000u && aec_blocks == 5000u);
 		printf("  [PASS] Wave-8 50,000-step Audio ref-ring/route/DSP(%u)/AEC(%u) fuzz (ASan+UBSan clean)\n",
 		    dsp_blocks, aec_blocks);
+	}
+
+	/* 12. Wave-14: Zero-pop AW88261 handshake, DSP/voice_dl history clear, BT/dark zero-idle parking,
+	 *     & 10,000-step VoLTE+BT route-switching state machine fuzz */
+	{
+		/* 12a. hakios_dada_depop_local_ready(): holds depop at 0 while AW88261 watcher switches profile */
+		assert(hakios_dada_depop_local_ready(false, true, 2u, 2u) == false);  /* External route -> muted */
+		assert(hakios_dada_depop_local_ready(true,  true, 1u, 0u) == false);  /* Waiting for watcher SPEAKER->RECEIVER */
+		assert(hakios_dada_depop_local_ready(true,  true, 1u, 1u) == true);   /* Watcher completed -> safe fade-in */
+		assert(hakios_dada_depop_local_ready(true,  false, 1u, 0u) == true);  /* Non-AW88261 host -> ready */
+
+		/* 12b. DSP & voice_dl zero-crossing history clear (zero stale impulse tail, preserves stats/cfg) */
+		struct redwood_speaker_dsp_state cdsp;
+		struct redwood_speaker_dsp_config ccfg;
+		struct redwood_voice_dl_state cvdl;
+		redwood_speaker_dsp_default_config(REDWOOD_DSP_PRESET_MUSIC, &ccfg);
+		ccfg.delay_l = 8u;
+		ccfg.delay_r = 8u;
+		redwood_speaker_dsp_reset(&cdsp, REDWOOD_DSP_PRESET_MUSIC);
+		redwood_speaker_dsp_set_config(&cdsp, &ccfg);
+		redwood_voice_dl_reset(&cvdl);
+		int16_t tone_p[128 * 2];
+		for (int i = 0; i < 128; i++) {
+			tone_p[2 * i] = 24000;
+			tone_p[2 * i + 1] = -24000;
+		}
+		redwood_speaker_dsp_process(&cdsp, tone_p, 128u);
+		redwood_voice_dl_process(&cvdl, tone_p, 128u, 1u, REDWOOD_VOICE_DL_GAIN_SPK_DEFAULT);
+		uint64_t saved_dsp_frames = cdsp.stats.frames;
+		uint64_t saved_vdl_frames = cvdl.stats.frames;
+		assert(saved_dsp_frames == 128u && saved_vdl_frames == 128u && cdsp.env_q15 > 0u);
+		redwood_speaker_dsp_clear_history(&cdsp);
+		redwood_voice_dl_clear_history(&cvdl);
+		assert(cdsp.stats.frames == saved_dsp_frames && cdsp.cfg.delay_l == 8u && cdsp.cfg.delay_r == 8u);
+		assert(cdsp.env_q15 == 0u && cdsp.gain_q15 == REDWOOD_DSP_Q15_ONE && cdsp.delay_pos == 0u);
+		assert(cvdl.stats.frames == saved_vdl_frames && cvdl.env_q15 == 0u && cvdl.gain_q15 == REDWOOD_DSP_Q15_ONE);
+		int16_t zblk[64 * 2];
+		memset(zblk, 0, sizeof(zblk));
+		redwood_speaker_dsp_process(&cdsp, zblk, 64u);
+		redwood_voice_dl_process(&cvdl, zblk, 64u, 2u, REDWOOD_VOICE_DL_GAIN_RCV_DEFAULT);
+		for (int i = 0; i < 128; i++) {
+			assert(zblk[i] == 0);
+		}
+
+		/* 12c. Zero-idle watcher (1 Hz during BT HFP / dark idle, 5 ms when route_pending or amps_on) */
+		assert(hakios_dada_amp_watcher_sleep_ms_ex(false, 2u, false, 0u, false, false) == 1000u); /* BT HFP call */
+		assert(hakios_dada_amp_watcher_sleep_ms_ex(false, 0u, false, 0u, false, false) == 1000u); /* BT A2DP */
+		assert(hakios_dada_amp_watcher_sleep_ms_ex(false, 0u, false, 0u, true,  true)  == 1000u); /* Dark local idle */
+		assert(hakios_dada_amp_watcher_sleep_ms_ex(false, 2u, true,  0u, false, false) == 5u);    /* Route switch pending! */
+		assert(hakios_dada_amp_watcher_sleep_ms_ex(true,  2u, false, 0u, true,  false) == 5u);    /* Local amps active */
+		assert(hakios_dada_amp_watcher_sleep_ms_ex(false, 0u, false, 0u, true,  false) == 200u);  /* Bright local idle */
+
+		/* 12d. Bright-screen BT A2DP/HFP silent feeder parking after 0.5 s (25 periods) */
+		assert(hakios_dada_feeder_can_park_ex(true, false, false, 2u, 0u, 0u, false, 25u, 500u, 490u, 1000u, false) == true);
+		assert(hakios_dada_feeder_can_park_ex(true, false, false, 2u, 0u, 0u, true,  25u, 500u, 490u, 1000u, false) == false); /* depop busy */
+		assert(hakios_dada_feeder_can_park_ex(true, false, false, 2u, 0u, 0u, false, 24u, 500u, 490u, 1000u, false) == false); /* < 0.5s */
+		assert(hakios_dada_feeder_can_park_ex(true, false, false, 0u, 0u, 0u, false, 50u, 500u, 490u, 1000u, true)  == false); /* bright local */
+
+		/* 12e. 10,000-step VoLTE+BT route-switch state machine fuzz with async watcher lag */
+		struct redwood_depop_ramp sdep;
+		struct redwood_speaker_dsp_state sdsp;
+		struct redwood_voice_dl_state svdl;
+		redwood_depop_init(&sdep, 0u, true);
+		redwood_speaker_dsp_reset(&sdsp, REDWOOD_DSP_PRESET_VOICE);
+		redwood_voice_dl_reset(&svdl);
+		uint32_t hw_route = 0u, pending_lag = 0u, want_hw = 0u;
+		uint32_t rng14 = 0x57313430u;
+		uint32_t switch_clears = 0u, prev_tr = 0u;
+		for (uint32_t step = 0u; step < 10000u; step++) {
+			rng14 ^= rng14 << 13; rng14 ^= rng14 >> 17; rng14 ^= rng14 << 5;
+			uint32_t r_req = (step % 7u == 0u) ? (rng14 % 5u) : want_hw;
+			if (r_req > 4u) r_req = 0u;
+			uint32_t vm = (rng14 >> 8) % 3u;
+			struct hakios_dada_route_plan hrp;
+			hakios_dada_audio_plan_route(r_req, vm, &hrp);
+			if (hrp.speaker_hw_route != hw_route && pending_lag == 0u) {
+				pending_lag = 1u + ((rng14 >> 12) & 3u); /* 1..4 periods async I2C watcher lag */
+			}
+			want_hw = r_req;
+			bool local_rdy = hakios_dada_depop_local_ready(hrp.local_amp_allowed, true, hrp.speaker_hw_route, hw_route);
+			if (hrp.speaker_hw_route != hw_route) {
+				assert(!local_rdy);
+			}
+			redwood_depop_request_route(&sdep, hrp.speaker_hw_route, local_rdy);
+			int16_t blk[64 * 2];
+			for (int i = 0; i < 64; i++) {
+				blk[2 * i] = 16000;
+				blk[2 * i + 1] = -16000;
+			}
+			if (vm != 0u) {
+				redwood_voice_dl_process(&svdl, blk, 64u, vm,
+				    (vm == 2u) ? REDWOOD_VOICE_DL_GAIN_RCV_DEFAULT : REDWOOD_VOICE_DL_GAIN_SPK_DEFAULT);
+			} else {
+				redwood_speaker_dsp_process(&sdsp, blk, 64u);
+			}
+			bool sw = redwood_depop_apply(&sdep, blk, 64u, local_rdy);
+			if (sw) {
+				redwood_speaker_dsp_clear_history(&sdsp);
+				redwood_voice_dl_clear_history(&svdl);
+				switch_clears++;
+			}
+			assert(sdep.transitions >= prev_tr);
+			prev_tr = sdep.transitions;
+			assert(sdsp.stats.clipped_samples == 0u && svdl.stats.clipped_samples == 0u);
+			if (pending_lag > 0u) {
+				pending_lag--;
+				if (pending_lag == 0u) {
+					hw_route = hrp.speaker_hw_route;
+				}
+			}
+		}
+		assert(switch_clears > 200u);
+		printf("  [PASS] Wave-14 10,000-step VoLTE+BT route-switch SM fuzz (clears=%u, depop_tr=%u, clip=0, ASan+UBSan clean)\n",
+		    switch_clears, sdep.transitions);
 	}
 
 	printf("ALL_DAUDIO_ADV_TESTS_PASS\n");
@@ -2018,6 +2141,39 @@ main(void)
 		g_mock_bt_audio_link[0] = '\0';
 		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
 
+		/* 6c. Wave-14: Live SPEAKER <-> RECEIVER hot-switch smooth crossfade (ZERO 1-sample snap click!) */
+		g_audio_out_frames = 0;
+		g_capture_audio_writes = true;
+		assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 32768u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		/* Hot-switch SPEAKER -> RECEIVER while streaming live tone: smooth 10ms fade-out -> 0 -> 10ms fade-in */
+		assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER_SRC, 0, &spk_src, 0, NULL, sizeof(earp), &earp) == 0);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() < 1024u); /* hit exact 0 at sample 475, just beginning smooth fade-in */
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 32768u);
+		/* Hot-switch RECEIVER -> SPEAKER while streaming live tone: smooth crossfade again */
+		assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER_SRC, 0, &spk_src, 0, NULL, sizeof(spkr), &spkr) == 0);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() < 1024u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 32768u);
+		int32_t xfade_max_delta = 0;
+		uint32_t zero_cross_hits = 0u;
+		for (uint32_t i = 1u; i < g_audio_out_frames; i++) {
+			int32_t d = (int32_t)g_audio_out_cap[i * 2u] - (int32_t)g_audio_out_cap[(i - 1u) * 2u];
+			if (d < 0) d = -d;
+			if (d > xfade_max_delta) xfade_max_delta = d;
+			if (i >= 480u && g_audio_out_cap[i * 2u] == 0) zero_cross_hits++;
+		}
+		assert(xfade_max_delta <= 64 && zero_cross_hits >= 2u);
+		printf("  [PASS] Wave-14 live SPEAKER<->RECEIVER crossfade: %u frames, max_delta=%d/32768 (<=64), zero_cross=%u\n",
+		    g_audio_out_frames, xfade_max_delta, zero_cross_hits);
+		g_capture_audio_writes = false;
+		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+
 		/* 6b. Wave-6 AUD-5: Background GetZeroTimeStamp() 3-tick BT exit debounce (prevents 100ms flicker pops) */
 		assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
 		Float64 z_st = 0.0;
@@ -2769,6 +2925,15 @@ def check_static_invariants() -> None:
     assert "nx789j_audio_adv_stats" in dau
     assert "redwood_bt_get_audio_link(" in dau
 
+    # Wave-14 zero-pop AW88261 handshake, DSP/voice_dl history clear, zero-idle parking & BT zero-polling invariants
+    assert "redwood_speaker_dsp_clear_history(" in dsph and "redwood_speaker_dsp_clear_history(" in dau
+    assert "redwood_voice_dl_clear_history(" in dsph and "redwood_voice_dl_clear_history(" in dau
+    assert "hakios_dada_depop_local_ready(" in dau
+    assert "hakios_dada_feeder_can_park_ex(" in dau
+    assert "hakios_dada_amp_watcher_sleep_ms_ex(" in dau
+    assert "bt_pump_sleep_us_w14(" in btc
+    assert "spk_ramp_crossfade" in plg
+
     # redwood_audio.c ioctl forwarding for 5..13
     for tok in (
         "REDWOOD_AUDIO_SET_VOICE_MODE", "REDWOOD_AUDIO_GET_VOICE_MODE",
@@ -2870,40 +3035,43 @@ def run_speaker_asan_tests() -> None:
 
 
 def run_daudio_asan_tests() -> None:
-    print("[4/7] Compiling & running hakios_dada_audio.c ASan + LSan + UBSan (Multi-Mic + AEC + 5-Way Route)...")
-    cc = _find_clang()
+    print("[4/7] Compiling & running hakios_dada_audio.c dual-compiler ASan + LSan + UBSan (Multi-Mic + AEC + 5-Way Route + Wave-14 SM)...")
+    compilers = _find_host_compilers()
     with tempfile.TemporaryDirectory(prefix="p1_dau_") as td:
         td_p = Path(td)
         harness = td_p / "dau_test.c"
-        exe = td_p / "dau_test"
         harness.write_text(DAUDIO_HARNESS_C, encoding="utf-8")
-        cmd = [
-            cc, "-std=c11", "-O1", "-g",
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-            "-fno-omit-frame-pointer",
-            "-Wall", "-Wextra", "-Werror",
-            "-DHAKIOS_DAUDIO_HOST_TEST=1",
-            f"-I{DAUDIO_C.parent}",
-            str(DAUDIO_C), str(harness), "-lm", "-o", str(exe),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        if res.returncode != 0:
-            raise RuntimeError(f"daudio host build failed:\n{res.stdout}\n{res.stderr}")
-        env = dict(os.environ)
-        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
-        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        res = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=90)
-        if res.returncode != 0 or "ALL_DAUDIO_ADV_TESTS_PASS" not in res.stdout:
-            raise RuntimeError(f"daudio host tests failed:\n{res.stdout}\n{res.stderr}")
         c2py_adv = ""
         c2py_dsp = ""
-        for line in res.stdout.strip().splitlines():
-            if line.startswith("C2PY_AUDIO_ADV:"):
-                c2py_adv = line[len("C2PY_AUDIO_ADV:"):]
-            elif line.startswith("C2PY_AUDIO_DSP:"):
-                c2py_dsp = line[len("C2PY_AUDIO_DSP:"):]
-            else:
-                print(f"  {line}")
+        for idx, cc in enumerate(compilers):
+            exe = td_p / f"dau_test_{idx}"
+            extra_w = ["-Wno-sign-compare"] if "gcc" in Path(cc).name else []
+            cmd = [
+                cc, "-std=c11", "-O1", "-g",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+                "-Wall", "-Wextra", "-Werror", *extra_w,
+                "-DHAKIOS_DAUDIO_HOST_TEST=1",
+                f"-I{DAUDIO_C.parent}",
+                str(DAUDIO_C), str(harness), "-lm", "-o", str(exe),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if res.returncode != 0:
+                raise RuntimeError(f"daudio host build ({cc}) failed:\n{res.stdout}\n{res.stderr}")
+            env = dict(os.environ)
+            env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+            env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+            res = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=90)
+            if res.returncode != 0 or "ALL_DAUDIO_ADV_TESTS_PASS" not in res.stdout:
+                raise RuntimeError(f"daudio host tests ({cc}) failed:\n{res.stdout}\n{res.stderr}")
+            print(f"  [PASS] Compiler {Path(cc).name} strict ASan+LSan+UBSan:")
+            for line in res.stdout.strip().splitlines():
+                if line.startswith("C2PY_AUDIO_ADV:"):
+                    c2py_adv = line[len("C2PY_AUDIO_ADV:"):]
+                elif line.startswith("C2PY_AUDIO_DSP:"):
+                    c2py_dsp = line[len("C2PY_AUDIO_DSP:"):]
+                else:
+                    print(f"    {line}")
         assert c2py_adv and c2py_dsp, "Missing C2PY_AUDIO_ADV / C2PY_AUDIO_DSP snapshots"
 
         # Wave-7 real C->Python E2E + full verify_bt_audio_iris_live.py offline CI + HTML/MD + XSS/PII gates
@@ -2933,7 +3101,7 @@ def run_daudio_asan_tests() -> None:
         }
         p_c2py = subprocess.run(
             [sys.executable, str(verifier), "--stdin", "--profile", "earpiece-call", "--json"],
-            input=json.dumps(bundle), capture_output=True, text=True, check=False,
+            input=json.dumps(bundle), capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_c2py.returncode == 0, f"Audio C->Py earpiece-call failed:\n{p_c2py.stdout}\n{p_c2py.stderr}"
         v_obj = json.loads(p_c2py.stdout)
@@ -2944,7 +3112,7 @@ def run_daudio_asan_tests() -> None:
         r_md = td_p / "w7_all.md"
         p_all = subprocess.run(
             [sys.executable, str(verifier), "--offline-fixture", "all", "--json", "--report-html", str(r_html), "--report-md", str(r_md)],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_all.returncode == 0, f"verifier --offline-fixture all failed:\n{p_all.stdout}\n{p_all.stderr}"
         o_all = json.loads(p_all.stdout)
@@ -2958,7 +3126,7 @@ def run_daudio_asan_tests() -> None:
         s_md = td_p / "w7_series.md"
         p_ser = subprocess.run(
             [sys.executable, str(verifier), "--offline-fixture", "series-all", "--json", "--report-html", str(s_html), "--report-md", str(s_md)],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_ser.returncode == 0, f"verifier --offline-fixture series-all failed:\n{p_ser.stdout}\n{p_ser.stderr}"
         o_ser = json.loads(p_ser.stdout)
@@ -2970,7 +3138,7 @@ def run_daudio_asan_tests() -> None:
         xss_bundle["hw.nx789j_bt_stats"] = "<script>alert(1)</script><img onerror=alert(2)>"
         p_xss = subprocess.run(
             [sys.executable, str(verifier), "--stdin", "--report-html", str(xss_html)],
-            input=json.dumps(xss_bundle), capture_output=True, text=True, check=False,
+            input=json.dumps(xss_bundle), capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_xss.returncode == 1
         xss_txt = xss_html.read_text(encoding="utf-8")
@@ -2980,7 +3148,7 @@ def run_daudio_asan_tests() -> None:
         pii_bundle["hw.nx789j_bt_stats"] = bt_ready + " imsi=460001234567890"
         p_pii = subprocess.run(
             [sys.executable, str(verifier), "--stdin", "--json"],
-            input=json.dumps(pii_bundle), capture_output=True, text=True, check=False,
+            input=json.dumps(pii_bundle), capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_pii.returncode == 1 and json.loads(p_pii.stdout)["zero_pii_ok"] is False
 
@@ -2989,7 +3157,7 @@ def run_daudio_asan_tests() -> None:
         sl_md = td_p / "w8_serial.md"
         p_sl = subprocess.run(
             [sys.executable, str(verifier), "--offline-fixture", "serial-all", "--json", "--report-html", str(sl_html), "--report-md", str(sl_md)],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_sl.returncode == 0, f"verifier --offline-fixture serial-all failed:\n{p_sl.stdout}\n{p_sl.stderr}"
         o_sl = json.loads(p_sl.stdout)
@@ -3007,7 +3175,7 @@ def run_daudio_asan_tests() -> None:
         base_json.write_text(p_c2py.stdout, encoding="utf-8")
         p_cmp_ok = subprocess.run(
             [sys.executable, str(verifier), "--compare", str(base_json), str(base_json), "--report-html", str(diff_html), "--report-md", str(diff_md)],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_cmp_ok.returncode == 0 and json.loads(p_cmp_ok.stdout)["schema"] == "nx789j.btaudio_iris.diff.v1"
         bad_v = json.loads(p_c2py.stdout)
@@ -3016,7 +3184,7 @@ def run_daudio_asan_tests() -> None:
         cur_bad_json.write_text(json.dumps(bad_v, indent=2) + "\n", encoding="utf-8")
         p_cmp_bad = subprocess.run(
             [sys.executable, str(verifier), "--compare", str(base_json), str(cur_bad_json), "--report-html", str(diff_html), "--report-md", str(diff_md)],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_cmp_bad.returncode == 2, f"Expected --compare regression rc=2, got {p_cmp_bad.returncode}"
         o_diff = json.loads(p_cmp_bad.stdout)
@@ -3032,7 +3200,7 @@ def run_daudio_asan_tests() -> None:
                 sys.executable, str(verifier), "--offline-fixture", "trend-all", "--json",
                 "--report-html", str(tr_html), "--report-md", str(tr_md), "--export-bundle", str(tr_bdir),
             ],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_tr.returncode == 0, f"verifier --offline-fixture trend-all failed:\n{p_tr.stdout}\n{p_tr.stderr}"
         o_tr = json.loads(p_tr.stdout)
@@ -3044,18 +3212,18 @@ def run_daudio_asan_tests() -> None:
         assert "<svg" in tr_h_txt and "http://" not in tr_h_txt and "https://" not in tr_h_txt and "<script" not in tr_h_txt.lower()
         p_tr_ver = subprocess.run(
             [sys.executable, str(verifier), "--verify-bundle", str(tr_bdir), "--require-pass", "--json"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_tr_ver.returncode == 0 and json.loads(p_tr_ver.stdout)["checks_passed"] == 7
 
         p_tr_cli_ok = subprocess.run(
             [sys.executable, str(verifier), "--trend", f"w7={base_json}", f"w8={base_json}"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_tr_cli_ok.returncode == 0 and json.loads(p_tr_cli_ok.stdout)["verdict"] == "PASS"
         p_tr_cli_bad = subprocess.run(
             [sys.executable, str(verifier), "--trend", f"w7={base_json}", f"w8={cur_bad_json}"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_tr_cli_bad.returncode == 2 and json.loads(p_tr_cli_bad.stdout)["verdict"] == "FAIL"
 
@@ -3069,7 +3237,7 @@ def run_daudio_asan_tests() -> None:
         tr_csv = td_p / "w12_trend.csv"
         p_tdir = subprocess.run(
             [sys.executable, str(verifier), "--trend-dir", str(tdir), "--report-csv", str(tr_csv)],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_tdir.returncode == 0
         o_tdir = json.loads(p_tdir.stdout)
@@ -3078,19 +3246,27 @@ def run_daudio_asan_tests() -> None:
         assert len(tr_csv.read_text(encoding="utf-8").strip().splitlines()) == 4
         p_tdir_bad = subprocess.run(
             [sys.executable, str(verifier), "--trend-dir", str(td_p / "missing_dir")],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_tdir_bad.returncode == 2
         p_ball = subprocess.run(
             [sys.executable, str(verifier), "--offline-fixture", "bundle-all", "--json"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         assert p_ball.returncode == 0
         o_ball = json.loads(p_ball.stdout)
         assert o_ball["checks_passed"] == 41 and o_ball["checks_failed"] == 0
+        # Wave-14: verify 5-hop VoLTE route-switch state machine offline fixture directly
+        p_volte = subprocess.run(
+            [sys.executable, str(verifier), "--offline-fixture", "series-volte-route-switch", "--json"],
+            capture_output=True, text=True, check=False, timeout=60,
+        )
+        assert p_volte.returncode == 0, f"series-volte-route-switch failed:\n{p_volte.stdout}\n{p_volte.stderr}"
+        o_volte = json.loads(p_volte.stdout)
+        assert o_volte["verdict"] == "PASS" and o_volte["series_profile"] == "volte-route-switch" and o_volte["sample_count"] == 5
         print(
-            f"  [PASS] Wave-7/8/11/12 real C->Py Audio/AEC/DSP E2E (ERLE={v_obj['telemetry']['audio_adv']['aec_erle_x10']/10.0:.1f}dB) "
-            f"+ verifier all({o_all['checks_passed']}/0) + series-all({o_ser['checks_passed']}/0) "
+            f"  [PASS] Wave-7/8/11/12/14 real C->Py Audio/AEC/DSP E2E (ERLE={v_obj['telemetry']['audio_adv']['aec_erle_x10']/10.0:.1f}dB) "
+            f"+ verifier all({o_all['checks_passed']}/0) + series-all({o_ser['checks_passed']}/0, volte-switch 5-hop PASS) "
             f"+ serial-all({o_sl['checks_passed']}/0) + bundle-all({o_ball['checks_passed']}/0) "
             f"+ trend-all({o_tr['checks_passed']}/0, 6/6 neg CAUGHT) + --trend-dir/--report-csv + signed trend.csv OK"
         )

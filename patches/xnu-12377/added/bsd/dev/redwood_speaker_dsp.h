@@ -244,6 +244,20 @@ redwood_speaker_dsp_reset(struct redwood_speaker_dsp_state *st, uint32_t preset)
 	st->stats.min_gain_q15 = REDWOOD_DSP_Q15_ONE;
 }
 
+/* Clear biquad, micro-delay, and DRC envelope history on zero-crossing route switch while preserving cfg & stats. */
+static inline void
+redwood_speaker_dsp_clear_history(struct redwood_speaker_dsp_state *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	memset(st->bq, 0, sizeof(st->bq));
+	memset(st->delay_buf, 0, sizeof(st->delay_buf));
+	st->delay_pos = 0u;
+	st->env_q15 = 0u;
+	st->gain_q15 = REDWOOD_DSP_Q15_ONE;
+}
+
 static inline void
 redwood_speaker_dsp_set_config(struct redwood_speaker_dsp_state *st,
     const struct redwood_speaker_dsp_config *cfg)
@@ -649,6 +663,18 @@ redwood_voice_dl_reset(struct redwood_voice_dl_state *st)
 	memset(st, 0, sizeof(*st));
 	st->gain_q15 = REDWOOD_DSP_Q15_ONE;
 	st->stats.min_gain_q15 = REDWOOD_DSP_Q15_ONE;
+}
+
+/* Clear VoLTE downlink biquad & DRC envelope history on zero-crossing route switch while preserving stats. */
+static inline void
+redwood_voice_dl_clear_history(struct redwood_voice_dl_state *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	memset(st->bq, 0, sizeof(st->bq));
+	st->env_q15 = 0u;
+	st->gain_q15 = REDWOOD_DSP_Q15_ONE;
 }
 
 /*

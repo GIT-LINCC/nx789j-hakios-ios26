@@ -425,7 +425,9 @@ static UInt64 bt_poll_last_ticks;
 
 static volatile uint32_t spk_ramp_want_open = 1u;
 static volatile uint32_t spk_ramp_reset_in = 0u;
+static volatile uint32_t spk_ramp_crossfade = 0u;
 static uint32_t spk_ramp_mode = PLUGIN_DEPOP_OPEN;
+static bool spk_ramp_pending_fadein = false;
 static volatile uint32_t spk_ramp_gain_q15 = PLUGIN_DEPOP_Q15_ONE;
 
 /* Microphone fd lifetime protection (eliminates stop_io() / RT codec_read() lockless race) */
@@ -775,11 +777,18 @@ sync_voice_mode_locked(bool force_poll)
 
 	__atomic_store_n(&voice_mode, next, __ATOMIC_RELEASE);
 	if (next_route != prev_route) {
+		bool prev_local_audible = (prev_route == REDWOOD_AUDIO_ROUTE_SPEAKER ||
+		    prev_route == REDWOOD_AUDIO_ROUTE_RECEIVER);
 		kernel_audio_route = next_route;
 		audio_route_to_kernel(next_route);
 		__atomic_store_n(&spk_ramp_want_open, local_audible ? 1u : 0u, __ATOMIC_RELEASE);
 		if (local_audible) {
-			__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
+			if (prev_local_audible) {
+				/* Live local-to-local switch (SPEAKER <-> RECEIVER): smooth fade-out -> 0 -> fade-in (0 click!) */
+				__atomic_store_n(&spk_ramp_crossfade, 1u, __ATOMIC_RELEASE);
+			} else {
+				__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
+			}
 		}
 		need_mic_sync = true;
 		say("redwood: audio: hot-switch route %u -> %u (bt_a2dp=%u/%u bt_hfp=%u/%u local=%u)\n",
@@ -2187,14 +2196,26 @@ speaker_write_with_depop(const int16_t *src, UInt32 frames, bool mono_mirror)
 {
 	uint32_t want_open = __atomic_load_n(&spk_ramp_want_open, __ATOMIC_ACQUIRE);
 	uint32_t do_reset = __atomic_exchange_n(&spk_ramp_reset_in, 0u, __ATOMIC_ACQ_REL);
+	uint32_t do_xfade = __atomic_exchange_n(&spk_ramp_crossfade, 0u, __ATOMIC_ACQ_REL);
 	uint32_t g = __atomic_load_n(&spk_ramp_gain_q15, __ATOMIC_RELAXED);
 
 	if (do_reset != 0u && want_open != 0u) {
 		g = 0u;
+		spk_ramp_pending_fadein = false;
 		spk_ramp_mode = PLUGIN_DEPOP_FADING_IN;
-	} else if (want_open != 0u && (spk_ramp_mode == PLUGIN_DEPOP_SILENT || spk_ramp_mode == PLUGIN_DEPOP_FADING_OUT)) {
+	} else if (do_xfade != 0u && want_open != 0u) {
+		if (g > 0u) {
+			spk_ramp_pending_fadein = true;
+			spk_ramp_mode = PLUGIN_DEPOP_FADING_OUT;
+		} else {
+			spk_ramp_pending_fadein = false;
+			spk_ramp_mode = PLUGIN_DEPOP_FADING_IN;
+		}
+	} else if (want_open != 0u && (spk_ramp_mode == PLUGIN_DEPOP_SILENT ||
+	    (spk_ramp_mode == PLUGIN_DEPOP_FADING_OUT && !spk_ramp_pending_fadein))) {
 		spk_ramp_mode = PLUGIN_DEPOP_FADING_IN;
 	} else if (want_open == 0u && (spk_ramp_mode == PLUGIN_DEPOP_OPEN || spk_ramp_mode == PLUGIN_DEPOP_FADING_IN)) {
+		spk_ramp_pending_fadein = false;
 		spk_ramp_mode = PLUGIN_DEPOP_FADING_OUT;
 	}
 
@@ -2257,7 +2278,12 @@ speaker_write_with_depop(const int16_t *src, UInt32 frames, bool mono_mirror)
 						g -= PLUGIN_DEPOP_STEP_Q15;
 					} else {
 						g = 0u;
-						spk_ramp_mode = PLUGIN_DEPOP_SILENT;
+						if (spk_ramp_pending_fadein && want_open != 0u) {
+							spk_ramp_pending_fadein = false;
+							spk_ramp_mode = PLUGIN_DEPOP_FADING_IN;
+						} else {
+							spk_ramp_mode = PLUGIN_DEPOP_SILENT;
+						}
 					}
 				} else if (spk_ramp_mode == PLUGIN_DEPOP_FADING_IN) {
 					if (g + PLUGIN_DEPOP_STEP_Q15 < PLUGIN_DEPOP_Q15_ONE) {
@@ -2424,7 +2450,9 @@ redwood_audio_test_reset(void)
 	bt_poll_last_ticks = 0;
 	__atomic_store_n(&spk_ramp_want_open, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&spk_ramp_reset_in, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&spk_ramp_crossfade, 0u, __ATOMIC_RELEASE);
 	spk_ramp_mode = PLUGIN_DEPOP_OPEN;
+	spk_ramp_pending_fadein = false;
 	__atomic_store_n(&spk_ramp_gain_q15, PLUGIN_DEPOP_Q15_ONE, __ATOMIC_RELEASE);
 	speaker_volume = 1.0f;
 	receiver_volume = 1.0f;

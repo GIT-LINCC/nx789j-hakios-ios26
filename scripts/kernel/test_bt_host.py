@@ -315,7 +315,11 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static bool\nbt_handle_list_remove("),
         extract_func(BT_C, "static void\nredwood_bt_rx_filter_clear_links("),
         extract_func(BT_C, "static void\nredwood_bt_filter_rx_stream("),
+        extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us("),
+        extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_v26("),
+        extract_func(BT_C, "static inline uint32_t\nbt_pump_dark_leeway_us("),
         extract_func(BT_C, "static inline uint32_t\nbt_pump_voice_cap_us("),
+        extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w14("),
         extract_func(BLUETOOL_C, "static bool\nbluetool_plist_needs_upgrade("),
         BLUETOOL_C[BLUETOOL_C.index("enum bt_wait_action {"):BLUETOOL_C.index("static bool\nensure_kernel_bt_ready(")],
         extract_func(BLUETOOL_C, "static void\nbluetool_bt_audio_route_commit("),
@@ -334,6 +338,9 @@ def test_suite_protocol_and_policy():
 #endif
 #define BT_NVM_MAX_FILE_SZ   (64u << 10)
 #define BT_PATCH_MAX_FILE_SZ (1u << 20)
+#define BT_DARK_IDLE_DEFAULT_MS 200u
+#define BT_DARK_IDLE_MIN_MS     45u
+#define BT_DARK_IDLE_MAX_MS     500u
 #include "redwood_bt.h"
 
 ''' + "\n".join(funcs) + r'''
@@ -1268,12 +1275,27 @@ int main(void) {
                     }
                 }
                 bool has_voice = (frx.sco_handle_cnt != 0u || frx.iso_handle_cnt != 0u);
+                bool has_link = (frx.acl_handle_cnt != 0u || has_voice);
+                bool dark_f = ((rng >> 2) & 1u) != 0u;
+                bool att_f = ((rng >> 3) & 1u) != 0u;
+                bool scan_f = ((rng >> 4) & 1u) != 0u;
+                bool rec_f = ((rng >> 5) & 1u) != 0u;
                 uint32_t req_sleep = 1000u + (rng % 200000u);
                 uint32_t capped = bt_pump_voice_cap_us(req_sleep, has_voice);
                 if (has_voice) {
                     assert(capped <= 4000u && capped <= req_sleep);
                 } else {
                     assert(capped == req_sleep);
+                }
+                uint32_t b_us = bt_pump_sleep_us(0u, rec_f, att_f, dark_f);
+                uint32_t v26_us = bt_pump_sleep_us_v26(b_us, 0u, rec_f, att_f, dark_f, has_link, 200u);
+                uint32_t w14_us = bt_pump_sleep_us_w14(v26_us, 0u, rec_f, att_f, dark_f, has_link, scan_f, has_voice);
+                if (has_voice) {
+                    assert(w14_us <= 4000u && bt_pump_dark_leeway_us(w14_us, dark_f, true) == 0u);
+                } else if (!rec_f && !has_link && !scan_f) {
+                    if (att_f && !dark_f) assert(w14_us == 50000u);
+                    if (!att_f && !dark_f) assert(w14_us == 100000u);
+                    if (!att_f && dark_f) assert(w14_us == 250000u);
                 }
                 rx_evts_fuzz++;
             } else {
@@ -1307,8 +1329,31 @@ int main(void) {
             }
         }
         assert(h4_pkts_fuzz > 15000u && rx_evts_fuzz > 15000u && route_rollbacks > 100u);
-        printf("[PASS] Wave-8 50,000-step BT H4-split/ACL-SCO-ISO/voice-cap/route-FSM fuzz (h4=%u rx=%u rollbacks=%u, ASan+UBSan clean)\n",
+        printf("[PASS] Wave-8/14 50,000-step BT H4-split/ACL-SCO-ISO/voice-cap/w14-power/route-FSM fuzz (h4=%u rx=%u rollbacks=%u, ASan+UBSan clean)\n",
                h4_pkts_fuzz, rx_evts_fuzz, route_rollbacks);
+    }
+
+    /* 11. Wave-14 deterministic bt_pump_sleep_us_w14 bright-idle & detached zero-polling truth table */
+    {
+        /* Bright idle (attached, 0 links, 0 scan, 0 recent_io): 8 ms -> 50 ms (-84% wakeups) */
+        uint32_t b = bt_pump_sleep_us(0u, false, true, false);
+        uint32_t v = bt_pump_sleep_us_v26(b, 0u, false, true, false, false, 200u);
+        assert(b == 8000u && v == 8000u);
+        assert(bt_pump_sleep_us_w14(v, 0u, false, true, false, false, false, false) == 50000u);
+        /* Bright active LE scan or active ACL/HID/A2DP link: keeps responsive 8 ms */
+        assert(bt_pump_sleep_us_w14(v, 0u, false, true, false, false, true, false) == 8000u);
+        assert(bt_pump_sleep_us_w14(v, 0u, false, true, false, true, false, false) == 8000u);
+        /* Active HFP SCO / LE Audio ISO: strictly <= 4 ms & 0 coalescing leeway even dark/detached */
+        assert(bt_pump_sleep_us_w14(200000u, 0u, false, true, true, true, false, true) == 4000u);
+        assert(bt_pump_dark_leeway_us(4000u, true, true) == 0u);
+        /* Dark idle attached (0 links): preserves v26 200 ms */
+        uint32_t bd = bt_pump_sleep_us(0u, false, true, true);
+        uint32_t vd = bt_pump_sleep_us_v26(bd, 0u, false, true, true, false, 200u);
+        assert(vd == 200000u && bt_pump_sleep_us_w14(vd, 0u, false, true, true, false, false, false) == 200000u);
+        /* Detached standby: 100 ms bright / 250 ms dark */
+        assert(bt_pump_sleep_us_w14(25000u, 0u, false, false, false, false, false, false) == 100000u);
+        assert(bt_pump_sleep_us_w14(100000u, 0u, false, false, true, false, false, false) == 250000u);
+        printf("[PASS] Wave-14 bt_pump_sleep_us_w14 bright-idle 50ms / detached 100-250ms / HFP<=4ms verified\n");
     }
 
     printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, RF-NVM, A2DP/HFP router & Stage 3 VSC/BlueTool (ASan+UBSan clean)\n");
@@ -2475,6 +2520,68 @@ int main(void) {
         printf("C2PY_BT_LINK_DISC:%s\n", c2py_l);
     }
 
+    /* Case 6c (Wave-14): Same-burst A2DP handle disconnect + immediate BLE reconnect reusing exact handle 0x0025
+     * MUST clear a2dp_active immediately (defeating 2 s ghost-mute on same-handle reuse!) */
+    {
+        struct redwood_bt_audio_link al14;
+        uint8_t dr14[128];
+        uint8_t ev_c25[14] = { 0x04, 0x03, 0x0b, 0x00, 0x25, 0x00, 1,2,3,4,5,6, 0x01, 0x00 };
+        uint8_t acl_a2dp25[48];
+        memset(acl_a2dp25, 0, sizeof(acl_a2dp25));
+        acl_a2dp25[0] = QCA_HCI_PKT_ACL;
+        acl_a2dp25[1] = 0x25; acl_a2dp25[2] = 0x20;
+        acl_a2dp25[3] = 43u; acl_a2dp25[4] = 0u;
+        acl_a2dp25[5] = 39u; acl_a2dp25[6] = 0u;
+        acl_a2dp25[7] = 0x45; acl_a2dp25[8] = 0x00;
+        acl_a2dp25[9] = 0x80; acl_a2dp25[10] = 96u;
+        acl_a2dp25[21] = 0x47; acl_a2dp25[22] = 0xfc;
+        q_push(ev_c25, sizeof(ev_c25));
+        assert(bt_se14_pull() == sizeof(ev_c25));
+        assert(redwood_bt_sk_take(dr14, sizeof(dr14)) == sizeof(ev_c25));
+        redwood_bt_sk_put(acl_a2dp25, sizeof(acl_a2dp25));
+        redwood_bt_get_audio_link(&al14);
+        assert(al14.a2dp_active == 1u && al14.route_hint == REDWOOD_BT_ROUTE_HINT_A2DP);
+
+        /* Single burst: Disconn(0x0025) immediately followed by LE_Conn_Complete(0x0025) */
+        uint8_t ev_d25[7] = { 0x04, 0x05, 0x04, 0x00, 0x25, 0x00, 0x13 };
+        uint8_t ev_le25[22] = {
+            0x04, 0x3e, 19u, 0x01, 0x00, 0x25, 0x00, 0x00, 0x00,
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x18, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00
+        };
+        q_push(ev_d25, sizeof(ev_d25));
+        q_push(ev_le25, sizeof(ev_le25));
+        assert(bt_se14_pull() == sizeof(ev_d25) + sizeof(ev_le25));
+        assert(redwood_bt_sk_take(dr14, sizeof(dr14)) == sizeof(ev_d25) + sizeof(ev_le25));
+        redwood_bt_get_audio_link(&al14);
+        assert(al14.acl_active_cnt >= 1u); /* Reused 0x0025 BLE ACL is alive */
+        assert(al14.a2dp_active == 0u && al14.a2dp_codec == REDWOOD_BT_A2DP_CODEC_NONE &&
+               al14.route_hint == REDWOOD_BT_ROUTE_HINT_LOCAL);
+
+        /* Case 6d (Wave-14): HCI Hardware Error (0x10) during active ACL+SCO+A2DP MUST immediately
+         * purge all dead links & clear a2dp_active / route_hint so local audio is never left muted! */
+        uint8_t ev_sco46[20] = {
+            0x04, 0x2c, 17u, 0x00, 0x46, 0x00, 1,2,3,4,5,6, 0x02, 12u, 1u, 60u, 0u, 60u, 0u, 0x03
+        };
+        q_push(ev_sco46, sizeof(ev_sco46));
+        assert(bt_se14_pull() == sizeof(ev_sco46));
+        assert(redwood_bt_sk_take(dr14, sizeof(dr14)) == sizeof(ev_sco46));
+        redwood_bt_sk_put(acl_a2dp25, sizeof(acl_a2dp25));
+        redwood_bt_get_audio_link(&al14);
+        assert(al14.acl_active_cnt >= 1u && al14.sco_active_cnt == 1u &&
+               al14.a2dp_active == 1u && al14.route_hint == REDWOOD_BT_ROUTE_HINT_HFP);
+
+        uint8_t ev_hwe[4] = { 0x04, 0x10, 0x01, 0x42 };
+        q_push(ev_hwe, sizeof(ev_hwe));
+        assert(bt_se14_pull() == sizeof(ev_hwe));
+        assert(redwood_bt_sk_take(dr14, sizeof(dr14)) == sizeof(ev_hwe));
+        redwood_bt_get_audio_link(&al14);
+        assert(al14.acl_active_cnt == 0u && al14.sco_active_cnt == 0u && al14.iso_active_cnt == 0u);
+        assert(al14.a2dp_active == 0u && al14.a2dp_codec == REDWOOD_BT_A2DP_CODEC_NONE &&
+               al14.hfp_codec == REDWOOD_BT_HFP_CODEC_NONE &&
+               al14.route_hint == REDWOOD_BT_ROUTE_HINT_LOCAL);
+        printf("[PASS] Wave-14 Case 6c/6d: same-burst A2DP handle-reuse clear + HCI HW Error instant link purge verified\n");
+    }
+
     /* Case 7: IRQ-off / panic redwood_bt_quiesce() -> ZERO sleeps, ZERO blocking locks, serving=0, BT_EN=0 */
     int spmi_ops_before = mock_spmi_lock_ops;
     int mtx_ops_before = mock_mtx_lock_ops;
@@ -2523,14 +2630,14 @@ int main(void) {
     }
     p1 = subprocess.run(
         [sys.executable, str(VERIFIER_PATH), "--stdin", "--profile", "bt-a2dp", "--json"],
-        input=json.dumps(s_a2dp), capture_output=True, text=True, check=False,
+        input=json.dumps(s_a2dp), capture_output=True, text=True, check=False, timeout=30,
     )
     assert p1.returncode == 0, f"BT C->Py bt-a2dp failed:\n{p1.stdout}\n{p1.stderr}"
     assert json.loads(p1.stdout)["verdict"] == "PASS"
 
     p2 = subprocess.run(
         [sys.executable, str(VERIFIER_PATH), "--series-stdin", "--series-profile", "a2dp-disconnect", "--json"],
-        input=json.dumps([s_a2dp, s_disc]), capture_output=True, text=True, check=False,
+        input=json.dumps([s_a2dp, s_disc]), capture_output=True, text=True, check=False, timeout=30,
     )
     assert p2.returncode == 0, f"BT C->Py a2dp-disconnect series failed:\n{p2.stdout}\n{p2.stderr}"
     assert json.loads(p2.stdout)["verdict"] == "PASS"

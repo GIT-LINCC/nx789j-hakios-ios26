@@ -78,7 +78,7 @@ ROUTE_NAMES: dict[int, str] = {
 
 BT_STATES = frozenset({"idle", "probing", "ready", "off", "error"})
 VALID_PROFILES = ("any", "boot-idle", "bt-a2dp", "hfp-call", "earpiece-call", "iris-video")
-VALID_SERIES_PROFILES = ("any", "a2dp-disconnect", "hfp-call-soak", "iris-session-lifecycle")
+VALID_SERIES_PROFILES = ("any", "a2dp-disconnect", "hfp-call-soak", "iris-session-lifecycle", "volte-route-switch")
 VALID_SERIAL_PROFILES = ("any", "clean-boot", "a2dp-hfp-active", "iris-video")
 MAC_ADDR_RE = re.compile(r"\b[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}\b")
 
@@ -475,10 +475,13 @@ def parse_speaker_stats(line: str) -> dict[str, int]:
     missing = [k for k in req if k not in kv]
     if missing:
         raise ValueError(f"hw.nx789j_speaker_stats missing keys: {missing}")
+    on0, on1 = _parse_pair(kv["on"], "speaker.on")
     t0, t1 = _parse_pair(kv["temp"], "speaker.temp")
     v0, v1 = _parse_pair(kv["vbat"], "speaker.vbat")
     return {
         "sm8750": _to_int(kv["sm8750"], "speaker.sm8750"),
+        "on0": on0,
+        "on1": on1,
         "broken": _to_int(kv["broken"], "speaker.broken"),
         "temp0": t0,
         "temp1": t1,
@@ -792,7 +795,7 @@ def verify_snapshot(
     if voice is not None:
         rec(
             "audio_voice_stats_valid",
-            voice["vmode"] in (0, 1, 2) and voice["spk_route"] in (0, 1),
+            voice["vmode"] in (0, 1, 2) and voice["spk_route"] in (0, 1, 2),
             f"vmode={voice['vmode']} spk_route={voice['spk_route']} earp_periods={voice['earp_periods']} eff_below={voice['eff_below']}",
         )
     if spk is not None:
@@ -803,6 +806,28 @@ def verify_snapshot(
             and 0 <= spk["temp0"] <= 95
             and 0 <= spk["temp1"] <= 95,
             f"broken={spk['broken']} faults={spk['faults']} temp={spk['temp0']}/{spk['temp1']}C rcv_prof={spk['rcv_prof']}",
+        )
+        # Wave-14 read-only route & AW88261 hardware amplifier isolation health check
+        amp_iso_ok = (
+            spk["route"] in (0, 1, 2)
+            and spk["on0"] in (0, 1)
+            and spk["on1"] in (0, 1)
+        )
+        if route_val in (2, 3, 4):
+            # External BT A2DP/HFP or USB-C: BOTH local AW88261 amps MUST be OFF & route==EXTERNAL(2)
+            amp_iso_ok = amp_iso_ok and spk["on0"] == 0 and spk["on1"] == 0 and spk["route"] == 2
+        elif route_val == 1:
+            # Receiver earpiece: bottom amp (0x35) MUST be OFF, top amp (0x34) profile=10 valid, route==RECEIVER(1)
+            amp_iso_ok = amp_iso_ok and spk["on0"] == 0 and spk["rcv_prof"] == 1 and spk["route"] == 1
+        elif route_val == 0:
+            amp_iso_ok = amp_iso_ok and spk["route"] == 0
+        if voice is not None:
+            amp_iso_ok = amp_iso_ok and voice["spk_route"] == spk["route"]
+        rec(
+            "audio_route_amp_isolation",
+            amp_iso_ok,
+            f"route={ROUTE_NAMES.get(route_val, route_val)} spk_route={spk['route']} on={spk['on0']}/{spk['on1']} rcv_prof={spk['rcv_prof']}"
+            + (f" voice_spk_route={voice['spk_route']}" if voice is not None else ""),
         )
 
     # ---- Track 3: SM8750 Iris VPU v3.5 ----
@@ -995,6 +1020,10 @@ def verify_series(
             ("iris.dec_sess", lambda t: t["iris"]["dec_sess"]),
             ("iris.dec_frames", lambda t: t["iris"]["dec_frames"]),
         ]
+        if all(t.get("audio_dsp") is not None for t in tels):
+            mono_paths.append(("audio_dsp.depop_tr", lambda t: t["audio_dsp"]["depop_tr"]))
+        if all(t.get("speaker") is not None for t in tels):
+            mono_paths.append(("speaker.rsw", lambda t: t["speaker"]["rsw"]))
         mono_bad: list[str] = []
         for label, fn in mono_paths:
             for i in range(1, len(tels)):
@@ -1004,7 +1033,7 @@ def verify_series(
         rec(
             "series_monotonic_counters",
             len(mono_bad) == 0,
-            "12/12 monotonic" if not mono_bad else f"regressions={mono_bad}",
+            f"{len(mono_paths)}/{len(mono_paths)} monotonic" if not mono_bad else f"regressions={mono_bad}",
         )
 
         # Zero error growth across soak
@@ -1053,6 +1082,52 @@ def verify_series(
                 "series_profile_iris_lifecycle",
                 had_active and frames_delta > 0 and clean_end,
                 f"had_active={had_active} delta_frames={frames_delta} end(active={last_i['active']},rpmh={last_i['rpmh_active']},dma_live={last_i['dma_live']})",
+            )
+        elif series_profile == "volte-route-switch":
+            routes_seq = [t["audio_route"] for t in tels]
+            distinct_routes = len(set(routes_seq))
+            rchg_delta = tels[-1]["audio_adv"]["rchg"] - tels[0]["audio_adv"]["rchg"]
+            had_call_hop = any(
+                t["audio_route"] in (1, 3)
+                or (t.get("voice_audio") is not None and t["voice_audio"]["vmode"] in (1, 2))
+                for t in tels
+            )
+            hop_iso_bad: list[str] = []
+            for idx_h, t in enumerate(tels):
+                rv = t["audio_route"]
+                sp = t.get("speaker")
+                if sp is not None:
+                    if rv in (2, 3, 4) and not (sp["on0"] == 0 and sp["on1"] == 0 and sp["route"] == 2):
+                        hop_iso_bad.append(f"hop{idx_h}:ext_amp_on({sp['on0']}/{sp['on1']},r={sp['route']})")
+                    elif rv == 1 and not (sp["on0"] == 0 and sp["rcv_prof"] == 1 and sp["route"] == 1):
+                        hop_iso_bad.append(f"hop{idx_h}:rcv_bottom_on({sp['on0']}/{sp['on1']},r={sp['route']})")
+                ds = t.get("audio_dsp")
+                if ds is not None and (ds["clip"] != 0 or ds["vdl_clip"] != 0):
+                    hop_iso_bad.append(f"hop{idx_h}:clip({ds['clip']}/{ds['vdl_clip']})")
+            depop_ok = True
+            depop_delta = 0
+            if all(t.get("audio_dsp") is not None for t in tels):
+                depop_delta = tels[-1]["audio_dsp"]["depop_tr"] - tels[0]["audio_dsp"]["depop_tr"]
+                depop_ok = depop_delta >= 1
+            rsw_ok = True
+            rsw_delta = 0
+            if all(t.get("speaker") is not None for t in tels):
+                rsw_delta = tels[-1]["speaker"]["rsw"] - tels[0]["speaker"]["rsw"]
+                rsw_ok = rsw_delta >= 1
+            sm_ok = (
+                distinct_routes >= 2
+                and rchg_delta >= 1
+                and had_call_hop
+                and not hop_iso_bad
+                and depop_ok
+                and rsw_ok
+            )
+            route_path = "->".join(ROUTE_NAMES.get(r, str(r)) for r in routes_seq)
+            rec(
+                "series_profile_volte_route_switch",
+                sm_ok,
+                f"path={route_path} distinct={distinct_routes} delta_rchg={rchg_delta} delta_depop_tr={depop_delta} delta_rsw={rsw_delta}"
+                + (f" bad={hop_iso_bad}" if hop_iso_bad else ""),
             )
 
     samples_summary = [
@@ -1401,12 +1476,49 @@ def _make_audio_dsp(
     clip: int = 0,
     vdl_clip: int = 0,
     depop_tr: int = 2,
+    depop_sil: int = 1,
 ) -> str:
     return (
         f"preset={preset} eq=1 drc=1 stereo=1 trim=32768/32768 width=32768 delay={delay_l}/{delay_r} "
         f"frames={frames} drc_f=120 lim=0 clip={clip} min_g=24576 pin=18000 pout=16200 "
-        f"depop_mode=0 depop_tr={depop_tr} depop_sil=1 "
+        f"depop_mode=0 depop_tr={depop_tr} depop_sil={depop_sil} "
         f"vdl_en=1 vdl_g=16384/24576 vdl_f=100 vdl_pin=12000 vdl_pout=11500 vdl_lim=0 vdl_clip={vdl_clip}"
+    )
+
+
+def _make_voice_stats(
+    *,
+    vmode: int = 0,
+    changes: int = 0,
+    spk_route: int = 0,
+    earp_periods: int = 0,
+    parks: int = 0,
+    parked: int = 0,
+    eff_below: int = 0,
+) -> str:
+    return (
+        f"vmode={vmode} changes={changes} spk_route={spk_route} trims=0 earp_periods={earp_periods} "
+        f"dtx_amp=0 dtx_mic=0 play_inflight=3 play_prefill=1920 mic_keep=480 "
+        f"parks={parks} parked={parked} eff_below={eff_below}"
+    )
+
+
+def _make_speaker_stats(
+    *,
+    on0: int = 0,
+    on1: int = 0,
+    route: int = 0,
+    rcv_prof: int = 1,
+    rsw: int = 0,
+    faults: int = 0,
+    broken: int = 0,
+    active: int = 0,
+    periods: int = 1200,
+) -> str:
+    return (
+        f"sm8750=1 probe=2 chip0=0x2013 chip1=0x2013 prep=1/1 on={on0}/{on1} broken={broken} "
+        f"vol=48/48 temp=34/35 vbat=4110/4105 starts=4 stops=3 faults={faults} "
+        f"route={route} rcv_prof={rcv_prof} rsw={rsw} dsp_up=1 periods={periods} refused=0 last_st=0x0 active={active}"
     )
 
 
@@ -1457,8 +1569,10 @@ def build_single_fixtures() -> dict[str, tuple[str, dict[str, str]]]:
                 "hw.nx789j_bt_stats": _make_bt_stats(acl_cnt=1, acl_tx=820, rx_tot=32768, tx_pkts=900, h4_ok=900),
                 "hw.nx789j_bt_audio_link": _make_bt_link(acl=1, a2dp=1, a2dp_codec=2, hint=2, acl_tx=820, a2dp_tx=800),
                 "hw.nx789j_audio_route": "2",
-                "hw.nx789j_audio_adv_stats": _make_audio_adv(route=2, rchg=3, bt_acl=1),
-                "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=1, delay_l=8, delay_r=8),
+                "hw.nx789j_audio_adv_stats": _make_audio_adv(route=2, rchg=3, spk_route=2, bt_acl=1),
+                "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=1, delay_l=8, delay_r=8, depop_tr=3, depop_sil=1),
+                "hw.nx789j_voice_audio_stats": _make_voice_stats(vmode=0, changes=1, spk_route=2, parks=1, parked=1),
+                "hw.nx789j_speaker_stats": _make_speaker_stats(on0=0, on1=0, route=2, rcv_prof=1, rsw=1, active=0),
                 "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=1, active=0, dec_sess=1, dec_frames=300, dec_avg_us=1800, dec_max_us=4200, rpmh_active=0, dma_live=0),
             },
         ),
@@ -1468,8 +1582,10 @@ def build_single_fixtures() -> dict[str, tuple[str, dict[str, str]]]:
                 "hw.nx789j_bt_stats": _make_bt_stats(acl_cnt=1, sco_cnt=1, acl_tx=400, sco_tx=1500, rx_tot=98000, tx_pkts=2000, h4_ok=2000),
                 "hw.nx789j_bt_audio_link": _make_bt_link(acl=1, sco=1, hfp_codec=2, hint=3, acl_tx=400, sco_tx=1500),
                 "hw.nx789j_audio_route": "3",
-                "hw.nx789j_audio_adv_stats": _make_audio_adv(route=3, rchg=5, mic_mode=2, mic_ch=2, mic_hw_ch=2, aec_cfg=1, aec_mic=1, aec_f=480, aec_dtd=14, aec_erle_x10=285, ref_act=1, bt_acl=1, bt_sco=1),
-                "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=2),
+                "hw.nx789j_audio_adv_stats": _make_audio_adv(route=3, rchg=5, spk_route=2, mic_mode=2, mic_ch=2, mic_hw_ch=2, aec_cfg=1, aec_mic=1, aec_f=480, aec_dtd=14, aec_erle_x10=285, ref_act=1, bt_acl=1, bt_sco=1),
+                "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=2, depop_tr=5, depop_sil=1),
+                "hw.nx789j_voice_audio_stats": _make_voice_stats(vmode=2, changes=2, spk_route=2, parks=1, parked=1),
+                "hw.nx789j_speaker_stats": _make_speaker_stats(on0=0, on1=0, route=2, rcv_prof=1, rsw=2, active=0),
                 "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=1, active=0, rpmh_active=0, dma_live=0),
             },
         ),
@@ -1560,6 +1676,7 @@ def build_negative_single_fixtures() -> dict[str, tuple[str, dict[str, str], str
     """Return negative tamper cases `(profile, bundle, expected_failure_prefix)`."""
     base = build_single_fixtures()["boot-idle"][1]
     earp = build_single_fixtures()["earpiece-call"][1]
+    hfp_fix = build_single_fixtures()["hfp-call"][1]
     return {
         "neg_shared_rail_touched": (
             "any",
@@ -1611,6 +1728,22 @@ def build_negative_single_fixtures() -> dict[str, tuple[str, dict[str, str], str
             "any",
             {**base, "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=1, active=0, rpmh_active=1, dma_live=0)},
             "iris_idle_zero_rpmh_leak",
+        ),
+        "neg_hfp_local_amp_still_on": (
+            "hfp-call",
+            {
+                **hfp_fix,
+                "hw.nx789j_speaker_stats": _make_speaker_stats(on0=1, on1=1, route=0, rcv_prof=1, rsw=2, active=1),
+            },
+            "audio_route_amp_isolation",
+        ),
+        "neg_earpiece_bottom_amp_on": (
+            "earpiece-call",
+            {
+                **earp,
+                "hw.nx789j_speaker_stats": _make_speaker_stats(on0=1, on1=1, route=1, rcv_prof=1, rsw=2, active=1),
+            },
+            "audio_route_amp_isolation",
         ),
     }
 
@@ -1697,6 +1830,66 @@ def build_series_fixtures() -> dict[str, tuple[str, list[dict[str, str]]]]:
                 },
             ],
         ),
+        "series-volte-route-switch": (
+            "volte-route-switch",
+            [
+                {
+                    # Hop 0: VoLTE speakerphone active (dual AW88261 Music profile=0)
+                    "hw.nx789j_bt_stats": _make_bt_stats(acl_cnt=1, acl_tx=80, rx_tot=12000, tx_pkts=120, h4_ok=120),
+                    "hw.nx789j_bt_audio_link": _make_bt_link(acl=1, sco=0, hint=0, acl_tx=80, sco_tx=0),
+                    "hw.nx789j_audio_route": "0",
+                    "hw.nx789j_audio_adv_stats": _make_audio_adv(route=0, rchg=1, spk_route=0, mic_mode=2, mic_ch=2, mic_hw_ch=2, aec_cfg=1, aec_mic=1, aec_f=100, aec_dtd=1, aec_erle_x10=185, ref_act=1, bt_acl=1),
+                    "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=2, frames=1000, depop_tr=2, depop_sil=0),
+                    "hw.nx789j_voice_audio_stats": _make_voice_stats(vmode=1, changes=1, spk_route=0, earp_periods=0, parks=0, parked=0),
+                    "hw.nx789j_speaker_stats": _make_speaker_stats(on0=1, on1=1, route=0, rcv_prof=1, rsw=0, active=1, periods=1200),
+                    "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=0, active=0, rpmh_active=0, dma_live=0),
+                },
+                {
+                    # Hop 1: User raises phone to ear -> Receiver earpiece (top 0x34 profile=10, bottom 0x35 OFF)
+                    "hw.nx789j_bt_stats": _make_bt_stats(acl_cnt=1, acl_tx=110, rx_tot=16000, tx_pkts=150, h4_ok=150),
+                    "hw.nx789j_bt_audio_link": _make_bt_link(acl=1, sco=0, hint=0, acl_tx=110, sco_tx=0),
+                    "hw.nx789j_audio_route": "1",
+                    "hw.nx789j_audio_adv_stats": _make_audio_adv(route=1, rchg=2, spk_route=1, mic_mode=2, mic_ch=2, mic_hw_ch=2, aec_cfg=1, aec_mic=1, aec_f=250, aec_dtd=3, aec_erle_x10=340, ref_act=1, bt_acl=1),
+                    "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=2, frames=1800, depop_tr=3, depop_sil=0),
+                    "hw.nx789j_voice_audio_stats": _make_voice_stats(vmode=2, changes=2, spk_route=1, earp_periods=250, parks=0, parked=0),
+                    "hw.nx789j_speaker_stats": _make_speaker_stats(on0=0, on1=1, route=1, rcv_prof=1, rsw=1, active=1, periods=2000),
+                    "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=0, active=0, rpmh_active=0, dma_live=0),
+                },
+                {
+                    # Hop 2: Switch to BT HFP headset (mSBC SCO active, BOTH local AW88261 OFF, spk_route=EXTERNAL(2), feeder parked)
+                    "hw.nx789j_bt_stats": _make_bt_stats(acl_cnt=1, sco_cnt=1, acl_tx=160, sco_tx=450, rx_tot=52000, tx_pkts=660, h4_ok=660),
+                    "hw.nx789j_bt_audio_link": _make_bt_link(acl=1, sco=1, hfp_codec=2, hint=3, acl_tx=160, sco_tx=450),
+                    "hw.nx789j_audio_route": "3",
+                    "hw.nx789j_audio_adv_stats": _make_audio_adv(route=3, rchg=3, spk_route=2, mic_mode=2, mic_ch=2, mic_hw_ch=2, aec_cfg=1, aec_mic=1, aec_f=420, aec_dtd=5, aec_erle_x10=410, ref_act=1, bt_acl=1, bt_sco=1),
+                    "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=2, frames=2000, depop_tr=4, depop_sil=1),
+                    "hw.nx789j_voice_audio_stats": _make_voice_stats(vmode=2, changes=3, spk_route=2, earp_periods=250, parks=1, parked=1),
+                    "hw.nx789j_speaker_stats": _make_speaker_stats(on0=0, on1=0, route=2, rcv_prof=1, rsw=2, active=0, periods=2000),
+                    "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=0, active=0, rpmh_active=0, dma_live=0),
+                },
+                {
+                    # Hop 3: Switch back to VoLTE speakerphone (SCO torn down, zero stale HFP route, dual amps restored)
+                    "hw.nx789j_bt_stats": _make_bt_stats(acl_cnt=1, sco_cnt=0, acl_tx=200, sco_tx=450, rx_tot=58000, tx_pkts=710, h4_ok=710),
+                    "hw.nx789j_bt_audio_link": _make_bt_link(acl=1, sco=0, hfp_codec=0, hint=0, acl_tx=200, sco_tx=450),
+                    "hw.nx789j_audio_route": "0",
+                    "hw.nx789j_audio_adv_stats": _make_audio_adv(route=0, rchg=4, spk_route=0, mic_mode=2, mic_ch=2, mic_hw_ch=2, aec_cfg=1, aec_mic=1, aec_f=600, aec_dtd=7, aec_erle_x10=480, ref_act=1, bt_acl=1, bt_sco=0),
+                    "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=2, frames=2800, depop_tr=5, depop_sil=0),
+                    "hw.nx789j_voice_audio_stats": _make_voice_stats(vmode=1, changes=4, spk_route=0, earp_periods=250, parks=1, parked=0),
+                    "hw.nx789j_speaker_stats": _make_speaker_stats(on0=1, on1=1, route=0, rcv_prof=1, rsw=3, active=1, periods=2800),
+                    "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=0, active=0, rpmh_active=0, dma_live=0),
+                },
+                {
+                    # Hop 4: Call ends & BT headset disconnects -> idle speaker (amps OFF, feeder parked, 0 stale BT links)
+                    "hw.nx789j_bt_stats": _make_bt_stats(acl_cnt=0, sco_cnt=0, acl_tx=200, sco_tx=450, rx_tot=59000, tx_pkts=720, h4_ok=720),
+                    "hw.nx789j_bt_audio_link": _make_bt_link(acl=0, sco=0, a2dp=0, hint=0, acl_tx=200, sco_tx=450),
+                    "hw.nx789j_audio_route": "0",
+                    "hw.nx789j_audio_adv_stats": _make_audio_adv(route=0, rchg=5, spk_route=0, mic_mode=0, mic_ch=1, mic_hw_ch=1, aec_cfg=1, aec_mic=0, aec_f=600, aec_dtd=7, aec_erle_x10=480, ref_act=0, bt_acl=0, bt_sco=0),
+                    "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=1, frames=2800, depop_tr=6, depop_sil=1),
+                    "hw.nx789j_voice_audio_stats": _make_voice_stats(vmode=0, changes=5, spk_route=0, earp_periods=250, parks=2, parked=1),
+                    "hw.nx789j_speaker_stats": _make_speaker_stats(on0=0, on1=0, route=0, rcv_prof=1, rsw=3, active=0, periods=2800),
+                    "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=0, active=0, rpmh_active=0, dma_live=0),
+                },
+            ],
+        ),
     }
 
 
@@ -1705,6 +1898,7 @@ def build_negative_series_fixtures() -> dict[str, tuple[str, list[dict[str, str]
     hfp = build_series_fixtures()["series-hfp-call-soak"][1]
     a2dp = build_series_fixtures()["series-a2dp-disconnect"][1]
     iris = build_series_fixtures()["series-iris-session-lifecycle"][1]
+    volte = build_series_fixtures()["series-volte-route-switch"][1]
     return {
         "neg_series_counter_regress": (
             "hfp-call-soak",
@@ -1740,6 +1934,36 @@ def build_negative_series_fixtures() -> dict[str, tuple[str, list[dict[str, str]
                 iris[0],
                 iris[1],
                 {**iris[2], "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=1, active=0, enc_sess=1, enc_frames=240, enc_avg_us=4050, enc_max_us=8100, rpmh_active=1, dma_live=0)},
+            ],
+        ),
+        "neg_series_volte_hfp_amp_still_on": (
+            "volte-route-switch",
+            [
+                volte[0],
+                volte[1],
+                {**volte[2], "hw.nx789j_speaker_stats": _make_speaker_stats(on0=1, on1=1, route=0, rcv_prof=1, rsw=2, active=1, periods=2000)},
+                volte[3],
+                volte[4],
+            ],
+        ),
+        "neg_series_volte_earpiece_bottom_amp_on": (
+            "volte-route-switch",
+            [
+                volte[0],
+                {**volte[1], "hw.nx789j_speaker_stats": _make_speaker_stats(on0=1, on1=1, route=1, rcv_prof=1, rsw=1, active=1, periods=2000)},
+                volte[2],
+                volte[3],
+                volte[4],
+            ],
+        ),
+        "neg_series_volte_depop_tr_regress": (
+            "volte-route-switch",
+            [
+                volte[0],
+                volte[1],
+                volte[2],
+                {**volte[3], "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=2, frames=2800, depop_tr=3, depop_sil=0)},
+                volte[4],
             ],
         ),
     }
@@ -1816,8 +2040,45 @@ def _run_mock_com7_selftest(is_series: bool) -> tuple[bool, str]:
             runner=fake_series_runner,
             sleeper=lambda _s: None,
         )
-        ok = res["verdict"] == "PASS" and len(queried) == 3 * len(READONLY_ALLOWED_SYSCTLS)
-        return ok, f"verdict={res['verdict']} queries={len(queried)} readonly=True"
+        # Wave-14: also exercise COM7 read-only 5-hop volte-route-switch series
+        volte_samples = build_series_fixtures()["series-volte-route-switch"][1]
+        v_seen = [0]
+        v_queried: list[str] = []
+
+        def fake_volte_runner(argv, capture_output=True, text=True, timeout=15, shell=False):
+            assert shell is False
+            assert_readonly_com7_argv(argv)
+            name = argv[5]
+            if name == "hw.nx789j_bt_stats":
+                idx = v_seen[0]
+                v_seen[0] += 1
+            else:
+                idx = max(0, v_seen[0] - 1)
+            v_queried.append(name)
+            cur = volte_samples[min(idx, len(volte_samples) - 1)]
+            val = cur.get(name, "")
+            if name == "hw.nx789j_audio_route" and val:
+                raw_le = int(val).to_bytes(4, "little", signed=True).decode("latin-1")
+                return subprocess.CompletedProcess(argv, 0, stdout=f"status=0: {raw_le}\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=f"status=0: {val}\x00\n" if val else "", stderr="")
+
+        res_v = run_com7_series(
+            port="COM7",
+            count=5,
+            interval_ms=100,
+            hot_py_arg=__file__,
+            series_profile="volte-route-switch",
+            timeout_s=5,
+            runner=fake_volte_runner,
+            sleeper=lambda _s: None,
+        )
+        ok = (
+            res["verdict"] == "PASS"
+            and len(queried) == 3 * len(READONLY_ALLOWED_SYSCTLS)
+            and res_v["verdict"] == "PASS"
+            and len(v_queried) == 5 * len(READONLY_ALLOWED_SYSCTLS)
+        )
+        return ok, f"iris={res['verdict']}({len(queried)}q) volte={res_v['verdict']}({len(v_queried)}q) readonly=True"
 
     fix = build_single_fixtures()["earpiece-call"][1]
 

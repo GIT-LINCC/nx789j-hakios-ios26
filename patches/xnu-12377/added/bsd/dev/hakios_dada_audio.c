@@ -234,6 +234,15 @@ bool hakios_dada_feeder_can_park(bool idle_en, bool panel_off, bool amps_on,
     uint64_t now_ticks, uint64_t last_activity_ticks, uint64_t min_quiet_ticks);
 uint32_t hakios_dada_amp_watcher_sleep_ms(bool amps_on, uint32_t vmode,
     bool route_pending, uint32_t depop_wait_ticks);
+uint32_t hakios_dada_amp_watcher_sleep_ms_ex(bool amps_on, uint32_t vmode,
+    bool route_pending, uint32_t depop_wait_ticks, bool local_amp_allowed, bool panel_off);
+bool hakios_dada_feeder_can_park_ex(bool idle_en, bool panel_off, bool amps_on,
+    uint32_t vmode, uint32_t ring_avail, uint32_t mic_wants,
+    bool depop_busy, uint32_t silent_periods,
+    uint64_t now_ticks, uint64_t last_activity_ticks, uint64_t min_quiet_ticks,
+    bool local_amp_allowed);
+bool hakios_dada_depop_local_ready(bool local_amp_allowed, bool has_nx_amp,
+    uint32_t want_spk_route, uint32_t hw_spk_route);
 uint32_t hakios_dada_effective_below(uint32_t base_below, uint32_t spk_hw_route,
     uint32_t vmode, uint32_t ios_extra);
 
@@ -779,6 +788,71 @@ hakios_dada_amp_watcher_sleep_ms(bool amps_on, uint32_t vmode,
 	return AMP_WATCH_IDLE_MS;
 }
 
+/*
+ * Wave-14 external-route & dark-idle watcher sleep policy:
+ *   - Route switch or de-pop fade-out pending: 5 ms (200 Hz) for deterministic switchover.
+ *   - External route active (BT A2DP / BT HFP / USB-C) with local amps OFF: 1000 ms (1 Hz,
+ *     eliminating 200 Hz spin during BT HFP calls; event-woken in < 1 ms on route/sound change).
+ *   - Dark screen idle with amps OFF and normal mode: 1000 ms (1 Hz).
+ */
+uint32_t
+hakios_dada_amp_watcher_sleep_ms_ex(bool amps_on, uint32_t vmode,
+    bool route_pending, uint32_t depop_wait_ticks, bool local_amp_allowed, bool panel_off)
+{
+	if (route_pending || depop_wait_ticks != 0u) {
+		return AMP_WATCH_ACTIVE_MS;
+	}
+	if (!amps_on && !local_amp_allowed) {
+		return 1000u;
+	}
+	if (!amps_on && panel_off && vmode == REDWOOD_AUDIO_VOICE_NORMAL) {
+		return 1000u;
+	}
+	return hakios_dada_amp_watcher_sleep_ms(amps_on, vmode, route_pending, depop_wait_ticks);
+}
+
+/*
+ * Wave-14 extended feeder park gate:
+ * Preserves all 11 screen-off local guards via hakios_dada_feeder_can_park(), AND additionally
+ * allows parking the silent 50 Hz ADSP playback feeder after 0.5 s (25 periods) whenever an
+ * external route (BT A2DP / BT HFP / USB-C) owns playback with local amps OFF and de-pop idle.
+ */
+bool
+hakios_dada_feeder_can_park_ex(bool idle_en, bool panel_off, bool amps_on,
+    uint32_t vmode, uint32_t ring_avail, uint32_t mic_wants,
+    bool depop_busy, uint32_t silent_periods,
+    uint64_t now_ticks, uint64_t last_activity_ticks, uint64_t min_quiet_ticks,
+    bool local_amp_allowed)
+{
+	if (hakios_dada_feeder_can_park(idle_en, panel_off, amps_on, vmode, ring_avail,
+	    mic_wants, depop_busy, silent_periods, now_ticks, last_activity_ticks, min_quiet_ticks)) {
+		return true;
+	}
+	if (idle_en && !local_amp_allowed && !amps_on && !depop_busy && silent_periods >= 25u) {
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Wave-14 deterministic feeder <-> AW88261 watcher de-pop handshake:
+ * Holds local playback at exact zero until nx_amp_watcher_thread() finishes reprogramming the
+ * AW88261 hardware route profile (SPEAKER <-> RECEIVER <-> EXTERNAL), preventing fade-in races
+ * and hard-cut clicks across rapid VoLTE / BT route transitions.
+ */
+bool
+hakios_dada_depop_local_ready(bool local_amp_allowed, bool has_nx_amp,
+    uint32_t want_spk_route, uint32_t hw_spk_route)
+{
+	if (!local_amp_allowed) {
+		return false;
+	}
+	if (has_nx_amp && want_spk_route != hw_spk_route) {
+		return false;
+	}
+	return true;
+}
+
 struct hakios_dada_adv_snapshot {
 	uint32_t route;
 	uint32_t rchg;
@@ -1055,6 +1129,17 @@ static struct redwood_speaker_dsp_state spk_dsp;
 static struct redwood_voice_dl_state voice_dl;
 static struct redwood_depop_ramp spk_depop;
 static volatile uint32_t spk_depop_silent;
+static volatile uint32_t nx_hw_active_route = VOICE_SPK_ROUTE_SPEAKER;
+
+static void
+ref_ring_clear(void)
+{
+	lck_spin_lock(&ref_lock);
+	memset(ref_ring, 0, sizeof(ref_ring));
+	ref_written += REF_RING_FRAMES;
+	lck_spin_unlock(&ref_lock);
+	__atomic_store_n(&ref_active, 0u, __ATOMIC_RELEASE);
+}
 
 static void
 ref_ring_push_stereo(const int16_t *stereo_pcm, uint32_t frames, bool active_sound)
@@ -1657,7 +1742,15 @@ sink(const int16_t *frames, uint32_t count)
 	uint32_t taken = 0;
 	bool has_sound = false;
 	uint64_t now;
+	uint32_t rmode = __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);
+	uint32_t vmode = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+	struct hakios_dada_route_plan rp;
 
+	hakios_dada_audio_plan_route(rmode, vmode, &rp);
+	if (!rp.local_amp_allowed && __atomic_load_n(&feeder_parked, __ATOMIC_ACQUIRE) != 0u) {
+		/* External BT A2DP/HFP or USB-C route owns audio with feeder parked: absorb cleanly with 0 ADSP wakeups */
+		return count;
+	}
 	for (uint32_t i = 0; i < count * CHANNELS; i++) {
 		if (frames[i] > 8 || frames[i] < -8) {
 			has_sound = true;
@@ -1678,13 +1771,13 @@ sink(const int16_t *frames, uint32_t count)
 		ring_last_write = now;
 	}
 	lck_spin_unlock(&ring_lock);
-	if (has_sound) {
+	if (has_sound && rp.local_amp_allowed) {
 		__atomic_store_n(&last_sound_time, now, __ATOMIC_RELEASE);
 		if (__atomic_load_n(&nx_amps_active, __ATOMIC_ACQUIRE) == 0u) {
 			amp_watcher_kick();
 		}
 	}
-	if (taken > 0 && __atomic_load_n(&feeder_parked, __ATOMIC_ACQUIRE) != 0u) {
+	if (taken > 0 && rp.local_amp_allowed && __atomic_load_n(&feeder_parked, __ATOMIC_ACQUIRE) != 0u) {
 		feeder_kick();
 	}
 	return taken;
@@ -1748,11 +1841,17 @@ fill_period(uint32_t slot)
 			spk_dsp_applied_gen = dgen;
 		}
 	}
-	/* De-pop 10 ms crossfade state machine: fade out old route to 0 before switching */
+	/* De-pop 10 ms crossfade state machine: fade out old route to exact zero and hold silent
+	 * until nx_amp_watcher_thread() commits the new AW88261 hardware route profile, clearing
+	 * stale biquad/DRC/ref_ring/AEC history at the zero crossing. */
 	{
 		struct hakios_dada_route_plan active_rp;
+		uint32_t hw_route = __atomic_load_n(&nx_hw_active_route, __ATOMIC_ACQUIRE);
+		bool local_ready = hakios_dada_depop_local_ready(rp.local_amp_allowed, nx_aw88261,
+		    rp.speaker_hw_route, hw_route);
+		bool route_switched;
 
-		redwood_depop_request_route(&spk_depop, rp.route, rp.local_amp_allowed);
+		redwood_depop_request_route(&spk_depop, rp.route, local_ready);
 		hakios_dada_audio_plan_route(spk_depop.active_route, vmode, &active_rp);
 		if (!active_rp.local_amp_allowed && redwood_depop_is_silent(&spk_depop)) {
 			/* External BT A2DP/HFP or USB-C route owns playback: emit silence to local I2S */
@@ -1777,7 +1876,13 @@ fill_period(uint32_t slot)
 				redwood_speaker_dsp_process(&spk_dsp, period_pcm, PERIOD_FRAMES);
 			}
 		}
-		(void)redwood_depop_apply(&spk_depop, period_pcm, PERIOD_FRAMES, rp.local_amp_allowed);
+		route_switched = redwood_depop_apply(&spk_depop, period_pcm, PERIOD_FRAMES, local_ready);
+		if (route_switched) {
+			redwood_speaker_dsp_clear_history(&spk_dsp);
+			redwood_voice_dl_clear_history(&voice_dl);
+			ref_ring_clear();
+			hakios_dada_aec_reset(&aec_state);
+		}
 		if (redwood_depop_is_silent(&spk_depop)) {
 			__atomic_store_n(&spk_depop_silent, 1u, __ATOMIC_RELEASE);
 			loud = false;
@@ -1835,12 +1940,15 @@ feeder_can_park_now(uint32_t silent_periods, uint64_t now, uint64_t min_quiet_ti
 	bool panel_off = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 	bool amps_on = __atomic_load_n(&nx_amps_active, __ATOMIC_ACQUIRE) != 0u;
 	uint32_t vmode = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+	uint32_t rmode = __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE);
 	uint32_t wants = __atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE);
 	bool depop_busy = (spk_depop.mode == REDWOOD_DEPOP_FADING_OUT ||
 	    spk_depop.mode == REDWOOD_DEPOP_FADING_IN);
+	struct hakios_dada_route_plan rp;
 	uint32_t avail;
 	uint64_t last_write, last_sound, last_act;
 
+	hakios_dada_audio_plan_route(rmode, vmode, &rp);
 	lck_spin_lock(&ring_lock);
 	avail = ring_head - ring_tail;
 	last_write = ring_last_write;
@@ -1848,8 +1956,9 @@ feeder_can_park_now(uint32_t silent_periods, uint64_t now, uint64_t min_quiet_ti
 	last_sound = __atomic_load_n(&last_sound_time, __ATOMIC_ACQUIRE);
 	last_act = last_write >= last_sound ? last_write : last_sound;
 
-	return hakios_dada_feeder_can_park(dadaaudio_idle_en != 0u, panel_off, amps_on,
-	    vmode, avail, wants, depop_busy, silent_periods, now, last_act, min_quiet_ticks);
+	return hakios_dada_feeder_can_park_ex(dadaaudio_idle_en != 0u, panel_off, amps_on,
+	    vmode, avail, wants, depop_busy, silent_periods, now, last_act, min_quiet_ticks,
+	    rp.local_amp_allowed);
 }
 
 /*
@@ -1928,6 +2037,8 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 			}
 			if (redwood_speaker_set_route(rp.speaker_hw_route)) {
 				cur_route = rp.speaker_hw_route;
+				__atomic_store_n(&nx_hw_active_route, cur_route, __ATOMIC_RELEASE);
+				feeder_kick();
 				failed_route_key = 0xffffffffu;
 				applied_below = 0xffffffffu;
 				eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
@@ -2048,7 +2159,9 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 		redwood_speaker_audio_stats_set(__atomic_load_n(&done_count, __ATOMIC_RELAXED),
 		    __atomic_load_n(&done_bad, __ATOMIC_RELAXED), last_bad_status, true, amps_on);
 		route_pending = (route_key != failed_route_key && rp.speaker_hw_route != cur_route && !given_up);
-		sleep_ms = hakios_dada_amp_watcher_sleep_ms(amps_on, vmode, route_pending, depop_wait_ticks);
+		bool panel_off = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+		sleep_ms = hakios_dada_amp_watcher_sleep_ms_ex(amps_on, vmode, route_pending,
+		    depop_wait_ticks, rp.local_amp_allowed, panel_off);
 		assert_wait_timeout((event_t)&amp_watch_event, THREAD_INTERRUPTIBLE, sleep_ms, NSEC_PER_MSEC);
 		if (nx_watcher_stop || __atomic_load_n(&amp_watch_gen, __ATOMIC_ACQUIRE) != watch_gen) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
