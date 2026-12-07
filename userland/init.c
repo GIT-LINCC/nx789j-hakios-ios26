@@ -84,7 +84,7 @@ _Static_assert(offsetof(struct mini_statfs64, f_fstypename) == 72, "statfs64 f_f
 #define HFSX_VH_OFFSET          1024u           /* sector 2 (byte 1024) */
 #define HFSX_BLOCK_SIZE         4096u
 #define HFSX_VOL_JOURNALED_MASK 0x00002000u     /* kHFSVolumeJournaledMask (bit 13) */
-#define HFSX_MAX_UFS_VAR_BLOCKS 1441792u        /* 5.5 GiB / 4096 B */
+#define HFSX_MAX_UFS_VAR_BLOCKS 4718592u        /* 18.0 GiB / 4096 B (unixnu [14, 32 GiB)) */
 
 struct user_hfs_timezone {
 	int32_t tz_minuteswest;

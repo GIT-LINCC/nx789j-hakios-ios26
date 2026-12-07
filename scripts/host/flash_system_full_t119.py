@@ -146,7 +146,7 @@ def validate_hfsx_superblock_bytes(blk0: bytes) -> Dict[str, int]:
     total_blocks = struct.unpack_from(">I", vh, 44)[0]
     if sig != 0x4858 or ver != 5:
         raise ValueError(f"Not valid HFSX v5 header at 14 GiB: sig=0x{sig:04x}, ver={ver}")
-    if bsize != 4096 or total_blocks == 0 or total_blocks > 1441792:
+    if bsize != 4096 or total_blocks == 0 or total_blocks > 4718592:
         raise ValueError(f"Unexpected HFSX geometry at 14 GiB: bsize={bsize}, blocks={total_blocks}")
     if (attr & 0x2000) == 0 or jinfo == 0 or jinfo >= total_blocks:
         raise ValueError(f"HFSX volume at 14 GiB not journaled: attr=0x{attr:08x}, jinfo={jinfo}")

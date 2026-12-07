@@ -82,7 +82,7 @@ def test_static_and_patch_invariants():
     assert "ID_AA64ISAR0_EL1" in LOADER_SRC
     assert "ufs_crc32(block_buffer, bytes) != want" in LOADER_SRC
     assert "BLOCK_NX_WRITE_FIRST      3670016ULL" in LOADER_SRC
-    assert "BLOCK_NX_WRITE_END        5111808ULL" in LOADER_SRC
+    assert "BLOCK_NX_WRITE_END        8388608ULL" in LOADER_SRC
 
     # 6. var_store.c SIGTERM-only panel blanking (NOT SIGINT / NOT VAR_SAVE_WANTED)
     watch_fn = extract_func(VARSTORE_SRC, "static int\nwatch(")

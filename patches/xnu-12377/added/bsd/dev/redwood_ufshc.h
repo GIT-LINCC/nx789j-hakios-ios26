@@ -8,17 +8,17 @@
 #include <stdint.h>
 
 /*
- * NX789J (SM8750) LUN 0 "unixnu" [14 GiB, 19.5 GiB) compile-time hard-locked
- * native writable window for /dev/ufs_var (Milestone S1):
- *   unixnu start LBA on LUN 0: 115,482,368 (4 KiB blocks)
- *   [14 GiB, 19.5 GiB) rel:    [3,670,016, 5,111,808) (1,441,792 blocks = 5.5 GiB)
- *   [14 GiB, 19.5 GiB) abs:    [119,152,384, 120,594,176)
- * Strictly past [0, 14 GiB) expanded system-full.apfs (legacy var_store retired),
- * and strictly before [19.5, 20 GiB) guard band and 20 GiB HKFONT01.
+ * NX789J (SM8750) LUN 0 "unixnu" [14 GiB, 32 GiB) compile-time hard-locked
+ * native writable window for /dev/ufs_var (Milestone S4, 18.0 GiB HFSX):
+ *   unixnu start LBA on LUN 0: 115,482,368 (4 KiB blocks, 32 GiB total)
+ *   [14 GiB, 32 GiB) rel:      [3,670,016, 8,388,608) (4,718,592 blocks = 18.0 GiB)
+ *   [14 GiB, 32 GiB) abs:      [119,152,384, 123,870,976)
+ * Strictly past [0, 14 GiB) expanded read-only system-full.apfs and strictly
+ * inside verified LUN 0 unixnu (sda13); never touches Android userdata, Slot B, or LUN 5.
  */
 #define UFSHC_NX_UNIXNU_FIRST      115482368ULL
 #define UFSHC_NX_VAR_REL_FIRST     3670016ULL
-#define UFSHC_NX_VAR_REL_END       5111808ULL
+#define UFSHC_NX_VAR_REL_END       8388608ULL
 #define UFSHC_NX_VAR_ABS_FIRST     (UFSHC_NX_UNIXNU_FIRST + UFSHC_NX_VAR_REL_FIRST)
 #define UFSHC_NX_VAR_ABS_END       (UFSHC_NX_UNIXNU_FIRST + UFSHC_NX_VAR_REL_END)
 #define UFSHC_NX_VAR_BLOCKS        (UFSHC_NX_VAR_ABS_END - UFSHC_NX_VAR_ABS_FIRST)

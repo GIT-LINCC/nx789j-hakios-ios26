@@ -70,12 +70,12 @@
 
 /*
  * Layer 1 (compile-time) hardware write lock for NX789J /dev/ufs_var:
- * strictly LUN 0, absolute 4 KiB LBA [119,152,384, 120,594,176) = unixnu [14, 19.5 GiB).
+ * strictly LUN 0, absolute 4 KiB LBA [119,152,384, 123,870,976) = unixnu [14, 32 GiB).
  */
 _Static_assert(UFSHC_NX_VAR_ABS_FIRST == 119152384ULL, "NX789J 14 GiB abs LBA mismatch");
-_Static_assert(UFSHC_NX_VAR_ABS_END == 120594176ULL, "NX789J 19.5 GiB abs LBA mismatch");
-_Static_assert(UFSHC_NX_VAR_BLOCKS == 1441792ULL, "NX789J 5.5 GiB block count mismatch");
-_Static_assert(UFSHC_NX_VAR_BYTES == 5905580032ULL, "NX789J 5.5 GiB byte size mismatch");
+_Static_assert(UFSHC_NX_VAR_ABS_END == 123870976ULL, "NX789J 32 GiB abs LBA mismatch");
+_Static_assert(UFSHC_NX_VAR_BLOCKS == 4718592ULL, "NX789J 18.0 GiB block count mismatch");
+_Static_assert(UFSHC_NX_VAR_BYTES == 19327352832ULL, "NX789J 18.0 GiB byte size mismatch");
 _Static_assert(UFSHC_NX_VAR_ABS_END <= 0xffffffffULL, "abs LBA must fit SCSI READ(10)/WRITE(10)");
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);

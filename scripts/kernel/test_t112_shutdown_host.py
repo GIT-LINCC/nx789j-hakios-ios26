@@ -105,7 +105,7 @@ def test_suite_1_static_invariants() -> None:
     assert "kDataMax    = 262144" in LOADER_SRC
     assert "_Static_assert(kDataMax <= 262144U" in LOADER_SRC
     assert "BLOCK_NX_WRITE_FIRST      3670016ULL" in LOADER_SRC
-    assert "BLOCK_NX_WRITE_END        5111808ULL" in LOADER_SRC
+    assert "BLOCK_NX_WRITE_END        8388608ULL" in LOADER_SRC
     assert "BLOCK_STREAM_VERIFY_MAX 16ULL" in LOADER_SRC
     assert "block_flush_dirty_writes();" in LOADER_SRC
     assert "crc32x " in LOADER_SRC and "crc32c" not in LOADER_SRC
@@ -482,7 +482,7 @@ typedef uint64_t efi_status;
 #define BLOCK_BUFFER_SIZE (4u * 1024u * 1024u)
 #define BLOCK_STREAM_VERIFY_MAX 16ULL
 #define BLOCK_NX_WRITE_FIRST 1572864ULL
-#define BLOCK_NX_WRITE_END   5111808ULL
+#define BLOCK_NX_WRITE_END   8388608ULL
 #define READ_SYSREG(x) (1000ULL)
 #define print(...) ((void)0)
 

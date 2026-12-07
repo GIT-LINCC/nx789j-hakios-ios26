@@ -77,10 +77,10 @@ def gate1_static_and_lf() -> None:
     lt = LOADER_C.read_text(encoding="utf-8")
     assert re.search(r"#define\s+BLOCK_NX_UNIXNU_FIRST\s+115482368ULL", lt)
     assert re.search(r"#define\s+BLOCK_NX_WRITE_FIRST\s+3670016ULL", lt)
-    assert re.search(r"#define\s+BLOCK_NX_WRITE_END\s+5111808ULL", lt)
+    assert re.search(r"#define\s+BLOCK_NX_WRITE_END\s+8388608ULL", lt)
     assert "_Static_assert(BLOCK_NX_WRITE_FIRST == 3670016ULL" in lt
     assert "_Static_assert(BLOCK_NX_ABS_WRITE_FIRST == 119152384ULL" in lt
-    assert "_Static_assert(BLOCK_NX_ABS_WRITE_END == 120594176ULL" in lt
+    assert "_Static_assert(BLOCK_NX_ABS_WRITE_END == 123870976ULL" in lt
     assert "uint64_t cap = 14ULL << 30;" in lt, "dsu_try_unixnu must cap RO APFS extent at 14 GiB"
     assert "cdb[0] != 0x2aU" in lt and "BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END" in lt
     assert "1572864" not in lt and "117055232" not in lt, "Stale 6 GiB lower bound still present in loader.c!"
@@ -88,7 +88,7 @@ def gate1_static_and_lf() -> None:
     # Layer 2: redwood_ufs.c
     ut = UFS_C.read_text(encoding="utf-8")
     assert re.search(r"#define\s+UFS_NX_WRITE_FIRST\s+3670016ULL", ut)
-    assert re.search(r"#define\s+UFS_NX_WRITE_END\s+5111808ULL", ut)
+    assert re.search(r"#define\s+UFS_NX_WRITE_END\s+8388608ULL", ut)
     assert "_Static_assert(UFS_NX_WRITE_FIRST == UFS_NX_VAR_FIRST && UFS_NX_WRITE_END == UFS_NX_VAR_END" in ut
     assert "1572864" not in ut and "117055232" not in ut, "Stale 6 GiB lower bound still present in redwood_ufs.c!"
 
@@ -96,7 +96,7 @@ def gate1_static_and_lf() -> None:
     ht = UFSHC_H.read_text(encoding="utf-8")
     assert re.search(r"#define\s+UFSHC_NX_UNIXNU_FIRST\s+115482368ULL", ht)
     assert re.search(r"#define\s+UFSHC_NX_VAR_REL_FIRST\s+3670016ULL", ht)
-    assert re.search(r"#define\s+UFSHC_NX_VAR_REL_END\s+5111808ULL", ht)
+    assert re.search(r"#define\s+UFSHC_NX_VAR_REL_END\s+8388608ULL", ht)
 
     # Layer 4: apfs_vfsops.c & apfs_write.c (read-only by construction, full 64-bit nx_size)
     if APFS_VFSOPS_C.is_file() and APFS_WRITE_C.is_file():
@@ -135,12 +135,12 @@ def gate2_asan_ubsan_14g_lock() -> None:
 
 #define BLOCK_NX_UNIXNU_FIRST     115482368ULL
 #define BLOCK_NX_WRITE_FIRST      3670016ULL
-#define BLOCK_NX_WRITE_END        5111808ULL
+#define BLOCK_NX_WRITE_END        8388608ULL
 #define BLOCK_NX_ABS_WRITE_FIRST  (BLOCK_NX_UNIXNU_FIRST + BLOCK_NX_WRITE_FIRST)
 #define BLOCK_NX_ABS_WRITE_END    (BLOCK_NX_UNIXNU_FIRST + BLOCK_NX_WRITE_END)
 
 _Static_assert(BLOCK_NX_ABS_WRITE_FIRST == 119152384ULL, "abs first");
-_Static_assert(BLOCK_NX_ABS_WRITE_END == 120594176ULL, "abs end");
+_Static_assert(BLOCK_NX_ABS_WRITE_END == 123870976ULL, "abs end");
 
 {m_lfn.group(1)}
 
@@ -179,19 +179,19 @@ static void make_write10(uint8_t cdb[10], uint32_t abs_lba, uint16_t blks) {{
 int main(void) {{
     uint8_t cdb[10];
     const uint64_t RF = 3670016ULL;    /* 14.0 GiB rel */
-    const uint64_t RE = 5111808ULL;    /* 19.5 GiB rel */
+    const uint64_t RE = 8388608ULL;    /* 32.0 GiB rel */
     const uint64_t AF = 119152384ULL;  /* 14.0 GiB abs */
-    const uint64_t AE = 120594176ULL;  /* 19.5 GiB abs */
+    const uint64_t AE = 123870976ULL;  /* 32.0 GiB abs */
 
-    /* 1. Legacy [6 GiB, 14 GiB) var_store slots MUST BE HARD-REFUSED everywhere */
+    /* 1. Legacy [6 GiB, 14 GiB) var_store slots & past-32 GiB MUST BE HARD-REFUSED everywhere */
     assert(nx_write_range_ok(0, 1, RF, RE) == 0);
     assert(nx_write_range_ok(1572864ULL, 1, RF, RE) == 0);        /* old 6 GiB slot0 */
     assert(nx_write_range_ok(2621440ULL, 1, RF, RE) == 0);        /* old 10 GiB slot1 */
     assert(nx_write_range_ok(RF - 1, 1, RF, RE) == 0);            /* 14 GiB - 4 KiB */
     assert(nx_write_range_ok(RF - 1, 2, RF, RE) == 0);            /* straddling 14 GiB */
-    assert(nx_write_range_ok(RE, 1, RF, RE) == 0);                /* 19.5 GiB guard band */
-    assert(nx_write_range_ok(RE - 1, 2, RF, RE) == 0);            /* straddling 19.5 GiB */
-    assert(nx_write_range_ok(5242880ULL, 1, RF, RE) == 0);        /* 20 GiB HKFONT01 */
+    assert(nx_write_range_ok(RE, 1, RF, RE) == 0);                /* 32 GiB upper bound */
+    assert(nx_write_range_ok(RE - 1, 2, RF, RE) == 0);            /* straddling 32 GiB */
+    assert(nx_write_range_ok(RE + 16, 1, RF, RE) == 0);           /* past unixnu */
     assert(nx_write_range_ok(UINT64_MAX, 1, RF, RE) == 0);        /* overflow */
     assert(nx_write_range_ok(RF, 0, RF, RE) == 0);                /* zero count */
 
@@ -201,7 +201,7 @@ int main(void) {{
     assert(ufs_write_range_ok(RE - 1, 1, RF, RE) == true);
     assert(ufs_write_range_ok(RE, 1, RF, RE) == false);
 
-    /* 2. Loader CDB-level WRITE(10) guard rejects [0, 14 GiB), [19.5, 32 GiB), non-LUN0, bad opcode/len */
+    /* 2. Loader CDB-level WRITE(10) guard rejects [0, 14 GiB), >=32 GiB, non-LUN0, bad opcode/len */
     make_write10(cdb, 117055232u, 1); /* old 6 GiB abs */
     assert(loader_scsi_write_cdb_ok(0, cdb, 4096) == 0);
     make_write10(cdb, (uint32_t)(AF - 1), 1);
@@ -210,7 +210,7 @@ int main(void) {{
     assert(loader_scsi_write_cdb_ok(0, cdb, 8192) == 0);
     make_write10(cdb, (uint32_t)AE, 1);
     assert(loader_scsi_write_cdb_ok(0, cdb, 4096) == 0);
-    make_write10(cdb, 120725248u, 1); /* 20 GiB HKFONT01 */
+    make_write10(cdb, (uint32_t)(AE + 16), 1); /* past unixnu end */
     assert(loader_scsi_write_cdb_ok(0, cdb, 4096) == 0);
     make_write10(cdb, (uint32_t)AF, 1);
     assert(loader_scsi_write_cdb_ok(5, cdb, 4096) == 0); /* LUN 5 refused */

@@ -2385,22 +2385,21 @@ bb_efs_gate_blocks(uint64_t len)
 #define BLOCK_DARWIN_UNIQ  { 0xfd6854ad, 0x24aa, 0x4fc3, { 0x94, 0xfe, 0x29, 0x01, 0x16, 0x85, 0x8d, 0x68 } }
 
 /*
- * NX789J (SM8750) LUN 0 "unixnu" (sda13, 32 GiB) -- Milestone S3 (trial-119):
+ * NX789J (SM8750) LUN 0 "unixnu" (sda13, 32 GiB) -- Milestone S4 (v58-wave13 18 GiB HFSX expansion):
  *   [0, 14 GiB)        expanded read-only system-full.apfs (NEVER writable; legacy [6, 14 GiB) var_store retired)
- *   [14 GiB, 19.5 GiB) safe writable window for /dev/ufs_var HFSX (5.5 GiB, rel LBA [3670016, 5111808))
- *   [19.5 GiB, 20 GiB) 512 MiB guard band (NEVER writable)
- *   [20 GiB, 20.073 G) HKFONT01 CJK font bundle (NEVER writable)
+ *   [14 GiB, 32 GiB)   safe writable window for /dev/ufs_var HFSX (18.0 GiB, rel LBA [3670016, 8388608))
+ *                      (legacy 20 GiB HKFONT01 retired; CJK fonts reside inside persistent /private/var/hakios_fonts)
  */
 #define BLOCK_NX_UNIXNU_FIRST     115482368ULL
 #define BLOCK_NX_UNIXNU_LAST      123870975ULL
 #define BLOCK_NX_UNIXNU_BLOCKS    8388608ULL
 #define BLOCK_NX_WRITE_FIRST      3670016ULL           /* 14 GiB / 4096 (inclusive) */
-#define BLOCK_NX_WRITE_END        5111808ULL           /* 19.5 GiB / 4096 (exclusive) */
+#define BLOCK_NX_WRITE_END        8388608ULL           /* 32 GiB / 4096 (exclusive) */
 #define BLOCK_NX_ABS_WRITE_FIRST  (BLOCK_NX_UNIXNU_FIRST + BLOCK_NX_WRITE_FIRST)  /* 119152384 */
-#define BLOCK_NX_ABS_WRITE_END    (BLOCK_NX_UNIXNU_FIRST + BLOCK_NX_WRITE_END)    /* 120594176 */
+#define BLOCK_NX_ABS_WRITE_END    (BLOCK_NX_UNIXNU_FIRST + BLOCK_NX_WRITE_END)    /* 123870976 */
 _Static_assert(BLOCK_NX_WRITE_FIRST == 3670016ULL, "NX789J write lower bound must be 14 GiB");
 _Static_assert(BLOCK_NX_ABS_WRITE_FIRST == 119152384ULL, "NX789J abs write lower bound must be 119152384");
-_Static_assert(BLOCK_NX_ABS_WRITE_END == 120594176ULL, "NX789J abs write upper bound must be 120594176");
+_Static_assert(BLOCK_NX_ABS_WRITE_END == 123870976ULL, "NX789J abs write upper bound must be 123870976");
 #define BLOCK_NX_UNIXNU_TYPE      { 0x0fc63daf, 0x8483, 0x4772, { 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4 } }
 #define BLOCK_NX_UNIXNU_UNIQ      { 0x4fdf0d56, 0x34e0, 0x4ca0, { 0x8f, 0x16, 0x1c, 0x0e, 0x3f, 0xc9, 0x68, 0xa7 } }
 

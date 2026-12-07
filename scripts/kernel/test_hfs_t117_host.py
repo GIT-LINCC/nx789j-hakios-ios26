@@ -382,12 +382,14 @@ int main(void) {
     put_be32(blk0 + 1024 + 40, 8192u);
     assert(hfs_header_is_valid(blk0, sizeof(blk0), 1) == 0);
 
-    /* 7. totalBlocks == 0 or exceeding 5.5 GiB (/dev/ufs_var cap) */
+    /* 7. totalBlocks == 0 or exceeding 18.0 GiB (/dev/ufs_var cap) */
     make_valid_hfsx_blk0(blk0);
     put_be32(blk0 + 1024 + 44, 0u);
     assert(hfs_header_is_valid(blk0, sizeof(blk0), 1) == 0);
-    put_be32(blk0 + 1024 + 44, 1441793u);
+    put_be32(blk0 + 1024 + 44, 4718593u);
     assert(hfs_header_is_valid(blk0, sizeof(blk0), 1) == 0);
+    put_be32(blk0 + 1024 + 44, 4718592u);
+    assert(hfs_header_is_valid(blk0, sizeof(blk0), 1) == 1);
 
     /* 8. Missing kHFSVolumeJournaledMask rejected when require_journal=1, accepted when 0 */
     make_valid_hfsx_blk0(blk0);
