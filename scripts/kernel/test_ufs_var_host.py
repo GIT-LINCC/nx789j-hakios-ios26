@@ -74,17 +74,17 @@ def gate1_lf_and_static_invariants() -> None:
     # 3. Exact compile-time LBA constants & Layer 1 _Static_assert checks
     assert re.search(r"#define\s+UFSHC_NX_UNIXNU_FIRST\s+115482368ULL", ufshc_h_txt)
     assert re.search(r"#define\s+UFSHC_NX_VAR_REL_FIRST\s+3670016ULL", ufshc_h_txt)
-    assert re.search(r"#define\s+UFSHC_NX_VAR_REL_END\s+5111808ULL", ufshc_h_txt)
+    assert re.search(r"#define\s+UFSHC_NX_VAR_REL_END\s+8388608ULL", ufshc_h_txt)
     assert re.search(r"#define\s+UFSHC_NX_VAR_ABS_FIRST\s+\(UFSHC_NX_UNIXNU_FIRST \+ UFSHC_NX_VAR_REL_FIRST\)", ufshc_h_txt)
     assert re.search(r"#define\s+UFSHC_NX_VAR_ABS_END\s+\(UFSHC_NX_UNIXNU_FIRST \+ UFSHC_NX_VAR_REL_END\)", ufshc_h_txt)
     assert re.search(r"#define\s+UFSHC_NX_VAR_BLOCKS\s+\(UFSHC_NX_VAR_ABS_END - UFSHC_NX_VAR_ABS_FIRST\)", ufshc_h_txt)
     assert re.search(r"#define\s+UFSHC_NX_VAR_BYTES\s+\(UFSHC_NX_VAR_BLOCKS \* 4096ULL\)", ufshc_h_txt)
     assert "_Static_assert(UFSHC_NX_VAR_ABS_FIRST == 119152384ULL" in ufshc_c_txt
-    assert "_Static_assert(UFSHC_NX_VAR_ABS_END == 120594176ULL" in ufshc_c_txt
+    assert "_Static_assert(UFSHC_NX_VAR_ABS_END == 123870976ULL" in ufshc_c_txt
     assert 115482368 + 3670016 == 119152384
-    assert 115482368 + 5111808 == 120594176
-    assert (120594176 - 119152384) == 1441792
-    assert 1441792 * 4096 == 5905580032
+    assert 115482368 + 8388608 == 123870976
+    assert (123870976 - 119152384) == 4718592
+    assert 4718592 * 4096 == 19327352832
 
     # 4. /dev/ufs_unixnu & GPT block devices permanently read-only; /dev/ufs_var never auto-mounted
     ufs_nocmt = strip_c_comments(ufs_c_txt)
@@ -259,7 +259,7 @@ make_raw(uint8_t upiu[32], uint8_t type, uint8_t flags, uint8_t lun, uint8_t op,
 int main(void)
 {
     const uint64_t F = UFSHC_NX_VAR_ABS_FIRST;  /* 119,152,384 (14 GiB) */
-    const uint64_t E = UFSHC_NX_VAR_ABS_END;    /* 120,594,176 (19.5 GiB) */
+    const uint64_t E = UFSHC_NX_VAR_ABS_END;    /* 123,870,976 (32.0 GiB) */
     const uint32_t ALL_LUNS = 0xffu;
     const uint32_t LUN0_ONLY = 1u << 0;
     struct hc_cmd c;
@@ -267,9 +267,9 @@ int main(void)
 
     /* Compile-time layout assertions */
     assert(F == 119152384ULL);
-    assert(E == 120594176ULL);
-    assert(E - F == 1441792ULL);
-    assert((E - F) * 4096ULL == 5905580032ULL);
+    assert(E == 123870976ULL);
+    assert(E - F == 4718592ULL);
+    assert((E - F) * 4096ULL == 19327352832ULL);
     assert(E <= 0xffffffffULL);
 
     /* === Suite A: Disarmed default (strictly read-only, 10 cases) === */
@@ -347,8 +347,8 @@ int main(void)
     expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, E, "C5 WRITE(10) exact E (19.5 GiB guard band!) refused");
     hc_make_write(&c, 0, 1, (uint32_t)(E + 1), 1);
     expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, E, "C6 WRITE(10) E+1 refused");
-    hc_make_write(&c, 0, 1, 120725248u, 1);
-    expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, E, "C7 WRITE(10) 20 GiB HKFONT01 refused");
+    hc_make_write(&c, 0, 1, (uint32_t)(E + 16), 1);
+    expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, E, "C7 WRITE(10) past 32 GiB unixnu refused");
     /* Straddling boundaries */
     hc_make_write(&c, 0, 1, (uint32_t)(F - 1), 2);
     expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, E, "C8 WRITE(10) straddling lower boundary F-1..F+1");
@@ -472,13 +472,13 @@ int main(void)
     expect_res(false, c.upiu, UTRD_DD_OUT, LUN0_ONLY, true, F, E, "D21 WRITE(10) bad UTRD command type");
 
     /* === Suite E: redwood_ufs.c ufs_write_range_ok & ufs_var_write_span_ok (14 cases) === */
-    assert(ufs_write_range_ok(3670016ULL, 1, 3670016ULL, 5111808ULL) == true);   g_cases++;
-    assert(ufs_write_range_ok(5111807ULL, 1, 3670016ULL, 5111808ULL) == true);   g_cases++;
-    assert(ufs_write_range_ok(3670015ULL, 1, 3670016ULL, 5111808ULL) == false);  g_cases++;
-    assert(ufs_write_range_ok(5111808ULL, 1, 3670016ULL, 5111808ULL) == false);  g_cases++;
-    assert(ufs_write_range_ok(5111807ULL, 2, 3670016ULL, 5111808ULL) == false);  g_cases++;
-    assert(ufs_write_range_ok(3670016ULL, 0, 3670016ULL, 5111808ULL) == false);  g_cases++;
-    assert(ufs_write_range_ok(UINT64_MAX, 1, 3670016ULL, 5111808ULL) == false);  g_cases++;
+    assert(ufs_write_range_ok(3670016ULL, 1, 3670016ULL, 8388608ULL) == true);   g_cases++;
+    assert(ufs_write_range_ok(8388607ULL, 1, 3670016ULL, 8388608ULL) == true);   g_cases++;
+    assert(ufs_write_range_ok(3670015ULL, 1, 3670016ULL, 8388608ULL) == false);  g_cases++;
+    assert(ufs_write_range_ok(8388608ULL, 1, 3670016ULL, 8388608ULL) == false);  g_cases++;
+    assert(ufs_write_range_ok(8388607ULL, 2, 3670016ULL, 8388608ULL) == false);  g_cases++;
+    assert(ufs_write_range_ok(3670016ULL, 0, 3670016ULL, 8388608ULL) == false);  g_cases++;
+    assert(ufs_write_range_ok(UINT64_MAX, 1, 3670016ULL, 8388608ULL) == false);  g_cases++;
     assert(ufs_var_write_span_ok(0, 4096ULL) == true);                           g_cases++;
     assert(ufs_var_write_span_ok(UFS_NX_VAR_BYTES - 4096ULL, 4096ULL) == true);  g_cases++;
     assert(ufs_var_write_span_ok(0, 0) == false);                                g_cases++;
