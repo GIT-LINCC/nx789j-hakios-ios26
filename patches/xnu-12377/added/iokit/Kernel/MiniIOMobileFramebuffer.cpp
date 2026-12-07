@@ -2324,6 +2324,18 @@ fb_vsync_use_critical_leeway(bool panel_off, uint64_t period_ns, uint64_t base_n
 }
 /* ---- End pure v58-w6 120Hz VSync critical-leeway selector -------------------------------------- */
 
+/* ---- Pure v58-w14 dark 0.5Hz VSync background coalescing leeway (host-testable, FP_ARITH=0) ---- */
+static inline uint64_t __attribute__((unused))
+fb_vsync_dark_leeway_ns_w14(bool panel_off, uint64_t period_ns)
+{
+	/* Only coalesce dark OLED-off 0.5 Hz VSync (2000 ms); bright 120/60/30 Hz stay 100% untouched. */
+	if (!panel_off || period_ns < 1000000000ULL) {
+		return 0ULL;
+	}
+	return 250000000ULL;
+}
+/* ---- End pure v58-w14 dark 0.5Hz VSync background coalescing leeway ---------------------------- */
+
 class IOMobileFramebufferUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
@@ -2620,7 +2632,15 @@ IOMobileFramebufferUserClient::armVSync(void)
 		thread_call_enter_delayed_with_leeway(fVSyncCall, NULL, fVSyncTime, 0,
 		    THREAD_CALL_DELAY_SYS_CRITICAL);
 	} else {
-		thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+		uint64_t dark_leeway_ns = fb_vsync_dark_leeway_ns_w14(panelOff, period_ns);
+		if (dark_leeway_ns != 0ULL) {
+			uint64_t dark_leeway_abs = 0;
+			nanoseconds_to_absolutetime(dark_leeway_ns, &dark_leeway_abs);
+			thread_call_enter_delayed_with_leeway(fVSyncCall, NULL, fVSyncTime, dark_leeway_abs,
+			    THREAD_CALL_DELAY_SYS_BACKGROUND | THREAD_CALL_DELAY_LEEWAY);
+		} else {
+			thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+		}
 	}
 }
 

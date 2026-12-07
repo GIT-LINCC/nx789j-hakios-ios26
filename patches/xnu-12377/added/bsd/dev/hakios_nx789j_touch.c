@@ -2149,6 +2149,7 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 		if (act == TOUCH_ACT_ENTER_SLEEP) {
 			goodix_hw_sleep(sleep_mode);
 			sleep_st.sleeping = true;
+			__atomic_store_n(&g_touch_last_sleep_us, TOUCH_ASLEEP_POLL_US, __ATOMIC_RELAXED);
 			touch_wait_dark_us(TOUCH_ASLEEP_POLL_US);
 			continue;
 		}
@@ -2157,6 +2158,7 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 			sleep_st.sleeping = false;
 			last_poll_us = 0ULL;
 		} else if (act == TOUCH_ACT_DARK_WAIT) {
+			__atomic_store_n(&g_touch_last_sleep_us, dark_wait_us, __ATOMIC_RELAXED);
 			touch_wait_dark_us(dark_wait_us);
 			continue;
 		}

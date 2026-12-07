@@ -29,8 +29,10 @@ Exit code: 0 = PASS, 1 = FAIL.
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import html
+import io
 import json
 import re
 import shutil
@@ -116,6 +118,7 @@ READONLY_COM7_COMMANDS: tuple[str, ...] = (
     "sysctl -n hw.nx789j_bl_stats",
     "sysctl -n hw.nx789j_touch_power",
     "sysctl -n hw.nx789j_ufs_power",
+    "sysctl -n hw.nx789j_slider_stats",
     "sysctl -n hw.memsize",
     "sysctl -n vm.page_free_count",
     "sysctl -n kern.boottime",
@@ -412,6 +415,22 @@ def parse_sysopt_health(line: str) -> dict[str, Any]:
     return out
 
 
+def parse_slider_stats(line: str) -> dict[str, int]:
+    """Parse read-only `hw.nx789j_slider_stats` (incl. Wave 12 optional `poll_ms`)."""
+    s = line.strip()
+    if s.startswith("hw.nx789j_slider_stats:"):
+        s = s.split(":", 1)[1].strip()
+    kv = _parse_kv_tokens(s)
+    out: dict[str, int] = {}
+    for k in ("ready", "init", "muted", "eff_muted", "toggles", "sim", "glitches", "taps"):
+        if k not in kv:
+            raise ValueError(f"missing required slider_stats key {k!r}")
+        out[k] = _parse_int(kv[k], k)
+    if "poll_ms" in kv:
+        out["poll_ms"] = _parse_int(kv["poll_ms"], "poll_ms")
+    return out
+
+
 def parse_crash_listing(text: str) -> dict[str, int]:
     """Count .ips and dasd crash files from `ls -1 CrashReporter` (filename-only, zero PII)."""
     ips_total = 0
@@ -488,6 +507,8 @@ def extract_bundle_lines(text: str) -> dict[str, str]:
             out["hw.nx789j_touch_power"] = s.split(":", 1)[1].strip()
         elif s.startswith("hw.nx789j_ufs_power:"):
             out["hw.nx789j_ufs_power"] = s.split(":", 1)[1].strip()
+        elif s.startswith("hw.nx789j_slider_stats:"):
+            out["hw.nx789j_slider_stats"] = s.split(":", 1)[1].strip()
         elif s.startswith("sysopt_health:"):
             out["sysopt_health"] = s.split(":", 1)[1].strip()
         elif "rd=md0" in s and ("ufs=" in s or "cpus=" in s):
@@ -502,6 +523,8 @@ def extract_bundle_lines(text: str) -> dict[str, str]:
             out["hw.nx789j_touch_power"] = s
         elif "enabled=" in s and "axi_mhz=" in s and "unipro_mhz=" in s:
             out["hw.nx789j_ufs_power"] = s
+        elif "ready=" in s and "in198=" in s and "eff_muted=" in s:
+            out["hw.nx789j_slider_stats"] = s
         elif "dasd_crashes=" in s or "dark_wake_per_min=" in s or "jetsam_kills=" in s:
             out["sysopt_health"] = s
 
@@ -670,10 +693,11 @@ def verify_snapshot(
         try:
             tp = parse_touch_power(raw_lines["hw.nx789j_touch_power"])
             parsed["touch_power"] = tp
+            max_poll_us = 1000000 if tp["sleeping"] != 0 else 100000
             tp_ok = (
                 tp["fallbacks"] == 0
                 and tp["last_wake_ms"] <= MAX_TOUCH_WAKE_MS
-                and (250 <= tp["poll_us"] <= 100000 if "poll_us" in tp else True)
+                and (250 <= tp["poll_us"] <= max_poll_us if "poll_us" in tp else True)
             )
             add_check(
                 "touch_power_healthy",
@@ -698,6 +722,25 @@ def verify_snapshot(
             )
         except ValueError as exc:
             add_check("ufs_power_parse", False, str(exc))
+
+    # 6b. Optional hw.nx789j_slider_stats (Wave 12/14 buttons cadence & slider health)
+    if "hw.nx789j_slider_stats" in raw_lines and raw_lines["hw.nx789j_slider_stats"].strip():
+        try:
+            sl = parse_slider_stats(raw_lines["hw.nx789j_slider_stats"])
+            parsed["slider_stats"] = sl
+            sl_ok = (
+                sl["ready"] == 1
+                and sl["init"] == 1
+                and (8 <= sl["poll_ms"] <= 35 if "poll_ms" in sl else True)
+            )
+            add_check(
+                "slider_buttons_healthy",
+                sl_ok,
+                f"ready={sl['ready']} init={sl['init']} eff_muted={sl['eff_muted']}"
+                + (f" poll_ms={sl['poll_ms']}" if "poll_ms" in sl else ""),
+            )
+        except ValueError as exc:
+            add_check("slider_buttons_parse", False, str(exc))
 
     # 7. Optional userland health / crash listing / ps output
     health: dict[str, Any] = {}
@@ -1236,6 +1279,7 @@ def run_com7_readonly(
         ("hw.nx789j_bl_stats", "sysctl -n hw.nx789j_bl_stats", False),
         ("hw.nx789j_touch_power", "sysctl -n hw.nx789j_touch_power", False),
         ("hw.nx789j_ufs_power", "sysctl -n hw.nx789j_ufs_power", False),
+        ("hw.nx789j_slider_stats", "sysctl -n hw.nx789j_slider_stats", False),
         ("crash_list", "ls -1 /var/mobile/Library/Logs/CrashReporter", False),
         ("ps_list", "ps -axo pid,ppid,pcpu,rss,comm", False),
     )
@@ -1334,10 +1378,12 @@ HEALTHY_BL_DARK = (
 )
 
 HEALTHY_TOUCH_BRIGHT = "mode=2 sleeping=0 avdd_off=0 sleeps=1 wakes=1 pre_wakes=1 fallbacks=0 last_wake_ms=34"
-HEALTHY_TOUCH_DARK = "mode=2 sleeping=1 avdd_off=1 sleeps=2 wakes=1 pre_wakes=1 fallbacks=0 last_wake_ms=34"
+HEALTHY_TOUCH_DARK = "mode=2 sleeping=1 avdd_off=1 sleeps=2 wakes=1 pre_wakes=1 fallbacks=0 last_wake_ms=34 poll_us=1000000"
 HEALTHY_UFS_POWER = (
     "enabled=1 axi_mhz=201 unipro_mhz=201 ice_mhz=201 corner=1 cx=1 mx=1 bw_on=0 bw_ons=128 bw_offs=128"
 )
+HEALTHY_SLIDER_BRIGHT = "ready=1 init=1 in198=1 muted=0 eff_muted=0 toggles=0 sim=0 glitches=0 taps=0 poll_ms=30"
+HEALTHY_SLIDER_DARK = "ready=1 init=1 in198=1 muted=0 eff_muted=0 toggles=0 sim=0 glitches=0 taps=0 poll_ms=35"
 
 
 def _base_healthy_snapshot() -> dict[str, str]:
@@ -1348,6 +1394,7 @@ def _base_healthy_snapshot() -> dict[str, str]:
         "hw.nx789j_bl_stats": HEALTHY_BL_BRIGHT,
         "hw.nx789j_touch_power": HEALTHY_TOUCH_BRIGHT,
         "hw.nx789j_ufs_power": HEALTHY_UFS_POWER,
+        "hw.nx789j_slider_stats": HEALTHY_SLIDER_BRIGHT,
         "sysopt_health": (
             "uptime_s=620 mem_total_mb=16384 mem_free_mb=9840 dasd_crashes=0 "
             "ips_total=1 jetsam_kills=0 dark_wake_per_min=2.4 max_daemon_cpu_pct=4.8 max_daemon_name=SpringBoard"
@@ -1366,6 +1413,7 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
     dark["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("pflags=0", "pflags=2").replace("c4=184200", "c4=240500").replace("cl5=4820", "cl5=19420")
     dark["hw.nx789j_bl_stats"] = HEALTHY_BL_DARK
     dark["hw.nx789j_touch_power"] = HEALTHY_TOUCH_DARK
+    dark["hw.nx789j_slider_stats"] = HEALTHY_SLIDER_DARK
     dark["sysopt_health"] = (
         "uptime_s=1240 mem_total_mb=16384 mem_free_mb=10120 dasd_crashes=0 "
         "ips_total=1 jetsam_kills=0 dark_wake_per_min=1.8 max_daemon_cpu_pct=1.2 max_daemon_name=backboardd"
@@ -1381,6 +1429,19 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
         "ips_total=0 jetsam_kills=0 dark_wake_per_min=1.9 max_daemon_cpu_pct=3.6 max_daemon_name=SpringBoard"
     )
     out["v58w7_live_strict"] = (w7_live, True, None)
+
+    # Positive 4: v58-wave8 live silicon dark standby + Wave 14 accurate dark poll_us=1000000 (#1196)
+    w8_live = _base_healthy_snapshot()
+    w8_live["hw.nx789j_cpu_stats"] = HEALTHY_CPU_DARK + " gslp=2000"
+    w8_live["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("pflags=0", "pflags=2").replace("c4=184200", "c4=240500").replace("cl5=4820", "cl5=19420")
+    w8_live["hw.nx789j_bl_stats"] = HEALTHY_BL_DARK
+    w8_live["hw.nx789j_touch_power"] = "mode=2 sleeping=1 avdd_off=1 sleeps=3 wakes=2 pre_wakes=2 fallbacks=0 last_wake_ms=34 poll_us=1000000"
+    w8_live["hw.nx789j_slider_stats"] = HEALTHY_SLIDER_DARK
+    w8_live["sysopt_health"] = (
+        "uptime_s=240 mem_total_mb=16384 mem_free_mb=10240 dasd_crashes=0 "
+        "ips_total=0 jetsam_kills=0 dark_wake_per_min=1.6 max_daemon_cpu_pct=1.4 max_daemon_name=backboardd"
+    )
+    out["v58w8_live_dark_touch"] = (w8_live, True, None)
 
     # Negative 1: cmdline > 1023 B hard cap
     f1 = _base_healthy_snapshot()
@@ -1437,6 +1498,11 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
     f11 = _base_healthy_snapshot()
     f11["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("cl5b=2", "cl5b=1")
     out["neg_cl5b_mismatch"] = (f11, False, "bright_power_cl5b_consistent")
+
+    # Negative 12: buttons/slider poll_ms out of bounds (500 ms breaks short-tap confirm)
+    f12 = _base_healthy_snapshot()
+    f12["hw.nx789j_slider_stats"] = HEALTHY_SLIDER_BRIGHT.replace("poll_ms=30", "poll_ms=500")
+    out["neg_slider_poll_oob"] = (f12, False, "slider_buttons_healthy")
 
     return out
 
@@ -1619,6 +1685,7 @@ def _extract_compare_metrics(obj: dict[str, Any]) -> dict[str, Any]:
         cpu = parsed.get("cpu_stats") or {}
         bp = parsed.get("bright_power") or {}
         tp = parsed.get("touch_power") or {}
+        sl = parsed.get("slider_stats") or {}
         h = parsed.get("health") or {}
         if "bytes" in ba:
             out["cmdline_bytes"] = int(ba["bytes"])
@@ -1638,6 +1705,8 @@ def _extract_compare_metrics(obj: dict[str, Any]) -> dict[str, Any]:
             out["gslp"] = int(cpu["gslp"])
         if "poll_us" in tp:
             out["poll_us"] = int(tp["poll_us"])
+        if "poll_ms" in sl:
+            out["poll_ms"] = int(sl["poll_ms"])
         if "vs_idle_hz" in bp:
             out["vs_idle_hz"] = int(bp["vs_idle_hz"])
         if "c4v54" in bp:
@@ -2023,6 +2092,7 @@ def compute_wave_trend(
             "dasd_crashes": m.get("dasd_crashes"),
             "gslp": m.get("gslp"),
             "poll_us": m.get("poll_us"),
+            "poll_ms": m.get("poll_ms"),
             "safety_ok": s_ok,
         })
 
@@ -2104,6 +2174,8 @@ def compute_wave_trend(
             improvements.append({"code": "trend_gov_cadence_improved", "detail": f"{span}: gslp {prev['gslp']}->{cur['gslp']} ms"})
         if prev["poll_us"] is not None and cur["poll_us"] is not None and cur["poll_us"] > prev["poll_us"]:
             improvements.append({"code": "trend_touch_cadence_improved", "detail": f"{span}: poll_us {prev['poll_us']}->{cur['poll_us']} us"})
+        if prev["poll_ms"] is not None and cur["poll_ms"] is not None and cur["poll_ms"] > prev["poll_ms"]:
+            improvements.append({"code": "trend_buttons_cadence_improved", "detail": f"{span}: poll_ms {prev['poll_ms']}->{cur['poll_ms']} ms"})
 
     add_check("trend_verdict_stable", verdict_ok, verdict_detail)
     add_check("trend_cmdline_bloat", cmdline_ok, cmdline_detail)
@@ -2142,9 +2214,85 @@ def compute_wave_trend(
     }
 
 
+def _natural_sort_key(name: str) -> list[Any]:
+    """Natural numeric sort key so w6 < w7 < w8 < w10 < w12."""
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", name)]
+
+
+def discover_trend_snapshots(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    """Discover sysopt verdict JSON snapshots in a directory in natural numeric wave order."""
+    if not trend_dir.is_dir():
+        raise ValueError(f"--trend-dir is not a directory: {trend_dir}")
+    valid_schemas = {SCHEMA_VERIFY, SCHEMA_SERIES, SCHEMA_SERIAL}
+    entries: list[tuple[str, dict[str, Any]]] = []
+
+    top_jsons = sorted((p for p in trend_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"), key=lambda p: _natural_sort_key(p.name))
+    for fp in top_jsons:
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(obj, dict) and obj.get("schema") in valid_schemas:
+            entries.append((fp.stem, obj))
+
+    if len(entries) < 2:
+        sub_entries: list[tuple[str, dict[str, Any]]] = []
+        subdirs = sorted((d for d in trend_dir.iterdir() if d.is_dir()), key=lambda p: _natural_sort_key(p.name))
+        for sd in subdirs:
+            vp = sd / "sysopt_verdict.json"
+            if not vp.is_file():
+                continue
+            try:
+                obj = json.loads(vp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(obj, dict) and obj.get("schema") in valid_schemas:
+                sub_entries.append((sd.name, obj))
+        if len(sub_entries) >= len(entries):
+            entries = sub_entries
+
+    if len(entries) < 2:
+        raise ValueError(f"--trend-dir {trend_dir} contains fewer than 2 valid sysopt verdict JSON snapshots (found {len(entries)})")
+    return entries
+
+
+def render_trend_csv(verdict_obj: dict[str, Any]) -> str:
+    """Render pure-LF RFC-4180 CSV ledger for --trend / --trend-dir / trend-all."""
+    rows = verdict_obj.get("rows")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("trend verdict object has no rows to export as CSV")
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow([
+        "wave", "schema", "verdict", "assertions_total", "cmdline_bytes",
+        "cl5_bright", "cl5_storm", "gslp_ms", "touch_poll_us", "slider_poll_ms",
+        "dark_wake_per_min", "soc_c", "batt_c", "mem_free_mb", "dasd_crashes", "safety_ok",
+    ])
+    for r in rows:
+        writer.writerow([
+            r.get("wave", ""),
+            r.get("schema", ""),
+            r.get("verdict", ""),
+            "" if r.get("assertions_total") is None else r.get("assertions_total"),
+            "" if r.get("cmdline_bytes") is None else r.get("cmdline_bytes"),
+            "" if r.get("cl5_bright") is None else r.get("cl5_bright"),
+            "" if r.get("cl5_storm") is None else r.get("cl5_storm"),
+            "" if r.get("gslp") is None else r.get("gslp"),
+            "" if r.get("poll_us") is None else r.get("poll_us"),
+            "" if r.get("poll_ms") is None else r.get("poll_ms"),
+            "" if r.get("dark_wake_per_min") is None else r.get("dark_wake_per_min"),
+            "" if r.get("soc_c") is None else r.get("soc_c"),
+            "" if r.get("batt_c") is None else r.get("batt_c"),
+            "" if r.get("mem_free_mb") is None else r.get("mem_free_mb"),
+            "" if r.get("dasd_crashes") is None else r.get("dasd_crashes"),
+            "true" if r.get("safety_ok", True) else "false",
+        ])
+    return buf.getvalue().replace("\r\n", "\n").replace("\r", "\n")
+
+
 def run_trend_all_suite() -> dict[str, Any]:
     """Deterministic multi-wave trend CI (--offline-fixture trend-all): 2 positive evolutions + 6 negative guards."""
-    def _mk_wave(*, cl5b: int = 2, gslp: int = 100, poll_us: int = 20000, dw: float = 2.0,
+    def _mk_wave(*, cl5b: int = 2, gslp: int = 100, poll_us: int = 20000, poll_ms: int = 30, dw: float = 2.0,
                  soc_dc: int = 360, batt_dc: int = 315, dasd: int = 0, extra_cmd: str = "",
                  allow_legacy: bool = False, lun5: bool = False) -> dict[str, Any]:
         s = _base_healthy_snapshot()
@@ -2159,6 +2307,7 @@ def run_trend_all_suite() -> dict[str, Any]:
         )
         s["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("cl5b=2", f"cl5b={cl5b}")
         s["hw.nx789j_touch_power"] = HEALTHY_TOUCH_BRIGHT + f" poll_us={poll_us}"
+        s["hw.nx789j_slider_stats"] = HEALTHY_SLIDER_BRIGHT.replace("poll_ms=30", f"poll_ms={poll_ms}")
         s["sysopt_health"] = (
             f"uptime_s=620 mem_total_mb=16384 mem_free_mb=9840 dasd_crashes={dasd} "
             f"ips_total={dasd} jetsam_kills=0 dark_wake_per_min={dw} max_daemon_cpu_pct=3.5 max_daemon_name=SpringBoard"
@@ -2168,10 +2317,10 @@ def run_trend_all_suite() -> dict[str, Any]:
             res["lun5_touched"] = True
         return res
 
-    w6 = _mk_wave(cl5b=0, gslp=20, poll_us=12000, dw=2.8, allow_legacy=True)
-    w7 = _mk_wave(cl5b=2, gslp=20, poll_us=12000, dw=2.4)
-    w8 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, dw=2.0)
-    w12 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, dw=1.7)
+    w6 = _mk_wave(cl5b=0, gslp=20, poll_us=12000, poll_ms=25, dw=2.8, allow_legacy=True)
+    w7 = _mk_wave(cl5b=2, gslp=20, poll_us=12000, poll_ms=25, dw=2.4)
+    w8 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=25, dw=2.0)
+    w12 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=30, dw=1.7)
 
     cases: list[tuple[str, list[tuple[str, dict[str, Any]]], bool, str | None]] = [
         ("trend_v58w6_to_w12_4wave", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8", w8), ("v58-w12", w12)], True, None),
@@ -2204,6 +2353,7 @@ def run_trend_all_suite() -> dict[str, Any]:
                     "trend_cl5_bright_promoted",
                     "trend_gov_cadence_improved",
                     "trend_touch_cadence_improved",
+                    "trend_buttons_cadence_improved",
                     "trend_dark_wake_improved",
                 }.issubset(imp_codes)
         else:
@@ -2617,6 +2767,7 @@ def render_report_html(verdict_obj: dict[str, Any]) -> str:
             f"<td><code>{e(r.get('wave', ''))}</code></td><td>{e(r.get('verdict', ''))}</td>"
             f"<td>{e(r.get('cmdline_bytes', '-'))} B</td><td>{e(r.get('cl5_bright', '-'))}</td>"
             f"<td>{e(r.get('gslp', '-'))}</td><td>{e(r.get('poll_us', '-'))}</td>"
+            f"<td>{e(r.get('poll_ms', '-'))}</td>"
             f"<td>{e(r.get('dark_wake_per_min', '-'))}</td><td>{e(r.get('soc_c', '-'))}C</td>"
             f"<td>{e(r.get('dasd_crashes', '-'))}</td></tr>"
             for r in verdict_obj["rows"]
@@ -2624,7 +2775,7 @@ def render_report_html(verdict_obj: dict[str, Any]) -> str:
         trend_html = (
             "<section><h2>Multi-Wave SysOpt Evolution Ledger</h2><table><thead><tr>"
             "<th>Wave</th><th>Verdict</th><th>Cmdline</th><th>CL5B</th><th>Gov gslp</th>"
-            "<th>Touch poll_us</th><th>Dark Wake/m</th><th>SoC</th><th>dasd</th>"
+            "<th>Touch poll_us</th><th>Slider poll_ms</th><th>Dark Wake/m</th><th>SoC</th><th>dasd</th>"
             f"</tr></thead><tbody>{t_rows}</tbody></table></section>"
         )
 
@@ -2744,13 +2895,13 @@ def render_report_md(verdict_obj: dict[str, Any]) -> str:
     if isinstance(verdict_obj.get("rows"), list) and verdict_obj["rows"] and verdict_obj.get("schema") == SCHEMA_TREND:
         lines.extend([
             "## Multi-Wave SysOpt Evolution Ledger", "",
-            "| Wave | Verdict | Cmdline | CL5B | gslp | poll_us | Dark Wake/m | SoC C | dasd |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            "| Wave | Verdict | Cmdline | CL5B | gslp | poll_us | poll_ms | Dark Wake/m | SoC C | dasd |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ])
         for r in verdict_obj["rows"]:
             lines.append(
                 f"| `{r.get('wave')}` | {r.get('verdict')} | {r.get('cmdline_bytes')} B | {r.get('cl5_bright')} | "
-                f"{r.get('gslp')} | {r.get('poll_us')} | {r.get('dark_wake_per_min')} | {r.get('soc_c')} | {r.get('dasd_crashes')} |"
+                f"{r.get('gslp')} | {r.get('poll_us')} | {r.get('poll_ms')} | {r.get('dark_wake_per_min')} | {r.get('soc_c')} | {r.get('dasd_crashes')} |"
             )
         lines.append("")
     if isinstance(verdict_obj.get("deltas"), list) and verdict_obj["deltas"]:
@@ -2786,6 +2937,8 @@ def export_bundle(verdict_obj: dict[str, Any], bundle_dir: Path) -> dict[str, An
         "sysopt_report.html": render_report_html(verdict_obj).encode("utf-8"),
         "sysopt_report.md": render_report_md(verdict_obj).encode("utf-8"),
     }
+    if verdict_obj.get("schema") == SCHEMA_TREND and isinstance(verdict_obj.get("rows"), list) and verdict_obj["rows"]:
+        artifacts["sysopt_trend.csv"] = render_trend_csv(verdict_obj).encode("utf-8")
     file_meta: dict[str, dict[str, Any]] = {}
     for fname, raw in sorted(artifacts.items()):
         (bundle_dir / fname).write_bytes(raw)
@@ -3019,7 +3172,7 @@ def _resign_bundle_for_tamper_test(bundle_dir: Path) -> None:
 
 
 def run_bundle_all_suite() -> dict[str, Any]:
-    """Offline CI suite (--offline-fixture bundle-all): 4 signed-bundle round-trips + 5 anti-tamper guards."""
+    """Offline CI suite (--offline-fixture bundle-all): 5 signed-bundle round-trips + 5 anti-tamper guards."""
     results: list[dict[str, Any]] = []
     neg_guards: dict[str, str] = {}
     all_ok = True
@@ -3028,15 +3181,17 @@ def run_bundle_all_suite() -> dict[str, Any]:
 
     with tempfile.TemporaryDirectory(prefix="sysopt_bundle_ci_") as td:
         td_p = Path(td)
-        # 4 positive signed-bundle round-trips (4 * 7 = 28 positive checks)
+        # 5 positive signed-bundle round-trips (5 * 7 = 35 positive checks, incl. trend-all + sysopt_trend.csv)
         base_all_dir: Path | None = None
-        for fx in ("all", "series-all", "serial-all", "diff-all"):
+        for fx in ("all", "series-all", "serial-all", "diff-all", "trend-all"):
             bdir = td_p / f"pos_{fx}"
             verdict_obj = run_offline_fixture_suite(fx)
             export_bundle(verdict_obj, bdir)
             vb = verify_bundle(bdir, require_pass=True)
             total_assertions += int(vb["assertions_total"])
             matched = (vb["verdict"] == "PASS" and vb["checks_passed"] == 7 and vb["checks_failed"] == 0)
+            if fx == "trend-all":
+                matched = matched and (bdir / "sysopt_trend.csv").is_file()
             if matched:
                 bundles_passed += 1
             else:
@@ -3124,7 +3279,7 @@ def run_bundle_all_suite() -> dict[str, Any]:
         "verdict": "PASS" if all_ok else "FAIL",
         "overall_pass": all_ok,
         "bundles_passed": bundles_passed,
-        "bundles_total": 4,
+        "bundles_total": 5,
         "fixtures_passed": passed_f,
         "fixtures_total": len(results),
         "checks_passed": total_assertions if all_ok else passed_f,
@@ -3156,6 +3311,11 @@ def main(argv: list[str] | None = None) -> int:
         metavar="JSON",
         help="Multi-wave readonly trend ledger (2+ verdict JSONs; nx789j.sysopt.trend.v1; RC=2 on fail)",
     )
+    ap.add_argument(
+        "--trend-dir",
+        metavar="DIR",
+        help="Auto-discover wave verdict JSONs in natural numeric order (nx789j.sysopt.trend.v1; RC=2 on fail)",
+    )
     ap.add_argument("--max-cmdline-delta", type=int, default=DEFAULT_MAX_CMDLINE_DELTA, help="Max cmdline byte growth for --compare (default 16 B)")
     ap.add_argument("--max-dark-wake-delta", type=float, default=DEFAULT_MAX_DARK_WAKE_DELTA, help="Max dark wakeup/min increase for --compare (default 2.0)")
     ap.add_argument("--max-soc-delta-dc", type=int, default=DEFAULT_MAX_SOC_DELTA_DC, help="Max SoC temp delta in 0.1C for --compare (default 50)")
@@ -3180,6 +3340,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", help="Optional path to write JSON verdict")
     ap.add_argument("--report-html", help="Optional path to write zero-CDN offline HTML5 dashboard")
     ap.add_argument("--report-md", help="Optional path to write offline Markdown report")
+    ap.add_argument("--csv-out", help="Optional path to write pure-LF RFC-4180 CSV ledger for --trend / --trend-dir / trend-all")
     ap.add_argument("--export-bundle", help="Optional dir to write signed pure-LF bundle + SHA256SUMS.txt")
     ap.add_argument("--verify-bundle", help="Read-only 7-point tamper/integrity audit of an exported bundle dir (RC=2 on fail)")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require verdict==PASS")
@@ -3211,6 +3372,16 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--trend requires at least 2 verdict JSON files")
         is_trend = True
         t_entries = [(Path(p).stem, json.loads(Path(p).read_text(encoding="utf-8"))) for p in args.trend]
+        out = compute_wave_trend(
+            t_entries,
+            max_cmdline_delta=args.max_cmdline_delta,
+            max_dark_wake_delta=args.max_dark_wake_delta,
+            max_soc_delta_dc=args.max_soc_delta_dc,
+            max_batt_delta_dc=args.max_batt_delta_dc,
+        )
+    elif args.trend_dir:
+        is_trend = True
+        t_entries = discover_trend_snapshots(Path(args.trend_dir))
         out = compute_wave_trend(
             t_entries,
             max_cmdline_delta=args.max_cmdline_delta,
@@ -3350,6 +3521,10 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.report_html).write_bytes(render_report_html(out).encode("utf-8"))
     if args.report_md:
         Path(args.report_md).write_bytes(render_report_md(out).encode("utf-8"))
+    if args.csv_out:
+        if out.get("schema") != SCHEMA_TREND:
+            ap.error("--csv-out requires --trend, --trend-dir, or --offline-fixture trend-all")
+        Path(args.csv_out).write_bytes(render_trend_csv(out).encode("utf-8"))
     if args.export_bundle and not is_verify_bundle:
         export_bundle(out, Path(args.export_bundle))
     sys.stdout.write(payload)
