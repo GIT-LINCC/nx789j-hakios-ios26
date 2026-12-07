@@ -54,6 +54,7 @@ READONLY_COM7_COMMANDS = (
     "sysctl -n hw.nx789j_chg_thermal",
     "sysctl -n hw.nx789j_nfc_stats",
     "sysctl -n hw.nx789j_usb_pd_caps",
+    "sysctl -n hw.nx789j_usb_xhci_stats",
 )
 
 FORBIDDEN_CMD_PATTERNS = (
@@ -260,6 +261,101 @@ def parse_chg_thermal(line: str) -> dict[str, Any]:
     }
 
 
+def parse_usb_pd_caps(line: str) -> dict[str, Any]:
+    """Parse hw.nx789j_usb_pd_caps (rwpd_format_caps: 'none (src_pdos=0 pmic_wr=0)' or semicolon PDO list)."""
+    s = line.strip()
+    if not s:
+        raise ValueError("empty hw.nx789j_usb_pd_caps line")
+    m_none = re.fullmatch(r"none\s*\(\s*src_pdos=(\d+)\s+pmic_wr=(\d+)\s*\)", s)
+    if m_none:
+        return {
+            "pdo_count": int(m_none.group(1)),
+            "pps_count": 0,
+            "epr_avs_count": 0,
+            "max_mv": 0,
+            "max_ma": 0,
+            "max_w": 0,
+            "pmic_wr": int(m_none.group(2)),
+            "entries": [],
+        }
+    entries: list[dict[str, Any]] = []
+    max_mv = 0
+    max_ma = 0
+    max_w = 0
+    pps_cnt = 0
+    avs_cnt = 0
+    for raw_part in s.split(";"):
+        part = raw_part.strip()
+        if not part:
+            continue
+        m_fix = re.fullmatch(r"PDO(\d+):FIX\s+(\d+)mV\s+(\d+)mA", part)
+        m_pps = re.fullmatch(r"PDO(\d+):(PPS|VAR)\s+(\d+)-(\d+)mV\s+(\d+)mA", part)
+        m_avs = re.fullmatch(r"PDO(\d+):AVS\s+(\d+)-(\d+)mV\s+(\d+)W", part)
+        m_bat = re.fullmatch(r"PDO(\d+):BAT\s+(\d+)-(\d+)mV\s+(\d+)mW", part)
+        if m_fix:
+            mv, ma = int(m_fix.group(2)), int(m_fix.group(3))
+            w = (mv * ma + 500000) // 1000000
+            entries.append({"pos": int(m_fix.group(1)), "kind": "FIX", "min_mv": mv, "max_mv": mv, "max_ma": ma, "max_w": w})
+            max_mv, max_ma, max_w = max(max_mv, mv), max(max_ma, ma), max(max_w, w)
+        elif m_pps:
+            kind = m_pps.group(2)
+            lo_mv, hi_mv, ma = int(m_pps.group(3)), int(m_pps.group(4)), int(m_pps.group(5))
+            if lo_mv > hi_mv:
+                raise ValueError(f"inverted voltage range in {part!r}")
+            w = (hi_mv * ma + 500000) // 1000000
+            entries.append({"pos": int(m_pps.group(1)), "kind": kind, "min_mv": lo_mv, "max_mv": hi_mv, "max_ma": ma, "max_w": w})
+            max_mv, max_ma, max_w = max(max_mv, hi_mv), max(max_ma, ma), max(max_w, w)
+            if kind == "PPS":
+                pps_cnt += 1
+        elif m_avs:
+            lo_mv, hi_mv, w = int(m_avs.group(2)), int(m_avs.group(3)), int(m_avs.group(4))
+            if lo_mv > hi_mv:
+                raise ValueError(f"inverted AVS range in {part!r}")
+            entries.append({"pos": int(m_avs.group(1)), "kind": "AVS", "min_mv": lo_mv, "max_mv": hi_mv, "max_ma": 0, "max_w": w})
+            max_mv, max_w = max(max_mv, hi_mv), max(max_w, w)
+            avs_cnt += 1
+            pps_cnt += 1
+        elif m_bat:
+            lo_mv, hi_mv, mw = int(m_bat.group(2)), int(m_bat.group(3)), int(m_bat.group(4))
+            if lo_mv > hi_mv:
+                raise ValueError(f"inverted BAT range in {part!r}")
+            w = (mw + 500) // 1000
+            entries.append({"pos": int(m_bat.group(1)), "kind": "BAT", "min_mv": lo_mv, "max_mv": hi_mv, "max_ma": 0, "max_w": w})
+            max_mv, max_w = max(max_mv, hi_mv), max(max_w, w)
+        else:
+            raise ValueError(f"unrecognized PDO entry in hw.nx789j_usb_pd_caps: {part!r}")
+    if not entries:
+        raise ValueError(f"no valid PDO entries parsed from {s!r}")
+    return {
+        "pdo_count": len(entries),
+        "pps_count": pps_cnt,
+        "epr_avs_count": avs_cnt,
+        "max_mv": max_mv,
+        "max_ma": max_ma,
+        "max_w": max_w,
+        "pmic_wr": 0,
+        "entries": entries,
+    }
+
+
+def parse_usb_xhci_stats(line: str) -> dict[str, Any]:
+    """Parse hw.nx789j_usb_xhci_stats (rxhci_format_stats)."""
+    kv = _parse_kv_tokens(line)
+    int_keys = (
+        "running", "halted", "dma_contig", "gsnpsid_ok", "ports", "active_slots",
+        "noop", "msc", "msc_ro", "hid", "uac2", "usb2_lpm", "pmic_wr", "err",
+    )
+    out: dict[str, Any] = {}
+    for k in int_keys:
+        if k not in kv:
+            raise ValueError(f"hw.nx789j_usb_xhci_stats missing key {k!r}")
+        out[k] = _parse_int(kv[k], k)
+    if "otg_preflight" not in kv:
+        raise ValueError("hw.nx789j_usb_xhci_stats missing key 'otg_preflight'")
+    out["otg_preflight"] = kv["otg_preflight"]
+    return out
+
+
 def extract_bundle_lines(text: str) -> dict[str, str]:
     """Extract raw sysctl lines from combined labeled or unlabeled capture text."""
     found: dict[str, str] = {}
@@ -292,6 +388,10 @@ def extract_bundle_lines(text: str) -> dict[str, str]:
             found["hw.nx789j_chg_thermal"] = ln
         elif "chip=" in ln and "addr=" in ln and "i2c_err=" in ln:
             found["hw.nx789j_nfc_stats"] = ln
+        elif "otg_preflight=" in ln and "dma_contig=" in ln and "msc_ro=" in ln:
+            found["hw.nx789j_usb_xhci_stats"] = ln
+        elif ln.startswith("PDO1:") or ln.startswith("none (src_pdos="):
+            found["hw.nx789j_usb_pd_caps"] = ln
     return found
 
 
@@ -335,12 +435,17 @@ def verify_snapshot(
         except ValueError as exc:
             rec("SCHEMA_PARSE_ERROR", False, f"{key}: {exc}")
 
-    if "hw.nx789j_nfc_stats" in raw_lines:
-        try:
-            parsed["hw.nx789j_nfc_stats"] = parse_nfc_stats(raw_lines["hw.nx789j_nfc_stats"])
-            rec("PARSE_hw.nx789j_nfc_stats", True, "parsed cleanly")
-        except ValueError as exc:
-            rec("SCHEMA_PARSE_ERROR", False, f"hw.nx789j_nfc_stats: {exc}")
+    for opt_key, opt_parser in (
+        ("hw.nx789j_nfc_stats", parse_nfc_stats),
+        ("hw.nx789j_usb_pd_caps", parse_usb_pd_caps),
+        ("hw.nx789j_usb_xhci_stats", parse_usb_xhci_stats),
+    ):
+        if opt_key in raw_lines:
+            try:
+                parsed[opt_key] = opt_parser(raw_lines[opt_key])
+                rec(f"PARSE_{opt_key}", True, "parsed cleanly")
+            except ValueError as exc:
+                rec("SCHEMA_PARSE_ERROR", False, f"{opt_key}: {exc}")
 
     # 1. NFC RO Probe invariants
     nfc = parsed.get("hw.nx789j_nfc_probe")
@@ -424,6 +529,35 @@ def verify_snapshot(
     nstats = parsed.get("hw.nx789j_nfc_stats")
     if nstats is not None:
         rec("NFC_STATS_NO_I2C_ERR", nstats["i2c_err"] == 0, f"i2c_err={nstats['i2c_err']}")
+
+    # 7. Optional USB-PD PDO/PPS/EPR capabilities audit (hw.nx789j_usb_pd_caps, 0 PMIC writes)
+    pdcaps = parsed.get("hw.nx789j_usb_pd_caps")
+    if pdcaps is not None:
+        rec("PD_CAPS_PMIC_WR_ZERO", pdcaps["pmic_wr"] == 0, f"pmic_wr={pdcaps['pmic_wr']} (must be 0)")
+        rec("PD_CAPS_BOUNDS",
+            0 <= pdcaps["max_mv"] <= 48000 and 0 <= pdcaps["max_ma"] <= 10000 and 0 <= pdcaps["max_w"] <= 240,
+            f"pdos={pdcaps['pdo_count']} pps={pdcaps['pps_count']} avs={pdcaps['epr_avs_count']} max_mv={pdcaps['max_mv']} max_w={pdcaps['max_w']}")
+        if pd is not None and pd["src_pdos"] > 0:
+            rec("PD_CAPS_CONSISTENT_WITH_STATS",
+                pdcaps["pdo_count"] == pd["src_pdos"] and pdcaps["pps_count"] == pd["pps_pdos"],
+                f"caps={pdcaps['pdo_count']}/{pdcaps['pps_count']} stats={pd['src_pdos']}/{pd['pps_pdos']}")
+
+    # 8. Optional xHCI OTG read-only preflight & host class audit (hw.nx789j_usb_xhci_stats)
+    xhci = parsed.get("hw.nx789j_usb_xhci_stats")
+    if xhci is not None:
+        rec("XHCI_PMIC_WR_ZERO", xhci["pmic_wr"] == 0, f"pmic_wr={xhci['pmic_wr']} (must be 0)")
+        rec("XHCI_USB2_LPM_ZERO", xhci["usb2_lpm"] == 0, f"usb2_lpm={xhci['usb2_lpm']} (hard redline: 0)")
+        rec("XHCI_DMA_CONTIG", xhci["dma_contig"] == 1, f"dma_contig={xhci['dma_contig']} (must be 1)")
+        rec("XHCI_MSC_RO_DEFAULT", xhci["msc_ro"] == 1, f"msc_ro={xhci['msc_ro']} (read-only MSC safety default)")
+        rec("XHCI_PREFLIGHT_VALID", xhci["otg_preflight"] in ("ready", "standby"),
+            f"otg_preflight={xhci['otg_preflight']} gsnpsid_ok={xhci['gsnpsid_ok']}")
+        if not allow_host:
+            rec("XHCI_IDLE_CONSISTENT", xhci["running"] == 0 and xhci["err"] == 0,
+                f"running={xhci['running']} halted={xhci['halted']} err={xhci['err']}")
+        else:
+            cls_ok = (xhci["active_slots"] > 0) if (xhci["msc"] + xhci["hid"] + xhci["uac2"] > 0) else True
+            rec("XHCI_HOST_CLASS_CONSISTENT", cls_ok and xhci["err"] == 0,
+                f"running={xhci['running']} slots={xhci['active_slots']} msc={xhci['msc']} hid={xhci['hid']} uac2={xhci['uac2']} err={xhci['err']}")
 
     verdict = "PASS" if not failures else "FAIL"
     return {
@@ -567,6 +701,41 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
             False,
             "SCHEMA_PARSE_ERROR",
         ),
+        "pd-caps-epr-and-xhci-preflight": (
+            mk(**{
+                "hw.nx789j_usb_pd_stats": pd_pps,
+                "hw.nx789j_chg_thermal": therm_pps,
+                "hw.nx789j_usb_pd_caps": (
+                    "PDO1:FIX 5000mV 3000mA; PDO2:FIX 9000mV 3000mA; PDO3:FIX 20000mV 5000mA; "
+                    "PDO4:PPS 3300-21000mV 5000mA; PDO5:AVS 15000-28000mV 140W"
+                ),
+                "hw.nx789j_usb_xhci_stats": (
+                    "running=0 halted=1 dma_contig=1 gsnpsid_ok=1 otg_preflight=ready "
+                    "ports=2 active_slots=0 noop=0 msc=0 msc_ro=1 hid=0 uac2=0 usb2_lpm=0 pmic_wr=0 err=0"
+                ),
+            }),
+            True,
+            None,
+        ),
+        "fault-pd-caps-mismatch": (
+            mk(**{
+                "hw.nx789j_usb_pd_stats": pd_pps,
+                "hw.nx789j_chg_thermal": therm_pps,
+                "hw.nx789j_usb_pd_caps": "PDO1:FIX 5000mV 3000mA; PDO2:FIX 9000mV 3000mA",
+            }),
+            False,
+            "PD_CAPS_CONSISTENT_WITH_STATS",
+        ),
+        "fault-xhci-dma-noncontig": (
+            mk(**{
+                "hw.nx789j_usb_xhci_stats": (
+                    "running=0 halted=1 dma_contig=0 gsnpsid_ok=1 otg_preflight=blocked "
+                    "ports=2 active_slots=0 noop=0 msc=0 msc_ro=1 hid=0 uac2=0 usb2_lpm=0 pmic_wr=0 err=0"
+                ),
+            }),
+            False,
+            "XHCI_DMA_CONTIG",
+        ),
     }
 
 
@@ -609,8 +778,8 @@ def run_readonly_guard_selftest() -> tuple[int, list[str]]:
 def run_com7_readonly(com_port: str, hot_py: str, timeout_sec: int) -> dict[str, str]:
     """Execute strictly read-only sysctl queries over COM7 using hot.py `sysctl <key>` (zero value arg)."""
     collected: dict[str, str] = {}
-    optional_keys = {"hw.nx789j_nfc_stats"}
-    for cmd in READONLY_COM7_COMMANDS[:5]:
+    optional_keys = {"hw.nx789j_nfc_stats", "hw.nx789j_usb_pd_caps", "hw.nx789j_usb_xhci_stats"}
+    for cmd in READONLY_COM7_COMMANDS:
         assert_readonly_command(cmd)
         key = cmd.split()[-1]
         if "=" in key or not key.startswith("hw.nx789j_"):
@@ -1345,17 +1514,29 @@ def _extract_compare_metrics(obj: dict[str, Any]) -> dict[str, Any]:
     summary = obj.get("summary") if isinstance(obj.get("summary"), dict) else {}
     drd = parsed.get("hw.nx789j_usb_drd_stats") if isinstance(parsed.get("hw.nx789j_usb_drd_stats"), dict) else {}
     pd = parsed.get("hw.nx789j_usb_pd_stats") if isinstance(parsed.get("hw.nx789j_usb_pd_stats"), dict) else {}
+    pdcaps = parsed.get("hw.nx789j_usb_pd_caps") if isinstance(parsed.get("hw.nx789j_usb_pd_caps"), dict) else {}
+    xhci = parsed.get("hw.nx789j_usb_xhci_stats") if isinstance(parsed.get("hw.nx789j_usb_xhci_stats"), dict) else {}
     th = parsed.get("hw.nx789j_chg_thermal") if isinstance(parsed.get("hw.nx789j_chg_thermal"), dict) else {}
     nfc = parsed.get("hw.nx789j_nfc_probe") if isinstance(parsed.get("hw.nx789j_nfc_probe"), dict) else {}
 
     usb2_lpm = summary.get("max_usb2_lpm") if "max_usb2_lpm" in summary else drd.get("usb2_lpm")
+    if usb2_lpm is not None and "usb2_lpm" in xhci:
+        usb2_lpm = max(int(usb2_lpm), int(xhci["usb2_lpm"]))
     if "max_pmic_wr" in summary:
         pmic_wr = summary.get("max_pmic_wr")
-    elif "pmic_wr" in pd or "pmic_wr" in th:
-        pmic_wr = max(int(pd.get("pmic_wr") or 0), int(th.get("pmic_wr") or 0))
+    elif "pmic_wr" in pd or "pmic_wr" in th or "pmic_wr" in pdcaps or "pmic_wr" in xhci:
+        pmic_wr = max(int(pd.get("pmic_wr") or 0), int(th.get("pmic_wr") or 0),
+                      int(pdcaps.get("pmic_wr") or 0), int(xhci.get("pmic_wr") or 0))
     else:
         pmic_wr = obj.get("pmic_writes")
     nfc_i2c_wr = summary.get("max_nfc_i2c_wr") if "max_nfc_i2c_wr" in summary else nfc.get("i2c_wr")
+
+    pd_max_w = pdcaps.get("max_w") if "max_w" in pdcaps else pd.get("max_w")
+    pd_caps_count = pdcaps.get("pdo_count") if "pdo_count" in pdcaps else pd.get("src_pdos")
+    pps_pdo_count = pdcaps.get("pps_count") if "pps_count" in pdcaps else pd.get("pps_pdos")
+    epr_avs_count = pdcaps.get("epr_avs_count") if "epr_avs_count" in pdcaps else None
+    xhci_otg_preflight = xhci.get("otg_preflight") if "otg_preflight" in xhci else None
+    xhci_dma_contig = xhci.get("dma_contig") if "dma_contig" in xhci else None
 
     com6_intact: bool | None = None
     if "com6_com7_preserved" in summary:
@@ -1389,6 +1570,12 @@ def _extract_compare_metrics(obj: dict[str, Any]) -> dict[str, Any]:
         "thermal_level_max": thermal_level_max,
         "cap_ma_min": cap_ma_min,
         "batt_c_max": batt_c_max,
+        "pd_max_w": pd_max_w,
+        "pd_caps_count": pd_caps_count,
+        "pps_pdo_count": pps_pdo_count,
+        "epr_avs_count": epr_avs_count,
+        "xhci_otg_preflight": xhci_otg_preflight,
+        "xhci_dma_contig": xhci_dma_contig,
         "milestones_present": summary.get("milestones_present"),
         "fault_count": summary.get("fault_count"),
     }
@@ -1474,6 +1661,31 @@ def compare_verdicts(
         elif delta_c < -max_temp_rise_c:
             add_imp("BATT_TEMP_COOLED", f"peak_c {b['batt_c_max']} -> {c['batt_c_max']} ({delta_c}C)")
 
+    # USB-PD charging power-tier & PPS/EPR capability regression tracking
+    if b["pd_max_w"] is not None and c["pd_max_w"] is not None and b["pd_max_w"] > 0:
+        if c["pd_max_w"] < b["pd_max_w"]:
+            add_reg("PD_POWER_TIER_REGRESSION", "P1_HIGH", f"max_w {b['pd_max_w']}W -> {c['pd_max_w']}W")
+        elif c["pd_max_w"] > b["pd_max_w"]:
+            add_imp("PD_POWER_TIER_IMPROVED", f"max_w {b['pd_max_w']}W -> {c['pd_max_w']}W")
+    if b["pps_pdo_count"] is not None and c["pps_pdo_count"] is not None:
+        if b["pps_pdo_count"] > 0 and c["pps_pdo_count"] == 0:
+            add_reg("PD_PPS_CAPS_LOST", "P1_HIGH", f"pps_pdos {b['pps_pdo_count']} -> 0")
+        elif c["pps_pdo_count"] > b["pps_pdo_count"]:
+            add_imp("PD_PPS_CAPS_GAINED", f"pps_pdos {b['pps_pdo_count']} -> {c['pps_pdo_count']}")
+    if b["epr_avs_count"] is not None and c["epr_avs_count"] is not None:
+        if b["epr_avs_count"] > 0 and c["epr_avs_count"] == 0:
+            add_reg("PD_EPR_AVS_LOST", "P1_HIGH", f"epr_avs {b['epr_avs_count']} -> 0")
+        elif c["epr_avs_count"] > b["epr_avs_count"]:
+            add_imp("PD_EPR_AVS_GAINED", f"epr_avs {b['epr_avs_count']} -> {c['epr_avs_count']}")
+
+    # xHCI OTG preflight & DMA contiguity regression tracking
+    if b["xhci_dma_contig"] == 1 and c["xhci_dma_contig"] == 0:
+        add_reg("XHCI_DMA_CONTIG_REGRESSION", "P0_CRITICAL", "dma_contig 1 -> 0")
+    if b["xhci_otg_preflight"] == "ready" and c["xhci_otg_preflight"] == "blocked":
+        add_reg("XHCI_OTG_PREFLIGHT_REGRESSION", "P1_HIGH", "otg_preflight ready -> blocked")
+    elif b["xhci_otg_preflight"] == "blocked" and c["xhci_otg_preflight"] == "ready":
+        add_imp("XHCI_OTG_PREFLIGHT_READY", "otg_preflight blocked -> ready")
+
     # COM6 serial boot milestones & fault hits delta
     if b["milestones_present"] is not None and c["milestones_present"] is not None:
         if c["milestones_present"] < b["milestones_present"]:
@@ -1531,7 +1743,9 @@ def render_report_md(verdict_obj: dict[str, Any]) -> str:
         mb = (verdict_obj.get("metrics") or {}).get("base") or {}
         mc = (verdict_obj.get("metrics") or {}).get("cur") or {}
         for key in ("verdict", "checks_passed", "assertions_total", "usb2_lpm", "pmic_wr", "nfc_i2c_wr",
-                    "com6_com7_intact", "thermal_level_max", "cap_ma_min", "batt_c_max", "milestones_present", "fault_count"):
+                    "com6_com7_intact", "thermal_level_max", "cap_ma_min", "batt_c_max",
+                    "pd_max_w", "pd_caps_count", "pps_pdo_count", "epr_avs_count",
+                    "xhci_otg_preflight", "xhci_dma_contig", "milestones_present", "fault_count"):
             if mb.get(key) is not None or mc.get(key) is not None:
                 lines.append(f"| `{key}` | `{mb.get(key)}` | `{mc.get(key)}` |")
         lines.append("")
@@ -1785,11 +1999,27 @@ def run_diff_offline_fixture_suite() -> dict[str, Any]:
     reg_res["summary"]["com6_com7_intact"] = False
     reg_res["summary"]["batt_c_max"] = float(base_res["summary"]["batt_c_max"]) + 4.5
 
+    s_fix = build_offline_fixtures()
+    pd_base = verify_snapshot(s_fix["pd-caps-epr-and-xhci-preflight"][0], source="offline-fixture:pd-base")
+    pd_drop_lines = dict(s_fix["pd-caps-epr-and-xhci-preflight"][0])
+    pd_drop_lines["hw.nx789j_usb_pd_stats"] = pd_drop_lines["hw.nx789j_usb_pd_stats"].replace(
+        "max_mv=21000 max_ma=5000 max_w=105", "max_mv=9000 max_ma=3000 max_w=27"
+    ).replace("src_pdos=5 pps_pdos=2", "src_pdos=2 pps_pdos=0")
+    pd_drop_lines["hw.nx789j_usb_pd_caps"] = "PDO1:FIX 5000mV 3000mA; PDO2:FIX 9000mV 3000mA"
+    pd_drop = verify_snapshot(pd_drop_lines, source="offline-fixture:pd-drop")
+    xhci_blk_lines = dict(s_fix["pd-caps-epr-and-xhci-preflight"][0])
+    xhci_blk_lines["hw.nx789j_usb_xhci_stats"] = xhci_blk_lines["hw.nx789j_usb_xhci_stats"].replace(
+        "dma_contig=1 gsnpsid_ok=1 otg_preflight=ready", "dma_contig=0 gsnpsid_ok=1 otg_preflight=blocked"
+    )
+    xhci_blk = verify_snapshot(xhci_blk_lines, source="offline-fixture:xhci-blk")
+
     cases = [
         ("diff-unchanged", base_res, base_res, "UNCHANGED", "PASS", None),
         ("diff-improved-thermal", base_res, imp_res, "IMPROVED", "PASS", None),
         ("diff-regressed-redlines", base_res, reg_res, "REGRESSED", "FAIL", "USB2_LPM_REGRESSION"),
         ("diff-schema-mismatch", base_res, verify_serial_log(build_serial_offline_fixtures()["serial-cold-boot-pass"][0]), "REGRESSED", "FAIL", "SCHEMA_MISMATCH"),
+        ("diff-regressed-pd-power-tier", pd_base, pd_drop, "REGRESSED", "FAIL", "PD_POWER_TIER_REGRESSION"),
+        ("diff-regressed-xhci-preflight", pd_base, xhci_blk, "REGRESSED", "FAIL", "XHCI_OTG_PREFLIGHT_REGRESSION"),
     ]
     results: list[dict[str, Any]] = []
     all_ok = len(guard_errs) == 0
@@ -1892,6 +2122,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--nfc-probe", help="File containing hw.nx789j_nfc_probe")
     ap.add_argument("--usb-drd", help="File containing hw.nx789j_usb_drd_stats")
     ap.add_argument("--usb-pd", help="File containing hw.nx789j_usb_pd_stats")
+    ap.add_argument("--usb-pd-caps", help="Optional file containing hw.nx789j_usb_pd_caps")
+    ap.add_argument("--usb-xhci", help="Optional file containing hw.nx789j_usb_xhci_stats")
     ap.add_argument("--chg-thermal", help="File containing hw.nx789j_chg_thermal")
     ap.add_argument("--nfc-stats", help="Optional file containing hw.nx789j_nfc_stats")
     ap.add_argument("--com7", help="Live COM7 port (strict read-only sysctl -n queries only)")
@@ -1980,6 +2212,8 @@ def main(argv: list[str] | None = None) -> int:
             ("hw.nx789j_nfc_probe", args.nfc_probe),
             ("hw.nx789j_usb_drd_stats", args.usb_drd),
             ("hw.nx789j_usb_pd_stats", args.usb_pd),
+            ("hw.nx789j_usb_pd_caps", args.usb_pd_caps),
+            ("hw.nx789j_usb_xhci_stats", args.usb_xhci),
             ("hw.nx789j_chg_thermal", args.chg_thermal),
             ("hw.nx789j_nfc_stats", args.nfc_stats),
         )

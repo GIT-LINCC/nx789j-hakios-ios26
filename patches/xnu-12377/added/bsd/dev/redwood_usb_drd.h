@@ -305,6 +305,13 @@ uint32_t rwdrd_read_usb2_lpm(struct rwdrd_ctx *ctx);
 int  rwdrd_format_drd_stats(const struct rwdrd_status *st, uint32_t usb2_lpm,
                             uint32_t xhc_noop, uint32_t xhc_ports, char *dst, size_t cap);
 
+/* Strictly read-only OTG preflight evaluation (zero MMIO/SPMI/PMIC writes) */
+struct rxhci_state;
+struct rxhci_otg_preflight;
+void rwdrd_eval_otg_preflight_ro(struct rwdrd_ctx *ctx, const struct rxhci_state *xhc,
+                                 bool dma_contig_ok, bool drd_ready,
+                                 struct rxhci_otg_preflight *out);
+
 /* Read-Only USB-PD / PPS Fast-Charge Telemetry & Thermal Policy API (ZERO PMIC writes!) */
 bool rwpd_decode_pdo(uint32_t raw_pdo, struct rwpd_pdo_info *out);
 bool rwpd_decode_rdo(uint32_t raw_rdo, const struct rwpd_pdo_info *src_pdos, uint8_t src_cnt,

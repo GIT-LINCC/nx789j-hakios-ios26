@@ -73,7 +73,7 @@ def test_static_redlines():
     assert "rwdrd_read_usb2_lpm(" in drd_txt and "usb2_lpm=%u" in drd_txt
     for node in ("nx789j_usb_pd_stats", "nx789j_usb_pd_caps", "nx789j_usb_pd_mv",
                  "nx789j_usb_pd_ma", "nx789j_usb_pd_mw", "nx789j_usb_pd_pps_active",
-                 "nx789j_chg_thermal"):
+                 "nx789j_chg_thermal", "nx789j_usb_xhci_stats"):
         m = re.search(rf"SYSCTL_PROC\(_hw,\s*OID_AUTO,\s*{node},\s*([^,]+),", drd_txt)
         assert m is not None, f"Missing sysctl hw.{node}"
         assert "CTLFLAG_RD" in m.group(1) and "CTLFLAG_RW" not in m.group(1), (
@@ -88,7 +88,7 @@ def test_static_redlines():
     assert body.index("lck_mtx_lock(&rxhci_lock)") < body.index("rxhci_kern.devs["), (
         "rusb_strategy() MUST lock rxhci_lock before accessing rxhci_kern.devs[]"
     )
-    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee/GSNPSID/LPM/lock guards, 7x RO sysctls")
+    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee/GSNPSID/LPM/lock guards, 8x RO sysctls")
 
 
 HARNESS_C = r"""
@@ -1732,6 +1732,101 @@ test_wave10_50k_drd_xhci_thermal_fuzz(void)
 	    drp_switches, drp_rollbacks, noop_ok);
 }
 
+/* ==== Wave-11: Read-Only OTG Preflight, hw.nx789j_usb_xhci_stats & PD Caps E2E ==== */
+
+static void
+test_wave11_otg_preflight_xhci_stats_and_pd_caps(void)
+{
+	struct mock_drd md;
+	memset(&md, 0, sizeof(md));
+	md.dwc3_gsnpsid = 0xffffffffu; /* Dead MMIO -> blocked */
+	md.dwc3_gctl = RWDRD_GCTL_PRTCAP_DEVICE;
+	md.dwc3_gusb2 = RWDRD_GUSB2_SUSPHY;
+	struct rwdrd_ops ops = {
+		.cookie = &md,
+		.dwc3_rd32 = md_dwc3_rd, .dwc3_wr32 = md_dwc3_wr,
+		.qscratch_rd32 = md_qs_rd, .qscratch_wr32 = md_qs_wr,
+		.qmp_rd32 = md_qmp_rd, .qmp_wr32 = md_qmp_wr,
+		.gpio61_rd = md_g61,
+		.spmi_rptr_rd = md_spmi_rd, .spmi_rptr_wr = md_spmi_wr,
+		.suspend_device = md_susp, .resume_device = md_res,
+		.start_host = md_sh, .stop_host = md_th,
+	};
+	struct rwdrd_ctx ctx;
+	rwdrd_ctx_init(&ctx, &ops);
+
+	struct rxhci_otg_preflight pf;
+	char xbuf[384], cbuf[384], pbuf[384], dbuf[384], tbuf[256];
+
+	/* 1. Dead GSNPSID -> otg_preflight=blocked, zero writes/suspends */
+	rwdrd_eval_otg_preflight_ro(&ctx, NULL, true, true, &pf);
+	assert(pf.gsnpsid_ok == 0u && pf.ready_for_otg == 0u && pf.pmic_writes == 0u && md.suspend_calls == 0);
+	assert(rxhci_format_stats(NULL, &pf, xbuf, sizeof(xbuf)) > 0);
+	assert(strstr(xbuf, "otg_preflight=blocked") != NULL && strstr(xbuf, "pmic_wr=0") != NULL);
+
+	/* 2. Rogue USB2 LPM=1 -> otg_preflight=blocked */
+	md.dwc3_gsnpsid = 0x33313930u;
+	md.dwc3_gusb2 = RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
+	rwdrd_eval_otg_preflight_ro(&ctx, NULL, true, true, &pf);
+	assert(pf.gsnpsid_ok == 1u && pf.usb2_lpm == 1u && pf.ready_for_otg == 0u);
+	assert(rxhci_format_stats(NULL, &pf, xbuf, sizeof(xbuf)) > 0);
+	assert(strstr(xbuf, "otg_preflight=blocked") != NULL && strstr(xbuf, "usb2_lpm=1") != NULL);
+
+	/* 3. Non-contiguous DMA -> otg_preflight=blocked */
+	md.dwc3_gusb2 = RWDRD_GUSB2_SUSPHY;
+	rwdrd_eval_otg_preflight_ro(&ctx, NULL, false, true, &pf);
+	assert(pf.dma_contig == 0u && pf.ready_for_otg == 0u);
+	assert(rxhci_format_stats(NULL, &pf, xbuf, sizeof(xbuf)) > 0);
+	assert(strstr(xbuf, "dma_contig=0") != NULL && strstr(xbuf, "otg_preflight=blocked") != NULL);
+
+	/* 4. Clean DEVICE standby preflight -> ready, running=0, halted=1, msc_ro=1, 0 writes */
+	rwdrd_eval_otg_preflight_ro(&ctx, NULL, true, true, &pf);
+	assert(pf.ready_for_otg == 1u && pf.dma_contig == 1u && pf.gsnpsid_ok == 1u &&
+	       pf.usb2_lpm == 0u && pf.msc_readonly == 1u && pf.pmic_writes == 0u && md.suspend_calls == 0);
+	assert(rxhci_format_stats(NULL, &pf, xbuf, sizeof(xbuf)) > 0);
+	assert(strstr(xbuf, "running=0 halted=1 dma_contig=1 gsnpsid_ok=1 otg_preflight=ready") != NULL &&
+	       strstr(xbuf, "msc_ro=1") != NULL && strstr(xbuf, "usb2_lpm=0 pmic_wr=0 err=0") != NULL);
+
+	/* 5. Active OTG HOST state with composite MSC(RO) + UAC2 DAC + HID Gamepad */
+	struct rxhci_state hc;
+	memset(&hc, 0, sizeof(hc));
+	hc.initialized = true; hc.running = true; hc.halted_clean = false; hc.msc_readonly = true;
+	hc.max_ports = 2u; hc.noop_passed = 16u;
+	hc.devs[0].present = true; hc.devs[0].has_msc = true; hc.devs[0].has_hid = true; hc.devs[0].has_uac2 = true;
+	char host_buf[384];
+	assert(rxhci_format_stats(&hc, &pf, host_buf, sizeof(host_buf)) > 0);
+	assert(strstr(host_buf, "running=1 halted=0") != NULL &&
+	       strstr(host_buf, "active_slots=1 noop=16 msc=1 msc_ro=1 hid=1 uac2=1") != NULL);
+
+	/* 6. Emit real C Wave-11 bundle with 5-PDO PD 3.1 EPR AVS (140W) + PPS + xHCI OTG preflight */
+	uint32_t raw_pdos[5] = {
+		(100u << 10) | 300u,
+		(180u << 10) | 300u,
+		(400u << 10) | 500u,
+		(3u << 30) | (0u << 28) | (210u << 17) | (33u << 8) | 100u,
+		(3u << 30) | (1u << 28) | (280u << 17) | (150u << 8) | 140u,
+	};
+	rwpd_ingest_ucsi_pdos(&ctx, raw_pdos, 5u, true);
+	rwpd_ingest_battmgr(&ctx, 1, 8, 6, 5, 18120, 4350, 28000, 5000, 4400, 315, 2, 1);
+	rwpd_eval_thermal_policy(&ctx.thermal, 315, 1, false, true, 5000, 4400, 4350);
+	struct rwdrd_status st;
+	rwdrd_snapshot_status(&ctx, &st);
+	assert(rwdrd_format_drd_stats(&st, rwdrd_read_usb2_lpm(&ctx), 0u, 2u, dbuf, sizeof(dbuf)) > 0);
+	assert(rwpd_format_stats(&ctx.pd, pbuf, sizeof(pbuf)) > 0);
+	assert(rwpd_format_caps(&ctx.pd, cbuf, sizeof(cbuf)) > 0);
+	assert(rwpd_format_thermal_policy(&ctx.thermal, tbuf, sizeof(tbuf)) > 0);
+
+	printf("C_E2E_WAVE11_BEGIN\n");
+	printf("hw.nx789j_nfc_probe: sda=0 scl=0 ven=0 clkreq=0 irq=0 egpio=0xf sn300_ack=0 st21_ack=0 hint=none i2c_wr=0\n");
+	printf("hw.nx789j_usb_drd_stats: %s\n", dbuf);
+	printf("hw.nx789j_usb_pd_stats: %s\n", pbuf);
+	printf("hw.nx789j_usb_pd_caps: %s\n", cbuf);
+	printf("hw.nx789j_usb_xhci_stats: %s\n", xbuf);
+	printf("hw.nx789j_chg_thermal: %s\n", tbuf);
+	printf("C_E2E_WAVE11_END\n");
+	printf("[PASS] Wave-11 read-only OTG preflight, hw.nx789j_usb_xhci_stats & 140W PD caps C->Py verified\n");
+}
+
 int main(void)
 {
 	test_xhci_full_stack();
@@ -1744,6 +1839,7 @@ int main(void)
 	test_fast_charge_thermal_policy_hysteresis();
 	test_wave7_usb2_lpm_telemetry_and_c_to_py_contract();
 	test_wave10_50k_drd_xhci_thermal_fuzz();
+	test_wave11_otg_preflight_xhci_stats_and_pd_caps();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }
@@ -1752,14 +1848,14 @@ int main(void)
 
 def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     verify_py = REPO / "scripts/kernel/verify_usb_nfc_live.py"
-    # 1. Single-shot offline fixtures (14/14 incl. live NX789J v58w6 calibration + 17 readonly-guard checks)
+    # 1. Single-shot offline fixtures (17/17 incl. live NX789J v58w6 + Wave-11 pd_caps/xhci + 18 RO guards)
     r_fix = subprocess.run(
         [sys.executable, str(verify_py), "--offline-fixture", "all"],
         capture_output=True, text=True, check=True,
     )
     j_fix = json.loads(r_fix.stdout)
     assert j_fix["schema"] == "nx789j.usbnfc.verify.v1" and j_fix["readonly"] is True
-    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 14
+    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 17
 
     # 2. Multi-sample series offline fixtures (8/8 + 17 readonly-guard checks)
     r_sfix = subprocess.run(
@@ -1851,6 +1947,8 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
         "  'hw.nx789j_usb_pd_stats': 'online=1 proto=SDP pps=0 epr=0 live_mv=5000 live_ma=494 live_mw=2470 neg_mv=5000 neg_ma=500 neg_mw=2500 max_mv=5000 max_ma=500 max_w=3 icl_ma=500 pdo_pos=1 src_pdos=1 pps_pdos=0 cc=CC2 temp_dc=400 rdo=0x0 pmic_wr=0',\n"
         "  'hw.nx789j_chg_thermal': 'level=2(warm) batt_c=40.0 health=1 dark=1 chg=1 cap_ma=4000 icl_ma=500 live_ma=494 adsp_throt=1 over_ma=0 trans=2 pmic_wr=0',\n"
         "  'hw.nx789j_nfc_stats': 'chip=none addr=0x0 pwr=0 nci=0 poll=0 ver=0x0 mfr=0x0 max_ctrl=0 irq=0 clkreq=0 feat=0x0 tx=0 rx=0 i2c_err=0 tags=0 err=0',\n"
+        "  'hw.nx789j_usb_pd_caps': 'PDO1:FIX 5000mV 500mA',\n"
+        "  'hw.nx789j_usb_xhci_stats': 'running=0 halted=1 dma_contig=1 gsnpsid_ok=1 otg_preflight=ready ports=2 active_slots=0 noop=0 msc=0 msc_ro=1 hid=0 uac2=0 usb2_lpm=0 pmic_wr=0 err=0',\n"
         "}\n"
         "print('status=0: ' + M[key] + '\\x00')\n",
         encoding="utf-8",
@@ -1863,7 +1961,7 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     j_c7 = json.loads(r_c7.stdout)
     assert j_c7["schema"] == "nx789j.usbnfc.series.v1" and j_c7["verdict"] == "PASS" and j_c7["summary"]["samples"] == 3
     ran_cmds = cmd_log.read_text(encoding="utf-8").splitlines()
-    assert len(ran_cmds) == 15 and all(c.startswith("sysctl hw.nx789j_") and "=" not in c for c in ran_cmds)
+    assert len(ran_cmds) == 21 and all(c.startswith("sysctl hw.nx789j_") and "=" not in c for c in ran_cmds)
     nd_lines = ndjson_out.read_text(encoding="utf-8").splitlines()
     assert len(nd_lines) == 3 and b"\r" not in ndjson_out.read_bytes()
     # Replay archived NDJSON via --series-file
@@ -1959,14 +2057,48 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     j_rf = json.loads(r_rf.stdout)
     assert "SERIAL_ZERO_USB2_LPM" in j_rf["failed_codes"] and "SERIAL_ZERO_FORBIDDEN_PMIC" in j_rf["failed_codes"]
 
-    # 7. Wave-10: Cross-wave readonly --compare BASE CUR & --offline-fixture diff-all
+    # 7. Wave-10/11: Cross-wave readonly --compare BASE CUR & --offline-fixture diff-all (6/6)
     r_dfix = subprocess.run(
         [sys.executable, str(verify_py), "--offline-fixture", "diff-all"],
         capture_output=True, text=True, check=True,
     )
     j_dfix = json.loads(r_dfix.stdout)
     assert j_dfix["schema"] == "nx789j.usbnfc.diff.v1" and j_dfix["readonly"] is True
-    assert j_dfix["verdict"] == "PASS" and j_dfix["fixtures_passed"] == j_dfix["fixtures_total"] == 4
+    assert j_dfix["verdict"] == "PASS" and j_dfix["fixtures_passed"] == j_dfix["fixtures_total"] == 6
+
+    # 7.1 Wave-11: Verbatim C -> Python E2E for hw.nx789j_usb_pd_caps (140W EPR/PPS) & hw.nx789j_usb_xhci_stats
+    m11 = re.search(r"C_E2E_WAVE11_BEGIN\n(.*?)C_E2E_WAVE11_END", c_stdout, flags=re.S)
+    assert m11 is not None, "Missing C_E2E_WAVE11 output from harness"
+    r_w11 = subprocess.run(
+        [sys.executable, str(verify_py), "--stdin"],
+        input=m11.group(1), capture_output=True, text=True, check=True,
+    )
+    j_w11 = json.loads(r_w11.stdout)
+    assert j_w11["verdict"] == "PASS" and j_w11["readonly"] is True
+    assert j_w11["parsed"]["hw.nx789j_usb_pd_caps"]["pdo_count"] == 5
+    assert j_w11["parsed"]["hw.nx789j_usb_pd_caps"]["pps_count"] == 2
+    assert j_w11["parsed"]["hw.nx789j_usb_pd_caps"]["epr_avs_count"] == 1
+    assert j_w11["parsed"]["hw.nx789j_usb_pd_caps"]["max_w"] == 140
+    assert j_w11["parsed"]["hw.nx789j_usb_xhci_stats"]["otg_preflight"] == "ready"
+    assert j_w11["parsed"]["hw.nx789j_usb_xhci_stats"]["dma_contig"] == 1
+
+    # Power-tier drop (140W EPR/PPS -> 27W FIX) caught with rc=2 by --compare
+    w11_base_p = tmpdir / "w11_pd_base.json"
+    w11_drop_p = tmpdir / "w11_pd_drop.json"
+    w11_base_p.write_text(json.dumps(j_w11, indent=2), encoding="utf-8")
+    j_w11_drop = json.loads(json.dumps(j_w11))
+    j_w11_drop["parsed"]["hw.nx789j_usb_pd_caps"]["max_w"] = 27
+    j_w11_drop["parsed"]["hw.nx789j_usb_pd_caps"]["pps_count"] = 0
+    j_w11_drop["parsed"]["hw.nx789j_usb_pd_caps"]["epr_avs_count"] = 0
+    w11_drop_p.write_text(json.dumps(j_w11_drop, indent=2), encoding="utf-8")
+    r_pw = subprocess.run(
+        [sys.executable, str(verify_py), "--compare", str(w11_base_p), str(w11_drop_p)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_pw.returncode == 2
+    j_pw = json.loads(r_pw.stdout)
+    for code in ("PD_POWER_TIER_REGRESSION", "PD_PPS_CAPS_LOST", "PD_EPR_AVS_LOST"):
+        assert code in j_pw["failed_codes"], f"Missing {code} in {j_pw['failed_codes']}"
 
     base_j = tmpdir / "base_series.json"
     cur_same_j = tmpdir / "cur_same_series.json"
@@ -2029,10 +2161,9 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     assert "## Cross-Wave Regression Diff Summary" in dm_txt and "## Regressions" in dm_txt
 
     print(
-        f"[PASS] verify_usb_nfc_live.py Wave-10 E2E: 14/14 single ({j_fix['assertions_total']}) + "
+        f"[PASS] verify_usb_nfc_live.py Wave-11 E2E: 17/17 single ({j_fix['assertions_total']}) + "
         f"8/8 series ({j_sfix['assertions_total']}) + 10/10 serial ({j_lfix['assertions_total']}) + "
-        f"4/4 diff ({j_dfix['assertions_total']}) + --compare (UNCHANGED/IMPROVED/REGRESSED rc=2) + "
-        f"6-step C->Py + COM6 replay + HTML/MD XSS PASS"
+        f"6/6 diff ({j_dfix['assertions_total']}) + 140W PD caps/xHCI OTG C->Py + --compare rc=2 + HTML/MD XSS PASS"
     )
 
 

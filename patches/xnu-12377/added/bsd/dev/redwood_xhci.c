@@ -31,6 +31,7 @@
 #include <vm/pmap.h>
 #else
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #endif
 
@@ -1456,6 +1457,60 @@ rxhci_hid_decode_boot_mouse(const uint8_t *rep, size_t len,
 }
 
 /* ========================================================================== */
+int
+rxhci_format_stats(const struct rxhci_state *hc, const struct rxhci_otg_preflight *pf,
+                   char *dst, size_t cap)
+{
+	if (dst == NULL || cap < 64u) {
+		return -EINVAL;
+	}
+	uint32_t running = (hc != NULL && hc->running) ? 1u : 0u;
+	uint32_t halted = (hc != NULL && hc->initialized) ? (hc->halted_clean ? 1u : 0u) : 1u;
+	uint32_t ports = (hc != NULL) ? (uint32_t)hc->max_ports : 0u;
+	uint32_t noop = (hc != NULL) ? hc->noop_passed : 0u;
+	uint32_t msc_ro = (hc != NULL && hc->initialized) ? (hc->msc_readonly ? 1u : 0u) :
+	                  ((pf != NULL) ? (pf->msc_readonly ? 1u : 0u) : 1u);
+	int32_t last_err = (hc != NULL) ? hc->last_err : 0;
+	uint32_t active_slots = 0u, msc = 0u, hid = 0u, uac2 = 0u;
+	if (hc != NULL && hc->initialized) {
+		for (uint32_t i = 0u; i < RXHCI_MAX_DEV_SLOTS; i++) {
+			if (!hc->devs[i].present) {
+				continue;
+			}
+			active_slots++;
+			if (hc->devs[i].has_msc) {
+				msc++;
+			}
+			if (hc->devs[i].has_hid) {
+				hid++;
+			}
+			if (hc->devs[i].has_uac2) {
+				uac2++;
+			}
+		}
+	}
+	uint32_t dma_contig = (pf != NULL) ? (pf->dma_contig ? 1u : 0u) : 0u;
+	uint32_t gsnpsid_ok = (pf != NULL) ? (pf->gsnpsid_ok ? 1u : 0u) : 0u;
+	uint32_t usb2_lpm = (pf != NULL) ? (pf->usb2_lpm ? 1u : 0u) : 0u;
+	uint32_t pmic_wr = (pf != NULL) ? pf->pmic_writes : 0u;
+	const char *pf_str = "standby";
+	if (pf != NULL) {
+		if (pf->ready_for_otg) {
+			pf_str = "ready";
+		} else if (!pf->dma_contig || !pf->gsnpsid_ok || pf->usb2_lpm != 0u || !pf->msc_readonly) {
+			pf_str = "blocked";
+		}
+	}
+	return snprintf(dst, cap,
+	    "running=%u halted=%u dma_contig=%u gsnpsid_ok=%u otg_preflight=%s "
+	    "ports=%u active_slots=%u noop=%u msc=%u msc_ro=%u hid=%u uac2=%u "
+	    "usb2_lpm=%u pmic_wr=%u err=%d",
+	    running, halted, dma_contig, gsnpsid_ok, pf_str,
+	    ports, active_slots, noop, msc, msc_ro, hid, uac2,
+	    usb2_lpm, pmic_wr, last_err);
+}
+
+/* ========================================================================== */
 /* XNU Kernel Glue (MMIO / Cache Sync / Static DMA / Read-Only /dev/rusb0)    */
 /* ========================================================================== */
 
@@ -1749,5 +1804,12 @@ const struct rxhci_state *
 redwood_xhci_kernel_state(void)
 {
 	return &rxhci_kern;
+}
+
+bool
+redwood_xhci_kernel_dma_contig(void)
+{
+	uint64_t pa = 0ULL;
+	return verify_static_dma_contig(&pa);
 }
 #endif /* KERNEL */

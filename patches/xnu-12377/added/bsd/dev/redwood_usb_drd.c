@@ -581,6 +581,32 @@ rwdrd_snapshot_status(struct rwdrd_ctx *ctx, struct rwdrd_status *out)
 	out->last_err = ctx->last_err;
 }
 
+void
+rwdrd_eval_otg_preflight_ro(struct rwdrd_ctx *ctx, const struct rxhci_state *xhc,
+                            bool dma_contig_ok, bool drd_ready,
+                            struct rxhci_otg_preflight *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	out->dma_contig = dma_contig_ok ? 1u : 0u;
+	out->drd_ready = drd_ready ? 1u : 0u;
+	out->msc_readonly = (xhc != NULL && xhc->initialized) ? (xhc->msc_readonly ? 1u : 0u) : 1u;
+	out->host_active = (ctx != NULL && ctx->host_active) ? 1u : 0u;
+	out->pmic_writes = 0u; /* Hard invariant: read-only preflight NEVER writes PMIC/SPMI! */
+	if (ctx != NULL && ctx->ops.dwc3_rd32 != NULL) {
+		uint32_t snpsid = ctx->ops.dwc3_rd32(ctx->ops.cookie, RWDRD_DWC3_GSNPSID);
+		if (rwdrd_gsnpsid_valid(snpsid)) {
+			out->gsnpsid_ok = 1u;
+			uint32_t g2 = ctx->ops.dwc3_rd32(ctx->ops.cookie, RWDRD_DWC3_GUSB2PHYCFG0);
+			out->usb2_lpm = ((g2 & RWDRD_GUSB2_ENBLSLPM) != 0u) ? 1u : 0u;
+		}
+	}
+	out->ready_for_otg = (out->drd_ready && out->dma_contig && out->gsnpsid_ok &&
+	                      out->usb2_lpm == 0u && out->msc_readonly) ? 1u : 0u;
+}
+
 uint32_t
 rwdrd_read_usb2_lpm(struct rwdrd_ctx *ctx)
 {
@@ -1498,6 +1524,32 @@ sysctl_nx789j_usb_drd_stats(__unused struct sysctl_oid *oidp, __unused void *arg
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_usb_drd_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_usb_drd_stats, "A", "NX789J USB-C DRD / xHCI / UCSI / AltMode telemetry");
+
+static int
+sysctl_nx789j_usb_xhci_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+                             struct sysctl_req *req)
+{
+	struct rxhci_otg_preflight pf;
+	char buf[384];
+	bool dma_ok = redwood_xhci_kernel_dma_contig();
+
+	lck_mtx_lock(&rwdrd_lock);
+	const struct rxhci_state *xhc = redwood_xhci_kernel_state();
+	rwdrd_eval_otg_preflight_ro(&rwdrd_kern, xhc, dma_ok, rwdrd_ready, &pf);
+	int len = rxhci_format_stats(xhc, &pf, buf, sizeof(buf));
+	lck_mtx_unlock(&rwdrd_lock);
+
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_usb_xhci_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_usb_xhci_stats, "A", "NX789J read-only xHCI OTG preflight & host class diagnostics");
 
 static int
 sysctl_nx789j_usb_role(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,

@@ -332,11 +332,27 @@ uint32_t rxhci_hid_decode_boot_mouse(const uint8_t *rep, size_t len,
 /* Utility: enforced HI-LO 64-bit register write */
 void rxhci_write64_hilo(struct rxhci_state *hc, uint32_t offset, uint64_t value);
 
+/* Strictly read-only OTG preflight & xHCI diagnostic formatter (0 HW/PMIC writes) */
+struct rxhci_otg_preflight {
+	uint32_t gsnpsid_ok;    /* 1 if DWC3 GSNPSID valid (read-only MMIO check) */
+	uint32_t usb2_lpm;      /* GUSB2PHYCFG0.ENBLSLPM bit (redline: MUST be 0) */
+	uint32_t dma_contig;    /* 1 if static 256 KiB DMA arena physically contiguous */
+	uint32_t msc_readonly;  /* 1 if safe read-only USB Mass Storage default active */
+	uint32_t drd_ready;     /* 1 if DRD MMIO windows mapped and ready */
+	uint32_t host_active;   /* 1 if DRD currently in HOST/xHCI mode */
+	uint32_t ready_for_otg; /* 1 if all OTG preflight safety checks pass */
+	uint32_t pmic_writes;   /* Invariant: MUST remain 0! */
+};
+
+int  rxhci_format_stats(const struct rxhci_state *hc, const struct rxhci_otg_preflight *pf,
+                        char *dst, size_t cap);
+
 #ifdef KERNEL
 int  redwood_xhci_kernel_start(void *mmio_va);
 int  redwood_xhci_kernel_stop(void);
 void redwood_xhci_kernel_quiesce(void);
 const struct rxhci_state *redwood_xhci_kernel_state(void);
+bool redwood_xhci_kernel_dma_contig(void);
 #endif
 
 #endif /* _REDWOOD_XHCI_H_ */
