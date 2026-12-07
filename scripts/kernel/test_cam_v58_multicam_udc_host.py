@@ -404,6 +404,36 @@ test_udc_glare_suppress_purple_fix(void)
 	assert(max_skin_cr <= 149);
 
 	free(y); free(uv);
+
+	/* Wave 11 wide-frame glare x_heap path (4108x32: width > 4096, non-mult-of-8 UV tail, 420v) + 0 LSan leak */
+	const uint32_t GW = 4108u, GH = 32u;
+	uint8_t *gy = calloc(GH, GW + 16u), *guv = calloc(GH / 2u, GW + 16u);
+	assert(gy && guv);
+	for (uint32_t r = 0u; r < GH; r++) {
+		for (uint32_t c = 0u; c < GW; c++) {
+			gy[(size_t)r * (GW + 16u) + c] = (c < 512u) ? 235u : 132u;
+		}
+	}
+	for (uint32_t ur = 0u; ur < GH / 2u; ur++) {
+		for (uint32_t uc = 0u; uc < GW; uc += 2u) {
+			guv[(size_t)ur * (GW + 16u) + uc + 0u] = (uc < 1024u) ? 162u : 112u;
+			guv[(size_t)ur * (GW + 16u) + uc + 1u] = (uc < 1024u) ? 160u : 144u;
+		}
+	}
+	struct isp_udc_glare_diag wdiag;
+	isp_apply_udc_glare_suppress_nv12(gy, GW + 16u, guv, GW + 16u, GW, GH, true, 0.85f, &wdiag);
+	assert(wdiag.applied && wdiag.suppressed_pixels > 0u);
+	for (uint32_t r = 0u; r < GH; r++) {
+		for (uint32_t c = 0u; c < GW; c++) {
+			assert(gy[(size_t)r * (GW + 16u) + c] >= 16u && gy[(size_t)r * (GW + 16u) + c] <= 235u);
+		}
+	}
+	for (uint32_t ur = 0u; ur < GH / 2u; ur++) {
+		for (uint32_t uc = 0u; uc < GW; uc++) {
+			assert(guv[(size_t)ur * (GW + 16u) + uc] >= 16u && guv[(size_t)ur * (GW + 16u) + uc] <= 240u);
+		}
+	}
+	free(gy); free(guv);
 }
 
 /* ---- 3C: End-to-End isp_apply_udc_dehaze_nv12() Backlit Face Shadow Lift + Skin & Purple Guard ---- */
@@ -627,20 +657,30 @@ test_udc_global_contrast_raw_and_wb_invariance(void)
 	}
 	dev_plain /= rcnt; dev_roi /= rcnt;
 
-	/* 3. Packed MIPI RAW10 wrapper round-trip safety */
-	const uint32_t STR = (W * 5u) / 4u;
-	uint8_t *raw10 = calloc(H, STR);
-	assert(raw10);
-	for (uint32_t y = 0u; y < H; y++) {
-		for (uint32_t x = 0u; x < W; x += 4u) {
-			uint16_t p0 = 200u, p1 = 220u, p2 = 240u, p3 = 260u;
+	/* 3. Packed MIPI RAW10 wrapper round-trip safety + Wave 11 exhaustive [0..1023] 16-px+tail bit-exactness */
+	const uint32_t R10W = 196u, R10H = 16u; /* 196 = 12*16 + 4 (exercises 16-px NEON + 4-px scalar tail!) */
+	const uint32_t STR = (R10W * 5u) / 4u;
+	uint8_t *raw10 = calloc(R10H, STR);
+	uint8_t *raw10_0 = calloc(R10H, STR);
+	assert(raw10 && raw10_0);
+	for (uint32_t y = 0u; y < R10H; y++) {
+		for (uint32_t x = 0u; x < R10W; x += 4u) {
+			uint32_t base_v = ((y * R10W + x) & 1023u);
+			uint16_t p0 = (uint16_t)((base_v + 0u) & 1023u);
+			uint16_t p1 = (uint16_t)((base_v + 1u) & 1023u);
+			uint16_t p2 = (uint16_t)((base_v + 2u) & 1023u);
+			uint16_t p3 = (uint16_t)((base_v + 3u) & 1023u);
 			uint8_t *q = raw10 + (size_t)y * STR + (x >> 2) * 5u;
 			q[0] = (uint8_t)(p0 >> 2); q[1] = (uint8_t)(p1 >> 2);
 			q[2] = (uint8_t)(p2 >> 2); q[3] = (uint8_t)(p3 >> 2);
 			q[4] = (uint8_t)((p0 & 3u) | ((p1 & 3u) << 2) | ((p2 & 3u) << 4) | ((p3 & 3u) << 6));
 		}
 	}
-	assert(isp_udc_global_contrast_raw10(raw10, W, H, STR, 2u, 64u, 1023u, wb, face_roi, 0.5f, 0.5f));
+	memcpy(raw10_0, raw10, (size_t)R10H * STR);
+	assert(isp_udc_global_contrast_raw10(raw10, R10W, R10H, STR, 2u, 64u, 1023u, wb, NULL, 0.0f, 0.0f));
+	assert(memcmp(raw10, raw10_0, (size_t)R10H * STR) == 0);
+	assert(isp_udc_global_contrast_raw10(raw10, R10W, R10H, STR, 2u, 64u, 1023u, wb, face_roi, 0.5f, 0.5f));
+	free(raw10_0);
 
 	/* 4. Wave 9 wide-frame x_heap path (4166x16 => qw=2083 > 2048 & non-multiple-of-4 tail)
 	 *    + sub-black pixel bit-exactness + zero-strength identity + 0-byte LSan leak check */
@@ -1236,7 +1276,7 @@ test_10k_frame_multicam_udc_lifecycle_fuzz(void)
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	printf("=== NX789J v58 Wave 10 MultiCam Continuity, Full-NEON UDC E2E Pipeline & 10k Fuzz Suite ===\n");
+	printf("=== NX789J v58 Wave 11 MultiCam Continuity, 11/11 Full-Stack NEON UDC & 10k Fuzz Suite ===\n");
 	test_multicam_extrapolation_and_roundtrip();
 	test_multicam_stale_cct_guard();
 	test_multicam_4sensor_ev_and_warm_handoff();
@@ -1371,7 +1411,7 @@ def main() -> int:
         subprocess.run(cmd, check=True)
         subprocess.run([str(exe)], check=True, env=env)
 
-    print("[ALL PASS] NX789J v58 Wave 10 MultiCam Continuity, Full-NEON UDC E2E & 10k Fuzz Suite (12/12 gates clean)")
+    print("[ALL PASS] NX789J v58 Wave 11 MultiCam Continuity, 11/11 Full-Stack NEON UDC & 10k Fuzz Suite (12/12 gates clean)")
     return 0
 
 
