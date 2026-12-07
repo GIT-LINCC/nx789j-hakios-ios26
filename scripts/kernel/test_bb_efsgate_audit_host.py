@@ -458,6 +458,7 @@ def gate3_zero_lun5_write_static() -> None:
 C_COMBINED_HARNESS = r"""
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -587,12 +588,12 @@ sim_lun_read(uint8_t lun, uint64_t offset, void *buf, uint64_t len, void *ctx)
 		return EINVAL;
 	}
 	if (len > 0ULL && offset < SIM_ZTECFG_1 && (offset + len) > SIM_ZTECFG_0) {
-		g_ztecfg_touches++;
+		__atomic_add_fetch(&g_ztecfg_touches, 1u, __ATOMIC_RELAXED);
 	}
 	if (len > 0ULL) {
 		memcpy(buf, g_lun5 + offset, (size_t)len);
 	}
-	g_lun5_reads++;
+	__atomic_add_fetch(&g_lun5_reads, 1u, __ATOMIC_RELAXED);
 	return 0;
 }
 
@@ -1215,12 +1216,333 @@ test_wave11_50k_combined_efs_qmux_fuzz(void)
 	g_lun5 = NULL;
 }
 
+struct w14_shared {
+	uint64_t psizes[HAKIOS_EFS_COUNT];
+	struct hakios_bb_qmux *q;
+	pthread_mutex_t qmux_mu;
+	uint32_t efs_ops;
+	uint32_t qmux_ops;
+	uint32_t gate_ops;
+	uint32_t pii_ops;
+	uint32_t ssr_ops;
+};
+
+struct w14_thr {
+	unsigned tid;
+	uint32_t iters;
+	struct w14_shared *sh;
+	uint32_t done;
+};
+
+static void *
+w14_chaos_worker(void *arg)
+{
+	struct w14_thr *tc = (struct w14_thr *)arg;
+	struct w14_shared *sh = tc->sh;
+	unsigned role = tc->tid % 4u;
+	uint64_t rng = 0x5741564531344348ULL ^ ((uint64_t)(tc->tid + 1u) * 0x9e3779b97f4a7c15ULL);
+
+	uint8_t *wbuf = (uint8_t *)malloc(4u * 128u);
+	uint8_t *rbuf = (uint8_t *)malloc(4u * 128u);
+	uint8_t *hbuf0 = (uint8_t *)malloc(1024u);
+	uint8_t *hbuf1 = (uint8_t *)malloc(1024u);
+	uint8_t *msdu = (uint8_t *)malloc(1024u);
+	uint8_t (*rev_bufs)[64] = (uint8_t (*)[64])malloc(16u * 64u);
+	uint32_t *rev_lens = (uint32_t *)malloc(16u * sizeof(uint32_t));
+	uint8_t *rev_chs = (uint8_t *)malloc(16u);
+	uint8_t (*sync_bufs)[32] = (uint8_t (*)[32])malloc(HAKIOS_BB_QMUX_CHANNELS * 32u);
+	uint32_t *sync_lens = (uint32_t *)malloc(HAKIOS_BB_QMUX_CHANNELS * sizeof(uint32_t));
+	assert(wbuf && rbuf && hbuf0 && hbuf1 && msdu && rev_bufs && rev_lens && rev_chs && sync_bufs && sync_lens);
+
+	for (uint32_t i = 0u; i < tc->iters; i++) {
+		uint64_t r = w11_xorshift64(&rng);
+
+		if (role == 0u) {
+			/* T0/T4: Concurrent EFS atomic multi-iovec writes + OOB/NULL/FSG-RO fault injection */
+			if ((r & 3u) != 0u) {
+				static const enum hakios_efs_part wparts[3] = {
+					HAKIOS_EFS_FS1, HAKIOS_EFS_FS2, HAKIOS_EFS_FSC
+				};
+				enum hakios_efs_part p = wparts[(r >> 8) % 3u];
+				size_t niov = (size_t)(((r >> 16) % 4u) + 1u);
+				struct hakios_efs_const_iovec wiov[4];
+				for (size_t k = 0; k < niov; k++) {
+					uint64_t rk = w11_xorshift64(&rng);
+					size_t len = (size_t)((rk % 96u) + 1u);
+					uint64_t off = (rk >> 16) % (sh->psizes[p] - len);
+					uint8_t *seg = wbuf + k * 128u;
+					memset(seg, (int)((i + tc->tid * 13u + k * 29u) & 0xffu), len);
+					wiov[k].off = off;
+					wiov[k].buf = seg;
+					wiov[k].len = len;
+				}
+				assert(hakios_bb_efs_write_iovec(p, wiov, niov) == 0);
+			} else {
+				struct hakios_efs_const_iovec bad[2];
+				memset(wbuf, 0x5au, 32u);
+				bad[0].off = 0u;
+				bad[0].buf = wbuf;
+				bad[0].len = 16u;
+				if ((r >> 24) & 1u) {
+					bad[1].off = sh->psizes[HAKIOS_EFS_FS1] - 4u;
+					bad[1].buf = wbuf;
+					bad[1].len = 16u;
+					assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FS1, bad, 2u) == EINVAL);
+				} else {
+					assert(hakios_bb_efs_is_fsg_readonly());
+					assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FSG, bad, 1u) == EROFS);
+				}
+			}
+			__atomic_add_fetch(&sh->efs_ops, 1u, __ATOMIC_RELAXED);
+		} else if (role == 1u) {
+			/* T1/T5: Concurrent EFS scatter reads, RO zero-PII status & SCSI 0x9E / LUN 5 gate audit */
+			enum hakios_efs_part p = (enum hakios_efs_part)((r >> 8) % HAKIOS_EFS_COUNT);
+			size_t niov = (size_t)(((r >> 16) % 3u) + 1u);
+			struct hakios_efs_iovec riov[3];
+			for (size_t k = 0; k < niov; k++) {
+				uint64_t rk = w11_xorshift64(&rng);
+				size_t len = (size_t)((rk % 64u) + 1u);
+				uint64_t off = (rk >> 16) % (sh->psizes[p] - len);
+				riov[k].off = off;
+				riov[k].buf = rbuf + k * 128u;
+				riov[k].len = len;
+			}
+			assert(hakios_bb_efs_read_iovec(p, riov, niov) == 0);
+
+			struct hakios_efs_status st;
+			hakios_bb_efs_get_status(&st);
+			assert(st.enabled == 1u && st.ready == 1u);
+			assert(st.tamper_latched == 0u && st.verify_fail == 0ULL && st.rollback_errs == 0ULL);
+			assert(st.fsg_readonly == 1u && (st.dirty_mask & (1u << HAKIOS_EFS_FSG)) == 0u);
+			if ((i & 3u) == 0u) {
+				char sbuf[256];
+				size_t slen = hakios_bb_efs_format_status(sbuf, sizeof(sbuf));
+				assert(slen > 20u && slen < sizeof(sbuf));
+				assert(strstr(sbuf, "tamper=0") != NULL && strstr(sbuf, "fsg_ro=1") != NULL);
+				assert(strstr(sbuf, "iccid") == NULL && strstr(sbuf, "imsi") == NULL && strstr(sbuf, "imei") == NULL);
+			}
+
+			uint8_t sa = (uint8_t)((i + tc->tid) & 0x1fu);
+			uint8_t cdb[16];
+			memset(cdb, 0, sizeof(cdb));
+			cdb[0] = 0x9eu;
+			cdb[1] = sa;
+			assert(hakios_bb_efs_scsi_gate_eval(5u, 2u, cdb, 16u) ==
+			       (sa == 0x10u ? HAKIOS_EFS_ALLOW : HAKIOS_EFS_DENY_LUN5));
+			assert(hakios_bb_efs_scsi_gate_eval(5u, 1u, cdb, 16u) == HAKIOS_EFS_DENY_LUN5);
+
+			struct hakios_efs_gate_target tgt;
+			memset(&tgt, 0, sizeof(tgt));
+			tgt.lun = (r & 1u) ? 5u : 4u;
+			tgt.unit = 0xffffu;
+			tgt.name = (tgt.lun == 5u) ? "ztecfg" : "boot_b";
+			tgt.count = 1u;
+			assert(hakios_bb_efs_gate_eval(&tgt, HAKIOS_UFS_OP_WRITE) != HAKIOS_EFS_ALLOW);
+			__atomic_add_fetch(&sh->gate_ops, 1u, __ATOMIC_RELAXED);
+		} else if (role == 2u) {
+			/* T2/T6: Concurrent QMUX CTL/server/wire fuzz + Dual-SIM zero-PII activation IND scrub */
+			uint8_t ef_iccid[10];
+			uint8_t ef_imsi[9];
+			for (unsigned b = 0; b < 10u; b++) {
+				uint64_t rv = w11_xorshift64(&rng);
+				ef_iccid[b] = (uint8_t)(((rv % 10u) << 4) | ((rv >> 8) % 10u));
+			}
+			ef_imsi[0] = 0x08u;
+			ef_imsi[1] = 0x49u;
+			for (unsigned b = 2; b < 9u; b++) {
+				uint64_t rv = w11_xorshift64(&rng);
+				ef_imsi[b] = (uint8_t)(((rv % 10u) << 4) | ((rv >> 8) % 10u));
+			}
+			uint8_t iccid_bcd[HAKIOS_BB_ICCID_BCD_LEN];
+			uint8_t imsi_bcd[HAKIOS_BB_IMSI_BCD_LEN];
+			bool id_ok = hakios_bb_iccid_from_ef(ef_iccid, sizeof(ef_iccid), iccid_bcd) &&
+			             hakios_bb_imsi_from_ef(ef_imsi, sizeof(ef_imsi), imsi_bcd);
+
+			uint8_t pkt[64];
+			uint32_t plen = (uint32_t)(((r >> 8) % 63u) + 1u);
+			for (uint32_t b = 0; b < plen; b++) {
+				pkt[b] = (uint8_t)(w11_xorshift64(&rng) & 0xffu);
+			}
+
+			assert(pthread_mutex_lock(&sh->qmux_mu) == 0);
+			if ((i % 3u) == 0u) {
+				static const uint8_t svcs[4] = {
+					HAKIOS_BB_SVC_UIM, HAKIOS_BB_SVC_DMS, HAKIOS_BB_SVC_NAS, HAKIOS_BB_SVC_WDS
+				};
+				uint8_t svc = svcs[(r >> 16) & 3u];
+				uint32_t port = 0x20u + ((uint32_t)(r >> 20) & 7u);
+				if ((r >> 28) & 1u) {
+					(void)hakios_bb_qmux_server_new(sh->q, svc, 1u, 0u, port);
+				} else {
+					uint32_t nrev = hakios_bb_qmux_server_del(sh->q, svc, 0u, port, rev_bufs, rev_lens, rev_chs, 16u);
+					assert(nrev <= 16u);
+					(void)hakios_bb_qmux_server_new(sh->q, svc, 1u, 0u, port);
+				}
+				uint8_t ctl_req[16];
+				memset(ctl_req, 0, sizeof(ctl_req));
+				ctl_req[0] = 0x01u;
+				ctl_req[1] = 15u;
+				ctl_req[7] = (uint8_t)((i & 0x7fu) + 1u);
+				ctl_req[8] = 0x22u;
+				ctl_req[10] = 0x04u;
+				ctl_req[12] = 0x01u;
+				ctl_req[13] = 0x01u;
+				ctl_req[15] = svc;
+				struct hakios_bb_qmux_result qr = hakios_bb_qmux_from_host(
+				    sh->q, (uint32_t)((r >> 32) & 1u), ctl_req, 16u, hbuf0, hbuf1, 1024u, msdu, 1024u);
+				assert(qr.host_count <= 2u);
+				uint32_t rel_ports[8];
+				uint32_t nrel = hakios_bb_qmux_peek_releases(sh->q, rel_ports, 8u);
+				for (uint32_t k = 0; k < nrel; k++) {
+					hakios_bb_qmux_ack_release(sh->q, rel_ports[k]);
+				}
+			} else if ((i % 3u) == 1u && id_ok) {
+				hakios_bb_qmux_set_sim_identity_slot(sh->q, (uint8_t)((r >> 12) & 1u), iccid_bcd, imsi_bcd);
+				uint32_t alen = hakios_bb_qmux_build_activation_ind(sh->q, hbuf0, 1024u);
+				assert(alen <= 1024u);
+				__atomic_add_fetch(&sh->pii_ops, 1u, __ATOMIC_RELAXED);
+			} else {
+				if ((r >> 20) & 1u) {
+					struct hakios_bb_qmux_result qr = hakios_bb_qmux_from_host(
+					    sh->q, (uint32_t)(r & 1u), pkt, plen, hbuf0, hbuf1, 1024u, msdu, 1024u);
+					assert(qr.host_count <= 2u);
+				} else {
+					uint32_t lport = HAKIOS_BB_QRTR_PORT_BASE + ((uint32_t)(r >> 24) % HAKIOS_BB_MAX_CLIENTS);
+					struct hakios_bb_qmux_result qr = hakios_bb_qmux_from_modem(
+					    sh->q, lport, 0u, pkt, plen, hbuf0, hbuf1, 1024u);
+					assert(qr.host_count <= 2u);
+				}
+			}
+			assert(pthread_mutex_unlock(&sh->qmux_mu) == 0);
+			__atomic_add_fetch(&sh->qmux_ops, 1u, __ATOMIC_RELAXED);
+		} else {
+			/* T3/T7: Concurrent coupled EFS+QMUX SSR rollbacks & LUN 5 SHA-256 verification */
+			if ((i % 625u) == 624u) {
+				assert(hakios_bb_efs_reset_shadow(0u) == 0);
+				assert(hakios_bb_efs_verify() == 0);
+				assert(pthread_mutex_lock(&sh->qmux_mu) == 0);
+				uint32_t nsync = hakios_bb_qmux_ssr_reset(sh->q, sync_bufs, sync_lens);
+				assert(nsync == HAKIOS_BB_QMUX_CHANNELS);
+				assert(hakios_bb_qmux_server_new(sh->q, HAKIOS_BB_SVC_UIM, 1u, 0u, 0x20u));
+				assert(hakios_bb_qmux_server_new(sh->q, HAKIOS_BB_SVC_DMS, 1u, 0u, 0x21u));
+				assert(hakios_bb_qmux_server_new(sh->q, HAKIOS_BB_SVC_NAS, 1u, 0u, 0x22u));
+				assert(pthread_mutex_unlock(&sh->qmux_mu) == 0);
+				__atomic_add_fetch(&sh->ssr_ops, 1u, __ATOMIC_RELAXED);
+			} else if ((i % 50u) == 49u) {
+				assert(hakios_bb_efs_reset_shadow(1u << HAKIOS_EFS_FSC) == 0);
+			} else {
+				assert(!hakios_bb_efs_tamper_latched());
+				assert(__atomic_load_n(&g_ztecfg_touches, __ATOMIC_RELAXED) == 0u);
+			}
+			__atomic_add_fetch(&sh->efs_ops, 1u, __ATOMIC_RELAXED);
+		}
+		tc->done++;
+	}
+
+	free(sync_lens);
+	free(sync_bufs);
+	free(rev_chs);
+	free(rev_lens);
+	free(rev_bufs);
+	free(msdu);
+	free(hbuf1);
+	free(hbuf0);
+	free(rbuf);
+	free(wbuf);
+	return NULL;
+}
+
+static void
+test_wave14_8thread_50k_coupled_efs_qmux_chaos(void)
+{
+	g_lun5 = (uint8_t *)malloc(SIM_IMG_BYTES);
+	assert(g_lun5 != NULL);
+	build_sim_lun5();
+	g_lun5_reads = 0;
+	g_ztecfg_touches = 0;
+
+	hakios_bb_efs_test_reset(sim_lun_read, NULL, true);
+	assert(hakios_bb_efs_load() == 0);
+	assert(hakios_bb_efs_ready());
+	hakios_bb_efs_set_fsg_readonly(true);
+
+	struct w14_shared sh;
+	memset(&sh, 0, sizeof(sh));
+	assert(pthread_mutex_init(&sh.qmux_mu, NULL) == 0);
+
+	uint8_t *ref_boot[HAKIOS_EFS_COUNT];
+	for (unsigned p = 0; p < HAKIOS_EFS_COUNT; p++) {
+		sh.psizes[p] = hakios_bb_efs_size((enum hakios_efs_part)p);
+		ref_boot[p] = (uint8_t *)malloc((size_t)sh.psizes[p]);
+		assert(ref_boot[p] != NULL);
+		assert(hakios_bb_efs_read((enum hakios_efs_part)p, 0u, ref_boot[p], (size_t)sh.psizes[p]) == 0);
+	}
+
+	sh.q = (struct hakios_bb_qmux *)calloc(1u, sizeof(*sh.q));
+	assert(sh.q != NULL);
+	hakios_bb_qmux_init(sh.q);
+	assert(hakios_bb_qmux_server_new(sh.q, HAKIOS_BB_SVC_UIM, 1u, 0u, 0x20u));
+	assert(hakios_bb_qmux_server_new(sh.q, HAKIOS_BB_SVC_DMS, 1u, 0u, 0x21u));
+	assert(hakios_bb_qmux_server_new(sh.q, HAKIOS_BB_SVC_NAS, 1u, 0u, 0x22u));
+	sh.q->act_registered = 1u;
+	sh.q->act_channel = 0u;
+	sh.q->act_cid = 1u;
+
+	/* 8 POSIX threads x 6,250 = 50,000 concurrent coupled EFS+QMUX chaos ops */
+	pthread_t th[8];
+	struct w14_thr ctx[8];
+	for (unsigned t = 0u; t < 8u; t++) {
+		memset(&ctx[t], 0, sizeof(ctx[t]));
+		ctx[t].tid = t;
+		ctx[t].iters = 6250u;
+		ctx[t].sh = &sh;
+		assert(pthread_create(&th[t], NULL, w14_chaos_worker, &ctx[t]) == 0);
+	}
+	uint32_t total_done = 0u;
+	for (unsigned t = 0u; t < 8u; t++) {
+		assert(pthread_join(th[t], NULL) == 0);
+		assert(ctx[t].done == 6250u);
+		total_done += ctx[t].done;
+	}
+	assert(total_done == 50000u);
+
+	/* Final clean rollback + SHA-256 verification + byte-for-byte reconciliation across all 4 partitions */
+	assert(hakios_bb_efs_reset_shadow(HAKIOS_EFS_PART_MASK_ALL) == 0);
+	assert(hakios_bb_efs_verify() == 0);
+	struct hakios_efs_status st;
+	hakios_bb_efs_get_status(&st);
+	assert(st.dirty_mask == 0u && st.tamper_latched == 0u && st.verify_fail == 0ULL && st.rollback_errs == 0ULL);
+	assert(st.fsg_readonly == 1u && st.fsg_ro_blocked > 0ULL && st.iovec_rejected > 0ULL);
+	assert(__atomic_load_n(&g_ztecfg_touches, __ATOMIC_RELAXED) == 0u);
+	assert(sh.ssr_ops == 20u && sh.efs_ops == 25000u && sh.qmux_ops == 12500u && sh.gate_ops == 12500u && sh.pii_ops > 2000u);
+
+	for (unsigned p = 0; p < HAKIOS_EFS_COUNT; p++) {
+		uint8_t *chk = (uint8_t *)malloc((size_t)sh.psizes[p]);
+		assert(chk != NULL);
+		assert(hakios_bb_efs_read((enum hakios_efs_part)p, 0u, chk, (size_t)sh.psizes[p]) == 0);
+		assert(memcmp(chk, ref_boot[p], (size_t)sh.psizes[p]) == 0);
+		free(chk);
+		free(ref_boot[p]);
+	}
+
+	printf(
+	    "COMBINED_EFS_QMUX_8THREAD_50K_CHAOS_PASS threads=8 steps=%u ssr=%u efs=%u qmux=%u gate=%u pii=%u\n",
+	    total_done, sh.ssr_ops, sh.efs_ops, sh.qmux_ops, sh.gate_ops, sh.pii_ops);
+
+	free(sh.q);
+	assert(pthread_mutex_destroy(&sh.qmux_mu) == 0);
+	hakios_bb_efs_test_reset(NULL, NULL, false);
+	free(g_lun5);
+	g_lun5 = NULL;
+}
+
 int
 main(void)
 {
 	test_rmtfs_5cycle_crash_restart_isolation();
 	test_qmux_dual_sim_zero_pii_scrub_and_ssr();
 	test_wave11_50k_combined_efs_qmux_fuzz();
+	test_wave14_8thread_50k_coupled_efs_qmux_chaos();
 	printf("COMBINED_EFSGATE_AUDIT_HARNESS_PASS\n");
 	return 0;
 }
@@ -1303,6 +1625,8 @@ def gate4_runtime_redaction_and_asan() -> dict[str, str]:
             "-Werror",
             "-Wframe-larger-than=2048",
             "-DHAKIOS_BB_EFS_HOST_TEST=1",
+            "-DHAKIOS_BB_EFS_HOST_PTHREAD=1",
+            "-pthread",
             "-fsanitize=address,undefined",
             "-fno-sanitize-recover=undefined",
             "-fno-omit-frame-pointer",
@@ -1323,15 +1647,17 @@ def gate4_runtime_redaction_and_asan() -> dict[str, str]:
         run = subprocess.run([str(harness_bin)], capture_output=True, text=True, env=env)
         assert run.returncode == 0, f"Combined ASan harness failed (rc={run.returncode}):\n{run.stdout}\n{run.stderr}"
         assert "COMBINED_EFS_QMUX_50K_FUZZ_PASS" in run.stdout, f"Missing 50k Fuzz marker:\n{run.stdout}"
+        assert "COMBINED_EFS_QMUX_8THREAD_50K_CHAOS_PASS" in run.stdout, f"Missing 8-thread 50k Chaos marker:\n{run.stdout}"
         assert "COMBINED_EFSGATE_AUDIT_HARNESS_PASS" in run.stdout
         fuzz_line = next((ln for ln in run.stdout.splitlines() if "COMBINED_EFS_QMUX_50K_FUZZ_PASS" in ln), "")
+        chaos_line = next((ln for ln in run.stdout.splitlines() if "COMBINED_EFS_QMUX_8THREAD_50K_CHAOS_PASS" in ln), "")
         bundles = _extract_e2e_bundles(run.stdout)
 
     expected_tags = ("E2E_BOOT_CLEAN", "E2E_SSR_RECOVERED", "E2E_FSG_RO_GUARDED", "E2E_TAMPER_LATCHED")
     for t in expected_tags:
         assert t in bundles, f"Missing C E2E bundle '{t}'"
 
-    print(f"  PASS: auto_flash_bb_m3 redaction (4/4 PII scrubbed) + combined EFS+QMUX ASan+LSan+UBSan ({fuzz_line})")
+    print(f"  PASS: auto_flash_bb_m3 redaction (4/4 PII scrubbed) + combined EFS+QMUX strict ASan+LSan+UBSan ({fuzz_line} | {chaos_line})")
     return bundles
 
 
@@ -1407,7 +1733,8 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
     assert p_log.returncode == 0, f"serial-all failed:\n{p_log.stdout}\n{p_log.stderr}"
     obj_log = json.loads(p_log.stdout)
     assert obj_log["schema"] == "nx789j.efsgate.serial.v1" and obj_log["verdict"] == "PASS"
-    assert obj_log["checks_failed"] == 0 and obj_log["checks_passed"] >= 45
+    assert obj_log["checks_failed"] == 0 and obj_log["checks_passed"] >= 70
+    assert "serial-v58-wave8-live-boot" in obj_log["profiles"]
     neg_log = obj_log["negative_guards"]
     assert len(neg_log) >= 9 and all(v == "CAUGHT" for v in neg_log.values()), f"Serial negative guard missed: {neg_log}"
 
@@ -2208,6 +2535,96 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
         tr_bad_obj = json.loads(p_tr_bad.stdout)
         assert tr_bad_obj["trend_status"] == "REGRESSED" and tr_bad_obj["has_regression"] is True and tr_bad_obj["lun5_touched"] is True
 
+        # 5k. Wave 14: v58-wave8 COM6 replay, --trend-dir natural sort + --csv-out alias + fleet_dashboard W32/W33 6/6 cross-test
+        w8_boot_log = vmod._serial_fixtures()["serial-v58-wave8-live-boot"][1]
+        p_w8_boot = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--serial-log-stdin", "--serial-profile", "clean-boot"],
+            input=w8_boot_log, capture_output=True, text=True,
+        )
+        assert p_w8_boot.returncode == 0, f"v58-wave8 live COM6 boot replay failed:\n{p_w8_boot.stdout}"
+        w8_boot_obj = json.loads(p_w8_boot.stdout)
+        assert w8_boot_obj["verdict"] == "PASS" and w8_boot_obj["summary"]["qrtr_rmtfs_reclaim_count"] == 0
+        assert w8_boot_obj["summary"]["rmtfs_shadow_open_count"] == 2 and w8_boot_obj["lun5_touched"] is False
+
+        tdir = td_p / "trend_waves_dir"
+        tdir.mkdir()
+        # Out-of-order mixed raw JSONs + signed bundle dirs + ignored decoys
+        (tdir / "v58-wave6.json").write_text(w6_live_j.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+        (tdir / "v58-wave7.json").write_text(w7_live_j.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+        subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave8-live-com7",
+             "--export-bundle", str(tdir / "v58-wave8")],
+            capture_output=True, text=True, check=True,
+        )
+        subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave8-live-com7",
+             "--export-bundle", str(tdir / "v58-wave10")],
+            capture_output=True, text=True, check=True,
+        )
+        (tdir / "bundle_manifest.json").write_text('{"schema": "nx789j.efsgate.bundle.v1"}\n', encoding="utf-8", newline="\n")
+        (tdir / "unrelated.json").write_text('{"schema": "other.ignored.v1"}\n', encoding="utf-8", newline="\n")
+
+        td_csv = td_p / "trend_dir_out.csv"
+        td_bnd = td_p / "trend_dir_bundle"
+        p_tdir = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--trend-dir", str(tdir),
+                "--csv-out", str(td_csv),
+                "--export-bundle", str(td_bnd),
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_tdir.returncode == 0, f"CLI --trend-dir failed:\n{p_tdir.stdout}\n{p_tdir.stderr}"
+        tdir_obj = json.loads(p_tdir.stdout)
+        assert tdir_obj["schema"] == "nx789j.efsgate.trend.v1" and tdir_obj["trend_status"] == "IMPROVED"
+        assert [w["wave"] for w in tdir_obj["waves"]] == ["v58-wave6", "v58-wave7", "v58-wave8", "v58-wave10"]
+        assert td_csv.read_bytes().count(b"\r") == 0 and "v58-wave10," in td_csv.read_text(encoding="utf-8")
+        assert (td_bnd / "trend.csv").is_file()
+        p_tdir_bv = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(td_bnd), "--require-pass"],
+            capture_output=True, text=True,
+        )
+        assert p_tdir_bv.returncode == 0 and json.loads(p_tdir_bv.stdout)["checks_passed"] == 7
+
+        # Negative --trend-dir: missing dir & <2 verdicts MUST fail closed with rc=2
+        p_tdir_miss = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(td_p / "no_such_dir")],
+            capture_output=True, text=True,
+        )
+        assert p_tdir_miss.returncode == 2
+        tdir_one = td_p / "trend_dir_only_one"
+        tdir_one.mkdir()
+        (tdir_one / "v58-wave8.json").write_text(w8_live_j.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+        p_tdir_one = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(tdir_one)],
+            capture_output=True, text=True,
+        )
+        assert p_tdir_one.returncode == 2
+
+        # Cross-repo fleet_dashboard.py W32/W33 6/6 permanent interop check (runs whenever fleet_dashboard.py is present)
+        fleet_py = REPO / "scripts/cam_eval/fleet_dashboard.py"
+        if fleet_py.is_file():
+            fspec = importlib.util.spec_from_file_location("fleet_dashboard_w14", fleet_py)
+            assert fspec is not None and fspec.loader is not None
+            fmod = importlib.util.module_from_spec(fspec)
+            try:
+                fspec.loader.exec_module(fmod)
+            except ImportError:
+                fmod = None
+            if fmod is not None and hasattr(fmod, "discover_offline_ci_jobs"):
+                jobs = fmod.discover_offline_ci_jobs(
+                    REPO, include_diffs=True, include_bundles=True, include_trends=True
+                )
+                efs_tags = [j["tag"] for j in jobs if "verify_efsgate_live.py" in j["tag"]]
+                assert len(efs_tags) == 6, f"Expected 6/6 efsgate fleet CI tags, got {efs_tags}"
+                nb = fmod.normalize_bundle_audit(obj_bnd, "scripts/kernel/verify_efsgate_live.py:bundle-all")
+                assert nb is not None and nb["verdict"] == "PASS" and nb["checks_failed"] == 0
+                nt = fmod.normalize_subsystem_trend(obj_tr, "scripts/kernel/verify_efsgate_live.py:trend-all")
+                assert nt is not None and nt["verdict"] == "PASS" and nt["overall_pass"] is True and not nt.get("safety_breaches")
+                bt = fmod.verify_bundle_tree(td_bnd, require_pass=True)
+                assert bt["overall_pass"] is True and bt["bundles_pass"] == 1 and bt["checks_failed"] == 0
+
     tot_off = (
         obj_all["checks_passed"]
         + obj_ser["checks_passed"]
@@ -2221,7 +2638,7 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
         f"  PASS: verify_efsgate_live.py ({len(vmod.READONLY_ALLOWED_SYSCTLS)}/21 kernel CTLFLAG_RD, "
         f"{obj_all['checks_passed']}+{obj_ser['checks_passed']}+{obj_log['checks_passed']}+{obj_diff['checks_passed']}+{obj_bnd['checks_passed']}+{obj_tr['checks_passed']}={tot_off} offline + "
         f"{tot_neg}/{tot_neg} neg CAUGHT, 8/8 real C->Py single+series+diff E2E, "
-        f"{3 * len(vmod.COM7_QUERY_ORDER)}/45 mock --com7-series RO + >=128 shell-fallback + retries + bundle + trend, HTML/SVG/MD/CSV XSS-safe)"
+        f"{3 * len(vmod.COM7_QUERY_ORDER)}/45 mock --com7-series RO + >=128 shell-fallback + retries + bundle + trend-dir/csv-out + fleet 6/6, HTML/SVG/MD/CSV XSS-safe)"
     )
 
 

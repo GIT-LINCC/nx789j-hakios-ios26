@@ -1575,6 +1575,19 @@ def _serial_fixtures() -> dict[str, tuple[str, str]]:
                 "[76.100] kern.hakios_bb_efs.status: en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=1 denied=0 v_ok=2 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=66 wr=0",
             ]),
         ),
+        # Desensitized live-silicon v58-wave8 75.5s clean boot (#1196: kernel=c28d0e79, 0 .ips, 12/14 PASS, fsg_ro=1, rd=96 wr=4)
+        "serial-v58-wave8-live-boot": (
+            "clean-boot",
+            "\n".join([
+                "[0.124] loader: EFS gate active (LUN 5 RO, Slot B RO, 0x9E SA=0x10 only)",
+                "[1.398] bb_efs: LUN5 RO snapshot ready (4 parts, 12416 KiB RAM shadow, ztecfg untouched, sha256 recorded)",
+                '[27.840] mpss-m1:   rmtfs OPEN "/boot/modem_fs1" -> caller=1 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+                '[27.844] mpss-m1:   rmtfs OPEN "/boot/modem_fs2" -> caller=2 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+                "[27.849] mpss-m1:   rmtfs ALLOC_BUFF caller=1 sz=4194304 -> pa=0xc1274000",
+                "[29.950] mpss-m1:   EFS LUN5 verify (boot): CLEAN (0 disk bytes modified) (rc=0)",
+                "[75.500] kern.hakios_bb_efs.status: en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=1 denied=0 v_ok=3 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=96 wr=4",
+            ]),
+        ),
     }
 
 
@@ -2375,6 +2388,60 @@ def render_trend_csv(result: dict[str, Any]) -> str:
     return buf.getvalue()
 
 
+def _natural_wave_sort_key(label: str) -> tuple[tuple[int, Any], ...]:
+    """Natural sort key so v58-wave6 < v58-wave7 < v58-wave8 < v58-wave10."""
+    parts = re.split(r"(\d+)", label)
+    out: list[tuple[int, Any]] = []
+    for tok in parts:
+        if not tok:
+            continue
+        if tok.isdigit():
+            out.append((0, int(tok, 10)))
+        else:
+            out.append((1, tok.lower()))
+    return tuple(out)
+
+
+def load_trend_dir_entries(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    """Strictly read-only natural wave-order discovery of wave verdict JSONs or signed bundle dirs."""
+    if not trend_dir.is_dir():
+        raise ValueError(f"--trend-dir is not an existing directory: {trend_dir}")
+    allowed_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
+    discovered: list[tuple[str, dict[str, Any]]] = []
+    seen_labels: set[str] = set()
+
+    for child in sorted(trend_dir.iterdir(), key=lambda p: p.name):
+        target: Path | None = None
+        label: str = ""
+        if child.is_file() and child.suffix.lower() == ".json":
+            if child.name == "bundle_manifest.json":
+                continue
+            target = child
+            label = child.stem
+        elif child.is_dir():
+            cand = child / "verdict.json"
+            if cand.is_file():
+                target = cand
+                label = child.name
+        if target is None or label in seen_labels:
+            continue
+        try:
+            obj = json.loads(target.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or obj.get("schema") not in allowed_schemas:
+            continue
+        seen_labels.add(label)
+        discovered.append((label, obj))
+
+    discovered.sort(key=lambda item: (_natural_wave_sort_key(item[0]), item[0]))
+    if len(discovered) < 2:
+        raise ValueError(
+            f"--trend-dir requires >=2 wave verdicts ({sorted(allowed_schemas)}), found {len(discovered)} in {trend_dir}"
+        )
+    return discovered
+
+
 def _run_trend_all_fixtures() -> dict[str, Any]:
     """Deterministic offline CI suite for multi-wave trends (`--offline-fixture trend-all`)."""
     pos_map = _fixture_samples()
@@ -2388,11 +2455,16 @@ def _run_trend_all_fixtures() -> dict[str, Any]:
     sw6 = evaluate_efsgate_serial(ser_neg["serial_v58_wave6_qrtr_reclaim"][1], profile="clean-boot", source="com6-w6")
     sw7_boot = evaluate_efsgate_serial(ser_pos["serial-v58-wave7-live-boot"][1], profile="clean-boot", source="com6-w7-boot")
     sw7_ssr = evaluate_efsgate_serial(ser_pos["serial-v58-wave7-ssr-clean"][1], profile="ssr-recovered", source="com6-w7-ssr")
+    sw8_boot = evaluate_efsgate_serial(ser_pos["serial-v58-wave8-live-boot"][1], profile="clean-boot", source="com6-w8-boot")
 
     pos_specs = (
         ("trend-live-w6-w7-w8", [("v58-wave6", w6), ("v58-wave7", w7), ("v58-wave8", w8)], "IMPROVED"),
         ("trend-stable-clean", [("w1", bc), ("w2", bc), ("w3", bc)], "STABLE"),
-        ("trend-serial-w6-w7-recovery", [("v58-w6-com6", sw6), ("v58-w7-boot", sw7_boot), ("v58-w7-ssr", sw7_ssr)], "IMPROVED"),
+        (
+            "trend-serial-w6-w7-w8-recovery",
+            [("v58-w6-com6", sw6), ("v58-w7-boot", sw7_boot), ("v58-w7-ssr", sw7_ssr), ("v58-w8-boot", sw8_boot)],
+            "IMPROVED",
+        ),
     )
 
     bad_tamper = evaluate_efsgate(
@@ -3277,6 +3349,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Read-only multi-wave trend evolution across >=2 wave verdicts (exits rc=2 on regression).",
     )
     src_grp.add_argument(
+        "--trend-dir",
+        type=Path,
+        metavar="DIR",
+        help="Read-only natural wave-order trend auto-discovery across verdict JSONs / signed bundle dirs (exits rc=2 on regression).",
+    )
+    src_grp.add_argument(
         "--verify-bundle",
         type=Path,
         metavar="DIR",
@@ -3321,7 +3399,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", type=Path, help="Optional path to persist JSON verdict (pure LF).")
     ap.add_argument("--report-html", type=Path, help="Optional path to write zero-CDN offline HTML5/SVG report.")
     ap.add_argument("--report-md", type=Path, help="Optional path to write offline Markdown report.")
-    ap.add_argument("--report-csv", type=Path, help="Optional path to write RFC-4180 CSV ledger for --trend / trend-all.")
+    ap.add_argument(
+        "--report-csv",
+        "--csv-out",
+        dest="report_csv",
+        type=Path,
+        help="Optional path to write RFC-4180 pure-LF CSV ledger for --trend / --trend-dir / trend-all.",
+    )
     ap.add_argument("--export-bundle", type=Path, metavar="DIR", help="Export signed pure-LF readonly bundle (SHA256SUMS + manifest).")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require verdict overall_pass=True.")
     args = ap.parse_args(argv)
@@ -3341,6 +3425,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.trend:
             entries = [(p.stem, json.loads(p.read_text(encoding="utf-8"))) for p in args.trend]
             result = compute_efsgate_trend(entries)
+        elif args.trend_dir is not None:
+            entries = load_trend_dir_entries(args.trend_dir)
+            result = compute_efsgate_trend(entries)
+            result["trend_dir"] = str(args.trend_dir)
         elif args.stdin:
             result = evaluate_efsgate(sys.stdin.read(), profile=args.expect_profile, source="stdin")
         elif args.status_file:
