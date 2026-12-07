@@ -539,6 +539,23 @@ test_udc_rmmug_stock_spec(void)
 		}
 	}
 	free(y_day); free(y_dark); free(y_420v);
+
+	/* Wave 10 wide-frame x_heap path (4111x20: width > 4096, non-mult-of-8 tail, non-mult-of-3 cuts) + 0 LSan leak */
+	const uint32_t WW = 4111u, WH = 20u;
+	uint8_t *yw = calloc(WH, WW + 16u);
+	assert(yw);
+	for (uint32_t r = 0; r < WH; r++) {
+		for (uint32_t c = 0; c < WW; c++) {
+			yw[(size_t)r * (WW + 16u) + c] = (uint8_t)(48u + ((c * 140u) / WW));
+		}
+	}
+	isp_apply_udc_rmmug_nv12(yw, WW + 16u, WW, WH, true, 280.0f);
+	for (uint32_t r = 0; r < WH; r++) {
+		for (uint32_t c = 0; c < WW; c++) {
+			assert(yw[(size_t)r * (WW + 16u) + c] >= 16u && yw[(size_t)r * (WW + 16u) + c] <= 235u);
+		}
+	}
+	free(yw);
 }
 
 /* ---- 3E: Zero-HTP Stock global_contrast_raw_cpu_func (gamma=2.2 RAW CLAHE + 0% WB drift) ---- */
@@ -672,8 +689,9 @@ test_udc_global_contrast_raw_and_wb_invariance(void)
 static void
 test_udc_945_bayer_rggb_and_r4g4b4_masked_fusion(void)
 {
-	/* 1. Verify all 4 Bayer CFA patterns -> canonical [R,Gr,Gb,B] & exact 0-DN round-trip */
-	const uint32_t W = 32u, H = 24u;
+	/* 1. Verify all 4 Bayer CFA patterns -> canonical [R,Gr,Gb,B] & exact 0-DN round-trip
+	 *    using non-multiple-of-4-quad width (W=38 => qw=19: 4x4 NEON blocks + 3-quad tail!) */
+	const uint32_t W = 38u, H = 24u;
 	uint16_t *src = calloc((size_t)W * H, sizeof(uint16_t));
 	uint16_t *dst = calloc((size_t)W * H, sizeof(uint16_t));
 	float *t4 = calloc((size_t)(W / 2u) * (H / 2u) * 4u, sizeof(float));
@@ -1218,7 +1236,7 @@ test_10k_frame_multicam_udc_lifecycle_fuzz(void)
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	printf("=== NX789J v58 Wave 9 MultiCam Continuity, NEON RAW CLAHE, Tiled #945 UDC & 10k Fuzz Suite ===\n");
+	printf("=== NX789J v58 Wave 10 MultiCam Continuity, Full-NEON UDC E2E Pipeline & 10k Fuzz Suite ===\n");
 	test_multicam_extrapolation_and_roundtrip();
 	test_multicam_stale_cct_guard();
 	test_multicam_4sensor_ev_and_warm_handoff();
@@ -1308,7 +1326,7 @@ def run_static_gates(repo: pathlib.Path) -> None:
     assert "isp_udc_stageb_run_tiled_raw16(" in isp_h
     assert "isp_udc_depurple_run_tiled_nv12(" in isp_h
     isp_c = (repo / "userland/camera_isp.c").read_text(encoding="utf-8")
-    assert "CAM_ISP_FORCE_SCALAR" in isp_c
+    assert "defined(__aarch64__) && !defined(CAM_ISP_FORCE_SCALAR)" in isp_c
     print(f"  [1] Static/LF/API gates PASS ({len(files)} files clean, CR=0)")
 
 
@@ -1353,7 +1371,7 @@ def main() -> int:
         subprocess.run(cmd, check=True)
         subprocess.run([str(exe)], check=True, env=env)
 
-    print("[ALL PASS] NX789J v58 Wave 9 MultiCam Continuity, NEON RAW CLAHE, Tiled UDC & 10k Fuzz Suite (12/12 gates clean)")
+    print("[ALL PASS] NX789J v58 Wave 10 MultiCam Continuity, Full-NEON UDC E2E & 10k Fuzz Suite (12/12 gates clean)")
     return 0
 
 
