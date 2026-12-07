@@ -4908,14 +4908,14 @@ def run_verify_live_e2e_tests(
     series_samples: list[str],
     serial_lines: list[str],
 ) -> None:
-    print("[3c/5] Running Wave 8-18 verify_baseband_live.py fixtures, v58-w14 live/COM6 baselines, --live-cellular-e2e, Gate 8 CSV anti-tamper, atomic signed-trend & E2E...")
+    print("[3c/5] Running Wave 8-19 verify_baseband_live.py fixtures, v58-w15b live baseline, 4-tier auto-detect --live-cellular-e2e, Gate 8 CSV anti-tamper & E2E...")
     if not VERIFY_LIVE_PY.is_file():
         print("  SKIP: verify_baseband_live.py not present")
         return
     py_chk = subprocess.run([sys.executable, "-m", "py_compile", str(VERIFY_LIVE_PY)], capture_output=True, text=True)
     assert py_chk.returncode == 0, f"verify_baseband_live.py py_compile failed: {py_chk.stderr}"
 
-    # 1. Offline fixtures (16 single + 6 series + 12 serial + 8 diff = 42/42) + bundle-all (57/57) + trend-all (5/5) + e2e-all (6/6)
+    # 1. Offline fixtures (17 single + 6 series + 12 serial + 8 diff = 43/43) + bundle-all (57/57) + trend-all (6/6) + e2e-all (9/9)
     fx = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all", "--json"],
         capture_output=True,
@@ -4924,9 +4924,9 @@ def run_verify_live_e2e_tests(
     assert fx.returncode == 0, f"verify_baseband_live.py --offline-fixture all failed (rc={fx.returncode}): {fx.stdout}\n{fx.stderr}"
     fx_obj = json.loads(fx.stdout)
     assert fx_obj["schema"] == "nx789j.baseband.verify.v1"
-    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 42 and fx_obj["matched"] == 42
+    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 43 and fx_obj["matched"] == 43
     assert (
-        fx_obj["single_total"] == 16
+        fx_obj["single_total"] == 17
         and fx_obj["series_total"] == 6
         and fx_obj["serial_total"] == 12
         and fx_obj["diff_total"] == 8
@@ -4982,7 +4982,7 @@ def run_verify_live_e2e_tests(
     assert fx_t.returncode == 0, f"trend-all failed: {fx_t.stdout}\n{fx_t.stderr}"
     fx_tobj = json.loads(fx_t.stdout)
     assert fx_tobj["schema"] == "nx789j.baseband.trend.v1"
-    assert fx_tobj["overall_pass"] is True and fx_tobj["matched"] == 5 and fx_tobj["total"] == 5
+    assert fx_tobj["overall_pass"] is True and fx_tobj["matched"] == 6 and fx_tobj["total"] == 6
     assert fx_tobj["trajectory"] == "IMPROVED"
 
     fx_e2e = subprocess.run(
@@ -4993,7 +4993,7 @@ def run_verify_live_e2e_tests(
     assert fx_e2e.returncode == 0, f"e2e-all failed: {fx_e2e.stdout}\n{fx_e2e.stderr}"
     fx_eobj = json.loads(fx_e2e.stdout)
     assert fx_eobj["schema"] == "nx789j.baseband.cellular_e2e.v1"
-    assert fx_eobj["status"] == "PASS" and fx_eobj["matched"] == 6 and fx_eobj["total"] == 6
+    assert fx_eobj["status"] == "PASS" and fx_eobj["matched"] == 9 and fx_eobj["total"] == 9
 
     # 2. Wave 8 single-snapshot C->Py E2E
     assert live_ipa_sample is not None, "missing live_ipa_sample for C->Py E2E"
@@ -6091,6 +6091,206 @@ def run_verify_live_e2e_tests(
         assert dd_atomic.returncode == 2
         assert not atomic_out.exists(), f"atomic pre-check violated: partial output dir created at {atomic_out}"
 
+        # 5k. Wave 19: real v58-wave15b live baseline (w9 clean_zero_jitter), 6-wave trend,
+        # 4-tier auto-detect pdp_ip0 probe cascade (ping -> python3 IP_BOUND_IF -> curl --interface -> ssh -b/-B) & fail-closed guards
+        w15b_fx = vmod.OFFLINE_FIXTURES["v58-wave15b-live-unicom"]
+        w15b_res = vmod.evaluate_snapshot(w15b_fx["qmi"], w15b_fx["ipa"], w15b_fx["bb"], expect_profile="any")
+        assert w15b_res["status"] == "PASS" and w15b_res["diagnostic_tier"] == "ACTIVE_HEALTHY"
+        assert w15b_res["warnings"] == [], f"v58-wave15b must produce 0 warnings, got {w15b_res['warnings']}"
+        assert w15b_res["ipa"]["gsi_irq"]["pdp1_gap_classification"] == "clean_zero_jitter"
+        assert w15b_res["ipa"]["gsi_irq"]["pdp1_gaps_gt60ms"] == 0
+        assert w15b_res["ipa"]["w9"]["pdp1_rtp_rx_pkts"] == 0 and w15b_res["ipa"]["w9"]["pdp1_sig_rx_pkts"] == 18
+        assert w15b_res["ipa"]["w9"]["pdp1_sig_max_gap_ms"] == 3554 and w15b_res["ipa"]["w9"]["pdp1_rx_imm_flushes"] == 15
+
+        tr6_fx = vmod.TREND_FIXTURES["trend-v58-6wave-live-silicon"]
+        tr6_res = vmod.evaluate_trend(tr6_fx["waves"])
+        assert tr6_res["overall_pass"] is True and tr6_res["wave_count"] == 6 and tr6_res["trajectory"] == "IMPROVED"
+        assert tr6_res["waves"][-1]["wave"] == "v58-wave15b-live-unicom"
+
+        # Inline Python probe template must compile cleanly with zero syntax errors
+        py_probe_src_v4 = vmod.build_e2e_python_probe_code("223.5.5.5", 443, 4, 3)
+        py_probe_src_v6 = vmod.build_e2e_python_probe_code("2400:3200::1", 443, 6, 3)
+        compile(py_probe_src_v4, "<e2e_py_probe_v4>", "exec")
+        compile(py_probe_src_v6, "<e2e_py_probe_v6>", "exec")
+        assert "opt=125 if fam==6 else 25;" in py_probe_src_v4
+        vmod.assert_cellular_e2e_argv(["/var/jb/usr/bin/python3", "-c", py_probe_src_v4])
+        vmod.assert_cellular_e2e_argv(vmod.build_e2e_curl_argv("/var/jb/usr/bin/curl", "223.5.5.5", 443, 4))
+        vmod.assert_cellular_e2e_argv([
+            "/var/jb/usr/bin/sh", "-c",
+            vmod.build_e2e_ssh_probe_sh("/var/jb/usr/bin/ssh", "223.5.5.5", 443, 4, 3, bind_ip="10.54.42.75", date_ms_ok=True),
+        ])
+        vmod.assert_cellular_e2e_argv([
+            "/var/jb/usr/bin/sh", "-c",
+            vmod.build_e2e_ssh_probe_sh("/var/jb/usr/bin/ssh", "223.5.5.5", 443, 4, 1, bind_ip="10.54.42.75", date_ms_ok=False),
+        ])
+        vmod.assert_cellular_e2e_argv(["/var/jb/usr/bin/sh", "-c", vmod.E2E_TOOL_DISCOVERY_SH])
+
+        # Fail-closed Wave 19 argv security guards (block arbitrary sh/python3/curl/ssh injection or en0/LAN targeting)
+        for bad_w19_argv in (
+            ["/var/jb/usr/bin/sh", "-c", "id; reboot"],
+            ["/var/jb/usr/bin/sh", "-c", "dd if=/dev/zero of=/dev/block/sdf bs=4096 count=1"],
+            ["/var/jb/usr/bin/sh", "-c", vmod.build_e2e_ssh_probe_sh("/var/jb/usr/bin/ssh", "223.5.5.5", 443, 4, 3, bind_ip="10.54.42.75") + "; id"],
+            ["/var/jb/usr/bin/sh", "-c", vmod.build_e2e_ssh_probe_sh("/var/jb/usr/bin/ssh", "223.5.5.5", 443, 4, 3, bind_ip="10.54.42.75").replace("223.5.5.5", "192.168.1.1")],
+            ["/var/jb/usr/bin/sh", "-c", vmod.build_e2e_ssh_probe_sh("/var/jb/usr/bin/ssh", "223.5.5.5", 443, 4, 3).replace("-F /dev/null", "")],
+            ["/var/jb/usr/bin/python3", "-c", "import os; os.system('id')"],
+            ["/var/jb/usr/bin/python3", "-c", py_probe_src_v4.replace("223.5.5.5", "127.0.0.1")],
+            ["/var/jb/usr/bin/python3", "-c", py_probe_src_v4 + "; import os"],
+            ["/var/jb/usr/bin/curl", "--interface", "en0", "-4", "-sS", "-k", "-o", "/dev/null", "--connect-timeout", "2", "--max-time", "3", "-w", "CURL_CONNECT_S:%{time_connect}\n", "https://223.5.5.5:443/"],
+            ["/var/jb/usr/bin/curl", "--interface", "pdp_ip0", "-4", "-sS", "-k", "-o", "/tmp/pwn", "--connect-timeout", "2", "--max-time", "3", "-w", "CURL_CONNECT_S:%{time_connect}\n", "https://223.5.5.5:443/"],
+            ["/var/jb/usr/bin/curl", "--interface", "pdp_ip0", "-4", "-sS", "-k", "-o", "/dev/null", "--connect-timeout", "2", "--max-time", "3", "-w", "CURL_CONNECT_S:%{time_connect}\n", "https://192.168.1.1:443/"],
+        ):
+            w19_rej = False
+            try:
+                vmod.assert_cellular_e2e_argv(bad_w19_argv)
+            except ValueError:
+                w19_rej = True
+            assert w19_rej, f"Wave 19 guard failed to reject unsafe argv: {bad_w19_argv}"
+
+        # Mock COM7 4-tier auto-probe subprocess matrix (simulating real NX789J iOS 26.6.2 without /sbin/ping!):
+        #   (A) ssh_bind_if (date_ms=True) — exact v58-wave15b Procursus toolset (ONLY ssh + date)
+        #   (B) ssh_bind_if (date_ms=False) — host-timed fallback when coreutils date %s%3N unavailable
+        #   (C) python3_ip_bound_if — auto-selected over ssh when python3 + ssh present, no ping
+        #   (D) curl_interface — auto-selected over ssh when curl + ssh present, no ping/python3
+        #   (E) explicit --e2e-probe-method ssh --e2e-tcp-port 53 override
+        def _make_mock_hot_w19(path: Path, state_p: Path, mode_name: str) -> None:
+            state_p.write_text("0", encoding="utf-8")
+            ipa_pre_15b = w15b_fx["ipa"]
+            ipa_post_15b = ipa_pre_15b.replace(
+                "tx(73/14467B,d=0) rx(51/20017B,d=0)",
+                "tx(79/14900B,d=0) rx(57/20450B,d=0)",
+            )
+            assert ipa_post_15b != ipa_pre_15b, "mock ipa_post_15b replace missed"
+            path.write_text(
+                "import json, pathlib, sys\n"
+                f"MODE = {json.dumps(mode_name)}\n"
+                f"STATE = pathlib.Path({json.dumps(str(state_p))})\n"
+                f"IPA_PRE = {json.dumps(ipa_pre_15b)}\n"
+                f"IPA_POST = {json.dumps(ipa_post_15b)}\n"
+                f"QMI_STR = {json.dumps(w15b_fx['qmi'])}\n"
+                "RADIO_STR = 'uim(slots=2,pres=0x0,ready=0x0,obs=0) sub0(reg=1,srv=2,rat=LTE,endc=0/0,obs=4) sub1(reg=0,srv=0,rat=NONE) sig(obs=5,lte=1:-86/-10/14.0,nr=0:na,bars=3)'\n"
+                "BB_STR = 'ready=1 in_reset=0 bootstage=2 servers=14 clients=18 dropped=0 qmux1_tx=100 qmux1_rx=100'\n"
+                "M1_STR = 'state=running keep=1 up_s=100 ssr(c=0,r=0/3,tot=0,hr=0) efs(rdy=1,vrc=0) proxy(held=0x0,ho=1,fb=0,dr=0,ce0b=0) guard(efs_fsg_ro=1,efs_rollbacks=0,efs_rb_err=0,efs_fsg_ro_rejects=0,gl_starve_recov=0,gl_stale_evict=0) crash=clean'\n"
+                "M2_STR = 'uim(ok=1,fmt=tlv,cards=1) nas(ok=1,reg=1/registered,cs=1,ps=1,rat=LTE,plmn=46001,oper=CHN-UNICOM,srv=2,dom=3,endc=0/0,lte=-86/-10/14.0,nr=na,obs=4) chk(ok=1,err=0)'\n"
+                "EFS_STR = 'en=1 rdy=1 epoch=0 dirty=0x1 tamper=0 fsg_ro=1 denied=0 v_ok=1 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=66 wr=1'\n"
+                "args = sys.argv[1:]\n"
+                "sub = args[2]\n"
+                "if sub == 'sysctl':\n"
+                "    key = args[3]\n"
+                "    assert '=' not in key\n"
+                "    out = sys.stdout.buffer\n"
+                "    if key == 'hw.nx789j_ipa_stats':\n"
+                "        n = int(STATE.read_text())\n"
+                "        STATE.write_text(str(n + 1))\n"
+                "        val = IPA_PRE if n == 0 else IPA_POST\n"
+                "        out.write(b'status=0: ' + val.encode('utf-8') + b'\\x00\\n')\n"
+                "    elif key == 'hw.nx789j_bb_qmi_stats':\n"
+                "        out.write(b'status=0: ' + QMI_STR.encode('utf-8') + b'\\x00\\n')\n"
+                "    elif key == 'hw.nx789j_bb_radio_stats':\n"
+                "        out.write(b'status=0: ' + RADIO_STR.encode('utf-8') + b'\\x00\\n')\n"
+                "    elif key == 'hw.nx789j_bb_stats':\n"
+                "        out.write(b'status=0: ' + BB_STR.encode('utf-8') + b'\\x00\\n')\n"
+                "    elif key == 'hw.nx789j_mpss_m1':\n"
+                "        out.write(b'status=0: ' + M1_STR.encode('utf-8') + b'\\x00\\n')\n"
+                "    elif key == 'hw.nx789j_mpss_m2':\n"
+                "        out.write(b'status=0: ' + M2_STR.encode('utf-8') + b'\\x00\\n')\n"
+                "    elif key == 'hw.nx789j_mpss_verify_efs':\n"
+                "        out.write(b'status=0: \\x00\\x00\\x00\\x00\\n')\n"
+                "    elif key == 'kern.hakios_bb_efs.status':\n"
+                "        out.write(b'status=0: ' + EFS_STR.encode('utf-8') + b'\\x00\\n')\n"
+                "    else:\n"
+                "        out.write(b'status=0: \\x01\\x00\\x00\\x00\\n')\n"
+                "elif sub == 'run':\n"
+                "    exe = args[3]\n"
+                "    rest = args[4:]\n"
+                "    if exe == '/sbin/ifconfig':\n"
+                "        if rest == ['pdp_ip0']:\n"
+                "            print('pdp_ip0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\\n\\tinet 10.54.42.75 --> 10.54.42.75 netmask 0xffffffff\\n[exit=0]')\n"
+                "        elif rest == ['pdp_ip1']:\n"
+                "            print('pdp_ip1: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\\n\\tinet6 2408:8456:1234:5678::1 prefixlen 64\\n[exit=0]')\n"
+                "        elif rest == ['en0']:\n"
+                "            print('en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\\n\\tinet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255\\n[exit=0]')\n"
+                "        elif rest == ['-l']:\n"
+                "            print('lo0 en0 pdp_ip0 pdp_ip1 ipsec0 ipsec4 ipsec5\\n[exit=0]')\n"
+                "        elif rest and rest[0].startswith('ipsec'):\n"
+                "            print(f'{rest[0]}: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1400\\n\\tinet6 fe80::4%{rest[0]} prefixlen 64\\n[exit=0]')\n"
+                "    elif exe == '/usr/sbin/netstat':\n"
+                "        print('Destination        Gateway            Flags               Netif\\ndefault            192.168.1.1        UGScg                 en0\\ndefault            link#12            UGScIg            pdp_ip0\\n[exit=0]')\n"
+                "    elif exe == '/var/jb/usr/bin/sh' and len(rest) == 2 and rest[0] == '-c':\n"
+                "        sc = rest[1]\n"
+                "        if 'TOOL:' in sc:\n"
+                "            if MODE == 'ssh_ms':\n"
+                "                print('TOOL:ssh=/var/jb/usr/bin/ssh\\nTOOL:date=/var/jb/usr/bin/date\\nDATE_MS=1796597713123\\n[exit=0]')\n"
+                "            elif MODE == 'ssh_nodate':\n"
+                "                print('TOOL:ssh=/var/jb/usr/bin/ssh\\n[exit=0]')\n"
+                "            elif MODE == 'python3':\n"
+                "                print('TOOL:python3=/var/jb/usr/bin/python3\\nTOOL:ssh=/var/jb/usr/bin/ssh\\nTOOL:date=/var/jb/usr/bin/date\\nDATE_MS=1796597713123\\n[exit=0]')\n"
+                "            elif MODE == 'curl':\n"
+                "                print('TOOL:curl=/var/jb/usr/bin/curl\\nTOOL:ssh=/var/jb/usr/bin/ssh\\nTOOL:date=/var/jb/usr/bin/date\\nDATE_MS=1796597713123\\n[exit=0]')\n"
+                "        else:\n"
+                "            assert '/var/jb/usr/bin/ssh -v -4 -b 10.54.42.75 -p ' in sc, f'ssh must bind pdp_ip0 IP: {sc}'\n"
+                "            assert '-F /dev/null' in sc and 'UserKnownHostsFile=/dev/null' in sc\n"
+                "            if MODE == 'ssh_nodate':\n"
+                "                assert 'date +%s%3N' not in sc\n"
+                "                print('SSH_PROBE seq=1 ok=1 rtt_ms=-1\\n[exit=0]')\n"
+                "            else:\n"
+                "                assert 'date +%s%3N' in sc\n"
+                "                print('SSH_PROBE seq=1 ok=1 rtt_ms=26\\nSSH_PROBE seq=2 ok=1 rtt_ms=29\\nSSH_PROBE seq=3 ok=1 rtt_ms=25\\n[exit=0]')\n"
+                "    elif exe == '/var/jb/usr/bin/python3':\n"
+                "        assert MODE == 'python3' and rest[0] == '-c' and 'opt=125 if fam==6 else 25;' in rest[1]\n"
+                "        assert \"if_nametoindex('pdp_ip0')\" in rest[1]\n"
+                "        print('CELL_PROBE method=python3_ip_bound_if target=223.5.5.5 port=443 tx=3 rx=3 loss_pct=0.0 rtt_min_ms=21.5 rtt_avg_ms=23.1 rtt_max_ms=25.0\\n[exit=0]')\n"
+                "    elif exe == '/var/jb/usr/bin/curl':\n"
+                "        assert MODE == 'curl' and rest[:2] == ['--interface', 'pdp_ip0'] and '-o' in rest and '/dev/null' in rest\n"
+                "        print('CURL_CONNECT_S:0.027400\\n[exit=0]')\n"
+                "    else:\n"
+                "        raise SystemExit(2)\n"
+                "else:\n"
+                "    raise SystemExit(2)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+
+        for mode_nm, exp_meth, exp_tools, extra_args in (
+            ("ssh_ms", "ssh_bind_if", ["date", "ssh"], []),
+            ("ssh_nodate", "ssh_bind_if", ["ssh"], ["--e2e-max-rtt-ms", "1500"]),
+            ("python3", "python3_ip_bound_if", ["date", "python3", "ssh"], []),
+            ("curl", "curl_interface", ["curl", "date", "ssh"], []),
+            ("python3", "ssh_bind_if", ["date", "python3", "ssh"], ["--e2e-probe-method", "ssh", "--e2e-tcp-port", "53"]),
+        ):
+            m_py = td_p / f"mock_hot_w19_{mode_nm}_{len(extra_args)}.py"
+            m_st = td_p / f"mock_st_w19_{mode_nm}_{len(extra_args)}.txt"
+            _make_mock_hot_w19(m_py, m_st, mode_nm)
+            b_w19 = td_p / f"bundle_w19_{mode_nm}_{len(extra_args)}"
+            md_w19 = td_p / f"rep_w19_{mode_nm}_{len(extra_args)}.md"
+            r_w19 = subprocess.run(
+                [
+                    sys.executable, str(VERIFY_LIVE_PY),
+                    "--live-cellular-e2e", "COM7_MOCK",
+                    "--hot-py", str(m_py),
+                    "--e2e-ping-count", "3",
+                    "--report-md", str(md_w19),
+                    "--export-bundle", str(b_w19),
+                    "--wave-name", f"v58-wave19-{mode_nm}",
+                    "--json",
+                    *extra_args,
+                ],
+                capture_output=True, text=True,
+            )
+            assert r_w19.returncode == 0, f"Wave 19 tier={mode_nm} extra={extra_args} failed: {r_w19.stdout}\n{r_w19.stderr}"
+            obj_w19 = json.loads(r_w19.stdout)
+            pr_w19 = obj_w19["pdp0_data_plane"]["probe"]
+            assert obj_w19["status"] == "PASS" and obj_w19["warnings"] == []
+            assert obj_w19["readonly"] is True and obj_w19["lun5_touched"] is False and obj_w19["zero_pii_ok"] is True
+            assert obj_w19["pdp0_data_plane"]["wifi_en0_uninterrupted"] is True
+            assert pr_w19["executed"] is True and pr_w19["passed"] is True
+            assert pr_w19["method"] == exp_meth
+            assert pr_w19["tools_detected"] == exp_tools
+            assert pr_w19["ipa_delta_tx_pkts"] == 6 and pr_w19["ipa_delta_rx_pkts"] == 6
+            assert pr_w19["port"] == (53 if "--e2e-tcp-port" in extra_args else 443)
+            assert f"method={exp_meth}" in md_w19.read_text(encoding="utf-8")
+            vb_w19 = vmod.verify_baseband_bundle(b_w19, require_pass=True)
+            assert vb_w19["overall_pass"] is True and vb_w19["checks_passed"] == 8 and vb_w19["checks_failed"] == 0
+
     # 6. Fail-closed zero-PII guard test on real C telemetry output
     pii_neg = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--ipa-only", "--json"],
@@ -6102,9 +6302,9 @@ def run_verify_live_e2e_tests(
     pii_obj = json.loads(pii_neg.stdout)
     assert pii_obj["status"] == "FAIL" and pii_obj["zero_pii_ok"] is False
     print(
-        "  PASS: verify_baseband_live.py (py_compile OK, 42/42 offline fixtures [16 single + 6 series + 12 serial + 8 diff] + "
-        "bundle-all 57/57 [6 scenarios x 8 gates + 9/9 tamper CAUGHT] + trend-all 5/5 + e2e-all 6/6, "
-        "v58-w14 live 0-warn & COM6/5-wave trend PASS, --live-cellular-e2e mock COM7 + Gate 8 CSV anti-tamper + atomic signed-trend PASS, "
+        "  PASS: verify_baseband_live.py (py_compile OK, 43/43 offline fixtures [17 single + 6 series + 12 serial + 8 diff] + "
+        "bundle-all 57/57 [6 scenarios x 8 gates + 9/9 tamper CAUGHT] + trend-all 6/6 + e2e-all 9/9, "
+        "v58-w15b live 0-warn/6-wave trend & 4-tier auto-probe --live-cellular-e2e [ping/python3/curl/ssh_bind_if] + Wave 19 guards PASS, "
         "C->Py series/COM6-serial/--compare E2E PASS, real hot.py Tier1/2/3 + --com7-retries PASS, PII 8/8+8/8 PASS, readonly guard 6/6+5/5 PASS)"
     )
 
@@ -6231,7 +6431,7 @@ def check_xnu_shadow_compile() -> None:
 
 
 def print_digests() -> None:
-    print("[5/5] M4 & Wave 18 owned file sizes & SHA-256 digests:")
+    print("[5/5] M4 & Wave 19 owned file sizes & SHA-256 digests:")
     targets = [IPA_H, IPA_C, THIS_PY]
     if BB_QMUX_C.is_file():
         targets.append(BB_QMUX_C)

@@ -54,6 +54,34 @@ CELLULAR_E2E_SCHEMA = "nx789j.baseband.cellular_e2e.v1"
 
 DEFAULT_E2E_TARGETS_V4 = ("223.5.5.5", "119.29.29.29")
 DEFAULT_E2E_TARGETS_V6 = ("2400:3200::1",)
+DEFAULT_E2E_TCP_TARGETS_V4: tuple[tuple[str, int], ...] = (
+    ("223.5.5.5", 443),
+    ("223.6.6.6", 443),
+    ("114.114.114.114", 53),
+    ("1.1.1.1", 443),
+)
+DEFAULT_E2E_TCP_TARGETS_V6: tuple[tuple[str, int], ...] = (
+    ("2400:3200::1", 443),
+    ("2400:3200:baba::1", 443),
+    ("2606:4700:4700::1111", 443),
+)
+DARWIN_IP_BOUND_IF = 25      # XNU-12377 bsd/netinet/in.h:443
+DARWIN_IPV6_BOUND_IF = 125   # XNU-12377 bsd/netinet6/in6.h:644
+VALID_E2E_PROBE_METHODS = ("auto", "ping", "python3", "curl", "ssh")
+E2E_ALLOWED_PING_BINS = frozenset({"/sbin/ping", "/var/jb/sbin/ping", "/var/jb/usr/bin/ping", "/usr/sbin/ping"})
+E2E_ALLOWED_PING6_BINS = frozenset({"/sbin/ping6", "/var/jb/sbin/ping6", "/var/jb/usr/bin/ping6", "/usr/sbin/ping6"})
+E2E_ALLOWED_PYTHON_BINS = frozenset({"/var/jb/usr/bin/python3", "/usr/bin/python3", "/var/jb/usr/local/bin/python3"})
+E2E_ALLOWED_CURL_BINS = frozenset({"/var/jb/usr/bin/curl", "/usr/bin/curl", "/var/jb/usr/local/bin/curl"})
+E2E_ALLOWED_SSH_BINS = frozenset({"/var/jb/usr/bin/ssh", "/usr/bin/ssh", "/var/jb/usr/local/bin/ssh"})
+E2E_ALLOWED_SH_BINS = frozenset({"/var/jb/usr/bin/sh", "/var/jb/bin/sh", "/bin/sh"})
+E2E_TOOL_DISCOVERY_SH = (
+    "export PATH=/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/bin:/usr/sbin:/sbin:/usr/bin:/bin; "
+    'for b in ping ping6 python3 curl ssh date; do '
+    'p=$(command -v "$b" 2>/dev/null || true); '
+    '[ -n "$p" ] && echo "TOOL:$b=$p"; '
+    "done; "
+    'echo "DATE_MS=$(date +%s%3N 2>/dev/null || true)"'
+)
 E2E_ALLOWED_SYSCTL_KEYS = frozenset(
     {
         "hw.nx789j_bb_stats",
@@ -377,19 +405,212 @@ def assert_cellular_e2e_target(target: str) -> int:
     return int(ip.version)
 
 
+def _validate_e2e_bind_ip(bind_ip: str, fam: int) -> str:
+    """Validate optional local source IP of pdp_ip0 (carrier CGNAT/private allowed, zero shell meta)."""
+    s = bind_ip.strip()
+    if not s or any(c.isspace() for c in s) or any(m in s for m in FORBIDDEN_CMD_META):
+        raise ValueError(f"cellular_e2e_guard_rejected: unsafe_bind_ip({bind_ip!r})")
+    try:
+        ip = ipaddress.ip_address(s)
+    except ValueError as exc:
+        raise ValueError(f"cellular_e2e_guard_rejected: invalid_bind_ip({bind_ip!r})") from exc
+    if int(ip.version) != fam or ip.is_loopback or ip.is_multicast or ip.is_unspecified:
+        raise ValueError(f"cellular_e2e_guard_rejected: mismatched_or_loopback_bind_ip({bind_ip!r})")
+    return str(ip)
+
+
+def _validate_e2e_tcp_port(port: int) -> int:
+    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        raise ValueError(f"cellular_e2e_guard_rejected: invalid_tcp_port({port!r})")
+    return port
+
+
+def build_e2e_python_probe_code(target: str, port: int, fam: int, count: int) -> str:
+    """Build canonical strictly read-only inline Python 3 IP_BOUND_IF (25) / IPV6_BOUND_IF (125) TCP RTT probe."""
+    t_fam = assert_cellular_e2e_target(target)
+    if t_fam != fam or fam not in (4, 6):
+        raise ValueError(f"cellular_e2e_guard_rejected: python_probe_fam_mismatch({target!r},{fam})")
+    p = _validate_e2e_tcp_port(port)
+    if not (1 <= count <= 10):
+        raise ValueError(f"cellular_e2e_guard_rejected: python_probe_count_bounds({count})")
+    return (
+        "import ctypes,socket,struct,time;"
+        f"fam={fam};tgt={target!r};port={p};cnt={count};"
+        "idx=(socket.if_nametoindex('pdp_ip0') if hasattr(socket,'if_nametoindex') else int(ctypes.CDLL(None).if_nametoindex(b'pdp_ip0')));"
+        "assert idx>0,'pdp_ip0_idx_zero';"
+        "af=socket.AF_INET6 if fam==6 else socket.AF_INET;"
+        "lvl=socket.IPPROTO_IPV6 if fam==6 else socket.IPPROTO_IP;"
+        f"opt={DARWIN_IPV6_BOUND_IF} if fam==6 else {DARWIN_IP_BOUND_IF};"
+        "rtts=[]\n"
+        "for _ in range(cnt):\n"
+        " s=socket.socket(af,socket.SOCK_STREAM)\n"
+        " try:\n"
+        "  s.setsockopt(lvl,opt,struct.pack('I',idx));s.settimeout(2.0);t0=time.monotonic();s.connect((tgt,port));rtts.append((time.monotonic()-t0)*1000.0)\n"
+        " except Exception:\n"
+        "  pass\n"
+        " finally:\n"
+        "  s.close()\n"
+        "rx=len(rtts);loss=round(100.0*(cnt-rx)/cnt,2);"
+        "mn=round(min(rtts),2) if rtts else -1;av=round(sum(rtts)/rx,2) if rtts else -1;mx=round(max(rtts),2) if rtts else -1;"
+        "print(f'CELL_PROBE method=python3_ip_bound_if target={tgt} port={port} tx={cnt} rx={rx} loss_pct={loss} rtt_min_ms={mn} rtt_avg_ms={av} rtt_max_ms={mx}')"
+    )
+
+
+def build_e2e_curl_argv(curl_bin: str, target: str, port: int, fam: int) -> list[str]:
+    """Build canonical strictly read-only curl --interface pdp_ip0 TCP connect RTT argv."""
+    if curl_bin not in E2E_ALLOWED_CURL_BINS:
+        raise ValueError(f"cellular_e2e_guard_rejected: non_allowlisted_curl({curl_bin!r})")
+    t_fam = assert_cellular_e2e_target(target)
+    if t_fam != fam or fam not in (4, 6):
+        raise ValueError(f"cellular_e2e_guard_rejected: curl_fam_mismatch({target!r},{fam})")
+    p = _validate_e2e_tcp_port(port)
+    scheme = "https" if p == 443 else "http"
+    host_tok = f"[{target}]" if fam == 6 else target
+    url = f"{scheme}://{host_tok}:{p}/"
+    return [
+        curl_bin,
+        "--interface",
+        "pdp_ip0",
+        "-6" if fam == 6 else "-4",
+        "-sS",
+        "-k",
+        "-o",
+        "/dev/null",
+        "--connect-timeout",
+        "2",
+        "--max-time",
+        "3",
+        "-w",
+        "CURL_CONNECT_S:%{time_connect}\n",
+        url,
+    ]
+
+
+def build_e2e_ssh_probe_sh(
+    ssh_bin: str,
+    target: str,
+    port: int,
+    fam: int,
+    count: int,
+    bind_ip: str | None = None,
+    date_ms_ok: bool = True,
+) -> str:
+    """Build canonical pure-POSIX dash OpenSSH -b/-B pdp_ip0 1-RTT TCP connect probe (zero ~/.ssh writes, zero bashisms)."""
+    if ssh_bin not in E2E_ALLOWED_SSH_BINS:
+        raise ValueError(f"cellular_e2e_guard_rejected: non_allowlisted_ssh({ssh_bin!r})")
+    t_fam = assert_cellular_e2e_target(target)
+    if t_fam != fam or fam not in (4, 6):
+        raise ValueError(f"cellular_e2e_guard_rejected: ssh_fam_mismatch({target!r},{fam})")
+    p = _validate_e2e_tcp_port(port)
+    if not (1 <= count <= 10):
+        raise ValueError(f"cellular_e2e_guard_rejected: ssh_count_bounds({count})")
+    bind_flag = f"-b {_validate_e2e_bind_ip(bind_ip, fam)}" if bind_ip else "-B pdp_ip0"
+    fam_flag = "-6" if fam == 6 else "-4"
+    seq_list = " ".join(str(i) for i in range(1, count + 1))
+    ssh_cmd = (
+        f"{ssh_bin} -v {fam_flag} {bind_flag} -p {p} -F /dev/null "
+        "-o BatchMode=yes -o ConnectTimeout=2 -o ConnectionAttempts=1 "
+        "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+        "-o IdentitiesOnly=yes -o PreferredAuthentications=none "
+        f"-l probe {target} 2>&1"
+    )
+    if date_ms_ok:
+        return (
+            f"{READONLY_PATH_EXPORT}"
+            f"for i in {seq_list}; do "
+            "t0=$(date +%s%3N); "
+            f'res=$({ssh_cmd} | while IFS= read -r ln; do '
+            'case "$ln" in *"Connection established."*) '
+            't1=$(date +%s%3N); echo "OK:$((t1 - t0))"; exit 0;; esac; done); '
+            'case "$res" in OK:*) echo "SSH_PROBE seq=$i ok=1 rtt_ms=${res#OK:}";; '
+            '*) echo "SSH_PROBE seq=$i ok=0 rtt_ms=-1";; esac; '
+            "done"
+        )
+    return (
+        f"{READONLY_PATH_EXPORT}"
+        f"for i in {seq_list}; do "
+        f'res=$({ssh_cmd} | while IFS= read -r ln; do '
+        'case "$ln" in *"Connection established."*) echo "OK"; exit 0;; esac; done); '
+        'if [ "$res" = "OK" ]; then echo "SSH_PROBE seq=$i ok=1 rtt_ms=-1"; '
+        'else echo "SSH_PROBE seq=$i ok=0 rtt_ms=-1"; fi; '
+        "done"
+    )
+
+
+_E2E_PY_CODE_RE = re.compile(
+    r"^import ctypes,socket,struct,time;fam=(4|6);tgt='([^']+)';port=(\d{1,5});cnt=(\d{1,2});"
+)
+_E2E_SSH_SH_RE = re.compile(
+    r"for i in ([0-9 ]+); do (?:t0=\$\(date \+%s%3N\); )?res=\$\((/[^\s]+) -v -(4|6) (?:-b ([^\s]+)|-B pdp_ip0) -p (\d{1,5}) -F /dev/null .* -l probe ([^\s]+) 2>&1"
+)
+
+
 def assert_cellular_e2e_argv(argv: list[str]) -> None:
     """Fail-closed whitelist guard for --live-cellular-e2e on-device commands (zero Wi-Fi/route/LUN5 mutation)."""
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
         raise ValueError("cellular_e2e_guard_rejected: empty_or_invalid_argv")
     joined = " ".join(argv)
-    for meta in FORBIDDEN_CMD_META:
-        if meta in joined:
-            raise ValueError(f"cellular_e2e_guard_rejected: forbidden_shell_meta({meta!r})")
     low = joined.lower()
     for bad in ("/dev/block/sdf", "boot_b", "vendor_boot_b", "lun5", "modemst1", "modemst2", "fsg", "fsc"):
         if bad in low:
             raise ValueError(f"cellular_e2e_guard_rejected: forbidden_partition_token({bad})")
     prog = argv[0]
+
+    # Canonical exact-template allowance for strictly read-only tool discovery & ssh -b/-B pdp_ip0 RTT probe
+    if prog in E2E_ALLOWED_SH_BINS:
+        if len(argv) != 3 or argv[1] != "-c":
+            raise ValueError(f"cellular_e2e_guard_rejected: invalid_sh_argv({argv!r})")
+        script = argv[2]
+        if script == E2E_TOOL_DISCOVERY_SH:
+            return
+        m_sh = _E2E_SSH_SH_RE.search(script)
+        if m_sh:
+            seq_toks = m_sh.group(1).split()
+            ssh_bin = m_sh.group(2)
+            fam = int(m_sh.group(3))
+            bind_ip = m_sh.group(4)
+            port = int(m_sh.group(5))
+            target = m_sh.group(6)
+            cnt = len(seq_toks)
+            date_ms = "t0=$(date +%s%3N);" in script
+            expected = build_e2e_ssh_probe_sh(ssh_bin, target, port, fam, cnt, bind_ip=bind_ip, date_ms_ok=date_ms)
+            if script == expected:
+                return
+        raise ValueError("cellular_e2e_guard_rejected: non_canonical_sh_script")
+
+    # Canonical exact-template allowance for strictly read-only python3 IP_BOUND_IF (25) / IPV6_BOUND_IF (125) probe
+    if prog in E2E_ALLOWED_PYTHON_BINS:
+        if len(argv) != 3 or argv[1] != "-c":
+            raise ValueError(f"cellular_e2e_guard_rejected: invalid_python_argv({argv!r})")
+        code = argv[2]
+        m_py = _E2E_PY_CODE_RE.match(code)
+        if m_py:
+            fam = int(m_py.group(1))
+            target = m_py.group(2)
+            port = int(m_py.group(3))
+            cnt = int(m_py.group(4))
+            if code == build_e2e_python_probe_code(target, port, fam, cnt):
+                return
+        raise ValueError("cellular_e2e_guard_rejected: non_canonical_python_probe")
+
+    # Canonical exact-structure allowance for strictly read-only curl --interface pdp_ip0 probe
+    if prog in E2E_ALLOWED_CURL_BINS:
+        if len(argv) != 15:
+            raise ValueError(f"cellular_e2e_guard_rejected: invalid_curl_argv({argv!r})")
+        m_url = re.fullmatch(r"(https?)://(?:\[([0-9a-fA-F:]+)\]|(\d{1,3}(?:\.\d{1,3}){3})):(\d{1,5})/", argv[14])
+        if not m_url:
+            raise ValueError(f"cellular_e2e_guard_rejected: unsafe_curl_url({argv[14]!r})")
+        tgt = m_url.group(2) or m_url.group(3)
+        port = int(m_url.group(4))
+        fam = 6 if m_url.group(2) else 4
+        if argv == build_e2e_curl_argv(prog, tgt, port, fam):
+            return
+        raise ValueError(f"cellular_e2e_guard_rejected: non_canonical_curl_argv({argv!r})")
+
+    # All remaining commands strictly prohibit shell metacharacters
+    for meta in FORBIDDEN_CMD_META:
+        if meta in joined:
+            raise ValueError(f"cellular_e2e_guard_rejected: forbidden_shell_meta({meta!r})")
     if prog == "/sbin/ifconfig":
         if len(argv) != 2 or argv[1] not in E2E_ALLOWED_IFACES:
             raise ValueError(f"cellular_e2e_guard_rejected: non_readonly_ifconfig({argv!r})")
@@ -398,8 +619,8 @@ def assert_cellular_e2e_argv(argv: list[str]) -> None:
         if argv in (["/usr/sbin/netstat", "-rn", "-f", "inet"], ["/usr/sbin/netstat", "-rn", "-f", "inet6"]):
             return
         raise ValueError(f"cellular_e2e_guard_rejected: non_readonly_netstat({argv!r})")
-    if prog == "/sbin/ping":
-        # Exact form: /sbin/ping -b pdp_ip0 -c <1..10> -i <0.2..2.0> -W <500..5000> <ipv4>
+    if prog in E2E_ALLOWED_PING_BINS:
+        # Exact form: <ping> -b pdp_ip0 -c <1..10> -i <0.2..2.0> -W <500..5000> <ipv4>
         if len(argv) != 10 or argv[1:3] != ["-b", "pdp_ip0"] or argv[3] != "-c" or argv[5] != "-i" or argv[7] != "-W":
             raise ValueError(f"cellular_e2e_guard_rejected: invalid_ping_argv({argv!r})")
         cnt = int(argv[4])
@@ -410,7 +631,7 @@ def assert_cellular_e2e_argv(argv: list[str]) -> None:
         if assert_cellular_e2e_target(argv[9]) != 4:
             raise ValueError("cellular_e2e_guard_rejected: ping_requires_ipv4_target")
         return
-    if prog == "/sbin/ping6":
+    if prog in E2E_ALLOWED_PING6_BINS:
         if len(argv) != 8 or argv[1:3] != ["-b", "pdp_ip0"] or argv[3] != "-c" or argv[5] != "-i":
             raise ValueError(f"cellular_e2e_guard_rejected: invalid_ping6_argv({argv!r})")
         cnt = int(argv[4])
@@ -2780,7 +3001,7 @@ def render_report_md(payload: dict[str, Any]) -> str:
         pr = p0.get("probe", {}) if isinstance(p0.get("probe"), dict) else {}
         lines.extend(
             [
-                f"- **Cellular E2E**: `rat={sim.get('rat')}`, `registered={sim.get('registered')}`, `bars={sim.get('signal', {}).get('bars', 0)}`, `pdp0_rtt_avg={pr.get('rtt_avg_ms')}ms`, `loss={pr.get('loss_pct')}%`, `wifi_en0_uninterrupted={p0.get('wifi_en0_uninterrupted')}`, `pdp1_ims={p1.get('ims_registered_evidence')}`",
+                f"- **Cellular E2E**: `rat={sim.get('rat')}`, `registered={sim.get('registered')}`, `bars={sim.get('signal', {}).get('bars', 0)}`, `method={pr.get('method')}`, `pdp0_rtt_avg={pr.get('rtt_avg_ms')}ms`, `loss={pr.get('loss_pct')}%`, `wifi_en0_uninterrupted={p0.get('wifi_en0_uninterrupted')}`, `pdp1_ims={p1.get('ims_registered_evidence')}`",
                 "",
                 "| Check | Result | Detail |",
                 "| :--- | :---: | :--- |",
@@ -3410,6 +3631,21 @@ OFFLINE_FIXTURES: dict[str, dict[str, Any]] = {
             "w6(db=46,mc=49/0,csk=0,ew=0) w7(b=32/13/4,fc=0/0/0,wm=0,p1w=3/2/0) w8(ub=0/0/1,vi=17)"
         ),
     },
+    "v58-wave15b-live-unicom": {
+        "expect_pass": True,
+        "profile": "any",
+        "bb": "ready=1 in_reset=0 bootstage=2 servers=54 clients=81 ctl_reqs=98 local_handled=54 dropped=0 qmux1_tx=522 qmux1_rx=418 qmux2_tx=34 qmux2_rx=37",
+        "qmi": _base_qmi("dsds(p=1,sim=0x0/0x0,srv=2/0,tgt=0x0,t=0,d=0,em=0)", "wk(v=0,s=0,dv=0,g=0)"),
+        "ipa": (
+            "en=1 st=4 ver=0x18 qmap=v5 smmu=1(cb=81,pg=146) uc=1 smp2p=0 "
+            "qmi(reg=1,req=1,rsp=1,done=1,ind=1,fltr=1) flt(4/5) cmd(22/0) "
+            "irq(g=0,i=0,err=0x0) tx(73/14467B,d=0) rx(51/20017B,d=0) ctrl(0/0) "
+            "pdp(v4=0x1,v6=0x2,mtu=1450/1450/1500/1500) pdp1(tx=22/6909B,rx=18/5377B) dad=2 "
+            "gsi_irq(h=51,a=1,s=0,sp=1,un=0,rec=0) rx_mb=5 pdp1_gap(max=0,g60=0) "
+            "w6(db=34,mc=51/0,csk=0,ew=0) w7(b=39/7/5,fc=0/0/0,wm=0,p1w=4/4/0) "
+            "w8(ub=0/0/1,vi=22) w9(rtp=0,sig=18,sgap=3554,p1imm=15)"
+        ),
+    },
     "v58-wave18-volte-sip-idle-w9": {
         "expect_pass": True,
         "profile": "any",
@@ -3856,11 +4092,13 @@ def _build_trend_fixtures() -> dict[str, dict[str, Any]]:
     w8_h_fx = OFFLINE_FIXTURES["healthy-single-sim"]
     w9_l_fx = OFFLINE_FIXTURES["v58-wave9-live-unicom"]
     w14_l_fx = OFFLINE_FIXTURES["v58-wave14-live-unicom"]
+    w15b_l_fx = OFFLINE_FIXTURES["v58-wave15b-live-unicom"]
     w6_snap = evaluate_snapshot(w6_q_fx["qmi"], w6_q_fx["ipa"], w6_q_fx["bb"], expect_profile="any")
     w7_snap = evaluate_snapshot(w7_l_fx["qmi"], w7_l_fx["ipa"], w7_l_fx["bb"], expect_profile="any")
     w8_snap = evaluate_snapshot(w8_h_fx["qmi"], w8_h_fx["ipa"], w8_h_fx["bb"], expect_profile="any")
     w9_snap = evaluate_snapshot(w9_l_fx["qmi"], w9_l_fx["ipa"], w9_l_fx["bb"], expect_profile="any")
     w14_snap = evaluate_snapshot(w14_l_fx["qmi"], w14_l_fx["ipa"], w14_l_fx["bb"], expect_profile="any")
+    w15b_snap = evaluate_snapshot(w15b_l_fx["qmi"], w15b_l_fx["ipa"], w15b_l_fx["bb"], expect_profile="any")
     storm_fx = OFFLINE_FIXTURES["fail-storm-degraded"]
     storm_snap = evaluate_snapshot(storm_fx["qmi"], storm_fx["ipa"], expect_profile="any")
     bad_saf = dict(w7_snap)
@@ -3893,6 +4131,17 @@ def _build_trend_fixtures() -> dict[str, dict[str, Any]]:
                 ("v58-wave8-sustained-5g", w8_snap),
                 ("v58-wave9-live-unicom", w9_snap),
                 ("v58-wave14-live-unicom", w14_snap),
+            ],
+        },
+        "trend-v58-6wave-live-silicon": {
+            "expect_pass": True,
+            "waves": [
+                ("v58-wave6-quiesced", w6_snap),
+                ("v58-wave7-live-unicom", w7_snap),
+                ("v58-wave8-sustained-5g", w8_snap),
+                ("v58-wave9-live-unicom", w9_snap),
+                ("v58-wave14-live-unicom", w14_snap),
+                ("v58-wave15b-live-unicom", w15b_snap),
             ],
         },
         "trend-fail-late-regression": {
@@ -4027,6 +4276,107 @@ def parse_darwin_ping(text: str, target: str) -> dict[str, Any]:
     }
 
 
+def parse_e2e_tool_discovery(text: str) -> tuple[dict[str, str], bool]:
+    """Parse strictly read-only on-device tool discovery output (`TOOL:<name>=<path>`, `DATE_MS=<ms>`)."""
+    clean = sanitize_serial_text(text)
+    tools: dict[str, str] = {}
+    date_ms_ok = False
+    for ln in clean.splitlines():
+        s = ln.strip()
+        m_t = re.fullmatch(r"TOOL:(ping|ping6|python3|curl|ssh|date)=(/[^\s]+)", s)
+        if m_t:
+            tools[m_t.group(1)] = m_t.group(2)
+            continue
+        m_d = re.fullmatch(r"DATE_MS=(\d{13,})", s)
+        if m_d:
+            date_ms_ok = True
+    return tools, date_ms_ok
+
+
+def parse_cellular_probe_output(
+    text: str,
+    target: str,
+    method: str = "auto",
+    port: int | None = None,
+) -> dict[str, Any]:
+    """Unified parser for all 4 pdp_ip0 probe tiers (icmp_ping, python3_ip_bound_if, curl_interface, ssh_bind_if)."""
+    clean = sanitize_serial_text(text)
+
+    # 1. Native Python 3 IP_BOUND_IF / IPV6_BOUND_IF TCP handshake probe
+    m_py = re.search(
+        r"CELL_PROBE\s+method=(\S+)\s+target=(\S+)\s+port=(\d+)\s+tx=(\d+)\s+rx=(\d+)\s+"
+        r"loss_pct=([0-9.]+)\s+rtt_min_ms=(-?[0-9.]+)\s+rtt_avg_ms=(-?[0-9.]+)\s+rtt_max_ms=(-?[0-9.]+)",
+        clean,
+    )
+    if m_py:
+        rx = int(m_py.group(5))
+        mn = float(m_py.group(7))
+        av = float(m_py.group(8))
+        mx = float(m_py.group(9))
+        return {
+            "method": m_py.group(1),
+            "target": m_py.group(2),
+            "port": int(m_py.group(3)),
+            "tx_pkts": int(m_py.group(4)),
+            "rx_pkts": rx,
+            "loss_pct": round(float(m_py.group(6)), 2),
+            "rtt_min_ms": round(mn, 2) if (rx > 0 and mn >= 0.0) else None,
+            "rtt_avg_ms": round(av, 2) if (rx > 0 and av >= 0.0) else None,
+            "rtt_max_ms": round(mx, 2) if (rx > 0 and mx >= 0.0) else None,
+        }
+
+    # 2. OpenSSH -b/-B pdp_ip0 1-RTT TCP handshake probe (`SSH_PROBE seq=N ok=0|1 rtt_ms=M`)
+    ssh_matches = re.findall(r"SSH_PROBE\s+seq=(\d+)\s+ok=([01])\s+rtt_ms=(-?[0-9.]+)", clean)
+    if ssh_matches:
+        tx = len(ssh_matches)
+        rtts = [float(r) for _s, ok, r in ssh_matches if ok == "1" and float(r) >= 0.0]
+        rx = sum(1 for _s, ok, _r in ssh_matches if ok == "1")
+        loss = round(100.0 * (tx - rx) / max(1, tx), 2)
+        return {
+            "method": "ssh_bind_if",
+            "target": target,
+            "port": port,
+            "tx_pkts": tx,
+            "rx_pkts": rx,
+            "loss_pct": loss,
+            "rtt_min_ms": round(min(rtts), 2) if rtts else None,
+            "rtt_avg_ms": round(sum(rtts) / len(rtts), 2) if rtts else None,
+            "rtt_max_ms": round(max(rtts), 2) if rtts else None,
+        }
+
+    # 3. curl --interface pdp_ip0 TCP connect RTT (`CURL_CONNECT_S:<seconds>`)
+    curl_matches = re.findall(r"CURL_CONNECT_S:([0-9.]+)", clean)
+    if curl_matches:
+        tx = len(curl_matches)
+        rtts = [float(s) * 1000.0 for s in curl_matches if float(s) > 0.0]
+        rx = len(rtts)
+        loss = round(100.0 * (tx - rx) / max(1, tx), 2)
+        return {
+            "method": "curl_interface",
+            "target": target,
+            "port": port,
+            "tx_pkts": tx,
+            "rx_pkts": rx,
+            "loss_pct": loss,
+            "rtt_min_ms": round(min(rtts), 2) if rtts else None,
+            "rtt_avg_ms": round(sum(rtts) / len(rtts), 2) if rtts else None,
+            "rtt_max_ms": round(max(rtts), 2) if rtts else None,
+        }
+
+    # 4. Darwin/BSD ICMP ping / ping6
+    p_res = parse_darwin_ping(clean, target)
+    inferred_method = (
+        "icmp_ping"
+        if p_res["tx_pkts"] >= 1
+        else (method if method not in ("auto", "") else "none_available")
+    )
+    return {
+        "method": inferred_method,
+        "port": port if inferred_method != "icmp_ping" else None,
+        **p_res,
+    }
+
+
 def parse_mpss_efs_safety(
     m1_text: str | None,
     m2_text: str | None,
@@ -4135,6 +4485,9 @@ def evaluate_cellular_e2e(
     ping_text: str = "",
     ping_target: str = DEFAULT_E2E_TARGETS_V4[0],
     ping_ip_family: int = 4,
+    probe_method: str = "auto",
+    probe_port: int | None = None,
+    tools_detected: list[str] | None = None,
     max_rtt_ms: float = 250.0,
     max_loss_pct: float = 34.0,
 ) -> dict[str, Any]:
@@ -4193,7 +4546,7 @@ def evaluate_cellular_e2e(
     rt0_v4 = parse_netstat_routes(_sc(netstat_v4_text) or "", "pdp_ip0")
     rt0_v6 = parse_netstat_routes(_sc(netstat_v6_text) or "", "pdp_ip0")
     rt1_v6 = parse_netstat_routes(_sc(netstat_v6_text) or "", "pdp_ip1")
-    ping_res = parse_darwin_ping(_sc(ping_text) or "", ping_target)
+    ping_res = parse_cellular_probe_output(_sc(ping_text) or "", ping_target, method=probe_method, port=probe_port)
 
     bb = snap_after.get("bb", {})
     qmi = snap_after.get("qmi", {})
@@ -4349,7 +4702,9 @@ def evaluate_cellular_e2e(
     _chk(
         "pdp0_bound_connectivity_probe",
         probe_passed,
-        f"target={ping_target} tx={ping_res['tx_pkts']} rx={ping_res['rx_pkts']} loss={ping_res['loss_pct']}% avg={ping_res['rtt_avg_ms']}ms ipa_dtx={ipa_delta_tx} ipa_drx={ipa_delta_rx}",
+        f"method={ping_res['method']} target={ping_target}{(':' + str(ping_res['port'])) if ping_res.get('port') else ''} "
+        f"tx={ping_res['tx_pkts']} rx={ping_res['rx_pkts']} loss={ping_res['loss_pct']}% "
+        f"avg={ping_res['rtt_avg_ms']}ms ipa_dtx={ipa_delta_tx} ipa_drx={ipa_delta_rx}",
     )
     _chk(
         "wifi_en0_uninterrupted",
@@ -4421,6 +4776,7 @@ def evaluate_cellular_e2e(
                 "ip_family": ping_ip_family,
                 "ipa_delta_tx_pkts": ipa_delta_tx,
                 "ipa_delta_rx_pkts": ipa_delta_rx,
+                "tools_detected": sorted(tools_detected) if tools_detected else [],
                 "passed": probe_passed,
                 **ping_res,
             },
@@ -4523,6 +4879,26 @@ def _build_e2e_fixtures() -> dict[str, dict[str, Any]]:
     )
     w14_fx = OFFLINE_FIXTURES["v58-wave14-live-unicom"]
     w14_after = w14_fx["ipa"].replace("tx(72/14374B,d=0) rx(49/19836B,d=0)", "tx(75/14626B,d=0) rx(52/20088B,d=0)")
+    w15b_fx = OFFLINE_FIXTURES["v58-wave15b-live-unicom"]
+    w15b_after = w15b_fx["ipa"].replace("tx(73/14467B,d=0) rx(51/20017B,d=0)", "tx(82/15187B,d=0) rx(60/20737B,d=0)")
+    if_pdp0_w15b = (
+        "pdp_ip0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1450\n"
+        "\tinet 10.54.42.75 --> 10.54.42.75 netmask 0xffffffff\n"
+    )
+    ssh_probe_ok = (
+        "SSH_PROBE seq=1 ok=1 rtt_ms=26\n"
+        "SSH_PROBE seq=2 ok=1 rtt_ms=24\n"
+        "SSH_PROBE seq=3 ok=1 rtt_ms=25\n"
+    )
+    py_probe_ok = (
+        "CELL_PROBE method=python3_ip_bound_if target=223.5.5.5 port=443 "
+        "tx=3 rx=3 loss_pct=0.0 rtt_min_ms=21.4 rtt_avg_ms=23.2 rtt_max_ms=25.1\n"
+    )
+    curl_probe_ok = (
+        "CURL_CONNECT_S:0.024100\n"
+        "CURL_CONNECT_S:0.022800\n"
+        "CURL_CONNECT_S:0.025300\n"
+    )
     base_kw: dict[str, Any] = {
         "bb_text": bb_ok,
         "qmi_text": qmi_ok,
@@ -4554,6 +4930,48 @@ def _build_e2e_fixtures() -> dict[str, dict[str, Any]]:
                 "ipa_before_text": w14_fx["ipa"],
                 "ipa_after_text": w14_after,
                 "radio_text": "uim(slots=2,pres=0x1,ready=0x1,obs=2) sub0(reg=1,srv=2,rat=LTE,endc=0/0,obs=4) sub1(reg=0,srv=0,rat=NONE) sig(obs=3,lte=1:-94/-10/11.5,nr=0:na,bars=3)",
+            },
+        },
+        "e2e-live-v58w15b-ssh-probe-pass": {
+            "expect_pass": True,
+            "kwargs": {
+                **base_kw,
+                "bb_text": w15b_fx["bb"],
+                "qmi_text": w15b_fx["qmi"],
+                "ipa_before_text": w15b_fx["ipa"],
+                "ipa_after_text": w15b_after,
+                "radio_text": "uim(slots=2,pres=0x0,ready=0x0,obs=0) sub0(reg=1,srv=2,rat=LTE,endc=0/0,obs=4) sub1(reg=0,srv=0,rat=NONE) sig(obs=5,lte=1:-86/-10/14.0,nr=0:na,bars=3)",
+                "ifconfig_pdp0_text": if_pdp0_w15b,
+                "ping_text": ssh_probe_ok,
+                "ping_target": "223.5.5.5",
+                "ping_ip_family": 4,
+                "probe_method": "ssh_bind_if",
+                "probe_port": 443,
+                "tools_detected": ["date", "ssh"],
+            },
+        },
+        "e2e-live-python3-ip-bound-if-pass": {
+            "expect_pass": True,
+            "kwargs": {
+                **base_kw,
+                "ping_text": py_probe_ok,
+                "ping_target": "223.5.5.5",
+                "ping_ip_family": 4,
+                "probe_method": "python3_ip_bound_if",
+                "probe_port": 443,
+                "tools_detected": ["date", "python3", "ssh"],
+            },
+        },
+        "e2e-live-curl-interface-pass": {
+            "expect_pass": True,
+            "kwargs": {
+                **base_kw,
+                "ping_text": curl_probe_ok,
+                "ping_target": "223.5.5.5",
+                "ping_ip_family": 4,
+                "probe_method": "curl_interface",
+                "probe_port": 443,
+                "tools_detected": ["curl", "date", "ssh"],
             },
         },
         "e2e-fail-pdp0-ping-loss": {
@@ -4724,6 +5142,8 @@ def run_live_cellular_e2e(
     *,
     target: str | None = None,
     ping_count: int = 3,
+    probe_method: str = "auto",
+    tcp_port: int | None = None,
     max_rtt_ms: float = 250.0,
     max_loss_pct: float = 34.0,
     timeout_s: int = 30,
@@ -4742,6 +5162,10 @@ def run_live_cellular_e2e(
     max_r = _validate_com7_retries(retries)
     if ping_count < 1 or ping_count > 10:
         raise ValueError(f"e2e_ping_count_out_of_range(1..10, got={ping_count})")
+    if probe_method not in VALID_E2E_PROBE_METHODS:
+        raise ValueError(f"e2e_probe_method_invalid({probe_method!r})")
+    if tcp_port is not None:
+        _validate_e2e_tcp_port(tcp_port)
     if target is not None:
         assert_cellular_e2e_target(target)
 
@@ -4795,28 +5219,158 @@ def run_live_cellular_e2e(
     _, ns_v6 = _erun(["/usr/sbin/netstat", "-rn", "-f", "inet6"])
 
     pdp0_pre = parse_ifconfig_iface(if_pdp0, "pdp_ip0")
-    ping_out = ""
+    rc_disc, disc_out = _erun(["/var/jb/usr/bin/sh", "-c", E2E_TOOL_DISCOVERY_SH])
+    discovered_tools, date_ms_ok = parse_e2e_tool_discovery(disc_out if rc_disc == 0 else "")
+    tools_detected = sorted(discovered_tools.keys())
+
+    # Determine address family & local source bind IP on pdp_ip0 (keeps en0 Wi-Fi 100% untouched)
     chosen_target = target or DEFAULT_E2E_TARGETS_V4[0]
     chosen_fam = 4
+    bind_ip: str | None = None
     if target is not None:
         chosen_fam = assert_cellular_e2e_target(target)
-        argv_p = (
-            ["/sbin/ping", "-b", "pdp_ip0", "-c", str(ping_count), "-i", "0.3", "-W", "2000", target]
-            if chosen_fam == 4
-            else ["/sbin/ping6", "-b", "pdp_ip0", "-c", str(ping_count), "-i", "0.3", target]
-        )
-        _, ping_out = _erun(argv_p)
+        if chosen_fam == 4 and pdp0_pre["ipv4_addrs"]:
+            bind_ip = pdp0_pre["ipv4_addrs"][0]
+        elif chosen_fam == 6 and pdp0_pre["ipv6_global_addrs"]:
+            bind_ip = pdp0_pre["ipv6_global_addrs"][0]
     elif pdp0_pre["ipv4_addrs"]:
         chosen_fam = 4
-        for cand_t in DEFAULT_E2E_TARGETS_V4:
-            chosen_target = cand_t
-            _, ping_out = _erun(["/sbin/ping", "-b", "pdp_ip0", "-c", str(ping_count), "-i", "0.3", "-W", "2000", cand_t])
-            if parse_darwin_ping(ping_out, cand_t)["rx_pkts"] >= 1:
-                break
+        bind_ip = pdp0_pre["ipv4_addrs"][0]
     elif pdp0_pre["ipv6_global_addrs"]:
         chosen_fam = 6
         chosen_target = DEFAULT_E2E_TARGETS_V6[0]
-        _, ping_out = _erun(["/sbin/ping6", "-b", "pdp_ip0", "-c", str(ping_count), "-i", "0.3", chosen_target])
+        bind_ip = pdp0_pre["ipv6_global_addrs"][0]
+
+    def _run_icmp_tier() -> tuple[str, str, int | None, str]:
+        ping_key = "ping6" if chosen_fam == 6 else "ping"
+        default_bin = "/sbin/ping6" if chosen_fam == 6 else "/sbin/ping"
+        allowed_bins = E2E_ALLOWED_PING6_BINS if chosen_fam == 6 else E2E_ALLOWED_PING_BINS
+        cand_bin = discovered_tools.get(ping_key, default_bin)
+        if cand_bin not in allowed_bins:
+            cand_bin = default_bin
+        tgts = [target] if target is not None else list(DEFAULT_E2E_TARGETS_V6 if chosen_fam == 6 else DEFAULT_E2E_TARGETS_V4)
+        last_out = ""
+        last_tgt = tgts[0]
+        for cand_t in tgts:
+            last_tgt = cand_t
+            argv_p = (
+                [cand_bin, "-b", "pdp_ip0", "-c", str(ping_count), "-i", "0.3", "-W", "2000", cand_t]
+                if chosen_fam == 4
+                else [cand_bin, "-b", "pdp_ip0", "-c", str(ping_count), "-i", "0.3", cand_t]
+            )
+            _, out_p = _erun(argv_p)
+            last_out = out_p
+            if parse_cellular_probe_output(out_p, cand_t, method="icmp_ping")["rx_pkts"] >= 1:
+                return out_p, cand_t, None, "icmp_ping"
+        return last_out, last_tgt, None, "icmp_ping"
+
+    def _tcp_candidates() -> list[tuple[str, int]]:
+        if target is not None:
+            ports = [tcp_port] if tcp_port is not None else [443, 53, 80]
+            return [(target, p) for p in ports]
+        base = list(DEFAULT_E2E_TCP_TARGETS_V6 if chosen_fam == 6 else DEFAULT_E2E_TCP_TARGETS_V4)
+        if tcp_port is not None:
+            return [(h, tcp_port) for h, _ in base]
+        return base
+
+    def _run_python3_tier() -> tuple[str, str, int | None, str]:
+        py_bin = discovered_tools.get("python3", "/var/jb/usr/bin/python3")
+        if py_bin not in E2E_ALLOWED_PYTHON_BINS:
+            py_bin = "/var/jb/usr/bin/python3"
+        last_out, last_t, last_p = "", chosen_target, tcp_port or 443
+        for cand_t, cand_p in _tcp_candidates():
+            last_t, last_p = cand_t, cand_p
+            code = build_e2e_python_probe_code(cand_t, cand_p, chosen_fam, ping_count)
+            _, out_p = _erun([py_bin, "-c", code])
+            last_out = out_p
+            if parse_cellular_probe_output(out_p, cand_t, method="python3_ip_bound_if", port=cand_p)["rx_pkts"] >= 1:
+                return out_p, cand_t, cand_p, "python3_ip_bound_if"
+        return last_out, last_t, last_p, "python3_ip_bound_if"
+
+    def _run_curl_tier() -> tuple[str, str, int | None, str]:
+        c_bin = discovered_tools.get("curl", "/var/jb/usr/bin/curl")
+        if c_bin not in E2E_ALLOWED_CURL_BINS:
+            c_bin = "/var/jb/usr/bin/curl"
+        last_out, last_t, last_p = "", chosen_target, tcp_port or 443
+        for cand_t, cand_p in _tcp_candidates():
+            last_t, last_p = cand_t, cand_p
+            argv_c = build_e2e_curl_argv(c_bin, cand_t, cand_p, chosen_fam)
+            lines_c: list[str] = []
+            for _ in range(ping_count):
+                _, out_c = _erun(argv_c)
+                for ln in sanitize_serial_text(out_c).splitlines():
+                    if ln.strip().startswith("CURL_CONNECT_S:"):
+                        lines_c.append(ln.strip())
+            comb = "\n".join(lines_c) + ("\n" if lines_c else "")
+            last_out = comb
+            if parse_cellular_probe_output(comb, cand_t, method="curl_interface", port=cand_p)["rx_pkts"] >= 1:
+                return comb, cand_t, cand_p, "curl_interface"
+        return last_out, last_t, last_p, "curl_interface"
+
+    def _run_ssh_tier() -> tuple[str, str, int | None, str]:
+        s_bin = discovered_tools.get("ssh", "/var/jb/usr/bin/ssh")
+        if s_bin not in E2E_ALLOWED_SSH_BINS:
+            s_bin = "/var/jb/usr/bin/ssh"
+        last_out, last_t, last_p = "", chosen_target, tcp_port or 443
+        for cand_t, cand_p in _tcp_candidates():
+            last_t, last_p = cand_t, cand_p
+            if date_ms_ok:
+                sh_code = build_e2e_ssh_probe_sh(s_bin, cand_t, cand_p, chosen_fam, ping_count, bind_ip=bind_ip, date_ms_ok=True)
+                _, out_s = _erun(["/var/jb/usr/bin/sh", "-c", sh_code])
+                comb = out_s
+            else:
+                # Fallback when coreutils `date +%s%3N` is unavailable: time each single probe cleanly
+                lines_s: list[str] = []
+                single_sh = build_e2e_ssh_probe_sh(s_bin, cand_t, cand_p, chosen_fam, 1, bind_ip=bind_ip, date_ms_ok=False)
+                for idx_s in range(1, ping_count + 1):
+                    t0_s = time.monotonic()
+                    _, out_1 = _erun(["/var/jb/usr/bin/sh", "-c", single_sh])
+                    dt_ms = round((time.monotonic() - t0_s) * 1000.0, 2)
+                    ok_s = "ok=1" in out_1
+                    lines_s.append(f"SSH_PROBE seq={idx_s} ok={1 if ok_s else 0} rtt_ms={dt_ms if ok_s else -1}")
+                comb = "\n".join(lines_s) + "\n"
+            last_out = comb
+            if parse_cellular_probe_output(comb, cand_t, method="ssh_bind_if", port=cand_p)["rx_pkts"] >= 1:
+                return comb, cand_t, cand_p, "ssh_bind_if"
+        return last_out, last_t, last_p, "ssh_bind_if"
+
+    # Build tier order: if discovery succeeded, only invoke binaries actually present on device (zero wasted ENOENTs!)
+    if probe_method != "auto":
+        tier_order = [probe_method]
+    elif discovered_tools:
+        tier_order = []
+        ping_key = "ping6" if chosen_fam == 6 else "ping"
+        if ping_key in discovered_tools:
+            tier_order.append("ping")
+        if "python3" in discovered_tools:
+            tier_order.append("python3")
+        if "curl" in discovered_tools:
+            tier_order.append("curl")
+        if "ssh" in discovered_tools:
+            tier_order.append("ssh")
+        if not tier_order:
+            tier_order = ["ping", "python3", "curl", "ssh"]
+    else:
+        # Discovery skipped/unsupported (e.g. minimal mock): try ping first, then auto-cascade if unexecuted
+        tier_order = ["ping", "python3", "curl", "ssh"]
+
+    ping_out = ""
+    chosen_port: int | None = None
+    chosen_method = "none_available"
+    tier_runners = {
+        "ping": _run_icmp_tier,
+        "python3": _run_python3_tier,
+        "curl": _run_curl_tier,
+        "ssh": _run_ssh_tier,
+    }
+    if pdp0_pre["ipv4_addrs"] or pdp0_pre["ipv6_global_addrs"] or target is not None:
+        for tier in tier_order:
+            t_out, t_tgt, t_port, t_meth = tier_runners[tier]()
+            parsed_t = parse_cellular_probe_output(t_out, t_tgt, method=t_meth, port=t_port)
+            if parsed_t["tx_pkts"] >= 1:
+                ping_out, chosen_target, chosen_port, chosen_method = t_out, t_tgt, t_port, t_meth
+                if parsed_t["rx_pkts"] >= 1:
+                    break
 
     _, ipa_after = _sread("hw.nx789j_ipa_stats")
     _, en0_after = _erun(["/sbin/ifconfig", "en0"])
@@ -4841,6 +5395,9 @@ def run_live_cellular_e2e(
         ping_text=ping_out,
         ping_target=chosen_target,
         ping_ip_family=chosen_fam,
+        probe_method=chosen_method,
+        probe_port=chosen_port,
+        tools_detected=tools_detected,
         max_rtt_ms=max_rtt_ms,
         max_loss_pct=max_loss_pct,
     )
@@ -4854,7 +5411,7 @@ def run_live_cellular_e2e(
         pr = res["pdp0_data_plane"]["probe"]
         print(
             f"BASEBAND_CELLULAR_E2E_{res['status']} checks={res['checks_passed']}/{res['checks_passed'] + res['checks_failed']} "
-            f"rat={sim['rat']} rtt={pr['rtt_avg_ms']}ms loss={pr['loss_pct']}% wifi_ok={res['pdp0_data_plane']['wifi_en0_uninterrupted']}"
+            f"rat={sim['rat']} method={pr.get('method')} rtt={pr['rtt_avg_ms']}ms loss={pr['loss_pct']}% wifi_ok={res['pdp0_data_plane']['wifi_en0_uninterrupted']}"
         )
     return 0 if res["overall_pass"] else 2
 
@@ -5609,7 +6166,9 @@ def main() -> int:
     ap.add_argument("--offline-fixture", choices=fixture_choices)
     ap.add_argument("--live-cellular-e2e", type=str, metavar="COM7", help="Automated readonly COM7 4G/5G + VoLTE/IMS E2E verifier (zero Wi-Fi disruption, zero LUN 5 writes)")
     ap.add_argument("--e2e-target", type=str, default=None, help="Optional IPv4/IPv6 literal probe target for --live-cellular-e2e (default 223.5.5.5)")
-    ap.add_argument("--e2e-ping-count", type=int, default=3, help="ICMP echo count (1..10) for --live-cellular-e2e pdp_ip0 probe (default 3)")
+    ap.add_argument("--e2e-ping-count", type=int, default=3, help="Probe count (1..10) for --live-cellular-e2e pdp_ip0 connectivity & RTT (default 3)")
+    ap.add_argument("--e2e-probe-method", choices=VALID_E2E_PROBE_METHODS, default="auto", help="pdp_ip0 probe backend (default auto: ping -> python3 IP_BOUND_IF -> curl -> ssh -b/-B)")
+    ap.add_argument("--e2e-tcp-port", type=int, default=None, help="Optional TCP port (1..65535) for python3/curl/ssh pdp_ip0 probes (default 443/53 auto)")
     ap.add_argument("--e2e-max-rtt-ms", type=float, default=250.0, help="Max allowed avg RTT in ms for --live-cellular-e2e (default 250.0)")
     ap.add_argument("--e2e-max-loss-pct", type=float, default=34.0, help="Max allowed packet loss pct for --live-cellular-e2e (default 34.0)")
     ap.add_argument("--compare", nargs=2, type=Path, metavar=("BASE_JSON", "CUR_JSON"), help="Read-only cross-wave regression comparison")
@@ -5666,6 +6225,8 @@ def main() -> int:
             args.json,
             target=args.e2e_target,
             ping_count=args.e2e_ping_count,
+            probe_method=args.e2e_probe_method,
+            tcp_port=args.e2e_tcp_port,
             max_rtt_ms=args.e2e_max_rtt_ms,
             max_loss_pct=args.e2e_max_loss_pct,
             timeout_s=args.timeout,
