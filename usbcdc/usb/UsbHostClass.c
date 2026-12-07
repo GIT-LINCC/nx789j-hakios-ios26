@@ -230,11 +230,11 @@ qusb_uac2_parse_config(struct qusb_uac2_dev *dev, uint8_t slot,
 	int cur_alt_idx = -1;
 	bool found_ac = false;
 
-	uint16_t off = 0u;
-	while (off + 2u <= cfg_len) {
+	uint32_t off = 0u;
+	while (off + 2u <= (uint32_t)cfg_len) {
 		uint8_t blen = cfg[off];
 		uint8_t btype = cfg[off + 1u];
-		if (blen < 2u || (uint32_t)off + blen > cfg_len) {
+		if (blen < 2u || off + (uint32_t)blen > (uint32_t)cfg_len) {
 			break;
 		}
 		if (btype == QUSB_DESC_INTERFACE && blen >= 9u) {
@@ -310,7 +310,7 @@ qusb_uac2_parse_config(struct qusb_uac2_dev *dev, uint8_t slot,
 				}
 			}
 		}
-		off = (uint16_t)(off + blen);
+		off += (uint32_t)blen;
 	}
 
 	if (!found_ac || dev->alt_count == 0u) {
@@ -468,9 +468,9 @@ qusb_uac2_pacer_update_feedback(struct qusb_uac2_pacer *p, const uint8_t *fb_byt
 	}
 	/* Sanity-clamp feedback within +/- 5% of nominal to reject corrupt packets */
 	if (q16_16 > 0u && p->uframes_per_sec > 0u && p->sample_rate_hz > 0u) {
-		uint32_t nominal = (uint32_t)(((uint64_t)p->sample_rate_hz << 16) / p->uframes_per_sec);
-		uint32_t margin = nominal / 20u;
-		if (q16_16 + margin >= nominal && q16_16 <= nominal + margin) {
+		uint64_t nominal = ((uint64_t)p->sample_rate_hz << 16) / p->uframes_per_sec;
+		uint64_t margin = nominal / 20ULL;
+		if ((uint64_t)q16_16 + margin >= nominal && (uint64_t)q16_16 <= nominal + margin) {
 			p->feedback_q16_16 = q16_16;
 		}
 	}
@@ -536,11 +536,11 @@ qusb_hid_parse_config(struct qusb_hid_dev *dev, uint8_t slot, uint16_t vid, uint
 	dev->gp_deadzone = 2048;
 
 	bool in_hid = false;
-	uint16_t off = 0u;
-	while (off + 2u <= cfg_len) {
+	uint32_t off = 0u;
+	while (off + 2u <= (uint32_t)cfg_len) {
 		uint8_t blen = cfg[off];
 		uint8_t btype = cfg[off + 1u];
-		if (blen < 2u || (uint32_t)off + blen > cfg_len) {
+		if (blen < 2u || off + (uint32_t)blen > (uint32_t)cfg_len) {
 			break;
 		}
 		if (btype == QUSB_DESC_INTERFACE && blen >= 9u) {
@@ -586,7 +586,7 @@ qusb_hid_parse_config(struct qusb_hid_dev *dev, uint8_t slot, uint16_t vid, uint
 				}
 			}
 		}
-		off = (uint16_t)(off + blen);
+		off += (uint32_t)blen;
 	}
 	return dev->bound ? 0 : -ENODEV;
 }
@@ -672,28 +672,31 @@ qusb_hid_parse_report_desc(struct qusb_hid_dev *dev, const uint8_t *rdesc, uint1
 	uint16_t usage_max = 0u;
 	bool     has_usage_range = false;
 
-	uint16_t pos = 0u;
-	while (pos < rlen) {
+	uint32_t pos = 0u;
+	while (pos < (uint32_t)rlen) {
 		uint8_t b0 = rdesc[pos++];
 		if (b0 == 0xfeu) { /* Long item */
-			if (pos + 2u > rlen) {
+			if (pos + 2u > (uint32_t)rlen) {
 				break;
 			}
 			uint8_t dsz = rdesc[pos];
-			pos = (uint16_t)(pos + 2u + dsz);
+			if (pos + 2u + (uint32_t)dsz > (uint32_t)rlen) {
+				break;
+			}
+			pos += 2u + (uint32_t)dsz;
 			continue;
 		}
 		uint8_t sz = b0 & 0x03u;
 		if (sz == 3u) {
 			sz = 4u;
 		}
-		if ((uint32_t)pos + sz > rlen) {
+		if (pos + (uint32_t)sz > (uint32_t)rlen) {
 			break;
 		}
 		uint8_t itype = (b0 >> 2) & 0x03u;
 		uint8_t itag = (b0 >> 4) & 0x0fu;
 		const uint8_t *dp = rdesc + pos;
-		pos = (uint16_t)(pos + sz);
+		pos += (uint32_t)sz;
 
 		if (itype == 1u) { /* Global */
 			switch (itag) {
@@ -722,7 +725,8 @@ qusb_hid_parse_report_desc(struct qusb_hid_dev *dev, const uint8_t *rdesc, uint1
 				bool is_const = (flags & 0x01u) != 0u;
 				bool is_rel = (flags & 0x04u) != 0u;
 				if (!is_const && report_size > 0u && report_size <= 32u) {
-					for (uint32_t i = 0u; i < report_count; i++) {
+					uint32_t cap_cnt = (report_count <= 4096u) ? report_count : 4096u;
+					for (uint32_t i = 0u; i < cap_cnt; i++) {
 						if (dev->field_count < QUSB_HID_MAX_FIELDS) {
 							struct qusb_hid_field *f = &dev->fields[dev->field_count++];
 							f->usage_page = usage_page;
@@ -742,11 +746,17 @@ qusb_hid_parse_report_desc(struct qusb_hid_dev *dev, const uint8_t *rdesc, uint1
 							f->logical_min = logical_min;
 							f->logical_max = logical_max;
 							f->is_relative = is_rel;
+							bit_cursor = (uint16_t)(bit_cursor + report_size);
+						} else {
+							uint32_t rem = cap_cnt - i;
+							bit_cursor = (uint16_t)(bit_cursor + (rem * report_size));
+							break;
 						}
-						bit_cursor = (uint16_t)(bit_cursor + report_size);
 					}
 				} else {
-					bit_cursor = (uint16_t)(bit_cursor + report_size * report_count);
+					uint32_t cap_cnt = (report_count <= 4096u) ? report_count : 4096u;
+					uint32_t cap_sz = (report_size <= 1024u) ? report_size : 1024u;
+					bit_cursor = (uint16_t)(bit_cursor + (cap_sz * cap_cnt));
 				}
 			} else if (itag == 0xau) { /* Collection */
 				if (usage_page == 0x01u && local_usage_n > 0u) {
@@ -889,7 +899,7 @@ hat_to_dpad_bits(uint8_t hat)
 static uint32_t
 extract_bits_le(const uint8_t *buf, uint32_t len, uint16_t bit_off, uint8_t bit_sz)
 {
-	if (bit_sz == 0u || bit_sz > 32u || (uint32_t)bit_off + bit_sz > len * 8u) {
+	if (bit_sz == 0u || bit_sz > 32u || (uint64_t)bit_off + (uint64_t)bit_sz > (uint64_t)len * 8ULL) {
 		return 0u;
 	}
 	uint32_t val = 0u;
@@ -1019,11 +1029,11 @@ qusb_msc_parse_config(struct qusb_msc_dev *dev, uint8_t slot,
 	dev->allow_write = false; /* Default read-only safety */
 
 	bool in_msc = false;
-	uint16_t off = 0u;
-	while (off + 2u <= cfg_len) {
+	uint32_t off = 0u;
+	while (off + 2u <= (uint32_t)cfg_len) {
 		uint8_t blen = cfg[off];
 		uint8_t btype = cfg[off + 1u];
-		if (blen < 2u || (uint32_t)off + blen > cfg_len) {
+		if (blen < 2u || off + (uint32_t)blen > (uint32_t)cfg_len) {
 			break;
 		}
 		if (btype == QUSB_DESC_INTERFACE && blen >= 9u) {
@@ -1050,7 +1060,7 @@ qusb_msc_parse_config(struct qusb_msc_dev *dev, uint8_t slot,
 				dev->bound = true;
 			}
 		}
-		off = (uint16_t)(off + blen);
+		off += (uint32_t)blen;
 	}
 	return dev->bound ? 0 : -ENODEV;
 }
@@ -1250,7 +1260,11 @@ qusb_msc_probe(struct qusb_hc_ctx *ctx)
 		if (rc != 0) {
 			return rc;
 		}
-		ctx->msc.total_blocks = rd_be64(cap16 + 0u) + 1ULL;
+		uint64_t last_lba64 = rd_be64(cap16 + 0u);
+		if (last_lba64 == UINT64_MAX) {
+			return -EIO;
+		}
+		ctx->msc.total_blocks = last_lba64 + 1ULL;
 		ctx->msc.block_size = rd_be32(cap16 + 8u);
 		ctx->msc.use_16byte_cmds = true;
 	} else {
@@ -1276,7 +1290,7 @@ qusb_msc_read_blocks(struct qusb_hc_ctx *ctx, uint64_t lba, uint16_t count,
 		return -EINVAL;
 	}
 	uint64_t xfer = (uint64_t)count * (uint64_t)ctx->msc.block_size;
-	if (xfer > buf_len || lba + count > ctx->msc.total_blocks) {
+	if (xfer > buf_len || lba > ctx->msc.total_blocks || (uint64_t)count > ctx->msc.total_blocks - lba) {
 		return -EINVAL;
 	}
 
@@ -1317,7 +1331,7 @@ qusb_msc_write_blocks(struct qusb_hc_ctx *ctx, uint64_t lba, uint16_t count,
 		return -EINVAL;
 	}
 	uint64_t xfer = (uint64_t)count * (uint64_t)ctx->msc.block_size;
-	if (xfer > buf_len || lba + count > ctx->msc.total_blocks || lba > 0xffffffffULL) {
+	if (xfer > buf_len || lba > ctx->msc.total_blocks || (uint64_t)count > ctx->msc.total_blocks - lba || lba > 0xffffffffULL) {
 		return -EINVAL;
 	}
 	uint8_t cdb[10];
@@ -1387,13 +1401,18 @@ qusb_msc_parse_gpt(const uint8_t *hdr_lba1, uint32_t hdr_len,
 	if (entry_sz < 128u || entry_sz > 512u || num_entries == 0u) {
 		return -EINVAL;
 	}
+	uint32_t max_in_buf = entries_len / entry_sz;
+	uint32_t scan_entries = (num_entries < max_in_buf) ? num_entries : max_in_buf;
+	if (scan_entries > 1024u) {
+		scan_entries = 1024u;
+	}
 	uint8_t n = 0u;
-	for (uint32_t i = 0u; i < num_entries && n < cap; i++) {
-		uint32_t off = i * entry_sz;
-		if (off + 128u > entries_len) {
+	for (uint32_t i = 0u; i < scan_entries && n < cap; i++) {
+		uint64_t off = (uint64_t)i * (uint64_t)entry_sz;
+		if (off + 128ULL > (uint64_t)entries_len) {
 			break;
 		}
-		const uint8_t *e = entries_buf + off;
+		const uint8_t *e = entries_buf + (size_t)off;
 		/* Skip unused entries (all-zero Type GUID) */
 		uint8_t nonzero = 0u;
 		for (uint32_t k = 0u; k < 16u; k++) {
@@ -1404,7 +1423,7 @@ qusb_msc_parse_gpt(const uint8_t *hdr_lba1, uint32_t hdr_len,
 		}
 		uint64_t first_lba = rd_le64(e + 32u);
 		uint64_t last_lba = rd_le64(e + 40u);
-		if (last_lba < first_lba) {
+		if (last_lba < first_lba || (first_lba == 0ULL && last_lba == UINT64_MAX)) {
 			continue;
 		}
 		out[n].index = (uint8_t)(i + 1u);

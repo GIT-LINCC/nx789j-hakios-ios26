@@ -36,6 +36,7 @@ SCHEMA_VERSION = "nx789j.usbnfc.verify.v1"
 SERIES_SCHEMA_VERSION = "nx789j.usbnfc.series.v1"
 SERIAL_SCHEMA_VERSION = "nx789j.usbnfc.serial.v1"
 DIFF_SCHEMA_VERSION = "nx789j.usbnfc.diff.v1"
+TREND_SCHEMA_VERSION = "nx789j.usbnfc.trend.v1"
 BUNDLE_SCHEMA_VERSION = "nx789j.usbnfc.bundle.v1"
 BUNDLE_VERIFY_SCHEMA_VERSION = "nx789j.usbnfc.bundle_verify.v1"
 
@@ -702,6 +703,28 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
                     "level=1(mild) batt_c=36.5 health=1 dark=0 chg=1 cap_ma=6000 "
                     "icl_ma=500 live_ma=494 adsp_throt=1 over_ma=0 trans=1 pmic_wr=0"
                 ),
+                "hw.nx789j_nfc_stats": (
+                    "chip=none addr=0x0 pwr=0 nci=0 poll=0 ver=0x0 mfr=0x0 max_ctrl=0 "
+                    "irq=0 clkreq=0 feat=0x0 tx=0 rx=0 i2c_err=0 tags=0 err=0"
+                ),
+            }),
+            True,
+            None,
+        ),
+        "live-nx789j-v58w8-otg-ready": (
+            mk(**{
+                "hw.nx789j_nfc_probe": "sda=0 scl=0 ven=0 clkreq=0 irq=0 egpio=0xf sn300_ack=0 st21_ack=0 hint=none i2c_wr=0",
+                "hw.nx789j_usb_drd_stats": base_drd.replace("cc=1 gpio61=0", "cc=2 gpio61=1"),
+                "hw.nx789j_usb_pd_stats": pd_pps,
+                "hw.nx789j_usb_pd_caps": (
+                    "PDO1:FIX 5000mV 3000mA; PDO2:FIX 9000mV 3000mA; PDO3:FIX 20000mV 5000mA; "
+                    "PDO4:PPS 3300-21000mV 5000mA; PDO5:AVS 15000-28000mV 140W"
+                ),
+                "hw.nx789j_usb_xhci_stats": (
+                    "running=0 halted=1 dma_contig=1 gsnpsid_ok=1 otg_preflight=ready "
+                    "ports=0 active_slots=0 noop=0 msc=0 msc_ro=1 hid=0 uac2=0 usb2_lpm=0 pmic_wr=0 err=0"
+                ),
+                "hw.nx789j_chg_thermal": therm_pps,
                 "hw.nx789j_nfc_stats": (
                     "chip=none addr=0x0 pwr=0 nci=0 poll=0 ver=0x0 mfr=0x0 max_ctrl=0 "
                     "irq=0 clkreq=0 feat=0x0 tx=0 rx=0 i2c_err=0 tags=0 err=0"
@@ -1840,8 +1863,170 @@ def compare_verdicts(
     }
 
 
+def _svg_trend_chart(rows: list[dict[str, Any]]) -> str:
+    """Pure offline inline SVG multi-wave evolution chart (PD Max W + Battery Peak C; zero external URLs)."""
+    if not rows:
+        return ""
+    w, h, pad = 640, 180, 36
+    n = len(rows)
+    powers = [float(r["pd_max_w"]) if r.get("pd_max_w") is not None else 0.0 for r in rows]
+    temps = [float(r["batt_c_max"]) if r.get("batt_c_max") is not None else 30.0 for r in rows]
+    p_hi = max(max(powers), 30.0)
+    t_lo, t_hi = min(min(temps), 20.0), max(max(temps), 50.0)
+    t_span = max(t_hi - t_lo, 5.0)
+
+    def x_at(i: int) -> float:
+        return pad + (w - 2 * pad) * (i / max(n - 1, 1))
+
+    p_pts = " ".join(f"{x_at(i):.1f},{h - pad - (h - 2 * pad) * (p / p_hi):.1f}" for i, p in enumerate(powers))
+    t_pts = " ".join(f"{x_at(i):.1f},{h - pad - (h - 2 * pad) * ((t - t_lo) / t_span):.1f}" for i, t in enumerate(temps))
+    dots = "".join(
+        f'<circle cx="{x_at(i):.1f}" cy="{h - pad - (h - 2 * pad) * (powers[i] / p_hi):.1f}" r="3.5" fill="#22c55e"/>'
+        f'<text x="{x_at(i):.1f}" y="{h - 10}" text-anchor="middle" fill="#94a3b8" font-size="10">{html.escape(str(rows[i]["wave"])[:12])}</text>'
+        for i in range(n)
+    )
+    return (
+        f'<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" '
+        'style="background:#0f172a;border:1px solid #334155;border-radius:8px">'
+        f'<line x1="{pad}" y1="{h - pad}" x2="{w - pad}" y2="{h - pad}" stroke="#475569" stroke-width="1"/>'
+        f'<polyline fill="none" stroke="#22c55e" stroke-width="2.5" points="{p_pts}"/>'
+        f'<polyline fill="none" stroke="#f97316" stroke-width="2" stroke-dasharray="4 3" points="{t_pts}"/>'
+        f'{dots}'
+        f'<text x="{pad}" y="18" fill="#22c55e" font-size="11">PD Max Power (W): {int(min(powers))}..{int(max(powers))}W</text>'
+        f'<text x="275" y="18" fill="#f97316" font-size="11">Peak Batt Temp (C): {min(temps):.1f}..{max(temps):.1f}C</text>'
+        f'<text x="{w - 115}" y="18" fill="#94a3b8" font-size="11">Waves: {n}</text>'
+        "</svg>"
+    )
+
+
+def compute_usbnfc_trend(
+    snapshots: list[tuple[str, dict[str, Any]]],
+    *,
+    max_temp_rise_c: float = 3.0,
+) -> dict[str, Any]:
+    """Compute multi-wave read-only USB-C/PD/xHCI/NFC evolution trend (schema nx789j.usbnfc.trend.v1)."""
+    if len(snapshots) < 2:
+        raise ValueError("compute_usbnfc_trend requires at least 2 wave snapshots")
+    rows: list[dict[str, Any]] = []
+    for label, obj in snapshots:
+        m = _extract_compare_metrics(obj)
+        rows.append({
+            "wave": str(label),
+            "schema": m["schema"],
+            "verdict": m["verdict"],
+            "checks_passed": m["checks_passed"],
+            "assertions_total": m["assertions_total"],
+            "usb2_lpm": m["usb2_lpm"],
+            "pmic_wr": m["pmic_wr"],
+            "nfc_i2c_wr": m["nfc_i2c_wr"],
+            "com6_com7_intact": m["com6_com7_intact"],
+            "pd_max_w": m["pd_max_w"],
+            "pd_caps_count": m["pd_caps_count"],
+            "pps_pdo_count": m["pps_pdo_count"],
+            "epr_avs_count": m["epr_avs_count"],
+            "xhci_dma_contig": m["xhci_dma_contig"],
+            "xhci_otg_preflight": m["xhci_otg_preflight"],
+            "thermal_level_max": m["thermal_level_max"],
+            "cap_ma_min": m["cap_ma_min"],
+            "batt_c_max": m["batt_c_max"],
+        })
+
+    step_diffs: list[dict[str, Any]] = []
+    all_regs: list[dict[str, Any]] = []
+    all_imps: list[dict[str, Any]] = []
+
+    for idx in range(1, len(snapshots)):
+        b_lbl, b_obj = snapshots[idx - 1]
+        c_lbl, c_obj = snapshots[idx]
+        d = compare_verdicts(b_obj, c_obj, base_label=b_lbl, cur_label=c_lbl, max_temp_rise_c=max_temp_rise_c)
+        step_regs = list(d["regressions"])
+        step_imps = list(d["improvements"])
+        r_prev, r_cur = rows[idx - 1], rows[idx]
+        if r_prev["verdict"] != "PASS" and r_cur["verdict"] == "PASS":
+            step_imps.append({"code": "VERDICT_RECOVERED", "detail": f"{b_lbl}->{c_lbl}: {r_prev['verdict']}->PASS"})
+        if r_cur["checks_passed"] > r_prev["checks_passed"]:
+            step_imps.append({
+                "code": "ASSERTIONS_EXPANDED",
+                "detail": f"{b_lbl}->{c_lbl}: checks_passed {r_prev['checks_passed']}->{r_cur['checks_passed']}",
+            })
+        for reg in step_regs:
+            all_regs.append({"step": f"{b_lbl}->{c_lbl}", **reg})
+        for imp in step_imps:
+            all_imps.append({"step": f"{b_lbl}->{c_lbl}", **imp})
+        step_diffs.append({
+            "from": b_lbl,
+            "to": c_lbl,
+            "status": "REGRESSED" if step_regs else ("IMPROVED" if step_imps else "UNCHANGED"),
+            "verdict": "FAIL" if step_regs else "PASS",
+            "regression_count": len(step_regs),
+            "improvement_count": len(step_imps),
+            "failed_codes": sorted({r["code"] for r in step_regs}),
+        })
+
+    # Global trajectory redline checks across all waves
+    zero_lpm_all = all((r["usb2_lpm"] or 0) == 0 for r in rows)
+    zero_pmic_all = all((r["pmic_wr"] or 0) == 0 for r in rows)
+    zero_i2c_all = all((r["nfc_i2c_wr"] or 0) == 0 for r in rows)
+    com6_all = all(r["com6_com7_intact"] is not False for r in rows)
+    waves_pass = sum(1 for r in rows if r["verdict"] == "PASS")
+    waves_fail = len(rows) - waves_pass
+
+    checks: list[dict[str, Any]] = [
+        {"code": "TREND_ZERO_REGRESSIONS", "ok": len(all_regs) == 0, "detail": f"regressions={len(all_regs)}"},
+        {"code": "TREND_ZERO_USB2_LPM", "ok": zero_lpm_all, "detail": f"zero_lpm_all={zero_lpm_all}"},
+        {"code": "TREND_ZERO_PMIC_WRITES", "ok": zero_pmic_all, "detail": f"zero_pmic_all={zero_pmic_all}"},
+        {"code": "TREND_ZERO_NFC_I2C_WRITES", "ok": zero_i2c_all, "detail": f"zero_i2c_all={zero_i2c_all}"},
+        {"code": "TREND_COM6_COM7_INTACT", "ok": com6_all, "detail": f"com6_com7_intact_all={com6_all}"},
+    ]
+    failed_codes = sorted({r["code"] for r in all_regs} | {c["code"] for c in checks if not c["ok"]})
+    has_reg = len(failed_codes) > 0
+    status = "REGRESSED" if has_reg else ("IMPROVED" if all_imps else "UNCHANGED")
+    verdict = "FAIL" if has_reg else "PASS"
+
+    p_vals = [r["pd_max_w"] for r in rows if r["pd_max_w"] is not None]
+    t_vals = [r["batt_c_max"] for r in rows if r["batt_c_max"] is not None]
+    summary = {
+        "waves_total": len(rows),
+        "waves_pass": waves_pass,
+        "waves_fail": waves_fail,
+        "first_wave": rows[0]["wave"],
+        "latest_wave": rows[-1]["wave"],
+        "pd_max_w_min": min(p_vals) if p_vals else None,
+        "pd_max_w_max": max(p_vals) if p_vals else None,
+        "batt_c_peak": max(t_vals) if t_vals else None,
+        "com6_com7_intact_all": com6_all,
+        "zero_lpm_all": zero_lpm_all,
+        "zero_pmic_wr_all": zero_pmic_all,
+        "zero_nfc_i2c_wr_all": zero_i2c_all,
+        "latest_otg_preflight": rows[-1]["xhci_otg_preflight"],
+    }
+    return {
+        "schema": TREND_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "trend",
+        "source": f"trend:{rows[0]['wave']}..{rows[-1]['wave']}({len(rows)})",
+        "status": status,
+        "verdict": verdict,
+        "overall_pass": not has_reg,
+        "waves_total": len(rows),
+        "regression_count": len(all_regs),
+        "improvement_count": len(all_imps),
+        "checks_passed": sum(1 for c in checks if c["ok"]),
+        "checks_failed": sum(1 for c in checks if not c["ok"]),
+        "checks_total": len(checks),
+        "failed_codes": failed_codes,
+        "failures": failed_codes,
+        "summary": summary,
+        "rows": rows,
+        "step_diffs": step_diffs,
+        "regressions": all_regs,
+        "improvements": all_imps,
+        "checks": checks,
+    }
+
+
 def render_report_md(verdict_obj: dict[str, Any]) -> str:
-    """Render pure-LF offline Markdown diagnostic report for single-shot, series, serial-log, or diff verdicts."""
+    """Render pure-LF offline Markdown diagnostic report for single-shot, series, serial-log, diff, or trend verdicts."""
     schema = verdict_obj.get("schema", "")
     verdict = verdict_obj.get("verdict", "UNKNOWN")
     source = verdict_obj.get("source", "")
@@ -1852,6 +2037,35 @@ def render_report_md(verdict_obj: dict[str, Any]) -> str:
         f"- **Verdict**: **{verdict}** (`readonly={verdict_obj.get('readonly')}`)",
         f"- **Source**: `{source}`",
     ]
+    if schema == TREND_SCHEMA_VERSION and isinstance(verdict_obj.get("rows"), list):
+        lines.extend([
+            f"- **Trend Status**: `{verdict_obj.get('status')}` (`waves={verdict_obj.get('waves_total', 0)}`, `regressions={verdict_obj.get('regression_count', 0)}`, `improvements={verdict_obj.get('improvement_count', 0)}`)",
+            "",
+            "## Multi-Wave USB-C / PD / xHCI / NFC Evolution",
+            "",
+            "| Wave | Verdict | Checks | PD Max W | PPS/AVS | OTG Preflight | LPM | PMIC WR | Batt Peak C |",
+            "| --- | --- | ---: | ---: | --- | --- | ---: | ---: | ---: |",
+        ])
+        for r in verdict_obj["rows"]:
+            lines.append(
+                f"| `{r['wave']}` | **{r['verdict']}** | {r['checks_passed']} | {r['pd_max_w']} | "
+                f"{r['pps_pdo_count']}/{r['epr_avs_count']} | `{r['xhci_otg_preflight']}` | "
+                f"{r['usb2_lpm']} | {r['pmic_wr']} | {r['batt_c_max']} |"
+            )
+        lines.append("")
+        regs = verdict_obj.get("regressions") or []
+        if regs:
+            lines.extend(["## Regressions", "", "| Step | Severity | Code | Detail |", "| --- | --- | --- | --- |"])
+            for r in regs:
+                lines.append(f"| `{r.get('step', '')}` | **{r['severity']}** | `{r['code']}` | {r['detail']} |")
+            lines.append("")
+        imps = verdict_obj.get("improvements") or []
+        if imps:
+            lines.extend(["## Improvements", "", "| Step | Code | Detail |", "| --- | --- | --- |"])
+            for im in imps:
+                lines.append(f"| `{im.get('step', '')}` | `{im['code']}` | {im['detail']} |")
+            lines.append("")
+        return "\n".join(lines).replace("\r\n", "\n").replace("\r", "\n") + "\n"
     if schema == DIFF_SCHEMA_VERSION:
         lines.extend([
             f"- **Diff Status**: `{verdict_obj.get('status')}` (`regressions={verdict_obj.get('regression_count', 0)}`, `improvements={verdict_obj.get('improvement_count', 0)}`)",
@@ -1973,7 +2187,7 @@ def render_report_html(verdict_obj: dict[str, Any]) -> str:
             f"<tr><td><code>{e(key)}</code></td><td>{e(str(mb.get(key)))}</td><td>{e(str(mc.get(key)))}</td></tr>"
             for key in ("verdict", "checks_passed", "assertions_total", "usb2_lpm", "pmic_wr", "nfc_i2c_wr",
                         "com6_com7_intact", "thermal_level_max", "cap_ma_min", "batt_c_max", "milestones_present", "fault_count",
-                        "pd_caps_max_w", "pd_caps_pps", "pd_caps_epr_avs", "xhci_dma_contig", "xhci_otg_preflight")
+                        "pd_max_w", "pd_caps_count", "pps_pdo_count", "epr_avs_count", "xhci_dma_contig", "xhci_otg_preflight")
             if mb.get(key) is not None or mc.get(key) is not None
         )
         diff_html += (
@@ -2003,6 +2217,36 @@ def render_report_html(verdict_obj: dict[str, Any]) -> str:
                 "<section><h2>Improvements</h2><table><thead><tr>"
                 f"<th>Code</th><th>Detail</th></tr></thead><tbody>{irows}</tbody></table></section>"
             )
+    elif raw_schema == TREND_SCHEMA_VERSION and isinstance(verdict_obj.get("rows"), list):
+        cards = [
+            ("Trend Status", str(verdict_obj.get("status", "UNKNOWN"))),
+            ("Waves", str(verdict_obj.get("waves_total", 0))),
+            ("Regressions", str(verdict_obj.get("regression_count", 0))),
+            ("Improvements", str(verdict_obj.get("improvement_count", 0))),
+            ("Latest OTG", str((verdict_obj.get("summary") or {}).get("latest_otg_preflight", "na"))),
+        ]
+        kpi_html = '<div class="kpis">' + "".join(
+            f'<div class="kpi"><div class="k">{e(k)}</div><div class="v">{e(v)}</div></div>'
+            for k, v in cards
+        ) + "</div>"
+        trows = "".join(
+            "<tr>"
+            f"<td><code>{e(str(r['wave']))}</code></td>"
+            f"<td style=\"color:{'#22c55e' if r['verdict']=='PASS' else '#ef4444'};font-weight:700\">{e(str(r['verdict']))}</td>"
+            f"<td>{e(str(r['checks_passed']))}</td><td>{e(str(r['pd_max_w']))}</td>"
+            f"<td>{e(str(r['pps_pdo_count']))}/{e(str(r['epr_avs_count']))}</td>"
+            f"<td><code>{e(str(r['xhci_otg_preflight']))}</code></td>"
+            f"<td>{e(str(r['usb2_lpm']))}</td><td>{e(str(r['pmic_wr']))}</td>"
+            f"<td>{e(str(r['batt_c_max']))}</td></tr>"
+            for r in verdict_obj["rows"]
+        )
+        diff_html += (
+            "<section><h2>Multi-Wave Evolution Chart</h2>" + _svg_trend_chart(verdict_obj["rows"]) + "</section>"
+            "<section><h2>Wave Trajectory Table</h2><table><thead><tr>"
+            "<th>Wave</th><th>Verdict</th><th>Checks</th><th>PD Max W</th><th>PPS/AVS</th>"
+            "<th>OTG Preflight</th><th>LPM</th><th>PMIC WR</th><th>Batt Peak C</th>"
+            f"</tr></thead><tbody>{trows}</tbody></table></section>"
+        )
     elif raw_schema == BUNDLE_VERIFY_SCHEMA_VERSION:
         cards = [
             ("Bundle Verdict", verdict),
@@ -2210,6 +2454,87 @@ def run_diff_offline_fixture_suite() -> dict[str, Any]:
     }
 
 
+def run_trend_offline_fixture_suite() -> dict[str, Any]:
+    """Run multi-wave evolution trend fixtures (v58-w6->w7->w8 improved, steady, and 4 regression traps)."""
+    guard_ok, guard_errs = run_readonly_guard_selftest()
+    sfix = build_offline_fixtures()
+    w6 = verify_snapshot(sfix["live-nx789j-v58w6-boot"][0], source="offline-fixture:v58-wave6")
+    w7 = verify_snapshot(sfix["live-nx789j-v58w7-6sysctl"][0], source="offline-fixture:v58-wave7")
+    w8 = verify_snapshot(sfix["live-nx789j-v58w8-otg-ready"][0], source="offline-fixture:v58-wave8")
+
+    # Faulty step fixtures for regression traps
+    w8_lpm = json.loads(json.dumps(w8))
+    w8_lpm["parsed"]["hw.nx789j_usb_drd_stats"]["usb2_lpm"] = 1
+    w8_lpm["verdict"] = "FAIL"
+    w8_lpm["failed_codes"] = ["DRD_USB2_LPM_ENABLED"]
+
+    w8_pd_drop = json.loads(json.dumps(w8))
+    w8_pd_drop["parsed"]["hw.nx789j_usb_pd_stats"]["max_w"] = 27
+    w8_pd_drop["parsed"]["hw.nx789j_usb_pd_caps"]["max_w"] = 27
+    w8_pd_drop["parsed"]["hw.nx789j_usb_pd_caps"]["pps_count"] = 0
+    w8_pd_drop["parsed"]["hw.nx789j_usb_pd_caps"]["epr_avs_count"] = 0
+
+    w8_otg_drop = json.loads(json.dumps(w8))
+    w8_otg_drop["parsed"]["hw.nx789j_usb_xhci_stats"]["dma_contig"] = 0
+    w8_otg_drop["parsed"]["hw.nx789j_usb_xhci_stats"]["otg_preflight"] = "blocked"
+    w8_otg_drop["verdict"] = "FAIL"
+    w8_otg_drop["failed_codes"] = ["XHCI_DMA_CONTIG"]
+
+    w8_pmic = json.loads(json.dumps(w8))
+    w8_pmic["parsed"]["hw.nx789j_usb_pd_stats"]["pmic_wr"] = 1
+    w8_pmic["verdict"] = "FAIL"
+    w8_pmic["failed_codes"] = ["PD_PMIC_WRITE_VIOLATION"]
+
+    cases = (
+        ("trend-v58w6-w7-w8-improved", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8", w8)], "IMPROVED", "PASS", None),
+        ("trend-steady-3wave", [("w7a", w7), ("w7b", w7), ("w7c", w7)], "UNCHANGED", "PASS", None),
+        ("trend-reg-usb2-lpm", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8-lpm", w8_lpm)], "REGRESSED", "FAIL", "USB2_LPM_REGRESSION"),
+        ("trend-reg-pd-power-drop", [("v58-w7", w7), ("v58-w8", w8), ("v58-w9-drop", w8_pd_drop)], "REGRESSED", "FAIL", "PD_POWER_TIER_REGRESSION"),
+        ("trend-reg-xhci-preflight-lost", [("v58-w7", w7), ("v58-w8", w8), ("v58-w9-otg", w8_otg_drop)], "REGRESSED", "FAIL", "XHCI_OTG_PREFLIGHT_REGRESSION"),
+        ("trend-reg-pmic-write", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8-pmic", w8_pmic)], "REGRESSED", "FAIL", "PMIC_WRITE_REGRESSION"),
+    )
+    results: list[dict[str, Any]] = []
+    all_ok = len(guard_errs) == 0
+    total_assertions = guard_ok
+    for name, snaps, exp_status, exp_verdict, exp_code in cases:
+        tr = compute_usbnfc_trend(snaps)
+        total_assertions += len(tr["checks"]) + len(tr["step_diffs"]) + len(tr["regressions"]) + len(tr["improvements"])
+        matched = (
+            tr["status"] == exp_status
+            and tr["verdict"] == exp_verdict
+            and (exp_code is None or exp_code in tr["failed_codes"])
+        )
+        if not matched:
+            all_ok = False
+        results.append({
+            "fixture": name,
+            "expected_status": exp_status,
+            "status": tr["status"],
+            "verdict": tr["verdict"],
+            "failed_codes": tr["failed_codes"],
+            "matched": matched,
+        })
+    passed = sum(1 for r in results if r["matched"])
+    failed = len(results) - passed
+    return {
+        "schema": TREND_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "trend-all",
+        "source": "offline-fixture:trend-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "readonly_guard_checks": guard_ok,
+        "readonly_guard_errors": guard_errs,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks_total": len(results),
+        "fixtures_passed": passed,
+        "fixtures_total": len(results),
+        "assertions_total": total_assertions,
+        "results": results,
+    }
+
+
 def run_bundle_offline_fixture_suite() -> dict[str, Any]:
     """Run self-contained signed bundle export + 7-point tamper-rejection offline CI suite."""
     guard_ok, guard_errs = run_readonly_guard_selftest()
@@ -2240,6 +2565,7 @@ def run_bundle_offline_fixture_suite() -> dict[str, Any]:
             ("bundle-series-soak-pass", verify_series(build_series_offline_fixtures()["series-thermal-ramp-pass"][0], source="offline-fixture:series-thermal-ramp-pass")),
             ("bundle-serial-boot-pass", verify_serial_log(build_serial_offline_fixtures()["serial-cold-boot-pass"][0], source="offline-fixture:serial-cold-boot-pass")),
             ("bundle-diff-compare-pass", run_diff_offline_fixture_suite()),
+            ("bundle-trend-evolution-pass", run_trend_offline_fixture_suite()),
         )
         base_dir = root / "bundle-live-v58w7-pass"
         for name, obj in pos_cases:
@@ -2324,6 +2650,8 @@ def run_bundle_offline_fixture_suite() -> dict[str, Any]:
 
 
 def run_offline_fixture_suite(name: str) -> dict[str, Any]:
+    if name == "trend-all":
+        return run_trend_offline_fixture_suite()
     if name == "bundle-all":
         return run_bundle_offline_fixture_suite()
     if name == "diff-all":
@@ -2338,7 +2666,7 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
     guard_ok, guard_errs = run_readonly_guard_selftest()
     if name != "all":
         if name not in fixtures:
-            all_names = ", ".join(["all", "series-all", "serial-all", "diff-all", "bundle-all", *fixtures.keys(), *sfix.keys(), *serfix.keys()])
+            all_names = ", ".join(["all", "series-all", "serial-all", "diff-all", "bundle-all", "trend-all", *fixtures.keys(), *sfix.keys(), *serfix.keys()])
             raise ValueError(f"unknown fixture {name!r}; choose from: {all_names}")
         raw_lines, _, _ = fixtures[name]
         return verify_snapshot(raw_lines, source=f"offline-fixture:{name}")
@@ -2703,13 +3031,14 @@ def export_usbnfc_bundle(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NX789J strictly read-only USB-C & NFC live verifier")
-    ap.add_argument("--offline-fixture", help="all, series-all, serial-all, diff-all, bundle-all")
+    ap.add_argument("--offline-fixture", help="all, series-all, serial-all, diff-all, bundle-all, trend-all")
     ap.add_argument("--stdin", action="store_true", help="Read combined sysctl output from stdin")
     ap.add_argument("--bundle-file", help="Read combined sysctl output from file")
     ap.add_argument("--series-file", help="Read multi-sample NDJSON or '--- SAMPLE ---' capture file")
     ap.add_argument("--serial-log", help="Read-only COM6 boot-log file to audit for USB-C DRD/xHCI & NFC milestones/faults")
     ap.add_argument("--allow-boot-probe", action="store_true", help="Permit explicit nfc_ctl boot probe lines in --serial-log")
     ap.add_argument("--compare", nargs=2, metavar=("BASE", "CUR"), help="Compare two read-only JSON verdicts for cross-wave regressions")
+    ap.add_argument("--trend", nargs="+", metavar="JSON", help="Compute multi-wave evolution trend across >=2 read-only verdict JSONs")
     ap.add_argument("--max-temp-rise-c", type=float, default=3.0, help="Max peak battery temp rise (C) before --compare flags regression")
     ap.add_argument("--nfc-probe", help="File containing hw.nx789j_nfc_probe")
     ap.add_argument("--usb-drd", help="File containing hw.nx789j_usb_drd_stats")
@@ -2763,6 +3092,15 @@ def main(argv: list[str] | None = None) -> int:
             base_label=bpath.name, cur_label=cpath.name,
             max_temp_rise_c=args.max_temp_rise_c,
         )
+    elif args.trend:
+        is_compare = True
+        if len(args.trend) < 2:
+            ap.error("--trend requires at least 2 verdict JSON paths")
+        snaps: list[tuple[str, dict[str, Any]]] = []
+        for p_str in args.trend:
+            p = Path(p_str)
+            snaps.append((p.stem, json.loads(p.read_text(encoding="utf-8"))))
+        out = compute_usbnfc_trend(snaps, max_temp_rise_c=args.max_temp_rise_c)
     elif args.serial_log:
         log_txt = sys.stdin.read() if args.serial_log == "-" else Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
         out = verify_serial_log(log_txt, allow_boot_probe=args.allow_boot_probe, source=f"serial-log:{args.serial_log}")

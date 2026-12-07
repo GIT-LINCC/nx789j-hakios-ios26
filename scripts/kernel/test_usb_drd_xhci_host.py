@@ -2025,6 +2025,241 @@ test_wave12_50k_pd_caps_xhci_preflight_fuzz(void)
 	    pd_valid_sets, preflight_ready, preflight_standby, preflight_blocked);
 }
 
+/* ==== Wave-14: 50,000-step strict UBSan/ASan Fuzz for UsbHostClass.c (UAC2/HID/BOT-SCSI/MBR-GPT) ==== */
+
+struct mock_w14_msc_bus {
+	bool return_u64_max_cap16;
+	uint32_t bulk_calls;
+	uint32_t last_tag;
+	uint8_t  last_cdb[16];
+	uint32_t last_dlen;
+	bool     expect_data;
+	bool     expect_csw;
+};
+
+static int
+w14_ctrl(void *cookie, uint8_t slot, uint8_t bm, uint8_t req, uint16_t val, uint16_t idx,
+         uint16_t len, void *data, uint32_t *act)
+{
+	(void)cookie; (void)slot; (void)bm; (void)val; (void)idx;
+	if (req == QUSB_MSC_REQ_GET_MAX_LUN && data != NULL && len >= 1u) {
+		((uint8_t *)data)[0] = 0u;
+		if (act) *act = 1u;
+		return 0;
+	}
+	if (act) *act = len;
+	return 0;
+}
+
+static int
+w14_bulk(void *cookie, uint8_t slot, uint8_t ep, bool dir_in, void *data, uint32_t len, uint32_t *act)
+{
+	(void)slot; (void)ep;
+	struct mock_w14_msc_bus *b = (struct mock_w14_msc_bus *)cookie;
+	b->bulk_calls++;
+	uint8_t *p = (uint8_t *)data;
+	if (!dir_in && len == 31u && !b->expect_data) {
+		b->last_tag = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+		b->last_dlen = (uint32_t)p[8] | ((uint32_t)p[9] << 8) | ((uint32_t)p[10] << 16) | ((uint32_t)p[11] << 24);
+		memcpy(b->last_cdb, p + 15u, 16u);
+		b->expect_data = (b->last_dlen > 0u);
+		b->expect_csw = !b->expect_data;
+		if (act) *act = 31u;
+		return 0;
+	}
+	if (b->expect_data) {
+		b->expect_data = false;
+		b->expect_csw = true;
+		if (dir_in && p != NULL) {
+			memset(p, 0, len);
+			if (b->last_cdb[0] == QUSB_SCSI_INQUIRY && len >= 36u) {
+				memcpy(p + 8u, "NX789J  ", 8u);
+				memcpy(p + 16u, "SSD-4TB         ", 16u);
+				memcpy(p + 32u, "0001", 4u);
+			} else if (b->last_cdb[0] == QUSB_SCSI_READ_CAPACITY_10 && len >= 8u) {
+				p[0] = 0xffu; p[1] = 0xffu; p[2] = 0xffu; p[3] = 0xffu; /* Escalate to RC16 */
+				p[6] = 0x02u; /* 512B */
+			} else if (b->last_cdb[0] == QUSB_SCSI_SERVICE_ACTION_IN_16 && len >= 12u) {
+				if (b->return_u64_max_cap16) {
+					memset(p, 0xff, 8u);
+				} else {
+					p[3] = 0x02u; /* ~8.5B blocks (~4TiB) */
+				}
+				p[10] = 0x02u; /* 512B */
+			}
+		}
+		if (act) *act = len;
+		return 0;
+	}
+	if (b->expect_csw && dir_in && len == 13u) {
+		b->expect_csw = false;
+		memset(p, 0, 13u);
+		p[0] = 'U'; p[1] = 'S'; p[2] = 'B'; p[3] = 'S';
+		p[4] = (uint8_t)(b->last_tag & 0xffu); p[5] = (uint8_t)((b->last_tag >> 8) & 0xffu);
+		p[6] = (uint8_t)((b->last_tag >> 16) & 0xffu); p[7] = (uint8_t)((b->last_tag >> 24) & 0xffu);
+		p[12] = QUSB_MSC_CSW_PASS;
+		if (act) *act = 13u;
+		return 0;
+	}
+	return -EIO;
+}
+
+static void
+test_wave14_50k_usb_host_class_strict_fuzz(void)
+{
+	/* 1. Explicit regression checks for all 6 Wave-14 UsbHostClass.c hardenings */
+	struct qusb_hid_dev hdev;
+	memset(&hdev, 0, sizeof(hdev));
+	/* 1a. HID Long Item near end & massive report_count=0xFFFFFFFF -> zero hang, zero OOB */
+	static const uint8_t evil_hid_rdesc[] = {
+		0x05u, 0x01u,                                     /* Usage Page (Generic Desktop) */
+		0x09u, 0x05u,                                     /* Usage (Game Pad) */
+		0xa1u, 0x01u,                                     /* Collection (Application) */
+		0x75u, 0x08u,                                     /* Report Size (8) */
+		0x97u, 0xffu, 0xffu, 0xffu, 0xffu,                /* Report Count (0xFFFFFFFF!) */
+		0x81u, 0x02u,                                     /* Input (Data,Var,Abs) */
+		0xfeu, 0xffu, 0x01u,                              /* Truncated Long Item (dsz=255) */
+	};
+	assert(qusb_hid_parse_report_desc(&hdev, evil_hid_rdesc, (uint16_t)sizeof(evil_hid_rdesc)) == 0);
+	assert(hdev.field_count == QUSB_HID_MAX_FIELDS);
+
+	/* 1b. MSC READ CAPACITY(16) last_lba=UINT64_MAX -> -EIO (never wraps total_blocks to 0!) */
+	struct mock_w14_msc_bus mbus;
+	memset(&mbus, 0, sizeof(mbus));
+	mbus.return_u64_max_cap16 = true;
+	struct qusb_hc_transport xp = { .cookie = &mbus, .control_xfer = w14_ctrl, .bulk_xfer = w14_bulk };
+	struct qusb_hc_ctx hc;
+	qusb_hc_init(&hc, &xp);
+	qusb_hc_set_role(&hc, 1u);
+	static const uint8_t msc_cfg[] = {
+		9, 2, 32, 0, 1, 1, 0, 0x80, 50,
+		9, 4, 0, 0, 2, QUSB_CLASS_MSC, QUSB_MSC_SUBCLASS_SCSI, QUSB_MSC_PROTO_BOT, 0,
+		7, 5, 0x81, 0x02, 0x00, 0x02, 0,
+		7, 5, 0x02, 0x02, 0x00, 0x02, 0,
+	};
+	assert(qusb_hc_bind_config(&hc, 1u, 0x1234u, 0x5678u, msc_cfg, (uint16_t)sizeof(msc_cfg)) == 0);
+	assert(qusb_msc_probe(&hc) == -EIO);
+
+	/* 1c. MSC 64-bit LBA wraparound (lba=UINT64_MAX, count=1) -> -EINVAL! + RO write -> -EROFS! */
+	mbus.return_u64_max_cap16 = false;
+	assert(qusb_msc_probe(&hc) == 0 && hc.msc.use_16byte_cmds && hc.msc.total_blocks > 0x100000000ULL);
+	uint8_t sec[512];
+	memset(sec, 0, sizeof(sec));
+	assert(qusb_msc_read_blocks(&hc, UINT64_MAX, 1u, sec, sizeof(sec)) == -EINVAL);
+	assert(qusb_msc_write_blocks(&hc, 0ULL, 1u, sec, sizeof(sec)) == -EROFS);
+	hc.msc.allow_write = true;
+	assert(qusb_msc_write_blocks(&hc, UINT64_MAX, 1u, sec, sizeof(sec)) == -EINVAL);
+	hc.msc.allow_write = false;
+
+	/* 1d. GPT huge num_entries=0x02000001 + (first=0, last=UINT64_MAX) wrap guard */
+	uint8_t gpt_hdr[92], gpt_ents[256];
+	memset(gpt_hdr, 0, sizeof(gpt_hdr)); memset(gpt_ents, 0, sizeof(gpt_ents));
+	memcpy(gpt_hdr, "EFI PART", 8u);
+	gpt_hdr[80] = 0x01u; gpt_hdr[83] = 0x02u; /* num_entries = 0x02000001 */
+	gpt_hdr[84] = 128u;                       /* entry_sz = 128 */
+	gpt_ents[0] = 0xabu;                      /* non-zero Type GUID */
+	memset(gpt_ents + 32u, 0x00, 8u);         /* first_lba = 0 */
+	memset(gpt_ents + 40u, 0xff, 8u);         /* last_lba = UINT64_MAX -> must be skipped! */
+	struct qusb_msc_partition parts[QUSB_MSC_MAX_PARTS];
+	uint8_t pcnt = 99u;
+	assert(qusb_msc_parse_gpt(gpt_hdr, sizeof(gpt_hdr), gpt_ents, sizeof(gpt_ents), parts, QUSB_MSC_MAX_PARTS, &pcnt) == 0);
+	assert(pcnt == 0u);
+
+	/* 1e. UAC2 extreme 0xFFFFFFFF 16.16 feedback ignored without uint32 wrap */
+	struct qusb_uac2_pacer pacer;
+	qusb_uac2_pacer_init(&pacer, 48000u, true);
+	uint8_t fb_max[4] = { 0xffu, 0xffu, 0xffu, 0xffu };
+	qusb_uac2_pacer_update_feedback(&pacer, fb_max, 4u);
+	assert(pacer.feedback_q16_16 == 0u);
+
+	/* 2. 50,000-step deterministic strict UBSan/ASan fuzz across all UsbHostClass parsers & engines */
+	uint64_t rng = 0x5553424843573134ULL;
+	uint32_t cfg_binds = 0u, dev_blocks = 0u, gp_decodes = 0u, gpt_ok = 0u, mbr_ok = 0u, pacer_ticks = 0u;
+	uint8_t buf[512];
+	uint8_t ents[1024];
+
+	for (uint32_t step = 0u; step < 50000u; step++) {
+		uint32_t r = fuzz_u32(&rng);
+		uint32_t act = r % 6u;
+		if (act == 0u) {
+			/* Fuzz config descriptor binding + DEVICE role gate (role=0 MUST reject!) */
+			uint16_t clen = (uint16_t)(fuzz_u32(&rng) % 256u);
+			for (uint16_t i = 0u; i < clen; i++) buf[i] = (uint8_t)(fuzz_u32(&rng) & 0xffu);
+			uint32_t role = (r >> 8) & 1u;
+			qusb_hc_set_role(&hc, role);
+			int rc = qusb_hc_bind_config(&hc, 1u, (uint16_t)(r >> 16), (uint16_t)step, buf, clen);
+			if (role == 0u) {
+				assert(rc == -EPERM && hc.bound_mask == 0u);
+				dev_blocks++;
+			} else if (rc == 0) {
+				cfg_binds++;
+			}
+		} else if (act == 1u) {
+			/* Fuzz HID Report Descriptor parser (including Long Items & random opcodes) */
+			uint16_t rlen = (uint16_t)(fuzz_u32(&rng) % 192u);
+			for (uint16_t i = 0u; i < rlen; i++) buf[i] = (uint8_t)(fuzz_u32(&rng) & 0xffu);
+			(void)qusb_hid_parse_report_desc(&hdev, buf, rlen);
+			assert(hdev.field_count <= QUSB_HID_MAX_FIELDS);
+		} else if (act == 2u) {
+			/* Fuzz Gamepad (Generic/Xbox/DualSense/Dynamic), Kbd & Mouse report decoders */
+			uint32_t rlen = fuzz_u32(&rng) % 64u;
+			for (uint32_t i = 0u; i < rlen; i++) buf[i] = (uint8_t)(fuzz_u32(&rng) & 0xffu);
+			hdev.gp_profile = (enum qusb_gamepad_profile)((r >> 8) & 3u);
+			hdev.gp_deadzone = (int16_t)((r >> 12) & 0x1fffu);
+			struct qusb_gamepad_state gp;
+			if (qusb_hid_decode_gamepad(&hdev, buf, rlen, &gp)) gp_decodes++;
+			struct qusb_hid_kbd_event kev[8];
+			(void)qusb_hid_decode_kbd(&hdev, buf, rlen, kev, 8u);
+			struct qusb_hid_mouse_state ms;
+			(void)qusb_hid_decode_mouse(&hdev, buf, rlen, &ms);
+		} else if (act == 3u) {
+			/* Fuzz UAC2 Bresenham + 16.16/10.14 Async Feedback pacer */
+			static const uint32_t rates[6] = { 8000u, 44100u, 48000u, 96000u, 192000u, 384000u };
+			qusb_uac2_pacer_init(&pacer, rates[(r >> 8) % 6u], ((r >> 12) & 1u) != 0u);
+			uint8_t fb[4];
+			for (int i = 0; i < 4; i++) fb[i] = (uint8_t)(fuzz_u32(&rng) & 0xffu);
+			qusb_uac2_pacer_update_feedback(&pacer, fb, (r >> 14) % 5u);
+			uint32_t ns = qusb_uac2_pacer_next_samples(&pacer);
+			assert(ns <= 1024u);
+			pacer_ticks++;
+		} else if (act == 4u) {
+			/* Fuzz MBR & GPT partition table parsers */
+			for (uint32_t i = 0u; i < 512u; i++) buf[i] = (uint8_t)(fuzz_u32(&rng) & 0xffu);
+			if ((r >> 8) & 1u) { buf[510] = 0x55u; buf[511] = 0xaau; }
+			if (qusb_msc_parse_mbr(buf, 512u, parts, QUSB_MSC_MAX_PARTS, &pcnt) == 0) {
+				assert(pcnt <= QUSB_MSC_MAX_PARTS);
+				mbr_ok++;
+			}
+			for (uint32_t i = 0u; i < 92u; i++) gpt_hdr[i] = (uint8_t)(fuzz_u32(&rng) & 0xffu);
+			if ((r >> 9) & 1u) {
+				memcpy(gpt_hdr, "EFI PART", 8u);
+				gpt_hdr[80] = (uint8_t)(1u + ((r >> 12) & 31u)); gpt_hdr[81] = 0u; gpt_hdr[82] = 0u; gpt_hdr[83] = 0u;
+				gpt_hdr[84] = 128u; gpt_hdr[85] = 0u; gpt_hdr[86] = 0u; gpt_hdr[87] = 0u;
+			}
+			uint32_t elen = fuzz_u32(&rng) % sizeof(ents);
+			for (uint32_t i = 0u; i < elen; i++) ents[i] = (uint8_t)(fuzz_u32(&rng) & 0xffu);
+			if (qusb_msc_parse_gpt(gpt_hdr, 92u, ents, elen, parts, QUSB_MSC_MAX_PARTS, &pcnt) == 0) {
+				assert(pcnt <= QUSB_MSC_MAX_PARTS);
+				for (uint8_t j = 0u; j < pcnt; j++) assert(parts[j].num_lbas >= 1ULL);
+				gpt_ok++;
+			}
+		} else {
+			/* Fuzz MSC 4TiB READ(16)/READ(10) LBA boundary & RO write-refusal gate */
+			qusb_hc_set_role(&hc, 1u);
+			assert(qusb_hc_bind_config(&hc, 1u, 0x1234u, 0x5678u, msc_cfg, (uint16_t)sizeof(msc_cfg)) == 0);
+			assert(qusb_msc_probe(&hc) == 0);
+			uint64_t lba = ((uint64_t)fuzz_u32(&rng) << 32) | (uint64_t)fuzz_u32(&rng);
+			uint16_t cnt = (uint16_t)(fuzz_u32(&rng) & 3u);
+			(void)qusb_msc_read_blocks(&hc, lba, cnt, sec, sizeof(sec));
+			assert(qusb_msc_write_blocks(&hc, 0ULL, 1u, sec, sizeof(sec)) == -EROFS);
+		}
+	}
+	qusb_hc_set_role(&hc, 0u);
+	assert(hc.bound_mask == 0u && dev_blocks > 3000u && gp_decodes > 5000u && mbr_ok > 3000u && gpt_ok > 3000u && pacer_ticks > 7000u);
+	printf("[PASS] Wave-14 50,000-step strict UBSan/ASan UsbHostClass fuzz (dev_blk=%u, binds=%u, gp=%u, mbr=%u, gpt=%u, uac2=%u) clean\n",
+	    dev_blocks, cfg_binds, gp_decodes, mbr_ok, gpt_ok, pacer_ticks);
+}
+
 int main(void)
 {
 	test_xhci_full_stack();
@@ -2039,6 +2274,7 @@ int main(void)
 	test_wave10_50k_drd_xhci_thermal_fuzz();
 	test_wave11_otg_preflight_xhci_stats_and_pd_caps();
 	test_wave12_50k_pd_caps_xhci_preflight_fuzz();
+	test_wave14_50k_usb_host_class_strict_fuzz();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }
@@ -2047,14 +2283,14 @@ int main(void)
 
 def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     verify_py = REPO / "scripts/kernel/verify_usb_nfc_live.py"
-    # 1. Single-shot offline fixtures (18/18 incl. live NX789J v58w6 + v58w7 6-sysctl + Wave-11 pd_caps/xhci + 18 RO guards)
+    # 1. Single-shot offline fixtures (19/19 incl. live NX789J v58w6 + v58w7 + v58w8 + Wave-11 pd_caps/xhci + 18 RO guards)
     r_fix = subprocess.run(
         [sys.executable, str(verify_py), "--offline-fixture", "all"],
         capture_output=True, text=True, check=True,
     )
     j_fix = json.loads(r_fix.stdout)
     assert j_fix["schema"] == "nx789j.usbnfc.verify.v1" and j_fix["readonly"] is True
-    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 18
+    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 19
 
     # 2. Multi-sample series offline fixtures (8/8 + 17 readonly-guard checks)
     r_sfix = subprocess.run(
@@ -2508,20 +2744,63 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
         j_t = json.loads(r_t.stdout)
         assert j_t["verdict"] == "FAIL" and exp_chk in j_t["failed_codes"], f"Tamper {tname}: {j_t['failed_codes']}"
 
-    # 8d. Wave-13: Offline signed bundle & 7-point tamper CI suite (--offline-fixture bundle-all)
+    # 8d. Wave-13/14: Offline signed bundle (12/12) & multi-wave evolution trend (6/6 + CLI --trend + rc=2 + bundle)
     r_bfix = subprocess.run(
         [sys.executable, str(verify_py), "--offline-fixture", "bundle-all"],
         capture_output=True, text=True, check=True,
     )
     j_bfix = json.loads(r_bfix.stdout)
     assert j_bfix["schema"] == "nx789j.usbnfc.bundle_verify.v1" and j_bfix["readonly"] is True
-    assert j_bfix["verdict"] == "PASS" and j_bfix["fixtures_passed"] == j_bfix["fixtures_total"] == 11
+    assert j_bfix["verdict"] == "PASS" and j_bfix["fixtures_passed"] == j_bfix["fixtures_total"] == 12
+
+    r_tfix = subprocess.run(
+        [sys.executable, str(verify_py), "--offline-fixture", "trend-all"],
+        capture_output=True, text=True, check=True,
+    )
+    j_tfix = json.loads(r_tfix.stdout)
+    assert j_tfix["schema"] == "nx789j.usbnfc.trend.v1" and j_tfix["readonly"] is True
+    assert j_tfix["verdict"] == "PASS" and j_tfix["fixtures_passed"] == j_tfix["fixtures_total"] == 6
+
+    # CLI --trend across 3 waves (v58-w6 -> v58-w7 -> v58-w8) + zero-CDN HTML/MD + 7/7 signed bundle
+    tw6 = tmpdir / "v58_wave6.json"
+    tw7 = tmpdir / "v58_wave7.json"
+    tw8 = tmpdir / "v58_wave8.json"
+    for fx, dst in (("live-nx789j-v58w6-boot", tw6), ("live-nx789j-v58w7-6sysctl", tw7), ("live-nx789j-v58w8-otg-ready", tw8)):
+        rx = subprocess.run([sys.executable, str(verify_py), "--offline-fixture", fx], capture_output=True, text=True, check=True)
+        dst.write_text(rx.stdout, encoding="utf-8")
+    tr_html, tr_md, tr_bdir = tmpdir / "trend.html", tmpdir / "trend.md", tmpdir / "trend_bundle"
+    r_tr = subprocess.run(
+        [sys.executable, str(verify_py), "--trend", str(tw6), str(tw7), str(tw8),
+         "--report-html", str(tr_html), "--report-md", str(tr_md),
+         "--wave-name", "v58-wave14", "--export-bundle", str(tr_bdir)],
+        capture_output=True, text=True, check=True,
+    )
+    j_tr = json.loads(r_tr.stdout)
+    assert j_tr["schema"] == "nx789j.usbnfc.trend.v1" and j_tr["verdict"] == "PASS" and j_tr["status"] == "IMPROVED"
+    assert j_tr["waves_total"] == 3 and j_tr["bundle_export"]["self_verify_checks"] == "7/7"
+    assert b"\r" not in tr_html.read_bytes() and b"\r" not in tr_md.read_bytes()
+    tr_htxt = tr_html.read_text(encoding="utf-8")
+    assert "<svg " in tr_htxt and "Multi-Wave Evolution Chart" in tr_htxt and "http://" not in tr_htxt and "https://" not in tr_htxt
+    r_tr_v = subprocess.run(
+        [sys.executable, str(verify_py), "--verify-bundle", str(tr_bdir), "--require-pass"],
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(r_tr_v.stdout)["checks_passed"] == 7
+
+    # Regressed --trend (w8 -> w7 power drop) MUST exit rc=2
+    r_tr_reg = subprocess.run(
+        [sys.executable, str(verify_py), "--trend", str(tw7), str(tw8), str(tw7)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_tr_reg.returncode == 2
+    j_tr_reg = json.loads(r_tr_reg.stdout)
+    assert j_tr_reg["status"] == "REGRESSED" and "PD_POWER_TIER_REGRESSION" in j_tr_reg["failed_codes"]
 
     print(
-        f"[PASS] verify_usb_nfc_live.py Wave-13 E2E: 18/18 single ({j_fix['assertions_total']}) + "
+        f"[PASS] verify_usb_nfc_live.py Wave-14 E2E: 19/19 single ({j_fix['assertions_total']}) + "
         f"8/8 series ({j_sfix['assertions_total']}) + 10/10 serial ({j_lfix['assertions_total']}) + "
-        f"6/6 diff ({j_dfix['assertions_total']}) + 11/11 bundle ({j_bfix['assertions_total']}) + "
-        f"--com7-retries + 7/7 signed bundle & 7/7 tamper CAUGHT PASS"
+        f"6/6 diff ({j_dfix['assertions_total']}) + 12/12 bundle ({j_bfix['assertions_total']}) + "
+        f"6/6 trend ({j_tfix['assertions_total']}) + --trend rc=0/rc=2 + 7/7 bundle PASS"
     )
 
 
