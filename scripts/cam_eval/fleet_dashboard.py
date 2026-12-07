@@ -52,6 +52,7 @@ if __name__ == "__main__" and "eval_iq" not in sys.modules:
     os.environ.setdefault("EVAL_IQ_STDLIB_ONLY", "1")
 
 import eval_iq as iq  # noqa: E402
+import golden_raw_replay as grr  # noqa: E402
 import verify_cam_live as vcl  # noqa: E402
 
 FLEET_SCHEMA = "nx789j.fleet.dashboard.v1"
@@ -69,6 +70,14 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.cam.series.v1": ("cam_series", "Camera Time-Series Anti-BlackScreen", 0),
     "nx789j.cam.serial.v1": ("cam_serial", "Camera COM6 Boot & Serial Log", 0),
     "nx789j.cam.parity5.v1": ("cam_parity5", "Camera 5-Stage Stock-Parity Diff", 0),
+    "nx789j.cam.golden_raw.v1": ("cam_golden_raw", "Camera Golden-RAW 5-Stage Replay", 0),
+    "nx789j.effaceable.verify.v1": ("effaceable", "EffaceableStorage (BAG1 / KeyStore)", 0),
+    "nx789j.effaceable.series.v1": ("effaceable_series", "EffaceableStorage Time-Series", 0),
+    "nx789j.effaceable.serial.v1": ("effaceable_serial", "EffaceableStorage COM6 Serial Log", 0),
+    "nx789j.wifi.verify.v1": ("wifi", "WCN7860 Wi-Fi 7 (ASPM / DMA / Roam)", 0),
+    "nx789j.wifi.stats.verify.v1": ("wifi_stats", "WCN7860 Wi-Fi 7 Telemetry (hw.nx789j_wifi_stats)", 0),
+    "nx789j.wifi.series.v1": ("wifi_series", "WCN7860 Wi-Fi 7 Time-Series", 0),
+    "nx789j.wifi.serial.v1": ("wifi_serial", "WCN7860 Wi-Fi 7 COM6 Serial Log", 0),
     "nx789j.cam_video_arkit.verify.v1": ("cam_video_arkit", "Camera Video / HDR / ARKit Intrinsics", 1),
     "nx789j.cam_video_arkit.series.v1": ("cam_video_arkit_series", "Camera Video / ARKit Time-Series", 1),
     "nx789j.cam_video_arkit.serial.v1": ("cam_video_arkit_serial", "Camera Video / ARKit Serial Log", 1),
@@ -115,6 +124,8 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
 SUBSYSTEM_DIFF_META: Dict[str, Tuple[str, str, int]] = {
     # schema -> (domain, Display Name, P0 criticality on non-safety regression: 0=P0/P1, 1=P1)
     "nx789j.cam.diff.v1": ("cam", "Camera Live & Series Diff", 0),
+    "nx789j.effaceable.diff.v1": ("effaceable", "EffaceableStorage BAG1 Diff", 0),
+    "nx789j.wifi.diff.v1": ("wifi", "WCN7860 Wi-Fi 7 Diff", 0),
     "nx789j.cam_video_arkit.diff.v1": ("cam_video_arkit", "Camera Video / ARKit Diff", 1),
     "nx789j.sensors_arkit.diff.v1": ("sensors_arkit", "9-DoF IMU / ARKit Diff", 1),
     "nx789j.gpu.diff.v1": ("gpu", "GPU RedwoodMetal / Turnip Diff", 0),
@@ -172,6 +183,42 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
             f"ois_flagged={obj.get('ois_flagged', False)}, "
             f"ssim={hm.get('ssim', '-')}, dE00={hm.get('delta_e00_max', '-')}"
         )
+    if schema == "nx789j.cam.golden_raw.v1":
+        if "scenarios" in obj and isinstance(obj.get("scenarios"), dict):
+            ng = obj.get("negative_guards") or {}
+            return (
+                f"mode={obj.get('mode', 'golden-raw-all')}, scenarios={len(obj['scenarios'])}, "
+                f"neg_caught={sum(1 for v in ng.values() if v == 'CAUGHT')}/{len(ng)}"
+            )
+        return (
+            f"light={obj.get('overall_light', '-')}, "
+            f"scenes=G:{obj.get('scenes_green', 0)}/Y:{obj.get('scenes_yellow', 0)}/R:{obj.get('scenes_red', 0)}, "
+            f"same_raw={obj.get('same_raw_verified')}, USED_STOCK_SO={obj.get('stock_so_enforced')}, "
+            f"ois_flagged={obj.get('ois_flagged', False)}"
+        )
+    if schema in ("nx789j.effaceable.verify.v1", "nx789j.effaceable.series.v1", "nx789j.effaceable.serial.v1"):
+        ef = obj.get("effaceable") or obj.get("telemetry") or obj.get("parsed") or {}
+        if isinstance(ef, dict) and any(k in ef for k in ("state", "crypto", "lockers", "werr")):
+            return (
+                f"state={ef.get('state', '-')}, crypto={ef.get('crypto', '-')}, "
+                f"lockers={ef.get('lockers', '-')}, gen={ef.get('gen', '-')}, "
+                f"slot={ef.get('slot', '-')}, torn={ef.get('torn', 0)}, "
+                f"fb={ef.get('fb', 0)}, werr={ef.get('werr', 0)}"
+            )
+        return f"mode={obj.get('mode', obj.get('profile', '-'))}"
+    if schema in ("nx789j.wifi.verify.v1", "nx789j.wifi.stats.verify.v1", "nx789j.wifi.series.v1", "nx789j.wifi.serial.v1"):
+        if isinstance(obj.get("fixtures"), dict):
+            fx_d = obj["fixtures"]
+            fx_m = sum(1 for v in fx_d.values() if isinstance(v, dict) and v.get("matched"))
+            return f"mode={obj.get('mode', 'offline-fixture:all')}, fixtures={fx_m}/{len(fx_d)}, zero_pii=True"
+        wf = obj.get("wifi_stats") or obj.get("telemetry") or obj.get("parsed") or {}
+        if isinstance(wf, dict) and any(k in wf for k in ("aspm_armed", "hp_live", "hp_bad_frees", "ctrl_fast_flush")):
+            return (
+                f"aspm_armed={wf.get('aspm_armed', '-')}, l1ss={wf.get('l1ss', '-')}, hp_live={wf.get('hp_live', '-')}, "
+                f"hp_oom={wf.get('hp_oom', 0)}, hp_bad_frees={wf.get('hp_bad_frees', 0)}, rddm={wf.get('rddm', 0)}, "
+                f"dark_scan_coal={wf.get('dark_scan_coal', '-')}, ctrl_fast_flush={wf.get('ctrl_fast_flush', '-')}"
+            )
+        return f"mode={obj.get('mode', obj.get('profile', '-'))}"
     if schema == "nx789j.cam.series.v1":
         if "scenarios" in obj and isinstance(obj.get("scenarios"), dict):
             ng = obj.get("negative_guards") or {}
@@ -266,7 +313,16 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
         obj["checks_passed"] = 3 if obj["verdict"] == "PASS" else 0
         obj["checks_failed"] = 0 if obj["verdict"] == "PASS" else max(1, len(obj["failures"]))
 
-    if not (schema.startswith("nx789j.") and (".verify." in schema or ".series." in schema or ".serial." in schema or ".parity5." in schema)):
+    if not (
+        schema.startswith("nx789j.")
+        and (
+            ".verify." in schema
+            or ".series." in schema
+            or ".serial." in schema
+            or ".parity5." in schema
+            or ".golden_raw." in schema
+        )
+    ):
         return None
     if schema == FLEET_SCHEMA:
         return None
@@ -294,6 +350,8 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
     raw_status = str(obj.get("verdict") or obj.get("status") or "").upper()
     if not raw_status and "overall_pass" in obj:
         raw_status = "PASS" if obj["overall_pass"] else "FAIL"
+    elif not raw_status and "ok" in obj:
+        raw_status = "PASS" if obj["ok"] else "FAIL"
     if raw_status in ("OK", "PASS", "CLEAN"):
         status = "PASS"
     elif raw_status in ("WARN", "WARNING", "DEGRADED"):
@@ -332,6 +390,10 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
         elif isinstance(obj.get("results"), list) and "matched" in obj:
             c_pass = int(obj.get("matched") or 0)
             c_fail = max(0, int(obj.get("total") or len(obj["results"])) - c_pass)
+        elif isinstance(obj.get("fixtures"), dict):
+            fx_d = obj["fixtures"]
+            c_pass = sum(1 for v in fx_d.values() if isinstance(v, dict) and v.get("matched"))
+            c_fail = max(0, len(fx_d) - c_pass)
         elif "assertions_total" in obj and "fixtures_total" in obj:
             f_pass = int(obj.get("fixtures_passed") or 0)
             f_tot = int(obj.get("fixtures_total") or 0)
@@ -360,6 +422,26 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
         safety_breaches.append("GPU_HARDWARE_FAULT")
     if obj.get("stock_so_enforced") is False:
         safety_breaches.append("STOCK_SO_BYPASS_VIOLATION")
+    if obj.get("same_raw_verified") is False:
+        safety_breaches.append("GOLDEN_RAW_INPUT_MISMATCH")
+    eff_blk = obj.get("effaceable") or obj.get("telemetry") or obj.get("parsed")
+    if obj.get("effaceable_crypto_ok") is False or (
+        schema.startswith("nx789j.effaceable.")
+        and isinstance(eff_blk, dict)
+        and (
+            str(eff_blk.get("crypto") or "").upper() == "FAIL"
+            or eff_blk.get("crypto_ok") is False
+        )
+    ):
+        safety_breaches.append("EFFACEABLE_CRYPTO_FAIL")
+    wifi_blk = obj.get("wifi_stats") or obj.get("telemetry") or obj.get("parsed")
+    if schema.startswith("nx789j.wifi.") and isinstance(wifi_blk, dict):
+        if isinstance(wifi_blk.get("hp_bad_frees"), int) and wifi_blk["hp_bad_frees"] > 0:
+            safety_breaches.append("WIFI_DMA_HEAP_BAD_FREE")
+        if isinstance(wifi_blk.get("hp_oom"), int) and wifi_blk["hp_oom"] > 0:
+            safety_breaches.append("WIFI_DMA_HEAP_OOM")
+        if isinstance(wifi_blk.get("rddm"), int) and wifi_blk["rddm"] > 0:
+            safety_breaches.append("WIFI_RDDM_CRASH")
     inv_err = obj.get("prime_inventory_failed", obj.get("inventory_failed", 0))
     if isinstance(inv_err, int) and inv_err > 0:
         status = "FAIL"
@@ -591,6 +673,26 @@ def normalize_subsystem_trend(obj: Dict[str, Any], source: str = "") -> Optional
         safety_breaches.append("TZ_SPI_TOUCHED")
     if obj.get("stock_so_enforced") is False:
         safety_breaches.append("STOCK_SO_BYPASS_VIOLATION")
+    if obj.get("same_raw_verified") is False:
+        safety_breaches.append("GOLDEN_RAW_INPUT_MISMATCH")
+    eff_blk = obj.get("effaceable") or obj.get("telemetry") or obj.get("parsed")
+    if obj.get("effaceable_crypto_ok") is False or (
+        schema.startswith("nx789j.effaceable.")
+        and isinstance(eff_blk, dict)
+        and (
+            str(eff_blk.get("crypto") or "").upper() == "FAIL"
+            or eff_blk.get("crypto_ok") is False
+        )
+    ):
+        safety_breaches.append("EFFACEABLE_CRYPTO_FAIL")
+    wifi_blk = obj.get("wifi_stats") or obj.get("telemetry") or obj.get("parsed")
+    if schema.startswith("nx789j.wifi.") and isinstance(wifi_blk, dict):
+        if isinstance(wifi_blk.get("hp_bad_frees"), int) and wifi_blk["hp_bad_frees"] > 0:
+            safety_breaches.append("WIFI_DMA_HEAP_BAD_FREE")
+        if isinstance(wifi_blk.get("hp_oom"), int) and wifi_blk["hp_oom"] > 0:
+            safety_breaches.append("WIFI_DMA_HEAP_OOM")
+        if isinstance(wifi_blk.get("rddm"), int) and wifi_blk["rddm"] > 0:
+            safety_breaches.append("WIFI_RDDM_CRASH")
     if safety_breaches:
         ok = False
 
@@ -1115,7 +1217,13 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
             )
 
     sil = fleet.get("silicon_telemetry")
-    if isinstance(sil, dict) and any(sil.get(k) is not None for k in ("cold_boot_s", "soc_temp_c", "com6_hottest_min_c", "mpss_ready_ms", "psci_cl5")):
+    if isinstance(sil, dict) and any(
+        sil.get(k) is not None
+        for k in (
+            "cold_boot_s", "soc_temp_c", "com6_hottest_min_c", "mpss_ready_ms", "psci_cl5",
+            "eff_state", "wifi_aspm_armed", "cam_ois_mode", "cam_used_stock_so",
+        )
+    ):
         parts: List[str] = []
         if sil.get("git_commit"):
             parts.append(f"Commit: `{sil['git_commit']}`")
@@ -1139,6 +1247,24 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
             parts.append(f"MPSS Ready: `{int(sil['mpss_ready_ms'])}ms`")
         if sil.get("ips_crashes") is not None:
             parts.append(f"Crashes (.ips): `{int(sil['ips_crashes'])}`")
+        if sil.get("eff_state") is not None:
+            parts.append(
+                f"Effaceable: `{sil['eff_state']}` (crypto=`{sil.get('eff_crypto', '-')}`, "
+                f"lockers=`{sil.get('eff_lockers', '-')}`, werr=`{sil.get('eff_werr', 0)}`)"
+            )
+        if sil.get("wifi_aspm_armed") is not None or sil.get("wifi_hp_bad_frees") is not None:
+            parts.append(
+                f"Wi-Fi 7: `aspm={sil.get('wifi_aspm_armed', '-')}`, "
+                f"`hp_bad_frees={sil.get('wifi_hp_bad_frees', 0)}`, "
+                f"`ctrl_fast_flush={sil.get('wifi_ctrl_fast_flush', '-')}`"
+            )
+        if sil.get("cam_ois_mode") is not None or sil.get("cam_used_stock_so") is not None:
+            ois_flag = "[FLAGGED]" if sil.get("cam_ois_flagged") else ""
+            parts.append(
+                f"Camera: `ois_mode={sil.get('cam_ois_mode', '-')}{ois_flag}`, "
+                f"`ois_closed_loop={sil.get('cam_ois_closed_loop', '-')}`, "
+                f"`USED_STOCK_SO={sil.get('cam_used_stock_so', '-')}`"
+            )
         if parts:
             lines.extend(["", "## Real-Silicon Boot, Thermal & Power Telemetry", "- " + " | ".join(parts)])
     return "\n".join(lines) + "\n"
@@ -1446,7 +1572,13 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
 
     sil_section = ""
     sil = fleet.get("silicon_telemetry")
-    if isinstance(sil, dict) and any(sil.get(k) is not None for k in ("cold_boot_s", "soc_temp_c", "com6_hottest_min_c", "mpss_ready_ms", "psci_cl5")):
+    if isinstance(sil, dict) and any(
+        sil.get(k) is not None
+        for k in (
+            "cold_boot_s", "soc_temp_c", "com6_hottest_min_c", "mpss_ready_ms", "psci_cl5",
+            "eff_state", "wifi_aspm_armed", "cam_ois_mode", "cam_used_stock_so",
+        )
+    ):
         sil_items: List[str] = []
         for k, lbl in (
             ("git_commit", "Commit"),
@@ -1462,6 +1594,16 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
             ("mpss_ready_ms", "MPSS Ready (ms)"),
             ("ips_crashes", "Crash Reports (.ips)"),
             ("ble_adv_redacted_lines", "BLE Adv Redacted Lines"),
+            ("eff_state", "Effaceable State (BAG1)"),
+            ("eff_crypto", "Effaceable Crypto"),
+            ("eff_lockers", "Effaceable Lockers"),
+            ("eff_werr", "Effaceable Write Errors"),
+            ("wifi_aspm_armed", "Wi-Fi 7 ASPM Armed"),
+            ("wifi_hp_bad_frees", "Wi-Fi 7 DMA Bad Frees"),
+            ("wifi_ctrl_fast_flush", "Wi-Fi 7 Ctrl Fast Flush"),
+            ("cam_ois_mode", "Camera OIS Mode"),
+            ("cam_ois_closed_loop", "Camera OIS Closed-Loop"),
+            ("cam_used_stock_so", "Camera USED_STOCK_SO (0x08)"),
         ):
             if sil.get(k) is not None:
                 sil_items.append(f"<tr><td><b>{esc(lbl, quote=True)}</b></td><td><code>{esc(str(sil[k]), quote=True)}</code></td></tr>")
@@ -1580,6 +1722,8 @@ def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, 
                 ".verify." in schema
                 or ".series." in schema
                 or ".serial." in schema
+                or ".parity5." in schema
+                or ".golden_raw." in schema
                 or ".diff." in schema
                 or ".compare." in schema
                 or ".bundle_verify." in schema
@@ -1590,9 +1734,9 @@ def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, 
             and schema not in (FLEET_SCHEMA, FLEET_DIFF_SCHEMA, FLEET_TREND_SCHEMA, FLEET_BUNDLE_SCHEMA, FLEET_BUNDLE_VERIFY_SCHEMA, FLEET_BUNDLE_TREE_SCHEMA)
         )
         is_cam = (
-            ("wave_name" in obj and ("eval_1x" in obj or "multicam" in obj or "video" in obj))
+            ("wave_name" in obj and ("eval_1x" in obj or "multicam" in obj or "video" in obj or "stock_parity_5stage" in obj or "golden_raw" in obj))
             or mode in ("trend", "triage", "multicam", "video", "portrait", "raw_audit", "exif_audit")
-            or ("scenes" in obj and "samples" not in obj and isinstance(obj.get("scenes"), list))
+            or ("scenes" in obj and "samples" not in obj and isinstance(obj.get("scenes"), list) and not is_contract)
         )
         if is_contract or is_cam:
             tag = fp.parent.name if fp.name == "wave_verdict.json" else fp.stem
@@ -2677,8 +2821,121 @@ def extract_silicon_telemetry_from_com6(
     return tel
 
 
+EFFACEABLE_SYSCTL_RE = re.compile(
+    r"\bstate=([A-Za-z0-9_-]+)\s+crypto=([A-Za-z0-9_-]+)\s+"
+    r"lockers=(\d+)\s+used=(\d+)\s+cap=(\d+)\s+gen=(\d+)\s+"
+    r"slot=(-?\d+)\s+reset=(\d+)\s+gets=(\d+)/(\d+)\s+"
+    r"sets=(\d+)\s+eff=(\d+)\s+torn=(\d+)\s+fb=(\d+)\s+werr=(\d+)\b"
+)
+
+WIFI_STATS_KEYS: Tuple[str, ...] = (
+    "stage", "state", "freq", "rssi",
+    "aspm_armed", "l1ss",
+    "hp_live", "hp_peak_kib", "hp_oom", "hp_bad_frees",
+    "hot_resets", "cycles", "rddm", "burst_yields", "dark_wakes", "hs_caps",
+    "dark_scan_ms", "dark_scan_coal", "scan_coal", "ctrl_fast_flush",
+    "rx_pkts", "tx_pkts", "tx_drop", "tx_ring_full",
+    "tx_bp_retry", "tx_bp_ok", "tx_oom",
+    "roam_cnt", "rejoin_cnt", "disc_cnt", "link_loss",
+    "deauth_cnt", "bmiss_cnt", "last_reason", "vdev_dirty",
+)
+
+WIFI_STATS_DISTINCT_KEYS: Tuple[str, ...] = (
+    "aspm_armed",
+    "hp_live",
+    "hp_peak_kib",
+    "hp_oom",
+    "hp_bad_frees",
+    "dark_scan_coal",
+    "ctrl_fast_flush",
+    "burst_yields",
+    "tx_bp_retry",
+)
+
+
+def parse_effaceable_sysctl(text: str) -> Dict[str, Any]:
+    """Parse exact `hw.nx789j_effaceable` sysctl string (`MiniAppleEffaceableStorage.cpp:231`)."""
+    if not text:
+        return {}
+    m = EFFACEABLE_SYSCTL_RE.search(text)
+    if not m:
+        return {}
+    state = m.group(1)
+    crypto = m.group(2)
+    crypto_ok = (crypto.lower() == "ok")
+    lockers = int(m.group(3))
+    used = int(m.group(4))
+    cap = int(m.group(5))
+    gen = int(m.group(6))
+    slot = int(m.group(7))
+    reset = int(m.group(8))
+    get_hits = int(m.group(9))
+    get_misses = int(m.group(10))
+    sets = int(m.group(11))
+    eff = int(m.group(12))
+    torn = int(m.group(13))
+    fb = int(m.group(14))
+    werr = int(m.group(15))
+    healthy = bool(crypto_ok and state in ("ok", "ephemeral") and werr == 0 and fb == 0)
+    return {
+        "state": state,
+        "crypto": crypto,
+        "crypto_ok": crypto_ok,
+        "lockers": lockers,
+        "used": used,
+        "cap": cap,
+        "gen": gen,
+        "slot": slot,
+        "reset": reset,
+        "get_hits": get_hits,
+        "get_misses": get_misses,
+        "sets": sets,
+        "eff": eff,
+        "torn": torn,
+        "fb": fb,
+        "werr": werr,
+        "healthy": healthy,
+    }
+
+
+def parse_wifi_stats_sysctl(text: str) -> Dict[str, Any]:
+    """Parse exact 35-field `hw.nx789j_wifi_stats` / `WIFI_STATS ` WCN7860 Wi-Fi 7 telemetry (Wave 2 contract)."""
+    if not text:
+        return {}
+    segment = ""
+    for ln in text.splitlines():
+        if "nx789j_wifi_stats" in ln or "WIFI_STATS " in ln:
+            segment = ln
+            break
+    if not segment:
+        for ln in text.splitlines():
+            if any(re.search(rf"\b{k}=-?\d+\b", ln) for k in WIFI_STATS_DISTINCT_KEYS):
+                segment = ln
+                break
+    if not segment:
+        segment = text
+        if not any(re.search(rf"\b{k}=-?\d+\b", segment) for k in WIFI_STATS_DISTINCT_KEYS):
+            return {}
+    parsed: Dict[str, Any] = {}
+    for k in WIFI_STATS_KEYS:
+        m = re.search(rf"\b{k}=(-?\d+)\b", segment)
+        if m:
+            parsed[k] = int(m.group(1))
+    if not parsed:
+        return {}
+    if ("nx789j_wifi_stats" not in segment and "WIFI_STATS " not in segment) and not any(k in parsed for k in WIFI_STATS_DISTINCT_KEYS):
+        return {}
+    bad_frees = int(parsed.get("hp_bad_frees", 0))
+    hp_oom = int(parsed.get("hp_oom", 0))
+    rddm = int(parsed.get("rddm", 0))
+    stage = parsed.get("stage")
+    aspm_ok = True if (stage is None or stage < 6 or parsed.get("aspm_armed") is None) else (int(parsed["aspm_armed"]) == 1)
+    parsed["healthy"] = bool(bad_frees == 0 and hp_oom == 0 and rddm == 0 and aspm_ok)
+    return parsed
+
+
 def _parse_accept_sysctl_blob(text: str) -> Dict[str, Any]:
-    """Parse sysctl/cpu_stats/battery telemetry from a live accept check stdout blob."""
+    """Parse sysctl/cpu_stats/battery/camera/effaceable/wifi telemetry from a live accept check stdout blob."""
     out: Dict[str, Any] = {}
     if not text:
         return out
@@ -2726,6 +2983,31 @@ def _parse_accept_sysctl_blob(text: str) -> Dict[str, Any]:
     m = re.search(r"\bois_mode=(\d+)", text)
     if m:
         out["cam_ois_mode"] = int(m.group(1))
+        out["cam_ois_closed_loop"] = (int(m.group(1)) != 0)
+    if any(tok in text for tok in ("USED_STOCK_SO", "used_stock_so", "M3_FLAGS", "m3_flags")):
+        m3_st = iq.parse_m3_stock_so_log(text)
+        if m3_st["used_stock_so_ok_events"] > 0 or m3_st["used_stock_so_bypass_events"] > 0 or m3_st["silent_downgrade_events"] > 0:
+            out["cam_used_stock_so"] = bool(m3_st["used_stock_so_enforced"])
+    eff = parse_effaceable_sysctl(text)
+    if eff:
+        out["eff_state"] = eff["state"]
+        out["eff_crypto"] = eff["crypto"]
+        out["eff_crypto_ok"] = eff["crypto_ok"]
+        out["eff_lockers"] = eff["lockers"]
+        out["eff_used"] = eff["used"]
+        out["eff_cap"] = eff["cap"]
+        out["eff_gen"] = eff["gen"]
+        out["eff_slot"] = eff["slot"]
+        out["eff_torn"] = eff["torn"]
+        out["eff_fb"] = eff["fb"]
+        out["eff_werr"] = eff["werr"]
+        out["eff_healthy"] = eff["healthy"]
+    wf = parse_wifi_stats_sysctl(text)
+    if wf:
+        for k in WIFI_STATS_KEYS:
+            if k in wf:
+                out[f"wifi_{k}"] = wf[k]
+        out["wifi_healthy"] = wf["healthy"]
     return out
 
 
@@ -2863,14 +3145,24 @@ def extract_silicon_wave_snapshot(
                         sil["bright_batt_current_ma"] = parsed["battery_current_ma"]
                 for ck, cv in checks.items():
                     txt = str(cv.get("out") or cv.get("stdout") or "") if isinstance(cv, dict) else (str(cv) if isinstance(cv, str) else "")
-                    if "live_frames=" not in txt:
+                    if not txt:
                         continue
                     cparsed = _parse_accept_sysctl_blob(txt)
-                    for k in ("cam_live_frames", "cam_pd_frames", "cam_exp_delay", "cam_ois_mode"):
+                    for k in (
+                        "cam_live_frames", "cam_pd_frames", "cam_exp_delay", "cam_ois_mode",
+                        "cam_ois_closed_loop", "cam_used_stock_so",
+                        "eff_state", "eff_crypto", "eff_crypto_ok", "eff_lockers", "eff_used",
+                        "eff_cap", "eff_gen", "eff_slot", "eff_torn", "eff_fb", "eff_werr", "eff_healthy",
+                        "wifi_aspm_armed", "wifi_hp_live", "wifi_hp_bad_frees", "wifi_dark_scan_coal",
+                        "wifi_ctrl_fast_flush", "wifi_rx_pkts", "wifi_tx_pkts", "wifi_roam_cnt",
+                        "wifi_hot_resets", "wifi_burst_yields", "wifi_healthy",
+                    ):
                         if k in cparsed and sil.get(k) is None:
                             sil[k] = cparsed[k]
                     if sil.get("cam_ois_mode") == 0 and (sil.get("cam_live_frames") or 0) > 0:
                         sil["cam_ois_flagged"] = True
+                    elif sil.get("cam_ois_mode") is not None and sil.get("cam_ois_mode") != 0:
+                        sil["cam_ois_flagged"] = False
         except Exception:
             pass
 
@@ -2937,10 +3229,47 @@ def extract_silicon_wave_snapshot(
                         sil["cam_exp_delay"] = int(cst["exp_delay"])
                     if cst.get("ois_mode") is not None:
                         sil["cam_ois_mode"] = int(cst["ois_mode"])
+                        sil["cam_ois_closed_loop"] = (int(cst["ois_mode"]) != 0)
                     if "ois_flagged" in vo:
                         sil["cam_ois_flagged"] = bool(vo["ois_flagged"])
                     if "stock_so_enforced" in vo:
                         sil["cam_used_stock_so"] = bool(vo["stock_so_enforced"])
+                elif vsch == "nx789j.cam.golden_raw.v1":
+                    if vo.get("overall_light"):
+                        sil["cam_golden_raw_light"] = str(vo["overall_light"])
+                    if "same_raw_verified" in vo:
+                        sil["cam_same_raw_verified"] = bool(vo["same_raw_verified"])
+                    if "stock_so_enforced" in vo:
+                        sil["cam_used_stock_so"] = bool(vo["stock_so_enforced"])
+                    if "ois_flagged" in vo:
+                        sil["cam_ois_flagged"] = bool(vo["ois_flagged"])
+                elif vsch == "nx789j.effaceable.verify.v1":
+                    ef = vo.get("effaceable") or vo.get("telemetry") or vo.get("parsed") or {}
+                    if isinstance(ef, str):
+                        ef = parse_effaceable_sysctl(ef)
+                    elif isinstance(vo.get("raw_sysctl"), str) and not ef:
+                        ef = parse_effaceable_sysctl(vo["raw_sysctl"])
+                    if isinstance(ef, dict):
+                        if ef.get("state") is not None:
+                            sil["eff_state"] = str(ef["state"])
+                        if ef.get("crypto") is not None:
+                            sil["eff_crypto"] = str(ef["crypto"])
+                            sil["eff_crypto_ok"] = (str(ef["crypto"]).lower() == "ok")
+                        if ef.get("crypto_ok") is not None:
+                            sil["eff_crypto_ok"] = bool(ef["crypto_ok"])
+                        for ek in ("lockers", "used", "cap", "gen", "slot", "torn", "fb", "werr"):
+                            if ef.get(ek) is not None:
+                                sil[f"eff_{ek}"] = int(ef[ek])
+                elif vsch in ("nx789j.wifi.verify.v1", "nx789j.wifi.stats.verify.v1"):
+                    wf = vo.get("wifi_stats") or vo.get("telemetry") or vo.get("parsed") or {}
+                    if isinstance(wf, str):
+                        wf = parse_wifi_stats_sysctl(wf)
+                    elif isinstance(vo.get("raw_sysctl"), str) and not wf:
+                        wf = parse_wifi_stats_sysctl(vo["raw_sysctl"])
+                    if isinstance(wf, dict):
+                        for wk in WIFI_STATS_KEYS:
+                            if wf.get(wk) is not None:
+                                sil[f"wifi_{wk}"] = int(wf[wk])
                 archived_live_verdicts.append((vf.stem, vo))
 
         if archived_live_verdicts:
@@ -3398,6 +3727,9 @@ FLEET_TREND_CSV_FIELDS = [
     "trend_status",
     "cold_boot_s", "active_cpus", "soc_temp_c", "com6_hottest_max_c", "com6_hottest_min_c",
     "prime_khz", "prime_busy_pct", "psci_cl5", "dark_batt_current_ma", "ips_crashes",
+    "eff_state", "eff_lockers", "eff_werr",
+    "wifi_aspm_armed", "wifi_hp_bad_frees", "wifi_ctrl_fast_flush",
+    "cam_ois_mode", "cam_ois_closed_loop", "cam_used_stock_so",
 ]
 
 
@@ -3594,8 +3926,61 @@ def build_fleet_trend_ledger(
         tr_pass = int(counts.get("trends_pass", sum(1 for t in strends if t.get("overall_pass"))))
         tr_fail = int(counts.get("trends_fail", max(0, tr_tot - tr_pass)))
 
+        sil = fleet.get("silicon_telemetry") if isinstance(fleet.get("silicon_telemetry"), dict) else {}
+        cal_cnt = len(fleet.get("serial_log_calibrations") or [])
+        eff_state = str(sil["eff_state"]) if sil.get("eff_state") is not None else None
+        eff_crypto_ok = bool(sil["eff_crypto_ok"]) if sil.get("eff_crypto_ok") is not None else None
+        eff_lockers = int(sil["eff_lockers"]) if sil.get("eff_lockers") is not None else None
+        eff_werr = int(sil["eff_werr"]) if sil.get("eff_werr") is not None else None
+        eff_fb = int(sil["eff_fb"]) if sil.get("eff_fb") is not None else None
+        wifi_aspm_armed = int(sil["wifi_aspm_armed"]) if sil.get("wifi_aspm_armed") is not None else None
+        wifi_hp_bad_frees = int(sil["wifi_hp_bad_frees"]) if sil.get("wifi_hp_bad_frees") is not None else None
+        wifi_ctrl_fast_flush = int(sil["wifi_ctrl_fast_flush"]) if sil.get("wifi_ctrl_fast_flush") is not None else None
+        cam_ois_mode = int(sil["cam_ois_mode"]) if sil.get("cam_ois_mode") is not None else None
+        if sil.get("cam_ois_closed_loop") is not None:
+            cam_ois_closed_loop: Optional[bool] = bool(sil["cam_ois_closed_loop"])
+        elif cam_ois_mode is not None:
+            cam_ois_closed_loop = bool(cam_ois_mode != 0)
+        else:
+            cam_ois_closed_loop = None
+        cam_used_stock_so = bool(sil["cam_used_stock_so"]) if sil.get("cam_used_stock_so") is not None else None
+
+        sil_breach = bool(
+            cam_used_stock_so is False
+            or eff_crypto_ok is False
+            or (wifi_hp_bad_frees is not None and wifi_hp_bad_frees > 0)
+        )
+        sil_regressed = bool(
+            (eff_werr is not None and eff_werr > 0)
+            or (eff_fb is not None and eff_fb > 0)
+            or eff_state == "fallback"
+            or (prev_row is not None and prev_row.get("cam_ois_closed_loop") is True and cam_ois_closed_loop is False)
+        )
+        sil_improved = bool(
+            prev_row is not None
+            and not sil_breach
+            and not sil_regressed
+            and (
+                (prev_row.get("cam_ois_closed_loop") is False and cam_ois_closed_loop is True)
+                or (
+                    prev_row.get("eff_state") in (None, "unloaded", "ephemeral")
+                    and eff_state == "ok"
+                    and eff_crypto_ok is not False
+                    and (eff_werr or 0) == 0
+                )
+                or (
+                    prev_row.get("wifi_aspm_armed") in (None, 0)
+                    and wifi_aspm_armed is not None
+                    and wifi_aspm_armed > 0
+                    and (wifi_hp_bad_frees or 0) == 0
+                )
+            )
+        )
+
         raw_breaches = sum(len(s.get("safety_breaches") or []) for s in subs) + sum(len(t.get("safety_breaches") or []) for t in strends)
-        saf_ok = bool(fleet.get("safety_invariants_ok", raw_breaches == 0))
+        if sil_breach:
+            raw_breaches += 1
+        saf_ok = bool(fleet.get("safety_invariants_ok", True)) and (raw_breaches == 0)
         breach_cnt = raw_breaches if raw_breaches > 0 else (0 if saf_ok else 1)
         total_breaches_ever += breach_cnt
 
@@ -3633,7 +4018,7 @@ def build_fleet_trend_ledger(
         if prev_row is None:
             if breach_cnt > 0 or not saf_ok:
                 t_status = "BREACH"
-            elif verdict == "FAIL" or cb_ver in ("FAIL", "REGRESSED") or ba_fail > 0 or bt_ver == "FAIL" or tr_fail > 0:
+            elif verdict == "FAIL" or cb_ver in ("FAIL", "REGRESSED") or ba_fail > 0 or bt_ver == "FAIL" or tr_fail > 0 or sil_regressed:
                 t_status = "FAIL"
             else:
                 t_status = "BASELINE"
@@ -3651,6 +4036,7 @@ def build_fleet_trend_ledger(
                 or (int(prev_row["trends_pass"]) > 0 and tr_pass < int(prev_row["trends_pass"]))
                 or cb_ver in ("FAIL", "REGRESSED")
                 or (par_delta is not None and par_delta < -abs(max_parity_drop))
+                or sil_regressed
             ):
                 t_status = "REGRESSED"
             elif (
@@ -3660,6 +4046,7 @@ def build_fleet_trend_ledger(
                 or ba_pass > int(prev_row["bundle_audits_pass"])
                 or tr_pass > int(prev_row["trends_pass"])
                 or (par_delta is not None and par_delta >= 0.15)
+                or sil_improved
             ):
                 t_status = "IMPROVED"
             else:
@@ -3667,9 +4054,6 @@ def build_fleet_trend_ledger(
 
         if t_status in ("REGRESSED", "BREACH", "FAIL"):
             regressed_waves += 1
-
-        sil = fleet.get("silicon_telemetry") if isinstance(fleet.get("silicon_telemetry"), dict) else {}
-        cal_cnt = len(fleet.get("serial_log_calibrations") or [])
 
         row = {
             "wave": wave,
@@ -3716,6 +4100,15 @@ def build_fleet_trend_ledger(
             "dark_batt_current_ma": int(sil["dark_batt_current_ma"]) if sil.get("dark_batt_current_ma") is not None else None,
             "ips_crashes": int(sil["ips_crashes"]) if sil.get("ips_crashes") is not None else None,
             "mpss_ready_ms": int(sil["mpss_ready_ms"]) if sil.get("mpss_ready_ms") is not None else None,
+            "eff_state": eff_state,
+            "eff_lockers": eff_lockers,
+            "eff_werr": eff_werr,
+            "wifi_aspm_armed": wifi_aspm_armed,
+            "wifi_hp_bad_frees": wifi_hp_bad_frees,
+            "wifi_ctrl_fast_flush": wifi_ctrl_fast_flush,
+            "cam_ois_mode": cam_ois_mode,
+            "cam_ois_closed_loop": cam_ois_closed_loop,
+            "cam_used_stock_so": cam_used_stock_so,
             "calibrations_count": cal_cnt,
         }
         rows.append(row)
@@ -3767,6 +4160,9 @@ def build_fleet_trend_ledger(
         or r.get("soc_temp_c") is not None
         or r.get("com6_hottest_min_c") is not None
         or r.get("psci_cl5") is not None
+        or r.get("eff_state") is not None
+        or r.get("wifi_aspm_armed") is not None
+        or r.get("cam_ois_mode") is not None
         for r in rows
     )
     net_boot_delta = round(boot_vals[-1] - boot_vals[0], 1) if len(boot_vals) >= 2 else (0.0 if len(boot_vals) == 1 else None)
@@ -3812,6 +4208,14 @@ def build_fleet_trend_ledger(
         "latest_psci_cl5": latest.get("psci_cl5") if latest else None,
         "latest_active_cpus": latest.get("active_cpus") if latest else None,
         "latest_dark_batt_current_ma": latest.get("dark_batt_current_ma") if latest else None,
+        "latest_eff_state": latest.get("eff_state") if latest else None,
+        "latest_eff_lockers": latest.get("eff_lockers") if latest else None,
+        "latest_eff_werr": latest.get("eff_werr") if latest else None,
+        "latest_wifi_aspm_armed": latest.get("wifi_aspm_armed") if latest else None,
+        "latest_wifi_hp_bad_frees": latest.get("wifi_hp_bad_frees") if latest else None,
+        "latest_cam_ois_mode": latest.get("cam_ois_mode") if latest else None,
+        "latest_cam_ois_closed_loop": latest.get("cam_ois_closed_loop") if latest else None,
+        "latest_cam_used_stock_so": latest.get("cam_used_stock_so") if latest else None,
         "latest_safety_invariants_ok": latest["safety_invariants_ok"] if latest else False,
         "total_safety_breaches_ever": total_breaches_ever,
         "best_camera_parity_10": round(best_par, 2) if best_par is not None else None,
@@ -3918,6 +4322,37 @@ def render_fleet_trend_markdown(
                 f"| `{r['wave']}` | `{r.get('git_commit') or '-'}` | {cb_s} | {cpu_s} | {soc_s} "
                 f"| {c6_s} | {pr_s} | {cl5_s} | {ma_s} | {ips_s} |"
             )
+    if any(
+        r.get("eff_state") is not None
+        or r.get("wifi_aspm_armed") is not None
+        or r.get("cam_ois_mode") is not None
+        or r.get("cam_used_stock_so") is not None
+        for r in ledger.get("rows", [])
+    ):
+        lines.extend([
+            "",
+            "## v58-wave17 Subsystems: EffaceableStorage, WCN7860 Wi-Fi 7 & Camera OIS/Stock-SO",
+            "| Wave | Effaceable (state / lockers / werr) | Wi-Fi 7 (aspm / bad_frees / fast_flush) | Camera OIS (mode / closed_loop) | USED_STOCK_SO | Trend |",
+            "| --- | :---: | :---: | :---: | :---: | :---: |",
+        ])
+        for r in ledger.get("rows", []):
+            eff_s = (
+                f"{r['eff_state']} / {r.get('eff_lockers', '-')} / {r.get('eff_werr', 0)}"
+                if r.get("eff_state") is not None
+                else "-"
+            )
+            wf_s = (
+                f"{r.get('wifi_aspm_armed', '-')} / {r.get('wifi_hp_bad_frees', 0)} / {r.get('wifi_ctrl_fast_flush', '-')}"
+                if (r.get("wifi_aspm_armed") is not None or r.get("wifi_hp_bad_frees") is not None)
+                else "-"
+            )
+            ois_s = (
+                f"{r.get('cam_ois_mode', '-')} / {r.get('cam_ois_closed_loop', '-')}"
+                if (r.get("cam_ois_mode") is not None or r.get("cam_ois_closed_loop") is not None)
+                else "-"
+            )
+            so_s = str(r["cam_used_stock_so"]) if r.get("cam_used_stock_so") is not None else "-"
+            lines.append(f"| `{r['wave']}` | {eff_s} | {wf_s} | {ois_s} | {so_s} | **{r['trend_status']}** |")
     if ledger.get("input_integrity_errors"):
         lines.extend(["", "## Signed Input Integrity Violations"])
         for err in ledger["input_integrity_errors"]:
@@ -4322,6 +4757,42 @@ def render_fleet_trend_html(
             + "<thead><tr><th>Wave</th><th>Commit</th><th>Cold Boot</th><th>CPUs</th><th>SoC Temp</th><th>COM6 Min/Max</th><th>Prime Cluster</th><th>PSCI CL5</th><th>Dark Batt</th><th>.ips</th></tr></thead>"
             + "<tbody>" + "\n".join(sil_rows_html) + "</tbody></table></div></section>\n"
         )
+        if any(
+            r.get("eff_state") is not None
+            or r.get("wifi_aspm_armed") is not None
+            or r.get("cam_ois_mode") is not None
+            or r.get("cam_used_stock_so") is not None
+            for r in rows
+        ):
+            w17_rows_html: List[str] = []
+            for r in rows:
+                eff_s = (
+                    f"{r['eff_state']} / L:{r.get('eff_lockers', '-')} / werr:{r.get('eff_werr', 0)}"
+                    if r.get("eff_state") is not None
+                    else "-"
+                )
+                wf_s = (
+                    f"aspm:{r.get('wifi_aspm_armed', '-')} / bad:{r.get('wifi_hp_bad_frees', 0)} / ff:{r.get('wifi_ctrl_fast_flush', '-')}"
+                    if (r.get("wifi_aspm_armed") is not None or r.get("wifi_hp_bad_frees") is not None)
+                    else "-"
+                )
+                ois_s = (
+                    f"mode:{r.get('cam_ois_mode', '-')} / closed:{r.get('cam_ois_closed_loop', '-')}"
+                    if (r.get("cam_ois_mode") is not None or r.get("cam_ois_closed_loop") is not None)
+                    else "-"
+                )
+                so_s = str(r["cam_used_stock_so"]) if r.get("cam_used_stock_so") is not None else "-"
+                w17_rows_html.append(
+                    f"<tr><td><code>{esc(r['wave'])}</code></td><td><code>{esc(eff_s)}</code></td>"
+                    f"<td><code>{esc(wf_s)}</code></td><td><code>{esc(ois_s)}</code></td>"
+                    f"<td><b>{esc(so_s)}</b></td><td><b>{esc(r['trend_status'])}</b></td></tr>"
+                )
+            sil_card += (
+                "<section class='card'><h2>v58-wave17 Subsystems: EffaceableStorage, WCN7860 Wi-Fi 7 &amp; Camera OIS/Stock-SO</h2>"
+                "<div class='tbl-wrap'><table><thead><tr><th>Wave</th><th>EffaceableStorage (BAG1)</th>"
+                "<th>WCN7860 Wi-Fi 7</th><th>Camera OIS</th><th>USED_STOCK_SO</th><th>Trend</th></tr></thead>"
+                "<tbody>" + "\n".join(w17_rows_html) + "</tbody></table></div></section>\n"
+            )
 
     css = (
         "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.45;}"
@@ -4900,6 +5371,8 @@ def verify_any_fleet_bundle(
             sch = str(json.loads(mp.read_text(encoding="utf-8")).get("schema") or "")
             if sch == FLEET_TREND_BUNDLE_SCHEMA:
                 return verify_fleet_trend_bundle(bundle_dir, require_pass=require_pass)
+            if sch == grr.GOLDEN_RAW_BUNDLE_SCHEMA:
+                return grr.verify_golden_raw_bundle(bundle_dir, require_pass=require_pass)
         except Exception:
             pass
     return verify_morning_bundle(bundle_dir, require_pass=require_pass)
@@ -5090,6 +5563,9 @@ def verify_bundle_tree(
         elif b_schema == FLEET_TREND_BUNDLE_SCHEMA:
             res = verify_fleet_trend_bundle(bdir, require_pass=require_pass)
             kind = "fleet_trend"
+        elif b_schema == grr.GOLDEN_RAW_BUNDLE_SCHEMA:
+            res = grr.verify_golden_raw_bundle(bdir, require_pass=require_pass)
+            kind = "golden_raw"
         else:
             res = _verify_generic_signed_bundle(bdir, require_pass=require_pass)
             kind = "subsystem"
@@ -5590,6 +6066,55 @@ def run_offline_fleet_suite() -> Dict[str, Any]:
     checks["stock_parity_5stage_and_v58w16b"] = "PASS" if p5_gate_ok else "FAIL"
     ok = ok and p5_gate_ok
 
+    # Wave 41: Golden-RAW first-class ingestion + v58-wave17 EffaceableStorage & WCN7860 Wi-Fi 7 P0 guards
+    gr_ok_rep = grr.run_offline_golden_raw_suite()
+    gr_raw_bad = dict(gr_ok_rep, verdict="FAIL", overall_pass=False, same_raw_verified=False, checks_failed=1, failures=["same_raw_sha256_identity: mismatch"])
+    eff_ok_rep = {
+        "schema": "nx789j.effaceable.verify.v1", "readonly": True, "verdict": "PASS",
+        "checks_passed": 8, "checks_failed": 0,
+        "effaceable": parse_effaceable_sysctl(
+            "state=ok crypto=ok lockers=1 used=32 cap=960 gen=2 slot=1 reset=0 gets=5/0 sets=2 eff=0 torn=0 fb=0 werr=0"
+        ),
+    }
+    eff_bad_rep = dict(
+        eff_ok_rep, verdict="PASS",
+        effaceable=parse_effaceable_sysctl(
+            "state=fallback crypto=FAIL lockers=0 used=0 cap=960 gen=0 slot=-1 reset=0 gets=0/1 sets=0 eff=0 torn=0 fb=1 werr=2"
+        ),
+    )
+    wifi_ok_rep = {
+        "schema": "nx789j.wifi.verify.v1", "readonly": True, "verdict": "PASS",
+        "checks_passed": 10, "checks_failed": 0,
+        "wifi_stats": parse_wifi_stats_sysctl(
+            "hw.nx789j_wifi_stats: aspm_armed=1 hp_live=42 hp_bad_frees=0 dark_scan_coal=12 ctrl_fast_flush=8 rx_pkts=15400 tx_pkts=6200 roam_cnt=2 hot_resets=0 burst_yields=3"
+        ),
+    }
+    wifi_bad_rep = dict(
+        wifi_ok_rep, verdict="PASS",
+        wifi_stats=parse_wifi_stats_sysctl(
+            "hw.nx789j_wifi_stats: aspm_armed=1 hp_live=42 hp_bad_frees=2 dark_scan_coal=12 ctrl_fast_flush=8 rx_pkts=100 tx_pkts=50 roam_cnt=0 hot_resets=1 burst_yields=0"
+        ),
+    )
+    f_w17_ok = build_fleet_summary(green_in[:2] + [("cam_golden_raw", gr_ok_rep), ("effaceable", eff_ok_rep), ("wifi", wifi_ok_rep)])
+    f_gr_bad = build_fleet_summary(green_in[:1] + [("cam_golden_raw", gr_raw_bad)])
+    f_eff_bad = build_fleet_summary(green_in[:1] + [("effaceable", eff_bad_rep)])
+    f_wf_bad = build_fleet_summary(green_in[:1] + [("wifi", wifi_bad_rep)])
+    w17_gate_ok = (
+        f_w17_ok["verdict"] == "PASS"
+        and f_w17_ok["safety_invariants_ok"] is True
+        and any(s["key"] == "cam_golden_raw" and s["status"] == "PASS" for s in f_w17_ok["subsystems"])
+        and any(s["key"] == "effaceable" and s["status"] == "PASS" for s in f_w17_ok["subsystems"])
+        and any(s["key"] == "wifi" and s["status"] == "PASS" for s in f_w17_ok["subsystems"])
+        and f_gr_bad["verdict"] == "FAIL"
+        and any("GOLDEN_RAW_INPUT_MISMATCH" in a["code"] and a["severity"] == "P0_CRITICAL" for a in f_gr_bad["action_items"])
+        and f_eff_bad["verdict"] == "FAIL"
+        and any("EFFACEABLE_CRYPTO_FAIL" in a["code"] and a["severity"] == "P0_CRITICAL" for a in f_eff_bad["action_items"])
+        and f_wf_bad["verdict"] == "FAIL"
+        and any("WIFI_DMA_HEAP_BAD_FREE" in a["code"] and a["severity"] == "P0_CRITICAL" for a in f_wf_bad["action_items"])
+    )
+    checks["golden_raw_and_v58w17_subsystems"] = "PASS" if w17_gate_ok else "FAIL"
+    ok = ok and w17_gate_ok
+
     return {
         "schema": FLEET_SCHEMA,
         "readonly": True,
@@ -5904,6 +6429,60 @@ def run_offline_fleet_trend_suite() -> Dict[str, Any]:
             "w16b_zero_safety_breaches": bool(f_w16b_snap["safety_invariants_ok"]),
         })
 
+        # Positive 5 (Wave 41): v58-wave16b (ois_mode=0) -> v58-wave17 (ois_mode=1, USED_STOCK_SO=1, Effaceable ok, Wi-Fi 7 ASPM armed, Golden-RAW GREEN)
+        w17_gr = grr.run_offline_golden_raw_suite()
+        w17_eff = {
+            "schema": "nx789j.effaceable.verify.v1", "readonly": True, "verdict": "PASS",
+            "checks_passed": 8, "checks_failed": 0,
+            "effaceable": parse_effaceable_sysctl(
+                "state=ok crypto=ok lockers=1 used=32 cap=960 gen=2 slot=1 reset=0 gets=5/0 sets=2 eff=0 torn=0 fb=0 werr=0"
+            ),
+        }
+        w17_wifi = {
+            "schema": "nx789j.wifi.verify.v1", "readonly": True, "verdict": "PASS",
+            "checks_passed": 10, "checks_failed": 0,
+            "wifi_stats": parse_wifi_stats_sysctl(
+                "hw.nx789j_wifi_stats: aspm_armed=1 hp_live=42 hp_bad_frees=0 dark_scan_coal=12 ctrl_fast_flush=8 rx_pkts=15400 tx_pkts=6200 roam_cnt=2 hot_resets=0 burst_yields=3"
+            ),
+        }
+        f_w16b_evo = build_fleet_summary([("cam_live", vcl.run_offline_suite("post-capture")), ("cam_parity5", w16b_p5)])
+        f_w16b_evo["wave_name"] = "v58-wave16b"
+        f_w16b_evo["silicon_telemetry"] = {
+            "git_commit": "c57c501", "ips_crashes": 0, "cold_boot_s": 63.1, "soc_temp_c": 42.5,
+            "cam_live_frames": 22161, "cam_pd_frames": 21295, "cam_exp_delay": 2,
+            "cam_ois_mode": 0, "cam_ois_closed_loop": False, "cam_ois_flagged": True, "cam_used_stock_so": True,
+            "eff_state": "ephemeral", "eff_crypto_ok": True, "eff_lockers": 0, "eff_werr": 0,
+            "wifi_aspm_armed": 0, "wifi_hp_bad_frees": 0, "wifi_ctrl_fast_flush": 0,
+        }
+        f_w17_evo = build_fleet_summary([
+            ("cam_live", vcl.run_offline_suite("post-capture")),
+            ("cam_parity5", w16b_p5),
+            ("cam_golden_raw", w17_gr),
+            ("effaceable", w17_eff),
+            ("wifi", w17_wifi),
+        ])
+        f_w17_evo["wave_name"] = "v58-wave17"
+        f_w17_evo["silicon_telemetry"] = {
+            "git_commit": "592a150", "ips_crashes": 0, "cold_boot_s": 61.8, "soc_temp_c": 41.2,
+            "cam_live_frames": 24000, "cam_pd_frames": 23500, "cam_exp_delay": 2,
+            "cam_ois_mode": 1, "cam_ois_closed_loop": True, "cam_ois_flagged": False, "cam_used_stock_so": True,
+            "eff_state": "ok", "eff_crypto_ok": True, "eff_lockers": 1, "eff_werr": 0,
+            "wifi_aspm_armed": 1, "wifi_hp_bad_frees": 0, "wifi_ctrl_fast_flush": 8,
+        }
+        t_w17 = build_fleet_trend_ledger([("v58-wave16b", f_w16b_evo), ("v58-wave17", f_w17_evo)])
+        tb_w17 = tdp / "w17_trend_bundle"
+        man_w17 = export_fleet_trend_bundle(t_w17, tb_w17)
+        vb_w17 = verify_fleet_trend_bundle(tb_w17, require_pass=True)
+        ht_w17 = render_fleet_trend_html(t_w17)
+        _rec_sc("real-silicon-v58w16b-to-v58w17-evolution", {
+            "w17_overall_pass": bool(t_w17["overall_pass"]),
+            "w17_trend_improved": t_w17["rows"][-1]["trend_status"] == "IMPROVED",
+            "w17_ois_closed_loop": t_w17["latest_cam_ois_closed_loop"] is True and t_w17["latest_cam_ois_mode"] == 1,
+            "w17_eff_and_wifi_ok": t_w17["latest_eff_state"] == "ok" and t_w17["latest_wifi_aspm_armed"] == 1 and t_w17["latest_wifi_hp_bad_frees"] == 0,
+            "w17_html_section_zero_cdn": ("v58-wave17 Subsystems:" in ht_w17) and ("http://" not in ht_w17.lower()) and ("\r" not in ht_w17),
+            "w17_bundle_gate8_pass": bool(man_w17.get("self_verify_ok")) and vb_w17["checks_passed"] == 8 and vb_w17["checks_failed"] == 0,
+        })
+
         # 6 Negative regression, anti-tamper & live-calibration fail-closed guards (ALL MUST BE CAUGHT)
         t_drop = build_fleet_trend_ledger([("v58-wave1", f_w3), ("v58-wave2", f_w1)])
         neg_guards["neg_subsystem_assertion_drop"] = "CAUGHT" if (not t_drop["overall_pass"] and t_drop["rows"][-1]["trend_status"] == "REGRESSED") else "MISSED"
@@ -6010,7 +6589,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Diff two nx789j.fleet.dashboard.v1 snapshots or signed morning bundle dirs and gate cross-wave regressions",
     )
     ap.add_argument("--max-parity-drop", type=float, default=0.25, help="Max allowed Camera ObjParity/10 drop in --compare-fleet / --fleet-trend (default: 0.25)")
-    ap.add_argument("--offline-fixture", choices=("all", "bundle-all", "trend-all", "parity5-all"), help="Run deterministic offline fleet CI fixture suite (all / bundle-all / trend-all / parity5-all)")
+    ap.add_argument("--offline-fixture", choices=("all", "bundle-all", "trend-all", "parity5-all", "golden-raw-all"), help="Run deterministic offline fleet CI fixture suite (all / bundle-all / trend-all / parity5-all / golden-raw-all)")
     ap.add_argument(
         "--run-all-offline-ci",
         action="store_true",
@@ -6209,10 +6788,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             res = run_offline_fleet_trend_suite()
         elif args.offline_fixture == "parity5-all":
             res = vcl.run_offline_parity5_suite()
+        elif args.offline_fixture == "golden-raw-all":
+            res = grr.run_offline_golden_raw_suite()
         else:
             res = run_offline_fleet_suite()
         print(json.dumps(res, indent=2, ensure_ascii=False))
-        return 0 if res["verdict"] == "PASS" else (2 if args.offline_fixture in ("bundle-all", "trend-all", "parity5-all") else 1)
+        return 0 if res["verdict"] == "PASS" else (2 if args.offline_fixture in ("bundle-all", "trend-all", "parity5-all", "golden-raw-all") else 1)
 
     inputs: List[Tuple[str, Dict[str, Any]]] = []
     ci_runs: List[Dict[str, Any]] = []

@@ -7221,6 +7221,584 @@ class TestEvalIQ(unittest.TestCase):
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 146)
 
+    def test_147_wave41_golden_raw_same_input_6scene_replay_and_traffic_lights(self) -> None:
+        import golden_raw_replay as grr
+
+        # 1) Standalone offline fixture suite (6 canonical scenes GREEN + v58-wave16b YELLOW + 6 negative guards)
+        r_fx = subprocess.run(
+            [sys.executable, str(THIS_DIR / "golden_raw_replay.py"), "--offline-fixture", "all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_fx.returncode, 0, r_fx.stdout + r_fx.stderr)
+        fx = json.loads(r_fx.stdout)
+        self.assertEqual(fx["schema"], "nx789j.cam.golden_raw.v1")
+        self.assertEqual(fx["verdict"], "PASS")
+        self.assertTrue(fx["same_raw_verified"])
+        self.assertTrue(fx["stock_so_enforced"])
+        self.assertEqual(len(fx["negative_guards"]), 6)
+        self.assertEqual(set(fx["negative_guards"].values()), {"CAUGHT"})
+
+        # 2) Disk suite auto-discovery (<suite>/<scene>/{stock,ios}) + SHA-256 identity + XSS/zero-CDN HTML + optional real PNG pixel pair
+        with tempfile.TemporaryDirectory(prefix="test_w41_gr_") as td:
+            tdp = pathlib.Path(td)
+            suite_dir = tdp / "golden_suite"
+            raw_bytes = b"NX789J_RAW10_BAYER_GOLDEN_FRAME_0001" * 128
+
+            def _write_scene_pack(scene_name: str, *, ois_mode: int = 1, stock_so: int = 1, resp_flags: int = 0x68, mutate_raw: bool = False) -> pathlib.Path:
+                s_dir = suite_dir / scene_name / "stock"
+                i_dir = suite_dir / scene_name / "ios"
+                s_dir.mkdir(parents=True, exist_ok=True)
+                i_dir.mkdir(parents=True, exist_ok=True)
+                (s_dir / "frame_00.dng").write_bytes(raw_bytes)
+                (i_dir / "frame_00.dng").write_bytes((raw_bytes[:-1] + b"X") if mutate_raw else raw_bytes)
+                stock_meta = {
+                    "sensor": "ov50e40", "exp_delay": 2, "ois_mode": 1,
+                    "r_gain": 2.15, "b_gain": 2.10, "cct": 4500, "adrc": 1.40,
+                    "usecase": "ZSL_MFNR_HDR", "LTM": {"knee_hi": 0.88}, "ASF": {"gain": 1.05},
+                    "is_display_p3": True, "color_profile": "Display P3",
+                }
+                ios_meta = dict(
+                    stock_meta,
+                    ois_mode=ois_mode,
+                    live_frames=24000, pd_frames=23500,
+                    r_gain=2.16, b_gain=2.11, cct=4512, adrc=1.405,
+                    used_stock_so=stock_so, resp_flags=resp_flags, peak_rss_mb=218.5, svm_live_kb=0,
+                    LTM={"knee_hi": 0.885}, ASF={"gain": 1.06},
+                )
+                if not HAS_NUMPY_PIL:
+                    ios_meta["hard_metrics"] = {
+                        "ssim": 0.962, "delta_e00_max": 1.25, "white_text_clip_diff_pct": 0.08,
+                        "stroke_contrast_ratio": 0.985, "sharpness_ratio": 1.01, "dark_noise_ratio": 1.02,
+                        "cam3ad_peak_rss_mb": 218.5,
+                    }
+                (s_dir / "camx_3a_ofe_ipe.json").write_text(json.dumps(stock_meta) + "\n", encoding="utf-8", newline="\n")
+                (i_dir / "camx_3a_ofe_ipe.json").write_text(json.dumps(ios_meta) + "\n", encoding="utf-8", newline="\n")
+                (i_dir / "cam3ad.log").write_text(
+                    f"cam3ad: M3_MF_STILL sid=6 cam_id=0 route=3 N=4+2 status=0 stock_so={stock_so} ocl=0 "
+                    f"flags=0x{resp_flags:02x} ocl_disp=0 m3=178.0ms m4=41.2ms rss=223744KB svm=0KB\n",
+                    encoding="utf-8", newline="\n",
+                )
+                if HAS_NUMPY_PIL:
+                    hdr = bytearray(128)
+                    hdr[36:40] = b"acsp"
+                    utf16 = "Display P3".encode("utf-16-be")
+                    mluc = b"mluc\x00\x00\x00\x00" + (1).to_bytes(4, "big") + (12).to_bytes(4, "big") + b"enUS" + len(utf16).to_bytes(4, "big") + (28).to_bytes(4, "big") + utf16
+                    p3_icc = bytes(hdr) + (1).to_bytes(4, "big") + b"desc" + (144).to_bytes(4, "big") + len(mluc).to_bytes(4, "big") + mluc
+                    ex = Image.Exif()
+                    ex[0x010F] = "Apple"; ex[0x0110] = "iPhone 17 Pro"; ex[0x0112] = 1
+                    sub_ex = ex.get_ifd(0x8769)
+                    sub_ex[0x9003] = "2026:12:08 05:30:00"; sub_ex[0xA434] = "iPhone 17 Pro back camera 6.765mm f/1.78"
+                    sub_ex[0x920A] = 6.765; sub_ex[0xA405] = 24; sub_ex[0x829D] = 1.78; sub_ex[0x829A] = 1.0 / 60.0; sub_ex[0x8827] = 200
+                    arr = np.full((128, 128, 3), 118, dtype=np.uint8)
+                    arr[12:44, 12:76] = [14, 14, 14]
+                    arr[22:34, 20:68:4] = [235, 235, 235]
+                    arr[64:112, 16:64] = [32, 32, 34]
+                    Image.fromarray(arr).save(s_dir / "stock_out.jpg", quality=98, exif=ex.tobytes(), icc_profile=p3_icc)
+                    Image.fromarray(np.clip(arr.astype(np.int16) + 1, 0, 255).astype(np.uint8)).save(i_dir / "ios_out.jpg", quality=98, exif=ex.tobytes(), icc_profile=p3_icc)
+                return suite_dir / scene_name
+
+            _write_scene_pack("01_daylight_landscape", ois_mode=1)
+            _write_scene_pack("02_night_neon_white_text", ois_mode=1)
+            j_out, c_out, m_out, h_out = tdp / "gr.json", tdp / "gr.csv", tdp / "gr.md", tdp / "gr.html"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "golden_raw_replay.py"),
+                    "--suite-dir", str(suite_dir), "--wave-name", "v58-wave17",
+                    "--json-out", str(j_out), "--csv-out", str(c_out), "--md-out", str(m_out), "--html-out", str(h_out),
+                    "--require-ois-closed-loop", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            rep = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(rep["overall_light"], "GREEN")
+            self.assertTrue(rep["same_raw_verified"])
+            self.assertTrue(rep["stock_so_enforced"])
+            self.assertEqual(rep["scenes_green"], 2)
+            for p in (j_out, c_out, m_out, h_out):
+                self.assertEqual(p.read_bytes().count(b"\r"), 0, f"CR in {p.name}")
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertIn("<svg ", ht)
+            self.assertNotIn("<script", ht.lower())
+            self.assertNotIn("http://", ht.lower())
+            self.assertNotIn("https://", ht.lower())
+
+            # XSS payload in title / scene name MUST be escaped
+            ht_xss = grr.render_golden_raw_html(rep, title="Golden <script>w41()</script>")
+            self.assertNotIn("<script>w41()</script>", ht_xss)
+            self.assertIn("&lt;script&gt;w41()&lt;/script&gt;", ht_xss)
+
+            # Custom replay_fn callback hook works end-to-end
+            called: List[str] = []
+            def _replay_cb(sp: pathlib.Path, ip: pathlib.Path) -> Dict[str, Any]:
+                called.append(sp.parent.name)
+                return {"log_text": "cam3ad: M3_MF_STILL status=0 stock_so=1 flags=0x68 rss=210000KB svm=0KB\n"}
+            cb_res = grr.evaluate_golden_raw_scene(
+                "01_daylight_landscape",
+                stock_pack=suite_dir / "01_daylight_landscape" / "stock",
+                ios_pack=suite_dir / "01_daylight_landscape" / "ios",
+                replay_fn=_replay_cb,
+                require_ois_closed_loop=True,
+            )
+            self.assertEqual(called, ["01_daylight_landscape"])
+            self.assertEqual(cb_res["overall_light"], "GREEN")
+
+            # OIS=0: default -> YELLOW (PASS + flagged), --require-ois-closed-loop -> RED (rc=2)
+            _write_scene_pack("03_ois_zero", ois_mode=0)
+            j_yel, j_ois, j_raw_p, j_so_p = tdp / "yel.json", tdp / "ois.json", tdp / "raw.json", tdp / "so.json"
+            r_yel = subprocess.run(
+                [sys.executable, str(THIS_DIR / "golden_raw_replay.py"), "--suite-dir", str(suite_dir), "--json-out", str(j_yel), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_yel.returncode, 0, r_yel.stdout + r_yel.stderr)
+            self.assertEqual(json.loads(j_yel.read_text(encoding="utf-8"))["overall_light"], "YELLOW")
+            r_ois_red = subprocess.run(
+                [sys.executable, str(THIS_DIR / "golden_raw_replay.py"), "--suite-dir", str(suite_dir), "--json-out", str(j_ois), "--require-ois-closed-loop", "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ois_red.returncode, 2)
+            self.assertEqual(json.loads(j_ois.read_text(encoding="utf-8"))["overall_light"], "RED")
+
+            # Mutated RAW byte -> same_raw_verified=False -> RED & rc=2!
+            _write_scene_pack("04_bad_raw", mutate_raw=True)
+            r_raw = subprocess.run(
+                [sys.executable, str(THIS_DIR / "golden_raw_replay.py"), "--suite-dir", str(suite_dir), "--json-out", str(j_raw_p), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_raw.returncode, 2)
+            j_raw = json.loads(j_raw_p.read_text(encoding="utf-8"))
+            self.assertFalse(j_raw["same_raw_verified"])
+            self.assertEqual(j_raw["overall_light"], "RED")
+
+            # USED_STOCK_SO=0 bypass -> stock_so_enforced=False -> RED & rc=2!
+            bad_so_s = tdp / "bad_so_stock"
+            bad_so_i = tdp / "bad_so_ios"
+            bad_so_s.mkdir()
+            bad_so_i.mkdir()
+            (bad_so_s / "f.dng").write_bytes(raw_bytes)
+            (bad_so_i / "f.dng").write_bytes(raw_bytes)
+            (bad_so_s / "camx_3a_ofe_ipe.json").write_text(json.dumps({"sensor": "ov50e40", "exp_delay": 2, "r_gain": 2.0, "b_gain": 2.0, "cct": 5000, "adrc": 1.2, "usecase": "ZSL_MFNR_HDR", "LTM": {"knee_hi": 0.88}, "is_display_p3": True}) + "\n", encoding="utf-8", newline="\n")
+            (bad_so_i / "camx_3a_ofe_ipe.json").write_text(json.dumps({"sensor": "ov50e40", "exp_delay": 2, "ois_mode": 1, "r_gain": 2.0, "b_gain": 2.0, "cct": 5000, "adrc": 1.2, "used_stock_so": 0, "resp_flags": 0x70, "usecase": "ZSL_MFNR_HDR", "LTM": {"knee_hi": 0.88}, "is_display_p3": True}) + "\n", encoding="utf-8", newline="\n")
+            r_so = subprocess.run(
+                [sys.executable, str(THIS_DIR / "golden_raw_replay.py"), "--stock-pack", str(bad_so_s), "--ios-pack", str(bad_so_i), "--json-out", str(j_so_p), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_so.returncode, 2)
+            self.assertFalse(json.loads(j_so_p.read_text(encoding="utf-8"))["stock_so_enforced"])
+
+    def test_148_wave41_golden_raw_signed_bundle_8gates_and_gate8_csv_tamper_exit2(self) -> None:
+        import golden_raw_replay as grr
+
+        with tempfile.TemporaryDirectory(prefix="test_w41_grbun_") as td:
+            tdp = pathlib.Path(td)
+            root = tdp / "signed_root"
+            bdir = root / "golden_raw_v58w17"
+            specs = []
+            for idx, sc in enumerate(grr.CANONICAL_GOLDEN_SCENES):
+                sens = "ov02f10" if sc == "macro_text" else "ov50e40"
+                sd, idoc = grr._make_sample_golden_scene_docs(sc, sensor=sens, ois_mode=1)
+                rsha = grr._sha256_bytes(f"GOLDEN_RAW_{idx}_{sc}".encode("utf-8"))
+                specs.append({
+                    "name": sc, "stock_doc": sd, "ios_doc": idoc,
+                    "stock_raw_sha256": rsha, "ios_raw_sha256": rsha,
+                })
+            rep = grr.run_golden_raw_suite(specs, require_ois_closed_loop=True, require_hard_metrics=True, wave_name="v58-wave17")
+            man = grr.export_golden_raw_bundle(rep, bdir)
+            self.assertTrue(man["self_verify_ok"])
+            self.assertEqual(man["schema"], grr.GOLDEN_RAW_BUNDLE_SCHEMA)
+            for fn in ("golden_raw_report.json", "golden_raw_report.csv", "golden_raw_report.md", "golden_raw_report.html", "bundle_manifest.json", "SHA256SUMS.txt"):
+                fp = bdir / fn
+                self.assertTrue(fp.is_file(), f"missing {fn}")
+                self.assertEqual(fp.read_bytes().count(b"\r"), 0, f"CR in {fn}")
+
+            # Direct golden_raw_replay --verify-bundle + fleet --verify-bundle + fleet --verify-bundle-tree ALL pass 8/8!
+            for cmd in (
+                [sys.executable, str(THIS_DIR / "golden_raw_replay.py"), "--verify-bundle", str(bdir), "--require-pass"],
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(bdir), "--require-pass"],
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle-tree", str(root), "--require-pass"],
+            ):
+                rv = subprocess.run(cmd, capture_output=True, text=True)
+                self.assertEqual(rv.returncode, 0, f"{cmd}: {rv.stdout + rv.stderr}")
+                vj = json.loads(rv.stdout)
+                self.assertEqual((vj["checks_passed"], vj["checks_failed"]), (8, 0), vj)
+
+            # Tamper 1: 1-byte tamper -> rc=2
+            orig_md = (bdir / "golden_raw_report.md").read_bytes()
+            (bdir / "golden_raw_report.md").write_bytes(orig_md + b"!")
+            self.assertEqual(subprocess.run([sys.executable, str(THIS_DIR / "golden_raw_replay.py"), "--verify-bundle", str(bdir)], capture_output=True, text=True).returncode, 2)
+            (bdir / "golden_raw_report.md").write_bytes(orig_md)
+
+            # Tamper 2: Untracked rogue file -> rc=2
+            rg = bdir / "rogue.txt"
+            rg.write_text("rogue\n", encoding="utf-8", newline="\n")
+            rt2 = subprocess.run([sys.executable, str(THIS_DIR / "golden_raw_replay.py"), "--verify-bundle", str(bdir)], capture_output=True, text=True)
+            self.assertEqual(rt2.returncode, 2)
+            self.assertIn("no_untracked_files_in_bundle", rt2.stdout)
+            rg.unlink()
+
+            # Tamper 3: CRLF in CSV -> rc=2
+            orig_csv = (bdir / "golden_raw_report.csv").read_bytes()
+            (bdir / "golden_raw_report.csv").write_bytes(orig_csv.replace(b"\n", b"\r\n"))
+            rt3 = subprocess.run([sys.executable, str(THIS_DIR / "golden_raw_replay.py"), "--verify-bundle", str(bdir)], capture_output=True, text=True)
+            self.assertEqual(rt3.returncode, 2)
+            self.assertIn("pure_lf_all_text_artifacts", rt3.stdout)
+            (bdir / "golden_raw_report.csv").write_bytes(orig_csv)
+
+            # Tamper 4: <script> / external URL in HTML -> rc=2
+            orig_ht = (bdir / "golden_raw_report.html").read_bytes()
+            (bdir / "golden_raw_report.html").write_bytes(orig_ht + b"<script>x()</script>https://evil.invalid\n")
+            rt4 = subprocess.run([sys.executable, str(THIS_DIR / "golden_raw_replay.py"), "--verify-bundle", str(bdir)], capture_output=True, text=True)
+            self.assertEqual(rt4.returncode, 2)
+            self.assertIn("html_zero_external_urls_and_scripts", rt4.stdout)
+            (bdir / "golden_raw_report.html").write_bytes(orig_ht)
+
+            # Tamper 5: Re-signed CSV<->JSON Gate 8 semantic drift -> rc=2 on BOTH golden_raw_replay and fleet_dashboard!
+            clines = (bdir / "golden_raw_report.csv").read_text(encoding="utf-8").splitlines()
+            clines[1] = clines[1].replace(",GREEN,", ",RED,", 1)
+            cmod = ("\n".join(clines) + "\n").encode("utf-8")
+            (bdir / "golden_raw_report.csv").write_bytes(cmod)
+            mo = json.loads((bdir / "bundle_manifest.json").read_text(encoding="utf-8"))
+            for art in mo.get("artifacts", []):
+                if art.get("path") == "golden_raw_report.csv":
+                    art["bytes"] = len(cmod)
+                    art["sha256"] = grr._sha256_bytes(cmod)
+            (bdir / "bundle_manifest.json").write_bytes((json.dumps(mo, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            nsums = sorted((fp.relative_to(bdir).as_posix(), grr._sha256_bytes(fp.read_bytes())) for fp in bdir.rglob("*") if fp.is_file() and fp.name != "SHA256SUMS.txt")
+            (bdir / "SHA256SUMS.txt").write_text("".join(f"{h}  {p}\n" for p, h in nsums), encoding="utf-8", newline="\n")
+            rt5 = subprocess.run([sys.executable, str(THIS_DIR / "golden_raw_replay.py"), "--verify-bundle", str(bdir)], capture_output=True, text=True)
+            self.assertEqual(rt5.returncode, 2)
+            self.assertIn("golden_raw_json_csv_semantic_parity", rt5.stdout)
+            rt5_fl = subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle-tree", str(root)], capture_output=True, text=True)
+            self.assertEqual(rt5_fl.returncode, 2)
+            self.assertIn("golden_raw_json_csv_semantic_parity", rt5_fl.stdout)
+
+    def test_149_wave41_wave_pipeline_golden_raw_orchestration_pass_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_w41_wpgr_") as td:
+            tdp = pathlib.Path(td)
+            wdir = tdp / "empty_wave_photos"
+            wdir.mkdir()
+            gdir = tdp / "golden_raw_suite"
+            s_dir = gdir / "01_daylight" / "stock"
+            i_dir = gdir / "01_daylight" / "ios"
+            s_dir.mkdir(parents=True)
+            i_dir.mkdir(parents=True)
+            raw_b = b"RAW10_WP_TEST_PAYLOAD" * 64
+            (s_dir / "cap.dng").write_bytes(raw_b)
+            (i_dir / "cap.dng").write_bytes(raw_b)
+            base_m = {
+                "sensor": "ov50e40", "exp_delay": 2, "ois_mode": 1,
+                "r_gain": 2.15, "b_gain": 2.10, "cct": 4500, "adrc": 1.40,
+                "usecase": "ZSL_MFNR_HDR", "LTM": {"knee_hi": 0.88}, "is_display_p3": True, "color_profile": "Display P3",
+            }
+            ios_m = dict(
+                base_m, used_stock_so=1, resp_flags=0x68, peak_rss_mb=215.0, svm_live_kb=0,
+                hard_metrics={
+                    "ssim": 0.96, "delta_e00_max": 1.3, "white_text_clip_diff_pct": 0.1,
+                    "stroke_contrast_ratio": 0.98, "sharpness_ratio": 1.0, "dark_noise_ratio": 1.02, "cam3ad_peak_rss_mb": 215.0,
+                },
+            )
+            (s_dir / "camx_3a_ofe_ipe.json").write_text(json.dumps(base_m) + "\n", encoding="utf-8", newline="\n")
+            (i_dir / "camx_3a_ofe_ipe.json").write_text(json.dumps(ios_m) + "\n", encoding="utf-8", newline="\n")
+
+            out_ok = tdp / "out_ok"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_pipeline.py"),
+                    "--wave-dir", str(wdir), "--wave-name", "v58-wave17", "--out-dir", str(out_ok),
+                    "--golden-raw-dir", str(gdir), "--no-blind", "--require-ois-closed-loop", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            vj = json.loads((out_ok / "wave_verdict.json").read_text(encoding="utf-8"))
+            self.assertTrue(vj["overall_pass"])
+            self.assertEqual(vj["golden_raw"]["overall_light"], "GREEN")
+            for fn in ("golden_raw_report.json", "golden_raw_report.csv", "golden_raw_report.md", "golden_raw_report.html"):
+                fp = out_ok / fn
+                self.assertTrue(fp.is_file(), f"missing {fn}")
+                self.assertEqual(fp.read_bytes().count(b"\r"), 0, f"CR in {fn}")
+
+            # 1-byte RAW mismatch -> wave_pipeline MUST fail closed with rc=2!
+            (i_dir / "cap.dng").write_bytes(raw_b[:-1] + b"!")
+            out_bad = tdp / "out_bad_raw"
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_pipeline.py"),
+                    "--wave-dir", str(wdir), "--wave-name", "v58-wave17-badraw", "--out-dir", str(out_bad),
+                    "--golden-raw-dir", str(gdir), "--no-blind", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            vbad = json.loads((out_bad / "wave_verdict.json").read_text(encoding="utf-8"))
+            self.assertFalse(vbad["overall_pass"])
+            self.assertTrue(any("GOLDEN_RAW_REPLAY_FAIL" in g for g in vbad["gate_failures"]))
+
+            # Restore RAW, set USED_STOCK_SO=0 -> wave_pipeline MUST fail closed with rc=2!
+            (i_dir / "cap.dng").write_bytes(raw_b)
+            (i_dir / "camx_3a_ofe_ipe.json").write_text(json.dumps(dict(ios_m, used_stock_so=0, resp_flags=0x70)) + "\n", encoding="utf-8", newline="\n")
+            out_so0 = tdp / "out_so0"
+            r_so0 = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_pipeline.py"),
+                    "--wave-dir", str(wdir), "--wave-name", "v58-wave17-so0", "--out-dir", str(out_so0),
+                    "--golden-raw-dir", str(gdir), "--no-blind", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_so0.returncode, 2)
+            vso0 = json.loads((out_so0 / "wave_verdict.json").read_text(encoding="utf-8"))
+            self.assertFalse(vso0["golden_raw"]["stock_so_enforced"])
+
+    def test_150_wave41_fleet_effaceable_and_wifi_stats_exact_parsers_and_p0_guards(self) -> None:
+        import fleet_dashboard as fd
+
+        # 1) Exact MiniAppleEffaceableStorage.cpp:231 hw.nx789j_effaceable sysctl formats
+        eff_ok = fd.parse_effaceable_sysctl(
+            "hw.nx789j_effaceable: state=ok crypto=ok lockers=1 used=32 cap=960 gen=2 slot=1 reset=0 gets=14/2 sets=3 eff=1 torn=0 fb=0 werr=0\n"
+        )
+        self.assertTrue(eff_ok["healthy"])
+        self.assertTrue(eff_ok["crypto_ok"])
+        self.assertEqual((eff_ok["state"], eff_ok["lockers"], eff_ok["used"], eff_ok["cap"], eff_ok["gen"], eff_ok["slot"]), ("ok", 1, 32, 960, 2, 1))
+        self.assertEqual((eff_ok["get_hits"], eff_ok["get_misses"], eff_ok["sets"], eff_ok["eff"], eff_ok["torn"], eff_ok["fb"], eff_ok["werr"]), (14, 2, 3, 1, 0, 0, 0))
+
+        eff_eph = fd.parse_effaceable_sysctl(
+            "state=ephemeral crypto=ok lockers=0 used=0 cap=960 gen=0 slot=-1 reset=0 gets=0/0 sets=0 eff=0 torn=0 fb=0 werr=0"
+        )
+        self.assertTrue(eff_eph["healthy"])
+        self.assertEqual(eff_eph["slot"], -1)
+
+        eff_fail = fd.parse_effaceable_sysctl(
+            "state=fallback crypto=FAIL lockers=0 used=0 cap=960 gen=0 slot=-1 reset=1 gets=0/3 sets=0 eff=0 torn=1 fb=1 werr=2"
+        )
+        self.assertFalse(eff_fail["healthy"])
+        self.assertFalse(eff_fail["crypto_ok"])
+        self.assertEqual((eff_fail["fb"], eff_fail["werr"]), (1, 2))
+
+        # 2) Exact Wave 2 hw.nx789j_wifi_stats 35-field contract (#49 wlan_format_wifi_stats + WIFI_STATS prefix)
+        wf_full_line = (
+            "WIFI_STATS stage=8 state=6 freq=5180 rssi=-48 aspm_armed=1 l1ss=1 "
+            "hp_live=42 hp_peak_kib=128 hp_oom=0 hp_bad_frees=0 "
+            "hot_resets=0 cycles=1 rddm=0 burst_yields=3 dark_wakes=2 hs_caps=0 "
+            "dark_scan_ms=180000 dark_scan_coal=12 scan_coal=15 ctrl_fast_flush=8 "
+            "rx_pkts=15400 tx_pkts=6200 tx_drop=0 tx_ring_full=4 tx_bp_retry=3 tx_bp_ok=3 tx_oom=0 "
+            "roam_cnt=2 rejoin_cnt=1 disc_cnt=0 link_loss=1 deauth_cnt=1 bmiss_cnt=0 last_reason=3 vdev_dirty=0\n"
+        )
+        wf_ok = fd.parse_wifi_stats_sysctl(wf_full_line)
+        self.assertTrue(wf_ok["healthy"])
+        self.assertEqual(len(wf_ok), 36)  # 35 numeric keys + healthy
+        self.assertEqual(
+            (wf_ok["stage"], wf_ok["l1ss"], wf_ok["aspm_armed"], wf_ok["hp_live"], wf_ok["hp_oom"], wf_ok["hp_bad_frees"], wf_ok["rddm"], wf_ok["dark_scan_coal"], wf_ok["ctrl_fast_flush"]),
+            (8, 1, 1, 42, 0, 0, 0, 12, 8),
+        )
+        self.assertEqual((wf_ok["rx_pkts"], wf_ok["tx_pkts"], wf_ok["tx_bp_retry"], wf_ok["tx_bp_ok"], wf_ok["roam_cnt"], wf_ok["hot_resets"], wf_ok["burst_yields"]), (15400, 6200, 3, 3, 2, 0, 3))
+
+        wf_bad = fd.parse_wifi_stats_sysctl("hw.nx789j_wifi_stats: stage=8 aspm_armed=1 hp_live=10 hp_oom=0 hp_bad_frees=3 rddm=0 hot_resets=1")
+        self.assertFalse(wf_bad["healthy"])
+        self.assertEqual(wf_bad["hp_bad_frees"], 3)
+        self.assertFalse(fd.parse_wifi_stats_sysctl(wf_full_line.replace("hp_oom=0", "hp_oom=2"))["healthy"])
+        self.assertFalse(fd.parse_wifi_stats_sysctl(wf_full_line.replace("rddm=0", "rddm=1"))["healthy"])
+        self.assertFalse(fd.parse_wifi_stats_sysctl(wf_full_line.replace("aspm_armed=1", "aspm_armed=0"))["healthy"])
+
+        # Unrelated packet counters without nx789j_wifi_stats / distinct keys MUST NOT false-match
+        self.assertEqual(fd.parse_wifi_stats_sysctl("ipa_stats: rx_pkts=100 tx_pkts=50 roam_cnt=0"), {})
+
+        # First-class nx789j.wifi.stats.verify.v1 ingestion (exact schema from test_wifi_telemetry_verify.py)
+        wf_stats_v1 = {
+            "schema": "nx789j.wifi.stats.verify.v1", "mode": "offline-fixture:all", "ok": True,
+            "fixtures": {"healthy": {"matched": True}, "bad-free": {"matched": True}, "rddm": {"matched": True}},
+        }
+        fl_wf_v1 = fd.build_fleet_summary([("wifi_stats", wf_stats_v1)])
+        self.assertEqual(fl_wf_v1["verdict"], "PASS")
+        self.assertTrue(any(s["key"] == "wifi_stats" and s["checks_passed"] == 3 and s["status"] == "PASS" for s in fl_wf_v1["subsystems"]))
+
+        # 3) Fleet P0 safety breach enforcement on Effaceable crypto=FAIL, Wi-Fi hp_bad_frees/hp_oom/rddm>0, and Golden-RAW mismatch
+        for sub_name, payload, exp_code in (
+            ("effaceable", {"schema": "nx789j.effaceable.verify.v1", "readonly": True, "verdict": "PASS", "effaceable": eff_fail}, "EFFACEABLE_CRYPTO_FAIL"),
+            ("wifi", {"schema": "nx789j.wifi.stats.verify.v1", "readonly": True, "ok": True, "wifi_stats": wf_bad}, "WIFI_DMA_HEAP_BAD_FREE"),
+            ("wifi_oom", {"schema": "nx789j.wifi.stats.verify.v1", "readonly": True, "ok": True, "wifi_stats": {"hp_oom": 2, "hp_bad_frees": 0, "rddm": 0}}, "WIFI_DMA_HEAP_OOM"),
+            ("wifi_rddm", {"schema": "nx789j.wifi.stats.verify.v1", "readonly": True, "ok": True, "wifi_stats": {"hp_oom": 0, "hp_bad_frees": 0, "rddm": 1}}, "WIFI_RDDM_CRASH"),
+            ("cam_golden_raw", {"schema": "nx789j.cam.golden_raw.v1", "readonly": True, "verdict": "PASS", "same_raw_verified": False, "stock_so_enforced": True}, "GOLDEN_RAW_INPUT_MISMATCH"),
+        ):
+            fl = fd.build_fleet_summary([(sub_name, payload)])
+            self.assertEqual(fl["verdict"], "FAIL", sub_name)
+            self.assertFalse(fl["safety_invariants_ok"], sub_name)
+            self.assertTrue(any(a["code"] == exp_code and a["severity"] == "P0_CRITICAL" for a in fl["action_items"]), fl["action_items"])
+
+    def test_151_wave41_fleet_v58_wave17_silicon_snapshot_and_ois_closure_trend_evolution(self) -> None:
+        import fleet_dashboard as fd
+        import golden_raw_replay as grr
+        import verify_cam_live as vcl
+
+        with tempfile.TemporaryDirectory(prefix="test_w41_w17evo_") as td:
+            tdp = pathlib.Path(td)
+
+            # Build realistic v58-wave16b & v58-wave17 silicon trial directories
+            d16 = tdp / "t155-full-platform-v58-wave16b"
+            (d16 / "fleet_live_bundle_01" / "verdicts").mkdir(parents=True)
+            (d16 / "fleet_live_bundle_01" / "verdicts" / "cam_live.json").write_text(
+                json.dumps(vcl.run_offline_suite("v58-wave16b-live")) + "\n", encoding="utf-8", newline="\n",
+            )
+            (d16 / "v58_wave16b_accept.json").write_text(json.dumps({
+                "trial": "t155-full-platform-v58-wave16b", "git_commit": "c57c501", "boot_to_com7_s": 63.1,
+                "checks": {
+                    "ips_after_ui": 0,
+                    "dark_t60s": {"out": "hw.activecpu: 7\nhw.ncpu: 8\nsoc_dc=425 cl5=7900\n"},
+                    "cam_stats": {"out": "dev=nx789j live_frames=22161 pd_frames=21295 exp_delay=2 ois_mode=0\ncam3ad: M3_MF_STILL status=0 stock_so=1 flags=0x68\n"},
+                    "effaceable": {"out": "hw.nx789j_effaceable: state=ephemeral crypto=ok lockers=0 used=0 cap=960 gen=0 slot=-1 reset=0 gets=0/0 sets=0 eff=0 torn=0 fb=0 werr=0\n"},
+                    "wifi": {"out": "hw.nx789j_wifi_stats: aspm_armed=0 hp_live=38 hp_bad_frees=0 dark_scan_coal=0 ctrl_fast_flush=0 rx_pkts=1000 tx_pkts=500 roam_cnt=0 hot_resets=0 burst_yields=0\n"},
+                },
+            }) + "\n", encoding="utf-8", newline="\n")
+
+            d17 = tdp / "t155-full-platform-v58-wave17"
+            (d17 / "fleet_live_bundle_01" / "verdicts").mkdir(parents=True)
+            (d17 / "fleet_live_bundle_01" / "verdicts" / "cam_live.json").write_text(
+                json.dumps(vcl.run_offline_suite("post-capture")) + "\n", encoding="utf-8", newline="\n",
+            )
+            (d17 / "fleet_live_bundle_01" / "verdicts" / "cam_golden_raw.json").write_text(
+                json.dumps(grr.run_offline_golden_raw_suite()) + "\n", encoding="utf-8", newline="\n",
+            )
+            (d17 / "v58_wave17_accept.json").write_text(json.dumps({
+                "trial": "t155-full-platform-v58-wave17", "git_commit": "592a150", "boot_to_com7_s": 61.5,
+                "checks": {
+                    "ips_after_ui": 0,
+                    "dark_t60s": {"out": "hw.activecpu: 7\nhw.ncpu: 8\nsoc_dc=412 cl5=9200\n"},
+                    "cam_stats": {"out": "dev=nx789j live_frames=24800 pd_frames=24100 exp_delay=2 ois_mode=1\ncam3ad: M3_MF_STILL status=0 stock_so=1 flags=0x68\n"},
+                    "effaceable": {"out": "hw.nx789j_effaceable: state=ok crypto=ok lockers=1 used=32 cap=960 gen=2 slot=1 reset=0 gets=5/0 sets=2 eff=0 torn=0 fb=0 werr=0\n"},
+                    "wifi": {"out": "hw.nx789j_wifi_stats: aspm_armed=1 hp_live=42 hp_bad_frees=0 dark_scan_coal=12 ctrl_fast_flush=8 rx_pkts=15400 tx_pkts=6200 roam_cnt=2 hot_resets=0 burst_yields=3\n"},
+                },
+            }) + "\n", encoding="utf-8", newline="\n")
+
+            s16 = fd.extract_silicon_wave_snapshot(d16, tdp, replay_com6=False, merge_live_com7=True)
+            s17 = fd.extract_silicon_wave_snapshot(d17, tdp, replay_com6=False, merge_live_com7=True)
+            self.assertEqual(s16["silicon_telemetry"]["cam_ois_mode"], 0)
+            self.assertFalse(s16["silicon_telemetry"]["cam_ois_closed_loop"])
+            self.assertEqual(s17["silicon_telemetry"]["cam_ois_mode"], 1)
+            self.assertTrue(s17["silicon_telemetry"]["cam_ois_closed_loop"])
+            self.assertEqual(s17["silicon_telemetry"]["eff_state"], "ok")
+            self.assertEqual(s17["silicon_telemetry"]["eff_lockers"], 1)
+            self.assertEqual(s17["silicon_telemetry"]["wifi_aspm_armed"], 1)
+            self.assertEqual(s17["silicon_telemetry"]["wifi_hp_bad_frees"], 0)
+            self.assertEqual(s17["silicon_telemetry"]["wifi_ctrl_fast_flush"], 8)
+            self.assertTrue(s17["silicon_telemetry"]["cam_used_stock_so"])
+
+            # Positive evolution v58-wave16b -> v58-wave17 => IMPROVED + Gate 8 signed bundle PASS!
+            led = fd.build_fleet_trend_ledger([("v58-wave16b", s16), ("v58-wave17", s17)])
+            self.assertTrue(led["overall_pass"], led)
+            self.assertEqual(led["rows"][-1]["trend_status"], "IMPROVED")
+            self.assertTrue(led["latest_cam_ois_closed_loop"])
+            self.assertEqual(led["latest_eff_state"], "ok")
+            self.assertEqual(led["latest_wifi_aspm_armed"], 1)
+            csv_txt = fd.format_fleet_trend_csv(led)
+            for col in ("eff_state", "eff_lockers", "eff_werr", "wifi_aspm_armed", "wifi_hp_bad_frees", "wifi_ctrl_fast_flush", "cam_ois_mode", "cam_ois_closed_loop", "cam_used_stock_so"):
+                self.assertIn(col, csv_txt.splitlines()[0])
+            md_txt = fd.render_fleet_trend_markdown(led)
+            ht_txt = fd.render_fleet_trend_html(led)
+            self.assertIn("v58-wave17 Subsystems:", md_txt)
+            self.assertIn("v58-wave17 Subsystems:", ht_txt)
+            self.assertEqual(ht_txt.count("\r"), 0)
+            self.assertNotIn("http://", ht_txt.lower())
+            tb = tdp / "w17_tb"
+            fd.export_fleet_trend_bundle(led, tb)
+            vb = fd.verify_fleet_trend_bundle(tb, require_pass=True)
+            self.assertEqual((vb["checks_passed"], vb["checks_failed"]), (8, 0), vb)
+
+            # Negative regressions & P0 breaches on v58-wave17 telemetry MUST fail closed!
+            s18_ois_reg = json.loads(json.dumps(s17))
+            s18_ois_reg["silicon_telemetry"]["cam_ois_mode"] = 0
+            s18_ois_reg["silicon_telemetry"]["cam_ois_closed_loop"] = False
+            led_ois = fd.build_fleet_trend_ledger([("v58-wave17", s17), ("v58-wave18", s18_ois_reg)])
+            self.assertFalse(led_ois["overall_pass"])
+            self.assertEqual(led_ois["rows"][-1]["trend_status"], "REGRESSED")
+
+            s18_so0 = json.loads(json.dumps(s17))
+            s18_so0["silicon_telemetry"]["cam_used_stock_so"] = False
+            led_so0 = fd.build_fleet_trend_ledger([("v58-wave17", s17), ("v58-wave18", s18_so0)])
+            self.assertFalse(led_so0["overall_pass"])
+            self.assertEqual(led_so0["rows"][-1]["trend_status"], "BREACH")
+
+            s18_eff_werr = json.loads(json.dumps(s17))
+            s18_eff_werr["silicon_telemetry"]["eff_werr"] = 1
+            led_ew = fd.build_fleet_trend_ledger([("v58-wave17", s17), ("v58-wave18", s18_eff_werr)])
+            self.assertFalse(led_ew["overall_pass"])
+            self.assertEqual(led_ew["rows"][-1]["trend_status"], "REGRESSED")
+
+            s18_wifi_bf = json.loads(json.dumps(s17))
+            s18_wifi_bf["silicon_telemetry"]["wifi_hp_bad_frees"] = 2
+            led_wf = fd.build_fleet_trend_ledger([("v58-wave17", s17), ("v58-wave18", s18_wifi_bf)])
+            self.assertFalse(led_wf["overall_pass"])
+            self.assertEqual(led_wf["rows"][-1]["trend_status"], "BREACH")
+
+    def test_152_wave41_fleet_golden_raw_first_class_ingestion_and_xss_safety(self) -> None:
+        import fleet_dashboard as fd
+        import golden_raw_replay as grr
+
+        # 1) All 5 fleet offline fixture modes PASS
+        for fx in ("all", "bundle-all", "trend-all", "parity5-all", "golden-raw-all"):
+            rf = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--offline-fixture", fx],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rf.returncode, 0, f"fleet {fx}: {rf.stdout + rf.stderr}")
+            fo = json.loads(rf.stdout)
+            self.assertEqual(fo["verdict"], "PASS", fo)
+            if fx == "all":
+                self.assertEqual(fo["checks"]["golden_raw_and_v58w17_subsystems"], "PASS")
+            elif fx == "trend-all":
+                self.assertEqual(fo["scenarios"]["real-silicon-v58w16b-to-v58w17-evolution"]["verdict"], "PASS")
+                self.assertEqual(len(fo["negative_guards"]), 6)
+
+        # 2) --fleet-dir auto-discovers golden_raw + effaceable + wifi + XSS escape + zero-CDN HTML
+        with tempfile.TemporaryDirectory(prefix="test_w41_fdir_") as td:
+            tdp = pathlib.Path(td)
+            fdir = tdp / "fleet_in"
+            fdir.mkdir()
+            (fdir / "cam_golden_raw.json").write_text(json.dumps(grr.run_offline_golden_raw_suite()) + "\n", encoding="utf-8", newline="\n")
+            (fdir / "effaceable.json").write_text(json.dumps({
+                "schema": "nx789j.effaceable.verify.v1", "readonly": True, "verdict": "PASS",
+                "checks_passed": 8, "checks_failed": 0,
+                "effaceable": fd.parse_effaceable_sysctl("state=ok crypto=ok lockers=1 used=32 cap=960 gen=2 slot=1 reset=0 gets=5/0 sets=2 eff=0 torn=0 fb=0 werr=0"),
+            }) + "\n", encoding="utf-8", newline="\n")
+            (fdir / "wifi.json").write_text(json.dumps({
+                "schema": "nx789j.wifi.verify.v1", "readonly": True, "verdict": "PASS",
+                "checks_passed": 10, "checks_failed": 0,
+                "wifi_stats": fd.parse_wifi_stats_sysctl("hw.nx789j_wifi_stats: aspm_armed=1 hp_live=42 hp_bad_frees=0 dark_scan_coal=12 ctrl_fast_flush=8 rx_pkts=15400 tx_pkts=6200 roam_cnt=2 hot_resets=0 burst_yields=3"),
+            }) + "\n", encoding="utf-8", newline="\n")
+            h_out, j_out = tdp / "f.html", tdp / "f.json"
+            r_fl = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-dir", str(fdir), "--html-out", str(h_out), "--json-out", str(j_out),
+                    "--title", "Wave 41 <script>xss()</script>", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_fl.returncode, 0, r_fl.stdout + r_fl.stderr)
+            fj = json.loads(j_out.read_text(encoding="utf-8"))
+            keys = {s["key"] for s in fj["subsystems"]}
+            self.assertTrue({"cam_golden_raw", "effaceable", "wifi"}.issubset(keys), keys)
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertEqual(ht.count("\r"), 0)
+            self.assertNotIn("<script>xss()</script>", ht)
+            self.assertIn("&lt;script&gt;xss()&lt;/script&gt;", ht)
+            self.assertNotIn("http://", ht.lower())
+            self.assertNotIn("https://", ht.lower())
+
+    def test_153_wave41_pure_lf_all_6_cam_eval_files_and_153_test_milestone(self) -> None:
+        for fname in (
+            "eval_iq.py",
+            "verify_cam_live.py",
+            "fleet_dashboard.py",
+            "wave_pipeline.py",
+            "golden_raw_replay.py",
+            "test_eval_iq_host.py",
+        ):
+            raw = (THIS_DIR / fname).read_bytes()
+            self.assertEqual(raw.count(b"\r"), 0, f"CR found in {fname}")
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 153)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

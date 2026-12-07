@@ -26,6 +26,7 @@ if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
 import eval_iq as iq  # noqa: E402
+import golden_raw_replay as grr  # noqa: E402
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".heic", ".heif", ".tif", ".tiff", ".webp"}
 VIDEO_EXTS = {".mov", ".mp4", ".m4v", ".mkv"}
@@ -151,6 +152,8 @@ def run_wave_pipeline(
     require_p3: bool = False,
     expect_lens: Optional[str] = None,
     parity_5stage_manifest: Optional[pathlib.Path] = None,
+    golden_raw_dir: Optional[pathlib.Path] = None,
+    golden_raw_manifest: Optional[pathlib.Path] = None,
     require_ois_closed_loop: bool = False,
     stock_parity_gates: bool = False,
 ) -> Dict[str, Any]:
@@ -171,6 +174,7 @@ def run_wave_pipeline(
         "multicam": None,
         "blind_package": None,
         "stock_parity_5stage": None,
+        "golden_raw": None,
         "hard_parity_gates": None,
         "warnings": [],
         "gate_failures": [],
@@ -309,7 +313,13 @@ def run_wave_pipeline(
         if not vrep["overall_pass"]:
             verdict["gate_failures"].append(f"VIDEO_FAIL(score={vrep['video_score_10']:.2f})")
 
-    if not selected and verdict["video"] is None and parity_5stage_manifest is None:
+    if (
+        not selected
+        and verdict["video"] is None
+        and parity_5stage_manifest is None
+        and golden_raw_dir is None
+        and golden_raw_manifest is None
+    ):
         verdict["gate_failures"].append("NO_CAPTURES_FOUND")
 
     # 4b. Optional Stock-Parity 5-Stage White-Box Diff (`nx789j.cam.parity5.v1`)
@@ -329,6 +339,56 @@ def run_wave_pipeline(
         md_sections.append(iq.format_stock_parity_5stage_markdown(p5_rep))
         if not p5_rep["overall_pass"]:
             verdict["gate_failures"].append(f"STOCK_PARITY_5STAGE_FAIL({p5_rep['checks_failed']} failed)")
+
+    # 4c. Optional Golden-RAW Same-Input Replay Suite (`nx789j.cam.golden_raw.v1`)
+    if (golden_raw_manifest is not None and golden_raw_manifest.exists()) or (
+        golden_raw_dir is not None and golden_raw_dir.exists()
+    ):
+        gr_scenes: List[Dict[str, Any]] = []
+        if golden_raw_manifest is not None and golden_raw_manifest.exists():
+            mobj = json.loads(golden_raw_manifest.read_text(encoding="utf-8"))
+            raw_list = (
+                mobj.get("scenes")
+                if isinstance(mobj, dict) and isinstance(mobj.get("scenes"), list)
+                else (mobj if isinstance(mobj, list) else ([mobj] if isinstance(mobj, dict) else []))
+            )
+            base_dir = golden_raw_manifest.parent
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                sp_copy = dict(item)
+                for pk in ("stock_pack", "ios_pack", "stock_image", "ios_image"):
+                    if sp_copy.get(pk) and not pathlib.Path(sp_copy[pk]).is_absolute():
+                        sp_copy[pk] = str((base_dir / sp_copy[pk]).resolve())
+                gr_scenes.append(sp_copy)
+        elif golden_raw_dir is not None and golden_raw_dir.exists():
+            gr_scenes = grr.discover_golden_raw_suite_dir(golden_raw_dir)
+        gr_rep = grr.run_golden_raw_suite(
+            gr_scenes,
+            require_ois_closed_loop=require_ois_closed_loop,
+            require_hard_metrics=True,
+            wave_name=wave_name,
+        )
+        (out_dir / "golden_raw_report.json").write_text(
+            json.dumps(gr_rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+        )
+        (out_dir / "golden_raw_report.csv").write_text(
+            grr.format_golden_raw_csv(gr_rep), encoding="utf-8", newline="\n"
+        )
+        gr_md = grr.format_golden_raw_markdown(gr_rep, title=f"Golden-RAW 5-Stage Replay — {wave_name}")
+        (out_dir / "golden_raw_report.md").write_text(gr_md, encoding="utf-8", newline="\n")
+        (out_dir / "golden_raw_report.html").write_text(
+            grr.render_golden_raw_html(gr_rep, title=f"NX789J Golden-RAW Replay — {wave_name}"),
+            encoding="utf-8",
+            newline="\n",
+        )
+        verdict["golden_raw"] = gr_rep
+        verdict["warnings"].extend(gr_rep.get("warnings") or [])
+        md_sections.append(gr_md)
+        if not gr_rep["overall_pass"]:
+            verdict["gate_failures"].append(
+                f"GOLDEN_RAW_REPLAY_FAIL(red={gr_rep['scenes_red']}, same_raw={gr_rep['same_raw_verified']}, stock_so={gr_rep['stock_so_enforced']})"
+            )
 
     # 5. Automated root-cause triage correlation across all collected reports + log
     triage = iq.correlate_triage_suspects([verdict], log_text=log_text_raw)
@@ -391,6 +451,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--require-p3", action="store_true", help="Require Display P3 ICC/nclx profile in --exif-audit (implies --exif-audit)")
     ap.add_argument("--expect-lens", choices=("0.5x", "1x", "2x", "udc"), default=None, help="Verify focal length matches expected lens in --exif-audit (implies --exif-audit)")
     ap.add_argument("--parity-5stage", type=pathlib.Path, help="Optional Stock-Parity 5-Stage manifest JSON (nx789j.cam.parity5.v1) with fail-closed USED_STOCK_SO gate")
+    ap.add_argument("--golden-raw-dir", type=pathlib.Path, help="Optional Golden-RAW suite directory (<dir>/<scene>/{stock,ios}) for same-input 5-stage replay")
+    ap.add_argument("--golden-raw-manifest", type=pathlib.Path, help="Optional Golden-RAW multi-scene manifest JSON for same-input 5-stage replay")
     ap.add_argument("--require-ois-closed-loop", action="store_true", help="Fail closed when main sensor ois_mode=0 (default: flagged warning)")
     ap.add_argument("--stock-parity-gates", action="store_true", help="Enforce Iron Law 3/4 objective hard metric gates (SSIM/dE00/white-text/stroke/sharpness/noise/Jetsam)")
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 if any verdict gate fails")
@@ -414,6 +476,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         require_p3=args.require_p3,
         expect_lens=args.expect_lens,
         parity_5stage_manifest=args.parity_5stage,
+        golden_raw_dir=args.golden_raw_dir,
+        golden_raw_manifest=args.golden_raw_manifest,
         require_ois_closed_loop=args.require_ois_closed_loop,
         stock_parity_gates=args.stock_parity_gates,
     )
