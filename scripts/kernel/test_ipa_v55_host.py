@@ -4154,6 +4154,7 @@ test_wave20_gsi_redrain_arm_disarm_smp_and_rx_drop_diag(bool tsan_fast)
 	assert(emu_try_inject_modem_rx(e, q4, q4l));
 	assert(hakios_ipa_poll() == 1u);
 	assert(g_ipa.rx_drop_pdp_down == 1u);
+	assert(strstr(e->last_log, "rx_drop(pdp_down): mux=1 ipv=4 proto=17 ") != NULL);
 
 	uint8_t bad_qmap[16];
 	memset(bad_qmap, 0, sizeof(bad_qmap));
@@ -6311,6 +6312,42 @@ def run_verify_live_e2e_tests(
             vmod.build_e2e_ssh_probe_sh("/var/jb/usr/bin/ssh", "223.5.5.5", 443, 4, 1, bind_ip="10.54.42.75", date_ms_ok=False),
         ])
         vmod.assert_cellular_e2e_argv(["/var/jb/usr/bin/sh", "-c", vmod.E2E_TOOL_DISCOVERY_SH])
+
+        # Wave 21: Real POSIX sh execution verifying ssh_bind_if resets t0 on "Connecting to "
+        # (excludes 250ms cold ssh/dyld/libcrypto startup overhead; measures true TCP connect RTT)
+        ssh_tpl_w21 = vmod.build_e2e_ssh_probe_sh("/var/jb/usr/bin/ssh", "223.5.5.5", 443, 4, 2, bind_ip="10.54.42.75", date_ms_ok=True)
+        assert '*"Connecting to "*) t0=$(date +%s%3N);;' in ssh_tpl_w21
+        if shutil.which("sh") and shutil.which("date"):
+            dm_chk = subprocess.run(["date", "+%s%3N"], capture_output=True, text=True)
+            if dm_chk.returncode == 0 and dm_chk.stdout.strip().isdigit():
+                mock_ssh = td_p / "mock_slow_ssh.sh"
+                mock_ssh.write_text(
+                    "#!/bin/sh\n"
+                    "sleep 0.25\n"
+                    "echo 'debug1: Connecting to 223.5.5.5 [223.5.5.5] port 443.' >&2\n"
+                    "sleep 0.03\n"
+                    "echo 'debug1: Connection established.' >&2\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                mock_ssh.chmod(0o755)
+                run_sh = ssh_tpl_w21.replace("/var/jb/usr/bin/ssh", str(mock_ssh))
+                sh_res = subprocess.run(["sh", "-c", run_sh], capture_output=True, text=True, timeout=15)
+                assert sh_res.returncode == 0, f"Wave 21 ssh_bind_if timing probe failed: {sh_res.stderr}"
+                pr_w21 = vmod.parse_cellular_probe_output(sh_res.stdout, "223.5.5.5", method="ssh_bind_if", port=443)
+                assert pr_w21["tx_pkts"] == 2 and pr_w21["rx_pkts"] == 2 and pr_w21["loss_pct"] == 0.0, pr_w21
+                assert pr_w21["rtt_avg_ms"] is not None and pr_w21["rtt_avg_ms"] < 150.0, (
+                    f"Wave 21 ssh_bind_if leaked 250ms ssh startup overhead into rtt_avg_ms: {pr_w21}"
+                )
+        rad_w21 = vmod.parse_radio_stats(
+            "uim(slots=2,pres=0x3,ready=0x3,obs=2) sub0(reg=1,srv=2,rat=LTE,endc=1/0,obs=10) "
+            "sub1(reg=0,srv=0,rat=NONE) sig(obs=5,lte=1:-88/-10/6.2,nr=0:na,bars=3) "
+            "dms(op=0,obs=1) wms(tx=3,i13=1,ok=1,err=1,l=0x38/1/7/41/255)"
+        )
+        assert rad_w21.get("wms") == {
+            "tx_cnt": 3, "tlv13_inj_cnt": 1, "ok_cnt": 1, "err_cnt": 1,
+            "last_err": 0x38, "last_ftype": 1, "last_fcause": 7, "last_rp_cause": 41, "last_tp_cause": 255,
+        }, rad_w21
 
         # Fail-closed Wave 19 argv security guards (block arbitrary sh/python3/curl/ssh injection or en0/LAN targeting)
         for bad_w19_argv in (

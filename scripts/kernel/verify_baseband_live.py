@@ -520,8 +520,11 @@ def build_e2e_ssh_probe_sh(
             f"for i in {seq_list}; do "
             "t0=$(date +%s%3N); "
             f'res=$({ssh_cmd} | while IFS= read -r ln; do '
-            'case "$ln" in *"Connection established."*) '
-            't1=$(date +%s%3N); echo "OK:$((t1 - t0))"; exit 0;; esac; done); '
+            'case "$ln" in '
+            '*"Connecting to "*) t0=$(date +%s%3N);; '
+            '*"Connection established."*) '
+            't1=$(date +%s%3N); dt=$((t1 - t0)); [ "$dt" -lt 0 ] && dt=0; echo "OK:$dt"; exit 0;; '
+            'esac; done); '
             'case "$res" in OK:*) echo "SSH_PROBE seq=$i ok=1 rtt_ms=${res#OK:}";; '
             '*) echo "SSH_PROBE seq=$i ok=0 rtt_ms=-1";; esac; '
             "done"
@@ -698,6 +701,22 @@ def parse_radio_stats(text: str) -> dict[str, Any]:
             "nr_rsrq_db": n_rsrq,
             "nr_snr_db": n_snr,
             "bars": int(m_sig.group(4)),
+        }
+    m_wms = re.search(
+        r"wms\(tx=(\d+),i13=(\d+),ok=(\d+),err=(\d+),l=0x([0-9a-fA-F]+)/(\d+)/(\d+)/(\d+)/(\d+)\)",
+        text,
+    )
+    if m_wms:
+        out["wms"] = {
+            "tx_cnt": int(m_wms.group(1)),
+            "tlv13_inj_cnt": int(m_wms.group(2)),
+            "ok_cnt": int(m_wms.group(3)),
+            "err_cnt": int(m_wms.group(4)),
+            "last_err": int(m_wms.group(5), 16),
+            "last_ftype": int(m_wms.group(6)),
+            "last_fcause": int(m_wms.group(7)),
+            "last_rp_cause": int(m_wms.group(8)),
+            "last_tp_cause": int(m_wms.group(9)),
         }
     return out
 

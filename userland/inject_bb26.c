@@ -2277,7 +2277,7 @@ bb_log(const char *fmt, ...)
 #define RW_BB26_IMS_LOG_MAX_COUNT   1024u
 
 static bool
-rw_bb26_should_log_ims_patch(uint32_t patch_cnt, uint32_t sms_cnt)
+rw_bb26_should_log_ims_patch(uint32_t patch_cnt, bool first_sms_patch)
 {
 	if (patch_cnt == 0u) {
 		return false;
@@ -2285,7 +2285,7 @@ rw_bb26_should_log_ims_patch(uint32_t patch_cnt, uint32_t sms_cnt)
 	if (patch_cnt <= RW_BB26_IMS_LOG_INIT_BURST) {
 		return true;
 	}
-	if (sms_cnt == 1u) {
+	if (first_sms_patch) {
 		return true;
 	}
 	return (patch_cnt <= RW_BB26_IMS_LOG_MAX_COUNT) &&
@@ -2444,13 +2444,17 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 		CFDictionarySetValue(ims_mut, CFSTR("Internal"), int_mut);
 		CFRelease(int_mut);
 	}
-	uint32_t sms_cnt = 0u;
+	bool first_sms_patch = false;
+	uint32_t sms_total = 0u;
 	if (need_sms) {
 		/* 3. Wave 6: Enable IMS->NAS SMS fallback on Unicom_cn / ChinaTelecom_USIM_cn / CBN_cn */
 		CFDictionarySetValue(sms_mut, CFSTR("TransportFallback"), kCFBooleanTrue);
 		CFDictionarySetValue(ims_mut, CFSTR("SMS"), sms_mut);
 		CFRelease(sms_mut);
-		sms_cnt = __atomic_add_fetch(&g_sms_fallback_patch_count, 1u, __ATOMIC_RELAXED);
+		sms_total = __atomic_add_fetch(&g_sms_fallback_patch_count, 1u, __ATOMIC_RELAXED);
+		first_sms_patch = (sms_total == 1u);
+	} else {
+		sms_total = __atomic_load_n(&g_sms_fallback_patch_count, __ATOMIC_RELAXED);
 	}
 
 	CFDictionarySetValue(root_mut, CFSTR("IMSConfig"), ims_mut);
@@ -2460,9 +2464,9 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 	CFRelease(plist);
 
 	uint32_t cnt = __atomic_add_fetch(&g_ims_patch_count, 1u, __ATOMIC_RELAXED);
-	if (rw_bb26_should_log_ims_patch(cnt, sms_cnt)) {
+	if (rw_bb26_should_log_ims_patch(cnt, first_sms_patch)) {
 		bb_log("hakios-bb: patched IMSConfig plist (src=%s count=%u ap=%d sms_fb=%u)\n",
-		    src != NULL ? src : "?", cnt, do_ap ? 1 : 0, sms_cnt);
+		    src != NULL ? src : "?", cnt, do_ap ? 1 : 0, sms_total);
 	}
 #ifndef RW_BB26_HOST_TEST
 	if (do_ap) {
@@ -4924,22 +4928,22 @@ rw_bb26_host_run_all_c_suites(void)
 		ASSERT_TRUE(total_fuzz_steps == 100000u);
 	}
 
-	/* 19. Wave 20: Zero-allocation idempotency fast-path & bounded exponential-backoff IMSConfig log limiter */
+	/* 19. Wave 20-21: Zero-allocation idempotency fast-path & bounded exponential-backoff IMSConfig log limiter */
 	{
-		/* 19a. Rate-limiter schedule exact verification (0 -> false, 1..4 -> true, sms_cnt==1 -> true, pow2 <=1024 -> true) */
-		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(0u, 0u));
-		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(0u, 1u));
-		ASSERT_TRUE(rw_bb26_should_log_ims_patch(1u, 0u));
-		ASSERT_TRUE(rw_bb26_should_log_ims_patch(4u, 0u));
-		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(5u, 0u));
-		ASSERT_TRUE(rw_bb26_should_log_ims_patch(5u, 1u)); /* first SMS patch always logged */
-		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(5u, 2u));
-		ASSERT_TRUE(rw_bb26_should_log_ims_patch(8u, 0u));
-		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(9u, 0u));
-		ASSERT_TRUE(rw_bb26_should_log_ims_patch(256u, 0u));
-		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(474u, 370u));
-		ASSERT_TRUE(rw_bb26_should_log_ims_patch(1024u, 0u));
-		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(2048u, 0u)); /* hard ceiling above 1024 */
+		/* 19a. Rate-limiter schedule exact verification (0 -> false, 1..4 -> true, first_sms -> true, pow2 <=1024 -> true) */
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(0u, false));
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(0u, true));
+		ASSERT_TRUE(rw_bb26_should_log_ims_patch(1u, false));
+		ASSERT_TRUE(rw_bb26_should_log_ims_patch(4u, false));
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(5u, false));
+		ASSERT_TRUE(rw_bb26_should_log_ims_patch(5u, true)); /* first SMS patch always logged once */
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(6u, false));
+		ASSERT_TRUE(rw_bb26_should_log_ims_patch(8u, false));
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(9u, false));
+		ASSERT_TRUE(rw_bb26_should_log_ims_patch(256u, false));
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(474u, false));
+		ASSERT_TRUE(rw_bb26_should_log_ims_patch(1024u, false));
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(2048u, false)); /* hard ceiling above 1024 */
 
 		/* 19b. Real 8.2h CommCenter replay: 474 fresh IMSConfig patches produce <= 11 log lines (down from 474!) */
 		rw_bb26_host_set_gates(1, 1);
@@ -4970,7 +4974,7 @@ rw_bb26_host_run_all_c_suites(void)
 		ASSERT_TRUE(rw_bb26_host_get_log_count() == 11u);
 		ASSERT_TRUE(rw_bb26_host_live_cf_objs() == 0);
 
-		/* 19c. Partial idempotency: AP already patched, only SMS needs mutation (and vice versa) */
+		/* 19c. Partial idempotency + Wave 21 cumulative sms_fb on later AP-only milestones (zero regression to sms_fb=0!) */
 		{
 			rw_bb26_host_reset_counters();
 			CFDictionaryRef pl = rw_bb26_host_make_ims_plist(1, 1);
@@ -4986,11 +4990,21 @@ rw_bb26_host_run_all_c_suites(void)
 			CFTypeRef p3 = rw_bb26_patch_ims_config_plist(p2, "fully_done");
 			ASSERT_TRUE(p3 == p2 && rw_bb26_host_get_idemp_count() == 1u);
 			CFRelease(p3);
+			/* Calls 3..8 are AP-only (no SMS subdict): count=5,6,7 silent, count=8 logs cumulative sms_fb=1 (NOT 0!) */
+			for (uint32_t k = 3u; k <= 8u; k++) {
+				CFDictionaryRef ap_pl = rw_bb26_host_make_ims_plist(0, 1);
+				CFTypeRef ap_out = rw_bb26_patch_ims_config_plist(ap_pl, "ap_milestone");
+				ASSERT_TRUE(ap_out != ap_pl);
+				CFRelease(ap_out);
+			}
+			/* Logs emitted at count=1,2,3,4,8 (exact 5 lines; count=5,6,7 suppressed even though sms_total==1) */
+			ASSERT_TRUE(rw_bb26_host_get_log_count() == 5u);
+			ASSERT_TRUE(strstr(g_mock_last_log, "count=8 ap=1 sms_fb=1") != NULL);
 			ASSERT_TRUE(rw_bb26_host_live_cf_objs() == 0);
 		}
 	}
 
-	printf("[PASS] inject_bb26 host unit tests (all 18 suites, 100000 fuzz steps, D4-1 IMSConfig+OOM+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6-20, ASan+LSan+UBSan clean)\n");
+	printf("[PASS] inject_bb26 host unit tests (all 18 suites, 100000 fuzz steps, D4-1 IMSConfig+OOM+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6-21, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
 

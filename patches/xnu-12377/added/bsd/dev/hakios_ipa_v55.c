@@ -4755,10 +4755,18 @@ ipa_dispatch_rx_packet(void *ctx, uint8_t mux_id, uint8_t ip_ver,
 		__atomic_fetch_add(&g_ipa.rx_drop_pdp_down, 1u, __ATOMIC_RELAXED);
 		if (g_ipa.rx_drop_log_cnt < 8u) {
 			g_ipa.rx_drop_log_cnt++;
+			uint8_t proto = 0u;
+			if (pkt != NULL) {
+				if (ip_ver == 4u && len >= 20u) {
+					proto = pkt[9];
+				} else if (ip_ver == 6u && len >= 40u) {
+					proto = pkt[6];
+				}
+			}
 			char dbuf[128];
 			(void)snprintf(dbuf, sizeof(dbuf),
-			    "rx_drop(pdp_down): mux=%u ipv=%u len=%zu v4=%u v6=%u",
-			    (unsigned)mux_id, (unsigned)ip_ver, len,
+			    "rx_drop(pdp_down): mux=%u ipv=%u proto=%u len=%zu v4=%u v6=%u",
+			    (unsigned)mux_id, (unsigned)ip_ver, (unsigned)proto, len,
 			    v4_up ? 1u : 0u, v6_up ? 1u : 0u);
 			ipa_log(dbuf);
 		}

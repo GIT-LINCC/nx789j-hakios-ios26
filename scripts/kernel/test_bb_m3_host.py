@@ -2880,6 +2880,98 @@ test_wave20_passive_uim_ext_dms_and_drop_diag(void)
 	printf("  [PASS] Suite S: Wave 20 passive UIM ext(0x13/0x12)/slots(0x47/0x48)/EF-fallback, DMS(0x2D/0x01) & drop-cause diag\n");
 }
 
+static void
+test_wave21_wms_tlv13_nas_injection_and_cause_obs(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_reset_radio_stats();
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WMS, 0x00010001U, 0U, 215U));
+
+	uint8_t wms_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_WMS);
+	assert(wms_cid != 0U);
+
+	uint8_t req[256], tlvs[128], sdu[128], h0[256], h1[256], m[256];
+	char rbuf[384];
+
+	/* Baseline: zero WMS traffic -> wms(...) omitted from hw.nx789j_bb_radio_stats */
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "wms(") == NULL);
+
+	/* 1. Single-segment 3GPP NAS WMS 0x0020 omitting TLV 0x13 -> injects {0x13, 0x01, 0x00, 0x00} */
+	uint8_t fake_pdu[10] = { 0x06U, 0x07U, 0x00U, 0xDEU, 0xADU, 0xBEU, 0xEFU, 0x46U, 0x00U, 0x11U };
+	uint32_t tl = put_tlv(tlvs, 0x01U, fake_pdu, sizeof(fake_pdu));
+	uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WMS, wms_cid, 901U, 0x0020U, tlvs, (uint16_t)tl);
+
+	/* Tight modem_room fails closed (ACT_DROP) without recording false WMS TX */
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m,
+	    HAKIOS_BB_QMI_SDU_HDR_LEN + tl + 3U);
+	assert(r.action == HAKIOS_BB_ACT_DROP);
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "wms(") == NULL);
+
+	/* Normal buffer injects exact 4B TLV 0x13=0, preserves evt_ms_a==0xFF (original host flag), updates SDU length */
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && r.evt_ms_kind == HAKIOS_BB_MS_WMS_RAW_SEND);
+	assert(r.evt_ms_a == 0xFFU && r.modem_len == HAKIOS_BB_QMI_SDU_HDR_LEN + tl + 4U);
+	assert(rd16(m + 5U) == (uint16_t)(tl + 4U));
+	uint16_t v13l = 0U;
+	const uint8_t *v13 = find_tlv(m + 7U, rd16(m + 5U), 0x13U, &v13l);
+	assert(v13 != NULL && v13l == 1U && v13[0] == 0x00U);
+	uint32_t wms_port = r.local_port;
+
+	/* 2. Explicit host TLV 0x13=0 and TLV 0x13=1 pass through verbatim without duplicate TLV 0x13 */
+	uint8_t ims0 = 0U, ims1 = 1U;
+	tl = put_tlv(tlvs, 0x01U, fake_pdu, sizeof(fake_pdu));
+	tl += put_tlv(tlvs + tl, 0x13U, &ims0, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WMS, wms_cid, 902U, 0x0020U, tlvs, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && r.evt_ms_a == 0U);
+	assert(r.modem_len == HAKIOS_BB_QMI_SDU_HDR_LEN + tl && rd16(m + 5U) == (uint16_t)tl);
+	v13 = find_tlv(m + 7U, rd16(m + 5U), 0x13U, &v13l);
+	assert(v13 != NULL && v13l == 1U && v13[0] == 0U);
+
+	tl = put_tlv(tlvs, 0x01U, fake_pdu, sizeof(fake_pdu));
+	tl += put_tlv(tlvs + tl, 0x13U, &ims1, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WMS, wms_cid, 903U, 0x0020U, tlvs, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM && r.evt_ms_a == 1U);
+	assert(r.modem_len == HAKIOS_BB_QMI_SDU_HDR_LEN + tl && rd16(m + 5U) == (uint16_t)tl);
+	v13 = find_tlv(m + 7U, rd16(m + 5U), 0x13U, &v13l);
+	assert(v13 != NULL && v13l == 1U && v13[0] == 1U);
+
+	/* 3. Modem WMS 0x0020 RESP OK -> ok=1; RESP err=0x0038 + TLVs 0x12/0x13/0x14 -> zero-PII failure cause */
+	uint8_t res_ok[4] = { 0U, 0U, 0U, 0U };
+	uint32_t rw = put_tlv(tlvs, 0x02U, res_ok, 4U);
+	uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 901U, 0x0020U, tlvs, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, wms_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.evt_has_err == 0U);
+
+	uint8_t res_e38[4] = { 1U, 0U, 0x38U, 0U };
+	uint8_t gsm_cause[3] = { 41U, 0U, 0xFFU }; /* rp_cause=41 (temp failure), tp_cause=255 */
+	uint8_t ftype = 1U;  /* PERMANENT */
+	uint8_t fcause = 7U; /* IMS_NETWORK_FAILURE */
+	rw = put_tlv(tlvs, 0x02U, res_e38, 4U);
+	rw += put_tlv(tlvs + rw, 0x12U, gsm_cause, sizeof(gsm_cause));
+	rw += put_tlv(tlvs + rw, 0x13U, &ftype, 1U);
+	rw += put_tlv(tlvs + rw, 0x14U, &fcause, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 903U, 0x0020U, tlvs, (uint16_t)rw);
+	r = hakios_bb_qmux_from_modem(&q, wms_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.evt_has_err == 1U && r.evt_qmi_err == 0x0038U);
+
+	size_t rlen = hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf));
+	assert(rlen > 40U && rlen < sizeof(rbuf));
+	assert(strstr(rbuf, "wms(tx=3,i13=1,ok=1,err=1,l=0x38/1/7/41/255)") != NULL);
+	assert(strstr(rbuf, "deadbeef") == NULL && strstr(rbuf, "DEADBEEF") == NULL);
+
+	/* Reset clears WMS stats cleanly */
+	hakios_bb_qmux_reset_radio_stats();
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "wms(") == NULL);
+
+	printf("  [PASS] Suite T: Wave 21 WMS 0x0020 missing-TLV13 NAS injection, bounds guard & zero-PII delivery-cause telemetry\n");
+}
+
 int
 main(void)
 {
@@ -2902,6 +2994,7 @@ main(void)
 	test_fix_b_nas_ims_pref_voice_bit();
 	test_v23_nas_callstate_pt_and_active_subs_004b();
 	test_wave20_passive_uim_ext_dms_and_drop_diag();
+	test_wave21_wms_tlv13_nas_injection_and_cause_obs();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }

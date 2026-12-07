@@ -9275,6 +9275,7 @@ mpss_m4_smoke_format_status(const struct mpss_ipa_smoke_info *s, char *buf, size
 #define QMI_IMS_SUB_PRIMARY            0U
 #define QMI_IMS_SUB_SECONDARY          1U
 #define QMI_IMS_ERR_INVALID_ARG        0x0010U /* 16 */
+#define QMI_IMS_ERR_INVALID_TLV        0x0011U /* 17 */
 #define QMI_IMS_ERR_NO_EFFECT          0x001AU /* 26 */
 #define QMI_IMS_ERR_INVALID_ID         0x0029U /* 41 */
 #define QMI_IMS_ERR_NOT_SUPPORTED      0x005EU /* 94 */
@@ -9359,6 +9360,7 @@ struct mpss_ims_quiesce {
 	bool                      imsa_bound;
 	bool                      set_needed;
 	bool                      set_done;
+	bool                      sms_tlv_fallback;/* true after MPSS rejects 0x008F TLV 0x1A -> 2-TLV fallback */
 	uint8_t                   retries;
 	uint16_t                  pending_txn;
 	uint16_t                  next_txn;
@@ -9473,6 +9475,23 @@ mpss_ims_sub1_should_start(const struct mpss_ims_quiesce *sub0)
 	return sub0->phase == MPSS_IMS_P_DONE || sub0->phase == MPSS_IMS_P_FAILED;
 }
 
+/*
+ * Wave 21: Overlap Modem IMS quiesce (IMSS 18 + IMSA 33) with the 500 ms M3 modem_ready
+ * settle window once core QMI services + IMSS + IMSA have arrived (and SSR DMS ONLINE restore
+ * is not holding). Completes SUB 0 + SUB 1 quiesce (~524 ms earlier) before CommCenter enters
+ * DMS ONLINE, eliminating the boot race between Modem ims_task and AP libIPTelephony/WMS.
+ */
+static inline bool
+mpss_ims_should_step(bool ims_quiesce_en, bool glink_open, bool glink_broken,
+    bool bb_bridge_active, bool ready_published, bool core_seen, bool imss_found,
+    bool imsa_found, bool ssr_online_hold)
+{
+	if (!ims_quiesce_en || !glink_open || glink_broken || !bb_bridge_active || ssr_online_hold) {
+		return false;
+	}
+	return ready_published || (core_seen && imss_found && imsa_found);
+}
+
 static inline bool
 mpss_ims_is_nonfatal_sub1_bind_err(uint16_t res, uint16_t err)
 {
@@ -9501,26 +9520,39 @@ mpss_ims_encode_imss_bind(uint32_t sub_type, uint8_t *out, uint32_t cap, uint32_
 }
 
 static bool
-mpss_ims_encode_imss_set_disable_keep_volte(uint8_t *out, uint32_t cap, uint32_t *len_out)
+mpss_ims_encode_imss_set_disable_keep_volte_ex(bool disable_sms, uint8_t *out, uint32_t cap, uint32_t *len_out)
 {
 	uint32_t pos = 7U;
 	uint8_t volte_on = 1U;
 	uint8_t ims_off = 0U;
+	uint8_t sms_off = 0U;
+	uint32_t need = disable_sms ? 19U : 15U;
 
-	if (out == NULL || len_out == NULL || cap < 15U) {
+	if (out == NULL || len_out == NULL || cap < need) {
 		return false;
 	}
 	/*
 	 * Explicitly keep TLV 0x10 (VoLTE) = 1 so carrier_policy.xml never drops to CS_ONLY,
-	 * while setting TLV 0x18 (IMS Service Enabled) = 0 to deregister Modem ims_task and
-	 * remove qpdplnet DL IPA filters so AP CommCenter/libIPTelephony owns pdp_ip1 SIP/RTP.
+	 * set TLV 0x18 (IMS Service Enabled) = 0 to deregister Modem ims_task and remove
+	 * qpdplnet DL IPA filters so AP CommCenter/libIPTelephony owns pdp_ip1 SIP/RTP, and
+	 * when disable_sms is true also set TLV 0x1A (IMS SMS Service Enable) = 0 so SM8750
+	 * MPSS WMS stops rejecting 3GPP NAS WMS 0x0020 sends with err=0x0038.
 	 */
 	if (!m1_tlv_put(out, cap, &pos, 0x10U, &volte_on, 1U) ||
 	    !m1_tlv_put(out, cap, &pos, 0x18U, &ims_off, 1U)) {
 		return false;
 	}
+	if (disable_sms && !m1_tlv_put(out, cap, &pos, 0x1AU, &sms_off, 1U)) {
+		return false;
+	}
 	*len_out = pos;
 	return true;
+}
+
+static inline bool __attribute__((unused))
+mpss_ims_encode_imss_set_disable_keep_volte(uint8_t *out, uint32_t cap, uint32_t *len_out)
+{
+	return mpss_ims_encode_imss_set_disable_keep_volte_ex(false, out, cap, len_out);
 }
 
 static bool
@@ -9953,7 +9985,7 @@ mpss_ims_quiesce_on_rsp(struct mpss_ims_quiesce *st, bool is_imsa, uint16_t txn,
 		serr = info.settings_err;
 		st->imss_before = info;
 		if (parsed && info.valid) {
-			st->set_needed = (info.ims_en != 0);
+			st->set_needed = (info.ims_en != 0 || info.sms > 0);
 			if (st->skip_imsa) {
 				st->phase = st->set_needed ? MPSS_IMS_P_IMSS_SET : MPSS_IMS_P_DONE;
 			} else {
@@ -10021,6 +10053,14 @@ mpss_ims_quiesce_on_rsp(struct mpss_ims_quiesce *st, bool is_imsa, uint16_t txn,
 			st->set_done = true;
 			st->phase = MPSS_IMS_P_POST_SETTLE;
 			st->next_try_ms = now + MPSS_IMS_POST_SETTLE_MS;
+		} else if (!st->sms_tlv_fallback && parsed && res != 0U &&
+		    (err == QMI_IMS_ERR_INVALID_ARG || err == QMI_IMS_ERR_INVALID_TLV ||
+		     err == QMI_IMS_ERR_NOT_SUPPORTED) &&
+		    st->retries < mpss_ims_retry_limit(st)) {
+			/* Fallback immediately to 2-TLV {volte=1, ims_en=0} if MPSS rejects TLV 0x1A */
+			st->sms_tlv_fallback = true;
+			st->retries++;
+			st->next_try_ms = now;
 		} else if (st->retries < mpss_ims_retry_limit(st)) {
 			st->retries++;
 			st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
@@ -12922,7 +12962,8 @@ mpss_ims_quiesce_step_one(struct mpss_m1_ctx *ctx, struct mpss_ims_quiesce *st, 
 		break;
 	case MPSS_IMS_ACT_IMSS_SET:
 		msg_id = QMI_IMSS_SET_SVC_ENABLE;
-		if (!mpss_ims_encode_imss_set_disable_keep_volte(pkt, (uint32_t)sizeof(pkt), &plen)) {
+		if (!mpss_ims_encode_imss_set_disable_keep_volte_ex(!st->sms_tlv_fallback,
+		    pkt, (uint32_t)sizeof(pkt), &plen)) {
 			mpss_ims_quiesce_on_tx_err(st, now);
 			return;
 		}
@@ -13010,6 +13051,7 @@ mpss_ims_handle_rx(struct mpss_m1_ctx *ctx, bool is_imsa, uint32_t src_node, uin
 	}
 
 	enum mpss_ims_phase prev_phase = st->phase;
+	bool sent_sms_off = !st->sms_tlv_fallback;
 	bool parsed = false;
 	uint16_t res = 1U, err = 0U;
 	int32_t serr = -1;
@@ -13045,8 +13087,10 @@ mpss_ims_handle_rx(struct mpss_m1_ctx *ctx, bool is_imsa, uint32_t src_node, uin
 		    st->imsa_before.vt_st);
 		break;
 	case MPSS_IMS_P_IMSS_SET:
-		say("mpss-ims%s:  imss set(0x008F volte=1 ims_en=0) %s (res=%u err=%u serr=%d)\n",
-		    sub_tag, st->set_done ? "OK" : "ERR", (unsigned)res, (unsigned)err, serr);
+		say("mpss-ims%s:  imss set(0x008F volte=1 ims_en=0%s) %s (res=%u err=%u serr=%d%s)\n",
+		    sub_tag, sent_sms_off ? " sms=0" : "",
+		    st->set_done ? "OK" : "ERR", (unsigned)res, (unsigned)err, serr,
+		    (sent_sms_off && st->sms_tlv_fallback) ? " -> fallback_2tlv" : "");
 		break;
 	case MPSS_IMS_P_IMSS_POST_GET:
 		say("mpss-ims%s:  imss get(after) res=%u err=%u serr=%d volte=%d ims_en=%d vt=%d wfc=%d sms=%d\n",
@@ -13104,10 +13148,11 @@ mpss_m1_bb_passive_tap_rx(struct mpss_m1_ctx *ctx, uint32_t src_node, uint32_t s
 			strlcpy(q->dms_rev, obs->dms_rev, sizeof(q->dms_rev));
 		}
 		if ((prev_mask & 0x7U) != (q->dms_ok_mask & 0x7U)) {
-			say("mpss-m1:   passive DMS id observed: ok=0x%x mfr=%s model=%s\n",
+			say("mpss-m1:   passive DMS id observed: ok=0x%x mfr=%s model=%s rev=%s\n",
 			    q->dms_ok_mask,
 			    q->dms_mfr[0] ? q->dms_mfr : "none",
-			    q->dms_model[0] ? q->dms_model : "none");
+			    q->dms_model[0] ? q->dms_model : "none",
+			    q->dms_rev[0] ? q->dms_rev : "none");
 		}
 	}
 	if ((chg & MPSS_BB_PASSIVE_CHG_DMS_OP) != 0U) {
@@ -14484,12 +14529,12 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				}
 
 				/* M3 virtual baseband readiness handshake: release CommCenter once core QMI (+IPA/DPM) settled */
+				bool ssr_online_hold = false;
 				if (ctx->bb_bridge_active && !ctx->bb_ready_gate.published) {
 					bool core_ok = qmip->dms_found && qmip->nas_found && qmip->uim_found &&
 					    ctx->wds_found && ctx->wda_found;
 					bool min_ok = qmip->dms_found && qmip->uim_found;
 					bool ipa_dpm_ok = mpss_m4_ipa_is_data_ready(ctx) && ctx->dpm_opened;
-					bool ssr_online_hold = false;
 
 					if (ctx->ssr_tr.total_restarts > 0U) {
 						bool efs_ok = ctx->efs_ready && hakios_bb_efs_ready();
@@ -14540,8 +14585,11 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					}
 				}
 
-				/* P0-2 Tier 1: zero-EFS Modem IMS quiesce (IMSS 18 + IMSA 33; active under bb=1, zero LUN 5 writes) */
-				if (ctx->ims_quiesce_en && ctx->bb_ready_gate.published && glp->open && !glp->broken) {
+				/* P0-2 Tier 1: zero-EFS Modem IMS quiesce (IMSS 18 + IMSA 33; overlaps 500ms settle, zero LUN 5 writes) */
+				if (mpss_ims_should_step(ctx->ims_quiesce_en, glp->open, glp->broken,
+				    ctx->bb_bridge_active, ctx->bb_ready_gate.published,
+				    ctx->bb_ready_gate.core_seen, ctx->imss_found, ctx->imsa_found,
+				    ssr_online_hold)) {
 					mpss_ims_quiesce_step(ctx, now);
 				}
 

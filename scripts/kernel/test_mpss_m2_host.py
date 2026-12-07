@@ -1463,6 +1463,16 @@ test_p0_ims_quiesce_codecs_and_sm(void)
 		assert(len == 15U && memcmp(pkt + 7U, exp_imss_set, sizeof(exp_imss_set)) == 0);
 		assert(!mpss_ims_encode_imss_set_disable_keep_volte(pkt, 14U, &len));
 
+		/* Wave 21: 3-TLV IMSS 0x008F {volte=1, ims_en=0, sms=0 (TLV 0x1A)} golden wire vector */
+		static const uint8_t exp_imss_set_nosms[12] = {
+			0x10, 0x01, 0x00, 0x01, 0x18, 0x01, 0x00, 0x00, 0x1A, 0x01, 0x00, 0x00
+		};
+		assert(mpss_ims_encode_imss_set_disable_keep_volte_ex(true, pkt, sizeof(pkt), &len));
+		assert(len == 19U && memcmp(pkt + 7U, exp_imss_set_nosms, sizeof(exp_imss_set_nosms)) == 0);
+		assert(!mpss_ims_encode_imss_set_disable_keep_volte_ex(true, pkt, 18U, &len));
+		assert(mpss_ims_encode_imss_set_disable_keep_volte_ex(false, pkt, 15U, &len));
+		assert(len == 15U && memcmp(pkt + 7U, exp_imss_set, sizeof(exp_imss_set)) == 0);
+
 		assert(mpss_ims_encode_imsa_bind(QMI_IMS_SUB_PRIMARY, pkt, sizeof(pkt), &len));
 		assert(len == 14U && memcmp(pkt + 7U, exp_imsa_bind, sizeof(exp_imsa_bind)) == 0);
 		assert(!mpss_ims_encode_imsa_bind(QMI_IMS_SUB_PRIMARY, pkt, 13U, &len));
@@ -1781,7 +1791,80 @@ test_p0_ims_quiesce_codecs_and_sm(void)
 		assert(sub1.phase == MPSS_IMS_P_DONE && sub1.skipped_unavail);
 	}
 
-	printf("  [PASS] P0-2 Tier 1 QMI IMSS(18)+IMSA(33) wire codecs, SUB 0->SUB 1 DSDS quiesce, zero-PII parsers & SSR SM\n");
+	/* 8. Wave 21: stale sms=1 triggers IMSS_SET, TLV 0x1A rejection falls back immediately to 2-TLV & early overlap gate */
+	{
+		static const uint8_t ok_tlv[] = { 0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
+		static const uint8_t pre_ims0_sms1[] = {
+			0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x11, 0x01, 0x00, 0x01, 0x19, 0x01, 0x00, 0x00, 0x1B, 0x01, 0x00, 0x01,
+		};
+		static const uint8_t pre_ims0_sms0[] = {
+			0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x11, 0x01, 0x00, 0x01, 0x19, 0x01, 0x00, 0x00, 0x1B, 0x01, 0x00, 0x00,
+		};
+		static const uint8_t err_inv_tlv[] = { 0x02, 0x04, 0x00, 0x01, 0x00, 0x11, 0x00 }; /* INVALID_TLV */
+		static const uint8_t err_inv_arg[] = { 0x02, 0x04, 0x00, 0x01, 0x00, 0x10, 0x00 }; /* INVALID_ARG */
+
+		/* ims_en=0 && sms=0 -> set_needed=false (clean skip) */
+		struct mpss_ims_quiesce sm;
+		mpss_ims_quiesce_reset(&sm);
+		assert(mpss_ims_quiesce_eval(&sm, true, true, false, 100ULL) == MPSS_IMS_ACT_IMSS_BIND);
+		assert(mpss_ims_quiesce_on_rsp(&sm, false, sm.pending_txn, QMI_IMSS_BIND_SUB,
+		    ok_tlv, sizeof(ok_tlv), 110ULL, NULL, NULL, NULL, NULL));
+		assert(mpss_ims_quiesce_eval(&sm, true, true, false, 120ULL) == MPSS_IMS_ACT_IMSS_PRE_GET);
+		assert(mpss_ims_quiesce_on_rsp(&sm, false, sm.pending_txn, QMI_IMSS_GET_SVC_ENABLE,
+		    pre_ims0_sms0, sizeof(pre_ims0_sms0), 130ULL, NULL, NULL, NULL, NULL));
+		assert(!sm.set_needed && sm.imss_before.ims_en == 0 && sm.imss_before.sms == 0);
+
+		/* ims_en=0 && sms=1 -> set_needed=true; TLV 0x1A INVALID_TLV triggers immediate 2-TLV fallback retry! */
+		mpss_ims_quiesce_reset(&sm);
+		assert(mpss_ims_quiesce_eval(&sm, true, true, false, 200ULL) == MPSS_IMS_ACT_IMSS_BIND);
+		assert(mpss_ims_quiesce_on_rsp(&sm, false, sm.pending_txn, QMI_IMSS_BIND_SUB,
+		    ok_tlv, sizeof(ok_tlv), 210ULL, NULL, NULL, NULL, NULL));
+		assert(mpss_ims_quiesce_eval(&sm, true, true, false, 220ULL) == MPSS_IMS_ACT_IMSS_PRE_GET);
+		assert(mpss_ims_quiesce_on_rsp(&sm, false, sm.pending_txn, QMI_IMSS_GET_SVC_ENABLE,
+		    pre_ims0_sms1, sizeof(pre_ims0_sms1), 230ULL, NULL, NULL, NULL, NULL));
+		assert(sm.set_needed && !sm.sms_tlv_fallback);
+		assert(mpss_ims_quiesce_eval(&sm, true, true, false, 240ULL) == MPSS_IMS_ACT_IMSS_SET);
+		assert(mpss_ims_quiesce_on_rsp(&sm, false, sm.pending_txn, QMI_IMSS_SET_SVC_ENABLE,
+		    err_inv_tlv, sizeof(err_inv_tlv), 250ULL, NULL, NULL, NULL, NULL));
+		assert(sm.sms_tlv_fallback && sm.retries == 1U && sm.phase == MPSS_IMS_P_IMSS_SET && sm.next_try_ms == 250ULL);
+		/* Immediate retry at now=250ULL (no 1000ms backoff!) with 2-TLV succeeds cleanly */
+		assert(mpss_ims_quiesce_eval(&sm, true, true, false, 250ULL) == MPSS_IMS_ACT_IMSS_SET);
+		assert(mpss_ims_quiesce_on_rsp(&sm, false, sm.pending_txn, QMI_IMSS_SET_SVC_ENABLE,
+		    ok_tlv, sizeof(ok_tlv), 260ULL, NULL, NULL, NULL, NULL));
+		assert(sm.set_done && sm.phase == MPSS_IMS_P_POST_SETTLE);
+
+		/* SUB 1 (max_retries=1) INVALID_ARG also falls back cleanly within retry budget */
+		struct mpss_ims_quiesce s1;
+		mpss_ims_quiesce_reset_sub(&s1, QMI_IMS_SUB_SECONDARY);
+		assert(mpss_ims_quiesce_eval(&s1, true, true, true, 300ULL) == MPSS_IMS_ACT_IMSS_BIND);
+		assert(mpss_ims_quiesce_on_rsp(&s1, false, s1.pending_txn, QMI_IMSS_BIND_SUB,
+		    ok_tlv, sizeof(ok_tlv), 310ULL, NULL, NULL, NULL, NULL));
+		assert(mpss_ims_quiesce_eval(&s1, true, true, true, 320ULL) == MPSS_IMS_ACT_IMSS_PRE_GET);
+		assert(mpss_ims_quiesce_on_rsp(&s1, false, s1.pending_txn, QMI_IMSS_GET_SVC_ENABLE,
+		    pre_ims0_sms1, sizeof(pre_ims0_sms1), 330ULL, NULL, NULL, NULL, NULL));
+		assert(mpss_ims_quiesce_eval(&s1, true, true, true, 340ULL) == MPSS_IMS_ACT_IMSS_SET);
+		assert(mpss_ims_quiesce_on_rsp(&s1, false, s1.pending_txn, QMI_IMSS_SET_SVC_ENABLE,
+		    err_inv_arg, sizeof(err_inv_arg), 350ULL, NULL, NULL, NULL, NULL));
+		assert(s1.sms_tlv_fallback && s1.retries == 1U && s1.retries <= s1.max_retries);
+		assert(mpss_ims_quiesce_eval(&s1, true, true, true, 350ULL) == MPSS_IMS_ACT_IMSS_SET);
+		assert(mpss_ims_quiesce_on_rsp(&s1, false, s1.pending_txn, QMI_IMSS_SET_SVC_ENABLE,
+		    ok_tlv, sizeof(ok_tlv), 360ULL, NULL, NULL, NULL, NULL));
+		assert(s1.set_done && s1.phase == MPSS_IMS_P_POST_SETTLE);
+
+		/* Early-overlap gate mpss_ims_should_step() truth table */
+		assert(mpss_ims_should_step(true, true, false, true, false, true, true, true, false));
+		assert(!mpss_ims_should_step(true, true, false, true, false, true, true, false, false)); /* wait IMSA during overlap */
+		assert(mpss_ims_should_step(true, true, false, true, true, false, true, false, false)); /* after ready_published OK */
+		assert(!mpss_ims_should_step(true, true, false, true, false, true, true, true, true));  /* SSR online hold blocks */
+		assert(!mpss_ims_should_step(true, true, false, false, true, true, true, true, false)); /* !bb_bridge_active blocks */
+		assert(!mpss_ims_should_step(false, true, false, true, true, true, true, true, false)); /* !ims_quiesce_en blocks */
+		assert(!mpss_ims_should_step(true, false, false, true, true, true, true, true, false)); /* !glink_open blocks */
+		assert(!mpss_ims_should_step(true, true, true, true, true, true, true, true, false));   /* glink_broken blocks */
+	}
+
+	printf("  [PASS] P0-2 Tier 1 QMI IMSS(18)+IMSA(33) wire codecs, SUB 0->SUB 1 DSDS quiesce, Wave 21 sms=0+overlap, zero-PII parsers & SSR SM\n");
 }
 
 static uint64_t
@@ -2530,8 +2613,11 @@ def check_static_invariants() -> None:
     assert "guard(efs_fsg_ro=%u,efs_rollbacks=%u,efs_rb_err=%u,efs_fsg_ro_rejects=%u,gl_starve_recov=%u,gl_stale_evict=%u)" in code
     assert "mpss_gl_tx_starve_reset_session(" in in_loop
     assert "gl_reap_stale_intents(" in in_loop and "mpss_tftp_guard_before_poll(" in in_loop
-    # Wave 20 invariants: zero-TX passive DMS/UIM tap on bb=1 + m1_ipa_sync_pdp_state BEFORE hakios_ipa_poll
+    # Wave 20-21 invariants: zero-TX passive DMS/UIM tap (+rev=%s), IMSS sms=0 + early-overlap gate, m1_ipa_sync_pdp_state BEFORE hakios_ipa_poll
     assert "mpss_m1_bb_passive_tap_rx(" in code and "mpss_m2_bb_passive_observe_rx(" in code
+    assert "QMI_IMS_ERR_INVALID_TLV" in code and "mpss_ims_encode_imss_set_disable_keep_volte_ex(" in code
+    assert "mpss_ims_should_step(" in in_loop
+    assert "passive DMS id observed: ok=0x%x mfr=%s model=%s rev=%s" in code
     ipa_blk = in_loop[in_loop.index("if (ctx->ipa_hw_started) {"):]
     assert ipa_blk.index("m1_ipa_sync_pdp_state(ctx);") < ipa_blk.index("hakios_ipa_poll();"), (
         "Wave 20 invariant: m1_ipa_sync_pdp_state(ctx) must run BEFORE hakios_ipa_poll() to prevent bearer-up RX drops!"
