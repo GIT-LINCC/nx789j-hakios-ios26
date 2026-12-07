@@ -2939,6 +2939,249 @@ test_w14_dhms_ssreq_servreg_tftp_30k_fuzz(void)
 	    cnt_dhms, cnt_dhms_rel, cnt_ssreq, cnt_servreg, cnt_dms, cnt_tftp);
 }
 
+static void
+test_w15_v58w7_4mb_rmtfs_and_ssr16_exhaustion(void)
+{
+	/* W15-A: Verbatim #1158 v58-wave7 live silicon 4,194,304 B RMTFS active read replay (o=2,a=1,r=3/4194304B,w=0,e=0) */
+	g_rmtfs_shm = (uint8_t *)calloc(1U, TEST_RMTFS_SZ);
+	uint8_t *bounce = (uint8_t *)calloc(1U, MPSS_M1_RMTFS_BOUNCE_SZ);
+	assert(g_rmtfs_shm != NULL && bounce != NULL);
+
+	struct rmtfs_env env;
+	memset(&env, 0, sizeof(env));
+	struct mpss_m1_rmtfs rmtfs;
+	struct mpss_m1_rmtfs_ops rops = {
+		.ctx = &env, .tx = cap_qmi_tx, .log = NULL,
+		.write_shared = rmtfs_wr_shm, .zero_shared = rmtfs_zero_shm,
+		.read_shared = rmtfs_rd_shm, .barrier = rmtfs_bar,
+	};
+	mpss_m1_rmtfs_init(&rmtfs, &rops, TEST_RMTFS_PA, TEST_RMTFS_SZ, bounce, MPSS_M1_RMTFS_BOUNCE_SZ);
+	stub_efs_reset(true);
+	hakios_bb_efs_set_fsg_readonly(true);
+
+	uint8_t req[128];
+	uint32_t rp;
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+
+	/* Open /boot/modem_fs1 on ephemeral port 8 -> immediate DEL_CLIENT (0 reaped!) */
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 8U, 1U, QMI_RMTFS_OPEN, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+	uint32_t cid_fs1 = 0U;
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x10U, &v, &vl) && vl == 4U);
+	memcpy(&cid_fs1, v, 4U);
+	assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 8U, false) == 0U && rmtfs.open_active == 1U);
+
+	/* Open /boot/modem_fs2 on ephemeral port 9 -> immediate DEL_CLIENT (0 reaped!) */
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs2", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 9U, 2U, QMI_RMTFS_OPEN, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+	uint32_t cid_fs2 = 0U;
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x10U, &v, &vl) && vl == 4U);
+	memcpy(&cid_fs2, v, 4U);
+	assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 9U, false) == 0U && rmtfs.open_active == 2U);
+
+	/* ALLOC_BUFF 4 MiB from a completely different QRTR port 14 */
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid_fs1));
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x02U, TEST_RMTFS_SZ));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 14U, 3U, QMI_RMTFS_ALLOC_BUFF, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+
+	/* 3 large RW_IOVEC READs totaling exactly 4,194,304 B (2 MiB + 1 MiB + 1 MiB across 64 KiB bounce chunks) */
+	memset(g_rmtfs_shm, 0xA5, TEST_RMTFS_SZ);
+	uint8_t dir_rd = 0U;
+	{
+		uint8_t iv1[1 + 12];
+		iv1[0] = 1U;
+		uint32_t e0[3] = { 0U, 0x0U, 4096U }; /* 2,097,152 B relative */
+		memcpy(iv1 + 1U, e0, 12U);
+		env.qcap.cnt = 0U; rp = 0U;
+		assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid_fs1));
+		assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_rd, 1U));
+		assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, iv1, sizeof(iv1)));
+		mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 15U, 4U, QMI_RMTFS_RW_IOVEC, req, rp);
+		assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+		assert(memcmp(g_rmtfs_shm, g_efs_disk[HAKIOS_EFS_FS1], STUB_EFS_PART_SZ) == 0);
+		for (uint32_t z = STUB_EFS_PART_SZ; z < 2U * 1024U * 1024U; z += 4096U) {
+			assert(g_rmtfs_shm[z] == 0U && g_rmtfs_shm[z + 4095U] == 0U);
+		}
+	}
+	{
+		uint8_t iv2[1 + 12];
+		iv2[0] = 1U;
+		uint32_t e0[3] = { 0U, (uint32_t)(TEST_RMTFS_PA + 2U * 1024U * 1024U), 2048U }; /* 1,048,576 B absolute */
+		memcpy(iv2 + 1U, e0, 12U);
+		env.qcap.cnt = 0U; rp = 0U;
+		assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid_fs2));
+		assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_rd, 1U));
+		assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, iv2, sizeof(iv2)));
+		mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 16U, 5U, QMI_RMTFS_RW_IOVEC, req, rp);
+		assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+		assert(memcmp(g_rmtfs_shm + 2U * 1024U * 1024U, g_efs_disk[HAKIOS_EFS_FS2], STUB_EFS_PART_SZ) == 0);
+	}
+	{
+		uint8_t iv3[1 + 2 * 12];
+		iv3[0] = 2U;
+		uint32_t e0[3] = { 0U, 3U * 1024U * 1024U, 1024U };                                /* 524,288 B rel */
+		uint32_t e1[3] = { 0U, (uint32_t)(TEST_RMTFS_PA + 3U * 1024U * 1024U + 524288U), 1024U }; /* 524,288 B abs */
+		memcpy(iv3 + 1U, e0, 12U);
+		memcpy(iv3 + 13U, e1, 12U);
+		env.qcap.cnt = 0U; rp = 0U;
+		assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid_fs1));
+		assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_rd, 1U));
+		assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, iv3, sizeof(iv3)));
+		mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 17U, 6U, QMI_RMTFS_RW_IOVEC, req, rp);
+		assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+		assert(memcmp(g_rmtfs_shm + 3U * 1024U * 1024U, g_efs_disk[HAKIOS_EFS_FS1], STUB_EFS_PART_SZ) == 0);
+	}
+	assert(rmtfs.opens == 2U && rmtfs.allocs == 1U && rmtfs.rd_ops == 3U && rmtfs.rd_bytes == 4194304ULL);
+	assert(rmtfs.wr_ops == 0U && rmtfs.errs == 0U && g_efs_disk_writes == 0U);
+	mpss_m1_rmtfs_cleanup(&rmtfs);
+
+	/* W15-B: Full 16-round bounded SSR stress up to MPSS_SSR_TOTAL_CAP=16 -> fail-closed halt + 100% resource reclamation */
+	uint64_t lowdma = 0xC0000000ULL;
+	uint64_t stage = (lowdma + MPSS_LOWDMA_STAGE_OFF + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+	uint64_t rmtfs_pa = (lowdma + (128ULL << 20) - MPSS_RMTFS_MEM_SIZE - MPSS_RMTFS_TOP_GUARD) & ~(uint64_t)PAGE_MASK;
+	uint64_t apa = 0ULL, asz = 0ULL;
+	assert(mpss_m1_memshare_carve_arena(lowdma, 128U, 1U, stage, rmtfs_pa, &apa, &asz));
+
+	struct qmi_cap dcap;
+	memset(&dcap, 0, sizeof(dcap));
+	struct mpss_m1_dhms dhms;
+	struct mpss_m1_dhms_ops dops = {
+		.ctx = &dcap, .tx = cap_qmi_tx, .log = NULL,
+		.zero_slab = cap_dhms_zero, .assign_slab = cap_dhms_assign,
+	};
+	mpss_m1_dhms_init(&dhms, &dops, apa, asz);
+	mpss_m1_rmtfs_init(&rmtfs, &rops, TEST_RMTFS_PA, TEST_RMTFS_SZ, bounce, MPSS_M1_RMTFS_BOUNCE_SZ);
+	stub_efs_reset(true);
+	hakios_bb_efs_set_fsg_readonly(true);
+
+	struct mpss_ssr_tracker ssr;
+	mpss_ssr_tracker_reset(&ssr);
+	struct mpss_proxy_tracker pt;
+	memset(&pt, 0, sizeof(pt));
+	struct mpss_gl_tx_starve_guard sg;
+	mpss_gl_tx_starve_reset(&sg);
+
+	static const uint32_t ssr_cids[4][2] = {
+		{ 1U, 0x500000U }, { 5U, 0x1000000U }, { 7U, 0x100000U }, { 8U, 0x100000U },
+	};
+	uint64_t now_ms = 10000ULL;
+
+	for (uint32_t rnd = 0U; rnd < MPSS_SSR_TOTAL_CAP; rnd++) {
+		/* 1. Boot attempt proxy vote -> handover release to 0x0 */
+		mpss_proxy_tracker_begin_attempt(&pt);
+		pt.held_mask = MPSS_PROXY_ALL;
+		assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_READY | MPSS_SMP2P_MASK_HANDOVER,
+		    true, true, now_ms) == MPSS_PROXY_ACT_DROP_ALL_HANDOVER);
+		uint32_t dr = 0U, fl = 0U;
+		mpss_proxy_apply_drop_result(&pt.held_mask, MPSS_PROXY_ALL, MPSS_PROXY_ALL, &dr, &fl);
+		assert(pt.held_mask == 0U && fl == 0U);
+
+		/* 2. DHMS allocate 4 slabs (23 MiB total) */
+		for (unsigned i = 0U; i < 4U; i++) {
+			dcap.cnt = 0U; rp = 0U;
+			assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, ssr_cids[i][1]));
+			assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x02U, ssr_cids[i][0]));
+			assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x04U, rnd * 10U + i));
+			mpss_m1_dhms_handle_req(&dhms, 0U, 200U + i, (uint16_t)(rnd * 10U + i), QMI_DHMS_ALLOC_GENERIC, req, rp);
+			assert(dcap.cnt == 1U && m1_tlv_find(dcap.pkt[0] + 7U, dcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+		}
+		assert(dhms.active_slabs == 4U);
+
+		/* 3. RMTFS open fs1 + fsg, dirty fs1 RAM shadow, reject fsg RO write */
+		env.qcap.cnt = 0U; rp = 0U;
+		assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
+		mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 300U + rnd, (uint16_t)(100U + rnd), QMI_RMTFS_OPEN, req, rp);
+		uint32_t c1 = 0U;
+		assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x10U, &v, &vl) && vl == 4U);
+		memcpy(&c1, v, 4U);
+		assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 300U + rnd, false) == 0U);
+
+		env.qcap.cnt = 0U; rp = 0U;
+		assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fsg", 15U));
+		mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 400U + rnd, (uint16_t)(200U + rnd), QMI_RMTFS_OPEN, req, rp);
+		uint32_t cg = 0U;
+		assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x10U, &v, &vl) && vl == 4U);
+		memcpy(&cg, v, 4U);
+
+		memset(g_rmtfs_shm, (int)(0x30U + rnd), 4096U);
+		uint8_t ivw[1 + 12];
+		ivw[0] = 1U;
+		uint32_t ew[3] = { 0U, 0U, 8U };
+		memcpy(ivw + 1U, ew, 12U);
+		uint8_t dir_wr = 1U;
+		env.qcap.cnt = 0U; rp = 0U;
+		assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, c1));
+		assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_wr, 1U));
+		assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
+		mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 500U + rnd, (uint16_t)(300U + rnd), QMI_RMTFS_RW_IOVEC, req, rp);
+		assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+		assert((g_efs_dirty_mask & (1U << HAKIOS_EFS_FS1)) != 0U);
+
+		env.qcap.cnt = 0U; rp = 0U;
+		assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cg));
+		assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_wr, 1U));
+		assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
+		mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 600U + rnd, (uint16_t)(400U + rnd), QMI_RMTFS_RW_IOVEC, req, rp);
+		assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 1U);
+		assert(rmtfs.fsg_ro_rejects == rnd + 1U);
+
+		/* 4. GLINK starvation recovery persists monotonically across SSR session resets */
+		uint32_t streak = 3U;
+		mpss_gl_tx_starve_on_wake(&sg, &streak, now_ms);
+		assert(mpss_gl_tx_starve_on_eagain(&sg, 0ULL, 0U, &streak, false, 256U, now_ms));
+		assert(mpss_gl_tx_starve_on_eagain(&sg, now_ms, 256U, &streak, false, 256U, now_ms + 200ULL));
+		assert(sg.starve_recoveries == rnd + 1U);
+
+		/* 5. Trigger MPSS FATAL -> bounded SSR eval (refresh window every 3 rounds via healthy uptime) */
+		uint32_t bo = 0U;
+		enum mpss_ssr_deny_reason deny = MPSS_SSR_ALLOW;
+		uint64_t up_ms = ((rnd % 3U) == 0U) ? MPSS_SSR_HEALTHY_UPTIME_MS : 15000ULL;
+		assert(mpss_ssr_policy_eval(&ssr, true, true, false, 390, up_ms, 0, 0, false, true, false, 3U, &bo, &deny));
+		assert(deny == MPSS_SSR_ALLOW && bo >= MPSS_SSR_BACKOFF_0_MS && bo <= MPSS_SSR_BACKOFF_MAX_MS);
+
+		/* 6. SSR teardown: atomic EFS shadow rollback + HLOS DHMS release gate + GLINK session reset */
+		mpss_m1_rmtfs_reset_handles(&rmtfs, true);
+		assert(rmtfs.open_active == 0U && rmtfs.efs_rollbacks == rnd + 1U && rmtfs.efs_rollback_errs == 0U);
+		assert(g_efs_dirty_mask == 0U && memcmp(g_efs_shadow[HAKIOS_EFS_FS1], g_efs_disk[HAKIOS_EFS_FS1], STUB_EFS_PART_SZ) == 0);
+		assert(mpss_m1_dhms_release_all(&dhms, false) == 0U && dhms.active_slabs == 4U);
+		assert(mpss_m1_dhms_release_all(&dhms, true) == 4U && dhms.active_slabs == 0U && dhms.used_bytes == 0ULL);
+		assert(dcap.assign_to_mpss == dcap.assign_to_hlos);
+		mpss_gl_tx_starve_reset_session(&sg);
+		assert(sg.starve_recoveries == rnd + 1U);
+		now_ms += 400000ULL;
+	}
+
+	/* 17th crash MUST fail-closed halt with MPSS_SSR_DENY_TOTAL_CAP (zero infinite restart loop) */
+	{
+		uint32_t bo = 999U;
+		enum mpss_ssr_deny_reason deny = MPSS_SSR_ALLOW;
+		assert(!mpss_ssr_policy_eval(&ssr, true, true, false, 390, MPSS_SSR_HEALTHY_UPTIME_MS,
+		    0, 0, false, true, false, 3U, &bo, &deny));
+		assert(deny == MPSS_SSR_DENY_TOTAL_CAP && bo == 0U);
+	}
+	assert(ssr.total_restarts == MPSS_SSR_TOTAL_CAP && ssr.healthy_resets >= 5U);
+	assert(rmtfs.efs_rollbacks == MPSS_SSR_TOTAL_CAP && rmtfs.efs_rollback_errs == 0U && rmtfs.fsg_ro_rejects == MPSS_SSR_TOTAL_CAP);
+	assert(sg.starve_recoveries == MPSS_SSR_TOTAL_CAP && dhms.active_slabs == 0U && pt.held_mask == 0U);
+	assert(g_efs_disk_writes == 0U && hakios_bb_efs_verify() == 0);
+	for (unsigned p = 0U; p < HAKIOS_EFS_COUNT; p++) {
+		assert(memcmp(g_efs_shadow[p], g_efs_disk[p], STUB_EFS_PART_SZ) == 0);
+	}
+
+	mpss_m1_rmtfs_cleanup(&rmtfs);
+	free(bounce);
+	free(g_rmtfs_shm);
+	g_rmtfs_shm = NULL;
+
+	printf("  [PASS] Wave 15 #1158 v58-wave7 4 MiB RMTFS replay (r=3/4194304B,e=0) + 16-round SSR cap exhaustion (100%% DHMS/proxy/EFS/GLINK reclamation, 0 disk writes, 0 leaks)\n");
+}
+
 int
 main(void)
 {
@@ -2954,6 +3197,7 @@ main(void)
 	test_w11_glink_starve_and_100k_fuzz();
 	test_w13_multicaller_rmtfs_concurrent_fuzz();
 	test_w14_dhms_ssreq_servreg_tftp_30k_fuzz();
+	test_w15_v58w7_4mb_rmtfs_and_ssr16_exhaustion();
 	free(g_fat_img);
 	printf("ALL_MPSS_M1_HOST_TESTS_PASS\n");
 	return 0;
@@ -3063,9 +3307,12 @@ def check_static_invariants() -> None:
     assert 'DIFF_SCHEMA = "nx789j.mpss.diff.v1"' in vtxt
     assert 'COMPARE_SCHEMA = "nx789j.mpss.compare.v1"' in vtxt
     assert 'BUNDLE_SCHEMA = "nx789j.mpss.bundle.v1"' in vtxt
+    assert 'BUNDLE_VERIFY_SCHEMA = "nx789j.mpss.bundle_verify.v1"' in vtxt
+    assert 'TREND_SCHEMA = "nx789j.mpss.trend.v1"' in vtxt
     assert "READONLY_ALLOWED_SYSCTLS" in vtxt and "def run_com7_series(" in vtxt
     assert "def verify_mpss_serial_log(" in vtxt and "def compare_mpss_verdicts(" in vtxt
     assert "def export_mpss_bundle(" in vtxt and "def verify_mpss_bundle(" in vtxt
+    assert "def build_mpss_trend_ledger(" in vtxt and '"v58-wave7-live"' in vtxt
     assert "def render_report_html(" in vtxt and "def render_report_markdown(" in vtxt
     assert "def _validate_com7_port(" in vtxt and '"long-soak-guard-evolution"' in vtxt
     assert "class Com7TransportError(" in vtxt and "def run_offline_bundle_suite(" in vtxt and '"--require-pass"' in vtxt

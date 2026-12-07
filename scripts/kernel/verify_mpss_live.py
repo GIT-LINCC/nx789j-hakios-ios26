@@ -51,6 +51,8 @@ SERIAL_SCHEMA = "nx789j.mpss.serial.v1"
 DIFF_SCHEMA = "nx789j.mpss.diff.v1"
 COMPARE_SCHEMA = "nx789j.mpss.compare.v1"
 BUNDLE_SCHEMA = "nx789j.mpss.bundle.v1"
+BUNDLE_VERIFY_SCHEMA = "nx789j.mpss.bundle_verify.v1"
+TREND_SCHEMA = "nx789j.mpss.trend.v1"
 SSR_TOTAL_CAP = 16
 
 VALID_PROFILES = (
@@ -61,6 +63,7 @@ VALID_PROFILES = (
     "dsds-active",
     "single-sim-skip",
     "handover-fallback",
+    "v58-wave7-live",
 )
 
 VALID_SERIES_PROFILES = (
@@ -125,6 +128,9 @@ RE_M1_DHMS = re.compile(
 RE_M1_RMTFS = re.compile(
     r"rmtfs\(o=(?P<o>\d+),a=(?P<a>\d+),r=(?P<r_ops>\d+)/(?P<r_b>\d+)B,"
     r"w=(?P<w_ops>\d+)/(?P<w_b>\d+)B,e=(?P<errs>\d+)\)"
+)
+RE_M1_SERVREG = re.compile(
+    r"servreg\(reg=(?P<reg>\d+)(?:,i=(?P<ind>\d+),a=(?P<ack>\d+))?,st=0x(?P<st>[0-9a-fA-F]+)\)"
 )
 RE_M1_IMS = re.compile(
     r"ims\(st=(?P<st>[^,]+),en=(?P<en_b>-?\d+)->(?P<en_a>-?\d+),"
@@ -423,6 +429,15 @@ def parse_mpss_m1(raw_line: str) -> dict[str, Any]:
             "errs": int(rm.group("errs")),
         }
 
+    srm = RE_M1_SERVREG.search(s)
+    if srm:
+        out["servreg"] = {
+            "reg": int(srm.group("reg")),
+            "ind": int(srm.group("ind")) if srm.group("ind") is not None else 0,
+            "ack": int(srm.group("ack")) if srm.group("ack") is not None else 0,
+            "state": int(srm.group("st"), 16),
+        }
+
     im = RE_M1_IMS.search(s)
     if im:
         out["ims"] = {
@@ -627,6 +642,9 @@ def _finalize_verdict(
             "proxy": m1["proxy"] if m1 else None,
             "sub1": m1["sub1"] if m1 else None,
             "ssr": m1["ssr"] if m1 else None,
+            "rmtfs": m1.get("rmtfs") if m1 else None,
+            "tftp": m1.get("tftp") if m1 else None,
+            "servreg": m1.get("servreg") if m1 else None,
             "nas_rat": m2["nas"]["rat"] if m2 else None,
             "nas_reg": m2["nas"]["reg_name"] if m2 else None,
             "uim_cards": m2["uim"]["cards"] if m2 else None,
@@ -679,12 +697,18 @@ def verify_mpss_snapshot(
     if efs_rc is not None:
         add("efs_lun5_verify_clean", efs_rc == 0, f"hw.nx789j_mpss_verify_efs={efs_rc}")
     if m1 is not None:
-        efs_ok = (m1["efs"]["ready"] == 1 and m1["efs"]["verify_rc"] == 0)
+        m1_rdy = m1["efs"]["ready"]
+        m1_vrc = m1["efs"]["verify_rc"]
+        # Cold-boot first-read guard (#1196): if m1 was captured before verify_efs ran (vrc=-1 sentinel),
+        # accept ONLY when rdy==1 AND explicit live verify_efs==0 (never allow real negative error codes like -5).
+        cold_first_read_ok = (m1_rdy == 1 and m1_vrc == -1 and efs_rc == 0)
+        efs_ok = (m1_rdy == 1 and (m1_vrc == 0 or cold_first_read_ok))
         add("m1_efs_shadow_clean", efs_ok,
-            f"rdy={m1['efs']['ready']} vrc={m1['efs']['verify_rc']}")
+            f"rdy={m1_rdy} vrc={m1_vrc}" + (" (cold-boot sentinel accepted via live verify_efs=0)" if cold_first_read_ok else ""))
         if efs_rc is not None:
-            add("efs_rc_parity", efs_rc == m1["efs"]["verify_rc"],
-                f"verify_efs={efs_rc} m1.vrc={m1['efs']['verify_rc']}")
+            parity_ok = (efs_rc == m1_vrc) or cold_first_read_ok
+            add("efs_rc_parity", parity_ok,
+                f"verify_efs={efs_rc} m1.vrc={m1_vrc}" + (" (cold-boot sentinel)" if cold_first_read_ok else ""))
 
     # 3. Resident health & bounded SSR checks (M1)
     if m1 is not None:
@@ -812,6 +836,29 @@ def verify_mpss_snapshot(
         add("profile_handover_fallback",
             chk["proxy_held"] == 0 and chk["handover_seen"] == 0 and chk["proxy_fallback"] == 1,
             f"held=0x{chk['proxy_held']:x} ho={chk['handover_seen']} fb={chk['proxy_fallback']}")
+    elif expect_profile == "v58-wave7-live":
+        rmt = m1.get("rmtfs") if m1 is not None else None
+        srvr = m1.get("servreg") if m1 is not None else None
+        w7_ok = (
+            m1 is not None
+            and m1["state"] == "running"
+            and m1["ssr"]["crashes"] == 0
+            and rmt is not None
+            and rmt["opens"] >= 2
+            and rmt["rd_bytes"] >= 4194304
+            and rmt["errs"] == 0
+            and srvr is not None
+            and srvr["reg"] == 1
+            and guard is not None
+            and guard["efs_fsg_ro"] == 1
+            and guard["efs_rb_err"] == 0
+            and (efs_rc in (None, 0))
+        )
+        add("profile_v58_wave7_live", w7_ok,
+            f"state={m1['state'] if m1 else None} ssr_c={m1['ssr']['crashes'] if m1 else None} "
+            f"rmtfs_o={rmt['opens'] if rmt else None} rmtfs_rd={rmt['rd_bytes'] if rmt else None}B "
+            f"rmtfs_e={rmt['errs'] if rmt else None} servreg={srvr['reg'] if srvr else None} "
+            f"fsg_ro={guard['efs_fsg_ro'] if guard else None}")
 
     return _finalize_verdict(expect_profile, checks, m1, m2, efs_rc)
 
@@ -830,6 +877,10 @@ def _make_fixture(profile: str) -> tuple[str, str, int]:
         "tftp_act": 0, "tftp_perr": 0, "tftp_rst": 0,
         "efs_fsg_ro": 1, "efs_rb": 0, "efs_rb_err": 0,
         "efs_fsg_rej": 0, "gl_starve": 0, "gl_evict": 0,
+        "tftp_str": "tftp(rrq=18/18,wrq=2/2,err=0,rej=0,req=0,tx=131072B,rx=4096B)",
+        "rmtfs_str": "rmtfs(o=4,a=4,r=64/262144B,w=8/32768B,e=0)",
+        "servreg_str": "servreg(reg=1,i=1,a=1,st=0x7fffffff)",
+        "plmn": "460-00", "oper": "CMCC",
         "crash": "clean",
     }
     if profile == "healthy-resident":
@@ -848,6 +899,17 @@ def _make_fixture(profile: str) -> tuple[str, str, int]:
         cfg.update(up_s=310, sub1_b=-1, sub1_a=-1, sub1_sk=1)
     elif profile == "handover-fallback":
         cfg.update(up_s=500, ho=0, fb=1, dr=1)
+    elif profile == "v58-wave7-live":
+        # Sanitized live NX789J SM8750 v58-wave7 silicon baseline (#1158: 0 SSR, active 4 MiB EFS-RAM rmtfs, fsg_ro=1, 5G online)
+        cfg.update(
+            up_s=48, ssr_c=0, ssr_r=0, ssr_tot=0, ssr_hr=0,
+            rmt_open=2, rmt_reaps=0,
+            tftp_str="tftp(rrq=51/38,wrq=4/4,err=3,rej=0,req=57,tx=482768B,rx=6B)",
+            rmtfs_str="rmtfs(o=2,a=1,r=3/4194304B,w=0/0B,e=0)",
+            servreg_str="servreg(reg=1,i=1,a=1,st=0x1fffffff)",
+            plmn="460-01", oper="CUCC",
+            crash="clean",
+        )
     else:
         raise ValueError(f"Unknown offline fixture profile: {profile}")
 
@@ -865,10 +927,10 @@ def _make_fixture(profile: str) -> tuple[str, str, int]:
         f"efs(rdy={cfg['efs_rdy']},vrc={cfg['efs_vrc']}) "
         f"proxy(held=0x{cfg['proxy_held']:x},ho={cfg['ho']},fb={cfg['fb']},dr={cfg['dr']},ce0b={cfg['ce0']}) "
         "dms(op=0/ONLINE,tr=1,p=4,off=0x0,hwr=0) "
-        "tftp(rrq=18/18,wrq=2/2,err=0,rej=0,req=0,tx=131072B,rx=4096B) "
+        f"{cfg['tftp_str']} "
         "dhms(u=23552/28576K,s=4,q=7,a=4,f=0) "
-        "rmtfs(o=4,a=4,r=64/262144B,w=8/32768B,e=0) "
-        "ssreq(rx=0,pr=0) servreg(reg=1,i=1,a=1,st=0x7fffffff) "
+        f"{cfg['rmtfs_str']} "
+        f"ssreq(rx=0,pr=0) {cfg['servreg_str']} "
         "ims(st=done,en=1->0,v=1->1,reg=2->0,r=0) "
         f"sub1(st={cfg['sub1_long']},en={cfg['sub1_b']}->{cfg['sub1_a']},sk={cfg['sub1_sk']}) "
         f"{guard_s} "
@@ -877,7 +939,7 @@ def _make_fixture(profile: str) -> tuple[str, str, int]:
     m2 = (
         "hw.nx789j_mpss_m2: active=1 prov_en=0 dms_on=0/0/-1 bb=1 "
         "uim(ok=1,fmt=ext,cards=2,st=1,err=0,val=1,busy=0,gw=0x0000/0x0100,usim=1,app_st=4,pin=disabled,prov=deny_disabled,att=0,rc=-1/-1,ind=2) "
-        "nas(ok=1,reg=1/registered,cs=1,ps=1,rat=NR5G-NSA,plmn=460-00,oper=CMCC,srv=g0/w0/l2/n2,dom=3,endc=1/0,lte=-93/-9/-0.5,nr=-88/-11/18.4,rx=4/4/4) "
+        f"nas(ok=1,reg=1/registered,cs=1,ps=1,rat=NR5G-NSA,plmn={cfg['plmn']},oper={cfg['oper']},srv=g0/w0/l2/n2,dom=3,endc=1/0,lte=-93/-9/-0.5,nr=-88/-11/18.4,rx=4/4/4) "
         f"chk(ok={chk_ok},proxy=0x{cfg['proxy_held']:x}/ho{cfg['ho']}/fb{cfg['fb']}/r{cfg['dr']}/ce0={cfg['ce0']},"
         f"sub1={cfg['sub1_short']}/{cfg['sub1_b']}->{cfg['sub1_a']}/sk{cfg['sub1_sk']},"
         f"ssr={cfg['ssr_c']}/{cfg['ssr_tot']}/hr{cfg['ssr_hr']},"
@@ -1056,9 +1118,10 @@ def run_com7_live(
         )
     hot_py = _find_hot_py(hot_py_arg)
     stats: dict[str, int] = {"attempts": 0, "retries_used": 0, "transient_errors": 0}
+    # Query hw.nx789j_mpss_verify_efs FIRST so kernel refreshes m1 efs(rdy=1,vrc=0) before reading m1/m2 (#1196)
+    efs_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
     m1_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m1", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
     m2_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m2", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
-    efs_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
     efs_rc = parse_verify_efs(efs_out)
     res = verify_mpss_snapshot(m1_out, m2_out, efs_rc, expect_profile=expect_profile)
     res["com7_retries_used"] = stats["retries_used"]
@@ -1106,9 +1169,10 @@ def run_com7_series(
     stats: dict[str, int] = {"attempts": 0, "retries_used": 0, "transient_errors": 0}
     samples: list[dict[str, Any]] = []
     for idx in range(count):
+        # Query hw.nx789j_mpss_verify_efs FIRST per frame so m1 reports freshly verified efs(rdy=1,vrc=0) (#1196)
+        efs_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
         m1_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m1", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
         m2_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m2", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
-        efs_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
         samples.append({
             "m1": m1_out,
             "m2": m2_out,
@@ -1652,6 +1716,7 @@ def run_offline_series_suite() -> dict[str, Any]:
         and len(sleeps) == 2
         and all(abs(s - 0.2) < 1e-6 for s in sleeps)
         and all(len(c) == 6 and c[4] == "sysctl" and c[5] in READONLY_ALLOWED_SYSCTLS for c in mock_cmds)
+        and all(mock_cmds[i][5] == "hw.nx789j_mpss_verify_efs" for i in (0, 3, 6))
     )
     series_results["com7-series-mock-readonly"] = {
         "verdict": "PASS" if com7_s_ok else "FAIL",
@@ -2573,6 +2638,22 @@ def compare_mpss_verdicts(
                 add_metric("guard_gl_starve_recov", bg.get("gl_starve_recov", 0), cg.get("gl_starve_recov", 0), True)
                 add_metric("guard_gl_stale_evict", bg.get("gl_stale_evict", 0), cg.get("gl_stale_evict", 0), True)
 
+        br = bs.get("rmtfs") if isinstance(bs.get("rmtfs"), dict) else None
+        cr = cs.get("rmtfs") if isinstance(cs.get("rmtfs"), dict) else None
+        if br is not None or cr is not None:
+            b_re = int(br.get("errs", 0) or 0) if br else 0
+            c_re = int(cr.get("errs", 0) or 0) if cr else 0
+            rmt_e_ok = (c_re == 0 and c_re <= b_re)
+            add("compare_rmtfs_zero_errors", rmt_e_ok, f"rmtfs_errs: {b_re} -> {c_re}")
+            add_metric("rmtfs_errs", b_re, c_re, rmt_e_ok)
+            if b_re > 0 and c_re == 0:
+                improvements.append(f"RMTFS_ERRORS_CLEARED({b_re}->0)")
+            b_rdb = int(br.get("rd_bytes", 0) or 0) if br else 0
+            c_rdb = int(cr.get("rd_bytes", 0) or 0) if cr else 0
+            add_metric("rmtfs_rd_bytes", b_rdb, c_rdb, True)
+            if b_rdb == 0 and c_rdb >= 4194304:
+                improvements.append(f"RMTFS_ACTIVE_READ_RECOVERED(0->{c_rdb}B)")
+
     elif schema_ok and b_schema == SERIES_SCHEMA:
         bd = base.get("deltas") if isinstance(base.get("deltas"), dict) else {}
         cd = cur.get("deltas") if isinstance(cur.get("deltas"), dict) else {}
@@ -2724,11 +2805,39 @@ def run_offline_compare_suite() -> dict[str, Any]:
     else:
         total_passed += 1
 
+    # Wave 15: Live silicon v58-wave6 DEL_CLIENT snapshot fault -> #1158 v58-wave7-live 4 MiB active rmtfs recovery
+    m1_w7, m2_w7, efs_w7 = _make_fixture("v58-wave7-live")
+    v_w7_live = verify_mpss_snapshot(m1_w7, m2_w7, efs_w7, expect_profile="v58-wave7-live")
+    m1_w6_snap = (
+        m1_w7.replace("state=running", "state=ssr_exhausted")
+        .replace("ssr(c=0,r=0/3,tot=0,hr=0)", "ssr(c=4,r=3/3,tot=4,hr=0)")
+        .replace("rmtfs(o=2,a=1,r=3/4194304B,w=0/0B,e=0)", "rmtfs(o=8,a=4,r=0/0B,w=0/0B,e=4)")
+        .replace("crash=clean", "crash=fs_rmts_pm.c:1014:[5, 6] rmts_read_iovec failed")
+    )
+    m2_w6_snap = m2_w7.replace("ssr=0/0/hr0", "ssr=4/4/hr0").replace("chk(ok=1", "chk(ok=0")
+    v_w6_snap = verify_mpss_snapshot(m1_w6_snap, m2_w6_snap, 0, expect_profile="any")
+    r_snap_w6_w7 = compare_mpss_verdicts(
+        v_w6_snap, v_w7_live,
+        base_label="v58-wave6-live-fault", cur_label="v58-wave7-live-fixed",
+    )
+    snap_w6_w7_imp_ok = (
+        r_snap_w6_w7["verdict"] == "PASS"
+        and any("VERDICT_RECOVERED" in x for x in r_snap_w6_w7["improvements"])
+        and any("RMTFS_ERRORS_CLEARED" in x for x in r_snap_w6_w7["improvements"])
+        and any("RMTFS_ACTIVE_READ_RECOVERED" in x for x in r_snap_w6_w7["improvements"])
+    )
+    if not snap_w6_w7_imp_ok:
+        all_ok = False
+        total_failed += 1
+    else:
+        total_passed += 1
+
     for tag, res in (
         ("verify-no-regression", r_v),
         ("series-no-regression", r_s),
         ("serial-improved-ready-ms", r_c6),
         ("v58w6-to-v58w7-rmtfs-recovered", r_w6_to_w7),
+        ("v58w6-to-v58w7-live-snapshot-recovered", r_snap_w6_w7),
     ):
         cmp_results[tag] = {
             "verdict": res["verdict"],
@@ -2742,7 +2851,7 @@ def run_offline_compare_suite() -> dict[str, Any]:
         if res["verdict"] != "PASS":
             all_ok = False
 
-    # 8 negative regression tamper cases (EVERY one MUST FAIL cleanly -> CAUGHT)
+    # 9 negative regression tamper cases (EVERY one MUST FAIL cleanly -> CAUGHT)
     m1_b, m2_b, _ = _make_fixture("healthy-resident")
     v_fail = verify_mpss_snapshot(m1_b.replace("vrc=0", "vrc=-5"), m2_b, -5, expect_profile="healthy-resident")
     v_ssr_up = verify_mpss_snapshot(*_make_fixture("ssr-recovered"), expect_profile="any")
@@ -2770,6 +2879,12 @@ def run_offline_compare_suite() -> dict[str, Any]:
         0,
         expect_profile="any",
     )
+    v_rmtfs_err = verify_mpss_snapshot(
+        m1_w7.replace("rmtfs(o=2,a=1,r=3/4194304B,w=0/0B,e=0)", "rmtfs(o=2,a=1,r=3/4194304B,w=0/0B,e=2)"),
+        m2_w7,
+        0,
+        expect_profile="any",
+    )
     c6_slow = verify_mpss_serial_log(
         _make_serial_fixture("clean-boot").replace("MPSS READY in 412 ms", "MPSS READY in 890 ms"),
         serial_profile="clean-boot",
@@ -2784,6 +2899,7 @@ def run_offline_compare_suite() -> dict[str, Any]:
         ("tamper_compare_efs_rollback_err", v_base, v_rb_err),
         ("tamper_compare_ready_ms_regression", c6_base, c6_slow),
         ("tamper_compare_serial_rmtfs_err", c6_base, c6_v58w6_bug),
+        ("tamper_compare_rmtfs_err_regression", v_w7_live, v_rmtfs_err),
     ]
     neg_results: dict[str, str] = {}
     for name, b_doc, c_doc in neg_cases:
@@ -3122,6 +3238,240 @@ def _render_compare_svg(verdict: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+# ==========================================================================
+# Wave 15: Multi-Wave MPSS Evolution Trend Ledger (--trend & trend-all)
+# ==========================================================================
+
+def build_mpss_trend_ledger(entries: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    """Aggregate chronological MPSS snapshots into a strict read-only `nx789j.mpss.trend.v1` ledger."""
+    checks: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    improvements: list[str] = []
+
+    def add(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            regressions.append(f"{name}: {detail}")
+
+    add("trend_min_waves", len(entries) >= 2, f"waves={len(entries)} (need >=2)")
+    waves: list[dict[str, Any]] = []
+    safety_breaches: list[str] = []
+    late_regressions: list[str] = []
+    fsg_unlocks: list[str] = []
+    saw_pass = False
+    prev_fsg_ro: int | None = None
+
+    for idx, (label, doc) in enumerate(entries):
+        if not isinstance(doc, dict):
+            safety_breaches.append(f"{label}:non_dict")
+            continue
+        ro = doc.get("readonly") is True
+        pii_ok = doc.get("zero_pii_ok", True) is not False
+        lun5_clean = doc.get("lun5_touched", False) is not True
+        summ = doc.get("summary") if isinstance(doc.get("summary"), dict) else {}
+        chk = summ.get("chk") if isinstance(summ.get("chk"), dict) else {}
+        grd = summ.get("guard") if isinstance(summ.get("guard"), dict) else {}
+        rmt = summ.get("rmtfs") if isinstance(summ.get("rmtfs"), dict) else {}
+        efs_rc = summ.get("efs_verify_rc")
+        if not ro or not pii_ok or not lun5_clean or (efs_rc not in (None, 0)):
+            safety_breaches.append(f"{label}:ro={ro},pii={pii_ok},lun5_clean={lun5_clean},efs_rc={efs_rc}")
+
+        verdict = str(doc.get("verdict") or "FAIL").upper()
+        c_pass = int(doc.get("checks_passed", 0) or 0)
+        c_fail = int(doc.get("checks_failed", 0) or 0)
+        ssr_tot = chk.get("ssr_total_restarts") if chk else (summ.get("ssr", {}).get("total_restarts") if isinstance(summ.get("ssr"), dict) else None)
+        leak = chk.get("leak") if chk else None
+        fsg_ro = grd.get("efs_fsg_ro") if grd else None
+        rb_err = grd.get("efs_rb_err") if grd else None
+        rmt_rd = rmt.get("rd_bytes") if rmt else None
+        rmt_err = rmt.get("errs") if rmt else None
+
+        if saw_pass and verdict != "PASS":
+            late_regressions.append(f"{label}:PASS->{verdict}")
+        if verdict == "PASS":
+            if idx > 0 and not saw_pass:
+                improvements.append(f"WAVE_RECOVERED_AT_{label}")
+            saw_pass = True
+        if prev_fsg_ro == 1 and fsg_ro == 0:
+            fsg_unlocks.append(f"{label}:efs_fsg_ro(1->0)")
+        if fsg_ro is not None:
+            prev_fsg_ro = fsg_ro
+        if isinstance(rb_err, int) and rb_err > 0 and saw_pass:
+            late_regressions.append(f"{label}:efs_rb_err={rb_err}")
+        if isinstance(leak, int) and leak > 0 and saw_pass:
+            late_regressions.append(f"{label}:leak={leak}")
+
+        waves.append({
+            "index": idx,
+            "label": str(label),
+            "schema": str(doc.get("schema") or ""),
+            "verdict": verdict,
+            "checks_passed": c_pass,
+            "checks_failed": c_fail,
+            "efs_verify_rc": efs_rc,
+            "ssr_total_restarts": ssr_tot,
+            "rmtfs_rd_bytes": rmt_rd,
+            "rmtfs_errs": rmt_err,
+            "efs_fsg_ro": fsg_ro,
+            "efs_rb_err": rb_err,
+            "leak": leak,
+        })
+
+    add("trend_safety_invariants_clean", len(safety_breaches) == 0,
+        "0 LUN5/PII/RO breaches across all waves" if not safety_breaches else "; ".join(safety_breaches[:4]))
+    add("trend_no_late_regression", len(late_regressions) == 0,
+        "0 regressions after recovery" if not late_regressions else "; ".join(late_regressions[:4]))
+    add("trend_fsg_ro_sticky", len(fsg_unlocks) == 0,
+        "efs_fsg_ro never unlocked" if not fsg_unlocks else "; ".join(fsg_unlocks[:4]))
+    latest_pass = bool(waves) and waves[-1]["verdict"] == "PASS" and waves[-1]["checks_failed"] == 0
+    add("trend_latest_wave_pass", latest_pass,
+        f"latest={waves[-1]['label'] if waves else 'none'}:{waves[-1]['verdict'] if waves else 'NONE'}")
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    overall_pass = (failed == 0 and passed > 0)
+    return {
+        "schema": TREND_SCHEMA,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "readonly": True,
+        "zero_pii_ok": len([b for b in safety_breaches if "pii=False" in b]) == 0,
+        "lun5_touched": len([b for b in safety_breaches if "lun5_clean=False" in b]) > 0,
+        "mode": "multi-wave-trend",
+        "total_waves": len(waves),
+        "latest_wave": waves[-1]["label"] if waves else None,
+        "latest_checks_passed": waves[-1]["checks_passed"] if waves else 0,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "waves": waves,
+        "regressions": regressions,
+        "improvements": improvements,
+        "blocking_reasons": list(regressions),
+    }
+
+
+def render_trend_csv(ledger: dict[str, Any]) -> str:
+    """Render RFC-4180 pure-LF CSV ledger from a `nx789j.mpss.trend.v1` object."""
+    cols = (
+        "index", "label", "verdict", "checks_passed", "checks_failed",
+        "efs_verify_rc", "ssr_total_restarts", "rmtfs_rd_bytes",
+        "rmtfs_errs", "efs_fsg_ro", "efs_rb_err", "leak",
+    )
+
+    def csv_cell(v: Any) -> str:
+        s = "" if v is None else str(v)
+        if any(ch in s for ch in (",", '"', "\n", "\r")):
+            s = '"' + s.replace('"', '""') + '"'
+        return s.replace("\r", "")
+
+    lines = [",".join(cols)]
+    for w in ledger.get("waves", []):
+        if isinstance(w, dict):
+            lines.append(",".join(csv_cell(w.get(c)) for c in cols))
+    return "\n".join(lines) + "\n"
+
+
+def _render_trend_svg(ledger: dict[str, Any]) -> str:
+    """Render compact zero-CDN dark inline SVG wave-evolution chart for `nx789j.mpss.trend.v1`."""
+    waves = ledger.get("waves") if isinstance(ledger.get("waves"), list) else []
+    w, h = 760, 190
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="Multi-Wave MPSS Evolution Trend">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" rx="10" fill="#0f172a"/>',
+        '<text x="18" y="24" fill="#e2e8f0" font-family="sans-serif" font-size="12" font-weight="600">'
+        'Multi-Wave MPSS Evolution Trend (Read-Only, Zero-PII, Zero LUN 5 Writes)</text>',
+    ]
+    n = len(waves)
+    if n == 0:
+        parts.append('<text x="380" y="100" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="12">No waves</text></svg>')
+        return "".join(parts)
+    max_cp = max(1, max(int(item.get("checks_passed") or 0) for item in waves))
+    pts: list[str] = []
+    for i, item in enumerate(waves):
+        cx = 70 + (620 * i) / max(1, n - 1) if n > 1 else 380
+        cp = int(item.get("checks_passed") or 0)
+        cy = 138 - (86 * cp) / max_cp
+        pts.append(f"{cx:.1f},{cy:.1f}")
+        col = "#22c55e" if item.get("verdict") == "PASS" else "#ef4444"
+        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="6" fill="{col}"/>')
+        parts.append(f'<text x="{cx:.1f}" y="{cy - 10:.1f}" text-anchor="middle" fill="#e2e8f0" font-family="monospace" font-size="10">{cp}</text>')
+        parts.append(f'<text x="{cx:.1f}" y="164" text-anchor="middle" fill="#cbd5e1" font-family="monospace" font-size="10">{_esc(str(item.get("label", f"w{i}"))[:18])}</text>')
+    if len(pts) >= 2:
+        parts.insert(3, f'<polyline fill="none" stroke="#38bdf8" stroke-width="2.2" points="{" ".join(pts)}"/>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def run_offline_trend_suite() -> dict[str, Any]:
+    """Deterministic multi-wave MPSS evolution trend suite (v58-w6 fault -> v58-w7 live -> dark-soak + 3 tamper guards)."""
+    m1_w7, m2_w7, efs_w7 = _make_fixture("v58-wave7-live")
+    v_w7_live = verify_mpss_snapshot(m1_w7, m2_w7, efs_w7, expect_profile="v58-wave7-live")
+    m1_w6 = (
+        m1_w7.replace("state=running", "state=ssr_exhausted")
+        .replace("ssr(c=0,r=0/3,tot=0,hr=0)", "ssr(c=4,r=3/3,tot=4,hr=0)")
+        .replace("rmtfs(o=2,a=1,r=3/4194304B,w=0/0B,e=0)", "rmtfs(o=8,a=4,r=0/0B,w=0/0B,e=4)")
+        .replace("crash=clean", "crash=fs_rmts_pm.c:1014:[5, 6] rmts_read_iovec failed")
+    )
+    m2_w6 = m2_w7.replace("ssr=0/0/hr0", "ssr=4/4/hr0").replace("chk(ok=1", "chk(ok=0")
+    v_w6_fail = verify_mpss_snapshot(m1_w6, m2_w6, 0, expect_profile="any")
+    v_w7_dark = verify_mpss_snapshot(*_make_fixture("dark-soak"), expect_profile="dark-soak")
+
+    good_ledger = build_mpss_trend_ledger([
+        ("v58-wave6-fault", v_w6_fail),
+        ("v58-wave7-live", v_w7_live),
+        ("v58-wave7-dark", v_w7_dark),
+    ])
+    csv_txt = render_trend_csv(good_ledger)
+    html_txt = render_report_html(good_ledger)
+    md_txt = render_report_markdown(good_ledger)
+    exports_ok = (
+        good_ledger["verdict"] == "PASS"
+        and "\r" not in csv_txt and "v58-wave7-live" in csv_txt
+        and "<svg " in html_txt and "\r" not in html_txt and "http://" not in html_txt.lower() and "<script" not in html_txt.lower()
+        and "\r" not in md_txt and "Multi-Wave MPSS Evolution" in md_txt
+    )
+
+    total_passed = good_ledger["checks_passed"] + (1 if exports_ok else 0)
+    total_failed = good_ledger["checks_failed"] + (0 if exports_ok else 1)
+    all_ok = (good_ledger["verdict"] == "PASS" and exports_ok)
+
+    # 3 negative trend guards
+    v_efs_breach = verify_mpss_snapshot(m1_w7.replace("vrc=0", "vrc=-5"), m2_w7, -5, expect_profile="any")
+    v_fsg_unlock = verify_mpss_snapshot(m1_w7.replace("efs_fsg_ro=1", "efs_fsg_ro=0"), m2_w7.replace("efs_fsg_ro=1", "efs_fsg_ro=0"), 0, expect_profile="any")
+    neg_cases = [
+        ("tamper_trend_late_regression", [("w7-live", v_w7_live), ("w8-reg", v_w6_fail)]),
+        ("tamper_trend_safety_breach", [("w7-live", v_w7_live), ("w8-efs-bad", v_efs_breach)]),
+        ("tamper_trend_fsg_ro_unlock", [("w7-live", v_w7_live), ("w8-fsg-unlock", v_fsg_unlock)]),
+    ]
+    neg_results: dict[str, str] = {}
+    for name, entries in neg_cases:
+        tr = build_mpss_trend_ledger(entries)
+        caught = (tr["verdict"] == "FAIL" and len(tr["regressions"]) >= 1)
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": TREND_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "mode": "offline-fixture-trend-all",
+        "total_waves": good_ledger["total_waves"],
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "waves": good_ledger["waves"],
+        "negative_guards": neg_results,
+        "blocking_reasons": [] if all_ok else ["offline_trend_suite_failed"],
+    }
+
+
 def render_report_html(
     verdict: dict[str, Any],
     series_rows: list[dict[str, Any]] | None = None,
@@ -3141,6 +3491,8 @@ def render_report_html(
     )
 
     svg_blocks: list[str] = []
+    if schema == TREND_SCHEMA and isinstance(verdict.get("waves"), list):
+        svg_blocks.append(f'<div class="chart">{_render_trend_svg(verdict)}</div>')
     if schema in (DIFF_SCHEMA, COMPARE_SCHEMA) and isinstance(verdict.get("metrics"), list):
         svg_blocks.append(f'<div class="chart">{_render_compare_svg(verdict)}</div>')
     if rows:
@@ -3203,6 +3555,23 @@ def render_report_html(
         tables_html.append(
             '<h2>Cross-Wave Metric Diff</h2>'
             '<table><thead><tr><th>Metric</th><th>Base</th><th>Current</th><th>Delta</th><th>Status</th></tr></thead>'
+            f'<tbody>{trows}</tbody></table>'
+        )
+    if isinstance(verdict.get("waves"), list) and verdict["waves"]:
+        trows = "".join(
+            f'<tr><td>{_esc(wv.get("label", "?"))}</td>'
+            f'<td class="{"ok" if wv.get("verdict") == "PASS" else "bad"}">{_esc(wv.get("verdict", "?"))}</td>'
+            f'<td>{_esc(wv.get("checks_passed", 0))}/{_esc(wv.get("checks_failed", 0))}</td>'
+            f'<td>{_esc(wv.get("ssr_total_restarts") if wv.get("ssr_total_restarts") is not None else "-")}</td>'
+            f'<td>{_esc(wv.get("rmtfs_rd_bytes") if wv.get("rmtfs_rd_bytes") is not None else "-")}</td>'
+            f'<td>{_esc(wv.get("rmtfs_errs") if wv.get("rmtfs_errs") is not None else "-")}</td>'
+            f'<td>{_esc(wv.get("efs_fsg_ro") if wv.get("efs_fsg_ro") is not None else "-")}</td>'
+            f'<td>{_esc(wv.get("leak") if wv.get("leak") is not None else "-")}</td></tr>'
+            for wv in verdict["waves"]
+        )
+        tables_html.append(
+            '<h2>Multi-Wave MPSS Evolution</h2>'
+            '<table><thead><tr><th>Wave</th><th>Verdict</th><th>Checks</th><th>SSR</th><th>RMTFS Read (B)</th><th>RMTFS Errs</th><th>FSG RO</th><th>Leak</th></tr></thead>'
             f'<tbody>{trows}</tbody></table>'
         )
     if isinstance(verdict.get("checks"), list) and verdict["checks"]:
@@ -3409,6 +3778,15 @@ def render_report_markdown(
                 f"| `{md_cell(m.get('name', '?'))}` | `{md_cell(m.get('base'))}` | `{md_cell(m.get('cur'))}` | `{d_s}` | **{st}** |"
             )
 
+    if isinstance(verdict.get("waves"), list) and verdict["waves"]:
+        lines.extend(["", "## Multi-Wave MPSS Evolution", "", "| Wave | Verdict | Checks | SSR | RMTFS Read (B) | RMTFS Errs | FSG RO | Leak |", "| --- | --- | --- | --- | --- | --- | --- | --- |"])
+        for wv in verdict["waves"]:
+            lines.append(
+                f"| `{md_cell(wv.get('label', '?'))}` | **{md_cell(wv.get('verdict', '?'))}** | `{wv.get('checks_passed', 0)}/{wv.get('checks_failed', 0)}` "
+                f"| `{md_cell(wv.get('ssr_total_restarts', '-'))}` | `{md_cell(wv.get('rmtfs_rd_bytes', '-'))}` | `{md_cell(wv.get('rmtfs_errs', '-'))}` "
+                f"| `{md_cell(wv.get('efs_fsg_ro', '-'))}` | `{md_cell(wv.get('leak', '-'))}` |"
+            )
+
     if isinstance(verdict.get("checks"), list) and verdict["checks"]:
         lines.extend(["", "## Verification Checks", "", "| Check | Result | Detail |", "| --- | --- | --- |"])
         for c in verdict["checks"]:
@@ -3455,13 +3833,18 @@ def export_mpss_bundle(
     primary_name = (
         "mpss_diff.json" if schema in (DIFF_SCHEMA, COMPARE_SCHEMA)
         else (
-            "mpss_serial.json" if schema == SERIAL_SCHEMA
-            else ("mpss_series.json" if schema == SERIES_SCHEMA else "mpss_verdict.json")
+            "mpss_trend.json" if schema == TREND_SCHEMA
+            else (
+                "mpss_serial.json" if schema == SERIAL_SCHEMA
+                else ("mpss_series.json" if schema == SERIES_SCHEMA else "mpss_verdict.json")
+            )
         )
     )
     (bundle_dir / primary_name).write_text(
         json.dumps(verdict, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
+    if schema == TREND_SCHEMA and isinstance(verdict.get("waves"), list):
+        (bundle_dir / "mpss_trend.csv").write_text(render_trend_csv(verdict), encoding="utf-8", newline="\n")
     if extra_jsons:
         for fname, doc in sorted(extra_jsons.items()):
             safe_fn = Path(fname).name
@@ -3527,7 +3910,8 @@ def verify_mpss_bundle(bundle_dir: Path, require_pass: bool = False) -> dict[str
     add("bundle_files_present", exists_ok, f"dir={bundle_dir.is_dir()} manifest={man_path.is_file()} sums={sums_path.is_file()}")
     if not exists_ok:
         return {
-            "schema": BUNDLE_SCHEMA,
+            "schema": BUNDLE_VERIFY_SCHEMA,
+            "compat_schema": BUNDLE_SCHEMA,
             "verdict": "FAIL",
             "overall_pass": False,
             "readonly": True,
@@ -3685,7 +4069,8 @@ def verify_mpss_bundle(bundle_dir: Path, require_pass: bool = False) -> dict[str
     failed = len(checks) - passed
     overall_pass = (failed == 0 and passed > 0)
     return {
-        "schema": BUNDLE_SCHEMA,
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "compat_schema": BUNDLE_SCHEMA,
         "verdict": "PASS" if overall_pass else "FAIL",
         "overall_pass": overall_pass,
         "readonly": True,
@@ -3703,7 +4088,7 @@ def verify_mpss_bundle(bundle_dir: Path, require_pass: bool = False) -> dict[str
 
 
 def run_offline_bundle_suite() -> dict[str, Any]:
-    """Deterministic offline bundle export + integrity/security audit + 6 tamper guards (`nx789j.mpss.bundle.v1`)."""
+    """Deterministic offline bundle export + integrity/security audit + 6 tamper guards (`nx789j.mpss.bundle_verify.v1`)."""
     snap_v = verify_mpss_snapshot(*_make_fixture("ssr-recovered"), expect_profile="ssr-recovered")
     ser_v = verify_mpss_series(_make_series_fixture("ssr-recovery-transition"), series_profile="ssr-recovery-transition")
     com6_v = verify_mpss_serial_log(_make_serial_fixture("ssr-recovered"), serial_profile="ssr-recovered")
@@ -3787,7 +4172,8 @@ def run_offline_bundle_suite() -> dict[str, Any]:
                 all_ok = False
 
     return {
-        "schema": BUNDLE_SCHEMA,
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "compat_schema": BUNDLE_SCHEMA,
         "verdict": "PASS" if all_ok else "FAIL",
         "overall_pass": all_ok,
         "readonly": True,
@@ -3810,12 +4196,17 @@ def _write_optional_outputs(
     serial_timeline: list[dict[str, Any]] | None = None,
     export_bundle_dir: str | None = None,
     bundle_extra_jsons: dict[str, dict[str, Any]] | None = None,
+    csv_out: str | None = None,
 ) -> str:
     out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
     if json_out:
         p = Path(json_out)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(out_s, encoding="utf-8", newline="\n")
+    if csv_out and isinstance(verdict.get("waves"), list):
+        p = Path(csv_out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(render_trend_csv(verdict), encoding="utf-8", newline="\n")
     if report_html:
         p = Path(report_html)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -3852,6 +4243,8 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         return run_offline_compare_suite()
     if fixture == "bundle-all":
         return run_offline_bundle_suite()
+    if fixture == "trend-all":
+        return run_offline_trend_suite()
     if fixture != "all":
         m1, m2, efs_rc = _make_fixture(fixture)
         return verify_mpss_snapshot(m1, m2, efs_rc, expect_profile=fixture)
@@ -3863,6 +4256,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         "dsds-active",
         "single-sim-skip",
         "handover-fallback",
+        "v58-wave7-live",
     )
     results: dict[str, Any] = {}
     all_ok = True
@@ -3921,6 +4315,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         and raw_efs_ok
         and ts_com6_res["verdict"] == "PASS"
         and len(mock_cmds) == 3
+        and [c[5] for c in mock_cmds] == ["hw.nx789j_mpss_verify_efs", "hw.nx789j_mpss_m1", "hw.nx789j_mpss_m2"]
         and all(len(c) == 6 and c[4] == "sysctl" and c[5] in READONLY_ALLOWED_SYSCTLS for c in mock_cmds)
     )
     results["com7-mock-readonly"] = {
@@ -4023,7 +4418,39 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
             0,
             "any",
         ),
+        (
+            "tamper_vrc_minus1_without_verify_efs",
+            m1_base.replace("efs(rdy=1,vrc=0)", "efs(rdy=1,vrc=-1)"),
+            m2_base,
+            None,
+            "healthy-resident",
+        ),
+        (
+            "tamper_vrc_eio_with_verify_efs_zero",
+            m1_base.replace("efs(rdy=1,vrc=0)", "efs(rdy=1,vrc=-5)"),
+            m2_base,
+            0,
+            "healthy-resident",
+        ),
     ]
+
+    # Wave 15 (#1196): Cold-boot first-read compat (m1 captured before verify_efs -> efs(rdy=1,vrc=-1) + live verify_efs=0 MUST PASS)
+    m1_w7_cold, m2_w7_cold, _ = _make_fixture("v58-wave7-live")
+    cold_res = verify_mpss_snapshot(
+        m1_w7_cold.replace("efs(rdy=1,vrc=0)", "efs(rdy=1,vrc=-1)"),
+        m2_w7_cold,
+        0,
+        expect_profile="v58-wave7-live",
+    )
+    results["v58-wave8-cold-first-read"] = {
+        "verdict": cold_res["verdict"],
+        "checks_passed": cold_res["checks_passed"],
+        "checks_failed": cold_res["checks_failed"],
+    }
+    total_passed += cold_res["checks_passed"]
+    total_failed += cold_res["checks_failed"]
+    if cold_res["verdict"] != "PASS":
+        all_ok = False
 
     # Wave 12 backward-compatibility check: pre-Wave-12 firmware without guard(...) tail MUST still PASS
     m1_legacy = re.sub(r"\s+guard\([^)]*\)", "", m1_base)
@@ -4184,7 +4611,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         total_failed += 1
         all_ok = False
 
-    # Wave 12-14: Tamper-evident *.diff.v1 archive bundle export & 9-gate read-only verification + 6 tamper guards
+    # Wave 12-15: Tamper-evident *.diff.v1 archive bundle export & 9-gate read-only verification + 6 tamper guards
     bundle_suite = run_offline_bundle_suite()
     results["offline-archive-bundle"] = {
         "verdict": bundle_suite["verdict"],
@@ -4196,6 +4623,18 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
     if bundle_suite["verdict"] != "PASS":
         all_ok = False
     neg_results.update(bundle_suite["negative_guards"])
+
+    trend_suite = run_offline_trend_suite()
+    results["offline-evolution-trend"] = {
+        "verdict": trend_suite["verdict"],
+        "checks_passed": trend_suite["checks_passed"],
+        "checks_failed": trend_suite["checks_failed"],
+    }
+    total_passed += trend_suite["checks_passed"]
+    total_failed += trend_suite["checks_failed"]
+    if trend_suite["verdict"] != "PASS":
+        all_ok = False
+    neg_results.update(trend_suite["negative_guards"])
 
     return {
         "schema": VERIFY_SCHEMA,
@@ -4214,8 +4653,18 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
     }
 
 
+def _parse_trend_spec(spec: str) -> tuple[str, Path]:
+    if "=" in spec:
+        lbl, p_str = spec.split("=", 1)
+        lbl = lbl.strip()
+        p = Path(p_str.strip())
+        return (lbl or p.stem), p
+    p = Path(spec.strip())
+    return p.stem, p
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-14).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-15).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
@@ -4226,12 +4675,14 @@ def main(argv: list[str] | None = None) -> int:
             "diff-all",
             "compare-all",
             "bundle-all",
+            "trend-all",
             "healthy-resident",
             "dark-soak",
             "ssr-recovered",
             "dsds-active",
             "single-sim-skip",
             "handover-fallback",
+            "v58-wave7-live",
         ),
         help="Run deterministic offline fixture verification (host CI).",
     )
@@ -4242,6 +4693,7 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--serial-log", metavar="PATH", help="Path to read-only COM6 MPSS boot/SSR/IMS serial replay log.")
     src.add_argument("--serial-stdin", action="store_true", help="Read COM6 MPSS boot/SSR/IMS serial replay log from stdin.")
     src.add_argument("--compare", nargs=2, metavar=("BASE", "CUR"), help="Read-only cross-wave regression comparison of two MPSS JSON verdicts (`nx789j.mpss.diff.v1`, regression rc=2).")
+    src.add_argument("--trend", nargs="+", metavar="[LABEL=]JSON", help="Read-only chronological multi-wave MPSS evolution trend ledger (`nx789j.mpss.trend.v1`, regression rc=2).")
     src.add_argument("--verify-bundle", metavar="DIR", help="Read-only integrity/path-traversal/symlink/pure-LF/zero-CDN/zero-PII verifier for an exported MPSS archive bundle (fail rc=2).")
     src.add_argument("--com7", help="Serial port (e.g. COM7) for Coordinator's strictly read-only live verification.")
 
@@ -4275,6 +4727,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-ssr-events", type=int, default=2, help="Max allowed bounded SSR recovery events in a serial log.")
     ap.add_argument("--max-ready-ms-reg", type=int, default=150, help="Max allowed MPSS boot ready_ms regression (ms) for --compare.")
     ap.add_argument("--json-out", help="Optional path to write the strict JSON verdict.")
+    ap.add_argument("--csv-out", help="Optional path to write pure-LF RFC-4180 CSV ledger (for --trend / trend-all).")
     ap.add_argument("--report-html", help="Optional path to write standalone offline HTML diagnostic dashboard (inline SVG, pure LF).")
     ap.add_argument("--report-md", help="Optional path to write standalone GitHub-Flavored Markdown diagnostic report (pure LF).")
     ap.add_argument("--export-bundle", metavar="DIR", help="Optional directory to export tamper-evident *.diff.v1-compatible archive bundle (bundle_manifest.json + SHA256SUMS.txt).")
@@ -4298,9 +4751,16 @@ def main(argv: list[str] | None = None) -> int:
                         "mpss_series.json": run_offline_series_suite(),
                         "mpss_serial.json": run_offline_serial_suite(),
                         "mpss_diff.json": run_offline_compare_suite(),
+                        "mpss_trend.json": run_offline_trend_suite(),
                     }
         elif args.verify_bundle:
             verdict = verify_mpss_bundle(Path(args.verify_bundle), require_pass=args.require_pass)
+        elif args.trend:
+            trend_entries: list[tuple[str, dict[str, Any]]] = []
+            for spec in args.trend:
+                lbl, jp = _parse_trend_spec(spec)
+                trend_entries.append((lbl, json.loads(jp.read_text(encoding="utf-8"))))
+            verdict = build_mpss_trend_ledger(trend_entries)
         elif args.compare:
             b_path, c_path = Path(args.compare[0]), Path(args.compare[1])
             b_doc = json.loads(b_path.read_text(encoding="utf-8"))
@@ -4342,12 +4802,15 @@ def main(argv: list[str] | None = None) -> int:
             )
     except Exception as exc:
         err_schema = (
-            BUNDLE_SCHEMA if args.verify_bundle
+            BUNDLE_VERIFY_SCHEMA if args.verify_bundle
             else (
-                DIFF_SCHEMA if args.compare
+                TREND_SCHEMA if args.trend
                 else (
-                    SERIAL_SCHEMA if (args.serial_log or args.serial_stdin)
-                    else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+                    DIFF_SCHEMA if args.compare
+                    else (
+                        SERIAL_SCHEMA if (args.serial_log or args.serial_stdin)
+                        else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+                    )
                 )
             )
         )
@@ -4380,6 +4843,7 @@ def main(argv: list[str] | None = None) -> int:
             verdict, args.json_out, args.report_html, args.report_md,
             series_rows=rep_series_rows, serial_timeline=rep_serial_tl,
             export_bundle_dir=args.export_bundle, bundle_extra_jsons=bundle_extras,
+            csv_out=args.csv_out,
         )
         sys.stdout.write(out_s)
         return 2
@@ -4388,11 +4852,12 @@ def main(argv: list[str] | None = None) -> int:
         verdict, args.json_out, args.report_html, args.report_md,
         series_rows=rep_series_rows, serial_timeline=rep_serial_tl,
         export_bundle_dir=args.export_bundle, bundle_extra_jsons=bundle_extras,
+        csv_out=args.csv_out,
     )
     sys.stdout.write(out_s)
     if verdict.get("verdict") == "PASS":
         return 0
-    return 2 if (args.compare or args.verify_bundle) else 1
+    return 2 if (args.compare or args.verify_bundle or args.trend) else 1
 
 
 if __name__ == "__main__":

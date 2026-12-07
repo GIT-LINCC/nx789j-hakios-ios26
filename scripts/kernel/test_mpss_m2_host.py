@@ -2322,7 +2322,7 @@ def run_asan_ubsan_tests() -> None:
         )
         assert p_bnd_ok.returncode == 0, f"--verify-bundle failed:\n{p_bnd_ok.stdout}\n{p_bnd_ok.stderr}"
         bnd_ok_doc = json.loads(p_bnd_ok.stdout)
-        assert bnd_ok_doc["schema"] == "nx789j.mpss.bundle.v1" and bnd_ok_doc["verdict"] == "PASS" and bnd_ok_doc["diff_artifacts"] >= 1
+        assert bnd_ok_doc["schema"] == "nx789j.mpss.bundle_verify.v1" and bnd_ok_doc.get("compat_schema") == "nx789j.mpss.bundle.v1" and bnd_ok_doc["verdict"] == "PASS" and bnd_ok_doc["diff_artifacts"] >= 1
 
         # Tamper mpss_diff.json inside bundle -> --verify-bundle MUST return rc=2 FAIL
         diff_in_bnd = cmp_bundle / "mpss_diff.json"
@@ -2680,7 +2680,7 @@ def run_asan_ubsan_tests() -> None:
         )
         assert p_ball.returncode == 0, f"--offline-fixture bundle-all failed:\n{p_ball.stdout}\n{p_ball.stderr}"
         ball_doc = json.loads(p_ball.stdout)
-        assert ball_doc["schema"] == "nx789j.mpss.bundle.v1" and ball_doc["verdict"] == "PASS" and ball_doc["checks_failed"] == 0
+        assert ball_doc["schema"] == "nx789j.mpss.bundle_verify.v1" and ball_doc.get("compat_schema") == "nx789j.mpss.bundle.v1" and ball_doc["verdict"] == "PASS" and ball_doc["checks_failed"] == 0
         assert len(ball_doc["negative_guards"]) >= 6 and all(v == "CAUGHT" for v in ball_doc["negative_guards"].values())
 
         fail_bnd = rep_dir / "signed_fail_bundle"
@@ -2700,9 +2700,81 @@ def run_asan_ubsan_tests() -> None:
         )
         assert p_fb_req.returncode == 2 and json.loads(p_fb_req.stdout)["verdict"] == "FAIL"
 
+        # Wave 15: v58-wave7-live baseline fixture + #1196 cold-boot first-read (vrc=-1 + verify_efs=0) + trend-all + real C->Py --trend CSV/SVG/MD/Bundle E2E
+        w7_live_j = rep_dir / "w7_live.json"
+        p_w7 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave7-live", "--json-out", str(w7_live_j)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_w7.returncode == 0, f"--offline-fixture v58-wave7-live failed:\n{p_w7.stdout}\n{p_w7.stderr}"
+        w7_doc = json.loads(p_w7.stdout)
+        assert w7_doc["schema"] == "nx789j.mpss.verify.v1" and w7_doc["verdict"] == "PASS" and w7_doc["readonly"] is True
+        assert w7_doc["summary"]["rmtfs"]["opens"] == 2 and w7_doc["summary"]["rmtfs"]["rd_bytes"] == 4194304
+        assert w7_doc["summary"]["rmtfs"]["errs"] == 0 and w7_doc["summary"]["servreg"]["reg"] == 1
+        assert w7_doc["summary"]["guard"]["efs_fsg_ro"] == 1 and w7_doc["summary"]["guard"]["efs_rb_err"] == 0
+
+        # #1196 live silicon cold-boot first-read: m1 captured with efs(rdy=1,vrc=-1) + verify_efs=0 PASS, missing verify_efs FAIL
+        cold_m1 = dark_m1_line.replace("efs(rdy=1,vrc=0)", "efs(rdy=1,vrc=-1)")
+        p_cold_ok = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--efs-rc", "0", "--expect-profile", "dark-soak"],
+            input=f"hw.nx789j_mpss_m1: {cold_m1}\nhw.nx789j_mpss_m2: {dark_m2_line}\n",
+            capture_output=True, text=True, check=False,
+        )
+        assert p_cold_ok.returncode == 0 and json.loads(p_cold_ok.stdout)["verdict"] == "PASS"
+        p_cold_no_efs = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "dark-soak"],
+            input=f"hw.nx789j_mpss_m1: {cold_m1}\nhw.nx789j_mpss_m2: {dark_m2_line}\n",
+            capture_output=True, text=True, check=False,
+        )
+        assert p_cold_no_efs.returncode == 1 and json.loads(p_cold_no_efs.stdout)["verdict"] == "FAIL"
+
+        p_tall = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "trend-all"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tall.returncode == 0, f"--offline-fixture trend-all failed:\n{p_tall.stdout}\n{p_tall.stderr}"
+        tall_doc = json.loads(p_tall.stdout)
+        assert tall_doc["schema"] == "nx789j.mpss.trend.v1" and tall_doc["verdict"] == "PASS" and tall_doc["overall_pass"] is True
+        assert tall_doc["total_waves"] == 3 and tall_doc["checks_failed"] == 0
+        assert len(tall_doc["negative_guards"]) >= 3 and all(v == "CAUGHT" for v in tall_doc["negative_guards"].values())
+
+        tr_csv = rep_dir / "mpss_trend.csv"
+        tr_html = rep_dir / "mpss_trend.html"
+        tr_md = rep_dir / "mpss_trend.md"
+        tr_bnd = rep_dir / "mpss_trend_bundle"
+        p_tr_ok = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend",
+             f"w6_fault={c_cur_err_j}", f"w7_live={w7_live_j}", f"w7_dark={c_cur_ok_j}",
+             "--csv-out", str(tr_csv), "--report-html", str(tr_html),
+             "--report-md", str(tr_md), "--export-bundle", str(tr_bnd)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tr_ok.returncode == 0, f"Real C->Py --trend positive failed:\n{p_tr_ok.stdout}\n{p_tr_ok.stderr}"
+        tr_doc = json.loads(p_tr_ok.stdout)
+        assert tr_doc["schema"] == "nx789j.mpss.trend.v1" and tr_doc["verdict"] == "PASS" and tr_doc["total_waves"] == 3
+        csv_raw = tr_csv.read_bytes()
+        assert b"\r" not in csv_raw and b"w6_fault" in csv_raw and b"w7_live" in csv_raw and b"w7_dark" in csv_raw
+        h_tr = assert_clean_offline_report(tr_html, tr_md, "Multi-Wave MPSS Evolution Trend")
+        assert "Multi-Wave MPSS Evolution" in h_tr
+        p_tr_bnd = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(tr_bnd), "--require-pass"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tr_bnd.returncode == 0, f"trend bundle --verify-bundle --require-pass failed:\n{p_tr_bnd.stdout}"
+        tr_bnd_doc = json.loads(p_tr_bnd.stdout)
+        assert tr_bnd_doc["schema"] == "nx789j.mpss.bundle_verify.v1" and tr_bnd_doc["verdict"] == "PASS"
+
+        p_tr_bad = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend", f"w7_live={w7_live_j}", f"w8_reg={c_cur_err_j}"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tr_bad.returncode == 2, f"--trend late regression should return 2, got {p_tr_bad.returncode}:\n{p_tr_bad.stdout}"
+        tr_bad_doc = json.loads(p_tr_bad.stdout)
+        assert tr_bad_doc["schema"] == "nx789j.mpss.trend.v1" and tr_bad_doc["verdict"] == "FAIL" and tr_bad_doc["overall_pass"] is False
+
     print(
-        f"  [PASS] Wave 8-14 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
-        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + COM6 serial + --compare diff + bundle-all/--require-pass + --com7-retries E2E + HTML/SVG/MD reports"
+        f"  [PASS] Wave 8-15 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
+        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + COM6 serial + --compare diff + v58-wave7-live + --trend CSV/SVG + bundle_verify.v1/--require-pass + --com7-retries E2E"
     )
 
 
