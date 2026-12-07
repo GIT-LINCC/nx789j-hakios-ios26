@@ -39,6 +39,8 @@ extern "C" {
 void    MiniAppleCredentialManagerStart(void);
 bool    MiniAppleCredentialManagerCopyPassphrase(const uint8_t *extHandle, size_t extLen,
             uint8_t *outBuf, size_t maxLen, size_t *outLen);
+bool    MiniAppleCredentialManagerAttachVerifiedPassphrase(const uint8_t *extHandle, size_t extLen,
+            const uint8_t *pass, size_t passLen);
 int32_t MiniAppleKeyStoreVerifyPasscodeKernel(const uint8_t *passcode, size_t len);
 void    MiniAppleKeyStoreQueryStateKernel(bool *hasPasscodeOut, bool *lockedOut,
             uint32_t *failedOut, uint32_t *blockedSecOut);
@@ -69,19 +71,6 @@ acmUptimeNs(__unused void *ctx)
 	return ns;
 }
 
-static int32_t
-acmVerifyPasscode(__unused void *ctx, const uint8_t *pass, size_t len)
-{
-	return MiniAppleKeyStoreVerifyPasscodeKernel(pass, len);
-}
-
-static void
-acmQueryKeystoreState(__unused void *ctx, bool *hasPasscodeOut, bool *lockedOut,
-    uint32_t *failedOut, uint32_t *blockedSecOut)
-{
-	MiniAppleKeyStoreQueryStateKernel(hasPasscodeOut, lockedOut, failedOut, blockedSecOut);
-}
-
 /* =========================================================================
  * Kernel-to-Kernel Bridge Exported to MiniAppleKeyStore
  * ========================================================================= */
@@ -95,6 +84,19 @@ MiniAppleCredentialManagerCopyPassphrase(const uint8_t *extHandle, size_t extLen
 	}
 	IOLockLock(gACMLock);
 	bool ok = rw_acm_copy_passphrase(&gACM, extHandle, extLen, outBuf, maxLen, outLen);
+	IOLockUnlock(gACMLock);
+	return ok;
+}
+
+bool
+MiniAppleCredentialManagerAttachVerifiedPassphrase(const uint8_t *extHandle, size_t extLen,
+    const uint8_t *pass, size_t passLen)
+{
+	if (gACMLock == NULL) {
+		return false;
+	}
+	IOLockLock(gACMLock);
+	bool ok = rw_acm_attach_verified_passphrase(&gACM, extHandle, extLen, pass, passLen);
 	IOLockUnlock(gACMLock);
 	return ok;
 }
@@ -373,6 +375,47 @@ AppleCredentialManagerUserClient::externalMethod(uint32_t selector, IOExternalMe
 				}
 			}
 			rw_acm_wipe(snapPass, sizeof(snapPass));
+		} else if (cmd == RW_ACM_CMD_GLOBAL_CRED_PROP || cmd == RW_ACM_CMD_CTX_CRED_PROP) {
+			/*
+			 * Strictly lock-free AKS query path: never hold gACMLock while calling
+			 * MiniAppleKeyStoreQueryStateKernel() so gACMLock and gAKSLock never nest.
+			 */
+			struct RwAcmCredPropReq preq;
+			if (!rw_acm_parse_cred_prop_req(cmd, inBuf + RW_ACM_DRCS_HDR_SIZE,
+			    inLen - RW_ACM_DRCS_HDR_SIZE, &preq)) {
+				acmRet = RW_ACM_ERR_INVALID_PARAM;
+			} else {
+				bool ctxOk = true;
+				bool passType = rw_acm_is_passcode_cred_type(preq.credType);
+				if (preq.hasHandle || !passType) {
+					IOLockLock(gACMLock);
+					if (preq.hasHandle &&
+					    rw_acm_find_context(&gACM, preq.handle, acmUptimeNs(NULL)) == NULL) {
+						ctxOk = false;
+					} else if (!passType) {
+						gACM.stats.bioRejected++;
+					}
+					IOLockUnlock(gACMLock);
+				}
+
+				if (!ctxOk) {
+					acmRet = RW_ACM_ERR_INVALID_CONTEXT;
+				} else if (!passType) {
+					acmRet = RW_ACM_ERR_NOT_SUPPORTED;
+				} else if (outCap < 4u) {
+					acmRet = RW_ACM_ERR_INVALID_PARAM;
+				} else {
+					bool hasPass = false, locked = false;
+					uint32_t failed = 0u, blocked = 0u;
+					MiniAppleKeyStoreQueryStateKernel(&hasPass, &locked, &failed, &blocked);
+					uint32_t val = rw_acm_encode_cred_prop_val(preq.propId,
+					    hasPass, locked, failed, blocked);
+					rw_acm_store32_le(outBuf, val);
+					outLen = 4u;
+					acmRet = RW_ACM_ERR_SUCCESS;
+				}
+			}
+			rw_acm_wipe(&preq, sizeof(preq));
 		} else {
 			IOLockLock(gACMLock);
 			acmRet = rw_acm_dispatch_drcs(&gACM, inBuf, inLen, outBuf, outCap, &outLen);
@@ -422,12 +465,17 @@ MiniAppleCredentialManagerStart(void)
 		return;
 	}
 
+	/*
+	 * Keep verifyPasscode and queryKeystoreState NULL inside gACM.ops:
+	 * VERIFY_POLICY, GLOBAL_CRED_PROP, and CTX_CRED_PROP are handled outside
+	 * gACMLock above, making gACMLock -> gAKSLock lock nesting impossible.
+	 */
 	struct RwAcmPlatformOps ops = {
 		.ctx                = NULL,
 		.randomBytes        = acmRandomBytes,
 		.uptimeNs           = acmUptimeNs,
-		.verifyPasscode     = acmVerifyPasscode,
-		.queryKeystoreState = acmQueryKeystoreState,
+		.verifyPasscode     = NULL,
+		.queryKeystoreState = NULL,
 	};
 	rw_acm_engine_init(&gACM, &ops);
 

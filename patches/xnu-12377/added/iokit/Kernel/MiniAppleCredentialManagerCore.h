@@ -644,6 +644,90 @@ rw_acm_copy_passphrase(struct RwAcmEngine *eng, const uint8_t *extHandle, size_t
 	return false;
 }
 
+/*
+ * Kernel-to-kernel credential injection used by MiniAppleKeyStore::handleVerify()
+ * when 23G90 aks_verify_password (selector 0x2a) passes slot1 = 16B acmRef.
+ * Marks the context's passphrase credential as already verified so subsequent
+ * ACMContextVerifyPolicy & aks_change_secret_opts(old=acmRef) succeed seamlessly.
+ */
+static inline bool
+rw_acm_attach_verified_passphrase(struct RwAcmEngine *eng, const uint8_t *extHandle,
+    size_t extLen, const uint8_t *pass, size_t passLen)
+{
+	if (eng == NULL || !eng->initialized || extHandle == NULL ||
+	    extLen != RW_ACM_HANDLE_SIZE || pass == NULL ||
+	    passLen == 0u || passLen > RW_ACM_MAX_SECRET) {
+		return false;
+	}
+	uint64_t nowNs = eng->ops.uptimeNs(eng->ops.ctx);
+	struct RwAcmContext *c = rw_acm_find_context(eng, extHandle, nowNs);
+	if (c == NULL) {
+		return false;
+	}
+	rw_acm_wipe_passphrase(c);
+	memcpy(c->passphrase, pass, passLen);
+	c->passphraseLen = (uint32_t)passLen;
+	c->passphraseType = RW_ACM_CRED_PASSPHRASE_ENTERED;
+	c->hasPassphrase = true;
+	c->passphraseVerified = true;
+	eng->stats.passCredsAdded++;
+	return true;
+}
+
+/* Shared parser & encoder for GLOBAL_CRED_PROP (0x1b) and CTX_CRED_PROP (0x36) */
+struct RwAcmCredPropReq {
+	bool     hasHandle;
+	uint8_t  handle[RW_ACM_HANDLE_SIZE];
+	uint32_t credType;
+	uint32_t propId;
+};
+
+static inline bool
+rw_acm_parse_cred_prop_req(uint8_t cmd, const uint8_t *payload, size_t plen,
+    struct RwAcmCredPropReq *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (payload == NULL) {
+		return false;
+	}
+	if (cmd == RW_ACM_CMD_GLOBAL_CRED_PROP) {
+		if (plen < 8u) {
+			return false;
+		}
+		out->hasHandle = false;
+		out->credType = rw_acm_load32_le(payload);
+		out->propId = rw_acm_load32_le(payload + 4u);
+		return true;
+	}
+	if (cmd == RW_ACM_CMD_CTX_CRED_PROP) {
+		if (plen < 24u) {
+			return false;
+		}
+		out->hasHandle = true;
+		memcpy(out->handle, payload, RW_ACM_HANDLE_SIZE);
+		out->credType = rw_acm_load32_le(payload + 16u);
+		out->propId = rw_acm_load32_le(payload + 20u);
+		return true;
+	}
+	return false;
+}
+
+static inline uint32_t
+rw_acm_encode_cred_prop_val(uint32_t propId, bool hasPass, bool locked,
+    uint32_t failed, uint32_t blocked)
+{
+	if (propId == 1u) {
+		return hasPass ? 1u : 0u;
+	}
+	if (propId == 2u) {
+		return failed;
+	}
+	if (propId == 3u) {
+		return blocked;
+	}
+	return locked ? 1u : 0u;
+}
+
 /* =========================================================================
  * Core DRCS v2 Command Dispatcher (IOConnectCallStructMethod selector 0)
  * ========================================================================= */
@@ -1096,20 +1180,14 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 		 *   Context (0x36): [handle:16][credType:4][propId:4]
 		 * Rejects non-passcode (biometric/SEP) credential types cleanly!
 		 */
-		uint32_t credType = 0u, propId = 0u;
-		if (cmd == RW_ACM_CMD_GLOBAL_CRED_PROP) {
-			if (plen < 8u) return RW_ACM_ERR_INVALID_PARAM;
-			credType = rw_acm_load32_le(payload);
-			propId = rw_acm_load32_le(payload + 4u);
-		} else {
-			if (plen < 24u) return RW_ACM_ERR_INVALID_PARAM;
-			if (rw_acm_find_context(eng, payload, nowNs) == NULL) {
-				return RW_ACM_ERR_INVALID_CONTEXT;
-			}
-			credType = rw_acm_load32_le(payload + 16u);
-			propId = rw_acm_load32_le(payload + 20u);
+		struct RwAcmCredPropReq preq;
+		if (!rw_acm_parse_cred_prop_req(cmd, payload, plen, &preq)) {
+			return RW_ACM_ERR_INVALID_PARAM;
 		}
-		if (!rw_acm_is_passcode_cred_type(credType)) {
+		if (preq.hasHandle && rw_acm_find_context(eng, preq.handle, nowNs) == NULL) {
+			return RW_ACM_ERR_INVALID_CONTEXT;
+		}
+		if (!rw_acm_is_passcode_cred_type(preq.credType)) {
 			eng->stats.bioRejected++;
 			return RW_ACM_ERR_NOT_SUPPORTED;
 		}
@@ -1121,16 +1199,7 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 		if (eng->ops.queryKeystoreState != NULL) {
 			eng->ops.queryKeystoreState(eng->ops.ctx, &hasPass, &locked, &failed, &blocked);
 		}
-		uint32_t val = 0u;
-		if (propId == 1u) {
-			val = hasPass ? 1u : 0u;
-		} else if (propId == 2u) {
-			val = failed;
-		} else if (propId == 3u) {
-			val = blocked;
-		} else {
-			val = locked ? 1u : 0u;
-		}
+		uint32_t val = rw_acm_encode_cred_prop_val(preq.propId, hasPass, locked, failed, blocked);
 		rw_acm_store32_le(outBuf, val);
 		*outLen = 4u;
 		return RW_ACM_ERR_SUCCESS;

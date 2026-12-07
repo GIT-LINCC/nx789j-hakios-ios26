@@ -1344,6 +1344,135 @@ main(void)
 		CHECK(runChangeSecret23g90Ex(0u, 0xffu, 12u, 0x0u, (const uint8_t *)"999999", 6u, nullptr, 0u, nullptr) == RW_AKS_RET_SUCCESS &&
 		      env.aks.record.hasPasscode == 0u,
 		    "T10.18 Wave 23b P0: _aks_change_secret (slot=0xff, sc[11]=0x0) removes raw passcode cleanly");
+
+		/* 10e. Wave 23c P0 E2E: Settings Turn-ON -> SpringBoard nil-probe (0 strikes) ->
+		 *      2-slot kAKSVerifyPassword [passcode][emptyOldAcmCtx] -> auto-attach verified passphrase
+		 *      -> ACMContextVerifyPolicy(sat=1) -> Change Passcode -> Turn Passcode OFF! */
+		{
+			auto runVerify2Slot = [&](const char *pass, const uint8_t *slot1Acm, size_t slot1Len) -> int32_t {
+				size_t plen = pass ? std::strlen(pass) : 0u;
+				size_t padded0 = (plen + 3u) & ~(size_t)3u;
+				std::vector<uint8_t> pkt(8u + padded0 + 4u + slot1Len, 0u);
+				rw_aks_store32_le(pkt.data(), 2u);
+				rw_aks_store32_le(pkt.data() + 4u, (uint32_t)plen);
+				if (plen > 0u) std::memcpy(pkt.data() + 8u, pass, plen);
+				rw_aks_store32_le(pkt.data() + 8u + padded0, (uint32_t)slot1Len);
+				if (slot1Len > 0u) std::memcpy(pkt.data() + 8u + padded0 + 4u, slot1Acm, slot1Len);
+
+				size_t poff = 0u, outPlen = 0u, aoff = 0u, alen = 0u;
+				if (!rw_aks_parse_verify_packed_ex(pkt.data(), pkt.size(), &poff, &outPlen, &aoff, &alen)) {
+					return RW_AKS_RET_BAD_ARGUMENT;
+				}
+				int32_t rc = rw_aks_try_passcode_sync(&env.aks, pkt.data() + poff, outPlen, false, nullptr, nullptr);
+				if (rc == RW_AKS_RET_SUCCESS && env.aks.record.hasPasscode != 0u &&
+				    alen == RW_AKS_ACM_HANDLE_SIZE && outPlen > 0u) {
+					(void)rw_acm_attach_verified_passphrase(&env.acm, pkt.data() + aoff, alen,
+					    pkt.data() + poff, outPlen);
+				}
+				return rc;
+			};
+
+			/* Step 1: Turn Passcode ON -> 123456 */
+			uint8_t hOn[16];
+			CHECK(makeAcmWithPass("123456", true, hOn) &&
+			      runChangeSecret23g90(4u, 0x4u, nullptr, 0u, hOn, 16u, &th) == RW_AKS_RET_SUCCESS &&
+			      rw_aks_change_secret_activate(&env.aks, th, &c, &f, nullptr, nullptr) == RW_AKS_RET_SUCCESS &&
+			      env.aks.record.hasPasscode == 1u,
+			    "T10.19 Wave 23c E2E: Turn Passcode ON (123456)");
+
+			/* Step 2: Lock + 10x SpringBoard empty nil-passcode wake probes -> 0 strikes */
+			rw_aks_engine_lock(&env.aks, &c);
+			bool nilClean = true;
+			for (int k = 0; k < 10; k++) {
+				if (rw_aks_try_passcode_sync(&env.aks, nullptr, 0u, true, &c, &f) != RW_AKS_RET_NOT_READABLE ||
+				    env.aks.record.failedAttempts != 0u) {
+					nilClean = false;
+					break;
+				}
+			}
+			CHECK(nilClean, "T10.20 Wave 23c: 10x SpringBoard empty passcode probes burn 0 strikes");
+
+			/* Step 3: Settings Change Passcode (empty oldAcmCtx -> 2-slot verify -> ACM policy -> change 123456->654321) */
+			uint8_t hOldVerify[16];
+			auto crOld = build_drcs(RW_ACM_CMD_CREATE);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, crOld.data(), crOld.size(), out, sizeof(out), &outLen) == 0,
+			    "T10.21 create empty oldAcmCtx for Settings Change Passcode");
+			std::memcpy(hOldVerify, out, 16);
+
+			/* Wrong passcode with slot1 MUST NOT attach credential to oldAcmCtx! */
+			CHECK(runVerify2Slot("000000", hOldVerify, 16u) == RW_AKS_RET_NOT_READABLE,
+			    "T10.22 wrong passcode in 2-slot verify rejected (0xe00002ce)");
+			uint8_t tmpPass[RW_ACM_MAX_SECRET];
+			size_t tmpLen = 0u;
+			CHECK(!rw_acm_copy_passphrase(&env.acm, hOldVerify, 16u, tmpPass, sizeof(tmpPass), &tmpLen),
+			    "T10.23 failed 2-slot verify NEVER attaches credential to oldAcmCtx");
+
+			/* Correct passcode "123456" with slot1=hOldVerify -> attaches verified credential! */
+			CHECK(runVerify2Slot("123456", hOldVerify, 16u) == RW_AKS_RET_SUCCESS &&
+			      env.aks.record.failedAttempts == 0u,
+			    "T10.24 2-slot aks_verify_password(123456, oldAcmCtx) succeeds & resets strikes");
+
+			uint32_t sat = 0u;
+			ParsedReq pr;
+			auto vpPre = build_verify_req(hOldVerify, "DeviceOwnerAuthentication", 1u);
+			auto vpLive = build_verify_req(hOldVerify, "DeviceOwnerAuthentication", 0u);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vpPre.data(), vpPre.size(), out, sizeof(out), &outLen) == 0 &&
+			      parse_verify_resp_23g90(out, outLen, &sat, &pr) &&
+			      sat == 1u && pr.state == RW_ACM_REQ_STATE_SATISFIED,
+			    "T10.25 ACMContextVerifyPolicy(preflight=1) on slot1-attached ctx immediately satisfied (sat=1)");
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vpLive.data(), vpLive.size(), out, sizeof(out), &outLen) == 0 &&
+			      parse_verify_resp_23g90(out, outLen, &sat, &pr) &&
+			      sat == 1u && pr.state == RW_ACM_REQ_STATE_SATISFIED,
+			    "T10.26 ACMContextVerifyPolicy(preflight=0) on slot1-attached ctx immediately satisfied (sat=1)");
+
+			uint8_t hNew654[16];
+			CHECK(makeAcmWithPass("654321", true, hNew654) &&
+			      runChangeSecret23g90(4u, 0x4u, hOldVerify, 16u, hNew654, 16u, &th) == RW_AKS_RET_SUCCESS &&
+			      rw_aks_change_secret_activate(&env.aks, th, &c, &f, nullptr, nullptr) == RW_AKS_RET_SUCCESS &&
+			      rw_aks_try_passcode_sync(&env.aks, (const uint8_t *)"654321", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS &&
+			      rw_aks_try_passcode_sync(&env.aks, (const uint8_t *)"123456", 6u, false, nullptr, nullptr) == RW_AKS_RET_NOT_READABLE,
+			    "T10.27 Wave 23c P0 E2E: Settings Change Passcode (old=hOldVerify, new=hNew654) 123456->654321 succeeds!");
+
+			/* Step 4: Settings Turn Passcode OFF (empty offAcmCtx -> 2-slot verify -> remove passcode) */
+			uint8_t hOffVerify[16];
+			auto crOff = build_drcs(RW_ACM_CMD_CREATE);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, crOff.data(), crOff.size(), out, sizeof(out), &outLen) == 0,
+			    "T10.28 create empty offAcmCtx for Settings Turn Passcode OFF");
+			std::memcpy(hOffVerify, out, 16);
+			CHECK(runVerify2Slot("654321", hOffVerify, 16u) == RW_AKS_RET_SUCCESS &&
+			      runChangeSecret23g90(4u, 0x4u, hOffVerify, 16u, nullptr, 0u, &th) == RW_AKS_RET_SUCCESS &&
+			      rw_aks_change_secret_activate(&env.aks, th, &c, &f, nullptr, nullptr) == RW_AKS_RET_SUCCESS &&
+			      env.aks.record.hasPasscode == 0u &&
+			      rw_aks_lock_state(false, env.aks.locked, env.aks.damaged) == 3u,
+			    "T10.29 Wave 23c P0 E2E: Settings Turn Passcode OFF (old=hOffVerify, new=empty) -> sls=3!");
+
+			/* Step 5: Negative guards on rw_acm_attach_verified_passphrase + cred_prop helpers */
+			uint8_t bogus[16];
+			std::memset(bogus, 0x55, sizeof(bogus));
+			CHECK(!rw_acm_attach_verified_passphrase(&env.acm, bogus, 16u, (const uint8_t *)"123456", 6u) &&
+			      !rw_acm_attach_verified_passphrase(&env.acm, hOffVerify, 15u, (const uint8_t *)"123456", 6u) &&
+			      !rw_acm_attach_verified_passphrase(&env.acm, hOffVerify, 16u, (const uint8_t *)"", 0u),
+			    "T10.30 attach_verified_passphrase rejects unknown handle, bad len, and empty pass");
+
+			struct RwAcmCredPropReq preq;
+			uint8_t gbuf[8], cbuf[24];
+			rw_acm_store32_le(gbuf, RW_ACM_CRED_PASSPHRASE_ENTERED);
+			rw_acm_store32_le(gbuf + 4u, 3u);
+			std::memcpy(cbuf, hOffVerify, 16u);
+			rw_acm_store32_le(cbuf + 16u, RW_ACM_CRED_PASSPHRASE);
+			rw_acm_store32_le(cbuf + 20u, 2u);
+			CHECK(rw_acm_parse_cred_prop_req(RW_ACM_CMD_GLOBAL_CRED_PROP, gbuf, 8u, &preq) &&
+			      !preq.hasHandle && preq.credType == RW_ACM_CRED_PASSPHRASE_ENTERED && preq.propId == 3u &&
+			      !rw_acm_parse_cred_prop_req(RW_ACM_CMD_GLOBAL_CRED_PROP, gbuf, 7u, &preq) &&
+			      rw_acm_parse_cred_prop_req(RW_ACM_CMD_CTX_CRED_PROP, cbuf, 24u, &preq) &&
+			      preq.hasHandle && preq.credType == RW_ACM_CRED_PASSPHRASE && preq.propId == 2u &&
+			      !rw_acm_parse_cred_prop_req(RW_ACM_CMD_CTX_CRED_PROP, cbuf, 23u, &preq) &&
+			      rw_acm_encode_cred_prop_val(1u, true, false, 4u, 60u) == 1u &&
+			      rw_acm_encode_cred_prop_val(2u, true, false, 4u, 60u) == 4u &&
+			      rw_acm_encode_cred_prop_val(3u, true, false, 4u, 60u) == 60u &&
+			      rw_acm_encode_cred_prop_val(9u, true, true, 4u, 60u) == 1u,
+			    "T10.31 rw_acm_parse_cred_prop_req & rw_acm_encode_cred_prop_val cover 0x1b/0x36 cleanly");
+		}
 	}
 
 	CHECK(env.allocs == env.frees, "T11.1 zero heap leak (allocs == frees)");
@@ -1539,24 +1668,101 @@ int main(void) {
 		stop.store(true);
 	});
 
-	/* Thread 2: concurrent ACM GLOBAL_CRED_PROP (acquires acmLock -> aksLock) proving zero deadlock */
+	/* Thread 2: concurrent lock-free ACM GLOBAL_CRED_PROP & CTX_CRED_PROP (NEVER nests acmLock -> aksLock!) */
 	std::thread t2([&]() {
 		uint8_t out[64];
 		size_t outLen = 0u;
-		std::vector<uint8_t> gp(8u, 0u);
-		rw_acm_store32_le(gp.data(), RW_ACM_CRED_PASSPHRASE_ENTERED);
-		rw_acm_store32_le(gp.data() + 4, 1u);
-		auto cmd = mk_drcs(RW_ACM_CMD_GLOBAL_CRED_PROP, gp);
-		while (!stop.load()) {
+		uint8_t ctxH[16];
+		{
 			std::lock_guard<std::mutex> mg(env.acmLock);
-			if (rw_acm_dispatch_drcs(&env.acm, cmd.data(), cmd.size(), out, sizeof(out), &outLen) != 0) {
+			auto cr = mk_drcs(RW_ACM_CMD_CREATE);
+			if (rw_acm_dispatch_drcs(&env.acm, cr.data(), cr.size(), out, sizeof(out), &outLen) != 0) {
+				fails++; return;
+			}
+			std::memcpy(ctxH, out, 16);
+		}
+		uint8_t payload[24];
+		std::memcpy(payload, ctxH, 16);
+		rw_acm_store32_le(payload + 16, RW_ACM_CRED_PASSPHRASE_ENTERED);
+		rw_acm_store32_le(payload + 20, 1u);
+		while (!stop.load()) {
+			struct RwAcmCredPropReq preq;
+			if (!rw_acm_parse_cred_prop_req(RW_ACM_CMD_CTX_CRED_PROP, payload, sizeof(payload), &preq)) {
 				fails++; break;
 			}
+			bool ctxOk = false;
+			{
+				std::lock_guard<std::mutex> mg(env.acmLock);
+				ctxOk = (rw_acm_find_context(&env.acm, preq.handle, env.nowNs.load()) != nullptr);
+			}
+			if (!ctxOk) {
+				fails++; break;
+			}
+			/* Strictly outside acmLock: query KeyStore under aksLock only! */
+			bool hp = false, lk = false;
+			uint32_t fa = 0u, blk = 0u;
+			ts_query_ks(&env, &hp, &lk, &fa, &blk);
+			(void)rw_acm_encode_cred_prop_val(preq.propId, hp, lk, fa, blk);
+		}
+		{
+			std::lock_guard<std::mutex> mg(env.acmLock);
+			auto dl = mk_drcs(RW_ACM_CMD_DELETE, std::vector<uint8_t>(ctxH, ctxH + 16));
+			(void)rw_acm_dispatch_drcs(&env.acm, dl.data(), dl.size(), out, sizeof(out), &outLen);
+		}
+	});
+
+	/* Thread 3: concurrent 2-slot kAKSVerifyPassword -> release kdfLock/aksLock -> attach to ACM */
+	std::thread t3([&]() {
+		uint8_t out[64];
+		size_t outLen = 0u;
+		uint8_t hV[16];
+		{
+			std::lock_guard<std::mutex> mg(env.acmLock);
+			auto cr = mk_drcs(RW_ACM_CMD_CREATE);
+			if (rw_acm_dispatch_drcs(&env.acm, cr.data(), cr.size(), out, sizeof(out), &outLen) != 0) {
+				fails++; return;
+			}
+			std::memcpy(hV, out, 16);
+		}
+		while (!stop.load()) {
+			bool verified = false;
+			{
+				std::lock_guard<std::mutex> kg(env.kdfLock);
+				RwAksKdfParams kp;
+				uint64_t gSnap = 0u;
+				int32_t prep = 1;
+				{
+					std::lock_guard<std::mutex> ag(env.aksLock);
+					prep = rw_aks_try_prepare(&env.aks, &kp, &gSnap);
+				}
+				if (prep == 0) {
+					uint8_t key[32];
+					uint32_t ms = 0u;
+					if (rw_aks_run_kdf(&env.aks.ops, &kp, (const uint8_t *)"246810", 6u, key, &ms) == 0) {
+						std::lock_guard<std::mutex> ag(env.aksLock);
+						verified = (rw_aks_try_commit(&env.aks, key, gSnap, ms, false, nullptr, nullptr, nullptr) == 0);
+					}
+					rw_aks_wipe(key, sizeof(key));
+				}
+			}
+			/* Strictly outside kdfLock & aksLock: attach verified passphrase to ACM under acmLock! */
+			if (verified) {
+				std::lock_guard<std::mutex> mg(env.acmLock);
+				if (!rw_acm_attach_verified_passphrase(&env.acm, hV, 16u, (const uint8_t *)"246810", 6u)) {
+					fails++; break;
+				}
+			}
+		}
+		{
+			std::lock_guard<std::mutex> mg(env.acmLock);
+			auto dl = mk_drcs(RW_ACM_CMD_DELETE, std::vector<uint8_t>(hV, hV + 16));
+			(void)rw_acm_dispatch_drcs(&env.acm, dl.data(), dl.size(), out, sizeof(out), &outLen);
 		}
 	});
 
 	t1.join();
 	t2.join();
+	t3.join();
 	if (env.allocs.load() != env.frees.load()) fails++;
 	std::printf("ACM_KS_TSAN_SUMMARY: fails=%d allocs=%zu frees=%zu\n",
 	    fails.load(), env.allocs.load(), env.frees.load());
@@ -1593,11 +1799,25 @@ def static_audit() -> None:
     assert "rw_acm_parse_verify_policy" in acm_h and "rw_acm_parse_verify_policy" in acm_cpp
     assert "rw_acm_encode_verify_response" in acm_h and "rw_acm_encode_verify_response" in acm_cpp
     assert "rw_acm_is_sep_or_bio_env_var" in acm_h
-    # Lock-free verify path: gACMLock unlocked before MiniAppleKeyStoreVerifyPasscodeKernel
+    # Lock-free verify & cred_prop paths: gACMLock NEVER held while calling MiniAppleKeyStore!
     v_idx = acm_cpp.index("MiniAppleKeyStoreVerifyPasscodeKernel(snapPass")
     u_idx = acm_cpp.rindex("IOLockUnlock(gACMLock);", 0, v_idx)
     l_idx = acm_cpp.rindex("IOLockLock(gACMLock);", 0, v_idx)
     assert u_idx > l_idx, "gACMLock must be unlocked before calling MiniAppleKeyStoreVerifyPasscodeKernel!"
+
+    cp_idx = acm_cpp.index("cmd == RW_ACM_CMD_GLOBAL_CRED_PROP || cmd == RW_ACM_CMD_CTX_CRED_PROP")
+    cp_end = acm_cpp.index("rw_acm_dispatch_drcs(", cp_idx)
+    cp_body = acm_cpp[cp_idx:cp_end]
+    q_idx = cp_body.index("MiniAppleKeyStoreQueryStateKernel(&hasPass")
+    cu_idx = cp_body.rindex("IOLockUnlock(gACMLock);", 0, q_idx)
+    cl_idx = cp_body.rindex("IOLockLock(gACMLock);", 0, q_idx)
+    assert cu_idx > cl_idx, "gACMLock must be unlocked before calling MiniAppleKeyStoreQueryStateKernel in 0x1b/0x36!"
+    assert ".verifyPasscode     = NULL" in acm_cpp and ".queryKeystoreState = NULL" in acm_cpp, (
+        "gACM.ops callbacks into MiniAppleKeyStore must be NULL so rw_acm_dispatch_drcs under gACMLock can never nest!"
+    )
+    assert "rw_acm_attach_verified_passphrase" in acm_h and "MiniAppleCredentialManagerAttachVerifiedPassphrase" in acm_cpp
+    assert "rw_acm_parse_cred_prop_req" in acm_h and "rw_acm_encode_cred_prop_val" in acm_h
+    assert "MiniAppleCredentialManagerAttachVerifiedPassphrase" in ks_cpp
     # Weak bridge & Wave 23 ACM newSecret + two-phase contracts in MiniAppleKeyStore.cpp
     assert "__attribute__((weak))" in ks_cpp
     assert "MiniAppleCredentialManagerStart" in ks_cpp

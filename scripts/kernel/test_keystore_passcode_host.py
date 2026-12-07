@@ -44,9 +44,23 @@ def run_static_checks() -> None:
     core_code = strip_c_comments(core_txt)
     drv_code = strip_c_comments(drv_txt)
 
-    # Hard redline: NEVER return 0xe007c008 in executable code
-    assert "e007c008" not in core_code.lower(), "0xe007c008 must never appear in MiniAppleKeyStoreCore.h code"
-    assert "e007c008" not in drv_code.lower(), "0xe007c008 must never appear in MiniAppleKeyStore.cpp code"
+    # Hard redline: 0xe007c008 (RW_AKS_RET_BLOCKED -> MKB -14) is strictly scoped to passcode
+    # backoff (rw_aks_try_prepare / rw_aks_try_commit) and MUST NEVER appear in Keychain
+    # bag wrap/unwrap paths or raw MiniAppleKeyStore.cpp code!
+    assert "#define RW_AKS_RET_BLOCKED" in core_code and "0xe007c008u" in core_code.lower(), (
+        "RW_AKS_RET_BLOCKED (0xe007c008u) must be defined in MiniAppleKeyStoreCore.h"
+    )
+    assert core_code.lower().count("e007c008") == 1, (
+        "0xe007c008 may only appear once in MiniAppleKeyStoreCore.h (RW_AKS_RET_BLOCKED macro)"
+    )
+    assert "e007c008" not in drv_code.lower(), "Raw 0xe007c008 must never appear in MiniAppleKeyStore.cpp code"
+    assert "RW_AKS_RET_BLOCKED" not in drv_code, "RW_AKS_RET_BLOCKED must only be returned by Core try_prepare/try_commit"
+    wrap_start = core_code.index("rw_aks_bag_wrap(")
+    save_start = core_code.index("rw_aks_build_save_bag_blob(")
+    wrap_unwrap_code = core_code[wrap_start:save_start]
+    assert "RW_AKS_RET_BLOCKED" not in wrap_unwrap_code and "e007c008" not in wrap_unwrap_code.lower(), (
+        "bag_wrap/bag_unwrap MUST NEVER return RW_AKS_RET_BLOCKED (0xe007c008)!"
+    )
 
     # Required error codes & selectors
     for tok in (
@@ -98,6 +112,9 @@ def run_static_checks() -> None:
         "rw_aks_change_secret_activate",
         "rw_aks_change_secret_abort",
         "rw_aks_set_system_match_pending",
+        "rw_aks_parse_verify_packed_ex",
+        "rw_aks_is_empty_passcode_probe",
+        "MiniAppleCredentialManagerAttachVerifiedPassphrase",
     ):
         assert tok in drv_txt, f"Missing required contract token {tok!r} in MiniAppleKeyStore.cpp"
 
@@ -115,12 +132,24 @@ def run_static_checks() -> None:
     kdf_idx = drv_txt.index("IOLockLock(gKdfLock);", cs_start)
     assert res_idx < kdf_idx, "rw_aks_resolve_change_secrets must run before acquiring gKdfLock!"
 
+    # Wave 23c lock ordering guard: handleVerify ACM attach MUST occur strictly AFTER IOLockUnlock(gKdfLock)
+    # and BEFORE IOFreeData(buf, maxBuf) so zero AKS locks are held while taking gACMLock!
+    hv_start = drv_txt.index("AppleKeyStoreUserClient::handleVerify(")
+    hv_end = drv_txt.index("AppleKeyStoreUserClient::handleChangeSecret(", hv_start)
+    hv_body = drv_txt[hv_start:hv_end]
+    hv_unlock_kdf = hv_body.index("IOLockUnlock(gKdfLock);")
+    hv_attach = hv_body.index("MiniAppleCredentialManagerAttachVerifiedPassphrase(")
+    hv_free = hv_body.index("IOFreeData(buf, maxBuf);", hv_unlock_kdf)
+    assert hv_unlock_kdf < hv_attach < hv_free, (
+        "handleVerify must attach verified passphrase strictly after IOLockUnlock(gKdfLock) and before IOFreeData!"
+    )
+
     # Verify CONFIG_PROTECT is still NOT enabled in hfs_vnops.c
     if HFS_VNOPS.is_file():
         hfs_txt = HFS_VNOPS.read_text(encoding="utf-8", errors="replace")
         assert "#define CONFIG_PROTECT 1" not in hfs_txt, "Filesystem encryption must remain disabled"
 
-    print("      static checks: PASS (CR=0, zero 0xe007c008, all 23G90 selectors & safety guards verified)")
+    print("      static checks: PASS (CR=0, wrap/unwrap 0xe007c008 isolated, all 23G90 selectors & lock guards verified)")
 
 
 HOST_TEST_CPP = r'''
@@ -555,10 +584,18 @@ main(int argc, char **argv)
 		      rc == RW_AKS_RET_NOT_READABLE && eng2.record.failedAttempts == attempt &&
 		      sb == expectedDelay[attempt] && !eng2.damaged);
 		if (sb > 0u) {
-			/* Right passcode during delay MUST be refused (0xe00002e2) and NOT counted */
-			CHECK("right passcode during backoff refused & uncounted",
-			      rw_aks_try_passcode_sync(&eng2, (const uint8_t *)"123456", 6u, true, &changed, &first) == RW_AKS_RET_NOT_PERMITTED &&
+			/* Right passcode during delay MUST return RW_AKS_RET_BLOCKED (0xe007c008 -> MKB -14) and NOT be counted */
+			CHECK("right passcode during backoff refused (0xe007c008) & uncounted",
+			      rw_aks_try_passcode_sync(&eng2, (const uint8_t *)"123456", 6u, true, &changed, &first) == RW_AKS_RET_BLOCKED &&
 			      eng2.record.failedAttempts == attempt);
+			/* Empty passcode probe during backoff ALSO returns 0xe007c008 & uncounted */
+			CHECK("empty passcode probe during backoff returns 0xe007c008 & uncounted",
+			      rw_aks_try_passcode_sync(&eng2, none, 0u, true, &changed, &first) == RW_AKS_RET_BLOCKED &&
+			      eng2.record.failedAttempts == attempt);
+			/* CRITICAL securityd ks_crypt contract: bag wrap/unwrap during backoff MUST STILL return 0xe00002e2, NEVER 0xe007c008! */
+			CHECK("bag_unwrap/bag_wrap during backoff still return 0xe00002e2 (NEVER 0xe007c008)",
+			      rw_aks_bag_unwrap(&eng2, 6u, blobA, 40u, out) == RW_AKS_RET_NOT_PERMITTED &&
+			      rw_aks_bag_wrap(&eng2, 6u, kItemKey, 32u, out) == RW_AKS_RET_NOT_PERMITTED);
 			/* Verify DER multi-byte encoding for sb (60/300/900/3600) */
 			uint8_t der[192];
 			size_t dlen = rw_aks_der_device_state(der, sb, 5u, attempt, 1u, false);
@@ -1228,6 +1265,91 @@ main(int argc, char **argv)
 		rw_aks_wipe(oldKey, sizeof(oldKey));
 		rw_aks_wipe(chgKey, sizeof(chgKey));
 		rw_aks_wipe(oldRoots, sizeof(oldRoots));
+	}
+
+	/* --- Test 12: Wave 23c — 2-slot aks_verify_password parser & empty-passcode probe 0-strike guard --- */
+	{
+		/* 12a. rw_aks_parse_verify_packed_ex across every mod-4 passcode alignment (0..9 bytes) */
+		uint8_t refAcm[16];
+		for (size_t i = 0u; i < 16u; i++) refAcm[i] = (uint8_t)(0xa0u + i);
+		for (size_t plen = 0u; plen <= 9u; plen++) {
+			uint8_t buf[64];
+			memset(buf, 0, sizeof(buf));
+			rw_aks_store32_le(buf, 2u);
+			rw_aks_store32_le(buf + 4u, (uint32_t)plen);
+			for (size_t j = 0u; j < plen; j++) buf[8u + j] = (uint8_t)('0' + j);
+			size_t expectedAcmHdr = 8u + ((plen + 3u) & ~(size_t)3u);
+			rw_aks_store32_le(buf + expectedAcmHdr, 16u);
+			memcpy(buf + expectedAcmHdr + 4u, refAcm, 16u);
+			size_t totalSz = expectedAcmHdr + 4u + 16u;
+			size_t poff = 99u, outPlen = 99u, aoff = 99u, alen = 99u;
+			CHECK("parse_verify_packed_ex extracts slot0 + 4B-aligned 16B slot1 acmRef",
+			      rw_aks_parse_verify_packed_ex(buf, totalSz, &poff, &outPlen, &aoff, &alen) &&
+			      poff == 8u && outPlen == plen &&
+			      aoff == expectedAcmHdr + 4u && alen == 16u &&
+			      memcmp(buf + aoff, refAcm, 16u) == 0);
+			/* Truncate 1 byte off slot1 payload -> fail closed */
+			CHECK("parse_verify_packed_ex rejects 1B-truncated slot1 payload",
+			      !rw_aks_parse_verify_packed_ex(buf, totalSz - 1u, &poff, &outPlen, &aoff, &alen));
+			/* Truncate slot1 header -> fail closed */
+			CHECK("parse_verify_packed_ex rejects truncated slot1 header",
+			      !rw_aks_parse_verify_packed_ex(buf, expectedAcmHdr + 2u, &poff, &outPlen, &aoff, &alen));
+		}
+		/* Single-slot (count=1) & count=2 with empty slot1 (len1=0) & count=0/oversized slot1 */
+		{
+			uint8_t p1[16];
+			memset(p1, 0, sizeof(p1));
+			rw_aks_store32_le(p1, 1u);
+			rw_aks_store32_le(p1 + 4u, 6u);
+			memcpy(p1 + 8u, "123456", 6u);
+			size_t po = 0u, pl = 0u, ao = 77u, al = 77u;
+			CHECK("parse_verify_packed_ex count=1 leaves acmOff=0 acmLen=0",
+			      rw_aks_parse_verify_packed_ex(p1, 14u, &po, &pl, &ao, &al) &&
+			      po == 8u && pl == 6u && ao == 0u && al == 0u);
+
+			uint8_t p2empty[20];
+			memset(p2empty, 0, sizeof(p2empty));
+			rw_aks_store32_le(p2empty, 2u);
+			rw_aks_store32_le(p2empty + 4u, 6u);
+			memcpy(p2empty + 8u, "123456", 6u);
+			rw_aks_store32_le(p2empty + 16u, 0u);
+			CHECK("parse_verify_packed_ex count=2 len1=0 succeeds with acmLen=0",
+			      rw_aks_parse_verify_packed_ex(p2empty, 20u, &po, &pl, &ao, &al) &&
+			      po == 8u && pl == 6u && ao == 0u && al == 0u);
+
+			rw_aks_store32_le(p2empty + 16u, RW_AKS_MAX_OPAQUE + 1u);
+			CHECK("parse_verify_packed_ex rejects oversized slot1 (>1024B)",
+			      !rw_aks_parse_verify_packed_ex(p2empty, sizeof(p2empty), &po, &pl, &ao, &al));
+
+			rw_aks_store32_le(p1, 0u);
+			CHECK("parse_verify_packed_ex rejects count=0",
+			      !rw_aks_parse_verify_packed_ex(p1, sizeof(p1), &po, &pl, &ao, &al));
+		}
+
+		/* 12b. SpringBoard::_performNilPasscodeCheck empty-passcode probe MUST NOT burn strikes! */
+		RwAksEngine engNil;
+		initFastEngine(&engNil, &hctx, true);
+		CHECK("passwordless empty probe still succeeds (prep=1)",
+		      rw_aks_try_passcode_sync(&engNil, none, 0u, true, &changed, &first) == RW_AKS_RET_SUCCESS);
+		CHECK("set passcode 123456 for empty-probe strike guard",
+		      rw_aks_change_secret_sync(&engNil, none, 0u, (const uint8_t *)"123456", 6u,
+		          nullptr, 0u, &changed, &first) == RW_AKS_RET_SUCCESS);
+		rw_aks_engine_lock(&engNil, &changed);
+		bool allProbeClean = true;
+		for (int i = 0; i < 20; i++) {
+			int32_t rcU = rw_aks_try_passcode_sync(&engNil, none, 0u, true, &changed, &first);
+			int32_t rcV = rw_aks_try_passcode_sync(&engNil, nullptr, 0u, false, &changed, &first);
+			if (rcU != RW_AKS_RET_NOT_READABLE || rcV != RW_AKS_RET_NOT_READABLE ||
+			    engNil.record.failedAttempts != 0u || engNil.blockedUntilUptimeNs != 0u || !engNil.locked) {
+				allProbeClean = false;
+				break;
+			}
+		}
+		CHECK("20x empty unlock+verify probes return 0xe00002ce with ZERO failedAttempts & ZERO backoff",
+		      allProbeClean);
+		CHECK("right passcode 123456 still unlocks immediately after 20 empty probes",
+		      rw_aks_try_passcode_sync(&engNil, (const uint8_t *)"123456", 6u, true, &changed, &first) == RW_AKS_RET_SUCCESS &&
+		      !engNil.locked && engNil.record.failedAttempts == 0u);
 	}
 
 	/* Memory balance check (in addition to LSan) */

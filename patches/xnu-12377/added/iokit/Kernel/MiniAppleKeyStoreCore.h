@@ -19,8 +19,9 @@
  *     corruption fails closed (0xe00002e2); boot-arg passcode_reset=1 wipes both slots
  *     and restores passwordless boot losslessly.
  *   - Strict iOS Keychain protection class hierarchy (A/B/C/P/D) and securityd ks_crypt
- *     error-code contract: 0xe00002e2 (locked/blocked/damaged), 0xe00002f0 (missing class),
- *     0xe00002bc (decode/integrity failure), 0xe00002ce (wrong passcode); NEVER 0xe007c008.
+ *     error-code contract: 0xe00002e2 (locked/damaged), 0xe00002f0 (missing class),
+ *     0xe00002bc (decode/integrity failure), 0xe00002ce (wrong passcode); bag wrap/unwrap
+ *     NEVER returns 0xe007c008 (reserved strictly for passcode backoff -> MKB -14).
  *   - Apple backoff schedule (1-4: 0s, 5: 60s, 6: 300s, 7-8: 900s, 9+: 3600s); never wipes.
  */
 
@@ -51,8 +52,9 @@
 #define RW_AKS_RET_NOT_PRIVILEGED   ((int32_t)0xe00002c1) /* kIOReturnNotPrivileged */
 #define RW_AKS_RET_NOT_READABLE     ((int32_t)0xe00002ce) /* kIOReturnNotReadable -> MKB -3 wrong passcode */
 #define RW_AKS_RET_NOT_READY        ((int32_t)0xe00002d8) /* kIOReturnNotReady */
-#define RW_AKS_RET_NOT_PERMITTED    ((int32_t)0xe00002e2) /* kIOReturnNotPermitted -> locked/blocked/damaged */
+#define RW_AKS_RET_NOT_PERMITTED    ((int32_t)0xe00002e2) /* kIOReturnNotPermitted -> locked/damaged */
 #define RW_AKS_RET_NOT_FOUND        ((int32_t)0xe00002f0) /* kIOReturnNotFound -> errSecNotAvailable */
+#define RW_AKS_RET_BLOCKED          ((int32_t)0xe007c008u) /* AKS backoff -> MKB -14 DeviceIsBlocked (NEVER bag wrap/unwrap!) */
 
 /* IOGeneralInterest messages consumed by MKBEventsRegister / SpringBoard */
 #define RW_AKS_MSG_STATUS_CHANGED   0xe3ffd00du
@@ -1664,11 +1666,22 @@ rw_aks_parse_grace_der(const uint8_t *der, size_t size, uint32_t *graceOut)
 	return found;
 }
 
-/* Parse selector 42 (aks_verify_password) packed buffer: { u32 count; u32 len0; bytes0... } */
+/*
+ * Parse selector 42 (aks_verify_password) 23G90 _aks_pack_data buffer:
+ *   [u32 count][u32 len0][slot0 bytes + 4B align pad][u32 len1][slot1 bytes (16B acmRef)]...
+ * Fails closed if count < 1, slot0 > RW_AKS_MAX_SECRET, or count >= 2 with truncated/oversized slot1.
+ */
 static inline bool
-rw_aks_parse_verify_packed(const uint8_t *buf, size_t size, size_t *offOut, size_t *lenOut)
+rw_aks_parse_verify_packed_ex(const uint8_t *buf, size_t size,
+    size_t *offOut, size_t *lenOut, size_t *acmOffOut, size_t *acmLenOut)
 {
-	if (buf == NULL || size < 8u) {
+	if (acmOffOut != NULL) {
+		*acmOffOut = 0u;
+	}
+	if (acmLenOut != NULL) {
+		*acmLenOut = 0u;
+	}
+	if (buf == NULL || offOut == NULL || lenOut == NULL || size < 8u) {
 		return false;
 	}
 	uint32_t count = rw_aks_load32_le(buf);
@@ -1676,9 +1689,34 @@ rw_aks_parse_verify_packed(const uint8_t *buf, size_t size, size_t *offOut, size
 	if (count < 1u || passLen > RW_AKS_MAX_SECRET || (size_t)passLen > size - 8u) {
 		return false;
 	}
+	if (count >= 2u) {
+		size_t slot0Padded = ((size_t)passLen + 3u) & ~(size_t)3u;
+		size_t slot1Hdr = 8u + slot0Padded;
+		if (slot1Hdr > size || size - slot1Hdr < 4u) {
+			return false;
+		}
+		uint32_t acmLen = rw_aks_load32_le(buf + slot1Hdr);
+		if (acmLen > RW_AKS_MAX_OPAQUE || (size_t)acmLen > size - (slot1Hdr + 4u)) {
+			return false;
+		}
+		if (acmLen > 0u) {
+			if (acmOffOut != NULL) {
+				*acmOffOut = slot1Hdr + 4u;
+			}
+			if (acmLenOut != NULL) {
+				*acmLenOut = (size_t)acmLen;
+			}
+		}
+	}
 	*offOut = 8u;
 	*lenOut = (size_t)passLen;
 	return true;
+}
+
+static inline bool
+rw_aks_parse_verify_packed(const uint8_t *buf, size_t size, size_t *offOut, size_t *lenOut)
+{
+	return rw_aks_parse_verify_packed_ex(buf, size, offOut, lenOut, NULL, NULL);
 }
 
 /* =========================================================================
@@ -2219,7 +2257,7 @@ rw_aks_try_prepare(struct RwAksEngine *eng, struct RwAksKdfParams *outKp, uint64
 		return 1;
 	}
 	if (rw_aks_seconds_blocked(eng->ops.uptimeNs(eng->ops.ctx), eng->blockedUntilUptimeNs) > 0u) {
-		return RW_AKS_RET_NOT_PERMITTED; /* active backoff: refused and NOT counted */
+		return RW_AKS_RET_BLOCKED; /* active backoff: MKB -14 (kMobileKeyBagDeviceIsBlocked), uncounted */
 	}
 	outKp->alg = eng->record.kdfAlg;
 	outKp->memKiB = eng->record.kdfMemKiB;
@@ -2250,7 +2288,7 @@ rw_aks_try_commit(struct RwAksEngine *eng, const uint8_t passcodeKey[32], uint64
 		return RW_AKS_RET_NOT_READY;
 	}
 	if (rw_aks_seconds_blocked(eng->ops.uptimeNs(eng->ops.ctx), eng->blockedUntilUptimeNs) > 0u) {
-		return RW_AKS_RET_NOT_PERMITTED;
+		return RW_AKS_RET_BLOCKED;
 	}
 	eng->lastKdfMs = kdfMs;
 
@@ -2289,6 +2327,18 @@ rw_aks_try_commit(struct RwAksEngine *eng, const uint8_t passcodeKey[32], uint64
 	return RW_AKS_RET_SUCCESS;
 }
 
+/*
+ * Empty passcode probe guard (SpringBoard::_performNilPasscodeCheck on wake):
+ * when a passcode IS configured (prep == 0) and the caller submits 0 bytes, reject
+ * immediately with RW_AKS_RET_NOT_READABLE (MKB -3) WITHOUT running KDF or
+ * incrementing failedAttempts so wake probes never trigger involuntary backoff.
+ */
+static inline bool
+rw_aks_is_empty_passcode_probe(int32_t prep, size_t secretLen)
+{
+	return (prep == 0 && secretLen == 0u);
+}
+
 /* Single-threaded convenience wrapper (for host tests or when caller owns both locks) */
 static inline int32_t
 rw_aks_try_passcode_sync(struct RwAksEngine *eng, const uint8_t *secret, size_t secretLen,
@@ -2302,6 +2352,9 @@ rw_aks_try_passcode_sync(struct RwAksEngine *eng, const uint8_t *secret, size_t 
 	}
 	if (prep < 0) {
 		return prep;
+	}
+	if (rw_aks_is_empty_passcode_probe(prep, secretLen)) {
+		return RW_AKS_RET_NOT_READABLE;
 	}
 	uint8_t key[32];
 	uint32_t ms = 0u;

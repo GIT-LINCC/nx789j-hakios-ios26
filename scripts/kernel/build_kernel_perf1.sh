@@ -1058,6 +1058,7 @@ groups = {
     "keystore_acm_v58": [
         "_MiniAppleCredentialManagerStart",
         "_MiniAppleCredentialManagerCopyPassphrase",
+        "_MiniAppleCredentialManagerAttachVerifiedPassphrase",
         "_MiniAppleKeyStoreVerifyPasscodeKernel",
         "_MiniAppleKeyStoreQueryStateKernel",
         "_MiniAppleEffaceableStorageStart",

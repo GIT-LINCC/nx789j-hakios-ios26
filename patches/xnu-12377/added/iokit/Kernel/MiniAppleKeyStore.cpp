@@ -46,6 +46,8 @@ extern vfs_context_t vfs_context_kernel(void);
 void    MiniAppleCredentialManagerStart(void);
 bool    MiniAppleCredentialManagerCopyPassphrase(const uint8_t *extHandle, size_t extLen,
             uint8_t *outBuf, size_t maxLen, size_t *outLen);
+bool    MiniAppleCredentialManagerAttachVerifiedPassphrase(const uint8_t *extHandle, size_t extLen,
+            const uint8_t *pass, size_t passLen);
 int32_t MiniAppleKeyStoreVerifyPasscodeKernel(const uint8_t *passcode, size_t len);
 void    MiniAppleKeyStoreQueryStateKernel(bool *hasPasscodeOut, bool *lockedOut,
             uint32_t *failedOut, uint32_t *blockedSecOut);
@@ -64,6 +66,13 @@ MiniAppleCredentialManagerStart(void)
 extern "C" __attribute__((weak)) bool
 MiniAppleCredentialManagerCopyPassphrase(__unused const uint8_t *extHandle, __unused size_t extLen,
     __unused uint8_t *outBuf, __unused size_t maxLen, __unused size_t *outLen)
+{
+	return false;
+}
+
+extern "C" __attribute__((weak)) bool
+MiniAppleCredentialManagerAttachVerifiedPassphrase(__unused const uint8_t *extHandle,
+    __unused size_t extLen, __unused const uint8_t *pass, __unused size_t passLen)
 {
 	return false;
 }
@@ -282,6 +291,8 @@ MiniAppleKeyStoreVerifyPasscodeKernel(const uint8_t *passcode, size_t len)
 		ret = RW_AKS_RET_SUCCESS;
 	} else if (prep < 0) {
 		ret = prep;
+	} else if (rw_aks_is_empty_passcode_probe(prep, len)) {
+		ret = RW_AKS_RET_NOT_READABLE;
 	} else {
 		uint8_t key[32];
 		uint32_t kdfMs = 0u;
@@ -552,6 +563,8 @@ AppleKeyStoreUserClient::handleUnlock(IOExternalMethodArguments *args, bool *cha
 		ret = kIOReturnSuccess;
 	} else if (prep < 0) {
 		ret = (IOReturn)prep;
+	} else if (rw_aks_is_empty_passcode_probe(prep, passLen)) {
+		ret = kIOReturnNotReadable;
 	} else {
 		uint8_t key[32];
 		uint32_t kdfMs = 0u;
@@ -599,7 +612,9 @@ AppleKeyStoreUserClient::handleVerify(IOExternalMethodArguments *args, bool *cha
 	}
 
 	size_t passOff = 0u, passLen = 0u;
-	if (copyRet != kIOReturnSuccess || !rw_aks_parse_verify_packed(buf, bufLen, &passOff, &passLen)) {
+	size_t acmOff = 0u, acmLen = 0u;
+	if (copyRet != kIOReturnSuccess ||
+	    !rw_aks_parse_verify_packed_ex(buf, bufLen, &passOff, &passLen, &acmOff, &acmLen)) {
 		rw_aks_wipe(buf, maxBuf);
 		IOFreeData(buf, maxBuf);
 		args->scalarOutputCount = 0;
@@ -635,6 +650,8 @@ AppleKeyStoreUserClient::handleVerify(IOExternalMethodArguments *args, bool *cha
 		ret = kIOReturnSuccess;
 	} else if (prep < 0) {
 		ret = (IOReturn)prep;
+	} else if (rw_aks_is_empty_passcode_probe(prep, secretLen)) {
+		ret = kIOReturnNotReadable;
 	} else {
 		uint8_t key[32];
 		uint32_t kdfMs = 0u;
@@ -650,6 +667,20 @@ AppleKeyStoreUserClient::handleVerify(IOExternalMethodArguments *args, bool *cha
 	}
 
 	IOLockUnlock(gKdfLock);
+
+	/*
+	 * 23G90 keybagd / Settings Change & Remove Passcode flow:
+	 *   aks_verify_password packs [slot0=passcode][slot1=16B acmRef]. On verified
+	 *   success, attach the verified passphrase into the referenced ACM context with
+	 *   ZERO AKS locks held (preserving acyclic lock order) so subsequent
+	 *   ACMContextVerifyPolicy and aks_change_secret_opts(old=acmRef) succeed cleanly.
+	 */
+	if (ret == kIOReturnSuccess && prep == 0 &&
+	    acmLen == RW_AKS_ACM_HANDLE_SIZE && secretLen > 0u) {
+		(void)MiniAppleCredentialManagerAttachVerifiedPassphrase(
+		    buf + acmOff, acmLen, secretPtr, secretLen);
+	}
+
 	rw_aks_wipe(resolvedPass, sizeof(resolvedPass));
 	rw_aks_wipe(buf, maxBuf);
 	IOFreeData(buf, maxBuf);
