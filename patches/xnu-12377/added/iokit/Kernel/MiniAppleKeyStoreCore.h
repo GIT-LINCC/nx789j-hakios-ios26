@@ -80,9 +80,10 @@
 #define RW_AKS_FIRST_TEMP_HANDLE    0x1000u     /* avoids collision with 0, isAcm(0/1), uid(501), secret lens */
 #define RW_AKS_ACM_HANDLE_SIZE      16u
 
-/* 23G90 aks_change_secret_opts (selector 0x0f) scalarInput[2] params bitmask */
-#define RW_AKS_CHANGE_PARAM_OLD_ACM 0x1u        /* bit 0: oldSecret is 16B ACM externalized handle */
-#define RW_AKS_CHANGE_PARAM_NEW_ACM 0x4u        /* bit 2: newSecret is 16B ACM externalized handle (and 23G90 keybagd ACM flag) */
+/* 23G90 aks_change_secret_opts (selector 0x0f) scalarInput[11] params bitmask (scalarInput[2] is slot!) */
+#define RW_AKS_CHANGE_PARAM_OLD_ACM   0x1u      /* bit 0: oldSecret is 16B ACM externalized handle / memento */
+#define RW_AKS_CHANGE_PARAM_NEW_ACM   0x4u      /* bit 2: newSecret is 16B ACM externalized handle (and 23G90 keybagd ACM flag) */
+#define RW_AKS_CHANGE_PARAM_EXTRA_OUT 0x8u      /* bit 3: extraOut != NULL (non-ACM metadata flag) */
 
 #define RW_AKS_ROOT_SIZE            32u
 #define RW_AKS_KW_OVERHEAD          8u
@@ -2344,13 +2345,31 @@ rw_aks_derive_new_secret_key(const struct RwAksEngine *eng, const uint8_t *newSe
 }
 
 /*
+ * Extract 23G90 aks_change_secret_opts (selector 0x0f) params bitmask from scalarInput[].
+ * 23G90 AppleKeyStore.framework::_aks_change_secret_with_kek sends 12 scalars:
+ *   [0]=handle, [1]=genOpt, [2]=slot (uint8_t: 0x00 in keybagd, 0xff in _aks_change_secret!),
+ *   [3..4]=oldPtr/oldLen, [5..6]=newPtr/newLen,
+ *   [7..10]=seKekPtr/seKekLen/wrappedKeyPtr/wrappedKeyLen, [11]=params.
+ * CRITICAL: NEVER read scalarInput[2] (slot) as params! Legacy <12-scalar calls have params=0.
+ */
+static inline uint64_t
+rw_aks_change_secret_extract_params(const uint64_t *scalars, uint32_t count)
+{
+	if (scalars == NULL || count < 12u) {
+		return 0u;
+	}
+	return scalars[11];
+}
+
+/*
  * Resolve 23G90 aks_change_secret_opts (selector 0x0f) oldSecret & newSecret from
- * the scalarInput[2] params bitmask:
- *   - bit 0 (0x1): oldSecret is a 16B ACM externalized handle.
+ * the scalarInput[11] params bitmask (scalarInput[2] is slot: 0x00 in keybagd, 0xff in _aks_change_secret):
+ *   - bit 0 (0x1): oldSecret is a 16B ACM externalized handle / memento.
  *   - bit 2 (0x4): newSecret is a 16B ACM externalized handle. In 23G90 keybagd
  *                  (KBChangeSystemNonSeSecret / KBChangeSystemSeSecret / changegeneration),
  *                  params=0x4 is also sent when both oldSecret and newSecret are 16B ACM
  *                  handles (with bit 0 clear because bit 0 marks memento recovery in keybagd).
+ *   - bit 3 (0x8): extraOut != NULL (non-ACM flag; ignored for ACM secret unwrapping).
  *
  * Security invariants:
  *   - When newIsAcm && rawNewLen > 0, newSecret MUST be an exact 16B ACM handle that

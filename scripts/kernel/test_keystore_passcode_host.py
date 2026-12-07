@@ -88,6 +88,7 @@ def run_static_checks() -> None:
         "messageClients(RW_AKS_MSG_FIRST_UNLOCK)",
         "RW_AKS_CHANGE_PARAM_OLD_ACM",
         "RW_AKS_CHANGE_PARAM_NEW_ACM",
+        "rw_aks_change_secret_extract_params",
         "oldIsAcm",
         "newIsAcm",
         "acmOldResolved",
@@ -99,6 +100,14 @@ def run_static_checks() -> None:
         "rw_aks_set_system_match_pending",
     ):
         assert tok in drv_txt, f"Missing required contract token {tok!r} in MiniAppleKeyStore.cpp"
+
+    # Wave 23b P0 guard: params MUST come from scalarInput[11] (NEVER scalarInput[2] which is slot!)
+    assert "rw_aks_change_secret_extract_params(" in core_code, "Missing rw_aks_change_secret_extract_params in Core.h"
+    assert "scalars[11]" in core_code, "rw_aks_change_secret_extract_params must read scalars[11]"
+    assert "params = args->scalarInput[2]" not in drv_code, "P0 regression: scalarInput[2] is slot, NEVER params!"
+    assert "rw_aks_change_secret_extract_params(args->scalarInput, args->scalarInputCount)" in drv_code, (
+        "handleChangeSecret must extract params via rw_aks_change_secret_extract_params"
+    )
 
     # Acyclic lock ordering guard: ACM handle resolution MUST occur strictly before gKdfLock / gAKSLock
     cs_start = drv_txt.index("AppleKeyStoreUserClient::handleChangeSecret(")
@@ -804,7 +813,7 @@ main(int argc, char **argv)
 		      rw_aks_try_passcode_sync(&engRo, (const uint8_t *)"pbk123", 6u, true, &changed, &first) == RW_AKS_RET_SUCCESS);
 	}
 
-	/* --- Test 10: Wave 23 23G90 params bitmask (0x0/0x1/0x4/0x5 + invalid/expired ACM + remove boundary) --- */
+	/* --- Test 10: Wave 23/23b 23G90 12-scalar layout (slot=scalar[2], params=scalar[11]) & ACM unwrapping --- */
 	{
 		struct MockAcmEntry {
 			bool    live;
@@ -836,6 +845,22 @@ main(int argc, char **argv)
 			return false;
 		};
 
+		/* Helper mirroring 23G90 AppleKeyStore.framework::_aks_change_secret_with_kek 12-scalar layout:
+		 * [0]=handle, [1]=genOpt, [2]=slot, [3..4]=old, [5..6]=new, [7..10]=kek/wrap, [11]=params */
+		auto make23g90Scalars = [](uint64_t handle, uint64_t genOpt, uint64_t slot,
+		                           uint64_t oldLen, uint64_t newLen, uint64_t params,
+		                           uint64_t scOut[12]) {
+			memset(scOut, 0, 12u * sizeof(uint64_t));
+			scOut[0]  = handle;
+			scOut[1]  = genOpt;
+			scOut[2]  = slot;
+			scOut[3]  = oldLen > 0u ? 0x100000ULL : 0u;
+			scOut[4]  = oldLen;
+			scOut[5]  = newLen > 0u ? 0x200000ULL : 0u;
+			scOut[6]  = newLen;
+			scOut[11] = params;
+		};
+
 		MockAcmTable tbl;
 		memset(&tbl, 0, sizeof(tbl));
 		tbl.entries[0].live = true;
@@ -854,98 +879,145 @@ main(int argc, char **argv)
 		uint8_t oldOut[RW_AKS_MAX_SECRET], newOut[RW_AKS_MAX_SECRET];
 		size_t oldLen = 0u, newLen = 0u;
 		bool oldIsAcm = false, acmOldResolved = false;
+		uint64_t sc[12];
 
-		/* 10a. params=0x0: raw old + raw new (zero ACM calls) */
+		/* 10.0 Wave 23b P0 scalarInput[11] vs scalarInput[2] (slot) extraction invariants */
+		make23g90Scalars(0u, 4u, 0x00u, 0u, 16u, 0x4u, sc);
+		CHECK("Wave 23b P0: KBChangeSystemNonSeSecret (slot=0x00, sc[11]=0x4) extracts params=0x4",
+		      rw_aks_change_secret_extract_params(sc, 12u) == 0x4u);
+		make23g90Scalars(0u, 0u, 0xffu, 6u, 6u, 0x0u, sc);
+		CHECK("Wave 23b P0: _aks_change_secret (slot=0xff, sc[11]=0x0) extracts params=0x0 (NEVER 0xff!)",
+		      rw_aks_change_secret_extract_params(sc, 12u) == 0x0u);
+		make23g90Scalars(0u, 0u, 0xffu, 6u, 6u, 0x5u, sc);
+		CHECK("Wave 23b P0: short count<12 (7 or 11 scalars) returns 0 (never misreads slot=0xff or OOB [11])",
+		      rw_aks_change_secret_extract_params(sc, 7u) == 0x0u &&
+		      rw_aks_change_secret_extract_params(sc, 11u) == 0x0u &&
+		      rw_aks_change_secret_extract_params(nullptr, 12u) == 0x0u);
+
+		/* 10a. Real 23G90 _aks_change_secret: slot=0xff, scalarInput[11]=0x0 -> raw+raw (zero ACM calls!) */
+		make23g90Scalars(0u, 0u, 0xffu, 6u, 6u, 0x0u, sc);
 		tbl.calls = 0u;
-		CHECK("params=0x0 raw+raw resolves verbatim without touching ACM",
-		      rw_aks_resolve_change_secrets(0x0u, (const uint8_t *)"rawold", 6u,
-		          (const uint8_t *)"rawnew", 6u, mockCopyAcm, &tbl,
+		CHECK("slot=0xff, sc[11]=0x0 raw+raw resolves verbatim without touching ACM (regression against slot=0xff)",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          (const uint8_t *)"rawold", 6u, (const uint8_t *)"rawnew", 6u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
 		      !oldIsAcm && !acmOldResolved && tbl.calls == 0u &&
 		      oldLen == 6u && memcmp(oldOut, "rawold", 6u) == 0 &&
 		      newLen == 6u && memcmp(newOut, "rawnew", 6u) == 0);
+		/* Also verify a 16-byte raw passphrase with slot=0xff, sc[11]=0x0 is NEVER treated as ACM */
+		const uint8_t raw16[16] = { '0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f' };
+		make23g90Scalars(0u, 0u, 0xffu, 16u, 16u, 0x0u, sc);
+		tbl.calls = 0u;
+		CHECK("slot=0xff, sc[11]=0x0 16B raw passcode is NEVER misclassified as ACM",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          raw16, 16u, raw16, 16u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      !oldIsAcm && tbl.calls == 0u && newLen == 16u && memcmp(newOut, raw16, 16u) == 0);
 
-		/* 10b. params=0x1: ACM old + raw new */
-		CHECK("params=0x1 unwraps old ACM handle and keeps new raw",
-		      rw_aks_resolve_change_secrets(0x1u, tbl.entries[0].handle, 16u,
-		          (const uint8_t *)"rawnew", 6u, mockCopyAcm, &tbl,
+		/* 10b. sc[11]=0x1 (slot=0x00): ACM old + raw new */
+		make23g90Scalars(0u, 4u, 0x00u, 16u, 6u, 0x1u, sc);
+		CHECK("slot=0x00, sc[11]=0x1 unwraps old ACM handle and keeps new raw",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          tbl.entries[0].handle, 16u, (const uint8_t *)"rawnew", 6u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
 		      oldIsAcm && acmOldResolved &&
 		      oldLen == 6u && memcmp(oldOut, "old123", 6u) == 0 &&
 		      newLen == 6u && memcmp(newOut, "rawnew", 6u) == 0);
-		CHECK("params=0x1 invalid old ACM marks acmOldResolved=false (enforced when hadPasscode)",
-		      rw_aks_resolve_change_secrets(0x1u, expiredHandle, 16u,
-		          (const uint8_t *)"rawnew", 6u, mockCopyAcm, &tbl,
+		CHECK("slot=0x00, sc[11]=0x1 invalid old ACM marks acmOldResolved=false (enforced when hadPasscode)",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          expiredHandle, 16u, (const uint8_t *)"rawnew", 6u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
 		      oldIsAcm && !acmOldResolved && oldLen == 0u);
 
-		/* 10c. params=0x4: turn-on (empty old + ACM new), mixed (raw old + ACM new), 23G90 dual-ACM, remove (newLen=0) */
-		CHECK("params=0x4 turn-on unwraps new ACM handle (never raw 16B handle!)",
-		      rw_aks_resolve_change_secrets(0x4u, nullptr, 0u,
-		          tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
+		/* 10c. Real 23G90 keybagd slot=0x00, sc[11]=0x4: turn-on, mixed, dual-ACM, remove (newLen=0) */
+		make23g90Scalars(0u, 4u, 0x00u, 0u, 16u, 0x4u, sc);
+		CHECK("slot=0x00, sc[11]=0x4 turn-on unwraps new ACM handle (never raw 16B handle!)",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          nullptr, 0u, tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
 		      !oldIsAcm && oldLen == 0u &&
 		      newLen == 6u && memcmp(newOut, "new789", 6u) == 0);
-		CHECK("params=0x4 mixed raw-old + ACM-new preserves raw old and unwraps new ACM",
-		      rw_aks_resolve_change_secrets(0x4u, (const uint8_t *)"old123", 6u,
-		          tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
+		make23g90Scalars(0u, 4u, 0x00u, 6u, 16u, 0x4u, sc);
+		CHECK("slot=0x00, sc[11]=0x4 mixed raw-old + ACM-new preserves raw old and unwraps new ACM",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          (const uint8_t *)"old123", 6u, tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
 		      !oldIsAcm && oldLen == 6u && memcmp(oldOut, "old123", 6u) == 0 &&
 		      newLen == 6u && memcmp(newOut, "new789", 6u) == 0);
-		CHECK("params=0x4 23G90 keybagd dual-ACM unwraps BOTH old and new live 16B handles",
-		      rw_aks_resolve_change_secrets(0x4u, tbl.entries[0].handle, 16u,
-		          tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
+		make23g90Scalars(0u, 4u, 0x00u, 16u, 16u, 0x4u, sc);
+		CHECK("slot=0x00, sc[11]=0x4 23G90 keybagd dual-ACM unwraps BOTH old and new live 16B handles",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          tbl.entries[0].handle, 16u, tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
 		      oldLen == 6u && memcmp(oldOut, "old123", 6u) == 0 &&
 		      newLen == 6u && memcmp(newOut, "new789", 6u) == 0);
-		CHECK("params=0x4 remove passcode boundary (newLen=0) succeeds cleanly",
-		      rw_aks_resolve_change_secrets(0x4u, tbl.entries[0].handle, 16u,
-		          nullptr, 0u, mockCopyAcm, &tbl,
+		make23g90Scalars(0u, 4u, 0x00u, 16u, 0u, 0x4u, sc);
+		CHECK("slot=0x00, sc[11]=0x4 remove passcode boundary (newLen=0) succeeds cleanly",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          tbl.entries[0].handle, 16u, nullptr, 0u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
 		      oldLen == 6u && memcmp(oldOut, "old123", 6u) == 0 && newLen == 0u);
+		/* Also sc[11]=0xc (0x4 | 0x8 extraOut!=NULL): still unwraps ACM cleanly */
+		make23g90Scalars(0u, 4u, 0x00u, 0u, 16u, 0xcu, sc);
+		CHECK("slot=0x00, sc[11]=0xc (ACM | extraOut) unwraps new ACM handle",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          nullptr, 0u, tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      newLen == 6u && memcmp(newOut, "new789", 6u) == 0);
 
-		/* 10d. params=0x4 FAIL-CLOSED on invalid / expired / wrong-length newSecret ACM handle */
+		/* 10d. slot=0x00, sc[11]=0x4 FAIL-CLOSED on invalid / expired / wrong-length newSecret ACM handle */
+		make23g90Scalars(0u, 4u, 0x00u, 6u, 16u, 0x4u, sc);
 		memset(oldOut, 0xaa, sizeof(oldOut));
 		memset(newOut, 0xbb, sizeof(newOut));
-		CHECK("params=0x4 expired/unknown newSecret ACM handle -> NOT_PERMITTED & buffers wiped",
-		      rw_aks_resolve_change_secrets(0x4u, (const uint8_t *)"old123", 6u,
-		          expiredHandle, 16u, mockCopyAcm, &tbl,
+		CHECK("slot=0x00, sc[11]=0x4 expired/unknown newSecret ACM handle -> NOT_PERMITTED & buffers wiped",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          (const uint8_t *)"old123", 6u, expiredHandle, 16u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_NOT_PERMITTED &&
 		      rw_aks_is_all_zero(oldOut, sizeof(oldOut)) && rw_aks_is_all_zero(newOut, sizeof(newOut)));
-		CHECK("params=0x4 short (6B) newSecret ACM handle -> NOT_PERMITTED",
-		      rw_aks_resolve_change_secrets(0x4u, nullptr, 0u,
-		          (const uint8_t *)"123456", 6u, mockCopyAcm, &tbl,
+		CHECK("slot=0x00, sc[11]=0x4 short (6B) newSecret ACM handle -> NOT_PERMITTED",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          nullptr, 0u, (const uint8_t *)"123456", 6u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_NOT_PERMITTED);
 		uint8_t longHandle[20];
 		memset(longHandle, 0x33, sizeof(longHandle));
-		CHECK("params=0x4 oversized (20B) newSecret ACM handle -> NOT_PERMITTED",
-		      rw_aks_resolve_change_secrets(0x4u, nullptr, 0u,
-		          longHandle, sizeof(longHandle), mockCopyAcm, &tbl,
+		CHECK("slot=0x00, sc[11]=0x4 oversized (20B) newSecret ACM handle -> NOT_PERMITTED",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          nullptr, 0u, longHandle, sizeof(longHandle), mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_NOT_PERMITTED);
 
-		/* 10e. params=0x5: ACM old + ACM new (valid, invalid new, invalid old, remove boundary) */
-		CHECK("params=0x5 unwraps BOTH old and new ACM handles",
-		      rw_aks_resolve_change_secrets(0x5u, tbl.entries[0].handle, 16u,
-		          tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
+		/* 10e. sc[11]=0x5 (slot=0x00): ACM old + ACM new (valid, invalid new, remove boundary) */
+		make23g90Scalars(0u, 4u, 0x00u, 16u, 16u, 0x5u, sc);
+		CHECK("slot=0x00, sc[11]=0x5 unwraps BOTH old and new ACM handles",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          tbl.entries[0].handle, 16u, tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
 		      oldIsAcm && acmOldResolved &&
 		      oldLen == 6u && memcmp(oldOut, "old123", 6u) == 0 &&
 		      newLen == 6u && memcmp(newOut, "new789", 6u) == 0);
-		CHECK("params=0x5 expired newSecret ACM handle -> fail-closed NOT_PERMITTED",
-		      rw_aks_resolve_change_secrets(0x5u, tbl.entries[0].handle, 16u,
-		          expiredHandle, 16u, mockCopyAcm, &tbl,
+		CHECK("slot=0x00, sc[11]=0x5 expired newSecret ACM handle -> fail-closed NOT_PERMITTED",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          tbl.entries[0].handle, 16u, expiredHandle, 16u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_NOT_PERMITTED);
-		CHECK("params=0x5 remove passcode boundary (newLen=0) allowed",
-		      rw_aks_resolve_change_secrets(0x5u, tbl.entries[0].handle, 16u,
-		          nullptr, 0u, mockCopyAcm, &tbl,
+		make23g90Scalars(0u, 4u, 0x00u, 16u, 0u, 0x5u, sc);
+		CHECK("slot=0x00, sc[11]=0x5 remove passcode boundary (newLen=0) allowed",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          tbl.entries[0].handle, 16u, nullptr, 0u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
 		      oldIsAcm && acmOldResolved && oldLen == 6u && newLen == 0u);
 
-		/* 10f. Unknown non-ACM params bits (0x2, 0x8) do not trigger ACM decoding */
+		/* 10f. Non-ACM params bits (0x8 extraOut, 0xa) with slot=0xff do not trigger ACM decoding */
+		make23g90Scalars(0u, 0u, 0xffu, 6u, 6u, 0x8u, sc);
 		tbl.calls = 0u;
-		CHECK("unknown non-ACM params=0xa treated as raw without ACM lookup",
-		      rw_aks_resolve_change_secrets(0xau, (const uint8_t *)"oldraw", 6u,
-		          (const uint8_t *)"newraw", 6u, mockCopyAcm, &tbl,
+		CHECK("slot=0xff, sc[11]=0x8 (extraOut only) treated as raw without ACM lookup",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          (const uint8_t *)"oldraw", 6u, (const uint8_t *)"newraw", 6u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      !oldIsAcm && tbl.calls == 0u && newLen == 6u && memcmp(newOut, "newraw", 6u) == 0);
+		make23g90Scalars(0u, 0u, 0xffu, 6u, 6u, 0xau, sc);
+		tbl.calls = 0u;
+		CHECK("slot=0xff, sc[11]=0xa treated as raw without ACM lookup",
+		      rw_aks_resolve_change_secrets(rw_aks_change_secret_extract_params(sc, 12u),
+		          (const uint8_t *)"oldraw", 6u, (const uint8_t *)"newraw", 6u, mockCopyAcm, &tbl,
 		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
 		      !oldIsAcm && tbl.calls == 0u && newLen == 6u && memcmp(newOut, "newraw", 6u) == 0);
 	}
@@ -1471,7 +1543,10 @@ def run_host_tests() -> None:
                 raise RuntimeError(f"{tag} TSan compilation failed with exit code {tres.returncode}")
             tenv = dict(os.environ)
             tenv["TSAN_OPTIONS"] = "halt_on_error=1"
-            trun = subprocess.run([str(tbin)], env=tenv, capture_output=True, text=True)
+            tsan_run_cmd = [str(tbin)]
+            if sys.platform.startswith("linux") and shutil.which("setarch"):
+                tsan_run_cmd = ["setarch", os.uname().machine, "-R", str(tbin)]
+            trun = subprocess.run(tsan_run_cmd, env=tenv, capture_output=True, text=True)
             print(f"      [{tag} TSan]", trun.stdout.strip())
             if trun.stderr.strip():
                 print(trun.stderr.strip(), file=sys.stderr)

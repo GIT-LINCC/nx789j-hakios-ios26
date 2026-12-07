@@ -1084,11 +1084,23 @@ main(void)
 			return rw_acm_copy_passphrase(&((CombinedEnv *)ctx)->acm, extHandle, extLen, outBuf, maxLen, outLen);
 		};
 
-		/* Full handleChangeSecret + kAKSSaveBag + kAKSSetSystem/kAKSUnloadBag simulator using real Core.h */
-		auto runChangeSecret23g90 = [&](uint64_t genOpt, uint64_t params,
-		                                const uint8_t *rawOld, size_t rawOldLen,
-		                                const uint8_t *rawNew, size_t rawNewLen,
-		                                uint32_t *tempHandleOut) -> int32_t {
+		/* Full 23G90 12-scalar handleChangeSecret + kAKSSaveBag + kAKSSetSystem/kAKSUnloadBag simulator using real Core.h:
+		 * sc[0]=handle, sc[1]=genOpt, sc[2]=slot (0x00 keybagd / 0xff _aks_change_secret),
+		 * sc[3..4]=oldPtr/oldLen, sc[5..6]=newPtr/newLen, sc[7..10]=kek/wrap, sc[11]=params */
+		auto runChangeSecret23g90Ex = [&](uint64_t genOpt, uint64_t slot, uint32_t scalarCount, uint64_t paramsIn11,
+		                                  const uint8_t *rawOld, size_t rawOldLen,
+		                                  const uint8_t *rawNew, size_t rawNewLen,
+		                                  uint32_t *tempHandleOut) -> int32_t {
+			uint64_t sc[12] = {};
+			sc[0]  = 0u;
+			sc[1]  = genOpt;
+			sc[2]  = slot;
+			sc[3]  = (uint64_t)(uintptr_t)rawOld;
+			sc[4]  = (uint64_t)rawOldLen;
+			sc[5]  = (uint64_t)(uintptr_t)rawNew;
+			sc[6]  = (uint64_t)rawNewLen;
+			sc[11] = paramsIn11;
+			uint64_t params = rw_aks_change_secret_extract_params(sc, scalarCount);
 			uint8_t oldSec[RW_AKS_MAX_SECRET], newSec[RW_AKS_MAX_SECRET];
 			size_t oldLen = 0u, newLen = 0u;
 			bool oldIsAcm = false, acmOldResolved = false;
@@ -1167,6 +1179,13 @@ main(void)
 			rw_aks_wipe(oldSec, sizeof(oldSec));
 			rw_aks_wipe(newSec, sizeof(newSec));
 			return rc;
+		};
+		auto runChangeSecret23g90 = [&](uint64_t genOpt, uint64_t params,
+		                                const uint8_t *rawOld, size_t rawOldLen,
+		                                const uint8_t *rawNew, size_t rawNewLen,
+		                                uint32_t *tempHandleOut) -> int32_t {
+			/* Real 23G90 keybagd always passes slot=0x00 in sc[2] and params in sc[11] (12 scalars) */
+			return runChangeSecret23g90Ex(genOpt, 0x00u, 12u, params, rawOld, rawOldLen, rawNew, rawNewLen, tempHandleOut);
 		};
 
 		auto makeAcmWithPass = [&](const char *pass, bool viaMcData, uint8_t hOut[16]) -> bool {
@@ -1303,6 +1322,28 @@ main(void)
 		      env.aks.record.hasPasscode == 0u &&
 		      rw_aks_lock_state(false, env.aks.locked, env.aks.damaged) == 3u,
 		    "T10.14 params=0x5 remove passcode (newLen=0) -> passwordless sls=3");
+
+		/* 10d. Wave 23b P0 negative regressions:
+		 *  - _aks_change_secret passes slot=0xff in sc[2] and params=0x0 in sc[11]: MUST stay raw!
+		 *  - Legacy 7-scalar call with sc[2]=0xff and sc[11]=0x4: MUST ignore both sc[2] & OOB sc[11]!
+		 *  - keybagd slot=0x00, sc[11]=0xc (0x4 | 0x8 extraOut): MUST unwrap ACM cleanly! */
+		CHECK(runChangeSecret23g90Ex(0u, 0xffu, 12u, 0x0u, nullptr, 0u, (const uint8_t *)"777777", 6u, nullptr) == RW_AKS_RET_SUCCESS &&
+		      env.aks.record.hasPasscode == 1u &&
+		      rw_aks_try_passcode_sync(&env.aks, (const uint8_t *)"777777", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS,
+		    "T10.15 Wave 23b P0: _aks_change_secret (slot=0xff, sc[11]=0x0) sets raw passcode 777777 without ACM rejection");
+		CHECK(runChangeSecret23g90Ex(0u, 0xffu, 7u, 0x4u, (const uint8_t *)"777777", 6u, (const uint8_t *)"888888", 6u, nullptr) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_try_passcode_sync(&env.aks, (const uint8_t *)"888888", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS,
+		    "T10.16 Wave 23b P0: legacy 7-scalar call (slot=0xff) ignores sc[2] and out-of-range sc[11]");
+		uint8_t h999[16];
+		CHECK(makeAcmWithPass("999999", true, h999) &&
+		      runChangeSecret23g90Ex(4u, 0x00u, 12u, 0xcu, (const uint8_t *)"888888", 6u, h999, 16u, &th) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_change_secret_activate(&env.aks, th, &c, &f, nullptr, nullptr) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_try_passcode_sync(&env.aks, h999, 16u, false, nullptr, nullptr) == RW_AKS_RET_NOT_READABLE &&
+		      rw_aks_try_passcode_sync(&env.aks, (const uint8_t *)"999999", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS,
+		    "T10.17 Wave 23b P0: keybagd (slot=0x00, sc[11]=0xc) unwraps ACM 999999 and rejects raw 16B handle");
+		CHECK(runChangeSecret23g90Ex(0u, 0xffu, 12u, 0x0u, (const uint8_t *)"999999", 6u, nullptr, 0u, nullptr) == RW_AKS_RET_SUCCESS &&
+		      env.aks.record.hasPasscode == 0u,
+		    "T10.18 Wave 23b P0: _aks_change_secret (slot=0xff, sc[11]=0x0) removes raw passcode cleanly");
 	}
 
 	CHECK(env.allocs == env.frees, "T11.1 zero heap leak (allocs == frees)");
@@ -1433,11 +1474,14 @@ int main(void) {
 				}
 			}
 
-			/* Strictly resolve ACM handle BEFORE acquiring kdfLock / aksLock! */
+			/* Strictly resolve ACM handle BEFORE acquiring kdfLock / aksLock using 23G90 12-scalar layout! */
+			uint64_t sc12[12] = {};
+			sc12[0] = 0u; sc12[1] = 4u; sc12[2] = 0x00u; sc12[11] = 0x4u;
 			uint8_t oSec[RW_AKS_MAX_SECRET], nSec[RW_AKS_MAX_SECRET];
 			size_t oLen = 0u, nLen = 0u;
 			bool oAcm = false, oRes = false;
-			int32_t rrc = rw_aks_resolve_change_secrets(0x4u, h, 16u, h, 16u,
+			int32_t rrc = rw_aks_resolve_change_secrets(
+			    rw_aks_change_secret_extract_params(sc12, 12u), h, 16u, h, 16u,
 			    ts_copy_acm, &env, oSec, &oLen, &oAcm, &oRes, nSec, &nLen);
 			if (rrc != RW_AKS_RET_SUCCESS || nLen != 6u || std::memcmp(nSec, "246810", 6u) != 0) {
 				fails++; break;
@@ -1561,6 +1605,8 @@ def static_audit() -> None:
     assert "MiniAppleKeyStoreVerifyPasscodeKernel" in ks_cpp
     assert "MiniAppleKeyStoreQueryStateKernel" in ks_cpp
     assert "RW_AKS_CHANGE_PARAM_OLD_ACM" in ks_cpp and "RW_AKS_CHANGE_PARAM_NEW_ACM" in ks_cpp
+    assert "rw_aks_change_secret_extract_params(args->scalarInput, args->scalarInputCount)" in ks_cpp
+    assert "params = args->scalarInput[2]" not in ks_cpp, "P0 regression: scalarInput[2] is slot, NEVER params!"
     assert "rw_aks_resolve_change_secrets" in ks_cpp
     assert "rw_aks_change_secret_stage" in ks_cpp
     assert "rw_aks_change_secret_activate" in ks_cpp
@@ -1623,7 +1669,10 @@ def main() -> None:
                 subprocess.run([cxx, *tflags, str(tsrc), "-o", str(texe)], check=True)
                 tenv = os.environ.copy()
                 tenv["TSAN_OPTIONS"] = "halt_on_error=1"
-                tr = subprocess.run([str(texe)], env=tenv, capture_output=True, text=True)
+                tsan_run_cmd = [str(texe)]
+                if sys.platform.startswith("linux") and shutil.which("setarch"):
+                    tsan_run_cmd = ["setarch", os.uname().machine, "-R", str(texe)]
+                tr = subprocess.run(tsan_run_cmd, env=tenv, capture_output=True, text=True)
                 if tr.stdout:
                     print(f"[{tag} TSan] {tr.stdout.strip()}")
                 if tr.stderr:

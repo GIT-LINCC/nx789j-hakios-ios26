@@ -660,13 +660,17 @@ AppleKeyStoreUserClient::handleVerify(IOExternalMethodArguments *args, bool *cha
 
 /*
  * Selector 15 (kAKSChangeSecretOpts):
- *   23G90 keybagd KBChangeSystemNonSeSecret / KBChangeSystemSecret:
- *     scalarInput[0]=handle, [1]=genOpt (4=two-phase, 0=single-phase),
- *     [2]=params bitmask (bit 0 / 0x1 = oldSecret is 16B ACM handle,
- *     bit 2 / 0x4 = newSecret is 16B ACM handle & 23G90 keybagd ACM flag),
+ *   23G90 AppleKeyStore.framework::_aks_change_secret_with_kek & keybagd KBChangeSystemNonSeSecret:
+ *     scalarInput[0]=handle (0=system bag), [1]=genOpt (4=two-phase, 0=single-phase),
+ *     [2]=slot (uint8_t: 0x00 in KBChangeSystemNonSeSecret, 0xff in _aks_change_secret!),
  *     [3..4]=oldPtr/oldLen, [5..6]=newPtr/newLen,
- *     [7..11]=seKekPtr/seKekLen/wrappedKeyPtr/wrappedKeyLen/flag (unused on Non-SE).
+ *     [7..10]=seKekPtr/seKekLen/wrappedKeyPtr/wrappedKeyLen (unused on Non-SE),
+ *     [11]=params bitmask (bit 0 / 0x1 = oldSecret is 16B ACM handle / memento,
+ *     bit 2 / 0x4 = newSecret is 16B ACM handle & 23G90 keybagd ACM flag,
+ *     bit 3 / 0x8 = extraOut != NULL).
  *   CRITICAL 23G90 two-phase safety invariants:
+ *     - NEVER read scalarInput[2] (slot) as params! Extract params strictly from
+ *       scalarInput[11] when scalarInputCount >= 12 (0 otherwise).
  *     - NEVER hash a 16B ACM handle as a raw passcode: when newIsAcm && newLen > 0,
  *       fail closed with kIOReturnNotPermitted if ACM unwrap fails.
  *     - When genOpt != 0, Stage 1 ONLY stages candidate state in gKS.pending under a
@@ -691,7 +695,8 @@ AppleKeyStoreUserClient::handleChangeSecret(IOExternalMethodArguments *args, boo
 	}
 	uint64_t reqHandle = args->scalarInput[0];
 	uint64_t genOpt = args->scalarInput[1];
-	uint64_t params = args->scalarInput[2];
+	uint64_t slot = args->scalarInput[2];
+	uint64_t params = rw_aks_change_secret_extract_params(args->scalarInput, args->scalarInputCount);
 	bool oldIsAcm = ((params & RW_AKS_CHANGE_PARAM_OLD_ACM) != 0u);
 	bool newIsAcm = ((params & RW_AKS_CHANGE_PARAM_NEW_ACM) != 0u);
 	bool acmOldResolved = false;
@@ -833,13 +838,13 @@ AppleKeyStoreUserClient::handleChangeSecret(IOExternalMethodArguments *args, boo
 	if (ret != kIOReturnSuccess) {
 		args->scalarOutputCount = 0;
 	} else if (genOpt != 0u) {
-		IOLog("MiniAppleKeyStore: two-phase passcode %s staged (tempHandle=%u, params=0x%llx, kdf=%ums)\n",
+		IOLog("MiniAppleKeyStore: two-phase passcode %s staged (tempHandle=%u, slot=0x%llx, params=0x%llx, kdf=%ums)\n",
 		    newLen == 0u ? (hadPasscode ? "remove" : "unchanged-none") : (hadPasscode ? "change" : "set"),
-		    stagedHandle, (unsigned long long)params, newKdfMs);
+		    stagedHandle, (unsigned long long)slot, (unsigned long long)params, newKdfMs);
 	} else {
-		IOLog("MiniAppleKeyStore: passcode %s (gen=%llu, params=0x%llx, kdf=%ums)\n",
+		IOLog("MiniAppleKeyStore: passcode %s (gen=%llu, slot=0x%llx, params=0x%llx, kdf=%ums)\n",
 		    newLen == 0u ? (hadPasscode ? "removed" : "unchanged-none") : (hadPasscode ? "changed" : "set"),
-		    (unsigned long long)newGen, (unsigned long long)params, newKdfMs);
+		    (unsigned long long)newGen, (unsigned long long)slot, (unsigned long long)params, newKdfMs);
 	}
 	return ret;
 }
