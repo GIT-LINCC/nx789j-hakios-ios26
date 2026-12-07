@@ -1391,16 +1391,122 @@ def _natural_wave_sort_key(label: str) -> Tuple[Tuple[int, Any], ...]:
     return tuple((0, int(tok)) if tok.isdigit() else (1, tok.lower()) for tok in parts if tok != "")
 
 
-def discover_trend_snapshots(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
-    """Recursively discover valid Sensors/ARKit wave snapshots or signed bundle verdicts in natural wave order."""
+def _canonical_wave_key(label: str) -> str:
+    """Canonical wave key for same-wave dual-source dedup (`V58_wave07` == `v58-wave7`)."""
+    s = re.sub(r"[\s_]+", "-", str(label or "").strip().lower())
+    s = re.sub(r"\d+", lambda m: str(int(m.group(0))), s)
+    return s
+
+
+def _load_single_trend_input(
+    path: pathlib.Path,
+    label_override: Optional[str] = None,
+    *,
+    verify_signed_inputs: bool = False,
+    audit_meta: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Load one `--trend` input (flat JSON or signed bundle dir / verdict.json) with optional 7-gate pre-verification."""
+    if audit_meta is not None:
+        audit_meta.setdefault("signed_inputs_verified", 0)
+        audit_meta.setdefault("dedup_dropped", 0)
+        audit_meta.setdefault("input_integrity_errors", [])
+
+    bdir: Optional[pathlib.Path] = None
+    vpath = path
+    if path.is_dir() and not path.is_symlink():
+        bdir = path
+        vpath = path / "verdict.json"
+    elif path.is_file() and not path.is_symlink() and path.name == "verdict.json":
+        if (path.parent / "bundle_manifest.json").exists() or (path.parent / "SHA256SUMS.txt").exists():
+            bdir = path.parent
+
+    if bdir is not None and verify_signed_inputs:
+        vres = verify_sensors_bundle(bdir, require_pass=False)
+        if not vres.get("overall_pass"):
+            top = (vres.get("failures") or ["bundle_verify_failed"])[0]
+            err = f"SIGNED_INPUT_TAMPERED:{bdir.name}({top})"
+            if audit_meta is not None:
+                audit_meta["input_integrity_errors"].append(err)
+            raise ValueError(err)
+        if audit_meta is not None:
+            audit_meta["signed_inputs_verified"] += 1
+
+    obj = json.loads(vpath.read_text(encoding="utf-8"))
+    lbl = label_override or ""
+    if not lbl and bdir is not None:
+        mp = bdir / "bundle_manifest.json"
+        if mp.is_file() and not mp.is_symlink():
+            try:
+                mobj = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(mobj, dict) and str(mobj.get("wave_name") or "").strip():
+                    lbl = str(mobj["wave_name"]).strip()
+            except Exception:
+                pass
+        if not lbl:
+            lbl = bdir.name
+    if not lbl:
+        lbl = str(obj.get("wave_name") or vpath.stem).strip() or vpath.stem
+    return lbl, obj
+
+
+def discover_trend_snapshots(
+    trend_dir: pathlib.Path,
+    *,
+    verify_signed_inputs: bool = False,
+    audit_meta: Optional[Dict[str, Any]] = None,
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Recursively discover valid Sensors/ARKit wave snapshots or signed bundle verdicts in natural wave order.
+
+    Same-wave dual-source dedup strictly prefers verified signed bundles (priority=2) over flat JSON (priority=1).
+    When `verify_signed_inputs=True`, every signed bundle under `trend_dir` undergoes 7-gate `verify_sensors_bundle()`
+    first; any 1-byte tamper / corrupt manifest fails closed (`SIGNED_INPUT_TAMPERED`) and NEVER falls back to flat JSON.
+    """
     if not trend_dir.is_dir() or trend_dir.is_symlink():
         raise ValueError(f"--trend-dir is not a valid directory: {trend_dir}")
     valid_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
-    found: List[Tuple[Tuple[Tuple[int, Any], ...], str, str, Dict[str, Any]]] = []
+    meta: Dict[str, Any] = audit_meta if audit_meta is not None else {}
+    meta.setdefault("signed_inputs_verified", 0)
+    meta.setdefault("dedup_dropped", 0)
+    meta.setdefault("input_integrity_errors", [])
+
+    # 1. Discover every signed bundle directory first so missing/corrupt verdict.json cannot be silently skipped.
+    bundle_dirs: List[pathlib.Path] = []
+    seen_bdirs: set[pathlib.Path] = set()
+    for marker in ("bundle_manifest.json", "SHA256SUMS.txt"):
+        for mp in sorted(trend_dir.rglob(marker)):
+            if not mp.is_file() or mp.is_symlink():
+                continue
+            bd = mp.parent
+            if bd.is_symlink() or bd in seen_bdirs:
+                continue
+            seen_bdirs.add(bd)
+            bundle_dirs.append(bd)
+
+    tampered_bundle_dirs: set[pathlib.Path] = set()
+    verified_bundle_dirs: set[pathlib.Path] = set()
+    for bd in sorted(bundle_dirs, key=lambda p: p.as_posix()):
+        if verify_signed_inputs:
+            vres = verify_sensors_bundle(bd, require_pass=False)
+            if not vres.get("overall_pass"):
+                top = (vres.get("failures") or ["bundle_verify_failed"])[0]
+                meta["input_integrity_errors"].append(f"SIGNED_INPUT_TAMPERED:{bd.name}({top})")
+                tampered_bundle_dirs.add(bd)
+            else:
+                verified_bundle_dirs.add(bd)
+                meta["signed_inputs_verified"] += 1
+        else:
+            verified_bundle_dirs.add(bd)
+
+    # 2. Collect candidate wave snapshots (priority=2 for signed bundle verdict.json, priority=1 for flat JSON).
+    # Tuple: (priority, natural_key, posix_path, label, obj)
+    by_wave: Dict[str, Tuple[int, Tuple[Tuple[int, Any], ...], str, str, Dict[str, Any]]] = {}
     for fp in sorted(trend_dir.rglob("*.json")):
         if not fp.is_file() or fp.is_symlink():
             continue
         if fp.name in ("bundle_manifest.json",) or fp.name.endswith("_SEALED_KEY.json"):
+            continue
+        is_bundle_verdict = (fp.name == "verdict.json") and (fp.parent in seen_bdirs)
+        if is_bundle_verdict and fp.parent in tampered_bundle_dirs:
             continue
         try:
             obj = json.loads(fp.read_text(encoding="utf-8"))
@@ -1409,7 +1515,7 @@ def discover_trend_snapshots(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[st
         if not isinstance(obj, dict) or str(obj.get("schema") or "") not in valid_schemas:
             continue
         lbl = ""
-        if fp.name == "verdict.json":
+        if is_bundle_verdict:
             mp = fp.parent / "bundle_manifest.json"
             if mp.is_file() and not mp.is_symlink():
                 try:
@@ -1422,22 +1528,38 @@ def discover_trend_snapshots(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[st
                 lbl = fp.parent.name
         if not lbl:
             lbl = str(obj.get("wave_name") or fp.stem).strip() or fp.stem
-        found.append((_natural_wave_sort_key(lbl), fp.as_posix(), lbl, obj))
-    found.sort(key=lambda item: (item[0], item[1]))
-    return [(item[2], item[3]) for item in found]
+        prio = 2 if is_bundle_verdict else 1
+        wkey = _canonical_wave_key(lbl)
+        cand = (prio, _natural_wave_sort_key(lbl), fp.as_posix(), lbl, obj)
+        prev = by_wave.get(wkey)
+        if prev is None:
+            by_wave[wkey] = cand
+        else:
+            meta["dedup_dropped"] += 1
+            if prio > prev[0] or (prio == prev[0] and cand[2] < prev[2]):
+                by_wave[wkey] = cand
+
+    ordered = sorted(by_wave.values(), key=lambda item: (item[1], item[2]))
+    return [(item[3], item[4]) for item in ordered]
 
 
 def compute_sensors_trend(
     entries: Sequence[Tuple[str, Dict[str, Any]]],
     label: str = "trend",
+    *,
+    verify_signed_inputs: bool = False,
+    signed_inputs_verified: int = 0,
+    dedup_dropped: int = 0,
+    input_integrity_errors: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Build chronological multi-wave Sensors/Compass/ARKit evolution ledger (`nx789j.sensors_arkit.trend.v1`).
 
-    Fail-closed on any safety breach (non-readonly / LUN 5 / PII), verdict regression (PASS->FAIL),
-    SUID loss, QMI/bad/tx_err/ovf growth, dark-standby violation, or final wave FAIL.
-    Allows healthy recovery transitions (e.g. v58-w6 Measure FAIL -> v58-w8 Measure PASS -> IMPROVED).
+    Fail-closed on any safety breach (non-readonly / LUN 5 / PII), signed-input integrity error,
+    verdict regression (PASS->FAIL), SUID loss, QMI/bad/tx_err/ovf growth, dark-standby violation,
+    or final wave FAIL. Allows healthy recovery transitions (e.g. v58-w6 Measure FAIL -> v58-w8 Measure PASS).
     """
-    if len(entries) < 2:
+    integ_errs = list(input_integrity_errors or [])
+    if len(entries) < 2 and not integ_errs:
         raise ValueError(f"--trend requires at least 2 chronological wave reports, got {len(entries)}")
 
     points: List[Dict[str, Any]] = []
@@ -1453,6 +1575,9 @@ def compute_sensors_trend(
     def add_reg(code: str, detail: str) -> None:
         regressions.append({"code": code, "detail": detail})
         blocking.append(f"{code}: {detail}")
+
+    for ierr in integ_errs:
+        add_reg("SIGNED_INPUT_TAMPERED", ierr)
 
     for idx, (wave_lbl, obj) in enumerate(entries):
         if not isinstance(obj, dict):
@@ -1546,19 +1671,35 @@ def compute_sensors_trend(
             "step_status": step_status,
         })
 
-    if not points[-1]["overall_pass"]:
+    if points and not points[-1]["overall_pass"]:
         add_reg("TREND_LATEST_WAVE_FAILED", f"latest wave {points[-1]['wave']} verdict={points[-1]['verdict']}")
+    elif not points:
+        add_reg("TREND_LATEST_WAVE_FAILED", "no valid waves survived signed-input verification")
 
     # Structured check entries
     checks.append({"name": "trend_min_2_waves", "ok": len(points) >= 2, "detail": f"waves={len(points)}"})
     checks.append({"name": "trend_zero_safety_breaches", "ok": safety_breaches == 0, "detail": f"breaches={safety_breaches}"})
-    checks.append({"name": "trend_latest_wave_pass", "ok": points[-1]["overall_pass"], "detail": f"latest={points[-1]['wave']}({points[-1]['verdict']})"})
+    checks.append({
+        "name": "trend_latest_wave_pass",
+        "ok": bool(points and points[-1]["overall_pass"]),
+        "detail": f"latest={points[-1]['wave']}({points[-1]['verdict']})" if points else "latest=none",
+    })
     checks.append({"name": "trend_zero_regressions", "ok": len(regressions) == 0, "detail": f"regressions={len(regressions)} improvements={len(improvements)}"})
+    if verify_signed_inputs or integ_errs:
+        checks.append({
+            "name": "trend_signed_inputs_integrity",
+            "ok": len(integ_errs) == 0,
+            "detail": (
+                f"verified_bundles={signed_inputs_verified} dedup_dropped={dedup_dropped}"
+                if not integ_errs
+                else f"tampered={len(integ_errs)} ({integ_errs[0]})"
+            ),
+        })
 
-    net_delta = points[-1]["checks_passed"] - points[0]["checks_passed"]
+    net_delta = (points[-1]["checks_passed"] - points[0]["checks_passed"]) if len(points) >= 2 else 0
     waves_pass = sum(1 for pt in points if pt["overall_pass"])
     waves_fail = len(points) - waves_pass
-    overall_pass = len(regressions) == 0 and safety_breaches == 0 and points[-1]["overall_pass"]
+    overall_pass = len(points) >= 2 and len(regressions) == 0 and len(integ_errs) == 0 and safety_breaches == 0 and points[-1]["overall_pass"]
     c_pass = sum(1 for c in checks if c["ok"])
     c_fail = len(checks) - c_pass
     return {
@@ -1577,6 +1718,9 @@ def compute_sensors_trend(
         "checks_failed": c_fail,
         "net_assertions_delta": net_delta,
         "total_safety_breaches_ever": safety_breaches,
+        "signed_inputs_verified": signed_inputs_verified,
+        "dedup_dropped": dedup_dropped,
+        "input_integrity_errors": integ_errs,
         "blocking_reasons": blocking,
         "regressions": regressions,
         "improvements": improvements,
@@ -1672,6 +1816,71 @@ def run_offline_trend_suite() -> Dict[str, Any]:
         neg_guards[name] = "CAUGHT" if caught else "MISSED"
         if not caught:
             failures.append(f"trend negative {name} was NOT caught!")
+
+    # Dual-source signed-preferred dedup & 7-gate --verify-signed-inputs tamper guard
+    with tempfile.TemporaryDirectory(prefix="sensors_trend_dedup_") as td:
+        tdp = pathlib.Path(td)
+        clean_dir = tdp / "clean_dual"
+        clean_dir.mkdir()
+        (clean_dir / "v58-wave6.json").write_text(json.dumps(w6_meas_fail), encoding="utf-8", newline="\n")
+        # Deliberately plant a stale flat JSON for v58-wave7 alongside a verified signed bundle for v58-wave7
+        (clean_dir / "v58-wave7.json").write_text(json.dumps(w6_meas_fail), encoding="utf-8", newline="\n")
+        export_sensors_bundle(w7_dark, clean_dir / "bundle_w7", wave_name="v58-wave7")
+        export_sensors_bundle(w8_meas_pass, clean_dir / "bundle_w8", wave_name="v58-wave8")
+
+        meta_ok: Dict[str, Any] = {}
+        ent_ok = discover_trend_snapshots(clean_dir, verify_signed_inputs=True, audit_meta=meta_ok)
+        r_dedup = compute_sensors_trend(
+            ent_ok,
+            label="trend_dir_signed_dedup_verified",
+            verify_signed_inputs=True,
+            signed_inputs_verified=meta_ok.get("signed_inputs_verified", 0),
+            dedup_dropped=meta_ok.get("dedup_dropped", 0),
+            input_integrity_errors=meta_ok.get("input_integrity_errors", []),
+        )
+        dedup_ok = (
+            r_dedup["overall_pass"]
+            and r_dedup["waves"] == ["v58-wave6", "v58-wave7", "v58-wave8"]
+            and r_dedup["signed_inputs_verified"] == 2
+            and r_dedup["dedup_dropped"] == 1
+        )
+        assertions_total += r_dedup["checks_passed"] + r_dedup["checks_failed"]
+        scenarios_out["trend_dir_signed_dedup_verified"] = {
+            "verdict": r_dedup["verdict"],
+            "checks": r_dedup["checks_passed"],
+            "waves": r_dedup["wave_count"],
+            "signed_verified": r_dedup["signed_inputs_verified"],
+            "dedup_dropped": r_dedup["dedup_dropped"],
+        }
+        if not dedup_ok:
+            failures.append(f"trend_dir_signed_dedup_verified failed: {r_dedup}")
+
+        # Negative guard: 1-byte tamper in signed bundle_w7 must fail closed (NEVER fall back to flat v58-wave7.json!)
+        tamper_dir = tdp / "tamper_dual"
+        tamper_dir.mkdir()
+        (tamper_dir / "v58-wave6.json").write_text(json.dumps(w6_meas_fail), encoding="utf-8", newline="\n")
+        (tamper_dir / "v58-wave7.json").write_text(json.dumps(w7_dark), encoding="utf-8", newline="\n")
+        export_sensors_bundle(w7_dark, tamper_dir / "bundle_w7", wave_name="v58-wave7")
+        export_sensors_bundle(w8_meas_pass, tamper_dir / "bundle_w8", wave_name="v58-wave8")
+        vraw = bytearray((tamper_dir / "bundle_w7" / "report.html").read_bytes())
+        vraw[-2] ^= 0x20
+        (tamper_dir / "bundle_w7" / "report.html").write_bytes(bytes(vraw))
+
+        meta_bad: Dict[str, Any] = {}
+        ent_bad = discover_trend_snapshots(tamper_dir, verify_signed_inputs=True, audit_meta=meta_bad)
+        r_tbad = compute_sensors_trend(
+            ent_bad,
+            label="trend_reg_tampered_signed_bundle",
+            verify_signed_inputs=True,
+            signed_inputs_verified=meta_bad.get("signed_inputs_verified", 0),
+            dedup_dropped=meta_bad.get("dedup_dropped", 0),
+            input_integrity_errors=meta_bad.get("input_integrity_errors", []),
+        )
+        assertions_total += r_tbad["checks_passed"] + r_tbad["checks_failed"]
+        tamper_caught = (not r_tbad["overall_pass"]) and any("SIGNED_INPUT_TAMPERED" in b for b in r_tbad["blocking_reasons"])
+        neg_guards["trend_reg_tampered_signed_bundle"] = "CAUGHT" if tamper_caught else "MISSED"
+        if not tamper_caught:
+            failures.append(f"trend negative trend_reg_tampered_signed_bundle was NOT caught: {r_tbad}")
 
     c_fail = len(failures)
     return {
@@ -2525,7 +2734,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), type=pathlib.Path, help="Read-only cross-wave regression comparison (exit 2 on regression)")
     p.add_argument("--trend", nargs="+", metavar="[LABEL=]JSON", help="Read-only chronological multi-wave trend ledger (exit 2 on regression)")
-    p.add_argument("--trend-dir", type=pathlib.Path, default=None, help="Recursively discover wave JSON / signed bundle verdicts in natural wave order for --trend")
+    p.add_argument("--trend-dir", type=pathlib.Path, default=None, help="Recursively discover wave JSON / signed bundle verdicts in natural wave order for --trend (signed bundles preferred on same-wave dedup)")
+    p.add_argument("--verify-signed-inputs", action="store_true", help="With --trend / --trend-dir, enforce 7-gate verify_sensors_bundle() pre-verification on all signed bundles (fail-closed RC=2 on any tamper)")
     p.add_argument("--csv-out", type=pathlib.Path, default=None, help="Write RFC-4180 pure-LF CSV evolution ledger (for --trend / --trend-dir / trend-all)")
     p.add_argument("--verify-bundle", type=pathlib.Path, default=None, help="Read-only 7-check anti-tamper audit of a signed bundle dir (exit 2 on fail)")
     p.add_argument("--export-bundle", type=pathlib.Path, default=None, help="Export self-contained pure-LF signed archive bundle (verdict/HTML/MD/manifest/SHA256SUMS.txt)")
@@ -2569,14 +2779,50 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise ValueError("--trend / --trend-dir cannot be combined with --com7 / --com7-series / --compare")
             exit_code_on_fail = 2
             if args.trend_dir is not None:
-                entries = discover_trend_snapshots(args.trend_dir)
-                report = compute_sensors_trend(entries, label=f"trend-dir:{args.trend_dir.name}")
+                audit_meta: Dict[str, Any] = {}
+                entries = discover_trend_snapshots(
+                    args.trend_dir,
+                    verify_signed_inputs=args.verify_signed_inputs,
+                    audit_meta=audit_meta,
+                )
+                report = compute_sensors_trend(
+                    entries,
+                    label=f"trend-dir:{args.trend_dir.name}",
+                    verify_signed_inputs=args.verify_signed_inputs,
+                    signed_inputs_verified=audit_meta.get("signed_inputs_verified", 0),
+                    dedup_dropped=audit_meta.get("dedup_dropped", 0),
+                    input_integrity_errors=audit_meta.get("input_integrity_errors", []),
+                )
             else:
+                audit_meta = {}
                 entries = []
                 for spec in args.trend:
-                    lbl, fp = _parse_labeled_trend_arg(spec)
-                    entries.append((lbl, json.loads(fp.read_text(encoding="utf-8"))))
-                report = compute_sensors_trend(entries, label="trend")
+                    lbl_ov = None
+                    if "=" in spec:
+                        lpart, rpart = spec.split("=", 1)
+                        if lpart.strip() and rpart.strip():
+                            lbl_ov = lpart.strip()
+                            fp = pathlib.Path(rpart.strip())
+                        else:
+                            fp = pathlib.Path(spec)
+                    else:
+                        fp = pathlib.Path(spec)
+                    entries.append(
+                        _load_single_trend_input(
+                            fp,
+                            label_override=lbl_ov,
+                            verify_signed_inputs=args.verify_signed_inputs,
+                            audit_meta=audit_meta,
+                        )
+                    )
+                report = compute_sensors_trend(
+                    entries,
+                    label="trend",
+                    verify_signed_inputs=args.verify_signed_inputs,
+                    signed_inputs_verified=audit_meta.get("signed_inputs_verified", 0),
+                    dedup_dropped=audit_meta.get("dedup_dropped", 0),
+                    input_integrity_errors=audit_meta.get("input_integrity_errors", []),
+                )
         elif args.compare is not None:
             if args.com7 or args.com7_series is not None:
                 raise ValueError("--compare cannot be combined with --com7 / --com7-series")

@@ -733,15 +733,17 @@ rw_compass_compute_device_motion(struct rw_compass_state *st, bool want_true_nor
     struct rw_cm_device_motion_arg *out_dm, struct rw_cm_device_motion_internal_arg *out_int)
 {
 	struct rw_cl_client_heading ch;
+	double r_flat[9];
 	double r[3][3];
 	double hdeg;
 
 	if (st == NULL || out_dm == NULL || out_int == NULL) {
 		return false;
 	}
-	if (!rw_compass_compute_heading_ex(st, RW_CL_ORIENT_PORTRAIT, 0.0, &ch, &r[0][0])) {
+	if (!rw_compass_compute_heading_ex(st, RW_CL_ORIENT_PORTRAIT, 0.0, &ch, r_flat)) {
 		return false;
 	}
+	memcpy(r, r_flat, sizeof(r));
 	hdeg = (want_true_north && ch.trueHeading >= 0.0) ? ch.trueHeading : ch.magneticHeading;
 	memset(out_dm, 0, sizeof(*out_dm));
 	out_dm->quaternion = rw_compass_rot_to_quat(r);

@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import platform
 import py_compile
 import re
 import shutil
@@ -38,16 +39,37 @@ FLEET_PY = REPO / "scripts/cam_eval/fleet_dashboard.py"
 THIS_PY = Path(__file__).resolve()
 
 
+def pick_host_compilers() -> list[tuple[str, str]]:
+    """Discover available host C compilers (preferring both clang-18/clang and gcc for dual-compiler cross-checks)."""
+    found: list[tuple[str, str]] = []
+    seen_real: set[str] = set()
+    for group in (
+        ("clang-18", ("/usr/bin/clang-18", "clang-18", "/usr/bin/clang", "clang")),
+        ("gcc", ("/usr/bin/gcc", "gcc")),
+    ):
+        glabel, cands = group
+        for cand in cands:
+            resolved = cand if (cand.startswith("/") and Path(cand).is_file()) else shutil.which(cand)
+            if not resolved:
+                continue
+            real = str(Path(resolved).resolve())
+            if real in seen_real:
+                continue
+            seen_real.add(real)
+            lbl = Path(resolved).name if glabel.startswith("clang") else "gcc"
+            found.append((lbl, resolved))
+            break
+    if not found:
+        cc = shutil.which("cc") or ("/usr/bin/cc" if Path("/usr/bin/cc").is_file() else None)
+        if cc:
+            found.append(("cc", cc))
+    if not found:
+        raise RuntimeError("No host C compiler found")
+    return found
+
+
 def pick_host_cc() -> str:
-    for cand in ("/usr/bin/clang", "/usr/bin/gcc", "/usr/bin/cc", "clang", "gcc", "cc"):
-        if cand.startswith("/"):
-            if Path(cand).is_file():
-                return cand
-            continue
-        found = shutil.which(cand)
-        if found:
-            return found
-    raise RuntimeError("No host C compiler found")
+    return pick_host_compilers()[0][1]
 
 
 def run_asan_c(cc: str, code: str, extra_srcs: list[Path] | None = None, inc_dirs: list[Path] | None = None) -> str:
@@ -56,7 +78,8 @@ def run_asan_c(cc: str, code: str, extra_srcs: list[Path] | None = None, inc_dir
         exe = Path(td) / "harness"
         src.write_text(code, encoding="utf-8", newline="\n")
         cmd = [
-            cc, "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            cc, "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-ffp-contract=off",
             "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
             "-fno-omit-frame-pointer",
         ]
@@ -67,15 +90,65 @@ def run_asan_c(cc: str, code: str, extra_srcs: list[Path] | None = None, inc_dir
             cmd.append(str(es))
         cmd.extend(["-lm", "-o", str(exe)])
         r = subprocess.run(cmd, capture_output=True, text=True)
-        assert r.returncode == 0, f"Host compile failed:\nCMD: {' '.join(cmd)}\nSTDERR:\n{r.stderr}"
+        assert r.returncode == 0, f"Host compile failed ({cc}):\nCMD: {' '.join(cmd)}\nSTDERR:\n{r.stderr}"
         env = dict(
             os.environ,
             ASAN_OPTIONS="detect_leaks=0:abort_on_error=1",
             UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1",
         )
         run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
-        assert run.returncode == 0, f"ASan+UBSan run failed:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
+        assert run.returncode == 0, f"ASan+UBSan run failed ({cc}):\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
         return run.stdout.strip()
+
+
+def run_dual_asan_c(
+    compilers: list[tuple[str, str]],
+    code: str,
+    extra_srcs: list[Path] | None = None,
+    inc_dirs: list[Path] | None = None,
+) -> tuple[str, list[str]]:
+    """Run strict ASan+UBSan under all discovered host compilers and assert identical output across toolchains."""
+    outs: list[tuple[str, str]] = []
+    for name, cc in compilers:
+        outs.append((name, run_asan_c(cc, code, extra_srcs=extra_srcs, inc_dirs=inc_dirs)))
+    ref_name, ref_out = outs[0]
+    for name, out in outs[1:]:
+        assert out == ref_out, f"Dual-compiler output divergence ({ref_name} vs {name}):\n{ref_name}: {ref_out!r}\n{name}: {out!r}"
+    return ref_out, [n for n, _ in outs]
+
+
+def run_tsan_c(
+    compilers: list[tuple[str, str]],
+    code: str,
+    inc_dirs: list[Path] | None = None,
+) -> tuple[str, list[str]]:
+    """Run 4-thread ThreadSanitizer (-fsanitize=thread) across all discovered host compilers (zero data races/deadlocks)."""
+    outs: list[tuple[str, str]] = []
+    setarch_bin = shutil.which("setarch") if sys.platform.startswith("linux") else None
+    mach = platform.machine() or "x86_64"
+    for name, cc in compilers:
+        with tempfile.TemporaryDirectory(prefix="nx789j_tsan_") as td:
+            src = Path(td) / "tsan_harness.c"
+            exe = Path(td) / "tsan_harness"
+            src.write_text(code, encoding="utf-8", newline="\n")
+            cmd = [
+                cc, "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                "-pthread", "-fsanitize=thread", "-fno-omit-frame-pointer",
+            ]
+            for inc in (inc_dirs or []):
+                cmd.extend(["-I", str(inc)])
+            cmd.extend([str(src), "-lm", "-o", str(exe)])
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            assert r.returncode == 0, f"TSan compile failed ({name}):\nCMD: {' '.join(cmd)}\nSTDERR:\n{r.stderr}"
+            env = dict(
+                os.environ,
+                TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1",
+            )
+            exec_cmd = [setarch_bin, mach, "-R", str(exe)] if setarch_bin else [str(exe)]
+            run = subprocess.run(exec_cmd, capture_output=True, text=True, env=env)
+            assert run.returncode == 0, f"TSan run failed ({name}):\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
+            outs.append((name, run.stdout.strip()))
+    return outs[0][1], [n for n, _ in outs]
 
 
 def gate1_static_and_lf() -> None:
@@ -124,10 +197,11 @@ def gate1_static_and_lf() -> None:
     print("  PASS: 7 owned files pure LF (CR=0), py_compile OK, zero forbidden hardware/PrivateFrameworks refs")
 
 
-def gate2_kernel_imu_rings(cc: str) -> None:
-    print("[2/5] Testing kernel redwood_sensors.{c,h} on-demand IMU rings & dark-screen preservation...")
+def gate2_kernel_imu_rings(compilers: list[tuple[str, str]]) -> None:
+    print("[2/5] Testing kernel redwood_sensors.{c,h} on-demand IMU rings, dark-screen & dual-compiler + 4T TSan...")
     code = f'#include "{SENSORS_C.as_posix()}"\n' + r'''
 #include <assert.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -205,6 +279,7 @@ int main(void) {
         rw_orient_fsm_init(&fsm);
         rw_ssc_mount_matrix_identity(mat);
         uint32_t dark_checks = 0u, orient_changes = 0u, pb_decoded = 0u;
+        uint64_t digest = 1469598103934665603ULL;
         for (uint32_t step = 0; step < 50000u; step++) {
             struct rw_ssc_attr_info attr;
             memset(&attr, 0, sizeof(attr));
@@ -266,22 +341,115 @@ int main(void) {
             if (rw_ssc_pb_decode_std_sensor_event(pb_buf, pb_len, &sev)) {
                 pb_decoded++;
             }
+            digest ^= (uint64_t)r_al ^ ((uint64_t)r_ah << 11) ^ ((uint64_t)eff_a << 22) ^ ((uint64_t)v26_slp << 33) ^ (uint64_t)(uint32_t)ox;
+            digest *= 1099511628211ULL;
         }
         assert(dark_checks > 10000u);
-        (void)orient_changes;
-        (void)pb_decoded;
+        printf("  PASS: kernel IMU ring ABI, bmi26x/ak0991x rate selectors, escalation, dark 5000 ms & 50,000-step strict Fuzz verified (digest=0x%016" PRIx64 ", orient=%u, pb=%u)\n",
+               digest, orient_changes, pb_decoded);
     }
-
-    printf("  PASS: kernel IMU ring ABI, bmi26x/ak0991x rate selectors, escalation, dark 5000 ms & 50,000-step strict Fuzz verified\n");
     return 0;
 }
 '''
-    out = run_asan_c(cc, code, inc_dirs=[SENSORS_C.parent])
-    print(out)
+    out, tcs = run_dual_asan_c(compilers, code, inc_dirs=[SENSORS_C.parent])
+
+    tsan_code = f'#include "{SENSORS_C.as_posix()}"\n' + r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+struct shared_ctx {
+    pthread_mutex_t mu;
+    struct rw_orient_fsm fsm;
+    int32_t mat[9];
+    uint32_t orient_hits;
+};
+
+struct worker_arg {
+    struct shared_ctx *ctx;
+    uint32_t tid;
+    uint32_t steps;
+    uint32_t dark_hits;
+};
+
+static void *kernel_worker(void *p) {
+    struct worker_arg *wa = (struct worker_arg *)p;
+    uint64_t rng = 0xA11CE00000000001ULL ^ ((uint64_t)(wa->tid + 1u) * 0x9E3779B97F4A7C15ULL);
+    for (uint32_t i = 0; i < wa->steps; i++) {
+        struct rw_ssc_attr_info attr;
+        memset(&attr, 0, sizeof(attr));
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        attr.rate_count = 4u;
+        attr.rates_milli_hz[0] = 20000u;
+        attr.rates_milli_hz[1] = 50000u;
+        attr.rates_milli_hz[2] = 100000u;
+        attr.rates_milli_hz[3] = 200000u;
+        uint32_t target = 10u + (uint32_t)(rng % 250u);
+        assert(rw_ssc_pick_accel_high_rate_milli_hz(&attr, target) > 0u);
+        assert(rw_ssc_pick_mag_rate_milli_hz(&attr, target) > 0u);
+        assert(rw_sensors_effective_accel_hz(20u, (uint32_t)(rng & 3u), target) >= 20u);
+        bool dark = ((rng >> 10) & 1u) != 0u;
+        uint32_t sub = dark ? 0u : 0x3u;
+        uint32_t slp = rw_sensors_worker_sleep_ms_v26(
+            rw_sensors_worker_sleep_ms(dark, sub, RW_SENSOR_EN_DEFAULT_STAGE2, 1u, false),
+            dark, sub, false, true);
+        if (dark) {
+            assert(slp == 5000u);
+            wa->dark_hits++;
+        }
+        int32_t ox = 0, oy = 0, oz = 0;
+        int32_t ax = (int32_t)((rng & 0x7FFu) - 1024);
+        int32_t ay = (int32_t)(((rng >> 11) & 0x7FFu) - 1024);
+        int32_t az = (int32_t)(((rng >> 22) & 0x7FFu) - 1024);
+        rw_ssc_apply_mount_matrix_mg(wa->ctx->mat, ax, ay, az, &ox, &oy, &oz);
+        if ((i & 3u) == 0u) {
+            uint32_t new_o = 0u;
+            pthread_mutex_lock(&wa->ctx->mu);
+            if (rw_orient_fsm_update(&wa->ctx->fsm, ox, oy, oz, (uint64_t)(i * 4u + wa->tid) * 50ULL, &new_o)) {
+                wa->ctx->orient_hits++;
+            }
+            pthread_mutex_unlock(&wa->ctx->mu);
+        }
+    }
+    return NULL;
+}
+
+int main(void) {
+    struct shared_ctx ctx;
+    pthread_mutex_init(&ctx.mu, NULL);
+    rw_orient_fsm_init(&ctx.fsm);
+    rw_ssc_mount_matrix_identity(ctx.mat);
+    ctx.orient_hits = 0u;
+
+    pthread_t th[4];
+    struct worker_arg wa[4];
+    for (uint32_t t = 0; t < 4u; t++) {
+        wa[t].ctx = &ctx;
+        wa[t].tid = t;
+        wa[t].steps = 6250u;
+        wa[t].dark_hits = 0u;
+        assert(pthread_create(&th[t], NULL, kernel_worker, &wa[t]) == 0);
+    }
+    uint32_t total_dark = 0u;
+    for (uint32_t t = 0; t < 4u; t++) {
+        assert(pthread_join(th[t], NULL) == 0);
+        total_dark += wa[t].dark_hits;
+    }
+    pthread_mutex_destroy(&ctx.mu);
+    assert(total_dark > 5000u);
+    printf("TSAN_KERNEL_4T_25K_OK");
+    return 0;
+}
+'''
+    _, tsan_tcs = run_tsan_c(compilers, tsan_code, inc_dirs=[SENSORS_C.parent])
+    print(f"{out} [dual-UBSan={'+'.join(tcs)}, 4T-TSan-25k={'+'.join(tsan_tcs)}]")
 
 
-def gate3_sensors_bridge_helpers(cc: str) -> None:
-    print("[3/5] Testing libredwood26_sensors.dylib 3-service HID bridge pure helpers...")
+def gate3_sensors_bridge_helpers(compilers: list[tuple[str, str]]) -> None:
+    print("[3/5] Testing libredwood26_sensors.dylib 4-service HID bridge, SPU fusion & dual-compiler + 4T TSan...")
     spec = importlib.util.spec_from_file_location("build_sensors_bridge_t114", str(BRIDGE_PY))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -427,12 +595,102 @@ int main(void) {
     return 0;
 }
 '''
-        out = run_asan_c(cc, code)
-        print(out)
+        out, tcs = run_dual_asan_c(compilers, code)
+
+        tsan_bridge = f'#define RW_SENSORS_BRIDGE_HOST_TEST 1\n#include "{hdr.as_posix()}"\n' + r'''
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+
+struct spu_shared {
+    pthread_mutex_t mu;
+    struct rw_fusion6_state fst;
+    struct rw_spu_fusion_report_v3 latest;
+    uint32_t seq;
+};
+
+struct spu_warg {
+    struct spu_shared *sh;
+    uint32_t tid;
+    uint32_t steps;
+    uint32_t ok_cnt;
+};
+
+static void *spu_worker(void *p) {
+    struct spu_warg *wa = (struct spu_warg *)p;
+    uint64_t rng = 0x50F0510000000001ULL ^ ((uint64_t)(wa->tid + 1u) * 0xBF58476D1CE4E5B9ULL);
+    for (uint32_t i = 0; i < wa->steps; i++) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        assert(rw_sensors_interval_us_to_hz(10000u, 20u, 200u) == 100u);
+        assert(rw_sensors_effective_slot_hz(0u, 100u) == 100u);
+        if (wa->tid == 0u) {
+            struct rw_spu_fusion_report_v3 rep;
+            int32_t ax = (int32_t)((rng & 0xFFFu) - 2048);
+            int32_t ay = (int32_t)(((rng >> 12) & 0xFFFu) - 2048);
+            int32_t az = 1000 + (int32_t)(((rng >> 24) & 0x3FFu) - 512);
+            int32_t gx = (int32_t)(((rng >> 6) & 0x1FFFu) - 4096);
+            int32_t gy = (int32_t)(((rng >> 19) & 0x1FFFu) - 4096);
+            int32_t gz = (int32_t)(((rng >> 32) & 0x1FFFu) - 4096);
+            pthread_mutex_lock(&wa->sh->mu);
+            if ((i & 3u) == 0u) {
+                rw_fusion6_feed_accel(&wa->sh->fst, ax, ay, az);
+            }
+            rw_fusion6_step_gyro(&wa->sh->fst, gx, gy, gz, 0.01f, &rep);
+            wa->sh->latest = rep;
+            wa->sh->seq++;
+            pthread_mutex_unlock(&wa->sh->mu);
+            wa->ok_cnt++;
+        } else {
+            struct rw_spu_fusion_report_v3 snap;
+            pthread_mutex_lock(&wa->sh->mu);
+            snap = wa->sh->latest;
+            pthread_mutex_unlock(&wa->sh->mu);
+            float gx = 0.0f, gy = 0.0f, gz = 0.0f;
+            rw_fusion6_gravity(snap.qx, snap.qy, snap.qz, snap.qw, &gx, &gy, &gz);
+            float qn = sqrtf(snap.qx*snap.qx + snap.qy*snap.qy + snap.qz*snap.qz + snap.qw*snap.qw);
+            assert(isfinite(qn) && qn > 0.99f && qn < 1.01f);
+            assert(isfinite(gx) && isfinite(gy) && isfinite(gz));
+            wa->ok_cnt++;
+        }
+    }
+    return NULL;
+}
+
+int main(void) {
+    struct spu_shared sh;
+    pthread_mutex_init(&sh.mu, NULL);
+    rw_fusion6_init(&sh.fst);
+    rw_fusion6_feed_accel(&sh.fst, 0, 0, 1000);
+    rw_fusion6_step_gyro(&sh.fst, 0, 0, 0, 0.01f, &sh.latest);
+    sh.seq = 1u;
+
+    pthread_t th[4];
+    struct spu_warg wa[4];
+    for (uint32_t t = 0; t < 4u; t++) {
+        wa[t].sh = &sh;
+        wa[t].tid = t;
+        wa[t].steps = 3125u;
+        wa[t].ok_cnt = 0u;
+        assert(pthread_create(&th[t], NULL, spu_worker, &wa[t]) == 0);
+    }
+    uint32_t total = 0u;
+    for (uint32_t t = 0; t < 4u; t++) {
+        assert(pthread_join(th[t], NULL) == 0);
+        total += wa[t].ok_cnt;
+    }
+    pthread_mutex_destroy(&sh.mu);
+    assert(total == 12500u && sh.seq == 3126u);
+    printf("TSAN_SPU_4T_12500_OK");
+    return 0;
+}
+'''
+        _, tsan_tcs = run_tsan_c(compilers, tsan_bridge)
+        print(f"{out} [dual-UBSan={'+'.join(tcs)}, 4T-TSan-12.5k={'+'.join(tsan_tcs)}]")
 
 
-def gate4_compass_and_devicemotion(cc: str) -> None:
-    print("[4/5] Testing inject_location26.c NX789J Z-offset Compass & 23G90 CMDeviceMotion ABI...")
+def gate4_compass_and_devicemotion(compilers: list[tuple[str, str]]) -> None:
+    print("[4/5] Testing inject_location26.c NX789J Z-offset Compass, CoreMotion ABI & dual-compiler + 4T TSan...")
     code = f'#define RW_LOCATION_HOST_TEST 1\n#include "{LOC_C.as_posix()}"\n' + r'''
 #include <assert.h>
 
@@ -671,8 +929,99 @@ int main(void) {
     return 0;
 }
 '''
-    out = run_asan_c(cc, code, inc_dirs=[LOC_C.parent])
-    print(out)
+    out, tcs = run_dual_asan_c(compilers, code, inc_dirs=[LOC_C.parent])
+
+    tsan_loc = f'#define RW_LOCATION_HOST_TEST 1\n#include "{LOC_C.as_posix()}"\n' + r'''
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+
+struct loc_shared {
+    pthread_mutex_t mu;
+    struct rw_compass_state st;
+    uint32_t updates;
+};
+
+struct loc_warg {
+    struct loc_shared *sh;
+    uint32_t tid;
+    uint32_t steps;
+    uint32_t ok_cnt;
+};
+
+static void *loc_worker(void *p) {
+    struct loc_warg *wa = (struct loc_warg *)p;
+    uint64_t rng = 0xC044A55000000001ULL ^ ((uint64_t)(wa->tid + 1u) * 0x94D049BB133111EBULL);
+    for (uint32_t i = 0; i < wa->steps; i++) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        assert(rw_loc_verify_dm_type_encoding(
+            "@128@0:8{?={?=dddd}{?=fff}{?=fff}{?=fff}iBBBfBBi}16{?=f{?=fff}}104d120"));
+        double dec = rw_wmm2025_declination_deg(39.9 + (double)(rng & 7u) * 0.1, 116.4);
+        assert(isfinite(dec) && dec >= -180.0 && dec <= 180.0);
+        if (wa->tid == 0u) {
+            int32_t mx = -20500 + (int32_t)((rng & 0x3FFu) - 512);
+            int32_t my = 32900 + (int32_t)(((rng >> 10) & 0x3FFu) - 512);
+            int32_t mz = 168700 + (int32_t)(((rng >> 20) & 0x3FFu) - 512);
+            pthread_mutex_lock(&wa->sh->mu);
+            rw_compass_update_accel_mg(&wa->sh->st, 12, 45, 998);
+            (void)rw_compass_update_mag_mut(&wa->sh->st, mx, my, mz, 3);
+            if ((i & 0xFFu) == 0u) {
+                rw_compass_update_location(&wa->sh->st, 39.9, 116.4);
+            }
+            wa->sh->updates++;
+            pthread_mutex_unlock(&wa->sh->mu);
+            wa->ok_cnt++;
+        } else {
+            struct rw_compass_state snap;
+            struct rw_cl_client_heading ch;
+            struct rw_cm_device_motion_arg dm;
+            struct rw_cm_device_motion_internal_arg dmi;
+            pthread_mutex_lock(&wa->sh->mu);
+            snap = wa->sh->st;
+            pthread_mutex_unlock(&wa->sh->mu);
+            if (rw_compass_compute_heading(&snap, RW_CL_ORIENT_PORTRAIT, 780000000.0 + (double)i * 0.02, &ch)) {
+                assert(isfinite(ch.magneticHeading) && ch.magneticHeading >= 0.0 && ch.magneticHeading < 360.0);
+            }
+            if (rw_compass_compute_device_motion(&snap, (i & 1u) != 0u, &dm, &dmi)) {
+                assert(isfinite(dm.heading) && dm.heading >= 0.0 && dm.heading < 360.0);
+            }
+            wa->ok_cnt++;
+        }
+    }
+    return NULL;
+}
+
+int main(void) {
+    struct loc_shared sh;
+    pthread_mutex_init(&sh.mu, NULL);
+    rw_compass_init(&sh.st);
+    rw_compass_update_accel_mg(&sh.st, 0, 0, 1000);
+    assert(rw_compass_update_mag_mut(&sh.st, -20500, 32900, 168700, 3));
+    sh.updates = 1u;
+
+    pthread_t th[4];
+    struct loc_warg wa[4];
+    for (uint32_t t = 0; t < 4u; t++) {
+        wa[t].sh = &sh;
+        wa[t].tid = t;
+        wa[t].steps = 3125u;
+        wa[t].ok_cnt = 0u;
+        assert(pthread_create(&th[t], NULL, loc_worker, &wa[t]) == 0);
+    }
+    uint32_t total = 0u;
+    for (uint32_t t = 0; t < 4u; t++) {
+        assert(pthread_join(th[t], NULL) == 0);
+        total += wa[t].ok_cnt;
+    }
+    pthread_mutex_destroy(&sh.mu);
+    assert(total == 12500u && sh.updates == 3126u);
+    printf("TSAN_COMPASS_4T_12500_OK");
+    return 0;
+}
+'''
+    _, tsan_tcs = run_tsan_c(compilers, tsan_loc, inc_dirs=[LOC_C.parent])
+    print(f"{out} [dual-UBSan={'+'.join(tcs)}, 4T-TSan-12.5k={'+'.join(tsan_tcs)}]")
 
 
 def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
@@ -755,7 +1104,9 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         ])
         assert rc_trd == 0 and j_trd["verdict"] == "PASS", f"trend-all failed: {j_trd}"
         assert j_trd["schema"] == "nx789j.sensors_arkit.trend.v1"
-        assert j_trd["checks_failed"] == 0 and len(j_trd["negative_guards"]) == 4
+        assert "trend_dir_signed_dedup_verified" in j_trd["scenarios"]
+        assert j_trd["checks_failed"] == 0 and len(j_trd["negative_guards"]) == 5
+        assert j_trd["negative_guards"].get("trend_reg_tampered_signed_bundle") == "CAUGHT"
         assert all(v == "CAUGHT" for v in j_trd["negative_guards"].values())
         csv_raw = (tdp / "trend.csv").read_bytes()
         assert b"\r" not in csv_raw and b"v58-wave8" in csv_raw
@@ -790,11 +1141,13 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         rc_tr_bad, j_tr_bad = run_verifier(["--trend", f"w8={cand_ok_f}", f"w9={cand_bad_f}", "--json"])
         assert rc_tr_bad == 2 and j_tr_bad["verdict"] == "REGRESSED", j_tr_bad
 
-        # --trend-dir natural-wave-order auto-discovery across plain JSON + signed bundle subdirs
+        # --trend-dir natural-wave-order auto-discovery + same-wave signed-preferred dedup + --verify-signed-inputs
         tdir = tdp / "trend_hist"
         tdir.mkdir()
         (tdir / "v58-wave10.json").write_text(json.dumps(j_all), encoding="utf-8", newline="\n")
         (tdir / "v58-wave6.json").write_text(json.dumps(bad_obj), encoding="utf-8", newline="\n")
+        # Plant a duplicate flat JSON for v58-wave7 (stale FAIL) alongside a verified signed PASS bundle_w7 -> signed bundle MUST win!
+        (tdir / "V58_wave07.json").write_text(json.dumps(bad_obj), encoding="utf-8", newline="\n")
         (tdir / "v58-wave8.json").write_text(json.dumps(j_all), encoding="utf-8", newline="\n")
         rc_b7, _ = run_verifier([
             "--offline-fixture", "all", "--export-bundle", str(tdir / "bundle_w7"),
@@ -803,13 +1156,38 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert rc_b7 == 0
         tdir_bundle = tdp / "trend_dir_signed"
         rc_td, j_td = run_verifier([
-            "--trend-dir", str(tdir), "--csv-out", str(tdp / "trend_dir.csv"),
+            "--trend-dir", str(tdir), "--verify-signed-inputs",
+            "--csv-out", str(tdp / "trend_dir.csv"),
             "--export-bundle", str(tdir_bundle), "--wave-name", "v58-wave10", "--json",
         ])
         assert rc_td == 0 and j_td["verdict"] == "PASS" and j_td["waves"] == ["v58-wave6", "v58-wave7", "v58-wave8", "v58-wave10"], j_td
+        assert j_td["signed_inputs_verified"] == 1 and j_td["dedup_dropped"] == 1 and not j_td["input_integrity_errors"], j_td
         assert b"\r" not in (tdp / "trend_dir.csv").read_bytes()
         rc_tdv, j_tdv = run_verifier(["--verify-bundle", str(tdir_bundle), "--require-pass", "--json"])
         assert rc_tdv == 0 and j_tdv["verdict"] == "PASS" and j_tdv["checks_passed"] == 7, j_tdv
+
+        # Explicit --trend with bundle dirs + --verify-signed-inputs
+        rc_b8, _ = run_verifier([
+            "--offline-fixture", "all", "--export-bundle", str(tdp / "bundle_w8_explicit"),
+            "--wave-name", "v58-wave8", "--json",
+        ])
+        assert rc_b8 == 0
+        rc_tx, j_tx = run_verifier([
+            "--trend", str(tdir / "bundle_w7"), str(tdp / "bundle_w8_explicit"),
+            "--verify-signed-inputs", "--json",
+        ])
+        assert rc_tx == 0 and j_tx["verdict"] == "PASS" and j_tx["signed_inputs_verified"] == 2, j_tx
+
+        # 1-byte tamper in bundle_w7 MUST fail closed RC=2 under --verify-signed-inputs even when clean flat v58-wave7 exists!
+        (tdir / "V58_wave07.json").write_text(json.dumps(j_all), encoding="utf-8", newline="\n")
+        b7_html = bytearray((tdir / "bundle_w7" / "report.html").read_bytes())
+        b7_html[-2] ^= 0x20
+        (tdir / "bundle_w7" / "report.html").write_bytes(bytes(b7_html))
+        rc_tdb, j_tdb = run_verifier(["--trend-dir", str(tdir), "--verify-signed-inputs", "--json"])
+        assert rc_tdb == 2 and j_tdb["overall_pass"] is False and any("SIGNED_INPUT_TAMPERED" in b for b in j_tdb["blocking_reasons"]), j_tdb
+        rc_txb, j_txb = run_verifier(["--trend", str(tdir / "bundle_w7"), str(tdp / "bundle_w8_explicit"), "--verify-signed-inputs", "--json"])
+        assert rc_txb == 2 and j_txb["overall_pass"] is False, j_txb
+
         empty_tdir = tdp / "empty_tdir"
         empty_tdir.mkdir()
         rc_tde, j_tde = run_verifier(["--trend-dir", str(empty_tdir), "--json"])
@@ -1106,7 +1484,7 @@ int main(void) {
                 assert brow is not None and brow["domain"] == "sensors_arkit" and brow["verdict"] == "PASS" and brow["neg_guards_caught"] == 7, brow
             if hasattr(fmod, "normalize_subsystem_trend"):
                 trow = fmod.normalize_subsystem_trend(j_trd, source="trend-all")
-                assert trow is not None and trow["domain"] == "sensors_arkit" and trow["verdict"] == "PASS" and trow["overall_pass"] is True and trow["neg_guards_caught"] == 4 and not trow["safety_breaches"], trow
+                assert trow is not None and trow["domain"] == "sensors_arkit" and trow["verdict"] == "PASS" and trow["overall_pass"] is True and trow["neg_guards_caught"] == 5 and not trow["safety_breaches"], trow
                 trow_bad = fmod.normalize_subsystem_trend(j_tr_bad, source="trend-bad")
                 assert trow_bad is not None and trow_bad["overall_pass"] is False, trow_bad
             if hasattr(fmod, "verify_bundle_tree"):
@@ -1154,18 +1532,20 @@ int main(void) {
         f"  PASS: verify_sensors_arkit_live.py (all={j_all['checks_passed']}, "
         f"series={j_ser['checks_passed']}, serial={j_log['checks_passed']}, "
         f"diff={j_dif['checks_passed']}, trend={j_trd['checks_passed']}, bundle={j_bnd['checks_passed']}), "
-        "C->Py E2E, --trend-dir, mock COM7 RO+retries, XSS escape & fleet_dashboard W32 9/9 + verify_bundle_tree(5/5=35/35) verified"
+        "C->Py E2E, --trend-dir signed-dedup + --verify-signed-inputs, mock COM7 RO+retries, XSS escape & fleet_dashboard W35/W36 9/9 + verify_bundle_tree(5/5=35/35) verified"
     )
 
 
 def main() -> int:
-    cc = pick_host_cc()
+    compilers = pick_host_compilers()
+    cc = compilers[0][1]
+    print(f"[INFO] Host compilers discovered: {', '.join(f'{n} ({p})' for n, p in compilers)}")
     gate1_static_and_lf()
-    gate2_kernel_imu_rings(cc)
-    gate3_sensors_bridge_helpers(cc)
-    gate4_compass_and_devicemotion(cc)
+    gate2_kernel_imu_rings(compilers)
+    gate3_sensors_bridge_helpers(compilers)
+    gate4_compass_and_devicemotion(compilers)
     gate5_verify_live_and_fleet_e2e(cc)
-    print("\nALL 5/5 COMPASS & MEASURE/ARKIT IMU HOST VERIFICATION GATES PASSED!")
+    print(f"\nALL 5/5 COMPASS & MEASURE/ARKIT IMU HOST VERIFICATION GATES PASSED! (200k steps/tc x {len(compilers)} toolchains)")
     return 0
 
 
