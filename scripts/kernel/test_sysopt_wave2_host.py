@@ -339,6 +339,8 @@ def test_rootfs_patch_python() -> None:
     btd_parsed = plistlib.loads(btd_out)
     assert btd_parsed["RunAtLoad"] is False
     assert btd_parsed["ThrottleInterval"] == 60
+    assert btd_parsed["EnvironmentVariables"]["BT_HCI_TRANSPORT"] == "H4BC:POSIX"
+    assert btd_parsed["EnvironmentVariables"]["BT_CHIP"] == "ACI BT"
     assert "KeepAlive" not in btd_parsed
     assert "PublishesEvents" not in btd_parsed
     assert "LaunchEvents" not in btd_parsed
@@ -350,8 +352,10 @@ def test_rootfs_patch_python() -> None:
 
     # keep-run-at-load compatibility mode
     btd_compat, _ = srp.patch_bluetoothd_plist(btd_raw, mode="keep-run-at-load")
-    assert plistlib.loads(btd_compat)["RunAtLoad"] is True
-    assert plistlib.loads(btd_compat)["ThrottleInterval"] == 60
+    btd_compat_parsed = plistlib.loads(btd_compat)
+    assert btd_compat_parsed["RunAtLoad"] is True
+    assert btd_compat_parsed["ThrottleInterval"] == 60
+    assert btd_compat_parsed["EnvironmentVariables"]["BT_HCI_TRANSPORT"] == "H4BC:POSIX"
 
     # 1b. sharingd plist sanitization test (exact 34-service 23G90 stock mirror -> 11 local services)
     sd_stock = {
@@ -563,6 +567,7 @@ def test_rootfs_patch_python() -> None:
             rb_out, rb_rep = srp.patch_bluetoothd_plist(btd_p.read_bytes(), mode="on-demand")
             assert rv_out.startswith(b"bplist00")
             assert rb_rep["mach_services_count"] == 15
+            assert plistlib.loads(rb_out)["EnvironmentVariables"]["BT_HCI_TRANSPORT"] == "H4BC:POSIX"
             assert rv_rep["daemon_entries_new"] >= rv_rep["daemon_entries_orig"]
             rv_out2, rv_rep2 = srp.patch_jetsam_v53_plist(rv_out)
             assert plistlib.loads(rv_out2) == plistlib.loads(rv_out)

@@ -2178,6 +2178,9 @@ def verify_serial_log(
     bt_hwe_cnt = 0
     bt_spmi_faults = 0
     bt_a2dp_or_sco_evts = 0
+    bt_daemon_crash_cnt = 0
+    bt_daemon_pac_0x105_cnt = 0
+    periph_bt_file_spam_lines = 0
 
     spk_configured = False
     spk_chip_id_seen = False
@@ -2199,6 +2202,16 @@ def verify_serial_log(
     re_shared = re.compile(r"shared_rails_touched=(\d+)")
     re_bt_hwe = re.compile(r"bt:\s*s3\s+rx\s+HCI\s+Hardware\s+Error", re.I)
     re_bt_spmi_bad = re.compile(r"bt:.*(?:spmi.*(?:fail|broken|err)|r41.*(?:mutat|mismatch|bad))", re.I)
+    re_bt_daemon_exit_reason = re.compile(
+        r"com\.apple\.bluetoothd(?:\s*\[\d+\])?\)\s*<[^>]+>:\s*exited\s+with\s+exit\s+reason\s*"
+        r"\(namespace:\s*(\d+)\s+code:\s*(0x[0-9a-fA-F]+|\d+)\)",
+        re.I,
+    )
+    re_bt_daemon_fatal_exc = re.compile(
+        r"\[bluetoothd\]\s+FATAL\s+exception:.*?(?:reason=(0x[0-9a-fA-F]+|\d+))?.*?(?:code=(0x[0-9a-fA-F]+|\d+))?",
+        re.I,
+    )
+    re_periph_bt_spam = re.compile(r"periph-bt:\s+(?:\[\s*\d+\]|\[DIR\])\s", re.I)
     re_audio_bad = re.compile(r"daudio:.*(?:smmu.*fail|gpr.*timeout|fatal|abort|panic)", re.I)
     re_iris_fatal = re.compile(r"iris:.*(?:fatal|panic|smmu\s+fault|pas\s+auth\s+fail|hfi\s+sys\s+error|iova.*zero)", re.I)
     re_iris_leak = re.compile(r"iris:.*(?:dma[_\s]?leak|dma_live=[1-9])", re.I)
@@ -2231,6 +2244,32 @@ def verify_serial_log(
                 timeline.append({"line": lineno, "track": "bt", "severity": "FAIL", "summary": _redact_mac(ln[:140])})
             if re_bt_spmi_bad.search(ln):
                 bt_spmi_faults += 1
+                timeline.append({"line": lineno, "track": "bt", "severity": "FAIL", "summary": _redact_mac(ln[:140])})
+
+        if "bluetoothd" in low:
+            m_btd_exit = re_bt_daemon_exit_reason.search(ln)
+            if m_btd_exit:
+                bt_daemon_crash_cnt += 1
+                ns_val = int(m_btd_exit.group(1), 0)
+                code_val = int(m_btd_exit.group(2), 0)
+                if ns_val == 28 and code_val == 0x105:
+                    bt_daemon_pac_0x105_cnt += 1
+                timeline.append({"line": lineno, "track": "bt", "severity": "FAIL", "summary": _redact_mac(ln[:140])})
+            else:
+                m_btd_fatal = re_bt_daemon_fatal_exc.search(ln)
+                if m_btd_fatal:
+                    bt_daemon_crash_cnt += 1
+                    r_tok = m_btd_fatal.group(1)
+                    c_tok = m_btd_fatal.group(2)
+                    r_val = int(r_tok, 0) if r_tok else -1
+                    c_val = int(c_tok, 0) if c_tok else -1
+                    if r_val == 28 or c_val == 0x105:
+                        bt_daemon_pac_0x105_cnt += 1
+                    timeline.append({"line": lineno, "track": "bt", "severity": "FAIL", "summary": _redact_mac(ln[:140])})
+
+        if "periph-bt:" in low and re_periph_bt_spam.search(ln):
+            periph_bt_file_spam_lines += 1
+            if periph_bt_file_spam_lines <= 3:
                 timeline.append({"line": lineno, "track": "bt", "severity": "FAIL", "summary": _redact_mac(ln[:140])})
 
         if "speaker:" in low:
@@ -2282,6 +2321,16 @@ def verify_serial_log(
     rec("serial_bt_shared_rails_zero", bt_shared_rails_max == 0, f"max_shared_rails_touched={bt_shared_rails_max}")
     rec("serial_bt_zero_hw_errors", bt_hwe_cnt == 0, f"hci_hw_errors={bt_hwe_cnt}")
     rec("serial_bt_zero_spmi_faults", bt_spmi_faults == 0, f"spmi_or_r41_faults={bt_spmi_faults}")
+    rec(
+        "serial_bt_zero_bluetoothd_pac_crash",
+        bt_daemon_crash_cnt == 0 and bt_daemon_pac_0x105_cnt == 0,
+        f"bt_daemon_crashes={bt_daemon_crash_cnt} pac_0x105={bt_daemon_pac_0x105_cnt}",
+    )
+    rec(
+        "serial_periph_bt_compact_log",
+        periph_bt_file_spam_lines == 0,
+        f"periph_bt_file_spam_lines={periph_bt_file_spam_lines}",
+    )
     rec(
         "serial_speaker_zero_hw_faults",
         spk_i2c_nack_cnt == 0 and spk_emergency_pd_cnt == 0 and spk_bus_busy_cnt == 0 and spk_rcv_reject_cnt == 0,
@@ -2335,6 +2384,9 @@ def verify_serial_log(
             "bt_armed": bt_armed,
             "bt_ready": bt_ready,
             "bt_hwe": bt_hwe_cnt,
+            "bt_daemon_crashes": bt_daemon_crash_cnt,
+            "bt_daemon_pac_0x105": bt_daemon_pac_0x105_cnt,
+            "periph_bt_file_spam_lines": periph_bt_file_spam_lines,
             "spk_configured": spk_configured,
             "spk_rcv_prof": spk_rcv_prof_seen,
             "audio_ready_lines": audio_ready_lines,
@@ -2350,6 +2402,7 @@ def verify_serial_log(
 def build_serial_fixtures() -> dict[str, tuple[str, str]]:
     """Deterministic healthy COM6 serial boot/runtime log fixtures."""
     clean_boot = "\n".join([
+        "periph-bt: [2/4] QCC2072 BT RO (zero BT_EN/rails) FAT16 /dev/rufs_bluetooth_b/image/: 102 files (2457600 B) 2 dirs bps=512 csz=4096",
         "bt: NX789J QCC2072 Stage 3 armed (0 boot hw writes; auto post-Wi-Fi + bluetoothd)",
         "speaker: the amplifier bottom: chip ID 0x2013, AW88261",
         "speaker: the amplifier top: chip ID 0x2013, AW88261",
@@ -2429,6 +2482,18 @@ def build_negative_serial_fixtures() -> dict[str, tuple[str, str, str]]:
             "clean-boot",
             base + '\nbt: s3 rx LE adv c0:cd:a2:b6:36:37 (ev=0,at=1,rssi=-100,u16=0x0000,mfg=0x0000,nm="user@icloud.com")',
             "serial_zero_pii_hygiene",
+        ),
+        "neg_serial_bluetoothd_pac_0x105": (
+            "clean-boot",
+            base
+            + "\nERROR: [bluetoothd] FATAL exception: type=0x1 reason=0x1c code=0x105 subcode=0xd61f081f"
+            + "\ncom.apple.xpc.launchd|2026-12-08 07:23:10.000000 (user/501/com.apple.bluetoothd [52]) <Notice>: exited with exit reason (namespace: 28 code: 0x105) - (unknown reason), ran for 15909ms",
+            "serial_bt_zero_bluetoothd_pac_crash",
+        ),
+        "neg_serial_periph_bt_file_spam": (
+            "clean-boot",
+            base + "\nperiph-bt:   [ 1] image/gngbtfw20.mbn (163840 B)",
+            "serial_periph_bt_compact_log",
         ),
     }
 

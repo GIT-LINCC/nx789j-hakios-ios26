@@ -185,9 +185,32 @@ def test_static_redlines():
         "redwood_bt_sk_put(",
         "redwood_bt_sk_take(",
         "BlueTool:/redwood/bin/bluetool",
-        "bluetoothd:BT_HCI_TRANSPORT=H4:POSIX;BT_CHIP=ACI~BT",
+        "bluetoothd:BT_HCI_TRANSPORT=H4BC:POSIX;BT_CHIP=ACI~BT",
     ):
         assert expected in STAGE3_PATCH, f"missing {expected} in bt-stage3-t112.patch"
+    # Wave 17: guard against regression back to H4:POSIX (23G90 H4[+0x60]==NULL braaz x0 PAC 0x105 crash)
+    assert "BT_HCI_TRANSPORT=H4:POSIX" not in STAGE3_PATCH, (
+        "bt-stage3-t112.patch must use H4BC:POSIX, not H4:POSIX"
+    )
+    srp_path = REPO / "scripts/pack/sysopt_rootfs_patch.py"
+    srp_txt = srp_path.read_text(encoding="utf-8")
+    assert '"BT_HCI_TRANSPORT": "H4BC:POSIX"' in srp_txt, (
+        "sysopt_rootfs_patch.py must configure BT_HCI_TRANSPORT=H4BC:POSIX"
+    )
+    assert '"BT_HCI_TRANSPORT": "H4:POSIX"' not in srp_txt, (
+        "sysopt_rootfs_patch.py must not retain legacy BT_HCI_TRANSPORT=H4:POSIX"
+    )
+    # Wave 17: redwood_rtc.c periph-bt FAT enumeration must stay compact (0 per-file say() spam),
+    # while keeping hw.nx789j_bt_probe fat_list intact and absolute zero PMIC writes.
+    rtc_path = REPO / "patches/xnu-12377/added/bsd/dev/redwood_rtc.c"
+    rtc_txt = rtc_path.read_text(encoding="utf-8")
+    rtc_cb = strip_c_comments(extract_func(rtc_txt, "static int\nbt_fat_enum_cb("))
+    assert "say(" not in rtc_cb, "bt_fat_enum_cb must not spam console with per-file/per-dir say() lines"
+    assert "ctx->files++" in rtc_cb and "ctx->dirs++" in rtc_cb and "ctx->list_pos" in rtc_cb
+    assert "periph-bt: [2/4] QCC2072 BT RO (zero BT_EN/rails) FAT%u /dev/rufs_%s%s:" in rtc_txt
+    assert "sysctl_nx789j_bt_probe" in rtc_txt and "g_bt.fat_list" in rtc_txt
+    rtc_nocmt = strip_c_comments(rtc_txt)
+    assert "ARB_CHNLS_PHYS" not in rtc_nocmt and "COMMAND_WRITE" not in rtc_nocmt
 
     # 12. Skywalk kpipe routes cleanly to redwood_bt_sk_{put,take} without touching s7i,
     #     supports full 2060 B A2DP/HID H4 frames, and uses atomic ring/pool lifecycle ops

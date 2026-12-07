@@ -15,7 +15,7 @@ Two surgical, schema-validated, idempotent optimizations backed by real NX789J b
      * Set ThrottleInterval=60 (caps worst-case external MachService probe retry from 10s -> 60s)
      * Strictly preserve ALL 15 MachServices (incl. com.apple.bluetooth.xpc,
        com.apple.server.bluetooth, com.apple.BTAudioHALPlugin.xpc), EnvironmentVariables
-       (BT_HCI_TRANSPORT=H4:POSIX, BT_CHIP=ACI BT), ExitTimeOut=5, UserName=mobile,
+       (BT_HCI_TRANSPORT=H4BC:POSIX, BT_CHIP=ACI BT), ExitTimeOut=5, UserName=mobile,
        and Disabled != True so dynamic Bluetooth enable/disable works identically.
    - Optional mode="keep-run-at-load": keeps RunAtLoad=True for legacy packers that assert it,
      while still pruning KeepAlive/PublishesEvents/LaunchEvents and setting ThrottleInterval=60.
@@ -61,7 +61,10 @@ REQUIRED_BTD_MACH_SERVICES = (
 )
 
 REQUIRED_BTD_ENV = {
-    "BT_HCI_TRANSPORT": "H4:POSIX",
+    # Wave 17: H4BC:POSIX speaks standard H4 over Skywalk/POSIX and supplies non-NULL
+    # transport slot[+0x60] (0x1001969e0) in iOS 26 23G90 bluetoothd, fixing the Apple
+    # H4[+0x60]==NULL braaz x0 PAC exception (namespace=28, code=0x105) on stopStack().
+    "BT_HCI_TRANSPORT": "H4BC:POSIX",
     "BT_CHIP": "ACI BT",
 }
 
@@ -589,7 +592,7 @@ def patch_bluetoothd_plist(raw_bytes: bytes, mode: str = "on-demand") -> tuple[b
 
     patched = copy.deepcopy(orig)
 
-    # Ensure Bluetooth stays enabled & wired for H4:POSIX / ACI BT
+    # Ensure Bluetooth stays enabled & wired for H4BC:POSIX / ACI BT
     patched.pop("Disabled", None)
     env = dict(patched.get("EnvironmentVariables") or {})
     env.setdefault("OS_ACTIVITY_ENABLE_DYNAMIC", "1")

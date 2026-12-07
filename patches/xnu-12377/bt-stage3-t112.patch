@@ -16,9 +16,12 @@
 #      and install as /redwood/bin/bluetool (0755).
 #   2. Copy stock ios26pro/rootfs/System/Library/LaunchDaemons/com.apple.bluetoothd.plist into
 #      /redwood/LaunchDaemons/com.apple.bluetoothd.plist (adding EnvironmentVariables
-#      BT_HCI_TRANSPORT="H4:POSIX", BT_CHIP="ACI BT", ExitTimeOut=5, plus keeping
+#      BT_HCI_TRANSPORT="H4BC:POSIX", BT_CHIP="ACI BT", ExitTimeOut=5, plus keeping
 #      OS_ACTIVITY_ENABLE_DYNAMIC="1", RunAtLoad=True, KeepAlive={SuccessfulExit:False}),
 #      and add com.apple.bluetoothd.plist + com.apple.BlueTool.plist to PROTECTED_LAUNCH_DAEMONS.
+#      (Wave 17: H4BC:POSIX uses identical standard H4 wire protocol over Skywalk/POSIX and
+#      provides non-NULL slot[+0x60]=0x1001969e0 in 23G90 bluetoothd, fixing the H4[+0x60]==NULL
+#      braaz x0 PAC crash namespace=28 code=0x105 in OI_HCITransport_Pause on stopStack().)
 #   3. Update /redwood/LaunchDaemons/com.apple.BlueTool.plist: ProgramArguments=["/redwood/bin/bluetool"],
 #      UserName="root", ExitTimeOut=3, pop ThrottleInterval=0 (avoids launchd warning).
 #   4. Remove "com.apple.bluetooth.xpc" and "com.apple.BTAudioHALPlugin.xpc" from
@@ -138,7 +141,7 @@
 -			(void)PE_parse_boot_arg_str("exec_env", rule, sizeof(rule));
 +			extern bool redwood_bt_stage3_enabled(void);
 +			if (!PE_parse_boot_arg_str("exec_env", rule, sizeof(rule)) && redwood_bt_stage3_enabled()) {
-+				strlcpy(rule, "bluetoothd:BT_HCI_TRANSPORT=H4:POSIX;BT_CHIP=ACI~BT", sizeof(rule));
++				strlcpy(rule, "bluetoothd:BT_HCI_TRANSPORT=H4BC:POSIX;BT_CHIP=ACI~BT", sizeof(rule));
 +			}
  		}
  		colon = rule[0] != 0 ? strchr(rule, ':') : NULL;

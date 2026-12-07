@@ -568,7 +568,6 @@ bt_fat_enum_cb(const char *name, uint32_t size, bool is_dir, void *vctx)
 
 	if (is_dir) {
 		ctx->dirs++;
-		say("periph-bt:   [DIR] %s%s/\n", ctx->prefix, name);
 		if (ctx->prefix[0] == '\0' && ctx->subdir_count < 4u) {
 			strlcpy(ctx->subdirs[ctx->subdir_count++], name, sizeof(ctx->subdirs[0]));
 		}
@@ -576,7 +575,6 @@ bt_fat_enum_cb(const char *name, uint32_t size, bool is_dir, void *vctx)
 	}
 	ctx->files++;
 	ctx->bytes += size;
-	say("periph-bt:   [%2u] %s%s (%u B)\n", ctx->files, ctx->prefix, name, size);
 	if (!ctx->trunc) {
 		char entry[64];
 		int elen = snprintf(entry, sizeof(entry), "%s%s:%u", ctx->prefix, name, size);
@@ -608,10 +606,8 @@ probe_bt_ro(void)
 	memset(&ectx, 0, sizeof(ectx));
 	ectx.prefix = "";
 
-	say("periph-bt: [2/4] QCC2072 BT RO (zero BT_EN/rails)\n");
 	if (redwood_bt_fat_info(part, sizeof(part), &bits, &bps, &csz, &entries, &has_img) == 0) {
 		fat_ok = true;
-		say("periph-bt: FAT%u /dev/rufs_%s bps=%u csz=%u dir=%s\n", bits, part, bps, csz, has_img ? "/image/" : "/");
 		(void)redwood_bt_fat_iter(bt_fat_enum_cb, &ectx);
 		for (uint32_t s = 0; s < ectx.subdir_count; s++) {
 			char pfx[32];
@@ -619,9 +615,10 @@ probe_bt_ro(void)
 			ectx.prefix = pfx;
 			(void)redwood_bt_fat_iter_subdir(ectx.subdirs[s], bt_fat_enum_cb, &ectx);
 		}
-		say("periph-bt: FAT total=%u files (%llu B) %u dirs\n", ectx.files, (unsigned long long)ectx.bytes, ectx.dirs);
+		say("periph-bt: [2/4] QCC2072 BT RO (zero BT_EN/rails) FAT%u /dev/rufs_%s%s: %u files (%llu B) %u dirs bps=%u csz=%u\n",
+		    bits, part, has_img ? "/image/" : "/", ectx.files, (unsigned long long)ectx.bytes, ectx.dirs, bps, csz);
 	} else {
-		say("periph-bt: bluetooth_b/a FAT unavailable\n");
+		say("periph-bt: [2/4] QCC2072 BT RO (zero BT_EN/rails): bluetooth_b/a FAT unavailable\n");
 	}
 
 	spmi_probe_gpio("periph-bt", "BT_EN", PPID_BT_EN, &bt_en);
