@@ -48,6 +48,7 @@ SINGLE_SCHEMA = "nx789j.btaudio_iris.verify.v1"
 SERIES_SCHEMA = "nx789j.btaudio_iris.series.v1"
 SERIAL_SCHEMA = "nx789j.btaudio_iris.serial.v1"
 DIFF_SCHEMA = "nx789j.btaudio_iris.diff.v1"
+TREND_SCHEMA = "nx789j.btaudio_iris.trend.v1"
 BUNDLE_SCHEMA = "nx789j.btaudio_iris.bundle.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.btaudio_iris.bundle_verify.v1"
 
@@ -1496,6 +1497,34 @@ def build_single_fixtures() -> dict[str, tuple[str, dict[str, str]]]:
                 "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=1, active=0, last_err=0, rpmh_active=0, dma_live=0),
             },
         ),
+        "v58w7-live-baseline": (
+            "boot-idle",
+            {
+                # Real NX789J v58-wave7 hardware COM7 live PASS baseline (#1158: 76.1s cold boot, 0 .ips, PASS)
+                "hw.nx789j_bt_stats": _make_bt_stats(rx_tot=14820, rx_lost=0, shared_rails=0),
+                "hw.nx789j_bt_audio_link": _make_bt_link(),
+                "hw.nx789j_audio_route": "0",
+                "hw.nx789j_audio_adv_stats": _make_audio_adv(route=0, rchg=1, spk_route=0),
+                "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=1, frames=138240000, clip=0, vdl_clip=0),
+                "hw.nx789j_voice_audio_stats": "vmode=0 changes=0 spk_route=0 trims=0 earp_periods=0 dtx_amp=0 dtx_mic=0 play_inflight=3 play_prefill=1920 mic_keep=480 parks=0 parked=0 eff_below=48",
+                "hw.nx789j_speaker_stats": "sm8750=1 probe=2 chip0=0x2013 chip1=0x2013 prep=1/1 on=0/0 broken=0 vol=48/48 temp=48/47 vbat=4095/4092 starts=6 stops=6 faults=0 route=0 rcv_prof=1 rsw=0 dsp_up=1 periods=144000 refused=0 last_st=0x0 active=0",
+                "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=1, active=0, last_err=0, rpmh_active=0, dma_live=0),
+            },
+        ),
+        "v58w8-live-baseline": (
+            "boot-idle",
+            {
+                # Real NX789J v58-wave8 hardware COM7 live PASS baseline (#1196: 75.5s cold boot, 0 .ips, 12/14 PASS)
+                "hw.nx789j_bt_stats": _make_bt_stats(rx_tot=16410, rx_lost=0, shared_rails=0),
+                "hw.nx789j_bt_audio_link": _make_bt_link(),
+                "hw.nx789j_audio_route": "0",
+                "hw.nx789j_audio_adv_stats": _make_audio_adv(route=0, rchg=1, spk_route=0),
+                "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=1, frames=151200000, clip=0, vdl_clip=0),
+                "hw.nx789j_voice_audio_stats": "vmode=0 changes=0 spk_route=0 trims=0 earp_periods=0 dtx_amp=0 dtx_mic=0 play_inflight=3 play_prefill=1920 mic_keep=480 parks=0 parked=0 eff_below=48",
+                "hw.nx789j_speaker_stats": "sm8750=1 probe=2 chip0=0x2013 chip1=0x2013 prep=1/1 on=0/0 broken=0 vol=48/48 temp=47/46 vbat=4102/4100 starts=6 stops=6 faults=0 route=0 rcv_prof=1 rsw=0 dsp_up=1 periods=157500 refused=0 last_st=0x0 active=0",
+                "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=1, active=0, last_err=0, rpmh_active=0, dma_live=0),
+            },
+        ),
         "legacy-iris-compat": (
             "any",
             {
@@ -2329,6 +2358,165 @@ def _run_compare_selftest() -> tuple[int, list[str]]:
     return tested, errors
 
 
+def analyze_trend(entries: Sequence[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    """Read-only multi-wave evolution trend & regression gate (`nx789j.btaudio_iris.trend.v1`)."""
+    points: list[dict[str, Any]] = []
+    regressions: list[dict[str, str]] = []
+    improvements: list[dict[str, str]] = []
+
+    def add_reg(code: str, detail: str) -> None:
+        regressions.append({"code": code, "detail": detail})
+
+    def add_imp(code: str, detail: str) -> None:
+        improvements.append({"code": code, "detail": detail})
+
+    for idx, (label, obj) in enumerate(entries):
+        if not isinstance(obj, dict):
+            add_reg("TREND_INVALID_INPUT", f"wave={label!r} payload is not a JSON object")
+            continue
+        wlabel = str(label or f"wave-{idx + 1}")
+        ver = str(obj.get("verdict") or "FAIL").upper()
+        ok = ver in ("PASS", "WARN")
+        ro = obj.get("readonly") is True
+        zpii = obj.get("zero_pii_ok") is not False
+        lun5 = bool(obj.get("lun5_touched", False))
+        srails = int(obj.get("shared_rails_touched") or 0)
+        dma_lk = int(obj.get("iris_dma_leak") or 0)
+        cp = int(obj.get("checks_passed") or 0)
+        cf = int(obj.get("checks_failed") or 0)
+
+        tel = obj.get("telemetry") if isinstance(obj.get("telemetry"), dict) else {}
+        bt = tel.get("bt") if isinstance(tel.get("bt"), dict) else {}
+        adv = tel.get("audio_adv") if isinstance(tel.get("audio_adv"), dict) else {}
+        dsp = tel.get("audio_dsp") if isinstance(tel.get("audio_dsp"), dict) else {}
+        iris = tel.get("iris") if isinstance(tel.get("iris"), dict) else {}
+
+        erle_x10 = adv.get("aec_erle_x10")
+        erle_db = round(int(erle_x10) / 10.0, 1) if isinstance(erle_x10, int) and erle_x10 > 0 else None
+        enc_us = int(iris["enc_avg_us"]) if isinstance(iris.get("enc_avg_us"), int) and int(iris["enc_avg_us"]) > 0 else None
+        dec_us = int(iris["dec_avg_us"]) if isinstance(iris.get("dec_avg_us"), int) and int(iris["dec_avg_us"]) > 0 else None
+        bt_hwe = int(bt.get("s3_hwe") or 0)
+        if bt_hwe == 0 and isinstance(obj.get("summary"), dict):
+            bt_hwe = int(obj["summary"].get("bt_hwe_events") or 0)
+
+        points.append({
+            "wave": wlabel,
+            "schema": str(obj.get("schema") or ""),
+            "verdict": ver,
+            "ok": ok,
+            "readonly": ro,
+            "zero_pii_ok": zpii,
+            "lun5_touched": lun5,
+            "shared_rails_touched": srails,
+            "iris_dma_leak": dma_lk,
+            "bt_state": str(bt.get("state") or "n/a"),
+            "bt_rx_tot": int(bt["rx_tot"]) if isinstance(bt.get("rx_tot"), int) else None,
+            "bt_hwe": bt_hwe,
+            "audio_route": str(tel.get("audio_route_name") or "n/a"),
+            "aec_erle_db": erle_db,
+            "dsp_frames": int(dsp["frames"]) if isinstance(dsp.get("frames"), int) else None,
+            "dsp_clip": int(dsp.get("clip") or 0) if dsp else 0,
+            "iris_enc_avg_us": enc_us,
+            "iris_dec_avg_us": dec_us,
+            "iris_dma_live": int(iris["dma_live"]) if isinstance(iris.get("dma_live"), int) else None,
+            "checks_passed": cp,
+            "checks_failed": cf,
+        })
+
+    if not points:
+        add_reg("TREND_EMPTY_INPUT", "no verdict JSON inputs provided for trend computation")
+    else:
+        for p in points:
+            if not p["readonly"]:
+                add_reg("TREND_READONLY_BREACH", f"wave={p['wave']} lost readonly=true")
+            if not p["zero_pii_ok"]:
+                add_reg("TREND_PII_BREACH", f"wave={p['wave']} reported zero_pii_ok=false")
+            if p["lun5_touched"]:
+                add_reg("TREND_LUN5_BREACH", f"wave={p['wave']} reported lun5_touched=true")
+            if p["shared_rails_touched"] > 0:
+                add_reg("TREND_SHARED_RAIL_BREACH", f"wave={p['wave']} shared_rails_touched={p['shared_rails_touched']} > 0")
+            if p["iris_dma_leak"] > 0:
+                add_reg("TREND_IRIS_DMA_LEAK", f"wave={p['wave']} iris_dma_leak={p['iris_dma_leak']} > 0")
+            if p["bt_hwe"] > 0:
+                add_reg("TREND_BT_HWE_SPIKE", f"wave={p['wave']} bt_hwe={p['bt_hwe']} > 0")
+
+        last = points[-1]
+        if not last["ok"]:
+            add_reg("TREND_LATEST_VERDICT_FAIL", f"latest wave={last['wave']} verdict={last['verdict']}")
+
+        erles = [p["aec_erle_db"] for p in points if p["aec_erle_db"] is not None]
+        if len(erles) >= 2:
+            peak_erle = max(erles[:-1])
+            cur_erle = erles[-1]
+            if cur_erle < peak_erle - 3.0:
+                add_reg("TREND_AEC_ERLE_DROP", f"AEC ERLE dropped from peak {peak_erle:.1f} dB to {cur_erle:.1f} dB (>3.0 dB)")
+            elif cur_erle >= erles[0] + 2.0:
+                add_imp("TREND_AEC_ERLE_IMPROVED", f"AEC ERLE improved {erles[0]:.1f} -> {cur_erle:.1f} dB (+{cur_erle - erles[0]:.1f} dB)")
+
+        for metric_key, label_txt in (("iris_enc_avg_us", "Iris encode"), ("iris_dec_avg_us", "Iris decode")):
+            lats = [p[metric_key] for p in points if isinstance(p[metric_key], int)]
+            if len(lats) >= 2:
+                b_us, c_us = lats[0], lats[-1]
+                if c_us > int(b_us * 1.30) and (c_us - b_us) > 500:
+                    add_reg("TREND_IRIS_LATENCY_REGRESSION", f"{label_txt} avg latency regressed {b_us} -> {c_us} us")
+                elif c_us <= int(b_us * 0.90) and (b_us - c_us) >= 200:
+                    add_imp("TREND_IRIS_LATENCY_IMPROVED", f"{label_txt} avg latency improved {b_us} -> {c_us} us (-{b_us - c_us} us)")
+
+        if len(points) >= 2 and points[-1]["checks_passed"] > points[0]["checks_passed"]:
+            add_imp(
+                "TREND_CHECKS_GREW",
+                f"checks_passed grew {points[0]['checks_passed']} -> {points[-1]['checks_passed']} (+{points[-1]['checks_passed'] - points[0]['checks_passed']})",
+            )
+
+    erles_all = [p["aec_erle_db"] for p in points if p["aec_erle_db"] is not None]
+    enc_all = [p["iris_enc_avg_us"] for p in points if isinstance(p["iris_enc_avg_us"], int)]
+    dec_all = [p["iris_dec_avg_us"] for p in points if isinstance(p["iris_dec_avg_us"], int)]
+    rx_all = [p["bt_rx_tot"] for p in points if isinstance(p["bt_rx_tot"], int)]
+    all_safe = bool(points) and all(
+        p["readonly"] and p["zero_pii_ok"] and not p["lun5_touched"]
+        and p["shared_rails_touched"] == 0 and p["iris_dma_leak"] == 0 and p["bt_hwe"] == 0
+        for p in points
+    )
+    regressed = len(regressions) > 0
+    err_lines = [f"{r['code']}: {r['detail']}" for r in regressions]
+    summary = {
+        "all_waves_pass": bool(points) and all(p["ok"] for p in points),
+        "all_safety_intact": all_safe,
+        "latest_bt_rx_tot": rx_all[-1] if rx_all else None,
+        "min_aec_erle_db": min(erles_all) if erles_all else None,
+        "max_aec_erle_db": max(erles_all) if erles_all else None,
+        "min_iris_enc_avg_us": min(enc_all) if enc_all else None,
+        "max_iris_enc_avg_us": max(enc_all) if enc_all else None,
+        "min_iris_dec_avg_us": min(dec_all) if dec_all else None,
+        "checks_passed_delta": (points[-1]["checks_passed"] - points[0]["checks_passed"]) if len(points) >= 2 else 0 if len(points) == 1 else None,
+    }
+    return {
+        "schema": TREND_SCHEMA,
+        "verdict": "FAIL" if regressed else "PASS",
+        "ok": not regressed,
+        "overall_pass": not regressed,
+        "regressed": regressed,
+        "readonly": True,
+        "zero_pii_ok": bool(points) and all(p["zero_pii_ok"] for p in points),
+        "lun5_touched": any(p["lun5_touched"] for p in points),
+        "shared_rails_touched": max((p["shared_rails_touched"] for p in points), default=0),
+        "iris_dma_leak": max((p["iris_dma_leak"] for p in points), default=0),
+        "mode": "trend",
+        "wave_count": len(points),
+        "waves": [p["wave"] for p in points],
+        "summary": summary,
+        "points": points,
+        "improvements": improvements,
+        "regressions": regressions,
+        "blocking_reasons": list(err_lines),
+        "checks_passed": 0 if regressed else max(1, len(points) + len(improvements)),
+        "checks_failed": len(regressions),
+        "errors": list(err_lines),
+        "failures": list(err_lines),
+        "warnings": [],
+    }
+
+
 def run_offline_fixture(name: str) -> dict[str, Any]:
     """Run deterministic offline single-shot, multi-sample, or serial CI fixture(s)."""
     singles = build_single_fixtures()
@@ -2757,6 +2945,134 @@ def run_offline_fixture(name: str) -> dict[str, Any]:
             "negative_guards": neg_guards,
         }
 
+    if name == "trend-all":
+        w6_res = verify_snapshot(singles["v58w6-live-baseline"][1], profile="boot-idle", source="v58-wave6")
+        w7_res = verify_snapshot(singles["v58w7-live-baseline"][1], profile="boot-idle", source="v58-wave7")
+        w8_res = verify_snapshot(singles["v58w8-live-baseline"][1], profile="boot-idle", source="v58-wave8")
+
+        earp_w6 = verify_snapshot(singles["earpiece-call"][1], profile="earpiece-call", source="v58-wave6")
+        earp_w6["telemetry"]["audio_adv"]["aec_erle_x10"] = 520
+        earp_w7 = verify_snapshot(singles["earpiece-call"][1], profile="earpiece-call", source="v58-wave7")
+        earp_w8 = verify_snapshot(singles["earpiece-call"][1], profile="earpiece-call", source="v58-wave8")
+        earp_w8["telemetry"]["audio_adv"]["aec_erle_x10"] = 640
+
+        iris_w6 = verify_snapshot(singles["iris-video"][1], profile="iris-video", source="v58-wave6")
+        iris_w6["telemetry"]["iris"]["enc_avg_us"] = 4400
+        iris_w7 = verify_snapshot(singles["iris-video"][1], profile="iris-video", source="v58-wave7")
+        iris_w7["telemetry"]["iris"]["enc_avg_us"] = 3800
+        iris_w8 = verify_snapshot(singles["iris-video"][1], profile="iris-video", source="v58-wave8")
+        iris_w8["telemetry"]["iris"]["enc_avg_us"] = 2900
+
+        cov_w6 = json.loads(json.dumps(w6_res))
+        cov_w6["checks_passed"] = 18
+        cov_w7 = json.loads(json.dumps(w7_res))
+        cov_w7["checks_passed"] = 21
+        cov_w8 = json.loads(json.dumps(w8_res))
+        cov_w8["checks_passed"] = 24
+
+        pos_trajs: list[tuple[str, list[tuple[str, dict[str, Any]]], str | None]] = [
+            ("trend_live_v58w6_to_v58w8", [("v58-wave6", w6_res), ("v58-wave7", w7_res), ("v58-wave8", w8_res)], None),
+            ("trend_aec_erle_evolution", [("v58-wave6", earp_w6), ("v58-wave7", earp_w7), ("v58-wave8", earp_w8)], "TREND_AEC_ERLE_IMPROVED"),
+            ("trend_iris_enc_latency_evolution", [("v58-wave6", iris_w6), ("v58-wave7", iris_w7), ("v58-wave8", iris_w8)], "TREND_IRIS_LATENCY_IMPROVED"),
+            ("trend_checks_coverage_evolution", [("v58-wave6", cov_w6), ("v58-wave7", cov_w7), ("v58-wave8", cov_w8)], "TREND_CHECKS_GREW"),
+        ]
+
+        scenarios_out = {}
+        failures = []
+        all_imps: list[dict[str, str]] = []
+        total_pass = 0
+        total_fail = 0
+        primary_trend: dict[str, Any] | None = None
+
+        for tname, entries, req_imp in pos_trajs:
+            tres = analyze_trend(entries)
+            if primary_trend is None:
+                primary_trend = tres
+            imp_codes = {i["code"] for i in tres["improvements"]}
+            ok_case = tres["verdict"] == "PASS" and not tres["regressions"] and (req_imp is None or req_imp in imp_codes)
+            scenarios_out[tname] = {
+                "verdict": "PASS" if ok_case else "FAIL",
+                "wave_count": tres["wave_count"],
+                "checks_passed": tres["checks_passed"],
+                "checks_failed": tres["checks_failed"],
+                "improvements": len(tres["improvements"]),
+                "regressions": len(tres["regressions"]),
+            }
+            all_imps.extend(tres["improvements"])
+            total_pass += tres["checks_passed"]
+            total_fail += tres["checks_failed"]
+            if not ok_case:
+                total_fail += 1
+                failures.append(f"{tname}_failed: reg={tres['regressions']} imp={tres['improvements']}")
+
+        neg_trajs: list[tuple[str, list[tuple[str, dict[str, Any]]], str]] = []
+        # 1. Mid-wave shared rail breach
+        sr_w7 = json.loads(json.dumps(w7_res))
+        sr_w7["shared_rails_touched"] = 1
+        neg_trajs.append(("neg_trend_shared_rail_mid", [("v58-wave6", w6_res), ("v58-wave7", sr_w7), ("v58-wave8", w8_res)], "TREND_SHARED_RAIL_BREACH"))
+        # 2. Latest-wave Iris DMA leak
+        lk_w8 = json.loads(json.dumps(w8_res))
+        lk_w8["iris_dma_leak"] = 2
+        neg_trajs.append(("neg_trend_iris_dma_leak_latest", [("v58-wave6", w6_res), ("v58-wave7", w7_res), ("v58-wave8", lk_w8)], "TREND_IRIS_DMA_LEAK"))
+        # 3. AEC ERLE drop > 3 dB from peak
+        erle_bad = json.loads(json.dumps(earp_w8))
+        erle_bad["telemetry"]["audio_adv"]["aec_erle_x10"] = 440
+        neg_trajs.append(("neg_trend_aec_erle_drop", [("v58-wave6", earp_w6), ("v58-wave7", earp_w7), ("v58-wave8", erle_bad)], "TREND_AEC_ERLE_DROP"))
+        # 4. Iris encode latency spike > 30%
+        lat_bad = json.loads(json.dumps(iris_w8))
+        lat_bad["telemetry"]["iris"]["enc_avg_us"] = 6500
+        neg_trajs.append(("neg_trend_iris_latency_spike", [("v58-wave6", iris_w6), ("v58-wave7", iris_w7), ("v58-wave8", lat_bad)], "TREND_IRIS_LATENCY_REGRESSION"))
+        # 5. Mid-wave BT hardware error spike
+        hwe_w7 = json.loads(json.dumps(w7_res))
+        hwe_w7["telemetry"]["bt"]["s3_hwe"] = 1
+        neg_trajs.append(("neg_trend_bt_hwe_spike", [("v58-wave6", w6_res), ("v58-wave7", hwe_w7), ("v58-wave8", w8_res)], "TREND_BT_HWE_SPIKE"))
+        # 6. Latest-wave PII breach + FAIL verdict
+        pii_w8 = json.loads(json.dumps(w8_res))
+        pii_w8["zero_pii_ok"] = False
+        pii_w8["verdict"] = "FAIL"
+        neg_trajs.append(("neg_trend_pii_and_verdict_fail", [("v58-wave6", w6_res), ("v58-wave7", w7_res), ("v58-wave8", pii_w8)], "TREND_PII_BREACH"))
+
+        neg_guards = {}
+        for nname, entries, exp_code in neg_trajs:
+            tres = analyze_trend(entries)
+            codes = {r["code"] for r in tres["regressions"]}
+            caught = tres["verdict"] == "FAIL" and exp_code in codes
+            neg_guards[nname] = "CAUGHT" if caught else "MISSED"
+            if caught:
+                total_pass += 1
+            else:
+                total_fail += 1
+                failures.append(f"negative_trend_missed:{nname} (expected {exp_code}, got {sorted(codes)})")
+
+        assert primary_trend is not None
+        return {
+            "schema": TREND_SCHEMA,
+            "verdict": "PASS" if not failures else "FAIL",
+            "ok": len(failures) == 0,
+            "overall_pass": len(failures) == 0,
+            "regressed": len(failures) > 0,
+            "readonly": True,
+            "zero_pii_ok": True,
+            "lun5_touched": False,
+            "shared_rails_touched": 0,
+            "iris_dma_leak": 0,
+            "mode": "offline-fixture:trend-all",
+            "wave_count": primary_trend["wave_count"],
+            "waves": primary_trend["waves"],
+            "summary": primary_trend["summary"],
+            "points": primary_trend["points"],
+            "improvements": all_imps,
+            "regressions": [{"code": "TREND_SUITE_FAIL", "detail": f} for f in failures],
+            "blocking_reasons": list(failures),
+            "scenarios": scenarios_out,
+            "negative_guards": neg_guards,
+            "checks_passed": total_pass,
+            "checks_failed": total_fail,
+            "errors": list(failures),
+            "failures": list(failures),
+            "warnings": [],
+        }
+
     if name in singles:
         prof, bundle = singles[name]
         return verify_snapshot(bundle, profile=prof, source=f"offline-fixture:{name}")
@@ -2871,6 +3187,42 @@ def _render_inline_svg(result: dict[str, Any]) -> str:
             '</svg>'
         )
 
+    if result.get("schema") == TREND_SCHEMA and isinstance(result.get("points"), list) and result["points"]:
+        pts_list = result["points"]
+        n = len(pts_list)
+        w, h = 640, 148
+        pad_l, pad_r, pad_t, pad_b = 42, 20, 26, 26
+        pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+        rxs = [int(p.get("bt_rx_tot") or 0) for p in pts_list]
+        cps = [int(p.get("checks_passed") or 0) for p in pts_list]
+        max_rx = max(1, max(rxs))
+        max_cp = max(1, max(cps))
+
+        def _tpts(vals: list[int], mx: int) -> str:
+            out: list[str] = []
+            for idx, v in enumerate(vals):
+                x = pad_l + (pw * idx / max(1, n - 1)) if n > 1 else pad_l + pw / 2.0
+                y = pad_t + ph - (ph * max(0, v) / mx)
+                out.append(f"{x:.1f},{y:.1f}")
+            return " ".join(out)
+
+        rx_pts = _tpts(rxs, max_rx)
+        cp_pts = _tpts(cps, max_cp)
+        return (
+            f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+            'role="img" aria-label="BT Audio Iris Multi-Wave Trend">\n'
+            f'  <rect x="0" y="0" width="{w}" height="{h}" rx="8" fill="#0f172a"/>\n'
+            f'  <line x1="{pad_l}" y1="{pad_t}" x2="{pad_l}" y2="{pad_t + ph}" stroke="#334155" stroke-width="1"/>\n'
+            f'  <line x1="{pad_l}" y1="{pad_t + ph}" x2="{w - pad_r}" y2="{pad_t + ph}" stroke="#334155" stroke-width="1"/>\n'
+            f'  <polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="{rx_pts}"/>\n'
+            f'  <polyline fill="none" stroke="#22c55e" stroke-width="2" stroke-dasharray="5,4" points="{cp_pts}"/>\n'
+            f'  <text x="{pad_l}" y="16" fill="#e2e8f0" font-size="11" font-family="monospace">'
+            'Multi-Wave Trend: BT RX (cyan) / Checks Passed (green)</text>\n'
+            f'  <text x="{pad_l}" y="{h - 8}" fill="#94a3b8" font-size="10" font-family="monospace">'
+            f'waves={n} latest_rx={rxs[-1]} latest_checks={cps[-1]}</text>\n'
+            '</svg>'
+        )
+
     # Single-shot KPI bar SVG
     cp = int(result.get("checks_passed") or 0)
     cf = int(result.get("checks_failed") or 0)
@@ -2896,7 +3248,15 @@ def render_report_html(result: dict[str, Any]) -> str:
     svg = _render_inline_svg(result)
 
     rows_html: list[str] = []
-    if isinstance(result.get("deltas"), list):
+    if isinstance(result.get("points"), list) and result.get("schema") == TREND_SCHEMA:
+        for p in result["points"]:
+            rows_html.append(
+                f"<tr><td><code>{_esc(p.get('wave'))}</code></td><td>{_esc(p.get('verdict'))}</td>"
+                f"<td>{_esc(p.get('checks_passed'))}/{_esc(p.get('checks_failed'))}</td>"
+                f"<td>bt_rx={_esc(p.get('bt_rx_tot'))}, erle={_esc(p.get('aec_erle_db'))}dB, "
+                f"iris_enc={_esc(p.get('iris_enc_avg_us'))}us, rails={_esc(p.get('shared_rails_touched'))}</td></tr>"
+            )
+    elif isinstance(result.get("deltas"), list):
         for d in result["deltas"]:
             rows_html.append(
                 f"<tr><td><code>{_esc(d.get('metric'))}</code></td><td>{_esc(d.get('status'))}</td>"
@@ -2989,7 +3349,15 @@ def render_report_markdown(result: dict[str, Any]) -> str:
         f"- **Checks**: `{result.get('checks_passed')}` passed, `{result.get('checks_failed')}` failed",
         "",
     ]
-    if isinstance(result.get("deltas"), list):
+    if isinstance(result.get("points"), list) and result.get("schema") == TREND_SCHEMA:
+        lines.append("| Wave | Verdict | Pass/Fail | BT RX | AEC ERLE | Iris Enc (us) | Shared Rails |")
+        lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: |")
+        for p in result["points"]:
+            lines.append(
+                f"| `{p.get('wave')}` | **{p.get('verdict')}** | {p.get('checks_passed')}/{p.get('checks_failed')} "
+                f"| `{p.get('bt_rx_tot')}` | `{p.get('aec_erle_db')}` | `{p.get('iris_enc_avg_us')}` | `{p.get('shared_rails_touched')}` |"
+            )
+    elif isinstance(result.get("deltas"), list):
         lines.append("| Metric | Status | Base -> Cur | Detail |")
         lines.append("| --- | --- | --- | --- |")
         for d in result["deltas"]:
@@ -3219,7 +3587,7 @@ def verify_signed_bundle(bundle_dir: Path, require_pass: bool = False) -> dict[s
     # 7. Verdict JSON schema & optional require-pass gate
     v_schema = str(verdict_obj.get("schema") or "")
     v_verdict = str(verdict_obj.get("verdict") or "")
-    allowed_v = (SINGLE_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA)
+    allowed_v = (SINGLE_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA, TREND_SCHEMA)
     contract_ok = verdict_json_ok and (v_schema in allowed_v) and (not require_pass or v_verdict in ("PASS", "WARN"))
     rec("verdict_json_contract_valid", contract_ok, f"schema={v_schema!r} verdict={v_verdict!r} require_pass={require_pass}")
 
@@ -3296,6 +3664,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "serial-all",
         "diff-all",
         "bundle-all",
+        "trend-all",
         *build_single_fixtures().keys(),
         *build_series_fixtures().keys(),
         *build_serial_fixtures().keys(),
@@ -3308,7 +3677,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--offline-fixture",
         choices=fixture_choices,
         metavar="NAME",
-        help="Offline CI: all, series-all, serial-all, diff-all, bundle-all, case.",
+        help="CI: all, series-all, serial-all, diff-all, bundle-all, trend-all.",
     )
     src.add_argument("--stdin", action="store_true", help="Read single sysctl bundle from stdin.")
     src.add_argument("--bundle-file", help="Read single sysctl bundle from file.")
@@ -3317,6 +3686,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--serial-log", metavar="PATH", help="Read-only COM6 boot/runtime serial log file audit.")
     src.add_argument("--serial-stdin", action="store_true", help="Read-only COM6 serial log audit from stdin.")
     src.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CUR_JSON"), help="Cross-wave readonly regression diff between two verdict JSON files.")
+    src.add_argument("--trend", nargs="+", metavar="[LABEL=]JSON", help="Multi-wave readonly evolution trend & regression gate across verdict JSON files.")
     src.add_argument("--com7", metavar="PORT", help="Strictly read-only live COM7 collection via whitelisted hot.py sysctl.")
     src.add_argument("--verify-bundle", metavar="DIR", help="Read-only 7-point tamper-evident SHA256SUMS archive audit.")
 
@@ -3341,6 +3711,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
     is_compare = bool(args.compare)
+    is_trend = bool(args.trend)
     is_verify_bundle = bool(args.verify_bundle)
     try:
         if args.offline_fixture:
@@ -3368,6 +3739,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_obj = json.loads(base_p.read_text(encoding="utf-8"))
             cur_obj = json.loads(cur_p.read_text(encoding="utf-8"))
             result = compare_verdicts(base_obj, cur_obj, base_label=base_p.name, cur_label=cur_p.name)
+        elif args.trend:
+            t_entries: list[tuple[str, dict[str, Any]]] = []
+            for spec in args.trend:
+                if "=" in spec and not Path(spec).is_file():
+                    lbl, pstr = spec.split("=", 1)
+                else:
+                    pstr = spec
+                    lbl = Path(pstr).stem
+                tp = Path(pstr)
+                t_entries.append((lbl, json.loads(tp.read_text(encoding="utf-8"))))
+            result = analyze_trend(t_entries)
         elif args.verify_bundle:
             result = verify_signed_bundle(Path(args.verify_bundle), require_pass=bool(args.require_pass))
         elif args.com7:
@@ -3395,9 +3777,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         err_schema = (
             BUNDLE_VERIFY_SCHEMA if is_verify_bundle
-            else (DIFF_SCHEMA if is_compare
-                  else (SERIAL_SCHEMA if (args.serial_log or args.serial_stdin)
-                        else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series) else SINGLE_SCHEMA)))
+            else (TREND_SCHEMA if is_trend
+                  else (DIFF_SCHEMA if is_compare
+                        else (SERIAL_SCHEMA if (args.serial_log or args.serial_stdin)
+                              else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series) else SINGLE_SCHEMA))))
         )
         err_payload = {
             "schema": err_schema,
@@ -3437,7 +3820,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sys.stdout.write(out_json)
     if result["verdict"] in ("PASS", "WARN"):
         return 0
-    return 2 if is_compare else 1
+    return 2 if (is_compare or is_trend) else 1
 
 
 if __name__ == "__main__":

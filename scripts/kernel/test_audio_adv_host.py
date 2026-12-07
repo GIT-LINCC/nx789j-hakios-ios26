@@ -104,6 +104,7 @@ struct sim_aw88261 {
 static struct sim_aw88261 g_chips[2];
 static uint32_t g_bad_reg_writes;
 static uint32_t g_total_waits;
+static bool g_i2c_nack;
 
 static void
 sim_reset_chip(struct sim_aw88261 *c, uint8_t addr, uint16_t icalk_fuse, uint16_t vcalk_fuse)
@@ -129,6 +130,7 @@ sim_init_pair(void)
 	sim_reset_chip(&g_chips[1], 0x34, 0x0018, 0x0008);
 	g_bad_reg_writes = 0;
 	g_total_waits = 0;
+	g_i2c_nack = false;
 }
 
 static struct sim_aw88261 *
@@ -145,6 +147,9 @@ sim_find(uint8_t addr)
 bool
 host_i2c_read(uint8_t address, uint8_t reg, uint16_t *value)
 {
+	if (g_i2c_nack) {
+		return false;
+	}
 	struct sim_aw88261 *c = sim_find(address);
 	if (c == NULL || reg >= 128) {
 		return false;
@@ -170,6 +175,9 @@ host_i2c_read(uint8_t address, uint8_t reg, uint16_t *value)
 bool
 host_i2c_write(uint8_t address, uint8_t reg, uint16_t value)
 {
+	if (g_i2c_nack) {
+		return false;
+	}
 	struct sim_aw88261 *c = sim_find(address);
 	if (c == NULL || reg >= 128) {
 		return false;
@@ -364,6 +372,135 @@ main(int argc, char **argv)
 		assert(g_bad_reg_writes == 0u);
 		free(real_acf);
 		printf("  [PASS] Real NX789J stock aw882xx_acf.bin (%ld B) profile=0/10 & EXTERNAL verified!\n", fsz);
+	}
+
+	/* 4. Wave-11: 25,000-step deterministic AW88261 ACF parser / route / volume / I2C-fault fuzz */
+	{
+		uint32_t rng = 0x53504B31u;
+		uint8_t fbuf[4096];
+		uint32_t prep_ok = 0u, prep_bad = 0u, rsw_ok = 0u, faults_caught = 0u, vol_ok = 0u;
+		sim_init_pair();
+		size_t good_len = build_acf(acf, sizeof(acf), true, 0x32c0, 0x008c, 0, false);
+		assert(redwood_speaker_prepare(acf, good_len));
+
+		for (uint32_t step = 0u; step < 25000u; step++) {
+			rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+			uint32_t op = rng % 16u;
+
+			if (op == 0u) {
+				/* ACF parser boundary & safety fuzz */
+				uint32_t kind = (rng >> 4) % 7u;
+				sim_init_pair();
+				if (kind == 0u) {
+					assert(redwood_speaker_prepare(acf, good_len));
+					assert(redwood_speaker_has_receiver_profile());
+					prep_ok++;
+				} else if (kind == 1u) {
+					size_t l = build_acf(fbuf, sizeof(fbuf), true, 0x32c0, 0x008c, 0, true);
+					if (redwood_speaker_prepare(fbuf, l)) {
+						assert(!redwood_speaker_has_receiver_profile());
+					}
+					prep_bad++;
+				} else if (kind == 2u) {
+					size_t l = build_acf(fbuf, sizeof(fbuf), true, 0x32c0, 0x008c, 0x72, false);
+					if (redwood_speaker_prepare(fbuf, l)) {
+						assert(!redwood_speaker_has_receiver_profile());
+					}
+					prep_bad++;
+				} else if (kind == 3u) {
+					size_t l = build_acf(fbuf, sizeof(fbuf), true, 0x3240, 0x008c, 0, false);
+					if (redwood_speaker_prepare(fbuf, l)) {
+						assert(!redwood_speaker_has_receiver_profile());
+					}
+					prep_bad++;
+				} else if (kind == 4u) {
+					size_t l = build_acf(fbuf, sizeof(fbuf), true, 0x32c0, 0x0004, 0, false);
+					if (redwood_speaker_prepare(fbuf, l)) {
+						assert(!redwood_speaker_has_receiver_profile());
+					}
+					prep_bad++;
+				} else if (kind == 5u) {
+					size_t trunc_l = (size_t)((rng >> 8) % 128u);
+					(void)redwood_speaker_prepare(acf, trunc_l);
+					prep_bad++;
+				} else {
+					size_t rlen = (size_t)((rng >> 8) % 512u);
+					for (size_t i = 0; i < rlen; i++) {
+						rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+						fbuf[i] = (uint8_t)(rng & 0xffu);
+					}
+					(void)redwood_speaker_prepare(fbuf, rlen);
+					prep_bad++;
+				}
+				/* Restore clean baseline if a malformed ACF left chip unprepared */
+				redwood_speaker_test_snapshot(&st);
+				if (!st.prepared[0] || !st.prepared[1] || st.broken) {
+					sim_init_pair();
+					assert(redwood_speaker_prepare(acf, good_len));
+				}
+			} else if (op <= 4u) {
+				uint32_t r = (rng >> 4) % 5u;
+				bool ok = redwood_speaker_set_route(r);
+				if (r > 2u) {
+					assert(!ok);
+				} else if (ok) {
+					rsw_ok++;
+				}
+			} else if (op <= 7u) {
+				if ((rng >> 4) & 1u) {
+					(void)redwood_speaker_start();
+				} else {
+					redwood_speaker_stop();
+				}
+			} else if (op <= 11u) {
+				uint32_t below = (rng >> 4) % 512u;
+				uint32_t step_ms = ((rng >> 13) % 4u) * 5u;
+				if (redwood_speaker_volume(below, step_ms)) {
+					vol_ok++;
+				}
+			} else if (op <= 14u) {
+				(void)redwood_speaker_monitor(false);
+				(void)redwood_speaker_healthy();
+			} else {
+				/* Inject transient chip fault or I2C NACK, verify clean fail-closed shutdown & recover */
+				bool use_nack = ((rng >> 4) & 1u) != 0u;
+				if (use_nack) {
+					g_i2c_nack = true;
+					(void)redwood_speaker_monitor(false);
+					(void)redwood_speaker_volume(24u, 0u);
+					g_i2c_nack = false;
+				} else {
+					g_chips[(rng >> 5) & 1u].inject_fault = true;
+					(void)redwood_speaker_monitor(false);
+					(void)redwood_speaker_healthy();
+					g_chips[0].inject_fault = false;
+					g_chips[1].inject_fault = false;
+				}
+				redwood_speaker_test_snapshot(&st);
+				if (st.broken) {
+					assert(!st.started[0] && !st.started[1]);
+					faults_caught++;
+					sim_init_pair();
+					assert(redwood_speaker_prepare(acf, good_len));
+				}
+			}
+
+			/* Per-step hardware safety invariants */
+			assert(g_bad_reg_writes == 0u);
+			redwood_speaker_test_snapshot(&st);
+			if (st.active_route == 2u) {
+				assert(!st.started[0] && !st.started[1]);
+			}
+			if (st.active_route == 1u && st.started[1]) {
+				assert(!st.started[0]);
+				assert((g_chips[1].regs[0x04] & 0x0080u) == 0x0080u);
+			}
+		}
+		redwood_speaker_stop();
+		assert(g_bad_reg_writes == 0u && prep_ok >= 150u && prep_bad >= 800u && rsw_ok >= 1000u && faults_caught >= 200u);
+		printf("  [PASS] Wave-11 25,000-step AW88261 Speaker ACF/Route/I2C-fault fuzz "
+		    "(prep_ok=%u, prep_bad=%u, rsw=%u, vol=%u, faults_caught=%u, bad_reg_wr=0)\n",
+		    prep_ok, prep_bad, rsw_ok, vol_ok, faults_caught);
 	}
 
 	printf("ALL_SPEAKER_ADV_TESTS_PASS\n");
@@ -1958,6 +2095,146 @@ main(void)
 		printf("  [PASS] Plan B dedicated Receiver HAL device: UID/mute4/dflt=0/slot1-mirror/mutex/BT-HFP/speakerphone handoff verified\n");
 	}
 
+	/* 9. Wave-11: 25,000-step deterministic CoreAudio HAL multi-route / BT 3-tick debounce /
+	 *    Receiver mutex / volume / de-pop / PI PLL strict ASan+LSan+UBSan fuzz */
+	{
+		uint32_t rng = 0x48414C31u;
+		uint32_t io_rd = 0u, io_wr = 0u, bt_polls = 0u, pll_steps = 0u, hfp_aec_zero = 0u;
+		int16_t pcm_io[256 * 4];
+		memset(pcm_io, 0, sizeof(pcm_io));
+		for (int i = 0; i < 256; i++) {
+			pcm_io[2 * i] = (int16_t)((i & 1) ? 12000 : -12000);
+			pcm_io[2 * i + 1] = (int16_t)((i & 1) ? -6000 : 6000);
+		}
+		double ippm = 0.0;
+		bool spk_on = false, rcv_on = false, cod_on = false;
+		AudioObjectPropertyAddress csrc_a = { 'scci', 'glob', 0 };
+		AudioObjectPropertyAddress ssrc_a = { 'scci', 'glob', 0 };
+		AudioObjectPropertyAddress vol_a = { 'lcsv', 'glob', 0 };
+		AudioObjectPropertyAddress db_a = { 'lcdv', 'glob', 0 };
+		static const UInt32 mic_srcs[4] = { 'imic', 'tmic', 'ster', 'xxxx' };
+		static const UInt32 spk_srcs[3] = { 'spkr', 'earp', 'xxxx' };
+		g_capture_audio_writes = false;
+		g_mock_bt_audio_link[0] = '\0';
+
+		for (uint32_t step = 0u; step < 25000u; step++) {
+			rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+			uint32_t op = rng % 10u;
+
+			if (op == 0u) {
+				/* Toggle Speaker / Receiver / Codec StartIO & StopIO */
+				uint32_t which = (rng >> 4) % 3u;
+				if (which == 0u) {
+					if (!spk_on) { assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0); spk_on = true; }
+					else         { assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0); spk_on = false; }
+				} else if (which == 1u) {
+					if (!rcv_on) { assert((*drv)->StartIO(drv, OBJ_RECEIVER, 1) == 0); rcv_on = true; }
+					else         { assert((*drv)->StopIO(drv, OBJ_RECEIVER, 1) == 0); rcv_on = false; }
+				} else {
+					if (!cod_on) { assert((*drv)->StartIO(drv, OBJ_CODEC, 1) == 0); cod_on = true; }
+					else         { assert((*drv)->StopIO(drv, OBJ_CODEC, 1) == 0); cod_on = false; }
+				}
+			} else if (op == 1u) {
+				/* Mic & Speaker data source mutations (including invalid 4CC rejection) */
+				UInt32 ms = mic_srcs[(rng >> 4) & 3u];
+				OSStatus st_m = (*drv)->SetPropertyData(drv, OBJ_CODEC_SRC, 0, &csrc_a, 0, NULL, sizeof(ms), &ms);
+				if (ms == 'xxxx') assert(st_m != 0); else assert(st_m == 0);
+				UInt32 ss = spk_srcs[(rng >> 6) % 3u];
+				OSStatus st_s = (*drv)->SetPropertyData(drv, OBJ_SPEAKER_SRC, 0, &ssrc_a, 0, NULL, sizeof(ss), &ss);
+				if (ss == 'xxxx') assert(st_s != 0); else assert(st_s == 0);
+			} else if (op == 2u) {
+				/* Independent Speaker & Receiver scalar/dB volume fuzz (incl. OOB clamping) */
+				AudioObjectID vobj = ((rng >> 4) & 1u) ? OBJ_RECEIVER_VOL : OBJ_SPEAKER_VOL;
+				if ((rng >> 5) & 1u) {
+					Float32 sc = -0.25f + (float)((rng >> 6) % 151u) / 100.0f;
+					assert((*drv)->SetPropertyData(drv, vobj, 0, &vol_a, 0, NULL, sizeof(sc), &sc) == 0);
+				} else {
+					Float32 db = -60.0f + (float)((rng >> 6) % 67u);
+					assert((*drv)->SetPropertyData(drv, vobj, 0, &db_a, 0, NULL, sizeof(db), &db) == 0);
+				}
+				assert(g_kernel_vol_below <= 512u);
+			} else if (op <= 4u) {
+				/* Live BT link state + background GetZeroTimeStamp() 3-tick debounce & Plan C AEC gate */
+				uint32_t bkind = (rng >> 4) % 6u;
+				if (bkind == 0u) {
+					snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+					    "srv=1 acl=1 sco=0 iso=0 a2dp=1 a2dp_codec=2 hfp_codec=0 hint=2 acl_tx=%u sco_tx=0 a2dp_tx=%u",
+					    step, step);
+				} else if (bkind == 1u) {
+					snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+					    "srv=1 acl=1 sco=1 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=2 hint=3 acl_tx=%u sco_tx=%u a2dp_tx=0",
+					    step, step);
+				} else if (bkind == 2u) {
+					snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+					    "srv=1 acl=1 sco=0 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=0 hint=0 acl_tx=%u sco_tx=0 a2dp_tx=0",
+					    step);
+				} else if (bkind == 3u) {
+					snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+					    "srv=0 acl=0 sco=0 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=0 hint=0 acl_tx=0 sco_tx=0 a2dp_tx=0");
+				} else if (bkind == 4u) {
+					snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link), "garbage_bt_link_state=%u", rng);
+				} else {
+					g_mock_bt_audio_link[0] = '\0';
+				}
+				if ((rng >> 8) & 1u) {
+					redwood_audio_test_set_kernel_aec((rng >> 9) & 1u);
+				}
+				if ((rng >> 10) & 1u) {
+					redwood_audio_test_poll_bt();
+				} else if (spk_on || rcv_on) {
+					Float64 z_st = 0.0;
+					UInt64 z_ht = 0, z_sd = 0;
+					__atomic_add_fetch(&g_clock, 3000000ULL, __ATOMIC_RELAXED);
+					AudioObjectID tobj = rcv_on ? OBJ_RECEIVER : OBJ_SPEAKER;
+					assert((*drv)->GetZeroTimeStamp(drv, tobj, 1, &z_st, &z_ht, &z_sd) == 0);
+				}
+				bt_polls++;
+				uint32_t rt = redwood_audio_test_get_route();
+				assert(rt <= 4u);
+				if (rt == 3u) {
+					assert(g_kernel_mic_cfg.aec_enable == 0u);
+					hfp_aec_zero++;
+				}
+			} else if (op <= 6u) {
+				/* Real-time DoIOOperation write & read (de-pop ramp bounded <= 32768) */
+				UInt32 nfr = 16u + ((rng >> 4) % 240u);
+				if (rcv_on) {
+					assert((*drv)->DoIOOperation(drv, OBJ_RECEIVER, OBJ_RECEIVER_OUT, 1, 'rite', nfr, NULL, pcm_io, NULL) == 0);
+					io_wr++;
+				} else if (spk_on) {
+					assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', nfr, NULL, pcm_io, NULL) == 0);
+					io_wr++;
+				}
+				assert(redwood_audio_test_ramp_gain() <= 32768u);
+				if (cod_on) {
+					int16_t rbuf[256 * 4];
+					memset(rbuf, 0, sizeof(rbuf));
+					assert((*drv)->DoIOOperation(drv, OBJ_CODEC, OBJ_CODEC_IN, 1, 'read', nfr, NULL, rbuf, NULL) == 0);
+					io_rd++;
+				}
+			} else {
+				/* PI PLL clock servo stability & strict +-100 ppm bounds */
+				uint32_t fill = (rng >> 4) % 65536u;
+				double ppm = redwood_audio_test_pll_step(&ippm, fill, 1920u);
+				assert(isfinite(ppm) && ppm >= -100.0 && ppm <= 100.0);
+				assert(isfinite(ippm) && ippm >= -100.0 && ippm <= 100.0);
+				pll_steps++;
+			}
+		}
+
+		/* Clean teardown back to idle SPEAKER */
+		redwood_audio_test_set_kernel_aec(0u);
+		g_mock_bt_audio_link[0] = '\0';
+		redwood_audio_test_poll_bt();
+		if (cod_on) assert((*drv)->StopIO(drv, OBJ_CODEC, 1) == 0);
+		if (rcv_on) assert((*drv)->StopIO(drv, OBJ_RECEIVER, 1) == 0);
+		if (spk_on) assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+		assert(io_rd >= 500u && io_wr >= 1000u && bt_polls >= 4000u && pll_steps >= 6000u && hfp_aec_zero >= 200u);
+		printf("  [PASS] Wave-11 25,000-step CoreAudio HAL multi-route/BT-debounce/PLL/de-pop fuzz "
+		    "(io_rd=%u, io_wr=%u, bt_polls=%u, pll=%u, hfp_aec0=%u, 0 faults)\n",
+		    io_rd, io_wr, bt_polls, pll_steps, hfp_aec_zero);
+	}
+
 	redwood_audio_test_reset();
 	printf("ALL_AUDIO_PLUGIN_ADV_TESTS_PASS\n");
 	return 0;
@@ -2087,7 +2364,8 @@ def run_speaker_asan_tests() -> None:
         harness.write_text(SPEAKER_HARNESS_C, encoding="utf-8")
         cmd = [
             cc, "-std=c11", "-O1", "-g",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+            "-fno-omit-frame-pointer",
             "-Wall", "-Wextra", "-Werror",
             "-DHAKIOS_SPEAKER_HOST_TEST=1",
             str(SPEAKER_C), str(harness), "-o", str(exe),
@@ -2116,7 +2394,8 @@ def run_daudio_asan_tests() -> None:
         harness.write_text(DAUDIO_HARNESS_C, encoding="utf-8")
         cmd = [
             cc, "-std=c11", "-O1", "-g",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+            "-fno-omit-frame-pointer",
             "-Wall", "-Wextra", "-Werror",
             "-DHAKIOS_DAUDIO_HOST_TEST=1",
             f"-I{DAUDIO_C.parent}",
@@ -2258,10 +2537,47 @@ def run_daudio_asan_tests() -> None:
         o_diff = json.loads(p_cmp_bad.stdout)
         assert o_diff["verdict"] == "FAIL" and len(o_diff["regressions"]) >= 2
         assert b"\r" not in diff_html.read_bytes() and b"\r" not in diff_md.read_bytes()
+
+        # Wave-11: multi-wave --offline-fixture trend-all + CLI --trend (PASS rc=0 / regression rc=2) + signed bundle
+        tr_html = td_p / "w11_trend.html"
+        tr_md = td_p / "w11_trend.md"
+        tr_bdir = td_p / "w11_trend_bundle"
+        p_tr = subprocess.run(
+            [
+                sys.executable, str(verifier), "--offline-fixture", "trend-all", "--json",
+                "--report-html", str(tr_html), "--report-md", str(tr_md), "--export-bundle", str(tr_bdir),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tr.returncode == 0, f"verifier --offline-fixture trend-all failed:\n{p_tr.stdout}\n{p_tr.stderr}"
+        o_tr = json.loads(p_tr.stdout)
+        assert o_tr["schema"] == "nx789j.btaudio_iris.trend.v1" and o_tr["verdict"] == "PASS" and o_tr["checks_failed"] == 0
+        assert len(o_tr["negative_guards"]) == 6 and all(v == "CAUGHT" for v in o_tr["negative_guards"].values())
+        tr_h_raw = tr_html.read_bytes()
+        assert b"\r" not in tr_h_raw and b"\r" not in tr_md.read_bytes()
+        tr_h_txt = tr_h_raw.decode("utf-8")
+        assert "<svg" in tr_h_txt and "http://" not in tr_h_txt and "https://" not in tr_h_txt and "<script" not in tr_h_txt.lower()
+        p_tr_ver = subprocess.run(
+            [sys.executable, str(verifier), "--verify-bundle", str(tr_bdir), "--require-pass", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tr_ver.returncode == 0 and json.loads(p_tr_ver.stdout)["checks_passed"] == 7
+
+        p_tr_cli_ok = subprocess.run(
+            [sys.executable, str(verifier), "--trend", f"w7={base_json}", f"w8={base_json}"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tr_cli_ok.returncode == 0 and json.loads(p_tr_cli_ok.stdout)["verdict"] == "PASS"
+        p_tr_cli_bad = subprocess.run(
+            [sys.executable, str(verifier), "--trend", f"w7={base_json}", f"w8={cur_bad_json}"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tr_cli_bad.returncode == 2 and json.loads(p_tr_cli_bad.stdout)["verdict"] == "FAIL"
         print(
-            f"  [PASS] Wave-7/8 real C->Py Audio/AEC/DSP E2E (ERLE={v_obj['telemetry']['audio_adv']['aec_erle_x10']/10.0:.1f}dB) "
+            f"  [PASS] Wave-7/8/11 real C->Py Audio/AEC/DSP E2E (ERLE={v_obj['telemetry']['audio_adv']['aec_erle_x10']/10.0:.1f}dB) "
             f"+ verifier all({o_all['checks_passed']}/0) + series-all({o_ser['checks_passed']}/0) "
-            f"+ serial-all({o_sl['checks_passed']}/0) + compare(rc=0/2) + zero-CDN HTML/MD + XSS/PII OK"
+            f"+ serial-all({o_sl['checks_passed']}/0) + trend-all({o_tr['checks_passed']}/0, 6/6 neg CAUGHT) "
+            f"+ compare/trend(rc=0/2) + bundle(7/7) + zero-CDN HTML/MD + XSS/PII OK"
         )
 
 
@@ -2276,7 +2592,8 @@ def run_plugin_asan_stress_tests() -> None:
         harness.write_text(PLUGIN_HARNESS_C, encoding="utf-8")
         cmd = [
             cc, "-std=gnu11", "-O1", "-g", "-pthread",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+            "-fno-omit-frame-pointer",
             "-Wall", "-Wextra", "-Werror", "-Wno-multichar",
             "-DHAKIOS_AUDIO_PLUGIN_HOST_TEST=1",
             f"-I{td_p}",
@@ -2497,7 +2814,8 @@ def run_ios_arm64e_userland_compile() -> None:
         host_st = td_p / "btaudio_indoor_selftest_host"
         hcmd = [
             cc, "-std=c11", "-O1", "-g",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+            "-fno-omit-frame-pointer",
             "-Wall", "-Wextra", "-Werror", "-DBTAUDIO_SELFTEST_HOST_TEST=1",
             f"-I{added_sys}", str(SELFTEST_C), "-lm", "-o", str(host_st),
         ]
