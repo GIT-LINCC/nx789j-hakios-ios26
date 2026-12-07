@@ -184,6 +184,8 @@ def gate1_static_and_lf() -> None:
         "rw_sensors_imu_rearm_step",
         "rw_sensors_prox_to_hid_mask",
         "rw_sensors_slot_desired_hz",
+        "rw_sensors_mono_ts",
+        "rw_sensors_burst_should_catchup",
     ):
         assert tok in bridge_txt, f"Missing expected bridge token {tok!r}"
     assert "/System/Library/PrivateFrameworks/" not in bridge_txt, "PrivateFrameworks hard link forbidden"
@@ -217,6 +219,7 @@ def gate2_kernel_imu_rings(compilers: list[tuple[str, str]]) -> None:
 #include <stdio.h>
 #include <string.h>
 
+_Static_assert(RW_GYRO_RING_SIZE == 128u, "RW_GYRO_RING_SIZE bumped to 128 for 208 Hz VIO");
 _Static_assert(sizeof(struct rw_gyro_sample) == 24u, "rw_gyro_sample 24 B");
 _Static_assert(sizeof(struct rw_gyro_ctl) == 16u, "rw_gyro_ctl 16 B");
 _Static_assert(sizeof(struct rw_gyro_batch) == 784u, "rw_gyro_batch 784 B");
@@ -320,6 +323,39 @@ int main(void) {
         assert(rw_sensors_want_prox(false, true,  true,  0u, false) == true);
     }
 
+    /* 4c. Wave 10: QTimer 19.2 MHz sync & zero-drop batch window dual-compiler verification */
+    {
+        struct rw_qtimer_sync qs;
+        uint64_t g_last = 0ULL, a_last = 0ULL;
+        const uint64_t dt_208 = 92308ULL;
+        const uint64_t q0 = 0x2000000000ULL;
+        const uint64_t off = 123456789ULL;
+        rw_qtimer_sync_init(&qs);
+        for (uint64_t b = 0; b < 6ULL; b++) {
+            uint64_t t_arr = q0 + (b * 4ULL + 3ULL) * dt_208 + off + 9600ULL;
+            uint64_t ts[4];
+            for (unsigned k = 0u; k < 4u; k++) {
+                ts[k] = rw_qtimer_sync_map(&qs, q0 + (b * 4ULL + k) * dt_208, t_arr, &g_last);
+            }
+            if (b >= 1ULL) {
+                for (unsigned k = 1u; k < 4u; k++) {
+                    uint64_t d = ts[k] - ts[k - 1u];
+                    assert(d >= dt_208 - 100ULL && d <= dt_208 + 100ULL);
+                }
+            }
+        }
+        uint64_t q_sync = q0 + 24ULL * dt_208;
+        uint64_t tg = rw_qtimer_sync_map(&qs, q_sync, q_sync + off + 9600ULL, &g_last);
+        uint64_t ta = rw_qtimer_sync_map(&qs, q_sync + 10ULL, q_sync + off + 15000ULL, &a_last);
+        assert(ta > tg && (ta - tg) <= 35ULL);
+        uint32_t drop = 0u;
+        uint64_t st = 0ULL, nx = 0ULL;
+        assert(rw_sensors_batch_window(10ULL, 60ULL, 128u, 32u, &drop, &st, &nx) == 32u);
+        assert(st == 10ULL && nx == 42ULL && drop == 0u);
+        assert(rw_sensors_batch_window(nx, 60ULL, 128u, 32u, &drop, &st, &nx) == 18u);
+        assert(st == 42ULL && nx == 60ULL && drop == 0u);
+    }
+
     /* 5. 50,000-step deterministic xorshift64 strict ASan+UBSan Fuzz on kernel rate/escalation/dark/mount/orient/PB */
     {
         uint64_t rng = 0xC0FFEE123456789BULL;
@@ -413,6 +449,8 @@ int main(void) {
 struct shared_ctx {
     pthread_mutex_t mu;
     struct rw_orient_fsm fsm;
+    struct rw_qtimer_sync qtsync;
+    uint64_t stream_last[8];
     int32_t mat[9];
     uint32_t orient_hits;
 };
@@ -456,7 +494,12 @@ static void *kernel_worker(void *p) {
         rw_ssc_apply_mount_matrix_mg(wa->ctx->mat, ax, ay, az, &ox, &oy, &oz);
         if ((i & 3u) == 0u) {
             uint32_t new_o = 0u;
+            uint64_t qts = 0x1000000000ULL + (uint64_t)(i + 1u) * 92308ULL;
+            uint64_t now_a = qts + 50000000ULL + (rng & 0xFFFFULL);
             pthread_mutex_lock(&wa->ctx->mu);
+            uint64_t prev_ts = wa->ctx->stream_last[wa->tid];
+            uint64_t mapped_ts = rw_qtimer_sync_map(&wa->ctx->qtsync, qts, now_a, &wa->ctx->stream_last[wa->tid]);
+            assert(mapped_ts > prev_ts);
             if (rw_orient_fsm_update(&wa->ctx->fsm, ox, oy, oz, (uint64_t)(i * 4u + wa->tid) * 50ULL, &new_o)) {
                 wa->ctx->orient_hits++;
             }
@@ -470,6 +513,8 @@ int main(void) {
     struct shared_ctx ctx;
     pthread_mutex_init(&ctx.mu, NULL);
     rw_orient_fsm_init(&ctx.fsm);
+    rw_qtimer_sync_init(&ctx.qtsync);
+    memset(ctx.stream_last, 0, sizeof(ctx.stream_last));
     rw_ssc_mount_matrix_identity(ctx.mat);
     ctx.orient_hits = 0u;
 
@@ -700,6 +745,51 @@ int main(void) {
             }
             assert(fires > 30u);
             assert(rw_sensors_imu_rearm_step(&rem, true) == false && rem == 0u);
+        }
+        /* Wave 10: Strict per-slot monotonic timestamp guard, bounded burst catch-up & 208 Hz batched 90-deg VIO */
+        {
+            uint64_t last_ts = 0ULL;
+            assert(rw_sensors_mono_ts(1000ULL, 2000ULL, &last_ts) == 1000ULL && last_ts == 1000ULL);
+            assert(rw_sensors_mono_ts(0ULL, 2000ULL, &last_ts) == 2000ULL && last_ts == 2000ULL);
+            assert(rw_sensors_mono_ts(2000ULL, 2500ULL, &last_ts) == 2001ULL && last_ts == 2001ULL);
+            assert(rw_sensors_mono_ts(1500ULL, 2500ULL, &last_ts) == 2002ULL && last_ts == 2002ULL);
+            last_ts = ~0ULL;
+            assert(rw_sensors_mono_ts(100ULL, 200ULL, &last_ts) == ~0ULL && last_ts == ~0ULL);
+            assert(rw_sensors_mono_ts(500ULL, 600ULL, NULL) == 500ULL);
+
+            uint32_t ccnt = 0u;
+            assert(rw_sensors_burst_should_catchup(false, &ccnt) == false && ccnt == 0u);
+            for (uint32_t k = 1u; k <= RW_IMU_BURST_CATCHUP_MAX; k++) {
+                assert(rw_sensors_burst_should_catchup(true, &ccnt) == true && ccnt == k);
+            }
+            /* Capped at RW_IMU_BURST_CATCHUP_MAX -> yields cleanly then resets */
+            assert(rw_sensors_burst_should_catchup(true, &ccnt) == false && ccnt == 0u);
+            assert(rw_sensors_burst_should_catchup(true, &ccnt) == true && ccnt == 1u);
+            assert(rw_sensors_burst_should_catchup(false, &ccnt) == false && ccnt == 0u);
+            assert(rw_sensors_burst_should_catchup(true, NULL) == true);
+            assert(rw_sensors_burst_should_catchup(false, NULL) == false);
+
+            /* 52 batches x 4 samples @ 208 Hz (19.2 MHz ticks, 625/12 ns/tick) -> exact 90-deg pitch rotation */
+            struct rw_fusion6_state b_rot;
+            struct rw_spu_fusion_report_v3 b_rep;
+            float bgx = 0.0f, bgy = 0.0f, bgz = 0.0f;
+            uint64_t slot_ts = 0ULL;
+            uint64_t qbase = 1000000000ULL;
+            const uint64_t dt_208 = 92308ULL;
+            rw_fusion6_init(&b_rot);
+            b_rot.has_accel = false;
+            for (uint32_t s = 0u; s < 208u; s++) {
+                uint64_t ts = rw_sensors_mono_ts(qbase + (uint64_t)s * dt_208, 0ULL, &slot_ts);
+                float dt_s = 1.0f / 208.0f;
+                if (b_rot.last_ts_abs != 0ULL && ts > b_rot.last_ts_abs) {
+                    uint64_t dns = ((ts - b_rot.last_ts_abs) * 625ULL) / 12ULL;
+                    dt_s = (float)dns * 1e-9f;
+                }
+                b_rot.last_ts_abs = ts;
+                rw_fusion6_step_gyro(&b_rot, 1571, 0, 0, dt_s, &b_rep);
+            }
+            rw_fusion6_gravity(b_rep.qx, b_rep.qy, b_rep.qz, b_rep.qw, &bgx, &bgy, &bgz);
+            assert(fabsf(bgx) < 0.02f && fabsf(bgy - (-1.0f)) < 0.02f && fabsf(bgz) < 0.02f);
         }
     }
 

@@ -197,7 +197,7 @@ struct redwood_sensor_event {
  * skew compensation (completely disjoint from evt_ring and RW_SENSOR_EN_MASK so backboardd
  * is never flooded and idle power stays zero). Refcounted + 3s poll watchdog + panel-off release.
  */
-#define RW_GYRO_RING_SIZE               64u     /* power of two (~320..640 ms @ 100..200 Hz) */
+#define RW_GYRO_RING_SIZE               128u    /* power of two (~615 ms @ 208 Hz, matches accel ring) */
 #define RW_GYRO_BATCH_MAX               32u
 #define RW_SENSOR_GYRO_HZ_MIN           50u
 #define RW_SENSOR_GYRO_HZ_MAX           200u
@@ -406,6 +406,28 @@ struct rw_als_filter {
 	uint64_t dwell_since_ms;                /* monotonic timestamp when sustained excursion started */
 	int8_t   dwell_dir;                     /* -1 = dimming, 0 = inside deadband, +1 = brightening */
 	bool     manual_hold;                   /* yielded for rest of wake cycle after CoreBrightness/manual write */
+	uint32_t last_raw_lux_milli;            /* latest raw ambient lux sample (for ON-CHANGE dwell poll) */
+	uint32_t last_panel_dbv;                /* latest panel DBV paired with ALS sample */
+	uint64_t last_sample_ms;                /* monotonic ms of latest raw sample or dwell poll step */
+};
+
+/*
+ * SM8750 QTimer <-> mach_absolute_time() 1:1 clock offset synchronizer (19.2 MHz, FP_ARITH=0).
+ * Both CNTVCT_EL0 (dts/nx789j.dts timebase-frequency = 19200000) and ADSP SSC
+ * sns_client_event.timestamp tick on the identical 19.2 MHz SoC QTimer oscillator.
+ */
+#define RW_QT_TICKS_PER_MS              19200ULL
+#define RW_QT_STEP_RESYNC_TICKS         9600000ULL      /* 500 ms: step resync (ADSP SSR / sleep) */
+#define RW_QT_MAX_LAG_TICKS             4800000ULL      /* 250 ms: max allowed lag behind now_abs */
+#define RW_QT_DRIFT_CAP_TICKS           19ULL           /* ~1 us/sample: slow upward drift floor */
+
+struct rw_qtimer_sync {
+	bool     initialized;
+	uint64_t offset_abs;                    /* modular (mach_absolute_time - qtimer_ts) */
+	uint32_t mapped_count;                  /* samples mapped via hardware QTimer timestamp */
+	uint32_t resync_count;                  /* step resyncs (> 500 ms jump / SSR / sleep) */
+	uint32_t clamp_count;                   /* strict monotonicity or lag bound clamps */
+	uint32_t fallback_count;                /* qtimer_ts == 0 fallbacks to now_abs */
 };
 
 /* ---- Pure-C protocol, math & state-machine API (tested on host & linked in kernel) ---- */
@@ -454,6 +476,14 @@ bool     rw_sensors_ctl_apply_dark_aware(uint32_t enable, uint32_t rate_hz, uint
 bool     rw_sensors_want_prox(bool panel_dark, bool svc_ok, bool sysctl_prox_on,
              uint32_t prox_client_refs, bool prox_wake_dark);
 
+void     rw_qtimer_sync_init(struct rw_qtimer_sync *sync);
+void     rw_qtimer_sync_reset_offset(struct rw_qtimer_sync *sync);
+uint64_t rw_qtimer_sync_map(struct rw_qtimer_sync *sync, uint64_t qtimer_ts, uint64_t now_abs,
+             uint64_t *stream_last_ts);
+uint32_t rw_sensors_batch_window(uint64_t since, uint64_t head, uint32_t ring_sz,
+             uint32_t batch_max, uint32_t *dropped_total, uint64_t *start_out,
+             uint64_t *next_since_out);
+
 void rw_orient_fsm_init(struct rw_orient_fsm *fsm);
 bool rw_orient_fsm_update(struct rw_orient_fsm *fsm, int32_t ax_mg, int32_t ay_mg, int32_t az_mg,
          uint64_t now_ms, uint32_t *new_orient_out);
@@ -466,6 +496,8 @@ bool     rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint6
              uint32_t *millinits_out);
 bool     rw_als_filter_update_ex(struct rw_als_filter *f, uint32_t lux_milli, uint32_t panel_dbv,
              uint64_t now_ms, uint32_t *millinits_out);
+bool     rw_als_filter_poll_dwell(struct rw_als_filter *f, uint32_t panel_dbv, uint64_t now_ms,
+             uint32_t *millinits_out);
 void     rw_als_filter_on_yield(struct rw_als_filter *f, uint64_t now_ms);
 void     rw_als_filter_on_manual_hold(struct rw_als_filter *f);
 

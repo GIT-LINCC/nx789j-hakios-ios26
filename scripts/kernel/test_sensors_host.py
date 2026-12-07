@@ -658,7 +658,181 @@ test_als_filter(void)
 	rw_als_filter_init(&f);
 	CHECK(!f.manual_hold);
 
+	/* 6. Wave 10 dark-room (lux=6.92) dimming at DBV=1710 (previously blocked by 62.4 lux xtalk guard) */
+	rw_als_filter_init(&f);
+	CHECK(!rw_als_filter_update_ex(&f, 48850u, 1710u, 1000ULL, &mn));
+	/* Brief 1400 ms shadow (6.92 lux < 2500 ms asymmetric dim dwell) -> MUST NOT dim */
+	for (uint64_t t = 1200ULL; t <= 2400ULL; t += 200ULL) {
+		CHECK(!rw_als_filter_update_ex(&f, 6920u, 1710u, t, &mn));
+	}
+	CHECK(f.apply_count == 0u && f.dwell_dir == -1);
+	/* Light returns to 48.85 lux -> cancels dim dwell */
+	CHECK(!rw_als_filter_update_ex(&f, 48850u, 1710u, 2600ULL, &mn));
+	CHECK(f.apply_count == 0u && f.dwell_dir == 0);
+	/* White page (99.86 lux) followed by lights-out single ON-CHANGE 6.92 lux + 250 ms poll_dwell */
+	for (uint64_t t = 2800ULL; t <= 3600ULL; t += 200ULL) {
+		CHECK(!rw_als_filter_update_ex(&f, 99860u, 1710u, t, &mn));
+	}
+	CHECK(!rw_als_filter_update_ex(&f, 6920u, 1710u, 4000ULL, &mn));
+	CHECK(f.dwell_dir == -1 && f.apply_count == 0u);
+	bool dark_fired = false;
+	uint64_t dark_fire_t = 0ULL;
+	for (uint64_t t = 4250ULL; t <= 8000ULL; t += 250ULL) {
+		if (rw_als_filter_poll_dwell(&f, 1710u, t, &mn)) {
+			dark_fired = true;
+			dark_fire_t = t;
+			CHECK(mn >= 35000u && mn <= 55000u);
+			break;
+		}
+	}
+	CHECK(dark_fired && dark_fire_t >= 6500ULL && f.apply_count == 1u && f.dwell_dir == 0);
+	/* Equilibrium after dimming to DBV=500: white page (+7.3 lux -> 14.22 lux) MUST NOT bounce back */
+	for (uint64_t t = 7000ULL; t <= 14000ULL; t += 250ULL) {
+		CHECK(!rw_als_filter_update_ex(&f, 14220u, 500u, t, &mn));
+	}
+	CHECK(f.apply_count == 1u);
+
+	/* 7. Wave 10 ON-CHANGE single-event fast brighten (6.92 -> 5000 lux at DBV=500) via poll_dwell */
+	CHECK(!rw_als_filter_update_ex(&f, 5000000u, 500u, 15000ULL, &mn));
+	CHECK(f.dwell_dir == 1);
+	bool bright_fired = false;
+	uint64_t bright_fire_t = 0ULL;
+	for (uint64_t t = 15250ULL; t <= 19000ULL; t += 250ULL) {
+		if (rw_als_filter_poll_dwell(&f, 500u, t, &mn)) {
+			bright_fired = true;
+			bright_fire_t = t;
+			CHECK(mn >= 320000u && mn <= 360000u);
+			break;
+		}
+	}
+	CHECK(bright_fired && bright_fire_t >= 16500ULL && f.apply_count == 2u && f.dwell_dir == 0);
+
+	/* 8. Wave 10 poll_dwell safety guards (idle / stale ts / manual_hold / NULL) */
+	CHECK(!rw_als_filter_poll_dwell(&f, 500u, 20000ULL, &mn)); /* dwell_dir == 0 */
+	CHECK(!rw_als_filter_update_ex(&f, 6920u, 500u, 21000ULL, &mn));
+	CHECK(!rw_als_filter_poll_dwell(&f, 500u, 21000ULL, &mn)); /* now_ms <= last_sample_ms */
+	rw_als_filter_on_manual_hold(&f);
+	CHECK(!rw_als_filter_poll_dwell(&f, 500u, 30000ULL, &mn)); /* manual_hold blocks forever */
+	CHECK(!rw_als_filter_poll_dwell(NULL, 500u, 30000ULL, &mn));
+
 	printf("PASS test_als_filter\n");
+}
+
+static void
+test_qtimer_sync_and_batch_window(void)
+{
+	struct rw_qtimer_sync qs;
+	uint64_t accel_last = 0ULL, gyro_last = 0ULL;
+	const uint64_t dt_208 = 92308ULL; /* 4.8077 ms @ 19.2 MHz */
+	const uint64_t base_q = 0x0000010000000000ULL;
+	const uint64_t true_off = 500000000ULL;
+
+	rw_qtimer_sync_init(&qs);
+	CHECK(!qs.initialized && qs.mapped_count == 0u);
+
+	/* 1. 4-sample 208 Hz batched QMI indications: batch 1 locks floor, batches 2..10 preserve 4.807 ms spacing */
+	for (uint64_t b = 0; b < 10ULL; b++) {
+		uint64_t q_end = base_q + (b * 4ULL + 3ULL) * dt_208;
+		uint64_t t_arr = q_end + true_off + 9600ULL; /* 0.5 ms min transport latency */
+		uint64_t mapped[4];
+		for (unsigned k = 0u; k < 4u; k++) {
+			uint64_t qk = base_q + (b * 4ULL + k) * dt_208;
+			mapped[k] = rw_qtimer_sync_map(&qs, qk, t_arr, &gyro_last);
+			CHECK(mapped[k] > 0ULL);
+			if (b >= 1ULL) {
+				CHECK(mapped[k] <= t_arr);
+			}
+		}
+		if (b >= 1ULL) {
+			for (unsigned k = 1u; k < 4u; k++) {
+				uint64_t d = mapped[k] - mapped[k - 1u];
+				CHECK(d >= dt_208 - 100ULL && d <= dt_208 + 100ULL);
+			}
+		}
+	}
+	CHECK(qs.initialized && qs.resync_count == 0u && qs.fallback_count == 0u);
+
+	/* 2. 20 ms GLINK jitter spike rejected (< 20 ticks drift), next clean packet snaps to floor */
+	uint64_t q_jit = base_q + 40ULL * dt_208;
+	uint64_t off_before = qs.offset_abs;
+	uint64_t t_jit = rw_qtimer_sync_map(&qs, q_jit, q_jit + true_off + 9600ULL + 384000ULL, &gyro_last);
+	CHECK(qs.offset_abs - off_before <= RW_QT_DRIFT_CAP_TICKS);
+	uint64_t q_clean = base_q + 41ULL * dt_208;
+	uint64_t t_clean = rw_qtimer_sync_map(&qs, q_clean, q_clean + true_off + 9600ULL, &gyro_last);
+	CHECK(t_clean > t_jit && qs.offset_abs == true_off + 9600ULL);
+
+	/* 3. Cross-sensor accel/gyro phase lock via shared rw_qtimer_sync */
+	uint64_t q_sync = base_q + 42ULL * dt_208;
+	uint64_t t_g = rw_qtimer_sync_map(&qs, q_sync, q_sync + true_off + 9600ULL, &gyro_last);
+	uint64_t t_a = rw_qtimer_sync_map(&qs, q_sync + 12ULL, q_sync + true_off + 14000ULL, &accel_last);
+	CHECK(t_a > t_g && (t_a - t_g) <= 40ULL);
+
+	/* 4. ADSP SSR / sleep > 500 ms step resync + reset_offset monotonic preservation */
+	uint64_t q_ssr = q_sync + dt_208;
+	uint64_t t_ssr = q_ssr + true_off + 38400000ULL; /* +2.0 s step */
+	uint64_t m_ssr = rw_qtimer_sync_map(&qs, q_ssr, t_ssr, &gyro_last);
+	CHECK(m_ssr == t_ssr && qs.resync_count == 1u);
+	rw_qtimer_sync_reset_offset(&qs);
+	CHECK(!qs.initialized);
+	uint64_t m_post = rw_qtimer_sync_map(&qs, q_ssr + dt_208, t_ssr + dt_208, &gyro_last);
+	CHECK(m_post == t_ssr + dt_208 && qs.initialized);
+
+	/* 5. qtimer_ts == 0 fallback, stale lag clamp (> 250 ms), duplicate/backward strict monotonicity */
+	uint64_t m_fb = rw_qtimer_sync_map(&qs, 0ULL, t_ssr + 2ULL * dt_208, &gyro_last);
+	CHECK(m_fb == t_ssr + 2ULL * dt_208 && qs.fallback_count == 1u);
+	uint32_t cl_before = qs.clamp_count;
+	uint64_t m_dup = rw_qtimer_sync_map(&qs, q_ssr, t_ssr + 2ULL * dt_208, &gyro_last);
+	CHECK(m_dup == m_fb + 1ULL && qs.clamp_count > cl_before);
+	uint64_t stale_last = 0ULL;
+	uint64_t now_stale = t_ssr + 7000000ULL; /* +364 ms behind with old qtimer -> > 250 ms lag */
+	uint64_t m_stale = rw_qtimer_sync_map(&qs, q_ssr, now_stale, &stale_last);
+	CHECK(m_stale == now_stale - RW_QT_MAX_LAG_TICKS);
+
+	/* 6. Edge-case early-boot now_abs == 0/1 & 10,000-step 64-bit fuzz (strict monotonicity, 0 UB) */
+	rw_qtimer_sync_init(&qs);
+	uint64_t f_last = 0ULL;
+	CHECK(rw_qtimer_sync_map(&qs, 12345ULL, 0ULL, &f_last) == 1ULL);
+	CHECK(rw_qtimer_sync_map(NULL, 12345ULL, 0ULL, &f_last) == 2ULL);
+	uint64_t rng = 0xD1B54A32D192ED03ULL;
+	rw_qtimer_sync_init(&qs);
+	f_last = 0ULL;
+	for (unsigned step = 0u; step < 10000u; step++) {
+		rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+		uint64_t qv = (step % 37u == 0u) ? 0ULL : rng;
+		uint64_t nv = (step % 41u == 0u) ? (uint64_t)(step & 3u) : (1000000000ULL + (uint64_t)step * 10000ULL + (rng & 0xFFFFULL));
+		uint64_t prev = f_last;
+		uint64_t out = rw_qtimer_sync_map(&qs, qv, nv, &f_last);
+		CHECK(out > prev || prev == ~0ULL);
+		CHECK(f_last == out);
+	}
+
+	/* 7. Zero-drop rw_sensors_batch_window() tests */
+	uint32_t dropped = 0u;
+	uint64_t start = 0ULL, next = 0ULL;
+	/* Fresh client since == 0 -> latest 32 */
+	CHECK(rw_sensors_batch_window(0ULL, 50ULL, 128u, 32u, &dropped, &start, &next) == 32u);
+	CHECK(start == 18ULL && next == 50ULL && dropped == 0u);
+	/* 50 queued samples inside 128-slot ring -> 32 + 18 with ZERO silent drops! */
+	CHECK(rw_sensors_batch_window(10ULL, 60ULL, 128u, 32u, &dropped, &start, &next) == 32u);
+	CHECK(start == 10ULL && next == 42ULL && dropped == 0u);
+	CHECK(rw_sensors_batch_window(next, 60ULL, 128u, 32u, &dropped, &start, &next) == 18u);
+	CHECK(start == 42ULL && next == 60ULL && dropped == 0u);
+	CHECK(rw_sensors_batch_window(next, 60ULL, 128u, 32u, &dropped, &start, &next) == 0u);
+	CHECK(next == 60ULL && dropped == 0u);
+	/* Genuine ring overwrite (since=50 < oldest=72) -> exact 22 dropped, then 128 drained in 4x32 */
+	CHECK(rw_sensors_batch_window(50ULL, 200ULL, 128u, 32u, &dropped, &start, &next) == 32u);
+	CHECK(dropped == 22u && start == 72ULL && next == 104ULL);
+	for (unsigned k = 0u; k < 3u; k++) {
+		CHECK(rw_sensors_batch_window(next, 200ULL, 128u, 32u, &dropped, &start, &next) == 32u);
+	}
+	CHECK(next == 200ULL && dropped == 22u);
+	/* since > head reset & degenerate zero bounds */
+	CHECK(rw_sensors_batch_window(999ULL, 20ULL, 128u, 32u, &dropped, &start, &next) == 20u);
+	CHECK(start == 0ULL && next == 20ULL && dropped == 22u);
+	CHECK(rw_sensors_batch_window(0ULL, 20ULL, 0u, 32u, NULL, NULL, NULL) == 0u);
+	CHECK(rw_sensors_batch_window(0ULL, 20ULL, 128u, 0u, NULL, NULL, NULL) == 0u);
+
+	printf("PASS test_qtimer_sync_and_batch_window\n");
 }
 
 static void
@@ -1490,6 +1664,7 @@ main(int argc, char **argv)
 	test_mount_and_rate();
 	test_orient_fsm();
 	test_als_filter();
+	test_qtimer_sync_and_batch_window();
 	test_wire_cases_from_args(argc, argv);
 	test_fuzz_boundaries();
 	CHECK(ext4_img != NULL && ext4_img[0] != '\0');
@@ -2163,7 +2338,14 @@ with tempfile.TemporaryDirectory(prefix="nx789j_t117_als_bl_") as td:
         "_MiniAppleARMBacklightGetCurrentDBV",
     ):
         assert must in bl_defs, f"missing defined symbol {{must}} in MiniAppleARMBacklight.o"
-    for must in ("_rw_als_white_crosstalk_mlux", "_rw_als_filter_update_ex", "_rw_als_filter_on_manual_hold"):
+    for must in (
+        "_rw_als_white_crosstalk_mlux",
+        "_rw_als_filter_update_ex",
+        "_rw_als_filter_poll_dwell",
+        "_rw_als_filter_on_manual_hold",
+        "_rw_qtimer_sync_map",
+        "_rw_sensors_batch_window",
+    ):
         assert must in sns_defs, f"missing defined symbol {{must}} in redwood_sensors.o"
 
     miss_sns = sorted(sns_und - all_defs)

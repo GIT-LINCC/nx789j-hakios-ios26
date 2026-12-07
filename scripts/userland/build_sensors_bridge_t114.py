@@ -511,6 +511,45 @@ rw_sensors_slot_desired_hz(uint32_t report_interval_us, uint32_t min_hz, uint32_
 	return rw_sensors_interval_us_to_hz(report_interval_us, min_hz, max_hz);
 }
 
+/*
+ * Wave 10: Strict per-slot monotonic mach_absolute_time guard & bounded burst catch-up drain
+ * for high-rate (100-200 Hz) ARKit 6-DoF VIO & SPU DeviceMotion delivery (zero silent drops).
+ */
+#define RW_IMU_BURST_CATCHUP_MAX        4u
+
+static inline uint64_t
+rw_sensors_mono_ts(uint64_t sample_ts, uint64_t fallback_ts, uint64_t *last_ts)
+{
+	uint64_t ts = (sample_ts != 0ULL) ? sample_ts : fallback_ts;
+
+	if (last_ts != NULL) {
+		if (*last_ts != 0ULL && ts <= *last_ts) {
+			ts = (*last_ts < ~0ULL) ? (*last_ts + 1ULL) : ~0ULL;
+		}
+		*last_ts = ts;
+	}
+	return ts;
+}
+
+static inline bool
+rw_sensors_burst_should_catchup(bool any_full, uint32_t *catchup_cnt)
+{
+	if (!any_full) {
+		if (catchup_cnt != NULL) {
+			*catchup_cnt = 0u;
+		}
+		return false;
+	}
+	if (catchup_cnt != NULL) {
+		if (*catchup_cnt >= RW_IMU_BURST_CATCHUP_MAX) {
+			*catchup_cnt = 0u;
+			return false;
+		}
+		(*catchup_cnt)++;
+	}
+	return true;
+}
+
 #ifndef RW_SENSORS_BRIDGE_HOST_TEST
 
 #if defined(__clang__)
@@ -1053,10 +1092,12 @@ rw_imu_pump_thread(void *arg)
 	};
 	uint32_t active_hz[RW_VHID_SLOT_HW_COUNT] = { 0u, 0u, 0u };
 	uint64_t since_seq[RW_VHID_SLOT_HW_COUNT] = { 0ULL, 0ULL, 0ULL };
+	uint64_t last_ts[RW_VHID_SLOT_HW_COUNT] = { 0ULL, 0ULL, 0ULL };
 	uint32_t slot_empty[RW_VHID_SLOT_HW_COUNT] = { 0u, 0u, 0u };
 	bool active_prox = false;
 	uint32_t prox_keep = 0u;
 	uint32_t empty_streak = 0u;
+	uint32_t burst_catchup = 0u;
 	uint32_t seen_gen = 0u;
 	struct rw_fusion6_state fusion;
 	mach_timebase_info_data_t tb = { 0u, 0u };
@@ -1107,6 +1148,7 @@ rw_imu_pump_thread(void *arg)
 				break;
 			}
 			empty_streak = 0u;
+			burst_catchup = 0u;
 			seen_gen = g_imu_gen;
 			pthread_cond_wait(&g_imu_cond, &g_imu_lock);
 		}
@@ -1180,6 +1222,7 @@ rw_imu_pump_thread(void *arg)
 
 		if (!any_active) {
 			empty_streak = 0u;
+			burst_catchup = 0u;
 			if (ctl_failed) {
 				usleep(200000u);
 			}
@@ -1187,6 +1230,7 @@ rw_imu_pump_thread(void *arg)
 		}
 
 		bool got_samples = false;
+		bool any_full = false;
 		for (unsigned i = 0u; i < RW_VHID_SLOT_HW_COUNT; i++) {
 			struct rw_imu_batch batch;
 			fn_ev_create_motion3_t mk = (i == RW_VHID_SLOT_ACCEL) ? g_hid_api.ev_accel :
@@ -1205,6 +1249,9 @@ rw_imu_pump_thread(void *arg)
 			}
 			if (batch.count > 0u) {
 				got_samples = true;
+				if (batch.count == RW_IMU_BATCH_MAX) {
+					any_full = true;
+				}
 			}
 			if (rw_sensors_imu_rearm_step(&slot_empty[i], batch.count > 0u)) {
 				struct rw_imu_ctl rctl = { .enable = 2u, .rate_hz = active_hz[i] };
@@ -1212,7 +1259,8 @@ rw_imu_pump_thread(void *arg)
 			}
 			for (uint32_t k = 0u; k < batch.count; k++) {
 				const struct rw_imu_sample *s = &batch.samples[k];
-				uint64_t ts = s->timestamp_abs ? s->timestamp_abs : mach_absolute_time();
+				uint64_t raw_ts = s->timestamp_abs ? s->timestamp_abs : mach_absolute_time();
+				uint64_t ts = rw_sensors_mono_ts(raw_ts, raw_ts, &last_ts[i]);
 				double div = (i == RW_VHID_SLOT_ACCEL) ? -1000.0 : 1000.0;
 				double x = (double)s->v0 / div;
 				double y = (double)s->v1 / div;
@@ -1241,6 +1289,10 @@ rw_imu_pump_thread(void *arg)
 					        (CFIndex)sizeof(rep), 0u));
 				}
 			}
+		}
+		if (rw_sensors_burst_should_catchup(any_full, &burst_catchup)) {
+			empty_streak = 0u;
+			continue;
 		}
 		{
 			uint32_t sleep_us = rw_sensors_imu_backoff_step(&empty_streak, got_samples, false);
