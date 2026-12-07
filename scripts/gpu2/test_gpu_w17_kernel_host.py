@@ -144,7 +144,11 @@ def test_static_invariants() -> None:
     submit_fn = extract_function(gpu_s, "\nstatic uint32_t\nsubmit_rings(")
     assert "bool need_wake = dada_gpu_need_preempt_wake(" in submit_fn
     assert "if (need_wake) {" in submit_fn
-    assert "uint32_t idle_wait_ms = active_floor_held ? 50u : 10000u;" in extract_function(gpu_s, "\nstatic void\npreempt_thread(")
+    preempt_fn = extract_function(gpu_s, "\nstatic void\npreempt_thread(")
+    assert (
+        "uint32_t idle_wait_ms = active_floor_held ? 50u : 10000u;" in preempt_fn
+        or "uint32_t idle_wait_ms = dada_gpu_preempt_idle_wait_ms(active_floor_held," in preempt_fn
+    )
     assert "ring_nc=%u rec_nc=%u nc_sub=%llu pre_wakes=%llu" in gpu_s
 
     # FP_ARITH=0 lexical check on new pure helpers

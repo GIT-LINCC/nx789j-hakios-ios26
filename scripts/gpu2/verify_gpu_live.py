@@ -85,6 +85,7 @@ ALL_FIXTURES = (
     "prime-warming",
     "v58-wave16b-soak-8h2",
     "w17-kernel-nc-ring",
+    "w18-dark-spike-guard",
     "gmem-regression",
     "imageio-fallback",
     "espresso-fail",
@@ -273,6 +274,8 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
         "rec_nc": None,
         "nc_sub": None,
         "pre_wakes": None,
+        "dk_sup": None,
+        "spk_flt": None,
         "slumber": None,
         "idle_bw": None,
         "floor_hot_dc": None,
@@ -304,6 +307,8 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
         ("rec_nc", r"\brec_nc\s*[=:]\s*([0-9]+)"),
         ("nc_sub", r"\bnc_sub\s*[=:]\s*([0-9]+)"),
         ("pre_wakes", r"\bpre_wakes\s*[=:]\s*([0-9]+)"),
+        ("dk_sup", r"\bdk_sup\s*[=:]\s*([0-9]+)"),
+        ("spk_flt", r"\bspk_flt\s*[=:]\s*([0-9]+)"),
         ("slumber", r"\bslumber\s*[=:]\s*([0-9]+)"),
         ("idle_bw", r"\bidle_bw\s*[=:]\s*([0-9]+)"),
         ("floor_hot_dc", r"\bfloor_hot_dc\s*[=:]\s*([0-9]+)"),
@@ -339,7 +344,7 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
     for int_key in (
         "ready", "max_mhz", "bus", "bus_kbps", "busy_us",
         "submits_r0", "submits_r1", "preempts", "scratch_nc",
-        "ring_flushes", "ring_nc", "rec_nc", "nc_sub", "pre_wakes",
+        "ring_flushes", "ring_nc", "rec_nc", "nc_sub", "pre_wakes", "dk_sup", "spk_flt",
         "slumber", "idle_bw", "floor_hot_dc", "splash_zc", "slumb_e", "slumb_w",
         "kernel_gpu_faults", "kernel_gpu_hangs", "kernel_gpu_resets",
     ):
@@ -1286,6 +1291,24 @@ def build_offline_fixture(name: str) -> Tuple[Dict[str, str], str, bool]:
             "ring_flushes=0 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 slumb_e=135 slumb_w=134 "
             "ring_nc=1 rec_nc=1 nc_sub=233517 pre_wakes=2450\n"
             "hw.nx789j_fan_stats: soc_dc=408 batt_dc=310 rpm=0 auto=1\n"
+            "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
+        )
+        return snap, "healthy-g22", True
+    if name == "w18-dark-spike-guard":
+        snap = _make_snapshot_bundle(
+            wave_tag="G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58",
+            gpu_mhz=195,
+            busy_us=509340465,
+            soc_dc=382,
+            batt_dc=302,
+            fan_rpm=0,
+        )
+        snap["stats"] = (
+            "hw.nx789j_gpu_stats: ready=1 cur_mhz=195 idx=1/14 max_mhz=1100 bus=1 bus_kbps=1555000 "
+            "busy_us=509340465 submits_r0=231302 submits_r1=2215 preempts=1309 scratch_nc=1 "
+            "ring_flushes=0 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 slumb_e=136 slumb_w=135 "
+            "ring_nc=1 rec_nc=1 nc_sub=233517 pre_wakes=2450 dk_sup=42 spk_flt=19\n"
+            "hw.nx789j_fan_stats: soc_dc=382 batt_dc=302 rpm=0 auto=1\n"
             "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
         )
         return snap, "healthy-g22", True

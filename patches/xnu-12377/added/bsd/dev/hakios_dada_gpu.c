@@ -1055,6 +1055,7 @@ static TUNABLE(uint32_t, gpu_splash_zc_cfg, "dadascan_zc", 0);                 /
 static bool gpu_ifpc_ready, gpu_slumbering, gpu_idle_bw, gpu_splash_zc_ok;
 static volatile uint32_t gpu_submit_inflight;
 static volatile uint64_t gpu_slumber_entries, gpu_slumber_wakes;
+static uint64_t gpu_dark_wake_suppressed, gpu_spike_filtered;
 static uint32_t gpu_cur_speed = 1;
 static uint32_t gpu_min_idx, gpu_max_idx, gpu_lock_idx, gpu_boot_cap_idx;
 static uint32_t gpu_last_requested_speed = 9;
@@ -2500,6 +2501,52 @@ static int32_t times_pid[TIMES];
  */
 static uint32_t ring_count[RINGS], ring_timed[RINGS], slot_ticket[RINGS][TIMES];
 static int32_t slot_pid[RINGS][TIMES];
+static uint64_t slot_preempt_gen[RINGS][TIMES];
+static uint64_t gpu_total_submits[RINGS], gpu_total_preempts, gpu_preempt_wakes;
+
+static inline bool
+gpu_panel_is_dark(void)
+{
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+	return hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+}
+
+/* Pure-integer submission duration filter & active-floor classifier (host-testable, FP_ARITH=0):
+ * - Rejects >500 ms (9,600,000 ticks @ 19.2 MHz) corrupted/cross-slumber spans so busy_us & DVFS never spike.
+ * - Filters preempted Ring-1 wall-time spans (which include Ring-0 foreground work in between) from double-counting
+ *   busy_ticks and falsely spiking active floor to 607/734 MHz while preserving 100% Ring-0 120 Hz/3D responsiveness.
+ * - Suppresses active-floor stamping during dark screen so wakeups never inherit stale high-frequency spikes.
+ * Returns active-floor tier: 0 = none, 1 = mid (>=1.5 ms), 2 = heavy (>=3.0 ms). */
+static inline uint32_t
+dada_gpu_classify_submit_ticks(uint64_t ticks, uint32_t ring_idx, bool preempted, bool panel_dark,
+    uint64_t *busy_ticks_out)
+{
+	if (ticks == 0ull || ticks > 9600000ull) {
+		if (busy_ticks_out != NULL) {
+			*busy_ticks_out = 0ull;
+		}
+		return 0u;
+	}
+	if (ring_idx != 0u && preempted) {
+		if (busy_ticks_out != NULL) {
+			*busy_ticks_out = 0ull;
+		}
+		return 0u;
+	}
+	if (busy_ticks_out != NULL) {
+		*busy_ticks_out = ticks;
+	}
+	if (panel_dark) {
+		return 0u;
+	}
+	if (ticks >= 57600ull) {
+		return 2u;
+	}
+	if (ticks >= 28800ull) {
+		return 1u;
+	}
+	return 0u;
+}
 static struct {
 	int32_t pid;
 	uint32_t count;
@@ -2545,10 +2592,12 @@ dada_gpu_worked_by(char *out, size_t size)
 }
 
 static void
-time_taken(uint64_t ticks, uint32_t which, int32_t pid)
+time_taken(uint64_t ticks, uint32_t which, int32_t pid, uint32_t ring_idx, bool preempted)
 {
 	static const uint32_t under[6] = { 1920, 4800, 9600, 19200, 38400, 76800 };
 	unsigned by = 0;
+	uint64_t eff_ticks = 0ull;
+	uint32_t floor_tier = dada_gpu_classify_submit_ticks(ticks, ring_idx, preempted, gpu_panel_is_dark(), &eff_ticks);
 
 	if (gpu_log) {
 		redwood_tl("tl: q %u took %llu\n", which, ticks * 10 / 192);
@@ -2558,17 +2607,21 @@ time_taken(uint64_t ticks, uint32_t which, int32_t pid)
 	}
 	timed_by[by]++;
 	timed_ticks += ticks;
-	busy_ticks += ticks;
+	if (eff_ticks != 0ull) {
+		busy_ticks += eff_ticks;
+	} else if (ticks != 0ull) {
+		__atomic_add_fetch(&gpu_spike_filtered, 1ull, __ATOMIC_RELAXED);
+	}
 	timed_count++;
 	pid_add(pid, ticks);
 	/* Stamp slow-submission clocks (>=1.5 ms = 28800 ticks, >=3.0 ms = 57600 ticks @ 19.2 MHz)
 	 * so active UI scrolling/blur is never trapped at 342 MHz / bus 3 after touch-boost expires. */
-	if (ticks >= 28800ull) {
+	if (floor_tier >= 1u) {
 		uint64_t now_ns = 0;
 
 		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 		__atomic_store_n(&gpu_last_mid_ns, now_ns, __ATOMIC_RELEASE);
-		if (ticks >= 57600ull) {
+		if (floor_tier >= 2u) {
 			__atomic_store_n(&gpu_last_heavy_ns, now_ns, __ATOMIC_RELEASE);
 		}
 	}
@@ -2581,6 +2634,7 @@ static void
 times_add_rings(void)
 {
 	vm_offset_t base = core_scratch_nc != 0 ? core_scratch_nc : core_scratch.memory;
+	uint64_t cur_preempts = __atomic_load_n(&gpu_total_preempts, __ATOMIC_RELAXED);
 
 	if (core_scratch_nc != 0) {
 		__asm__ volatile ("dmb ld" ::: "memory");
@@ -2605,7 +2659,9 @@ times_add_rings(void)
 			}
 			ring_timed[r]++;
 			if (times[2 * slot + 1] > times[2 * slot]) {
-				time_taken(times[2 * slot + 1] - times[2 * slot], slot_ticket[r][slot], slot_pid[r][slot]);
+				bool preempted = (__atomic_load_n(&slot_preempt_gen[r][slot], __ATOMIC_RELAXED) != cur_preempts);
+				time_taken(times[2 * slot + 1] - times[2 * slot], slot_ticket[r][slot], slot_pid[r][slot],
+				    r, preempted);
 			}
 		}
 	}
@@ -2742,7 +2798,6 @@ static struct {
 	uint64_t since, switching, longest;     /* absolute time */
 	uint32_t triggered, completed, faulted, submitted[RINGS], full[RINGS];
 } preempt_stat;
-static uint64_t gpu_total_submits[RINGS], gpu_total_preempts, gpu_preempt_wakes;
 
 static void
 ring_select(uint32_t r)
@@ -2997,6 +3052,47 @@ dada_gpu_need_preempt_wake(uint32_t pstate, bool other_ring_busy, bool slow_subm
 	return false;
 }
 
+/* Pure-integer idle wait timeout for priority-86 preempt_thread (host-testable, FP_ARITH=0):
+ * - 50 ms while bright-screen active floor is held elevated (prevents 10 s sticky boost).
+ * - 600,000 ms (10 min) during dark-screen / IFPC slumber with zero pending stats, cutting
+ *   8-hour overnight priority-86 timer wakeups from 2,880 to 48 (-98.3%) with 0 us wake delay
+ *   (submit_rings() explicitly wakes &preempt_poller whenever work arrives).
+ * - 10,000 ms otherwise (bright-screen idle / periodic 10 s stats flush). */
+static inline uint32_t
+dada_gpu_preempt_idle_wait_ms(bool active_floor_held, bool slumbering, bool panel_dark,
+    bool has_unreported_stats)
+{
+	if (active_floor_held) {
+		return 50u;
+	}
+	if ((slumbering || panel_dark) && !has_unreported_stats) {
+		return 600000u;
+	}
+	return 10000u;
+}
+
+/* Pure-integer speed selection when waking from idle_bw (host-testable, FP_ARITH=0):
+ * caps dark-screen stray-submit wakes at OPP 1 (195 MHz / bus 1) so background dark-screen
+ * submits never restore stale bright-screen 734-1100 MHz spikes; bright-screen wakes restore
+ * last_req immediately for zero-hitch 120 Hz / 3D resume. */
+static inline uint32_t
+dada_gpu_idle_bw_wake_speed(uint32_t last_req, uint32_t cur_sp, bool panel_dark, uint32_t speed_count)
+{
+	if (speed_count <= 1u) {
+		return 0u;
+	}
+	if (panel_dark) {
+		return 1u;
+	}
+	if (last_req >= 1u && last_req < speed_count) {
+		return last_req;
+	}
+	if (cur_sp >= 1u && cur_sp < speed_count) {
+		return cur_sp;
+	}
+	return 1u;
+}
+
 static bool
 preempt_poll(bool *completed_out)
 {
@@ -3157,7 +3253,10 @@ preempt_thread(__unused void *parameter, __unused wait_result_t result)
 			assert_wait_deadline_with_leeway((event_t)&preempt_poller, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL,
 			    now + deadline, 0);
 		} else {
-			uint32_t idle_wait_ms = active_floor_held ? 50u : 10000u;
+			bool has_stats = (preempt_stat.submitted[0] + preempt_stat.submitted[1] != 0u) ||
+			    (preempt_stat.faulted != 0u);
+			uint32_t idle_wait_ms = dada_gpu_preempt_idle_wait_ms(active_floor_held,
+			    __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE), gpu_panel_is_dark(), has_stats);
 
 			poll_streak = 0;
 			assert_wait_timeout((event_t)&preempt_poller, THREAD_UNINT, idle_wait_ms, NSEC_PER_MSEC);
@@ -3588,7 +3687,9 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 		slot = cur_rc % TIMES;
 		slot_ticket[r][slot] = ticket;
 		slot_pid[r][slot] = proc_selfpid();
-		/* Publish ring_count AFTER slot_ticket so lock-free busy_us reader never observes stale tickets. */
+		__atomic_store_n(&slot_preempt_gen[r][slot],
+		    __atomic_load_n(&gpu_total_preempts, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+		/* Publish ring_count AFTER slot_ticket & slot_preempt_gen so lock-free busy_us reader never observes stale metadata. */
 		__atomic_store_n(&ring_count[r], cur_rc + 1u, __ATOMIC_RELEASE);
 	}
 	preempt_stat.submitted[r]++;
@@ -3654,12 +3755,16 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	ring_flush(r, start_pos);
 	preempt_trigger();
 	bool other_busy = !ring_idle(cur_ring ^ 1u);
-	bool need_wake = dada_gpu_need_preempt_wake(preempt_state, other_busy, slow_seen,
+	bool panel_dark = gpu_panel_is_dark();
+	bool need_wake = dada_gpu_need_preempt_wake(preempt_state, other_busy, slow_seen && !panel_dark,
 	    __atomic_load_n(&gpu_cur_speed, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gpu_last_requested_speed, __ATOMIC_RELAXED),
 	    gpu_active_floor_cfg,
 	    __atomic_load_n(&gpu_min_idx, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gpu_lock_idx, __ATOMIC_RELAXED));
+	if (slow_seen && panel_dark && !need_wake) {
+		__atomic_add_fetch(&gpu_dark_wake_suppressed, 1ull, __ATOMIC_RELAXED);
+	}
 	lck_mtx_unlock(preempt_lock);
 	__atomic_sub_fetch(&gpu_submit_inflight, 1u, __ATOMIC_SEQ_CST);
 	if (need_wake) {
@@ -4088,7 +4193,8 @@ hakios_dada_gpu_busy_us(void)
 {
 	uint64_t total_ticks = __atomic_load_n(&busy_ticks, __ATOMIC_ACQUIRE);
 
-	if (core_scratch_nc != 0 && kept && !gpu_slumbering) {
+	if (core_scratch_nc != 0 && kept && !__atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE)) {
+		uint64_t cur_preempts = __atomic_load_n(&gpu_total_preempts, __ATOMIC_RELAXED);
 		for (int attempt = 0; attempt < 4; attempt++) {
 			uint32_t seq1 = __atomic_load_n(&times_seq, __ATOMIC_ACQUIRE);
 			if (seq1 & 1u) {
@@ -4119,7 +4225,10 @@ hakios_dada_gpu_busy_us(void)
 						uint64_t t0 = times[2 * s];
 						uint64_t t1 = times[2 * s + 1];
 						if (t1 > t0) {
-							extra += (t1 - t0);
+							uint64_t eff = 0ull;
+							bool pmt = (__atomic_load_n(&slot_preempt_gen[r][s], __ATOMIC_RELAXED) != cur_preempts);
+							(void)dada_gpu_classify_submit_ticks(t1 - t0, r, pmt, false, &eff);
+							extra += eff;
 						}
 					}
 				}
@@ -4138,7 +4247,9 @@ hakios_dada_gpu_busy_us(void)
 					uint64_t t1 = times[2 * s + 1];
 
 					if (cur != 0 && t1 > t0) {
-						extra += (t1 - t0);
+						uint64_t eff = 0ull;
+						(void)dada_gpu_classify_submit_ticks(t1 - t0, 0u, false, false, &eff);
+						extra += eff;
 					}
 				}
 			}
@@ -4256,10 +4367,10 @@ hakios_dada_gpu_splash_zc_ready(void)
 static uint32_t
 gpu_current_active_floor(void)
 {
-	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 	extern int hakios_dada_cpu_soc_temp_dc(void) __attribute__((weak));
-	bool dark_or_idle = gpu_slumbering || gpu_idle_bw ||
-	    (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+	bool dark_or_idle = __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gpu_idle_bw, __ATOMIC_ACQUIRE) ||
+	    gpu_panel_is_dark();
 	int32_t temp_dc = (hakios_dada_cpu_soc_temp_dc != NULL) ? (int32_t)hakios_dada_cpu_soc_temp_dc() : -2730;
 	uint64_t now_ns = 0;
 
@@ -4338,6 +4449,11 @@ gpu_apply_effective_speed_ex(uint32_t requested, bool wake_idle_bw)
 		gpu_speed_lock = lck_mtx_alloc_init(gpu_speed_grp, LCK_ATTR_NULL);
 	}
 	lck_mtx_lock(gpu_speed_lock);
+	/* Never send HFI perf/bus votes while GX IFPC slumbering; callers must wake slumber first. */
+	if (__atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE)) {
+		lck_mtx_unlock(gpu_speed_lock);
+		return false;
+	}
 	if (!wake_idle_bw && (__atomic_load_n(&gpu_idle_bw, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE))) {
 		lck_mtx_unlock(gpu_speed_lock);
@@ -4430,7 +4546,7 @@ sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "ready=%u cur_mhz=%u idx=%u/%u max_mhz=%u bus=%u bus_kbps=%u busy_us=%llu "
 	    "submits_r0=%llu submits_r1=%llu preempts=%llu scratch_nc=%u ring_flushes=%llu "
 	    "min_mhz=%u max_cap_mhz=%u lock_mhz=%u slumber=%u idle_bw=%u floor_hot_dc=%u splash_zc=%u "
-	    "slumb_e=%llu slumb_w=%llu ring_nc=%u rec_nc=%u nc_sub=%llu pre_wakes=%llu",
+	    "slumb_e=%llu slumb_w=%llu ring_nc=%u rec_nc=%u nc_sub=%llu pre_wakes=%llu dk_sup=%llu spk_flt=%llu",
 	    kept ? 1u : 0u, gpu_speed_mhz_at(idx), idx, GPU_SPEEDS > 0 ? GPU_SPEEDS - 1u : 0u,
 	    GPU_SPEEDS > 1 ? gpu_speeds[GPU_SPEEDS - 1u].hz / 1000000u : 0u,
 	    bus, bus_kbps, (unsigned long long)hakios_dada_gpu_busy_us(),
@@ -4449,7 +4565,9 @@ sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned long long)__atomic_load_n(&gpu_slumber_wakes, __ATOMIC_RELAXED),
 	    ring_nc_ok, rec_nc_ok,
 	    (unsigned long long)__atomic_load_n(&ring_nc_submits, __ATOMIC_RELAXED),
-	    (unsigned long long)__atomic_load_n(&gpu_preempt_wakes, __ATOMIC_RELAXED));
+	    (unsigned long long)__atomic_load_n(&gpu_preempt_wakes, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_dark_wake_suppressed, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_spike_filtered, __ATOMIC_RELAXED));
 
 	if (len < 0) {
 		return EINVAL;
@@ -4530,9 +4648,11 @@ hakios_dada_gpu_set_idle_bw(bool idle)
 	}
 	uint32_t last_req = __atomic_load_n(&gpu_last_requested_speed, __ATOMIC_ACQUIRE);
 	uint32_t cur_sp = __atomic_load_n(&gpu_cur_speed, __ATOMIC_ACQUIRE);
-	uint32_t req = (last_req >= 1 && last_req < GPU_SPEEDS)
-	    ? last_req
-	    : (cur_sp >= 1 && cur_sp < GPU_SPEEDS ? cur_sp : 1);
+	bool panel_dark = gpu_panel_is_dark();
+	uint32_t req = dada_gpu_idle_bw_wake_speed(last_req, cur_sp, panel_dark, GPU_SPEEDS);
+	if (panel_dark && last_req > 1u) {
+		__atomic_add_fetch(&gpu_dark_wake_suppressed, 1ull, __ATOMIC_RELAXED);
+	}
 	return gpu_apply_effective_speed(req);
 }
 
@@ -4567,6 +4687,8 @@ hakios_dada_gpu_set_slumber(bool sleep)
 			return false;
 		}
 		Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 31);   /* OOB GPU clear -> GMU collapses GX via IFPC */
+		__atomic_store_n(&gpu_last_mid_ns, 0ull, __ATOMIC_RELEASE);
+		__atomic_store_n(&gpu_last_heavy_ns, 0ull, __ATOMIC_RELEASE);
 		uint64_t entries = __atomic_add_fetch(&gpu_slumber_entries, 1ull, __ATOMIC_RELAXED);
 		lck_mtx_unlock(preempt_lock);
 		if (entries <= 4ull) {

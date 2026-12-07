@@ -109,9 +109,10 @@ def test_offline_all_and_series_all() -> None:
         assert d1["lun5_touched"] is False
         assert d1["boot_b_intact"] is True
         assert d1["checks_failed"] == 0
-        assert d1["fixtures_passed"] == d1["fixtures_total"] == 14
+        assert d1["fixtures_passed"] == d1["fixtures_total"] == 15
         assert "v58-wave16b-soak-8h2" in d1["scenarios"]
         assert "w17-kernel-nc-ring" in d1["scenarios"]
+        assert "w18-dark-spike-guard" in d1["scenarios"]
         assert d1["readonly_guard_checks"] >= 16
         assert all(v == "CAUGHT" for v in d1["negative_guards"].values())
         assert len(d1["negative_guards"]) == 10
@@ -917,11 +918,20 @@ def test_wave17_v58_w16b_live_kernel_baseline_and_sha_lock() -> None:
     )
     assert r_bad_nc["verdict"] == "FAIL"
     assert any(f.startswith("kernel_gpu_nc_fastpath:") for f in r_bad_nc["failures"]), r_bad_nc["failures"]
-    print("  [PASS] 13. Wave 17 v58-wave16b 8.2h live hw.nx789j_gpu_stats baseline, slumber balance & NC ring gates PASS")
+
+    # Wave 18 dark-screen wake & preemption spike guard telemetry fixture
+    p18 = run_cli("--offline-fixture", "w18-dark-spike-guard", "--json")
+    assert p18.returncode == 0, p18.stdout
+    d18 = json.loads(p18.stdout)
+    assert d18["verdict"] == "PASS" and d18["kernel_slumber_balanced"] is True
+    assert d18["kernel_ring_flush_ratio"] == 0.0
+    sc18 = d18["parsed"]["sysctls"]
+    assert sc18["dk_sup"] == 42 and sc18["spk_flt"] == 19 and sc18["gpu_mhz"] == 195.0
+    print("  [PASS] 13. Wave 17-18 v58-wave16b 8.2h live hw.nx789j_gpu_stats baseline, slumber balance, NC ring & dark/spike gates PASS")
 
 
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-17) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-18) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
