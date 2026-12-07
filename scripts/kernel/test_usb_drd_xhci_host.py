@@ -638,6 +638,10 @@ struct mock_drd {
 	bool     fail_start_host;
 	int      suspend_calls;
 	int      resume_calls;
+	uint32_t dwc3_wr_cnt;
+	uint32_t qs_wr_cnt;
+	uint32_t qmp_wr_cnt;
+	uint32_t spmi_wr_cnt;
 	uint32_t glink_send_count;
 	uint32_t glink_last_opcode;
 };
@@ -662,14 +666,15 @@ static int md_glink_send(void *c, const void *buf, uint32_t len) {
 }
 static void md_dwc3_wr(void *c, uint32_t o, uint32_t v) {
 	struct mock_drd *d = (struct mock_drd *)c;
+	d->dwc3_wr_cnt++;
 	if (o == RWDRD_DWC3_GCTL) d->dwc3_gctl = v;
 	else if (o == RWDRD_DWC3_GUSB2PHYCFG0) d->dwc3_gusb2 = v;
 	else if (o == RWDRD_DWC3_GUSB3PIPECTL0) d->dwc3_gusb3 = v;
 }
 static uint32_t md_qs_rd(void *c, uint32_t o) { (void)o; return ((struct mock_drd *)c)->qscratch_hs; }
-static void md_qs_wr(void *c, uint32_t o, uint32_t v) { (void)o; ((struct mock_drd *)c)->qscratch_hs = v; }
+static void md_qs_wr(void *c, uint32_t o, uint32_t v) { (void)o; struct mock_drd *d = (struct mock_drd *)c; d->qs_wr_cnt++; d->qscratch_hs = v; }
 static uint32_t md_qmp_rd(void *c, uint32_t o) { (void)o; return ((struct mock_drd *)c)->qmp_typec; }
-static void md_qmp_wr(void *c, uint32_t o, uint32_t v) { (void)o; ((struct mock_drd *)c)->qmp_typec = v; }
+static void md_qmp_wr(void *c, uint32_t o, uint32_t v) { (void)o; struct mock_drd *d = (struct mock_drd *)c; d->qmp_wr_cnt++; d->qmp_typec = v; }
 static uint32_t md_g61(void *c) { return ((struct mock_drd *)c)->gpio61; }
 static int md_spmi_rd(void *c, uint16_t ppid, uint8_t reg, uint8_t *out) {
 	struct mock_drd *d = (struct mock_drd *)c;
@@ -680,6 +685,7 @@ static int md_spmi_rd(void *c, uint16_t ppid, uint8_t reg, uint8_t *out) {
 static int md_spmi_wr(void *c, uint16_t ppid, uint8_t reg, uint8_t val) {
 	struct mock_drd *d = (struct mock_drd *)c;
 	assert(ppid == RWDRD_PPID_EUSB2_REPEATER);
+	d->spmi_wr_cnt++;
 	if (d->rptr_ro) return -EPERM;
 	d->rptr_regs[reg] = val;
 	return 0;
@@ -1827,6 +1833,198 @@ test_wave11_otg_preflight_xhci_stats_and_pd_caps(void)
 	printf("[PASS] Wave-11 read-only OTG preflight, hw.nx789j_usb_xhci_stats & 140W PD caps C->Py verified\n");
 }
 
+/* ==== Wave-12: 50,000-step strict UBSan/ASan Fuzz (PD caps PDO/RDO + xHCI OTG preflight) ==== */
+
+static inline uint32_t
+fuzz_u32(uint64_t *s)
+{
+	return (uint32_t)fuzz_next_u64(s);
+}
+
+static void
+test_wave12_50k_pd_caps_xhci_preflight_fuzz(void)
+{
+	struct mock_drd md;
+	memset(&md, 0, sizeof(md));
+	md.dwc3_gsnpsid = 0x5533330au;
+	md.dwc3_gctl = RWDRD_GCTL_PRTCAP_DEVICE;
+	md.dwc3_gusb2 = RWDRD_GUSB2_SUSPHY;
+	struct rwdrd_ops ops = {
+		.cookie = &md,
+		.dwc3_rd32 = md_dwc3_rd, .dwc3_wr32 = md_dwc3_wr,
+		.qscratch_rd32 = md_qs_rd, .qscratch_wr32 = md_qs_wr,
+		.qmp_rd32 = md_qmp_rd, .qmp_wr32 = md_qmp_wr,
+		.gpio61_rd = md_g61,
+		.spmi_rptr_rd = md_spmi_rd, .spmi_rptr_wr = md_spmi_wr,
+		.glink_send = md_glink_send,
+		.suspend_device = md_susp, .resume_device = md_res,
+		.start_host = md_sh, .stop_host = md_th,
+	};
+	struct rwdrd_ctx ctx;
+	rwdrd_ctx_init(&ctx, &ops);
+
+	/* Regression checks for Wave-12 kernel hardening */
+	struct rwpd_pdo_info pi;
+	/* EPR AVS with max_mv=0, min_mv=0, pdp=100W MUST be rejected */
+	assert(!rwpd_decode_pdo((3u << 30) | (1u << 28) | 100u, &pi));
+	/* Valid EPR AVS sets epr_active=1; swapping to non-EPR SPR PDO clears stale epr_active=0 */
+	uint32_t epr_pdo[2] = { (100u << 10) | 300u, (3u << 30) | (1u << 28) | (280u << 17) | (150u << 8) | 140u };
+	rwpd_ingest_ucsi_pdos(&ctx, epr_pdo, 2u, true);
+	assert(ctx.pd.epr_active == 1u);
+	uint32_t spr_pdo[1] = { (100u << 10) | 300u };
+	rwpd_ingest_ucsi_pdos(&ctx, spr_pdo, 1u, true);
+	assert(ctx.pd.epr_active == 0u);
+	/* Defensive upper-bound clamp in rwpd_format_caps even if src_pdo_count > RWPD_MAX_PDOS */
+	struct rwpd_telem corrupt = ctx.pd;
+	corrupt.src_pdo_count = 250u;
+	char cbuf[512];
+	assert(rwpd_format_caps(&corrupt, cbuf, sizeof(cbuf)) > 0);
+	assert(rwpd_format_caps(&ctx.pd, cbuf, 16u) == -EINVAL);
+	assert(rxhci_format_stats(NULL, NULL, cbuf, 32u) == -EINVAL);
+
+	uint64_t rng = 0x789a5c3d11223344ULL;
+	uint32_t pd_valid_sets = 0u, preflight_ready = 0u, preflight_blocked = 0u, preflight_standby = 0u;
+	char sbuf[512], xbuf[384];
+
+	/* 25,000 steps: PD PDO/RDO/caps exotic/truncated/boundary fuzz */
+	for (uint32_t step = 0u; step < 25000u; step++) {
+		uint32_t raw_pdos[16];
+		uint8_t cnt = (uint8_t)(fuzz_u32(&rng) % 17u);
+		for (uint8_t i = 0u; i < cnt; i++) {
+			uint32_t mode = fuzz_u32(&rng) & 7u;
+			if (mode == 0u) {
+				raw_pdos[i] = fuzz_u32(&rng); /* Fully arbitrary 32-bit word */
+			} else if (mode == 1u) {
+				raw_pdos[i] = (((fuzz_u32(&rng) % 600u) + 10u) << 10) | (fuzz_u32(&rng) % 501u); /* FIX */
+			} else if (mode == 2u) {
+				uint32_t lo = 50u + (fuzz_u32(&rng) % 150u);
+				uint32_t hi = lo + (fuzz_u32(&rng) % 250u);
+				raw_pdos[i] = (1u << 30) | (hi << 20) | (lo << 10) | (10u + (fuzz_u32(&rng) % 400u)); /* BAT */
+			} else if (mode == 3u) {
+				uint32_t lo = 50u + (fuzz_u32(&rng) % 150u);
+				uint32_t hi = lo + (fuzz_u32(&rng) % 250u);
+				raw_pdos[i] = (2u << 30) | (hi << 20) | (lo << 10) | (50u + (fuzz_u32(&rng) % 500u)); /* VAR */
+			} else if (mode == 4u) {
+				uint32_t lo = 33u + (fuzz_u32(&rng) % 60u);
+				uint32_t hi = lo + (fuzz_u32(&rng) % 120u);
+				raw_pdos[i] = (3u << 30) | (0u << 28) | ((hi & 0xffu) << 17) | ((lo & 0xffu) << 8) | (10u + (fuzz_u32(&rng) % 100u)); /* PPS */
+			} else if (mode == 5u) {
+				uint32_t lo = 150u + (fuzz_u32(&rng) % 50u);
+				uint32_t hi = lo + (fuzz_u32(&rng) % 280u);
+				raw_pdos[i] = (3u << 30) | (1u << 28) | ((hi & 0x1ffu) << 17) | ((lo & 0xffu) << 8) | (15u + (fuzz_u32(&rng) % 225u)); /* EPR AVS */
+			} else {
+				/* Deliberately malformed: 0, 0xFFFFFFFF, inverted range, or zero-mV EPR */
+				static const uint32_t bads[4] = { 0u, 0xffffffffu, (3u << 30) | (1u << 28) | 140u, (3u << 30) | (50u << 17) | (200u << 8) | 50u };
+				raw_pdos[i] = bads[fuzz_u32(&rng) & 3u];
+			}
+		}
+		rwpd_ingest_ucsi_pdos(&ctx, raw_pdos, cnt, true);
+		assert(ctx.pd.src_pdo_count <= RWPD_MAX_PDOS);
+		assert(ctx.pd.pps_pdo_count <= ctx.pd.src_pdo_count);
+		assert(ctx.pd.pmic_writes == 0u);
+		if (ctx.pd.src_pdo_count > 0u) {
+			pd_valid_sets++;
+		}
+		uint32_t raw_rdo = fuzz_u32(&rng);
+		struct rwpd_rdo_info rdo;
+		(void)rwpd_decode_rdo(raw_rdo, ctx.pd.src_pdos, ctx.pd.src_pdo_count, &rdo);
+		size_t cap_c = 32u + (fuzz_u32(&rng) % (sizeof(cbuf) - 32u));
+		int nc = rwpd_format_caps(&ctx.pd, cbuf, cap_c);
+		assert(nc > 0 && cbuf[cap_c - 1u] == '\0' ? true : (size_t)nc < cap_c);
+		assert(strlen(cbuf) < cap_c);
+		size_t cap_s = 64u + (fuzz_u32(&rng) % (sizeof(sbuf) - 64u));
+		int ns = rwpd_format_stats(&ctx.pd, sbuf, cap_s);
+		assert(ns > 0 && strlen(sbuf) < cap_s);
+	}
+
+	/* 25,000 steps: strictly read-only OTG preflight & xHCI stats formatter fuzz (0 MMIO/SPMI writes!) */
+	struct rxhci_state hc;
+	for (uint32_t step = 0u; step < 25000u; step++) {
+		uint32_t r = fuzz_u32(&rng);
+		bool drd_ready = (r & 1u) != 0u;
+		bool dma_ok = (r & 2u) != 0u;
+		bool lpm_on = (r & 4u) != 0u;
+		bool valid_id = (r & 8u) != 0u;
+		bool use_hc = (r & 16u) != 0u;
+
+		md.dwc3_gsnpsid = valid_id ? ((r & 32u) ? 0x5533330au : 0x33313930u) : ((r & 32u) ? 0xffffffffu : 0u);
+		md.dwc3_gusb2 = RWDRD_GUSB2_SUSPHY | (lpm_on ? RWDRD_GUSB2_ENBLSLPM : 0u);
+
+		memset(&hc, 0, sizeof(hc));
+		if (use_hc) {
+			hc.initialized = (r & 64u) != 0u;
+			hc.running = hc.initialized && ((r & 128u) != 0u);
+			hc.halted_clean = !hc.running;
+			hc.msc_readonly = (r & 256u) != 0u;
+			hc.max_ports = (uint8_t)(r % 5u);
+			hc.noop_passed = fuzz_u32(&rng) & 0xffu;
+			hc.last_err = (r & 512u) ? -EIO : 0;
+			for (uint32_t s = 0u; s < RXHCI_MAX_DEV_SLOTS; s++) {
+				uint32_t sr = fuzz_u32(&rng);
+				hc.devs[s].present = (sr & 1u) != 0u;
+				hc.devs[s].has_msc = (sr & 2u) != 0u;
+				hc.devs[s].has_hid = (sr & 4u) != 0u;
+				hc.devs[s].has_uac2 = (sr & 8u) != 0u;
+			}
+		}
+
+		uint32_t w0 = md.dwc3_wr_cnt, q0 = md.qs_wr_cnt, m0 = md.qmp_wr_cnt, p0 = md.spmi_wr_cnt, g0 = md.glink_send_count;
+		int s0 = md.suspend_calls;
+		struct rxhci_otg_preflight pf;
+		rwdrd_eval_otg_preflight_ro(&ctx, use_hc ? &hc : NULL, dma_ok, drd_ready, &pf);
+		/* HARD REDLINE: zero writes & zero COM6/COM7 suspensions! */
+		assert(md.dwc3_wr_cnt == w0 && md.qs_wr_cnt == q0 && md.qmp_wr_cnt == m0 &&
+		       md.spmi_wr_cnt == p0 && md.glink_send_count == g0 && md.suspend_calls == s0);
+		assert(pf.pmic_writes == 0u);
+
+		size_t xcap = 64u + (fuzz_u32(&rng) % (sizeof(xbuf) - 64u));
+		int nx = rxhci_format_stats(use_hc ? &hc : NULL, &pf, xbuf, xcap);
+		assert(nx > 0 && strlen(xbuf) < xcap);
+		if (pf.ready_for_otg) {
+			preflight_ready++;
+			if (xcap >= 180u) assert(strstr(xbuf, "otg_preflight=ready") != NULL);
+		} else if (!pf.dma_contig || !pf.gsnpsid_ok || pf.usb2_lpm != 0u || !pf.msc_readonly) {
+			preflight_blocked++;
+			if (xcap >= 180u) assert(strstr(xbuf, "otg_preflight=blocked") != NULL);
+		} else {
+			preflight_standby++;
+			if (xcap >= 180u) assert(strstr(xbuf, "otg_preflight=standby") != NULL);
+		}
+	}
+
+	/* Emit all 4 PDO capability variants verbatim for direct C -> Python parse_usb_pd_caps() E2E */
+	printf("C_E2E_WAVE12_CAPS_BEGIN\n");
+	rwpd_ingest_ucsi_pdos(&ctx, spr_pdo, 0u, true);
+	assert(rwpd_format_caps(&ctx.pd, cbuf, sizeof(cbuf)) > 0);
+	printf("CAPS_NONE: %s\n", cbuf);
+
+	uint32_t mix_fvb[3] = {
+		(100u << 10) | 300u,
+		(2u << 30) | (240u << 20) | (100u << 10) | 300u, /* VAR 5000-12000mV 3000mA */
+		(1u << 30) | (200u << 20) | (100u << 10) | 180u, /* BAT 5000-10000mV 45000mW */
+	};
+	rwpd_ingest_ucsi_pdos(&ctx, mix_fvb, 3u, true);
+	assert(rwpd_format_caps(&ctx.pd, cbuf, sizeof(cbuf)) > 0);
+	printf("CAPS_FVB: %s\n", cbuf);
+
+	uint32_t mix_pps[2] = {
+		(100u << 10) | 300u,
+		(3u << 30) | (0u << 28) | (110u << 17) | (33u << 8) | 100u, /* PPS 3300-11000mV 5000mA */
+	};
+	rwpd_ingest_ucsi_pdos(&ctx, mix_pps, 2u, true);
+	assert(rwpd_format_caps(&ctx.pd, cbuf, sizeof(cbuf)) > 0);
+	printf("CAPS_PPS: %s\n", cbuf);
+
+	rwpd_ingest_ucsi_pdos(&ctx, epr_pdo, 2u, true);
+	assert(rwpd_format_caps(&ctx.pd, cbuf, sizeof(cbuf)) > 0);
+	printf("CAPS_EPR: %s\n", cbuf);
+	printf("C_E2E_WAVE12_CAPS_END\n");
+
+	assert(pd_valid_sets > 15000u && preflight_ready > 1000u && preflight_blocked > 10000u && preflight_standby > 1000u);
+	printf("[PASS] Wave-12 50,000-step strict UBSan/ASan fuzz (25k PD caps/RDO [%u sets] + 25k RO OTG preflight [r=%u s=%u b=%u, 0 wr]) clean\n",
+	    pd_valid_sets, preflight_ready, preflight_standby, preflight_blocked);
+}
+
 int main(void)
 {
 	test_xhci_full_stack();
@@ -1840,6 +2038,7 @@ int main(void)
 	test_wave7_usb2_lpm_telemetry_and_c_to_py_contract();
 	test_wave10_50k_drd_xhci_thermal_fuzz();
 	test_wave11_otg_preflight_xhci_stats_and_pd_caps();
+	test_wave12_50k_pd_caps_xhci_preflight_fuzz();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }
@@ -1848,14 +2047,14 @@ int main(void)
 
 def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     verify_py = REPO / "scripts/kernel/verify_usb_nfc_live.py"
-    # 1. Single-shot offline fixtures (17/17 incl. live NX789J v58w6 + Wave-11 pd_caps/xhci + 18 RO guards)
+    # 1. Single-shot offline fixtures (18/18 incl. live NX789J v58w6 + v58w7 6-sysctl + Wave-11 pd_caps/xhci + 18 RO guards)
     r_fix = subprocess.run(
         [sys.executable, str(verify_py), "--offline-fixture", "all"],
         capture_output=True, text=True, check=True,
     )
     j_fix = json.loads(r_fix.stdout)
     assert j_fix["schema"] == "nx789j.usbnfc.verify.v1" and j_fix["readonly"] is True
-    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 17
+    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 18
 
     # 2. Multi-sample series offline fixtures (8/8 + 17 readonly-guard checks)
     r_sfix = subprocess.run(
@@ -2160,10 +2359,159 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     assert "http://" not in dh_txt and "https://" not in dh_txt
     assert "## Cross-Wave Regression Diff Summary" in dm_txt and "## Regressions" in dm_txt
 
+    # 8. Wave-12: C->Py all-PDO variant parsing, --com7-retries (transient vs fatal), & 7-point --export-bundle/--verify-bundle tamper tests
+    m12 = re.search(r"C_E2E_WAVE12_CAPS_BEGIN\n(.*?)C_E2E_WAVE12_CAPS_END", c_stdout, flags=re.S)
+    assert m12 is not None, "Missing C_E2E_WAVE12_CAPS output from harness"
+    caps_map = {}
+    for ln in m12.group(1).splitlines():
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            caps_map[k.strip()] = v.strip()
+    assert set(caps_map.keys()) == {"CAPS_NONE", "CAPS_FVB", "CAPS_PPS", "CAPS_EPR"}
+    r_cparse = subprocess.run(
+        [sys.executable, "-c",
+         f"import sys, json; sys.path.insert(0, {str(verify_py.parent)!r}); "
+         f"import verify_usb_nfc_live as v; m = {caps_map!r}; "
+         "a = v.parse_usb_pd_caps(m['CAPS_NONE']); assert a['pdo_count'] == 0 and a['pmic_wr'] == 0; "
+         "b = v.parse_usb_pd_caps(m['CAPS_FVB']); assert b['pdo_count'] == 3 and b['max_mv'] == 12000 and b['max_w'] == 45; "
+         "c = v.parse_usb_pd_caps(m['CAPS_PPS']); assert c['pdo_count'] == 2 and c['pps_count'] == 1 and c['max_mv'] == 11000; "
+         "d = v.parse_usb_pd_caps(m['CAPS_EPR']); assert d['pdo_count'] == 2 and d['epr_avs_count'] == 1 and d['max_w'] == 140"],
+        check=True,
+    )
+    assert r_cparse.returncode == 0
+
+    # 8a. --com7-retries transient busy recovery (recovers on retry 1, com7_retries_used == 1)
+    flaky_hot = tmpdir / "flaky_hot.py"
+    flaky_state = tmpdir / "flaky_state.txt"
+    flaky_hot.write_text(
+        "import sys, pathlib\n"
+        f"sf = pathlib.Path({str(flaky_state)!r})\n"
+        "n = int(sf.read_text()) if sf.is_file() else 0\n"
+        "sf.write_text(str(n + 1))\n"
+        "key = sys.argv[4]\n"
+        "if n == 0 and key == 'hw.nx789j_nfc_probe':\n"
+        "    sys.stderr.write('SerialException: could not open port COM7: Access is denied (busy)\\n')\n"
+        "    raise SystemExit(1)\n"
+        "M = {\n"
+        "  'hw.nx789j_nfc_probe': 'sda=0 scl=0 ven=0 clkreq=0 irq=0 egpio=0xf sn300_ack=0 st21_ack=0 hint=none i2c_wr=0',\n"
+        "  'hw.nx789j_usb_drd_stats': 'role=device policy=0 cc=2 gpio61=1 scope=1 dev_susp=0 host=0 rptr=0 sw_host=0 sw_dev=0 rollbacks=0 ucsi_ntf=0 alt_ntf=0 svid=0x0 dp_pin=0x0 hpd=0 xhci_noop=0 xhci_ports=0 usb2_lpm=0 err=0',\n"
+        "  'hw.nx789j_usb_pd_stats': 'online=1 proto=SDP pps=0 epr=0 live_mv=5000 live_ma=494 live_mw=2470 neg_mv=5000 neg_ma=500 neg_mw=2500 max_mv=5000 max_ma=500 max_w=3 icl_ma=500 pdo_pos=1 src_pdos=1 pps_pdos=0 cc=CC2 temp_dc=365 rdo=0x0 pmic_wr=0',\n"
+        "  'hw.nx789j_chg_thermal': 'level=1(mild) batt_c=36.5 health=1 dark=0 chg=1 cap_ma=6000 icl_ma=500 live_ma=494 adsp_throt=1 over_ma=0 trans=1 pmic_wr=0',\n"
+        "  'hw.nx789j_nfc_stats': 'chip=none addr=0x0 pwr=0 nci=0 poll=0 ver=0x0 mfr=0x0 max_ctrl=0 irq=0 clkreq=0 feat=0x0 tx=0 rx=0 i2c_err=0 tags=0 err=0',\n"
+        "  'hw.nx789j_usb_pd_caps': 'PDO1:FIX 5000mV 500mA',\n"
+        "  'hw.nx789j_usb_xhci_stats': 'running=0 halted=1 dma_contig=1 gsnpsid_ok=1 otg_preflight=ready ports=0 active_slots=0 noop=0 msc=0 msc_ro=1 hid=0 uac2=0 usb2_lpm=0 pmic_wr=0 err=0',\n"
+        "}\n"
+        "print('status=0: ' + M[key] + '\\x00')\n",
+        encoding="utf-8",
+    )
+    r_ret = subprocess.run(
+        [sys.executable, str(verify_py), "--com7", "COM7", "--hot-py", str(flaky_hot),
+         "--com7-retries", "2", "--com7-retry-delay-ms", "10"],
+        capture_output=True, text=True, check=True,
+    )
+    j_ret = json.loads(r_ret.stdout)
+    assert j_ret["verdict"] == "PASS" and j_ret["readonly"] is True and j_ret["com7_retries_used"] == 1
+
+    # 8b. Non-transient error MUST NOT retry (attempts == 1, structured JSON COM7_QUERY_ERROR, zero traceback)
+    fatal_hot = tmpdir / "fatal_hot.py"
+    fatal_cnt = tmpdir / "fatal_cnt.txt"
+    fatal_hot.write_text(
+        "import sys, pathlib\n"
+        f"sf = pathlib.Path({str(fatal_cnt)!r})\n"
+        "n = int(sf.read_text()) if sf.is_file() else 0\n"
+        "sf.write_text(str(n + 1))\n"
+        "sys.stderr.write('unknown sysctl key fatal fault\\n')\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    r_fat = subprocess.run(
+        [sys.executable, str(verify_py), "--com7", "COM7", "--hot-py", str(fatal_hot),
+         "--com7-retries", "2", "--com7-retry-delay-ms", "10"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_fat.returncode == 1 and "Traceback" not in r_fat.stderr
+    j_fat = json.loads(r_fat.stdout)
+    assert j_fat["verdict"] == "FAIL" and j_fat["readonly"] is True
+    assert j_fat["com7_retries_used"] == 0 and "COM7_QUERY_ERROR" in j_fat["failed_codes"]
+    assert int(fatal_cnt.read_text()) == 1
+
+    # Out-of-range --com7-retries 4 rejected with rc=2
+    r_badret = subprocess.run(
+        [sys.executable, str(verify_py), "--offline-fixture", "all", "--com7-retries", "4"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_badret.returncode == 2
+
+    # 8c. Signed tamper-evident --export-bundle & 7-point --verify-bundle (+ all 7 tamper checks)
+    bdir = tmpdir / "w12_bundle"
+    r_exp = subprocess.run(
+        [sys.executable, str(verify_py), "--offline-fixture", "live-nx789j-v58w7-6sysctl",
+         "--wave-name", "v58-wave12", "--export-bundle", str(bdir)],
+        capture_output=True, text=True, check=True,
+    )
+    j_exp = json.loads(r_exp.stdout)
+    assert j_exp["verdict"] == "PASS" and j_exp["bundle_export"]["self_verify_verdict"] == "PASS"
+    assert j_exp["bundle_export"]["self_verify_checks"] == "7/7" and j_exp["bundle_export"]["artifact_count"] == 4
+
+    b_html = tmpdir / "bundle_verify.html"
+    b_md = tmpdir / "bundle_verify.md"
+    r_vok = subprocess.run(
+        [sys.executable, str(verify_py), "--verify-bundle", str(bdir), "--require-pass",
+         "--report-html", str(b_html), "--report-md", str(b_md)],
+        capture_output=True, text=True, check=True,
+    )
+    j_vok = json.loads(r_vok.stdout)
+    assert j_vok["schema"] == "nx789j.usbnfc.bundle_verify.v1" and j_vok["readonly"] is True
+    assert j_vok["verdict"] == "PASS" and j_vok["checks_passed"] == 7 and j_vok["checks_failed"] == 0
+    assert b"\r" not in b_html.read_bytes() and b"\r" not in b_md.read_bytes()
+    assert "http://" not in b_html.read_text(encoding="utf-8") and "https://" not in b_html.read_text(encoding="utf-8")
+
+    def _clone_and_resign(dst: Path, mutate_fn) -> None:
+        import hashlib, shutil
+        shutil.copytree(bdir, dst)
+        resign = mutate_fn(dst)
+        if resign:
+            man_p = dst / "bundle_manifest.json"
+            man = json.loads(man_p.read_text(encoding="utf-8"))
+            arts = []
+            for a in man["artifacts"]:
+                raw = (dst / a["path"]).read_bytes()
+                arts.append({"path": a["path"], "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
+            man["artifacts"] = arts
+            mb = (json.dumps(man, indent=2) + "\n").encode("utf-8")
+            man_p.write_bytes(mb)
+            entries = sorted([(a["path"], a["sha256"]) for a in arts] + [("bundle_manifest.json", hashlib.sha256(mb).hexdigest())])
+            (dst / "SHA256SUMS.txt").write_bytes("".join(f"{h}  {p}\n" for p, h in entries).encode("utf-8"))
+
+    tamper_cases = [
+        ("t1_hash", lambda d: ((d / "usbnfc_report.md").write_bytes((d / "usbnfc_report.md").read_bytes() + b"x"), False)[1],
+         "sha256sums_and_manifest_verified", False),
+        ("t2_rogue", lambda d: ((d / "rogue.txt").write_bytes(b"stray\n"), False)[1],
+         "no_untracked_files_in_bundle", False),
+        ("t3_crlf", lambda d: ((d / "usbnfc_report.md").write_bytes((d / "usbnfc_report.md").read_bytes().replace(b"\n", b"\r\n")), True)[1],
+         "pure_lf_all_text_artifacts", False),
+        ("t4_url", lambda d: ((d / "usbnfc_report.html").write_bytes((d / "usbnfc_report.html").read_bytes().replace(b"</body>", b"<!-- https://cdn.example --></body>")), True)[1],
+         "html_zero_external_urls_and_scripts", False),
+        ("t5_xss", lambda d: ((d / "usbnfc_report.html").write_bytes((d / "usbnfc_report.html").read_bytes().replace(b"</body>", b"<script>x()</script></body>")), True)[1],
+         "html_zero_external_urls_and_scripts", False),
+        ("t6_ro", lambda d: ((d / "usbnfc_verdict.json").write_bytes((d / "usbnfc_verdict.json").read_bytes().replace(b'"readonly": true', b'"readonly": false')), True)[1],
+         "json_contracts_parseable_and_readonly", False),
+        ("t7_pass", lambda d: ((d / "bundle_manifest.json").write_bytes((d / "bundle_manifest.json").read_bytes().replace(b'"overall_pass": true', b'"overall_pass": false')), True)[1],
+         "manifest_safety_and_verdict_gate", True),
+    ]
+    for tname, mfn, exp_chk, req_p in tamper_cases:
+        tdst = tmpdir / f"bundle_{tname}"
+        _clone_and_resign(tdst, mfn)
+        cmd = [sys.executable, str(verify_py), "--verify-bundle", str(tdst)] + (["--require-pass"] if req_p else [])
+        r_t = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        assert r_t.returncode == 1, f"Tamper {tname} was not rejected!"
+        j_t = json.loads(r_t.stdout)
+        assert j_t["verdict"] == "FAIL" and exp_chk in j_t["failed_codes"], f"Tamper {tname}: {j_t['failed_codes']}"
+
     print(
-        f"[PASS] verify_usb_nfc_live.py Wave-11 E2E: 17/17 single ({j_fix['assertions_total']}) + "
+        f"[PASS] verify_usb_nfc_live.py Wave-12 E2E: 18/18 single ({j_fix['assertions_total']}) + "
         f"8/8 series ({j_sfix['assertions_total']}) + 10/10 serial ({j_lfix['assertions_total']}) + "
-        f"6/6 diff ({j_dfix['assertions_total']}) + 140W PD caps/xHCI OTG C->Py + --compare rc=2 + HTML/MD XSS PASS"
+        f"6/6 diff ({j_dfix['assertions_total']}) + --com7-retries + 7/7 signed bundle & 7/7 tamper CAUGHT PASS"
     )
 
 
@@ -2178,7 +2526,7 @@ def main() -> int:
         cmd = [
             cc, "-std=gnu11", "-O1", "-g",
             "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
             "-I", str(XHCI_H.parent),
             "-I", str(USB_HC_H.parent),
             str(XHCI_C), str(DRD_C), str(USB_HC_C), str(harness),

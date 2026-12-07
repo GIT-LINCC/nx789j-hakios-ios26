@@ -20,6 +20,7 @@ Exit code: 0 = PASS, 1 = FAIL.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import re
@@ -33,6 +34,48 @@ SCHEMA_VERSION = "nx789j.usbnfc.verify.v1"
 SERIES_SCHEMA_VERSION = "nx789j.usbnfc.series.v1"
 SERIAL_SCHEMA_VERSION = "nx789j.usbnfc.serial.v1"
 DIFF_SCHEMA_VERSION = "nx789j.usbnfc.diff.v1"
+BUNDLE_SCHEMA_VERSION = "nx789j.usbnfc.bundle.v1"
+BUNDLE_VERIFY_SCHEMA_VERSION = "nx789j.usbnfc.bundle_verify.v1"
+
+TRANSIENT_COM7_PATTERNS = (
+    "busy",
+    "timeout",
+    "timed out",
+    "access is denied",
+    "permissionerror",
+    "could not open port",
+    "hotr",
+    "crc",
+    "short read",
+    "broken pipe",
+    "device not ready",
+    "resource temporarily unavailable",
+    "serialexception",
+    "clearcommerror",
+    "write timeout",
+)
+
+REDLINE_FAIL_CODES = frozenset({
+    "DRD_USB2_LPM_ENABLED",
+    "DRD_BOOT_NOT_DEVICE",
+    "PD_PMIC_WRITE_VIOLATION",
+    "THERM_PMIC_WRITE_VIOLATION",
+    "NFC_RO_WRITE_VIOLATION",
+    "PD_CAPS_PMIC_WR_ZERO",
+    "XHCI_PMIC_WR_ZERO",
+    "XHCI_USB2_LPM_ZERO",
+    "SERIES_SUSTAINED_USB2_LPM_ZERO",
+    "SERIES_SUSTAINED_PMIC_WR_ZERO",
+    "SERIES_SUSTAINED_NFC_I2C_WR_ZERO",
+    "SERIES_SUSTAINED_COM6_COM7_INTACT",
+    "SERIAL_COM6_COM7_PRESERVED",
+    "SERIAL_ZERO_USB2_LPM",
+    "SERIAL_ZERO_FORBIDDEN_PMIC",
+    "USB2_LPM_REGRESSION",
+    "PMIC_WRITE_REGRESSION",
+    "NFC_I2C_WRITE_REGRESSION",
+    "COM6_COM7_DROP_REGRESSION",
+})
 
 # Stock nx789j-stock.dts qcom,battery_charger qcom,thermal-mitigation 6-tier table (mA)
 STOCK_THERMAL_LEVELS: dict[int, tuple[str, int]] = {
@@ -639,6 +682,32 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
             True,
             None,
         ),
+        "live-nx789j-v58w7-6sysctl": (
+            mk(**{
+                "hw.nx789j_nfc_probe": "sda=0 scl=0 ven=0 clkreq=0 irq=0 egpio=0xf sn300_ack=0 st21_ack=0 hint=none i2c_wr=0",
+                "hw.nx789j_usb_drd_stats": base_drd.replace("cc=1 gpio61=0", "cc=2 gpio61=1"),
+                "hw.nx789j_usb_pd_stats": (
+                    "online=1 proto=SDP pps=0 epr=0 live_mv=5000 live_ma=494 live_mw=2470 "
+                    "neg_mv=5000 neg_ma=500 neg_mw=2500 max_mv=5000 max_ma=500 max_w=3 icl_ma=500 "
+                    "pdo_pos=1 src_pdos=1 pps_pdos=0 cc=CC2 temp_dc=365 rdo=0x0 pmic_wr=0"
+                ),
+                "hw.nx789j_usb_pd_caps": "PDO1:FIX 5000mV 500mA",
+                "hw.nx789j_usb_xhci_stats": (
+                    "running=0 halted=1 dma_contig=1 gsnpsid_ok=1 otg_preflight=ready "
+                    "ports=0 active_slots=0 noop=0 msc=0 msc_ro=1 hid=0 uac2=0 usb2_lpm=0 pmic_wr=0 err=0"
+                ),
+                "hw.nx789j_chg_thermal": (
+                    "level=1(mild) batt_c=36.5 health=1 dark=0 chg=1 cap_ma=6000 "
+                    "icl_ma=500 live_ma=494 adsp_throt=1 over_ma=0 trans=1 pmic_wr=0"
+                ),
+                "hw.nx789j_nfc_stats": (
+                    "chip=none addr=0x0 pwr=0 nci=0 poll=0 ver=0x0 mfr=0x0 max_ctrl=0 "
+                    "irq=0 clkreq=0 feat=0x0 tx=0 rx=0 i2c_err=0 tags=0 err=0"
+                ),
+            }),
+            True,
+            None,
+        ),
         "pd-pps-charging": (mk(**{"hw.nx789j_usb_pd_stats": pd_pps, "hw.nx789j_chg_thermal": therm_pps}), True, None),
         "thermal-throttling": (mk(**{"hw.nx789j_usb_pd_stats": pd_hot, "hw.nx789j_chg_thermal": therm_hot}), True, None),
         "nfc-sn300-powered": (
@@ -775,8 +844,28 @@ def run_readonly_guard_selftest() -> tuple[int, list[str]]:
     return passed, errors
 
 
-def run_com7_readonly(com_port: str, hot_py: str, timeout_sec: int) -> dict[str, str]:
+def _is_transient_com7_error(detail: str) -> bool:
+    """Return True only for transient serial/USB-CDC busy/timeout/framing faults (never policy/contract errors)."""
+    low = detail.lower()
+    if "readonly_violation" in low or "refusing non-allowlisted" in low:
+        return False
+    return any(tok in low for tok in TRANSIENT_COM7_PATTERNS)
+
+
+def run_com7_readonly(
+    com_port: str,
+    hot_py: str,
+    timeout_sec: int,
+    *,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_counter: list[int] | None = None,
+) -> dict[str, str]:
     """Execute strictly read-only sysctl queries over COM7 using hot.py `sysctl <key>` (zero value arg)."""
+    if retries < 0 or retries > 3:
+        raise ValueError(f"invalid --com7-retries {retries} (expect 0..3)")
+    if retry_delay_ms < 10 or retry_delay_ms > 5000:
+        raise ValueError(f"invalid --com7-retry-delay-ms {retry_delay_ms} (expect 10..5000)")
     collected: dict[str, str] = {}
     optional_keys = {"hw.nx789j_nfc_stats", "hw.nx789j_usb_pd_caps", "hw.nx789j_usb_xhci_stats"}
     for cmd in READONLY_COM7_COMMANDS:
@@ -784,24 +873,47 @@ def run_com7_readonly(com_port: str, hot_py: str, timeout_sec: int) -> dict[str,
         key = cmd.split()[-1]
         if "=" in key or not key.startswith("hw.nx789j_"):
             raise ValueError(f"Refusing non-allowlisted readonly sysctl key: {key!r}")
-        proc = subprocess.run(
-            [sys.executable, hot_py, "--port", com_port, "sysctl", key],
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        if proc.returncode != 0:
-            if key in optional_keys:
-                continue
-            detail = (proc.stderr or proc.stdout).strip().replace("\r", "")[:160]
-            raise RuntimeError(f"COM7 readonly query failed (sysctl {key}): rc={proc.returncode} {detail}")
-        raw_out = _ANSI_ESC_RE.sub("", proc.stdout).replace("\x00", "").replace("\r", "")
-        lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
-        if lines:
-            val = re.sub(r"^status=\d+:\s*", "", lines[-1]).strip()
-            if val:
-                collected[key] = val
+        attempt = 0
+        while True:
+            try:
+                proc = subprocess.run(
+                    [sys.executable, hot_py, "--port", com_port, "sysctl", key],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                if attempt < retries:
+                    attempt += 1
+                    if retry_counter is not None:
+                        retry_counter[0] += 1
+                    time.sleep(retry_delay_ms / 1000.0)
+                    continue
+                raise RuntimeError(f"COM7 readonly query timeout (sysctl {key}): {exc}") from exc
+
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip().replace("\r", "")[:160]
+                if attempt < retries and _is_transient_com7_error(detail):
+                    attempt += 1
+                    if retry_counter is not None:
+                        retry_counter[0] += 1
+                    time.sleep(retry_delay_ms / 1000.0)
+                    continue
+                if key in optional_keys and not _is_transient_com7_error(detail):
+                    break
+                if key in optional_keys and attempt >= retries:
+                    break
+                raise RuntimeError(f"COM7 readonly query failed (sysctl {key}): rc={proc.returncode} {detail}")
+            raw_out = _ANSI_ESC_RE.sub("", proc.stdout or "").replace("\x00", "").replace("\r", "")
+            lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+            if lines:
+                val = re.sub(r"^status=\d+:\s*", "", lines[-1]).strip()
+                if val:
+                    collected[key] = val
+            break
     return collected
 
 
@@ -1015,6 +1127,10 @@ def run_com7_series_readonly(
     interval_ms: int,
     timeout_sec: int,
     series_out: str | None = None,
+    *,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_counter: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Collect N strictly read-only snapshots over COM7 at fixed interval_ms."""
     if count < 2 or count > 60:
@@ -1027,7 +1143,10 @@ def run_com7_series_readonly(
         if i > 0:
             time.sleep(interval_ms / 1000.0)
         ts_ms = int((time.monotonic() - t0) * 1000.0)
-        rl = run_com7_readonly(com_port, hot_py, timeout_sec)
+        rl = run_com7_readonly(
+            com_port, hot_py, timeout_sec,
+            retries=retries, retry_delay_ms=retry_delay_ms, retry_counter=retry_counter,
+        )
         samples.append({"index": i, "timestamp_ms": ts_ms, "raw_lines": rl})
     if series_out:
         ndjson = "".join(json.dumps(s, sort_keys=False) + "\n" for s in samples)
@@ -1851,7 +1970,8 @@ def render_report_html(verdict_obj: dict[str, Any]) -> str:
         mrows = "".join(
             f"<tr><td><code>{e(key)}</code></td><td>{e(str(mb.get(key)))}</td><td>{e(str(mc.get(key)))}</td></tr>"
             for key in ("verdict", "checks_passed", "assertions_total", "usb2_lpm", "pmic_wr", "nfc_i2c_wr",
-                        "com6_com7_intact", "thermal_level_max", "cap_ma_min", "batt_c_max", "milestones_present", "fault_count")
+                        "com6_com7_intact", "thermal_level_max", "cap_ma_min", "batt_c_max", "milestones_present", "fault_count",
+                        "pd_caps_max_w", "pd_caps_pps", "pd_caps_epr_avs", "xhci_dma_contig", "xhci_otg_preflight")
             if mb.get(key) is not None or mc.get(key) is not None
         )
         diff_html += (
@@ -1881,6 +2001,37 @@ def render_report_html(verdict_obj: dict[str, Any]) -> str:
                 "<section><h2>Improvements</h2><table><thead><tr>"
                 f"<th>Code</th><th>Detail</th></tr></thead><tbody>{irows}</tbody></table></section>"
             )
+    elif raw_schema == BUNDLE_VERIFY_SCHEMA_VERSION:
+        cards = [
+            ("Bundle Verdict", verdict),
+            ("Wave", str(verdict_obj.get("wave_name") or "na")),
+            ("Audit Checks", f"{verdict_obj.get('checks_passed', 0)}/{verdict_obj.get('checks_total', 7)}"),
+            ("Artifacts", str(verdict_obj.get("artifact_count", 0))),
+            ("Read-Only", "TRUE" if verdict_obj.get("readonly", True) else "FALSE"),
+        ]
+        kpi_html = '<div class="kpis">' + "".join(
+            f'<div class="kpi"><div class="k">{e(k)}</div><div class="v">{e(v)}</div></div>'
+            for k, v in cards
+        ) + "</div>"
+    elif "parsed" in verdict_obj and isinstance(verdict_obj["parsed"], dict):
+        p = verdict_obj["parsed"]
+        drd = p.get("hw.nx789j_usb_drd_stats") or {}
+        pd = p.get("hw.nx789j_usb_pd_stats") or {}
+        pdc = p.get("hw.nx789j_usb_pd_caps") or {}
+        xhc = p.get("hw.nx789j_usb_xhci_stats") or {}
+        th = p.get("hw.nx789j_chg_thermal") or {}
+        cards = [
+            ("Role / LPM", f"{drd.get('role', 'na')} / lpm={drd.get('usb2_lpm', 'na')}"),
+            ("USB-PD", f"{pd.get('proto', 'na')} {pd.get('live_mw', 0)} mW"),
+            ("PD Caps", f"{pdc.get('max_w', pd.get('max_w', 0))}W (PPS={pdc.get('pps_count', pd.get('pps_pdos', 0))})"),
+            ("OTG Preflight", str(xhc.get("otg_preflight", "na"))),
+            ("Thermal", f"L{th.get('level', 'na')} ({th.get('batt_c', 'na')} C)"),
+            ("Checks", f"{verdict_obj.get('checks_passed', 0)}/{verdict_obj.get('checks_total', 0)}"),
+        ]
+        kpi_html = '<div class="kpis">' + "".join(
+            f'<div class="kpi"><div class="k">{e(k)}</div><div class="v">{e(v)}</div></div>'
+            for k, v in cards
+        ) + "</div>"
     elif "milestones" in verdict_obj:
         s = verdict_obj.get("summary", {})
         cards = [
@@ -2109,6 +2260,330 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
     }
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _safe_bundle_relpath(rel: str) -> bool:
+    if not rel or rel.startswith("/") or rel.startswith("\\") or ".." in Path(rel).parts:
+        return False
+    return True
+
+
+def _eval_bundle_safety(verdict_obj: dict[str, Any]) -> tuple[bool, bool, bool, bool]:
+    """Compute (safety_invariants_ok, com6_com7_intact, zero_pmic_writes, zero_usb2_lpm)."""
+    readonly_ok = verdict_obj.get("readonly") is True
+    failed_codes = {str(c) for c in (verdict_obj.get("failed_codes") or [])}
+    no_redline_fail = len(failed_codes & REDLINE_FAIL_CODES) == 0
+
+    com6_ok = True
+    pmic_zero = True
+    lpm_zero = True
+
+    parsed = verdict_obj.get("parsed")
+    if isinstance(parsed, dict):
+        drd = parsed.get("hw.nx789j_usb_drd_stats")
+        if isinstance(drd, dict):
+            if int(drd.get("usb2_lpm", 0)) != 0:
+                lpm_zero = False
+            if drd.get("role") == "host" and "DRD_BOOT_NOT_DEVICE" in failed_codes:
+                com6_ok = False
+        for key in ("hw.nx789j_usb_pd_stats", "hw.nx789j_chg_thermal", "hw.nx789j_usb_pd_caps", "hw.nx789j_usb_xhci_stats"):
+            sec = parsed.get(key)
+            if isinstance(sec, dict) and int(sec.get("pmic_wr", 0)) != 0:
+                pmic_zero = False
+        xhc = parsed.get("hw.nx789j_usb_xhci_stats")
+        if isinstance(xhc, dict) and int(xhc.get("usb2_lpm", 0)) != 0:
+            lpm_zero = False
+        nfc = parsed.get("hw.nx789j_nfc_probe")
+        if isinstance(nfc, dict) and int(nfc.get("i2c_wr", 0)) != 0:
+            pmic_zero = False
+
+    summary = verdict_obj.get("summary")
+    if isinstance(summary, dict):
+        if summary.get("max_usb2_lpm", 0) not in (0, None):
+            lpm_zero = False
+        if summary.get("max_pmic_wr", 0) not in (0, None) or summary.get("max_nfc_i2c_wr", 0) not in (0, None):
+            pmic_zero = False
+        if summary.get("com6_com7_intact") is False or summary.get("com6_com7_preserved") is False:
+            com6_ok = False
+
+    safety_ok = readonly_ok and no_redline_fail and com6_ok and pmic_zero and lpm_zero
+    return safety_ok, com6_ok, pmic_zero, lpm_zero
+
+
+def verify_bundle_checksums(bundle_dir: Path) -> tuple[bool, list[str], set[str]]:
+    """Verify standard GNU SHA256SUMS.txt inside bundle_dir; returns (ok, errors, listed_paths)."""
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    errors: list[str] = []
+    listed: set[str] = set()
+    if not sums_path.is_file():
+        return False, ["MISSING:SHA256SUMS.txt"], listed
+    raw_lines = sums_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if not raw_lines:
+        return False, ["EMPTY:SHA256SUMS.txt"], listed
+    for idx, ln in enumerate(raw_lines, 1):
+        m = re.match(r"^([0-9a-f]{64})  (.+)$", ln)
+        if not m:
+            errors.append(f"BAD_LINE:{idx}")
+            continue
+        digest, rel = m.group(1), m.group(2)
+        if not _safe_bundle_relpath(rel):
+            errors.append(f"UNSAFE_PATH:{rel}")
+            continue
+        if rel in listed:
+            errors.append(f"DUPLICATE:{rel}")
+            continue
+        listed.add(rel)
+        fp = bundle_dir / rel
+        if not fp.is_file():
+            errors.append(f"MISSING:{rel}")
+            continue
+        actual = _sha256_bytes(fp.read_bytes())
+        if actual != digest:
+            errors.append(f"HASH_MISMATCH:{rel}")
+    if "bundle_manifest.json" not in listed:
+        errors.append("MANIFEST_NOT_SIGNED")
+    return len(errors) == 0, errors, listed
+
+
+def verify_usbnfc_bundle(bundle_dir: Path, *, require_pass: bool = False) -> dict[str, Any]:
+    """Perform 7-point read-only tamper-evident audit on an exported USB-C/NFC bundle."""
+    checks: list[dict[str, Any]] = []
+    failed_codes: list[str] = []
+    failures: list[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"code": name, "name": name, "ok": bool(ok), "pass": bool(ok), "detail": detail})
+        if not ok:
+            failed_codes.append(name)
+            failures.append(f"{name}: {detail}")
+
+    required_core = (
+        "usbnfc_verdict.json",
+        "usbnfc_report.html",
+        "usbnfc_report.md",
+        "bundle_manifest.json",
+        "SHA256SUMS.txt",
+    )
+
+    # 1. Directory, core files & manifest structure
+    man: dict[str, Any] = {}
+    man_ok = False
+    missing_core: list[str] = []
+    if bundle_dir.is_dir():
+        missing_core = [f for f in required_core if not (bundle_dir / f).is_file()]
+        mp = bundle_dir / "bundle_manifest.json"
+        if mp.is_file():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                man_ok = (
+                    isinstance(man, dict)
+                    and man.get("schema") == BUNDLE_SCHEMA_VERSION
+                    and man.get("readonly") is True
+                    and isinstance(man.get("artifacts"), list)
+                )
+            except Exception:
+                man_ok = False
+    _chk(
+        "bundle_dir_and_manifest_valid",
+        bundle_dir.is_dir() and man_ok and len(missing_core) == 0,
+        f"manifest_ok={man_ok} missing_core={missing_core}",
+    )
+
+    # 2. Cryptographic SHA256SUMS.txt & manifest artifacts consistency
+    sums_ok, sums_errs, listed = (
+        verify_bundle_checksums(bundle_dir) if bundle_dir.is_dir() else (False, ["BUNDLE_DIR_NOT_FOUND"], set())
+    )
+    man_mismatches: list[str] = []
+    if man_ok and bundle_dir.is_dir():
+        for art in man.get("artifacts", []):
+            rel = str(art.get("path") or "")
+            if not _safe_bundle_relpath(rel):
+                man_mismatches.append(f"UNSAFE:{rel}")
+                continue
+            fp = bundle_dir / rel
+            if not fp.is_file():
+                man_mismatches.append(f"MISSING:{rel}")
+                continue
+            raw = fp.read_bytes()
+            if len(raw) != int(art.get("bytes") or -1) or _sha256_bytes(raw) != str(art.get("sha256") or ""):
+                man_mismatches.append(f"MISMATCH:{rel}")
+            if rel not in listed:
+                man_mismatches.append(f"UNSIGNED:{rel}")
+    _chk(
+        "sha256sums_and_manifest_verified",
+        sums_ok and len(man_mismatches) == 0,
+        f"sums_errs={sums_errs[:4]} manifest_mismatches={man_mismatches[:4]}",
+    )
+
+    # 3. Zero untracked rogue files inside bundle_dir
+    untracked: list[str] = []
+    if bundle_dir.is_dir() and (bundle_dir / "SHA256SUMS.txt").is_file():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if not fp.is_file() or fp.name == "SHA256SUMS.txt":
+                continue
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if rel not in listed:
+                untracked.append(rel)
+    _chk(
+        "no_untracked_files_in_bundle",
+        bundle_dir.is_dir() and (bundle_dir / "SHA256SUMS.txt").is_file() and len(untracked) == 0,
+        f"untracked={untracked[:5]}",
+    )
+
+    # 4. Pure LF (CR=0) across all text artifacts
+    cr_files: list[str] = []
+    text_exts = {".html", ".md", ".csv", ".json", ".txt", ".ndjson"}
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and fp.suffix.lower() in text_exts:
+                if b"\r" in fp.read_bytes():
+                    cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    _chk(
+        "pure_lf_all_text_artifacts",
+        bundle_dir.is_dir() and len(cr_files) == 0,
+        f"cr_files={cr_files[:5]}",
+    )
+
+    # 5. Zero external URLs & zero <script> tags in all HTML artifacts
+    html_issues: list[str] = []
+    html_checked = 0
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*.html")):
+            if not fp.is_file():
+                continue
+            html_checked += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            low = txt.lower()
+            if not txt.startswith("<!DOCTYPE html>"):
+                html_issues.append(f"{rel}:missing_doctype")
+            if "http://" in low or "https://" in low:
+                html_issues.append(f"{rel}:external_url")
+            if "<script" in low:
+                html_issues.append(f"{rel}:script_tag")
+    _chk(
+        "html_zero_external_urls_and_scripts",
+        html_checked >= 1 and len(html_issues) == 0,
+        f"html_checked={html_checked} issues={html_issues[:5]}",
+    )
+
+    # 6. Core JSON verdict contract parseable & readonly=true
+    json_issues: list[str] = []
+    vpath = bundle_dir / "usbnfc_verdict.json"
+    if not vpath.is_file():
+        json_issues.append("usbnfc_verdict.json:missing")
+    else:
+        try:
+            vobj = json.loads(vpath.read_text(encoding="utf-8"))
+            sch = str(vobj.get("schema") or "")
+            if not (sch.startswith("nx789j.usbnfc.") and sch.endswith(".v1")):
+                json_issues.append(f"usbnfc_verdict.json:bad_schema({sch})")
+            if vobj.get("readonly") is not True:
+                json_issues.append("usbnfc_verdict.json:not_readonly")
+        except Exception as exc:
+            json_issues.append(f"usbnfc_verdict.json:parse_err({exc})")
+    _chk(
+        "json_contracts_parseable_and_readonly",
+        len(json_issues) == 0,
+        f"issues={json_issues[:5]}",
+    )
+
+    # 7. Safety invariants intact (& optional --require-pass verdict gate)
+    saf_ok = bool(man.get("safety_invariants_ok")) if man_ok else False
+    ver_ok = bool(man.get("overall_pass")) if man_ok else False
+    gate_ok = saf_ok and (ver_ok if require_pass else True)
+    _chk(
+        "manifest_safety_and_verdict_gate",
+        gate_ok,
+        f"safety_invariants_ok={saf_ok} overall_pass={ver_ok} require_pass={require_pass}",
+    )
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    overall_pass = failed == 0
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA_VERSION,
+        "readonly": True,
+        "source": f"verify-bundle:{bundle_dir}",
+        "bundle_dir": str(bundle_dir),
+        "wave_name": man.get("wave_name") if man_ok else None,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks_total": len(checks),
+        "artifact_count": int(man.get("artifact_count") or 0) if man_ok else 0,
+        "failed_codes": failed_codes,
+        "failures": failures,
+        "checks": checks,
+    }
+
+
+def export_usbnfc_bundle(
+    verdict_obj: dict[str, Any],
+    bundle_dir: Path,
+    *,
+    wave_name: str = "latest",
+) -> dict[str, Any]:
+    """Export self-contained tamper-evident pure-LF signed bundle + GNU SHA256SUMS.txt."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    clean_obj = {k: v for k, v in verdict_obj.items() if k != "bundle_export"}
+    verdict_bytes = (json.dumps(clean_obj, indent=2, sort_keys=False) + "\n").replace("\r\n", "\n").encode("utf-8")
+    html_bytes = render_report_html(clean_obj).encode("utf-8")
+    md_bytes = render_report_md(clean_obj).encode("utf-8")
+
+    (bundle_dir / "usbnfc_verdict.json").write_bytes(verdict_bytes)
+    (bundle_dir / "usbnfc_report.html").write_bytes(html_bytes)
+    (bundle_dir / "usbnfc_report.md").write_bytes(md_bytes)
+
+    core_files = ("usbnfc_report.html", "usbnfc_report.md", "usbnfc_verdict.json")
+    artifacts: list[dict[str, Any]] = []
+    for rel in sorted(core_files):
+        raw = (bundle_dir / rel).read_bytes()
+        artifacts.append({"path": rel, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+
+    safety_ok, com6_ok, pmic_zero, lpm_zero = _eval_bundle_safety(clean_obj)
+    overall_pass = str(clean_obj.get("verdict", "FAIL")).upper() == "PASS"
+    manifest: dict[str, Any] = {
+        "schema": BUNDLE_SCHEMA_VERSION,
+        "readonly": True,
+        "wave_name": str(wave_name or "latest").strip() or "latest",
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "verdict_schema": clean_obj.get("schema"),
+        "source": clean_obj.get("source"),
+        "safety_invariants_ok": safety_ok,
+        "com6_com7_intact": com6_ok,
+        "zero_pmic_writes": pmic_zero,
+        "zero_usb2_lpm": lpm_zero,
+        "artifact_count": len(artifacts) + 1,  # includes bundle_manifest.json
+        "artifacts": artifacts,
+    }
+    man_bytes = (json.dumps(manifest, indent=2, sort_keys=False) + "\n").replace("\r\n", "\n").encode("utf-8")
+    (bundle_dir / "bundle_manifest.json").write_bytes(man_bytes)
+    man_sha = _sha256_bytes(man_bytes)
+
+    sum_entries = sorted(
+        [(a["path"], a["sha256"]) for a in artifacts] + [("bundle_manifest.json", man_sha)],
+        key=lambda x: x[0],
+    )
+    sums_txt = "".join(f"{digest}  {rel}\n" for rel, digest in sum_entries)
+    (bundle_dir / "SHA256SUMS.txt").write_bytes(sums_txt.encode("utf-8"))
+
+    self_chk = verify_usbnfc_bundle(bundle_dir, require_pass=False)
+    return {
+        "bundle_dir": str(bundle_dir),
+        "wave_name": manifest["wave_name"],
+        "manifest_sha256": man_sha,
+        "artifact_count": manifest["artifact_count"],
+        "safety_invariants_ok": safety_ok,
+        "self_verify_verdict": self_chk["verdict"],
+        "self_verify_checks": f"{self_chk['checks_passed']}/{self_chk['checks_total']}",
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NX789J strictly read-only USB-C & NFC live verifier")
     ap.add_argument("--offline-fixture", help="Offline fixture: all, series-all, serial-all, diff-all")
@@ -2132,7 +2607,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--series-out", help="Optional NDJSON path to archive --com7-series samples")
     ap.add_argument("--hot-py", default="hot.py", help="Path to hot.py helper for --com7")
     ap.add_argument("--timeout-sec", type=int, default=15, help="Per-command timeout for --com7")
+    ap.add_argument("--com7-retries", type=int, default=0, help="Max retries (0..3) on transient COM7 busy/timeout faults")
+    ap.add_argument("--com7-retry-delay-ms", type=int, default=200, help="Pause ms between COM7 retries (10..5000)")
     ap.add_argument("--allow-host", action="store_true", help="Permit role=host (for explicit OTG check)")
+    ap.add_argument("--export-bundle", help="Export tamper-evident pure-LF signed bundle + SHA256SUMS.txt to DIR")
+    ap.add_argument("--verify-bundle", help="Audit an exported USB-C/NFC bundle directory (7-point integrity check)")
+    ap.add_argument("--wave-name", default="latest", help="Wave label recorded in exported bundle_manifest.json")
+    ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, require bundle overall_pass=true")
     ap.add_argument("--json-out", help="Optional path to write JSON verdict")
     ap.add_argument("--report-html", help="Optional path to write offline zero-CDN HTML5 dashboard")
     ap.add_argument("--report-md", help="Optional path to write offline Markdown report")
@@ -2145,9 +2626,15 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--com7-series must be in 2..60")
         if args.interval_ms < 10 or args.interval_ms > 30000:
             ap.error("--interval-ms must be in 10..30000")
+    if args.com7_retries < 0 or args.com7_retries > 3:
+        ap.error("--com7-retries must be in 0..3")
+    if args.com7_retry_delay_ms < 10 or args.com7_retry_delay_ms > 5000:
+        ap.error("--com7-retry-delay-ms must be in 10..5000")
 
     is_compare = False
-    if args.offline_fixture:
+    if args.verify_bundle:
+        out = verify_usbnfc_bundle(Path(args.verify_bundle), require_pass=args.require_pass)
+    elif args.offline_fixture:
         out = run_offline_fixture_suite(args.offline_fixture)
     elif args.compare:
         is_compare = True
@@ -2166,37 +2653,49 @@ def main(argv: list[str] | None = None) -> int:
         samples = parse_series_text(Path(args.series_file).read_text(encoding="utf-8"))
         out = verify_series(samples, allow_host=args.allow_host, source=f"series-file:{args.series_file}")
     elif args.com7 and args.com7_series is not None:
+        retries_used = [0]
         try:
             samples = run_com7_series_readonly(
-                args.com7, args.hot_py, args.com7_series, args.interval_ms, args.timeout_sec, args.series_out
+                args.com7, args.hot_py, args.com7_series, args.interval_ms, args.timeout_sec, args.series_out,
+                retries=args.com7_retries, retry_delay_ms=args.com7_retry_delay_ms, retry_counter=retries_used,
             )
             out = verify_series(samples, allow_host=args.allow_host, source=f"com7-series:{args.com7}")
-        except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+            out["com7_retries_used"] = retries_used[0]
+        except Exception as exc:
+            code = "READONLY_VIOLATION" if isinstance(exc, ValueError) and "READONLY" in str(exc) else "COM7_QUERY_ERROR"
             out = {
                 "schema": SERIES_SCHEMA_VERSION,
                 "readonly": True,
                 "source": f"com7-series:{args.com7}",
                 "verdict": "FAIL",
+                "com7_retries_used": retries_used[0],
                 "checks_passed": 0,
                 "checks_failed": 1,
                 "checks_total": 1,
-                "failed_codes": ["COM7_QUERY_ERROR"],
+                "failed_codes": [code],
                 "failures": [str(exc)],
             }
     elif args.com7:
+        retries_used = [0]
         try:
-            raw_lines = run_com7_readonly(args.com7, args.hot_py, args.timeout_sec)
+            raw_lines = run_com7_readonly(
+                args.com7, args.hot_py, args.timeout_sec,
+                retries=args.com7_retries, retry_delay_ms=args.com7_retry_delay_ms, retry_counter=retries_used,
+            )
             out = verify_snapshot(raw_lines, allow_host=args.allow_host, source=f"com7:{args.com7}")
-        except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+            out["com7_retries_used"] = retries_used[0]
+        except Exception as exc:
+            code = "READONLY_VIOLATION" if isinstance(exc, ValueError) and "READONLY" in str(exc) else "COM7_QUERY_ERROR"
             out = {
                 "schema": SCHEMA_VERSION,
                 "readonly": True,
                 "source": f"com7:{args.com7}",
                 "verdict": "FAIL",
+                "com7_retries_used": retries_used[0],
                 "checks_passed": 0,
                 "checks_failed": 1,
                 "checks_total": 1,
-                "failed_codes": ["COM7_QUERY_ERROR"],
+                "failed_codes": [code],
                 "failures": [str(exc)],
             }
     else:
@@ -2222,8 +2721,11 @@ def main(argv: list[str] | None = None) -> int:
                 txt = Path(path).read_text(encoding="utf-8").strip()
                 raw_lines[key] = txt.splitlines()[-1] if txt else ""
         if not raw_lines:
-            ap.error("provide --offline-fixture, --serial-log, --series-file, --stdin, --bundle-file, --com7, or sysctl files")
+            ap.error("provide --verify-bundle, --offline-fixture, --serial-log, --series-file, --stdin, --bundle-file, --com7, or sysctl files")
         out = verify_snapshot(raw_lines, allow_host=args.allow_host, source=source)
+
+    if args.export_bundle and not args.verify_bundle:
+        out["bundle_export"] = export_usbnfc_bundle(out, Path(args.export_bundle), wave_name=args.wave_name)
 
     payload = json.dumps(out, indent=2, sort_keys=False) + "\n"
     if args.json_out:

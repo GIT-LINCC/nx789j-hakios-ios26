@@ -704,7 +704,7 @@ rwpd_decode_pdo(uint32_t raw_pdo, struct rwpd_pdo_info *out)
 			uint32_t pdp_w = raw_pdo & 0xffu;
 			out->max_mw = pdp_w * 1000u;
 			out->max_ma = (out->max_mv > 0u) ? (uint32_t)(((uint64_t)out->max_mw * 1000ULL) / out->max_mv) : 0u;
-			out->valid = (out->max_mv >= out->min_mv && pdp_w > 0u) ? 1u : 0u;
+			out->valid = (out->max_mv >= out->min_mv && out->max_mv > 0u && pdp_w > 0u) ? 1u : 0u;
 			return out->valid != 0u;
 		}
 		return false;
@@ -787,6 +787,8 @@ rwpd_ingest_ucsi_pdos(struct rwdrd_ctx *ctx, const uint32_t *raw_pdos, uint8_t c
 	ctx->pd.pps_pdo_count = pps_n;
 	if (has_epr) {
 		ctx->pd.epr_active = 1u;
+	} else if (ctx->pd.pwr_op_mode != RWPD_UCSI_OPMODE_PD_EPR && ctx->pd.max_mv <= 21000) {
+		ctx->pd.epr_active = 0u;
 	}
 	/* Re-decode cached RDO if we already have one so PPS voltage/current resolves immediately */
 	if (ctx->pd.rdo.raw != 0u) {
@@ -954,8 +956,9 @@ rwpd_format_caps(const struct rwpd_telem *t, char *dst, size_t cap)
 	if (t->src_pdo_count == 0u) {
 		return snprintf(dst, cap, "none (src_pdos=0 pmic_wr=%u)", t->pmic_writes);
 	}
+	uint8_t cnt = (t->src_pdo_count <= RWPD_MAX_PDOS) ? t->src_pdo_count : RWPD_MAX_PDOS;
 	size_t used = 0u;
-	for (uint8_t i = 0u; i < t->src_pdo_count && used + 1u < cap; i++) {
+	for (uint8_t i = 0u; i < cnt && used + 1u < cap; i++) {
 		const struct rwpd_pdo_info *p = &t->src_pdos[i];
 		const char *sep = (i > 0u) ? "; " : "";
 		int w = 0;
