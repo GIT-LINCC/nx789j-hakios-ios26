@@ -37,6 +37,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -62,6 +63,7 @@ ALL_FIXTURES = (
     "series-all",
     "serial-all",
     "diff-all",
+    "bundle-all",
     "boot-idle",
     "streaming-1x",
     "post-capture",
@@ -661,23 +663,36 @@ def verify_camera_live(
             f"jetsam={j_soft}/{j_hard}MB m3={diag['m3_ready']} m4={diag['m4_ready']} "
             f"resident_threads={diag['resident_threads']}",
         )
-        # 4c. Live daemon M3 memory watermark & capability guard (Wave 9 ZERO_SVM_LEAK & Jetsam budget)
+        # 4c. Live daemon M3 memory watermark & capability guard (Wave 9/10 ZERO_SVM_LEAK & Jetsam budget)
         if diag["valid_json"] and diag["daemon_m3_status_ok"] is True:
             rss_limit_kb = int(j_soft if (j_soft is not None and j_soft > 0) else 384) * 1024
             cur_rss = diag["daemon_cur_rss_kb"]
             svm_live = diag["daemon_svm_live_kb"]
             idle_cam = bool(stats.get("present") and stats.get("live_on") == 0 and stats.get("active") == 0)
-            rss_ok = (cur_rss is None) or (0 <= cur_rss <= rss_limit_kb)
+            # Pre-camera-open cold boot (`sessions=0`, `mf_shots=0`): cam3ad lazily initializes
+            # M3 MFNR/HDR/UDC contexts on first capture (cam3ad_handle_m3_status), while holding
+            # ~34 MB RSS for 6 stock .so + NEON LUTs (calibrated <= 64 MiB idle cap) and 0 KB live SVM.
+            lazy_idle_m3 = bool(
+                idle_cam
+                and (ping["sessions"] == 0 or ping["sessions"] is None)
+                and (diag["daemon_mf_shots"] or 0) == 0
+                and expect_profile in ("any", "boot-idle")
+            )
+            eff_rss_limit_kb = min(rss_limit_kb, 65536) if lazy_idle_m3 else rss_limit_kb
+            rss_ok = (cur_rss is None) or (0 <= cur_rss <= eff_rss_limit_kb)
             svm_ok = (svm_live is None) or (svm_live == 0 if idle_cam else (0 <= svm_live <= 131072))
             caps_ok = (
-                diag["daemon_mfnr_ready"] != 0
-                and diag["daemon_hdr_ready"] != 0
-                and diag["daemon_udc_ready"] != 0
+                lazy_idle_m3
+                or (
+                    diag["daemon_mfnr_ready"] != 0
+                    and diag["daemon_hdr_ready"] != 0
+                    and diag["daemon_udc_ready"] != 0
+                )
             )
             _chk(
                 "cam3ad_diag_live_daemon_memory_ok",
                 rss_ok and svm_ok and caps_ok,
-                f"rss={cur_rss}KB/{rss_limit_kb}KB svm_live={svm_live}KB(idle={idle_cam}) "
+                f"rss={cur_rss}KB/{eff_rss_limit_kb}KB svm_live={svm_live}KB(idle={idle_cam},lazy_m3={lazy_idle_m3}) "
                 f"mfnr={diag['daemon_mfnr_ready']} hdr={diag['daemon_hdr_ready']} "
                 f"udc={diag['daemon_udc_ready']} shots={diag['daemon_mf_shots']}",
             )
@@ -829,6 +844,8 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
         return run_offline_serial_suite()
     if fixture == "diff-all":
         return run_offline_diff_suite()
+    if fixture == "bundle-all":
+        return run_offline_bundle_suite()
     if fixture != "all":
         ping, stats, ps, crashes, log, prof = _make_fixture(fixture)
         return verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof)
@@ -1587,6 +1604,8 @@ def compare_camera_reports(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[s
                 improvements.append(f"DIAG_NEON_KERNELS({bnk}->{cnk})")
         if isinstance(cnk, int) and cnk >= 11 and (bnk is None or int(bnk) < 11):
             improvements.append(f"DIAG_WAVE9_NEON_11PLUS({bnk}->{cnk})")
+        if isinstance(cnk, int) and cnk >= 16 and (bnk is None or int(bnk) < 16):
+            improvements.append(f"DIAG_WAVE10_NEON_16PLUS({bnk}->{cnk})")
         cjsoft = c_diag.get("jetsam_soft_mb")
         cjhard = c_diag.get("jetsam_hard_mb")
         if (cjsoft is not None and int(cjsoft) < 256) or (cjhard is not None and int(cjhard) < 384):
@@ -1597,15 +1616,23 @@ def compare_camera_reports(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[s
             b_rss = b_diag.get("daemon_cur_rss_kb") if b_diag.get("present") else None
             c_svm_live = c_diag.get("daemon_svm_live_kb")
             c_idle_d = (c_live_on == 0) if c_live_on is not None else False
+            c_ping_d = c_parsed.get("ping") if isinstance(c_parsed.get("ping"), dict) else {}
+            c_lazy_idle_m3 = bool(
+                c_idle_d
+                and (c_ping_d.get("sessions") == 0 or c_ping_d.get("sessions") is None)
+                and (c_diag.get("daemon_mf_shots") or 0) == 0
+            )
+            c_eff_rss_lim = min(c_rss_lim, 65536) if c_lazy_idle_m3 else c_rss_lim
             if c_svm_live is not None and ((c_idle_d and int(c_svm_live) > 0) or int(c_svm_live) > 131072):
                 diag_bad.append(f"daemon_svm_live_kb={c_svm_live}")
-            if c_rss is not None and int(c_rss) > c_rss_lim:
-                diag_bad.append(f"daemon_cur_rss_kb={c_rss}(>{c_rss_lim})")
+            if c_rss is not None and int(c_rss) > c_eff_rss_lim:
+                diag_bad.append(f"daemon_cur_rss_kb={c_rss}(>{c_eff_rss_lim})")
             elif c_rss is not None and b_rss is not None and int(c_rss) > int(b_rss) + 131072:
                 diag_bad.append(f"daemon_rss_spike:{b_rss}->{c_rss}KB")
-            for cap_k in ("daemon_mfnr_ready", "daemon_hdr_ready", "daemon_udc_ready"):
-                if c_diag.get(cap_k) == 0:
-                    diag_bad.append(f"{cap_k}=0")
+            if not c_lazy_idle_m3:
+                for cap_k in ("daemon_mfnr_ready", "daemon_hdr_ready", "daemon_udc_ready"):
+                    if c_diag.get(cap_k) == 0:
+                        diag_bad.append(f"{cap_k}=0")
     elif b_diag.get("present") and c_diag and not c_diag.get("present"):
         diag_bad.append("diag_json_lost")
     _chk(
@@ -2517,6 +2544,111 @@ def verify_cam_bundle(
         "checks_failed": failed,
         "failures": failures,
         "checks": checks,
+    }
+
+
+def run_offline_bundle_suite() -> Dict[str, Any]:
+    """Deterministic CI suite exercising signed bundle export, 7-check verify & 5 anti-tamper guards."""
+    scenarios: Dict[str, Any] = {}
+    neg_guards: Dict[str, str] = {}
+    total_passed = 0
+    total_failed = 0
+    all_ok = True
+
+    with tempfile.TemporaryDirectory(prefix="vcl_bundle_ci_") as td:
+        tdp = pathlib.Path(td)
+
+        # Positive 1: Export & verify offline `all` bundle
+        b1 = tdp / "b_all"
+        export_cam_bundle(run_offline_suite("all"), b1)
+        v1 = verify_cam_bundle(b1, require_pass=True)
+        scenarios["export-and-verify-all"] = {
+            "verdict": v1["verdict"],
+            "checks_passed": v1["checks_passed"],
+            "checks_failed": v1["checks_failed"],
+        }
+        total_passed += v1["checks_passed"]
+        total_failed += v1["checks_failed"]
+        if not v1["overall_pass"]:
+            all_ok = False
+
+        # Positive 2: Export & verify Wave 10 diag-json (neon_kernels=16) post-capture bundle
+        p, s, ps, cr, lg, prof = _make_fixture("post-capture")
+        w10_diag = json.dumps({
+            "schema": "nx789j.cam3ad.diag.v1", "readonly": True, "status": 0, "arch": "arm64",
+            "neon_enabled": True, "neon_kernels": 16, "max_workers": 4, "job_pool_supported": True,
+            "resident_threads": 0, "svm_cache_bytes": 0, "ocl_kernels": 32,
+            "m3_ready": True, "m4_ready": True, "jetsam_soft_mb": 384, "jetsam_hard_mb": 512,
+            "daemon_m3_status_ok": True, "daemon_mfnr_ready": 1, "daemon_hdr_ready": 1, "daemon_udc_ready": 1,
+            "daemon_cur_rss_kb": 182000, "daemon_svm_live_kb": 0, "daemon_mf_shots": 12,
+        })
+        res_w10 = verify_camera_live(p, s, ps, cr, lg, expect_profile=prof, diag_json_text=w10_diag)
+        b2 = tdp / "b_w10"
+        export_cam_bundle(res_w10, b2)
+        v2 = verify_cam_bundle(b2, require_pass=True)
+        scenarios["export-and-verify-wave10-diag"] = {
+            "verdict": v2["verdict"],
+            "checks_passed": v2["checks_passed"],
+            "checks_failed": v2["checks_failed"],
+        }
+        total_passed += v2["checks_passed"]
+        total_failed += v2["checks_failed"]
+        if not v2["overall_pass"]:
+            all_ok = False
+
+        # 5 Negative anti-tamper guards (ALL MUST BE CAUGHT)
+        orig_md = (b1 / "cam_report.md").read_bytes()
+        orig_html = (b1 / "cam_report.html").read_bytes()
+
+        # N1: 1-byte SHA256 tamper
+        (b1 / "cam_report.md").write_bytes(orig_md + b"!")
+        c1 = not verify_cam_bundle(b1)["overall_pass"]
+        (b1 / "cam_report.md").write_bytes(orig_md)
+        neg_guards["tamper_1byte_sha256"] = "CAUGHT" if c1 else "MISSED"
+
+        # N2: Untracked rogue file
+        rg = b1 / "rogue.tmp"
+        rg.write_text("rogue\n", encoding="utf-8")
+        c2 = not verify_cam_bundle(b1)["overall_pass"]
+        rg.unlink()
+        neg_guards["tamper_rogue_untracked_file"] = "CAUGHT" if c2 else "MISSED"
+
+        # N3: CRLF injection
+        (b1 / "cam_report.md").write_bytes(orig_md.replace(b"\n", b"\r\n"))
+        c3 = not verify_cam_bundle(b1)["overall_pass"]
+        (b1 / "cam_report.md").write_bytes(orig_md)
+        neg_guards["tamper_crlf_injection"] = "CAUGHT" if c3 else "MISSED"
+
+        # N4: <script> injection
+        (b1 / "cam_report.html").write_bytes(orig_html + b"<script>evil()</script>\n")
+        c4 = not verify_cam_bundle(b1)["overall_pass"]
+        (b1 / "cam_report.html").write_bytes(orig_html)
+        neg_guards["tamper_html_script_tag"] = "CAUGHT" if c4 else "MISSED"
+
+        # N5: FAIL verdict bundle rejected by --require-pass
+        fp, fs, fps, fcr, flg, fprof = _make_fixture("fault-dcam")
+        b_fail = tdp / "b_fail"
+        export_cam_bundle(verify_camera_live(fp, fs, fps, fcr, flg, expect_profile=fprof), b_fail)
+        c5 = not verify_cam_bundle(b_fail, require_pass=True)["overall_pass"]
+        neg_guards["tamper_fail_bundle_require_pass"] = "CAUGHT" if c5 else "MISSED"
+
+        for st in neg_guards.values():
+            if st == "CAUGHT":
+                total_passed += 1
+            else:
+                total_failed += 1
+                all_ok = False
+
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "readonly": True,
+        "mode": "offline-fixture-bundle-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
     }
 
 

@@ -431,6 +431,83 @@ def normalize_subsystem_diff(obj: Dict[str, Any], source: str = "") -> Optional[
     }
 
 
+def normalize_bundle_audit(obj: Dict[str, Any], source: str = "") -> Optional[Dict[str, Any]]:
+    """Normalize any per-subsystem `nx789j.<domain>.bundle_verify.v*` anti-tamper self-test report."""
+    schema = str(obj.get("schema") or "")
+    if not (schema.startswith("nx789j.") and ".bundle_verify." in schema):
+        return None
+    if schema == FLEET_BUNDLE_VERIFY_SCHEMA:
+        return None
+
+    parts = schema.split(".")
+    dom = parts[1] if len(parts) >= 2 else "unknown"
+    raw_ver = str(obj.get("verdict") or obj.get("status") or "").upper()
+    if "overall_pass" in obj:
+        ok = bool(obj["overall_pass"])
+    elif raw_ver in ("PASS", "OK", "CLEAN"):
+        ok = True
+    else:
+        ok = False
+
+    failures: List[str] = []
+    if obj.get("readonly") is False:
+        ok = False
+        failures.append("NON_READONLY_BUNDLE_AUDIT")
+    for k in ("failures", "errors"):
+        vals = obj.get(k)
+        if isinstance(vals, list):
+            for x in vals:
+                sx = str(x)
+                if sx and sx not in failures:
+                    failures.append(sx)
+    if isinstance(obj.get("checks"), list):
+        for c in obj["checks"]:
+            if not isinstance(c, dict):
+                continue
+            c_ok = c.get("pass") if "pass" in c else c.get("ok", True)
+            if not c_ok:
+                failures.append(f"{c.get('name', 'check')}: {c.get('detail', '')}")
+
+    neg = obj.get("negative_guards") if isinstance(obj.get("negative_guards"), dict) else {}
+    neg_total = len(neg)
+    neg_caught = 0
+    for nk, nv in neg.items():
+        if str(nv).upper() == "CAUGHT":
+            neg_caught += 1
+        else:
+            ok = False
+            failures.append(f"TAMPER_GUARD_MISSED:{nk}={nv}")
+
+    c_pass = obj.get("checks_passed")
+    c_fail = obj.get("checks_failed")
+    if c_pass is None or c_fail is None:
+        if isinstance(obj.get("checks"), list):
+            c_pass = sum(1 for c in obj["checks"] if isinstance(c, dict) and (c.get("pass") if "pass" in c else c.get("ok", False)))
+            c_fail = len(obj["checks"]) - c_pass
+        else:
+            c_pass = 1 if ok else 0
+            c_fail = 0 if ok else max(1, len(failures))
+    if int(c_fail) > 0:
+        ok = False
+
+    scenarios = obj.get("scenarios") if isinstance(obj.get("scenarios"), dict) else {}
+    return {
+        "domain": dom,
+        "schema": schema,
+        "mode": str(obj.get("mode") or "bundle_verify"),
+        "verdict": "PASS" if ok else "FAIL",
+        "overall_pass": ok,
+        "readonly": bool(obj.get("readonly", True)),
+        "checks_passed": int(c_pass),
+        "checks_failed": int(c_fail),
+        "scenarios_count": len(scenarios),
+        "neg_guards_caught": neg_caught,
+        "neg_guards_total": neg_total,
+        "failures": failures,
+        "source": source,
+    }
+
+
 def summarize_live_com7_runs(live_runs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Compute aggregate timing, retry, exit-code & timeout KPIs for sequential `--run-live-com7` runs."""
     jobs_total = len(live_runs)
@@ -488,9 +565,10 @@ def build_fleet_summary(
     log_text: Optional[str] = None,
     scene_filter: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Aggregate all subsystem contracts, `*.diff.v1` regression gates & camera IQ reports."""
+    """Aggregate all subsystem contracts, `*.diff.v1` regression gates, `*.bundle_verify.v1` audits & camera IQ reports."""
     subsystems_by_key: Dict[str, Dict[str, Any]] = {}
     diffs_by_schema: Dict[str, Dict[str, Any]] = {}
+    bundle_audits_by_schema: Dict[str, Dict[str, Any]] = {}
     cam_batch_diff: Optional[Dict[str, Any]] = None
     cam_inputs: List[Tuple[str, Dict[str, Any]]] = []
 
@@ -499,6 +577,10 @@ def build_fleet_summary(
             continue
         if str(obj.get("schema") or "") == CAM_BATCH_DIFF_SCHEMA:
             cam_batch_diff = obj
+            continue
+        ba_row = normalize_bundle_audit(obj, source=tag)
+        if ba_row is not None:
+            bundle_audits_by_schema[ba_row["schema"]] = ba_row
             continue
         diff_row = normalize_subsystem_diff(obj, source=tag)
         if diff_row is not None:
@@ -521,6 +603,10 @@ def build_fleet_summary(
     subsystem_diffs = sorted(
         diffs_by_schema.values(),
         key=lambda d: (diff_order.index(d["schema"]) if d["schema"] in diff_order else 999, d["domain"], d["schema"]),
+    )
+    bundle_audits = sorted(
+        bundle_audits_by_schema.values(),
+        key=lambda b: (b["domain"], b["schema"]),
     )
 
     cam_bundle = iq.build_dashboard_bundle(cam_inputs, log_text=log_text, scene_filter=scene_filter) if cam_inputs else None
@@ -564,6 +650,15 @@ def build_fleet_summary(
                 "domain": sd.get("name") or f"Cross-Wave Diff ({sd['domain']})",
                 "code": f"{sd['domain'].upper()}_DIFF_REGRESSED",
                 "detail": "; ".join(sd["blocking_reasons"][:3]) or f"{sd['schema']} reported regression",
+            })
+
+    for ba in bundle_audits:
+        if not ba["overall_pass"]:
+            actions.append({
+                "severity": "P0_CRITICAL",
+                "domain": f"Signed Bundle Audit ({ba['domain']})",
+                "code": f"{ba['domain'].upper()}_BUNDLE_AUDIT_FAIL",
+                "detail": "; ".join(ba["failures"][:3]) or f"{ba['schema']} anti-tamper self-test failed",
             })
 
     cb_compared = 0
@@ -617,12 +712,16 @@ def build_fleet_summary(
     fail_cnt = sum(1 for s in subsystems if s["status"] == "FAIL")
     diffs_pass = sum(1 for d in subsystem_diffs if d["overall_pass"])
     diffs_reg = len(subsystem_diffs) - diffs_pass
+    ba_pass = sum(1 for b in bundle_audits if b["overall_pass"])
+    ba_fail = len(bundle_audits) - ba_pass
     p01_cnt = sum(1 for a in actions if a["severity"] in ("P0_CRITICAL", "P1_HIGH"))
-    safety_ok = all(not s["safety_breaches"] for s in subsystems) and all(
-        not d.get("safety_breaches") for d in subsystem_diffs
+    safety_ok = (
+        all(not s["safety_breaches"] for s in subsystems)
+        and all(not d.get("safety_breaches") for d in subsystem_diffs)
+        and all(b["readonly"] for b in bundle_audits)
     )
 
-    if fail_cnt > 0 or diffs_reg > 0 or cb_regressed > 0 or p01_cnt > 0 or not safety_ok:
+    if fail_cnt > 0 or diffs_reg > 0 or ba_fail > 0 or cb_regressed > 0 or p01_cnt > 0 or not safety_ok:
         fleet_status = "FAIL"
     elif warn_cnt > 0 or len(actions) > 0:
         fleet_status = "WARN"
@@ -643,6 +742,9 @@ def build_fleet_summary(
             "diffs_total": len(subsystem_diffs),
             "diffs_pass": diffs_pass,
             "diffs_regressed": diffs_reg,
+            "bundle_audits_total": len(bundle_audits),
+            "bundle_audits_pass": ba_pass,
+            "bundle_audits_fail": ba_fail,
             "cam_batch_compared": cb_compared,
             "cam_batch_regressed": cb_regressed,
             "p0_critical": sum(1 for a in actions if a["severity"] == "P0_CRITICAL"),
@@ -651,6 +753,7 @@ def build_fleet_summary(
         },
         "subsystems": subsystems,
         "subsystem_diffs": subsystem_diffs,
+        "bundle_audits": bundle_audits,
         "camera_batch_diff": cam_batch_diff,
         "action_items": actions,
         "camera_dashboard": cam_bundle,
@@ -709,6 +812,22 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
                 f"| {d['checks_passed']}/{d['checks_failed']} | {'; '.join(notes)} |"
             )
 
+    baudits = fleet.get("bundle_audits") or []
+    if baudits:
+        lines.extend([
+            "",
+            "## Signed Bundle Anti-Tamper Self-Test Suites (`*.bundle_verify.v1`)",
+            "| Domain | Schema | Verdict | Checks (P/F) | Tamper Guards | Top Issue |",
+            "| --- | --- | :---: | :---: | :---: | --- |",
+        ])
+        for b in baudits:
+            tg = f"{b['neg_guards_caught']}/{b['neg_guards_total']}" if b.get("neg_guards_total") else "-"
+            top_i = b["failures"][0] if b.get("failures") else "none"
+            lines.append(
+                f"| `{b['domain']}` | `{b['schema']}` | **{b['verdict']}** "
+                f"| {b['checks_passed']}/{b['checks_failed']} | {tg} | {top_i} |"
+            )
+
     cb_diff = fleet.get("camera_batch_diff")
     if isinstance(cb_diff, dict) and cb_diff.get("modalities"):
         lines.extend([
@@ -758,6 +877,7 @@ def render_live_digest_markdown(
     title: Optional[str] = None,
     bundle_manifest: Optional[Dict[str, Any]] = None,
     verify_res: Optional[Dict[str, Any]] = None,
+    bundle_tree_res: Optional[Dict[str, Any]] = None,
     max_blockers: int = 6,
 ) -> str:
     """Render ultra-compact post-flash live COM7 / overnight fleet digest Markdown (pure LF)."""
@@ -769,13 +889,15 @@ def render_live_digest_markdown(
     assertions = sum(int(s.get("checks_passed") or 0) for s in subs if isinstance(s, dict))
     cb_v = (fleet.get("camera_batch_diff") or {}).get("verdict") or "-"
     saf = "OK" if fleet.get("safety_invariants_ok", True) else "BREACH"
+    ba_tot = int(c.get("bundle_audits_total") or 0)
+    ba_seg = f" | BundleAudits: `{c.get('bundle_audits_pass', 0)}/{ba_tot}`" if ba_tot > 0 else ""
 
     lines = [
         f"## {hdr} — **{v}**",
         (
             f"- **Fleet**: Subsystems `{c.get('subsystems_pass', 0)}/{c.get('subsystems_total', 0)} PASS` "
             f"(`warn={c.get('subsystems_warn', 0)}`, `fail={c.get('subsystems_fail', 0)}`) | "
-            f"Assertions: `{assertions}` | Diffs: `{c.get('diffs_pass', 0)}/{c.get('diffs_total', 0)}` | "
+            f"Assertions: `{assertions}` | Diffs: `{c.get('diffs_pass', 0)}/{c.get('diffs_total', 0)}`{ba_seg} | "
             f"Safety: `{saf}` | CamBatch: `{cb_v}`"
         ),
     ]
@@ -831,6 +953,16 @@ def render_live_digest_markdown(
             f"- **Signed Bundle**: `wave={bundle_manifest.get('wave_name')}`, "
             f"`verdict={bundle_manifest.get('verdict')}`, `artifacts={bundle_manifest.get('artifact_count')}`, "
             f"`diff={bundle_manifest.get('diff_verdict')}`{v_str}"
+        )
+
+    bt = bundle_tree_res if isinstance(bundle_tree_res, dict) else (
+        fleet.get("bundle_tree_audit") if isinstance(fleet.get("bundle_tree_audit"), dict) else None
+    )
+    if bt is not None:
+        bt_tot = int(bt.get("checks_passed") or 0) + int(bt.get("checks_failed") or 0)
+        lines.append(
+            f"- **BundleTree**: `{bt.get('bundles_pass', 0)}/{bt.get('bundles_total', 0)} PASS` "
+            f"(`checks={bt.get('checks_passed', 0)}/{bt_tot}`, `verdict={bt.get('verdict', 'UNKNOWN')}`)"
         )
 
     return "\n".join(lines) + "\n"
@@ -902,6 +1034,28 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
             "<section class=\"card\"><h2>Cross-Wave Subsystem Diff Gates (<code>*.diff.v1</code>)</h2><div class=\"tbl-wrap\"><table>"
             "<thead><tr><th>Domain &amp; Schema</th><th>Verdict</th><th>Checks (P/F)</th><th>Blocking Reasons / Improvements</th></tr></thead>"
             "<tbody>" + "\n".join(d_rows) + "</tbody></table></div></section>\n"
+        )
+
+    # 2b2. Signed bundle anti-tamper self-test suites (`*.bundle_verify.v1`)
+    bundle_audit_section = ""
+    baudits = fleet.get("bundle_audits") or []
+    if baudits:
+        ba_rows = []
+        for b in baudits:
+            bcls = "pill-ok" if b["overall_pass"] else "pill-p0"
+            tg = f"{b['neg_guards_caught']}/{b['neg_guards_total']}" if b.get("neg_guards_total") else "-"
+            top_i = b["failures"][0] if b.get("failures") else "none"
+            ba_rows.append(
+                f"<tr><td><b>{esc(str(b['domain']), quote=True)}</b><br/><code>{esc(str(b['schema']), quote=True)}</code></td>"
+                f"<td><span class='pill {bcls}'>{esc(str(b['verdict']), quote=True)}</span></td>"
+                f"<td>{int(b['checks_passed'])} / {int(b['checks_failed'])}</td>"
+                f"<td>{esc(tg, quote=True)}</td>"
+                f"<td>{esc(str(top_i), quote=True)}</td></tr>"
+            )
+        bundle_audit_section = (
+            "<section class=\"card\"><h2>Signed Bundle Anti-Tamper Self-Test Suites (<code>*.bundle_verify.v1</code>)</h2><div class=\"tbl-wrap\"><table>"
+            "<thead><tr><th>Domain &amp; Schema</th><th>Verdict</th><th>Checks (P/F)</th><th>Tamper Guards</th><th>Top Issue</th></tr></thead>"
+            "<tbody>" + "\n".join(ba_rows) + "</tbody></table></div></section>\n"
         )
 
     # 2c. Camera 6-modality batch diff (`nx789j.cam_iq.compare_batch.v1`)
@@ -1043,6 +1197,7 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
         "<thead><tr><th>#</th><th>Severity</th><th>Domain</th><th>Code</th><th>Evidence &amp; Action</th></tr></thead>"
         "<tbody>" + "\n".join(act_rows) + "</tbody></table></div></section>\n"
         + diff_section
+        + bundle_audit_section
         + cb_diff_section
         + live_runs_section
         + cam_section + "\n"
@@ -1067,7 +1222,15 @@ def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, 
         mode = str(obj.get("mode") or "")
         is_contract = (
             schema.startswith("nx789j.")
-            and (".verify." in schema or ".series." in schema or ".serial." in schema or ".diff." in schema or ".compare." in schema or schema == CAM_BATCH_DIFF_SCHEMA)
+            and (
+                ".verify." in schema
+                or ".series." in schema
+                or ".serial." in schema
+                or ".diff." in schema
+                or ".compare." in schema
+                or ".bundle_verify." in schema
+                or schema == CAM_BATCH_DIFF_SCHEMA
+            )
             and schema not in (FLEET_SCHEMA, FLEET_DIFF_SCHEMA, FLEET_TREND_SCHEMA, FLEET_BUNDLE_SCHEMA, FLEET_BUNDLE_VERIFY_SCHEMA, FLEET_BUNDLE_TREE_SCHEMA)
         )
         is_cam = (
@@ -1117,6 +1280,7 @@ def _read_verifier_help(script: pathlib.Path, timeout_s: int = 10) -> str:
 def discover_offline_ci_jobs(
     repo_root: pathlib.Path,
     include_diffs: bool = False,
+    include_bundles: bool = False,
 ) -> List[Dict[str, Any]]:
     """Auto-discover all strictly read-only offline verifier CI invocations in `repo_root`."""
     skip_dirs = {".git", "__pycache__", "build", "out", "scratch", "tmp"}
@@ -1164,6 +1328,13 @@ def discover_offline_ci_jobs(
                         "script": script,
                         "kind": "stdout_json",
                         "args": ["--offline-fixture", "diff-all"] + db_extra,
+                    })
+                if include_bundles and "bundle-all" in htxt:
+                    jobs.append({
+                        "tag": f"{rel}:bundle-all",
+                        "script": script,
+                        "kind": "stdout_json",
+                        "args": ["--offline-fixture", "bundle-all"] + db_extra,
                     })
             else:
                 jobs.append({
@@ -1236,6 +1407,15 @@ def discover_offline_ci_jobs(
                     "args": ["--offline-fixture", "compare-all"] + base_extra,
                 })
 
+        # Optional per-subsystem signed bundle anti-tamper self-tests (`--include-bundles`)
+        if include_bundles and "bundle-all" in htxt:
+            jobs.append({
+                "tag": f"{rel}:bundle-all",
+                "script": script,
+                "kind": "stdout_json",
+                "args": ["--offline-fixture", "bundle-all"] + base_extra,
+            })
+
     return jobs
 
 
@@ -1303,9 +1483,10 @@ def run_all_offline_ci(
     repo_root: pathlib.Path,
     timeout_s: int = 30,
     include_diffs: bool = False,
+    include_bundles: bool = False,
 ) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Dict[str, Any]]]:
     """Concurrently run all discovered read-only offline verifiers across `repo_root`."""
-    jobs = discover_offline_ci_jobs(repo_root, include_diffs=include_diffs)
+    jobs = discover_offline_ci_jobs(repo_root, include_diffs=include_diffs, include_bundles=include_bundles)
     results: List[Tuple[str, Dict[str, Any]]] = []
     meta: List[Dict[str, Any]] = []
     if not jobs:
@@ -1374,6 +1555,7 @@ def discover_live_com7_jobs(
     interval_ms: int = 500,
     timeout_s: int = 20,
     only_filter: Optional[Sequence[str]] = None,
+    export_subbundles_dir: Optional[pathlib.Path] = None,
 ) -> List[Dict[str, Any]]:
     """Auto-discover strictly read-only live COM7 invocations for all `verify*_live.py` scripts."""
     assert_valid_serial_port(port)
@@ -1411,6 +1593,9 @@ def discover_live_com7_jobs(
         has_com7_series = "--com7-series" in htxt
         has_port_flag = bool(re.search(r"(?:^|[\s,\[])--port(?=$|[\s,\]])", htxt, re.M))
         has_interval = "--interval-ms" in htxt
+        has_export_bundle = "--export-bundle" in htxt
+        dom = re.sub(r"^verify_|_live\.py$", "", script.name).lower() or "sub"
+        safe_dom = re.sub(r"[^a-zA-Z0-9._-]+", "_", dom).strip("_") or "sub"
 
         common: List[str] = []
         if hot_py is not None and has_hot_py:
@@ -1424,12 +1609,17 @@ def discover_live_com7_jobs(
 
         # 1. Single-shot live check
         single_args = ["--com7", port] + list(common)
+        single_bdir: Optional[pathlib.Path] = None
+        if export_subbundles_dir is not None and has_export_bundle:
+            single_bdir = pathlib.Path(export_subbundles_dir) / safe_dom
+            single_args.extend(["--export-bundle", str(single_bdir)])
         assert_live_com7_args_readonly(script, single_args)
         jobs.append({
             "tag": f"{rel}:com7",
             "script": script,
             "args": single_args,
             "is_series": False,
+            "export_bundle_dir": str(single_bdir) if single_bdir is not None else None,
         })
 
         # 2. Optional multi-sample sequential series check (`--include-series N >= 2`)
@@ -1443,12 +1633,17 @@ def discover_live_com7_jobs(
             if has_interval:
                 ser_args.extend(["--interval-ms", str(interval_ms)])
             ser_args.extend(common)
+            ser_bdir: Optional[pathlib.Path] = None
+            if export_subbundles_dir is not None and has_export_bundle:
+                ser_bdir = pathlib.Path(export_subbundles_dir) / f"{safe_dom}_series"
+                ser_args.extend(["--export-bundle", str(ser_bdir)])
             assert_live_com7_args_readonly(script, ser_args)
             jobs.append({
                 "tag": f"{rel}:com7-series",
                 "script": script,
                 "args": ser_args,
                 "is_series": True,
+                "export_bundle_dir": str(ser_bdir) if ser_bdir is not None else None,
             })
 
     return jobs
@@ -1530,6 +1725,7 @@ def run_live_com7_fleet(
     save_verdicts_dir: Optional[pathlib.Path] = None,
     only_filter: Optional[Sequence[str]] = None,
     com7_retries: int = 0,
+    export_subbundles_dir: Optional[pathlib.Path] = None,
     runner_fn: Optional[Callable[[pathlib.Path, List[str], int], Tuple[int, str, str]]] = None,
 ) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Dict[str, Any]]]:
     """Strictly SEQUENTIAL read-only COM7 live fleet runner (zero serial contention, zero writes)."""
@@ -1539,6 +1735,8 @@ def run_live_com7_fleet(
         explicit=hot_py,
         require_exists=(hot_py is not None and runner_fn is None),
     )
+    if export_subbundles_dir is not None:
+        pathlib.Path(export_subbundles_dir).mkdir(parents=True, exist_ok=True)
     jobs = discover_live_com7_jobs(
         repo_root=repo_root,
         port=port,
@@ -1547,6 +1745,7 @@ def run_live_com7_fleet(
         interval_ms=interval_ms,
         timeout_s=timeout_s,
         only_filter=only_filter,
+        export_subbundles_dir=export_subbundles_dir,
     )
     results: List[Tuple[str, Dict[str, Any]]] = []
     meta: List[Dict[str, Any]] = []
@@ -1656,6 +1855,7 @@ def run_live_com7_fleet(
             "elapsed_ms": elapsed_ms,
             "error_summary": err_summary,
             "sequential_index": idx,
+            "export_bundle_dir": job.get("export_bundle_dir"),
         })
         if save_verdicts_dir is not None:
             safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", tag).strip("_") + ".json"
@@ -3148,6 +3348,8 @@ def export_morning_bundle(
         "diffs_pass": fleet_obj.get("counts", {}).get("diffs_pass", 0),
         "diffs_total": fleet_obj.get("counts", {}).get("diffs_total", 0),
         "diffs_regressed": fleet_obj.get("counts", {}).get("diffs_regressed", 0),
+        "bundle_audits_pass": fleet_obj.get("counts", {}).get("bundle_audits_pass", 0),
+        "bundle_audits_total": fleet_obj.get("counts", {}).get("bundle_audits_total", 0),
         "camera_batch_verdict": (fleet_obj.get("camera_batch_diff") or {}).get("verdict"),
         "cam_batch_compared": fleet_obj.get("counts", {}).get("cam_batch_compared", 0),
         "cam_batch_regressed": fleet_obj.get("counts", {}).get("cam_batch_regressed", 0),
@@ -3415,6 +3617,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="With --run-all-offline-ci, also run discovered --offline-fixture diff-all / compare-all cross-wave diff engine self-tests",
     )
+    ap.add_argument(
+        "--include-bundles",
+        action="store_true",
+        help="With --run-all-offline-ci, also run discovered --offline-fixture bundle-all signed-bundle anti-tamper self-tests",
+    )
     ap.add_argument("--repo-root", type=pathlib.Path, default=None, help="Repository root for --run-all-offline-ci / --run-live-com7 (default: auto)")
     ap.add_argument("--ci-timeout", type=int, default=30, help="Per-verifier timeout seconds (default: 30)")
     ap.add_argument(
@@ -3428,6 +3635,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--inter-job-delay-ms", type=int, default=150, help="Pause ms between sequential COM7 verifiers (default: 150)")
     ap.add_argument("--com7-retries", type=int, default=0, help="Max sequential retries (0..3) on transient COM7 serial-busy/timeout errors (default: 0)")
     ap.add_argument("--save-verdicts-dir", type=pathlib.Path, default=None, help="Optional dir to archive raw per-subsystem live JSON verdicts")
+    ap.add_argument("--export-subbundles-dir", type=pathlib.Path, default=None, help="With --run-live-com7, pass --export-bundle DIR/<subsys> to supporting verifiers and auto-verify bundle tree")
     ap.add_argument("--only", default=None, help="Optional comma-separated subsystem filter for --run-live-com7 (e.g. cam,fan,mpss)")
     ap.add_argument(
         "--serial-log",
@@ -3541,7 +3749,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     serial_runs: List[Dict[str, Any]] = []
     if args.run_all_offline_ci:
         root = args.repo_root or THIS_DIR.parents[1]
-        ci_in, ci_runs = run_all_offline_ci(root, timeout_s=args.ci_timeout, include_diffs=args.include_diffs)
+        ci_in, ci_runs = run_all_offline_ci(
+            root,
+            timeout_s=args.ci_timeout,
+            include_diffs=args.include_diffs,
+            include_bundles=args.include_bundles,
+        )
         inputs.extend(ci_in)
     if args.serial_log:
         root = args.repo_root or THIS_DIR.parents[1]
@@ -3562,6 +3775,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 save_verdicts_dir=args.save_verdicts_dir,
                 only_filter=only_list,
                 com7_retries=args.com7_retries,
+                export_subbundles_dir=args.export_subbundles_dir,
             )
         except FileNotFoundError as exc:
             ap.error(str(exc))
@@ -3618,12 +3832,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"verify={bundle_man.get('self_verify_summary', '-')})"
         )
 
+    bundle_tree_ok = True
+    bundle_tree_res: Optional[Dict[str, Any]] = None
+    if args.export_subbundles_dir:
+        tree_root = args.export_subbundles_dir
+        if args.export_bundle:
+            exp_b = args.export_bundle.resolve()
+            exp_s = args.export_subbundles_dir.resolve()
+            if exp_b != exp_s and exp_b.parent == exp_s.parent:
+                tree_root = exp_b.parent
+        bundle_tree_res = verify_bundle_tree(tree_root, require_pass=args.require_pass)
+        fleet["bundle_tree_audit"] = bundle_tree_res
+        bundle_tree_ok = bool(bundle_tree_res["overall_pass"])
+        bt_tot = int(bundle_tree_res["checks_passed"]) + int(bundle_tree_res["checks_failed"])
+        print(
+            f"BUNDLE_TREE_VERIFIED: {tree_root} "
+            f"(verdict={bundle_tree_res['verdict']}, bundles={bundle_tree_res['bundles_pass']}/{bundle_tree_res['bundles_total']}, "
+            f"checks={bundle_tree_res['checks_passed']}/{bt_tot})"
+        )
+        if args.json_out:
+            j_res = args.json_out.resolve()
+            inside_bundle = bool(args.export_bundle and (j_res == args.export_bundle.resolve() or args.export_bundle.resolve() in j_res.parents))
+            if not inside_bundle:
+                args.json_out.write_text(json.dumps(fleet, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+
     if args.live_digest_md:
-        digest_md = render_live_digest_markdown(fleet, bundle_manifest=bundle_man)
+        digest_md = render_live_digest_markdown(fleet, bundle_manifest=bundle_man, bundle_tree_res=bundle_tree_res)
         args.live_digest_md.parent.mkdir(parents=True, exist_ok=True)
         args.live_digest_md.write_text(digest_md, encoding="utf-8", newline="\n")
 
-    if args.fail_on_regression and (not fleet["overall_pass"] or not bundle_ok):
+    if args.fail_on_regression and (not fleet["overall_pass"] or not bundle_ok or not bundle_tree_ok):
         return 2
     return 0
 

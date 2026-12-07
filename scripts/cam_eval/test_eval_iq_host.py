@@ -4614,6 +4614,247 @@ class TestEvalIQ(unittest.TestCase):
             self.assertNotIn("<script>bt()</script>", ht)
             self.assertNotIn("<script", ht.lower())
 
+    def test_97_verify_cam_live_offline_bundle_all_and_wave10_neon16_compare(self) -> None:
+        import verify_cam_live as vcl
+
+        r = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "bundle-all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        obj = json.loads(r.stdout)
+        self.assertEqual(obj["schema"], "nx789j.cam.bundle_verify.v1")
+        self.assertEqual(obj["verdict"], "PASS")
+        self.assertTrue(obj["overall_pass"])
+        self.assertEqual(obj["checks_passed"], 19)
+        self.assertEqual(obj["checks_failed"], 0)
+        self.assertIn("export-and-verify-wave10-diag", obj["scenarios"])
+        ng = obj["negative_guards"]
+        self.assertEqual(len(ng), 5)
+        self.assertTrue(all(v == "CAUGHT" for v in ng.values()), ng)
+
+        # Wave 9 (neon_kernels=11) -> Wave 10 (neon_kernels=16) upgrade & downgrade guard
+        p, s, ps, cr, lg, prof = vcl._make_fixture("post-capture")
+        d_w9 = json.dumps({
+            "schema": "nx789j.cam3ad.diag.v1", "readonly": True, "status": 0, "arch": "arm64",
+            "neon_enabled": True, "neon_kernels": 11, "max_workers": 4, "job_pool_supported": True,
+            "resident_threads": 0, "svm_cache_bytes": 0, "ocl_kernels": 32,
+            "m3_ready": True, "m4_ready": True, "jetsam_soft_mb": 384, "jetsam_hard_mb": 512,
+            "daemon_m3_status_ok": True, "daemon_mfnr_ready": 1, "daemon_hdr_ready": 1, "daemon_udc_ready": 1,
+            "daemon_cur_rss_kb": 180000, "daemon_svm_live_kb": 0, "daemon_mf_shots": 4,
+        })
+        d_w10 = d_w9.replace('"neon_kernels": 11', '"neon_kernels": 16')
+        rep_w9 = vcl.verify_camera_live(p, s, ps, cr, lg, expect_profile=prof, diag_json_text=d_w9)
+        rep_w10 = vcl.verify_camera_live(p, s, ps, cr, lg, expect_profile=prof, diag_json_text=d_w10)
+
+        diff_up = vcl.compare_camera_reports(rep_w9, rep_w10)
+        self.assertTrue(diff_up["overall_pass"], diff_up)
+        self.assertIn("DIAG_WAVE10_NEON_16PLUS(11->16)", diff_up["improvements"])
+
+        diff_dn = vcl.compare_camera_reports(rep_w10, rep_w9)
+        self.assertFalse(diff_dn["overall_pass"])
+        self.assertEqual(diff_dn["verdict"], "REGRESSED")
+        self.assertTrue(any("neon_kernels:16->11" in b for b in diff_dn["blocking_reasons"]), diff_dn["blocking_reasons"])
+
+        # Real v58-wave7 live silicon cold-boot lazy-idle M3 calibration:
+        # sessions=0, mf_shots=0, mfnr/hdr/udc=0 (lazy init), rss=34259 KB (<=65536 KB), svm_live=0 -> PASS!
+        _, s_idle, ps_idle, cr_idle, lg_idle, _ = vcl._make_fixture("boot-idle")
+        p_lazy = "CAM3AD_PING_OK status=0 libs=1 awb=0 aec=0 pdlib=0 sessions=0 f3a=0 fpd=0 neon=1 workers=7 job_pool=1 m3_ready=1 m4_ready=1 resident_threads=0\n"
+        d_v58w7_live = {
+            "schema": "nx789j.cam3ad.diag.v1", "readonly": True, "status": 0, "arch": "arm64",
+            "neon_enabled": True, "neon_kernels": 11, "max_workers": 7, "job_pool_supported": True,
+            "resident_threads": 0, "svm_cache_bytes": 0, "ocl_kernels": 32,
+            "m3_ready": True, "m4_ready": True, "jetsam_soft_mb": 384, "jetsam_hard_mb": 512,
+            "daemon_ping_ok": True, "daemon_m3_status_ok": True,
+            "daemon_mfnr_ready": 0, "daemon_hdr_ready": 0, "daemon_udc_ready": 0,
+            "daemon_cur_rss_kb": 34259, "daemon_svm_live_kb": 0, "daemon_mf_shots": 0,
+        }
+        r_live_w7 = vcl.verify_camera_live(p_lazy, s_idle, ps_idle, cr_idle, lg_idle, expect_profile="any", diag_json_text=json.dumps(d_v58w7_live))
+        self.assertEqual(r_live_w7["verdict"], "PASS", r_live_w7)
+        # Cold-boot lazy-idle RSS leak (>65536 KB) or live SVM leak (>0 KB) MUST still FAIL!
+        r_leak_rss = vcl.verify_camera_live(p_lazy, s_idle, ps_idle, cr_idle, lg_idle, expect_profile="any", diag_json_text=json.dumps(dict(d_v58w7_live, daemon_cur_rss_kb=70000)))
+        self.assertEqual(r_leak_rss["verdict"], "FAIL")
+        r_leak_svm = vcl.verify_camera_live(p_lazy, s_idle, ps_idle, cr_idle, lg_idle, expect_profile="any", diag_json_text=json.dumps(dict(d_v58w7_live, daemon_svm_live_kb=4096)))
+        self.assertEqual(r_leak_svm["verdict"], "FAIL")
+
+    def test_98_fleet_offline_ci_include_bundles_and_anti_tamper_gate_exit2(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_fl_inc_b_") as td:
+            tdp = pathlib.Path(td)
+            mrepo = tdp / "mock_repo"
+            (mrepo / "scripts").mkdir(parents=True)
+            for dom in ("cam", "fan"):
+                (mrepo / "scripts" / f"verify_{dom}_live.py").write_text(
+                    "import argparse, json\n"
+                    "ap = argparse.ArgumentParser()\n"
+                    "ap.add_argument('--offline-fixture', choices=('all', 'bundle-all'))\n"
+                    "a = ap.parse_args()\n"
+                    f"if a.offline_fixture == 'bundle-all':\n"
+                    f"    print(json.dumps({{'schema': 'nx789j.{dom}.bundle_verify.v1', 'readonly': True, 'mode': 'offline-fixture-bundle-all', 'verdict': 'PASS', 'overall_pass': True, 'checks_passed': 19, 'checks_failed': 0, 'negative_guards': {{'tamper_1b': 'CAUGHT', 'rogue': 'CAUGHT'}}}}))\n"
+                    "else:\n"
+                    f"    print(json.dumps({{'schema': 'nx789j.{dom}.verify.v1', 'readonly': True, 'verdict': 'PASS', 'checks_passed': 10, 'checks_failed': 0}}))\n",
+                    encoding="utf-8", newline="\n",
+                )
+
+            bdir = tdp / "morning_b"
+            h_out = tdp / "ci.html"
+            m_out = tdp / "ci.md"
+            j_out = tdp / "ci.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--run-all-offline-ci", "--include-bundles", "--repo-root", str(mrepo),
+                    "--wave-name", "v58-w30-ba", "--export-bundle", str(bdir),
+                    "--html-out", str(h_out), "--md-out", str(m_out), "--json-out", str(j_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            fj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(fj["counts"]["bundle_audits_total"], 2)
+            self.assertEqual(fj["counts"]["bundle_audits_pass"], 2)
+            self.assertEqual(fj["counts"]["bundle_audits_fail"], 0)
+            self.assertIn("Signed Bundle Anti-Tamper Self-Test Suites", h_out.read_text(encoding="utf-8"))
+            self.assertIn("nx789j.fan.bundle_verify.v1", m_out.read_text(encoding="utf-8"))
+            man = json.loads((bdir / "bundle_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(man["bundle_audits_pass"], 2)
+            self.assertEqual(man["bundle_audits_total"], 2)
+
+            # Failing bundle_verify.v1 with XSS payload MUST fail with P0_CRITICAL, exit 2 & escape <script>
+            fdir = tdp / "bad_ba_dir"
+            fdir.mkdir()
+            (fdir / "cam_ba_fail.json").write_text(
+                json.dumps({
+                    "schema": "nx789j.cam.bundle_verify.v1",
+                    "readonly": True,
+                    "verdict": "FAIL",
+                    "overall_pass": False,
+                    "checks_passed": 18,
+                    "checks_failed": 1,
+                    "failures": ["SHA256_MISMATCH <script>ba()</script>"],
+                    "negative_guards": {"tamper_1b": "MISSED"},
+                }),
+                encoding="utf-8", newline="\n",
+            )
+            bad_h = tdp / "bad_ba.html"
+            rb = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-dir", str(fdir), "--html-out", str(bad_h), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rb.returncode, 2, rb.stdout + rb.stderr)
+            self.assertIn("CAM_BUNDLE_AUDIT_FAIL", rb.stdout)
+            bht = bad_h.read_text(encoding="utf-8")
+            self.assertNotIn("<script>ba()</script>", bht)
+            self.assertIn("&lt;script&gt;ba()&lt;/script&gt;", bht)
+
+    def test_99_fleet_run_live_com7_export_subbundles_and_auto_verify_bundle_tree_e2e(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_fl_subb_") as td:
+            tdp = pathlib.Path(td)
+            mrepo = tdp / "mock_live_repo"
+            (mrepo / "scripts").mkdir(parents=True)
+            (mrepo / "scripts" / "verify_mockcam_live.py").write_text(
+                "import argparse, hashlib, json, pathlib\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--com7', required=True)\n"
+                "ap.add_argument('--timeout', type=int, default=15)\n"
+                "ap.add_argument('--export-bundle', type=pathlib.Path, default=None)\n"
+                "ap.add_argument('--json', action='store_true')\n"
+                "a = ap.parse_args()\n"
+                "res = {'schema': 'nx789j.cam.verify.v1', 'readonly': True, 'verdict': 'PASS', 'overall_pass': True, 'checks_passed': 14, 'checks_failed': 0}\n"
+                "if a.export_bundle:\n"
+                "    bd = a.export_bundle; bd.mkdir(parents=True, exist_ok=True)\n"
+                "    vb = (json.dumps(res, indent=2) + '\\n').encode('utf-8')\n"
+                "    hb = b'<!DOCTYPE html>\\n<html><head><title>Cam</title></head><body>OK</body></html>\\n'\n"
+                "    (bd / 'cam_verdict.json').write_bytes(vb)\n"
+                "    (bd / 'cam_report.html').write_bytes(hb)\n"
+                "    vh = hashlib.sha256(vb).hexdigest(); hh = hashlib.sha256(hb).hexdigest()\n"
+                "    man = {'schema': 'nx789j.cam.bundle.v1', 'readonly': True, 'verdict': 'PASS', 'overall_pass': True, 'artifact_count': 3, 'artifacts': [{'path': 'cam_report.html', 'bytes': len(hb), 'sha256': hh}, {'path': 'cam_verdict.json', 'bytes': len(vb), 'sha256': vh}]}\n"
+                "    mb = (json.dumps(man, indent=2) + '\\n').encode('utf-8')\n"
+                "    (bd / 'bundle_manifest.json').write_bytes(mb)\n"
+                "    mh = hashlib.sha256(mb).hexdigest()\n"
+                "    (bd / 'SHA256SUMS.txt').write_text(f'{mh}  bundle_manifest.json\\n{hh}  cam_report.html\\n{vh}  cam_verdict.json\\n', encoding='utf-8', newline='\\n')\n"
+                "print(json.dumps(res))\n",
+                encoding="utf-8", newline="\n",
+            )
+
+            arch_root = tdp / "signed_archive"
+            b_morning = arch_root / "morning_fleet"
+            b_subs = arch_root / "subsystems"
+            d_md = arch_root / "digest.md"
+            f_json = arch_root / "fleet.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--run-live-com7", "COM7", "--com7-retries", "1", "--inter-job-delay-ms", "0",
+                    "--repo-root", str(mrepo), "--wave-name", "v58-w30-live",
+                    "--export-bundle", str(b_morning),
+                    "--export-subbundles-dir", str(b_subs),
+                    "--live-digest-md", str(d_md),
+                    "--json-out", str(f_json),
+                    "--require-pass", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("MORNING_BUNDLE_EXPORTED:", r.stdout)
+            self.assertIn("BUNDLE_TREE_VERIFIED:", r.stdout)
+            self.assertIn("bundles=2/2", r.stdout)
+            self.assertIn("checks=14/14", r.stdout)
+
+            fj = json.loads(f_json.read_text(encoding="utf-8"))
+            self.assertTrue(fj["bundle_tree_audit"]["overall_pass"])
+            self.assertEqual(fj["bundle_tree_audit"]["bundles_pass"], 2)
+            dtxt = d_md.read_text(encoding="utf-8")
+            self.assertIn("BundleTree", dtxt)
+            self.assertIn("2/2 PASS", dtxt)
+            self.assertNotIn("\r", dtxt)
+
+            # Standalone --verify-bundle-tree MUST pass 2/2 (14/14), and tampering 1 byte MUST exit 2
+            rv = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle-tree", str(arch_root), "--require-pass"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
+            self.assertEqual(json.loads(rv.stdout)["checks_passed"], 14)
+
+            (b_subs / "mockcam" / "cam_verdict.json").write_bytes(b'{"tampered": true}\n')
+            rt = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle-tree", str(arch_root)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rt.returncode, 2)
+
+    def test_100_milestone_full_cam_eval_pipeline_and_bundle_tree_integrity(self) -> None:
+        # 100/100 Host Test Milestone: pure LF, zero-CDN/zero-script, and all offline CI suites PASS
+        for fname in ("eval_iq.py", "wave_pipeline.py", "verify_cam_live.py", "fleet_dashboard.py", "test_eval_iq_host.py"):
+            raw = (THIS_DIR / fname).read_bytes()
+            self.assertEqual(raw.count(b"\r"), 0, f"CR found in {fname}")
+
+        for fix in ("all", "series-all", "serial-all", "diff-all", "bundle-all"):
+            r = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", fix],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, f"verify_cam_live --offline-fixture {fix} failed: {r.stdout}{r.stderr}")
+            obj = json.loads(r.stdout)
+            self.assertEqual(obj["verdict"], "PASS", fix)
+            self.assertTrue(obj["readonly"], fix)
+
+        rf = subprocess.run(
+            [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--offline-fixture", "all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(rf.returncode, 0, rf.stdout + rf.stderr)
+        fo = json.loads(rf.stdout)
+        self.assertEqual(fo["verdict"], "PASS")
+        self.assertTrue(fo["readonly"])
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 100)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)
