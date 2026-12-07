@@ -903,11 +903,324 @@ test_qmux_dual_sim_zero_pii_scrub_and_ssr(void)
 	free(q);
 }
 
+static uint64_t
+w11_xorshift64(uint64_t *st)
+{
+	uint64_t x = *st;
+	x ^= x >> 12;
+	x ^= x << 25;
+	x ^= x >> 27;
+	*st = x;
+	return x * 2685821657736338717ULL;
+}
+
+static void
+test_wave11_50k_combined_efs_qmux_fuzz(void)
+{
+	const uint32_t TOTAL_STEPS = 50000u;
+	uint64_t rng = 0x5741564531314546ULL; /* "WAVE11EF" */
+
+	g_lun5 = (uint8_t *)malloc(SIM_IMG_BYTES);
+	assert(g_lun5 != NULL);
+	build_sim_lun5();
+	g_lun5_reads = 0;
+	g_ztecfg_touches = 0;
+
+	hakios_bb_efs_test_reset(sim_lun_read, NULL, true);
+	assert(hakios_bb_efs_load() == 0);
+	assert(hakios_bb_efs_ready());
+	hakios_bb_efs_set_fsg_readonly(true);
+
+	uint64_t psizes[HAKIOS_EFS_COUNT];
+	uint8_t *ref_boot[HAKIOS_EFS_COUNT];
+	uint8_t *ref_shadow[HAKIOS_EFS_COUNT];
+	for (unsigned p = 0; p < HAKIOS_EFS_COUNT; p++) {
+		psizes[p] = hakios_bb_efs_size((enum hakios_efs_part)p);
+		assert(psizes[p] >= 4096ULL);
+		ref_boot[p] = (uint8_t *)malloc((size_t)psizes[p]);
+		ref_shadow[p] = (uint8_t *)malloc((size_t)psizes[p]);
+		assert(ref_boot[p] != NULL && ref_shadow[p] != NULL);
+		assert(hakios_bb_efs_read((enum hakios_efs_part)p, 0u, ref_boot[p], (size_t)psizes[p]) == 0);
+		memcpy(ref_shadow[p], ref_boot[p], (size_t)psizes[p]);
+	}
+
+	struct hakios_bb_qmux *q = (struct hakios_bb_qmux *)calloc(1u, sizeof(*q));
+	uint8_t *hbuf0 = (uint8_t *)malloc(1024u);
+	uint8_t *hbuf1 = (uint8_t *)malloc(1024u);
+	uint8_t *msdu  = (uint8_t *)malloc(1024u);
+	uint8_t (*rev_bufs)[64] = (uint8_t (*)[64])malloc(16u * 64u);
+	uint32_t *rev_lens = (uint32_t *)malloc(16u * sizeof(uint32_t));
+	uint8_t *rev_chs = (uint8_t *)malloc(16u);
+	uint8_t (*sync_bufs)[32] = (uint8_t (*)[32])malloc(HAKIOS_BB_QMUX_CHANNELS * 32u);
+	uint32_t *sync_lens = (uint32_t *)malloc(HAKIOS_BB_QMUX_CHANNELS * sizeof(uint32_t));
+	uint8_t *tmp_w = (uint8_t *)malloc(4u * 128u);
+	uint8_t *tmp_r = (uint8_t *)malloc(4u * 128u);
+	assert(q && hbuf0 && hbuf1 && msdu && rev_bufs && rev_lens && rev_chs && sync_bufs && sync_lens && tmp_w && tmp_r);
+
+	hakios_bb_qmux_init(q);
+	assert(hakios_bb_qmux_server_new(q, HAKIOS_BB_SVC_UIM, 1u, 0u, 0x20u));
+	assert(hakios_bb_qmux_server_new(q, HAKIOS_BB_SVC_DMS, 1u, 0u, 0x21u));
+	assert(hakios_bb_qmux_server_new(q, HAKIOS_BB_SVC_NAS, 1u, 0u, 0x22u));
+	q->act_registered = 1u;
+	q->act_channel = 0u;
+	q->act_cid = 1u;
+
+	uint32_t ssr_cycles = 0u;
+	uint32_t iov_ok_cnt = 0u;
+	uint32_t iov_fault_cnt = 0u;
+	uint32_t gate_checks = 0u;
+	uint32_t qmux_ops = 0u;
+	uint32_t pii_scrubs = 0u;
+	uint32_t wire_fuzz = 0u;
+	bool fsg_ro = true;
+
+	for (uint32_t step = 0u; step < TOTAL_STEPS; step++) {
+		uint64_t r0 = w11_xorshift64(&rng);
+		uint32_t op = (uint32_t)(r0 % 6u);
+
+		if (op == 0u) {
+			/* Atomic multi-iovec write + immediate readback parity vs ref_shadow */
+			enum hakios_efs_part p = (enum hakios_efs_part)((r0 >> 8) % HAKIOS_EFS_COUNT);
+			size_t niov = (size_t)(((r0 >> 16) % 4u) + 1u);
+			struct hakios_efs_const_iovec wiov[4];
+			struct hakios_efs_iovec riov[4];
+			for (size_t k = 0; k < niov; k++) {
+				uint64_t r1 = w11_xorshift64(&rng);
+				size_t len = (size_t)((r1 % 96u) + 1u);
+				uint64_t off = (r1 >> 16) % (psizes[p] - len);
+				uint8_t *seg = tmp_w + k * 128u;
+				for (size_t b = 0; b < len; b++) {
+					seg[b] = (uint8_t)((step + k * 31u + b * 7u) & 0xffu);
+				}
+				wiov[k].off = off;
+				wiov[k].buf = seg;
+				wiov[k].len = len;
+				riov[k].off = off;
+				riov[k].buf = tmp_r + k * 128u;
+				riov[k].len = len;
+			}
+			int rc = hakios_bb_efs_write_iovec(p, wiov, niov);
+			if (p == HAKIOS_EFS_FSG && fsg_ro) {
+				assert(rc == EROFS);
+				assert(hakios_bb_efs_read(p, wiov[0].off, tmp_r, wiov[0].len) == 0);
+				assert(memcmp(tmp_r, ref_shadow[p] + wiov[0].off, wiov[0].len) == 0);
+				iov_fault_cnt++;
+			} else {
+				assert(rc == 0);
+				for (size_t k = 0; k < niov; k++) {
+					memcpy(ref_shadow[p] + wiov[k].off, wiov[k].buf, wiov[k].len);
+				}
+				assert(hakios_bb_efs_read_iovec(p, riov, niov) == 0);
+				for (size_t k = 0; k < niov; k++) {
+					assert(memcmp(riov[k].buf, ref_shadow[p] + riov[k].off, riov[k].len) == 0);
+				}
+				iov_ok_cnt++;
+			}
+		} else if (op == 1u) {
+			/* Adversarial atomic iovec fault injection -> ZERO torn writes */
+			enum hakios_efs_part p = (enum hakios_efs_part)((r0 >> 8) % HAKIOS_EFS_COUNT);
+			uint64_t off0 = (r0 >> 20) % (psizes[p] - 32u);
+			memset(tmp_w, 0xa5, 32u);
+			struct hakios_efs_const_iovec bad[2];
+			bad[0].off = off0;
+			bad[0].buf = tmp_w;
+			bad[0].len = 16u;
+			uint32_t kind = (uint32_t)((r0 >> 40) % 3u);
+			if (kind == 0u) {
+				bad[1].off = psizes[p] - 4u;
+				bad[1].buf = tmp_w;
+				bad[1].len = 16u;
+			} else if (kind == 1u) {
+				bad[1].off = UINT64_MAX - 8ULL;
+				bad[1].buf = tmp_w;
+				bad[1].len = 16u;
+			} else {
+				bad[1].off = 0u;
+				bad[1].buf = NULL;
+				bad[1].len = 8u;
+			}
+			int rc = hakios_bb_efs_write_iovec(p, bad, 2u);
+			assert(rc == EINVAL || rc == EROFS);
+			assert(hakios_bb_efs_read(p, off0, tmp_r, 16u) == 0);
+			assert(memcmp(tmp_r, ref_shadow[p] + off0, 16u) == 0);
+			iov_fault_cnt++;
+		} else if (op == 2u) {
+			/* Stateless hardware write-gate & 0x9E 32-SA gate parity fuzz */
+			uint8_t sa = (uint8_t)((r0 >> 8) & 0x1fu);
+			uint8_t cdb[16];
+			memset(cdb, 0, sizeof(cdb));
+			cdb[0] = 0x9eu;
+			cdb[1] = sa;
+			enum hakios_efs_deny_reason r_rd = hakios_bb_efs_scsi_gate_eval(5u, 2u, cdb, 16u);
+			enum hakios_efs_deny_reason r_wr = hakios_bb_efs_scsi_gate_eval(5u, 1u, cdb, 16u);
+			assert(r_rd == (sa == 0x10u ? HAKIOS_EFS_ALLOW : HAKIOS_EFS_DENY_LUN5));
+			assert(r_wr == HAKIOS_EFS_DENY_LUN5);
+
+			struct hakios_efs_gate_target tgt;
+			memset(&tgt, 0, sizeof(tgt));
+			tgt.lun = (uint8_t)((r0 >> 16) % 6u);
+			tgt.unit = 0xffffu;
+			tgt.name = (tgt.lun == 5u) ? "modemst1" : ((r0 & (1ULL << 24)) ? "boot_b" : "ztecfg");
+			tgt.count = 1u;
+			assert(hakios_bb_efs_gate_eval(&tgt, HAKIOS_UFS_OP_WRITE) != HAKIOS_EFS_ALLOW);
+			gate_checks++;
+		} else if (op == 3u) {
+			/* QMUX server churn + CTL GetClientId/ReleaseClientId + release queue drain */
+			static const uint8_t svcs[4] = {
+				HAKIOS_BB_SVC_UIM, HAKIOS_BB_SVC_DMS, HAKIOS_BB_SVC_NAS, HAKIOS_BB_SVC_WDS
+			};
+			uint8_t svc = svcs[(r0 >> 8) & 3u];
+			uint32_t port = 0x20u + ((uint32_t)(r0 >> 16) & 0x7u);
+			if ((r0 >> 24) & 1u) {
+				(void)hakios_bb_qmux_server_new(q, svc, 1u, 0u, port);
+			} else {
+				uint32_t nrev = hakios_bb_qmux_server_del(q, svc, 0u, port, rev_bufs, rev_lens, rev_chs, 16u);
+				assert(nrev <= 16u);
+				(void)hakios_bb_qmux_server_new(q, svc, 1u, 0u, port);
+			}
+			uint8_t ctl_req[16];
+			memset(ctl_req, 0, sizeof(ctl_req));
+			ctl_req[0] = 0x01u;
+			ctl_req[1] = 15u;
+			ctl_req[7] = (uint8_t)((step & 0x7fu) + 1u);
+			ctl_req[8] = 0x22u;
+			ctl_req[10] = 0x04u;
+			ctl_req[12] = 0x01u;
+			ctl_req[13] = 0x01u;
+			ctl_req[15] = svc;
+			struct hakios_bb_qmux_result qr = hakios_bb_qmux_from_host(
+			    q, (uint32_t)((r0 >> 32) & 1u), ctl_req, 16u, hbuf0, hbuf1, 1024u, msdu, 1024u);
+			assert(qr.host_count <= 2u);
+			uint32_t rel_ports[8];
+			uint32_t nrel = hakios_bb_qmux_peek_releases(q, rel_ports, 8u);
+			for (uint32_t i = 0; i < nrel; i++) {
+				hakios_bb_qmux_ack_release(q, rel_ports[i]);
+			}
+			qmux_ops++;
+		} else if (op == 4u) {
+			/* Dual-SIM EF_ICCID / EF_IMSI decode + activation IND (stresses qmux_secure_zero) */
+			uint8_t ef_iccid[10];
+			uint8_t ef_imsi[9];
+			for (unsigned i = 0; i < 10u; i++) {
+				uint64_t rv = w11_xorshift64(&rng);
+				ef_iccid[i] = (uint8_t)(((rv % 10u) << 4) | ((rv >> 8) % 10u));
+			}
+			ef_imsi[0] = 0x08u;
+			ef_imsi[1] = 0x49u;
+			for (unsigned i = 2; i < 9u; i++) {
+				uint64_t rv = w11_xorshift64(&rng);
+				ef_imsi[i] = (uint8_t)(((rv % 10u) << 4) | ((rv >> 8) % 10u));
+			}
+			uint8_t iccid_bcd[HAKIOS_BB_ICCID_BCD_LEN];
+			uint8_t imsi_bcd[HAKIOS_BB_IMSI_BCD_LEN];
+			if (hakios_bb_iccid_from_ef(ef_iccid, sizeof(ef_iccid), iccid_bcd) &&
+			    hakios_bb_imsi_from_ef(ef_imsi, sizeof(ef_imsi), imsi_bcd)) {
+				hakios_bb_qmux_set_sim_identity_slot(q, (uint8_t)((r0 >> 8) & 1u), iccid_bcd, imsi_bcd);
+				uint32_t alen = hakios_bb_qmux_build_activation_ind(q, hbuf0, 1024u);
+				assert(alen <= 1024u);
+				pii_scrubs++;
+			}
+		} else {
+			/* Adversarial malformed/truncated host & modem QMUX wire fuzz */
+			uint8_t pkt[96];
+			uint32_t plen = (uint32_t)(((r0 >> 8) % 95u) + 1u);
+			for (uint32_t i = 0; i < plen; i++) {
+				pkt[i] = (uint8_t)(w11_xorshift64(&rng) & 0xffu);
+			}
+			if ((r0 >> 20) & 1u) {
+				struct hakios_bb_qmux_result qr = hakios_bb_qmux_from_host(
+				    q, (uint32_t)(r0 & 1u), pkt, plen, hbuf0, hbuf1, 1024u, msdu, 1024u);
+				assert(qr.host_count <= 2u);
+			} else {
+				uint32_t lport = HAKIOS_BB_QRTR_PORT_BASE + ((uint32_t)(r0 >> 24) % HAKIOS_BB_MAX_CLIENTS);
+				struct hakios_bb_qmux_result qr = hakios_bb_qmux_from_modem(
+				    q, lport, 0u, pkt, plen, hbuf0, hbuf1, 1024u);
+				assert(qr.host_count <= 2u);
+			}
+			wire_fuzz++;
+		}
+
+		/* Periodic coupled MPSS SSR cycle (every 2,000 steps -> 25 full EFS+QMUX SSRs) */
+		if (((step + 1u) % 2000u) == 0u) {
+			uint32_t rmask = (ssr_cycles % 3u == 0u) ? 0u : (1u << HAKIOS_EFS_FS1) | (1u << HAKIOS_EFS_FS2);
+			assert(hakios_bb_efs_reset_shadow(rmask) == 0);
+			uint32_t eff = (rmask == 0u) ? HAKIOS_EFS_PART_MASK_ALL : rmask;
+			for (unsigned p = 0; p < HAKIOS_EFS_COUNT; p++) {
+				if (eff & (1u << p)) {
+					memcpy(ref_shadow[p], ref_boot[p], (size_t)psizes[p]);
+				}
+			}
+			assert(hakios_bb_efs_verify() == 0);
+			assert(!hakios_bb_efs_tamper_latched());
+			assert(g_ztecfg_touches == 0u);
+
+			uint32_t nsync = hakios_bb_qmux_ssr_reset(q, sync_bufs, sync_lens);
+			assert(nsync == HAKIOS_BB_QMUX_CHANNELS);
+			assert(hakios_bb_qmux_server_new(q, HAKIOS_BB_SVC_UIM, 1u, 0u, 0x20u));
+			assert(hakios_bb_qmux_server_new(q, HAKIOS_BB_SVC_DMS, 1u, 0u, 0x21u));
+			assert(hakios_bb_qmux_server_new(q, HAKIOS_BB_SVC_NAS, 1u, 0u, 0x22u));
+
+			/* Toggle FSG-RO safely when FSG is clean after full rollback */
+			if (rmask == 0u) {
+				fsg_ro = !fsg_ro;
+				hakios_bb_efs_set_fsg_readonly(fsg_ro);
+			}
+
+			char sbuf[256];
+			size_t slen = hakios_bb_efs_format_status(sbuf, sizeof(sbuf));
+			assert(slen > 20u && slen < sizeof(sbuf));
+			assert(strstr(sbuf, "tamper=0") != NULL);
+			assert(strstr(sbuf, "iccid") == NULL && strstr(sbuf, "imsi") == NULL && strstr(sbuf, "imei") == NULL);
+			ssr_cycles++;
+		}
+	}
+
+	assert(ssr_cycles == 25u);
+	assert(iov_ok_cnt > 1000u && iov_fault_cnt > 1000u && gate_checks > 1000u);
+	assert(qmux_ops > 1000u && pii_scrubs > 1000u && wire_fuzz > 1000u);
+	assert(g_ztecfg_touches == 0u);
+	assert(!hakios_bb_efs_tamper_latched());
+
+	/* Final transient 1-bit LUN 5 tamper probe -> fail-closed & sticky tamper_latched */
+	uint8_t dirty_b = 0x5cu;
+	assert(hakios_bb_efs_write(HAKIOS_EFS_FS1, 4096u, &dirty_b, 1u) == 0);
+	g_lun5[32ULL * SIM_BSZ + 77u] ^= 0x01u;
+	assert(hakios_bb_efs_reset_shadow(0u) == -1);
+	assert(hakios_bb_efs_tamper_latched());
+	g_lun5[32ULL * SIM_BSZ + 77u] ^= 0x01u;
+	assert(hakios_bb_efs_verify() == 0);
+	assert(hakios_bb_efs_tamper_latched());
+
+	printf(
+	    "COMBINED_EFS_QMUX_50K_FUZZ_PASS steps=%u ssr=%u iov_ok=%u iov_flt=%u gate=%u qmux=%u pii=%u wire=%u\n",
+	    TOTAL_STEPS, ssr_cycles, iov_ok_cnt, iov_fault_cnt, gate_checks, qmux_ops, pii_scrubs, wire_fuzz);
+
+	free(tmp_r);
+	free(tmp_w);
+	free(sync_lens);
+	free(sync_bufs);
+	free(rev_chs);
+	free(rev_lens);
+	free(rev_bufs);
+	free(msdu);
+	free(hbuf1);
+	free(hbuf0);
+	free(q);
+	for (unsigned p = 0; p < HAKIOS_EFS_COUNT; p++) {
+		free(ref_shadow[p]);
+		free(ref_boot[p]);
+	}
+	hakios_bb_efs_test_reset(NULL, NULL, false);
+	free(g_lun5);
+	g_lun5 = NULL;
+}
+
 int
 main(void)
 {
 	test_rmtfs_5cycle_crash_restart_isolation();
 	test_qmux_dual_sim_zero_pii_scrub_and_ssr();
+	test_wave11_50k_combined_efs_qmux_fuzz();
 	printf("COMBINED_EFSGATE_AUDIT_HARNESS_PASS\n");
 	return 0;
 }
@@ -1008,14 +1321,16 @@ def gate4_runtime_redaction_and_asan() -> dict[str, str]:
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
         run = subprocess.run([str(harness_bin)], capture_output=True, text=True, env=env)
         assert run.returncode == 0, f"Combined ASan harness failed (rc={run.returncode}):\n{run.stdout}\n{run.stderr}"
+        assert "COMBINED_EFS_QMUX_50K_FUZZ_PASS" in run.stdout, f"Missing 50k Fuzz marker:\n{run.stdout}"
         assert "COMBINED_EFSGATE_AUDIT_HARNESS_PASS" in run.stdout
+        fuzz_line = next((ln for ln in run.stdout.splitlines() if "COMBINED_EFS_QMUX_50K_FUZZ_PASS" in ln), "")
         bundles = _extract_e2e_bundles(run.stdout)
 
     expected_tags = ("E2E_BOOT_CLEAN", "E2E_SSR_RECOVERED", "E2E_FSG_RO_GUARDED", "E2E_TAMPER_LATCHED")
     for t in expected_tags:
         assert t in bundles, f"Missing C E2E bundle '{t}'"
 
-    print("  PASS: auto_flash_bb_m3 redaction (4/4 PII classes scrubbed) + combined EFS+QMUX ASan+LSan+UBSan PASS")
+    print(f"  PASS: auto_flash_bb_m3 redaction (4/4 PII scrubbed) + combined EFS+QMUX ASan+LSan+UBSan ({fuzz_line})")
     return bundles
 
 
@@ -1571,13 +1886,229 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
         assert "SERIAL_QRTR_RMTFS_RECLAIM_NEW" in rev_codes and "SERIAL_RMTS_IOVEC_FATAL_NEW" in rev_codes
         assert w7_to_w6_obj["lun5_touched"] is False
 
+        # 5g. Wave 11: --com7-retries 0..3 transient busy recovery & ZERO retry on real contract FAIL
+        flaky_state = td_p / "flaky_state.txt"
+        flaky_hot = td_p / "mock_hot_flaky.py"
+        flaky_hot.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"STATE = Path({str(flaky_state)!r})\n"
+            "key = sys.argv[4]\n"
+            "n = int(STATE.read_text(encoding='utf-8').strip()) if STATE.exists() else 0\n"
+            "STATE.write_text(str(n + 1), encoding='utf-8')\n"
+            "if key == 'kern.hakios_bb_efs.status' and n < 2:\n"
+            "    sys.stderr.write('PermissionError: COM7 Access is denied (serial busy)\\n')\n"
+            "    raise SystemExit(1)\n"
+            "if key == 'kern.hakios_bb_efs.status':\n"
+            "    print('status=0: en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=0 denied=0 v_ok=3 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=0 wr=0')\n"
+            "elif key == 'kern.hakios_bb_efs.verify_ok':\n"
+            "    print('status=0: 3')\n"
+            "elif key == 'kern.redwood.ufs_var_ready':\n"
+            "    print('status=0: 1')\n"
+            "else:\n"
+            "    print('status=0: 0')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        p_flaky_ok = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "MOCK_COM7",
+                "--hot-py", str(flaky_hot),
+                "--com7-retries", "2",
+                "--retry-delay-ms", "0",
+                "--expect-profile", "boot-clean",
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_flaky_ok.returncode == 0, f"flaky --com7-retries 2 failed:\n{p_flaky_ok.stdout}\n{p_flaky_ok.stderr}"
+        flaky_ok_obj = json.loads(p_flaky_ok.stdout)
+        assert flaky_ok_obj["verdict"] == "PASS"
+        assert flaky_ok_obj["com7_transport"]["retried"] is True
+        assert flaky_ok_obj["com7_transport"]["retries_used"] == 2
+
+        # Insufficient retries (1 < 2 busy failures) must fail cleanly with structured JSON rc=2
+        flaky_state.unlink()
+        p_flaky_fail = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "MOCK_COM7",
+                "--hot-py", str(flaky_hot),
+                "--com7-retries", "1",
+                "--retry-delay-ms", "0",
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_flaky_fail.returncode == 2
+        assert json.loads(p_flaky_fail.stdout)["mode"] == "error"
+
+        # Real contract FAIL (tamper=1) must NEVER be retried even when --com7-retries 3
+        tamper_calls = td_p / "tamper_calls.txt"
+        tamper_hot = td_p / "mock_hot_tamper.py"
+        tamper_hot.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"CNT = Path({str(tamper_calls)!r})\n"
+            "n = int(CNT.read_text(encoding='utf-8').strip()) if CNT.exists() else 0\n"
+            "CNT.write_text(str(n + 1), encoding='utf-8')\n"
+            "key = sys.argv[4]\n"
+            "if key == 'kern.hakios_bb_efs.status':\n"
+            "    print('status=0: en=1 rdy=1 epoch=1 dirty=0x0 tamper=1 fsg_ro=1 denied=0 v_ok=1 v_fail=0 rb=1/0 iov_rej=0 fsg_blk=0 rd=2 wr=0')\n"
+            "elif key in ('kern.hakios_bb_efs.tamper_latched', 'kern.hakios_bb_efs.epoch', 'kern.hakios_bb_efs.rollbacks', 'kern.hakios_bb_efs.verify_ok', 'kern.redwood.ufs_var_ready'):\n"
+            "    print('status=0: 1')\n"
+            "else:\n"
+            "    print('status=0: 0')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        p_tamp_c7 = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "MOCK_COM7",
+                "--hot-py", str(tamper_hot),
+                "--com7-retries", "3",
+                "--retry-delay-ms", "0",
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_tamp_c7.returncode == 1
+        tamp_c7_obj = json.loads(p_tamp_c7.stdout)
+        assert tamp_c7_obj["verdict"] == "FAIL" and tamp_c7_obj["lun5_touched"] is True
+        assert tamp_c7_obj["com7_transport"]["retried"] is False
+        assert tamp_c7_obj["com7_transport"]["retries_used"] == 0
+        assert int(tamper_calls.read_text(encoding="utf-8").strip()) == len(vmod.COM7_QUERY_ORDER)
+
+        # Out-of-range --com7-retries 4 rejected cleanly
+        p_bad_ret = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--com7", "MOCK_COM7", "--hot-py", str(mock_hot), "--com7-retries", "4"],
+            capture_output=True, text=True,
+        )
+        assert p_bad_ret.returncode == 2
+
+        # 5h. Wave 11: Signed read-only --export-bundle / --verify-bundle (7/7 PASS + 6 anti-tamper attacks caught)
+        b_ok_dir = td_p / "bundle_ok"
+        p_exp_ok = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--offline-fixture", "v58-wave6-live-com7",
+                "--export-bundle", str(b_ok_dir),
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_exp_ok.returncode == 0, f"export-bundle failed:\n{p_exp_ok.stdout}\n{p_exp_ok.stderr}"
+        p_ver_ok = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_ok_dir), "--require-pass"],
+            capture_output=True, text=True,
+        )
+        assert p_ver_ok.returncode == 0, f"verify-bundle PASS failed:\n{p_ver_ok.stdout}\n{p_ver_ok.stderr}"
+        ver_ok_obj = json.loads(p_ver_ok.stdout)
+        assert ver_ok_obj["schema"] == "nx789j.efsgate.bundle_verify.v1"
+        assert ver_ok_obj["verdict"] == "PASS" and ver_ok_obj["checks_passed"] == 7 and ver_ok_obj["checks_failed"] == 0
+
+        # Also verify diff-mode bundle export + verify (7/7 PASS)
+        b_diff_dir = td_p / "bundle_diff"
+        p_exp_diff = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--compare", str(w6_ser_j), str(w7_ser_j),
+                "--export-bundle", str(b_diff_dir),
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_exp_diff.returncode == 0
+        p_ver_diff = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_diff_dir), "--require-pass"],
+            capture_output=True, text=True,
+        )
+        assert p_ver_diff.returncode == 0 and json.loads(p_ver_diff.stdout)["checks_passed"] == 7
+
+        def _clone_bundle(dst: Path) -> Path:
+            shutil.copytree(b_ok_dir, dst)
+            return dst
+
+        def _resign_sums(bdir: Path) -> None:
+            lines_s = []
+            for fp in sorted(bdir.rglob("*")):
+                if fp.is_file() and fp.name != "SHA256SUMS.txt":
+                    lines_s.append(f"{vmod._sha256_bytes(fp.read_bytes())}  {fp.relative_to(bdir).as_posix()}")
+            (bdir / "SHA256SUMS.txt").write_text("\n".join(lines_s) + "\n", encoding="utf-8", newline="\n")
+
+        # Attack 1: 1-byte tamper in verdict.json -> sha256sums_and_manifest_verified
+        atk1 = _clone_bundle(td_p / "atk_tamper")
+        (atk1 / "verdict.json").write_bytes((atk1 / "verdict.json").read_bytes() + b" ")
+        r_atk1 = json.loads(
+            subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(atk1)], capture_output=True, text=True).stdout
+        )
+        assert r_atk1["verdict"] == "FAIL" and any("sha256sums_and_manifest_verified" in f for f in r_atk1["failures"])
+
+        # Attack 2: Rogue untracked file -> no_untracked_files_in_bundle
+        atk2 = _clone_bundle(td_p / "atk_rogue")
+        (atk2 / "rogue.txt").write_text("untracked\n", encoding="utf-8", newline="\n")
+        r_atk2 = json.loads(
+            subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(atk2)], capture_output=True, text=True).stdout
+        )
+        assert r_atk2["verdict"] == "FAIL" and any("no_untracked_files_in_bundle" in f for f in r_atk2["failures"])
+
+        # Attack 3: CRLF injection even when re-hashed -> pure_lf_all_text_artifacts
+        atk3 = _clone_bundle(td_p / "atk_crlf")
+        (atk3 / "report.md").write_bytes((atk3 / "report.md").read_bytes().replace(b"\n", b"\r\n"))
+        _resign_sums(atk3)
+        r_atk3 = json.loads(
+            subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(atk3)], capture_output=True, text=True).stdout
+        )
+        assert r_atk3["verdict"] == "FAIL" and any("pure_lf_all_text_artifacts" in f for f in r_atk3["failures"])
+
+        # Attack 4: <script> / external URL injection in report.html -> html_zero_external_urls_and_scripts
+        atk4 = _clone_bundle(td_p / "atk_html")
+        (atk4 / "report.html").write_text(
+            (atk4 / "report.html").read_text(encoding="utf-8").replace("</body>", "<script>alert(1)</script></body>"),
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_atk4 = json.loads(
+            subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(atk4)], capture_output=True, text=True).stdout
+        )
+        assert r_atk4["verdict"] == "FAIL" and any("html_zero_external_urls_and_scripts" in f for f in r_atk4["failures"])
+
+        # Attack 5: PII leak injected into report.md -> zero_pii_and_json_contract_readonly
+        atk5 = _clone_bundle(td_p / "atk_pii")
+        syn_iccid_atk = "89" + "860123456789012345"
+        (atk5 / "report.md").write_text(
+            (atk5 / "report.md").read_text(encoding="utf-8") + f"\niccid={syn_iccid_atk}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_atk5 = json.loads(
+            subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(atk5)], capture_output=True, text=True).stdout
+        )
+        assert r_atk5["verdict"] == "FAIL" and any("zero_pii_and_json_contract_readonly" in f for f in r_atk5["failures"])
+
+        # Attack 6: Tamper-latched FAIL bundle -> manifest_safety_and_verdict_gate
+        atk6 = td_p / "atk_fail_bundle"
+        subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--export-bundle", str(atk6)],
+            input=c_bundles["E2E_TAMPER_LATCHED"],
+            capture_output=True,
+            text=True,
+        )
+        p_atk6 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(atk6), "--require-pass"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_atk6.returncode == 1
+        r_atk6 = json.loads(p_atk6.stdout)
+        assert r_atk6["verdict"] == "FAIL" and any("manifest_safety_and_verdict_gate" in f for f in r_atk6["failures"])
+
     tot_off = obj_all["checks_passed"] + obj_ser["checks_passed"] + obj_log["checks_passed"] + obj_diff["checks_passed"]
     tot_neg = len(neg) + len(neg_ser) + len(neg_log) + len(neg_diff)
     print(
         f"  PASS: verify_efsgate_live.py ({len(vmod.READONLY_ALLOWED_SYSCTLS)}/21 kernel CTLFLAG_RD, "
         f"{obj_all['checks_passed']}+{obj_ser['checks_passed']}+{obj_log['checks_passed']}+{obj_diff['checks_passed']}={tot_off} offline + "
         f"{tot_neg}/{tot_neg} neg CAUGHT, 8/8 real C->Py single+series+diff E2E, "
-        f"{3 * len(vmod.COM7_QUERY_ORDER)}/45 mock --com7-series RO + >=128 shell-fallback + v58-w6/w7 replay, HTML/SVG/MD XSS-safe)"
+        f"{3 * len(vmod.COM7_QUERY_ORDER)}/45 mock --com7-series RO + >=128 shell-fallback + retries + 7/7 bundle + 6/6 anti-tamper, HTML/SVG/MD XSS-safe)"
     )
 
 

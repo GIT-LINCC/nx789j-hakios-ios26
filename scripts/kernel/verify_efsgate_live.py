@@ -10,11 +10,13 @@ Contracts (auto-discovered by `scripts/cam_eval/fleet_dashboard.py`):
   - Time-series:  `schema="nx789j.efsgate.series.v1"` (`--offline-fixture series-all`, `--series-file`, `--series-stdin`, `--com7 PORT --com7-series N`)
   - COM6 Serial:  `schema="nx789j.efsgate.serial.v1"` (`--offline-fixture serial-all`, `--serial-log`, `--serial-log-stdin`)
   - Cross-wave:   `schema="nx789j.efsgate.diff.v1"`   (`--compare BASE_JSON CAND_JSON`, `--offline-fixture diff-all`, regression exit rc=2)
+  - Bundle Audit: `schema="nx789j.efsgate.bundle.v1"` / `nx789j.efsgate.bundle_verify.v1` (`--export-bundle DIR`, `--verify-bundle DIR`)
   - Offline UI:   `--report-html PATH` / `--report-md PATH` (zero CDN, zero JS, inline SVG, strict html.escape XSS-safe, pure LF)
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import re
@@ -29,6 +31,8 @@ VERIFY_SCHEMA = "nx789j.efsgate.verify.v1"
 SERIES_SCHEMA = "nx789j.efsgate.series.v1"
 SERIAL_SCHEMA = "nx789j.efsgate.serial.v1"
 DIFF_SCHEMA = "nx789j.efsgate.diff.v1"
+BUNDLE_SCHEMA = "nx789j.efsgate.bundle.v1"
+BUNDLE_VERIFY_SCHEMA = "nx789j.efsgate.bundle_verify.v1"
 
 VALID_PROFILES = (
     "any",
@@ -1014,17 +1018,123 @@ def _decode_hot_sysctl_payload(key: str, raw_stdout: bytes) -> str | None:
     return decoded
 
 
+TRANSIENT_COM7_ERROR_TOKENS = (
+    "busy",
+    "access is denied",
+    "permissionerror",
+    "serialexception",
+    "clearcommerror",
+    "timed out",
+    "timeout",
+    "hotr",
+    "crc",
+    "eof",
+    "resource temporarily unavailable",
+    "device or resource busy",
+)
+NON_TRANSIENT_COM7_ERROR_TOKENS = (
+    "syntaxerror",
+    "indentationerror",
+    "modulenotfounderror",
+    "importerror",
+    "unrecognized arguments",
+    "invalid choice",
+    "readonly_violation",
+    "not in readonly_allowed_sysctls",
+)
+
+
+def is_transient_com7_error(
+    rc: int,
+    stdout: bytes | str,
+    stderr: bytes | str,
+    *,
+    timed_out: bool = False,
+) -> bool:
+    """Return True ONLY for transient COM7 serial-busy/timeout/HOTR/CRC glitches (NEVER contract FAILs)."""
+    if timed_out:
+        return True
+    if rc == 0:
+        return False
+    out_s = stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else str(stdout or "")
+    err_s = stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else str(stderr or "")
+    blob = (err_s + "\n" + out_s).lower()
+    if not blob.strip():
+        return True
+    if any(tok in blob for tok in NON_TRANSIENT_COM7_ERROR_TOKENS):
+        return False
+    return any(tok in blob for tok in TRANSIENT_COM7_ERROR_TOKENS)
+
+
+def _run_hot_subprocess_with_retry(
+    cmd: list[str],
+    *,
+    timeout_s: float,
+    com7_retries: int,
+    retry_delay_ms: int,
+    retry_stats: dict[str, Any] | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Execute one strictly read-only hot.py subprocess with bounded transient retry (shell=False)."""
+    if com7_retries < 0 or com7_retries > 3:
+        raise ValueError(f"--com7-retries must be in [0, 3], got {com7_retries}")
+    if retry_delay_ms < 0 or retry_delay_ms > 5000:
+        raise ValueError(f"--retry-delay-ms must be in [0, 5000], got {retry_delay_ms}")
+
+    last_exc: Exception | None = None
+    last_proc: subprocess.CompletedProcess[bytes] | None = None
+    for attempt in range(com7_retries + 1):
+        if retry_stats is not None:
+            retry_stats["attempts"] = int(retry_stats.get("attempts", 0)) + 1
+            if attempt > 0:
+                retry_stats["retries_used"] = int(retry_stats.get("retries_used", 0)) + 1
+                retry_stats["retried"] = True
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=timeout_s, shell=False)
+            last_proc = proc
+            if proc.returncode == 0:
+                return proc
+            if attempt < com7_retries and is_transient_com7_error(
+                proc.returncode, proc.stdout, proc.stderr, timed_out=False
+            ):
+                if retry_delay_ms > 0:
+                    time.sleep(min(2.0, (retry_delay_ms * (attempt + 1)) / 1000.0))
+                continue
+            return proc
+        except subprocess.TimeoutExpired as exc:
+            last_exc = exc
+            if attempt < com7_retries:
+                if retry_delay_ms > 0:
+                    time.sleep(min(2.0, (retry_delay_ms * (attempt + 1)) / 1000.0))
+                continue
+            raise
+    if last_proc is not None:
+        return last_proc
+    assert last_exc is not None
+    raise last_exc
+
+
 def _query_com7_shell_readonly_key(
     port: str,
     safe_key: str,
     *,
     hot_py: Path,
     timeout_s: float = 10.0,
+    com7_retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: dict[str, Any] | None = None,
 ) -> str | None:
     """Losslessly read one whitelisted CTLFLAG_RD sysctl via strict readonly `hot.py run /var/jb/usr/bin/sh -c`."""
     safe_cmd = assert_readonly_shell_cmd(build_readonly_shell_sysctl_cmd(safe_key))
     cmd = [sys.executable, str(hot_py), "--port", port, "run", READONLY_SHELL_BIN, "-c", safe_cmd]
-    proc = subprocess.run(cmd, capture_output=True, timeout=timeout_s, shell=False)
+    if retry_stats is not None:
+        retry_stats["shell_fallbacks_used"] = int(retry_stats.get("shell_fallbacks_used", 0)) + 1
+    proc = _run_hot_subprocess_with_retry(
+        cmd,
+        timeout_s=timeout_s,
+        com7_retries=com7_retries,
+        retry_delay_ms=retry_delay_ms,
+        retry_stats=retry_stats,
+    )
     if proc.returncode != 0:
         return None
     out = _strip_hot_exit_marker(proc.stdout.decode("utf-8", errors="replace"))
@@ -1048,29 +1158,65 @@ def query_com7_readonly(
     timeout_s: float = 10.0,
     sysctls: tuple[str, ...] = COM7_QUERY_ORDER,
     shell_fallback: str = "auto",
+    com7_retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: dict[str, Any] | None = None,
 ) -> str:
     """Query strictly whitelisted CTLFLAG_RD sysctls over COM7 via hot.py (ZERO writes, shell=False)."""
     if not hot_py.is_file():
         raise FileNotFoundError(f"hot.py not found: {hot_py}")
     if shell_fallback not in VALID_SHELL_FALLBACK_MODES:
         raise ValueError(f"Invalid shell_fallback mode: {shell_fallback!r}")
+    if com7_retries < 0 or com7_retries > 3:
+        raise ValueError(f"--com7-retries must be in [0, 3], got {com7_retries}")
+    if retry_delay_ms < 0 or retry_delay_ms > 5000:
+        raise ValueError(f"--retry-delay-ms must be in [0, 5000], got {retry_delay_ms}")
+    if retry_stats is not None:
+        retry_stats.setdefault("retries_configured", com7_retries)
+        retry_stats.setdefault("attempts", 0)
+        retry_stats.setdefault("retries_used", 0)
+        retry_stats.setdefault("retried", False)
+        retry_stats.setdefault("shell_fallbacks_used", 0)
+        retry_stats["shell_fallback_mode"] = shell_fallback
     lines: list[str] = []
     for key in sysctls:
         safe_key = assert_readonly_sysctl(key)
         if shell_fallback == "always":
-            decoded = _query_com7_shell_readonly_key(port, safe_key, hot_py=hot_py, timeout_s=timeout_s)
+            decoded = _query_com7_shell_readonly_key(
+                port,
+                safe_key,
+                hot_py=hot_py,
+                timeout_s=timeout_s,
+                com7_retries=com7_retries,
+                retry_delay_ms=retry_delay_ms,
+                retry_stats=retry_stats,
+            )
             if decoded is None:
                 raise RuntimeError(f"COM7 readonly shell sysctl -n {safe_key} returned no valid value")
             lines.append(decoded)
             continue
         cmd = [sys.executable, str(hot_py), "--port", port, "sysctl", safe_key]
-        proc = subprocess.run(cmd, capture_output=True, timeout=timeout_s, shell=False)
+        proc = _run_hot_subprocess_with_retry(
+            cmd,
+            timeout_s=timeout_s,
+            com7_retries=com7_retries,
+            retry_delay_ms=retry_delay_ms,
+            retry_stats=retry_stats,
+        )
         if proc.returncode != 0:
             err_s = proc.stderr.decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"COM7 sysctl {safe_key} failed (rc={proc.returncode}): {err_s}")
         decoded, needs_fb = _decode_hot_sysctl_payload_ex(safe_key, proc.stdout)
         if needs_fb and shell_fallback == "auto":
-            fb_line = _query_com7_shell_readonly_key(port, safe_key, hot_py=hot_py, timeout_s=timeout_s)
+            fb_line = _query_com7_shell_readonly_key(
+                port,
+                safe_key,
+                hot_py=hot_py,
+                timeout_s=timeout_s,
+                com7_retries=com7_retries,
+                retry_delay_ms=retry_delay_ms,
+                retry_stats=retry_stats,
+            )
             if fb_line:
                 decoded = fb_line
         if decoded:
@@ -1086,6 +1232,9 @@ def query_com7_series_readonly(
     hot_py: Path,
     timeout_s: float = 10.0,
     shell_fallback: str = "auto",
+    com7_retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: dict[str, Any] | None = None,
 ) -> list[str]:
     """Collect `count` strictly read-only sysctl bundles over COM7 with interval pacing."""
     if count < 2 or count > 60:
@@ -1100,6 +1249,9 @@ def query_com7_series_readonly(
                 hot_py=hot_py,
                 timeout_s=timeout_s,
                 shell_fallback=shell_fallback,
+                com7_retries=com7_retries,
+                retry_delay_ms=retry_delay_ms,
+                retry_stats=retry_stats,
             )
         )
         if i + 1 < count and interval_ms > 0:
@@ -2248,6 +2400,315 @@ def _write_json_out(path: Path, payload: dict[str, Any]) -> None:
     _write_lf_text(path, json.dumps(payload, indent=2) + "\n")
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _verify_sha256sums_file(bundle_dir: Path) -> tuple[bool, list[str], set[str]]:
+    """Strictly verify SHA256SUMS.txt (`<64-hex>  <rel_posix>`) against files under bundle_dir."""
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    if not sums_path.is_file():
+        return False, ["SHA256SUMS_MISSING"], set()
+    errs: list[str] = []
+    listed: set[str] = set()
+    root_res = bundle_dir.resolve()
+    raw_lines = sums_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if not raw_lines:
+        return False, ["SHA256SUMS_EMPTY"], set()
+    for lineno, ln in enumerate(raw_lines, 1):
+        m = re.fullmatch(r"([0-9a-f]{64})  ([^\r\n]+)", ln)
+        if not m:
+            errs.append(f"BAD_LINE:L{lineno}")
+            continue
+        exp_hex, rel = m.group(1), m.group(2)
+        if rel.startswith("/") or "\\" in rel or ".." in Path(rel).parts:
+            errs.append(f"PATH_TRAVERSAL:{rel}")
+            continue
+        if rel in listed:
+            errs.append(f"DUPLICATE:{rel}")
+            continue
+        listed.add(rel)
+        fp = (bundle_dir / rel).resolve()
+        try:
+            fp.relative_to(root_res)
+        except ValueError:
+            errs.append(f"ESCAPE:{rel}")
+            continue
+        if not fp.is_file():
+            errs.append(f"MISSING:{rel}")
+            continue
+        act_hex = _sha256_bytes(fp.read_bytes())
+        if act_hex != exp_hex:
+            errs.append(f"HASH_MISMATCH:{rel}")
+    return (len(errs) == 0 and len(listed) > 0), errs, listed
+
+
+def verify_efsgate_bundle(
+    bundle_dir: Path,
+    *,
+    require_pass: bool = False,
+) -> dict[str, Any]:
+    """Strictly read-only 7-check anti-tamper, zero-CDN, pure-LF & zero-PII bundle auditor."""
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+
+    def record(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    required_core = (
+        "verdict.json",
+        "report.html",
+        "report.md",
+        "bundle_manifest.json",
+        "SHA256SUMS.txt",
+    )
+
+    # 1. Directory, core files & manifest structure
+    man: dict[str, Any] = {}
+    man_ok = False
+    missing_core: list[str] = []
+    if bundle_dir.is_dir():
+        missing_core = [f for f in required_core if not (bundle_dir / f).is_file()]
+        mp = bundle_dir / "bundle_manifest.json"
+        if mp.is_file():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                man_ok = (
+                    isinstance(man, dict)
+                    and man.get("schema") == BUNDLE_SCHEMA
+                    and man.get("readonly") is True
+                    and isinstance(man.get("artifacts"), list)
+                    and len(man.get("artifacts", [])) >= 3
+                )
+            except Exception:
+                man_ok = False
+    record(
+        "bundle_dir_and_manifest_valid",
+        bundle_dir.is_dir() and man_ok and len(missing_core) == 0,
+        f"manifest_ok={man_ok} missing_core={missing_core}",
+    )
+
+    # 2. Cryptographic SHA256SUMS.txt & manifest artifact consistency
+    sums_ok, sums_errs, listed = (
+        _verify_sha256sums_file(bundle_dir)
+        if bundle_dir.is_dir()
+        else (False, ["BUNDLE_DIR_NOT_FOUND"], set())
+    )
+    man_mismatches: list[str] = []
+    if man_ok and bundle_dir.is_dir():
+        for art in man.get("artifacts", []):
+            rel = str(art.get("path") or "")
+            if not rel or "\\" in rel or ".." in Path(rel).parts:
+                man_mismatches.append(f"BAD_PATH:{rel}")
+                continue
+            fp = bundle_dir / rel
+            if not fp.is_file():
+                man_mismatches.append(f"MISSING:{rel}")
+                continue
+            raw = fp.read_bytes()
+            if len(raw) != int(art.get("bytes") or -1) or _sha256_bytes(raw) != str(art.get("sha256") or ""):
+                man_mismatches.append(f"MISMATCH:{rel}")
+    record(
+        "sha256sums_and_manifest_verified",
+        sums_ok and len(man_mismatches) == 0,
+        f"sums_errs={sums_errs[:4]} manifest_mismatches={man_mismatches[:4]}",
+    )
+
+    # 3. Zero untracked rogue files inside bundle_dir
+    untracked: list[str] = []
+    if bundle_dir.is_dir() and (bundle_dir / "SHA256SUMS.txt").is_file():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if not fp.is_file() or fp.name == "SHA256SUMS.txt":
+                continue
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if rel not in listed:
+                untracked.append(rel)
+    record(
+        "no_untracked_files_in_bundle",
+        bundle_dir.is_dir() and (bundle_dir / "SHA256SUMS.txt").is_file() and len(untracked) == 0,
+        f"untracked={untracked[:5]}",
+    )
+
+    # 4. Pure LF (CR=0) across all text artifacts
+    cr_files: list[str] = []
+    text_exts = {".html", ".md", ".csv", ".json", ".txt"}
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and fp.suffix.lower() in text_exts:
+                if b"\r" in fp.read_bytes():
+                    cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    record(
+        "pure_lf_all_text_artifacts",
+        bundle_dir.is_dir() and len(cr_files) == 0,
+        f"cr_files={cr_files[:5]}",
+    )
+
+    # 5. Zero external URLs & zero <script> tags in all HTML artifacts
+    html_issues: list[str] = []
+    html_checked = 0
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*.html")):
+            if not fp.is_file():
+                continue
+            html_checked += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            low = txt.lower()
+            if not txt.startswith("<!DOCTYPE html>"):
+                html_issues.append(f"{rel}:missing_doctype")
+            if "<svg" not in low:
+                html_issues.append(f"{rel}:missing_svg")
+            if "http://" in low or "https://" in low:
+                html_issues.append(f"{rel}:external_url")
+            if "<script" in low:
+                html_issues.append(f"{rel}:script_tag")
+    record(
+        "html_zero_external_urls_and_scripts",
+        html_checked >= 1 and len(html_issues) == 0,
+        f"html_checked={html_checked} issues={html_issues[:5]}",
+    )
+
+    # 6. Zero subscriber PII across all text artifacts & valid readonly verdict.json contract
+    pii_files: list[str] = []
+    json_issues: list[str] = []
+    v_obj: dict[str, Any] = {}
+    valid_v_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA}
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and fp.suffix.lower() in text_exts:
+                ok_pii, hits = check_zero_pii(fp.read_text(encoding="utf-8", errors="replace"))
+                if not ok_pii:
+                    pii_files.append(f"{fp.relative_to(bundle_dir).as_posix()}:{','.join(hits)}")
+        vp = bundle_dir / "verdict.json"
+        if not vp.is_file():
+            json_issues.append("verdict.json:missing")
+        else:
+            try:
+                v_obj = json.loads(vp.read_text(encoding="utf-8"))
+                if v_obj.get("schema") not in valid_v_schemas:
+                    json_issues.append(f"verdict.json:bad_schema({v_obj.get('schema')})")
+                if v_obj.get("readonly") is not True:
+                    json_issues.append("verdict.json:not_readonly")
+            except Exception as exc:
+                json_issues.append(f"verdict.json:parse_err({exc})")
+    record(
+        "zero_pii_and_json_contract_readonly",
+        bundle_dir.is_dir() and len(pii_files) == 0 and len(json_issues) == 0,
+        f"pii={pii_files[:3]} json_issues={json_issues[:3]}",
+    )
+
+    # 7. Safety invariants intact (& optional --require-pass verdict gate)
+    v_zero_pii = bool(v_obj.get("zero_pii_ok", False)) if v_obj else False
+    v_lun5 = bool(v_obj.get("lun5_touched", True)) if v_obj else True
+    v_slot_b = bool(v_obj.get("boot_b_intact", False)) if v_obj else False
+    v_saf_ok = v_zero_pii and (not v_lun5) and v_slot_b and (v_obj.get("readonly") is True)
+    man_saf_ok = bool(man.get("safety_invariants_ok")) if man_ok else False
+    v_pass_ok = str(v_obj.get("verdict") or "").upper() in ("PASS", "NO_REGRESSION", "IMPROVED") and not bool(
+        v_obj.get("has_regression", False)
+    )
+    man_pass_ok = bool(man.get("overall_pass")) if man_ok else False
+    saf_ok = v_saf_ok and man_saf_ok
+    ver_ok = v_pass_ok and man_pass_ok
+    gate_ok = saf_ok and (ver_ok if require_pass else True)
+    record(
+        "manifest_safety_and_verdict_gate",
+        gate_ok,
+        f"safety_invariants_ok={saf_ok} overall_pass={ver_ok} require_pass={require_pass}",
+    )
+
+    c_pass = sum(1 for c in checks if c["pass"])
+    c_fail = len(checks) - c_pass
+    overall_pass = c_fail == 0
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "readonly": True,
+        "mode": "verify-bundle",
+        "bundle_dir": str(bundle_dir),
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "zero_pii_ok": len(pii_files) == 0 and (v_zero_pii if v_obj else True),
+        "lun5_touched": v_lun5 if v_obj else False,
+        "boot_b_intact": v_slot_b if v_obj else True,
+        "checks_passed": c_pass,
+        "checks_failed": c_fail,
+        "artifact_count": int(man.get("artifact_count") or 0) if man_ok else 0,
+        "failures": failures,
+        "warnings": [],
+        "checks": checks,
+    }
+
+
+def export_efsgate_bundle(
+    payload: dict[str, Any],
+    bundle_dir: Path,
+) -> dict[str, Any]:
+    """Export self-contained signed readonly bundle (`verdict.json`, `report.html`, `report.md`, `bundle_manifest.json`, `SHA256SUMS.txt`)."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any stale files only if absent; always write core 3 artifacts in pure LF
+    v_path = bundle_dir / "verdict.json"
+    h_path = bundle_dir / "report.html"
+    m_path = bundle_dir / "report.md"
+    _write_json_out(v_path, payload)
+    _write_lf_text(h_path, render_report_html(payload))
+    _write_lf_text(m_path, render_report_markdown(payload))
+
+    artifacts: list[dict[str, Any]] = []
+    for rel in ("report.html", "report.md", "verdict.json"):
+        raw = (bundle_dir / rel).read_bytes()
+        artifacts.append({
+            "path": rel,
+            "bytes": len(raw),
+            "sha256": _sha256_bytes(raw),
+        })
+
+    zero_pii_ok = bool(payload.get("zero_pii_ok", False))
+    lun5_touched = bool(payload.get("lun5_touched", True))
+    boot_b_intact = bool(payload.get("boot_b_intact", False))
+    readonly_ok = payload.get("readonly") is True
+    safety_ok = readonly_ok and zero_pii_ok and (not lun5_touched) and boot_b_intact
+    overall_pass = str(payload.get("verdict") or "").upper() in ("PASS", "NO_REGRESSION", "IMPROVED") and not bool(
+        payload.get("has_regression", False)
+    )
+
+    manifest = {
+        "schema": BUNDLE_SCHEMA,
+        "readonly": True,
+        "verdict_schema": payload.get("schema"),
+        "mode": payload.get("mode"),
+        "verdict": payload.get("verdict"),
+        "overall_pass": overall_pass,
+        "safety_invariants_ok": safety_ok,
+        "zero_pii_ok": zero_pii_ok,
+        "lun5_touched": lun5_touched,
+        "boot_b_intact": boot_b_intact,
+        "checks_passed": int(payload.get("checks_passed") or 0),
+        "checks_failed": int(payload.get("checks_failed") or 0),
+        "artifact_count": len(artifacts),
+        "artifacts": artifacts,
+    }
+    _write_json_out(bundle_dir / "bundle_manifest.json", manifest)
+
+    sum_lines: list[str] = []
+    for fp in sorted(bundle_dir.rglob("*")):
+        if not fp.is_file() or fp.name == "SHA256SUMS.txt":
+            continue
+        rel = fp.relative_to(bundle_dir).as_posix()
+        sum_lines.append(f"{_sha256_bytes(fp.read_bytes())}  {rel}")
+    _write_lf_text(bundle_dir / "SHA256SUMS.txt", "\n".join(sum_lines) + "\n")
+
+    self_v = verify_efsgate_bundle(bundle_dir, require_pass=False)
+    return {
+        "bundle_dir": str(bundle_dir),
+        "manifest_schema": BUNDLE_SCHEMA,
+        "artifact_count": len(artifacts),
+        "signed_files": len(sum_lines),
+        "self_verify_verdict": self_v["verdict"],
+        "self_verify_checks": f"{self_v['checks_passed']}/{self_v['checks_passed'] + self_v['checks_failed']}",
+    }
+
+
 def _emit_reports(args: argparse.Namespace, payload: dict[str, Any]) -> None:
     if args.json_out is not None:
         _write_json_out(args.json_out, payload)
@@ -2255,6 +2716,8 @@ def _emit_reports(args: argparse.Namespace, payload: dict[str, Any]) -> None:
         _write_lf_text(args.report_html, render_report_html(payload))
     if args.report_md is not None:
         _write_lf_text(args.report_md, render_report_markdown(payload))
+    if getattr(args, "export_bundle", None) is not None and payload.get("schema") != BUNDLE_VERIFY_SCHEMA:
+        export_efsgate_bundle(payload, args.export_bundle)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2276,6 +2739,12 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Read-only cross-wave regression diff (exits rc=2 on regression).",
     )
+    src_grp.add_argument(
+        "--verify-bundle",
+        type=Path,
+        metavar="DIR",
+        help="Strictly read-only 7-check anti-tamper & SHA256SUMS audit of an exported bundle.",
+    )
     src_grp.add_argument("--stdin", action="store_true", help="Read single-shot sysctl/status bundle from stdin.")
     src_grp.add_argument("--status-file", type=Path, help="Read single-shot sysctl/status bundle from file.")
     src_grp.add_argument("--series-file", type=Path, help="Read multi-sample time-series file (JSON/NDJSON/delimited).")
@@ -2286,6 +2755,14 @@ def main(argv: list[str] | None = None) -> int:
 
     ap.add_argument("--com7-series", type=int, default=0, metavar="N", help="With --com7, collect N sequential RO samples (2..60).")
     ap.add_argument("--interval-ms", type=int, default=500, help="Delay between --com7-series samples in ms.")
+    ap.add_argument(
+        "--com7-retries",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Bounded transient COM7 busy/timeout/HOTR/CRC retries (0..3; never retries contract FAIL).",
+    )
+    ap.add_argument("--retry-delay-ms", type=int, default=200, help="Base backoff delay in ms between transient COM7 retries.")
     ap.add_argument(
         "--com7-shell-fallback",
         choices=VALID_SHELL_FALLBACK_MODES,
@@ -2307,10 +2784,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", type=Path, help="Optional path to persist JSON verdict (pure LF).")
     ap.add_argument("--report-html", type=Path, help="Optional path to write zero-CDN offline HTML5/SVG report.")
     ap.add_argument("--report-md", type=Path, help="Optional path to write offline Markdown report.")
+    ap.add_argument("--export-bundle", type=Path, metavar="DIR", help="Export signed pure-LF readonly bundle (SHA256SUMS + manifest).")
+    ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require verdict overall_pass=True.")
     args = ap.parse_args(argv)
 
     try:
-        if args.offline_fixture:
+        if args.verify_bundle is not None:
+            result = verify_efsgate_bundle(args.verify_bundle, require_pass=args.require_pass)
+        elif args.offline_fixture:
             result = run_offline_fixture(args.offline_fixture)
         elif args.compare:
             base_p, cand_p = args.compare
@@ -2342,6 +2823,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.serial_log_stdin:
             result = evaluate_efsgate_serial(sys.stdin.read(), profile=args.serial_profile, source="serial-stdin")
         else:
+            retry_stats: dict[str, Any] = {}
             if args.com7_series and args.com7_series > 0:
                 samples = query_com7_series_readonly(
                     args.com7,
@@ -2350,16 +2832,24 @@ def main(argv: list[str] | None = None) -> int:
                     hot_py=args.hot_py,
                     timeout_s=args.timeout,
                     shell_fallback=args.com7_shell_fallback,
+                    com7_retries=args.com7_retries,
+                    retry_delay_ms=args.retry_delay_ms,
+                    retry_stats=retry_stats,
                 )
                 result = evaluate_efsgate_series(samples, profile=args.series_profile, source=f"com7-series:{args.com7}")
+                result["com7_transport"] = retry_stats
             else:
                 raw = query_com7_readonly(
                     args.com7,
                     hot_py=args.hot_py,
                     timeout_s=args.timeout,
                     shell_fallback=args.com7_shell_fallback,
+                    com7_retries=args.com7_retries,
+                    retry_delay_ms=args.retry_delay_ms,
+                    retry_stats=retry_stats,
                 )
                 result = evaluate_efsgate(raw, profile=args.expect_profile, source=f"com7:{args.com7}")
+                result["com7_transport"] = retry_stats
     except Exception as exc:
         err_payload = {
             "schema": VERIFY_SCHEMA,
