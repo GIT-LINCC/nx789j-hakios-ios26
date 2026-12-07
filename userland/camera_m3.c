@@ -13,8 +13,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if defined(__aarch64__) && !defined(CAM_M3_FORCE_SCALAR)
 #include <arm_neon.h>
+#define CAM_M3_NEON 1
+#else
+#define CAM_M3_NEON 0
 #endif
 
 #ifndef M_PI
@@ -73,12 +76,22 @@ m3_match_1d_shift(const float *prev, const float *cur, uint32_t n, int max_shift
 	}
 	int best_i = max_shift;
 	float best_s = 1e30f;
+	const int end_x = (int)n - margin;
+	const int cnt = end_x - margin;
 	for (int s = -max_shift; s <= max_shift; s++) {
 		float acc = 0.0f;
-		int cnt = 0;
-		for (int x = margin; x < (int)n - margin; x++) {
+		int x = margin;
+#if CAM_M3_NEON
+		float32x4_t v_acc = vdupq_n_f32(0.0f);
+		for (; x + 4 <= end_x; x += 4) {
+			float32x4_t vc = vld1q_f32(cur + x + s);
+			float32x4_t vp = vld1q_f32(prev + x);
+			v_acc = vaddq_f32(v_acc, vabdq_f32(vc, vp));
+		}
+		acc = vaddvq_f32(v_acc);
+#endif
+		for (; x < end_x; x++) {
 			acc += fabsf(cur[x + s] - prev[x]);
-			cnt++;
 		}
 		float v = cnt > 0 ? (acc / (float)cnt) : 1e30f;
 		sad[s + max_shift] = v;
@@ -126,6 +139,51 @@ cam_gyro_tracker_finish_ds(struct cam_gyro_tracker *gt, uint64_t ts_ns,
 		if (dt_s >= 0.002 && dt_s <= 0.25) {
 			float prev_px[CAM_GYRO_DS_W] = { 0 }, cur_px[CAM_GYRO_DS_W] = { 0 };
 			float prev_py[CAM_GYRO_DS_H] = { 0 }, cur_py[CAM_GYRO_DS_H] = { 0 };
+#if CAM_M3_NEON
+			uint16_t p_col_u16[CAM_GYRO_DS_W] = { 0 };
+			uint16_t c_col_u16[CAM_GYRO_DS_W] = { 0 };
+			const float inv_h = 1.0f / (float)CAM_GYRO_DS_H;
+			const float inv_w = 1.0f / (float)CAM_GYRO_DS_W;
+			for (uint32_t r = 0u; r < CAM_GYRO_DS_H; r++) {
+				const uint8_t *pr = gt->prev_luma + r * CAM_GYRO_DS_W;
+				const uint8_t *cr = cur_ds + r * CAM_GYRO_DS_W;
+				uint16x8_t v_prsum = vdupq_n_u16(0u);
+				uint16x8_t v_crsum = vdupq_n_u16(0u);
+				uint32_t c = 0u;
+				for (; c + 16u <= CAM_GYRO_DS_W; c += 16u) {
+					uint8x16_t vp = vld1q_u8(pr + c);
+					uint8x16_t vc = vld1q_u8(cr + c);
+					uint16x8_t vp_lo = vmovl_u8(vget_low_u8(vp));
+					uint16x8_t vp_hi = vmovl_u8(vget_high_u8(vp));
+					uint16x8_t vc_lo = vmovl_u8(vget_low_u8(vc));
+					uint16x8_t vc_hi = vmovl_u8(vget_high_u8(vc));
+					vst1q_u16(p_col_u16 + c + 0u, vaddq_u16(vld1q_u16(p_col_u16 + c + 0u), vp_lo));
+					vst1q_u16(p_col_u16 + c + 8u, vaddq_u16(vld1q_u16(p_col_u16 + c + 8u), vp_hi));
+					vst1q_u16(c_col_u16 + c + 0u, vaddq_u16(vld1q_u16(c_col_u16 + c + 0u), vc_lo));
+					vst1q_u16(c_col_u16 + c + 8u, vaddq_u16(vld1q_u16(c_col_u16 + c + 8u), vc_hi));
+					v_prsum = vaddq_u16(v_prsum, vaddq_u16(vp_lo, vp_hi));
+					v_crsum = vaddq_u16(v_crsum, vaddq_u16(vc_lo, vc_hi));
+				}
+				uint32_t pr_s = vaddlvq_u16(v_prsum);
+				uint32_t cr_s = vaddlvq_u16(v_crsum);
+				for (; c < CAM_GYRO_DS_W; c++) {
+					p_col_u16[c] = (uint16_t)(p_col_u16[c] + pr[c]);
+					c_col_u16[c] = (uint16_t)(c_col_u16[c] + cr[c]);
+					pr_s += pr[c];
+					cr_s += cr[c];
+				}
+				prev_py[r] = (float)pr_s * inv_w;
+				cur_py[r]  = (float)cr_s * inv_w;
+			}
+			for (uint32_t c = 0u; c + 4u <= CAM_GYRO_DS_W; c += 4u) {
+				vst1q_f32(prev_px + c, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vld1_u16(p_col_u16 + c))), inv_h));
+				vst1q_f32(cur_px + c,  vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vld1_u16(c_col_u16 + c))), inv_h));
+			}
+			for (uint32_t c = (CAM_GYRO_DS_W & ~3u); c < CAM_GYRO_DS_W; c++) {
+				prev_px[c] = (float)p_col_u16[c] * inv_h;
+				cur_px[c]  = (float)c_col_u16[c] * inv_h;
+			}
+#else
 			for (uint32_t r = 0u; r < CAM_GYRO_DS_H; r++) {
 				for (uint32_t c = 0u; c < CAM_GYRO_DS_W; c++) {
 					float pv = (float)gt->prev_luma[r * CAM_GYRO_DS_W + c];
@@ -144,6 +202,7 @@ cam_gyro_tracker_finish_ds(struct cam_gyro_tracker *gt, uint64_t ts_ns,
 				prev_py[r] /= (float)CAM_GYRO_DS_W;
 				cur_py[r]  /= (float)CAM_GYRO_DS_W;
 			}
+#endif
 			/* Feature moving left (-dx) corresponds to camera panning right (+wy) */
 			float dx_ds = m3_match_1d_shift(prev_px, cur_px, CAM_GYRO_DS_W, 10);
 			float dy_ds = m3_match_1d_shift(prev_py, cur_py, CAM_GYRO_DS_H, 8);
@@ -1782,56 +1841,95 @@ pano_blit_strip(struct cam_pano_ctx *ctx, const uint8_t *y, size_t y_stride,
 		    uv + (size_t)(src_y / 2u + r) * uv_stride + src_x, strip_w);
 	}
 
-	/* Linear/cosine feather blend across overlap band (even-aligned for NV12 4:2:0) */
+	/* Linear feather blend across overlap band (even-aligned for NV12 4:2:0):
+	 * precomputed Q8 weights + ARM64 NEON 8-px blend (0-LSB bit-exact, zero inner division!). */
 	ov_px &= ~1u;
 	if (ov_px < 2u) return;
 
+	uint32_t ox_dst = 0u, ox_src = 0u;
 	if (ov_on_left) {
 		if (dst_x < ov_px || src_x < ov_px) return;
-		uint32_t ox_dst = dst_x - ov_px;
-		uint32_t ox_src = src_x - ov_px;
-		for (uint32_t r = 0u; r < ctx->canvas_h; r++) {
-			uint8_t *dr = ctx->canvas_y + (size_t)r * ctx->max_canvas_w + ox_dst;
-			const uint8_t *sr = y + (size_t)(src_y + r) * y_stride + ox_src;
-			for (uint32_t k = 0u; k < ov_px; k++) {
-				/* k=0 -> 100% old canvas, k=ov_px-1 -> ~100% new frame */
-				uint32_t a = ((k * 2u + 1u) * 256u) / (ov_px * 2u);
-				dr[k] = (uint8_t)(((uint32_t)dr[k] * (256u - a) + (uint32_t)sr[k] * a + 128u) >> 8);
-			}
-		}
-		for (uint32_t r = 0u; r < ctx->canvas_h / 2u; r++) {
-			uint8_t *dr = ctx->canvas_uv + (size_t)r * ctx->max_canvas_w + ox_dst;
-			const uint8_t *sr = uv + (size_t)(src_y / 2u + r) * uv_stride + ox_src;
-			for (uint32_t k = 0u; k < ov_px; k += 2u) {
-				uint32_t a = ((k + 1u) * 256u) / ov_px;
-				dr[k + 0] = (uint8_t)(((uint32_t)dr[k + 0] * (256u - a) + (uint32_t)sr[k + 0] * a + 128u) >> 8);
-				dr[k + 1] = (uint8_t)(((uint32_t)dr[k + 1] * (256u - a) + (uint32_t)sr[k + 1] * a + 128u) >> 8);
-			}
-		}
+		ox_dst = dst_x - ov_px;
+		ox_src = src_x - ov_px;
 	} else {
 		/* Right-to-left pan: overlap sits to the right of newly placed strip [dst_x + strip_w .. +ov_px) */
-		uint32_t ox_dst = dst_x + strip_w;
-		uint32_t ox_src = src_x + strip_w;
+		ox_dst = dst_x + strip_w;
+		ox_src = src_x + strip_w;
 		if (ox_dst + ov_px > ctx->max_canvas_w || ox_src + ov_px > ctx->frame_w) return;
-		for (uint32_t r = 0u; r < ctx->canvas_h; r++) {
-			uint8_t *dr = ctx->canvas_y + (size_t)r * ctx->max_canvas_w + ox_dst;
-			const uint8_t *sr = y + (size_t)(src_y + r) * y_stride + ox_src;
-			for (uint32_t k = 0u; k < ov_px; k++) {
-				/* k=0 -> ~100% new frame, k=ov_px-1 -> 100% old canvas */
-				uint32_t a = (((ov_px - 1u - k) * 2u + 1u) * 256u) / (ov_px * 2u);
-				dr[k] = (uint8_t)(((uint32_t)dr[k] * (256u - a) + (uint32_t)sr[k] * a + 128u) >> 8);
-			}
+	}
+
+	uint16_t stack_wy[256], stack_wuv[256];
+	uint16_t *w_y = stack_wy, *w_uv = stack_wuv;
+	uint16_t *w_heap = NULL;
+	if (ov_px > 256u) {
+		w_heap = (uint16_t *)malloc((size_t)ov_px * 2u * sizeof(uint16_t));
+		if (w_heap == NULL) return;
+		w_y  = w_heap;
+		w_uv = w_heap + ov_px;
+	}
+	if (ov_on_left) {
+		for (uint32_t k = 0u; k < ov_px; k++) {
+			w_y[k] = (uint16_t)(((k * 2u + 1u) * 256u) / (ov_px * 2u));
 		}
-		for (uint32_t r = 0u; r < ctx->canvas_h / 2u; r++) {
-			uint8_t *dr = ctx->canvas_uv + (size_t)r * ctx->max_canvas_w + ox_dst;
-			const uint8_t *sr = uv + (size_t)(src_y / 2u + r) * uv_stride + ox_src;
-			for (uint32_t k = 0u; k < ov_px; k += 2u) {
-				uint32_t a = ((ov_px - 1u - k) * 256u) / ov_px;
-				dr[k + 0] = (uint8_t)(((uint32_t)dr[k + 0] * (256u - a) + (uint32_t)sr[k + 0] * a + 128u) >> 8);
-				dr[k + 1] = (uint8_t)(((uint32_t)dr[k + 1] * (256u - a) + (uint32_t)sr[k + 1] * a + 128u) >> 8);
-			}
+		for (uint32_t k = 0u; k < ov_px; k += 2u) {
+			uint16_t a = (uint16_t)(((k + 1u) * 256u) / ov_px);
+			w_uv[k + 0u] = a;
+			w_uv[k + 1u] = a;
+		}
+	} else {
+		for (uint32_t k = 0u; k < ov_px; k++) {
+			w_y[k] = (uint16_t)((((ov_px - 1u - k) * 2u + 1u) * 256u) / (ov_px * 2u));
+		}
+		for (uint32_t k = 0u; k < ov_px; k += 2u) {
+			uint16_t a = (uint16_t)(((ov_px - 1u - k) * 256u) / ov_px);
+			w_uv[k + 0u] = a;
+			w_uv[k + 1u] = a;
 		}
 	}
+
+#if CAM_M3_NEON
+	const uint16x8_t v_256 = vdupq_n_u16(256u);
+	const uint16x8_t v_128 = vdupq_n_u16(128u);
+#endif
+	for (uint32_t r = 0u; r < ctx->canvas_h; r++) {
+		uint8_t *dr = ctx->canvas_y + (size_t)r * ctx->max_canvas_w + ox_dst;
+		const uint8_t *sr = y + (size_t)(src_y + r) * y_stride + ox_src;
+		uint32_t k = 0u;
+#if CAM_M3_NEON
+		for (; k + 8u <= ov_px; k += 8u) {
+			uint16x8_t d16  = vmovl_u8(vld1_u8(dr + k));
+			uint16x8_t s16  = vmovl_u8(vld1_u8(sr + k));
+			uint16x8_t a16  = vld1q_u16(w_y + k);
+			uint16x8_t ia16 = vsubq_u16(v_256, a16);
+			uint16x8_t out  = vshrq_n_u16(vaddq_u16(vmlaq_u16(vmulq_u16(d16, ia16), s16, a16), v_128), 8);
+			vst1_u8(dr + k, vmovn_u16(out));
+		}
+#endif
+		for (; k < ov_px; k++) {
+			uint32_t a = w_y[k];
+			dr[k] = (uint8_t)(((uint32_t)dr[k] * (256u - a) + (uint32_t)sr[k] * a + 128u) >> 8);
+		}
+	}
+	for (uint32_t r = 0u; r < ctx->canvas_h / 2u; r++) {
+		uint8_t *dr = ctx->canvas_uv + (size_t)r * ctx->max_canvas_w + ox_dst;
+		const uint8_t *sr = uv + (size_t)(src_y / 2u + r) * uv_stride + ox_src;
+		uint32_t k = 0u;
+#if CAM_M3_NEON
+		for (; k + 8u <= ov_px; k += 8u) {
+			uint16x8_t d16  = vmovl_u8(vld1_u8(dr + k));
+			uint16x8_t s16  = vmovl_u8(vld1_u8(sr + k));
+			uint16x8_t a16  = vld1q_u16(w_uv + k);
+			uint16x8_t ia16 = vsubq_u16(v_256, a16);
+			uint16x8_t out  = vshrq_n_u16(vaddq_u16(vmlaq_u16(vmulq_u16(d16, ia16), s16, a16), v_128), 8);
+			vst1_u8(dr + k, vmovn_u16(out));
+		}
+#endif
+		for (; k < ov_px; k++) {
+			uint32_t a = w_uv[k];
+			dr[k] = (uint8_t)(((uint32_t)dr[k] * (256u - a) + (uint32_t)sr[k] * a + 128u) >> 8);
+		}
+	}
+	free(w_heap);
 }
 
 bool
@@ -2296,7 +2394,7 @@ static void
 p010_copy_masked_u16(uint16_t *dst, const uint16_t *src, uint32_t count)
 {
 	uint32_t x = 0u;
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if CAM_M3_NEON
 	uint16x8_t mask = vdupq_n_u16(0xFFC0u);
 	for (; x + 8u <= count; x += 8u) {
 		vst1q_u16(dst + x, vandq_u16(vld1q_u16(src + x), mask));
@@ -2340,7 +2438,7 @@ p010_apply_box2x_slice(const struct cam_p010_eis_warp *w,
 		const uint16_t *sr1 = sr0 + src_ys;
 		uint16_t *dr = dst_y + (size_t)r * dst_ys;
 		uint32_t x = 0u;
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if CAM_M3_NEON
 		uint16x8_t v2 = vdupq_n_u16(2u);
 		for (; x + 8u <= dw; x += 8u) {
 			uint16x8x2_t a = vld2q_u16(sr0 + x * 2u);
@@ -2367,7 +2465,7 @@ p010_apply_box2x_slice(const struct cam_p010_eis_warp *w,
 		const uint16_t *sr1 = sr0 + src_uvs;
 		uint16_t *dr = dst_uv + (size_t)ur * dst_uvs;
 		uint32_t cx = 0u;
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if CAM_M3_NEON
 		uint16x8_t v2 = vdupq_n_u16(2u);
 		for (; cx + 8u <= dcw; cx += 8u) {
 			uint16x8x4_t a = vld4q_u16(sr0 + cx * 4u);
@@ -2419,7 +2517,7 @@ p010_apply_shift1x_slice(const struct cam_p010_eis_warp *w,
 
 		int64_t sx0_q8 = llround(((double)w->x0_px + t_r * (double)w->rs_skew_x_px) * 256.0);
 		uint32_t x = 0u;
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if CAM_M3_NEON
 		/* Fast contiguous 8-pixel NEON path where ix0 >= 0 && ix0 + 8 < src_w */
 		int64_t base_ix = (sx0_q8 >= 0) ? (sx0_q8 >> 8) : -(((-sx0_q8) + 255) >> 8);
 		uint32_t row_fx = (uint32_t)(sx0_q8 - (base_ix << 8));
@@ -2494,7 +2592,7 @@ p010_apply_shift1x_slice(const struct cam_p010_eis_warp *w,
 		double sx_c0 = (sx_y0 - 0.5) * 0.5;
 		int64_t sxc0_q8 = llround(sx_c0 * 256.0);
 		uint32_t cx = 0u;
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if CAM_M3_NEON
 		int64_t base_icx = (sxc0_q8 >= 0) ? (sxc0_q8 >> 8) : -(((-sxc0_q8) + 255) >> 8);
 		uint32_t row_fx = (uint32_t)(sxc0_q8 - (base_icx << 8));
 		uint32_t row_ifx = 256u - row_fx;
@@ -2574,7 +2672,7 @@ p010_apply_bilinear_slice(const struct cam_p010_eis_warp *w,
 
 		int64_t sx_q16 = llround(((double)w->x0_px + t_r * (double)w->rs_skew_x_px) * 65536.0);
 		uint32_t x = 0u;
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if CAM_M3_NEON
 		uint16x4_t v_fy = vdup_n_u16((uint16_t)fy);
 		uint16x4_t v_ify = vdup_n_u16((uint16_t)ify);
 		uint16x4_t v_max10 = vdup_n_u16(1023u);
@@ -2636,7 +2734,7 @@ p010_apply_bilinear_slice(const struct cam_p010_eis_warp *w,
 		double sx_c0 = (sx_y0 - 0.5) * 0.5;
 		int64_t sxc_q16 = llround(sx_c0 * 65536.0);
 		uint32_t cx = 0u;
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if CAM_M3_NEON
 		uint16x4_t v_fy = vdup_n_u16((uint16_t)fy);
 		uint16x4_t v_ify = vdup_n_u16((uint16_t)ify);
 		uint16x4_t v_max10 = vdup_n_u16(1023u);

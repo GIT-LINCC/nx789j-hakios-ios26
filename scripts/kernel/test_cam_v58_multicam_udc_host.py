@@ -1366,8 +1366,372 @@ def run_static_gates(repo: pathlib.Path) -> None:
     assert "isp_udc_stageb_run_tiled_raw16(" in isp_h
     assert "isp_udc_depurple_run_tiled_nv12(" in isp_h
     isp_c = (repo / "userland/camera_isp.c").read_text(encoding="utf-8")
+    m3_c = (repo / "userland/camera_m3.c").read_text(encoding="utf-8")
     assert "defined(__aarch64__) && !defined(CAM_ISP_FORCE_SCALAR)" in isp_c
+    assert "defined(__aarch64__) && !defined(CAM_M3_FORCE_SCALAR)" in m3_c
     print(f"  [1] Static/LF/API gates PASS ({len(files)} files clean, CR=0)")
+
+
+CHAOS_50K_TEST_C = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "camera_isp.h"
+#include "camera_m3.h"
+#include "camera_portrait.h"
+
+static uint64_t g_rng = 0x58c12000cafe789dULL;
+static uint64_t xr64(void) {
+	uint64_t x = g_rng;
+	x ^= x << 13;
+	x ^= x >> 7;
+	x ^= x << 17;
+	g_rng = x;
+	return x;
+}
+static uint32_t xr32(uint32_t bound) { return (uint32_t)(xr64() % (uint64_t)bound); }
+static float xrf(float lo, float hi) {
+	return lo + (hi - lo) * ((float)(xr64() & 0xffffffULL) / 16777215.0f);
+}
+
+static int chaos_stageb_cb(void *ctx, const float *in_rggb4, float *out_rggb4, uint32_t tw, uint32_t th) {
+	(void)ctx; (void)in_rggb4;
+	memset(out_rggb4, 0, (size_t)tw * th * 4u * sizeof(float));
+	return 0;
+}
+
+static int chaos_depurple_cb(void *ctx, const float *in_12ch, float *out_12ch, uint32_t tw, uint32_t th) {
+	(void)ctx;
+	memcpy(out_12ch, in_12ch, (size_t)tw * th * 12u * sizeof(float));
+	return 0;
+}
+
+int main(void)
+{
+	setvbuf(stdout, NULL, _IONBF, 0);
+	printf("=== Wave 12 50,000-Step Strict UBSan+ASan+LSan Coupled MultiCam/Pano/Gyro/RAW10/UDC/Portrait Chaos Fuzz ===\n");
+
+	struct cam_zoom_ctrl zc;
+	cam_zoom_ctrl_init(&zc, 1u);
+	struct cam_gyro_tracker gt;
+	cam_gyro_tracker_init(&gt);
+	struct cam_pano_ctx pano;
+	cam_pano_init(&pano);
+	struct cam_zsl_ring zsl;
+	cam_zsl_ring_init(&zsl);
+	struct isp isp_ctx;
+	isp_init(&isp_ctx);
+
+	/* Reusable working buffers (160x120 max with stride padding for full-pixel passes) */
+	const uint32_t MAX_W = 160u, MAX_H = 120u, PAD = 16u;
+	uint8_t  *yb   = malloc((size_t)MAX_H * (MAX_W + PAD));
+	uint8_t  *uvb  = malloc((size_t)(MAX_H / 2u) * (MAX_W + PAD));
+	uint16_t *p10y = malloc((size_t)MAX_H * (MAX_W + PAD) * sizeof(uint16_t));
+	uint16_t *r16  = malloc((size_t)MAX_W * MAX_H * sizeof(uint16_t));
+	uint8_t  *r10  = malloc((size_t)MAX_H * ((MAX_W * 5u) / 4u + 16u));
+	assert(yb && uvb && p10y && r16 && r10);
+
+	uint32_t c_zoom = 0u, c_gyro = 0u, c_pano = 0u, c_zsl = 0u, c_dng = 0u, c_udc = 0u, c_port = 0u;
+	uint32_t c_px_udc = 0u, c_px_port = 0u, c_pano_exp = 0u;
+	uint64_t now_ms = 1000ULL, now_ns = 1000000000ULL;
+
+	for (uint32_t step = 0u; step < 50000u; step++) {
+		now_ms += 10ULL + xr32(120u);
+		now_ns += 16000000ULL + (uint64_t)xr32(40000000u);
+		uint32_t roll = xr32(100u);
+
+		if (roll < 38u) {
+			/* 1. MultiCam Zoom + Spectral WB + EV + Warm Handoff + Flash Solver */
+			float z = (xr32(20u) == 0u) ? (xr32(2u) ? NAN : -2.0f) : xrf(0.35f, 12.0f);
+			float wb[3] = { xrf(0.4f, 4.5f), 1.0f, xrf(0.4f, 4.5f) };
+			float cct = (xr32(16u) == 0u) ? NAN : xrf(1500.0f, 11000.0f);
+			float lux = xrf(50.0f, 520.0f);
+			float drc = xrf(0.8f, 3.2f);
+			struct cam_zoom_decision dec;
+			cam_zoom_ctrl_step_spectral(&zc, z, now_ms, lux, cct, wb, drc, &dec);
+			assert(dec.active_sensor == 1u || dec.active_sensor == 3u);
+			assert(isfinite(dec.smooth_ev_scale) && dec.smooth_ev_scale > 0.05f && dec.smooth_ev_scale < 12.0f);
+			assert(isfinite(dec.smooth_wb[0]) && isfinite(dec.smooth_wb[2]));
+			assert(isfinite(dec.smooth_drc));
+			uint32_t s0 = xr32(4u), s1 = xr32(4u);
+			float evr = cam_sensor_ev_ratio_ex(s0, xr32(2u) != 0u, s1, xr32(2u) != 0u);
+			assert(isfinite(evr) && evr > 0.1f && evr < 6.0f);
+			if (xr32(4u) == 0u) {
+				struct cam_warm_handoff_in hi = {
+					.src_sensor = s0, .dst_sensor = s1,
+					.src_exp_ns = 100000ULL + (uint64_t)xr32(33000000u),
+					.src_gain_x = xrf(1.0f, 24.0f),
+					.src_wb = { wb[0], 1.0f, wb[2] },
+					.src_lux = lux, .src_cct = cct, .src_drc = drc,
+				};
+				struct cam_warm_handoff_out ho;
+				assert(cam_warm_handoff_transfer(&hi, &ho));
+				assert(ho.dst_exp_ns >= 50000ULL && isfinite(ho.dst_gain_x) && ho.dst_gain_x >= 1.0f);
+			}
+			if (xr32(6u) == 0u) {
+				struct redwood_camera_frame f;
+				memset(&f, 0, sizeof(f));
+				f.sensor = xr32(4u); f.black = 64u; f.gain_unity = 256u; f.gain_max = 4096u;
+				f.margin = 16u; f.frame_lines_min = 3200u; f.frame_lines_max = 65534u;
+				uint32_t ol = 0u, og = 0u, ov = 0u;
+				float ls = 0.0f;
+				cam_flash_solve_main_exposure(xrf(0.0f, 300.0f), xrf(0.0f, 600.0f),
+				    150.0f, 600.0f, &f, 100u + xr32(3000u), 256u + xr32(3000u), &ol, &og, &ov, &ls);
+				assert(ol >= 4u && og >= 256u && isfinite(ls));
+			}
+			c_zoom++;
+		} else if (roll < 58u) {
+			/* 2. Optical-Flow Gyro Tracker (IMU + NV12 + P010) */
+			struct cam_gyro_sample gs;
+			uint32_t mode = xr32(5u);
+			if (mode == 0u) {
+				cam_gyro_tracker_feed_imu(&gt, now_ns,
+				    xr32(16u) == 0u ? NAN : xrf(-3.0f, 3.0f),
+				    xrf(-3.0f, 3.0f), xrf(-3.0f, 3.0f));
+			} else if (mode <= 2u) {
+				uint32_t w = 64u + (xr32(5u) * 16u), h = 48u + (xr32(4u) * 12u);
+				size_t ys = w + (xr32(2u) ? 8u : 0u);
+				uint32_t sh = xr32(32u);
+				for (uint32_t r = 0u; r < h; r++) {
+					for (uint32_t c = 0u; c < w; c++) {
+						yb[(size_t)r * ys + c] = (uint8_t)(((c + sh) * 5u + r * 3u) & 255u);
+					}
+				}
+				cam_gyro_tracker_update_nv12(&gt, now_ns, yb, ys, w, h, xrf(20.0f, 140.0f), &gs);
+				assert(isfinite(gs.wx_rad_s) && isfinite(gs.wy_rad_s) && isfinite(gs.wz_rad_s));
+				assert(isfinite(cam_gyro_magnitude(&gs)));
+			} else {
+				uint32_t w = 64u + (xr32(4u) * 16u), h = 48u + (xr32(3u) * 12u);
+				size_t sb = (size_t)(w + 8u) * 2u;
+				uint32_t sh = xr32(32u);
+				for (uint32_t r = 0u; r < h; r++) {
+					for (uint32_t c = 0u; c < w; c++) {
+						p10y[(size_t)r * (sb >> 1) + c] = (uint16_t)((((c + sh) * 7u + r) & 1023u) << 6);
+					}
+				}
+				cam_gyro_tracker_update_p010(&gt, now_ns, p10y, sb, w, h, 78.0f, &gs);
+				assert(isfinite(gs.wx_rad_s) && isfinite(gs.wy_rad_s));
+			}
+			c_gyro++;
+		} else if (roll < 74u) {
+			/* 3. Panorama L->R / R->L Strip Stitcher FSM & Feather Blend */
+			if (pano.state == CAM_PANO_IDLE || pano.state == CAM_PANO_DONE ||
+			    pano.state == CAM_PANO_ABORTED || xr32(40u) == 0u) {
+				uint32_t fw = 128u + (xr32(2u) * 32u);
+				uint32_t fh = 96u + (xr32(2u) * 16u);
+				uint32_t mcw = 256u + (xr32(3u) * 64u);
+				assert(cam_pano_start(&pano, fw, fh, xrf(45.0f, 110.0f), mcw, xrf(45.0f, 180.0f)));
+			} else {
+				uint32_t fw = pano.frame_w, fh = pano.frame_h;
+				size_t ys = fw + 8u;
+				memset(yb, (int)(60u + xr32(140u)), (size_t)fh * ys);
+				memset(uvb, 128, (size_t)(fh / 2u) * ys);
+				struct cam_gyro_sample gs = {
+					.ts_ns = now_ns,
+					.wx_rad_s = xrf(-0.35f, 0.35f),
+					.wy_rad_s = (xr32(12u) == 0u) ? -0.35f : (pano.direction < 0 ? -0.45f : 0.45f),
+					.wz_rad_s = 0.0f,
+					.from_imu = true,
+				};
+				struct cam_pano_step_out po;
+				assert(cam_pano_feed_frame(&pano, now_ns, &gs, yb, ys, uvb, ys, &po));
+				assert(pano.used_w <= pano.max_canvas_w);
+				if (po.state == CAM_PANO_DONE || xr32(18u) == 0u) {
+					if (cam_pano_finish(&pano)) {
+						uint8_t *oy = NULL, *ouv = NULL;
+						uint32_t ow = 0u, oh = 0u;
+						if (cam_pano_export_nv12(&pano, &oy, &ouv, &ow, &oh)) {
+							assert(ow >= 2u && oh >= 2u && (ow & 1u) == 0u && (oh & 1u) == 0u);
+							free(oy);
+							free(ouv);
+							c_pano_exp++;
+						}
+					}
+					cam_pano_destroy(&pano);
+				}
+			}
+			c_pano++;
+		} else if (roll < 82u) {
+			/* 4. ZSL 8-Frame Ring Buffer Lifecycle */
+			if (xr32(15u) == 0u) {
+				cam_zsl_ring_reset(&zsl);
+			} else if (xr32(4u) == 0u) {
+				float sc = 0.0f;
+				int idx = cam_zsl_ring_pick_best(&zsl, now_ns, CAM_ZSL_DEFAULT_MAX_AGE_NS, &sc);
+				assert(idx >= -1 && idx < (int)CAM_ZSL_RING_CAP);
+				int bi[CAM_ZSL_RING_CAP]; float bs[CAM_ZSL_RING_CAP];
+				uint32_t nb = cam_zsl_ring_extract_burst(&zsl, now_ns, 4u, xr32(2u) != 0u, xr32(2u) != 0u, bi, bs);
+				assert(nb <= 4u);
+			} else {
+				uint32_t w = 32u + (xr32(4u) * 16u), h = 24u + (xr32(4u) * 8u);
+				struct cam_zsl_meta m;
+				memset(&m, 0, sizeof(m));
+				m.sequence = step + 1u; m.pts_ns = now_ns; m.sensor = xr32(4u);
+				m.width = w; m.height = h; m.af_sharpness = xrf(0.1f, 1.5f);
+				m.af_settled = xr32(2u) != 0u; m.ae_settled = xr32(2u) != 0u;
+				m.gyro_mag_rad_s = xrf(0.0f, 1.5f);
+				memset(yb, 120, (size_t)h * w);
+				memset(uvb, 128, (size_t)(h / 2u) * w);
+				assert(cam_zsl_ring_push(&zsl, &m, yb, w, uvb, w));
+			}
+			c_zsl++;
+		} else if (roll < 86u) {
+			/* 5. DNG 1.4 Encoder & Corrupted-Buffer Validator */
+			const uint32_t dw = 16u + (xr32(3u) * 8u), dh = 16u;
+			const uint32_t dstr = (dw * 5u) / 4u;
+			memset(r10, 0x55, (size_t)dh * dstr);
+			struct redwood_camera_frame f;
+			memset(&f, 0, sizeof(f));
+			f.sensor = xr32(4u); f.width = dw; f.height = dh; f.stride = dstr;
+			f.bayer = xr32(4u); f.black = 64u; f.gain = 512u; f.gain_unity = 256u;
+			f.exposure_lines = 3644u; f.line_ns = 2744u;
+			struct cam_dng_params dp;
+			memset(&dp, 0, sizeof(dp));
+			dp.frame = &f; dp.raw10 = r10; dp.raw10_bytes = (size_t)dh * dstr;
+			dp.wb[0] = 1.6f; dp.wb[1] = 1.0f; dp.wb[2] = 1.8f; dp.exif_orientation = 1;
+			uint8_t *dbuf = NULL; size_t dlen = 0u;
+			if (cam_dng_encode_raw10(&dp, &dbuf, &dlen)) {
+				struct cam_dng_verify_info vi;
+				assert(cam_dng_validate_buffer(dbuf, dlen, &vi));
+				assert(vi.width == dw && vi.height == dh);
+				/* Corrupt a random byte inside header and confirm validator stays crash/UB-free */
+				dbuf[xr32((uint32_t)(dlen < 128u ? dlen : 128u))] ^= 0xffu;
+				(void)cam_dng_validate_buffer(dbuf, dlen, &vi);
+				free(dbuf);
+			}
+			c_dng++;
+		} else if (roll < 96u) {
+			/* 6. Full 11/11 UDC Pipeline + MIPI RAW10 */
+			c_udc++;
+			if ((c_udc % 25u) == 0u) {
+				const uint32_t ws[4] = { 36u, 52u, 68u, 100u }; /* non-mult-of-16 widths! */
+				const uint32_t w = ws[xr32(4u)], h = 32u + (xr32(2u) * 16u);
+				const size_t ys = w + (xr32(2u) ? 12u : 0u);
+				const bool vr = xr32(2u) != 0u;
+				for (uint32_t r = 0u; r < h; r++) {
+					for (uint32_t c = 0u; c < w; c++) {
+						yb[(size_t)r * ys + c] = (c < 12u) ? (vr ? 235u : 254u) : (uint8_t)(48u + ((r * 3u + c) & 127u));
+					}
+				}
+				for (uint32_t ur = 0u; ur < h / 2u; ur++) {
+					for (uint32_t uc = 0u; uc < w; uc += 2u) {
+						uvb[(size_t)ur * ys + uc + 0u] = (uc < 20u) ? 168u : 114u;
+						uvb[(size_t)ur * ys + uc + 1u] = (uc < 20u) ? 164u : 148u;
+					}
+				}
+				uint32_t sub = xr32(6u);
+				if (sub == 0u) {
+					struct isp_udc_glare_diag gd;
+					isp_apply_udc_glare_suppress_nv12(yb, ys, uvb, ys, w, h, vr, xrf(0.2f, 1.0f), &gd);
+				} else if (sub == 1u) {
+					isp_apply_udc_rmmug_nv12(yb, ys, w, h, vr, xrf(80.0f, 450.0f));
+				} else if (sub == 2u) {
+					struct redwood_camera_frame f;
+					memset(&f, 0, sizeof(f));
+					f.sensor = 2u; f.gain = 256u + xr32(3000u); f.gain_unity = 256u;
+					isp_apply_udc_dehaze_nv12(&isp_ctx, &f, yb, ys, uvb, ys, w, h, vr);
+				} else if (sub == 3u) {
+					struct isp_udc_tile_stats ts;
+					assert(isp_udc_depurple_run_tiled_nv12(yb, ys, uvb, ys, w, h, vr, true, 0.9f,
+					    16u, 4u, chaos_depurple_cb, NULL, &ts));
+				} else if (sub == 4u) {
+					const uint32_t str = (w * 5u) / 4u;
+					for (size_t i = 0u; i < (size_t)h * str; i++) r10[i] = (uint8_t)((i * 37u + step) & 255u);
+					const float wb[3] = { 1.4f, 1.0f, 1.7f };
+					assert(isp_udc_global_contrast_raw10(r10, w, h, str, xr32(4u), 64u, 1023u, wb, NULL, xrf(0.0f, 1.0f), 0.0f));
+				} else {
+					const uint32_t str = (w * 5u) / 4u;
+					for (size_t i = 0u; i < (size_t)h * str; i++) r10[i] = (uint8_t)((i * 29u + step) & 255u);
+					struct isp_udc_tile_stats ts;
+					assert(isp_udc_stageb_run_tiled_raw10(r10, w, h, str, xr32(4u), 64u, 1023u,
+					    xrf(100.0f, 3200.0f), xr32(2u) != 0u, true, 16u, 4u, chaos_stageb_cb, NULL, &ts));
+				}
+				if (vr && sub < 4u) {
+					for (uint32_t r = 0u; r < h; r++) {
+						for (uint32_t c = 0u; c < w; c++) {
+							assert(yb[(size_t)r * ys + c] >= 16u && yb[(size_t)r * ys + c] <= 235u);
+						}
+					}
+					for (uint32_t ur = 0u; ur < h / 2u; ur++) {
+						for (uint32_t uc = 0u; uc < w; uc++) {
+							assert(uvb[(size_t)ur * ys + uc] >= 16u && uvb[(size_t)ur * ys + uc] <= 240u);
+						}
+					}
+				}
+				c_px_udc++;
+			} else {
+				/* Fast UDC tile-grid & scene-gate chaos */
+				struct isp_udc_tile_grid g;
+				(void)isp_udc_plan_tile_grid(16u + xr32(2048u), 16u + xr32(1536u),
+				    64u + (xr32(8u) * 64u), 64u + (xr32(8u) * 64u), 16u, &g);
+				struct isp_udc_rmmug_params rp;
+				isp_udc_rmmug_params_for_lux(xr32(12u) == 0u ? NAN : xrf(-50.0f, 600.0f), &rp);
+				assert(isfinite(rp.low_pct) && isfinite(rp.high_pct) && isfinite(rp.clahe_clip_limit));
+			}
+		} else {
+			/* 7. Portrait Geodesic + Guided + 4T Bokeh */
+			c_port++;
+			if ((c_port % 30u) == 0u) {
+				const uint32_t w = 64u + (xr32(6u) * 16u), h = 48u + (xr32(5u) * 12u);
+				const size_t ys = w + (xr32(2u) ? 8u : 0u);
+				const bool vr = xr32(2u) != 0u;
+				for (uint32_t r = 0u; r < h; r++) {
+					for (uint32_t c = 0u; c < w; c++) {
+						bool fg = (c >= w / 3u && c < (w * 2u) / 3u && r >= h / 4u);
+						yb[(size_t)r * ys + c] = fg ? 182u : (uint8_t)(vr ? 64u : 48u);
+					}
+				}
+				for (uint32_t ur = 0u; ur < h / 2u; ur++) {
+					for (uint32_t uc = 0u; uc < w; uc += 2u) {
+						bool fg = (uc >= w / 3u && uc < (w * 2u) / 3u);
+						uvb[(size_t)ur * ys + uc + 0u] = fg ? 108u : 140u;
+						uvb[(size_t)ur * ys + uc + 1u] = fg ? 152u : 112u;
+					}
+				}
+				camera_portrait_set_threads(1u << xr32(3u));
+				float fx = xr32(10u) == 0u ? NAN : xrf(0.1f, 0.9f);
+				float fy = xrf(0.1f, 0.9f);
+				float st = xr32(10u) == 0u ? NAN : xrf(0.0f, 1.2f);
+				uint8_t gmask[64u * 48u];
+				float fgr = 0.0f, seps = 0.0f;
+				(void)camera_portrait_segment_geodesic_nv12(yb, ys, uvb, ys, w, h, fx, fy, gmask, 64u, 48u, &fgr, &seps);
+				(void)camera_portrait_apply_nv12(yb, ys, uvb, ys, w, h, fx, fy, st);
+				if (vr) {
+					for (uint32_t r = 0u; r < h; r++) {
+						for (uint32_t c = 0u; c < w; c++) {
+							assert(yb[(size_t)r * ys + c] >= 16u && yb[(size_t)r * ys + c] <= 235u);
+						}
+					}
+					for (uint32_t ur = 0u; ur < h / 2u; ur++) {
+						for (uint32_t uc = 0u; uc < w; uc++) {
+							assert(uvb[(size_t)ur * ys + uc] >= 16u && uvb[(size_t)ur * ys + uc] <= 240u);
+						}
+					}
+				}
+				c_px_port++;
+			}
+		}
+	}
+
+	camera_portrait_set_threads(0u);
+	cam_pano_destroy(&pano);
+	cam_zsl_ring_destroy(&zsl);
+	isp_destroy(&isp_ctx);
+	free(yb); free(uvb); free(p10y); free(r16); free(r10);
+
+	assert(c_zoom + c_gyro + c_pano + c_zsl + c_dng + c_udc + c_port == 50000u);
+	assert(c_zoom > 0u && c_gyro > 0u && c_pano > 0u && c_zsl > 0u && c_dng > 0u && c_udc > 0u && c_port > 0u);
+	assert(c_px_udc >= 100u && c_px_port >= 40u && c_pano_exp >= 50u);
+	printf("  [3I] 50,000-step strict UBSan+ASan+LSan chaos PASS (zoom=%u gyro=%u pano=%u[exp=%u] zsl=%u dng=%u udc=%u[px=%u] port=%u[px=%u], 0 UB/OOB/leak)\n",
+	    c_zoom, c_gyro, c_pano, c_pano_exp, c_zsl, c_dng, c_udc, c_px_udc, c_port, c_px_port);
+	return 0;
+}
+'''
 
 
 def main() -> int:
@@ -1397,7 +1761,7 @@ def main() -> int:
         src.write_text(MULTICAM_UDC_TEST_C, encoding="utf-8")
         cmd = [
             cc, "-std=c11", "-O2", "-g",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
             "-Wall", "-Wextra", "-Werror",
             f"-I{tdp}",
             f"-I{repo / 'patches/xnu-12377/added/bsd/sys'}",
@@ -1411,7 +1775,28 @@ def main() -> int:
         subprocess.run(cmd, check=True)
         subprocess.run([str(exe)], check=True, env=env)
 
-    print("[ALL PASS] NX789J v58 Wave 11 MultiCam Continuity, 11/11 Full-Stack NEON UDC & 10k Fuzz Suite (12/12 gates clean)")
+        # Sub-binary 2: 50,000-step strict -fno-sanitize-recover=undefined coupled chaos fuzzer
+        csrc = tdp / "test_w12_chaos50k.c"
+        cexe = tdp / "test_w12_chaos50k"
+        csrc.write_text(CHAOS_50K_TEST_C, encoding="utf-8")
+        ccmd = [
+            cc, "-std=c11", "-O2", "-g",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror",
+            f"-I{tdp}",
+            f"-I{repo / 'patches/xnu-12377/added/bsd/sys'}",
+            f"-I{repo / 'userland'}",
+            str(csrc),
+            str(repo / "userland/camera_m3.c"),
+            str(repo / "userland/camera_isp.c"),
+            str(repo / "userland/camera_portrait.c"),
+            "-lpthread", "-lm",
+            "-o", str(cexe),
+        ]
+        subprocess.run(ccmd, check=True)
+        subprocess.run([str(cexe)], check=True, env=env)
+
+    print("[ALL PASS] NX789J v58 Wave 12 MultiCam/Pano/Gyro/20-of-20 NEON UDC+Portrait & 60k+ Strict UBSan Suite (13/13 gates clean)")
     return 0
 
 

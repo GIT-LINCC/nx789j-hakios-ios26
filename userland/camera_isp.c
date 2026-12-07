@@ -4736,9 +4736,54 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 		}
 		uint32_t uv_h = height / 2u;
 		uint32_t uv_w = width & ~1u;
+#if CAM_ISP_NEON
+		const uint8x8_t   v_u128  = vdup_n_u8(128u);
+		const uint8x8_t   v_u132  = vdup_n_u8(132u);
+		const float32x4_t v_f128  = vdupq_n_f32(128.0f);
+		const float32x4_t v_f05   = vdupq_n_f32(0.5f);
+		const float32x4_t v_uvs   = vdupq_n_f32(uv_scale);
+		const float32x4_t v_sks   = vdupq_n_f32(skin_scale);
+		const int32x4_t   v_cmin  = vdupq_n_s32(cmin);
+		const int32x4_t   v_cmax  = vdupq_n_s32(cmax);
+#endif
 		for (uint32_t row = 0u; row < uv_h; row++) {
 			uint8_t *cr = uv + (size_t)row * uv_stride;
-			for (uint32_t col = 0u; col + 1u < uv_w; col += 2u) {
+			uint32_t col = 0u;
+#if CAM_ISP_NEON
+			for (; col + 16u <= uv_w; col += 16u) {
+				uint8x8x2_t uv8 = vld2_u8(cr + col);
+				uint8x8_t cb8 = uv8.val[0], cr8 = uv8.val[1];
+				uint8x8_t m_purp8 = vand_u8(vcgt_u8(cb8, v_u132), vcgt_u8(cr8, v_u132));
+				uint8x8_t m_skin8 = vand_u8(vclt_u8(cb8, v_u128), vcgt_u8(cr8, v_u132));
+
+				uint16x8_t msk16 = vmovl_u8(m_skin8);
+				uint32x4_t msk_lo = vtstq_u32(vmovl_u16(vget_low_u16(msk16)), vdupq_n_u32(0xffu));
+				uint32x4_t msk_hi = vtstq_u32(vmovl_u16(vget_high_u16(msk16)), vdupq_n_u32(0xffu));
+				float32x4_t sc_lo = vbslq_f32(msk_lo, v_sks, v_uvs);
+				float32x4_t sc_hi = vbslq_f32(msk_hi, v_sks, v_uvs);
+
+				uint16x8_t cb16 = vmovl_u8(cb8);
+				uint16x8_t cr16 = vmovl_u8(cr8);
+				float32x4_t cbl = vcvtq_f32_u32(vmovl_u16(vget_low_u16(cb16)));
+				float32x4_t cbh = vcvtq_f32_u32(vmovl_u16(vget_high_u16(cb16)));
+				float32x4_t crl = vcvtq_f32_u32(vmovl_u16(vget_low_u16(cr16)));
+				float32x4_t crh = vcvtq_f32_u32(vmovl_u16(vget_high_u16(cr16)));
+
+				int32x4_t ocbl = vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(vaddq_f32(vmulq_f32(vsubq_f32(cbl, v_f128), sc_lo), v_f128), v_f05)), v_cmin), v_cmax);
+				int32x4_t ocbh = vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(vaddq_f32(vmulq_f32(vsubq_f32(cbh, v_f128), sc_hi), v_f128), v_f05)), v_cmin), v_cmax);
+				int32x4_t ocrl = vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(vaddq_f32(vmulq_f32(vsubq_f32(crl, v_f128), sc_lo), v_f128), v_f05)), v_cmin), v_cmax);
+				int32x4_t ocrh = vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(vaddq_f32(vmulq_f32(vsubq_f32(crh, v_f128), sc_hi), v_f128), v_f05)), v_cmin), v_cmax);
+
+				uint8x8_t ncb8 = vmovn_u16(vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(ocbl)), vmovn_u32(vreinterpretq_u32_s32(ocbh))));
+				uint8x8_t ncr8 = vmovn_u16(vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(ocrl)), vmovn_u32(vreinterpretq_u32_s32(ocrh))));
+
+				uint8x8x2_t out_uv;
+				out_uv.val[0] = vbsl_u8(m_purp8, cb8, ncb8);
+				out_uv.val[1] = vbsl_u8(m_purp8, cr8, ncr8);
+				vst2_u8(cr + col, out_uv);
+			}
+#endif
+			for (; col + 1u < uv_w; col += 2u) {
 				uint8_t cb = cr[col + 0u];
 				uint8_t crv = cr[col + 1u];
 				if (cb > 132u && crv > 132u) {

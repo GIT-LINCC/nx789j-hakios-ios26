@@ -780,7 +780,31 @@ smooth_3x3_u8(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h)
 		const uint8_t *r1 = src + (size_t)r * w;
 		const uint8_t *r2 = src + (size_t)rp * w;
 		uint8_t *dr = dst + (size_t)r * w;
-		for (uint32_t c = 0u; c < w; c++) {
+		uint32_t c = 0u;
+		if (w > 0u) {
+			uint32_t cp = (w > 1u) ? 1u : 0u;
+			uint32_t s = r0[0] + 2u * r0[0] + r0[cp] +
+			             2u * r1[0] + 4u * r1[0] + 2u * r1[cp] +
+			             r2[0] + 2u * r2[0] + r2[cp];
+			dr[0] = (uint8_t)((s + 8u) >> 4);
+			c = 1u;
+		}
+#if CAM_PORTRAIT_NEON
+		for (; c + 8u < w; c += 8u) {
+			uint16x8_t top = vaddq_u16(
+			    vaddq_u16(vmovl_u8(vld1_u8(r0 + c - 1u)), vmovl_u8(vld1_u8(r0 + c + 1u))),
+			    vshlq_n_u16(vmovl_u8(vld1_u8(r0 + c)), 1));
+			uint16x8_t mid = vaddq_u16(
+			    vaddq_u16(vmovl_u8(vld1_u8(r1 + c - 1u)), vmovl_u8(vld1_u8(r1 + c + 1u))),
+			    vshlq_n_u16(vmovl_u8(vld1_u8(r1 + c)), 1));
+			uint16x8_t bot = vaddq_u16(
+			    vaddq_u16(vmovl_u8(vld1_u8(r2 + c - 1u)), vmovl_u8(vld1_u8(r2 + c + 1u))),
+			    vshlq_n_u16(vmovl_u8(vld1_u8(r2 + c)), 1));
+			uint16x8_t sum = vaddq_u16(vaddq_u16(top, bot), vshlq_n_u16(mid, 1));
+			vst1_u8(dr + c, vrshrn_n_u16(sum, 4));
+		}
+#endif
+		for (; c < w; c++) {
 			uint32_t cm = (c > 0u) ? (c - 1u) : 0u;
 			uint32_t cp = (c + 1u < w) ? (c + 1u) : (w - 1u);
 			uint32_t s = r0[cm] + 2u * r0[c] + r0[cp] +
@@ -919,12 +943,81 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 		return false;
 	}
 
-	/* 3. Compute per-pixel min BG color distance & initialize FG/BG geodesic seed maps */
+	/* 3. Compute per-pixel min BG color distance & initialize FG/BG geodesic seed maps
+	 *    (ARM64 NEON 4-px fabd.4s YCbCr distance field on interior rows, 0-LSB exact). */
 	const float INF = 1e9f;
 	uint32_t bg_seeds = 0u;
+#if CAM_PORTRAIT_NEON
+	const float32x4_t v_inf    = vdupq_n_f32(INF);
+	const float32x4_t v_zero   = vdupq_n_f32(0.0f);
+	const float32x4_t v_cr2    = vdupq_n_f32(core_r2);
+	const float32x4_t v_12     = vdupq_n_f32(12.0f);
+	const float32x4_t v_fgy    = vdupq_n_f32(fg_my);
+	const float32x4_t v_fgu    = vdupq_n_f32(fg_mu);
+	const float32x4_t v_fgv    = vdupq_n_f32(fg_mv);
+	const float32x4_t v_fcx    = vdupq_n_f32(fcx_px);
+	static const float k_off4[4] = { 0.0f, 1.0f, 2.0f, 3.0f };
+	const float32x4_t v_off4   = vld1q_f32(k_off4);
+#endif
 	for (uint32_t r = 0u; r < mask_h; r++) {
 		float dy = (float)r - fcy_px;
-		for (uint32_t c = 0u; c < mask_w; c++) {
+		const bool row_interior = (r >= 2u && r + 2u < mask_h);
+		uint32_t c = 0u;
+#if CAM_PORTRAIT_NEON
+		if (row_interior && mask_w >= 8u) {
+			/* Process left 2 border columns scalar */
+			for (; c < 2u; c++) {
+				size_t idx = (size_t)r * mask_w + c;
+				float dx = (float)c - fcx_px;
+				float r2 = dx * dx + dy * dy;
+				float dmin_bg = INF;
+				for (uint32_t b = 0u; b < valid_buckets; b++) {
+					float db = ycbcr_dist((float)ry[idx], (float)ru[idx], (float)rv[idx],
+					    bg_m[b][0], bg_m[b][1], bg_m[b][2]);
+					if (db < dmin_bg) dmin_bg = db;
+				}
+				bg_col_dist[idx] = dmin_bg;
+				float d_to_fg = ycbcr_dist((float)ry[idx], (float)ru[idx], (float)rv[idx], fg_my, fg_mu, fg_mv);
+				d_fg[idx] = (r2 <= core_r2 && d_to_fg <= dmin_bg * 1.25f + 12.0f) ? 0.0f : INF;
+				if (r2 >= excl_r2 && dmin_bg < d_to_fg * 1.15f + 10.0f) {
+					d_bg[idx] = 0.0f;
+					bg_seeds++;
+				} else {
+					d_bg[idx] = INF;
+				}
+			}
+			/* Interior columns [2 .. mask_w-2): branchless 4-px NEON YCbCr distance field */
+			const float32x4_t v_dy2 = vdupq_n_f32(dy * dy);
+			const uint32_t c_end = mask_w - 2u;
+			for (; c + 4u <= c_end; c += 4u) {
+				size_t idx = (size_t)r * mask_w + c;
+				float y4[4] = { (float)ry[idx + 0u], (float)ry[idx + 1u], (float)ry[idx + 2u], (float)ry[idx + 3u] };
+				float u4[4] = { (float)ru[idx + 0u], (float)ru[idx + 1u], (float)ru[idx + 2u], (float)ru[idx + 3u] };
+				float v4[4] = { (float)rv[idx + 0u], (float)rv[idx + 1u], (float)rv[idx + 2u], (float)rv[idx + 3u] };
+				float32x4_t vy = vld1q_f32(y4), vu = vld1q_f32(u4), vv = vld1q_f32(v4);
+
+				float32x4_t dmin_bg4 = v_inf;
+				for (uint32_t b = 0u; b < valid_buckets; b++) {
+					float32x4_t db = vaddq_f32(vabdq_f32(vy, vdupq_n_f32(bg_m[b][0])),
+					    vmulq_n_f32(vaddq_f32(vabdq_f32(vu, vdupq_n_f32(bg_m[b][1])),
+					                          vabdq_f32(vv, vdupq_n_f32(bg_m[b][2]))), 1.85f));
+					dmin_bg4 = vminq_f32(dmin_bg4, db);
+				}
+				vst1q_f32(bg_col_dist + idx, dmin_bg4);
+
+				float32x4_t dfg4 = vaddq_f32(vabdq_f32(vy, v_fgy),
+				    vmulq_n_f32(vaddq_f32(vabdq_f32(vu, v_fgu), vabdq_f32(vv, v_fgv)), 1.85f));
+				float32x4_t dx4 = vsubq_f32(vaddq_f32(vdupq_n_f32((float)c), v_off4), v_fcx);
+				float32x4_t r2_4 = vaddq_f32(vmulq_f32(dx4, dx4), v_dy2);
+				uint32x4_t m_fg = vandq_u32(vcleq_f32(r2_4, v_cr2),
+				    vcleq_f32(dfg4, vaddq_f32(vmulq_n_f32(dmin_bg4, 1.25f), v_12)));
+				vst1q_f32(d_fg + idx, vbslq_f32(m_fg, v_zero, v_inf));
+				vst1q_f32(d_bg + idx, v_inf);
+			}
+		}
+#endif
+		(void)row_interior;
+		for (; c < mask_w; c++) {
 			size_t idx = (size_t)r * mask_w + c;
 			float dx = (float)c - fcx_px;
 			float r2 = dx * dx + dy * dy;
