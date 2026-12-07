@@ -491,6 +491,24 @@ hakios_cpu_idle_mach(int cpu)
 	return idle;
 }
 
+bool hakios_cpu_is_online(int cpu);
+bool
+hakios_cpu_is_online(int cpu)
+{
+	processor_t p;
+	processor_state_t st;
+
+	if (cpu < 0) {
+		return false;
+	}
+	p = cpu_to_processor(cpu);
+	if (p == PROCESSOR_NULL) {
+		return false;
+	}
+	st = os_atomic_load(&p->state, relaxed);
+	return st == PROCESSOR_IDLE || st == PROCESSOR_DISPATCHING || st == PROCESSOR_RUNNING;
+}
+
 int hakios_cpu_cluster(int cpu);
 int
 hakios_cpu_cluster(int cpu)

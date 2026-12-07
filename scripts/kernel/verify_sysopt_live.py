@@ -1455,6 +1455,23 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
     )
     out["v58w9_live_ready"] = (w9_live, True, None)
 
+    # Positive 6: v58-wave9 verbatim real-silicon dark COM7 capture (#1250: 72.3s record cold boot, 0 .ips, slider poll_ms=35)
+    w9_verbatim = _base_healthy_snapshot()
+    w9_verbatim["kern.bootargs"] = HEALTHY_V58W8_CMDLINE.replace("nxlog-id=v58w8", "nxlog-id=v58w9")
+    w9_verbatim["hw.nx789j_cpu_stats"] = HEALTHY_CPU_DARK + " gslp=2000"
+    w9_verbatim["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("pflags=0", "pflags=2").replace("c4=184200", "c4=240500").replace("cl5=4820", "cl5=19420")
+    w9_verbatim["hw.nx789j_bl_stats"] = HEALTHY_BL_DARK
+    w9_verbatim["hw.nx789j_touch_power"] = "mode=2 sleeping=1 avdd_off=1 sleeps=1 wakes=0 pre_wakes=0 fallbacks=0 last_wake_ms=0 poll_us=12000"
+    w9_verbatim["hw.nx789j_slider_stats"] = (
+        "ready=1 init=1 in198=0 in199=1 muted=0 eff_muted=0 boot_muted=0 invert=0 "
+        "haptic=1 test=-1 seq=0 toggles=0 sim=0 glitches=0 taps=0 poll_ms=35"
+    )
+    w9_verbatim["sysopt_health"] = (
+        "uptime_s=73 mem_total_mb=16384 mem_free_mb=10280 dasd_crashes=0 "
+        "ips_total=0 jetsam_kills=0 dark_wake_per_min=1.4 max_daemon_cpu_pct=1.3 max_daemon_name=backboardd"
+    )
+    out["v58w9_live_verbatim_dark"] = (w9_verbatim, True, None)
+
     # Negative 1: cmdline > 1023 B hard cap
     f1 = _base_healthy_snapshot()
     f1["kern.bootargs"] = HEALTHY_V58W8_CMDLINE + " " + " ".join(f"pad{i}=1234567890" for i in range(45))
@@ -1651,9 +1668,24 @@ dwifi: WCN7860 ready (gen=2 smps_auto=1 coexidle=1)
 """
 
 
+HEALTHY_SERIAL_V58W9_LIVE = """\
+hakios: this is the nx789j (panel 1216x2688)
+hakios: psci_smp_init: secondary-entry found, size 8, 0x80020100
+hakios: psci_smp_init: CPU_SUSPEND feat=3 (0x3) psci_idle=2 osi=0(ldr=1) cl5=1 core0_idle=2 cl5_bright=2
+hakios: psci_smp_init: v54 c4 floors: v54 quiet=1000 us active=2000 us dark=600 us
+MiniIOMobileFramebuffer: display 1216x2688 on a panel of 1216x2688
+ddpu: panel ready 120Hz DBV=900
+dcpu: SM8750 EPSS governor active (DDR floors 0x2000/0x600/0x200)
+nxtouch: GT9916 ready (120Hz IRQ)
+daudio: ADSP audio ready (codec=2 mic=3)
+dwifi: WCN7860 ready (gen=2 smps_auto=1 coexidle=1)
+"""
+
+
 def build_serial_offline_fixtures() -> dict[str, tuple[str, bool, str | None]]:
     out: dict[str, tuple[str, bool, str | None]] = {}
     out["serial_healthy_v58w8_boot"] = (HEALTHY_SERIAL_LOG, True, None)
+    out["serial_v58w9_live_boot"] = (HEALTHY_SERIAL_V58W9_LIVE, True, None)
     out["serial_neg_kernel_panic"] = (
         HEALTHY_SERIAL_LOG + "panic(cpu 2 caller 0xfffffe001234): test fault\n",
         False,
@@ -2411,9 +2443,15 @@ def run_trend_all_suite() -> dict[str, Any]:
     w9 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=30, dw=1.6)
     w12 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=30, dw=1.5)
 
+    w6_ser = verify_serial_log(HEALTHY_SERIAL_LOG.replace("cl5_bright=2", "cl5_bright=0"), source="v58-w6-com6", allow_cl5_bright_legacy=True)
+    w7_ser = verify_serial_log(HEALTHY_SERIAL_LOG, source="v58-w7-com6")
+    w8_ser = verify_serial_log(HEALTHY_SERIAL_LOG, source="v58-w8-com6")
+    w9_ser = verify_serial_log(HEALTHY_SERIAL_V58W9_LIVE, source="v58-w9-com6-72.3s")
+
     cases: list[tuple[str, list[tuple[str, dict[str, Any]]], bool, str | None]] = [
         ("trend_v58w6_to_w12_5wave", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8", w8), ("v58-w9", w9), ("v58-w12", w12)], True, None),
         ("trend_steady_3wave", [("v58-w7", w7), ("v58-w8", w8), ("v58-w12", w12)], True, None),
+        ("trend_v58_4wave_real_silicon_serial", [("v58-w6", w6_ser), ("v58-w7", w7_ser), ("v58-w8", w8_ser), ("v58-w9", w9_ser)], True, None),
         ("trend_neg_cmdline_bloat", [("v58-w7", w7), ("v58-bloat", _mk_wave(extra_cmd="x1=1111111 x2=2222222 x3=3333333"))], False, "trend_cmdline_bloat"),
         ("trend_neg_cl5_bright_drop", [("v58-w7", w7), ("v58-cl5b0", _mk_wave(cl5b=0, allow_legacy=True))], False, "trend_cl5_bright_regressed"),
         ("trend_neg_dark_wake_climb", [("v58-w8", w8), ("v58-dw", _mk_wave(dw=8.5))], False, "trend_dark_wake_regressed"),

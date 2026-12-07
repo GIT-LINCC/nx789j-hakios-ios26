@@ -82,6 +82,7 @@ static bool     psci_osi_active;
 static bool     psci_smp_init_done;
 static volatile uint32_t psci_c4_disabled, psci_cl5_disabled;
 static volatile uint32_t psci_c0_active_mask, psci_c1_active_mask;
+static uint32_t psci_smp_boot_pending_mask;             /* v58-w16: registered non-boot CPUs pending CPU_ON */
 static volatile uint32_t psci_idle_policy_flags;        /* bit0=interactive touch boost, bit1=panel dark */
 static volatile uint64_t psci_c4_ok, psci_cl5_ok, psci_cl5_c0_ok, psci_cl5_c1_ok;
 static volatile uint64_t psci_cl5_denied, psci_idle_errs, psci_wfi_skips;
@@ -258,6 +259,33 @@ psci_cl5_note_denied_pure(uint64_t now, uint64_t *win_t0, uint32_t win_denied, u
 /* V25_PSCI_CL5_GUARD_PURE_END */
 #define PSCI_AFFINITY_OFF       1
 
+/* W16_PSCI_OFFLINE_PURE_START */
+/*
+ * v58-w16 P0 thermal fix: when a secondary core fails to join within PSCI_SMP_START_SECONDS,
+ * query PSCI_AFFINITY_INFO(phys_id, 0). Only when EL3/TZ explicitly confirms PSCI_AFFINITY_OFF (1)
+ * is it safe to clear psci_cluster_mark_active(cpu, false) and psci_smp_started so surviving
+ * cluster sibling(s) can enter Last-Man CL5 sleep; any other return (0=ON, 2=ON_PENDING, <0 error)
+ * keeps the active bit conservatively.
+ */
+static inline bool __attribute__((unused))
+psci_timeout_should_clear_active_w16(int64_t affinity_info_rc)
+{
+	return affinity_info_rc == 1LL;
+}
+
+/*
+ * v58-w16 P0 root-cause fix: prevent any early online sibling (e.g. Prime CPU 5 under default
+ * psci_cl5_bright=2) from entering cluster CL5 (PLL off) before remaining secondary CPUs (e.g.
+ * Prime CPU 6) finish PSCI CPU_ON bring-up. Eliminates the boot-time CL5-vs-CPU_ON race while
+ * leaving C4 retention untouched and enabling full CL5 immediately once SMP bring-up finishes.
+ */
+static inline bool __attribute__((unused))
+psci_cl5_boot_pending_block_w16(uint32_t boot_pending_mask)
+{
+	return boot_pending_mask != 0u;
+}
+/* W16_PSCI_OFFLINE_PURE_END */
+
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
 #define PSCI_SMP_STOP_SECONDS   3       /* ... and the cores that were told to stop */
 
@@ -427,6 +455,18 @@ psci_smp_init(void)
 			os_atomic_store(&psci_cl5_disabled, 1u, release);
 		}
 		psci_cluster_mark_active(cpu_number(), true);
+		{
+			int boot_cpu = psci_smp_boot_cpu();
+			int max_cpu = ml_get_max_cpu_number();
+			uint32_t pending = 0u;
+
+			for (int c = 0; c <= max_cpu && c < 32; c++) {
+				if (c != boot_cpu && cpu_datap(c) != NULL) {
+					pending |= (1u << (unsigned)c);
+				}
+			}
+			os_atomic_store(&psci_smp_boot_pending_mask, pending, release);
+		}
 		snprintf(line, sizeof(line),
 		    "hakios: psci_smp_init: CPU_SUSPEND feat=%lld (%#llx) psci_idle=%u osi=%lld(ldr=%u) cl5=%u core0_idle=%u cl5_bright=%u\n",
 		    feat, (unsigned long long)feat, psci_idle_mode, osi_rc, dt_osi,
@@ -474,6 +514,10 @@ psci_smp_idle(uint64_t rem_ns)
 	if (!cl5_block) {
 		/* v54 psci_cl5_bright=2: while lit, Prime-cluster CL5 only, never during a touch/GPU boost */
 		cl5_block = psci_cl5_bright_prime_only_block_pure(psci_cl5_bright, dark, is_prime, interactive);
+	}
+	if (!cl5_block) {
+		/* v58-w16: keep cluster CL5 off until all registered secondary CPUs finish CPU_ON bring-up */
+		cl5_block = psci_cl5_boot_pending_block_w16(os_atomic_load(&psci_smp_boot_pending_mask, acquire));
 	}
 	if (tracked) {
 		rem_active = __atomic_and_fetch(maskp, ~(1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
@@ -653,6 +697,14 @@ psci_smp_clean_segment(const char *name)
 	}
 }
 
+static inline void
+psci_smp_clear_boot_pending(int cpu)
+{
+	if (cpu >= 0 && cpu < 32) {
+		os_atomic_andnot(&psci_smp_boot_pending_mask, 1u << (unsigned)cpu, release);
+	}
+}
+
 /*
  * Start a registered processor: the platform's half of cpu_start(). Waits until the core has
  * joined the scheduler, and says what became of it if it has not: on a phone the log is all
@@ -714,6 +766,7 @@ psci_smp_start_cpu(int cpu)
 	if (status != 0) {
 		os_atomic_store(&psci_smp_cpu_stage[cpu], 0, release);
 		psci_cluster_mark_active(cpu, false);
+		psci_smp_clear_boot_pending(cpu);
 		printf("psci: cpu %d (MPIDR 0x%x) was not started: the firmware answers %lld (%s)\n",
 		    cpu, phys_id, status, psci_error(status));
 		return KERN_FAILURE;
@@ -724,6 +777,7 @@ psci_smp_start_cpu(int cpu)
 	do {
 		stage = os_atomic_load(&psci_smp_cpu_stage[cpu], acquire);
 		if (stage >= PSCI_SMP_CPU_RUNNING) {
+			psci_smp_clear_boot_pending(cpu);
 			return KERN_SUCCESS;
 		}
 		/* memory, not this processor's copy of it */
@@ -745,10 +799,19 @@ psci_smp_start_cpu(int cpu)
 		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);        /* nothing of it is left to stop */
 		psci_cluster_mark_active(cpu, false);
 	} else {
-		printf("psci: cpu %d (MPIDR 0x%x) was started %d seconds ago and has not joined: %s\n",
+		int64_t aff = psci_call(PSCI_AFFINITY_INFO, phys_id, 0, 0);
+		bool cleared = psci_timeout_should_clear_active_w16(aff);
+
+		if (cleared) {
+			os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);
+			psci_cluster_mark_active(cpu, false);
+		}
+		printf("psci: cpu %d (MPIDR 0x%x) was started %d seconds ago and has not joined: %s (affinity_info=%lld, active_mask=%s)\n",
 		    cpu, phys_id, PSCI_SMP_START_SECONDS,
-		    stage >= PSCI_SMP_CPU_IN_KERNEL ? "it got as far as arm_init_cpu()" : "no sign of it since the firmware took the request");
+		    stage >= PSCI_SMP_CPU_IN_KERNEL ? "it got as far as arm_init_cpu()" : "no sign of it since the firmware took the request",
+		    (long long)aff, cleared ? "cleared" : "kept");
 	}
+	psci_smp_clear_boot_pending(cpu);
 	return KERN_FAILURE;
 }
 

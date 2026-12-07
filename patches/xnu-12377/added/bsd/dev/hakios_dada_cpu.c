@@ -811,6 +811,44 @@ dada_gov_bright_leeway_ms_w10(uint32_t sleep_ms, bool dark_sleep, bool coalesce)
 }
 /* ---- End pure v58-w10 bright quiet-idle governor cadence & coalescing -------------------------- */
 
+/* ---- Pure v58-w16 offline-CPU-safe governor busy sampling helper (host-testable, FP_ARITH=0) -- */
+/*
+ * Compute per-CPU busy (0..1000) for one governor sample window while safely skipping offline CPUs.
+ *   - Offline CPUs (e.g. a secondary core that timed out in PSCI CPU_ON so hw.activecpu < hw.ncpu)
+ *     have frozen recount idle counters (idle_now == 0 -> spent == 0), which previously fabricated
+ *     100% busy forever and pinned Prime at 3.51 GHz, governor at 50 Hz, qlt=0, and DDR at 0x2000.
+ *   - When !online: reset *idle_was = 0 and return 0u so caller skips all domain/max accounting.
+ *   - When hot-coming online (!was_online && online): anchor *idle_was = idle_now and return 0u for
+ *     the first transition tick (zero spurious 100% spike).
+ *   - Overflow-safe for arbitrary uint64_t elapsed; wraps (idle_now < prev) safely return 0u.
+ */
+static inline uint32_t __attribute__((unused))
+dada_cpu_sample_busy_online_w16(bool online, bool was_online, uint64_t elapsed,
+    uint64_t idle_now, uint64_t *idle_was)
+{
+	if (!online) {
+		*idle_was = 0ull;
+		return 0u;
+	}
+	uint64_t prev = *idle_was;
+	*idle_was = idle_now;
+	if (!was_online || elapsed == 0ull || idle_now < prev) {
+		return 0u;
+	}
+	uint64_t spent = idle_now - prev;
+	if (spent >= elapsed) {
+		return 0u;
+	}
+	uint64_t active = elapsed - spent;
+	if (active <= UINT64_MAX / 1000ull) {
+		return (uint32_t)((active * 1000ull) / elapsed);
+	}
+	uint64_t q = elapsed / 1000ull;
+	uint64_t res = (q != 0ull) ? (active / q) : 1000ull;
+	return (res > 1000ull) ? 1000u : (uint32_t)res;
+}
+/* ---- End pure v58-w16 offline-CPU-safe governor busy sampling helper -------------------------- */
+
 /* ---- Pure Wave-4 anti-hitch DVFS target & hysteresis helpers (host-testable, FP_ARITH=0) -------- */
 
 /*
@@ -1058,6 +1096,7 @@ cpu_thread(void *arg, wait_result_t w __unused)
  * Every 2 s: each domain's level and clock, its busiest CPU, the GPU's speed and busyness, the hottest sensor, the caps.
  */
 extern uint64_t hakios_cpu_idle_mach(int cpu);
+extern bool hakios_cpu_is_online(int cpu);
 extern int hakios_cpu_cluster(int cpu);
 extern uint64_t hakios_dada_gpu_busy_us(void);
 extern uint32_t hakios_dada_gpu_speeds(uint32_t *mhz, uint32_t max);
@@ -2057,7 +2096,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t level[4], cap[4], down[4] = { 0 }, cpu_ema[4] = { 0 }, cpu_demand_khz[4] = { 0 }, cpus = MIN(ml_get_cpu_count(), (unsigned)MAX_CPUS);
 	uint32_t gpu_mhz[16] = { 0 }, gpu_speeds = hakios_dada_gpu_speeds(gpu_mhz, 16), gpu = 10, gpu_cap = GPU_HIGH;
 	uint32_t gpu_down = 0, gpu_ema = 0, gpu_busy_sum = 0, ticks = 0, stat_samples = 0, busy_shown[4] = { 0 }, gpu_busy_shown = 0, cpu_busy_sum[MAX_CPUS] = { 0 };
-	uint32_t last_max_cpu_busy = 0, last_gpu_busy = 0, quiet_light_ticks = 0;
+	uint32_t last_max_cpu_busy = 0, last_gpu_busy = 0, quiet_light_ticks = 0, cpu_online_mask = 0u;
 	uint64_t stat_t0 = 0;
 	int cluster[MAX_CPUS];
 	int32_t temp = INT32_MIN, gpu_temp = INT32_MIN;
@@ -2120,8 +2159,17 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	PE_parse_boot_argn("dadacool", &cool, sizeof(cool));
 	PE_parse_boot_argn("dadatoohot", &too_hot, sizeof(too_hot));
 	for (uint32_t c = 0; c < cpus; c++) {
+		bool online = hakios_cpu_is_online((int)c);
+
 		cluster[c] = hakios_cpu_cluster((int)c);
-		idle_was[c] = hakios_cpu_idle_mach((int)c);
+		if (online) {
+			idle_was[c] = hakios_cpu_idle_mach((int)c);
+			if (c < 32u) {
+				cpu_online_mask |= (1u << c);
+			}
+		} else {
+			idle_was[c] = 0ull;
+		}
 	}
 	/* frequency ceilings, for heat: every CPU domain at most dadacpu_khz (0: none), the GPU at most dadagpu_mhz */
 	uint32_t boot_max_khz = 2400000;
@@ -2166,6 +2214,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	say("the governor: heat caps over %d, back under %d, halved over %d (tenths of a degree)\n", hot, cool, too_hot);
 	say("the governor: %u CPUs (clusters %d %d %d %d %d %d %d %d), %u domains, GPU %u speeds\n", cpus, cluster[0],
 	    cluster[1], cluster[2], cluster[3], cluster[4], cluster[5], cluster[6], cluster[7], domains, gpu_speeds);
+	say("the governor: online cpu mask %#x (%u configured)\n", cpu_online_mask, cpus);
 	uint32_t gov_dark_idle_ms = DADA_GOV_V26_DARK_DEFAULT_MS;
 	uint32_t v26_coal = 1u;
 	(void)PE_parse_boot_argn("gov_dark_idle_ms", &gov_dark_idle_ms, sizeof(gov_dark_idle_ms));
@@ -2244,10 +2293,21 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		if (!short_sample) {
 			/* each domain's busiest CPU and aggregate concurrent load, in thousandths */
 			for (uint32_t c = 0; c < cpus; c++) {
-				uint64_t idle = hakios_cpu_idle_mach((int)c), spent = idle - idle_was[c];
-				uint32_t b = spent >= elapsed ? 0 : (uint32_t)((elapsed - spent) * 1000 / elapsed);
+				bool online = hakios_cpu_is_online((int)c);
+				bool was_online = (c < 32u) && ((cpu_online_mask & (1u << c)) != 0u);
+				uint64_t idle = online ? hakios_cpu_idle_mach((int)c) : 0ull;
+				uint32_t b = dada_cpu_sample_busy_online_w16(online, was_online, elapsed, idle, &idle_was[c]);
 
-				idle_was[c] = idle;
+				if (c < 32u) {
+					if (online) {
+						cpu_online_mask |= (1u << c);
+					} else {
+						cpu_online_mask &= ~(1u << c);
+					}
+				}
+				if (!online) {
+					continue;
+				}
 				cpu_busy_sum[c] += b;
 				if (b > max_cpu_busy) {
 					max_cpu_busy = b;

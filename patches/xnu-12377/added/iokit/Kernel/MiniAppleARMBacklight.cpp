@@ -284,6 +284,22 @@ bl_print(uint64_t now)
 	bl.unlogged = 0;
 }
 
+/* ---- Pure v58-w16 diagnostic backlight log timer coalescing leeway (host-testable, FP_ARITH=0) - */
+static inline uint64_t __attribute__((unused))
+bl_log_leeway_ns_w16(uint32_t log_ms)
+{
+	/* Coalesce diagnostic IOLog throttle flush (50 ms for 150 ms) without touching OLED DBV apply/dedup. */
+	uint32_t lw_ms = log_ms / 3u;
+	if (lw_ms < 20u) {
+		lw_ms = 20u;
+	}
+	if (lw_ms > 100u) {
+		lw_ms = 100u;
+	}
+	return (uint64_t)lw_ms * 1000000ULL;
+}
+/* ---- End pure v58-w16 diagnostic backlight log timer coalescing leeway ------------------------- */
+
 static void
 bl_log(void)
 {
@@ -294,7 +310,11 @@ bl_log(void)
 	if (bl.logged == 0 || now - bl.logged >= interval) {
 		bl_print(now);
 	} else if (bl.unlogged == 1) {
-		thread_call_enter_delayed(bl.log_call, bl.logged + interval);
+		uint64_t leeway;
+
+		nanoseconds_to_absolutetime(bl_log_leeway_ns_w16(kBLLogMS), &leeway);
+		thread_call_enter_delayed_with_leeway(bl.log_call, NULL, bl.logged + interval, leeway,
+		    THREAD_CALL_DELAY_SYS_BACKGROUND | THREAD_CALL_DELAY_LEEWAY);
 	}
 }
 
