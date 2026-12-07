@@ -136,7 +136,15 @@ def gate1_static_and_lf() -> None:
     assert "RW_DD_FINANCE_BUY_PRODUCT_PATH" in mtxt and "g_dd_win_buy_hdrs" in mtxt and "g_dd_win_buy_cookie_raw" in mtxt
     assert "g_dd_win_buy_ua" in mtxt and "g_dd_win_buy_url" in mtxt and "g_dd_win_buy_guid" in mtxt
     assert "ClonedAppStoreBuy" in mtxt and "X-Apple-GS-Token" in mtxt and "DownloadDispatch ctx" in mtxt
-    # Wave 9+11 regression guards: no bogus ipatool client header & no raw password fallback for X-Token in PART 4C
+    # Wave 12 (#1293): Stage 6 fail=1004 deep-clone + AMSMescal bag/SHA1-20 signing + 23G90 X-Apple-TA-* thinning strip
+    assert "rw_dd_is_thinning_header" in mtxt and "X-Apple-TA-Device" in mtxt and "X-Apple-TA-OS-Version" in mtxt
+    assert "rw_dd_is_cloneable_buy_header" in mtxt and "rw_dd_sanitize_key_name" in mtxt
+    assert "rw_dd_select_sign_mode" in mtxt and "rw_dd_sha1" in mtxt and "rw_dd_sign_request" in mtxt
+    assert "signaturePromiseFromRequest:type:bag:" in mtxt and "rw_dd_build_cloned_body" in mtxt
+    assert "g_dd_win_buy_body" in mtxt and "g_dd_win_buy_bag" in mtxt and "g_dd_win_buy_all_hdrs" in mtxt
+    assert "stage6a(deep)" in mtxt and "stage6b(native)" in mtxt and "stage6c(fin)" in mtxt
+    assert "AMSPurchaseRequestEncoder stripped thinning headers" in mtxt
+    # Wave 9+11+12 regression guards: no bogus ipatool client header & no raw password fallback for X-Token in PART 4C
     assert "me.majd.ipatool" not in mtxt
     part4c_idx = mtxt.index("PART 4C")
     assert "ams_rawPassword" not in mtxt[part4c_idx:]
@@ -145,7 +153,8 @@ def gate1_static_and_lf() -> None:
         if "rw_log(" in ln:
             for bad_tok in (
                 "cookieHdr", "ddCookieHdr", "buyCookieHdr", "effBuyCookie", "effDdCookie",
-                "winBuyCookieRaw", "winBuyHdrs", "winBuyGuid", "winBuyURL", "winBuyUA",
+                "winBuyCookieRaw", "winBuyHdrs", "winBuyAllHdrs", "winBuyBody", "winBuyBag",
+                "winBuyGuid", "winBuyURL", "winBuyUA", "effGuid", "sigHdr", "sigB64", "sha20",
                 "xtoken", "secToken", "gsToken", "assetURL", "adsid", "dsidStr", "guidStr",
             ):
                 assert bad_tok not in ln, f"Forbidden secret/URL logging ({bad_tok}) in {STORE_M}: {ln!r}"
@@ -1054,6 +1063,75 @@ int main(void) {
     assert(rw_dd_is_safe_req_body_key("passwordToken") == false);
     assert(rw_dd_is_safe_req_body_key(NULL) == false);
 
+    /* Wave 12 (#1293): 24-hex modern iPhone UDID & 32-hex UUID GUIDs, thinning strip, buy header filter, RFC 3174 SHA-1 */
+    assert(rw_dd_parse_hw_tail4_hex("00008140-001C123456789012", t4, cg, &hlen) == true);
+    assert(hlen == 24u && strcmp(cg, "00008140001C123456789012") == 0);
+    assert(t4[0] == 0x56u && t4[1] == 0x78u && t4[2] == 0x90u && t4[3] == 0x12u);
+    assert(rw_dd_parse_hw_tail4_hex("e4f1a2b3-c4d5-4e6f-8a9b-0c1d2e3f4a5b", t4, cg, &hlen) == true);
+    assert(hlen == 32u && t4[0] == 0x2eu && t4[1] == 0x3fu && t4[2] == 0x4au && t4[3] == 0x5bu);
+    assert(rw_dd_parse_hw_tail4_hex("00008140-001C123456789012AA", t4, cg, &hlen) == false);
+
+    assert(rw_dd_is_thinning_header("X-Apple-TA-Device") == true);
+    assert(rw_dd_is_thinning_header("x-apple-ta-os-version") == true);
+    assert(rw_dd_is_thinning_header("X-Apple-TA-Custom") == true);
+    assert(rw_dd_is_thinning_header("X-Apple-Thinning-Variant") == true);
+    assert(rw_dd_is_thinning_header("X-Apple-Asset-Thinning") == true);
+    assert(rw_dd_is_thinning_header("X-Apple-Store-Front") == false);
+    assert(rw_dd_is_thinning_header("X-Token") == false);
+    assert(rw_dd_is_thinning_header(NULL) == false);
+
+    assert(rw_dd_is_cloneable_buy_header("Accept-Language") == true);
+    assert(rw_dd_is_cloneable_buy_header("X-Apple-Store-Front") == true);
+    assert(rw_dd_is_cloneable_buy_header("X-Apple-Tz") == true);
+    assert(rw_dd_is_cloneable_buy_header("X-Apple-Client-Versions") == true);
+    assert(rw_dd_is_cloneable_buy_header("X-Apple-Jingle-Correlation-Key") == true);
+    assert(rw_dd_is_cloneable_buy_header("X-Token") == true);
+    assert(rw_dd_is_cloneable_buy_header("X-Apple-TA-Device") == false);
+    assert(rw_dd_is_cloneable_buy_header("X-Apple-TA-OS-Version") == false);
+    assert(rw_dd_is_cloneable_buy_header("Cookie") == false);
+    assert(rw_dd_is_cloneable_buy_header("User-Agent") == false);
+    assert(rw_dd_is_cloneable_buy_header("Host") == false);
+    assert(rw_dd_is_cloneable_buy_header("Content-Length") == false);
+    assert(rw_dd_is_cloneable_buy_header("X-Apple-ActionSignature") == false);
+    assert(rw_dd_is_cloneable_buy_header("X-Apple-AMD") == false);
+    assert(rw_dd_is_cloneable_buy_header("X-Apple-I-MD") == false);
+    assert(rw_dd_is_cloneable_buy_header("Bad=Header") == false);
+
+    char skn[64];
+    assert(rw_dd_sanitize_key_name("X-Apple-Client-Application", skn, sizeof(skn)) == true);
+    assert(strcmp(skn, "X-Apple-Client-Application") == 0);
+    assert(rw_dd_sanitize_key_name("key=secret", skn, sizeof(skn)) == false && skn[0] == '\0');
+    assert(rw_dd_sanitize_key_name("has space", skn, sizeof(skn)) == false);
+    assert(rw_dd_sanitize_key_name("user@icloud.com", skn, sizeof(skn)) == false);
+
+    assert(rw_dd_select_sign_mode(true, 0) == RW_DD_SIGN_AMS_BAG);
+    assert(rw_dd_select_sign_mode(true, 1) == RW_DD_SIGN_SHA1_20);
+    assert(rw_dd_select_sign_mode(true, 2) == RW_DD_SIGN_NONE);
+    assert(rw_dd_select_sign_mode(false, 0) == RW_DD_SIGN_SHA1_20);
+    assert(rw_dd_select_sign_mode(false, 1) == RW_DD_SIGN_NONE);
+
+    /* RFC 3174 NIST SHA-1 exact vectors */
+    uint8_t sha[20];
+    static const uint8_t k_sha_empty[20] = {
+        0xda,0x39,0xa3,0xee,0x5e,0x6b,0x4b,0x0d,0x32,0x55,
+        0xbf,0xef,0x95,0x60,0x18,0x90,0xaf,0xd8,0x07,0x09
+    };
+    static const uint8_t k_sha_abc[20] = {
+        0xa9,0x99,0x3e,0x36,0x47,0x06,0x81,0x6a,0xba,0x3e,
+        0x25,0x71,0x78,0x50,0xc2,0x6c,0x9c,0xd0,0xd8,0x9d
+    };
+    static const uint8_t k_sha_56[20] = {
+        0x84,0x98,0x3e,0x44,0x1c,0x3b,0xd2,0x6e,0xba,0xae,
+        0x4a,0xa1,0xf9,0x51,0x29,0xe5,0xe5,0x46,0x70,0xf1
+    };
+    rw_dd_sha1((const uint8_t *)"", 0u, sha);
+    assert(memcmp(sha, k_sha_empty, 20u) == 0);
+    rw_dd_sha1((const uint8_t *)"abc", 3u, sha);
+    assert(memcmp(sha, k_sha_abc, 20u) == 0);
+    const char *v56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    rw_dd_sha1((const uint8_t *)v56, strlen(v56), sha);
+    assert(memcmp(sha, k_sha_56, 20u) == 0);
+
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;
 }
@@ -1375,6 +1453,21 @@ int main(void) {
             assert(rw_dd_is_safe_req_body_key("password") == false);
             assert(rw_dd_is_safe_req_body_key("salableAdamId") == true);
             assert(rw_dd_is_buy_product_path("/WebObjects/MZFinance.woa/wa/buyProduct") == true);
+            /* Wave 12: 24-hex modern UDID, thinning strip, buy header filter, RFC 3174 SHA-1 fuzz */
+            snprintf(g_in, sizeof(g_in), "%08x-%016llx", (unsigned)(r3 & 0xffffffffu), (unsigned long long)r2);
+            assert(rw_dd_parse_hw_tail4_hex(g_in, t4, cg, &hlen) == true && hlen == 24u);
+            assert(t4[3] == (uint8_t)(r2 & 0xffu));
+            assert(rw_dd_is_thinning_header("X-Apple-TA-Device") == true);
+            assert(rw_dd_is_cloneable_buy_header("X-Apple-TA-OS-Version") == false);
+            assert(rw_dd_is_cloneable_buy_header("X-Apple-ActionSignature") == false);
+            uint8_t sbuf[136], s1[20], s2[20];
+            size_t slen = (size_t)((r >> 12) % 136u);
+            for (size_t i = 0u; i < slen; i++) {
+                sbuf[i] = (uint8_t)((r >> ((i & 7u) * 8u)) ^ (i * 37u));
+            }
+            rw_dd_sha1(sbuf, slen, s1);
+            rw_dd_sha1(sbuf, slen, s2);
+            assert(memcmp(s1, s2, 20u) == 0);
         } else {
             /* Anisette URL sanitizer / HTTP endpoint / strict u64 parser fuzz */
             char u_in[96], u_out[96], host[64], path[64];
@@ -1629,9 +1722,10 @@ def gate2e_verify_store_install_live() -> None:
         assert obj_all["profiles"]["healthy_redownload_stage3"] == "PASS"
         assert obj_all["profiles"]["healthy_cloned_appstore_stage6"] == "PASS"
         assert obj_all["profiles"]["com7_mock_etc_fallback"] == "PASS"
-        assert len(obj_all["negative_guards"]) == 12
+        assert len(obj_all["negative_guards"]) == 13
         assert obj_all["negative_guards"]["neg_wave6_stage1_401_stage2_2042"] == "CAUGHT"
         assert obj_all["negative_guards"]["neg_wave8_5stage_2042_md0"] == "CAUGHT"
+        assert obj_all["negative_guards"]["neg_wave10_stage6_1004"] == "CAUGHT"
         assert obj_all["negative_guards"]["neg_gs_token_leak"] == "CAUGHT"
         assert all(v == "CAUGHT" for v in obj_all["negative_guards"].values())
         assert obj_all["readonly_guard_checks"] >= 35

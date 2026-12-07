@@ -145,10 +145,11 @@ REWRITE_OK_RE = re.compile(
 )
 STAGE_MISS_RE = re.compile(
     r"redwood_store\[appstored\]:\s+DownloadDispatch\s+"
-    r"(?P<stage>stage1|stage2(?:\(vol\))?|stage3\(rdl\)|stage4\(upd\)|stage5\(buy\)|stage6\(clone\))\s+miss\s+"
+    r"(?P<stage>stage1|stage2(?:\(vol\))?|stage3\(rdl\)|stage4\(upd\)|stage5\(buy\)|stage6\(clone\)|stage6a\(deep\)|stage6b\(native\)|stage6c\(fin\))\s+miss\s+"
     r"item=(?P<item>\d+)(?:\s+pod=(?P<pod>\S+))?\s+"
     r"http=(?P<http>-?\d+)\s+fail=(?P<fail>\S+)"
     r"(?:[^\n]*?\bdp=(?P<dp>\d+))?"
+    r"(?:[^\n]*?\bsig=(?P<sig>\S+))?"
     r"(?:[^\n]*?\bxtok=(?P<xtok>\S+))?"
     r"(?:[^\n]*?\bimd=(?P<imd>\d+))?"
     r"(?:[^\n]*?\bgs=(?P<gs>\d+))?"
@@ -161,6 +162,8 @@ PATH_B_CTX_RE = re.compile(
     r"guid_src=(?P<guid_src>\S+)\s+xtok=(?P<xtok>\S+)\s+"
     r"gs=(?P<gs>\d+)\s+amd=(?P<amd>\d+)\s+md=(?P<md>\d+)\s+imd=(?P<imd>\d+)\s+raw_ck=(?P<raw_ck>\d+)"
     r"(?:\s+win_hdrs=(?P<win_hdrs>\S+))?(?:\s+win_body=(?P<win_body>\S+))?"
+    r"(?:\s+bag=(?P<bag>\d+))?(?:\s+guid_raw=(?P<guid_raw>\d+))?(?:\s+kb_t=(?P<kb_t>\S+))?"
+    r"(?:\s+win_thin=(?P<win_thin>\S+))?(?:\s+win_resp=(?P<win_resp>\S+))?"
 )
 STAGE1_MISS_RE = re.compile(
     r"redwood_store\[appstored\]:\s+DownloadDispatch stage1 miss\s+"
@@ -256,6 +259,8 @@ def _extract_stage_misses(logs: str) -> List[Dict[str, Any]]:
         }
         if m.group("pod"):
             d["pod"] = m.group("pod")
+        if m.group("sig"):
+            d["sig"] = m.group("sig")
         if m.group("xtok"):
             d["xtok"] = m.group("xtok")
         if m.group("imd") is not None:
@@ -287,6 +292,16 @@ def _extract_path_b_ctx(logs: str) -> Optional[Dict[str, Any]]:
             "win_hdrs": m.group("win_hdrs") or "none",
             "win_body": m.group("win_body") or "none",
         }
+        if m.group("bag") is not None:
+            last["bag"] = int(m.group("bag"))
+        if m.group("guid_raw") is not None:
+            last["guid_raw"] = int(m.group("guid_raw"))
+        if m.group("kb_t"):
+            last["kb_t"] = m.group("kb_t")
+        if m.group("win_thin"):
+            last["win_thin"] = m.group("win_thin")
+        if m.group("win_resp"):
+            last["win_resp"] = m.group("win_resp")
     return last
 
 
@@ -440,13 +455,18 @@ def verify_store_snapshot(
         f"len={ic_len}B (<4000B), store_dylib={store_wired}, fp_role5={fp_wired}",
     )
 
-    # 4. Gate 1: appstored Path B armed + plaintext IPA rewrite OK
+    # 4. Gate 1: appstored Path B armed (boot banner OR runtime Path B / thinning-strip execution proof)
     logs = str(snap.get("logs") or "")
-    armed_ok = "AppInstallDownloadTask plaintext IPA fallback armed" in logs
+    armed_ok = (
+        "AppInstallDownloadTask plaintext IPA fallback armed" in logs
+        or "DownloadDispatch ctx " in logs
+        or "plaintext IPA rewrite OK (" in logs
+        or "AMSPurchaseRequestEncoder stripped thinning headers" in logs
+    )
     add(
         "gate1_appstored_path_b_armed",
         armed_ok,
-        "AppInstallDownloadTask hook armed in appstored" if armed_ok else "missing AppInstallDownloadTask arm log",
+        "AppInstallDownloadTask hook armed/active in appstored" if armed_ok else "missing AppInstallDownloadTask arm log",
     )
 
     rewrites: List[Dict[str, Any]] = []
@@ -1487,9 +1507,9 @@ def _base_healthy_snapshot(stage2: bool = False, source: Optional[str] = None) -
         logs = (
             "redwood_store[appstored]: loaded (store=1 appstore=0 akd=0 kc=1)\n"
             "redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n"
-            "redwood_store[appstored]: DownloadDispatch ctx item=6477489729 pod=p26 guid_len=40 guid_src=win_buy xtok=buy_hdr gs=1 amd=1 md=0 imd=1 raw_ck=1 win_hdrs=Accept-Language,X-Apple-ADSID,X-Apple-GS-Token,X-Token win_body=guid,kbsync,pricingParameters,salableAdamId\n"
-            'redwood_store[appstored]: DownloadDispatch stage1 miss item=6477489729 pod=p26 http=401 fail=empty_body st=-1 songs=0 dp=0 xtok=buy_hdr amd=1 md=0 imd=1 gs=1 cookies=12 mzat=1 evid=1 keys=none msg="none"\n'
-            'redwood_store[appstored]: DownloadDispatch stage2(vol) miss item=6477489729 pod=p26 http=200 fail=no_songs st=0 songs=0 dp=0 xtok=buy_hdr amd=1 md=0 imd=1 gs=1 cookies=12 mzat=1 keys=status msg="none"\n'
+            "redwood_store[appstored]: AMSPurchaseRequestEncoder stripped thinning headers (2: X-Apple-TA-Device,X-Apple-TA-OS-Version)\n"
+            "redwood_store[appstored]: DownloadDispatch ctx item=6477489729 pod=p26 guid_len=24 guid_src=win_buy xtok=buy_hdr gs=1 amd=1 md=0 imd=1 raw_ck=1 win_hdrs=Accept-Language,X-Apple-ADSID,X-Apple-Client-Application,X-Apple-Store-Front,X-Apple-Tz,X-Token win_body=clientCorrelationKey,guid,kbsync,mtEventTime,pg,price,pricingParameters,productType,salableAdamId bag=1 guid_raw=25 kb_t=data win_thin=X-Apple-TA-Device,X-Apple-TA-OS-Version win_resp=http=200,fail=none,songs=1,dp=112,keys=keybag,songList\n"
+            'redwood_store[appstored]: DownloadDispatch stage6a(deep) miss item=6477489729 pod=p26 http=200 fail=no_songs st=0 songs=0 dp=0 sig=ams_bag xtok=buy_hdr gs=1 amd=1 imd=1 raw_ck=1 keys=status msg="none"\n'
             "redwood_store[appstored]: plaintext IPA rewrite OK "
             "(src=ClonedAppStoreBuy item=6477489729 bytes=182450176 disk=547350528 chunks=14 sinf=1072)\n"
             "StreamingUnzipService: _beginNonStreamablePassthroughWithRemainingBytes complete\n"
@@ -1598,6 +1618,17 @@ def _negative_fixtures() -> Dict[str, Tuple[Dict[str, Any], str]]:
         'redwood_store[appstored]: DownloadDispatch stage5(buy) miss item=6477489729 pod=p26 http=200 fail=2042 st=-1 songs=0 dp=0 xtok=buy_hdr amd=1 keys=cancel-purchase-batch,customerMessage,dialog,failureType,m-allowed,metrics,pings msg="Sign In to the iTunes Store"\n'
     )
     out["neg_wave8_5stage_2042_md0"] = (s, "gate1_plaintext_ipa_rewrite")
+
+    # Wave 12 live #1293 v58-wave10 Stage 6 fail=1004 replay (dev_guid fallback + raw XML ActionSignature -> 1004)
+    s = _base_healthy_snapshot()
+    s["logs"] = (
+        "redwood_store[appstored]: loaded (store=1 appstore=0 akd=0 kc=1)\n"
+        "redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n"
+        "redwood_store[appstored]: DownloadDispatch ctx item=6477489729 pod=p26 guid_len=12 guid_src=dev_guid xtok=buy_hdr gs=0 amd=1 md=0 imd=1 raw_ck=1 win_hdrs=Accept-Language,X-Apple-ADSID,X-Apple-Client-Application,X-Apple-I-MD win_body=clientCorrelationKey,guid,kbsync,mtEventTime,pg,price,pricingParameters,productType\n"
+        'redwood_store[appstored]: DownloadDispatch stage1 miss item=6477489729 pod=p26 http=401 fail=empty_body st=-1 songs=0 dp=0 xtok=buy_hdr amd=1 md=0 imd=1 gs=0 cookies=22 mzat=1 evid=1 keys=none msg="none"\n'
+        'redwood_store[appstored]: DownloadDispatch stage6(clone) miss item=6477489729 pod=p26 http=200 fail=1004 st=-1 songs=0 dp=0 xtok=buy_hdr gs=0 amd=1 imd=1 raw_ck=1 keys=cancel-purchase-batch,customerMessage,failureType,m-allowed,pings msg="Error 1004 please try again later."\n'
+    )
+    out["neg_wave10_stage6_1004"] = (s, "gate1_plaintext_ipa_rewrite")
 
     # Wave 11 zero-PII guard: raw X-Apple-GS-Token header leak
     s = _base_healthy_snapshot()
@@ -2458,12 +2489,14 @@ def _run_trend_all_fixtures() -> Dict[str, Any]:
     nfix = _negative_fixtures()
     w6_fail = verify_store_snapshot(nfix["neg_wave6_stage1_401_stage2_2042"][0], mode="v58-wave6")
     w8_fail = verify_store_snapshot(nfix["neg_wave8_5stage_2042_md0"][0], mode="v58-wave8")
+    w10_fail = verify_store_snapshot(nfix["neg_wave10_stage6_1004"][0], mode="v58-wave10")
     w8_vol = verify_store_snapshot(_base_healthy_snapshot(source="VolumeStore"), mode="v58-wave8-rc1")
     w9_clone = verify_store_snapshot(_base_healthy_snapshot(source="ClonedAppStoreBuy"), mode="v58-wave9-clone")
     w9_dd = verify_store_snapshot(_base_healthy_snapshot(source="DownloadDispatch"), mode="v58-wave9-final")
 
     tr_rec = compute_store_trend([("v58-wave6", w6_fail), ("v58-wave8-rc1", w8_vol), ("v58-wave9-final", w9_dd)], mode="trend-recovery")
     tr_w8_rec = compute_store_trend([("v58-wave8", w8_fail), ("v58-wave9-clone", w9_clone), ("v58-wave9-final", w9_dd)], mode="trend-w8-2042-recovery")
+    tr_w10_rec = compute_store_trend([("v58-wave8", w8_fail), ("v58-wave10", w10_fail), ("v58-wave11-clone", w9_clone)], mode="trend-w10-1004-recovery")
     tr_steady = compute_store_trend([("v58-w8a", w8_vol), ("v58-w9a", w9_clone), ("v58-w11", w9_dd)], mode="trend-steady")
 
     scenarios = {
@@ -2484,6 +2517,16 @@ def _run_trend_all_fixtures() -> Dict[str, Any]:
                 and tr_w8_rec["outcome"] == "IMPROVED"
                 and any(i["code"] == "TREND_VERDICT_RECOVERED" for i in tr_w8_rec["improvements"])
                 and any(i["code"] == "TREND_STAGE_MISSES_REDUCED" for i in tr_w8_rec["improvements"])
+            )
+            else "FAIL"
+        ),
+        "trend_v58w10_1004_to_w11_recovery": (
+            "PASS"
+            if (
+                tr_w10_rec["verdict"] == "PASS"
+                and tr_w10_rec["outcome"] == "IMPROVED"
+                and any(i["code"] == "TREND_VERDICT_RECOVERED" for i in tr_w10_rec["improvements"])
+                and any(i["code"] == "TREND_GATE1_REWRITE_RESTORED" for i in tr_w10_rec["improvements"])
             )
             else "FAIL"
         ),
@@ -2620,7 +2663,16 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
                 failures.append(f"{pname}: {res['failures']}")
             if src_mode == "ClonedAppStoreBuy":
                 pctx = res["telemetry"].get("path_b_ctx")
-                if not isinstance(pctx, dict) or pctx.get("guid_len") != 40 or pctx.get("imd") != 1 or pctx.get("raw_ck") != 1:
+                if (
+                    not isinstance(pctx, dict)
+                    or pctx.get("guid_len") not in (24, 40)
+                    or pctx.get("imd") != 1
+                    or pctx.get("raw_ck") != 1
+                    or pctx.get("bag") != 1
+                    or pctx.get("guid_raw") != 25
+                    or pctx.get("kb_t") != "data"
+                    or pctx.get("win_thin") != "X-Apple-TA-Device,X-Apple-TA-OS-Version"
+                ):
                     failures.append(f"healthy_cloned_appstore_stage6 missing expected path_b_ctx: {pctx}")
                 else:
                     assertions_total += 1
