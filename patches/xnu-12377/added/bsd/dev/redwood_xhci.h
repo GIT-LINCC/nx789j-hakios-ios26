@@ -348,9 +348,15 @@ int  rxhci_format_stats(const struct rxhci_state *hc, const struct rxhci_otg_pre
                         char *dst, size_t cap);
 
 #ifdef KERNEL
+/*
+ * Lock hierarchy contract (strictly acyclic DAG, zero AB-BA):
+ *   rwdrd_lock -> rxhci_lock  (redwood_xhci.c NEVER acquires rwdrd_lock)
+ */
 int  redwood_xhci_kernel_start(void *mmio_va);
 int  redwood_xhci_kernel_stop(void);
 void redwood_xhci_kernel_quiesce(void);
+void redwood_xhci_kernel_lock(void);
+void redwood_xhci_kernel_unlock(void);
 const struct rxhci_state *redwood_xhci_kernel_state(void);
 bool redwood_xhci_kernel_dma_contig(void);
 #endif

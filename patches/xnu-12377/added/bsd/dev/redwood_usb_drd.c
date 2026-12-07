@@ -1510,9 +1510,12 @@ sysctl_nx789j_usb_drd_stats(__unused struct sysctl_oid *oidp, __unused void *arg
 	lck_mtx_lock(&rwdrd_lock);
 	rwdrd_snapshot_status(&rwdrd_kern, &st);
 	uint32_t usb2_lpm = rwdrd_read_usb2_lpm(&rwdrd_kern);
+	/* Strict lock order: rwdrd_lock -> rxhci_lock (never inverted) */
+	redwood_xhci_kernel_lock();
 	const struct rxhci_state *xhc = redwood_xhci_kernel_state();
 	uint32_t xhc_noop = xhc ? xhc->noop_passed : 0u;
 	uint32_t xhc_ports = xhc ? xhc->max_ports : 0u;
+	redwood_xhci_kernel_unlock();
 	lck_mtx_unlock(&rwdrd_lock);
 
 	int len = rwdrd_format_drd_stats(&st, usb2_lpm, xhc_noop, xhc_ports, buf, sizeof(buf));
@@ -1537,9 +1540,12 @@ sysctl_nx789j_usb_xhci_stats(__unused struct sysctl_oid *oidp, __unused void *ar
 	bool dma_ok = redwood_xhci_kernel_dma_contig();
 
 	lck_mtx_lock(&rwdrd_lock);
+	/* Strict lock order: rwdrd_lock -> rxhci_lock (protects xhc against rusb_strategy) */
+	redwood_xhci_kernel_lock();
 	const struct rxhci_state *xhc = redwood_xhci_kernel_state();
 	rwdrd_eval_otg_preflight_ro(&rwdrd_kern, xhc, dma_ok, rwdrd_ready, &pf);
 	int len = rxhci_format_stats(xhc, &pf, buf, sizeof(buf));
+	redwood_xhci_kernel_unlock();
 	lck_mtx_unlock(&rwdrd_lock);
 
 	if (len < 0) {

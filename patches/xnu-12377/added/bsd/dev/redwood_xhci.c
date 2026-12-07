@@ -1599,7 +1599,10 @@ verify_static_dma_contig(uint64_t *pa_out)
 static int
 rusb_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
-	return (rxhci_msc_slot != 0u && rxhci_kern.running) ? 0 : ENXIO;
+	lck_mtx_lock(&rxhci_lock);
+	bool ready = (rxhci_msc_slot != 0u && rxhci_kern.running);
+	lck_mtx_unlock(&rxhci_lock);
+	return ready ? 0 : ENXIO;
 }
 
 static int
@@ -1798,6 +1801,18 @@ redwood_xhci_kernel_quiesce(void)
 	if (rxhci_kern.initialized && rxhci_kern.running) {
 		(void)rxhci_halt(&rxhci_kern);
 	}
+}
+
+void
+redwood_xhci_kernel_lock(void)
+{
+	lck_mtx_lock(&rxhci_lock);
+}
+
+void
+redwood_xhci_kernel_unlock(void)
+{
+	lck_mtx_unlock(&rxhci_lock);
 }
 
 const struct rxhci_state *

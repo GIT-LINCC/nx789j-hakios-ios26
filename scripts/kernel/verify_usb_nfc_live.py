@@ -20,8 +20,10 @@ Exit code: 0 = PASS, 1 = FAIL.
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import html
+import io
 import json
 import re
 import shutil
@@ -1944,7 +1946,11 @@ def compute_usbnfc_trend(
         r_prev, r_cur = rows[idx - 1], rows[idx]
         if r_prev["verdict"] != "PASS" and r_cur["verdict"] == "PASS":
             step_imps.append({"code": "VERDICT_RECOVERED", "detail": f"{b_lbl}->{c_lbl}: {r_prev['verdict']}->PASS"})
-        if r_cur["checks_passed"] > r_prev["checks_passed"]:
+        if (
+            r_prev["checks_passed"] is not None
+            and r_cur["checks_passed"] is not None
+            and r_cur["checks_passed"] > r_prev["checks_passed"]
+        ):
             step_imps.append({
                 "code": "ASSERTIONS_EXPANDED",
                 "detail": f"{b_lbl}->{c_lbl}: checks_passed {r_prev['checks_passed']}->{r_cur['checks_passed']}",
@@ -2023,6 +2029,128 @@ def compute_usbnfc_trend(
         "improvements": all_imps,
         "checks": checks,
     }
+
+
+TREND_VALID_INPUT_SCHEMAS = {SCHEMA_VERSION, SERIES_SCHEMA_VERSION, SERIAL_SCHEMA_VERSION}
+
+TREND_CSV_COLUMNS = (
+    "wave",
+    "schema",
+    "verdict",
+    "checks_passed",
+    "assertions_total",
+    "usb2_lpm",
+    "pmic_wr",
+    "nfc_i2c_wr",
+    "com6_com7_intact",
+    "pd_max_w",
+    "pd_caps_count",
+    "pps_pdo_count",
+    "epr_avs_count",
+    "xhci_dma_contig",
+    "xhci_otg_preflight",
+    "thermal_level_max",
+    "cap_ma_min",
+    "batt_c_max",
+)
+
+
+def _natural_wave_sort_key(name: str) -> tuple[tuple[int, Any], ...]:
+    """Natural alphanumeric key so v58_wave6 < v58_wave7 < v58_wave8 < v58_wave10."""
+    parts = re.split(r"(\d+)", name)
+    key: list[tuple[int, Any]] = []
+    for part in parts:
+        if not part:
+            continue
+        if part.isdigit():
+            key.append((0, int(part)))
+        else:
+            key.append((1, part.lower()))
+    return tuple(key)
+
+
+def load_trend_dir(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    """Auto-discover >=2 read-only verdict JSONs in natural wave order (flat *.json or <wave>/usbnfc_verdict.json)."""
+    if not trend_dir.is_dir():
+        raise ValueError(f"--trend-dir not found or not a directory: {trend_dir}")
+    candidates: list[tuple[str, Path]] = []
+    for entry in sorted(trend_dir.iterdir(), key=lambda p: _natural_wave_sort_key(p.name)):
+        if entry.is_file() and entry.suffix.lower() == ".json":
+            if entry.name.lower() == "bundle_manifest.json":
+                continue
+            candidates.append((entry.stem, entry))
+        elif entry.is_dir():
+            vp = entry / "usbnfc_verdict.json"
+            if vp.is_file():
+                candidates.append((entry.name, vp))
+
+    snaps: list[tuple[str, dict[str, Any]]] = []
+    for label, fp in candidates:
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("readonly") is not True:
+            continue
+        if str(obj.get("schema") or "") not in TREND_VALID_INPUT_SCHEMAS:
+            continue
+        snaps.append((label, obj))
+
+    if len(snaps) < 2:
+        raise ValueError(
+            f"--trend-dir {trend_dir} yielded {len(snaps)} valid read-only verdict(s); require >= 2"
+        )
+    return snaps
+
+
+def _csv_cell(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+
+
+def render_trend_csv(verdict_obj: dict[str, Any]) -> str:
+    """Render pure-LF (CR=0) RFC-4180 CSV ledger for multi-wave trends or single/diff verdicts."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    schema = str(verdict_obj.get("schema") or "")
+
+    if schema == TREND_SCHEMA_VERSION and isinstance(verdict_obj.get("rows"), list):
+        writer.writerow(TREND_CSV_COLUMNS)
+        for row in verdict_obj["rows"]:
+            writer.writerow([_csv_cell(row.get(col)) for col in TREND_CSV_COLUMNS])
+    elif isinstance(verdict_obj.get("results"), list) and schema in (
+        TREND_SCHEMA_VERSION,
+        BUNDLE_VERIFY_SCHEMA_VERSION,
+        DIFF_SCHEMA_VERSION,
+    ):
+        cols = ("fixture", "verdict", "matched", "failed_codes")
+        writer.writerow(cols)
+        for item in verdict_obj["results"]:
+            fc = ";".join(str(x) for x in (item.get("failed_codes") or []))
+            writer.writerow([
+                _csv_cell(item.get("fixture")),
+                _csv_cell(item.get("verdict")),
+                _csv_cell(item.get("matched")),
+                _csv_cell(fc),
+            ])
+    elif schema == DIFF_SCHEMA_VERSION and isinstance(verdict_obj.get("metrics"), dict):
+        writer.writerow(TREND_CSV_COLUMNS)
+        for role_key, label_key in (("base", "base_label"), ("cur", "cur_label")):
+            m = verdict_obj["metrics"].get(role_key) or {}
+            row = {"wave": verdict_obj.get(label_key, role_key), **m}
+            writer.writerow([_csv_cell(row.get(col)) for col in TREND_CSV_COLUMNS])
+    else:
+        m = _extract_compare_metrics(verdict_obj)
+        row = {"wave": verdict_obj.get("source", "single"), **m}
+        writer.writerow(TREND_CSV_COLUMNS)
+        writer.writerow([_csv_cell(row.get(col)) for col in TREND_CSV_COLUMNS])
+
+    return buf.getvalue().replace("\r\n", "\n").replace("\r", "\n")
 
 
 def render_report_md(verdict_obj: dict[str, Any]) -> str:
@@ -2514,6 +2642,40 @@ def run_trend_offline_fixture_suite() -> dict[str, Any]:
             "failed_codes": tr["failed_codes"],
             "matched": matched,
         })
+
+    # Natural wave-order directory auto-discovery + pure-LF RFC-4180 CSV ledger check
+    with tempfile.TemporaryDirectory(prefix="usbnfc_trend_dir_ci_") as td:
+        tdir = Path(td)
+        (tdir / "v58_wave10.json").write_bytes((json.dumps(w8) + "\n").encode("utf-8"))
+        (tdir / "v58_wave6.json").write_bytes((json.dumps(w6) + "\n").encode("utf-8"))
+        (tdir / "v58_wave7.json").write_bytes((json.dumps(w7) + "\n").encode("utf-8"))
+        (tdir / "bundle_manifest.json").write_bytes(b'{"schema":"nx789j.usbnfc.bundle.v1","readonly":true}\n')
+        (tdir / "ignored_not_ro.json").write_bytes(b'{"schema":"nx789j.usbnfc.verify.v1","readonly":false}\n')
+        loaded = load_trend_dir(tdir)
+        tr_dir = compute_usbnfc_trend(loaded)
+        csv_txt = render_trend_csv(tr_dir)
+        csv_rows = list(csv.DictReader(io.StringIO(csv_txt)))
+        order_ok = [lbl for lbl, _ in loaded] == ["v58_wave6", "v58_wave7", "v58_wave10"]
+        csv_ok = (
+            "\r" not in csv_txt
+            and len(csv_rows) == 3
+            and [r["wave"] for r in csv_rows] == ["v58_wave6", "v58_wave7", "v58_wave10"]
+            and csv_rows[-1]["xhci_otg_preflight"] == "ready"
+            and csv_rows[-1]["pmic_wr"] == "0"
+        )
+        matched_dir = order_ok and csv_ok and tr_dir["status"] == "IMPROVED" and tr_dir["verdict"] == "PASS"
+        total_assertions += len(tr_dir["checks"]) + len(csv_rows) + 3
+        if not matched_dir:
+            all_ok = False
+        results.append({
+            "fixture": "trend-dir-natural-sort-and-csv",
+            "expected_status": "IMPROVED",
+            "status": tr_dir["status"],
+            "verdict": tr_dir["verdict"] if matched_dir else "FAIL",
+            "failed_codes": [] if matched_dir else ["TREND_DIR_OR_CSV_MISMATCH"],
+            "matched": matched_dir,
+        })
+
     passed = sum(1 for r in results if r["matched"])
     failed = len(results) - passed
     return {
@@ -2560,20 +2722,35 @@ def run_bundle_offline_fixture_suite() -> dict[str, Any]:
 
     with tempfile.TemporaryDirectory(prefix="usbnfc_bundle_ci_") as td:
         root = Path(td)
+        sfix = build_offline_fixtures()
+        tr_3w = compute_usbnfc_trend([
+            ("v58-w6", verify_snapshot(sfix["live-nx789j-v58w6-boot"][0], source="offline-fixture:v58-wave6")),
+            ("v58-w7", verify_snapshot(sfix["live-nx789j-v58w7-6sysctl"][0], source="offline-fixture:v58-wave7")),
+            ("v58-w8", verify_snapshot(sfix["live-nx789j-v58w8-otg-ready"][0], source="offline-fixture:v58-wave8")),
+        ])
         pos_cases = (
-            ("bundle-live-v58w7-pass", verify_snapshot(build_offline_fixtures()["live-nx789j-v58w7-6sysctl"][0], source="offline-fixture:live-nx789j-v58w7-6sysctl")),
-            ("bundle-series-soak-pass", verify_series(build_series_offline_fixtures()["series-thermal-ramp-pass"][0], source="offline-fixture:series-thermal-ramp-pass")),
-            ("bundle-serial-boot-pass", verify_serial_log(build_serial_offline_fixtures()["serial-cold-boot-pass"][0], source="offline-fixture:serial-cold-boot-pass")),
-            ("bundle-diff-compare-pass", run_diff_offline_fixture_suite()),
-            ("bundle-trend-evolution-pass", run_trend_offline_fixture_suite()),
+            ("bundle-live-v58w7-pass", verify_snapshot(sfix["live-nx789j-v58w7-6sysctl"][0], source="offline-fixture:live-nx789j-v58w7-6sysctl"), 4),
+            ("bundle-series-soak-pass", verify_series(build_series_offline_fixtures()["series-thermal-ramp-pass"][0], source="offline-fixture:series-thermal-ramp-pass"), 4),
+            ("bundle-serial-boot-pass", verify_serial_log(build_serial_offline_fixtures()["serial-cold-boot-pass"][0], source="offline-fixture:serial-cold-boot-pass"), 4),
+            ("bundle-diff-compare-pass", run_diff_offline_fixture_suite(), 4),
+            ("bundle-trend-evolution-pass", run_trend_offline_fixture_suite(), 4),
+            ("bundle-trend-csv-signed-pass", tr_3w, 5),
         )
         base_dir = root / "bundle-live-v58w7-pass"
-        for name, obj in pos_cases:
+        trend_csv_dir = root / "bundle-trend-csv-signed-pass"
+        for name, obj, exp_arts in pos_cases:
             bdir = root / name
             export_usbnfc_bundle(obj, bdir, wave_name="v58-bundle-ci")
             vres = verify_usbnfc_bundle(bdir, require_pass=True)
-            total_assertions += vres["checks_total"]
-            matched = vres["verdict"] == "PASS" and vres["checks_passed"] == 7 and vres["checks_failed"] == 0
+            total_assertions += vres["checks_total"] + 1
+            csv_present_ok = (exp_arts != 5) or (bdir / "usbnfc_trend.csv").is_file()
+            matched = (
+                vres["verdict"] == "PASS"
+                and vres["checks_passed"] == 7
+                and vres["checks_failed"] == 0
+                and vres["artifact_count"] == exp_arts
+                and csv_present_ok
+            )
             if not matched:
                 all_ok = False
             results.append({
@@ -2586,31 +2763,34 @@ def run_bundle_offline_fixture_suite() -> dict[str, Any]:
             })
 
         tamper_cases = (
-            ("bundle-tamper-hash",
+            ("bundle-tamper-hash", base_dir,
              lambda d: (d / "usbnfc_report.md").write_bytes((d / "usbnfc_report.md").read_bytes() + b"x"),
              False, False, "sha256sums_and_manifest_verified"),
-            ("bundle-tamper-untracked",
+            ("bundle-tamper-trend-csv", trend_csv_dir,
+             lambda d: (d / "usbnfc_trend.csv").write_bytes((d / "usbnfc_trend.csv").read_bytes() + b"forged,0\n"),
+             False, False, "sha256sums_and_manifest_verified"),
+            ("bundle-tamper-untracked", base_dir,
              lambda d: (d / "rogue.txt").write_bytes(b"untracked\n"),
              False, False, "no_untracked_files_in_bundle"),
-            ("bundle-tamper-crlf",
+            ("bundle-tamper-crlf", base_dir,
              lambda d: (d / "usbnfc_report.md").write_bytes((d / "usbnfc_report.md").read_bytes().replace(b"\n", b"\r\n")),
              True, False, "pure_lf_all_text_artifacts"),
-            ("bundle-tamper-external-url",
+            ("bundle-tamper-external-url", base_dir,
              lambda d: (d / "usbnfc_report.html").write_bytes((d / "usbnfc_report.html").read_bytes().replace(b"</body>", b"<!-- https://cdn.example --></body>")),
              True, False, "html_zero_external_urls_and_scripts"),
-            ("bundle-tamper-script-xss",
+            ("bundle-tamper-script-xss", base_dir,
              lambda d: (d / "usbnfc_report.html").write_bytes((d / "usbnfc_report.html").read_bytes().replace(b"</body>", b"<script>alert(1)</script></body>")),
              True, False, "html_zero_external_urls_and_scripts"),
-            ("bundle-tamper-not-readonly",
+            ("bundle-tamper-not-readonly", base_dir,
              lambda d: (d / "usbnfc_verdict.json").write_bytes((d / "usbnfc_verdict.json").read_bytes().replace(b'"readonly": true', b'"readonly": false')),
              True, False, "json_contracts_parseable_and_readonly"),
-            ("bundle-tamper-safety-gate",
+            ("bundle-tamper-safety-gate", base_dir,
              lambda d: (d / "bundle_manifest.json").write_bytes((d / "bundle_manifest.json").read_bytes().replace(b'"overall_pass": true', b'"overall_pass": false')),
              True, True, "manifest_safety_and_verdict_gate"),
         )
-        for name, mut_fn, resign, req_p, exp_code in tamper_cases:
+        for name, src_dir, mut_fn, resign, req_p, exp_code in tamper_cases:
             tdst = root / name
-            shutil.copytree(base_dir, tdst)
+            shutil.copytree(src_dir, tdst)
             mut_fn(tdst)
             if resign:
                 _resign_dir(tdst)
@@ -2983,7 +3163,11 @@ def export_usbnfc_bundle(
     (bundle_dir / "usbnfc_report.html").write_bytes(html_bytes)
     (bundle_dir / "usbnfc_report.md").write_bytes(md_bytes)
 
-    core_files = ("usbnfc_report.html", "usbnfc_report.md", "usbnfc_verdict.json")
+    core_files: list[str] = ["usbnfc_report.html", "usbnfc_report.md", "usbnfc_verdict.json"]
+    if clean_obj.get("schema") == TREND_SCHEMA_VERSION and isinstance(clean_obj.get("rows"), list):
+        csv_bytes = render_trend_csv(clean_obj).encode("utf-8")
+        (bundle_dir / "usbnfc_trend.csv").write_bytes(csv_bytes)
+        core_files.append("usbnfc_trend.csv")
     artifacts: list[dict[str, Any]] = []
     for rel in sorted(core_files):
         raw = (bundle_dir / rel).read_bytes()
@@ -3039,6 +3223,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--allow-boot-probe", action="store_true", help="Permit explicit nfc_ctl boot probe lines in --serial-log")
     ap.add_argument("--compare", nargs=2, metavar=("BASE", "CUR"), help="Compare two read-only JSON verdicts for cross-wave regressions")
     ap.add_argument("--trend", nargs="+", metavar="JSON", help="Compute multi-wave evolution trend across >=2 read-only verdict JSONs")
+    ap.add_argument("--trend-dir", metavar="DIR", help="Auto-discover >=2 verdict JSONs in DIR (natural wave order) and compute trend")
     ap.add_argument("--max-temp-rise-c", type=float, default=3.0, help="Max peak battery temp rise (C) before --compare flags regression")
     ap.add_argument("--nfc-probe", help="File containing hw.nx789j_nfc_probe")
     ap.add_argument("--usb-drd", help="File containing hw.nx789j_usb_drd_stats")
@@ -3061,6 +3246,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--wave-name", default="latest", help="Wave label recorded in exported bundle_manifest.json")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, require bundle overall_pass=true")
     ap.add_argument("--json-out", help="Optional path to write JSON verdict")
+    ap.add_argument("--csv-out", metavar="PATH", help="Optional path to write pure-LF RFC-4180 CSV ledger")
     ap.add_argument("--report-html", help="Optional path to write offline zero-CDN HTML5 dashboard")
     ap.add_argument("--report-md", help="Optional path to write offline Markdown report")
     args = ap.parse_args(argv)
@@ -3100,6 +3286,10 @@ def main(argv: list[str] | None = None) -> int:
         for p_str in args.trend:
             p = Path(p_str)
             snaps.append((p.stem, json.loads(p.read_text(encoding="utf-8"))))
+        out = compute_usbnfc_trend(snaps, max_temp_rise_c=args.max_temp_rise_c)
+    elif args.trend_dir:
+        is_compare = True
+        snaps = load_trend_dir(Path(args.trend_dir))
         out = compute_usbnfc_trend(snaps, max_temp_rise_c=args.max_temp_rise_c)
     elif args.serial_log:
         log_txt = sys.stdin.read() if args.serial_log == "-" else Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
@@ -3185,6 +3375,8 @@ def main(argv: list[str] | None = None) -> int:
     payload = json.dumps(out, indent=2, sort_keys=False) + "\n"
     if args.json_out:
         Path(args.json_out).write_bytes(payload.encode("utf-8"))
+    if args.csv_out:
+        Path(args.csv_out).write_bytes(render_trend_csv(out).encode("utf-8"))
     if args.report_html:
         Path(args.report_html).write_bytes(render_report_html(out).encode("utf-8"))
     if args.report_md:

@@ -80,20 +80,35 @@ def test_static_redlines():
             f"hw.{node} MUST be strictly read-only (CTLFLAG_RD): {m.group(1)}"
         )
 
-    # Verify rusb_strategy() takes rxhci_lock BEFORE dereferencing rxhci_kern.devs[]
+    # Verify rusb_strategy() and rusb_open() take rxhci_lock BEFORE dereferencing rxhci_kern,
+    # and enforce strict acyclic lock hierarchy: rwdrd_lock -> rxhci_lock (redwood_xhci.c NEVER touches rwdrd_lock)
     xhci_txt = XHCI_C.read_text(encoding="utf-8")
+    assert "rwdrd_lock" not in xhci_txt, "AB-BA risk: redwood_xhci.c MUST NEVER acquire rwdrd_lock"
+    m_open = re.search(r"rusb_open\([^)]*\)\s*\{(.+?)\n\}", xhci_txt, flags=re.S)
+    assert m_open is not None, "Missing rusb_open() in redwood_xhci.c"
+    assert m_open.group(1).index("lck_mtx_lock(&rxhci_lock)") < m_open.group(1).index("rxhci_kern.running"), (
+        "rusb_open() MUST lock rxhci_lock before reading rxhci_kern.running"
+    )
     m_strat = re.search(r"rusb_strategy\(struct buf \*bp\)\s*\{(.+?)\n\}", xhci_txt, flags=re.S)
     assert m_strat is not None, "Missing rusb_strategy() in redwood_xhci.c"
     body = m_strat.group(1)
     assert body.index("lck_mtx_lock(&rxhci_lock)") < body.index("rxhci_kern.devs["), (
         "rusb_strategy() MUST lock rxhci_lock before accessing rxhci_kern.devs[]"
     )
-    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee/GSNPSID/LPM/lock guards, 8x RO sysctls")
+    for fn in ("sysctl_nx789j_usb_drd_stats", "sysctl_nx789j_usb_xhci_stats"):
+        m_fn = re.search(rf"{fn}\([^)]*\)\s*\{{(.+?)\n\}}", drd_txt, flags=re.S)
+        assert m_fn is not None, f"Missing {fn}() in redwood_usb_drd.c"
+        fb = m_fn.group(1)
+        assert fb.index("lck_mtx_lock(&rwdrd_lock)") < fb.index("redwood_xhci_kernel_lock()") < fb.index("redwood_xhci_kernel_unlock()") < fb.index("lck_mtx_unlock(&rwdrd_lock)"), (
+            f"{fn}() MUST obey strict lock hierarchy rwdrd_lock -> rxhci_lock"
+        )
+    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee/GSNPSID/LPM/acyclic-lock guards, 8x RO sysctls")
 
 
 HARNESS_C = r"""
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2260,6 +2275,282 @@ test_wave14_50k_usb_host_class_strict_fuzz(void)
 	    dev_blocks, cfg_binds, gp_decodes, mbr_ok, gpt_ok, pacer_ticks);
 }
 
+/* ==== Wave-15: 4-Thread 50,000-Step Concurrent RO Sysctl + DRD/PD/Thermal Race Stress ==== */
+
+struct w15_shared {
+	pthread_mutex_t drd_lock;   /* Mirrors XNU rwdrd_lock */
+	pthread_mutex_t xhci_lock;  /* Mirrors XNU rxhci_lock (strict DAG: drd_lock -> xhci_lock) */
+	struct mock_drd md;
+	struct rwdrd_ctx ctx;
+	struct rxhci_state hc;
+	uint32_t t0_ops;
+	uint32_t t1_ops;
+	uint32_t t2_ops;
+	uint32_t t3_ops;
+	uint32_t drp_transitions;
+	uint32_t pd_swaps;
+	uint32_t ro_xhci_snaps;
+	uint32_t ro_pd_snaps;
+};
+
+static void *
+w15_thread_drd_hotplug(void *arg)
+{
+	struct w15_shared *sh = (struct w15_shared *)arg;
+	uint64_t rng = 0x5731355430445244ULL;
+	for (uint32_t i = 0u; i < 12500u; i++) {
+		uint32_t r = fuzz_u32(&rng);
+		pthread_mutex_lock(&sh->drd_lock);
+		uint32_t act = r % 5u;
+		if (act == 0u) {
+			enum rwdrd_role pol = (enum rwdrd_role)((r >> 4) % 3u);
+			sh->md.fail_start_host = ((r >> 8) & 15u) == 0u;
+			sh->md.dwc3_gsnpsid = (((r >> 12) & 31u) == 0u) ? 0xffffffffu : 0x5533330au;
+			if (((r >> 18) & 7u) == 0u) sh->md.dwc3_gusb2 |= RWDRD_GUSB2_ENBLSLPM;
+			enum rwdrd_role prev = sh->ctx.current_role;
+			(void)rwdrd_set_policy(&sh->ctx, pol);
+			if (sh->ctx.current_role != prev) {
+				sh->drp_transitions++;
+				assert((sh->md.dwc3_gusb2 & RWDRD_GUSB2_ENBLSLPM) == 0u);
+			}
+			sh->md.fail_start_host = false;
+			sh->md.dwc3_gsnpsid = 0x5533330au;
+			sh->md.dwc3_gusb2 &= ~RWDRD_GUSB2_ENBLSLPM;
+			/* Mirror k_start_host/k_stop_host strict nested lock order: drd_lock -> xhci_lock */
+			pthread_mutex_lock(&sh->xhci_lock);
+			sh->hc.initialized = true;
+			sh->hc.running = (sh->ctx.current_role == RWDRD_ROLE_HOST);
+			sh->hc.halted_clean = !sh->hc.running;
+			sh->hc.msc_readonly = true;
+			sh->hc.max_ports = 2u;
+			sh->hc.devs[0].present = sh->hc.running;
+			sh->hc.devs[0].has_msc = sh->hc.running;
+			sh->hc.devs[0].has_hid = sh->hc.running && ((r & 1u) != 0u);
+			sh->hc.devs[0].has_uac2 = sh->hc.running && ((r & 2u) != 0u);
+			pthread_mutex_unlock(&sh->xhci_lock);
+		} else if (act == 1u) {
+			sh->ctx.battmgr_scope = (int)((r >> 4) % 3u);
+			sh->ctx.battmgr_online = (int)((r >> 8) & 1u);
+			sh->md.gpio61 = (uint32_t)((r >> 9) & 1u);
+			enum rwdrd_role prev = sh->ctx.current_role;
+			(void)rwdrd_eval_auto_role(&sh->ctx);
+			if (sh->ctx.current_role != prev) {
+				sh->drp_transitions++;
+				assert((sh->md.dwc3_gusb2 & RWDRD_GUSB2_ENBLSLPM) == 0u);
+			}
+		} else if (act == 2u) {
+			uint8_t pkt[48];
+			uint32_t plen = (uint32_t)((r >> 4) % sizeof(pkt));
+			for (uint32_t j = 0u; j < plen; j++) pkt[j] = (uint8_t)(fuzz_u32(&rng) & 0xffu);
+			if (plen >= 12u) {
+				uint16_t own = ((r >> 12) & 1u) ? 32779u : 32782u;
+				pkt[0] = (uint8_t)(own & 0xffu); pkt[1] = (uint8_t)(own >> 8);
+				pkt[4] = 1u;
+				pkt[8] = (own == 32779u) ? RWDRD_UCSI_NOTIFY_IND : 0x10u;
+			}
+			rwdrd_pmic_glink_rx(&sh->ctx, pkt, plen);
+		} else if (act == 3u) {
+			assert(!rwdrd_spmi_reg_allowed(0x1eeu, (uint8_t)(r >> 4)));
+			assert(rwdrd_switch_role(&sh->ctx, RWDRD_ROLE_DEVICE) == 0);
+			assert((sh->md.dwc3_gusb2 & RWDRD_GUSB2_ENBLSLPM) == 0u);
+		} else {
+			assert((sh->md.dwc3_gusb2 & RWDRD_GUSB2_ENBLSLPM) == 0u);
+		}
+		assert(sh->ctx.pd.pmic_writes == 0u);
+		if (sh->ctx.current_role == RWDRD_ROLE_DEVICE) {
+			assert(!sh->md.dev_suspended && !sh->md.host_running);
+		} else {
+			assert(sh->ctx.current_role == RWDRD_ROLE_HOST && sh->md.dev_suspended && sh->md.host_running);
+		}
+		sh->t0_ops++;
+		pthread_mutex_unlock(&sh->drd_lock);
+	}
+	return NULL;
+}
+
+static void *
+w15_thread_pd_thermal_churn(void *arg)
+{
+	struct w15_shared *sh = (struct w15_shared *)arg;
+	uint64_t rng = 0x5731355431504454ULL;
+	static const uint32_t epr_5pdo[5] = {
+		(100u << 10) | 300u,
+		(180u << 10) | 300u,
+		(400u << 10) | 500u,
+		(3u << 30) | (0u << 28) | (210u << 17) | (33u << 8) | 100u,
+		(3u << 30) | (1u << 28) | (280u << 17) | (150u << 8) | 140u,
+	};
+	static const uint32_t sdp_1pdo[1] = { (100u << 10) | 50u };
+	static const uint32_t stock_caps[6] = { 13000u, 6000u, 4000u, 2000u, 1000u, 300u };
+
+	for (uint32_t i = 0u; i < 12500u; i++) {
+		uint32_t r = fuzz_u32(&rng);
+		pthread_mutex_lock(&sh->drd_lock);
+		if ((r & 3u) == 0u) {
+			rwpd_ingest_battmgr(&sh->ctx, 1, 8, 6, 5, 28000, 5000, 28000, 5000, 4400, 340, 2, 1);
+			rwpd_ingest_ucsi_pdos(&sh->ctx, epr_5pdo, 5u, true);
+			assert(sh->ctx.pd.epr_active == 1u && sh->ctx.pd.pps_pdo_count == 2u);
+			sh->pd_swaps++;
+		} else if ((r & 3u) == 1u) {
+			rwpd_ingest_battmgr(&sh->ctx, 1, 1, 1, 1, 5000, 500, 5000, 500, 500, 310, 2, 1);
+			rwpd_ingest_ucsi_pdos(&sh->ctx, sdp_1pdo, 1u, true);
+			assert(sh->ctx.pd.epr_active == 0u && sh->ctx.pd.src_pdo_count == 1u);
+			sh->pd_swaps++;
+		} else if ((r & 3u) == 2u) {
+			/* Swap to 5V SPR and inject malformed zero-mV EPR AVS -> must be safely dropped */
+			rwpd_ingest_battmgr(&sh->ctx, 1, 6, 6, 5, 5000, 3000, 5000, 3000, 3000, 315, 1, 1);
+			uint32_t bad[2] = { (3u << 30) | (1u << 28) | 140u, (100u << 10) | 300u };
+			rwpd_ingest_ucsi_pdos(&sh->ctx, bad, 2u, true);
+			assert(sh->ctx.pd.src_pdo_count == 1u && sh->ctx.pd.epr_active == 0u);
+		} else {
+			int32_t on = (int32_t)((r >> 4) & 1u);
+			int32_t mv = on ? (5000 + (int32_t)((r >> 6) % 16000u)) : 0;
+			int32_t ma = on ? (500 + (int32_t)((r >> 18) % 4500u)) : 0;
+			int32_t tdc = -50 + (int32_t)((r >> 22) % 600u);
+			int32_t hlth = (((r >> 12) & 31u) == 0u) ? 2 : 1;
+			rwpd_ingest_battmgr(&sh->ctx, on, on ? 8 : 0, on ? 6 : 0, on ? 5 : 0,
+			    mv, ma, 28000, 5000, 4400, tdc, 2, 1);
+			rwpd_eval_thermal_policy(&sh->ctx.thermal, tdc, hlth, ((r >> 10) & 1u) != 0u,
+			    on != 0, 5000, 4400, ma);
+		}
+		assert(sh->ctx.pd.pmic_writes == 0u && sh->ctx.thermal.pmic_writes == 0u);
+		assert(sh->ctx.pd.src_pdo_count <= RWPD_MAX_PDOS);
+		assert(sh->ctx.pd.pps_pdo_count <= sh->ctx.pd.src_pdo_count);
+		assert(sh->ctx.thermal.level <= RWPD_THERM_CRITICAL);
+		assert(sh->ctx.thermal.target_fcc_ma == stock_caps[sh->ctx.thermal.level] ||
+		       sh->ctx.thermal.target_fcc_ma == 0u);
+		sh->t1_ops++;
+		pthread_mutex_unlock(&sh->drd_lock);
+	}
+	return NULL;
+}
+
+static void *
+w15_thread_ro_sysctl_drd_xhci(void *arg)
+{
+	struct w15_shared *sh = (struct w15_shared *)arg;
+	char dbuf[384], xbuf[384];
+	for (uint32_t i = 0u; i < 12500u; i++) {
+		struct rwdrd_status st;
+		struct rxhci_otg_preflight pf;
+		pthread_mutex_lock(&sh->drd_lock);
+		uint32_t w0 = sh->md.dwc3_wr_cnt, q0 = sh->md.qs_wr_cnt, m0 = sh->md.qmp_wr_cnt;
+		uint32_t p0 = sh->md.spmi_wr_cnt, g0 = sh->md.glink_send_count;
+		int s0 = sh->md.suspend_calls;
+
+		rwdrd_snapshot_status(&sh->ctx, &st);
+		uint32_t lpm = rwdrd_read_usb2_lpm(&sh->ctx);
+
+		/* Exact kernel sysctl_nx789j_usb_{drd,xhci}_stats lock order: drd_lock -> xhci_lock */
+		pthread_mutex_lock(&sh->xhci_lock);
+		uint32_t xnoop = sh->hc.noop_passed;
+		uint32_t xports = sh->hc.max_ports;
+		rwdrd_eval_otg_preflight_ro(&sh->ctx, &sh->hc, true, true, &pf);
+		int nx = rxhci_format_stats(&sh->hc, &pf, xbuf, sizeof(xbuf));
+		pthread_mutex_unlock(&sh->xhci_lock);
+
+		/* HARD REDLINE: strictly zero MMIO/SPMI/GLink writes during RO sysctl snapshot! */
+		assert(sh->md.dwc3_wr_cnt == w0 && sh->md.qs_wr_cnt == q0 && sh->md.qmp_wr_cnt == m0 &&
+		       sh->md.spmi_wr_cnt == p0 && sh->md.glink_send_count == g0 && sh->md.suspend_calls == s0);
+		assert(pf.pmic_writes == 0u && lpm == 0u);
+		sh->ro_xhci_snaps++;
+		sh->t2_ops++;
+		pthread_mutex_unlock(&sh->drd_lock);
+
+		int nd = rwdrd_format_drd_stats(&st, lpm, xnoop, xports, dbuf, sizeof(dbuf));
+		assert(nd > 0 && strlen(dbuf) < sizeof(dbuf) && strstr(dbuf, "usb2_lpm=0") != NULL);
+		assert(nx > 0 && strlen(xbuf) < sizeof(xbuf) && strstr(xbuf, "pmic_wr=0") != NULL);
+	}
+	return NULL;
+}
+
+static void *
+w15_thread_ro_sysctl_pd_and_rusb(void *arg)
+{
+	struct w15_shared *sh = (struct w15_shared *)arg;
+	char pbuf[384], cbuf[384], tbuf[256];
+	for (uint32_t i = 0u; i < 12500u; i++) {
+		/* Part 1: Mirror sysctl_nx789j_usb_pd_{stats,caps} & sysctl_nx789j_chg_thermal (lock -> copy -> unlock -> format) */
+		struct rwpd_telem pd_snap;
+		struct rwpd_thermal_policy th_snap;
+		pthread_mutex_lock(&sh->drd_lock);
+		pd_snap = sh->ctx.pd;
+		th_snap = sh->ctx.thermal;
+		sh->ro_pd_snaps++;
+		sh->t3_ops++;
+		pthread_mutex_unlock(&sh->drd_lock);
+
+		assert(pd_snap.pmic_writes == 0u && th_snap.pmic_writes == 0u);
+		int np = rwpd_format_stats(&pd_snap, pbuf, sizeof(pbuf));
+		int nc = rwpd_format_caps(&pd_snap, cbuf, sizeof(cbuf));
+		int nt = rwpd_format_thermal_policy(&th_snap, tbuf, sizeof(tbuf));
+		assert(np > 0 && strstr(pbuf, "pmic_wr=0") != NULL);
+		assert(nc > 0 && strlen(cbuf) < sizeof(cbuf));
+		assert(nt > 0 && strstr(tbuf, "pmic_wr=0") != NULL);
+
+		/* Part 2: Mirror /dev/rusb0 rusb_open/rusb_strategy acquiring ONLY xhci_lock (NEVER drd_lock!) */
+		pthread_mutex_lock(&sh->xhci_lock);
+		if (sh->hc.initialized) {
+			assert(sh->hc.msc_readonly);
+			if (sh->hc.running) {
+				sh->hc.noop_passed++;
+			}
+		}
+		pthread_mutex_unlock(&sh->xhci_lock);
+	}
+	return NULL;
+}
+
+static void
+test_wave15_50k_4thread_concurrent_sysctl_hotplug_stress(void)
+{
+	struct w15_shared sh;
+	memset(&sh, 0, sizeof(sh));
+	assert(pthread_mutex_init(&sh.drd_lock, NULL) == 0);
+	assert(pthread_mutex_init(&sh.xhci_lock, NULL) == 0);
+
+	sh.md.dwc3_gsnpsid = 0x5533330au;
+	sh.md.dwc3_gctl = RWDRD_GCTL_PRTCAP_DEVICE;
+	sh.md.dwc3_gusb2 = RWDRD_GUSB2_SUSPHY;
+	sh.md.qscratch_hs = RWDRD_QSCRATCH_VBUS_VALID;
+	struct rwdrd_ops ops = {
+		.cookie = &sh.md,
+		.dwc3_rd32 = md_dwc3_rd, .dwc3_wr32 = md_dwc3_wr,
+		.qscratch_rd32 = md_qs_rd, .qscratch_wr32 = md_qs_wr,
+		.qmp_rd32 = md_qmp_rd, .qmp_wr32 = md_qmp_wr,
+		.gpio61_rd = md_g61,
+		.spmi_rptr_rd = md_spmi_rd, .spmi_rptr_wr = md_spmi_wr,
+		.glink_send = md_glink_send,
+		.suspend_device = md_susp, .resume_device = md_res,
+		.start_host = md_sh, .stop_host = md_th,
+	};
+	rwdrd_ctx_init(&sh.ctx, &ops);
+	sh.hc.initialized = true;
+	sh.hc.running = false;
+	sh.hc.halted_clean = true;
+	sh.hc.msc_readonly = true;
+	sh.hc.max_ports = 2u;
+
+	pthread_t th[4];
+	assert(pthread_create(&th[0], NULL, w15_thread_drd_hotplug, &sh) == 0);
+	assert(pthread_create(&th[1], NULL, w15_thread_pd_thermal_churn, &sh) == 0);
+	assert(pthread_create(&th[2], NULL, w15_thread_ro_sysctl_drd_xhci, &sh) == 0);
+	assert(pthread_create(&th[3], NULL, w15_thread_ro_sysctl_pd_and_rusb, &sh) == 0);
+	for (int k = 0; k < 4; k++) {
+		assert(pthread_join(th[k], NULL) == 0);
+	}
+
+	assert(rwdrd_switch_role(&sh.ctx, RWDRD_ROLE_DEVICE) == 0);
+	assert((sh.md.dwc3_gusb2 & RWDRD_GUSB2_ENBLSLPM) == 0u);
+	assert(sh.t0_ops == 12500u && sh.t1_ops == 12500u && sh.t2_ops == 12500u && sh.t3_ops == 12500u);
+	assert(sh.drp_transitions > 500u && sh.pd_swaps > 2000u && sh.ro_xhci_snaps == 12500u && sh.ro_pd_snaps == 12500u);
+	assert(sh.ctx.pd.pmic_writes == 0u && sh.ctx.thermal.pmic_writes == 0u);
+	assert(pthread_mutex_destroy(&sh.xhci_lock) == 0);
+	assert(pthread_mutex_destroy(&sh.drd_lock) == 0);
+	printf("[PASS] Wave-15 50,000-step 4-thread concurrent RO sysctl + DRD/PD/thermal/rusb stress (drp=%u, pd_sw=%u, ro_snaps=%u, 0 deadlock/UB) clean\n",
+	    sh.drp_transitions, sh.pd_swaps, sh.ro_xhci_snaps + sh.ro_pd_snaps);
+}
+
 int main(void)
 {
 	test_xhci_full_stack();
@@ -2275,6 +2566,7 @@ int main(void)
 	test_wave11_otg_preflight_xhci_stats_and_pd_caps();
 	test_wave12_50k_pd_caps_xhci_preflight_fuzz();
 	test_wave14_50k_usb_host_class_strict_fuzz();
+	test_wave15_50k_4thread_concurrent_sysctl_hotplug_stress();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }
@@ -2744,14 +3036,14 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
         j_t = json.loads(r_t.stdout)
         assert j_t["verdict"] == "FAIL" and exp_chk in j_t["failed_codes"], f"Tamper {tname}: {j_t['failed_codes']}"
 
-    # 8d. Wave-13/14: Offline signed bundle (12/12) & multi-wave evolution trend (6/6 + CLI --trend + rc=2 + bundle)
+    # 8d. Wave-13/14/15: Offline signed bundle (14/14) & multi-wave evolution trend (7/7 + CLI --trend/--trend-dir/--csv-out + rc=2 + bundle)
     r_bfix = subprocess.run(
         [sys.executable, str(verify_py), "--offline-fixture", "bundle-all"],
         capture_output=True, text=True, check=True,
     )
     j_bfix = json.loads(r_bfix.stdout)
     assert j_bfix["schema"] == "nx789j.usbnfc.bundle_verify.v1" and j_bfix["readonly"] is True
-    assert j_bfix["verdict"] == "PASS" and j_bfix["fixtures_passed"] == j_bfix["fixtures_total"] == 12
+    assert j_bfix["verdict"] == "PASS" and j_bfix["fixtures_passed"] == j_bfix["fixtures_total"] == 14
 
     r_tfix = subprocess.run(
         [sys.executable, str(verify_py), "--offline-fixture", "trend-all"],
@@ -2759,26 +3051,27 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     )
     j_tfix = json.loads(r_tfix.stdout)
     assert j_tfix["schema"] == "nx789j.usbnfc.trend.v1" and j_tfix["readonly"] is True
-    assert j_tfix["verdict"] == "PASS" and j_tfix["fixtures_passed"] == j_tfix["fixtures_total"] == 6
+    assert j_tfix["verdict"] == "PASS" and j_tfix["fixtures_passed"] == j_tfix["fixtures_total"] == 7
 
-    # CLI --trend across 3 waves (v58-w6 -> v58-w7 -> v58-w8) + zero-CDN HTML/MD + 7/7 signed bundle
+    # CLI --trend across 3 waves (v58-w6 -> v58-w7 -> v58-w8) + zero-CDN HTML/MD + pure-LF CSV + 7/7 signed bundle (5 artifacts incl. usbnfc_trend.csv)
     tw6 = tmpdir / "v58_wave6.json"
     tw7 = tmpdir / "v58_wave7.json"
     tw8 = tmpdir / "v58_wave8.json"
     for fx, dst in (("live-nx789j-v58w6-boot", tw6), ("live-nx789j-v58w7-6sysctl", tw7), ("live-nx789j-v58w8-otg-ready", tw8)):
         rx = subprocess.run([sys.executable, str(verify_py), "--offline-fixture", fx], capture_output=True, text=True, check=True)
         dst.write_text(rx.stdout, encoding="utf-8")
-    tr_html, tr_md, tr_bdir = tmpdir / "trend.html", tmpdir / "trend.md", tmpdir / "trend_bundle"
+    tr_html, tr_md, tr_csv, tr_bdir = tmpdir / "trend.html", tmpdir / "trend.md", tmpdir / "trend.csv", tmpdir / "trend_bundle"
     r_tr = subprocess.run(
         [sys.executable, str(verify_py), "--trend", str(tw6), str(tw7), str(tw8),
-         "--report-html", str(tr_html), "--report-md", str(tr_md),
-         "--wave-name", "v58-wave14", "--export-bundle", str(tr_bdir)],
+         "--csv-out", str(tr_csv), "--report-html", str(tr_html), "--report-md", str(tr_md),
+         "--wave-name", "v58-wave15", "--export-bundle", str(tr_bdir)],
         capture_output=True, text=True, check=True,
     )
     j_tr = json.loads(r_tr.stdout)
     assert j_tr["schema"] == "nx789j.usbnfc.trend.v1" and j_tr["verdict"] == "PASS" and j_tr["status"] == "IMPROVED"
     assert j_tr["waves_total"] == 3 and j_tr["bundle_export"]["self_verify_checks"] == "7/7"
-    assert b"\r" not in tr_html.read_bytes() and b"\r" not in tr_md.read_bytes()
+    assert j_tr["bundle_export"]["artifact_count"] == 5 and (tr_bdir / "usbnfc_trend.csv").is_file()
+    assert b"\r" not in tr_html.read_bytes() and b"\r" not in tr_md.read_bytes() and b"\r" not in tr_csv.read_bytes()
     tr_htxt = tr_html.read_text(encoding="utf-8")
     assert "<svg " in tr_htxt and "Multi-Wave Evolution Chart" in tr_htxt and "http://" not in tr_htxt and "https://" not in tr_htxt
     r_tr_v = subprocess.run(
@@ -2786,6 +3079,69 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
         capture_output=True, text=True, check=True,
     )
     assert json.loads(r_tr_v.stdout)["checks_passed"] == 7
+
+    # 8e. Wave-15: --trend-dir natural wave-order discovery (flat + subdir bundles) + --csv-out RFC-4180 + tamper check + rc=2 regression
+    import csv as _csv, io as _io, shutil as _shutil
+    tdir = tmpdir / "trend_dir_flat"
+    tdir.mkdir()
+    _shutil.copyfile(tw8, tdir / "v58_wave10.json")
+    _shutil.copyfile(tw6, tdir / "v58_wave6.json")
+    _shutil.copyfile(tw7, tdir / "v58_wave7.json")
+    _shutil.copyfile(tw8, tdir / "v58_wave8.json")
+    (tdir / "bundle_manifest.json").write_bytes(b'{"schema":"nx789j.usbnfc.bundle.v1","readonly":true}\n')
+    (tdir / "corrupt.json").write_bytes(b'{bad json\n')
+    (tdir / "not_ro.json").write_bytes(b'{"schema":"nx789j.usbnfc.verify.v1","readonly":false}\n')
+    td_csv = tmpdir / "trend_dir.csv"
+    td_bdir = tmpdir / "trend_dir_bundle"
+    r_tdir = subprocess.run(
+        [sys.executable, str(verify_py), "--trend-dir", str(tdir), "--csv-out", str(td_csv),
+         "--wave-name", "v58-w15-dir", "--export-bundle", str(td_bdir)],
+        capture_output=True, text=True, check=True,
+    )
+    j_tdir = json.loads(r_tdir.stdout)
+    assert j_tdir["schema"] == "nx789j.usbnfc.trend.v1" and j_tdir["verdict"] == "PASS" and j_tdir["status"] == "IMPROVED"
+    assert [r["wave"] for r in j_tdir["rows"]] == ["v58_wave6", "v58_wave7", "v58_wave8", "v58_wave10"]
+    assert j_tdir["bundle_export"]["artifact_count"] == 5 and (td_bdir / "usbnfc_trend.csv").is_file()
+    td_csv_raw = td_csv.read_bytes()
+    assert b"\r" not in td_csv_raw
+    td_csv_rows = list(_csv.DictReader(_io.StringIO(td_csv_raw.decode("utf-8"))))
+    assert len(td_csv_rows) == 4 and [r["wave"] for r in td_csv_rows] == ["v58_wave6", "v58_wave7", "v58_wave8", "v58_wave10"]
+    assert td_csv_rows[-1]["xhci_otg_preflight"] == "ready" and td_csv_rows[-1]["pmic_wr"] == "0"
+    assert (td_bdir / "usbnfc_trend.csv").read_bytes() == td_csv_raw
+
+    # Tampering signed usbnfc_trend.csv MUST fail --verify-bundle!
+    td_tamper = tmpdir / "trend_dir_bundle_tamper"
+    _shutil.copytree(td_bdir, td_tamper)
+    (td_tamper / "usbnfc_trend.csv").write_bytes((td_tamper / "usbnfc_trend.csv").read_bytes() + b"fake,row\n")
+    r_tdt = subprocess.run(
+        [sys.executable, str(verify_py), "--verify-bundle", str(td_tamper), "--require-pass"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_tdt.returncode == 1
+    assert "sha256sums_and_manifest_verified" in json.loads(r_tdt.stdout)["failed_codes"]
+
+    # Subdir bundle auto-discovery (<dir>/<wave>/usbnfc_verdict.json)
+    tdir_sub = tmpdir / "trend_dir_bundles"
+    for wname, src in (("v58_w6", tw6), ("v58_w7", tw7), ("v58_w10", tw8)):
+        sub = tdir_sub / wname
+        sub.mkdir(parents=True)
+        _shutil.copyfile(src, sub / "usbnfc_verdict.json")
+    r_tsub = subprocess.run(
+        [sys.executable, str(verify_py), "--trend-dir", str(tdir_sub)],
+        capture_output=True, text=True, check=True,
+    )
+    j_tsub = json.loads(r_tsub.stdout)
+    assert j_tsub["verdict"] == "PASS" and [r["wave"] for r in j_tsub["rows"]] == ["v58_w6", "v58_w7", "v58_w10"]
+
+    # Regressed --trend-dir (wave11 drops back to w7 power tier) MUST exit rc=2
+    _shutil.copyfile(tw7, tdir / "v58_wave11.json")
+    r_tdir_reg = subprocess.run(
+        [sys.executable, str(verify_py), "--trend-dir", str(tdir)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_tdir_reg.returncode == 2
+    j_tdir_reg = json.loads(r_tdir_reg.stdout)
+    assert j_tdir_reg["status"] == "REGRESSED" and "PD_POWER_TIER_REGRESSION" in j_tdir_reg["failed_codes"]
 
     # Regressed --trend (w8 -> w7 power drop) MUST exit rc=2
     r_tr_reg = subprocess.run(
@@ -2797,10 +3153,10 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     assert j_tr_reg["status"] == "REGRESSED" and "PD_POWER_TIER_REGRESSION" in j_tr_reg["failed_codes"]
 
     print(
-        f"[PASS] verify_usb_nfc_live.py Wave-14 E2E: 19/19 single ({j_fix['assertions_total']}) + "
+        f"[PASS] verify_usb_nfc_live.py Wave-15 E2E: 19/19 single ({j_fix['assertions_total']}) + "
         f"8/8 series ({j_sfix['assertions_total']}) + 10/10 serial ({j_lfix['assertions_total']}) + "
-        f"6/6 diff ({j_dfix['assertions_total']}) + 12/12 bundle ({j_bfix['assertions_total']}) + "
-        f"6/6 trend ({j_tfix['assertions_total']}) + --trend rc=0/rc=2 + 7/7 bundle PASS"
+        f"6/6 diff ({j_dfix['assertions_total']}) + 14/14 bundle ({j_bfix['assertions_total']}) + "
+        f"7/7 trend ({j_tfix['assertions_total']}) + --trend-dir/--csv-out/usbnfc_trend.csv 7/7 bundle PASS"
     )
 
 
@@ -2813,7 +3169,7 @@ def main() -> int:
         exe = tmp / "test_usb_drd_xhci"
         harness.write_text(HARNESS_C, encoding="utf-8")
         cmd = [
-            cc, "-std=gnu11", "-O1", "-g",
+            cc, "-std=gnu11", "-O1", "-g", "-pthread",
             "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
             "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
             "-I", str(XHCI_H.parent),
