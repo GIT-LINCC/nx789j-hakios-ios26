@@ -731,6 +731,9 @@ static int stream_ensure_torch_fd(struct stream *s);
 static bool cam_zoom_prop_step(double raw_zoom, float max_zoom, float *clamped_out, float *anchor_io);
 static bool cam_sanitize_fps_prop(double raw_fps, double *clamped_out);
 static uint64_t cam_ticks_to_ns_safe(uint64_t ticks, uint32_t numer, uint32_t denom);
+static bool stream_torch_backoff_allow(bool want_on);
+static void stream_torch_backoff_record_ok(bool was_on);
+static uint64_t stream_torch_backoff_record_fault(void);
 
 static OSStatus
 stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
@@ -1505,21 +1508,37 @@ torch_set(struct stream *s, CFTypeRef value)
 {
 	double level = 0;
 	uint32_t thousandths;
-	int tfd = stream_ensure_torch_fd(s);
 
-	if (tfd < 0) {
-		return ERR_NOT_AVAILABLE;
-	}
 	if (value == NULL || CFGetTypeID(value) != CFNumberGetTypeID() ||
 	    !CFNumberGetValue(value, kCFNumberDoubleType, &level) || !isfinite(level)) {
 		return ERR_PARAM;
 	}
 	level = level < 0 ? 0 : level > 1 ? 1 : level;
 	thousandths = (uint32_t)(level * 1000 + 0.5);
-	if (write(tfd, &thousandths, sizeof(thousandths)) != (ssize_t)sizeof(thousandths)) {
-		say("the flashlight write failed at %u of 1000", thousandths);
+	bool want_on = (thousandths > 0u);
+	/* Thermal/hardware fault backoff: ON calls cool off exponentially (2s->5s->15s->30s),
+	 * while OFF (thousandths == 0) ALWAYS bypasses backoff immediately. */
+	if (want_on && !stream_torch_backoff_allow(true)) {
 		return ERR_NOT_AVAILABLE;
 	}
+	int tfd = stream_ensure_torch_fd(s);
+	if (tfd < 0) {
+		if (want_on) {
+			(void)stream_torch_backoff_record_fault();
+		}
+		return ERR_NOT_AVAILABLE;
+	}
+	if (write(tfd, &thousandths, sizeof(thousandths)) != (ssize_t)sizeof(thousandths)) {
+		if (want_on) {
+			uint64_t cool_ns = stream_torch_backoff_record_fault();
+			say("the flashlight write failed at %u of 1000 (thermal backoff %llus)",
+			    thousandths, (unsigned long long)(cool_ns / 1000000000ULL));
+		} else {
+			say("the flashlight write failed at %u of 1000", thousandths);
+		}
+		return ERR_NOT_AVAILABLE;
+	}
+	stream_torch_backoff_record_ok(want_on);
 	pthread_mutex_lock(&s->lock);
 	s->torch_level = (float)level;
 	pthread_mutex_unlock(&s->lock);

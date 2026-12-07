@@ -670,6 +670,362 @@ cam_ticks_to_ns_safe(uint64_t ticks, uint32_t numer, uint32_t denom)
 }
 /* REDWOOD_STREAM_W14_LIFECYCLE_END */
 
+/* REDWOOD_STREAM_W15_HARDENING_BEGIN */
+/*
+ * Wave 15 Hot-Path TTL Flag Cache, Portrait 1080p240 Slo-Mo Routing, Global Cross-Stream
+ * Monotonic PTS Floor, Bounded Transient Capture Recovery & Torch/Flash Thermal Backoff Core
+ * (portable C11, zero heap allocations, host dual-compiler ASan+UBSan+TSan testable).
+ */
+#define CAM_TTL_DEFAULT_NS            1000000000ULL /* 1.0 s monotonic TTL (0 per-frame VFS syscalls) */
+#define CAM_TTL_VAL_MASK              0x7FFFFFu     /* 23-bit unsigned payload (0..8388607) */
+#define CAM_TTL_MAX_MS                ((1ULL << 40) - 1000000ULL)
+#define CAM_CAP_REC_MAX_FRAME_RETRIES 3u
+#define CAM_CAP_REC_MAX_REOPENS       2u
+#define CAM_TORCH_BACKOFF_MAX_NS      30000000000ULL /* 30 s exponential thermal cooldown cap */
+
+struct cam_flag_ttl_slot {
+	/* bit 0: valid, bits [1..23]: 23-bit payload, bits [24..63]: 40-bit expiry ms (~34.8 yr) */
+	uint64_t packed;
+};
+
+static bool
+cam_flag_ttl_try_read(const struct cam_flag_ttl_slot *slot, uint64_t now_ns, uint32_t *val_out)
+{
+	if (slot == NULL) {
+		return false;
+	}
+	uint64_t now_ms = now_ns / 1000000ULL;
+	if (now_ms >= CAM_TTL_MAX_MS) {
+		return false;
+	}
+	uint64_t p = __atomic_load_n(&slot->packed, __ATOMIC_ACQUIRE);
+	if ((p & 1ULL) == 0ULL) {
+		return false;
+	}
+	uint64_t exp_ms = p >> 24;
+	if (now_ms >= exp_ms) {
+		return false;
+	}
+	if (val_out != NULL) {
+		*val_out = (uint32_t)((p >> 1) & (uint64_t)CAM_TTL_VAL_MASK);
+	}
+	return true;
+}
+
+static void
+cam_flag_ttl_write(struct cam_flag_ttl_slot *slot, uint64_t now_ns, uint64_t ttl_ns, uint32_t val)
+{
+	if (slot == NULL || ttl_ns == 0ULL) {
+		return;
+	}
+	uint64_t now_ms = now_ns / 1000000ULL;
+	uint64_t ttl_ms = (ttl_ns + 999999ULL) / 1000000ULL;
+	if (ttl_ms == 0ULL) {
+		ttl_ms = 1ULL;
+	}
+	if (now_ms >= CAM_TTL_MAX_MS || ttl_ms > (CAM_TTL_MAX_MS - now_ms)) {
+		return;
+	}
+	uint64_t exp_ms = now_ms + ttl_ms;
+	uint64_t p = (exp_ms << 24) | (((uint64_t)(val & CAM_TTL_VAL_MASK)) << 1) | 1ULL;
+	__atomic_store_n(&slot->packed, p, __ATOMIC_RELEASE);
+}
+
+static uint32_t
+cam_slomo240_hw_mode(int32_t max_out_w, int32_t max_out_h)
+{
+	int32_t w = max_out_w > 0 ? max_out_w : 0;
+	int32_t h = max_out_h > 0 ? max_out_h : 0;
+	int32_t long_edge = w >= h ? w : h;
+	/* Route by long edge so portrait 1080x1920@240fps selects 1080p240 (mode 240),
+	 * while both landscape 1280x720 and portrait 720x1280 select 720p240 (mode 720240). */
+	if (long_edge > 0 && long_edge <= 1280) {
+		return 720240u;
+	}
+	return 240u;
+}
+
+static uint64_t
+cam_pts_monotonic_global_step(uint64_t last_stream_pts, uint64_t *global_floor_io,
+    uint64_t cand_ticks, uint64_t nom_period_ticks, bool *clamped_out)
+{
+	uint64_t min_step = (nom_period_ticks >= 4ULL) ? (nom_period_ticks / 4ULL) : 1ULL;
+	uint64_t gfloor = (global_floor_io != NULL)
+	    ? __atomic_load_n(global_floor_io, __ATOMIC_ACQUIRE) : 0ULL;
+	uint64_t base = last_stream_pts > gfloor ? last_stream_pts : gfloor;
+	uint64_t out = cand_ticks;
+	bool clamped = false;
+	if (base != 0ULL && out <= base) {
+		out = (base <= UINT64_MAX - min_step) ? (base + min_step) : UINT64_MAX;
+		clamped = true;
+	}
+	if (global_floor_io != NULL) {
+		uint64_t cur = gfloor;
+		while (out > cur) {
+			if (__atomic_compare_exchange_n(global_floor_io, &cur, out, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				break;
+			}
+		}
+	}
+	if (clamped_out != NULL) {
+		*clamped_out = clamped;
+	}
+	return out;
+}
+
+enum cam_capture_recovery_action {
+	CAM_CAP_REC_STOP_CLEAN    = 0, /* stream stopping -> silent exit */
+	CAM_CAP_REC_RETRY_FRAME   = 1, /* transient frame fault -> retry CAMIOC_CAPTURE */
+	CAM_CAP_REC_REOPEN_STREAM = 2, /* retries exhausted -> bounded stop+reopen */
+	CAM_CAP_REC_FATAL_ABORT   = 3, /* fatal errno or reopen budget exhausted -> fault */
+};
+
+static enum cam_capture_recovery_action
+cam_capture_recovery_decide(bool stream_active, bool capture_failed, int err_code,
+    uint32_t *consec_fail_io, uint32_t *reopen_cnt_io)
+{
+	if (!stream_active) {
+		return CAM_CAP_REC_STOP_CLEAN;
+	}
+	if (err_code == ENODEV || err_code == ENOTSUP || err_code == EBADF || err_code == ENOMEM) {
+		return CAM_CAP_REC_FATAL_ABORT;
+	}
+	uint32_t fails = (consec_fail_io != NULL) ? (++(*consec_fail_io)) : 1u;
+	bool retryable = capture_failed ||
+	    err_code == EAGAIN || err_code == EINTR || err_code == ETIMEDOUT;
+	if (retryable && fails <= CAM_CAP_REC_MAX_FRAME_RETRIES) {
+		return CAM_CAP_REC_RETRY_FRAME;
+	}
+	uint32_t reopens = (reopen_cnt_io != NULL) ? (*reopen_cnt_io) : CAM_CAP_REC_MAX_REOPENS;
+	if (reopens < CAM_CAP_REC_MAX_REOPENS) {
+		if (reopen_cnt_io != NULL) {
+			*reopen_cnt_io = reopens + 1u;
+		}
+		if (consec_fail_io != NULL) {
+			*consec_fail_io = 0u;
+		}
+		return CAM_CAP_REC_REOPEN_STREAM;
+	}
+	return CAM_CAP_REC_FATAL_ABORT;
+}
+
+struct cam_torch_backoff {
+	uint32_t fault_streak;
+	uint64_t cooldown_until_ns;
+	uint64_t suppressed_on_calls;
+};
+
+static void
+cam_torch_backoff_init(struct cam_torch_backoff *b)
+{
+	if (b != NULL) {
+		memset(b, 0, sizeof(*b));
+	}
+}
+
+/* OFF (want_on == false) ALWAYS bypasses backoff so LED can never stay stuck ON. */
+static bool
+cam_torch_backoff_allow(struct cam_torch_backoff *b, bool want_on, uint64_t now_ns)
+{
+	if (!want_on || b == NULL) {
+		return true;
+	}
+	if (b->cooldown_until_ns != 0ULL && now_ns < b->cooldown_until_ns) {
+		b->suppressed_on_calls++;
+		return false;
+	}
+	return true;
+}
+
+static void
+cam_torch_backoff_record_ok(struct cam_torch_backoff *b, bool was_on)
+{
+	if (b == NULL) {
+		return;
+	}
+	if (was_on) {
+		b->fault_streak = 0u;
+		b->cooldown_until_ns = 0ULL;
+	}
+}
+
+static uint64_t
+cam_torch_backoff_record_fault(struct cam_torch_backoff *b, uint64_t now_ns)
+{
+	static const uint64_t steps_ns[4] = {
+		2000000000ULL,           /* 2 s */
+		5000000000ULL,           /* 5 s */
+		15000000000ULL,          /* 15 s */
+		CAM_TORCH_BACKOFF_MAX_NS /* 30 s */
+	};
+	if (b == NULL) {
+		return steps_ns[0];
+	}
+	uint32_t idx = b->fault_streak > 3u ? 3u : b->fault_streak;
+	if (b->fault_streak < UINT32_MAX) {
+		b->fault_streak++;
+	}
+	uint64_t dur = steps_ns[idx];
+	b->cooldown_until_ns = (now_ns <= UINT64_MAX - dur) ? (now_ns + dur) : UINT64_MAX;
+	return dur;
+}
+/* REDWOOD_STREAM_W15_HARDENING_END */
+
+static uint64_t
+stream_now_ns(void)
+{
+	static mach_timebase_info_data_t tb;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		mach_timebase_info(&tb);
+		if (tb.denom == 0u) {
+			tb.numer = 1u;
+			tb.denom = 1u;
+		}
+	});
+	return cam_ticks_to_ns_safe(mach_absolute_time(), tb.numer, tb.denom);
+}
+
+static uint64_t g_last_delivered_pts_ticks;
+static pthread_mutex_t g_torch_backoff_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct cam_torch_backoff g_torch_backoff;
+static bool g_torch_backoff_inited;
+
+static bool
+stream_torch_backoff_allow(bool want_on)
+{
+	if (!want_on) {
+		return true;
+	}
+	uint64_t now_ns = stream_now_ns();
+	pthread_mutex_lock(&g_torch_backoff_lock);
+	if (!g_torch_backoff_inited) {
+		cam_torch_backoff_init(&g_torch_backoff);
+		g_torch_backoff_inited = true;
+	}
+	bool ok = cam_torch_backoff_allow(&g_torch_backoff, true, now_ns);
+	pthread_mutex_unlock(&g_torch_backoff_lock);
+	return ok;
+}
+
+static void
+stream_torch_backoff_record_ok(bool was_on)
+{
+	if (!was_on) {
+		return;
+	}
+	pthread_mutex_lock(&g_torch_backoff_lock);
+	if (!g_torch_backoff_inited) {
+		cam_torch_backoff_init(&g_torch_backoff);
+		g_torch_backoff_inited = true;
+	}
+	cam_torch_backoff_record_ok(&g_torch_backoff, true);
+	pthread_mutex_unlock(&g_torch_backoff_lock);
+}
+
+static uint64_t
+stream_torch_backoff_record_fault(void)
+{
+	uint64_t now_ns = stream_now_ns();
+	pthread_mutex_lock(&g_torch_backoff_lock);
+	if (!g_torch_backoff_inited) {
+		cam_torch_backoff_init(&g_torch_backoff);
+		g_torch_backoff_inited = true;
+	}
+	uint64_t dur = cam_torch_backoff_record_fault(&g_torch_backoff, now_ns);
+	pthread_mutex_unlock(&g_torch_backoff_lock);
+	return dur;
+}
+
+static struct cam_flag_ttl_slot g_ttl_p010_eis_off;
+static struct cam_flag_ttl_slot g_ttl_zsl_ring;
+static struct cam_flag_ttl_slot g_ttl_pano_active;
+static struct cam_flag_ttl_slot g_ttl_pdaf_off;
+static struct cam_flag_ttl_slot g_ttl_night_longexp;
+static struct cam_flag_ttl_slot g_ttl_photo_60fps;
+static struct cam_flag_ttl_slot g_ttl_portrait_bokeh;
+static struct cam_flag_ttl_slot g_ttl_front_zoom_raw;
+static struct cam_flag_ttl_slot g_ttl_front_zoom_base;
+static struct cam_flag_ttl_slot g_ttl_front_isp_rot;
+static struct cam_flag_ttl_slot g_ttl_udc_glare_off;
+static struct cam_flag_ttl_slot g_ttl_udc_glare;
+static struct cam_flag_ttl_slot g_ttl_udc_dehaze;
+
+static bool
+stream_switch_on_cached(struct cam_flag_ttl_slot *slot, const char *env_name, const char *path)
+{
+	uint64_t now_ns = stream_now_ns();
+	uint32_t cached = 0u;
+	if (cam_flag_ttl_try_read(slot, now_ns, &cached)) {
+		return cached != 0u;
+	}
+	bool on = rigging_switch_on(env_name, path);
+	cam_flag_ttl_write(slot, now_ns, CAM_TTL_DEFAULT_NS, on ? 1u : 0u);
+	return on;
+}
+
+static bool
+stream_switch_default_true_cached(struct cam_flag_ttl_slot *slot, const char *env_name, const char *path)
+{
+	uint64_t now_ns = stream_now_ns();
+	uint32_t cached = 0u;
+	if (cam_flag_ttl_try_read(slot, now_ns, &cached)) {
+		return cached != 0u;
+	}
+	char buf[16];
+	const char *v = rigging_switch_value(env_name, path, buf, sizeof(buf));
+	bool enabled = !(v != NULL && v[0] == '0');
+	cam_flag_ttl_write(slot, now_ns, CAM_TTL_DEFAULT_NS, enabled ? 1u : 0u);
+	return enabled;
+}
+
+static int
+stream_switch_rot_cached(struct cam_flag_ttl_slot *slot, const char *env_name, const char *path)
+{
+	uint64_t now_ns = stream_now_ns();
+	uint32_t cached = 0u;
+	if (cam_flag_ttl_try_read(slot, now_ns, &cached)) {
+		return (int)cached;
+	}
+	char buf[16];
+	const char *rv = rigging_switch_value(env_name, path, buf, sizeof(buf));
+	int rdeg = 90;
+	if (rv != NULL) {
+		int parsed = atoi(rv);
+		if (parsed == 0 || parsed == 90 || parsed == 180 || parsed == 270) {
+			rdeg = parsed;
+		}
+	}
+	cam_flag_ttl_write(slot, now_ns, CAM_TTL_DEFAULT_NS, (uint32_t)rdeg);
+	return rdeg;
+}
+
+static float
+stream_switch_zbase_cached(struct cam_flag_ttl_slot *slot, const char *env_name, const char *path)
+{
+	uint64_t now_ns = stream_now_ns();
+	uint32_t cached_ppm = 0u;
+	if (cam_flag_ttl_try_read(slot, now_ns, &cached_ppm) && cached_ppm >= 1000000u && cached_ppm <= 4000000u) {
+		return (float)cached_ppm * 1e-6f;
+	}
+	float zbase = 1.5854922f;
+	char zbuf[24];
+	const char *zv = rigging_switch_value(env_name, path, zbuf, sizeof(zbuf));
+	if (zv != NULL) {
+		float parsed = strtof(zv, NULL);
+		if (isfinite(parsed) && parsed >= 1.0f && parsed <= 4.0f) {
+			zbase = parsed;
+		}
+	}
+	uint32_t ppm = (uint32_t)lroundf(zbase * 1000000.0f);
+	if (ppm < 1000000u) ppm = 1000000u;
+	if (ppm > 4000000u) ppm = 4000000u;
+	cam_flag_ttl_write(slot, now_ns, CAM_TTL_DEFAULT_NS, ppm);
+	return zbase;
+}
+
 static pthread_mutex_t g_probe_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct cam_probe_cache g_probe_cache;
 static bool g_probe_cache_inited;
@@ -1197,16 +1553,12 @@ stream_udc_stageb_config(bool *enabled_out, bool *force_out, bool *prefer_528_ou
 static bool
 stream_udc_glare_enabled(void)
 {
-	if (rigging_switch_on("REDWOOD_CAM_UDC_GLARE_OFF", "/private/var/tmp/redwood_udc_glare_off")) {
+	if (stream_switch_on_cached(&g_ttl_udc_glare_off,
+	    "REDWOOD_CAM_UDC_GLARE_OFF", "/private/var/tmp/redwood_udc_glare_off")) {
 		return false;
 	}
-	char gbuf[16];
-	const char *gv = rigging_switch_value("REDWOOD_CAM_UDC_GLARE",
-	    "/private/var/tmp/redwood_udc_glare", gbuf, sizeof(gbuf));
-	if (gv != NULL && gv[0] == '0') {
-		return false;
-	}
-	return true;
+	return stream_switch_default_true_cached(&g_ttl_udc_glare,
+	    "REDWOOD_CAM_UDC_GLARE", "/private/var/tmp/redwood_udc_glare");
 }
 
 static void
@@ -1215,10 +1567,8 @@ stream_apply_udc_dehaze(const struct isp *isp, const struct redwood_camera_frame
     uint32_t width, uint32_t height, bool video_range, bool is_still,
     const struct isp_udc_gate_decision *gate_opt, const struct isp_udc_scene_metrics *metrics_opt)
 {
-	char dbuf[16];
-	const char *dv = rigging_switch_value("REDWOOD_UDC_DEHAZE",
-	    "/private/var/tmp/redwood_udc_dehaze", dbuf, sizeof(dbuf));
-	if (dv != NULL && dv[0] == '0') {
+	if (!stream_switch_default_true_cached(&g_ttl_udc_dehaze,
+	    "REDWOOD_UDC_DEHAZE", "/private/var/tmp/redwood_udc_dehaze")) {
 		return;
 	}
 	struct isp_udc_scene_metrics local_m;
@@ -1746,6 +2096,7 @@ struct downscale_job {
 	size_t          dst_ys, dst_uvs;
 	uint32_t        dst_w, dst_h;
 	uint32_t        pieces;
+	bool            p010_eis_off;
 };
 
 static void
@@ -1768,7 +2119,7 @@ downscale_p010_piece(void *context, size_t i)
 	uint32_t first = ((uint32_t)i * rows) & ~1u;
 	uint32_t end = (i + 1u == j->pieces) ? j->dst_h : (((uint32_t)(i + 1u) * rows) & ~1u);
 
-	if (!rigging_switch_on("REDWOOD_P010_EIS_OFF", "/private/var/tmp/redwood_p010_eis_off") &&
+	if (!j->p010_eis_off &&
 	    cam_p010_downscale_slice((const uint16_t *)j->src_y, j->src_ys,
 	        (const uint16_t *)j->src_uv, j->src_uvs, j->src_w, j->src_h,
 	        (uint16_t *)j->dst_y, j->dst_ys, (uint16_t *)j->dst_uv, j->dst_uvs,
@@ -1843,6 +2194,8 @@ deliver_ex(struct stream *s, struct output *out, const struct vid_deliver_snap *
 					.dst_w   = width,
 					.dst_h   = height,
 					.pieces  = height >= 720u ? 4u : 2u,
+					.p010_eis_off = is_p010 && stream_switch_on_cached(&g_ttl_p010_eis_off,
+					    "REDWOOD_P010_EIS_OFF", "/private/var/tmp/redwood_p010_eis_off"),
 				};
 				if (dj.src_y != NULL && dj.src_uv != NULL && dj.dst_y != NULL && dj.dst_uv != NULL) {
 					dispatch_apply_f(dj.pieces,
@@ -1893,9 +2246,9 @@ deliver_ex(struct stream *s, struct output *out, const struct vid_deliver_snap *
 	if (!is_still) {
 		/* Phase M3: Hybrid gyro tracker + opt-in 8-frame ZSL ring & gyro-guided Panorama strip capture */
 		bool want_zsl = snap->want_zsl ||
-		    rigging_switch_on("REDWOOD_ZSL_RING", "/private/var/tmp/redwood_zsl_ring");
+		    stream_switch_on_cached(&g_ttl_zsl_ring, "REDWOOD_ZSL_RING", "/private/var/tmp/redwood_zsl_ring");
 		bool want_pano = snap->want_pano ||
-		    rigging_switch_on("REDWOOD_PANO_ACTIVE", "/private/var/tmp/redwood_pano_active");
+		    stream_switch_on_cached(&g_ttl_pano_active, "REDWOOD_PANO_ACTIVE", "/private/var/tmp/redwood_pano_active");
 		if ((want_zsl || want_pano) && pf != PF_BGRA && out == &s->out[0] &&
 		    (!want_zsl || (width <= 2560u && height <= 1920u))) {
 			static mach_timebase_info_data_t m3_tb;
@@ -2376,6 +2729,7 @@ struct af {
 	struct redwood_camera_eeprom eep;
 	bool            eep_loaded;
 	bool            pd_enabled;
+	bool            pdaf_off;
 	uint8_t         *pd_buf;
 	size_t          pd_buf_cap;
 	float           pd_sign;
@@ -2622,7 +2976,7 @@ af_pdaf_measure(int device, struct af *af, const float window[4], struct pdaf_re
 			    af->eep.pd_gm_w, af->eep.pd_gm_h, af->eep.pd_dcc_w, af->eep.pd_dcc_h, af->eep.pd_dcc_q);
 		}
 	}
-	if (!af->pd_enabled || rigging_switch_on("REDWOOD_PDAF_OFF", "/private/var/tmp/redwood_pdaf_off")) {
+	if (!af->pd_enabled || af->pdaf_off) {
 		return false;
 	}
 	const size_t need = 4096u * 768u * 5u / 4u;
@@ -3541,10 +3895,35 @@ flash_strobe_off(int torch_fd)
 	return write(torch_fd, &dark, sizeof(dark)) == (ssize_t)sizeof(dark);
 }
 
+static void
+flash_restore_ambient(int device, const struct flash_meter *flash, struct isp *isp)
+{
+	if (flash == NULL || isp == NULL || flash->legacy_torch || flash->amb_lines < 4u) {
+		return;
+	}
+	if (device >= 0) {
+		struct redwood_camera_command c;
+		memset(&c, 0, sizeof(c));
+		c.command = REDWOOD_CAMERA_EXPOSURE;
+		c.a = flash->amb_lines;
+		c.b = flash->amb_gain;
+		c.c = flash->amb_vts;
+		(void)write(device, &c, sizeof(c));
+	}
+	memcpy(isp->wb, flash->amb_wb, sizeof(isp->wb));
+	isp->digital = flash->amb_digital;
+	if (flash->amb_drc >= 1.0f) {
+		isp_set_drc_direct(isp, flash->amb_drc);
+	}
+}
+
 static bool
 flash_strobe_fire(int torch_fd, uint32_t mode, uint32_t ma, uint32_t ms, bool *used_legacy)
 {
 	if (torch_fd < 0) {
+		return false;
+	}
+	if (!stream_torch_backoff_allow(true)) {
 		return false;
 	}
 	struct redwood_torch_strobe st = {
@@ -3554,6 +3933,7 @@ flash_strobe_fire(int torch_fd, uint32_t mode, uint32_t ma, uint32_t ms, bool *u
 		.ch_mask = 0u, /* kernel selects SM8750 dual-LED 0x9 */
 	};
 	if (ioctl(torch_fd, TORCHIOC_FLASH_STROBE, &st) == 0) {
+		stream_torch_backoff_record_ok(true);
 		if (used_legacy != NULL) {
 			*used_legacy = false;
 		}
@@ -3562,12 +3942,14 @@ flash_strobe_fire(int torch_fd, uint32_t mode, uint32_t ma, uint32_t ms, bool *u
 	if (errno == ENOTTY) {
 		uint32_t full = 1000u;
 		if (write(torch_fd, &full, sizeof(full)) == (ssize_t)sizeof(full)) {
+			stream_torch_backoff_record_ok(true);
 			if (used_legacy != NULL) {
 				*used_legacy = true;
 			}
 			return true;
 		}
 	}
+	(void)stream_torch_backoff_record_fault();
 	return false;
 }
 
@@ -3629,17 +4011,19 @@ stream_desired_hw_mode(struct stream *s, uint32_t active_mode, bool hold_mode)
 	eff_fps = (max_allowed > 0.0 && max_allowed < max_fps) ? max_allowed : max_fps;
 	if (sensor == 3u) {
 		if (want_night && cur_lux >= 430.0f &&
-		    rigging_switch_on("REDWOOD_NIGHT_LONGEXP", "/private/var/tmp/redwood_night_longexp")) {
+		    stream_switch_on_cached(&g_ttl_night_longexp,
+		        "REDWOOD_NIGHT_LONGEXP", "/private/var/tmp/redwood_night_longexp")) {
 			return 6u; /* OV50D40 Mode 2 Night UW 6fps long-exposure */
 		}
 		return eff_fps > 35.0 ? 60u : 0u;
 	}
 	if (want_night && cur_lux >= 430.0f &&
-	    rigging_switch_on("REDWOOD_NIGHT_LONGEXP", "/private/var/tmp/redwood_night_longexp")) {
+	    stream_switch_on_cached(&g_ttl_night_longexp,
+	        "REDWOOD_NIGHT_LONGEXP", "/private/var/tmp/redwood_night_longexp")) {
 		return 10u; /* OV50E40 Mode 3 Night Wide 10fps long-exposure */
 	}
 	if (eff_fps > 130.0) {
-		return (max_out_w > 0 && max_out_w <= 1280) ? 720240u : 240u;
+		return cam_slomo240_hw_mode(max_out_w, max_out_h);
 	}
 	if (eff_fps > 65.0) {
 		return 120u;
@@ -3657,7 +4041,8 @@ stream_desired_hw_mode(struct stream *s, uint32_t active_mode, bool hold_mode)
 		return 200u;
 	}
 	/* Optional 60fps 12MP Photo viewfinder via OV50E40 mode 2 (4096x3072@60fps + 2PD PDAF, fll_min=3128) */
-	if (rigging_switch_on("REDWOOD_PHOTO_60FPS", "/private/var/tmp/redwood_photo_60fps")) {
+	if (stream_switch_on_cached(&g_ttl_photo_60fps,
+	    "REDWOOD_PHOTO_60FPS", "/private/var/tmp/redwood_photo_60fps")) {
 		return 4060u;
 	}
 	return 0u;
@@ -3881,17 +4266,6 @@ struct cam_warm_state {
 
 static pthread_mutex_t g_cam_warm_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct cam_warm_state g_cam_warm_cache[4];
-
-static uint64_t
-stream_now_ns(void)
-{
-	static mach_timebase_info_data_t tb;
-	if (tb.denom == 0) {
-		mach_timebase_info(&tb);
-	}
-	uint64_t t = mach_absolute_time();
-	return (t / tb.denom) * tb.numer + ((t % tb.denom) * tb.numer) / tb.denom;
-}
 
 static void
 cam_warm_save(uint32_t sensor, uint32_t active_mode, const struct redwood_camera_frame *f,
@@ -4296,7 +4670,8 @@ worker(void *context)
 		pthread_mutex_unlock(&s->lock);
 		return NULL;
 	}
-	unsigned consecutive_failures = 0;
+	uint32_t consecutive_failures = 0u;
+	uint32_t capture_reopens = 0u;
 	mach_timebase_info_data_t tb;
 	uint64_t got = 0, pace_from = 0, longest = 0, work = 0, rendering = 0;
 	uint32_t pace_frames = 0, skipped = 0, last_sequence = 0;
@@ -4401,12 +4776,20 @@ worker(void *context)
 			pthread_mutex_unlock(&s->lock);
 			isp_spectra_shutdown();
 			camera_native_stop(device);
-			device = camera_native_open_mode(s->camera->sensor, want_mode, &next_prof);
+			uint32_t next_mode = want_mode;
+			device = camera_native_open_mode(s->camera->sensor, next_mode, &next_prof);
 			if (device < 0) {
-				say("mode switch %u -> %u failed (%s)", active_mode, want_mode, strerror(errno));
-				break;
+				int sw_err = errno;
+				say("mode switch %u -> %u failed (%s); falling back to mode %u",
+				    active_mode, want_mode, strerror(sw_err), active_mode);
+				next_mode = active_mode;
+				device = camera_native_open_mode(s->camera->sensor, next_mode, &next_prof);
+				if (device < 0) {
+					say("mode switch fallback reopen %u failed (%s)", next_mode, strerror(errno));
+					break;
+				}
 			}
-			active_mode = want_mode;
+			active_mode = next_mode;
 			profile = next_prof;
 			bytes = sizeof(struct redwood_camera_frame) + (size_t)profile.stride * profile.height;
 			if (bytes > bytes_cap) {
@@ -4417,6 +4800,9 @@ worker(void *context)
 				buffer = nb;
 				bytes_cap = bytes;
 			}
+			consecutive_failures = 0u;
+			capture_reopens = 0u;
+			got = 0ULL;
 			last_sequence = 0;
 			have_last_warm_frame = false;
 			isp.ae_wait = 0;
@@ -4476,9 +4862,18 @@ worker(void *context)
 		uint64_t asked = mach_absolute_time();
 
 		if (camera_native_frame(device, &profile, buffer, bytes, &capture) < 0) {
-			if (capture.state == REDWOOD_CAM_CAPTURE_FAILED && ++consecutive_failures <= 3) {
-				say("transient capture error (%u/3): state %u flags %#x error %u (%s)",
-				    consecutive_failures, capture.state, capture.flags, capture.error, strerror(errno));
+			int cap_err = errno;
+			bool still_active = (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_ACTIVE);
+			enum cam_capture_recovery_action rec = cam_capture_recovery_decide(
+			    still_active, capture.state == REDWOOD_CAM_CAPTURE_FAILED, cap_err,
+			    &consecutive_failures, &capture_reopens);
+			if (rec == CAM_CAP_REC_STOP_CLEAN) {
+				break;
+			}
+			if (rec == CAM_CAP_REC_RETRY_FRAME) {
+				say("transient capture error (%u/%u): state %u flags %#x error %u (%s)",
+				    consecutive_failures, CAM_CAP_REC_MAX_FRAME_RETRIES,
+				    capture.state, capture.flags, capture.error, strerror(cap_err));
 				af.at = 0;
 				af.settled = false;
 				af.lock_after = false;
@@ -4495,11 +4890,57 @@ worker(void *context)
 				af.steady = 0;
 				continue;
 			}
+			if (rec == CAM_CAP_REC_REOPEN_STREAM) {
+				struct redwood_camera_profile rec_prof;
+				say("capture recovery reopen (%u/%u) s%u mode %u: state %u flags %#x error %u (%s)",
+				    capture_reopens, CAM_CAP_REC_MAX_REOPENS, s->camera->sensor, active_mode,
+				    capture.state, capture.flags, capture.error, strerror(cap_err));
+				pthread_mutex_lock(&s->lock);
+				for (int oi = 0; oi < OUTPUTS; oi++) {
+					let_go(&s->out[oi]);
+				}
+				pthread_mutex_unlock(&s->lock);
+				isp_spectra_shutdown();
+				camera_native_stop(device);
+				device = camera_native_open_mode(s->camera->sensor, active_mode, &rec_prof);
+				if (device < 0) {
+					say("capture recovery reopen failed (%s)", strerror(errno));
+					break;
+				}
+				profile = rec_prof;
+				size_t need_bytes = sizeof(struct redwood_camera_frame) +
+				    (size_t)profile.stride * profile.height;
+				if (need_bytes > bytes_cap) {
+					uint8_t *nb = realloc(buffer, need_bytes);
+					if (nb == NULL) {
+						break;
+					}
+					buffer = nb;
+					bytes_cap = need_bytes;
+				}
+				bytes = need_bytes;
+				got = 0ULL;
+				last_sequence = 0u;
+				have_last_warm_frame = false;
+				applied_ois_mode = -1;
+				isp_eis_reset(&eis);
+				isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, eis_default_ro);
+				isp_av_sync_reset(&av_sync,
+				    profile.fps_milli > 0u ? (1000000000000ULL / profile.fps_milli) : 33333333ULL,
+				    2000000LL);
+				af.at = 0;
+				af.settled = false;
+				af.state = AF_WAIT_AE;
+				af.ae_wait_frames = 0;
+				af.pdaf_stale_wait = 0;
+				continue;
+			}
 			say("capture failed: state %u flags %#x error %u (%s)", capture.state, capture.flags,
-			    capture.error, strerror(errno));
+			    capture.error, strerror(cap_err));
 			break;
 		}
-		consecutive_failures = 0;
+		consecutive_failures = 0u;
+		capture_reopens = 0u;
 
 		const struct redwood_camera_frame *f = (const void *)buffer;
 		uint64_t now = mach_absolute_time();
@@ -4507,11 +4948,11 @@ worker(void *context)
 		if (got != 0 && now - got > longest) {
 			longest = now - got;
 		}
-		if (got != 0 && (now - got) * tb.numer / tb.denom > 200000000ull) {
+		if (got != 0 && stream_ticks_to_ns(now - got, tb) > 200000000ull) {
 			say("frame %llu came %.0f ms after the one before: %.0f ms of it waiting for it",
 			    (unsigned long long)f->sequence,
-			    (now - got) * (double)tb.numer / tb.denom / 1e6,
-			    (now - asked) * (double)tb.numer / tb.denom / 1e6);
+			    (double)stream_ticks_to_ns(now - got, tb) / 1e6,
+			    (double)stream_ticks_to_ns(now - asked, tb) / 1e6);
 		}
 		if (last_sequence != 0 && f->sequence > last_sequence + 1) {
 			skipped += (uint32_t)(f->sequence - last_sequence - 1);
@@ -4582,9 +5023,12 @@ worker(void *context)
 		}
 		isp.night_mode = night_on;
 		isp.portrait_mode = portrait_on ||
-		    rigging_switch_on("REDWOOD_PORTRAIT_BOKEH", "/private/var/tmp/redwood_portrait_bokeh");
+		    stream_switch_on_cached(&g_ttl_portrait_bokeh,
+		        "REDWOOD_PORTRAIT_BOKEH", "/private/var/tmp/redwood_portrait_bokeh");
 		isp.focus_cx = cur_fcx;
 		isp.focus_cy = cur_fcy;
+		af.pdaf_off = stream_switch_on_cached(&g_ttl_pdaf_off,
+		    "REDWOOD_PDAF_OFF", "/private/var/tmp/redwood_pdaf_off");
 
 		/* Phase V3 Pillar 4: 4K30/60 bounded-drift A/V PTS lock (<= 2 ms against hardware wall clock) */
 		uint64_t raw_pts_ticks = f->time != 0 ? f->time : now;
@@ -4619,10 +5063,11 @@ worker(void *context)
 		/* Steady-state 3A rate: run every frame during cold startup (frames < 8), sensor switch,
 		 * active flash metering, or active AE convergence; decimate to ~15 Hz once settled so
 		 * 1x Photo & 4K/60fps preview hold 0-drop frame pacing with <1.5 ms amortized 3A cost. */
-		bool a3_warmup = (s->frames < 8u) || sensor_changed || flash_busy ||
+		uint64_t pre_frames = __atomic_load_n(&s->frames, __ATOMIC_RELAXED);
+		bool a3_warmup = (pre_frames < 8u) || sensor_changed || flash_busy ||
 		    (isp.ae_wait > 0u) || (isp.ae_settle > 0u);
 		uint32_t a3_div = a3_warmup ? hfr_div : (hfr_div * 2u);
-		bool run_3a = !in_mfnr_burst && (s->frames == 0 || (s->frames % a3_div) == 0 || sensor_changed || flash_busy);
+		bool run_3a = !in_mfnr_burst && (pre_frames == 0 || (pre_frames % a3_div) == 0 || sensor_changed || flash_busy);
 		bool photo_60fps_dyn = (active_mode == 4060u && max_fps_cur <= 35.0);
 		if (!photo_60fps_dyn) {
 			auto_fps.lowlight_30fps = false;
@@ -4894,18 +5339,12 @@ worker(void *context)
 		(void)zoom_hold_isz;
 		{
 			bool front_raw_zoom = (s->camera->sensor == 2u) &&
-			    rigging_switch_on("REDWOOD_FRONT_ZOOM_RAW", "/private/var/tmp/redwood_front_zoom_raw");
+			    stream_switch_on_cached(&g_ttl_front_zoom_raw,
+			        "REDWOOD_FRONT_ZOOM_RAW", "/private/var/tmp/redwood_front_zoom_raw");
 			float front_zbase = 1.5854922f;
 			if (s->camera->sensor == 2u && !front_raw_zoom) {
-				char zbuf[24];
-				const char *zv = rigging_switch_value("REDWOOD_FRONT_ZOOM_BASE",
-				    "/private/var/tmp/redwood_front_zoom_base", zbuf, sizeof(zbuf));
-				if (zv != NULL) {
-					float parsed = strtof(zv, NULL);
-					if (isfinite(parsed) && parsed >= 1.0f && parsed <= 4.0f) {
-						front_zbase = parsed;
-					}
-				}
+				front_zbase = stream_switch_zbase_cached(&g_ttl_front_zoom_base,
+				    "REDWOOD_FRONT_ZOOM_BASE", "/private/var/tmp/redwood_front_zoom_base");
 			}
 			isp.zoom = stream_normalize_front_zoom(s->camera->sensor, frame_zoom, front_raw_zoom, front_zbase);
 		}
@@ -4948,16 +5387,8 @@ worker(void *context)
 			/* On V53 (iPhone18,1), FrontSuperWide uses RotationDegrees=0 (square sensor
 			 * convention) while NX789J OV16A1Q is physically mounted at 270 deg landscape.
 			 * Rotate in ISP so preview, stills, and video are all upright portrait. */
-			char rbuf[16];
-			const char *rv = rigging_switch_value("REDWOOD_FRONT_ISP_ROT",
-			    "/private/var/tmp/redwood_front_isp_rot", rbuf, sizeof(rbuf));
-			int rdeg = 90;
-			if (rv != NULL) {
-				int parsed = atoi(rv);
-				if (parsed == 0 || parsed == 90 || parsed == 180 || parsed == 270) {
-					rdeg = parsed;
-				}
-			}
+			int rdeg = stream_switch_rot_cached(&g_ttl_front_isp_rot,
+			    "REDWOOD_FRONT_ISP_ROT", "/private/var/tmp/redwood_front_isp_rot");
 			if (rdeg == 180) {
 				isp.turned = !isp.turned;
 			} else {
@@ -5002,7 +5433,7 @@ worker(void *context)
 		video_rec = s->video_recording;
 		focus_cmdid = s->focus_cmdid;
 		bool want_still_pd_check = (!in_mfnr_burst && s->stills_wanted > 0 && !s->still_af_retried &&
-		    !s->still_flash_wanted && !s->still_redeye_wanted && s->frames >= 4u);
+		    !s->still_flash_wanted && !s->still_redeye_wanted && pre_frames >= 4u);
 		memcpy(af_win, s->af_window, sizeof(af_win));
 		pthread_mutex_unlock(&s->lock);
 		af.video_recording = video_rec;
@@ -5126,11 +5557,11 @@ worker(void *context)
 				}
 			}
 		}
-		if (!in_mfnr_burst && !flash_busy && s->frames >= 5u &&
+		if (!in_mfnr_burst && !flash_busy && pre_frames >= 5u &&
 		    f->exposure_lines > 0u && f->gain > 0u) {
 			last_warm_frame = *f;
 			have_last_warm_frame = true;
-			if ((s->frames % 5u) == 0u) {
+			if ((pre_frames % 5u) == 0u) {
 				cam_warm_save(f->sensor, active_mode, f, &isp, lux, cct, &af,
 				    auto_fps.lowlight_30fps);
 			}
@@ -5138,7 +5569,8 @@ worker(void *context)
 		mark[3] = mach_absolute_time();
 		uint64_t cur_frames = __atomic_add_fetch(&s->frames, 1ULL, __ATOMIC_RELAXED);
 
-		/* Strictly monotonic wall-clock-locked timestamp (<= 2 ms drift) for AVAssetWriter / CoreAudio */
+		/* Strictly monotonic wall-clock-locked timestamp (<= 2 ms drift) across both
+		 * single-stream and front<->rear<->UW hot-switches for AVAssetWriter / CoreAudio */
 		uint64_t pts_ticks = stream_ns_to_ticks(synced_pts_ns, tb);
 		if (pts_ticks == 0) {
 			pts_ticks = raw_pts_ticks;
@@ -5146,7 +5578,10 @@ worker(void *context)
 		uint64_t nom_period_ticks = stream_ns_to_ticks(nom_period_ns, tb);
 		uint64_t pre_clamp_pts = pts_ticks;
 		pts_ticks = stream_monotonic_pts_ticks(last_pts_ticks, pts_ticks, nom_period_ticks);
-		bool pts_was_clamped = (pts_ticks != pre_clamp_pts);
+		bool global_clamped = false;
+		pts_ticks = cam_pts_monotonic_global_step(last_pts_ticks, &g_last_delivered_pts_ticks,
+		    pts_ticks, nom_period_ticks, &global_clamped);
+		bool pts_was_clamped = (pts_ticks != pre_clamp_pts) || global_clamped;
 		last_pts_ticks = pts_ticks;
 		uint64_t tl_pts_ticks = tl.active ? stream_ns_to_ticks(tl_pts_ns, tb) : pts_ticks;
 
@@ -5256,11 +5691,16 @@ worker(void *context)
 						say("still flash MAIN-FLASH fired (600mA dual-LED, 300ms hw-timer, echoed=%u)",
 						    echoed ? 1u : 0u);
 					} else {
-						/* Fallback: release still immediately if strobe fails */
+						/* Restore ambient exposure/WB/DRC so sensor never stays stuck dark after
+						 * PRE-FLASH metering when MAIN-FLASH trips thermal/hardware fault. */
+						flash_restore_ambient(device, &flash, &isp);
 						flash.state = FLASH_ST_IDLE;
 						isp.flash_on = false;
+						isp.led_sensitivity = 0.0f;
 						s->flash_lit = false;
+						s->still_flash_wanted = false;
 						hold_still = false;
+						say("still flash MAIN-FLASH failed; restored ambient exposure/WB and releasing still");
 					}
 				}
 			} else if (flash.state == FLASH_ST_MAIN_FIRE) {
@@ -5280,7 +5720,7 @@ worker(void *context)
 			 * trigger ONE fast +/-6 DAC 3-point micro-CDAF polish (<=60ms) before starting the 5F burst.
 			 */
 			bool wait_af = (f->focus != REDWOOD_CAMERA_NO_FOCUS && !af_locked && (!af.settled || af_searching));
-			bool wait_ae = (s->frames < 4u);
+			bool wait_ae = (cur_frames < 4u);
 			if (pre_pd_moved) {
 				s->still_af_retried = true;
 			}
@@ -5302,7 +5742,7 @@ worker(void *context)
 			} else if ((wait_af || wait_ae) && s->still_wait_frames < 45u) {
 				if (s->still_wait_frames == 0u) {
 					say("still capture waiting for focus/AE lock (frame=%llu focus=%u settled=%u searching=%u)",
-					    (unsigned long long)s->frames, af.at, af.settled ? 1u : 0u, af_searching ? 1u : 0u);
+					    (unsigned long long)cur_frames, af.at, af.settled ? 1u : 0u, af_searching ? 1u : 0u);
 				}
 				s->still_wait_frames++;
 				hold_still = true;
@@ -5350,7 +5790,7 @@ worker(void *context)
 		struct vid_deliver_snap vid_snaps[OUTPUTS];
 		int vid_count = 0;
 
-		for (int i = 0; s->state == CAM_STREAM_ACTIVE && i < OUTPUTS; i++) {
+		for (int i = 0; __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_ACTIVE && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
 
 			if (strcmp(out->name, "Depth") == 0 || strcmp(out->name, "IntermediateTap") == 0) {
@@ -5461,7 +5901,8 @@ worker(void *context)
 			struct output *out = &s->out[out_i];
 			/* In Time-Lapse mode, decimate PrimaryScaler (recording encoder) on adaptive cadence
 			 * with synthesized 30fps PTS while keeping SecondaryScaler viewfinder live. */
-			bool emit_this = (s->state == CAM_STREAM_ACTIVE) && !(tl.active && out_i == 0 && !tl_emit);
+			bool emit_this = (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_ACTIVE) &&
+			    !(tl.active && out_i == 0 && !tl_emit);
 			if (emit_this) {
 				uint64_t out_pts = (tl.active && out_i == 0) ? tl_pts_ticks : pts_ticks;
 				out->tnr.af_moving = af_searching;
@@ -5507,7 +5948,8 @@ worker(void *context)
 			uint32_t mon_fps = profile.fps_milli >= 1000u ? ((profile.fps_milli + 500u) / 1000u) : 30u;
 			enum cam_color_tag_mode mon_ctag = cam_select_color_tag_mode(mon_pf, color_space_snap,
 			    camera_hdr10_enabled());
-			uint64_t cur_ref = s->out[0].refused + s->out[1].refused;
+			uint64_t cur_ref = __atomic_load_n(&s->out[0].refused, __ATOMIC_RELAXED) +
+			    __atomic_load_n(&s->out[1].refused, __ATOMIC_RELAXED);
 			uint64_t ref_delta = cur_ref >= pacing_prev_refused ? (cur_ref - pacing_prev_refused) : 0ULL;
 			pacing_prev_refused = cur_ref;
 			cam_pacing_mon_step(&pacing_mon, f->sequence, stream_ticks_to_ns(pts_ticks, tb),
@@ -5719,19 +6161,7 @@ worker(void *context)
 				if (s->flash_lit && s->torch >= 0) {
 					(void)flash_strobe_off(s->torch);
 					say("still flash extinguished after photograph (led_sens=%.2f)", flash.led_sens);
-					if (!flash.legacy_torch && flash.amb_lines >= 4u) {
-						memset(&c, 0, sizeof(c));
-						c.command = REDWOOD_CAMERA_EXPOSURE;
-						c.a = flash.amb_lines;
-						c.b = flash.amb_gain;
-						c.c = flash.amb_vts;
-						(void)write(device, &c, sizeof(c));
-						memcpy(isp.wb, flash.amb_wb, sizeof(isp.wb));
-						isp.digital = flash.amb_digital;
-						if (flash.amb_drc >= 1.0f) {
-							isp_set_drc_direct(&isp, flash.amb_drc);
-						}
-					}
+					flash_restore_ambient(device, &flash, &isp);
 				}
 				flash.state = FLASH_ST_IDLE;
 				isp.flash_on = false;
@@ -5763,12 +6193,14 @@ worker(void *context)
 		if (metadata != NULL) {
 			CFRelease(metadata);
 		}
-		work += mach_absolute_time() - got;
-		if ((mach_absolute_time() - got) * tb.numer / tb.denom > 150000000ull) {
+		uint64_t work_ticks = mach_absolute_time() - got;
+		work += work_ticks;
+		if (stream_ticks_to_ns(work_ticks, tb) > 150000000ull) {
 			double ms = (double)tb.numer / tb.denom / 1e6;
 
 			say("frame %llu took %.0f ms here: measuring %.0f, tuning %.0f, AE %.0f, focus %.0f, giving pictures %.0f",
-			    (unsigned long long)f->sequence, (mach_absolute_time() - got) * ms, (mark[0] - got) * ms,
+			    (unsigned long long)f->sequence, (double)stream_ticks_to_ns(work_ticks, tb) / 1e6,
+			    (mark[0] - got) * ms,
 			    (mark[1] - mark[0]) * ms, (mark[2] - mark[1]) * ms, (mark[3] - mark[2]) * ms,
 			    (mark[4] - render_from) * ms);
 		}
@@ -5823,6 +6255,10 @@ worker(void *context)
 	free(bg_grid);
 	cam3ad_client_close(&cam3ad);
 	free(buffer);
+	if (flash.state != FLASH_ST_IDLE && device >= 0) {
+		flash_restore_ambient(device, &flash, &isp);
+		flash.state = FLASH_ST_IDLE;
+	}
 	isp_destroy(&isp);
 	isp_spectra_shutdown();
 	camera_native_stop(device);

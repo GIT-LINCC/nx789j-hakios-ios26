@@ -349,10 +349,12 @@ build_v53_stream_formats_cached(uint32_t sensor_role, uint32_t native_w, uint32_
     uint32_t fps_milli, double field_of_view)
 {
 	double fps = fps_milli > 0u ? (double)fps_milli / 1000.0 : 30.0;
-	int32_t fov_centi = (int32_t)(field_of_view * 100.0 + 0.5);
+	double safe_fov = (isfinite(field_of_view) && field_of_view > 1.0 && field_of_view < 180.0)
+	    ? field_of_view : 69.4;
+	int32_t fov_centi = (int32_t)(safe_fov * 100.0 + 0.5);
 
 	if (sensor_role >= 4u) {
-		return build_v53_stream_formats(sensor_role, native_w, native_h, fps, field_of_view);
+		return build_v53_stream_formats(sensor_role, native_w, native_h, fps, safe_fov);
 	}
 	pthread_mutex_lock(&g_v53_formats_cache_lock);
 	struct v53_formats_cache_slot *slot = &g_v53_formats_cache[sensor_role];
@@ -365,7 +367,7 @@ build_v53_stream_formats_cached(uint32_t sensor_role, uint32_t native_w, uint32_
 	}
 	pthread_mutex_unlock(&g_v53_formats_cache_lock);
 
-	CFArrayRef built = build_v53_stream_formats(sensor_role, native_w, native_h, fps, field_of_view);
+	CFArrayRef built = build_v53_stream_formats(sensor_role, native_w, native_h, fps, safe_fov);
 	if (built == NULL) {
 		return NULL;
 	}

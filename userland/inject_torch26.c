@@ -1748,6 +1748,8 @@ say(const char *format, ...)
  * and return a single static compile-time CFSTR("config") -> CFSTR("/redwood/lib/vcp_hevc.cfg")
  * pair (both non-tagged, world-readable inside cameracaptured's sandbox -> 3.7x faster, ~31 fps).
  */
+static int g_vcp_cfg_state; /* 0=unknown, 1=present, -1=absent */
+
 static CFDictionaryRef
 redwood_vcp_prefs_dict(void)
 {
@@ -1755,17 +1757,39 @@ redwood_vcp_prefs_dict(void)
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 	pthread_mutex_lock(&lock);
-	if (cached == NULL && access(REDWOOD_VCP_HEVC_CFG_PATH, R_OK) == 0) {
-		const void *k = CFSTR("config");
-		const void *v = CFSTR(REDWOOD_VCP_HEVC_CFG_PATH);
+	if (__atomic_load_n(&g_vcp_cfg_state, __ATOMIC_RELAXED) == 0) {
+		if (access(REDWOOD_VCP_HEVC_CFG_PATH, R_OK) == 0) {
+			const void *k = CFSTR("config");
+			const void *v = CFSTR(REDWOOD_VCP_HEVC_CFG_PATH);
 
-		cached = CFDictionaryCreate(kCFAllocatorDefault, &k, &v, 1,
-		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-		say("redwood: media: VCPHEVC config active (%s)\n", REDWOOD_VCP_HEVC_CFG_PATH);
+			cached = CFDictionaryCreate(kCFAllocatorDefault, &k, &v, 1,
+			    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			__atomic_store_n(&g_vcp_cfg_state, (cached != NULL) ? 1 : -1, __ATOMIC_RELEASE);
+			if (cached != NULL) {
+				say("redwood: media: VCPHEVC config active (%s)\n", REDWOOD_VCP_HEVC_CFG_PATH);
+			}
+		} else {
+			__atomic_store_n(&g_vcp_cfg_state, -1, __ATOMIC_RELEASE);
+		}
 	}
 	CFDictionaryRef out = cached != NULL ? (CFDictionaryRef)CFRetain(cached) : NULL;
 	pthread_mutex_unlock(&lock);
 	return out;
+}
+
+static bool
+redwood_vcp_cfg_available(void)
+{
+	int st = __atomic_load_n(&g_vcp_cfg_state, __ATOMIC_ACQUIRE);
+	if (st == 0) {
+		CFDictionaryRef d = redwood_vcp_prefs_dict();
+		if (d != NULL) {
+			CFRelease(d);
+			return true;
+		}
+		return false;
+	}
+	return st > 0;
 }
 
 static bool
@@ -1805,7 +1829,7 @@ static CFPropertyListRef
 redwood_CFPreferencesCopyAppValue(CFStringRef key, CFStringRef applicationID)
 {
 	if (is_vcp_domain(applicationID) && key != NULL && CFEqual(key, CFSTR("config")) &&
-	    access(REDWOOD_VCP_HEVC_CFG_PATH, R_OK) == 0) {
+	    redwood_vcp_cfg_available()) {
 		return CFRetain(CFSTR(REDWOOD_VCP_HEVC_CFG_PATH));
 	}
 	return CFPreferencesCopyAppValue(key, applicationID);
@@ -1816,7 +1840,7 @@ redwood_CFPreferencesCopyValue(CFStringRef key, CFStringRef applicationID,
     CFStringRef userName, CFStringRef hostName)
 {
 	if (is_vcp_domain(applicationID) && key != NULL && CFEqual(key, CFSTR("config")) &&
-	    access(REDWOOD_VCP_HEVC_CFG_PATH, R_OK) == 0) {
+	    redwood_vcp_cfg_available()) {
 		return CFRetain(CFSTR(REDWOOD_VCP_HEVC_CFG_PATH));
 	}
 	return CFPreferencesCopyValue(key, applicationID, userName, hostName);
@@ -1984,6 +2008,9 @@ static const struct { uintptr_t from, to; } flashlight_code[] = {
 };
 
 static int torch_fd = -1;
+static pthread_mutex_t g_torch_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_torch_fault_streak;
+static uint64_t g_torch_cooldown_until_ns;
 static bool camera_present;
 static uintptr_t cm_slide;
 static bool cm_slide_known;
@@ -1991,6 +2018,24 @@ static Class vendor_class, device_class, stream_class;
 static IMP original_shared_vendor;
 static IMP original_shared_vendor_with_func;
 static unsigned torch_said;
+
+static uint64_t
+torch_now_ns(void)
+{
+	static mach_timebase_info_data_t tb;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		mach_timebase_info(&tb);
+		if (tb.denom == 0u) {
+			tb.numer = 1u;
+			tb.denom = 1u;
+		}
+	});
+	uint64_t t = mach_absolute_time();
+	return (t / (uint64_t)tb.denom) * (uint64_t)tb.numer +
+	    ((t % (uint64_t)tb.denom) * (uint64_t)tb.numer) / (uint64_t)tb.denom;
+}
 
 static void
 resolve_cm_slide(void)
@@ -2011,15 +2056,46 @@ resolve_cm_slide(void)
 static void
 flashlight_set(uint32_t level)
 {
-	if (torch_fd < 0) {
-		torch_fd = open("/dev/redwood-torch", O_WRONLY);
-	}
-	if (torch_fd < 0) {
+	static const uint64_t backoff_ns[4] = {
+		2000000000ULL, 5000000000ULL, 15000000000ULL, 30000000000ULL
+	};
+	bool want_on = (level > 0u);
+	uint64_t now_ns = torch_now_ns();
+
+	pthread_mutex_lock(&g_torch_lock);
+	if (want_on && g_torch_cooldown_until_ns != 0ULL && now_ns < g_torch_cooldown_until_ns) {
+		pthread_mutex_unlock(&g_torch_lock);
 		return;
 	}
-	ssize_t written = write(torch_fd, &level, sizeof(level));
-	if (written != (ssize_t)sizeof(level) || torch_said < 60) {
-		torch_said++;
+	if (torch_fd < 0) {
+		torch_fd = open("/dev/redwood-torch", O_WRONLY | O_CLOEXEC);
+	}
+	int fd = torch_fd;
+	if (fd < 0) {
+		if (want_on) {
+			uint32_t idx = g_torch_fault_streak > 3u ? 3u : g_torch_fault_streak;
+			if (g_torch_fault_streak < UINT32_MAX) g_torch_fault_streak++;
+			g_torch_cooldown_until_ns = now_ns + backoff_ns[idx];
+		}
+		pthread_mutex_unlock(&g_torch_lock);
+		return;
+	}
+	ssize_t written = write(fd, &level, sizeof(level));
+	if (written == (ssize_t)sizeof(level)) {
+		if (want_on) {
+			g_torch_fault_streak = 0u;
+			g_torch_cooldown_until_ns = 0ULL;
+		}
+	} else if (want_on) {
+		uint32_t idx = g_torch_fault_streak > 3u ? 3u : g_torch_fault_streak;
+		if (g_torch_fault_streak < UINT32_MAX) g_torch_fault_streak++;
+		g_torch_cooldown_until_ns = now_ns + backoff_ns[idx];
+	}
+	pthread_mutex_unlock(&g_torch_lock);
+
+	unsigned prev_said = __atomic_load_n(&torch_said, __ATOMIC_RELAXED);
+	if (written != (ssize_t)sizeof(level) || prev_said < 60u) {
+		(void)__atomic_fetch_add(&torch_said, 1u, __ATOMIC_RELAXED);
 		say("torch26: flashlight level %u/1000%s\n", level,
 		    written == (ssize_t)sizeof(level) ? "" : " (write FAILED)");
 	}
@@ -2029,11 +2105,13 @@ flashlight_set(uint32_t level)
 static id
 shared_vendor_with_func(id self, SEL selector, void *func)
 {
-	if (!camera_present && access("/dev/redwood-camera", F_OK) == 0) {
-		camera_present = true;
+	bool present = __atomic_load_n(&camera_present, __ATOMIC_ACQUIRE);
+	if (!present && access("/dev/redwood-camera", F_OK) == 0) {
+		__atomic_store_n(&camera_present, true, __ATOMIC_RELEASE);
+		present = true;
 		say("redwood: media: camera device node appeared (/dev/redwood-camera)\n");
 	}
-	if (func == NULL && camera_present) {
+	if (func == NULL && present) {
 		static bool said_supply;
 		func = (void *)redwood_camera_device_create;
 		if (!__atomic_exchange_n(&said_supply, true, __ATOMIC_ACQ_REL)) {
@@ -2051,11 +2129,13 @@ shared_vendor(id self, SEL selector)
 	static id ours, camera_vendor;
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
-	if (!camera_present && access("/dev/redwood-camera", F_OK) == 0) {
-		camera_present = true;
+	bool present = __atomic_load_n(&camera_present, __ATOMIC_ACQUIRE);
+	if (!present && access("/dev/redwood-camera", F_OK) == 0) {
+		__atomic_store_n(&camera_present, true, __ATOMIC_RELEASE);
+		present = true;
 		say("redwood: media: camera device node appeared (/dev/redwood-camera)\n");
 	}
-	if (camera_present && original_shared_vendor_with_func != NULL) {
+	if (present && original_shared_vendor_with_func != NULL) {
 		return shared_vendor_with_func(self,
 		    sel_registerName("sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction:"),
 		    (void *)redwood_camera_device_create);
@@ -2065,7 +2145,7 @@ shared_vendor(id self, SEL selector)
 	if (vendor != NULL) {
 		return vendor;
 	}
-	if (camera_present) {
+	if (present) {
 		pthread_mutex_lock(&lock);
 		if (camera_vendor == NULL) {
 			Class vcls = objc_getClass("BWFigCaptureDeviceVendor");
@@ -2089,10 +2169,13 @@ shared_vendor(id self, SEL selector)
 	}
 
 	/* Camera absent: exact 23G90 FigFlashlight fallback */
+	pthread_mutex_lock(&g_torch_lock);
 	if (torch_fd < 0) {
-		torch_fd = open("/dev/redwood-torch", O_WRONLY);
+		torch_fd = open("/dev/redwood-torch", O_WRONLY | O_CLOEXEC);
 	}
-	if (torch_fd < 0 || vendor_class == NULL) {
+	int cur_torch_fd = torch_fd;
+	pthread_mutex_unlock(&g_torch_lock);
+	if (cur_torch_fd < 0 || vendor_class == NULL) {
 		return NULL;
 	}
 	resolve_cm_slide();
@@ -4172,6 +4255,15 @@ pxfer_node_eod(id self, SEL selector, long long cfg_id, id input)
 		}
 	}
 	((void (*)(id, SEL, long long, id))original_pxfer_eod)(self, selector, cfg_id, input);
+	/* Drop any cached _outputFormatDescription across session teardown/hot-switch so
+	 * 3rd-party front<->rear restarts never inherit stale dimensions or color aspects. */
+	if (in_cameracaptured() && g_pxfer_iv.ready && g_pxfer_iv.off_fmt_desc >= 0) {
+		CFTypeRef *fmt_slot = (CFTypeRef *)((char *)self + g_pxfer_iv.off_fmt_desc);
+		if (*fmt_slot != NULL) {
+			CFRelease(*fmt_slot);
+			*fmt_slot = NULL;
+		}
+	}
 }
 
 static struct replacement {
