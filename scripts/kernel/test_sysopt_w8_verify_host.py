@@ -24,6 +24,7 @@ REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).reso
 PSCI_C = REPO / "patches/xnu-12377/added/osfmk/arm64/psci_smp.c"
 IDLE_C = REPO / "patches/xnu-12377/added/osfmk/arm64/hakios_cpu_idle.c"
 CPU_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_cpu.c"
+TOUCH_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_touch.c"
 FB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
 VERIFIER_PY = REPO / "scripts/kernel/verify_sysopt_live.py"
 V54_TEST_PY = REPO / "scripts/kernel/test_v54_bright_power_host.py"
@@ -54,7 +55,7 @@ def _load_module(name: str, path: Path):
 
 def gate1_static_and_lockstep() -> None:
     forbidden = b"anni" + b"bale"
-    for p in (PSCI_C, IDLE_C, CPU_C, FB_CPP, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
+    for p in (PSCI_C, IDLE_C, CPU_C, TOUCH_C, FB_CPP, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
         assert p.is_file(), f"missing file: {p}"
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
@@ -81,6 +82,17 @@ def gate1_static_and_lockstep() -> None:
     assert "dada_gov_bright_sleep_ms_w10(" in cpu_s and "dada_gov_bright_leeway_ms_w10(" in cpu_s
     assert '" gslp=%u"' in cpu_s and '" dem=%u/%u"' in cpu_s
     assert "if (ticks % 5 == 0 || sleep_ms >= 1000u)" in cpu_s
+
+    touch_s = TOUCH_C.read_text(encoding="utf-8")
+    w11_blk = between(
+        touch_s,
+        "/* ---- Pure v58-w11 deep bright-idle touch cadence & coalescing leeway",
+        "/* ---- End pure v58-w11 deep bright-idle touch cadence & coalescing leeway",
+    )
+    assert "float" not in strip_c_comments(w11_blk) and "double" not in strip_c_comments(w11_blk)
+    assert "nx789j_touch_sleep_w11_us(" in touch_s and "nx789j_touch_sleep_leeway_w11_us(" in touch_s
+    assert "poll_us=%u" in touch_s
+    assert touch_s.index("sleep_us_coalesced(") < touch_s.index("static inline uint32_t\nnx789j_touch_idle_fallback_us(")
 
     ver = _load_module("verify_sysopt_live_w8", VERIFIER_PY)
     pack_src = PACK_PY.read_text(encoding="utf-8")
@@ -507,7 +519,54 @@ def gate3_verifier_cli_and_reports() -> None:
         xss_diff_html = ver.render_report_html(xss_diff)
         assert "<script>" not in xss_diff_html and "&lt;script&gt;" in xss_diff_html
         assert "\r" not in xss_diff_html
-    print("  [3/5] verify_sysopt_live.py all/series-all/serial-all/diff-all, --compare RC=0/2, mock COM7, HTML XSS PASS")
+
+        # 5. Wave 11 --export-bundle DIR + --verify-bundle DIR --require-pass (7/7 PASS + 4 tamper RC=2 guards)
+        bdir = td_p / "sysopt_bundle"
+        p_exp = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--offline-fixture", "all", "--json", "--export-bundle", str(bdir)],
+            capture_output=True, text=True,
+        )
+        assert p_exp.returncode == 0, f"--export-bundle failed:\n{p_exp.stdout}\n{p_exp.stderr}"
+        p_vb = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--verify-bundle", str(bdir), "--require-pass", "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_vb.returncode == 0, f"--verify-bundle failed:\n{p_vb.stdout}\n{p_vb.stderr}"
+        vb_obj = json.loads(p_vb.stdout)
+        assert vb_obj["schema"] == "nx789j.sysopt.bundle_verify.v1" and vb_obj["verdict"] == "PASS"
+        assert vb_obj["checks_passed"] == 7 and vb_obj["checks_failed"] == 0
+
+        # Tamper 1: 1-byte flip in sysopt_verdict.json -> bundle_sha256sums_valid caught (RC=2)
+        t1 = td_p / "bundle_t1"
+        shutil.copytree(bdir, t1)
+        vp1 = t1 / "sysopt_verdict.json"
+        vp1.write_bytes(vp1.read_bytes() + b" ")
+        r1 = subprocess.run([sys.executable, str(VERIFIER_PY), "--verify-bundle", str(t1), "--json"], capture_output=True, text=True)
+        assert r1.returncode == 2 and "bundle_sha256sums_valid" in json.loads(r1.stdout)["failed_codes"]
+
+        # Tamper 2: untracked file dropped in bundle dir -> bundle_zero_untracked_files caught (RC=2)
+        t2 = td_p / "bundle_t2"
+        shutil.copytree(bdir, t2)
+        (t2 / "sneaky.txt").write_bytes(b"untracked\n")
+        r2 = subprocess.run([sys.executable, str(VERIFIER_PY), "--verify-bundle", str(t2), "--json"], capture_output=True, text=True)
+        assert r2.returncode == 2 and "bundle_zero_untracked_files" in json.loads(r2.stdout)["failed_codes"]
+
+        # Tamper 3: CRLF injected into markdown -> bundle_pure_lf caught (RC=2)
+        t3 = td_p / "bundle_t3"
+        shutil.copytree(bdir, t3)
+        mp3 = t3 / "sysopt_report.md"
+        mp3.write_bytes(mp3.read_bytes().replace(b"\n", b"\r\n"))
+        r3 = subprocess.run([sys.executable, str(VERIFIER_PY), "--verify-bundle", str(t3), "--json"], capture_output=True, text=True)
+        assert r3.returncode == 2 and "bundle_pure_lf" in json.loads(r3.stdout)["failed_codes"]
+
+        # Tamper 4: <script> / external CDN injected into HTML -> bundle_html_zero_cdn_xss caught (RC=2)
+        t4 = td_p / "bundle_t4"
+        shutil.copytree(bdir, t4)
+        hp4 = t4 / "sysopt_report.html"
+        hp4.write_bytes(hp4.read_bytes() + b"<script src='https://evil.example/x.js'></script>\n")
+        r4 = subprocess.run([sys.executable, str(VERIFIER_PY), "--verify-bundle", str(t4), "--json"], capture_output=True, text=True)
+        assert r4.returncode == 2 and "bundle_html_zero_cdn_xss" in json.loads(r4.stdout)["failed_codes"]
+    print("  [3/5] verify_sysopt_live.py all/series/serial/diff, --compare, --com7-retries, --export/verify-bundle (7/7+4 tamper) PASS")
 
 
 def gate4_fleet_dashboard_contract() -> None:
@@ -526,6 +585,8 @@ def gate4_fleet_dashboard_contract() -> None:
         "--serial-log",
         "--compare",
         "--com7-retries",
+        "--export-bundle",
+        "--verify-bundle",
     ):
         assert required_flag in htxt, f"--help missing fleet_dashboard discovery token {required_flag!r}"
     assert not re.search(r"(?:^|[\s,\[])--port(?=$|[\s,\]])", htxt, re.M), (
@@ -574,6 +635,7 @@ def gate5_coupled_50k_fuzz_asan() -> None:
     psci = PSCI_C.read_text(encoding="utf-8")
     idle = IDLE_C.read_text(encoding="utf-8")
     cpu = CPU_C.read_text(encoding="utf-8")
+    touch = TOUCH_C.read_text(encoding="utf-8")
     fb = FB_CPP.read_text(encoding="utf-8")
 
     h1_blk = between(psci, "/* H1_PSCI_CL5_PURE_START */", "/* H1_PSCI_CL5_PURE_END */")
@@ -584,6 +646,11 @@ def gate5_coupled_50k_fuzz_asan() -> None:
         cpu,
         "/* ---- Pure v58-w10 bright quiet-idle governor cadence & coalescing",
         "/* ---- End pure v58-w10 bright quiet-idle governor cadence & coalescing",
+    )
+    touch_w11_blk = between(
+        touch,
+        "static inline uint32_t\nnx789j_touch_idle_fallback_us(",
+        "\nstatic void\nnx789j_touch_thread(",
     )
     vs_blk = between(fb, "/* ---- Pure VSync period helper", "/* ---- End pure VSync period helper")
     vs54_blk = between(fb, "/* ---- Pure v54 VSync idle-cadence helper", "/* ---- End pure v54 VSync idle-cadence helper")
@@ -606,6 +673,7 @@ def gate5_coupled_50k_fuzz_asan() -> None:
 {oryon_blk}
 {sticky_blk}
 {gov_w10_blk}
+{touch_w11_blk}
 {vs_blk}
 {vs54_blk}
 {vs_crit_blk}
@@ -759,7 +827,39 @@ int main(void) {{
             assert(glw == 25u);
             assert(dada_gov_bright_leeway_ms_w10(gslp, false, false) == 0u);
         }}
+
+        /* 5. Coupled Wave 11 GT9916 deep bright-idle touch cadence & coalescing invariants */
+        bool t_latched = (regime != 3u) || ((next_u32() % 5u) != 0u);
+        uint32_t t_poll = (regime == 3u && (next_u32() % 7u) == 0u) ? 4000u : 2000u;
+        uint64_t t_since_ms = touch ? (uint64_t)(next_u32() % 1500u)
+                            : (regime == 1u) ? (uint64_t)(16000u + (next_u32() % 45000u))
+                            : (uint64_t)(next_u32() % 60000u);
+        bool t_down = touch && ((next_u32() & 1u) != 0u);
+        uint32_t t_slp = nx789j_touch_sleep_w11_us(t_poll, dark, t_down, t_latched, true, t_since_ms);
+        uint32_t t_lw = nx789j_touch_sleep_leeway_w11_us(t_slp, dark, t_down, t_latched);
+        if (dark && !t_down) {{
+            assert(t_slp == 1000000u && t_lw == 0u);
+        }} else if (t_down || t_since_ms <= 2000ULL) {{
+            assert(t_slp == t_poll && t_lw == 0u);
+        }} else if (!t_latched) {{
+            assert(t_slp == (t_poll < 6000u ? 6000u : t_poll) && t_lw == 0u);
+        }} else if (t_since_ms > 30000ULL) {{
+            assert(t_slp == (t_poll < 20000u ? 20000u : t_poll) && t_lw == 4000u);
+        }} else if (t_since_ms > 15000ULL) {{
+            assert(t_slp == (t_poll < 12000u ? 12000u : t_poll) && t_lw == 2000u);
+        }} else {{
+            assert(t_slp == (t_poll < 6000u ? 6000u : t_poll) && t_lw == 0u);
+        }}
     }}
+
+    /* 60 s deep bright-idle GT9916 wakeup reduction: 12 ms (5000) -> 20 ms (3000, -40% vs W3 / -90% vs 2 ms) */
+    assert(nx789j_touch_sleep_w11_us(2000u, false, false, true, true, 30001ULL) == 20000u);
+    assert(nx789j_touch_sleep_leeway_w11_us(20000u, false, false, true) == 4000u);
+    assert(60000000u / 12000u == 5000u && 60000000u / 20000u == 3000u);
+    assert(nx789j_touch_sleep_w11_us(2000u, false, true, true, true, 99999ULL) == 2000u);
+    assert(nx789j_touch_sleep_leeway_w11_us(2000u, false, true, true) == 0u);
+    assert(nx789j_touch_sleep_w11_us(2000u, false, false, false, true, 99999ULL) == 6000u);
+    assert(nx789j_touch_sleep_leeway_w11_us(6000u, false, false, false) == 0u);
 
     /* 60 s bright quiet-idle governor wakeup reduction check: 50 Hz (3000) -> 10 Hz (600, -80%) / eco 6.25 Hz (375, -87.5%) */
     uint32_t s_bal = dada_gov_bright_sleep_ms_w10(20u, false, 1, 1, true, true, 40u, 0u, false);

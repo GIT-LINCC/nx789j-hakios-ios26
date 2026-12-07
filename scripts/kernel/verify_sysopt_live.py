@@ -29,6 +29,7 @@ Exit code: 0 = PASS, 1 = FAIL.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import re
@@ -42,6 +43,8 @@ SCHEMA_VERIFY = "nx789j.sysopt.verify.v1"
 SCHEMA_SERIES = "nx789j.sysopt.series.v1"
 SCHEMA_SERIAL = "nx789j.sysopt.serial.v1"
 SCHEMA_DIFF = "nx789j.sysopt.diff.v1"
+SCHEMA_BUNDLE = "nx789j.sysopt.bundle.v1"
+SCHEMA_BUNDLE_VERIFY = "nx789j.sysopt.bundle_verify.v1"
 
 DEFAULT_MAX_CMDLINE_DELTA = 16
 DEFAULT_MAX_DARK_WAKE_DELTA = 2.0
@@ -369,7 +372,10 @@ def parse_touch_power(line: str) -> dict[str, Any]:
     missing = [k for k in req if k not in kv]
     if missing:
         raise ValueError(f"hw.nx789j_touch_power missing keys: {missing}")
-    return {k: _parse_int(kv[k], k) for k in req}
+    out = {k: _parse_int(kv[k], k) for k in req}
+    if "poll_us" in kv:
+        out["poll_us"] = _parse_int(kv["poll_us"], "poll_us")
+    return out
 
 
 def parse_ufs_power(line: str) -> dict[str, Any]:
@@ -661,12 +667,17 @@ def verify_snapshot(
         try:
             tp = parse_touch_power(raw_lines["hw.nx789j_touch_power"])
             parsed["touch_power"] = tp
-            tp_ok = tp["fallbacks"] == 0 and tp["last_wake_ms"] <= MAX_TOUCH_WAKE_MS
+            tp_ok = (
+                tp["fallbacks"] == 0
+                and tp["last_wake_ms"] <= MAX_TOUCH_WAKE_MS
+                and (250 <= tp["poll_us"] <= 100000 if "poll_us" in tp else True)
+            )
             add_check(
                 "touch_power_healthy",
                 tp_ok,
                 f"mode={tp['mode']} sleeping={tp['sleeping']} fallbacks={tp['fallbacks']} "
-                f"last_wake_ms={tp['last_wake_ms']}",
+                f"last_wake_ms={tp['last_wake_ms']}"
+                + (f" poll_us={tp['poll_us']}" if "poll_us" in tp else ""),
             )
         except ValueError as exc:
             add_check("touch_power_parse", False, str(exc))
@@ -2403,6 +2414,223 @@ def render_report_md(verdict_obj: dict[str, Any]) -> str:
     return ("\n".join(lines) + "\n").replace("\r\n", "\n").replace("\r", "\n")
 
 
+# ==================== Signed Read-Only Artifact Bundle (--export-bundle / --verify-bundle) ====================
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def export_bundle(verdict_obj: dict[str, Any], bundle_dir: Path) -> dict[str, Any]:
+    """Export self-contained pure-LF signed archive with bundle_manifest.json & GNU SHA256SUMS.txt."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    artifacts: dict[str, bytes] = {
+        "sysopt_verdict.json": (json.dumps(verdict_obj, indent=2, sort_keys=False) + "\n").replace("\r\n", "\n").encode("utf-8"),
+        "sysopt_report.html": render_report_html(verdict_obj).encode("utf-8"),
+        "sysopt_report.md": render_report_md(verdict_obj).encode("utf-8"),
+    }
+    file_meta: dict[str, dict[str, Any]] = {}
+    for fname, raw in sorted(artifacts.items()):
+        (bundle_dir / fname).write_bytes(raw)
+        file_meta[fname] = {"size_bytes": len(raw), "sha256": _sha256_bytes(raw)}
+
+    manifest = {
+        "schema": SCHEMA_BUNDLE,
+        "readonly": True,
+        "zero_pii_ok": bool(verdict_obj.get("zero_pii_ok", True)),
+        "lun5_touched": bool(verdict_obj.get("lun5_touched", False)),
+        "boot_b_intact": bool(verdict_obj.get("boot_b_intact", True)),
+        "pmic_writes": int(verdict_obj.get("pmic_writes", 0)),
+        "verdict": str(verdict_obj.get("verdict", "FAIL")),
+        "target_schema": str(verdict_obj.get("schema", SCHEMA_VERIFY)),
+        "assertions_total": int(verdict_obj.get("assertions_total", 0)),
+        "files": file_meta,
+    }
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=False) + "\n").replace("\r\n", "\n").encode("utf-8")
+    (bundle_dir / "bundle_manifest.json").write_bytes(manifest_bytes)
+
+    sum_entries = dict(file_meta)
+    sum_entries["bundle_manifest.json"] = {
+        "size_bytes": len(manifest_bytes),
+        "sha256": _sha256_bytes(manifest_bytes),
+    }
+    sha_lines = [f"{sum_entries[name]['sha256']}  {name}" for name in sorted(sum_entries.keys())]
+    (bundle_dir / "SHA256SUMS.txt").write_bytes(("\n".join(sha_lines) + "\n").encode("utf-8"))
+    return manifest
+
+
+def verify_bundle(bundle_dir: Path, *, require_pass: bool = False) -> dict[str, Any]:
+    """7-point tamper-proof integrity, LF, zero-CDN/XSS, and safety audit of an exported sysopt bundle."""
+    checks: list[dict[str, Any]] = []
+
+    def add_check(code: str, ok: bool, detail: str) -> None:
+        checks.append({"code": code, "ok": bool(ok), "detail": detail})
+
+    manifest_path = bundle_dir / "bundle_manifest.json"
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    verdict_path = bundle_dir / "sysopt_verdict.json"
+
+    # 1. bundle_manifest.json schema & required artifacts
+    manifest: dict[str, Any] | None = None
+    req_files = {"sysopt_verdict.json", "sysopt_report.html", "sysopt_report.md"}
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        m_files = manifest.get("files") if isinstance(manifest, dict) else None
+        m_ok = (
+            isinstance(manifest, dict)
+            and manifest.get("schema") == SCHEMA_BUNDLE
+            and manifest.get("readonly") is True
+            and isinstance(m_files, dict)
+            and req_files.issubset(set(m_files.keys()))
+        )
+        add_check(
+            "bundle_manifest_valid",
+            m_ok,
+            f"schema={manifest.get('schema') if isinstance(manifest, dict) else 'bad'} files={len(m_files) if isinstance(m_files, dict) else 0}",
+        )
+    except Exception as exc:
+        add_check("bundle_manifest_valid", False, f"manifest unreadable: {exc}")
+        manifest = None
+
+    # 2. GNU SHA256SUMS.txt bit-for-bit verification + manifest parity
+    sha_ok = False
+    sha_detail = "SHA256SUMS.txt missing"
+    tracked_names: set[str] = {"SHA256SUMS.txt", "bundle_manifest.json"}
+    if sums_path.is_file():
+        bad_lines: list[str] = []
+        mismatches: list[str] = []
+        parsed_sums: dict[str, str] = {}
+        for raw_ln in sums_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not raw_ln.strip():
+                continue
+            m = re.fullmatch(r"([0-9a-f]{64})  ([^\r\n/\\]+)", raw_ln)
+            if not m:
+                bad_lines.append(raw_ln[:40])
+                continue
+            parsed_sums[m.group(2)] = m.group(1)
+        expected_sum_keys = set(req_files) | {"bundle_manifest.json"}
+        if manifest and isinstance(manifest.get("files"), dict):
+            expected_sum_keys |= set(manifest["files"].keys())
+        tracked_names |= expected_sum_keys
+        missing_keys = sorted(expected_sum_keys - set(parsed_sums.keys()))
+        for fname, exp_sha in sorted(parsed_sums.items()):
+            fp = bundle_dir / fname
+            if not fp.is_file():
+                mismatches.append(f"missing:{fname}")
+                continue
+            raw = fp.read_bytes()
+            got_sha = _sha256_bytes(raw)
+            if got_sha != exp_sha:
+                mismatches.append(f"sha_mismatch:{fname}")
+            if manifest and isinstance(manifest.get("files"), dict) and fname in manifest["files"]:
+                fm = manifest["files"][fname]
+                if fm.get("sha256") != got_sha or int(fm.get("size_bytes", -1)) != len(raw):
+                    mismatches.append(f"manifest_drift:{fname}")
+        sha_ok = (not bad_lines) and (not missing_keys) and (not mismatches) and len(parsed_sums) >= 4
+        sha_detail = (
+            f"verified {len(parsed_sums)}/{len(parsed_sums)} SHA-256 entries bit-exact"
+            if sha_ok
+            else f"bad_lines={bad_lines[:2]} missing={missing_keys[:2]} mismatches={mismatches[:3]}"
+        )
+    add_check("bundle_sha256sums_valid", sha_ok, sha_detail)
+
+    # 3. Zero untracked / injected files in bundle directory
+    actual_entries = {p.name for p in bundle_dir.iterdir()} if bundle_dir.is_dir() else set()
+    untracked = sorted(actual_entries - tracked_names)
+    add_check(
+        "bundle_zero_untracked_files",
+        bundle_dir.is_dir() and len(untracked) == 0,
+        "0 untracked files" if (bundle_dir.is_dir() and not untracked) else f"untracked={untracked[:5]}",
+    )
+
+    # 4. Pure LF (CR_BYTES == 0) across every bundle file
+    cr_files: list[str] = []
+    if bundle_dir.is_dir():
+        for p in sorted(bundle_dir.iterdir()):
+            if p.is_file() and b"\r" in p.read_bytes():
+                cr_files.append(p.name)
+    add_check(
+        "bundle_pure_lf",
+        bundle_dir.is_dir() and len(cr_files) == 0,
+        "all bundle files pure LF (CR=0)" if not cr_files else f"CR found in {cr_files}",
+    )
+
+    # 5. HTML zero-CDN / zero-script / inline-SVG check
+    html_errs: list[str] = []
+    html_files = sorted(p for p in bundle_dir.iterdir() if p.is_file() and p.suffix.lower() == ".html") if bundle_dir.is_dir() else []
+    if not html_files:
+        html_errs.append("no_html_report")
+    for hp in html_files:
+        txt = hp.read_text(encoding="utf-8", errors="replace")
+        low = txt.lower()
+        if "<script" in low:
+            html_errs.append(f"script_tag:{hp.name}")
+        if "http://" in low or "https://" in low:
+            html_errs.append(f"external_url:{hp.name}")
+        if "<svg" not in low:
+            html_errs.append(f"missing_svg:{hp.name}")
+    add_check(
+        "bundle_html_zero_cdn_xss",
+        len(html_errs) == 0,
+        f"verified {len(html_files)} zero-CDN inline-SVG HTML file(s)" if not html_errs else f"errors={html_errs}",
+    )
+
+    # 6. Core sysopt_verdict.json contract & optional --require-pass
+    vobj: dict[str, Any] | None = None
+    valid_target_schemas = {SCHEMA_VERIFY, SCHEMA_SERIES, SCHEMA_SERIAL, SCHEMA_DIFF}
+    try:
+        vobj = json.loads(verdict_path.read_text(encoding="utf-8"))
+        v_ok = (
+            isinstance(vobj, dict)
+            and vobj.get("schema") in valid_target_schemas
+            and vobj.get("readonly") is True
+            and (vobj.get("verdict") == "PASS" if require_pass else vobj.get("verdict") in ("PASS", "FAIL"))
+        )
+        add_check(
+            "bundle_verdict_json_valid",
+            v_ok,
+            f"schema={vobj.get('schema')} verdict={vobj.get('verdict')} require_pass={require_pass}",
+        )
+    except Exception as exc:
+        add_check("bundle_verdict_json_valid", False, f"verdict unreadable: {exc}")
+        vobj = None
+
+    # 7. Hard safety redlines across manifest & verdict
+    s_ok = (
+        vobj is not None
+        and vobj.get("readonly") is True
+        and vobj.get("zero_pii_ok", True) is True
+        and vobj.get("lun5_touched", False) is False
+        and vobj.get("boot_b_intact", True) is True
+        and int(vobj.get("pmic_writes", 0)) == 0
+    )
+    add_check(
+        "bundle_safety_redlines",
+        s_ok,
+        "readonly=true zero_pii=true lun5=false boot_b_intact=true pmic_wr=0" if s_ok else "safety redline missing or breached",
+    )
+
+    failed = [c for c in checks if not c["ok"]]
+    passed_cnt = len(checks) - len(failed)
+    return {
+        "schema": SCHEMA_BUNDLE_VERIFY,
+        "mode": "verify-bundle",
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "pmic_writes": 0,
+        "source": f"verify-bundle:{bundle_dir}",
+        "verdict": "PASS" if not failed else "FAIL",
+        "checks_passed": passed_cnt,
+        "checks_failed": len(failed),
+        "checks_total": len(checks),
+        "assertions_total": len(checks),
+        "failed_codes": [c["code"] for c in failed],
+        "failures": [f"{c['code']}: {c['detail']}" for c in failed],
+        "checks": checks,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NX789J strictly read-only iOS 26.6.2 sysopt live & CI verifier")
     ap.add_argument(
@@ -2440,6 +2668,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", help="Optional path to write JSON verdict")
     ap.add_argument("--report-html", help="Optional path to write zero-CDN offline HTML5 dashboard")
     ap.add_argument("--report-md", help="Optional path to write offline Markdown report")
+    ap.add_argument("--export-bundle", help="Optional dir to write signed pure-LF bundle + SHA256SUMS.txt")
+    ap.add_argument("--verify-bundle", help="Read-only 7-point tamper/integrity audit of an exported bundle dir (RC=2 on fail)")
+    ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require verdict==PASS")
     args = ap.parse_args(argv)
 
     if args.com7_series is not None:
@@ -2456,7 +2687,11 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--com7-retry-delay-ms must be in 10..5000")
 
     is_compare = False
-    if args.offline_fixture:
+    is_verify_bundle = False
+    if args.verify_bundle:
+        is_verify_bundle = True
+        out = verify_bundle(Path(args.verify_bundle), require_pass=args.require_pass)
+    elif args.offline_fixture:
         out = run_offline_fixture_suite(args.offline_fixture)
     elif args.compare:
         is_compare = True
@@ -2590,10 +2825,12 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.report_html).write_bytes(render_report_html(out).encode("utf-8"))
     if args.report_md:
         Path(args.report_md).write_bytes(render_report_md(out).encode("utf-8"))
+    if args.export_bundle and not is_verify_bundle:
+        export_bundle(out, Path(args.export_bundle))
     sys.stdout.write(payload)
     if out["verdict"] == "PASS":
         return 0
-    return 2 if is_compare else 1
+    return 2 if (is_compare or is_verify_bundle) else 1
 
 
 if __name__ == "__main__":

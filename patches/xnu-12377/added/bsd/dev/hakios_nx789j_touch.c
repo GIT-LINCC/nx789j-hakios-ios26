@@ -1784,6 +1784,7 @@ static volatile uint32_t g_touch_wake_cnt;
 static volatile uint32_t g_touch_pre_wake_cnt;
 static volatile uint32_t g_touch_wake_fallback_cnt;
 static volatile uint32_t g_touch_last_wake_ms;
+static volatile uint32_t g_touch_last_sleep_us = 2000u; /* v58-w11: active touch loop cadence (us) */
 
 static void
 int_latch_off(void)
@@ -1910,7 +1911,7 @@ sysctl_nx789j_touch_power(__unused struct sysctl_oid *oidp, __unused void *arg1,
 {
 	char buf[192];
 	int len = snprintf(buf, sizeof(buf),
-	    "mode=%u sleeping=%u avdd_off=%u sleeps=%u wakes=%u pre_wakes=%u fallbacks=%u last_wake_ms=%u",
+	    "mode=%u sleeping=%u avdd_off=%u sleeps=%u wakes=%u pre_wakes=%u fallbacks=%u last_wake_ms=%u poll_us=%u",
 	    __atomic_load_n(&g_touch_sleep_mode, __ATOMIC_RELAXED),
 	    __atomic_load_n(&g_touch_sleeping, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&g_touch_avdd_off, __ATOMIC_ACQUIRE),
@@ -1918,7 +1919,8 @@ sysctl_nx789j_touch_power(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    __atomic_load_n(&g_touch_wake_cnt, __ATOMIC_RELAXED),
 	    __atomic_load_n(&g_touch_pre_wake_cnt, __ATOMIC_RELAXED),
 	    __atomic_load_n(&g_touch_wake_fallback_cnt, __ATOMIC_RELAXED),
-	    __atomic_load_n(&g_touch_last_wake_ms, __ATOMIC_RELAXED));
+	    __atomic_load_n(&g_touch_last_wake_ms, __ATOMIC_RELAXED),
+	    __atomic_load_n(&g_touch_last_sleep_us, __ATOMIC_RELAXED));
 	if (len < 0) {
 		return EINVAL;
 	}
@@ -1932,6 +1934,7 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_touch_power, CTLTYPE_STRING | CTLFLAG_RD | CTL
     0, 0, sysctl_nx789j_touch_power, "A", "NX789J Goodix GT9916 dark-screen sleep & wake telemetry");
 
 static int g_touch_panel_event;
+static int g_touch_idle_wait_event;
 static volatile uint32_t g_touch_panel_wake;
 static volatile uint32_t g_touch_panel_pre_wake;
 
@@ -1963,7 +1966,14 @@ touch_wait_dark_us(uint32_t sleep_us)
 		return;
 	}
 	clock_interval_to_deadline(sleep_us, NSEC_PER_USEC, &deadline);
-	assert_wait_deadline((event_t)&g_touch_panel_event, THREAD_UNINT, deadline);
+	if (sleep_us >= 1000000u) {
+		uint64_t leeway_abs = 0;
+		nanoseconds_to_absolutetime(500ULL * NSEC_PER_MSEC, &leeway_abs);
+		assert_wait_deadline_with_leeway((event_t)&g_touch_panel_event, THREAD_UNINT,
+		    TIMEOUT_URGENCY_SYS_BACKGROUND | TIMEOUT_URGENCY_LEEWAY, deadline, leeway_abs);
+	} else {
+		assert_wait_deadline((event_t)&g_touch_panel_event, THREAD_UNINT, deadline);
+	}
 	if (__atomic_load_n(&g_touch_panel_wake, __ATOMIC_ACQUIRE) != 0u) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 		__atomic_store_n(&g_touch_panel_wake, 0u, __ATOMIC_RELEASE);
@@ -1971,6 +1981,21 @@ touch_wait_dark_us(uint32_t sleep_us)
 	}
 	(void)thread_block(THREAD_CONTINUE_NULL);
 	(void)__atomic_exchange_n(&g_touch_panel_wake, 0u, __ATOMIC_ACQ_REL);
+}
+
+static void
+sleep_us_coalesced(uint32_t us, uint32_t leeway_us)
+{
+	if (leeway_us == 0u) {
+		sleep_us(us);
+		return;
+	}
+	uint64_t deadline = 0, leeway_abs = 0;
+	clock_interval_to_deadline(us, NSEC_PER_USEC, &deadline);
+	nanoseconds_to_absolutetime((uint64_t)leeway_us * NSEC_PER_USEC, &leeway_abs);
+	assert_wait_deadline_with_leeway((event_t)&g_touch_idle_wait_event, THREAD_UNINT,
+	    TIMEOUT_URGENCY_SYS_BACKGROUND | TIMEOUT_URGENCY_LEEWAY, deadline, leeway_abs);
+	(void)thread_block(THREAD_CONTINUE_NULL);
 }
 
 /* Pure idle fallback cadence: 100 ms when TLMM edge-latch is armed (6.25x fewer idle bitbang SPI reads,
@@ -2009,6 +2034,45 @@ nx789j_touch_sleep_us(uint32_t poll_us, bool panel_dark, bool contact_down,
 	}
 	return poll_us;
 }
+
+/* ---- Pure v58-w11 deep bright-idle touch cadence & coalescing leeway (host-testable, FP_ARITH=0) */
+#define TOUCH_W11_DEEP_IDLE_AFTER_MS    30000ULL        /* >30 s without touch -> deep bright idle */
+#define TOUCH_W11_DEEP_IDLE_US          20000u          /* 50 Hz (-40% vs 12 ms / -90% vs 2 ms; HW edge-latched) */
+#define TOUCH_W11_QUIET_LEEWAY_US       2000u           /* 2 ms coalescing at 12 ms quiet idle */
+#define TOUCH_W11_DEEP_LEEWAY_US        4000u           /* 4 ms coalescing at 20 ms deep bright idle */
+
+static inline uint32_t __attribute__((unused))
+nx789j_touch_sleep_w11_us(uint32_t poll_us, bool panel_dark, bool contact_down,
+    bool int_latched_on, bool have_last_touch, uint64_t since_touch_ms)
+{
+	uint32_t base = nx789j_touch_sleep_us(poll_us, panel_dark, contact_down,
+	    int_latched_on, have_last_touch, since_touch_ms);
+
+	if (panel_dark || contact_down || !int_latched_on) {
+		return base;
+	}
+	if (have_last_touch && since_touch_ms > TOUCH_W11_DEEP_IDLE_AFTER_MS) {
+		return base < TOUCH_W11_DEEP_IDLE_US ? TOUCH_W11_DEEP_IDLE_US : base;
+	}
+	return base;
+}
+
+static inline uint32_t __attribute__((unused))
+nx789j_touch_sleep_leeway_w11_us(uint32_t sleep_us, bool panel_dark, bool contact_down,
+    bool int_latched_on)
+{
+	if (panel_dark || contact_down || !int_latched_on) {
+		return 0u;
+	}
+	if (sleep_us >= TOUCH_W11_DEEP_IDLE_US) {
+		return TOUCH_W11_DEEP_LEEWAY_US;
+	}
+	if (sleep_us >= 12000u) {
+		return TOUCH_W11_QUIET_LEEWAY_US;
+	}
+	return 0u;
+}
+/* ---- End pure v58-w11 deep bright-idle touch cadence & coalescing leeway ----------------------- */
 
 static void
 nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
@@ -2117,10 +2181,12 @@ nx789j_touch_thread(__unused void *parameter, __unused wait_result_t result)
 				absolutetime_to_nanoseconds(mach_absolute_time() - redwood_touch_last, &since_ns);
 				since_ms = since_ns / NSEC_PER_MSEC;
 			}
-			sleep_now = nx789j_touch_sleep_us(poll_us, false, down, int_latched,
+			sleep_now = nx789j_touch_sleep_w11_us(poll_us, false, down, int_latched,
 			    redwood_touch_last != 0, since_ms);
+			uint32_t leeway_now = nx789j_touch_sleep_leeway_w11_us(sleep_now, false, down, int_latched);
+			__atomic_store_n(&g_touch_last_sleep_us, sleep_now, __ATOMIC_RELAXED);
+			sleep_us_coalesced(sleep_now, leeway_now);
 		}
-		sleep_us(sleep_now);
 	}
 }
 
