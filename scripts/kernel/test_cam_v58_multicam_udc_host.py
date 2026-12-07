@@ -624,7 +624,42 @@ test_udc_global_contrast_raw_and_wb_invariance(void)
 		}
 	}
 	assert(isp_udc_global_contrast_raw10(raw10, W, H, STR, 2u, 64u, 1023u, wb, face_roi, 0.5f, 0.5f));
-	printf("  [3E] Stock global_contrast_raw (gamma=2.2): span=244->%.1f, max_WB_err=%.3f%%/%.3f%%, ROI_dev=%.3f->%.3f\n",
+
+	/* 4. Wave 9 wide-frame x_heap path (4166x16 => qw=2083 > 2048 & non-multiple-of-4 tail)
+	 *    + sub-black pixel bit-exactness + zero-strength identity + 0-byte LSan leak check */
+	const uint32_t WW = 4166u, WH = 16u;
+	uint16_t *wraw = calloc((size_t)WW * WH, sizeof(uint16_t));
+	uint16_t *wraw0 = calloc((size_t)WW * WH, sizeof(uint16_t));
+	float *wgmap = calloc((size_t)(WW / 2u) * (WH / 2u), sizeof(float));
+	assert(wraw && wraw0 && wgmap);
+	for (uint32_t qy = 0u; qy < WH / 2u; qy++) {
+		for (uint32_t qx = 0u; qx < WW / 2u; qx++) {
+			uint16_t g_val = (qx == 0u) ? 32u : (uint16_t)(160u + ((qx * 520u) / (WW / 2u)));
+			uint16_t r_val = (qx == 0u) ? 48u : (uint16_t)(64u + (uint32_t)((g_val - 64.0) * 1.15));
+			uint16_t b_val = (qx == 0u) ? 24u : (uint16_t)(64u + (uint32_t)((g_val - 64.0) * 0.85));
+			wraw[(size_t)(qy * 2u + 0u) * WW + (qx * 2u + 0u)] = g_val;
+			wraw[(size_t)(qy * 2u + 0u) * WW + (qx * 2u + 1u)] = b_val;
+			wraw[(size_t)(qy * 2u + 1u) * WW + (qx * 2u + 0u)] = r_val;
+			wraw[(size_t)(qy * 2u + 1u) * WW + (qx * 2u + 1u)] = g_val;
+		}
+	}
+	memcpy(wraw0, wraw, (size_t)WW * WH * sizeof(uint16_t));
+	assert(isp_udc_global_contrast_raw16(wraw, WW, WH, 2u, 64u, 1023u, wb, NULL, 0.0f, 0.0f, wgmap));
+	assert(memcmp(wraw, wraw0, (size_t)WW * WH * sizeof(uint16_t)) == 0);
+	assert(isp_udc_global_contrast_raw16(wraw, WW, WH, 2u, 64u, 1023u, wb, NULL, 0.55f, 0.0f, wgmap));
+	/* Sub-black quad at qx=0 MUST stay bit-exact! */
+	for (uint32_t qy = 0u; qy < WH / 2u; qy++) {
+		assert(wraw[(size_t)(qy * 2u + 0u) * WW + 0u] == 32u);
+		assert(wraw[(size_t)(qy * 2u + 0u) * WW + 1u] == 24u);
+		assert(wraw[(size_t)(qy * 2u + 1u) * WW + 0u] == 48u);
+		assert(wraw[(size_t)(qy * 2u + 1u) * WW + 1u] == 32u);
+	}
+	for (size_t i = 0u; i < (size_t)(WW / 2u) * (WH / 2u); i++) {
+		assert(isfinite(wgmap[i]) && wgmap[i] >= 0.35f && wgmap[i] <= 3.00f);
+	}
+	free(wraw); free(wraw0); free(wgmap);
+
+	printf("  [3E] Stock global_contrast_raw (gamma=2.2 + wide 4166px x_heap): span=244->%.1f, max_WB_err=%.3f%%/%.3f%%, ROI_dev=%.3f->%.3f\n",
 	    hi_after - lo_after, max_rg_err * 100.0, max_bg_err * 100.0, dev_plain, dev_roi);
 	assert((hi_after - lo_after) > 280.0);
 	assert(max_rg_err < 0.025 && max_bg_err < 0.025);
@@ -1183,7 +1218,7 @@ test_10k_frame_multicam_udc_lifecycle_fuzz(void)
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	printf("=== NX789J v58 Wave 8 MultiCam Continuity, Stock RAW CLAHE, Tiled #945 UDC & 10k Fuzz Suite ===\n");
+	printf("=== NX789J v58 Wave 9 MultiCam Continuity, NEON RAW CLAHE, Tiled #945 UDC & 10k Fuzz Suite ===\n");
 	test_multicam_extrapolation_and_roundtrip();
 	test_multicam_stale_cct_guard();
 	test_multicam_4sensor_ev_and_warm_handoff();
@@ -1272,6 +1307,8 @@ def run_static_gates(repo: pathlib.Path) -> None:
     assert "isp_udc_plan_tile_grid(" in isp_h
     assert "isp_udc_stageb_run_tiled_raw16(" in isp_h
     assert "isp_udc_depurple_run_tiled_nv12(" in isp_h
+    isp_c = (repo / "userland/camera_isp.c").read_text(encoding="utf-8")
+    assert "CAM_ISP_FORCE_SCALAR" in isp_c
     print(f"  [1] Static/LF/API gates PASS ({len(files)} files clean, CR=0)")
 
 
@@ -1316,7 +1353,7 @@ def main() -> int:
         subprocess.run(cmd, check=True)
         subprocess.run([str(exe)], check=True, env=env)
 
-    print("[ALL PASS] NX789J v58 Wave 8 MultiCam Continuity, Tiled UDC & 10k Fuzz Suite (12/12 gates clean)")
+    print("[ALL PASS] NX789J v58 Wave 9 MultiCam Continuity, NEON RAW CLAHE, Tiled UDC & 10k Fuzz Suite (12/12 gates clean)")
     return 0
 
 

@@ -845,7 +845,7 @@ test_suite11_10k_portrait_4t_lifecycle_fuzz(void)
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	printf("=== NX789J v58 Wave 8 Portrait 4-Thread NEON, 3-Ch YCbCr Matte & 10k Fuzz Host Suite ===\n");
+	printf("=== NX789J v58 Wave 9 Portrait 4-Thread Full-NEON, 3-Ch YCbCr Matte & 10k Fuzz Host Suite ===\n");
 	test_suite2_person_portrait_vs_ellipse();
 	test_suite3_guided_filter_edge_lock();
 	test_suite4_anti_spill_chroma_and_420v_range();
@@ -954,8 +954,11 @@ def run_static_gates(repo: pathlib.Path) -> None:
         "camera_portrait_refine_guided_matte",
         "camera_portrait_refine_guided_matte_ycbcr",
         "camera_portrait_segment_geodesic_nv12",
+        "CAM_PORTRAIT_FORCE_SCALAR",
+        "CAM_PORTRAIT_NEON",
     ):
         assert required in p_src, f"Missing required portrait token in camera_portrait.c: {required}"
+    assert p_src.count("defined(__aarch64__)") == 1, "All NEON blocks must route through CAM_PORTRAIT_NEON"
 
     # Hard safety invariant: NEVER call GPU/ANE-only requests blocked by Path B1 Metal block in cameracaptured!
     for forbidden in (
@@ -1045,7 +1048,7 @@ def main() -> int:
         subprocess.run(wcmd, check=True)
         subprocess.run([str(wexe)], check=True, env=env)
 
-    print("[ALL PASS] NX789J v58 Wave 8 Portrait 4T NEON & 10k Fuzz Host Suite (11/11 gates clean)")
+    print("[ALL PASS] NX789J v58 Wave 9 Portrait 4T Full-NEON & 10k Fuzz Host Suite (11/11 gates clean)")
     return 0
 
 

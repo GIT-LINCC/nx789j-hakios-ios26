@@ -13,7 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if (defined(__aarch64__) || defined(__ARM_NEON)) && !defined(CAM_ISP_FORCE_SCALAR)
 #include <arm_neon.h>
 #define CAM_ISP_NEON 1
 #else
@@ -5601,25 +5601,39 @@ udc_bayer_rggb_perm(uint32_t bayer, uint32_t perm[4])
 static void
 udc_smooth_tile_luts_3x3(const float in_lut[6][8][256], float out_lut[6][8][256])
 {
+	/* Exact 3x3 weighted smooth (weights 1/2/1 x 1/2/1 = sum 16.0f):
+	 * ARM64 NEON processes 4 bins per iteration (256 = 64 x 4, zero tail, 0-ULP exact). */
+	const float inv16 = 1.0f / 16.0f;
 	for (int ty = 0; ty < 6; ty++) {
+		int ym1 = (ty > 0) ? (ty - 1) : 0;
+		int yp1 = (ty < 5) ? (ty + 1) : 5;
 		for (int tx = 0; tx < 8; tx++) {
-			for (int b = 0; b < 256; b++) {
-				float acc = 0.0f;
-				float wsum = 0.0f;
-				for (int dy = -1; dy <= 1; dy++) {
-					int ny = ty + dy;
-					if (ny < 0) ny = 0; else if (ny >= 6) ny = 5;
-					float wy = (dy == 0) ? 2.0f : 1.0f;
-					for (int dx = -1; dx <= 1; dx++) {
-						int nx = tx + dx;
-						if (nx < 0) nx = 0; else if (nx >= 8) nx = 7;
-						float w = wy * ((dx == 0) ? 2.0f : 1.0f);
-						acc += w * in_lut[ny][nx][b];
-						wsum += w;
-					}
-				}
-				out_lut[ty][tx][b] = acc / wsum;
+			int xm1 = (tx > 0) ? (tx - 1) : 0;
+			int xp1 = (tx < 7) ? (tx + 1) : 7;
+			const float *l00 = in_lut[ym1][xm1], *l01 = in_lut[ym1][tx], *l02 = in_lut[ym1][xp1];
+			const float *l10 = in_lut[ty ][xm1], *l11 = in_lut[ty ][tx], *l12 = in_lut[ty ][xp1];
+			const float *l20 = in_lut[yp1][xm1], *l21 = in_lut[yp1][tx], *l22 = in_lut[yp1][xp1];
+			float *dst = out_lut[ty][tx];
+			int b = 0;
+#if CAM_ISP_NEON
+			for (; b < 256; b += 4) {
+				float32x4_t top = vaddq_f32(vaddq_f32(vld1q_f32(l00 + b), vld1q_f32(l02 + b)),
+				    vmulq_n_f32(vld1q_f32(l01 + b), 2.0f));
+				float32x4_t mid = vaddq_f32(vaddq_f32(vld1q_f32(l10 + b), vld1q_f32(l12 + b)),
+				    vmulq_n_f32(vld1q_f32(l11 + b), 2.0f));
+				float32x4_t bot = vaddq_f32(vaddq_f32(vld1q_f32(l20 + b), vld1q_f32(l22 + b)),
+				    vmulq_n_f32(vld1q_f32(l21 + b), 2.0f));
+				float32x4_t acc = vaddq_f32(vaddq_f32(top, bot), vmulq_n_f32(mid, 2.0f));
+				vst1q_f32(dst + b, vmulq_n_f32(acc, inv16));
 			}
+#else
+			for (; b < 256; b++) {
+				float top = l00[b] + 2.0f * l01[b] + l02[b];
+				float mid = l10[b] + 2.0f * l11[b] + l12[b];
+				float bot = l20[b] + 2.0f * l21[b] + l22[b];
+				dst[b] = (top + 2.0f * mid + bot) * inv16;
+			}
+#endif
 		}
 	}
 }
@@ -5650,50 +5664,118 @@ isp_udc_global_contrast_raw16(uint16_t *raw16, uint32_t width, uint32_t height,
 	int32_t rx1 = has_roi ? (roi[2] >> 1) : 0;
 	int32_t ry1 = has_roi ? (roi[3] >> 1) : 0;
 
+	/* Direct per-phase linear luma weights (eliminates inner perm[] indirection for NEON & scalar) */
 	uint32_t perm[4];
 	udc_bayer_rggb_perm(bayer, perm);
+	float phase_w[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	phase_w[perm[0]] = 0.299f * wb_r * inv_span;
+	phase_w[perm[1]] = 0.587f * 0.5f * wb_g * inv_span;
+	phase_w[perm[2]] = 0.587f * 0.5f * wb_g * inv_span;
+	phase_w[perm[3]] = 0.114f * wb_b * inv_span;
+	const float pw0 = phase_w[0], pw1 = phase_w[1], pw2 = phase_w[2], pw3 = phase_w[3];
 
-	/* Precompute exact Stock gamma=2.2 forward & inverse LUTs (1025 knots, <0.0002 error). */
+	/* Precompute Stock gamma=2.2 forward/inverse LUTs (1025 knots) + direct u8 hist bin table */
 	float fwd_gamma[1025];
 	float inv_gamma[1025];
+	uint8_t fwd_bin[1025];
 	const float inv_g = 1.0f / 2.2f;
 	for (uint32_t i = 0u; i <= 1024u; i++) {
 		float u = (float)i * (1.0f / 1024.0f);
-		fwd_gamma[i] = powf(u, inv_g);
+		float fg = powf(u, inv_g);
+		fwd_gamma[i] = fg;
 		inv_gamma[i] = powf(u, 2.2f);
+		uint32_t b = (uint32_t)(fg * 255.0f + 0.5f);
+		fwd_bin[i] = (uint8_t)(b > 255u ? 255u : b);
 	}
 
-	/* 1. Accumulate 8x6 spatial tile histograms in perceptual gamma=2.2 domain (zero malloc). */
+	/* Precompute per-column tile indices & horizontal bilinear weights once per frame */
+	uint8_t stack_tx_h[2048];
+	uint8_t stack_tx0[2048];
+	uint8_t stack_tx1[2048];
+	float   stack_wx[2048];
+	uint8_t *tx_h = stack_tx_h, *tx0_lut = stack_tx0, *tx1_lut = stack_tx1;
+	float   *wx_lut = stack_wx;
+	void    *x_heap = NULL;
+	if (qw > 2048u) {
+		size_t need = (size_t)qw * (3u + sizeof(float)) + 16u;
+		x_heap = malloc(need);
+		if (x_heap == NULL) {
+			return false;
+		}
+		wx_lut  = (float *)x_heap;
+		tx_h    = (uint8_t *)(wx_lut + qw);
+		tx0_lut = tx_h + qw;
+		tx1_lut = tx0_lut + qw;
+	}
+	const float inv_qw8 = 8.0f / (float)qw;
+	for (uint32_t qx = 0u; qx < qw; qx++) {
+		uint32_t txh = (qx * 8u) / qw;
+		tx_h[qx] = (uint8_t)(txh >= 8u ? 7u : txh);
+		float fx = ((float)qx + 0.5f) * inv_qw8 - 0.5f;
+		if (fx < 0.0f) fx = 0.0f; else if (fx > 7.0f) fx = 7.0f;
+		int t0 = (int)fx;
+		tx0_lut[qx] = (uint8_t)t0;
+		tx1_lut[qx] = (uint8_t)((t0 < 7) ? (t0 + 1) : 7);
+		wx_lut[qx]  = fx - (float)t0;
+	}
+
+	/* 1. Accumulate 8x6 spatial tile histograms in perceptual gamma=2.2 domain (ARM64 NEON 4-quad). */
 	uint32_t hist[6][8][256];
 	uint32_t cnt[6][8];
 	memset(hist, 0, sizeof(hist));
 	memset(cnt, 0, sizeof(cnt));
+
+#if CAM_ISP_NEON
+	const uint16_t    bl16_clamp = (black_level > 65535u) ? 65535u : (uint16_t)black_level;
+	const uint16x4_t  v_bl16     = vdup_n_u16(bl16_clamp);
+	const float32x4_t v_zero     = vdupq_n_f32(0.0f);
+	const float32x4_t v_one      = vdupq_n_f32(1.0f);
+	const float32x4_t v_1024     = vdupq_n_f32(1024.0f);
+	const float32x4_t v_half     = vdupq_n_f32(0.5f);
+	const uint32x4_t  v_1024u    = vdupq_n_u32(1024u);
+#endif
 
 	for (uint32_t qy = 0u; qy < qh; qy++) {
 		const uint16_t *r0 = raw16 + (size_t)(qy * 2u) * width;
 		const uint16_t *r1 = raw16 + (size_t)(qy * 2u + 1u) * width;
 		uint32_t ty = (qy * 6u) / qh;
 		if (ty >= 6u) ty = 5u;
-		for (uint32_t qx = 0u; qx < qw; qx++) {
+		uint32_t qx = 0u;
+#if CAM_ISP_NEON
+		for (; qx + 4u <= qw; qx += 4u) {
 			uint32_t x2 = qx * 2u;
-			float q[4] = {
-				(float)r0[x2 + 0u] - bl,
-				(float)r0[x2 + 1u] - bl,
-				(float)r1[x2 + 0u] - bl,
-				(float)r1[x2 + 1u] - bl,
-			};
-			float rv = q[perm[0]] > 0.0f ? q[perm[0]] * wb_r : 0.0f;
-			float gv = 0.5f * ((q[perm[1]] > 0.0f ? q[perm[1]] : 0.0f) +
-			                   (q[perm[2]] > 0.0f ? q[perm[2]] : 0.0f)) * wb_g;
-			float bv = q[perm[3]] > 0.0f ? q[perm[3]] * wb_b : 0.0f;
-			float lin = udc_clampf((0.299f * rv + 0.587f * gv + 0.114f * bv) * inv_span, 0.0f, 1.0f);
+			uint16x4x2_t a0 = vld2_u16(r0 + x2);
+			uint16x4x2_t a1 = vld2_u16(r1 + x2);
+			float32x4_t fq0 = vcvtq_f32_u32(vmovl_u16(vqsub_u16(a0.val[0], v_bl16)));
+			float32x4_t fq1 = vcvtq_f32_u32(vmovl_u16(vqsub_u16(a0.val[1], v_bl16)));
+			float32x4_t fq2 = vcvtq_f32_u32(vmovl_u16(vqsub_u16(a1.val[0], v_bl16)));
+			float32x4_t fq3 = vcvtq_f32_u32(vmovl_u16(vqsub_u16(a1.val[1], v_bl16)));
+			float32x4_t s01 = vaddq_f32(vmulq_n_f32(fq0, pw0), vmulq_n_f32(fq1, pw1));
+			float32x4_t s23 = vaddq_f32(vmulq_n_f32(fq2, pw2), vmulq_n_f32(fq3, pw3));
+			float32x4_t lin = vminq_f32(vmaxq_f32(vaddq_f32(s01, s23), v_zero), v_one);
+			uint32x4_t li = vminq_u32(vcvtq_u32_f32(vaddq_f32(vmulq_f32(lin, v_1024), v_half)), v_1024u);
+			uint32_t l0 = vgetq_lane_u32(li, 0), l1 = vgetq_lane_u32(li, 1);
+			uint32_t l2 = vgetq_lane_u32(li, 2), l3 = vgetq_lane_u32(li, 3);
+			uint32_t t0 = tx_h[qx + 0u], t1 = tx_h[qx + 1u], t2 = tx_h[qx + 2u], t3 = tx_h[qx + 3u];
+			hist[ty][t0][fwd_bin[l0]]++; cnt[ty][t0]++;
+			hist[ty][t1][fwd_bin[l1]]++; cnt[ty][t1]++;
+			hist[ty][t2][fwd_bin[l2]]++; cnt[ty][t2]++;
+			hist[ty][t3][fwd_bin[l3]]++; cnt[ty][t3]++;
+		}
+#endif
+		for (; qx < qw; qx++) {
+			uint32_t x2 = qx * 2u;
+			uint32_t p0 = r0[x2 + 0u], p1 = r0[x2 + 1u];
+			uint32_t p2 = r1[x2 + 0u], p3 = r1[x2 + 1u];
+			float fq0 = (p0 > black_level) ? (float)(p0 - black_level) : 0.0f;
+			float fq1 = (p1 > black_level) ? (float)(p1 - black_level) : 0.0f;
+			float fq2 = (p2 > black_level) ? (float)(p2 - black_level) : 0.0f;
+			float fq3 = (p3 > black_level) ? (float)(p3 - black_level) : 0.0f;
+			float lin = udc_clampf((fq0 * pw0 + fq1 * pw1) + (fq2 * pw2 + fq3 * pw3), 0.0f, 1.0f);
 			uint32_t li = (uint32_t)(lin * 1024.0f + 0.5f);
 			if (li > 1024u) li = 1024u;
-			uint32_t bin = (uint32_t)(fwd_gamma[li] * 255.0f + 0.5f);
-			if (bin > 255u) bin = 255u;
-			uint32_t tx = (qx * 8u) / qw;
-			if (tx >= 8u) tx = 7u;
-			hist[ty][tx][bin]++;
+			uint32_t tx = tx_h[qx];
+			hist[ty][tx][fwd_bin[li]]++;
 			cnt[ty][tx]++;
 		}
 	}
@@ -5853,82 +5935,219 @@ isp_udc_global_contrast_raw16(uint16_t *raw16, uint32_t width, uint32_t height,
 	udc_smooth_tile_luts_3x3(lut0, lut1);
 	udc_smooth_tile_luts_3x3(lut1, lut0);
 
-	/* 3. Bilinear tile synthesis -> scalar linear-domain gain applied uniformly to all 4 Bayer phases! */
+	/* 3. Bilinear tile synthesis (precomputed per-row Y-interpolated LUT + per-col X LUT)
+	 *    -> scalar linear-domain gain applied uniformly to all 4 Bayer phases (ARM64 NEON 4-quad)! */
+	const float inv_qh6 = 6.0f / (float)qh;
+	const float bl_half = bl + 0.5f;
+	const int wl_i = (white_level > 65535u) ? 65535 : (int)white_level;
+	const bool clahe_active = (eff_clahe > 0.001f);
+	float row_lut[8][256];
+#if CAM_ISP_NEON
+	const float32x4_t v_bl_half   = vdupq_n_f32(bl_half);
+	const float32x4_t v_eff_clahe = vdupq_n_f32(eff_clahe);
+	const float32x4_t v_lin_min   = vdupq_n_f32(0.002f);
+	const float32x4_t v_gmin      = vdupq_n_f32(0.35f);
+	const float32x4_t v_gmax      = vdupq_n_f32(3.00f);
+	const int32x4_t   v_z32       = vdupq_n_s32(0);
+	const int32x4_t   v_one32     = vdupq_n_s32(1);
+	const int32x4_t   v_255s      = vdupq_n_s32(255);
+	const int32x4_t   v_wl_s32    = vdupq_n_s32(wl_i);
+#endif
+
 	for (uint32_t qy = 0u; qy < qh; qy++) {
 		uint16_t *r0 = raw16 + (size_t)(qy * 2u) * width;
 		uint16_t *r1 = raw16 + (size_t)(qy * 2u + 1u) * width;
-		float fy = (((float)qy + 0.5f) * 6.0f) / (float)qh - 0.5f;
-		if (fy < 0.0f) fy = 0.0f; else if (fy > 5.0f) fy = 5.0f;
-		int ty0 = (int)fy;
-		int ty1 = (ty0 < 5) ? (ty0 + 1) : 5;
-		float wy = fy - (float)ty0;
-		float iwy = 1.0f - wy;
+		float *grow = (gain_out != NULL) ? (gain_out + (size_t)qy * qw) : NULL;
+		const bool row_in_roi = (has_roi && (int32_t)qy >= ry0 && (int32_t)qy < ry1);
 
-		for (uint32_t qx = 0u; qx < qw; qx++) {
-			float fx = (((float)qx + 0.5f) * 8.0f) / (float)qw - 0.5f;
-			if (fx < 0.0f) fx = 0.0f; else if (fx > 7.0f) fx = 7.0f;
-			int tx0 = (int)fx;
-			int tx1 = (tx0 < 7) ? (tx0 + 1) : 7;
-			float wx = fx - (float)tx0;
-			float iwx = 1.0f - wx;
-
-			uint32_t x2 = qx * 2u;
-			float q[4] = {
-				(float)r0[x2 + 0u] - bl,
-				(float)r0[x2 + 1u] - bl,
-				(float)r1[x2 + 0u] - bl,
-				(float)r1[x2 + 1u] - bl,
-			};
-			float rv = q[perm[0]] > 0.0f ? q[perm[0]] * wb_r : 0.0f;
-			float gv = 0.5f * ((q[perm[1]] > 0.0f ? q[perm[1]] : 0.0f) +
-			                   (q[perm[2]] > 0.0f ? q[perm[2]] : 0.0f)) * wb_g;
-			float bv = q[perm[3]] > 0.0f ? q[perm[3]] * wb_b : 0.0f;
-			float lin = udc_clampf((0.299f * rv + 0.587f * gv + 0.114f * bv) * inv_span, 0.0f, 1.0f);
-
-			float gain = 1.0f;
-			if (lin > 0.002f && eff_clahe > 0.001f) {
-				uint32_t li = (uint32_t)(lin * 1024.0f + 0.5f);
-				if (li > 1024u) li = 1024u;
-				float p_in = fwd_gamma[li];
-				float bf = p_in * 255.0f;
-				int b0 = (int)bf;
-				if (b0 < 0) b0 = 0; else if (b0 > 255) b0 = 255;
-				int b1 = (b0 < 255) ? (b0 + 1) : 255;
-				float fb = bf - (float)b0;
-
-				float l00 = lut0[ty0][tx0][b0] * (1.0f - fb) + lut0[ty0][tx0][b1] * fb;
-				float l01 = lut0[ty0][tx1][b0] * (1.0f - fb) + lut0[ty0][tx1][b1] * fb;
-				float l10 = lut0[ty1][tx0][b0] * (1.0f - fb) + lut0[ty1][tx0][b1] * fb;
-				float l11 = lut0[ty1][tx1][b0] * (1.0f - fb) + lut0[ty1][tx1][b1] * fb;
-				float p_eq = (l00 * iwx + l01 * wx) * iwy + (l10 * iwx + l11 * wx) * wy;
-
-				float s_loc = eff_clahe;
-				if (has_roi && (int32_t)qx >= rx0 && (int32_t)qx < rx1 &&
-				    (int32_t)qy >= ry0 && (int32_t)qy < ry1) {
-					s_loc *= (1.0f - eff_roi);
+		if (clahe_active) {
+			float fy = ((float)qy + 0.5f) * inv_qh6 - 0.5f;
+			if (fy < 0.0f) fy = 0.0f; else if (fy > 5.0f) fy = 5.0f;
+			int ty0 = (int)fy;
+			int ty1 = (ty0 < 5) ? (ty0 + 1) : 5;
+			float wy = fy - (float)ty0;
+			float iwy = 1.0f - wy;
+			for (int tx = 0; tx < 8; tx++) {
+				const float *lt0 = lut0[ty0][tx];
+				const float *lt1 = lut0[ty1][tx];
+				float *dst = row_lut[tx];
+				int b = 0;
+#if CAM_ISP_NEON
+				for (; b < 256; b += 4) {
+					float32x4_t v0 = vld1q_f32(lt0 + b);
+					float32x4_t v1 = vld1q_f32(lt1 + b);
+					vst1q_f32(dst + b, vaddq_f32(vmulq_n_f32(v0, iwy), vmulq_n_f32(v1, wy)));
 				}
-				float p_tgt = udc_clampf(p_in * (1.0f - s_loc) + p_eq * s_loc, 0.0f, 1.0f);
-				uint32_t pi = (uint32_t)(p_tgt * 1024.0f + 0.5f);
-				if (pi > 1024u) pi = 1024u;
-				float lin_tgt = inv_gamma[pi];
-				gain = udc_clampf(lin_tgt / lin, 0.35f, 3.00f);
+#else
+				for (; b < 256; b++) {
+					dst[b] = lt0[b] * iwy + lt1[b] * wy;
+				}
+#endif
 			}
-			if (gain_out != NULL) {
-				gain_out[(size_t)qy * qw + qx] = gain;
+		}
+
+		uint32_t qx = 0u;
+#if CAM_ISP_NEON
+		for (; qx + 4u <= qw; qx += 4u) {
+			uint32_t x2 = qx * 2u;
+			uint16x4x2_t a0 = vld2_u16(r0 + x2);
+			uint16x4x2_t a1 = vld2_u16(r1 + x2);
+			float32x4_t fq0 = vcvtq_f32_u32(vmovl_u16(vqsub_u16(a0.val[0], v_bl16)));
+			float32x4_t fq1 = vcvtq_f32_u32(vmovl_u16(vqsub_u16(a0.val[1], v_bl16)));
+			float32x4_t fq2 = vcvtq_f32_u32(vmovl_u16(vqsub_u16(a1.val[0], v_bl16)));
+			float32x4_t fq3 = vcvtq_f32_u32(vmovl_u16(vqsub_u16(a1.val[1], v_bl16)));
+
+			float32x4_t g4 = v_one;
+			if (clahe_active) {
+				float32x4_t s01 = vaddq_f32(vmulq_n_f32(fq0, pw0), vmulq_n_f32(fq1, pw1));
+				float32x4_t s23 = vaddq_f32(vmulq_n_f32(fq2, pw2), vmulq_n_f32(fq3, pw3));
+				float32x4_t lin4 = vminq_f32(vmaxq_f32(vaddq_f32(s01, s23), v_zero), v_one);
+				uint32x4_t li4 = vminq_u32(vcvtq_u32_f32(vaddq_f32(vmulq_f32(lin4, v_1024), v_half)), v_1024u);
+				uint32_t li_a[4];
+				vst1q_u32(li_a, li4);
+				float pin_a[4] = {
+					fwd_gamma[li_a[0]], fwd_gamma[li_a[1]],
+					fwd_gamma[li_a[2]], fwd_gamma[li_a[3]],
+				};
+				float32x4_t pin4 = vld1q_f32(pin_a);
+				float32x4_t bf4  = vmulq_n_f32(pin4, 255.0f);
+				int32x4_t   b0v  = vminq_s32(vmaxq_s32(vcvtq_s32_f32(bf4), v_z32), v_255s);
+				int32x4_t   b1v  = vminq_s32(vaddq_s32(b0v, v_one32), v_255s);
+				float32x4_t fb4  = vsubq_f32(bf4, vcvtq_f32_s32(b0v));
+				float32x4_t ifb4 = vsubq_f32(v_one, fb4);
+				int32_t b0_a[4], b1_a[4];
+				vst1q_s32(b0_a, b0v);
+				vst1q_s32(b1_a, b1v);
+
+				const float *rx0_0 = row_lut[tx0_lut[qx + 0u]], *rx1_0 = row_lut[tx1_lut[qx + 0u]];
+				const float *rx0_1 = row_lut[tx0_lut[qx + 1u]], *rx1_1 = row_lut[tx1_lut[qx + 1u]];
+				const float *rx0_2 = row_lut[tx0_lut[qx + 2u]], *rx1_2 = row_lut[tx1_lut[qx + 2u]];
+				const float *rx0_3 = row_lut[tx0_lut[qx + 3u]], *rx1_3 = row_lut[tx1_lut[qx + 3u]];
+				float t00_a[4] = { rx0_0[b0_a[0]], rx0_1[b0_a[1]], rx0_2[b0_a[2]], rx0_3[b0_a[3]] };
+				float t01_a[4] = { rx0_0[b1_a[0]], rx0_1[b1_a[1]], rx0_2[b1_a[2]], rx0_3[b1_a[3]] };
+				float t10_a[4] = { rx1_0[b0_a[0]], rx1_1[b0_a[1]], rx1_2[b0_a[2]], rx1_3[b0_a[3]] };
+				float t11_a[4] = { rx1_0[b1_a[0]], rx1_1[b1_a[1]], rx1_2[b1_a[2]], rx1_3[b1_a[3]] };
+
+				float32x4_t wx4  = vld1q_f32(wx_lut + qx);
+				float32x4_t iwx4 = vsubq_f32(v_one, wx4);
+				float32x4_t vx0  = vaddq_f32(vmulq_f32(vld1q_f32(t00_a), ifb4), vmulq_f32(vld1q_f32(t01_a), fb4));
+				float32x4_t vx1  = vaddq_f32(vmulq_f32(vld1q_f32(t10_a), ifb4), vmulq_f32(vld1q_f32(t11_a), fb4));
+				float32x4_t peq4 = vaddq_f32(vmulq_f32(vx0, iwx4), vmulq_f32(vx1, wx4));
+
+				float32x4_t sloc4 = v_eff_clahe;
+				if (row_in_roi && (int32_t)(qx + 4u) > rx0 && (int32_t)qx < rx1) {
+					float sl_a[4];
+					for (uint32_t j = 0u; j < 4u; j++) {
+						int32_t cx = (int32_t)(qx + j);
+						sl_a[j] = (cx >= rx0 && cx < rx1) ? (eff_clahe * (1.0f - eff_roi)) : eff_clahe;
+					}
+					sloc4 = vld1q_f32(sl_a);
+				}
+				float32x4_t ptgt4 = vminq_f32(vmaxq_f32(
+				    vaddq_f32(vmulq_f32(pin4, vsubq_f32(v_one, sloc4)), vmulq_f32(peq4, sloc4)),
+				    v_zero), v_one);
+				uint32x4_t pi4 = vminq_u32(vcvtq_u32_f32(vaddq_f32(vmulq_f32(ptgt4, v_1024), v_half)), v_1024u);
+				uint32_t pi_a[4];
+				vst1q_u32(pi_a, pi4);
+				float ltgt_a[4] = {
+					inv_gamma[pi_a[0]], inv_gamma[pi_a[1]],
+					inv_gamma[pi_a[2]], inv_gamma[pi_a[3]],
+				};
+				uint32x4_t active_m = vcgtq_f32(lin4, v_lin_min);
+				float32x4_t safe_lin = vbslq_f32(active_m, lin4, v_one);
+				float32x4_t raw_g = vminq_f32(vmaxq_f32(vdivq_f32(vld1q_f32(ltgt_a), safe_lin), v_gmin), v_gmax);
+				g4 = vbslq_f32(active_m, raw_g, v_one);
+			}
+			if (grow != NULL) {
+				vst1q_f32(grow + qx, g4);
 			}
 
 			/* Apply identical scalar gain to all 4 Bayer phases -> 0.00% R/G & B/G WB drift! */
-			for (int k = 0; k < 4; k++) {
-				float v = (q[k] > 0.0f) ? (bl + q[k] * gain) : (bl + q[k]);
-				int iv = (int)(v + 0.5f);
-				if (iv < 0) iv = 0; else if (iv > (int)white_level) iv = (int)white_level;
-				if (k == 0) r0[x2 + 0u] = (uint16_t)iv;
-				else if (k == 1) r0[x2 + 1u] = (uint16_t)iv;
-				else if (k == 2) r1[x2 + 0u] = (uint16_t)iv;
-				else r1[x2 + 1u] = (uint16_t)iv;
+			uint16x4_t out0 = vbsl_u16(vcgt_u16(a0.val[0], v_bl16),
+			    vqmovun_s32(vminq_s32(vcvtq_s32_f32(vaddq_f32(v_bl_half, vmulq_f32(fq0, g4))), v_wl_s32)),
+			    a0.val[0]);
+			uint16x4_t out1 = vbsl_u16(vcgt_u16(a0.val[1], v_bl16),
+			    vqmovun_s32(vminq_s32(vcvtq_s32_f32(vaddq_f32(v_bl_half, vmulq_f32(fq1, g4))), v_wl_s32)),
+			    a0.val[1]);
+			uint16x4_t out2 = vbsl_u16(vcgt_u16(a1.val[0], v_bl16),
+			    vqmovun_s32(vminq_s32(vcvtq_s32_f32(vaddq_f32(v_bl_half, vmulq_f32(fq2, g4))), v_wl_s32)),
+			    a1.val[0]);
+			uint16x4_t out3 = vbsl_u16(vcgt_u16(a1.val[1], v_bl16),
+			    vqmovun_s32(vminq_s32(vcvtq_s32_f32(vaddq_f32(v_bl_half, vmulq_f32(fq3, g4))), v_wl_s32)),
+			    a1.val[1]);
+			uint16x4x2_t w0, w1;
+			w0.val[0] = out0; w0.val[1] = out1;
+			w1.val[0] = out2; w1.val[1] = out3;
+			vst2_u16(r0 + x2, w0);
+			vst2_u16(r1 + x2, w1);
+		}
+#endif
+		for (; qx < qw; qx++) {
+			uint32_t x2 = qx * 2u;
+			uint32_t p0 = r0[x2 + 0u], p1 = r0[x2 + 1u];
+			uint32_t p2 = r1[x2 + 0u], p3 = r1[x2 + 1u];
+			float fq0 = (p0 > black_level) ? (float)(p0 - black_level) : 0.0f;
+			float fq1 = (p1 > black_level) ? (float)(p1 - black_level) : 0.0f;
+			float fq2 = (p2 > black_level) ? (float)(p2 - black_level) : 0.0f;
+			float fq3 = (p3 > black_level) ? (float)(p3 - black_level) : 0.0f;
+
+			float gain = 1.0f;
+			if (clahe_active) {
+				float lin = udc_clampf((fq0 * pw0 + fq1 * pw1) + (fq2 * pw2 + fq3 * pw3), 0.0f, 1.0f);
+				if (lin > 0.002f) {
+					uint32_t li = (uint32_t)(lin * 1024.0f + 0.5f);
+					if (li > 1024u) li = 1024u;
+					float p_in = fwd_gamma[li];
+					float bf = p_in * 255.0f;
+					int b0 = (int)bf;
+					if (b0 < 0) b0 = 0; else if (b0 > 255) b0 = 255;
+					int b1 = (b0 < 255) ? (b0 + 1) : 255;
+					float fb = bf - (float)b0;
+					float ifb = 1.0f - fb;
+					uint32_t tx0 = tx0_lut[qx];
+					uint32_t tx1 = tx1_lut[qx];
+					float wx = wx_lut[qx];
+					float iwx = 1.0f - wx;
+
+					float vx0 = row_lut[tx0][b0] * ifb + row_lut[tx0][b1] * fb;
+					float vx1 = row_lut[tx1][b0] * ifb + row_lut[tx1][b1] * fb;
+					float p_eq = vx0 * iwx + vx1 * wx;
+
+					float s_loc = eff_clahe;
+					if (row_in_roi && (int32_t)qx >= rx0 && (int32_t)qx < rx1) {
+						s_loc *= (1.0f - eff_roi);
+					}
+					float p_tgt = udc_clampf(p_in * (1.0f - s_loc) + p_eq * s_loc, 0.0f, 1.0f);
+					uint32_t pi = (uint32_t)(p_tgt * 1024.0f + 0.5f);
+					if (pi > 1024u) pi = 1024u;
+					float lin_tgt = inv_gamma[pi];
+					gain = udc_clampf(lin_tgt / lin, 0.35f, 3.00f);
+				}
+			}
+			if (grow != NULL) {
+				grow[qx] = gain;
+			}
+
+			/* Apply identical scalar gain to all 4 Bayer phases -> 0.00% R/G & B/G WB drift! */
+			if (p0 > black_level) {
+				int iv = (int)(bl_half + fq0 * gain);
+				r0[x2 + 0u] = (uint16_t)(iv > wl_i ? wl_i : iv);
+			}
+			if (p1 > black_level) {
+				int iv = (int)(bl_half + fq1 * gain);
+				r0[x2 + 1u] = (uint16_t)(iv > wl_i ? wl_i : iv);
+			}
+			if (p2 > black_level) {
+				int iv = (int)(bl_half + fq2 * gain);
+				r1[x2 + 0u] = (uint16_t)(iv > wl_i ? wl_i : iv);
+			}
+			if (p3 > black_level) {
+				int iv = (int)(bl_half + fq3 * gain);
+				r1[x2 + 1u] = (uint16_t)(iv > wl_i ? wl_i : iv);
 			}
 		}
 	}
+	free(x_heap);
 	return true;
 }
 
