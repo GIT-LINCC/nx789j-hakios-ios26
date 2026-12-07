@@ -82,18 +82,25 @@ static bool     psci_osi_active;
 static bool     psci_smp_init_done;
 static volatile uint32_t psci_c4_disabled, psci_cl5_disabled;
 static volatile uint32_t psci_c0_active_mask, psci_c1_active_mask;
+static volatile uint32_t psci_c0_online_mask, psci_c1_online_mask; /* v58-w23: online cluster members */
+static volatile uint64_t psci_cpu_wake_abs[32];                    /* v58-w23: expected wake abs ticks while CL5-voting */
 static uint32_t psci_smp_boot_pending_mask;             /* v58-w16: registered non-boot CPUs pending CPU_ON */
 static volatile uint32_t psci_idle_policy_flags;        /* bit0=interactive touch boost, bit1=panel dark */
 static volatile uint64_t psci_c4_ok, psci_cl5_ok, psci_cl5_c0_ok, psci_cl5_c1_ok;
 static volatile uint64_t psci_cl5_denied, psci_idle_errs, psci_wfi_skips;
+static volatile uint64_t psci_cl5_short_kept, psci_cl5_sib_skips, psci_cl5_cool_blocks; /* v58-w23 telemetry */
 static volatile int64_t  psci_idle_last_err;
 static uint32_t psci_cl5_bright = 2u;                   /* v58-w8: default 2 = Prime-only CL5 while lit & quiet; 0=dark-only, 1=both */
 static uint64_t psci_cl5_win_ticks;                     /* v25: 1 s DENIED storm window in mach ticks */
+static uint64_t psci_cl5_sib_min_ticks;                 /* v58-w23: 4.5 ms min sibling remaining ticks for CL5 */
 static volatile uint64_t psci_cl5_win_t0, psci_cl5_storm_trips;
 static volatile uint32_t psci_cl5_win_denied;
+static volatile uint64_t psci_cl5_cool_until;           /* v58-w23: exponential storm cooldown deadline (ticks) */
+static volatile uint32_t psci_cl5_storm_streak;         /* v58-w23: consecutive storm trips (0..3 -> 1/2/4/8 s) */
 static uint32_t psci_c4_v54 = 1u;                       /* v54: boot-arg psci_c4_v54=0 restores the Wave-5 C4 floors */
 static uint32_t psci_c4_quiet_us = 1000u;               /* v54: boot-arg psci_c4_quiet_us (bright, no boost) */
 static uint32_t psci_c4_active_us = 2000u;              /* v54: boot-arg psci_c4_active_us (touch / GPU boost) */
+static bool     psci_c4_quiet_explicit;                 /* v58-w23: true if boot-arg psci_c4_quiet_us was explicit */
 
 /* H1_PSCI_CL5_PURE_START */
 /* ---- Pure Wave-5 adaptive PSCI C4 residency threshold (host-testable, FP_ARITH=0) ---- */
@@ -286,6 +293,115 @@ psci_cl5_boot_pending_block_w16(uint32_t boot_pending_mask)
 }
 /* W16_PSCI_OFFLINE_PURE_END */
 
+/* W23_PSCI_CL5_OPT_PURE_START */
+/*
+ * Wave-23 PSCI OSI Last-Man CL5 precision voting, sibling next-wakeup check, exponential
+ * DENIED-storm cooldown, and quiet-light C4 floor tuning (host-testable, lock-free, FP_ARITH=0):
+ *   1. Short C4 (rem_ns < 10 ms) MUST NOT clear psci_c{0,1}_active_mask or publish
+ *      cluster0_xnu_idle=1: matches upstream Linux cpuidle-psci/genpd domain residency rules,
+ *      eliminates cross-core PSCI_RET_DENIED (-3) traps in dark/bright standby, avoids bogus
+ *      Core-0 CL5 triggers, and saves cross-core atomic RMW cache-line bouncing on short C4.
+ *   2. Stale sibling wake-deadline guard: before Last-Man requests CL5 or publishes
+ *      cluster0_xnu_idle=1, verify every already-sleeping sibling in the same cluster still has
+ *      >= 4.5 ms remaining (> SM8750 CL5 2.15 + 1.98 = 4.13 ms break-even). If any sibling's
+ *      timer already expired or fires within < 4.5 ms, skip CL5 cleanly and enter C4.
+ *   3. Exponential storm cooldown (1 s -> 2 s -> 4 s -> 8 s): stops repeating 64x DENIED/s bursts
+ *      during sustained dark/bright micro-wakeup storms; resets to 0 on the first successful CL5.
+ *   4. Quiet-light C4 floor (700 us Perf / 800 us Prime, >=25%/17% above SM8750 DTS 560/686 us
+ *      break-even): active ONLY when !dark && !interactive && quiet_light && default v54 (never
+ *      touches dark 600 us, interactive 120 Hz 2000 us, or explicit psci_c4_quiet_us= overrides).
+ */
+#define PSCI_CL5_MIN_RESIDENCY_NS_W23   10000000ULL     /* 10 ms CL5 residency threshold */
+#define PSCI_CL5_SIBLING_MIN_REM_NS_W23 4500000ULL      /* 4.5 ms min sibling remaining residency */
+#define PSCI_CL5_COOL_MAX_SHIFT_W23     3u              /* 1 s << 3 = 8 s max storm cooldown */
+#define PSCI_C4_QLIGHT_PERF_NS_W23      700000ULL       /* 700 us Perf quiet-light C4 (>560 us DTS) */
+#define PSCI_C4_QLIGHT_PRIME_NS_W23     800000ULL       /* 800 us Prime quiet-light C4 (>686 us DTS) */
+#define PSCI_REM_TICKS_CAP_NS_W23       3600000000000ULL /* 1 h clamp before ns->ticks conversion */
+#define PSCI_W23_MAX_TRACKED_CPUS       32u
+
+static inline uint64_t
+psci_sat_add_u64_w23(uint64_t a, uint64_t b)
+{
+	return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+static inline bool
+psci_should_vote_cl5_w23(uint32_t idle_mode, bool osi_active, bool cl5_block,
+    bool interactive, uint64_t rem_ns)
+{
+	return idle_mode >= 2u && osi_active && !cl5_block && !interactive &&
+	    rem_ns >= PSCI_CL5_MIN_RESIDENCY_NS_W23;
+}
+
+static inline bool
+psci_cluster_siblings_cl5_safe_w23(int self_cpu, uint32_t cluster_online_mask,
+    const volatile uint64_t *wake_abs_arr, uint32_t max_cpus, uint64_t now_abs, uint64_t min_sib_rem_ticks)
+{
+	if (wake_abs_arr == NULL || self_cpu < 0 || self_cpu >= 32) {
+		return false;
+	}
+	uint32_t lim = max_cpus < PSCI_W23_MAX_TRACKED_CPUS ? max_cpus : PSCI_W23_MAX_TRACKED_CPUS;
+	uint32_t sib_mask = cluster_online_mask & ~(1u << (unsigned)self_cpu);
+	for (uint32_t c = 0u; c < lim && sib_mask != 0u; c++) {
+		if ((sib_mask & (1u << c)) == 0u) {
+			continue;
+		}
+		sib_mask &= ~(1u << c);
+		uint64_t w = __atomic_load_n(&wake_abs_arr[c], __ATOMIC_ACQUIRE);
+		if (w == 0ULL || w <= now_abs || (w - now_abs) < min_sib_rem_ticks) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static inline bool
+psci_cl5_cooldown_blocked_w23(uint64_t now, uint64_t cool_until, uint64_t win_ticks)
+{
+	if (cool_until == 0ULL || win_ticks == 0ULL || now >= cool_until) {
+		return false;
+	}
+	uint64_t max_span = win_ticks << PSCI_CL5_COOL_MAX_SHIFT_W23;
+	if ((cool_until - now) > max_span) {
+		return false;
+	}
+	return true;
+}
+
+static inline uint64_t
+psci_cl5_storm_cooldown_deadline_w23(uint64_t now, uint32_t *streak, uint64_t win_ticks)
+{
+	uint32_t sh = 0u;
+	if (streak != NULL) {
+		sh = *streak;
+		if (sh > PSCI_CL5_COOL_MAX_SHIFT_W23) {
+			sh = PSCI_CL5_COOL_MAX_SHIFT_W23;
+		}
+		if (*streak < PSCI_CL5_COOL_MAX_SHIFT_W23) {
+			(*streak)++;
+		}
+	}
+	if (win_ticks == 0ULL) {
+		return 0ULL;
+	}
+	uint64_t span = win_ticks << sh;
+	return psci_sat_add_u64_w23(now, span);
+}
+
+static inline uint64_t
+psci_c4_floor_w23_ns(uint64_t base_c4_ns, bool dark, bool interactive, bool is_prime,
+    bool quiet_light, bool explicit_quiet_arg)
+{
+	if (dark || interactive || !quiet_light || explicit_quiet_arg) {
+		return base_c4_ns;
+	}
+	if (base_c4_ns != (uint64_t)PSCI_C4_V54_QUIET_US_DEFAULT * 1000ULL) {
+		return base_c4_ns;
+	}
+	return is_prime ? PSCI_C4_QLIGHT_PRIME_NS_W23 : PSCI_C4_QLIGHT_PERF_NS_W23;
+}
+/* W23_PSCI_CL5_OPT_PURE_END */
+
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
 #define PSCI_SMP_STOP_SECONDS   3       /* ... and the cores that were told to stop */
 
@@ -342,6 +458,7 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 
 extern bool redwood_ufs_core0_is_suspended(void) __attribute__((weak));
 extern void redwood_ufs_set_c0_xnu_idle(uint32_t idle) __attribute__((weak));
+extern bool hakios_cpu_idle_quiet_light_get(void) __attribute__((weak));
 
 /* v54: the C4 floor in force (psci_c4_v54=0: the Wave-5 floors exactly as before). */
 static inline uint64_t
@@ -367,11 +484,17 @@ psci_cluster_mark_active(int cpu, bool active)
 	if (cpu < 0 || cpu >= 32) {
 		return;
 	}
-	volatile uint32_t *maskp = psci_cpu_is_prime(cpu) ? &psci_c1_active_mask : &psci_c0_active_mask;
+	bool is_prime = psci_cpu_is_prime(cpu);
+	volatile uint32_t *maskp = is_prime ? &psci_c1_active_mask : &psci_c0_active_mask;
+	volatile uint32_t *onp = is_prime ? &psci_c1_online_mask : &psci_c0_online_mask;
+	uint32_t bit = (1u << (unsigned)cpu);
 	if (active) {
-		(void)__atomic_or_fetch(maskp, (1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
+		(void)__atomic_or_fetch(onp, bit, __ATOMIC_ACQ_REL);
+		(void)__atomic_or_fetch(maskp, bit, __ATOMIC_ACQ_REL);
 	} else {
-		(void)__atomic_and_fetch(maskp, ~(1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
+		__atomic_store_n(&psci_cpu_wake_abs[cpu], 0ULL, __ATOMIC_RELEASE);
+		(void)__atomic_and_fetch(maskp, ~bit, __ATOMIC_ACQ_REL);
+		(void)__atomic_and_fetch(onp, ~bit, __ATOMIC_ACQ_REL);
 	}
 }
 
@@ -421,9 +544,10 @@ psci_smp_init(void)
 			psci_cl5_bright = psci_cl5_bright_resolve_pure(has_cl5_bright, psci_cl5_bright);
 		}
 		(void)PE_parse_boot_argn("psci_c4_v54", &psci_c4_v54, sizeof(psci_c4_v54));
-		(void)PE_parse_boot_argn("psci_c4_quiet_us", &psci_c4_quiet_us, sizeof(psci_c4_quiet_us));
+		psci_c4_quiet_explicit = PE_parse_boot_argn("psci_c4_quiet_us", &psci_c4_quiet_us, sizeof(psci_c4_quiet_us));
 		(void)PE_parse_boot_argn("psci_c4_active_us", &psci_c4_active_us, sizeof(psci_c4_active_us));
 		nanoseconds_to_absolutetime(NSEC_PER_SEC, &psci_cl5_win_ticks);
+		nanoseconds_to_absolutetime(PSCI_CL5_SIBLING_MIN_REM_NS_W23, &psci_cl5_sib_min_ticks);
 		int64_t feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
 		psci_idle_supported = (feat >= 0);
 		uint32_t dt_osi = 0u, dt_c0_idle = 0u;
@@ -491,10 +615,16 @@ psci_smp_idle(uint64_t rem_ns)
 	int cpu = cpu_number();
 	bool is_prime = psci_cpu_is_prime(cpu);
 	bool tracked = (cpu >= 0 && cpu < 32);
+	bool quiet_light = (!dark && !interactive && hakios_cpu_idle_quiet_light_get != NULL &&
+	    hakios_cpu_idle_quiet_light_get());
+	c4_min_ns = psci_c4_floor_w23_ns(c4_min_ns, dark, interactive, is_prime, quiet_light, psci_c4_quiet_explicit);
 	volatile uint32_t *maskp = is_prime ? &psci_c1_active_mask : &psci_c0_active_mask;
+	volatile uint32_t *onp = is_prime ? &psci_c1_online_mask : &psci_c0_online_mask;
 	uint32_t rem_active = 1u;
 	bool core0_susp = false;
 	bool cl5_block;
+	bool vote_cl5 = false;
+	uint64_t now_abs = 0ULL;
 
 	if (!psci_idle_supported || psci_idle_mode == 0 || os_atomic_load(&psci_smp_stopping, acquire)) {
 		return false;
@@ -505,11 +635,13 @@ psci_smp_idle(uint64_t rem_ns)
 		}
 		return false;
 	}
-	/* v25: CL5 only under loader OSI, while dark (or psci_cl5_bright=1), outside a DENIED storm window. */
+	/* v25: CL5 only under loader OSI, while dark (or psci_cl5_bright=1/2), outside a DENIED storm window. */
 	cl5_block = os_atomic_load(&psci_cl5_disabled, relaxed) != 0u || !psci_osi_active;
 	if (!cl5_block) {
+		now_abs = mach_absolute_time();
 		cl5_block = !psci_cl5_allowed_pure(dark, psci_cl5_bright != 0u, mach_absolute_time(),
-		    psci_cl5_win_t0, psci_cl5_win_denied, psci_cl5_win_ticks);
+		    os_atomic_load(&psci_cl5_win_t0, relaxed), os_atomic_load(&psci_cl5_win_denied, relaxed),
+		    psci_cl5_win_ticks);
 	}
 	if (!cl5_block) {
 		/* v54 psci_cl5_bright=2: while lit, Prime-cluster CL5 only, never during a touch/GPU boost */
@@ -519,8 +651,28 @@ psci_smp_idle(uint64_t rem_ns)
 		/* v58-w16: keep cluster CL5 off until all registered secondary CPUs finish CPU_ON bring-up */
 		cl5_block = psci_cl5_boot_pending_block_w16(os_atomic_load(&psci_smp_boot_pending_mask, acquire));
 	}
-	if (tracked) {
+	if (!cl5_block && psci_cl5_cooldown_blocked_w23(now_abs, os_atomic_load(&psci_cl5_cool_until, acquire),
+	    psci_cl5_win_ticks)) {
+		/* v58-w23: exponential storm cooldown active (1..8 s); skip CL5 without extra DENIED traps */
+		cl5_block = true;
+		os_atomic_inc(&psci_cl5_cool_blocks, relaxed);
+	}
+	vote_cl5 = tracked && psci_should_vote_cl5_w23(psci_idle_mode, psci_osi_active, cl5_block, interactive, rem_ns);
+	if (vote_cl5) {
+		uint64_t capped_ns = rem_ns > PSCI_REM_TICKS_CAP_NS_W23 ? PSCI_REM_TICKS_CAP_NS_W23 : rem_ns;
+		uint64_t rem_ticks = 0ULL;
+		nanoseconds_to_absolutetime(capped_ns, &rem_ticks);
+		__atomic_store_n(&psci_cpu_wake_abs[cpu], psci_sat_add_u64_w23(now_abs, rem_ticks), __ATOMIC_RELEASE);
 		rem_active = __atomic_and_fetch(maskp, ~(1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
+		if (rem_active == 0u && !cl5_block) {
+			uint32_t on_mask = __atomic_load_n(onp, __ATOMIC_ACQUIRE);
+			if (!psci_cluster_siblings_cl5_safe_w23(cpu, on_mask, psci_cpu_wake_abs,
+			    PSCI_W23_MAX_TRACKED_CPUS, now_abs, psci_cl5_sib_min_ticks)) {
+				/* v58-w23: a sleeping sibling wakes in <4.5 ms -> skip CL5 & do not arm Core-0 CL5 */
+				cl5_block = true;
+				os_atomic_inc(&psci_cl5_sib_skips, relaxed);
+			}
+		}
 		if (!is_prime && rem_active == 0u && !cl5_block && redwood_ufs_set_c0_xnu_idle != NULL) {
 			redwood_ufs_set_c0_xnu_idle(1u);
 			if (__atomic_load_n(maskp, __ATOMIC_ACQUIRE) != 0u) {
@@ -528,6 +680,9 @@ psci_smp_idle(uint64_t rem_ns)
 				rem_active = 1u;
 			}
 		}
+	} else if (tracked && psci_osi_active && !cl5_block && !interactive && rem_ns < PSCI_CL5_MIN_RESIDENCY_NS_W23) {
+		/* v58-w23: short C4 (<10 ms) keeps cluster active bit so siblings/Core-0 never issue doomed CL5 */
+		os_atomic_inc(&psci_cl5_short_kept, relaxed);
 	}
 	if (!is_prime && rem_active == 0u && !cl5_block && redwood_ufs_core0_is_suspended != NULL) {
 		core0_susp = redwood_ufs_core0_is_suspended();
@@ -536,11 +691,12 @@ psci_smp_idle(uint64_t rem_ns)
 	    os_atomic_load(&psci_c4_disabled, relaxed) != 0u,
 	    interactive, is_prime, rem_active, core0_susp, rem_ns, c4_min_ns);
 	if (state == 0u) {
-		if (tracked) {
+		if (vote_cl5) {
 			(void)__atomic_or_fetch(maskp, (1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
-		}
-		if (!is_prime && psci_osi_active && redwood_ufs_set_c0_xnu_idle != NULL) {
-			redwood_ufs_set_c0_xnu_idle(0u);
+			__atomic_store_n(&psci_cpu_wake_abs[cpu], 0ULL, __ATOMIC_RELEASE);
+			if (!is_prime && psci_osi_active && redwood_ufs_set_c0_xnu_idle != NULL) {
+				redwood_ufs_set_c0_xnu_idle(0u);
+			}
 		}
 		return false;
 	}
@@ -549,16 +705,22 @@ psci_smp_idle(uint64_t rem_ns)
 	int cls = psci_classify_idle_rc_pure(state, rc);
 	if (cls == 1 || cls == 2) {
 		if (cls == 1) {
-			uint64_t win_t0 = psci_cl5_win_t0;
+			uint64_t win_t0 = os_atomic_load(&psci_cl5_win_t0, relaxed);
 			uint32_t den;
+			uint64_t den_now = mach_absolute_time();
 
 			os_atomic_inc(&psci_cl5_denied, relaxed);
-			/* v25 storm guard (racy by design: a heuristic shared by the cores, never a correctness gate) */
-			den = psci_cl5_note_denied_pure(mach_absolute_time(), &win_t0, psci_cl5_win_denied, psci_cl5_win_ticks);
-			psci_cl5_win_t0 = win_t0;
-			psci_cl5_win_denied = den;
+			/* v25+w23 storm guard (racy heuristic, never a correctness gate) + exponential cooldown */
+			den = psci_cl5_note_denied_pure(mach_absolute_time(), &win_t0,
+			    os_atomic_load(&psci_cl5_win_denied, relaxed), psci_cl5_win_ticks);
+			os_atomic_store(&psci_cl5_win_t0, win_t0, relaxed);
+			os_atomic_store(&psci_cl5_win_denied, den, relaxed);
 			if (den == PSCI_CL5_DENY_STORM_LIMIT) {
 				/* (no printf here: this is the idle path, interrupts masked) */
+				uint32_t streak = os_atomic_load(&psci_cl5_storm_streak, relaxed);
+				uint64_t cool_dl = psci_cl5_storm_cooldown_deadline_w23(den_now, &streak, psci_cl5_win_ticks);
+				os_atomic_store(&psci_cl5_storm_streak, streak, relaxed);
+				os_atomic_store(&psci_cl5_cool_until, cool_dl, release);
 				os_atomic_inc(&psci_cl5_storm_trips, relaxed);
 			}
 		} else {
@@ -574,15 +736,21 @@ psci_smp_idle(uint64_t rem_ns)
 		}
 	}
 
-	if (tracked) {
+	if (vote_cl5) {
+		/* Publish active bit BEFORE clearing wake_abs so siblings never see active==0 with wake_abs==0. */
 		(void)__atomic_or_fetch(maskp, (1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
-	}
-	if (!is_prime && psci_osi_active && redwood_ufs_set_c0_xnu_idle != NULL) {
-		redwood_ufs_set_c0_xnu_idle(0u);
+		__atomic_store_n(&psci_cpu_wake_abs[cpu], 0ULL, __ATOMIC_RELEASE);
+		if (!is_prime && psci_osi_active && redwood_ufs_set_c0_xnu_idle != NULL) {
+			redwood_ufs_set_c0_xnu_idle(0u);
+		}
 	}
 
 	if (cls == 0) {
 		if (state == PSCI_STATE_CLUS_RET_PLL) {
+			if (os_atomic_load(&psci_cl5_storm_streak, relaxed) != 0u) {
+				os_atomic_store(&psci_cl5_storm_streak, 0u, relaxed);
+				os_atomic_store(&psci_cl5_cool_until, 0ULL, release);
+			}
 			os_atomic_inc(&psci_cl5_ok, relaxed);
 			if (is_prime) {
 				os_atomic_inc(&psci_cl5_c1_ok, relaxed);
@@ -669,6 +837,16 @@ psci_smp_cl5_guard_stats(uint64_t *trips, uint32_t *bright)
 {
 	if (trips) *trips = os_atomic_load(&psci_cl5_storm_trips, relaxed);
 	if (bright) *bright = psci_cl5_bright;
+}
+
+/* v58-w23: CL5 precision-voting & cooldown diagnostics (0 cmdline cost). */
+void psci_smp_w23_stats(uint64_t *short_c4_kept, uint64_t *sib_skips, uint64_t *cool_blocks);
+void
+psci_smp_w23_stats(uint64_t *short_c4_kept, uint64_t *sib_skips, uint64_t *cool_blocks)
+{
+	if (short_c4_kept) *short_c4_kept = os_atomic_load(&psci_cl5_short_kept, relaxed);
+	if (sib_skips) *sib_skips = os_atomic_load(&psci_cl5_sib_skips, relaxed);
+	if (cool_blocks) *cool_blocks = os_atomic_load(&psci_cl5_cool_blocks, relaxed);
 }
 
 /* A processor other than the boot processor says how far it has come. */

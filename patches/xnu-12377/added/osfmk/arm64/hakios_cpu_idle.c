@@ -295,11 +295,45 @@ hakios_v56_filter_quiet_prime_spill(int chosen, uint64_t prime_mask, int pri,
 }
 /* V56_QUIET_LIGHT_PURE_END */
 
+/* W23_PRIME_GUARD_PURE_START */
+/*
+ * Wave-23 Prime deep-sleep hint guard (host-testable, lock-free, FP_ARITH=0):
+ *   Closes the last_processor bypass where a low-priority / housekeeping thread (pri < 37 or
+ *   80..96) whose hint_cpu is an idle Prime core slips past hakios_pick_idle_cpu()'s v23/v56
+ *   no-spill guard when all Perf cores are momentarily busy during panel_dark or quiet_light.
+ *   Overriding the hint sends sched_prim.c into hakios_pick_idle_cpu(), which returns -1 so the
+ *   thread queues onto the least-loaded active Perf core (deadlock-free) instead of waking
+ *   Prime out of CL5 PLL-off sleep and causing cross-core CL5 DENIED churn.
+ */
+static inline bool
+hakios_w23_should_guard_prime_lowpri_hint(int hint_cpu, uint64_t idle_map, uint64_t prime_mask,
+    int pri, int mode, bool panel_dark, bool touch_active, bool quiet_light)
+{
+	if (mode == 0 || prime_mask == 0ULL || idle_map == 0ULL || hint_cpu < 0 || hint_cpu >= 64) {
+		return false;
+	}
+	if (((prime_mask >> (unsigned)hint_cpu) & 1ULL) == 0ULL) {
+		return false;
+	}
+	if (!(pri < 37 || (pri >= 80 && pri < 97))) {
+		return false;
+	}
+	if (panel_dark) {
+		return true;
+	}
+	if (quiet_light && hakios_quiet_bright_pure(mode, false, touch_active)) {
+		return true;
+	}
+	return false;
+}
+/* W23_PRIME_GUARD_PURE_END */
+
 extern uint64_t redwood_touch_last;     /* bsd/dev/redwood_input.c: mach time of the latest touch report */
 static uint64_t hakios_touch_window_ticks;
 static uint64_t hakios_sched_quiet_keep;        /* v54: Perf->Prime overrides declined on a quiet lit screen */
 static uint64_t hakios_sched_quiet_perf;        /* v54: idle searches answered Perf-first on a quiet lit screen */
 static uint32_t hakios_sched_quiet_light;       /* v56: governor-confirmed sustained quiet bright light load */
+static uint64_t hakios_sched_prime_guard;       /* v58-w23: low-pri Prime hints blocked while dark/quiet_light */
 
 static inline bool
 hakios_touch_active_now(void)
@@ -409,6 +443,13 @@ hakios_cpu_idle_set_quiet_light(bool quiet_light)
 	}
 }
 
+bool hakios_cpu_idle_quiet_light_get(void);
+bool
+hakios_cpu_idle_quiet_light_get(void)
+{
+	return os_atomic_load(&hakios_sched_quiet_light, relaxed) != 0u;
+}
+
 bool hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri);
 bool
 hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri)
@@ -423,6 +464,10 @@ hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri)
 
 	if (!ov && hakios_v56_should_drain_prime_hint(hint_cpu, idle_map, pmask, pri, mode, dark, touch, qlight)) {
 		ov = true;
+	}
+	if (!ov && hakios_w23_should_guard_prime_lowpri_hint(hint_cpu, idle_map, pmask, pri, mode, dark, touch, qlight)) {
+		ov = true;
+		os_atomic_inc(&hakios_sched_prime_guard, relaxed);
 	}
 	if (ov) {
 		os_atomic_inc(&hakios_sched_hint_migr, relaxed);
