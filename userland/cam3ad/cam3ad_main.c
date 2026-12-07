@@ -2687,8 +2687,15 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 {
 	memset(resp, 0, sizeof(*resp));
 	if (!st->libs_loaded) { resp->status = -1; return; }
-	if (!st->m3_shims_registered && cam3ad_mfnr_register_shims(&st->elf) == 0) {
-		st->m3_shims_registered = true;
+	if (!st->m3_shims_registered) {
+		if (cam3ad_mfnr_register_shims(&st->elf) == 0) {
+			st->m3_shims_registered = true;
+		} else {
+			st->mfnr_init_rc = -2;
+			fprintf(stderr, "cam3ad: WARN Stock M3 shim registration failed stock_so_init_rc=%d\n",
+			    st->mfnr_init_rc);
+			fflush(stderr);
+		}
 	}
 	if (!st->mfnr_ctx.initialized && !st->mfnr_tried && st->m3_shims_registered &&
 	    (req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u) {
@@ -2707,9 +2714,9 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 			    st->mfnr_ctx.xml_path[0] ? st->mfnr_ctx.xml_path : "(none)");
 		} else {
 			fprintf(stderr,
-			    "cam3ad: Stock libmfnr_network.so init FAILED mfnr_init_rc=%d "
+			    "cam3ad: WARN Stock libmfnr_network.so init FAILED mfnr_init_rc=%d stock_so_init_rc=%d "
 			    "(unres tflite=%u model=%u mfnr=%u xml=%s)\n",
-			    st->mfnr_init_rc, st->mfnr_ctx.unres_tflite, st->mfnr_ctx.unres_model,
+			    st->mfnr_init_rc, st->mfnr_init_rc, st->mfnr_ctx.unres_tflite, st->mfnr_ctx.unres_model,
 			    st->mfnr_ctx.unres_mfnr, xml_path[0] ? xml_path : "(missing)");
 		}
 		fflush(stderr);
@@ -2752,6 +2759,7 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	ops.release_mf_shm = m3_m4_cb_release_shm;
 	ops.stock_mfnr_ctx = st->mfnr_ctx.initialized ? (void *)&st->mfnr_ctx : NULL;
 	ops.render_m4_still = m3_m4_cb_render_still;
+	ops.stock_so_init_rc = st->mfnr_init_rc;
 
 	/* When !skip_m4, pass NULL out_dst so m3_m4_cb_render_still maps st->m4_shm lazily AFTER M3
 	 * frees all RAW16 frames (zero dangling pointer after park_m4_warm & saves 20 MiB at M3 peak). */
@@ -2785,16 +2793,23 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	const uint32_t used_stock_so = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0u) ? 1u : 0u;
 	const uint32_t used_ocl_fb   = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_OCL) != 0u) ? 1u : 0u;
 	fprintf(stderr,
-	    "cam3ad: M3_MF_STILL sid=%u cam_id=%u route=%u N=%u+%u status=%d stock_so=%u ocl=%u mfnr_init_rc=%d "
-	    "flags=%#x ocl_disp=%u m3=%.1fms(u=%.1f/a=%.1f/p=%.1f) m4=%.1fms tot=%.1fms "
-	    "snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB rss=%uKB pred=%uMB\n",
+	    "cam3ad: M3_MF_STILL sid=%u cam_id=%u route=%u N=%u+%u status=%d stock_so=%u ocl=%u "
+	    "mfnr_init_rc=%d stock_so_init_rc=%d flags=%#x ocl_disp=%u m3=%.1fms(u=%.1f/a=%.1f/p=%.1f) "
+	    "m4=%.1fms tot=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB rss=%uKB pred=%uMB\n",
 	    req_sid, req->camera_id, resp->route_used, resp->normal_used, resp->short_used, resp->status,
-	    used_stock_so, used_ocl_fb, st->mfnr_init_rc, resp->resp_flags, resp->ocl_dispatches,
+	    used_stock_so, used_ocl_fb, st->mfnr_init_rc, st->mfnr_init_rc, resp->resp_flags, resp->ocl_dispatches,
 	    (double)(resp->m3_unpack_us + resp->m3_algo_us + resp->m3_pack_us) / 1000.0,
 	    (double)resp->m3_unpack_us / 1000.0, (double)resp->m3_algo_us / 1000.0,
 	    (double)resp->m3_pack_us / 1000.0, (double)resp->m4_isp_us / 1000.0,
 	    (double)resp->total_us / 1000.0, resp->m3_snr_gain_db, resp->m3_hl_recovery_pct,
 	    resp->m3_ghost_reject_pct, resp->m3_svm_peak_kb, resp->peak_rss_kb, resp->predicted_peak_mb);
+	if ((req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u && used_stock_so == 0u &&
+	    resp->route_used != (uint32_t)CAM3AD_M3_ROUTE_BYPASS_1F) {
+		fprintf(stderr,
+		    "cam3ad: WARN M3_MF_STILL non-stock fallback (stock_so=0 stock_so_init_rc=%d ocl=%u "
+		    "flags=%#x sid=%u cam_id=%u route=%u)\n",
+		    st->mfnr_init_rc, used_ocl_fb, resp->resp_flags, req_sid, req->camera_id, resp->route_used);
+	}
 	fflush(stderr);
 }
 

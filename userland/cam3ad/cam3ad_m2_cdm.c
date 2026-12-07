@@ -3582,6 +3582,7 @@ cam3ad_m2_apply_ofe_warm_state(const cam3ad_m4_session_t *sess,
 	const bool geom_same = (sess->ofe_prev_width == scene->width &&
 	                        sess->ofe_prev_height == scene->height &&
 	                        sess->ofe_prev_raw_format == scene->raw_format &&
+	                        sess->ofe_prev_camera_id == scene->camera_id &&
 	                        sess->ofe_prev_sensor_id == cur_sid &&
 	                        sess->ofe_prev_bayer_order == cur_bayer &&
 	                        sess->ofe_prev_is_isz_2x == scene->is_isz_2x);

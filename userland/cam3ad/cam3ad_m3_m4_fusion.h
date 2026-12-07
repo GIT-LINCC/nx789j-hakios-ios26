@@ -78,6 +78,7 @@ typedef enum {
 #define CAM3AD_M3_RESP_F_USED_STOCK_OCL  (1u << 4) /* Executed bit-exact Stock 32-kernel OpenCL C engine */
 #define CAM3AD_M3_RESP_F_USED_M4_ICP     (1u << 5) /* Executed M4 Dual-ICP OFE+IPE680 stage */
 #define CAM3AD_M3_RESP_F_ZERO_SVM_LEAK   (1u << 6) /* Confirmed OpenCL svm_live_bytes == 0 && buf_live_bytes == 0 */
+#define CAM3AD_M3_RESP_F_STOCK_SO_FAILED (1u << 7) /* Default Stock .so unavailable/failed -> non-silent fallback */
 
 /* ---- 1. Step 1 Wire ABI: CAM3AD_OP_UDC_DEHAZE (op=9) ---- */
 typedef struct cam3ad_udc_dehaze_req {
@@ -280,6 +281,8 @@ typedef struct cam3ad_m3_m4_fusion_ops {
 	    const uint8_t *fused_raw10, uint32_t fused_raw10_bytes,
 	    uint8_t *nv12_out, uint32_t nv12_cap,
 	    uint32_t *out_bytes, uint32_t *out_stride, uint32_t *out_fmt);
+	/* Last Stock libmfnr_network.so init error code for explicit non-silent diagnostics (0 if not attempted/ok) */
+	int32_t stock_so_init_rc;
 } cam3ad_m3_m4_fusion_ops_t;
 
 /* ---- Quality Telemetry from Stock-OpenCL End-to-End Raw Engines ---- */

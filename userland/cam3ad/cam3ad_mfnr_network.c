@@ -135,14 +135,20 @@ validate_frame_desc(const cam3ad_mfnr_frame_desc_t *desc, int min_frames, int ma
 	if (desc->cfa < 0 || desc->cfa > 3) {
 		return -4;
 	}
-	if (desc->white_level <= desc->black_level) {
+	if (!isfinite(desc->black_level) || !isfinite(desc->white_level) ||
+	    desc->black_level < 0.0f || desc->white_level <= desc->black_level) {
 		return -5;
 	}
-	if (desc->depth_gain <= 0.0f || desc->network_input_depth_gain <= 0.0f) {
+	if (!isfinite(desc->depth_gain) || !isfinite(desc->network_input_depth_gain) ||
+	    desc->depth_gain <= 0.0f || desc->network_input_depth_gain <= 0.0f) {
 		return -6;
 	}
 	for (int i = 0; i < desc->num_frames; i++) {
 		if (desc->iso[i] <= 0) return -7;
+	}
+	if (desc->camera_id == CAM3AD_MFNR_CAM_ISZ_OV50E40 && desc->mode_id == NX_MFNR_MODE_NIGHT) {
+		/* Stock mfnr_network_denoise_config_night.xml omits camera_id=30 (2x ISZ). */
+		return -8;
 	}
 	return 0;
 }
@@ -325,6 +331,11 @@ create_res_for_desc(cam3ad_mfnr_ctx_t *ctx, const cam3ad_mfnr_frame_desc_t *desc
 	int32_t iso_local[CAM3AD_MFNR_MAX_FRAMES];
 	memcpy(iso_local, desc->iso, sizeof(iso_local));
 	const int32_t mode_id = (desc->mode_id > 0) ? desc->mode_id : ctx->mode_id;
+	if (ctx->loaded_modes_mask != 0u && !cam3ad_mfnr_mode_is_loaded(ctx, mode_id)) {
+		fprintf(stderr, "cam3ad_mfnr: refusing unloaded mode_id=%d (loaded_mask=%#x cam_id=%d)\n",
+		    mode_id, ctx->loaded_modes_mask, desc->camera_id);
+		return NULL;
+	}
 	if (desc->mode_name != NULL && desc->mode_name[0] != '\0' && ctx->ops.create_dn_mode_res != NULL) {
 		return ctx->ops.create_dn_mode_res(
 		    mode_id, desc->camera_id, desc->mode_name,
@@ -348,15 +359,18 @@ cam3ad_mfnr_run_stage1_single(cam3ad_mfnr_ctx_t *ctx,
 		return -1;
 	}
 	if (validate_frame_desc(desc, 1, 1) != 0) {
+		ctx->last_run_rc = -2;
 		return -2;
 	}
 	nx_mfnr_denoising_resource_t *res = create_res_for_desc(ctx, desc);
 	if (res == NULL) {
+		ctx->last_run_rc = -3;
 		return -3;
 	}
 	ctx->ops.network_denoise_in_raw(in_raw, res, out_raw);
 	ctx->ops.release_dn_res(res);
 	ctx->stage1_runs++;
+	ctx->last_run_rc = 0;
 	return 0;
 }
 
@@ -369,18 +383,24 @@ cam3ad_mfnr_run_stage2_multiframe(cam3ad_mfnr_ctx_t *ctx,
 		return -1;
 	}
 	if (validate_frame_desc(desc, 2, CAM3AD_MFNR_MAX_FRAMES) != 0) {
+		ctx->last_run_rc = -2;
 		return -2;
 	}
 	for (int i = 0; i < desc->num_frames; i++) {
-		if (raw_frames[i] == NULL) return -3;
+		if (raw_frames[i] == NULL) {
+			ctx->last_run_rc = -3;
+			return -3;
+		}
 	}
 	nx_mfnr_denoising_resource_t *res = create_res_for_desc(ctx, desc);
 	if (res == NULL) {
+		ctx->last_run_rc = -4;
 		return -4;
 	}
 	ctx->ops.mfnr_network_denoise_in_raw(raw_frames, res, out_raw);
 	ctx->ops.release_dn_res(res);
 	ctx->stage2_runs++;
+	ctx->last_run_rc = 0;
 	return 0;
 }
 
@@ -392,10 +412,21 @@ cam3ad_mfnr_pack_adrc_preview_brightness(float adrc_gain, float preview_brightne
 	 *   preview_brightness = floorf(packed / 10.0f)
 	 *   adrc_gain          = packed - preview_brightness * 10.0f
 	 */
-	float adrc = (adrc_gain > 0.0f) ? adrc_gain : 1.0f;
+	float adrc = (isfinite(adrc_gain) && adrc_gain > 0.0f) ? adrc_gain : 1.0f;
 	if (adrc >= 10.0f) adrc = 9.999f;
-	float pb = (preview_brightness > 0.0f) ? floorf(preview_brightness) : 0.0f;
+	float pb = (isfinite(preview_brightness) && preview_brightness > 0.0f) ? floorf(preview_brightness) : 0.0f;
+	if (pb > 100000.0f) pb = 100000.0f;
 	return pb * 10.0f + adrc;
+}
+
+static bool
+ccm_is_all_finite(const float *ccm)
+{
+	if (ccm == NULL) return false;
+	for (int i = 0; i < 9; i++) {
+		if (!isfinite(ccm[i])) return false;
+	}
+	return true;
 }
 
 static int
@@ -403,13 +434,18 @@ validate_hdr_desc(const cam3ad_mfnr_hdr_desc_t *hdr, bool require_deghost)
 {
 	if (hdr == NULL || hdr->low_raw == NULL) return -1;
 	if (require_deghost && hdr->low_raw2 == NULL) return -2;
-	if (hdr->low_white_level <= hdr->low_black_level) return -3;
+	if (!isfinite(hdr->low_black_level) || !isfinite(hdr->low_white_level) ||
+	    hdr->low_black_level < 0.0f || hdr->low_white_level <= hdr->low_black_level) {
+		return -3;
+	}
 	if (hdr->iso_low <= 0) return -4;
-	if (hdr->hdr_gain <= 0.0f) return -5;
-	if (hdr->wb_r <= 0.0f || hdr->wb_gr <= 0.0f || hdr->wb_gb <= 0.0f || hdr->wb_b <= 0.0f) {
+	if (!isfinite(hdr->hdr_gain) || hdr->hdr_gain <= 0.0f) return -5;
+	if (!isfinite(hdr->wb_r) || !isfinite(hdr->wb_gr) || !isfinite(hdr->wb_gb) || !isfinite(hdr->wb_b) ||
+	    hdr->wb_r <= 0.0f || hdr->wb_gr <= 0.0f || hdr->wb_gb <= 0.0f || hdr->wb_b <= 0.0f) {
 		return -6;
 	}
-	if (hdr->lens_shading_map != NULL && (hdr->lsc_w <= 0 || hdr->lsc_h <= 0)) {
+	if (hdr->lens_shading_map != NULL &&
+	    (hdr->lsc_w <= 0 || hdr->lsc_h <= 0 || hdr->lsc_w > 256 || hdr->lsc_h > 256)) {
 		return -7;
 	}
 	return 0;
@@ -419,12 +455,25 @@ validate_hdr_desc(const cam3ad_mfnr_hdr_desc_t *hdr, bool require_deghost)
 /*
  * On Darwin arm64, 4-byte stack arguments (int32_t / float) are tightly packed,
  * whereas Android Bionic AAPCS64 allocates an 8-byte stack slot per argument.
+ * createHDRResource takes 2 stack arguments after 8 GP + 8 FP registers:
+ *   [sp+0x00] lsc_h (i32 -> uint64_t zero-extended slot), [sp+0x08] ccm (ptr).
  * createHdrDeghostResource takes 5 stack arguments after 8 GP + 8 FP registers:
  *   [sp+0x00] lens_shading_map (ptr), [sp+0x08] lsc_w (i32), [sp+0x10] lsc_h (i32),
  *   [sp+0x18] packed_adrc (f32), [sp+0x20] ccm (ptr).
- * Promoting the 3 scalar stack args to uint64_t aligns every slot byte-for-byte
+ * Promoting scalar stack args to uint64_t aligns every slot byte-for-byte
  * with Bionic AAPCS64 when calling the real loaded Android ELF on iOS silicon.
  */
+typedef nx_mfnr_hdr_resource_t *(*nx_mfnr_create_hdr_res_aapcs64_fn)(
+    uint16_t *low_raw,
+    float low_bl, float low_wl,
+    int32_t iso_low,
+    float wb_r, float wb_gr, float wb_gb, float wb_b, float hdr_gain,
+    int32_t roi_left, int32_t roi_top, int32_t roi_right, int32_t roi_bottom,
+    float *lens_shading_map, int32_t lsc_w,
+    uint64_t lsc_h_slot,
+    float isp_gain,
+    float *ccm);
+
 typedef nx_mfnr_hdr_resource_t *(*nx_mfnr_create_hdr_deghost_res_aapcs64_fn)(
     uint16_t *low_raw, uint16_t *low_raw2,
     float low_bl, float low_wl,
@@ -442,7 +491,7 @@ typedef nx_mfnr_hdr_resource_t *(*nx_mfnr_create_hdr_deghost_res_aapcs64_fn)(
 static nx_mfnr_hdr_resource_t *
 create_hdr_res_for_desc(cam3ad_mfnr_ctx_t *ctx, const cam3ad_mfnr_hdr_desc_t *h, bool deghost)
 {
-	const float isp_gain = (h->isp_gain > 0.0f) ? h->isp_gain : 1.0f;
+	const float isp_gain = (isfinite(h->isp_gain) && h->isp_gain > 0.0f) ? h->isp_gain : 1.0f;
 	nx_mfnr_hdr_resource_t *hdr = NULL;
 	if (deghost) {
 		if (ctx->ops.create_hdr_deghost_res == NULL) return NULL;
@@ -480,27 +529,44 @@ create_hdr_res_for_desc(cam3ad_mfnr_ctx_t *ctx, const cam3ad_mfnr_hdr_desc_t *h,
 		}
 	} else {
 		if (ctx->ops.create_hdr_res == NULL) return NULL;
-		hdr = ctx->ops.create_hdr_res(
-		    h->low_raw,
-		    h->low_black_level, h->low_white_level,
-		    h->iso_low,
-		    h->wb_r, h->wb_gr, h->wb_gb, h->wb_b, h->hdr_gain,
-		    h->roi_left, h->roi_top, h->roi_right, h->roi_bottom,
-		    h->lens_shading_map, h->lsc_w, h->lsc_h,
-		    isp_gain, h->ccm);
+#if defined(__APPLE__) && defined(__aarch64__)
+		if (!ctx->using_mock) {
+			nx_mfnr_create_hdr_res_aapcs64_fn fn =
+			    (nx_mfnr_create_hdr_res_aapcs64_fn)(uintptr_t)ctx->ops.create_hdr_res;
+			hdr = fn(
+			    h->low_raw,
+			    h->low_black_level, h->low_white_level,
+			    h->iso_low,
+			    h->wb_r, h->wb_gr, h->wb_gb, h->wb_b, h->hdr_gain,
+			    h->roi_left, h->roi_top, h->roi_right, h->roi_bottom,
+			    h->lens_shading_map, h->lsc_w,
+			    (uint64_t)(uint32_t)h->lsc_h,
+			    isp_gain, h->ccm);
+		} else
+#endif
+		{
+			hdr = ctx->ops.create_hdr_res(
+			    h->low_raw,
+			    h->low_black_level, h->low_white_level,
+			    h->iso_low,
+			    h->wb_r, h->wb_gr, h->wb_gb, h->wb_b, h->hdr_gain,
+			    h->roi_left, h->roi_top, h->roi_right, h->roi_bottom,
+			    h->lens_shading_map, h->lsc_w, h->lsc_h,
+			    isp_gain, h->ccm);
+		}
 		/* Stock createHDRResource hardcodes is_night_hdr=1, adrc_gain=1.0, preview_brightness=0.0;
 		 * honor caller's bright_hdr / adrc_gain / preview_brightness values on the returned struct. */
 		if (hdr != NULL) {
 			hdr->is_night_hdr = h->is_night_hdr ? 1u : 0u;
-			if (h->adrc_gain >= 1.0f) {
+			if (isfinite(h->adrc_gain) && h->adrc_gain >= 1.0f) {
 				hdr->adrc_gain = h->adrc_gain;
 			}
-			if (h->preview_brightness > 0.0f) {
+			if (isfinite(h->preview_brightness) && h->preview_brightness > 0.0f) {
 				hdr->preview_brightness = h->preview_brightness;
 			}
 		}
 	}
-	if (hdr != NULL && h->zoom > 1.0f && ctx->ops.set_hdr_ext != NULL) {
+	if (hdr != NULL && isfinite(h->zoom) && h->zoom > 1.0f && ctx->ops.set_hdr_ext != NULL) {
 		ctx->ops.set_hdr_ext(hdr, "zoom", h->zoom);
 	}
 	return hdr;
@@ -516,40 +582,49 @@ cam3ad_mfnr_run_stage3_raw_hdr(cam3ad_mfnr_ctx_t *ctx,
 		return -1;
 	}
 	if (validate_frame_desc(desc, 2, CAM3AD_MFNR_MAX_FRAMES) != 0) {
+		ctx->last_run_rc = -2;
 		return -2;
 	}
 	if (validate_hdr_desc(hdr_desc, false) != 0) {
+		ctx->last_run_rc = -3;
 		return -3;
 	}
 	for (int i = 0; i < desc->num_frames; i++) {
-		if (raw_frames[i] == NULL) return -4;
+		if (raw_frames[i] == NULL) {
+			ctx->last_run_rc = -4;
+			return -4;
+		}
 	}
 	nx_mfnr_network_hdr_raw_fn run_fn = hdr_desc->use_10bit_output
 	    ? ctx->ops.mfnr_network_denoise_hdr_in_raw_10
 	    : ctx->ops.mfnr_network_denoise_hdr_in_raw;
 	if (run_fn == NULL || ctx->ops.release_hdr_res == NULL) {
+		ctx->last_run_rc = -5;
 		return -5;
 	}
 	nx_mfnr_denoising_resource_t *res = create_res_for_desc(ctx, desc);
 	if (res == NULL) {
+		ctx->last_run_rc = -6;
 		return -6;
 	}
 	/* Stock tone_map_raw (@0x2669bc) unconditionally dereferences HDRResource->ccm (float[9]).
-	 * Always bind a thread-local identity 3x3 CCM when caller leaves hdr_desc->ccm == NULL. */
+	 * Always bind a thread-local identity 3x3 CCM when caller leaves hdr_desc->ccm NULL or non-finite. */
 	float default_ccm[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
 	cam3ad_mfnr_hdr_desc_t hloc = *hdr_desc;
-	if (hloc.ccm == NULL) {
+	if (!ccm_is_all_finite(hloc.ccm)) {
 		hloc.ccm = default_ccm;
 	}
 	nx_mfnr_hdr_resource_t *hdr = create_hdr_res_for_desc(ctx, &hloc, false);
 	if (hdr == NULL) {
 		ctx->ops.release_dn_res(res);
+		ctx->last_run_rc = -7;
 		return -7;
 	}
 	run_fn(raw_frames, res, hdr, out_raw);
 	ctx->ops.release_hdr_res(hdr);
 	ctx->ops.release_dn_res(res);
 	ctx->stage3_hdr_runs++;
+	ctx->last_run_rc = 0;
 	return 0;
 }
 
@@ -563,38 +638,47 @@ cam3ad_mfnr_run_stage3_deghost_hdr(cam3ad_mfnr_ctx_t *ctx,
 		return -1;
 	}
 	if (validate_frame_desc(desc, 2, CAM3AD_MFNR_MAX_FRAMES) != 0) {
+		ctx->last_run_rc = -2;
 		return -2;
 	}
 	if (validate_hdr_desc(hdr_desc, true) != 0) {
+		ctx->last_run_rc = -3;
 		return -3;
 	}
 	for (int i = 0; i < desc->num_frames; i++) {
-		if (raw_frames[i] == NULL) return -4;
+		if (raw_frames[i] == NULL) {
+			ctx->last_run_rc = -4;
+			return -4;
+		}
 	}
 	nx_mfnr_network_hdr_raw_fn run_fn = hdr_desc->use_10bit_output
 	    ? ctx->ops.mfnr_network_denoise_deghost_hdr_10
 	    : ctx->ops.mfnr_network_denoise_deghost_hdr;
 	if (run_fn == NULL || ctx->ops.release_hdr_res == NULL) {
+		ctx->last_run_rc = -5;
 		return -5;
 	}
 	nx_mfnr_denoising_resource_t *res = create_res_for_desc(ctx, desc);
 	if (res == NULL) {
+		ctx->last_run_rc = -6;
 		return -6;
 	}
 	float default_ccm[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
 	cam3ad_mfnr_hdr_desc_t hloc = *hdr_desc;
-	if (hloc.ccm == NULL) {
+	if (!ccm_is_all_finite(hloc.ccm)) {
 		hloc.ccm = default_ccm;
 	}
 	nx_mfnr_hdr_resource_t *hdr = create_hdr_res_for_desc(ctx, &hloc, true);
 	if (hdr == NULL) {
 		ctx->ops.release_dn_res(res);
+		ctx->last_run_rc = -7;
 		return -7;
 	}
 	run_fn(raw_frames, res, hdr, out_raw);
 	ctx->ops.release_hdr_res(hdr);
 	ctx->ops.release_dn_res(res);
 	ctx->stage3_deghost_runs++;
+	ctx->last_run_rc = 0;
 	return 0;
 }
 
@@ -608,32 +692,38 @@ cam3ad_mfnr_run_stage3_single_hdr(cam3ad_mfnr_ctx_t *ctx,
 		return -1;
 	}
 	if (validate_frame_desc(desc, 1, 1) != 0) {
+		ctx->last_run_rc = -2;
 		return -2;
 	}
 	if (validate_hdr_desc(hdr_desc, false) != 0) {
+		ctx->last_run_rc = -3;
 		return -3;
 	}
 	if (ctx->ops.network_denoise_in_hdr_raw == NULL || ctx->ops.release_hdr_res == NULL) {
+		ctx->last_run_rc = -4;
 		return -4;
 	}
 	nx_mfnr_denoising_resource_t *res = create_res_for_desc(ctx, desc);
 	if (res == NULL) {
+		ctx->last_run_rc = -5;
 		return -5;
 	}
 	float default_ccm[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
 	cam3ad_mfnr_hdr_desc_t hloc = *hdr_desc;
-	if (hloc.ccm == NULL) {
+	if (!ccm_is_all_finite(hloc.ccm)) {
 		hloc.ccm = default_ccm;
 	}
 	nx_mfnr_hdr_resource_t *hdr = create_hdr_res_for_desc(ctx, &hloc, false);
 	if (hdr == NULL) {
 		ctx->ops.release_dn_res(res);
+		ctx->last_run_rc = -6;
 		return -6;
 	}
 	ctx->ops.network_denoise_in_hdr_raw(in_raw, res, hdr, out_raw);
 	ctx->ops.release_hdr_res(hdr);
 	ctx->ops.release_dn_res(res);
 	ctx->stage3_hdr_runs++;
+	ctx->last_run_rc = 0;
 	return 0;
 }
 

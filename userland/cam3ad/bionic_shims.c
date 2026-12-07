@@ -619,7 +619,17 @@ bionic_shim_remap_path(const char *path, char *buf, size_t buf_sz)
 	if (strncmp(path, k_etc_pfx, sizeof(k_etc_pfx) - 1u) == 0 &&
 	    g_shim_ctx != NULL && g_shim_ctx->search_dir[0] != '\0') {
 		const char *rest = path + (sizeof(k_etc_pfx) - 1u);
+		struct stat st;
 		snprintf(buf, buf_sz, "%s/etc_camera/%s", g_shim_ctx->search_dir, rest);
+		if (stat(buf, &st) == 0) {
+			return buf;
+		}
+		char flat[512];
+		snprintf(flat, sizeof(flat), "%s/%s", g_shim_ctx->search_dir, rest);
+		if (stat(flat, &st) == 0) {
+			snprintf(buf, buf_sz, "%s", flat);
+			return buf;
+		}
 		return buf;
 	}
 	if (g_shim_ctx != NULL && g_shim_ctx->search_dir[0] != '\0') {

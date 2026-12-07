@@ -5176,7 +5176,8 @@ isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwo
 		req.led_sensitivity = (isp->led_sensitivity > 0.01f && isfinite(isp->led_sensitivity))
 		    ? isp->led_sensitivity : 1.0f;
 	}
-	if (!sp_m3_prefer_stock_so_engine()) {
+	const bool prefer_stock_so = sp_m3_prefer_stock_so_engine();
+	if (!prefer_stock_so) {
 		req.flags |= CAM3AD_M3_MF_F_OCL_KERNEL_ONLY;
 	}
 	if (r_g > 0.25f && b_g > 0.25f) {
@@ -5294,6 +5295,7 @@ isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwo
 	}
 	const uint32_t used_stock_so = ((resp.resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0u) ? 1u : 0u;
 	const uint32_t used_ocl_fb   = ((resp.resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_OCL) != 0u) ? 1u : 0u;
+	const uint32_t stock_failed  = ((resp.resp_flags & CAM3AD_M3_RESP_F_STOCK_SO_FAILED) != 0u) ? 1u : 0u;
 	redwood_camera_say("spectra-m3: M3+M4 fusion OK sid=%u cam_id=%u route=%u N=%u+%u (used=%u+%u) %ux%u in %.1f ms "
 	    "(stock_so=%u ocl=%u ocl_disp=%u m3=%.1fms m4=%.1fms ipc=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% "
 	    "svm=%uKB rss=%uKB pred=%uMB flags=%#x)",
@@ -5303,6 +5305,12 @@ isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwo
 	    (double)resp.m4_isp_us / 1000.0, (double)resp.total_us / 1000.0,
 	    resp.m3_snr_gain_db, resp.m3_hl_recovery_pct, resp.m3_ghost_reject_pct,
 	    resp.m3_svm_peak_kb, resp.peak_rss_kb, resp.predicted_peak_mb, resp.resp_flags);
+	if (prefer_stock_so && used_stock_so == 0u &&
+	    resp.route_used != (uint32_t)CAM3AD_M3_ROUTE_BYPASS_1F) {
+		redwood_camera_say("spectra-m3: WARN stock_so_fallback (prefer_stock=1 used_stock_so=0 "
+		    "stock_so_failed=%u ocl=%u sid=%u cam_id=%u route=%u flags=%#x; check cam3ad.log stock_so_init_rc)",
+		    stock_failed, used_ocl_fb, f->sensor, req.camera_id, resp.route_used, resp.resp_flags);
+	}
 	return true;
 }
 

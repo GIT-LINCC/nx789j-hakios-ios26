@@ -377,6 +377,8 @@ cam3ad_m3_plan_jetsam_budget(
 	if (hard_limit_mb == 0u) hard_limit_mb = CAM3AD_M3_JETSAM_HARD_MB;
 	if (hard_limit_mb < soft_limit_mb) hard_limit_mb = soft_limit_mb;
 	const uint32_t safe_target_mb = (soft_limit_mb > 16u) ? (soft_limit_mb - 16u) : soft_limit_mb;
+	/* Strict < 368 MiB ceiling (<= 367 MiB) for active M3 bursts & OpenCL SVM budget */
+	const uint32_t safe_strict_max = (safe_target_mb > 1u) ? (safe_target_mb - 1u) : safe_target_mb;
 
 	uint32_t n_norm = req_normal;
 	uint32_t n_short = req_short;
@@ -413,7 +415,7 @@ cam3ad_m3_plan_jetsam_budget(
 	/* Layer 1 Guard: Park M4 warm dual-ICP (~125 MiB) BEFORE multi-frame RAW16 allocations
 	 * whenever keeping M4 warm would push predicted peak past safe_target_mb (368 MiB). */
 	if (m4_warm_active && route != CAM3AD_M3_ROUTE_BYPASS_1F &&
-	    (base_mb + raw16_mb + internal_mb) > safe_target_mb) {
+	    (base_mb + raw16_mb + internal_mb) > safe_strict_max) {
 		park_m4 = true;
 		uint32_t release_mb = CAM3AD_M3_M4_WARM_RSS_EST_MB;
 		if (base_mb <= 64u) {
@@ -427,8 +429,8 @@ cam3ad_m3_plan_jetsam_budget(
 	/* Layer 2 Guard: Always purge packed RAW10 multi-frame SHM immediately after unpack */
 	const bool purge_shm_early = (route != CAM3AD_M3_ROUTE_BYPASS_1F) && ((n_norm + n_short) >= 2u);
 
-	/* Layer 3 Guard: Dynamic burst-depth capping until predicted peak <= safe_target_mb (368 MiB) */
-	while (route != CAM3AD_M3_ROUTE_BYPASS_1F && (base_mb + raw16_mb + internal_mb) > safe_target_mb) {
+	/* Layer 3 Guard: Dynamic burst-depth capping until predicted peak < safe_target_mb (< 368 MiB) */
+	while (route != CAM3AD_M3_ROUTE_BYPASS_1F && (base_mb + raw16_mb + internal_mb) > safe_strict_max) {
 		capped = true;
 		if (route == CAM3AD_M3_ROUTE_STAGE3_DGHDR && n_short >= 2u) {
 			n_short = 1u;
@@ -456,8 +458,8 @@ cam3ad_m3_plan_jetsam_budget(
 
 	const uint32_t peak_mb = base_mb + raw16_mb + internal_mb;
 	uint32_t ocl_cap_mb = 16u;
-	if (soft_limit_mb > base_mb + raw16_mb) {
-		ocl_cap_mb = soft_limit_mb - (base_mb + raw16_mb);
+	if (safe_strict_max > base_mb + raw16_mb) {
+		ocl_cap_mb = safe_strict_max - (base_mb + raw16_mb);
 	}
 	if (ocl_cap_mb < 16u) ocl_cap_mb = 16u;
 	if (ocl_cap_mb > 224u) ocl_cap_mb = 224u;
@@ -4829,13 +4831,29 @@ cam3ad_m3_m4_execute_multiframe(
 				}
 			}
 		} else {
+			const int32_t init_rc = (ops != NULL && ops->stock_so_init_rc != 0)
+			    ? ops->stock_so_init_rc : stock_ctx->last_init_rc;
+			resp_out->resp_flags |= CAM3AD_M3_RESP_F_STOCK_SO_FAILED;
 			fprintf(stderr,
-			    "cam3ad: Stock libmfnr_network.so route=%u cam_id=%u mode=%d N=%u+%u failed stock_so_rc=%d; "
-			    "falling back to 32-kernel OCL\n",
+			    "cam3ad: WARN Stock libmfnr_network.so route=%u cam_id=%u mode=%d N=%u+%u failed "
+			    "stock_so_init_rc=%d stock_so_rc=%d; falling back to 32-kernel OCL\n",
 			    (unsigned)plan.route, req->camera_id, eff_mode_id,
-			    plan.eff_normal_frames, plan.eff_short_frames, stock_run_rc);
+			    plan.eff_normal_frames, plan.eff_short_frames, init_rc, stock_run_rc);
 			fflush(stderr);
 		}
+	} else if (rc == 0 && !force_ocl_engine) {
+		const int32_t init_rc = (ops != NULL && ops->stock_so_init_rc != 0)
+		    ? ops->stock_so_init_rc
+		    : ((stock_ctx != NULL && stock_ctx->last_init_rc != 0) ? stock_ctx->last_init_rc : -1);
+		resp_out->resp_flags |= CAM3AD_M3_RESP_F_STOCK_SO_FAILED;
+		fprintf(stderr,
+		    "cam3ad: WARN Stock libmfnr_network.so unavailable route=%u cam_id=%u N=%u+%u "
+		    "stock_so_init_rc=%d ctx=%p init=%u model=%u; falling back to 32-kernel OCL\n",
+		    (unsigned)plan.route, req->camera_id, plan.eff_normal_frames, plan.eff_short_frames,
+		    init_rc, (const void *)stock_ctx,
+		    (stock_ctx != NULL && stock_ctx->initialized) ? 1u : 0u,
+		    (stock_ctx != NULL && stock_ctx->model_loaded) ? 1u : 0u);
+		fflush(stderr);
 	}
 
 	if (rc == 0 && !ran_stock_so) {
@@ -4878,6 +4896,13 @@ cam3ad_m3_m4_execute_multiframe(
 	cam3ad_stock_opencl_get_stats(&ocl_end);
 	if (ocl_end.svm_live_bytes == 0u && ocl_end.buf_live_bytes == 0u) {
 		resp_out->resp_flags |= CAM3AD_M3_RESP_F_ZERO_SVM_LEAK;
+	} else {
+		fprintf(stderr,
+		    "cam3ad: WARN OpenCL leak after M3 shot route=%u cam_id=%u svm_live=%llu buf_live=%llu\n",
+		    (unsigned)plan.route, req->camera_id,
+		    (unsigned long long)ocl_end.svm_live_bytes,
+		    (unsigned long long)ocl_end.buf_live_bytes);
+		fflush(stderr);
 	}
 	resp_out->m3_svm_peak_kb = (raw_q.ocl_svm_peak_kb > 0u)
 	    ? raw_q.ocl_svm_peak_kb : (uint32_t)(ocl_end.svm_peak_bytes / 1024ULL);

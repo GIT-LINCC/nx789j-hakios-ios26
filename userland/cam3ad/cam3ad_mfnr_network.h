@@ -123,6 +123,7 @@ typedef struct {
 	int32_t            mode_id;
 	uint32_t           loaded_modes_mask; /* bit (1u << mode_id) for each initialized Stock XML mode */
 	int32_t            last_init_rc;      /* 0 on success, negative init error code on failure */
+	int32_t            last_run_rc;       /* 0 on last run ok, negative on validation/runtime failure */
 	uint32_t           unres_tflite;      /* unresolved symbols in libtensorflowlite_jni.so */
 	uint32_t           unres_model;       /* unresolved symbols in libtflite_model_denoised_528_528.so */
 	uint32_t           unres_mfnr;        /* unresolved symbols in libmfnr_network.so */
