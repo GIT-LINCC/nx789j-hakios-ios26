@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host ASan+UBSan & real XNU-12377 arm64e clang-24 shadow-compile test suite for:
-  - Milestone S1 (trial-116): 4-layer hardware-locked writable /dev/ufs_var
-    (LUN 0 unixnu [14 GiB, 19.5 GiB), abs LBA [119152384, 120594176), 5.5 GiB)
+  - Milestone S1/S4 (trial-116 -> v58-wave13): 4-layer hardware-locked writable /dev/ufs_var
+    (LUN 0 unixnu [14 GiB, 32 GiB), abs LBA [119152384, 123870976), 18.0 GiB)
     in redwood_ufshc.h, redwood_ufshc.c, and redwood_ufs.c.
   - Milestone G1 Pre-requisite (P6): RedwoodGPUUserClient::hostBuffer() read-only
     host mapping support (kIODirectionOut + kIOMapReadOnly + MSM_BO_GPU_READONLY)
@@ -94,6 +94,8 @@ def gate1_lf_and_static_invariants() -> None:
     assert "vfs_mount" not in ufs_nocmt and "kernel_mount" not in ufs_nocmt
     assert "DKIOCSYNCHRONIZECACHE" in ufs_nocmt and "DKIOCSYNCHRONIZE" in ufs_nocmt
     assert "DKIOCISWRITABLE" in ufs_nocmt and "DKIOCISSOLIDSTATE" in ufs_nocmt
+    assert 'unixnu [14, 32 GiB)' in ufs_c_txt, "redwood_ufs.c must report expanded [14, 32 GiB) window"
+    assert "19.5 GiB" not in ufs_c_txt, "stale 19.5 GiB remnant found in redwood_ufs.c"
 
     # 5. Lockless quiesce disarms write window immediately before handover
     assert "os_atomic_store(&hc_write_armed_flag, 0u, relaxed);" in ufshc_c_txt
@@ -344,7 +346,7 @@ int main(void)
     hc_make_write(&c, 0, 1, (uint32_t)(115482368u + 1572864u), 1);
     expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, E, "C4 WRITE(10) 6 GiB var_store start refused");
     hc_make_write(&c, 0, 1, (uint32_t)E, 1);
-    expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, E, "C5 WRITE(10) exact E (19.5 GiB guard band!) refused");
+    expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, E, "C5 WRITE(10) exact E (32 GiB end-of-unixnu!) refused");
     hc_make_write(&c, 0, 1, (uint32_t)(E + 1), 1);
     expect_res(false, c.upiu, c.dw0, LUN0_ONLY, true, F, E, "C6 WRITE(10) E+1 refused");
     hc_make_write(&c, 0, 1, (uint32_t)(E + 16), 1);
@@ -584,8 +586,8 @@ def gate3_4_5_xnu_shadow_compile_symbols_fp() -> None:
         print("  SKIP (non-WSL environment)")
         return
 
-    llvm_nm = shutil.which("llvm-nm") or "/opt/unixnu-linux/llvm/bin/llvm-nm"
-    llvm_objdump = shutil.which("llvm-objdump") or "/opt/unixnu-linux/llvm/bin/llvm-objdump"
+    llvm_nm = shutil.which("llvm-nm") or shutil.which("llvm-nm-18") or "/opt/unixnu-linux/llvm/bin/llvm-nm"
+    llvm_objdump = shutil.which("llvm-objdump") or shutil.which("llvm-objdump-18") or "/opt/unixnu-linux/llvm/bin/llvm-objdump"
     mk = XNU_OBJ / "mach.development.bcm2837"
     assert mk.is_file(), f"Missing XNU kernel binary for symbol pool: {mk}"
 

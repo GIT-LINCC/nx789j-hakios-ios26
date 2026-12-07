@@ -849,23 +849,26 @@ dada_cpu_sample_busy_online_w16(bool online, bool was_online, uint64_t elapsed,
 }
 /* ---- End pure v58-w16 offline-CPU-safe governor busy sampling helper -------------------------- */
 
-/* ---- Pure v58-w17 ambient-light bright-idle governor cadence & coalescing (FP_ARITH=0) --------- */
+/* ---- Pure v58-w17 ambient-light bright-idle governor cadence & coalescing (w18 10Hz micro-GPU, FP_ARITH=0) */
 #define DADA_GOV_W17_AMBIENT_IDLE_MS    60u     /* eff_mode=1: 16.7 Hz (-66.7% vs 50 Hz) on 10 Hz Clock Home Screen */
 #define DADA_GOV_W17_AMBIENT_ECO_MS     100u    /* eff_mode=2: 10 Hz (-80% vs 50 Hz) */
 #define DADA_GOV_W17_AMBIENT_LEEWAY_MAX 15u     /* <= 15 ms coalescing aligns with 10 Hz Clock / 20 ms touch */
 #define DADA_GOV_W17_PERF_DEM_MAX_KHZ   400000u /* freq-invariant Perf demand < 400 MHz (e.g. 18% @ 384 MHz = 69 MHz) */
 #define DADA_GOV_W17_PRIME_DEM_MAX_KHZ  200000u /* freq-invariant Prime demand < 200 MHz */
+#define DADA_GOV_W17_GPU_BUSY_MAX       20u     /* <= 2.0% (<400 us/20ms or <1.2 ms/60ms): tolerates 10 Hz 80..300 us Clock */
+#define DADA_GOV_W17_GPU_EMA_MAX        15u     /* <= 1.5% EMA: any real UI/scroll/video/3D exits immediately to 20 ms */
 
 /*
- * Real-silicon v58-wave11 finding: iOS Home Screen's live Clock icon submits 1 tiny (<1 ms) GPU
- * frame every ~98 ms (10 Hz, gavg=0%, gema=0%, gbusy=0%), resetting bright_gpu_idle_ticks every
- * 5 ticks so gpu_bright_idle stays false and Wave 10's 100/160 ms sleep never engages (gslp=20 ms)
- * even while quiet_light=true, touch=0, Prime=0%, and Perf sits at 384 MHz.
+ * Real-silicon v58-wave11/w12/w13 finding: iOS Home Screen's live Clock icon submits 1 tiny (78..300 us)
+ * GPU frame every ~98 ms (10 Hz -> gpu_busy=1..15 thousandths, gpu_ema=1..7, displayed as gbusy=0%/gema=0%),
+ * resetting bright_gpu_idle_ticks every 5 ticks so gpu_bright_idle stays false and Wave 10's 100/160 ms
+ * sleep never engages (gslp=20 ms) even while quiet_light=true, touch=0, Prime=0%, and Perf sits at 384 MHz.
  *
  * When Wave 10 did not already step down (cur_sleep_ms == 20 ms), allow a safe ambient-light
  * cadence (60 ms bal / 100 ms eco) gated on frequency-invariant CPU demand (<400/<200 MHz),
- * quiet_light, zero GPU load (gpu_busy==0 && gpu_ema==0), and !touch_active. Any touch wakes the
- * governor in <0.1 ms via hakios_dada_cpu_touch_hint() (g_gov_boost_armed covers sleep_ms > 20 ms).
+ * quiet_light, micro-GPU ambient floor (gpu_busy <= 2.0% && gpu_ema <= 1.5%), and !touch_active.
+ * Any touch wakes the governor in <0.1 ms via hakios_dada_cpu_touch_hint() (g_gov_boost_armed covers
+ * sleep_ms > 20 ms), and any real animation/video/game immediately exits back to 20 ms.
  */
 static inline uint32_t __attribute__((unused))
 dada_gov_bright_sleep_ms_w17(uint32_t cur_sleep_ms, bool dark_sleep, int eff_mode, int profile,
@@ -875,7 +878,7 @@ dada_gov_bright_sleep_ms_w17(uint32_t cur_sleep_ms, bool dark_sleep, int eff_mod
 	if (dark_sleep || cur_sleep_ms != 20u || eff_mode <= 0 || profile == 2 || touch_active) {
 		return cur_sleep_ms;
 	}
-	if (!quiet_light || gpu_busy != 0u || gpu_ema != 0u ||
+	if (!quiet_light || gpu_busy > DADA_GOV_W17_GPU_BUSY_MAX || gpu_ema > DADA_GOV_W17_GPU_EMA_MAX ||
 	    perf_demand_khz >= DADA_GOV_W17_PERF_DEM_MAX_KHZ ||
 	    prime_demand_khz >= DADA_GOV_W17_PRIME_DEM_MAX_KHZ) {
 		return cur_sleep_ms;

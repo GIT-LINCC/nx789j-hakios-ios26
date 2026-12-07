@@ -277,7 +277,7 @@ static volatile bool ufs_write_busy;            /* a write of ours has this kern
 static bool ufs_write_out, ufs_write_was_native;        /* the list is out for writing, and was in before */
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
 
-/* Bounded /dev/ufs_var ([14, 19.5 GiB) of verified LUN 0 unixnu); never auto-mounted. */
+/* Bounded /dev/ufs_var ([14, 32 GiB) of verified LUN 0 unixnu); never auto-mounted. */
 static uint32_t ufs_var_ready;
 static uint32_t ufs_var_bsize = 4096;
 static uint64_t ufs_var_reads, ufs_var_read_bytes, ufs_var_writes, ufs_var_write_bytes, ufs_var_syncs, ufs_var_errors;
@@ -315,7 +315,7 @@ SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_write_errors, CTLFLAG_RD | CTLFLAG_LOCK
 SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_write_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_write_refused,
     "writes refused here: not darwin, or not past what the build writes");
 SYSCTL_UINT(_kern_redwood, OID_AUTO, ufs_var_ready, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_ready, 0,
-    "1 when bounded writable /dev/ufs_var ([14, 19.5 GiB)) is armed");
+    "1 when bounded writable /dev/ufs_var ([14, 32 GiB)) is armed");
 SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_var_reads, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_reads,
     "reads served by /dev/ufs_var");
 SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_var_read_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_read_bytes,
@@ -907,7 +907,7 @@ ufs_write_restore(void)
 	lck_mtx_unlock(&ufs_write_mtx);
 }
 
-/* ---- bounded writable /dev/ufs_var ([14, 19.5 GiB) of verified LUN 0 unixnu) ---- */
+/* ---- bounded writable /dev/ufs_var ([14, 32 GiB) of verified LUN 0 unixnu) ---- */
 
 static void
 ufs_arm_native_var_window(void)
@@ -1105,7 +1105,7 @@ ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 		if (!ufs_var_ready) {
 			return ENXIO;
 		}
-		return 0;               /* /dev/ufs_var: bounded [14, 19.5 GiB) allows read & write */
+		return 0;               /* /dev/ufs_var: bounded [14, 32 GiB) allows read & write */
 	}
 	if (part >= ufs_parts || (ufs_page->part[part].flags & BLOCK_PART_UNIT)) {
 		if (part < ufs_parts && (flags & FWRITE)) {
@@ -1475,7 +1475,7 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 }
 
 /*
- * A write to /dev/rufs_unixnu (var_store) or /dev/rufs_var (bounded [14, 19.5 GiB)): whole 4K blocks.
+ * A write to /dev/rufs_unixnu (var_store) or /dev/rufs_var (bounded [14, 32 GiB)): whole 4K blocks.
  */
 static int
 ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
@@ -2226,7 +2226,7 @@ redwood_ufs_init(void)
 	ufshc_power_init();
 
 	/*
-	 * ufs_write=1: /dev/rufs_unixnu (NX789J, [6 GiB, 19.5 GiB)) or /dev/rufs_darwin (legacy) takes
+	 * ufs_write=1: /dev/rufs_unixnu (NX789J, [14 GiB, 32 GiB)) or /dev/rufs_darwin (legacy) takes
 	 * writes. Both sides (loader + kernel) independently verify partition identity and intersect
 	 * their writable LBA windows; block devices /dev/ufs_* remain permanently EROFS.
 	 */
@@ -2284,7 +2284,7 @@ redwood_ufs_init(void)
 				} else if (ufs_page->part[i].blocks != UFS_NX_UNIXNU_BLOCKS) {
 					why = "unixnu block count mismatch";
 				} else if (l_end == 0 || l_first < UFS_NX_WRITE_FIRST || l_end > UFS_NX_WRITE_END) {
-					why = "loader write window outside NX789J [14 GiB, 19.5 GiB) safe bounds";
+					why = "loader write window outside NX789J [14 GiB, 32 GiB) safe bounds";
 				} else if (first >= end || end > UFS_NX_UNIXNU_BLOCKS) {
 					why = "empty intersected write window";
 				} else {
@@ -2322,7 +2322,7 @@ redwood_ufs_init(void)
 			    (ufs_write_end_lba - ufs_write_first_lba) * 4096ULL >> 20);
 			/*
 			 * Expose bounded writable /dev/ufs_var ONLY for verified unique LUN 0 unixnu
-			 * when the intersected write window covers the entire [14, 19.5 GiB) region.
+			 * when the intersected write window covers the entire [14, 32 GiB) region.
 			 * Never auto-mounted; /dev/ufs_unixnu stays permanently read-only.
 			 */
 			if (strncmp((const char *)ufs_page->part[ufs_write_part].name, "unixnu", 7) == 0 &&
@@ -2334,7 +2334,7 @@ redwood_ufs_init(void)
 					(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR,
 					    UID_ROOT, GID_OPERATOR, 0640, "rufs_var");
 					ufs_var_ready = 1u;
-					printf("ufs: /dev/ufs_var (%llu MB, unixnu [14, 19.5 GiB), abs LBA [%llu, %llu)) "
+					printf("ufs: /dev/ufs_var (%llu MB, unixnu [14, 32 GiB), abs LBA [%llu, %llu)) "
 					    "ready (not auto-mounted; /dev/ufs_unixnu remains read-only)\n",
 					    UFS_NX_VAR_BYTES >> 20, UFSHC_NX_VAR_ABS_FIRST, UFSHC_NX_VAR_ABS_END);
 				}

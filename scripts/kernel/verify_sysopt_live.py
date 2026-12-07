@@ -1170,9 +1170,16 @@ def verify_serial_log(
             f"online_mask={om_val:#x} expected={exp_mask:#x} ({om_cfg} configured, not_joined={len(not_joined_hits)})",
         )
 
+    # Wave 18: record observed /dev/ufs_var geometry (non-breaking on historical pre-W18 COM6 logs)
+    ufs_var_re = re.compile(r"ufs:\s*/dev/ufs_var\s+\((\d+)\s+MB,\s+unixnu\s+\[14,\s+([0-9.]+)\s+GiB\)")
+    ufs_var_m = next((m for ln in lines if (m := ufs_var_re.search(ln)) is not None), None)
+    ufs_var_info: dict[str, Any] = {}
+    if ufs_var_m is not None:
+        ufs_var_info = {"size_mb": int(ufs_var_m.group(1)), "upper_gib": ufs_var_m.group(2)}
+
     failed = [c for c in checks if not c["ok"]]
     passed_cnt = len(checks) - len(failed)
-    return {
+    out_serial: dict[str, Any] = {
         "schema": SCHEMA_SERIAL,
         "mode": "serial-log",
         "readonly": True,
@@ -1191,6 +1198,9 @@ def verify_serial_log(
         "failures": [f"{c['code']}: {c['detail']}" for c in failed],
         "checks": checks,
     }
+    if ufs_var_info:
+        out_serial["ufs_var"] = ufs_var_info
+    return out_serial
 
 
 def _strip_hot_sysctl_reply(raw: str) -> str:
@@ -1571,6 +1581,48 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
     )
     out["v58w11_live_bright_w17"] = (w11_bright, True, None)
 
+    # Positive 7 (Wave 18): verbatim redacted real-silicon v58-wave13 COM7 snapshot (63.3s boot, 18 GiB /dev/ufs_var,
+    # 7/7 CPUs online, 507 B cmdline, dark 384/1017 MHz, ddr=0x200, cl5_c0=3556, cl5_c1=5777, gslp=2000, poll_us=5000000, 0 .ips)
+    w13_com7 = _base_healthy_snapshot()
+    w13_com7["kern.bootargs"] = (
+        "debug=0x8 lowdma=0xb9686000 lowdma_mb=128 ufs_shared_pa=0x00000000c2626000 rd=md0 ufs=2 "
+        "dsu_unixnu=1 ufs_write=1 var_store=1 vm_compression_limit=262144 torch=3 cam=5 cpus=8 bootcpu=2 "
+        "psci_idle=2 dadagpu=6 metal=1 pandora_tu_debug=nocb adsp=1 dadawifi=4 qcom-usb-debug=1 "
+        "qcom-usb-ctl=1 caenv=CA_DISABLE_INLINE_SDFS=1 var_fs=hfs dadawifi_aspm=2 mpss_probe=6 "
+        "bb_efs=1 bb=1 bb_ipa=1 bb_fake_boot=1 epoch=1796619756 nxlog-id=t155fp m2v-dyn-fb=1 "
+        "tu-autotune=0 dadagpu_mhz=1100 dadascan_zc=1 sample=0 core0_idle=2"
+    )
+    w13_com7["hw.ncpu"] = "7"
+    w13_com7["hw.activecpu"] = "7"
+    w13_com7["hw.nx789j_cpu_stats"] = (
+        "gov=1 profile=1 perf_khz=384000/3072000 busy0=5% prime_khz=1017600/3513600 busy1=0% "
+        "gpu_mhz=342/1100 gbusy=0% soc_dc=413 gpu_dc=413 hot_s=202 ddr_ib=0x200 "
+        "psci_c4=234333 cl5=9333 cl5_c0=3556 cl5_c1=5777 cl5_den=1289 osi=1 perr=0(0) wfiskip=30327 "
+        "pbias=1 pmask=0x60 p2p=29464 p2e=125738 pmig=16304 twake=4 "
+        "c0_m=2 c0_fb=0 c0_c4=398 c0_cl5=100 c0_sgi=491 c0_tmr=7 c0_err=0(0) c0_stray=0 "
+        "cl5_storm=0 cl5_bright=2 gavg=14% gema=0% gov_eff=1 batt_dc=350 btherm=0/1 bslumb=2/5 "
+        "cema=12/5 qlt=0 dem=48/56 gslp=2000"
+    )
+    w13_com7["hw.nx789j_bright_power"] = (
+        "vs_idle_hz=30 vs_slowed=0 vs_slow=0 vs_kick=0 c4v54=1 c4q_us=1000 c4a_us=2000 cl5b=2 pflags=2 "
+        "c4=234442 cl5=9348 wfiskip=30327 p2p=29464 p2e=125804 pmig=16304 sq_keep=33687 sq_perf=15439 touch=0"
+    )
+    w13_com7["hw.nx789j_bl_stats"] = "dbv=384 max=3515 min=16 ok=202 err=0 off=1 ours=1 fb_power=2 shut=0"
+    w13_com7["hw.nx789j_touch_power"] = (
+        "mode=2 sleeping=1 avdd_off=1 sleeps=2 wakes=1 pre_wakes=1 fallbacks=0 last_wake_ms=185 poll_us=5000000"
+    )
+    w13_com7["hw.nx789j_ufs_power"] = (
+        "enabled=1 axi_mhz=201 unipro_mhz=201 ice_mhz=201 corner=128 cx=1 mx=1 bw_on=0 bw_ons=147 bw_offs=147"
+    )
+    w13_com7["hw.nx789j_slider_stats"] = (
+        "ready=1 init=1 muted=0 eff_muted=0 toggles=0 sim=0 glitches=0 taps=0 poll_ms=35"
+    )
+    w13_com7["sysopt_health"] = (
+        "uptime_s=210 mem_total_mb=16384 mem_free_mb=10520 dasd_crashes=0 "
+        "ips_total=0 jetsam_kills=0 dark_wake_per_min=1.2 max_daemon_cpu_pct=0.3 max_daemon_name=backboardd"
+    )
+    out["v58w13_live_verbatim_com7"] = (w13_com7, True, None)
+
     # Negative 1: cmdline > 1023 B hard cap
     f1 = _base_healthy_snapshot()
     f1["kern.bootargs"] = HEALTHY_V58W8_CMDLINE + " " + " ".join(f"pad{i}=1234567890" for i in range(45))
@@ -1812,11 +1864,29 @@ dwifi: WCN7860 ready (gen=2 smps_auto=1 coexidle=1)
 """
 
 
+HEALTHY_SERIAL_V58W13_LIVE = """\
+hakios: this is the nx789j (panel 1216x2688)
+ufs: /dev/ufs_var (18432 MB, unixnu [14, 32 GiB), abs LBA [119152384, 123870976)) ready (not auto-mounted; /dev/ufs_unixnu remains read-only)
+hakios: psci_smp_init: secondary-entry found, size 8, 0xc1687240
+hakios: psci_smp_init: CPU_SUSPEND feat=3 (0x3) psci_idle=2 osi=0(ldr=1) cl5=1 core0_idle=2 cl5_bright=2
+hakios: psci_smp_init: v54 c4 floors: v54 quiet=1000 us active=2000 us dark=600 us
+MiniIOMobileFramebuffer: display 1216x2688 on a panel of 1216x2688
+ddpu: panel: DCS 0x0A (on) = 0x9c (raw=0x9c00 DISON=1 SLPOUT=1)
+dcpu: the governor: 7 CPUs (clusters 0 0 0 0 0 1 1 0), 2 domains, GPU 15 speeds
+dcpu: the governor: online cpu mask 0x7f (7 configured)
+dcpu: governor: cpu 384000 kHz (level 0/13, busiest 100%) prime 1017600 kHz (level 0/11, busiest 100%); GPU 342 MHz (cap 1100 MHz, busiest 86%); hottest 47.1 C (sensor 202), the GPU's 47 C (gavg 14% eff=1 ddr=0x600)
+nxtouch: wake #1 in 185 ms (sw=1 fb=0 pre=1)
+daudio: ADSP audio ready (codec=2 mic=3)
+dwifi: WCN7860 ready (gen=2 smps_auto=1 coexidle=1)
+"""
+
+
 def build_serial_offline_fixtures() -> dict[str, tuple[str, bool, str | None]]:
     out: dict[str, tuple[str, bool, str | None]] = {}
     out["serial_healthy_v58w8_boot"] = (HEALTHY_SERIAL_LOG, True, None)
     out["serial_v58w9_live_boot"] = (HEALTHY_SERIAL_V58W9_LIVE, True, None)
     out["serial_v58w11_live_boot"] = (HEALTHY_SERIAL_V58W11_LIVE, True, None)
+    out["serial_v58w13_live_boot"] = (HEALTHY_SERIAL_V58W13_LIVE, True, None)
     out["serial_neg_kernel_panic"] = (
         HEALTHY_SERIAL_LOG + "panic(cpu 2 caller 0xfffffe001234): test fault\n",
         False,
@@ -2512,6 +2582,13 @@ def discover_trend_snapshots(
     return entries
 
 
+TREND_CSV_COLUMNS: tuple[str, ...] = (
+    "wave", "schema", "verdict", "assertions_total", "cmdline_bytes",
+    "cl5_bright", "cl5_storm", "gslp_ms", "touch_poll_us", "slider_poll_ms",
+    "dark_wake_per_min", "soc_c", "batt_c", "mem_free_mb", "dasd_crashes", "safety_ok",
+)
+
+
 def render_trend_csv(verdict_obj: dict[str, Any]) -> str:
     """Render pure-LF RFC-4180 CSV ledger for --trend / --trend-dir / trend-all."""
     rows = verdict_obj.get("rows")
@@ -2519,11 +2596,7 @@ def render_trend_csv(verdict_obj: dict[str, Any]) -> str:
         raise ValueError("trend verdict object has no rows to export as CSV")
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow([
-        "wave", "schema", "verdict", "assertions_total", "cmdline_bytes",
-        "cl5_bright", "cl5_storm", "gslp_ms", "touch_poll_us", "slider_poll_ms",
-        "dark_wake_per_min", "soc_c", "batt_c", "mem_free_mb", "dasd_crashes", "safety_ok",
-    ])
+    writer.writerow(list(TREND_CSV_COLUMNS))
     for r in rows:
         writer.writerow([
             r.get("wave", ""),
@@ -2578,17 +2651,19 @@ def run_trend_all_suite() -> dict[str, Any]:
     w8 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=25, dw=2.0)
     w9 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=30, dw=1.6)
     w12 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=30, dw=1.5)
+    w13 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=35, dw=1.2, soc_dc=355, batt_dc=312)
 
     w6_ser = verify_serial_log(HEALTHY_SERIAL_LOG.replace("cl5_bright=2", "cl5_bright=0"), source="v58-w6-com6", allow_cl5_bright_legacy=True)
     w7_ser = verify_serial_log(HEALTHY_SERIAL_LOG, source="v58-w7-com6")
     w8_ser = verify_serial_log(HEALTHY_SERIAL_LOG, source="v58-w8-com6")
     w9_ser = verify_serial_log(HEALTHY_SERIAL_V58W9_LIVE, source="v58-w9-com6-72.3s")
     w11_ser = verify_serial_log(HEALTHY_SERIAL_V58W11_LIVE, source="v58-w11-com6-62.8s-7of7")
+    w13_ser = verify_serial_log(HEALTHY_SERIAL_V58W13_LIVE, source="v58-w13-com6-63.3s-18g-7of7")
 
     cases: list[tuple[str, list[tuple[str, dict[str, Any]]], bool, str | None]] = [
-        ("trend_v58w6_to_w12_5wave", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8", w8), ("v58-w9", w9), ("v58-w12", w12)], True, None),
-        ("trend_steady_3wave", [("v58-w7", w7), ("v58-w8", w8), ("v58-w12", w12)], True, None),
-        ("trend_v58_5wave_real_silicon_serial", [("v58-w6", w6_ser), ("v58-w7", w7_ser), ("v58-w8", w8_ser), ("v58-w9", w9_ser), ("v58-w11", w11_ser)], True, None),
+        ("trend_v58w6_to_w13_6wave", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8", w8), ("v58-w9", w9), ("v58-w12", w12), ("v58-w13", w13)], True, None),
+        ("trend_steady_3wave", [("v58-w7", w7), ("v58-w8", w8), ("v58-w13", w13)], True, None),
+        ("trend_v58_6wave_real_silicon_serial", [("v58-w6", w6_ser), ("v58-w7", w7_ser), ("v58-w8", w8_ser), ("v58-w9", w9_ser), ("v58-w11", w11_ser), ("v58-w13", w13_ser)], True, None),
         ("trend_neg_cmdline_bloat", [("v58-w7", w7), ("v58-bloat", _mk_wave(extra_cmd="x1=1111111 x2=2222222 x3=3333333"))], False, "trend_cmdline_bloat"),
         ("trend_neg_cl5_bright_drop", [("v58-w7", w7), ("v58-cl5b0", _mk_wave(cl5b=0, allow_legacy=True))], False, "trend_cl5_bright_regressed"),
         ("trend_neg_dark_wake_climb", [("v58-w8", w8), ("v58-dw", _mk_wave(dw=8.5))], False, "trend_dark_wake_regressed"),
@@ -2606,12 +2681,12 @@ def run_trend_all_suite() -> dict[str, Any]:
     for cname, entries, expect_pass, expected_code in cases:
         res = compute_wave_trend(entries)
         total_assertions += int(res["assertions_total"])
-        if cname == "trend_v58w6_to_w12_5wave":
+        if cname == "trend_v58w6_to_w13_6wave":
             hero_rows = res["rows"]
             hero_improvements = res["improvements"]
         if expect_pass:
             matched = (res["verdict"] == "PASS")
-            if cname == "trend_v58w6_to_w12_5wave":
+            if cname == "trend_v58w6_to_w13_6wave":
                 imp_codes = {i["code"] for i in res["improvements"]}
                 matched = matched and {
                     "trend_cl5_bright_promoted",
@@ -3302,7 +3377,7 @@ def export_bundle(verdict_obj: dict[str, Any], bundle_dir: Path) -> dict[str, An
 
 
 def verify_bundle(bundle_dir: Path, *, require_pass: bool = False) -> dict[str, Any]:
-    """7-point tamper-proof integrity, LF, zero-CDN/XSS, and safety audit of an exported sysopt bundle."""
+    """8-point tamper-proof integrity, LF, zero-CDN/XSS, safety, and CSV semantic parity audit of a sysopt bundle."""
     checks: list[dict[str, Any]] = []
 
     def add_check(code: str, ok: bool, detail: str) -> None:
@@ -3452,6 +3527,62 @@ def verify_bundle(bundle_dir: Path, *, require_pass: bool = False) -> dict[str, 
         "readonly=true zero_pii=true lun5=false boot_b_intact=true pmic_wr=0" if s_ok else "safety redline missing or breached",
     )
 
+    # 8. Wave 18: Cross-artifact row/column semantic parity audit (`sysopt_verdict.json <-> sysopt_trend.csv`)
+    csv_path = bundle_dir / "sysopt_trend.csv"
+    is_trend_bundle = (
+        (vobj is not None and vobj.get("schema") == SCHEMA_TREND)
+        or (isinstance(manifest, dict) and manifest.get("target_schema") == SCHEMA_TREND)
+    )
+    csv_issues: list[str] = []
+    if is_trend_bundle:
+        if not csv_path.is_file() or csv_path.is_symlink():
+            csv_issues.append("missing_sysopt_trend_csv")
+        elif not isinstance(vobj, dict) or not isinstance(vobj.get("rows"), list) or not vobj["rows"]:
+            csv_issues.append("missing_verdict_rows_for_csv_parity")
+        else:
+            try:
+                actual_txt = csv_path.read_text(encoding="utf-8")
+                expected_txt = render_trend_csv(vobj)
+                act_reader = csv.DictReader(io.StringIO(actual_txt))
+                exp_reader = csv.DictReader(io.StringIO(expected_txt))
+                if act_reader.fieldnames != list(TREND_CSV_COLUMNS):
+                    csv_issues.append(f"header_mismatch:{act_reader.fieldnames}")
+                else:
+                    act_rows = list(act_reader)
+                    exp_rows = list(exp_reader)
+                    if len(act_rows) != len(exp_rows):
+                        csv_issues.append(f"row_count_mismatch:actual={len(act_rows)} expected={len(exp_rows)}")
+                    else:
+                        for row_idx, (ar, er) in enumerate(zip(act_rows, exp_rows), start=1):
+                            if None in ar or any(v is None for v in ar.values()):
+                                csv_issues.append(f"malformed_csv_row:{row_idx}")
+                                continue
+                            for col in TREND_CSV_COLUMNS:
+                                if ar.get(col) != er.get(col):
+                                    csv_issues.append(f"row{row_idx}.{col}_drift:actual={ar.get(col)!r} expected={er.get(col)!r}")
+                                    if len(csv_issues) >= 5:
+                                        break
+                            if len(csv_issues) >= 5:
+                                break
+                if not csv_issues and actual_txt != expected_txt:
+                    csv_issues.append("csv_text_format_divergence")
+            except Exception as exc:
+                csv_issues.append(f"csv_parse_error:{exc}")
+        csv_detail = (
+            f"verified {len(vobj.get('rows') or [])} rows x {len(TREND_CSV_COLUMNS)} cols bit-exact"
+            if (not csv_issues and isinstance(vobj, dict))
+            else f"issues={csv_issues[:4]}"
+        )
+    else:
+        if csv_path.exists() or csv_path.is_symlink():
+            csv_issues.append("unexpected_sysopt_trend_csv_in_nontrend_bundle")
+        csv_detail = (
+            f"n/a for {vobj.get('schema') if isinstance(vobj, dict) else 'unknown'} (0 rogue sysopt_trend.csv)"
+            if not csv_issues
+            else f"issues={csv_issues[:4]}"
+        )
+    add_check("bundle_trend_csv_semantic_parity", len(csv_issues) == 0, csv_detail)
+
     failed = [c for c in checks if not c["ok"]]
     passed_cnt = len(checks) - len(failed)
     return {
@@ -3494,7 +3625,7 @@ def _resign_bundle_for_tamper_test(bundle_dir: Path) -> None:
 
 
 def run_bundle_all_suite() -> dict[str, Any]:
-    """Offline CI suite (--offline-fixture bundle-all): 5 signed-bundle round-trips + 5 anti-tamper guards."""
+    """Offline CI suite (--offline-fixture bundle-all): 5 signed-bundle round-trips (5x8=40) + 8 anti-tamper guards."""
     results: list[dict[str, Any]] = []
     neg_guards: dict[str, str] = {}
     all_ok = True
@@ -3503,17 +3634,19 @@ def run_bundle_all_suite() -> dict[str, Any]:
 
     with tempfile.TemporaryDirectory(prefix="sysopt_bundle_ci_") as td:
         td_p = Path(td)
-        # 5 positive signed-bundle round-trips (5 * 7 = 35 positive checks, incl. trend-all + sysopt_trend.csv)
+        # 5 positive signed-bundle round-trips (5 * 8 = 40 positive checks, incl. trend-all + sysopt_trend.csv Gate 8)
         base_all_dir: Path | None = None
+        base_trend_dir: Path | None = None
         for fx in ("all", "series-all", "serial-all", "diff-all", "trend-all"):
             bdir = td_p / f"pos_{fx}"
             verdict_obj = run_offline_fixture_suite(fx)
             export_bundle(verdict_obj, bdir)
             vb = verify_bundle(bdir, require_pass=True)
             total_assertions += int(vb["assertions_total"])
-            matched = (vb["verdict"] == "PASS" and vb["checks_passed"] == 7 and vb["checks_failed"] == 0)
+            matched = (vb["verdict"] == "PASS" and vb["checks_passed"] == 8 and vb["checks_failed"] == 0)
             if fx == "trend-all":
                 matched = matched and (bdir / "sysopt_trend.csv").is_file()
+                base_trend_dir = bdir
             if matched:
                 bundles_passed += 1
             else:
@@ -3529,7 +3662,7 @@ def run_bundle_all_suite() -> dict[str, Any]:
                 "matched": matched,
             })
 
-        assert base_all_dir is not None
+        assert base_all_dir is not None and base_trend_dir is not None
 
         # 5 independent anti-tamper negative guards (incl. forged re-signing & FAIL require_pass)
         def _run_neg(name: str, expected_code: str, mutate_fn: Any, *, require_pass: bool = False, src_dir: Path = base_all_dir) -> None:
@@ -3585,6 +3718,40 @@ def run_bundle_all_suite() -> dict[str, Any]:
             lambda _d: None,
             require_pass=True,
             src_dir=fail_dir,
+        )
+
+        # Wave 18: 3 trend-CSV integrity & forged re-signed semantic-parity guards (Gate 8)
+        _run_neg(
+            "neg_tamper_trend_csv_1byte",
+            "bundle_sha256sums_valid",
+            lambda d: (d / "sysopt_trend.csv").write_bytes((d / "sysopt_trend.csv").read_bytes() + b" "),
+            src_dir=base_trend_dir,
+        )
+
+        def _mut_trend_csv_drift_resign(d: Path) -> None:
+            cp = d / "sysopt_trend.csv"
+            txt = cp.read_text(encoding="utf-8")
+            cp.write_bytes(txt.replace(",PASS,", ",FAIL,", 1).encode("utf-8"))
+            _resign_bundle_for_tamper_test(d)
+
+        _run_neg(
+            "neg_tamper_trend_csv_semantic_drift_resigned",
+            "bundle_trend_csv_semantic_parity",
+            _mut_trend_csv_drift_resign,
+            src_dir=base_trend_dir,
+        )
+
+        def _mut_trend_csv_row_drop_resign(d: Path) -> None:
+            cp = d / "sysopt_trend.csv"
+            lines_csv = cp.read_text(encoding="utf-8").splitlines()
+            cp.write_bytes(("\n".join(lines_csv[:-1]) + "\n").encode("utf-8"))
+            _resign_bundle_for_tamper_test(d)
+
+        _run_neg(
+            "neg_tamper_trend_csv_row_drop_resigned",
+            "bundle_trend_csv_semantic_parity",
+            _mut_trend_csv_row_drop_resign,
+            src_dir=base_trend_dir,
         )
 
     passed_f = sum(1 for r in results if r["matched"])

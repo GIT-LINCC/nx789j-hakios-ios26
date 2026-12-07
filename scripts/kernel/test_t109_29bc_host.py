@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host unit tests for NX789J trial-109 Step 29B (OLED true-black screen-off/wake),
-Step 29C (PSCI_SYSTEM_OFF intent ABI, var_store shutdown safety), and Trial-107 4-layer
-UFS [6 GiB, 19.5 GiB) write-guard regression against the real source files.
+Step 29C (PSCI_SYSTEM_OFF intent ABI, var_store shutdown safety), and 4-layer
+UFS [14 GiB, 32 GiB) write-guard regression against the real source files.
 """
 from pathlib import Path
 import re
@@ -37,13 +37,13 @@ def test_static_invariants():
         m_l = re.search(rf"#define\s+{name}\s+(0x[0-9a-fA-F]+ULL|\d+ULL)", LOADER_SRC)
         assert m_k and m_l and m_k.group(1) == m_l.group(1), f"mismatch on {name}: {m_k} vs {m_l}"
 
-    # 2. Verify 4-layer UFS write bounds [14 GiB, 19.5 GiB) (tightened from 6 GiB in Trial-119) remain intact
+    # 2. Verify 4-layer UFS write bounds [14 GiB, 32 GiB) (Milestone S4 18 GiB HFSX window) remain intact
     assert "#define UFS_NX_WRITE_FIRST    3670016ULL" in UFS_SRC
-    assert "#define UFS_NX_WRITE_END      5111808ULL" in UFS_SRC
+    assert "#define UFS_NX_WRITE_END      8388608ULL" in UFS_SRC
     assert "#define STORE_AT        6442450944LL" in VARSTORE_SRC
     assert "#define SLOT_BYTES      0x100000000LL" in VARSTORE_SRC
     assert "BLOCK_NX_WRITE_FIRST" in LOADER_SRC and "3670016ULL" in LOADER_SRC
-    assert "5111808" in LOADER_SRC
+    assert "8388608" in LOADER_SRC
     assert re.search(r"PSCI_SYSTEM_OFF\s+0x84000008u", LOADER_SRC)
 
     # 3. Verify loader_jump passes r_intent via x8 -> x4 before br x5
@@ -337,7 +337,7 @@ def test_suite_ufs_and_29c():
 #include <string.h>
 
 #define UFS_NX_WRITE_FIRST 3670016ULL /* 14 GiB */
-#define UFS_NX_WRITE_END   5111808ULL /* 19.5 GiB */
+#define UFS_NX_WRITE_END   8388608ULL /* 32 GiB */
 #define VAR_SAVE_NONE      0
 #define VAR_SAVE_IDLE      1
 #define VAR_SAVE_WANTED    2
@@ -381,15 +381,15 @@ static uint64_t decode_intent(uint64_t reason, uint64_t ctx_elr) {
 }
 
 int main(void) {
-    /* 1. Trial-107 4-layer UFS write-guard [6 GiB, 19.5 GiB) regression */
+    /* 1. 4-layer UFS write-guard [14 GiB, 32 GiB) regression */
     assert(ufs_write_range_ok(UFS_NX_WRITE_FIRST, 1, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END));
     assert(ufs_write_range_ok(UFS_NX_WRITE_END - 1, 1, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END));
     assert(ufs_write_range_ok(UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END - UFS_NX_WRITE_FIRST, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END));
-    assert(!ufs_write_range_ok(0, 1, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END)); /* system-zh.apfs blocked */
+    assert(!ufs_write_range_ok(0, 1, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END)); /* system-full.apfs blocked */
     assert(!ufs_write_range_ok(UFS_NX_WRITE_FIRST - 1, 2, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END)); /* straddle lower */
     assert(!ufs_write_range_ok(UFS_NX_WRITE_END - 1, 2, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END));   /* straddle upper guard */
-    assert(!ufs_write_range_ok(UFS_NX_WRITE_END, 1, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END));       /* 19.5 GiB guard */
-    assert(!ufs_write_range_ok(5242880ULL, 1, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END));             /* 20 GiB HKFONT01 */
+    assert(!ufs_write_range_ok(UFS_NX_WRITE_END, 1, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END));       /* 32 GiB end-of-unixnu */
+    assert(!ufs_write_range_ok(UFS_NX_WRITE_END + 16ULL, 1, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END)); /* past 32 GiB unixnu */
     assert(!ufs_write_range_ok(UFS_NX_WRITE_FIRST, 0, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END));     /* zero count */
     assert(!ufs_write_range_ok(UFS_NX_WRITE_FIRST, UINT64_MAX, UFS_NX_WRITE_FIRST, UFS_NX_WRITE_END)); /* overflow */
 

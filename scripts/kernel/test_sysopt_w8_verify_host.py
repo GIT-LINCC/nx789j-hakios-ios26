@@ -32,6 +32,7 @@ WIFI_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wifi.c"
 LOADER_C = REPO / "patches/xnu-12377/added/osfmk/arm64/loader_return.c"
 FB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
 BL_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniAppleARMBacklight.cpp"
+UFS_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_ufs.c"
 VERIFIER_PY = REPO / "scripts/kernel/verify_sysopt_live.py"
 V54_TEST_PY = REPO / "scripts/kernel/test_v54_bright_power_host.py"
 PACK_PY = REPO / "scripts/pack/pack_t155_full_platform.py"
@@ -61,7 +62,7 @@ def _load_module(name: str, path: Path):
 
 def gate1_static_and_lockstep() -> None:
     forbidden = b"anni" + b"bale"
-    for p in (PSCI_C, IDLE_C, CPU_C, TOUCH_C, BUTTONS_C, WIFI_C, LOADER_C, FB_CPP, BL_CPP, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
+    for p in (PSCI_C, IDLE_C, CPU_C, TOUCH_C, BUTTONS_C, WIFI_C, LOADER_C, FB_CPP, BL_CPP, UFS_C, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
         assert p.is_file(), f"missing file: {p}"
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
@@ -111,7 +112,11 @@ def gate1_static_and_lockstep() -> None:
     assert "extern bool hakios_cpu_is_online(int cpu);" in cpu_s
     assert "dada_cpu_sample_busy_online_w16(" in cpu_s
     assert "dada_gov_bright_sleep_ms_w17(" in cpu_s and "dada_gov_bright_leeway_ms_w17(" in cpu_s
+    assert "DADA_GOV_W17_GPU_BUSY_MAX" in cpu_s and "DADA_GOV_W17_GPU_EMA_MAX" in cpu_s
     assert "g_stat_gov_sleep_ms > WINDOW_MS" in cpu_s
+    ufs_s = UFS_C.read_text(encoding="utf-8")
+    assert 'unixnu [14, 32 GiB)' in ufs_s, "redwood_ufs.c must report expanded [14, 32 GiB) window"
+    assert "19.5 GiB" not in ufs_s, "stale 19.5 GiB remnant found in redwood_ufs.c"
     assert "online cpu mask %#x" in cpu_s
     assert "dada_gov_bright_sleep_ms_w10(" in cpu_s and "dada_gov_bright_leeway_ms_w10(" in cpu_s
     assert '" gslp=%u"' in cpu_s and '" dem=%u/%u"' in cpu_s
@@ -410,7 +415,7 @@ int main(int argc, char **argv) {{
             capture_output=True,
             text=True,
         )
-        assert p_c2py_vb.returncode == 0 and json.loads(p_c2py_vb.stdout)["checks_passed"] == 7
+        assert p_c2py_vb.returncode == 0 and json.loads(p_c2py_vb.stdout)["checks_passed"] == 8
     print("  [2/5] Real C (ASan+UBSan) -> verify_sysopt_live.py (--stdin, --serial-log, --trend-dir & bundle) E2E PASS")
 
 
@@ -425,7 +430,7 @@ def gate3_verifier_cli_and_reports() -> None:
             ("series-all", "nx789j.sysopt.series.v1", 6),
             ("serial-all", "nx789j.sysopt.serial.v1", 4),
             ("diff-all", "nx789j.sysopt.diff.v1", 8),
-            ("bundle-all", "nx789j.sysopt.bundle_verify.v1", 5),
+            ("bundle-all", "nx789j.sysopt.bundle_verify.v1", 8),
             ("trend-all", "nx789j.sysopt.trend.v1", 7),
         ):
             html_p = td_p / f"{fx}.html"
@@ -659,7 +664,7 @@ def gate3_verifier_cli_and_reports() -> None:
         assert "<script>" not in xss_diff_html and "&lt;script&gt;" in xss_diff_html
         assert "\r" not in xss_diff_html
 
-        # 5. Wave 11 --export-bundle DIR + --verify-bundle DIR --require-pass (7/7 PASS + 4 tamper RC=2 guards)
+        # 5. Wave 11/18 --export-bundle DIR + --verify-bundle DIR --require-pass (8/8 PASS + tamper RC=2 guards)
         bdir = td_p / "sysopt_bundle"
         p_exp = subprocess.run(
             [sys.executable, str(VERIFIER_PY), "--offline-fixture", "all", "--json", "--export-bundle", str(bdir)],
@@ -673,7 +678,7 @@ def gate3_verifier_cli_and_reports() -> None:
         assert p_vb.returncode == 0, f"--verify-bundle failed:\n{p_vb.stdout}\n{p_vb.stderr}"
         vb_obj = json.loads(p_vb.stdout)
         assert vb_obj["schema"] == "nx789j.sysopt.bundle_verify.v1" and vb_obj["verdict"] == "PASS"
-        assert vb_obj["checks_passed"] == 7 and vb_obj["checks_failed"] == 0
+        assert vb_obj["checks_passed"] == 8 and vb_obj["checks_failed"] == 0
 
         # Tamper 1: 1-byte flip in sysopt_verdict.json -> bundle_sha256sums_valid caught (RC=2)
         t1 = td_p / "bundle_t1"
@@ -729,7 +734,16 @@ def gate3_verifier_cli_and_reports() -> None:
         assert (t_bdir / "sysopt_trend.csv").is_file()
         assert "<svg" in t_html.read_text(encoding="utf-8") and "Multi-Wave SysOpt Evolution Ledger" in t_html.read_text(encoding="utf-8")
         p_tr_vb = subprocess.run([sys.executable, str(VERIFIER_PY), "--verify-bundle", str(t_bdir), "--require-pass", "--json"], capture_output=True, text=True)
-        assert p_tr_vb.returncode == 0 and json.loads(p_tr_vb.stdout)["checks_passed"] == 7
+        assert p_tr_vb.returncode == 0 and json.loads(p_tr_vb.stdout)["checks_passed"] == 8
+
+        # Tamper 5 (Wave 18 Gate 8): forged re-signed sysopt_trend.csv semantic drift MUST exit 2!
+        t5 = td_p / "trend_bundle_csv_drift"
+        shutil.copytree(t_bdir, t5)
+        cp5 = t5 / "sysopt_trend.csv"
+        cp5.write_bytes(cp5.read_text(encoding="utf-8").replace(",PASS,", ",FAIL,", 1).encode("utf-8"))
+        ver._resign_bundle_for_tamper_test(t5)
+        r5 = subprocess.run([sys.executable, str(VERIFIER_PY), "--verify-bundle", str(t5), "--json"], capture_output=True, text=True)
+        assert r5.returncode == 2 and "bundle_trend_csv_semantic_parity" in json.loads(r5.stdout)["failed_codes"]
 
         # 6b. --trend-dir natural numeric sort check (v58_w6 < v58_w7 < v58_w10, NOT lexicographic w10 first!)
         tdir_nat = td_p / "trend_dir_natural"
@@ -802,7 +816,7 @@ def gate3_verifier_cli_and_reports() -> None:
         xss_tr = ver.compute_wave_trend([('<script>a</script>', base_obj), ('"><img onerror=1>', imp_obj)])
         xss_tr_html = ver.render_report_html(xss_tr)
         assert "<script>" not in xss_tr_html and "&lt;script&gt;" in xss_tr_html and "\r" not in xss_tr_html
-    print("  [3/5] verify_sysopt_live.py 6-mode CI (incl. bundle-all 5x7 & trend-all), --trend-dir, --csv-out, --compare, --com7-retries PASS")
+    print("  [3/5] verify_sysopt_live.py 6-mode CI (incl. bundle-all 5x8+8 & trend-all 6w), --trend-dir, --csv-out, --compare, --com7-retries PASS")
 
 
 def gate4_fleet_dashboard_contract() -> None:
@@ -1504,18 +1518,21 @@ int main(void) {{
     assert(dada_gov_bright_sleep_ms_w10(20u, false, 1, 1, true, true, 0u, 0u, true) == 20u);
     assert(dada_gov_bright_sleep_ms_w10(20u, false, 1, 1, true, true, 150u, 0u, false) == 20u);
 
-    /* Wave 17 deterministic ambient-light 10 Hz Clock Home Screen governor cadence (-66.7% / -80% wakeups) */
+    /* Wave 17/18 deterministic ambient-light 10 Hz Clock Home Screen governor cadence (-66.7% / -80% wakeups) */
     assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 72000u, 0u, 0u, 0u, false) == 60u);
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 72000u, 0u, 4u, 2u, false) == 60u);   /* 10 Hz 80 us Clock */
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 72000u, 0u, 20u, 15u, false) == 60u); /* <=2.0%/1.5% floor */
     assert(dada_gov_bright_leeway_ms_w17(0u, 60u, false, true) == 15u);
     assert(dada_gov_bright_leeway_ms_w17(0u, 60u, false, false) == 0u);
-    assert(dada_gov_bright_sleep_ms_w17(20u, false, 2, 0, true, 72000u, 0u, 0u, 0u, false) == 100u);
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 2, 0, true, 72000u, 0u, 4u, 2u, false) == 100u);
     assert(dada_gov_bright_sleep_ms_w17(100u, false, 1, 1, true, 72000u, 0u, 0u, 0u, false) == 100u); /* keeps W10 */
     assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 2, true, 72000u, 0u, 0u, 0u, false) == 20u);   /* gaming */
     assert(dada_gov_bright_sleep_ms_w17(20u, false, 0, 1, true, 72000u, 0u, 0u, 0u, false) == 20u);   /* legacy */
     assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 72000u, 0u, 0u, 0u, true) == 20u);    /* touch */
     assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 400000u, 0u, 0u, 0u, false) == 20u);  /* >=400MHz */
     assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 72000u, 200000u, 0u, 0u, false) == 20u);
-    assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 72000u, 0u, 10u, 0u, false) == 20u);  /* GPU active */
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 72000u, 0u, 21u, 0u, false) == 20u);  /* >2.0% GPU */
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 72000u, 0u, 0u, 16u, false) == 20u);  /* >1.5% gema */
     assert(60000u / 20u == 3000u && 60000u / 60u == 1000u);
 
     /* Ensure every coupled path was substantially exercised (non-vacuous 150k stress) */
