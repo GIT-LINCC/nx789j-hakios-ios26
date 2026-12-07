@@ -235,6 +235,13 @@ xnuIsStorageWritable(__unused void *ctx)
 	return writable;
 }
 
+static bool
+xnuCopyAcmPassphrase(__unused void *ctx, const uint8_t *extHandle, size_t extLen,
+    uint8_t *outBuf, size_t maxLen, size_t *outLen)
+{
+	return MiniAppleCredentialManagerCopyPassphrase(extHandle, extLen, outBuf, maxLen, outLen);
+}
+
 static void
 aksAnnounce(bool changed, bool first)
 {
@@ -343,12 +350,13 @@ nx789jKeystoreSysctl SYSCTL_HANDLER_ARGS
 		const char *kdfName = (gKS.record.kdfAlg == RW_AKS_KDF_ARGON2ID) ? "argon2id" :
 		                      (gKS.record.kdfAlg == RW_AKS_KDF_PBKDF2) ? "pbkdf2" : "none";
 		snprintf(line, sizeof(line),
-		    "bag=%s passcode=%s sls=%u ss=0x%x failed=%u blocked=%u grace=%u gen=%llu kdf=%s(%uKiB,%u) last_ms=%u",
+		    "bag=%s passcode=%s sls=%u ss=0x%x failed=%u blocked=%u grace=%u gen=%llu kdf=%s(%uKiB,%u) last_ms=%u pending=%u",
 		    gKS.damaged ? "damaged" : "ok",
 		    gKS.record.hasPasscode != 0u ? "set" : "none",
 		    sls, ss, gKS.record.failedAttempts, blk, gKS.record.gracePeriod,
 		    (unsigned long long)gKS.record.generation,
-		    kdfName, gKS.record.kdfMemKiB, gKS.record.kdfPasses, gKS.lastKdfMs);
+		    kdfName, gKS.record.kdfMemKiB, gKS.record.kdfPasses, gKS.lastKdfMs,
+		    gKS.pendingValid ? gKS.pendingHandle : 0u);
 	}
 	IOLockUnlock(gAKSLock);
 	return SYSCTL_OUT(req, line, strlen(line) + 1u);
@@ -652,57 +660,81 @@ AppleKeyStoreUserClient::handleVerify(IOExternalMethodArguments *args, bool *cha
 
 /*
  * Selector 15 (kAKSChangeSecretOpts):
- *   23G90 keybagd KBChangeSystemNonSeSecret:
- *     scalarInput[0]=handle, [1]=genOpt (4=two-phase), [2]=isAcm,
- *     [3..4]=oldPtr/oldLen, [5..6]=newPtr/newLen, [7..11]=kek/opts/flags.
- *   CRITICAL 23G90 invariant:
- *     - When genOpt != 0, return a monotonic tempHandle >= 1 (!= 0 && != -1) so
- *       keybagd proceeds to KBSaveSystemBagHandle(tempHandle) -> aks_save_bag(3) ->
- *       aks_set_system_with_opts(5) -> aks_change_secret_epilogue_with_opts(105) ->
- *       aks_unload_bag(4), while aks_get_system(14) ALWAYS stays 0!
+ *   23G90 keybagd KBChangeSystemNonSeSecret / KBChangeSystemSecret:
+ *     scalarInput[0]=handle, [1]=genOpt (4=two-phase, 0=single-phase),
+ *     [2]=params bitmask (bit 0 / 0x1 = oldSecret is 16B ACM handle,
+ *     bit 2 / 0x4 = newSecret is 16B ACM handle & 23G90 keybagd ACM flag),
+ *     [3..4]=oldPtr/oldLen, [5..6]=newPtr/newLen,
+ *     [7..11]=seKekPtr/seKekLen/wrappedKeyPtr/wrappedKeyLen/flag (unused on Non-SE).
+ *   CRITICAL 23G90 two-phase safety invariants:
+ *     - NEVER hash a 16B ACM handle as a raw passcode: when newIsAcm && newLen > 0,
+ *       fail closed with kIOReturnNotPermitted if ACM unwrap fails.
+ *     - When genOpt != 0, Stage 1 ONLY stages candidate state in gKS.pending under a
+ *       fresh monotonic tempHandle (>= 0x1000) WITHOUT persisting to disk or mutating
+ *       live lock state. kAKSSaveBag(tempHandle) serializes gKS.pending.record;
+ *       kAKSSetSystem(tempHandle) atomically persists & activates; kAKSUnloadBag(tempHandle)
+ *       wipes & discards uncommitted staged state with zero risk of unintended lockout.
  */
 IOReturn
 AppleKeyStoreUserClient::handleChangeSecret(IOExternalMethodArguments *args, bool *changed, bool *first)
 {
+	uint8_t rawOld[RW_AKS_MAX_SECRET];
+	uint8_t rawNew[RW_AKS_MAX_SECRET];
 	uint8_t oldSecret[RW_AKS_MAX_SECRET];
 	uint8_t newSecret[RW_AKS_MAX_SECRET];
+	size_t rawOldLen = 0u, rawNewLen = 0u;
 	size_t oldLen = 0u, newLen = 0u;
 
 	if (args->scalarInputCount < 7u) {
+		args->scalarOutputCount = 0;
 		return kIOReturnBadArgument;
 	}
-	bool isAcm = (args->scalarInput[2] != 0u);
 	uint64_t reqHandle = args->scalarInput[0];
 	uint64_t genOpt = args->scalarInput[1];
+	uint64_t params = args->scalarInput[2];
+	bool oldIsAcm = ((params & RW_AKS_CHANGE_PARAM_OLD_ACM) != 0u);
+	bool newIsAcm = ((params & RW_AKS_CHANGE_PARAM_NEW_ACM) != 0u);
 	bool acmOldResolved = false;
 
-	if (isAcm) {
-		/*
-		 * Stage 2 bridge: oldSecret scalar[3..4] carries 16B ACM externalized context.
-		 * When turning passcode ON from passwordless state (!hadPasscode), oldSecret may
-		 * be empty or carry a fresh ACM handle without a prior passphrase; enforce
-		 * acmOldResolved strictly once hadPasscode is checked under gAKSLock below.
-		 */
-		if (!copyUserBytes(args->scalarInput[5], args->scalarInput[6], newSecret, sizeof(newSecret), &newLen)) {
-			rw_aks_wipe(newSecret, sizeof(newSecret));
-			return kIOReturnBadArgument;
-		}
-		if (args->scalarInput[3] != 0u && args->scalarInput[4] > 0u) {
-			uint8_t acmHandle[16];
-			size_t hLen = 0u;
-			if (copyUserBytes(args->scalarInput[3], args->scalarInput[4], acmHandle, sizeof(acmHandle), &hLen) &&
-			    hLen >= 16u &&
-			    MiniAppleCredentialManagerCopyPassphrase(acmHandle, hLen, oldSecret, sizeof(oldSecret), &oldLen)) {
-				acmOldResolved = true;
-			}
-			rw_aks_wipe(acmHandle, sizeof(acmHandle));
-		}
-	} else if (!copyUserBytes(args->scalarInput[3], args->scalarInput[4], oldSecret, sizeof(oldSecret), &oldLen) ||
-	    !copyUserBytes(args->scalarInput[5], args->scalarInput[6], newSecret, sizeof(newSecret), &newLen)) {
-		rw_aks_wipe(oldSecret, sizeof(oldSecret));
-		rw_aks_wipe(newSecret, sizeof(newSecret));
+	if (genOpt != 0u && args->scalarOutputCount < 1u) {
+		args->scalarOutputCount = 0;
 		return kIOReturnBadArgument;
 	}
+
+	bool oldCopyOk = copyUserBytes(args->scalarInput[3], args->scalarInput[4], rawOld, sizeof(rawOld), &rawOldLen);
+	if (!oldCopyOk) {
+		rw_aks_wipe(rawOld, sizeof(rawOld));
+		if (!oldIsAcm) {
+			args->scalarOutputCount = 0;
+			return kIOReturnBadArgument;
+		}
+		/* Unreadable/oversized old ACM handle stays unresolved; enforced if hadPasscode below */
+		rawOldLen = 0u;
+	}
+	if (!copyUserBytes(args->scalarInput[5], args->scalarInput[6], rawNew, sizeof(rawNew), &rawNewLen)) {
+		rw_aks_wipe(rawOld, sizeof(rawOld));
+		rw_aks_wipe(rawNew, sizeof(rawNew));
+		args->scalarOutputCount = 0;
+		return newIsAcm ? kIOReturnNotPermitted : kIOReturnBadArgument;
+	}
+
+	/*
+	 * Resolve ACM handles strictly BEFORE acquiring gKdfLock / gAKSLock to preserve the
+	 * acyclic lock hierarchy (gACMLock is never taken under gKdfLock or gAKSLock).
+	 */
+	bool resolvedOldIsAcm = false;
+	int32_t resRet = rw_aks_resolve_change_secrets(params, rawOld, rawOldLen, rawNew, rawNewLen,
+	    xnuCopyAcmPassphrase, NULL, oldSecret, &oldLen, &resolvedOldIsAcm, &acmOldResolved,
+	    newSecret, &newLen);
+	rw_aks_wipe(rawOld, sizeof(rawOld));
+	rw_aks_wipe(rawNew, sizeof(rawNew));
+	if (resRet != RW_AKS_RET_SUCCESS) {
+		rw_aks_wipe(oldSecret, sizeof(oldSecret));
+		rw_aks_wipe(newSecret, sizeof(newSecret));
+		args->scalarOutputCount = 0;
+		return (IOReturn)resRet;
+	}
+	oldIsAcm = resolvedOldIsAcm;
 
 	IOLockLock(gKdfLock);
 
@@ -728,6 +760,7 @@ AppleKeyStoreUserClient::handleChangeSecret(IOExternalMethodArguments *args, boo
 
 	IOReturn ret = kIOReturnSuccess;
 	uint64_t newGen = 0u;
+	uint32_t stagedHandle = 0u;
 	uint8_t recoveredOldRoots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE];
 	uint8_t newKey[32];
 	uint32_t newKdfMs = 0u;
@@ -738,7 +771,7 @@ AppleKeyStoreUserClient::handleChangeSecret(IOExternalMethodArguments *args, boo
 		ret = kIOReturnUnsupported;
 	} else if (damaged) {
 		ret = kIOReturnNotPermitted;
-	} else if (hadPasscode && isAcm && !acmOldResolved) {
+	} else if (hadPasscode && oldIsAcm && !acmOldResolved) {
 		ret = kIOReturnNotPermitted;
 	} else if (hadPasscode && oldPrep < 0) {
 		ret = (IOReturn)oldPrep;
@@ -763,21 +796,25 @@ AppleKeyStoreUserClient::handleChangeSecret(IOExternalMethodArguments *args, boo
 			ret = (IOReturn)rw_aks_derive_new_secret_key(&gKS, newSecret, newLen, &newKp, newKey, &newKdfMs);
 		}
 
-		/* Step 3: Commit new wrapped/plain roots + dual-slot persist atomically under gAKSLock */
+		/* Step 3: Two-phase stage (genOpt != 0) or single-phase atomic commit (genOpt == 0) */
 		if (ret == kIOReturnSuccess) {
 			IOLockLock(gAKSLock);
-			ret = (IOReturn)rw_aks_change_secret_commit(&gKS, hadPasscode, recoveredOldRoots,
-			    newLen > 0u, &newKp, newKey, newKdfMs, NULL, 0u, changed, first);
-			if (ret == kIOReturnSuccess) {
-				newGen = gKS.record.generation;
-				if (args->scalarOutputCount >= 1u) {
-					if (genOpt != 0u) {
-						gKS.pendingHandle = rw_aks_alloc_temp_handle(&gKS);
-						args->scalarOutput[0] = (uint64_t)gKS.pendingHandle;
-					} else {
-						args->scalarOutput[0] = reqHandle;
-					}
+			if (genOpt != 0u) {
+				ret = (IOReturn)rw_aks_change_secret_stage(&gKS, hadPasscode, recoveredOldRoots,
+				    newLen > 0u, &newKp, newKey, newKdfMs, NULL, 0u, &stagedHandle);
+				if (ret == kIOReturnSuccess) {
+					args->scalarOutput[0] = (uint64_t)stagedHandle;
 					args->scalarOutputCount = 1;
+				}
+			} else {
+				ret = (IOReturn)rw_aks_change_secret_commit(&gKS, hadPasscode, recoveredOldRoots,
+				    newLen > 0u, &newKp, newKey, newKdfMs, NULL, 0u, changed, first);
+				if (ret == kIOReturnSuccess) {
+					newGen = gKS.record.generation;
+					if (args->scalarOutputCount >= 1u) {
+						args->scalarOutput[0] = reqHandle;
+						args->scalarOutputCount = 1;
+					}
 				}
 			}
 			IOLockUnlock(gAKSLock);
@@ -793,10 +830,16 @@ AppleKeyStoreUserClient::handleChangeSecret(IOExternalMethodArguments *args, boo
 	rw_aks_wipe(&oldKp, sizeof(oldKp));
 	rw_aks_wipe(&newKp, sizeof(newKp));
 
-	if (ret == kIOReturnSuccess) {
-		IOLog("MiniAppleKeyStore: passcode %s (gen=%llu, kdf=%ums)\n",
+	if (ret != kIOReturnSuccess) {
+		args->scalarOutputCount = 0;
+	} else if (genOpt != 0u) {
+		IOLog("MiniAppleKeyStore: two-phase passcode %s staged (tempHandle=%u, params=0x%llx, kdf=%ums)\n",
+		    newLen == 0u ? (hadPasscode ? "remove" : "unchanged-none") : (hadPasscode ? "change" : "set"),
+		    stagedHandle, (unsigned long long)params, newKdfMs);
+	} else {
+		IOLog("MiniAppleKeyStore: passcode %s (gen=%llu, params=0x%llx, kdf=%ums)\n",
 		    newLen == 0u ? (hadPasscode ? "removed" : "unchanged-none") : (hadPasscode ? "changed" : "set"),
-		    (unsigned long long)newGen, newKdfMs);
+		    (unsigned long long)newGen, (unsigned long long)params, newKdfMs);
 	}
 	return ret;
 }
@@ -895,15 +938,30 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		ret = kIOReturnSuccess;
 		break;
 
-	case kAKSSetSystem:
-		gKS.pendingHandle = 0u;
+	case kAKSSetSystem: {
 		args->scalarOutputCount = 0;
-		ret = kIOReturnSuccess;
+		uint32_t matched = rw_aks_set_system_match_pending(&gKS, args->scalarInput, args->scalarInputCount);
+		if (matched != 0u) {
+			bool hadOld = false, hasNew = false;
+			ret = (IOReturn)rw_aks_change_secret_activate(&gKS, matched, &changed, &first, &hadOld, &hasNew);
+			if (ret == kIOReturnSuccess) {
+				IOLog("MiniAppleKeyStore: two-phase passcode %s committed (handle=%u, gen=%llu, kdf=%ums)\n",
+				    hasNew ? (hadOld ? "changed" : "set") : (hadOld ? "removed" : "unchanged-none"),
+				    matched, (unsigned long long)gKS.record.generation, gKS.lastKdfMs);
+			} else {
+				IOLog("MiniAppleKeyStore: two-phase passcode commit failed (handle=%u, ret=0x%x)\n",
+				    matched, (unsigned int)ret);
+			}
+		} else {
+			ret = kIOReturnSuccess;
+		}
 		break;
+	}
 
 	case kAKSUnloadBag:
-		if (args->scalarInputCount >= 1u && (uint32_t)args->scalarInput[0] == gKS.pendingHandle) {
-			gKS.pendingHandle = 0u;
+		if (args->scalarInputCount >= 1u && rw_aks_change_secret_abort(&gKS, (uint32_t)args->scalarInput[0])) {
+			IOLog("MiniAppleKeyStore: two-phase passcode aborted & wiped (tempHandle=%u)\n",
+			    (uint32_t)args->scalarInput[0]);
 		}
 		args->scalarOutputCount = 0;
 		ret = kIOReturnSuccess;

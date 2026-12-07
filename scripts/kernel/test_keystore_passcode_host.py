@@ -31,7 +31,7 @@ def strip_c_comments(src: str) -> str:
 
 
 def run_static_checks() -> None:
-    print("[1/2] Running static contract & safety redline checks...")
+    print("[1/3] Running static contract & safety redline checks...")
     forbidden_brand = "anni" + "bale"
     for p in (CORE_H, DRIVER_CPP, SELF_PY):
         raw = p.read_bytes()
@@ -86,10 +86,25 @@ def run_static_checks() -> None:
         "RW_AKS_SYSTEM_HANDLE",
         "messageClients(RW_AKS_MSG_STATUS_CHANGED)",
         "messageClients(RW_AKS_MSG_FIRST_UNLOCK)",
+        "RW_AKS_CHANGE_PARAM_OLD_ACM",
+        "RW_AKS_CHANGE_PARAM_NEW_ACM",
+        "oldIsAcm",
+        "newIsAcm",
         "acmOldResolved",
-        "hadPasscode && isAcm && !acmOldResolved",
+        "hadPasscode && oldIsAcm && !acmOldResolved",
+        "rw_aks_resolve_change_secrets",
+        "rw_aks_change_secret_stage",
+        "rw_aks_change_secret_activate",
+        "rw_aks_change_secret_abort",
+        "rw_aks_set_system_match_pending",
     ):
         assert tok in drv_txt, f"Missing required contract token {tok!r} in MiniAppleKeyStore.cpp"
+
+    # Acyclic lock ordering guard: ACM handle resolution MUST occur strictly before gKdfLock / gAKSLock
+    cs_start = drv_txt.index("AppleKeyStoreUserClient::handleChangeSecret(")
+    res_idx = drv_txt.index("rw_aks_resolve_change_secrets(", cs_start)
+    kdf_idx = drv_txt.index("IOLockLock(gKdfLock);", cs_start)
+    assert res_idx < kdf_idx, "rw_aks_resolve_change_secrets must run before acquiring gKdfLock!"
 
     # Verify CONFIG_PROTECT is still NOT enabled in hfs_vnops.c
     if HFS_VNOPS.is_file():
@@ -789,6 +804,360 @@ main(int argc, char **argv)
 		      rw_aks_try_passcode_sync(&engRo, (const uint8_t *)"pbk123", 6u, true, &changed, &first) == RW_AKS_RET_SUCCESS);
 	}
 
+	/* --- Test 10: Wave 23 23G90 params bitmask (0x0/0x1/0x4/0x5 + invalid/expired ACM + remove boundary) --- */
+	{
+		struct MockAcmEntry {
+			bool    live;
+			uint8_t handle[16];
+			uint8_t pass[32];
+			size_t  passLen;
+		};
+		struct MockAcmTable {
+			MockAcmEntry entries[4];
+			uint32_t     calls;
+		};
+		auto mockCopyAcm = [](void *vctx, const uint8_t *extHandle, size_t extLen,
+		                      uint8_t *outBuf, size_t maxLen, size_t *outLen) -> bool {
+			MockAcmTable *t = (MockAcmTable *)vctx;
+			t->calls++;
+			if (extHandle == nullptr || extLen != 16u || outBuf == nullptr || outLen == nullptr) {
+				return false;
+			}
+			for (size_t i = 0; i < 4u; i++) {
+				if (t->entries[i].live && memcmp(t->entries[i].handle, extHandle, 16u) == 0) {
+					if (t->entries[i].passLen > maxLen) return false;
+					if (t->entries[i].passLen > 0u) {
+						memcpy(outBuf, t->entries[i].pass, t->entries[i].passLen);
+					}
+					*outLen = t->entries[i].passLen;
+					return true;
+				}
+			}
+			return false;
+		};
+
+		MockAcmTable tbl;
+		memset(&tbl, 0, sizeof(tbl));
+		tbl.entries[0].live = true;
+		for (uint8_t i = 0; i < 16u; i++) tbl.entries[0].handle[i] = (uint8_t)(0x10u + i);
+		memcpy(tbl.entries[0].pass, "old123", 6u);
+		tbl.entries[0].passLen = 6u;
+
+		tbl.entries[1].live = true;
+		for (uint8_t i = 0; i < 16u; i++) tbl.entries[1].handle[i] = (uint8_t)(0x40u + i);
+		memcpy(tbl.entries[1].pass, "new789", 6u);
+		tbl.entries[1].passLen = 6u;
+
+		uint8_t expiredHandle[16];
+		for (uint8_t i = 0; i < 16u; i++) expiredHandle[i] = (uint8_t)(0x90u + i);
+
+		uint8_t oldOut[RW_AKS_MAX_SECRET], newOut[RW_AKS_MAX_SECRET];
+		size_t oldLen = 0u, newLen = 0u;
+		bool oldIsAcm = false, acmOldResolved = false;
+
+		/* 10a. params=0x0: raw old + raw new (zero ACM calls) */
+		tbl.calls = 0u;
+		CHECK("params=0x0 raw+raw resolves verbatim without touching ACM",
+		      rw_aks_resolve_change_secrets(0x0u, (const uint8_t *)"rawold", 6u,
+		          (const uint8_t *)"rawnew", 6u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      !oldIsAcm && !acmOldResolved && tbl.calls == 0u &&
+		      oldLen == 6u && memcmp(oldOut, "rawold", 6u) == 0 &&
+		      newLen == 6u && memcmp(newOut, "rawnew", 6u) == 0);
+
+		/* 10b. params=0x1: ACM old + raw new */
+		CHECK("params=0x1 unwraps old ACM handle and keeps new raw",
+		      rw_aks_resolve_change_secrets(0x1u, tbl.entries[0].handle, 16u,
+		          (const uint8_t *)"rawnew", 6u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      oldIsAcm && acmOldResolved &&
+		      oldLen == 6u && memcmp(oldOut, "old123", 6u) == 0 &&
+		      newLen == 6u && memcmp(newOut, "rawnew", 6u) == 0);
+		CHECK("params=0x1 invalid old ACM marks acmOldResolved=false (enforced when hadPasscode)",
+		      rw_aks_resolve_change_secrets(0x1u, expiredHandle, 16u,
+		          (const uint8_t *)"rawnew", 6u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      oldIsAcm && !acmOldResolved && oldLen == 0u);
+
+		/* 10c. params=0x4: turn-on (empty old + ACM new), mixed (raw old + ACM new), 23G90 dual-ACM, remove (newLen=0) */
+		CHECK("params=0x4 turn-on unwraps new ACM handle (never raw 16B handle!)",
+		      rw_aks_resolve_change_secrets(0x4u, nullptr, 0u,
+		          tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      !oldIsAcm && oldLen == 0u &&
+		      newLen == 6u && memcmp(newOut, "new789", 6u) == 0);
+		CHECK("params=0x4 mixed raw-old + ACM-new preserves raw old and unwraps new ACM",
+		      rw_aks_resolve_change_secrets(0x4u, (const uint8_t *)"old123", 6u,
+		          tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      !oldIsAcm && oldLen == 6u && memcmp(oldOut, "old123", 6u) == 0 &&
+		      newLen == 6u && memcmp(newOut, "new789", 6u) == 0);
+		CHECK("params=0x4 23G90 keybagd dual-ACM unwraps BOTH old and new live 16B handles",
+		      rw_aks_resolve_change_secrets(0x4u, tbl.entries[0].handle, 16u,
+		          tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      oldLen == 6u && memcmp(oldOut, "old123", 6u) == 0 &&
+		      newLen == 6u && memcmp(newOut, "new789", 6u) == 0);
+		CHECK("params=0x4 remove passcode boundary (newLen=0) succeeds cleanly",
+		      rw_aks_resolve_change_secrets(0x4u, tbl.entries[0].handle, 16u,
+		          nullptr, 0u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      oldLen == 6u && memcmp(oldOut, "old123", 6u) == 0 && newLen == 0u);
+
+		/* 10d. params=0x4 FAIL-CLOSED on invalid / expired / wrong-length newSecret ACM handle */
+		memset(oldOut, 0xaa, sizeof(oldOut));
+		memset(newOut, 0xbb, sizeof(newOut));
+		CHECK("params=0x4 expired/unknown newSecret ACM handle -> NOT_PERMITTED & buffers wiped",
+		      rw_aks_resolve_change_secrets(0x4u, (const uint8_t *)"old123", 6u,
+		          expiredHandle, 16u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_NOT_PERMITTED &&
+		      rw_aks_is_all_zero(oldOut, sizeof(oldOut)) && rw_aks_is_all_zero(newOut, sizeof(newOut)));
+		CHECK("params=0x4 short (6B) newSecret ACM handle -> NOT_PERMITTED",
+		      rw_aks_resolve_change_secrets(0x4u, nullptr, 0u,
+		          (const uint8_t *)"123456", 6u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_NOT_PERMITTED);
+		uint8_t longHandle[20];
+		memset(longHandle, 0x33, sizeof(longHandle));
+		CHECK("params=0x4 oversized (20B) newSecret ACM handle -> NOT_PERMITTED",
+		      rw_aks_resolve_change_secrets(0x4u, nullptr, 0u,
+		          longHandle, sizeof(longHandle), mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_NOT_PERMITTED);
+
+		/* 10e. params=0x5: ACM old + ACM new (valid, invalid new, invalid old, remove boundary) */
+		CHECK("params=0x5 unwraps BOTH old and new ACM handles",
+		      rw_aks_resolve_change_secrets(0x5u, tbl.entries[0].handle, 16u,
+		          tbl.entries[1].handle, 16u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      oldIsAcm && acmOldResolved &&
+		      oldLen == 6u && memcmp(oldOut, "old123", 6u) == 0 &&
+		      newLen == 6u && memcmp(newOut, "new789", 6u) == 0);
+		CHECK("params=0x5 expired newSecret ACM handle -> fail-closed NOT_PERMITTED",
+		      rw_aks_resolve_change_secrets(0x5u, tbl.entries[0].handle, 16u,
+		          expiredHandle, 16u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_NOT_PERMITTED);
+		CHECK("params=0x5 remove passcode boundary (newLen=0) allowed",
+		      rw_aks_resolve_change_secrets(0x5u, tbl.entries[0].handle, 16u,
+		          nullptr, 0u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      oldIsAcm && acmOldResolved && oldLen == 6u && newLen == 0u);
+
+		/* 10f. Unknown non-ACM params bits (0x2, 0x8) do not trigger ACM decoding */
+		tbl.calls = 0u;
+		CHECK("unknown non-ACM params=0xa treated as raw without ACM lookup",
+		      rw_aks_resolve_change_secrets(0xau, (const uint8_t *)"oldraw", 6u,
+		          (const uint8_t *)"newraw", 6u, mockCopyAcm, &tbl,
+		          oldOut, &oldLen, &oldIsAcm, &acmOldResolved, newOut, &newLen) == RW_AKS_RET_SUCCESS &&
+		      !oldIsAcm && tbl.calls == 0u && newLen == 6u && memcmp(newOut, "newraw", 6u) == 0);
+	}
+
+	/* --- Test 11: Wave 23 Two-Phase genOpt!=0 Stage / SaveBag / SetSystem Commit / UnloadBag Abort --- */
+	{
+		/* Reset to clean passwordless state for two-phase testing */
+		RwAksEngine eng2p;
+		initFastEngine(&eng2p, &hctx, true);
+		CHECK("2-phase baseline starts passwordless (sls=3, ss=6, pendingValid=false)",
+		      eng2p.record.hasPasscode == 0u && !eng2p.pendingValid && eng2p.pendingHandle == 0u &&
+		      rw_aks_lock_state(false, eng2p.locked, eng2p.damaged) == 3u);
+
+		uint8_t tpBlobA[40], tpBlobC[40], tpBlobD[40];
+		CHECK("2-phase wrap initial A/C/D keys",
+		      rw_aks_bag_wrap(&eng2p, 6u, kItemKey, 32u, tpBlobA) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_bag_wrap(&eng2p, 7u, kItemKey, 32u, tpBlobC) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_bag_wrap(&eng2p, 8u, kItemKey, 32u, tpBlobD) == RW_AKS_RET_SUCCESS);
+
+		/* 11a. P0 regression: Stage Turn-On -> KBSecureSaveObject fails -> UnloadBag -> ZERO LOCKOUT! */
+		struct RwAksKdfParams newKp;
+		uint8_t newKey[32];
+		uint32_t newMs = 0u;
+		CHECK("2-phase derive key for 246810",
+		      rw_aks_derive_new_secret_key(&eng2p, (const uint8_t *)"246810", 6u, &newKp, newKey, &newMs) == RW_AKS_RET_SUCCESS);
+
+		uint64_t writesBeforeStage = hctx.writeCount;
+		uint64_t genBeforeStage = eng2p.record.generation;
+		uint32_t th1 = 0u;
+		CHECK("2-phase stage turn-on returns monotonic tempHandle >= 0x1000",
+		      rw_aks_change_secret_stage(&eng2p, false, nullptr, true, &newKp, newKey, newMs,
+		          nullptr, 0u, &th1) == RW_AKS_RET_SUCCESS &&
+		      th1 >= RW_AKS_FIRST_TEMP_HANDLE && eng2p.pendingValid && eng2p.pendingHandle == th1);
+		CHECK("after stage (before set_system): ZERO disk writes, live bag STILL passwordless (sls=3, ss=6)",
+		      hctx.writeCount == writesBeforeStage &&
+		      eng2p.record.hasPasscode == 0u && eng2p.record.generation == genBeforeStage &&
+		      rw_aks_lock_state(eng2p.record.hasPasscode != 0u, eng2p.locked, eng2p.damaged) == 3u &&
+		      rw_aks_state_flags(eng2p.record.hasPasscode != 0u, eng2p.locked, eng2p.unlockedOnce, eng2p.damaged) == 6u);
+
+		/* kAKSSaveBag(tempHandle) serializes staged pending bag; kAKSSaveBag(0) still serializes live bag */
+		uint8_t stagedBlob[64], liveBlob[64];
+		rw_aks_build_save_bag_blob(&eng2p, th1, stagedBlob);
+		rw_aks_build_save_bag_blob(&eng2p, 0u, liveBlob);
+		CHECK("kAKSSaveBag(tempHandle) serializes staged hasPasscode=1, gen=prev+1 while handle 0 stays live",
+		      memcmp(stagedBlob, "RWKSBAG", 8u) == 0 && stagedBlob[24] == 1u &&
+		      rw_aks_load64_le(stagedBlob + 16u) == genBeforeStage + 1u &&
+		      liveBlob[24] == 0u && rw_aks_load64_le(liveBlob + 16u) == genBeforeStage &&
+		      memcmp(stagedBlob + 32u, liveBlob + 32u, 32u) != 0);
+
+		/* Simulate keybagd KBSecureSaveObject failure -> calls kAKSUnloadBag(th1), skips kAKSSetSystem! */
+		CHECK("kAKSUnloadBag(th1) aborts & wipes pending state",
+		      rw_aks_change_secret_abort(&eng2p, th1) &&
+		      !eng2p.pendingValid && eng2p.pendingHandle == 0u &&
+		      rw_aks_is_all_zero((const uint8_t *)&eng2p.pending, sizeof(eng2p.pending)));
+		CHECK("after abort: zero disk writes, live sls=3 ss=6, lock() is no-op (NO LOCKOUT!)",
+		      hctx.writeCount == writesBeforeStage && eng2p.record.hasPasscode == 0u &&
+		      (changed = false, rw_aks_engine_lock(&eng2p, &changed), !changed && !eng2p.locked));
+		CHECK("stale kAKSSetSystem(th1) after abort returns NOT_FOUND and leaves passwordless",
+		      rw_aks_change_secret_activate(&eng2p, th1, &changed, &first, nullptr, nullptr) == RW_AKS_RET_NOT_FOUND &&
+		      eng2p.record.hasPasscode == 0u);
+		/* Simulated reboot confirms disk never had staged passcode */
+		{
+			RwAksEngine engCheck;
+			initFastEngine(&engCheck, &hctx, false);
+			CHECK("reboot after aborted turn-on stays cleanly passwordless (sls=3, ss=6)",
+			      engCheck.record.hasPasscode == 0u && !engCheck.locked &&
+			      rw_aks_lock_state(false, engCheck.locked, engCheck.damaged) == 3u);
+		}
+
+		/* 11b. Stage Turn-On -> concurrent gracePeriod update -> kAKSSetSystem commits & preserves grace */
+		uint32_t th2 = 0u;
+		CHECK("2-phase stage #2 returns monotonic th2 > th1",
+		      rw_aks_change_secret_stage(&eng2p, false, nullptr, true, &newKp, newKey, newMs,
+		          nullptr, 0u, &th2) == RW_AKS_RET_SUCCESS && th2 > th1);
+		/* Verify rw_aks_set_system_match_pending works for both scalar[0] and scalar[1] and rejects others */
+		{
+			uint64_t scA[5] = { th2, 0u, 0u, 0u, 0u };
+			uint64_t scB[5] = { 1u, th2, 0u, 0u, 0u };
+			uint64_t scBad[5] = { 0u, 0u, th2, 0u, 0u };
+			uint64_t scOther[5] = { th2 + 7u, 0u, 0u, 0u, 0u };
+			CHECK("set_system_match_pending matches scalar[0] and scalar[1] and rejects unrelated handles",
+			      rw_aks_set_system_match_pending(&eng2p, scA, 5u) == th2 &&
+			      rw_aks_set_system_match_pending(&eng2p, scB, 5u) == th2 &&
+			      rw_aks_set_system_match_pending(&eng2p, scBad, 5u) == 0u &&
+			      rw_aks_set_system_match_pending(&eng2p, scOther, 5u) == 0u);
+		}
+		/* Simulate concurrent kAKSSetConfiguration gracePeriod update between Stage 1 and Stage 2 */
+		eng2p.record.gracePeriod = 300u;
+		CHECK("concurrent gracePeriod persist before set_system", rw_aks_persist_next(&eng2p) == 0);
+
+		changed = first = false;
+		bool hadOld = true, hasNew = false;
+		uint64_t writesBeforeAct = hctx.writeCount;
+		CHECK("kAKSSetSystem(th2) activates & persists staged passcode cleanly",
+		      rw_aks_change_secret_activate(&eng2p, th2, &changed, &first, &hadOld, &hasNew) == RW_AKS_RET_SUCCESS &&
+		      changed && !hadOld && hasNew && !eng2p.pendingValid && eng2p.pendingHandle == 0u &&
+		      rw_aks_is_all_zero((const uint8_t *)&eng2p.pending, sizeof(eng2p.pending)) &&
+		      hctx.writeCount == writesBeforeAct + 1u &&
+		      eng2p.record.hasPasscode == 1u && eng2p.record.gracePeriod == 300u);
+		/* Lock & verify 246810 unlocks and A/C/D survived */
+		rw_aks_engine_lock(&eng2p, &changed);
+		CHECK("committed 2-phase passcode locks & unlocks with 246810 and preserves A/C/D",
+		      eng2p.locked &&
+		      rw_aks_try_passcode_sync(&eng2p, (const uint8_t *)"246810", 6u, true, &changed, &first) == RW_AKS_RET_SUCCESS &&
+		      !eng2p.locked &&
+		      rw_aks_bag_unwrap(&eng2p, 6u, tpBlobA, 40u, out) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_bag_unwrap(&eng2p, 7u, tpBlobC, 40u, out) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_bag_unwrap(&eng2p, 8u, tpBlobD, 40u, out) == RW_AKS_RET_SUCCESS);
+		uint8_t tpBlobP[40];
+		CHECK("class 12 (P) works after 2-phase turn-on",
+		      rw_aks_bag_wrap(&eng2p, 12u, kItemKey, 32u, tpBlobP) == RW_AKS_RET_SUCCESS);
+
+		/* 11c. Two-phase Change Passcode (246810 -> 135790): abort + write-fail rollback + commit */
+		uint8_t oldRoots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE];
+		struct RwAksKdfParams oldKp, chgKp;
+		uint64_t gSnap = 0u;
+		uint8_t oldKey[32], chgKey[32];
+		uint32_t oldMs = 0u, chgMs = 0u;
+		CHECK("recover old roots for 246810",
+		      rw_aks_try_prepare(&eng2p, &oldKp, &gSnap) == 0 &&
+		      rw_aks_run_kdf(&eng2p.ops, &oldKp, (const uint8_t *)"246810", 6u, oldKey, &oldMs) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_try_commit(&eng2p, oldKey, gSnap, oldMs, false, nullptr, nullptr, oldRoots) == RW_AKS_RET_SUCCESS);
+		CHECK("derive new key for 135790",
+		      rw_aks_derive_new_secret_key(&eng2p, (const uint8_t *)"135790", 6u, &chgKp, chgKey, &chgMs) == RW_AKS_RET_SUCCESS);
+
+		uint32_t thChgAbort = 0u;
+		CHECK("stage change 246810->135790 then abort via unload_bag",
+		      rw_aks_change_secret_stage(&eng2p, true, oldRoots, true, &chgKp, chgKey, chgMs,
+		          nullptr, 0u, &thChgAbort) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_change_secret_abort(&eng2p, thChgAbort));
+		CHECK("after aborted change: old 246810 still verifies and 135790 rejected",
+		      rw_aks_try_passcode_sync(&eng2p, (const uint8_t *)"246810", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_try_passcode_sync(&eng2p, (const uint8_t *)"135790", 6u, false, nullptr, nullptr) == RW_AKS_RET_NOT_READABLE);
+		/* Reset failedAttempts from the negative check above */
+		CHECK("reset strikes with 246810",
+		      rw_aks_try_passcode_sync(&eng2p, (const uint8_t *)"246810", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS);
+
+		/* Stage then simulate disk write failure during kAKSSetSystem */
+		uint32_t thChgFail = 0u;
+		uint64_t genPreFail = eng2p.record.generation;
+		CHECK("stage change 246810->135790 for write-fail test",
+		      rw_aks_change_secret_stage(&eng2p, true, oldRoots, true, &chgKp, chgKey, chgMs,
+		          nullptr, 0u, &thChgFail) == RW_AKS_RET_SUCCESS);
+		hctx.failWrites = true;
+		CHECK("kAKSSetSystem disk-write failure returns ERROR, wipes pending, keeps live 246810 intact",
+		      rw_aks_change_secret_activate(&eng2p, thChgFail, &changed, &first, nullptr, nullptr) == RW_AKS_RET_ERROR &&
+		      !eng2p.pendingValid && rw_aks_is_all_zero((const uint8_t *)&eng2p.pending, sizeof(eng2p.pending)) &&
+		      eng2p.record.generation == genPreFail);
+		hctx.failWrites = false;
+		CHECK("old 246810 still verifies after set_system write-fail rollback",
+		      rw_aks_try_passcode_sync(&eng2p, (const uint8_t *)"246810", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS);
+
+		/* Stage then lock device -> lock MUST wipe uncommitted pending roots */
+		uint32_t thLockWipe = 0u;
+		CHECK("stage change then lock wipes uncommitted pending state",
+		      rw_aks_change_secret_stage(&eng2p, true, oldRoots, true, &chgKp, chgKey, chgMs,
+		          nullptr, 0u, &thLockWipe) == RW_AKS_RET_SUCCESS &&
+		      (rw_aks_engine_lock(&eng2p, &changed),
+		       !eng2p.pendingValid && rw_aks_is_all_zero((const uint8_t *)&eng2p.pending, sizeof(eng2p.pending))));
+		CHECK("unlock 246810 after lock-wipe",
+		      rw_aks_try_passcode_sync(&eng2p, (const uint8_t *)"246810", 6u, true, &changed, &first) == RW_AKS_RET_SUCCESS);
+
+		/* Stage then commit 246810 -> 135790 cleanly */
+		uint32_t thChgOk = 0u;
+		CHECK("stage + activate change 246810->135790 succeeds and preserves A/C/D/P",
+		      rw_aks_change_secret_stage(&eng2p, true, oldRoots, true, &chgKp, chgKey, chgMs,
+		          nullptr, 0u, &thChgOk) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_change_secret_activate(&eng2p, thChgOk, &changed, &first, &hadOld, &hasNew) == RW_AKS_RET_SUCCESS &&
+		      hadOld && hasNew &&
+		      rw_aks_bag_unwrap(&eng2p, 6u, tpBlobA, 40u, out) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_bag_unwrap(&eng2p, 12u, tpBlobP, 40u, out) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_try_passcode_sync(&eng2p, (const uint8_t *)"135790", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS);
+
+		/* 11d. Two-phase Remove Passcode: abort keeps 135790 & P; commit removes passcode & destroys P */
+		uint32_t thRemAbort = 0u, thRemOk = 0u;
+		CHECK("recover roots for 135790",
+		      rw_aks_try_prepare(&eng2p, &oldKp, &gSnap) == 0 &&
+		      rw_aks_run_kdf(&eng2p.ops, &oldKp, (const uint8_t *)"135790", 6u, oldKey, &oldMs) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_try_commit(&eng2p, oldKey, gSnap, oldMs, false, nullptr, nullptr, oldRoots) == RW_AKS_RET_SUCCESS);
+		CHECK("stage remove then abort keeps passcode=1 & Tier P alive",
+		      rw_aks_change_secret_stage(&eng2p, true, oldRoots, false, nullptr, nullptr, 0u,
+		          nullptr, 0u, &thRemAbort) == RW_AKS_RET_SUCCESS &&
+		      eng2p.record.hasPasscode == 1u &&
+		      rw_aks_change_secret_abort(&eng2p, thRemAbort) &&
+		      eng2p.record.hasPasscode == 1u &&
+		      rw_aks_bag_unwrap(&eng2p, 12u, tpBlobP, 40u, out) == RW_AKS_RET_SUCCESS);
+		CHECK("stage remove then activate removes passcode (sls=3, ss=6) and destroys Tier P",
+		      rw_aks_change_secret_stage(&eng2p, true, oldRoots, false, nullptr, nullptr, 0u,
+		          nullptr, 0u, &thRemOk) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_change_secret_activate(&eng2p, thRemOk, &changed, &first, &hadOld, &hasNew) == RW_AKS_RET_SUCCESS &&
+		      hadOld && !hasNew && eng2p.record.hasPasscode == 0u &&
+		      rw_aks_lock_state(false, eng2p.locked, eng2p.damaged) == 3u &&
+		      rw_aks_bag_unwrap(&eng2p, 6u, tpBlobA, 40u, out) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_bag_unwrap(&eng2p, 12u, tpBlobP, 40u, out) == RW_AKS_RET_NOT_FOUND);
+
+		/* 11e. Single-phase genOpt=0 commit supersedes any abandoned staged handle */
+		uint32_t thAbandoned = 0u;
+		CHECK("single-phase commit supersedes abandoned staged handle",
+		      rw_aks_change_secret_stage(&eng2p, false, nullptr, true, &newKp, newKey, newMs,
+		          nullptr, 0u, &thAbandoned) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_change_secret_sync(&eng2p, none, 0u, (const uint8_t *)"single1", 7u,
+		          nullptr, 0u, &changed, &first) == RW_AKS_RET_SUCCESS &&
+		      !eng2p.pendingValid &&
+		      rw_aks_change_secret_activate(&eng2p, thAbandoned, &changed, &first, nullptr, nullptr) == RW_AKS_RET_NOT_FOUND &&
+		      rw_aks_try_passcode_sync(&eng2p, (const uint8_t *)"single1", 7u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS);
+
+		rw_aks_wipe(newKey, sizeof(newKey));
+		rw_aks_wipe(oldKey, sizeof(oldKey));
+		rw_aks_wipe(chgKey, sizeof(chgKey));
+		rw_aks_wipe(oldRoots, sizeof(oldRoots));
+	}
+
 	/* Memory balance check (in addition to LSan) */
 	CHECK("alloc/free balance exact (zero leaks)", hctx.allocCount == hctx.freeCount && hctx.allocCount > 0u);
 
@@ -799,50 +1168,315 @@ main(int argc, char **argv)
 '''
 
 
-def run_host_tests() -> None:
-    print("[2/2] Compiling & running ASan+UBSan+LSan host C++ verification suite...")
-    compiler = shutil.which("clang++") or shutil.which("g++")
-    if not compiler:
+TSAN_TEST_CPP = r'''
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "MiniAppleKeyStoreCore.h"
+
+struct TsanPlatform {
+	uint64_t rngState = 0x123456789abcdef0ULL;
+	uint64_t uptimeNs = 1000000000ULL;
+	uint64_t calendarSec = 1796000000ULL;
+	uint8_t  slots[2][RW_AKS_SLOT_SIZE];
+	bool     slotValid[2] = { false, false };
+	std::atomic<uint64_t> allocs{0};
+	std::atomic<uint64_t> frees{0};
+};
+
+static int
+tsReadSlot(void *vctx, uint32_t slotIdx, uint8_t buf[RW_AKS_SLOT_SIZE])
+{
+	TsanPlatform *p = (TsanPlatform *)vctx;
+	if (slotIdx >= 2u || !p->slotValid[slotIdx]) return 1;
+	memcpy(buf, p->slots[slotIdx], RW_AKS_SLOT_SIZE);
+	return 0;
+}
+
+static int
+tsWriteSlot(void *vctx, uint32_t slotIdx, const uint8_t buf[RW_AKS_SLOT_SIZE])
+{
+	TsanPlatform *p = (TsanPlatform *)vctx;
+	if (slotIdx >= 2u) return -1;
+	memcpy(p->slots[slotIdx], buf, RW_AKS_SLOT_SIZE);
+	p->slotValid[slotIdx] = true;
+	return 0;
+}
+
+static void
+tsRand(void *vctx, uint8_t *buf, size_t len)
+{
+	TsanPlatform *p = (TsanPlatform *)vctx;
+	for (size_t i = 0; i < len; i++) {
+		uint64_t x = p->rngState;
+		x ^= x >> 12;
+		x ^= x << 25;
+		x ^= x >> 27;
+		p->rngState = x;
+		buf[i] = (uint8_t)((x * 2685821657736338717ULL) >> 56);
+	}
+}
+
+static uint64_t tsUptime(void *vctx) { return ((TsanPlatform *)vctx)->uptimeNs; }
+static uint64_t tsCalendar(void *vctx) { return ((TsanPlatform *)vctx)->calendarSec; }
+static bool tsWritable(void *) { return true; }
+static void *tsAlloc(void *vctx, size_t len) { ((TsanPlatform *)vctx)->allocs.fetch_add(1u); return malloc(len); }
+static void tsFree(void *vctx, void *ptr, size_t) { if (ptr) { ((TsanPlatform *)vctx)->frees.fetch_add(1u); free(ptr); } }
+
+int
+main(void)
+{
+	TsanPlatform plat;
+	RwAksEngine eng;
+	RwAksPlatformOps ops = {
+		.ctx               = &plat,
+		.readSlot          = tsReadSlot,
+		.writeSlot         = tsWriteSlot,
+		.randomBytes       = tsRand,
+		.uptimeNs          = tsUptime,
+		.calendarSec       = tsCalendar,
+		.allocBuf          = tsAlloc,
+		.freeBuf           = tsFree,
+		.isStorageWritable = tsWritable,
+	};
+	rw_aks_engine_init(&eng, &ops);
+	eng.cfgArgon2KiB = 32u;
+	eng.cfgArgon2Passes = 1u;
+	eng.cfgPbkdf2Iter = 1000u;
+	bool chg = false;
+	rw_aks_engine_load(&eng, &chg);
+
+	std::mutex kdfLock;
+	std::mutex aksLock;
+	std::atomic<int> failures{0};
+	std::atomic<bool> stop{false};
+
+	/* Worker 1: two-phase stage -> save_bag -> abort OR commit cycles (modeling keybagd) */
+	std::thread tChange([&]() {
+		const uint8_t pass[6] = { '2', '4', '6', '8', '1', '0' };
+		for (int iter = 0; iter < 16; iter++) {
+			std::lock_guard<std::mutex> kg(kdfLock);
+			bool had = false;
+			RwAksKdfParams oldKp, newKp;
+			uint64_t gSnap = 0u;
+			memset(&oldKp, 0, sizeof(oldKp));
+			memset(&newKp, 0, sizeof(newKp));
+			{
+				std::lock_guard<std::mutex> ag(aksLock);
+				had = (eng.record.hasPasscode != 0u);
+				if (had && rw_aks_try_prepare(&eng, &oldKp, &gSnap) != 0) {
+					continue;
+				}
+			}
+			uint8_t oldRoots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE];
+			memset(oldRoots, 0, sizeof(oldRoots));
+			if (had) {
+				uint8_t ok[32];
+				uint32_t ms = 0u;
+				if (rw_aks_run_kdf(&eng.ops, &oldKp, pass, sizeof(pass), ok, &ms) != 0) {
+					failures++;
+					break;
+				}
+				std::lock_guard<std::mutex> ag(aksLock);
+				int32_t rc = rw_aks_try_commit(&eng, ok, gSnap, ms, false, nullptr, nullptr, oldRoots);
+				rw_aks_wipe(ok, sizeof(ok));
+				if (rc != RW_AKS_RET_SUCCESS) continue;
+			}
+			bool setNew = ((iter % 3) != 2);
+			uint8_t nk[32];
+			uint32_t nms = 0u;
+			memset(nk, 0, sizeof(nk));
+			if (setNew) {
+				/* Note: randomBytes uses plat.rngState under aksLock in kernel (read_random is thread-safe) */
+				{
+					std::lock_guard<std::mutex> ag(aksLock);
+					eng.ops.randomBytes(eng.ops.ctx, newKp.salt, sizeof(newKp.salt));
+				}
+				newKp.alg = RW_AKS_KDF_ARGON2ID;
+				newKp.memKiB = 32u;
+				newKp.passes = 1u;
+				if (rw_aks_run_kdf(&eng.ops, &newKp, pass, sizeof(pass), nk, &nms) != RW_AKS_RET_SUCCESS) {
+					failures++;
+					break;
+				}
+			}
+			uint32_t th = 0u;
+			{
+				std::lock_guard<std::mutex> ag(aksLock);
+				if (rw_aks_change_secret_stage(&eng, had, oldRoots, setNew, &newKp, nk, nms,
+				        nullptr, 0u, &th) != RW_AKS_RET_SUCCESS) {
+					failures++;
+					break;
+				}
+			}
+			uint8_t blob[64];
+			{
+				std::lock_guard<std::mutex> ag(aksLock);
+				rw_aks_build_save_bag_blob(&eng, th, blob);
+				if (memcmp(blob, "RWKSBAG", 8u) != 0) failures++;
+			}
+			{
+				std::lock_guard<std::mutex> ag(aksLock);
+				if ((iter & 1) == 0) {
+					rw_aks_change_secret_abort(&eng, th);
+				} else {
+					bool c = false, f = false;
+					int32_t arc = rw_aks_change_secret_activate(&eng, th, &c, &f, nullptr, nullptr);
+					if (arc != RW_AKS_RET_SUCCESS && arc != RW_AKS_RET_NOT_FOUND && arc != RW_AKS_RET_NOT_READY) {
+						failures++;
+					}
+				}
+			}
+			rw_aks_wipe(nk, sizeof(nk));
+			rw_aks_wipe(oldRoots, sizeof(oldRoots));
+		}
+		stop.store(true);
+	});
+
+	/* Worker 2: concurrent readers (state flags, save_bag(0), Class D wrap/unwrap) */
+	std::thread tRead([&]() {
+		const uint8_t item[32] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32 };
+		while (!stop.load()) {
+			std::lock_guard<std::mutex> ag(aksLock);
+			uint8_t blob[64], wrapped[40], plain[32];
+			rw_aks_build_save_bag_blob(&eng, 0u, blob);
+			(void)rw_aks_lock_state(eng.record.hasPasscode != 0u, eng.locked, eng.damaged);
+			if (rw_aks_bag_wrap(&eng, 8u, item, sizeof(item), wrapped) != RW_AKS_RET_SUCCESS ||
+			    rw_aks_bag_unwrap(&eng, 8u, wrapped, sizeof(wrapped), plain) != RW_AKS_RET_SUCCESS ||
+			    memcmp(plain, item, sizeof(item)) != 0) {
+				failures++;
+				break;
+			}
+		}
+	});
+
+	/* Worker 3: concurrent lock / unlock probes */
+	std::thread tLock([&]() {
+		while (!stop.load()) {
+			{
+				std::lock_guard<std::mutex> ag(aksLock);
+				bool lc = false;
+				rw_aks_engine_lock(&eng, &lc);
+			}
+			std::this_thread::yield();
+		}
+	});
+
+	tChange.join();
+	tRead.join();
+	tLock.join();
+
+	if (plat.allocs.load() != plat.frees.load()) {
+		fprintf(stderr, "TSAN alloc mismatch: %llu != %llu\n",
+		    (unsigned long long)plat.allocs.load(), (unsigned long long)plat.frees.load());
+		failures++;
+	}
+	printf("HOST KEYSTORE TSAN: failures=%d allocs=%llu frees=%llu\n",
+	       failures.load(), (unsigned long long)plat.allocs.load(), (unsigned long long)plat.frees.load());
+	return failures.load() == 0 ? 0 : 1;
+}
+'''
+
+
+def available_compilers() -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for name in ("clang++", "g++"):
+        path = shutil.which(name)
+        if path:
+            found.append((name, path))
+    if not found:
         raise RuntimeError("Neither clang++ nor g++ found in PATH")
+    return found
+
+
+def run_host_tests() -> None:
+    print("[2/3] Compiling & running dual-compiler ASan+UBSan+LSan host C++ verification suite...")
+    compilers = available_compilers()
 
     with tempfile.TemporaryDirectory(prefix="rw_aks_host_test_") as td:
         td_path = Path(td)
         src_cpp = td_path / "test_aks_host.cpp"
-        bin_path = td_path / "test_aks_host"
         src_cpp.write_text(HOST_TEST_CPP, encoding="utf-8", newline="\n")
 
-        cmd = [
-            compiler,
-            "-std=c++17",
-            "-O2",
-            "-g",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wshorten-64-to-32" if "clang" in Path(compiler).name else "-Wconversion",
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            f"-I{CORE_H.parent}",
-            str(src_cpp),
-            "-o",
-            str(bin_path),
-        ]
-        print("      compile:", " ".join(cmd))
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            print(res.stdout)
-            print(res.stderr, file=sys.stderr)
-            raise RuntimeError(f"Host test compilation failed with exit code {res.returncode}")
+        for tag, compiler in compilers:
+            run_dir = td_path / f"run_{tag}"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            bin_path = td_path / f"test_aks_host_{tag}"
+            cmd = [
+                compiler,
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wshorten-64-to-32" if "clang" in tag else "-Wconversion",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                f"-I{CORE_H.parent}",
+                str(src_cpp),
+                "-o",
+                str(bin_path),
+            ]
+            print(f"      [{tag} ASan+UBSan] compile:", " ".join(cmd))
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                print(res.stdout)
+                print(res.stderr, file=sys.stderr)
+                raise RuntimeError(f"{tag} ASan compilation failed with exit code {res.returncode}")
 
-        env = dict(os.environ)
-        env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
-        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        run = subprocess.run([str(bin_path), str(td_path)], env=env, capture_output=True, text=True)
-        print("     ", run.stdout.strip())
-        if run.stderr.strip():
-            print(run.stderr.strip(), file=sys.stderr)
-        if run.returncode != 0:
-            raise RuntimeError(f"Host test binary failed with exit code {run.returncode}")
+            env = dict(os.environ)
+            env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
+            env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+            run = subprocess.run([str(bin_path), str(run_dir)], env=env, capture_output=True, text=True)
+            print(f"      [{tag} ASan+UBSan]", run.stdout.strip())
+            if run.stderr.strip():
+                print(run.stderr.strip(), file=sys.stderr)
+            if run.returncode != 0:
+                raise RuntimeError(f"{tag} ASan binary failed with exit code {run.returncode}")
+
+        print("[3/3] Compiling & running dual-compiler TSan concurrency stress suite...")
+        tsan_cpp = td_path / "test_aks_tsan.cpp"
+        tsan_cpp.write_text(TSAN_TEST_CPP, encoding="utf-8", newline="\n")
+        for tag, compiler in compilers:
+            tbin = td_path / f"test_aks_tsan_{tag}"
+            tcmd = [
+                compiler,
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-pthread",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wshorten-64-to-32" if "clang" in tag else "-Wconversion",
+                "-fsanitize=thread",
+                "-fno-omit-frame-pointer",
+                f"-I{CORE_H.parent}",
+                str(tsan_cpp),
+                "-o",
+                str(tbin),
+            ]
+            print(f"      [{tag} TSan] compile:", " ".join(tcmd))
+            tres = subprocess.run(tcmd, capture_output=True, text=True)
+            if tres.returncode != 0:
+                print(tres.stdout)
+                print(tres.stderr, file=sys.stderr)
+                raise RuntimeError(f"{tag} TSan compilation failed with exit code {tres.returncode}")
+            tenv = dict(os.environ)
+            tenv["TSAN_OPTIONS"] = "halt_on_error=1"
+            trun = subprocess.run([str(tbin)], env=tenv, capture_output=True, text=True)
+            print(f"      [{tag} TSan]", trun.stdout.strip())
+            if trun.stderr.strip():
+                print(trun.stderr.strip(), file=sys.stderr)
+            if trun.returncode != 0:
+                raise RuntimeError(f"{tag} TSan binary failed with exit code {trun.returncode}")
 
 
 def main() -> int:

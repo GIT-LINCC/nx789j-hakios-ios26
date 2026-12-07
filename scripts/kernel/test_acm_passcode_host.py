@@ -1077,7 +1077,235 @@ main(void)
 		}
 	}
 
-	CHECK(env.allocs == env.frees, "T10.1 zero heap leak (allocs == frees)");
+	/* ---- T10: Wave 23 End-to-End ACM <-> KeyStore 23G90 params (0x0/0x1/0x4/0x5) & Two-Phase Zero-Lockout ---- */
+	{
+		auto acmBridge = [](void *ctx, const uint8_t *extHandle, size_t extLen,
+		                    uint8_t *outBuf, size_t maxLen, size_t *outLen) -> bool {
+			return rw_acm_copy_passphrase(&((CombinedEnv *)ctx)->acm, extHandle, extLen, outBuf, maxLen, outLen);
+		};
+
+		/* Full handleChangeSecret + kAKSSaveBag + kAKSSetSystem/kAKSUnloadBag simulator using real Core.h */
+		auto runChangeSecret23g90 = [&](uint64_t genOpt, uint64_t params,
+		                                const uint8_t *rawOld, size_t rawOldLen,
+		                                const uint8_t *rawNew, size_t rawNewLen,
+		                                uint32_t *tempHandleOut) -> int32_t {
+			uint8_t oldSec[RW_AKS_MAX_SECRET], newSec[RW_AKS_MAX_SECRET];
+			size_t oldLen = 0u, newLen = 0u;
+			bool oldIsAcm = false, acmOldResolved = false;
+			int32_t rrc = rw_aks_resolve_change_secrets(params, rawOld, rawOldLen, rawNew, rawNewLen,
+			    acmBridge, &env, oldSec, &oldLen, &oldIsAcm, &acmOldResolved, newSec, &newLen);
+			if (rrc != RW_AKS_RET_SUCCESS) {
+				rw_aks_wipe(oldSec, sizeof(oldSec));
+				rw_aks_wipe(newSec, sizeof(newSec));
+				return rrc;
+			}
+			bool hadPass = (env.aks.record.hasPasscode != 0u);
+			if (hadPass && oldIsAcm && !acmOldResolved) {
+				rw_aks_wipe(oldSec, sizeof(oldSec));
+				rw_aks_wipe(newSec, sizeof(newSec));
+				return RW_AKS_RET_NOT_PERMITTED;
+			}
+			uint8_t oldRoots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE];
+			std::memset(oldRoots, 0, sizeof(oldRoots));
+			if (hadPass) {
+				struct RwAksKdfParams okp;
+				uint64_t gSnap = 0u;
+				int32_t prep = rw_aks_try_prepare(&env.aks, &okp, &gSnap);
+				if (prep < 0) {
+					rw_aks_wipe(oldSec, sizeof(oldSec));
+					rw_aks_wipe(newSec, sizeof(newSec));
+					return prep;
+				}
+				uint8_t okey[32];
+				uint32_t oms = 0u;
+				int32_t krc = rw_aks_run_kdf(&env.aks.ops, &okp, oldSec, oldLen, okey, &oms);
+				if (krc != RW_AKS_RET_SUCCESS) {
+					rw_aks_wipe(okey, sizeof(okey));
+					rw_aks_wipe(oldSec, sizeof(oldSec));
+					rw_aks_wipe(newSec, sizeof(newSec));
+					return krc;
+				}
+				int32_t vrc = rw_aks_try_commit(&env.aks, okey, gSnap, oms, false, nullptr, nullptr, oldRoots);
+				rw_aks_wipe(okey, sizeof(okey));
+				if (vrc != RW_AKS_RET_SUCCESS) {
+					rw_aks_wipe(oldRoots, sizeof(oldRoots));
+					rw_aks_wipe(oldSec, sizeof(oldSec));
+					rw_aks_wipe(newSec, sizeof(newSec));
+					return vrc;
+				}
+			}
+			struct RwAksKdfParams nkp;
+			uint8_t nkey[32];
+			uint32_t nms = 0u;
+			std::memset(&nkp, 0, sizeof(nkp));
+			std::memset(nkey, 0, sizeof(nkey));
+			if (newLen > 0u) {
+				int32_t drc = rw_aks_derive_new_secret_key(&env.aks, newSec, newLen, &nkp, nkey, &nms);
+				if (drc != RW_AKS_RET_SUCCESS) {
+					rw_aks_wipe(oldRoots, sizeof(oldRoots));
+					rw_aks_wipe(nkey, sizeof(nkey));
+					rw_aks_wipe(oldSec, sizeof(oldSec));
+					rw_aks_wipe(newSec, sizeof(newSec));
+					return drc;
+				}
+			}
+			int32_t rc;
+			if (genOpt != 0u) {
+				uint32_t th = 0u;
+				rc = rw_aks_change_secret_stage(&env.aks, hadPass, oldRoots, newLen > 0u,
+				    &nkp, nkey, nms, nullptr, 0u, &th);
+				if (rc == RW_AKS_RET_SUCCESS && tempHandleOut != nullptr) {
+					*tempHandleOut = th;
+				}
+			} else {
+				bool c = false, f = false;
+				rc = rw_aks_change_secret_commit(&env.aks, hadPass, oldRoots, newLen > 0u,
+				    &nkp, nkey, nms, nullptr, 0u, &c, &f);
+			}
+			rw_aks_wipe(oldRoots, sizeof(oldRoots));
+			rw_aks_wipe(nkey, sizeof(nkey));
+			rw_aks_wipe(oldSec, sizeof(oldSec));
+			rw_aks_wipe(newSec, sizeof(newSec));
+			return rc;
+		};
+
+		auto makeAcmWithPass = [&](const char *pass, bool viaMcData, uint8_t hOut[16]) -> bool {
+			auto cr = build_drcs(RW_ACM_CMD_CREATE);
+			if (rw_acm_dispatch_drcs(&env.acm, cr.data(), cr.size(), out, sizeof(out), &outLen) != 0 || outLen != 17u) {
+				return false;
+			}
+			std::memcpy(hOut, out, 16);
+			size_t plen = std::strlen(pass);
+			if (viaMcData) {
+				std::vector<uint8_t> sd(hOut, hOut + 16);
+				append_u32(sd, RW_ACM_DATA_TYPE_MC_SECURE_PASSCODE);
+				append_u32(sd, (uint32_t)plen);
+				sd.insert(sd.end(), (const uint8_t *)pass, (const uint8_t *)pass + plen);
+				auto cmd = build_drcs(RW_ACM_CMD_SET_DATA, sd);
+				return rw_acm_dispatch_drcs(&env.acm, cmd.data(), cmd.size(), out, sizeof(out), &outLen) == 0;
+			}
+			std::vector<uint8_t> ap(hOut, hOut + 16);
+			append_u32(ap, RW_ACM_CRED_PASSPHRASE_ENTERED);
+			ap.insert(ap.end(), 24, 0u);
+			append_u32(ap, (uint32_t)plen);
+			ap.insert(ap.end(), (const uint8_t *)pass, (const uint8_t *)pass + plen);
+			append_u32(ap, RW_ACM_SCOPE_CONTEXT);
+			auto cmd = build_drcs(RW_ACM_CMD_ADD_CRED, ap);
+			return rw_acm_dispatch_drcs(&env.acm, cmd.data(), cmd.size(), out, sizeof(out), &outLen) == 0;
+		};
+
+		/* First remove T9 passcode "246810" so T10 starts cleanly from passwordless (Turn Passcode ON) */
+		CHECK(runChangeSecret23g90(0u, 0x0u, (const uint8_t *)"246810", 6u, nullptr, 0u, nullptr) == RW_AKS_RET_SUCCESS &&
+		      env.aks.record.hasPasscode == 0u,
+		    "T10.0 reset to passwordless for Turn-Passcode-On E2E test");
+
+		/* 10a. Exact P0 repro: Settings Turn Passcode ON with params=0x4, genOpt=4, MC ACM newSecret handle */
+		uint8_t hTurnOn[16];
+		CHECK(makeAcmWithPass("654321", true, hTurnOn), "T10.1 create MC ACM handle for 654321");
+
+		/* Case 1: KBSecureSaveObject fails -> keybagd calls kAKSUnloadBag(th) -> ZERO LOCKOUT! */
+		uint32_t thAbort = 0u;
+		CHECK(runChangeSecret23g90(4u, 0x4u, nullptr, 0u, hTurnOn, 16u, &thAbort) == RW_AKS_RET_SUCCESS &&
+		      thAbort >= RW_AKS_FIRST_TEMP_HANDLE && env.aks.pendingValid && env.aks.record.hasPasscode == 0u,
+		    "T10.2 two-phase Turn-On stages without activating or locking");
+		uint8_t saveBlob[64];
+		rw_aks_build_save_bag_blob(&env.aks, thAbort, saveBlob);
+		CHECK(std::memcmp(saveBlob, "RWKSBAG", 8u) == 0 && saveBlob[24] == 1u,
+		    "T10.3 kAKSSaveBag(tempHandle) serializes staged bag (hasPasscode=1)");
+		CHECK(rw_aks_change_secret_abort(&env.aks, thAbort) && !env.aks.pendingValid &&
+		      env.aks.record.hasPasscode == 0u &&
+		      rw_aks_lock_state(false, env.aks.locked, env.aks.damaged) == 3u,
+		    "T10.4 kAKSUnloadBag aborts cleanly -> ZERO lockout (sls=3)");
+
+		/* Case 2: KBSecureSaveObject succeeds -> keybagd calls kAKSSetSystem(th) -> real passcode "654321" active, NOT 16B handle! */
+		uint32_t thCommit = 0u;
+		bool c = false, f = false;
+		CHECK(runChangeSecret23g90(4u, 0x4u, nullptr, 0u, hTurnOn, 16u, &thCommit) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_change_secret_activate(&env.aks, thCommit, &c, &f, nullptr, nullptr) == RW_AKS_RET_SUCCESS &&
+		      c && env.aks.record.hasPasscode == 1u,
+		    "T10.5 two-phase Turn-On commits via kAKSSetSystem");
+		rw_aks_engine_lock(&env.aks, &c);
+		CHECK(rw_aks_try_passcode_sync(&env.aks, hTurnOn, 16u, true, &c, &f) == RW_AKS_RET_NOT_READABLE &&
+		      env.aks.locked,
+		    "T10.6 CRITICAL P0 guard: raw 16B ACM handle bytes DO NOT unlock device!");
+		CHECK(rw_aks_try_passcode_sync(&env.aks, (const uint8_t *)"654321", 6u, true, &c, &f) == RW_AKS_RET_SUCCESS &&
+		      !env.aks.locked,
+		    "T10.7 real unwrapped passcode 654321 unlocks device cleanly!");
+
+		/* 10b. Invalid / empty / deleted / expired newSecret ACM handles MUST fail closed (0xe00002e2) */
+		uint8_t hEmpty[16], hDeleted[16], hBogus[16];
+		auto crEmpty = build_drcs(RW_ACM_CMD_CREATE);
+		CHECK(rw_acm_dispatch_drcs(&env.acm, crEmpty.data(), crEmpty.size(), out, sizeof(out), &outLen) == 0, "T10.8a create empty ctx");
+		std::memcpy(hEmpty, out, 16);
+		CHECK(runChangeSecret23g90(4u, 0x4u, (const uint8_t *)"654321", 6u, hEmpty, 16u, nullptr) == RW_AKS_RET_NOT_PERMITTED &&
+		      !env.aks.pendingValid,
+		    "T10.8b empty ACM handle (no cred) rejected fail-closed 0xe00002e2");
+
+		CHECK(makeAcmWithPass("999999", false, hDeleted), "T10.8c create handle to delete");
+		auto delCmd = build_drcs(RW_ACM_CMD_DELETE, std::vector<uint8_t>(hDeleted, hDeleted + 16));
+		CHECK(rw_acm_dispatch_drcs(&env.acm, delCmd.data(), delCmd.size(), out, sizeof(out), &outLen) == 0, "T10.8d delete handle");
+		CHECK(runChangeSecret23g90(4u, 0x4u, (const uint8_t *)"654321", 6u, hDeleted, 16u, nullptr) == RW_AKS_RET_NOT_PERMITTED,
+		    "T10.8e deleted newSecret ACM handle rejected fail-closed 0xe00002e2");
+
+		std::memset(hBogus, 0xee, sizeof(hBogus));
+		CHECK(runChangeSecret23g90(4u, 0x5u, hTurnOn, 16u, hBogus, 16u, nullptr) == RW_AKS_RET_NOT_PERMITTED,
+		    "T10.8f forged 16B newSecret ACM handle (params=0x5) rejected fail-closed 0xe00002e2");
+
+		/* Expired (>300s TTL) newSecret ACM handle rejected fail-closed */
+		uint8_t hExp[16];
+		CHECK(makeAcmWithPass("888888", false, hExp), "T10.8g create handle to expire");
+		env.nowNs += RW_ACM_CTX_TTL_NS + 1000000ULL;
+		CHECK(runChangeSecret23g90(4u, 0x4u, (const uint8_t *)"654321", 6u, hExp, 16u, nullptr) == RW_AKS_RET_NOT_PERMITTED,
+		    "T10.8h expired (>300s TTL) newSecret ACM handle rejected fail-closed 0xe00002e2");
+
+		/* 10c. Full 4-mode params matrix (0x0 / 0x1 / 0x4 mixed & 23G90 dual-ACM / 0x5 + remove boundary) */
+		/* Mode 0x0: raw 654321 -> raw 111111 */
+		CHECK(runChangeSecret23g90(0u, 0x0u, (const uint8_t *)"654321", 6u, (const uint8_t *)"111111", 6u, nullptr) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_try_passcode_sync(&env.aks, (const uint8_t *)"111111", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS,
+		    "T10.9 params=0x0 (raw->raw) 654321->111111 ok");
+
+		/* Mode 0x1: ACM 111111 -> raw 222222 (two-phase) */
+		uint8_t h111[16];
+		uint32_t th = 0u;
+		CHECK(makeAcmWithPass("111111", false, h111) &&
+		      runChangeSecret23g90(4u, 0x1u, h111, 16u, (const uint8_t *)"222222", 6u, &th) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_change_secret_activate(&env.aks, th, &c, &f, nullptr, nullptr) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_try_passcode_sync(&env.aks, (const uint8_t *)"222222", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS,
+		    "T10.10 params=0x1 (ACM->raw) 111111->222222 ok");
+
+		/* Mode 0x4 (mixed): raw 222222 -> ACM 333333 (two-phase) */
+		uint8_t h333[16];
+		CHECK(makeAcmWithPass("333333", false, h333) &&
+		      runChangeSecret23g90(4u, 0x4u, (const uint8_t *)"222222", 6u, h333, 16u, &th) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_change_secret_activate(&env.aks, th, &c, &f, nullptr, nullptr) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_try_passcode_sync(&env.aks, (const uint8_t *)"333333", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS,
+		    "T10.11 params=0x4 (raw->ACM) 222222->333333 ok");
+
+		/* Mode 0x4 (23G90 keybagd dual-ACM): ACM 333333 -> ACM 444444 (two-phase) */
+		uint8_t h444[16];
+		CHECK(makeAcmWithPass("444444", true, h444) &&
+		      runChangeSecret23g90(4u, 0x4u, h333, 16u, h444, 16u, &th) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_change_secret_activate(&env.aks, th, &c, &f, nullptr, nullptr) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_try_passcode_sync(&env.aks, (const uint8_t *)"444444", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS,
+		    "T10.12 params=0x4 (23G90 dual-ACM) 333333->444444 ok");
+
+		/* Mode 0x5: ACM 444444 -> ACM 555555 (two-phase) */
+		uint8_t h555[16];
+		CHECK(makeAcmWithPass("555555", false, h555) &&
+		      runChangeSecret23g90(4u, 0x5u, h444, 16u, h555, 16u, &th) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_change_secret_activate(&env.aks, th, &c, &f, nullptr, nullptr) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_try_passcode_sync(&env.aks, (const uint8_t *)"555555", 6u, false, nullptr, nullptr) == RW_AKS_RET_SUCCESS,
+		    "T10.13 params=0x5 (ACM->ACM) 444444->555555 ok");
+
+		/* Mode 0x5 remove passcode boundary: ACM 555555 -> empty newSecret (two-phase) */
+		CHECK(runChangeSecret23g90(4u, 0x5u, h555, 16u, nullptr, 0u, &th) == RW_AKS_RET_SUCCESS &&
+		      rw_aks_change_secret_activate(&env.aks, th, &c, &f, nullptr, nullptr) == RW_AKS_RET_SUCCESS &&
+		      env.aks.record.hasPasscode == 0u &&
+		      rw_aks_lock_state(false, env.aks.locked, env.aks.damaged) == 3u,
+		    "T10.14 params=0x5 remove passcode (newLen=0) -> passwordless sls=3");
+	}
+
+	CHECK(env.allocs == env.frees, "T11.1 zero heap leak (allocs == frees)");
 
 	std::printf("ACM_PASSCODE_HOST_SUMMARY: %d passed, %d failed (allocs=%zu frees=%zu)\n",
 	    g_pass, g_fail, env.allocs, env.frees);
@@ -1086,6 +1314,209 @@ main(void)
 	}
 	std::puts("TEST_ACM_PASSCODE_HOST_PASS");
 	return 0;
+}
+'''
+
+CPP_TSAN_TEST = r'''
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "MiniAppleKeyStoreCore.h"
+#include "MiniAppleCredentialManagerCore.h"
+
+struct TsanEnv {
+	std::mutex acmLock;
+	std::mutex kdfLock;
+	std::mutex aksLock;
+	std::atomic<uint64_t> nowNs{1000000000ULL};
+	std::atomic<uint64_t> rng{0x987654321fedcba0ULL};
+	std::atomic<size_t> allocs{0};
+	std::atomic<size_t> frees{0};
+	uint8_t slots[2][RW_AKS_SLOT_SIZE];
+	bool slotValid[2] = { false, false };
+	struct RwAksEngine aks;
+	struct RwAcmEngine acm;
+};
+
+static void ts_rand(void *ctx, uint8_t *buf, size_t len) {
+	TsanEnv *e = (TsanEnv *)ctx;
+	uint64_t x = e->rng.fetch_add(0x9e3779b97f4a7c15ULL);
+	for (size_t i = 0; i < len; i++) {
+		x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+		buf[i] = (uint8_t)(x & 0xffu);
+	}
+}
+static uint64_t ts_uptime(void *ctx) { return ((TsanEnv *)ctx)->nowNs.load(); }
+static uint64_t ts_cal(void *ctx) { return 1796000000ULL + (((TsanEnv *)ctx)->nowNs.load() / 1000000000ULL); }
+static bool ts_writable(void *) { return true; }
+static void *ts_alloc(void *ctx, size_t len) { ((TsanEnv *)ctx)->allocs.fetch_add(1u); return std::malloc(len); }
+static void ts_free(void *ctx, void *ptr, size_t) { if (ptr) { ((TsanEnv *)ctx)->frees.fetch_add(1u); std::free(ptr); } }
+static int ts_read(void *ctx, uint32_t s, uint8_t b[RW_AKS_SLOT_SIZE]) {
+	TsanEnv *e = (TsanEnv *)ctx;
+	if (s >= 2u || !e->slotValid[s]) return 1;
+	std::memcpy(b, e->slots[s], RW_AKS_SLOT_SIZE);
+	return 0;
+}
+static int ts_write(void *ctx, uint32_t s, const uint8_t b[RW_AKS_SLOT_SIZE]) {
+	TsanEnv *e = (TsanEnv *)ctx;
+	if (s >= 2u) return -1;
+	std::memcpy(e->slots[s], b, RW_AKS_SLOT_SIZE);
+	e->slotValid[s] = true;
+	return 0;
+}
+static void ts_query_ks(void *ctx, bool *hp, bool *lk, uint32_t *fa, uint32_t *blk) {
+	TsanEnv *e = (TsanEnv *)ctx;
+	std::lock_guard<std::mutex> ag(e->aksLock);
+	if (hp) *hp = (e->aks.record.hasPasscode != 0u);
+	if (lk) *lk = e->aks.locked;
+	if (fa) *fa = e->aks.record.failedAttempts;
+	if (blk) *blk = rw_aks_seconds_blocked(e->nowNs.load(), e->aks.blockedUntilUptimeNs);
+}
+static bool ts_copy_acm(void *ctx, const uint8_t *h, size_t hlen, uint8_t *out, size_t cap, size_t *olen) {
+	TsanEnv *e = (TsanEnv *)ctx;
+	std::lock_guard<std::mutex> mg(e->acmLock);
+	return rw_acm_copy_passphrase(&e->acm, h, hlen, out, cap, olen);
+}
+
+static std::vector<uint8_t> mk_drcs(uint8_t cmd, const std::vector<uint8_t> &p = {}) {
+	std::vector<uint8_t> b(RW_ACM_DRCS_HDR_SIZE + p.size(), 0u);
+	rw_acm_store32_le(b.data(), RW_ACM_DRCS_MAGIC);
+	b[4] = cmd; b[7] = RW_ACM_DRCS_VERSION;
+	if (!p.empty()) std::memcpy(b.data() + RW_ACM_DRCS_HDR_SIZE, p.data(), p.size());
+	return b;
+}
+
+int main(void) {
+	TsanEnv env;
+	RwAksPlatformOps aksOps = { &env, ts_read, ts_write, ts_rand, ts_uptime, ts_cal, ts_alloc, ts_free, ts_writable };
+	rw_aks_engine_init(&env.aks, &aksOps);
+	env.aks.cfgArgon2KiB = 32u;
+	env.aks.cfgArgon2Passes = 1u;
+	bool chg = false;
+	rw_aks_engine_load(&env.aks, &chg);
+
+	RwAcmPlatformOps acmOps = { &env, ts_rand, ts_uptime, nullptr, ts_query_ks };
+	rw_acm_engine_init(&env.acm, &acmOps);
+
+	std::atomic<int> fails{0};
+	std::atomic<bool> stop{false};
+
+	/* Thread 1: ACM context create + set_data(5) -> AKS resolve(params=0x4) BEFORE kdfLock -> stage -> commit/abort -> delete */
+	std::thread t1([&]() {
+		uint8_t out[128];
+		size_t outLen = 0u;
+		for (int i = 0; i < 16; i++) {
+			uint8_t h[16];
+			{
+				std::lock_guard<std::mutex> mg(env.acmLock);
+				auto cr = mk_drcs(RW_ACM_CMD_CREATE);
+				if (rw_acm_dispatch_drcs(&env.acm, cr.data(), cr.size(), out, sizeof(out), &outLen) != 0) {
+					fails++; break;
+				}
+				std::memcpy(h, out, 16);
+				std::vector<uint8_t> sd(h, h + 16);
+				uint8_t tbuf[8];
+				rw_acm_store32_le(tbuf, RW_ACM_DATA_TYPE_MC_SECURE_PASSCODE);
+				rw_acm_store32_le(tbuf + 4, 6u);
+				sd.insert(sd.end(), tbuf, tbuf + 8);
+				const char *p = "246810";
+				sd.insert(sd.end(), (const uint8_t *)p, (const uint8_t *)p + 6);
+				auto sc = mk_drcs(RW_ACM_CMD_SET_DATA, sd);
+				if (rw_acm_dispatch_drcs(&env.acm, sc.data(), sc.size(), out, sizeof(out), &outLen) != 0) {
+					fails++; break;
+				}
+			}
+
+			/* Strictly resolve ACM handle BEFORE acquiring kdfLock / aksLock! */
+			uint8_t oSec[RW_AKS_MAX_SECRET], nSec[RW_AKS_MAX_SECRET];
+			size_t oLen = 0u, nLen = 0u;
+			bool oAcm = false, oRes = false;
+			int32_t rrc = rw_aks_resolve_change_secrets(0x4u, h, 16u, h, 16u,
+			    ts_copy_acm, &env, oSec, &oLen, &oAcm, &oRes, nSec, &nLen);
+			if (rrc != RW_AKS_RET_SUCCESS || nLen != 6u || std::memcmp(nSec, "246810", 6u) != 0) {
+				fails++; break;
+			}
+
+			{
+				std::lock_guard<std::mutex> kg(env.kdfLock);
+				bool had = false;
+				RwAksKdfParams okp, nkp;
+				uint64_t gSnap = 0u;
+				std::memset(&okp, 0, sizeof(okp));
+				std::memset(&nkp, 0, sizeof(nkp));
+				{
+					std::lock_guard<std::mutex> ag(env.aksLock);
+					had = (env.aks.record.hasPasscode != 0u);
+					if (had && rw_aks_try_prepare(&env.aks, &okp, &gSnap) != 0) had = false;
+				}
+				uint8_t oldRoots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE];
+				std::memset(oldRoots, 0, sizeof(oldRoots));
+				bool okOld = true;
+				if (had) {
+					uint8_t ok[32]; uint32_t ms = 0u;
+					if (rw_aks_run_kdf(&env.aks.ops, &okp, oSec, oLen, ok, &ms) != 0) okOld = false;
+					else {
+						std::lock_guard<std::mutex> ag(env.aksLock);
+						okOld = (rw_aks_try_commit(&env.aks, ok, gSnap, ms, false, nullptr, nullptr, oldRoots) == 0);
+					}
+					rw_aks_wipe(ok, sizeof(ok));
+				}
+				if (okOld) {
+					uint8_t nk[32]; uint32_t nms = 0u;
+					if (rw_aks_derive_new_secret_key(&env.aks, nSec, nLen, &nkp, nk, &nms) == 0) {
+						uint32_t th = 0u;
+						std::lock_guard<std::mutex> ag(env.aksLock);
+						if (rw_aks_change_secret_stage(&env.aks, had, oldRoots, true, &nkp, nk, nms, nullptr, 0u, &th) == 0) {
+							if ((i & 1) == 0) {
+								rw_aks_change_secret_abort(&env.aks, th);
+							} else {
+								bool c = false, f = false;
+								(void)rw_aks_change_secret_activate(&env.aks, th, &c, &f, nullptr, nullptr);
+							}
+						}
+					}
+					rw_aks_wipe(nk, sizeof(nk));
+				}
+				rw_aks_wipe(oldRoots, sizeof(oldRoots));
+			}
+
+			{
+				std::lock_guard<std::mutex> mg(env.acmLock);
+				auto dl = mk_drcs(RW_ACM_CMD_DELETE, std::vector<uint8_t>(h, h + 16));
+				(void)rw_acm_dispatch_drcs(&env.acm, dl.data(), dl.size(), out, sizeof(out), &outLen);
+			}
+		}
+		stop.store(true);
+	});
+
+	/* Thread 2: concurrent ACM GLOBAL_CRED_PROP (acquires acmLock -> aksLock) proving zero deadlock */
+	std::thread t2([&]() {
+		uint8_t out[64];
+		size_t outLen = 0u;
+		std::vector<uint8_t> gp(8u, 0u);
+		rw_acm_store32_le(gp.data(), RW_ACM_CRED_PASSPHRASE_ENTERED);
+		rw_acm_store32_le(gp.data() + 4, 1u);
+		auto cmd = mk_drcs(RW_ACM_CMD_GLOBAL_CRED_PROP, gp);
+		while (!stop.load()) {
+			std::lock_guard<std::mutex> mg(env.acmLock);
+			if (rw_acm_dispatch_drcs(&env.acm, cmd.data(), cmd.size(), out, sizeof(out), &outLen) != 0) {
+				fails++; break;
+			}
+		}
+	});
+
+	t1.join();
+	t2.join();
+	if (env.allocs.load() != env.frees.load()) fails++;
+	std::printf("ACM_KS_TSAN_SUMMARY: fails=%d allocs=%zu frees=%zu\n",
+	    fails.load(), env.allocs.load(), env.frees.load());
+	return fails.load() == 0 ? 0 : 1;
 }
 '''
 
@@ -1123,43 +1554,82 @@ def static_audit() -> None:
     u_idx = acm_cpp.rindex("IOLockUnlock(gACMLock);", 0, v_idx)
     l_idx = acm_cpp.rindex("IOLockLock(gACMLock);", 0, v_idx)
     assert u_idx > l_idx, "gACMLock must be unlocked before calling MiniAppleKeyStoreVerifyPasscodeKernel!"
-    # Weak bridge in MiniAppleKeyStore.cpp
+    # Weak bridge & Wave 23 ACM newSecret + two-phase contracts in MiniAppleKeyStore.cpp
     assert "__attribute__((weak))" in ks_cpp
     assert "MiniAppleCredentialManagerStart" in ks_cpp
     assert "MiniAppleCredentialManagerCopyPassphrase" in ks_cpp
     assert "MiniAppleKeyStoreVerifyPasscodeKernel" in ks_cpp
     assert "MiniAppleKeyStoreQueryStateKernel" in ks_cpp
+    assert "RW_AKS_CHANGE_PARAM_OLD_ACM" in ks_cpp and "RW_AKS_CHANGE_PARAM_NEW_ACM" in ks_cpp
+    assert "rw_aks_resolve_change_secrets" in ks_cpp
+    assert "rw_aks_change_secret_stage" in ks_cpp
+    assert "rw_aks_change_secret_activate" in ks_cpp
+    assert "rw_aks_change_secret_abort" in ks_cpp
+    cs_idx = ks_cpp.index("AppleKeyStoreUserClient::handleChangeSecret(")
+    assert ks_cpp.index("rw_aks_resolve_change_secrets(", cs_idx) < ks_cpp.index("IOLockLock(gKdfLock);", cs_idx)
 
 
 def main() -> None:
     static_audit()
-    cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
-    assert cxx, "No C++ compiler found"
+    compilers: list[tuple[str, str]] = []
+    for name in ("clang++", "g++"):
+        p = shutil.which(name)
+        if p:
+            compilers.append((name, p))
+    if not compilers:
+        p = shutil.which("c++")
+        assert p, "No C++ compiler found"
+        compilers.append(("c++", p))
 
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "test_acm_passcode.cpp"
-        exe = Path(td) / "test_acm_passcode"
-        src.write_text(CPP_TEST, encoding="utf-8")
-        flags = [
-            "-std=c++17", "-O1", "-g",
-            "-Wall", "-Wextra", "-Werror", "-Wshorten-64-to-32",
-            f"-I{KERNEL_DIR}",
-        ]
-        if os.name != "nt":
-            flags += ["-fsanitize=address,undefined"]
-        subprocess.run([cxx, *flags, str(src), "-o", str(exe)], check=True)
-        run_env = os.environ.copy()
-        if os.name != "nt":
-            run_env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
-            run_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        r = subprocess.run([str(exe)], env=run_env, capture_output=True, text=True)
-        if r.stdout:
-            print(r.stdout.strip())
-        if r.stderr:
-            print(r.stderr.strip(), file=sys.stderr)
-        if r.returncode != 0:
-            raise SystemExit(r.returncode)
-        assert "TEST_ACM_PASSCODE_HOST_PASS" in r.stdout
+        src.write_text(CPP_TEST, encoding="utf-8", newline="\n")
+        tsrc = Path(td) / "test_acm_tsan.cpp"
+        tsrc.write_text(CPP_TSAN_TEST, encoding="utf-8", newline="\n")
+
+        for tag, cxx in compilers:
+            exe = Path(td) / f"test_acm_passcode_{tag}"
+            flags = [
+                "-std=c++17", "-O1", "-g",
+                "-Wall", "-Wextra", "-Werror",
+                "-Wshorten-64-to-32" if "clang" in tag else "-Wconversion",
+                f"-I{KERNEL_DIR}",
+            ]
+            if os.name != "nt":
+                flags += ["-fsanitize=address,undefined"]
+            subprocess.run([cxx, *flags, str(src), "-o", str(exe)], check=True)
+            run_env = os.environ.copy()
+            if os.name != "nt":
+                run_env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
+                run_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+            r = subprocess.run([str(exe)], env=run_env, capture_output=True, text=True)
+            if r.stdout:
+                print(f"[{tag} ASan+UBSan] {r.stdout.strip()}")
+            if r.stderr:
+                print(r.stderr.strip(), file=sys.stderr)
+            if r.returncode != 0:
+                raise SystemExit(r.returncode)
+            assert "TEST_ACM_PASSCODE_HOST_PASS" in r.stdout
+
+            if os.name != "nt":
+                texe = Path(td) / f"test_acm_tsan_{tag}"
+                tflags = [
+                    "-std=c++17", "-O1", "-g", "-pthread",
+                    "-Wall", "-Wextra", "-Werror",
+                    "-Wshorten-64-to-32" if "clang" in tag else "-Wconversion",
+                    "-fsanitize=thread",
+                    f"-I{KERNEL_DIR}",
+                ]
+                subprocess.run([cxx, *tflags, str(tsrc), "-o", str(texe)], check=True)
+                tenv = os.environ.copy()
+                tenv["TSAN_OPTIONS"] = "halt_on_error=1"
+                tr = subprocess.run([str(texe)], env=tenv, capture_output=True, text=True)
+                if tr.stdout:
+                    print(f"[{tag} TSan] {tr.stdout.strip()}")
+                if tr.stderr:
+                    print(tr.stderr.strip(), file=sys.stderr)
+                if tr.returncode != 0:
+                    raise SystemExit(tr.returncode)
 
 
 if __name__ == "__main__":

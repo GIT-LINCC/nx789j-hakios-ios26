@@ -77,6 +77,12 @@
 #define RW_AKS_MAX_GRACE            (4u * 3600u)
 #define RW_AKS_MAX_UNLOCK_ATTEMPTS  10u         /* reported in "mua"; never wipes */
 #define RW_AKS_SYSTEM_HANDLE        0u
+#define RW_AKS_FIRST_TEMP_HANDLE    0x1000u     /* avoids collision with 0, isAcm(0/1), uid(501), secret lens */
+#define RW_AKS_ACM_HANDLE_SIZE      16u
+
+/* 23G90 aks_change_secret_opts (selector 0x0f) scalarInput[2] params bitmask */
+#define RW_AKS_CHANGE_PARAM_OLD_ACM 0x1u        /* bit 0: oldSecret is 16B ACM externalized handle */
+#define RW_AKS_CHANGE_PARAM_NEW_ACM 0x4u        /* bit 2: newSecret is 16B ACM externalized handle (and 23G90 keybagd ACM flag) */
 
 #define RW_AKS_ROOT_SIZE            32u
 #define RW_AKS_KW_OVERHEAD          8u
@@ -1784,6 +1790,26 @@ struct RwAksKdfParams {
 	uint8_t  salt[32];
 };
 
+typedef bool (*RwAksCopyAcmPassFn)(void *ctx, const uint8_t *extHandle, size_t extLen,
+    uint8_t *outBuf, size_t maxLen, size_t *outLen);
+
+/*
+ * Uncommitted staged state for 23G90 two-phase change-secret (genOpt != 0):
+ *   Stage 1 (kAKSChangeSecretOpts) builds candidate record + tier roots here WITHOUT
+ *   writing /private/var/hakios-keybag or mutating live lock state.
+ *   Stage 2a (kAKSSaveBag(tempHandle)) serializes pending.record for keybagd.
+ *   Stage 2b (kAKSSetSystem(tempHandle)) atomically persists & activates pending state.
+ *   Abort   (kAKSUnloadBag(tempHandle) or lock) wipes & discards pending state cleanly.
+ */
+struct RwAksPendingChange {
+	bool               hadPasscode;
+	bool               hasNewPasscode;
+	uint32_t           newKdfMs;
+	uint64_t           baseSecretEpoch;
+	struct RwAksRecord record;
+	uint8_t            roots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE];
+};
+
 struct RwAksEngine {
 	struct RwAksPlatformOps ops;
 	bool     initialized;
@@ -1801,14 +1827,25 @@ struct RwAksEngine {
 	uint32_t cfgArgon2Passes;
 	uint32_t cfgPbkdf2Iter;
 	int      newestSlot;            /* -1 = none persisted yet, 0 or 1 */
-	uint32_t nextTempHandle;        /* monotonic 1..0x7fffffff for selector 15 / 6 */
+	uint32_t nextTempHandle;        /* monotonic RW_AKS_FIRST_TEMP_HANDLE..0x7ffffffd for selector 15 / 6 */
 	uint32_t pendingHandle;         /* 0 = none */
+	bool     pendingValid;          /* true iff pending holds an uncommitted two-phase change */
+	uint64_t secretEpoch;           /* monotonic counter bumped on every committed passcode change */
 	uint32_t lastKdfMs;
 	uint64_t blockedUntilUptimeNs;
 	struct RwAksRecord record;
+	struct RwAksPendingChange pending;
 	uint8_t  tierRoot[5][RW_AKS_ROOT_SIZE]; /* 0:A, 1:B, 2:C, 3:P, 4:D */
 	bool     tierLoaded[5];
 };
+
+static inline void
+rw_aks_wipe_pending(struct RwAksEngine *eng)
+{
+	rw_aks_wipe(&eng->pending, sizeof(eng->pending));
+	eng->pendingValid = false;
+	eng->pendingHandle = 0u;
+}
 
 static inline void
 rw_aks_engine_init(struct RwAksEngine *eng, const struct RwAksPlatformOps *ops)
@@ -1816,7 +1853,7 @@ rw_aks_engine_init(struct RwAksEngine *eng, const struct RwAksPlatformOps *ops)
 	memset(eng, 0, sizeof(*eng));
 	eng->ops = *ops;
 	eng->newestSlot = -1;
-	eng->nextTempHandle = 1u;
+	eng->nextTempHandle = RW_AKS_FIRST_TEMP_HANDLE;
 	eng->cfgArgon2KiB = RW_AKS_ARGON2_DEFAULT_KIB;
 	eng->cfgArgon2Passes = RW_AKS_ARGON2_DEFAULT_PASS;
 	eng->cfgPbkdf2Iter = RW_AKS_PBKDF2_DEFAULT_ITER;
@@ -1854,12 +1891,12 @@ rw_aks_drop_locked_roots(struct RwAksEngine *eng)
 static inline uint32_t
 rw_aks_alloc_temp_handle(struct RwAksEngine *eng)
 {
-	uint32_t h = eng->nextTempHandle++;
-	if (eng->nextTempHandle == 0u || eng->nextTempHandle >= 0x7ffffffeu) {
-		eng->nextTempHandle = 1u;
+	if (eng->nextTempHandle < RW_AKS_FIRST_TEMP_HANDLE || eng->nextTempHandle >= 0x7ffffffeu) {
+		eng->nextTempHandle = RW_AKS_FIRST_TEMP_HANDLE;
 	}
-	if (h == 0u) {
-		h = 1u;
+	uint32_t h = eng->nextTempHandle++;
+	if (eng->nextTempHandle >= 0x7ffffffeu) {
+		eng->nextTempHandle = RW_AKS_FIRST_TEMP_HANDLE;
 	}
 	return h;
 }
@@ -1909,6 +1946,7 @@ rw_aks_persist_next(struct RwAksEngine *eng)
 static inline void
 rw_aks_make_fresh_passwordless(struct RwAksEngine *eng)
 {
+	rw_aks_wipe_pending(eng);
 	rw_aks_wipe(&eng->record, sizeof(eng->record));
 	rw_aks_wipe_all_ram_roots(eng);
 	eng->record.magic = RW_AKS_MAGIC;
@@ -1979,6 +2017,7 @@ rw_aks_engine_load(struct RwAksEngine *eng, bool *changedOut)
 	if (buf0 == NULL || buf1 == NULL) {
 		if (buf0 != NULL) eng->ops.freeBuf(eng->ops.ctx, buf0, RW_AKS_SLOT_SIZE);
 		if (buf1 != NULL) eng->ops.freeBuf(eng->ops.ctx, buf1, RW_AKS_SLOT_SIZE);
+		rw_aks_wipe_pending(eng);
 		rw_aks_wipe_all_ram_roots(eng);
 		eng->damaged = true;
 		eng->locked = true;
@@ -2025,6 +2064,7 @@ rw_aks_engine_load(struct RwAksEngine *eng, bool *changedOut)
 		rw_aks_wipe(&rec0, sizeof(rec0));
 		rw_aks_wipe(&rec1, sizeof(rec1));
 		rw_aks_wipe(&eng->record, sizeof(eng->record));
+		rw_aks_wipe_pending(eng);
 		rw_aks_wipe_all_ram_roots(eng);
 		eng->damaged = true;
 		eng->locked = true;
@@ -2304,38 +2344,147 @@ rw_aks_derive_new_secret_key(const struct RwAksEngine *eng, const uint8_t *newSe
 }
 
 /*
- * Commit passcode set / change / remove atomically (under gAKSLock).
- * Builds candidate next record and persists to the alternate slot BEFORE
- * mutating in-RAM state; if disk write fails, RAM state stays 100% unchanged
- * and RW_AKS_RET_ERROR (0xe00002bc) is returned.
+ * Resolve 23G90 aks_change_secret_opts (selector 0x0f) oldSecret & newSecret from
+ * the scalarInput[2] params bitmask:
+ *   - bit 0 (0x1): oldSecret is a 16B ACM externalized handle.
+ *   - bit 2 (0x4): newSecret is a 16B ACM externalized handle. In 23G90 keybagd
+ *                  (KBChangeSystemNonSeSecret / KBChangeSystemSeSecret / changegeneration),
+ *                  params=0x4 is also sent when both oldSecret and newSecret are 16B ACM
+ *                  handles (with bit 0 clear because bit 0 marks memento recovery in keybagd).
+ *
+ * Security invariants:
+ *   - When newIsAcm && rawNewLen > 0, newSecret MUST be an exact 16B ACM handle that
+ *     unwraps via copyAcm; failure returns RW_AKS_RET_NOT_PERMITTED (fail-closed) so
+ *     16B random ACM handle bytes are NEVER hashed as a new passcode!
+ *   - Removing a passcode (rawNewLen == 0) is allowed regardless of newIsAcm.
+ *   - When oldIsAcm (bit 0) is set, acmOldResolvedOut records whether oldSecret unwrapped;
+ *     callers enforce (hadPasscode && oldIsAcm && !acmOldResolved) -> NOT_PERMITTED.
+ *   - When !oldIsAcm && newIsAcm && rawOldLen == 16, probes live ACM contexts once so
+ *     23G90 keybagd Change Passcode / Turn Passcode Off (params=0x4) unwrap seamlessly
+ *     while mixed raw-old + ACM-new callers continue to pass raw bytes through untouched.
  */
 static inline int32_t
-rw_aks_change_secret_commit(struct RwAksEngine *eng, bool hadPasscode,
+rw_aks_resolve_change_secrets(uint64_t params,
+    const uint8_t *rawOld, size_t rawOldLen,
+    const uint8_t *rawNew, size_t rawNewLen,
+    RwAksCopyAcmPassFn copyAcm, void *acmCtx,
+    uint8_t oldOut[RW_AKS_MAX_SECRET], size_t *oldLenOut,
+    bool *oldIsAcmOut, bool *acmOldResolvedOut,
+    uint8_t newOut[RW_AKS_MAX_SECRET], size_t *newLenOut)
+{
+	if (oldOut == NULL || oldLenOut == NULL || oldIsAcmOut == NULL ||
+	    acmOldResolvedOut == NULL || newOut == NULL || newLenOut == NULL) {
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+	if ((rawOldLen > 0u && rawOld == NULL) || rawOldLen > RW_AKS_MAX_SECRET ||
+	    (rawNewLen > 0u && rawNew == NULL) || rawNewLen > RW_AKS_MAX_SECRET) {
+		rw_aks_wipe(oldOut, RW_AKS_MAX_SECRET);
+		rw_aks_wipe(newOut, RW_AKS_MAX_SECRET);
+		*oldLenOut = 0u;
+		*newLenOut = 0u;
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+
+	bool oldIsAcm = ((params & RW_AKS_CHANGE_PARAM_OLD_ACM) != 0u);
+	bool newIsAcm = ((params & RW_AKS_CHANGE_PARAM_NEW_ACM) != 0u);
+	*oldIsAcmOut = oldIsAcm;
+	*acmOldResolvedOut = false;
+	*oldLenOut = 0u;
+	*newLenOut = 0u;
+
+	if (oldIsAcm) {
+		if (rawOldLen == RW_AKS_ACM_HANDLE_SIZE && copyAcm != NULL) {
+			size_t resolvedLen = 0u;
+			if (copyAcm(acmCtx, rawOld, rawOldLen, oldOut, RW_AKS_MAX_SECRET, &resolvedLen) &&
+			    resolvedLen <= RW_AKS_MAX_SECRET) {
+				*oldLenOut = resolvedLen;
+				*acmOldResolvedOut = true;
+			} else {
+				rw_aks_wipe(oldOut, RW_AKS_MAX_SECRET);
+			}
+		}
+	} else {
+		bool resolvedViaDualAcm = false;
+		if (newIsAcm && rawOldLen == RW_AKS_ACM_HANDLE_SIZE && copyAcm != NULL) {
+			size_t resolvedLen = 0u;
+			if (copyAcm(acmCtx, rawOld, rawOldLen, oldOut, RW_AKS_MAX_SECRET, &resolvedLen) &&
+			    resolvedLen <= RW_AKS_MAX_SECRET) {
+				*oldLenOut = resolvedLen;
+				*acmOldResolvedOut = true;
+				resolvedViaDualAcm = true;
+			} else {
+				rw_aks_wipe(oldOut, RW_AKS_MAX_SECRET);
+			}
+		}
+		if (!resolvedViaDualAcm) {
+			if (rawOldLen > 0u) {
+				memcpy(oldOut, rawOld, rawOldLen);
+			}
+			*oldLenOut = rawOldLen;
+		}
+	}
+
+	if (newIsAcm) {
+		if (rawNewLen > 0u) {
+			size_t resolvedLen = 0u;
+			if (rawNewLen != RW_AKS_ACM_HANDLE_SIZE || copyAcm == NULL ||
+			    !copyAcm(acmCtx, rawNew, rawNewLen, newOut, RW_AKS_MAX_SECRET, &resolvedLen) ||
+			    resolvedLen > RW_AKS_MAX_SECRET) {
+				rw_aks_wipe(oldOut, RW_AKS_MAX_SECRET);
+				rw_aks_wipe(newOut, RW_AKS_MAX_SECRET);
+				*oldLenOut = 0u;
+				*newLenOut = 0u;
+				return RW_AKS_RET_NOT_PERMITTED;
+			}
+			*newLenOut = resolvedLen;
+		}
+	} else {
+		if (rawNewLen > 0u) {
+			memcpy(newOut, rawNew, rawNewLen);
+		}
+		*newLenOut = rawNewLen;
+	}
+
+	return RW_AKS_RET_SUCCESS;
+}
+
+/*
+ * Build candidate next keybag record & tier roots without mutating RAM or disk.
+ * Shared by single-phase commit (genOpt == 0) and two-phase staging (genOpt != 0).
+ */
+static inline int32_t
+rw_aks_change_secret_build(const struct RwAksEngine *eng, bool hadPasscode,
     const uint8_t recoveredOldRoots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE],
     bool hasNewPasscode, const struct RwAksKdfParams *newKp, const uint8_t newKey[32],
-    uint32_t newKdfMs, const uint8_t *opaque, size_t opaqueLen,
-    bool *changedOut, bool *firstOut)
+    const uint8_t *opaque, size_t opaqueLen,
+    struct RwAksRecord *nextOut, uint8_t rootsOut[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE])
 {
 	if (!eng->loaded || eng->damaged) {
 		return RW_AKS_RET_NOT_PERMITTED;
 	}
-	if (opaqueLen > RW_AKS_MAX_OPAQUE) {
+	if (opaqueLen > RW_AKS_MAX_OPAQUE || nextOut == NULL || rootsOut == NULL) {
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+	if (hadPasscode && recoveredOldRoots == NULL) {
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+	if (hasNewPasscode && (newKp == NULL || newKey == NULL)) {
 		return RW_AKS_RET_BAD_ARGUMENT;
 	}
 
-	uint8_t roots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE];
-	memset(roots, 0, sizeof(roots));
-
+	memset(rootsOut, 0, RW_AKS_WRAPPED_TIERS * RW_AKS_ROOT_SIZE);
 	if (hadPasscode) {
-		memcpy(roots, recoveredOldRoots, sizeof(roots));
+		memcpy(rootsOut, recoveredOldRoots, RW_AKS_WRAPPED_TIERS * RW_AKS_ROOT_SIZE);
 	} else {
 		/* Preserve existing A/B/C keys so Keychain items survive setting a passcode! */
 		for (uint32_t t = 0u; t < 3u; t++) {
-			memcpy(roots[t], eng->tierRoot[t], RW_AKS_ROOT_SIZE);
+			memcpy(rootsOut[t], eng->tierRoot[t], RW_AKS_ROOT_SIZE);
 		}
 	}
 
 	struct RwAksRecord next = eng->record;
+	next.magic = RW_AKS_MAGIC;
+	next.version = RW_AKS_VERSION;
 	next.generation++;
 	if (next.generation == 0u) {
 		next.generation = 1u;
@@ -2358,14 +2507,14 @@ rw_aks_change_secret_commit(struct RwAksEngine *eng, bool hadPasscode,
 		next.wrappedTiers = 0u;
 		rw_aks_wipe(next.wrappedTier, sizeof(next.wrappedTier));
 		for (uint32_t t = 0u; t < 3u; t++) {
-			memcpy(next.plainTier[t], roots[t], RW_AKS_ROOT_SIZE);
+			memcpy(next.plainTier[t], rootsOut[t], RW_AKS_ROOT_SIZE);
 		}
 		rw_aks_wipe(next.opaque, sizeof(next.opaque));
 		next.opaqueLength = 0u;
 	} else {
 		/* Set or change passcode: if newly setting, generate brand-new tier P root! */
 		if (!hadPasscode) {
-			eng->ops.randomBytes(eng->ops.ctx, roots[RW_AKS_TIER_P], RW_AKS_ROOT_SIZE);
+			eng->ops.randomBytes(eng->ops.ctx, rootsOut[RW_AKS_TIER_P], RW_AKS_ROOT_SIZE);
 		}
 		next.hasPasscode = 1u;
 		next.kdfAlg = newKp->alg;
@@ -2378,26 +2527,30 @@ rw_aks_change_secret_commit(struct RwAksEngine *eng, bool hadPasscode,
 		uint8_t wrapKey[32];
 		for (uint32_t t = 0u; t < RW_AKS_WRAPPED_TIERS; t++) {
 			rw_aks_derive_tier_wrap_key(newKey, (uint8_t)t, wrapKey);
-			int wrc = rw_aes256_kw_wrap(wrapKey, roots[t], RW_AKS_ROOT_SIZE, next.wrappedTier[t]);
+			int wrc = rw_aes256_kw_wrap(wrapKey, rootsOut[t], RW_AKS_ROOT_SIZE, next.wrappedTier[t]);
 			rw_aks_wipe(wrapKey, sizeof(wrapKey));
 			if (wrc != 0) {
-				rw_aks_wipe(roots, sizeof(roots));
+				rw_aks_wipe(rootsOut, RW_AKS_WRAPPED_TIERS * RW_AKS_ROOT_SIZE);
 				rw_aks_wipe(&next, sizeof(next));
 				return RW_AKS_RET_ERROR;
 			}
 		}
 	}
 
-	/* Persist to alternate slot FIRST; on write failure, abort cleanly with zero RAM mutation! */
-	uint32_t targetSlot = (eng->newestSlot == 0) ? 1u : 0u;
-	if (rw_aks_write_record_slot(eng, targetSlot, &next) != 0) {
-		rw_aks_wipe(&next, sizeof(next));
-		rw_aks_wipe(roots, sizeof(roots));
-		return RW_AKS_RET_ERROR;
-	}
+	rw_aks_record_compute_digest(&next, next.digest);
+	*nextOut = next;
+	rw_aks_wipe(&next, sizeof(next));
+	return RW_AKS_RET_SUCCESS;
+}
 
-	/* Commit to RAM only after durable slot write succeeded */
-	eng->record = next;
+static inline void
+rw_aks_change_secret_apply_ram(struct RwAksEngine *eng, uint32_t targetSlot,
+    const struct RwAksRecord *next,
+    const uint8_t roots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE],
+    bool hadPasscode, bool hasNewPasscode, uint32_t newKdfMs,
+    bool *changedOut, bool *firstOut)
+{
+	eng->record = *next;
 	eng->newestSlot = (int)targetSlot;
 	if (!hasNewPasscode) {
 		for (uint32_t t = 0u; t < 3u; t++) {
@@ -2413,9 +2566,8 @@ rw_aks_change_secret_commit(struct RwAksEngine *eng, bool hadPasscode,
 		}
 		eng->lastKdfMs = newKdfMs;
 	}
-	rw_aks_wipe(&next, sizeof(next));
-	rw_aks_wipe(roots, sizeof(roots));
 
+	eng->secretEpoch++;
 	eng->blockedUntilUptimeNs = 0u;
 	eng->locked = false;
 	if (!eng->unlockedOnce) {
@@ -2425,7 +2577,162 @@ rw_aks_change_secret_commit(struct RwAksEngine *eng, bool hadPasscode,
 	if (changedOut != NULL && (hadPasscode || hasNewPasscode)) {
 		*changedOut = true;
 	}
+}
+
+/*
+ * Single-phase commit (genOpt == 0): persists to alternate slot BEFORE mutating RAM.
+ * If disk write fails, RAM state stays 100% unchanged and RW_AKS_RET_ERROR is returned.
+ */
+static inline int32_t
+rw_aks_change_secret_commit(struct RwAksEngine *eng, bool hadPasscode,
+    const uint8_t recoveredOldRoots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE],
+    bool hasNewPasscode, const struct RwAksKdfParams *newKp, const uint8_t newKey[32],
+    uint32_t newKdfMs, const uint8_t *opaque, size_t opaqueLen,
+    bool *changedOut, bool *firstOut)
+{
+	struct RwAksRecord next;
+	uint8_t roots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE];
+	int32_t brc = rw_aks_change_secret_build(eng, hadPasscode, recoveredOldRoots,
+	    hasNewPasscode, newKp, newKey, opaque, opaqueLen, &next, roots);
+	if (brc != RW_AKS_RET_SUCCESS) {
+		return brc;
+	}
+
+	/* Persist to alternate slot FIRST; on write failure, abort cleanly with zero RAM mutation! */
+	uint32_t targetSlot = (eng->newestSlot == 0) ? 1u : 0u;
+	if (rw_aks_write_record_slot(eng, targetSlot, &next) != 0) {
+		rw_aks_wipe(&next, sizeof(next));
+		rw_aks_wipe(roots, sizeof(roots));
+		return RW_AKS_RET_ERROR;
+	}
+
+	/* Commit to RAM only after durable slot write succeeded; supersede any stale staged change */
+	rw_aks_wipe_pending(eng);
+	rw_aks_change_secret_apply_ram(eng, targetSlot, &next, roots, hadPasscode, hasNewPasscode,
+	    newKdfMs, changedOut, firstOut);
+	rw_aks_wipe(&next, sizeof(next));
+	rw_aks_wipe(roots, sizeof(roots));
 	return RW_AKS_RET_SUCCESS;
+}
+
+/*
+ * Two-phase Stage 1 (genOpt != 0): stages candidate record + tier roots in RAM under
+ * a fresh monotonic tempHandle WITHOUT writing disk or activating/locking the device!
+ * Actual disk persistence & activation happen ONLY on kAKSSetSystem(tempHandle).
+ */
+static inline int32_t
+rw_aks_change_secret_stage(struct RwAksEngine *eng, bool hadPasscode,
+    const uint8_t recoveredOldRoots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE],
+    bool hasNewPasscode, const struct RwAksKdfParams *newKp, const uint8_t newKey[32],
+    uint32_t newKdfMs, const uint8_t *opaque, size_t opaqueLen,
+    uint32_t *tempHandleOut)
+{
+	if (tempHandleOut == NULL) {
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+	struct RwAksRecord next;
+	uint8_t roots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE];
+	int32_t brc = rw_aks_change_secret_build(eng, hadPasscode, recoveredOldRoots,
+	    hasNewPasscode, newKp, newKey, opaque, opaqueLen, &next, roots);
+	if (brc != RW_AKS_RET_SUCCESS) {
+		return brc;
+	}
+
+	rw_aks_wipe_pending(eng);
+	eng->pending.hadPasscode = hadPasscode;
+	eng->pending.hasNewPasscode = hasNewPasscode;
+	eng->pending.newKdfMs = newKdfMs;
+	eng->pending.baseSecretEpoch = eng->secretEpoch;
+	eng->pending.record = next;
+	memcpy(eng->pending.roots, roots, sizeof(roots));
+
+	uint32_t h = rw_aks_alloc_temp_handle(eng);
+	eng->pendingHandle = h;
+	eng->pendingValid = true;
+	*tempHandleOut = h;
+
+	rw_aks_wipe(&next, sizeof(next));
+	rw_aks_wipe(roots, sizeof(roots));
+	return RW_AKS_RET_SUCCESS;
+}
+
+/* Match pendingHandle in kAKSSetSystem scalarInput[0] or scalarInput[1] */
+static inline uint32_t
+rw_aks_set_system_match_pending(const struct RwAksEngine *eng, const uint64_t *scalars, uint32_t count)
+{
+	if (!eng->pendingValid || eng->pendingHandle == 0u || scalars == NULL || count == 0u) {
+		return 0u;
+	}
+	if ((uint32_t)scalars[0] == eng->pendingHandle) {
+		return eng->pendingHandle;
+	}
+	if (count >= 2u && (uint32_t)scalars[1] == eng->pendingHandle) {
+		return eng->pendingHandle;
+	}
+	return 0u;
+}
+
+/*
+ * Two-phase Stage 2 commit (kAKSSetSystem): atomically persists staged candidate to
+ * alternate slot FIRST, then activates in RAM and wipes staged buffers.
+ */
+static inline int32_t
+rw_aks_change_secret_activate(struct RwAksEngine *eng, uint32_t handle,
+    bool *changedOut, bool *firstOut, bool *hadOldOut, bool *hasNewOut)
+{
+	if (!eng->loaded || eng->damaged) {
+		rw_aks_wipe_pending(eng);
+		return RW_AKS_RET_NOT_PERMITTED;
+	}
+	if (!eng->pendingValid || handle == 0u || handle != eng->pendingHandle) {
+		return RW_AKS_RET_NOT_FOUND;
+	}
+	if (eng->pending.baseSecretEpoch != eng->secretEpoch ||
+	    eng->record.hasPasscode != (eng->pending.hadPasscode ? 1u : 0u)) {
+		rw_aks_wipe_pending(eng);
+		return RW_AKS_RET_NOT_READY;
+	}
+
+	struct RwAksRecord next = eng->pending.record;
+	/* Reconcile monotonic generation and any concurrent gracePeriod update */
+	next.generation = eng->record.generation + 1u;
+	if (next.generation == 0u) {
+		next.generation = 1u;
+	}
+	next.gracePeriod = eng->record.gracePeriod;
+
+	uint32_t targetSlot = (eng->newestSlot == 0) ? 1u : 0u;
+	if (rw_aks_write_record_slot(eng, targetSlot, &next) != 0) {
+		rw_aks_wipe(&next, sizeof(next));
+		rw_aks_wipe_pending(eng);
+		return RW_AKS_RET_ERROR;
+	}
+
+	bool hadOld = eng->pending.hadPasscode;
+	bool hasNew = eng->pending.hasNewPasscode;
+	uint32_t kdfMs = eng->pending.newKdfMs;
+	rw_aks_change_secret_apply_ram(eng, targetSlot, &next, eng->pending.roots,
+	    hadOld, hasNew, kdfMs, changedOut, firstOut);
+	rw_aks_wipe(&next, sizeof(next));
+	rw_aks_wipe_pending(eng);
+
+	if (hadOldOut != NULL) *hadOldOut = hadOld;
+	if (hasNewOut != NULL) *hasNewOut = hasNew;
+	return RW_AKS_RET_SUCCESS;
+}
+
+/*
+ * Two-phase abort (kAKSUnloadBag): zeroizes & discards uncommitted staged state with
+ * ZERO writes to disk and ZERO mutations to live lock state.
+ */
+static inline bool
+rw_aks_change_secret_abort(struct RwAksEngine *eng, uint32_t handle)
+{
+	if (eng->pendingValid && handle != 0u && handle == eng->pendingHandle) {
+		rw_aks_wipe_pending(eng);
+		return true;
+	}
+	return false;
 }
 
 /* Convenience sync changeSecret (for host tests) */
@@ -2489,13 +2796,14 @@ rw_aks_change_secret_sync(struct RwAksEngine *eng,
 	return ret;
 }
 
-/* Lock device (wipes A/B/P roots in RAM immediately; C stays until reboot; D stays) */
+/* Lock device (wipes A/B/P roots & any uncommitted staged change immediately; C stays until reboot; D stays) */
 static inline void
 rw_aks_engine_lock(struct RwAksEngine *eng, bool *changedOut)
 {
 	if (eng->record.hasPasscode != 0u && !eng->locked) {
 		eng->locked = true;
 		rw_aks_drop_locked_roots(eng);
+		rw_aks_wipe_pending(eng);
 		if (changedOut != NULL) *changedOut = true;
 	}
 }
@@ -2598,17 +2906,20 @@ rw_aks_bag_unwrap(const struct RwAksEngine *eng, uint32_t keyClass,
 static inline void
 rw_aks_build_save_bag_blob(const struct RwAksEngine *eng, uint32_t handle, uint8_t blob[64])
 {
+	const struct RwAksRecord *rec = (eng->pendingValid && handle != 0u && handle == eng->pendingHandle)
+	    ? &eng->pending.record
+	    : &eng->record;
 	struct RwSha256Ctx c;
 	memset(blob, 0, 64u);
 	memcpy(blob, "RWKSBAG", 8u);
 	rw_aks_store32_le(blob + 8u, RW_AKS_VERSION);
 	rw_aks_store32_le(blob + 12u, handle);
-	rw_aks_store64_le(blob + 16u, eng->record.generation);
-	blob[24] = eng->record.hasPasscode != 0u ? 1u : 0u;
+	rw_aks_store64_le(blob + 16u, rec->generation);
+	blob[24] = rec->hasPasscode != 0u ? 1u : 0u;
 	blob[25] = eng->damaged ? 1u : 0u;
 	rw_sha256_init(&c);
-	rw_sha256_update(&c, eng->record.digest, sizeof(eng->record.digest));
-	rw_sha256_update(&c, eng->record.bagUUID, sizeof(eng->record.bagUUID));
+	rw_sha256_update(&c, rec->digest, sizeof(rec->digest));
+	rw_sha256_update(&c, rec->bagUUID, sizeof(rec->bagUUID));
 	rw_sha256_final(&c, blob + 32u);
 }
 
