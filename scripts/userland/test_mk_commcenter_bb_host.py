@@ -595,7 +595,7 @@ def test_inject_bb26_host_and_arm64e(
                 env=host_env,
             )
             res = run_cmd([str(host_bin_exe)], env=host_env)
-            assert "[PASS] inject_bb26 host unit tests (all 18 suites, 80000 fuzz steps" in res.stdout, res.stdout
+            assert "[PASS] inject_bb26 host unit tests (all 18 suites, 100000 fuzz steps" in res.stdout, res.stdout
 
             c_lib_obj = Path(td) / f"inject_bb26_host_lib_{tc_name}.o"
             cxx_mt_exe = Path(td) / f"test_inject_bb26_cxx_mt_host_{tc_name}"
@@ -620,12 +620,12 @@ def test_inject_bb26_host_and_arm64e(
             )
             res_cxx = run_cmd([str(cxx_mt_exe)], env=host_env)
             assert (
-                "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy stress "
-                "(6/6 suites, up to 16 threads, depth 1..8, 120000 concurrent ops"
+                "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy+WideDict stress "
+                "(7/7 suites, up to 16 threads, depth 1..16, 150000 concurrent ops"
             ) in res_cxx.stdout, res_cxx.stdout
             compilers_tested.append(tc_name)
 
-            # 5a-3. Dual-compiler ThreadSanitizer (-fsanitize=thread) 16-thread 120,000-op zero-data-race verification
+            # 5a-3. Dual-compiler ThreadSanitizer (-fsanitize=thread) 16-thread 150,000-op zero-data-race verification
             c_tsan_obj = Path(td) / f"inject_bb26_host_lib_tsan_{tc_name}.o"
             cxx_tsan_exe = Path(td) / f"test_inject_bb26_cxx_mt_tsan_{tc_name}"
             run_cmd(
@@ -654,8 +654,8 @@ def test_inject_bb26_host_and_arm64e(
             )
             res_tsan = run_cmd(tsan_argv, env=tsan_env)
             assert (
-                "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy stress "
-                "(6/6 suites, up to 16 threads, depth 1..8, 120000 concurrent ops"
+                "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy+WideDict stress "
+                "(7/7 suites, up to 16 threads, depth 1..16, 150000 concurrent ops"
             ) in res_tsan.stdout, res_tsan.stdout
             tsan_tested.append(tc_name)
 
@@ -687,7 +687,7 @@ def test_inject_bb26_host_and_arm64e(
     tc_tag = "+".join(compilers_tested)
     tsan_tag = "+".join(tsan_tested)
     print(
-        f"[PASS] 5. inject_bb26 [{tc_tag} strict-UBSan + {tsan_tag} TSan] C(18/18, 80k fuzz) + C++17 MT(6/6, 16T d1..8 x 120k ops = 200k/tc) + arm64e dylib OK "
+        f"[PASS] 5. inject_bb26 [{tc_tag} strict-UBSan + {tsan_tag} TSan] C(18/18, 100k fuzz) + C++17 MT(7/7, 16T d1..16 wide32-128 x 150k ops = 250k/tc, 800k total) + arm64e dylib OK "
         f"({dylib_info['size']} B, 7 interpose / 112 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info
@@ -1046,13 +1046,14 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     srl_verdict = json.loads(p_srl.stdout)
     assert srl_verdict["schema"] == "nx789j.bb_userland.serial.v1"
     assert srl_verdict["verdict"] == "PASS" and srl_verdict["zero_pii_ok"] is True
-    assert len(srl_verdict["scenarios"]) == 4
+    assert len(srl_verdict["scenarios"]) == 5
     assert "serial-v58-wave6-live" in srl_verdict["scenarios"]
     assert "serial-v58-wave7-unicom-live" in srl_verdict["scenarios"]
+    assert "serial-v58-wave9-live" in srl_verdict["scenarios"]
     assert len(srl_verdict["negative_guards"]) == 4
     assert all(v == "CAUGHT" for v in srl_verdict["negative_guards"].values())
 
-    for srl_fx in ("serial-v58-wave6-live", "serial-v58-wave7-unicom-live"):
+    for srl_fx in ("serial-v58-wave6-live", "serial-v58-wave7-unicom-live", "serial-v58-wave9-live"):
         f_serial = work_dir / f"{srl_fx}.log"
         f_serial.write_text(vmod._make_serial_fixture(srl_fx), encoding="utf-8")
         p_srl_f = run_cmd([sys.executable, str(vscript), "--serial-log", str(f_serial)])
@@ -1264,16 +1265,18 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     v_tr = json.loads(p_tr.stdout)
     assert v_tr["schema"] == "nx789j.bb_userland.trend.v1"
     assert v_tr["verdict"] == "PASS" and v_tr["regression"] is False
-    assert v_tr["checks_passed"] == 11 and v_tr["checks_failed"] == 0
+    assert v_tr["checks_passed"] == 13 and v_tr["checks_failed"] == 0
     assert set(v_tr["profiles"]) == {
         "trend-v58-w6-to-w7-live",
         "trend-3wave-lifecycle",
         "trend-3wave-steady-volte",
         "trend-dir-natural-order",
         "trend-dir-signed-dedup",
+        "trend-verify-signed-inputs-bundle",
     }
-    assert len(v_tr["negative_guards"]) == 6 and all(v == "CAUGHT" for v in v_tr["negative_guards"].values())
+    assert len(v_tr["negative_guards"]) == 7 and all(v == "CAUGHT" for v in v_tr["negative_guards"].values())
     assert v_tr["negative_guards"].get("trend-dir-tampered-bundle-rejected") == "CAUGHT"
+    assert v_tr["negative_guards"].get("trend-cli-signed-input-tampered") == "CAUGHT"
     assert v_tr["readonly"] is True and v_tr["zero_pii_ok"] is True and v_tr["lun5_touched"] is False
     assert json.loads(tr_json.read_text(encoding="utf-8")) == v_tr
     raw_th = tr_html.read_bytes()
@@ -1345,6 +1348,40 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     p_td_tamp = subprocess.run([sys.executable, str(vscript), "--trend-dir", str(tdir_tamp)], capture_output=True, text=True)
     assert p_td_tamp.returncode == 2 and "Tampered signed bundle" in p_td_tamp.stderr, p_td_tamp.stderr
 
+    # Wave 16: CLI --trend with signed bundle dir inputs + --verify-signed-inputs + --export-bundle (and zero partial dir on tamper!)
+    sb_w6 = work_dir / "signed_in_w6"
+    sb_w7 = work_dir / "signed_in_w7"
+    for d in (sb_w6, sb_w7):
+        if d.exists():
+            shutil.rmtree(d)
+    vmod.export_bb_userland_bundle(v_w6, sb_w6)
+    vmod.export_bb_userland_bundle(v_w7, sb_w7)
+    vsi_out_dir = work_dir / "bundle_vsi_out"
+    if vsi_out_dir.exists():
+        shutil.rmtree(vsi_out_dir)
+    p_vsi = run_cmd([
+        sys.executable, str(vscript),
+        "--trend", str(sb_w6), str(sb_w7),
+        "--verify-signed-inputs",
+        "--export-bundle", str(vsi_out_dir),
+    ])
+    v_vsi = json.loads(p_vsi.stdout)
+    assert v_vsi["verdict"] == "PASS" and v_vsi["signed_inputs_verified"] == 2 and v_vsi["input_integrity_errors"] == []
+    assert json.loads(run_cmd([sys.executable, str(vscript), "--verify-bundle", str(vsi_out_dir), "--require-pass"]).stdout)["verdict"] == "PASS"
+
+    # Tamper sb_w7 and prove --verify-signed-inputs aborts with rc=2 BEFORE creating target export dir
+    sb_w7_vp = sb_w7 / "bb_userland_verdict.json"
+    sb_w7_vp.write_text(sb_w7_vp.read_text(encoding="utf-8") + " \n", encoding="utf-8", newline="\n")
+    vsi_bad_out = work_dir / "bundle_vsi_should_not_exist"
+    if vsi_bad_out.exists():
+        shutil.rmtree(vsi_bad_out)
+    p_vsi_bad = subprocess.run(
+        [sys.executable, str(vscript), "--trend", str(sb_w6), str(sb_w7), "--verify-signed-inputs", "--export-bundle", str(vsi_bad_out)],
+        capture_output=True, text=True,
+    )
+    assert p_vsi_bad.returncode == 2 and "SIGNED_INPUT_TAMPERED" in p_vsi_bad.stderr, p_vsi_bad.stderr
+    assert not vsi_bad_out.exists(), "Tampered signed input must fail closed before creating --export-bundle dir"
+
     # --trend-dir regression (rc=2) and <2 files rejection (rc=2)
     tdir_reg = work_dir / "trend_dir_reg"
     if tdir_reg.exists():
@@ -1390,7 +1427,7 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
         "--offline-fixture", "series-all", "serial-all", "diff-all", "bundle-all", "trend-all",
         "--serial-log", "--compare", "--trend", "--trend-dir", "--com7", "--com7-series", "--com7-retries", "--interval-ms",
         "--hot-py", "--timeout", "--report-html", "--report-md", "--report-csv", "--csv-out",
-        "--export-bundle", "--verify-bundle", "--require-pass",
+        "--export-bundle", "--verify-bundle", "--require-pass", "--verify-signed-inputs",
     ):
         assert req_tok in htxt, f"Missing fleet_dashboard discovery token in --help (COLUMNS=80): {req_tok}\n{htxt}"
     assert not any(tok in htxt for tok in (" --port ", " --port,", "[--port")), (
@@ -1399,7 +1436,7 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
 
     print(
         f"[PASS] 6. verify_bb_userland_live.py host gates OK "
-        f"(6/2/4/3/6/5 healthy incl. live-v58-wave7-unicom + trend-all 11/0 + signed-dedup/CSV, 8/4/4/5/7/6 negative + bundle-all 49/0, series/serial/compare-rc2/trend-rc2/bundle-rc2/retries/HTML+SVG+MD+CSV/XSS/fleet-discovery, "
+        f"(6/2/5/3/6/6 healthy incl. serial-v58-wave9-live + trend-all 13/0 + verify-signed-inputs, 8/4/4/5/7/7 negative + bundle-all 49/0, series/serial/compare-rc2/trend-rc2/bundle-rc2/retries/HTML+SVG+MD+CSV/XSS/fleet-discovery, "
         f"schemas=verify+series+serial+diff+trend+bundle.v1)"
     )
 

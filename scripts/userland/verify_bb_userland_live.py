@@ -108,6 +108,7 @@ SERIAL_FIXTURES = (
     "serial-kernel-only",
     "serial-v58-wave6-live",
     "serial-v58-wave7-unicom-live",
+    "serial-v58-wave9-live",
     "serial-fault-crash",
     "serial-fault-fail-closed",
     "serial-fault-bootarg",
@@ -1741,6 +1742,52 @@ def load_trend_dir_entries(
     return discovered
 
 
+def load_trend_input_path(
+    path: pathlib.Path,
+    *,
+    verify_signed_inputs: bool = False,
+) -> Tuple[str, Dict[str, Any], bool]:
+    """Load one `--trend` input (either flat verdict JSON or signed bundle directory)."""
+    if path.is_symlink() or not path.exists():
+        raise ValueError(f"Missing or symlinked --trend input: {path}")
+    if path.is_dir():
+        man_p = path / "bundle_manifest.json"
+        sums_p = path / "SHA256SUMS.txt"
+        is_signed = (
+            man_p.is_file() and not man_p.is_symlink()
+            and sums_p.is_file() and not sums_p.is_symlink()
+        )
+        if is_signed and verify_signed_inputs:
+            vb = verify_bb_userland_bundle(path, require_pass=False)
+            if vb["verdict"] != "PASS":
+                raise ValueError(f"SIGNED_INPUT_TAMPERED: {path.name}: {vb['failures'][:2]}")
+        cand_files: List[pathlib.Path] = []
+        if man_p.is_file() and not man_p.is_symlink():
+            try:
+                man = json.loads(man_p.read_text(encoding="utf-8"))
+                prim_rel = str(man.get("primary_artifact") or "") if isinstance(man, dict) else ""
+                s_ok, fp, _ = _is_safe_bundle_relpath(path, prim_rel)
+                if s_ok and fp is not None and fp.is_file():
+                    cand_files.append(fp)
+            except Exception as exc:
+                raise ValueError(f"SIGNED_INPUT_TAMPERED: {path.name}: invalid manifest ({exc})")
+        for pname in ("bb_userland_verdict.json", "bb_userland_series.json", "bb_userland_serial.json"):
+            fp = path / pname
+            if fp.is_file() and not fp.is_symlink() and fp not in cand_files:
+                cand_files.append(fp)
+        for fp in cand_files:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and obj.get("schema") in VALID_TREND_INPUT_SCHEMAS:
+                return path.name, obj, is_signed
+        raise ValueError(f"No valid trend verdict JSON found in directory: {path}")
+    if not path.is_file():
+        raise ValueError(f"Missing --trend JSON file: {path}")
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError(f"--trend input {path} must be a JSON object")
+    return path.stem, obj, False
+
+
 def render_trend_csv(res: Dict[str, Any]) -> str:
     """Render pure-LF RFC-4180 CSV ledger for `nx789j.bb_userland.trend.v1` reports (zero PII)."""
     buf = io.StringIO()
@@ -1970,6 +2017,19 @@ def _make_serial_fixture(name: str) -> str:
             "[1765067397800000] launchd: com.apple.CommCenter started (pid=31)\n"
             + w7_log
         )
+    if name == "serial-v58-wave9-live":
+        # Desensitized real-hardware v58-wave9 COM6 capture (72.3s record cold boot, MPSS READY 577ms, ZERO LUN5 writes)
+        return (
+            "\x1b[32m[1765071633100000]\x1b[0m XNU-12377 NX789J boot-args: "
+            "serial=3 debug=0x8 keepsyms=1 psci_cl5_bright=2 bb_fake_boot=1 bb_ap_media=1 bb_no_esim=1 bb_skywalk=0\n"
+            "[1765071634200000] mpss-m1: EFS gate load rc=0 ready=1 (fs1=4194304 fs2=4194304 fsg=4194304 fsc=131072; ZERO LUN5 writes)\n"
+            "[1765071634350000] mpss-m1: M3 virtual baseband bridge bound (bb=1, bb_ipa=1; yielding DMS/NAS/WDS to CommCenter)\n"
+            "[1765071634927000] mpss-m1: boot #0 MPSS READY in 577 ms (hakios_mpss_state=1)\n"
+            "[1765071634930000] mpss-m1: EFS golden fsg locked read-only post-boot (ZERO LUN5 writes)\n"
+            "[1765071635100000] mpss-m1: QRTR NEW_SERVER -> node 0: core=4/4 (pd64/rmtfs14/dhms52/ssreq53), tftp4096=16/16, ipa49=1/1\n"
+            "[1765071635200000] mpss-m1: rmtfs OPEN \"/boot/modem_fs1\" -> caller=1 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)\n"
+            "[1765071636800000] hakios_bb: AppleBaseband virtual QMUX bridge online (pdp_max=4)\n"
+        )
     if name == "serial-fault-crash":
         return kernel_hdr + "[12.301] CommCenter[318]: EXC_BAD_ACCESS (SIGSEGV) PAC auth failure at 0x1cde2f738\n"
     if name == "serial-fault-fail-closed":
@@ -2094,7 +2154,13 @@ def run_offline_serial_suite(fixture: str) -> Dict[str, Any]:
     if fixture != "serial-all":
         return verify_bb_userland_serial_log(_make_serial_fixture(fixture), mode=f"offline-fixture-{fixture}")
 
-    healthy = ("serial-boot-clean", "serial-kernel-only", "serial-v58-wave6-live", "serial-v58-wave7-unicom-live")
+    healthy = (
+        "serial-boot-clean",
+        "serial-kernel-only",
+        "serial-v58-wave6-live",
+        "serial-v58-wave7-unicom-live",
+        "serial-v58-wave9-live",
+    )
     negatives = (
         "serial-fault-crash",
         "serial-fault-fail-closed",
@@ -2485,6 +2551,51 @@ def run_offline_trend_suite(fixture: str) -> Dict[str, Any]:
             total_failed += 1
             all_ok = False
             failures.append("trend-dir-tampered-bundle-rejected: expected ValueError on tampered signed bundle")
+
+    # 6th positive suite & 7th negative guard: explicit --verify-signed-inputs on signed bundle inputs for --trend
+    with tempfile.TemporaryDirectory(prefix="bb_trend_vsi_ci_") as td:
+        vroot = pathlib.Path(td)
+        b_w6 = vroot / "v58-wave6_bundle"
+        b_w7 = vroot / "v58-wave7_bundle"
+        export_bb_userland_bundle(v_w6, b_w6)
+        export_bb_userland_bundle(v_w7, b_w7)
+        l6, o6, s6 = load_trend_input_path(b_w6, verify_signed_inputs=True)
+        l7, o7, s7 = load_trend_input_path(b_w7, verify_signed_inputs=True)
+        vsi_res = compute_bb_userland_trend([(l6, o6), (l7, o7)])
+        vsi_out = vroot / "out_trend_bundle"
+        export_bb_userland_bundle(vsi_res, vsi_out)
+        vsi_vb = verify_bb_userland_bundle(vsi_out, require_pass=True)
+        vsi_ok = s6 and s7 and vsi_res["verdict"] == "PASS" and vsi_res["status"] == "IMPROVED" and vsi_vb["verdict"] == "PASS"
+        profiles["trend-verify-signed-inputs-bundle"] = {
+            "verdict": "PASS" if vsi_ok else "FAIL",
+            "status": vsi_res["status"],
+            "wave_count": vsi_res["wave_count"],
+            "checks_passed": vsi_res["checks_passed"],
+            "checks_failed": vsi_res["checks_failed"],
+        }
+        total_imps += int(vsi_res["improvement_count"])
+        if vsi_ok:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+            failures.append("trend-verify-signed-inputs-bundle: signed input trend export+verify failed")
+
+        # Tamper 1 byte in b_w7 and prove load_trend_input_path(..., verify_signed_inputs=True) fails closed
+        t_vp = b_w7 / "bb_userland_verdict.json"
+        _write_lf(t_vp, t_vp.read_text(encoding="utf-8") + " \n")
+        caught_vsi = False
+        try:
+            load_trend_input_path(b_w7, verify_signed_inputs=True)
+        except ValueError as exc:
+            caught_vsi = "SIGNED_INPUT_TAMPERED" in str(exc)
+        neg_results["trend-cli-signed-input-tampered"] = "CAUGHT" if caught_vsi else "MISSED"
+        if caught_vsi:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+            failures.append("trend-cli-signed-input-tampered: expected SIGNED_INPUT_TAMPERED")
 
     for name, entries, req_code in neg_specs:
         res = compute_bb_userland_trend(entries)
@@ -3821,6 +3932,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="With --verify-bundle, also require bundle overall_pass == true",
     )
+    ap.add_argument(
+        "--verify-signed-inputs",
+        action="store_true",
+        help="Verify 7-gate integrity of signed inputs in --trend/--trend-dir/--export-bundle (rc=2 on tamper)",
+    )
     args = ap.parse_args(argv)
 
     if args.com7_series is not None and not args.com7:
@@ -3840,20 +3956,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = run_offline_suite(args.offline_fixture)
     elif args.trend_dir:
         try:
-            td_entries = load_trend_dir_entries(args.trend_dir)
+            td_entries = load_trend_dir_entries(args.trend_dir, verify_bundles=True)
         except ValueError as exc:
             ap.error(str(exc))
         res = compute_bb_userland_trend(td_entries)
+        if args.verify_signed_inputs:
+            res["signed_inputs_verified"] = True
+            res["input_integrity_errors"] = []
     elif args.trend:
         trend_entries: List[Tuple[str, Dict[str, Any]]] = []
+        signed_seen = 0
         for wp in args.trend:
-            if not wp.is_file():
-                ap.error(f"Missing --trend JSON file: {wp}")
-            obj = json.loads(wp.read_text(encoding="utf-8"))
-            if not isinstance(obj, dict):
-                ap.error(f"--trend input {wp} must be a JSON object")
-            trend_entries.append((wp.stem, obj))
+            try:
+                lbl, obj, is_s = load_trend_input_path(wp, verify_signed_inputs=args.verify_signed_inputs)
+            except ValueError as exc:
+                ap.error(str(exc))
+            if is_s:
+                signed_seen += 1
+            trend_entries.append((lbl, obj))
         res = compute_bb_userland_trend(trend_entries)
+        if args.verify_signed_inputs:
+            res["signed_inputs_verified"] = signed_seen
+            res["input_integrity_errors"] = []
     elif args.compare:
         base_p, cand_p = args.compare
         base_obj = json.loads(base_p.read_text(encoding="utf-8"))
@@ -3938,6 +4062,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _write_lf(args.report_csv, render_trend_csv(res))
     if args.export_bundle:
         export_bb_userland_bundle(res, args.export_bundle)
+        if args.verify_signed_inputs:
+            self_vb = verify_bb_userland_bundle(args.export_bundle, require_pass=False)
+            if self_vb["verdict"] != "PASS":
+                ap.error(f"Post-export 7-gate self-verification failed: {self_vb['failures'][:3]}")
 
     if res.get("schema") in (DIFF_SCHEMA, TREND_SCHEMA) and res.get("regression"):
         return 2
