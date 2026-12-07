@@ -5856,6 +5856,137 @@ class TestEvalIQ(unittest.TestCase):
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 120)
 
+    def test_121_verify_cam_live_serial_v58_wave9_dual_session_and_benign_smmu_zero_guard(self) -> None:
+        import verify_cam_live as vcl
+
+        r = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "serial-all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        obj = json.loads(r.stdout)
+        self.assertEqual(obj["schema"], "nx789j.cam.serial.v1")
+        self.assertEqual(obj["verdict"], "PASS")
+        self.assertGreaterEqual(obj["checks_passed"], 30)
+        self.assertEqual(obj["checks_failed"], 0)
+        w9s = obj["scenarios"].get("v58-wave9-live-dual-session")
+        self.assertIsNotNone(w9s)
+        self.assertEqual((w9s["verdict"], w9s["stream_starts"], w9s["powerdowns"]), ("PASS", 2, 2))
+        self.assertEqual(obj["negative_guards"].get("fault-powerdown-dma-leak"), "CAUGHT")
+        self.assertGreaterEqual(len(obj["negative_guards"]), 6)
+
+        # Benign zero-fault statements MUST NOT false-trigger serial_zero_smmu_faults,
+        # while genuine SMMU faults MUST still fail!
+        clean_log = (
+            "dcam: live: reserved 3-slot contiguous DMA pool (3x15360 KiB, active=0 dma_held=0)\n"
+            "dcam: live: /dev/redwood-camera ready (major=19, active=0 dma_held=0)\n"
+            "summary: 0 smmu faults; zero smmu fault; smmu_faults=0\n"
+        )
+        rc_ok = vcl.verify_camera_serial_log(clean_log)
+        self.assertEqual(rc_ok["verdict"], "PASS", rc_ok)
+        rc_bad = vcl.verify_camera_serial_log(clean_log + "dcam: SMMU fault detected: sgfsr=0x402\n")
+        self.assertEqual(rc_bad["verdict"], "FAIL")
+
+    def test_122_fleet_export_bundle_verify_signed_inputs_prev_fleet_dir_and_tamper_exit2(self) -> None:
+        import fleet_dashboard as fd
+
+        sub1 = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 85, "checks_failed": 0}
+        sub2 = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 105, "checks_failed": 0}
+        f35 = fd.build_fleet_summary([("c", sub1)])
+        f35["wave_name"] = "v58-wave35"
+
+        with tempfile.TemporaryDirectory(prefix="test_exp_vsig_") as td:
+            tdp = pathlib.Path(td)
+            m35 = tdp / "morning_w35"
+            fd.export_morning_bundle(f35, m35, wave_name="v58-wave35")
+
+            in36 = tdp / "cam36.json"
+            in36.write_text(json.dumps(sub2) + "\n", encoding="utf-8", newline="\n")
+            m36 = tdp / "morning_w36"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--input", str(in36), "--wave-name", "v58-wave36",
+                    "--prev-fleet", str(m35), "--verify-signed-inputs",
+                    "--export-bundle", str(m36), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            man36 = json.loads((m36 / "bundle_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual((man36["verdict"], man36["diff_verdict"], man36["waves_in_trend"]), ("PASS", "PASS", 2))
+            self.assertEqual(man36["input_integrity_errors"], [])
+
+            # Tamper 1 byte inside prior signed morning bundle m35 -> --export-bundle --verify-signed-inputs MUST exit 2!
+            (m35 / "fleet_summary.md").write_bytes((m35 / "fleet_summary.md").read_bytes() + b"!")
+            m36_bad = tdp / "morning_w36_bad"
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--input", str(in36), "--wave-name", "v58-wave36",
+                    "--prev-fleet", str(m35), "--verify-signed-inputs",
+                    "--export-bundle", str(m36_bad),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            man_bad = json.loads((m36_bad / "bundle_manifest.json").read_text(encoding="utf-8"))
+            self.assertFalse(man_bad["overall_pass"])
+            self.assertTrue(any("SIGNED_INPUT_TAMPERED" in e for e in man_bad["input_integrity_errors"]))
+
+            # Tampered bundle inside --history-dir MUST also fail-closed with rc=2!
+            hdir = tdp / "hist_root"
+            hdir.mkdir()
+            shutil.copytree(m35, hdir / "morning_w35")
+            m36_hbad = tdp / "morning_w36_hbad"
+            r_hbad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--input", str(in36), "--wave-name", "v58-wave36",
+                    "--history-dir", str(hdir), "--verify-signed-inputs",
+                    "--export-bundle", str(m36_hbad),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_hbad.returncode, 2)
+
+    def test_123_fleet_verify_generic_bundle_artifact_count_fallback_from_sha256sums(self) -> None:
+        import fleet_dashboard as fd
+
+        # Mirrors real v58-wave9 sysopt signed bundle where bundle_manifest.json omits `artifact_count`/`artifacts`
+        with tempfile.TemporaryDirectory(prefix="test_gen_cnt_") as td:
+            root = pathlib.Path(td)
+            bdir = root / "sysopt_sub"
+            bdir.mkdir()
+            vj = (json.dumps({"schema": "nx789j.sysopt.verify.v1", "verdict": "PASS", "readonly": True}) + "\n").encode("utf-8")
+            md = b"# sysopt report\n"
+            mb = (json.dumps({"schema": "nx789j.sysopt.bundle.v1", "readonly": True, "verdict": "PASS", "overall_pass": True}) + "\n").encode("utf-8")
+            (bdir / "sysopt_verdict.json").write_bytes(vj)
+            (bdir / "sysopt_report.md").write_bytes(md)
+            (bdir / "bundle_manifest.json").write_bytes(mb)
+            sums = sorted([
+                ("bundle_manifest.json", fd._sha256_bytes(mb)),
+                ("sysopt_report.md", fd._sha256_bytes(md)),
+                ("sysopt_verdict.json", fd._sha256_bytes(vj)),
+            ])
+            (bdir / "SHA256SUMS.txt").write_text("".join(f"{h}  {p}\n" for p, h in sums), encoding="utf-8", newline="\n")
+
+            res = fd.verify_bundle_tree(root, require_pass=True)
+            self.assertTrue(res["overall_pass"], res)
+            self.assertEqual(res["bundles"][0]["artifact_count"], 3)
+            self.assertEqual(res["checks_passed"], 7)
+
+    def test_124_wave36_serial_and_export_bundle_interop_124_test_milestone(self) -> None:
+        import verify_cam_live as vcl
+
+        s = vcl.run_offline_serial_suite()
+        self.assertEqual(s["verdict"], "PASS")
+        self.assertGreaterEqual(s["checks_passed"], 30)
+        self.assertEqual(s["checks_failed"], 0)
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 124)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

@@ -3863,9 +3863,9 @@ def _verify_generic_signed_bundle(
     )
 
     untracked: List[str] = []
+    listed: set = set()
     sp = bundle_dir / "SHA256SUMS.txt"
     if bundle_dir.is_dir() and sp.is_file():
-        listed = set()
         for ln in sp.read_text(encoding="utf-8", errors="replace").splitlines():
             parts = ln.split("  ", 1)
             if len(parts) == 2:
@@ -3936,7 +3936,7 @@ def _verify_generic_signed_bundle(
         "overall_pass": failed == 0,
         "checks_passed": passed,
         "checks_failed": failed,
-        "artifact_count": int(man.get("artifact_count") or len(man.get("artifacts") or [])) if man_ok else 0,
+        "artifact_count": int(man.get("artifact_count") or len(man.get("artifacts") or []) or len(listed)) if man_ok else 0,
         "failures": failures,
         "checks": checks,
     }
@@ -4099,6 +4099,7 @@ def export_morning_bundle(
     prev_fleet_path: Optional[pathlib.Path] = None,
     title: str = "NX789J Overnight Master Fleet Dashboard",
     max_parity_drop: float = 0.25,
+    verify_signed_inputs: bool = False,
 ) -> Dict[str, Any]:
     """Export one-shot morning bundle: fleet summary + regression diff + trend ledger + SHA256SUMS.txt."""
     bundle_dir.mkdir(parents=True, exist_ok=True)
@@ -4124,20 +4125,30 @@ def export_morning_bundle(
         render_live_digest_markdown(fleet_obj), encoding="utf-8", newline="\n"
     )
 
-    # 2. Load prior history snapshots (excluding current wave_id for idempotent reruns) & archive current snapshot
-    prior_snaps = [(lbl, obj) for lbl, obj in discover_fleet_snapshots(hist_dir) if lbl != wave_id]
+    # 2. Load prior history snapshots (with optional --verify-signed-inputs tamper gate) & archive current snapshot
+    hist_audit_errs: List[str] = []
+    prior_snaps = [
+        (lbl, obj)
+        for lbl, obj in discover_fleet_snapshots(
+            hist_dir,
+            verify_signed=verify_signed_inputs,
+            dedup_same_wave=True,
+            audit_errors=hist_audit_errs,
+        )
+        if lbl != wave_id
+    ]
     hist_snap_path = hist_dir / f"{safe_wave}.json"
     hist_snap_path.write_text(
         json.dumps(fleet_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
     )
 
-    # 3. Cross-wave regression diff (--prev-fleet or automatic latest prior snapshot in history_dir)
+    # 3. Cross-wave regression diff (--prev-fleet JSON or signed morning bundle dir, or latest prior snapshot)
     diff_obj: Optional[Dict[str, Any]] = None
     prev_label: Optional[str] = None
     prev_obj: Optional[Dict[str, Any]] = None
-    if prev_fleet_path is not None and prev_fleet_path.is_file():
-        prev_obj = json.loads(prev_fleet_path.read_text(encoding="utf-8"))
-        prev_label = str(prev_obj.get("wave_name") or prev_fleet_path.stem)
+    if prev_fleet_path is not None and (prev_fleet_path.is_file() or (prev_fleet_path.is_dir() and (prev_fleet_path / "fleet_summary.json").is_file())):
+        prev_obj = _load_fleet_snapshot_path(prev_fleet_path, verify_signed=verify_signed_inputs, audit_errors=hist_audit_errs)
+        prev_label = str(prev_obj.get("wave_name") or (prev_fleet_path.name if prev_fleet_path.is_dir() else prev_fleet_path.stem))
     elif prior_snaps:
         prev_label, prev_obj = prior_snaps[-1]
 
@@ -4161,7 +4172,11 @@ def export_morning_bundle(
     all_waves.append((wave_id, fleet_obj))
     all_waves.sort(key=lambda item: _natural_wave_sort_key(item[0]))
 
-    trend_obj = build_fleet_trend_ledger(all_waves, max_parity_drop=max_parity_drop)
+    trend_obj = build_fleet_trend_ledger(
+        all_waves,
+        max_parity_drop=max_parity_drop,
+        input_integrity_errors=hist_audit_errs,
+    )
     trend_title = f"NX789J Multi-Wave Fleet Evolution Dashboard ({wave_id})"
     (bundle_dir / "fleet_trend.json").write_text(
         json.dumps(trend_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
@@ -4181,6 +4196,7 @@ def export_morning_bundle(
         fleet_obj.get("overall_pass")
         and trend_obj.get("overall_pass")
         and (diff_obj["overall_pass"] if diff_obj is not None else True)
+        and len(hist_audit_errs) == 0
     )
     artifacts: List[Dict[str, Any]] = []
     for fp in sorted(bundle_dir.rglob("*")):
@@ -4216,6 +4232,7 @@ def export_morning_bundle(
         "cam_batch_regressed": fleet_obj.get("counts", {}).get("cam_batch_regressed", 0),
         "live_com7_summary": fleet_obj.get("live_com7_summary"),
         "safety_invariants_ok": bool(fleet_obj.get("safety_invariants_ok", False)),
+        "input_integrity_errors": list(hist_audit_errs),
         "artifact_count": len(artifacts) + 1,  # includes bundle_manifest.json
         "artifacts": artifacts,
     }
@@ -4732,6 +4749,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             prev_fleet_path=args.prev_fleet,
             title=args.title,
             max_parity_drop=args.max_parity_drop,
+            verify_signed_inputs=args.verify_signed_inputs,
         )
         bundle_ok = bool(bundle_man["overall_pass"] and bundle_man.get("self_verify_ok", True))
         print(
@@ -4770,7 +4788,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.live_digest_md.parent.mkdir(parents=True, exist_ok=True)
         args.live_digest_md.write_text(digest_md, encoding="utf-8", newline="\n")
 
-    if args.fail_on_regression and (not fleet["overall_pass"] or not bundle_ok or not bundle_tree_ok):
+    if (bundle_man and bundle_man.get("input_integrity_errors")) or (
+        args.fail_on_regression and (not fleet["overall_pass"] or not bundle_ok or not bundle_tree_ok)
+    ):
         return 2
     return 0
 

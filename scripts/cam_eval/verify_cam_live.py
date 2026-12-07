@@ -1449,8 +1449,14 @@ def verify_camera_serial_log(
         f"stages={stages_seen} dma_pool={dma_pool_ok} reg_failed={reg_failed}",
     )
 
-    # 2. SMMU faults (`SMMU fault detected`, non-zero `s3a_sf=0x...` or `sgfsr=0x...`)
-    smmu_text_hits = len(re.findall(r"(?:SMMU\s+fault\s+detected|smmu[^\n]{0,20}fault)", log_text, re.I))
+    # 2. SMMU faults (`SMMU fault detected`, non-zero `s3a_sf=0x...` or `sgfsr=0x...`; ignores benign `0/zero smmu fault` / `smmu_faults=0`)
+    smmu_text_hits = len(
+        re.findall(
+            r"(?<!\b0\s)(?<!zero\s)(?:SMMU\s+fault\s+detected|smmu[^\n]{0,20}fault(?!s?\s*=\s*0\b))",
+            log_text,
+            re.I,
+        )
+    )
     sf_nonzero = [
         m for m in re.findall(r"\b(?:s3a_sf|sgfsr)=0x([0-9a-fA-F]+)\b", log_text)
         if int(m, 16) != 0
@@ -1507,6 +1513,8 @@ def verify_camera_serial_log(
         f"powerdowns={len(powerdowns)} leaked={bad_pd}",
     )
 
+    rdi1_pd_frames = len(re.findall(r"live:[^\n]*RDI1 2PD first frame ready", log_text, re.I))
+    shared_rails_preserved = len(re.findall(r"shared rails preserved", log_text, re.I))
     passed = sum(1 for c in checks if c["pass"])
     failed = len(checks) - passed
     return {
@@ -1518,6 +1526,8 @@ def verify_camera_serial_log(
         "dma_pool_reserved": dma_pool_ok,
         "stream_starts": starts,
         "first_frames": first_frames,
+        "rdi1_pd_first_frames": rdi1_pd_frames,
+        "shared_rails_preserved": shared_rails_preserved,
         "powerdowns": len(powerdowns),
         "checks_passed": passed,
         "checks_failed": failed,
@@ -1527,7 +1537,7 @@ def verify_camera_serial_log(
 
 
 def run_offline_serial_suite() -> Dict[str, Any]:
-    """Deterministic CI suite for COM6 boot-log replay audit (2 healthy + 5 fault injections)."""
+    """Deterministic CI suite for COM6 boot-log replay audit (3 healthy incl. v58-wave9 dual-session + 6 fault injections)."""
     boot_idle_log = "\n".join([
         "[0.812] === NX789J SM8750 Camera Stage 1 ZERO-WRITE probe done (0 GPIO/clk/pwr writes) ===",
         "[1.204] === NX789J SM8750 Camera Stage 2 probe done: s3(ov02f10)=0x5602(ok=1) s0(ov50e40)=0x5650(ok=1) ===",
@@ -1541,14 +1551,43 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         "[14.260] live: OV50E40 first frame ready (seq=1 4096x3072 pa=0x90 consumed=0x1 fifo=1 slots=3 exp=1200 gain=0x200 vts=3200 focus=0x200)",
         "[22.500] live: OV50E40 powered down (close, session_frames=240, active=0 dma_held=0)",
     ]) + "\n"
+    v58_wave9_dual_session_log = "\n".join([
+        # Sanitized real NX789J v58-wave9 COM6 dual-session replay (Camera 1x OV50E40 + Measure/ARKit OV50E40-4K60-2PD)
+        "dcam: live: reserved 3-slot contiguous DMA pool (3x15360 KiB, pa0=0x8cc740000 pa1=0x8cd640000 pa2=0x8ce540000, active=0 dma_held=0)",
+        "dcam: live: reserved 3-slot RDI1 2PD DMA pool (3x3840 KiB, pa0=0x8cf440000 pa1=0x8cf800000 pa2=0x8cfbc0000)",
+        "dcam: live: /dev/redwood-camera ready (major=19, 4-sensor on-demand: s0=OV02F10 1600x1200 s1=OV50E40 4096x3072+DW9784(af=1,ois=1) s2=OV16A1Q 2304x1728 s3=OV50D40 4096x3072, active=0 dma_held=0)",
+        "dcam: live: DW9784 VCM+OIS ready (0x72, park_rb=0x0190(dac=200), init_rb=0x0190(dac=200/415 sync=0), ois=still, ois_cal=1, soft-step<=32)",
+        "dcam: s3a: SMMU SID 0x1c00 -> bypass SMR[13] CB[82] (old=0/0x300006e pre_sgfsr=0)",
+        "dcam: live: OV50E40 (sensor=1) started (4096x3072 bayer=0 phy=2 settle=28 vts=6250 exp=3125 gain=0x300 af=1 pd=1 init_fifo=1 slots=3/3 pa=0x8cc740000/0x8cd640000/0x8ce540000)",
+        "dcam: live: OV50E40 RDI1 2PD first frame ready (seq=1 4096x768 pa=0x8cf440000 consumed=0x8cf4400 fifo=1 slots=3 bping=0 bpong=0)",
+        "dcam: live: OV50E40 first frame ready (seq=1 4096x3072 pa=0x8cc740000 consumed=0x8cc7400 fifo=1 slots=3 exp=3125 gain=0x300 vts=6250 focus=0xc8)",
+        "dcam: s3b: clocks/PLLs/GDSC/MM1 restored (shared rails preserved)",
+        "dcam: live: OV50E40 powered down (ioctl-stop, session_frames=162, active=0 dma_held=0)",
+        "dcam: live: OV50E40-4K60-2PD (sensor=1) started (4096x3072 bayer=0 phy=2 settle=28 vts=3128 exp=1564 gain=0x300 af=1 pd=1 init_fifo=1 slots=3/3 pa=0x8cc740000/0x8cd640000/0x8ce540000)",
+        "dcam: live: OV50E40-4K60-2PD RDI1 2PD first frame ready (seq=155 4096x768 pa=0x8cf440000 consumed=0x8cf4400 fifo=0 slots=3 bping=0 bpong=0)",
+        "dcam: live: OV50E40-4K60-2PD first frame ready (seq=1 4096x3072 pa=0x8cc740000 consumed=0x8cc7400 fifo=1 slots=3 exp=1564 gain=0x300 vts=3128 focus=0x1e5)",
+        "dcam: s3b: clocks/PLLs/GDSC/MM1 restored (shared rails preserved)",
+        "dcam: live: OV50E40-4K60-2PD powered down (ioctl-stop, session_frames=259, active=0 dma_held=0)",
+        "summary: 0 smmu faults; smmu_faults=0",
+    ]) + "\n"
 
     pos_res: Dict[str, Any] = {}
     all_ok = True
     total_passed = 0
     total_failed = 0
-    for name, txt in (("boot-cold-ready", boot_idle_log), ("boot-stream-powerdown", boot_stream_log)):
+    for name, txt in (
+        ("boot-cold-ready", boot_idle_log),
+        ("boot-stream-powerdown", boot_stream_log),
+        ("v58-wave9-live-dual-session", v58_wave9_dual_session_log),
+    ):
         r = verify_camera_serial_log(txt)
-        pos_res[name] = {"verdict": r["verdict"], "checks_passed": r["checks_passed"], "checks_failed": r["checks_failed"]}
+        pos_res[name] = {
+            "verdict": r["verdict"],
+            "checks_passed": r["checks_passed"],
+            "checks_failed": r["checks_failed"],
+            "stream_starts": r["stream_starts"],
+            "powerdowns": r["powerdowns"],
+        }
         total_passed += r["checks_passed"]
         total_failed += r["checks_failed"]
         if r["verdict"] != "PASS":
@@ -1560,6 +1599,7 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         ("fault-vfe-overflow", boot_stream_log + "[16.5] live: OV50E40 soft CSID/VFE overflow recovery #1 OK (fifo=0)\n"),
         ("fault-dw9784-i2c", boot_stream_log + "[17.0] live: DW9784 focus move to 540 failed (video kept alive)\n"),
         ("fault-af-12780-serial", boot_stream_log + "[17.2] cameracaptured: fsbp_Autofocus -12780 unexpected pixel format\n"),
+        ("fault-powerdown-dma-leak", v58_wave9_dual_session_log + "dcam: live: OV50E40 powered down (ioctl-stop, session_frames=40, active=1 dma_held=2)\n"),
     ]
     neg_res: Dict[str, str] = {}
     for name, txt in neg_cases:
