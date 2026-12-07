@@ -4855,6 +4855,191 @@ class TestEvalIQ(unittest.TestCase):
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 100)
 
+    def test_101_verify_cam_live_v58_wave7_live_silicon_replay_and_diff_all(self) -> None:
+        r_w7 = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "v58-wave7-live"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_w7.returncode, 0, r_w7.stdout + r_w7.stderr)
+        w7 = json.loads(r_w7.stdout)
+        self.assertEqual(w7["verdict"], "PASS")
+        dg = w7["parsed"]["diag_json"]
+        self.assertEqual(dg["neon_kernels"], 11)
+        self.assertEqual(dg["max_workers"], 7)
+        self.assertEqual(dg["daemon_cur_rss_kb"], 34259)
+        self.assertEqual(dg["daemon_svm_live_kb"], 0)
+        self.assertIn("cam3ad_diag_live_daemon_memory_ok", {c["name"] for c in w7["checks"]})
+
+        r_all = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_all.returncode, 0, r_all.stdout + r_all.stderr)
+        ao = json.loads(r_all.stdout)
+        self.assertIn("v58-wave7-live", ao["profiles"])
+        self.assertEqual(ao["negative_guards"].get("tamper-v58w7-idle-rss-leak"), "CAUGHT")
+        self.assertEqual(ao["negative_guards"].get("tamper-v58w7-idle-svm-leak"), "CAUGHT")
+        self.assertGreaterEqual(ao["checks_passed"], 80)
+
+        r_df = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "diff-all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_df.returncode, 0, r_df.stdout + r_df.stderr)
+        do = json.loads(r_df.stdout)
+        self.assertIn("diff-v58w6-to-v58w7-live", do["scenarios"])
+        self.assertTrue(
+            any("DIAG_WAVE9_NEON_11PLUS" in x for x in do["scenarios"]["diff-v58w6-to-v58w7-live"]["improvements"])
+        )
+        self.assertEqual(do["negative_guards"].get("fault-v58w7-idle-rss-leak"), "CAUGHT")
+
+    def test_102_fleet_compare_fleet_bundle_audits_regression_and_missing_exit2(self) -> None:
+        import fleet_dashboard as fd
+
+        sub_cam = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 80, "checks_failed": 0}
+        ba_cam = {"schema": "nx789j.cam.bundle_verify.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "checks_passed": 19, "checks_failed": 0}
+        ba_fan = {"schema": "nx789j.fan.bundle_verify.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "checks_passed": 41, "checks_failed": 0}
+        ba_mpss = {"schema": "nx789j.mpss.bundle.v1", "mode": "offline-fixture-bundle-all", "verdict": "PASS", "overall_pass": True, "readonly": True, "checks_passed": 16, "checks_failed": 0, "negative_guards": {"tamper_1b": "CAUGHT"}}
+        ba_cam_bad = dict(ba_cam, verdict="FAIL", overall_pass=False, checks_failed=1, failures=["SHA256_MISMATCH"])
+
+        f_base = fd.build_fleet_summary([("cam", sub_cam), ("ba_cam", ba_cam), ("ba_fan", ba_fan)])
+        f_up = fd.build_fleet_summary([("cam", sub_cam), ("ba_cam", ba_cam), ("ba_fan", ba_fan), ("ba_mpss", ba_mpss)])
+        f_miss = fd.build_fleet_summary([("cam", sub_cam), ("ba_cam", ba_cam)])
+        f_bad = fd.build_fleet_summary([("cam", sub_cam), ("ba_cam", ba_cam_bad), ("ba_fan", ba_fan)])
+        f_tree_bad = dict(f_up, bundle_tree_audit={"schema": "nx789j.fleet.bundle_tree.v1", "verdict": "FAIL", "overall_pass": False})
+
+        with tempfile.TemporaryDirectory(prefix="test_cmp_ba_") as td:
+            tdp = pathlib.Path(td)
+            p_b = tdp / "base.json"; p_b.write_text(json.dumps(f_base), encoding="utf-8")
+            p_u = tdp / "up.json"; p_u.write_text(json.dumps(f_up), encoding="utf-8")
+            p_m = tdp / "miss.json"; p_m.write_text(json.dumps(f_miss), encoding="utf-8")
+            p_f = tdp / "fail.json"; p_f.write_text(json.dumps(f_bad), encoding="utf-8")
+            p_t = tdp / "tbad.json"; p_t.write_text(json.dumps(f_tree_bad), encoding="utf-8")
+
+            h_up = tdp / "up.html"; j_up = tdp / "up.json.diff"
+            ru = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--compare-fleet", str(p_b), str(p_u), "--html-out", str(h_up), "--json-out", str(j_up), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(ru.returncode, 0, ru.stdout + ru.stderr)
+            du = json.loads(j_up.read_text(encoding="utf-8"))
+            self.assertEqual(du["bundle_audits_diff"]["delta_pass"], 1)
+            self.assertIn("nx789j.mpss.bundle.v1", du["bundle_audits_diff"]["added"])
+            self.assertIn("Bundle Audits", h_up.read_text(encoding="utf-8"))
+            self.assertIn("BundleAudits", ru.stdout)
+
+            rm = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--compare-fleet", str(p_b), str(p_m), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rm.returncode, 2)
+            self.assertIn("BUNDLE_AUDIT_MISSING:nx789j.fan.bundle_verify.v1", rm.stdout)
+
+            rf = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--compare-fleet", str(p_b), str(p_f), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rf.returncode, 2)
+            self.assertIn("BUNDLE_AUDIT_FAIL:nx789j.cam.bundle_verify.v1", rf.stdout)
+
+            rt = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--compare-fleet", str(p_b), str(p_t), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rt.returncode, 2)
+            self.assertIn("BUNDLE_TREE_AUDIT_FAIL", rt.stdout)
+
+    def test_103_fleet_trend_bundle_audits_svg_csv_and_drop_regression_exit2(self) -> None:
+        import fleet_dashboard as fd
+
+        sub_cam = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 80, "checks_failed": 0}
+        diff_cam = {"schema": "nx789j.cam.diff.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "checks_passed": 24, "checks_failed": 0}
+        ba_list = [
+            {"schema": f"nx789j.{d}.bundle_verify.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "checks_passed": 19, "checks_failed": 0}
+            for d in ("cam", "fan", "mpss", "dualboot")
+        ]
+
+        w29 = fd.build_fleet_summary([("cam", sub_cam), ("dc", diff_cam)])
+        w30 = fd.build_fleet_summary([("cam", sub_cam), ("dc", diff_cam), ("b0", ba_list[0]), ("b1", ba_list[1])])
+        w31 = fd.build_fleet_summary([("cam", sub_cam), ("dc", diff_cam)] + [(f"b{i}", b) for i, b in enumerate(ba_list)])
+        w31["bundle_tree_audit"] = {"schema": "nx789j.fleet.bundle_tree.v1", "verdict": "PASS", "overall_pass": True}
+        w32_drop = fd.build_fleet_summary([("cam", sub_cam), ("dc", diff_cam), ("b0", ba_list[0]), ("b1", ba_list[1])])
+
+        with tempfile.TemporaryDirectory(prefix="test_tr_ba_") as td:
+            tdp = pathlib.Path(td)
+            p29 = tdp / "w29.json"; p29.write_text(json.dumps(w29), encoding="utf-8")
+            p30 = tdp / "w30.json"; p30.write_text(json.dumps(w30), encoding="utf-8")
+            p31 = tdp / "w31.json"; p31.write_text(json.dumps(w31), encoding="utf-8")
+            p32 = tdp / "w32.json"; p32.write_text(json.dumps(w32_drop), encoding="utf-8")
+
+            h_out = tdp / "tr.html"; m_out = tdp / "tr.md"; c_out = tdp / "tr.csv"; j_out = tdp / "tr.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-trend", f"v58-w29={p29}", f"v58-w30={p30}", f"v58-w31={p31}",
+                    "--html-out", str(h_out), "--md-out", str(m_out), "--csv-out", str(c_out), "--json-out", str(j_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            tj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertTrue(tj["overall_pass"])
+            self.assertEqual(tj["latest_bundle_audits_pass"], 4)
+            self.assertEqual(tj["net_bundle_audits_delta"], 4)
+            self.assertEqual(tj["latest_bundle_tree_verdict"], "PASS")
+            csv_txt = c_out.read_text(encoding="utf-8")
+            self.assertIn("bundle_audits_pass,bundle_audits_total,bundle_audits_fail,bundle_tree_verdict", csv_txt)
+            self.assertNotIn("\r", csv_txt)
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertIn("Cross-Wave Diff Engines &amp; Signed Bundle Anti-Tamper Coverage", ht)
+            self.assertGreaterEqual(ht.count("<svg "), 2)
+            self.assertNotIn("http://", ht)
+            self.assertNotIn("https://", ht)
+            self.assertNotIn("<script", ht.lower())
+            self.assertIn("4/4 (T:PASS)", m_out.read_text(encoding="utf-8"))
+
+            # Dropping bundle_audits 4 -> 2 MUST trigger REGRESSED (exit 2)!
+            r_drop = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-trend", f"v58-w31={p31}", f"v58-w32={p32}",
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_drop.returncode, 2)
+            self.assertIn("REGRESSED", r_drop.stdout)
+
+    def test_104_wave31_export_bundle_with_bundle_audits_and_104_test_milestone(self) -> None:
+        import fleet_dashboard as fd
+
+        sub_cam = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 84, "checks_failed": 0}
+        diff_cam = {"schema": "nx789j.cam.diff.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "checks_passed": 24, "checks_failed": 0}
+        ba_cam = {"schema": "nx789j.cam.bundle_verify.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "checks_passed": 19, "checks_failed": 0}
+        ba_fan = {"schema": "nx789j.fan.bundle_verify.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "checks_passed": 41, "checks_failed": 0}
+        ba_db = {"schema": "nx789j.dualboot.bundle_verify.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "checks_passed": 8, "checks_failed": 0}
+
+        f30 = fd.build_fleet_summary([("cam", sub_cam), ("dc", diff_cam), ("bc", ba_cam), ("bf", ba_fan)])
+        f31 = fd.build_fleet_summary([("cam", sub_cam), ("dc", diff_cam), ("bc", ba_cam), ("bf", ba_fan), ("bd", ba_db)])
+        with tempfile.TemporaryDirectory(prefix="test_w31_m104_") as td:
+            bdir = pathlib.Path(td) / "morning_w31"
+            fd.export_morning_bundle(f30, bdir, wave_name="v58-wave30")
+            man = fd.export_morning_bundle(f31, bdir, wave_name="v58-wave31")
+            self.assertTrue(man["overall_pass"])
+            self.assertEqual(man["bundle_audits_pass"], 3)
+            self.assertEqual(man["diff_verdict"], "PASS")
+            df = json.loads((bdir / "fleet_diff.json").read_text(encoding="utf-8"))
+            self.assertEqual(df["bundle_audits_diff"]["delta_pass"], 1)
+            th = (bdir / "fleet_trend.html").read_text(encoding="utf-8")
+            self.assertIn("Cross-Wave Diff Engines &amp; Signed Bundle Anti-Tamper Coverage", th)
+            bv = fd.verify_morning_bundle(bdir, require_pass=True)
+            self.assertTrue(bv["overall_pass"], bv)
+            self.assertEqual(bv["checks_passed"], 7)
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 104)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

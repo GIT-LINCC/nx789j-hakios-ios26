@@ -65,6 +65,7 @@ ALL_FIXTURES = (
     "diff-all",
     "bundle-all",
     "boot-idle",
+    "v58-wave7-live",
     "streaming-1x",
     "post-capture",
     "multicam-done",
@@ -788,6 +789,20 @@ def _make_fixture(name: str) -> Tuple[str, str, str, str, str, str]:
         )
         return ping, stats, ps_ok, "", log_ok, "boot-idle"
 
+    if name == "v58-wave7-live":
+        # Sanitized real NX789J v58-wave7 live silicon cold-boot lazy-idle capture (#1158):
+        # cam3ad lazy-idle 3A + lazy-idle M3 (sessions=0, mf_shots=0, rss=34259KB, svm_live=0KB, neon_kernels=11).
+        ping = (
+            "CAM3AD_PING_OK status=0 libs=1 awb=0 aec=0 pdlib=0 sessions=0 f3a=0 fpd=0 "
+            "neon=1 workers=7 job_pool=1 m3_ready=1 m4_ready=1 resident_threads=0\n"
+        )
+        stats = base_stats + (
+            "live=1 live_on=0 live_sensor=0 live_frames=0 s0=0 s1=0 s2=0 s3=0 "
+            "vcm_ok=1 vcm_pos=512 vcm_steps=0 ois_mode=0 af_cal=210/780/512 pd_en=1 pd_frames=0 pd_err=0 eep=0x7/0x7 "
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0\n"
+        )
+        return ping, stats, ps_ok, "", "", "boot-idle"
+
     if name == "streaming-1x":
         ping = "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=1 f3a=240 fpd=238\n"
         stats = base_stats + (
@@ -837,6 +852,45 @@ def _make_fixture(name: str) -> Tuple[str, str, str, str, str, str]:
     raise ValueError(f"Unknown fixture: {name}")
 
 
+def _make_fixture_diag(name: str) -> str:
+    """Return optional `cam3ad --diag-json` companion payload for fixtures with live Wave 9+ diag telemetry."""
+    if name == "v58-wave7-live":
+        return json.dumps({
+            "schema": "nx789j.cam3ad.diag.v1",
+            "readonly": True,
+            "status": 0,
+            "arch": "arm64",
+            "neon_enabled": True,
+            "neon_kernels": 11,
+            "max_workers": 7,
+            "job_pool_supported": True,
+            "resident_threads": 0,
+            "svm_cache_bytes": 0,
+            "ocl_kernels": 32,
+            "m3_ready": True,
+            "m4_ready": True,
+            "jetsam_soft_mb": 384,
+            "jetsam_hard_mb": 512,
+            "daemon_ping_ok": True,
+            "daemon_status": 0,
+            "daemon_libs": 1,
+            "daemon_awb": 0,
+            "daemon_aec": 0,
+            "daemon_pdlib": 0,
+            "daemon_sessions": 0,
+            "daemon_f3a": 0,
+            "daemon_fpd": 0,
+            "daemon_m3_status_ok": True,
+            "daemon_mfnr_ready": 0,
+            "daemon_hdr_ready": 0,
+            "daemon_udc_ready": 0,
+            "daemon_cur_rss_kb": 34259,
+            "daemon_svm_live_kb": 0,
+            "daemon_mf_shots": 0,
+        })
+    return ""
+
+
 def run_offline_suite(fixture: str) -> Dict[str, Any]:
     if fixture == "series-all":
         return run_offline_series_suite()
@@ -848,9 +902,9 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
         return run_offline_bundle_suite()
     if fixture != "all":
         ping, stats, ps, crashes, log, prof = _make_fixture(fixture)
-        return verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof)
+        return verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof, diag_json_text=_make_fixture_diag(fixture))
 
-    healthy_profiles = ("boot-idle", "streaming-1x", "post-capture", "multicam-done")
+    healthy_profiles = ("boot-idle", "v58-wave7-live", "streaming-1x", "post-capture", "multicam-done")
     profile_results: Dict[str, Any] = {}
     all_ok = True
     total_passed = 0
@@ -858,7 +912,7 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
 
     for name in healthy_profiles:
         ping, stats, ps, crashes, log, prof = _make_fixture(name)
-        res = verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof)
+        res = verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof, diag_json_text=_make_fixture_diag(name))
         profile_results[name] = {
             "verdict": res["verdict"],
             "checks_passed": res["checks_passed"],
@@ -870,21 +924,26 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
             all_ok = False
 
     # Negative fault / tamper guards (MUST return FAIL!)
-    neg_cases: List[Tuple[str, Tuple[str, str, str, str, str, str]]] = [
-        ("fault-ping", _make_fixture("fault-ping")),
-        ("fault-dcam", _make_fixture("fault-dcam")),
-        ("fault-af-12780", _make_fixture("fault-af-12780")),
-        ("fault-crash", _make_fixture("fault-crash")),
+    neg_cases: List[Tuple[str, Tuple[str, str, str, str, str, str], str]] = [
+        ("fault-ping", _make_fixture("fault-ping"), ""),
+        ("fault-dcam", _make_fixture("fault-dcam"), ""),
+        ("fault-af-12780", _make_fixture("fault-af-12780"), ""),
+        ("fault-crash", _make_fixture("fault-crash"), ""),
     ]
     # Extra tamper 1: leaked dma_held=2 while idle
     p0, s0, ps0, c0, l0, prof0 = _make_fixture("boot-idle")
-    neg_cases.append(("tamper-idle-dma-leak", (p0, s0.replace("dma_held=0", "dma_held=2"), ps0, c0, l0, prof0)))
+    neg_cases.append(("tamper-idle-dma-leak", (p0, s0.replace("dma_held=0", "dma_held=2"), ps0, c0, l0, prof0), ""))
     # Extra tamper 2: missing cameracaptured daemon
-    neg_cases.append(("tamper-missing-cameracaptured", (p0, s0, ps0.splitlines()[0] + "\n", c0, l0, prof0)))
+    neg_cases.append(("tamper-missing-cameracaptured", (p0, s0, ps0.splitlines()[0] + "\n", c0, l0, prof0), ""))
+    # Extra tamper 3 & 4: v58-wave7 live lazy-idle cold-boot RSS leak (>65536 KB) & SVM leak (>0 KB)
+    pw7 = _make_fixture("v58-wave7-live")
+    dw7 = json.loads(_make_fixture_diag("v58-wave7-live"))
+    neg_cases.append(("tamper-v58w7-idle-rss-leak", pw7, json.dumps(dict(dw7, daemon_cur_rss_kb=70000))))
+    neg_cases.append(("tamper-v58w7-idle-svm-leak", pw7, json.dumps(dict(dw7, daemon_svm_live_kb=4096))))
 
     neg_results: Dict[str, str] = {}
-    for name, (ping, stats, ps, crashes, log, prof) in neg_cases:
-        r = verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof)
+    for name, (ping, stats, ps, crashes, log, prof), diag_t in neg_cases:
+        r = verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof, diag_json_text=diag_t)
         caught = r["verdict"] == "FAIL"
         neg_results[name] = "CAUGHT" if caught else "MISSED"
         if caught:
@@ -1740,9 +1799,19 @@ def run_offline_diff_suite() -> Dict[str, Any]:
     base_ok = verify_camera_live(p, s, ps, c, lg, expect_profile=prof, diag_json_text=good_diag)
     base_no_diag = verify_camera_live(p, s, ps, c, lg, expect_profile=prof)
 
+    # Real silicon cross-wave progression: v58-wave6 lazy-idle (legacy ping) -> v58-wave7 live (NEON11 + M3 diag)
+    pw7, sw7, psw7, cw7, lw7, profw7 = _make_fixture("v58-wave7-live")
+    dw7_str = _make_fixture_diag("v58-wave7-live")
+    base_w6_live = verify_camera_live(
+        "CAM3AD_PING_OK status=0 libs=1 awb=0 aec=0 pdlib=0 sessions=0 f3a=0 fpd=0\n",
+        sw7, psw7, cw7, lw7, expect_profile=profw7,
+    )
+    cand_w7_live = verify_camera_live(pw7, sw7, psw7, cw7, lw7, expect_profile=profw7, diag_json_text=dw7_str)
+
     pos_cases = [
         ("diff-clean-parity", base_ok, base_ok),
         ("diff-improved-diag", base_no_diag, base_ok),
+        ("diff-v58w6-to-v58w7-live", base_w6_live, cand_w7_live),
     ]
     pos_res: Dict[str, Any] = {}
     all_ok = True
@@ -1785,12 +1854,16 @@ def run_offline_diff_suite() -> Dict[str, Any]:
         expect_mode="streaming",
     )
 
+    dw7_leak = json.dumps(dict(json.loads(dw7_str), daemon_cur_rss_kb=70000))
+    cand_w7_rss_leak = verify_camera_live(pw7, sw7, psw7, cw7, lw7, expect_profile=profw7, diag_json_text=dw7_leak)
+
     neg_cases = [
         ("fault-new-hw-err", base_ok, cand_hw_err),
         ("fault-new-crash", base_ok, cand_crash),
         ("fault-diag-neon-thread-leak", base_ok, cand_diag_bad),
         ("fault-idle-dma-leak", base_idle, cand_leak),
         ("fault-series-frame-stall", s_good, s_stall),
+        ("fault-v58w7-idle-rss-leak", cand_w7_live, cand_w7_rss_leak),
     ]
     neg_res: Dict[str, str] = {}
     for name, b_obj, c_obj in neg_cases:

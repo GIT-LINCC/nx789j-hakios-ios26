@@ -432,11 +432,17 @@ def normalize_subsystem_diff(obj: Dict[str, Any], source: str = "") -> Optional[
 
 
 def normalize_bundle_audit(obj: Dict[str, Any], source: str = "") -> Optional[Dict[str, Any]]:
-    """Normalize any per-subsystem `nx789j.<domain>.bundle_verify.v*` anti-tamper self-test report."""
+    """Normalize any per-subsystem `nx789j.<domain>.bundle_verify.v*` (or `bundle-all` `*.bundle.v*`) anti-tamper report."""
     schema = str(obj.get("schema") or "")
-    if not (schema.startswith("nx789j.") and ".bundle_verify." in schema):
-        return None
-    if schema == FLEET_BUNDLE_VERIFY_SCHEMA:
+    mode_low = str(obj.get("mode") or "").lower()
+    is_bv = schema.startswith("nx789j.") and ".bundle_verify." in schema and schema != FLEET_BUNDLE_VERIFY_SCHEMA
+    is_ba_mode = (
+        schema.startswith("nx789j.")
+        and ".bundle." in schema
+        and schema != FLEET_BUNDLE_SCHEMA
+        and ("bundle-all" in mode_low or isinstance(obj.get("negative_guards"), dict))
+    )
+    if not (is_bv or is_ba_mode):
         return None
 
     parts = schema.split(".")
@@ -1229,6 +1235,7 @@ def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, 
                 or ".diff." in schema
                 or ".compare." in schema
                 or ".bundle_verify." in schema
+                or (".bundle." in schema and ("bundle-all" in mode.lower() or isinstance(obj.get("negative_guards"), dict)))
                 or schema == CAM_BATCH_DIFF_SCHEMA
             )
             and schema not in (FLEET_SCHEMA, FLEET_DIFF_SCHEMA, FLEET_TREND_SCHEMA, FLEET_BUNDLE_SCHEMA, FLEET_BUNDLE_VERIFY_SCHEMA, FLEET_BUNDLE_TREE_SCHEMA)
@@ -2061,6 +2068,29 @@ def compare_fleet_summaries(
             par_regressed = True
             blocking.append(f"CAMERA_PARITY_DROP({b_par:.2f}->{c_par:.2f}, d={par_delta:+.2f}<-{abs(max_parity_drop):.2f})")
 
+    # Signed bundle anti-tamper self-test coverage comparison (`*.bundle_verify.v1`)
+    b_ba_list = [b for b in (base.get("bundle_audits") or []) if isinstance(b, dict)]
+    c_ba_list = [b for b in (cand.get("bundle_audits") or []) if isinstance(b, dict)]
+    b_ba_map = {str(b.get("schema") or b.get("domain") or "unknown"): b for b in b_ba_list}
+    c_ba_map = {str(b.get("schema") or b.get("domain") or "unknown"): b for b in c_ba_list}
+    b_ba_pass = int((base.get("counts") or {}).get("bundle_audits_pass", sum(1 for b in b_ba_list if b.get("overall_pass"))))
+    b_ba_tot = int((base.get("counts") or {}).get("bundle_audits_total", len(b_ba_list)))
+    c_ba_pass = int((cand.get("counts") or {}).get("bundle_audits_pass", sum(1 for b in c_ba_list if b.get("overall_pass"))))
+    c_ba_tot = int((cand.get("counts") or {}).get("bundle_audits_total", len(c_ba_list)))
+    ba_added = sorted(set(c_ba_map.keys()) - set(b_ba_map.keys()))
+    ba_missing = sorted(sch for sch, b in b_ba_map.items() if b.get("overall_pass") and sch not in c_ba_map)
+    ba_failed = sorted(sch for sch, b in c_ba_map.items() if not b.get("overall_pass") or b.get("readonly") is False)
+    for sch in ba_failed:
+        blocking.append(f"BUNDLE_AUDIT_FAIL:{sch}")
+    for sch in ba_missing:
+        blocking.append(f"BUNDLE_AUDIT_MISSING:{sch}")
+    if b_ba_pass > 0 and c_ba_pass < b_ba_pass and not ba_missing and not ba_failed:
+        blocking.append(f"BUNDLE_AUDITS_DROPPED({b_ba_pass}->{c_ba_pass})")
+    c_bt = cand.get("bundle_tree_audit") if isinstance(cand.get("bundle_tree_audit"), dict) else None
+    if c_bt is not None and not c_bt.get("overall_pass", True):
+        blocking.append("BUNDLE_TREE_AUDIT_FAIL")
+    ba_regressed = bool(ba_failed or ba_missing or (b_ba_pass > 0 and c_ba_pass < b_ba_pass) or (c_bt is not None and not c_bt.get("overall_pass", True)))
+
     overall_pass = len(blocking) == 0
     return {
         "schema": FLEET_DIFF_SCHEMA,
@@ -2081,6 +2111,17 @@ def compare_fleet_summaries(
             "max_allowed_drop": abs(max_parity_drop),
             "regressed": par_regressed,
         },
+        "bundle_audits_diff": {
+            "base_pass": b_ba_pass,
+            "base_total": b_ba_tot,
+            "cand_pass": c_ba_pass,
+            "cand_total": c_ba_tot,
+            "delta_pass": c_ba_pass - b_ba_pass,
+            "added": ba_added,
+            "missing": ba_missing,
+            "failed": ba_failed,
+            "regressed": ba_regressed,
+        },
         "blocking_reasons": blocking,
         "subsystem_diffs": sub_diffs,
     }
@@ -2096,9 +2137,15 @@ def render_fleet_diff_markdown(diff: Dict[str, Any], title: str = "NX789J Cross-
         if cpd["base_parity_10"] is not None and cpd["cand_parity_10"] is not None
         else "N/A"
     )
+    bad = diff.get("bundle_audits_diff") or {}
+    ba_seg = (
+        f" | BundleAudits: `{bad.get('base_pass', 0)}/{bad.get('base_total', 0)} -> {bad.get('cand_pass', 0)}/{bad.get('cand_total', 0)} ({int(bad.get('delta_pass') or 0):+d})`"
+        if (bad.get("base_total") or bad.get("cand_total"))
+        else ""
+    )
     lines = [
         f"# {title}",
-        f"- **Gate Verdict**: {verdict} | Subsystems: `{s['regressed']} regressed, {s['missing']} missing, {s['improved']} improved, {s['added']} added, {s['unchanged']} unchanged` | Camera ObjParity/10: {par_line}",
+        f"- **Gate Verdict**: {verdict} | Subsystems: `{s['regressed']} regressed, {s['missing']} missing, {s['improved']} improved, {s['added']} added, {s['unchanged']} unchanged` | Camera ObjParity/10: {par_line}{ba_seg}",
         "",
         "| Subsystem | Base -> Cand | Assertions (Base -> Cand / d) | Outcome | Reasons |",
         "| --- | :---: | :---: | :---: | --- |",
@@ -2159,6 +2206,13 @@ def render_fleet_diff_html(diff: Dict[str, Any], title: str = "NX789J Cross-Wave
         ".pill-ok{background:#14532d;color:#86efac;}.pill-fail{background:#7f1d1d;color:#fecaca;}.pill-info{background:#1e3a5f;color:#bae6fd;}"
         "footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:18px;}"
     )
+    bad = diff.get("bundle_audits_diff") or {}
+    ba_kpi_html = ""
+    if bad.get("base_total") or bad.get("cand_total"):
+        ba_kpi_html = (
+            f"<div class=\"kpi\"><div class=\"kpi-lbl\">Bundle Audits (Base &rarr; Cand)</div>"
+            f"<div class=\"kpi-val\">{int(bad.get('base_pass') or 0)} &rarr; {int(bad.get('cand_pass') or 0)} ({int(bad.get('delta_pass') or 0):+d})</div></div>"
+        )
     return (
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
         f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(title)}</title>\n"
@@ -2170,7 +2224,8 @@ def render_fleet_diff_html(diff: Dict[str, Any], title: str = "NX789J Cross-Wave
         f"<div class=\"kpi\"><div class=\"kpi-lbl\">Improved / Added</div><div class=\"kpi-val\">{s['improved']} / {s['added']}</div></div>"
         f"<div class=\"kpi\"><div class=\"kpi-lbl\">Unchanged</div><div class=\"kpi-val\">{s['unchanged']}</div></div>"
         f"<div class=\"kpi\"><div class=\"kpi-lbl\">Camera ObjParity/10</div><div class=\"kpi-val\">{esc(par_s)}</div></div>"
-        "</div>\n"
+        + ba_kpi_html
+        + "</div>\n"
         "<section class=\"card\"><h2>Subsystem Delta Matrix</h2><div class=\"tbl-wrap\"><table>"
         "<thead><tr><th>Subsystem</th><th>Status (Base &rarr; Cand)</th><th>Assertions</th><th>Outcome</th><th>Reasons</th></tr></thead>"
         "<tbody>" + "\n".join(rows) + "</tbody></table></div></section>\n"
@@ -2189,6 +2244,7 @@ FLEET_TREND_CSV_FIELDS = [
     "subsystems_warn", "subsystems_fail",
     "assertions_passed", "assertions_failed", "assertions_delta_prev",
     "diffs_pass", "diffs_total", "diffs_regressed",
+    "bundle_audits_pass", "bundle_audits_total", "bundle_audits_fail", "bundle_tree_verdict",
     "safety_invariants_ok", "safety_breach_count",
     "p0_critical", "p1_high", "p2_medium",
     "camera_parity_10", "camera_parity_delta_prev",
@@ -2286,6 +2342,13 @@ def build_fleet_trend_ledger(
         d_pass = int(counts.get("diffs_pass", sum(1 for d in sdiffs if d.get("overall_pass"))))
         d_reg = int(counts.get("diffs_regressed", max(0, d_tot - d_pass)))
 
+        baudits = [b for b in (fleet.get("bundle_audits") or []) if isinstance(b, dict)]
+        ba_tot = int(counts.get("bundle_audits_total", len(baudits)))
+        ba_pass = int(counts.get("bundle_audits_pass", sum(1 for b in baudits if b.get("overall_pass"))))
+        ba_fail = int(counts.get("bundle_audits_fail", max(0, ba_tot - ba_pass)))
+        bt_obj = fleet.get("bundle_tree_audit") if isinstance(fleet.get("bundle_tree_audit"), dict) else None
+        bt_ver = str(bt_obj.get("verdict") or "").upper() if (bt_obj and bt_obj.get("verdict")) else None
+
         raw_breaches = sum(len(s.get("safety_breaches") or []) for s in subs)
         saf_ok = bool(fleet.get("safety_invariants_ok", raw_breaches == 0))
         breach_cnt = raw_breaches if raw_breaches > 0 else (0 if saf_ok else 1)
@@ -2325,7 +2388,7 @@ def build_fleet_trend_ledger(
         if prev_row is None:
             if breach_cnt > 0 or not saf_ok:
                 t_status = "BREACH"
-            elif verdict == "FAIL" or cb_ver in ("FAIL", "REGRESSED"):
+            elif verdict == "FAIL" or cb_ver in ("FAIL", "REGRESSED") or ba_fail > 0 or bt_ver == "FAIL":
                 t_status = "FAIL"
             else:
                 t_status = "BASELINE"
@@ -2336,6 +2399,9 @@ def build_fleet_trend_ledger(
                 st_rank.get(verdict, 0) < st_rank.get(str(prev_row["verdict"]), 0)
                 or sub_fail > int(prev_row["subsystems_fail"])
                 or a_pass < int(prev_row["assertions_passed"])
+                or ba_fail > 0
+                or bt_ver == "FAIL"
+                or (int(prev_row["bundle_audits_pass"]) > 0 and ba_pass < int(prev_row["bundle_audits_pass"]))
                 or cb_ver in ("FAIL", "REGRESSED")
                 or (par_delta is not None and par_delta < -abs(max_parity_drop))
             ):
@@ -2344,6 +2410,7 @@ def build_fleet_trend_ledger(
                 st_rank.get(verdict, 0) > st_rank.get(str(prev_row["verdict"]), 0)
                 or a_pass > int(prev_row["assertions_passed"])
                 or sub_pass > int(prev_row["subsystems_pass"])
+                or ba_pass > int(prev_row["bundle_audits_pass"])
                 or (par_delta is not None and par_delta >= 0.15)
             ):
                 t_status = "IMPROVED"
@@ -2366,6 +2433,10 @@ def build_fleet_trend_ledger(
             "diffs_pass": d_pass,
             "diffs_total": d_tot,
             "diffs_regressed": d_reg,
+            "bundle_audits_pass": ba_pass,
+            "bundle_audits_total": ba_tot,
+            "bundle_audits_fail": ba_fail,
+            "bundle_tree_verdict": bt_ver,
             "safety_invariants_ok": saf_ok,
             "safety_breach_count": breach_cnt,
             "p0_critical": p0,
@@ -2410,6 +2481,7 @@ def build_fleet_trend_ledger(
     first = rows[0] if rows else None
     net_assertions = (latest["assertions_passed"] - first["assertions_passed"]) if (latest and first) else 0
     net_subsystems = (latest["subsystems_pass"] - first["subsystems_pass"]) if (latest and first) else 0
+    net_bundle_audits = (latest["bundle_audits_pass"] - first["bundle_audits_pass"]) if (latest and first) else 0
     net_parity = round(prev_par - first_par, 2) if (prev_par is not None and first_par is not None) else None
     overall_pass = bool(
         latest is not None
@@ -2434,6 +2506,11 @@ def build_fleet_trend_ledger(
         "latest_diffs_pass": latest["diffs_pass"] if latest else 0,
         "latest_diffs_total": latest["diffs_total"] if latest else 0,
         "latest_diffs_regressed": latest["diffs_regressed"] if latest else 0,
+        "latest_bundle_audits_pass": latest["bundle_audits_pass"] if latest else 0,
+        "latest_bundle_audits_total": latest["bundle_audits_total"] if latest else 0,
+        "latest_bundle_audits_fail": latest["bundle_audits_fail"] if latest else 0,
+        "net_bundle_audits_delta": net_bundle_audits,
+        "latest_bundle_tree_verdict": latest["bundle_tree_verdict"] if latest else None,
         "latest_camera_batch_verdict": latest["camera_batch_verdict"] if latest else None,
         "latest_live_com7_pass": latest["live_com7_pass"] if latest else None,
         "latest_live_com7_total": latest["live_com7_total"] if latest else None,
@@ -2471,17 +2548,22 @@ def render_fleet_trend_markdown(
         if ledger.get("best_camera_parity_10") is not None
         else "N/A"
     )
+    ba_hdr = (
+        f" | BundleAudits: `{ledger.get('latest_bundle_audits_pass', 0)}/{ledger.get('latest_bundle_audits_total', 0)}` (`{int(ledger.get('net_bundle_audits_delta') or 0):+d}` net)"
+        if ledger.get("latest_bundle_audits_total")
+        else ""
+    )
     lines = [
         f"# {title}",
         (
             f"- **Latest Gate**: {verdict} | Waves: `{ledger['total_waves']}` | "
             f"Assertions: `{ledger['latest_assertions_passed']}` (`{ledger['net_assertions_delta']:+d}` net) | "
-            f"Subsystems: `{ledger['latest_subsystems_pass']}/{ledger['latest_subsystems_total']}` (`{ledger['net_subsystems_delta']:+d}` net) | "
+            f"Subsystems: `{ledger['latest_subsystems_pass']}/{ledger['latest_subsystems_total']}` (`{ledger['net_subsystems_delta']:+d}` net){ba_hdr} | "
             f"Safety Breaches (all waves): `{ledger['total_safety_breaches_ever']}` | Best Camera ObjParity: {par_s}"
         ),
         "",
-        "| Wave | Verdict | Subsystems (Pass/Tot) | Assertions (Pass/Fail, d) | Safety | P0/P1 | Camera ObjParity/10 | CamBatch | Live COM7 | Trend |",
-        "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Wave | Verdict | Subsystems (Pass/Tot) | Assertions (Pass/Fail, d) | Diffs | Bundles | Safety | P0/P1 | Camera ObjParity/10 | CamBatch | Live COM7 | Trend |",
+        "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for r in ledger.get("rows", []):
         saf = "OK" if r["safety_invariants_ok"] else f"BREACH({r['safety_breach_count']})"
@@ -2491,6 +2573,10 @@ def render_fleet_trend_markdown(
             else (f"{r['camera_parity_10']:.2f}" if r["camera_parity_10"] is not None else "-")
         )
         cb_s = str(r.get("camera_batch_verdict") or "-")
+        df_s = f"{r.get('diffs_pass', 0)}/{r.get('diffs_total', 0)}" if r.get("diffs_total") else "-"
+        ba_s = f"{r.get('bundle_audits_pass', 0)}/{r.get('bundle_audits_total', 0)}" if r.get("bundle_audits_total") else "-"
+        if r.get("bundle_tree_verdict"):
+            ba_s = f"{ba_s} (T:{r['bundle_tree_verdict']})" if ba_s != "-" else f"T:{r['bundle_tree_verdict']}"
         lv_s = (
             f"{r['live_com7_pass']}/{r['live_com7_total']} · {r['live_com7_wall_ms']}ms (r={r['live_com7_retries']})"
             if r.get("live_com7_total") is not None
@@ -2499,10 +2585,10 @@ def render_fleet_trend_markdown(
         lines.append(
             f"| `{r['wave']}` | **{r['verdict']}** | {r['subsystems_pass']}/{r['subsystems_total']} "
             f"| {r['assertions_passed']}/{r['assertions_failed']} ({r['assertions_delta_prev']:+d}) "
-            f"| {saf} | {r['p0_critical']}/{r['p1_high']} | {cp} | {cb_s} | {lv_s} | **{r['trend_status']}** |"
+            f"| {df_s} | {ba_s} | {saf} | {r['p0_critical']}/{r['p1_high']} | {cp} | {cb_s} | {lv_s} | **{r['trend_status']}** |"
         )
     if not ledger.get("rows"):
-        lines.append("| (none) | - | 0/0 | 0/0 | - | 0/0 | - | - | - | - |")
+        lines.append("| (none) | - | 0/0 | 0/0 | - | - | - | 0/0 | - | - | - | - |")
     return "\n".join(lines) + "\n"
 
 
@@ -2618,6 +2704,62 @@ def _svg_fleet_trend_camera_parity(rows: Sequence[Dict[str, Any]]) -> str:
     return "\n".join(elems)
 
 
+def _svg_fleet_trend_diffs_and_bundles(rows: Sequence[Dict[str, Any]]) -> str:
+    """Zero-CDN inline SVG plotting Cross-Wave Diff Engines & Signed Bundle Anti-Tamper Suites across waves."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    if not rows or not any((int(r.get("diffs_total") or 0) > 0 or int(r.get("bundle_audits_total") or 0) > 0) for r in rows):
+        return ""
+    w, h = 920, 210
+    pad_l, pad_r, pad_t, pad_b = 58, 36, 26, 44
+    pw = w - pad_l - pad_r
+    ph = h - pad_t - pad_b
+    n = len(rows)
+    y_top = max(
+        4,
+        max(max(int(r.get("diffs_total") or 0), int(r.get("bundle_audits_total") or 0)) for r in rows) + 2,
+    )
+
+    def _x(i: int) -> float:
+        return pad_l + (pw * 0.5 if n == 1 else (pw * i / float(n - 1)))
+
+    def _y(val: float) -> float:
+        return pad_t + ph * (1.0 - max(0.0, min(1.0, val / float(y_top))))
+
+    elems: List[str] = [
+        f"<svg viewBox='0 0 {w} {h}' style='width:100%;max-width:{w}px;height:auto;display:block;' role='img' aria-label='Diff engines and signed bundle anti-tamper coverage evolution'>",
+        f"<rect x='0' y='0' width='{w}' height='{h}' rx='8' fill='#0f172a'/>",
+    ]
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        gy = pad_t + ph * (1.0 - frac)
+        elems.append(f"<line x1='{pad_l}' y1='{gy:.1f}' x2='{w - pad_r}' y2='{gy:.1f}' stroke='#1e293b' stroke-width='1'/>")
+        elems.append(f"<text x='{pad_l - 8}' y='{gy + 4:.1f}' fill='#94a3b8' font-size='11' text-anchor='end'>{int(round(y_top * frac))}</text>")
+
+    pts_d = [f"{_x(i):.1f},{_y(int(r.get('diffs_pass') or 0)):.1f}" for i, r in enumerate(rows)]
+    pts_b = [f"{_x(i):.1f},{_y(int(r.get('bundle_audits_pass') or 0)):.1f}" for i, r in enumerate(rows)]
+    if n >= 2:
+        elems.append(f"<polyline fill='none' stroke='#a78bfa' stroke-width='2.4' points='{' '.join(pts_d)}'/>")
+        elems.append(f"<polyline fill='none' stroke='#2dd4bf' stroke-width='2.4' stroke-dasharray='5,3' points='{' '.join(pts_b)}'/>")
+    for i, r in enumerate(rows):
+        cx = _x(i)
+        dp = int(r.get("diffs_pass") or 0)
+        bp = int(r.get("bundle_audits_pass") or 0)
+        yd = _y(dp)
+        yb = _y(bp)
+        elems.append(f"<circle cx='{cx:.1f}' cy='{yd:.1f}' r='4' fill='#a78bfa'/>")
+        if dp > 0:
+            elems.append(f"<text x='{cx:.1f}' y='{yd - 8:.1f}' fill='#ddd6fe' font-size='10' text-anchor='middle'>{dp}</text>")
+        elems.append(f"<circle cx='{cx:.1f}' cy='{yb:.1f}' r='4' fill='#2dd4bf'/>")
+        if bp > 0:
+            elems.append(f"<text x='{cx:.1f}' y='{yb + 13:.1f}' fill='#99f6e4' font-size='10' text-anchor='middle'>{bp}</text>")
+        lbl = str(r["wave"])
+        short_lbl = lbl if len(lbl) <= 14 else (lbl[:12] + "..")
+        elems.append(f"<text x='{cx:.1f}' y='{h - 12}' fill='#94a3b8' font-size='10.5' text-anchor='middle'>{esc(short_lbl)}</text>")
+    elems.append(f"<text x='{pad_l}' y='16' fill='#a78bfa' font-size='11' font-weight='700'>&#9632; Cross-Wave Diff Engines Passing</text>")
+    elems.append(f"<text x='{pad_l + 245}' y='16' fill='#2dd4bf' font-size='11' font-weight='700'>&#9632; Signed Bundle Anti-Tamper Suites Passing</text>")
+    elems.append("</svg>")
+    return "\n".join(elems)
+
+
 def render_fleet_trend_html(
     ledger: Dict[str, Any],
     title: str = "NX789J Multi-Wave Fleet Evolution Dashboard",
@@ -2657,11 +2799,19 @@ def render_fleet_trend_html(
             if r.get("live_com7_total") is not None
             else "-"
         )
+        df_cell = f"{int(r.get('diffs_pass') or 0)}/{int(r.get('diffs_total') or 0)}" if r.get("diffs_total") else "-"
+        ba_txt = f"{int(r.get('bundle_audits_pass') or 0)}/{int(r.get('bundle_audits_total') or 0)}" if r.get("bundle_audits_total") else "-"
+        if r.get("bundle_tree_verdict"):
+            ba_txt = f"{ba_txt} (T:{r['bundle_tree_verdict']})" if ba_txt != "-" else f"T:{r['bundle_tree_verdict']}"
+        ba_cls = "pill-fail" if (int(r.get("bundle_audits_fail") or 0) > 0 or r.get("bundle_tree_verdict") == "FAIL") else "pill-ok"
+        ba_cell = f"<span class='pill {ba_cls}'>{esc(ba_txt)}</span>" if ba_txt != "-" else "-"
         tr_rows.append(
             f"<tr><td><code>{esc(r['wave'])}</code></td>"
             f"<td><span class='pill {vcls}'>{esc(r['verdict'])}</span></td>"
             f"<td>{r['subsystems_pass']} / {r['subsystems_total']}</td>"
             f"<td><b>{r['assertions_passed']}</b> / {r['assertions_failed']} ({r['assertions_delta_prev']:+d})</td>"
+            f"<td>{esc(df_cell)}</td>"
+            f"<td>{ba_cell}</td>"
             f"<td>{saf}</td>"
             f"<td>{r['p0_critical']} / {r['p1_high']}</td>"
             f"<td>{esc(cp_s)}</td>"
@@ -2670,7 +2820,7 @@ def render_fleet_trend_html(
             f"<td><span class='pill {pcls}'>{esc(ts)}</span></td></tr>"
         )
     if not tr_rows:
-        tr_rows.append("<tr><td colspan='10' class='empty-note'>No fleet snapshots loaded.</td></tr>")
+        tr_rows.append("<tr><td colspan='12' class='empty-note'>No fleet snapshots loaded.</td></tr>")
 
     cov_rows = []
     for c in cov:
@@ -2685,7 +2835,9 @@ def render_fleet_trend_html(
         )
 
     svg_main = _svg_fleet_trend_assertions_and_subsystems(rows)
+    svg_db = _svg_fleet_trend_diffs_and_bundles(rows)
     svg_cam = _svg_fleet_trend_camera_parity(rows)
+    db_card = f"<section class='card'><h2>Cross-Wave Diff Engines &amp; Signed Bundle Anti-Tamper Coverage</h2>{svg_db}</section>\n" if svg_db else ""
     cam_card = f"<section class='card'><h2>Camera ObjParity / 10 Wave Progression</h2>{svg_cam}</section>\n" if svg_cam else ""
 
     css = (
@@ -2706,6 +2858,15 @@ def render_fleet_trend_html(
         ".empty-note{color:#94a3b8;text-align:center;padding:12px;}footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:18px;}"
     )
     saf_cls = "kpi-ok" if ledger["total_safety_breaches_ever"] == 0 else "kpi-bad"
+    ba_kpi_card = ""
+    if ledger.get("latest_bundle_audits_total") or ledger.get("latest_diffs_total"):
+        ba_kcls = "kpi-ok" if int(ledger.get("latest_bundle_audits_fail") or 0) == 0 else "kpi-bad"
+        ba_kpi_card = (
+            f"<div class=\"kpi {ba_kcls}\"><div class=\"kpi-lbl\">Diffs &amp; Signed Bundle Audits</div>"
+            f"<div class=\"kpi-val\">{int(ledger.get('latest_diffs_pass') or 0)}/{int(ledger.get('latest_diffs_total') or 0)} &middot; "
+            f"{int(ledger.get('latest_bundle_audits_pass') or 0)}/{int(ledger.get('latest_bundle_audits_total') or 0)}</div>"
+            f"<div class=\"kpi-sub\">Bundle audits net: {int(ledger.get('net_bundle_audits_delta') or 0):+d}</div></div>"
+        )
 
     return (
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
@@ -2718,11 +2879,13 @@ def render_fleet_trend_html(
         f"<div class=\"kpi\"><div class=\"kpi-lbl\">Subsystems Passing</div><div class=\"kpi-val\">{ledger['latest_subsystems_pass']} / {ledger['latest_subsystems_total']}</div><div class=\"kpi-sub\">Net delta: {ledger['net_subsystems_delta']:+d} subsystems</div></div>"
         f"<div class=\"kpi {saf_cls}\"><div class=\"kpi-lbl\">Safety Breaches (All Waves)</div><div class=\"kpi-val\">{ledger['total_safety_breaches_ever']}</div><div class=\"kpi-sub\">RO / Zero-PII / Zero-LUN5 / Slot-B</div></div>"
         f"<div class=\"kpi\"><div class=\"kpi-lbl\">Best Camera ObjParity</div><div class=\"kpi-val\">{esc(par_kpi)}</div><div class=\"kpi-sub\">{esc(par_sub)}</div></div>"
-        "</div>\n"
+        + ba_kpi_card
+        + "</div>\n"
         f"<section class=\"card\"><h2>Assertions &amp; Passing Subsystems Timeline</h2>{svg_main}</section>\n"
+        + db_card
         + cam_card
         + "<section class=\"card\"><h2>Wave-by-Wave Fleet Ledger</h2><div class=\"tbl-wrap\"><table>"
-        + "<thead><tr><th>Wave</th><th>Verdict</th><th>Subsystems</th><th>Assertions (P/F, d)</th><th>Safety</th><th>P0/P1</th><th>Camera ObjParity</th><th>CamBatch</th><th>Live COM7</th><th>Trend</th></tr></thead>"
+        + "<thead><tr><th>Wave</th><th>Verdict</th><th>Subsystems</th><th>Assertions (P/F, d)</th><th>Diffs</th><th>Bundles</th><th>Safety</th><th>P0/P1</th><th>Camera ObjParity</th><th>CamBatch</th><th>Live COM7</th><th>Trend</th></tr></thead>"
         + "<tbody>" + "\n".join(tr_rows) + "</tbody></table></div></section>\n"
         + "<section class=\"card\"><h2>Per-Subsystem Coverage Evolution</h2><div class=\"tbl-wrap\"><table>"
         + "<thead><tr><th>Subsystem</th><th>Wave Span</th><th>Assertions (First &rarr; Latest)</th><th>Latest Status</th></tr></thead>"
