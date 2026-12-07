@@ -54,6 +54,7 @@
 #define MTP_IN_OFFSET     0x38000u
 #define MTP_EP_BYTES      USB_MTP_BULK_DMA_BYTES
 #define TX_BYTES DWC3_TX_BYTES
+#define TX_MASK  (TX_BYTES - 1u)
 #define DATA_RX_MASK (DWC3_DATA_RX_BYTES - 1u)
 #define DATA_TX_MASK (DWC3_DATA_TX_BYTES - 1u)
 #define COMMAND_POLLS 10000u
@@ -121,6 +122,7 @@ struct dwc3 {
 _Static_assert(sizeof(struct dwc3) <= DWC3_CONTEXT_BYTES,
                "DWC3 context exceeds the public storage budget");
 _Static_assert(EP_COUNT * 64u <= BUFFER_OFFSET - TRB_OFFSET, "TRB region too small for EP_COUNT");
+_Static_assert((TX_BYTES & (TX_BYTES - 1u)) == 0, "TX_BYTES must be pow2");
 _Static_assert((DWC3_DATA_RX_BYTES & (DWC3_DATA_RX_BYTES - 1u)) == 0, "DATA_RX must be pow2");
 _Static_assert((DWC3_DATA_TX_BYTES & (DWC3_DATA_TX_BYTES - 1u)) == 0, "DATA_TX must be pow2");
 _Static_assert(DATA_IN_OFFSET + DATA_EP_BYTES <= NCM_NOTIFY_OFFSET, "COM7/NCM DMA overlap");
@@ -1170,14 +1172,20 @@ static int control_complete(struct dwc3 *d, unsigned ep, uint32_t residual)
 }
 static int pump(struct dwc3 *d)
 {
-    uint32_t n, i;
+    uint32_t n;
     if (!d->configured) return 0;
-    /* Port 0 (Console + SXNU1): unchanged behavior */
+    /* Port 0 (Console + SXNU1): unchanged behavior, 8B linear ring copy */
     if (!d->active[EP_OUT] && transfer(d, EP_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
     if (d->dtr && !d->active[EP_IN]) {
         n = d->tx_used < EP_BUFFER_BYTES ? d->tx_used : EP_BUFFER_BYTES;
         if (n || d->zlp_pending) {
-            for (i = 0; i < n; i++) buffer(d, EP_IN)[i] = d->tx[(d->tx_tail + i) % TX_BYTES];
+            if (n) {
+                uint8_t *dst = buffer(d, EP_IN);
+                uint32_t first = TX_BYTES - d->tx_tail;
+                if (first > n) first = n;
+                copy(dst, d->tx + d->tx_tail, first);
+                if (n > first) copy(dst + first, d->tx, n - first);
+            }
             if (transfer(d, EP_IN, DWC3_TRBCTL_NORMAL, n)) return -4;
             d->in_length = n;
         }
@@ -1952,11 +1960,18 @@ int dwc3_poll(struct dwc3 *d, unsigned budget)
 size_t dwc3_queue(struct dwc3 *d, const void *bytes, size_t count)
 {
     const uint8_t *p = bytes;
-    size_t n = count, i;
+    size_t avail, n, first;
     if (!d || !d->initialized || !bytes) return 0;
-    if (n > TX_BYTES - d->tx_used) n = TX_BYTES - d->tx_used;
-    for (i = 0; i < n; i++) { d->tx[d->tx_head] = p[i]; d->tx_head = (d->tx_head + 1) % TX_BYTES; }
-    d->tx_used += (uint32_t)n;
+    avail = TX_BYTES - d->tx_used;
+    n = count < avail ? count : avail;
+    if (n) {
+        first = TX_BYTES - d->tx_head;
+        if (first > n) first = n;
+        copy(d->tx + d->tx_head, p, first);
+        if (n > first) copy(d->tx, p + first, n - first);
+        d->tx_head = (d->tx_head + (uint32_t)n) & TX_MASK;
+        d->tx_used += (uint32_t)n;
+    }
     d->dropped += count - n;
     return n;
 }

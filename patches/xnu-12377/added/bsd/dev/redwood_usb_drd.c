@@ -590,6 +590,47 @@ rwdrd_set_policy(struct rwdrd_ctx *ctx, enum rwdrd_role policy)
 	return rwdrd_eval_auto_role(ctx);
 }
 
+bool
+rwdrd_should_sync_ucsi_ro(bool ro_synced, int prev_online, int usb_online,
+                          int prev_scope, int usb_scope, uint32_t read_count)
+{
+	/* Initial boot one-shot sync OR any real hotplug / role-scope edge triggers one
+	 * read-only UCSI_READ_BUF refresh (0 PMIC writes, 0 periodic timers/wakeups). */
+	if (!ro_synced && read_count == 0u) {
+		return true;
+	}
+	return (prev_online != usb_online) || (prev_scope != usb_scope);
+}
+
+void
+rwdrd_quiesce_ctx(struct rwdrd_ctx *ctx)
+{
+	if (ctx == NULL) {
+		return;
+	}
+	ctx->policy_mode = RWDRD_ROLE_DEVICE;
+	ctx->drp_host_streak = 0u;
+	ctx->ucsi_pending_cmd = 0u;
+	ctx->drp_reserved[0] = 0u;
+	if (ctx->current_role == RWDRD_ROLE_HOST || ctx->host_active || ctx->qscratch_vbus_saved) {
+		if (ctx->ops.dwc3_rd32 != NULL && ctx->ops.dwc3_wr32 != NULL) {
+			dwc3_ensure_no_usb2_lpm(ctx);
+			dwc3_set_prtcap(ctx, RWDRD_GCTL_PRTCAP_DEVICE);
+		}
+		if (ctx->qscratch_vbus_saved &&
+		    ctx->ops.qscratch_rd32 != NULL && ctx->ops.qscratch_wr32 != NULL) {
+			uint32_t cur = ctx->ops.qscratch_rd32(ctx->ops.cookie, RWDRD_QSCRATCH_HS_PHY_CTRL);
+			uint32_t restored = (cur & ~RWDRD_QSCRATCH_VBUS_VALID) |
+			                    (ctx->saved_qscratch_vbus & RWDRD_QSCRATCH_VBUS_VALID);
+			ctx->ops.qscratch_wr32(ctx->ops.cookie, RWDRD_QSCRATCH_HS_PHY_CTRL, restored);
+			ctx->qscratch_vbus_saved = false;
+		}
+		ctx->host_active = false;
+		ctx->device_suspended = false;
+		ctx->current_role = RWDRD_ROLE_DEVICE;
+	}
+}
+
 void
 rwdrd_snapshot_status(struct rwdrd_ctx *ctx, struct rwdrd_status *out)
 {
@@ -1418,8 +1459,9 @@ redwood_usb_drd_on_battmgr(int usb_scope, int cc_orient, int usb_online)
 	rwdrd_kern.battmgr_scope = usb_scope;
 	rwdrd_kern.battmgr_cc_orient = cc_orient;
 	rwdrd_kern.battmgr_online = usb_online;
-	if ((!drd_ucsi_ro_synced || (prev_online == 0 && usb_online != 0) || prev_scope != usb_scope) &&
-	    rwdrd_kern.ucsi.read_count == 0u && redwood_adsp_pmic_glink_is_open()) {
+	if (rwdrd_should_sync_ucsi_ro(drd_ucsi_ro_synced, prev_online, usb_online,
+	    prev_scope, usb_scope, rwdrd_kern.ucsi.read_count) &&
+	    redwood_adsp_pmic_glink_is_open()) {
 		drd_ucsi_ro_synced = true;
 		do_ucsi_ro_sync = true;
 	}
@@ -1800,22 +1842,10 @@ redwood_usb_drd_quiesce(void)
 		return;
 	}
 	redwood_adsp_pmic_glink_set_usbc_rx(NULL);
-	rwdrd_kern.policy_mode = RWDRD_ROLE_DEVICE;
-	rwdrd_kern.drp_host_streak = 0u;
-	if (rwdrd_kern.current_role == RWDRD_ROLE_HOST) {
+	drd_ucsi_ro_synced = false;
+	if (rwdrd_kern.current_role == RWDRD_ROLE_HOST || rwdrd_kern.host_active) {
 		redwood_xhci_kernel_quiesce();
-		if (drd_dwc3_va != 0) {
-			uint32_t g2 = kmmio_rd(drd_dwc3_va + RWDRD_DWC3_GUSB2PHYCFG0);
-			uint32_t bad = RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
-			if ((g2 & bad) != 0u) {
-				kmmio_wr(drd_dwc3_va + RWDRD_DWC3_GUSB2PHYCFG0, g2 & ~bad);
-			}
-			uint32_t gctl = kmmio_rd(drd_dwc3_va + RWDRD_DWC3_GCTL);
-			kmmio_wr(drd_dwc3_va + RWDRD_DWC3_GCTL,
-			    (gctl & ~RWDRD_GCTL_PRTCAP_MASK) | RWDRD_GCTL_PRTCAP_DEVICE);
-		}
-		rwdrd_kern.host_active = false;
-		rwdrd_kern.current_role = RWDRD_ROLE_DEVICE;
 	}
+	rwdrd_quiesce_ctx(&rwdrd_kern);
 }
 #endif /* KERNEL */

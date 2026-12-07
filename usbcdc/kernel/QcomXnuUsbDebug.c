@@ -69,6 +69,10 @@ static uint8_t usb_log_bytes[SOC_USB_LOG_BUFFER_BYTES];
 static struct soc_usb_buffer usb_log_buffer = {
     .data = usb_log_bytes, .capacity = sizeof(usb_log_bytes)
 };
+static struct soc_usb_pcpu_log usb_pcpu_log;
+static uint8_t usb_pcpu_stage[SOC_USB_PCPU_FLUSH_SLICE];
+static volatile unsigned int usb_pcpu_enabled;
+static uint32_t usb_resume_epoch;
 static uint64_t usb_log_replayed, usb_log_loss_reported;
 static struct {
     struct qcom_usb_debug_status status;
@@ -230,15 +234,37 @@ static vm_offset_t io_map_irq_on(uint64_t daif, vm_offset_t phys, vm_size_t byte
 {
     return io_map_mode_irq_on(daif, phys, bytes, 0);
 }
+static size_t backlog_pending_total(void)
+{
+    size_t pending = soc_usb_buffer_pending(&usb_log_buffer);
+    if (__atomic_load_n(&usb_pcpu_enabled, __ATOMIC_ACQUIRE) != 0u) {
+        pending += soc_usb_pcpu_pending_total(&usb_pcpu_log);
+    }
+    return pending;
+}
+static void pcpu_flush_to_main_owned(size_t max_bytes)
+{
+    if (__atomic_load_n(&usb_pcpu_enabled, __ATOMIC_ACQUIRE) == 0u) return;
+    (void)soc_usb_pcpu_flush_to_main(&usb_pcpu_log, &usb_log_buffer,
+                                     usb_pcpu_stage, sizeof(usb_pcpu_stage),
+                                     max_bytes);
+}
 static size_t backlog_write(const void *bytes, size_t count)
 {
     uint64_t flags;
     size_t accepted;
-    /* No CPU-data access: console hooks may run before PE_init_kprintf.
-     * Local IRQ/FIQ masking prevents self-interruption inside the ring guard;
-     * other CPUs and recursive producers never spin waiting for this CPU. */
+    /* Before ACTIVE (e.g. early PE_init_kprintf before CPU-data init), never call
+     * cpu_number(): write directly into the main backlog on the single boot CPU.
+     * Once SMP is active, push lock-free into the calling CPU's 16 KiB SPSC ring
+     * under local DAIF mask so multi-core printf/kprintf has 0 lock contention. */
     __asm__ volatile("mrs %0, daif\nmsr daifset, #3" : "=r"(flags) :: "memory");
-    accepted = soc_usb_buffer_write(&usb_log_buffer, bytes, count);
+    if (__atomic_load_n(&usb_pcpu_enabled, __ATOMIC_ACQUIRE) != 0u) {
+        int cid = cpu_number();
+        unsigned int ucid = cid >= 0 ? (unsigned int)cid : SOC_USB_PCPU_LOG_CPUS;
+        accepted = soc_usb_pcpu_write(&usb_pcpu_log, &usb_log_buffer, ucid, bytes, count);
+    } else {
+        accepted = soc_usb_buffer_write(&usb_log_buffer, bytes, count);
+    }
     __asm__ volatile("msr daif, %0" :: "r"(flags) : "memory");
     return accepted;
 }
@@ -252,17 +278,28 @@ static void backlog_drain_owned(void)
     struct qcom_usb_screenshot_info shot_info;
     size_t free_bytes = DWC3_TX_BYTES - dwc3_queued(native.core);
     size_t reserve = qcom_usb_shot_info(&shot_info) ? (SXNU_CONTROL_REPLY_BYTES + 256u) : 0u;
+    /* Stage per-CPU lock-free rings into the 4 MiB main backlog first (sole consumer
+     * under usb_busy), then drain into DWC3 TX ring. */
+    pcpu_flush_to_main_owned(SOC_USB_LOG_DRAIN_BUDGET * 2u);
     /* usb_busy already owns DWC3 and masks local IRQ/FIQ. Only queue CPU
      * memory while the backlog guard is held; MMIO is serviced afterwards. */
-    if (free_bytes > reserve)
+    if (free_bytes > reserve) {
         usb_log_replayed += soc_usb_buffer_drain(&usb_log_buffer, backlog_sink, 0, free_bytes - reserve);
+        /* If main backlog just freed room, sweep any remaining per-CPU bytes immediately. */
+        pcpu_flush_to_main_owned(SOC_USB_LOG_DRAIN_BUDGET);
+    }
 }
 static void buffer_status_owned(void)
 {
+    size_t pcpu_pending = __atomic_load_n(&usb_pcpu_enabled, __ATOMIC_ACQUIRE) != 0u ?
+                          soc_usb_pcpu_pending_total(&usb_pcpu_log) : 0u;
+    size_t main_pending = soc_usb_buffer_pending(&usb_log_buffer);
+    size_t total_pending = main_pending + pcpu_pending;
+    size_t main_hw = __atomic_load_n(&usb_log_buffer.high_water, __ATOMIC_RELAXED);
     native.status.buffer_capacity = sizeof(usb_log_bytes);
-    native.status.buffer_pending = soc_usb_buffer_pending(&usb_log_buffer);
-    native.status.buffer_high_water = __atomic_load_n(&usb_log_buffer.high_water, __ATOMIC_RELAXED);
-    native.status.buffer_accepted = __atomic_load_n(&usb_log_buffer.accepted, __ATOMIC_RELAXED);
+    native.status.buffer_pending = total_pending;
+    native.status.buffer_high_water = total_pending > main_hw ? total_pending : main_hw;
+    native.status.buffer_accepted = __atomic_load_n(&usb_log_buffer.accepted, __ATOMIC_RELAXED) + pcpu_pending;
     native.status.buffer_overflow = __atomic_load_n(&usb_log_buffer.overflow, __ATOMIC_RELAXED);
     native.status.buffer_contended = __atomic_load_n(&usb_log_buffer.contended, __ATOMIC_RELAXED);
     native.status.buffer_replayed = usb_log_replayed;
@@ -376,7 +413,7 @@ static void loss_notice_owned(void)
     char text[160];
     size_t bytes;
     uint64_t dropped = soc_usb_buffer_dropped(&usb_log_buffer) + dwc3_dropped(native.core);
-    if (dropped == usb_log_loss_reported || soc_usb_buffer_pending(&usb_log_buffer)) return;
+    if (dropped == usb_log_loss_reported || backlog_pending_total() != 0u) return;
     bytes = loss_record(text, 0);
     if (DWC3_TX_BYTES - dwc3_queued(native.core) >= bytes &&
         dwc3_queue(native.core, text, bytes) == bytes) usb_log_loss_reported = dropped;
@@ -1306,6 +1343,7 @@ int qcom_usb_debug_init(void)
     ncm_sync_init_owned();
     mtp_sync_init_owned();
     native.status.phase = QCOM_USB_DEBUG_ACTIVE;
+    __atomic_store_n(&usb_pcpu_enabled, 1u, __ATOMIC_RELEASE);
     ret = 1;
 out:
     buffer_status_owned();
@@ -1737,7 +1775,7 @@ size_t qcom_usb_debug_write(const void *bytes, size_t count)
         if (usb_diag_enabled && native.status.phase == QCOM_USB_DEBUG_ACTIVE && dwc3_ready(native.core)) {
             uint64_t start = counter();
             unsigned int attempts = 128u;
-            while (attempts-- && (dwc3_queued(native.core) || soc_usb_buffer_pending(&usb_log_buffer)) &&
+            while (attempts-- && (dwc3_queued(native.core) || backlog_pending_total()) &&
                    counter() - start < native.status.counter_frequency / 1000u) {
                 if (!poll_owned()) break;
                 delay_us(0, 10);
@@ -1761,7 +1799,7 @@ void qcom_usb_debug_putc(char c)
     (void)backlog_write(&c, 1);
     if (__atomic_load_n(&usb_host_suspended, __ATOMIC_ACQUIRE)) return;
     if (native.status.phase != QCOM_USB_DEBUG_ACTIVE) return;
-    if (!qcom_usb_putc_should_poll(c, usb_diag_enabled, soc_usb_buffer_pending(&usb_log_buffer))) return;
+    if (!qcom_usb_putc_should_poll(c, usb_diag_enabled, backlog_pending_total())) return;
     if (!acquire(&flags)) return;
     if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) {
         if (usb_diag_enabled || !__atomic_load_n(&usb_irq_armed, __ATOMIC_ACQUIRE) ||
@@ -1771,7 +1809,7 @@ void qcom_usb_debug_putc(char c)
         if (usb_diag_enabled && native.status.phase == QCOM_USB_DEBUG_ACTIVE && dwc3_ready(native.core)) {
             uint64_t start = counter();
             unsigned int attempts = 128u;
-            while (attempts-- && (dwc3_queued(native.core) || soc_usb_buffer_pending(&usb_log_buffer)) &&
+            while (attempts-- && (dwc3_queued(native.core) || backlog_pending_total()) &&
                    counter() - start < native.status.counter_frequency / 1000u) {
                 if (!poll_owned()) break;
                 delay_us(0, 10);
@@ -1904,7 +1942,7 @@ static unsigned int service_data_pipe_owned(void)
     int rdy;
     if (!native.core_initialized) return 0;
     rdy = dwc3_data_ready(native.core);
-    gen = dwc3_data_rx_generation(native.core);
+    gen = dwc3_data_rx_generation(native.core) + usb_resume_epoch;
     __atomic_store_n(&usb_data_ready_flag, rdy ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_data_gen_cached, gen, __ATOMIC_RELEASE);
 
@@ -2189,7 +2227,7 @@ static void ncm_sync_init_owned(void)
     __atomic_store_n(&usb_ncm_speed_cached, st.speed_bps, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_ntb_max_cached, st.ntb_in_max, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_filter_cached, st.pkt_filter, __ATOMIC_RELEASE);
-    __atomic_store_n(&usb_ncm_gen_cached, st.generation, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_gen_cached, st.generation + usb_resume_epoch, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_txf_cached, st.txfifo_depth_words, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_rsn_cached, st.disable_reason, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_reqs_cached, st.setup_reqs, __ATOMIC_RELEASE);
@@ -2235,7 +2273,7 @@ static unsigned int service_ncm_pipe_owned(unsigned int *event_out)
     __atomic_store_n(&usb_ncm_speed_cached, st.speed_bps, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_ntb_max_cached, st.ntb_in_max, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_filter_cached, st.pkt_filter, __ATOMIC_RELEASE);
-    __atomic_store_n(&usb_ncm_gen_cached, st.generation, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_gen_cached, st.generation + usb_resume_epoch, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_txf_cached, st.txfifo_depth_words, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_rsn_cached, st.disable_reason, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_reqs_cached, st.setup_reqs, __ATOMIC_RELEASE);
@@ -2602,7 +2640,7 @@ static void mtp_sync_init_owned(void)
     __atomic_store_n(&usb_mtp_enabled_flag, st.enabled, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_active_flag, st.active, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_mps_cached, st.max_packet ? st.max_packet : 512u, __ATOMIC_RELEASE);
-    __atomic_store_n(&usb_mtp_gen_cached, st.generation, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_gen_cached, st.generation + usb_resume_epoch, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_cancel_seq_cached, st.cancel_seq, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_cancel_txid_cached, st.cancel_txid, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_txf_cached, st.txfifo_depth_words, __ATOMIC_RELEASE);
@@ -2628,10 +2666,11 @@ static unsigned int service_mtp_pipe_owned(unsigned int *event_out)
 {
     struct dwc3_mtp_stats st;
     unsigned int moved = 0u;
-    uint32_t prev_active, prev_gen, prev_cancel, prev_idle, flush_req, now_idle;
+    uint32_t prev_active, prev_gen, prev_cancel, prev_idle, flush_req, now_idle, cur_gen;
 
     if (!native.core_initialized) return 0u;
     dwc3_mtp_get_stats(native.core, &st);
+    cur_gen = st.generation + usb_resume_epoch;
 
     prev_active = __atomic_load_n(&usb_mtp_active_flag, __ATOMIC_RELAXED);
     prev_gen = __atomic_load_n(&usb_mtp_gen_cached, __ATOMIC_RELAXED);
@@ -2641,7 +2680,7 @@ static unsigned int service_mtp_pipe_owned(unsigned int *event_out)
     __atomic_store_n(&usb_mtp_enabled_flag, st.enabled, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_active_flag, st.active, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_mps_cached, st.max_packet ? st.max_packet : 512u, __ATOMIC_RELEASE);
-    __atomic_store_n(&usb_mtp_gen_cached, st.generation, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_gen_cached, cur_gen, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_cancel_seq_cached, st.cancel_seq, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_cancel_txid_cached, st.cancel_txid, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_txf_cached, st.txfifo_depth_words, __ATOMIC_RELEASE);
@@ -2650,16 +2689,23 @@ static unsigned int service_mtp_pipe_owned(unsigned int *event_out)
     __atomic_store_n(&usb_mtp_resets_cached, st.resets, __ATOMIC_RELAXED);
     __atomic_store_n(&usb_mtp_drops_cached, st.drops, __ATOMIC_RELAXED);
 
-    if (prev_active != st.active || prev_gen != st.generation || prev_cancel != st.cancel_seq) {
+    if (prev_active != st.active || prev_gen != cur_gen || prev_cancel != st.cancel_seq) {
         if (event_out) *event_out = 1u;
     }
 
     flush_req = __atomic_load_n(&usb_mtp_tx_flush_req, __ATOMIC_ACQUIRE);
     if (flush_req != usb_mtp_tx_flush_ack || !st.active ||
-        prev_gen != st.generation || prev_cancel != st.cancel_seq) {
+        prev_gen != cur_gen || prev_cancel != st.cancel_seq) {
         uint32_t h = __atomic_load_n(&usb_mtp_tx_spsc.head, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&usb_mtp_tx_spsc.tail, __ATOMIC_RELAXED) != h) {
             __atomic_store_n(&usb_mtp_tx_spsc.tail, h, __ATOMIC_RELEASE);
+        }
+        /* Also drop stale interrupt events across USB reset / cancel / explicit flush. */
+        if (flush_req != usb_mtp_tx_flush_ack || prev_gen != cur_gen || prev_cancel != st.cancel_seq) {
+            uint32_t eh = __atomic_load_n(&usb_mtp_ev_ring.head, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&usb_mtp_ev_ring.tail, __ATOMIC_RELAXED) != eh) {
+                __atomic_store_n(&usb_mtp_ev_ring.tail, eh, __ATOMIC_RELEASE);
+            }
         }
         __atomic_store_n(&usb_mtp_zlp_req, 0u, __ATOMIC_RELEASE);
         usb_mtp_tx_flush_ack = flush_req;
@@ -2899,7 +2945,7 @@ void qcom_usb_debug_panic_drain(void)
     if (native.core_initialized) dwc3_irq_set_mask(native.core, 1);
     {
         char *p = append_text(announcement, "\nQCOM USB PANIC pending_at_start=");
-        p = append_decimal(p, soc_usb_buffer_pending(&usb_log_buffer) + dwc3_queued(native.core));
+        p = append_decimal(p, backlog_pending_total() + dwc3_queued(native.core));
         p = append_text(p, " dropped_at_start=");
         p = append_decimal(p, soc_usb_buffer_dropped(&usb_log_buffer) + dwc3_dropped(native.core));
         p = append_text(p, " buffer_capacity=");
@@ -2917,7 +2963,7 @@ void qcom_usb_debug_panic_drain(void)
         /* End marker follows all queued bytes, and appears only after there
          * is room for the entire marker. Never partially queue it. */
         if (announced && !marker_queued && dwc3_queued(native.core) == 0 &&
-            soc_usb_buffer_pending(&usb_log_buffer) == 0) {
+            backlog_pending_total() == 0) {
             char text[160];
             size_t bytes = loss_record(text, 1);
             (void)dwc3_queue(native.core, text, bytes);
@@ -2925,7 +2971,7 @@ void qcom_usb_debug_panic_drain(void)
         }
         if (!poll_owned()) break;
         if (marker_queued && dwc3_queued(native.core) == 0 &&
-            soc_usb_buffer_pending(&usb_log_buffer) == 0) break;
+            backlog_pending_total() == 0) break;
         delay_us(0, 10);
     }
     native.deadline_active = 0;
@@ -3096,8 +3142,11 @@ int qcom_usb_debug_resume_device(void)
         release(flags);
         return 0;
     }
+    /* Advance monotonic resume epoch so COM7/NCM/MTP generations never collide across
+     * HOST -> DEVICE hot-reinit (guarantees userspace daemons observe ECONNRESET & resync). */
+    usb_resume_epoch += 0x10000u;
     __atomic_store_n(&usb_data_ready_flag, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&usb_data_gen_cached, dwc3_data_rx_generation(native.core), __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_gen_cached, dwc3_data_rx_generation(native.core) + usb_resume_epoch, __ATOMIC_RELEASE);
     ncm_sync_init_owned();
     mtp_sync_init_owned();
     /* Bounded 250 ms re-enumeration burst window so the poll worker drains USB reset/setup
@@ -3177,7 +3226,7 @@ int qcom_usb_debug_irq_arm(void)
         int pending_rx = dwc3_rx_pending(native.core) != 0u ||
                          dwc3_data_rx_pending(native.core) != 0u;
         int pending_log_tx = dwc3_ready(native.core) &&
-                             soc_usb_buffer_pending(&usb_log_buffer) != 0u;
+                             backlog_pending_total() != 0u;
         int pending_data_tx = dwc3_data_ready(native.core) &&
                               spsc_used(&usb_data_tx_spsc) != 0u;
         int pending_ncm_rx = dwc3_ncm_rx_ready(native.core) &&

@@ -177,6 +177,18 @@ def test_static_invariants() -> None:
     assert "#define DWC3_DMA_BYTES 262144u" in DWC3_H.read_text(encoding="utf-8")
     assert "#define QUSB_DOMAIN_DMA_BYTES 262144U" in DMA_DOM_H.read_text(encoding="utf-8")
 
+    # Wave 22: SIGKILL/fast-reboot hygiene in redwood_mtpd.c
+    mtpd_s = MTPD_C.read_text(encoding="utf-8")
+    for tok in (
+        "MTP_STAGING_TMP_PREFIX",
+        "mtpd_cleanup_stale_temps(",
+        "open(dev_path, O_RDWR | O_CLOEXEC)",
+        "dev_flush(&dctx);",
+        "O_EVTONLY | O_NOFOLLOW | O_CLOEXEC",
+        "fcntl(ctx->kq_fd, F_SETFD, FD_CLOEXEC)",
+    ):
+        assert tok in mtpd_s, f"Missing Wave 22 MTP resilience invariant: {tok}"
+
     # Validate LaunchDaemon plist schema
     pl = plistlib.loads(MTPD_PLIST.read_bytes())
     assert pl["Label"] == "com.redwood.mtpd"
@@ -1582,12 +1594,114 @@ static void test_wave21_mtp_superspeed_328b_and_1024b_zlp(void) {
     printf("  [2E] Wave 21 MTP SuperSpeed 328B Companion TLV + 1024B ZLP boundary + HS fallback PASS\n");
 }
 
+static void test_wave22_mtp_sigkill_atomic_upload_and_stale_tmp_cleanup(void) {
+    char tmpl[] = "/tmp/nx789j_mtp_w22_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+    char dcim[512], a100[512], dl[512], p[1024], stale1[1024], stale2[1024], good_mp4[1024];
+    snprintf(dcim, sizeof(dcim), "%s/DCIM", root);
+    snprintf(a100, sizeof(a100), "%s/DCIM/100APPLE", root);
+    snprintf(dl, sizeof(dl), "%s/Downloads", root);
+    assert(mkdir(dcim, 0755) == 0 && mkdir(a100, 0755) == 0 && mkdir(dl, 0755) == 0);
+
+    /* Plant simulated SIGKILL/fast-reboot orphan staging files + an intact existing video */
+    snprintf(stale1, sizeof(stale1), "%s/.mtpd_tmp_144_9_0", a100);
+    snprintf(stale2, sizeof(stale2), "%s/.mtpd_tmp_144_12_0", dl);
+    snprintf(good_mp4, sizeof(good_mp4), "%s/existing.mp4", dl);
+    write_file_bytes(stale1, (const uint8_t *)"HALF_PARTIAL_1", 14u);
+    write_file_bytes(stale2, (const uint8_t *)"HALF_PARTIAL_2", 14u);
+    write_file_bytes(good_mp4, (const uint8_t *)"ORIGINAL_GOOD_VIDEO_DATA", 24u);
+
+    struct mock_mtp_bus bus;
+    memset(&bus, 0, sizeof(bus));
+    bus.mps = 512u;
+    struct mtpd_transport io = {
+        .ctx = &bus, .read_fn = mock_bus_read, .write_fn = mock_bus_write,
+        .tx_sync_fn = mock_bus_tx_sync, .flush_fn = mock_bus_flush, .get_status_fn = mock_bus_status,
+    };
+    struct mtpd_ctx *ctx = (struct mtpd_ctx *)calloc(1u, sizeof(*ctx));
+    assert(ctx != NULL && mtpd_init_ctx(ctx, &io, dcim, dl, "NX789J W22") == 0);
+
+    /* 1. Startup MUST sweep stale .mtpd_tmp_* orphans while preserving real files */
+    struct stat chk;
+    assert(lstat(stale1, &chk) != 0 && lstat(stale2, &chk) != 0);
+    assert(lstat(good_mp4, &chk) == 0 && chk.st_size == 24);
+
+    /* 2. External client MUST be denied creating internal .mtpd_tmp_* staging names */
+    uint32_t sid = 1u;
+    run_cmd(ctx, &bus, MTP_OP_OPEN_SESSION, 1u, 1u, &sid, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    struct mtpd_buf oi;
+    build_objinfo(&oi, MTP_FMT_UNDEFINED, 16u, ".mtpd_tmp_evil");
+    uint32_t sp[2] = { MTP_STORAGE_DOWNLOADS, 0xFFFFFFFFu };
+    run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT_INFO, 2u, 2u, sp, oi.data, oi.len);
+    mbuf_free(&oi);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_ACCESS_DENIED);
+
+    /* 3. Interrupted overwrite of existing.mp4 (-EPIPE mid-stream) MUST preserve ORIGINAL_GOOD_VIDEO_DATA intact! */
+    build_objinfo(&oi, MTP_FMT_MP4, 65536u, "existing.mp4");
+    run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT_INFO, 3u, 2u, sp, oi.data, oi.len);
+    mbuf_free(&oi);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    {
+        uint8_t trunc_pkt[12 + 12 + 64];
+        memset(trunc_pkt, 0, sizeof(trunc_pkt));
+        wr_le32(trunc_pkt, 12u); wr_le16(trunc_pkt + 4u, MTP_CONTAINER_CMD);
+        wr_le16(trunc_pkt + 6u, MTP_OP_SEND_OBJECT); wr_le32(trunc_pkt + 8u, 4u);
+        wr_le32(trunc_pkt + 12u, 12u + 65536u); wr_le16(trunc_pkt + 16u, MTP_CONTAINER_DATA);
+        wr_le16(trunc_pkt + 18u, MTP_OP_SEND_OBJECT); wr_le32(trunc_pkt + 20u, 4u);
+        memcpy(trunc_pkt + 24u, "CORRUPTED_PARTIAL_UPLOAD", 24u);
+        bus_reset_tx(&bus); bus_set_rx(&bus, trunc_pkt, sizeof(trunc_pkt));
+        assert(mtpd_step(ctx) == -EPIPE);
+        assert(ctx->session_open == 0u);
+        int rfd = open(good_mp4, O_RDONLY);
+        assert(rfd >= 0);
+        char rbuf[32];
+        ssize_t rn = read(rfd, rbuf, sizeof(rbuf));
+        close(rfd);
+        assert(rn == 24 && memcmp(rbuf, "ORIGINAL_GOOD_VIDEO_DATA", 24u) == 0);
+    }
+
+    /* 4. Re-open session after drop and complete full atomic overwrite cleanly with 0 temp leftovers */
+    run_cmd(ctx, &bus, MTP_OP_OPEN_SESSION, 5u, 1u, &sid, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    static const uint8_t new_vid[32] = "COMPLETE_ATOMIC_NEW_VIDEO_FRAME!";
+    build_objinfo(&oi, MTP_FMT_MP4, sizeof(new_vid), "existing.mp4");
+    run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT_INFO, 6u, 2u, sp, oi.data, oi.len);
+    mbuf_free(&oi);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT, 7u, 0u, NULL, new_vid, sizeof(new_vid));
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    {
+        int rfd = open(good_mp4, O_RDONLY);
+        assert(rfd >= 0);
+        uint8_t rbuf[64];
+        ssize_t rn = read(rfd, rbuf, sizeof(rbuf));
+        close(rfd);
+        assert(rn == (ssize_t)sizeof(new_vid) && memcmp(rbuf, new_vid, sizeof(new_vid)) == 0);
+        DIR *dp = opendir(dl);
+        assert(dp != NULL);
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            assert(strncmp(de->d_name, ".mtpd_tmp_", 10u) != 0);
+        }
+        closedir(dp);
+    }
+
+    mtpd_destroy_ctx(ctx); free(ctx); bus_free(&bus);
+    unlink(good_mp4);
+    snprintf(p, sizeof(p), "%s", a100); rmdir(p);
+    rmdir(dcim); rmdir(dl); rmdir(root);
+    printf("  [2F] Wave 22 MTP SIGKILL stale temp cleanup + atomic SendObject rollback/publish PASS\n");
+}
+
 int main(void) {
     test_dwc3_mtp_composite_and_ms_os();
     test_mtpd_wpd_e2e_and_security();
     test_wave20_mtp_events_exif_rename_partial64_and_recovery();
     test_xnu_mtp_wait_guards();
     test_wave21_mtp_superspeed_328b_and_1024b_zlp();
+    test_wave22_mtp_sigkill_atomic_upload_and_stale_tmp_cleanup();
     printf("ALL_MTP_ASAN_TESTS_PASSED\n");
     return 0;
 }

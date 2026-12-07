@@ -2740,6 +2740,60 @@ test_wave21_drd_role_auto_ucsi_and_unplug_recovery(void)
 	printf("[PASS] Wave-21 DRD ROLE_AUTO UCSI DFP/UFP/Cable+UFP, stale-scope unplug & anti-thrash recovery verified\n");
 }
 
+extern bool rwdrd_should_sync_ucsi_ro(bool ro_synced, int prev_online, int usb_online,
+                                      int prev_scope, int usb_scope, uint32_t read_count);
+extern void rwdrd_quiesce_ctx(struct rwdrd_ctx *ctx);
+
+static void
+test_wave22_fast_reboot_quiesce_and_hotplug_ucsi(void)
+{
+	/* 1. Verify hotplug-edge read-only UCSI sync decision (0 redundant polls in steady state!) */
+	assert(rwdrd_should_sync_ucsi_ro(false, 0, 1, 0, 1, 0u) == true);  /* initial boot sync */
+	assert(rwdrd_should_sync_ucsi_ro(true,  1, 1, 1, 1, 1u) == false); /* steady state: 0 wakeups */
+	assert(rwdrd_should_sync_ucsi_ro(true,  1, 0, 1, 0, 1u) == true);  /* cable unplug edge */
+	assert(rwdrd_should_sync_ucsi_ro(true,  0, 1, 0, 1, 2u) == true);  /* cable replug edge even after read_count>0 */
+	assert(rwdrd_should_sync_ucsi_ro(true,  0, 0, 0, 2, 3u) == true);  /* OTG source scope edge */
+
+	/* 2. Fast-reboot quiesce while in HOST mode MUST restore QSCRATCH VBUS_VALID + clear USB2 LPM + return DEVICE */
+	struct mock_drd md;
+	memset(&md, 0, sizeof(md));
+	md.dwc3_gsnpsid = 0x3332020au;
+	md.dwc3_gctl = RWDRD_GCTL_PRTCAP_DEVICE;
+	md.dwc3_gusb2 = 0u;
+	md.qscratch_hs = RWDRD_QSCRATCH_VBUS_VALID | 0x0010u; /* preserve unrelated bits too */
+	struct rwdrd_ops ops = {
+		.cookie = &md,
+		.dwc3_rd32 = md_dwc3_rd, .dwc3_wr32 = md_dwc3_wr,
+		.qscratch_rd32 = md_qs_rd, .qscratch_wr32 = md_qs_wr,
+		.qmp_rd32 = md_qmp_rd, .qmp_wr32 = md_qmp_wr,
+		.gpio61_rd = md_g61,
+		.spmi_rptr_rd = md_spmi_rd, .spmi_rptr_wr = md_spmi_wr,
+		.glink_send = md_glink_send,
+		.suspend_device = md_susp, .resume_device = md_res,
+		.start_host = md_sh, .stop_host = md_th,
+	};
+	struct rwdrd_ctx ctx;
+	rwdrd_ctx_init(&ctx, &ops);
+	assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_HOST) == 0);
+	assert(ctx.current_role == RWDRD_ROLE_HOST && ctx.qscratch_vbus_saved);
+	assert((md.qscratch_hs & RWDRD_QSCRATCH_VBUS_VALID) == 0u);
+	/* Simulate rogue USB2 LPM bits & pending UCSI/DRP state right before abrupt crash/reboot */
+	md.dwc3_gusb2 |= RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
+	ctx.drp_host_streak = 2u;
+	ctx.drp_reserved[0] = 1u;
+	ctx.ucsi_pending_cmd = RWPD_UCSI_CMD_GET_PDOS;
+
+	rwdrd_quiesce_ctx(&ctx);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && ctx.policy_mode == RWDRD_ROLE_DEVICE);
+	assert(!ctx.host_active && !ctx.device_suspended && !ctx.qscratch_vbus_saved);
+	assert(ctx.drp_host_streak == 0u && ctx.drp_reserved[0] == 0u && ctx.ucsi_pending_cmd == 0u);
+	assert((md.dwc3_gctl & RWDRD_GCTL_PRTCAP_MASK) == RWDRD_GCTL_PRTCAP_DEVICE);
+	assert((md.dwc3_gusb2 & (RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM)) == 0u);
+	assert(md.qscratch_hs == (RWDRD_QSCRATCH_VBUS_VALID | 0x0010u));
+	assert(ctx.pd.pmic_writes == 0u);
+	printf("[PASS] Wave-22 DRD fast-reboot quiesce VBUS_VALID restore & hotplug UCSI RO sync verified\n");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
@@ -2763,6 +2817,7 @@ int main(int argc, char **argv)
 	test_wave15_50k_4thread_concurrent_sysctl_hotplug_stress();
 	test_wave20_drd_ucsi_cci_error_and_susphy_clear();
 	test_wave21_drd_role_auto_ucsi_and_unplug_recovery();
+	test_wave22_fast_reboot_quiesce_and_hotplug_ucsi();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }

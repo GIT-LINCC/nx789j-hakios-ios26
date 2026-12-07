@@ -190,6 +190,15 @@ def test_static_invariants() -> None:
     enq_fn = strip_c_comments(between(dbg_c_s, "int qcom_usb_ncm_tx_enqueue(", "size_t qcom_usb_ncm_rx_dequeue("))
     assert "usb_ncm_tx_drops_cnt" not in enq_fn, "FORBIDDEN: double-counting tx_drop inside qcom_usb_ncm_tx_enqueue"
 
+    # Wave 22: zero-contention per-CPU SPSC log staging + monotonic resume epoch + Wave-5 contract preserved
+    usbbuf_s = (REPO / "usbcdc/kernel/QcomUsbBuffer.h").read_text(encoding="utf-8")
+    assert "#define SOC_USB_BUF_SPIN_LIMIT   4096u" in usbbuf_s
+    assert "soc_usb_buffer_try_acquire(b, SOC_USB_BUF_SPIN_LIMIT)" in usbbuf_s
+    for tok in ("SOC_USB_LOG_DRAIN_SLICE", "SOC_USB_PCPU_LOG_CPUS", "soc_usb_pcpu_write", "soc_usb_pcpu_flush_to_main"):
+        assert tok in usbbuf_s, f"Missing Wave 22 buffer token in QcomUsbBuffer.h: {tok}"
+    for tok in ("backlog_pending_total", "pcpu_flush_to_main_owned", "usb_resume_epoch"):
+        assert tok in dbg_c_s, f"Missing Wave 22 token in QcomXnuUsbDebug.c: {tok}"
+
     # Phone parity plan covers all 6 items
     doc_s = PARITY_DOC.read_text(encoding="utf-8")
     for kw in ("CDC-NCM 1.0", "MTP/PTP", "usbmuxd", "SuperSpeed", "DRP", "USB-PD"):
@@ -217,6 +226,7 @@ def build_asan_harness() -> str:
 #include "Dwc3.h"
 #include "Dwc3Regs.h"
 #include "QcomSm8750Phy.h"
+#include "QcomUsbBuffer.h"
 #include "UsbCdcNcm.h"
 #include "redwood_usb_ncm.h"
 
@@ -1611,6 +1621,158 @@ static void test_wave21_superspeed_bos_fallback_and_200mb_concurrent(void) {{
     assert(dwc3_set_superspeed_mode(d, 1) == -2); /* Fail-closed when FIFO < 131w */
 }}
 
+struct w22_sink_ctx {{
+    uint8_t *out;
+    size_t   cap;
+    size_t   pos;
+    size_t   max_accept;
+    uint32_t calls;
+}};
+
+static size_t w22_partial_sink(void *cookie, const void *bytes, size_t count) {{
+    struct w22_sink_ctx *sc = (struct w22_sink_ctx *)cookie;
+    size_t take = count;
+    if (sc->max_accept && take > sc->max_accept) take = sc->max_accept;
+    if (take > sc->cap - sc->pos) take = sc->cap - sc->pos;
+    if (take) {{
+        memcpy(sc->out + sc->pos, bytes, take);
+        sc->pos += take;
+    }}
+    sc->calls++;
+    return take;
+}}
+
+static void test_wave22_dwc3_fast_tx_and_pcpu_log(void) {{
+    /* 1. Dwc3.c dwc3_queue() & pump() 8B linear wraparound copy: 128 KiB bit-exact through 16 KiB TX ring */
+    static uint8_t ctx[DWC3_CONTEXT_BYTES] __attribute__((aligned(8)));
+    static uint8_t dma[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+    struct mock_hw hw;
+    struct dwc3_platform plat = {{
+        .cookie = &hw, .read32 = hw_rd, .write32 = hw_wr,
+        .delay_us = hw_delay, .dma_sync = hw_sync, .barrier = hw_barrier,
+    }};
+    struct dwc3_identity id = {{ 0x1209u, 0x316eu, "UniXNU", "Qualcomm XNU Debug", "QcomXnuUsbDebug" }};
+    init_mock_hw(&hw, dma, 32u, 16u, 32u, 2048u);
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    struct dwc3 *d = (struct dwc3 *)(void *)ctx;
+    assert(dwc3_start(d) == 0);
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) == 1);
+    host_ctrl_out(&hw, d, 0x00, 9, 1, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 0, NULL, 0, 0); /* COM6 DTR=1 */
+    assert(dwc3_ready(d) == 1);
+
+    const size_t total_stream = 131072u;
+    uint8_t *src = (uint8_t *)malloc(total_stream);
+    uint8_t *got = (uint8_t *)malloc(total_stream);
+    assert(src != NULL && got != NULL);
+    for (size_t i = 0u; i < total_stream; i++) src[i] = (uint8_t)((i * 73u + 19u) & 0xffu);
+    static const size_t sizes[6] = {{ 1u, 7u, 13u, 509u, 2053u, 4093u }};
+    size_t tx_off = 0u, rx_off = 0u, step = 0u;
+    while (rx_off < total_stream) {{
+        while (tx_off < total_stream && (DWC3_TX_BYTES - dwc3_queued(d)) >= 4096u) {{
+            size_t want = sizes[step % 6u];
+            if (want > total_stream - tx_off) want = total_stream - tx_off;
+            assert(dwc3_queue(d, src + tx_off, want) == want);
+            tx_off += want;
+            step++;
+        }}
+        assert(dwc3_poll(d, 16) >= 0);
+        uint32_t ep5_sz = mock_trb(&hw, 5)->size & DWC3_TRB_SIZE_MASK;
+        if (ep5_sz > 0u) {{
+            assert(rx_off + ep5_sz <= total_stream);
+            /* EP5 buffer offset is BUFFER_OFFSET (8192) + 5 * 4096 = 28672 */
+            memcpy(got + rx_off, dma + 8192u + 5u * 4096u, ep5_sz);
+            rx_off += ep5_sz;
+            mock_trb(&hw, 5)->size = 0u;
+            push_depevt(&hw, 5, DWC3_DEPEVT_XFERCOMPLETE, 0);
+            assert(dwc3_poll(d, 16) >= 1);
+        }} else {{
+            /* Drain ZLP on exact 512B/4096B boundary if queued */
+            mock_trb(&hw, 5)->size = 0u;
+            push_depevt(&hw, 5, DWC3_DEPEVT_XFERCOMPLETE, 0);
+            assert(dwc3_poll(d, 16) >= 1);
+        }}
+    }}
+    assert(memcmp(src, got, total_stream) == 0 && dwc3_dropped(d) == 0u && dwc3_queued(d) == 0u);
+    assert(dwc3_stop(d) == 0);
+    free(src);
+    free(got);
+
+    /* 2. QcomUsbBuffer.h sliced 512B drain + non-pow2 capacity wrap + partial sink FIFO + stuck-lock bailout */
+    uint8_t small_ring[1000];
+    struct soc_usb_buffer sb;
+    memset(&sb, 0, sizeof(sb));
+    sb.data = small_ring;
+    sb.capacity = sizeof(small_ring);
+    uint8_t pat[1500], out_buf[1500];
+    for (size_t i = 0u; i < sizeof(pat); i++) pat[i] = (uint8_t)((i * 29u + 7u) & 0xffu);
+    assert(soc_usb_buffer_write(&sb, pat, 700u) == 700u);
+    struct w22_sink_ctx sc = {{ .out = out_buf, .cap = sizeof(out_buf), .pos = 0u, .max_accept = 137u, .calls = 0u }};
+    /* Partial sink stops cleanly after 137B and preserves exact FIFO */
+    assert(soc_usb_buffer_drain(&sb, w22_partial_sink, &sc, 4096u) == 137u);
+    assert(soc_usb_buffer_pending(&sb) == 563u);
+    /* Write 437B wrapping past non-pow2 capacity=1000 */
+    assert(soc_usb_buffer_write(&sb, pat + 700u, 437u) == 437u);
+    assert(soc_usb_buffer_pending(&sb) == 1000u && sb.overflow == 0u);
+    sc.max_accept = 0u; /* Full slice acceptance -> drains in <=512B lock slices */
+    size_t d1 = soc_usb_buffer_drain(&sb, w22_partial_sink, &sc, 4096u);
+    assert(d1 == 1000u && sc.pos == 1137u && memcmp(out_buf, pat, 1137u) == 0);
+    assert(soc_usb_buffer_pending(&sb) == 0u && sb.contended == 0u && sb.overflow == 0u);
+    /* Stuck lock must bail out bounded with zero deadlock */
+    sb.busy = 1u;
+    assert(soc_usb_buffer_write(&sb, "xyz", 3u) == 0u && sb.contended == 3u);
+    assert(soc_usb_buffer_drain(&sb, w22_partial_sink, &sc, 64u) == 0u);
+    sb.busy = 0u;
+
+    /* 3. Per-CPU SPSC staging: OOB CPU fallback, same-CPU reentrancy guard, >16 KiB burst spill, full main_buf 0 fake overflow */
+    static struct soc_usb_pcpu_log pcpu;
+    static uint8_t main_mem[65536];
+    static uint8_t stage[SOC_USB_PCPU_FLUSH_SLICE];
+    memset(&pcpu, 0, sizeof(pcpu));
+    struct soc_usb_buffer mb;
+    memset(&mb, 0, sizeof(mb));
+    mb.data = main_mem;
+    mb.capacity = sizeof(main_mem);
+
+    /* Out-of-range CPU ID falls back cleanly to main_buf */
+    assert(soc_usb_pcpu_write(&pcpu, &mb, SOC_USB_PCPU_LOG_CPUS + 3u, "OOB", 3u) == 3u);
+    assert(soc_usb_buffer_pending(&mb) == 3u && soc_usb_pcpu_pending_total(&pcpu) == 0u);
+
+    /* Same-CPU reentrancy (in_push=1) bypasses per-CPU ring cleanly without deadlock or head corruption */
+    pcpu.cpu[2].in_push = 1u;
+    assert(soc_usb_pcpu_write(&pcpu, &mb, 2u, "REENT", 5u) == 5u);
+    assert(soc_usb_buffer_pending(&mb) == 8u && soc_usb_pcpu_ring_used(&pcpu.cpu[2]) == 0u);
+    pcpu.cpu[2].in_push = 0u;
+
+    /* Burst exceeding 16 KiB per-CPU ring overflows seamlessly to main_buf (0 drops!) */
+    uint8_t burst[20000];
+    for (size_t i = 0u; i < sizeof(burst); i++) burst[i] = (uint8_t)(i & 0xffu);
+    assert(soc_usb_pcpu_write(&pcpu, &mb, 5u, burst, 16000u) == 16000u);
+    assert(soc_usb_pcpu_write(&pcpu, &mb, 5u, burst + 16000u, 4000u) == 4000u);
+    assert(soc_usb_pcpu_ring_used(&pcpu.cpu[5]) == SOC_USB_PCPU_LOG_BYTES);
+    assert(soc_usb_buffer_pending(&mb) == 8u + (20000u - SOC_USB_PCPU_LOG_BYTES));
+
+    /* Flush all per-CPU bytes to main_buf and verify zero overflow/contention */
+    while (soc_usb_pcpu_pending_total(&pcpu) > 0u) {{
+        assert(soc_usb_pcpu_flush_to_main(&pcpu, &mb, stage, sizeof(stage), 4096u) > 0u);
+    }}
+    assert(soc_usb_pcpu_pending_total(&pcpu) == 0u);
+    assert(soc_usb_buffer_pending(&mb) == 20008u && mb.overflow == 0u && mb.contended == 0u);
+
+    /* When main_buf is completely full, flush leaves bytes intact in pcpu ring with 0 false overflow! */
+    uint8_t fill[16384];
+    memset(fill, 'A', sizeof(fill));
+    while (soc_usb_buffer_pending(&mb) < mb.capacity) {{
+        size_t rem = mb.capacity - soc_usb_buffer_pending(&mb);
+        size_t w = rem > sizeof(fill) ? sizeof(fill) : rem;
+        assert(soc_usb_buffer_write(&mb, fill, w) == w);
+    }}
+    assert(soc_usb_pcpu_write(&pcpu, &mb, 1u, "KEEPME", 6u) == 6u);
+    assert(soc_usb_pcpu_flush_to_main(&pcpu, &mb, stage, sizeof(stage), 4096u) == 0u);
+    assert(soc_usb_pcpu_ring_used(&pcpu.cpu[1]) == 6u && mb.overflow == 0u && mb.contended == 0u);
+}}
+
 int main(void) {{
     test_descriptors_and_fifo_budget();
     test_ep0_protocol_ntb16_hotplug_and_com7_64mb();
@@ -1619,7 +1781,8 @@ int main(void) {{
     test_wave17b_win11_26100_fifo_and_isolation();
     test_wave20_ncm_zero_tx_drop_max_dgrams_and_ep0_guard();
     test_wave21_superspeed_bos_fallback_and_200mb_concurrent();
-    printf("    [PASS] Wave 21 USB3.x SS BOS/Fallback + 200MiB COM7+NCM Concurrent + Wave 20 NCM/DHCPv4 PASS\\n");
+    test_wave22_dwc3_fast_tx_and_pcpu_log();
+    printf("    [PASS] Wave 22 8B DWC3 TX + Per-CPU SPSC Log + Wave 21 SS BOS/200MiB + Wave 20 NCM/DHCPv4 PASS\\n");
     return 0;
 }}
 """
@@ -1636,6 +1799,7 @@ def build_tsan_harness() -> str:
 #include <stdio.h>
 #include <string.h>
 
+#include "QcomUsbBuffer.h"
 #include "UsbCdcNcm.h"
 #include "redwood_usb_ncm.h"
 
@@ -1798,6 +1962,113 @@ static void *tx_producer_thread(void *arg) {
     return NULL;
 }
 
+/* ---- Wave 22: 10-thread TSan 8-CPU Per-CPU SPSC Console Log Contention=0 Stress ---- */
+#define W22_NUM_CPUS 8u
+#define W22_BYTES_PER_CPU 25000u
+
+static struct soc_usb_pcpu_log w22_pcpu;
+static uint8_t w22_main_mem[1024u * 1024u];
+static struct soc_usb_buffer w22_main_buf;
+static uint8_t w22_stage[SOC_USB_PCPU_FLUSH_SLICE];
+static volatile uint32_t w22_prods_done;
+static volatile uint32_t w22_stop;
+static uint64_t w22_drained_bytes;
+static uint64_t w22_drained_sum;
+
+static size_t w22_tsan_sink(void *cookie, const void *bytes, size_t count) {
+    (void)cookie;
+    const uint8_t *p = (const uint8_t *)bytes;
+    uint64_t s = 0u;
+    for (size_t i = 0u; i < count; i++) s += p[i];
+    w22_drained_bytes += count;
+    w22_drained_sum += s;
+    return count;
+}
+
+static void *w22_cpu_producer(void *arg) {
+    unsigned int cid = (unsigned int)(uintptr_t)arg;
+    uint8_t tag = (uint8_t)(0x30u + cid);
+    uint8_t line[32];
+    memset(line, tag, sizeof(line));
+    size_t sent = 0u;
+    unsigned int iter = 0u;
+    while (sent < W22_BYTES_PER_CPU) {
+        /* Mix single-byte putc (80%) and 32-byte line writes (20%), matching XNU printf/oslog */
+        size_t chunk = ((iter % 5u) == 0u) ? 32u : 1u;
+        if (chunk > W22_BYTES_PER_CPU - sent) chunk = W22_BYTES_PER_CPU - sent;
+        size_t w = soc_usb_pcpu_write(&w22_pcpu, &w22_main_buf, cid, line, chunk);
+        assert(w == chunk);
+        sent += w;
+        iter++;
+    }
+    __atomic_add_fetch(&w22_prods_done, 1u, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void *w22_boot_drainer(void *arg) {
+    (void)arg;
+    for (;;) {
+        (void)soc_usb_pcpu_flush_to_main(&w22_pcpu, &w22_main_buf, w22_stage, sizeof(w22_stage), 8192u);
+        (void)soc_usb_buffer_drain(&w22_main_buf, w22_tsan_sink, NULL, 4096u);
+        if (__atomic_load_n(&w22_prods_done, __ATOMIC_ACQUIRE) >= W22_NUM_CPUS &&
+            soc_usb_pcpu_pending_total(&w22_pcpu) == 0u &&
+            soc_usb_buffer_pending(&w22_main_buf) == 0u) {
+            break;
+        }
+    }
+    __atomic_store_n(&w22_stop, 1u, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void *w22_status_observer(void *arg) {
+    (void)arg;
+    uint64_t obs = 0u;
+    while (!__atomic_load_n(&w22_stop, __ATOMIC_ACQUIRE)) {
+        obs += soc_usb_buffer_pending(&w22_main_buf);
+        obs += soc_usb_pcpu_pending_total(&w22_pcpu);
+        obs += soc_usb_buffer_dropped(&w22_main_buf);
+    }
+    (void)obs;
+    return NULL;
+}
+
+static void run_wave22_8cpu_pcpu_log_tsan(void) {
+    memset(&w22_pcpu, 0, sizeof(w22_pcpu));
+    memset(&w22_main_buf, 0, sizeof(w22_main_buf));
+    w22_main_buf.data = w22_main_mem;
+    w22_main_buf.capacity = sizeof(w22_main_mem);
+    w22_prods_done = 0u;
+    w22_stop = 0u;
+    w22_drained_bytes = 0u;
+    w22_drained_sum = 0u;
+
+    pthread_t prods[W22_NUM_CPUS], drn, obs;
+    assert(pthread_create(&drn, NULL, w22_boot_drainer, NULL) == 0);
+    assert(pthread_create(&obs, NULL, w22_status_observer, NULL) == 0);
+    for (unsigned int c = 0u; c < W22_NUM_CPUS; c++) {
+        assert(pthread_create(&prods[c], NULL, w22_cpu_producer, (void *)(uintptr_t)c) == 0);
+    }
+    for (unsigned int c = 0u; c < W22_NUM_CPUS; c++) assert(pthread_join(prods[c], NULL) == 0);
+    assert(pthread_join(drn, NULL) == 0);
+    assert(pthread_join(obs, NULL) == 0);
+
+    uint64_t exp_bytes = (uint64_t)W22_NUM_CPUS * (uint64_t)W22_BYTES_PER_CPU;
+    uint64_t exp_sum = 0u;
+    for (unsigned int c = 0u; c < W22_NUM_CPUS; c++) {
+        exp_sum += (uint64_t)(0x30u + c) * (uint64_t)W22_BYTES_PER_CPU;
+    }
+    assert(w22_main_buf.contended == 0u);
+    assert(w22_main_buf.overflow == 0u);
+    assert(w22_drained_bytes == exp_bytes);
+    assert(w22_drained_sum == exp_sum);
+    assert(soc_usb_buffer_pending(&w22_main_buf) == 0u);
+    assert(soc_usb_pcpu_pending_total(&w22_pcpu) == 0u);
+    printf("    [PASS] Wave 22 10-thread TSan 8-CPU Per-CPU SPSC log: drained=%llu contended=%llu overflow=%llu (0 races)\\n",
+           (unsigned long long)w22_drained_bytes,
+           (unsigned long long)w22_main_buf.contended,
+           (unsigned long long)w22_main_buf.overflow);
+}
+
 int main(void) {
     pthread_t th[4];
     assert(pthread_create(&th[0], NULL, worker_thread, NULL) == 0);
@@ -1809,6 +2080,7 @@ int main(void) {
            (unsigned long long)g_tx_pushed, (unsigned long long)g_tx_popped,
            (unsigned long long)g_rx_pushed, (unsigned long long)g_rx_popped);
     assert(g_tx_pushed > 0u && g_tx_pushed == g_tx_popped && g_rx_pushed == g_rx_popped);
+    run_wave22_8cpu_pcpu_log_tsan();
     return 0;
 }
 """
@@ -1844,6 +2116,7 @@ def run_dual_compiler_suites() -> None:
                 "-fno-omit-frame-pointer",
                 "-I", str(dwc3_dir),
                 "-I", str(REPO / "usbcdc/include"),
+                "-I", str(REPO / "usbcdc/kernel"),
                 "-I", str(bsd_dev_dir),
                 str(asan_c), str(DWC3_C), str(PHY_C),
                 "-o", str(out_bin),
@@ -1865,6 +2138,7 @@ def run_dual_compiler_suites() -> None:
                 "-fno-omit-frame-pointer",
                 "-pthread",
                 "-I", str(dwc3_dir),
+                "-I", str(REPO / "usbcdc/kernel"),
                 "-I", str(bsd_dev_dir),
                 str(tsan_c),
                 "-o", str(out_bin),
