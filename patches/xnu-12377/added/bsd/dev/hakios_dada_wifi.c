@@ -4295,6 +4295,68 @@ wifi_dark_leeway_us(uint32_t sleep_us, uint32_t stage, bool dark, bool coalesce)
 }
 /* ---- End pure v26 Wi-Fi dark unjoined cadence & coalescing leeway ------------------------------- */
 
+/* ---- Pure v58-w12 Wi-Fi bright deep-idle cadence & coalescing leeway (host-testable, FP_ARITH=0) */
+/*
+ * Bright-screen sustained-silence wakeup convergence (0 new boot-args, 0 active-traffic penalty):
+ *   - Active bursts & warm tail (associated quiet < 250, ~0..1.9 s since last packet) stay 100%
+ *     untouched: 150 us -> 500 us -> 1 ms -> 2 ms -> 8 ms (0 leeway).
+ *   - Any TX immediately wakes wifi_poll_event (<0.1 ms) and resets quiet = 0 -> 150 us burst;
+ *     any RX sets moved != 0 and resets quiet = 0 -> 150 us burst.
+ *   - Associated bright deep-idle (stage >= 8, !dark, !poll_custom, quiet >= 250, ~1.9 s silence):
+ *     relax 8 ms (125 Hz uncoalesced) -> 16 ms (62.5 Hz, -50% wakeups) + 4 ms coalescing leeway
+ *     (worst-case first unsolicited RX after >=1.9 s silence = 20 ms vs 100 ms DTIM beacon).
+ *   - Unjoined bright standby (stage 6..7, NOT active scan stage 5, !dark, !poll_custom, quiet >= 60):
+ *     relax 8 ms (125 Hz) -> 40 ms (25 Hz, -80% wakeups) + 8 ms coalescing leeway.
+ *   - Dark screen and custom dadawifi_pollus=N remain 100% delegated verbatim to v26.
+ */
+#define WIFI_BRIGHT_ASSOC_DEEP_QUIET    250u
+#define WIFI_BRIGHT_ASSOC_DEEP_US       16000u
+#define WIFI_BRIGHT_ASSOC_LEEWAY_US     4000u
+#define WIFI_BRIGHT_UNJOINED_QUIET      60u
+#define WIFI_BRIGHT_UNJOINED_US         40000u
+#define WIFI_BRIGHT_UNJOINED_LEEWAY_US  8000u
+
+static inline uint32_t __attribute__((unused))
+wifi_idle_sleep_us_w12(uint32_t v26_us, bool poll_custom, uint32_t stage, bool dark, uint32_t quiet)
+{
+	if (poll_custom || dark || stage < 6u) {
+		return v26_us;
+	}
+	if (stage >= 8u) {
+		if (quiet >= WIFI_BRIGHT_ASSOC_DEEP_QUIET && v26_us == 8000u) {
+			return WIFI_BRIGHT_ASSOC_DEEP_US;
+		}
+		return v26_us;
+	}
+	if (quiet >= WIFI_BRIGHT_UNJOINED_QUIET && v26_us == 8000u) {
+		return WIFI_BRIGHT_UNJOINED_US;
+	}
+	return v26_us;
+}
+
+static inline uint32_t __attribute__((unused))
+wifi_leeway_us_w12(uint32_t sleep_us, uint32_t dark_leeway_us, bool poll_custom,
+    uint32_t stage, bool dark, bool coalesce, uint32_t quiet)
+{
+	if (dark) {
+		return dark_leeway_us;
+	}
+	if (poll_custom || !coalesce || stage < 6u) {
+		return 0u;
+	}
+	if (stage >= 8u) {
+		if (quiet >= WIFI_BRIGHT_ASSOC_DEEP_QUIET && sleep_us >= WIFI_BRIGHT_ASSOC_DEEP_US) {
+			return WIFI_BRIGHT_ASSOC_LEEWAY_US;
+		}
+		return 0u;
+	}
+	if (quiet >= WIFI_BRIGHT_UNJOINED_QUIET && sleep_us >= WIFI_BRIGHT_UNJOINED_US) {
+		return WIFI_BRIGHT_UNJOINED_LEEWAY_US;
+	}
+	return 0u;
+}
+/* ---- End pure v58-w12 Wi-Fi bright deep-idle cadence & coalescing leeway ----------------------- */
+
 static int wifi_poll_event;
 static volatile uint32_t wifi_tx_wake_pending;
 
@@ -4463,8 +4525,11 @@ driver(void)
 			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 			bool coalesce = (v26_coal != 0u);
 			uint32_t base_us = wifi_idle_sleep_us(poll_custom, poll_us, nw_wifi_stats.stage, dark, quiet);
-			sleep_us_now = wifi_idle_sleep_us_v26(base_us, poll_custom, nw_wifi_stats.stage, dark, quiet, unjoined_dark_ms);
-			if (wifi_poll_wait_us(sleep_us_now, wifi_dark_leeway_us(sleep_us_now, nw_wifi_stats.stage, dark, coalesce))) {
+			uint32_t v26_us = wifi_idle_sleep_us_v26(base_us, poll_custom, nw_wifi_stats.stage, dark, quiet, unjoined_dark_ms);
+			sleep_us_now = wifi_idle_sleep_us_w12(v26_us, poll_custom, nw_wifi_stats.stage, dark, quiet);
+			uint32_t dark_lw = wifi_dark_leeway_us(sleep_us_now, nw_wifi_stats.stage, dark, coalesce);
+			uint32_t lw_us = wifi_leeway_us_w12(sleep_us_now, dark_lw, poll_custom, nw_wifi_stats.stage, dark, coalesce, quiet);
+			if (wifi_poll_wait_us(sleep_us_now, lw_us)) {
 				quiet = 0;
 			} else if (quiet < 0xfffffff0u) {
 				quiet++;

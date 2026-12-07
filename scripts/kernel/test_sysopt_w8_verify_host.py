@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -25,6 +26,8 @@ PSCI_C = REPO / "patches/xnu-12377/added/osfmk/arm64/psci_smp.c"
 IDLE_C = REPO / "patches/xnu-12377/added/osfmk/arm64/hakios_cpu_idle.c"
 CPU_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_cpu.c"
 TOUCH_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_touch.c"
+BUTTONS_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_buttons.c"
+WIFI_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wifi.c"
 FB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
 VERIFIER_PY = REPO / "scripts/kernel/verify_sysopt_live.py"
 V54_TEST_PY = REPO / "scripts/kernel/test_v54_bright_power_host.py"
@@ -55,7 +58,7 @@ def _load_module(name: str, path: Path):
 
 def gate1_static_and_lockstep() -> None:
     forbidden = b"anni" + b"bale"
-    for p in (PSCI_C, IDLE_C, CPU_C, TOUCH_C, FB_CPP, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
+    for p in (PSCI_C, IDLE_C, CPU_C, TOUCH_C, BUTTONS_C, WIFI_C, FB_CPP, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
         assert p.is_file(), f"missing file: {p}"
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
@@ -93,6 +96,28 @@ def gate1_static_and_lockstep() -> None:
     assert "nx789j_touch_sleep_w11_us(" in touch_s and "nx789j_touch_sleep_leeway_w11_us(" in touch_s
     assert "poll_us=%u" in touch_s
     assert touch_s.index("sleep_us_coalesced(") < touch_s.index("static inline uint32_t\nnx789j_touch_idle_fallback_us(")
+
+    btn_s = BUTTONS_C.read_text(encoding="utf-8")
+    btn_w12_blk = between(
+        btn_s,
+        "/* ---- Pure v58-w12 button bright-idle cadence & coalescing leeway",
+        "/* ---- End pure v58-w12 button bright-idle cadence & coalescing leeway",
+    )
+    assert "float" not in strip_c_comments(btn_w12_blk) and "double" not in strip_c_comments(btn_w12_blk)
+    assert "redwood_buttons_poll_ms(dark, active_or_pending)" in btn_s
+    assert "redwood_buttons_poll_ms_w12(" in btn_s and "redwood_buttons_leeway_ms_w12(" in btn_s
+    assert "poll_ms=%u" in btn_s
+    assert "spmi_write" not in strip_c_comments(btn_s) and "wr(rm_tlmm" not in strip_c_comments(btn_s)
+
+    wifi_s = WIFI_C.read_text(encoding="utf-8")
+    wifi_w12_blk = between(
+        wifi_s,
+        "/* ---- Pure v58-w12 Wi-Fi bright deep-idle cadence & coalescing leeway",
+        "/* ---- End pure v58-w12 Wi-Fi bright deep-idle cadence & coalescing leeway",
+    )
+    assert "float" not in strip_c_comments(wifi_w12_blk) and "double" not in strip_c_comments(wifi_w12_blk)
+    assert "wifi_idle_sleep_us(poll_custom, poll_us, nw_wifi_stats.stage, dark, quiet)" in wifi_s
+    assert "wifi_idle_sleep_us_w12(" in wifi_s and "wifi_leeway_us_w12(" in wifi_s
 
     ver = _load_module("verify_sysopt_live_w8", VERIFIER_PY)
     pack_src = PACK_PY.read_text(encoding="utf-8")
@@ -285,12 +310,13 @@ def gate3_verifier_cli_and_reports() -> None:
 
     with tempfile.TemporaryDirectory(prefix="w8_ver_cli_") as td:
         td_p = Path(td)
-        # 1. Offline fixtures: all, series-all, serial-all, diff-all
+        # 1. Offline fixtures: all, series-all, serial-all, diff-all, bundle-all
         for fx, exp_schema, min_guards in (
             ("all", "nx789j.sysopt.verify.v1", 11),
             ("series-all", "nx789j.sysopt.series.v1", 6),
             ("serial-all", "nx789j.sysopt.serial.v1", 4),
             ("diff-all", "nx789j.sysopt.diff.v1", 8),
+            ("bundle-all", "nx789j.sysopt.bundle_verify.v1", 5),
         ):
             html_p = td_p / f"{fx}.html"
             md_p = td_p / f"{fx}.md"
@@ -570,12 +596,16 @@ def gate3_verifier_cli_and_reports() -> None:
 
 
 def gate4_fleet_dashboard_contract() -> None:
-    hp = subprocess.run([sys.executable, str(VERIFIER_PY), "--help"], capture_output=True, text=True, check=True)
+    env80 = dict(os.environ)
+    env80["COLUMNS"] = "80"
+    hp = subprocess.run([sys.executable, str(VERIFIER_PY), "--help"], capture_output=True, text=True, env=env80, check=True)
     htxt = (hp.stdout or "") + "\n" + (hp.stderr or "")
     for required_flag in (
         "--offline-fixture",
         "series-all",
         "serial-all",
+        "diff-all",
+        "bundle-all",
         "--json",
         "--com7",
         "--com7-series",
@@ -588,12 +618,12 @@ def gate4_fleet_dashboard_contract() -> None:
         "--export-bundle",
         "--verify-bundle",
     ):
-        assert required_flag in htxt, f"--help missing fleet_dashboard discovery token {required_flag!r}"
+        assert required_flag in htxt, f"--help (COLUMNS=80) missing fleet_dashboard discovery token {required_flag!r}"
     assert not re.search(r"(?:^|[\s,\[])--port(?=$|[\s,\]])", htxt, re.M), (
         "--port must NOT be present so fleet_dashboard passes --com7 PORT --com7-series N"
     )
 
-    # Locate fleet_dashboard.py (either in REPO or sibling mainline checkout) and test live normalization
+    # Locate fleet_dashboard.py (either in REPO or sibling mainline checkout) and test live normalization + bundle-tree
     fd_candidates = [
         REPO / "scripts/cam_eval/fleet_dashboard.py",
         REPO.parent / "nx789j-hakios-sysopt/scripts/cam_eval/fleet_dashboard.py",
@@ -615,9 +645,18 @@ def gate4_fleet_dashboard_contract() -> None:
                 f"fleet_dashboard diff normalize failed: {dnorm}"
             )
             assert dnorm["domain"] == "sysopt" and dnorm["checks_passed"] > 0 and dnorm["checks_failed"] == 0
-        print(f"  [4/5] fleet_dashboard.py --help discovery & normalize (3/3 schemas + diff.v1) PASS ({fd_path.name})")
+        if hasattr(fd, "verify_bundle_tree"):
+            with tempfile.TemporaryDirectory(prefix="sysopt_tree_fd_") as td:
+                td_p = Path(td)
+                for fx in ("all", "series-all", "serial-all", "diff-all"):
+                    ver.export_bundle(ver.run_offline_fixture_suite(fx), td_p / f"sysopt_{fx}")
+                tres = fd.verify_bundle_tree(td_p, require_pass=True)
+                assert tres["verdict"] == "PASS" and tres["bundles_total"] == 4 and tres["checks_failed"] == 0, (
+                    f"fleet_dashboard verify_bundle_tree failed: {tres}"
+                )
+        print(f"  [4/5] fleet_dashboard.py --help (80-col), normalize (3+diff) & verify_bundle_tree (4x7=28) PASS ({fd_path.name})")
     else:
-        print("  [4/5] fleet_dashboard.py --help discovery contract PASS (fleet_dashboard.py not colocated)")
+        print("  [4/5] fleet_dashboard.py --help (80-col) discovery contract PASS (fleet_dashboard.py not colocated)")
 
 
 def gate5_coupled_50k_fuzz_asan() -> None:
@@ -636,6 +675,8 @@ def gate5_coupled_50k_fuzz_asan() -> None:
     idle = IDLE_C.read_text(encoding="utf-8")
     cpu = CPU_C.read_text(encoding="utf-8")
     touch = TOUCH_C.read_text(encoding="utf-8")
+    buttons = BUTTONS_C.read_text(encoding="utf-8")
+    wifi = WIFI_C.read_text(encoding="utf-8")
     fb = FB_CPP.read_text(encoding="utf-8")
 
     h1_blk = between(psci, "/* H1_PSCI_CL5_PURE_START */", "/* H1_PSCI_CL5_PURE_END */")
@@ -651,6 +692,36 @@ def gate5_coupled_50k_fuzz_asan() -> None:
         touch,
         "static inline uint32_t\nnx789j_touch_idle_fallback_us(",
         "\nstatic void\nnx789j_touch_thread(",
+    )
+    btn_base_blk = between(
+        buttons,
+        "/* ---- Pure button dark-poll cadence",
+        "/* ---- End pure button dark-poll cadence",
+    )
+    btn_v26_blk = between(
+        buttons,
+        "/* ---- Pure v26 button dark coalescing",
+        "/* ---- End pure v26 button dark coalescing",
+    )
+    btn_w12_blk = between(
+        buttons,
+        "/* ---- Pure v58-w12 button bright-idle cadence & coalescing leeway",
+        "/* ---- End pure v58-w12 button bright-idle cadence & coalescing leeway",
+    )
+    wifi_base_blk = between(
+        wifi,
+        "/* ---- Pure Wi-Fi driver idle poll cadence",
+        "/* ---- End Wi-Fi driver idle poll cadence",
+    )
+    wifi_v26_blk = between(
+        wifi,
+        "/* ---- Pure v26 Wi-Fi dark unjoined",
+        "/* ---- End pure v26 Wi-Fi dark unjoined",
+    )
+    wifi_w12_blk = between(
+        wifi,
+        "/* ---- Pure v58-w12 Wi-Fi bright deep-idle cadence & coalescing leeway",
+        "/* ---- End pure v58-w12 Wi-Fi bright deep-idle cadence & coalescing leeway",
     )
     vs_blk = between(fb, "/* ---- Pure VSync period helper", "/* ---- End pure VSync period helper")
     vs54_blk = between(fb, "/* ---- Pure v54 VSync idle-cadence helper", "/* ---- End pure v54 VSync idle-cadence helper")
@@ -674,6 +745,12 @@ def gate5_coupled_50k_fuzz_asan() -> None:
 {sticky_blk}
 {gov_w10_blk}
 {touch_w11_blk}
+{btn_base_blk}
+{btn_v26_blk}
+{btn_w12_blk}
+{wifi_base_blk}
+{wifi_v26_blk}
+{wifi_w12_blk}
 {vs_blk}
 {vs54_blk}
 {vs_crit_blk}
@@ -697,6 +774,7 @@ int main(void) {{
 
     uint64_t cnt_cl5_prime_lit = 0, cnt_cl5_dark = 0, cnt_c4 = 0, cnt_storm_blk = 0;
     uint64_t cnt_vs_crit = 0, cnt_vs_coal = 0, cnt_quiet_keep = 0, cnt_prime_spill = 0;
+    uint64_t cnt_btn_coal = 0, cnt_wifi_assoc_deep = 0, cnt_wifi_unjoined_deep = 0;
 
     for (uint32_t step = 0; step < 50000u; step++) {{
         /* 4 coupled regimes: 0=active 120Hz touch, 1=quiet bright idle, 2=dark standby, 3=storm + A/B overrides */
@@ -850,7 +928,69 @@ int main(void) {{
         }} else {{
             assert(t_slp == (t_poll < 6000u ? 6000u : t_poll) && t_lw == 0u);
         }}
+
+        /* 6. Coupled Wave 12 buttons bright-idle cadence & <=48 ms 2-sample confirm invariants */
+        bool btn_act = (regime == 0u && (next_u32() % 6u) == 0u) || (regime == 3u && (next_u32() % 5u) == 0u);
+        bool coal = (regime != 3u) || ((next_u32() & 1u) != 0u);
+        uint32_t b_base = redwood_buttons_poll_ms(dark, btn_act);
+        uint32_t b_dlw = redwood_buttons_dark_leeway_ms(b_base, dark, btn_act, coal);
+        uint32_t b_slp = redwood_buttons_poll_ms_w12(b_base, dark, btn_act);
+        uint32_t b_lw = redwood_buttons_leeway_ms_w12(b_slp, b_dlw, dark, btn_act, coal);
+        if (dark) {{
+            assert(b_slp == (btn_act ? 8u : 35u) && b_lw == 0u);
+        }} else if (btn_act) {{
+            assert(b_slp == 10u && b_lw == 0u);
+        }} else {{
+            assert(b_slp == 30u && b_lw == (coal ? 5u : 0u));
+            /* Worst-case 2-sample confirm = idle + leeway + active_confirm <= 45 ms < 50 ms short tap! */
+            assert(b_slp + b_lw + redwood_buttons_poll_ms_w12(redwood_buttons_poll_ms(false, true), false, true) <= 45u);
+            if (b_lw > 0u) cnt_btn_coal++;
+        }}
+
+        /* 7. Coupled Wave 12 Wi-Fi bright deep-idle cadence & coalescing invariants */
+        bool w_custom = (regime == 3u) && ((next_u32() % 9u) == 0u);
+        uint32_t w_stage = (regime == 3u) ? (5u + (next_u32() % 4u)) : ((next_u32() % 5u) == 0u ? 6u : 8u);
+        uint32_t w_quiet = (regime == 0u) ? (next_u32() % 24u)
+                         : (regime == 1u) ? (60u + (next_u32() % 400u))
+                         : (next_u32() % 500u);
+        uint32_t w_b = wifi_idle_sleep_us(w_custom, 2000u, w_stage, dark, w_quiet);
+        uint32_t w_v26 = wifi_idle_sleep_us_v26(w_b, w_custom, w_stage, dark, w_quiet, WIFI_DARK_UNJOINED_DEFAULT_MS);
+        uint32_t w_slp = wifi_idle_sleep_us_w12(w_v26, w_custom, w_stage, dark, w_quiet);
+        uint32_t w_dlw = wifi_dark_leeway_us(w_slp, w_stage, dark, coal);
+        uint32_t w_lw = wifi_leeway_us_w12(w_slp, w_dlw, w_custom, w_stage, dark, coal, w_quiet);
+        if (dark || w_custom || w_stage < 6u) {{
+            assert(w_slp == w_v26 && w_lw == (dark ? w_dlw : 0u));
+        }} else if (w_stage >= 8u) {{
+            if (w_quiet >= WIFI_BRIGHT_ASSOC_DEEP_QUIET) {{
+                assert(w_slp == 16000u && w_lw == (coal ? 4000u : 0u));
+                assert(w_slp + w_lw <= 20000u);
+                cnt_wifi_assoc_deep++;
+            }} else {{
+                assert(w_slp == w_v26 && w_lw == 0u);
+            }}
+        }} else {{
+            if (w_quiet >= WIFI_BRIGHT_UNJOINED_QUIET) {{
+                assert(w_slp == 40000u && w_lw == (coal ? 8000u : 0u));
+                cnt_wifi_unjoined_deep++;
+            }} else {{
+                assert(w_slp == w_v26 && w_lw == 0u);
+            }}
+        }}
     }}
+
+    /* Wave 12 deterministic bright-idle buttons & Wi-Fi wakeup convergence checks */
+    assert(redwood_buttons_poll_ms_w12(25u, false, false) == 30u);
+    assert(redwood_buttons_leeway_ms_w12(30u, 0u, false, false, true) == 5u);
+    assert(redwood_buttons_poll_ms_w12(25u, false, true) == 10u);
+    assert(redwood_buttons_leeway_ms_w12(10u, 0u, false, true, true) == 0u);
+    assert(30u + 5u + 10u == 45u);
+    assert(wifi_idle_sleep_us_w12(8000u, false, 8u, false, 249u) == 8000u);
+    assert(wifi_idle_sleep_us_w12(8000u, false, 8u, false, 250u) == 16000u);
+    assert(wifi_leeway_us_w12(16000u, 0u, false, 8u, false, true, 250u) == 4000u);
+    assert(wifi_idle_sleep_us_w12(8000u, false, 6u, false, 60u) == 40000u);
+    assert(wifi_leeway_us_w12(40000u, 0u, false, 6u, false, true, 60u) == 8000u);
+    assert(wifi_idle_sleep_us_w12(2000u, false, 5u, false, 999u) == 2000u); /* active scan untouched */
+    assert(wifi_idle_sleep_us_w12(8000u, true, 8u, false, 999u) == 8000u);  /* custom poll_us untouched */
 
     /* 60 s deep bright-idle GT9916 wakeup reduction: 12 ms (5000) -> 20 ms (3000, -40% vs W3 / -90% vs 2 ms) */
     assert(nx789j_touch_sleep_w11_us(2000u, false, false, true, true, 30001ULL) == 20000u);
@@ -876,12 +1016,14 @@ int main(void) {{
     assert(cnt_cl5_prime_lit > 1000u && cnt_cl5_dark > 1000u && cnt_c4 > 5000u);
     assert(cnt_storm_blk > 500u && cnt_vs_crit > 10000u && cnt_vs_coal > 15000u);
     assert(cnt_quiet_keep > 5000u && cnt_prime_spill > 10u);
-    printf("    50k coupled fuzz PASS: cl5_prime_lit=%llu cl5_dark=%llu c4=%llu storm_blk=%llu "
-           "vs_crit=%llu vs_coal=%llu quiet_keep=%llu prime_spill=%llu\\n",
+    assert(cnt_btn_coal > 10000u && cnt_wifi_assoc_deep > 5000u && cnt_wifi_unjoined_deep > 1000u);
+    printf("    50k 7-mod coupled fuzz PASS: cl5_prime_lit=%llu cl5_dark=%llu c4=%llu storm_blk=%llu "
+           "vs_crit=%llu vs_coal=%llu btn_coal=%llu wifi_assoc=%llu wifi_unjoin=%llu\\n",
            (unsigned long long)cnt_cl5_prime_lit, (unsigned long long)cnt_cl5_dark,
            (unsigned long long)cnt_c4, (unsigned long long)cnt_storm_blk,
            (unsigned long long)cnt_vs_crit, (unsigned long long)cnt_vs_coal,
-           (unsigned long long)cnt_quiet_keep, (unsigned long long)cnt_prime_spill);
+           (unsigned long long)cnt_btn_coal, (unsigned long long)cnt_wifi_assoc_deep,
+           (unsigned long long)cnt_wifi_unjoined_deep);
     return 0;
 }}
 """

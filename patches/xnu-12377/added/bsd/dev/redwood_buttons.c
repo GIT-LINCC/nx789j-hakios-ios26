@@ -690,19 +690,22 @@ sysctl_nx789j_slider_test(__unused struct sysctl_oid *oidp, __unused void *arg1,
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_slider_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_slider_test, "I", "Simulate RedMagic slider toggle (-1=live, 0=RING, 1=SILENT; silent)");
 
+static uint32_t g_buttons_last_poll_ms = 25u;
+
 static int
 sysctl_nx789j_slider_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
 	char buf[320];
 	uint64_t seq = __atomic_load_n(&rm_slider.event_seq, __ATOMIC_ACQUIRE);
+	uint32_t poll_ms = __atomic_load_n(&g_buttons_last_poll_ms, __ATOMIC_RELAXED);
 	int len = snprintf(buf, sizeof(buf),
-	    "ready=%u init=%u in198=%u in199=%u muted=%u eff_muted=%u boot_muted=%u invert=%d haptic=%d test=%d seq=%llu toggles=%u sim=%u glitches=%u taps=%u",
+	    "ready=%u init=%u in198=%u in199=%u muted=%u eff_muted=%u boot_muted=%u invert=%d haptic=%d test=%d seq=%llu toggles=%u sim=%u glitches=%u taps=%u poll_ms=%u",
 	    rm_slider.usable ? 1u : 0u, rm_slider.initialized ? 1u : 0u,
 	    rm_slider.last_in198, rm_slider.last_in199,
 	    rm_slider.muted ? 1u : 0u, rm_slider.eff_muted ? 1u : 0u, rm_slider.boot_muted ? 1u : 0u,
 	    rm_slider_invert, rm_slider_haptic, rm_slider_test, (unsigned long long)seq,
-	    rm_slider.toggles, rm_slider.sim_toggles, rm_slider.glitches, rm_slider.haptic_taps);
+	    rm_slider.toggles, rm_slider.sim_toggles, rm_slider.glitches, rm_slider.haptic_taps, poll_ms);
 
 	if (len < 0) {
 		return EINVAL;
@@ -844,6 +847,43 @@ redwood_buttons_dark_leeway_ms(uint32_t pause_ms, bool panel_dark, bool active_o
 }
 /* ---- End pure v26 button dark coalescing leeway helper ----------------------------------------- */
 
+/* ---- Pure v58-w12 button bright-idle cadence & coalescing leeway (host-testable, FP_ARITH=0) --- */
+/*
+ * Bright-screen low-load timer wakeup convergence (0 PMIC writes, 0 new boot-args):
+ *   - Dark screen (panel_dark == true): delegated verbatim to v57 dark cadence (35 ms idle /
+ *     8 ms active, 0 ms leeway -> 43 ms <= 48 ms budget for >= 50 ms short power taps).
+ *   - Bright screen (panel_dark == false):
+ *       * active_or_pending == true (key held, first edge detected, or slider debouncing):
+ *         accelerate 2nd-sample confirmation to 10 ms (0 ms leeway) vs legacy 25 ms.
+ *       * active_or_pending == false (no key held, no edge pending):
+ *         relax idle poll from 25 ms (40 Hz uncoalesced) to 30 ms (33.3 Hz, -16.7% wakeups)
+ *         with 5 ms timer coalescing leeway when coalesce == true.
+ *     Worst-case bright 2-sample confirm = 30 + 5 + 10 = 45 ms (FASTER than legacy 25 + 25 = 50 ms
+ *     and strictly <= 48 ms short-tap budget), while coalescing with VSync/touch/governor timers.
+ */
+static inline uint32_t __attribute__((unused))
+redwood_buttons_poll_ms_w12(uint32_t base_ms, bool panel_dark, bool active_or_pending)
+{
+	if (panel_dark) {
+		return base_ms;
+	}
+	return active_or_pending ? 10u : 30u;
+}
+
+static inline uint32_t __attribute__((unused))
+redwood_buttons_leeway_ms_w12(uint32_t pause_ms, uint32_t dark_leeway_ms,
+    bool panel_dark, bool active_or_pending, bool coalesce)
+{
+	if (panel_dark) {
+		return dark_leeway_ms;
+	}
+	if (!coalesce || active_or_pending || pause_ms < 30u) {
+		return 0u;
+	}
+	return 5u;
+}
+/* ---- End pure v58-w12 button bright-idle cadence & coalescing leeway --------------------------- */
+
 static int buttons_wait_ev;
 static volatile uint32_t buttons_panel_wake_pending;
 
@@ -983,8 +1023,11 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			    rm_slider.haptic_clear_pending ||
 			    (rm_slider.usable && rm_slider.cand_valid &&
 			        (!rm_slider.initialized || rm_slider.cand_muted != rm_slider.muted));
-			uint32_t pause_ms = redwood_buttons_poll_ms(dark, active_or_pending);
-			uint32_t leeway_ms = redwood_buttons_dark_leeway_ms(pause_ms, dark, active_or_pending, coalesce);
+			uint32_t base_pause_ms = redwood_buttons_poll_ms(dark, active_or_pending);
+			uint32_t base_leeway_ms = redwood_buttons_dark_leeway_ms(base_pause_ms, dark, active_or_pending, coalesce);
+			uint32_t pause_ms = redwood_buttons_poll_ms_w12(base_pause_ms, dark, active_or_pending);
+			uint32_t leeway_ms = redwood_buttons_leeway_ms_w12(pause_ms, base_leeway_ms, dark, active_or_pending, coalesce);
+			__atomic_store_n(&g_buttons_last_poll_ms, pause_ms, __ATOMIC_RELAXED);
 			buttons_wait_ms(pause_ms, leeway_ms);
 		}
 	}

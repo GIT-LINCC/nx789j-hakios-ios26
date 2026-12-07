@@ -33,8 +33,10 @@ import hashlib
 import html
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -1953,6 +1955,8 @@ def build_diff_offline_fixtures() -> dict[str, tuple[dict[str, Any], dict[str, A
 
 
 def run_offline_fixture_suite(name: str) -> dict[str, Any]:
+    if name == "bundle-all":
+        return run_bundle_all_suite()
     sfix = build_series_offline_fixtures()
     serfix = build_serial_offline_fixtures()
     dfix = build_diff_offline_fixtures()
@@ -2113,7 +2117,7 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
     guard_ok, guard_errs = run_readonly_guard_selftest()
     if name != "all":
         if name not in fixtures:
-            all_names = ", ".join(["all", "series-all", "serial-all", "diff-all", *fixtures.keys(), *sfix.keys(), *serfix.keys(), *dfix.keys()])
+            all_names = ", ".join(["all", "series-all", "serial-all", "diff-all", "bundle-all", *fixtures.keys(), *sfix.keys(), *serfix.keys(), *dfix.keys()])
             raise ValueError(f"unknown fixture {name!r}; choose from: {all_names}")
         raw_lines, _, _ = fixtures[name]
         return verify_snapshot(raw_lines, source=f"offline-fixture:{name}")
@@ -2433,6 +2437,14 @@ def export_bundle(verdict_obj: dict[str, Any], bundle_dir: Path) -> dict[str, An
         (bundle_dir / fname).write_bytes(raw)
         file_meta[fname] = {"size_bytes": len(raw), "sha256": _sha256_bytes(raw)}
 
+    safety_ok = (
+        bool(verdict_obj.get("readonly", True))
+        and bool(verdict_obj.get("zero_pii_ok", True))
+        and not bool(verdict_obj.get("lun5_touched", False))
+        and bool(verdict_obj.get("boot_b_intact", True))
+        and int(verdict_obj.get("pmic_writes", 0)) == 0
+    )
+    v_str = str(verdict_obj.get("verdict", "FAIL"))
     manifest = {
         "schema": SCHEMA_BUNDLE,
         "readonly": True,
@@ -2440,7 +2452,9 @@ def export_bundle(verdict_obj: dict[str, Any], bundle_dir: Path) -> dict[str, An
         "lun5_touched": bool(verdict_obj.get("lun5_touched", False)),
         "boot_b_intact": bool(verdict_obj.get("boot_b_intact", True)),
         "pmic_writes": int(verdict_obj.get("pmic_writes", 0)),
-        "verdict": str(verdict_obj.get("verdict", "FAIL")),
+        "safety_invariants_ok": safety_ok,
+        "verdict": v_str,
+        "overall_pass": v_str == "PASS",
         "target_schema": str(verdict_obj.get("schema", SCHEMA_VERIFY)),
         "assertions_total": int(verdict_obj.get("assertions_total", 0)),
         "files": file_meta,
@@ -2576,7 +2590,7 @@ def verify_bundle(bundle_dir: Path, *, require_pass: bool = False) -> dict[str, 
 
     # 6. Core sysopt_verdict.json contract & optional --require-pass
     vobj: dict[str, Any] | None = None
-    valid_target_schemas = {SCHEMA_VERIFY, SCHEMA_SERIES, SCHEMA_SERIAL, SCHEMA_DIFF}
+    valid_target_schemas = {SCHEMA_VERIFY, SCHEMA_SERIES, SCHEMA_SERIAL, SCHEMA_DIFF, SCHEMA_BUNDLE_VERIFY}
     try:
         vobj = json.loads(verdict_path.read_text(encoding="utf-8"))
         v_ok = (
@@ -2619,8 +2633,10 @@ def verify_bundle(bundle_dir: Path, *, require_pass: bool = False) -> dict[str, 
         "lun5_touched": False,
         "boot_b_intact": True,
         "pmic_writes": 0,
+        "safety_invariants_ok": s_ok,
         "source": f"verify-bundle:{bundle_dir}",
         "verdict": "PASS" if not failed else "FAIL",
+        "overall_pass": not failed,
         "checks_passed": passed_cnt,
         "checks_failed": len(failed),
         "checks_total": len(checks),
@@ -2631,12 +2647,148 @@ def verify_bundle(bundle_dir: Path, *, require_pass: bool = False) -> dict[str, 
     }
 
 
+def _resign_bundle_for_tamper_test(bundle_dir: Path) -> None:
+    """Recompute manifest hashes & SHA256SUMS.txt to prove LF/XSS/redline gates survive forged re-signing."""
+    man_path = bundle_dir / "bundle_manifest.json"
+    man = json.loads(man_path.read_text(encoding="utf-8"))
+    files_meta: dict[str, dict[str, Any]] = {}
+    for fname in sorted(man.get("files", {}).keys()):
+        raw = (bundle_dir / fname).read_bytes()
+        files_meta[fname] = {"size_bytes": len(raw), "sha256": _sha256_bytes(raw)}
+    man["files"] = files_meta
+    man_bytes = (json.dumps(man, indent=2, sort_keys=False) + "\n").replace("\r\n", "\n").encode("utf-8")
+    man_path.write_bytes(man_bytes)
+    sum_entries = dict(files_meta)
+    sum_entries["bundle_manifest.json"] = {"size_bytes": len(man_bytes), "sha256": _sha256_bytes(man_bytes)}
+    sha_lines = [f"{sum_entries[name]['sha256']}  {name}" for name in sorted(sum_entries.keys())]
+    (bundle_dir / "SHA256SUMS.txt").write_bytes(("\n".join(sha_lines) + "\n").encode("utf-8"))
+
+
+def run_bundle_all_suite() -> dict[str, Any]:
+    """Offline CI suite (--offline-fixture bundle-all): 4 signed-bundle round-trips + 5 anti-tamper guards."""
+    results: list[dict[str, Any]] = []
+    neg_guards: dict[str, str] = {}
+    all_ok = True
+    total_assertions = 0
+    bundles_passed = 0
+
+    with tempfile.TemporaryDirectory(prefix="sysopt_bundle_ci_") as td:
+        td_p = Path(td)
+        # 4 positive signed-bundle round-trips (4 * 7 = 28 positive checks)
+        base_all_dir: Path | None = None
+        for fx in ("all", "series-all", "serial-all", "diff-all"):
+            bdir = td_p / f"pos_{fx}"
+            verdict_obj = run_offline_fixture_suite(fx)
+            export_bundle(verdict_obj, bdir)
+            vb = verify_bundle(bdir, require_pass=True)
+            total_assertions += int(vb["assertions_total"])
+            matched = (vb["verdict"] == "PASS" and vb["checks_passed"] == 7 and vb["checks_failed"] == 0)
+            if matched:
+                bundles_passed += 1
+            else:
+                all_ok = False
+            if fx == "all":
+                base_all_dir = bdir
+            results.append({
+                "fixture": f"bundle_{fx}",
+                "expect_pass": True,
+                "expected_fail_code": None,
+                "verdict": vb["verdict"],
+                "failed_codes": vb["failed_codes"],
+                "matched": matched,
+            })
+
+        assert base_all_dir is not None
+
+        # 5 independent anti-tamper negative guards (incl. forged re-signing & FAIL require_pass)
+        def _run_neg(name: str, expected_code: str, mutate_fn: Any, *, require_pass: bool = False, src_dir: Path = base_all_dir) -> None:
+            nonlocal all_ok, total_assertions
+            tdir = td_p / name
+            shutil.copytree(src_dir, tdir)
+            mutate_fn(tdir)
+            vb = verify_bundle(tdir, require_pass=require_pass)
+            total_assertions += 1
+            matched = (vb["verdict"] == "FAIL" and expected_code in vb["failed_codes"])
+            neg_guards[name] = "CAUGHT" if matched else "MISSED"
+            if not matched:
+                all_ok = False
+            results.append({
+                "fixture": name,
+                "expect_pass": False,
+                "expected_fail_code": expected_code,
+                "verdict": vb["verdict"],
+                "failed_codes": vb["failed_codes"],
+                "matched": matched,
+            })
+
+        _run_neg(
+            "neg_tamper_1byte_payload",
+            "bundle_sha256sums_valid",
+            lambda d: (d / "sysopt_report.md").write_bytes((d / "sysopt_report.md").read_bytes() + b" "),
+        )
+        _run_neg(
+            "neg_tamper_untracked_file",
+            "bundle_zero_untracked_files",
+            lambda d: (d / "rogue.txt").write_bytes(b"untracked\n"),
+        )
+        def _mut_crlf_resign(d: Path) -> None:
+            mp = d / "sysopt_report.md"
+            mp.write_bytes(mp.read_bytes().replace(b"\n", b"\r\n"))
+            _resign_bundle_for_tamper_test(d)
+
+        _run_neg("neg_tamper_crlf_resigned", "bundle_pure_lf", _mut_crlf_resign)
+
+        def _mut_xss_resign(d: Path) -> None:
+            hp = d / "sysopt_report.html"
+            hp.write_bytes(hp.read_bytes() + b"<script src='https://evil.invalid/x.js'></script>\n")
+            _resign_bundle_for_tamper_test(d)
+
+        _run_neg("neg_tamper_xss_cdn_resigned", "bundle_html_zero_cdn_xss", _mut_xss_resign)
+
+        fail_dir = td_p / "src_fail_verdict"
+        fail_snap = build_offline_fixtures()["neg_cmdline_overflow"][0]
+        export_bundle(verify_snapshot(fail_snap, source="offline-fixture:neg_cmdline_overflow"), fail_dir)
+        _run_neg(
+            "neg_tamper_fail_verdict_require_pass",
+            "bundle_verdict_json_valid",
+            lambda _d: None,
+            require_pass=True,
+            src_dir=fail_dir,
+        )
+
+    passed_f = sum(1 for r in results if r["matched"])
+    return {
+        "schema": SCHEMA_BUNDLE_VERIFY,
+        "mode": "offline-fixture:bundle-all",
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "pmic_writes": 0,
+        "safety_invariants_ok": all_ok,
+        "source": "offline-fixture:bundle-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "bundles_passed": bundles_passed,
+        "bundles_total": 4,
+        "fixtures_passed": passed_f,
+        "fixtures_total": len(results),
+        "checks_passed": total_assertions if all_ok else passed_f,
+        "checks_failed": len(results) - passed_f,
+        "checks_total": total_assertions,
+        "assertions_total": total_assertions,
+        "failures": [f"{r['fixture']}: mismatch({r['verdict']})" for r in results if not r["matched"]],
+        "negative_guards": neg_guards,
+        "results": results,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NX789J strictly read-only iOS 26.6.2 sysopt live & CI verifier")
     ap.add_argument(
         "--offline-fixture",
         metavar="NAME",
-        help="Offline CI fixture: all, series-all, serial-all, diff-all, or name",
+        help="CI: all, series-all, serial-all, diff-all, bundle-all",
     )
     ap.add_argument(
         "--compare",
