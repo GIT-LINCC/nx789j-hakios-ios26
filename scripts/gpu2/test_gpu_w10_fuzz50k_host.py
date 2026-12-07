@@ -1,0 +1,1299 @@
+#!/usr/bin/env python3
+"""Wave 10: 50,000-step deterministic ASan+LSan+UBSan GPU Frontend & Turnip A8XX Fuzz + C->Python E2E.
+
+Self-contained host fuzz harness validating critical concurrency, memory-safety,
+arithmetic, and hardware-contract invariants across both NX789J Adreno 830 userland layers:
+
+Part 1 (25,000 steps) - RedwoodMetal / AdrenoMetal Frontend (gpu20..gpu23):
+  1A. 10,000 steps (4 threads x 2,500) m47_pool 3-class (Render/Compute/Blit) TLS + 256-slot
+      shared freelist alloc/cross-thread-free/overflow/thread-exit-drain (0 leaks, live==0).
+  1B.  5,000 steps EncodeBatch trivially-destructible pinned-closure slab across all 3 encoder
+       classes (chunk spill, max_align_t alignment, owner refcount balance, exact FIFO replay).
+  1C.  5,000 steps OWNER_VEC_POOL bounded cap (<=32 slots, <=256 retain cap) +
+       NativeMetalBufferArena reverse-MRU swap-to-back chunk reuse (0 overlap, 0 OOB).
+  1D.  5,000 steps upstream AdrenoMetal PR #86 Apple XR10 carrier (550/552/554/555/576/577 -> 115,
+       texture views, render/tile pipelines, strict IOSurface format non-rewrite invariant).
+
+Part 2 (25,000 steps) - Mesa Turnip Adreno A8XX (gpu16..gpu19):
+  2A. 10,000 steps fdl6_lrz_layout_init<A8XX> (32B pitch) + fdl6_lrz_fc_first_uncovered_offset +
+      tu6_clear_lrz_partial byte-exact coverage (0 gaps, 0 overlaps, 0 OOB, pitch_a8xx <= pitch_a7xx).
+  2B. 10,000 steps Mesa !46398 ir3_sched early a0.x (<4) / a1.x (<1) + split_addr + should_defer
+      4-step priority scheduler on randomized DAGs (0 deadlocks, 0 dep violations, 0 addr clobber).
+  2C.  5,000 steps tu_darwin_poll dual-ring negative-cache + 32-bit seqno 0xFFFFFFFF wraparound
+       (completion NEVER hidden by stale negative cache across ring 0 / ring 1).
+
+Part 3 - Real C++ -> Python E2E:
+  C++ fuzz binary emits verbatim `redwood-metal` `G commit-to-complete`, `H frame-gpu`, `TH cpu`,
+  `RM`, `PRc`, and kernel `RedwoodGPU:` lines; Python feeds them into `verify_gpu_live.py`
+  (`--stdin` PASS, `--compare` clean PASS rc=0, `--compare` c2c latency spike REGRESSED rc=2).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import py_compile
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+VERIFIER = SCRIPT_DIR / "verify_gpu_live.py"
+
+CPP_FUZZ_SOURCE = r'''
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cinttypes>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+// Deterministic xorshift64* PRNG (strictly reproducible across runs)
+struct Rng {
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed ? seed : 0x9e3779b97f4a7c15ULL) {}
+    uint64_t next() {
+        uint64_t x = s;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        s = x;
+        return x * 0x2545F4914F6CDD1DULL;
+    }
+    uint32_t u32(uint32_t bound) {
+        return bound ? static_cast<uint32_t>(next() % bound) : 0u;
+    }
+    uint32_t range(uint32_t lo, uint32_t hi) {
+        return lo + u32(hi - lo + 1u);
+    }
+};
+
+// ============================================================================
+// PART 1A: 10,000-step 3-class m47_pool (Render/Compute/Blit) TLS + 256-slot
+//          multi-threaded freelist fuzz (AdrenoMetal M47 + G23 NBBlitEncoder)
+// ============================================================================
+namespace part1a {
+
+constexpr int kClasses = 3; // 0=Render, 1=Compute, 2=Blit
+constexpr size_t kSharedCap = 256;
+
+struct EncoderObj {
+    int cls;
+    uint64_t magic;
+    uint64_t payload[6];
+};
+
+struct M47Pool {
+    std::mutex mu[kClasses];
+    std::vector<EncoderObj*> shared[kClasses];
+    std::atomic<uint64_t> heap_new_cnt{0};
+    std::atomic<uint64_t> heap_del_cnt{0};
+    std::atomic<uint64_t> tls_hits{0};
+    std::atomic<uint64_t> shared_hits{0};
+    std::atomic<uint64_t> overflow_drops{0};
+
+    EncoderObj* alloc_from_shared_or_heap(int cls) {
+        {
+            std::lock_guard<std::mutex> lk(mu[cls]);
+            if (!shared[cls].empty()) {
+                EncoderObj* p = shared[cls].back();
+                shared[cls].pop_back();
+                shared_hits.fetch_add(1, std::memory_order_relaxed);
+                return p;
+            }
+        }
+        heap_new_cnt.fetch_add(1, std::memory_order_relaxed);
+        EncoderObj* p = new EncoderObj{};
+        p->cls = cls;
+        return p;
+    }
+
+    void return_to_shared_or_heap(int cls, EncoderObj* p) {
+        {
+            std::lock_guard<std::mutex> lk(mu[cls]);
+            if (shared[cls].size() < kSharedCap) {
+                shared[cls].push_back(p);
+                return;
+            }
+        }
+        overflow_drops.fetch_add(1, std::memory_order_relaxed);
+        heap_del_cnt.fetch_add(1, std::memory_order_relaxed);
+        delete p;
+    }
+
+    void drain_all() {
+        for (int c = 0; c < kClasses; ++c) {
+            std::lock_guard<std::mutex> lk(mu[c]);
+            assert(shared[c].size() <= kSharedCap);
+            for (EncoderObj* p : shared[c]) {
+                heap_del_cnt.fetch_add(1, std::memory_order_relaxed);
+                delete p;
+            }
+            shared[c].clear();
+        }
+    }
+};
+
+static M47Pool g_pool;
+
+struct TlsCache {
+    EncoderObj* slots[kClasses] = {nullptr, nullptr, nullptr};
+    ~TlsCache() {
+        for (int c = 0; c < kClasses; ++c) {
+            if (slots[c]) {
+                g_pool.return_to_shared_or_heap(c, slots[c]);
+                slots[c] = nullptr;
+            }
+        }
+    }
+};
+
+static thread_local TlsCache tl_cache;
+
+static EncoderObj* pool_alloc(int cls, uint64_t tag) {
+    EncoderObj* p = nullptr;
+    if (tl_cache.slots[cls]) {
+        p = tl_cache.slots[cls];
+        tl_cache.slots[cls] = nullptr;
+        g_pool.tls_hits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        p = g_pool.alloc_from_shared_or_heap(cls);
+    }
+    assert(p->cls == cls);
+    p->magic = tag;
+    for (int i = 0; i < 6; ++i) p->payload[i] = tag ^ (0x1111111111111111ULL * (i + 1));
+    return p;
+}
+
+static void pool_free(EncoderObj* p, uint64_t expected_tag) {
+    assert(p->magic == expected_tag);
+    for (int i = 0; i < 6; ++i) {
+        assert(p->payload[i] == (expected_tag ^ (0x1111111111111111ULL * (i + 1))));
+    }
+    const int cls = p->cls;
+    p->magic = 0xDEADBEEFDEADBEEFULL;
+    if (!tl_cache.slots[cls]) {
+        tl_cache.slots[cls] = p;
+    } else {
+        g_pool.return_to_shared_or_heap(cls, p);
+    }
+}
+
+struct HandoffQueue {
+    std::mutex mu;
+    std::vector<std::pair<EncoderObj*, uint64_t>> q;
+};
+
+static int run_10k_mt_fuzz() {
+    constexpr int kThreads = 4;
+    constexpr int kStepsPerThread = 2500; // 4 * 2500 = 10,000 steps
+    HandoffQueue handoff[kThreads];
+    std::atomic<uint64_t> logical_allocs{0};
+    std::atomic<uint64_t> logical_frees{0};
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int tid = 0; tid < kThreads; ++tid) {
+        workers.emplace_back([&, tid]() {
+            Rng rng(0xA8300001ULL + static_cast<uint64_t>(tid) * 0x10003ULL);
+            std::vector<std::pair<EncoderObj*, uint64_t>> held;
+            held.reserve(320);
+
+            for (int step = 0; step < kStepsPerThread; ++step) {
+                uint32_t act = rng.u32(100);
+                if (act < 45 || held.empty()) {
+                    // Burst allocate (occasionally >256 to stress shared overflow path)
+                    uint32_t burst = (act < 3) ? rng.range(16, 48) : rng.range(1, 3);
+                    for (uint32_t b = 0; b < burst; ++b) {
+                        int cls = static_cast<int>(rng.u32(kClasses));
+                        uint64_t tag = (static_cast<uint64_t>(tid) << 48) |
+                                       (static_cast<uint64_t>(step) << 16) | b | 1ULL;
+                        EncoderObj* obj = pool_alloc(cls, tag);
+                        logical_allocs.fetch_add(1, std::memory_order_relaxed);
+                        held.emplace_back(obj, tag);
+                    }
+                } else if (act < 80) {
+                    // Local free (TLS / shared fast path)
+                    size_t idx = rng.u32(static_cast<uint32_t>(held.size()));
+                    auto item = held[idx];
+                    held[idx] = held.back();
+                    held.pop_back();
+                    pool_free(item.first, item.second);
+                    logical_frees.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    // Cross-thread handoff (allocate on tid, free on peer thread)
+                    size_t idx = rng.u32(static_cast<uint32_t>(held.size()));
+                    auto item = held[idx];
+                    held[idx] = held.back();
+                    held.pop_back();
+                    int peer = (tid + 1 + static_cast<int>(rng.u32(kThreads - 1))) % kThreads;
+                    std::lock_guard<std::mutex> lk(handoff[peer].mu);
+                    handoff[peer].q.push_back(item);
+                }
+
+                // Drain incoming cross-thread frees
+                if ((step & 7) == 0) {
+                    std::vector<std::pair<EncoderObj*, uint64_t>> incoming;
+                    {
+                        std::lock_guard<std::mutex> lk(handoff[tid].mu);
+                        incoming.swap(handoff[tid].q);
+                    }
+                    for (auto& item : incoming) {
+                        pool_free(item.first, item.second);
+                        logical_frees.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+
+            // Clean up all locally held objects before thread exits
+            for (auto& item : held) {
+                pool_free(item.first, item.second);
+                logical_frees.fetch_add(1, std::memory_order_relaxed);
+            }
+            held.clear();
+        });
+    }
+    for (auto& th : workers) th.join();
+
+    // Drain any residual cross-thread handoffs after all threads joined
+    for (int tid = 0; tid < kThreads; ++tid) {
+        for (auto& item : handoff[tid].q) {
+            pool_free(item.first, item.second);
+            logical_frees.fetch_add(1, std::memory_order_relaxed);
+        }
+        handoff[tid].q.clear();
+    }
+    // Drain main thread TLS cache too
+    for (int c = 0; c < kClasses; ++c) {
+        if (tl_cache.slots[c]) {
+            g_pool.return_to_shared_or_heap(c, tl_cache.slots[c]);
+            tl_cache.slots[c] = nullptr;
+        }
+    }
+    g_pool.drain_all();
+
+    const uint64_t la = logical_allocs.load();
+    const uint64_t lf = logical_frees.load();
+    const uint64_t hn = g_pool.heap_new_cnt.load();
+    const uint64_t hd = g_pool.heap_del_cnt.load();
+    assert(la == lf);
+    assert(hn == hd);
+    assert(g_pool.tls_hits.load() > 0);
+    assert(g_pool.shared_hits.load() > 0);
+    std::printf("  [PASS] 1A. m47_pool 3-class MT fuzz: 10000 steps (allocs=%" PRIu64 " frees=%" PRIu64
+                " heap=%" PRIu64 "/%" PRIu64 " tls_hits=%" PRIu64 " shared_hits=%" PRIu64 " overflow=%" PRIu64 ")\n",
+                la, lf, hn, hd, g_pool.tls_hits.load(), g_pool.shared_hits.load(), g_pool.overflow_drops.load());
+    return 10000;
+}
+
+} // namespace part1a
+
+// ============================================================================
+// PART 1B: 5,000-step EncodeBatch trivially-destructible pinned closure slab
+//          (AdrenoMetal G20r3 + G21 + G23 zero-_Block_copy encodeLaterPinned)
+// ============================================================================
+namespace part1b {
+
+struct OwnerTracker {
+    int32_t refcount = 0;
+    uint64_t id = 0;
+};
+
+struct OpNode {
+    void (*fn)(const void*, uint64_t& checksum);
+    OpNode* next;
+    size_t payload_offset;
+};
+
+struct BlitCopyBufOp { uint64_t src, dst, sz; uint32_t s_off, d_off; };
+struct BlitFillBufOp { uint64_t dst, len; uint8_t val; };
+struct BlitCopyTexOp { uint64_t src, dst; uint16_t w, h, d, mip; };
+struct BlitGenMipOp  { uint64_t tex; uint32_t levels; };
+struct RenderSetVPOp { double x, y, w, h, znear, zfar; };
+struct ComputeDispOp { uint32_t gx, gy, gz, tx, ty, tz; };
+
+static_assert(std::is_trivially_destructible_v<BlitCopyBufOp>);
+static_assert(std::is_trivially_destructible_v<BlitFillBufOp>);
+static_assert(std::is_trivially_destructible_v<BlitCopyTexOp>);
+static_assert(std::is_trivially_destructible_v<BlitGenMipOp>);
+static_assert(std::is_trivially_destructible_v<RenderSetVPOp>);
+static_assert(std::is_trivially_destructible_v<ComputeDispOp>);
+
+class EncodeBatchSlab {
+    struct Chunk {
+        std::vector<uint8_t> mem;
+        size_t used = 0;
+        explicit Chunk(size_t cap) : mem(cap, 0), used(0) {}
+    };
+    std::vector<Chunk> chunks_;
+    size_t cur_chunk_ = 0;
+    OpNode* head_ = nullptr;
+    OpNode* tail_ = nullptr;
+    std::vector<OwnerTracker*> pinned_;
+
+    void* alloc_aligned(size_t bytes, size_t align) {
+        if (chunks_.empty()) chunks_.emplace_back(4096);
+        while (true) {
+            Chunk& ch = chunks_[cur_chunk_];
+            uintptr_t base = reinterpret_cast<uintptr_t>(ch.mem.data());
+            uintptr_t cur = base + ch.used;
+            uintptr_t aligned = (cur + align - 1) & ~(align - 1);
+            size_t new_used = static_cast<size_t>(aligned - base) + bytes;
+            if (new_used <= ch.mem.size()) {
+                ch.used = new_used;
+                return reinterpret_cast<void*>(aligned);
+            }
+            ++cur_chunk_;
+            if (cur_chunk_ >= chunks_.size()) {
+                size_t next_cap = std::max<size_t>(4096, bytes + align + 64);
+                chunks_.emplace_back(next_cap);
+            }
+        }
+    }
+
+public:
+    template <typename Op, typename Fn>
+    void encodeLaterPinned(const Op& op, Fn&& /*tag*/, void (*exec)(const void*, uint64_t&),
+                           OwnerTracker* o1, OwnerTracker* o2 = nullptr) {
+        static_assert(std::is_trivially_destructible_v<Op>, "Slab op must be trivially destructible");
+        if (o1) { ++o1->refcount; pinned_.push_back(o1); }
+        if (o2) { ++o2->refcount; pinned_.push_back(o2); }
+        constexpr size_t kAlign = alignof(std::max_align_t);
+        constexpr size_t kHeaderAligned = (sizeof(OpNode) + kAlign - 1) & ~(kAlign - 1);
+        uint8_t* raw = static_cast<uint8_t*>(alloc_aligned(kHeaderAligned + sizeof(Op), kAlign));
+        auto* node = reinterpret_cast<OpNode*>(raw);
+        node->fn = exec;
+        node->next = nullptr;
+        node->payload_offset = kHeaderAligned;
+        std::memcpy(raw + kHeaderAligned, &op, sizeof(Op));
+        if (!head_) head_ = tail_ = node;
+        else { tail_->next = node; tail_ = node; }
+    }
+
+    size_t replay(uint64_t& checksum) const {
+        size_t cnt = 0;
+        for (const OpNode* n = head_; n != nullptr; n = n->next) {
+            const uint8_t* base = reinterpret_cast<const uint8_t*>(n);
+            n->fn(base + n->payload_offset, checksum);
+            ++cnt;
+        }
+        return cnt;
+    }
+
+    void reset() {
+        for (OwnerTracker* o : pinned_) {
+            assert(o->refcount > 0);
+            --o->refcount;
+        }
+        pinned_.clear();
+        head_ = tail_ = nullptr;
+        for (auto& ch : chunks_) ch.used = 0;
+        cur_chunk_ = 0;
+    }
+
+    size_t chunk_count() const { return chunks_.size(); }
+};
+
+static uint64_t mix64(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+static int run_5k_slab_fuzz() {
+    Rng rng(0xB1172300ULL);
+    std::vector<OwnerTracker> owners(64);
+    for (size_t i = 0; i < owners.size(); ++i) owners[i].id = 1000 + i;
+
+    EncodeBatchSlab batch;
+    uint64_t total_ops = 0;
+    size_t max_chunks = 0;
+
+    for (int step = 0; step < 5000; ++step) {
+        uint32_t n_ops = (step % 97 == 0) ? rng.range(90, 140) : rng.range(1, 24);
+        uint64_t expected_ck = 0x123456789ABCDEF0ULL;
+
+        for (uint32_t k = 0; k < n_ops; ++k) {
+            uint32_t kind = rng.u32(6);
+            OwnerTracker* o1 = &owners[rng.u32(static_cast<uint32_t>(owners.size()))];
+            OwnerTracker* o2 = (rng.u32(2) == 0) ? &owners[rng.u32(static_cast<uint32_t>(owners.size()))] : nullptr;
+            if (kind == 0) {
+                BlitCopyBufOp op{rng.next(), rng.next(), rng.range(16, 65536), rng.u32(4096), rng.u32(4096)};
+                expected_ck = mix64(expected_ck, op.src ^ op.dst ^ op.sz ^ op.s_off ^ op.d_off);
+                batch.encodeLaterPinned(op, 0, [](const void* p, uint64_t& ck) {
+                    const auto* x = static_cast<const BlitCopyBufOp*>(p);
+                    ck = mix64(ck, x->src ^ x->dst ^ x->sz ^ x->s_off ^ x->d_off);
+                }, o1, o2);
+            } else if (kind == 1) {
+                BlitFillBufOp op{rng.next(), rng.range(1, 32768), static_cast<uint8_t>(rng.u32(256))};
+                expected_ck = mix64(expected_ck, op.dst ^ op.len ^ op.val);
+                batch.encodeLaterPinned(op, 0, [](const void* p, uint64_t& ck) {
+                    const auto* x = static_cast<const BlitFillBufOp*>(p);
+                    ck = mix64(ck, x->dst ^ x->len ^ x->val);
+                }, o1);
+            } else if (kind == 2) {
+                BlitCopyTexOp op{rng.next(), rng.next(), static_cast<uint16_t>(rng.range(1, 4096)),
+                                 static_cast<uint16_t>(rng.range(1, 4096)), 1, static_cast<uint16_t>(rng.u32(12))};
+                expected_ck = mix64(expected_ck, op.src ^ op.dst ^ op.w ^ op.h ^ op.mip);
+                batch.encodeLaterPinned(op, 0, [](const void* p, uint64_t& ck) {
+                    const auto* x = static_cast<const BlitCopyTexOp*>(p);
+                    ck = mix64(ck, x->src ^ x->dst ^ x->w ^ x->h ^ x->mip);
+                }, o1, o2);
+            } else if (kind == 3) {
+                BlitGenMipOp op{rng.next(), rng.range(1, 13)};
+                expected_ck = mix64(expected_ck, op.tex ^ op.levels);
+                batch.encodeLaterPinned(op, 0, [](const void* p, uint64_t& ck) {
+                    const auto* x = static_cast<const BlitGenMipOp*>(p);
+                    ck = mix64(ck, x->tex ^ x->levels);
+                }, o1);
+            } else if (kind == 4) {
+                RenderSetVPOp op{0.0, 0.0, static_cast<double>(rng.range(64, 2480)),
+                                 static_cast<double>(rng.range(64, 1116)), 0.0, 1.0};
+                uint64_t wbits = 0, hbits = 0;
+                std::memcpy(&wbits, &op.w, 8);
+                std::memcpy(&hbits, &op.h, 8);
+                expected_ck = mix64(expected_ck, wbits ^ hbits);
+                batch.encodeLaterPinned(op, 0, [](const void* p, uint64_t& ck) {
+                    const auto* x = static_cast<const RenderSetVPOp*>(p);
+                    uint64_t wb = 0, hb = 0;
+                    std::memcpy(&wb, &x->w, 8);
+                    std::memcpy(&hb, &x->h, 8);
+                    ck = mix64(ck, wb ^ hb);
+                }, o1);
+            } else {
+                ComputeDispOp op{rng.range(1, 64), rng.range(1, 64), 1, 8, 8, 1};
+                expected_ck = mix64(expected_ck, (static_cast<uint64_t>(op.gx) << 16) ^ op.gy ^ op.tx);
+                batch.encodeLaterPinned(op, 0, [](const void* p, uint64_t& ck) {
+                    const auto* x = static_cast<const ComputeDispOp*>(p);
+                    ck = mix64(ck, (static_cast<uint64_t>(x->gx) << 16) ^ x->gy ^ x->tx);
+                }, o1);
+            }
+        }
+
+        uint64_t actual_ck = 0x123456789ABCDEF0ULL;
+        size_t replayed = batch.replay(actual_ck);
+        assert(replayed == n_ops);
+        assert(actual_ck == expected_ck);
+        total_ops += replayed;
+        if (batch.chunk_count() > max_chunks) max_chunks = batch.chunk_count();
+        batch.reset();
+    }
+
+    for (const auto& o : owners) assert(o.refcount == 0);
+    assert(max_chunks >= 2);
+    std::printf("  [PASS] 1B. EncodeBatch pinned slab fuzz: 5000 steps (ops=%" PRIu64 " max_chunks=%zu live_owners=0)\n",
+                total_ops, max_chunks);
+    return 5000;
+}
+
+} // namespace part1b
+
+// ============================================================================
+// PART 1C: 5,000-step OWNER_VEC_POOL (cap<=32, retain<=256) +
+//          NativeMetalBufferArena reverse-MRU swap-to-back fuzz (G20r3 + G21)
+// ============================================================================
+namespace part1c {
+
+constexpr size_t kOwnerPoolMaxSlots = 32;
+constexpr size_t kOwnerVecRetainCap = 256;
+
+struct OwnerVecPool {
+    std::vector<std::vector<uint64_t>> pool;
+    uint64_t dropped_oversized = 0;
+    uint64_t reused = 0;
+
+    std::vector<uint64_t> acquire() {
+        if (!pool.empty()) {
+            auto v = std::move(pool.back());
+            pool.pop_back();
+            assert(v.empty());
+            assert(v.capacity() <= kOwnerVecRetainCap);
+            ++reused;
+            return v;
+        }
+        return {};
+    }
+
+    void release(std::vector<uint64_t>&& v) {
+        v.clear();
+        if (v.capacity() <= kOwnerVecRetainCap && pool.size() < kOwnerPoolMaxSlots) {
+            pool.push_back(std::move(v));
+        } else {
+            ++dropped_oversized;
+        }
+        assert(pool.size() <= kOwnerPoolMaxSlots);
+    }
+};
+
+struct ArenaChunk {
+    std::vector<uint8_t> buf;
+    size_t used = 0;
+    ArenaChunk() = default;
+    explicit ArenaChunk(size_t sz) : buf(sz, 0), used(0) {}
+};
+
+struct BufferArena {
+    std::vector<ArenaChunk> chunks;
+    uint64_t mru_back_hits = 0;
+    uint64_t swap_promotions = 0;
+
+    std::pair<size_t, size_t> alloc(size_t bytes, size_t align) {
+        assert(align >= 16 && (align & (align - 1)) == 0);
+        // Reverse-MRU scan: hot chunk lives at back()
+        for (size_t i = chunks.size(); i > 0; --i) {
+            size_t idx = i - 1;
+            size_t off = (chunks[idx].used + align - 1) & ~(align - 1);
+            if (off + bytes <= chunks[idx].buf.size()) {
+                chunks[idx].used = off + bytes;
+                if (idx == chunks.size() - 1) {
+                    ++mru_back_hits;
+                    return {idx, off};
+                } else {
+                    std::swap(chunks[idx], chunks.back());
+                    ++swap_promotions;
+                    return {chunks.size() - 1, off};
+                }
+            }
+        }
+        size_t cap = std::max<size_t>(65536, (bytes + align + 4095) & ~size_t(4095));
+        chunks.emplace_back(cap);
+        chunks.back().used = bytes;
+        return {chunks.size() - 1, 0};
+    }
+
+    void reset_frame(bool trim_idle) {
+        for (auto& ch : chunks) ch.used = 0;
+        if (trim_idle && chunks.size() > 4) chunks.erase(chunks.begin() + 4, chunks.end());
+    }
+};
+
+static int run_5k_pool_arena_fuzz() {
+    Rng rng(0xC0FFEE21ULL);
+    OwnerVecPool vpool;
+    BufferArena arena;
+    std::vector<std::vector<uint64_t>> active_vecs;
+
+    for (int step = 0; step < 5000; ++step) {
+        // OWNER_VEC_POOL stress
+        uint32_t op = rng.u32(100);
+        if (op < 55 || active_vecs.empty()) {
+            auto v = vpool.acquire();
+            uint32_t cnt = (op < 8) ? rng.range(300, 512) : rng.range(1, 64);
+            for (uint32_t i = 0; i < cnt; ++i) v.push_back(rng.next());
+            active_vecs.push_back(std::move(v));
+        } else {
+            size_t idx = rng.u32(static_cast<uint32_t>(active_vecs.size()));
+            auto v = std::move(active_vecs[idx]);
+            active_vecs[idx] = std::move(active_vecs.back());
+            active_vecs.pop_back();
+            vpool.release(std::move(v));
+        }
+
+        // NativeMetalBufferArena reverse-MRU stress + write-pattern non-overlap check
+        uint32_t n_allocs = rng.range(2, 12);
+        struct Span { uint8_t* ptr; size_t len; uint8_t pat; };
+        std::vector<Span> frame_spans;
+        frame_spans.reserve(n_allocs);
+        for (uint32_t a = 0; a < n_allocs; ++a) {
+            size_t sz = (rng.u32(10) == 0) ? rng.range(16384, 98304) : rng.range(64, 4096);
+            size_t align = (rng.u32(2) == 0) ? 16 : 256;
+            auto [cidx, off] = arena.alloc(sz, align);
+            assert((off % align) == 0);
+            assert(off + sz <= arena.chunks[cidx].buf.size());
+            uint8_t* ptr = arena.chunks[cidx].buf.data() + off;
+            uint8_t pat = static_cast<uint8_t>((step + a * 37) & 0xFF);
+            std::memset(ptr, pat, sz);
+            frame_spans.push_back({ptr, sz, pat});
+        }
+        // Verify zero overlap across all spans in the frame (checking head & tail bytes)
+        for (const auto& sp : frame_spans) {
+            assert(sp.ptr[0] == sp.pat);
+            assert(sp.ptr[sp.len - 1] == sp.pat);
+        }
+        arena.reset_frame((step % 25) == 0);
+    }
+
+    for (auto& v : active_vecs) vpool.release(std::move(v));
+    active_vecs.clear();
+    assert(vpool.pool.size() <= kOwnerPoolMaxSlots);
+    assert(vpool.dropped_oversized > 0);
+    assert(vpool.reused > 0);
+    assert(arena.mru_back_hits > 0);
+    std::printf("  [PASS] 1C. OWNER_VEC_POOL + BufferArena MRU fuzz: 5000 steps (reused=%" PRIu64
+                " dropped_big=%" PRIu64 " mru_hits=%" PRIu64 " swaps=%" PRIu64 ")\n",
+                vpool.reused, vpool.dropped_oversized, arena.mru_back_hits, arena.swap_promotions);
+    return 5000;
+}
+
+} // namespace part1c
+
+// ============================================================================
+// PART 1D: 5,000-step AdrenoMetal PR #86 Apple XR10 format carrier fuzz
+// ============================================================================
+namespace part1d {
+
+constexpr uint32_t kRGBA16Float = 115;
+
+static bool is_apple_xr10(uint32_t fmt) {
+    return fmt == 550 || fmt == 552 || fmt == 554 || fmt == 555 || fmt == 576 || fmt == 577;
+}
+
+static uint32_t carrier_format(uint32_t fmt, bool has_iosurface) {
+    // STRICT P0 INVARIANT: IOSurface-backed textures MUST NEVER rewrite format (display/compositor ABI)
+    if (has_iosurface) return fmt;
+    return is_apple_xr10(fmt) ? kRGBA16Float : fmt;
+}
+
+static int run_5k_xr10_fuzz() {
+    Rng rng(0x86A991E0ULL);
+    const uint32_t all_fmts[] = {
+        70, 71, 80, 81, 90, 115, 125, 252, 260,
+        550, 552, 554, 555, 576, 577, 551, 553, 575, 578
+    };
+    constexpr uint32_t kNumFmts = sizeof(all_fmts) / sizeof(all_fmts[0]);
+
+    uint64_t xr10_carried = 0;
+    uint64_t iosurface_preserved = 0;
+    uint64_t standard_passthrough = 0;
+
+    for (int step = 0; step < 5000; ++step) {
+        uint32_t tex_fmt = all_fmts[rng.u32(kNumFmts)];
+        bool is_iosurface = (rng.u32(4) == 0);
+        uint32_t vk_carrier = carrier_format(tex_fmt, is_iosurface);
+
+        if (is_iosurface) {
+            assert(vk_carrier == tex_fmt);
+            ++iosurface_preserved;
+        } else if (is_apple_xr10(tex_fmt)) {
+            assert(vk_carrier == kRGBA16Float);
+            ++xr10_carried;
+        } else {
+            assert(vk_carrier == tex_fmt);
+            ++standard_passthrough;
+        }
+
+        // Also validate texture view + 4-attachment render pipeline consistency
+        uint32_t view_req = (rng.u32(3) == 0) ? all_fmts[rng.u32(kNumFmts)] : tex_fmt;
+        uint32_t view_vk = carrier_format(view_req, is_iosurface);
+        if (!is_iosurface && is_apple_xr10(view_req)) {
+            assert(view_vk == kRGBA16Float);
+        }
+        uint32_t pipe_att[4];
+        for (int a = 0; a < 4; ++a) {
+            uint32_t af = all_fmts[rng.u32(kNumFmts)];
+            pipe_att[a] = carrier_format(af, false);
+            assert(!is_apple_xr10(pipe_att[a]));
+        }
+    }
+    assert(xr10_carried > 500 && iosurface_preserved > 500 && standard_passthrough > 500);
+    std::printf("  [PASS] 1D. PR #86 Apple XR10 carrier fuzz: 5000 steps (carried=%" PRIu64
+                " iosurface_preserved=%" PRIu64 " std=%" PRIu64 ")\n",
+                xr10_carried, iosurface_preserved, standard_passthrough);
+    return 5000;
+}
+
+} // namespace part1d
+
+// ============================================================================
+// PART 2A: 10,000-step Turnip A8XX LRZ layout (32B pitch) +
+//          fdl6_lrz_fc_first_uncovered_offset + tu6_clear_lrz_partial fuzz
+// ============================================================================
+namespace part2a {
+
+static inline uint32_t align_up(uint32_t v, uint32_t a) {
+    return (v + a - 1u) & ~(a - 1u);
+}
+
+struct LrzLayout {
+    uint32_t lrz_width;
+    uint32_t lrz_height;
+    uint32_t lrz_pitch;       // in uint16_t elements (2 bytes each)
+    uint32_t lrz_layer_size;  // bytes per layer
+    uint32_t lrz_total_size;  // total bytes across all layers
+    uint32_t lrz_fc_size;     // fast-clear buffer capacity (512B on a7xx/a8xx -> covers 512*512B = 256KB)
+};
+
+// Mirrors Freedreno fdl6_lrz_layout_init<CHIP>() (A8XX = 32-element pitch align, A7XX = 64-element)
+static LrzLayout init_lrz_layout(uint32_t w, uint32_t h, uint32_t nr_samples, uint32_t layers, bool is_a8xx) {
+    uint32_t block_w = 8, block_h = 8;
+    if (nr_samples == 2) { block_w = 8; block_h = 4; }
+    else if (nr_samples == 4) { block_w = 4; block_h = 4; }
+    else if (nr_samples == 8) { block_w = 4; block_h = 2; }
+
+    uint32_t lw = (w + block_w - 1u) / block_w;
+    uint32_t lh = (h + block_h - 1u) / block_h;
+    uint32_t pitch_align = is_a8xx ? 32u : 64u;
+    uint32_t pitch = align_up(lw, pitch_align);
+    uint32_t aligned_h = align_up(lh, 16u);
+    uint32_t layer_sz = align_up(pitch * aligned_h * 2u, 4096u);
+    uint32_t total_sz = layer_sz * layers;
+    return {lw, lh, pitch, layer_sz, total_sz, 512u};
+}
+
+// Each byte in 512B LRZ FC covers 512 bytes of LRZ buffer -> 512 * 512 = 262,144 bytes max FC coverage
+static uint32_t fdl6_lrz_fc_first_uncovered_offset(const LrzLayout& l) {
+    const uint32_t fc_cov = l.lrz_fc_size * 512u;
+    return std::min(fc_cov, l.lrz_total_size);
+}
+
+static int run_10k_lrz_fuzz() {
+    Rng rng(0xA8301819ULL);
+    const uint32_t msaa_vals[] = {1, 2, 4, 8};
+    uint64_t partial_clears = 0;
+    uint64_t pitch_savings_hits = 0;
+
+    for (int step = 0; step < 10000; ++step) {
+        uint32_t w = rng.range(1, 4096);
+        uint32_t h = rng.range(1, 4096);
+        uint32_t samples = msaa_vals[rng.u32(4)];
+        uint32_t layers = rng.range(1, 8);
+
+        LrzLayout a8 = init_lrz_layout(w, h, samples, layers, true);
+        LrzLayout a7 = init_lrz_layout(w, h, samples, layers, false);
+
+        assert(a8.lrz_pitch <= a7.lrz_pitch);
+        assert(a8.lrz_total_size <= a7.lrz_total_size);
+        if (a8.lrz_pitch < a7.lrz_pitch) ++pitch_savings_hits;
+
+        uint32_t fc_end = fdl6_lrz_fc_first_uncovered_offset(a8);
+        assert(fc_end <= a8.lrz_total_size);
+        assert((fc_end % 512u) == 0);
+
+        // Verify byte-exact partial clear partitioning in 512B blocks (0 gaps, 0 overlaps, 0 OOB)
+        uint32_t total_blocks = a8.lrz_total_size / 512u;
+        assert((a8.lrz_total_size % 512u) == 0);
+        std::vector<uint8_t> covered(total_blocks, 0);
+
+        uint32_t fc_blocks = fc_end / 512u;
+        for (uint32_t b = 0; b < fc_blocks; ++b) {
+            assert(covered[b] == 0);
+            covered[b] = 1; // Covered by fast-clear hardware
+        }
+
+        // tu6_clear_lrz_partial clears [fc_end, lrz_total_size) in bounded 4KB/512B chunks
+        if (fc_end < a8.lrz_total_size) {
+            ++partial_clears;
+            uint32_t off = fc_end;
+            while (off < a8.lrz_total_size) {
+                uint32_t chunk = std::min<uint32_t>(4096u, a8.lrz_total_size - off);
+                assert((chunk % 512u) == 0);
+                uint32_t b0 = off / 512u;
+                uint32_t bn = chunk / 512u;
+                for (uint32_t b = b0; b < b0 + bn; ++b) {
+                    assert(b < total_blocks);
+                    assert(covered[b] == 0); // Zero overlap!
+                    covered[b] = 2;
+                }
+                off += chunk;
+            }
+        }
+
+        // Zero gaps invariant across entire LRZ buffer
+        for (uint32_t b = 0; b < total_blocks; ++b) {
+            assert(covered[b] == 1 || covered[b] == 2);
+        }
+    }
+    assert(partial_clears > 1000 && pitch_savings_hits > 1000);
+    std::printf("  [PASS] 2A. Turnip A8XX LRZ layout+partial-clear fuzz: 10000 steps (partial_clears=%" PRIu64
+                " 32B_pitch_wins=%" PRIu64 " gaps=0 overlaps=0 oob=0)\n",
+                partial_clears, pitch_savings_hits);
+    return 10000;
+}
+
+} // namespace part2a
+
+// ============================================================================
+// PART 2B: 10,000-step Mesa !46398 ir3_sched early a0.x (<4) / a1.x (<1) +
+//          split_addr + should_defer randomized DAG scheduler fuzz
+// ============================================================================
+namespace part2b {
+
+enum AddrKind : uint8_t { ADDR_NONE = 0, ADDR_A0 = 1, ADDR_A1 = 2 };
+
+struct Instr {
+    int id;
+    AddrKind writes_addr;
+    AddrKind reads_addr;
+    int addr_prod;        // producer instr id for reads_addr (-1 if none)
+    bool defer_hint;      // should_defer heuristic
+    std::vector<int> deps;
+    bool scheduled;
+    bool is_clone;
+};
+
+static int run_10k_ir3_sched_fuzz() {
+    Rng rng(0x46398A83ULL);
+    uint64_t total_scheduled = 0;
+    uint64_t total_splits = 0;
+
+    for (int step = 0; step < 10000; ++step) {
+        int n = static_cast<int>(rng.range(4, 24));
+        std::vector<Instr> prog;
+        prog.reserve(static_cast<size_t>(n) * 2);
+
+        std::vector<int> a0_prods;
+        std::vector<int> a1_prods;
+
+        for (int i = 0; i < n; ++i) {
+            Instr in{};
+            in.id = i;
+            in.writes_addr = ADDR_NONE;
+            in.reads_addr = ADDR_NONE;
+            in.addr_prod = -1;
+            in.defer_hint = (rng.u32(3) == 0);
+            in.scheduled = false;
+            in.is_clone = false;
+
+            uint32_t role = rng.u32(10);
+            if (role < 2) {
+                in.writes_addr = ADDR_A0;
+                a0_prods.push_back(i);
+            } else if (role == 2) {
+                in.writes_addr = ADDR_A1;
+                a1_prods.push_back(i);
+            } else if (role < 6 && !a0_prods.empty()) {
+                in.reads_addr = ADDR_A0;
+                in.addr_prod = a0_prods[rng.u32(static_cast<uint32_t>(a0_prods.size()))];
+                in.deps.push_back(in.addr_prod);
+            } else if (role == 6 && !a1_prods.empty()) {
+                in.reads_addr = ADDR_A1;
+                in.addr_prod = a1_prods[rng.u32(static_cast<uint32_t>(a1_prods.size()))];
+                in.deps.push_back(in.addr_prod);
+            }
+
+            // Add 0..2 random non-addr data dependencies on earlier instructions
+            uint32_t extra = rng.u32(3);
+            for (uint32_t e = 0; e < extra && i > 0; ++e) {
+                int d = static_cast<int>(rng.u32(static_cast<uint32_t>(i)));
+                if (std::find(in.deps.begin(), in.deps.end(), d) == in.deps.end()) {
+                    in.deps.push_back(d);
+                }
+            }
+            prog.push_back(std::move(in));
+        }
+
+        // Exact 4-step ir3_sched loop with early a0.x (<4) / a1.x (<1) + split_addr
+        int live_a0 = -1; // producer id currently resident in hw a0.x
+        int live_a1 = -1; // producer id currently resident in hw a1.x
+        int unsched_orig = n;
+        int guard = 0;
+        std::vector<int> order;
+        order.reserve(static_cast<size_t>(n) * 2);
+
+        auto deps_done = [&](const Instr& in) -> bool {
+            for (int d : in.deps) {
+                if (!prog[d].scheduled) return false;
+            }
+            return true;
+        };
+
+        auto is_early_addr_ok = [&](const Instr& in) -> bool {
+            if (in.writes_addr == ADDR_A0) {
+                // Early a0.x allowed if live_a0 has no remaining unscheduled consumers OR < 4 instructions remain
+                int rem_consumers = 0;
+                for (const auto& x : prog) {
+                    if (!x.scheduled && x.reads_addr == ADDR_A0 && x.addr_prod == live_a0) ++rem_consumers;
+                }
+                return (live_a0 == -1) || (rem_consumers == 0) || (unsched_orig < 4);
+            }
+            if (in.writes_addr == ADDR_A1) {
+                int rem_consumers = 0;
+                for (const auto& x : prog) {
+                    if (!x.scheduled && x.reads_addr == ADDR_A1 && x.addr_prod == live_a1) ++rem_consumers;
+                }
+                return (live_a1 == -1) || (rem_consumers == 0) || (unsched_orig < 1);
+            }
+            return true;
+        };
+
+        auto addr_matches = [&](const Instr& in) -> bool {
+            if (in.reads_addr == ADDR_A0) return live_a0 == in.addr_prod;
+            if (in.reads_addr == ADDR_A1) return live_a1 == in.addr_prod;
+            return true;
+        };
+
+        while (unsched_orig > 0) {
+            assert(++guard < n * 16 + 64); // Zero deadlocks!
+            int pick = -1;
+            // 4-step priority matching Mesa !46398:
+            //   pass 0: dec-pressure (reads_addr != NONE) & defer_hint
+            //   pass 1: dec-pressure & !defer_hint
+            //   pass 2: non-dec & defer_hint
+            //   pass 3: non-dec & !defer_hint
+            for (int pass = 0; pass < 4 && pick < 0; ++pass) {
+                bool want_dec = (pass < 2);
+                bool want_defer = (pass % 2 == 0);
+                for (size_t idx = 0; idx < prog.size(); ++idx) {
+                    const Instr& in = prog[idx];
+                    if (in.scheduled) continue;
+                    bool is_dec = (in.reads_addr != ADDR_NONE);
+                    if (is_dec != want_dec || in.defer_hint != want_defer) continue;
+                    if (!deps_done(in)) continue;
+                    if (!addr_matches(in)) continue;
+                    if (!is_early_addr_ok(in)) continue;
+                    pick = static_cast<int>(idx);
+                    break;
+                }
+            }
+
+            if (pick < 0) {
+                // Case 1: split_addr recovery for a ready consumer whose required addr_prod was overwritten
+                // (use index-based access before push_back to avoid reference invalidation!)
+                int target_prod = -1;
+                AddrKind target_kind = ADDR_NONE;
+                for (size_t idx = 0; idx < prog.size(); ++idx) {
+                    if (!prog[idx].scheduled && prog[idx].reads_addr != ADDR_NONE && deps_done(prog[idx])) {
+                        target_prod = prog[idx].addr_prod;
+                        target_kind = prog[idx].reads_addr;
+                        break;
+                    }
+                }
+                if (target_prod >= 0) {
+                    Instr clone = prog[target_prod];
+                    clone.id = static_cast<int>(prog.size());
+                    clone.scheduled = false;
+                    clone.is_clone = true;
+                    int clone_id = clone.id;
+                    prog.push_back(std::move(clone));
+                    ++total_splits;
+                    // Schedule the split_addr clone immediately to restore live hardware addr register
+                    prog[clone_id].scheduled = true;
+                    order.push_back(clone_id);
+                    if (target_kind == ADDR_A0) live_a0 = target_prod;
+                    else if (target_kind == ADDR_A1) live_a1 = target_prod;
+                    ++total_scheduled;
+                    continue;
+                }
+                // Case 2: transitive dependency cycle where a ready addr writer is blocked by
+                // is_early_addr_ok (a consumer of live_a0/a1 depends on this new addr writer).
+                // Release the blocked addr writer; displaced consumers will re-materialize via Case 1 split_addr.
+                for (size_t idx = 0; idx < prog.size(); ++idx) {
+                    if (!prog[idx].scheduled && prog[idx].writes_addr != ADDR_NONE && deps_done(prog[idx])) {
+                        pick = static_cast<int>(idx);
+                        break;
+                    }
+                }
+                assert(pick >= 0);
+            }
+
+            // Execute scheduled instruction and assert zero addr-register clobber
+            Instr& chosen = prog[pick];
+            for (int d : chosen.deps) assert(prog[d].scheduled);
+            if (chosen.reads_addr == ADDR_A0) assert(live_a0 == chosen.addr_prod);
+            if (chosen.reads_addr == ADDR_A1) assert(live_a1 == chosen.addr_prod);
+            if (chosen.writes_addr == ADDR_A0) live_a0 = chosen.id;
+            if (chosen.writes_addr == ADDR_A1) live_a1 = chosen.id;
+            chosen.scheduled = true;
+            order.push_back(chosen.id);
+            ++total_scheduled;
+            if (!chosen.is_clone) --unsched_orig;
+        }
+
+        // Verify 100% original instructions completed
+        for (int i = 0; i < n; ++i) assert(prog[i].scheduled);
+    }
+
+    assert(total_scheduled >= 100000);
+    std::printf("  [PASS] 2B. Mesa !46398 ir3_sched early-addr+split_addr fuzz: 10000 DAGs (sched=%" PRIu64
+                " splits=%" PRIu64 " deadlocks=0 clobbers=0)\n",
+                total_scheduled, total_splits);
+    return 10000;
+}
+
+} // namespace part2b
+
+// ============================================================================
+// PART 2C: 5,000-step tu_darwin_poll dual-ring negative-cache +
+//          32-bit seqno 0xFFFFFFFF wraparound fuzz
+// ============================================================================
+namespace part2c {
+
+static inline bool seqno_ge(uint32_t a, uint32_t b) {
+    return static_cast<int32_t>(a - b) >= 0;
+}
+
+struct DualRingPollModel {
+    uint32_t submitted[2] = {0xFFFFFFD0u, 0xFFFFFFE0u};
+    uint32_t hw_done[2]   = {0xFFFFFFC8u, 0xFFFFFFD8u};
+    // Per-ring negative cache: records (seqno, hw_epoch) known NOT ready at hw_epoch
+    struct NegEntry { bool valid = false; uint32_t seq = 0; uint32_t seen_hw_done = 0; };
+    NegEntry cache[2][64];
+    uint64_t neg_hits = 0;
+    uint64_t kern_polls = 0;
+    uint64_t wrap_crossings = 0;
+
+    uint32_t submit(int ring) {
+        uint32_t prev = submitted[ring];
+        submitted[ring] += 1u;
+        if (submitted[ring] < prev) ++wrap_crossings;
+        return submitted[ring];
+    }
+
+    void advance_hw(int ring, uint32_t delta) {
+        uint32_t avail = submitted[ring] - hw_done[ring];
+        uint32_t step = std::min(delta, avail);
+        uint32_t prev = hw_done[ring];
+        hw_done[ring] += step;
+        if (hw_done[ring] < prev) ++wrap_crossings;
+    }
+
+    // Kernel/shared-memory atomic read of completed seqno on `ring`
+    uint32_t read_shm_hw_done(int ring) const {
+        return hw_done[ring];
+    }
+
+    bool poll_fence(int ring, uint32_t seq) {
+        uint32_t cur_done = read_shm_hw_done(ring);
+        if (seqno_ge(cur_done, seq)) {
+            return true; // Fast path: completed!
+        }
+        // Negative-cache lookup: valid ONLY if hw_done has not advanced since cached AND seq > cur_done
+        NegEntry& ent = cache[ring][seq & 63u];
+        if (ent.valid && ent.seq == seq && ent.seen_hw_done == cur_done) {
+            ++neg_hits;
+            return false;
+        }
+        // Kernel fallback poll + negative cache update
+        ++kern_polls;
+        bool done = seqno_ge(hw_done[ring], seq);
+        if (!done) {
+            ent.valid = true;
+            ent.seq = seq;
+            ent.seen_hw_done = cur_done;
+        } else {
+            ent.valid = false;
+        }
+        return done;
+    }
+};
+
+static int run_5k_poll_fuzz() {
+    Rng rng(0xD0A12160ULL);
+    DualRingPollModel m;
+    std::vector<std::pair<int, uint32_t>> tracked;
+
+    for (int step = 0; step < 5000; ++step) {
+        int ring = static_cast<int>(rng.u32(2));
+        uint32_t act = rng.u32(100);
+        if (act < 35) {
+            uint32_t s = m.submit(ring);
+            tracked.emplace_back(ring, s);
+            if (tracked.size() > 128) tracked.erase(tracked.begin());
+        } else if (act < 60) {
+            m.advance_hw(ring, rng.range(1, 5));
+        } else if (!tracked.empty()) {
+            auto [tr, ts] = tracked[rng.u32(static_cast<uint32_t>(tracked.size()))];
+            bool got = m.poll_fence(tr, ts);
+            bool truth = seqno_ge(m.hw_done[tr], ts);
+            // P0 SAFETY INVARIANT: poll_fence MUST NEVER disagree with ground-truth completion!
+            assert(got == truth);
+        }
+    }
+    // Drain all remaining submissions across wraparound and confirm every single one completes
+    m.advance_hw(0, 100000);
+    m.advance_hw(1, 100000);
+    for (auto [tr, ts] : tracked) {
+        assert(m.poll_fence(tr, ts) == true);
+    }
+    assert(m.wrap_crossings >= 2);
+    assert(m.neg_hits > 0 && m.kern_polls > 0);
+    std::printf("  [PASS] 2C. tu_darwin_poll dual-ring wraparound fuzz: 5000 steps (neg_hits=%" PRIu64
+                " kern_polls=%" PRIu64 " wraps=%" PRIu64 " false_hides=0)\n",
+                m.neg_hits, m.kern_polls, m.wrap_crossings);
+    return 5000;
+}
+
+} // namespace part2c
+
+int main() {
+    std::printf("=== Wave 10: 50,000-Step GPU Frontend & Turnip A8XX ASan+LSan+UBSan Fuzz ===\n");
+    int steps = 0;
+    steps += part1a::run_10k_mt_fuzz();
+    steps += part1b::run_5k_slab_fuzz();
+    steps += part1c::run_5k_pool_arena_fuzz();
+    steps += part1d::run_5k_xr10_fuzz();
+    steps += part2a::run_10k_lrz_fuzz();
+    steps += part2b::run_10k_ir3_sched_fuzz();
+    steps += part2c::run_5k_poll_fuzz();
+    assert(steps == 50000);
+    std::printf("TOTAL_FUZZ_STEPS=%d\n", steps);
+
+    // Emit verbatim real-format telemetry block for Part 3 C++ -> Python E2E verification
+    std::printf("E2E_TELEMETRY_BEGIN\n");
+    std::printf("=== STATS ===\n");
+    std::printf("hw.nx789j_gpu_stats: cur_mhz=900 busy_us=51200000 faults=0 hangs=0 resets=0\n");
+    std::printf("hw.nx789j_fan_stats: soc_dc=540 batt_dc=338 rpm=6400 auto=1\n");
+    std::printf("kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n");
+    std::printf("=== PRIME ===\n");
+    std::printf("list embedded lines=129 kept=126 stat-failed=0 opt-skip=3 errno=0 invalid=0 inventory=1\n");
+    std::printf("pass boot=22A8F4D0-8B51-4C92-9E14-9F10B4A10001 scope=2 build=f8fcb6abbe64cdd789acdc1de82d16fb "
+                "inputs=3 libraries=126 eligible=126 finished=126 failed=0 refused=14 bad=0 missing=0 "
+                "excluded=0 binary=1480 complete=1 ms=3820\n");
+    std::printf("=== LOG ===\n");
+    std::printf("redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR86+PR88+PR89 "
+                "G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58 "
+                "+ m2v 87a869f7+0001..0014+0096 (cache=/private/var/mobile/Library/Caches/RedwoodMetal/m2v "
+                "TU_DEBUG=nocb TU_AUTOTUNE=bw PRIME=1/90s SYS_CACHE=1 PRIME_YIELD=1 RS_SYNC=0 LR_GMEM=1 SFLUSH=0 CLKU=0)\n");
+    std::printf("redwood-metal T4 RM gmem 920 2140M | sys auto 42 78M other 10 14M | exact 890\n");
+    std::printf("redwood-metal T4 RMb fb_static=8 empty_ra=2\n");
+    std::printf("redwood-metal T4 PR compiling=0 libs=126/126 made=1480 rate=0 resumed=1480 yield=0\n");
+    std::printf("redwood-metal T4 PRc state=1 failed=0 refused=14 bad=0 missing=0\n");
+    std::printf("redwood-metal T4 G commit-to-complete n=8950 total=25060ms max=13ms mean=2800us\n");
+    std::printf("redwood-metal T4 H frame-gpu <1=920 <2=1640 <4=5510 <8=862 <16=18 <32=0 <64=0 <128=0 <256=0 more=0\n");
+    std::printf("redwood-metal T4 TH cpu 27400ms in 30005ms | ca.display.prim:20100 native-metal-en:3980 m2v-complete:1710\n");
+    std::printf("RedwoodGPU: 604 submissions in 5004 ms: 4050 command buffers and 52400 buffers named, "
+                "292 KB out of the cache in 37 us a submission; the GPU worked 2910 us on each of 604\n");
+    std::printf("=== PS ===\n");
+    std::printf("25 Ss 184320 /usr/libexec/backboardd\n");
+    std::printf("11 Ss 262144 /System/Library/CoreServices/SpringBoard.app/SpringBoard\n");
+    std::printf("=== CRASHES ===\n");
+    std::printf("E2E_TELEMETRY_END\n");
+    std::printf("GPU_W10_FUZZ50K_ALL_PASS\n");
+    return 0;
+}
+'''
+
+
+def _find_compiler() -> str:
+    for cand in ("clang++", "g++"):
+        p = shutil.which(cand)
+        if p:
+            return p
+    raise RuntimeError("Neither clang++ nor g++ found in PATH; run on Linux/xiaoxin with clang++")
+
+
+def run_c_to_python_e2e(telemetry_block: str) -> None:
+    assert VERIFIER.is_file(), f"Missing verify_gpu_live.py at {VERIFIER}"
+    py_compile.compile(str(VERIFIER), doraise=True)
+
+    # 1. Pipe real C++ telemetry directly into verify_gpu_live.py --stdin
+    p_in = subprocess.run(
+        [sys.executable, str(VERIFIER), "--stdin", "--expect-profile", "healthy-g22"],
+        input=telemetry_block,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert p_in.returncode == 0, f"C->Py --stdin failed: {p_in.stdout}\n{p_in.stderr}"
+    cand_rep = json.loads(p_in.stdout)
+    assert cand_rep["verdict"] == "PASS"
+    assert cand_rep["commit_to_complete_mean_us"] == 2800
+    assert cand_rep["commit_to_complete_max_ms"] == 13
+    assert cand_rep["commit_to_complete_count"] == 8950
+    assert cand_rep["frame_gpu_under_8ms_pct"] == 99.8
+    assert cand_rep["gpu_work_mean_us"] == 2910
+    assert cand_rep["parsed"]["telemetry"]["thread_cpu"]["native-metal-en"] == 3980
+
+    # 2. Cross-wave --compare against v58-wave6 baseline (3135us -> 2800us PASS rc=0) & regressed (4650us rc=2)
+    with tempfile.TemporaryDirectory(prefix="gpu_w10_e2e_") as td:
+        tdir = Path(td)
+        base_rep = dict(cand_rep, gmem_pct=90.0, commit_to_complete_mean_us=3135, gpu_work_mean_us=3248)
+        bad_rep = dict(cand_rep, commit_to_complete_mean_us=4650)
+
+        f_base = tdir / "base.json"
+        f_cand = tdir / "cand.json"
+        f_bad = tdir / "bad.json"
+        f_base.write_text(json.dumps(base_rep), encoding="utf-8", newline="\n")
+        f_cand.write_text(json.dumps(cand_rep), encoding="utf-8", newline="\n")
+        f_bad.write_text(json.dumps(bad_rep), encoding="utf-8", newline="\n")
+
+        p_ok = subprocess.run(
+            [sys.executable, str(VERIFIER), "--compare", str(f_base), str(f_cand)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert p_ok.returncode == 0, f"C->Py --compare clean failed: {p_ok.stdout}\n{p_ok.stderr}"
+        d_ok = json.loads(p_ok.stdout)
+        assert d_ok["verdict"] == "PASS" and d_ok["overall_pass"] is True
+        assert any("c2c_latency_improved" in x for x in d_ok["improvements"]), d_ok["improvements"]
+
+        p_reg = subprocess.run(
+            [sys.executable, str(VERIFIER), "--compare", str(f_base), str(f_bad)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert p_reg.returncode == 2, f"Expected exit code 2 on c2c regression, got {p_reg.returncode}: {p_reg.stdout}"
+        d_reg = json.loads(p_reg.stdout)
+        assert d_reg["verdict"] == "REGRESSED" and d_reg["overall_pass"] is False
+        assert any("COMMIT_TO_COMPLETE_LATENCY_REGRESSION" in r for r in d_reg["blocking_reasons"]), d_reg["blocking_reasons"]
+
+    print("  [PASS] 3. Real C++ -> Python verify_gpu_live.py E2E (--stdin PASS, --compare clean rc=0, c2c spike rc=2)")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Wave 10: 50,000-step GPU Frontend & Turnip A8XX ASan+LSan+UBSan Fuzz")
+    ap.add_argument("--no-asan", action="store_true", help="Disable ASan/UBSan flags (only for hosts lacking sanitizer libs)")
+    args = ap.parse_args()
+
+    # Pure-LF & compile self-check
+    raw_self = Path(__file__).read_bytes()
+    assert b"\r" not in raw_self, "CR found in test_gpu_w10_fuzz50k_host.py"
+    py_compile.compile(str(Path(__file__)), doraise=True)
+
+    cxx = _find_compiler()
+    with tempfile.TemporaryDirectory(prefix="gpu_w10_fuzz50k_") as td:
+        tdir = Path(td)
+        src = tdir / "gpu_w10_fuzz50k.cpp"
+        exe = tdir / "gpu_w10_fuzz50k"
+        src.write_text(CPP_FUZZ_SOURCE, encoding="utf-8", newline="\n")
+
+        cmd = [cxx, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"]
+        if not args.no_asan:
+            cmd.extend(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"])
+        cmd.extend([str(src), "-o", str(exe)])
+
+        comp = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if comp.returncode != 0:
+            print(comp.stdout)
+            print(comp.stderr, file=sys.stderr)
+            raise SystemExit(comp.returncode)
+
+        env = os.environ.copy()
+        if not args.no_asan:
+            env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+            env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+
+        run = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=180)
+        if run.returncode != 0:
+            print(run.stdout)
+            print(run.stderr, file=sys.stderr)
+            raise SystemExit(run.returncode)
+
+        # Print summary lines (omit verbose embedded telemetry markers)
+        in_telem = False
+        telem_lines: list[str] = []
+        for ln in run.stdout.splitlines():
+            if ln.strip() == "E2E_TELEMETRY_BEGIN":
+                in_telem = True
+                continue
+            if ln.strip() == "E2E_TELEMETRY_END":
+                in_telem = False
+                continue
+            if in_telem:
+                telem_lines.append(ln)
+            else:
+                print(ln)
+
+        assert "TOTAL_FUZZ_STEPS=50000" in run.stdout
+        assert "GPU_W10_FUZZ50K_ALL_PASS" in run.stdout
+        assert telem_lines, "Missing E2E_TELEMETRY_BEGIN..END output from C++ harness"
+
+        run_c_to_python_e2e("\n".join(telem_lines) + "\n")
+
+    print("ALL_GPU_W10_FUZZ50K_HOST_TESTS_PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

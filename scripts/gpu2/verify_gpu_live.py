@@ -49,6 +49,8 @@ DIFF_SCHEMA = "nx789j.gpu.diff.v1"
 DEFAULT_EXPECTED_RUNTIME_ID = "f8fcb6abbe64cdd789acdc1de82d16fb"
 DEFAULT_MIN_GMEM_PCT = 65.0
 DEFAULT_MAX_GMEM_DROP_PCT = 5.0
+DEFAULT_MAX_C2C_REG_PCT = 25.0
+DEFAULT_MAX_C2C_REG_US = 500.0
 
 VALID_PROFILES = (
     "any",
@@ -372,6 +374,12 @@ def parse_redwood_telemetry(text: str) -> Dict[str, Any]:
         "fbg": None,
         "pr": None,
         "prc": None,
+        "c2c": None,
+        "frame_gpu_hist": None,
+        "frame_gpu_under_8ms_pct": None,
+        "gpu_work_mean_us": None,
+        "gpu_work_submissions": 0,
+        "thread_cpu": None,
     }
     rm_re = re.compile(
         r"(?:redwood-metal\s+T(\d+)\s+)?RM\s+gmem\s+(\d+)\s+(\d+)M\s*\|\s*"
@@ -393,6 +401,17 @@ def parse_redwood_telemetry(text: str) -> Dict[str, Any]:
     prc_re = re.compile(
         r"(?:redwood-metal\s+T(\d+)\s+)?PRc\s+state=(\d+)\s+failed=(\d+)\s+"
         r"refused=(\d+)\s+bad=(\d+)\s+missing=(\d+)"
+    )
+    c2c_re = re.compile(
+        r"(?:redwood-metal\s+T(\d+)\s+)?G\s+commit-to-complete\s+n=(\d+)\s+total=(\d+)ms\s+max=(\d+)ms\s+mean=(\d+)us"
+    )
+    fgpu_re = re.compile(
+        r"(?:redwood-metal\s+T(\d+)\s+)?H\s+frame-gpu\s+<1=(\d+)\s+<2=(\d+)\s+<4=(\d+)\s+<8=(\d+)\s+"
+        r"<16=(\d+)\s+<32=(\d+)\s+<64=(\d+)\s+<128=(\d+)\s+<256=(\d+)\s+more=(\d+)"
+    )
+    th_re = re.compile(r"(?:redwood-metal\s+T(\d+)\s+)?TH\s+cpu\s+(\d+)ms\s+in\s+(\d+)ms\s*\|\s*(.+)$")
+    gpu_work_re = re.compile(
+        r"RedwoodGPU:\s+\d+\s+submissions\s+in\s+\d+\s+ms:.*the\s+GPU\s+worked\s+(\d+)\s+us\s+on\s+each\s+of\s+(\d+)"
     )
 
     for raw in text.splitlines():
@@ -478,6 +497,48 @@ def parse_redwood_telemetry(text: str) -> Dict[str, Any]:
                 "bad": int(m.group(5)),
                 "missing": int(m.group(6)),
             }
+            continue
+        m = c2c_re.search(line)
+        if m:
+            out["c2c"] = {
+                "round": int(m.group(1)) if m.group(1) is not None else None,
+                "n": int(m.group(2)),
+                "total_ms": int(m.group(3)),
+                "max_ms": int(m.group(4)),
+                "mean_us": int(m.group(5)),
+            }
+            continue
+        m = fgpu_re.search(line)
+        if m:
+            buckets = [int(m.group(i)) for i in range(2, 12)]
+            tot_f = sum(buckets)
+            u8 = sum(buckets[:4])
+            out["frame_gpu_hist"] = {
+                "lt1": buckets[0], "lt2": buckets[1], "lt4": buckets[2], "lt8": buckets[3],
+                "lt16": buckets[4], "lt32": buckets[5], "lt64": buckets[6],
+                "lt128": buckets[7], "lt256": buckets[8], "more": buckets[9],
+                "total": tot_f,
+            }
+            out["frame_gpu_under_8ms_pct"] = round((u8 * 100.0) / tot_f, 2) if tot_f > 0 else None
+            continue
+        m = th_re.search(line)
+        if m:
+            th_map: Dict[str, int] = {"total_ms": int(m.group(2)), "window_ms": int(m.group(3))}
+            for tok in m.group(4).split():
+                if ":" in tok:
+                    tk, tv = tok.rsplit(":", 1)
+                    iv = _parse_int(tv)
+                    if iv is not None:
+                        th_map[tk] = iv
+            out["thread_cpu"] = th_map
+            continue
+        m = gpu_work_re.search(line)
+        if m:
+            w_us = int(m.group(1))
+            w_cnt = int(m.group(2))
+            if w_cnt > 0:
+                out["gpu_work_mean_us"] = w_us
+                out["gpu_work_submissions"] = w_cnt
             continue
 
     return out
@@ -957,6 +1018,11 @@ def verify_gpu_live(
         "nmb_runtime_id": observed_rid or "",
         "prime_inventory_failed": inv_failed_cnt,
         "gmem_pct": telem.get("gmem_ratio_pct"),
+        "commit_to_complete_mean_us": telem["c2c"]["mean_us"] if telem.get("c2c") else None,
+        "commit_to_complete_max_ms": telem["c2c"]["max_ms"] if telem.get("c2c") else None,
+        "commit_to_complete_count": telem["c2c"]["n"] if telem.get("c2c") else 0,
+        "frame_gpu_under_8ms_pct": telem.get("frame_gpu_under_8ms_pct"),
+        "gpu_work_mean_us": telem.get("gpu_work_mean_us"),
         "gpu_faults": total_gpu_faults,
         "gpu_fault_detected": total_gpu_faults > 0,
         "checks_passed": passed,
@@ -1255,6 +1321,9 @@ def verify_gpu_series(
     series_gpu_faults = sum(int(r.get("gpu_faults", 0)) for r in per_sample)
     series_inv_failed = max((int(r.get("prime_inventory_failed", 0)) for r in per_sample), default=0)
     series_rid = next(iter(sorted(rid_set)), "")
+    c2c_vals = [float(r["commit_to_complete_mean_us"]) for r in per_sample if r.get("commit_to_complete_mean_us") is not None]
+    u8_vals = [float(r["frame_gpu_under_8ms_pct"]) for r in per_sample if r.get("frame_gpu_under_8ms_pct") is not None]
+    gw_vals = [float(r["gpu_work_mean_us"]) for r in per_sample if r.get("gpu_work_mean_us") is not None]
     return {
         "schema": SERIES_SCHEMA,
         "verdict": "PASS" if failed == 0 else "FAIL",
@@ -1269,6 +1338,9 @@ def verify_gpu_series(
         "nmb_runtime_id": series_rid,
         "prime_inventory_failed": series_inv_failed,
         "gmem_pct": round(min_obs_gmem, 2) if gmem_series else None,
+        "commit_to_complete_mean_us": round(sum(c2c_vals) / len(c2c_vals), 1) if c2c_vals else None,
+        "frame_gpu_under_8ms_pct": round(min(u8_vals), 2) if u8_vals else None,
+        "gpu_work_mean_us": round(sum(gw_vals) / len(gw_vals), 1) if gw_vals else None,
         "gpu_faults": series_gpu_faults,
         "gpu_fault_detected": series_gpu_faults > 0,
         "gmem_passes_delta": gmem_delta,
@@ -1661,21 +1733,39 @@ def _find_hot_py(explicit: Optional[str]) -> pathlib.Path:
     raise FileNotFoundError("hot.py not found; pass --hot-py PATH or use --stdin / --offline-fixture")
 
 
-def _run_readonly_com7_cmd(hot_py: pathlib.Path, port: str, cmd: str, timeout_s: int) -> str:
+def _run_readonly_com7_cmd(
+    hot_py: pathlib.Path,
+    port: str,
+    cmd: str,
+    timeout_s: int,
+    retries: int = 1,
+) -> str:
     """Execute a strictly whitelisted read-only command via hot.py over COM7 (zero writes ever)."""
     safe_port = assert_valid_serial_port(port)
     assert_readonly_command(cmd, require_whitelist=True)
+    attempts = max(1, min(5, int(retries)))
     out = ""
-    for sh_path in ("/var/jb/usr/bin/sh", "/var/jb/bin/sh"):
-        proc = subprocess.run(
-            [sys.executable, str(hot_py), "--port", safe_port, "run", sh_path, "-c", cmd],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-        )
-        out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-        if "RUN error" not in out and "[exit=127]" not in out:
+    for attempt in range(attempts):
+        for sh_path in ("/var/jb/usr/bin/sh", "/var/jb/bin/sh"):
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(hot_py), "--port", safe_port, "run", sh_path, "-c", cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                )
+                out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+            except subprocess.TimeoutExpired:
+                out = ""
+                if attempt + 1 >= attempts:
+                    raise
+                break
+            if "RUN error" not in out and "[exit=127]" not in out:
+                break
+        if out.strip() and "RUN error" not in out:
             break
+        if attempt + 1 < attempts:
+            time.sleep(0.25)
     if cmd == READONLY_PS_CMD and not parse_ps_output(out)["present"]:
         proc_ps = subprocess.run(
             [sys.executable, str(hot_py), "--port", safe_port, "ps"],
@@ -1707,13 +1797,14 @@ def run_com7_live(
     min_gmem_pct: float,
     timeout_s: int,
     transport_fn: Optional[Callable[[str], str]] = None,
+    retries: int = 1,
 ) -> Dict[str, Any]:
     """Read-only live single-snapshot GPU capture over COM7 (or mock transport in CI)."""
     safe_port = assert_valid_serial_port(port)
     if transport_fn is None:
         hot_py = _find_hot_py(hot_py_arg)
         def _exec(cmd: str) -> str:
-            return _run_readonly_com7_cmd(hot_py, safe_port, cmd, timeout_s)
+            return _run_readonly_com7_cmd(hot_py, safe_port, cmd, timeout_s, retries=retries)
     else:
         def _exec(cmd: str) -> str:
             assert_readonly_command(cmd, require_whitelist=True)
@@ -1746,6 +1837,7 @@ def run_com7_series(
     min_gmem_pct: float,
     timeout_s: int,
     transport_fn: Optional[Callable[[str], str]] = None,
+    retries: int = 1,
 ) -> Dict[str, Any]:
     """Collect `count >= 2` strictly read-only GPU snapshots over COM7 (or mock transport in CI)."""
     if count < 2:
@@ -1754,7 +1846,7 @@ def run_com7_series(
     if transport_fn is None:
         hot_py = _find_hot_py(hot_py_arg)
         def _exec(cmd: str) -> str:
-            return _run_readonly_com7_cmd(hot_py, safe_port, cmd, timeout_s)
+            return _run_readonly_com7_cmd(hot_py, safe_port, cmd, timeout_s, retries=retries)
     else:
         def _exec(cmd: str) -> str:
             assert_readonly_command(cmd, require_whitelist=True)
@@ -1951,6 +2043,11 @@ def verify_gpu_serial_log(
         "nmb_runtime_id": observed_rid,
         "prime_inventory_failed": inv_failed,
         "gmem_pct": telem.get("gmem_ratio_pct"),
+        "commit_to_complete_mean_us": telem["c2c"]["mean_us"] if telem.get("c2c") else None,
+        "commit_to_complete_max_ms": telem["c2c"]["max_ms"] if telem.get("c2c") else None,
+        "commit_to_complete_count": telem["c2c"]["n"] if telem.get("c2c") else 0,
+        "frame_gpu_under_8ms_pct": telem.get("frame_gpu_under_8ms_pct"),
+        "gpu_work_mean_us": telem.get("gpu_work_mean_us"),
         "gpu_faults": total_gpu_faults,
         "gpu_fault_detected": total_gpu_faults > 0,
         "phases_seen": phases_seen,
@@ -2141,6 +2238,8 @@ def compare_gpu_reports(
     cand: Dict[str, Any],
     *,
     max_gmem_drop_pct: float = DEFAULT_MAX_GMEM_DROP_PCT,
+    max_c2c_reg_pct: float = DEFAULT_MAX_C2C_REG_PCT,
+    max_c2c_reg_us: float = DEFAULT_MAX_C2C_REG_US,
     allow_runtime_id_change: bool = False,
 ) -> Dict[str, Any]:
     """Read-only cross-wave GPU regression comparator (`nx789j.gpu.diff.v1`, exit code 2 on regression).
@@ -2251,7 +2350,43 @@ def compare_gpu_reports(
             f"gmem_pct_unavailable (base={base_gmem}, cand={cand_gmem})",
         )
 
-    # 7. Serial 5-phase bring-up parity (when comparing COM6 serial reports)
+    # 7. Commit-to-complete & kernel GPU work latency regression gate (Wave 10)
+    base_c2c = base.get("commit_to_complete_mean_us")
+    cand_c2c = cand.get("commit_to_complete_mean_us")
+    c2c_delta_us: Optional[float] = None
+    c2c_delta_pct: Optional[float] = None
+    if base_c2c is not None and cand_c2c is not None and float(base_c2c) > 0:
+        b_us = float(base_c2c)
+        c_us = float(cand_c2c)
+        c2c_delta_us = round(c_us - b_us, 1)
+        c2c_delta_pct = round(((c_us - b_us) * 100.0) / b_us, 2)
+        c2c_regressed = (c2c_delta_us > abs(max_c2c_reg_us)) and (c2c_delta_pct > abs(max_c2c_reg_pct))
+        _chk(
+            "diff_commit_to_complete_latency_budget",
+            not c2c_regressed,
+            f"base={b_us:.0f}us -> cand={c_us:.0f}us (delta={c2c_delta_us:+.0f}us / {c2c_delta_pct:+.2f}%, "
+            f"budget=+{abs(max_c2c_reg_pct):.1f}% & +{abs(max_c2c_reg_us):.0f}us)",
+            code="COMMIT_TO_COMPLETE_LATENCY_REGRESSION",
+        )
+        if c2c_delta_us <= -150.0 and c2c_delta_pct <= -5.0:
+            improvements.append(f"c2c_latency_improved({c2c_delta_us:+.0f}us/{c2c_delta_pct:+.1f}%)")
+    else:
+        _chk(
+            "diff_commit_to_complete_latency_budget",
+            True,
+            f"c2c_unavailable (base={base_c2c}, cand={cand_c2c})",
+        )
+
+    base_gw = base.get("gpu_work_mean_us")
+    cand_gw = cand.get("gpu_work_mean_us")
+    gw_delta_us: Optional[float] = None
+    if base_gw is not None and cand_gw is not None and float(base_gw) > 0:
+        gw_delta_us = round(float(cand_gw) - float(base_gw), 1)
+        gw_pct = round((gw_delta_us * 100.0) / float(base_gw), 2)
+        if gw_delta_us <= -150.0 and gw_pct <= -5.0:
+            improvements.append(f"gpu_work_us_improved({gw_delta_us:+.0f}us/{gw_pct:+.1f}%)")
+
+    # 8. Serial 5-phase bring-up parity (when comparing COM6 serial reports)
     if base.get("schema") == SERIAL_SCHEMA or cand.get("schema") == SERIAL_SCHEMA:
         base_ph = set(base.get("phases_seen") or [])
         cand_ph = set(cand.get("phases_seen") or [])
@@ -2268,7 +2403,7 @@ def compare_gpu_reports(
         if gained_ph:
             improvements.append(f"serial_phases_gained({','.join(gained_ph)})")
 
-    # 8. Wave tag progression note (informational improvement)
+    # 9. Wave tag progression note (informational improvement)
     base_tags = ((base.get("parsed") or {}).get("banner") or {}).get("wave_tags") or []
     cand_tags = ((cand.get("parsed") or {}).get("banner") or {}).get("wave_tags") or []
     new_tags = [t for t in cand_tags if t not in base_tags]
@@ -2292,8 +2427,13 @@ def compare_gpu_reports(
         "cand_schema": cand.get("schema"),
         "base_gmem_pct": base_gmem,
         "cand_gmem_pct": cand_gmem,
+        "base_c2c_mean_us": base_c2c,
+        "cand_c2c_mean_us": cand_c2c,
         "metrics_delta": {
             "gmem_pct_delta": gmem_delta,
+            "c2c_mean_us_delta": c2c_delta_us,
+            "c2c_mean_pct_delta": c2c_delta_pct,
+            "gpu_work_mean_us_delta": gw_delta_us,
             "gpu_faults_delta": cand_faults - base_faults,
             "prime_inventory_failed_delta": cand_inv - base_inv,
             "checks_passed_delta": int(cand.get("checks_passed") or 0) - int(base.get("checks_passed") or 0),
@@ -2312,14 +2452,27 @@ def compare_gpu_reports(
 def run_offline_diff_suite(
     expected_runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
 ) -> Dict[str, Any]:
-    """Deterministic CI suite for cross-wave `--compare` regression gates (2 positive + 5 negative)."""
-    base_snap = _make_snapshot_bundle(runtime_id=expected_runtime_id, gmem_passes=820, sys_auto_passes=80, sys_other_passes=20)
+    """Deterministic CI suite for cross-wave `--compare` regression gates (2 positive + 6 negative)."""
+    base_snap = _make_snapshot_bundle(
+        runtime_id=expected_runtime_id,
+        gmem_passes=820,
+        sys_auto_passes=80,
+        sys_other_passes=20,
+        extra_log=(
+            "redwood-metal T4 G commit-to-complete n=8788 total=27554ms max=16ms mean=3135us\n"
+            "redwood-metal T4 H frame-gpu <1=762 <2=1088 <4=5780 <8=1111 <16=29 <32=1 <64=0 <128=0 <256=0 more=0\n"
+            "RedwoodGPU: 598 submissions in 5008 ms: 4005 command buffers and 52070 buffers named, "
+            "308 KB out of the cache in 41 us a submission; the GPU worked 3248 us on each of 598\n"
+        ),
+    )
     base_rep = verify_gpu_live(
         stats_text=base_snap["stats"], prime_text=base_snap["prime"],
         log_text=base_snap["log"], ps_text=base_snap["ps"], crash_text=base_snap["crashes"],
         expected_runtime_id=expected_runtime_id,
     )
     assert base_rep["verdict"] == "PASS"
+    assert base_rep["commit_to_complete_mean_us"] == 3135
+    assert base_rep["gpu_work_mean_us"] == 3248
 
     cand_same = verify_gpu_live(
         stats_text=base_snap["stats"], prime_text=base_snap["prime"],
@@ -2327,7 +2480,18 @@ def run_offline_diff_suite(
         ps_text=base_snap["ps"], crash_text=base_snap["crashes"],
         expected_runtime_id=expected_runtime_id,
     )
-    imp_snap = _make_snapshot_bundle(runtime_id=expected_runtime_id, gmem_passes=910, sys_auto_passes=40, sys_other_passes=10)
+    imp_snap = _make_snapshot_bundle(
+        runtime_id=expected_runtime_id,
+        gmem_passes=910,
+        sys_auto_passes=40,
+        sys_other_passes=10,
+        extra_log=(
+            "redwood-metal T4 G commit-to-complete n=8900 total=23140ms max=12ms mean=2600us\n"
+            "redwood-metal T4 H frame-gpu <1=1100 <2=1800 <4=5400 <8=590 <16=10 <32=0 <64=0 <128=0 <256=0 more=0\n"
+            "RedwoodGPU: 610 submissions in 5002 ms: 4100 command buffers and 53000 buffers named, "
+            "280 KB out of the cache in 38 us a submission; the GPU worked 2750 us on each of 610\n"
+        ),
+    )
     cand_imp = verify_gpu_live(
         stats_text=imp_snap["stats"], prime_text=imp_snap["prime"],
         log_text=imp_snap["log"], ps_text=imp_snap["ps"], crash_text=imp_snap["crashes"],
@@ -2336,7 +2500,7 @@ def run_offline_diff_suite(
 
     pos_cases = (
         ("clean-parity-g22-to-g23", base_rep, cand_same),
-        ("gmem-improved-g18-to-g19", base_rep, cand_imp),
+        ("gmem-and-c2c-improved-g18-to-g19", base_rep, cand_imp),
     )
     scenarios: Dict[str, Any] = {}
     total_passed = 0
@@ -2363,8 +2527,9 @@ def run_offline_diff_suite(
             all_ok = False
             blocking.append(f"diff_positive_failed:{name}:{d['blocking_reasons']}")
 
-    # 5 negative regression fixtures (every one MUST produce overall_pass=False / verdict="REGRESSED")
+    # 6 negative regression fixtures (every one MUST produce overall_pass=False / verdict="REGRESSED")
     neg_gmem = dict(base_rep, gmem_pct=round(float(base_rep["gmem_pct"]) - 12.5, 2))
+    neg_c2c = dict(base_rep, commit_to_complete_mean_us=4600)
     neg_fault = dict(base_rep, verdict="FAIL", gpu_faults=1, gpu_fault_detected=True)
     neg_rid = dict(base_rep, nmb_runtime_id="00112233445566778899aabbccddeeff", observed_runtime_id="00112233445566778899aabbccddeeff")
     neg_prime = dict(base_rep, verdict="FAIL", prime_inventory_failed=2)
@@ -2372,6 +2537,7 @@ def run_offline_diff_suite(
 
     neg_cases = (
         ("reg-gmem-drop", base_rep, neg_gmem),
+        ("reg-c2c-latency-spike", base_rep, neg_c2c),
         ("reg-new-gpu-fault", base_rep, neg_fault),
         ("reg-runtime-id-drift", base_rep, neg_rid),
         ("reg-prime-inventory", base_rep, neg_prime),
@@ -2402,6 +2568,8 @@ def run_offline_diff_suite(
         "profile": "diff-all",
         "base_gmem_pct": base_rep["gmem_pct"],
         "cand_gmem_pct": cand_imp["gmem_pct"],
+        "base_c2c_mean_us": base_rep["commit_to_complete_mean_us"],
+        "cand_c2c_mean_us": cand_imp["commit_to_complete_mean_us"],
         "checks_passed": total_passed,
         "checks_failed": total_failed,
         "assertions_total": total_passed + total_failed,
@@ -2461,6 +2629,31 @@ def _build_inline_svg(res: Dict[str, Any]) -> str:
         bw = int(round(3.0 * max(0.0, min(100.0, bg))))
         cw = int(round(3.0 * max(0.0, min(100.0, cg))))
         c_fill = "#22c55e" if res.get("overall_pass", False) else "#ef4444"
+        bc2c = res.get("base_c2c_mean_us")
+        cc2c = res.get("cand_c2c_mean_us")
+        if bc2c is not None and cc2c is not None:
+            mx = max(1.0, float(bc2c), float(cc2c))
+            b_lat_w = int(round(300.0 * float(bc2c) / mx))
+            c_lat_w = int(round(300.0 * float(cc2c) / mx))
+            return (
+                '<svg viewBox="0 0 430 128" width="430" height="128" '
+                'role="img" aria-label="GPU Cross-Wave Diff GMEM and Latency Comparison">'
+                '<rect x="0" y="0" width="430" height="128" rx="6" fill="#0f172a" />'
+                '<text x="12" y="15" fill="#cbd5e1" font-size="11">Cross-Wave GPU GMEM Ratio &amp; Commit-to-Complete Latency</text>'
+                f'<text x="12" y="36" fill="#94a3b8" font-size="10">Base {bg:.1f}%</text>'
+                '<rect x="95" y="25" width="300" height="14" rx="3" fill="#334155" />'
+                f'<rect x="95" y="25" width="{bw}" height="14" rx="3" fill="#38bdf8" />'
+                f'<text x="12" y="58" fill="#94a3b8" font-size="10">Cand {cg:.1f}%</text>'
+                '<rect x="95" y="47" width="300" height="14" rx="3" fill="#334155" />'
+                f'<rect x="95" y="47" width="{cw}" height="14" rx="3" fill="{c_fill}" />'
+                f'<text x="12" y="88" fill="#94a3b8" font-size="10">Base {float(bc2c):.0f}us</text>'
+                '<rect x="95" y="77" width="300" height="14" rx="3" fill="#334155" />'
+                f'<rect x="95" y="77" width="{b_lat_w}" height="14" rx="3" fill="#38bdf8" />'
+                f'<text x="12" y="110" fill="#94a3b8" font-size="10">Cand {float(cc2c):.0f}us</text>'
+                '<rect x="95" y="99" width="300" height="14" rx="3" fill="#334155" />'
+                f'<rect x="95" y="99" width="{c_lat_w}" height="14" rx="3" fill="{c_fill}" />'
+                "</svg>"
+            )
         return (
             '<svg viewBox="0 0 430 76" width="430" height="76" '
             'role="img" aria-label="GPU Cross-Wave Diff GMEM Comparison">'
@@ -2624,9 +2817,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--no-require-metal-banner", action="store_true", help="Allow kernel-only COM6 GPU serial logs without userland RedwoodMetal banner")
     ap.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), help="Read-only cross-wave regression comparison (nx789j.gpu.diff.v1; exit 2 on regression)")
     ap.add_argument("--max-gmem-drop-pct", type=float, default=DEFAULT_MAX_GMEM_DROP_PCT, help="Max allowed GMEM%% drop in --compare mode (default: 5.0)")
+    ap.add_argument("--max-c2c-reg-pct", type=float, default=DEFAULT_MAX_C2C_REG_PCT, help="Max allowed commit-to-complete mean latency increase %% in --compare mode (default: 25.0)")
+    ap.add_argument("--max-c2c-reg-us", type=float, default=DEFAULT_MAX_C2C_REG_US, help="Absolute commit-to-complete latency hysteresis floor us in --compare mode (default: 500)")
     ap.add_argument("--allow-runtime-id-change", action="store_true", help="Permit NMB_RUNTIME_ID changes in --compare mode")
     ap.add_argument("--com7", help="Run strictly read-only live check via hot.py on COM port (e.g. COM7)")
     ap.add_argument("--com7-series", type=int, default=0, help="Collect N>=2 sequential read-only COM7 GPU snapshots")
+    ap.add_argument("--com7-retries", type=int, default=1, help="Retries (1..5) for transient COM7 busy/empty read-only commands (default: 1)")
     ap.add_argument("--interval-ms", type=int, default=500, help="Delay in ms between --com7-series snapshots (default: 500)")
     ap.add_argument("--hot-py", help="Path to hot.py for --com7 mode")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout seconds in --com7 mode (default: 15)")
@@ -2653,6 +2849,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             base_obj,
             cand_obj,
             max_gmem_drop_pct=args.max_gmem_drop_pct,
+            max_c2c_reg_pct=args.max_c2c_reg_pct,
+            max_c2c_reg_us=args.max_c2c_reg_us,
             allow_runtime_id_change=args.allow_runtime_id_change,
         )
     elif args.serial_log or args.serial_stdin:
@@ -2682,6 +2880,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.expected_runtime_id,
             args.min_gmem_pct,
             args.timeout,
+            retries=args.com7_retries,
         )
     elif args.com7:
         res = run_com7_live(
@@ -2691,6 +2890,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.expected_runtime_id,
             args.min_gmem_pct,
             args.timeout,
+            retries=args.com7_retries,
         )
     elif args.stdin or args.bundle_file:
         raw = sys.stdin.read() if args.stdin else args.bundle_file.read_text(encoding="utf-8", errors="replace")

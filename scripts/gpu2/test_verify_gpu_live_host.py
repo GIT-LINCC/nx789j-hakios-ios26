@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host verification & cross-repo fleet_dashboard integration suite for verify_gpu_live.py (Wave 8).
+"""Host verification & cross-repo fleet_dashboard integration suite for verify_gpu_live.py (Wave 8-10).
 
 Verifies:
   1. `py_compile` & pure-LF (0 CR) on `scripts/gpu2/verify_gpu_live.py`.
@@ -60,10 +60,13 @@ def test_help_and_fleet_cli_contract() -> None:
         "serial-all",
         "diff-all",
         "--compare",
+        "--max-c2c-reg-pct",
+        "--max-c2c-reg-us",
         "--serial-log",
         "--serial-stdin",
         "--com7",
         "--com7-series",
+        "--com7-retries",
         "--interval-ms",
         "--hot-py",
         "--timeout",
@@ -504,28 +507,49 @@ def test_compare_diff_and_com7_live_fallback() -> None:
         d = json.loads(p.stdout)
         assert d["schema"] == "nx789j.gpu.diff.v1"
         assert d["verdict"] == "PASS" and d["overall_pass"] is True
-        assert d["fixtures_passed"] == d["fixtures_total"] == 7
-        assert len(d["negative_guards"]) == 5 and all(v == "CAUGHT" for v in d["negative_guards"].values())
+        assert d["fixtures_passed"] == d["fixtures_total"] == 8
+        assert len(d["negative_guards"]) == 6 and all(v == "CAUGHT" for v in d["negative_guards"].values())
+        assert d["negative_guards"].get("reg-c2c-latency-spike") == "CAUGHT"
+        assert d["base_c2c_mean_us"] == 3135 and d["cand_c2c_mean_us"] == 2600
 
         hd = html_d.read_text(encoding="utf-8")
-        assert "Cross-Wave GPU GMEM Ratio" in hd and "<svg " in hd
+        assert "Cross-Wave GPU GMEM Ratio" in hd and "Commit-to-Complete Latency" in hd and "<svg " in hd
         for bad in ("http://", "https://", "<script", "cdn.", "@import"):
             assert bad not in hd.lower()
 
-        # File-based --compare: PASS (rc=0) vs REGRESSED (rc=2)
-        base_snap = vgl._make_snapshot_bundle(gmem_passes=850, sys_auto_passes=60, sys_other_passes=15)
+        # File-based --compare: PASS (rc=0) vs GMEM REGRESSED (rc=2) vs C2C Latency REGRESSED (rc=2) + hysteresis floor
+        v58_c2c_lines = (
+            "redwood-metal T4 G commit-to-complete n=8788 total=27554ms max=16ms mean=3135us\n"
+            "redwood-metal T4 H frame-gpu <1=762 <2=1088 <4=5780 <8=1111 <16=29 <32=1 <64=0 <128=0 <256=0 more=0\n"
+            "redwood-metal T4 TH cpu 30488ms in 30007ms | ca.display.prim:21988 native-metal-en:5104 m2v-complete:1920\n"
+            "RedwoodGPU: 598 submissions in 5008 ms: 4005 command buffers and 52070 buffers named, "
+            "308 KB out of the cache in 41 us a submission; the GPU worked 3248 us on each of 598\n"
+        )
+        base_snap = vgl._make_snapshot_bundle(
+            gmem_passes=850, sys_auto_passes=60, sys_other_passes=15, extra_log=v58_c2c_lines
+        )
         base_r = vgl.verify_gpu_live(
             stats_text=base_snap["stats"], prime_text=base_snap["prime"],
             log_text=base_snap["log"], ps_text=base_snap["ps"],
         )
-        good_r = dict(base_r, gmem_pct=95.0)
+        assert base_r["commit_to_complete_mean_us"] == 3135
+        assert base_r["commit_to_complete_max_ms"] == 16
+        assert base_r["commit_to_complete_count"] == 8788
+        assert base_r["frame_gpu_under_8ms_pct"] == 99.66
+        assert base_r["gpu_work_mean_us"] == 3248
+        assert base_r["parsed"]["telemetry"]["thread_cpu"]["native-metal-en"] == 5104
+
+        good_r = dict(base_r, gmem_pct=95.0, commit_to_complete_mean_us=3400)  # +265us / +8.5% within hysteresis
         bad_r = dict(base_r, gmem_pct=70.0)
+        bad_c2c_r = dict(base_r, commit_to_complete_mean_us=4600)  # +1465us / +46.7% -> REGRESSED rc=2
         f_base = tdir / "base.json"
         f_good = tdir / "good.json"
         f_bad = tdir / "bad.json"
+        f_bad_c2c = tdir / "bad_c2c.json"
         f_base.write_text(json.dumps(base_r), encoding="utf-8", newline="\n")
         f_good.write_text(json.dumps(good_r), encoding="utf-8", newline="\n")
         f_bad.write_text(json.dumps(bad_r), encoding="utf-8", newline="\n")
+        f_bad_c2c.write_text(json.dumps(bad_c2c_r), encoding="utf-8", newline="\n")
 
         p_ok = run_cli("--compare", str(f_base), str(f_good))
         assert p_ok.returncode == 0, p_ok.stdout
@@ -537,6 +561,30 @@ def test_compare_diff_and_com7_live_fallback() -> None:
         d_reg = json.loads(p_reg.stdout)
         assert d_reg["verdict"] == "REGRESSED" and d_reg["overall_pass"] is False
         assert any("GMEM_RATIO_REGRESSION" in r for r in d_reg["blocking_reasons"]), d_reg["blocking_reasons"]
+
+        p_c2c = run_cli("--compare", str(f_base), str(f_bad_c2c), "--max-c2c-reg-pct", "25", "--max-c2c-reg-us", "500")
+        assert p_c2c.returncode == 2, f"Expected exit code 2 on c2c latency regression, got {p_c2c.returncode}: {p_c2c.stdout}"
+        d_c2c = json.loads(p_c2c.stdout)
+        assert d_c2c["verdict"] == "REGRESSED" and d_c2c["overall_pass"] is False
+        assert any("COMMIT_TO_COMPLETE_LATENCY_REGRESSION" in r for r in d_c2c["blocking_reasons"]), d_c2c["blocking_reasons"]
+
+        # Test --com7-retries recovery via temporary mock hot.py (first call returns RUN error, second succeeds)
+        state_file = tdir / "retry_cnt.txt"
+        mock_hot = tdir / "mock_hot.py"
+        mock_hot.write_text(
+            "import pathlib, sys\n"
+            f"sf = pathlib.Path({str(state_file)!r})\n"
+            "n = int(sf.read_text()) if sf.exists() else 0\n"
+            "sf.write_text(str(n + 1))\n"
+            "if n < 2:\n"
+            "    print('RUN error: busy')\n"
+            "else:\n"
+            "    print('hw.nx789j_gpu_stats: cur_mhz=900 busy_us=12345 gpu_faults=0\\n[exit=0]')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        out_retry = vgl._run_readonly_com7_cmd(mock_hot, "COM7", vgl.READONLY_SYSCTL_CMD, 10, retries=2)
+        assert "cur_mhz=900" in out_retry and int(state_file.read_text()) == 3, out_retry
 
         # Real-HW COM7 console-only live mode (installed-bundle markers + prime.log + hot.py OP_PS + NUL-padded sysctl)
         def hw_com7_mock(cmd: str) -> str:
@@ -580,11 +628,11 @@ def test_compare_diff_and_com7_live_fallback() -> None:
             )
             pf = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=20)
             assert pf.returncode == 0 and "FLEET_GPU_DIFF_NORM_OK" in pf.stdout, pf.stdout + pf.stderr
-    print("  [PASS] 10. --compare / diff-all (7/7, rc=2) + live COM7 installed-bundle/OP_PS + fleet_dashboard diff norm")
+    print("  [PASS] 10. --compare / diff-all (8/8, c2c rc=2) + --com7-retries + v58-wave6 c2c/hist/work parse + fleet diff norm")
 
 
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-9) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-10) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
