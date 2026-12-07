@@ -26,8 +26,10 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import html
+import io
 import json
 import re
 import shlex
@@ -1822,6 +1824,108 @@ def evaluate_trend(
     }
 
 
+def _natural_wave_key(label: str) -> list[tuple[int, int | str]]:
+    parts = re.split(r"(\d+)", label.lower())
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts if p]
+
+
+def discover_trend_dir(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    """Recursively discover baseband verify/series JSON snapshots inside `trend_dir` in natural wave order."""
+    found: list[tuple[str, dict[str, Any]]] = []
+    if not trend_dir.is_dir():
+        return found
+    seen_labels: set[str] = set()
+    for fp in sorted(trend_dir.rglob("*.json")):
+        if not fp.is_file() or fp.name == "bundle_manifest.json":
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        sch = str(obj.get("schema") or "")
+        if sch not in (VERIFY_SCHEMA, SERIES_SCHEMA):
+            continue
+        if isinstance(obj.get("results"), list) and "ipa" not in obj and "timeline" not in obj:
+            continue
+        label = str(obj.get("wave_name") or "")
+        if not label:
+            man = fp.parent / "bundle_manifest.json"
+            if man.is_file():
+                try:
+                    w = json.loads(man.read_text(encoding="utf-8")).get("wave_name")
+                    if w:
+                        label = str(w)
+                except Exception:
+                    pass
+        if not label:
+            label = fp.parent.name if fp.name in ("baseband_verdict.json", "baseband_series.json") and fp.parent != trend_dir else fp.stem
+        base_lbl = label
+        idx = 2
+        while label in seen_labels:
+            label = f"{base_lbl}_{idx}"
+            idx += 1
+        seen_labels.add(label)
+        found.append((label, obj))
+    found.sort(key=lambda item: _natural_wave_key(item[0]))
+    return found
+
+
+def _csv_safe_cell(val: Any) -> str:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return str(val)
+    s = str(val if val is not None else "").replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    if s and s[0] in ("=", "+", "-", "@", "\t"):
+        if not re.fullmatch(r"[-+]\d+(?:\.\d+)?%?", s):
+            s = "'" + s
+    return s
+
+
+def render_report_csv(payload: dict[str, Any]) -> str:
+    """Render pure-LF RFC-4180 CSV ledger with spreadsheet formula-injection neutralization."""
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    schema = str(payload.get("schema", VERIFY_SCHEMA))
+    if schema == TREND_SCHEMA and isinstance(payload.get("waves"), list):
+        w.writerow(["wave", "status", "diagnostic_tier", "ipa_state", "tx_pkts", "rx_pkts", "rx_cache_hit_pct", "rx_multi_batch_pct", "ul_db_save_pct", "volte_imm", "pdp1_wake_lat_max_ms", "gsi_irq_storm", "safety_ok"])
+        for rw in payload["waves"]:
+            w.writerow([_csv_safe_cell(rw.get(k)) for k in ("wave", "status", "diagnostic_tier", "ipa_state_name", "tx_pkts", "rx_pkts", "rx_cache_hit_pct", "rx_multi_batch_pct", "ul_db_save_pct", "volte_imm", "pdp1_wake_lat_max_ms", "gsi_irq_storm", "safety_ok")])
+    elif schema == SERIES_SCHEMA and isinstance(payload.get("timeline"), list):
+        w.writerow(["sample", "ts_ms", "status", "tx_pkts", "delta_tx_pkts", "rx_pkts", "delta_rx_pkts", "ul_batches", "ul_db_saved", "volte_imm", "pdp1_gap_max_ms", "pdp1_gaps_gt60ms"])
+        for p in payload["timeline"]:
+            w.writerow([_csv_safe_cell(p.get(k)) for k in ("label", "ts_ms", "status", "tx_pkts", "delta_tx_pkts", "rx_pkts", "delta_rx_pkts", "ul_batches", "ul_db_saved", "volte_imm", "pdp1_gap_max_ms", "pdp1_gaps_gt60ms")])
+    elif schema == DIFF_SCHEMA and isinstance(payload.get("metrics"), list):
+        w.writerow(["metric", "base", "cand", "delta", "unit", "outcome"])
+        for m in payload["metrics"]:
+            w.writerow([_csv_safe_cell(m.get(k)) for k in ("name", "base", "cand", "delta", "unit", "outcome")])
+    elif schema == SERIAL_SCHEMA and isinstance(payload.get("milestones"), list):
+        w.writerow(["line", "kind", "label", "ok"])
+        for m in payload["milestones"]:
+            w.writerow([_csv_safe_cell(m.get(k)) for k in ("line", "kind", "label", "ok")])
+    elif schema == BUNDLE_VERIFY_SCHEMA and isinstance(payload.get("checks"), list):
+        w.writerow(["gate", "pass", "detail"])
+        for c in payload["checks"]:
+            w.writerow([_csv_safe_cell(c.get(k)) for k in ("name", "pass", "detail")])
+    else:
+        ipa = payload.get("ipa", {}) if isinstance(payload.get("ipa"), dict) else {}
+        w.writerow(["schema", "status", "diagnostic_tier", "tx_pkts", "rx_pkts", "ul_batches", "ul_db_saved", "volte_imm", "readonly", "lun5_touched", "zero_pii_ok"])
+        w.writerow([
+            _csv_safe_cell(schema),
+            _csv_safe_cell(payload.get("status", "FAIL")),
+            _csv_safe_cell(payload.get("diagnostic_tier", "")),
+            _nested_int(ipa, "traffic", "tx_pkts"),
+            _nested_int(ipa, "traffic", "rx_pkts"),
+            _nested_int(ipa, "w8", "ul_batches"),
+            _nested_int(ipa, "w8", "ul_db_saved"),
+            _nested_int(ipa, "w8", "volte_imm"),
+            _csv_safe_cell(payload.get("readonly", True)),
+            _csv_safe_cell(payload.get("lun5_touched", False)),
+            _csv_safe_cell(payload.get("zero_pii_ok", True)),
+        ])
+    return buf.getvalue().replace("\r\n", "\n").replace("\r", "")
+
+
 def load_trend_inputs(paths: list[Path]) -> list[tuple[str, dict[str, Any]]]:
     entries: list[tuple[str, dict[str, Any]]] = []
     for p in paths:
@@ -2402,6 +2506,8 @@ def export_baseband_bundle(
     (bundle_dir / primary_name).write_bytes(primary_bytes)
     (bundle_dir / "baseband_report.html").write_bytes(render_report_html(payload).encode("utf-8"))
     (bundle_dir / "baseband_report.md").write_bytes(render_report_md(payload).encode("utf-8"))
+    if schema in (TREND_SCHEMA, SERIES_SCHEMA):
+        (bundle_dir / "baseband_ledger.csv").write_bytes(render_report_csv(payload).encode("utf-8"))
 
     artifacts: list[dict[str, Any]] = []
     for fp in sorted(bundle_dir.rglob("*")):
@@ -2648,6 +2754,13 @@ def verify_baseband_bundle(
                             for req_k in ("verdict", "overall_pass", "regressions", "metrics"):
                                 if req_k not in doc:
                                     json_issues.append(f"{rel}:diff_missing_{req_k}")
+                elif ext == ".csv":
+                    try:
+                        crows = list(csv.reader(io.StringIO(txt)))
+                        if len(crows) < 2 or len(crows[0]) < 2:
+                            json_issues.append(f"{rel}:csv_too_short")
+                    except Exception as exc:
+                        json_issues.append(f"{rel}:invalid_csv({exc})")
     zero_pii_ok = len(pii_issues) == 0
     _chk(
         "json_contracts_readonly_and_zero_pii",
@@ -2701,6 +2814,7 @@ def write_optional_reports(
     md_path: Path | None,
     bundle_dir: Path | None = None,
     wave_name: str | None = None,
+    csv_path: Path | None = None,
 ) -> None:
     if html_path is not None:
         html_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2708,6 +2822,9 @@ def write_optional_reports(
     if md_path is not None:
         md_path.parent.mkdir(parents=True, exist_ok=True)
         md_path.write_bytes(render_report_md(payload).encode("utf-8"))
+    if csv_path is not None:
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        csv_path.write_bytes(render_report_csv(payload).encode("utf-8"))
     if bundle_dir is not None:
         export_baseband_bundle(payload, bundle_dir, wave_name=wave_name)
 
@@ -3279,6 +3396,7 @@ def run_offline_bundle_suite(
     md_path: Path | None = None,
     bundle_dir: Path | None = None,
     wave_name: str | None = None,
+    csv_path: Path | None = None,
 ) -> int:
     """Self-contained zero-residue offline CI suite (`--offline-fixture bundle-all`) for fleet_dashboard --include-bundles."""
     checks: list[dict[str, Any]] = []
@@ -3294,6 +3412,8 @@ def run_offline_bundle_suite(
     com6_res = evaluate_serial_log(com6_fx["log"], expect_profile=com6_fx["profile"])
     diff_fx = DIFF_FIXTURES["diff-v58w6-to-v58w7-live-recovery"]
     diff_res = compare_verdicts(diff_fx["base"], diff_fx["cand"])
+    trend_fx = TREND_FIXTURES["trend-v58w6-w7-w8-evolution"]
+    trend_res = evaluate_trend(trend_fx["waves"])
     w6_q_fx = OFFLINE_FIXTURES["v58-wave6-quiesced-safe"]
     fail_snap = evaluate_snapshot(w6_q_fx["qmi"], w6_q_fx["ipa"], w6_q_fx["bb"], expect_profile="any")
 
@@ -3301,9 +3421,10 @@ def run_offline_bundle_suite(
         td_p = Path(td)
         pos_items = [
             ("v58-wave7-live-unicom", w7_snap, "v58-wave7-live"),
-            ("series-5g-upload", ser_res, "v58-wave15-series"),
-            ("serial-volte-dsds-boot", com6_res, "v58-wave15-serial"),
-            ("diff-v58w6-to-v58w7-live-recovery", diff_res, "v58-wave15-diff"),
+            ("series-5g-upload", ser_res, "v58-wave16-series"),
+            ("serial-volte-dsds-boot", com6_res, "v58-wave16-serial"),
+            ("diff-v58w6-to-v58w7-live-recovery", diff_res, "v58-wave16-diff"),
+            ("trend-v58w6-w7-w8-evolution", trend_res, "v58-wave16-trend"),
         ]
         base_bdir = td_p / "v58-wave7-live-unicom"
         for sname, payload, wlbl in pos_items:
@@ -3402,7 +3523,7 @@ def run_offline_bundle_suite(
         "readonly": True,
         "lun5_touched": False,
         "zero_pii_ok": True,
-        "wave_name": wave_name or "v58-wave15-bundle-ci",
+        "wave_name": wave_name or "v58-wave16-bundle-ci",
         "artifact_count": sum(s["artifact_count"] for s in scenarios.values()),
         "checks_passed": passed,
         "checks_failed": failed,
@@ -3413,7 +3534,7 @@ def run_offline_bundle_suite(
         "failures": failures,
         "warnings": [],
     }
-    write_optional_reports(summary, html_path, md_path, bundle_dir, wave_name)
+    write_optional_reports(summary, html_path, md_path, bundle_dir, wave_name, csv_path)
     if as_json:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
@@ -3431,6 +3552,7 @@ def run_offline_trend_suite(
     md_path: Path | None = None,
     bundle_dir: Path | None = None,
     wave_name: str | None = None,
+    csv_path: Path | None = None,
 ) -> int:
     results: list[dict[str, Any]] = []
     all_ok = True
@@ -3448,7 +3570,7 @@ def run_offline_trend_suite(
     if len(results) == 1:
         primary = dict(results[0])
         primary["mode"] = "offline-trend-fixture"
-        write_optional_reports(primary, html_path, md_path, bundle_dir, wave_name)
+        write_optional_reports(primary, html_path, md_path, bundle_dir, wave_name, csv_path)
         if as_json:
             print(json.dumps(primary, indent=2, sort_keys=True))
         else:
@@ -3474,7 +3596,7 @@ def run_offline_trend_suite(
         "errors": [] if all_ok else ["trend_fixture_mismatch"],
         "warnings": [],
     }
-    write_optional_reports(summary, html_path, md_path, bundle_dir, wave_name)
+    write_optional_reports(summary, html_path, md_path, bundle_dir, wave_name, csv_path)
     if as_json:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
@@ -3489,13 +3611,14 @@ def run_offline_fixtures(
     md_path: Path | None = None,
     bundle_dir: Path | None = None,
     wave_name: str | None = None,
+    csv_path: Path | None = None,
 ) -> int:
     if name == "bundle-all":
-        return run_offline_bundle_suite(as_json, html_path, md_path, bundle_dir, wave_name)
+        return run_offline_bundle_suite(as_json, html_path, md_path, bundle_dir, wave_name, csv_path)
     if name == "trend-all":
-        return run_offline_trend_suite(list(TREND_FIXTURES.keys()), as_json, html_path, md_path, bundle_dir, wave_name)
+        return run_offline_trend_suite(list(TREND_FIXTURES.keys()), as_json, html_path, md_path, bundle_dir, wave_name, csv_path)
     if name in TREND_FIXTURES:
-        return run_offline_trend_suite([name], as_json, html_path, md_path, bundle_dir, wave_name)
+        return run_offline_trend_suite([name], as_json, html_path, md_path, bundle_dir, wave_name, csv_path)
 
     single_targets: list[str] = []
     series_targets: list[str] = []
@@ -3603,7 +3726,7 @@ def run_offline_fixtures(
         "matched": sum(1 for r in results if r["fixture_matched"]),
         "results": results,
     }
-    write_optional_reports(summary, html_path, md_path, bundle_dir, wave_name)
+    write_optional_reports(summary, html_path, md_path, bundle_dir, wave_name, csv_path)
     if as_json:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
@@ -3848,6 +3971,7 @@ def run_com7_readonly(
     sleeper: Callable[[float], None] = time.sleep,
     bundle_dir: Path | None = None,
     wave_name: str | None = None,
+    csv_path: Path | None = None,
 ) -> int:
     assert_valid_com7_port(port)
     assert_readonly_command(READONLY_SYSCTL_CMD)
@@ -3874,7 +3998,7 @@ def run_com7_readonly(
             "warnings": [],
             "stderr": "<REDACTED_PII>" if pii_errs else err_snip,
         }
-        write_optional_reports(err_obj, html_path, md_path, bundle_dir, wave_name)
+        write_optional_reports(err_obj, html_path, md_path, bundle_dir, wave_name, csv_path)
         print(json.dumps(err_obj, indent=2) if as_json else f"FAIL: {err_obj['errors'][0]}")
         return 2
     bb, qmi, ipa = split_combined_sysctl_text(stdout)
@@ -3883,7 +4007,7 @@ def run_com7_readonly(
     res["mode"] = "com7-readonly"
     res["com7_attempts"] = attempts
     res["com7_retried"] = attempts > 1
-    write_optional_reports(res, html_path, md_path, bundle_dir, wave_name)
+    write_optional_reports(res, html_path, md_path, bundle_dir, wave_name, csv_path)
     print(json.dumps(res, indent=2, sort_keys=True) if as_json else f"VERDICT={res['status']} tier={res['diagnostic_tier']} errors={res['errors']}")
     return 0 if res["status"] == "PASS" else 2
 
@@ -3904,6 +4028,7 @@ def collect_com7_series(
     retries: int = 0,
     bundle_dir: Path | None = None,
     wave_name: str | None = None,
+    csv_path: Path | None = None,
 ) -> int:
     assert_valid_com7_port(port)
     max_r = _validate_com7_retries(retries)
@@ -3939,7 +4064,7 @@ def collect_com7_series(
                 "warnings": [],
                 "stderr": "<REDACTED_PII>" if pii_errs else err_snip,
             }
-            write_optional_reports(err_obj, html_path, md_path, bundle_dir, wave_name)
+            write_optional_reports(err_obj, html_path, md_path, bundle_dir, wave_name, csv_path)
             print(json.dumps(err_obj, indent=2) if as_json else f"FAIL: {err_obj['errors'][0]}")
             return 2
         bb, qmi, ipa = split_combined_sysctl_text(stdout)
@@ -3951,7 +4076,7 @@ def collect_com7_series(
     res["mode"] = "com7-series-readonly"
     res["com7_attempts"] = total_attempts
     res["com7_retried"] = total_attempts > count
-    write_optional_reports(res, html_path, md_path, bundle_dir, wave_name)
+    write_optional_reports(res, html_path, md_path, bundle_dir, wave_name, csv_path)
     if as_json:
         print(json.dumps(res, indent=2, sort_keys=True))
     else:
@@ -3981,10 +4106,11 @@ def main() -> int:
     ap.add_argument("--offline-fixture", choices=fixture_choices)
     ap.add_argument("--compare", nargs=2, type=Path, metavar=("BASE_JSON", "CUR_JSON"), help="Read-only cross-wave regression comparison")
     ap.add_argument("--trend", nargs="+", type=Path, metavar="WAVE_PATH", help="Read-only multi-wave evolution trend across 2+ JSON files or bundle dirs")
+    ap.add_argument("--trend-dir", type=Path, help="Auto-discover baseband wave snapshots in natural wave order for --trend evaluation")
     ap.add_argument("--max-ul-sav-drop-pct", type=float, default=15.0, help="Max allowed UL doorbell savings drop percentage in --trend (default 15.0)")
     ap.add_argument("--verify-bundle", type=Path, help="Read-only 7-gate SHA256/LF/zero-CDN/zero-PII audit of an exported bundle dir")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, require bundle_manifest.overall_pass == true")
-    ap.add_argument("--export-bundle", type=Path, help="Export self-contained tamper-evident bundle (JSON/HTML/MD + manifest + SHA256SUMS.txt)")
+    ap.add_argument("--export-bundle", type=Path, help="Export self-contained tamper-evident bundle (JSON/HTML/MD + CSV + manifest + SHA256SUMS.txt)")
     ap.add_argument("--wave-name", type=str, default=None, help="Optional wave label embedded in exported bundle_manifest.json")
     ap.add_argument("--stdin", action="store_true", help="Read combined single-snapshot sysctl lines from stdin")
     ap.add_argument("--series", type=Path, help="Read multi-sample time-series file (JSON array, NDJSON, or text)")
@@ -4005,6 +4131,7 @@ def main() -> int:
     ap.add_argument("--ipa-only", action="store_true", help="Validate hw.nx789j_ipa_stats only")
     ap.add_argument("--report-html", type=Path, help="Write zero-dependency offline HTML5 diagnostic dashboard")
     ap.add_argument("--report-md", type=Path, help="Write concise pure-LF Markdown summary report")
+    ap.add_argument("--report-csv", type=Path, help="Write pure-LF RFC-4180 CSV telemetry/evolution ledger")
     ap.add_argument("--json", action="store_true", help="Emit machine-parseable JSON verdict")
     args = ap.parse_args()
 
@@ -4013,7 +4140,7 @@ def main() -> int:
 
     if args.verify_bundle is not None:
         res = verify_baseband_bundle(args.verify_bundle, require_pass=args.require_pass)
-        write_optional_reports(res, args.report_html, args.report_md)
+        write_optional_reports(res, args.report_html, args.report_md, csv_path=args.report_csv)
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
@@ -4031,6 +4158,7 @@ def main() -> int:
             args.report_md,
             args.export_bundle,
             args.wave_name,
+            args.report_csv,
         )
 
     if args.compare is not None:
@@ -4038,7 +4166,7 @@ def main() -> int:
         cand_obj = json.loads(args.compare[1].read_text(encoding="utf-8"))
         res = compare_verdicts(base_obj, cand_obj)
         res["mode"] = "compare"
-        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name)
+        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name, args.report_csv)
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
@@ -4048,10 +4176,12 @@ def main() -> int:
             )
         return 0 if res["overall_pass"] else 2
 
-    if args.trend is not None:
-        wave_entries = load_trend_inputs(args.trend)
+    if args.trend is not None or args.trend_dir is not None:
+        wave_entries = discover_trend_dir(args.trend_dir) if args.trend_dir is not None else load_trend_inputs(args.trend)
         res = evaluate_trend(wave_entries, max_ul_sav_drop_pct=args.max_ul_sav_drop_pct)
-        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name)
+        if args.trend_dir is not None:
+            res["mode"] = "trend-dir"
+        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name, args.report_csv)
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
@@ -4066,7 +4196,7 @@ def main() -> int:
         raw_log = sys.stdin.read() if args.serial_log_stdin else args.serial_log.read_text(encoding="utf-8", errors="replace")
         res = evaluate_serial_log(raw_log, expect_profile=args.serial_profile)
         res["mode"] = "serial-log-stdin" if args.serial_log_stdin else "serial-log-file"
-        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name)
+        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name, args.report_csv)
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
@@ -4092,6 +4222,7 @@ def main() -> int:
             retries=args.com7_retries,
             bundle_dir=args.export_bundle,
             wave_name=args.wave_name,
+            csv_path=args.report_csv,
         )
 
     if args.com7:
@@ -4107,6 +4238,7 @@ def main() -> int:
             retries=args.com7_retries,
             bundle_dir=args.export_bundle,
             wave_name=args.wave_name,
+            csv_path=args.report_csv,
         )
 
     if args.series is not None or args.series_stdin:
@@ -4119,7 +4251,7 @@ def main() -> int:
             interval_ms=args.interval_ms,
         )
         res["mode"] = "series-stdin" if args.series_stdin else "series-file"
-        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name)
+        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name, args.report_csv)
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
@@ -4142,10 +4274,10 @@ def main() -> int:
         ipa_t = args.ipa_stats_file.read_text(encoding="utf-8").strip()
 
     if bb_t is None and qmi_t is None and ipa_t is None:
-        ap.error("Specify one of --offline-fixture, --compare, --verify-bundle, --stdin, --series, --series-stdin, --com7, --com7-series, or stats files")
+        ap.error("Specify one of --offline-fixture, --compare, --trend, --trend-dir, --verify-bundle, --stdin, --series, --series-stdin, --com7, --com7-series, or stats files")
 
     res = evaluate_snapshot(qmi_t, ipa_t, bb_t, expect_profile=args.expect_profile, ipa_only=args.ipa_only)
-    write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name)
+    write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name, args.report_csv)
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
     else:
