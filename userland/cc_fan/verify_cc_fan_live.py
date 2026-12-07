@@ -115,6 +115,7 @@ VALID_PROFILES = (
     "boot-idle",
     "v58-wave6-live",
     "v58-wave7-live",
+    "v58-wave8-live",
     "auto-running",
     "low-batt-cap",
     "stalled",
@@ -540,6 +541,58 @@ def expected_advice(data: dict[str, Any]) -> str:
     return "healthy"
 
 
+def expected_efficiency_grade(data: dict[str, Any]) -> str:
+    """Exact 1:1 Python mirror of C `rw_fan_efficiency_grade()` in `rw_fan_core.h` (Wave 24-25)."""
+    if not data.get("valid") or not data.get("ready"):
+        return "UNAVAILABLE"
+    if data.get("broken"):
+        return "FAULT"
+    if data.get("stalled"):
+        return "STALLED"
+    duty = int(data.get("duty", 0) or 0)
+    if duty <= 0 or not data.get("running"):
+        return "IDLE"
+    rpm = int(data.get("rpm", 0) or 0)
+    if rpm == 0:
+        return "ZERO_RPM"
+    x10 = ((rpm * 10) + (duty // 2)) // duty
+    if data.get("degraded") or (duty >= 70 and x10 < 1500):
+        return "DEGRADED"
+    if x10 >= 1900:
+        return "OPTIMAL"
+    return "NOMINAL"
+
+
+def parse_efficiency_text(eff_text: str) -> dict[str, Any]:
+    """Parse single-line `rw-fanctl efficiency` output into normalized key/value pairs (Wave 25)."""
+    out: dict[str, Any] = {"has_grade": False}
+    clean = _strip_hot_run_trailer(_sanitize_serial_bytes(eff_text))
+    for raw_line in clean.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("grade=") or "rpm_per_pct=" not in line:
+            continue
+        out["has_grade"] = True
+        for tok in line.split():
+            if "=" not in tok:
+                continue
+            k, v = tok.split("=", 1)
+            if k == "duty":
+                v = v.rstrip("%")
+            out[k] = v
+        break
+    return out
+
+
+def extract_efficiency_from_stream(text: str) -> str | None:
+    """Extract optional `rw-fanctl efficiency` line from a combined stdin/COM7 stream (Wave 25)."""
+    clean = _strip_hot_run_trailer(_sanitize_serial_bytes(text))
+    for raw_line in clean.splitlines():
+        s = raw_line.strip()
+        if s.startswith("grade=") and "rpm_per_pct=" in s:
+            return s
+    return None
+
+
 def parse_diag_text(diag_text: str) -> dict[str, Any]:
     """Parse `rw-fanctl diag` multi-line output into normalized fields for cross-check."""
     out: dict[str, Any] = {"has_header": False}
@@ -626,6 +679,7 @@ def verify_telemetry(
     diag_text: str | None = None,
     raw_stats: str | None = None,
     expect_profile: str = "any",
+    efficiency_text: str | None = None,
 ) -> dict[str, Any]:
     """Validate fan telemetry JSON (+ optional diag & raw stats) and return structured verdict."""
     checks: list[dict[str, Any]] = []
@@ -794,8 +848,39 @@ def verify_telemetry(
         add_check("diag_json_parity", len(mismatches) == 0,
                   "21/21 diag fields match JSON" if not mismatches else "; ".join(mismatches[:8]))
 
+    # 3b. Optional 3-source cross-check against `rw-fanctl efficiency` (Wave 25, gracefully skipped if absent)
+    if efficiency_text is not None:
+        ef = parse_efficiency_text(efficiency_text)
+        ef_mis: list[str] = []
+        if not ef.get("has_grade"):
+            ef_mis.append("missing_efficiency_line")
+        exp_rpp_val = (
+            (((data["rpm"] * 10) + (data["duty"] // 2)) // data["duty"]) / 10.0
+            if (data["ready"] and data["duty"] > 0)
+            else None
+        )
+        exp_eff_pairs = {
+            "grade": expected_efficiency_grade(data),
+            "status": str(data["status"]),
+            "mode": str(data["mode"]),
+            "duty": str(data["duty"]),
+            "rpm": str(data["rpm"]),
+            "rpm_per_pct": "n/a" if exp_rpp_val is None else f"{exp_rpp_val:.1f}",
+            "spin_min": str(data["spin_min"]),
+            "advice": str(data["advice"]),
+        }
+        for k, exp_v in exp_eff_pairs.items():
+            got_v = ef.get(k)
+            if got_v != exp_v:
+                ef_mis.append(f"{k}:{got_v}!={exp_v}")
+        add_check(
+            "efficiency_json_parity",
+            len(ef_mis) == 0,
+            "8/8 efficiency fields match JSON" if not ef_mis else "; ".join(ef_mis[:8]),
+        )
+
     # 4. Profile-specific assertions
-    if expect_profile in ("boot-idle", "v58-wave6-live", "v58-wave7-live"):
+    if expect_profile in ("boot-idle", "v58-wave6-live", "v58-wave7-live", "v58-wave8-live"):
         boot_ok = (
             status == "OK"
             and mode == "off"
@@ -814,7 +899,7 @@ def verify_telemetry(
         if raw_stats is not None:
             gpio_low = "g210=0/0" in raw_stats and "broken=0" in raw_stats and "stall=0" in raw_stats
             add_check("boot_idle_tlmm_g210_low", gpio_low, "g210=0/0 verified" if gpio_low else raw_stats[:120])
-        if expect_profile in ("v58-wave6-live", "v58-wave7-live"):
+        if expect_profile in ("v58-wave6-live", "v58-wave7-live", "v58-wave8-live"):
             live_ok = (
                 data["soc_dc"] is not None
                 and data["batt_dc"] is not None
@@ -824,7 +909,7 @@ def verify_telemetry(
                 and (1 <= data["batt_soc"] <= 100)
                 and (not data["low_batt_cap"])
             )
-            chk_name = "profile_v58_wave7_live_sensors" if expect_profile == "v58-wave7-live" else "profile_v58_wave6_live_sensors"
+            chk_name = f"profile_{expect_profile.replace('-', '_')}_sensors"
             add_check(
                 chk_name,
                 live_ok,
@@ -1547,6 +1632,15 @@ def _make_fixture(profile: str) -> tuple[str, str, str | None]:
             "soc_dc=580 err=0 want=0 ramp=0 chgr=0 stall=0 kicks=0 recov=0 degraded=0 "
             "spin_min=0 thrash=0 lowbatt=0 batt_soc=36"
         )
+    elif profile == "v58-wave8-live":
+        # Sanitized NX789J live silicon baseline from v58-wave8 (#1196, 75.5s boot, 0 .ips crashes, 12/14 COM7 PASS)
+        base.update(soc_dc=545, batt_dc=415, batt_soc=40)
+        raw_stats = (
+            "ready=1 broken=0 duty=0 target=0 auto=0 auto_duty=0 running=0 dark_pause=0 "
+            "rpm=0 pulses=0 starts=0 stops=0 c210=0x100 g210=0/0 batt_c=35 batt_dc=415 "
+            "soc_dc=545 err=0 want=0 ramp=0 chgr=0 stall=0 kicks=0 recov=0 degraded=0 "
+            "spin_min=0 thrash=0 lowbatt=0 batt_soc=40"
+        )
     elif profile == "auto-running":
         base.update(
             mode="auto", running=True, duty=62, want_duty=62, auto_mode=2, auto_duty=62,
@@ -1613,6 +1707,20 @@ def _make_fixture(profile: str) -> tuple[str, str, str | None]:
     return json.dumps(base, separators=(",", ":")), diag, raw_stats
 
 
+def _make_efficiency_text_from_json(jtxt: str) -> str:
+    obj = json.loads(jtxt)
+    grade = expected_efficiency_grade(obj)
+    rpp = obj.get("rpm_per_pct")
+    rpp_s = "n/a" if rpp is None else f"{float(rpp):.1f}"
+    soc_s = "n/a" if obj.get("soc_dc") is None else f"{obj['soc_dc'] / 10:.1f}°C"
+    batt_s = "n/a" if obj.get("batt_dc") is None else f"{obj['batt_dc'] / 10:.1f}°C"
+    return (
+        f"grade={grade} status={obj['status']} mode={obj['mode']} duty={obj['duty']}% "
+        f"rpm={obj['rpm']} rpm_per_pct={rpp_s} spin_min={obj['spin_min']} "
+        f"soc={soc_s} batt={batt_s} advice={obj['advice']}\n"
+    )
+
+
 def run_offline_suite(fixture: str) -> dict[str, Any]:
     if fixture == "series":
         return run_offline_series_suite()
@@ -1626,12 +1734,15 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         return run_offline_trend_suite()
     if fixture != "all":
         jtxt, dtxt, rtxt = _make_fixture(fixture)
-        return verify_telemetry(jtxt, dtxt, rtxt, expect_profile=fixture)
+        return verify_telemetry(
+            jtxt, dtxt, rtxt, expect_profile=fixture, efficiency_text=_make_efficiency_text_from_json(jtxt)
+        )
 
     profiles = (
         "boot-idle",
         "v58-wave6-live",
         "v58-wave7-live",
+        "v58-wave8-live",
         "auto-running",
         "low-batt-cap",
         "stalled",
@@ -1645,7 +1756,9 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
     total_failed = 0
     for prof in profiles:
         jtxt, dtxt, rtxt = _make_fixture(prof)
-        res = verify_telemetry(jtxt, dtxt, rtxt, expect_profile=prof)
+        res = verify_telemetry(
+            jtxt, dtxt, rtxt, expect_profile=prof, efficiency_text=_make_efficiency_text_from_json(jtxt)
+        )
         results[prof] = {
             "verdict": res["verdict"],
             "checks_passed": res["checks_passed"],
@@ -1657,28 +1770,31 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
             all_ok = False
 
     # Negative tamper checks (must FAIL cleanly!)
-    tamper_cases = []
+    tamper_cases: list[tuple[str, str, str | None, str | None, str]] = []
     # 1) Boot-idle with non-zero hardware starts must FAIL
     bad_boot = json.loads(_make_fixture("boot-idle")[0])
     bad_boot["starts"] = 1
-    tamper_cases.append(("tamper_boot_nonzero_starts", json.dumps(bad_boot), None, "boot-idle"))
+    tamper_cases.append(("tamper_boot_nonzero_starts", json.dumps(bad_boot), None, None, "boot-idle"))
     # 2) Stalled while still running must FAIL
     bad_stall = json.loads(_make_fixture("stalled")[0])
     bad_stall["running"] = True
     bad_stall["duty"] = 75
-    tamper_cases.append(("tamper_stalled_still_running", json.dumps(bad_stall), None, "stalled"))
+    tamper_cases.append(("tamper_stalled_still_running", json.dumps(bad_stall), None, None, "stalled"))
     # 3) Low-batt cap exceeded (>65%) without overheat must FAIL
     bad_lb = json.loads(_make_fixture("low-batt-cap")[0])
     bad_lb["auto_duty"] = 85
     bad_lb["want_duty"] = 85
-    tamper_cases.append(("tamper_low_batt_exceeded", json.dumps(bad_lb), None, "low-batt-cap"))
+    tamper_cases.append(("tamper_low_batt_exceeded", json.dumps(bad_lb), None, None, "low-batt-cap"))
     # 4) JSON vs diag status mismatch must FAIL
     j_ok, d_ok, _ = _make_fixture("auto-running")
-    tamper_cases.append(("tamper_diag_mismatch", j_ok, d_ok.replace("status=OK", "status=FAULT"), "auto-running"))
+    tamper_cases.append(("tamper_diag_mismatch", j_ok, d_ok.replace("status=OK", "status=FAULT"), None, "auto-running"))
+    # 5) JSON vs efficiency grade/rpm_per_pct mismatch must FAIL (Wave 25 3-source parity)
+    ef_ok = _make_efficiency_text_from_json(j_ok)
+    tamper_cases.append(("tamper_efficiency_mismatch", j_ok, d_ok, ef_ok.replace("grade=OPTIMAL", "grade=DEGRADED"), "auto-running"))
 
     neg_results: dict[str, str] = {}
-    for name, jt, dt, prof in tamper_cases:
-        r = verify_telemetry(jt, dt, None, expect_profile=prof)
+    for name, jt, dt, eft, prof in tamper_cases:
+        r = verify_telemetry(jt, dt, None, expect_profile=prof, efficiency_text=eft)
         caught = r["verdict"] == "FAIL"
         neg_results[name] = "CAUGHT" if caught else "MISSED"
         if caught:
@@ -2079,6 +2195,7 @@ def run_com7_live(
         fallback_reason = f"rw_fanctl_run_unavailable:{str(exc)[:80]}"
 
     if jline is not None:
+        eff_out: str | None = None
         try:
             d_raw = _run_readonly_com7_cmd(
                 hot_py, port, READONLY_DIAG_CMD, timeout_s,
@@ -2088,8 +2205,21 @@ def run_com7_live(
                 diag_out = d_raw
         except Exception:
             diag_out = None
-        verdict = verify_telemetry(jline, diag_out, raw_stats, expect_profile=expect_profile)
-        verdict["capture_source"] = "com7-rw-fanctl+sysctl"
+        try:
+            e_raw = _run_readonly_com7_cmd(
+                hot_py, port, READONLY_EFFICIENCY_CMD, timeout_s,
+                retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=rstats,
+            )
+            if "usage:" not in e_raw.lower():
+                eff_out = extract_efficiency_from_stream(e_raw)
+        except Exception:
+            eff_out = None
+        verdict = verify_telemetry(
+            jline, diag_out, raw_stats, expect_profile=expect_profile, efficiency_text=eff_out
+        )
+        verdict["capture_source"] = (
+            "com7-rw-fanctl+efficiency+sysctl" if eff_out is not None else "com7-rw-fanctl+sysctl"
+        )
         if check_install:
             _attach_install_checks(
                 verdict,
@@ -2594,14 +2724,17 @@ def run_offline_diff_suite() -> dict[str, Any]:
 
     j_w6, d_w6, r_w6 = _make_fixture("v58-wave6-live")
     j_w7, d_w7, r_w7 = _make_fixture("v58-wave7-live")
+    j_w8, d_w8, r_w8 = _make_fixture("v58-wave8-live")
     base_w6_live = verify_telemetry(j_w6, d_w6, r_w6, expect_profile="v58-wave6-live")
     cur_w7_live = verify_telemetry(j_w7, d_w7, r_w7, expect_profile="v58-wave7-live")
+    cur_w8_live = verify_telemetry(j_w8, d_w8, r_w8, expect_profile="v58-wave8-live")
 
     pos_cases = {
         "diff_all_expanded_pass": (base_all, cur_all_exp, "base_all", "cur_all_expanded"),
         "diff_series_steady_pass": (base_ser, cur_ser_same, "base_series", "cur_series"),
         "diff_stall_recovered_improvement": (base_sng_stalled, cur_sng_ok, "stalled_base", "recovered_cur"),
         "diff_v58w6_to_v58w7_live_pass": (base_w6_live, cur_w7_live, "v58-wave6-live", "v58-wave7-live"),
+        "diff_v58w7_to_v58w8_live_pass": (cur_w7_live, cur_w8_live, "v58-wave7-live", "v58-wave8-live"),
     }
 
     # Negative regression guards (each MUST return verdict=="REGRESSION" with expected codes)
@@ -3009,8 +3142,10 @@ def run_offline_trend_suite() -> dict[str, Any]:
 
     j_w6, d_w6, r_w6 = _make_fixture("v58-wave6-live")
     j_w7, d_w7, r_w7 = _make_fixture("v58-wave7-live")
-    v_w6 = verify_telemetry(j_w6, d_w6, r_w6, expect_profile="v58-wave6-live")
-    v_w7 = verify_telemetry(j_w7, d_w7, r_w7, expect_profile="v58-wave7-live")
+    j_w8, d_w8, r_w8 = _make_fixture("v58-wave8-live")
+    v_w6 = verify_telemetry(j_w6, d_w6, r_w6, expect_profile="v58-wave6-live", efficiency_text=_make_efficiency_text_from_json(j_w6))
+    v_w7 = verify_telemetry(j_w7, d_w7, r_w7, expect_profile="v58-wave7-live", efficiency_text=_make_efficiency_text_from_json(j_w7))
+    v_w8 = verify_telemetry(j_w8, d_w8, r_w8, expect_profile="v58-wave8-live", efficiency_text=_make_efficiency_text_from_json(j_w8))
 
     j_run, d_run, _ = _make_fixture("auto-running")
     v_run1 = verify_telemetry(j_run, d_run, None, expect_profile="auto-running")
@@ -3028,7 +3163,7 @@ def run_offline_trend_suite() -> dict[str, Any]:
     v_run3["telemetry"]["spin_min"] = 95
 
     pos_specs = (
-        ("trend_v58w6_to_v58w7_live", [("v58-wave6-live", v_w6), ("v58-wave7-live", v_w7)]),
+        ("trend_v58_3wave_live_silicon", [("v58-wave6-live", v_w6), ("v58-wave7-live", v_w7), ("v58-wave8-live", v_w8)]),
         ("trend_3wave_thermal_efficiency", [("wave21-run", v_run1), ("wave22-run", v_run2), ("wave23-run", v_run3)]),
     )
 
@@ -4088,11 +4223,11 @@ def _write_optional_outputs(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-23).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-25).")
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "series", "serial", "serial-all", "diff-all", "bundle-all", "trend-all", "boot-idle", "v58-wave6-live", "v58-wave7-live", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
+        choices=("all", "series", "serial", "serial-all", "diff-all", "bundle-all", "trend-all", "boot-idle", "v58-wave6-live", "v58-wave7-live", "v58-wave8-live", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
         help="Run deterministic offline fixture verification (host CI).",
     )
     src.add_argument("--stdin", action="store_true", help="Read rw-fanctl json (+ optional diag/raw stats) from stdin.")
@@ -4156,6 +4291,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Base linear backoff delay in ms between transient COM7 retries (10..5000, default: 200).",
     )
     ap.add_argument("--diag-file", help="Optional path to captured `rw-fanctl diag` output for dual-source parity check.")
+    ap.add_argument("--efficiency-file", help="Optional path to captured `rw-fanctl efficiency` output for 3-source parity check.")
     ap.add_argument("--raw-stats", help="Optional raw `hw.nx789j_fan_stats` line for GPIO g210=0/0 boot verification.")
     ap.add_argument("--raw-stats-file", help="Optional path to raw `hw.nx789j_fan_stats` line.")
     ap.add_argument("--expect-boot-silent", action="store_true", help="In --serial-log/--serial-stdin, require 0 fan starts during boot.")
@@ -4268,17 +4404,19 @@ def main(argv: list[str] | None = None) -> int:
             stream = sys.stdin.read()
             jline, diag_inline, stats_inline = extract_json_and_diag_from_stream(stream)
             diag_txt = Path(args.diag_file).read_text(encoding="utf-8") if args.diag_file else diag_inline
+            eff_txt = Path(args.efficiency_file).read_text(encoding="utf-8") if args.efficiency_file else extract_efficiency_from_stream(stream)
             raw_stats = args.raw_stats or (
                 Path(args.raw_stats_file).read_text(encoding="utf-8").strip() if args.raw_stats_file else stats_inline
             )
-            verdict = verify_telemetry(jline, diag_txt, raw_stats, expect_profile=args.expect_profile)
+            verdict = verify_telemetry(jline, diag_txt, raw_stats, expect_profile=args.expect_profile, efficiency_text=eff_txt)
         elif args.json_file:
             jline = Path(args.json_file).read_text(encoding="utf-8").strip()
             diag_txt = Path(args.diag_file).read_text(encoding="utf-8") if args.diag_file else None
+            eff_txt = Path(args.efficiency_file).read_text(encoding="utf-8") if args.efficiency_file else None
             raw_stats = args.raw_stats or (
                 Path(args.raw_stats_file).read_text(encoding="utf-8").strip() if args.raw_stats_file else None
             )
-            verdict = verify_telemetry(jline, diag_txt, raw_stats, expect_profile=args.expect_profile)
+            verdict = verify_telemetry(jline, diag_txt, raw_stats, expect_profile=args.expect_profile, efficiency_text=eff_txt)
         elif args.compare is not None:
             bp = Path(args.compare[0])
             cp = Path(args.compare[1])

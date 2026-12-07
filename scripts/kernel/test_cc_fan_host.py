@@ -1354,11 +1354,13 @@ static void test_formatters(void) {
         },
     };
     for (size_t i = 0; i < sizeof(e2e_cases) / sizeof(e2e_cases[0]); i++) {
+        char eff_buf[256];
         assert(rw_fan_parse_stats(e2e_cases[i].raw, &t));
         rw_fan_format_json_report(&t, json_buf, sizeof(json_buf));
         rw_fan_format_diag_report(&t, diag_buf, sizeof(diag_buf));
-        printf("E2E_BEGIN:%s\n%s%s%s\nE2E_END\n",
-            e2e_cases[i].profile, json_buf, diag_buf, e2e_cases[i].raw);
+        rw_fan_format_efficiency_report(&t, eff_buf, sizeof(eff_buf));
+        printf("E2E_BEGIN:%s\n%s%s%s%s\nE2E_END\n",
+            e2e_cases[i].profile, json_buf, diag_buf, eff_buf, e2e_cases[i].raw);
     }
 
     /* Fail-closed broken banner */
@@ -2165,6 +2167,7 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
         assert vd["verdict"] == "PASS" and vd["checks_failed"] == 0, f"Unexpected verdict for {prof}: {vd}"
         names = {c["name"]: c["ok"] for c in vd["checks"]}
         assert names.get("diag_json_parity") is True, f"diag_json_parity missing/failed for {prof}"
+        assert names.get("efficiency_json_parity") is True, f"efficiency_json_parity missing/failed for {prof}"
         if prof == "boot-idle":
             assert names.get("boot_idle_tlmm_g210_low") is True
 
@@ -2745,8 +2748,9 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
         assert r_dall.returncode == 0, f"--offline-fixture diff-all failed:\n{r_dall.stdout}\n{r_dall.stderr}"
         vdall = json.loads(r_dall.stdout)
         assert vdall["schema"] == "nx789j.fan.diff.v1" and vdall["verdict"] == "PASS" and vdall["readonly"] is True
-        assert vdall["checks_passed"] == 9 and vdall["checks_failed"] == 0
+        assert vdall["checks_passed"] == 10 and vdall["checks_failed"] == 0
         assert vdall["diff_suites"]["diff_v58w6_to_v58w7_live_pass"]["verdict"] == "PASS"
+        assert vdall["diff_suites"]["diff_v58w7_to_v58w8_live_pass"]["verdict"] == "PASS"
         assert len(vdall["negative_guards"]) == 5 and all(v == "CAUGHT" for v in vdall["negative_guards"].values())
         dah_b = diff_all_html.read_bytes()
         dam_b = diff_all_md.read_bytes()
@@ -2772,7 +2776,7 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
         #   - `--port COM7 run /var/jb/usr/bin/sh -c <cmd>` -> ANSI + NUL + CRLF + `[exit=0]\n`
         real_hot_log = tdp / "real_hot_calls.log"
         mock_real_hot = tdp / "mock_real_hot.py"
-        w6_j, w6_d, w6_raw = (
+        w6_j, w6_d, w6_eff, w6_raw = (
             json.dumps(vw6["telemetry"], separators=(",", ":")),
             "NX789J Cooling Fan Diagnostics\n"
             "status=OK mode=off ready=1 broken=0 stalled=0 degraded=0 low_batt_cap=0\n"
@@ -2781,6 +2785,7 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
             "thermal: soc=51.5°C batt=40.0°C batt_soc=45\n"
             "wear: starts=0 stops=0 spin_min=0 kicks=0 recov=0 thrash=0 spmi_err=0\n"
             "advice=healthy\n",
+            "grade=IDLE status=OK mode=off duty=0% rpm=0 rpm_per_pct=n/a spin_min=0 soc=51.5°C batt=40.0°C advice=healthy\n",
             "ready=1 broken=0 duty=0 target=0 auto=0 auto_duty=0 running=0 dark_pause=0 "
             "rpm=0 pulses=0 starts=0 stops=0 c210=0x100 g210=0/0 batt_c=35 batt_dc=400 "
             "soc_dc=515 err=0 want=0 ramp=0 chgr=0 stall=0 kicks=0 recov=0 degraded=0 "
@@ -2792,6 +2797,7 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
             f"logp = Path({str(real_hot_log)!r})\n"
             f"JLINE = {w6_j!r}\n"
             f"DIAG = {w6_d!r}\n"
+            f"EFF = {w6_eff!r}\n"
             f"RAW = {w6_raw!r}\n"
             f"BURST = {burst_frames!r}\n"
             "argv = sys.argv[1:]\n"
@@ -2812,6 +2818,8 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
             "        sys.stdout.buffer.write(('\\x1b[36m' + JLINE + '\\x1b[0m\\x00\\r\\n[exit=0]\\r\\n').encode('utf-8'))\n"
             "    elif 'rw-fanctl diag' in cmd:\n"
             "        sys.stdout.buffer.write((DIAG.replace('\\n', '\\r\\n') + '\\x00[exit=0]\\r\\n').encode('utf-8'))\n"
+            "    elif 'rw-fanctl efficiency' in cmd:\n"
+            "        sys.stdout.buffer.write((EFF.replace('\\n', '\\r\\n') + '\\x00[exit=0]\\r\\n').encode('utf-8'))\n"
             "    else:\n"
             "        raise SystemExit(99)\n"
             "else:\n"
@@ -2830,7 +2838,8 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
         assert r_real_com7.returncode == 0, f"real hot.py --com7 failed:\n{r_real_com7.stdout}\n{r_real_com7.stderr}"
         vrc7 = json.loads(r_real_com7.stdout)
         rc7_chks = {c["name"]: c["ok"] for c in vrc7["checks"]}
-        assert vrc7["verdict"] == "PASS" and rc7_chks.get("diag_json_parity") is True
+        assert vrc7["verdict"] == "PASS" and vrc7["capture_source"] == "com7-rw-fanctl+efficiency+sysctl"
+        assert rc7_chks.get("diag_json_parity") is True and rc7_chks.get("efficiency_json_parity") is True
         assert rc7_chks.get("boot_idle_tlmm_g210_low") is True and rc7_chks.get("profile_v58_wave6_live_sensors") is True
 
         r_real_burst = subprocess.run(
@@ -2846,9 +2855,9 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
         assert vrb["schema"] == "nx789j.fan.series.v1" and vrb["verdict"] == "PASS" and vrb["captured_samples"] == 6
 
         real_calls = real_hot_log.read_text(encoding="utf-8").splitlines()
-        assert len(real_calls) == 4, f"Expected 3 (--com7) + 1 (--com7-burst) calls, got {real_calls}"
+        assert len(real_calls) == 5, f"Expected 4 (--com7 3-source+sysctl) + 1 (--com7-burst) calls, got {real_calls}"
         assert sum(1 for c in real_calls if " sysctl hw.nx789j_fan_stats" in c) == 1
-        assert sum(1 for c in real_calls if " run /var/jb/usr/bin/sh -c " in c) == 3
+        assert sum(1 for c in real_calls if " run /var/jb/usr/bin/sh -c " in c) == 4
 
         # ANSI + NUL + CRLF real COM6 serial log sanitization test
         ansi_com6 = tdp / "com6_ansi_nul.log"
@@ -3460,6 +3469,82 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
             assert brpp_obj["verdict"] == "FAIL"
             assert {c["name"]: c["ok"] for c in brpp_obj["checks"]}.get("rpm_per_pct_parity") is False
 
+        # Wave-25: v58-wave8-live fixture + 3-wave live silicon trend + --efficiency-file + graceful legacy rw-fanctl (no efficiency)
+        r_w8live = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave8-live"],
+            capture_output=True, text=True,
+        )
+        assert r_w8live.returncode == 0, f"v58-wave8-live fixture failed:\n{r_w8live.stdout}\n{r_w8live.stderr}"
+        vw8 = json.loads(r_w8live.stdout)
+        w8_chks = {c["name"]: c["ok"] for c in vw8["checks"]}
+        assert vw8["verdict"] == "PASS" and vw8["telemetry"]["soc_dc"] == 545 and vw8["telemetry"]["batt_dc"] == 415
+        assert vw8["telemetry"]["batt_soc"] == 40 and w8_chks.get("profile_v58_wave8_live_sensors") is True
+        assert w8_chks.get("diag_json_parity") is True and w8_chks.get("efficiency_json_parity") is True
+        assert w8_chks.get("boot_idle_tlmm_g210_low") is True
+        assert vtall["trend_suites"]["trend_v58_3wave_live_silicon"]["wave_count"] == 3
+
+        # --efficiency-file 3-source positive & tampered mismatch
+        eff_ok_f = tdp / "eff_ok.txt"
+        eff_bad_f = tdp / "eff_bad.txt"
+        eff_ok_f.write_text(
+            "grade=OPTIMAL status=OK mode=auto duty=100% rpm=22000 rpm_per_pct=220.0 spin_min=5 soc=88.0°C batt=42.0°C advice=healthy\n",
+            encoding="utf-8", newline="\n",
+        )
+        eff_bad_f.write_text(
+            "grade=DEGRADED status=OK mode=auto duty=100% rpm=22000 rpm_per_pct=99.9 spin_min=5 soc=88.0°C batt=42.0°C advice=healthy\n",
+            encoding="utf-8", newline="\n",
+        )
+        r_efok = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--json-file", str(jfile), "--efficiency-file", str(eff_ok_f)],
+            capture_output=True, text=True,
+        )
+        assert r_efok.returncode == 0 and {c["name"]: c["ok"] for c in json.loads(r_efok.stdout)["checks"]}.get("efficiency_json_parity") is True
+        r_efbad = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--json-file", str(jfile), "--efficiency-file", str(eff_bad_f)],
+            capture_output=True, text=True,
+        )
+        assert r_efbad.returncode == 1 and {c["name"]: c["ok"] for c in json.loads(r_efbad.stdout)["checks"]}.get("efficiency_json_parity") is False
+
+        # Graceful skip on Wave 23 rw-fanctl (has json+diag, returns `usage:` on efficiency) with --com7-retries 3 -> 0 retries, PASS!
+        mock_w23_hot = tdp / "mock_w23_no_eff_hot.py"
+        mock_w23_hot.write_text(
+            "import sys\n"
+            f"JLINE = {w6_j!r}\n"
+            f"DIAG = {w6_d!r}\n"
+            f"RAW = {w6_raw!r}\n"
+            "argv = sys.argv[1:]\n"
+            "sub = argv[2]\n"
+            "if sub == 'sysctl':\n"
+            "    sys.stdout.buffer.write(b'status=0: ' + RAW.encode('utf-8') + b'\\x00\\r\\n')\n"
+            "elif sub == 'run':\n"
+            "    cmd = argv[5]\n"
+            "    if 'rw-fanctl json' in cmd:\n"
+            "        sys.stdout.buffer.write((JLINE + '\\r\\n[exit=0]\\r\\n').encode('utf-8'))\n"
+            "    elif 'rw-fanctl diag' in cmd:\n"
+            "        sys.stdout.buffer.write((DIAG + '[exit=0]\\r\\n').encode('utf-8'))\n"
+            "    elif 'rw-fanctl efficiency' in cmd:\n"
+            "        sys.stdout.buffer.write(b'usage: rw-fanctl {off|auto|stats|health|diag|json}\\r\\n[exit=2]\\r\\n')\n"
+            "        raise SystemExit(1)\n"
+            "    else:\n"
+            "        raise SystemExit(99)\n",
+            encoding="utf-8", newline="\n",
+        )
+        r_w23g = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7", "--expect-profile", "v58-wave6-live",
+                "--com7-retries", "3", "--com7-retry-delay-ms", "10",
+                "--hot-py", str(mock_w23_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_w23g.returncode == 0, f"graceful no-efficiency fallback failed:\n{r_w23g.stdout}\n{r_w23g.stderr}"
+        vw23g = json.loads(r_w23g.stdout)
+        w23_chks = {c["name"]: c["ok"] for c in vw23g["checks"]}
+        assert vw23g["verdict"] == "PASS" and vw23g["capture_source"] == "com7-rw-fanctl+sysctl"
+        assert w23_chks.get("diag_json_parity") is True and "efficiency_json_parity" not in w23_chks
+        assert vw23g["com7_transport"]["transient_retries_used"] == 0
+
         # Wave-22: C-generated 24-hour (172,800-tick) diurnal long-soak milestone NDJSON -> verify_series + signed bundle round-trip
         b_soak = tdp / "bundle_soak24h"
         r_soak = subprocess.run(
@@ -3569,11 +3654,13 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
     assert "--export-bundle" in v_src and "--verify-bundle" in v_src and "--require-pass" in v_src
     assert "export_verification_bundle(" in v_src and "verify_verification_bundle(" in v_src
     assert "run_offline_bundle_suite(" in v_src and '"bundle-all"' in v_src
-    assert 'TREND_SCHEMA = "nx789j.fan.trend.v1"' in v_src and '"v58-wave7-live"' in v_src
+    assert 'TREND_SCHEMA = "nx789j.fan.trend.v1"' in v_src and '"v58-wave7-live"' in v_src and '"v58-wave8-live"' in v_src
     assert '"trend-all"' in v_src and '"--trend"' in v_src and "compute_wave_trend(" in v_src
+    assert "expected_efficiency_grade(" in v_src and "parse_efficiency_text(" in v_src and "efficiency_json_parity" in v_src
+    assert '"--efficiency-file"' in v_src and "trend_v58_3wave_live_silicon" in v_src
     assert '"scripts" / "host" / "hot.py"' in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (9 profiles incl. v58-w6/w7 live + C<->Py parser zero-drift + legacy auto-fallback + --com7-sysctl-only + --check-install RO stat + --com7-retries + signed --export/--verify-bundle + bundle-all + --trend/trend-all + 24h long-soak E2E + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")
+    print("[PASS] verify_cc_fan_live.py offline suite (10 profiles incl. v58-w6/w7/w8 live + 3-source json/diag/efficiency parity + graceful legacy skip + C<->Py parser zero-drift + --com7-sysctl-only + --check-install RO stat + --com7-retries + signed --export/--verify-bundle + bundle-all + --trend/trend-all + 24h long-soak E2E + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")
 
 
 def run_static_audits() -> None:
