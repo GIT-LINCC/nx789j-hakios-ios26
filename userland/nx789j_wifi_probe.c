@@ -129,16 +129,18 @@ cmd_status(const char *ifname)
 			if (cur->ifa_addr->sa_family == AF_INET && ipv4[0] == '\0') {
 				const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
 				char tmp[INET_ADDRSTRLEN];
-				if (inet_ntop(AF_INET, &sin->sin_addr, tmp, sizeof(tmp)) != NULL &&
-				    strncmp(tmp, "169.254.", 8) != 0) {
+				if (((ntohl(sin->sin_addr.s_addr) >> 16) != 0xa9feu) &&
+				    inet_ntop(AF_INET, &sin->sin_addr, tmp, sizeof(tmp)) != NULL) {
 					strncpy(ipv4, tmp, sizeof(ipv4) - 1);
+					ipv4[sizeof(ipv4) - 1] = '\0';
 				}
 			} else if (cur->ifa_addr->sa_family == AF_INET6 && ipv6[0] == '\0') {
 				const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)cur->ifa_addr;
 				char tmp[INET6_ADDRSTRLEN];
-				if (inet_ntop(AF_INET6, &sin6->sin6_addr, tmp, sizeof(tmp)) != NULL &&
-				    strncmp(tmp, "fe80:", 5) != 0) {
+				if (!IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) &&
+				    inet_ntop(AF_INET6, &sin6->sin6_addr, tmp, sizeof(tmp)) != NULL) {
 					strncpy(ipv6, tmp, sizeof(ipv6) - 1);
+					ipv6[sizeof(ipv6) - 1] = '\0';
 				}
 			}
 #ifdef __APPLE__
@@ -254,7 +256,9 @@ cmd_ping(const char *ip, int count, int interval_ms, int timeout_ms)
 	if (count < 1) count = 1;
 	if (count > 50) count = 50;
 	if (timeout_ms < 100) timeout_ms = 100;
+	if (timeout_ms > 30000) timeout_ms = 30000;
 	if (interval_ms < 20) interval_ms = 20;
+	if (interval_ms > 10000) interval_ms = 10000;
 
 	bool is_raw = false;
 	int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
@@ -299,6 +303,9 @@ cmd_ping(const char *ip, int count, int interval_ms, int timeout_ms)
 				}
 				struct pollfd pfd = { .fd = fd, .events = POLLIN };
 				int pr = poll(&pfd, 1, (int)(rem * 1000.0) + 1);
+				if (pr < 0 && errno == EINTR) {
+					continue;
+				}
 				if (pr <= 0) {
 					break;
 				}
@@ -306,20 +313,25 @@ cmd_ping(const char *ip, int count, int interval_ms, int timeout_ms)
 				struct sockaddr_in from;
 				socklen_t flen = sizeof(from);
 				ssize_t n = recvfrom(fd, rbuf, sizeof(rbuf), 0, (struct sockaddr *)&from, &flen);
-				if (n < 8) {
+				if (n < 8 || from.sin_addr.s_addr != dst.sin_addr.s_addr) {
 					continue;
 				}
 				size_t off = 0;
 				/* Darwin SOCK_DGRAM/ICMP and SOCK_RAW include IPv4 header (version 4) */
-				if ((is_raw || ((rbuf[0] >> 4) == 4 && n >= 28)) && (rbuf[0] >> 4) == 4) {
-					size_t ihl = (size_t)(rbuf[0] & 0x0f) * 4;
-					if (ihl >= 20 && (size_t)n >= ihl + 8) {
-						off = ihl;
+				if (is_raw || ((rbuf[0] >> 4) == 4 && n >= 28)) {
+					if ((rbuf[0] >> 4) != 4) {
+						continue;
 					}
+					size_t ihl = (size_t)(rbuf[0] & 0x0f) * 4;
+					if (ihl < 20 || (size_t)n < ihl + 8) {
+						continue;
+					}
+					off = ihl;
 				}
 				if (rbuf[off] == 0 && rbuf[off + 1] == 0) {
+					uint16_t rident = (uint16_t)((uint16_t)rbuf[off + 4] << 8 | rbuf[off + 5]);
 					uint16_t rseq = (uint16_t)((uint16_t)rbuf[off + 6] << 8 | rbuf[off + 7]);
-					if (rseq == (uint16_t)seq) {
+					if ((!is_raw || rident == ident) && rseq == (uint16_t)seq) {
 						double rtt_ms = (now_monotonic_s() - t0) * 1000.0;
 						rx++;
 						sum_ms += rtt_ms;
@@ -349,38 +361,70 @@ cmd_ping(const char *ip, int count, int interval_ms, int timeout_ms)
 static int
 cmd_tcping(const char *ip, int port, int count, int timeout_ms)
 {
-	struct sockaddr_in dst;
+	struct sockaddr_storage dst;
+	socklen_t dst_len = 0;
+	int family = AF_INET;
+
 	memset(&dst, 0, sizeof(dst));
-	dst.sin_family = AF_INET;
-	dst.sin_port = htons((uint16_t)port);
-	if (inet_pton(AF_INET, ip, &dst.sin_addr) != 1 || port <= 0 || port > 65535) {
+	if (port <= 0 || port > 65535) {
 		fprintf(stderr, "TCPING_ERR invalid target %s:%d\n", ip, port);
 		return 2;
+	}
+	{
+		struct sockaddr_in *sin = (struct sockaddr_in *)&dst;
+		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&dst;
+		if (inet_pton(AF_INET, ip, &sin->sin_addr) == 1) {
+			family = AF_INET;
+			sin->sin_family = AF_INET;
+			sin->sin_port = htons((uint16_t)port);
+			dst_len = sizeof(*sin);
+		} else if (inet_pton(AF_INET6, ip, &sin6->sin6_addr) == 1) {
+			family = AF_INET6;
+			sin6->sin6_family = AF_INET6;
+			sin6->sin6_port = htons((uint16_t)port);
+			dst_len = sizeof(*sin6);
+		} else {
+			fprintf(stderr, "TCPING_ERR invalid target %s:%d\n", ip, port);
+			return 2;
+		}
 	}
 	if (count < 1) count = 1;
 	if (count > 20) count = 20;
 	if (timeout_ms < 100) timeout_ms = 100;
+	if (timeout_ms > 30000) timeout_ms = 30000;
 
 	int ok = 0;
 	double min_ms = 1e9, max_ms = 0.0, sum_ms = 0.0;
 	for (int i = 0; i < count; i++) {
-		int fd = socket(AF_INET, SOCK_STREAM, 0);
+		int fd = socket(family, SOCK_STREAM, 0);
 		if (fd < 0) continue;
 		int fl = fcntl(fd, F_GETFL, 0);
 		if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 		double t0 = now_monotonic_s();
-		int rc = connect(fd, (const struct sockaddr *)&dst, sizeof(dst));
+		int rc = connect(fd, (const struct sockaddr *)&dst, dst_len);
 		bool connected = false;
 		if (rc == 0) {
 			connected = true;
 		} else if (errno == EINPROGRESS) {
-			struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-			if (poll(&pfd, 1, timeout_ms) > 0) {
-				int soerr = 0;
-				socklen_t sl = sizeof(soerr);
-				if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0) {
-					connected = true;
+			double deadline = t0 + (double)timeout_ms * 1e-3;
+			for (;;) {
+				double rem = deadline - now_monotonic_s();
+				if (rem <= 0.0) {
+					break;
 				}
+				struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+				int pr = poll(&pfd, 1, (int)(rem * 1000.0) + 1);
+				if (pr < 0 && errno == EINTR) {
+					continue;
+				}
+				if (pr > 0) {
+					int soerr = 0;
+					socklen_t sl = sizeof(soerr);
+					if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0) {
+						connected = true;
+					}
+				}
+				break;
 			}
 		}
 		if (connected) {
@@ -404,10 +448,17 @@ cmd_tcping(const char *ip, int port, int count, int timeout_ms)
 static int
 cmd_http_get(const char *host, int port, const char *path, int timeout_s)
 {
-	struct addrinfo hints, *res = NULL;
+	struct addrinfo hints, *res = NULL, *ai;
 	char port_str[16];
+	int fd = -1, last_err = 0;
+
+	if (host == NULL || host[0] == '\0' || path == NULL || port <= 0 || port > 65535 ||
+	    strpbrk(host, "\r\n") != NULL || strpbrk(path, "\r\n") != NULL) {
+		fprintf(stderr, "HTTP_ERR invalid request arguments\n");
+		return 2;
+	}
 	memset(&hints, 0, sizeof(hints));
-	hints.ai_family = AF_INET;
+	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
 	snprintf(port_str, sizeof(port_str), "%d", port);
 
@@ -415,31 +466,38 @@ cmd_http_get(const char *host, int port, const char *path, int timeout_s)
 		fprintf(stderr, "HTTP_ERR resolve %s:%d failed\n", host, port);
 		return 2;
 	}
-	int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-	if (fd < 0) {
-		freeaddrinfo(res);
-		fprintf(stderr, "HTTP_ERR socket: %s\n", strerror(errno));
-		return 2;
-	}
 	int rcvbuf = 262144;
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-	struct timeval tv = { .tv_sec = timeout_s > 0 ? timeout_s : 20, .tv_usec = 0 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
+	struct timeval tv = { .tv_sec = timeout_s > 0 ? (timeout_s > 300 ? 300 : timeout_s) : 20, .tv_usec = 0 };
 	double t0 = now_monotonic_s();
-	if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
-		int e = errno;
+	for (ai = res; ai != NULL; ai = ai->ai_next) {
+		fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+		if (fd < 0) {
+			last_err = errno;
+			continue;
+		}
+		(void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+		(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		t0 = now_monotonic_s();
+		if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+			break;
+		}
+		last_err = errno;
 		close(fd);
-		freeaddrinfo(res);
-		fprintf(stderr, "HTTP_ERR connect %s:%d: %s\n", host, port, strerror(e));
-		return 1;
+		fd = -1;
 	}
 	freeaddrinfo(res);
+	if (fd < 0) {
+		fprintf(stderr, "HTTP_ERR connect %s:%d: %s\n", host, port, strerror(last_err));
+		return 1;
+	}
 
 	char req[512];
+	bool is_v6 = strchr(host, ':') != NULL;
 	int req_len = snprintf(req, sizeof(req),
-	    "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\nUser-Agent: nx789j-wifi-probe/1\r\n\r\n",
+	    is_v6
+	        ? "GET %s HTTP/1.1\r\nHost: [%s]:%d\r\nConnection: close\r\nUser-Agent: nx789j-wifi-probe/1\r\n\r\n"
+	        : "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\nUser-Agent: nx789j-wifi-probe/1\r\n\r\n",
 	    path[0] ? path : "/", host, port);
 	if (req_len <= 0 || (size_t)req_len >= sizeof(req)) {
 		close(fd);
@@ -448,6 +506,9 @@ cmd_http_get(const char *host, int port, const char *path, int timeout_s)
 	ssize_t sent = 0;
 	while (sent < req_len) {
 		ssize_t w = send(fd, req + sent, (size_t)(req_len - sent), 0);
+		if (w < 0 && errno == EINTR) {
+			continue;
+		}
 		if (w <= 0) {
 			close(fd);
 			fprintf(stderr, "HTTP_ERR send: %s\n", strerror(errno));
@@ -495,6 +556,11 @@ cmd_http_get(const char *host, int port, const char *path, int timeout_s)
 				size_t extra_in_hdr = hdr_len - hdr_total;
 				size_t rem_in_buf = (size_t)n - take;
 				body_bytes += extra_in_hdr + rem_in_buf;
+			} else if (hdr_len >= sizeof(hdr) - 1) {
+				fprintf(stderr, "HTTP_ERR response header exceeds %zu bytes\n", sizeof(hdr) - 1);
+				free(buf);
+				close(fd);
+				return 1;
 			}
 		} else {
 			body_bytes += (uint64_t)n;

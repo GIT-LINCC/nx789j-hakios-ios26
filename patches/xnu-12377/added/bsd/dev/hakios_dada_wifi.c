@@ -324,7 +324,13 @@ look(const char *when)
 
 	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
 		if (off & (1u << i)) {
-			at += snprintf(line + at, sizeof(line) - (size_t)at, " %s", branches[i].name);
+			size_t rem = sizeof(line) - (size_t)at;
+			if (rem > 1) {
+				int w = snprintf(line + at, rem, " %s", branches[i].name);
+				if (w > 0) {
+					at += (size_t)w < rem ? w : (int)(rem - 1);
+				}
+			}
 		}
 	}
 	line[at] = 0;
@@ -438,10 +444,17 @@ pmic_gpio_look(const char *what, int apid)
 
 	for (unsigned i = 0; i < sizeof(regs); i++) {
 		uint8_t v = 0xee;
+		size_t rem = sizeof(line) - (size_t)at;
 
 		(void)spmi_read8(apid, regs[i], &v);
-		at += snprintf(line + at, sizeof(line) - (size_t)at, " %02x=%02x", regs[i], v);
+		if (rem > 1) {
+			int w = snprintf(line + at, rem, " %02x=%02x", regs[i], v);
+			if (w > 0) {
+				at += (size_t)w < rem ? w : (int)(rem - 1);
+			}
+		}
 	}
+	line[at] = 0;
 	say("%s (APID %d, owner %u):%s\n", what, apid, rd(spmi_cnfg + 4 * (uint32_t)apid) & 7, line);
 }
 
@@ -1707,7 +1720,11 @@ bt_say(const char *what, const uint8_t *p, uint32_t n)
 	int at = 0;
 
 	for (uint32_t i = 0; i < n && at < (int)sizeof(line) - 4; i++) {
-		at += snprintf(line + at, sizeof(line) - (size_t)at, " %02x", p[i]);
+		size_t rem = sizeof(line) - (size_t)at;
+		int w = snprintf(line + at, rem, " %02x", p[i]);
+		if (w > 0) {
+			at += (size_t)w < rem ? w : (int)(rem - 1);
+		}
 	}
 	line[at] = 0;
 	say("bt: %s: %u bytes:%s\n", what, n, line);
@@ -2787,7 +2804,7 @@ static struct {
 	vm_offset_t base_va;
 	uint64_t base_pa, size, used, peak;
 	uint32_t free_off[32];          /* per size class: the offset of the first free block, plus one (0 = none) */
-	uint32_t live, fails;
+	uint32_t live, fails, bad_frees;
 	uint8_t *big;                   /* per 4 KB page: the size class of a block of 4 KB or more that starts there */
 } hp;
 
@@ -2797,23 +2814,43 @@ hp_class(uint64_t n)
 	unsigned c = 6;
 	uint64_t s = 64;
 
-	while (s < n) {
+	while (s < n && c < 31) {
 		s <<= 1;
 		c++;
 	}
-	return c < 31 ? c : 31;
+	return c;
 }
 
 static void *
 hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 {
-	unsigned c = hp_class(bytes);
-	uint64_t block = 1ull << c, off;
+	unsigned c;
+	uint64_t block, off;
+
+	if (hp.base_va == 0 || hp.size == 0 || bytes > (1ull << 31) || bytes > hp.size) {
+		hp.fails++;
+		return NULL;
+	}
+	c = hp_class(bytes);
+	block = 1ull << c;
+	if (block > hp.size) {
+		hp.fails++;
+		return NULL;
+	}
+
+	bool from_free = false;
 
 	if (hp.free_off[c] != 0) {
-		off = hp.free_off[c] - 1;
-		memcpy(&hp.free_off[c], (void *)(hp.base_va + off), 4);          /* next free, +1, kept in the block */
-	} else {
+		off = (uint64_t)(hp.free_off[c] - 1u);
+		if (off >= hp.size || (off & 63ull) != 0 || block > hp.size - off) {
+			hp.free_off[c] = 0;
+			hp.bad_frees++;
+		} else {
+			memcpy(&hp.free_off[c], (void *)(hp.base_va + off), 4);  /* next free, +1, kept in the block */
+			from_free = true;
+		}
+	}
+	if (!from_free) {
 		/* aligned as Linux's dma_alloc_coherent is (pages of the block's own order): a block of 4 KB or more to its
 		 * own size, a smaller one to 64 bytes. MHI hands the chip these addresses as they are -- the firmware's
 		 * segments, the BHIe vector table, the rings -- and with 8-byte alignment (the length used to sit right
@@ -2823,10 +2860,20 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 		 * out (a 512 KB block took 1 MB; run wifi21: "failed to set up tcl_comp ring: -12"). */
 		uint64_t align = block >= 4096 ? block : 64;
 		uint64_t head = block >= 4096 ? 0 : 8;
-		uint64_t pa_off = (hp.base_pa + hp.used + head + align - 1) & ~(align - 1);   /* aligned in BUS addresses */
+		uint64_t raw_pa, pa_off;
 
+		if (hp.used > hp.size || hp.base_pa + hp.used < hp.base_pa) {
+			hp.fails++;
+			return NULL;
+		}
+		raw_pa = hp.base_pa + hp.used + head;
+		if (raw_pa < hp.base_pa || raw_pa + (align - 1) < raw_pa) {
+			hp.fails++;
+			return NULL;
+		}
+		pa_off = (raw_pa + align - 1) & ~(align - 1);   /* aligned in BUS addresses */
 		off = pa_off - hp.base_pa;
-		if (off + block > hp.size || (block >= 4096 && hp.big == NULL)) {
+		if (off > hp.size || block > hp.size - off || (block >= 4096 && hp.big == NULL)) {
 			hp.fails++;
 			return NULL;
 		}
@@ -2858,6 +2905,9 @@ hp_alloc(uint64_t bytes, uint64_t *pa)
 
 	if (p != NULL) {
 		bzero(p, (size_t)block);        /* full zero for all DMA rings, REO queues, and descriptors */
+#if defined(__aarch64__)
+		__builtin_arm_dsb(0xf);
+#endif
 	}
 	return p;
 }
@@ -2873,15 +2923,24 @@ void *hakios_dada_wifi_skb_dma_alloc(size_t payload_sz, size_t shared_info_sz, u
 void *
 hakios_dada_wifi_skb_dma_alloc(size_t payload_sz, size_t shared_info_sz, uint64_t *bus)
 {
-	uint64_t total = (uint64_t)payload_sz + (uint64_t)shared_info_sz + 64ULL;
-	uint64_t block = 0;
-	uint8_t *p = (uint8_t *)hp_alloc_raw(total, bus, &block);
+	uint64_t total, block = 0;
+	uint8_t *p;
+
+	if (payload_sz > (16u << 20) || shared_info_sz > (1u << 20)) {
+		hp.fails++;
+		return NULL;
+	}
+	total = (uint64_t)payload_sz + (uint64_t)shared_info_sz + 64ULL;
+	p = (uint8_t *)hp_alloc_raw(total, bus, &block);
 
 	if (p == NULL) {
 		return NULL;
 	}
 	if (block <= 512ULL) {
 		bzero(p, (size_t)block);
+#if defined(__aarch64__)
+		__builtin_arm_dsb(0xf);
+#endif
 		return p;
 	}
 	/* Leading hal_rx_desc + headroom guard (512 B strictly covers 32-64 B headroom + 400 B hal_rx_desc). */
@@ -2897,6 +2956,9 @@ hakios_dada_wifi_skb_dma_alloc(size_t payload_sz, size_t shared_info_sz, uint64_
 			bzero(p + tail_off, (size_t)(tail_end - tail_off));
 		}
 	}
+#if defined(__aarch64__)
+	__builtin_arm_dsb(0xf);
+#endif
 	return p;
 }
 
@@ -2906,19 +2968,47 @@ hp_free(void *p)
 	uint64_t off, block;
 	unsigned c;
 
-	if (p == NULL || (vm_offset_t)p < hp.base_va || (vm_offset_t)p >= hp.base_va + hp.size) {
+	if (p == NULL || hp.base_va == 0 || hp.size == 0 ||
+	    (vm_offset_t)p < hp.base_va || (vm_offset_t)p >= hp.base_va + hp.size) {
 		return;
 	}
 	off = (uint64_t)((vm_offset_t)p - hp.base_va);
+	if (off >= hp.used || (off & 63ull) != 0) {
+		hp.bad_frees++;
+		return;
+	}
 	if ((off & 0xfff) == 0 && hp.big != NULL && hp.big[off >> 12] != 0) {
 		c = hp.big[off >> 12];                                  /* a block of 4 KB or more (hp_alloc) */
+		if (c < 12u || c >= 32u) {
+			hp.bad_frees++;
+			return;
+		}
+		block = 1ull << c;
+		if (block > hp.size - off || ((hp.base_pa + off) & (block - 1u)) != 0) {
+			hp.bad_frees++;
+			return;
+		}
 	} else {
+		if (off < 8u) {
+			hp.bad_frees++;
+			return;
+		}
 		memcpy(&block, (void *)(hp.base_va + off - 8), 8);
+		if (block < 64u || block > 2048u || (block & (block - 1u)) != 0 || block > hp.size - off) {
+			hp.bad_frees++;
+			return;
+		}
 		c = hp_class(block);
 	}
+	if (hp.free_off[c] == (uint32_t)off + 1u) {
+		hp.bad_frees++;
+		return;
+	}
 	memcpy((void *)(hp.base_va + off), &hp.free_off[c], 4);
-	hp.free_off[c] = (uint32_t)off + 1;
-	hp.live--;
+	hp.free_off[c] = (uint32_t)off + 1u;
+	if (hp.live > 0) {
+		hp.live--;
+	}
 }
 
 static uint64_t
@@ -3002,6 +3092,13 @@ rddm_scan(void)
 		}
 		mem = (const char *)rddm_seg0_va;
 		scan_len = 512u << 10;
+	} else {
+		if (mem == NULL || hp.size == 0 || scan_len == 0) {
+			return;
+		}
+		if (scan_len > hp.size) {
+			scan_len = hp.size;
+		}
 	}
 	say("rddm: looking through %llu KiB of DMA memory for the firmware's reason\n", scan_len >> 10);
 	for (at = 0; at < scan_len && shown < 40; at++) {
@@ -3197,7 +3294,12 @@ static void
 plat_log(int level __unused, const char *line)
 {
 	static int32_t trace = -1;
-	bool verbose = hakios_dada_wifi_verbose() != 0;
+	bool verbose;
+
+	if (line == NULL) {
+		return;
+	}
+	verbose = hakios_dada_wifi_verbose() != 0;
 
 	if (trace < 0 && !PE_parse_boot_argn("dadawifi_link", &trace, sizeof(trace))) {
 		trace = 0;
@@ -3221,12 +3323,113 @@ plat_log(int level __unused, const char *line)
 }
 static void plat_halt(void) { say("the driver halted\n"); }
 
+/* ---- Pure Wave-1 WCN7860 DMA/PCIe/burst hardening helpers (host-testable, FP_ARITH=0) ----------- */
+#define WIFI_BURST_YIELD_STEPS      64u
+#define WIFI_BURST_YIELD_BRIGHT_US  50u
+#define WIFI_BURST_YIELD_DARK_US    100u
+
+static inline bool
+wifi_dma_range_valid(uint64_t base_va, uint64_t heap_size, uint64_t ptr_va, uint64_t len, uint64_t *off_out)
+{
+	uint64_t off;
+
+	if (base_va == 0u || heap_size == 0u || ptr_va < base_va) {
+		return false;
+	}
+	off = ptr_va - base_va;
+	if (off >= heap_size || len > heap_size - off) {
+		return false;
+	}
+	if (off_out != NULL) {
+		*off_out = off;
+	}
+	return true;
+}
+
+static inline bool
+wifi_cfg_offset_valid(uint32_t raw_off, int size, uint16_t pcie_cap, uint32_t *real_out)
+{
+	uint32_t real;
+
+	if (size != 1 && size != 2 && size != 4) {
+		return false;
+	}
+	if ((raw_off & 0x80000000u) != 0u) {
+		if (pcie_cap < 0x40u) {
+			return false;
+		}
+		real = (uint32_t)pcie_cap + (raw_off & 0xffffu);
+	} else {
+		real = raw_off;
+	}
+	if (real >= 0x1000u || (uint32_t)size > 0x1000u - real) {
+		return false;
+	}
+	if (((real & 3u) + (uint32_t)size) > 4u) {
+		return false;
+	}
+	if (real_out != NULL) {
+		*real_out = real;
+	}
+	return true;
+}
+
+static inline bool
+wifi_pcie_aspm_link_ready(uint32_t ep_id, uint32_t dbg1, uint32_t rp_lnkcap, uint32_t ep_lnkcap)
+{
+	if ((ep_id & 0xffffu) != 0x17cbu || ep_id == 0xffffffffu) {
+		return false;
+	}
+	if ((dbg1 & (1u << 4)) == 0u) {
+		return false;
+	}
+	/* PCIe Link Capabilities [11:10]: bit 11 = ASPM L1 supported on both RP and EP */
+	if ((rp_lnkcap & (1u << 11)) == 0u || (ep_lnkcap & (1u << 11)) == 0u) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+wifi_l1ss_ltr_valid(uint32_t ltr_thresh)
+{
+	uint32_t scale = (ltr_thresh >> 29) & 7u;
+	uint32_t val = (ltr_thresh >> 16) & 0x3ffu;
+
+	return scale <= 5u && val != 0u;
+}
+
+static inline uint32_t
+wifi_burst_yield_us(uint32_t burst_steps, bool dark)
+{
+	if (burst_steps < WIFI_BURST_YIELD_STEPS) {
+		return 0u;
+	}
+	return dark ? WIFI_BURST_YIELD_DARK_US : WIFI_BURST_YIELD_BRIGHT_US;
+}
+
+static inline uint32_t
+wifi_status_log_interval(uint32_t stage, int last_err)
+{
+	if (stage >= 8u && last_err == 0) {
+		return 7500u;
+	}
+	return 1500u;
+}
+/* ---- End pure Wave-1 WCN7860 DMA/PCIe/burst hardening helpers ----------------------------------- */
+
 /* kernel memory the driver frees without saying how much: the size goes in the eight bytes before what is returned */
 static void *
 plat_alloc(size_t n)
 {
-	uint64_t total = n + 16;
-	uint8_t *p = kalloc_data((vm_size_t)total, Z_WAITOK | Z_ZERO);
+	uint64_t total;
+	uint8_t *p;
+
+	if (n > (64u << 20)) {
+		return NULL;
+	}
+	total = (uint64_t)n + 16ULL;
+	p = kalloc_data((vm_size_t)total, Z_WAITOK | Z_ZERO);
 
 	if (p == NULL) {
 		return NULL;
@@ -3238,7 +3441,7 @@ plat_alloc(size_t n)
 static void
 plat_free(void *p)
 {
-	uint64_t total;
+	uint64_t total = 0;
 	uint8_t *base;
 
 	if (p == NULL) {
@@ -3246,6 +3449,9 @@ plat_free(void *p)
 	}
 	base = (uint8_t *)p - 16;
 	memcpy(&total, base, 8);
+	if (total < 16ULL || total > (64ULL << 20) + 16ULL) {
+		return;
+	}
 	kfree_data(base, (vm_size_t)total);
 }
 
@@ -3275,12 +3481,16 @@ plat_dma_free(size_t n __unused, void *p, uint64_t bus __unused)
 }
 
 static uint64_t
-plat_dma_map(void *p, size_t n __unused, int dir __unused)
+plat_dma_map(void *p, size_t n, int dir __unused)
 {
-	if ((vm_offset_t)p < hp.base_va || (vm_offset_t)p >= hp.base_va + hp.size) {
+	uint64_t off = 0;
+
+	if (p == NULL || !wifi_dma_range_valid((uint64_t)hp.base_va, hp.size, (uint64_t)(vm_offset_t)p, (uint64_t)n, &off)) {
 		return 0;               /* only memory already in the window is reachable; nothing is bounced */
 	}
-	return hp.base_pa + (uint64_t)((vm_offset_t)p - hp.base_va);
+	/* Order Normal-NC CPU stores (TX payload / zeroed hal_rx_desc) before WCN7860 DMA or PCIe doorbell MMIO */
+	__builtin_arm_dsb(0xf);
+	return hp.base_pa + off;
 }
 
 static void plat_dma_sync(uint64_t bus __unused, size_t n __unused, int dir __unused) { __builtin_arm_dsb(0xf); }
@@ -3376,14 +3586,13 @@ static uint16_t cfg_pcie;
 static int
 cfg_read(int off, int size, uint32_t *v)
 {
-	uint32_t real = (off & 0x80000000u) ? (uint32_t)cfg_pcie + (off & 0xffff) : (uint32_t)off;
-	uint32_t word;
+	uint32_t real = 0, word;
 
-	if (ep_conf == 0 || real + 4 > 0x1000) {
+	if (ep_conf == 0 || v == NULL || !wifi_cfg_offset_valid((uint32_t)off, size, cfg_pcie, &real)) {
 		return 1;
 	}
 	word = rd(ep_conf + (real & ~3u));
-	*v = size >= 4 ? word : (word >> ((real & 3) * 8)) & ((1u << (size * 8)) - 1);
+	*v = size == 4 ? word : (word >> ((real & 3u) * 8u)) & ((1u << ((uint32_t)size * 8u)) - 1u);
 	return 0;
 }
 
@@ -3404,7 +3613,7 @@ wifi_mrrs_opt(void)
 static int
 cfg_write(int off, int size, uint32_t v)
 {
-	uint32_t real = (off & 0x80000000u) ? (uint32_t)cfg_pcie + (off & 0xffff) : (uint32_t)off;
+	uint32_t real = 0;
 
 	if (off == (int)0x80000008u && size == 2) {
 		uint32_t m = wifi_mrrs_opt();
@@ -3414,13 +3623,13 @@ cfg_write(int off, int size, uint32_t v)
 		}
 	}
 
-	if (ep_conf == 0 || real + 4 > 0x1000) {
+	if (ep_conf == 0 || !wifi_cfg_offset_valid((uint32_t)off, size, cfg_pcie, &real)) {
 		return 1;
 	}
-	if (size >= 4) {
+	if (size == 4) {
 		wr(ep_conf + (real & ~3u), v);
 	} else {
-		uint32_t shift = (real & 3) * 8, mask = ((1u << (size * 8)) - 1) << shift;
+		uint32_t shift = (real & 3u) * 8u, mask = ((1u << ((uint32_t)size * 8u)) - 1u) << shift;
 
 		wr(ep_conf + (real & ~3u), (rd(ep_conf + (real & ~3u)) & ~mask) | ((v << shift) & mask));
 	}
@@ -3834,11 +4043,22 @@ hakios_dada_wifi_post_hot_rst(void)
 	(void)PE_parse_boot_argn("dadawifi_ltr", &ltr, sizeof(ltr));
 	if (ltr != 0) {
 		uint32_t th = is_nx789j_board() ? 0x40960000u : 0x40df0000u;
+		bool rp_l1ss = (rd(ep_dbi + 0x17c) & 0xffffu) == 0x001eu;
+		bool ep_l1ss = (rd(ep_conf + 0x1fc) & 0xffffu) == 0x001eu;
 
+		if (ltr >= 2) {
+			/* PCIe 5.0 sec. 5.5.4: disable ASPM before updating L1SS control registers */
+			wr(ep_conf + 0x80, rd(ep_conf + 0x80) & ~3u);
+			wr(ep_dbi + DBI_LINK_CONTROL, rd(ep_dbi + DBI_LINK_CONTROL) & ~3u);
+		}
 		wr(ep_dbi + 0x98, rd(ep_dbi + 0x98) | 1u << 10);
 		wr(ep_conf + 0x98, rd(ep_conf + 0x98) | 1u << 10);
-		wr(ep_dbi + 0x184, (rd(ep_dbi + 0x184) & 0x0000fff0u) | th | (ltr >= 2 ? 0xfu : 0));
-		wr(ep_conf + 0x204, (rd(ep_conf + 0x204) & 0x0000fff0u) | th | (ltr >= 2 ? 0xfu : 0));
+		if (rp_l1ss) {
+			wr(ep_dbi + 0x184, (rd(ep_dbi + 0x184) & 0x1c00fff0u) | th | (ltr >= 2 ? 0xfu : 0u));
+		}
+		if (ep_l1ss) {
+			wr(ep_conf + 0x204, (rd(ep_conf + 0x204) & 0x1c00fff0u) | th | (ltr >= 2 ? 0xfu : 0u));
+		}
 	}
 	if (ep_msi_cap != 0 && msi_sink_pa != 0 && rd(ep_conf + ep_msi_cap + 4) == 0) {
 		uint32_t mctl = rd(ep_conf + ep_msi_cap);
@@ -4045,6 +4265,7 @@ hakios_dada_wifi_settle(void)
 
 /* a cold power cycle just happened: the driver's next MHI reset of the chip is skipped (tools/mk-ath12k.sh 22) */
 static volatile int wifi_just_cycled;
+static volatile uint32_t wifi_aspm_armed;
 int hakios_dada_wifi_just_cycled(void);
 
 int
@@ -4073,15 +4294,27 @@ hakios_dada_wifi_cycle(void)
 	uint32_t ctl = 0;
 
 	wifi_just_cycled = 1;
+	__atomic_store_n(&wifi_aspm_armed, 0u, __ATOMIC_RELEASE);
 
 	/*
 	 * A live chip (the calibration firmware just told OFF) may still have its own transactions under way -- MSI writes, DMA:
 	 * cut by WLAN_EN they killed the whole SoC about half the time (w163a, w168a, w170a, w173a), where a hung chip's never
-	 * did. Bus mastering off first, then a moment, then the cut.
+	 * did. Quiesce ASPM/L1SS (so REFCLK is active and the link exits L1.2 cleanly) and turn bus mastering off first.
 	 */
 	{
 		uint32_t command = 0;
 
+		if (ep_conf != 0 && ep_dbi != 0 && (rd(ep_conf) & 0xffffu) == 0x17cbu) {
+			wr(ep_conf + 0x80, rd(ep_conf + 0x80) & ~3u);
+			wr(ep_dbi + DBI_LINK_CONTROL, rd(ep_dbi + DBI_LINK_CONTROL) & ~3u);
+			if ((rd(ep_conf + 0x1fc) & 0xffffu) == 0x001eu) {
+				wr(ep_conf + 0x204, rd(ep_conf + 0x204) & ~0xfu);
+			}
+			if ((rd(ep_dbi + 0x17c) & 0xffffu) == 0x001eu) {
+				wr(ep_dbi + 0x184, rd(ep_dbi + 0x184) & ~0xfu);
+			}
+			us(200);
+		}
 		if (ep_conf != 0 && cfg_read(0x04, 2, &command) == 0) {
 			(void)cfg_write(0x04, 2, command & ~4u);
 			ms(10);
@@ -4387,9 +4620,8 @@ wifi_poll_wait_us(uint32_t sleep_us, uint32_t leeway_us)
 	} else {
 		assert_wait_deadline((event_t)&wifi_poll_event, THREAD_UNINT, deadline);
 	}
-	if (__atomic_load_n(&wifi_tx_wake_pending, __ATOMIC_ACQUIRE) != 0u) {
+	if (__atomic_exchange_n(&wifi_tx_wake_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
-		__atomic_store_n(&wifi_tx_wake_pending, 0u, __ATOMIC_RELEASE);
 		return true;
 	}
 	wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
@@ -4424,6 +4656,7 @@ driver(void)
 	/* from 4 MB on, rounded up to the kernel's 16 KB page: lowdma= is only 4 KB aligned (0x...c3000), and io_map
 	 * maps whole pages, so an unaligned start would share its first page with the sound's memory below and take
 	 * that page outside the Normal non-cacheable range set below */
+	bzero(&hp, sizeof(hp));
 	hp.base_pa = (low + (4u << 20) + 0x3fffULL) & ~0x3fffULL;
 	hp.size = ((low + (mb << 20)) - hp.base_pa) & ~0x3fffULL;
 	/* Normal non-cacheable, not Device: the driver bzero()s and memcpy()s this memory, and the loader's
@@ -4432,8 +4665,12 @@ driver(void)
 	hakios_normal_nc_lo = hp.base_pa;
 	hakios_normal_nc_hi = hp.base_pa + hp.size;
 	hp.base_va = ml_io_map_wcomb((vm_offset_t)hp.base_pa, (vm_size_t)hp.size);
-	hp.big = kalloc_data((vm_size_t)(hp.size >> 12), Z_WAITOK | Z_ZERO);
 	if (hp.base_va == 0) {
+		return;
+	}
+	hp.big = kalloc_data((vm_size_t)(hp.size >> 12), Z_WAITOK | Z_ZERO);
+	if (hp.big == NULL) {
+		say("ath12k: no memory for DMA page table (%llu entries)\n", (unsigned long long)(hp.size >> 12));
 		return;
 	}
 	/* the root port's own stream as well (iommu-map's first entry): what the controller tags DMA with when its
@@ -4492,8 +4729,11 @@ driver(void)
 		return;
 	}
 	/* the driver runs on this thread: it is pumped, and where it stands is said as it moves and every few seconds */
-	for (uint32_t i = 0, quiet = 0; ; i++) {
+	int err_was = 0;
+	for (uint32_t i = 0, quiet = 0, burst = 0; ; i++) {
 		extern void hakios_dada_wlan_poll(void);
+		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+		bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 		int moved = nw_wifi_step();
 
 		hakios_dada_wlan_poll();       /* the station attached once the driver's interface is up */
@@ -4512,6 +4752,7 @@ driver(void)
 
 			static uint32_t unjoined_dark_ms = WIFI_DARK_UNJOINED_DEFAULT_MS;
 			static uint32_t v26_coal = 1u;
+			burst = 0;
 			if (poll_us == 0xffffffffu) {
 				poll_us = 2000;
 				poll_custom = PE_parse_boot_argn("dadawifi_pollus", &poll_us, sizeof(poll_us));
@@ -4521,8 +4762,6 @@ driver(void)
 				    poll_custom ? "" : ", adaptive 150us burst -> 8/16/32/80ms idle + TX-wake",
 				    unjoined_dark_ms);
 			}
-			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
-			bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 			bool coalesce = (v26_coal != 0u);
 			uint32_t base_us = wifi_idle_sleep_us(poll_custom, poll_us, nw_wifi_stats.stage, dark, quiet);
 			uint32_t v26_us = wifi_idle_sleep_us_v26(base_us, poll_custom, nw_wifi_stats.stage, dark, quiet, unjoined_dark_ms);
@@ -4536,60 +4775,83 @@ driver(void)
 			}
 		} else {
 			quiet = 0;
+			burst++;
+			uint32_t yield_us = wifi_burst_yield_us(burst, dark);
+			if (yield_us != 0u) {
+				burst = 0;
+				us(yield_us);
+			}
 		}
 		if (nw_wifi_stats.stage >= 6) {
-			static bool aspm_done;
-			if (!aspm_done) {
+			if (__atomic_load_n(&wifi_aspm_armed, __ATOMIC_ACQUIRE) == 0u) {
 				uint32_t aspm = 0;
-				aspm_done = true;
 				(void)PE_parse_boot_argn("dadawifi_aspm", &aspm, sizeof(aspm));
-				if (aspm >= 1 && ep_dbi != 0 && ep_conf != 0) {
-					bool l1ss_ok = false;
-					uint32_t rp_hdr = rd(ep_dbi + 0x17c), rp_cap = rd(ep_dbi + 0x180);
-					uint32_t ep_hdr = rd(ep_conf + 0x1fc), ep_cap = rd(ep_conf + 0x200);
-					if (aspm >= 2) {
-						struct wifi_l1ss_plan plan;
-						uint32_t th = is_nx789j_board() ? 0x40960000u : 0x40df0000u;
-						/* PCIe 5.0 sec. 5.5.4: disable ASPM before programming L1SS_CTL2/CTL1. */
-						wr(ep_conf + 0x80, rd(ep_conf + 0x80) & ~3u);
-						wr(ep_dbi + DBI_LINK_CONTROL, rd(ep_dbi + DBI_LINK_CONTROL) & ~3u);
-						/* Ensure LTR Mechanism Enable (DevCtl2 bit 10) is set on both ends for L1.2. */
-						wr(ep_dbi + 0x98, rd(ep_dbi + 0x98) | (1u << 10));
-						wr(ep_conf + 0x98, rd(ep_conf + 0x98) | (1u << 10));
-						if (wifi_calc_l1ss_regs(rp_hdr, rp_cap, rd(ep_dbi + 0x184), rd(ep_dbi + 0x188),
-						    ep_hdr, ep_cap, rd(ep_conf + 0x204), rd(ep_conf + 0x208), th, true, &plan)) {
-							wr(ep_dbi + 0x188, plan.rp_ctl2);
-							wr(ep_conf + 0x208, plan.ep_ctl2);
-							wr(ep_dbi + 0x184, plan.rp_ctl1);
-							wr(ep_conf + 0x204, plan.ep_ctl1);
-							l1ss_ok = true;
-							say("ath12k: PCIe L1SS armed (en=%#x cm=%uus tpo=%uus): rp cap %#x ctl2 %#x; ep cap %#x ctl2 %#x\n",
-							    plan.en_mask, plan.cm_restore_us, plan.t_power_on_us,
-							    rp_cap, rd(ep_dbi + 0x188), ep_cap, rd(ep_conf + 0x208));
-						} else {
-							say("ath12k: PCIe L1SS unsupported (rp hdr=%#x cap=%#x; ep hdr=%#x cap=%#x), falling back to L1\n",
-							    rp_hdr, rp_cap, ep_hdr, ep_cap);
+				if (aspm == 0) {
+					__atomic_store_n(&wifi_aspm_armed, 1u, __ATOMIC_RELEASE);
+				} else if (ep_dbi != 0 && ep_conf != 0) {
+					uint32_t ep_id = rd(ep_conf);
+					uint32_t dbg1 = rd(ep_dbi + DBI_PORT_DEBUG1);
+					uint32_t rp_lnkcap = rd(ep_dbi + DBI_LINK_CAP);
+					uint32_t ep_lnkcap = rd(ep_conf + 0x7c);
+
+					__atomic_store_n(&wifi_aspm_armed, 1u, __ATOMIC_RELEASE);
+					if (!wifi_pcie_aspm_link_ready(ep_id, dbg1, rp_lnkcap, ep_lnkcap)) {
+						say("ath12k: skipping PCIe ASPM (link/cap not ready: ep=%#x dbg1=%#x rp_cap=%#x ep_cap=%#x)\n",
+						    ep_id, dbg1, rp_lnkcap, ep_lnkcap);
+					} else {
+						bool l1ss_ok = false;
+						uint32_t rp_hdr = rd(ep_dbi + 0x17c), rp_cap = rd(ep_dbi + 0x180);
+						uint32_t ep_hdr = rd(ep_conf + 0x1fc), ep_cap = rd(ep_conf + 0x200);
+						if (aspm >= 2) {
+							struct wifi_l1ss_plan plan;
+							uint32_t th = is_nx789j_board() ? 0x40960000u : 0x40df0000u;
+							bool allow_l12 = wifi_l1ss_ltr_valid(th);
+							/* PCIe 5.0 sec. 5.5.4: disable ASPM before programming L1SS_CTL2/CTL1. */
+							wr(ep_conf + 0x80, rd(ep_conf + 0x80) & ~3u);
+							wr(ep_dbi + DBI_LINK_CONTROL, rd(ep_dbi + DBI_LINK_CONTROL) & ~3u);
+							/* Ensure LTR Mechanism Enable (DevCtl2 bit 10) is set on both ends for L1.2. */
+							wr(ep_dbi + 0x98, rd(ep_dbi + 0x98) | (1u << 10));
+							wr(ep_conf + 0x98, rd(ep_conf + 0x98) | (1u << 10));
+							if (wifi_calc_l1ss_regs(rp_hdr, rp_cap, rd(ep_dbi + 0x184), rd(ep_dbi + 0x188),
+							    ep_hdr, ep_cap, rd(ep_conf + 0x204), rd(ep_conf + 0x208), th, allow_l12, &plan)) {
+								wr(ep_dbi + 0x188, plan.rp_ctl2);
+								wr(ep_conf + 0x208, plan.ep_ctl2);
+								wr(ep_dbi + 0x184, plan.rp_ctl1);
+								wr(ep_conf + 0x204, plan.ep_ctl1);
+								l1ss_ok = true;
+								say("ath12k: PCIe L1SS armed (en=%#x cm=%uus tpo=%uus): rp cap %#x ctl2 %#x; ep cap %#x ctl2 %#x\n",
+								    plan.en_mask, plan.cm_restore_us, plan.t_power_on_us,
+								    rp_cap, rd(ep_dbi + 0x188), ep_cap, rd(ep_conf + 0x208));
+							} else {
+								say("ath12k: PCIe L1SS unsupported (rp hdr=%#x cap=%#x; ep hdr=%#x cap=%#x), falling back to L1\n",
+								    rp_hdr, rp_cap, ep_hdr, ep_cap);
+							}
 						}
+						/* ASPM L1 only (bit 1 = 2u, clear L0s bit 0 per QCOM SM8750 Linux; RP first then EP) */
+						wr(ep_dbi + DBI_LINK_CONTROL, (rd(ep_dbi + DBI_LINK_CONTROL) & ~3u) | 2u);
+						wr(ep_conf + 0x80, (rd(ep_conf + 0x80) & ~3u) | 2u);
+						say("ath12k: post-boot PCIe ASPM (dadawifi_aspm=%u l1ss=%u): rp lnkctl %#x l1ss %#x; ep lnkctl %#x l1ss %#x\n",
+						    aspm, l1ss_ok ? 1u : 0u, rd(ep_dbi + DBI_LINK_CONTROL), rd(ep_dbi + 0x184),
+						    rd(ep_conf + 0x80), rd(ep_conf + 0x204));
 					}
-					/* ASPM L1 only (bit 1 = 2u, clear L0s bit 0 per QCOM SM8750 Linux; RP first then EP) */
-					wr(ep_dbi + DBI_LINK_CONTROL, (rd(ep_dbi + DBI_LINK_CONTROL) & ~3u) | 2u);
-					wr(ep_conf + 0x80, (rd(ep_conf + 0x80) & ~3u) | 2u);
-					say("ath12k: post-boot PCIe ASPM (dadawifi_aspm=%u l1ss=%u): rp lnkctl %#x l1ss %#x; ep lnkctl %#x l1ss %#x\n",
-					    aspm, l1ss_ok ? 1u : 0u, rd(ep_dbi + DBI_LINK_CONTROL), rd(ep_dbi + 0x184),
-					    rd(ep_conf + 0x80), rd(ep_conf + 0x204));
 				}
 			}
 		}
-		if (nw_wifi_stats.stage != stage_was || nw_wifi_stats.scans != scans_was || (quiet % 1500) == 1499) {
-			say("ath12k: stage %u, scans %u, networks seen %u, error %d; where %llu/%#llx depth %llu\n",
-			    nw_wifi_stats.stage, nw_wifi_stats.scans, nw_wifi_stats.bss_seen, nw_wifi_stats.last_err,
-			    nw_wifi_where[0], nw_wifi_where[1], nw_wifi_where[2]);
-			stage_was = nw_wifi_stats.stage;
-			scans_was = nw_wifi_stats.scans;
+		{
+			uint32_t log_iv = wifi_status_log_interval(nw_wifi_stats.stage, nw_wifi_stats.last_err);
+			if (nw_wifi_stats.stage != stage_was || nw_wifi_stats.scans != scans_was ||
+			    nw_wifi_stats.last_err != err_was || (quiet % log_iv) == (log_iv - 1u)) {
+				say("ath12k: stage %u, scans %u, networks seen %u, error %d; where %llu/%#llx depth %llu\n",
+				    nw_wifi_stats.stage, nw_wifi_stats.scans, nw_wifi_stats.bss_seen, nw_wifi_stats.last_err,
+				    nw_wifi_where[0], nw_wifi_where[1], nw_wifi_where[2]);
+				stage_was = nw_wifi_stats.stage;
+				scans_was = nw_wifi_stats.scans;
+				err_was = nw_wifi_stats.last_err;
+			}
 		}
 		if (nw_wifi_stats.scans > 0 && (i % 20000) == 19999) {
-			say("ath12k: still up (DMA %u KiB of %llu MB used, %u live, %u out-of-memory)\n",
-			    (uint32_t)(hp.peak >> 10), hp.size >> 20, hp.live, hp.fails);
+			say("ath12k: still up (DMA %u KiB of %llu MB used, %u live, %u oom, %u bad_free)\n",
+			    (uint32_t)(hp.peak >> 10), hp.size >> 20, hp.live, hp.fails, hp.bad_frees);
 		}
 	}
 }
