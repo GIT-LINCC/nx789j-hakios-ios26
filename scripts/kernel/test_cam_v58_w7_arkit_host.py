@@ -813,7 +813,72 @@ int main(void) {{
     float c1440_tot = rw_isp_hw_chars_compute_hardware_cost(&RW_V53_ISP_HW_CHARS, 2016u, 1512u, 1u, 60u) * 60.0f;
     assert(fabsf(c1440_tot - 0.0962587f) < 1e-4f);
 
-    printf("W10_OVERCOST_HOST_PASS c1440_tot=%.5f\\n", c1440_tot);
+    /* 5. Wave 12: Explicit 64-bit unsigned wrap-around rejection guards (fail-closed) */
+    uintptr_t wrap_t = 0, wrap_p = 0;
+    assert(!rw_arm64_decode_uncond_branch((uintptr_t)(UINT64_MAX - 4ull), 0x14000010u, &wrap_t));
+    assert(!rw_arm64_decode_uncond_branch((uintptr_t)0x4ull, 0x17fffff0u, &wrap_t));
+    assert(!rw_arm64_decode_adrp_page((uintptr_t)(UINT64_MAX - 0x100ull), 0x90000088u, 8u, &wrap_p));
+    assert(!rw_arm64_decode_adrp_page((uintptr_t)0x0ull, 0x90ffffe8u, 8u, &wrap_p));
+
+    /* 6. Wave 12: 25,000-step strict -fno-sanitize-recover=undefined ARM64 decoder & ISP cost Fuzz */
+    uint64_t rng = 0x5812a1c7d9e3f011ull;
+    uint32_t dec_b_ok = 0u, dec_adrp_ok = 0u, cost_inf = 0u, cost_fin = 0u;
+    for (uint32_t step = 0; step < 25000u; step++) {{
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        uint32_t w0 = (uint32_t)rng;
+        uint32_t w1 = (uint32_t)(rng >> 32);
+        uintptr_t pc = ((step & 7u) == 0u)
+            ? (uintptr_t)((step & 8u) ? (UINT64_MAX - (uint64_t)(w0 & 0xfffcu)) : (uint64_t)(w0 & 0xfffcu))
+            : (uintptr_t)(0x1ae900000ull + (uint64_t)(w0 & 0xffffcu));
+        uintptr_t out_t = 0, out_p = 0;
+        uint32_t b_insn = ((step & 3u) == 0u) ? (0x14000000u | (w1 & 0x03ffffffu)) : w1;
+        if (rw_arm64_decode_uncond_branch(pc, b_insn, &out_t)) {{
+            dec_b_ok++;
+        }}
+        uint32_t rd = w0 & 31u;
+        uint32_t adrp_insn = ((step & 3u) == 0u) ? (0x90000000u | (w1 & 0x60ffffe0u) | rd) : w1;
+        if (rw_arm64_decode_adrp_page(pc, adrp_insn, rd, &out_p)) {{
+            assert((out_p & 0xfffu) == 0u);
+            dec_adrp_ok++;
+        }}
+
+        /* Mutate 1..3 bits of real 23G90 streams + feed full decoder chain */
+        uint32_t mut_id[8], mut_rc[21], mut_ov[32];
+        memcpy(mut_id, fcp_id_insns, sizeof(mut_id));
+        memcpy(mut_rc, fcp_reconf_insns, sizeof(mut_rc));
+        memcpy(mut_ov, fcp_ov_insns, sizeof(mut_ov));
+        mut_id[w0 & 7u] ^= (1u << (w1 & 31u));
+        mut_rc[w0 % 21u] ^= (1u << ((w1 >> 5) & 31u));
+        mut_ov[w0 & 31u] ^= (1u << ((w1 >> 10) & 31u));
+        uintptr_t mp = 0, mid = 0, mov = 0, mch = 0;
+        (void)rw_arm64_decode_fcp_id_addr(pc, mut_id, (step & 15u) == 0u ? (w0 & 7u) : 8u, &mp, &mid);
+        (void)rw_arm64_find_fcp_reconf_target(pc, mut_rc, 21u, &mov);
+        (void)rw_arm64_find_fcp_isp_chars_addr(pc, mut_ov, 32u, mp, mid, &mch);
+
+        /* Random + extreme rw_isp_hw_chars cost/power fuzz */
+        struct rw_isp_hw_chars rc = {{
+            (w0 & 15u), (w0 >> 4) & 1023u, ((step & 7u) == 0u) ? 0u : ((w0 >> 14) & 2047u), (w0 >> 25) & 127u,
+            (w1 & 15u), (w1 >> 4) & 1023u, ((step & 15u) == 0u) ? 0u : ((w1 >> 14) & 2047u), (w1 >> 25) & 127u,
+            ((step & 31u) == 0u) ? 0u : (w0 & 4095u),
+        }};
+        if ((step & 63u) == 0u) {{
+            rc.fe_ppc = UINT32_MAX; rc.fe_clk1_mhz = UINT32_MAX;
+            rc.be_ppc = UINT32_MAX; rc.be_clk1_mhz = UINT32_MAX;
+        }}
+        (void)rw_isp_hw_chars_is_zero(&rc);
+        uint32_t cw = ((step & 63u) == 1u) ? UINT32_MAX : (w0 & 8191u);
+        uint32_t ch = ((step & 63u) == 2u) ? UINT32_MAX : (w1 & 8191u);
+        uint32_t hb = (w0 >> 16) & 3u;
+        uint32_t fps = ((step & 31u) == 0u) ? 0u : (((w1 >> 16) & 255u) + 1u);
+        float hc = rw_isp_hw_chars_compute_hardware_cost(&rc, cw, ch, hb, fps);
+        float pw = rw_isp_hw_chars_compute_isp_power(&rc, cw, ch, hb, fps, (float)(w0 & 255u));
+        (void)pw;
+        if (isinf(hc)) cost_inf++; else if (isfinite(hc)) {{ assert(hc >= 0.0f); cost_fin++; }}
+    }}
+    assert(dec_b_ok > 3000u && dec_adrp_ok > 3000u && cost_inf > 1000u && cost_fin > 10000u);
+
+    printf("W10_OVERCOST_HOST_PASS c1440_tot=%.5f fuzz25k_b=%u fuzz25k_adrp=%u fin=%u inf=%u\\n",
+        c1440_tot, dec_b_ok, dec_adrp_ok, cost_fin, cost_inf);
     return 0;
 }}
 """
@@ -824,14 +889,24 @@ int main(void) {{
         subprocess.run(
             [
                 clang, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
                 str(src_p), "-lm", "-o", str(bin_p),
             ],
             check=True,
         )
-        out = subprocess.run([str(bin_p)], capture_output=True, text=True, check=True)
+        run_env = os.environ.copy()
+        run_env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+        run_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        out = subprocess.run([str(bin_p)], env=run_env, capture_output=True, text=True)
+        if out.returncode != 0:
+            if out.stdout:
+                print(out.stdout, file=sys.stderr)
+            if out.stderr:
+                print(out.stderr, file=sys.stderr)
+            raise subprocess.CalledProcessError(out.returncode, out.args, out.stdout, out.stderr)
         assert "W10_OVERCOST_HOST_PASS" in out.stdout, f"Unexpected W10 harness output: {out.stdout}"
-        print(f"[PASS] Gate 4 (Wave 10): ASan+UBSan real 23G90 opcode decoder & -11872 overcost fix ({out.stdout.strip()})")
+        print(f"[PASS] Gate 4 (Wave 10/12): Strict -fno-sanitize-recover=undefined ASan+UBSan 23G90 opcode decoder + 25k Fuzz ({out.stdout.strip()})")
 
 
 def main() -> int:

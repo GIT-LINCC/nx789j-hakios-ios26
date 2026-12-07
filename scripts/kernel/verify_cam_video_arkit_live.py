@@ -8,7 +8,9 @@ Auto-discovered by scripts/cam_eval/fleet_dashboard.py for:
   - --offline-fixture serial-all (nx789j.cam_video_arkit.serial.v1)
   - --offline-fixture diff-all   (nx789j.cam_video_arkit.diff.v1)
   - --offline-fixture bundle-all (nx789j.cam_video_arkit.bundle_verify.v1)
+  - --offline-fixture trend-all  (nx789j.cam_video_arkit.trend.v1)
   - --compare BASE_JSON CAND_JSON [--json] (exit 0 clean/improved, exit 2 on regression)
+  - --trend WAVE1.json WAVE2.json [...] [--trend-csv PATH] [--json] (exit 0 stable/improved, exit 2 regressed)
   - --com7 PORT [--com7-retries 0..3] [--com7-series N --interval-ms MS] [--hot-py PATH] [--timeout SEC] --json
   - --export-bundle DIR [--wave-name NAME] / --verify-bundle DIR [--require-pass] --json
   - --serial-log FILE [--json]
@@ -18,8 +20,10 @@ Auto-discovered by scripts/cam_eval/fleet_dashboard.py for:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import html
+import io
 import json
 import pathlib
 import re
@@ -35,6 +39,7 @@ SERIAL_SCHEMA = "nx789j.cam_video_arkit.serial.v1"
 DIFF_SCHEMA = "nx789j.cam_video_arkit.diff.v1"
 BUNDLE_SCHEMA = "nx789j.cam_video_arkit.bundle.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.cam_video_arkit.bundle_verify.v1"
+TREND_SCHEMA = "nx789j.cam_video_arkit.trend.v1"
 
 COM7_RETRIES_MAX = 3
 COM7_RETRY_DELAY_MS_MAX = 5000
@@ -515,6 +520,7 @@ def _extract_comparable_metrics(obj: Dict[str, Any]) -> Dict[str, Any]:
     timeline = obj.get("timeline") if isinstance(obj.get("timeline"), list) else []
 
     eff_fps = 0.0
+    jitter_max_ms = 0.0
     drops = 0
     pool_ref = 0
     hdr_f = 0
@@ -522,6 +528,7 @@ def _extract_comparable_metrics(obj: Dict[str, Any]) -> Dict[str, Any]:
     if hfr_list:
         last = hfr_list[-1]
         eff_fps = float(last.get("eff_fps") or 0.0)
+        jitter_max_ms = float(last.get("jitter_max_ms") or 0.0)
         drops = int(last.get("drops") or 0)
         pool_ref = int(last.get("pool_ref") or 0)
         hdr_f = int(last.get("hdr_f") or 0)
@@ -529,6 +536,7 @@ def _extract_comparable_metrics(obj: Dict[str, Any]) -> Dict[str, Any]:
     elif timeline:
         last = timeline[-1]
         eff_fps = float(last.get("eff_fps") or 0.0)
+        jitter_max_ms = float(last.get("jitter_max_ms") or 0.0)
         drops = int(last.get("drops") or 0)
         hdr_f = int(last.get("hdr_f") or 0)
         intr_f = int(last.get("intr_f") or 0)
@@ -550,6 +558,7 @@ def _extract_comparable_metrics(obj: Dict[str, Any]) -> Dict[str, Any]:
         "lun5_touched": bool(obj.get("lun5_touched", False)),
         "zero_pii_ok": obj.get("zero_pii_ok", True) is not False,
         "eff_fps": eff_fps,
+        "jitter_max_ms": jitter_max_ms,
         "drops": drops,
         "pool_ref": pool_ref,
         "pool_empty": pool_empty,
@@ -768,7 +777,222 @@ def compare_verdicts(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[str, An
     }
 
 
+def compute_trend(wave_items: Sequence[Tuple[str, Dict[str, Any]]]) -> Dict[str, Any]:
+    """Read-only multi-wave progression & regression trend engine (`nx789j.cam_video_arkit.trend.v1`)."""
+    checks: List[Dict[str, Any]] = []
+    blocking: List[str] = []
+    improvements: List[str] = []
+    safety_breaches: List[str] = []
+
+    def check(name: str, ok: bool, detail: str, reason: Optional[str] = None, is_safety: bool = False) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            msg = reason or f"{name}: {detail}"
+            blocking.append(msg)
+            if is_safety:
+                safety_breaches.append(msg)
+
+    n = len(wave_items)
+    check("trend_min_two_waves", n >= 2, f"waves={n}", reason=f"TREND_TOO_FEW_WAVES({n})")
+
+    waves: List[Dict[str, Any]] = []
+    for idx, (label, obj) in enumerate(wave_items):
+        m = _extract_comparable_metrics(obj)
+        waves.append({
+            "index": idx,
+            "wave": str(label),
+            "schema": m["schema"],
+            "verdict": m["verdict"],
+            "readonly": m["readonly"],
+            "eff_fps": m["eff_fps"],
+            "jitter_max_ms": m["jitter_max_ms"],
+            "drops": m["drops"],
+            "pool_ref": m["pool_ref"],
+            "pool_empty": m["pool_empty"],
+            "fsbp_12780": m["fsbp_12780"],
+            "overcost_11872": m["overcost_11872"],
+            "hdr_f": m["hdr_f"],
+            "intr_f": m["intr_f"],
+            "checks_passed": m["checks_passed"],
+            "checks_failed": m["checks_failed"],
+            "lun5_touched": m["lun5_touched"],
+            "zero_pii_ok": m["zero_pii_ok"],
+        })
+
+    all_ro = all(w["readonly"] is not False for w in waves) if waves else False
+    any_lun5 = any(w["lun5_touched"] for w in waves)
+    all_pii = all(w["zero_pii_ok"] for w in waves) if waves else True
+    check("trend_all_waves_readonly", all_ro, f"all_ro={all_ro}", reason="TREND_NON_READONLY_WAVE", is_safety=True)
+    check("trend_zero_lun5_touched", not any_lun5, f"lun5_touched={any_lun5}", reason="TREND_LUN5_TOUCHED_BREACH", is_safety=True)
+    check("trend_zero_pii_ok", all_pii, f"zero_pii_ok={all_pii}", reason="TREND_PII_LEAK_BREACH", is_safety=True)
+
+    transitions: List[Dict[str, Any]] = []
+    overcost_reg_trans = 0
+    af12780_reg_trans = 0
+    pool_reg_trans = 0
+    fps_reg_trans = 0
+
+    for i in range(1, len(wave_items)):
+        prev_label, prev_obj = wave_items[i - 1]
+        curr_label, curr_obj = wave_items[i]
+        diff = compare_verdicts(prev_obj, curr_obj)
+        pw = waves[i - 1]
+        cw = waves[i]
+        if cw["overcost_11872"] > pw["overcost_11872"]:
+            overcost_reg_trans += 1
+        if cw["fsbp_12780"] > pw["fsbp_12780"]:
+            af12780_reg_trans += 1
+        if cw["pool_ref"] > pw["pool_ref"] or cw["pool_empty"] > pw["pool_empty"]:
+            pool_reg_trans += 1
+        if pw["eff_fps"] > 0.0 and cw["eff_fps"] > 0.0:
+            max_drop = max(3.0, pw["eff_fps"] * 0.10)
+            if (cw["eff_fps"] + max_drop) < pw["eff_fps"]:
+                fps_reg_trans += 1
+        transitions.append({
+            "from_wave": prev_label,
+            "to_wave": curr_label,
+            "verdict": diff["verdict"],
+            "overall_pass": diff["overall_pass"],
+            "blocking_reasons": list(diff["blocking_reasons"]),
+            "improvements": list(diff["improvements"]),
+            "deltas": dict(diff["deltas"]),
+        })
+
+    if waves:
+        first = waves[0]
+        latest = waves[-1]
+        check(
+            "trend_latest_verdict_pass",
+            latest["verdict"] == "PASS" and latest["checks_failed"] == 0,
+            f"latest={latest['wave']} verdict={latest['verdict']} failed={latest['checks_failed']}",
+            reason=f"TREND_LATEST_NOT_PASS({latest['wave']}:{latest['verdict']})",
+        )
+        check(
+            "trend_zero_arkit_overcost_latest",
+            latest["overcost_11872"] == 0 and overcost_reg_trans == 0,
+            f"first={first['overcost_11872']} latest={latest['overcost_11872']} reg_steps={overcost_reg_trans}",
+            reason=f"TREND_ARKIT_OVERCOST_11872_REGRESSION(latest={latest['overcost_11872']},reg_steps={overcost_reg_trans})",
+        )
+        check(
+            "trend_zero_af_12780_latest",
+            latest["fsbp_12780"] == 0 and af12780_reg_trans == 0,
+            f"first={first['fsbp_12780']} latest={latest['fsbp_12780']} reg_steps={af12780_reg_trans}",
+            reason=f"TREND_AF_12780_REGRESSION(latest={latest['fsbp_12780']},reg_steps={af12780_reg_trans})",
+        )
+        check(
+            "trend_zero_pool_leak_and_drops_latest",
+            latest["pool_ref"] == 0 and latest["pool_empty"] == 0 and latest["drops"] == 0 and pool_reg_trans == 0,
+            f"pool_ref={latest['pool_ref']} pool_empty={latest['pool_empty']} drops={latest['drops']} reg_steps={pool_reg_trans}",
+            reason=f"TREND_POOL_OR_DROP_REGRESSION(pool_ref={latest['pool_ref']},pool_empty={latest['pool_empty']},drops={latest['drops']})",
+        )
+        check(
+            "trend_eff_fps_non_regressing",
+            fps_reg_trans == 0,
+            f"first={first['eff_fps']:.1f}fps latest={latest['eff_fps']:.1f}fps reg_steps={fps_reg_trans}",
+            reason=f"TREND_EFF_FPS_COLLAPSE(reg_steps={fps_reg_trans})",
+        )
+
+        if first["verdict"] != "PASS" and latest["verdict"] == "PASS":
+            improvements.append(f"verdict_recovered({first['wave']}:{first['verdict']}->{latest['wave']}:PASS)")
+        if first["overcost_11872"] > 0 and latest["overcost_11872"] == 0:
+            improvements.append(f"overcost_11872_eliminated({first['overcost_11872']}->0)")
+        if first["fsbp_12780"] > 0 and latest["fsbp_12780"] == 0:
+            improvements.append(f"af_12780_eliminated({first['fsbp_12780']}->0)")
+        if latest["eff_fps"] >= first["eff_fps"] + 0.5:
+            improvements.append(f"eff_fps_improved({first['eff_fps']:.1f}->{latest['eff_fps']:.1f})")
+        if first["jitter_max_ms"] > 0.0 and latest["jitter_max_ms"] > 0.0 and latest["jitter_max_ms"] <= first["jitter_max_ms"] - 0.1:
+            improvements.append(f"jitter_max_reduced({first['jitter_max_ms']:.2f}ms->{latest['jitter_max_ms']:.2f}ms)")
+        if latest["intr_f"] > first["intr_f"]:
+            improvements.append(f"intrinsics_frames_grew({first['intr_f']}->{latest['intr_f']})")
+        delta_first_latest = {
+            "eff_fps": round(latest["eff_fps"] - first["eff_fps"], 3),
+            "jitter_max_ms": round(latest["jitter_max_ms"] - first["jitter_max_ms"], 3),
+            "drops": latest["drops"] - first["drops"],
+            "pool_ref": latest["pool_ref"] - first["pool_ref"],
+            "pool_empty": latest["pool_empty"] - first["pool_empty"],
+            "fsbp_12780": latest["fsbp_12780"] - first["fsbp_12780"],
+            "overcost_11872": latest["overcost_11872"] - first["overcost_11872"],
+            "hdr_f": latest["hdr_f"] - first["hdr_f"],
+            "intr_f": latest["intr_f"] - first["intr_f"],
+        }
+    else:
+        delta_first_latest = {}
+
+    overall_pass = (len(blocking) == 0) and (len(safety_breaches) == 0)
+    trend_status = "REGRESSED" if not overall_pass else ("IMPROVED" if improvements else "STABLE")
+    return {
+        "schema": TREND_SCHEMA,
+        "readonly": True,
+        "mode": "trend",
+        "verdict": "PASS" if overall_pass else "REGRESSED",
+        "trend_status": trend_status,
+        "overall_pass": overall_pass,
+        "waves_total": len(waves),
+        "checks_passed": sum(1 for c in checks if c["ok"]),
+        "checks_failed": sum(1 for c in checks if not c["ok"]),
+        "checks": checks,
+        "waves": waves,
+        "transitions": transitions,
+        "delta_first_to_latest": delta_first_latest,
+        "blocking_reasons": blocking,
+        "failures": list(blocking),
+        "improvements": improvements,
+        "safety_breaches": safety_breaches,
+        "warnings": [],
+        "lun5_touched": any_lun5,
+        "zero_pii_ok": all_pii,
+    }
+
+
+def render_trend_csv(payload: Dict[str, Any]) -> str:
+    """Render RFC-4180 pure-LF CSV table of multi-wave Camera Video / ARKit telemetry."""
+    buf = io.StringIO()
+    cols = [
+        "wave", "schema", "verdict", "eff_fps", "jitter_max_ms",
+        "drops", "pool_ref", "pool_empty", "fsbp_12780", "overcost_11872",
+        "hdr_f", "intr_f", "checks_passed", "checks_failed",
+        "lun5_touched", "zero_pii_ok",
+    ]
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(cols)
+    for row in payload.get("waves") or []:
+        if isinstance(row, dict):
+            w.writerow([row.get(c, "") for c in cols])
+    return buf.getvalue().replace("\r\n", "\n")
+
+
 def _build_inline_svg(payload: Dict[str, Any]) -> str:
+    waves = payload.get("waves")
+    if isinstance(waves, list) and len(waves) >= 2:
+        w, h, pad_l, pad_r, pad_t, pad_b = 720, 220, 44, 28, 36, 44
+        n = len(waves)
+        max_fps = max(max(float(pt.get("eff_fps", 0.0)) for pt in waves), 60.0)
+        max_jit = max(max(float(pt.get("jitter_max_ms", 0.0)) for pt in waves), 2.0)
+        fps_pts, jit_pts, markers, labels = [], [], [], []
+        for i, pt in enumerate(waves):
+            x = pad_l + (w - pad_l - pad_r) * i / max(1, n - 1)
+            yf = h - pad_b - (h - pad_t - pad_b) * min(1.0, float(pt.get("eff_fps", 0.0)) / max_fps)
+            yj = h - pad_b - (h - pad_t - pad_b) * min(1.0, float(pt.get("jitter_max_ms", 0.0)) / max_jit)
+            fps_pts.append(f"{x:.1f},{yf:.1f}")
+            jit_pts.append(f"{x:.1f},{yj:.1f}")
+            oc = int(pt.get("overcost_11872") or 0)
+            dot_col = "#ef4444" if oc > 0 or str(pt.get("verdict")) != "PASS" else "#22c55e"
+            markers.append(f'<circle cx="{x:.1f}" cy="{yf:.1f}" r="4.5" fill="{dot_col}" stroke="#0f172a" stroke-width="1.2"/>')
+            lbl = html.escape(str(pt.get("wave", f"w{i}"))[:18], quote=True)
+            labels.append(f'<text x="{x:.1f}" y="{h - 14}" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="monospace">{lbl}</text>')
+        t_status = html.escape(str(payload.get("trend_status", payload.get("verdict", ""))), quote=True)
+        return (
+            f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+            f'style="background:#0f172a;border-radius:8px;border:1px solid #334155">'
+            f'<text x="16" y="22" fill="#e2e8f0" font-size="12" font-family="monospace">'
+            f'Multi-Wave Video/ARKit Trend [{t_status}] (solid=eff_fps max={max_fps:.1f}, dashed=jitter_ms max={max_jit:.2f}, red=overcost/fail)</text>'
+            f'<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="{" ".join(fps_pts)}"/>'
+            f'<polyline fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5,4" points="{" ".join(jit_pts)}"/>'
+            + "".join(markers)
+            + "".join(labels)
+            + "</svg>"
+        )
+
     tl = payload.get("timeline")
     if isinstance(tl, list) and len(tl) >= 2:
         w, h, pad = 700, 200, 36
@@ -834,7 +1058,33 @@ def render_report_html(payload: Dict[str, Any]) -> str:
     fail_html = f"<h2>Failures / Blocking Reasons</h2><ul>{fail_items}</ul>" if fail_items else ""
     imp_items = "".join(f"<li><code>{esc(imp)}</code></li>" for imp in (payload.get("improvements") or []))
     imp_html = f"<h2>Improvements</h2><ul>{imp_items}</ul>" if imp_items else ""
+    trend_html = ""
+    if isinstance(payload.get("waves"), list) and payload["waves"]:
+        trows = []
+        for w in payload["waves"]:
+            trows.append(
+                f"<tr><td><code>{esc(w.get('wave', ''))}</code></td>"
+                f"<td>{esc(w.get('verdict', ''))}</td>"
+                f"<td>{esc(w.get('eff_fps', 0.0))}</td>"
+                f"<td>{esc(w.get('jitter_max_ms', 0.0))}</td>"
+                f"<td>{esc(w.get('drops', 0))}</td>"
+                f"<td>{esc(w.get('pool_ref', 0))}</td>"
+                f"<td>{esc(w.get('fsbp_12780', 0))}</td>"
+                f"<td>{esc(w.get('overcost_11872', 0))}</td>"
+                f"<td>{esc(w.get('hdr_f', 0))}</td>"
+                f"<td>{esc(w.get('intr_f', 0))}</td></tr>"
+            )
+        trend_html = (
+            "<h2>Multi-Wave Telemetry Progression</h2>"
+            "<table><thead><tr><th>Wave</th><th>Verdict</th><th>Eff FPS</th><th>Jitter Max (ms)</th>"
+            "<th>Drops</th><th>Pool Ref</th><th>AF -12780</th><th>Overcost -11872</th>"
+            "<th>HDR Frames</th><th>Intrinsics</th></tr></thead><tbody>\n"
+            + "\n".join(trows)
+            + "\n</tbody></table>"
+        )
     extra_meta = ""
+    if payload.get("trend_status"):
+        extra_meta += f" | Trend: <code>{esc(payload.get('trend_status'))}</code>"
     if "com7_retries_used" in payload:
         extra_meta += f" | COM7 Retries: <code>{esc(payload.get('com7_retries_used'))}</code>"
     if payload.get("bundle_dir"):
@@ -849,7 +1099,7 @@ def render_report_html(payload: Dict[str, Any]) -> str:
         f"<span style='background:{badge_bg};color:{badge_fg};padding:2px 10px;border-radius:6px'>{esc(verdict)}</span></h1>\n"
         f"<p>Schema: <code>{esc(payload.get('schema'))}</code> | Mode: <code>{esc(payload.get('mode'))}</code> | "
         f"Readonly: <code>{esc(payload.get('readonly'))}</code> | Checks: <code>{esc(payload.get('checks_passed'))} PASS / {esc(payload.get('checks_failed'))} FAIL</code>{extra_meta}</p>\n"
-        f"{svg}\n{fail_html}\n{imp_html}\n"
+        f"{svg}\n{trend_html}\n{fail_html}\n{imp_html}\n"
         "<table><thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody>\n"
         + "\n".join(rows)
         + "\n</tbody></table></body></html>\n"
@@ -865,10 +1115,26 @@ def render_report_md(payload: Dict[str, Any]) -> str:
         f"- **Mode**: `{payload.get('mode')}` | **Readonly**: `{payload.get('readonly')}`",
         f"- **Checks**: `{payload.get('checks_passed')} PASS / {payload.get('checks_failed')} FAIL`",
     ]
+    if payload.get("trend_status"):
+        lines.append(f"- **Trend Status**: `{payload.get('trend_status')}` ({payload.get('waves_total', 0)} waves)")
     if "com7_retries_used" in payload:
         lines.append(f"- **COM7 Retries Used**: `{payload.get('com7_retries_used')}`")
     if payload.get("bundle_dir"):
         lines.append(f"- **Bundle Dir**: `{payload.get('bundle_dir')}`")
+    if isinstance(payload.get("waves"), list) and payload["waves"]:
+        lines.extend([
+            "",
+            "## Multi-Wave Telemetry Progression",
+            "",
+            "| Wave | Verdict | Eff FPS | Jitter Max (ms) | Drops | Pool Ref | AF -12780 | Overcost -11872 | HDR | Intrinsics |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for w in payload["waves"]:
+            lines.append(
+                f"| `{w.get('wave', '')}` | **{w.get('verdict', '')}** | {w.get('eff_fps', 0.0)} | "
+                f"{w.get('jitter_max_ms', 0.0)} | {w.get('drops', 0)} | {w.get('pool_ref', 0)} | "
+                f"{w.get('fsbp_12780', 0)} | {w.get('overcost_11872', 0)} | {w.get('hdr_f', 0)} | {w.get('intr_f', 0)} |"
+            )
     lines.extend([
         "",
         "| Check | Status | Detail |",
@@ -1529,8 +1795,14 @@ def export_bundle(
     (bundle_dir / "cam_video_arkit_report.md").write_bytes(md_bytes)
     (bundle_dir / "cam_video_arkit_report.html").write_bytes(html_bytes)
 
+    tracked_rels = ["cam_video_arkit_report.html", "cam_video_arkit_report.md", "cam_video_arkit_verdict.json"]
+    if isinstance(payload.get("waves"), list) and payload["waves"]:
+        csv_bytes = render_trend_csv(payload).replace("\r\n", "\n").encode("utf-8")
+        (bundle_dir / "cam_video_arkit_trend.csv").write_bytes(csv_bytes)
+        tracked_rels.append("cam_video_arkit_trend.csv")
+
     artifacts: List[Dict[str, Any]] = []
-    for rel in ("cam_video_arkit_report.html", "cam_video_arkit_report.md", "cam_video_arkit_verdict.json"):
+    for rel in sorted(tracked_rels):
         raw = (bundle_dir / rel).read_bytes()
         artifacts.append({"path": rel, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
 
@@ -1808,6 +2080,104 @@ def _resign_bundle_for_test(bundle_dir: pathlib.Path) -> None:
     (bundle_dir / "SHA256SUMS.txt").write_bytes("".join(f"{h}  {p}\n" for p, h in entries).encode("utf-8"))
 
 
+def run_offline_trend_all() -> Dict[str, Any]:
+    """Deterministic multi-wave progression & regression trend CI suite (`--offline-fixture trend-all`)."""
+    snaps = _offline_positive_snapshots()
+    w6_overcost = verify_snapshot(
+        snaps["arkit-measure"]
+        + "\n-[AVCaptureSession _buildAndRunGraph:]: overcost error Error Domain=AVFoundationErrorDomain Code=-11872\n",
+        profile="arkit-measure",
+    )
+    w8_arkit = verify_snapshot(snaps["arkit-measure"], profile="arkit-measure")
+    w10_hlg = verify_snapshot(snaps["4k60-hlg"], profile="4k60-hlg")
+    w12_slomo240 = verify_snapshot(snaps["slomo-240"], profile="slomo-240")
+
+    prog = compute_trend([
+        ("v58-w6-live-overcost", w6_overcost),
+        ("v58-w8-arkit-fixed", w8_arkit),
+        ("v58-w10-4k60-hlg", w10_hlg),
+        ("v58-w12-slomo240", w12_slomo240),
+    ])
+
+    checks: List[Dict[str, Any]] = list(prog["checks"])
+    failures: List[str] = list(prog["failures"])
+    neg_guards: Dict[str, str] = {}
+
+    csv_text = render_trend_csv(prog)
+    csv_lines = [ln for ln in csv_text.splitlines() if ln.strip()]
+    csv_ok = ("\r" not in csv_text) and len(csv_lines) == 5 and csv_lines[0].startswith("wave,schema,verdict,")
+    checks.append({"name": "trend_csv_rfc4180_pure_lf", "ok": csv_ok, "detail": f"rows={len(csv_lines) - 1}"})
+    if not csv_ok:
+        failures.append("trend_csv_rfc4180_pure_lf")
+
+    # 5 independent negative trend regression / safety guards
+    bad_overcost = verify_snapshot(
+        snaps["arkit-measure"] + "\novercost error Error Domain=AVFoundationErrorDomain Code=-11872\n",
+        profile="arkit-measure",
+    )
+    bad_fps = verify_snapshot(
+        snaps["arkit-measure"].replace("eff=60.0fps", "eff=38.0fps"),
+        profile="arkit-measure",
+    )
+    bad_12780 = verify_snapshot(
+        snaps["arkit-measure"] + "\nfsbp_Autofocus failed -12780\n",
+        profile="arkit-measure",
+    )
+    bad_pool = verify_snapshot(
+        snaps["arkit-measure"].replace("pool_ref=0", "pool_ref=4"),
+        profile="arkit-measure",
+    )
+    bad_lun5 = dict(w8_arkit)
+    bad_lun5["lun5_touched"] = True
+
+    neg_specs = [
+        ("neg_trend_arkit_overcost_returned", [("v58-w8", w8_arkit), ("v58-bad", bad_overcost)]),
+        ("neg_trend_fps_collapse", [("v58-w8", w8_arkit), ("v58-bad", bad_fps)]),
+        ("neg_trend_af_12780_returned", [("v58-w8", w8_arkit), ("v58-bad", bad_12780)]),
+        ("neg_trend_pool_ref_leak_drift", [("v58-w8", w8_arkit), ("v58-bad", bad_pool)]),
+        ("neg_trend_lun5_breach", [("v58-w8", w8_arkit), ("v58-bad", bad_lun5)]),
+    ]
+    for name, items in neg_specs:
+        tr = compute_trend(items)
+        caught = (tr["verdict"] == "REGRESSED" and not tr["overall_pass"] and len(tr["blocking_reasons"]) >= 1)
+        if name == "neg_trend_lun5_breach":
+            caught = caught and len(tr["safety_breaches"]) >= 1
+        neg_guards[name] = "CAUGHT" if caught else "MISSED"
+        checks.append({
+            "name": f"neg:{name}",
+            "ok": caught,
+            "detail": f"blocking={tr['blocking_reasons'][:2]}",
+        })
+        if not caught:
+            failures.append(f"neg:{name}:MISSED")
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    return {
+        "schema": TREND_SCHEMA,
+        "readonly": True,
+        "mode": "offline-trend-all",
+        "verdict": "PASS" if failed == 0 else "REGRESSED",
+        "trend_status": prog["trend_status"] if failed == 0 else "REGRESSED",
+        "overall_pass": failed == 0,
+        "waves_total": prog["waves_total"],
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "waves": prog["waves"],
+        "transitions": prog["transitions"],
+        "delta_first_to_latest": prog["delta_first_to_latest"],
+        "negative_guards": neg_guards,
+        "improvements": prog["improvements"],
+        "blocking_reasons": failures,
+        "failures": failures,
+        "safety_breaches": [],
+        "warnings": [],
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+    }
+
+
 def run_offline_bundle_all() -> Dict[str, Any]:
     """Self-contained offline signed-bundle anti-tamper CI suite (`--offline-fixture bundle-all`)."""
     checks: List[Dict[str, Any]] = []
@@ -1818,7 +2188,7 @@ def run_offline_bundle_all() -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="cam_video_arkit_bundle_ci_") as td:
         root = pathlib.Path(td)
 
-        # 5 positive bundle exports & 7-check audits (35 checks)
+        # 6 positive bundle exports & 7-check audits (42 checks)
         fail_snap = _offline_positive_snapshots()["arkit-measure"] + "\novercost error Error Domain=AVFoundationErrorDomain Code=-11872\n"
         fail_verdict = verify_snapshot(fail_snap, profile="arkit-measure")
         pos_cases = [
@@ -1826,11 +2196,12 @@ def run_offline_bundle_all() -> Dict[str, Any]:
             ("series", run_offline_series_all(), True),
             ("serial", run_offline_serial_all(), True),
             ("diff", run_offline_diff_all(), True),
+            ("trend", run_offline_trend_all(), True),
             ("fail_archived_ro", fail_verdict, False),
         ]
         for label, payload, req_pass in pos_cases:
             bdir = root / f"pos_{label}"
-            export_bundle(payload, bdir, wave_name=f"v58-w11-{label}")
+            export_bundle(payload, bdir, wave_name=f"v58-w12-{label}")
             vr = verify_bundle(bdir, require_pass=req_pass)
             bundles_summary[label] = {
                 "verdict": vr["verdict"],
@@ -1967,8 +2338,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--offline-fixture",
-        choices=["all", "series-all", "serial-all", "diff-all", "bundle-all"],
-        help="Offline CI suites: all | series-all | serial-all | diff-all | bundle-all",
+        choices=["all", "series-all", "serial-all", "diff-all", "bundle-all", "trend-all"],
+        help="Offline CI: all|series-all|serial-all|diff-all|bundle-all|trend-all",
     )
     ap.add_argument(
         "--compare",
@@ -1976,6 +2347,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar=("BASE_JSON", "CAND_JSON"),
         help="Cross-wave readonly regression gate (exit 0 clean/improved, exit 2 on regression)",
     )
+    ap.add_argument(
+        "--trend",
+        nargs="+",
+        metavar="WAVE_JSON",
+        help="Multi-wave readonly trend progression & regression gate (2+ JSONs, exit 2 on regression)",
+    )
+    ap.add_argument("--trend-csv", metavar="PATH", help="Write RFC-4180 pure-LF CSV table for --trend / trend-all")
     ap.add_argument("--verify-bundle", metavar="DIR", help="Readonly 7-check anti-tamper audit of a signed bundle (exit 2 on fail)")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, require archived verdict PASS")
     ap.add_argument("--export-bundle", metavar="DIR", help="Export self-contained pure-LF signed bundle with SHA256SUMS.txt")
@@ -2027,6 +2405,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.offline_fixture == "bundle-all":
             strict_rc2_mode = True
             payload = run_offline_bundle_all()
+        elif args.offline_fixture == "trend-all":
+            strict_rc2_mode = True
+            payload = run_offline_trend_all()
+        elif args.trend:
+            strict_rc2_mode = True
+            if len(args.trend) < 2:
+                raise RuntimeError(f"--trend requires at least 2 wave JSON files, got {len(args.trend)}")
+            wave_items: List[Tuple[str, Dict[str, Any]]] = []
+            for pstr in args.trend:
+                fp = pathlib.Path(pstr)
+                obj = json.loads(fp.read_text(encoding="utf-8"))
+                if not isinstance(obj, dict):
+                    raise RuntimeError(f"--trend input is not a JSON object: {fp}")
+                label = str(obj.get("wave_name") or fp.stem)
+                wave_items.append((label, obj))
+            payload = compute_trend(wave_items)
         elif args.compare:
             strict_rc2_mode = True
             base_obj = json.loads(pathlib.Path(args.compare[0]).read_text(encoding="utf-8"))
@@ -2077,6 +2471,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             ap.print_help()
             return 2
+
+        if args.trend_csv and isinstance(payload.get("waves"), list):
+            cp = pathlib.Path(args.trend_csv)
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_bytes(render_trend_csv(payload).encode("utf-8"))
 
         if args.export_bundle:
             export_bundle(payload, pathlib.Path(args.export_bundle), wave_name=args.wave_name)

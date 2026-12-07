@@ -1309,9 +1309,22 @@ rw_arm64_decode_uncond_branch(uintptr_t pc, uint32_t insn, uintptr_t *target_out
 	if (target_out == NULL || (insn & 0xfc000000u) != 0x14000000u) {
 		return false;
 	}
-	int64_t imm26 = (int64_t)(insn & 0x03ffffffu);
-	imm26 = (imm26 << 38) >> 38;
-	*target_out = (uintptr_t)((int64_t)pc + (imm26 * 4));
+	uint64_t u26 = (uint64_t)(insn & 0x03ffffffu);
+	if ((u26 & (1ull << 25)) != 0ull) {
+		u26 |= ~0x03ffffffull;
+	}
+	uint64_t delta = u26 << 2;
+	if ((u26 & (1ull << 63)) == 0ull) {
+		if ((uint64_t)pc > UINT64_MAX - delta) {
+			return false;
+		}
+	} else {
+		uint64_t neg = 0ull - delta;
+		if ((uint64_t)pc < neg) {
+			return false;
+		}
+	}
+	*target_out = (uintptr_t)((uint64_t)pc + delta);
 	return true;
 }
 
@@ -1321,9 +1334,23 @@ rw_arm64_decode_adrp_page(uintptr_t pc, uint32_t i_adrp, uint32_t expected_rd, u
 	if (page_out == NULL || (i_adrp & 0x9f00001fu) != (0x90000000u | (expected_rd & 0x1fu))) {
 		return false;
 	}
-	int64_t imm21 = (int64_t)((((i_adrp >> 5) & 0x7ffffu) << 2) | ((i_adrp >> 29) & 0x3u));
-	imm21 = (imm21 << 43) >> 43;
-	*page_out = (pc & ~(uintptr_t)0xfffu) + (uintptr_t)((uint64_t)imm21 << 12);
+	uint64_t u21 = (uint64_t)((((i_adrp >> 5) & 0x7ffffu) << 2) | ((i_adrp >> 29) & 0x3u));
+	if ((u21 & (1ull << 20)) != 0ull) {
+		u21 |= ~0x1fffffull;
+	}
+	uint64_t delta = u21 << 12;
+	uint64_t base_page = (uint64_t)(pc & ~(uintptr_t)0xfffu);
+	if ((u21 & (1ull << 63)) == 0ull) {
+		if (base_page > UINT64_MAX - delta) {
+			return false;
+		}
+	} else {
+		uint64_t neg = 0ull - delta;
+		if (base_page < neg) {
+			return false;
+		}
+	}
+	*page_out = (uintptr_t)(base_page + delta);
 	return true;
 }
 
@@ -1335,9 +1362,12 @@ rw_arm64_decode_fcp_id_addr(uintptr_t fn_pc, const uint32_t *insns, size_t n_ins
 	if (insns == NULL || n_insns < 7u || page_out == NULL || id_addr_out == NULL) {
 		return false;
 	}
+	if ((uint64_t)fn_pc > UINT64_MAX - 0x10ull) {
+		return false;
+	}
 	/* +0x10 (insns[4..6]): adrp x8, page; ldr w0, [x8, #imm12*4]; ret */
 	uintptr_t page = 0;
-	if (!rw_arm64_decode_adrp_page(fn_pc + 0x10u, insns[4], 8u, &page)) {
+	if (!rw_arm64_decode_adrp_page((uintptr_t)((uint64_t)fn_pc + 0x10ull), insns[4], 8u, &page)) {
 		return false;
 	}
 	uint32_t i_ldr = insns[5];
@@ -1345,9 +1375,12 @@ rw_arm64_decode_fcp_id_addr(uintptr_t fn_pc, const uint32_t *insns, size_t n_ins
 	if ((i_ldr & 0xffc003ffu) != 0xb9400100u || i_ret != 0xd65f03c0u) {
 		return false;
 	}
-	uint32_t off = ((i_ldr >> 10) & 0xfffu) * 4u;
+	uint64_t off = (uint64_t)((i_ldr >> 10) & 0xfffu) * 4ull;
+	if ((uint64_t)page > UINT64_MAX - off) {
+		return false;
+	}
 	*page_out = page;
-	*id_addr_out = page + (uintptr_t)off;
+	*id_addr_out = (uintptr_t)((uint64_t)page + off);
 	return true;
 }
 
@@ -1360,11 +1393,14 @@ rw_arm64_find_fcp_reconf_target(uintptr_t reconf_pc, const uint32_t *insns, size
 		return false;
 	}
 	size_t limit = n_insns < 24u ? n_insns : 24u;
+	if ((uint64_t)reconf_pc > UINT64_MAX - (uint64_t)limit * 4ull) {
+		return false;
+	}
 	for (size_t i = 0; i < limit; i++) {
 		uintptr_t tgt = 0;
-		if (rw_arm64_decode_uncond_branch(reconf_pc + i * 4u, insns[i], &tgt)) {
+		if (rw_arm64_decode_uncond_branch((uintptr_t)((uint64_t)reconf_pc + (uint64_t)i * 4ull), insns[i], &tgt)) {
 			/* Skip short intra-function backward branch at the cold stub (+0x50). */
-			if (tgt < reconf_pc || tgt >= reconf_pc + limit * 4u) {
+			if (tgt < reconf_pc || tgt >= (uintptr_t)((uint64_t)reconf_pc + (uint64_t)limit * 4ull)) {
 				*target_out = tgt;
 				return true;
 			}
@@ -1384,9 +1420,12 @@ rw_arm64_find_fcp_isp_chars_addr(uintptr_t override_pc, const uint32_t *insns, s
 		return false;
 	}
 	size_t limit = n_insns < 48u ? n_insns : 48u;
+	if ((uint64_t)override_pc > UINT64_MAX - (uint64_t)limit * 4ull) {
+		return false;
+	}
 	for (size_t i = 0; i + 4u < limit; i++) {
 		uintptr_t page = 0;
-		if (!rw_arm64_decode_adrp_page(override_pc + i * 4u, insns[i], 8u, &page)) {
+		if (!rw_arm64_decode_adrp_page((uintptr_t)((uint64_t)override_pc + (uint64_t)i * 4ull), insns[i], 8u, &page)) {
 			continue;
 		}
 		uint32_t i_add = insns[i + 1u];
@@ -1400,8 +1439,11 @@ rw_arm64_find_fcp_isp_chars_addr(uintptr_t override_pc, const uint32_t *insns, s
 		if (i_movi != 0x6f00e400u || i_stp != 0xad000100u || i_str != 0xb900211fu) {
 			continue;
 		}
-		uint32_t off = (i_add >> 10) & 0xfffu;
-		uintptr_t addr = page + (uintptr_t)off;
+		uint64_t off = (uint64_t)((i_add >> 10) & 0xfffu);
+		if ((uint64_t)page > UINT64_MAX - off || (uint64_t)page + off > UINT64_MAX - sizeof(struct rw_isp_hw_chars)) {
+			return false;
+		}
+		uintptr_t addr = (uintptr_t)((uint64_t)page + off);
 		if (expected_page != 0u && page != expected_page) {
 			return false;
 		}
@@ -1416,7 +1458,8 @@ rw_arm64_find_fcp_isp_chars_addr(uintptr_t override_pc, const uint32_t *insns, s
 }
 
 /* Exact 1:1 mirror of 23G90 _csu_createSourceFormatDictFromDeviceFormat (0x1aeb939f4..0x1aeb93a68).
- * Uses explicit IEEE-754 +Inf when fe_rate/be_rate == 0 (matching ARM64 fdiv by 0.0f without UBSan trap). */
+ * Uses explicit IEEE-754 +Inf when fe_rate/be_rate == 0 (matching ARM64 fdiv by 0.0f without UBSan trap)
+ * and overflow-safe double rate/pixel products (exact for all real ISP/sensor rates <= 2^53). */
 static inline float __attribute__((unused))
 rw_isp_hw_chars_compute_hardware_cost(const struct rw_isp_hw_chars *c,
     uint32_t crop_w, uint32_t crop_h, uint32_t h_bin, uint32_t max_fps)
@@ -1425,15 +1468,15 @@ rw_isp_hw_chars_compute_hardware_cost(const struct rw_isp_hw_chars *c,
 		return __builtin_inff();
 	}
 	uint32_t hb = h_bin > 0u ? h_bin : 1u;
-	uint64_t fe_rate = (uint64_t)c->fe_ppc * (uint64_t)c->fe_clk1_mhz * 1000000ull;
-	uint64_t be_rate = (uint64_t)c->be_ppc * (uint64_t)c->be_clk1_mhz * 1000000ull;
-	if (fe_rate == 0ull || be_rate == 0ull) {
+	double fe_rate = (double)c->fe_ppc * (double)c->fe_clk1_mhz * 1000000.0;
+	double be_rate = (double)c->be_ppc * (double)c->be_clk1_mhz * 1000000.0;
+	if (!(fe_rate > 0.0) || !(be_rate > 0.0)) {
 		return __builtin_inff();
 	}
-	int64_t fe_px = (int64_t)((uint64_t)crop_w * (uint64_t)crop_h * (uint64_t)max_fps);
-	int64_t be_px = (int64_t)((uint64_t)(crop_w / hb) * (uint64_t)crop_h * (uint64_t)max_fps);
-	float s0 = (float)fe_px / (float)fe_rate;
-	float s1 = (float)be_px / (float)be_rate;
+	double fe_px = (double)crop_w * (double)crop_h * (double)max_fps;
+	double be_px = (double)(crop_w / hb) * (double)crop_h * (double)max_fps;
+	float s0 = (float)(fe_px / fe_rate);
+	float s1 = (float)(be_px / be_rate);
 	float s9 = s0 > s1 ? s0 : s1;
 	return s9 / (float)max_fps;
 }

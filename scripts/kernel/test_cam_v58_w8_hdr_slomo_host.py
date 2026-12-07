@@ -488,12 +488,106 @@ test_pxfer_intrinsics_remapper(void)
 	printf("[C-PASS] Test 2.3: BWPixelTransferNode 48B intrinsics remapper (64 cases + rot/flip roundtrips + guards)\n");
 }
 
+static void
+test_wave12_25k_hfr_hdr_intrinsics_fuzz(void)
+{
+	const uint32_t pfs[6] = {
+		0x34323066u, 0x34323076u, 0x78343230u,
+		0x78663230u, 0x78343232u, 0x42475241u,
+	};
+	const int rots[5] = { 0, 90, 180, 270, 45 };
+	struct cam_hfr_hdr_pacing_monitor mon;
+	cam_pacing_mon_init(&mon, 3840u, 2160u, 60u, CAM_COLOR_TAG_BT2020_HLG);
+
+	uint64_t rng = 0x5812cafe77119933ull;
+	uint64_t pts = 1000000000ull;
+	uint64_t seq = 1ull;
+	uint32_t remap_ok = 0u, remap_rej = 0u;
+	uint8_t src_b[48], dst_b[48];
+
+	for (uint32_t step = 0; step < 25000u; step++) {
+		rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+		uint32_t a = (uint32_t)rng;
+		uint32_t b = (uint32_t)(rng >> 32);
+
+		uint32_t pf = pfs[a % 6u];
+		int hdr_mode = (int)((a >> 4) & 3u);
+		bool p010_hdr = ((a >> 6) & 1u) != 0u;
+		enum cam_color_tag_mode ctag = cam_select_color_tag_mode(pf, hdr_mode, p010_hdr);
+		uint32_t w = ((step & 63u) == 0u) ? 0u : (640u + ((a >> 8) & 4095u));
+		uint32_t h = ((step & 63u) == 1u) ? 0u : (480u + ((b >> 8) & 2047u));
+		uint32_t fps = ((step & 63u) == 2u) ? 0u : (15u + (b % 241u));
+		(void)cam_classify_stream_profile(w, h, fps, ctag);
+		uint32_t cad = cam_pacing_report_cadence(fps);
+		assert(cad >= 1u);
+
+		if ((step % 500u) == 0u) {
+			cam_pacing_mon_init(&mon, w, h, fps, ctag);
+			pts = 1000000000ull + (uint64_t)(a & 0xffffu);
+			seq = 1ull;
+		}
+		uint64_t nom = fps > 0u ? (1000000000ull / (uint64_t)fps) : 0ull;
+		if ((step & 31u) == 0u) {
+			/* Backwards / duplicate PTS resilience */
+			pts = pts > 500000ull ? (pts - 500000ull) : 0ull;
+		} else {
+			pts += nom + (uint64_t)(a & 0x3fffffu);
+		}
+		seq += 1ull + ((step & 63u) == 5u ? (uint64_t)(b & 7u) : 0ull);
+		cam_pacing_mon_step(&mon, seq, pts, nom, w, h, fps, ctag,
+		    (step & 127u) == 0u, (step & 255u) == 0u ? 1ull : 0ull, (step & 1u) == 0u);
+
+		double eff = cam_pacing_mon_eff_fps(&mon);
+		assert(isfinite(eff) && eff >= 0.0);
+		assert(mon.max_drop_burst <= mon.seq_drops);
+
+		if ((step & 31u) == 0u) {
+			char tiny[16], full[280];
+			int n1 = cam_pacing_mon_format(&mon, tiny, sizeof(tiny));
+			int n2 = cam_pacing_mon_format(&mon, full, sizeof(full));
+			assert(n1 >= 0 && tiny[sizeof(tiny) - 1u] == '\0');
+			assert(n2 > 0 && full[sizeof(full) - 1u] == '\0');
+		}
+
+		/* 48B intrinsics remapper fuzz (valid + NaN/Inf/zero/bad-rot guards) */
+		float fx = ((step & 63u) == 3u) ? __builtin_nanf("") : ((step & 63u) == 4u ? 0.0f : (200.0f + (float)(a & 4095u)));
+		float fy = ((step & 63u) == 5u) ? __builtin_inff() : (200.0f + (float)(b & 4095u));
+		float ox = (float)(a & 2047u);
+		float oy = (float)(b & 2047u);
+		pack_intr(src_b, fx, fy, ox, oy);
+		uint32_t cx = a & 511u;
+		uint32_t cy = b & 511u;
+		uint32_t cw = ((step & 31u) == 7u) ? 0u : (16u + (a & 4095u));
+		uint32_t ch = ((step & 31u) == 8u) ? 0u : (16u + (b & 4095u));
+		uint32_t dw = ((step & 31u) == 9u) ? 0u : (16u + ((a >> 12) & 4095u));
+		uint32_t dh = ((step & 31u) == 10u) ? 0u : (16u + ((b >> 12) & 4095u));
+		int rot = rots[step % 5u];
+		memset(dst_b, 0xAA, sizeof(dst_b));
+		if (rw_pxfer_remap_intrinsics_48b(src_b, cx, cy, cw, ch, dw, dh, rot,
+		    (a & 1u) != 0u, (b & 1u) != 0u, dst_b)) {
+			assert_clean_padding_48b(dst_b);
+			float rfx, rfy, rox, roy, rm22;
+			unpack_intr(dst_b, &rfx, &rfy, &rox, &roy, &rm22);
+			assert(isfinite(rfx) && rfx > 0.0f);
+			assert(isfinite(rfy) && rfy > 0.0f);
+			assert(isfinite(rox) && isfinite(roy) && rm22 == 1.0f);
+			remap_ok++;
+		} else {
+			remap_rej++;
+		}
+	}
+	assert(remap_ok > 10000u && remap_rej > 2000u);
+	printf("[C-PASS] Test 2.4 (Wave 12): 25,000-step strict UBSan HFR/HDR pacing + 48B intrinsics Fuzz (remap_ok=%u rej=%u)\n",
+	    remap_ok, remap_rej);
+}
+
 int
 main(void)
 {
 	test_color_tag_and_profile_matrix();
 	test_pacing_simulations();
 	test_pxfer_intrinsics_remapper();
+	test_wave12_25k_hfr_hdr_intrinsics_fuzz();
 	printf("V58_W8_HDR_SLOMO_ASAN_ALL_PASS\n");
 	return 0;
 }
@@ -529,7 +623,8 @@ def run_host_asan_and_e2e_gates() -> dict[str, str]:
             [
                 cc, "-std=c11", "-O2",
                 "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
                 str(hc), "-lm", "-o", str(hbin),
             ],
             check=True,
@@ -604,14 +699,14 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
     assert forbidden not in raw.decode("utf-8").lower(), f"Forbidden token in {vscript}"
     py_compile.compile(str(vscript), doraise=True)
 
-    # 1. Exact fleet_dashboard.py 80-col --help auto-discovery parity (incl. Wave 10 diff-all & Wave 11 bundle-all/retries)
+    # 1. Exact fleet_dashboard.py 80-col --help auto-discovery parity (incl. Wave 10-12 diff-all/bundle-all/trend-all)
     env80 = dict(os.environ)
     env80["COLUMNS"] = "80"
     hp = subprocess.run([sys.executable, str(vscript), "--help"], capture_output=True, text=True, check=True, env=env80)
     htxt = re.sub(r"-\s*\r?\n\s*", "-", hp.stdout + "\n" + hp.stderr)
     for tok in (
-        "--offline-fixture", "series-all", "serial-all", "diff-all", "bundle-all",
-        "--compare", "--verify-bundle", "--export-bundle", "--require-pass",
+        "--offline-fixture", "series-all", "serial-all", "diff-all", "bundle-all", "trend-all",
+        "--compare", "--trend", "--trend-csv", "--verify-bundle", "--export-bundle", "--require-pass",
         "--com7", "--com7-series", "--com7-retries", "--com7-retry-delay-ms",
         "--interval-ms", "--hot-py", "--timeout", "--serial-log",
     ):
@@ -619,13 +714,14 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
     assert re.search(r"(?:^|[\s,\[])--json(?=$|[\s,\]])", htxt, re.M), "Missing standalone --json in --help"
     assert not re.search(r"(?:^|[\s,\[])--port(?=$|[\s,\]])", htxt, re.M), "Unexpected --port flag in --help"
 
-    # 2. All 5 offline fixture modes + zero-CDN pure-LF inline SVG HTML/MD report generation
+    # 2. All 6 offline fixture modes + zero-CDN pure-LF inline SVG HTML/MD report generation
     expected_modes = [
         ("all", "nx789j.cam_video_arkit.verify.v1", 9),
         ("series-all", "nx789j.cam_video_arkit.series.v1", 5),
         ("serial-all", "nx789j.cam_video_arkit.serial.v1", 6),
         ("diff-all", "nx789j.cam_video_arkit.diff.v1", 9),
         ("bundle-all", "nx789j.cam_video_arkit.bundle_verify.v1", 8),
+        ("trend-all", "nx789j.cam_video_arkit.trend.v1", 5),
     ]
     total_asserts = 0
     total_negs = 0
@@ -948,9 +1044,86 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
         )
         assert p_miss.returncode == 2 and json.loads(p_miss.stdout)["verdict"] == "FAIL"
 
+    # 7. Wave 12: CLI --trend multi-wave progression (IMPROVED rc=0 + CSV + SVG + signed bundle) & regression (rc=2)
+    with tempfile.TemporaryDirectory(prefix="v58_w12_trend_") as td_t:
+        tdp = Path(td_t)
+        w6_json = subprocess.run(
+            [sys.executable, str(vscript), "--stdin", "--profile", "arkit-measure", "--json"],
+            input=f"volatile_stamp={w10_stamp}\n{e2e_lines['arkit-measure']}\novercost error Error Domain=AVFoundationErrorDomain Code=-11872\n",
+            capture_output=True, text=True,
+        ).stdout
+        w8_json = subprocess.run(
+            [sys.executable, str(vscript), "--stdin", "--profile", "arkit-measure", "--json"],
+            input=f"volatile_stamp={w10_stamp}\n{e2e_lines['arkit-measure']}\n",
+            capture_output=True, text=True, check=True,
+        ).stdout
+        w10_json = subprocess.run(
+            [sys.executable, str(vscript), "--stdin", "--profile", "4k60-hlg", "--json"],
+            input=f"volatile_stamp={w10_stamp}\n{e2e_lines['4k60-hlg']}\n",
+            capture_output=True, text=True, check=True,
+        ).stdout
+        f6, f8, f10 = tdp / "v58_w6_overcost.json", tdp / "v58_w8_arkit.json", tdp / "v58_w10_hlg.json"
+        f6.write_text(w6_json, encoding="utf-8")
+        f8.write_text(w8_json, encoding="utf-8")
+        f10.write_text(w10_json, encoding="utf-8")
+
+        t_csv = tdp / "trend.csv"
+        t_html = tdp / "trend.html"
+        t_md = tdp / "trend.md"
+        t_bundle = tdp / "trend_bundle"
+        p_tr = subprocess.run(
+            [
+                sys.executable, str(vscript),
+                "--trend", str(f6), str(f8), str(f10),
+                "--trend-csv", str(t_csv),
+                "--report-html", str(t_html),
+                "--report-md", str(t_md),
+                "--export-bundle", str(t_bundle),
+                "--wave-name", "v58-w12-trend",
+                "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        tdoc = json.loads(p_tr.stdout)
+        assert tdoc["schema"] == "nx789j.cam_video_arkit.trend.v1"
+        assert tdoc["verdict"] == "PASS" and tdoc["trend_status"] == "IMPROVED" and tdoc["overall_pass"] is True
+        assert tdoc["waves_total"] == 3 and tdoc["delta_first_to_latest"]["overcost_11872"] < 0
+        assert tdoc["waves"][0]["overcost_11872"] >= 1 and tdoc["waves"][-1]["overcost_11872"] == 0
+        cbytes = t_csv.read_bytes()
+        assert b"\r" not in cbytes and len(cbytes.decode("utf-8").splitlines()) == 4
+        hbytes = t_html.read_bytes()
+        assert b"\r" not in hbytes and b"<polyline" in hbytes and b"<circle" in hbytes
+        assert b"http://" not in hbytes.lower() and b"https://" not in hbytes.lower() and b"<script" not in hbytes.lower()
+        assert (t_bundle / "cam_video_arkit_trend.csv").is_file()
+        p_tbv = subprocess.run(
+            [sys.executable, str(vscript), "--verify-bundle", str(t_bundle), "--require-pass", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        tbv = json.loads(p_tbv.stdout)
+        assert tbv["verdict"] == "PASS" and tbv["checks_passed"] == 7 and tbv["checks_failed"] == 0
+        sha_bin = shutil.which("sha256sum")
+        if sha_bin:
+            assert subprocess.run([sha_bin, "-c", "SHA256SUMS.txt"], cwd=str(t_bundle), capture_output=True).returncode == 0
+
+        # Regression trend (clean -> overcost -11872) must exit rc=2
+        p_treg = subprocess.run(
+            [sys.executable, str(vscript), "--trend", str(f8), str(f6), "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_treg.returncode == 2
+        tr_reg = json.loads(p_treg.stdout)
+        assert tr_reg["verdict"] == "REGRESSED" and tr_reg["trend_status"] == "REGRESSED" and not tr_reg["overall_pass"]
+
+        # Single file --trend must fail rc=2
+        p_t1 = subprocess.run(
+            [sys.executable, str(vscript), "--trend", str(f8), "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_t1.returncode == 2
+
     print(
-        f"[PASS] Gate 2C: Wave 11 verify_cam_video_arkit_live.py 5-mode offline ({total_asserts} asserts, {total_negs}/{total_negs} neg CAUGHT), "
-        f"--compare rc=0/2, 7-check signed bundle & tamper traps rc=2, --com7-retries flaky/0-retry-fail, 6/6 C->Py E2E, zero-CDN SVG & XSS PASS"
+        f"[PASS] Gate 2C: Wave 12 verify_cam_video_arkit_live.py 6-mode offline ({total_asserts} asserts, {total_negs}/{total_negs} neg CAUGHT), "
+        f"--compare/--trend/--trend-csv rc=0/2, 7-check signed bundles & tamper traps, --com7-retries, 6/6 C->Py E2E, zero-CDN SVG & XSS PASS"
     )
 
 
