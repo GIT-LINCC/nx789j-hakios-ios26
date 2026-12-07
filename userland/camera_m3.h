@@ -65,6 +65,8 @@ float cam_gyro_magnitude(const struct cam_gyro_sample *s);
 
 #define CAM_ZSL_RING_CAP                8u
 #define CAM_ZSL_DEFAULT_MAX_AGE_NS      500000000ULL /* 500 ms recency window */
+#define CAM_ZSL_MAX_SLOT_BYTES          (24ULL * 1024ULL * 1024ULL) /* <=16MP NV12; 8 slots <=192 MiB Jetsam cap */
+#define CAM_ZSL_SHRINK_THRESHOLD        (4ULL * 1024ULL * 1024ULL)  /* shrink buffers when dropping >=50% */
 
 struct cam_zsl_meta {
 	uint64_t sequence;
@@ -110,6 +112,10 @@ struct cam_zsl_ring {
 void cam_zsl_ring_init(struct cam_zsl_ring *ring);
 void cam_zsl_ring_reset(struct cam_zsl_ring *ring);
 void cam_zsl_ring_destroy(struct cam_zsl_ring *ring);
+/* Invalidate cross-sensor stale slots on multi-cam switch; optionally free buffers to reclaim Jetsam RSS. */
+uint32_t cam_zsl_ring_trim_for_sensor(struct cam_zsl_ring *ring, uint32_t active_sensor,
+    bool release_buffers);
+size_t cam_zsl_ring_resident_bytes(const struct cam_zsl_ring *ring);
 
 bool cam_zsl_ring_push(struct cam_zsl_ring *ring, const struct cam_zsl_meta *meta,
     const uint8_t *y, size_t y_stride, const uint8_t *uv, size_t uv_stride);
@@ -339,6 +345,20 @@ struct cam_dng_verify_info {
 	bool     has_color_matrix1;
 	bool     has_color_matrix2;
 	bool     has_noise_profile;
+	uint32_t default_crop_origin[2];
+	uint32_t default_crop_size[2];
+	double   noise_profile[6];
+	char     unique_model[48];
+};
+
+/* Extended DNG metadata for 2x ISZ optical crop & explicit even-aligned DefaultCrop. */
+struct cam_dng_ext_meta {
+	bool     isz_2x;       /* true: OV50E40 2x ISZ (48mm eq, QBC NoiseProfile) */
+	bool     has_crop;     /* true: emit custom even-aligned DefaultCropOrigin/Size */
+	uint32_t crop_x;
+	uint32_t crop_y;
+	uint32_t crop_w;
+	uint32_t crop_h;
 };
 
 /*
@@ -346,6 +366,8 @@ struct cam_dng_verify_info {
  * Caller owns *out_buf (free() when done). Returns true on success.
  */
 bool cam_dng_encode_raw10(const struct cam_dng_params *p, uint8_t **out_buf, size_t *out_size);
+bool cam_dng_encode_raw10_ex(const struct cam_dng_params *p, const struct cam_dng_ext_meta *ext,
+    uint8_t **out_buf, size_t *out_size);
 bool cam_dng_write_file(const struct cam_dng_params *p, const char *path, size_t *bytes_written_out);
 
 /* Strict TIFF 6.0 + DNG 1.4 binary structural & ascending-tag-order validator (host-tested). */
@@ -433,6 +455,12 @@ void cam_pano_abort(struct cam_pano_ctx *ctx);
  * Caller owns *out_y and *out_uv (free() when done).
  */
 bool cam_pano_export_nv12(const struct cam_pano_ctx *ctx,
+    uint8_t **out_y, uint8_t **out_uv, uint32_t *out_w, uint32_t *out_h);
+/*
+ * Zero-duplicate-allocation panorama export: compacts in-place, transfers canvas_y/canvas_uv
+ * ownership directly to caller, and resets ctx to CAM_PANO_IDLE (halves Jetsam peak RSS).
+ */
+bool cam_pano_export_nv12_and_release(struct cam_pano_ctx *ctx,
     uint8_t **out_y, uint8_t **out_uv, uint32_t *out_w, uint32_t *out_h);
 
 /* ============================================================================

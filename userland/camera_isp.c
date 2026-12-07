@@ -3323,7 +3323,10 @@ void
 isp_enhance_still_nv12(const struct isp *isp, const struct redwood_camera_frame *f, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, bool video_range)
 {
-	if (y == NULL || uv == NULL || width < 4 || height < 4) {
+	if (y == NULL || uv == NULL || width < 4u || height < 4u ||
+	    width > 16384u || height > 16384u ||
+	    (width & 1u) != 0u || (height & 1u) != 0u ||
+	    y_stride < (size_t)width || uv_stride < (size_t)width) {
 		return;
 	}
 	float eff_gain = isp_eff_gain(isp, f);
@@ -3400,8 +3403,11 @@ isp_enhance_still_nv12(const struct isp *isp, const struct redwood_camera_frame 
 /* Enable full 8-core NEON temporal 3DNR up to 4K (4096x2160: covers 4K60 & 0.5x UW 4K60!).
  * Above 1440p (ISP_TNR_CUR_MAX_PIXELS), omit the cur_y/cur_uv staging copy and read directly from
  * the caller's rendered CVPixelBuffer into L2-cached prev_y/prev_uv: ZERO extra RAM (~12.4 MB total)! */
-#define ISP_TNR_MAX_PIXELS     (4096u * 2160u)
-#define ISP_TNR_CUR_MAX_PIXELS (2560u * 1440u)
+#define ISP_TNR_MAX_PIXELS         (4096u * 2160u)
+#define ISP_TNR_CUR_MAX_PIXELS     (2560u * 1440u)
+#define ISP_TNR_SPATIAL_MAX_W      8192u
+#define ISP_TNR_SPATIAL_MAX_H      6144u
+#define ISP_TNR_SPATIAL_MAX_PIXELS (24ULL * 1024ULL * 1024ULL)
 
 void
 isp_tnr_reset(struct isp_tnr *t)
@@ -3428,10 +3434,15 @@ bool
 isp_tnr_prepare(struct isp_tnr *t, const struct isp *isp, const struct redwood_camera_frame *f,
     uint32_t width, uint32_t height)
 {
-	if (t == NULL || f == NULL || width < 4u || height < 4u || (width & 1u) != 0u || (height & 1u) != 0u) {
+	if (t == NULL || f == NULL || width < 4u || height < 4u ||
+	    width > ISP_TNR_SPATIAL_MAX_W || height > ISP_TNR_SPATIAL_MAX_H ||
+	    (width & 1u) != 0u || (height & 1u) != 0u) {
 		return false;
 	}
 	uint64_t npix = (uint64_t)width * (uint64_t)height;
+	if (npix > ISP_TNR_SPATIAL_MAX_PIXELS) {
+		return false;
+	}
 	bool want_tnr = npix <= (uint64_t)ISP_TNR_MAX_PIXELS;
 	bool want_cur = !want_tnr || (npix <= (uint64_t)ISP_TNR_CUR_MAX_PIXELS);
 	bool cur_ok = want_cur ? (t->cur_y != NULL && t->cur_uv != NULL) : (t->cur_y == NULL && t->cur_uv == NULL);
@@ -3491,7 +3502,7 @@ isp_tnr_estimate_motion(struct isp_tnr *t, const struct isp *isp, const struct r
 		return;
 	}
 	uint32_t w = t->width, h = t->height;
-	if (w < 32u || h < 32u) {
+	if (w < 32u || h < 32u || y_stride < (size_t)w) {
 		return;
 	}
 	enum { GX = 24, GY = 16, NBLK = GX * GY };
@@ -3559,6 +3570,9 @@ isp_tnr_apply_slice(struct isp_tnr *t, const struct isp *isp, const struct redwo
 		return;
 	}
 	uint32_t w = t->width, h = t->height;
+	if (w < 4u || h < 4u || y_stride < (size_t)w || uv_stride < (size_t)w) {
+		return;
+	}
 	uint32_t r0 = first_row & ~1u;
 	uint32_t r1 = end_row > h ? h : end_row;
 	if (r0 >= r1) {
@@ -3810,6 +3824,9 @@ isp_denoise_preview_slice(const struct isp_tnr *t, const struct isp *isp, const 
 		return;
 	}
 	uint32_t w = t->width, h = t->height;
+	if (w < 4u || h < 4u || y_stride < (size_t)w || uv_stride < (size_t)w) {
+		return;
+	}
 	uint32_t r0 = first_row & ~1u;
 	uint32_t r1 = end_row > h ? h : end_row;
 	if (r0 >= r1) {
@@ -8236,7 +8253,10 @@ isp_apply_portrait_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t u
     uint32_t width, uint32_t height, float focus_cx, float focus_cy, float strength)
 {
 	if (y == NULL || uv == NULL || width < 32u || height < 32u ||
-	    y_stride < width || uv_stride < width || !isfinite(strength) || strength <= 0.01f) {
+	    width > 16384u || height > 16384u ||
+	    (width & 1u) != 0u || (height & 1u) != 0u ||
+	    y_stride < (size_t)width || uv_stride < (size_t)width ||
+	    !isfinite(strength) || strength <= 0.01f) {
 		return;
 	}
 	if (!isfinite(focus_cx) || focus_cx < 0.05f || focus_cx > 0.95f) focus_cx = 0.5f;
@@ -8446,13 +8466,14 @@ isp_timelapse_step(struct isp_timelapse *tl, uint64_t raw_pts_ns,
 	}
 
 	bool emit = false;
+	uint32_t eff_iv = (tl->interval >= 1u) ? tl->interval : 1u;
 	if (tl->emitted_frames == 0ULL) {
 		tl->base_pts_ns = raw_pts_ns;
 		tl->phase_frames = 0ULL;
 		emit = true;
 	} else {
 		tl->phase_frames++;
-		if (tl->phase_frames >= (uint64_t)tl->interval) {
+		if (tl->phase_frames >= (uint64_t)eff_iv) {
 			tl->phase_frames = 0ULL;
 			emit = true;
 		}
@@ -8460,13 +8481,21 @@ isp_timelapse_step(struct isp_timelapse *tl, uint64_t raw_pts_ns,
 	if (!emit) {
 		return false;
 	}
-	uint64_t synth_pts = tl->base_pts_ns + (tl->emitted_frames * 1000000000ULL) / (uint64_t)tl->out_fps;
+	uint32_t eff_fps = (tl->out_fps >= 1u && tl->out_fps <= 240u) ? tl->out_fps : 30u;
+	uint64_t delta_ns;
+	if (tl->emitted_frames <= (UINT64_MAX / 1000000000ULL)) {
+		delta_ns = (tl->emitted_frames * 1000000000ULL) / (uint64_t)eff_fps;
+	} else {
+		delta_ns = (tl->emitted_frames / (uint64_t)eff_fps) * 1000000000ULL;
+	}
+	uint64_t synth_pts = (delta_ns <= UINT64_MAX - tl->base_pts_ns) ?
+	    (tl->base_pts_ns + delta_ns) : UINT64_MAX;
 	tl->emitted_frames++;
-	if (tl->emitted_frames >= (uint64_t)tl->target_max_frames &&
+	if (tl->target_max_frames > 0u &&
+	    tl->emitted_frames >= (uint64_t)tl->target_max_frames &&
 	    (tl->emitted_frames % (uint64_t)tl->target_max_frames) == 0ULL &&
 	    tl->interval < tl->max_interval) {
-		uint32_t next_iv = tl->interval * 2u;
-		if (next_iv > tl->max_interval) next_iv = tl->max_interval;
+		uint32_t next_iv = (eff_iv <= tl->max_interval / 2u) ? (eff_iv * 2u) : tl->max_interval;
 		tl->interval = next_iv;
 		tl->doublings++;
 	}
@@ -8495,6 +8524,12 @@ isp_action_eis_push_gyro(struct isp_action_eis *ae, uint64_t t_ns, float wx, flo
 	if (ae == NULL || !isfinite(wx) || !isfinite(wy) || !isfinite(wz)) {
 		return;
 	}
+	if (wx > 50.0f) wx = 50.0f;
+	else if (wx < -50.0f) wx = -50.0f;
+	if (wy > 50.0f) wy = 50.0f;
+	else if (wy < -50.0f) wy = -50.0f;
+	if (wz > 50.0f) wz = 50.0f;
+	else if (wz < -50.0f) wz = -50.0f;
 	uint32_t slot = ae->head & (ISP_ACTION_GYRO_RING - 1u);
 	ae->ring[slot].t_ns = t_ns;
 	ae->ring[slot].wx = wx;
@@ -8515,9 +8550,13 @@ isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camera_fra
 	if (out_dy != NULL) *out_dy = 0.0f;
 	if (out_rs_x != NULL) *out_rs_x = 0.0f;
 	if (out_rs_y != NULL) *out_rs_y = 0.0f;
-	if (ae == NULL || f == NULL || f->width < 64u || f->height < 64u) {
+	if (ae == NULL || f == NULL || f->width < 64u || f->height < 64u ||
+	    f->width > 16384u || f->height > 16384u ||
+	    !isfinite(zoom) || !isfinite(max_shift_x) || !isfinite(max_shift_y)) {
 		return false;
 	}
+	if (max_shift_x < 0.0f) max_shift_x = 0.0f;
+	if (max_shift_y < 0.0f) max_shift_y = 0.0f;
 	if (max_shift_x < 1.0f && max_shift_y < 1.0f) {
 		return false;
 	}
@@ -8544,8 +8583,9 @@ isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camera_fra
 	uint64_t prev_t = win_start;
 
 	if (ae->count > 0u) {
-		uint32_t oldest = (ae->head >= ae->count) ? (ae->head - ae->count) : 0u;
-		for (uint32_t i = 0u; i < ae->count; i++) {
+		uint32_t cnt = (ae->count <= ISP_ACTION_GYRO_RING) ? ae->count : ISP_ACTION_GYRO_RING;
+		uint32_t oldest = (ae->head >= cnt) ? (ae->head - cnt) : 0u;
+		for (uint32_t i = 0u; i < cnt; i++) {
 			const struct isp_gyro_pt *gp = &ae->ring[(oldest + i) & (ISP_ACTION_GYRO_RING - 1u)];
 			if (gp->t_ns <= win_start || gp->t_ns > frame_ns + 5000000ULL) {
 				continue;
@@ -8651,6 +8691,10 @@ isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camera_fra
 	if (dy > rem_y) dy = rem_y;
 	if (dy < -rem_y) dy = -rem_y;
 
+	if (!isfinite(dx)) dx = 0.0f;
+	if (!isfinite(dy)) dy = 0.0f;
+	if (!isfinite(rs_x)) rs_x = 0.0f;
+	if (!isfinite(rs_y)) rs_y = 0.0f;
 	if (out_dx != NULL) *out_dx = dx;
 	if (out_dy != NULL) *out_dy = dy;
 	if (out_rs_x != NULL) *out_rs_x = rs_x;
@@ -8752,7 +8796,8 @@ isp_av_sync_step(struct isp_av_sync *av, uint64_t raw_ns, uint64_t seq, uint64_t
 		return raw_ns;
 	}
 	/* If nominal frame period changed (e.g. AE low-light frame-rate drop), smoothly rebase */
-	if (nom != av->nominal_period_ns) {
+	if (nom != av->nominal_period_ns || !isfinite(av->pll_period_ns) ||
+	    av->pll_period_ns < (double)nom * 0.5 || av->pll_period_ns > (double)nom * 2.0) {
 		av->nominal_period_ns = nom;
 		av->pll_period_ns = (double)nom;
 	}
@@ -8768,22 +8813,36 @@ isp_av_sync_step(struct isp_av_sync *av, uint64_t raw_ns, uint64_t seq, uint64_t
 		av->last_pts_ns = pts;
 		av->last_raw_ns = raw_ns;
 		av->last_seq = seq;
-		av->last_drift_ns = (int64_t)pts - (int64_t)raw_ns;
+		if (pts >= raw_ns) {
+			uint64_t diff = pts - raw_ns;
+			av->last_drift_ns = (diff <= (uint64_t)INT64_MAX) ? (int64_t)diff : INT64_MAX;
+		} else {
+			uint64_t diff = raw_ns - pts;
+			av->last_drift_ns = (diff <= (uint64_t)INT64_MAX) ? -(int64_t)diff : INT64_MIN;
+		}
 		return pts;
 	}
 
-	uint64_t pred_ns = av->last_pts_ns + (uint64_t)llround((double)seq_delta * av->pll_period_ns);
-	int64_t err_ns = (int64_t)raw_ns - (int64_t)pred_ns;
-	if (err_ns > (int64_t)(nom * 2ULL) || err_ns < -(int64_t)(nom * 2ULL)) {
+	uint64_t step_ns = (uint64_t)llround((double)seq_delta * av->pll_period_ns);
+	uint64_t pred_ns = (step_ns <= UINT64_MAX - av->last_pts_ns) ? (av->last_pts_ns + step_ns) : UINT64_MAX;
+	uint64_t abs_err = (raw_ns >= pred_ns) ? (raw_ns - pred_ns) : (pred_ns - raw_ns);
+	if (abs_err > nom * 2ULL) {
 		uint64_t pts = raw_ns > av->last_pts_ns ? raw_ns : (av->last_pts_ns + 1000ULL);
 		av->resync_count++;
 		av->pll_period_ns = (double)nom;
 		av->last_pts_ns = pts;
 		av->last_raw_ns = raw_ns;
 		av->last_seq = seq;
-		av->last_drift_ns = (int64_t)pts - (int64_t)raw_ns;
+		if (pts >= raw_ns) {
+			uint64_t diff = pts - raw_ns;
+			av->last_drift_ns = (diff <= (uint64_t)INT64_MAX) ? (int64_t)diff : INT64_MAX;
+		} else {
+			uint64_t diff = raw_ns - pts;
+			av->last_drift_ns = (diff <= (uint64_t)INT64_MAX) ? -(int64_t)diff : INT64_MIN;
+		}
 		return pts;
 	}
+	int64_t err_ns = (raw_ns >= pred_ns) ? (int64_t)abs_err : -(int64_t)abs_err;
 
 	/* Bounded PI slew: absorb +-4 ms IRQ jitter while tracking crystal skew up to +-500 ppm */
 	int64_t corr = err_ns / 8;
@@ -8925,6 +8984,55 @@ isp_udc_stock_bridge_set_default_ops(const struct isp_udc_stock_bridge_ops *ops)
 	}
 	udc_bridge_ops_unlock();
 	return true;
+}
+
+bool
+isp_udc_stock_bridge_has_default_ops(void)
+{
+	udc_bridge_ops_lock();
+	bool have = g_udc_bridge_has_default_ops;
+	udc_bridge_ops_unlock();
+	return have;
+}
+
+bool
+isp_udc_stock_bridge_bind_rpc(isp_udc_stock_rpc_nv12_fn rpc_fn, void *backend_ctx,
+    isp_udc_stock_log_fn log_fn, void *log_ctx)
+{
+	if (rpc_fn == NULL) {
+		return isp_udc_stock_bridge_set_default_ops(NULL);
+	}
+	struct isp_udc_stock_bridge_ops ops;
+	memset(&ops, 0, sizeof(ops));
+	ops.abi_version = ISP_UDC_STOCK_BRIDGE_ABI_V1;
+	ops.rpc_dehaze_nv12 = rpc_fn;
+	ops.backend_ctx = backend_ctx;
+	ops.log_fn = log_fn;
+	ops.log_ctx = log_ctx;
+	return isp_udc_stock_bridge_set_default_ops(&ops);
+}
+
+int32_t
+isp_udc_stock_bridge_map_cam3ad_reply(int32_t rpc_status, uint32_t used_stock_so,
+    bool repacked, uint32_t *out_backend_flags)
+{
+	if (out_backend_flags != NULL) {
+		*out_backend_flags = 0u;
+	}
+	if (rpc_status != 0) {
+		return (rpc_status < 0) ? rpc_status : ISP_UDC_STOCK_ERR_RUNTIME;
+	}
+	if (used_stock_so != 1u) {
+		return ISP_UDC_STOCK_ERR_ABI_FLAG;
+	}
+	if (out_backend_flags != NULL) {
+		uint32_t flags = ISP_UDC_BRIDGE_F_USED_STOCK_SO | ISP_UDC_BRIDGE_F_RPC_BACKEND;
+		if (repacked) {
+			flags |= ISP_UDC_BRIDGE_F_REPACKED;
+		}
+		*out_backend_flags = flags;
+	}
+	return ISP_UDC_STOCK_OK;
 }
 
 void

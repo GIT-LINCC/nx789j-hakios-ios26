@@ -668,6 +668,14 @@ void isp_udc_stock_normalize_roi(const int32_t *roi_in, bool has_roi, uint32_t w
     int32_t roi_out[4], bool *valid_roi_out);
 
 bool isp_udc_stock_bridge_set_default_ops(const struct isp_udc_stock_bridge_ops *ops);
+bool isp_udc_stock_bridge_has_default_ops(void);
+/* Convenience binder for cam3ad_client UDC RPC adapter (pass rpc_fn == NULL to unbind). */
+bool isp_udc_stock_bridge_bind_rpc(isp_udc_stock_rpc_nv12_fn rpc_fn, void *backend_ctx,
+    isp_udc_stock_log_fn log_fn, void *log_ctx);
+/* Canonical mapper from cam3ad_udc_dehaze_resp_t (status, used_stock_so) to bridge rc & flags.
+ * Enforces Stock-First fail-closed invariant: sets 0x08 ONLY when rpc_status==0 && used_stock_so==1. */
+int32_t isp_udc_stock_bridge_map_cam3ad_reply(int32_t rpc_status, uint32_t used_stock_so,
+    bool repacked, uint32_t *out_backend_flags);
 void isp_udc_stock_bridge_get_stats(struct isp_udc_stock_bridge_stats *out);
 void isp_udc_stock_bridge_reset_stats(void);
 

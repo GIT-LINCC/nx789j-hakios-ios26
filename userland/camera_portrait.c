@@ -297,6 +297,11 @@ downsample_nv12_planes(const uint8_t *y, size_t y_stride, const uint8_t *uv, siz
     uint32_t width, uint32_t height, uint8_t *out_y, uint8_t *out_u, uint8_t *out_v,
     uint32_t dw, uint32_t dh)
 {
+	if (y == NULL || out_y == NULL || width < 2u || height < 2u ||
+	    dw == 0u || dh == 0u || y_stride < (size_t)width ||
+	    (uv != NULL && uv_stride < (size_t)width)) {
+		return;
+	}
 	struct ds_nv12_ctx ctx = {
 		y, y_stride, uv, uv_stride, width, height, out_y, out_u, out_v, dw, dh
 	};
@@ -311,6 +316,9 @@ static void
 upsample_mask_bilinear_f32(const uint8_t *src, uint32_t sw, uint32_t sh,
     float *dst, uint32_t dw, uint32_t dh)
 {
+	if (src == NULL || dst == NULL || sw == 0u || sh == 0u || dw == 0u || dh == 0u) {
+		return;
+	}
 	const float inv255 = 1.0f / 255.0f;
 	for (uint32_t r = 0u; r < dh; r++) {
 		float fy = (((float)r + 0.5f) * (float)sh) / (float)dh - 0.5f;
@@ -866,8 +874,13 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 	smooth_3x3_u8(sv, rv, mask_w, mask_h);
 
 	/* 1. Sample FG seed core around (focus_cx, focus_cy) */
-	const float fcx_px = focus_cx * (float)(mask_w - 1u);
-	const float fcy_px = focus_cy * (float)(mask_h - 1u);
+	const float fcx_px = clampf_p(focus_cx * (float)(mask_w - 1u), 0.0f, (float)(mask_w - 1u));
+	const float fcy_px = clampf_p(focus_cy * (float)(mask_h - 1u), 0.0f, (float)(mask_h - 1u));
+	uint32_t fx_u = (uint32_t)fcx_px;
+	uint32_t fy_u = (uint32_t)fcy_px;
+	if (fx_u >= mask_w) fx_u = mask_w - 1u;
+	if (fy_u >= mask_h) fy_u = mask_h - 1u;
+	const size_t focal_idx = (size_t)fy_u * mask_w + fx_u;
 	const float core_r = fmaxf(2.5f, 0.075f * (float)(mask_w < mask_h ? mask_w : mask_h));
 	const float core_r2 = core_r * core_r;
 
@@ -887,10 +900,9 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 		}
 	}
 	if (fg_cnt == 0u) {
-		size_t idx = (size_t)(uint32_t)fcy_px * mask_w + (uint32_t)fcx_px;
-		fg_sy = ry[idx];
-		fg_su = ru[idx];
-		fg_sv = rv[idx];
+		fg_sy = ry[focal_idx];
+		fg_su = ru[focal_idx];
+		fg_sv = rv[focal_idx];
 		fg_cnt = 1u;
 	}
 	const float fg_my = (float)(fg_sy / (double)fg_cnt);
@@ -1049,7 +1061,7 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 		}
 	}
 	/* Guarantee focal center itself is always an FG seed */
-	d_fg[(size_t)(uint32_t)fcy_px * mask_w + (uint32_t)fcx_px] = 0.0f;
+	d_fg[focal_idx] = 0.0f;
 	if (bg_seeds < 8u) {
 		free(ry);
 		free(d_fg);
@@ -1108,7 +1120,7 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 	}
 
 	/* Anchor-calibrated foreground saliency S(p) from border barrier distance d_bg */
-	size_t fidx = (size_t)(uint32_t)fcy_px * mask_w + (uint32_t)fcx_px;
+	size_t fidx = focal_idx;
 	float ref_bg = d_bg[fidx];
 	if (ref_bg < 24.0f || !isfinite(ref_bg)) {
 		free(ry);
@@ -1216,17 +1228,18 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 		uint8_t *vis = sv; /* reuse scratch buffer sv[n] */
 		memset(vis, 0, n);
 		uint32_t qh = 0u, qt = 0u;
+		const uint32_t q_cap = (uint32_t)n;
 		for (uint32_t c = 0u; c < mask_w; c++) {
 			uint32_t top = c;
 			uint32_t bot = (mask_h - 1u) * mask_w + c;
-			if (out_mask[top] < 128u && !vis[top]) { vis[top] = 1u; bfs_q[qt++] = top; }
-			if (out_mask[bot] < 128u && !vis[bot]) { vis[bot] = 1u; bfs_q[qt++] = bot; }
+			if (out_mask[top] < 128u && !vis[top] && qt < q_cap) { vis[top] = 1u; bfs_q[qt++] = top; }
+			if (out_mask[bot] < 128u && !vis[bot] && qt < q_cap) { vis[bot] = 1u; bfs_q[qt++] = bot; }
 		}
 		for (uint32_t r = 1u; r + 1u < mask_h; r++) {
 			uint32_t lft = r * mask_w;
 			uint32_t rgt = r * mask_w + (mask_w - 1u);
-			if (out_mask[lft] < 128u && !vis[lft]) { vis[lft] = 1u; bfs_q[qt++] = lft; }
-			if (out_mask[rgt] < 128u && !vis[rgt]) { vis[rgt] = 1u; bfs_q[qt++] = rgt; }
+			if (out_mask[lft] < 128u && !vis[lft] && qt < q_cap) { vis[lft] = 1u; bfs_q[qt++] = lft; }
+			if (out_mask[rgt] < 128u && !vis[rgt] && qt < q_cap) { vis[rgt] = 1u; bfs_q[qt++] = rgt; }
 		}
 		while (qh < qt) {
 			uint32_t cur = bfs_q[qh++];
@@ -1234,19 +1247,19 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 			uint32_t cc = cur - cr * mask_w;
 			if (cc > 0u) {
 				uint32_t nb = cur - 1u;
-				if (!vis[nb] && out_mask[nb] < 128u) { vis[nb] = 1u; bfs_q[qt++] = nb; }
+				if (!vis[nb] && out_mask[nb] < 128u && qt < q_cap) { vis[nb] = 1u; bfs_q[qt++] = nb; }
 			}
 			if (cc + 1u < mask_w) {
 				uint32_t nb = cur + 1u;
-				if (!vis[nb] && out_mask[nb] < 128u) { vis[nb] = 1u; bfs_q[qt++] = nb; }
+				if (!vis[nb] && out_mask[nb] < 128u && qt < q_cap) { vis[nb] = 1u; bfs_q[qt++] = nb; }
 			}
 			if (cr > 0u) {
 				uint32_t nb = cur - mask_w;
-				if (!vis[nb] && out_mask[nb] < 128u) { vis[nb] = 1u; bfs_q[qt++] = nb; }
+				if (!vis[nb] && out_mask[nb] < 128u && qt < q_cap) { vis[nb] = 1u; bfs_q[qt++] = nb; }
 			}
 			if (cr + 1u < mask_h) {
 				uint32_t nb = cur + mask_w;
-				if (!vis[nb] && out_mask[nb] < 128u) { vis[nb] = 1u; bfs_q[qt++] = nb; }
+				if (!vis[nb] && out_mask[nb] < 128u && qt < q_cap) { vis[nb] = 1u; bfs_q[qt++] = nb; }
 			}
 		}
 		for (size_t i = 0; i < n; i++) {
@@ -1266,7 +1279,7 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 	if (fg_ratio_out != NULL) {
 		*fg_ratio_out = fg_ratio;
 	}
-	uint8_t center_val = out_mask[(size_t)(uint32_t)fcy_px * mask_w + (uint32_t)fcx_px];
+	uint8_t center_val = out_mask[focal_idx];
 	free(ry);
 	free(d_fg);
 
@@ -1280,7 +1293,8 @@ static void
 box_filter_f32(const float *src, float *dst, float *tmp, uint32_t w, uint32_t h, uint32_t r)
 {
 	if (src == NULL || dst == NULL || tmp == NULL ||
-	    w == 0u || h == 0u || w > CAM_PORTRAIT_MAX_GUIDE_DIM || h > CAM_PORTRAIT_MAX_GUIDE_DIM) {
+	    w == 0u || h == 0u || w > CAM_PORTRAIT_MAX_GUIDE_DIM || h > CAM_PORTRAIT_MAX_GUIDE_DIM ||
+	    (uint64_t)w * (uint64_t)h > (uint64_t)CAM_PORTRAIT_MAX_GUIDE_PIXELS) {
 		return;
 	}
 	if (r > 64u) r = 64u;
@@ -1428,6 +1442,7 @@ camera_portrait_refine_guided_matte(const uint8_t *guide_y, uint32_t gw, uint32_
 {
 	if (guide_y == NULL || coarse_mask == NULL || out_a == NULL || out_b == NULL ||
 	    gw < 4u || gh < 4u || gw > CAM_PORTRAIT_MAX_GUIDE_DIM || gh > CAM_PORTRAIT_MAX_GUIDE_DIM ||
+	    (uint64_t)gw * (uint64_t)gh > (uint64_t)CAM_PORTRAIT_MAX_GUIDE_PIXELS ||
 	    mw < 2u || mh < 2u || mw > CAM_PORTRAIT_MAX_MASK_DIM || mh > CAM_PORTRAIT_MAX_MASK_DIM) {
 		return;
 	}
@@ -1647,6 +1662,7 @@ camera_portrait_refine_guided_matte_ycbcr(const uint8_t *guide_y, const uint8_t 
 	if (guide_y == NULL || coarse_mask == NULL ||
 	    out_ay == NULL || out_au == NULL || out_av == NULL || out_b == NULL ||
 	    gw < 4u || gh < 4u || gw > CAM_PORTRAIT_MAX_GUIDE_DIM || gh > CAM_PORTRAIT_MAX_GUIDE_DIM ||
+	    (uint64_t)gw * (uint64_t)gh > (uint64_t)CAM_PORTRAIT_MAX_GUIDE_PIXELS ||
 	    mw < 2u || mh < 2u || mw > CAM_PORTRAIT_MAX_MASK_DIM || mh > CAM_PORTRAIT_MAX_MASK_DIM) {
 		return;
 	}
@@ -2030,6 +2046,10 @@ convolve_disk_dual_worker(void *vctx, uint32_t tid, uint32_t r_start, uint32_t r
 static void
 build_distance_coc_map(const uint8_t *fg_bin, uint8_t *coc_out, uint32_t w, uint32_t h)
 {
+	if (fg_bin == NULL || coc_out == NULL || w == 0u || h == 0u ||
+	    (uint64_t)w * (uint64_t)h > (uint64_t)CAM_PORTRAIT_MAX_GUIDE_PIXELS) {
+		return;
+	}
 	const size_t n = (size_t)w * h;
 	uint16_t *dist = (uint16_t *)malloc(n * sizeof(uint16_t));
 	if (dist == NULL) {
@@ -2111,6 +2131,9 @@ struct coord_lut {
 static void
 build_coord_lut(struct coord_lut *lut, uint32_t dst_len, uint32_t src_len)
 {
+	if (lut == NULL || dst_len == 0u || src_len == 0u || src_len > 65535u) {
+		return;
+	}
 	for (uint32_t i = 0u; i < dst_len; i++) {
 		float f = (((float)i + 0.5f) * (float)src_len) / (float)dst_len - 0.5f;
 		f = clampf_p(f, 0.0f, (float)(src_len - 1u));
