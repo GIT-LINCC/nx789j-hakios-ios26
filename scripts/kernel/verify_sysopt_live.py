@@ -1443,6 +1443,18 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
     )
     out["v58w8_live_dark_touch"] = (w8_live, True, None)
 
+    # Positive 5: v58-wave9/wave10 full sysopt stack ready baseline (W10 gslp=100, W11 poll_us=20000, W12 slider poll_ms=30, W13/W14 dark coalescing)
+    w9_live = _base_healthy_snapshot()
+    w9_live["kern.bootargs"] = HEALTHY_V58W8_CMDLINE.replace("nxlog-id=v58w8", "nxlog-id=v58w9")
+    w9_live["hw.nx789j_cpu_stats"] = HEALTHY_CPU_BRIGHT + " gslp=100"
+    w9_live["hw.nx789j_touch_power"] = HEALTHY_TOUCH_BRIGHT + " poll_us=20000"
+    w9_live["hw.nx789j_slider_stats"] = HEALTHY_SLIDER_BRIGHT
+    w9_live["sysopt_health"] = (
+        "uptime_s=300 mem_total_mb=16384 mem_free_mb=10160 dasd_crashes=0 "
+        "ips_total=0 jetsam_kills=0 dark_wake_per_min=1.5 max_daemon_cpu_pct=3.2 max_daemon_name=SpringBoard"
+    )
+    out["v58w9_live_ready"] = (w9_live, True, None)
+
     # Negative 1: cmdline > 1023 B hard cap
     f1 = _base_healthy_snapshot()
     f1["kern.bootargs"] = HEALTHY_V58W8_CMDLINE + " " + " ".join(f"pad{i}=1234567890" for i in range(45))
@@ -2219,37 +2231,113 @@ def _natural_sort_key(name: str) -> list[Any]:
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", name)]
 
 
-def discover_trend_snapshots(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
-    """Discover sysopt verdict JSON snapshots in a directory in natural numeric wave order."""
+def _normalize_wave_key(label: str) -> str:
+    """Canonicalize wave labels for dual-source deduplication (e.g. v58-w8.json == v58_w8_bundle/)."""
+    s = label.strip().lower().replace("-", "_")
+    for prefix in ("sysopt_", "bundle_"):
+        if s.startswith(prefix) and len(s) > len(prefix):
+            s = s[len(prefix):]
+    changed = True
+    while changed:
+        changed = False
+        for suffix in ("_bundle", "_signed", "_verdict", "_offline", "_snapshot", "_report"):
+            if s.endswith(suffix) and len(s) > len(suffix):
+                s = s[: -len(suffix)]
+                changed = True
+    return re.sub(r"_+", "_", s).strip("_") or label.strip().lower()
+
+
+def _load_trend_entry_path(path: Path) -> tuple[str, dict[str, Any], str]:
+    """Load one wave snapshot from either a verdict JSON file or a verified signed bundle directory."""
+    valid_schemas = {SCHEMA_VERIFY, SCHEMA_SERIES, SCHEMA_SERIAL}
+    if path.is_dir():
+        vp = path / "sysopt_verdict.json"
+        if not vp.is_file():
+            raise ValueError(f"bundle directory {path} missing sysopt_verdict.json")
+        if (path / "bundle_manifest.json").is_file() or (path / "SHA256SUMS.txt").is_file():
+            vb = verify_bundle(path, require_pass=False)
+            if vb["verdict"] != "PASS":
+                raise ValueError(f"tampered signed bundle {path.name}: {vb['failed_codes']}")
+            kind = "signed-bundle"
+        else:
+            kind = "dir-json"
+        obj = json.loads(vp.read_text(encoding="utf-8"))
+        if not isinstance(obj, dict) or obj.get("schema") not in valid_schemas:
+            raise ValueError(f"unsupported verdict schema in {vp}: {obj.get('schema') if isinstance(obj, dict) else type(obj).__name__}")
+        return path.name, obj, kind
+    if not path.is_file():
+        raise ValueError(f"trend input not found: {path}")
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(obj, dict) or obj.get("schema") not in valid_schemas:
+        raise ValueError(f"unsupported verdict schema in {path}: {obj.get('schema') if isinstance(obj, dict) else type(obj).__name__}")
+    return path.stem, obj, "raw-json"
+
+
+def discover_trend_snapshots(
+    trend_dir: Path,
+    *,
+    meta_out: dict[str, Any] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Discover sysopt verdict snapshots in natural numeric wave order with dual-source dedup (signed bundle > raw JSON)."""
     if not trend_dir.is_dir():
         raise ValueError(f"--trend-dir is not a directory: {trend_dir}")
     valid_schemas = {SCHEMA_VERIFY, SCHEMA_SERIES, SCHEMA_SERIAL}
-    entries: list[tuple[str, dict[str, Any]]] = []
+    # key -> (priority, label, obj, kind); priority: 2=signed-bundle, 1=dir-json, 0=raw-json
+    winners: dict[str, tuple[int, str, dict[str, Any], str]] = {}
+    dedup_count = 0
 
-    top_jsons = sorted((p for p in trend_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"), key=lambda p: _natural_sort_key(p.name))
+    def _consider(label: str, obj: dict[str, Any], kind: str, prio: int) -> None:
+        nonlocal dedup_count
+        key = _normalize_wave_key(label)
+        prev = winners.get(key)
+        if prev is None:
+            winners[key] = (prio, label, obj, kind)
+        else:
+            dedup_count += 1
+            if prio > prev[0]:
+                winners[key] = (prio, label, obj, kind)
+
+    top_jsons = sorted(
+        (p for p in trend_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"),
+        key=lambda p: _natural_sort_key(p.name),
+    )
     for fp in top_jsons:
+        if fp.name in ("bundle_manifest.json", "sysopt_trend.json", "sysopt_diff.json"):
+            continue
         try:
             obj = json.loads(fp.read_text(encoding="utf-8"))
         except Exception:
             continue
         if isinstance(obj, dict) and obj.get("schema") in valid_schemas:
-            entries.append((fp.stem, obj))
+            _consider(fp.stem, obj, "raw-json", 0)
 
-    if len(entries) < 2:
-        sub_entries: list[tuple[str, dict[str, Any]]] = []
-        subdirs = sorted((d for d in trend_dir.iterdir() if d.is_dir()), key=lambda p: _natural_sort_key(p.name))
-        for sd in subdirs:
-            vp = sd / "sysopt_verdict.json"
-            if not vp.is_file():
-                continue
-            try:
-                obj = json.loads(vp.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if isinstance(obj, dict) and obj.get("schema") in valid_schemas:
-                sub_entries.append((sd.name, obj))
-        if len(sub_entries) >= len(entries):
-            entries = sub_entries
+    subdirs = sorted((d for d in trend_dir.iterdir() if d.is_dir()), key=lambda p: _natural_sort_key(p.name))
+    for sd in subdirs:
+        vp = sd / "sysopt_verdict.json"
+        if not vp.is_file():
+            continue
+        has_sig = (sd / "bundle_manifest.json").is_file() or (sd / "SHA256SUMS.txt").is_file()
+        if has_sig:
+            vb = verify_bundle(sd, require_pass=False)
+            if vb["verdict"] != "PASS":
+                raise ValueError(f"tampered signed bundle in --trend-dir: {sd.name}: {vb['failed_codes']}")
+            kind, prio = "signed-bundle", 2
+        else:
+            kind, prio = "dir-json", 1
+        try:
+            obj = json.loads(vp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(obj, dict) and obj.get("schema") in valid_schemas:
+            _consider(sd.name, obj, kind, prio)
+
+    ordered = sorted(winners.values(), key=lambda it: _natural_sort_key(it[1]))
+    entries = [(label, obj) for _, label, obj, _ in ordered]
+    if meta_out is not None:
+        meta_out["dedup_count"] = dedup_count
+        meta_out["signed_bundles_used"] = sum(1 for it in ordered if it[3] == "signed-bundle")
+        meta_out["raw_jsons_used"] = sum(1 for it in ordered if it[3] == "raw-json")
+        meta_out["source_kinds"] = {label: kind for _, label, _, kind in ordered}
 
     if len(entries) < 2:
         raise ValueError(f"--trend-dir {trend_dir} contains fewer than 2 valid sysopt verdict JSON snapshots (found {len(entries)})")
@@ -2291,7 +2379,7 @@ def render_trend_csv(verdict_obj: dict[str, Any]) -> str:
 
 
 def run_trend_all_suite() -> dict[str, Any]:
-    """Deterministic multi-wave trend CI (--offline-fixture trend-all): 2 positive evolutions + 6 negative guards."""
+    """Deterministic multi-wave trend CI (--offline-fixture trend-all): 3 positive evolutions (incl. dedup) + 7 negative guards."""
     def _mk_wave(*, cl5b: int = 2, gslp: int = 100, poll_us: int = 20000, poll_ms: int = 30, dw: float = 2.0,
                  soc_dc: int = 360, batt_dc: int = 315, dasd: int = 0, extra_cmd: str = "",
                  allow_legacy: bool = False, lun5: bool = False) -> dict[str, Any]:
@@ -2320,10 +2408,11 @@ def run_trend_all_suite() -> dict[str, Any]:
     w6 = _mk_wave(cl5b=0, gslp=20, poll_us=12000, poll_ms=25, dw=2.8, allow_legacy=True)
     w7 = _mk_wave(cl5b=2, gslp=20, poll_us=12000, poll_ms=25, dw=2.4)
     w8 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=25, dw=2.0)
-    w12 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=30, dw=1.7)
+    w9 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=30, dw=1.6)
+    w12 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=30, dw=1.5)
 
     cases: list[tuple[str, list[tuple[str, dict[str, Any]]], bool, str | None]] = [
-        ("trend_v58w6_to_w12_4wave", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8", w8), ("v58-w12", w12)], True, None),
+        ("trend_v58w6_to_w12_5wave", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8", w8), ("v58-w9", w9), ("v58-w12", w12)], True, None),
         ("trend_steady_3wave", [("v58-w7", w7), ("v58-w8", w8), ("v58-w12", w12)], True, None),
         ("trend_neg_cmdline_bloat", [("v58-w7", w7), ("v58-bloat", _mk_wave(extra_cmd="x1=1111111 x2=2222222 x3=3333333"))], False, "trend_cmdline_bloat"),
         ("trend_neg_cl5_bright_drop", [("v58-w7", w7), ("v58-cl5b0", _mk_wave(cl5b=0, allow_legacy=True))], False, "trend_cl5_bright_regressed"),
@@ -2342,12 +2431,12 @@ def run_trend_all_suite() -> dict[str, Any]:
     for cname, entries, expect_pass, expected_code in cases:
         res = compute_wave_trend(entries)
         total_assertions += int(res["assertions_total"])
-        if cname == "trend_v58w6_to_w12_4wave":
+        if cname == "trend_v58w6_to_w12_5wave":
             hero_rows = res["rows"]
             hero_improvements = res["improvements"]
         if expect_pass:
             matched = (res["verdict"] == "PASS")
-            if cname == "trend_v58w6_to_w12_4wave":
+            if cname == "trend_v58w6_to_w12_5wave":
                 imp_codes = {i["code"] for i in res["improvements"]}
                 matched = matched and {
                     "trend_cl5_bright_promoted",
@@ -2368,6 +2457,64 @@ def run_trend_all_suite() -> dict[str, Any]:
             "verdict": res["verdict"],
             "failed_codes": res["failed_codes"],
             "matched": matched,
+        })
+
+    # Wave 15: dual-source --trend-dir dedup (prefer verified signed bundle over loose raw JSON) + tamper fail-closed guard
+    with tempfile.TemporaryDirectory(prefix="sysopt_trend_dedup_ci_") as td:
+        td_p = Path(td)
+        dedup_dir = td_p / "dedup_ok"
+        dedup_dir.mkdir(parents=True, exist_ok=True)
+        (dedup_dir / "v58_w7.json").write_bytes((json.dumps(w7) + "\n").encode("utf-8"))
+        # Stale raw JSON for v58_w8 (gslp=20) vs verified signed bundle for v58_w8 (gslp=100)
+        (dedup_dir / "v58_w8.json").write_bytes((json.dumps(w7) + "\n").encode("utf-8"))
+        export_bundle(w8, dedup_dir / "v58_w8")
+        export_bundle(w9, dedup_dir / "v58_w9_bundle")
+        dmeta: dict[str, Any] = {}
+        d_entries = discover_trend_snapshots(dedup_dir, meta_out=dmeta)
+        d_res = compute_wave_trend(d_entries)
+        total_assertions += int(d_res["assertions_total"])
+        w8_row = next((r for r in d_res["rows"] if _normalize_wave_key(r["wave"]) == "v58_w8"), {})
+        dedup_matched = (
+            d_res["verdict"] == "PASS"
+            and d_res["waves_total"] == 3
+            and dmeta.get("dedup_count") == 1
+            and dmeta.get("signed_bundles_used") == 2
+            and w8_row.get("gslp") == 100
+        )
+        if not dedup_matched:
+            all_ok = False
+        results.append({
+            "fixture": "trend_dir_dedup_prefer_signed",
+            "expect_pass": True,
+            "expected_fail_code": None,
+            "verdict": d_res["verdict"],
+            "failed_codes": d_res["failed_codes"],
+            "matched": dedup_matched,
+        })
+
+        tamper_dir = td_p / "dedup_tampered"
+        tamper_dir.mkdir(parents=True, exist_ok=True)
+        (tamper_dir / "v58_w7.json").write_bytes((json.dumps(w7) + "\n").encode("utf-8"))
+        export_bundle(w8, tamper_dir / "v58_w8")
+        (tamper_dir / "v58_w8/sysopt_report.md").write_bytes(
+            (tamper_dir / "v58_w8/sysopt_report.md").read_bytes() + b"tamper"
+        )
+        tamper_caught = False
+        try:
+            discover_trend_snapshots(tamper_dir)
+        except ValueError as exc:
+            tamper_caught = "tampered signed bundle" in str(exc)
+        total_assertions += 1
+        neg_guards["trend_neg_tampered_bundle_in_dir"] = "CAUGHT" if tamper_caught else "MISSED"
+        if not tamper_caught:
+            all_ok = False
+        results.append({
+            "fixture": "trend_neg_tampered_bundle_in_dir",
+            "expect_pass": False,
+            "expected_fail_code": "trend_input_invalid",
+            "verdict": "FAIL" if tamper_caught else "PASS",
+            "failed_codes": ["trend_input_invalid"] if tamper_caught else [],
+            "matched": tamper_caught,
         })
 
     passed_f = sum(1 for r in results if r["matched"])
@@ -3369,26 +3516,80 @@ def main(argv: list[str] | None = None) -> int:
         out = run_offline_fixture_suite(args.offline_fixture)
     elif args.trend:
         if len(args.trend) < 2:
-            ap.error("--trend requires at least 2 verdict JSON files")
+            ap.error("--trend requires at least 2 verdict JSON files or signed bundle dirs")
         is_trend = True
-        t_entries = [(Path(p).stem, json.loads(Path(p).read_text(encoding="utf-8"))) for p in args.trend]
-        out = compute_wave_trend(
-            t_entries,
-            max_cmdline_delta=args.max_cmdline_delta,
-            max_dark_wake_delta=args.max_dark_wake_delta,
-            max_soc_delta_dc=args.max_soc_delta_dc,
-            max_batt_delta_dc=args.max_batt_delta_dc,
-        )
+        try:
+            t_entries = [(lbl, obj) for lbl, obj, _ in (_load_trend_entry_path(Path(p)) for p in args.trend)]
+            out = compute_wave_trend(
+                t_entries,
+                max_cmdline_delta=args.max_cmdline_delta,
+                max_dark_wake_delta=args.max_dark_wake_delta,
+                max_soc_delta_dc=args.max_soc_delta_dc,
+                max_batt_delta_dc=args.max_batt_delta_dc,
+            )
+        except ValueError as exc:
+            out = {
+                "schema": SCHEMA_TREND,
+                "mode": "trend",
+                "readonly": True,
+                "zero_pii_ok": True,
+                "lun5_touched": False,
+                "boot_b_intact": True,
+                "pmic_writes": 0,
+                "safety_invariants_ok": False,
+                "source": "trend:invalid",
+                "verdict": "FAIL",
+                "overall_pass": False,
+                "waves_total": 0,
+                "checks_passed": 0,
+                "checks_failed": 1,
+                "checks_total": 1,
+                "assertions_total": 1,
+                "failed_codes": ["trend_input_invalid"],
+                "failures": [f"trend_input_invalid: {exc}"],
+                "improvements": [],
+                "regressions": [{"code": "trend_input_invalid", "detail": str(exc)}],
+                "rows": [],
+                "checks": [{"code": "trend_input_invalid", "ok": False, "detail": str(exc)}],
+            }
     elif args.trend_dir:
         is_trend = True
-        t_entries = discover_trend_snapshots(Path(args.trend_dir))
-        out = compute_wave_trend(
-            t_entries,
-            max_cmdline_delta=args.max_cmdline_delta,
-            max_dark_wake_delta=args.max_dark_wake_delta,
-            max_soc_delta_dc=args.max_soc_delta_dc,
-            max_batt_delta_dc=args.max_batt_delta_dc,
-        )
+        tmeta: dict[str, Any] = {}
+        try:
+            t_entries = discover_trend_snapshots(Path(args.trend_dir), meta_out=tmeta)
+            out = compute_wave_trend(
+                t_entries,
+                max_cmdline_delta=args.max_cmdline_delta,
+                max_dark_wake_delta=args.max_dark_wake_delta,
+                max_soc_delta_dc=args.max_soc_delta_dc,
+                max_batt_delta_dc=args.max_batt_delta_dc,
+            )
+            out["trend_dir_meta"] = tmeta
+        except ValueError as exc:
+            out = {
+                "schema": SCHEMA_TREND,
+                "mode": "trend-dir",
+                "readonly": True,
+                "zero_pii_ok": True,
+                "lun5_touched": False,
+                "boot_b_intact": True,
+                "pmic_writes": 0,
+                "safety_invariants_ok": False,
+                "source": f"trend-dir:{args.trend_dir}",
+                "verdict": "FAIL",
+                "overall_pass": False,
+                "waves_total": 0,
+                "checks_passed": 0,
+                "checks_failed": 1,
+                "checks_total": 1,
+                "assertions_total": 1,
+                "failed_codes": ["trend_input_invalid"],
+                "failures": [f"trend_input_invalid: {exc}"],
+                "improvements": [],
+                "regressions": [{"code": "trend_input_invalid", "detail": str(exc)}],
+                "rows": [],
+                "checks": [{"code": "trend_input_invalid", "ok": False, "detail": str(exc)}],
+            }
     elif args.compare:
         is_compare = True
         b_path, c_path = Path(args.compare[0]), Path(args.compare[1])
@@ -3524,7 +3725,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.csv_out:
         if out.get("schema") != SCHEMA_TREND:
             ap.error("--csv-out requires --trend, --trend-dir, or --offline-fixture trend-all")
-        Path(args.csv_out).write_bytes(render_trend_csv(out).encode("utf-8"))
+        if out.get("rows"):
+            Path(args.csv_out).write_bytes(render_trend_csv(out).encode("utf-8"))
     if args.export_bundle and not is_verify_bundle:
         export_bundle(out, Path(args.export_bundle))
     sys.stdout.write(payload)

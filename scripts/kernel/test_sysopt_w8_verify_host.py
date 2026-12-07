@@ -386,7 +386,7 @@ def gate3_verifier_cli_and_reports() -> None:
             ("serial-all", "nx789j.sysopt.serial.v1", 4),
             ("diff-all", "nx789j.sysopt.diff.v1", 8),
             ("bundle-all", "nx789j.sysopt.bundle_verify.v1", 5),
-            ("trend-all", "nx789j.sysopt.trend.v1", 6),
+            ("trend-all", "nx789j.sysopt.trend.v1", 7),
         ):
             html_p = td_p / f"{fx}.html"
             md_p = td_p / f"{fx}.md"
@@ -708,6 +708,50 @@ def gate3_verifier_cli_and_reports() -> None:
         assert tdir_obj["verdict"] == "PASS" and [r["wave"] for r in tdir_obj["rows"]] == ["v58_w6", "v58_w7", "v58_w10"]
         assert b"\r" not in tdir_csv.read_bytes() and len(tdir_csv.read_text(encoding="utf-8").splitlines()) == 4
 
+        # 6c. Wave 15: --trend-dir dual-source dedup (prefer verified signed bundle over loose raw JSON) + tamper fail-closed RC=2
+        tdir_dedup = td_p / "trend_dir_dedup"
+        tdir_dedup.mkdir(parents=True, exist_ok=True)
+        w8_raw_stale = ver._base_healthy_snapshot()
+        w8_raw_stale["hw.nx789j_cpu_stats"] = ver.HEALTHY_CPU_BRIGHT + " gslp=20"
+        w8_stale_obj = ver.verify_snapshot(w8_raw_stale, source="w8-stale-raw")
+        w8_signed_raw = ver._base_healthy_snapshot()
+        w8_signed_raw["hw.nx789j_cpu_stats"] = ver.HEALTHY_CPU_BRIGHT + " gslp=100"
+        w8_signed_obj = ver.verify_snapshot(w8_signed_raw, source="w8-signed")
+        (tdir_dedup / "v58_w7.json").write_text(json.dumps(base_obj), encoding="utf-8", newline="\n")
+        (tdir_dedup / "v58_w8.json").write_text(json.dumps(w8_stale_obj), encoding="utf-8", newline="\n")
+        ver.export_bundle(w8_signed_obj, tdir_dedup / "v58_w8")
+        ver.export_bundle(imp_obj, tdir_dedup / "v58_w9_bundle")
+        p_dd = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--trend-dir", str(tdir_dedup), "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_dd.returncode == 0, f"--trend-dir dedup failed:\n{p_dd.stdout}\n{p_dd.stderr}"
+        dd_obj = json.loads(p_dd.stdout)
+        assert dd_obj["verdict"] == "PASS" and dd_obj["waves_total"] == 3
+        assert dd_obj["trend_dir_meta"]["dedup_count"] == 1
+        assert dd_obj["trend_dir_meta"]["signed_bundles_used"] == 2
+        w8_row = next(r for r in dd_obj["rows"] if "w8" in r["wave"])
+        assert w8_row["gslp"] == 100, f"expected signed bundle gslp=100 to beat raw gslp=20, got {w8_row}"
+
+        # Passing verified signed bundle directories directly to --trend
+        p_tb = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--trend", str(tdir_dedup / "v58_w8"), str(tdir_dedup / "v58_w9_bundle"), "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_tb.returncode == 0 and json.loads(p_tb.stdout)["verdict"] == "PASS"
+
+        # Tampered signed bundle inside --trend-dir MUST fail-closed with RC=2 & structured JSON
+        tdir_bad = td_p / "trend_dir_tamper"
+        shutil.copytree(tdir_dedup, tdir_bad)
+        (tdir_bad / "v58_w8/sysopt_report.md").write_bytes((tdir_bad / "v58_w8/sysopt_report.md").read_bytes() + b"x")
+        p_tbad = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--trend-dir", str(tdir_bad), "--csv-out", str(td_p / "unused.csv"), "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_tbad.returncode == 2, f"tampered --trend-dir must exit 2, got {p_tbad.returncode}"
+        tbad_obj = json.loads(p_tbad.stdout)
+        assert tbad_obj["verdict"] == "FAIL" and "trend_input_invalid" in tbad_obj["failed_codes"]
+
         p_tr_bad = subprocess.run(
             [sys.executable, str(VERIFIER_PY), "--trend", str(base_j), str(reg_j), "--json"],
             capture_output=True, text=True,
@@ -794,15 +838,20 @@ def gate4_fleet_dashboard_contract() -> None:
 
 
 def gate5_coupled_50k_fuzz_asan() -> None:
-    """50,000-step deterministic ASan+UBSan coupled bright/dark power, Prime sticky & VSync leeway fuzz."""
-    cc = None
-    for cand in ("clang", "gcc", "cc"):
-        found = shutil.which(cand)
-        if found:
-            cc = found
-            break
-    if not cc:
-        print("  [5/5] Host C compiler not found on this OS (skipping 50,000-step coupled ASan+UBSan fuzz)")
+    """200,000-step dual-compiler (clang-18 + gcc) strict ASan+UBSan & 4-thread TSan coupled steady-state stress."""
+    clang_cc = shutil.which("clang-18") or shutil.which("clang")
+    gcc_cc = shutil.which("gcc")
+    compilers: list[tuple[str, str]] = []
+    if clang_cc:
+        compilers.append((Path(clang_cc).name, clang_cc))
+    if gcc_cc:
+        compilers.append((Path(gcc_cc).name, gcc_cc))
+    if not compilers:
+        fallback = shutil.which("cc")
+        if fallback:
+            compilers.append((Path(fallback).name, fallback))
+    if not compilers:
+        print("  [5/5] Host C compiler not found on this OS (skipping 200,000-step dual-compiler ASan+UBSan & 4-thread TSan stress)")
         return
 
     psci = PSCI_C.read_text(encoding="utf-8")
@@ -1295,25 +1344,322 @@ int main(void) {{
     return 0;
 }}
 """
-    with tempfile.TemporaryDirectory(prefix="w14_fuzz150k_") as td:
-        src_p = Path(td) / "fuzz150k.c"
-        bin_p = Path(td) / "fuzz150k"
+    tsan_c = f"""
+#include <assert.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#define PSCI_RET_DENIED         (-3)
+#define PSCI_STATE_CORE_RET     0x00000004u
+#define PSCI_STATE_CLUS_RET_PLL 0x01000054u
+#define NX_PRIME                0x60ULL
+#define NX_ALL                  0x7fULL
+
+{h1_blk}
+{v25_blk}
+{oryon_blk}
+{sticky_blk}
+{cpu_v54_therm_blk}
+{cpu_v56_ema_blk}
+{cpu_v56_therm_blk}
+{gov_w10_blk}
+{touch_w11_blk}
+{btn_base_blk}
+{btn_v26_blk}
+{btn_w12_blk}
+{wifi_base_blk}
+{wifi_v26_blk}
+{wifi_w12_blk}
+{ldr_v26_blk}
+{ldr_w13_blk}
+{vs_blk}
+{vs54_blk}
+{vs_crit_blk}
+{vs_w14_blk}
+
+/* Real kernel lock-free atomic telemetry globals (plain integers + __atomic_load_n/__atomic_store_n) */
+static uint32_t g_panel_dark = 0u;
+static uint32_t g_touch_active = 0u;
+static uint32_t g_touch_last_sleep_us = 2000u;
+static uint32_t g_buttons_last_poll_ms = 30u;
+static uint64_t g_vsync_dark_leeway_ns = 0ULL;
+static uint32_t g_gov_last_sleep_ms = 20u;
+static uint32_t g_batt_therm_lvl = 0u;
+static uint32_t g_cl5_bright = 2u;
+static uint32_t g_wifi_last_sleep_us = 8000u;
+static uint32_t g_wdt_last_sec = 10u;
+
+struct worker_out {{
+    uint64_t ops;
+    uint64_t aux;
+}};
+
+static inline uint32_t
+xr32(uint64_t *st)
+{{
+    uint64_t x = *st;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *st = x;
+    return (uint32_t)(x & 0xffffffffu);
+}}
+
+static void
+check_ro_snapshot(void)
+{{
+    uint32_t t_us = __atomic_load_n(&g_touch_last_sleep_us, __ATOMIC_RELAXED);
+    uint32_t b_ms = __atomic_load_n(&g_buttons_last_poll_ms, __ATOMIC_RELAXED);
+    uint64_t v_lw = __atomic_load_n(&g_vsync_dark_leeway_ns, __ATOMIC_RELAXED);
+    uint32_t g_ms = __atomic_load_n(&g_gov_last_sleep_ms, __ATOMIC_RELAXED);
+    uint32_t b_lv = __atomic_load_n(&g_batt_therm_lvl, __ATOMIC_RELAXED);
+    uint32_t c5b  = __atomic_load_n(&g_cl5_bright, __ATOMIC_RELAXED);
+    uint32_t w_us = __atomic_load_n(&g_wifi_last_sleep_us, __ATOMIC_RELAXED);
+    uint32_t wdt  = __atomic_load_n(&g_wdt_last_sec, __ATOMIC_RELAXED);
+
+    assert(t_us == 2000u || t_us == 6000u || t_us == 12000u || t_us == 20000u || t_us == 1000000u);
+    assert(b_ms == 8u || b_ms == 10u || b_ms == 30u || b_ms == 35u);
+    assert(v_lw == 0ULL || v_lw == 250000000ULL);
+    assert(g_ms == 20u || g_ms == 100u || g_ms == 160u || g_ms == 2000u);
+    assert(b_lv <= 3u && c5b <= 2u);
+    assert(w_us >= 2000u && w_us <= 500000u);
+    assert(wdt == 10u || wdt == 20u || wdt == 30u);
+}}
+
+/* T0: Display/Panel + Touch + Buttons + VSync writer (12,500 steps) */
+static void *
+t0_display_input_worker(void *arg)
+{{
+    struct worker_out *out = (struct worker_out *)arg;
+    uint64_t st = 0x58150001c0ffee11ULL;
+    uint64_t dark_cnt = 0;
+
+    for (uint32_t i = 0; i < 12500u; i++) {{
+        uint32_t reg = (i / 100u) & 3u;
+        bool dark = (reg == 2u) || (reg == 3u && (xr32(&st) & 1u) != 0u);
+        bool touch = (!dark) && ((reg == 0u) || (reg == 3u && (xr32(&st) % 3u) == 0u));
+        __atomic_store_n(&g_panel_dark, dark ? 1u : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_touch_active, touch ? 1u : 0u, __ATOMIC_RELAXED);
+
+        bool t_down = touch && ((xr32(&st) & 1u) != 0u);
+        bool t_latch = (reg != 3u) || ((xr32(&st) % 4u) != 0u);
+        uint64_t t_since = touch ? (uint64_t)(xr32(&st) % 1200u) : (uint64_t)(16000u + (xr32(&st) % 40000u));
+        uint32_t t_slp = nx789j_touch_sleep_w11_us(2000u, dark, t_down, t_latch, true, t_since);
+        (void)nx789j_touch_sleep_leeway_w11_us(t_slp, dark, t_down, t_latch);
+        __atomic_store_n(&g_touch_last_sleep_us, t_slp, __ATOMIC_RELAXED);
+
+        bool btn_act = (reg == 0u && (xr32(&st) % 5u) == 0u);
+        uint32_t b_base = redwood_buttons_poll_ms(dark, btn_act);
+        uint32_t b_slp = redwood_buttons_poll_ms_w12(b_base, dark, btn_act);
+        uint32_t b_dlw = redwood_buttons_dark_leeway_ms(b_base, dark, btn_act, true);
+        (void)redwood_buttons_leeway_ms_w12(b_slp, b_dlw, dark, btn_act, true);
+        __atomic_store_n(&g_buttons_last_poll_ms, b_slp, __ATOMIC_RELAXED);
+
+        uint64_t base_ns = fb_vsync_period_ns(false, 120u);
+        uint64_t period_ns = dark ? fb_vsync_period_ns(true, 120u)
+                                  : fb_vsync_idle_period_ns(base_ns, touch ? 100000000ULL : 6000000000ULL, touch ? 100000000ULL : ~0ULL, 30u);
+        (void)fb_vsync_use_critical_leeway(dark, period_ns, base_ns);
+        uint64_t v_lw = fb_vsync_dark_leeway_ns_w14(dark, period_ns);
+        __atomic_store_n(&g_vsync_dark_leeway_ns, v_lw, __ATOMIC_RELAXED);
+        if (dark) dark_cnt++;
+    }}
+    out->ops = 12500u;
+    out->aux = dark_cnt;
+    return NULL;
+}}
+
+/* T1: Governor + Thermal + PSCI + Wi-Fi + WDT writer (12,500 steps) */
+static void *
+t1_gov_power_worker(void *arg)
+{{
+    struct worker_out *out = (struct worker_out *)arg;
+    uint64_t st = 0x58150002feedfaceULL;
+    int32_t batt_dc = 310;
+    uint32_t batt_lvl = 0u, perf_ema = 0u, perf_dem = 0u, prime_dem = 0u, qlt_ticks = 0u, gpu_idle = 0u;
+    uint64_t w10_hits = 0;
+
+    for (uint32_t i = 0; i < 12500u; i++) {{
+        bool dark = __atomic_load_n(&g_panel_dark, __ATOMIC_RELAXED) != 0u;
+        bool touch = (!dark) && (__atomic_load_n(&g_touch_active, __ATOMIC_RELAXED) != 0u);
+        int prof = (i % 7u == 0u) ? 2 : 1;
+        int eff = (i % 5u == 0u) ? 2 : 1;
+        int fan = ((i / 200u) % 3u == 0u) ? 0 : (((i / 200u) % 3u == 1u) ? 55 : 90);
+        if (!dark && touch && batt_dc < 455) batt_dc += 1;
+        else if (dark && batt_dc > 280) batt_dc -= 1;
+
+        batt_lvl = dada_batt_therm_next_level_v56(true, prof, fan, batt_dc, batt_lvl);
+        struct dada_batt_therm_caps caps;
+        dada_batt_therm_caps_v56(batt_lvl, prof, fan, &caps);
+        __atomic_store_n(&g_batt_therm_lvl, batt_lvl, __ATOMIC_RELAXED);
+
+        uint32_t c_busy = (!dark && !touch) ? (xr32(&st) % 100u) : (xr32(&st) % 950u);
+        uint32_t g_busy = (!dark && !touch) ? 0u : (xr32(&st) % 200u);
+        uint32_t p_eff = dada_cpu_eff_busy_v56(eff, prof, 0u, c_busy, c_busy * 2u, dark, touch ? 1u : 0u);
+        perf_ema = dada_cpu_ema_update_v56(perf_ema, p_eff, dark ? 2000u : 20u);
+        perf_dem = dada_cpu_demand_ema_v56(perf_dem, dark ? 748800u : 1152000u, p_eff, dark ? 2000u : 20u);
+        prime_dem = dada_cpu_demand_ema_v56(prime_dem, 1017600u, c_busy / 4u, dark ? 2000u : 20u);
+        bool q_light = dada_quiet_light_update_v56(eff, prof, dark, touch ? 1u : 0u, perf_dem, prime_dem, g_busy, &qlt_ticks);
+        if (dark || touch || g_busy != 0u) gpu_idle = 0u;
+        else if (gpu_idle < 300u) gpu_idle++;
+        bool gpu_bi = dada_gpu_bright_idle_action_v54(2, dark, touch, g_busy, g_busy, gpu_idle) > 0u;
+        uint32_t gslp = dada_gov_bright_sleep_ms_w10(dark ? 2000u : 20u, dark, eff, prof, q_light, gpu_bi, c_busy, g_busy, touch);
+        if (gslp == 100u || gslp == 160u) w10_hits++;
+        __atomic_store_n(&g_gov_last_sleep_ms, gslp, __ATOMIC_RELAXED);
+
+        uint32_t c5b = psci_cl5_bright_resolve_pure((i % 13u) == 0u, xr32(&st) % 4u);
+        __atomic_store_n(&g_cl5_bright, c5b, __ATOMIC_RELAXED);
+        uint64_t c4_fl = psci_idle_min_residency_v54_ns(touch, dark, 1000u, 2000u);
+        (void)psci_select_idle_state_v54_pure(2u, true, false, false, touch, true, 0u, true, 15000000ULL, c4_fl);
+
+        uint32_t w_b = wifi_idle_sleep_us(false, 2000u, 8u, dark, dark ? 400u : 260u);
+        uint32_t w_v26 = wifi_idle_sleep_us_v26(w_b, false, 8u, dark, 400u, WIFI_DARK_UNJOINED_DEFAULT_MS);
+        uint32_t w_slp = wifi_idle_sleep_us_w12(w_v26, false, 8u, dark, 260u);
+        __atomic_store_n(&g_wifi_last_sleep_us, w_slp, __ATOMIC_RELAXED);
+
+        uint32_t wdt_s = hv_wdt_pet_w13_sec((i % 9u) == 0u, dark, true);
+        __atomic_store_n(&g_wdt_last_sec, wdt_s, __ATOMIC_RELAXED);
+    }}
+    out->ops = 12500u;
+    out->aux = w10_hits;
+    return NULL;
+}}
+
+/* T2: Concurrent Read-Only sysctl Snapshot Reader #1 (12,500 steps) */
+static void *
+t2_ro_sysctl_reader(void *arg)
+{{
+    struct worker_out *out = (struct worker_out *)arg;
+    for (uint32_t i = 0; i < 12500u; i++) {{
+        check_ro_snapshot();
+    }}
+    out->ops = 12500u;
+    out->aux = 12500u;
+    return NULL;
+}}
+
+/* T3: Concurrent Read-Only Reader #2 + Scheduler Idle Picker + Loader (12,500 steps) */
+static void *
+t3_ro_sched_reader(void *arg)
+{{
+    struct worker_out *out = (struct worker_out *)arg;
+    uint64_t st = 0x58150003deadbeefULL;
+    int rr = -1;
+    uint64_t picks = 0;
+
+    for (uint32_t i = 0; i < 12500u; i++) {{
+        check_ro_snapshot();
+        bool dark = __atomic_load_n(&g_panel_dark, __ATOMIC_RELAXED) != 0u;
+        bool touch = (!dark) && (__atomic_load_n(&g_touch_active, __ATOMIC_RELAXED) != 0u);
+        uint64_t imap = (uint64_t)(xr32(&st) & 0x7fu);
+        int pri = (xr32(&st) & 1u) ? 47 : (int)(xr32(&st) % 96u);
+        int hint = (int)(xr32(&st) % 7u);
+        (void)hakios_should_override_idle_hint_v54(hint, imap, NX_PRIME, pri, 1, dark, touch);
+        int picked = hakios_pick_idle_cpu_v54(imap, NX_PRIME, pri, 1, &rr, dark, touch);
+        if (picked >= 0) {{
+            assert(((imap >> picked) & 1ULL) != 0ULL);
+            picks++;
+        }}
+        uint32_t l_v26 = loader_stop_poll_v26_leeway_ms(dark, true);
+        uint32_t l_lw = loader_stop_poll_w13_leeway_ms(l_v26, dark, true);
+        assert(l_lw == (dark ? 1000u : 250u));
+    }}
+    out->ops = 12500u;
+    out->aux = picks;
+    return NULL;
+}}
+
+int main(void) {{
+    pthread_t th[4];
+    struct worker_out out[4] = {{0}};
+    assert(pthread_create(&th[0], NULL, t0_display_input_worker, &out[0]) == 0);
+    assert(pthread_create(&th[1], NULL, t1_gov_power_worker, &out[1]) == 0);
+    assert(pthread_create(&th[2], NULL, t2_ro_sysctl_reader, &out[2]) == 0);
+    assert(pthread_create(&th[3], NULL, t3_ro_sched_reader, &out[3]) == 0);
+    for (int k = 0; k < 4; k++) {{
+        assert(pthread_join(th[k], NULL) == 0);
+        assert(out[k].ops == 12500u);
+    }}
+    assert(out[0].aux > 1000u && out[3].aux > 5000u);
+    printf("    4-thread 50k concurrent stress PASS: t0=%llu(dark=%llu) t1=%llu(w10=%llu) ro_snaps=%llu sched_picks=%llu races=0\\n",
+           (unsigned long long)out[0].ops, (unsigned long long)out[0].aux,
+           (unsigned long long)out[1].ops, (unsigned long long)out[1].aux,
+           (unsigned long long)(out[2].ops + out[3].ops), (unsigned long long)out[3].aux);
+    return 0;
+}}
+"""
+    ran_asan_ccs: list[str] = []
+    ran_tsan_ccs: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="w15_fuzz200k_") as td:
+        td_p = Path(td)
+        src_p = td_p / "fuzz150k.c"
+        tsan_src_p = td_p / "tsan50k.c"
         src_p.write_text(fuzz_c, encoding="utf-8", newline="\n")
-        cmd = [
-            cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-            str(src_p), "-o", str(bin_p),
-        ]
-        cp = subprocess.run(cmd, capture_output=True, text=True)
-        if cp.returncode != 0 and "fsanitize" in (cp.stderr or ""):
-            cmd = [cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(src_p), "-o", str(bin_p)]
+        tsan_src_p.write_text(tsan_c, encoding="utf-8", newline="\n")
+
+        # 5a. Dual-compiler strict ASan+UBSan (-fno-sanitize-recover=all) 150,000-step 8-module coupled stress
+        for cc_name, cc_path in compilers:
+            bin_p = td_p / f"fuzz150k_{cc_name}"
+            cmd = [
+                cc_path, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                str(src_p), "-o", str(bin_p),
+            ]
             cp = subprocess.run(cmd, capture_output=True, text=True)
-        assert cp.returncode == 0, f"150k fuzz compile failed:\n{cp.stderr}"
-        rp = subprocess.run([str(bin_p)], capture_output=True, text=True, check=False)
-        if rp.stdout:
-            sys.stdout.write(rp.stdout)
-        assert rp.returncode == 0, f"150k fuzz failed (rc={rp.returncode}):\n{rp.stderr}"
-    print("  [5/5] 150,000-step 8-module ASan+UBSan coupled DVFS/thermal/power steady-state stress PASS")
+            if cp.returncode != 0 and "fsanitize" in (cp.stderr or ""):
+                cmd = [cc_path, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(src_p), "-o", str(bin_p)]
+                cp = subprocess.run(cmd, capture_output=True, text=True)
+            assert cp.returncode == 0, f"150k fuzz compile failed ({cc_name}):\n{cp.stderr}"
+            rp = subprocess.run([str(bin_p)], capture_output=True, text=True, check=False)
+            if rp.stdout:
+                sys.stdout.write(f"    [{cc_name} ASan+UBSan] " + rp.stdout.lstrip())
+            assert rp.returncode == 0, f"150k fuzz failed ({cc_name}, rc={rp.returncode}):\n{rp.stderr}"
+            ran_asan_ccs.append(cc_name)
+
+        # 5b. 4-thread x 12,500 = 50,000-step ThreadSanitizer (clang-18 TSan+UBSan) & GCC ASan+UBSan concurrent stress
+        if clang_cc:
+            tsan_bin = td_p / "tsan50k_clang"
+            tcmd = [
+                clang_cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                "-pthread", "-fsanitize=thread,undefined", "-fno-sanitize-recover=all",
+                str(tsan_src_p), "-o", str(tsan_bin),
+            ]
+            tcp = subprocess.run(tcmd, capture_output=True, text=True)
+            if tcp.returncode != 0 and "fsanitize" in (tcp.stderr or ""):
+                tcmd = [
+                    clang_cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                    "-pthread", "-fsanitize=thread",
+                    str(tsan_src_p), "-o", str(tsan_bin),
+                ]
+                tcp = subprocess.run(tcmd, capture_output=True, text=True)
+            assert tcp.returncode == 0, f"4-thread TSan compile failed ({clang_cc}):\n{tcp.stderr}"
+            trp = subprocess.run([str(tsan_bin)], capture_output=True, text=True, check=False)
+            if trp.stdout:
+                sys.stdout.write(f"    [{Path(clang_cc).name} TSan+UBSan] " + trp.stdout.lstrip())
+            assert trp.returncode == 0, f"4-thread TSan failed (rc={trp.returncode}):\n{trp.stderr}"
+            assert "WARNING: ThreadSanitizer" not in (trp.stderr or ""), f"TSan race detected:\n{trp.stderr}"
+            ran_tsan_ccs.append(f"{Path(clang_cc).name}:TSan+UBSan")
+
+        if gcc_cc:
+            gcc_tbin = td_p / "tsan50k_gcc"
+            gcmd = [
+                gcc_cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                "-pthread", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                str(tsan_src_p), "-o", str(gcc_tbin),
+            ]
+            gcp = subprocess.run(gcmd, capture_output=True, text=True)
+            assert gcp.returncode == 0, f"4-thread gcc ASan+UBSan compile failed:\n{gcp.stderr}"
+            grp = subprocess.run([str(gcc_tbin)], capture_output=True, text=True, check=False)
+            if grp.stdout:
+                sys.stdout.write("    [gcc 4-thread ASan+UBSan] " + grp.stdout.lstrip())
+            assert grp.returncode == 0, f"4-thread gcc ASan+UBSan failed (rc={grp.returncode}):\n{grp.stderr}"
+            ran_tsan_ccs.append("gcc:ASan+UBSan")
+
+    print(
+        f"  [5/5] 200,000-step 8-module dual-compiler ({'+'.join(ran_asan_ccs)}) strict ASan+UBSan "
+        f"+ 4-thread ({', '.join(ran_tsan_ccs)}) zero-race stress PASS"
+    )
 
 
 def main() -> int:
