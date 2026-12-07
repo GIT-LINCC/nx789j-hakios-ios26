@@ -35,6 +35,7 @@
 #include <miscfs/devfs/devfs.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
+#include <sys/fcntl.h>
 #include <sys/ioccom.h>
 #include <sys/param.h>
 #include <sys/proc.h>
@@ -1276,12 +1277,27 @@ rw_gps_state_on_qrtr_server(struct rw_gps_probe_state *st, uint32_t svc,
 	if (st == NULL) {
 		return;
 	}
-	if (svc == RW_GPS_QRTR_SVC_LOC && !st->loc_found) {
-		st->loc_found = true;
-		st->loc_node = node;
-		st->loc_port = port;
-		st->loc_ver = inst_word & 0xFFu;
-		st->loc_inst = inst_word >> 8;
+	if (svc == RW_GPS_QRTR_SVC_LOC) {
+		if (!st->loc_found) {
+			st->loc_found = true;
+			st->loc_node = node;
+			st->loc_port = port;
+			st->loc_ver = inst_word & 0xFFu;
+			st->loc_inst = inst_word >> 8;
+		} else if (st->loc_node != node || st->loc_port != port) {
+			/*
+			 * Wave 21: MPSS SSR / QMI_LOC service restart on a new QRTR endpoint.
+			 * Rebind cleanly and clear stale inflight/session state so redwood_gnssd
+			 * re-arms outdoor positioning without manual reboot.
+			 */
+			st->loc_node = node;
+			st->loc_port = port;
+			st->loc_ver = inst_word & 0xFFu;
+			st->loc_inst = inst_word >> 8;
+			st->stage2_active = false;
+			st->xtra_inflight = false;
+			st->xtra_sent_ms = 0ULL;
+		}
 	} else if (svc == RW_GPS_QRTR_SVC_GNSS_CDFW) {
 		st->cdfw_found = true;
 	} else if (svc == RW_GPS_QRTR_SVC_SLIM) {
@@ -2531,7 +2547,7 @@ gps_dev_read(__unused dev_t dev, struct uio *uio, int ioflag)
 }
 
 static int
-gps_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
+gps_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unused struct proc *p)
 {
 	int rc = 0;
 
@@ -2547,21 +2563,41 @@ gps_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, 
 		rc = 0;
 		break;
 	case RW_GPS_IOC_START:
+		if ((fflag & FWRITE) == 0) {
+			rc = EPERM;
+			break;
+		}
 		rc = rw_gps_state_start_configured(&g_gps_state, g_gps_tx_fn, g_gps_tx_ctx,
 		    (const struct redwood_gps_ioctl_start *)data);
 		break;
 	case RW_GPS_IOC_STOP:
+		if ((fflag & FWRITE) == 0) {
+			rc = EPERM;
+			break;
+		}
 		rc = rw_gps_state_stop_stage2(&g_gps_state, g_gps_tx_fn, g_gps_tx_ctx);
 		break;
 	case RW_GPS_IOC_INJECT_UTC:
+		if ((fflag & FWRITE) == 0) {
+			rc = EPERM;
+			break;
+		}
 		rc = rw_gps_state_inject_utc(&g_gps_state, g_gps_tx_fn, g_gps_tx_ctx,
 		    (const struct redwood_gps_ioctl_utc *)data);
 		break;
 	case RW_GPS_IOC_INJECT_POS:
+		if ((fflag & FWRITE) == 0) {
+			rc = EPERM;
+			break;
+		}
 		rc = rw_gps_state_inject_pos(&g_gps_state, g_gps_tx_fn, g_gps_tx_ctx,
 		    (const struct redwood_gps_ioctl_pos *)data);
 		break;
 	case RW_GPS_IOC_INJECT_XTRA_PART:
+		if ((fflag & FWRITE) == 0) {
+			rc = EPERM;
+			break;
+		}
 		rc = rw_gps_state_inject_xtra_part(&g_gps_state, g_gps_tx_fn, g_gps_tx_ctx,
 		    (const struct redwood_gps_ioctl_xtra_part *)data,
 		    g_gps_xtra_pkt, sizeof(g_gps_xtra_pkt));
@@ -2572,6 +2608,10 @@ gps_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, 
 		}
 		break;
 	case RW_GPS_IOC_QUERY_ORBITS_VALID:
+		if ((fflag & FWRITE) == 0) {
+			rc = EPERM;
+			break;
+		}
 		rc = rw_gps_state_query_orbits_validity(&g_gps_state, g_gps_tx_fn, g_gps_tx_ctx);
 		break;
 	case RW_GPS_IOC_GET_LAST_FIX:

@@ -333,8 +333,195 @@ int main(void) {
     pin.proc_allowed = true; pin.local_locked_out = true;
     assert(rw_bio_la_policy_decide(&pin) == RW_BIO_LA_DENY_LOCKOUT);
 
+    /* 13. Wave 21: rw_bio_store_clear_lockout() recomputes valid CRC32 (fixes unlock-face corruption) */
+    struct rw_bio_face_store st21;
+    rw_bio_store_init(&st21);
+    assert(rw_bio_store_add_pose(&st21, &p1_ref) == RW_BIO_FACE_OK);
+    for (int i = 0; i < 5; i++) {
+        (void)rw_bio_store_verify(&st21, &p2, RW_BIO_FACE_MATCH_THRESH, &score_diff);
+    }
+    assert(st21.locked_out == 1u && st21.failed_strikes == 5u);
+    assert(rw_bio_store_clear_lockout(&st21) == RW_BIO_FACE_OK);
+    assert(st21.locked_out == 0u && st21.failed_strikes == 0u);
+    assert(rw_bio_store_validate(&st21) == RW_BIO_FACE_OK);
+    /* Corrupt store must be refused by clear_lockout */
+    st21.poses[0][1] += 0.25f;
+    assert(rw_bio_store_clear_lockout(&st21) == RW_BIO_FACE_ERR_CORRUPT);
+
+    /* 14. Wave 21: Multi-frame burst verification charges 0 strikes on quality/IO & <=1 strike per failed attempt */
+    rw_bio_store_init(&st21);
+    assert(rw_bio_store_add_pose(&st21, &p1_ref) == RW_BIO_FACE_OK);
+    struct rw_bio_face_desc burst_dark[3] = { dark_d, flat_d, dark_d };
+    bool dirty = false;
+    float bscore = 0.0f;
+    assert(rw_bio_store_verify_burst(&st21, burst_dark, 3u, RW_BIO_FACE_MATCH_THRESH, &bscore, &dirty) == RW_BIO_FACE_ERR_QUALITY);
+    assert(st21.failed_strikes == 0u && !dirty);
+    assert(rw_bio_store_verify_burst(&st21, NULL, 0u, RW_BIO_FACE_MATCH_THRESH, &bscore, &dirty) == RW_BIO_FACE_ERR_IO);
+    assert(st21.failed_strikes == 0u && !dirty);
+    struct rw_bio_face_desc burst_fail[3] = { p2, p2, p2 };
+    assert(rw_bio_store_verify_burst(&st21, burst_fail, 3u, RW_BIO_FACE_MATCH_THRESH, &bscore, &dirty) == RW_BIO_FACE_ERR_NO_MATCH);
+    assert(st21.failed_strikes == 1u && st21.locked_out == 0u && dirty && rw_bio_store_validate(&st21) == RW_BIO_FACE_OK);
+    struct rw_bio_face_desc burst_mixed[3] = { dark_d, p2, p1_dim };
+    assert(rw_bio_store_verify_burst(&st21, burst_mixed, 3u, RW_BIO_FACE_MATCH_THRESH, &bscore, &dirty) == RW_BIO_FACE_OK);
+    assert(st21.failed_strikes == 0u && dirty && bscore >= 0.85f && rw_bio_store_validate(&st21) == RW_BIO_FACE_OK);
+
+    /* 15. Wave 21: Event-driven SpringBoard AFU watcher (0 wakeups/0 OS observers in mode=off) */
+    struct rw_bio_sb_watcher_state ws;
+    rw_bio_sb_watcher_init(&ws);
+    assert(!ws.os_observers_armed && ws.os_observers_active == 0u && ws.idle_poll_hz == 0u);
+    assert(rw_bio_sb_watcher_reconcile(&ws, 0, false) == RW_BIO_SB_ACT_NOOP);
+    assert(rw_bio_sb_watcher_reconcile(&ws, 0, true) == RW_BIO_SB_ACT_NOOP);
+    assert(rw_bio_sb_watcher_reconcile(&ws, 1, false) == RW_BIO_SB_ACT_NOOP);
+    assert(!ws.os_observers_armed && ws.os_observers_active == 0u && ws.idle_poll_hz == 0u);
+    /* Trying to eval while mode=off -> immediately rejected, 0 eval_starts */
+    gin.mode_kind = 0; gin.lockscreen_opt_in = false;
+    assert(rw_bio_sb_watcher_try_begin_eval(&ws, &gin) == RW_BIO_LS_OFF);
+    assert(ws.eval_starts == 0u && ws.eval_skips_off == 1u);
+    /* Double opt-in -> arms exactly 3 OS notify observers, still idle_poll_hz == 0 */
+    assert(rw_bio_sb_watcher_reconcile(&ws, 1, true) == RW_BIO_SB_ACT_ARM);
+    assert(ws.os_observers_armed && ws.os_observers_active == 3u && ws.idle_poll_hz == 0u);
+    assert(rw_bio_sb_watcher_reconcile(&ws, 1, true) == RW_BIO_SB_ACT_NOOP);
+    /* Blanked screen -> skipped without starting eval */
+    rw_bio_sb_watcher_on_display_state(&ws, true, true);
+    gin.mode_kind = 1; gin.lockscreen_opt_in = true; gin.screen_is_on = true; gin.ui_is_locked = true;
+    assert(rw_bio_sb_watcher_try_begin_eval(&ws, &gin) == RW_BIO_LS_DENY_SCREEN_OFF);
+    assert(ws.eval_starts == 0u && ws.eval_skips_blank == 1u);
+    /* Lit locked AFU screen -> allows single inflight eval, suppresses concurrent burst */
+    rw_bio_sb_watcher_on_display_state(&ws, false, true);
+    assert(rw_bio_sb_watcher_try_begin_eval(&ws, &gin) == RW_BIO_LS_ALLOW_AFU);
+    assert(ws.eval_inflight && ws.eval_starts == 1u);
+    assert(rw_bio_sb_watcher_try_begin_eval(&ws, &gin) == RW_BIO_LS_DENY_COOLDOWN);
+    assert(ws.eval_skips_inflight == 1u);
+    rw_bio_sb_watcher_finish_eval(&ws, false, 60000ULL);
+    assert(!ws.eval_inflight && ws.last_fail_ms == 60000ULL);
+    /* Switching back to mode=off -> immediately disarms back to 0 OS observers & 0 wakeups/sec */
+    assert(rw_bio_sb_watcher_reconcile(&ws, 0, true) == RW_BIO_SB_ACT_DISARM);
+    assert(!ws.os_observers_armed && ws.os_observers_active == 0u && ws.idle_poll_hz == 0u);
+
+    /* 16. Wave 21: RAW10 geometry bounds validation (prevents cold-boot OOB / div-by-zero) */
+    assert(rw_bio_validate_raw10_geom(2304u, 1728u, 2880u) == true);
+    assert(rw_bio_validate_raw10_geom(0u, 0u, 0u) == false);
+    assert(rw_bio_validate_raw10_geom(128u, 128u, 159u) == false); /* stride < 160 */
+    assert(rw_bio_validate_raw10_geom(128u, 128u, 160u) == true);
+    assert(rw_bio_validate_raw10_geom(129u, 128u, 200u) == false); /* odd width */
+    assert(rw_bio_validate_raw10_geom(9000u, 1728u, 12000u) == false);
+    printf("WAVE21_BIO_ZERO_POLL_AND_FACE_HARDEN_PASS\n");
+
     free(img);
     puts("TEST_BIO_FACE_HOST_PASS");
+    return 0;
+}
+"""
+
+C_BIO_TSAN_TEST = r"""
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "redwood_bio_face.h"
+#include "redwood_bio_ui_geom.h"
+
+struct bio_tsan_sh {
+    pthread_mutex_t mtx;
+    struct rw_bio_sb_watcher_state ws;
+    struct rw_bio_face_store fst;
+    struct rw_bio_face_desc good_d;
+    struct rw_bio_face_desc bad_d;
+    uint32_t arm_cnt;
+    uint32_t disarm_cnt;
+    uint32_t eval_cnt;
+    uint32_t clear_cnt;
+};
+
+struct bio_tsan_arg {
+    struct bio_tsan_sh *sh;
+    uint32_t tid;
+};
+
+static void *bio_tsan_worker(void *raw) {
+    struct bio_tsan_arg *a = (struct bio_tsan_arg *)raw;
+    struct bio_tsan_sh *sh = a->sh;
+    uint64_t rng = 0x2026B10ULL ^ ((uint64_t)(a->tid + 1u) * 0x9E3779B97F4A7C15ULL);
+    for (uint32_t i = 0u; i < 4000u; i++) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        pthread_mutex_lock(&sh->mtx);
+        uint32_t role = a->tid & 3u;
+        if (role == 0u) {
+            int mk = (int)(rng & 3u);
+            bool ls = ((rng >> 2) & 1u) != 0u;
+            enum rw_bio_sb_watch_action act = rw_bio_sb_watcher_reconcile(&sh->ws, mk, ls);
+            if (act == RW_BIO_SB_ACT_ARM) sh->arm_cnt++;
+            else if (act == RW_BIO_SB_ACT_DISARM) sh->disarm_cnt++;
+            assert(sh->ws.idle_poll_hz == 0u);
+            if (mk == 0 || !ls) {
+                assert(!sh->ws.os_observers_armed && sh->ws.os_observers_active == 0u);
+            }
+        } else if (role == 1u) {
+            bool blank = ((rng >> 3) & 1u) != 0u;
+            bool locked = ((rng >> 4) & 1u) != 0u;
+            rw_bio_sb_watcher_on_display_state(&sh->ws, blank, locked);
+            struct rw_bio_ls_gate_input gin;
+            memset(&gin, 0, sizeof(gin));
+            gin.mode_kind = sh->ws.os_observers_armed ? 1 : 0;
+            gin.lockscreen_opt_in = sh->ws.os_observers_armed;
+            gin.mode_ready = true;
+            gin.screen_is_on = !blank;
+            gin.ui_is_locked = locked;
+            gin.now_ms = 100000ULL + (uint64_t)i * 2000ULL;
+            gin.last_fail_ms = sh->ws.last_fail_ms;
+            gin.ks.valid = true; gin.ks.has_pass = 1u; gin.ks.unlocked_once = 1u;
+            if (rw_bio_sb_watcher_try_begin_eval(&sh->ws, &gin) == RW_BIO_LS_ALLOW_AFU) {
+                sh->eval_cnt++;
+                rw_bio_sb_watcher_finish_eval(&sh->ws, (rng & 1u) != 0u, gin.now_ms);
+            }
+        } else {
+            struct rw_bio_face_desc burst[2];
+            burst[0] = ((rng >> 5) & 1u) ? sh->good_d : sh->bad_d;
+            burst[1] = sh->bad_d;
+            float sc = 0.0f;
+            bool dirty = false;
+            int vrc = rw_bio_store_verify_burst(&sh->fst, burst, 2u, RW_BIO_FACE_MATCH_THRESH, &sc, &dirty);
+            if (vrc == RW_BIO_FACE_ERR_LOCKOUT) {
+                assert(rw_bio_store_clear_lockout(&sh->fst) == RW_BIO_FACE_OK);
+                sh->clear_cnt++;
+            }
+            assert(rw_bio_store_validate(&sh->fst) == RW_BIO_FACE_OK);
+        }
+        pthread_mutex_unlock(&sh->mtx);
+    }
+    return NULL;
+}
+
+int main(void) {
+    static struct bio_tsan_sh sh;
+    memset(&sh, 0, sizeof(sh));
+    assert(pthread_mutex_init(&sh.mtx, NULL) == 0);
+    rw_bio_sb_watcher_init(&sh.ws);
+    rw_bio_store_init(&sh.fst);
+    sh.good_d.quality.usable = true;
+    sh.bad_d.quality.usable = true;
+    for (size_t i = 0; i < RW_BIO_FACE_DIM; i++) {
+        sh.good_d.vec[i] = (i % 2 == 0) ? 0.08f : 0.01f;
+        sh.bad_d.vec[i] = (i % 2 == 0) ? 0.01f : 0.08f;
+    }
+    assert(rw_bio_store_add_pose(&sh.fst, &sh.good_d) == RW_BIO_FACE_OK);
+
+    pthread_t th[8];
+    struct bio_tsan_arg args[8];
+    for (uint32_t t = 0u; t < 8u; t++) {
+        args[t].sh = &sh;
+        args[t].tid = t;
+        assert(pthread_create(&th[t], NULL, bio_tsan_worker, &args[t]) == 0);
+    }
+    for (uint32_t t = 0u; t < 8u; t++) {
+        assert(pthread_join(th[t], NULL) == 0);
+    }
+    assert(sh.arm_cnt > 0u && sh.disarm_cnt > 0u && sh.eval_cnt > 0u);
+    printf("WAVE21_BIO_TSAN_8T_PASS: arm=%u disarm=%u eval=%u clear=%u\n",
+           sh.arm_cnt, sh.disarm_cnt, sh.eval_cnt, sh.clear_cnt);
     return 0;
 }
 """
@@ -348,6 +535,8 @@ def main():
         assert forbidden not in raw.lower(), f"Forbidden token in {p}"
     cam_h = (HDR_DIR / "redwood_bio_cam.h").read_text(encoding="utf-8")
     assert "RW_BIO_MOBILE_UID" in cam_h and "fchown" in cam_h and "0644" in cam_h
+    assert "rw_bio_validate_raw10_geom(" in cam_h and "rw_bio_write_atomic_file(" in cam_h
+    assert "rw_bio_store_verify_burst(" in cam_h
     bio_m = (HDR_DIR / "inject_bio26.m").read_text(encoding="utf-8")
     assert "posix_spawn" not in bio_m, "inject_bio26.m must run in-process (no sandbox-blocked posix_spawn)"
     assert "rw_bio_verify_face_inproc" in bio_m
@@ -359,33 +548,74 @@ def main():
     assert "hw.nx789j_keystore" in bio_m and "RW_BIO_LS_DENY_FIRST_UNLOCK_REQUIRED" in bio_m
     assert "unlockUIFromSource:withOptions:" in bio_m
     assert "rw_bio_la_policy_decide" in bio_m and "RW_BIO_UFP_STATE_PATH" in bio_m
+    # Wave 21 zero-poll invariants: SpringBoard AFU observer must be strictly event-driven (0 wakeups/s in mode=off)
+    assert "rw_sb_lockscreen_watcher_thread" not in bio_m, "legacy polling thread must be eliminated"
+    assert "usleep(800000" not in bio_m and "usleep(500000" not in bio_m, "mode=off/idle polling usleep must be eliminated"
+    assert "notify_register_dispatch" in bio_m and "RW_BIO_NOTIFY_CONFIG_CHANGED" in bio_m
+    assert "rw_bio_sb_watcher_reconcile" in bio_m and "idle_poll_hz=0" in bio_m
     ctl_c = (HDR_DIR / "redwood_bio_ctl.c").read_text(encoding="utf-8")
     assert '"doctor"' in ctl_c and '"unlock-face"' in ctl_c and '"lockscreen"' in ctl_c and "rw_bio_parse_http_sig_resp" in ctl_c
     assert '"unlock-ufp"' in ctl_c and '"probe-qtee"' in ctl_c and '"fp-f2-status"' in ctl_c
+    assert '"self-check-ro"' in ctl_c and "BIO_GNSS_RO_SELFCHECK:" in ctl_c and "rw_bio_store_clear_lockout(" in ctl_c
 
-    cc = None
-    for cand in ("/usr/bin/clang", "/usr/bin/gcc", "/usr/bin/cc", "clang", "gcc", "cc"):
-        if cand.startswith("/"):
-            if Path(cand).is_file():
-                cc = cand
+    compilers = []
+    for tag, cands in (
+        ("clang", ("/usr/bin/clang-18", "/usr/bin/clang", "clang")),
+        ("gcc", ("/usr/bin/gcc-13", "/usr/bin/gcc", "gcc")),
+    ):
+        for cand in cands:
+            p = cand if cand.startswith("/") else shutil.which(cand)
+            if p and Path(p).is_file():
+                compilers.append((tag, p))
                 break
-            continue
-        found = shutil.which(cand)
-        if found:
-            cc = found
-            break
-    assert cc, "No C compiler found"
+    if not compilers:
+        cc = shutil.which("cc")
+        if cc:
+            compilers.append(("cc", cc))
+    assert compilers, "No C compiler found"
+
+    def run_tsan(exe: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
+        comb = (run.stderr or "") + (run.stdout or "")
+        if run.returncode != 0 and (
+            "FATAL: ThreadSanitizer: unexpected memory mapping" in comb
+            or (run.returncode == -11 and not comb.strip())
+        ):
+            setarch = shutil.which("setarch")
+            if setarch:
+                arch = os.uname().machine if hasattr(os, "uname") else "x86_64"
+                run = subprocess.run([setarch, arch, "-R", str(exe)], capture_output=True, text=True, env=env)
+        return run
+
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "test_bio.c"
-        exe = Path(td) / "test_bio"
         src.write_text(C_TEST, encoding="utf-8")
-        flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", f"-I{HDR_DIR}", "-lm"]
-        if os.name != "nt":
-            flags += ["-fsanitize=address,undefined"]
-        subprocess.run([cc, *flags, str(src), "-o", str(exe)], check=True)
-        r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
-        print(r.stdout.strip())
-        assert "TEST_BIO_FACE_HOST_PASS" in r.stdout
+        tsrc = Path(td) / "test_bio_tsan.c"
+        tsrc.write_text(C_BIO_TSAN_TEST, encoding="utf-8")
+        for tag, cc in compilers:
+            exe = Path(td) / f"test_bio_{tag}"
+            flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", f"-I{HDR_DIR}", "-lm"]
+            if os.name != "nt":
+                flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
+            subprocess.run([cc, *flags, str(src), "-o", str(exe)], check=True)
+            r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            if tag == compilers[0][0]:
+                print(r.stdout.strip())
+            assert "TEST_BIO_FACE_HOST_PASS" in r.stdout and "WAVE21_BIO_ZERO_POLL_AND_FACE_HARDEN_PASS" in r.stdout
+
+            if os.name != "nt":
+                texe = Path(td) / f"test_bio_tsan_{tag}"
+                tflags = [
+                    "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=thread,undefined", "-fno-sanitize-recover=undefined",
+                    "-pthread", f"-I{HDR_DIR}", "-lm",
+                ]
+                subprocess.run([cc, *tflags, str(tsrc), "-o", str(texe)], check=True)
+                tenv = dict(os.environ)
+                tenv["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+                tr = run_tsan(texe, tenv)
+                assert tr.returncode == 0 and "WAVE21_BIO_TSAN_8T_PASS" in tr.stdout, f"bio TSan ({tag}) failed: {tr.stdout}\n{tr.stderr}"
+                print(f"[{tag}] {tr.stdout.strip()}")
 
 if __name__ == "__main__":
     main()

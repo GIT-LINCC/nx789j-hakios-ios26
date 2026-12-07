@@ -34,6 +34,7 @@
 #define RW_BIO_ISOLATED_PREFIX     "/private/var/hakios/bio/"
 #define RW_BIO_TEMPLATE_PATH       "/private/var/hakios/bio/face_v1.bin"
 #define RW_BIO_MODE_PATH           "/private/var/hakios/bio/mode.txt"
+#define RW_BIO_NOTIFY_CONFIG_CHANGED "com.redwood.bio.config_changed"
 
 enum rw_bio_face_rc {
 	RW_BIO_FACE_OK             = 0,
@@ -98,6 +99,20 @@ rw_bio_validate_path(const char *path)
 	}
 	size_t plen = strlen(RW_BIO_ISOLATED_PREFIX);
 	return strncmp(path, RW_BIO_ISOLATED_PREFIX, plen) == 0 && path[plen] != '\0';
+}
+
+/* Wave 21: Bounds-check front OV16A1Q MIPI RAW10 frame geometry before allocation/unpack */
+static inline bool
+rw_bio_validate_raw10_geom(uint32_t w, uint32_t h, uint32_t stride)
+{
+	if (w < 128u || h < 128u || w > 8192u || h > 8192u || (w & 1u) != 0u || (h & 1u) != 0u) {
+		return false;
+	}
+	uint32_t min_stride = ((w + 3u) / 4u) * 5u;
+	if (stride < min_stride || stride > 32768u) {
+		return false;
+	}
+	return true;
 }
 
 /*
@@ -338,6 +353,97 @@ rw_bio_store_validate(const struct rw_bio_face_store *st)
 	}
 	uint32_t want = rw_bio_crc32(st, offsetof(struct rw_bio_face_store, crc32));
 	return (st->crc32 == want) ? RW_BIO_FACE_OK : RW_BIO_FACE_ERR_CORRUPT;
+}
+
+/*
+ * Wave 21: Clear 5-strike face lockout while recomputing CRC32 atomically.
+ * Fixes silent face_v1.bin CRC corruption previously caused by zeroing fields without updating crc32.
+ */
+static inline int
+rw_bio_store_clear_lockout(struct rw_bio_face_store *st)
+{
+	int vrc = rw_bio_store_validate(st);
+	if (vrc != RW_BIO_FACE_OK) {
+		return vrc;
+	}
+	st->failed_strikes = 0u;
+	st->locked_out = 0u;
+	st->crc32 = rw_bio_crc32(st, offsetof(struct rw_bio_face_store, crc32));
+	return RW_BIO_FACE_OK;
+}
+
+/*
+ * Wave 21: Single-attempt multi-frame burst verification.
+ * Evaluates up to `count` captured frames from ONE verification attempt:
+ *   - Returns RW_BIO_FACE_OK (and resets strikes) if ANY usable frame meets threshold.
+ *   - Charges ZERO strikes if NO frame in the burst passed quality gate (dark/covered lens).
+ *   - Charges EXACTLY ONE strike (never N strikes for an N-frame burst!) if >=1 usable frame
+ *     failed to match, enforcing 5-attempt lockout with valid CRC32.
+ */
+static inline int
+rw_bio_store_verify_burst(struct rw_bio_face_store *st, const struct rw_bio_face_desc *probes,
+    size_t count, float threshold, float *best_score_out, bool *state_dirty_out)
+{
+	if (best_score_out != NULL) {
+		*best_score_out = 0.0f;
+	}
+	if (state_dirty_out != NULL) {
+		*state_dirty_out = false;
+	}
+	if (st == NULL || st->pose_count == 0u || st->pose_count > RW_BIO_FACE_MAX_POSES) {
+		return RW_BIO_FACE_ERR_ARG;
+	}
+	if (st->locked_out || st->failed_strikes >= RW_BIO_FACE_MAX_STRIKES) {
+		st->locked_out = 1u;
+		return RW_BIO_FACE_ERR_LOCKOUT;
+	}
+	if (probes == NULL || count == 0u) {
+		return RW_BIO_FACE_ERR_IO;
+	}
+
+	float th = threshold > 0.0f ? threshold : RW_BIO_FACE_MATCH_THRESH;
+	float best = -1.0f;
+	size_t usable_cnt = 0u;
+	for (size_t k = 0u; k < count; k++) {
+		if (!probes[k].quality.usable) {
+			continue;
+		}
+		usable_cnt++;
+		for (uint32_t i = 0u; i < st->pose_count; i++) {
+			float s = rw_bio_face_cosine(st->poses[i], probes[k].vec);
+			if (s > best) {
+				best = s;
+			}
+		}
+		if (best >= th) {
+			if (best_score_out != NULL) {
+				*best_score_out = best;
+			}
+			if (st->failed_strikes != 0u) {
+				st->failed_strikes = 0u;
+				st->crc32 = rw_bio_crc32(st, offsetof(struct rw_bio_face_store, crc32));
+				if (state_dirty_out != NULL) {
+					*state_dirty_out = true;
+				}
+			}
+			return RW_BIO_FACE_OK;
+		}
+	}
+	if (usable_cnt == 0u) {
+		return RW_BIO_FACE_ERR_QUALITY;
+	}
+	if (best_score_out != NULL) {
+		*best_score_out = best > 0.0f ? best : 0.0f;
+	}
+	st->failed_strikes++;
+	if (st->failed_strikes >= RW_BIO_FACE_MAX_STRIKES) {
+		st->locked_out = 1u;
+	}
+	st->crc32 = rw_bio_crc32(st, offsetof(struct rw_bio_face_store, crc32));
+	if (state_dirty_out != NULL) {
+		*state_dirty_out = true;
+	}
+	return st->locked_out ? RW_BIO_FACE_ERR_LOCKOUT : RW_BIO_FACE_ERR_NO_MATCH;
 }
 
 #endif /* _REDWOOD_BIO_FACE_H_ */

@@ -185,10 +185,12 @@ READONLY_GNSSD_DIAG_CMD = (
 ALLOWED_HOT_SYSCTLS = ("hw.nx789j_gps_probe", "hw.nx789j_fp_probe")
 READONLY_HOT_PROBE_QTEE_ARGV = ("run", "/redwood/bin/redwood_bio_ctl", "probe-qtee")
 READONLY_HOT_FP_F2_STATUS_ARGV = ("run", "/redwood/bin/redwood_bio_ctl", "fp-f2-status")
+READONLY_HOT_SELFCHECK_ARGV = ("run", "/redwood/bin/redwood_bio_ctl", "self-check-ro")
 READONLY_HOT_GNSSD_DIAG_ARGV = ("run", "/var/jb/usr/bin/sh", "-c", READONLY_GNSSD_DIAG_CMD)
 ALLOWED_HOT_RUN_ARGVS = (
     READONLY_HOT_PROBE_QTEE_ARGV,
     READONLY_HOT_FP_F2_STATUS_ARGV,
+    READONLY_HOT_SELFCHECK_ARGV,
     READONLY_HOT_GNSSD_DIAG_ARGV,
 )
 RE_VALID_PORT = re.compile(r"^(?:COM[1-9]\d{0,2}|/dev/(?:tty|cu)\.[A-Za-z0-9._-]+|/dev/tty(?:USB|ACM|S)\d+)$", re.I)
@@ -304,6 +306,24 @@ RE_GNSSD_DIAG = re.compile(
     r"(?:\s+ekf_canyon_ok=(?P<canyon_ok>\d+)\s+ekf_tunnel_ok=(?P<tunnel_ok>\d+)"
     r"\s+canyon_scale=(?P<cyn_open>[0-9.]+)/(?P<cyn_sev>[0-9.]+)"
     r"\s+tunnel_max_step=(?P<tun_step>[0-9.]+)m)?"
+)
+
+RE_BIO_GNSS_RO_SELFCHECK = re.compile(
+    r"BIO_GNSS_RO_SELFCHECK:\s+"
+    r"mode=(?P<mode>\S+)\s+"
+    r"lockscreen=(?P<lockscreen>on|off)\s+"
+    r"sb_watcher=(?P<sb_watcher>\w+)\s+"
+    r"idle_poll_hz=(?P<idle_poll_hz>\d+)\s+"
+    r"os_obs=(?P<os_obs>\d+)\s+"
+    r"face\(enrolled=(?P<face_en>\d+),poses=(?P<face_poses>\d+),locked=(?P<face_locked>\d+),"
+    r"crc=(?P<face_crc>\d+),iso=(?P<face_iso>\d+)\)\s+"
+    r"ufp\(dev=(?P<ufp_dev>\d+),locked=(?P<ufp_locked>\d+),f2_optin=(?P<f2_optin>\d+)\)\s+"
+    r"cam_dev=(?P<cam_dev>\d+)\s+"
+    r"gnss\(dev=(?P<gps_dev>\d+),gnssd=(?P<gnssd>\d+),loc_dylib=(?P<loc_dylib>\d+),"
+    r"xtra=(?P<xtra>\d+),loc=(?P<gps_loc>\d+),s2=(?P<gps_s2>\d+),lun5=(?P<gps_lun5>\d+),"
+    r"state=(?P<gps_state>\w+)\)\s+"
+    r"sep_apple_pay=(?P<sep>\d+)\s+"
+    r"pmic_wr=(?P<pmic_wr>\d+)"
 )
 
 
@@ -526,13 +546,46 @@ def parse_gnssd_diag(text: str) -> dict[str, Any] | None:
     return out
 
 
+def parse_ro_selfcheck(text: str) -> dict[str, Any] | None:
+    m = RE_BIO_GNSS_RO_SELFCHECK.search(text or "")
+    if not m:
+        return None
+    return {
+        "mode": m.group("mode"),
+        "lockscreen": m.group("lockscreen"),
+        "sb_watcher": m.group("sb_watcher"),
+        "idle_poll_hz": int(m.group("idle_poll_hz")),
+        "os_obs": int(m.group("os_obs")),
+        "face_enrolled": int(m.group("face_en")),
+        "face_poses": int(m.group("face_poses")),
+        "face_locked": int(m.group("face_locked")),
+        "face_crc_ok": int(m.group("face_crc")),
+        "face_iso": int(m.group("face_iso")),
+        "ufp_dev": int(m.group("ufp_dev")),
+        "ufp_locked": int(m.group("ufp_locked")),
+        "f2_optin": int(m.group("f2_optin")),
+        "cam_dev": int(m.group("cam_dev")),
+        "gps_dev": int(m.group("gps_dev")),
+        "gnssd": int(m.group("gnssd")),
+        "loc_dylib": int(m.group("loc_dylib")),
+        "xtra": int(m.group("xtra")),
+        "gps_loc": int(m.group("gps_loc")),
+        "gps_s2": int(m.group("gps_s2")),
+        "gps_lun5": int(m.group("gps_lun5")),
+        "gps_state": m.group("gps_state"),
+        "sep_apple_pay": int(m.group("sep")),
+        "pmic_wr": int(m.group("pmic_wr")),
+    }
+
+
 def extract_sections_from_stream(text: str) -> dict[str, str | None]:
-    """Extract probe-qtee, fp-f2-status, gps-probe, fp-probe, gnssd-diag from combined stdin."""
+    """Extract probe-qtee, fp-f2-status, gps-probe, fp-probe, gnssd-diag, selfcheck from combined stdin."""
     qtee_lines: list[str] = []
     f2_lines: list[str] = []
     gps_line: str | None = None
     fp_line: str | None = None
     gnssd_line: str | None = None
+    selfcheck_line: str | None = None
 
     for raw in text.splitlines():
         s = raw.strip()
@@ -549,6 +602,8 @@ def extract_sections_from_stream(text: str) -> dict[str, str | None]:
             fp_line = s
         elif gnssd_line is None and s.startswith("GNSSD_RO_DIAG:"):
             gnssd_line = s
+        elif selfcheck_line is None and s.startswith("BIO_GNSS_RO_SELFCHECK:"):
+            selfcheck_line = s
 
     return {
         "probe_qtee": qtee_lines[0] if qtee_lines else None,
@@ -556,6 +611,7 @@ def extract_sections_from_stream(text: str) -> dict[str, str | None]:
         "gps_probe": gps_line,
         "fp_probe": fp_line,
         "gnssd_diag": gnssd_line,
+        "selfcheck": selfcheck_line,
     }
 
 
@@ -587,6 +643,7 @@ def verify_capture(
     fp_probe_text: str | None = None,
     gnssd_diag_text: str | None = None,
     expect_profile: str = "any",
+    selfcheck_text: str | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     parsed: dict[str, Any] = {}
@@ -1052,6 +1109,36 @@ def verify_capture(
                           f"gnssd=(loc={gd['loc_found']},lun5={gd['lun5_touched']}) "
                           f"gps=(loc={gps['loc_found']},lun5={gps['lun5_touched']})")
 
+    # ---- 6. Optional Wave 21 BIO_GNSS_RO_SELFCHECK validation (mode=off zero-poll + GNSS readiness) ----
+    if selfcheck_text and selfcheck_text.strip():
+        sc = parse_ro_selfcheck(selfcheck_text)
+        add_check("bio_gnss_ro_selfcheck_parse", sc is not None,
+                  "BIO_GNSS_RO_SELFCHECK parsed" if sc is not None else "malformed BIO_GNSS_RO_SELFCHECK line")
+        if sc is not None:
+            parsed["ro_selfcheck"] = sc
+            zero_poll_ok = (
+                sc["sb_watcher"] == "event_driven_zero_poll"
+                and sc["idle_poll_hz"] == 0
+                and ((sc["mode"] != "off" and sc["lockscreen"] == "on") or sc["os_obs"] == 0)
+            )
+            add_check("bio_mode_off_zero_poll_contract", zero_poll_ok,
+                      f"mode={sc['mode']} ls={sc['lockscreen']} watcher={sc['sb_watcher']} "
+                      f"poll_hz={sc['idle_poll_hz']} os_obs={sc['os_obs']}")
+            sc_safe_ok = (
+                sc["face_iso"] == 1
+                and sc["gps_lun5"] == 0
+                and sc["sep_apple_pay"] == 0
+                and sc["pmic_wr"] == 0
+                and sc["gps_dev"] == 1
+                and sc["gnssd"] == 1
+                and sc["loc_dylib"] == 1
+            )
+            add_check("bio_gnss_ro_selfcheck_safety_and_readiness", sc_safe_ok,
+                      f"iso={sc['face_iso']} lun5={sc['gps_lun5']} sep={sc['sep_apple_pay']} "
+                      f"pmic_wr={sc['pmic_wr']} gnss=({sc['gps_dev']},{sc['gnssd']},{sc['loc_dylib']},{sc['gps_state']})")
+            summary["mode_off_zero_poll_ok"] = zero_poll_ok
+            summary["gnss_corelocation_ready"] = bool(sc["gps_dev"] == 1 and sc["gnssd"] == 1 and sc["loc_dylib"] == 1)
+
     return _finalize_verdict(expect_profile, checks, parsed, summary)
 
 
@@ -1476,11 +1563,22 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
     t9["fp_probe"] = t9["fp_probe"] + " qtee_svc=(m=8,q7a=1/0,ac97=1/0,al3=1/0,u82=0/-96,gf=0:0/10,rel=2/3,shm=0/1)"
     tamper_cases.append(("tamper_qtee_svc_handle_leak", t9, "v58w14-live-baseline"))
 
+    t10 = _make_fixture("boot-safe")
+    t10["selfcheck"] = (
+        "BIO_GNSS_RO_SELFCHECK: mode=off lockscreen=off sb_watcher=event_driven_zero_poll "
+        "idle_poll_hz=1 os_obs=3 face(enrolled=0,poses=0,locked=0,crc=0,iso=1) "
+        "ufp(dev=1,locked=0,f2_optin=0) cam_dev=1 "
+        "gnss(dev=1,gnssd=1,loc_dylib=1,xtra=0,loc=1,s2=0,lun5=0,state=ro_ok_online) "
+        "sep_apple_pay=0 pmic_wr=0"
+    )
+    tamper_cases.append(("tamper_bio_mode_off_polling", t10, "boot-safe"))
+
     neg_results: dict[str, str] = {}
     for name, fx, prof in tamper_cases:
         r = verify_capture(
             fx["probe_qtee"], fx["fp_f2_status"], fx["gps_probe"],
             fx["fp_probe"], fx["gnssd_diag"], expect_profile=prof,
+            selfcheck_text=fx.get("selfcheck"),
         )
         caught = r["verdict"] == "FAIL"
         neg_results[name] = "CAUGHT" if caught else "MISSED"
@@ -5630,7 +5728,8 @@ def main(argv: list[str] | None = None) -> int:
             gps_txt = Path(args.gps_probe_file).read_text(encoding="utf-8") if args.gps_probe_file else sec["gps_probe"]
             fp_txt = Path(args.fp_probe_file).read_text(encoding="utf-8") if args.fp_probe_file else sec["fp_probe"]
             gn_txt = Path(args.gnssd_diag_file).read_text(encoding="utf-8") if args.gnssd_diag_file else sec["gnssd_diag"]
-            verdict = verify_capture(qtee_txt, f2_txt, gps_txt, fp_txt, gn_txt, expect_profile=args.expect_profile)
+            sc_txt = sec.get("selfcheck")
+            verdict = verify_capture(qtee_txt, f2_txt, gps_txt, fp_txt, gn_txt, expect_profile=args.expect_profile, selfcheck_text=sc_txt)
         elif args.files:
             qtee_txt = Path(args.probe_qtee_file).read_text(encoding="utf-8") if args.probe_qtee_file else None
             f2_txt = Path(args.fp_f2_file).read_text(encoding="utf-8") if args.fp_f2_file else None

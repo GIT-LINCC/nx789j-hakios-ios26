@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -211,16 +212,7 @@ static void
 rw_ufp_save_state_file(const struct rw_bio_ufp_state *st)
 {
 	if (st == NULL || !rw_bio_validate_path(RW_BIO_UFP_STATE_PATH)) return;
-	rw_bio_ensure_dir_mobile();
-	int fd = open(RW_BIO_UFP_STATE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (fd < 0) return;
-	(void)fchmod(fd, 0644);
-	if (geteuid() == 0) {
-		(void)fchown(fd, RW_BIO_MOBILE_UID, RW_BIO_MOBILE_GID);
-	}
-	(void)write(fd, st, sizeof(*st));
-	(void)fsync(fd);
-	close(fd);
+	(void)rw_bio_write_atomic_file(RW_BIO_UFP_STATE_PATH, st, sizeof(*st), 0644);
 }
 
 static bool
@@ -247,12 +239,18 @@ rw_ufp_is_locked_out(void)
 static bool
 rw_mode_ready(enum rw_bio_mode_kind m)
 {
-	bool face_ok = rw_face_template_ready() && access(REDWOOD_CAMERA_DEVICE, R_OK | W_OK) == 0;
-	bool ufp_ok = !rw_ufp_is_locked_out() && access("/dev/redwood-fp", R_OK) == 0;
 	if (m == RW_MODE_OFF) return false;
-	if (m == RW_MODE_FACE) return face_ok;
-	if (m == RW_MODE_UFP) return ufp_ok;
-	if (m == RW_MODE_BOTH) return face_ok || ufp_ok;
+	if (m == RW_MODE_FACE) {
+		return rw_face_template_ready() && access(REDWOOD_CAMERA_DEVICE, R_OK | W_OK) == 0;
+	}
+	if (m == RW_MODE_UFP) {
+		return !rw_ufp_is_locked_out() && access("/dev/redwood-fp", R_OK) == 0;
+	}
+	if (m == RW_MODE_BOTH) {
+		bool face_ok = rw_face_template_ready() && access(REDWOOD_CAMERA_DEVICE, R_OK | W_OK) == 0;
+		bool ufp_ok = !rw_ufp_is_locked_out() && access("/dev/redwood-fp", R_OK) == 0;
+		return face_ok || ufp_ok;
+	}
 	return false;
 }
 
@@ -270,6 +268,9 @@ rw_eval_policy_gate(long policy, enum rw_bio_mode_kind *mode_out)
 {
 	enum rw_bio_mode_kind m = rw_read_active_mode();
 	if (mode_out != NULL) *mode_out = m;
+	if (!g_allowed_proc || m == RW_MODE_OFF) {
+		return RW_BIO_LA_PASSTHROUGH_ACM;
+	}
 	struct rw_bio_la_policy_input pin;
 	memset(&pin, 0, sizeof(pin));
 	pin.proc_allowed = g_allowed_proc;
@@ -1258,75 +1259,136 @@ rw_sb_request_convenience_unlock_main(void)
 	});
 }
 
-static void *
-rw_sb_lockscreen_watcher_thread(void *arg)
+/*
+ * Wave 21: Strictly event-driven SpringBoard AFU convenience lockscreen observer.
+ *   - ZERO background pthread, ZERO periodic usleep()/timer polling (0 wakeups/sec, 0.0% CPU).
+ *   - In mode=off or lockscreen=off (boot default), ONLY one passive Darwin notify listener
+ *     ("com.redwood.bio.config_changed") exists; ZERO OS screen/lock/keybag observers are armed.
+ *   - Under explicit double opt-in (mode != off AND lockscreen == on), dynamically registers
+ *     Darwin notify observers for lockstate / hasBlankedScreen / keybagd.lock_status and cancels
+ *     them immediately upon disarm.
+ */
+static dispatch_queue_t g_sb_bio_queue = nil;
+static struct rw_bio_sb_watcher_state g_sb_watch;
+static int g_sb_tok_cfg = NOTIFY_TOKEN_INVALID;
+static int g_sb_tok_lock = NOTIFY_TOKEN_INVALID;
+static int g_sb_tok_blank = NOTIFY_TOKEN_INVALID;
+static int g_sb_tok_keybag = NOTIFY_TOKEN_INVALID;
+
+static void
+rw_sb_disarm_os_observers_on_queue(void)
 {
-	(void)arg;
-	uint64_t last_fail_ms = 0ULL;
-	bool bfu_logged_this_wake = false;
+	if (g_sb_tok_lock != NOTIFY_TOKEN_INVALID) {
+		(void)notify_cancel(g_sb_tok_lock);
+		g_sb_tok_lock = NOTIFY_TOKEN_INVALID;
+	}
+	if (g_sb_tok_blank != NOTIFY_TOKEN_INVALID) {
+		(void)notify_cancel(g_sb_tok_blank);
+		g_sb_tok_blank = NOTIFY_TOKEN_INVALID;
+	}
+	if (g_sb_tok_keybag != NOTIFY_TOKEN_INVALID) {
+		(void)notify_cancel(g_sb_tok_keybag);
+		g_sb_tok_keybag = NOTIFY_TOKEN_INVALID;
+	}
+}
 
-	sleep(4); /* Let SpringBoard finish initial window & LockScreenManager bring-up */
-	for (;;) {
-		enum rw_bio_mode_kind m = rw_read_active_mode();
-		bool ls_opt = rw_read_lockscreen_opt_in();
-		if (m == RW_MODE_OFF || !ls_opt) {
-			bfu_logged_this_wake = false;
-			usleep(800000u);
-			continue;
+static void
+rw_sb_try_eval_on_queue(void)
+{
+	enum rw_bio_mode_kind m = rw_read_active_mode();
+	bool ls_opt = rw_read_lockscreen_opt_in();
+	if (m == RW_MODE_OFF || !ls_opt) {
+		if (rw_bio_sb_watcher_reconcile(&g_sb_watch, (int)m, ls_opt) == RW_BIO_SB_ACT_DISARM) {
+			rw_sb_disarm_os_observers_on_queue();
 		}
+		return;
+	}
 
-		bool screen_on = false, ui_locked = false;
-		rw_sb_query_lock_and_backlight_sync(&screen_on, &ui_locked);
-		if (!screen_on || !ui_locked) {
-			bfu_logged_this_wake = false;
-			usleep(500000u);
-			continue;
+	uint64_t blank_state = 0ULL;
+	if (g_sb_tok_blank != NOTIFY_TOKEN_INVALID &&
+	    notify_get_state(g_sb_tok_blank, &blank_state) == NOTIFY_STATUS_OK &&
+	    blank_state != 0ULL) {
+		rw_bio_sb_watcher_on_display_state(&g_sb_watch, true, g_sb_watch.ui_locked);
+		return;
+	}
+
+	bool screen_on = false, ui_locked = false;
+	rw_sb_query_lock_and_backlight_sync(&screen_on, &ui_locked);
+	rw_bio_sb_watcher_on_display_state(&g_sb_watch, !screen_on, ui_locked);
+	if (!screen_on || !ui_locked) {
+		return;
+	}
+
+	struct rw_bio_ls_gate_input gin;
+	memset(&gin, 0, sizeof(gin));
+	gin.mode_kind = (int)m;
+	gin.lockscreen_opt_in = ls_opt;
+	gin.mode_ready = rw_mode_ready(m);
+	gin.screen_is_on = screen_on;
+	gin.ui_is_locked = ui_locked;
+	gin.now_ms = rw_bio_mono_ms();
+	gin.last_fail_ms = g_sb_watch.last_fail_ms;
+	rw_bio_query_keystore_telemetry(&gin.ks);
+
+	enum rw_bio_ls_decision dec = rw_bio_sb_watcher_try_begin_eval(&g_sb_watch, &gin);
+	if (dec == RW_BIO_LS_DENY_FIRST_UNLOCK_REQUIRED) {
+		if (!g_sb_watch.bfu_logged_this_wake) {
+			g_sb_watch.bfu_logged_this_wake = true;
+			rw_bio_log("redwood_bio[SpringBoard]: BFU active (has_pass=1 unlocked_once=0) -> native passcode required\n");
 		}
+		return;
+	}
+	if (dec != RW_BIO_LS_ALLOW_AFU) {
+		return;
+	}
 
-		struct rw_bio_ls_gate_input gin;
-		memset(&gin, 0, sizeof(gin));
-		gin.mode_kind = (int)m;
-		gin.lockscreen_opt_in = ls_opt;
-		gin.mode_ready = rw_mode_ready(m);
-		gin.screen_is_on = screen_on;
-		gin.ui_is_locked = ui_locked;
-		gin.now_ms = rw_bio_mono_ms();
-		gin.last_fail_ms = last_fail_ms;
-		rw_bio_query_keystore_telemetry(&gin.ks);
-
-		enum rw_bio_ls_decision dec = rw_bio_lockscreen_gate_decide(&gin);
-		if (dec == RW_BIO_LS_DENY_FIRST_UNLOCK_REQUIRED) {
-			if (!bfu_logged_this_wake) {
-				bfu_logged_this_wake = true;
-				rw_bio_log("redwood_bio[SpringBoard]: BFU active (has_pass=1 unlocked_once=0) -> native passcode required\n");
-			}
-			usleep(600000u);
-			continue;
-		}
-		if (dec != RW_BIO_LS_ALLOW_AFU) {
-			usleep(350000u);
-			continue;
-		}
-
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		float score = 0.0f;
-		uint32_t locked = 0;
+		uint32_t locked = 0u;
 		int ok = rw_eval_local_auth_sync(m, &score, &locked);
+		bool unlocked_now = false;
 		if (ok == 0) {
-			/* Re-check BFU & backoff gate right before dismissing UI */
-			rw_bio_query_keystore_telemetry(&gin.ks);
-			gin.now_ms = rw_bio_mono_ms();
-			if (rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_ALLOW_AFU) {
+			struct rw_bio_ls_gate_input recheck = gin;
+			rw_bio_query_keystore_telemetry(&recheck.ks);
+			recheck.now_ms = rw_bio_mono_ms();
+			recheck.last_fail_ms = 0ULL;
+			if (rw_bio_lockscreen_gate_decide(&recheck) == RW_BIO_LS_ALLOW_AFU) {
 				rw_bio_log("redwood_bio[SpringBoard]: AFU convenience unlock granted (mode=%d score=%.3f)\n",
 				    (int)m, score);
 				rw_sb_request_convenience_unlock_main();
-				usleep(1200000u);
+				unlocked_now = true;
 			}
-		} else {
-			last_fail_ms = rw_bio_mono_ms();
-			usleep(400000u);
 		}
+		dispatch_async(g_sb_bio_queue, ^{
+			rw_bio_sb_watcher_finish_eval(&g_sb_watch, unlocked_now, rw_bio_mono_ms());
+		});
+	});
+}
+
+static void
+rw_sb_reconcile_on_queue(void)
+{
+	enum rw_bio_mode_kind m = rw_read_active_mode();
+	bool ls_opt = rw_read_lockscreen_opt_in();
+	enum rw_bio_sb_watch_action act = rw_bio_sb_watcher_reconcile(&g_sb_watch, (int)m, ls_opt);
+	if (act == RW_BIO_SB_ACT_DISARM) {
+		rw_sb_disarm_os_observers_on_queue();
+		rw_bio_log("redwood_bio[SpringBoard]: disarmed AFU observers (mode=%d ls_opt=%d idle_poll_hz=0)\n",
+		    (int)m, ls_opt ? 1 : 0);
+		return;
 	}
-	return NULL;
+	if (act == RW_BIO_SB_ACT_ARM) {
+		notify_handler_t on_os_evt = ^(int tok) {
+			(void)tok;
+			rw_sb_try_eval_on_queue();
+		};
+		(void)notify_register_dispatch(RW_BIO_NOTIFY_SB_LOCKSTATE, &g_sb_tok_lock, g_sb_bio_queue, on_os_evt);
+		(void)notify_register_dispatch(RW_BIO_NOTIFY_SB_BLANKED, &g_sb_tok_blank, g_sb_bio_queue, on_os_evt);
+		(void)notify_register_dispatch(RW_BIO_NOTIFY_KEYBAG_LOCK, &g_sb_tok_keybag, g_sb_bio_queue, on_os_evt);
+		rw_bio_log("redwood_bio[SpringBoard]: armed event-driven AFU observers (mode=%d os_observers=%u idle_poll_hz=0)\n",
+		    (int)m, g_sb_watch.os_observers_active);
+		rw_sb_try_eval_on_queue();
+	}
 }
 
 static void
@@ -1404,10 +1466,25 @@ redwood_bio26_init(void)
 	}
 	g_is_springboard = (strcmp(g_proc, "SpringBoard") == 0);
 	if (g_is_springboard) {
-		/* SpringBoard NEVER hooks LAContext; only spawns double-opt-in AFU convenience lockscreen watcher */
-		pthread_t thr;
-		if (pthread_create(&thr, NULL, rw_sb_lockscreen_watcher_thread, NULL) == 0) {
-			pthread_detach(thr);
+		/* SpringBoard NEVER hooks LAContext and NEVER spawns polling threads (0 wakeups/sec in mode=off) */
+		rw_bio_sb_watcher_init(&g_sb_watch);
+		g_sb_bio_queue = dispatch_queue_create("com.redwood.bio.sb.afu", DISPATCH_QUEUE_SERIAL);
+		if (g_sb_bio_queue != nil) {
+			(void)notify_register_dispatch(RW_BIO_NOTIFY_CONFIG_CHANGED, &g_sb_tok_cfg, g_sb_bio_queue,
+			    ^(int tok) {
+				(void)tok;
+				rw_sb_reconcile_on_queue();
+			});
+			enum rw_bio_mode_kind boot_m = rw_read_active_mode();
+			bool boot_ls = rw_read_lockscreen_opt_in();
+			if (boot_m != RW_MODE_OFF && boot_ls) {
+				/* One-shot delayed arm after SpringBoard initial bring-up (no repeating timer) */
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4LL * NSEC_PER_SEC), g_sb_bio_queue, ^{
+					rw_sb_reconcile_on_queue();
+				});
+			}
+			rw_bio_log("redwood_bio[SpringBoard]: armed zero-poll AFU config listener (active_mode=%d, ls_opt=%d, os_observers=%u, idle_poll_hz=0)\n",
+			    (int)boot_m, boot_ls ? 1 : 0, g_sb_watch.os_observers_active);
 		}
 		return;
 	}

@@ -18,6 +18,9 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <notify.h>
+#endif
 
 #include "redwood_bio_face.h"
 #include "../patches/xnu-12377/added/bsd/sys/redwood_camera.h"
@@ -56,24 +59,62 @@ rw_bio_load_store_file(struct rw_bio_face_store *st)
 }
 
 static inline int
-rw_bio_save_store_file(const struct rw_bio_face_store *st)
+rw_bio_write_atomic_file(const char *path, const void *data, size_t len, mode_t mode)
 {
-	if (!rw_bio_validate_path(RW_BIO_TEMPLATE_PATH)) {
-		return RW_BIO_FACE_ERR_PATH;
+	if (path == NULL || data == NULL || len == 0u || !rw_bio_validate_path(path)) {
+		return -1;
 	}
 	rw_bio_ensure_dir_mobile();
-	int fd = open(RW_BIO_TEMPLATE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (fd < 0) {
-		return RW_BIO_FACE_ERR_IO;
+	char tmp[192];
+	int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+	if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+		return -2;
 	}
-	(void)fchmod(fd, 0600);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
+	if (fd < 0) {
+		return -3;
+	}
+	(void)fchmod(fd, mode);
 	if (geteuid() == 0) {
 		(void)fchown(fd, RW_BIO_MOBILE_UID, RW_BIO_MOBILE_GID);
 	}
-	ssize_t n = write(fd, st, sizeof(*st));
+	const uint8_t *p = (const uint8_t *)data;
+	size_t off = 0u;
+	while (off < len) {
+		ssize_t w = write(fd, p + off, len - off);
+		if (w < 0 && errno == EINTR) {
+			continue;
+		}
+		if (w <= 0) {
+			close(fd);
+			(void)unlink(tmp);
+			return -4;
+		}
+		off += (size_t)w;
+	}
 	(void)fsync(fd);
-	close(fd);
-	return (n == (ssize_t)sizeof(*st)) ? RW_BIO_FACE_OK : RW_BIO_FACE_ERR_IO;
+	if (close(fd) != 0) {
+		(void)unlink(tmp);
+		return -5;
+	}
+	if (rename(tmp, path) != 0) {
+		(void)unlink(tmp);
+		return -6;
+	}
+	return 0;
+}
+
+static inline int
+rw_bio_save_store_file(const struct rw_bio_face_store *st)
+{
+	if (st == NULL || !rw_bio_validate_path(RW_BIO_TEMPLATE_PATH)) {
+		return RW_BIO_FACE_ERR_PATH;
+	}
+	if (rw_bio_store_validate(st) != RW_BIO_FACE_OK) {
+		return RW_BIO_FACE_ERR_CORRUPT;
+	}
+	return (rw_bio_write_atomic_file(RW_BIO_TEMPLATE_PATH, st, sizeof(*st), 0600) == 0) ?
+	    RW_BIO_FACE_OK : RW_BIO_FACE_ERR_IO;
 }
 
 static inline int
@@ -86,19 +127,17 @@ rw_bio_write_mode_file(const char *mode_str)
 	    strcmp(mode_str, "ufp") != 0 && strcmp(mode_str, "face+ufp") != 0) {
 		return -2;
 	}
-	rw_bio_ensure_dir_mobile();
-	int fd = open(RW_BIO_MODE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (fd < 0) {
+	char line[24];
+	int n = snprintf(line, sizeof(line), "%s\n", mode_str);
+	if (n <= 0 || (size_t)n >= sizeof(line)) {
 		return -3;
 	}
-	(void)fchmod(fd, 0644);
-	if (geteuid() == 0) {
-		(void)fchown(fd, RW_BIO_MOBILE_UID, RW_BIO_MOBILE_GID);
+	if (rw_bio_write_atomic_file(RW_BIO_MODE_PATH, line, (size_t)n, 0644) != 0) {
+		return -3;
 	}
-	(void)write(fd, mode_str, strlen(mode_str));
-	(void)write(fd, "\n", 1);
-	(void)fsync(fd);
-	close(fd);
+#ifdef __APPLE__
+	(void)notify_post(RW_BIO_NOTIFY_CONFIG_CHANGED);
+#endif
 	return 0;
 }
 
@@ -199,6 +238,16 @@ rw_bio_capture_front_descs(int want_frames, struct rw_bio_face_desc *out_descs, 
 		fflush(stdout);
 	}
 
+	if (!rw_bio_validate_raw10_geom(info.width, info.height, info.stride)) {
+		if (verbose) {
+			printf("bio_cam: invalid front geometry %ux%u stride=%u\n",
+			    info.width, info.height, info.stride);
+		}
+		(void)ioctl(fd, CAMIOC_STOP);
+		close(fd);
+		return -1;
+	}
+
 	size_t payload_sz = (size_t)info.stride * info.height;
 	size_t frame_sz = sizeof(struct redwood_camera_frame) + payload_sz;
 	uint8_t *buf = (uint8_t *)malloc(frame_sz);
@@ -239,10 +288,12 @@ rw_bio_capture_front_descs(int want_frames, struct rw_bio_face_desc *out_descs, 
 		if (i < 3) {
 			uint64_t ysum = 0;
 			size_t ycnt = (size_t)yw * yh;
+			size_t ysamples = 0u;
 			for (size_t k = 0; k < ycnt; k += 4u) {
 				ysum += ybuf[k];
+				ysamples++;
 			}
-			double ym = ycnt > 0 ? ((double)ysum / (double)(ycnt / 4u)) : 0.0;
+			double ym = ysamples > 0u ? ((double)ysum / (double)ysamples) : 0.0;
 			if (cur_exp == 0) {
 				cur_exp = fhdr->exposure_lines > 0 ? fhdr->exposure_lines : 800u;
 				cur_gain = fhdr->gain > 0 ? fhdr->gain : (fhdr->gain_unity > 0 ? fhdr->gain_unity : 256u);
@@ -309,29 +360,24 @@ rw_bio_verify_face_inproc(float *best_score_out, uint32_t *strikes_out, uint32_t
 	}
 	struct rw_bio_face_desc descs[3];
 	int got = 0;
-	rw_bio_capture_front_descs(3, descs, &got, verbose);
-	bool matched = false;
-	float best = 0.0f;
-	for (int i = 0; i < got; i++) {
-		float s = 0.0f;
-		int mrc = rw_bio_store_verify(&st, &descs[i], RW_BIO_FACE_MATCH_THRESH, &s);
-		if (s > best) {
-			best = s;
-		}
-		if (mrc == RW_BIO_FACE_OK) {
-			matched = true;
-			break;
-		}
-		if (mrc == RW_BIO_FACE_ERR_LOCKOUT) {
-			break;
-		}
+	int cap_rc = rw_bio_capture_front_descs(3, descs, &got, verbose);
+	if (cap_rc != 0 || got <= 0) {
+		if (best_score_out) *best_score_out = 0.0f;
+		if (strikes_out) *strikes_out = st.failed_strikes;
+		if (locked_out) *locked_out = st.locked_out;
+		return RW_BIO_FACE_ERR_IO;
 	}
-	(void)rw_bio_save_store_file(&st);
+	float best = 0.0f;
+	bool dirty = false;
+	int vrc = rw_bio_store_verify_burst(&st, descs, (size_t)got,
+	    RW_BIO_FACE_MATCH_THRESH, &best, &dirty);
+	if (dirty) {
+		(void)rw_bio_save_store_file(&st);
+	}
 	if (best_score_out) *best_score_out = best;
 	if (strikes_out) *strikes_out = st.failed_strikes;
 	if (locked_out) *locked_out = st.locked_out;
-	if (matched) return RW_BIO_FACE_OK;
-	return st.locked_out ? RW_BIO_FACE_ERR_LOCKOUT : RW_BIO_FACE_ERR_NO_MATCH;
+	return vrc;
 }
 
 #endif /* REDWOOD_BIO_CAM_H */

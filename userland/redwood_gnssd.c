@@ -316,10 +316,21 @@ rw_gnssd_sim_fsm_on_tick_dr(struct rw_gnssd_sim_fsm *fsm, uint64_t now_mono_ms,
 			loc.vacc_m = ekf_out.vacc_m;
 			loc.speed_m_s = ekf_out.speed_m_s;
 			loc.course_deg = ekf_out.course_deg;
-			loc.utc_sec = fallback_wall_utc_sec;
-			if (fsm->last_utc_sec > 0.0 && loc.utc_sec <= fsm->last_utc_sec) {
-				loc.utc_sec = fsm->last_utc_sec + 0.001;
+			/*
+			 * Wave 21: Pre-NTP outdoor cold-boot tunnel DR timestamp progression.
+			 * If wall clock is un-synced (or behind satellite UTC), advance from last
+			 * satellite fix using monotonic elapsed time so CLLocation timestamps stay 1 Hz.
+			 */
+			double dr_utc = fallback_wall_utc_sec;
+			if (!isfinite(dr_utc) || dr_utc <= fsm->last_utc_sec) {
+				double dt_s = (now_mono_ms > fsm->last_fix_mono_ms) ?
+				    ((double)(now_mono_ms - fsm->last_fix_mono_ms) * 1e-3) : 0.001;
+				dr_utc = fsm->last_fix.utc_sec + dt_s;
 			}
+			if (fsm->last_utc_sec > 0.0 && dr_utc <= fsm->last_utc_sec) {
+				dr_utc = fsm->last_utc_sec + 0.001;
+			}
+			loc.utc_sec = dr_utc;
 			fsm->last_utc_sec = loc.utc_sec;
 			loc.baro_fused = ekf_out.baro_fused;
 			loc.dead_reckoning = true;
@@ -441,6 +452,52 @@ rw_gnssd_should_inject_xtra(uint16_t orbits_valid_hours, uint64_t last_inject_ms
 		return false;
 	}
 	return true;
+}
+
+/*
+ * Wave 21: Exact SM8750 mach_absolute_time tick-delta -> millisecond converter for IMU EKF.
+ * Avoids dividing 19.2 MHz ticks by 1e6 (which underestimated real dt by ~52x on SM8750).
+ */
+static inline uint64_t
+rw_gnssd_ticks_to_ms(uint64_t dt_ticks, uint32_t tb_numer, uint32_t tb_denom)
+{
+	if (dt_ticks == 0ULL || tb_numer == 0u || tb_denom == 0u) {
+		return 20ULL;
+	}
+	double ns = ((double)dt_ticks * (double)tb_numer) / (double)tb_denom;
+	if (!isfinite(ns) || ns <= 0.0) {
+		return 20ULL;
+	}
+	uint64_t dms = (uint64_t)(ns * 1e-6 + 0.5);
+	if (dms < 10ULL) dms = 10ULL;
+	if (dms > 200ULL) dms = 200ULL;
+	return dms;
+}
+
+/*
+ * Wave 21: Outdoor cold-start & MPSS SSR session recovery policy (rate-limited >= 5 s).
+ * Re-arms RW_GPS_IOC_START when QMI_LOC comes online late or restarts after an SSR,
+ * without ever flooding MPSS QRTR.
+ */
+#define RW_GNSSD_REARM_COOLDOWN_MS      5000ULL
+
+static inline bool
+rw_gnssd_should_rearm_session(bool loc_found, bool prev_loc_found, bool stage2_active,
+    uint64_t last_rearm_ms, uint64_t now_ms)
+{
+	if (!loc_found) {
+		return false;
+	}
+	if (!prev_loc_found) {
+		return true;
+	}
+	if (!stage2_active) {
+		if (last_rearm_ms == 0ULL || (now_ms >= last_rearm_ms &&
+		    (now_ms - last_rearm_ms) >= RW_GNSSD_REARM_COOLDOWN_MS)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /*
@@ -597,6 +654,7 @@ rw_gnssd_format_ro_diag(const struct redwood_gps_ioctl_status *gst, char *buf, s
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <signal.h>
@@ -912,6 +970,13 @@ main(int argc, char **argv)
 	uint64_t boot_ms = gnssd_mono_ms();
 	uint64_t last_xtra_ms = 0ULL;
 	uint64_t last_status_ms = 0ULL;
+	uint64_t last_rearm_ms = boot_ms;
+	mach_timebase_info_data_t tb_info = { .numer = 625u, .denom = 12u }; /* SM8750 19.2 MHz fallback */
+	(void)mach_timebase_info(&tb_info);
+	if (tb_info.numer == 0u || tb_info.denom == 0u) {
+		tb_info.numer = 625u;
+		tb_info.denom = 12u;
+	}
 	struct redwood_gps_ioctl_status gst;
 	memset(&gst, 0, sizeof(gst));
 	(void)ioctl(fd, RW_GPS_IOC_GET_STATUS, &gst);
@@ -959,16 +1024,25 @@ main(int argc, char **argv)
 		double wall_sec = (double)gnssd_wall_utc_ms() * 1e-3;
 
 		/* Periodically check kernel LOC status (2s while waiting for MPSS, 10s steady) */
-		uint64_t status_period = prev_loc_found ? 10000ULL : 2000ULL;
+		uint64_t status_period = (prev_loc_found && gst.stage2_active != 0u) ? 10000ULL : 2000ULL;
 		if (now_ms >= last_status_ms + status_period) {
 			last_status_ms = now_ms;
 			if (ioctl(fd, RW_GPS_IOC_GET_STATUS, &gst) == 0) {
 				bool now_loc = (gst.loc_found != 0u);
-				if (now_loc && !prev_loc_found) {
-					fprintf(stderr, "[redwood-gnssd] MPSS QMI_LOC came online -> injecting UTC/XTRA\n");
+				if (rw_gnssd_should_rearm_session(now_loc, prev_loc_found,
+				    gst.stage2_active != 0u, last_rearm_ms, now_ms)) {
+					last_rearm_ms = now_ms;
+					fprintf(stderr, "[redwood-gnssd] MPSS QMI_LOC online/rearm -> injecting UTC/XTRA & START\n");
 					gnssd_inject_utc_now(fd);
 					(void)ioctl(fd, RW_GPS_IOC_QUERY_ORBITS_VALID);
 					gnssd_try_inject_xtra(fd, xtra_path, now_ms, &last_xtra_ms);
+					memset(&scfg, 0, sizeof(scfg));
+					scfg.session_id = 1u;
+					scfg.reserved[0] = cur_duty_acc;
+					scfg.op_mode = op_mode;
+					scfg.nmea_mask = RW_GNSSD_NMEA_MULTICONST_MASK;
+					scfg.min_interval_ms = cur_duty_interval;
+					(void)ioctl(fd, RW_GPS_IOC_START, &scfg);
 				}
 				prev_loc_found = now_loc;
 			}
@@ -1002,10 +1076,7 @@ main(int argc, char **argv)
 					double az = (double)sev.v2 * (RW_EKF_GRAVITY_MPS2 / 1000.0);
 					if (last_imu_ts > 0ULL && sev.timestamp_abs > last_imu_ts) {
 						uint64_t dt_ticks = sev.timestamp_abs - last_imu_ts;
-						/* Approximate 19.2 MHz or ns delta bounded to [10, 200] ms */
-						uint64_t dms = (dt_ticks > 1000000ULL) ? (dt_ticks / 1000000ULL) : 20ULL;
-						if (dms < 10ULL) dms = 10ULL;
-						if (dms > 200ULL) dms = 200ULL;
+						uint64_t dms = rw_gnssd_ticks_to_ms(dt_ticks, tb_info.numer, tb_info.denom);
 						sample_ms = (fsm.ekf.last_predict_ms > 0ULL) ?
 						    (fsm.ekf.last_predict_ms + dms) : now_ms;
 					} else {

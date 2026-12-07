@@ -654,4 +654,123 @@ rw_bio_la_policy_decide(const struct rw_bio_la_policy_input *in)
 	return RW_BIO_LA_ALLOW_LOCAL;
 }
 
+/* =========================================================================
+ * Wave 21: Zero-Poll Event-Driven SpringBoard AFU Watcher State Machine
+ *   - ZERO background threads, ZERO usleep() timers, ZERO wakeups/sec when
+ *     mode == off OR lockscreen_opt_in == false (os_observers_active == 0).
+ *   - Dynamically arms OS Darwin notify observers ONLY under double opt-in,
+ *     and cancels them immediately on disarm so idle power stays untouched.
+ * ========================================================================= */
+
+#ifndef RW_BIO_NOTIFY_CONFIG_CHANGED
+#define RW_BIO_NOTIFY_CONFIG_CHANGED "com.redwood.bio.config_changed"
+#endif
+#define RW_BIO_NOTIFY_SB_LOCKSTATE   "com.apple.springboard.lockstate"
+#define RW_BIO_NOTIFY_SB_BLANKED     "com.apple.springboard.hasBlankedScreen"
+#define RW_BIO_NOTIFY_KEYBAG_LOCK    "com.apple.mobile.keybagd.lock_status"
+
+enum rw_bio_sb_watch_action {
+	RW_BIO_SB_ACT_NOOP   = 0,
+	RW_BIO_SB_ACT_ARM    = 1, /* register OS lock/blank/keybag notify observers */
+	RW_BIO_SB_ACT_DISARM = 2, /* cancel OS notify observers -> 0 wakeups/sec */
+};
+
+struct rw_bio_sb_watcher_state {
+	bool     os_observers_armed;
+	bool     eval_inflight;
+	bool     bfu_logged_this_wake;
+	bool     screen_blanked;
+	bool     ui_locked;
+	uint32_t os_observers_active; /* 0 when mode=off or lockscreen=off */
+	uint32_t idle_poll_hz;        /* HARD INVARIANT: always 0 (strictly event-driven) */
+	uint64_t last_fail_ms;
+	uint32_t eval_starts;
+	uint32_t eval_skips_off;
+	uint32_t eval_skips_blank;
+	uint32_t eval_skips_inflight;
+};
+
+static inline void
+rw_bio_sb_watcher_init(struct rw_bio_sb_watcher_state *ws)
+{
+	if (ws == NULL) return;
+	memset(ws, 0, sizeof(*ws));
+	ws->idle_poll_hz = 0u;
+}
+
+static inline enum rw_bio_sb_watch_action
+rw_bio_sb_watcher_reconcile(struct rw_bio_sb_watcher_state *ws, int mode_kind, bool lockscreen_opt_in)
+{
+	if (ws == NULL) return RW_BIO_SB_ACT_NOOP;
+	ws->idle_poll_hz = 0u;
+	bool want_arm = (mode_kind > 0 && lockscreen_opt_in);
+	if (want_arm && !ws->os_observers_armed) {
+		ws->os_observers_armed = true;
+		ws->os_observers_active = 3u;
+		return RW_BIO_SB_ACT_ARM;
+	}
+	if (!want_arm && ws->os_observers_armed) {
+		ws->os_observers_armed = false;
+		ws->os_observers_active = 0u;
+		ws->bfu_logged_this_wake = false;
+		return RW_BIO_SB_ACT_DISARM;
+	}
+	if (!want_arm) {
+		ws->os_observers_active = 0u;
+		ws->bfu_logged_this_wake = false;
+	}
+	return RW_BIO_SB_ACT_NOOP;
+}
+
+static inline void
+rw_bio_sb_watcher_on_display_state(struct rw_bio_sb_watcher_state *ws, bool screen_blanked, bool ui_locked)
+{
+	if (ws == NULL) return;
+	ws->screen_blanked = screen_blanked;
+	ws->ui_locked = ui_locked;
+	if (screen_blanked || !ui_locked) {
+		ws->bfu_logged_this_wake = false;
+	}
+}
+
+static inline enum rw_bio_ls_decision
+rw_bio_sb_watcher_try_begin_eval(struct rw_bio_sb_watcher_state *ws,
+    const struct rw_bio_ls_gate_input *in)
+{
+	if (ws == NULL || in == NULL) {
+		return RW_BIO_LS_OFF;
+	}
+	if (!ws->os_observers_armed || in->mode_kind <= 0 || !in->lockscreen_opt_in) {
+		ws->eval_skips_off++;
+		return RW_BIO_LS_OFF;
+	}
+	if (!in->screen_is_on || ws->screen_blanked) {
+		ws->eval_skips_blank++;
+		ws->bfu_logged_this_wake = false;
+		return RW_BIO_LS_DENY_SCREEN_OFF;
+	}
+	if (ws->eval_inflight) {
+		ws->eval_skips_inflight++;
+		return RW_BIO_LS_DENY_COOLDOWN;
+	}
+	enum rw_bio_ls_decision dec = rw_bio_lockscreen_gate_decide(in);
+	if (dec == RW_BIO_LS_ALLOW_AFU) {
+		ws->eval_inflight = true;
+		ws->eval_starts++;
+	}
+	return dec;
+}
+
+static inline void
+rw_bio_sb_watcher_finish_eval(struct rw_bio_sb_watcher_state *ws, bool succeeded, uint64_t now_ms)
+{
+	if (ws == NULL) return;
+	ws->eval_inflight = false;
+	if (!succeeded) {
+		ws->last_fail_ms = now_ms;
+	} else {
+		ws->bfu_logged_this_wake = false;
+	}
+}
+
 #endif /* REDWOOD_BIO_UI_GEOM_H */

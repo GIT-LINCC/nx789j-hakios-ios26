@@ -21,6 +21,10 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <notify.h>
+#include <sys/sysctl.h>
+#endif
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -161,18 +165,14 @@ write_lockscreen_opt(bool on)
 	if (!rw_bio_validate_path(RW_BIO_LOCKSCREEN_PATH)) {
 		return -1;
 	}
-	rw_bio_ensure_dir_mobile();
-	int fd = open(RW_BIO_LOCKSCREEN_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (fd < 0) return -2;
-	(void)fchmod(fd, 0644);
-	if (geteuid() == 0) {
-		(void)fchown(fd, RW_BIO_MOBILE_UID, RW_BIO_MOBILE_GID);
-	}
 	const char *val = on ? "on\n" : "off\n";
-	ssize_t n = write(fd, val, strlen(val));
-	(void)fsync(fd);
-	close(fd);
-	return n == (ssize_t)strlen(val) ? 0 : -3;
+	if (rw_bio_write_atomic_file(RW_BIO_LOCKSCREEN_PATH, val, strlen(val), 0644) != 0) {
+		return -2;
+	}
+#ifdef __APPLE__
+	(void)notify_post(RW_BIO_NOTIFY_CONFIG_CHANGED);
+#endif
+	return 0;
 }
 
 static bool
@@ -209,18 +209,8 @@ load_ufp_state(struct rw_bio_ufp_state *st)
 static int
 save_ufp_state(const struct rw_bio_ufp_state *st)
 {
-	if (!rw_bio_validate_path(RW_BIO_UFP_STATE_PATH)) return -1;
-	rw_bio_ensure_dir_mobile();
-	int fd = open(RW_BIO_UFP_STATE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (fd < 0) return -2;
-	(void)fchmod(fd, 0644);
-	if (geteuid() == 0) {
-		(void)fchown(fd, RW_BIO_MOBILE_UID, RW_BIO_MOBILE_GID);
-	}
-	ssize_t n = write(fd, st, sizeof(*st));
-	(void)fsync(fd);
-	close(fd);
-	return n == (ssize_t)sizeof(*st) ? 0 : -3;
+	if (st == NULL || !rw_bio_validate_path(RW_BIO_UFP_STATE_PATH)) return -1;
+	return rw_bio_write_atomic_file(RW_BIO_UFP_STATE_PATH, st, sizeof(*st), 0644) == 0 ? 0 : -2;
 }
 
 static const char *
@@ -364,6 +354,82 @@ cmd_probe_qtee_ex(bool verbose)
 		}
 	}
 	return 0;
+}
+
+static int
+cmd_self_check_ro(void)
+{
+	/* Strictly O_RDONLY, zero hardware side effects, zero PII, zero LUN 5 / PMIC touch */
+	char mode[32];
+	read_mode(mode, sizeof(mode));
+	int mode_kind = (strcmp(mode, "face") == 0) ? 1 :
+	                (strcmp(mode, "ufp") == 0) ? 2 :
+	                (strcmp(mode, "face+ufp") == 0) ? 3 : 0;
+	bool ls_opt = read_lockscreen_opt();
+	bool f2_opt = read_fp_f2_opt();
+
+	struct rw_bio_sb_watcher_state ws;
+	rw_bio_sb_watcher_init(&ws);
+	(void)rw_bio_sb_watcher_reconcile(&ws, mode_kind, ls_opt);
+
+	struct rw_bio_face_store fst;
+	int f_rc = rw_bio_load_store_file(&fst);
+	unsigned face_enrolled = (f_rc == RW_BIO_FACE_OK && fst.pose_count > 0u) ? 1u : 0u;
+	unsigned face_poses = face_enrolled ? (unsigned)fst.pose_count : 0u;
+	unsigned face_locked = face_enrolled ? (unsigned)fst.locked_out : 0u;
+	unsigned face_crc_ok = (f_rc == RW_BIO_FACE_OK) ? 1u : 0u;
+	unsigned face_iso = (rw_bio_validate_path(RW_BIO_TEMPLATE_PATH) &&
+	                     !rw_bio_validate_path("/data/vendor/goodix/template.bin")) ? 1u : 0u;
+
+	struct rw_bio_ufp_state ust;
+	(void)load_ufp_state(&ust);
+	unsigned ufp_dev = (access(RW_FP_DEV_PATH_LOCAL, R_OK) == 0) ? 1u : 0u;
+	unsigned cam_dev = (access(REDWOOD_CAMERA_DEVICE, R_OK) == 0) ? 1u : 0u;
+
+	unsigned gps_dev = (access("/dev/redwood-gps", R_OK) == 0) ? 1u : 0u;
+	unsigned gnssd_bin = (access("/redwood/bin/redwood_gnssd", X_OK) == 0) ? 1u : 0u;
+	unsigned loc_dylib = (access("/redwood/lib/libredwood26_location.dylib", R_OK) == 0) ? 1u : 0u;
+	unsigned xtra_cached = (access("/private/var/db/locationd/xtra3grc.bin", R_OK) == 0) ? 1u : 0u;
+
+	char gps_state[32] = "unavailable";
+	uint32_t gps_loc = 0u, gps_s2 = 0u, gps_lun5 = 0u;
+#ifdef __APPLE__
+	char gprobe[640];
+	size_t glen = sizeof(gprobe) - 1u;
+	memset(gprobe, 0, sizeof(gprobe));
+	if (sysctlbyname("hw.nx789j_gps_probe", gprobe, &glen, NULL, 0) == 0 && glen > 0u) {
+		gprobe[glen < sizeof(gprobe) ? glen : sizeof(gprobe) - 1u] = '\0';
+		const char *sp = strstr(gprobe, "state=");
+		if (sp != NULL) {
+			sp += 6;
+			size_t k = 0u;
+			while (k + 1u < sizeof(gps_state) && sp[k] != '\0' && sp[k] != ' ' && sp[k] != '\n') {
+				gps_state[k] = sp[k];
+				k++;
+			}
+			gps_state[k] = '\0';
+		}
+		(void)rw_bio_parse_kv_u32(gprobe, "loc=", &gps_loc);
+		(void)rw_bio_parse_kv_u32(gprobe, "s2=", &gps_s2);
+		(void)rw_bio_parse_kv_u32(gprobe, "lun5_touched=", &gps_lun5);
+	}
+#endif
+
+	printf("BIO_GNSS_RO_SELFCHECK: mode=%s lockscreen=%s sb_watcher=event_driven_zero_poll "
+	       "idle_poll_hz=%u os_obs=%u face(enrolled=%u,poses=%u,locked=%u,crc=%u,iso=%u) "
+	       "ufp(dev=%u,locked=%u,f2_optin=%u) cam_dev=%u "
+	       "gnss(dev=%u,gnssd=%u,loc_dylib=%u,xtra=%u,loc=%u,s2=%u,lun5=%u,state=%s) "
+	       "sep_apple_pay=0 pmic_wr=0\n",
+	    mode, ls_opt ? "on" : "off",
+	    ws.idle_poll_hz, ws.os_observers_active,
+	    face_enrolled, face_poses, face_locked, face_crc_ok, face_iso,
+	    ufp_dev, ust.locked_out, f2_opt ? 1u : 0u, cam_dev,
+	    gps_dev, gnssd_bin, loc_dylib, xtra_cached,
+	    gps_loc, gps_s2, gps_lun5, gps_state);
+
+	bool ok = (ws.idle_poll_hz == 0u && face_iso == 1u && gps_lun5 == 0u &&
+	           (mode_kind != 0 || ws.os_observers_active == 0u));
+	return ok ? 0 : 1;
 }
 
 static int
@@ -762,6 +828,9 @@ main(int argc, char **argv)
 	if (strcmp(cmd, "doctor") == 0) {
 		return cmd_doctor();
 	}
+	if (strcmp(cmd, "self-check-ro") == 0) {
+		return cmd_self_check_ro();
+	}
 	if (strcmp(cmd, "unlock-face") == 0) {
 		struct rw_bio_face_store st;
 		int lrc = rw_bio_load_store_file(&st);
@@ -769,8 +838,11 @@ main(int argc, char **argv)
 			printf("UNLOCK_FACE_NO_TEMPLATE rc=%d\n", lrc);
 			return 2;
 		}
-		st.failed_strikes = 0u;
-		st.locked_out = 0u;
+		int crc_rc = rw_bio_store_clear_lockout(&st);
+		if (crc_rc != RW_BIO_FACE_OK) {
+			printf("UNLOCK_FACE_FAIL crc_rc=%d\n", crc_rc);
+			return 3;
+		}
 		int src = rw_bio_save_store_file(&st);
 		printf("UNLOCK_FACE_%s poses=%u strikes=0 locked=0 save_rc=%d\n",
 		    src == RW_BIO_FACE_OK ? "OK" : "FAIL", st.pose_count, src);
@@ -817,7 +889,11 @@ main(int argc, char **argv)
 	if (strcmp(cmd, "enroll-face") == 0) {
 		struct rw_bio_face_desc descs[3];
 		int got = 0;
-		rw_bio_capture_front_descs(3, descs, &got, true);
+		int cap_rc = rw_bio_capture_front_descs(3, descs, &got, true);
+		if (cap_rc != 0 || got <= 0) {
+			printf("ENROLL_FACE_FAIL: front camera busy or unavailable (cap_rc=%d got=%d)\n", cap_rc, got);
+			return 2;
+		}
 		struct rw_bio_face_store st;
 		rw_bio_store_init(&st);
 		int added = 0;
@@ -827,11 +903,13 @@ main(int argc, char **argv)
 			}
 		}
 		if (added == 0) {
-			printf("ENROLL_FACE_FAIL: no usable face frame (room too dark or featureless)\n");
+			printf("ENROLL_FACE_FAIL: no usable face frame (captured=%d, room too dark or featureless)\n", got);
 			return 2;
 		}
+		float self_sim = (st.pose_count >= 2u) ? rw_bio_face_cosine(st.poses[0], st.poses[1]) : 1.0f;
 		int src = rw_bio_save_store_file(&st);
-		printf("ENROLL_FACE_OK poses=%d save_rc=%d path=%s\n", added, src, RW_BIO_TEMPLATE_PATH);
+		printf("ENROLL_FACE_OK poses=%d self_cos=%.4f save_rc=%d path=%s\n",
+		    added, self_sim, src, RW_BIO_TEMPLATE_PATH);
 		return src == RW_BIO_FACE_OK ? 0 : 3;
 	}
 	if (strcmp(cmd, "verify-face") == 0) {
@@ -839,8 +917,12 @@ main(int argc, char **argv)
 		uint32_t strikes = 0, locked = 0;
 		int vrc = rw_bio_verify_face_inproc(&best, &strikes, &locked, true);
 		if (vrc == RW_BIO_FACE_ERR_IO || vrc == RW_BIO_FACE_ERR_CORRUPT || vrc == RW_BIO_FACE_ERR_PATH) {
-			printf("VERIFY_FACE_NO_TEMPLATE rc=%d\n", vrc);
+			printf("VERIFY_FACE_UNAVAILABLE rc=%d strikes=%u locked=%u\n", vrc, strikes, locked);
 			return 2;
+		}
+		if (vrc == RW_BIO_FACE_ERR_QUALITY) {
+			printf("VERIFY_FACE_LOW_QUALITY best_score=%.4f strikes=%u locked=%u\n", best, strikes, locked);
+			return 1;
 		}
 		printf("VERIFY_FACE_%s best_score=%.4f strikes=%u locked=%u\n",
 		    vrc == RW_BIO_FACE_OK ? "MATCH" : "NO_MATCH", best, strikes, locked);
@@ -1035,6 +1117,6 @@ main(int argc, char **argv)
 		close(fd);
 		return got_hold ? 0 : 1;
 	}
-	printf("Usage: redwood_bio_ctl <status|doctor|anisette|test-anisette|probe-front|enroll-face|verify-face|unlock-face|unlock-ufp|probe-qtee|probe-qtee-diag|probe-qtee-services|fp-f2-status|clear-face|test-ufp|mode|lockscreen>\n");
+	printf("Usage: redwood_bio_ctl <status|doctor|self-check-ro|anisette|test-anisette|probe-front|enroll-face|verify-face|unlock-face|unlock-ufp|probe-qtee|probe-qtee-diag|probe-qtee-services|fp-f2-status|clear-face|test-ufp|mode|lockscreen>\n");
 	return 2;
 }

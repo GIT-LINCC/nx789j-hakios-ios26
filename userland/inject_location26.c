@@ -1485,7 +1485,7 @@ rw_active_mgr_count_locked(void)
 {
 	unsigned n = 0u;
 	for (unsigned i = 0u; i < RW_MAX_HEADING_MANAGERS; i++) {
-		if (g_mgrs[i].mgr_key != 0u) {
+		if (g_mgrs[i].mgr_key != 0u && !g_mgrs[i].native_seen) {
 			n++;
 		}
 	}
@@ -1980,6 +1980,7 @@ rw_on_client_event_heading(id self, SEL cmd, id evt)
 			break;
 		}
 	}
+	rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
 	os_unfair_lock_unlock(&g_loc_lock);
 
 	if (g_orig_on_client_heading != NULL) {

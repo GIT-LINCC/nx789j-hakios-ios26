@@ -1450,7 +1450,8 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         assert r.returncode == 0, f"verify_bio_gnss_live offline-fixture all failed: {r.stdout}\n{r.stderr}"
         verdict = json.loads(r.stdout)
         assert verdict["verdict"] == "PASS" and verdict["checks_failed"] == 0 and verdict["readonly"] is True
-        assert len(verdict["negative_guards"]) == 9 and all(v == "CAUGHT" for v in verdict["negative_guards"].values())
+        assert len(verdict["negative_guards"]) == 10 and all(v == "CAUGHT" for v in verdict["negative_guards"].values())
+        assert verdict["negative_guards"]["tamper_bio_mode_off_polling"] == "CAUGHT"
         assert verdict["profiles"]["v58w13-live-baseline"]["verdict"] == "PASS"
         assert verdict["profiles"]["v58w14-live-baseline"]["verdict"] == "PASS"
         assert verdict["profiles"]["qtee-client-env-ok"]["verdict"] == "PASS"

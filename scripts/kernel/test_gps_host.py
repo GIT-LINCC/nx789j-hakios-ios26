@@ -949,6 +949,27 @@ static void test_wave16_v58w7_live_online_promotion_and_ro_diag(void) {
     printf("WAVE16_GPS_ONLINE_PROMOTE_PASS\n");
 }
 
+static void test_wave21_mpss_ssr_qrtr_rebind(void) {
+    struct rw_gps_probe_state st;
+    rw_gps_state_reset(&st);
+    rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_LOC, 0x0002u, 0u, 120u);
+    assert(st.loc_found && st.loc_node == 0u && st.loc_port == 120u);
+    st.stage2_active = true;
+    st.xtra_inflight = true;
+    st.xtra_sent_ms = 5000ULL;
+
+    /* Identical duplicate announcement must stay 100% idempotent */
+    rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_LOC, 0x0002u, 0u, 120u);
+    assert(st.loc_port == 120u && st.stage2_active && st.xtra_inflight);
+
+    /* MPSS SSR re-announcement on a new port must rebind & clear stale inflight/stage2 */
+    rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_LOC, 0x0002u, 0u, 148u);
+    assert(st.loc_found && st.loc_node == 0u && st.loc_port == 148u);
+    assert(!st.stage2_active && !st.xtra_inflight && st.xtra_sent_ms == 0ULL);
+    assert(!st.lun5_touched);
+    printf("WAVE21_GPS_SSR_REBIND_PASS\n");
+}
+
 int main(void) {
     test_bidirectional_ieee754();
     test_all_qmi_loc_wire_encoders();
@@ -956,6 +977,7 @@ int main(void) {
     test_wave6_ttff_agnss_watchdog_and_per_pid_ring();
     test_wave13_qmi_loc_50k_wire_fuzz();
     test_wave16_v58w7_live_online_promotion_and_ro_diag();
+    test_wave21_mpss_ssr_qrtr_rebind();
     printf("GPS_KERNEL_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -1640,12 +1662,56 @@ static void test_wave11_ekf_50k_spd_fuzz(void) {
            gnss_ok, ekf.tunnel_exit_count, ekf.nis_rejections, zupt_hits, baro_steps, ekf.reanchor_count);
 }
 
+static void test_wave21_gnssd_outdoor_readiness(void) {
+    /* 1. Exact SM8750 19.2 MHz (numer=625, denom=12) & Apple 24 MHz (125, 3) IMU tick delta conversion */
+    assert(rw_gnssd_ticks_to_ms(384000ULL, 625u, 12u) == 20ULL);   /* 20 ms @ 19.2 MHz */
+    assert(rw_gnssd_ticks_to_ms(1920000ULL, 625u, 12u) == 100ULL); /* 100 ms @ 19.2 MHz */
+    assert(rw_gnssd_ticks_to_ms(480000ULL, 125u, 3u) == 20ULL);    /* 20 ms @ 24 MHz */
+    assert(rw_gnssd_ticks_to_ms(2400000ULL, 125u, 3u) == 100ULL);  /* 100 ms @ 24 MHz */
+    assert(rw_gnssd_ticks_to_ms(50000ULL, 625u, 12u) == 10ULL);    /* min clamp 10 ms */
+    assert(rw_gnssd_ticks_to_ms(9600000ULL, 625u, 12u) == 200ULL); /* max clamp 200 ms */
+    assert(rw_gnssd_ticks_to_ms(0ULL, 625u, 12u) == 20ULL);        /* zero safe fallback */
+    assert(rw_gnssd_ticks_to_ms(1000ULL, 0u, 0u) == 20ULL);        /* zero denom safe fallback */
+
+    /* 2. Cold-boot & MPSS SSR outdoor session re-arm policy (rate-limited >= 5 s) */
+    assert(!rw_gnssd_should_rearm_session(false, false, false, 0ULL, 1000ULL));
+    assert(rw_gnssd_should_rearm_session(true, false, false, 1000ULL, 2000ULL));   /* late MPSS bind */
+    assert(!rw_gnssd_should_rearm_session(true, true, true, 2000ULL, 10000ULL));   /* steady active */
+    assert(!rw_gnssd_should_rearm_session(true, true, false, 10000ULL, 12000ULL)); /* <5s cooldown */
+    assert(rw_gnssd_should_rearm_session(true, true, false, 10000ULL, 15000ULL));  /* SSR re-arm */
+
+    /* 3. Pre-NTP cold-boot tunnel DR monotonic 1 Hz timestamp progression */
+    struct rw_gnssd_sim_fsm fsm;
+    struct rw_gnssd_location gloc, dr1, dr2;
+    struct redwood_gps_event kev;
+    rw_gnssd_sim_fsm_init(&fsm);
+    memset(&kev, 0, sizeof(kev));
+    kev.magic = RW_GPS_EVENT_MAGIC;
+    kev.version = RW_GPS_EVENT_VERSION;
+    kev.type = RW_GPS_EVENT_TYPE_POSITION;
+    kev.session_status = RW_GPS_SESS_SUCCESS;
+    kev.valid_mask = RW_GPS_POS_VALID_LAT | RW_GPS_POS_VALID_LON | RW_GPS_POS_VALID_HOR_UNC | RW_GPS_POS_VALID_UTC;
+    kev.lat_e7 = 312304160LL;
+    kev.lon_e7 = 1214737010LL;
+    kev.hor_unc_mm = 3000;
+    kev.utc_ms = 1796600000000ULL; /* satellite UTC (2026) while wall clock is pre-NTP (1970) */
+    assert(rw_gnssd_sim_fsm_on_event(&fsm, &kev, 10000ULL, 100.0, &gloc) == RW_GNSSD_ACT_START_AND_PUSH);
+    assert(fabs(gloc.utc_sec - 1796600000.0) < 0.01);
+    assert(rw_gnssd_sim_fsm_on_imu(&fsm, 0.0, 0.0, RW_EKF_GRAVITY_MPS2, true, 0.0, 0.0, 0.0, 12000ULL));
+    assert(rw_gnssd_sim_fsm_on_tick_dr(&fsm, 12000ULL, 102.0, &dr1) == RW_GNSSD_ACT_PUSH);
+    assert(fabs(dr1.utc_sec - 1796600002.0) < 0.05);
+    assert(rw_gnssd_sim_fsm_on_tick_dr(&fsm, 13000ULL, 103.0, &dr2) == RW_GNSSD_ACT_PUSH);
+    assert(fabs(dr2.utc_sec - 1796600003.0) < 0.05 && dr2.utc_sec > dr1.utc_sec + 0.9);
+    printf("WAVE21_GNSSD_OUTDOOR_READINESS_PASS\n");
+}
+
 int main(void) {
     test_hybrid_fusion_and_gnssd();
     test_wave2_dual_freq_multiconst_and_imu_baro_ekf();
     test_wave6_ekf_drift_suppression_and_gnssd_power();
     test_wave10_urban_canyon_cn0_and_tunnel_exit_ekf();
     test_wave11_ekf_50k_spd_fuzz();
+    test_wave21_gnssd_outdoor_readiness();
     printf("GPS_USERLAND_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -1966,8 +2032,11 @@ def check_static_invariants() -> None:
     assert "st->lun5_touched = false;" in src_c
     assert "void\nredwood_gps_quiesce(void)" in src_c
     assert '"redwood-gps"' in src_c
+    assert "(fflag & FWRITE) == 0" in src_c, "mutating gps_dev_ioctl commands must enforce FWRITE permission"
     assert "lck_mtx_lock(&gps_lock);\n\tval = g_gps_ctrl_mode;\n\tlck_mtx_unlock(&gps_lock);" in src_c
-    print("  PASS: 0 FP types, 0 __uint128_t, 0 UFS/LUN5/heap/MMIO calls, /dev/redwood-gps + read-only probe + lockless quiesce + locked ctrl read")
+    loc_src = INJECT_LOC_C.read_text(encoding="utf-8")
+    assert "!g_mgrs[i].native_seen" in loc_src, "compass reader must stop polling once native locationd heading arrives"
+    print("  PASS: 0 FP types, 0 __uint128_t, 0 UFS/LUN5/heap/MMIO calls, FWRITE gate, /dev/redwood-gps + read-only probe + lockless quiesce + locked ctrl read")
 
 
 def pick_host_cc() -> str | None:
@@ -2002,7 +2071,11 @@ def pick_host_compilers() -> list[tuple[str, str]]:
 
 def run_tsan_binary(exe: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
-    if run.returncode != 0 and "FATAL: ThreadSanitizer: unexpected memory mapping" in (run.stderr + run.stdout):
+    comb = (run.stderr or "") + (run.stdout or "")
+    if run.returncode != 0 and (
+        "FATAL: ThreadSanitizer: unexpected memory mapping" in comb
+        or (run.returncode == -11 and not comb.strip())
+    ):
         setarch = shutil.which("setarch")
         if setarch:
             arch = os.uname().machine if hasattr(os, "uname") else "x86_64"
