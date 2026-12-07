@@ -1324,6 +1324,9 @@ STATIC DUALBOOT_HANDOFF          mLastHandoff;
 STATIC DUALBOOT_PREFLIGHT_STATUS mLastPreflight;
 STATIC DUALBOOT_GPT_SLOT_META    mLastSlotMeta;
 STATIC BOOLEAN                   mHaveLastSlotMeta = FALSE;
+STATIC DUALBOOT_TELEMETRY        mLastTelem;
+STATIC BOOLEAN                   mLastRamoopsValid = FALSE;
+STATIC UINT8                     mLastDiagSev      = DB_DIAG_SEV_NONE;
 
 STATIC BOOLEAN PollKeyRaw (OUT EFI_INPUT_KEY *KeyOut) {
   if (gST && gST->ConIn && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, KeyOut))) return TRUE;
@@ -1510,6 +1513,36 @@ STATIC BOOLEAN CaptureMemMapSummaryRo (
   return FALSE;
 }
 
+STATIC VOID CaptureHwAuditRo (
+  IN  CONST VISOR_UI_CTX    *Ui,
+  OUT DUALBOOT_HW_AUDIT     *Out
+  )
+{
+  if (Out == NULL) return;
+  ZeroMem (Out, sizeof (*Out));
+  Out->Valid             = TRUE;
+  Out->CurrentEl         = READ_SYSREG (CurrentEL) >> 2;
+  Out->SctlrEl1          = READ_SYSREG (SCTLR_EL1);
+  Out->FbWidth           = (Ui != NULL) ? Ui->Width : 0U;
+  Out->FbHeight          = (Ui != NULL) ? Ui->Height : 0U;
+  Out->DpuReady          = (Ui != NULL) ? Ui->Dpu.Ready : FALSE;
+  Out->DpuHz             = (Ui != NULL) ? Ui->Dpu.MeasuredHz : 0U;
+  Out->DpuBufWc          = (Ui != NULL) ? Ui->Dpu.BufIsWc : FALSE;
+  Out->TouchReady        = (Ui != NULL) ? Ui->TouchReady : FALSE;
+  Out->BattValid         = mLastTelem.BattValid;
+  Out->BattSocPct        = mLastTelem.BattSocPct;
+  Out->BattMv            = mLastTelem.BattMv;
+  Out->ChgrProbed        = mLastTelem.ChgrProbed;
+  Out->ChgrState         = mLastTelem.ChgrState;
+  Out->GicdOk            = (NxPaMapped (DUALBOOT_GICD_BASE) &&
+                            (*(volatile UINT32 *)(UINTN)(DUALBOOT_GICD_BASE + 4ULL) != 0xFFFFFFFFU));
+  Out->GicrBase          = FindCurrentCpuGicrBase ();
+  Out->SmmuSid60Restored = !mSmmuModified;
+  Out->RamoopsValid      = mLastRamoopsValid;
+  Out->DiagSeverity      = mLastDiagSev;
+  Out->BuildAbiRev       = DUALBOOT_BUILD_ABI_REV;
+}
+
 STATIC VOID ShowPreflightDetailModal (
   IN OUT VISOR_UI_CTX       *Ui,
   IN     UINT32             Page,
@@ -1519,12 +1552,14 @@ STATIC VOID ShowPreflightDetailModal (
   OUT    BOOLEAN            *HasPendingEv
   )
 {
-  /* Strictly zero-write, zero-persistent-heap 2-page read-only detail modal:
+  /* Strictly zero-write, zero-persistent-heap 3-page read-only detail modal:
    *   Page 0: 0xA75FF800 Handoff + LUN 4 GPT Slot A/B & vendor_boot_a
-   *   Page 1: Live UEFI GetMemoryMap() + <4 GiB LowDMA (128 MiB) & target window audit */
+   *   Page 1: Live UEFI GetMemoryMap() + <4 GiB LowDMA (128 MiB) & target window audit
+   *   Page 2: Live Hardware & Build Fingerprints (EL1/DPU/GT9916/SMEM/SPMI/GICv3/SMMU/ABI) */
   CONST DUALBOOT_HANDOFF    *HPtr = mLastPreflight.HandoffMapped ? &mLastHandoff : NULL;
-  DUALBOOT_PREFLIGHT_DETAIL  Pages[2];
+  DUALBOOT_PREFLIGHT_DETAIL  Pages[3];
   DUALBOOT_MEMMAP_SUMMARY    MemSum;
+  DUALBOOT_HW_AUDIT          HwAudit;
 
   DualBootFormatPreflightDetailRo (
     HPtr,
@@ -1534,9 +1569,11 @@ STATIC VOID ShowPreflightDetailModal (
     );
   (VOID)CaptureMemMapSummaryRo (HPtr, &MemSum);
   DualBootFormatMemMapDetailRo (&MemSum, &Pages[1]);
+  CaptureHwAuditRo (Ui, &HwAudit);
+  DualBootFormatHwAuditDetailRo (&HwAudit, &Pages[2]);
 
   UINT32  CurPage   = 0U;
-  CONST UINT32 PageCount = 2U;
+  CONST UINT32 PageCount = 3U;
 
   VisorUiRenderPreflightModal (
     Ui,
@@ -1931,6 +1968,9 @@ VOID XnuLoaderMain (VOID) {
   Telem.ChgrProbed = ReadChgrStateRo (&Telem.ChgrState);
   DualBootFinalizeDiagSummary (&Diag, &Telem, NULL);
   DualBootFormatLogViewHeader (&Diag, &mDiagLogView);
+  CopyMem (&mLastTelem, &Telem, sizeof (Telem));
+  mLastRamoopsValid = Diag.RamoopsValid;
+  mLastDiagSev      = Diag.Severity;
 
   CHAR8 PillBuf[96];
   DualBootFormatTelemetryPill (&Telem, PillBuf, (UINT32)sizeof (PillBuf));
@@ -1992,6 +2032,9 @@ VOID XnuLoaderMain (VOID) {
     DualBootFormatTelemetryPill (&Telem, PillBuf, (UINT32)sizeof (PillBuf));
     DualBootFinalizeDiagSummary (&Diag, &Telem, &SlotMeta);
     DualBootFormatLogViewHeader (&Diag, &mDiagLogView);
+    CopyMem (&mLastTelem, &Telem, sizeof (Telem));
+    mLastRamoopsValid = Diag.RamoopsValid;
+    mLastDiagSev      = Diag.Severity;
     VisorUiSetPreflight (&Ui, Preflight.DirectReady, Preflight.Line1, Preflight.Line2);
     VisorUiSetDiagBadge (&Ui, Diag.Severity, Diag.BadgeText, FALSE);
     VisorUiSetTelemetry (&Ui, PillBuf, NULL, NULL, TRUE);
@@ -2046,6 +2089,7 @@ VOID XnuLoaderMain (VOID) {
       if (ReadChgrStateRo (&NewChg) && (!Telem.ChgrProbed || NewChg != Telem.ChgrState)) {
         Telem.ChgrProbed = TRUE;
         Telem.ChgrState  = NewChg;
+        CopyMem (&mLastTelem, &Telem, sizeof (Telem));
         DualBootFormatTelemetryPill (&Telem, PillBuf, (UINT32)sizeof (PillBuf));
         VisorUiSetTelemetry (&Ui, PillBuf, NULL, NULL, TRUE);
       }

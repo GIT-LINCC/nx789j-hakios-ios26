@@ -542,6 +542,84 @@ def verify_vendor_boot_a_xnup(vendor_boot_path: Path) -> Dict[str, Any]:
     return res
 
 
+BDS_EFI_MAX_BYTES = 1536 * 1024  # 1.5 MiB hard ceiling to protect FVMAIN headroom
+BDS_EFI_REQUIRED_STRINGS: Tuple[bytes, ...] = (
+    b"[DualBoot-v10]",
+    b"[DualBoot-Diag] ro=1",
+    b"[DualBoot-Preflight] ro=1",
+    b"Safe Android (Warm)",
+    b"Last Boot Log (RO)",
+    b"ZERO-WRITE",
+    b"Preflight & GPT Detail (RO)",
+    b"Memory Map & LowDMA (RO)",
+    b"Hardware & Build Fingerprints (RO)",
+    b"DualBoot-v10-W14",
+)
+BDS_EFI_FORBIDDEN_STRINGS: Tuple[bytes, ...] = (
+    b"/dev/block/sdf",
+)
+
+
+def verify_bds_efi_binary(bds_path: Path) -> Dict[str, Any]:
+    """Strictly read-only offline PE/COFF + DualBoot v10 contract audit for linked BdsDxe.efi."""
+    errors: List[str] = []
+    if not bds_path.is_file():
+        return {"ok": False, "errors": [f"BdsDxe.efi file not found: {bds_path}"]}
+
+    raw = bds_path.read_bytes()
+    pe_mz = len(raw) >= 64 and raw[:2] == b"MZ"
+    pe_machine: Optional[int] = None
+    if pe_mz:
+        pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
+        if pe_off + 6 <= len(raw) and raw[pe_off : pe_off + 4] == b"PE\x00\x00":
+            pe_machine = struct.unpack_from("<H", raw, pe_off + 4)[0]
+
+    if not pe_mz:
+        errors.append("BdsDxe.efi missing PE/COFF 'MZ' header")
+    elif pe_machine is None:
+        errors.append("BdsDxe.efi missing 'PE\\0\\0' COFF signature")
+    elif pe_machine != 0xAA64:
+        errors.append(f"BdsDxe.efi PE machine mismatch: {pe_machine:#06x} != 0xaa64 (AArch64)")
+
+    if len(raw) > BDS_EFI_MAX_BYTES:
+        errors.append(f"BdsDxe.efi size {len(raw)} B exceeds ceiling {BDS_EFI_MAX_BYTES} B")
+
+    matched: List[str] = []
+    missing: List[str] = []
+    for tok in BDS_EFI_REQUIRED_STRINGS:
+        s = tok.decode("ascii")
+        if tok in raw:
+            matched.append(s)
+        else:
+            missing.append(s)
+    if missing:
+        errors.append(f"BdsDxe.efi missing required DualBoot contract string(s): {missing}")
+
+    forbidden_hits: List[str] = []
+    for tok in BDS_EFI_FORBIDDEN_STRINGS:
+        if tok in raw:
+            forbidden_hits.append(tok.decode("ascii"))
+    if forbidden_hits:
+        errors.append(f"BdsDxe.efi contains forbidden hardware reference(s): {forbidden_hits}")
+
+    m_abi = re.search(rb"DualBoot-v10-W\d+", raw)
+    abi_tag = m_abi.group(0).decode("ascii") if m_abi else None
+
+    return {
+        "ok": len(errors) == 0,
+        "bds_path": str(bds_path),
+        "bytes": len(raw),
+        "sha256": sha256_bytes(raw),
+        "pe_mz": pe_mz,
+        "pe_machine": f"{pe_machine:#06x}" if pe_machine is not None else None,
+        "abi_tag": abi_tag,
+        "matched_strings": matched,
+        "missing_strings": missing,
+        "forbidden_hits": forbidden_hits,
+        "errors": errors,
+    }
+
+
 def decode_ramoops_bytes(raw: bytes) -> Tuple[str, Dict[str, Any]]:
     """Read-only decoder for raw 0xE4A00000 DBGC ring binary OR linearized pstore text."""
     if len(raw) >= 16 and raw[:4] == DBGC_MAGIC:
@@ -585,6 +663,9 @@ SINGLE_SLOT_XNU_TOKENS: Tuple[str, ...] = (
     "hakios:",
     "xnuloader:",
     "nxlog-id=",
+    "RedwoodMetal",
+    "hw.nx789j_",
+    "nx789j_",
 )
 
 
@@ -1321,6 +1402,7 @@ BUNDLE_FIELD_SPECS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("boot_a", "image", ("dualboot_v10_boot.img", "dualboot_boot.img", "boot_a.img")),
     ("vendor_boot_a", "vendor_boot_a", ("vendor_boot_a.img", "vendor_boot.img")),
     ("uefi_fd", "uefi_fd", ("SILICIUM_UEFI_DUALBOOT_v10.fd", "SILICIUM_UEFI.fd")),
+    ("bds_efi", "audit_bds_efi", ("BdsDxe.efi",)),
     ("stock_boot", "stock_boot", ("stock_boot_b.img", "boot_b.img")),
     ("handoff_bin", "handoff_bin", ("handoff.bin", "dualboot_handoff.bin")),
     ("serial_log", "serial_log", ("serial.log", "boot.log", "uefi.log")),
@@ -1437,6 +1519,7 @@ def finalize_report_summary(report: Dict[str, Any]) -> None:
         ("bundle", "bundle_audit"),
         ("image", "image_audit"),
         ("vendor_boot_a", "vendor_boot_a_audit"),
+        ("bds_efi", "bds_efi_audit"),
         ("handoff", "handoff_audit"),
         ("safety", "safety_audit"),
         ("ramoops", "ramoops_audit"),
@@ -1502,6 +1585,7 @@ def render_preflight_html_report(report: Dict[str, Any]) -> str:
         ("Preflight Bundle", "bundle"),
         ("boot_a Image", "image"),
         ("vendor_boot_a XNUP", "vendor_boot_a"),
+        ("BdsDxe.efi Binary", "bds_efi"),
         ("64B Handoff", "handoff"),
         ("Slot-A GPT Safety", "safety"),
         ("Serial / RAMOOPS Log", "log"),
@@ -1570,6 +1654,17 @@ def render_preflight_html_report(report: Dict[str, Any]) -> str:
         ]
         tr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in rows)
         sections.append(f'<section class="card"><h2>64-Byte DUALBOOT_HANDOFF (0xA75FF800)</h2><table>{tr}</table></section>')
+
+    bd = report.get("bds_efi_audit")
+    if isinstance(bd, dict):
+        rows = [
+            ("BdsDxe.efi Path", bd.get("bds_path", "-")),
+            ("Size / Arch / ABI", f"{_fmt_val(bd.get('bytes', 0), ' B')} | machine={bd.get('pe_machine', 'n/a')} | abi={bd.get('abi_tag', 'n/a')}"),
+            ("SHA-256", bd.get("sha256", "-")),
+            ("Contract Strings", f"{len(bd.get('matched_strings', []))}/{len(BDS_EFI_REQUIRED_STRINGS)} matched | missing={len(bd.get('missing_strings', []))} | forbidden={len(bd.get('forbidden_hits', []))}"),
+        ]
+        tr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in rows)
+        sections.append(f'<section class="card"><h2>BdsDxe.efi Binary Contract Audit</h2><table>{tr}</table></section>')
 
     sf = report.get("safety_audit")
     if isinstance(sf, dict):
@@ -1762,6 +1857,16 @@ def render_preflight_markdown_report(report: Dict[str, Any]) -> str:
             "",
         ]
 
+    bd = report.get("bds_efi_audit")
+    if isinstance(bd, dict):
+        lines += [
+            "## `BdsDxe.efi` Binary Contract Audit",
+            "",
+            f"- Path: `{bd.get('bds_path', '-')}` (`{_fmt_val(bd.get('bytes', 0), ' B')}`, `machine={bd.get('pe_machine', 'n/a')}`, `abi={bd.get('abi_tag', 'n/a')}`)",
+            f"- SHA-256: `{bd.get('sha256', '-')}` | Contract strings: `{len(bd.get('matched_strings', []))}/{len(BDS_EFI_REQUIRED_STRINGS)}`",
+            "",
+        ]
+
     errs = report.get("errors") or []
     if errs:
         lines += [f"## Errors ({len(errs)})", ""]
@@ -1860,6 +1965,14 @@ def _build_fixture_artifacts(tmp: Path) -> Dict[str, Any]:
     hf_overlap = tmp / "handoff_overlap.bin"
     hf_overlap.write_bytes(build_hf(0xA8010000))
 
+    bds_payload = build_pe(0xAA64) + b"\x00" + b"\x00".join(BDS_EFI_REQUIRED_STRINGS) + b"\x00"
+    bds_path = tmp / "BdsDxe.efi"
+    bds_path.write_bytes(bds_payload)
+    bds_x86 = tmp / "BdsDxe_x86.efi"
+    bds_x86.write_bytes(build_pe(0x8664) + b"\x00" + b"\x00".join(BDS_EFI_REQUIRED_STRINGS) + b"\x00")
+    bds_missing = tmp / "BdsDxe_missing.efi"
+    bds_missing.write_bytes(build_pe(0xAA64) + b"\x00[DualBoot-v10]\x00")
+
     return {
         "boot_a": boot_a_path,
         "uefi_fd": fd_path,
@@ -1870,6 +1983,9 @@ def _build_fixture_artifacts(tmp: Path) -> Dict[str, Any]:
         "handoff": hf_path,
         "hf_bad_csum": hf_bad_csum,
         "hf_overlap": hf_overlap,
+        "bds_efi": bds_path,
+        "bds_efi_x86": bds_x86,
+        "bds_efi_missing": bds_missing,
     }
 
 
@@ -2022,6 +2138,15 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
         "[00:01.120] \x1b[32mDarwin Kernel Version 25.4.0: v58-wave6/RELEASE_ARM64_SM8750\x1b[0m\r\n"
         "[00:02.040] hakios: springboard ready (single-slot clean boot)\r\n"
     )
+    v58_wave6_com6_log = (
+        "\x1b]0;NX789J COM6 v58-wave6\x07"
+        "[1796597713001234567] \x00[BootShim] nx789j v58-wave6 single-slot boot\r\n"
+        "[1796597713410000000] == XNULOADER/XNU == cmdline=528/1023 B\r\n"
+        "[1796597714120000000] \x1b[32mDarwin Kernel Version 25.4.0: v58-wave6/RELEASE_ARM64_SM8750\x1b[0m\r\n"
+        "[1796597715000000000] RedwoodMetal_gpu22: commit-to-complete mean=3282us fail=0 gmem=53319\r\n"
+        "[1796597715400000000] hw.nx789j_bt_stats: a2dp_tx=0 ok=1 | usb_nfc: drd=1 pmic_wr=0\r\n"
+        "[1796597716200000000] hakios: cam3ad mode=lazy-idle s0..s3_sum=1795 dma_held=0 (0 panics)\r\n"
+    )
 
     profiles: Dict[str, Any] = {}
     negative_guards: Dict[str, str] = {}
@@ -2052,7 +2177,14 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
         arts = _build_fixture_artifacts(tmp)
 
         want_profiles = (
-            ("direct-android", "ios", "panic-badge", "serial-mixed-com6-ansi", "serial-single-slot-xnu")
+            (
+                "direct-android",
+                "ios",
+                "panic-badge",
+                "serial-mixed-com6-ansi",
+                "serial-single-slot-xnu",
+                "serial-v58-wave6-com6",
+            )
             if fixture_name in ("all", "serial-all")
             else (fixture_name,)
         )
@@ -2144,6 +2276,39 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
             checks_passed += 1 if ok else 0
             checks_failed += 0 if ok else 1
 
+        if "serial-v58-wave6-com6" in want_profiles:
+            la = analyze_v10_boot_log(v58_wave6_com6_log, expect_outcome="any")
+            san = la.get("sanitization") or {}
+            ok = (
+                bool(la["ok"])
+                and la.get("dualboot_mode") == "single-slot-xnu-passthrough"
+                and la["current_panics_count"] == 0
+                and int(san.get("ansi_stripped", 0)) >= 3
+                and int(san.get("ctrl_stripped", 0)) >= 1
+                and "RedwoodMetal" in la.get("single_slot_markers", [])
+            )
+            if not ok:
+                errors.extend(f"[serial-v58-wave6-com6] {e}" for e in (la["errors"] or ["v58-wave6 COM6 replay assertion failed"]))
+            profiles["serial-v58-wave6-com6"] = {
+                "ok": ok,
+                "detail": "v58-wave6-COM6(ns-ts+RedwoodMetal+0-panic)",
+            }
+            checks_passed += 1 if ok else 0
+            checks_failed += 0 if ok else 1
+
+        if fixture_name == "all":
+            bds_r = verify_bds_efi_binary(arts["bds_efi"])
+            report["bds_efi_audit"] = bds_r
+            ok_bds = bool(bds_r["ok"]) and bds_r.get("abi_tag") == "DualBoot-v10-W14"
+            if not ok_bds:
+                errors.extend(f"[bds-efi] {e}" for e in (bds_r["errors"] or ["abi_tag mismatch"]))
+            profiles["bds-efi-contract"] = {
+                "ok": ok_bds,
+                "detail": f"PE-0xaa64+{len(bds_r.get('matched_strings', []))}/{len(BDS_EFI_REQUIRED_STRINGS)}+{bds_r.get('abi_tag', 'n/a')}",
+            }
+            checks_passed += 1 if ok_bds else 0
+            checks_failed += 0 if ok_bds else 1
+
         # 2. Hardware & LUN 4 GPT safety invariants (non-serial-only modes)
         if not is_serial_only:
             sa = verify_slot_a_safety_invariants(repo_root)
@@ -2165,6 +2330,7 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
                 ("neg_unexpected_warm_fallback", direct_log + "Android warm-reboot fallback: forced\n", "direct-android"),
                 ("neg_current_xnu_panic", direct_log + "== PANIC: fatal current session ==\n", "direct-android"),
                 ("neg_single_slot_xnu_panic", single_slot_xnu_log + "[00:04.200] panic(cpu 0 caller 0xfffffff0): single-slot fatal\r\n", "any"),
+                ("neg_v58_wave6_com6_serror", v58_wave6_com6_log + "[1796597718999000000] Kernel SError abort in single-slot session\r\n", "any"),
             )
             for gname, bad_txt, exp in serial_negs:
                 la_bad = analyze_v10_boot_log(bad_txt, expect_outcome=exp)
@@ -2181,11 +2347,15 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
             hf_neg2 = verify_handoff_snapshot(arts["hf_overlap"])
             vb_neg1 = verify_vendor_boot_a_xnup(arts["vba_no_loader"])
             vb_neg2 = verify_vendor_boot_a_xnup(arts["vba_x86_loader"])
+            bds_neg1 = verify_bds_efi_binary(arts["bds_efi_x86"])
+            bds_neg2 = verify_bds_efi_binary(arts["bds_efi_missing"])
             for gname, res_bad in (
                 ("neg_handoff_bad_csum", hf_neg1),
                 ("neg_handoff_fdt_overlap", hf_neg2),
                 ("neg_vba_missing_loader", vb_neg1),
                 ("neg_vba_x86_loader", vb_neg2),
+                ("neg_bds_efi_x86", bds_neg1),
+                ("neg_bds_efi_missing_contract", bds_neg2),
             ):
                 if not res_bad["ok"]:
                     negative_guards[gname] = "CAUGHT"
@@ -2342,6 +2512,18 @@ def compare_preflight_reports(
     elif b_hf.get("ok") is True and not c_hf:
         add_reg("HANDOFF_AUDIT_MISSING", "base had passing handoff_audit but candidate omitted it")
 
+    b_bds = base.get("bds_efi_audit") if isinstance(base.get("bds_efi_audit"), dict) else {}
+    c_bds = cand.get("bds_efi_audit") if isinstance(cand.get("bds_efi_audit"), dict) else {}
+    b_bds_b = b_bds.get("bytes")
+    c_bds_b = c_bds.get("bytes")
+    if c_bds and not c_bds.get("ok", False):
+        add_reg("BDS_EFI_REGRESSED", f"bds_efi_audit failed: {c_bds.get('errors', [])}")
+    elif c_bds:
+        if str(c_bds.get("pe_machine", "")).lower() != "0xaa64":
+            add_reg("BDS_EFI_ARCH_DRIFT", f"BdsDxe.efi machine={c_bds.get('pe_machine')} != 0xaa64")
+        if isinstance(b_bds_b, int) and isinstance(c_bds_b, int) and (c_bds_b - b_bds_b) > 131072:
+            add_reg("BDS_EFI_SIZE_BLOAT", f"BdsDxe.efi grew by {c_bds_b - b_bds_b:,} B ({b_bds_b:,} -> {c_bds_b:,} B)")
+
     # Assertion counts & negative tamper guards
     b_pass = base.get("checks_passed")
     c_pass = cand.get("checks_passed")
@@ -2377,6 +2559,9 @@ def compare_preflight_reports(
         "base_free_tail_bytes": b_tail,
         "cand_free_tail_bytes": c_tail,
         "free_tail_delta_bytes": (c_tail - b_tail) if (isinstance(b_tail, int) and isinstance(c_tail, int)) else None,
+        "base_bds_efi_bytes": b_bds_b,
+        "cand_bds_efi_bytes": c_bds_b,
+        "bds_efi_delta_bytes": (c_bds_b - b_bds_b) if (isinstance(b_bds_b, int) and isinstance(c_bds_b, int)) else None,
         "base_checks_passed": b_pass,
         "cand_checks_passed": c_pass,
         "base_checks_failed": b_fail,
@@ -2557,6 +2742,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         type=Path,
         default=None,
         help="Optional 64-byte DUALBOOT_HANDOFF (0xA75FF800) binary snapshot for checksum/bounds preflight",
+    )
+    ap.add_argument(
+        "--audit-bds-efi",
+        type=Path,
+        default=None,
+        help="Optional linked BdsDxe.efi for offline AArch64 PE/COFF, ABI fingerprint & DualBoot contract audit",
     )
     ap.add_argument(
         "--preflight-bundle",
@@ -2756,6 +2947,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         hf_res = verify_handoff_snapshot(args.handoff_bin, image_audit=report.get("image_audit"))
         report["handoff_audit"] = hf_res
         if not hf_res["ok"]:
+            report["ok"] = False
+
+    if args.audit_bds_efi is not None:
+        bds_res = verify_bds_efi_binary(args.audit_bds_efi)
+        report["bds_efi_audit"] = bds_res
+        if not bds_res["ok"]:
             report["ok"] = False
 
     if not args.skip_safety_audit:

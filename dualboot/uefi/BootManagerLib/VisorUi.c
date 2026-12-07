@@ -2501,9 +2501,12 @@ VisorUiRenderPreflightModal (
   } else {
     AsciiStrCpyS (SubBanner, sizeof (SubBanner), "ZERO-WRITE  \xB7  0xA75FF800 HANDOFF + LUN 4 GPT");
   }
-  CONST CHAR8 *Title = (PageIdx == 0U) ? "Preflight & GPT Detail (RO)" : "Memory Map & LowDMA (RO)";
+  CONST CHAR8 *Title = (PageIdx == 0U) ? "Preflight & GPT Detail (RO)" :
+                       (PageIdx == 1U) ? "Memory Map & LowDMA (RO)" :
+                                         "Hardware & Build Fingerprints (RO)";
+  UINT32 TitleSize = (PageIdx >= 2U) ? 48U : 60U;
   DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, SubBanner, Mx, Mw, My + 52, P->Primary, 21, 235);
-  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, Title, Mx, Mw, My + 96, P->OnSurface, 60, 255);
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, Title, Mx, Mw, My + ((PageIdx >= 2U) ? 104 : 96), P->OnSurface, TitleSize, 255);
   if (HeaderMeta != NULL && HeaderMeta[0] != 0) {
     UINTN Hw = TextWidthPx (&gVisorFontMono, HeaderMeta, 20);
     INT32 Pw = (INT32)Hw + 52;

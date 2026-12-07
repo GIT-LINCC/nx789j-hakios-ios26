@@ -334,6 +334,33 @@ typedef struct {
   DB_BOOL  AllClean;          /* Valid && LowDmaOk && KernelWinClean && TrampWinClean && Fdt && SpSafe */
 } DUALBOOT_MEMMAP_SUMMARY;
 
+/* Zero-write, zero-heap live Hardware & Build Fingerprints audit (Modal Page 3) */
+#define DUALBOOT_BUILD_ABI_REV              14U
+#define DUALBOOT_BUILD_ABI_STR              "DualBoot-v10-W14"
+
+typedef struct {
+  DB_BOOL  Valid;
+  DB_U64   CurrentEl;         /* CurrentEL >> 2 (expect 1) */
+  DB_U64   SctlrEl1;          /* bit 25 EE (expect 0), bit 0 M, bit 2 C, bit 12 I */
+  DB_U32   FbWidth;
+  DB_U32   FbHeight;
+  DB_BOOL  DpuReady;
+  DB_U32   DpuHz;
+  DB_BOOL  DpuBufWc;
+  DB_BOOL  TouchReady;
+  DB_BOOL  BattValid;
+  DB_I32   BattSocPct;
+  DB_I32   BattMv;
+  DB_BOOL  ChgrProbed;
+  DB_U8    ChgrState;         /* 0=off, 1..6=chg, 7=full */
+  DB_BOOL  GicdOk;
+  DB_U64   GicrBase;
+  DB_BOOL  SmmuSid60Restored;
+  DB_BOOL  RamoopsValid;
+  DB_U8    DiagSeverity;      /* DB_DIAG_SEV_* */
+  DB_U32   BuildAbiRev;
+} DUALBOOT_HW_AUDIT;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert (sizeof (DUALBOOT_HANDOFF) == 64, "DUALBOOT_HANDOFF must be 64 bytes");
 _Static_assert (sizeof (DUALBOOT_DIRECT_ARGS) == 80, "DUALBOOT_DIRECT_ARGS must be 80 bytes");
@@ -2769,6 +2796,205 @@ DualBootFormatMemMapDetailRo (
   /* Row 9: Zero-write / zero-leak mode invariant */
   Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U,
                               "MODE   : GetMemoryMap RO snapshot  (0 writes, 0 leak)");
+  Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
+  Row++;
+
+  (void)Pos;
+  Out->LineCount = Row;
+}
+
+/* Format 10 zero-write, zero-heap detail rows for VisorUi Modal Page 3: Hardware & Build Fingerprints (RO) */
+static inline void
+DualBootFormatHwAuditDetailRo (
+  const DUALBOOT_HW_AUDIT    *Hw,
+  DUALBOOT_PREFLIGHT_DETAIL  *Out
+  )
+{
+  if (Out == NULL) return;
+  DB_U8  *ZeroP = (DB_U8 *)Out;
+  for (DB_U32 i = 0U; i < (DB_U32)sizeof (*Out); i++) {
+    ZeroP[i] = 0U;
+  }
+
+  DB_BOOL  Ok      = (Hw != NULL && Hw->Valid) ? DB_TRUE : DB_FALSE;
+  DB_BOOL  CpuOk   = (Ok && Hw->CurrentEl == 1ULL && ((Hw->SctlrEl1 & (1ULL << 25)) == 0ULL)) ? DB_TRUE : DB_FALSE;
+  DB_BOOL  GicOk   = (Ok && Hw->GicdOk && Hw->GicrBase != 0ULL) ? DB_TRUE : DB_FALSE;
+  DB_BOOL  SmmuOk  = (Ok && Hw->SmmuSid60Restored) ? DB_TRUE : DB_FALSE;
+  DB_BOOL  AllGood = (CpuOk && GicOk && SmmuOk) ? DB_TRUE : DB_FALSE;
+  Out->DirectReady = AllGood;
+
+  DB_U32  Hm = 0U;
+  if (!Ok) {
+    Hm = DualBootBufAppendStr (Out->HeaderMeta, (DB_U32)sizeof (Out->HeaderMeta), Hm,
+                               "HW & BUILD AUDIT (RO)  \xB7  UNAVAILABLE");
+  } else if (AllGood) {
+    Hm = DualBootBufAppendStr (Out->HeaderMeta, (DB_U32)sizeof (Out->HeaderMeta), Hm,
+                               "HW & BUILD OK  \xB7  EL1 LE  \xB7  GICv3+SMMU CLEAN");
+  } else {
+    Hm = DualBootBufAppendStr (Out->HeaderMeta, (DB_U32)sizeof (Out->HeaderMeta), Hm,
+                               "HW AUDIT WARN  \xB7  CHECK EL/GICv3/SMMU STATE");
+  }
+  (void)Hm;
+
+  const DB_U32  Cap = DUALBOOT_PREFLIGHT_DETAIL_LINE_CAP;
+  DB_U32  Row = 0U;
+  DB_U32  Pos = 0U;
+
+  /* Row 0: ARM64 EL1 & SCTLR_EL1 (EE/M/C/I) */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "CPU    : ");
+  if (Ok) {
+    DB_U32  El = (Hw->CurrentEl > 3ULL) ? 3U : (DB_U32)Hw->CurrentEl;
+    DB_U32  Ee = ((Hw->SctlrEl1 & (1ULL << 25)) != 0ULL) ? 1U : 0U;
+    DB_U32  Mm = ((Hw->SctlrEl1 & (1ULL << 0))  != 0ULL) ? 1U : 0U;
+    DB_U32  Cc = ((Hw->SctlrEl1 & (1ULL << 2))  != 0ULL) ? 1U : 0U;
+    DB_U32  Ii = ((Hw->SctlrEl1 & (1ULL << 12)) != 0ULL) ? 1U : 0U;
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "EL=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, El);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  EE=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, Ee);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  MMU=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, Mm);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  C=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, Cc);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  I=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, Ii);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  (ARM64 booting.rst)");
+    Out->LineTone[Row] = CpuOk ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A");
+    Out->LineTone[Row] = DB_PF_TONE_FAIL;
+  }
+  Row++;
+
+  /* Row 1: DPU 12.0 120Hz double-buffer & WC status */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "DPU    : ");
+  if (Ok) {
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, Hw->FbWidth);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "x");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, Hw->FbHeight);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  dpu=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, Hw->DpuReady ? 1U : 0U);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  hz=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, Hw->DpuHz);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  wc=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, Hw->DpuBufWc ? 1U : 0U);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  (revert 60Hz)");
+    Out->LineTone[Row] = Hw->DpuReady ? DB_PF_TONE_OK : DB_PF_TONE_WARN;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A");
+    Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
+  }
+  Row++;
+
+  /* Row 2: Goodix GT9916 bare-metal SPI touch */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "TOUCH  : GT9916 SPI (QUP1 SE4 / GPIO162)  ready=");
+  if (Ok) {
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, Hw->TouchReady ? 1U : 0U);
+    Out->LineTone[Row] = Hw->TouchReady ? DB_PF_TONE_OK : DB_PF_TONE_WARN;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "?");
+    Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
+  }
+  Row++;
+
+  /* Row 3: SMEM Item 81 battery SOC & voltage */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "BATT   : SMEM#81  ");
+  if (Ok && Hw->BattValid && Hw->BattSocPct >= 0 && Hw->BattSocPct <= 100) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "soc=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, (DB_U32)Hw->BattSocPct);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "%");
+    if (Hw->BattMv > 0) {
+      Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  mv=");
+      Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, (DB_U32)Hw->BattMv);
+      Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "mV");
+    }
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  (zero-write RO)");
+    Out->LineTone[Row] = (Hw->BattSocPct >= 15) ? DB_PF_TONE_OK : DB_PF_TONE_WARN;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "unavailable  (zero-write RO)");
+    Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
+  }
+  Row++;
+
+  /* Row 4: SPMI v7 PMIH010X CHGR observer (PPID 0x726, strictly read-only, 0x1ee=0) */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "CHGR   : SPMI PPID=0x726 (RO)  state=");
+  if (Ok && Hw->ChgrProbed) {
+    const char  *StStr = (Hw->ChgrState == 0U) ? "OFF" :
+                         (Hw->ChgrState <= 6U) ? "CHG" :
+                         (Hw->ChgrState == 7U) ? "FULL" : "UNK";
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, StStr);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  1ee=0");
+    Out->LineTone[Row] = DB_PF_TONE_OK;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A  1ee=0");
+    Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
+  }
+  Row++;
+
+  /* Row 5: GICv3 Distributor probe */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "GICD   : pa=");
+  Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, DUALBOOT_GICD_BASE, 8U);
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  status=");
+  if (Ok) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, Hw->GicdOk ? "OK  (GICv3 Dist RO)" : "FAIL");
+    Out->LineTone[Row] = Hw->GicdOk ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A");
+    Out->LineTone[Row] = DB_PF_TONE_FAIL;
+  }
+  Row++;
+
+  /* Row 6: GICv3 current-CPU Redistributor affinity match */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "GICR   : pa=");
+  if (Ok && Hw->GicrBase != 0ULL) {
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, Hw->GicrBase, 8U);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  affMatch=OK  (current CPU)");
+    Out->LineTone[Row] = DB_PF_TONE_OK;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "0x00000000  affMatch=MISS");
+    Out->LineTone[Row] = DB_PF_TONE_FAIL;
+  }
+  Row++;
+
+  /* Row 7: APPS_SMMU SID 0x60 clean-restore state + UFS write / LUN 5 guard */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "SMMU   : SID=0x60  state=");
+  if (Ok) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, Hw->SmmuSid60Restored ? "RESTORED" : "ACTIVE");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  ufs_wr=0  lun5=0");
+    Out->LineTone[Row] = Hw->SmmuSid60Restored ? DB_PF_TONE_OK : DB_PF_TONE_WARN;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A  ufs_wr=0  lun5=0");
+    Out->LineTone[Row] = DB_PF_TONE_WARN;
+  }
+  Row++;
+
+  /* Row 8: RAMOOPS 0xE4A00000 DBGC read-only state */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "RAMOOPS: 0xE4A00000  DBGC=");
+  if (Ok) {
+    const char  *SevS = (Hw->DiagSeverity >= DB_DIAG_SEV_PANIC) ? "PANIC" :
+                        (Hw->DiagSeverity == DB_DIAG_SEV_WARN)  ? "WARN"  : "NONE";
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, Hw->RamoopsValid ? "OK" : "COLD");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  diagSev=");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, SevS);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  (RO)");
+    Out->LineTone[Row] = (Hw->DiagSeverity >= DB_DIAG_SEV_PANIC) ? DB_PF_TONE_FAIL :
+                         (Hw->DiagSeverity == DB_DIAG_SEV_WARN)  ? DB_PF_TONE_WARN : DB_PF_TONE_OK;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A");
+    Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
+  }
+  Row++;
+
+  /* Row 9: Build & ABI fingerprint */
+  DB_U32  Rev = (Ok && Hw->BuildAbiRev > 0U) ? Hw->BuildAbiRev : DUALBOOT_BUILD_ABI_REV;
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "BUILD  : ");
+  if (Rev == DUALBOOT_BUILD_ABI_REV) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, DUALBOOT_BUILD_ABI_STR);
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "DualBoot-v10-W");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, Rev);
+  }
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  FP_ARITH=0  TRAMP=0xA75FE000");
   Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
   Row++;
 

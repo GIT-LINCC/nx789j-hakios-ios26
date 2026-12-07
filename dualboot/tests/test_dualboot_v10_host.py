@@ -986,6 +986,71 @@ static void test_memmap_summary_and_page2_detail_ro(void) {
   printf("[PASS] zero-write UEFI MemoryMap & <4G LowDMA (128M) Page 2 summary + formatter (5 suites)\n");
 }
 
+static void test_hw_audit_page3_detail_ro(void) {
+  DUALBOOT_HW_AUDIT hw;
+  memset(&hw, 0, sizeof(hw));
+  hw.Valid             = true;
+  hw.CurrentEl         = 1ULL;
+  hw.SctlrEl1          = (1ULL << 0) | (1ULL << 2) | (1ULL << 12); /* M=1, C=1, I=1, EE=0 */
+  hw.FbWidth           = 1216U;
+  hw.FbHeight          = 2688U;
+  hw.DpuReady          = true;
+  hw.DpuHz             = 120U;
+  hw.DpuBufWc          = true;
+  hw.TouchReady        = true;
+  hw.BattValid         = true;
+  hw.BattSocPct        = 88;
+  hw.BattMv            = 4150;
+  hw.ChgrProbed        = true;
+  hw.ChgrState         = 2U; /* CHG */
+  hw.GicdOk            = true;
+  hw.GicrBase          = 0x16080000ULL;
+  hw.SmmuSid60Restored = true;
+  hw.RamoopsValid      = true;
+  hw.DiagSeverity      = DB_DIAG_SEV_NONE;
+  hw.BuildAbiRev       = DUALBOOT_BUILD_ABI_REV;
+
+  DUALBOOT_HW_AUDIT hw_ref = hw;
+  DUALBOOT_PREFLIGHT_DETAIL det;
+  DualBootFormatHwAuditDetailRo(&hw, &det);
+  assert(memcmp(&hw, &hw_ref, sizeof(hw)) == 0);
+  assert(det.DirectReady && det.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
+  assert(strstr(det.HeaderMeta, "HW & BUILD OK") != NULL);
+  assert(strstr(det.Lines[0], "EL=1") != NULL && strstr(det.Lines[0], "EE=0") != NULL && det.LineTone[0] == DB_PF_TONE_OK);
+  assert(strstr(det.Lines[1], "1216x2688") != NULL && strstr(det.Lines[1], "hz=120") != NULL && det.LineTone[1] == DB_PF_TONE_OK);
+  assert(strstr(det.Lines[2], "GT9916 SPI") != NULL && strstr(det.Lines[2], "ready=1") != NULL && det.LineTone[2] == DB_PF_TONE_OK);
+  assert(strstr(det.Lines[3], "soc=88%") != NULL && strstr(det.Lines[3], "4150mV") != NULL && det.LineTone[3] == DB_PF_TONE_OK);
+  assert(strstr(det.Lines[4], "PPID=0x726") != NULL && strstr(det.Lines[4], "state=CHG") != NULL && strstr(det.Lines[4], "1ee=0") != NULL);
+  assert(strstr(det.Lines[5], "0x16000000") != NULL && strstr(det.Lines[5], "status=OK") != NULL && det.LineTone[5] == DB_PF_TONE_OK);
+  assert(strstr(det.Lines[6], "0x16080000") != NULL && strstr(det.Lines[6], "affMatch=OK") != NULL && det.LineTone[6] == DB_PF_TONE_OK);
+  assert(strstr(det.Lines[7], "state=RESTORED") != NULL && strstr(det.Lines[7], "ufs_wr=0") != NULL && strstr(det.Lines[7], "lun5=0") != NULL);
+  assert(strstr(det.Lines[8], "DBGC=OK") != NULL && strstr(det.Lines[8], "diagSev=NONE") != NULL);
+  assert(strstr(det.Lines[9], "DualBoot-v10-W14") != NULL && strstr(det.Lines[9], "FP_ARITH=0") != NULL);
+
+  /* 2. Bad CPU EE=1 -> WARN header, CPU row FAIL */
+  DUALBOOT_HW_AUDIT hw_ee = hw;
+  hw_ee.SctlrEl1 |= (1ULL << 25);
+  DualBootFormatHwAuditDetailRo(&hw_ee, &det);
+  assert(!det.DirectReady && det.LineTone[0] == DB_PF_TONE_FAIL && strstr(det.Lines[0], "EE=1") != NULL);
+
+  /* 3. Unrestored SMMU SID 0x60 + GICR miss -> WARN/FAIL */
+  DUALBOOT_HW_AUDIT hw_sm = hw;
+  hw_sm.SmmuSid60Restored = false;
+  hw_sm.GicrBase = 0ULL;
+  hw_sm.DiagSeverity = DB_DIAG_SEV_PANIC;
+  DualBootFormatHwAuditDetailRo(&hw_sm, &det);
+  assert(!det.DirectReady && strstr(det.Lines[6], "affMatch=MISS") != NULL && det.LineTone[6] == DB_PF_TONE_FAIL);
+  assert(strstr(det.Lines[7], "state=ACTIVE") != NULL && det.LineTone[7] == DB_PF_TONE_WARN);
+  assert(strstr(det.Lines[8], "diagSev=PANIC") != NULL && det.LineTone[8] == DB_PF_TONE_FAIL);
+
+  /* 4. NULL / Invalid audit -> clean unavailable fallback */
+  DualBootFormatHwAuditDetailRo(NULL, &det);
+  assert(!det.DirectReady && det.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
+  assert(strstr(det.HeaderMeta, "UNAVAILABLE") != NULL);
+
+  printf("[PASS] zero-write Hardware & Build Fingerprints Page 3 audit formatter (4 suites)\n");
+}
+
 static uint64_t fuzz_xorshift64(uint64_t *s) {
   uint64_t x = *s;
   x ^= x >> 12;
@@ -1209,6 +1274,25 @@ static void test_fuzz_20k_parsers_ro(void) {
       int32_t soc = -99, mv = -99;
       bool bok = DualBootExtractSmemBattery(&bi, (uint32_t)(fuzz_xorshift64(&rng) % 64U), &soc, &mv);
       if (bok) assert(soc >= 0 && soc <= 100);
+
+      DUALBOOT_HW_AUDIT fhw;
+      fuzz_fill_bytes(&rng, (uint8_t *)&fhw, sizeof(fhw));
+      fhw.Valid = ((kstep & 1U) == 0U);
+      fhw.DpuReady = ((kstep & 2U) != 0U);
+      fhw.DpuBufWc = ((kstep & 4U) != 0U);
+      fhw.TouchReady = ((kstep & 8U) != 0U);
+      fhw.BattValid = bok;
+      fhw.BattSocPct = soc;
+      fhw.BattMv = mv;
+      fhw.ChgrProbed = ((kstep % 3U) == 0U);
+      fhw.GicdOk = ((kstep % 5U) != 0U);
+      fhw.SmmuSid60Restored = ((kstep % 7U) != 0U);
+      fhw.RamoopsValid = ((kstep % 2U) == 0U);
+      DUALBOOT_HW_AUDIT fhw_ref = fhw;
+      DUALBOOT_PREFLIGHT_DETAIL fdet;
+      DualBootFormatHwAuditDetailRo(&fhw, &fdet);
+      assert(fdet.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
+      assert(memcmp(&fhw, &fhw_ref, sizeof(fhw)) == 0);
     }
   }
 
@@ -1233,6 +1317,7 @@ int main(void) {
   test_ramoops_36line_paged_log_view_ro();
   test_live_preflight_evaluator_ro();
   test_memmap_summary_and_page2_detail_ro();
+  test_hw_audit_page3_detail_ro();
   test_fuzz_20k_parsers_ro();
   printf("ALL_V10_HOST_C_TESTS_PASSED\n");
   return 0;
@@ -1730,16 +1815,16 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         f15 = json.loads(r15.stdout)
         assert f15["schema"] == "nx789j.dualboot.verify.v1" and f15["verdict"] == "PASS" and f15["readonly"] is True
-        assert f15["checks_passed"] == 17 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
+        assert f15["checks_passed"] == 22 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
         assert f15["boot_b_intact"] is True and f15["boot_a_retries_armed"] == 1
-        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 5
-        assert len(f15["negative_guards"]) == 9 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
+        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 7
+        assert len(f15["negative_guards"]) == 12 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
         md_bytes = fx_md.read_bytes()
         assert b"\r" not in md_bytes and b"Negative Tamper Guards" in md_bytes and b"**PASS**" in md_bytes
         fh_bytes = fx_html.read_bytes()
         assert b"\r" not in fh_bytes and b"Offline Fixture Profiles" in fh_bytes and b"<script" not in fh_bytes.lower()
 
-        # 16. --offline-fixture serial-all --json --report-md -> nx789j.dualboot.serial.v1 PASS (5 profiles + 5 guards)
+        # 16. --offline-fixture serial-all --json --report-md -> nx789j.dualboot.serial.v1 PASS (6 profiles + 6 guards)
         ser_md = tmp / "fixture_serial.md"
         r16 = subprocess.run(
             [
@@ -1753,9 +1838,9 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         f16 = json.loads(r16.stdout)
         assert f16["schema"] == "nx789j.dualboot.serial.v1" and f16["verdict"] == "PASS" and f16["readonly"] is True
-        assert f16["checks_passed"] == 10 and f16["checks_failed"] == 0
-        assert len(f16["profiles"]) == 5 and all(p["ok"] for p in f16["profiles"].values())
-        assert len(f16["negative_guards"]) == 5 and all(v == "CAUGHT" for v in f16["negative_guards"].values())
+        assert f16["checks_passed"] == 12 and f16["checks_failed"] == 0
+        assert len(f16["profiles"]) == 6 and all(p["ok"] for p in f16["profiles"].values())
+        assert len(f16["negative_guards"]) == 6 and all(v == "CAUGHT" for v in f16["negative_guards"].values())
         assert b"nx789j.dualboot.serial.v1" in ser_md.read_bytes()
 
         # 17. Individual fixtures direct-android / ios / panic-badge ALL PASS
@@ -1977,18 +2062,93 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r26d.returncode != 0 and json.loads(r26d.stdout)["verdict"] == "FAIL"
 
-        # 27. Optional fleet_dashboard.py contract cross-check (when running inside full repo)
+        # 27. --audit-bds-efi offline binary contract & negative guards + --compare-preflight bloat gate
+        bds_ok_p = tmp / "BdsDxe_ok.efi"
+        bds_contract = b"\x00".join([
+            b"[DualBoot-v10]",
+            b"[DualBoot-Diag] ro=1",
+            b"[DualBoot-Preflight] ro=1",
+            b"Safe Android (Warm)",
+            b"Last Boot Log (RO)",
+            b"ZERO-WRITE",
+            b"Preflight & GPT Detail (RO)",
+            b"Memory Map & LowDMA (RO)",
+            b"Hardware & Build Fingerprints (RO)",
+            b"DualBoot-v10-W14",
+        ])
+        bds_ok_p.write_bytes(bytes(fake_loader) + b"\x00" + bds_contract + b"\x00")
+        bds_html = tmp / "bds_report.html"
+        bds_md = tmp / "bds_report.md"
+        r27a = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--audit-bds-efi", str(bds_ok_p),
+                "--json",
+                "--report-html", str(bds_html),
+                "--report-md", str(bds_md),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        j27a = json.loads(r27a.stdout)
+        assert j27a["verdict"] == "PASS" and j27a["checks"]["bds_efi"] == "pass"
+        assert j27a["bds_efi_audit"]["pe_machine"] == "0xaa64" and j27a["bds_efi_audit"]["abi_tag"] == "DualBoot-v10-W14"
+        assert b"BdsDxe.efi Binary Contract Audit" in bds_html.read_bytes()
+        assert b"DualBoot-v10-W14" in bds_md.read_bytes()
+
+        # Negative BdsDxe.efi: forbidden LUN 5 string /dev/block/sdf MUST FAIL
+        bds_lun5_p = tmp / "BdsDxe_lun5.efi"
+        bds_lun5_p.write_bytes(bds_ok_p.read_bytes() + b"/dev/block/sdf\x00")
+        r27b = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--audit-bds-efi", str(bds_lun5_p), "--json"],
+            capture_output=True, text=True,
+        )
+        assert r27b.returncode != 0 and "forbidden hardware reference" in r27b.stdout
+
+        # --compare-preflight catches BdsDxe.efi size bloat (>128 KiB growth)
+        cand_bloat = json.loads(json.dumps(base_payload))
+        cand_bloat["bds_efi_audit"]["bytes"] = base_payload["bds_efi_audit"]["bytes"] + 200000
+        cand_bloat_j = tmp / "cmp_cand_bloat.json"
+        cand_bloat_j.write_text(json.dumps(cand_bloat, indent=2), encoding="utf-8")
+        r27c = subprocess.run(
+            [sys.executable, str(verify_py), "--compare-preflight", str(base_j), str(cand_bloat_j), "--json"],
+            capture_output=True, text=True,
+        )
+        assert r27c.returncode == 2 and "BDS_EFI_SIZE_BLOAT" in {x["code"] for x in json.loads(r27c.stdout)["regressions"]}
+
+        # 28. Real v58-wave6 mid-boot COM6 replay (no [BootShim] header, only RedwoodMetal + hw.nx789j_) -> passthrough PASS; SError -> FAIL
+        v58_mid = tmp / "v58_wave6_mid_com6.log"
+        v58_mid.write_bytes(
+            b"[1796597715000000000] \x1b[32mRedwoodMetal_gpu22\x1b[0m: commit-to-complete mean=3282us fail=0 gmem=53319\r\n"
+            b"[1796597715400000000] \x00hw.nx789j_bt_stats: ok=1 | cmdline=528/1023 B\r\n"
+        )
+        r28a = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(v58_mid), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        j28a = json.loads(r28a.stdout)
+        assert j28a["verdict"] == "PASS" and j28a["log_audit"]["dualboot_mode"] == "single-slot-xnu-passthrough"
+
+        v58_serr = tmp / "v58_wave6_serror.log"
+        v58_serr.write_bytes(v58_mid.read_bytes() + b"[1796597719999000000] Kernel SError abort!\r\n")
+        r28b = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(v58_serr), "--json"],
+            capture_output=True, text=True,
+        )
+        assert r28b.returncode != 0 and json.loads(r28b.stdout)["verdict"] == "FAIL"
+
+        # 29. Optional fleet_dashboard.py contract cross-check (when running inside full repo)
         fleet_py = repo / "scripts" / "cam_eval" / "fleet_dashboard.py"
         if fleet_py.is_file():
             sys.path.insert(0, str(fleet_py.parent))
             import fleet_dashboard  # type: ignore
-            for payload_obj in (f15, f16, j26a):
+            for payload_obj in (f15, f16, j26a, j27a, j28a):
                 norm = fleet_dashboard.normalize_subsystem_verdict(payload_obj, source="dualboot_test")
                 assert norm is not None and norm["status"] == "PASS" and not norm["safety_breaches"]
             ndiff = fleet_dashboard.normalize_subsystem_diff(d23, source="dualboot_diff_test")
             assert ndiff is not None and ndiff["verdict"] == "PASS" and ndiff["overall_pass"] is True
 
-    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/COM6-ANSI+single-slot/fixtures/MD+HTML-XSS/bundle/replay tests")
+    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/bds-efi/v58-wave6-COM6/fixtures/MD+HTML-XSS/bundle/replay tests")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
@@ -2066,10 +2226,13 @@ def main() -> int:
         assert b"[DualBoot-Preflight] ro=1" in raw, "Missing zero-write [DualBoot-Preflight] log line in BdsDxe.efi!"
         assert b"Preflight & GPT Detail (RO)" in raw, "Missing Page 1 tap-to-inspect Preflight & GPT Detail modal in BdsDxe.efi!"
         assert b"Memory Map & LowDMA (RO)" in raw, "Missing Page 2 Memory Map & LowDMA (RO) modal in BdsDxe.efi!"
-        assert b"0xA75FF800 + UEFI MMAP" in raw, "Missing 2-page Preflight+MMAP modal subtitle in BdsDxe.efi!"
+        assert b"Hardware & Build Fingerprints (RO)" in raw, "Missing Page 3 Hardware & Build Fingerprints (RO) modal in BdsDxe.efi!"
+        assert b"DualBoot-v10-W14" in raw, "Missing DualBoot-v10-W14 ABI fingerprint in BdsDxe.efi!"
+        assert b"SPMI PPID=0x726 (RO)" in raw, "Missing Page 3 SPMI observer row in BdsDxe.efi!"
+        assert b"0xA75FF800 + UEFI MMAP" in raw, "Missing 3-page Preflight+MMAP+HW modal subtitle in BdsDxe.efi!"
         assert b"GetMemoryMap RO snapshot" in raw, "Missing Page 2 zero-write GetMemoryMap RO mode row in BdsDxe.efi!"
         assert b"GUARD  : RAMOOPS=0xE4A00000(RO)" in raw, "Missing static guard summary line in BdsDxe.efi!"
-        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], [DualBoot-Preflight], 2-page Preflight+MMAP modal, 3-page RO modal, Safe Android, FP_ARITH=0")
+        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], [DualBoot-Preflight], 3-page Preflight+MMAP+HW modal (W14), 3-page RO log modal, Safe Android, FP_ARITH=0")
 
     print("DUALBOOT_V10_HOST_TESTS_ALL_PASS")
     return 0
