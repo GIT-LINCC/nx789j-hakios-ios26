@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-22).
+"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-23).
 
 Strictly READ-ONLY: NEVER writes hw.nx789j_fan_{duty,auto,invert} or any PMIC/TLMM
 register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, optional raw
@@ -17,22 +17,24 @@ register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, o
     zero FAIL-CLOSED/SPMI/cc-fan errors, optional boot-silent check, ANSI/NUL sanitization)
   - Wave-17 cross-wave read-only regression gate (`--compare BASE_JSON CUR_JSON`,
     `nx789j.fan.diff.v1`, exit code 2 on regression)
-  - Wave-18..21 real `scripts/host/hot.py` protocol hardening (`sysctl` raw bytes + `run
+  - Wave-18..23 real `scripts/host/hot.py` protocol hardening (`sysctl` raw bytes + `run
     /var/jb/usr/bin/sh -c` + `stat` allowlisted `--check-install` userland asset probe +
     bounded transient COM7 retries `--com7-retries 0..3` never retrying contract FAILs +
-    ANSI/NUL/`[exit=N]` sanitization + `v58-wave6-live` fixture +
-    `parse_raw_stats_to_telemetry()` zero-shell `--com7-sysctl-only` & seamless fallback when
-    ramdisk carries legacy `rw-fanctl` without `json`)
-  - Wave-21..22 self-contained signed archive bundles (`--export-bundle DIR` with SHA256SUMS.txt
+    ANSI/NUL/`[exit=N]` sanitization + `v58-wave6-live` & `v58-wave7-live` live silicon
+    fixtures + `parse_raw_stats_to_telemetry()` zero-shell `--com7-sysctl-only` & seamless
+    fallback when ramdisk carries legacy `rw-fanctl` without `json`)
+  - Wave-21..23 self-contained signed archive bundles (`--export-bundle DIR` with SHA256SUMS.txt
     + `bundle_manifest.json` + pure-LF HTML/MD/JSON, strictly read-only 7-check anti-tamper
     auditor `--verify-bundle DIR [--require-pass]`, `nx789j.fan.bundle_verify.v1`, exit code 2
-    on tamper/audit failure, and single-command offline CI `--offline-fixture bundle-all`)
+    on tamper/audit failure, single-command offline CI `--offline-fixture bundle-all`) and
+    multi-wave 3-way trend evolution (`--trend WAVE1.json WAVE2.json [...]`, `--offline-fixture
+    trend-all`, `nx789j.fan.trend.v1`: `spin_min` / `rpm_efficiency` / `spmi_errors` + SVG)
   - Self-contained offline single-file HTML (--report-html, inline dual-axis Duty+RPM
-    SVG, COM6 serial summary, diff report, zero external CDN/JS, strict html.escape XSS safety)
+    SVG, COM6 serial summary, diff & trend charts, zero external CDN/JS, strict html.escape XSS safety)
     & Markdown (--report-md)
 
 Modes:
-  --offline-fixture <all|series|serial|serial-all|diff-all|bundle-all|boot-idle|v58-wave6-live|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
+  --offline-fixture <all|series|serial|serial-all|diff-all|bundle-all|trend-all|boot-idle|v58-wave6-live|v58-wave7-live|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
   --stdin [--diag-file PATH] [--raw-stats STR] [--expect-profile PROFILE]
   --json-file PATH [--diag-file PATH] [--raw-stats-file PATH] [--expect-profile PROFILE]
   --series PATH [--interval-ms MS] [--assume-unplugged]
@@ -44,6 +46,7 @@ Modes:
   --serial-log PATH [--expect-boot-silent]
   --serial-stdin [--expect-boot-silent]
   --compare BASE_JSON CUR_JSON [--report-html PATH] [--report-md PATH]
+  --trend WAVE1_JSON WAVE2_JSON [WAVE3_JSON ...] [--report-html PATH] [--report-md PATH]
   --verify-bundle DIR [--require-pass] [--report-html PATH] [--report-md PATH]
 """
 from __future__ import annotations
@@ -65,6 +68,7 @@ VERIFY_SCHEMA = "nx789j.fan.verify.v1"
 SERIES_SCHEMA = "nx789j.fan.series.v1"
 SERIAL_SCHEMA = "nx789j.fan.serial.v1"
 DIFF_SCHEMA = "nx789j.fan.diff.v1"
+TREND_SCHEMA = "nx789j.fan.trend.v1"
 BUNDLE_MANIFEST_SCHEMA = "nx789j.fan.bundle_manifest.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.fan.bundle_verify.v1"
 TELEM_SCHEMA = "nx789j.fan.v1"
@@ -101,7 +105,7 @@ NON_TRANSIENT_COM7_PATTERNS = (
 BUNDLE_CONTENT_FILES = ("report.html", "report.md", "verdict.json")
 BUNDLE_SIGNED_FILES = ("bundle_manifest.json", "report.html", "report.md", "verdict.json")
 BUNDLE_ALL_FILES = frozenset({"SHA256SUMS.txt", "bundle_manifest.json", "report.html", "report.md", "verdict.json"})
-VALID_BUNDLE_VERDICT_SCHEMAS = frozenset({VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA})
+VALID_BUNDLE_VERDICT_SCHEMAS = frozenset({VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA, TREND_SCHEMA})
 SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9._-]+)$")
 
 VALID_STATUSES = {"OK", "DEGRADED", "STALLED", "FAULT", "UNAVAILABLE"}
@@ -110,6 +114,7 @@ VALID_PROFILES = (
     "any",
     "boot-idle",
     "v58-wave6-live",
+    "v58-wave7-live",
     "auto-running",
     "low-batt-cap",
     "stalled",
@@ -773,7 +778,7 @@ def verify_telemetry(
                   "21/21 diag fields match JSON" if not mismatches else "; ".join(mismatches[:8]))
 
     # 4. Profile-specific assertions
-    if expect_profile in ("boot-idle", "v58-wave6-live"):
+    if expect_profile in ("boot-idle", "v58-wave6-live", "v58-wave7-live"):
         boot_ok = (
             status == "OK"
             and mode == "off"
@@ -792,15 +797,19 @@ def verify_telemetry(
         if raw_stats is not None:
             gpio_low = "g210=0/0" in raw_stats and "broken=0" in raw_stats and "stall=0" in raw_stats
             add_check("boot_idle_tlmm_g210_low", gpio_low, "g210=0/0 verified" if gpio_low else raw_stats[:120])
-        if expect_profile == "v58-wave6-live":
+        if expect_profile in ("v58-wave6-live", "v58-wave7-live"):
             live_ok = (
                 data["soc_dc"] is not None
                 and data["batt_dc"] is not None
                 and data["batt_soc"] is not None
+                and (300 <= data["soc_dc"] <= 900)
+                and (250 <= data["batt_dc"] <= 500)
+                and (1 <= data["batt_soc"] <= 100)
                 and (not data["low_batt_cap"])
             )
+            chk_name = "profile_v58_wave7_live_sensors" if expect_profile == "v58-wave7-live" else "profile_v58_wave6_live_sensors"
             add_check(
-                "profile_v58_wave6_live_sensors",
+                chk_name,
                 live_ok,
                 f"soc_dc={data['soc_dc']} batt_dc={data['batt_dc']} batt_soc={data['batt_soc']} low_batt_cap={data['low_batt_cap']}",
             )
@@ -1505,6 +1514,16 @@ def _make_fixture(profile: str) -> tuple[str, str, str | None]:
             "soc_dc=515 err=0 want=0 ramp=0 chgr=0 stall=0 kicks=0 recov=0 degraded=0 "
             "spin_min=0 thrash=0 lowbatt=0 batt_soc=45"
         )
+    elif profile == "v58-wave7-live":
+        # Exact NX789J live hardware capture from v58-wave7 (#1158, 76.1s boot, 0 .ips crashes):
+        # ready=1 broken=0 err=0 batt_c=35 batt_dc=430 soc_dc=580 batt_soc=36
+        base.update(soc_dc=580, batt_dc=430, batt_soc=36)
+        raw_stats = (
+            "ready=1 broken=0 duty=0 target=0 auto=0 auto_duty=0 running=0 dark_pause=0 "
+            "rpm=0 pulses=0 starts=0 stops=0 c210=0x100 g210=0/0 batt_c=35 batt_dc=430 "
+            "soc_dc=580 err=0 want=0 ramp=0 chgr=0 stall=0 kicks=0 recov=0 degraded=0 "
+            "spin_min=0 thrash=0 lowbatt=0 batt_soc=36"
+        )
     elif profile == "auto-running":
         base.update(
             mode="auto", running=True, duty=62, want_duty=62, auto_mode=2, auto_duty=62,
@@ -1575,6 +1594,8 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         return run_offline_diff_suite()
     if fixture == "bundle-all":
         return run_offline_bundle_suite()
+    if fixture == "trend-all":
+        return run_offline_trend_suite()
     if fixture != "all":
         jtxt, dtxt, rtxt = _make_fixture(fixture)
         return verify_telemetry(jtxt, dtxt, rtxt, expect_profile=fixture)
@@ -1582,6 +1603,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
     profiles = (
         "boot-idle",
         "v58-wave6-live",
+        "v58-wave7-live",
         "auto-running",
         "low-batt-cap",
         "stalled",
@@ -2542,10 +2564,16 @@ def run_offline_diff_suite() -> dict[str, Any]:
     base_sng_stalled["telemetry"]["stalled"] = True
     base_sng_stalled["telemetry"]["status"] = "STALLED"
 
+    j_w6, d_w6, r_w6 = _make_fixture("v58-wave6-live")
+    j_w7, d_w7, r_w7 = _make_fixture("v58-wave7-live")
+    base_w6_live = verify_telemetry(j_w6, d_w6, r_w6, expect_profile="v58-wave6-live")
+    cur_w7_live = verify_telemetry(j_w7, d_w7, r_w7, expect_profile="v58-wave7-live")
+
     pos_cases = {
         "diff_all_expanded_pass": (base_all, cur_all_exp, "base_all", "cur_all_expanded"),
         "diff_series_steady_pass": (base_ser, cur_ser_same, "base_series", "cur_series"),
         "diff_stall_recovered_improvement": (base_sng_stalled, cur_sng_ok, "stalled_base", "recovered_cur"),
+        "diff_v58w6_to_v58w7_live_pass": (base_w6_live, cur_w7_live, "v58-wave6-live", "v58-wave7-live"),
     }
 
     # Negative regression guards (each MUST return verdict=="REGRESSION" with expected codes)
@@ -2796,6 +2824,309 @@ def _render_svg_waveform(samples: list[dict[str, Any]]) -> str:
     return "".join(parts)
 
 
+def compute_wave_trend(entries: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    """Strictly read-only multi-wave 3-way trend evolution (`nx789j.fan.trend.v1`, Wave 23)."""
+    if len(entries) < 2:
+        raise ValueError(f"--trend requires at least 2 verdict JSON files, got {len(entries)}")
+
+    rows: list[dict[str, Any]] = []
+    regressions: list[dict[str, str]] = []
+    improvements: list[dict[str, str]] = []
+
+    def add_reg(code: str, severity: str, detail: str) -> None:
+        regressions.append({"code": code, "severity": severity, "detail": detail})
+
+    def add_imp(code: str, detail: str) -> None:
+        improvements.append({"code": code, "detail": detail})
+
+    for idx, (label, obj) in enumerate(entries):
+        if not isinstance(obj, dict):
+            add_reg("invalid_wave_entry", "P0", f"wave[{idx}] ({label}) is not a JSON object")
+            continue
+        sch = str(obj.get("schema", "unknown"))
+        if sch not in VALID_COMPARE_SCHEMAS:
+            add_reg("unsupported_schema", "P0", f"wave[{idx}] ({label}) has unsupported schema={sch}")
+        if obj.get("readonly") is not True:
+            add_reg("readonly_guard_lost", "P0", f"wave[{idx}] ({label}) readonly={obj.get('readonly')!r}")
+
+        ver = str(obj.get("verdict", "FAIL"))
+        c_pass = int(obj.get("checks_passed", 0) or 0)
+        c_fail = int(obj.get("checks_failed", 0) or 0)
+        tot = c_pass + c_fail
+        pass_rate = round((c_pass * 100.0) / tot, 1) if tot > 0 else 0.0
+
+        telem = obj.get("telemetry") if isinstance(obj.get("telemetry"), dict) else None
+        summ = obj.get("summary") if isinstance(obj.get("summary"), dict) else None
+
+        spmi_err = int(telem.get("spmi_errors", 0) or 0) if telem else 0
+        dark_pause = bool(telem.get("dark_pause")) if telem else False
+        broken = bool(telem.get("broken")) if telem else False
+        duty = telem.get("duty") if telem is not None else (summ.get("duty_max") if summ is not None else None)
+        rpm = telem.get("rpm") if telem is not None else (summ.get("rpm_max") if summ is not None else None)
+        spin_min = telem.get("spin_min") if telem is not None else (summ.get("final_spin_min") if summ is not None else None)
+        rpm_eff: float | None = None
+        if isinstance(duty, int) and duty > 0 and isinstance(rpm, int):
+            rpm_eff = round(rpm / float(duty), 1)
+        soc_dc = telem.get("soc_dc") if telem is not None else None
+        batt_dc = telem.get("batt_dc") if telem is not None else None
+        batt_soc = telem.get("batt_soc") if telem is not None else None
+
+        row = {
+            "wave": label,
+            "schema": sch,
+            "verdict": ver,
+            "checks_passed": c_pass,
+            "checks_failed": c_fail,
+            "pass_rate_pct": pass_rate,
+            "spmi_errors": spmi_err,
+            "dark_pause": dark_pause,
+            "broken": broken,
+            "duty": duty,
+            "rpm": rpm,
+            "rpm_efficiency": rpm_eff,
+            "spin_min": spin_min,
+            "soc_dc": soc_dc,
+            "batt_dc": batt_dc,
+            "batt_soc": batt_soc,
+        }
+        if rows:
+            prev = rows[-1]
+            if prev["verdict"] == "PASS" and ver != "PASS":
+                add_reg("trend_verdict_regressed", "P0", f"{prev['wave']} -> {label}: verdict PASS -> {ver}")
+            elif prev["verdict"] != "PASS" and ver == "PASS":
+                add_imp("trend_verdict_recovered", f"{prev['wave']} -> {label}: verdict {prev['verdict']} -> PASS")
+
+            if spmi_err > prev["spmi_errors"]:
+                add_reg("trend_spmi_errors_increased", "P0", f"{prev['wave']} -> {label}: spmi_errors {prev['spmi_errors']} -> {spmi_err}")
+            elif prev["spmi_errors"] > 0 and spmi_err == 0:
+                add_imp("trend_spmi_errors_cleared", f"{prev['wave']} -> {label}: spmi_errors {prev['spmi_errors']} -> 0")
+
+            if (not prev["dark_pause"]) and dark_pause:
+                add_reg("trend_dark_pause_reintroduced", "P0", f"{prev['wave']} -> {label}: dark_pause reintroduced (False -> True)")
+            if (not prev["broken"]) and broken:
+                add_reg("trend_hardware_fault_new", "P0", f"{prev['wave']} -> {label}: broken tripped (False -> True)")
+
+            p_duty = prev.get("duty")
+            p_eff = prev.get("rpm_efficiency")
+            if (
+                isinstance(p_duty, int) and p_duty >= 70
+                and isinstance(duty, int) and duty >= 70
+                and isinstance(p_eff, (int, float)) and p_eff >= 150.0
+                and isinstance(rpm_eff, (int, float)) and rpm_eff < (p_eff * 0.65)
+            ):
+                add_reg(
+                    "trend_rpm_efficiency_collapsed",
+                    "P1",
+                    f"{prev['wave']} -> {label}: rpm_efficiency dropped {p_eff:.1f} -> {rpm_eff:.1f} RPM/% at duty={duty}%",
+                )
+            elif (
+                isinstance(p_eff, (int, float)) and p_eff < 140.0
+                and isinstance(rpm_eff, (int, float)) and rpm_eff >= 180.0
+            ):
+                add_imp(
+                    "trend_rpm_efficiency_recovered",
+                    f"{prev['wave']} -> {label}: rpm_efficiency recovered {p_eff:.1f} -> {rpm_eff:.1f} RPM/%",
+                )
+
+            if prev["schema"] == sch and c_pass > prev["checks_passed"] and c_fail <= prev["checks_failed"]:
+                add_imp("trend_checks_expanded", f"{prev['wave']} -> {label}: checks_passed {prev['checks_passed']} -> {c_pass}")
+        rows.append(row)
+
+    pass_waves = sum(1 for r in rows if r["verdict"] == "PASS")
+    fail_waves = len(rows) - pass_waves
+    eff_vals = [float(r["rpm_efficiency"]) for r in rows if isinstance(r["rpm_efficiency"], (int, float))]
+    spin_vals = [int(r["spin_min"]) for r in rows if isinstance(r["spin_min"], int)]
+    spmi_max = max((int(r["spmi_errors"]) for r in rows), default=0)
+    latest_pass = bool(rows) and rows[-1]["verdict"] == "PASS"
+
+    if regressions:
+        trend_verdict = "REGRESSION"
+    elif latest_pass:
+        trend_verdict = "PASS"
+    else:
+        trend_verdict = "FAIL"
+
+    return {
+        "schema": TREND_SCHEMA,
+        "verdict": trend_verdict,
+        "readonly": True,
+        "mode": "trend",
+        "wave_count": len(rows),
+        "regression_count": len(regressions),
+        "improvement_count": len(improvements),
+        "checks_passed": rows[-1]["checks_passed"] if rows else 0,
+        "checks_failed": len(regressions) if regressions else (rows[-1]["checks_failed"] if rows else 1),
+        "trend_summary": {
+            "wave_count": len(rows),
+            "pass_waves": pass_waves,
+            "fail_waves": fail_waves,
+            "first_wave": rows[0]["wave"] if rows else "?",
+            "latest_wave": rows[-1]["wave"] if rows else "?",
+            "checks_passed_delta": (rows[-1]["checks_passed"] - rows[0]["checks_passed"]) if len(rows) >= 2 else 0,
+            "spmi_errors_max": spmi_max,
+            "max_spin_min": max(spin_vals) if spin_vals else 0,
+            "rpm_efficiency_latest": eff_vals[-1] if eff_vals else None,
+            "rpm_efficiency_min": min(eff_vals) if eff_vals else None,
+            "rpm_efficiency_max": max(eff_vals) if eff_vals else None,
+        },
+        "rows": rows,
+        "regressions": regressions,
+        "improvements": improvements,
+    }
+
+
+def run_offline_trend_suite() -> dict[str, Any]:
+    """Deterministic offline multi-wave trend suite (`nx789j.fan.trend.v1`, Wave 23)."""
+    import copy
+
+    j_w6, d_w6, r_w6 = _make_fixture("v58-wave6-live")
+    j_w7, d_w7, r_w7 = _make_fixture("v58-wave7-live")
+    v_w6 = verify_telemetry(j_w6, d_w6, r_w6, expect_profile="v58-wave6-live")
+    v_w7 = verify_telemetry(j_w7, d_w7, r_w7, expect_profile="v58-wave7-live")
+
+    j_run, d_run, _ = _make_fixture("auto-running")
+    v_run1 = verify_telemetry(j_run, d_run, None, expect_profile="auto-running")
+    v_run2 = copy.deepcopy(v_run1)
+    v_run2["telemetry"]["duty"] = 75
+    v_run2["telemetry"]["want_duty"] = 75
+    v_run2["telemetry"]["auto_duty"] = 75
+    v_run2["telemetry"]["rpm"] = 16500
+    v_run2["telemetry"]["spin_min"] = 42
+    v_run3 = copy.deepcopy(v_run2)
+    v_run3["telemetry"]["duty"] = 85
+    v_run3["telemetry"]["want_duty"] = 85
+    v_run3["telemetry"]["auto_duty"] = 85
+    v_run3["telemetry"]["rpm"] = 18700
+    v_run3["telemetry"]["spin_min"] = 95
+
+    pos_specs = (
+        ("trend_v58w6_to_v58w7_live", [("v58-wave6-live", v_w6), ("v58-wave7-live", v_w7)]),
+        ("trend_3wave_thermal_efficiency", [("wave21-run", v_run1), ("wave22-run", v_run2), ("wave23-run", v_run3)]),
+    )
+
+    v_spmi_bad = copy.deepcopy(v_w7)
+    v_spmi_bad["telemetry"]["spmi_errors"] = 2
+    v_spmi_bad["verdict"] = "FAIL"
+    v_spmi_bad["checks_failed"] = 1
+
+    v_dark_bad = copy.deepcopy(v_w7)
+    v_dark_bad["telemetry"]["dark_pause"] = True
+    v_dark_bad["verdict"] = "FAIL"
+    v_dark_bad["checks_failed"] = 1
+
+    v_eff_bad = copy.deepcopy(v_run3)
+    v_eff_bad["telemetry"]["duty"] = 85
+    v_eff_bad["telemetry"]["rpm"] = 7200  # 84.7 RPM/% vs 220.0 RPM/% -> -61.5% collapse!
+
+    neg_specs = (
+        ("tamper_trend_spmi_regression", [("v58-wave6-live", v_w6), ("v58-wave7-spmi-err", v_spmi_bad)], "trend_spmi_errors_increased"),
+        ("tamper_trend_dark_pause_reintroduced", [("v58-wave6-live", v_w6), ("v58-wave7-dark", v_dark_bad)], "trend_dark_pause_reintroduced"),
+        ("tamper_trend_rpm_efficiency_collapse", [("wave22-run", v_run2), ("wave23-dusty", v_eff_bad)], "trend_rpm_efficiency_collapsed"),
+    )
+
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    trend_suites: dict[str, Any] = {}
+    neg_results: dict[str, str] = {}
+    preview_rows: list[dict[str, Any]] = []
+    preview_summary: dict[str, Any] = {}
+
+    for name, entries in pos_specs:
+        res = compute_wave_trend(entries)
+        ok = res["verdict"] == "PASS" and res["regression_count"] == 0
+        trend_suites[name] = {
+            "verdict": res["verdict"],
+            "wave_count": res["wave_count"],
+            "regression_count": res["regression_count"],
+            "improvement_count": res["improvement_count"],
+            "max_spin_min": res["trend_summary"]["max_spin_min"],
+            "rpm_efficiency_latest": res["trend_summary"]["rpm_efficiency_latest"],
+        }
+        if name == "trend_3wave_thermal_efficiency":
+            preview_rows = res["rows"]
+            preview_summary = res["trend_summary"]
+        if ok:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    for name, entries, req_code in neg_specs:
+        res = compute_wave_trend(entries)
+        codes = {r["code"] for r in res["regressions"]}
+        caught = res["verdict"] == "REGRESSION" and req_code in codes
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": TREND_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-trend-all",
+        "wave_count": len(preview_rows),
+        "regression_count": 0 if all_ok else total_failed,
+        "improvement_count": sum(s["improvement_count"] for s in trend_suites.values()),
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "trend_summary": preview_summary,
+        "rows": preview_rows,
+        "trend_suites": trend_suites,
+        "negative_guards": neg_results,
+    }
+
+
+def _render_trend_svg(verdict: dict[str, Any]) -> str:
+    """Render standalone zero-JS inline dark-theme SVG multi-wave trend chart (Wave 23)."""
+    rows = verdict.get("rows") or []
+    w, h = 640, 185
+    if not rows:
+        return (
+            f'<svg viewBox="0 0 {w} {h}" '
+            'style="width:100%;max-width:640px;background:#0f172a;border-radius:10px;">'
+            '<text x="20" y="95" fill="#94a3b8" font-family="monospace" font-size="13">'
+            'No wave rows available for trend chart</text></svg>'
+        )
+    max_pass = max(max(int(r.get("checks_passed", 0) or 0) for r in rows), 1)
+    n = len(rows)
+    left, right, top, bottom = 52, 595, 36, 146
+    span_w = max(right - left, 1)
+    bar_slot = span_w / float(n)
+    bar_w = max(18.0, min(64.0, bar_slot * 0.56))
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" '
+        'style="width:100%;max-width:640px;background:#0f172a;border-radius:10px;border:1px solid #1e293b;">',
+        '<text x="20" y="22" fill="#e2e8f0" font-family="monospace" font-size="12" font-weight="700">'
+        'Multi-Wave Evolution (Checks PASS / RPM Efficiency / SPMI Errors)</text>',
+        f'<line x1="{left}" y1="{bottom}" x2="{right}" y2="{bottom}" stroke="#334155" stroke-width="1"/>',
+    ]
+    eff_pts: list[str] = []
+    for idx, r in enumerate(rows):
+        cx = left + (idx + 0.5) * bar_slot
+        bx = cx - bar_w / 2.0
+        cp = int(r.get("checks_passed", 0) or 0)
+        bh = int(round((bottom - top) * (cp / float(max_pass))))
+        by = bottom - bh
+        fill = "#4ade80" if r.get("verdict") == "PASS" else "#f87171"
+        lbl = _esc(str(r.get("wave", f"w{idx}"))[:14])
+        eff = r.get("rpm_efficiency")
+        eff_txt = f"{eff:.0f}r/%" if isinstance(eff, (int, float)) else "idle"
+        parts.append(f'<rect x="{bx:.1f}" y="{by}" width="{bar_w:.1f}" height="{max(bh, 4)}" rx="4" fill="{fill}"/>')
+        parts.append(f'<text x="{cx:.1f}" y="{max(by - 5, 34)}" text-anchor="middle" fill="#e2e8f0" font-family="monospace" font-size="10">{cp} ({_esc(eff_txt)})</text>')
+        parts.append(f'<text x="{cx:.1f}" y="{bottom + 16}" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="10">{lbl}</text>')
+        if isinstance(eff, (int, float)):
+            ey = bottom - int(round((bottom - top) * min(float(eff), 260.0) / 260.0))
+            eff_pts.append(f"{cx:.1f},{ey}")
+    if len(eff_pts) >= 2:
+        parts.append(f'<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="{" ".join(eff_pts)}"/>')
+    parts.append('</svg>')
+    return "".join(parts)
+
+
 def _render_diff_svg(verdict: dict[str, Any]) -> str:
     """Render self-contained inline SVG bar summary for cross-wave diff reports (zero JS/CDN)."""
     ds = verdict.get("diff_summary") or {}
@@ -2846,8 +3177,11 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
 
     serial_summary = verdict.get("serial_summary")
     diff_summary = verdict.get("diff_summary")
+    trend_summary = verdict.get("trend_summary")
     if isinstance(diff_summary, dict):
         svg_html = f'<div class="chart">{_render_diff_svg(verdict)}</div>\n'
+    elif isinstance(trend_summary, dict):
+        svg_html = f'<div class="chart">{_render_trend_svg(verdict)}</div>\n'
     elif bool(sample_list) or (
         not isinstance(serial_summary, dict)
         and not isinstance(verdict.get("serial_suites"), dict)
@@ -2880,6 +3214,14 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
             ("Checks Delta", f"{diff_summary.get('checks_passed_delta', 0):+d} pass / {diff_summary.get('checks_failed_delta', 0):+d} fail"),
             ("Regressions", str(verdict.get("regression_count", 0))),
             ("Improvements", str(verdict.get("improvement_count", 0))),
+        ])
+    elif isinstance(trend_summary, dict):
+        eff_l = trend_summary.get("rpm_efficiency_latest")
+        cards.extend([
+            ("Waves (PASS/Total)", f"{trend_summary.get('pass_waves', 0)}/{trend_summary.get('wave_count', 0)}"),
+            ("Max Spin / SPMI Err", f"{trend_summary.get('max_spin_min', 0)}m / {trend_summary.get('spmi_errors_max', 0)}"),
+            ("RPM Efficiency", f"{eff_l:.1f} RPM/%" if isinstance(eff_l, (int, float)) else "idle"),
+            ("Regressions / Impr", f"{verdict.get('regression_count', 0)} / {verdict.get('improvement_count', 0)}"),
         ])
     elif isinstance(summary, dict):
         cards.extend([
@@ -3027,6 +3369,36 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
             '<h2>Userland Install Probe (RO stat)</h2>'
             '<table><thead><tr><th>Asset</th><th>State</th><th>Path / Meta</th></tr></thead>'
             f'<tbody>{"".join(rows_list)}</tbody></table>'
+        )
+    if isinstance(verdict.get("rows"), list) and verdict["rows"]:
+        rows_tr_list: list[str] = []
+        for r in verdict["rows"]:
+            eff_v = r.get("rpm_efficiency")
+            eff_str = f"{eff_v:.1f}" if isinstance(eff_v, (int, float)) else "-"
+            rows_tr_list.append(
+                f'<tr><td>{_esc(r.get("wave"))}</td>'
+                f'<td class="{"ok" if r.get("verdict") == "PASS" else "bad"}">{_esc(r.get("verdict"))}</td>'
+                f'<td>{_esc(r.get("checks_passed", 0))}/{_esc(r.get("checks_failed", 0))}</td>'
+                f'<td>{_esc(r.get("spmi_errors", 0))}</td>'
+                f'<td>{_esc(r.get("spin_min") if r.get("spin_min") is not None else "-")}</td>'
+                f'<td>{_esc(eff_str)}</td></tr>'
+            )
+        tables_html.append(
+            '<h2>Multi-Wave Evolution Trend</h2>'
+            '<table><thead><tr><th>Wave</th><th>Verdict</th><th>Pass/Fail</th><th>SPMI Err</th><th>SpinMin</th><th>RPM/%</th></tr></thead>'
+            f'<tbody>{"".join(rows_tr_list)}</tbody></table>'
+        )
+    if isinstance(verdict.get("trend_suites"), dict):
+        rows_ts = "".join(
+            f'<tr><td>{_esc(k)}</td>'
+            f'<td class="{"ok" if v.get("verdict") == "PASS" else "bad"}">{_esc(v.get("verdict"))}</td>'
+            f'<td>{_esc(v.get("wave_count", 0))} waves (reg={_esc(v.get("regression_count", 0))}, spin={_esc(v.get("max_spin_min", 0))}m)</td></tr>'
+            for k, v in verdict["trend_suites"].items()
+        )
+        tables_html.append(
+            '<h2>Trend Evolution Suites</h2>'
+            '<table><thead><tr><th>Suite</th><th>Verdict</th><th>Details</th></tr></thead>'
+            f'<tbody>{rows_ts}</tbody></table>'
         )
     if isinstance(verdict.get("bundles"), dict):
         rows = "".join(
@@ -3227,6 +3599,39 @@ def render_report_markdown(verdict: dict[str, Any], samples: list[dict[str, Any]
             )
         ks_ok = not bool(ip.get("kill_switch_active"))
         lines.append(f"| `kill_switch` | **{'CLEAR' if ks_ok else 'ACTIVE'}** | `{ip.get('kill_switch_path', CC_FAN_KILL_SWITCH_PATH)}` |")
+
+    if isinstance(verdict.get("rows"), list) and verdict["rows"]:
+        lines.extend([
+            "",
+            "## Multi-Wave Evolution Trend",
+            "",
+            "| Wave | Verdict | Checks | SPMI Err | SpinMin | RPM/% |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ])
+        for r in verdict["rows"]:
+            eff_s = f"{r['rpm_efficiency']:.1f}" if isinstance(r.get("rpm_efficiency"), (int, float)) else "-"
+            sp_s = "-" if r.get("spin_min") is None else str(r["spin_min"])
+            lines.append(
+                f"| `{r.get('wave', '?')}` | **{r.get('verdict', '?')}** | "
+                f"`{r.get('checks_passed', 0)}/{r.get('checks_failed', 0)}` | "
+                f"`{r.get('spmi_errors', 0)}` | `{sp_s}` | `{eff_s}` |"
+            )
+        if not isinstance(diff_summary, dict):
+            if verdict.get("regressions"):
+                lines.extend(["", "## Regressions Detected", "", "| Code | Severity | Detail |", "| --- | --- | --- |"])
+                for reg in verdict["regressions"]:
+                    det = str(reg.get("detail", "")).replace("|", "\\|")
+                    lines.append(f"| `{reg.get('code', '?')}` | **{reg.get('severity', 'P0')}** | {det} |")
+            if verdict.get("improvements"):
+                lines.extend(["", "## Improvements", "", "| Code | Detail |", "| --- | --- |"])
+                for imp in verdict["improvements"]:
+                    det = str(imp.get("detail", "")).replace("|", "\\|")
+                    lines.append(f"| `{imp.get('code', '?')}` | {det} |")
+
+    if isinstance(verdict.get("trend_suites"), dict):
+        lines.extend(["", "## Trend Evolution Suites", "", "| Suite | Verdict | Waves / Max Spin |", "| --- | --- | --- |"])
+        for k, v in verdict["trend_suites"].items():
+            lines.append(f"| `{k}` | **{v.get('verdict')}** | `{v.get('wave_count', 0)}` waves (`spin={v.get('max_spin_min', 0)}m`) |")
 
     if isinstance(verdict.get("bundles"), dict):
         lines.extend(["", "## Signed Bundle Audits", "", "| Bundle | Verdict | Schema / Checks |", "| --- | --- | --- |"])
@@ -3546,6 +3951,7 @@ def run_offline_bundle_suite() -> dict[str, Any]:
             ("series_bundle", run_offline_series_suite(), sample_series, True),
             ("serial_bundle", run_offline_serial_suite(), [], True),
             ("diff_bundle", run_offline_diff_suite(), [], True),
+            ("trend_bundle", run_offline_trend_suite(), [], True),
             ("fail_verdict_integrity_bundle", fail_verdict, [bad_boot_obj], False),
         )
         base_dir: Path | None = None
@@ -3654,11 +4060,11 @@ def _write_optional_outputs(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-22).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-23).")
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "series", "serial", "serial-all", "diff-all", "bundle-all", "boot-idle", "v58-wave6-live", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
+        choices=("all", "series", "serial", "serial-all", "diff-all", "bundle-all", "trend-all", "boot-idle", "v58-wave6-live", "v58-wave7-live", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
         help="Run deterministic offline fixture verification (host CI).",
     )
     src.add_argument("--stdin", action="store_true", help="Read rw-fanctl json (+ optional diag/raw stats) from stdin.")
@@ -3685,6 +4091,12 @@ def main(argv: list[str] | None = None) -> int:
         nargs=2,
         metavar=("BASE_JSON", "CUR_JSON"),
         help="Read-only cross-wave diff gate (`nx789j.fan.diff.v1`, exit code 2 on regression).",
+    )
+    src.add_argument(
+        "--trend",
+        nargs="+",
+        metavar="WAVE_JSON",
+        help="Read-only multi-wave 3-way trend evolution across >=2 wave verdicts (`nx789j.fan.trend.v1`, exit code 2 on regression).",
     )
     src.add_argument(
         "--verify-bundle",
@@ -3847,6 +4259,17 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(base_obj, dict) or not isinstance(cur_obj, dict):
                 raise ValueError("--compare inputs must both be JSON objects")
             verdict = compare_reports(base_obj, cur_obj, base_label=bp.name, cur_label=cp.name)
+        elif args.trend is not None:
+            if len(args.trend) < 2:
+                raise ValueError("--trend requires at least 2 verdict JSON files")
+            entries: list[tuple[str, dict[str, Any]]] = []
+            for p_str in args.trend:
+                p = Path(p_str)
+                obj = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(obj, dict):
+                    raise ValueError(f"--trend input {p_str} must be a JSON object")
+                entries.append((p.stem, obj))
+            verdict = compute_wave_trend(entries)
         elif args.com7:
             used_com7 = True
             verdict = run_com7_live(

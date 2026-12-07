@@ -2670,7 +2670,8 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
         assert r_dall.returncode == 0, f"--offline-fixture diff-all failed:\n{r_dall.stdout}\n{r_dall.stderr}"
         vdall = json.loads(r_dall.stdout)
         assert vdall["schema"] == "nx789j.fan.diff.v1" and vdall["verdict"] == "PASS" and vdall["readonly"] is True
-        assert vdall["checks_passed"] == 8 and vdall["checks_failed"] == 0
+        assert vdall["checks_passed"] == 9 and vdall["checks_failed"] == 0
+        assert vdall["diff_suites"]["diff_v58w6_to_v58w7_live_pass"]["verdict"] == "PASS"
         assert len(vdall["negative_guards"]) == 5 and all(v == "CAUGHT" for v in vdall["negative_guards"].values())
         dah_b = diff_all_html.read_bytes()
         dam_b = diff_all_md.read_bytes()
@@ -3245,8 +3246,9 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
         assert r_ball.returncode == 0, f"--offline-fixture bundle-all failed:\n{r_ball.stdout}\n{r_ball.stderr}"
         vball = json.loads(r_ball.stdout)
         assert vball["schema"] == "nx789j.fan.bundle_verify.v1" and vball["verdict"] == "PASS" and vball["readonly"] is True
-        assert vball["checks_passed"] == 41 and vball["checks_failed"] == 0
-        assert len(vball["bundles"]) == 5 and all(b["verdict"] == "PASS" for b in vball["bundles"].values())
+        assert vball["checks_passed"] == 48 and vball["checks_failed"] == 0
+        assert len(vball["bundles"]) == 6 and all(b["verdict"] == "PASS" for b in vball["bundles"].values())
+        assert vball["bundles"]["trend_bundle"]["verdict"] == "PASS"
         assert len(vball["negative_guards"]) == 6 and all(g == "CAUGHT" for g in vball["negative_guards"].values())
         bah_b = ball_html.read_bytes()
         bam_b = ball_md.read_bytes()
@@ -3255,6 +3257,101 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
         assert "Signed Bundle Audits" in bah and "Negative Tamper Guards" in bah
         assert "<script" not in bah.lower() and "http://" not in bah and "https://" not in bah
         assert "## Signed Bundle Audits" in bam_b.decode("utf-8")
+
+        # Wave-23: #1158 real v58-wave7 live silicon fixture + multi-wave 3-way trend evolution (`--trend` & `--offline-fixture trend-all`)
+        r_w7live = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave7-live"],
+            capture_output=True, text=True,
+        )
+        assert r_w7live.returncode == 0, f"v58-wave7-live fixture failed:\n{r_w7live.stdout}\n{r_w7live.stderr}"
+        vw7 = json.loads(r_w7live.stdout)
+        assert vw7["verdict"] == "PASS" and vw7["telemetry"]["batt_dc"] == 430 and vw7["telemetry"]["soc_dc"] == 580
+        assert vw7["telemetry"]["batt_soc"] == 36 and vw7["telemetry"]["spmi_errors"] == 0 and vw7["telemetry"]["dark_pause"] is False
+        w7_chks = {c["name"]: c["ok"] for c in vw7["checks"]}
+        assert w7_chks.get("profile_v58_wave7_live_sensors") is True and w7_chks.get("boot_idle_tlmm_g210_low") is True
+        assert w7_chks.get("diag_json_parity") is True
+
+        # Offline trend-all suite + inline SVG HTML/MD report
+        tall_html = tdp / "trend_all.html"
+        tall_md = tdp / "trend_all.md"
+        r_tall = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--offline-fixture", "trend-all",
+                "--report-html", str(tall_html),
+                "--report-md", str(tall_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_tall.returncode == 0, f"--offline-fixture trend-all failed:\n{r_tall.stdout}\n{r_tall.stderr}"
+        vtall = json.loads(r_tall.stdout)
+        assert vtall["schema"] == "nx789j.fan.trend.v1" and vtall["verdict"] == "PASS" and vtall["readonly"] is True
+        assert vtall["checks_passed"] == 5 and vtall["checks_failed"] == 0
+        assert len(vtall["trend_suites"]) == 2 and all(s["verdict"] == "PASS" for s in vtall["trend_suites"].values())
+        assert len(vtall["negative_guards"]) == 3 and all(g == "CAUGHT" for g in vtall["negative_guards"].values())
+        tah_b = tall_html.read_bytes()
+        tam_b = tall_md.read_bytes()
+        assert b"\r" not in tah_b and b"\r" not in tam_b
+        tah = tah_b.decode("utf-8")
+        assert "<svg " in tah and "Multi-Wave Evolution Trend" in tah and "Trend Evolution Suites" in tah
+        assert "<script" not in tah.lower() and "http://" not in tah and "https://" not in tah
+        assert "## Multi-Wave Evolution Trend" in tam_b.decode("utf-8")
+
+        # CLI `--trend` across 3 waves (v58-wave6-live -> v58-wave7-live -> active load) + signed bundle round-trip
+        tw6_f = tdp / "v58_wave6.json"
+        tw7_f = tdp / "v58_wave7.json"
+        tact_f = tdp / "v58_wave7_load.json"
+        tw6_f.write_text(json.dumps(vw6) + "\n", encoding="utf-8", newline="\n")
+        tw7_f.write_text(json.dumps(vw7) + "\n", encoding="utf-8", newline="\n")
+        v_load = json.loads(r_ovh.stdout)
+        v_load["telemetry"]["duty"] = 75
+        v_load["telemetry"]["rpm"] = 16500
+        v_load["telemetry"]["spin_min"] = 42
+        tact_f.write_text(json.dumps(v_load) + "\n", encoding="utf-8", newline="\n")
+        b_trend = tdp / "bundle_trend"
+        tr_html = tdp / "trend_cli.html"
+        tr_md = tdp / "trend_cli.md"
+        r_tcli = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--trend", str(tw6_f), str(tw7_f), str(tact_f),
+                "--export-bundle", str(b_trend),
+                "--report-html", str(tr_html),
+                "--report-md", str(tr_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_tcli.returncode == 0, f"--trend CLI PASS failed:\n{r_tcli.stdout}\n{r_tcli.stderr}"
+        vtcli = json.loads(r_tcli.stdout)
+        assert vtcli["schema"] == "nx789j.fan.trend.v1" and vtcli["verdict"] == "PASS" and vtcli["wave_count"] == 3
+        assert vtcli["trend_summary"]["max_spin_min"] == 42 and vtcli["trend_summary"]["rpm_efficiency_latest"] == 220.0
+        assert vtcli["trend_summary"]["spmi_errors_max"] == 0
+        r_tcli_aud = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_trend), "--require-pass"],
+            capture_output=True, text=True,
+        )
+        assert r_tcli_aud.returncode == 0 and json.loads(r_tcli_aud.stdout)["checks_passed"] == 7
+
+        # Negative CLI `--trend`: RPM efficiency collapse + SPMI error injection -> RC=2 REGRESSION
+        tdust_f = tdp / "v58_wave7_dusty.json"
+        v_dust = json.loads(json.dumps(v_load))
+        v_dust["telemetry"]["duty"] = 80
+        v_dust["telemetry"]["rpm"] = 6800  # 85.0 RPM/% vs 220.0 RPM/% -> collapse!
+        v_dust["telemetry"]["spmi_errors"] = 1
+        tdust_f.write_text(json.dumps(v_dust) + "\n", encoding="utf-8", newline="\n")
+        r_treg = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend", str(tact_f), str(tdust_f)],
+            capture_output=True, text=True,
+        )
+        assert r_treg.returncode == 2
+        vtreg = json.loads(r_treg.stdout)
+        treg_codes = {r["code"] for r in vtreg["regressions"]}
+        assert vtreg["verdict"] == "REGRESSION"
+        assert {"trend_spmi_errors_increased", "trend_rpm_efficiency_collapsed"} <= treg_codes
+
+        # CLI `--trend` with <2 files rejected with RC=2
+        r_t1 = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--trend", str(tw6_f)], capture_output=True, text=True)
+        assert r_t1.returncode == 2 and json.loads(r_t1.stdout)["verdict"] == "FAIL"
 
         # Wave-22: C-generated 24-hour (172,800-tick) diurnal long-soak milestone NDJSON -> verify_series + signed bundle round-trip
         b_soak = tdp / "bundle_soak24h"
@@ -3364,9 +3461,11 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
     assert "--export-bundle" in v_src and "--verify-bundle" in v_src and "--require-pass" in v_src
     assert "export_verification_bundle(" in v_src and "verify_verification_bundle(" in v_src
     assert "run_offline_bundle_suite(" in v_src and '"bundle-all"' in v_src
+    assert 'TREND_SCHEMA = "nx789j.fan.trend.v1"' in v_src and '"v58-wave7-live"' in v_src
+    assert '"trend-all"' in v_src and '"--trend"' in v_src and "compute_wave_trend(" in v_src
     assert '"scripts" / "host" / "hot.py"' in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (8 profiles + C<->Py parser zero-drift + legacy auto-fallback + --com7-sysctl-only + --check-install RO stat + --com7-retries + signed --export/--verify-bundle + bundle-all + 24h long-soak E2E + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")
+    print("[PASS] verify_cc_fan_live.py offline suite (9 profiles incl. v58-w6/w7 live + C<->Py parser zero-drift + legacy auto-fallback + --com7-sysctl-only + --check-install RO stat + --com7-retries + signed --export/--verify-bundle + bundle-all + --trend/trend-all + 24h long-soak E2E + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")
 
 
 def run_static_audits() -> None:
