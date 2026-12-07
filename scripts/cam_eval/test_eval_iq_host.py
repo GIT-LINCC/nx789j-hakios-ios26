@@ -7799,6 +7799,284 @@ class TestEvalIQ(unittest.TestCase):
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 153)
 
+    def test_154_wave42_com6_forensics_v58w17_all_6_anomalies_and_p0_fail_closed(self) -> None:
+        import com6_forensics as c6f
+
+        # 1) Standalone offline fixture suite PASS (7/7 negative guards CAUGHT)
+        r_fx = subprocess.run(
+            [sys.executable, str(THIS_DIR / "com6_forensics.py"), "--offline-fixture", "all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_fx.returncode, 0, r_fx.stdout + r_fx.stderr)
+        fx = json.loads(r_fx.stdout)
+        self.assertEqual(fx["schema"], "nx789j.com6.forensics.v1")
+        self.assertEqual(fx["verdict"], "PASS")
+        self.assertEqual(len(fx["negative_guards"]), 7)
+        self.assertEqual(set(fx["negative_guards"].values()), {"CAUGHT"})
+
+        # 2) Full v58-wave17 real-silicon 6-class anomaly excerpt via CLI -> rc=2 FAIL, PII redacted, pure LF, zero CDN
+        with tempfile.TemporaryDirectory(prefix="test_w42_c6_") as td:
+            tdp = pathlib.Path(td)
+            bad_log = tdp / "com6_v58_wave17_excerpt.log"
+            bad_log.write_text(
+                c6f._make_offline_v58w17_failure_excerpt()
+                + 'bt: s3 rx LE adv nm="12345678901234567" rssi=-60\n',
+                encoding="utf-8", newline="\n",
+            )
+            j_out, m_out, h_out = tdp / "c6.json", tdp / "c6.md", tdp / "c6.html"
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "com6_forensics.py"),
+                    "--com6-log", str(bad_log),
+                    "--json-out", str(j_out), "--md-out", str(m_out), "--html-out", str(h_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+            rep = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(rep["verdict"], "FAIL")
+            self.assertFalse(rep["overall_pass"])
+            self.assertEqual(rep["p0_count"], 4)
+            self.assertEqual(rep["p1_count"], 4)
+            self.assertEqual(rep["p0"]["panic_count"], 1)
+            self.assertTrue(rep["p0"]["quiesce_panic_hint"])
+            self.assertEqual(len(rep["p0"]["critical_reboots"]), 1)
+            self.assertEqual(len(rep["p0"]["useraborts"]), 3)
+            self.assertEqual(len(rep["p0"]["hakios_crashes"]), 3)
+            self.assertEqual(rep["p0"]["fatal_process_counts"].get("com.apple.backboardd", {}).get("SIGABRT"), 3)
+            self.assertEqual(len(rep["p1"]["bluetoothd_nonzero_exits"]), 1)
+            self.assertEqual(rep["p1"]["bluetoothd_nonzero_exits"][0]["code"], "0x105")
+            opcodes = [x["opcode"] for x in rep["p1"]["acm_aks_unsupported"]]
+            self.assertEqual(opcodes, ["0x1a", "0x33", "0x2b", "0x8e", "0x39"])
+            self.assertEqual(rep["p1"]["qcom_usb_loss"]["max_contention"], 539)
+            self.assertEqual(rep["p1"]["baseband_wms_total"], 2)
+            self.assertEqual(rep["p1"]["baseband_wms_errors"][0]["err"], "0x0038")
+            bc = rep["boot_confirmations"]
+            self.assertTrue(bc["effaceable_started"] and bc["effaceable_crypto_pass"])
+            self.assertTrue(bc["gpu_ring_nc_ok"] and bc["gpu_splash_zc_pass"])
+            self.assertEqual((bc["psci_ldr_osi"], bc["psci_runtime_osi"]), (1, 1))
+            for p in (j_out, m_out, h_out):
+                raw = p.read_bytes()
+                self.assertEqual(raw.count(b"\r"), 0, f"CR in {p.name}")
+                txt = raw.decode("utf-8")
+                self.assertNotIn("0000052445730001", txt)
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("<script", ht.lower())
+            self.assertNotIn("http://", ht.lower())
+            self.assertNotIn("https://", ht.lower())
+
+        # 3) Every individual P0 trigger fails closed in isolation
+        clean = c6f._make_offline_healthy_com6_log()
+        for label, extra in (
+            ("panic", "panic(cpu 1 caller 0xfffffff007001122): test @foo.c:12\n"),
+            ("crit_reboot", "com.apple.xpc.launchd|2026-12-08 <Critical>: rebooting due to critical process crashes: SpringBoard\n"),
+            ("userabort", "userabort: SpringBoard[42] aborts, shared cache slide 0x1000\n"),
+            ("hakios_crash", "hakios: crash mediaserverd[88] signal 11 pc 1111 lr 2222\n"),
+            ("sigabrt", "com.apple.xpc.launchd|2026-12-08 (user/501/com.apple.foo [9]) <Notice>: exited due to SIGABRT | sent by foo[9], ran for 100ms\n"),
+            ("sigsegv", "com.apple.xpc.launchd|2026-12-08 (user/501/com.apple.foo [9]) <Notice>: exited due to SIGSEGV | sent by kernel[0], ran for 100ms\n"),
+            ("sigbus", "com.apple.xpc.launchd|2026-12-08 (user/501/com.apple.foo [9]) <Notice>: exited due to SIGBUS | sent by kernel[0], ran for 100ms\n"),
+        ):
+            r_iso = c6f.analyze_com6_text(clean + extra)
+            self.assertFalse(r_iso["overall_pass"], f"{label} must fail closed")
+            self.assertEqual(r_iso["verdict"], "FAIL", label)
+
+        # Camera USED_STOCK_SO=0 bypass fails closed
+        r_so0 = c6f.analyze_com6_text(clean.replace("stock_so=1", "stock_so=0").replace("flags=0x68", "flags=0x70"))
+        self.assertFalse(r_so0["overall_pass"])
+        self.assertFalse(r_so0["stock_so_enforced"])
+        self.assertIn("STOCK_SO_BYPASS_VIOLATION", r_so0["safety_breaches"])
+
+    def test_155_wave42_com6_forensics_healthy_boot_pass_zero_fp_and_strict_p1_gate(self) -> None:
+        import com6_forensics as c6f
+
+        clean_plus_benign = (
+            c6f._make_offline_healthy_com6_log()
+            + "com.apple.xpc.launchd|2026-12-08 (user/501/com.redwood.cam3ad [13]) <Notice>: exited due to SIGKILL | sent by launchd.ios[1] during logout, ran for 25000ms\n"
+            + "com.apple.xpc.launchd|2026-12-08 (pid/48/com.apple.widget [210]) <Notice>: exited due to SIGTERM | sent by launchd.ios[1] during teardown\n"
+            + "com.apple.xpc.launchd|2026-12-08 (system/com.apple.logd [30]) <Notice>: exited due to exit(0), ran for 26799ms\n"
+            + "mpss-m1: config ssr_max=3 dms_poll=5s ZERO LUN5 writes\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="test_w42_clean_") as td:
+            tdp = pathlib.Path(td)
+            ok_p = tdp / "clean.log"
+            ok_p.write_text(clean_plus_benign, encoding="utf-8", newline="\n")
+            r_ok = subprocess.run(
+                [sys.executable, str(THIS_DIR / "com6_forensics.py"), "--com6-log", str(ok_p), "--json", "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            jo = json.loads(r_ok.stdout)
+            self.assertEqual(jo["verdict"], "PASS")
+            self.assertEqual((jo["p0_count"], jo["p1_count"]), (0, 0))
+            self.assertEqual(jo["p1"]["baseband_ssr_events"], [])
+
+            # P1-only alerts: default -> WARN (rc=0); --strict-p1 -> FAIL (rc=2)
+            p1_p = tdp / "p1_only.log"
+            p1_p.write_text(
+                clean_plus_benign.replace("stock_so_init_rc=0", "stock_so_init_rc=-22").replace("ois_mode=1", "ois_mode=0")
+                + "QCOM USB LOSS overflow=1 contention=88 transport=0\n"
+                + "HakiosBaseband: ssr triggered after err_fatal\n"
+                + "Can't find EffaceableStorage kext!\n",
+                encoding="utf-8", newline="\n",
+            )
+            r_w = subprocess.run(
+                [sys.executable, str(THIS_DIR / "com6_forensics.py"), "--com6-log", str(p1_p), "--json", "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_w.returncode, 0, r_w.stdout + r_w.stderr)
+            jw = json.loads(r_w.stdout)
+            self.assertEqual(jw["verdict"], "WARN")
+            self.assertEqual(jw["p0_count"], 0)
+            self.assertGreaterEqual(jw["p1_count"], 5)
+            self.assertEqual(len(jw["p1"]["baseband_ssr_events"]), 1)
+            self.assertEqual(jw["p1"]["qcom_usb_loss"]["max_overflow"], 1)
+
+            r_ws = subprocess.run(
+                [sys.executable, str(THIS_DIR / "com6_forensics.py"), "--com6-log", str(p1_p), "--strict-p1", "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ws.returncode, 2)
+
+    def test_156_wave42_fleet_dashboard_com6_forensics_cli_serial_and_silicon_fail_closed(self) -> None:
+        import com6_forensics as c6f
+        import fleet_dashboard as fd
+
+        # 1) Offline fleet fixtures all & com6-forensics-all PASS
+        for fx in ("all", "com6-forensics-all"):
+            rf = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--offline-fixture", fx],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rf.returncode, 0, f"{fx}: {rf.stdout + rf.stderr}")
+            fo = json.loads(rf.stdout)
+            self.assertEqual(fo["verdict"], "PASS", fo)
+            if fx == "all":
+                self.assertEqual(fo["checks"]["com6_forensics_p0_and_p1_ingestion"], "PASS")
+
+        with tempfile.TemporaryDirectory(prefix="test_w42_flc6_") as td:
+            tdp = pathlib.Path(td)
+            ok_log = tdp / "com6_clean.log"
+            bad_log = tdp / "com6_v58_wave17.log"
+            ok_log.write_text(c6f._make_offline_healthy_com6_log(), encoding="utf-8", newline="\n")
+            bad_log.write_text(c6f._make_offline_v58w17_failure_excerpt(), encoding="utf-8", newline="\n")
+
+            # 2) fleet_dashboard --com6-forensics standalone mode: clean rc=0, bad rc=2 + XSS/zero-CDN HTML
+            self.assertEqual(
+                subprocess.run(
+                    [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--com6-forensics", str(ok_log), "--fail-on-regression"],
+                    capture_output=True, text=True,
+                ).returncode,
+                0,
+            )
+            bh, bj, bm = tdp / "bad.html", tdp / "bad.json", tdp / "bad.md"
+            r_bf = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--com6-forensics", str(bad_log),
+                    "--title", "COM6 <script>w42()</script>",
+                    "--html-out", str(bh), "--json-out", str(bj), "--md-out", str(bm),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bf.returncode, 2)
+            self.assertEqual(json.loads(bj.read_text(encoding="utf-8"))["verdict"], "FAIL")
+            ht = bh.read_text(encoding="utf-8")
+            self.assertEqual(ht.count("\r"), 0)
+            self.assertNotIn("<script>w42()</script>", ht)
+            self.assertIn("&lt;script&gt;w42()&lt;/script&gt;", ht)
+            self.assertNotIn("http://", ht.lower())
+
+            # 3) fleet_dashboard --serial-log automatically runs COM6 forensics & fails closed on panic!
+            mrepo = tdp / "mrepo"
+            (mrepo / "scripts").mkdir(parents=True)
+            fh, fj = tdp / "ser_bad.html", tdp / "ser_bad.json"
+            r_ser = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--serial-log", str(bad_log), "--repo-root", str(mrepo),
+                    "--html-out", str(fh), "--json-out", str(fj),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ser.returncode, 2, r_ser.stdout + r_ser.stderr)
+            fjo = json.loads(fj.read_text(encoding="utf-8"))
+            self.assertEqual(fjo["verdict"], "FAIL")
+            self.assertFalse(fjo["safety_invariants_ok"])
+            self.assertTrue(any("COM6_KERNEL_PANIC" in a["code"] and a["severity"] == "P0_CRITICAL" for a in fjo["action_items"]))
+            self.assertIn("COM6 Full-System Boot &amp; Crash Forensics", fh.read_text(encoding="utf-8"))
+
+            # 4) extract_silicon_wave_snapshot fails closed on panicked com6_*.log & records forensic telemetry
+            wdir = tdp / "t155-full-platform-v58-wave17"
+            wdir.mkdir()
+            (wdir / "com6_v58_wave17.log").write_text(c6f._make_offline_v58w17_failure_excerpt(), encoding="utf-8", newline="\n")
+            snap = fd.extract_silicon_wave_snapshot(wdir, mrepo, replay_com6=False)
+            self.assertFalse(snap["overall_pass"])
+            self.assertEqual(snap["verdict"], "FAIL")
+            sil = snap["silicon_telemetry"]
+            self.assertEqual(sil["com6_panic_count"], 1)
+            self.assertEqual(sil["com6_fatal_signal_count"], 3)
+            self.assertEqual(sil["com6_bt_nonzero_exits"], 1)
+            self.assertEqual(sil["com6_acm_aks_unsupported"], 5)
+            self.assertEqual(sil["com6_usb_loss_max_contention"], 539)
+            self.assertTrue(sil["com6_effaceable_ok"])
+            self.assertTrue(sil["com6_gpu_ring_nc_ok"])
+            self.assertTrue(sil["com6_psci_osi_ok"])
+
+    def test_157_wave42_real_silicon_v58w17_and_v58w16b_com6_sample_audit(self) -> None:
+        import com6_forensics as c6f
+
+        real_w17 = pathlib.Path(r"L:\hakios-artifacts\nx789j\perf\t155-full-platform-v58-wave17\com6_v58_wave17_20261208-064822.log")
+        real_w16b = pathlib.Path(r"L:\hakios-artifacts\nx789j\perf\t155-full-platform-v58-wave16b\com6_v58_wave16b_20261207-193301.log")
+        if real_w17.is_file():
+            r17 = c6f.analyze_com6_file(real_w17)
+            self.assertEqual(r17["verdict"], "FAIL")
+            self.assertFalse(r17["overall_pass"])
+            self.assertEqual(r17["p0"]["panic_count"], 4)
+            self.assertEqual(len(r17["p0"]["critical_reboots"]), 1)
+            self.assertEqual(r17["p0"]["fatal_process_counts"].get("com.apple.backboardd", {}).get("SIGABRT"), 3)
+            self.assertEqual(len(r17["p1"]["bluetoothd_nonzero_exits"]), 1)
+            self.assertEqual(r17["p1"]["bluetoothd_nonzero_exits"][0]["code"], "0x105")
+            self.assertEqual(len(r17["p1"]["acm_aks_unsupported"]), 5)
+            self.assertEqual(r17["p1"]["qcom_usb_loss"]["max_contention"], 539)
+            self.assertEqual(r17["p1"]["baseband_wms_total"], 11)
+            self.assertEqual(len(r17["p1"]["baseband_ssr_events"]), 0)
+            self.assertTrue(r17["boot_confirmations"]["effaceable_started"])
+            self.assertTrue(r17["boot_confirmations"]["effaceable_crypto_pass"])
+            self.assertTrue(r17["boot_confirmations"]["gpu_ring_nc_ok"])
+            self.assertEqual(r17["boot_confirmations"]["psci_runtime_osi"], 1)
+            self.assertNotIn("0000052445730001", json.dumps(r17))
+            if real_w16b.is_file():
+                r16 = c6f.analyze_com6_file(real_w16b)
+                self.assertTrue(r16["overall_pass"])
+                self.assertEqual(r16["p0_count"], 0)
+        else:
+            # Portable headless Linux/xiaoxin fallback using sanitized real excerpt
+            r17 = c6f.analyze_com6_text(c6f._make_offline_v58w17_failure_excerpt(), source="v58w17_sanitized.log")
+            self.assertEqual(r17["verdict"], "FAIL")
+            self.assertEqual(r17["p0_count"], 4)
+            self.assertEqual(len(r17["p1"]["acm_aks_unsupported"]), 5)
+            r_ok = c6f.analyze_com6_text(c6f._make_offline_healthy_com6_log(), source="v58w17b_clean.log")
+            self.assertEqual(r_ok["verdict"], "PASS")
+
+    def test_158_wave42_pure_lf_all_7_cam_eval_files_and_158_test_milestone(self) -> None:
+        for fname in (
+            "eval_iq.py",
+            "verify_cam_live.py",
+            "fleet_dashboard.py",
+            "wave_pipeline.py",
+            "golden_raw_replay.py",
+            "com6_forensics.py",
+            "test_eval_iq_host.py",
+        ):
+            raw = (THIS_DIR / fname).read_bytes()
+            self.assertEqual(raw.count(b"\r"), 0, f"CR found in {fname}")
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 158)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

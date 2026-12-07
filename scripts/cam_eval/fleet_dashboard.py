@@ -51,6 +51,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 if __name__ == "__main__" and "eval_iq" not in sys.modules:
     os.environ.setdefault("EVAL_IQ_STDLIB_ONLY", "1")
 
+import com6_forensics as c6f  # noqa: E402
 import eval_iq as iq  # noqa: E402
 import golden_raw_replay as grr  # noqa: E402
 import verify_cam_live as vcl  # noqa: E402
@@ -71,6 +72,7 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.cam.serial.v1": ("cam_serial", "Camera COM6 Boot & Serial Log", 0),
     "nx789j.cam.parity5.v1": ("cam_parity5", "Camera 5-Stage Stock-Parity Diff", 0),
     "nx789j.cam.golden_raw.v1": ("cam_golden_raw", "Camera Golden-RAW 5-Stage Replay", 0),
+    "nx789j.com6.forensics.v1": ("com6_forensics", "COM6 Full-System Boot & Crash Forensics", 0),
     "nx789j.effaceable.verify.v1": ("effaceable", "EffaceableStorage (BAG1 / KeyStore)", 0),
     "nx789j.effaceable.series.v1": ("effaceable_series", "EffaceableStorage Time-Series", 0),
     "nx789j.effaceable.serial.v1": ("effaceable_serial", "EffaceableStorage COM6 Serial Log", 0),
@@ -195,6 +197,24 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
             f"scenes=G:{obj.get('scenes_green', 0)}/Y:{obj.get('scenes_yellow', 0)}/R:{obj.get('scenes_red', 0)}, "
             f"same_raw={obj.get('same_raw_verified')}, USED_STOCK_SO={obj.get('stock_so_enforced')}, "
             f"ois_flagged={obj.get('ois_flagged', False)}"
+        )
+    if schema == "nx789j.com6.forensics.v1":
+        if "scenarios" in obj and isinstance(obj.get("scenarios"), dict):
+            ng = obj.get("negative_guards") or {}
+            return (
+                f"mode={obj.get('mode', 'com6-forensics-all')}, scenarios={len(obj['scenarios'])}, "
+                f"neg_caught={sum(1 for v in ng.values() if v == 'CAUGHT')}/{len(ng)}"
+            )
+        p0b = obj.get("p0") or {}
+        p1b = obj.get("p1") or {}
+        ul = p1b.get("qcom_usb_loss") or {}
+        bc = obj.get("boot_confirmations") or {}
+        return (
+            f"P0={obj.get('p0_count', 0)}(panic={p0b.get('panic_count', 0)},fatal={len(p0b.get('fatal_signals') or [])}), "
+            f"P1={obj.get('p1_count', 0)}(bt={len(p1b.get('bluetoothd_nonzero_exits') or [])},"
+            f"acm_aks={len(p1b.get('acm_aks_unsupported') or [])},usb_ct={ul.get('max_contention', 0)},"
+            f"wms={p1b.get('baseband_wms_total', 0)}), "
+            f"eff={bc.get('effaceable_started')}, rnc={bc.get('gpu_ring_nc_ok')}, osi={bc.get('psci_runtime_osi')}"
         )
     if schema in ("nx789j.effaceable.verify.v1", "nx789j.effaceable.series.v1", "nx789j.effaceable.serial.v1"):
         ef = obj.get("effaceable") or obj.get("telemetry") or obj.get("parsed") or {}
@@ -321,6 +341,7 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
             or ".serial." in schema
             or ".parity5." in schema
             or ".golden_raw." in schema
+            or ".forensics." in schema
         )
     ):
         return None
@@ -424,6 +445,11 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
         safety_breaches.append("STOCK_SO_BYPASS_VIOLATION")
     if obj.get("same_raw_verified") is False:
         safety_breaches.append("GOLDEN_RAW_INPUT_MISMATCH")
+    if schema == "nx789j.com6.forensics.v1" and isinstance(obj.get("safety_breaches"), list):
+        for sb in obj["safety_breaches"]:
+            sbs = str(sb)
+            if sbs and sbs not in safety_breaches:
+                safety_breaches.append(sbs)
     eff_blk = obj.get("effaceable") or obj.get("telemetry") or obj.get("parsed")
     if obj.get("effaceable_crypto_ok") is False or (
         schema.startswith("nx789j.effaceable.")
@@ -675,6 +701,11 @@ def normalize_subsystem_trend(obj: Dict[str, Any], source: str = "") -> Optional
         safety_breaches.append("STOCK_SO_BYPASS_VIOLATION")
     if obj.get("same_raw_verified") is False:
         safety_breaches.append("GOLDEN_RAW_INPUT_MISMATCH")
+    if schema == "nx789j.com6.forensics.v1" and isinstance(obj.get("safety_breaches"), list):
+        for sb in obj["safety_breaches"]:
+            sbs = str(sb)
+            if sbs and sbs not in safety_breaches:
+                safety_breaches.append(sbs)
     eff_blk = obj.get("effaceable") or obj.get("telemetry") or obj.get("parsed")
     if obj.get("effaceable_crypto_ok") is False or (
         schema.startswith("nx789j.effaceable.")
@@ -1267,6 +1298,30 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
             )
         if parts:
             lines.extend(["", "## Real-Silicon Boot, Thermal & Power Telemetry", "- " + " | ".join(parts)])
+
+    c6f_rep = fleet.get("com6_forensics")
+    if isinstance(c6f_rep, dict) and c6f_rep.get("schema") == c6f.COM6_FORENSICS_SCHEMA:
+        p0b = c6f_rep.get("p0") or {}
+        p1b = c6f_rep.get("p1") or {}
+        ul = p1b.get("qcom_usb_loss") or {}
+        bc = c6f_rep.get("boot_confirmations") or {}
+        lines.extend([
+            "",
+            "## COM6 Full-System Boot & Crash Forensics",
+            (
+                f"- **Verdict**: **{c6f_rep.get('verdict')}** (`source={c6f_rep.get('source', '-')}`, `{c6f_rep.get('lines_scanned', 0)}` lines) | "
+                f"**P0**: `{c6f_rep.get('p0_count', 0)}` (panics=`{p0b.get('panic_count', 0)}`, reboots=`{len(p0b.get('critical_reboots') or [])}`, "
+                f"userabort/crash=`{len(p0b.get('useraborts') or [])}/{len(p0b.get('hakios_crashes') or [])}`, fatals=`{len(p0b.get('fatal_signals') or [])}`) | "
+                f"**P1**: `{c6f_rep.get('p1_count', 0)}` (bt=`{len(p1b.get('bluetoothd_nonzero_exits') or [])}`, "
+                f"acm_aks=`{len(p1b.get('acm_aks_unsupported') or [])}`, usb_ct=`{ul.get('max_contention', 0)}`, "
+                f"wms=`{p1b.get('baseband_wms_total', 0)}`, ssr=`{len(p1b.get('baseband_ssr_events') or [])}`)"
+            ),
+            (
+                f"- **Boot Confirmations**: Effaceable=`{bc.get('effaceable_started')}` (crypto=`{bc.get('effaceable_crypto_pass')}`), "
+                f"GPU `ring_nc={bc.get('gpu_ring_nc_ok')}`, PSCI `osi={bc.get('psci_runtime_osi')}` (`ldr={bc.get('psci_ldr_osi')}`), "
+                f"dcam=`{bc.get('dcam_ready')}`, MPSS=`{bc.get('mpss_ready_ms')}ms`, `ZERO LUN5={bc.get('zero_lun5_writes')}`"
+            ),
+        ])
     return "\n".join(lines) + "\n"
 
 
@@ -1614,6 +1669,25 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
                 "<tbody>" + "\n".join(sil_items) + "</tbody></table></div></section>\n"
             )
 
+    c6f_section = ""
+    c6f_rep = fleet.get("com6_forensics")
+    if isinstance(c6f_rep, dict) and c6f_rep.get("schema") == c6f.COM6_FORENSICS_SCHEMA:
+        p0b = c6f_rep.get("p0") or {}
+        p1b = c6f_rep.get("p1") or {}
+        ul = p1b.get("qcom_usb_loss") or {}
+        bc = c6f_rep.get("boot_confirmations") or {}
+        c6f_rows = [
+            f"<tr><td><b>Verdict / Source</b></td><td><b>{esc(str(c6f_rep.get('verdict', '-')), quote=True)}</b> (<code>{esc(str(c6f_rep.get('source', '-')), quote=True)}</code>, {int(c6f_rep.get('lines_scanned', 0))} lines)</td></tr>",
+            f"<tr><td><b>P0 Hard Gates</b></td><td><code>P0={int(c6f_rep.get('p0_count', 0))}</code> (panics={int(p0b.get('panic_count', 0))}, reboots={len(p0b.get('critical_reboots') or [])}, userabort/crash={len(p0b.get('useraborts') or [])}/{len(p0b.get('hakios_crashes') or [])}, fatals={len(p0b.get('fatal_signals') or [])}, USED_STOCK_SO={esc(str(c6f_rep.get('stock_so_enforced', True)), quote=True)})</td></tr>",
+            f"<tr><td><b>P1 Subsystem Alerts</b></td><td><code>P1={int(c6f_rep.get('p1_count', 0))}</code> (bt_nonzero={len(p1b.get('bluetoothd_nonzero_exits') or [])}, acm_aks_unique={len(p1b.get('acm_aks_unsupported') or [])}, usb_loss_max_ct={int(ul.get('max_contention', 0))}, wms_err={int(p1b.get('baseband_wms_total', 0))}, ssr={len(p1b.get('baseband_ssr_events') or [])})</td></tr>",
+            f"<tr><td><b>Boot Confirmations</b></td><td>Effaceable=<code>{esc(str(bc.get('effaceable_started')), quote=True)}</code> (crypto={esc(str(bc.get('effaceable_crypto_pass')), quote=True)}), GPU ring_nc=<code>{esc(str(bc.get('gpu_ring_nc_ok')), quote=True)}</code>, PSCI osi=<code>{esc(str(bc.get('psci_runtime_osi')), quote=True)}</code>, MPSS=<code>{esc(str(bc.get('mpss_ready_ms')), quote=True)}ms</code></td></tr>",
+        ]
+        c6f_section = (
+            "<section class=\"card\"><h2>COM6 Full-System Boot &amp; Crash Forensics</h2><div class=\"tbl-wrap\"><table>"
+            "<thead><tr><th>Category</th><th>Forensic Evidence</th></tr></thead>"
+            "<tbody>" + "\n".join(c6f_rows) + "</tbody></table></div></section>\n"
+        )
+
     # 3. Camera IQ Trend SVG + Subscore bars (if camera data present)
     cam_section = ""
     if led.get("rows") or cb.get("latest_subscores"):
@@ -1696,6 +1770,7 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
         + live_runs_section
         + cal_section
         + sil_section
+        + c6f_section
         + cam_section + "\n"
         + "<footer>Generated offline by scripts/cam_eval/fleet_dashboard.py (zero external assets).</footer>\n"
         + "</div></body>\n</html>\n"
@@ -1724,6 +1799,7 @@ def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, 
                 or ".serial." in schema
                 or ".parity5." in schema
                 or ".golden_raw." in schema
+                or ".forensics." in schema
                 or ".diff." in schema
                 or ".compare." in schema
                 or ".bundle_verify." in schema
@@ -3286,10 +3362,29 @@ def extract_silicon_wave_snapshot(
                 inputs.extend(cal_lv)
 
     # 3. Read & replay latest `com6_*.log`
+    com6_forensics_rep: Optional[Dict[str, Any]] = None
     com6_files = sorted(p for p in wdir.glob("com6_*.log") if p.is_file() and p.stat().st_size > 0)
     if com6_files:
         com6 = com6_files[-1]
         com6_tel: Dict[str, Any] = {}
+        com6_forensics_rep = c6f.analyze_com6_file(com6, strict_p1=False)
+        p0b = com6_forensics_rep.get("p0") or {}
+        p1b = com6_forensics_rep.get("p1") or {}
+        bc = com6_forensics_rep.get("boot_confirmations") or {}
+        ul = p1b.get("qcom_usb_loss") or {}
+        sil["com6_p0_count"] = int(com6_forensics_rep.get("p0_count", 0))
+        sil["com6_p1_count"] = int(com6_forensics_rep.get("p1_count", 0))
+        sil["com6_panic_count"] = int(p0b.get("panic_count", 0))
+        sil["com6_fatal_signal_count"] = len(p0b.get("fatal_signals") or [])
+        sil["com6_bt_nonzero_exits"] = len(p1b.get("bluetoothd_nonzero_exits") or [])
+        sil["com6_acm_aks_unsupported"] = len(p1b.get("acm_aks_unsupported") or [])
+        sil["com6_usb_loss_max_contention"] = int(ul.get("max_contention", 0))
+        sil["com6_bb_wms_err_count"] = int(p1b.get("baseband_wms_total", 0))
+        sil["com6_effaceable_ok"] = bool(bc.get("effaceable_started") and bc.get("effaceable_crypto_pass"))
+        sil["com6_gpu_ring_nc_ok"] = bool(bc.get("gpu_ring_nc_ok"))
+        sil["com6_psci_osi_ok"] = bool(bc.get("psci_runtime_osi") == 1 or bc.get("psci_ldr_osi") == 1)
+        if int(com6_forensics_rep.get("p0_count", 0)) > 0 or com6_forensics_rep.get("stock_so_enforced") is False:
+            inputs.append(("com6_forensics", com6_forensics_rep))
         if replay_com6:
             sr_in, serial_runs = run_fleet_serial_log_audit(
                 repo_root=repo_root,
@@ -3314,6 +3409,8 @@ def extract_silicon_wave_snapshot(
 
     fleet = build_fleet_summary(inputs)
     fleet["wave_name"] = inferred
+    if com6_forensics_rep is not None:
+        fleet["com6_forensics"] = com6_forensics_rep
     if serial_runs:
         fleet["serial_log_runs"] = serial_runs
     if calibrations:
@@ -6115,6 +6212,23 @@ def run_offline_fleet_suite() -> Dict[str, Any]:
     checks["golden_raw_and_v58w17_subsystems"] = "PASS" if w17_gate_ok else "FAIL"
     ok = ok and w17_gate_ok
 
+    # Wave 42: COM6 Full-System Boot & Crash Forensics ingestion & P0 fail-closed guards
+    c6_suite = c6f.run_offline_com6_forensics_suite()
+    c6_w17_bad = c6f.analyze_com6_text(c6f._make_offline_v58w17_failure_excerpt(), source="v58w17_excerpt.log")
+    c6_clean = c6f.analyze_com6_text(c6f._make_offline_healthy_com6_log(), source="clean.log")
+    f_c6_ok = build_fleet_summary(green_in[:1] + [("com6_forensics", c6_clean)])
+    f_c6_bad = build_fleet_summary(green_in[:1] + [("com6_forensics", c6_w17_bad)])
+    c6_gate_ok = (
+        c6_suite["overall_pass"] is True
+        and f_c6_ok["verdict"] == "PASS"
+        and f_c6_bad["verdict"] == "FAIL"
+        and f_c6_bad["safety_invariants_ok"] is False
+        and any("COM6_KERNEL_PANIC" in a["code"] and a["severity"] == "P0_CRITICAL" for a in f_c6_bad["action_items"])
+        and any("COM6_CRITICAL_PROCESS_REBOOT" in a["code"] and a["severity"] == "P0_CRITICAL" for a in f_c6_bad["action_items"])
+    )
+    checks["com6_forensics_p0_and_p1_ingestion"] = "PASS" if c6_gate_ok else "FAIL"
+    ok = ok and c6_gate_ok
+
     return {
         "schema": FLEET_SCHEMA,
         "readonly": True,
@@ -6589,7 +6703,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Diff two nx789j.fleet.dashboard.v1 snapshots or signed morning bundle dirs and gate cross-wave regressions",
     )
     ap.add_argument("--max-parity-drop", type=float, default=0.25, help="Max allowed Camera ObjParity/10 drop in --compare-fleet / --fleet-trend (default: 0.25)")
-    ap.add_argument("--offline-fixture", choices=("all", "bundle-all", "trend-all", "parity5-all", "golden-raw-all"), help="Run deterministic offline fleet CI fixture suite (all / bundle-all / trend-all / parity5-all / golden-raw-all)")
+    ap.add_argument("--offline-fixture", choices=("all", "bundle-all", "trend-all", "parity5-all", "golden-raw-all", "com6-forensics-all"), help="Run deterministic offline fleet CI fixture suite (all / bundle-all / trend-all / parity5-all / golden-raw-all / com6-forensics-all)")
     ap.add_argument(
         "--run-all-offline-ci",
         action="store_true",
@@ -6630,6 +6744,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=pathlib.Path,
         default=None,
         help="Read-only COM6 boot-log file to audit across every discovered verifier supporting --serial-log",
+    )
+    ap.add_argument(
+        "--com6-forensics",
+        type=pathlib.Path,
+        default=None,
+        help="Read-only COM6 full-system crash/panic/BT/ACM-AKS/USB-LOSS/Baseband/Camera forensics gate (nx789j.com6.forensics.v1)",
+    )
+    ap.add_argument(
+        "--strict-p1",
+        action="store_true",
+        help="With --com6-forensics / --serial-log, fail closed (exit 2) on P1 subsystem alerts as well as P0 crashes",
     )
     ap.add_argument(
         "--strict-serial",
@@ -6790,10 +6915,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             res = vcl.run_offline_parity5_suite()
         elif args.offline_fixture == "golden-raw-all":
             res = grr.run_offline_golden_raw_suite()
+        elif args.offline_fixture == "com6-forensics-all":
+            res = c6f.run_offline_com6_forensics_suite()
         else:
             res = run_offline_fleet_suite()
         print(json.dumps(res, indent=2, ensure_ascii=False))
-        return 0 if res["verdict"] == "PASS" else (2 if args.offline_fixture in ("bundle-all", "trend-all", "parity5-all", "golden-raw-all") else 1)
+        return 0 if res["verdict"] == "PASS" else (2 if args.offline_fixture in ("bundle-all", "trend-all", "parity5-all", "golden-raw-all", "com6-forensics-all") else 1)
+
+    if (
+        args.com6_forensics
+        and not args.run_all_offline_ci
+        and not args.serial_log
+        and not args.run_live_com7
+        and not args.fleet_dir
+        and not args.input
+    ):
+        crep = c6f.analyze_com6_file(args.com6_forensics, strict_p1=args.strict_p1)
+        ctitle = args.title if args.title != "NX789J Overnight Master Fleet Dashboard" else "NX789J COM6 Full-System Boot & Crash Forensics"
+        cmd_txt = c6f.format_com6_forensics_markdown(crep, title=ctitle)
+        print(cmd_txt)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(cmd_txt, encoding="utf-8", newline="\n")
+        if args.html_out:
+            args.html_out.parent.mkdir(parents=True, exist_ok=True)
+            args.html_out.write_text(c6f.render_com6_forensics_html(crep, title=ctitle), encoding="utf-8", newline="\n")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(crep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+        if args.fail_on_regression and not crep["overall_pass"]:
+            return 2
+        return 0
 
     inputs: List[Tuple[str, Dict[str, Any]]] = []
     ci_runs: List[Dict[str, Any]] = []
@@ -6802,6 +6954,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     serial_runs: List[Dict[str, Any]] = []
     serial_cals: List[Dict[str, Any]] = []
     serial_sil_tel: Dict[str, Any] = {}
+    com6_forensics_rep: Optional[Dict[str, Any]] = None
     if args.run_all_offline_ci:
         root = args.repo_root or THIS_DIR.parents[1]
         ci_in, ci_runs = run_all_offline_ci(
@@ -6823,6 +6976,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             silicon_telemetry_out=serial_sil_tel,
         )
         inputs.extend(sr_in)
+        com6_forensics_rep = c6f.analyze_com6_file(args.serial_log, strict_p1=args.strict_p1)
+        inputs.append(("com6_forensics", com6_forensics_rep))
+    if args.com6_forensics:
+        com6_forensics_rep = c6f.analyze_com6_file(args.com6_forensics, strict_p1=args.strict_p1)
+        inputs.append(("com6_forensics", com6_forensics_rep))
     if args.run_live_com7:
         root = args.repo_root or THIS_DIR.parents[1]
         only_list = [x.strip() for x in args.only.split(",")] if args.only else None
@@ -6869,6 +7027,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         fleet["serial_log_calibrations"] = serial_cals
     if serial_sil_tel:
         fleet["silicon_telemetry"] = serial_sil_tel
+    if com6_forensics_rep is not None:
+        fleet["com6_forensics"] = com6_forensics_rep
     md = render_fleet_markdown(fleet, title=args.title)
     print(md)
 
