@@ -832,6 +832,37 @@ test_qtimer_sync_and_batch_window(void)
 	CHECK(rw_sensors_batch_window(0ULL, 20ULL, 0u, 32u, NULL, NULL, NULL) == 0u);
 	CHECK(rw_sensors_batch_window(0ULL, 20ULL, 128u, 0u, NULL, NULL, NULL) == 0u);
 
+	/* 8. Wave 12 Stage 1 accel lost-wakeup race & bounded attr retry convergence */
+	{
+		bool disc[RW_SENSOR_COUNT] = { false, true, true, true, true };
+		bool done[RW_SENSOR_COUNT] = { false, false, true, true, true };
+		uint8_t tries[RW_SENSOR_COUNT] = { 0u, 0u, 1u, 1u, 1u };
+		/* Pass 1: gyro (idx=1) needs attrs; accel (idx=0) has not arrived yet */
+		CHECK(rw_sensors_missing_attr_mask(disc, done, tries, RW_SENSOR_ATTR_MAX_TRIES) == (1u << RW_SENSOR_GYRO));
+		/* While probing gyro, accel SUID arrives asynchronously & gyro finishes */
+		tries[RW_SENSOR_GYRO]++;
+		done[RW_SENSOR_GYRO] = true;
+		disc[RW_SENSOR_ACCEL] = true;
+		/* Pass 2 MUST immediately catch accel (idx=0) instead of clearing need_attr_probe! */
+		CHECK(rw_sensors_missing_attr_mask(disc, done, tries, RW_SENSOR_ATTR_MAX_TRIES) == (1u << RW_SENSOR_ACCEL));
+		tries[RW_SENSOR_ACCEL]++;
+		done[RW_SENSOR_ACCEL] = true;
+		CHECK(rw_sensors_missing_attr_mask(disc, done, tries, RW_SENSOR_ATTR_MAX_TRIES) == 0u);
+		/* Bounded retry cap: silent sensor stops probing after RW_SENSOR_ATTR_MAX_TRIES (0 infinite wakeup) */
+		done[RW_SENSOR_ACCEL] = false;
+		tries[RW_SENSOR_ACCEL] = 0u;
+		for (uint8_t tr = 0u; tr < RW_SENSOR_ATTR_MAX_TRIES; tr++) {
+			CHECK(rw_sensors_missing_attr_mask(disc, done, tries, RW_SENSOR_ATTR_MAX_TRIES) == (1u << RW_SENSOR_ACCEL));
+			tries[RW_SENSOR_ACCEL]++;
+		}
+		CHECK(rw_sensors_missing_attr_mask(disc, done, tries, RW_SENSOR_ATTR_MAX_TRIES) == 0u);
+		/* Defensive NULL / max_tries==0 guards */
+		CHECK(rw_sensors_missing_attr_mask(NULL, done, tries, RW_SENSOR_ATTR_MAX_TRIES) == 0u);
+		CHECK(rw_sensors_missing_attr_mask(disc, NULL, tries, RW_SENSOR_ATTR_MAX_TRIES) == 0u);
+		CHECK(rw_sensors_missing_attr_mask(disc, done, NULL, RW_SENSOR_ATTR_MAX_TRIES) == 0u);
+		CHECK(rw_sensors_missing_attr_mask(disc, done, tries, 0u) == 0u);
+	}
+
 	printf("PASS test_qtimer_sync_and_batch_window\n");
 }
 
@@ -2409,6 +2440,7 @@ with tempfile.TemporaryDirectory(prefix="nx789j_t117_als_bl_") as td:
         "_rw_als_filter_on_manual_hold",
         "_rw_qtimer_sync_map",
         "_rw_sensors_batch_window",
+        "_rw_sensors_missing_attr_mask",
     ):
         assert must in sns_defs, f"missing defined symbol {{must}} in redwood_sensors.o"
 

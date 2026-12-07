@@ -360,6 +360,17 @@ int main(void) {
         assert(st == 10ULL && nx == 42ULL && drop == 0u);
         assert(rw_sensors_batch_window(nx, 60ULL, 128u, 32u, &drop, &st, &nx) == 18u);
         assert(st == 42ULL && nx == 60ULL && drop == 0u);
+
+        /* Wave 12: Stage 1 accel lost-wakeup race & bounded retry cap dual-compiler check */
+        bool disc[RW_SENSOR_COUNT] = { false, true, true, true, true };
+        bool done[RW_SENSOR_COUNT] = { false, false, true, true, true };
+        uint8_t tries[RW_SENSOR_COUNT] = { 0u, 0u, 1u, 1u, 1u };
+        assert(rw_sensors_missing_attr_mask(disc, done, tries, RW_SENSOR_ATTR_MAX_TRIES) == (1u << RW_SENSOR_GYRO));
+        done[RW_SENSOR_GYRO] = true;
+        disc[RW_SENSOR_ACCEL] = true;
+        assert(rw_sensors_missing_attr_mask(disc, done, tries, RW_SENSOR_ATTR_MAX_TRIES) == (1u << RW_SENSOR_ACCEL));
+        tries[RW_SENSOR_ACCEL] = RW_SENSOR_ATTR_MAX_TRIES;
+        assert(rw_sensors_missing_attr_mask(disc, done, tries, RW_SENSOR_ATTR_MAX_TRIES) == 0u);
     }
 
     /* 5. 50,000-step deterministic xorshift64 strict ASan+UBSan Fuzz on kernel rate/escalation/dark/mount/orient/PB */
@@ -484,6 +495,13 @@ static void *kernel_worker(void *p) {
         assert(rw_ssc_pick_accel_high_rate_milli_hz(&attr, target) > 0u);
         assert(rw_ssc_pick_mag_rate_milli_hz(&attr, target) > 0u);
         assert(rw_sensors_effective_accel_hz(20u, (uint32_t)(rng & 3u), target) >= 20u);
+        {
+            bool d[RW_SENSOR_COUNT] = { true, true, true, true, true };
+            bool a[RW_SENSOR_COUNT] = { (rng & 1u) != 0u, true, true, true, true };
+            uint8_t tr[RW_SENSOR_COUNT] = { (uint8_t)((rng >> 2) & 3u), 1u, 1u, 1u, 1u };
+            uint32_t mm = rw_sensors_missing_attr_mask(d, a, tr, RW_SENSOR_ATTR_MAX_TRIES);
+            assert((mm & ~1u) == 0u);
+        }
         bool dark = ((rng >> 10) & 1u) != 0u;
         uint32_t sub = dark ? 0u : 0x3u;
         uint32_t slp = rw_sensors_worker_sleep_ms_v26(
@@ -1411,8 +1429,12 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert "live-v58-wave7-dark-standby" in j_all["profiles"]
         assert "live-v58-wave8-measure" in j_all["profiles"]
         assert "live-v58-wave13-dark" in j_all["profiles"]
+        assert "live-v58-wave17b-arkit-qt" in j_all["profiles"]
+        assert "live-v58-wave17b-dark-standby" in j_all["profiles"]
         assert j_all["negative_guards"].get("fault-bright-suspended") == "CAUGHT"
         assert j_all["negative_guards"].get("fault-hid-65292-5-not-ready") == "CAUGHT"
+        assert j_all["negative_guards"].get("fault-qtimer-fallback-active") == "CAUGHT"
+        assert j_all["negative_guards"].get("fault-dark-prox-ref-leak") == "CAUGHT"
         assert all(v == "CAUGHT" for v in j_all["negative_guards"].values())
 
         rc_ser, j_ser = run_verifier([
@@ -1433,8 +1455,12 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert j_log["schema"] == "nx789j.sensors_arkit.serial.v1"
         assert "live_v58_wave9_com6_progressive" in j_log["scenarios"]
         assert "live_v58_wave13_com6_boot" in j_log["scenarios"]
+        assert "live_v58_wave17b_com6_boot" in j_log["scenarios"]
         for req_ng in (
             "fault_vhid_null_4th_fusion_ptr",
+            "fault_wave11_prox_null_ptr",
+            "fault_wave11_prox_placement_crash",
+            "fault_wave12_accel_missing_attrs",
             "fault_real_lun5_write",
             "fault_piggyback_0x1ee_with_zero_lun5",
             "fault_partial_4of5_suids",

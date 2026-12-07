@@ -1835,6 +1835,32 @@ rw_sensors_batch_window(uint64_t since, uint64_t head, uint32_t ring_sz, uint32_
 }
 
 /*
+ * Pure Stage 1 missing-attribute probe bitmask (FP_ARITH=0):
+ * Bit i is set iff slot i is discovered, has not yet received ATTR_EVENT (!attr_done),
+ * and has remaining bounded probe attempts (attr_tries[i] < max_tries).
+ * Fixes the Wave 12 lost-wakeup race where an async SUID_EVENT for an earlier slot
+ * (e.g. accel idx=0 arriving while fetching gyro idx=1) had need_attr_probe cleared at
+ * the end of a single forward pass.
+ */
+uint32_t
+rw_sensors_missing_attr_mask(const bool discovered[RW_SENSOR_COUNT],
+    const bool attr_done[RW_SENSOR_COUNT], const uint8_t attr_tries[RW_SENSOR_COUNT],
+    uint8_t max_tries)
+{
+	uint32_t mask = 0u;
+
+	if (discovered == NULL || attr_done == NULL || attr_tries == NULL || max_tries == 0u) {
+		return 0u;
+	}
+	for (unsigned i = 0u; i < RW_SENSOR_COUNT; i++) {
+		if (discovered[i] && !attr_done[i] && attr_tries[i] < max_tries) {
+			mask |= (1u << i);
+		}
+	}
+	return mask;
+}
+
+/*
  * 4-way gravity orientation hysteresis FSM:
  *   - Rejects free-fall / vigorous shake: |g|^2 outside [500^2, 1600^2] mg^2
  *   - Rejects flat-on-table posture: |az| > 820 mg (tilt < ~35 deg from horizontal)
@@ -5275,6 +5301,7 @@ struct rw_sensor_slot {
 	bool                    discovered;
 	bool                    attr_done;
 	bool                    subscribed;
+	uint8_t                 attr_tries;
 	uint32_t                suid_count;
 	struct rw_ssc_suid      suid;           /* primary SUID */
 	struct rw_ssc_attr_info attr;
@@ -5585,6 +5612,7 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 				if (!sl->discovered) {
 					sl->suid = sev.suids[0];
 					sl->discovered = true;
+					sl->attr_tries = 0u;
 					rw_ssc_mount_matrix_identity(sl->attr.mount_q16);
 					g_sns.need_attr_probe = true;
 				}
@@ -5622,6 +5650,14 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 		if (idx >= 0) {
 			g_sns.slots[idx].attr = attr;
 			g_sns.slots[idx].attr_done = true;
+			if (idx == RW_SENSOR_ACCEL && g_sns.slots[idx].subscribed &&
+			    attr.rate_count > 0u) {
+				uint32_t want_mhz = rw_ssc_pick_accel_high_rate_milli_hz(&attr,
+				    g_sns.applied_accel_hz ? g_sns.applied_accel_hz : g_sns.accel_hz);
+				if (want_mhz != g_sns.slots[idx].active_rate_mhz) {
+					g_sns.applied_accel_hz = 0u;
+				}
+			}
 		}
 		g_sns.attr_reply_seq++;
 		wakeup(&g_sns);
@@ -5915,39 +5951,94 @@ sensors_wait_seq_change(uint32_t *seq_field, uint32_t before, uint32_t timeout_m
 
 /* ---- Stage 1: Read-only SUID_LOOKUP + GET_ATTRIBUTES discovery ---- */
 
+/* Called with sensors_lock held. */
+static uint32_t
+sensors_missing_attr_mask_locked(void)
+{
+	bool disc[RW_SENSOR_COUNT];
+	bool done[RW_SENSOR_COUNT];
+	uint8_t tries[RW_SENSOR_COUNT];
+
+	for (unsigned i = 0u; i < RW_SENSOR_COUNT; i++) {
+		disc[i] = g_sns.slots[i].discovered;
+		done[i] = g_sns.slots[i].attr_done;
+		tries[i] = g_sns.slots[i].attr_tries;
+	}
+	return rw_sensors_missing_attr_mask(disc, done, tries, RW_SENSOR_ATTR_MAX_TRIES);
+}
+
+static void
+sensors_wait_attr_done(unsigned idx, uint32_t timeout_ms)
+{
+	struct timespec ts = { .tv_sec = 0, .tv_nsec = 25 * NSEC_PER_MSEC };
+	uint64_t deadline = sensors_now_ms() + timeout_ms;
+
+	if (idx >= RW_SENSOR_COUNT) {
+		return;
+	}
+	lck_mtx_lock(&sensors_lock);
+	while (!g_sns.stopping && !g_sns.slots[idx].attr_done && sensors_now_ms() < deadline) {
+		msleep(&g_sns, &sensors_lock, PZERO, "nx789j-sns-attr", &ts);
+	}
+	lck_mtx_unlock(&sensors_lock);
+}
+
 static unsigned
 sensors_fetch_missing_attrs(void)
 {
 	uint8_t pb[RW_SSC_MAX_REQ_PB];
 	unsigned found_total = 0u;
 
-	for (unsigned i = 0; i < RW_SENSOR_COUNT && !g_sns.stopping; i++) {
-		struct rw_ssc_suid uid;
-		uint32_t seq;
-		bool disc, done;
-		int len;
+	/*
+	 * Run up to 2 convergence passes and clear need_attr_probe BEFORE scanning so an async
+	 * SUID_EVENT arriving for an earlier slot (e.g. accel idx=0 arriving during gyro idx=1's
+	 * GET_ATTRIBUTES wait) is probed immediately before Stage 1 summary & Stage 2 subscribe.
+	 */
+	for (unsigned pass = 0u; pass < 2u && !g_sns.stopping; pass++) {
+		uint32_t mask;
 
 		lck_mtx_lock(&sensors_lock);
-		disc = g_sns.slots[i].discovered;
-		done = g_sns.slots[i].attr_done;
-		uid = g_sns.slots[i].suid;
-		seq = g_sns.attr_reply_seq;
+		g_sns.need_attr_probe = false;
+		mask = sensors_missing_attr_mask_locked();
 		lck_mtx_unlock(&sensors_lock);
+		if (mask == 0u) {
+			break;
+		}
+		for (unsigned i = 0u; i < RW_SENSOR_COUNT && !g_sns.stopping; i++) {
+			struct rw_ssc_suid uid;
+			bool do_probe = false;
+			int len;
 
-		if (!disc) {
-			continue;
-		}
-		found_total++;
-		if (done) {
-			continue;
-		}
-		len = rw_ssc_pb_encode_attr_req(uid, pb, sizeof(pb));
-		if (sensors_send_pb(pb, len)) {
-			sensors_wait_seq_change(&g_sns.attr_reply_seq, seq, SENSOR_PROBE_WAIT_MS);
+			if ((mask & (1u << i)) == 0u) {
+				continue;
+			}
+			lck_mtx_lock(&sensors_lock);
+			if (g_sns.slots[i].discovered && !g_sns.slots[i].attr_done &&
+			    g_sns.slots[i].attr_tries < RW_SENSOR_ATTR_MAX_TRIES) {
+				uid = g_sns.slots[i].suid;
+				g_sns.slots[i].attr_tries++;
+				do_probe = true;
+			}
+			lck_mtx_unlock(&sensors_lock);
+			if (!do_probe) {
+				continue;
+			}
+			len = rw_ssc_pb_encode_attr_req(uid, pb, sizeof(pb));
+			if (sensors_send_pb(pb, len)) {
+				sensors_wait_attr_done(i, SENSOR_PROBE_WAIT_MS);
+			}
 		}
 	}
+
 	lck_mtx_lock(&sensors_lock);
-	g_sns.need_attr_probe = false;
+	for (unsigned i = 0u; i < RW_SENSOR_COUNT; i++) {
+		if (g_sns.slots[i].discovered) {
+			found_total++;
+		}
+	}
+	if (sensors_missing_attr_mask_locked() != 0u) {
+		g_sns.need_attr_probe = true;
+	}
 	lck_mtx_unlock(&sensors_lock);
 	return found_total;
 }
@@ -7248,7 +7339,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		applied_hz = g_sns.applied_accel_hz;
 		svc_ok = g_sns.svc_online;
 		reg_ok = g_sns.registry_found;
-		need_attr = g_sns.need_attr_probe;
+		need_attr = !dark && (g_sns.need_attr_probe || sensors_missing_attr_mask_locked() != 0u);
 		if (!dark && (en & RW_SENSOR_EN_AUTO_BL) != 0u &&
 		    (g_sns.bl_sync_manual_seq || !g_sns.bl_manual_seq_valid)) {
 			need_mseq_sync = true;
@@ -7560,6 +7651,10 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 		    g_sns.accel_client_refs, g_sns.applied_accel_hz,
 		    g_sns.mag_client_refs, g_sns.mag_applied_hz);
 	}
+	if (g_sns.prox_client_refs > 0u) {
+		pos = buf_append(buf, sizeof(buf), pos, "prox_refs=(r=%u,wd=%u) ",
+		    g_sns.prox_client_refs, g_sns.prox_wake_dark ? 1u : 0u);
+	}
 	if (g_sns.qtsync.mapped_count > 0u || g_sns.qtsync.fallback_count > 0u) {
 		pos = buf_append(buf, sizeof(buf), pos, "qt=(ok=%u,rs=%u,cl=%u,fb=%u) ",
 		    g_sns.qtsync.initialized ? 1u : 0u, g_sns.qtsync.resync_count,
@@ -7722,6 +7817,7 @@ redwood_sensors_service_event(bool arrived, uint32_t node, uint32_t port)
 		rw_qtimer_sync_reset_offset(&g_sns.qtsync);
 		for (unsigned i = 0; i < RW_SENSOR_COUNT; i++) {
 			g_sns.slots[i].subscribed = false;
+			g_sns.slots[i].attr_tries = 0u;
 		}
 	}
 	wakeup(&g_sns);
@@ -7774,6 +7870,7 @@ redwood_sensors_adsp_up(void)
 	g_sns.gyro_last_ts = 0ULL;
 	g_sns.mag_last_ts = 0ULL;
 	for (unsigned i = 0; i < RW_SENSOR_COUNT; i++) {
+		g_sns.slots[i].attr_tries = 0u;
 		rw_ssc_mount_matrix_identity(g_sns.slots[i].attr.mount_q16);
 	}
 	strlcpy(g_sns.state, "starting", sizeof(g_sns.state));

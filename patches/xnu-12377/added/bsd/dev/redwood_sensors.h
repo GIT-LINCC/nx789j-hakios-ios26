@@ -121,6 +121,7 @@
 #define RW_SENSOR_ACCEL_HZ_MIN          10u
 #define RW_SENSOR_ACCEL_HZ_MAX          25u
 #define RW_SENSOR_ACCEL_HZ_DEFAULT      20u
+#define RW_SENSOR_ATTR_MAX_TRIES        3u
 
 /* ---- Sensor kinds ---- */
 
@@ -483,6 +484,9 @@ uint64_t rw_qtimer_sync_map(struct rw_qtimer_sync *sync, uint64_t qtimer_ts, uin
 uint32_t rw_sensors_batch_window(uint64_t since, uint64_t head, uint32_t ring_sz,
              uint32_t batch_max, uint32_t *dropped_total, uint64_t *start_out,
              uint64_t *next_since_out);
+uint32_t rw_sensors_missing_attr_mask(const bool discovered[RW_SENSOR_COUNT],
+             const bool attr_done[RW_SENSOR_COUNT], const uint8_t attr_tries[RW_SENSOR_COUNT],
+             uint8_t max_tries);
 
 void rw_orient_fsm_init(struct rw_orient_fsm *fsm);
 bool rw_orient_fsm_update(struct rw_orient_fsm *fsm, int32_t ax_mg, int32_t ay_mg, int32_t az_mg,

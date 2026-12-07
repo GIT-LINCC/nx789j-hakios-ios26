@@ -159,6 +159,9 @@ def parse_sensor_stats(raw_text: str) -> Dict[str, Any]:
         "gyro_refs": 0,
         "gyro_seq": 0,
         "imu_refs": {"accel_refs": 0, "accel_hz": 0, "mag_refs": 0, "mag_hz": 0},
+        "prox_refs": 0,
+        "prox_wake_dark": 0,
+        "qtsync": None,
         "rpc": {},
     }
     if not out["raw_present"]:
@@ -255,6 +258,20 @@ def parse_sensor_stats(raw_text: str) -> Dict[str, Any]:
             "accel_hz": int(mr.group(2)),
             "mag_refs": int(mr.group(3)),
             "mag_hz": int(mr.group(4)),
+        }
+
+    mp = re.search(r"prox_refs=\(r=(\d+),wd=(\d+)\)", clean)
+    if mp:
+        out["prox_refs"] = int(mp.group(1))
+        out["prox_wake_dark"] = int(mp.group(2))
+
+    mqt = re.search(r"qt=\(ok=(\d+),rs=(\d+),cl=(\d+),fb=(\d+)\)", clean)
+    if mqt:
+        out["qtsync"] = {
+            "ok": int(mqt.group(1)),
+            "resync": int(mqt.group(2)),
+            "clamp": int(mqt.group(3)),
+            "fallback": int(mqt.group(4)),
         }
 
     mrpc = re.search(
@@ -357,13 +374,31 @@ def verify_sensor_snapshot(
     else:
         add_check("fastrpc_sensorspd_healthy", False, "rpc section missing from hw.nx789j_sensor_stats")
 
-    # Dark-screen power invariant: dark=1 MUST unsubscribe all SSC sensors (sub=0x0)
+    # Dark-screen power invariant: dark=1 MUST unsubscribe all SSC sensors (sub=0x0) and hold 0 prox refs
     dark = parsed["dark"]
     sub = parsed["sub_mask"] or 0
     if dark == 1:
-        add_check("dark_screen_zero_sub", sub == 0, f"dark=1 sub={hex(sub)} (must be 0x0 for 5000ms standby)")
+        add_check(
+            "dark_screen_zero_sub",
+            sub == 0 and parsed["prox_refs"] == 0,
+            f"dark=1 sub={hex(sub)} prox_refs={parsed['prox_refs']} (must be sub=0x0 & prox_refs=0 for 5000ms standby)",
+        )
     else:
         add_check("bright_screen_accel_subscribed", (sub & 0x1) != 0, f"dark=0 sub={hex(sub)}")
+
+    # Wave 10 QTimer (19.2 MHz) -> mach_absolute_time() VIO clock-sync health when reported
+    if parsed["qtsync"] is not None:
+        qt = parsed["qtsync"]
+        imu_samples = sum(parsed["suids"].get(k, {}).get("samples", 0) for k in ("accel", "gyro", "mag"))
+        if dark == 0 and imu_samples > 0:
+            qt_ok = (qt["ok"] == 1 and qt["fallback"] == 0 and qt["resync"] <= 10)
+        else:
+            qt_ok = (qt["fallback"] == 0 and qt["resync"] <= 10)
+        add_check(
+            "qtimer_vio_sync_healthy",
+            qt_ok,
+            f"qt=(ok={qt['ok']},rs={qt['resync']},cl={qt['clamp']},fb={qt['fallback']}) dark={dark}",
+        )
 
     # Magnetometer envelope guard when mag_ut is present:
     # Matches inject_location26.c RW_COMPASS_RAW_MAX_UT=350 uT; tolerates NX789J's ~169 uT
@@ -397,6 +432,7 @@ def verify_sensor_snapshot(
         ("arkit_overcost_or_sensor_fail", r"AVFoundationErrorDomain\s+Code=-11872|com\.apple\.arkit\.error\s+Code=102"),
         ("hid_service_missing", r"CLIoHidInterface.*(?:no service matched.*(?:65280.*9|65292.*4|65292.*5)|Service for device with usage pair.*(?:65280.*9|65292.*4|65292.*5).*is not ready)"),
         ("hid_property_giveup", r"CLIoHidInterface.*Could not set all properties after too many retries"),
+        ("prox_placement_crash", r"ignoring discrete prox service[^\n]*not top placement|NSNull\s+applyUIMode:"),
         ("smmu_or_panic", r"SMMU fault|panic\(cpu"),
         ("forbidden_hw_touch", r"\b0x1ee\b|\bs7i\b|/dev/sdf"),
     )
@@ -514,11 +550,13 @@ def verify_sensor_series(
             "accel_hz": res["parsed"]["imu_refs"]["accel_hz"] or (res["parsed"]["accel_hz"] or 0),
             "gyro_refs": res["parsed"]["gyro_refs"],
             "mag_refs": res["parsed"]["imu_refs"]["mag_refs"],
+            "prox_refs": res["parsed"]["prox_refs"],
             "qerr": res["parsed"]["qerr"],
             "bad": res["parsed"]["bad"],
             "tx_err": res["parsed"]["tx_err"],
             "rpc_ovf": res["parsed"]["rpc"].get("overflow_cnt", 0),
             "rpc_rerr": res["parsed"]["rpc"].get("rev_err_cnt", 0),
+            "qt_fb": (res["parsed"]["qtsync"] or {}).get("fallback", 0),
         })
         if not res["overall_pass"]:
             all_frames_ok = False
@@ -536,7 +574,7 @@ def verify_sensor_series(
             pv, cv = prev.get(k) or 0, cur.get(k) or 0
             if cv < pv:
                 mono_errs.append(f"f{i}.{k}:{pv}->{cv}")
-        for ek in ("qerr", "bad", "tx_err", "rpc_ovf", "rpc_rerr"):
+        for ek in ("qerr", "bad", "tx_err", "rpc_ovf", "rpc_rerr", "qt_fb"):
             pv, cv = prev.get(ek) or 0, cur.get(ek) or 0
             if cv > pv:
                 err_growth.append(f"f{i}.{ek}:{pv}->{cv}")
@@ -562,11 +600,12 @@ def verify_sensor_series(
             and last["accel_refs"] == 0
             and last["gyro_refs"] == 0
             and last["mag_refs"] == 0
+            and last["prox_refs"] == 0
         )
         add_check(
             "series_dark_ref_release_closure",
             clean_close,
-            f"final dark={last['dark']} sub={hex(last['sub_mask'] or 0)} refs=(a={last['accel_refs']},g={last['gyro_refs']},m={last['mag_refs']})",
+            f"final dark={last['dark']} sub={hex(last['sub_mask'] or 0)} refs=(a={last['accel_refs']},g={last['gyro_refs']},m={last['mag_refs']},p={last['prox_refs']})",
         )
 
     c_pass = sum(1 for c in checks if c["ok"])
@@ -613,6 +652,7 @@ def verify_serial_log(log_text: str, label: str = "serial-log") -> Dict[str, Any
     add_check("kernel_sensors_bringup", has_stage1, "sensors Stage 1/2 milestone present" if has_stage1 else "missing kernel sensors bring-up log")
 
     found_matches = [int(x) for x in re.findall(r"sensors:.*Stage 1 RO discovery done[^\n]*found=(\d+)/5", clean)]
+    max_found = max(found_matches) if found_matches else 0
     suid_types = {
         stype
         for stype, hi, lo in re.findall(
@@ -622,7 +662,6 @@ def verify_serial_log(log_text: str, label: str = "serial-log") -> Dict[str, Any
         if hi != "0" * 16 or lo != "0" * 16
     }
     if found_matches or suid_types:
-        max_found = max(found_matches) if found_matches else 0
         eff_found = max(max_found, len(suid_types))
         add_check(
             "kernel_stage1_5_of_5_suids",
@@ -630,12 +669,16 @@ def verify_serial_log(log_text: str, label: str = "serial-log") -> Dict[str, Any
             f"effective={eff_found}/5 (stage1_max={max_found}/5, suid_dump={len(suid_types)}/5, stages={len(found_matches)})",
         )
 
-    # 4-service built-in virtual HID bridge registration in backboardd:
+    # 4-service built-in virtual HID bridge registration in backboardd (+ optional Wave 11 prox=0x... handle):
     # Accept either named product lines (all 4/4) or real COM6 backboardd pointer tuple
-    # `[redwood26-sensors] ready dev=N vhid=0x.../0x.../0x.../0x...` (all 4 non-null).
+    # `[redwood26-sensors] ready dev=N vhid=0x.../0x.../0x.../0x... [prox=0x...]` (all non-null).
     present_vhid = [svc for svc in REQUIRED_VHID_SERVICES if svc in clean]
     m_vhid_ptrs = re.search(
         r"\[redwood26-sensors\]\s+ready\b[^\n]*\bvhid=(0x[0-9a-fA-F]+(?:/0x[0-9a-fA-F]+)*)",
+        clean,
+    )
+    m_prox_ptr = re.search(
+        r"\[redwood26-sensors\]\s+ready\b[^\n]*\bprox=(0x[0-9a-fA-F]+)",
         clean,
     )
     if present_vhid:
@@ -653,6 +696,31 @@ def verify_serial_log(log_text: str, label: str = "serial-log") -> Dict[str, Any
     else:
         add_check("backboardd_4_vhid_services", True, "kernel-only COM6 log (userland backboardd markers not expected)")
 
+    if m_prox_ptr:
+        prox_ok = int(m_prox_ptr.group(1), 16) != 0
+        add_check(
+            "backboardd_prox_vhid_nonnull",
+            prox_ok,
+            f"prox={m_prox_ptr.group(1)} (Placement=1 top discrete prox)" if prox_ok else f"prox={m_prox_ptr.group(1)} (NULL proximity vhid handle)",
+        )
+
+    # Wave 12 Stage 1 accel attribute completeness audit (name!="?", vendor!="?", rates>0)
+    accel_dumps = re.findall(
+        r'sensors:\s+accel\s+suid=[0-9a-fA-F]{16}:[0-9a-fA-F]{16}\s+\(n=\d+\)\s+'
+        r'name="([^"]*)"\s+vendor="([^"]*)"\s+st=(\d+)\s+rates=(\d+)',
+        clean,
+    )
+    accel_attrs_complete: Optional[bool] = None
+    if accel_dumps:
+        aname, avendor, ast, arates = accel_dumps[-1]
+        accel_attrs_complete = bool(aname and aname != "?" and avendor and avendor != "?" and int(arates) > 0)
+        is_wave12_plus = (m_prox_ptr is not None) or (max_found == 5)
+        detail = f'name="{aname}" vendor="{avendor}" st={ast} rates={arates}'
+        if is_wave12_plus:
+            add_check("kernel_accel_attrs_complete", accel_attrs_complete, detail)
+        elif not accel_attrs_complete:
+            warnings.append(f"legacy_accel_attrs_incomplete: {detail}")
+
     # Forbidden boot / runtime errors
     forbidden_pats = (
         ("zero_fastrpc_init_failure", r"FastRPC listener init2 failed|FastRPC INIT_ATTACH\(SENSORS_PD\) failed|FastRPC default_listener register failed"),
@@ -661,6 +729,7 @@ def verify_serial_log(log_text: str, label: str = "serial-log") -> Dict[str, Any
         ("zero_kernel_panic", r"panic\(cpu|Debugger message: panic"),
         ("zero_arkit_empty_formats", r"supportedVideoFormats is empty|ARWorldTrackingConfiguration.*Code=200|AVFoundationErrorDomain\s+Code=-11872|com\.apple\.arkit\.error\s+Code=102"),
         ("zero_hid_65292_5_not_ready", r"Service for device with usage pair \{65292,\s*5\} is not ready"),
+        ("zero_prox_placement_crash", r"ignoring discrete prox service[^\n]*not top placement|NSNull\s+applyUIMode:"),
     )
     for cname, pat in forbidden_pats:
         m = re.search(pat, clean, re.I)
@@ -723,6 +792,7 @@ def verify_serial_log(log_text: str, label: str = "serial-log") -> Dict[str, Any
         "failures": failures,
         "warnings": warnings,
         "embedded_stats_count": len(embedded_stats),
+        "accel_attrs_complete": accel_attrs_complete,
         "compass_bridge_armed": ("CoreMotion fallback armed" in clean or "CoreLocation heading bridge armed" in clean),
     }
 
@@ -755,6 +825,8 @@ def _mk_stats(
     mag_ut: Optional[str] = "(-20.5,32.9,168.7,a=3)",
     gyro_mrad: Optional[str] = None,
     imu_refs: Optional[str] = None,
+    prox_refs: Optional[str] = None,
+    qt: Optional[str] = None,
     rpc_ovf: int = 0,
     rpc_rerr: int = 0,
     rpc_pst: str = "1/155",
@@ -779,6 +851,10 @@ def _mk_stats(
         parts.append(f"gyro_mrad={gyro_mrad}")
     if imu_refs is not None:
         parts.append(f"imu_refs={imu_refs}")
+    if prox_refs is not None:
+        parts.append(f"prox_refs={prox_refs}")
+    if qt is not None:
+        parts.append(f"qt={qt}")
     parts.append(
         f"rpc=running(dom=1,lr=1,lrc=0/0x0,ovf={rpc_ovf},att=0x0,reg=0x0,rev=412,std=390,"
         f"rerr={rpc_rerr}(0:0x0:0x0),pst={rpc_pst},uc=1,j=5,op=160/0,st=160/0,rd=400,wr=0,dr=2,"
@@ -850,7 +926,39 @@ def get_single_fixtures() -> Dict[str, Tuple[str, str, str, bool]]:
             "dark",
             True,
         ),
+        "live-v58-wave17b-arkit-qt": (
+            _mk_stats(
+                sub="0x3", svc="400@5:18", ind=14200, accel_c=6400, gyro_c=6380, mag_c=0, mag_ut=None,
+                accel_mg="(12,-998,45,a=3)", gyro_mrad="(11,-6,3,a=3,refs=1,seq=6380)",
+                imu_refs="(a=1@200,m=0@0)", qt="(ok=1,rs=0,cl=0,fb=0)", rpc_rerr=0, rpc_pst="1/321",
+            ),
+            all4,
+            "measure",
+            True,
+        ),
+        "live-v58-wave17b-dark-standby": (
+            _mk_stats(
+                state="suspended", svc="400@5:18", sub="0x0", dark=1, ind=14200,
+                accel_c=6400, gyro_c=6380, als_c=420, mag_c=0, mag_ut=None,
+                qt="(ok=0,rs=0,cl=0,fb=0)", rpc_rerr=0, rpc_pst="1/321",
+            ),
+            "",
+            "dark",
+            True,
+        ),
         "fault-bright-suspended": (_mk_stats(state="suspended", dark=0, sub="0x3"), "", "any", False),
+        "fault-qtimer-fallback-active": (
+            _mk_stats(sub="0x3", ind=4000, accel_c=2000, gyro_c=1200, qt="(ok=0,rs=0,cl=0,fb=12)"),
+            "",
+            "any",
+            False,
+        ),
+        "fault-dark-prox-ref-leak": (
+            _mk_stats(state="suspended", sub="0x0", dark=1, prox_refs="(r=1,wd=1)", mag_ut=None),
+            "",
+            "dark",
+            False,
+        ),
         "fault-missing-mag-suid": (_mk_stats(mag_missing=True), "", "any", False),
         "fault-qerr-spike": (_mk_stats(qerr=3), "", "any", False),
         "fault-bad-packets": (_mk_stats(bad=2), "", "any", False),
@@ -1131,9 +1239,29 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         "[18.0] sensors: unsubscribed ambient_light (panel-off)\n"
         "[24.0] [redwood26-sensors] imu slot=0 hz=20->0\n"
     )
+    good_v58_wave17b_com6_boot = (
+        "[1.18] sensors: FastRPC sensorspd active (dom=1, ext4=1, json=52, reg_files=321, dma=0xb9808000)\n"
+        "[1.42] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=5/5, tx=17 resp=17 ind=22 err=0)\n"
+        "sensors:   accel         suid=424d9ff8d50e42b6:e8118510b84e37ce (n=1) name=\"bmi26x\" vendor=\"BOSCH\" st=0 rates=3 plc=12(100,100,100,0)\n"
+        "sensors:   gyro          suid=424d9ff8d50e42b6:e8118510b84e3a76 (n=1) name=\"bmi26x\" vendor=\"BOSCH\" st=0 rates=3 plc=12(100,100,100,0)\n"
+        "sensors:   ambient_light suid=4895ecea146f6a22:2a462eac2a9a1172 (n=1) name=\"stk_stk3a7x\" vendor=\"sensortek\" st=1 rates=3 plc=0(0,0,0,0)\n"
+        "sensors:   proximity     suid=4895ecea14996a44:2a462eac2a9a1477 (n=1) name=\"stk_stk3a7x\" vendor=\"sensortek\" st=1 rates=0 plc=0(0,0,0,0)\n"
+        "sensors:   mag           suid=ebd5604d09d379bc:a54dcf30ec041e0f (n=1) name=\"ak0991x\" vendor=\"akm\" st=0 rates=5 plc=12(0,0,0,0)\n"
+        "[1.43] sensors: subscribed accel (continuous, 26000 mHz)\n"
+        "[4.05] [redwood26-sensors] ready dev=8 vhid=0x10c09ca00/0x10d09bca0/0x10c09c780/0x10d248000 prox=0x10d248900\n"
+        + _mk_stats(
+            sub="0x3", svc="400@5:18", ind=3200, accel_c=1600, gyro_c=0, als_c=40, mag_c=0,
+            mag_ut=None, qt="(ok=1,rs=0,cl=0,fb=0)", rpc_rerr=0, rpc_pst="1/321",
+        ) + "\n"
+    )
     neg_logs = {
         "fault_missing_4service_hid": "[1.4] sensors: Stage 1 discovered 5/5\n[4.1] Redwood motion Redwood gyro Redwood compass ready\n",
         "fault_vhid_null_4th_fusion_ptr": "[1.42] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=5/5, tx=16 resp=16 ind=21 err=0)\n[4.12] [redwood26-sensors] ready dev=14 vhid=0x1020a2120/0x1020a2f80/0x1020a3480/0x0\n",
+        "fault_wave11_prox_null_ptr": "[1.42] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=5/5, tx=17 resp=17 ind=22 err=0)\n[4.12] [redwood26-sensors] ready dev=14 vhid=0x1020a2120/0x1020a2f80/0x1020a3480/0x1020a3d40 prox=0x0\n",
+        "fault_wave11_prox_placement_crash": good_v58_wave17b_com6_boot + "[4.15] backboardd: ignoring discrete prox service 10000042 not top placement\n",
+        "fault_wave12_accel_missing_attrs": good_v58_wave17b_com6_boot.replace(
+            'name="bmi26x" vendor="BOSCH" st=0 rates=3', 'name="?" vendor="?" st=0 rates=0', 1
+        ),
         "fault_hid_65292_5_not_ready": good_measure + "[14.2] [CLIoHidInterface] Service for device with usage pair {65292, 5} is not ready\n",
         "fault_partial_4of5_suids": "[1.42] sensors: Stage 1 RO discovery done (svc 400@5:21, registry=1, found=4/5, tx=14 resp=14 ind=10 err=0)\n",
         "fault_fastrpc_init_fail": good_boot + "[1.9] sensors: FastRPC listener init2 failed (trc=-5 dsp=0x2)\n",
@@ -1156,6 +1284,7 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         ("live_v58_wave8_measure_oslog", good_v58_wave8_measure),
         ("live_v58_wave9_com6_progressive", good_v58_wave9_com6_progressive),
         ("live_v58_wave13_com6_boot", good_v58_wave13_com6_boot),
+        ("live_v58_wave17b_com6_boot", good_v58_wave17b_com6_boot),
     ):
         r = verify_serial_log(txt, label=name)
         assertions_total += r["checks_passed"] + r["checks_failed"]
