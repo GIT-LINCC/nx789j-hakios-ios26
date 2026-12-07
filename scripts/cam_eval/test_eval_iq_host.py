@@ -5040,6 +5040,238 @@ class TestEvalIQ(unittest.TestCase):
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 104)
 
+    def test_105_verify_cam_live_offline_trend_all_svg_csv_and_bundle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_cam_tr_all_") as td:
+            tdp = pathlib.Path(td)
+            h_out = tdp / "cam_trend.html"
+            m_out = tdp / "cam_trend.md"
+            c_out = tdp / "cam_trend.csv"
+            b_dir = tdp / "cam_trend_bundle"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_live.py"),
+                    "--offline-fixture", "trend-all",
+                    "--report-html", str(h_out),
+                    "--report-md", str(m_out),
+                    "--csv-out", str(c_out),
+                    "--export-bundle", str(b_dir),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            obj = json.loads(r.stdout)
+            self.assertEqual(obj["schema"], "nx789j.cam.trend.v1")
+            self.assertEqual(obj["verdict"], "PASS")
+            self.assertTrue(obj["overall_pass"])
+            self.assertEqual(obj["wave_count"], 3)
+            self.assertEqual(obj["regression_count"], 0)
+            self.assertEqual(len(obj["negative_guards"]), 5)
+            self.assertTrue(all(v == "CAUGHT" for v in obj["negative_guards"].values()))
+            csv_txt = c_out.read_text(encoding="utf-8")
+            self.assertIn("wave,verdict,checks_passed,checks_failed", csv_txt)
+            self.assertIn("v58-wave8", csv_txt)
+            self.assertNotIn("\r", csv_txt)
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertIn("<svg ", ht)
+            self.assertIn("v58-wave8", ht)
+            self.assertNotIn("http://", ht)
+            self.assertNotIn("https://", ht)
+            self.assertNotIn("<script", ht.lower())
+            rv = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--verify-bundle", str(b_dir), "--require-pass"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
+            self.assertEqual(json.loads(rv.stdout)["checks_passed"], 7)
+
+    def test_106_verify_cam_live_cli_trend_progression_and_regression_exit2(self) -> None:
+        import verify_cam_live as vcl
+
+        pw7, sw7, psw7, cw7, lw7, profw7 = vcl._make_fixture("v58-wave7-live")
+        dw7 = json.loads(vcl._make_fixture_diag("v58-wave7-live"))
+        r6 = vcl.verify_camera_live(
+            "CAM3AD_PING_OK status=0 libs=1 awb=0 aec=0 pdlib=0 sessions=0 f3a=0 fpd=0\n",
+            sw7, psw7, cw7, lw7, expect_profile=profw7,
+        )
+        r7 = vcl.verify_camera_live(pw7, sw7, psw7, cw7, lw7, expect_profile=profw7, diag_json_text=json.dumps(dw7))
+        r8 = vcl.verify_camera_live(pw7, sw7, psw7, cw7, lw7, expect_profile=profw7, diag_json_text=json.dumps(dict(dw7, neon_kernels=16)))
+
+        with tempfile.TemporaryDirectory(prefix="test_cam_tr_cli_") as td:
+            tdp = pathlib.Path(td)
+            p6 = tdp / "w6.json"; p6.write_text(json.dumps(r6), encoding="utf-8")
+            p7 = tdp / "w7.json"; p7.write_text(json.dumps(r7), encoding="utf-8")
+            p8 = tdp / "w8.json"; p8.write_text(json.dumps(r8), encoding="utf-8")
+
+            r_ok = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--trend", f"v58-w6={p6}", f"v58-w7={p7}", f"v58-w8={p8}"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            jo = json.loads(r_ok.stdout)
+            self.assertEqual(jo["verdict"], "PASS")
+            self.assertEqual(jo["latest_neon_kernels"], 16)
+            self.assertTrue(any("NEON_KERNELS_UP(11->16)" in x for x in jo["improvements"]))
+
+            r_dn = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--trend", f"v58-w8={p8}", f"v58-w9-dn={p7}"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_dn.returncode, 2)
+            jd = json.loads(r_dn.stdout)
+            self.assertEqual(jd["verdict"], "REGRESSED")
+            self.assertTrue(any("NEON_KERNELS_DROPPED(16->11)" in x for x in jd["regressions"]))
+
+    def test_107_fleet_offline_ci_include_trends_normalization_and_regression_exit2(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_fl_tr_") as td:
+            tdp = pathlib.Path(td)
+            mrepo = tdp / "mock_repo"
+            (mrepo / "scripts").mkdir(parents=True)
+            (mrepo / "scripts" / "verify_cam_live.py").write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--offline-fixture', choices=('all', 'trend-all'))\n"
+                "a = ap.parse_args()\n"
+                "if a.offline_fixture == 'trend-all':\n"
+                "    print(json.dumps({'schema': 'nx789j.cam.trend.v1', 'readonly': True, 'verdict': 'PASS', 'overall_pass': True, 'wave_count': 3, 'regression_count': 0, 'checks_passed': 11, 'checks_failed': 0, 'negative_guards': {'g1': 'CAUGHT'}}))\n"
+                "else:\n"
+                "    print(json.dumps({'schema': 'nx789j.cam.verify.v1', 'readonly': True, 'verdict': 'PASS', 'checks_passed': 20, 'checks_failed': 0}))\n",
+                encoding="utf-8", newline="\n",
+            )
+            (mrepo / "scripts" / "verify_fan_live.py").write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--offline-fixture', choices=('all', 'trend-all'))\n"
+                "a = ap.parse_args()\n"
+                "if a.offline_fixture == 'trend-all':\n"
+                "    print(json.dumps({'schema': 'nx789j.fan.trend.v1', 'readonly': True, 'verdict': 'PASS', 'wave_count': 3, 'regression_count': 0, 'checks_passed': 5, 'checks_failed': 0, 'negative_guards': {'g1': 'CAUGHT', 'g2': 'CAUGHT'}}))\n"
+                "else:\n"
+                "    print(json.dumps({'schema': 'nx789j.fan.verify.v1', 'readonly': True, 'verdict': 'PASS', 'checks_passed': 16, 'checks_failed': 0}))\n",
+                encoding="utf-8", newline="\n",
+            )
+            (mrepo / "scripts" / "verify_v10_slot_a.py").write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--offline', action='store_true')\n"
+                "ap.add_argument('--json-out', default=None)\n"
+                "ap.add_argument('--json', action='store_true')\n"
+                "ap.add_argument('--offline-fixture', choices=('all', 'trend-all'))\n"
+                "a = ap.parse_args()\n"
+                "if a.offline_fixture == 'trend-all':\n"
+                "    print(json.dumps({'schema': 'nx789j.dualboot.trend.v1', 'readonly': True, 'ok': True, 'verdict': 'PASS', 'boot_b_intact': True, 'lun5_touched': False, 'profiles': {'p1': {'ok': True}}, 'checks_passed': 6, 'checks_failed': 0, 'negative_guards': {'g1': 'CAUGHT'}}))\n"
+                "else:\n"
+                "    print(json.dumps({'schema': 'nx789j.dualboot.verify.v1', 'readonly': True, 'verdict': 'PASS', 'boot_b_intact': True, 'checks_passed': 25, 'checks_failed': 0}))\n",
+                encoding="utf-8", newline="\n",
+            )
+
+            bdir = tdp / "morning_tr"
+            d_md = tdp / "digest.md"
+            h_out = tdp / "tr.html"
+            m_out = tdp / "tr.md"
+            j_out = tdp / "tr.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--run-all-offline-ci", "--include-trends", "--repo-root", str(mrepo),
+                    "--wave-name", "v58-w32", "--export-bundle", str(bdir),
+                    "--live-digest-md", str(d_md), "--html-out", str(h_out), "--md-out", str(m_out), "--json-out", str(j_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            fj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(fj["counts"]["trends_total"], 3)
+            self.assertEqual(fj["counts"]["trends_pass"], 3)
+            self.assertEqual(fj["counts"]["trends_fail"], 0)
+            self.assertIn("Multi-Wave Subsystem Trend Gates", h_out.read_text(encoding="utf-8"))
+            self.assertIn("nx789j.dualboot.trend.v1", m_out.read_text(encoding="utf-8"))
+            self.assertIn("Trends: `3/3`", d_md.read_text(encoding="utf-8"))
+            man = json.loads((bdir / "bundle_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(man["trends_pass"], 3)
+            self.assertEqual(man["trends_total"], 3)
+
+            # Failing dualboot trend with LUN5 safety breach + XSS payload MUST exit 2 & escape <script>
+            fdir = tdp / "bad_tr"
+            fdir.mkdir()
+            (fdir / "db_bad.json").write_text(
+                json.dumps({
+                    "schema": "nx789j.dualboot.trend.v1", "readonly": True, "ok": False, "verdict": "FAIL",
+                    "lun5_touched": True, "checks_passed": 5, "checks_failed": 1,
+                    "failures": ["LUN5_BREACH <script>tr()</script>"],
+                }),
+                encoding="utf-8", newline="\n",
+            )
+            bad_h = tdp / "bad_tr.html"
+            rb = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--fleet-dir", str(fdir), "--html-out", str(bad_h), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rb.returncode, 2)
+            self.assertIn("DUALBOOT_TREND_REGRESSED", rb.stdout)
+            bht = bad_h.read_text(encoding="utf-8")
+            self.assertNotIn("<script>tr()</script>", bht)
+            self.assertIn("&lt;script&gt;tr()&lt;/script&gt;", bht)
+
+        # Also validate results-list schemas (baseband Wave 15 matched/total + expect_pass=False; usbnfc Wave 14 expected_status=REGRESSED)
+        import fleet_dashboard as fd
+        n_bb = fd.normalize_subsystem_trend({
+            "schema": "nx789j.baseband.trend.v1", "readonly": True, "verdict": "PASS", "overall_pass": True,
+            "matched": 3, "total": 3, "wave_count": 3, "lun5_touched": False, "zero_pii_ok": True,
+            "results": [
+                {"fixture": "evo", "expect_pass": True, "overall_pass": True, "fixture_matched": True, "wave_count": 3},
+                {"fixture": "neg_reg", "expect_pass": False, "overall_pass": False, "fixture_matched": True, "wave_count": 3},
+                {"fixture": "neg_safe", "expect_pass": False, "overall_pass": False, "fixture_matched": True, "wave_count": 2},
+            ],
+        })
+        self.assertIsNotNone(n_bb)
+        self.assertTrue(n_bb["overall_pass"])
+        self.assertEqual((n_bb["checks_passed"], n_bb["checks_failed"]), (3, 0))
+        self.assertEqual((n_bb["neg_guards_caught"], n_bb["neg_guards_total"]), (2, 2))
+
+        n_usb = fd.normalize_subsystem_trend({
+            "schema": "nx789j.usbnfc.trend.v1", "readonly": True, "verdict": "PASS", "overall_pass": True,
+            "checks_passed": 6, "checks_failed": 0,
+            "results": [
+                {"fixture": "imp", "expected_status": "IMPROVED", "status": "IMPROVED", "matched": True},
+                {"fixture": "reg1", "expected_status": "REGRESSED", "status": "REGRESSED", "matched": True},
+                {"fixture": "reg2", "expected_status": "REGRESSED", "status": "REGRESSED", "matched": False},
+            ],
+        })
+        self.assertIsNotNone(n_usb)
+        self.assertFalse(n_usb["overall_pass"])
+        self.assertEqual((n_usb["neg_guards_caught"], n_usb["neg_guards_total"]), (1, 2))
+        self.assertTrue(any("TREND_GUARD_MISSED:reg2" in f for f in n_usb["failures"]))
+
+    def test_108_fleet_compare_fleet_trends_diff_gate_and_108_test_milestone(self) -> None:
+        import fleet_dashboard as fd
+
+        sub_cam = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 85, "checks_failed": 0}
+        tr_cam = {"schema": "nx789j.cam.trend.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "wave_count": 3, "checks_passed": 11, "checks_failed": 0}
+        tr_fan = {"schema": "nx789j.fan.trend.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "wave_count": 3, "checks_passed": 5, "checks_failed": 0}
+        tr_db = {"schema": "nx789j.dualboot.trend.v1", "verdict": "PASS", "ok": True, "readonly": True, "checks_passed": 6, "checks_failed": 0}
+        tr_fan_bad = dict(tr_fan, verdict="REGRESSED", overall_pass=False, regression_count=1, checks_failed=1)
+
+        f_base = fd.build_fleet_summary([("c", sub_cam), ("tc", tr_cam), ("tf", tr_fan)])
+        f_up = fd.build_fleet_summary([("c", sub_cam), ("tc", tr_cam), ("tf", tr_fan), ("td", tr_db)])
+        f_miss = fd.build_fleet_summary([("c", sub_cam), ("tc", tr_cam)])
+        f_bad = fd.build_fleet_summary([("c", sub_cam), ("tc", tr_cam), ("tf", tr_fan_bad)])
+
+        d_up = fd.compare_fleet_summaries(f_base, f_up)
+        self.assertTrue(d_up["overall_pass"], d_up)
+        self.assertEqual(d_up["trends_diff"]["delta_pass"], 1)
+        self.assertIn("nx789j.dualboot.trend.v1", d_up["trends_diff"]["added"])
+
+        d_miss = fd.compare_fleet_summaries(f_base, f_miss)
+        self.assertFalse(d_miss["overall_pass"])
+        self.assertIn("TREND_GATE_MISSING:nx789j.fan.trend.v1", d_miss["blocking_reasons"])
+
+        d_bad = fd.compare_fleet_summaries(f_base, f_bad)
+        self.assertFalse(d_bad["overall_pass"])
+        self.assertIn("TREND_GATE_FAIL:nx789j.fan.trend.v1", d_bad["blocking_reasons"])
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 108)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

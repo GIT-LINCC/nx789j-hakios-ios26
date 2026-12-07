@@ -30,8 +30,10 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import html
+import io
 import json
 import pathlib
 import re
@@ -47,6 +49,14 @@ SERIAL_SCHEMA = "nx789j.cam.serial.v1"
 DIFF_SCHEMA = "nx789j.cam.diff.v1"
 BUNDLE_SCHEMA = "nx789j.cam.bundle.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.cam.bundle_verify.v1"
+TREND_SCHEMA = "nx789j.cam.trend.v1"
+
+CAM_TREND_CSV_FIELDS = [
+    "wave", "verdict", "checks_passed", "checks_failed",
+    "hw_errors", "crashes", "af_12780",
+    "neon_kernels", "max_workers", "rss_kb", "svm_live_kb", "mf_shots",
+    "trend_status",
+]
 
 VALID_PROFILES = (
     "any",
@@ -64,6 +74,7 @@ ALL_FIXTURES = (
     "serial-all",
     "diff-all",
     "bundle-all",
+    "trend-all",
     "boot-idle",
     "v58-wave7-live",
     "streaming-1x",
@@ -900,6 +911,8 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
         return run_offline_diff_suite()
     if fixture == "bundle-all":
         return run_offline_bundle_suite()
+    if fixture == "trend-all":
+        return run_offline_trend_suite()
     if fixture != "all":
         ping, stats, ps, crashes, log, prof = _make_fixture(fixture)
         return verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof, diag_json_text=_make_fixture_diag(fixture))
@@ -2029,11 +2042,27 @@ def render_report_markdown(res: Dict[str, Any], title: str = "NX789J Camera Live
             ok = bool(c.get("pass"))
             lines.append(f"| `{c.get('name')}` | **{'PASS' if ok else 'FAIL'}** | {c.get('detail')} |")
 
-    for sec_key, heading in (("profiles", "Offline Profiles"), ("scenarios", "Offline Scenarios")):
+    for sec_key, heading in (("profiles", "Offline Profiles"), ("scenarios", "Offline Scenarios"), ("trend_suites", "Multi-Wave Trend Suites")):
         if isinstance(res.get(sec_key), dict) and res[sec_key]:
             lines.extend(["", f"## {heading}", "| Case | Verdict | Passed / Failed |", "| --- | :---: | :---: |"])
             for k, v in res[sec_key].items():
-                lines.append(f"| `{k}` | **{v.get('verdict')}** | {v.get('checks_passed')}/{v.get('checks_failed')} |")
+                lines.append(f"| `{k}` | **{v.get('verdict')}** | {v.get('checks_passed', v.get('wave_count', 0))}/{v.get('checks_failed', v.get('regression_count', 0))} |")
+
+    if isinstance(res.get("rows"), list) and res["rows"]:
+        lines.extend([
+            "",
+            "## Multi-Wave Camera Evolution Table",
+            "| Wave | Verdict | Checks (P/F) | HW Err | Crashes | NEON Kernels | RSS (KB) | SVM (KB) | Trend |",
+            "| --- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        ])
+        for r in res["rows"]:
+            nk = r.get("neon_kernels") if r.get("neon_kernels") is not None else "-"
+            rk = r.get("rss_kb") if r.get("rss_kb") is not None else "-"
+            sk = r.get("svm_live_kb") if r.get("svm_live_kb") is not None else "-"
+            lines.append(
+                f"| `{r.get('wave')}` | **{r.get('verdict')}** | {r.get('checks_passed', 0)}/{r.get('checks_failed', 0)} "
+                f"| {r.get('hw_errors', 0)} | {r.get('crashes', 0)} | {nk} | {rk} | {sk} | **{r.get('trend_status', '-')}** |"
+            )
 
     if isinstance(res.get("negative_guards"), dict) and res["negative_guards"]:
         lines.extend(["", "## Negative Tamper Guards", "| Guard | Status |", "| --- | :---: |"])
@@ -2057,7 +2086,9 @@ def render_report_html(res: Dict[str, Any], title: str = "NX789J Camera Live Hea
     b_cls = "badge-pass" if verdict == "PASS" else "badge-fail"
 
     viz_html = ""
-    if isinstance(res.get("timeline"), list) and res["timeline"]:
+    if isinstance(res.get("rows"), list) and res["rows"]:
+        viz_html = '<section class="card"><h2>Multi-Wave Camera Evolution (Checks Passed &amp; NEON Kernels)</h2>' + _render_cam_trend_svg(res["rows"]) + "</section>"
+    elif isinstance(res.get("timeline"), list) and res["timeline"]:
         viz_html = '<section class="card"><h2>Time-Series Progression (live_frames &amp; cam3ad f3a)</h2>' + _render_series_timeline_svg(res["timeline"]) + "</section>"
     else:
         viz_html = '<section class="card"><h2>Contract Verification Summary</h2>' + _render_check_bar_svg(cp, cf) + "</section>"
@@ -2128,7 +2159,7 @@ def render_report_html(res: Dict[str, Any], title: str = "NX789J Camera Live Hea
             "<tbody>" + "\n".join(rows) + "</tbody></table></div></section>"
         )
 
-    for sec_key, heading in (("profiles", "Offline Profiles"), ("scenarios", "Offline Scenarios")):
+    for sec_key, heading in (("profiles", "Offline Profiles"), ("scenarios", "Offline Scenarios"), ("trend_suites", "Multi-Wave Trend Suites")):
         if isinstance(res.get(sec_key), dict) and res[sec_key]:
             rows = []
             for k, v in res[sec_key].items():
@@ -2136,13 +2167,34 @@ def render_report_html(res: Dict[str, Any], title: str = "NX789J Camera Live Hea
                 rows.append(
                     f"<tr><td><code>{esc(k)}</code></td>"
                     f"<td><span class='pill {'pill-ok' if ok else 'pill-fail'}'>{esc(v.get('verdict', ''))}</span></td>"
-                    f"<td>{esc(v.get('checks_passed', 0))} / {esc(v.get('checks_failed', 0))}</td></tr>"
+                    f"<td>{esc(v.get('checks_passed', v.get('wave_count', 0)))} / {esc(v.get('checks_failed', v.get('regression_count', 0)))}</td></tr>"
                 )
             sections.append(
                 f"<section class='card'><h2>{esc(heading)}</h2><div class='tbl-wrap'><table>"
                 "<thead><tr><th>Case</th><th>Verdict</th><th>Passed / Failed</th></tr></thead>"
                 "<tbody>" + "\n".join(rows) + "</tbody></table></div></section>"
             )
+
+    if isinstance(res.get("rows"), list) and res["rows"]:
+        t_rows_html = []
+        for r in res["rows"]:
+            rok = str(r.get("verdict") or "").upper() == "PASS" and str(r.get("trend_status") or "") not in ("REGRESSED", "FAIL")
+            nk = "-" if r.get("neon_kernels") is None else str(r.get("neon_kernels"))
+            rk = "-" if r.get("rss_kb") is None else str(r.get("rss_kb"))
+            sk = "-" if r.get("svm_live_kb") is None else str(r.get("svm_live_kb"))
+            t_rows_html.append(
+                f"<tr><td><code>{esc(r.get('wave', ''))}</code></td>"
+                f"<td><span class='pill {'pill-ok' if rok else 'pill-fail'}'>{esc(r.get('verdict', ''))}</span></td>"
+                f"<td>{int(r.get('checks_passed') or 0)} / {int(r.get('checks_failed') or 0)}</td>"
+                f"<td>{int(r.get('hw_errors') or 0)}</td><td>{int(r.get('crashes') or 0)}</td>"
+                f"<td>{esc(nk)}</td><td>{esc(rk)}</td><td>{esc(sk)}</td>"
+                f"<td><span class='pill {'pill-ok' if rok else 'pill-fail'}'>{esc(r.get('trend_status', ''))}</span></td></tr>"
+            )
+        sections.append(
+            "<section class='card'><h2>Multi-Wave Camera Evolution Table</h2><div class='tbl-wrap'><table>"
+            "<thead><tr><th>Wave</th><th>Verdict</th><th>Checks (P/F)</th><th>HW Err</th><th>Crashes</th><th>NEON</th><th>RSS (KB)</th><th>SVM (KB)</th><th>Trend</th></tr></thead>"
+            "<tbody>" + "\n".join(t_rows_html) + "</tbody></table></div></section>"
+        )
 
     if isinstance(res.get("negative_guards"), dict) and res["negative_guards"]:
         rows = []
@@ -2725,11 +2777,345 @@ def run_offline_bundle_suite() -> Dict[str, Any]:
     }
 
 
+def _parse_trend_labeled_path(spec: str) -> Tuple[str, pathlib.Path]:
+    """Parse `[LABEL=]PATH` safely across POSIX and Windows paths."""
+    if "=" in spec:
+        left, right = spec.split("=", 1)
+        if left.strip() and right.strip() and not pathlib.Path(spec).exists():
+            return left.strip(), pathlib.Path(right.strip())
+    p = pathlib.Path(spec)
+    return p.stem, p
+
+
+def _render_cam_trend_svg(rows: Sequence[Dict[str, Any]]) -> str:
+    """Zero-CDN dual-axis inline SVG plotting Camera checks_passed & NEON kernels across waves."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    if not rows:
+        return ""
+    w, h = 760, 220
+    pad_l, pad_r, pad_t, pad_b = 54, 48, 26, 42
+    pw = w - pad_l - pad_r
+    ph = h - pad_t - pad_b
+    n = len(rows)
+    max_c = max(10, max(int(r.get("checks_passed") or 0) for r in rows) + 4)
+    max_n = max(16, max(int(r.get("neon_kernels") or 0) for r in rows) + 4)
+
+    def _x(i: int) -> float:
+        return pad_l + (pw * 0.5 if n == 1 else (pw * i / float(n - 1)))
+
+    def _yc(val: float) -> float:
+        return pad_t + ph * (1.0 - max(0.0, min(1.0, val / float(max_c))))
+
+    def _yn(val: float) -> float:
+        return pad_t + ph * (1.0 - max(0.0, min(1.0, val / float(max_n))))
+
+    el: List[str] = [
+        f"<svg viewBox='0 0 {w} {h}' style='width:100%;max-width:{w}px;height:auto;display:block;' role='img' aria-label='Camera multi-wave checks and NEON progression'>",
+        f"<rect x='0' y='0' width='{w}' height='{h}' rx='8' fill='#0f172a'/>",
+    ]
+    for frac in (0.0, 0.5, 1.0):
+        gy = pad_t + ph * (1.0 - frac)
+        el.append(f"<line x1='{pad_l}' y1='{gy:.1f}' x2='{w - pad_r}' y2='{gy:.1f}' stroke='#1e293b' stroke-width='1'/>")
+        el.append(f"<text x='{pad_l - 8}' y='{gy + 4:.1f}' fill='#38bdf8' font-size='10.5' text-anchor='end'>{int(round(max_c * frac))}</text>")
+        el.append(f"<text x='{w - pad_r + 8}' y='{gy + 4:.1f}' fill='#4ade80' font-size='10.5' text-anchor='start'>{int(round(max_n * frac))}</text>")
+
+    pts_c = [f"{_x(i):.1f},{_yc(int(r.get('checks_passed') or 0)):.1f}" for i, r in enumerate(rows)]
+    neon_pts = [(i, int(r["neon_kernels"])) for i, r in enumerate(rows) if r.get("neon_kernels") is not None]
+    if n >= 2:
+        el.append(f"<polyline fill='none' stroke='#38bdf8' stroke-width='2.4' points='{' '.join(pts_c)}'/>")
+    if len(neon_pts) >= 2:
+        pts_n = [f"{_x(i):.1f},{_yn(v):.1f}" for i, v in neon_pts]
+        el.append(f"<polyline fill='none' stroke='#4ade80' stroke-width='2.2' stroke-dasharray='5,3' points='{' '.join(pts_n)}'/>")
+    for i, r in enumerate(rows):
+        cx = _x(i)
+        yc = _yc(int(r.get("checks_passed") or 0))
+        bad = str(r.get("verdict") or "").upper() != "PASS" or str(r.get("trend_status") or "") in ("REGRESSED", "FAIL")
+        if bad:
+            el.append(f"<circle cx='{cx:.1f}' cy='{yc:.1f}' r='8.5' fill='none' stroke='#ef4444' stroke-width='2'/>")
+        el.append(f"<circle cx='{cx:.1f}' cy='{yc:.1f}' r='4' fill='#38bdf8'/>")
+        el.append(f"<text x='{cx:.1f}' y='{yc - 9:.1f}' fill='#bae6fd' font-size='10' text-anchor='middle'>{int(r.get('checks_passed') or 0)}</text>")
+        if r.get("neon_kernels") is not None:
+            yn = _yn(int(r["neon_kernels"]))
+            el.append(f"<circle cx='{cx:.1f}' cy='{yn:.1f}' r='4' fill='#4ade80'/>")
+            el.append(f"<text x='{cx:.1f}' y='{yn + 13:.1f}' fill='#86efac' font-size='10' text-anchor='middle'>k={int(r['neon_kernels'])}</text>")
+        lbl = str(r.get("wave") or "")
+        short_lbl = lbl if len(lbl) <= 14 else (lbl[:12] + "..")
+        el.append(f"<text x='{cx:.1f}' y='{h - 12}' fill='#94a3b8' font-size='10' text-anchor='middle'>{esc(short_lbl)}</text>")
+    el.append(f"<text x='{pad_l}' y='16' fill='#38bdf8' font-size='10.5' font-weight='700'>&#9632; Checks Passed (Left)</text>")
+    el.append(f"<text x='{pad_l + 175}' y='16' fill='#4ade80' font-size='10.5' font-weight='700'>&#9632; NEON Kernels (Right)</text>")
+    el.append(f"<text x='{pad_l + 355}' y='16' fill='#ef4444' font-size='10.5' font-weight='700'>&#9675; FAIL / Regressed</text>")
+    el.append("</svg>")
+    return "\n".join(el)
+
+
+def build_camera_trend(entries: Sequence[Tuple[str, Dict[str, Any]]]) -> Dict[str, Any]:
+    """Build strictly read-only multi-wave camera evolution trend ledger (`nx789j.cam.trend.v1`)."""
+    rows: List[Dict[str, Any]] = []
+    regressions: List[str] = []
+    improvements: List[str] = []
+
+    if len(entries) < 2:
+        regressions.append(f"TREND_MIN_WAVES_REQUIRED(got={len(entries)}, need>=2)")
+
+    prev_row: Optional[Dict[str, Any]] = None
+    prev_neon: Optional[int] = None
+    prev_rss: Optional[int] = None
+    max_hw_err = 0
+    pass_waves = 0
+    fail_waves = 0
+
+    for label, rep in entries:
+        if not isinstance(rep, dict):
+            continue
+        wave = str(label or rep.get("wave_name") or f"wave_{len(rows) + 1}")
+        ver = str(rep.get("verdict") or ("PASS" if rep.get("overall_pass") else "FAIL")).upper()
+        cp = int(rep.get("checks_passed") or 0)
+        cf = int(rep.get("checks_failed") or 0)
+
+        errs = _extract_cam_error_counters(rep)
+        hw_err = sum(int(v) for v in errs.values())
+        max_hw_err = max(max_hw_err, hw_err)
+
+        parsed = rep.get("parsed") if isinstance(rep.get("parsed"), dict) else {}
+        crashes = len(parsed.get("crashes") or []) if isinstance(parsed.get("crashes"), list) else 0
+        log_err = parsed.get("log_errors") if isinstance(parsed.get("log_errors"), dict) else {}
+        af_12780 = int(log_err.get("fsbp_af_12780") or 0)
+        stats = parsed.get("stats") if isinstance(parsed.get("stats"), dict) else {}
+        ping = parsed.get("ping") if isinstance(parsed.get("ping"), dict) else {}
+        diag = parsed.get("diag_json") if isinstance(parsed.get("diag_json"), dict) else {}
+
+        neon_k = diag.get("neon_kernels") if isinstance(diag.get("neon_kernels"), int) else None
+        max_w = diag.get("max_workers") if isinstance(diag.get("max_workers"), int) else None
+        rss_kb = diag.get("daemon_cur_rss_kb") if isinstance(diag.get("daemon_cur_rss_kb"), int) else None
+        svm_kb = diag.get("daemon_svm_live_kb") if isinstance(diag.get("daemon_svm_live_kb"), int) else None
+        mf_shots = diag.get("daemon_mf_shots") if isinstance(diag.get("daemon_mf_shots"), int) else None
+        idle_cam = bool(stats.get("present") and stats.get("live_on") == 0 and stats.get("active") == 0)
+        lazy_idle = bool(idle_cam and (ping.get("sessions") == 0 or ping.get("sessions") is None) and (mf_shots or 0) == 0)
+
+        wave_regs: List[str] = []
+        wave_imps: List[str] = []
+
+        if rep.get("readonly") is False:
+            wave_regs.append(f"{wave}:NON_READONLY")
+        if ver != "PASS":
+            wave_regs.append(f"{wave}:VERDICT_{ver}")
+        if hw_err > 0:
+            wave_regs.append(f"{wave}:HW_ERRORS({hw_err})")
+        if crashes > 0:
+            wave_regs.append(f"{wave}:CRASHES({crashes})")
+        if af_12780 > 0:
+            wave_regs.append(f"{wave}:FSBP_AF_12780({af_12780})")
+        if svm_kb is not None and ((idle_cam and svm_kb > 0) or svm_kb > 131072):
+            wave_regs.append(f"{wave}:SVM_LEAK({svm_kb}KB)")
+        if rss_kb is not None:
+            j_soft = diag.get("jetsam_soft_mb") if isinstance(diag.get("jetsam_soft_mb"), int) and diag.get("jetsam_soft_mb") > 0 else 384
+            rss_cap = min(j_soft * 1024, 65536) if lazy_idle else (j_soft * 1024)
+            if rss_kb > rss_cap:
+                wave_regs.append(f"{wave}:RSS_BUDGET_EXCEEDED({rss_kb}>{rss_cap}KB)")
+
+        if prev_row is not None:
+            if cp < int(prev_row["checks_passed"]):
+                wave_regs.append(f"{wave}:CHECKS_DROPPED({prev_row['checks_passed']}->{cp})")
+            elif cp > int(prev_row["checks_passed"]):
+                wave_imps.append(f"{wave}:CHECKS_EXPANDED({prev_row['checks_passed']}->{cp})")
+            if prev_neon is not None and neon_k is not None:
+                if neon_k < prev_neon:
+                    wave_regs.append(f"{wave}:NEON_KERNELS_DROPPED({prev_neon}->{neon_k})")
+                elif neon_k > prev_neon:
+                    wave_imps.append(f"{wave}:NEON_KERNELS_UP({prev_neon}->{neon_k})")
+            elif prev_neon is None and neon_k is not None:
+                wave_imps.append(f"{wave}:DIAG_NEON_ADDED(k={neon_k})")
+            if prev_rss is not None and rss_kb is not None and rss_kb > prev_rss + 131072:
+                wave_regs.append(f"{wave}:RSS_SPIKE({prev_rss}->{rss_kb}KB)")
+
+        regressions.extend(wave_regs)
+        improvements.extend(wave_imps)
+
+        if ver == "PASS" and not wave_regs:
+            pass_waves += 1
+        else:
+            fail_waves += 1
+
+        if prev_row is None:
+            t_status = "FAIL" if wave_regs else "BASELINE"
+        elif wave_regs:
+            t_status = "REGRESSED"
+        elif wave_imps:
+            t_status = "IMPROVED"
+        else:
+            t_status = "STABLE"
+
+        row = {
+            "wave": wave,
+            "verdict": ver,
+            "checks_passed": cp,
+            "checks_failed": cf,
+            "hw_errors": hw_err,
+            "crashes": crashes,
+            "af_12780": af_12780,
+            "neon_kernels": neon_k,
+            "max_workers": max_w,
+            "rss_kb": rss_kb,
+            "svm_live_kb": svm_kb,
+            "mf_shots": mf_shots,
+            "trend_status": t_status,
+        }
+        rows.append(row)
+        prev_row = row
+        if neon_k is not None:
+            prev_neon = neon_k
+        if rss_kb is not None:
+            prev_rss = rss_kb
+
+    overall_pass = (len(rows) >= 2 and len(regressions) == 0 and fail_waves == 0)
+    first = rows[0] if rows else None
+    latest = rows[-1] if rows else None
+    delta_cp = (int(latest["checks_passed"]) - int(first["checks_passed"])) if (first and latest) else 0
+    checks_passed = len(rows) if overall_pass else max(0, pass_waves)
+    checks_failed = 0 if overall_pass else max(1, len(regressions))
+
+    return {
+        "schema": TREND_SCHEMA,
+        "readonly": True,
+        "mode": "trend",
+        "verdict": "PASS" if overall_pass else "REGRESSED",
+        "overall_pass": overall_pass,
+        "wave_count": len(rows),
+        "pass_waves": pass_waves,
+        "fail_waves": fail_waves,
+        "regression_count": len(regressions),
+        "improvement_count": len(improvements),
+        "checks_passed": checks_passed,
+        "checks_failed": checks_failed,
+        "latest_wave": latest["wave"] if latest else None,
+        "latest_checks_passed": latest["checks_passed"] if latest else 0,
+        "checks_passed_delta": delta_cp,
+        "latest_neon_kernels": prev_neon,
+        "latest_rss_kb": prev_rss,
+        "max_hw_errors": max_hw_err,
+        "regressions": regressions,
+        "improvements": improvements,
+        "failures": list(regressions),
+        "rows": rows,
+    }
+
+
+def format_camera_trend_csv(trend: Dict[str, Any]) -> str:
+    """Serialize `nx789j.cam.trend.v1` rows to pure-LF RFC-4180 CSV."""
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=CAM_TREND_CSV_FIELDS, extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
+    for r in trend.get("rows", []):
+        writer.writerow(r)
+    return buf.getvalue()
+
+
+def run_offline_trend_suite() -> Dict[str, Any]:
+    """Deterministic CI suite for multi-wave camera trend engine (2 positive progressions + 5 tamper guards)."""
+    pw7, sw7, psw7, cw7, lw7, profw7 = _make_fixture("v58-wave7-live")
+    dw7 = json.loads(_make_fixture_diag("v58-wave7-live"))
+
+    # Positive 1: Real sanitized v58-wave6 -> v58-wave7 -> v58-wave8 cold-boot live silicon progression
+    r_w6 = verify_camera_live(
+        "CAM3AD_PING_OK status=0 libs=1 awb=0 aec=0 pdlib=0 sessions=0 f3a=0 fpd=0\n",
+        sw7, psw7, cw7, lw7, expect_profile=profw7,
+    )
+    r_w7 = verify_camera_live(pw7, sw7, psw7, cw7, lw7, expect_profile=profw7, diag_json_text=json.dumps(dw7))
+    dw8 = dict(dw7, neon_kernels=16, daemon_cur_rss_kb=36100)
+    r_w8 = verify_camera_live(pw7, sw7, psw7, cw7, lw7, expect_profile=profw7, diag_json_text=json.dumps(dw8))
+    tr_silicon = build_camera_trend([("v58-wave6", r_w6), ("v58-wave7", r_w7), ("v58-wave8", r_w8)])
+
+    # Positive 2: Active post-capture Wave 8 (NEON 6) -> Wave 9 (NEON 11) -> Wave 10 (NEON 16)
+    pc, sc, psc, crc, lgc, profc = _make_fixture("post-capture")
+    d_act8 = {
+        "schema": "nx789j.cam3ad.diag.v1", "readonly": True, "status": 0, "arch": "arm64",
+        "neon_enabled": True, "neon_kernels": 6, "max_workers": 4, "job_pool_supported": True,
+        "resident_threads": 0, "svm_cache_bytes": 0, "ocl_kernels": 32,
+        "m3_ready": True, "m4_ready": True, "jetsam_soft_mb": 384, "jetsam_hard_mb": 512,
+        "daemon_m3_status_ok": True, "daemon_mfnr_ready": 1, "daemon_hdr_ready": 1, "daemon_udc_ready": 1,
+        "daemon_cur_rss_kb": 140000, "daemon_svm_live_kb": 0, "daemon_mf_shots": 4,
+    }
+    d_act9 = dict(d_act8, neon_kernels=11, daemon_cur_rss_kb=185000, daemon_mf_shots=12)
+    d_act10 = dict(d_act8, neon_kernels=16, daemon_cur_rss_kb=182000, daemon_mf_shots=20)
+    ra8 = verify_camera_live(pc, sc, psc, crc, lgc, expect_profile=profc, diag_json_text=json.dumps(d_act8))
+    ra9 = verify_camera_live(pc, sc, psc, crc, lgc, expect_profile=profc, diag_json_text=json.dumps(d_act9))
+    ra10 = verify_camera_live(pc, sc, psc, crc, lgc, expect_profile=profc, diag_json_text=json.dumps(d_act10))
+    tr_active = build_camera_trend([("w8-post", ra8), ("w9-post", ra9), ("w10-post", ra10)])
+
+    trend_suites: Dict[str, Any] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    for sname, tobj in (("trend-v58w6-to-v58w8-silicon", tr_silicon), ("trend-post-capture-neon-progression", tr_active)):
+        trend_suites[sname] = {
+            "verdict": tobj["verdict"],
+            "wave_count": tobj["wave_count"],
+            "regression_count": tobj["regression_count"],
+            "improvement_count": tobj["improvement_count"],
+            "checks_passed": tobj["checks_passed"],
+            "checks_failed": tobj["checks_failed"],
+        }
+        total_passed += int(tobj["checks_passed"])
+        total_failed += int(tobj["checks_failed"])
+        if not tobj["overall_pass"]:
+            all_ok = False
+
+    # 5 Negative trend tamper guards (ALL MUST BE CAUGHT!)
+    fp_d, fs_d, fps_d, fc_d, fl_d, _ = _make_fixture("fault-dcam")
+    r_hw_err = verify_camera_live(fp_d, fs_d, fps_d, fc_d, fl_d)
+    fp_c, fs_c, fps_c, fc_c, fl_c, _ = _make_fixture("fault-crash")
+    r_crash = verify_camera_live(fp_c, fs_c, fps_c, fc_c, fl_c)
+    r_idle_rss_bad = verify_camera_live(pw7, sw7, psw7, cw7, lw7, expect_profile=profw7, diag_json_text=json.dumps(dict(dw8, daemon_cur_rss_kb=70000)))
+    r_svm_bad = verify_camera_live(pc, sc, psc, crc, lgc, expect_profile=profc, diag_json_text=json.dumps(dict(d_act10, daemon_svm_live_kb=8192)))
+
+    neg_specs = [
+        ("tamper_trend_neon_downgrade", [("v58-w8", r_w8), ("v58-w9-dn", r_w7)]),
+        ("tamper_trend_hw_error_spike", [("v58-w7", r_w7), ("v58-w8-hw", r_hw_err)]),
+        ("tamper_trend_crash_introduced", [("v58-w7", r_w7), ("v58-w8-cr", r_crash)]),
+        ("tamper_trend_idle_rss_leak", [("v58-w7", r_w7), ("v58-w8-rss", r_idle_rss_bad)]),
+        ("tamper_trend_svm_leak", [("w10-ok", ra10), ("w11-svm", r_svm_bad)]),
+    ]
+    neg_guards: Dict[str, str] = {}
+    for gname, seq in neg_specs:
+        tr_bad = build_camera_trend(seq)
+        caught = (not tr_bad["overall_pass"]) and tr_bad["regression_count"] >= 1
+        neg_guards[gname] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": TREND_SCHEMA,
+        "readonly": True,
+        "mode": "offline-fixture-trend-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "wave_count": tr_silicon["wave_count"],
+        "pass_waves": tr_silicon["pass_waves"],
+        "fail_waves": tr_silicon["fail_waves"],
+        "regression_count": 0 if all_ok else max(1, total_failed),
+        "improvement_count": tr_silicon["improvement_count"],
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "latest_wave": tr_silicon["latest_wave"],
+        "latest_neon_kernels": tr_silicon["latest_neon_kernels"],
+        "latest_rss_kb": tr_silicon["latest_rss_kb"],
+        "improvements": tr_silicon["improvements"],
+        "rows": tr_silicon["rows"],
+        "trend_suites": trend_suites,
+        "negative_guards": neg_guards,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="Zero-write read-only NX789J live camera contract verifier (nx789j.cam.verify.v1)"
     )
     ap.add_argument("--compare", nargs=2, type=pathlib.Path, metavar=("BASE_JSON", "CAND_JSON"), help="Read-only cross-wave diff between two verify_cam_live JSON reports (nx789j.cam.diff.v1; exits 2 on regression)")
+    ap.add_argument("--trend", nargs="+", metavar="[LABEL=]WAVE_JSON", help="Read-only multi-wave evolution trend across >=2 verify_cam_live JSON reports (nx789j.cam.trend.v1; exits 2 on regression)")
+    ap.add_argument("--csv-out", type=pathlib.Path, help="Write pure-LF RFC-4180 CSV ledger (for --trend or --offline-fixture trend-all)")
     ap.add_argument("--offline-fixture", choices=ALL_FIXTURES, help="Run deterministic offline CI fixture suite")
     ap.add_argument("--stdin", action="store_true", help="Read combined camera telemetry stream from stdin")
     ap.add_argument("--bundle-file", type=pathlib.Path, help="Read combined camera telemetry stream from file")
@@ -2781,6 +3167,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         b_obj = json.loads(args.compare[0].read_text(encoding="utf-8"))
         c_obj = json.loads(args.compare[1].read_text(encoding="utf-8"))
         res = compare_camera_reports(b_obj, c_obj)
+    elif args.trend:
+        t_entries: List[Tuple[str, Dict[str, Any]]] = []
+        for spec in args.trend:
+            lbl, fp = _parse_trend_labeled_path(spec)
+            t_entries.append((lbl, json.loads(fp.read_text(encoding="utf-8"))))
+        res = build_camera_trend(t_entries)
     elif args.offline_fixture:
         res = run_offline_suite(args.offline_fixture)
     elif args.serial_log:
@@ -2853,9 +3245,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.report_md:
         args.report_md.parent.mkdir(parents=True, exist_ok=True)
         args.report_md.write_text(render_report_markdown(res, title=args.report_title), encoding="utf-8", newline="\n")
+    if args.csv_out and isinstance(res.get("rows"), list):
+        args.csv_out.parent.mkdir(parents=True, exist_ok=True)
+        args.csv_out.write_text(format_camera_trend_csv(res), encoding="utf-8", newline="\n")
     if args.export_bundle:
         export_cam_bundle(res, args.export_bundle, title=args.report_title)
-    if args.compare:
+    if args.compare or args.trend:
         return 0 if res.get("overall_pass") else 2
     return 0 if res["verdict"] == "PASS" else 1
 

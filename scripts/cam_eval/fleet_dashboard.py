@@ -514,6 +514,138 @@ def normalize_bundle_audit(obj: Dict[str, Any], source: str = "") -> Optional[Di
     }
 
 
+def normalize_subsystem_trend(obj: Dict[str, Any], source: str = "") -> Optional[Dict[str, Any]]:
+    """Normalize any per-subsystem `nx789j.<domain>.trend.v*` multi-wave evolution gate report."""
+    schema = str(obj.get("schema") or "")
+    if not (schema.startswith("nx789j.") and ".trend." in schema):
+        return None
+    if schema == FLEET_TREND_SCHEMA:
+        return None
+
+    parts = schema.split(".")
+    dom = parts[1] if len(parts) >= 2 else "unknown"
+    raw_ver = str(obj.get("verdict") or obj.get("status") or "").upper()
+    if "overall_pass" in obj:
+        ok = bool(obj["overall_pass"])
+    elif "ok" in obj:
+        ok = bool(obj["ok"])
+    elif raw_ver in ("PASS", "OK", "CLEAN", "NO_REGRESSION", "IMPROVED"):
+        ok = True
+    else:
+        ok = False
+
+    safety_breaches: List[str] = []
+    if obj.get("readonly") is False:
+        safety_breaches.append("NON_READONLY_TREND")
+    if obj.get("lun5_touched") is True:
+        safety_breaches.append("LUN5_WRITE_VIOLATION")
+    if obj.get("zero_pii_ok") is False:
+        safety_breaches.append("PII_LEAK_DETECTED")
+    if obj.get("boot_b_intact") is False:
+        safety_breaches.append("SLOT_B_CORRUPTED")
+    if safety_breaches:
+        ok = False
+
+    failures: List[str] = list(safety_breaches)
+    for k in ("regressions", "blocking_reasons", "failures", "errors"):
+        vals = obj.get(k)
+        if isinstance(vals, list):
+            for x in vals:
+                sx = str(x)
+                if sx and sx not in failures:
+                    failures.append(sx)
+
+    neg = obj.get("negative_guards") if isinstance(obj.get("negative_guards"), dict) else {}
+    neg_total = len(neg)
+    neg_caught = 0
+    for nk, nv in neg.items():
+        if str(nv).upper() == "CAUGHT":
+            neg_caught += 1
+        else:
+            ok = False
+            failures.append(f"TREND_GUARD_MISSED:{nk}={nv}")
+    if neg_total == 0 and isinstance(obj.get("results"), list):
+        for idx, res in enumerate(obj["results"]):
+            if not isinstance(res, dict):
+                continue
+            rname = str(res.get("fixture") or res.get("name") or f"res_{idx}")
+            exp_pass = res.get("expect_pass")
+            exp_stat = str(res.get("expected_status") or "").upper()
+            if exp_pass is False:
+                neg_total += 1
+                if res.get("fixture_matched") is True or res.get("matched") is True or res.get("overall_pass") is False:
+                    neg_caught += 1
+                else:
+                    ok = False
+                    failures.append(f"TREND_GUARD_MISSED:{rname}")
+            elif exp_stat in ("REGRESSED", "FAIL"):
+                neg_total += 1
+                if res.get("matched") is True or res.get("fixture_matched") is True:
+                    neg_caught += 1
+                else:
+                    ok = False
+                    failures.append(f"TREND_GUARD_MISSED:{rname}")
+
+    reg_cnt = int(obj.get("regression_count") or len(obj.get("regressions") or []))
+    if reg_cnt > 0:
+        ok = False
+
+    c_pass = obj.get("checks_passed")
+    c_fail = obj.get("checks_failed")
+    if c_pass is None or c_fail is None:
+        if isinstance(obj.get("checks"), list):
+            c_pass = sum(1 for c in obj["checks"] if isinstance(c, dict) and (c.get("pass") if "pass" in c else c.get("ok", False)))
+            c_fail = len(obj["checks"]) - c_pass
+        elif obj.get("matched") is not None and obj.get("total") is not None:
+            c_pass = int(obj["matched"])
+            c_fail = max(0, int(obj["total"]) - c_pass)
+        else:
+            c_pass = 1 if ok else 0
+            c_fail = 0 if ok else max(1, len(failures))
+    if int(c_fail) > 0:
+        ok = False
+
+    wave_cnt = obj.get("wave_count")
+    if wave_cnt is None:
+        wave_cnt = obj.get("total_waves")
+    if wave_cnt is None:
+        if isinstance(obj.get("rows"), list):
+            wave_cnt = len(obj["rows"])
+        elif isinstance(obj.get("waves"), list):
+            wave_cnt = len(obj["waves"])
+        elif isinstance(obj.get("profiles"), dict):
+            wave_cnt = len(obj["profiles"])
+        elif isinstance(obj.get("results"), list):
+            wave_cnt = max(
+                (
+                    int(r.get("wave_count") or (len(r["waves"]) if isinstance(r.get("waves"), list) else 0))
+                    for r in obj["results"]
+                    if isinstance(r, dict)
+                ),
+                default=0,
+            )
+        else:
+            wave_cnt = 0
+
+    return {
+        "domain": dom,
+        "schema": schema,
+        "mode": str(obj.get("mode") or "trend"),
+        "verdict": "PASS" if ok else (raw_ver if raw_ver in ("REGRESSED", "FAIL") else "REGRESSED"),
+        "overall_pass": ok,
+        "readonly": bool(obj.get("readonly", True)),
+        "safety_breaches": safety_breaches,
+        "wave_count": int(wave_cnt or 0),
+        "regression_count": reg_cnt,
+        "checks_passed": int(c_pass),
+        "checks_failed": int(c_fail),
+        "neg_guards_caught": neg_caught,
+        "neg_guards_total": neg_total,
+        "failures": failures,
+        "source": source,
+    }
+
+
 def summarize_live_com7_runs(live_runs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Compute aggregate timing, retry, exit-code & timeout KPIs for sequential `--run-live-com7` runs."""
     jobs_total = len(live_runs)
@@ -571,10 +703,11 @@ def build_fleet_summary(
     log_text: Optional[str] = None,
     scene_filter: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Aggregate all subsystem contracts, `*.diff.v1` regression gates, `*.bundle_verify.v1` audits & camera IQ reports."""
+    """Aggregate all subsystem contracts, `*.diff.v1` regression gates, `*.bundle_verify.v1` audits, `*.trend.v1` trends & camera IQ reports."""
     subsystems_by_key: Dict[str, Dict[str, Any]] = {}
     diffs_by_schema: Dict[str, Dict[str, Any]] = {}
     bundle_audits_by_schema: Dict[str, Dict[str, Any]] = {}
+    trends_by_schema: Dict[str, Dict[str, Any]] = {}
     cam_batch_diff: Optional[Dict[str, Any]] = None
     cam_inputs: List[Tuple[str, Dict[str, Any]]] = []
 
@@ -587,6 +720,10 @@ def build_fleet_summary(
         ba_row = normalize_bundle_audit(obj, source=tag)
         if ba_row is not None:
             bundle_audits_by_schema[ba_row["schema"]] = ba_row
+            continue
+        tr_row = normalize_subsystem_trend(obj, source=tag)
+        if tr_row is not None:
+            trends_by_schema[tr_row["schema"]] = tr_row
             continue
         diff_row = normalize_subsystem_diff(obj, source=tag)
         if diff_row is not None:
@@ -613,6 +750,10 @@ def build_fleet_summary(
     bundle_audits = sorted(
         bundle_audits_by_schema.values(),
         key=lambda b: (b["domain"], b["schema"]),
+    )
+    subsystem_trends = sorted(
+        trends_by_schema.values(),
+        key=lambda t: (t["domain"], t["schema"]),
     )
 
     cam_bundle = iq.build_dashboard_bundle(cam_inputs, log_text=log_text, scene_filter=scene_filter) if cam_inputs else None
@@ -665,6 +806,16 @@ def build_fleet_summary(
                 "domain": f"Signed Bundle Audit ({ba['domain']})",
                 "code": f"{ba['domain'].upper()}_BUNDLE_AUDIT_FAIL",
                 "detail": "; ".join(ba["failures"][:3]) or f"{ba['schema']} anti-tamper self-test failed",
+            })
+
+    for st in subsystem_trends:
+        if not st["overall_pass"]:
+            sev = "P0_CRITICAL" if st.get("safety_breaches") else "P1_HIGH"
+            actions.append({
+                "severity": sev,
+                "domain": f"Subsystem Trend ({st['domain']})",
+                "code": f"{st['domain'].upper()}_TREND_REGRESSED",
+                "detail": "; ".join(st["failures"][:3]) or f"{st['schema']} multi-wave trend regression",
             })
 
     cb_compared = 0
@@ -720,14 +871,17 @@ def build_fleet_summary(
     diffs_reg = len(subsystem_diffs) - diffs_pass
     ba_pass = sum(1 for b in bundle_audits if b["overall_pass"])
     ba_fail = len(bundle_audits) - ba_pass
+    tr_pass = sum(1 for t in subsystem_trends if t["overall_pass"])
+    tr_fail = len(subsystem_trends) - tr_pass
     p01_cnt = sum(1 for a in actions if a["severity"] in ("P0_CRITICAL", "P1_HIGH"))
     safety_ok = (
         all(not s["safety_breaches"] for s in subsystems)
         and all(not d.get("safety_breaches") for d in subsystem_diffs)
         and all(b["readonly"] for b in bundle_audits)
+        and all(not t.get("safety_breaches") for t in subsystem_trends)
     )
 
-    if fail_cnt > 0 or diffs_reg > 0 or ba_fail > 0 or cb_regressed > 0 or p01_cnt > 0 or not safety_ok:
+    if fail_cnt > 0 or diffs_reg > 0 or ba_fail > 0 or tr_fail > 0 or cb_regressed > 0 or p01_cnt > 0 or not safety_ok:
         fleet_status = "FAIL"
     elif warn_cnt > 0 or len(actions) > 0:
         fleet_status = "WARN"
@@ -751,6 +905,9 @@ def build_fleet_summary(
             "bundle_audits_total": len(bundle_audits),
             "bundle_audits_pass": ba_pass,
             "bundle_audits_fail": ba_fail,
+            "trends_total": len(subsystem_trends),
+            "trends_pass": tr_pass,
+            "trends_fail": tr_fail,
             "cam_batch_compared": cb_compared,
             "cam_batch_regressed": cb_regressed,
             "p0_critical": sum(1 for a in actions if a["severity"] == "P0_CRITICAL"),
@@ -760,6 +917,7 @@ def build_fleet_summary(
         "subsystems": subsystems,
         "subsystem_diffs": subsystem_diffs,
         "bundle_audits": bundle_audits,
+        "subsystem_trends": subsystem_trends,
         "camera_batch_diff": cam_batch_diff,
         "action_items": actions,
         "camera_dashboard": cam_bundle,
@@ -834,6 +992,22 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
                 f"| {b['checks_passed']}/{b['checks_failed']} | {tg} | {top_i} |"
             )
 
+    strends = fleet.get("subsystem_trends") or []
+    if strends:
+        lines.extend([
+            "",
+            "## Multi-Wave Subsystem Trend Gates (`*.trend.v1`)",
+            "| Domain | Schema | Verdict | Waves | Checks (P/F) | Guards | Top Issue |",
+            "| --- | --- | :---: | ---: | :---: | :---: | --- |",
+        ])
+        for t in strends:
+            tg = f"{t['neg_guards_caught']}/{t['neg_guards_total']}" if t.get("neg_guards_total") else "-"
+            top_i = t["failures"][0] if t.get("failures") else "none"
+            lines.append(
+                f"| `{t['domain']}` | `{t['schema']}` | **{t['verdict']}** "
+                f"| {t['wave_count']} | {t['checks_passed']}/{t['checks_failed']} | {tg} | {top_i} |"
+            )
+
     cb_diff = fleet.get("camera_batch_diff")
     if isinstance(cb_diff, dict) and cb_diff.get("modalities"):
         lines.extend([
@@ -897,13 +1071,15 @@ def render_live_digest_markdown(
     saf = "OK" if fleet.get("safety_invariants_ok", True) else "BREACH"
     ba_tot = int(c.get("bundle_audits_total") or 0)
     ba_seg = f" | BundleAudits: `{c.get('bundle_audits_pass', 0)}/{ba_tot}`" if ba_tot > 0 else ""
+    tr_tot = int(c.get("trends_total") or 0)
+    tr_seg = f" | Trends: `{c.get('trends_pass', 0)}/{tr_tot}`" if tr_tot > 0 else ""
 
     lines = [
         f"## {hdr} — **{v}**",
         (
             f"- **Fleet**: Subsystems `{c.get('subsystems_pass', 0)}/{c.get('subsystems_total', 0)} PASS` "
             f"(`warn={c.get('subsystems_warn', 0)}`, `fail={c.get('subsystems_fail', 0)}`) | "
-            f"Assertions: `{assertions}` | Diffs: `{c.get('diffs_pass', 0)}/{c.get('diffs_total', 0)}`{ba_seg} | "
+            f"Assertions: `{assertions}` | Diffs: `{c.get('diffs_pass', 0)}/{c.get('diffs_total', 0)}`{ba_seg}{tr_seg} | "
             f"Safety: `{saf}` | CamBatch: `{cb_v}`"
         ),
     ]
@@ -1064,6 +1240,29 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
             "<tbody>" + "\n".join(ba_rows) + "</tbody></table></div></section>\n"
         )
 
+    # 2b3. Multi-wave per-subsystem trend gates (`*.trend.v1`)
+    trend_section = ""
+    strends = fleet.get("subsystem_trends") or []
+    if strends:
+        tr_rows = []
+        for t in strends:
+            tcls = "pill-ok" if t["overall_pass"] else "pill-p0"
+            tg = f"{t['neg_guards_caught']}/{t['neg_guards_total']}" if t.get("neg_guards_total") else "-"
+            top_i = t["failures"][0] if t.get("failures") else "none"
+            tr_rows.append(
+                f"<tr><td><b>{esc(str(t['domain']), quote=True)}</b><br/><code>{esc(str(t['schema']), quote=True)}</code></td>"
+                f"<td><span class='pill {tcls}'>{esc(str(t['verdict']), quote=True)}</span></td>"
+                f"<td>{int(t['wave_count'])}</td>"
+                f"<td>{int(t['checks_passed'])} / {int(t['checks_failed'])}</td>"
+                f"<td>{esc(tg, quote=True)}</td>"
+                f"<td>{esc(str(top_i), quote=True)}</td></tr>"
+            )
+        trend_section = (
+            "<section class=\"card\"><h2>Multi-Wave Subsystem Trend Gates (<code>*.trend.v1</code>)</h2><div class=\"tbl-wrap\"><table>"
+            "<thead><tr><th>Domain &amp; Schema</th><th>Verdict</th><th>Waves</th><th>Checks (P/F)</th><th>Guards</th><th>Top Issue</th></tr></thead>"
+            "<tbody>" + "\n".join(tr_rows) + "</tbody></table></div></section>\n"
+        )
+
     # 2c. Camera 6-modality batch diff (`nx789j.cam_iq.compare_batch.v1`)
     cb_diff_section = ""
     cb_diff = fleet.get("camera_batch_diff")
@@ -1204,6 +1403,7 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
         "<tbody>" + "\n".join(act_rows) + "</tbody></table></div></section>\n"
         + diff_section
         + bundle_audit_section
+        + trend_section
         + cb_diff_section
         + live_runs_section
         + cam_section + "\n"
@@ -1236,6 +1436,7 @@ def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, 
                 or ".compare." in schema
                 or ".bundle_verify." in schema
                 or (".bundle." in schema and ("bundle-all" in mode.lower() or isinstance(obj.get("negative_guards"), dict)))
+                or ".trend." in schema
                 or schema == CAM_BATCH_DIFF_SCHEMA
             )
             and schema not in (FLEET_SCHEMA, FLEET_DIFF_SCHEMA, FLEET_TREND_SCHEMA, FLEET_BUNDLE_SCHEMA, FLEET_BUNDLE_VERIFY_SCHEMA, FLEET_BUNDLE_TREE_SCHEMA)
@@ -1288,6 +1489,7 @@ def discover_offline_ci_jobs(
     repo_root: pathlib.Path,
     include_diffs: bool = False,
     include_bundles: bool = False,
+    include_trends: bool = False,
 ) -> List[Dict[str, Any]]:
     """Auto-discover all strictly read-only offline verifier CI invocations in `repo_root`."""
     skip_dirs = {".git", "__pycache__", "build", "out", "scratch", "tmp"}
@@ -1342,6 +1544,13 @@ def discover_offline_ci_jobs(
                         "script": script,
                         "kind": "stdout_json",
                         "args": ["--offline-fixture", "bundle-all"] + db_extra,
+                    })
+                if include_trends and "trend-all" in htxt:
+                    jobs.append({
+                        "tag": f"{rel}:trend-all",
+                        "script": script,
+                        "kind": "stdout_json",
+                        "args": ["--offline-fixture", "trend-all"] + db_extra,
                     })
             else:
                 jobs.append({
@@ -1423,6 +1632,15 @@ def discover_offline_ci_jobs(
                 "args": ["--offline-fixture", "bundle-all"] + base_extra,
             })
 
+        # Optional per-subsystem multi-wave trend engine self-tests (`--include-trends`)
+        if include_trends and "trend-all" in htxt:
+            jobs.append({
+                "tag": f"{rel}:trend-all",
+                "script": script,
+                "kind": "stdout_json",
+                "args": ["--offline-fixture", "trend-all"] + base_extra,
+            })
+
     return jobs
 
 
@@ -1491,9 +1709,15 @@ def run_all_offline_ci(
     timeout_s: int = 30,
     include_diffs: bool = False,
     include_bundles: bool = False,
+    include_trends: bool = False,
 ) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Dict[str, Any]]]:
     """Concurrently run all discovered read-only offline verifiers across `repo_root`."""
-    jobs = discover_offline_ci_jobs(repo_root, include_diffs=include_diffs, include_bundles=include_bundles)
+    jobs = discover_offline_ci_jobs(
+        repo_root,
+        include_diffs=include_diffs,
+        include_bundles=include_bundles,
+        include_trends=include_trends,
+    )
     results: List[Tuple[str, Dict[str, Any]]] = []
     meta: List[Dict[str, Any]] = []
     if not jobs:
@@ -2091,6 +2315,26 @@ def compare_fleet_summaries(
         blocking.append("BUNDLE_TREE_AUDIT_FAIL")
     ba_regressed = bool(ba_failed or ba_missing or (b_ba_pass > 0 and c_ba_pass < b_ba_pass) or (c_bt is not None and not c_bt.get("overall_pass", True)))
 
+    # Multi-wave per-subsystem trend gate coverage comparison (`*.trend.v1`)
+    b_tr_list = [t for t in (base.get("subsystem_trends") or []) if isinstance(t, dict)]
+    c_tr_list = [t for t in (cand.get("subsystem_trends") or []) if isinstance(t, dict)]
+    b_tr_map = {str(t.get("schema") or t.get("domain") or "unknown"): t for t in b_tr_list}
+    c_tr_map = {str(t.get("schema") or t.get("domain") or "unknown"): t for t in c_tr_list}
+    b_tr_pass = int((base.get("counts") or {}).get("trends_pass", sum(1 for t in b_tr_list if t.get("overall_pass"))))
+    b_tr_tot = int((base.get("counts") or {}).get("trends_total", len(b_tr_list)))
+    c_tr_pass = int((cand.get("counts") or {}).get("trends_pass", sum(1 for t in c_tr_list if t.get("overall_pass"))))
+    c_tr_tot = int((cand.get("counts") or {}).get("trends_total", len(c_tr_list)))
+    tr_added = sorted(set(c_tr_map.keys()) - set(b_tr_map.keys()))
+    tr_missing = sorted(sch for sch, t in b_tr_map.items() if t.get("overall_pass") and sch not in c_tr_map)
+    tr_failed = sorted(sch for sch, t in c_tr_map.items() if not t.get("overall_pass") or t.get("readonly") is False)
+    for sch in tr_failed:
+        blocking.append(f"TREND_GATE_FAIL:{sch}")
+    for sch in tr_missing:
+        blocking.append(f"TREND_GATE_MISSING:{sch}")
+    if b_tr_pass > 0 and c_tr_pass < b_tr_pass and not tr_missing and not tr_failed:
+        blocking.append(f"TREND_GATES_DROPPED({b_tr_pass}->{c_tr_pass})")
+    tr_regressed = bool(tr_failed or tr_missing or (b_tr_pass > 0 and c_tr_pass < b_tr_pass))
+
     overall_pass = len(blocking) == 0
     return {
         "schema": FLEET_DIFF_SCHEMA,
@@ -2121,6 +2365,17 @@ def compare_fleet_summaries(
             "missing": ba_missing,
             "failed": ba_failed,
             "regressed": ba_regressed,
+        },
+        "trends_diff": {
+            "base_pass": b_tr_pass,
+            "base_total": b_tr_tot,
+            "cand_pass": c_tr_pass,
+            "cand_total": c_tr_tot,
+            "delta_pass": c_tr_pass - b_tr_pass,
+            "added": tr_added,
+            "missing": tr_missing,
+            "failed": tr_failed,
+            "regressed": tr_regressed,
         },
         "blocking_reasons": blocking,
         "subsystem_diffs": sub_diffs,
@@ -3513,6 +3768,8 @@ def export_morning_bundle(
         "diffs_regressed": fleet_obj.get("counts", {}).get("diffs_regressed", 0),
         "bundle_audits_pass": fleet_obj.get("counts", {}).get("bundle_audits_pass", 0),
         "bundle_audits_total": fleet_obj.get("counts", {}).get("bundle_audits_total", 0),
+        "trends_pass": fleet_obj.get("counts", {}).get("trends_pass", 0),
+        "trends_total": fleet_obj.get("counts", {}).get("trends_total", 0),
         "camera_batch_verdict": (fleet_obj.get("camera_batch_diff") or {}).get("verdict"),
         "cam_batch_compared": fleet_obj.get("counts", {}).get("cam_batch_compared", 0),
         "cam_batch_regressed": fleet_obj.get("counts", {}).get("cam_batch_regressed", 0),
@@ -3785,6 +4042,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="With --run-all-offline-ci, also run discovered --offline-fixture bundle-all signed-bundle anti-tamper self-tests",
     )
+    ap.add_argument(
+        "--include-trends",
+        action="store_true",
+        help="With --run-all-offline-ci, also run discovered --offline-fixture trend-all multi-wave subsystem trend self-tests",
+    )
     ap.add_argument("--repo-root", type=pathlib.Path, default=None, help="Repository root for --run-all-offline-ci / --run-live-com7 (default: auto)")
     ap.add_argument("--ci-timeout", type=int, default=30, help="Per-verifier timeout seconds (default: 30)")
     ap.add_argument(
@@ -3917,6 +4179,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             timeout_s=args.ci_timeout,
             include_diffs=args.include_diffs,
             include_bundles=args.include_bundles,
+            include_trends=args.include_trends,
         )
         inputs.extend(ci_in)
     if args.serial_log:
