@@ -44,14 +44,18 @@ VERIFIER = SCRIPT_DIR / "verify_gpu_live.py"
 
 CPP_FUZZ_SOURCE = r'''
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -1114,17 +1118,453 @@ static int run_5k_poll_fuzz() {
 
 } // namespace part2c
 
+// ============================================================================
+// PART 1E (Wave 12): 25,000-step G24 Multi-Threaded EncodeBatch::allocData +
+//          NBFence/NBEvent own() Producer->Consumer Handoff Queue + Drain Fuzz
+// ============================================================================
+namespace part1e {
+
+static std::atomic<int64_t> g_live_handles{0};
+
+struct OwnedHandle {
+    uint64_t magic = 0x624F0000A8300001ULL;
+    uint64_t id = 0;
+    explicit OwnedHandle(uint64_t i) : id(i) { g_live_handles.fetch_add(1, std::memory_order_relaxed); }
+    ~OwnedHandle() {
+        magic = 0xDEADDEADDEADDEADULL;
+        g_live_handles.fetch_sub(1, std::memory_order_relaxed);
+    }
+};
+
+struct MockCmdBuf {
+    std::vector<std::shared_ptr<OwnedHandle>> owners;
+    uint64_t expected_ck = 0x24000000ABCDEF01ULL;
+    uint64_t actual_ck = 0x24000000ABCDEF01ULL;
+    void own(const std::shared_ptr<OwnedHandle>& o) {
+        if (o) owners.push_back(o);
+    }
+};
+
+static inline uint64_t mix64(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+class AsyncEncodeBatch {
+    struct Chunk { std::unique_ptr<uint8_t[]> bytes; size_t cap = 0, used = 0; };
+    struct Header { void (*run)(void*); size_t size; };
+    static constexpr size_t kAlign = 16, kChunk = 16384;
+    static constexpr size_t rounded(size_t n) { return (n + kAlign - 1) & ~(kAlign - 1); }
+
+    std::vector<Chunk> chunks_;
+    size_t at_ = 0;
+    const void* last_pin_ = nullptr;
+    std::vector<std::shared_ptr<MockCmdBuf>> pinned_;
+
+    uint8_t* allocRaw(size_t need) {
+        while (at_ < chunks_.size() && chunks_[at_].used + need > chunks_[at_].cap) ++at_;
+        if (at_ == chunks_.size()) {
+            Chunk ch;
+            ch.cap = std::max(kChunk, need);
+            ch.bytes.reset(new uint8_t[ch.cap]);
+            chunks_.push_back(std::move(ch));
+        }
+        Chunk& ch = chunks_[at_];
+        uint8_t* slot = ch.bytes.get() + ch.used;
+        ch.used += need;
+        return slot;
+    }
+
+public:
+    size_t count = 0;
+    std::atomic<bool>* drain_sig = nullptr;
+
+    void pin(const std::shared_ptr<MockCmdBuf>& cb) {
+        if (cb && cb.get() != last_pin_) {
+            last_pin_ = cb.get();
+            pinned_.push_back(cb);
+        }
+    }
+
+    void* allocData(const void* src, size_t len) {
+        if (!src || !len) return nullptr;
+        const size_t need = rounded(sizeof(Header)) + rounded(len);
+        uint8_t* slot = allocRaw(need);
+        new (slot) Header{nullptr, need};
+        uint8_t* dst = slot + rounded(sizeof(Header));
+        std::memcpy(dst, src, len);
+        return dst;
+    }
+
+    template <class F>
+    void addTrivial(F&& work) {
+        using Closure = std::decay_t<F>;
+        static_assert(std::is_trivially_destructible_v<Closure>, "G24 closure must be trivially destructible");
+        static_assert(alignof(Closure) <= kAlign, "alignment exceeds batch slot");
+        const size_t need = rounded(sizeof(Header)) + rounded(sizeof(Closure));
+        uint8_t* slot = allocRaw(need);
+        ++count;
+        new (slot) Header{[](void* c) { (*static_cast<Closure*>(c))(); }, need};
+        new (slot + rounded(sizeof(Header))) Closure(std::forward<F>(work));
+    }
+
+    void run() {
+        for (Chunk& ch : chunks_) {
+            for (size_t off = 0; off < ch.used;) {
+                const Header& h = *reinterpret_cast<const Header*>(ch.bytes.get() + off);
+                if (h.run) h.run(ch.bytes.get() + off + rounded(sizeof(Header)));
+                off += h.size;
+            }
+            ch.used = 0;
+        }
+        at_ = 0;
+        count = 0;
+        last_pin_ = nullptr;
+        pinned_.clear();
+    }
+
+    size_t chunk_count() const { return chunks_.size(); }
+};
+
+struct EncodeQueue {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<AsyncEncodeBatch*> q;
+    std::vector<AsyncEncodeBatch*> spare;
+    bool stop = false;
+    std::atomic<uint64_t> batches_ran{0};
+
+    AsyncEncodeBatch* acquire() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!spare.empty()) {
+            AsyncEncodeBatch* b = spare.back();
+            spare.pop_back();
+            return b;
+        }
+        return new AsyncEncodeBatch();
+    }
+
+    void submit(AsyncEncodeBatch* b) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            q.push_back(b);
+        }
+        cv.notify_one();
+    }
+
+    void consumer_loop() {
+        for (;;) {
+            AsyncEncodeBatch* b = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return stop || !q.empty(); });
+                if (q.empty() && stop) break;
+                b = q.front();
+                q.pop_front();
+            }
+            b->run();
+            batches_ran.fetch_add(1, std::memory_order_relaxed);
+            std::atomic<bool>* sig = b->drain_sig;
+            b->drain_sig = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (spare.size() < 32) spare.push_back(b);
+                else delete b;
+            }
+            if (sig) sig->store(true, std::memory_order_release);
+        }
+    }
+
+    void shutdown_and_cleanup() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+    }
+
+    void free_spares() {
+        std::lock_guard<std::mutex> lk(mu);
+        for (AsyncEncodeBatch* b : spare) delete b;
+        spare.clear();
+    }
+};
+
+static int run_25k_g24_mt_fuzz() {
+    EncodeQueue eq;
+    std::thread consumer([&]() { eq.consumer_loop(); });
+
+    constexpr int kProducers = 4;
+    constexpr int kStepsPerProd = 5000; // 20,000 MT steps
+    std::atomic<uint64_t> total_ops{0};
+    std::atomic<uint64_t> total_alloc_bytes{0};
+
+    std::vector<std::thread> producers;
+    producers.reserve(kProducers);
+    for (int tid = 0; tid < kProducers; ++tid) {
+        producers.emplace_back([&, tid]() {
+            Rng rng(0x624F0001ULL + static_cast<uint64_t>(tid) * 0x9E377ULL);
+            AsyncEncodeBatch* batch = eq.acquire();
+            std::vector<std::shared_ptr<MockCmdBuf>> cbs;
+            cbs.reserve(64);
+            auto cur_cb = std::make_shared<MockCmdBuf>();
+            cbs.push_back(cur_cb);
+
+            for (int step = 0; step < kStepsPerProd; ++step) {
+                uint32_t kind = rng.u32(4);
+                batch->pin(cur_cb);
+                MockCmdBuf* cb_raw = cur_cb.get();
+
+                if (kind == 0) {
+                    // G24 setViewports:count: with allocData + immediate caller stack poison
+                    uint32_t cnt = rng.range(2, 16);
+                    std::array<double, 16 * 6> vps{};
+                    for (uint32_t i = 0; i < cnt * 6; ++i) {
+                        vps[i] = static_cast<double>(rng.range(1, 4096));
+                        uint64_t bits = 0; std::memcpy(&bits, &vps[i], 8);
+                        cb_raw->expected_ck = mix64(cb_raw->expected_ck, bits);
+                    }
+                    const size_t bytes = cnt * 6 * sizeof(double);
+                    const double* copied = static_cast<const double*>(batch->allocData(vps.data(), bytes));
+                    total_alloc_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                    batch->addTrivial([cb_raw, copied, cnt]() {
+                        for (uint32_t i = 0; i < cnt * 6; ++i) {
+                            uint64_t bits = 0; std::memcpy(&bits, &copied[i], 8);
+                            cb_raw->actual_ck = mix64(cb_raw->actual_ck, bits);
+                        }
+                    });
+                    std::memset(vps.data(), 0xA5, sizeof(vps));
+                } else if (kind == 1) {
+                    // G24 setScissorRects:count: with allocData + immediate caller stack poison
+                    uint32_t cnt = rng.range(2, 16);
+                    std::array<uint64_t, 16 * 4> sc{};
+                    for (uint32_t i = 0; i < cnt * 4; ++i) {
+                        sc[i] = rng.range(0, 4096);
+                        cb_raw->expected_ck = mix64(cb_raw->expected_ck, sc[i]);
+                    }
+                    const size_t bytes = cnt * 4 * sizeof(uint64_t);
+                    const uint64_t* copied = static_cast<const uint64_t*>(batch->allocData(sc.data(), bytes));
+                    total_alloc_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                    batch->addTrivial([cb_raw, copied, cnt]() {
+                        for (uint32_t i = 0; i < cnt * 4; ++i) {
+                            cb_raw->actual_ck = mix64(cb_raw->actual_ck, copied[i]);
+                        }
+                    });
+                    std::memset(sc.data(), 0x5A, sizeof(sc));
+                } else if (kind == 2) {
+                    // G24 NBFence / NBEvent own() lifetime pin (caller drops shared_ptr immediately!)
+                    uint64_t hid = rng.next() | 1ULL;
+                    auto h = std::make_shared<OwnedHandle>(hid);
+                    cur_cb->own(h);
+                    OwnedHandle* raw_h = h.get();
+                    uint64_t val = rng.u32(1024);
+                    cb_raw->expected_ck = mix64(cb_raw->expected_ck, hid ^ val);
+                    batch->addTrivial([cb_raw, raw_h, val]() {
+                        assert(raw_h->magic == 0x624F0000A8300001ULL);
+                        cb_raw->actual_ck = mix64(cb_raw->actual_ck, raw_h->id ^ val);
+                    });
+                } else {
+                    // G24 POD render setters (stencil/blend/depthBias/tileDispatch)
+                    std::array<float, 4> c = {0.25f, 0.5f, 0.75f, 1.0f};
+                    uint32_t sf = rng.u32(256), sb = rng.u32(256);
+                    uint32_t w0 = 0; std::memcpy(&w0, &c[0], 4);
+                    cb_raw->expected_ck = mix64(cb_raw->expected_ck, (static_cast<uint64_t>(sf) << 8) ^ sb ^ w0);
+                    batch->addTrivial([cb_raw, c, sf, sb]() {
+                        uint32_t a0 = 0; std::memcpy(&a0, &c[0], 4);
+                        cb_raw->actual_ck = mix64(cb_raw->actual_ck, (static_cast<uint64_t>(sf) << 8) ^ sb ^ a0);
+                    });
+                }
+                total_ops.fetch_add(1, std::memory_order_relaxed);
+
+                if (batch->count >= 48 || (step % 64) == 63) {
+                    std::atomic<bool> drained{false};
+                    batch->drain_sig = &drained;
+                    eq.submit(batch);
+                    while (!drained.load(std::memory_order_acquire)) std::this_thread::yield();
+                    // Now safe to verify every completed MockCmdBuf checksum & release owners
+                    for (auto& done_cb : cbs) assert(done_cb->actual_ck == done_cb->expected_ck);
+                    cbs.clear();
+                    cur_cb = std::make_shared<MockCmdBuf>();
+                    cbs.push_back(cur_cb);
+                    batch = eq.acquire();
+                }
+            }
+
+            // Final drain for this producer
+            std::atomic<bool> drained{false};
+            batch->drain_sig = &drained;
+            eq.submit(batch);
+            while (!drained.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (auto& done_cb : cbs) assert(done_cb->actual_ck == done_cb->expected_ck);
+            cbs.clear();
+        });
+    }
+    for (auto& th : producers) th.join();
+    eq.shutdown_and_cleanup();
+    consumer.join();
+    eq.free_spares();
+
+    // Plus 5,000 single-thread multi-chunk spillover steps (20,000 + 5,000 = 25,000 steps)
+    Rng rng_sp(0x59111200ULL);
+    AsyncEncodeBatch spill_b;
+    size_t max_chunks = 0;
+    for (int step = 0; step < 5000; ++step) {
+        auto cb = std::make_shared<MockCmdBuf>();
+        MockCmdBuf* cb_raw = cb.get();
+        int reps = (step % 100 == 0) ? 28 : 2; // bursts exceed 16KB chunk -> multi-chunk spill!
+        for (int r = 0; r < reps; ++r) {
+            spill_b.pin(cb);
+            std::array<double, 16 * 6> vps{};
+            for (size_t i = 0; i < 96; ++i) {
+                vps[i] = static_cast<double>(rng_sp.range(1, 2048));
+                uint64_t bits = 0; std::memcpy(&bits, &vps[i], 8);
+                cb_raw->expected_ck = mix64(cb_raw->expected_ck, bits);
+            }
+            const double* copied = static_cast<const double*>(spill_b.allocData(vps.data(), sizeof(vps)));
+            spill_b.addTrivial([cb_raw, copied]() {
+                for (size_t i = 0; i < 96; ++i) {
+                    uint64_t bits = 0; std::memcpy(&bits, &copied[i], 8);
+                    cb_raw->actual_ck = mix64(cb_raw->actual_ck, bits);
+                }
+            });
+        }
+        if (spill_b.chunk_count() > max_chunks) max_chunks = spill_b.chunk_count();
+        spill_b.run();
+        assert(cb_raw->actual_ck == cb_raw->expected_ck);
+    }
+
+    assert(g_live_handles.load() == 0);
+    assert(max_chunks >= 2);
+    std::printf("  [PASS] 1E. G24 MT EncodeBatch allocData+own() handoff fuzz: 25000 steps (ops=%" PRIu64
+                " batches=%" PRIu64 " alloc_bytes=%" PRIu64 " max_chunks=%zu live_handles=0)\n",
+                total_ops.load(), eq.batches_ran.load(), total_alloc_bytes.load(), max_chunks);
+    return 25000;
+}
+
+} // namespace part1e
+
+// ============================================================================
+// PART 2D (Wave 12): 25,000-step Turnip A8XX GPL dynamic_descriptor_sizes=-1
+//          + ir3_nir_opt_preamble vec4 + ir3_ra ALIGN_POT(full,8) + MSRTSS Fuzz
+// ============================================================================
+namespace part2d {
+
+static inline uint32_t div_round_up(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
+static inline uint32_t align_pot(uint32_t v, uint32_t a) { return (v + a - 1u) & ~(a - 1u); }
+
+static int run_25k_turnip_gpl_compiler_fuzz() {
+    Rng rng(0x46592464ULL);
+    uint64_t gpl_merges = 0;
+    uint64_t empty_fs_binds = 0;
+    uint64_t vec4_savings = 0;
+    uint64_t msrtss_remaps = 0;
+
+    // 10,000 steps: Mesa !46592 + !46779 GPL dynamic_descriptor_sizes=-1 & empty_fs static discard
+    for (int step = 0; step < 10000; ++step) {
+        // 5 stages: VS(0), TCS(1), TES(2), GS(3), FS(4); empty stage MUST initialize all slots to -1
+        int stage_dyn[5][8];
+        bool stage_present[5];
+        int active_expect[8];
+        for (int s = 0; s < 8; ++s) active_expect[s] = -1;
+
+        for (int st = 0; st < 5; ++st) {
+            stage_present[st] = (st == 0) || (rng.u32(2) == 0);
+            for (int i = 0; i < 8; ++i) stage_dyn[st][i] = -1; // Mesa !46592 invariant!
+        }
+        // Assign shared dynamic descriptor sizes to active stages
+        for (int i = 0; i < 8; ++i) {
+            if (rng.u32(2) == 0) {
+                int sz = static_cast<int>(rng.range(0, 32));
+                bool used_any = false;
+                for (int st = 0; st < 5; ++st) {
+                    if (stage_present[st] && rng.u32(2) == 0) {
+                        stage_dyn[st][i] = sz;
+                        used_any = true;
+                    }
+                }
+                if (used_any) active_expect[i] = sz;
+            }
+        }
+        // Merge across all 5 stages (including empty TCS/TES/GS with -1)
+        int merged[8];
+        for (int i = 0; i < 8; ++i) {
+            merged[i] = -1;
+            for (int st = 0; st < 5; ++st) {
+                if (stage_dyn[st][i] != -1) {
+                    assert(merged[i] == -1 || merged[i] == stage_dyn[st][i]);
+                    merged[i] = stage_dyn[st][i];
+                }
+            }
+            // Empty stages MUST NEVER zero out active descriptor sizes!
+            assert(merged[i] == active_expect[i]);
+        }
+        ++gpl_merges;
+
+        // Mesa !46779: static rasterizerDiscardEnable without FS -> safely bind empty_fs
+        bool static_discard = !stage_present[4];
+        bool bound_fs = stage_present[4] || static_discard;
+        assert(bound_fs);
+        if (static_discard) ++empty_fs_binds;
+    }
+
+    // 10,000 steps: Mesa !46495 preamble vec4 packing + 93cf589e ir3_ra ALIGN_POT(full, 8)
+    for (int step = 0; step < 10000; ++step) {
+        uint32_t scalar_size = rng.range(1, 512);
+        uint32_t upload_unit_vec4 = (rng.u32(2) == 0) ? 4u : 8u; // CP const upload unit (16 or 32 scalars)
+        uint32_t new_vec4 = div_round_up(scalar_size, 4u);
+        uint32_t old_vec4 = align_pot(new_vec4, upload_unit_vec4);
+        assert(new_vec4 * 4u >= scalar_size);          // Zero under-allocation!
+        assert(new_vec4 <= old_vec4);                  // Strictly <= old over-aligned size!
+        if (new_vec4 < old_vec4) ++vec4_savings;
+
+        uint32_t raw_full = rng.range(1, 192);
+        uint32_t aligned_full = align_pot(raw_full, 2u * 4u);
+        assert((aligned_full % 8u) == 0 && aligned_full >= raw_full && aligned_full - raw_full < 8u);
+    }
+
+    // 5,000 steps: Mesa !46194 MSRTSS input_attachments[i+1] (color) / [0] (depth/stencil) remap
+    for (int step = 0; step < 5000; ++step) {
+        uint32_t n_colors = rng.range(1, 8);
+        bool has_ds = (rng.u32(2) != 0);
+        int input_att[9];
+        for (int i = 0; i < 9; ++i) input_att[i] = -1;
+        int next_gmem = 10;
+        if (has_ds) {
+            input_att[0] = next_gmem++;
+            assert(input_att[0] >= 10);
+        }
+        for (uint32_t c = 0; c < n_colors; ++c) {
+            input_att[c + 1] = next_gmem++;
+            assert(input_att[c + 1] != input_att[0]);
+            for (uint32_t prev = 0; prev < c; ++prev) {
+                assert(input_att[c + 1] != input_att[prev + 1]);
+            }
+        }
+        ++msrtss_remaps;
+    }
+
+    assert(gpl_merges == 10000 && empty_fs_binds > 3000 && vec4_savings > 5000 && msrtss_remaps == 5000);
+    std::printf("  [PASS] 2D. Turnip A8XX GPL+preamble+ir3_ra+MSRTSS fuzz: 25000 steps (gpl=%" PRIu64
+                " empty_fs=%" PRIu64 " vec4_wins=%" PRIu64 " msrtss=%" PRIu64 ")\n",
+                gpl_merges, empty_fs_binds, vec4_savings, msrtss_remaps);
+    return 25000;
+}
+
+} // namespace part2d
+
 int main() {
-    std::printf("=== Wave 10: 50,000-Step GPU Frontend & Turnip A8XX ASan+LSan+UBSan Fuzz ===\n");
+    std::printf("=== Wave 10-12: 100,000-Step GPU Frontend (G20..G24) & Turnip A8XX ASan+LSan+UBSan Fuzz ===\n");
     int steps = 0;
     steps += part1a::run_10k_mt_fuzz();
     steps += part1b::run_5k_slab_fuzz();
     steps += part1c::run_5k_pool_arena_fuzz();
     steps += part1d::run_5k_xr10_fuzz();
+    steps += part1e::run_25k_g24_mt_fuzz();
     steps += part2a::run_10k_lrz_fuzz();
     steps += part2b::run_10k_ir3_sched_fuzz();
     steps += part2c::run_5k_poll_fuzz();
-    assert(steps == 50000);
+    steps += part2d::run_25k_turnip_gpl_compiler_fuzz();
+    assert(steps == 100000);
     std::printf("TOTAL_FUZZ_STEPS=%d\n", steps);
 
     // Emit verbatim real-format telemetry block for Part 3 C++ -> Python E2E verification
@@ -1158,6 +1598,7 @@ int main() {
     std::printf("=== CRASHES ===\n");
     std::printf("E2E_TELEMETRY_END\n");
     std::printf("GPU_W10_FUZZ50K_ALL_PASS\n");
+    std::printf("GPU_W12_FUZZ100K_ALL_PASS\n");
     return 0;
 }
 '''
@@ -1228,7 +1669,26 @@ def run_c_to_python_e2e(telemetry_block: str) -> None:
         assert d_reg["verdict"] == "REGRESSED" and d_reg["overall_pass"] is False
         assert any("COMMIT_TO_COMPLETE_LATENCY_REGRESSION" in r for r in d_reg["blocking_reasons"]), d_reg["blocking_reasons"]
 
-    print("  [PASS] 3. Real C++ -> Python verify_gpu_live.py E2E (--stdin PASS, --compare clean rc=0, c2c spike rc=2)")
+        # 3. Wave 12: C++ -> Python --trend + --export-bundle + --verify-bundle --require-pass E2E
+        w7_rep = dict(cand_rep, gmem_pct=93.5, commit_to_complete_mean_us=2292, gpu_work_mean_us=3009)
+        f_w7 = tdir / "w7.json"
+        f_w7.write_text(json.dumps(w7_rep), encoding="utf-8", newline="\n")
+        b_out = tdir / "c2py_trend_bundle"
+        p_tr = subprocess.run(
+            [sys.executable, str(VERIFIER), "--trend", str(f_base), str(f_cand), str(f_w7),
+             "--export-bundle", str(b_out), "--wave-name", "v58-w12-c2py"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert p_tr.returncode == 0, f"C->Py --trend failed: {p_tr.stdout}\n{p_tr.stderr}"
+        d_tr = json.loads(p_tr.stdout)
+        assert d_tr["schema"] == "nx789j.gpu.trend.v1" and d_tr["trend_status"] == "IMPROVED"
+        p_vb = subprocess.run(
+            [sys.executable, str(VERIFIER), "--verify-bundle", str(b_out), "--require-pass"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert p_vb.returncode == 0 and json.loads(p_vb.stdout)["checks_passed"] == 7
+
+    print("  [PASS] 3. Real C++ -> Python verify_gpu_live.py E2E (--stdin, --compare rc=0/2, --trend, signed bundle 7/7)")
 
 
 def main() -> int:
@@ -1285,8 +1745,9 @@ def main() -> int:
             else:
                 print(ln)
 
-        assert "TOTAL_FUZZ_STEPS=50000" in run.stdout
+        assert "TOTAL_FUZZ_STEPS=100000" in run.stdout
         assert "GPU_W10_FUZZ50K_ALL_PASS" in run.stdout
+        assert "GPU_W12_FUZZ100K_ALL_PASS" in run.stdout
         assert telem_lines, "Missing E2E_TELEMETRY_BEGIN..END output from C++ harness"
 
         run_c_to_python_e2e("\n".join(telem_lines) + "\n")

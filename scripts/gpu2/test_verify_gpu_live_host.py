@@ -60,7 +60,10 @@ def test_help_and_fleet_cli_contract() -> None:
         "serial-all",
         "diff-all",
         "bundle-all",
+        "trend-all",
         "--compare",
+        "--trend",
+        "--trend-dir",
         "--max-c2c-reg-pct",
         "--max-c2c-reg-us",
         "--export-bundle",
@@ -698,8 +701,71 @@ def test_signed_bundle_export_verify_and_fleet_tree() -> None:
     print("  [PASS] 11. --export-bundle / --verify-bundle / bundle-all (10/10, 6/6 tamper CAUGHT) + fleet --verify-bundle-tree (4/4, 28/28 PASS)")
 
 
+def test_multiwave_trend_engine() -> None:
+    with tempfile.TemporaryDirectory(prefix="gpu_trend_host_") as td:
+        tdir = Path(td)
+        html_t = tdir / "trend.html"
+        md_t = tdir / "trend.md"
+        pt = run_cli(
+            "--offline-fixture", "trend-all", "--json",
+            "--report-html", str(html_t),
+            "--report-md", str(md_t),
+        )
+        assert pt.returncode == 0, f"trend-all failed: {pt.stdout}\n{pt.stderr}"
+        dt = json.loads(pt.stdout)
+        assert dt["schema"] == "nx789j.gpu.trend.v1"
+        assert dt["verdict"] == "PASS" and dt["overall_pass"] is True
+        assert dt["trend_status"] == "IMPROVED"
+        assert dt["fixtures_passed"] == dt["fixtures_total"] == 7
+        assert len(dt["negative_guards"]) == 5 and all(v == "CAUGHT" for v in dt["negative_guards"].values())
+        assert dt["net_c2c_mean_us_delta"] == -995.0 and dt["net_gmem_pct_delta"] == 19.29
+
+        ht = html_t.read_text(encoding="utf-8")
+        assert "Multi-Wave GPU Evolution" in ht and "<polyline " in ht
+        for bad in ("http://", "https://", "<script", "cdn.", "@import"):
+            assert bad not in ht.lower()
+        mt = md_t.read_text(encoding="utf-8")
+        assert "## Multi-Wave GPU Evolution" in mt and "v58-wave6-gpu22" in mt and "v58-wave7-gpu23" in mt
+
+        # File-based --trend-dir + signed bundle export/verify + regression exit code 2
+        wdir = tdir / "waves"
+        wdir.mkdir()
+        (wdir / "v58-wave6.json").write_text(
+            json.dumps(vgl._make_trend_wave_obj(gmem_pct=25.21, c2c_us=3135, gpu_work_us=3248, under_8ms_pct=99.66)),
+            encoding="utf-8", newline="\n",
+        )
+        (wdir / "v58-wave7.json").write_text(
+            json.dumps(vgl._make_trend_wave_obj(gmem_pct=42.05, c2c_us=2292, gpu_work_us=3009, under_8ms_pct=93.75)),
+            encoding="utf-8", newline="\n",
+        )
+        (wdir / "v58-wave9.json").write_text(
+            json.dumps(vgl._make_trend_wave_obj(gmem_pct=44.50, c2c_us=2140, gpu_work_us=2920, under_8ms_pct=96.80)),
+            encoding="utf-8", newline="\n",
+        )
+        tb = tdir / "trend_bundle"
+        p_ok = run_cli("--trend-dir", str(wdir), "--export-bundle", str(tb), "--wave-name", "v58-w12-trend")
+        assert p_ok.returncode == 0, p_ok.stdout
+        d_ok = json.loads(p_ok.stdout)
+        assert d_ok["verdict"] == "PASS" and d_ok["trend_status"] == "IMPROVED" and d_ok["wave_count"] == 3
+        pv = run_cli("--verify-bundle", str(tb), "--require-pass")
+        assert pv.returncode == 0 and json.loads(pv.stdout)["checks_passed"] == 7
+
+        # Regressed wave 10 -> exit code 2
+        f_bad = tdir / "v58-wave10-bad.json"
+        f_bad.write_text(
+            json.dumps(vgl._make_trend_wave_obj(gmem_pct=42.0, c2c_us=3950, gpu_work_us=3100, under_8ms_pct=88.0)),
+            encoding="utf-8", newline="\n",
+        )
+        p_reg = run_cli("--trend", str(wdir / "v58-wave6.json"), str(wdir / "v58-wave7.json"), str(f_bad))
+        assert p_reg.returncode == 2, f"Expected rc=2 on trend regression, got {p_reg.returncode}"
+        d_reg = json.loads(p_reg.stdout)
+        assert d_reg["verdict"] == "REGRESSED" and d_reg["overall_pass"] is False
+        assert any("COMMIT_TO_COMPLETE_LATENCY_REGRESSION" in r for r in d_reg["blocking_reasons"])
+    print("  [PASS] 12. --trend / --trend-dir / trend-all (7/7, 5/5 reg CAUGHT, rc=2) + dual-line SVG + trend bundle 7/7 PASS")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-11) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-12) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -711,6 +777,7 @@ def main() -> int:
     test_serial_log_audit_and_offline_suite()
     test_compare_diff_and_com7_live_fallback()
     test_signed_bundle_export_verify_and_fleet_tree()
+    test_multiwave_trend_engine()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 

@@ -49,6 +49,7 @@ SERIAL_SCHEMA = "nx789j.gpu.serial.v1"
 DIFF_SCHEMA = "nx789j.gpu.diff.v1"
 BUNDLE_SCHEMA = "nx789j.gpu.bundle.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.gpu.bundle_verify.v1"
+TREND_SCHEMA = "nx789j.gpu.trend.v1"
 
 DEFAULT_EXPECTED_RUNTIME_ID = "f8fcb6abbe64cdd789acdc1de82d16fb"
 DEFAULT_MIN_GMEM_PCT = 65.0
@@ -70,6 +71,7 @@ ALL_FIXTURES = (
     "serial-all",
     "diff-all",
     "bundle-all",
+    "trend-all",
     "healthy-g22",
     "prime-warming",
     "gmem-regression",
@@ -1582,6 +1584,8 @@ def run_offline_suite(
         return run_offline_diff_suite(expected_runtime_id=expected_runtime_id)
     if fixture == "bundle-all":
         return run_offline_bundle_suite(expected_runtime_id=expected_runtime_id, min_gmem_pct=min_gmem_pct)
+    if fixture == "trend-all":
+        return run_offline_trend_suite(expected_runtime_id=expected_runtime_id)
 
     if fixture != "all":
         snap, prof, _ = build_offline_fixture(fixture)
@@ -1600,7 +1604,10 @@ def run_offline_suite(
         return res
 
     # Complete single-snapshot offline CI suite: 2 positive + 8 negative fixtures + readonly guard tests
-    single_names = [f for f in ALL_FIXTURES if f not in ("all", "series-all", "serial-all", "diff-all", "bundle-all")]
+    single_names = [
+        f for f in ALL_FIXTURES
+        if f not in ("all", "series-all", "serial-all", "diff-all", "bundle-all", "trend-all")
+    ]
     scenarios: Dict[str, Any] = {}
     negative_guards: Dict[str, str] = {}
     total_passed = 0
@@ -2811,7 +2818,7 @@ def verify_gpu_bundle(
     verdict_obj: Dict[str, Any] = {}
     verdict_issues: List[str] = []
     vp = bundle_dir / "gpu_verdict.json"
-    allowed_verdict_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA}
+    allowed_verdict_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA, TREND_SCHEMA}
     if not vp.is_file() or vp.is_symlink():
         verdict_issues.append("missing_gpu_verdict_json")
     else:
@@ -3022,6 +3029,347 @@ def run_offline_bundle_suite(
     }
 
 
+def _natural_wave_key(name: str) -> List[Any]:
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", name)]
+
+
+def analyze_gpu_trend(
+    reports: Sequence[Tuple[str, Dict[str, Any]]],
+    *,
+    max_gmem_drop_pct: float = DEFAULT_MAX_GMEM_DROP_PCT,
+    max_c2c_reg_pct: float = DEFAULT_MAX_C2C_REG_PCT,
+    max_c2c_reg_us: float = DEFAULT_MAX_C2C_REG_US,
+    allow_runtime_id_change: bool = False,
+) -> Dict[str, Any]:
+    """Multi-wave strictly read-only GPU evolution trend analyzer (`nx789j.gpu.trend.v1`).
+
+    Tracks `commit_to_complete_mean_us`, `gmem_pct`, `gpu_work_mean_us`, `frame_gpu_under_8ms_pct`,
+    `gpu_faults`, `prime_inventory_failed`, `nmb_runtime_id`, and P0 safety invariants across 2+
+    waves (`verify.v1` / `series.v1` / `serial.v1`). Exits `2` on trend regression.
+    """
+    checks: List[Dict[str, Any]] = []
+    blocking: List[str] = []
+    improvements: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str, code: str = "") -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            blocking.append(f"{code or name.upper()}: {detail}")
+
+    _chk("trend_min_waves", len(reports) >= 2, f"waves={len(reports)}", code="TREND_TOO_FEW_WAVES")
+
+    waves_out: List[Dict[str, Any]] = []
+    safety_breaches: List[str] = []
+    fault_waves: List[str] = []
+    inv_waves: List[str] = []
+    observed_rids: List[str] = []
+
+    for label, obj in reports:
+        if obj.get("readonly") is False:
+            safety_breaches.append(f"{label}:READONLY_BREACH")
+        if obj.get("zero_pii_ok") is False:
+            safety_breaches.append(f"{label}:PII_LEAK_DETECTED")
+        if obj.get("lun5_touched") is True:
+            safety_breaches.append(f"{label}:LUN5_TOUCHED_BREACH")
+        if obj.get("boot_b_intact") is False:
+            safety_breaches.append(f"{label}:SLOT_B_BREACH")
+
+        gf = int(obj.get("gpu_faults") or 0)
+        if gf > 0 or bool(obj.get("gpu_fault_detected")):
+            fault_waves.append(f"{label}:faults={gf}")
+
+        inv_f = int(obj.get("prime_inventory_failed") or 0)
+        if inv_f > 0:
+            inv_waves.append(f"{label}:inv_fail={inv_f}")
+
+        rid = str(obj.get("nmb_runtime_id") or obj.get("observed_runtime_id") or "").strip().lower()
+        if rid:
+            observed_rids.append(rid)
+
+        waves_out.append({
+            "wave": label,
+            "verdict": str(obj.get("verdict") or "UNKNOWN").upper(),
+            "schema": str(obj.get("schema") or ""),
+            "gmem_pct": obj.get("gmem_pct"),
+            "commit_to_complete_mean_us": obj.get("commit_to_complete_mean_us"),
+            "gpu_work_mean_us": obj.get("gpu_work_mean_us"),
+            "frame_gpu_under_8ms_pct": obj.get("frame_gpu_under_8ms_pct"),
+            "gpu_faults": gf,
+            "prime_inventory_failed": inv_f,
+            "nmb_runtime_id": rid,
+        })
+
+    _chk(
+        "trend_safety_invariants_all_waves",
+        len(safety_breaches) == 0,
+        f"breaches={safety_breaches}",
+        code="SAFETY_INVARIANT_BREACH",
+    )
+    _chk(
+        "trend_zero_gpu_faults_all_waves",
+        len(fault_waves) == 0,
+        f"fault_waves={fault_waves}",
+        code="GPU_HARDWARE_FAULT_REGRESSION",
+    )
+    _chk(
+        "trend_zero_prime_inventory_failures_all_waves",
+        len(inv_waves) == 0,
+        f"inv_waves={inv_waves}",
+        code="PRIME_INVENTORY_REGRESSION",
+    )
+    rid_set = sorted(set(observed_rids))
+    _chk(
+        "trend_runtime_id_parity",
+        allow_runtime_id_change or len(rid_set) <= 1,
+        f"runtime_ids={rid_set} allow_change={allow_runtime_id_change}",
+        code="RUNTIME_ID_DRIFT",
+    )
+
+    gmem_pts = [(w["wave"], float(w["gmem_pct"])) for w in waves_out if w["gmem_pct"] is not None]
+    net_gmem_delta: Optional[float] = None
+    if len(gmem_pts) >= 2:
+        first_g = gmem_pts[0][1]
+        prev_g = gmem_pts[-2][1]
+        last_g = gmem_pts[-1][1]
+        net_gmem_delta = round(last_g - first_g, 2)
+        step_g_delta = round(last_g - prev_g, 2)
+        g_ok = (step_g_delta >= -abs(max_gmem_drop_pct)) and (net_gmem_delta >= -abs(max_gmem_drop_pct))
+        _chk(
+            "trend_gmem_ratio_no_regression",
+            g_ok,
+            f"first={first_g:.2f}% prev={prev_g:.2f}% latest={last_g:.2f}% "
+            f"(step={step_g_delta:+.2f}%, net={net_gmem_delta:+.2f}%, max_drop=-{abs(max_gmem_drop_pct):.1f}%)",
+            code="GMEM_RATIO_REGRESSION",
+        )
+        if net_gmem_delta >= 2.0:
+            improvements.append(f"gmem_trend_improved({net_gmem_delta:+.2f}%)")
+    else:
+        _chk("trend_gmem_ratio_no_regression", True, f"gmem_points={len(gmem_pts)}")
+
+    c2c_pts = [(w["wave"], float(w["commit_to_complete_mean_us"])) for w in waves_out if w["commit_to_complete_mean_us"] is not None and float(w["commit_to_complete_mean_us"]) > 0]
+    net_c2c_us: Optional[float] = None
+    net_c2c_pct: Optional[float] = None
+    if len(c2c_pts) >= 2:
+        first_c = c2c_pts[0][1]
+        prev_c = c2c_pts[-2][1]
+        best_prior_c = min(v for _, v in c2c_pts[:-1])
+        last_c = c2c_pts[-1][1]
+        net_c2c_us = round(last_c - first_c, 1)
+        net_c2c_pct = round(((last_c - first_c) * 100.0) / first_c, 2)
+        step_us = round(last_c - prev_c, 1)
+        step_pct = round(((last_c - prev_c) * 100.0) / prev_c, 2)
+        best_us = round(last_c - best_prior_c, 1)
+        best_pct = round(((last_c - best_prior_c) * 100.0) / best_prior_c, 2)
+        regressed = (
+            (step_us > abs(max_c2c_reg_us) and step_pct > abs(max_c2c_reg_pct))
+            or (best_us > abs(max_c2c_reg_us) and best_pct > abs(max_c2c_reg_pct))
+        )
+        _chk(
+            "trend_commit_to_complete_latency_no_regression",
+            not regressed,
+            f"first={first_c:.0f}us prev={prev_c:.0f}us best_prior={best_prior_c:.0f}us latest={last_c:.0f}us "
+            f"(step={step_us:+.0f}us/{step_pct:+.1f}%, net={net_c2c_us:+.0f}us/{net_c2c_pct:+.1f}%)",
+            code="COMMIT_TO_COMPLETE_LATENCY_REGRESSION",
+        )
+        if net_c2c_us <= -150.0 and net_c2c_pct <= -5.0:
+            improvements.append(f"c2c_trend_improved({net_c2c_us:+.0f}us/{net_c2c_pct:+.1f}%)")
+    else:
+        _chk("trend_commit_to_complete_latency_no_regression", True, f"c2c_points={len(c2c_pts)}")
+
+    gw_pts = [float(w["gpu_work_mean_us"]) for w in waves_out if w["gpu_work_mean_us"] is not None and float(w["gpu_work_mean_us"]) > 0]
+    net_gw_us: Optional[float] = None
+    if len(gw_pts) >= 2:
+        net_gw_us = round(gw_pts[-1] - gw_pts[0], 1)
+        gw_pct = round((net_gw_us * 100.0) / gw_pts[0], 2)
+        if net_gw_us <= -150.0 and gw_pct <= -5.0:
+            improvements.append(f"gpu_work_trend_improved({net_gw_us:+.0f}us/{gw_pct:+.1f}%)")
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    overall_pass = failed == 0
+    if not overall_pass:
+        trend_status = "REGRESSED"
+    elif improvements:
+        trend_status = "IMPROVED"
+    else:
+        trend_status = "STEADY"
+
+    return {
+        "schema": TREND_SCHEMA,
+        "verdict": "PASS" if overall_pass else "REGRESSED",
+        "trend_status": trend_status,
+        "overall_pass": overall_pass,
+        "readonly": True,
+        "zero_pii_ok": not any("PII" in b for b in safety_breaches),
+        "lun5_touched": any("LUN5" in b for b in safety_breaches),
+        "boot_b_intact": not any("SLOT_B" in b for b in safety_breaches),
+        "mode": "multi-wave-trend",
+        "profile": f"{len(waves_out)}-waves",
+        "wave_count": len(waves_out),
+        "net_gmem_pct_delta": net_gmem_delta,
+        "net_c2c_mean_us_delta": net_c2c_us,
+        "net_c2c_mean_pct_delta": net_c2c_pct,
+        "net_gpu_work_mean_us_delta": net_gw_us,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "assertions_total": len(checks),
+        "blocking_reasons": blocking,
+        "failures": list(blocking),
+        "improvements": improvements,
+        "warnings": [],
+        "waves": waves_out,
+        "checks": checks,
+    }
+
+
+def _make_trend_wave_obj(
+    *,
+    gmem_pct: float,
+    c2c_us: int,
+    gpu_work_us: int,
+    under_8ms_pct: float,
+    runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
+    gpu_faults: int = 0,
+    prime_inventory_failed: int = 0,
+    lun5_touched: bool = False,
+) -> Dict[str, Any]:
+    return {
+        "schema": SERIAL_SCHEMA,
+        "verdict": "PASS" if (gpu_faults == 0 and prime_inventory_failed == 0 and not lun5_touched) else "FAIL",
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": lun5_touched,
+        "boot_b_intact": True,
+        "nmb_runtime_id": runtime_id,
+        "prime_inventory_failed": prime_inventory_failed,
+        "gmem_pct": gmem_pct,
+        "commit_to_complete_mean_us": c2c_us,
+        "gpu_work_mean_us": gpu_work_us,
+        "frame_gpu_under_8ms_pct": under_8ms_pct,
+        "gpu_faults": gpu_faults,
+        "gpu_fault_detected": gpu_faults > 0,
+    }
+
+
+def run_offline_trend_suite(
+    expected_runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
+) -> Dict[str, Any]:
+    """Deterministic CI suite for multi-wave GPU trend analysis (2 positive + 5 negative regression guards)."""
+    # Positive 1: Sanitized real-hardware NX789J trajectory (v58-wave6 -> v58-wave7 -> v58-wave9 gpu24 target)
+    w6 = _make_trend_wave_obj(gmem_pct=25.21, c2c_us=3135, gpu_work_us=3248, under_8ms_pct=99.66, runtime_id=expected_runtime_id)
+    w7 = _make_trend_wave_obj(gmem_pct=42.05, c2c_us=2292, gpu_work_us=3009, under_8ms_pct=93.75, runtime_id=expected_runtime_id)
+    w9 = _make_trend_wave_obj(gmem_pct=44.50, c2c_us=2140, gpu_work_us=2920, under_8ms_pct=96.80, runtime_id=expected_runtime_id)
+    real_hw_seq = [("v58-wave6-gpu22", w6), ("v58-wave7-gpu23", w7), ("v58-wave9-gpu24", w9)]
+
+    # Positive 2: 4-wave steady high-GMEM soak progression
+    steady_seq = [
+        ("soak-w1", _make_trend_wave_obj(gmem_pct=90.50, c2c_us=2200, gpu_work_us=2550, under_8ms_pct=99.10, runtime_id=expected_runtime_id)),
+        ("soak-w2", _make_trend_wave_obj(gmem_pct=91.20, c2c_us=2180, gpu_work_us=2520, under_8ms_pct=99.30, runtime_id=expected_runtime_id)),
+        ("soak-w3", _make_trend_wave_obj(gmem_pct=91.80, c2c_us=2190, gpu_work_us=2510, under_8ms_pct=99.40, runtime_id=expected_runtime_id)),
+        ("soak-w4", _make_trend_wave_obj(gmem_pct=92.10, c2c_us=2160, gpu_work_us=2490, under_8ms_pct=99.50, runtime_id=expected_runtime_id)),
+    ]
+
+    pos_cases = (
+        ("real-hw-v58-w6-to-w7-to-w9", real_hw_seq),
+        ("steady-multiwave-soak", steady_seq),
+    )
+    scenarios: Dict[str, Any] = {}
+    total_passed = 0
+    total_failed = 0
+    fixtures_passed = 0
+    all_ok = True
+    blocking: List[str] = []
+    improvements: List[str] = []
+    primary_trend: Dict[str, Any] = {}
+
+    for idx, (name, seq) in enumerate(pos_cases):
+        tr = analyze_gpu_trend(seq)
+        if idx == 0:
+            primary_trend = tr
+        scenarios[name] = {
+            "verdict": tr["verdict"],
+            "trend_status": tr["trend_status"],
+            "checks_passed": tr["checks_passed"],
+            "checks_failed": tr["checks_failed"],
+            "net_c2c_mean_us_delta": tr["net_c2c_mean_us_delta"],
+            "net_gmem_pct_delta": tr["net_gmem_pct_delta"],
+        }
+        total_passed += tr["checks_passed"]
+        total_failed += tr["checks_failed"]
+        improvements.extend(tr["improvements"])
+        if tr["overall_pass"]:
+            fixtures_passed += 1
+        else:
+            all_ok = False
+            blocking.append(f"trend_positive_failed:{name}:{tr['blocking_reasons']}")
+
+    # 5 Negative trend regression guards (every one MUST return overall_pass=False / REGRESSED)
+    neg_cases = (
+        ("trend-reg-c2c-spike", [
+            ("v58-w6", w6), ("v58-w7", w7),
+            ("v58-w9-bad", _make_trend_wave_obj(gmem_pct=42.5, c2c_us=3950, gpu_work_us=3100, under_8ms_pct=88.0, runtime_id=expected_runtime_id)),
+        ]),
+        ("trend-reg-gmem-drop", [
+            ("v58-w6", w6), ("v58-w7", w7),
+            ("v58-w9-bad", _make_trend_wave_obj(gmem_pct=18.0, c2c_us=2250, gpu_work_us=3000, under_8ms_pct=94.0, runtime_id=expected_runtime_id)),
+        ]),
+        ("trend-reg-gpu-fault", [
+            ("v58-w6", w6),
+            ("v58-w7-fault", _make_trend_wave_obj(gmem_pct=42.0, c2c_us=2290, gpu_work_us=3000, under_8ms_pct=94.0, runtime_id=expected_runtime_id, gpu_faults=1)),
+        ]),
+        ("trend-reg-rid-drift", [
+            ("v58-w6", w6), ("v58-w7", w7),
+            ("v58-w9-drift", _make_trend_wave_obj(gmem_pct=43.0, c2c_us=2200, gpu_work_us=2950, under_8ms_pct=95.0, runtime_id="deadbeef111122223333444455556666")),
+        ]),
+        ("trend-reg-p0-lun5", [
+            ("v58-w6", w6),
+            ("v58-w7-lun5", _make_trend_wave_obj(gmem_pct=42.0, c2c_us=2290, gpu_work_us=3000, under_8ms_pct=94.0, runtime_id=expected_runtime_id, lun5_touched=True)),
+        ]),
+    )
+    neg_guards: Dict[str, str] = {}
+    for name, seq in neg_cases:
+        tr = analyze_gpu_trend(seq)
+        caught = (not tr["overall_pass"]) and tr["verdict"] == "REGRESSED" and len(tr["blocking_reasons"]) >= 1
+        neg_guards[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+            fixtures_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+            blocking.append(f"trend_negative_missed:{name}")
+
+    return {
+        "schema": TREND_SCHEMA,
+        "verdict": "PASS" if all_ok else "REGRESSED",
+        "trend_status": primary_trend.get("trend_status", "IMPROVED") if all_ok else "REGRESSED",
+        "overall_pass": all_ok,
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "mode": "offline-fixture-trend-all",
+        "profile": "trend-all",
+        "wave_count": primary_trend.get("wave_count", 3),
+        "net_gmem_pct_delta": primary_trend.get("net_gmem_pct_delta"),
+        "net_c2c_mean_us_delta": primary_trend.get("net_c2c_mean_us_delta"),
+        "net_c2c_mean_pct_delta": primary_trend.get("net_c2c_mean_pct_delta"),
+        "net_gpu_work_mean_us_delta": primary_trend.get("net_gpu_work_mean_us_delta"),
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "assertions_total": total_passed + total_failed,
+        "fixtures_passed": fixtures_passed,
+        "fixtures_total": len(pos_cases) + len(neg_cases),
+        "blocking_reasons": blocking,
+        "failures": list(blocking),
+        "improvements": improvements,
+        "warnings": [],
+        "waves": primary_trend.get("waves", []),
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
+    }
+
+
 def render_report_md(res: Dict[str, Any]) -> str:
     """Render concise Markdown audit report (pure LF)."""
     lines = [
@@ -3040,6 +3388,17 @@ def render_report_md(res: Dict[str, Any]) -> str:
             st = "PASS" if c.get("pass") else "FAIL"
             det = str(c.get("detail", "")).replace("|", "\\|")
             lines.append(f"| `{c.get('name')}` | `{st}` | {det} |")
+        lines.append("")
+    if res.get("waves"):
+        lines.append("## Multi-Wave GPU Evolution")
+        lines.append("| Wave | Verdict | GMEM % | C2C Mean (us) | GPU Work (us) | <8ms % | Faults |")
+        lines.append("| --- | :---: | ---: | ---: | ---: | ---: | ---: |")
+        for w in res["waves"]:
+            lines.append(
+                f"| `{w.get('wave')}` | `{w.get('verdict')}` | {w.get('gmem_pct')} | "
+                f"{w.get('commit_to_complete_mean_us')} | {w.get('gpu_work_mean_us')} | "
+                f"{w.get('frame_gpu_under_8ms_pct')} | {w.get('gpu_faults', 0)} |"
+            )
         lines.append("")
     if res.get("scenarios"):
         lines.append("## Positive Scenarios")
@@ -3061,6 +3420,39 @@ def render_report_md(res: Dict[str, Any]) -> str:
 
 def _build_inline_svg(res: Dict[str, Any]) -> str:
     """Build a compact zero-CDN inline SVG visualization for GMEM%, series trend, COM6 phases, diff, or bundle audit."""
+    if res.get("schema") == TREND_SCHEMA and isinstance(res.get("waves"), list) and len(res["waves"]) >= 2:
+        waves = res["waves"]
+        n = len(waves)
+        w, h, pad_x, pad_y = 440, 146, 36, 26
+        c2c_vals = [float(x["commit_to_complete_mean_us"] or 0.0) for x in waves]
+        gmem_vals = [float(x["gmem_pct"] or 0.0) for x in waves]
+        c_max = max(1.0, max(c2c_vals) * 1.15)
+        c_pts: List[str] = []
+        g_pts: List[str] = []
+        nodes: List[str] = []
+        for idx, item in enumerate(waves):
+            x = pad_x + (w - 2 * pad_x) * idx / max(1, n - 1)
+            yc = (h - pad_y) - (h - 2 * pad_y) * (c2c_vals[idx] / c_max)
+            yg = (h - pad_y) - (h - 2 * pad_y) * (max(0.0, min(100.0, gmem_vals[idx])) / 100.0)
+            c_pts.append(f"{x:.1f},{yc:.1f}")
+            g_pts.append(f"{x:.1f},{yg:.1f}")
+            lbl = html.escape(str(item.get("wave", f"w{idx}"))[:14])
+            nodes.append(
+                f'<circle cx="{x:.1f}" cy="{yc:.1f}" r="3.5" fill="#38bdf8" />'
+                f'<circle cx="{x:.1f}" cy="{yg:.1f}" r="3.5" fill="#22c55e" />'
+                f'<text x="{x:.1f}" y="{h - 7}" text-anchor="middle" fill="#94a3b8" font-size="9">{lbl}</text>'
+            )
+        return (
+            f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+            'role="img" aria-label="GPU Multi-Wave Latency and GMEM Evolution">'
+            f'<rect x="0" y="0" width="{w}" height="{h}" rx="6" fill="#0f172a" />'
+            '<text x="12" y="16" fill="#cbd5e1" font-size="11">Multi-Wave GPU Evolution: C2C Latency (blue) &amp; GMEM % (green)</text>'
+            f'<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="{" ".join(c_pts)}" />'
+            f'<polyline fill="none" stroke="#22c55e" stroke-width="2.5" points="{" ".join(g_pts)}" />'
+            + "".join(nodes)
+            + "</svg>"
+        )
+
     if res.get("schema") == BUNDLE_VERIFY_SCHEMA:
         ok = bool(res.get("overall_pass", False))
         p_cnt = int(res.get("checks_passed") or 0)
@@ -3271,6 +3663,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--serial-stdin", action="store_true", help="Read COM6 GPU boot/runtime serial log from stdin")
     ap.add_argument("--no-require-metal-banner", action="store_true", help="Allow kernel-only COM6 GPU serial logs without userland RedwoodMetal banner")
     ap.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), help="Read-only cross-wave regression comparison (nx789j.gpu.diff.v1; exit 2 on regression)")
+    ap.add_argument("--trend", nargs="+", metavar="WAVE_JSON", help="Read-only multi-wave GPU trend analysis across 2+ JSON reports (nx789j.gpu.trend.v1; exit 2 on regression)")
+    ap.add_argument("--trend-dir", type=pathlib.Path, help="Read-only multi-wave GPU trend directory containing wave *.json snapshots")
     ap.add_argument("--max-gmem-drop-pct", type=float, default=DEFAULT_MAX_GMEM_DROP_PCT, help="Max allowed GMEM%% drop in --compare mode (default: 5.0)")
     ap.add_argument("--max-c2c-reg-pct", type=float, default=DEFAULT_MAX_C2C_REG_PCT, help="Max allowed commit-to-complete mean latency increase %% in --compare mode (default: 25.0)")
     ap.add_argument("--max-c2c-reg-us", type=float, default=DEFAULT_MAX_C2C_REG_US, help="Absolute commit-to-complete latency hysteresis floor us in --compare mode (default: 500)")
@@ -3302,6 +3696,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.offline_fixture,
             expected_runtime_id=args.expected_runtime_id,
             min_gmem_pct=args.min_gmem_pct,
+        )
+    elif args.trend or args.trend_dir:
+        trend_paths: List[pathlib.Path] = []
+        if args.trend_dir:
+            trend_paths.extend(
+                sorted(
+                    [p for p in args.trend_dir.glob("*.json") if p.is_file()],
+                    key=lambda p: _natural_wave_key(p.stem),
+                )
+            )
+        if args.trend:
+            trend_paths.extend(pathlib.Path(x) for x in args.trend)
+        loaded_waves: List[Tuple[str, Dict[str, Any]]] = [
+            (p.stem, json.loads(p.read_text(encoding="utf-8"))) for p in trend_paths
+        ]
+        res = analyze_gpu_trend(
+            loaded_waves,
+            max_gmem_drop_pct=args.max_gmem_drop_pct,
+            max_c2c_reg_pct=args.max_c2c_reg_pct,
+            max_c2c_reg_us=args.max_c2c_reg_us,
+            allow_runtime_id_change=args.allow_runtime_id_change,
         )
     elif args.compare:
         base_obj = json.loads(pathlib.Path(args.compare[0]).read_text(encoding="utf-8"))
@@ -3410,7 +3825,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.report_md.write_text(render_report_md(res), encoding="utf-8", newline="\n")
     if args.export_bundle and not args.verify_bundle:
         export_gpu_bundle(res, args.export_bundle, wave_name=args.wave_name)
-    if res.get("schema") in (DIFF_SCHEMA, BUNDLE_VERIFY_SCHEMA):
+    if res.get("schema") in (DIFF_SCHEMA, BUNDLE_VERIFY_SCHEMA, TREND_SCHEMA):
         return 0 if res.get("overall_pass") else 2
     return 0 if res["verdict"] == "PASS" else 1
 
