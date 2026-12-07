@@ -62,15 +62,27 @@ def classify_lens_from_file(path: pathlib.Path, exif: Optional[Dict[str, Any]] =
 
 
 def parse_camera_telemetry_log(log_text: str) -> Dict[str, Any]:
-    """Extract objective pipeline & error telemetry from cam3ad/dcam/cameracaptured logs."""
-    m4_ok = len(re.findall(r"(?:M4|SPG4|spectra-mfnr).*?(?:rc=0|ok|done|5F)", log_text, re.I))
-    m3_ok = len(re.findall(r"(?:M3|DeghostHDR|m3_m4).*?(?:rc=0|ok|done)", log_text, re.I))
+    """Extract objective pipeline, Stock-First USED_STOCK_SO (0x08), OIS, exp_delay & Jetsam telemetry."""
+    m4_ok = len(re.findall(r"(?:M4|SPG4|spectra-mfnr|spectra-m4).*?(?:rc=0|ok|done|5F)", log_text, re.I))
+    m3_ok = len(re.findall(r"(?:M3|M3_MF_STILL|spectra-m3|DeghostHDR|m3_m4).*?(?:rc=0|status=0|ok|done)", log_text, re.I))
     sw_fallback = len(re.findall(r"(?:fallback|sw_isp|single[- ]frame fallback|M4 fail)", log_text, re.I))
     dcam_err = len(re.findall(r"(?:live_err=[1-9]\d*|pd_err=[1-9]\d*|icp.*timeout|smmu.*fault|vfe.*overflow|i2c.*nack)", log_text, re.I))
     crashes = len(re.findall(r"(?:SIGSEGV|SIGBUS|SIGABRT|EXC_BAD_ACCESS|panic)", log_text, re.I))
     af_focus = len(re.findall(r"(?:AF|PDLib|dw9784).*?(?:dac|at)=\d+", log_text, re.I))
     iso_vals = [int(m) for m in re.findall(r"\bISO[=:\s]+(\d{2,5})\b", log_text, re.I)]
     adrc_vals = [float(m) for m in re.findall(r"\bADRC[=:\s]+([0-9]+(?:\.[0-9]+)?)\b", log_text, re.I)]
+    exp_delay_vals = [int(m) for m in re.findall(r"\bexp_delay[=:\s]+(\d+)\b", log_text, re.I)]
+    ois_mode_vals = [int(m) for m in re.findall(r"\bois_mode[=:\s]+(\d+)\b", log_text, re.I)]
+    live_frames_vals = [int(m) for m in re.findall(r"\blive_frames[=:\s]+(\d+)\b", log_text, re.I)]
+    m3_stock = iq.parse_m3_stock_so_log(log_text)
+    ois_zero_flagged = bool(
+        ois_mode_vals
+        and (0 in ois_mode_vals)
+        and (not live_frames_vals or max(live_frames_vals) > 0)
+    )
+    jetsam_over_368mb = bool(
+        m3_stock["peak_rss_kb"] is not None and m3_stock["peak_rss_kb"] >= iq.JETSAM_PEAK_CEILING_KB
+    )
     return {
         "m4_ok_events": m4_ok,
         "m3_ok_events": m3_ok,
@@ -80,7 +92,22 @@ def parse_camera_telemetry_log(log_text: str) -> Dict[str, Any]:
         "af_telemetry_events": af_focus,
         "iso_range": [min(iso_vals), max(iso_vals)] if iso_vals else None,
         "adrc_range": [round(min(adrc_vals), 2), round(max(adrc_vals), 2)] if adrc_vals else None,
-        "log_healthy": (dcam_err == 0 and crashes == 0),
+        "exp_delay_vals": exp_delay_vals,
+        "ois_mode_vals": ois_mode_vals,
+        "ois_zero_flagged": ois_zero_flagged,
+        "used_stock_so_enforced": m3_stock["used_stock_so_enforced"],
+        "used_stock_so_ok_events": m3_stock["used_stock_so_ok_events"],
+        "used_stock_so_bypass_events": m3_stock["used_stock_so_bypass_events"],
+        "silent_downgrade_events": m3_stock["silent_downgrade_events"],
+        "peak_rss_kb": m3_stock["peak_rss_kb"],
+        "peak_rss_mb": m3_stock["peak_rss_mb"],
+        "jetsam_over_368mb": jetsam_over_368mb,
+        "log_healthy": (
+            dcam_err == 0
+            and crashes == 0
+            and m3_stock["used_stock_so_enforced"]
+            and not jetsam_over_368mb
+        ),
     }
 
 
@@ -123,6 +150,9 @@ def run_wave_pipeline(
     exif_audit: bool = False,
     require_p3: bool = False,
     expect_lens: Optional[str] = None,
+    parity_5stage_manifest: Optional[pathlib.Path] = None,
+    require_ois_closed_loop: bool = False,
+    stock_parity_gates: bool = False,
 ) -> Dict[str, Any]:
     """Execute the full automated wave evaluation & verdict pipeline."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -140,24 +170,41 @@ def run_wave_pipeline(
         "regression_diff": None,
         "multicam": None,
         "blind_package": None,
+        "stock_parity_5stage": None,
+        "hard_parity_gates": None,
+        "warnings": [],
         "gate_failures": [],
         "overall_pass": True,
     }
     md_sections: List[str] = [f"# Automated Camera Wave Verdict — `{wave_name}`"]
 
-    # 1. Optional telemetry log check
+    # 1. Optional telemetry log check (with Wave 40 fail-closed USED_STOCK_SO & Jetsam <368 MiB gates)
     log_text_raw = ""
     if log_file is not None and log_file.exists():
         log_text_raw = log_file.read_text(encoding="utf-8", errors="replace")
         tinfo = parse_camera_telemetry_log(log_text_raw)
         verdict["telemetry_log"] = tinfo
-        if not tinfo["log_healthy"]:
+        if tinfo["dcam_hw_errors"] > 0 or tinfo["crash_markers"] > 0:
             verdict["gate_failures"].append(
                 f"LOG_ERRORS(dcam={tinfo['dcam_hw_errors']}, crashes={tinfo['crash_markers']})"
             )
+        if not tinfo["used_stock_so_enforced"]:
+            verdict["gate_failures"].append(
+                f"STOCK_SO_BYPASSED_FAIL_CLOSED(bypass={tinfo['used_stock_so_bypass_events']}, silent={tinfo['silent_downgrade_events']})"
+            )
+        if tinfo["jetsam_over_368mb"]:
+            verdict["gate_failures"].append(
+                f"CAM3AD_JETSAM_OVER_368MB(peak_rss_mb={tinfo['peak_rss_mb']})"
+            )
+        if tinfo["ois_zero_flagged"]:
+            verdict["warnings"].append(f"ois_mode_zero_flagged(ois_mode_vals={tinfo['ois_mode_vals']})")
+            if require_ois_closed_loop:
+                verdict["gate_failures"].append("OIS_MODE_ZERO_STRICT_FAIL")
         md_sections.append(
             f"### Telemetry Log Health (`{log_file.name}`)\n"
             f"- `M4_OK={tinfo['m4_ok_events']}`, `M3_OK={tinfo['m3_ok_events']}`, "
+            f"`USED_STOCK_SO_Enforced={tinfo['used_stock_so_enforced']}` (`ok={tinfo['used_stock_so_ok_events']}`, `bypass={tinfo['used_stock_so_bypass_events']}`), "
+            f"`OIS_Flagged={tinfo['ois_zero_flagged']}`, `PeakRSS={tinfo['peak_rss_mb']}MiB`, "
             f"`SW_Fallback={tinfo['sw_fallback_events']}`, `DCAM_HW_Err={tinfo['dcam_hw_errors']}`, "
             f"`CrashMarkers={tinfo['crash_markers']}`, `ISO={tinfo['iso_range']}`, `ADRC={tinfo['adrc_range']}`"
         )
@@ -201,6 +248,16 @@ def run_wave_pipeline(
         verdict["blind_package"] = binfo
         md_sections.append("### 1x Main Parity vs Android Stock\n" + iq.format_markdown_table(mlist, "AndroidStock_1x"))
 
+        if stock_parity_gates and len(mlist) >= 2:
+            t_rss_mb = verdict["telemetry_log"].get("peak_rss_mb") if isinstance(verdict.get("telemetry_log"), dict) else None
+            hg = iq.evaluate_hard_parity_gates(mlist[1], ref_metrics=mlist[0], cam3ad_peak_rss_mb=t_rss_mb)
+            (out_dir / "hard_parity_gates.json").write_text(
+                json.dumps(hg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+            )
+            verdict["hard_parity_gates"] = hg
+            if not hg["overall_pass"]:
+                verdict["gate_failures"].append(f"HARD_PARITY_GATES_FAIL({hg['checks_failed']} failed)")
+
         if baseline_json is not None and baseline_json.exists():
             base_payload = json.loads(baseline_json.read_text(encoding="utf-8"))
             diff = iq.compare_reports(
@@ -210,6 +267,7 @@ def run_wave_pipeline(
                 require_p3=require_p3,
                 expect_lens=expect_lens,
                 cand_exif_payload=verdict.get("exif_audit"),
+                stock_parity_gates=stock_parity_gates,
             )
             (out_dir / "regression_diff.json").write_text(
                 json.dumps(diff, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
@@ -251,8 +309,26 @@ def run_wave_pipeline(
         if not vrep["overall_pass"]:
             verdict["gate_failures"].append(f"VIDEO_FAIL(score={vrep['video_score_10']:.2f})")
 
-    if not selected and verdict["video"] is None:
+    if not selected and verdict["video"] is None and parity_5stage_manifest is None:
         verdict["gate_failures"].append("NO_CAPTURES_FOUND")
+
+    # 4b. Optional Stock-Parity 5-Stage White-Box Diff (`nx789j.cam.parity5.v1`)
+    if parity_5stage_manifest is not None and parity_5stage_manifest.exists():
+        p5_man = json.loads(parity_5stage_manifest.read_text(encoding="utf-8"))
+        p5_rep = iq.evaluate_stock_parity_5stage(
+            p5_man,
+            cand_log=log_text_raw,
+            require_ois_closed_loop=require_ois_closed_loop,
+            require_hard_metrics=stock_parity_gates,
+        )
+        (out_dir / "stock_parity_5stage.json").write_text(
+            json.dumps(p5_rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+        )
+        verdict["stock_parity_5stage"] = p5_rep
+        verdict["warnings"].extend(p5_rep.get("warnings") or [])
+        md_sections.append(iq.format_stock_parity_5stage_markdown(p5_rep))
+        if not p5_rep["overall_pass"]:
+            verdict["gate_failures"].append(f"STOCK_PARITY_5STAGE_FAIL({p5_rep['checks_failed']} failed)")
 
     # 5. Automated root-cause triage correlation across all collected reports + log
     triage = iq.correlate_triage_suspects([verdict], log_text=log_text_raw)
@@ -314,6 +390,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--exif-audit", action="store_true", help="Audit EXIF & Display P3 metadata on selected captures, persist exif_audit.json, and gate --compare")
     ap.add_argument("--require-p3", action="store_true", help="Require Display P3 ICC/nclx profile in --exif-audit (implies --exif-audit)")
     ap.add_argument("--expect-lens", choices=("0.5x", "1x", "2x", "udc"), default=None, help="Verify focal length matches expected lens in --exif-audit (implies --exif-audit)")
+    ap.add_argument("--parity-5stage", type=pathlib.Path, help="Optional Stock-Parity 5-Stage manifest JSON (nx789j.cam.parity5.v1) with fail-closed USED_STOCK_SO gate")
+    ap.add_argument("--require-ois-closed-loop", action="store_true", help="Fail closed when main sensor ois_mode=0 (default: flagged warning)")
+    ap.add_argument("--stock-parity-gates", action="store_true", help="Enforce Iron Law 3/4 objective hard metric gates (SSIM/dE00/white-text/stroke/sharpness/noise/Jetsam)")
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 if any verdict gate fails")
     args = ap.parse_args(argv)
 
@@ -334,6 +413,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         exif_audit=args.exif_audit,
         require_p3=args.require_p3,
         expect_lens=args.expect_lens,
+        parity_5stage_manifest=args.parity_5stage,
+        require_ois_closed_loop=args.require_ois_closed_loop,
+        stock_parity_gates=args.stock_parity_gates,
     )
     print(v["markdown"])
     if args.fail_on_regression and not v["overall_pass"]:

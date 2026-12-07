@@ -691,6 +691,1444 @@ def _measure_ref_alignment(ref_rgb: np.ndarray, cand_rgb: np.ndarray) -> Dict[st
 
 
 # ---------------------------------------------------------------------------
+# Wave 40 Stock-Parity Objective Hard Metrics (SSIM, CIEDE2000, White-Text ROI)
+# ---------------------------------------------------------------------------
+
+PARITY5_SCHEMA = "nx789j.cam.parity5.v1"
+CAM3AD_M3_RESP_F_USED_STOCK_SO = 0x08
+CAM3AD_M3_RESP_F_USED_STOCK_OCL = 0x10
+CAM3AD_M3_RESP_F_USED_M4_ICP = 0x20
+CAM3AD_M3_RESP_F_ZERO_SVM_LEAK = 0x40
+JETSAM_PEAK_CEILING_MB = 368.0
+JETSAM_PEAK_CEILING_KB = int(JETSAM_PEAK_CEILING_MB * 1024)
+
+STOCK_EXP_DELAY_BY_SENSOR: Dict[str, int] = {
+    "ov50e40": 2,
+    "ov50e40_1x": 2,
+    "ov50e40_2x": 2,
+    "1x": 2,
+    "2x": 2,
+    "isz": 2,
+    "main": 2,
+    "0": 2,
+    "ov50d40": 2,
+    "ov50d40_0p5x": 2,
+    "0.5x": 2,
+    "uw": 2,
+    "ultrawide": 2,
+    "1": 2,
+    "ov16a1q": 2,
+    "ov16a1q_udc": 2,
+    "udc": 2,
+    "front": 2,
+    "2": 2,
+    "ov02f10": 1,
+    "ov02f10_macro": 1,
+    "macro": 1,
+    "3": 1,
+}
+
+
+def expected_exp_delay_for_sensor(sensor: Any) -> Optional[int]:
+    """Return Stock NX789J sensormodule exposure shadow delay (N+2=2 for OV50E40/OV50D40/OV16A1Q, N+1=1 for OV02F10)."""
+    if sensor is None:
+        return None
+    key = str(sensor).strip().lower()
+    if key in STOCK_EXP_DELAY_BY_SENSOR:
+        return STOCK_EXP_DELAY_BY_SENSOR[key]
+    for tok, delay in (
+        ("ov50e40", 2), ("ov50d40", 2), ("ov16a1q", 2), ("ov02f10", 1),
+        ("isz", 2), ("udc", 2), ("macro", 1),
+    ):
+        if tok in key:
+            return delay
+    return None
+
+
+def _is_main_rear_sensor(sensor: Any) -> bool:
+    if sensor is None:
+        return True
+    key = str(sensor).strip().lower()
+    return key in ("0", "1x", "2x", "isz", "main", "wide", "ov50e40", "ov50e40_1x", "ov50e40_2x") or "ov50e40" in key
+
+
+def _extract_registered_overlap(
+    ref_rgb: Any,
+    cand_rgb: Any,
+    shift_y: int = 0,
+    shift_x: int = 0,
+) -> Tuple[Any, Any]:
+    """Return same-shape overlapping region between ref_rgb and cand_rgb after clamped integer shift."""
+    if np is not None and isinstance(ref_rgb, np.ndarray) and isinstance(cand_rgb, np.ndarray):
+        rh, rw = ref_rgb.shape[:2]
+        ch, cw = cand_rgb.shape[:2]
+        if (ch, cw) != (rh, rw):
+            if Image is not None and cand_rgb.ndim == 3:
+                cand_rgb = np.asarray(
+                    Image.fromarray(cand_rgb.astype(np.uint8)).resize((rw, rh), Image.Resampling.BILINEAR),
+                    dtype=ref_rgb.dtype,
+                )
+            else:
+                mh, mw = min(rh, ch), min(rw, cw)
+                ref_rgb = ref_rgb[:mh, :mw]
+                cand_rgb = cand_rgb[:mh, :mw]
+                rh, rw = mh, mw
+        max_dy = int(0.15 * rh)
+        max_dx = int(0.15 * rw)
+        dy = shift_y if abs(shift_y) <= max_dy else 0
+        dx = shift_x if abs(shift_x) <= max_dx else 0
+        y0_r = max(0, dy)
+        y1_r = min(rh, rh + dy)
+        x0_r = max(0, dx)
+        x1_r = min(rw, rw + dx)
+        y0_c = y0_r - dy
+        y1_c = y1_r - dy
+        x0_c = x0_r - dx
+        x1_c = x1_r - dx
+        if (y1_r - y0_r) < 4 or (x1_r - x0_r) < 4:
+            return ref_rgb, cand_rgb
+        return ref_rgb[y0_r:y1_r, x0_r:x1_r], cand_rgb[y0_c:y1_c, x0_c:x1_c]
+    # Pure-Python nested sequence fallback
+    rh = min(len(ref_rgb), len(cand_rgb))
+    rw = min(len(ref_rgb[0]), len(cand_rgb[0])) if rh > 0 else 0
+    return [row[:rw] for row in ref_rgb[:rh]], [row[:rw] for row in cand_rgb[:rh]]
+
+
+def _gaussian_kernel_1d_py(size: int, sigma: float) -> List[float]:
+    r = size // 2
+    raw = [math.exp(-0.5 * ((i - r) / sigma) ** 2) for i in range(size)]
+    s = sum(raw)
+    return [v / s for v in raw]
+
+
+def compute_ssim(
+    ref_y: Any,
+    cand_y: Any,
+    win_size: int = 11,
+    sigma: float = 1.5,
+    max_dim: Optional[int] = 1024,
+) -> float:
+    """Exact Wang et al. (2004) luminance SSIM on [0, 255] (NumPy fast path + pure-Python stdlib fallback)."""
+    c1 = (0.01 * 255.0) ** 2  # 6.5025
+    c2 = (0.03 * 255.0) ** 2  # 58.5225
+
+    if np is not None and isinstance(ref_y, np.ndarray) and isinstance(cand_y, np.ndarray):
+        a = ref_y.astype(np.float64, copy=False)
+        b = cand_y.astype(np.float64, copy=False)
+        if a.ndim == 3:
+            a, _, _ = rgb_to_ycbcr_bt601(a)
+            a = a.astype(np.float64, copy=False)
+        if b.ndim == 3:
+            b, _, _ = rgb_to_ycbcr_bt601(b)
+            b = b.astype(np.float64, copy=False)
+        mh = min(a.shape[0], b.shape[0])
+        mw = min(a.shape[1], b.shape[1])
+        a = a[:mh, :mw]
+        b = b[:mh, :mw]
+        if max_dim is not None and max(mh, mw) > max_dim:
+            step = max(1, int(math.ceil(max(mh, mw) / float(max_dim))))
+            a = a[::step, ::step]
+            b = b[::step, ::step]
+            mh, mw = a.shape
+        if mh == 0 or mw == 0:
+            return 0.0
+        k = min(win_size, mh if (mh % 2 == 1) else max(1, mh - 1), mw if (mw % 2 == 1) else max(1, mw - 1))
+        if k < 3:
+            mx = float(np.mean(a))
+            my = float(np.mean(b))
+            vx = max(0.0, float(np.mean((a - mx) ** 2)))
+            vy = max(0.0, float(np.mean((b - my) ** 2)))
+            cxy = float(np.mean((a - mx) * (b - my)))
+            return float(((2.0 * mx * my + c1) * (2.0 * cxy + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2)))
+
+        w1d = _gaussian_kernel_1d_py(k, sigma)
+
+        def _blur(img: np.ndarray) -> np.ndarray:
+            oh = img.shape[0] - k + 1
+            ow = img.shape[1] - k + 1
+            tmp = np.zeros((img.shape[0], ow), dtype=np.float64)
+            for i, wt in enumerate(w1d):
+                tmp += wt * img[:, i : i + ow]
+            out = np.zeros((oh, ow), dtype=np.float64)
+            for i, wt in enumerate(w1d):
+                out += wt * tmp[i : i + oh, :]
+            return out
+
+        mu_x = _blur(a)
+        mu_y = _blur(b)
+        mu_x2 = mu_x * mu_x
+        mu_y2 = mu_y * mu_y
+        mu_xy = mu_x * mu_y
+        sig_x2 = np.maximum(0.0, _blur(a * a) - mu_x2)
+        sig_y2 = np.maximum(0.0, _blur(b * b) - mu_y2)
+        sig_xy = _blur(a * b) - mu_xy
+        num = (2.0 * mu_xy + c1) * (2.0 * sig_xy + c2)
+        den = (mu_x2 + mu_y2 + c1) * (sig_x2 + sig_y2 + c2)
+        return float(np.mean(num / den))
+
+    # Pure-Python stdlib fallback (identical separable Gaussian math for 2D/3D nested sequences)
+    def _to_luma_2d(arr: Any) -> List[List[float]]:
+        rows: List[List[float]] = []
+        for row in arr:
+            out_r: List[float] = []
+            for px in row:
+                if isinstance(px, (list, tuple)) and len(px) >= 3:
+                    out_r.append(0.299 * float(px[0]) + 0.587 * float(px[1]) + 0.114 * float(px[2]))
+                else:
+                    out_r.append(float(px))
+            rows.append(out_r)
+        return rows
+
+    a2 = _to_luma_2d(ref_y)
+    b2 = _to_luma_2d(cand_y)
+    mh = min(len(a2), len(b2))
+    mw = min(len(a2[0]), len(b2[0])) if mh > 0 else 0
+    if mh == 0 or mw == 0:
+        return 0.0
+    a2 = [r[:mw] for r in a2[:mh]]
+    b2 = [r[:mw] for r in b2[:mh]]
+    k = min(win_size, mh if (mh % 2 == 1) else max(1, mh - 1), mw if (mw % 2 == 1) else max(1, mw - 1))
+    if k < 3:
+        n = float(mh * mw)
+        mx = sum(sum(r) for r in a2) / n
+        my = sum(sum(r) for r in b2) / n
+        vx = max(0.0, sum((a2[y][x] - mx) ** 2 for y in range(mh) for x in range(mw)) / n)
+        vy = max(0.0, sum((b2[y][x] - my) ** 2 for y in range(mh) for x in range(mw)) / n)
+        cxy = sum((a2[y][x] - mx) * (b2[y][x] - my) for y in range(mh) for x in range(mw)) / n
+        return ((2.0 * mx * my + c1) * (2.0 * cxy + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2))
+
+    w1d = _gaussian_kernel_1d_py(k, sigma)
+    oh = mh - k + 1
+    ow = mw - k + 1
+
+    def _blur_py(mat: List[List[float]]) -> List[List[float]]:
+        tmp = [
+            [sum(w1d[i] * row[x + i] for i in range(k)) for x in range(ow)]
+            for row in mat
+        ]
+        return [
+            [sum(w1d[i] * tmp[y + i][x] for i in range(k)) for x in range(ow)]
+            for y in range(oh)
+        ]
+
+    a_sq = [[v * v for v in r] for r in a2]
+    b_sq = [[v * v for v in r] for r in b2]
+    ab = [[a2[y][x] * b2[y][x] for x in range(mw)] for y in range(mh)]
+    mu_x = _blur_py(a2)
+    mu_y = _blur_py(b2)
+    g_xx = _blur_py(a_sq)
+    g_yy = _blur_py(b_sq)
+    g_xy = _blur_py(ab)
+    total = 0.0
+    for y in range(oh):
+        for x in range(ow):
+            mx = mu_x[y][x]
+            my = mu_y[y][x]
+            mx2 = mx * mx
+            my2 = my * my
+            mxy = mx * my
+            vx = max(0.0, g_xx[y][x] - mx2)
+            vy = max(0.0, g_yy[y][x] - my2)
+            cxy = g_xy[y][x] - mxy
+            total += ((2.0 * mxy + c1) * (2.0 * cxy + c2)) / ((mx2 + my2 + c1) * (vx + vy + c2))
+    return total / float(oh * ow)
+
+
+def srgb_pixel_to_lab_d65(r: float, g: float, b: float) -> Tuple[float, float, float]:
+    """Convert 8-bit sRGB [0..255] pixel to CIE L*a*b* (D65 reference illuminant)."""
+    def _lin(u: float) -> float:
+        c = max(0.0, min(1.0, u / 255.0))
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    rl, gl, bl = _lin(r), _lin(g), _lin(b)
+    x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / 0.95047
+    y = (0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl) / 1.00000
+    z = (0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl) / 1.08883
+    eps = 216.0 / 24389.0
+    kap = 24389.0 / 27.0
+
+    def _f(t: float) -> float:
+        return (t ** (1.0 / 3.0)) if t > eps else ((kap * t + 16.0) / 116.0)
+
+    fx, fy, fz = _f(x), _f(y), _f(z)
+    return 116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)
+
+
+def ciede2000_scalar(
+    lab1: Tuple[float, float, float],
+    lab2: Tuple[float, float, float],
+    k_l: float = 1.0,
+    k_c: float = 1.0,
+    k_h: float = 1.0,
+) -> float:
+    """Exact CIEDE2000 color-difference formula (Sharma, Wu & Dalal 2005)."""
+    l1, a1, b1 = float(lab1[0]), float(lab1[1]), float(lab1[2])
+    l2, a2, b2 = float(lab2[0]), float(lab2[1]), float(lab2[2])
+
+    c1 = math.hypot(a1, b1)
+    c2 = math.hypot(a2, b2)
+    c_bar = 0.5 * (c1 + c2)
+    c_bar7 = c_bar ** 7
+    pow25_7 = 6103515625.0  # 25^7
+    g = 0.5 * (1.0 - math.sqrt(c_bar7 / (c_bar7 + pow25_7)))
+    a1p = (1.0 + g) * a1
+    a2p = (1.0 + g) * a2
+    c1p = math.hypot(a1p, b1)
+    c2p = math.hypot(a2p, b2)
+
+    h1p = 0.0 if (a1p == 0.0 and b1 == 0.0) else (math.degrees(math.atan2(b1, a1p)) % 360.0)
+    h2p = 0.0 if (a2p == 0.0 and b2 == 0.0) else (math.degrees(math.atan2(b2, a2p)) % 360.0)
+
+    dlp = l2 - l1
+    dcp = c2p - c1p
+    if c1p * c2p == 0.0:
+        dhp = 0.0
+    else:
+        diff_h = h2p - h1p
+        if abs(diff_h) <= 180.0:
+            dhp = diff_h
+        elif diff_h > 180.0:
+            dhp = diff_h - 360.0
+        else:
+            dhp = diff_h + 360.0
+    d_hp = 2.0 * math.sqrt(c1p * c2p) * math.sin(math.radians(0.5 * dhp))
+
+    lp_bar = 0.5 * (l1 + l2)
+    cp_bar = 0.5 * (c1p + c2p)
+    if c1p * c2p == 0.0:
+        hp_bar = h1p + h2p
+    else:
+        if abs(h1p - h2p) <= 180.0:
+            hp_bar = 0.5 * (h1p + h2p)
+        elif (h1p + h2p) < 360.0:
+            hp_bar = 0.5 * (h1p + h2p + 360.0)
+        else:
+            hp_bar = 0.5 * (h1p + h2p - 360.0)
+
+    t_val = (
+        1.0
+        - 0.17 * math.cos(math.radians(hp_bar - 30.0))
+        + 0.24 * math.cos(math.radians(2.0 * hp_bar))
+        + 0.32 * math.cos(math.radians(3.0 * hp_bar + 6.0))
+        - 0.20 * math.cos(math.radians(4.0 * hp_bar - 63.0))
+    )
+    d_theta = 30.0 * math.exp(-(((hp_bar - 275.0) / 25.0) ** 2))
+    cp_bar7 = cp_bar ** 7
+    r_c = 2.0 * math.sqrt(cp_bar7 / (cp_bar7 + pow25_7))
+    lp_m50_sq = (lp_bar - 50.0) ** 2
+    s_l = 1.0 + (0.015 * lp_m50_sq) / math.sqrt(20.0 + lp_m50_sq)
+    s_c = 1.0 + 0.045 * cp_bar
+    s_h = 1.0 + 0.015 * cp_bar * t_val
+    r_t = -math.sin(math.radians(2.0 * d_theta)) * r_c
+
+    tl = dlp / (k_l * s_l)
+    tc = dcp / (k_c * s_c)
+    th = d_hp / (k_h * s_h)
+    return math.sqrt(max(0.0, tl * tl + tc * tc + th * th + r_t * tc * th))
+
+
+def _rgb_to_lab_d65_np(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    lin = srgb_to_linear(rgb.astype(np.float64, copy=False) / 255.0)
+    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
+    x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
+    y = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b) / 1.00000
+    z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
+    eps = 216.0 / 24389.0
+    kap = 24389.0 / 27.0
+
+    def _f(v: np.ndarray) -> np.ndarray:
+        return np.where(v > eps, np.cbrt(np.maximum(v, 0.0)), (kap * v + 16.0) / 116.0)
+
+    fx, fy, fz = _f(x), _f(y), _f(z)
+    return 116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)
+
+
+def _ciede2000_np(
+    l1: np.ndarray, a1: np.ndarray, b1: np.ndarray,
+    l2: np.ndarray, a2: np.ndarray, b2: np.ndarray,
+) -> np.ndarray:
+    pow25_7 = 6103515625.0
+    c1 = np.hypot(a1, b1)
+    c2 = np.hypot(a2, b2)
+    c_bar = 0.5 * (c1 + c2)
+    c_bar7 = np.power(c_bar, 7)
+    g = 0.5 * (1.0 - np.sqrt(c_bar7 / (c_bar7 + pow25_7)))
+    a1p = (1.0 + g) * a1
+    a2p = (1.0 + g) * a2
+    c1p = np.hypot(a1p, b1)
+    c2p = np.hypot(a2p, b2)
+
+    h1p = np.where((a1p == 0.0) & (b1 == 0.0), 0.0, np.degrees(np.arctan2(b1, a1p)) % 360.0)
+    h2p = np.where((a2p == 0.0) & (b2 == 0.0), 0.0, np.degrees(np.arctan2(b2, a2p)) % 360.0)
+
+    dlp = l2 - l1
+    dcp = c2p - c1p
+    prod = c1p * c2p
+    diff_h = h2p - h1p
+    dhp = np.where(
+        prod == 0.0,
+        0.0,
+        np.where(np.abs(diff_h) <= 180.0, diff_h, np.where(diff_h > 180.0, diff_h - 360.0, diff_h + 360.0)),
+    )
+    d_hp = 2.0 * np.sqrt(np.maximum(prod, 0.0)) * np.sin(np.radians(0.5 * dhp))
+
+    lp_bar = 0.5 * (l1 + l2)
+    cp_bar = 0.5 * (c1p + c2p)
+    sum_h = h1p + h2p
+    hp_bar = np.where(
+        prod == 0.0,
+        sum_h,
+        np.where(
+            np.abs(h1p - h2p) <= 180.0,
+            0.5 * sum_h,
+            np.where(sum_h < 360.0, 0.5 * (sum_h + 360.0), 0.5 * (sum_h - 360.0)),
+        ),
+    )
+
+    t_val = (
+        1.0
+        - 0.17 * np.cos(np.radians(hp_bar - 30.0))
+        + 0.24 * np.cos(np.radians(2.0 * hp_bar))
+        + 0.32 * np.cos(np.radians(3.0 * hp_bar + 6.0))
+        - 0.20 * np.cos(np.radians(4.0 * hp_bar - 63.0))
+    )
+    d_theta = 30.0 * np.exp(-np.square((hp_bar - 275.0) / 25.0))
+    cp_bar7 = np.power(cp_bar, 7)
+    r_c = 2.0 * np.sqrt(cp_bar7 / (cp_bar7 + pow25_7))
+    lp_m50_sq = np.square(lp_bar - 50.0)
+    s_l = 1.0 + (0.015 * lp_m50_sq) / np.sqrt(20.0 + lp_m50_sq)
+    s_c = 1.0 + 0.045 * cp_bar
+    s_h = 1.0 + 0.015 * cp_bar * t_val
+    r_t = -np.sin(np.radians(2.0 * d_theta)) * r_c
+
+    tl = dlp / s_l
+    tc = dcp / s_c
+    th = d_hp / s_h
+    return np.sqrt(np.maximum(0.0, tl * tl + tc * tc + th * th + r_t * tc * th))
+
+
+def measure_neutral_and_shadow_delta_e00(
+    ref_rgb: Any,
+    cand_rgb: Any,
+    max_dim: Optional[int] = 512,
+) -> Dict[str, Any]:
+    """Compute CIEDE2000 (dE00) across neutral-gray/white-wall and shadow [6..64] bands (NumPy + stdlib fallback)."""
+    if np is not None and isinstance(ref_rgb, np.ndarray) and isinstance(cand_rgb, np.ndarray):
+        mh = min(ref_rgb.shape[0], cand_rgb.shape[0])
+        mw = min(ref_rgb.shape[1], cand_rgb.shape[1])
+        r_arr = ref_rgb[:mh, :mw]
+        c_arr = cand_rgb[:mh, :mw]
+        if max_dim is not None and max(mh, mw) > max_dim:
+            step = max(1, int(math.ceil(max(mh, mw) / float(max_dim))))
+            r_arr = r_arr[::step, ::step]
+            c_arr = c_arr[::step, ::step]
+        l1, a1, b1 = _rgb_to_lab_d65_np(r_arr)
+        l2, a2, b2 = _rgb_to_lab_d65_np(c_arr)
+        de_map = _ciede2000_np(l1, a1, b1, l2, a2, b2)
+        y_ref, _, _ = rgb_to_ycbcr_bt601(r_arr)
+
+        c_ref = np.hypot(a1, b1)
+        neut_mask = (c_ref <= 12.0) & (l1 >= 15.0) & (l1 <= 95.0)
+        if int(np.sum(neut_mask)) < 16:
+            neut_mask = c_ref <= 18.0
+        if not np.any(neut_mask):
+            neut_mask = np.ones_like(l1, dtype=bool)
+        de_neutral = float(np.mean(de_map[neut_mask]))
+
+        sh_mask = (y_ref >= 6.0) & (y_ref <= 64.0)
+        if int(np.sum(sh_mask)) < 16:
+            p25 = float(np.percentile(y_ref, 25.0))
+            sh_mask = (y_ref >= 6.0) & (y_ref <= max(p25, 64.0))
+        if not np.any(sh_mask):
+            sh_mask = np.ones_like(y_ref, dtype=bool)
+        de_shadow = float(np.mean(de_map[sh_mask]))
+        return {
+            "delta_e00_neutral": round(de_neutral, 3),
+            "delta_e00_shadow": round(de_shadow, 3),
+            "delta_e00_max": round(max(de_neutral, de_shadow), 3),
+            "neutral_pixel_count": int(np.sum(neut_mask)),
+            "shadow_pixel_count": int(np.sum(sh_mask)),
+        }
+
+    # Pure-Python stdlib fallback for 3D RGB nested sequences
+    mh = min(len(ref_rgb), len(cand_rgb))
+    mw = min(len(ref_rgb[0]), len(cand_rgb[0])) if mh > 0 else 0
+    neut_vals: List[float] = []
+    sh_vals: List[float] = []
+    all_vals: List[float] = []
+    for y in range(mh):
+        for x in range(mw):
+            rp = ref_rgb[y][x]
+            cp = cand_rgb[y][x]
+            rr, rg, rb = float(rp[0]), float(rp[1]), float(rp[2])
+            cr, cg, cb = float(cp[0]), float(cp[1]), float(cp[2])
+            lab1 = srgb_pixel_to_lab_d65(rr, rg, rb)
+            lab2 = srgb_pixel_to_lab_d65(cr, cg, cb)
+            de = ciede2000_scalar(lab1, lab2)
+            all_vals.append(de)
+            c_ref = math.hypot(lab1[1], lab1[2])
+            if c_ref <= 12.0 and 15.0 <= lab1[0] <= 95.0:
+                neut_vals.append(de)
+            yr = 0.299 * rr + 0.587 * rg + 0.114 * rb
+            if 6.0 <= yr <= 64.0:
+                sh_vals.append(de)
+    if not neut_vals:
+        neut_vals = all_vals or [0.0]
+    if not sh_vals:
+        sh_vals = all_vals or [0.0]
+    de_n = sum(neut_vals) / float(len(neut_vals))
+    de_s = sum(sh_vals) / float(len(sh_vals))
+    return {
+        "delta_e00_neutral": round(de_n, 3),
+        "delta_e00_shadow": round(de_s, 3),
+        "delta_e00_max": round(max(de_n, de_s), 3),
+        "neutral_pixel_count": len(neut_vals),
+        "shadow_pixel_count": len(sh_vals),
+    }
+
+
+def _to_luma_2d_list(img: Any) -> List[List[float]]:
+    if np is not None and isinstance(img, np.ndarray):
+        if img.ndim == 3:
+            y, _, _ = rgb_to_ycbcr_bt601(img)
+            return y.astype(np.float64, copy=False).tolist()
+        return img.astype(np.float64, copy=False).tolist()
+    out: List[List[float]] = []
+    for row in img:
+        r_out: List[float] = []
+        for px in row:
+            if isinstance(px, (list, tuple)) and len(px) >= 3:
+                r_out.append(0.299 * float(px[0]) + 0.587 * float(px[1]) + 0.114 * float(px[2]))
+            else:
+                r_out.append(float(px))
+        out.append(r_out)
+    return out
+
+
+def _percentile_sorted(vals: Sequence[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    idx = max(0.0, min(float(len(vals) - 1), (q / 100.0) * float(len(vals) - 1)))
+    lo = int(math.floor(idx))
+    hi = min(len(vals) - 1, lo + 1)
+    frac = idx - lo
+    return vals[lo] * (1.0 - frac) + vals[hi] * frac
+
+
+def _pick_white_text_roi_box(ref_y: Any) -> Tuple[int, int, int, int]:
+    """Auto-locate dark-screen white-text ROI (y0, y1, x0, x1); falls back to highest-contrast tile."""
+    if np is not None and isinstance(ref_y, np.ndarray):
+        h, w = ref_y.shape[:2]
+        if min(h, w) <= 96:
+            return (0, h, 0, w)
+        th = max(64, min(256, h // 3))
+        tw = max(64, min(256, w // 3))
+        sh = max(32, th // 2)
+        sw = max(32, tw // 2)
+        best_score = -1.0
+        best_box = (h // 4, min(h, h // 4 + th), w // 4, min(w, w // 4 + tw))
+        for y0 in range(0, max(1, h - th + 1), sh):
+            y1 = min(h, y0 + th)
+            for x0 in range(0, max(1, w - tw + 1), sw):
+                x1 = min(w, x0 + tw)
+                tile = ref_y[y0:y1, x0:x1]
+                p25, p98 = np.percentile(tile, [25.0, 98.0])
+                grad = float(np.mean(np.abs(np.diff(tile, axis=1))) + np.mean(np.abs(np.diff(tile, axis=0))))
+                # Strong preference for dark background (p25<=75) + bright white text (p98>=190)
+                dark_bonus = 3.0 if (p25 <= 75.0 and p98 >= 190.0) else 1.0
+                score = dark_bonus * max(0.0, float(p98 - p25)) * (1.0 + grad * 0.1)
+                if score > best_score:
+                    best_score = score
+                    best_box = (y0, y1, x0, x1)
+        return best_box
+
+    h = len(ref_y)
+    w = len(ref_y[0]) if h > 0 else 0
+    return (0, h, 0, w)
+
+
+def _measure_profile_stroke_contrasts(
+    ref_prof: Sequence[float],
+    cand_prof: Sequence[float],
+) -> Tuple[List[float], List[float]]:
+    """Measure paired inter-stroke peak-valley Michelson contrast along one 1D scanline."""
+    n = min(len(ref_prof), len(cand_prof))
+    if n < 5:
+        return [], []
+    pmin = min(ref_prof[:n])
+    pmax = max(ref_prof[:n])
+    if pmax < 150.0 or pmin > 105.0 or (pmax - pmin) < 60.0:
+        return [], []
+    thresh = max(120.0, min(210.0, pmin + 0.55 * (pmax - pmin)))
+    # Locate contiguous bright stroke runs >= thresh and find each run's peak index
+    peaks: List[int] = []
+    i = 0
+    while i < n:
+        if ref_prof[i] >= thresh:
+            j = i
+            best_idx = i
+            best_val = ref_prof[i]
+            while j < n and ref_prof[j] >= thresh:
+                if ref_prof[j] > best_val:
+                    best_val = ref_prof[j]
+                    best_idx = j
+                j += 1
+            # For flat bright plateaus, use run center for stable peak indexing
+            if best_val == ref_prof[i] and (j - i) > 1:
+                best_idx = (i + j - 1) // 2
+            peaks.append(best_idx)
+            i = j
+        else:
+            i += 1
+    if len(peaks) < 2:
+        return [], []
+
+    ref_cs: List[float] = []
+    cand_cs: List[float] = []
+    for k in range(len(peaks) - 1):
+        pa, pb = peaks[k], peaks[k + 1]
+        if pb - pa < 2 or pb - pa > 32:
+            continue
+        # Locate deepest reference valley strictly between stroke peaks pa and pb
+        v_idx = pa + 1
+        v_val = ref_prof[v_idx]
+        for idx in range(pa + 1, pb):
+            if ref_prof[idx] < v_val:
+                v_val = ref_prof[idx]
+                v_idx = idx
+        r_pk = 0.5 * (ref_prof[pa] + ref_prof[pb])
+        if r_pk - v_val < 30.0:
+            continue
+        r_c = (r_pk - v_val) / max(r_pk + v_val, 1.0)
+        # Evaluate candidate at exact same stroke-valley geometry (catches white-blob valley fill-in!)
+        c_pk = 0.5 * (cand_prof[pa] + cand_prof[pb])
+        c_val = cand_prof[v_idx]
+        c_c = max(0.0, (c_pk - c_val) / max(c_pk + c_val, 1.0))
+        ref_cs.append(r_c)
+        cand_cs.append(c_c)
+    return ref_cs, cand_cs
+
+
+def measure_white_text_roi_metrics(
+    ref_rgb: Any,
+    cand_rgb: Any,
+    roi: Optional[Tuple[int, int, int, int]] = None,
+) -> Dict[str, Any]:
+    """Measure bright-text-on-dark-screen ROI >=253 clip diff (%) and stroke peak-valley contrast ratio vs Stock."""
+    if np is not None and isinstance(ref_rgb, np.ndarray) and isinstance(cand_rgb, np.ndarray):
+        mh = min(ref_rgb.shape[0], cand_rgb.shape[0])
+        mw = min(ref_rgb.shape[1], cand_rgb.shape[1])
+        r_sub = ref_rgb[:mh, :mw]
+        c_sub = cand_rgb[:mh, :mw]
+        ry = rgb_to_ycbcr_bt601(r_sub)[0].astype(np.float64, copy=False) if r_sub.ndim == 3 else r_sub.astype(np.float64, copy=False)
+        cy = rgb_to_ycbcr_bt601(c_sub)[0].astype(np.float64, copy=False) if c_sub.ndim == 3 else c_sub.astype(np.float64, copy=False)
+        if roi is not None:
+            y0, y1, x0, x1 = max(0, int(roi[0])), min(mh, int(roi[1])), max(0, int(roi[2])), min(mw, int(roi[3]))
+        else:
+            y0, y1, x0, x1 = _pick_white_text_roi_box(ry)
+        r_roi = ry[y0:y1, x0:x1]
+        c_roi = cy[y0:y1, x0:x1]
+        if r_roi.size == 0 or c_roi.size == 0:
+            return {
+                "roi_box": [y0, y1, x0, x1],
+                "clip_253_ref_pct": 0.0,
+                "clip_253_cand_pct": 0.0,
+                "white_text_clip_diff_pct": 0.0,
+                "stroke_contrast_ref": 0.0,
+                "stroke_contrast_cand": 0.0,
+                "stroke_contrast_ratio": 1.0,
+                "inter_stroke_valleys_measured": 0,
+            }
+        clip_ref = float(100.0 * np.mean(r_roi >= 253.0))
+        clip_cand = float(100.0 * np.mean(c_roi >= 253.0))
+        r_list = r_roi.tolist()
+        c_list = c_roi.tolist()
+    else:
+        r_full = _to_luma_2d_list(ref_rgb)
+        c_full = _to_luma_2d_list(cand_rgb)
+        mh = min(len(r_full), len(c_full))
+        mw = min(len(r_full[0]), len(c_full[0])) if mh > 0 else 0
+        if roi is not None:
+            y0, y1, x0, x1 = max(0, int(roi[0])), min(mh, int(roi[1])), max(0, int(roi[2])), min(mw, int(roi[3]))
+        else:
+            y0, y1, x0, x1 = (0, mh, 0, mw)
+        r_list = [row[x0:x1] for row in r_full[y0:y1]]
+        c_list = [row[x0:x1] for row in c_full[y0:y1]]
+        rh_r = len(r_list)
+        rw_r = len(r_list[0]) if rh_r > 0 else 0
+        if rh_r == 0 or rw_r == 0:
+            return {
+                "roi_box": [y0, y1, x0, x1],
+                "clip_253_ref_pct": 0.0,
+                "clip_253_cand_pct": 0.0,
+                "white_text_clip_diff_pct": 0.0,
+                "stroke_contrast_ref": 0.0,
+                "stroke_contrast_cand": 0.0,
+                "stroke_contrast_ratio": 1.0,
+                "inter_stroke_valleys_measured": 0,
+            }
+        tot = float(rh_r * rw_r)
+        clip_ref = 100.0 * sum(1 for row in r_list for v in row if v >= 253.0) / tot
+        clip_cand = 100.0 * sum(1 for row in c_list for v in row if v >= 253.0) / tot
+
+    rh_r = len(r_list)
+    rw_r = len(r_list[0])
+    step_y = max(1, rh_r // 64)
+    step_x = max(1, rw_r // 64)
+    ref_cs: List[float] = []
+    cand_cs: List[float] = []
+    for yi in range(0, rh_r, step_y):
+        rc_i, cc_i = _measure_profile_stroke_contrasts(r_list[yi], c_list[yi])
+        ref_cs.extend(rc_i)
+        cand_cs.extend(cc_i)
+    for xi in range(0, rw_r, step_x):
+        rc_i, cc_i = _measure_profile_stroke_contrasts(
+            [r_list[yi][xi] for yi in range(rh_r)],
+            [c_list[yi][xi] for yi in range(rh_r)],
+        )
+        ref_cs.extend(rc_i)
+        cand_cs.extend(cc_i)
+
+    if len(ref_cs) >= 2:
+        ref_cs_s = sorted(ref_cs)
+        cand_cs_s = sorted(cand_cs)
+        sc_ref = _percentile_sorted(ref_cs_s, 50.0)
+        sc_cand = _percentile_sorted(cand_cs_s, 50.0)
+    else:
+        r_flat = sorted(v for row in r_list for v in row)
+        c_flat = sorted(v for row in c_list for v in row)
+        rp95, rp5 = _percentile_sorted(r_flat, 95.0), _percentile_sorted(r_flat, 5.0)
+        cp95, cp5 = _percentile_sorted(c_flat, 95.0), _percentile_sorted(c_flat, 5.0)
+        sc_ref = max(0.0, (rp95 - rp5) / max(rp95 + rp5, 1.0))
+        sc_cand = max(0.0, (cp95 - cp5) / max(cp95 + cp5, 1.0))
+
+    sc_ratio = (sc_cand / sc_ref) if sc_ref > 1e-4 else 1.0
+    return {
+        "roi_box": [y0, y1, x0, x1],
+        "clip_253_ref_pct": round(clip_ref, 3),
+        "clip_253_cand_pct": round(clip_cand, 3),
+        "white_text_clip_diff_pct": round(abs(clip_cand - clip_ref), 3),
+        "stroke_contrast_ref": round(sc_ref, 4),
+        "stroke_contrast_cand": round(sc_cand, 4),
+        "stroke_contrast_ratio": round(sc_ratio, 4),
+        "inter_stroke_valleys_measured": len(ref_cs),
+    }
+
+
+@dataclass
+class StockParity5Thresholds:
+    max_stage1_exp_rel_err_pct: float = 5.0
+    max_stage1_vcm_dac_delta: int = 25
+    max_3a_rel_err_pct: float = 1.0
+    max_stage3_hl_clip_delta_pct: float = 0.5
+    max_stage3_peak_rel_err_pct: float = 2.0
+    max_stage4_param_rel_err_pct: float = 2.0
+    min_ssim: float = 0.92
+    max_delta_e00: float = 2.5
+    max_white_text_clip_diff_pct: float = 0.5
+    min_stroke_contrast_ratio: float = 0.90
+    min_sharpness_ratio: float = 0.90
+    max_sharpness_ratio: float = 1.10
+    max_dark_noise_ratio: float = 1.15
+    max_jetsam_rss_mb: float = JETSAM_PEAK_CEILING_MB
+
+
+def evaluate_hard_parity_gates(
+    cand_metrics: Any,
+    ref_metrics: Optional[Any] = None,
+    thresholds: Optional[StockParity5Thresholds] = None,
+    cam3ad_peak_rss_mb: Optional[float] = None,
+    require_all: bool = False,
+) -> Dict[str, Any]:
+    """Evaluate all 7 CAMERA_STOCK_PARITY_RULES.md Iron Law 3/4 objective hard metric gates."""
+    thr = thresholds or StockParity5Thresholds()
+    cm = asdict(cand_metrics) if isinstance(cand_metrics, PhotoMetrics) else dict(cand_metrics or {})
+    rm = (asdict(ref_metrics) if isinstance(ref_metrics, PhotoMetrics) else dict(ref_metrics)) if ref_metrics is not None else {}
+
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    # 1. Full-frame SSIM >= 0.92
+    ssim_v = _as_float(cm.get("ssim"))
+    if ssim_v is not None:
+        _chk("hard_ssim", ssim_v >= thr.min_ssim, f"ssim={ssim_v:.4f} (need >= {thr.min_ssim:.2f})")
+    elif require_all:
+        _chk("hard_ssim", False, "ssim=MISSING")
+
+    # 2. Neutral gray / white wall & shadow CIEDE2000 < 2.5
+    de_n = _as_float(cm.get("delta_e00_neutral"))
+    de_s = _as_float(cm.get("delta_e00_shadow"))
+    de_max = _as_float(cm.get("delta_e00_max"))
+    if de_max is None and (de_n is not None or de_s is not None):
+        de_max = max(v for v in (de_n, de_s) if v is not None)
+    if de_max is not None:
+        _chk(
+            "hard_delta_e00",
+            de_max < thr.max_delta_e00,
+            f"dE00_neutral={de_n} dE00_shadow={de_s} max={de_max:.3f} (need < {thr.max_delta_e00:.2f})",
+        )
+    elif require_all:
+        _chk("hard_delta_e00", False, "delta_e00=MISSING")
+
+    # 3. White-text ROI >=253 clip diff < 0.5%
+    wt_diff = _as_float(cm.get("white_text_clip_diff_pct"))
+    if wt_diff is not None:
+        _chk(
+            "hard_white_text_clip_diff",
+            wt_diff < thr.max_white_text_clip_diff_pct,
+            f"clip_253_diff={wt_diff:.3f}% (need < {thr.max_white_text_clip_diff_pct:.2f}%)",
+        )
+    elif require_all:
+        _chk("hard_white_text_clip_diff", False, "white_text_clip_diff_pct=MISSING")
+
+    # 4. Stroke peak-valley contrast >= 90% of Stock
+    sc_rat = _as_float(cm.get("stroke_contrast_ratio"))
+    if sc_rat is not None:
+        _chk(
+            "hard_stroke_contrast_ratio",
+            sc_rat >= thr.min_stroke_contrast_ratio,
+            f"stroke_contrast_ratio={sc_rat:.4f} (need >= {thr.min_stroke_contrast_ratio:.2f})",
+        )
+    elif require_all:
+        _chk("hard_stroke_contrast_ratio", False, "stroke_contrast_ratio=MISSING")
+
+    # 5. Texture/keycap sharpness ratio within [0.90x, 1.10x] of Stock
+    sh_rat = _as_float(cm.get("sharpness_ratio_vs_ref"))
+    if sh_rat is None:
+        sh_rat = _as_float(cm.get("sharpness_ratio"))
+    if sh_rat is None and rm:
+        c_mtf = _as_float(cm.get("mtf50_center"))
+        r_mtf = _as_float(rm.get("mtf50_center"))
+        if c_mtf is not None and r_mtf is not None and r_mtf > 1e-4:
+            sh_rat = c_mtf / r_mtf
+    if sh_rat is not None:
+        _chk(
+            "hard_sharpness_ratio",
+            thr.min_sharpness_ratio <= sh_rat <= thr.max_sharpness_ratio,
+            f"sharpness_ratio={sh_rat:.4f}x (need {thr.min_sharpness_ratio:.2f}x..{thr.max_sharpness_ratio:.2f}x)",
+        )
+    elif require_all:
+        _chk("hard_sharpness_ratio", False, "sharpness_ratio=MISSING")
+
+    # 6. Dark noise std <= 1.15x of Stock
+    dn_rat = _as_float(cm.get("dark_noise_ratio_vs_ref"))
+    if dn_rat is None:
+        dn_rat = _as_float(cm.get("dark_noise_ratio"))
+    if dn_rat is None and rm:
+        c_dn = _as_float(cm.get("noise_sigma_y_dark"))
+        r_dn = _as_float(rm.get("noise_sigma_y_dark"))
+        if c_dn is not None and r_dn is not None:
+            dn_rat = 1.0 if (c_dn <= 1e-6 and r_dn <= 1e-6) else (c_dn / max(r_dn, 0.25))
+    if dn_rat is not None:
+        _chk(
+            "hard_dark_noise_ratio",
+            dn_rat <= thr.max_dark_noise_ratio,
+            f"dark_noise_ratio={dn_rat:.4f}x (need <= {thr.max_dark_noise_ratio:.2f}x)",
+        )
+    elif require_all:
+        _chk("hard_dark_noise_ratio", False, "dark_noise_ratio=MISSING")
+
+    # 7. cam3ad Jetsam peak RSS < 368 MiB
+    rss_mb = _as_float(cam3ad_peak_rss_mb)
+    if rss_mb is None:
+        rss_mb = _as_float(cm.get("cam3ad_peak_rss_mb"))
+    if rss_mb is None and cm.get("cam3ad_peak_rss_kb") is not None:
+        rkb = _as_float(cm.get("cam3ad_peak_rss_kb"))
+        rss_mb = (rkb / 1024.0) if rkb is not None else None
+    if rss_mb is not None:
+        _chk(
+            "hard_cam3ad_jetsam_rss",
+            0.0 <= rss_mb < thr.max_jetsam_rss_mb,
+            f"cam3ad_peak_rss={rss_mb:.2f}MiB (need < {thr.max_jetsam_rss_mb:.1f}MiB)",
+        )
+    elif require_all:
+        _chk("hard_cam3ad_jetsam_rss", False, "cam3ad_peak_rss_mb=MISSING")
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    return {
+        "overall_pass": failed == 0 and len(checks) > 0,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "failures": failures,
+        "values": {
+            "ssim": round(ssim_v, 4) if ssim_v is not None else None,
+            "delta_e00_neutral": round(de_n, 3) if de_n is not None else None,
+            "delta_e00_shadow": round(de_s, 3) if de_s is not None else None,
+            "delta_e00_max": round(de_max, 3) if de_max is not None else None,
+            "white_text_clip_diff_pct": round(wt_diff, 3) if wt_diff is not None else None,
+            "stroke_contrast_ratio": round(sc_rat, 4) if sc_rat is not None else None,
+            "sharpness_ratio": round(sh_rat, 4) if sh_rat is not None else None,
+            "dark_noise_ratio": round(dn_rat, 4) if dn_rat is not None else None,
+            "cam3ad_peak_rss_mb": round(rss_mb, 2) if rss_mb is not None else None,
+        },
+    }
+
+
+def parse_m3_stock_so_log(log_text: str) -> Dict[str, Any]:
+    """Parse verbatim Wave 14+ cam3ad / spectra-m3 USED_STOCK_SO (0x08), fallback & Jetsam RSS tokens."""
+    m3_events = 0
+    stock_so_ok = 0
+    stock_so_bypass = 0
+    silent_downgrades = 0
+    mfnr_init_rc_errs: List[int] = []
+    stock_so_rc_errs: List[int] = []
+    flags_seen: List[int] = []
+    rss_kb_vals: List[int] = []
+    svm_kb_vals: List[int] = []
+
+    for raw in log_text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        for m_rss in re.findall(r"\brss=(\d+)\s*KB\b", line, re.I):
+            rss_kb_vals.append(int(m_rss))
+        for m_svm in re.findall(r"\bsvm=(\d+)\s*KB\b", line, re.I):
+            svm_kb_vals.append(int(m_svm))
+
+        is_m3_line = ("M3_MF_STILL" in line) or ("spectra-m3:" in line and "stock_so=" in line)
+        if is_m3_line:
+            m3_events += 1
+            m_so = re.search(r"\bstock_so=(\d+)\b", line)
+            m_ocl = re.search(r"\bocl=(\d+)\b", line)
+            m_fl = re.search(r"\bflags=(0x[0-9a-fA-F]+|\d+)\b", line)
+            m_init = re.search(r"\bmfnr_init_rc=(-?\d+)\b", line)
+            m_st = re.search(r"\bstatus=(-?\d+)\b", line)
+
+            so_val = int(m_so.group(1)) if m_so else None
+            ocl_val = int(m_ocl.group(1)) if m_ocl else None
+            fl_val = int(m_fl.group(1), 0) if m_fl else None
+            if fl_val is not None:
+                flags_seen.append(fl_val)
+            if m_init is not None and int(m_init.group(1)) != 0:
+                mfnr_init_rc_errs.append(int(m_init.group(1)))
+
+            bit_ok = True if fl_val is None else bool(fl_val & CAM3AD_M3_RESP_F_USED_STOCK_SO)
+            if so_val == 1 and bit_ok:
+                stock_so_ok += 1
+            else:
+                stock_so_bypass += 1
+                status_ok = (m_st is not None and int(m_st.group(1)) == 0) or ("fusion OK" in line)
+                if status_ok or (ocl_val == 1 and so_val == 0):
+                    silent_downgrades += 1
+            continue
+
+        m_fb = re.search(r"Stock libmfnr_network\.so[^\n]*stock_so_rc=(-?\d+)", line, re.I)
+        if m_fb:
+            rc_v = int(m_fb.group(1))
+            if rc_v != 0:
+                stock_so_rc_errs.append(rc_v)
+            stock_so_bypass += 1
+            continue
+
+        if re.search(r"(?:falling back to 32-kernel OCL|CAM3AD_M3_MF_F_OCL_KERNEL_ONLY|used_stock_so\s*=\s*0\b|USED_STOCK_SO[^\n]{0,12}=\s*0\b)", line, re.I):
+            stock_so_bypass += 1
+            if "CAM3AD_M3_MF_F_OCL_KERNEL_ONLY" in line or "used_stock_so=0" in line.lower():
+                silent_downgrades += 1
+
+    peak_rss_kb = max(rss_kb_vals) if rss_kb_vals else None
+    peak_svm_kb = max(svm_kb_vals) if svm_kb_vals else None
+    enforced = (stock_so_bypass == 0) and (len(stock_so_rc_errs) == 0) and (m3_events == 0 or stock_so_ok == m3_events)
+    return {
+        "m3_mf_events": m3_events,
+        "used_stock_so_ok_events": stock_so_ok,
+        "used_stock_so_bypass_events": stock_so_bypass,
+        "silent_downgrade_events": silent_downgrades,
+        "mfnr_init_rc_errors": mfnr_init_rc_errs,
+        "stock_so_rc_errors": stock_so_rc_errs,
+        "flags_seen": flags_seen,
+        "peak_rss_kb": peak_rss_kb,
+        "peak_rss_mb": round(peak_rss_kb / 1024.0, 2) if peak_rss_kb is not None else None,
+        "peak_svm_kb": peak_svm_kb,
+        "used_stock_so_enforced": enforced,
+    }
+
+
+def _rel_diff_pct(ref_val: float, cand_val: float) -> float:
+    if abs(ref_val) <= 1e-9:
+        return 0.0 if abs(cand_val) <= 1e-6 else 100.0
+    return abs(cand_val - ref_val) / abs(ref_val) * 100.0
+
+
+def _diff_m4_param_tree(
+    ref_node: Any,
+    cand_node: Any,
+    prefix: str,
+    max_rel_err_pct: float,
+    mismatches: List[str],
+    checked_counter: List[int],
+) -> None:
+    """Recursively diff Stage 4 M4 OFE+IPE parameter pack trees (exact discrete, tolerance-checked numeric)."""
+    if isinstance(ref_node, dict):
+        if not isinstance(cand_node, dict):
+            checked_counter[0] += 1
+            mismatches.append(f"{prefix or 'root'}:type_mismatch(ref=dict,cand={type(cand_node).__name__})")
+            return
+        for k, rv in ref_node.items():
+            path = f"{prefix}.{k}" if prefix else str(k)
+            if k not in cand_node:
+                checked_counter[0] += 1
+                mismatches.append(f"{path}:missing_in_cand")
+                continue
+            _diff_m4_param_tree(rv, cand_node[k], path, max_rel_err_pct, mismatches, checked_counter)
+        return
+
+    if isinstance(ref_node, list):
+        if not isinstance(cand_node, list) or len(cand_node) != len(ref_node):
+            checked_counter[0] += 1
+            clen = len(cand_node) if isinstance(cand_node, list) else -1
+            mismatches.append(f"{prefix}:len_mismatch(ref={len(ref_node)},cand={clen})")
+            return
+        for idx, (rv, cv) in enumerate(zip(ref_node, cand_node)):
+            _diff_m4_param_tree(rv, cv, f"{prefix}[{idx}]", max_rel_err_pct, mismatches, checked_counter)
+        return
+
+    checked_counter[0] += 1
+    leaf = prefix.rsplit(".", 1)[-1].lower()
+    if isinstance(ref_node, bool) or isinstance(cand_node, bool) or isinstance(ref_node, str):
+        if ref_node != cand_node:
+            mismatches.append(f"{prefix}:exact_mismatch(ref={ref_node!r},cand={cand_node!r})")
+        return
+
+    if isinstance(ref_node, (int, float)) and isinstance(cand_node, (int, float)):
+        discrete_keys = ("usecase", "feature_mask", "mask", "mode", "hw_core", "enable", "enabled", "bypass", "version", "id")
+        if isinstance(ref_node, int) and isinstance(cand_node, int) and any(dk == leaf or leaf.endswith("_" + dk) for dk in discrete_keys):
+            if ref_node != cand_node:
+                mismatches.append(f"{prefix}:discrete_mismatch(ref={ref_node},cand={cand_node})")
+            return
+        rf, cf = float(ref_node), float(cand_node)
+        if abs(cf - rf) <= 1e-4:
+            return
+        rerr = _rel_diff_pct(rf, cf)
+        if rerr > max_rel_err_pct:
+            mismatches.append(f"{prefix}:drift({rf:.4g}->{cf:.4g},{rerr:.2f}%>{max_rel_err_pct:.2f}%)")
+        return
+
+    if ref_node != cand_node:
+        mismatches.append(f"{prefix}:mismatch(ref={ref_node!r},cand={cand_node!r})")
+
+
+def evaluate_stock_parity_5stage(
+    manifest: Optional[Dict[str, Any]] = None,
+    *,
+    stage1: Optional[Dict[str, Any]] = None,
+    stage2: Optional[Dict[str, Any]] = None,
+    stage3: Optional[Dict[str, Any]] = None,
+    stage4: Optional[Dict[str, Any]] = None,
+    stage5: Optional[Dict[str, Any]] = None,
+    hard_metrics: Optional[Dict[str, Any]] = None,
+    cand_log: str = "",
+    thresholds: Optional[StockParity5Thresholds] = None,
+    require_ois_closed_loop: bool = False,
+    require_hard_metrics: bool = False,
+) -> Dict[str, Any]:
+    """Execute CAMERA_STOCK_PARITY_RULES.md 5-Stage White-Box Diff + Mandatory USED_STOCK_SO Fail-Closed Gate (`nx789j.cam.parity5.v1`)."""
+    m = dict(manifest or {})
+    thr = thresholds or StockParity5Thresholds()
+    s1 = dict(stage1 if stage1 is not None else (m.get("stage1") or {}))
+    s2 = dict(stage2 if stage2 is not None else (m.get("stage2") or {}))
+    s3 = dict(stage3 if stage3 is not None else (m.get("stage3") or {}))
+    s4 = dict(stage4 if stage4 is not None else (m.get("stage4") or {}))
+    s5 = dict(stage5 if stage5 is not None else (m.get("stage5") or {}))
+    hm_in = dict(hard_metrics if hard_metrics is not None else (m.get("hard_metrics") or {}))
+    log_txt = cand_log or str(m.get("cand_log") or "")
+    strict_ois = bool(require_ois_closed_loop or m.get("require_ois_closed_loop", False))
+    strict_hm = bool(require_hard_metrics or m.get("require_hard_metrics", False))
+
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+    warnings: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str, stage_list: Optional[List[str]] = None) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            msg = f"{name}: {detail}"
+            failures.append(msg)
+            if stage_list is not None:
+                stage_list.append(msg)
+
+    # ---- Stage 1: Capture, Exposure Shadow Delay & OIS ----
+    s1_cand = dict(s1.get("cand") if isinstance(s1.get("cand"), dict) else s1)
+    s1_ref = dict(s1.get("ref") or {}) if isinstance(s1.get("ref"), dict) else {}
+    s1_fails: List[str] = []
+    s1_warns: List[str] = []
+
+    sensor_id = s1_cand.get("sensor", s1_cand.get("live_sensor", "ov50e40"))
+    exp_expected = expected_exp_delay_for_sensor(sensor_id)
+    exp_actual = s1_cand.get("exp_delay")
+    if exp_expected is not None and exp_actual is not None:
+        _chk(
+            "stage1_exp_delay_calibrated",
+            int(exp_actual) == exp_expected,
+            f"sensor={sensor_id} exp_delay={exp_actual} (expected N+{exp_expected})",
+            s1_fails,
+        )
+    elif exp_expected is not None:
+        _chk("stage1_exp_delay_calibrated", False, f"sensor={sensor_id} exp_delay=MISSING (expected N+{exp_expected})", s1_fails)
+
+    ois_mode = s1_cand.get("ois_mode")
+    ois_flagged = False
+    if _is_main_rear_sensor(sensor_id) and ois_mode is not None and int(ois_mode) == 0:
+        ois_flagged = True
+        wmsg = f"stage1_ois_mode_zero_flagged: sensor={sensor_id} ois_mode=0 (Iron Law 2: main OIS loop unclosed)"
+        warnings.append(wmsg)
+        s1_warns.append(wmsg)
+        if strict_ois:
+            _chk("stage1_ois_closed_loop", False, f"sensor={sensor_id} ois_mode=0 (strict OIS required)", s1_fails)
+        else:
+            _chk("stage1_ois_telemetry_recorded", True, f"sensor={sensor_id} ois_mode=0 [FLAGGED]", s1_fails)
+    elif ois_mode is not None:
+        _chk("stage1_ois_closed_loop", int(ois_mode) > 0 or not _is_main_rear_sensor(sensor_id), f"sensor={sensor_id} ois_mode={ois_mode}", s1_fails)
+
+    live_err = int(s1_cand.get("live_err") or 0)
+    pd_err = int(s1_cand.get("pd_err") or 0)
+    dma_held = int(s1_cand.get("dma_held") or 0)
+    ips_crashes = int(s1_cand.get("ips_crashes") or s1_cand.get("crashes") or 0)
+    _chk(
+        "stage1_zero_capture_errors_and_crashes",
+        live_err == 0 and pd_err == 0 and ips_crashes == 0 and (dma_held == 0 or int(s1_cand.get("live_on") or 0) == 1),
+        f"live_err={live_err} pd_err={pd_err} dma_held={dma_held} ips={ips_crashes}",
+        s1_fails,
+    )
+
+    s1_ref_diffs: Dict[str, Any] = {}
+    if s1_ref:
+        bad_s1: List[str] = []
+        for k in ("et_ms", "iso", "analog_gain", "frame_exp_ratio"):
+            rv = _as_float(s1_ref.get(k))
+            cv = _as_float(s1_cand.get(k))
+            if rv is not None and cv is not None:
+                d_pct = _rel_diff_pct(rv, cv)
+                s1_ref_diffs[k] = {"ref": rv, "cand": cv, "rel_err_pct": round(d_pct, 3)}
+                if d_pct > thr.max_stage1_exp_rel_err_pct:
+                    bad_s1.append(f"{k}:{rv}->{cv}({d_pct:.2f}%)")
+        if s1_ref.get("vcm_dac") is not None and s1_cand.get("vcm_dac") is not None:
+            dvcm = abs(int(s1_cand["vcm_dac"]) - int(s1_ref["vcm_dac"]))
+            s1_ref_diffs["vcm_dac"] = {"ref": int(s1_ref["vcm_dac"]), "cand": int(s1_cand["vcm_dac"]), "delta": dvcm}
+            if dvcm > thr.max_stage1_vcm_dac_delta:
+                bad_s1.append(f"vcm_dac:{s1_ref['vcm_dac']}->{s1_cand['vcm_dac']}(d={dvcm})")
+        if s1_ref_diffs:
+            _chk("stage1_capture_parity_vs_stock", len(bad_s1) == 0, f"diffs={bad_s1}" if bad_s1 else f"matched={list(s1_ref_diffs.keys())}", s1_fails)
+
+    stage1_rep = {
+        "pass": len(s1_fails) == 0,
+        "sensor": sensor_id,
+        "exp_delay": exp_actual,
+        "expected_exp_delay": exp_expected,
+        "ois_mode": ois_mode,
+        "ois_flagged": ois_flagged,
+        "live_frames": s1_cand.get("live_frames"),
+        "pd_frames": s1_cand.get("pd_frames"),
+        "ref_diffs": s1_ref_diffs,
+        "warnings": s1_warns,
+        "failures": s1_fails,
+    }
+
+    # ---- Stage 2: Stock 3A Parity (R/B gains, CCT, ADRC < 1.0%) ----
+    s2_ref = dict(s2.get("ref") or {}) if isinstance(s2.get("ref"), dict) else {}
+    s2_cand = dict(s2.get("cand") or {}) if isinstance(s2.get("cand"), dict) else {}
+    s2_fails: List[str] = []
+    s2_diffs: Dict[str, Any] = {}
+    s2_over: List[str] = []
+    for key in ("r_gain", "b_gain", "cct", "adrc"):
+        rv = _as_float(s2_ref.get(key))
+        cv = _as_float(s2_cand.get(key))
+        if rv is None and cv is None:
+            continue
+        if rv is None or cv is None:
+            s2_over.append(f"{key}:missing(ref={rv},cand={cv})")
+            continue
+        err_pct = _rel_diff_pct(rv, cv)
+        s2_diffs[key] = {"ref": rv, "cand": cv, "rel_err_pct": round(err_pct, 4)}
+        if err_pct >= thr.max_3a_rel_err_pct:
+            s2_over.append(f"{key}:{rv}->{cv}({err_pct:.3f}%>={thr.max_3a_rel_err_pct:.2f}%)")
+    if isinstance(s2_ref.get("ccm"), list) and isinstance(s2_cand.get("ccm"), list):
+        r_ccm = [float(v) for v in s2_ref["ccm"]]
+        c_ccm = [float(v) for v in s2_cand["ccm"]]
+        if len(r_ccm) == len(c_ccm) and len(r_ccm) > 0:
+            max_abs = max(abs(a - b) for a, b in zip(r_ccm, c_ccm))
+            s2_diffs["ccm_max_abs_err"] = round(max_abs, 4)
+            if max_abs > 0.02:
+                s2_over.append(f"ccm_max_abs={max_abs:.4f}(>0.02)")
+        else:
+            s2_over.append(f"ccm_len_mismatch({len(r_ccm)}!={len(c_ccm)})")
+    if not s2_diffs and not s2_over:
+        _chk("stage2_stock_3a_within_1pct", False, "no 3A R/B/CCT/ADRC comparison metrics provided", s2_fails)
+    else:
+        _chk(
+            "stage2_stock_3a_within_1pct",
+            len(s2_over) == 0,
+            f"drifts={s2_over}" if s2_over else ", ".join(f"{k}={v['rel_err_pct']:.3f}%" for k, v in s2_diffs.items() if isinstance(v, dict)),
+            s2_fails,
+        )
+    stage2_rep = {"pass": len(s2_fails) == 0, "diffs": s2_diffs, "failures": s2_fails}
+
+    # ---- Stage 3: M3 Multi-Frame Fusion — MANDATORY USED_STOCK_SO (0x08) == 1 FAIL-CLOSED ----
+    s3_cand = dict(s3.get("cand") if isinstance(s3.get("cand"), dict) else s3)
+    s3_ref = dict(s3.get("ref") or {}) if isinstance(s3.get("ref"), dict) else {}
+    s3_fails: List[str] = []
+    m3_log = parse_m3_stock_so_log(log_txt) if log_txt else None
+
+    resp_flags = s3_cand.get("resp_flags")
+    if isinstance(resp_flags, str):
+        try:
+            resp_flags = int(resp_flags, 0)
+        except ValueError:
+            resp_flags = None
+    flag_bit_set = (int(resp_flags) & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0 if isinstance(resp_flags, int) else None
+
+    raw_used = s3_cand.get("used_stock_so")
+    if raw_used is None and flag_bit_set is not None:
+        used_stock_so_val: Optional[int] = 1 if flag_bit_set else 0
+    elif raw_used is None and m3_log is not None and m3_log["m3_mf_events"] > 0:
+        used_stock_so_val = 1 if m3_log["used_stock_so_enforced"] else 0
+    elif raw_used is None:
+        used_stock_so_val = None
+    else:
+        used_stock_so_val = 1 if bool(int(raw_used)) else 0
+
+    ocl_fallback = bool(s3_cand.get("ocl_fallback") or s3_cand.get("silent_downgrade") or (isinstance(resp_flags, int) and (resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_OCL) != 0 and not flag_bit_set))
+    log_bypass = bool(m3_log is not None and not m3_log["used_stock_so_enforced"])
+    stock_so_rc = s3_cand.get("stock_so_rc")
+    mfnr_init_rc = s3_cand.get("mfnr_init_rc")
+    rc_bad = (stock_so_rc is not None and int(stock_so_rc) != 0) or (mfnr_init_rc is not None and int(mfnr_init_rc) != 0)
+
+    stock_so_enforced = bool(
+        used_stock_so_val == 1
+        and (flag_bit_set is not False)
+        and (not ocl_fallback)
+        and (not log_bypass)
+        and (not rc_bad)
+    )
+    _chk(
+        "stage3_used_stock_so_fail_closed",
+        stock_so_enforced,
+        f"USED_STOCK_SO={used_stock_so_val} resp_flags={hex(resp_flags) if isinstance(resp_flags, int) else None} "
+        f"bit0x08={flag_bit_set} ocl_fallback={ocl_fallback} log_bypass={log_bypass} "
+        f"stock_so_rc={stock_so_rc} mfnr_init_rc={mfnr_init_rc}",
+        s3_fails,
+    )
+
+    # Jetsam peak RSS < 368 MiB & zero SVM leak
+    peak_rss_mb = _as_float(s3_cand.get("peak_rss_mb"))
+    if peak_rss_mb is None and s3_cand.get("peak_rss_kb") is not None:
+        rkb = _as_float(s3_cand.get("peak_rss_kb"))
+        peak_rss_mb = (rkb / 1024.0) if rkb is not None else None
+    if peak_rss_mb is None and m3_log is not None:
+        peak_rss_mb = m3_log["peak_rss_mb"]
+    if peak_rss_mb is not None:
+        _chk(
+            "stage3_cam3ad_jetsam_under_368mb",
+            0.0 <= peak_rss_mb < thr.max_jetsam_rss_mb,
+            f"peak_rss={peak_rss_mb:.2f}MiB (need < {thr.max_jetsam_rss_mb:.1f}MiB)",
+            s3_fails,
+        )
+    svm_live_kb = s3_cand.get("svm_live_kb")
+    if svm_live_kb is not None:
+        _chk("stage3_zero_svm_leak", int(svm_live_kb) == 0, f"svm_live_kb={svm_live_kb}", s3_fails)
+
+    s3_pre_m4_diffs: Dict[str, Any] = {}
+    if s3_ref:
+        bad_s3: List[str] = []
+        r_hl = _as_float(s3_ref.get("hl_clip_pct"))
+        c_hl = _as_float(s3_cand.get("hl_clip_pct"))
+        if r_hl is not None and c_hl is not None:
+            d_hl = abs(c_hl - r_hl)
+            s3_pre_m4_diffs["hl_clip_pct"] = {"ref": r_hl, "cand": c_hl, "diff_pct": round(d_hl, 3)}
+            if d_hl >= thr.max_stage3_hl_clip_delta_pct:
+                bad_s3.append(f"hl_clip:{r_hl:.2f}%->{c_hl:.2f}%(d={d_hl:.2f}%)")
+        for pk in ("p99_9", "p99_99"):
+            rp = _as_float(s3_ref.get(pk))
+            cp = _as_float(s3_cand.get(pk))
+            if rp is not None and cp is not None:
+                pe = _rel_diff_pct(rp, cp)
+                s3_pre_m4_diffs[pk] = {"ref": rp, "cand": cp, "rel_err_pct": round(pe, 3)}
+                if pe > thr.max_stage3_peak_rel_err_pct:
+                    bad_s3.append(f"{pk}:{rp}->{cp}({pe:.2f}%)")
+        if s3_pre_m4_diffs:
+            _chk("stage3_pre_m4_histogram_parity", len(bad_s3) == 0, f"diffs={bad_s3}" if bad_s3 else "pre-M4 peaks within tolerance", s3_fails)
+
+    stage3_rep = {
+        "pass": len(s3_fails) == 0,
+        "used_stock_so": used_stock_so_val,
+        "used_stock_so_enforced": stock_so_enforced,
+        "resp_flags": hex(resp_flags) if isinstance(resp_flags, int) else None,
+        "peak_rss_mb": round(peak_rss_mb, 2) if peak_rss_mb is not None else None,
+        "pre_m4_diffs": s3_pre_m4_diffs,
+        "log_summary": m3_log,
+        "failures": s3_fails,
+    }
+
+    # ---- Stage 4: M4 OFE + IPE Parameter Pack Diff ----
+    s4_ref = dict(s4.get("ref") or {}) if isinstance(s4.get("ref"), dict) else {}
+    s4_cand = dict(s4.get("cand") or {}) if isinstance(s4.get("cand"), dict) else {}
+    s4_fails: List[str] = []
+    s4_mismatches: List[str] = []
+    s4_checked = [0]
+    if s4_ref and s4_cand:
+        _diff_m4_param_tree(s4_ref, s4_cand, "", thr.max_stage4_param_rel_err_pct, s4_mismatches, s4_checked)
+        _chk(
+            "stage4_m4_ofe_ipe_param_pack_parity",
+            len(s4_mismatches) == 0 and s4_checked[0] > 0,
+            f"checked={s4_checked[0]} mismatches={s4_mismatches[:6]}" if s4_mismatches else f"checked={s4_checked[0]} fields 100% within tolerance",
+            s4_fails,
+        )
+    else:
+        _chk("stage4_m4_ofe_ipe_param_pack_parity", False, "missing ref/cand M4 OFE+IPE parameter pack", s4_fails)
+    stage4_rep = {
+        "pass": len(s4_fails) == 0,
+        "fields_checked": s4_checked[0],
+        "mismatches": s4_mismatches,
+        "failures": s4_fails,
+    }
+
+    # ---- Stage 5: Encoding, Display P3 Color Space & EXIF Completeness ----
+    s5_cand = dict(s5.get("cand") if isinstance(s5.get("cand"), dict) else s5)
+    s5_ref = dict(s5.get("ref") or {}) if isinstance(s5.get("ref"), dict) else {}
+    s5_fails: List[str] = []
+    exif_audit_res: Optional[Dict[str, Any]] = None
+    if isinstance(s5_cand.get("exif_audit"), dict):
+        exif_audit_res = dict(s5_cand["exif_audit"])
+    elif isinstance(s5_cand.get("exif"), dict):
+        cp_name = s5_cand.get("color_profile")
+        is_p3 = bool(s5_cand.get("is_display_p3")) if s5_cand.get("is_display_p3") is not None else (
+            "display p3" in str(cp_name or "").lower() or "dci-p3" in str(cp_name or "").lower()
+        )
+        exif_audit_res = _audit_exif_dict(
+            s5_cand["exif"],
+            {"present": bool(cp_name) or is_p3, "name": cp_name or ("Display P3" if is_p3 else None), "is_display_p3": is_p3, "size_bytes": 0, "source": "stage5"},
+            filename=str(s5_cand.get("filename") or "cand.heic"),
+            require_p3=True,
+            expect_lens=s5_cand.get("expect_lens"),
+        )
+
+    is_p3_ok = bool(exif_audit_res.get("is_display_p3")) if exif_audit_res is not None else bool(s5_cand.get("is_display_p3"))
+    _chk(
+        "stage5_display_p3_color_profile",
+        is_p3_ok,
+        f"is_display_p3={is_p3_ok} profile={exif_audit_res.get('color_profile') if exif_audit_res else s5_cand.get('color_profile')}",
+        s5_fails,
+    )
+    if exif_audit_res is not None:
+        _chk(
+            "stage5_exif_completeness",
+            bool(exif_audit_res.get("overall_pass")),
+            f"score={exif_audit_res.get('exif_score_10')}/10 failures={exif_audit_res.get('failures')}",
+            s5_fails,
+        )
+    if s5_ref.get("color_matrix") and s5_cand.get("color_matrix"):
+        _chk(
+            "stage5_color_matrix_match",
+            str(s5_ref["color_matrix"]).strip().lower() == str(s5_cand["color_matrix"]).strip().lower(),
+            f"ref={s5_ref['color_matrix']} cand={s5_cand['color_matrix']}",
+            s5_fails,
+        )
+    if s5_ref.get("codec") and s5_cand.get("codec"):
+        _chk(
+            "stage5_codec_match",
+            str(s5_ref["codec"]).strip().lower() == str(s5_cand["codec"]).strip().lower(),
+            f"ref={s5_ref['codec']} cand={s5_cand['codec']}",
+            s5_fails,
+        )
+    stage5_rep = {
+        "pass": len(s5_fails) == 0,
+        "is_display_p3": is_p3_ok,
+        "exif_audit": exif_audit_res,
+        "failures": s5_fails,
+    }
+
+    # ---- Objective Hard Metric Gates (if supplied or required) ----
+    hard_rep: Optional[Dict[str, Any]] = None
+    if hm_in or strict_hm:
+        hard_rep = evaluate_hard_parity_gates(
+            hm_in,
+            thresholds=thr,
+            cam3ad_peak_rss_mb=peak_rss_mb,
+            require_all=strict_hm,
+        )
+        for hc in hard_rep["checks"]:
+            checks.append(hc)
+            if not hc["pass"]:
+                failures.append(f"{hc['name']}: {hc['detail']}")
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    overall_pass = (failed == 0) and stock_so_enforced
+    return {
+        "schema": PARITY5_SCHEMA,
+        "readonly": True,
+        "mode": "parity-5stage",
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "stock_so_enforced": stock_so_enforced,
+        "used_stock_so": used_stock_so_val,
+        "ois_flagged": ois_flagged,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "warnings": warnings,
+        "failures": failures,
+        "checks": checks,
+        "stages": {
+            "stage1": stage1_rep,
+            "stage2": stage2_rep,
+            "stage3": stage3_rep,
+            "stage4": stage4_rep,
+            "stage5": stage5_rep,
+        },
+        "hard_metrics": hard_rep,
+        "thresholds": asdict(thr),
+    }
+
+
+def format_stock_parity_5stage_markdown(rep: Dict[str, Any]) -> str:
+    """Format 5-Stage Stock-Parity white-box diff verdict as concise Markdown."""
+    verdict = str(rep.get("verdict") or "FAIL")
+    st = rep.get("stages") or {}
+    lines = [
+        f"### Camera Stock-Parity 5-Stage White-Box Diff — **{verdict}** "
+        f"(`checks={rep.get('checks_passed', 0)}/{rep.get('checks_passed', 0) + rep.get('checks_failed', 0)}`, "
+        f"`USED_STOCK_SO={rep.get('used_stock_so')}`, `OIS_FLAGGED={rep.get('ois_flagged')}`)",
+        "| Stage | Domain | Verdict | Key Telemetry / Diff |",
+        "| :---: | --- | :---: | --- |",
+    ]
+    stage_labels = [
+        ("stage1", "Capture / exp_delay / OIS"),
+        ("stage2", "Stock 3A (R/B/CCT/ADRC <1%)"),
+        ("stage3", "M3 Multi-Frame (USED_STOCK_SO=1 / Jetsam)"),
+        ("stage4", "M4 OFE+IPE Param Pack"),
+        ("stage5", "Encoding / Display P3 / EXIF"),
+    ]
+    for sk, sname in stage_labels:
+        sd = st.get(sk) or {}
+        sp = "**PASS**" if sd.get("pass") else "**FAIL**"
+        if sk == "stage1":
+            det = f"sensor={sd.get('sensor')}, exp_delay={sd.get('exp_delay')}/{sd.get('expected_exp_delay')}, ois_mode={sd.get('ois_mode')}{' [FLAGGED]' if sd.get('ois_flagged') else ''}"
+        elif sk == "stage2":
+            diffs = sd.get("diffs") or {}
+            det = ", ".join(f"{k}:{v['rel_err_pct']:.2f}%" for k, v in diffs.items() if isinstance(v, dict)) or "no 3A diffs"
+        elif sk == "stage3":
+            det = f"USED_STOCK_SO={sd.get('used_stock_so')}, flags={sd.get('resp_flags')}, rss={sd.get('peak_rss_mb')}MiB"
+        elif sk == "stage4":
+            det = f"fields={sd.get('fields_checked', 0)}, mismatches={len(sd.get('mismatches') or [])}"
+        else:
+            det = f"P3={sd.get('is_display_p3')}, failures={len(sd.get('failures') or [])}"
+        lines.append(f"| `{sk}` | {sname} | {sp} | {det} |")
+    if rep.get("warnings"):
+        lines.append("")
+        lines.append("**Warnings**: " + "; ".join(f"`{w}`" for w in rep["warnings"]))
+    if rep.get("failures"):
+        lines.append("")
+        lines.append("**Blocking Failures**: " + "; ".join(f"`{f}`" for f in rep["failures"]))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Full Single-Photo Metric Extraction & Parity Scoring
 # ---------------------------------------------------------------------------
 
@@ -755,6 +2193,16 @@ class PhotoMetrics:
     parity_score_10: Optional[float] = None
     color_profile: Optional[str] = None
     is_display_p3: Optional[bool] = None
+    # Wave 40 Stock-Parity hard objective metrics (populated when reference is supplied)
+    ssim: Optional[float] = None
+    delta_e00_neutral: Optional[float] = None
+    delta_e00_shadow: Optional[float] = None
+    white_text_clip_253_pct: Optional[float] = None
+    white_text_clip_diff_pct: Optional[float] = None
+    stroke_contrast: Optional[float] = None
+    stroke_contrast_ratio: Optional[float] = None
+    sharpness_ratio_vs_ref: Optional[float] = None
+    dark_noise_ratio_vs_ref: Optional[float] = None
 
 
 def analyze_photo(
@@ -977,6 +2425,47 @@ def score_against_reference(
     }
     cand.parity_subscores = subs
     cand.parity_score_10 = round(sum(subs.values()) / float(len(subs)), 2)
+
+    # Wave 40 Stock-Parity objective hard metrics (SSIM, CIEDE2000, white-text ROI clip & stroke contrast)
+    cand.sharpness_ratio_vs_ref = round(
+        (cand.mtf50_center / ref.mtf50_center) if ref.mtf50_center > 1e-4 else (
+            (cand.tenengrad_center / ref.tenengrad_center) if ref.tenengrad_center > 1e-4 else 1.0
+        ),
+        4,
+    )
+    if ref.noise_sigma_y_dark <= 1e-6 and cand.noise_sigma_y_dark <= 1e-6:
+        cand.dark_noise_ratio_vs_ref = 1.0
+    else:
+        cand.dark_noise_ratio_vs_ref = round(
+            cand.noise_sigma_y_dark / max(ref.noise_sigma_y_dark, 0.25), 4
+        )
+    if is_self:
+        wt_self = measure_white_text_roi_metrics(ref_rgb, ref_rgb)
+        cand.ssim = 1.0
+        cand.delta_e00_neutral = 0.0
+        cand.delta_e00_shadow = 0.0
+        cand.white_text_clip_253_pct = wt_self["clip_253_cand_pct"]
+        cand.white_text_clip_diff_pct = 0.0
+        cand.stroke_contrast = wt_self["stroke_contrast_cand"]
+        cand.stroke_contrast_ratio = 1.0
+    else:
+        r_ov, c_ov = _extract_registered_overlap(
+            ref_rgb,
+            cand_rgb,
+            shift_y=int(round(cand.align_shift_y_px or 0.0)) if cand.align_registered else 0,
+            shift_x=int(round(cand.align_shift_x_px or 0.0)) if cand.align_registered else 0,
+        )
+        ry_ov, _, _ = rgb_to_ycbcr_bt601(r_ov)
+        cy_ov, _, _ = rgb_to_ycbcr_bt601(c_ov)
+        cand.ssim = round(compute_ssim(ry_ov, cy_ov), 4)
+        de_info = measure_neutral_and_shadow_delta_e00(r_ov, c_ov)
+        cand.delta_e00_neutral = de_info["delta_e00_neutral"]
+        cand.delta_e00_shadow = de_info["delta_e00_shadow"]
+        wt_info = measure_white_text_roi_metrics(r_ov, c_ov)
+        cand.white_text_clip_253_pct = wt_info["clip_253_cand_pct"]
+        cand.white_text_clip_diff_pct = wt_info["white_text_clip_diff_pct"]
+        cand.stroke_contrast = wt_info["stroke_contrast_cand"]
+        cand.stroke_contrast_ratio = wt_info["stroke_contrast_ratio"]
     return cand
 
 
@@ -1314,6 +2803,8 @@ def _evaluate_sample_diff(
     base: Dict[str, Any],
     cand: Dict[str, Any],
     thr: RegressionThresholds,
+    stock_parity_gates: bool = False,
+    parity_thr: Optional[StockParity5Thresholds] = None,
 ) -> Dict[str, Any]:
     """Compare one candidate sample dict against a baseline sample dict."""
     b_dev = float(base.get("delta_ev_lin_mean") or 0.0)
@@ -1408,8 +2899,15 @@ def _evaluate_sample_diff(
     elif par_delta > 0.25:
         improvements.append(f"PARITY({b_par:.2f}->{c_par:.2f})")
 
+    # 8. Optional Wave 40 Stock-Parity hard quantitative gates (SSIM, dE00, white-text ROI, stroke contrast, sharpness, dark noise, Jetsam)
+    hard_gate_res: Optional[Dict[str, Any]] = None
+    if stock_parity_gates:
+        hard_gate_res = evaluate_hard_parity_gates(cand, thresholds=parity_thr)
+        for hf in hard_gate_res["failures"]:
+            failures.append(f"HARD_PARITY_{hf}")
+
     status = "FAIL" if failures else ("WARN" if warnings else "PASS")
-    return {
+    row_out: Dict[str, Any] = {
         "scene": scene_name,
         "base_label": base.get("label", ""),
         "cand_label": cand.get("label", ""),
@@ -1431,6 +2929,9 @@ def _evaluate_sample_diff(
             "parity_score_10": [round(b_par, 2), round(c_par, 2), round(par_delta, 2)],
         },
     }
+    if hard_gate_res is not None:
+        row_out["hard_parity_gates"] = hard_gate_res
+    return row_out
 
 
 _EXIF_TRACKED_FIELDS = (
@@ -1629,6 +3130,8 @@ def compare_reports(
     expect_lens: Optional[str] = None,
     base_exif_payload: Optional[Dict[str, Any]] = None,
     cand_exif_payload: Optional[Dict[str, Any]] = None,
+    stock_parity_gates: bool = False,
+    parity_thresholds: Optional[StockParity5Thresholds] = None,
 ) -> Dict[str, Any]:
     """Compare candidate eval_iq JSON report against baseline JSON report (with optional EXIF/P3 regression audit)."""
     thr = thresholds or RegressionThresholds()
@@ -1675,7 +3178,14 @@ def compare_reports(
                 sample_pairs.append((next(iter(b_map.values())), next(iter(c_map.values()))))
 
         for bs, cs in sample_pairs:
-            row = _evaluate_sample_diff(sname, bs, cs, thr)
+            row = _evaluate_sample_diff(
+                sname,
+                bs,
+                cs,
+                thr,
+                stock_parity_gates=stock_parity_gates,
+                parity_thr=parity_thresholds,
+            )
             if exif_audit:
                 b_ex = _resolve_sample_exif_audit(bs, require_p3=False, expect_lens=None, precomputed_exif=b_exif_top)
                 c_ex = _resolve_sample_exif_audit(cs, require_p3=require_p3, expect_lens=expect_lens, precomputed_exif=c_exif_top)
@@ -4077,6 +5587,18 @@ def parse_nx789j_cam_log(log_text: str) -> Dict[str, Any]:
     zoom_nr_skip = _ints(r"\bzoom_nr_skip[=:\s]+(\d+)\b")
     av_resync = _ints(r"\bav_resync[=:\s]+(\d+)\b")
     hdr_drops = _ints(r"\bhdr_drops[=:\s]+(\d+)\b")
+    exp_delay_vals = _ints(r"\bexp_delay[=:\s]+(\d+)\b")
+    ois_mode_vals = _ints(r"\bois_mode[=:\s]+(\d+)\b")
+    live_frames_vals = _ints(r"\blive_frames[=:\s]+(\d+)\b")
+    m3_stock = parse_m3_stock_so_log(log_text)
+    ois_zero_flagged = bool(
+        ois_mode_vals
+        and (0 in ois_mode_vals)
+        and (not live_frames_vals or max(live_frames_vals) > 0)
+    )
+    jetsam_over_368mb = bool(
+        m3_stock["peak_rss_kb"] is not None and m3_stock["peak_rss_kb"] >= JETSAM_PEAK_CEILING_KB
+    )
 
     return {
         "has_log": bool(log_text.strip()),
@@ -4089,8 +5611,8 @@ def parse_nx789j_cam_log(log_text: str) -> Dict[str, Any]:
         "af_dacs": af_dacs,
         "pd_confs": pd_confs,
         "spg4_tiers": sorted(set(spg4_tiers)),
-        "m4_ok": len(re.findall(r"(?:M4|SPG4|spectra-mfnr)[^\n]{0,40}(?:rc=0|\bok\b|done|5F)", log_text, re.I)),
-        "m3_active": len(re.findall(r"(?:M3|DeghostHDR|m3_m4|4N\+2S|3N\+2S)", log_text, re.I)),
+        "m4_ok": len(re.findall(r"(?:M4|SPG4|spectra-mfnr|spectra-m4)[^\n]{0,40}(?:rc=0|\bok\b|done|5F)", log_text, re.I)),
+        "m3_active": len(re.findall(r"(?:M3|M3_MF_STILL|spectra-m3|DeghostHDR|m3_m4|4N\+2S|3N\+2S)", log_text, re.I)),
         "sw_fallback": len(re.findall(r"(?:fallback|sw_isp|single[- ]frame fallback|M4 fail|M4 rc=-)", log_text, re.I)),
         "ccm_warn": len(re.findall(r"(?:CCM[^\n]{0,24}(?:identity|fallback|invalid)|Tintless232[^\n]{0,24}(?:mismatch|stale|err))", log_text, re.I)),
         "fsbp_af_err": len(re.findall(r"(?:fsbp_Autofocus[^\n]{0,60}(?:-12780|unexpected pixel format)|PF_BGRA[^\n]{0,30}err)", log_text, re.I)),
@@ -4105,6 +5627,15 @@ def parse_nx789j_cam_log(log_text: str) -> Dict[str, Any]:
         "zoom_nr_skip_max": max(zoom_nr_skip) if zoom_nr_skip else 0,
         "av_resync_max": max(av_resync) if av_resync else 0,
         "hdr_drops_max": max(hdr_drops) if hdr_drops else 0,
+        "exp_delay_vals": exp_delay_vals,
+        "ois_mode_vals": ois_mode_vals,
+        "ois_zero_flagged": ois_zero_flagged,
+        "used_stock_so_enforced": m3_stock["used_stock_so_enforced"],
+        "used_stock_so_ok_events": m3_stock["used_stock_so_ok_events"],
+        "used_stock_so_bypass_events": m3_stock["used_stock_so_bypass_events"],
+        "silent_downgrade_events": m3_stock["silent_downgrade_events"],
+        "cam3ad_peak_rss_kb": m3_stock["peak_rss_kb"],
+        "jetsam_over_368mb": jetsam_over_368mb,
     }
 
 
@@ -4199,7 +5730,7 @@ def correlate_triage_suspects(
             "remediation": remediation,
         })
 
-    # 1. P0 Hardware / Kernel / Crash Faults from log
+    # 1. P0 Hardware / Kernel / Crash Faults & Stock-First USED_STOCK_SO Violations from log
     if tel["crash_markers"] > 0 or tel["dcam_hw_err"] > 0:
         _add(
             "P0_CRITICAL",
@@ -4209,6 +5740,36 @@ def correlate_triage_suspects(
             f"dcam_hw_err={tel['dcam_hw_err']}, crash_markers={tel['crash_markers']}",
             "patches/xnu-12377/added/bsd/dev/redwood_dcam.c, userland/cam3ad/cam3ad_main.c",
             "Inspect CrashReporter .ips & dmesg for ICP timeout / SMMU fault / park_m4_warm shm lifecycle before tuning IQ.",
+        )
+    if not tel["used_stock_so_enforced"]:
+        _add(
+            "P0_CRITICAL",
+            0.99,
+            "STOCK_SO_BYPASSED_OR_SILENT_DOWNGRADE",
+            "M3 Multi-Frame Stock libmfnr_network.so (Iron Law 1)",
+            f"used_stock_so_bypass={tel['used_stock_so_bypass_events']}, silent_downgrade={tel['silent_downgrade_events']}, ok={tel['used_stock_so_ok_events']}",
+            "userland/cam3ad/cam3ad_m3_m4_fusion.c, userland/cam3ad/cam3ad_mfnr_network.c, userland/camera_isp_spectra.c",
+            "Restore genuine Stock libmfnr_network.so execution (USED_STOCK_SO 0x08 == 1); fix bionic/OpenCL/TFLite shim rather than falling back to custom C.",
+        )
+    if tel["jetsam_over_368mb"]:
+        _add(
+            "P1_HIGH",
+            0.96,
+            "CAM3AD_JETSAM_OVER_368MB",
+            "cam3ad Jetsam Memory Budget (Iron Law 4)",
+            f"cam3ad_peak_rss_kb={tel['cam3ad_peak_rss_kb']} (>= {JETSAM_PEAK_CEILING_KB} KB / 368 MiB)",
+            "userland/cam3ad/cam3ad_m3_m4_fusion.c, userland/cam3ad/cam3ad_main.c",
+            "Keep cam3ad peak RSS < 368 MiB (park M4 warm session / purge SHM / cap burst N safely).",
+        )
+    if tel["ois_zero_flagged"]:
+        _add(
+            "P1_HIGH",
+            0.90,
+            "OIS_DISABLED_OIS_MODE_ZERO",
+            "Main Sensor DW9784 OIS Closed-Loop (Iron Law 2)",
+            f"ois_mode_vals={tel['ois_mode_vals']} (ois_mode=0 detected with live frames)",
+            "patches/xnu-12377/added/bsd/dev/hakios_dada_camera.c",
+            "Enable DW9784 OIS closed-loop stabilization instead of running handheld multi-frame captures at ois_mode=0.",
         )
 
     # 2. Still-photo IQ defects correlated with AEC/ADRC/M3/M4/AF/CCM telemetry
@@ -5199,6 +6760,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="Automated multi-scene Camera IQ evaluation, MultiCam, Video, Portrait, RAW Calibration, Triage, Dashboard, Trend Ledger & blind-audit suite"
     )
     ap.add_argument(
+        "--parity-5stage",
+        type=pathlib.Path,
+        metavar="MANIFEST_JSON",
+        help="Run CAMERA_STOCK_PARITY_RULES.md 5-Stage White-Box Diff + mandatory USED_STOCK_SO (0x08) fail-closed gate (nx789j.cam.parity5.v1)",
+    )
+    ap.add_argument("--require-ois-closed-loop", action="store_true", help="Treat main-sensor ois_mode=0 as hard FAIL in --parity-5stage (default: flagged warning)")
+    ap.add_argument("--require-hard-metrics", action="store_true", help="Require all 7 objective hard metrics (SSIM/dE00/white-text/stroke/sharpness/noise/Jetsam) in --parity-5stage")
+    ap.add_argument("--stock-parity-gates", action="store_true", help="Enforce Stock-Parity hard metric gates in --compare")
+    ap.add_argument(
         "--exif-audit",
         nargs="*",
         default=None,
@@ -5364,6 +6934,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop square size in pixels (default: 512)")
     ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind sample order")
     args = ap.parse_args(argv)
+
+    if args.parity_5stage:
+        p5_manifest = json.loads(args.parity_5stage.read_text(encoding="utf-8"))
+        log_txt = args.triage_log.read_text(encoding="utf-8", errors="replace") if (args.triage_log and args.triage_log.exists()) else ""
+        p5_rep = evaluate_stock_parity_5stage(
+            p5_manifest,
+            cand_log=log_txt,
+            require_ois_closed_loop=args.require_ois_closed_loop,
+            require_hard_metrics=args.require_hard_metrics,
+        )
+        md = format_stock_parity_5stage_markdown(p5_rep)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md + "\n", encoding="utf-8", newline="\n")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(p5_rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+        if args.fail_on_regression and not p5_rep["overall_pass"]:
+            return 2
+        return 0
 
     if args.exif_audit is not None and not args.compare:
         if not args.exif_audit:
@@ -5640,6 +7231,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             expect_lens=args.expect_lens,
             base_exif_payload=base_ex_p,
             cand_exif_payload=cand_ex_p,
+            stock_parity_gates=args.stock_parity_gates,
         )
         md = format_compare_markdown(diff)
         print(md)

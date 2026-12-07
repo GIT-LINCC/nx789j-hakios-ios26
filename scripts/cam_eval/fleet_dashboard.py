@@ -68,6 +68,7 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.cam.verify.v1": ("cam_live", "Camera Live Daemon & dcam", 0),
     "nx789j.cam.series.v1": ("cam_series", "Camera Time-Series Anti-BlackScreen", 0),
     "nx789j.cam.serial.v1": ("cam_serial", "Camera COM6 Boot & Serial Log", 0),
+    "nx789j.cam.parity5.v1": ("cam_parity5", "Camera 5-Stage Stock-Parity Diff", 0),
     "nx789j.cam_video_arkit.verify.v1": ("cam_video_arkit", "Camera Video / HDR / ARKit Intrinsics", 1),
     "nx789j.cam_video_arkit.series.v1": ("cam_video_arkit_series", "Camera Video / ARKit Time-Series", 1),
     "nx789j.cam_video_arkit.serial.v1": ("cam_video_arkit_serial", "Camera Video / ARKit Serial Log", 1),
@@ -141,9 +142,35 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
         st = (obj.get("parsed") or {}).get("stats") or {}
         pg = (obj.get("parsed") or {}).get("ping") or {}
         cr = (obj.get("parsed") or {}).get("crashes") or []
+        parts = [
+            f"profile={obj.get('profile', 'any')}",
+            f"frames={st.get('live_frames', '-')}",
+            f"f3a={pg.get('f3a', '-')}",
+            f"live_err={st.get('live_err', '-')}",
+            f"crashes={len(cr)}",
+        ]
+        if st.get("exp_delay") is not None:
+            parts.append(f"exp_delay={st.get('exp_delay')}")
+        if st.get("ois_mode") is not None:
+            ois_s = f"{st.get('ois_mode')}{'[FLAGGED]' if obj.get('ois_flagged') else ''}"
+            parts.append(f"ois={ois_s}")
+        if obj.get("stock_so_enforced") is False:
+            parts.append("USED_STOCK_SO=0[BYPASS]")
+        return ", ".join(parts)
+    if schema == "nx789j.cam.parity5.v1":
+        if "scenarios" in obj and isinstance(obj.get("scenarios"), dict):
+            ng = obj.get("negative_guards") or {}
+            return (
+                f"mode={obj.get('mode', 'parity5-all')}, scenarios={len(obj['scenarios'])}, "
+                f"neg_caught={sum(1 for v in ng.values() if v == 'CAUGHT')}/{len(ng)}"
+            )
+        stages = obj.get("stages") if isinstance(obj.get("stages"), dict) else {}
+        sp = sum(1 for v in stages.values() if isinstance(v, dict) and v.get("pass"))
+        hm = (obj.get("hard_metrics") or {}).get("values") or {}
         return (
-            f"profile={obj.get('profile', 'any')}, frames={st.get('live_frames', '-')}, "
-            f"f3a={pg.get('f3a', '-')}, live_err={st.get('live_err', '-')}, crashes={len(cr)}"
+            f"stages={sp}/5, USED_STOCK_SO={obj.get('used_stock_so')}, "
+            f"ois_flagged={obj.get('ois_flagged', False)}, "
+            f"ssim={hm.get('ssim', '-')}, dE00={hm.get('delta_e00_max', '-')}"
         )
     if schema == "nx789j.cam.series.v1":
         if "scenarios" in obj and isinstance(obj.get("scenarios"), dict):
@@ -239,7 +266,7 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
         obj["checks_passed"] = 3 if obj["verdict"] == "PASS" else 0
         obj["checks_failed"] = 0 if obj["verdict"] == "PASS" else max(1, len(obj["failures"]))
 
-    if not (schema.startswith("nx789j.") and (".verify." in schema or ".series." in schema or ".serial." in schema)):
+    if not (schema.startswith("nx789j.") and (".verify." in schema or ".series." in schema or ".serial." in schema or ".parity5." in schema)):
         return None
     if schema == FLEET_SCHEMA:
         return None
@@ -331,6 +358,8 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
         safety_breaches.append("SHARED_POWER_RAIL_VIOLATION")
     if obj.get("gpu_fault_detected") is True or (isinstance(obj.get("gpu_faults"), int) and obj["gpu_faults"] > 0):
         safety_breaches.append("GPU_HARDWARE_FAULT")
+    if obj.get("stock_so_enforced") is False:
+        safety_breaches.append("STOCK_SO_BYPASS_VIOLATION")
     inv_err = obj.get("prime_inventory_failed", obj.get("inventory_failed", 0))
     if isinstance(inv_err, int) and inv_err > 0:
         status = "FAIL"
@@ -560,6 +589,8 @@ def normalize_subsystem_trend(obj: Dict[str, Any], source: str = "") -> Optional
         safety_breaches.append("SHARED_RAIL_MUTATION")
     if obj.get("tz_spi_touched") is True or obj.get("spi_touched") is True:
         safety_breaches.append("TZ_SPI_TOUCHED")
+    if obj.get("stock_so_enforced") is False:
+        safety_breaches.append("STOCK_SO_BYPASS_VIOLATION")
     if safety_breaches:
         ok = False
 
@@ -2683,6 +2714,18 @@ def _parse_accept_sysctl_blob(text: str) -> Dict[str, Any]:
     m = re.search(r"kern\.redwood\.battery_temperature_c:\s*(-?\d+(?:\.\d+)?)", text)
     if m:
         out["batt_temp_c"] = float(m.group(1))
+    m = re.search(r"\blive_frames=(\d+)", text)
+    if m:
+        out["cam_live_frames"] = int(m.group(1))
+    m = re.search(r"\bpd_frames=(\d+)", text)
+    if m:
+        out["cam_pd_frames"] = int(m.group(1))
+    m = re.search(r"\bexp_delay=(\d+)", text)
+    if m:
+        out["cam_exp_delay"] = int(m.group(1))
+    m = re.search(r"\bois_mode=(\d+)", text)
+    if m:
+        out["cam_ois_mode"] = int(m.group(1))
     return out
 
 
@@ -2818,6 +2861,16 @@ def extract_silicon_wave_snapshot(
                         sil["soc_temp_c"] = parsed["soc_temp_c"]
                     if "battery_current_ma" in parsed and sil.get("bright_batt_current_ma") is None:
                         sil["bright_batt_current_ma"] = parsed["battery_current_ma"]
+                for ck, cv in checks.items():
+                    txt = str(cv.get("out") or cv.get("stdout") or "") if isinstance(cv, dict) else (str(cv) if isinstance(cv, str) else "")
+                    if "live_frames=" not in txt:
+                        continue
+                    cparsed = _parse_accept_sysctl_blob(txt)
+                    for k in ("cam_live_frames", "cam_pd_frames", "cam_exp_delay", "cam_ois_mode"):
+                        if k in cparsed and sil.get(k) is None:
+                            sil[k] = cparsed[k]
+                    if sil.get("cam_ois_mode") == 0 and (sil.get("cam_live_frames") or 0) > 0:
+                        sil["cam_ois_flagged"] = True
         except Exception:
             pass
 
@@ -2873,6 +2926,21 @@ def extract_silicon_wave_snapshot(
                         sil["batt_temp_c"] = round(float(ft["batt_dc"]) / 10.0, 1)
                     if ft.get("duty") is not None:
                         sil["fan_duty"] = int(ft["duty"])
+                elif vsch == "nx789j.cam.verify.v1":
+                    cp = vo.get("parsed") if isinstance(vo.get("parsed"), dict) else {}
+                    cst = cp.get("stats") if isinstance(cp.get("stats"), dict) else {}
+                    if cst.get("live_frames") is not None:
+                        sil["cam_live_frames"] = int(cst["live_frames"])
+                    if cst.get("pd_frames") is not None:
+                        sil["cam_pd_frames"] = int(cst["pd_frames"])
+                    if cst.get("exp_delay") is not None:
+                        sil["cam_exp_delay"] = int(cst["exp_delay"])
+                    if cst.get("ois_mode") is not None:
+                        sil["cam_ois_mode"] = int(cst["ois_mode"])
+                    if "ois_flagged" in vo:
+                        sil["cam_ois_flagged"] = bool(vo["ois_flagged"])
+                    if "stock_so_enforced" in vo:
+                        sil["cam_used_stock_so"] = bool(vo["stock_so_enforced"])
                 archived_live_verdicts.append((vf.stem, vo))
 
         if archived_live_verdicts:
@@ -4039,76 +4107,6 @@ def _svg_fleet_trend_camera_parity(rows: Sequence[Dict[str, Any]]) -> str:
     return "\n".join(elems)
 
 
-def _svg_fleet_trend_silicon_boot_thermal(rows: Sequence[Dict[str, Any]]) -> str:
-    """Zero-CDN dual-axis inline SVG plotting Real-Silicon Cold Boot (s) & SoC Thermal (C) across waves."""
-    esc = lambda v: html.escape(str(v), quote=True)
-    has_boot = any(r.get("cold_boot_s") is not None for r in rows)
-    has_temp = any(r.get("soc_temp_c") is not None or r.get("com6_hottest_min_c") is not None for r in rows)
-    if not rows or (not has_boot and not has_temp):
-        return ""
-    w, h = 920, 220
-    pad_l, pad_r, pad_t, pad_b = 58, 56, 26, 44
-    pw = w - pad_l - pad_r
-    ph = h - pad_t - pad_b
-    n = len(rows)
-
-    boot_vals = [float(r["cold_boot_s"]) for r in rows if r.get("cold_boot_s") is not None]
-    temp_vals = [
-        float(v) for r in rows for v in (r.get("soc_temp_c"), r.get("com6_hottest_min_c")) if v is not None
-    ]
-    y_b_top = max(20.0, (max(boot_vals) * 1.15) if boot_vals else 100.0)
-    y_t_top = max(60.0, (max(temp_vals) * 1.15) if temp_vals else 90.0)
-
-    def _x(i: int) -> float:
-        return pad_l + (pw * 0.5 if n == 1 else (pw * i / float(n - 1)))
-
-    def _yb(val: float) -> float:
-        return pad_t + ph * (1.0 - max(0.0, min(1.0, val / y_b_top)))
-
-    def _yt(val: float) -> float:
-        return pad_t + ph * (1.0 - max(0.0, min(1.0, val / y_t_top)))
-
-    elems: List[str] = [
-        f"<svg viewBox='0 0 {w} {h}' style='width:100%;max-width:{w}px;height:auto;display:block;' role='img' aria-label='Real-silicon cold boot latency and thermal evolution'>",
-        f"<rect x='0' y='0' width='{w}' height='{h}' rx='8' fill='#0f172a'/>",
-    ]
-    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-        gy = pad_t + ph * (1.0 - frac)
-        elems.append(f"<line x1='{pad_l}' y1='{gy:.1f}' x2='{w - pad_r}' y2='{gy:.1f}' stroke='#1e293b' stroke-width='1'/>")
-        elems.append(f"<text x='{pad_l - 8}' y='{gy + 4:.1f}' fill='#f472b6' font-size='11' text-anchor='end'>{y_b_top * frac:.0f}s</text>")
-        elems.append(f"<text x='{w - pad_r + 8}' y='{gy + 4:.1f}' fill='#34d399' font-size='11' text-anchor='start'>{y_t_top * frac:.0f}C</text>")
-
-    pts_b = [(i, float(r["cold_boot_s"])) for i, r in enumerate(rows) if r.get("cold_boot_s") is not None]
-    pts_t = [(i, float(r["soc_temp_c"] if r.get("soc_temp_c") is not None else r["com6_hottest_min_c"])) for i, r in enumerate(rows) if (r.get("soc_temp_c") is not None or r.get("com6_hottest_min_c") is not None)]
-
-    if len(pts_b) >= 2:
-        poly_b = " ".join(f"{_x(i):.1f},{_yb(v):.1f}" for i, v in pts_b)
-        elems.append(f"<polyline fill='none' stroke='#f472b6' stroke-width='2.5' points='{poly_b}'/>")
-    if len(pts_t) >= 2:
-        poly_t = " ".join(f"{_x(i):.1f},{_yt(v):.1f}" for i, v in pts_t)
-        elems.append(f"<polyline fill='none' stroke='#34d399' stroke-width='2.5' stroke-dasharray='6,3' points='{poly_t}'/>")
-
-    for i, v in pts_b:
-        cx, cy = _x(i), _yb(v)
-        elems.append(f"<circle cx='{cx:.1f}' cy='{cy:.1f}' r='4.5' fill='#f472b6'/>")
-        elems.append(f"<text x='{cx:.1f}' y='{cy - 9:.1f}' fill='#fbcfe8' font-size='10.5' text-anchor='middle'>{v:.1f}s</text>")
-    for i, v in pts_t:
-        cx, cy = _x(i), _yt(v)
-        elems.append(f"<circle cx='{cx:.1f}' cy='{cy:.1f}' r='4.5' fill='#34d399'/>")
-        elems.append(f"<text x='{cx:.1f}' y='{cy + 14:.1f}' fill='#a7f3d0' font-size='10.5' text-anchor='middle'>{v:.1f}C</text>")
-
-    for i, r in enumerate(rows):
-        cx = _x(i)
-        lbl = str(r["wave"])
-        short_lbl = lbl if len(lbl) <= 14 else (lbl[:12] + "..")
-        elems.append(f"<text x='{cx:.1f}' y='{h - 12}' fill='#94a3b8' font-size='10.5' text-anchor='middle'>{esc(short_lbl)}</text>")
-
-    elems.append(f"<text x='{pad_l}' y='16' fill='#f472b6' font-size='11' font-weight='700'>&#9632; Cold Boot to COM7 (s, Left)</text>")
-    elems.append(f"<text x='{pad_l + 235}' y='16' fill='#34d399' font-size='11' font-weight='700'>&#9632; SoC Settled Thermal (C, Right)</text>")
-    elems.append("</svg>")
-    return "\n".join(elems)
-
-
 def _svg_fleet_trend_diffs_and_bundles(rows: Sequence[Dict[str, Any]]) -> str:
     """Zero-CDN inline SVG plotting Cross-Wave Diff Engines, Signed Bundle Audits & Multi-Wave Trend Gates."""
     esc = lambda v: html.escape(str(v), quote=True)
@@ -4188,76 +4186,6 @@ def _svg_fleet_trend_diffs_and_bundles(rows: Sequence[Dict[str, Any]]) -> str:
     elems.append(f"<text x='{pad_l + 205}' y='16' fill='#2dd4bf' font-size='11' font-weight='700'>&#9632; Signed Bundle Audits Passing</text>")
     if has_trends:
         elems.append(f"<text x='{pad_l + 440}' y='16' fill='#fb923c' font-size='11' font-weight='700'>&#9632; Multi-Wave Trend Gates Passing</text>")
-    elems.append("</svg>")
-    return "\n".join(elems)
-
-
-def _svg_fleet_trend_silicon_boot_thermal(rows: Sequence[Dict[str, Any]]) -> str:
-    """Zero-CDN dual-axis inline SVG plotting Real-Silicon Cold Boot (s) & SoC Thermal (C) across waves."""
-    esc = lambda v: html.escape(str(v), quote=True)
-    has_boot = any(r.get("cold_boot_s") is not None for r in rows)
-    has_temp = any(r.get("soc_temp_c") is not None or r.get("com6_hottest_min_c") is not None for r in rows)
-    if not rows or (not has_boot and not has_temp):
-        return ""
-    w, h = 920, 220
-    pad_l, pad_r, pad_t, pad_b = 58, 56, 26, 44
-    pw = w - pad_l - pad_r
-    ph = h - pad_t - pad_b
-    n = len(rows)
-
-    boot_vals = [float(r["cold_boot_s"]) for r in rows if r.get("cold_boot_s") is not None]
-    temp_vals = [
-        float(v) for r in rows for v in (r.get("soc_temp_c"), r.get("com6_hottest_min_c")) if v is not None
-    ]
-    y_b_top = max(20.0, (max(boot_vals) * 1.15) if boot_vals else 100.0)
-    y_t_top = max(60.0, (max(temp_vals) * 1.15) if temp_vals else 90.0)
-
-    def _x(i: int) -> float:
-        return pad_l + (pw * 0.5 if n == 1 else (pw * i / float(n - 1)))
-
-    def _yb(val: float) -> float:
-        return pad_t + ph * (1.0 - max(0.0, min(1.0, val / y_b_top)))
-
-    def _yt(val: float) -> float:
-        return pad_t + ph * (1.0 - max(0.0, min(1.0, val / y_t_top)))
-
-    elems: List[str] = [
-        f"<svg viewBox='0 0 {w} {h}' style='width:100%;max-width:{w}px;height:auto;display:block;' role='img' aria-label='Real-silicon cold boot latency and thermal evolution'>",
-        f"<rect x='0' y='0' width='{w}' height='{h}' rx='8' fill='#0f172a'/>",
-    ]
-    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-        gy = pad_t + ph * (1.0 - frac)
-        elems.append(f"<line x1='{pad_l}' y1='{gy:.1f}' x2='{w - pad_r}' y2='{gy:.1f}' stroke='#1e293b' stroke-width='1'/>")
-        elems.append(f"<text x='{pad_l - 8}' y='{gy + 4:.1f}' fill='#f472b6' font-size='11' text-anchor='end'>{y_b_top * frac:.0f}s</text>")
-        elems.append(f"<text x='{w - pad_r + 8}' y='{gy + 4:.1f}' fill='#34d399' font-size='11' text-anchor='start'>{y_t_top * frac:.0f}C</text>")
-
-    pts_b = [(i, float(r["cold_boot_s"])) for i, r in enumerate(rows) if r.get("cold_boot_s") is not None]
-    pts_t = [(i, float(r["soc_temp_c"] if r.get("soc_temp_c") is not None else r["com6_hottest_min_c"])) for i, r in enumerate(rows) if (r.get("soc_temp_c") is not None or r.get("com6_hottest_min_c") is not None)]
-
-    if len(pts_b) >= 2:
-        poly_b = " ".join(f"{_x(i):.1f},{_yb(v):.1f}" for i, v in pts_b)
-        elems.append(f"<polyline fill='none' stroke='#f472b6' stroke-width='2.5' points='{poly_b}'/>")
-    if len(pts_t) >= 2:
-        poly_t = " ".join(f"{_x(i):.1f},{_yt(v):.1f}" for i, v in pts_t)
-        elems.append(f"<polyline fill='none' stroke='#34d399' stroke-width='2.5' stroke-dasharray='6,3' points='{poly_t}'/>")
-
-    for i, v in pts_b:
-        cx, cy = _x(i), _yb(v)
-        elems.append(f"<circle cx='{cx:.1f}' cy='{cy:.1f}' r='4.5' fill='#f472b6'/>")
-        elems.append(f"<text x='{cx:.1f}' y='{cy - 9:.1f}' fill='#fbcfe8' font-size='10.5' text-anchor='middle'>{v:.1f}s</text>")
-    for i, v in pts_t:
-        cx, cy = _x(i), _yt(v)
-        elems.append(f"<circle cx='{cx:.1f}' cy='{cy:.1f}' r='4.5' fill='#34d399'/>")
-        elems.append(f"<text x='{cx:.1f}' y='{cy + 14:.1f}' fill='#a7f3d0' font-size='10.5' text-anchor='middle'>{v:.1f}C</text>")
-
-    for i, r in enumerate(rows):
-        cx = _x(i)
-        lbl = str(r["wave"])
-        short_lbl = lbl if len(lbl) <= 14 else (lbl[:12] + "..")
-        elems.append(f"<text x='{cx:.1f}' y='{h - 12}' fill='#94a3b8' font-size='10.5' text-anchor='middle'>{esc(short_lbl)}</text>")
-
-    elems.append(f"<text x='{pad_l}' y='16' fill='#f472b6' font-size='11' font-weight='700'>&#9632; Cold Boot to COM7 (s, Left)</text>")
-    elems.append(f"<text x='{pad_l + 235}' y='16' fill='#34d399' font-size='11' font-weight='700'>&#9632; SoC Settled Thermal (C, Right)</text>")
     elems.append("</svg>")
     return "\n".join(elems)
 
@@ -5643,6 +5571,25 @@ def run_offline_fleet_suite() -> Dict[str, Any]:
     checks["subsystem_diff_v1_aggregation"] = "PASS" if sd_ok else "FAIL"
     ok = ok and sd_ok
 
+    # Wave 40: Stock-Parity 5-Stage ingestion + USED_STOCK_SO=0 P0 safety breach + v58-wave16b OIS=0 flag
+    p5_ok_rep = vcl.run_offline_parity5_suite()
+    p5_bypass = dict(p5_ok_rep, verdict="FAIL", overall_pass=False, stock_so_enforced=False, checks_failed=1, failures=["stage3_used_stock_so_fail_closed: USED_STOCK_SO=0"])
+    w16b_live = vcl.run_offline_suite("v58-wave16b-live")
+    f_p5_ok = build_fleet_summary(green_in[:2] + [("cam_parity5", p5_ok_rep)])
+    f_p5_bad = build_fleet_summary(green_in[:2] + [("cam_parity5", p5_bypass)])
+    f_w16b = build_fleet_summary([("cam_live", w16b_live)])
+    p5_gate_ok = (
+        f_p5_ok["verdict"] == "PASS"
+        and f_p5_bad["verdict"] == "FAIL"
+        and f_p5_bad["safety_invariants_ok"] is False
+        and any("STOCK_SO_BYPASS_VIOLATION" in a["code"] and a["severity"] == "P0_CRITICAL" for a in f_p5_bad["action_items"])
+        and f_w16b["verdict"] == "WARN"
+        and f_w16b["overall_pass"] is True
+        and any("ois_mode_zero_flagged" in a["detail"] for a in f_w16b["action_items"])
+    )
+    checks["stock_parity_5stage_and_v58w16b"] = "PASS" if p5_gate_ok else "FAIL"
+    ok = ok and p5_gate_ok
+
     return {
         "schema": FLEET_SCHEMA,
         "readonly": True,
@@ -5940,6 +5887,23 @@ def run_offline_fleet_trend_suite() -> Dict[str, Any]:
             "zero_integrity_errors": len(d_errs) == 0 and bool(t_disc["overall_pass"]),
         })
 
+        # Positive 4 (Wave 40): v58-wave16b real-silicon camera telemetry (22161 live, 21295 pd, exp_delay=2, ois_mode=0 flagged, 0 .ips)
+        w16b_cam = vcl.run_offline_suite("v58-wave16b-live")
+        w16b_p5 = vcl.run_offline_parity5_suite()
+        f_w16b_snap = build_fleet_summary([("cam_live", w16b_cam), ("cam_parity5", w16b_p5)])
+        f_w16b_snap["wave_name"] = "v58-wave16b"
+        f_w16b_snap["silicon_telemetry"] = {
+            "git_commit": "c57c501", "ips_crashes": 0,
+            "cam_live_frames": 22161, "cam_pd_frames": 21295,
+            "cam_exp_delay": 2, "cam_ois_mode": 0, "cam_ois_flagged": True, "cam_used_stock_so": True,
+        }
+        _rec_sc("real-silicon-v58w16b-cam-parity", {
+            "w16b_overall_pass": bool(f_w16b_snap["overall_pass"]),
+            "w16b_ois_flagged_warn": f_w16b_snap["verdict"] == "WARN" and any("ois_mode_zero_flagged" in a["detail"] for a in f_w16b_snap["action_items"]),
+            "w16b_parity5_pass": any(s["key"] == "cam_parity5" and s["status"] == "PASS" for s in f_w16b_snap["subsystems"]),
+            "w16b_zero_safety_breaches": bool(f_w16b_snap["safety_invariants_ok"]),
+        })
+
         # 6 Negative regression, anti-tamper & live-calibration fail-closed guards (ALL MUST BE CAUGHT)
         t_drop = build_fleet_trend_ledger([("v58-wave1", f_w3), ("v58-wave2", f_w1)])
         neg_guards["neg_subsystem_assertion_drop"] = "CAUGHT" if (not t_drop["overall_pass"] and t_drop["rows"][-1]["trend_status"] == "REGRESSED") else "MISSED"
@@ -6046,7 +6010,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Diff two nx789j.fleet.dashboard.v1 snapshots or signed morning bundle dirs and gate cross-wave regressions",
     )
     ap.add_argument("--max-parity-drop", type=float, default=0.25, help="Max allowed Camera ObjParity/10 drop in --compare-fleet / --fleet-trend (default: 0.25)")
-    ap.add_argument("--offline-fixture", choices=("all", "bundle-all", "trend-all"), help="Run deterministic offline fleet CI fixture suite (all / bundle-all / trend-all)")
+    ap.add_argument("--offline-fixture", choices=("all", "bundle-all", "trend-all", "parity5-all"), help="Run deterministic offline fleet CI fixture suite (all / bundle-all / trend-all / parity5-all)")
     ap.add_argument(
         "--run-all-offline-ci",
         action="store_true",
@@ -6243,10 +6207,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             res = run_offline_fleet_bundle_suite()
         elif args.offline_fixture == "trend-all":
             res = run_offline_fleet_trend_suite()
+        elif args.offline_fixture == "parity5-all":
+            res = vcl.run_offline_parity5_suite()
         else:
             res = run_offline_fleet_suite()
         print(json.dumps(res, indent=2, ensure_ascii=False))
-        return 0 if res["verdict"] == "PASS" else (2 if args.offline_fixture in ("bundle-all", "trend-all") else 1)
+        return 0 if res["verdict"] == "PASS" else (2 if args.offline_fixture in ("bundle-all", "trend-all", "parity5-all") else 1)
 
     inputs: List[Tuple[str, Dict[str, Any]]] = []
     ci_runs: List[Dict[str, Any]] = []

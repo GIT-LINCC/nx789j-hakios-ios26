@@ -94,6 +94,7 @@ class TestEvalIQ(unittest.TestCase):
             raw = p.read_bytes()
             self.assertNotIn(b"\r\n", raw, f"CRLF detected in {p.name}")
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_02_exposure_delta_ev_exact(self) -> None:
         ref = _make_slanted_edge_scene(320, 320, blur_sigma=0.8)
         lin = iq.srgb_to_linear(ref.astype(np.float64) / 255.0)
@@ -110,6 +111,7 @@ class TestEvalIQ(unittest.TestCase):
         self.assertEqual(m_ref.parity_score_10, 10.0)
         self.assertLess(m_dark.parity_subscores["exposure"], 7.5)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_03_shadow_color_cast_detection(self) -> None:
         ref = _make_slanted_edge_scene(320, 320, blur_sigma=0.8)
         tinted = ref.copy().astype(np.int16)
@@ -129,6 +131,7 @@ class TestEvalIQ(unittest.TestCase):
         self.assertLess(abs(m_tint.mid_delta_cb), 1.0)
         self.assertLess(m_tint.parity_subscores["color_wb"], 7.5)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_04_mtf50_accuracy_and_monotonicity(self) -> None:
         sharp = _make_slanted_edge_scene(384, 384, blur_sigma=0.7)
         med = _make_slanted_edge_scene(384, 384, blur_sigma=1.5)
@@ -145,6 +148,7 @@ class TestEvalIQ(unittest.TestCase):
         self.assertGreater(mm.mtf50_center, 0.08)
         self.assertLess(mm.mtf50_center, 0.18)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_05_flat_patch_noise_detrending(self) -> None:
         rng = np.random.default_rng(12345)
         h, w = 256, 256
@@ -167,6 +171,7 @@ class TestEvalIQ(unittest.TestCase):
         self.assertAlmostEqual(mn.noise_sigma_y, 5.0, delta=1.2)
         self.assertGreater(mn.noise_sigma_cb + mn.noise_sigma_cr, 3.0)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_06_highlight_clip_and_shadow_crush(self) -> None:
         arr = np.full((200, 200, 3), 120, dtype=np.uint8)
         arr[:20, :, :] = 255  # 10% clipped highlights
@@ -176,6 +181,7 @@ class TestEvalIQ(unittest.TestCase):
         self.assertAlmostEqual(m.hl_clip_all_ch_pct, 10.0, delta=0.2)
         self.assertAlmostEqual(m.shadow_crush_pct, 5.0, delta=0.2)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_07_ghosting_and_phase_alignment(self) -> None:
         ref = _make_slanted_edge_scene(384, 384, blur_sigma=0.8)
         # Global pure translation (dx=+8, dy=-5) should register cleanly with high NCC
@@ -194,6 +200,7 @@ class TestEvalIQ(unittest.TestCase):
         self.assertGreater(m_sh.align_edge_ncc_mean, 0.85)
         self.assertGreater(m_gh.double_edge_ratio, m_ref.double_edge_ratio * 2.0)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_08_blind_package_and_cli_e2e(self) -> None:
         ref = _make_slanted_edge_scene(384, 384, blur_sigma=0.8)
         cand = _make_slanted_edge_scene(384, 384, blur_sigma=1.6)
@@ -257,6 +264,7 @@ class TestEvalIQ(unittest.TestCase):
             self.assertEqual(arr.shape[2], 3)
             self.assertGreater(arr.shape[0], 1000)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_10_dense_stripes_not_flagged_as_ghost_and_manifest_batch(self) -> None:
         # Dense alternating stripes (simulating sharp small text 4px apart) must NOT trigger staircase ghost!
         h, w = 256, 256
@@ -501,6 +509,7 @@ class TestEvalIQ(unittest.TestCase):
         im_udc.save(pudc)
         return p05, p10, p20, pudc
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_13_multicam_fov_matched_consistency_and_awb_drift(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test_mc_") as td:
             tdp = pathlib.Path(td)
@@ -563,6 +572,7 @@ class TestEvalIQ(unittest.TestCase):
             self.assertIn("SHARPNESS_STEP_FLAT", f12)
             self.assertIn("UDC_HAZE_VEIL", fu)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_14_multicam_cli_and_batch_manifest(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test_mc_cli_") as td:
             tdp = pathlib.Path(td)
@@ -605,6 +615,7 @@ class TestEvalIQ(unittest.TestCase):
             )
             self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_15_wave_pipeline_overnight_bridge_e2e(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test_wave_bridge_") as td:
             tdp = pathlib.Path(td)
@@ -697,6 +708,7 @@ class TestEvalIQ(unittest.TestCase):
         crop = master[y0 : y0 + span, x0 : x0 + span, :]
         return np.asarray(Image.fromarray(crop).resize((out_sz, out_sz), Image.Resampling.BILINEAR), dtype=np.uint8)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_16_video_pacing_drops_flicker_and_af_hunting(self) -> None:
         base = self._make_zoom_target_master(320)[40:280, 40:280, :]  # 240x240 crisp texture
         n = 36
@@ -749,6 +761,7 @@ class TestEvalIQ(unittest.TestCase):
         for tag in ("FRAME_PACING_JITTER", "FRAME_DROPS", "AE_FLICKER", "AWB_FLICKER", "AF_HUNTING"):
             self.assertIn(tag, flags, f"Missing {tag} in {flags}")
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_17_video_stepless_vs_stepped_magnifier_zoom(self) -> None:
         master = self._make_zoom_target_master(768)
         n = 36
@@ -777,6 +790,7 @@ class TestEvalIQ(unittest.TestCase):
         self.assertIn("ZOOM_JERK_HITCH", flags)
         self.assertLess(rep_step["zoom_step_smoothness_10"], 5.0)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_18_video_cli_frame_dir_and_real_mp4_e2e(self) -> None:
         master = self._make_zoom_target_master(640)
         n = 24
@@ -914,6 +928,7 @@ class TestEvalIQ(unittest.TestCase):
         Image.fromarray((fg_mask.astype(np.uint8) * 255)).save(p_mask)
         return p_sharp, p_clean, p_halo, p_weak, p_mask
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_19_portrait_clean_bokeh_vs_halo_bleed_and_overblur(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test_port_") as td:
             tdp = pathlib.Path(td)
@@ -941,6 +956,7 @@ class TestEvalIQ(unittest.TestCase):
             self.assertIn("FG_SUBJECT_OVERBLURRED", f_weak)
             self.assertIn("SKIN_TONE", f_weak)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_20_portrait_cli_single_and_paired(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test_port_cli_") as td:
             tdp = pathlib.Path(td)
@@ -1065,6 +1081,7 @@ class TestEvalIQ(unittest.TestCase):
             lj = json.loads(j_out.read_text(encoding="utf-8"))
             self.assertEqual(lj["best_wave"], "03_v58w5")
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_23_raw_mipi10_pack_unpack_and_stock_noise_regression(self) -> None:
         # 1) Bit-exact MIPI RAW10 pack <-> unpack roundtrip across full 0..1023 range
         rng = np.random.default_rng(77)
@@ -1105,6 +1122,7 @@ class TestEvalIQ(unittest.TestCase):
         for tag in ("BLACK_LEVEL_UNDERFLOW", "GR_GB_IMBALANCE", "NOISE_GAIN_MISMATCH"):
             self.assertIn(tag, flags, f"Missing {tag} in {flags}")
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_24_raw_hot_dead_clusters_and_lsc_asymmetry(self) -> None:
         h = w = 512
         yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -1141,6 +1159,7 @@ class TestEvalIQ(unittest.TestCase):
         for tag in ("EXCESS_HOT_PIXELS", "EXCESS_DEAD_PIXELS", "DEFECT_CLUSTERS", "LSC_CORNER_ASYM"):
             self.assertIn(tag, flags, f"Missing {tag} in {flags}")
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_25_raw_audit_cli_mipi10_u16_and_real_nx789j_raw10(self) -> None:
         h = w = 256
         yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -1356,6 +1375,7 @@ class TestEvalIQ(unittest.TestCase):
         self.assertEqual(tr_clean["suspect_count"], 0)
         self.assertIn("CLEAN (0 P0/P1 suspects)", iq.format_triage_markdown(tr_clean))
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_28_triage_cli_and_wave_pipeline_triage_output(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test_triage_cli_") as td:
             tdp = pathlib.Path(td)
@@ -1562,6 +1582,7 @@ class TestEvalIQ(unittest.TestCase):
         self.assertNotIn("http://", html_doc)
         self.assertNotIn("https://", html_doc)
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_32_dashboard_cli_dir_and_wave_pipeline_auto_dashboard(self) -> None:
         import verify_cam_live as vcl
         import wave_pipeline as wp
@@ -1707,6 +1728,7 @@ class TestEvalIQ(unittest.TestCase):
             self.assertEqual(r_bad.returncode, 1, r_bad.stdout + r_bad.stderr)
             self.assertTrue(any("series_close_zero_dma_clk_leak" in f for f in json.loads(r_bad.stdout)["failures"]))
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_35_exif_audit_icc_display_p3_and_heic_bmff_parser(self) -> None:
         # Build minimal valid ICC v4 mluc ("Display P3") & ICC v2 desc ("sRGB IEC61966-2.1")
         def _make_icc_mluc(name: str) -> bytes:
@@ -1778,6 +1800,7 @@ class TestEvalIQ(unittest.TestCase):
             self.assertFalse(rep_srgb["overall_pass"])
             self.assertTrue(any("MISSING_DISPLAY_P3_PROFILE" in f for f in rep_srgb["failures"]))
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_36_exif_audit_cli_and_dashboard_integration(self) -> None:
         hdr = bytearray(128)
         hdr[36:40] = b"acsp"
@@ -2811,6 +2834,7 @@ class TestEvalIQ(unittest.TestCase):
             o2 = json.loads(j2.read_text(encoding="utf-8"))
             self.assertEqual(o2["rows"][-1]["trend_status"], "REGRESSED")
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_63_eval_iq_compare_exif_audit_real_photos_p3_loss_and_gain(self) -> None:
         hdr = bytearray(128)
         hdr[36:40] = b"acsp"
@@ -2960,6 +2984,7 @@ class TestEvalIQ(unittest.TestCase):
             jobs = fd.discover_offline_ci_jobs(srepo)
             self.assertEqual({j["tag"] for j in jobs}, {"scripts/verify_sertest_live.py:all", "scripts/verify_sertest_live.py:serial"})
 
+    @unittest.skipUnless(HAS_NUMPY_PIL, "requires numpy and pillow")
     def test_65_wave_pipeline_exif_audit_require_p3_dashboard_and_regression(self) -> None:
         hdr = bytearray(128)
         hdr[36:40] = b"acsp"
@@ -6658,6 +6683,543 @@ class TestEvalIQ(unittest.TestCase):
 
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 138)
+
+    def test_139_wave40_ciede2000_sharma2005_exact_precision_and_neutral_shadow_bands(self) -> None:
+        # 1) Exact published Sharma, Wu & Dalal (2005) Table 1 CIEDE2000 verification pairs (< 1e-4 tolerance)
+        sharma_pairs = [
+            ((50.0, 2.6772, -79.7751), (50.0, 0.0, -82.7485), 2.0425),
+            ((50.0, 3.1571, -77.2803), (50.0, 0.0, -82.7485), 2.8615),
+            ((50.0, -1.3802, -84.2814), (50.0, 0.0, -82.7485), 1.0000),
+            ((50.0, 2.5, 0.0), (73.0, 25.0, -18.0), 27.1492),
+            ((50.0, 0.0, 0.0), (50.0, 0.0, 0.0), 0.0000),
+            ((2.0776, 0.0795, -1.1350), (0.9033, -0.0636, -0.5514), 0.9082),
+        ]
+        for lab1, lab2, expected in sharma_pairs:
+            got = iq.ciede2000_scalar(lab1, lab2)
+            self.assertAlmostEqual(got, expected, delta=1e-4, msg=f"CIEDE2000 mismatch for {lab1} vs {lab2}")
+            if HAS_NUMPY_PIL:
+                got_np = float(
+                    iq._ciede2000_np(
+                        np.array([lab1[0]]), np.array([lab1[1]]), np.array([lab1[2]]),
+                        np.array([lab2[0]]), np.array([lab2[1]]), np.array([lab2[2]]),
+                    )[0]
+                )
+                self.assertAlmostEqual(got_np, got, delta=1e-6)
+
+        # 2) Neutral gray + dark shadow dE00 (< 2.5 gate catches dark magenta/green tint!)
+        # Build 16x16 pure-Python RGB patch: top half neutral gray (128,128,128), bottom half shadow (30,30,30)
+        ref_py = [
+            [(128, 128, 128) if y < 8 else (30, 30, 30) for _ in range(16)]
+            for y in range(16)
+        ]
+        cand_clean_py = [
+            [(129, 128, 127) if y < 8 else (30, 31, 30) for _ in range(16)]
+            for y in range(16)
+        ]
+        # Shadow magenta tint: shadow (30,30,30) -> (42, 24, 42)
+        cand_magenta_py = [
+            [(128, 128, 128) if y < 8 else (42, 24, 42) for _ in range(16)]
+            for y in range(16)
+        ]
+        de_clean = iq.measure_neutral_and_shadow_delta_e00(ref_py, cand_clean_py)
+        self.assertLess(de_clean["delta_e00_neutral"], 2.5)
+        self.assertLess(de_clean["delta_e00_shadow"], 2.5)
+        self.assertLess(de_clean["delta_e00_max"], 2.5)
+
+        de_mag = iq.measure_neutral_and_shadow_delta_e00(ref_py, cand_magenta_py)
+        self.assertLess(de_mag["delta_e00_neutral"], 0.5)
+        self.assertGreaterEqual(de_mag["delta_e00_shadow"], 2.5, de_mag)
+        self.assertGreaterEqual(de_mag["delta_e00_max"], 2.5)
+
+        if HAS_NUMPY_PIL:
+            de_np = iq.measure_neutral_and_shadow_delta_e00(
+                np.array(ref_py, dtype=np.uint8),
+                np.array(cand_magenta_py, dtype=np.uint8),
+            )
+            self.assertAlmostEqual(de_np["delta_e00_shadow"], de_mag["delta_e00_shadow"], delta=1e-3)
+            self.assertAlmostEqual(de_np["delta_e00_neutral"], de_mag["delta_e00_neutral"], delta=1e-3)
+
+    def test_140_wave40_ssim_wang2004_exact_and_white_text_roi_blowout_stroke_contrast(self) -> None:
+        # 1) Exact Wang et al. (2004) SSIM (pure-Python stdlib + NumPy parity < 1e-6)
+        h, w = 24, 24
+        ref_y_py = [
+            [float(20 + ((y * 17 + x * 29) % 200)) for x in range(w)]
+            for y in range(h)
+        ]
+        cand_mild_py = [
+            [min(255.0, v + 3.0) for v in row]
+            for row in ref_y_py
+        ]
+        cand_bad_py = [
+            [255.0 - v for v in row]
+            for row in ref_y_py
+        ]
+        s_self = iq.compute_ssim(ref_y_py, ref_y_py)
+        s_mild = iq.compute_ssim(ref_y_py, cand_mild_py)
+        s_bad = iq.compute_ssim(ref_y_py, cand_bad_py)
+        self.assertAlmostEqual(s_self, 1.0, delta=1e-6)
+        self.assertGreaterEqual(s_mild, 0.92)
+        self.assertLess(s_bad, 0.50)
+
+        if HAS_NUMPY_PIL:
+            r_np = np.array(ref_y_py, dtype=np.float64)
+            m_np = np.array(cand_mild_py, dtype=np.float64)
+            self.assertAlmostEqual(iq.compute_ssim(r_np, r_np), 1.0, delta=1e-6)
+            self.assertAlmostEqual(iq.compute_ssim(r_np, m_np), s_mild, delta=1e-6)
+
+        # 2) Dark-screen bold white-text ROI >=253 clip diff (< 0.5%) & inter-stroke peak-valley contrast (>= 90%)
+        # Synthetic Chinese-character stroke grid: dark screen Y=18, crisp white strokes Y=236 separated by 3px valleys Y=20
+        th, tw = 32, 32
+        ref_txt = [[(18, 18, 18) for _ in range(tw)] for _ in range(th)]
+        for y in range(6, 26):
+            for sx in (8, 13, 18, 23):
+                ref_txt[y][sx] = (236, 236, 236)
+                ref_txt[y][sx + 1] = (236, 236, 236)
+        cand_txt_ok = [
+            [(min(250, px[0] + 2), min(250, px[1] + 2), min(250, px[2] + 2)) for px in row]
+            for row in ref_txt
+        ]
+        # White-blob blowout: strokes clip to 255 AND inter-stroke dark valleys bloom to 210!
+        cand_txt_blowout = [[(18, 18, 18) for _ in range(tw)] for _ in range(th)]
+        for y in range(6, 26):
+            for x in range(8, 25):
+                if x in (8, 9, 13, 14, 18, 19, 23, 24):
+                    cand_txt_blowout[y][x] = (255, 255, 255)
+                else:
+                    cand_txt_blowout[y][x] = (210, 210, 210)
+
+        wt_ok = iq.measure_white_text_roi_metrics(ref_txt, cand_txt_ok, roi=(0, th, 0, tw))
+        self.assertGreater(wt_ok["inter_stroke_valleys_measured"], 10)
+        self.assertLess(wt_ok["white_text_clip_diff_pct"], 0.5)
+        self.assertGreaterEqual(wt_ok["stroke_contrast_ratio"], 0.90)
+
+        wt_bad = iq.measure_white_text_roi_metrics(ref_txt, cand_txt_blowout, roi=(0, th, 0, tw))
+        self.assertGreaterEqual(wt_bad["white_text_clip_diff_pct"], 0.5, wt_bad)
+        self.assertLess(wt_bad["stroke_contrast_ratio"], 0.90, wt_bad)
+
+        if HAS_NUMPY_PIL:
+            # Verify score_against_reference populates Wave 40 PhotoMetrics fields automatically
+            scene_r = _make_slanted_edge_scene(160, 160, blur_sigma=0.8)
+            m_ref = iq.analyze_photo(scene_r, "Stock", "ref.png")
+            m_cand = iq.analyze_photo(scene_r, "Cand", "cand.png")
+            iq.score_against_reference(m_ref, m_ref, scene_r, scene_r, is_self=True)
+            iq.score_against_reference(m_cand, m_ref, scene_r, scene_r, is_self=False)
+            self.assertEqual(m_ref.ssim, 1.0)
+            self.assertEqual(m_cand.ssim, 1.0)
+            self.assertEqual(m_cand.delta_e00_neutral, 0.0)
+            self.assertEqual(m_cand.delta_e00_shadow, 0.0)
+            self.assertEqual(m_cand.white_text_clip_diff_pct, 0.0)
+            self.assertEqual(m_cand.stroke_contrast_ratio, 1.0)
+            self.assertEqual(m_cand.sharpness_ratio_vs_ref, 1.0)
+            self.assertEqual(m_cand.dark_noise_ratio_vs_ref, 1.0)
+
+    def test_141_wave40_hard_parity_7gates_boundaries_and_compare_integration(self) -> None:
+        base_ok = {
+            "ssim": 0.920,
+            "delta_e00_neutral": 2.49,
+            "delta_e00_shadow": 2.49,
+            "white_text_clip_diff_pct": 0.49,
+            "stroke_contrast_ratio": 0.900,
+            "sharpness_ratio_vs_ref": 0.900,
+            "dark_noise_ratio_vs_ref": 1.150,
+            "cam3ad_peak_rss_mb": 367.9,
+        }
+        g_ok = iq.evaluate_hard_parity_gates(base_ok, require_all=True)
+        self.assertTrue(g_ok["overall_pass"], g_ok)
+        self.assertEqual((g_ok["checks_passed"], g_ok["checks_failed"]), (7, 0))
+        # Upper sharpness boundary 1.10x must also pass
+        self.assertTrue(iq.evaluate_hard_parity_gates(dict(base_ok, sharpness_ratio_vs_ref=1.10), require_all=True)["overall_pass"])
+
+        # Every single one of the 7 hard gates MUST fail closed on boundary violation!
+        breach_cases = [
+            ("hard_ssim", {"ssim": 0.919}),
+            ("hard_delta_e00", {"delta_e00_shadow": 2.50}),
+            ("hard_delta_e00", {"delta_e00_neutral": 2.50}),
+            ("hard_white_text_clip_diff", {"white_text_clip_diff_pct": 0.50}),
+            ("hard_stroke_contrast_ratio", {"stroke_contrast_ratio": 0.899}),
+            ("hard_sharpness_ratio", {"sharpness_ratio_vs_ref": 0.899}),
+            ("hard_sharpness_ratio", {"sharpness_ratio_vs_ref": 1.101}),
+            ("hard_dark_noise_ratio", {"dark_noise_ratio_vs_ref": 1.151}),
+            ("hard_cam3ad_jetsam_rss", {"cam3ad_peak_rss_mb": 368.0}),
+        ]
+        for exp_check, patch in breach_cases:
+            gb = iq.evaluate_hard_parity_gates(dict(base_ok, **patch), require_all=True)
+            self.assertFalse(gb["overall_pass"], f"{exp_check} failed to block {patch}")
+            self.assertTrue(any(exp_check in f for f in gb["failures"]), gb["failures"])
+
+        # Missing required metric under require_all=True fails closed
+        g_miss = iq.evaluate_hard_parity_gates({"ssim": 0.95}, require_all=True)
+        self.assertFalse(g_miss["overall_pass"])
+        self.assertEqual(g_miss["checks_failed"], 6)
+
+        # CLI --compare --stock-parity-gates --fail-on-regression blocks hard metric breach (rc=2)
+        base_rep = {
+            "reference": "Stock",
+            "samples": [
+                {"label": "Stock", "parity_score_10": 10.0, "mtf50_center": 0.45},
+                dict({"label": "w40", "delta_ev_lin_mean": -0.05, "shadow_delta_cb": 0.3, "shadow_delta_cr": -0.2, "mtf50_center": 0.45, "hl_clip_any_ch_pct": 0.2, "shadow_crush_pct": 0.1, "noise_sigma_y": 0.9, "noise_sigma_y_dark": 1.1, "double_edge_ratio": 0.02, "parity_score_10": 9.5}, **base_ok),
+            ],
+        }
+        cand_bad = json.loads(json.dumps(base_rep))
+        cand_bad["samples"][1]["ssim"] = 0.88
+        cand_bad["samples"][1]["stroke_contrast_ratio"] = 0.81
+        with tempfile.TemporaryDirectory(prefix="test_w40_cmp_") as td:
+            bp = pathlib.Path(td) / "base.json"
+            cp = pathlib.Path(td) / "cand.json"
+            bp.write_text(json.dumps(base_rep) + "\n", encoding="utf-8", newline="\n")
+            cp.write_text(json.dumps(cand_bad) + "\n", encoding="utf-8", newline="\n")
+            r_ok = subprocess.run(
+                [sys.executable, str(THIS_DIR / "eval_iq.py"), "--compare", str(bp), str(bp), "--stock-parity-gates", "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            r_bad = subprocess.run(
+                [sys.executable, str(THIS_DIR / "eval_iq.py"), "--compare", str(bp), str(cp), "--stock-parity-gates", "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+            self.assertIn("HARD_PARITY_hard_ssim", r_bad.stdout)
+            self.assertIn("HARD_PARITY_hard_stroke_contrast_ratio", r_bad.stdout)
+
+    def test_142_wave40_5stage_whitebox_diff_and_fail_closed_used_stock_so_gates(self) -> None:
+        base_manifest = {
+            "stage1": {
+                "ref": {"sensor": "ov50e40", "exp_delay": 2, "ois_mode": 1, "et_ms": 33.3, "iso": 400, "analog_gain": 4.0, "frame_exp_ratio": 4.0, "vcm_dac": 205},
+                "cand": {"sensor": "ov50e40", "exp_delay": 2, "ois_mode": 1, "et_ms": 33.2, "iso": 402, "analog_gain": 4.02, "frame_exp_ratio": 4.0, "vcm_dac": 200, "live_frames": 22161, "pd_frames": 21295, "live_err": 0, "pd_err": 0, "dma_held": 0, "ips_crashes": 0},
+            },
+            "stage2": {
+                "ref": {"r_gain": 2.145, "b_gain": 2.102, "cct": 4487.0, "adrc": 1.42},
+                "cand": {"r_gain": 2.155, "b_gain": 2.110, "cct": 4510.0, "adrc": 1.430},  # all < 1.0%
+            },
+            "stage3": {
+                "ref": {"hl_clip_pct": 0.40, "p99_9": 980.0, "p99_99": 1012.0},
+                "cand": {"used_stock_so": 1, "resp_flags": 0x68, "peak_rss_mb": 213.3, "svm_live_kb": 0, "hl_clip_pct": 0.45, "p99_9": 985.0, "p99_99": 1015.0},
+            },
+            "stage4": {
+                "ref": {"usecase": "ZSL_MFNR_HDR", "feature_mask": 0x3F, "LTM": {"enable": True, "knee_hi": 0.88}, "GTM": {"gain": 1.12}, "Demosaic": {"mode": 2}, "ANR": {"scale": 1.0}, "ASF": {"sharp": 0.42}},
+                "cand": {"usecase": "ZSL_MFNR_HDR", "feature_mask": 0x3F, "LTM": {"enable": True, "knee_hi": 0.89}, "GTM": {"gain": 1.13}, "Demosaic": {"mode": 2}, "ANR": {"scale": 1.01}, "ASF": {"sharp": 0.425}},
+            },
+            "stage5": {
+                "ref": {"color_matrix": "Display P3", "codec": "HEIC"},
+                "cand": {
+                    "color_matrix": "Display P3", "codec": "HEIC", "color_profile": "Display P3", "is_display_p3": True,
+                    "exif": {"Make": "Apple", "Model": "iPhone17,1", "LensModel": "Back Wide Camera 24mm f/1.7", "FocalLength": 6.86, "FocalLengthIn35mmFilm": 24.0, "FNumber": 1.7, "ExposureTime": 0.0333, "ISOSpeedRatings": 400, "DateTimeOriginal": "2026:12:07 20:16:28", "Orientation": 1},
+                },
+            },
+            "hard_metrics": {
+                "ssim": 0.96, "delta_e00_neutral": 1.1, "delta_e00_shadow": 1.4,
+                "white_text_clip_diff_pct": 0.12, "stroke_contrast_ratio": 0.96,
+                "sharpness_ratio_vs_ref": 1.02, "dark_noise_ratio_vs_ref": 1.05, "cam3ad_peak_rss_mb": 213.3,
+            },
+        }
+        r_pass = iq.evaluate_stock_parity_5stage(base_manifest, require_ois_closed_loop=True, require_hard_metrics=True)
+        self.assertEqual(r_pass["schema"], "nx789j.cam.parity5.v1")
+        self.assertTrue(r_pass["overall_pass"], r_pass)
+        self.assertTrue(r_pass["stock_so_enforced"])
+        self.assertFalse(r_pass["ois_flagged"])
+        self.assertTrue(all(r_pass["stages"][f"stage{i}"]["pass"] for i in range(1, 6)))
+
+        # Sensor exp_delay N+1 for OV02F10 PASS, N+2 for OV02F10 FAIL; N+1 for OV50D40/OV16A1Q FAIL
+        m_macro = json.loads(json.dumps(base_manifest))
+        m_macro["stage1"]["cand"]["sensor"] = "ov02f10"
+        m_macro["stage1"]["cand"]["exp_delay"] = 1
+        self.assertTrue(iq.evaluate_stock_parity_5stage(m_macro)["overall_pass"])
+        m_macro["stage1"]["cand"]["exp_delay"] = 2
+        self.assertFalse(iq.evaluate_stock_parity_5stage(m_macro)["overall_pass"])
+        for s_n2 in ("ov50e40", "ov50d40", "ov16a1q"):
+            m_n2 = json.loads(json.dumps(base_manifest))
+            m_n2["stage1"]["cand"]["sensor"] = s_n2
+            m_n2["stage1"]["cand"]["exp_delay"] = 1
+            rb = iq.evaluate_stock_parity_5stage(m_n2)
+            self.assertFalse(rb["stages"]["stage1"]["pass"], f"{s_n2} exp_delay=1 must fail")
+
+        # Stage 1 ois_mode=0: flagged warning in default mode, HARD FAIL in strict mode
+        m_ois0 = json.loads(json.dumps(base_manifest))
+        m_ois0["stage1"]["cand"]["ois_mode"] = 0
+        r_o_warn = iq.evaluate_stock_parity_5stage(m_ois0, require_ois_closed_loop=False)
+        self.assertTrue(r_o_warn["overall_pass"])
+        self.assertTrue(r_o_warn["ois_flagged"])
+        self.assertTrue(any("ois_mode_zero_flagged" in w for w in r_o_warn["warnings"]))
+        r_o_strict = iq.evaluate_stock_parity_5stage(m_ois0, require_ois_closed_loop=True)
+        self.assertFalse(r_o_strict["overall_pass"])
+        self.assertFalse(r_o_strict["stages"]["stage1"]["pass"])
+
+        # Stage 2 3A >= 1.0% drift on ANY of R, B, CCT, ADRC -> FAIL
+        for k3a, bad_val in (("r_gain", 2.170), ("b_gain", 2.130), ("cct", 4535.0), ("adrc", 1.440)):
+            m_3a = json.loads(json.dumps(base_manifest))
+            m_3a["stage2"]["cand"][k3a] = bad_val
+            r_3a = iq.evaluate_stock_parity_5stage(m_3a)
+            self.assertFalse(r_3a["overall_pass"], f"Stage 2 {k3a} drift must fail")
+            self.assertFalse(r_3a["stages"]["stage2"]["pass"])
+
+        # Stage 3 MANDATORY FAIL-CLOSED USED_STOCK_SO (0x08) == 1 checks!
+        # (a) used_stock_so = 0
+        m_so0 = json.loads(json.dumps(base_manifest))
+        m_so0["stage3"]["cand"]["used_stock_so"] = 0
+        m_so0["stage3"]["cand"]["resp_flags"] = 0x50
+        r_so0 = iq.evaluate_stock_parity_5stage(m_so0)
+        self.assertFalse(r_so0["overall_pass"])
+        self.assertFalse(r_so0["stock_so_enforced"])
+        # (b) missing used_stock_so & missing resp_flags -> FAIL-CLOSED!
+        m_miss = json.loads(json.dumps(base_manifest))
+        m_miss["stage3"]["cand"].pop("used_stock_so")
+        m_miss["stage3"]["cand"].pop("resp_flags")
+        r_miss = iq.evaluate_stock_parity_5stage(m_miss)
+        self.assertFalse(r_miss["overall_pass"])
+        self.assertFalse(r_miss["stock_so_enforced"])
+        # (c) silent downgrade: claims used_stock_so=1 yet resp_flags=0x60 has bit 0x08 CLEARED!
+        m_bit = json.loads(json.dumps(base_manifest))
+        m_bit["stage3"]["cand"]["resp_flags"] = 0x60
+        r_bit = iq.evaluate_stock_parity_5stage(m_bit)
+        self.assertFalse(r_bit["overall_pass"])
+        self.assertFalse(r_bit["stock_so_enforced"])
+        # (d) log-level OCL fallback overrides claimed JSON -> FAIL-CLOSED!
+        fb_log = "cam3ad: Stock libmfnr_network.so route=3 cam_id=0 mode=2 N=4+2 failed stock_so_rc=-22; falling back to 32-kernel OCL\n"
+        r_fb = iq.evaluate_stock_parity_5stage(base_manifest, cand_log=fb_log)
+        self.assertFalse(r_fb["overall_pass"])
+        self.assertFalse(r_fb["stock_so_enforced"])
+
+        # Stage 4 M4 OFE/IPE param pack drift & usecase mismatch -> FAIL
+        m_m4_uc = json.loads(json.dumps(base_manifest))
+        m_m4_uc["stage4"]["cand"]["usecase"] = "SINGLE_FRAME_SW"
+        self.assertFalse(iq.evaluate_stock_parity_5stage(m_m4_uc)["stages"]["stage4"]["pass"])
+        m_m4_ltm = json.loads(json.dumps(base_manifest))
+        m_m4_ltm["stage4"]["cand"]["LTM"]["knee_hi"] = 1.05
+        r_ltm = iq.evaluate_stock_parity_5stage(m_m4_ltm)
+        self.assertFalse(r_ltm["stages"]["stage4"]["pass"])
+        self.assertTrue(any("LTM.knee_hi" in x for x in r_ltm["stages"]["stage4"]["mismatches"]))
+
+        # Stage 5 missing Display P3 -> FAIL
+        m_p3 = json.loads(json.dumps(base_manifest))
+        m_p3["stage5"]["cand"]["is_display_p3"] = False
+        m_p3["stage5"]["cand"]["color_profile"] = "sRGB"
+        self.assertFalse(iq.evaluate_stock_parity_5stage(m_p3)["stages"]["stage5"]["pass"])
+
+        # CLI --parity-5stage --fail-on-regression (rc=0 on PASS, rc=2 on USED_STOCK_SO=0)
+        with tempfile.TemporaryDirectory(prefix="test_p5_cli_") as td:
+            mp_ok = pathlib.Path(td) / "p5_ok.json"
+            mp_bad = pathlib.Path(td) / "p5_bad.json"
+            j_out = pathlib.Path(td) / "p5_out.json"
+            mp_ok.write_text(json.dumps(base_manifest) + "\n", encoding="utf-8", newline="\n")
+            mp_bad.write_text(json.dumps(m_so0) + "\n", encoding="utf-8", newline="\n")
+            c_ok = subprocess.run(
+                [sys.executable, str(THIS_DIR / "eval_iq.py"), "--parity-5stage", str(mp_ok), "--require-ois-closed-loop", "--require-hard-metrics", "--json-out", str(j_out), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(c_ok.returncode, 0, c_ok.stdout + c_ok.stderr)
+            self.assertEqual(json.loads(j_out.read_text(encoding="utf-8"))["verdict"], "PASS")
+            c_bad = subprocess.run(
+                [sys.executable, str(THIS_DIR / "eval_iq.py"), "--parity-5stage", str(mp_bad), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(c_bad.returncode, 2, c_bad.stdout + c_bad.stderr)
+            self.assertIn("stage3_used_stock_so_fail_closed", c_bad.stdout)
+
+    def test_143_wave40_verify_cam_live_v58_wave16b_baseline_ois_alert_and_stock_so_fail_closed(self) -> None:
+        import verify_cam_live as vcl
+
+        # 1) Standalone v58-wave16b real-silicon fixture: live_frames=22161, pd_frames=21295, exp_delay=2, ois_mode=0 [FLAGGED], 0 .ips
+        r16 = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "v58-wave16b-live"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r16.returncode, 0, r16.stdout + r16.stderr)
+        w16 = json.loads(r16.stdout)
+        self.assertEqual(w16["verdict"], "PASS")
+        self.assertTrue(w16["stock_so_enforced"])
+        self.assertTrue(w16["ois_flagged"])
+        self.assertTrue(any("ois_mode_zero_flagged" in w for w in w16["warnings"]))
+        st = w16["parsed"]["stats"]
+        self.assertEqual((st["live_frames"], st["pd_frames"], st["exp_delay"], st["ois_mode"]), (22161, 21295, 2, 0))
+        self.assertEqual(w16["parsed"]["crashes"], [])
+        self.assertIn("dcam_exp_delay_calibrated", {c["name"] for c in w16["checks"]})
+        self.assertIn("m3_used_stock_so_enforced", {c["name"] for c in w16["checks"]})
+
+        # 2) Strict --require-ois-closed-loop turns ois_mode=0 into FAIL
+        p16, s16, ps16, cr16, lg16, prof16 = vcl._make_fixture("v58-wave16b-live")
+        d16 = vcl._make_fixture_diag("v58-wave16b-live")
+        r_ois_fail = vcl.verify_camera_live(p16, s16, ps16, cr16, lg16, expect_profile=prof16, diag_json_text=d16, require_ois_closed_loop=True)
+        self.assertEqual(r_ois_fail["verdict"], "FAIL")
+        self.assertTrue(any("dcam_ois_closed_loop_enabled" in f for f in r_ois_fail["failures"]))
+
+        # 3) USED_STOCK_SO=0 / bit 0x08 missing / Jetsam >= 368 MiB / exp_delay mismatch ALL fail closed
+        r_so0 = vcl.verify_camera_live(
+            p16, s16, ps16, cr16, lg16.replace("stock_so=1", "stock_so=0").replace("flags=0x68", "flags=0x70"),
+            expect_profile=prof16, diag_json_text=d16,
+        )
+        self.assertEqual(r_so0["verdict"], "FAIL")
+        self.assertFalse(r_so0["stock_so_enforced"])
+        r_rss = vcl.verify_camera_live(
+            p16, s16, ps16, cr16, lg16, expect_profile=prof16,
+            diag_json_text=json.dumps(dict(json.loads(d16), daemon_cur_rss_kb=376832)),  # exact 368 MiB -> FAIL (<368 MiB required)
+        )
+        self.assertEqual(r_rss["verdict"], "FAIL")
+        r_exp = vcl.verify_camera_live(p16, s16.replace("exp_delay=2", "exp_delay=1"), ps16, cr16, lg16, expect_profile=prof16, diag_json_text=d16)
+        self.assertEqual(r_exp["verdict"], "FAIL")
+
+        # 4) Offline suites all / diff-all / trend-all / parity5-all MUST 100% PASS with all new negative guards CAUGHT!
+        for fx in ("all", "diff-all", "trend-all", "parity5-all"):
+            rf = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", fx],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rf.returncode, 0, f"{fx}: {rf.stdout + rf.stderr}")
+            fo = json.loads(rf.stdout)
+            self.assertEqual(fo["verdict"], "PASS", fo)
+            self.assertEqual(set(fo["negative_guards"].values()), {"CAUGHT"}, f"{fx}: {fo['negative_guards']}")
+            if fx == "all":
+                self.assertIn("v58-wave16b-live", fo["profiles"])
+                self.assertEqual(fo["negative_guards"]["tamper-v58w16b-stock-so-zero-bypass"], "CAUGHT")
+                self.assertEqual(fo["negative_guards"]["tamper-v58w16b-ois-mode-zero-strict"], "CAUGHT")
+            elif fx == "parity5-all":
+                self.assertEqual(fo["schema"], "nx789j.cam.parity5.v1")
+                self.assertEqual(len(fo["negative_guards"]), 9)
+
+        # 5) HTML/MD rendering of Stock-Parity telemetry & warnings is XSS-safe, pure-LF, zero-CDN
+        w16_xss = json.loads(json.dumps(w16))
+        w16_xss["warnings"].append("ois_test_<script>alert(1)</script>")
+        ht = vcl.render_report_html(w16_xss)
+        self.assertEqual(ht.count("\r"), 0)
+        self.assertNotIn("<script>alert(1)</script>", ht)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", ht)
+        self.assertIn("Stock-Parity Telemetry", ht)
+        self.assertNotIn("http://", ht)
+        self.assertNotIn("https://", ht)
+
+    def test_144_wave40_wave_pipeline_5stage_stock_so_fail_closed_and_triage_correlation(self) -> None:
+        import wave_pipeline as wp
+
+        ok_log = (
+            "dev=nx789j live_frames=22161 pd_frames=21295 exp_delay=2 ois_mode=0 live_err=0 pd_err=0\n"
+            "cam3ad: M3_MF_STILL sid=6 cam_id=0 route=3 N=4+2 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 "
+            "flags=0x68 ocl_disp=0 m3=184.2ms m4=42.8ms tot=227.0ms snr=+6.85dB hl=38.4% ghost=1.2% svm=0KB rss=218400KB pred=248MB\n"
+        )
+        bad_so_log = ok_log.replace("stock_so=1", "stock_so=0").replace("flags=0x68", "flags=0x70")
+        bad_rss_log = ok_log.replace("rss=218400KB", "rss=380000KB")
+
+        p5_man = {
+            "stage1": {"cand": {"sensor": "ov50e40", "exp_delay": 2, "ois_mode": 0, "live_frames": 22161, "pd_frames": 21295}},
+            "stage2": {"ref": {"r_gain": 2.15, "b_gain": 2.10, "cct": 4500, "adrc": 1.40}, "cand": {"r_gain": 2.16, "b_gain": 2.11, "cct": 4510, "adrc": 1.41}},
+            "stage3": {"cand": {"used_stock_so": 1, "resp_flags": 0x68, "peak_rss_mb": 213.3, "svm_live_kb": 0}},
+            "stage4": {"ref": {"usecase": "ZSL_MFNR_HDR", "LTM": {"knee_hi": 0.88}}, "cand": {"usecase": "ZSL_MFNR_HDR", "LTM": {"knee_hi": 0.885}}},
+            "stage5": {"cand": {"is_display_p3": True, "color_profile": "Display P3"}},
+        }
+
+        with tempfile.TemporaryDirectory(prefix="test_w40_wp_") as td:
+            tdp = pathlib.Path(td)
+            wdir = tdp / "wave"
+            wdir.mkdir()
+            p5_path = tdp / "p5.json"
+            p5_path.write_text(json.dumps(p5_man) + "\n", encoding="utf-8", newline="\n")
+
+            log_ok_p = tdp / "ok.log"
+            log_ok_p.write_text(ok_log, encoding="utf-8", newline="\n")
+            v_ok = wp.run_wave_pipeline(
+                wave_dir=wdir, wave_name="v58-wave16b", out_dir=tdp / "out_ok",
+                log_file=log_ok_p, make_blind=False, parity_5stage_manifest=p5_path,
+            )
+            self.assertTrue(v_ok["overall_pass"], v_ok["gate_failures"])
+            self.assertTrue((tdp / "out_ok" / "stock_parity_5stage.json").is_file())
+            self.assertTrue(any("ois_mode_zero_flagged" in w for w in v_ok["warnings"]))
+
+            # USED_STOCK_SO=0 bypass in log -> wave_pipeline MUST fail closed + triage P0_CRITICAL!
+            log_bad_p = tdp / "bad_so.log"
+            log_bad_p.write_text(bad_so_log, encoding="utf-8", newline="\n")
+            v_bad = wp.run_wave_pipeline(
+                wave_dir=wdir, wave_name="v58-wave16b-bad", out_dir=tdp / "out_bad",
+                log_file=log_bad_p, make_blind=False, parity_5stage_manifest=p5_path,
+            )
+            self.assertFalse(v_bad["overall_pass"])
+            self.assertTrue(any("STOCK_SO_BYPASSED_FAIL_CLOSED" in g for g in v_bad["gate_failures"]))
+            self.assertTrue(any(s["defect_code"] == "STOCK_SO_BYPASSED_OR_SILENT_DOWNGRADE" and s["severity"] == "P0_CRITICAL" for s in v_bad["triage"]["suspects"]))
+
+            # Jetsam >= 368 MiB in log -> wave_pipeline MUST fail closed!
+            log_rss_p = tdp / "bad_rss.log"
+            log_rss_p.write_text(bad_rss_log, encoding="utf-8", newline="\n")
+            v_rss = wp.run_wave_pipeline(
+                wave_dir=wdir, wave_name="v58-wave16b-rss", out_dir=tdp / "out_rss",
+                log_file=log_rss_p, make_blind=False, parity_5stage_manifest=p5_path,
+            )
+            self.assertFalse(v_rss["overall_pass"])
+            self.assertTrue(any("CAM3AD_JETSAM_OVER_368MB" in g for g in v_rss["gate_failures"]))
+
+    def test_145_wave40_fleet_dashboard_parity5_stock_so_p0_breach_and_v58w16b_silicon_snapshot(self) -> None:
+        import fleet_dashboard as fd
+        import verify_cam_live as vcl
+
+        # 1) Offline fleet suites all / parity5-all / trend-all / bundle-all all PASS
+        for fx in ("all", "parity5-all", "trend-all", "bundle-all"):
+            rf = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--offline-fixture", fx],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rf.returncode, 0, f"fleet {fx}: {rf.stdout + rf.stderr}")
+            fo = json.loads(rf.stdout)
+            self.assertEqual(fo["verdict"], "PASS", fo)
+            if fx == "all":
+                self.assertEqual(fo["checks"]["stock_parity_5stage_and_v58w16b"], "PASS")
+            elif fx == "trend-all":
+                self.assertEqual(fo["scenarios"]["real-silicon-v58w16b-cam-parity"]["verdict"], "PASS")
+
+        # 2) extract_silicon_wave_snapshot captures v58-wave16b live_frames/pd_frames/exp_delay/ois_mode[FLAGGED]
+        with tempfile.TemporaryDirectory(prefix="test_w16b_sil_") as td:
+            tdp = pathlib.Path(td)
+            wd = tdp / "t155-full-platform-v58-wave16b"
+            (wd / "fleet_live_bundle_01" / "verdicts").mkdir(parents=True)
+            w16b_verdict = vcl.run_offline_suite("v58-wave16b-live")
+            (wd / "fleet_live_bundle_01" / "verdicts" / "cam_live.json").write_text(
+                json.dumps(w16b_verdict) + "\n", encoding="utf-8", newline="\n",
+            )
+            acc = {
+                "trial": "t155-full-platform-v58-wave16b", "git_commit": "c57c501", "boot_to_com7_s": 61.8,
+                "checks": {
+                    "ips_after_ui": 0,
+                    "cam_stats": {"rc": 0, "out": "dev=nx789j live_frames=22161 pd_frames=21295 ois_mode=0 exp_delay=2 live_err=0 pd_err=0\n"},
+                },
+            }
+            (wd / "v58_wave16b_accept.json").write_text(json.dumps(acc) + "\n", encoding="utf-8", newline="\n")
+            snap = fd.extract_silicon_wave_snapshot(wd, tdp, replay_com6=False, merge_live_com7=True)
+            sil = snap["silicon_telemetry"]
+            self.assertEqual(sil["cam_live_frames"], 22161)
+            self.assertEqual(sil["cam_pd_frames"], 21295)
+            self.assertEqual(sil["cam_exp_delay"], 2)
+            self.assertEqual(sil["cam_ois_mode"], 0)
+            self.assertTrue(sil["cam_ois_flagged"])
+            self.assertTrue(sil["cam_used_stock_so"])
+            self.assertEqual(sil["ips_crashes"], 0)
+            self.assertEqual(snap["verdict"], "WARN")
+            self.assertTrue(snap["overall_pass"])
+            self.assertTrue(any("ois_mode_zero_flagged" in a["detail"] for a in snap["action_items"]))
+
+            # 3) STOCK_SO bypass inside cam_parity5 triggers P0_CRITICAL safety breach!
+            p5_bad = {"schema": "nx789j.cam.parity5.v1", "readonly": True, "verdict": "FAIL", "overall_pass": False, "stock_so_enforced": False, "checks_passed": 4, "checks_failed": 1, "failures": ["stage3_used_stock_so_fail_closed"]}
+            f_bad = fd.build_fleet_summary([("cam_parity5", p5_bad)])
+            self.assertEqual(f_bad["verdict"], "FAIL")
+            self.assertFalse(f_bad["safety_invariants_ok"])
+            self.assertTrue(any(a["code"] == "STOCK_SO_BYPASS_VIOLATION" and a["severity"] == "P0_CRITICAL" for a in f_bad["action_items"]))
+
+    def test_146_wave40_pure_lf_anti_tamper_and_146_test_milestone(self) -> None:
+        import fleet_dashboard as fd
+
+        # 1) Pure LF across all scripts/cam_eval/*.py (zero CR bytes)
+        for fname in ("eval_iq.py", "verify_cam_live.py", "fleet_dashboard.py", "wave_pipeline.py", "test_eval_iq_host.py"):
+            raw = (THIS_DIR / fname).read_bytes()
+            self.assertEqual(raw.count(b"\r"), 0, f"CR found in {fname}")
+
+        # 2) Gate 8 signed bundle semantic parity holds across Wave 40 morning bundle export
+        green_in, _, _ = fd._make_offline_fleet_fixtures()
+        f1 = fd.build_fleet_summary(green_in[:5])
+        f2 = fd.build_fleet_summary(green_in)
+        with tempfile.TemporaryDirectory(prefix="test_w40_gate8_") as td:
+            bdir = pathlib.Path(td) / "w40_bundle"
+            fd.export_morning_bundle(f1, bdir, wave_name="v58-wave13")
+            man = fd.export_morning_bundle(f2, bdir, wave_name="v58-wave16b")
+            self.assertTrue(man["self_verify_ok"])
+            vb = fd.verify_morning_bundle(bdir, require_pass=True)
+            self.assertEqual((vb["checks_passed"], vb["checks_failed"]), (8, 0))
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 146)
 
 
 if __name__ == "__main__":

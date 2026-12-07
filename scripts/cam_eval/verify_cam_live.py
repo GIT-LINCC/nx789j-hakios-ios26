@@ -50,6 +50,19 @@ DIFF_SCHEMA = "nx789j.cam.diff.v1"
 BUNDLE_SCHEMA = "nx789j.cam.bundle.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.cam.bundle_verify.v1"
 TREND_SCHEMA = "nx789j.cam.trend.v1"
+PARITY5_SCHEMA = "nx789j.cam.parity5.v1"
+
+CAM3AD_M3_RESP_F_USED_STOCK_SO = 0x08
+CAM3AD_M3_RESP_F_USED_STOCK_OCL = 0x10
+JETSAM_PEAK_CEILING_MB = 368
+JETSAM_PEAK_CEILING_KB = JETSAM_PEAK_CEILING_MB * 1024
+
+STOCK_EXP_DELAY_BY_SENSOR_ID: Dict[int, int] = {
+    0: 2,  # OV50E40 (1x / 2x ISZ): N+2
+    1: 2,  # OV50D40 (0.5x UW): N+2
+    2: 2,  # OV16A1Q (Front UDC): N+2
+    3: 1,  # OV02F10 (Macro): N+1
+}
 
 CAM_TREND_CSV_FIELDS = [
     "wave", "verdict", "checks_passed", "checks_failed",
@@ -75,9 +88,11 @@ ALL_FIXTURES = (
     "diff-all",
     "bundle-all",
     "trend-all",
+    "parity5-all",
     "boot-idle",
     "v58-wave7-live",
     "v58-wave9-live",
+    "v58-wave16b-live",
     "streaming-1x",
     "post-capture",
     "multicam-done",
@@ -235,10 +250,11 @@ def parse_cam_stats(text: str) -> Dict[str, Any]:
         "s3b_ok", "s3b_pat_frames", "s3b_scene_frames", "s3b_err",
         "live", "live_on", "live_sensor", "live_frames",
         "s0", "s1", "s2", "s3",
-        "vcm_ok", "vcm_pos", "vcm_steps", "ois_mode",
+        "vcm_ok", "vcm_pos", "vcm_steps", "ois_mode", "ois_err",
         "pd_en", "pd_frames", "pd_err",
         "live_err", "live_rearm", "live_ovf", "live_wdog", "dma_held",
         "active", "q",
+        "exp_delay", "exp_w", "exp_p",
     }
     hex_fields = {"s3_id", "s0_id", "s3a_tpg", "s3a_csid", "s3a_vfe", "s3a_fnv", "s3a_sf", "s3b_fnv"}
     pair_fields = {"cmddb", "smmu_smr", "smmu_cb", "s3_bus", "s0_bus", "camcc"}
@@ -322,8 +338,90 @@ def parse_crash_list(text: str) -> List[str]:
     return hits
 
 
+def parse_m3_stock_so_telemetry(text: str) -> Dict[str, Any]:
+    """Parse verbatim Wave 14+ cam3ad/spectra-m3 USED_STOCK_SO (0x08), fallback & Jetsam RSS tokens."""
+    m3_events = 0
+    stock_so_ok = 0
+    stock_so_bypass = 0
+    silent_downgrades = 0
+    mfnr_init_rc_errs: List[int] = []
+    stock_so_rc_errs: List[int] = []
+    flags_seen: List[int] = []
+    rss_kb_vals: List[int] = []
+    svm_kb_vals: List[int] = []
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        for m_rss in re.findall(r"\brss=(\d+)\s*KB\b", line, re.I):
+            rss_kb_vals.append(int(m_rss))
+        for m_svm in re.findall(r"\bsvm=(\d+)\s*KB\b", line, re.I):
+            svm_kb_vals.append(int(m_svm))
+
+        is_m3_line = ("M3_MF_STILL" in line) or ("spectra-m3:" in line and "stock_so=" in line)
+        if is_m3_line:
+            m3_events += 1
+            m_so = re.search(r"\bstock_so=(\d+)\b", line)
+            m_ocl = re.search(r"\bocl=(\d+)\b", line)
+            m_fl = re.search(r"\bflags=(0x[0-9a-fA-F]+|\d+)\b", line)
+            m_init = re.search(r"\bmfnr_init_rc=(-?\d+)\b", line)
+            m_st = re.search(r"\bstatus=(-?\d+)\b", line)
+
+            so_val = int(m_so.group(1)) if m_so else None
+            ocl_val = int(m_ocl.group(1)) if m_ocl else None
+            fl_val = int(m_fl.group(1), 0) if m_fl else None
+            if fl_val is not None:
+                flags_seen.append(fl_val)
+            if m_init is not None and int(m_init.group(1)) != 0:
+                mfnr_init_rc_errs.append(int(m_init.group(1)))
+
+            bit_ok = True if fl_val is None else bool(fl_val & CAM3AD_M3_RESP_F_USED_STOCK_SO)
+            if so_val == 1 and bit_ok:
+                stock_so_ok += 1
+            else:
+                stock_so_bypass += 1
+                status_ok = (m_st is not None and int(m_st.group(1)) == 0) or ("fusion OK" in line)
+                if status_ok or (ocl_val == 1 and so_val == 0):
+                    silent_downgrades += 1
+            continue
+
+        m_fb = re.search(r"Stock libmfnr_network\.so[^\n]*stock_so_rc=(-?\d+)", line, re.I)
+        if m_fb:
+            rc_v = int(m_fb.group(1))
+            if rc_v != 0:
+                stock_so_rc_errs.append(rc_v)
+            stock_so_bypass += 1
+            continue
+
+        if re.search(
+            r"(?:falling back to 32-kernel OCL|CAM3AD_M3_MF_F_OCL_KERNEL_ONLY|used_stock_so\s*=\s*0\b|USED_STOCK_SO[^\n]{0,12}=\s*0\b)",
+            line,
+            re.I,
+        ):
+            stock_so_bypass += 1
+            if "CAM3AD_M3_MF_F_OCL_KERNEL_ONLY" in line or "used_stock_so=0" in line.lower():
+                silent_downgrades += 1
+
+    peak_rss_kb = max(rss_kb_vals) if rss_kb_vals else None
+    peak_svm_kb = max(svm_kb_vals) if svm_kb_vals else None
+    enforced = (stock_so_bypass == 0) and (len(stock_so_rc_errs) == 0) and (m3_events == 0 or stock_so_ok == m3_events)
+    return {
+        "m3_mf_events": m3_events,
+        "stock_so_ok": stock_so_ok,
+        "stock_so_bypass": stock_so_bypass,
+        "silent_downgrade": silent_downgrades,
+        "mfnr_init_rc_errors": mfnr_init_rc_errs,
+        "stock_so_rc_errors": stock_so_rc_errs,
+        "flags_seen": flags_seen,
+        "peak_rss_kb_log": peak_rss_kb,
+        "peak_svm_kb_log": peak_svm_kb,
+        "used_stock_so_enforced": enforced,
+    }
+
+
 def parse_log_errors(text: str) -> Dict[str, Any]:
-    """Scan camera daemon/kernel logs for blocking runtime faults."""
+    """Scan camera daemon/kernel logs for blocking runtime faults and Stock-First M3 USED_STOCK_SO integrity."""
     fsbp_12780 = len(
         re.findall(r"(?:fsbp_Autofocus[^\n]{0,60}(?:-12780|unexpected pixel format)|PF_BGRA[^\n]{0,30}err)", text, re.I)
     )
@@ -341,11 +439,22 @@ def parse_log_errors(text: str) -> Dict[str, Any]:
     crash_markers = len(
         re.findall(r"(?:SIGSEGV|SIGBUS|SIGABRT|EXC_BAD_ACCESS|\bpanic\b)", text, re.I)
     )
+    m3_tel = parse_m3_stock_so_telemetry(text)
     return {
         "fsbp_af_12780": fsbp_12780,
         "hw_faults": hw_faults,
         "sw_fallbacks": sw_fallbacks,
         "crash_markers": crash_markers,
+        "m3_mf_events": m3_tel["m3_mf_events"],
+        "stock_so_ok": m3_tel["stock_so_ok"],
+        "stock_so_bypass": m3_tel["stock_so_bypass"],
+        "silent_downgrade": m3_tel["silent_downgrade"],
+        "mfnr_init_rc_errors": m3_tel["mfnr_init_rc_errors"],
+        "stock_so_rc_errors": m3_tel["stock_so_rc_errors"],
+        "flags_seen": m3_tel["flags_seen"],
+        "peak_rss_kb_log": m3_tel["peak_rss_kb_log"],
+        "peak_svm_kb_log": m3_tel["peak_svm_kb_log"],
+        "used_stock_so_enforced": m3_tel["used_stock_so_enforced"],
     }
 
 
@@ -517,6 +626,8 @@ def verify_camera_live(
     expect_profile: str = "any",
     require_ps: bool = True,
     diag_json_text: str = "",
+    require_ois_closed_loop: bool = False,
+    require_stock_so_evidence: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate all read-only NX789J live camera invariants and emit strict JSON verdict."""
     if expect_profile not in VALID_PROFILES:
@@ -531,6 +642,7 @@ def verify_camera_live(
 
     checks: List[Dict[str, Any]] = []
     failures: List[str] = []
+    warnings: List[str] = []
 
     def _chk(name: str, ok: bool, detail: str) -> None:
         checks.append({"name": name, "pass": bool(ok), "detail": detail})
@@ -622,6 +734,42 @@ def verify_camera_live(
                 stats.get("dma_held") == 0 and camcc == [0, 0],
                 f"dma_held={stats.get('dma_held')} camcc={camcc}",
             )
+        # Wave 40 Iron Law 2: Stock sensormodule exposure shadow delay calibration (OV50E40/OV50D40/OV16A1Q=N+2, OV02F10=N+1)
+        if stats.get("exp_delay") is not None:
+            lsid = int(stats.get("live_sensor") or 0)
+            exp_want = STOCK_EXP_DELAY_BY_SENSOR_ID.get(lsid, 2)
+            _chk(
+                "dcam_exp_delay_calibrated",
+                int(stats["exp_delay"]) == exp_want,
+                f"live_sensor={lsid} exp_delay={stats['exp_delay']} (expected N+{exp_want})",
+            )
+
+    # Wave 40 Iron Law 2: Explicitly flag ois_mode=0 on main sensor after/during capture frames
+    ois_flagged = False
+    if (
+        stats.get("present")
+        and stats.get("ois_mode") == 0
+        and int(stats.get("live_sensor") or 0) == 0
+        and ((stats.get("live_frames") or 0) > 0 or stats.get("live_on") == 1)
+    ):
+        ois_flagged = True
+        warnings.append(
+            f"ois_mode_zero_flagged: live_sensor={stats.get('live_sensor')} ois_mode=0 "
+            f"live_frames={stats.get('live_frames')} pd_frames={stats.get('pd_frames')} "
+            f"(Iron Law 2: main sensor OIS closed-loop disabled)"
+        )
+        if require_ois_closed_loop:
+            _chk(
+                "dcam_ois_closed_loop_enabled",
+                False,
+                f"live_sensor={stats.get('live_sensor')} ois_mode=0 (strict OIS closed-loop required)",
+            )
+    elif require_ois_closed_loop and stats.get("present") and int(stats.get("live_sensor") or 0) == 0:
+        _chk(
+            "dcam_ois_closed_loop_enabled",
+            (stats.get("ois_mode") or 0) > 0,
+            f"live_sensor={stats.get('live_sensor')} ois_mode={stats.get('ois_mode')}",
+        )
 
     # 3. Live process health (`cam3ad` + `cameracaptured`)
     if require_ps or ps_text.strip():
@@ -641,6 +789,25 @@ def verify_camera_live(
         log_err["hw_faults"] == 0 and log_err["crash_markers"] == 0,
         f"hw_faults={log_err['hw_faults']} crash_markers={log_err['crash_markers']}",
     )
+    # Wave 40 Iron Law 1 & 4: Fail-closed USED_STOCK_SO (0x08) == 1 gate whenever M3 logs are observed (or strictly required)
+    stock_so_enforced = bool(log_err["used_stock_so_enforced"])
+    if log_err["m3_mf_events"] > 0 or log_err["stock_so_bypass"] > 0 or require_stock_so_evidence:
+        so_ok = stock_so_enforced and (not require_stock_so_evidence or log_err["stock_so_ok"] > 0)
+        if not so_ok:
+            stock_so_enforced = False
+        _chk(
+            "m3_used_stock_so_enforced",
+            so_ok,
+            f"m3_events={log_err['m3_mf_events']} stock_so_ok={log_err['stock_so_ok']} "
+            f"bypass={log_err['stock_so_bypass']} silent_downgrade={log_err['silent_downgrade']} "
+            f"stock_so_rc_errs={log_err['stock_so_rc_errors']} flags={[hex(f) for f in log_err['flags_seen'][:4]]}",
+        )
+    if log_err["peak_rss_kb_log"] is not None:
+        _chk(
+            "log_cam3ad_jetsam_under_368mb",
+            0 <= int(log_err["peak_rss_kb_log"]) < JETSAM_PEAK_CEILING_KB,
+            f"log_peak_rss={log_err['peak_rss_kb_log']}KB (need < {JETSAM_PEAK_CEILING_KB}KB / {JETSAM_PEAK_CEILING_MB}MiB)",
+        )
 
     # 4b. Optional cam3ad --diag-json (`nx789j.cam3ad.diag.v1`) NEON / job_pool / SVM / OCL / Jetsam / M3 / M4 check
     if diag["present"]:
@@ -678,7 +845,10 @@ def verify_camera_live(
         )
         # 4c. Live daemon M3 memory watermark & capability guard (Wave 9/10 ZERO_SVM_LEAK & Jetsam budget)
         if diag["valid_json"] and diag["daemon_m3_status_ok"] is True:
-            rss_limit_kb = int(j_soft if (j_soft is not None and j_soft > 0) else 384) * 1024
+            rss_limit_kb = min(
+                int(j_soft if (j_soft is not None and j_soft > 0) else 384) * 1024,
+                JETSAM_PEAK_CEILING_KB,
+            )
             cur_rss = diag["daemon_cur_rss_kb"]
             svm_live = diag["daemon_svm_live_kb"]
             idle_cam = bool(stats.get("present") and stats.get("live_on") == 0 and stats.get("active") == 0)
@@ -687,8 +857,8 @@ def verify_camera_live(
             # first multi-frame capture (`frames_m3_mf > 0`). Both cold boot (`sessions=0`, ~34.2 MB RSS,
             # v58-wave7) and post-live-preview idle without shutter (`sessions>=1, shots=0`, ~43.7 MB RSS,
             # v58-wave9 #1248) legitimately hold `mfnr=0 hdr=0 udc=0` and `svm_live=0KB` within a strict
-            # `<= 64 MiB (65536 KB)` idle RSS cap. Any RSS > 64 MiB, live SVM > 0 KB, or missing caps
-            # after `shots > 0` remains strictly FAIL.
+            # `<= 64 MiB (65536 KB)` idle RSS cap. Any active RSS >= 368 MiB (376832 KB), idle RSS > 64 MiB,
+            # live SVM > 0 KB, or missing caps after `shots > 0` remains strictly FAIL.
             lazy_idle_m3 = bool(
                 idle_cam
                 and (diag["daemon_mf_shots"] or 0) == 0
@@ -696,7 +866,9 @@ def verify_camera_live(
                 and expect_profile in ("any", "boot-idle", "post-capture")
             )
             eff_rss_limit_kb = min(rss_limit_kb, 65536) if lazy_idle_m3 else rss_limit_kb
-            rss_ok = (cur_rss is None) or (0 <= cur_rss <= eff_rss_limit_kb)
+            rss_ok = (cur_rss is None) or (
+                (0 <= cur_rss <= eff_rss_limit_kb) if lazy_idle_m3 else (0 <= cur_rss < eff_rss_limit_kb)
+            )
             svm_ok = (svm_live is None) or (svm_live == 0 if idle_cam else (0 <= svm_live <= 131072))
             caps_ok = (
                 lazy_idle_m3
@@ -755,6 +927,18 @@ def verify_camera_live(
 
     passed = sum(1 for c in checks if c["pass"])
     failed = len(checks) - passed
+    stock_parity_summary = {
+        "exp_delay": stats.get("exp_delay"),
+        "expected_exp_delay": STOCK_EXP_DELAY_BY_SENSOR_ID.get(int(stats.get("live_sensor") or 0), 2) if stats.get("present") else None,
+        "ois_mode": stats.get("ois_mode"),
+        "ois_flagged": ois_flagged,
+        "used_stock_so_enforced": stock_so_enforced,
+        "m3_mf_events": log_err["m3_mf_events"],
+        "stock_so_ok_events": log_err["stock_so_ok"],
+        "stock_so_bypass_events": log_err["stock_so_bypass"],
+        "silent_downgrade_events": log_err["silent_downgrade"],
+        "jetsam_ceiling_mb": JETSAM_PEAK_CEILING_MB,
+    }
     return {
         "schema": VERIFY_SCHEMA,
         "verdict": "PASS" if failed == 0 else "FAIL",
@@ -762,6 +946,9 @@ def verify_camera_live(
         "profile": expect_profile,
         "checks_passed": passed,
         "checks_failed": failed,
+        "stock_so_enforced": stock_so_enforced,
+        "ois_flagged": ois_flagged,
+        "warnings": warnings,
         "failures": failures,
         "checks": checks,
         "parsed": {
@@ -776,6 +963,7 @@ def verify_camera_live(
             "crashes": crashes,
             "log_errors": log_err,
             "diag_json": diag if diag["present"] else None,
+            "stock_parity": stock_parity_summary,
         },
     }
 
@@ -834,12 +1022,35 @@ def _make_fixture(name: str) -> Tuple[str, str, str, str, str, str]:
         )
         return ping, stats, ps_ok, "", "", "post-capture"
 
+    if name == "v58-wave16b-live":
+        # Real NX789J v58-wave16b live silicon telemetry baseline (Wave 40):
+        # live_frames=22161, pd_frames=21295, exp_delay=2 (OV50E40 N+2), ois_mode=0 [FLAGGED!], 0 .ips,
+        # Wave 14 Stock libmfnr_network.so USED_STOCK_SO (0x08)=1, peak RSS 218400KB (< 368 MiB), 0 SVM leak.
+        ping = (
+            "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=6 f3a=21840 fpd=21295 "
+            "neon=1 workers=7 job_pool=1 m3_ready=1 m4_ready=1 resident_threads=0\n"
+        )
+        stats = base_stats + (
+            "live=1 live_on=0 live_sensor=0 live_frames=22161 s0=22161 s1=0 s2=0 s3=0 "
+            "vcm_ok=1 vcm_pos=200 vcm_steps=159 ois_mode=0 af_cal=210/780/512 pd_en=1 pd_frames=21295 pd_err=0 eep=0x7/0x7 "
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0 exp_delay=2 exp_w=420 exp_p=418\n"
+        )
+        log_w16b = (
+            "cam3ad: M3_MF_STILL sid=6 cam_id=0 route=3 N=4+2 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 "
+            "flags=0x68 ocl_disp=0 m3=184.2ms(u=12.1/a=160.4/p=11.7) m4=42.8ms tot=227.0ms "
+            "snr=+6.85dB hl=38.4% ghost=1.2% svm=0KB rss=218400KB pred=248MB\n"
+            "spectra-m3: M3+M4 fusion OK sid=6 cam_id=0 route=3 N=4+2 (used=4+2) 4096x3072 in 231.4 ms "
+            "(stock_so=1 ocl=0 ocl_disp=0 m3=184.2ms m4=42.8ms ipc=227.0ms snr=+6.85dB hl=38.4% ghost=1.2% "
+            "svm=0KB rss=218400KB pred=248MB flags=0x68)\n"
+        )
+        return ping, stats, ps_ok, "", log_w16b, "post-capture"
+
     if name == "streaming-1x":
         ping = "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=1 f3a=240 fpd=238\n"
         stats = base_stats + (
             "live=1 live_on=1 live_sensor=0 live_frames=245 s0=245 s1=0 s2=0 s3=0 "
             "vcm_ok=1 vcm_pos=540 vcm_steps=18 ois_mode=1 af_cal=210/780/512 pd_en=1 pd_frames=240 pd_err=0 eep=0x7/0x7 "
-            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=4 active=1 camcc=1/1 q=0\n"
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=4 active=1 camcc=1/1 q=0 exp_delay=2 exp_w=48 exp_p=46\n"
         )
         return ping, stats, ps_ok, "", log_ok, "streaming-1x"
 
@@ -847,8 +1058,8 @@ def _make_fixture(name: str) -> Tuple[str, str, str, str, str, str]:
         ping = "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=1 f3a=420 fpd=412\n"
         stats = base_stats + (
             "live=1 live_on=0 live_sensor=0 live_frames=430 s0=430 s1=0 s2=0 s3=0 "
-            "vcm_ok=1 vcm_pos=512 vcm_steps=32 ois_mode=0 af_cal=210/780/512 pd_en=1 pd_frames=418 pd_err=0 eep=0x7/0x7 "
-            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0\n"
+            "vcm_ok=1 vcm_pos=512 vcm_steps=32 ois_mode=1 af_cal=210/780/512 pd_en=1 pd_frames=418 pd_err=0 eep=0x7/0x7 "
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0 exp_delay=2 exp_w=64 exp_p=62\n"
         )
         return ping, stats, ps_ok, "", log_ok, "post-capture"
 
@@ -856,8 +1067,8 @@ def _make_fixture(name: str) -> Tuple[str, str, str, str, str, str]:
         ping = "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=4 f3a=960 fpd=610\n"
         stats = base_stats + (
             "live=1 live_on=0 live_sensor=2 live_frames=1020 s0=510 s1=240 s2=270 s3=0 "
-            "vcm_ok=1 vcm_pos=512 vcm_steps=44 ois_mode=0 af_cal=210/780/512 pd_en=1 pd_frames=505 pd_err=0 eep=0x7/0x7 "
-            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0\n"
+            "vcm_ok=1 vcm_pos=512 vcm_steps=44 ois_mode=1 af_cal=210/780/512 pd_en=1 pd_frames=505 pd_err=0 eep=0x7/0x7 "
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0 exp_delay=2 exp_w=96 exp_p=94\n"
         )
         return ping, stats, ps_ok, "", log_ok, "multicam-done"
 
@@ -953,7 +1164,175 @@ def _make_fixture_diag(name: str) -> str:
             "daemon_svm_live_kb": 0,
             "daemon_mf_shots": 0,
         })
+    if name == "v58-wave16b-live":
+        return json.dumps({
+            "schema": "nx789j.cam3ad.diag.v1",
+            "readonly": True,
+            "status": 0,
+            "arch": "arm64",
+            "neon_enabled": True,
+            "neon_kernels": 16,
+            "max_workers": 7,
+            "job_pool_supported": True,
+            "resident_threads": 0,
+            "svm_cache_bytes": 0,
+            "ocl_kernels": 32,
+            "m3_ready": True,
+            "m4_ready": True,
+            "jetsam_soft_mb": 384,
+            "jetsam_hard_mb": 512,
+            "daemon_ping_ok": True,
+            "daemon_status": 0,
+            "daemon_libs": 1,
+            "daemon_awb": 1,
+            "daemon_aec": 1,
+            "daemon_pdlib": 1,
+            "daemon_sessions": 6,
+            "daemon_f3a": 21840,
+            "daemon_fpd": 21295,
+            "daemon_m3_status_ok": True,
+            "daemon_mfnr_ready": 1,
+            "daemon_hdr_ready": 1,
+            "daemon_udc_ready": 1,
+            "daemon_cur_rss_kb": 218400,
+            "daemon_svm_live_kb": 0,
+            "daemon_mf_shots": 18,
+        })
     return ""
+
+
+def run_offline_parity5_suite() -> Dict[str, Any]:
+    """Deterministic CI suite for CAMERA_STOCK_PARITY_RULES.md 5-Stage White-Box Diff & fail-closed guards."""
+    this_dir = pathlib.Path(__file__).resolve().parent
+    if str(this_dir) not in sys.path:
+        sys.path.insert(0, str(this_dir))
+    import eval_iq as iq  # noqa: E402
+
+    base_manifest = {
+        "stage1": {
+            "ref": {"sensor": "ov50e40", "exp_delay": 2, "ois_mode": 1, "et_ms": 33.3, "iso": 400, "analog_gain": 4.0, "frame_exp_ratio": 4.0, "vcm_dac": 205},
+            "cand": {"sensor": "ov50e40", "exp_delay": 2, "ois_mode": 1, "et_ms": 33.2, "iso": 402, "analog_gain": 4.02, "frame_exp_ratio": 4.0, "vcm_dac": 200, "live_frames": 22161, "pd_frames": 21295, "live_err": 0, "pd_err": 0, "dma_held": 0, "ips_crashes": 0},
+        },
+        "stage2": {
+            "ref": {"r_gain": 2.145, "b_gain": 2.102, "cct": 4487.0, "adrc": 1.42},
+            "cand": {"r_gain": 2.152, "b_gain": 2.108, "cct": 4495.0, "adrc": 1.426},
+        },
+        "stage3": {
+            "ref": {"hl_clip_pct": 0.42, "p99_9": 980.0, "p99_99": 1012.0},
+            "cand": {"used_stock_so": 1, "resp_flags": 0x68, "peak_rss_mb": 213.3, "svm_live_kb": 0, "hl_clip_pct": 0.48, "p99_9": 984.0, "p99_99": 1014.0},
+        },
+        "stage4": {
+            "ref": {"usecase": "ZSL_MFNR_HDR", "feature_mask": 0x3F, "LTM": {"enable": True, "knee_hi": 0.88, "strength": 0.65}, "GTM": {"gain": 1.12}, "Demosaic": {"mode": 2}, "ANR": {"scale": 1.0}, "ASF": {"sharp": 0.42}},
+            "cand": {"usecase": "ZSL_MFNR_HDR", "feature_mask": 0x3F, "LTM": {"enable": True, "knee_hi": 0.885, "strength": 0.655}, "GTM": {"gain": 1.125}, "Demosaic": {"mode": 2}, "ANR": {"scale": 1.01}, "ASF": {"sharp": 0.422}},
+        },
+        "stage5": {
+            "ref": {"color_matrix": "Display P3", "codec": "HEIC"},
+            "cand": {
+                "color_matrix": "Display P3",
+                "codec": "HEIC",
+                "color_profile": "Display P3",
+                "is_display_p3": True,
+                "exif": {
+                    "Make": "Apple", "Model": "iPhone17,1", "LensModel": "Back Wide Camera 24mm f/1.7",
+                    "FocalLength": 6.86, "FocalLengthIn35mmFilm": 24.0, "FNumber": 1.7,
+                    "ExposureTime": 0.0333, "ISOSpeedRatings": 400, "DateTimeOriginal": "2026:12:07 20:16:28",
+                    "Orientation": 1,
+                },
+            },
+        },
+        "hard_metrics": {
+            "ssim": 0.962,
+            "delta_e00_neutral": 1.12,
+            "delta_e00_shadow": 1.48,
+            "white_text_clip_diff_pct": 0.14,
+            "stroke_contrast_ratio": 0.965,
+            "sharpness_ratio_vs_ref": 1.01,
+            "dark_noise_ratio_vs_ref": 1.04,
+            "cam3ad_peak_rss_mb": 213.3,
+        },
+    }
+
+    r_clean = iq.evaluate_stock_parity_5stage(base_manifest, require_ois_closed_loop=True, require_hard_metrics=True)
+    # Real silicon v58-wave16b: ois_mode=0 flagged as warning in non-strict mode, all other 5 stages + hard gates PASS!
+    w16b_man = json.loads(json.dumps(base_manifest))
+    w16b_man["stage1"]["cand"]["ois_mode"] = 0
+    r_w16b = iq.evaluate_stock_parity_5stage(w16b_man, require_ois_closed_loop=False, require_hard_metrics=True)
+    w16b_ok = bool(r_w16b["overall_pass"] and r_w16b["ois_flagged"] and r_w16b["warnings"])
+
+    scenarios = {
+        "parity5-stock-closed-loop-clean": {
+            "verdict": r_clean["verdict"],
+            "checks_passed": r_clean["checks_passed"],
+            "checks_failed": r_clean["checks_failed"],
+        },
+        "parity5-v58-wave16b-ois-flagged": {
+            "verdict": "PASS" if w16b_ok else "FAIL",
+            "checks_passed": r_w16b["checks_passed"],
+            "checks_failed": r_w16b["checks_failed"] if w16b_ok else max(1, r_w16b["checks_failed"]),
+        },
+    }
+    total_passed = int(r_clean["checks_passed"]) + int(r_w16b["checks_passed"])
+    total_failed = int(r_clean["checks_failed"]) + (0 if w16b_ok else max(1, int(r_w16b["checks_failed"])))
+    all_ok = bool(r_clean["overall_pass"]) and w16b_ok
+
+    def _clone() -> Dict[str, Any]:
+        return json.loads(json.dumps(base_manifest))
+
+    m_so0 = _clone()
+    m_so0["stage3"]["cand"]["used_stock_so"] = 0
+    m_so0["stage3"]["cand"]["resp_flags"] = 0x50
+    m_silent = _clone()
+    m_silent["stage3"]["cand"]["resp_flags"] = 0x60  # bit 0x08 stripped!
+    m_3a = _clone()
+    m_3a["stage2"]["cand"]["r_gain"] = 2.185  # +1.86% >= 1%
+    m_m4 = _clone()
+    m_m4["stage4"]["cand"]["LTM"]["knee_hi"] = 1.15
+    m_p3 = _clone()
+    m_p3["stage5"]["cand"]["is_display_p3"] = False
+    m_p3["stage5"]["cand"]["color_profile"] = "sRGB"
+    m_exp = _clone()
+    m_exp["stage1"]["cand"]["exp_delay"] = 1  # wrong for OV50E40 (must be 2)
+    m_jetsam = _clone()
+    m_jetsam["stage3"]["cand"]["peak_rss_mb"] = 372.0
+    m_jetsam["hard_metrics"]["cam3ad_peak_rss_mb"] = 372.0
+    m_hard = _clone()
+    m_hard["hard_metrics"]["ssim"] = 0.89
+    m_hard["hard_metrics"]["stroke_contrast_ratio"] = 0.82
+
+    neg_specs = [
+        ("neg_used_stock_so_zero_fail_closed", m_so0, False),
+        ("neg_silent_downgrade_flag_bit0x08_missing", m_silent, False),
+        ("neg_stage1_ois_mode_zero_strict", w16b_man, True),
+        ("neg_stage1_exp_delay_mismatch", m_exp, False),
+        ("neg_stage2_3a_drift_over_1pct", m_3a, False),
+        ("neg_stage4_m4_ltm_param_drift", m_m4, False),
+        ("neg_stage5_display_p3_missing", m_p3, False),
+        ("neg_jetsam_rss_over_368mb", m_jetsam, False),
+        ("neg_hard_ssim_and_stroke_contrast_drop", m_hard, False),
+    ]
+    neg_guards: Dict[str, str] = {}
+    for gname, man_b, strict_o in neg_specs:
+        rb = iq.evaluate_stock_parity_5stage(man_b, require_ois_closed_loop=strict_o, require_hard_metrics=True)
+        caught = (not rb["overall_pass"]) and rb["verdict"] == "FAIL"
+        neg_guards[gname] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": PARITY5_SCHEMA,
+        "readonly": True,
+        "mode": "offline-fixture-parity5-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "stock_so_enforced": True,
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
+    }
 
 
 def run_offline_suite(fixture: str) -> Dict[str, Any]:
@@ -967,11 +1346,16 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
         return run_offline_bundle_suite()
     if fixture == "trend-all":
         return run_offline_trend_suite()
+    if fixture == "parity5-all":
+        return run_offline_parity5_suite()
     if fixture != "all":
         ping, stats, ps, crashes, log, prof = _make_fixture(fixture)
         return verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof, diag_json_text=_make_fixture_diag(fixture))
 
-    healthy_profiles = ("boot-idle", "v58-wave7-live", "v58-wave9-live", "streaming-1x", "post-capture", "multicam-done")
+    healthy_profiles = (
+        "boot-idle", "v58-wave7-live", "v58-wave9-live", "v58-wave16b-live",
+        "streaming-1x", "post-capture", "multicam-done",
+    )
     profile_results: Dict[str, Any] = {}
     all_ok = True
     total_passed = 0
@@ -1011,6 +1395,24 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
     dw9 = json.loads(_make_fixture_diag("v58-wave9-live"))
     neg_cases.append(("tamper-v58w9-post-preview-rss-leak", pw9, json.dumps(dict(dw9, daemon_cur_rss_kb=70000))))
     neg_cases.append(("tamper-v58w9-post-preview-svm-leak", pw9, json.dumps(dict(dw9, daemon_svm_live_kb=4096))))
+    # Wave 40 tamper 7..10: v58-wave16b USED_STOCK_SO=0 bypass, wrong exp_delay, Jetsam >=368 MiB, strict ois_mode=0
+    p16, s16, ps16, cr16, lg16, prof16 = _make_fixture("v58-wave16b-live")
+    d16 = json.loads(_make_fixture_diag("v58-wave16b-live"))
+    neg_cases.append((
+        "tamper-v58w16b-stock-so-zero-bypass",
+        (p16, s16, ps16, cr16, lg16.replace("stock_so=1", "stock_so=0").replace("flags=0x68", "flags=0x70"), prof16),
+        json.dumps(d16),
+    ))
+    neg_cases.append((
+        "tamper-v58w16b-exp-delay-mismatch",
+        (p16, s16.replace("exp_delay=2", "exp_delay=1"), ps16, cr16, lg16, prof16),
+        json.dumps(d16),
+    ))
+    neg_cases.append((
+        "tamper-v58w16b-jetsam-over-368mb",
+        (p16, s16, ps16, cr16, lg16, prof16),
+        json.dumps(dict(d16, daemon_cur_rss_kb=378000)),
+    ))
 
     neg_results: Dict[str, str] = {}
     for name, (ping, stats, ps, crashes, log, prof), diag_t in neg_cases:
@@ -1022,6 +1424,16 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
         else:
             total_failed += 1
             all_ok = False
+    r_ois_strict = verify_camera_live(
+        p16, s16, ps16, cr16, lg16, expect_profile=prof16, diag_json_text=json.dumps(d16), require_ois_closed_loop=True
+    )
+    ois_caught = r_ois_strict["verdict"] == "FAIL"
+    neg_results["tamper-v58w16b-ois-mode-zero-strict"] = "CAUGHT" if ois_caught else "MISSED"
+    if ois_caught:
+        total_passed += 1
+    else:
+        total_failed += 1
+        all_ok = False
 
     return {
         "schema": VERIFY_SCHEMA,
@@ -1781,7 +2193,10 @@ def compare_camera_reports(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[s
         if (cjsoft is not None and int(cjsoft) < 256) or (cjhard is not None and int(cjhard) < 384):
             diag_bad.append(f"jetsam={cjsoft}/{cjhard}MB")
         if c_diag.get("daemon_m3_status_ok") is True:
-            c_rss_lim = int(cjsoft if (cjsoft is not None and int(cjsoft) > 0) else 384) * 1024
+            c_rss_lim = min(
+                int(cjsoft if (cjsoft is not None and int(cjsoft) > 0) else 384) * 1024,
+                JETSAM_PEAK_CEILING_KB,
+            )
             c_rss = c_diag.get("daemon_cur_rss_kb")
             b_rss = b_diag.get("daemon_cur_rss_kb") if b_diag.get("present") else None
             c_svm_live = c_diag.get("daemon_svm_live_kb")
@@ -1795,14 +2210,18 @@ def compare_camera_reports(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[s
             c_eff_rss_lim = min(c_rss_lim, 65536) if c_lazy_idle_m3 else c_rss_lim
             if c_svm_live is not None and ((c_idle_d and int(c_svm_live) > 0) or int(c_svm_live) > 131072):
                 diag_bad.append(f"daemon_svm_live_kb={c_svm_live}")
-            if c_rss is not None and int(c_rss) > c_eff_rss_lim:
-                diag_bad.append(f"daemon_cur_rss_kb={c_rss}(>{c_eff_rss_lim})")
-            elif c_rss is not None and b_rss is not None and int(c_rss) > int(b_rss) + 131072:
+            if c_rss is not None and (int(c_rss) > c_eff_rss_lim if c_lazy_idle_m3 else int(c_rss) >= c_eff_rss_lim):
+                diag_bad.append(f"daemon_cur_rss_kb={c_rss}(>={c_eff_rss_lim})")
+            elif c_rss is not None and b_rss is not None and int(c_rss) > int(b_rss) + 131072 and not (
+                (b_diag.get("daemon_mf_shots") or 0) == 0 and (c_diag.get("daemon_mf_shots") or 0) > 0
+            ):
                 diag_bad.append(f"daemon_rss_spike:{b_rss}->{c_rss}KB")
             if not c_lazy_idle_m3:
                 for cap_k in ("daemon_mfnr_ready", "daemon_hdr_ready", "daemon_udc_ready"):
                     if c_diag.get(cap_k) == 0:
                         diag_bad.append(f"{cap_k}=0")
+        if cand.get("stock_so_enforced") is False:
+            diag_bad.append("USED_STOCK_SO_BYPASSED")
     elif b_diag.get("present") and c_diag and not c_diag.get("present"):
         diag_bad.append("diag_json_lost")
     _chk(
@@ -1919,10 +2338,19 @@ def run_offline_diff_suite() -> Dict[str, Any]:
     )
     cand_w7_live = verify_camera_live(pw7, sw7, psw7, cw7, lw7, expect_profile=profw7, diag_json_text=dw7_str)
 
+    # Real silicon cross-wave progression: v58-wave9 post-preview -> v58-wave16b live (exp_delay=2, USED_STOCK_SO=1)
+    pw9, sw9, psw9, cw9, lw9, profw9 = _make_fixture("v58-wave9-live")
+    dw9_str = _make_fixture_diag("v58-wave9-live")
+    base_w9_live = verify_camera_live(pw9, sw9, psw9, cw9, lw9, expect_profile=profw9, diag_json_text=dw9_str)
+    pw16, sw16, psw16, cw16, lw16, profw16 = _make_fixture("v58-wave16b-live")
+    dw16_str = _make_fixture_diag("v58-wave16b-live")
+    cand_w16b_live = verify_camera_live(pw16, sw16, psw16, cw16, lw16, expect_profile=profw16, diag_json_text=dw16_str)
+
     pos_cases = [
         ("diff-clean-parity", base_ok, base_ok),
         ("diff-improved-diag", base_no_diag, base_ok),
         ("diff-v58w6-to-v58w7-live", base_w6_live, cand_w7_live),
+        ("diff-v58w9-to-v58w16b-live", base_w9_live, cand_w16b_live),
     ]
     pos_res: Dict[str, Any] = {}
     all_ok = True
@@ -1967,6 +2395,10 @@ def run_offline_diff_suite() -> Dict[str, Any]:
 
     dw7_leak = json.dumps(dict(json.loads(dw7_str), daemon_cur_rss_kb=70000))
     cand_w7_rss_leak = verify_camera_live(pw7, sw7, psw7, cw7, lw7, expect_profile=profw7, diag_json_text=dw7_leak)
+    cand_w16b_so_bypass = verify_camera_live(
+        pw16, sw16, psw16, cw16, lw16.replace("stock_so=1", "stock_so=0").replace("flags=0x68", "flags=0x70"),
+        expect_profile=profw16, diag_json_text=dw16_str,
+    )
 
     neg_cases = [
         ("fault-new-hw-err", base_ok, cand_hw_err),
@@ -1975,6 +2407,7 @@ def run_offline_diff_suite() -> Dict[str, Any]:
         ("fault-idle-dma-leak", base_idle, cand_leak),
         ("fault-series-frame-stall", s_good, s_stall),
         ("fault-v58w7-idle-rss-leak", cand_w7_live, cand_w7_rss_leak),
+        ("fault-v58w16b-stock-so-bypass", cand_w16b_live, cand_w16b_so_bypass),
     ]
     neg_res: Dict[str, str] = {}
     for name, b_obj, c_obj in neg_cases:
@@ -2167,6 +2600,11 @@ def render_report_markdown(res: Dict[str, Any], title: str = "NX789J Camera Live
         for k, v in res["negative_guards"].items():
             lines.append(f"| `{k}` | **{v}** |")
 
+    if isinstance(res.get("warnings"), list) and res["warnings"]:
+        lines.extend(["", "## Warnings"])
+        for w in res["warnings"]:
+            lines.append(f"- `{w}`")
+
     if isinstance(res.get("failures"), list) and res["failures"]:
         lines.extend(["", "## Failures"])
         for f in res["failures"]:
@@ -2311,6 +2749,25 @@ def render_report_html(res: Dict[str, Any], title: str = "NX789J Camera Live Hea
     if isinstance(res.get("improvements"), list) and res["improvements"]:
         items = "".join(f"<li><code>{esc(x)}</code></li>" for x in res["improvements"])
         sections.append(f"<section class='card'><h2>Improvements</h2><ul>{items}</ul></section>")
+
+    sp_blk = parsed_blk.get("stock_parity") if isinstance(parsed_blk.get("stock_parity"), dict) else None
+    if sp_blk:
+        sp_kv = [
+            f"exp_delay={sp_blk.get('exp_delay')}/{sp_blk.get('expected_exp_delay')}",
+            f"ois_mode={sp_blk.get('ois_mode')}{'[FLAGGED]' if sp_blk.get('ois_flagged') else ''}",
+            f"USED_STOCK_SO_enforced={sp_blk.get('used_stock_so_enforced')}",
+            f"m3_events={sp_blk.get('m3_mf_events', 0)}",
+            f"bypass={sp_blk.get('stock_so_bypass_events', 0)}",
+            f"jetsam_cap={sp_blk.get('jetsam_ceiling_mb', JETSAM_PEAK_CEILING_MB)}MiB",
+        ]
+        sections.append(
+            "<section class='card'><h2>Stock-Parity Telemetry (Iron Laws 1–4)</h2>"
+            f"<p><code>{esc(' '.join(sp_kv))}</code></p></section>"
+        )
+
+    if isinstance(res.get("warnings"), list) and res["warnings"]:
+        w_items = "".join(f"<li><code>{esc(w)}</code></li>" for w in res["warnings"])
+        sections.append(f"<section class='card'><h2>Warnings</h2><ul>{w_items}</ul></section>")
 
     if isinstance(res.get("failures"), list) and res["failures"]:
         items = "".join(f"<li><code>{esc(f)}</code></li>" for f in res["failures"])
@@ -3159,11 +3616,13 @@ def build_camera_trend(
             wave_regs.append(f"{wave}:FSBP_AF_12780({af_12780})")
         if svm_kb is not None and ((idle_cam and svm_kb > 0) or svm_kb > 131072):
             wave_regs.append(f"{wave}:SVM_LEAK({svm_kb}KB)")
+        if rep.get("stock_so_enforced") is False:
+            wave_regs.append(f"{wave}:USED_STOCK_SO_BYPASSED")
         if rss_kb is not None:
             j_soft = diag.get("jetsam_soft_mb") if isinstance(diag.get("jetsam_soft_mb"), int) and diag.get("jetsam_soft_mb") > 0 else 384
-            rss_cap = min(j_soft * 1024, 65536) if lazy_idle else (j_soft * 1024)
-            if rss_kb > rss_cap:
-                wave_regs.append(f"{wave}:RSS_BUDGET_EXCEEDED({rss_kb}>{rss_cap}KB)")
+            rss_cap = min(j_soft * 1024, 65536) if lazy_idle else min(j_soft * 1024, JETSAM_PEAK_CEILING_KB)
+            if (rss_kb > rss_cap) if lazy_idle else (rss_kb >= rss_cap):
+                wave_regs.append(f"{wave}:RSS_BUDGET_EXCEEDED({rss_kb}>={rss_cap}KB)")
 
         if prev_row is not None:
             if cp < int(prev_row["checks_passed"]):
@@ -3177,7 +3636,9 @@ def build_camera_trend(
                     wave_imps.append(f"{wave}:NEON_KERNELS_UP({prev_neon}->{neon_k})")
             elif prev_neon is None and neon_k is not None:
                 wave_imps.append(f"{wave}:DIAG_NEON_ADDED(k={neon_k})")
-            if prev_rss is not None and rss_kb is not None and rss_kb > prev_rss + 131072:
+            prev_shots = prev_row.get("mf_shots")
+            is_lazy_to_active = (prev_shots == 0 and (mf_shots or 0) > 0)
+            if prev_rss is not None and rss_kb is not None and rss_kb > prev_rss + 131072 and not is_lazy_to_active:
                 wave_regs.append(f"{wave}:RSS_SPIKE({prev_rss}->{rss_kb}KB)")
 
         regressions.extend(wave_regs)
@@ -3210,6 +3671,10 @@ def build_camera_trend(
             "rss_kb": rss_kb,
             "svm_live_kb": svm_kb,
             "mf_shots": mf_shots,
+            "exp_delay": stats.get("exp_delay"),
+            "ois_mode": stats.get("ois_mode"),
+            "ois_flagged": bool(rep.get("ois_flagged", False)),
+            "stock_so_enforced": rep.get("stock_so_enforced", True),
             "trend_status": t_status,
         }
         rows.append(row)
@@ -3327,6 +3792,14 @@ def run_offline_trend_suite() -> Dict[str, Any]:
             and any("SIGNED_INPUT_TAMPERED" in r for r in tr_tamper["regressions"])
         )
 
+    # Positive 4: Real-silicon v58-wave7 -> v58-wave9 -> v58-wave16b (exp_delay=2, USED_STOCK_SO=1, ois_mode=0 flagged)
+    pw9, sw9, psw9, cw9, lw9, profw9 = _make_fixture("v58-wave9-live")
+    r_w9 = verify_camera_live(pw9, sw9, psw9, cw9, lw9, expect_profile=profw9, diag_json_text=_make_fixture_diag("v58-wave9-live"))
+    pw16, sw16, psw16, cw16, lw16, profw16 = _make_fixture("v58-wave16b-live")
+    dw16_str = _make_fixture_diag("v58-wave16b-live")
+    r_w16b = verify_camera_live(pw16, sw16, psw16, cw16, lw16, expect_profile=profw16, diag_json_text=dw16_str)
+    tr_w16b = build_camera_trend([("v58-wave7", r_w7), ("v58-wave9", r_w9), ("v58-wave16b", r_w16b)])
+
     trend_suites: Dict[str, Any] = {}
     all_ok = True
     total_passed = 0
@@ -3335,6 +3808,7 @@ def run_offline_trend_suite() -> Dict[str, Any]:
         ("trend-v58w6-to-v58w8-silicon", tr_silicon),
         ("trend-post-capture-neon-progression", tr_active),
         ("trend-dir-dedup-signed-priority", tr_dedup),
+        ("trend-v58w7-to-v58w16b-silicon", tr_w16b),
     ):
         trend_suites[sname] = {
             "verdict": tobj["verdict"],
@@ -3356,6 +3830,10 @@ def run_offline_trend_suite() -> Dict[str, Any]:
     r_crash = verify_camera_live(fp_c, fs_c, fps_c, fc_c, fl_c)
     r_idle_rss_bad = verify_camera_live(pw7, sw7, psw7, cw7, lw7, expect_profile=profw7, diag_json_text=json.dumps(dict(dw8, daemon_cur_rss_kb=70000)))
     r_svm_bad = verify_camera_live(pc, sc, psc, crc, lgc, expect_profile=profc, diag_json_text=json.dumps(dict(d_act10, daemon_svm_live_kb=8192)))
+    r_so_bad = verify_camera_live(
+        pw16, sw16, psw16, cw16, lw16.replace("stock_so=1", "stock_so=0").replace("flags=0x68", "flags=0x70"),
+        expect_profile=profw16, diag_json_text=dw16_str,
+    )
 
     neg_specs = [
         ("tamper_trend_neon_downgrade", [("v58-w8", r_w8), ("v58-w9-dn", r_w7)]),
@@ -3363,6 +3841,7 @@ def run_offline_trend_suite() -> Dict[str, Any]:
         ("tamper_trend_crash_introduced", [("v58-w7", r_w7), ("v58-w8-cr", r_crash)]),
         ("tamper_trend_idle_rss_leak", [("v58-w7", r_w7), ("v58-w8-rss", r_idle_rss_bad)]),
         ("tamper_trend_svm_leak", [("w10-ok", ra10), ("w11-svm", r_svm_bad)]),
+        ("tamper_trend_stock_so_bypass", [("v58-w16b-ok", r_w16b), ("v58-w16c-so0", r_so_bad)]),
     ]
     neg_guards: Dict[str, str] = {}
     for gname, seq in neg_specs:
@@ -3436,6 +3915,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--com7-retries", type=int, default=0, help="Max transient serial-busy/timeout retries (0..3) per COM7 command")
     ap.add_argument("--expect-profile", choices=VALID_PROFILES, default="any", help="Expected camera runtime profile")
     ap.add_argument("--no-require-ps", action="store_true", help="Do not fail if --ps-file is omitted")
+    ap.add_argument("--require-ois-closed-loop", action="store_true", help="Fail closed if main sensor ran with ois_mode=0 (default: flagged warning)")
+    ap.add_argument("--require-stock-so", action="store_true", help="Require explicit M3 USED_STOCK_SO (0x08)==1 evidence in logs (fail closed if absent or bypassed)")
     ap.add_argument("--json-out", type=pathlib.Path, help="Write JSON verdict to file")
     ap.add_argument("--report-html", type=pathlib.Path, help="Write zero-CDN single-file offline HTML5 diagnostic report")
     ap.add_argument("--report-md", type=pathlib.Path, help="Write Markdown diagnostic summary report")
@@ -3521,6 +4002,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             expect_profile=args.expect_profile,
             require_ps=not args.no_require_ps,
             diag_json_text=sec.get("diag_json", ""),
+            require_ois_closed_loop=args.require_ois_closed_loop,
+            require_stock_so_evidence=args.require_stock_so,
         )
     elif args.ping_file or args.stats_file:
         ping_t = args.ping_file.read_text(encoding="utf-8", errors="replace") if (args.ping_file and args.ping_file.exists()) else ""
@@ -3538,6 +4021,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             expect_profile=args.expect_profile,
             require_ps=(not args.no_require_ps) and bool(args.ps_file),
             diag_json_text=diag_t,
+            require_ois_closed_loop=args.require_ois_closed_loop,
+            require_stock_so_evidence=args.require_stock_so,
         )
     else:
         ap.error("Specify one of --offline-fixture, --stdin, --bundle-file, --ping-file/--stats-file, or --com7")
