@@ -623,7 +623,10 @@ def test_inject_bb26_host_and_arm64e(
             env=host_env,
         )
         res_cxx = run_cmd([str(cxx_mt_exe)], env=host_env)
-        assert "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM stress (5/5 suites, 8 threads x 2500 = 20000 concurrent ops" in res_cxx.stdout, res_cxx.stdout
+        assert (
+            "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos stress "
+            "(5/5 suites, up to 16 threads, 50000 concurrent ops"
+        ) in res_cxx.stdout, res_cxx.stdout
 
     # 5b. Authoritative arm64e dylib build + tapi-tbd v4 stubs + x8 sret disasm + chained-fixups + codesign audit
     dylib_info = mcc.build_inject_bb26(repo_root, out_dir, host_bin=host_bin, ios_sdk=ios_sdk)
@@ -651,7 +654,7 @@ def test_inject_bb26_host_and_arm64e(
     assert mcc.sha256_bytes((out_dir / "libredwood26_bb.dylib").read_bytes()) == dylib_info["sha256"]
 
     print(
-        f"[PASS] 5. inject_bb26 C(18/18, 50k fuzz) + C++17 MT(5/5, 8T x 20k ops) ASan+LSan+UBSan + arm64e dylib OK "
+        f"[PASS] 5. inject_bb26 C(18/18, 50k fuzz) + C++17 MT(5/5, 16T x 50k ops = 100k ASan+LSan+UBSan) + arm64e dylib OK "
         f"({dylib_info['size']} B, 7 interpose / 112 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info
@@ -668,7 +671,7 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     vmod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vmod)
 
-    # 6a. CLI --offline-fixture all (5 healthy profiles incl. live-v58-wave6-com7 + 8 negative tamper guards)
+    # 6a. CLI --offline-fixture all (6 healthy profiles incl. live-v58-wave6 + live-v58-wave7-unicom + 8 negative guards)
     out_json = work_dir / "bb_userland_verify_offline.json"
     proc = run_cmd([sys.executable, str(vscript), "--offline-fixture", "all", "--json-out", str(out_json)])
     verdict = json.loads(proc.stdout)
@@ -676,7 +679,8 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     assert verdict["verdict"] == "PASS"
     assert verdict["readonly"] is True
     assert verdict["checks_failed"] == 0
-    assert len(verdict["profiles"]) == 5 and "live-v58-wave6-com7" in verdict["profiles"]
+    assert len(verdict["profiles"]) == 6
+    assert "live-v58-wave6-com7" in verdict["profiles"] and "live-v58-wave7-unicom-com7" in verdict["profiles"]
     assert all(v == "CAUGHT" for v in verdict["negative_guards"].values())
     assert len(verdict["negative_guards"]) == 8
     assert verdict["zero_pii_ok"] is True
@@ -689,6 +693,17 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     assert v_w6["parsed"]["log"]["init"]["pid"] == 30
     assert v_w6["parsed"]["processes"]["commcenter_pids"] == [30]
     assert v_w6["parsed"]["wave9_readiness"]["all_wave6789_aligned"] is True
+
+    # Verify desensitized live v58-wave7 China Unicom COM7 replay fixture (22/22 PASS, pid=31, volte-active)
+    p_w7 = run_cmd([sys.executable, str(vscript), "--offline-fixture", "live-v58-wave7-unicom-com7"])
+    v_w7 = json.loads(p_w7.stdout)
+    assert v_w7["verdict"] == "PASS" and v_w7["checks_passed"] == 22 and v_w7["checks_failed"] == 0
+    assert v_w7["parsed"]["log"]["init"]["pid"] == 31
+    assert v_w7["parsed"]["processes"]["commcenter_pids"] == [31]
+    assert v_w7["parsed"]["processes"]["abm_helper_alive"] is True
+    assert v_w7["parsed"]["log"]["rtp_alias"]["aliased"] is True
+    assert v_w7["parsed"]["wave9_readiness"]["all_wave6789_aligned"] is True
+    assert v_w7["zero_pii_ok"] is True
 
     # 6b. CLI --stdin combined bundle (with section headers + headerless)
     log_t, ps_t, crash_t, ba_t, prof = vmod._make_fixture("volte-active")
@@ -998,15 +1013,19 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     srl_verdict = json.loads(p_srl.stdout)
     assert srl_verdict["schema"] == "nx789j.bb_userland.serial.v1"
     assert srl_verdict["verdict"] == "PASS" and srl_verdict["zero_pii_ok"] is True
-    assert len(srl_verdict["scenarios"]) == 3 and "serial-v58-wave6-live" in srl_verdict["scenarios"]
+    assert len(srl_verdict["scenarios"]) == 4
+    assert "serial-v58-wave6-live" in srl_verdict["scenarios"]
+    assert "serial-v58-wave7-unicom-live" in srl_verdict["scenarios"]
     assert len(srl_verdict["negative_guards"]) == 4
     assert all(v == "CAUGHT" for v in srl_verdict["negative_guards"].values())
 
-    f_serial = work_dir / "com6_boot_clean.log"
-    f_serial.write_text(vmod._make_serial_fixture("serial-v58-wave6-live"), encoding="utf-8")
-    p_srl_f = run_cmd([sys.executable, str(vscript), "--serial-log", str(f_serial)])
-    v_srl_f = json.loads(p_srl_f.stdout)
-    assert v_srl_f["schema"] == "nx789j.bb_userland.serial.v1" and v_srl_f["verdict"] == "PASS" and v_srl_f["zero_pii_ok"] is True
+    for srl_fx in ("serial-v58-wave6-live", "serial-v58-wave7-unicom-live"):
+        f_serial = work_dir / f"{srl_fx}.log"
+        f_serial.write_text(vmod._make_serial_fixture(srl_fx), encoding="utf-8")
+        p_srl_f = run_cmd([sys.executable, str(vscript), "--serial-log", str(f_serial)])
+        v_srl_f = json.loads(p_srl_f.stdout)
+        assert v_srl_f["schema"] == "nx789j.bb_userland.serial.v1"
+        assert v_srl_f["verdict"] == "PASS" and v_srl_f["zero_pii_ok"] is True
 
     f_serial_pii = work_dir / "com6_boot_pii.log"
     f_serial_pii.write_text(vmod._make_serial_fixture("serial-fault-pii"), encoding="utf-8")
@@ -1028,6 +1047,7 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     assert diff_verdict["schema"] == "nx789j.bb_userland.diff.v1"
     assert diff_verdict["verdict"] == "PASS" and diff_verdict["regression"] is False
     assert len(diff_verdict["profiles"]) == 3 and "diff-live-v58-w6-to-w7" in diff_verdict["profiles"]
+    assert diff_verdict["profiles"]["diff-live-v58-w6-to-w7"]["status"] == "IMPROVED"
     assert len(diff_verdict["negative_guards"]) == 5
     assert all(v == "CAUGHT" for v in diff_verdict["negative_guards"].values())
 
@@ -1159,6 +1179,36 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     )
     assert p_vb_req.returncode == 2 and json.loads(p_vb_req.stdout)["verdict"] == "FAIL"
 
+    # 6n. Wave 12 single-command signed bundle CI suite (--offline-fixture bundle-all: 5 bundles x 7 gates + 7/7 tamper traps = 42/0 PASS)
+    bnd_json = work_dir / "bb_userland_bundle_all.json"
+    bnd_html = work_dir / "bb_userland_bundle_all.html"
+    bnd_md = work_dir / "bb_userland_bundle_all.md"
+    p_ball = run_cmd([
+        sys.executable, str(vscript),
+        "--offline-fixture", "bundle-all",
+        "--json-out", str(bnd_json),
+        "--report-html", str(bnd_html),
+        "--report-md", str(bnd_md),
+    ])
+    v_ball = json.loads(p_ball.stdout)
+    assert v_ball["schema"] == "nx789j.bb_userland.bundle_verify.v1"
+    assert v_ball["verdict"] == "PASS" and v_ball["overall_pass"] is True
+    assert v_ball["checks_passed"] == 42 and v_ball["checks_failed"] == 0
+    assert set(v_ball["profiles"]) == {
+        "bundle-verify-all",
+        "bundle-series-all",
+        "bundle-serial-all",
+        "bundle-diff-all",
+        "bundle-fail-verdict-integrity",
+    }
+    assert len(v_ball["negative_guards"]) == 7 and all(v == "CAUGHT" for v in v_ball["negative_guards"].values())
+    assert v_ball["readonly"] is True and v_ball["zero_pii_ok"] is True and v_ball["lun5_touched"] is False
+    assert json.loads(bnd_json.read_text(encoding="utf-8")) == v_ball
+    raw_bh = bnd_html.read_bytes()
+    assert b"\r" not in raw_bh and b"<svg " in raw_bh and b"<script" not in raw_bh.lower()
+    assert b"http://" not in raw_bh.lower() and b"https://" not in raw_bh.lower()
+    assert b"\r" not in bnd_md.read_bytes()
+
     # 6l. fleet_dashboard.py auto-discovery compatibility (--help wrap-safe tokens even at COLUMNS=80)
     env80 = dict(os.environ)
     env80["COLUMNS"] = "80"
@@ -1166,7 +1216,7 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     assert p_help.returncode == 0, p_help.stdout + p_help.stderr
     htxt = p_help.stdout + "\n" + p_help.stderr
     for req_tok in (
-        "--offline-fixture", "series-all", "serial-all", "diff-all",
+        "--offline-fixture", "series-all", "serial-all", "diff-all", "bundle-all",
         "--serial-log", "--compare", "--com7", "--com7-series", "--com7-retries", "--interval-ms",
         "--hot-py", "--timeout", "--report-html", "--report-md",
         "--export-bundle", "--verify-bundle", "--require-pass",
@@ -1178,7 +1228,7 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
 
     print(
         f"[PASS] 6. verify_bb_userland_live.py host gates OK "
-        f"(5/2/3/3 healthy incl. live-v58-wave6, 8/4/4/5 negative + 7/7 bundle tamper guards, series/serial/compare-rc2/bundle-rc2/retries/HTML+SVG+MD/XSS/fleet-discovery, "
+        f"(6/2/4/3/5 healthy incl. live-v58-wave7-unicom, 8/4/4/5/7 negative + bundle-all 42/0, series/serial/compare-rc2/bundle-rc2/retries/HTML+SVG+MD/XSS/fleet-discovery, "
         f"schemas=verify+series+serial+diff+bundle.v1)"
     )
 

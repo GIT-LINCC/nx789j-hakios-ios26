@@ -34,6 +34,8 @@ CFDictionaryRef rw_bb26_host_make_ims_plist(int with_sms, int enable_ap_false);
 CFDictionaryRef rw_bb26_host_make_non_ims_plist(void);
 bool rw_bb26_host_verify_patched(CFTypeRef plist, int expect_ap, int expect_sms);
 bool rw_bb26_host_verify_unmodified(CFTypeRef plist);
+bool rw_bb26_host_verify_any_valid_plist(CFTypeRef plist);
+bool rw_bb26_host_rbtree_stress_step(uint64_t seed);
 }
 
 static inline void
@@ -143,7 +145,7 @@ static const struct {
 	(const void *)(uintptr_t)&rw_VerifyCarrierBundleSignatureForType,
 	(const void *)(uintptr_t)&orig_VerifyCarrierBundleSignatureForType,
 };
-#else /* RW_BB26_HOST_TEST: C++17 RAII + OOM + 8-Thread Concurrent VerifyGuard Stress */
+#else /* RW_BB26_HOST_TEST: C++17 RAII + OOM + 16-Thread 50,000-Op Concurrent Chaos Stress */
 
 /* CXX-5: Compile-time ARM64e x8 indirect sret & move-only RAII ABI locks */
 static_assert(!std::is_trivially_destructible<rw_cf_shared_dict>::value,
@@ -170,6 +172,8 @@ static_assert(!std::is_copy_constructible<rw_cb_verify_scope>::value,
 static thread_local int g_tls_merge_mode = 0; /* 0=IMS+SMS, 1=IMS-only, 2=non-IMS, 3=nullptr */
 static thread_local int g_tls_verify_fail = 0;
 static std::atomic<uint32_t> g_mt_failures{0u};
+static std::atomic<uint32_t> g_mt_oom_unwinds{0u};
+static std::atomic<uint32_t> g_mt_rbtree_ops{0u};
 
 static rw_cf_shared_dict
 orig_dictAfterMergingPlistsAtPath(const void *path, const void *files)
@@ -229,17 +233,26 @@ orig_VerifyCarrierBundleSignature(const void *path, uint64_t sig_type, uint64_t 
 	return true;
 }
 
+enum mt_worker_role {
+	ROLE_VERIFIER = 0,
+	ROLE_STRICT_MERGER = 1,
+	ROLE_CHAOS_MERGER = 2,
+	ROLE_GATE_TOGGLER = 3,
+	ROLE_OOM_MERGER = 4,
+	ROLE_RBTREE = 5,
+};
+
 struct mt_worker_cfg {
-	uint32_t tid;
-	bool     is_verifier;
-	uint32_t iters;
+	uint32_t       tid;
+	mt_worker_role role;
+	uint32_t       iters;
 };
 
 static void *
 mt_worker_entry(void *arg)
 {
 	const mt_worker_cfg *cfg = static_cast<const mt_worker_cfg *>(arg);
-	uint64_t rng = 0x4242323657313100uLL ^ ((uint64_t)cfg->tid * 0x9E3779B97F4A7C15uLL);
+	uint64_t rng = 0x4242323657313200uLL ^ ((uint64_t)cfg->tid * 0x9E3779B97F4A7C15uLL);
 	auto next_u32 = [&rng]() -> uint32_t {
 		uint64_t z = (rng += 0x9E3779B97F4A7C15uLL);
 		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9uLL;
@@ -247,8 +260,10 @@ mt_worker_entry(void *arg)
 		return static_cast<uint32_t>((z ^ (z >> 31)) >> 32);
 	};
 
+	rw_bb26_host_set_oom_after(-1);
+
 	for (uint32_t i = 0u; i < cfg->iters; i++) {
-		if (cfg->is_verifier) {
+		if (cfg->role == ROLE_VERIFIER) {
 			g_tls_verify_fail = 0;
 			uint64_t depth = 1uLL + static_cast<uint64_t>(next_u32() % 3u);
 			bool ok = (i & 1u) == 0u
@@ -258,7 +273,7 @@ mt_worker_entry(void *arg)
 				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
 				return nullptr;
 			}
-		} else {
+		} else if (cfg->role == ROLE_STRICT_MERGER) {
 			if (rw_bb26_in_cb_verify()) {
 				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
 				return nullptr;
@@ -285,8 +300,73 @@ mt_worker_entry(void *arg)
 					return nullptr;
 				}
 			}
+		} else if (cfg->role == ROLE_CHAOS_MERGER) {
+			if (rw_bb26_in_cb_verify()) {
+				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+				return nullptr;
+			}
+			int mode = static_cast<int>(next_u32() % 4u);
+			g_tls_merge_mode = mode;
+			rw_cf_shared_dict d = rw_dictAfterMergingPlistsAtPath(nullptr, nullptr);
+			if (mode == 3) {
+				if (d.p != nullptr) {
+					g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+					return nullptr;
+				}
+			} else if (mode == 2) {
+				if (d.p == nullptr) {
+					g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+					return nullptr;
+				}
+			} else {
+				rw_cf_shared_dict moved(static_cast<rw_cf_shared_dict &&>(d));
+				if (d.p != nullptr || moved.p == nullptr ||
+				    !rw_bb26_host_verify_any_valid_plist(moved.p)) {
+					g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+					return nullptr;
+				}
+			}
+		} else if (cfg->role == ROLE_GATE_TOGGLER) {
+			uint32_t g = next_u32() & 3u;
+			rw_bb26_host_set_gates((g & 1u) != 0u ? 1 : 0, (g & 2u) != 0u ? 1 : 0);
+			g_tls_merge_mode = static_cast<int>(i & 1u);
+			rw_cf_shared_dict d = rw_dictAfterMergingPlistsAtPath(nullptr, nullptr);
+			if (d.p == nullptr || !rw_bb26_host_verify_any_valid_plist(d.p)) {
+				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+				return nullptr;
+			}
+		} else if (cfg->role == ROLE_OOM_MERGER) {
+			CFDictionaryRef raw_pl = rw_bb26_host_make_ims_plist(1, 1);
+			rw_cf_shared_dict holder(raw_pl);
+			int fail_slot = static_cast<int>(next_u32() % 6u);
+			rw_bb26_host_set_oom_after(fail_slot);
+			holder.p = static_cast<CFDictionaryRef>(
+			    rw_bb26_patch_ims_config_plist(holder.p, "dictAfterMergingPlistsAtPath"));
+			rw_bb26_host_set_oom_after(-1);
+			if (holder.p == nullptr) {
+				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+				return nullptr;
+			}
+			if (holder.p == raw_pl) {
+				if (!rw_bb26_host_verify_unmodified(holder.p)) {
+					g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+					return nullptr;
+				}
+				g_mt_oom_unwinds.fetch_add(1u, std::memory_order_relaxed);
+			} else if (!rw_bb26_host_verify_any_valid_plist(holder.p)) {
+				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+				return nullptr;
+			}
+		} else { /* ROLE_RBTREE */
+			uint64_t step_seed = (static_cast<uint64_t>(next_u32()) << 32) | static_cast<uint64_t>(i);
+			if (!rw_bb26_host_rbtree_stress_step(step_seed)) {
+				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+				return nullptr;
+			}
+			g_mt_rbtree_ops.fetch_add(1u, std::memory_order_relaxed);
 		}
 	}
+	rw_bb26_host_set_oom_after(-1);
 	return nullptr;
 }
 
@@ -362,32 +442,75 @@ main(void)
 		CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
 	}
 
-	/* CXX-4: 8-thread concurrent VerifyGuard (4 threads) + dictAfterMergingPlistsAtPath (4 threads) = 20,000 ops */
+	/* CXX-4a: 12-thread strict-oracle stress (6 Verifiers + 6 Mergers x 2,500 = 30,000 concurrent ops) */
+	rw_bb26_host_set_gates(1, 1);
+	rw_bb26_host_set_oom_after(-1);
 	rw_bb26_host_reset_counters();
 	g_mt_failures.store(0u, std::memory_order_relaxed);
-	pthread_t threads[8];
-	mt_worker_cfg cfgs[8];
-	for (uint32_t t = 0u; t < 8u; t++) {
-		cfgs[t].tid = t;
-		cfgs[t].is_verifier = (t < 4u);
-		cfgs[t].iters = 2500u;
-		CXX_ASSERT(pthread_create(&threads[t], nullptr, mt_worker_entry, &cfgs[t]) == 0);
+	{
+		pthread_t threads[12];
+		mt_worker_cfg cfgs[12];
+		for (uint32_t t = 0u; t < 12u; t++) {
+			cfgs[t].tid = t;
+			cfgs[t].role = (t < 6u) ? ROLE_VERIFIER : ROLE_STRICT_MERGER;
+			cfgs[t].iters = 2500u;
+			CXX_ASSERT(pthread_create(&threads[t], nullptr, mt_worker_entry, &cfgs[t]) == 0);
+		}
+		for (uint32_t t = 0u; t < 12u; t++) {
+			CXX_ASSERT(pthread_join(threads[t], nullptr) == 0);
+		}
 	}
-	for (uint32_t t = 0u; t < 8u; t++) {
-		CXX_ASSERT(pthread_join(threads[t], nullptr) == 0);
+	CXX_ASSERT(g_mt_failures.load(std::memory_order_acquire) == 0u);
+	CXX_ASSERT(!rw_bb26_in_cb_verify());
+	CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+
+	uint32_t ims_strict = 0u, sms_strict = 0u, bypass_strict = 0u;
+	rw_bb26_host_get_counters(&ims_strict, &sms_strict, &bypass_strict);
+	CXX_ASSERT(bypass_strict >= 15000u);
+	CXX_ASSERT(ims_strict >= 6000u && sms_strict >= 3000u);
+
+	/* CXX-4b: 16-thread Chaos Storm (4 Verifiers + 6 Chaos Mergers + 2 Gate Togglers + 2 OOM + 2 RB-Tree x 1,250 = 20,000 ops) */
+	g_mt_failures.store(0u, std::memory_order_relaxed);
+	g_mt_oom_unwinds.store(0u, std::memory_order_relaxed);
+	g_mt_rbtree_ops.store(0u, std::memory_order_relaxed);
+	{
+		pthread_t threads[16];
+		mt_worker_cfg cfgs[16];
+		for (uint32_t t = 0u; t < 16u; t++) {
+			cfgs[t].tid = 100u + t;
+			if (t < 4u) {
+				cfgs[t].role = ROLE_VERIFIER;
+			} else if (t < 10u) {
+				cfgs[t].role = ROLE_CHAOS_MERGER;
+			} else if (t < 12u) {
+				cfgs[t].role = ROLE_GATE_TOGGLER;
+			} else if (t < 14u) {
+				cfgs[t].role = ROLE_OOM_MERGER;
+			} else {
+				cfgs[t].role = ROLE_RBTREE;
+			}
+			cfgs[t].iters = 1250u;
+			CXX_ASSERT(pthread_create(&threads[t], nullptr, mt_worker_entry, &cfgs[t]) == 0);
+		}
+		for (uint32_t t = 0u; t < 16u; t++) {
+			CXX_ASSERT(pthread_join(threads[t], nullptr) == 0);
+		}
 	}
+	rw_bb26_host_set_gates(1, 1);
+	rw_bb26_host_set_oom_after(-1);
 	CXX_ASSERT(g_mt_failures.load(std::memory_order_acquire) == 0u);
 	CXX_ASSERT(!rw_bb26_in_cb_verify());
 	CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
 
 	uint32_t ims_cnt = 0u, sms_cnt = 0u, bypass_cnt = 0u;
 	rw_bb26_host_get_counters(&ims_cnt, &sms_cnt, &bypass_cnt);
-	CXX_ASSERT(bypass_cnt >= 10000u);
-	CXX_ASSERT(ims_cnt >= 4000u && sms_cnt >= 2000u);
+	uint32_t oom_cnt = g_mt_oom_unwinds.load(std::memory_order_acquire);
+	uint32_t rbt_cnt = g_mt_rbtree_ops.load(std::memory_order_acquire);
+	CXX_ASSERT(oom_cnt >= 1000u && rbt_cnt == 2500u);
 
 	std::printf(
-	    "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM stress (5/5 suites, 8 threads x 2500 = 20000 concurrent ops, ims=%u sms=%u verify_bypass=%u, 0 leaks, ASan+LSan+UBSan clean)\n",
-	    ims_cnt, sms_cnt, bypass_cnt);
+	    "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos stress (5/5 suites, up to 16 threads, 50000 concurrent ops, ims=%u sms=%u verify_bypass=%u oom_unwind=%u rbtree=%u, 0 leaks, ASan+LSan+UBSan clean)\n",
+	    ims_cnt, sms_cnt, bypass_cnt, oom_cnt, rbt_cnt);
 	return 0;
 }
 #endif /* RW_BB26_HOST_TEST */

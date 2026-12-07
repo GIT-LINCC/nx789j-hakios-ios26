@@ -30,6 +30,7 @@ import html
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -74,6 +75,7 @@ SINGLE_FIXTURES = (
     "volte-active",
     "wave7-compat",
     "live-v58-wave6-com7",
+    "live-v58-wave7-unicom-com7",
     "fault-prologue",
     "fault-skywalk",
     "fault-pdp-cap",
@@ -99,6 +101,7 @@ SERIAL_FIXTURES = (
     "serial-boot-clean",
     "serial-kernel-only",
     "serial-v58-wave6-live",
+    "serial-v58-wave7-unicom-live",
     "serial-fault-crash",
     "serial-fault-fail-closed",
     "serial-fault-bootarg",
@@ -117,7 +120,11 @@ DIFF_FIXTURES = (
     "diff-reg-hang",
 )
 
-ALL_FIXTURES = SINGLE_FIXTURES + SERIES_FIXTURES + SERIAL_FIXTURES + DIFF_FIXTURES
+BUNDLE_FIXTURES = (
+    "bundle-all",
+)
+
+ALL_FIXTURES = SINGLE_FIXTURES + SERIES_FIXTURES + SERIAL_FIXTURES + DIFF_FIXTURES + BUNDLE_FIXTURES
 
 # Strictly read-only commands used in --com7 / --com7-series mode (enforced by whitelist + token guard).
 READONLY_LOG_CMD = "cat /tmp/hakios_bb26.log 2>/dev/null || true"
@@ -1506,6 +1513,22 @@ def _make_fixture(name: str) -> Tuple[str, str, str, str, str]:
             "bb_fake_boot=1 bb_ap_media=1 bb_no_esim=1 bb_skywalk=0\x00\n"
         )
         return live_abm + live_cc, live_ps, "", live_ba, "boot-ready"
+    if name == "live-v58-wave7-unicom-com7":
+        # Desensitized real-hardware v58-wave7 COM7 capture (#1158: China Unicom online, pdp0+pdp1 live IMS/VoLTE, 22/22 PASS)
+        live_abm = abm_hdr.replace("pid=241", "pid=30")
+        live_cc = cc_boot_w8.replace("pid=318", "pid=31")
+        live_ims = (
+            "hakios-bb: skip IMSConfig patch during CarrierBundle verify (src=CFPropertyListCreateWithStream depth=1 count=2)\n"
+            "hakios-bb: patched IMSConfig plist (src=dictAfterMergingPlistsAtPath count=2 ap=1 sms_fb=2)\n"
+            "hakios-bb: aliased RTPManager::m_controllers[Baseband(2)] -> AVCRTPStackController (status=1 rtp=0x120040000 avc=0x120050100 prev_qmi=0x120050800 released=1)\n"
+            "hakios-bb: shouldUseAPMediaStack(wifi=0 apOnly=0 cs=0) -> 1 (count=2)\n"
+        )
+        live_ps = "1\t0\tlaunchd\n30\t1\tabm-helper\n31\t1\tCommCenter\n"
+        live_ba = (
+            "status=0: serial=3 debug=0x8 keepsyms=1 -v rd=md0 psci_cl5_bright=2 "
+            "bb_fake_boot=1 bb_ap_media=1 bb_no_esim=1 bb_skywalk=0\x00\n"
+        )
+        return live_abm + live_cc + live_ims, live_ps, "", live_ba, "volte-active"
     if name == "fault-prologue":
         bad = cc_boot_w8.replace(
             "hakios-bb: capabilities::ct::supportedPDPContextCount 10 -> 4 (val=0x1ed0ab280 width=8 guard=0x1ed0ab288)\n",
@@ -1635,6 +1658,17 @@ def _make_serial_fixture(name: str) -> str:
             "[1765063514800000] launchd: com.apple.CommCenter started (pid=30)\n"
             + live_log
         )
+    if name == "serial-v58-wave7-unicom-live":
+        # Desensitized real-hardware v58-wave7 COM6 capture (#1158: MPSS running 0 SSR, IPA st=4 DATA_READY, pdp1 IMS active)
+        w7_log, _, _, _, _ = _make_fixture("live-v58-wave7-unicom-com7")
+        return (
+            "\x1b[32m[1765067390123456]\x1b[0m XNU-12377 NX789J boot-args: "
+            "serial=3 debug=0x8 keepsyms=1 psci_cl5_bright=2 bb_fake_boot=1 bb_ap_media=1 bb_no_esim=1 bb_skywalk=0\n"
+            "[1765067392400000] mpss: state=running ssr(c=0,r=0/3) rmtfs(o=2,a=1,r=3/4194304B,e=0) guard(efs_fsg_ro=1)\n"
+            "[1765067395120000] hakios_bb: ipa st=4 (DATA_READY) tx(52/10749B,d=0) rx(39/12944B,d=0) pdp1(tx=22/6897B,rx=18/5355B)\n"
+            "[1765067397800000] launchd: com.apple.CommCenter started (pid=31)\n"
+            + w7_log
+        )
     if name == "serial-fault-crash":
         return kernel_hdr + "[12.301] CommCenter[318]: EXC_BAD_ACCESS (SIGSEGV) PAC auth failure at 0x1cde2f738\n"
     if name == "serial-fault-fail-closed":
@@ -1662,15 +1696,9 @@ def _make_diff_fixture(name: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         return base_ims, cand_volte
     if name == "diff-live-v58-w6-to-w7":
         w6_log, w6_ps, _, w6_ba, _ = _make_fixture("live-v58-wave6-com7")
+        w7_log, w7_ps, _, w7_ba, _ = _make_fixture("live-v58-wave7-unicom-com7")
         base_w6 = verify_bb_userland_live(w6_log, w6_ps, "", w6_ba, expect_profile="boot-ready")
-        w7_log = (
-            w6_log
-            + "hakios-bb: skip IMSConfig patch during CarrierBundle verify (src=CFPropertyListCreateWithStream depth=1 count=1)\n"
-            + "hakios-bb: patched IMSConfig plist (src=dictAfterMergingPlistsAtPath count=1 ap=1 sms_fb=1)\n"
-            + "hakios-bb: aliased RTPManager::m_controllers[Baseband(2)] -> AVCRTPStackController (status=1 rtp=0x120040000 avc=0x120050100 prev_qmi=0x120050800 released=1)\n"
-            + "hakios-bb: shouldUseAPMediaStack(wifi=0 apOnly=0 cs=0) -> 1 (count=1)\n"
-        )
-        cand_w7 = verify_bb_userland_live(w7_log, w6_ps, "", w6_ba, expect_profile="volte-active")
+        cand_w7 = verify_bb_userland_live(w7_log, w7_ps, "", w7_ba, expect_profile="volte-active")
         return base_w6, cand_w7
     if name == "diff-reg-cap-lost":
         bad_log = log_i.replace("supportsEmergencyQMIExtensions 1 -> 0", "supportsEmergencyQMIExtensions 1 -> 1")
@@ -1765,7 +1793,7 @@ def run_offline_serial_suite(fixture: str) -> Dict[str, Any]:
     if fixture != "serial-all":
         return verify_bb_userland_serial_log(_make_serial_fixture(fixture), mode=f"offline-fixture-{fixture}")
 
-    healthy = ("serial-boot-clean", "serial-kernel-only", "serial-v58-wave6-live")
+    healthy = ("serial-boot-clean", "serial-kernel-only", "serial-v58-wave6-live", "serial-v58-wave7-unicom-live")
     negatives = (
         "serial-fault-crash",
         "serial-fault-fail-closed",
@@ -1887,6 +1915,109 @@ def run_offline_diff_suite(fixture: str) -> Dict[str, Any]:
     }
 
 
+def run_offline_bundle_suite(fixture: str) -> Dict[str, Any]:
+    """Run self-contained offline tamper-evident signed bundle CI (`--offline-fixture bundle-all`, 42/0 PASS)."""
+    if fixture != "bundle-all":
+        raise ValueError(f"Unknown bundle fixture: {fixture}")
+
+    profiles: Dict[str, Any] = {}
+    neg_results: Dict[str, str] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    failures: List[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="bb_bundle_ci_") as td:
+        root = pathlib.Path(td)
+        clean_all_dir: Optional[pathlib.Path] = None
+        fail_bundle_dir: Optional[pathlib.Path] = None
+
+        bundle_specs = (
+            ("bundle-verify-all", "all", True),
+            ("bundle-series-all", "series-all", True),
+            ("bundle-serial-all", "serial-all", True),
+            ("bundle-diff-all", "diff-all", True),
+            ("bundle-fail-verdict-integrity", "fault-emerg-ext", False),
+        )
+        for tag, fx, req_pass in bundle_specs:
+            bdir = root / tag
+            verdict = run_offline_suite(fx)
+            export_bb_userland_bundle(verdict, bdir)
+            vb = verify_bb_userland_bundle(bdir, require_pass=req_pass)
+            profiles[tag] = {
+                "verdict": vb["verdict"],
+                "checks_passed": vb["checks_passed"],
+                "checks_failed": vb["checks_failed"],
+            }
+            total_passed += vb["checks_passed"]
+            total_failed += vb["checks_failed"]
+            if vb["verdict"] != "PASS":
+                all_ok = False
+                failures.extend(f"{tag}: {f}" for f in vb["failures"])
+            if tag == "bundle-verify-all":
+                clean_all_dir = bdir
+            elif tag == "bundle-fail-verdict-integrity":
+                fail_bundle_dir = bdir
+
+        assert clean_all_dir is not None and fail_bundle_dir is not None
+        tamper_specs = (
+            "tamper-sha256-mismatch",
+            "tamper-rogue-file",
+            "tamper-crlf-inject",
+            "tamper-html-cdn-script",
+            "tamper-pii-inject",
+            "tamper-path-traversal",
+            "tamper-require-pass-on-fail",
+        )
+        for tname in tamper_specs:
+            if tname == "tamper-require-pass-on-fail":
+                vb_bad = verify_bb_userland_bundle(fail_bundle_dir, require_pass=True)
+            else:
+                tdir = root / tname
+                shutil.copytree(clean_all_dir, tdir)
+                if tname == "tamper-sha256-mismatch":
+                    vp = tdir / "bb_userland_verdict.json"
+                    _write_lf(vp, vp.read_text(encoding="utf-8") + " \n")
+                elif tname == "tamper-rogue-file":
+                    _write_lf(tdir / "rogue.txt", "untracked\n")
+                elif tname == "tamper-crlf-inject":
+                    mp = tdir / "bb_userland_report.md"
+                    mp.write_bytes(mp.read_bytes().replace(b"\n", b"\r\n"))
+                elif tname == "tamper-html-cdn-script":
+                    hp = tdir / "bb_userland_report.html"
+                    _write_lf(hp, hp.read_text(encoding="utf-8") + "<script src='https://cdn.example/x.js'></script>\n")
+                elif tname == "tamper-pii-inject":
+                    mp = tdir / "bb_userland_report.md"
+                    _write_lf(mp, mp.read_text(encoding="utf-8") + "IMSI=460001234567890\n")
+                elif tname == "tamper-path-traversal":
+                    sp = tdir / "SHA256SUMS.txt"
+                    _write_lf(sp, sp.read_text(encoding="utf-8") + ("0" * 64) + "  ../escape.txt\n")
+                vb_bad = verify_bb_userland_bundle(tdir, require_pass=False)
+            caught = vb_bad["verdict"] == "FAIL"
+            neg_results[tname] = "CAUGHT" if caught else "MISSED"
+            if caught:
+                total_passed += 1
+            else:
+                total_failed += 1
+                all_ok = False
+                failures.append(f"{tname}: expected FAIL but got PASS")
+
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "mode": "offline-fixture-bundle-all",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "failures": failures,
+        "profiles": profiles,
+        "negative_guards": neg_results,
+    }
+
+
 def run_offline_suite(fixture: str) -> Dict[str, Any]:
     if fixture in SERIES_FIXTURES:
         return run_offline_series_suite(fixture)
@@ -1894,12 +2025,21 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
         return run_offline_serial_suite(fixture)
     if fixture in DIFF_FIXTURES:
         return run_offline_diff_suite(fixture)
+    if fixture in BUNDLE_FIXTURES:
+        return run_offline_bundle_suite(fixture)
 
     if fixture != "all":
         log, ps, crashes, ba, prof = _make_fixture(fixture)
         return verify_bb_userland_live(log, ps, crashes, ba, expect_profile=prof)
 
-    healthy_profiles = ("boot-ready", "ims-ready", "volte-active", "wave7-compat", "live-v58-wave6-com7")
+    healthy_profiles = (
+        "boot-ready",
+        "ims-ready",
+        "volte-active",
+        "wave7-compat",
+        "live-v58-wave6-com7",
+        "live-v58-wave7-unicom-com7",
+    )
     profile_results: Dict[str, Any] = {}
     all_ok = True
     total_passed = 0
@@ -2982,7 +3122,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--offline-fixture",
         choices=ALL_FIXTURES,
         metavar="FIXTURE",
-        help="CI suite: all, series-all, serial-all, diff-all",
+        help="CI: all, series-all, serial-all, diff-all, bundle-all",
     )
     ap.add_argument("--stdin", action="store_true", help="Read combined telemetry stream from stdin")
     ap.add_argument("--bundle-file", type=pathlib.Path, help="Read combined telemetry stream from file")

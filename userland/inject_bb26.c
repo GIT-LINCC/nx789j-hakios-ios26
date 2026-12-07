@@ -1272,7 +1272,7 @@ struct mock_cf_obj {
 
 static pthread_mutex_t g_mock_cf_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_mock_cf_live_objs;
-static int g_mock_cf_fail_after = -1; /* <0 disables host OOM fault injection; 0 fails next alloc */
+static _Thread_local int g_mock_cf_fail_after = -1; /* <0 disables per-thread host OOM injection; 0 fails next alloc */
 static struct mock_cf_obj g_mock_true = { MOCK_CF_TYPE_BOOL, 1, true, NULL, true, NULL, 0, 0 };
 static struct mock_cf_obj g_mock_false = { MOCK_CF_TYPE_BOOL, 1, true, NULL, false, NULL, 0, 0 };
 static const int kCFTypeDictionaryKeyCallBacks = 1;
@@ -1376,7 +1376,6 @@ CFDictionaryCreateMutable(CFAllocatorRef alloc, CFIndex capacity, const void *kc
 	(void)kcb;
 	(void)vcb;
 	bool fail_now = false;
-	pthread_mutex_lock(&g_mock_cf_lock);
 	if (g_mock_cf_fail_after >= 0) {
 		if (g_mock_cf_fail_after == 0) {
 			g_mock_cf_fail_after = -1;
@@ -1385,7 +1384,6 @@ CFDictionaryCreateMutable(CFAllocatorRef alloc, CFIndex capacity, const void *kc
 			g_mock_cf_fail_after--;
 		}
 	}
-	pthread_mutex_unlock(&g_mock_cf_lock);
 	if (fail_now) {
 		return NULL;
 	}
@@ -1485,6 +1483,8 @@ CFDictionaryRef rw_bb26_host_make_ims_plist(int with_sms, int enable_ap_false);
 CFDictionaryRef rw_bb26_host_make_non_ims_plist(void);
 bool rw_bb26_host_verify_patched(CFTypeRef plist, int expect_ap, int expect_sms);
 bool rw_bb26_host_verify_unmodified(CFTypeRef plist);
+bool rw_bb26_host_verify_any_valid_plist(CFTypeRef plist);
+bool rw_bb26_host_rbtree_stress_step(uint64_t seed);
 void rw_bb26_host_cf_release(CFTypeRef cf);
 
 void
@@ -1497,9 +1497,7 @@ rw_bb26_host_set_gates(int ap_active, int sms_active)
 void
 rw_bb26_host_set_oom_after(int fail_after)
 {
-	pthread_mutex_lock(&g_mock_cf_lock);
 	g_mock_cf_fail_after = fail_after;
-	pthread_mutex_unlock(&g_mock_cf_lock);
 }
 
 int
@@ -1620,6 +1618,151 @@ rw_bb26_host_verify_unmodified(CFTypeRef plist)
 		return false;
 	}
 	return CFDictionaryGetValue(ims, CFSTR("Internal")) == NULL;
+}
+
+bool
+rw_bb26_host_verify_any_valid_plist(CFTypeRef plist)
+{
+	if (plist == NULL || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFDictionaryRef root = (CFDictionaryRef)plist;
+	if (CFDictionaryGetValue(root, CFSTR("CarrierName")) != CFSTR("HostMT")) {
+		return false;
+	}
+	CFDictionaryRef ims = (CFDictionaryRef)CFDictionaryGetValue(root, CFSTR("IMSConfig"));
+	if (ims == NULL || CFGetTypeID(ims) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFDictionaryRef media = (CFDictionaryRef)CFDictionaryGetValue(ims, CFSTR("Media"));
+	CFDictionaryRef voap = media != NULL ? (CFDictionaryRef)CFDictionaryGetValue(media, CFSTR("VoiceOnAP")) : NULL;
+	if (voap == NULL || CFDictionaryGetValue(voap, CFSTR("KeepExistingKey")) != CFSTR("preserved")) {
+		return false;
+	}
+	CFDictionaryRef intern = (CFDictionaryRef)CFDictionaryGetValue(ims, CFSTR("Internal"));
+	if (intern != NULL) {
+		if (CFDictionaryGetValue(voap, CFSTR("EnableAPOnlyMode")) != kCFBooleanTrue ||
+		    CFDictionaryGetValue(intern, CFSTR("UseAPMediaStack")) != kCFBooleanTrue ||
+		    CFDictionaryGetValue(intern, CFSTR("AllowRTPStackHandover")) != kCFBooleanFalse) {
+			return false;
+		}
+	} else {
+		if (CFDictionaryGetValue(voap, CFSTR("EnableAPOnlyMode")) != kCFBooleanFalse) {
+			return false;
+		}
+	}
+	CFDictionaryRef sms = (CFDictionaryRef)CFDictionaryGetValue(ims, CFSTR("SMS"));
+	if (sms != NULL) {
+		CFTypeRef tf = CFDictionaryGetValue(sms, CFSTR("TransportFallback"));
+		if ((tf != kCFBooleanTrue && tf != kCFBooleanFalse) ||
+		    CFDictionaryGetValue(sms, CFSTR("allowCSFBInVolteMode")) != kCFBooleanTrue) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void
+rw_bb26_host_mt_release_shared(void *cntrl_void)
+{
+	rw_bb26_shared_cntrl_t *c = (rw_bb26_shared_cntrl_t *)cntrl_void;
+	(void)__atomic_fetch_sub(&c->shared_owners, 1, __ATOMIC_ACQ_REL);
+}
+
+bool
+rw_bb26_host_rbtree_stress_step(uint64_t seed)
+{
+	_Alignas(8) uint8_t ap_obj[0x48];
+	_Alignas(8) uint8_t bb_obj[0x48];
+	_Alignas(8) uint8_t unk_obj[0x48];
+	memset(ap_obj, 0, sizeof(ap_obj));
+	memset(bb_obj, 0, sizeof(bb_obj));
+	memset(unk_obj, 0, sizeof(unk_obj));
+	*(uint32_t *)(ap_obj + RW_BB26_CTRL_TYPE_OFF) = RW_BB26_RTP_TYPE_AP;
+	*(uint32_t *)(bb_obj + RW_BB26_CTRL_TYPE_OFF) = RW_BB26_RTP_TYPE_BASEBAND;
+	*(uint32_t *)(unk_obj + RW_BB26_CTRL_TYPE_OFF) = 77u;
+
+	rw_bb26_ctrl_node_t nodes[3];
+	rw_bb26_shared_cntrl_t ctrls[2];
+	memset(nodes, 0, sizeof(nodes));
+	memset(ctrls, 0, sizeof(ctrls));
+	rw_bb26_alias_result_t res;
+
+	uint32_t mode = (uint32_t)(seed & 3uLL);
+	int64_t ap_init = (int64_t)((seed >> 4) & 7uLL);
+	int64_t bb_init = (int64_t)((seed >> 8) & 7uLL);
+	ctrls[0].shared_owners = ap_init;
+	ctrls[1].shared_owners = bb_init;
+
+	if (mode == 0u) {
+		nodes[0].key = RW_BB26_RTP_TYPE_AP;
+		nodes[0].ctrl_ptr = ap_obj;
+		nodes[0].ctrl_cntrl = &ctrls[0];
+		nodes[0].parent = &nodes[1];
+		nodes[1].key = RW_BB26_RTP_TYPE_BASEBAND;
+		nodes[1].ctrl_ptr = bb_obj;
+		nodes[1].ctrl_cntrl = &ctrls[1];
+		nodes[1].left = &nodes[0];
+		nodes[1].is_black = 1u;
+		rw_bb26_ctrl_map_t map = { &nodes[0], &nodes[1], 2u };
+		if (rw_bb26_alias_rtp_controllers_raw(&map, rw_bb26_host_mt_release_shared, &res) != RW_BB26_ALIAS_APPLIED) {
+			return false;
+		}
+		if (!res.released_prev || nodes[1].ctrl_ptr != ap_obj || nodes[1].ctrl_cntrl != &ctrls[0] ||
+		    ctrls[0].shared_owners != ap_init + 1 || ctrls[1].shared_owners != bb_init - 1) {
+			return false;
+		}
+		if (rw_bb26_alias_rtp_controllers_raw(&map, rw_bb26_host_mt_release_shared, &res) != RW_BB26_ALIAS_ALREADY_DONE) {
+			return false;
+		}
+		return ctrls[0].shared_owners == ap_init + 1 && ctrls[1].shared_owners == bb_init - 1;
+	}
+	if (mode == 1u) {
+		nodes[0].key = 0u;
+		nodes[1].key = RW_BB26_RTP_TYPE_AP;
+		nodes[1].left = &nodes[0];
+		nodes[1].right = &nodes[2];
+		nodes[1].ctrl_ptr = ap_obj;
+		nodes[1].ctrl_cntrl = &ctrls[0];
+		nodes[2].key = RW_BB26_RTP_TYPE_BASEBAND;
+		nodes[2].ctrl_ptr = bb_obj;
+		nodes[2].ctrl_cntrl = &ctrls[1];
+		rw_bb26_ctrl_map_t map = { &nodes[0], &nodes[1], 3u };
+		if (rw_bb26_alias_rtp_controllers_raw(&map, NULL, &res) != RW_BB26_ALIAS_APPLIED) {
+			return false;
+		}
+		if (res.released_prev || nodes[2].ctrl_ptr != ap_obj || ctrls[0].shared_owners != ap_init + 1 ||
+		    ctrls[1].shared_owners != bb_init) {
+			return false;
+		}
+		return rw_bb26_alias_rtp_controllers_raw(&map, NULL, &res) == RW_BB26_ALIAS_ALREADY_DONE;
+	}
+	if (mode == 2u) {
+		nodes[0].key = RW_BB26_RTP_TYPE_AP;
+		nodes[0].ctrl_ptr = ap_obj;
+		nodes[0].ctrl_cntrl = &ctrls[0];
+		nodes[1].key = RW_BB26_RTP_TYPE_BASEBAND;
+		nodes[1].ctrl_ptr = (seed & 4uLL) ? unk_obj : bb_obj;
+		nodes[1].ctrl_cntrl = &ctrls[1];
+		nodes[1].left = &nodes[0];
+		if ((seed & 4uLL) == 0uLL) {
+			ctrls[0].shared_owners = INT64_MAX;
+		}
+		void *orig_ptr = nodes[1].ctrl_ptr;
+		int64_t orig_cnt = ctrls[0].shared_owners;
+		rw_bb26_ctrl_map_t map = { &nodes[0], &nodes[1], 2u };
+		if (rw_bb26_alias_rtp_controllers_raw(&map, rw_bb26_host_mt_release_shared, &res) != RW_BB26_ALIAS_INVALID_LAYOUT) {
+			return false;
+		}
+		return nodes[1].ctrl_ptr == orig_ptr && ctrls[0].shared_owners == orig_cnt;
+	}
+	/* mode == 3: cyclic tree must fail closed */
+	nodes[0].key = 0u;
+	nodes[0].right = &nodes[1];
+	nodes[1].key = 3u;
+	nodes[1].left = &nodes[0];
+	rw_bb26_ctrl_map_t cyc = { &nodes[0], &nodes[0], 2u };
+	return rw_bb26_alias_rtp_controllers_raw(&cyc, rw_bb26_host_mt_release_shared, &res) == RW_BB26_ALIAS_INVALID_LAYOUT;
 }
 
 void
