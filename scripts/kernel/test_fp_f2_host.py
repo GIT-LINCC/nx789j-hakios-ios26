@@ -1450,7 +1450,9 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         assert r.returncode == 0, f"verify_bio_gnss_live offline-fixture all failed: {r.stdout}\n{r.stderr}"
         verdict = json.loads(r.stdout)
         assert verdict["verdict"] == "PASS" and verdict["checks_failed"] == 0 and verdict["readonly"] is True
-        assert all(v == "CAUGHT" for v in verdict["negative_guards"].values())
+        assert len(verdict["negative_guards"]) == 8 and all(v == "CAUGHT" for v in verdict["negative_guards"].values())
+        assert verdict["profiles"]["v58w13-live-baseline"]["verdict"] == "PASS"
+        assert verdict["profiles"]["qtee-client-env-ok"]["verdict"] == "PASS"
         assert b"\r" not in html_single.read_bytes() and b"\r" not in md_single.read_bytes()
 
         # Wave 8: Multi-sample soak suite (--offline-fixture series-all) + offline HTML/MD reports
@@ -1762,6 +1764,9 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         assert v_diff["profiles"]["diff-v58w7-to-v58w9-live"]["verdict"] == "PASS"
         assert v_diff["profiles"]["diff-v58w9-live-to-v58w10-live"]["improvements"] >= 1
         assert v_diff["profiles"]["diff-v58w10-live-to-v58w11-live"]["verdict"] == "PASS"
+        assert v_diff["profiles"]["diff-v58w11-live-to-v58w13-live"]["verdict"] == "PASS"
+        assert v_diff["profiles"]["diff-v58w13-live-to-w14-client-env"]["verdict"] == "PASS"
+        assert v_diff["profiles"]["diff-v58w13-live-to-w14-client-env"]["improvements"] >= 1
         assert v_diff["profiles"]["diff-v58w9-live-to-v58w10-target"]["improvements"] >= 1
         d_html_txt = diff_html.read_text(encoding="utf-8")
         d_md_txt = diff_md.read_text(encoding="utf-8")
@@ -2077,7 +2082,7 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         assert r_t8.returncode == 2 and v_t8["verdict"] == "FAIL"
         assert any("trend_csv_matches_verdict_json" in f for f in v_t8["failures"])
 
-        # Wave 17 & 18: --offline-fixture trend-all (6-wave chain + 8 guards) + --trend + --trend-dir + --verify-signed-inputs
+        # Wave 17-19: --offline-fixture trend-all (7-wave chain + 8 guards) + --trend + --trend-dir + --verify-signed-inputs
         tr_html = td_p / "trend_all.html"
         tr_md = td_p / "trend_all.md"
         tr_csv = td_p / "trend_all.csv"
@@ -2094,13 +2099,13 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         assert r_tr.returncode == 0, f"trend-all failed: {r_tr.stdout}\n{r_tr.stderr}"
         v_tr = json.loads(r_tr.stdout)
         assert v_tr["schema"] == "nx789j.bio_gnss.trend.v1" and v_tr["verdict"] == "PASS" and v_tr["overall_pass"] is True
-        assert v_tr["wave_count"] == 6 and v_tr["checks_failed"] == 0 and v_tr["lun5_touched"] is False
+        assert v_tr["wave_count"] == 7 and v_tr["checks_failed"] == 0 and v_tr["lun5_touched"] is False
         assert len(v_tr["negative_guards"]) == 8 and all(v == "CAUGHT" for v in v_tr["negative_guards"].values())
         tr_h_txt = tr_html.read_text(encoding="utf-8")
         assert "\r" not in tr_h_txt and "\r" not in tr_md.read_text(encoding="utf-8") and "\r" not in tr_csv.read_text(encoding="utf-8")
         assert "<svg " in tr_h_txt and "<script" not in tr_h_txt.lower() and "http://" not in tr_h_txt and "https://" not in tr_h_txt
         csv_lines = tr_csv.read_text(encoding="utf-8").splitlines()
-        assert len(csv_lines) == 7 and csv_lines[0].startswith("wave,schema,verdict,trend_status,")
+        assert len(csv_lines) == 8 and csv_lines[0].startswith("wave,schema,verdict,trend_status,")
 
         # Real CLI --trend & --trend-dir natural-order wave sorting (`wave6 < wave7 < wave9 < wave10`)
         tdir_flat = td_p / "trend_waves_flat"
@@ -2250,7 +2255,7 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
     print(
         f"  PASS: verify_bio_gnss_live.py (single {verdict['checks_passed']} + series {vs['checks_passed']} + "
         f"serial {v_ser['checks_passed']} + diff {v_diff['checks_passed']} + bundle {v_ba['checks_passed']} + "
-        f"trend {v_tr['checks_passed']} checks, 7+8+6+7+8+8 negative guards CAUGHT, 12+10+4 write/port refusals, "
+        f"trend {v_tr['checks_passed']} checks, 8+8+6+7+8+8 negative guards CAUGHT, 12+10+4 write/port refusals, "
         f"mock --com7-series 3x5 + --com7-retries=2 PASS, --export-bundle/--verify-bundle 5x8 + 8 CLI tampers RC=2, "
         f"--trend/--trend-dir/--verify-signed-inputs dual-source dedup & no-fallback RC=2, XSS escaped, C->Py E2E PASS)"
     )

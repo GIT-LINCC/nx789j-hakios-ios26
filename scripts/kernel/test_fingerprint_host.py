@@ -818,6 +818,321 @@ static void test_wave18_qtee_0x80000001_and_lowdma_probe(void) {
     printf("WAVE18_QTEE_LOWDMA_AND_0X80000001_PASS\n");
 }
 
+/* ---- Wave 19: Deterministic Mock SM8750 QTEE 5.2.0 firmware + SHM Bridge ---- */
+struct mock_sm8750_qtee {
+    uint8_t  in_buf[4096] __attribute__((aligned(4096)));
+    uint8_t  out_buf[4096] __attribute__((aligned(4096)));
+    uint64_t in_pa;
+    uint64_t out_pa;
+    bool     require_shm;
+    bool     fail_all_invoke;
+    bool     fail_second_shm_create;
+    bool     inject_cb_req;
+    bool     fail_feat_ver;
+    bool     shm_in_active;
+    bool     shm_out_active;
+    uint32_t shm_create_cnt;
+    uint32_t shm_delete_cnt;
+    uint32_t invoke_cnt;
+    uint32_t cb_rsp_cnt;
+    uint32_t sync_cnt;
+    uint32_t active_objs;
+    uint32_t release_cnt;
+    uint32_t next_env_id;
+    uint32_t qtee_ver_raw;
+};
+
+static uint32_t m_rd32(const uint8_t *b, size_t off) {
+    uint32_t v = 0u;
+    memcpy(&v, b + off, sizeof(v));
+    return v;
+}
+static void m_wr32(uint8_t *b, size_t off, uint32_t v) {
+    memcpy(b + off, &v, sizeof(v));
+}
+
+static void m_qtee_sync(void *ctx, void *va, size_t sz) {
+    struct mock_sm8750_qtee *q = (struct mock_sm8750_qtee *)ctx;
+    assert(va != NULL && sz == RW_FP_QTEE_MSG_BUF_SIZE);
+    q->sync_cnt++;
+}
+
+static int32_t m_qtee_shm_create(void *ctx, uint64_t pa, uint64_t sz, uint64_t *handle_out) {
+    struct mock_sm8750_qtee *q = (struct mock_sm8750_qtee *)ctx;
+    assert(pa != 0ULL && (pa & 0xFFFULL) == 0ULL && pa + sz <= 0x100000000ULL && sz == 4096ULL);
+    q->shm_create_cnt++;
+    if (q->fail_second_shm_create && q->shm_create_cnt == 2u) {
+        return RW_FP_QCOM_SCM_ENOMEM;
+    }
+    if (pa == q->in_pa) {
+        assert(!q->shm_in_active);
+        q->shm_in_active = true;
+        *handle_out = 0xB1000001ULL;
+        return 0;
+    }
+    if (pa == q->out_pa) {
+        assert(!q->shm_out_active);
+        q->shm_out_active = true;
+        *handle_out = 0xB1000002ULL;
+        return 0;
+    }
+    return RW_FP_QCOM_SCM_EINVAL_ADDR;
+}
+
+static int32_t m_qtee_shm_delete(void *ctx, uint64_t handle) {
+    struct mock_sm8750_qtee *q = (struct mock_sm8750_qtee *)ctx;
+    q->shm_delete_cnt++;
+    if (handle == 0xB1000001ULL && q->shm_in_active) {
+        q->shm_in_active = false;
+        return 0;
+    }
+    if (handle == 0xB1000002ULL && q->shm_out_active) {
+        q->shm_out_active = false;
+        return 0;
+    }
+    return RW_FP_QCOM_SCM_EINVAL_ARG;
+}
+
+static int32_t m_qtee_invoke(void *ctx, uint32_t fn_id,
+    uint64_t in_pa, uint64_t in_sz, uint64_t out_pa, uint64_t out_sz,
+    int64_t *resp_type_out, int64_t *qtee_res_out)
+{
+    struct mock_sm8750_qtee *q = (struct mock_sm8750_qtee *)ctx;
+    q->invoke_cnt++;
+    assert(fn_id == RW_FP_QCOM_SMC_SMCINVOKE_V2_64 || fn_id == RW_FP_QCOM_SMC_SMCINVOKE_64);
+    assert(in_pa == q->in_pa && in_sz == 4096ULL && out_pa == q->out_pa && out_sz == 4096ULL);
+
+    if (q->fail_all_invoke) {
+        *resp_type_out = 0;
+        *qtee_res_out = 0;
+        return RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+    }
+    if (q->require_shm && !(q->shm_in_active && q->shm_out_active)) {
+        *resp_type_out = 0;
+        *qtee_res_out = 0;
+        return RW_FP_QCOM_QTEE_ERR_FAILURE;
+    }
+    if (q->inject_cb_req) {
+        m_wr32(q->out_buf, 0u, 0u);
+        m_wr32(q->out_buf, 4u, 0x80000001u);
+        *resp_type_out = RW_FP_QTEE_RESULT_INBOUND_REQ;
+        *qtee_res_out = 0;
+        return 0;
+    }
+
+    uint32_t cxt = m_rd32(q->in_buf, 0u);
+    uint32_t op = m_rd32(q->in_buf, 4u);
+    uint32_t counts = m_rd32(q->in_buf, 8u);
+
+    if (op == RW_FP_QTEE_MSG_OP_RELEASE) {
+        assert(counts == 0u && cxt != 0u && q->active_objs > 0u);
+        q->active_objs--;
+        q->release_cnt++;
+        *resp_type_out = 0;
+        *qtee_res_out = 0;
+        return 0;
+    }
+    if (cxt == RW_FP_QTEE_MSG_OBJECT_ROOT && op == RW_FP_QTEE_ROOT_OP_REG_WITH_CREDS) {
+        assert(counts == 0x1100u && m_rd32(q->in_buf, 12u) == RW_FP_QTEE_MSG_OBJECT_NULL);
+        m_wr32(q->in_buf, 20u, q->next_env_id);
+        q->active_objs++;
+        *resp_type_out = 0;
+        *qtee_res_out = 0;
+        return 0;
+    }
+    if (cxt == q->next_env_id && op == RW_FP_QTEE_CLIENT_ENV_OP_OPEN) {
+        assert(counts == 0x1001u);
+        assert(m_rd32(q->in_buf, 12u) == 32u && m_rd32(q->in_buf, 16u) == 4u);
+        assert(m_rd32(q->in_buf, 32u) == RW_FP_QTEE_FEATURE_VER_UID);
+        if (q->fail_feat_ver) {
+            *resp_type_out = 0;
+            *qtee_res_out = 2; /* QCOMTEE_MSG_ERROR_INVALID */
+            return 0;
+        }
+        m_wr32(q->in_buf, 20u, 9u); /* feature_svc_id */
+        q->active_objs++;
+        *resp_type_out = 0;
+        *qtee_res_out = 0;
+        return 0;
+    }
+    if (cxt == 9u && op == RW_FP_QTEE_FEATURE_VER_OP_GET) {
+        assert(counts == 0x0011u);
+        assert(m_rd32(q->in_buf, 12u) == 32u && m_rd32(q->in_buf, 16u) == 4u);
+        assert(m_rd32(q->in_buf, 20u) == 40u && m_rd32(q->in_buf, 24u) == 4u);
+        assert(m_rd32(q->in_buf, 32u) == RW_FP_QTEE_FEATURE_VER_QTEE_ID);
+        m_wr32(q->in_buf, 40u, q->qtee_ver_raw);
+        *resp_type_out = 0;
+        *qtee_res_out = 0;
+        return 0;
+    }
+    *resp_type_out = 0;
+    *qtee_res_out = 1;
+    return 0;
+}
+
+static int32_t m_qtee_cb_rsp(void *ctx, uint64_t out_pa, uint64_t out_sz,
+    int64_t *resp_type_out, int64_t *qtee_res_out)
+{
+    struct mock_sm8750_qtee *q = (struct mock_sm8750_qtee *)ctx;
+    assert(out_pa == q->out_pa && out_sz == 4096ULL);
+    assert((int32_t)m_rd32(q->out_buf, 0u) == RW_FP_QTEE_MSG_ERROR_UNAVAIL);
+    q->cb_rsp_cnt++;
+    *resp_type_out = 0;
+    *qtee_res_out = RW_FP_QTEE_MSG_ERROR_UNAVAIL;
+    return 0;
+}
+
+static const struct rw_fp_qtee_transport k_mock_qtee_tr = {
+    .smc_invoke = m_qtee_invoke,
+    .smc_cb_rsp = m_qtee_cb_rsp,
+    .shm_create = m_qtee_shm_create,
+    .shm_delete = m_qtee_shm_delete,
+    .sync_buf   = m_qtee_sync,
+};
+
+struct mock_w19_hw_ctx {
+    struct mock_sm8750_qtee *qtee;
+    bool shm_avail;
+    int32_t fallback_rc;
+    uint32_t fallback_calls;
+};
+
+static bool w19_scm_avail(void *ctx, uint32_t fn_id) {
+    struct mock_w19_hw_ctx *c = (struct mock_w19_hw_ctx *)ctx;
+    if (fn_id == RW_FP_QCOM_SMC_SHM_ENABLE ||
+        fn_id == RW_FP_QCOM_SMC_SHM_DELETE ||
+        fn_id == RW_FP_QCOM_SMC_SHM_CREATE) {
+        return c->shm_avail;
+    }
+    return false;
+}
+
+static bool w19_scm_handshake(void *ctx, bool allow_shm, struct rw_fp_qtee_hs_result *out) {
+    struct mock_w19_hw_ctx *c = (struct mock_w19_hw_ctx *)ctx;
+    return rw_fp_qtee_run_handshake(&k_mock_qtee_tr, c->qtee,
+        c->qtee->in_buf, c->qtee->in_pa,
+        c->qtee->out_buf, c->qtee->out_pa,
+        RW_FP_QTEE_MSG_BUF_SIZE, allow_shm, out);
+}
+
+static bool w19_scm_probe_ex(void *ctx, uint32_t fn_id,
+    int32_t *raw_rc_out, int64_t *res_a1_out, uint64_t *res_a2_out)
+{
+    struct mock_w19_hw_ctx *c = (struct mock_w19_hw_ctx *)ctx;
+    c->fallback_calls++;
+    if (fn_id == RW_FP_QCOM_SMC_SMCINVOKE_V2_64) {
+        *raw_rc_out = c->fallback_rc;
+        *res_a1_out = 0;
+        *res_a2_out = 0ULL;
+        return (c->fallback_rc != -1 && c->fallback_rc != -4);
+    }
+    *raw_rc_out = -1;
+    *res_a1_out = 0;
+    *res_a2_out = 0ULL;
+    return false;
+}
+
+static void test_wave19_qtee_client_env_and_shm_handshake(void) {
+    const uint32_t ver_5_2_0 = (5u << 22) | (2u << 12) | 0u;
+    assert(RW_FP_QTEE_VER_MAJOR(ver_5_2_0) == 5u);
+    assert(RW_FP_QTEE_VER_MINOR(ver_5_2_0) == 2u);
+    assert(RW_FP_QTEE_VER_PATCH(ver_5_2_0) == 0u);
+    assert(rw_fp_qtee_pack_ver16(ver_5_2_0) == 0x5200u);
+
+    struct rw_fp_hw_ops ops = k_mock_ops;
+    ops.scm_is_call_avail        = w19_scm_avail;
+    ops.scm_qtee_handshake       = w19_scm_handshake;
+    ops.scm_probe_qtee_invoke_ex = w19_scm_probe_ex;
+
+    struct mock_sm8750_qtee q;
+    struct mock_w19_hw_ctx hctx;
+    struct rw_fp_state st;
+    struct redwood_fp_qtee_caps qc;
+    struct rw_fp_qtee_hs_result hs;
+    char pbuf[640];
+
+    /* 1. Direct <4 GiB lowdma handshake PASS (QTEE 5.2.0): zero SHM bridges, zero leaked objects */
+    memset(&q, 0, sizeof(q));
+    q.in_pa = 0xB9A08000ULL; q.out_pa = 0xB9A09000ULL;
+    q.next_env_id = 2u; q.qtee_ver_raw = ver_5_2_0;
+    hctx.qtee = &q; hctx.shm_avail = true; hctx.fallback_rc = -2; hctx.fallback_calls = 0u;
+    rw_fp_state_reset(&st);
+    rw_fp_probe_qtee_caps(&st, &ops, &hctx, &qc);
+    assert(qc.probed == 1u && qc.smcinvoke_avail == 1u && qc.shm_bridge_avail == 1u);
+    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_DIRECT);
+    assert(qc.smcinvoke_probe_rc == 0 && qc.smcinvoke_probe_a1 == 2 && qc.smcinvoke_probe_a2 == 0x5200u);
+    assert(qc.sep_apple_pay_supported == 0u);
+    assert(q.shm_create_cnt == 0u && q.shm_delete_cnt == 0u && q.active_objs == 0u && q.release_cnt == 2u);
+    assert(hctx.fallback_calls == 0u && q.sync_cnt >= 10u);
+    assert(rw_fp_format_probe(&st, pbuf, sizeof(pbuf)) > 80u);
+    assert(strstr(pbuf, "qtee_probe=(m=8,rc=0,a1=2,a2=0x5200)") != NULL);
+    assert(strstr(pbuf, "qtee_hs=(env=2,ver=5.2.0,rel=1,shm=0/1)") != NULL);
+
+    /* 2. Direct denied (0x80000001) -> paired SHM_BRIDGE_CREATE + getClientEnv + DELETE PASS */
+    memset(&q, 0, sizeof(q));
+    q.in_pa = 0xB9A08000ULL; q.out_pa = 0xB9A09000ULL;
+    q.require_shm = true; q.next_env_id = 3u; q.qtee_ver_raw = ver_5_2_0;
+    hctx.qtee = &q; hctx.shm_avail = true; hctx.fallback_calls = 0u;
+    rw_fp_state_reset(&st);
+    rw_fp_probe_qtee_caps(&st, &ops, &hctx, &qc);
+    assert(qc.smcinvoke_avail == 1u && qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_SHM);
+    assert(qc.smcinvoke_probe_rc == 0 && qc.smcinvoke_probe_a1 == 3 && qc.smcinvoke_probe_a2 == 0x5200u);
+    assert(q.shm_create_cnt == 2u && q.shm_delete_cnt == 2u && !q.shm_in_active && !q.shm_out_active);
+    assert(q.active_objs == 0u && q.release_cnt == 2u && st.qtee_hs_shm_deleted_ok);
+    assert(rw_fp_format_probe(&st, pbuf, sizeof(pbuf)) > 80u);
+    assert(strstr(pbuf, "qtee_probe=(m=9,rc=0,a1=3,a2=0x5200)") != NULL);
+    assert(strstr(pbuf, "qtee_hs=(env=3,ver=5.2.0,rel=1,shm=1/1)") != NULL);
+
+    /* 3. Partial SHM_BRIDGE_CREATE failure: 1st bridge MUST still be deleted (zero leaked handle) */
+    memset(&q, 0, sizeof(q));
+    q.in_pa = 0xB9A08000ULL; q.out_pa = 0xB9A09000ULL;
+    q.require_shm = true; q.fail_second_shm_create = true; q.next_env_id = 4u;
+    assert(!rw_fp_qtee_run_handshake(&k_mock_qtee_tr, &q, q.in_buf, q.in_pa, q.out_buf, q.out_pa, 4096u, true, &hs));
+    assert(hs.ran && !hs.ok && hs.shm_create_rc == RW_FP_QCOM_SCM_ENOMEM);
+    assert(q.shm_create_cnt == 2u && q.shm_delete_cnt == 1u && !q.shm_in_active && !q.shm_out_active && hs.shm_deleted_ok);
+
+    /* 4. Callback INBOUND_REQ_NEEDED (3): clean CB_RSP(UNAVAIL=-96) unwind + zero bridge leak */
+    memset(&q, 0, sizeof(q));
+    q.in_pa = 0xB9A08000ULL; q.out_pa = 0xB9A09000ULL;
+    q.inject_cb_req = true; q.next_env_id = 5u;
+    assert(!rw_fp_qtee_run_handshake(&k_mock_qtee_tr, &q, q.in_buf, q.in_pa, q.out_buf, q.out_pa, 4096u, true, &hs));
+    assert(q.cb_rsp_cnt >= 1u && !q.shm_in_active && !q.shm_out_active && hs.shm_deleted_ok);
+
+    /* 5. FeatureVersions failure while getClientEnv succeeds -> env STILL released, a2=0x0 */
+    memset(&q, 0, sizeof(q));
+    q.in_pa = 0xB9A08000ULL; q.out_pa = 0xB9A09000ULL;
+    q.fail_feat_ver = true; q.next_env_id = 7u; q.qtee_ver_raw = ver_5_2_0;
+    hctx.qtee = &q; hctx.shm_avail = true;
+    rw_fp_state_reset(&st);
+    rw_fp_probe_qtee_caps(&st, &ops, &hctx, &qc);
+    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_DIRECT);
+    assert(qc.smcinvoke_probe_rc == 0 && qc.smcinvoke_probe_a1 == 7 && qc.smcinvoke_probe_a2 == 0u);
+    assert(q.active_objs == 0u && q.release_cnt == 1u);
+
+    /* 6. Total handshake NOT_SUPPORTED (-1) -> clean fallback to fixed 4-reg empty-buf (method=7) */
+    memset(&q, 0, sizeof(q));
+    q.in_pa = 0xB9A08000ULL; q.out_pa = 0xB9A09000ULL;
+    q.fail_all_invoke = true;
+    hctx.qtee = &q; hctx.shm_avail = true; hctx.fallback_rc = RW_FP_QCOM_SCM_EINVAL_ARG; hctx.fallback_calls = 0u;
+    rw_fp_state_reset(&st);
+    rw_fp_probe_qtee_caps(&st, &ops, &hctx, &qc);
+    assert(qc.smcinvoke_avail == 1u && qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_V2_64_4REG);
+    assert(qc.smcinvoke_probe_rc == RW_FP_QCOM_SCM_EINVAL_ARG && hctx.fallback_calls == 1u);
+    assert(rw_fp_format_probe(&st, pbuf, sizeof(pbuf)) > 80u);
+    assert(strstr(pbuf, "qtee_probe=(m=7,rc=-2,a1=0,a2=0x0)") != NULL);
+    assert(strstr(pbuf, "qtee_hs=(env=0,dir=-1/0,shmc=0,rel=0,shm=1/1)") != NULL);
+
+    /* 7. Strict <4 GiB / 4 KiB alignment / non-overlap DMA boundary guards */
+    memset(&q, 0, sizeof(q));
+    assert(!rw_fp_qtee_run_handshake(&k_mock_qtee_tr, &q, q.in_buf, 0x100000000ULL, q.out_buf, 0xB9A09000ULL, 4096u, true, &hs));
+    assert(!rw_fp_qtee_run_handshake(&k_mock_qtee_tr, &q, q.in_buf, 0xB9A08800ULL, q.out_buf, 0xB9A09000ULL, 4096u, true, &hs));
+    assert(!rw_fp_qtee_run_handshake(&k_mock_qtee_tr, &q, q.in_buf, 0xB9A08000ULL, q.out_buf, 0xB9A08000ULL, 4096u, true, &hs));
+    assert(!rw_fp_qtee_run_handshake(&k_mock_qtee_tr, &q, q.in_buf, 0xB9A08000ULL, q.out_buf, 0xB9A09000ULL, 2048u, true, &hs));
+    assert(q.invoke_cnt == 0u && q.shm_create_cnt == 0u);
+
+    printf("WAVE19_QTEE_CLIENT_ENV_HANDSHAKE_PASS\n");
+}
+
 int main(void) {
     test_dts_caps_and_ufp_geometry();
     test_gpio_tz_boundary_and_hbm_burnin_guard();
@@ -827,6 +1142,7 @@ int main(void) {
     test_wave13_fp_50k_concurrent_fuzz();
     test_wave16_qtee_ext_arg_v2_probe();
     test_wave18_qtee_0x80000001_and_lowdma_probe();
+    test_wave19_qtee_client_env_and_shm_handshake();
     printf("FP_HOST_C_TESTS_ALL_PASS\n");
     return 0;
 }
@@ -851,6 +1167,8 @@ struct tsan_fp_hw {
     bool     panel_off;
     uint32_t dbv;
     uint32_t probe_calls;
+    uint8_t  in_buf[4096] __attribute__((aligned(4096)));
+    uint8_t  out_buf[4096] __attribute__((aligned(4096)));
 };
 
 static void ts_set_pwr(void *ctx, bool on) { ((struct tsan_fp_hw *)ctx)->pwr_on = on; }
@@ -890,6 +1208,42 @@ static bool ts_scm_has_lowdma(void *ctx) {
     return true;
 }
 
+static int32_t ts_qtee_invoke(void *ctx, uint32_t fn_id,
+    uint64_t in_pa, uint64_t in_sz, uint64_t out_pa, uint64_t out_sz,
+    int64_t *resp_type_out, int64_t *qtee_res_out)
+{
+    struct tsan_fp_hw *h = (struct tsan_fp_hw *)ctx;
+    (void)fn_id; (void)in_pa; (void)in_sz; (void)out_pa; (void)out_sz;
+    uint32_t cxt = 0u, op = 0u;
+    memcpy(&cxt, h->in_buf + 0u, 4u);
+    memcpy(&op, h->in_buf + 4u, 4u);
+    if (cxt == RW_FP_QTEE_MSG_OBJECT_ROOT && op == RW_FP_QTEE_ROOT_OP_REG_WITH_CREDS) {
+        uint32_t eid = 2u;
+        memcpy(h->in_buf + 20u, &eid, 4u);
+    } else if (cxt == 2u && op == RW_FP_QTEE_CLIENT_ENV_OP_OPEN) {
+        uint32_t sid = 9u;
+        memcpy(h->in_buf + 20u, &sid, 4u);
+    } else if (cxt == 9u && op == RW_FP_QTEE_FEATURE_VER_OP_GET) {
+        uint32_t ver = (5u << 22) | (2u << 12) | 0u;
+        memcpy(h->in_buf + 40u, &ver, 4u);
+    }
+    *resp_type_out = 0;
+    *qtee_res_out = 0;
+    return 0;
+}
+
+static const struct rw_fp_qtee_transport k_tsan_qtee_tr = {
+    .smc_invoke = ts_qtee_invoke,
+};
+
+static bool ts_scm_handshake(void *ctx, bool allow_shm, struct rw_fp_qtee_hs_result *out) {
+    struct tsan_fp_hw *h = (struct tsan_fp_hw *)ctx;
+    h->probe_calls++;
+    return rw_fp_qtee_run_handshake(&k_tsan_qtee_tr, h,
+        h->in_buf, 0xB9A08000ULL, h->out_buf, 0xB9A09000ULL,
+        RW_FP_QTEE_MSG_BUF_SIZE, allow_shm, out);
+}
+
 static const struct rw_fp_hw_ops k_tsan_hw_ops = {
     .gpio_set_pwr             = ts_set_pwr,
     .gpio_set_rst             = ts_set_rst,
@@ -901,6 +1255,7 @@ static const struct rw_fp_hw_ops k_tsan_hw_ops = {
     .scm_is_call_avail        = ts_scm_avail,
     .scm_probe_qtee_invoke_ex = ts_scm_probe_ex,
     .scm_has_lowdma           = ts_scm_has_lowdma,
+    .scm_qtee_handshake       = ts_scm_handshake,
 };
 
 struct tsan_qsee {
@@ -1036,7 +1391,9 @@ static void *tsan_fp_worker(void *arg) {
                     struct redwood_fp_qtee_caps qc;
                     rw_fp_probe_qtee_caps(&sh->st, &k_tsan_hw_ops, &sh->hw, &qc);
                     assert(qc.probed == 1u && qc.smcinvoke_avail == 1u && qc.shm_bridge_avail == 1u);
-                    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_V2_64_LOWDMA);
+                    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_DIRECT);
+                    assert(qc.smcinvoke_probe_rc == 0 && qc.smcinvoke_probe_a1 == 2 && qc.smcinvoke_probe_a2 == 0x5200u);
+                    assert(sh->st.qtee_hs_released_ok);
                     assert(strcmp(rw_fp_qtee_rc_name(qc.smcinvoke_probe_rc), "ok") == 0);
                     assert(qc.sep_apple_pay_supported == 0u && qc.dma_max_phys_addr == 0xFFFFFFFFULL);
                 } else {
@@ -1081,7 +1438,7 @@ static void *tsan_fp_worker(void *arg) {
             pthread_mutex_unlock(&sh->hal_mtx);
         } else {
             /* Read-only sysctl hw.nx789j_fp_probe + state ioctl + lockless quiesce pulse */
-            char pbuf[512];
+            char pbuf[640];
             struct redwood_fp_ioctl_state ist;
             struct redwood_fp_caps caps;
             rw_fp_fill_caps(&caps);
@@ -1175,19 +1532,22 @@ def check_static_invariants() -> None:
     for bad_kw in (r"\bfloat\b", r"\bdouble\b", r"\b__uint128_t\b", r"\b__int128\b"):
         assert not re.search(bad_kw, no_cmt), f"forbidden kernel type {bad_kw} in redwood_fingerprint"
 
-    for bad_tok in ("redwood_ufs_", "kalloc_data", "ml_io_unmap", "modemst1", "modemst2", "/dev/block/sdf", "0x88c000", "0x0088c000"):
+    for bad_tok in (
+        "redwood_ufs_", "kalloc_data", "ml_io_unmap", "modemst1", "modemst2",
+        "/dev/block/sdf", "0x88c000", "0x0088c000", "0x42000C1C", "0x42000c1c",
+    ):
         assert bad_tok not in no_cmt, f"forbidden token {bad_tok!r} in redwood_fingerprint"
 
     assert "#define RW_FP_SPI_TZ_EXCLUSIVE          1u" in src_h
     assert "caps->sep_apple_pay_supported = 0u;" in src_c
     assert "void\nredwood_fingerprint_quiesce(void)" in src_c
     assert "(fflag & FWRITE) == 0" in src_c, "mutating fp_dev_ioctl commands must enforce FWRITE permission"
-    assert "FlushPoC_DcacheRegion(" in src_c and "kvtophys(" in src_c, "nargs>3 SCM probe must clean ext_args PA"
-    assert "RW_FP_LOWDMA_STAGE_OFF" in src_h and "ml_io_map_wcomb(" in src_c, "Wave 18 must prefer <4GiB lowdma WCOMB staging for x5"
+    assert "FlushPoC_DcacheRegion(" in src_c and "ml_io_map_unmappable(" in src_c and "VM_WIMG_DEFAULT" in src_c
+    assert "RW_FP_LOWDMA_STAGE_OFF" in src_h and "RW_FP_LOWDMA_STAGE_SIZE" in src_h
     assert "RW_FP_QCOM_QTEE_ERR_FAILURE" in src_h and "RW_FP_QCOM_SCM_V2_EBUSY" in src_h
-    assert "rw_fp_qtee_rc_name(" in src_c and "RW_FP_QTEE_PROBE_METHOD_V2_64_LOWDMA" in src_c
-    assert "const bool is_smc64 = (fn_id & 0x40000000u) != 0u;" in src_c, "SMC64 nargs=4 must accept 64-bit kernel ext_pa (>4GiB on SM8750)"
-    assert "register uint64_t x5 __asm__(\"x5\") = ext_pa;" in src_c, "QTEE SMCINVOKE nargs=4 must pass ext_pa in x5 (never 0)"
+    assert "rw_fp_qtee_rc_name(" in src_c and "rw_fp_qtee_run_handshake(" in src_c
+    assert "RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_DIRECT" in src_c and "RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_SHM" in src_c
+    assert "register uint64_t x5 __asm__(\"x5\") = a3;" in src_c, "upstream qcom_scm-smc.c nargs<=4 MUST pass a3 directly in x5"
     assert "RW_FP_QCOM_SMC_SMCINVOKE_V2_64" in src_c
     assert "RW_BIO_ERR_SEP_REQUIRED" in hal_c
     assert "RW_BIO_PURPOSE_APPLE_PAY" in hal_c
@@ -1266,7 +1626,7 @@ def check_asan_ubsan_c_tests() -> None:
             print("STDOUT:\n" + run.stdout + "\nSTDERR:\n" + run.stderr)
             raise AssertionError(f"fingerprint host C test execution failed (rc={run.returncode})")
         for line in run.stdout.splitlines():
-            if line.startswith(("WAVE13_", "WAVE16_", "WAVE18_")):
+            if line.startswith(("WAVE13_", "WAVE16_", "WAVE18_", "WAVE19_")):
                 print("  " + line)
 
         # Wave 18: Dual-Compiler (clang + gcc) 8-thread ThreadSanitizer (-fsanitize=thread,undefined) 50,000-step concurrency stress

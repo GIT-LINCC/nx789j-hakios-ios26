@@ -230,6 +230,9 @@ rw_fp_qtee_method_name_local(uint32_t method)
 	case 4u: return "v2_32_0x32000602_low4g";
 	case 5u: return "v2_64_0x72000602_lowdma";
 	case 6u: return "smc64_0x72000600_lowdma";
+	case 7u: return "v2_64_0x72000602_4reg";
+	case 8u: return "client_env_direct_lowdma";
+	case 9u: return "client_env_shm_lowdma";
 	default: return "unknown";
 	}
 }
@@ -271,11 +274,22 @@ cmd_probe_qtee_ex(bool verbose)
 		    qc.sep_apple_pay_supported);
 	}
 	if (verbose) {
-		printf("QTEE_DIAG: method=%u(%s) rc=%d(0x%08x,%s) resp_type_a1=%d result_a2=0x%x\n",
-		    qc.smcinvoke_probe_method, rw_fp_qtee_method_name_local(qc.smcinvoke_probe_method),
-		    (int)qc.smcinvoke_probe_rc, (unsigned)(uint32_t)qc.smcinvoke_probe_rc,
-		    rw_fp_qtee_rc_name_local(qc.smcinvoke_probe_rc),
-		    (int)qc.smcinvoke_probe_a1, (unsigned)qc.smcinvoke_probe_a2);
+		if ((qc.smcinvoke_probe_method == 8u || qc.smcinvoke_probe_method == 9u) &&
+		    qc.smcinvoke_probe_rc == 0) {
+			unsigned v_maj = ((unsigned)qc.smcinvoke_probe_a2 >> 12) & 0xFu;
+			unsigned v_min = ((unsigned)qc.smcinvoke_probe_a2 >> 8) & 0xFu;
+			unsigned v_pat = (unsigned)qc.smcinvoke_probe_a2 & 0xFFu;
+			printf("QTEE_DIAG: method=%u(%s) rc=0(ok) client_env_id=%d qtee_ver=%u.%u.%u(0x%04x)\n",
+			    qc.smcinvoke_probe_method, rw_fp_qtee_method_name_local(qc.smcinvoke_probe_method),
+			    (int)qc.smcinvoke_probe_a1, v_maj, v_min, v_pat,
+			    (unsigned)qc.smcinvoke_probe_a2);
+		} else {
+			printf("QTEE_DIAG: method=%u(%s) rc=%d(0x%08x,%s) resp_type_a1=%d result_a2=0x%x\n",
+			    qc.smcinvoke_probe_method, rw_fp_qtee_method_name_local(qc.smcinvoke_probe_method),
+			    (int)qc.smcinvoke_probe_rc, (unsigned)(uint32_t)qc.smcinvoke_probe_rc,
+			    rw_fp_qtee_rc_name_local(qc.smcinvoke_probe_rc),
+			    (int)qc.smcinvoke_probe_a1, (unsigned)qc.smcinvoke_probe_a2);
+		}
 	}
 	return 0;
 }

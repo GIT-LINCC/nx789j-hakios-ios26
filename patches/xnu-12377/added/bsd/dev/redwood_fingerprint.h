@@ -43,8 +43,10 @@
 
 #define RW_FP_TLMM_PHYS                 0x0F100000ULL   /* pinctrl@f000000 + 0x100000 */
 #define RW_FP_TLMM_SIZE                 0x00102000ULL   /* covers GPIO 0..255 */
-/* Free <4 GiB lowdma staging offset (+3.5 MiB: clear of Audio/ADSP/Sensors/MPSS/Iris/Spectra/Wi-Fi) */
+/* Free <4 GiB lowdma staging page (+3.5 MiB, 16 KiB: +0x0000 4K in_buf, +0x1000 4K out_buf) */
 #define RW_FP_LOWDMA_STAGE_OFF          0x00380000ULL
+#define RW_FP_LOWDMA_STAGE_SIZE         0x00004000ULL
+#define RW_FP_QTEE_MSG_BUF_SIZE         4096u
 
 #define RW_FP_GPIO_RST                  78u             /* 0x4e: fp-gpio-reset */
 #define RW_FP_GPIO_IRQ                  99u             /* 0x63: fp-gpio-irq (active low) */
@@ -79,9 +81,11 @@
 #define RW_FP_QCOM_SMC_IS_CALL_AVAIL    0x01u
 #define RW_FP_QCOM_SMC_SMCINVOKE        0x32000600u     /* SMC32 OWNER_TRUSTED_OS(0x32), SVC=6, CMD=0 (INVOKE_LEGACY) */
 #define RW_FP_QCOM_SMC_SMCINVOKE_64     0x72000600u     /* SMC64 ARM_SMCCC_SMC_64 | 0x32000600 (INVOKE_LEGACY) */
+#define RW_FP_QCOM_SMC_SMCINVOKE_CB_64  0x72000601u     /* SMC64 QCOM_SCM_SMCINVOKE_CB_RSP */
 #define RW_FP_QCOM_SMC_SMCINVOKE_V2     0x32000602u     /* SMC32 OWNER_TRUSTED_OS(0x32), SVC=6, CMD=2 (INVOKE) */
 #define RW_FP_QCOM_SMC_SMCINVOKE_V2_64  0x72000602u     /* SMC64 QCOM_SCM_SMCINVOKE_INVOKE (Linux qcom_scm_qtee_invoke_smc) */
-#define RW_FP_QCOM_SMC_SMCINVOKE_ARGI   0x00000224u     /* QCOM_SCM_ARGS(4, QCOM_SCM_RW, VAL, RW, VAL) -> nargs=4 uses x5 ext_pa */
+#define RW_FP_QCOM_SMC_SMCINVOKE_ARGI   0x00000224u     /* QCOM_SCM_ARGS(4, RW, VAL, RW, VAL): nargs=4 -> direct x2..x5! */
+#define RW_FP_QCOM_SMC_SMCINVOKE_CB_ARGI 0x00000022u    /* QCOM_SCM_ARGS(2, RW, VAL) */
 #define RW_FP_QCOM_SMCCC_NOT_SUPPORTED  (-1)
 #define RW_FP_QCOM_SCM_EINVAL_ARG       (-2)
 #define RW_FP_QCOM_SCM_EINVAL_ADDR      (-3)
@@ -89,20 +93,62 @@
 #define RW_FP_QCOM_SCM_ENOMEM           (-5)
 #define RW_FP_QCOM_SCM_V2_EBUSY         (-12)
 #define RW_FP_QCOM_SCM_WAITQ_SLEEP      2
-#define RW_FP_QCOM_QTEE_ERR_FAILURE     ((int32_t)0x80000001u) /* -2147483647: live SM8750 QTEE empty-buf/ext-arg rc */
+#define RW_FP_QCOM_QTEE_ERR_FAILURE     ((int32_t)0x80000001u) /* -2147483647: SM8750 QTEE invalid-buffer rc */
 #define RW_FP_QCOM_SMC_EBUSY_MAX_RETRY  8u
 #define RW_FP_QTEE_PROBE_METHOD_AVAIL   0u              /* legacy SIP IS_CALL_AVAIL fallback */
-#define RW_FP_QTEE_PROBE_METHOD_SMC64   1u              /* empty-buf zero-write SMC64 0x72000600 (BSS ext_pa) */
-#define RW_FP_QTEE_PROBE_METHOD_SMC32   2u              /* empty-buf zero-write SMC32 0x32000600 (<4GiB ext_pa) */
-#define RW_FP_QTEE_PROBE_METHOD_V2_64   3u              /* empty-buf zero-write SMC64 0x72000602 (BSS ext_pa) */
-#define RW_FP_QTEE_PROBE_METHOD_V2_32   4u              /* empty-buf zero-write SMC32 0x32000602 (<4GiB ext_pa) */
-#define RW_FP_QTEE_PROBE_METHOD_V2_64_LOWDMA  5u        /* Wave 18: SMC64 0x72000602 with <4GiB lowdma WCOMB x5 */
-#define RW_FP_QTEE_PROBE_METHOD_SMC64_LOWDMA  6u        /* Wave 18: SMC64 0x72000600 with <4GiB lowdma WCOMB x5 */
-#define RW_FP_QCOM_SMC_SHM_ENABLE       0x02000C1Cu     /* QCOM_SCM_SVC_MP(0x0C), CMD=0x1C */
+#define RW_FP_QTEE_PROBE_METHOD_SMC64   1u              /* historical Wave 16 empty-buf 0x72000600 */
+#define RW_FP_QTEE_PROBE_METHOD_SMC32   2u              /* historical Wave 16 empty-buf 0x32000600 */
+#define RW_FP_QTEE_PROBE_METHOD_V2_64   3u              /* historical Wave 16 empty-buf 0x72000602 */
+#define RW_FP_QTEE_PROBE_METHOD_V2_32   4u              /* historical Wave 16 empty-buf 0x32000602 */
+#define RW_FP_QTEE_PROBE_METHOD_V2_64_LOWDMA  5u        /* historical Wave 18 lowdma ext_pa probe */
+#define RW_FP_QTEE_PROBE_METHOD_SMC64_LOWDMA  6u        /* historical Wave 18 lowdma ext_pa probe */
+#define RW_FP_QTEE_PROBE_METHOD_V2_64_4REG    7u        /* Wave 19: fixed 4-reg 0x72000602(0,0,0,0) (x5=0) */
+#define RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_DIRECT 8u    /* Wave 19: live getClientEnv + ver + RELEASE (direct lowdma) */
+#define RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_SHM    9u    /* Wave 19: live getClientEnv + ver + RELEASE (paired SHM bridge) */
+#define RW_FP_QCOM_SMC_SHM_ENABLE       0x02000C1Cu     /* QCOM_SCM_SVC_MP(0x0C), CMD=0x1C (IS_CALL_AVAIL ONLY; NEVER CALL!) */
 #define RW_FP_QCOM_SMC_SHM_DELETE       0x02000C1Du     /* QCOM_SCM_SVC_MP(0x0C), CMD=0x1D */
 #define RW_FP_QCOM_SMC_SHM_CREATE       0x02000C1Eu     /* QCOM_SCM_SVC_MP(0x0C), CMD=0x1E */
+#define RW_FP_QCOM_SMC64_SHM_DELETE     0x42000C1Du     /* SMC64 SIP SHM_BRIDGE_DELETE (arginfo=1) */
+#define RW_FP_QCOM_SMC64_SHM_CREATE     0x42000C1Eu     /* SMC64 SIP SHM_BRIDGE_CREATE (arginfo=4, direct x2..x5) */
+#define RW_FP_QCOM_SCM_PERM_RW          0x6u            /* QCOM_SCM_PERM_READ(4) | QCOM_SCM_PERM_WRITE(2) */
+#define RW_FP_QCOM_SCM_VMID_HLOS        0x3u            /* QCOM_SCM_VMID_HLOS */
+#define RW_FP_QCOM_SHM_NUM_VM_SHIFT     9u              /* QCOM_SHM_BRIDGE_NUM_VM_SHIFT */
 #define RW_FP_QTEE_APPLOADER_UID        0x7Au           /* CQSEEComCompatAppLoader_UID = 122 */
 #define RW_FP_QTEE_DMA_MAX_PHYS         0xFFFFFFFFULL   /* SM8750 QTEE requires <4 GiB low-DMA CMA */
+
+/* Upstream Linux drivers/tee/qcomtee/qcomtee_msg.h read-only handshake constants */
+#define RW_FP_QTEE_MSG_OBJECT_NULL      0u
+#define RW_FP_QTEE_MSG_OBJECT_ROOT      1u
+#define RW_FP_QTEE_MSG_OBJECT_NS_BIT    0x80000000u
+#define RW_FP_QTEE_MSG_OP_RELEASE       0xFFFFu
+#define RW_FP_QTEE_ROOT_OP_REG_WITH_CREDS 5u            /* QCOMTEE_ROOT_OP_REG_WITH_CREDENTIALS */
+#define RW_FP_QTEE_CLIENT_ENV_OP_OPEN   0u              /* QCOMTEE_CLIENT_ENV_OPEN */
+#define RW_FP_QTEE_FEATURE_VER_UID      2033u           /* QCOMTEE_FEATURE_VER_UID */
+#define RW_FP_QTEE_FEATURE_VER_OP_GET   0u              /* QCOMTEE_FEATURE_VER_OP_GET */
+#define RW_FP_QTEE_FEATURE_VER_QTEE_ID  10u             /* QCOMTEE_FEATURE_VER_OP_GET_QTEE_ID */
+#define RW_FP_QTEE_RESULT_INBOUND_REQ   3               /* QCOMTEE_RESULT_INBOUND_REQ_NEEDED */
+#define RW_FP_QTEE_MSG_ERROR_UNAVAIL    (-96)           /* QCOMTEE_MSG_ERROR_UNAVAIL */
+#define RW_FP_QTEE_VER_MAJOR(v)         (((uint32_t)(v) >> 22) & 0xFFu)
+#define RW_FP_QTEE_VER_MINOR(v)         (((uint32_t)(v) >> 12) & 0xFFu)
+#define RW_FP_QTEE_VER_PATCH(v)         ((uint32_t)(v) & 0xFFFu)
+
+static inline uint16_t
+rw_fp_qtee_pack_ver16(uint32_t raw)
+{
+	uint32_t maj = RW_FP_QTEE_VER_MAJOR(raw);
+	uint32_t min = RW_FP_QTEE_VER_MINOR(raw);
+	uint32_t pat = RW_FP_QTEE_VER_PATCH(raw);
+	if (maj > 15u) {
+		maj = 15u;
+	}
+	if (min > 15u) {
+		min = 15u;
+	}
+	if (pat > 255u) {
+		pat = 255u;
+	}
+	return (uint16_t)((maj << 12) | (min << 8) | pat);
+}
 
 /* Sensor technology & boundary enums */
 enum rw_fp_sensor_kind {
@@ -224,12 +270,41 @@ struct redwood_fp_qtee_caps {
 	uint32_t spi_clk_disable_count;
 	uint64_t dma_max_phys_addr;             /* 0xFFFFFFFF (< 4 GiB low-DMA rule) */
 	uint32_t sep_apple_pay_supported;       /* ALWAYS 0 (hard security boundary) */
-	uint32_t smcinvoke_probe_method;        /* 0=avail, 1..4=BSS/32b, 5=V2_64+lowdma(<4G), 6=SMC64+lowdma(<4G) */
-	int32_t  smcinvoke_probe_rc;            /* raw QTEE x0 rc from empty-buf probe */
-	int16_t  smcinvoke_probe_a1;            /* saturated QTEE x1 response_type (Linux qcom_scm res.result[0]) */
-	uint16_t smcinvoke_probe_a2;            /* low 16-bit QTEE x2 result (Linux qcom_scm res.result[1]) */
+	uint32_t smcinvoke_probe_method;        /* 0=avail, 1..6=legacy, 7=4reg_0, 8=client_env_direct, 9=client_env_shm */
+	int32_t  smcinvoke_probe_rc;            /* raw QTEE x0 rc (0 = client_env handshake OK) */
+	int16_t  smcinvoke_probe_a1;            /* response_type (err) or client_env object ID (m=8/9, rc=0) */
+	uint16_t smcinvoke_probe_a2;            /* result (err) or packed QTEE ver 0xMNPP (m=8/9, rc=0) */
 };
 _Static_assert(sizeof(struct redwood_fp_qtee_caps) == 64u, "redwood_fp_qtee_caps ABI must be 64 bytes");
+
+/* Wave 19: Read-only QTEE getClientEnv + FeatureVersions + RELEASE handshake result & transport */
+struct rw_fp_qtee_hs_result {
+	bool     ran;
+	bool     ok;
+	bool     used_shm;
+	bool     released_ok;
+	bool     shm_deleted_ok;
+	uint32_t method;                        /* 8=direct, 9=shm, 0=none */
+	int32_t  smc_rc;                        /* x0 */
+	int32_t  resp_type;                     /* x1 */
+	int32_t  qtee_res;                      /* x2 */
+	int32_t  direct_rc;                     /* Phase 1 direct x0 diagnostic */
+	int32_t  direct_qtee_res;               /* Phase 1 direct x2 diagnostic */
+	int32_t  shm_create_rc;                 /* Phase 2 SHM_BRIDGE_CREATE rc diagnostic */
+	uint32_t client_env_id;                 /* returned QTEE client_env handle (released before return) */
+	uint32_t qtee_version_raw;              /* raw 32-bit version from QCOMTEE_FEATURE_VER_UID(2033) */
+};
+
+struct rw_fp_qtee_transport {
+	int32_t (*smc_invoke)(void *ctx, uint32_t fn_id,
+	            uint64_t in_pa, uint64_t in_sz, uint64_t out_pa, uint64_t out_sz,
+	            int64_t *resp_type_out, int64_t *qtee_res_out);
+	int32_t (*smc_cb_rsp)(void *ctx, uint64_t out_pa, uint64_t out_sz,
+	            int64_t *resp_type_out, int64_t *qtee_res_out);
+	int32_t (*shm_create)(void *ctx, uint64_t pa, uint64_t sz, uint64_t *handle_out);
+	int32_t (*shm_delete)(void *ctx, uint64_t handle);
+	void    (*sync_buf)(void *ctx, void *va, size_t sz);
+};
 
 #if defined(_IO) && defined(_IOR) && defined(_IOW)
 #define RW_FP_IOC_GET_CAPS              _IOR('F', 1, struct redwood_fp_caps)
@@ -255,8 +330,10 @@ struct rw_fp_hw_ops {
 	bool     (*scm_is_call_avail)(void *ctx, uint32_t target_fn_id); /* RO SIP IS_CALL_AVAIL */
 	bool     (*scm_probe_qtee_invoke)(void *ctx, uint32_t fn_id, int32_t *raw_rc_out); /* legacy RO empty-buf probe */
 	bool     (*scm_probe_qtee_invoke_ex)(void *ctx, uint32_t fn_id,
-	             int32_t *raw_rc_out, int64_t *res_a1_out, uint64_t *res_a2_out); /* Wave 16 ext-arg x5 + a1/a2 probe */
-	bool     (*scm_has_lowdma)(void *ctx); /* Wave 18: optional <4 GiB lowdma staging page available for x5 */
+	             int32_t *raw_rc_out, int64_t *res_a1_out, uint64_t *res_a2_out); /* fixed 4-reg empty-buf probe */
+	bool     (*scm_has_lowdma)(void *ctx); /* optional <4 GiB lowdma staging page available */
+	bool     (*scm_qtee_handshake)(void *ctx, bool allow_shm,
+	             struct rw_fp_qtee_hs_result *out); /* Wave 19: read-only getClientEnv + ver + RELEASE */
 };
 
 struct rw_fp_reader_slot {
@@ -311,6 +388,16 @@ struct rw_fp_state {
 	int32_t  qtee_probe_rc;
 	int16_t  qtee_probe_a1;
 	uint16_t qtee_probe_a2;
+	bool     qtee_hs_ran;
+	bool     qtee_hs_ok;
+	bool     qtee_hs_used_shm;
+	bool     qtee_hs_released_ok;
+	bool     qtee_hs_shm_deleted_ok;
+	int32_t  qtee_hs_direct_rc;
+	int32_t  qtee_hs_direct_res;
+	int32_t  qtee_hs_shm_create_rc;
+	uint32_t qtee_client_env_id;
+	uint32_t qtee_version_raw;
 	uint32_t spi_clk_refcnt;
 	uint32_t spi_clk_enable_count;
 	uint32_t spi_clk_disable_count;
@@ -330,6 +417,9 @@ void rw_fp_state_reset(struct rw_fp_state *st);
 void rw_fp_fill_caps(struct redwood_fp_caps *caps);
 void rw_fp_fill_state(const struct rw_fp_state *st, struct redwood_fp_ioctl_state *out);
 const char *rw_fp_qtee_rc_name(int32_t rc);
+bool rw_fp_qtee_run_handshake(const struct rw_fp_qtee_transport *tr, void *tr_ctx,
+    uint8_t *in_buf, uint64_t in_pa, uint8_t *out_buf, uint64_t out_pa, size_t buf_sz,
+    bool allow_shm, struct rw_fp_qtee_hs_result *out);
 void rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, void *ops_ctx,
     struct redwood_fp_qtee_caps *out);
 int  rw_fp_spi_clk_ctrl(struct rw_fp_state *st, bool enable);

@@ -44,8 +44,7 @@
 #include <vm/vm_kern_xnu.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
-extern uint64_t kvtophys(vm_offset_t va);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 extern uint32_t hakios_dada_panel_get_brightness(void) __attribute__((weak));
@@ -420,16 +419,393 @@ rw_fp_qtee_rc_name(int32_t rc)
 }
 
 /*
+ * Wave 19: Upstream Linux drivers/tee/qcomtee/ (qcomtee_msg.h, core.c, call.c, shm.c)
+ * strictly read-only QTEE handshake engine (shared between XNU kernel and host ASan/UBSan/TSan):
+ *   1. getClientEnv: ROOT(1), op=5 (REG_WITH_CREDENTIALS), counts=0x1100 (1 IO=NULL, 1 OO=env)
+ *   2. getService:   env, op=0 (CLIENT_ENV_OPEN), counts=0x1001 (1 IB=2033, 1 OO=svc)
+ *   3. getVersion:   svc, op=0 (FEATURE_VER_OP_GET), counts=0x0011 (1 IB=10, 1 OB=u32)
+ *   4. Unconditional RELEASE (op=0xFFFF, counts=0) on svc and env on ALL exit paths.
+ *   5. Two-phase buffer binding: direct <4 GiB lowdma first (method=8); if rejected and SHM Bridge
+ *      is available, paired SHM_BRIDGE_CREATE(0x42000C1E) + unconditional DELETE(0x42000C1D)
+ *      (method=9). NEVER invokes SHM_BRIDGE_ENABLE(0x42000C1C) so boot-time TZ default bridge
+ *      remains untouched for MPSS/ADSP/Iris/Spectra/Camera/Wi-Fi.
+ */
+struct rw_fp_qtee_msg_hdr {
+	uint32_t cxt;
+	uint32_t op;
+	uint32_t counts;
+};
+_Static_assert(sizeof(struct rw_fp_qtee_msg_hdr) == 12u, "qcomtee_msg_object_invoke hdr must be 12 B");
+
+union rw_fp_qtee_msg_arg {
+	struct {
+		uint32_t offset;
+		uint32_t size;
+	} b;
+	uint32_t o;
+};
+_Static_assert(sizeof(union rw_fp_qtee_msg_arg) == 8u, "qcomtee_msg_arg must be 8 B");
+
+static void
+fp_qtee_zero_buf(uint8_t *buf, size_t sz)
+{
+	if (buf == NULL || sz == 0u) {
+		return;
+	}
+	if ((((uintptr_t)buf) & 7u) == 0u && (sz & 7u) == 0u) {
+		volatile uint64_t *vp = (volatile uint64_t *)(void *)buf;
+		size_t n = sz >> 3;
+		for (size_t i = 0u; i < n; i++) {
+			vp[i] = 0ULL;
+		}
+		return;
+	}
+	volatile uint8_t *bp = (volatile uint8_t *)buf;
+	for (size_t i = 0u; i < sz; i++) {
+		bp[i] = 0u;
+	}
+}
+
+static void
+fp_qtee_wr32(uint8_t *buf, size_t off, uint32_t val)
+{
+	volatile uint32_t *p = (volatile uint32_t *)(void *)(buf + off);
+	*p = val;
+}
+
+static uint32_t
+fp_qtee_rd32(const uint8_t *buf, size_t off)
+{
+	const volatile uint32_t *p = (const volatile uint32_t *)(const void *)(buf + off);
+	return *p;
+}
+
+static bool
+fp_qtee_invoke_one(const struct rw_fp_qtee_transport *tr, void *tr_ctx, uint32_t fn_id,
+    uint8_t *in_buf, uint64_t in_pa, uint8_t *out_buf, uint64_t out_pa, size_t buf_sz,
+    int32_t *smc_rc_out, int32_t *resp_type_out, int32_t *qtee_res_out)
+{
+	int64_t r_type = 0;
+	int64_t r_res = 0;
+	int32_t rc;
+
+	if (tr->sync_buf != NULL) {
+		tr->sync_buf(tr_ctx, in_buf, buf_sz);
+		tr->sync_buf(tr_ctx, out_buf, buf_sz);
+	}
+	rc = tr->smc_invoke(tr_ctx, fn_id, in_pa, (uint64_t)buf_sz, out_pa, (uint64_t)buf_sz,
+	    &r_type, &r_res);
+	if (tr->sync_buf != NULL) {
+		tr->sync_buf(tr_ctx, in_buf, buf_sz);
+		tr->sync_buf(tr_ctx, out_buf, buf_sz);
+	}
+
+	/* Bounded 2-hop clean callback unwind if QTEE ever emits INBOUND_REQ_NEEDED (3) */
+	for (unsigned hop = 0u;
+	    hop < 2u && rc == 0 && r_type == (int64_t)RW_FP_QTEE_RESULT_INBOUND_REQ &&
+	    tr->smc_cb_rsp != NULL;
+	    hop++) {
+		fp_qtee_wr32(out_buf, 0u, (uint32_t)(int32_t)RW_FP_QTEE_MSG_ERROR_UNAVAIL);
+		if (tr->sync_buf != NULL) {
+			tr->sync_buf(tr_ctx, out_buf, buf_sz);
+		}
+		rc = tr->smc_cb_rsp(tr_ctx, out_pa, (uint64_t)buf_sz, &r_type, &r_res);
+		if (tr->sync_buf != NULL) {
+			tr->sync_buf(tr_ctx, in_buf, buf_sz);
+			tr->sync_buf(tr_ctx, out_buf, buf_sz);
+		}
+	}
+
+	if (smc_rc_out != NULL) {
+		*smc_rc_out = rc;
+	}
+	if (resp_type_out != NULL) {
+		*resp_type_out = (int32_t)r_type;
+	}
+	if (qtee_res_out != NULL) {
+		*qtee_res_out = (int32_t)r_res;
+	}
+	return (rc == 0 && r_type != (int64_t)RW_FP_QTEE_RESULT_INBOUND_REQ && r_res == 0);
+}
+
+static bool
+fp_qtee_release_obj(const struct rw_fp_qtee_transport *tr, void *tr_ctx, uint32_t fn_id,
+    uint8_t *in_buf, uint64_t in_pa, uint8_t *out_buf, uint64_t out_pa, size_t buf_sz,
+    uint32_t obj_id)
+{
+	int32_t rc = -1, rt = 0, qr = 0;
+
+	if (obj_id == RW_FP_QTEE_MSG_OBJECT_NULL ||
+	    (obj_id & RW_FP_QTEE_MSG_OBJECT_NS_BIT) != 0u) {
+		return true;
+	}
+	fp_qtee_zero_buf(in_buf, buf_sz);
+	fp_qtee_zero_buf(out_buf, buf_sz);
+	fp_qtee_wr32(in_buf, 0u, obj_id);
+	fp_qtee_wr32(in_buf, 4u, RW_FP_QTEE_MSG_OP_RELEASE);
+	fp_qtee_wr32(in_buf, 8u, 0u);
+	return fp_qtee_invoke_one(tr, tr_ctx, fn_id, in_buf, in_pa, out_buf, out_pa, buf_sz,
+	    &rc, &rt, &qr);
+}
+
+static bool
+fp_qtee_try_session(const struct rw_fp_qtee_transport *tr, void *tr_ctx,
+    uint8_t *in_buf, uint64_t in_pa, uint8_t *out_buf, uint64_t out_pa, size_t buf_sz,
+    int32_t *smc_rc_out, int32_t *resp_type_out, int32_t *qtee_res_out,
+    uint32_t *env_id_out, uint32_t *ver_raw_out, bool *released_ok_out)
+{
+	uint32_t fn_id = RW_FP_QCOM_SMC_SMCINVOKE_V2_64;
+	int32_t rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+	int32_t rt = 0;
+	int32_t qr = 0;
+	bool ok;
+
+	/* Step 1: getClientEnv on ROOT_OBJECT(1), op=5 (REG_WITH_CREDENTIALS), counts=0x1100 (1 IO, 1 OO) */
+	fp_qtee_zero_buf(in_buf, buf_sz);
+	fp_qtee_zero_buf(out_buf, buf_sz);
+	fp_qtee_wr32(in_buf, 0u, RW_FP_QTEE_MSG_OBJECT_ROOT);
+	fp_qtee_wr32(in_buf, 4u, RW_FP_QTEE_ROOT_OP_REG_WITH_CREDS);
+	fp_qtee_wr32(in_buf, 8u, 0x1100u);
+	fp_qtee_wr32(in_buf, 12u, RW_FP_QTEE_MSG_OBJECT_NULL); /* args[0].o = NULL (privileged kernel creds) */
+	fp_qtee_wr32(in_buf, 20u, 0u);                         /* args[1].o = output client_env */
+
+	ok = fp_qtee_invoke_one(tr, tr_ctx, fn_id, in_buf, in_pa, out_buf, out_pa, buf_sz, &rc, &rt, &qr);
+	if (!ok && (rc == RW_FP_QCOM_SMCCC_NOT_SUPPORTED || rc == RW_FP_QCOM_SCM_EOPNOTSUPP)) {
+		fn_id = RW_FP_QCOM_SMC_SMCINVOKE_64;
+		fp_qtee_zero_buf(in_buf, buf_sz);
+		fp_qtee_zero_buf(out_buf, buf_sz);
+		fp_qtee_wr32(in_buf, 0u, RW_FP_QTEE_MSG_OBJECT_ROOT);
+		fp_qtee_wr32(in_buf, 4u, RW_FP_QTEE_ROOT_OP_REG_WITH_CREDS);
+		fp_qtee_wr32(in_buf, 8u, 0x1100u);
+		fp_qtee_wr32(in_buf, 12u, RW_FP_QTEE_MSG_OBJECT_NULL);
+		fp_qtee_wr32(in_buf, 20u, 0u);
+		ok = fp_qtee_invoke_one(tr, tr_ctx, fn_id, in_buf, in_pa, out_buf, out_pa, buf_sz, &rc, &rt, &qr);
+	}
+
+	if (smc_rc_out != NULL) {
+		*smc_rc_out = rc;
+	}
+	if (resp_type_out != NULL) {
+		*resp_type_out = rt;
+	}
+	if (qtee_res_out != NULL) {
+		*qtee_res_out = qr;
+	}
+	if (!ok) {
+		return false;
+	}
+
+	uint32_t env_id = fp_qtee_rd32(in_buf, 20u);
+	if (env_id == RW_FP_QTEE_MSG_OBJECT_NULL ||
+	    (env_id & RW_FP_QTEE_MSG_OBJECT_NS_BIT) != 0u) {
+		if (qtee_res_out != NULL) {
+			*qtee_res_out = RW_FP_QTEE_MSG_ERROR_UNAVAIL;
+		}
+		return false;
+	}
+	if (env_id_out != NULL) {
+		*env_id_out = env_id;
+	}
+
+	/* Step 2 (optional read-only telemetry): open FeatureVersions service (UID=2033) */
+	uint32_t svc_id = 0u;
+	uint32_t ver_raw = 0u;
+	int32_t s_rc = 0, s_rt = 0, s_qr = 0;
+
+	fp_qtee_zero_buf(in_buf, buf_sz);
+	fp_qtee_zero_buf(out_buf, buf_sz);
+	fp_qtee_wr32(in_buf, 0u, env_id);
+	fp_qtee_wr32(in_buf, 4u, RW_FP_QTEE_CLIENT_ENV_OP_OPEN);
+	fp_qtee_wr32(in_buf, 8u, 0x1001u);  /* 1 IB (offset=32, size=4), 1 OO */
+	fp_qtee_wr32(in_buf, 12u, 32u);
+	fp_qtee_wr32(in_buf, 16u, 4u);
+	fp_qtee_wr32(in_buf, 20u, 0u);
+	fp_qtee_wr32(in_buf, 32u, RW_FP_QTEE_FEATURE_VER_UID);
+
+	if (fp_qtee_invoke_one(tr, tr_ctx, fn_id, in_buf, in_pa, out_buf, out_pa, buf_sz,
+	    &s_rc, &s_rt, &s_qr)) {
+		uint32_t cand = fp_qtee_rd32(in_buf, 20u);
+		if (cand != RW_FP_QTEE_MSG_OBJECT_NULL &&
+		    (cand & RW_FP_QTEE_MSG_OBJECT_NS_BIT) == 0u) {
+			svc_id = cand;
+		}
+	}
+
+	/* Step 3 (optional read-only telemetry): query QTEE version (id=10) */
+	if (svc_id != 0u) {
+		fp_qtee_zero_buf(in_buf, buf_sz);
+		fp_qtee_zero_buf(out_buf, buf_sz);
+		fp_qtee_wr32(in_buf, 0u, svc_id);
+		fp_qtee_wr32(in_buf, 4u, RW_FP_QTEE_FEATURE_VER_OP_GET);
+		fp_qtee_wr32(in_buf, 8u, 0x0011u); /* 1 IB @ 32 (4 B), 1 OB @ 40 (4 B) */
+		fp_qtee_wr32(in_buf, 12u, 32u);
+		fp_qtee_wr32(in_buf, 16u, 4u);
+		fp_qtee_wr32(in_buf, 20u, 40u);
+		fp_qtee_wr32(in_buf, 24u, 4u);
+		fp_qtee_wr32(in_buf, 32u, RW_FP_QTEE_FEATURE_VER_QTEE_ID);
+		fp_qtee_wr32(in_buf, 40u, 0u);
+
+		if (fp_qtee_invoke_one(tr, tr_ctx, fn_id, in_buf, in_pa, out_buf, out_pa, buf_sz,
+		    &s_rc, &s_rt, &s_qr)) {
+			uint32_t ob_off = fp_qtee_rd32(in_buf, 20u);
+			uint32_t ob_sz = fp_qtee_rd32(in_buf, 24u);
+			if (ob_sz >= 4u && ob_off >= 32u && ob_off <= (uint32_t)(buf_sz - 4u) &&
+			    (ob_off & 3u) == 0u) {
+				ver_raw = fp_qtee_rd32(in_buf, ob_off);
+			}
+		}
+	}
+	if (ver_raw_out != NULL) {
+		*ver_raw_out = ver_raw;
+	}
+
+	/* Step 4: UNCONDITIONAL object release (zero leaked QTEE object handles) */
+	bool svc_rel = true;
+	if (svc_id != 0u) {
+		svc_rel = fp_qtee_release_obj(tr, tr_ctx, fn_id, in_buf, in_pa, out_buf, out_pa, buf_sz, svc_id);
+	}
+	bool env_rel = fp_qtee_release_obj(tr, tr_ctx, fn_id, in_buf, in_pa, out_buf, out_pa, buf_sz, env_id);
+	if (released_ok_out != NULL) {
+		*released_ok_out = (svc_rel && env_rel);
+	}
+	return true;
+}
+
+bool
+rw_fp_qtee_run_handshake(const struct rw_fp_qtee_transport *tr, void *tr_ctx,
+    uint8_t *in_buf, uint64_t in_pa, uint8_t *out_buf, uint64_t out_pa, size_t buf_sz,
+    bool allow_shm, struct rw_fp_qtee_hs_result *out)
+{
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+		out->smc_rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+		out->direct_rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+		out->shm_create_rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+	}
+	if (tr == NULL || tr->smc_invoke == NULL || in_buf == NULL || out_buf == NULL ||
+	    buf_sz < RW_FP_QTEE_MSG_BUF_SIZE || (buf_sz & 0xFFFu) != 0u) {
+		return false;
+	}
+	if (in_pa == 0ULL || out_pa == 0ULL ||
+	    (in_pa & 0xFFFULL) != 0ULL || (out_pa & 0xFFFULL) != 0ULL ||
+	    in_pa + (uint64_t)buf_sz > 0x100000000ULL ||
+	    out_pa + (uint64_t)buf_sz > 0x100000000ULL ||
+	    !(in_pa + (uint64_t)buf_sz <= out_pa || out_pa + (uint64_t)buf_sz <= in_pa)) {
+		return false;
+	}
+
+	struct rw_fp_qtee_hs_result res;
+	memset(&res, 0, sizeof(res));
+	res.ran = true;
+	res.smc_rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+	res.direct_rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+	res.shm_create_rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+	res.shm_deleted_ok = true;
+
+	/* Phase 1: Direct <4 GiB lowdma handshake (zero SHM Bridge calls, zero global TZ mutation) */
+	int32_t d_rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED, d_rt = 0, d_qr = 0;
+	uint32_t env_id = 0u, ver_raw = 0u;
+	bool rel_ok = false;
+
+	if (fp_qtee_try_session(tr, tr_ctx, in_buf, in_pa, out_buf, out_pa, buf_sz,
+	    &d_rc, &d_rt, &d_qr, &env_id, &ver_raw, &rel_ok)) {
+		res.ok = true;
+		res.method = RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_DIRECT;
+		res.smc_rc = 0;
+		res.resp_type = d_rt;
+		res.qtee_res = 0;
+		res.direct_rc = 0;
+		res.direct_qtee_res = 0;
+		res.client_env_id = env_id;
+		res.qtee_version_raw = ver_raw;
+		res.released_ok = rel_ok;
+		fp_qtee_zero_buf(in_buf, buf_sz);
+		fp_qtee_zero_buf(out_buf, buf_sz);
+		if (tr->sync_buf != NULL) {
+			tr->sync_buf(tr_ctx, in_buf, buf_sz);
+			tr->sync_buf(tr_ctx, out_buf, buf_sz);
+		}
+		if (out != NULL) {
+			*out = res;
+		}
+		return true;
+	}
+
+	res.method = RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_DIRECT;
+	res.smc_rc = d_rc;
+	res.resp_type = d_rt;
+	res.qtee_res = d_qr;
+	res.direct_rc = d_rc;
+	res.direct_qtee_res = d_qr;
+
+	/* Phase 2: Paired SHM_BRIDGE_CREATE (0x42000C1E) + unconditional DELETE (0x42000C1D) */
+	if (allow_shm && tr->shm_create != NULL && tr->shm_delete != NULL) {
+		uint64_t h_in = 0ULL, h_out = 0ULL;
+		bool have_in = false, have_out = false;
+		int32_t c_rc = tr->shm_create(tr_ctx, in_pa, (uint64_t)buf_sz, &h_in);
+		res.shm_create_rc = c_rc;
+		if (c_rc == 0) {
+			have_in = true;
+			c_rc = tr->shm_create(tr_ctx, out_pa, (uint64_t)buf_sz, &h_out);
+			res.shm_create_rc = c_rc;
+			if (c_rc == 0) {
+				have_out = true;
+			}
+		}
+
+		if (have_in && have_out) {
+			int32_t s_rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED, s_rt = 0, s_qr = 0;
+			res.used_shm = true;
+			res.method = RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_SHM;
+			if (fp_qtee_try_session(tr, tr_ctx, in_buf, in_pa, out_buf, out_pa, buf_sz,
+			    &s_rc, &s_rt, &s_qr, &env_id, &ver_raw, &rel_ok)) {
+				res.ok = true;
+				res.smc_rc = 0;
+				res.resp_type = s_rt;
+				res.qtee_res = 0;
+				res.client_env_id = env_id;
+				res.qtee_version_raw = ver_raw;
+				res.released_ok = rel_ok;
+			} else {
+				res.smc_rc = s_rc;
+				res.resp_type = s_rt;
+				res.qtee_res = s_qr;
+			}
+		}
+
+		/* Unconditional paired SHM bridge teardown on ALL paths (zero leaked bridges!) */
+		bool del_ok = true;
+		if (have_out && tr->shm_delete(tr_ctx, h_out) != 0) {
+			del_ok = false;
+		}
+		if (have_in && tr->shm_delete(tr_ctx, h_in) != 0) {
+			del_ok = false;
+		}
+		res.shm_deleted_ok = del_ok;
+	}
+
+	fp_qtee_zero_buf(in_buf, buf_sz);
+	fp_qtee_zero_buf(out_buf, buf_sz);
+	if (tr->sync_buf != NULL) {
+		tr->sync_buf(tr_ctx, in_buf, buf_sz);
+		tr->sync_buf(tr_ctx, out_buf, buf_sz);
+	}
+	if (out != NULL) {
+		*out = res;
+	}
+	return res.ok;
+}
+
+/*
  * Opt-in read-only SM8750 QTEE capability probe:
  *   - SHM Bridge (0x02000C1C..1E) lives in ARM_SMCCC_OWNER_SIP (0x02), so QCOM_SCM_SVC_INFO(0x06) /
  *     IS_CALL_AVAIL(0x01) accurately reports availability (verified live on NX789J SM8750).
  *   - SMCINVOKE lives in ARM_SMCCC_OWNER_TRUSTED_OS (0x32), which IS_CALL_AVAIL does NOT cover.
- *     Matching upstream mainline Linux drivers/firmware/qcom/qcom_scm.c (qcom_scm_qtee_init ->
- *     qcom_scm_qtee_invoke_smc) and qcom_scm-smc.c nargs>3 extended-arg ABI (x5 = phys(ext_args)),
- *     we probe strictly read-only empty-buffer calls {0x72000602, 0x72000600, 0x32000602, 0x32000600}
- *     with arginfo=0x224, args={0,0,0,0}, and a valid zeroed <4 GiB DCache-flushed ext_args buffer
- *     in x5. Any return code other than -1 (NOT_SUPPORTED/QCOM_SCM_ERROR) or -4 (EOPNOTSUPP) proves
- *     the QTEE SMCINVOKE handler is alive without touching TZ SPI MMIO or allocating payload DMA.
+ *     Wave 19 aligns 100% with upstream Linux drivers/firmware/qcom/qcom_scm-smc.c
+ *     (SCM_SMC_N_REG_ARGS=4: x2..x5 hold args[0..3] directly for nargs=4!) and
+ *     drivers/tee/qcomtee/ (read-only getClientEnv + FeatureVersions(2033) + RELEASE) on a
+ *     conflict-free <4 GiB lowdma cacheable page (+3.5 MiB), falling back cleanly to the
+ *     fixed 4-register empty-buffer probe (0,0,0,0) if needed.
  */
 void
 rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, void *ops_ctx,
@@ -437,15 +813,46 @@ rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, vo
 {
 	if (st != NULL && !st->qtee_probed && ops != NULL &&
 	    (ops->scm_is_call_avail != NULL || ops->scm_probe_qtee_invoke != NULL ||
-	     ops->scm_probe_qtee_invoke_ex != NULL)) {
+	     ops->scm_probe_qtee_invoke_ex != NULL || ops->scm_qtee_handshake != NULL)) {
 		bool smc_ok = false;
 		bool shm_ok = false;
 		uint32_t method = RW_FP_QTEE_PROBE_METHOD_AVAIL;
 		int32_t raw_rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
 		int16_t raw_a1 = 0;
 		uint16_t raw_a2 = 0u;
+		struct rw_fp_qtee_hs_result hs;
+		memset(&hs, 0, sizeof(hs));
 
-		if (ops->scm_probe_qtee_invoke_ex != NULL) {
+		/* 1. Strictly read-only SIP IS_CALL_AVAIL query for SHM Bridge */
+		if (ops->scm_is_call_avail != NULL) {
+			bool shm_en = ops->scm_is_call_avail(ops_ctx, RW_FP_QCOM_SMC_SHM_ENABLE);
+			bool shm_del = ops->scm_is_call_avail(ops_ctx, RW_FP_QCOM_SMC_SHM_DELETE);
+			bool shm_cre = ops->scm_is_call_avail(ops_ctx, RW_FP_QCOM_SMC_SHM_CREATE);
+			shm_ok = (shm_en && shm_del && shm_cre);
+		}
+
+		/* 2. Wave 19: Read-only getClientEnv + FeatureVersions + RELEASE handshake */
+		if (ops->scm_qtee_handshake != NULL) {
+			(void)ops->scm_qtee_handshake(ops_ctx, shm_ok, &hs);
+			if (hs.ok) {
+				smc_ok = true;
+				method = hs.method;
+				raw_rc = 0;
+				raw_a1 = fp_clamp_i16((int64_t)hs.client_env_id);
+				raw_a2 = rw_fp_qtee_pack_ver16(hs.qtee_version_raw);
+			} else if (hs.ran &&
+			    hs.smc_rc != RW_FP_QCOM_SMCCC_NOT_SUPPORTED &&
+			    hs.smc_rc != RW_FP_QCOM_SCM_EOPNOTSUPP) {
+				smc_ok = true;
+				method = hs.method;
+				raw_rc = hs.smc_rc;
+				raw_a1 = fp_clamp_i16((int64_t)hs.resp_type);
+				raw_a2 = (uint16_t)((uint32_t)hs.qtee_res & 0xFFFFu);
+			}
+		}
+
+		/* 3. Fallback: Fixed 4-register empty-buffer probe (or legacy mock ops) */
+		if (!smc_ok && ops->scm_probe_qtee_invoke_ex != NULL) {
 			static const struct {
 				uint32_t fn;
 				uint32_t method;
@@ -463,7 +870,9 @@ rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, vo
 				int64_t a1_i = 0;
 				uint64_t a2_i = 0ULL;
 				uint32_t m_i = k_probes[i].method;
-				if (has_lowdma) {
+				if (hs.ran && m_i == RW_FP_QTEE_PROBE_METHOD_V2_64) {
+					m_i = RW_FP_QTEE_PROBE_METHOD_V2_64_4REG;
+				} else if (has_lowdma) {
 					if (m_i == RW_FP_QTEE_PROBE_METHOD_V2_64) {
 						m_i = RW_FP_QTEE_PROBE_METHOD_V2_64_LOWDMA;
 					} else if (m_i == RW_FP_QTEE_PROBE_METHOD_SMC64) {
@@ -490,7 +899,7 @@ rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, vo
 					raw_a2 = (uint16_t)(a2_i & 0xFFFFu);
 				}
 			}
-		} else if (ops->scm_probe_qtee_invoke != NULL) {
+		} else if (!smc_ok && ops->scm_probe_qtee_invoke != NULL) {
 			method = RW_FP_QTEE_PROBE_METHOD_SMC64;
 			smc_ok = ops->scm_probe_qtee_invoke(ops_ctx, RW_FP_QCOM_SMC_SMCINVOKE_64, &raw_rc);
 			if (!smc_ok) {
@@ -501,15 +910,9 @@ rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, vo
 					raw_rc = rc32;
 				}
 			}
-		} else if (ops->scm_is_call_avail != NULL) {
+		} else if (!smc_ok && ops->scm_is_call_avail != NULL) {
 			smc_ok = ops->scm_is_call_avail(ops_ctx, RW_FP_QCOM_SMC_SMCINVOKE);
 			raw_rc = smc_ok ? 0 : RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
-		}
-		if (ops->scm_is_call_avail != NULL) {
-			bool shm_en = ops->scm_is_call_avail(ops_ctx, RW_FP_QCOM_SMC_SHM_ENABLE);
-			bool shm_del = ops->scm_is_call_avail(ops_ctx, RW_FP_QCOM_SMC_SHM_DELETE);
-			bool shm_cre = ops->scm_is_call_avail(ops_ctx, RW_FP_QCOM_SMC_SHM_CREATE);
-			shm_ok = (shm_en && shm_del && shm_cre);
 		}
 		st->qtee_probed = true;
 		st->qtee_smcinvoke_avail = smc_ok;
@@ -518,6 +921,16 @@ rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, vo
 		st->qtee_probe_rc = raw_rc;
 		st->qtee_probe_a1 = raw_a1;
 		st->qtee_probe_a2 = raw_a2;
+		st->qtee_hs_ran = hs.ran;
+		st->qtee_hs_ok = hs.ok;
+		st->qtee_hs_used_shm = hs.used_shm;
+		st->qtee_hs_released_ok = hs.released_ok;
+		st->qtee_hs_shm_deleted_ok = hs.shm_deleted_ok;
+		st->qtee_hs_direct_rc = hs.direct_rc;
+		st->qtee_hs_direct_res = hs.direct_qtee_res;
+		st->qtee_hs_shm_create_rc = hs.shm_create_rc;
+		st->qtee_client_env_id = hs.client_env_id;
+		st->qtee_version_raw = hs.qtee_version_raw;
 	}
 	if (out == NULL) {
 		return;
@@ -885,6 +1298,31 @@ rw_fp_format_probe(const struct rw_fp_state *st, char *buf, size_t cap)
 			n += extra;
 		}
 	}
+	if (st->qtee_hs_ran && (size_t)n < cap) {
+		int extra;
+		if (st->qtee_hs_ok) {
+			extra = snprintf(buf + (size_t)n, cap - (size_t)n,
+			    " qtee_hs=(env=%u,ver=%u.%u.%u,rel=%u,shm=%u/%u)",
+			    st->qtee_client_env_id,
+			    RW_FP_QTEE_VER_MAJOR(st->qtee_version_raw),
+			    RW_FP_QTEE_VER_MINOR(st->qtee_version_raw),
+			    RW_FP_QTEE_VER_PATCH(st->qtee_version_raw),
+			    st->qtee_hs_released_ok ? 1u : 0u,
+			    st->qtee_hs_used_shm ? 1u : 0u,
+			    st->qtee_hs_shm_deleted_ok ? 1u : 0u);
+		} else {
+			extra = snprintf(buf + (size_t)n, cap - (size_t)n,
+			    " qtee_hs=(env=0,dir=%d/%d,shmc=%d,rel=%u,shm=%u/%u)",
+			    (int)st->qtee_hs_direct_rc, (int)st->qtee_hs_direct_res,
+			    (int)st->qtee_hs_shm_create_rc,
+			    st->qtee_hs_released_ok ? 1u : 0u,
+			    st->qtee_hs_used_shm ? 1u : 0u,
+			    st->qtee_hs_shm_deleted_ok ? 1u : 0u);
+		}
+		if (extra > 0) {
+			n += extra;
+		}
+	}
 	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
 }
 
@@ -1030,13 +1468,11 @@ fp_hw_scm_is_call_avail(__unused void *ctx, uint32_t target_fn_id)
 	return false;
 }
 
-/* Cache-line aligned zeroed extended-arg buffer for Qualcomm SMCCC nargs > 3 ABI (protected by fp_lock) */
-static uint64_t g_fp_scm_ext_args[8] __attribute__((aligned(64)));
-
 /*
  * Lazily map a dedicated conflict-free 16 KiB <4 GiB lowdma staging page (+3.5 MiB) for SM8750
- * Qualcomm SMC nargs > 3 extended-arg descriptors (protected by fp_lock, zero boot-time map,
- * zero ml_io_unmap, aligned volatile Device-GRE/WCOMB stores only — never memset/DC ZVA).
+ * QTEE bidirectional IN/OUT shared buffers (+0x0000 4K in_buf, +0x1000 4K out_buf).
+ * Mapped with VM_WIMG_DEFAULT (Normal Inner-Shareable WB Cacheable, matching Linux qcomtee CMA
+ * and redwood_ufs.c) + FlushPoC_DcacheRegion before/after SMC (zero boot-time map, zero ml_io_unmap).
  */
 static bool
 fp_lowdma_ensure_mapped_locked(uint64_t *pa_out)
@@ -1054,11 +1490,12 @@ fp_lowdma_ensure_mapped_locked(uint64_t *pa_out)
 			uint64_t stage_pa = (low + RW_FP_LOWDMA_STAGE_OFF + (uint64_t)PAGE_MASK) &
 			    ~(uint64_t)PAGE_MASK;
 			uint64_t low_end = low + ((uint64_t)low_mb << 20);
-			if (stage_pa + PAGE_SIZE <= low_end &&
-			    stage_pa + PAGE_SIZE <= low + 0x00400000ULL &&
-			    stage_pa + PAGE_SIZE <= 0x100000000ULL &&
-			    (stage_pa & 0x3FULL) == 0ULL) {
-				vm_offset_t va = ml_io_map_wcomb((vm_offset_t)stage_pa, PAGE_SIZE);
+			if (stage_pa + RW_FP_LOWDMA_STAGE_SIZE <= low_end &&
+			    stage_pa + RW_FP_LOWDMA_STAGE_SIZE <= low + 0x00400000ULL &&
+			    stage_pa + RW_FP_LOWDMA_STAGE_SIZE <= 0x100000000ULL &&
+			    (stage_pa & 0xFFFULL) == 0ULL) {
+				vm_offset_t va = ml_io_map_unmappable((vm_offset_t)stage_pa,
+				    RW_FP_LOWDMA_STAGE_SIZE, VM_WIMG_DEFAULT);
 				if (va != 0) {
 					g_fp_lowdma_va = va;
 					g_fp_lowdma_pa = stage_pa;
@@ -1082,106 +1519,48 @@ fp_hw_scm_has_lowdma(__unused void *ctx)
 }
 
 /*
- * Strictly read-only, zero-payload-DMA empty-buffer SMCINVOKE probe matching upstream mainline
- * Linux drivers/firmware/qcom/qcom_scm.c (qcom_scm_qtee_init -> qcom_scm_qtee_invoke_smc(0,0,0,0))
- * and qcom_scm-smc.c nargs > 3 extended-arg ABI:
- *   - Hard-whitelisted to {0x72000602, 0x72000600, 0x32000602, 0x32000600} with arginfo=0x224.
- *   - Wave 18: Prefers the dedicated <4 GiB lowdma WCOMB staging page (+3.5 MiB) for x5 (matching
- *     SM8750 TZ <4 GiB descriptor requirements observed on PAS/assign_mem), falling back cleanly
- *     to 48-bit BSS g_fp_scm_ext_args for SMC64 or kmem_alloc_contig for SMC32 when lowdma is absent.
- *   - Implements upstream qcom_scm-smc.c QCOM_SCM_V2_EBUSY (-12) bounded retry and clean non-spinning
- *     exit on QCOM_SCM_WAITQ_SLEEP (2).
- *   - Returns true iff QTEE responds with x0 != -1 (NOT_SUPPORTED/QCOM_SCM_ERROR) and x0 != -4 (EOPNOTSUPP),
- *     while exporting raw x0 (rc), x1 (response_type), and x2 (result) for deterministic telemetry.
+ * Upstream Linux drivers/firmware/qcom/qcom_scm-smc.c exact 4-register SCM call helper:
+ *   - SCM_SMC_N_REG_ARGS = 4: args[0..3] go DIRECTLY in x2, x3, x4, x5 (ext_pa ONLY when nargs > 4!).
+ *   - Strictly whitelisted to read-only QTEE SMCInvoke & paired SHM_BRIDGE CREATE/DELETE calls.
+ *   - NEVER permits SHM_BRIDGE_ENABLE (0x42000C1C), preserving global TZ boot-time bridge policy.
  */
-static bool
-fp_hw_scm_probe_qtee_invoke_ex(__unused void *ctx, uint32_t fn_id,
-    int32_t *raw_rc_out, int64_t *res_a1_out, uint64_t *res_a2_out)
+static int32_t
+fp_hw_scm_smc64_4arg(uint32_t fn_id, uint32_t arginfo,
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+    int64_t *x1_out, int64_t *x2_out)
 {
-	if (raw_rc_out != NULL) {
-		*raw_rc_out = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+	if (x1_out != NULL) {
+		*x1_out = 0;
 	}
-	if (res_a1_out != NULL) {
-		*res_a1_out = 0;
-	}
-	if (res_a2_out != NULL) {
-		*res_a2_out = 0ULL;
+	if (x2_out != NULL) {
+		*x2_out = 0;
 	}
 	if (fn_id != RW_FP_QCOM_SMC_SMCINVOKE_V2_64 &&
 	    fn_id != RW_FP_QCOM_SMC_SMCINVOKE_64 &&
 	    fn_id != RW_FP_QCOM_SMC_SMCINVOKE_V2 &&
-	    fn_id != RW_FP_QCOM_SMC_SMCINVOKE) {
-		return false;
+	    fn_id != RW_FP_QCOM_SMC_SMCINVOKE &&
+	    fn_id != RW_FP_QCOM_SMC_SMCINVOKE_CB_64 &&
+	    fn_id != RW_FP_QCOM_SMC64_SHM_CREATE &&
+	    fn_id != RW_FP_QCOM_SMC64_SHM_DELETE) {
+		return RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
 	}
 #if defined(__aarch64__) || defined(__arm64__)
-	const bool is_smc64 = (fn_id & 0x40000000u) != 0u;
-	vm_offset_t fallback_va = 0;
-	uint64_t ext_pa = 0ULL;
-	bool used_lowdma = false;
-
-	if (fp_lowdma_ensure_mapped_locked(&ext_pa)) {
-		/* Device-GRE/WCOMB safe aligned volatile 64-bit zeroing (never DC ZVA/memset) */
-		volatile uint64_t *vp = (volatile uint64_t *)g_fp_lowdma_va;
-		for (unsigned w = 0u; w < 8u; w++) {
-			vp[w] = 0ULL;
-		}
-		__asm__ volatile ("dsb sy" ::: "memory");
-		used_lowdma = true;
-	} else {
-		void *ext_va = (void *)g_fp_scm_ext_args;
-		ext_pa = kvtophys((vm_offset_t)g_fp_scm_ext_args);
-		bool pa_valid = (ext_pa != 0ULL) && ((ext_pa & 0x3FULL) == 0ULL) &&
-		    (is_smc64 ? ((ext_pa >> 48) == 0ULL) : (ext_pa <= RW_FP_QTEE_DMA_MAX_PHYS));
-
-		if (!pa_valid) {
-			if (is_smc64) {
-				if (raw_rc_out != NULL) {
-					*raw_rc_out = -ENOMEM;
-				}
-				return false;
-			}
-			ppnum_t max_pnum = (ppnum_t)(0x100000000ULL >> PAGE_SHIFT);
-			if (kmem_alloc_contig(kernel_map, &fallback_va, PAGE_SIZE, PAGE_MASK, max_pnum, 0,
-			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-				if (raw_rc_out != NULL) {
-					*raw_rc_out = -ENOMEM;
-				}
-				return false;
-			}
-			ext_va = (void *)fallback_va;
-			ext_pa = kvtophys(fallback_va);
-			if (ext_pa == 0ULL || ext_pa > RW_FP_QTEE_DMA_MAX_PHYS) {
-				kmem_free(kernel_map, fallback_va, PAGE_SIZE);
-				if (raw_rc_out != NULL) {
-					*raw_rc_out = -ENOMEM;
-				}
-				return false;
-			}
-		}
-
-		memset(ext_va, 0, sizeof(g_fp_scm_ext_args));
-		FlushPoC_DcacheRegion((vm_offset_t)ext_va, sizeof(g_fp_scm_ext_args));
-		__asm__ volatile ("dsb sy" ::: "memory");
-	}
-	(void)used_lowdma;
-
 	const uint64_t fn = (uint64_t)fn_id;
-	bool alive = false;
 
 	for (unsigned retry = 0u; retry <= RW_FP_QCOM_SMC_EBUSY_MAX_RETRY; retry++) {
 		uint64_t session = 0ULL;
 		int32_t rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
-		int64_t a1 = 0;
-		uint64_t a2 = 0ULL;
+		int64_t r1 = 0;
+		int64_t r2 = 0;
 		bool completed = false;
 
 		for (int i = 0; i < 64; i++) {
 			register uint64_t x0 __asm__("x0") = (i == 0) ? fn : 1ULL;
-			register uint64_t x1 __asm__("x1") = (uint64_t)RW_FP_QCOM_SMC_SMCINVOKE_ARGI;
-			register uint64_t x2 __asm__("x2") = 0ULL; /* args[0]: inbuf = 0 (empty, zero DMA) */
-			register uint64_t x3 __asm__("x3") = 0ULL; /* args[1]: inbuf_size = 0 */
-			register uint64_t x4 __asm__("x4") = 0ULL; /* args[2]: outbuf = 0 */
-			register uint64_t x5 __asm__("x5") = ext_pa; /* extended-arg PA holding args[3]=0 */
+			register uint64_t x1 __asm__("x1") = (uint64_t)arginfo;
+			register uint64_t x2 __asm__("x2") = a0;
+			register uint64_t x3 __asm__("x3") = a1;
+			register uint64_t x4 __asm__("x4") = a2;
+			register uint64_t x5 __asm__("x5") = a3;
 			register uint64_t x6 __asm__("x6") = session;
 			register uint64_t x7 __asm__("x7") = 0ULL;
 
@@ -1193,8 +1572,8 @@ fp_hw_scm_probe_qtee_invoke_ex(__unused void *ctx, uint32_t fn_id,
 			session = x6;
 			if (x0 != 1ULL) {
 				rc = (int32_t)(int64_t)x0;
-				a1 = (int64_t)x1;
-				a2 = x2;
+				r1 = (int64_t)x1;
+				r2 = (int64_t)x2;
 				completed = true;
 				break;
 			}
@@ -1206,26 +1585,123 @@ fp_hw_scm_probe_qtee_invoke_ex(__unused void *ctx, uint32_t fn_id,
 			delay(1000u);
 			continue;
 		}
-		if (raw_rc_out != NULL) {
-			*raw_rc_out = rc;
+		if (x1_out != NULL) {
+			*x1_out = r1;
 		}
-		if (res_a1_out != NULL) {
-			*res_a1_out = a1;
+		if (x2_out != NULL) {
+			*x2_out = r2;
 		}
-		if (res_a2_out != NULL) {
-			*res_a2_out = a2;
-		}
-		alive = (rc != RW_FP_QCOM_SMCCC_NOT_SUPPORTED &&
-		    rc != RW_FP_QCOM_SCM_EOPNOTSUPP);
-		break;
+		return rc;
 	}
-	if (fallback_va != 0) {
-		kmem_free(kernel_map, fallback_va, PAGE_SIZE);
-	}
-	return alive;
 #else
-	return false;
+	(void)arginfo; (void)a0; (void)a1; (void)a2; (void)a3;
 #endif
+	return RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+}
+
+static int32_t
+fp_hw_tr_smc_invoke(__unused void *ctx, uint32_t fn_id,
+    uint64_t in_pa, uint64_t in_sz, uint64_t out_pa, uint64_t out_sz,
+    int64_t *resp_type_out, int64_t *qtee_res_out)
+{
+	return fp_hw_scm_smc64_4arg(fn_id, RW_FP_QCOM_SMC_SMCINVOKE_ARGI,
+	    in_pa, in_sz, out_pa, out_sz, resp_type_out, qtee_res_out);
+}
+
+static int32_t
+fp_hw_tr_smc_cb_rsp(__unused void *ctx, uint64_t out_pa, uint64_t out_sz,
+    int64_t *resp_type_out, int64_t *qtee_res_out)
+{
+	return fp_hw_scm_smc64_4arg(RW_FP_QCOM_SMC_SMCINVOKE_CB_64, RW_FP_QCOM_SMC_SMCINVOKE_CB_ARGI,
+	    out_pa, out_sz, 0ULL, 0ULL, resp_type_out, qtee_res_out);
+}
+
+static int32_t
+fp_hw_tr_shm_create(__unused void *ctx, uint64_t pa, uint64_t sz, uint64_t *handle_out)
+{
+	int64_t res0 = 0, res1 = 0;
+	uint64_t pfn_ns = pa | (uint64_t)RW_FP_QCOM_SCM_PERM_RW;
+	uint64_t ipfn_s = pa | (uint64_t)RW_FP_QCOM_SCM_PERM_RW;
+	uint64_t sz_fl = sz | (1ULL << RW_FP_QCOM_SHM_NUM_VM_SHIFT);
+	int32_t rc = fp_hw_scm_smc64_4arg(RW_FP_QCOM_SMC64_SHM_CREATE, 4u,
+	    pfn_ns, ipfn_s, sz_fl, (uint64_t)RW_FP_QCOM_SCM_VMID_HLOS, &res0, &res1);
+	if (rc != 0) {
+		return rc;
+	}
+	if (res0 != 0) {
+		return (int32_t)res0;
+	}
+	if (handle_out != NULL) {
+		*handle_out = (uint64_t)res1;
+	}
+	return 0;
+}
+
+static int32_t
+fp_hw_tr_shm_delete(__unused void *ctx, uint64_t handle)
+{
+	int64_t res0 = 0, res1 = 0;
+	return fp_hw_scm_smc64_4arg(RW_FP_QCOM_SMC64_SHM_DELETE, 1u,
+	    handle, 0ULL, 0ULL, 0ULL, &res0, &res1);
+}
+
+static void
+fp_hw_tr_sync_buf(__unused void *ctx, void *va, size_t sz)
+{
+#if defined(__aarch64__) || defined(__arm64__)
+	if (va != NULL && sz > 0u) {
+		FlushPoC_DcacheRegion((vm_offset_t)va, sz);
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+#else
+	(void)va; (void)sz;
+#endif
+}
+
+static const struct rw_fp_qtee_transport g_fp_qtee_tr = {
+	.smc_invoke = fp_hw_tr_smc_invoke,
+	.smc_cb_rsp = fp_hw_tr_smc_cb_rsp,
+	.shm_create = fp_hw_tr_shm_create,
+	.shm_delete = fp_hw_tr_shm_delete,
+	.sync_buf   = fp_hw_tr_sync_buf,
+};
+
+static bool
+fp_hw_scm_qtee_handshake(__unused void *ctx, bool allow_shm, struct rw_fp_qtee_hs_result *out)
+{
+	uint64_t stage_pa = 0ULL;
+	if (!fp_lowdma_ensure_mapped_locked(&stage_pa)) {
+		return false;
+	}
+	uint8_t *in_va = (uint8_t *)g_fp_lowdma_va;
+	uint8_t *out_va = (uint8_t *)(g_fp_lowdma_va + RW_FP_QTEE_MSG_BUF_SIZE);
+	return rw_fp_qtee_run_handshake(&g_fp_qtee_tr, NULL,
+	    in_va, stage_pa, out_va, stage_pa + RW_FP_QTEE_MSG_BUF_SIZE,
+	    RW_FP_QTEE_MSG_BUF_SIZE, allow_shm, out);
+}
+
+/*
+ * Strictly read-only, fixed 4-register zero-buffer SMCINVOKE fallback probe matching upstream
+ * Linux qcom_scm_qtee_init() -> qcom_scm_qtee_invoke_smc(0,0,0,0) (x2..x5 all 0, zero DMA).
+ */
+static bool
+fp_hw_scm_probe_qtee_invoke_ex(__unused void *ctx, uint32_t fn_id,
+    int32_t *raw_rc_out, int64_t *res_a1_out, uint64_t *res_a2_out)
+{
+	int64_t r1 = 0, r2 = 0;
+	int32_t rc = fp_hw_scm_smc64_4arg(fn_id, RW_FP_QCOM_SMC_SMCINVOKE_ARGI,
+	    0ULL, 0ULL, 0ULL, 0ULL, &r1, &r2);
+	if (raw_rc_out != NULL) {
+		*raw_rc_out = rc;
+	}
+	if (res_a1_out != NULL) {
+		*res_a1_out = r1;
+	}
+	if (res_a2_out != NULL) {
+		*res_a2_out = (uint64_t)r2;
+	}
+	return (rc != RW_FP_QCOM_SMCCC_NOT_SUPPORTED &&
+	    rc != RW_FP_QCOM_SCM_EOPNOTSUPP);
 }
 
 static bool
@@ -1246,6 +1722,7 @@ static const struct rw_fp_hw_ops g_fp_hw_ops = {
 	.scm_probe_qtee_invoke    = fp_hw_scm_probe_qtee_invoke,
 	.scm_probe_qtee_invoke_ex = fp_hw_scm_probe_qtee_invoke_ex,
 	.scm_has_lowdma           = fp_hw_scm_has_lowdma,
+	.scm_qtee_handshake       = fp_hw_scm_qtee_handshake,
 };
 
 static void
@@ -1494,7 +1971,7 @@ static int
 sysctl_nx789j_fp_probe(__unused struct sysctl_oid *oidp, __unused void *arg1,
     __unused int arg2, struct sysctl_req *req)
 {
-	char buf[512];
+	char buf[640];
 
 	lck_mtx_lock(&fp_lock);
 	fp_ensure_init_locked();
