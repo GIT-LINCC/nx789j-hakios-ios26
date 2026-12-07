@@ -14,12 +14,14 @@ Supported schemas & modes (all strictly read-only, zero PII):
     (`--offline-fixture serial-all`, `--serial-log PATH`)
   - `nx789j.bb_userland.diff.v1`   : cross-wave baseline vs candidate regression gate
     (`--offline-fixture diff-all`, `--compare BASE_JSON CAND_JSON`, exit rc=2 on regression)
+  - `nx789j.bb_userland.trend.v1`  : multi-wave chronological evolution & regression gate
+    (`--offline-fixture trend-all`, `--trend WAVE1.json WAVE2.json [...]`, exit rc=2 on regression)
 
 Optional zero-CDN, zero-JS offline morning diagnostic reports:
   - `--report-html PATH` (inline HTML5 SVG + strict `html.escape(..., quote=True)`)
   - `--report-md PATH`   (concise pure-LF Markdown summary)
 
-Exit codes: `0` on PASS, `2` on cross-wave `--compare` REGRESSION, `1` on FAIL/error.
+Exit codes: `0` on PASS, `2` on cross-wave `--compare`/`--trend` REGRESSION or `--verify-bundle` tamper, `1` on FAIL/error.
 """
 
 from __future__ import annotations
@@ -41,8 +43,10 @@ VERIFY_SCHEMA = "nx789j.bb_userland.verify.v1"
 SERIES_SCHEMA = "nx789j.bb_userland.series.v1"
 SERIAL_SCHEMA = "nx789j.bb_userland.serial.v1"
 DIFF_SCHEMA = "nx789j.bb_userland.diff.v1"
+TREND_SCHEMA = "nx789j.bb_userland.trend.v1"
 BUNDLE_SCHEMA = "nx789j.bb_userland.bundle.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.bb_userland.bundle_verify.v1"
+VALID_TREND_INPUT_SCHEMAS = (VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA)
 
 VALID_PROFILES = (
     "any",
@@ -124,7 +128,13 @@ BUNDLE_FIXTURES = (
     "bundle-all",
 )
 
-ALL_FIXTURES = SINGLE_FIXTURES + SERIES_FIXTURES + SERIAL_FIXTURES + DIFF_FIXTURES + BUNDLE_FIXTURES
+TREND_FIXTURES = (
+    "trend-all",
+)
+
+ALL_FIXTURES = (
+    SINGLE_FIXTURES + SERIES_FIXTURES + SERIAL_FIXTURES + DIFF_FIXTURES + BUNDLE_FIXTURES + TREND_FIXTURES
+)
 
 # Strictly read-only commands used in --com7 / --com7-series mode (enforced by whitelist + token guard).
 READONLY_LOG_CMD = "cat /tmp/hakios_bb26.log 2>/dev/null || true"
@@ -1453,6 +1463,158 @@ def compare_bb_userland_verdicts(
     }
 
 
+def compute_bb_userland_trend(entries: Sequence[Tuple[str, Dict[str, Any]]]) -> Dict[str, Any]:
+    """Strictly read-only multi-wave chronological evolution & regression gate (`nx789j.bb_userland.trend.v1`)."""
+    if len(entries) < 2:
+        raise ValueError(f"--trend requires at least 2 verdict JSON files, got {len(entries)}")
+
+    rows: List[Dict[str, Any]] = []
+    regressions: List[Dict[str, str]] = []
+    improvements: List[str] = []
+    snaps: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+
+    def _add_reg(code: str, detail: str, wave_from: str = "", wave_to: str = "") -> None:
+        item: Dict[str, str] = {"code": code, "detail": detail}
+        if wave_from:
+            item["wave_from"] = wave_from
+        if wave_to:
+            item["wave_to"] = wave_to
+        regressions.append(item)
+
+    for idx, (label, obj) in enumerate(entries):
+        if not isinstance(obj, dict):
+            _add_reg("INVALID_WAVE_ENTRY", f"wave[{idx}] ({label}) is not a JSON object", wave_to=label)
+            continue
+        sch = str(obj.get("schema") or "unknown")
+        if sch not in VALID_TREND_INPUT_SCHEMAS:
+            _add_reg("UNSUPPORTED_SCHEMA", f"wave[{idx}] ({label}) has unsupported schema={sch}", wave_to=label)
+        snap = _extract_verdict_snapshot(obj)
+        if not snap["readonly"]:
+            _add_reg("NON_READONLY_BREACH", f"wave[{idx}] ({label}) reported readonly=false", wave_to=label)
+        if not snap["zero_pii_ok"]:
+            _add_reg("PII_LEAK_REGRESSION", f"wave[{idx}] ({label}) leaked PII ({snap['pii_categories']})", wave_to=label)
+
+        parsed = obj.get("parsed") if isinstance(obj.get("parsed"), dict) else (obj.get("latest_parsed") if isinstance(obj.get("latest_parsed"), dict) else {})
+        p_log = parsed.get("log") if isinstance(parsed.get("log"), dict) else {}
+        p_ims = p_log.get("ims_patches") if isinstance(p_log.get("ims_patches"), dict) else {}
+        p_w9 = parsed.get("wave9_readiness") if isinstance(parsed.get("wave9_readiness"), dict) else {}
+        sms_fb_max = int(p_ims.get("sms_fb_max") or 0)
+        w9_aligned = bool(p_w9.get("all_wave6789_aligned"))
+
+        cp = snap["checks_passed"]
+        cf = snap["checks_failed"]
+        tot = cp + cf
+        pass_rate = round((cp * 100.0) / tot, 1) if tot > 0 else 0.0
+
+        row = {
+            "wave": label,
+            "schema": sch,
+            "verdict": snap["verdict"],
+            "checks_passed": cp,
+            "checks_failed": cf,
+            "pass_rate_pct": pass_rate,
+            "zero_pii_ok": snap["zero_pii_ok"],
+            "crash_count": snap["crash_count"],
+            "warning_count": snap["warning_count"],
+            "commcenter_alive": snap["commcenter_alive"],
+            "commcenter_init_count": snap["commcenter_init_count"],
+            "cap_override_count": len(snap["capabilities"]),
+            "ims_patch_count": snap["ims_patch_count"],
+            "sms_fb_patches": sms_fb_max,
+            "rtp_aliased": snap["rtp_aliased"],
+            "wave9_aligned": w9_aligned,
+        }
+
+        if snaps:
+            prev_lbl, prev_obj, prev_snap = snaps[-1]
+            step_diff = compare_bb_userland_verdicts(prev_obj, obj, base_label=prev_lbl, cand_label=label)
+            for reg in step_diff["regressions"]:
+                # Avoid duplicating PII/readonly already flagged at single-wave level for same wave
+                if reg["code"] in ("PII_LEAK_REGRESSION", "NON_READONLY_BREACH") and any(
+                    r["code"] == reg["code"] and r.get("wave_to") == label for r in regressions
+                ):
+                    continue
+                _add_reg(reg["code"], f"{prev_lbl} -> {label}: {reg['detail']}", wave_from=prev_lbl, wave_to=label)
+            for imp in step_diff["improvements"]:
+                improvements.append(f"{prev_lbl} -> {label}: {imp}")
+            if snap["checks_passed"] > prev_snap["checks_passed"] and snap["checks_failed"] <= prev_snap["checks_failed"]:
+                improvements.append(f"{prev_lbl} -> {label}: checks_passed {prev_snap['checks_passed']} -> {snap['checks_passed']}")
+            if (not prev_snap["rtp_aliased"]) and snap["rtp_aliased"]:
+                improvements.append(f"{prev_lbl} -> {label}: Belt #2 RTP alias activated")
+            if prev_snap["ims_patch_count"] == 0 and snap["ims_patch_count"] > 0:
+                improvements.append(f"{prev_lbl} -> {label}: IMSConfig patching active ({snap['ims_patch_count']})")
+
+        rows.append(row)
+        snaps.append((label, obj, snap))
+
+    is_reg = len(regressions) > 0
+    latest_pass = bool(rows) and rows[-1]["verdict"] == "PASS"
+    if is_reg:
+        verdict = "REGRESSION"
+        status = "REGRESSION"
+    elif latest_pass and improvements:
+        verdict = "PASS"
+        status = "IMPROVED"
+    elif latest_pass:
+        verdict = "PASS"
+        status = "STEADY"
+    else:
+        verdict = "FAIL"
+        status = "FAIL"
+
+    pass_waves = sum(1 for r in rows if r["verdict"] == "PASS")
+    fail_waves = len(rows) - pass_waves
+    all_zero_pii = bool(rows) and all(bool(r["zero_pii_ok"]) for r in rows)
+    checks_delta = (rows[-1]["checks_passed"] - rows[0]["checks_passed"]) if len(rows) >= 2 else 0
+
+    checks_list = [
+        {"name": "trend_min_two_waves", "pass": len(rows) >= 2, "detail": f"waves={len(rows)}"},
+        {"name": "trend_zero_pii_all_waves", "pass": all_zero_pii, "detail": f"all_zero_pii={all_zero_pii}"},
+        {"name": "trend_zero_regressions", "pass": not is_reg, "detail": f"regressions={len(regressions)}"},
+        {"name": "trend_latest_wave_pass", "pass": latest_pass, "detail": f"latest={rows[-1]['wave'] if rows else '?'} verdict={rows[-1]['verdict'] if rows else 'FAIL'}"},
+        {"name": "trend_zero_crashes_latest", "pass": bool(rows) and rows[-1]["crash_count"] == 0, "detail": f"max_crashes={max((r['crash_count'] for r in rows), default=0)}"},
+    ]
+    c_pass = sum(1 for x in checks_list if x["pass"])
+    c_fail = len(checks_list) - c_pass
+    failures = [f"{r['code']}: {r['detail']}" for r in regressions]
+    if not failures and not latest_pass:
+        failures.append(f"LATEST_WAVE_FAIL: {rows[-1]['wave'] if rows else '?'} verdict={rows[-1]['verdict'] if rows else 'FAIL'}")
+
+    return {
+        "schema": TREND_SCHEMA,
+        "verdict": verdict,
+        "status": status,
+        "regression": is_reg,
+        "readonly": True,
+        "zero_pii_ok": all_zero_pii,
+        "lun5_touched": False,
+        "mode": "trend",
+        "wave_count": len(rows),
+        "regression_count": len(regressions),
+        "improvement_count": len(improvements),
+        "checks_passed": c_pass,
+        "checks_failed": c_fail,
+        "failures": failures,
+        "trend_summary": {
+            "wave_count": len(rows),
+            "pass_waves": pass_waves,
+            "fail_waves": fail_waves,
+            "first_wave": rows[0]["wave"] if rows else "?",
+            "latest_wave": rows[-1]["wave"] if rows else "?",
+            "checks_passed_delta": checks_delta,
+            "ims_patches_max": max((int(r["ims_patch_count"]) for r in rows), default=0),
+            "sms_fb_patches_max": max((int(r["sms_fb_patches"]) for r in rows), default=0),
+            "crash_count_max": max((int(r["crash_count"]) for r in rows), default=0),
+            "all_zero_pii": all_zero_pii,
+            "all_wave9_aligned_latest": bool(rows[-1]["wave9_aligned"]) if rows else False,
+        },
+        "rows": rows,
+        "regressions": regressions,
+        "improvements": improvements,
+        "checks": checks_list,
+    }
+
+
 def _make_fixture(name: str) -> Tuple[str, str, str, str, str]:
     """Return (log, ps, crashes, bootargs, expect_profile) deterministic CI fixtures."""
     ps_ok = (
@@ -1916,7 +2078,7 @@ def run_offline_diff_suite(fixture: str) -> Dict[str, Any]:
 
 
 def run_offline_bundle_suite(fixture: str) -> Dict[str, Any]:
-    """Run self-contained offline tamper-evident signed bundle CI (`--offline-fixture bundle-all`, 42/0 PASS)."""
+    """Run self-contained offline tamper-evident signed bundle CI (`--offline-fixture bundle-all`, 49/0 PASS)."""
     if fixture != "bundle-all":
         raise ValueError(f"Unknown bundle fixture: {fixture}")
 
@@ -1937,6 +2099,7 @@ def run_offline_bundle_suite(fixture: str) -> Dict[str, Any]:
             ("bundle-series-all", "series-all", True),
             ("bundle-serial-all", "serial-all", True),
             ("bundle-diff-all", "diff-all", True),
+            ("bundle-trend-all", "trend-all", True),
             ("bundle-fail-verdict-integrity", "fault-emerg-ext", False),
         )
         for tag, fx, req_pass in bundle_specs:
@@ -2018,6 +2181,117 @@ def run_offline_bundle_suite(fixture: str) -> Dict[str, Any]:
     }
 
 
+def run_offline_trend_suite(fixture: str) -> Dict[str, Any]:
+    """Run deterministic multi-wave evolution & regression trend CI (`--offline-fixture trend-all`)."""
+    if fixture != "trend-all":
+        raise ValueError(f"Unknown trend fixture: {fixture}")
+
+    w6_log, w6_ps, _, w6_ba, _ = _make_fixture("live-v58-wave6-com7")
+    ims_log, ims_ps, _, ims_ba, _ = _make_fixture("ims-ready")
+    w7_log, w7_ps, _, w7_ba, _ = _make_fixture("live-v58-wave7-unicom-com7")
+
+    v_w6 = verify_bb_userland_live(w6_log, w6_ps, "", w6_ba, expect_profile="boot-ready")
+    v_ims = verify_bb_userland_live(ims_log, ims_ps, "", ims_ba, expect_profile="ims-ready")
+    v_w7 = verify_bb_userland_live(w7_log, w7_ps, "", w7_ba, expect_profile="volte-active")
+    v_w8_rc1 = verify_bb_userland_live(w7_log, w7_ps, "", w7_ba, expect_profile="volte-active")
+    v_w8_rc2 = verify_bb_userland_live(w7_log, w7_ps, "", w7_ba, expect_profile="volte-active")
+
+    pos_specs: Tuple[Tuple[str, List[Tuple[str, Dict[str, Any]]], str], ...] = (
+        ("trend-v58-w6-to-w7-live", [("v58-wave6-com7", v_w6), ("v58-wave7-unicom-com7", v_w7)], "IMPROVED"),
+        (
+            "trend-3wave-lifecycle",
+            [("v58-wave6-boot", v_w6), ("v58-wave7-ims", v_ims), ("v58-wave7-unicom-volte", v_w7)],
+            "IMPROVED",
+        ),
+        (
+            "trend-3wave-steady-volte",
+            [("v58-wave7-unicom", v_w7), ("v58-wave8-rc1", v_w8_rc1), ("v58-wave8-rc2", v_w8_rc2)],
+            "STEADY",
+        ),
+    )
+
+    bad_cap_log = w7_log.replace("supportsEmergencyQMIExtensions 1 -> 0", "supportsEmergencyQMIExtensions 1 -> 1")
+    v_bad_cap = verify_bb_userland_live(bad_cap_log, w7_ps, "", w7_ba, expect_profile="volte-active")
+    v_bad_crash = verify_bb_userland_live(w7_log, w7_ps, "CommCenter-2026-12-07-090000.ips\n", w7_ba, expect_profile="volte-active")
+    v_bad_pii = verify_bb_userland_live(w7_log + "hakios-bb: leaked IMSI=460011234567890\n", w7_ps, "", w7_ba, expect_profile="volte-active")
+    dead_ps = "root   30  0.2  0.3 380000 18200 ??  Ss  08:20AM 0:01.02 /usr/libexec/abm-helper\n"
+    v_bad_hang = verify_bb_userland_live(w7_log, dead_ps, "", w7_ba, expect_profile="volte-active")
+    no_rtp_log = "\n".join(ln for ln in w7_log.splitlines() if "aliased RTPManager" not in ln) + "\n"
+    v_bad_rtp = verify_bb_userland_live(no_rtp_log, w7_ps, "", w7_ba, expect_profile="ims-ready")
+
+    neg_specs: Tuple[Tuple[str, List[Tuple[str, Dict[str, Any]]], str], ...] = (
+        ("trend-reg-cap-lost", [("v58-w6", v_w6), ("v58-w7", v_w7), ("v58-w8-bad-cap", v_bad_cap)], "CAPABILITY_OVERRIDE_LOST"),
+        ("trend-reg-crash", [("v58-w6", v_w6), ("v58-w7", v_w7), ("v58-w8-crash", v_bad_crash)], "NEW_CRASH_REGRESSION"),
+        ("trend-reg-pii", [("v58-w6", v_w6), ("v58-w7", v_w7), ("v58-w8-pii", v_bad_pii)], "PII_LEAK_REGRESSION"),
+        ("trend-reg-hang", [("v58-w6", v_w6), ("v58-w7", v_w7), ("v58-w8-hang", v_bad_hang)], "COMMCENTER_DEAD_OR_HANG"),
+        ("trend-reg-rtp-lost", [("v58-w6", v_w6), ("v58-w7", v_w7), ("v58-w8-no-rtp", v_bad_rtp)], "IMS_RTP_ALIAS_REGRESSION"),
+    )
+
+    profiles: Dict[str, Any] = {}
+    neg_results: Dict[str, str] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    failures: List[str] = []
+    preview_rows: List[Dict[str, Any]] = []
+    preview_summary: Dict[str, Any] = {}
+    total_imps = 0
+
+    for name, entries, exp_status in pos_specs:
+        res = compute_bb_userland_trend(entries)
+        ok = res["verdict"] == "PASS" and not res["regression"] and res["status"] == exp_status
+        profiles[name] = {
+            "verdict": res["verdict"],
+            "status": res["status"],
+            "wave_count": res["wave_count"],
+            "checks_passed": res["checks_passed"],
+            "checks_failed": res["checks_failed"],
+        }
+        total_imps += int(res["improvement_count"])
+        if name == "trend-3wave-lifecycle":
+            preview_rows = res["rows"]
+            preview_summary = res["trend_summary"]
+        if ok:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+            failures.append(f"{name}: expected PASS/{exp_status}, got {res['verdict']}/{res['status']} ({res['failures']})")
+
+    for name, entries, req_code in neg_specs:
+        res = compute_bb_userland_trend(entries)
+        codes = {r["code"] for r in res["regressions"]}
+        caught = res["verdict"] == "REGRESSION" and res["regression"] is True and req_code in codes
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+            failures.append(f"{name}: expected REGRESSION with {req_code}, got {res['verdict']} codes={sorted(codes)}")
+
+    return {
+        "schema": TREND_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "status": "IMPROVED" if all_ok else "FAIL",
+        "regression": False if all_ok else True,
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "mode": "offline-fixture-trend-all",
+        "wave_count": len(preview_rows),
+        "regression_count": 0 if all_ok else total_failed,
+        "improvement_count": total_imps,
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "failures": failures,
+        "trend_summary": preview_summary,
+        "rows": preview_rows,
+        "profiles": profiles,
+        "negative_guards": neg_results,
+    }
+
+
 def run_offline_suite(fixture: str) -> Dict[str, Any]:
     if fixture in SERIES_FIXTURES:
         return run_offline_series_suite(fixture)
@@ -2027,6 +2301,8 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
         return run_offline_diff_suite(fixture)
     if fixture in BUNDLE_FIXTURES:
         return run_offline_bundle_suite(fixture)
+    if fixture in TREND_FIXTURES:
+        return run_offline_trend_suite(fixture)
 
     if fixture != "all":
         log, ps, crashes, ba, prof = _make_fixture(fixture)
@@ -2472,6 +2748,55 @@ def _render_svg_diff(deltas: Sequence[Dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
+def _render_svg_trend(rows: Sequence[Dict[str, Any]]) -> str:
+    """Render standalone zero-JS inline HTML5 SVG multi-wave evolution chart for `--trend`."""
+    if not rows:
+        return ""
+    w, h = 700, 196
+    pad_l, pad_r, pad_t, pad_b = 46, 26, 30, 44
+    plot_w = w - pad_l - pad_r
+    plot_h = h - pad_t - pad_b
+    n = len(rows)
+    max_chk = max((int(r.get("checks_passed") or 0) + int(r.get("checks_failed") or 0) for r in rows), default=1)
+    max_chk = max(max_chk, 1)
+    max_ims = max((int(r.get("ims_patch_count") or 0) for r in rows), default=1)
+    max_ims = max(max_ims, 1)
+
+    parts = [
+        f"<svg viewBox=\"0 0 {w} {h}\" role=\"img\" aria-label=\"Multi-Wave Baseband Userland Trend Chart\" "
+        f"style=\"width:100%;max-width:{w}px;height:auto;background:#0f172a;border:1px solid #334155;border-radius:8px;display:block;\">",
+        f"<text x=\"{pad_l}\" y=\"18\" fill=\"#cbd5e1\" font-size=\"12\" font-weight=\"700\">"
+        f"Multi-Wave Evolution (Green=Checks Passed · Cyan=IMS Patches · Dots=Verdict)</text>",
+        f"<line x1=\"{pad_l}\" y1=\"{pad_t + plot_h}\" x2=\"{w - pad_r}\" y2=\"{pad_t + plot_h}\" stroke=\"#475569\" stroke-width=\"1\"/>",
+    ]
+    chk_pts: List[str] = []
+    ims_pts: List[str] = []
+    step_x = plot_w / max(n, 1)
+    for i, r in enumerate(rows):
+        cx = pad_l + step_x * (i + 0.5)
+        cp = int(r.get("checks_passed") or 0)
+        cf = int(r.get("checks_failed") or 0)
+        ims = int(r.get("ims_patch_count") or 0)
+        ok = str(r.get("verdict")) == "PASS"
+        col = "#22c55e" if ok else "#ef4444"
+        lbl = _h(str(r.get("wave") or f"w{i}")[:18])
+        cy = pad_t + plot_h - (cp / max_chk) * (plot_h * 0.80) - 6.0
+        iy = pad_t + plot_h - (ims / max_ims) * (plot_h * 0.68) - 4.0
+        chk_pts.append(f"{cx:.1f},{cy:.1f}")
+        ims_pts.append(f"{cx:.1f},{iy:.1f}")
+        parts.append(f"<circle cx=\"{cx:.1f}\" cy=\"{cy:.1f}\" r=\"4.5\" fill=\"{col}\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>")
+        parts.append(f"<circle cx=\"{cx:.1f}\" cy=\"{iy:.1f}\" r=\"3.5\" fill=\"#38bdf8\" stroke=\"#0f172a\" stroke-width=\"1.2\"/>")
+        parts.append(f"<text x=\"{cx:.1f}\" y=\"{pad_t + plot_h + 15}\" text-anchor=\"middle\" fill=\"#cbd5e1\" font-size=\"10\">{lbl}</text>")
+        parts.append(f"<text x=\"{cx:.1f}\" y=\"{pad_t + plot_h + 30}\" text-anchor=\"middle\" fill=\"#94a3b8\" font-size=\"9\">{cp}/{cp + cf} ims:{ims}</text>")
+
+    if len(chk_pts) >= 2:
+        parts.append(f"<polyline fill=\"none\" stroke=\"#22c55e\" stroke-width=\"2\" points=\"{' '.join(chk_pts)}\"/>")
+    if len(ims_pts) >= 2:
+        parts.append(f"<polyline fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"1.8\" stroke-dasharray=\"4,3\" points=\"{' '.join(ims_pts)}\"/>")
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
 def _render_svg_kpi_bar(passed: int, failed: int) -> str:
     """Render compact inline HTML5 SVG pass/fail gauge bar for single-shot or suite reports."""
     total = max(passed + failed, 1)
@@ -2518,6 +2843,29 @@ def render_md_report(res: Dict[str, Any], title: str = "NX789J Baseband Userland
             f"bb26_lines=`{summary.get('bb26_lines')}`, crash_lines=`{summary.get('crash_line_count')}`, "
             f"fail_closed=`{summary.get('fail_closed_count')}`"
         )
+    elif schema == TREND_SCHEMA and isinstance(res.get("trend_summary"), dict):
+        ts = res["trend_summary"]
+        lines.append(
+            f"- **Multi-Wave Trend**: status=`{res.get('status')}`, waves=`{ts.get('pass_waves')}/{ts.get('wave_count')}` PASS, "
+            f"span=`{ts.get('first_wave')} -> {ts.get('latest_wave')}`, "
+            f"checks_delta=`{int(ts.get('checks_passed_delta') or 0):+d}`, "
+            f"ims_max=`{ts.get('ims_patches_max')}`, max_crashes=`{ts.get('crash_count_max')}`"
+        )
+
+    trend_rows = res.get("rows")
+    if isinstance(trend_rows, list) and trend_rows and schema == TREND_SCHEMA:
+        lines.extend([
+            "",
+            "## Multi-Wave Trend History",
+            "| Wave | Verdict | Checks | Pass% | Caps | IMS | RTP Alias | Crashes | Zero-PII |",
+            "| --- | :---: | :---: | ---: | ---: | ---: | :---: | ---: | :---: |",
+        ])
+        for r in trend_rows:
+            lines.append(
+                f"| `{r.get('wave')}` | **{r.get('verdict')}** | {r.get('checks_passed')}/{int(r.get('checks_passed') or 0) + int(r.get('checks_failed') or 0)} "
+                f"| {r.get('pass_rate_pct')}% | {r.get('cap_override_count')} | {r.get('ims_patch_count')} "
+                f"| {r.get('rtp_aliased')} | {r.get('crash_count')} | {r.get('zero_pii_ok')} |"
+            )
 
     deltas = res.get("deltas")
     if isinstance(deltas, list) and deltas:
@@ -2612,8 +2960,11 @@ def render_html_report(res: Dict[str, Any], title: str = "NX789J Baseband Userla
 
     timeline = res.get("timeline") if isinstance(res.get("timeline"), list) else []
     deltas = res.get("deltas") if isinstance(res.get("deltas"), list) else []
+    trend_rows = res.get("rows") if (schema == TREND_SCHEMA and isinstance(res.get("rows"), list)) else []
     if timeline:
         svg_block = _render_svg_timeline(timeline)
+    elif trend_rows:
+        svg_block = _render_svg_trend(trend_rows)
     elif deltas:
         svg_block = _render_svg_diff(deltas)
     else:
@@ -2643,6 +2994,19 @@ def render_html_report(res: Dict[str, Any], title: str = "NX789J Baseband Userla
             f"<div class=\"kpi-val\">{len(regs)}</div>"
             f"<div class=\"kpi-sub\">Exit rc=2 on regression</div></div>"
         )
+    elif schema == TREND_SCHEMA:
+        ts = res.get("trend_summary") if isinstance(res.get("trend_summary"), dict) else {}
+        regs = res.get("regressions") or []
+        extra_kpi = (
+            f"<div class=\"kpi {'kpi-ok' if not res.get('regression') else 'kpi-bad'}\">"
+            f"<div class=\"kpi-lbl\">Trend Status</div>"
+            f"<div class=\"kpi-val\">{_h(res.get('status', verdict))}</div>"
+            f"<div class=\"kpi-sub\">{_h(ts.get('first_wave', '-'))} -&gt; {_h(ts.get('latest_wave', '-'))} ({_h(ts.get('pass_waves', 0))}/{_h(ts.get('wave_count', 0))} PASS)</div></div>"
+            f"<div class=\"kpi {'kpi-ok' if len(regs) == 0 else 'kpi-bad'}\">"
+            f"<div class=\"kpi-lbl\">Trend Regressions</div>"
+            f"<div class=\"kpi-val\">{len(regs)}</div>"
+            f"<div class=\"kpi-sub\">Improvements: {_h(res.get('improvement_count', 0))} · Exit rc=2 on regression</div></div>"
+        )
     else:
         parsed = res.get("parsed") if isinstance(res.get("parsed"), dict) else {}
         p_log = parsed.get("log") if isinstance(parsed.get("log"), dict) else {}
@@ -2659,6 +3023,29 @@ def render_html_report(res: Dict[str, Any], title: str = "NX789J Baseband Userla
         )
 
     sections: List[str] = []
+
+    if trend_rows:
+        t_rows = []
+        for r in trend_rows:
+            ok = str(r.get("verdict")) == "PASS"
+            pcls = "pill-ok" if ok else "pill-bad"
+            tot_r = int(r.get("checks_passed") or 0) + int(r.get("checks_failed") or 0)
+            t_rows.append(
+                f"<tr><td><code>{_h(r.get('wave'))}</code></td>"
+                f"<td><span class=\"pill {pcls}\">{_h(r.get('verdict'))}</span></td>"
+                f"<td>{_h(r.get('checks_passed'))}/{tot_r}</td>"
+                f"<td>{_h(r.get('cap_override_count'))}</td>"
+                f"<td>{_h(r.get('ims_patch_count'))}</td>"
+                f"<td>{_h(r.get('rtp_aliased'))}</td>"
+                f"<td>{_h(r.get('crash_count'))}</td>"
+                f"<td>{_h(r.get('zero_pii_ok'))}</td></tr>"
+            )
+        sections.append(
+            "<section class=\"card\"><h2>Multi-Wave Evolution Table</h2><div class=\"tbl-wrap\"><table>"
+            "<thead><tr><th>Wave</th><th>Verdict</th><th>Checks</th><th>Caps</th>"
+            "<th>IMS</th><th>RTP Alias</th><th>Crashes</th><th>Zero-PII</th></tr></thead>"
+            "<tbody>" + "\n".join(t_rows) + "</tbody></table></div></section>"
+        )
 
     if deltas:
         rows = [
@@ -2830,6 +3217,8 @@ def export_bb_userland_bundle(
     schema = str(verdict.get("schema") or VERIFY_SCHEMA)
     if schema == DIFF_SCHEMA:
         primary_name = "bb_userland_diff.json"
+    elif schema == TREND_SCHEMA:
+        primary_name = "bb_userland_trend.json"
     elif schema == SERIAL_SCHEMA:
         primary_name = "bb_userland_serial.json"
     elif schema == SERIES_SCHEMA:
@@ -3085,6 +3474,8 @@ def verify_bb_userland_bundle(
             sch = str(doc.get("schema") or "")
             if sch == DIFF_SCHEMA and ("verdict" not in doc or "checks_failed" not in doc or "regression" not in doc):
                 json_issues.append(f"{rel}:bad_diff_contract")
+            if sch == TREND_SCHEMA and ("verdict" not in doc or "wave_count" not in doc or "regression" not in doc or not isinstance(doc.get("rows"), list)):
+                json_issues.append(f"{rel}:bad_trend_contract")
     saf_ok = bool(man.get("safety_invariants_ok", False)) if man_ok else False
     ver_ok = bool(man.get("overall_pass", False)) if man_ok else False
     gate_ok = json_checked >= 2 and len(json_issues) == 0 and saf_ok and (ver_ok if require_pass else True)
@@ -3116,13 +3507,13 @@ def verify_bb_userland_bundle(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Zero-write read-only NX789J baseband userland verifier (verify/series/serial/diff v1)"
+        description="Zero-write read-only NX789J baseband userland verifier (verify/series/serial/diff/trend v1)"
     )
     ap.add_argument(
         "--offline-fixture",
         choices=ALL_FIXTURES,
         metavar="FIXTURE",
-        help="CI: all, series-all, serial-all, diff-all, bundle-all",
+        help="all, series-all, serial-all, diff-all; bundle-all, trend-all",
     )
     ap.add_argument("--stdin", action="store_true", help="Read combined telemetry stream from stdin")
     ap.add_argument("--bundle-file", type=pathlib.Path, help="Read combined telemetry stream from file")
@@ -3140,6 +3531,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         metavar=("BASE_JSON", "CAND_JSON"),
         type=pathlib.Path,
         help="Cross-wave regression diff (nx789j.bb_userland.diff.v1, rc=2 on regression)",
+    )
+    ap.add_argument(
+        "--trend",
+        nargs="+",
+        metavar="WAVE_JSON",
+        type=pathlib.Path,
+        help="Multi-wave chronological trend (>=2 verdict JSONs, rc=2 on regression)",
     )
     ap.add_argument("--com7", help="Run strictly read-only live check via hot.py on COM port (e.g. COM7)")
     ap.add_argument("--com7-series", type=int, metavar="N", help="Capture N (2..60) sequential read-only COM7 samples")
@@ -3175,11 +3573,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.error("--com7-series requires --com7 PORT")
     if args.verify_bundle and args.export_bundle:
         ap.error("--verify-bundle cannot be combined with --export-bundle")
+    if args.trend and (args.com7 or args.com7_series is not None):
+        ap.error("--trend cannot be combined with --com7 or --com7-series")
+    if args.trend is not None and len(args.trend) < 2:
+        ap.error("--trend requires at least 2 verdict JSON files")
 
     if args.verify_bundle:
         res = verify_bb_userland_bundle(args.verify_bundle, require_pass=args.require_pass)
     elif args.offline_fixture:
         res = run_offline_suite(args.offline_fixture)
+    elif args.trend:
+        trend_entries: List[Tuple[str, Dict[str, Any]]] = []
+        for wp in args.trend:
+            if not wp.is_file():
+                ap.error(f"Missing --trend JSON file: {wp}")
+            obj = json.loads(wp.read_text(encoding="utf-8"))
+            if not isinstance(obj, dict):
+                ap.error(f"--trend input {wp} must be a JSON object")
+            trend_entries.append((wp.stem, obj))
+        res = compute_bb_userland_trend(trend_entries)
     elif args.compare:
         base_p, cand_p = args.compare
         base_obj = json.loads(base_p.read_text(encoding="utf-8"))
@@ -3261,7 +3673,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.export_bundle:
         export_bb_userland_bundle(res, args.export_bundle)
 
-    if res.get("schema") == DIFF_SCHEMA and res.get("regression"):
+    if res.get("schema") in (DIFF_SCHEMA, TREND_SCHEMA) and res.get("regression"):
         return 2
     if res.get("schema") == BUNDLE_VERIFY_SCHEMA and res["verdict"] != "PASS":
         return 2

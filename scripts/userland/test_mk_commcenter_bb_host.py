@@ -624,8 +624,8 @@ def test_inject_bb26_host_and_arm64e(
         )
         res_cxx = run_cmd([str(cxx_mt_exe)], env=host_env)
         assert (
-            "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos stress "
-            "(5/5 suites, up to 16 threads, 50000 concurrent ops"
+            "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy stress "
+            "(6/6 suites, up to 16 threads, depth 1..8, 80000 concurrent ops"
         ) in res_cxx.stdout, res_cxx.stdout
 
     # 5b. Authoritative arm64e dylib build + tapi-tbd v4 stubs + x8 sret disasm + chained-fixups + codesign audit
@@ -654,7 +654,7 @@ def test_inject_bb26_host_and_arm64e(
     assert mcc.sha256_bytes((out_dir / "libredwood26_bb.dylib").read_bytes()) == dylib_info["sha256"]
 
     print(
-        f"[PASS] 5. inject_bb26 C(18/18, 50k fuzz) + C++17 MT(5/5, 16T x 50k ops = 100k ASan+LSan+UBSan) + arm64e dylib OK "
+        f"[PASS] 5. inject_bb26 C(18/18, 50k fuzz) + C++17 MT(6/6, 16T d1..8 x 80k ops = 130k ASan+LSan+UBSan) + arm64e dylib OK "
         f"({dylib_info['size']} B, 7 interpose / 112 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info
@@ -1109,12 +1109,13 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     for mp in (srl_md, diff_md):
         assert b"\r" not in mp.read_bytes(), f"CR byte in MD report {mp}"
 
-    # 6m. Wave 11 tamper-evident signed archive bundle (--export-bundle & --verify-bundle 7-gate audit + 7 tamper traps)
+    # 6m. Wave 11-13 tamper-evident signed archive bundle (--export-bundle & --verify-bundle 7-gate audit + 7 tamper traps)
     for fx, prim_name in (
         ("all", "bb_userland_verdict.json"),
         ("series-all", "bb_userland_series.json"),
         ("serial-all", "bb_userland_serial.json"),
         ("diff-all", "bb_userland_diff.json"),
+        ("trend-all", "bb_userland_trend.json"),
     ):
         bdir = work_dir / f"bundle_{fx}"
         if bdir.exists():
@@ -1179,7 +1180,7 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     )
     assert p_vb_req.returncode == 2 and json.loads(p_vb_req.stdout)["verdict"] == "FAIL"
 
-    # 6n. Wave 12 single-command signed bundle CI suite (--offline-fixture bundle-all: 5 bundles x 7 gates + 7/7 tamper traps = 42/0 PASS)
+    # 6n. Wave 12-13 single-command signed bundle CI suite (--offline-fixture bundle-all: 6 bundles x 7 gates + 7/7 tamper traps = 49/0 PASS)
     bnd_json = work_dir / "bb_userland_bundle_all.json"
     bnd_html = work_dir / "bb_userland_bundle_all.html"
     bnd_md = work_dir / "bb_userland_bundle_all.md"
@@ -1193,12 +1194,13 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     v_ball = json.loads(p_ball.stdout)
     assert v_ball["schema"] == "nx789j.bb_userland.bundle_verify.v1"
     assert v_ball["verdict"] == "PASS" and v_ball["overall_pass"] is True
-    assert v_ball["checks_passed"] == 42 and v_ball["checks_failed"] == 0
+    assert v_ball["checks_passed"] == 49 and v_ball["checks_failed"] == 0
     assert set(v_ball["profiles"]) == {
         "bundle-verify-all",
         "bundle-series-all",
         "bundle-serial-all",
         "bundle-diff-all",
+        "bundle-trend-all",
         "bundle-fail-verdict-integrity",
     }
     assert len(v_ball["negative_guards"]) == 7 and all(v == "CAUGHT" for v in v_ball["negative_guards"].values())
@@ -1209,6 +1211,74 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     assert b"http://" not in raw_bh.lower() and b"https://" not in raw_bh.lower()
     assert b"\r" not in bnd_md.read_bytes()
 
+    # 6o. Wave 13 multi-wave evolution trend engine (--offline-fixture trend-all & CLI --trend, rc=2 on regression)
+    tr_json = work_dir / "bb_userland_trend_all.json"
+    tr_html = work_dir / "bb_userland_trend_all.html"
+    tr_md = work_dir / "bb_userland_trend_all.md"
+    p_tr = run_cmd([
+        sys.executable, str(vscript),
+        "--offline-fixture", "trend-all",
+        "--json-out", str(tr_json),
+        "--report-html", str(tr_html),
+        "--report-md", str(tr_md),
+    ])
+    v_tr = json.loads(p_tr.stdout)
+    assert v_tr["schema"] == "nx789j.bb_userland.trend.v1"
+    assert v_tr["verdict"] == "PASS" and v_tr["regression"] is False
+    assert v_tr["checks_passed"] == 8 and v_tr["checks_failed"] == 0
+    assert set(v_tr["profiles"]) == {
+        "trend-v58-w6-to-w7-live",
+        "trend-3wave-lifecycle",
+        "trend-3wave-steady-volte",
+    }
+    assert len(v_tr["negative_guards"]) == 5 and all(v == "CAUGHT" for v in v_tr["negative_guards"].values())
+    assert v_tr["readonly"] is True and v_tr["zero_pii_ok"] is True and v_tr["lun5_touched"] is False
+    assert json.loads(tr_json.read_text(encoding="utf-8")) == v_tr
+    raw_th = tr_html.read_bytes()
+    assert b"\r" not in raw_th and b"<svg " in raw_th and b"<script" not in raw_th.lower()
+    assert b"http://" not in raw_th.lower() and b"https://" not in raw_th.lower()
+    assert b"\r" not in tr_md.read_bytes()
+
+    # CLI --trend across 3 chronological wave files + --export-bundle + rc=2 on regression + <2 rejection + XSS check
+    f_tw6 = work_dir / "wave6_live.json"
+    f_twi = work_dir / "wave7_ims.json"
+    f_tw7 = work_dir / "wave7_unicom.json"
+    f_tw_bad = work_dir / "wave8_cap_lost.json"
+    f_tw6.write_text(json.dumps(v_w6), encoding="utf-8")
+    f_twi.write_text(json.dumps(vmod.run_offline_suite("ims-ready")), encoding="utf-8")
+    f_tw7.write_text(json.dumps(v_w7), encoding="utf-8")
+    f_tw_bad.write_text(json.dumps(vmod.run_offline_suite("fault-emerg-ext")), encoding="utf-8")
+
+    tr_bdir = work_dir / "bundle_cli_trend"
+    if tr_bdir.exists():
+        shutil.rmtree(tr_bdir)
+    p_tr_cli = run_cmd([
+        sys.executable, str(vscript),
+        "--trend", str(f_tw6), str(f_twi), str(f_tw7),
+        "--export-bundle", str(tr_bdir),
+    ])
+    v_tr_cli = json.loads(p_tr_cli.stdout)
+    assert v_tr_cli["schema"] == "nx789j.bb_userland.trend.v1"
+    assert v_tr_cli["verdict"] == "PASS" and v_tr_cli["status"] == "IMPROVED" and v_tr_cli["wave_count"] == 3
+    p_tr_vb = run_cmd([sys.executable, str(vscript), "--verify-bundle", str(tr_bdir), "--require-pass"])
+    assert json.loads(p_tr_vb.stdout)["verdict"] == "PASS"
+
+    p_tr_reg = subprocess.run(
+        [sys.executable, str(vscript), "--trend", str(f_tw6), str(f_tw7), str(f_tw_bad)],
+        capture_output=True, text=True,
+    )
+    assert p_tr_reg.returncode == 2, f"Expected rc=2 on --trend regression, got {p_tr_reg.returncode}: {p_tr_reg.stdout}"
+    v_tr_reg = json.loads(p_tr_reg.stdout)
+    assert v_tr_reg["schema"] == "nx789j.bb_userland.trend.v1" and v_tr_reg["verdict"] == "REGRESSION" and v_tr_reg["regression"] is True
+
+    p_tr_one = subprocess.run([sys.executable, str(vscript), "--trend", str(f_tw6)], capture_output=True, text=True)
+    assert p_tr_one.returncode != 0
+
+    xss_tr = vmod.compute_bb_userland_trend([(xss_payload, v_w6), ("w7-ok", v_w7)])
+    xss_tr_html = vmod.render_html_report(xss_tr)
+    assert "<script" not in xss_tr_html.lower() and "<img " not in xss_tr_html.lower()
+    assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in xss_tr_html
+
     # 6l. fleet_dashboard.py auto-discovery compatibility (--help wrap-safe tokens even at COLUMNS=80)
     env80 = dict(os.environ)
     env80["COLUMNS"] = "80"
@@ -1216,8 +1286,8 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     assert p_help.returncode == 0, p_help.stdout + p_help.stderr
     htxt = p_help.stdout + "\n" + p_help.stderr
     for req_tok in (
-        "--offline-fixture", "series-all", "serial-all", "diff-all", "bundle-all",
-        "--serial-log", "--compare", "--com7", "--com7-series", "--com7-retries", "--interval-ms",
+        "--offline-fixture", "series-all", "serial-all", "diff-all", "bundle-all", "trend-all",
+        "--serial-log", "--compare", "--trend", "--com7", "--com7-series", "--com7-retries", "--interval-ms",
         "--hot-py", "--timeout", "--report-html", "--report-md",
         "--export-bundle", "--verify-bundle", "--require-pass",
     ):
@@ -1228,8 +1298,8 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
 
     print(
         f"[PASS] 6. verify_bb_userland_live.py host gates OK "
-        f"(6/2/4/3/5 healthy incl. live-v58-wave7-unicom, 8/4/4/5/7 negative + bundle-all 42/0, series/serial/compare-rc2/bundle-rc2/retries/HTML+SVG+MD/XSS/fleet-discovery, "
-        f"schemas=verify+series+serial+diff+bundle.v1)"
+        f"(6/2/4/3/6/3 healthy incl. live-v58-wave7-unicom + trend-all 8/0, 8/4/4/5/7/5 negative + bundle-all 49/0, series/serial/compare-rc2/trend-rc2/bundle-rc2/retries/HTML+SVG+MD/XSS/fleet-discovery, "
+        f"schemas=verify+series+serial+diff+trend+bundle.v1)"
     )
 
 

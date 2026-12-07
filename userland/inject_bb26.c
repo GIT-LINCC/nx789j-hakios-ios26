@@ -1281,7 +1281,7 @@ static const int kCFTypeDictionaryValueCallBacks = 1;
 #define kCFBooleanTrue ((CFBooleanRef)&g_mock_true)
 #define kCFBooleanFalse ((CFBooleanRef)&g_mock_false)
 
-static struct mock_cf_obj g_mock_str_pool[64];
+static struct mock_cf_obj g_mock_str_pool[128];
 static size_t g_mock_str_pool_used;
 
 static CFStringRef
@@ -1295,7 +1295,7 @@ mock_cfstr(const char *s)
 			return hit;
 		}
 	}
-	if (g_mock_str_pool_used >= 64u) {
+	if (g_mock_str_pool_used >= 128u) {
 		pthread_mutex_unlock(&g_mock_cf_lock);
 		abort();
 	}
@@ -1485,6 +1485,8 @@ bool rw_bb26_host_verify_patched(CFTypeRef plist, int expect_ap, int expect_sms)
 bool rw_bb26_host_verify_unmodified(CFTypeRef plist);
 bool rw_bb26_host_verify_any_valid_plist(CFTypeRef plist);
 bool rw_bb26_host_rbtree_stress_step(uint64_t seed);
+CFDictionaryRef rw_bb26_host_make_nested_malformed_plist(int variant);
+bool rw_bb26_host_verify_nested_variant(CFTypeRef plist, int variant, int mode);
 void rw_bb26_host_cf_release(CFTypeRef cf);
 
 void
@@ -1763,6 +1765,254 @@ rw_bb26_host_rbtree_stress_step(uint64_t seed)
 	nodes[1].left = &nodes[0];
 	rw_bb26_ctrl_map_t cyc = { &nodes[0], &nodes[0], 2u };
 	return rw_bb26_alias_rtp_controllers_raw(&cyc, rw_bb26_host_mt_release_shared, &res) == RW_BB26_ALIAS_INVALID_LAYOUT;
+}
+
+CFDictionaryRef
+rw_bb26_host_make_nested_malformed_plist(int variant)
+{
+	CFMutableDictionaryRef root = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFDictionarySetValue(root, CFSTR("CarrierName"), CFSTR("HostW13"));
+
+	/* 5-level deep sibling subtree (must always survive IMSConfig patching intact) */
+	CFMutableDictionaryRef l4 = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFDictionarySetValue(l4, CFSTR("BundleTag"), CFSTR("NestedW13"));
+	CFMutableDictionaryRef l3 = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFDictionarySetValue(l3, CFSTR("L4"), l4);
+	CFRelease(l4);
+	CFMutableDictionaryRef l2 = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFDictionarySetValue(l2, CFSTR("L3"), l3);
+	CFRelease(l3);
+	CFMutableDictionaryRef l1 = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFDictionarySetValue(l1, CFSTR("L2"), l2);
+	CFRelease(l2);
+	CFMutableDictionaryRef ov = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFDictionarySetValue(ov, CFSTR("L1"), l1);
+	CFRelease(l1);
+	CFDictionarySetValue(root, CFSTR("Overrides"), ov);
+	CFRelease(ov);
+
+	if (variant == 3) {
+		/* Top-level scalar IMSConfig -> patcher must return original untouched */
+		CFDictionarySetValue(root, CFSTR("IMSConfig"), CFSTR("scalar_ims"));
+		return root;
+	}
+
+	CFMutableDictionaryRef ims = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	if (variant == 0) {
+		CFMutableDictionaryRef codec = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFDictionarySetValue(codec, CFSTR("EVS"), kCFBooleanTrue);
+		CFMutableDictionaryRef voap = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFDictionarySetValue(voap, CFSTR("EnableAPOnlyMode"), kCFBooleanFalse);
+		CFDictionarySetValue(voap, CFSTR("CodecList"), codec);
+		CFRelease(codec);
+		CFMutableDictionaryRef media = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFDictionarySetValue(media, CFSTR("VoiceOnAP"), voap);
+		CFRelease(voap);
+		CFDictionarySetValue(ims, CFSTR("Media"), media);
+		CFRelease(media);
+
+		CFMutableDictionaryRef intern = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFDictionarySetValue(intern, CFSTR("AllowRTPStackHandover"), kCFBooleanTrue);
+		CFDictionarySetValue(intern, CFSTR("ExtraFlag"), kCFBooleanTrue);
+		CFDictionarySetValue(ims, CFSTR("Internal"), intern);
+		CFRelease(intern);
+
+		CFMutableDictionaryRef sms = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFDictionarySetValue(sms, CFSTR("TransportFallback"), kCFBooleanFalse);
+		CFDictionarySetValue(sms, CFSTR("allowCSFBInVolteMode"), kCFBooleanTrue);
+		CFDictionarySetValue(ims, CFSTR("SMS"), sms);
+		CFRelease(sms);
+	} else if (variant == 1) {
+		/* Malformed scalar subfields under IMSConfig */
+		CFDictionarySetValue(ims, CFSTR("Media"), kCFBooleanFalse);
+		CFDictionarySetValue(ims, CFSTR("Internal"), CFSTR("bad_int"));
+		CFDictionarySetValue(ims, CFSTR("SMS"), kCFBooleanTrue);
+	} else if (variant == 2) {
+		/* Valid Media dict with malformed VoiceOnAP + valid SMS dict */
+		CFMutableDictionaryRef media = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFDictionarySetValue(media, CFSTR("SiblingMedia"), CFSTR("keep_m"));
+		CFDictionarySetValue(media, CFSTR("VoiceOnAP"), CFSTR("bad_voap"));
+		CFDictionarySetValue(ims, CFSTR("Media"), media);
+		CFRelease(media);
+
+		CFMutableDictionaryRef sms = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFDictionarySetValue(sms, CFSTR("TransportFallback"), kCFBooleanFalse);
+		CFDictionarySetValue(sms, CFSTR("allowCSFBInVolteMode"), kCFBooleanTrue);
+		CFDictionarySetValue(ims, CFSTR("SMS"), sms);
+		CFRelease(sms);
+	} else if (variant == 4) {
+		/* SMS-only IMSConfig (no Media, no Internal) */
+		CFMutableDictionaryRef sms = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+		CFDictionarySetValue(sms, CFSTR("TransportFallback"), kCFBooleanFalse);
+		CFDictionarySetValue(sms, CFSTR("allowCSFBInVolteMode"), kCFBooleanTrue);
+		CFDictionarySetValue(ims, CFSTR("SMS"), sms);
+		CFRelease(sms);
+	}
+	/* variant == 5: empty IMSConfig dict */
+	CFDictionarySetValue(root, CFSTR("IMSConfig"), ims);
+	CFRelease(ims);
+	return root;
+}
+
+static bool
+rw_bb26_host_check_nested_sibling(CFDictionaryRef root)
+{
+	if (CFDictionaryGetValue(root, CFSTR("CarrierName")) != CFSTR("HostW13")) {
+		return false;
+	}
+	CFTypeRef ov = CFDictionaryGetValue(root, CFSTR("Overrides"));
+	if (ov == NULL || CFGetTypeID(ov) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFTypeRef l1 = CFDictionaryGetValue((CFDictionaryRef)ov, CFSTR("L1"));
+	if (l1 == NULL || CFGetTypeID(l1) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFTypeRef l2 = CFDictionaryGetValue((CFDictionaryRef)l1, CFSTR("L2"));
+	if (l2 == NULL || CFGetTypeID(l2) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFTypeRef l3 = CFDictionaryGetValue((CFDictionaryRef)l2, CFSTR("L3"));
+	if (l3 == NULL || CFGetTypeID(l3) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFTypeRef l4 = CFDictionaryGetValue((CFDictionaryRef)l3, CFSTR("L4"));
+	if (l4 == NULL || CFGetTypeID(l4) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	return CFDictionaryGetValue((CFDictionaryRef)l4, CFSTR("BundleTag")) == CFSTR("NestedW13");
+}
+
+/* mode: 0=strict unmodified, 1=strict patched (gates 1,1), 2=any valid (dynamic gates) */
+bool
+rw_bb26_host_verify_nested_variant(CFTypeRef plist, int variant, int mode)
+{
+	if (plist == NULL || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFDictionaryRef root = (CFDictionaryRef)plist;
+	if (!rw_bb26_host_check_nested_sibling(root)) {
+		return false;
+	}
+	CFTypeRef raw_ims = CFDictionaryGetValue(root, CFSTR("IMSConfig"));
+	if (variant == 3) {
+		return raw_ims == CFSTR("scalar_ims");
+	}
+	if (raw_ims == NULL || CFGetTypeID(raw_ims) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFDictionaryRef ims = (CFDictionaryRef)raw_ims;
+	CFTypeRef media = CFDictionaryGetValue(ims, CFSTR("Media"));
+	CFTypeRef intern = CFDictionaryGetValue(ims, CFSTR("Internal"));
+	CFTypeRef sms = CFDictionaryGetValue(ims, CFSTR("SMS"));
+
+	bool ap_patched = false;
+	if (media != NULL && CFGetTypeID(media) == CFDictionaryGetTypeID() &&
+	    intern != NULL && CFGetTypeID(intern) == CFDictionaryGetTypeID()) {
+		CFTypeRef voap = CFDictionaryGetValue((CFDictionaryRef)media, CFSTR("VoiceOnAP"));
+		if (voap != NULL && CFGetTypeID(voap) == CFDictionaryGetTypeID() &&
+		    CFDictionaryGetValue((CFDictionaryRef)voap, CFSTR("EnableAPOnlyMode")) == kCFBooleanTrue &&
+		    CFDictionaryGetValue((CFDictionaryRef)intern, CFSTR("UseAPMediaStack")) == kCFBooleanTrue &&
+		    CFDictionaryGetValue((CFDictionaryRef)intern, CFSTR("AllowRTPStackHandover")) == kCFBooleanFalse) {
+			ap_patched = true;
+		}
+	}
+
+	if (variant == 0) {
+		if (media == NULL || CFGetTypeID(media) != CFDictionaryGetTypeID() ||
+		    intern == NULL || CFGetTypeID(intern) != CFDictionaryGetTypeID() ||
+		    sms == NULL || CFGetTypeID(sms) != CFDictionaryGetTypeID()) {
+			return false;
+		}
+		CFTypeRef voap = CFDictionaryGetValue((CFDictionaryRef)media, CFSTR("VoiceOnAP"));
+		if (voap == NULL || CFGetTypeID(voap) != CFDictionaryGetTypeID()) {
+			return false;
+		}
+		CFTypeRef codec = CFDictionaryGetValue((CFDictionaryRef)voap, CFSTR("CodecList"));
+		if (codec == NULL || CFGetTypeID(codec) != CFDictionaryGetTypeID() ||
+		    CFDictionaryGetValue((CFDictionaryRef)codec, CFSTR("EVS")) != kCFBooleanTrue ||
+		    CFDictionaryGetValue((CFDictionaryRef)intern, CFSTR("ExtraFlag")) != kCFBooleanTrue ||
+		    CFDictionaryGetValue((CFDictionaryRef)sms, CFSTR("allowCSFBInVolteMode")) != kCFBooleanTrue) {
+			return false;
+		}
+		CFTypeRef tf = CFDictionaryGetValue((CFDictionaryRef)sms, CFSTR("TransportFallback"));
+		if (mode == 0) {
+			return !ap_patched &&
+			    CFDictionaryGetValue((CFDictionaryRef)voap, CFSTR("EnableAPOnlyMode")) == kCFBooleanFalse &&
+			    CFDictionaryGetValue((CFDictionaryRef)intern, CFSTR("AllowRTPStackHandover")) == kCFBooleanTrue &&
+			    tf == kCFBooleanFalse;
+		}
+		if (mode == 1) {
+			return ap_patched && tf == kCFBooleanTrue;
+		}
+		bool ap_unmod = (CFDictionaryGetValue((CFDictionaryRef)voap, CFSTR("EnableAPOnlyMode")) == kCFBooleanFalse &&
+		    CFDictionaryGetValue((CFDictionaryRef)intern, CFSTR("AllowRTPStackHandover")) == kCFBooleanTrue &&
+		    CFDictionaryGetValue((CFDictionaryRef)intern, CFSTR("UseAPMediaStack")) == NULL);
+		return (ap_patched || ap_unmod) && (tf == kCFBooleanTrue || tf == kCFBooleanFalse);
+	}
+
+	if (variant == 1) {
+		/* Non-dict SMS must NEVER be overwritten */
+		if (sms != kCFBooleanTrue) {
+			return false;
+		}
+		bool raw_unmod = (media == kCFBooleanFalse && intern == CFSTR("bad_int"));
+		if (mode == 0) {
+			return raw_unmod;
+		}
+		if (mode == 1) {
+			return ap_patched;
+		}
+		return ap_patched || raw_unmod;
+	}
+
+	if (variant == 2) {
+		if (media == NULL || CFGetTypeID(media) != CFDictionaryGetTypeID() ||
+		    CFDictionaryGetValue((CFDictionaryRef)media, CFSTR("SiblingMedia")) != CFSTR("keep_m") ||
+		    sms == NULL || CFGetTypeID(sms) != CFDictionaryGetTypeID() ||
+		    CFDictionaryGetValue((CFDictionaryRef)sms, CFSTR("allowCSFBInVolteMode")) != kCFBooleanTrue) {
+			return false;
+		}
+		CFTypeRef voap = CFDictionaryGetValue((CFDictionaryRef)media, CFSTR("VoiceOnAP"));
+		CFTypeRef tf = CFDictionaryGetValue((CFDictionaryRef)sms, CFSTR("TransportFallback"));
+		bool ap_unmod = (voap == CFSTR("bad_voap") && intern == NULL);
+		if (mode == 0) {
+			return ap_unmod && tf == kCFBooleanFalse;
+		}
+		if (mode == 1) {
+			return ap_patched && tf == kCFBooleanTrue;
+		}
+		return (ap_patched || ap_unmod) && (tf == kCFBooleanTrue || tf == kCFBooleanFalse);
+	}
+
+	if (variant == 4) {
+		if (sms == NULL || CFGetTypeID(sms) != CFDictionaryGetTypeID() ||
+		    CFDictionaryGetValue((CFDictionaryRef)sms, CFSTR("allowCSFBInVolteMode")) != kCFBooleanTrue) {
+			return false;
+		}
+		CFTypeRef tf = CFDictionaryGetValue((CFDictionaryRef)sms, CFSTR("TransportFallback"));
+		bool ap_unmod = (media == NULL && intern == NULL);
+		if (mode == 0) {
+			return ap_unmod && tf == kCFBooleanFalse;
+		}
+		if (mode == 1) {
+			return ap_patched && tf == kCFBooleanTrue;
+		}
+		return (ap_patched || ap_unmod) && (tf == kCFBooleanTrue || tf == kCFBooleanFalse);
+	}
+
+	/* variant == 5: empty IMSConfig dict — SMS must NEVER be synthesized */
+	if (sms != NULL) {
+		return false;
+	}
+	bool ap_unmod = (media == NULL && intern == NULL);
+	if (mode == 0) {
+		return ap_unmod;
+	}
+	if (mode == 1) {
+		return ap_patched;
+	}
+	return ap_patched || ap_unmod;
 }
 
 void

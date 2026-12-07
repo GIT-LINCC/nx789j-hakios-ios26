@@ -36,6 +36,8 @@ bool rw_bb26_host_verify_patched(CFTypeRef plist, int expect_ap, int expect_sms)
 bool rw_bb26_host_verify_unmodified(CFTypeRef plist);
 bool rw_bb26_host_verify_any_valid_plist(CFTypeRef plist);
 bool rw_bb26_host_rbtree_stress_step(uint64_t seed);
+CFDictionaryRef rw_bb26_host_make_nested_malformed_plist(int variant);
+bool rw_bb26_host_verify_nested_variant(CFTypeRef plist, int variant, int mode);
 }
 
 static inline void
@@ -170,16 +172,21 @@ static_assert(!std::is_copy_constructible<rw_cb_verify_scope>::value,
 	} while (0)
 
 static thread_local int g_tls_merge_mode = 0; /* 0=IMS+SMS, 1=IMS-only, 2=non-IMS, 3=nullptr */
+static thread_local int g_tls_nested_variant = -1; /* -1=classic mode; 0..5=Wave 13 nested/malformed variants */
 static thread_local int g_tls_verify_fail = 0;
 static std::atomic<uint32_t> g_mt_failures{0u};
 static std::atomic<uint32_t> g_mt_oom_unwinds{0u};
 static std::atomic<uint32_t> g_mt_rbtree_ops{0u};
+static std::atomic<uint32_t> g_mt_nested_ops{0u};
 
 static rw_cf_shared_dict
 orig_dictAfterMergingPlistsAtPath(const void *path, const void *files)
 {
 	(void)path;
 	(void)files;
+	if (g_tls_nested_variant >= 0) {
+		return rw_cf_shared_dict(rw_bb26_host_make_nested_malformed_plist(g_tls_nested_variant));
+	}
 	int mode = g_tls_merge_mode;
 	if (mode == 3) {
 		return rw_cf_shared_dict(nullptr);
@@ -198,14 +205,26 @@ orig_VerifyCarrierBundleSignatureForType(const void *path, uint64_t sig_type)
 		return false;
 	}
 	/* Model VerifyCarrierBundleSignature reading IMSConfig via CFPropertyListCreateWithStream */
-	CFDictionaryRef pl = rw_bb26_host_make_ims_plist(1, 1);
-	CFTypeRef ret = rw_bb26_patch_ims_config_plist(pl, "CFPropertyListCreateWithStream");
-	if (ret != pl || !rw_bb26_host_verify_unmodified(ret)) {
-		g_tls_verify_fail = 1;
+	if (g_tls_nested_variant >= 0) {
+		int var = g_tls_nested_variant;
+		CFDictionaryRef pl = rw_bb26_host_make_nested_malformed_plist(var);
+		CFTypeRef ret = rw_bb26_patch_ims_config_plist(pl, "CFPropertyListCreateWithStream");
+		if (ret != pl || !rw_bb26_host_verify_nested_variant(ret, var, 0)) {
+			g_tls_verify_fail = 1;
+			CFRelease(ret);
+			return false;
+		}
 		CFRelease(ret);
-		return false;
+	} else {
+		CFDictionaryRef pl = rw_bb26_host_make_ims_plist(1, 1);
+		CFTypeRef ret = rw_bb26_patch_ims_config_plist(pl, "CFPropertyListCreateWithStream");
+		if (ret != pl || !rw_bb26_host_verify_unmodified(ret)) {
+			g_tls_verify_fail = 1;
+			CFRelease(ret);
+			return false;
+		}
+		CFRelease(ret);
 	}
-	CFRelease(ret);
 	if (sig_type > 1uLL) {
 		return rw_VerifyCarrierBundleSignatureForType(path, sig_type - 1uLL);
 	}
@@ -224,11 +243,20 @@ orig_VerifyCarrierBundleSignature(const void *path, uint64_t sig_type, uint64_t 
 		return false;
 	}
 	/* Also prove dictAfterMergingPlistsAtPath called during verify leaves IMSConfig untouched */
-	g_tls_merge_mode = 0;
-	rw_cf_shared_dict merged = rw_dictAfterMergingPlistsAtPath(path, nullptr);
-	if (merged.p == nullptr || !rw_bb26_host_verify_unmodified(merged.p)) {
-		g_tls_verify_fail = 1;
-		return false;
+	if (g_tls_nested_variant >= 0) {
+		int var = g_tls_nested_variant;
+		rw_cf_shared_dict merged = rw_dictAfterMergingPlistsAtPath(path, nullptr);
+		if (merged.p == nullptr || !rw_bb26_host_verify_nested_variant(merged.p, var, 0)) {
+			g_tls_verify_fail = 1;
+			return false;
+		}
+	} else {
+		g_tls_merge_mode = 0;
+		rw_cf_shared_dict merged = rw_dictAfterMergingPlistsAtPath(path, nullptr);
+		if (merged.p == nullptr || !rw_bb26_host_verify_unmodified(merged.p)) {
+			g_tls_verify_fail = 1;
+			return false;
+		}
 	}
 	return true;
 }
@@ -240,6 +268,9 @@ enum mt_worker_role {
 	ROLE_GATE_TOGGLER = 3,
 	ROLE_OOM_MERGER = 4,
 	ROLE_RBTREE = 5,
+	ROLE_DEEP_VERIFIER = 6,
+	ROLE_NESTED_MERGER = 7,
+	ROLE_NESTED_OOM = 8,
 };
 
 struct mt_worker_cfg {
@@ -261,9 +292,11 @@ mt_worker_entry(void *arg)
 	};
 
 	rw_bb26_host_set_oom_after(-1);
+	g_tls_nested_variant = -1;
 
 	for (uint32_t i = 0u; i < cfg->iters; i++) {
 		if (cfg->role == ROLE_VERIFIER) {
+			g_tls_nested_variant = -1;
 			g_tls_verify_fail = 0;
 			uint64_t depth = 1uLL + static_cast<uint64_t>(next_u32() % 3u);
 			bool ok = (i & 1u) == 0u
@@ -273,6 +306,60 @@ mt_worker_entry(void *arg)
 				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
 				return nullptr;
 			}
+		} else if (cfg->role == ROLE_DEEP_VERIFIER) {
+			g_tls_verify_fail = 0;
+			int var = static_cast<int>(next_u32() % 6u);
+			uint64_t depth = 1uLL + static_cast<uint64_t>(next_u32() % 8u); /* 1..8 deep re-entrancy */
+			g_tls_nested_variant = var;
+			bool ok = (i & 1u) == 0u
+			    ? rw_VerifyCarrierBundleSignature(nullptr, depth, 1uLL)
+			    : rw_VerifyCarrierBundleSignatureForType(nullptr, depth);
+			g_tls_nested_variant = -1;
+			if (!ok || g_tls_verify_fail != 0 || rw_bb26_in_cb_verify()) {
+				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+				return nullptr;
+			}
+			g_mt_nested_ops.fetch_add(1u, std::memory_order_relaxed);
+		} else if (cfg->role == ROLE_NESTED_MERGER) {
+			if (rw_bb26_in_cb_verify()) {
+				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+				return nullptr;
+			}
+			int var = static_cast<int>(next_u32() % 6u);
+			g_tls_nested_variant = var;
+			rw_cf_shared_dict d = rw_dictAfterMergingPlistsAtPath(nullptr, nullptr);
+			g_tls_nested_variant = -1;
+			rw_cf_shared_dict moved(static_cast<rw_cf_shared_dict &&>(d));
+			if (d.p != nullptr || moved.p == nullptr ||
+			    !rw_bb26_host_verify_nested_variant(moved.p, var, 2)) {
+				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+				return nullptr;
+			}
+			g_mt_nested_ops.fetch_add(1u, std::memory_order_relaxed);
+		} else if (cfg->role == ROLE_NESTED_OOM) {
+			int var = static_cast<int>(next_u32() % 6u);
+			CFDictionaryRef raw_pl = rw_bb26_host_make_nested_malformed_plist(var);
+			rw_cf_shared_dict holder(raw_pl);
+			int fail_slot = static_cast<int>(next_u32() % 6u);
+			rw_bb26_host_set_oom_after(fail_slot);
+			holder.p = static_cast<CFDictionaryRef>(
+			    rw_bb26_patch_ims_config_plist(holder.p, "dictAfterMergingPlistsAtPath"));
+			rw_bb26_host_set_oom_after(-1);
+			if (holder.p == nullptr) {
+				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+				return nullptr;
+			}
+			if (holder.p == raw_pl) {
+				if (!rw_bb26_host_verify_nested_variant(holder.p, var, 0)) {
+					g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+					return nullptr;
+				}
+				g_mt_oom_unwinds.fetch_add(1u, std::memory_order_relaxed);
+			} else if (!rw_bb26_host_verify_nested_variant(holder.p, var, 2)) {
+				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
+				return nullptr;
+			}
+			g_mt_nested_ops.fetch_add(1u, std::memory_order_relaxed);
 		} else if (cfg->role == ROLE_STRICT_MERGER) {
 			if (rw_bb26_in_cb_verify()) {
 				g_mt_failures.fetch_add(1u, std::memory_order_relaxed);
@@ -425,8 +512,9 @@ main(void)
 		CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
 	}
 
-	/* CXX-3: Nested RAII rw_cb_verify_scope depth 1..4 unwinds cleanly and re-enables patching */
-	for (uint64_t depth = 1uLL; depth <= 4uLL; depth++) {
+	/* CXX-3: Nested RAII rw_cb_verify_scope depth 1..8 across classic + all 6 malformed/deep-nested variants */
+	for (uint64_t depth = 1uLL; depth <= 8uLL; depth++) {
+		g_tls_nested_variant = -1;
 		g_tls_verify_fail = 0;
 		CXX_ASSERT(!rw_bb26_in_cb_verify());
 		CXX_ASSERT(rw_VerifyCarrierBundleSignature(nullptr, depth, 2uLL));
@@ -440,6 +528,21 @@ main(void)
 			CXX_ASSERT(after.p != nullptr && rw_bb26_host_verify_patched(after.p, 1, 1));
 		}
 		CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+
+		/* Wave 13: also prove depth 1..8 verify re-entrancy + post-unwind patching on all 6 malformed/nested variants */
+		for (int var = 0; var < 6; var++) {
+			g_tls_nested_variant = var;
+			g_tls_verify_fail = 0;
+			CXX_ASSERT(rw_VerifyCarrierBundleSignature(nullptr, depth, 2uLL));
+			CXX_ASSERT(g_tls_verify_fail == 0 && !rw_bb26_in_cb_verify());
+			CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+			{
+				rw_cf_shared_dict patched = rw_dictAfterMergingPlistsAtPath(nullptr, nullptr);
+				CXX_ASSERT(patched.p != nullptr && rw_bb26_host_verify_nested_variant(patched.p, var, 1));
+			}
+			g_tls_nested_variant = -1;
+			CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+		}
 	}
 
 	/* CXX-4a: 12-thread strict-oracle stress (6 Verifiers + 6 Mergers x 2,500 = 30,000 concurrent ops) */
@@ -502,15 +605,52 @@ main(void)
 	CXX_ASSERT(!rw_bb26_in_cb_verify());
 	CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
 
+	uint32_t oom_phase4b = g_mt_oom_unwinds.load(std::memory_order_acquire);
+	uint32_t rbt_phase4b = g_mt_rbtree_ops.load(std::memory_order_acquire);
+	CXX_ASSERT(oom_phase4b >= 1000u && rbt_phase4b == 2500u);
+
+	/* CXX-6 (Wave 13): 16-thread Deep-Nested 1..8-Level Re-entrancy + Malformed CarrierBundle Storm (30,000 ops) */
+	g_mt_failures.store(0u, std::memory_order_relaxed);
+	g_mt_nested_ops.store(0u, std::memory_order_relaxed);
+	{
+		pthread_t threads[16];
+		mt_worker_cfg cfgs[16];
+		for (uint32_t t = 0u; t < 16u; t++) {
+			cfgs[t].tid = 200u + t;
+			if (t < 4u) {
+				cfgs[t].role = ROLE_DEEP_VERIFIER;
+			} else if (t < 10u) {
+				cfgs[t].role = ROLE_NESTED_MERGER;
+			} else if (t < 12u) {
+				cfgs[t].role = ROLE_NESTED_OOM;
+			} else if (t < 14u) {
+				cfgs[t].role = ROLE_GATE_TOGGLER;
+			} else {
+				cfgs[t].role = ROLE_RBTREE;
+			}
+			cfgs[t].iters = 1875u; /* 16 x 1875 = 30,000 ops -> 80,000 total C++17 concurrent ops */
+			CXX_ASSERT(pthread_create(&threads[t], nullptr, mt_worker_entry, &cfgs[t]) == 0);
+		}
+		for (uint32_t t = 0u; t < 16u; t++) {
+			CXX_ASSERT(pthread_join(threads[t], nullptr) == 0);
+		}
+	}
+	rw_bb26_host_set_gates(1, 1);
+	rw_bb26_host_set_oom_after(-1);
+	CXX_ASSERT(g_mt_failures.load(std::memory_order_acquire) == 0u);
+	CXX_ASSERT(!rw_bb26_in_cb_verify());
+	CXX_ASSERT(rw_bb26_host_live_cf_objs() == 0);
+
 	uint32_t ims_cnt = 0u, sms_cnt = 0u, bypass_cnt = 0u;
 	rw_bb26_host_get_counters(&ims_cnt, &sms_cnt, &bypass_cnt);
 	uint32_t oom_cnt = g_mt_oom_unwinds.load(std::memory_order_acquire);
 	uint32_t rbt_cnt = g_mt_rbtree_ops.load(std::memory_order_acquire);
-	CXX_ASSERT(oom_cnt >= 1000u && rbt_cnt == 2500u);
+	uint32_t nested_cnt = g_mt_nested_ops.load(std::memory_order_acquire);
+	CXX_ASSERT(oom_cnt >= 2000u && rbt_cnt == 6250u && nested_cnt == 22500u);
 
 	std::printf(
-	    "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos stress (5/5 suites, up to 16 threads, 50000 concurrent ops, ims=%u sms=%u verify_bypass=%u oom_unwind=%u rbtree=%u, 0 leaks, ASan+LSan+UBSan clean)\n",
-	    ims_cnt, sms_cnt, bypass_cnt, oom_cnt, rbt_cnt);
+	    "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy stress (6/6 suites, up to 16 threads, depth 1..8, 80000 concurrent ops, ims=%u sms=%u verify_bypass=%u oom_unwind=%u rbtree=%u nested=%u, 0 leaks, ASan+LSan+UBSan clean)\n",
+	    ims_cnt, sms_cnt, bypass_cnt, oom_cnt, rbt_cnt, nested_cnt);
 	return 0;
 }
 #endif /* RW_BB26_HOST_TEST */
