@@ -571,7 +571,7 @@ def test_inject_bb26_host_and_arm64e(
             env=host_env,
         )
         res = run_cmd([str(host_bin_exe)], env=host_env)
-        assert "[PASS] inject_bb26 host unit tests (all 14 suites" in res.stdout, res.stdout
+        assert "[PASS] inject_bb26 host unit tests (all 18 suites, 50000 fuzz steps" in res.stdout, res.stdout
 
     # 5b. Authoritative arm64e dylib build + tapi-tbd v4 stubs + x8 sret disasm + chained-fixups + codesign audit
     dylib_info = mcc.build_inject_bb26(repo_root, out_dir, host_bin=host_bin, ios_sdk=ios_sdk)
@@ -599,7 +599,7 @@ def test_inject_bb26_host_and_arm64e(
     assert mcc.sha256_bytes((out_dir / "libredwood26_bb.dylib").read_bytes()) == dylib_info["sha256"]
 
     print(
-        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (14/14) + arm64e dylib build/sign/audit OK "
+        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (18/18, 50000 fuzz steps) + arm64e dylib build/sign/audit OK "
         f"({dylib_info['size']} B, 7 interpose / 112 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info
@@ -616,7 +616,7 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     vmod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vmod)
 
-    # 6a. CLI --offline-fixture all (4 healthy profiles + 7 negative tamper guards)
+    # 6a. CLI --offline-fixture all (5 healthy profiles incl. live-v58-wave6-com7 + 8 negative tamper guards)
     out_json = work_dir / "bb_userland_verify_offline.json"
     proc = run_cmd([sys.executable, str(vscript), "--offline-fixture", "all", "--json-out", str(out_json)])
     verdict = json.loads(proc.stdout)
@@ -624,11 +624,19 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     assert verdict["verdict"] == "PASS"
     assert verdict["readonly"] is True
     assert verdict["checks_failed"] == 0
-    assert len(verdict["profiles"]) == 4
+    assert len(verdict["profiles"]) == 5 and "live-v58-wave6-com7" in verdict["profiles"]
     assert all(v == "CAUGHT" for v in verdict["negative_guards"].values())
     assert len(verdict["negative_guards"]) == 8
     assert verdict["zero_pii_ok"] is True
     assert json.loads(out_json.read_text(encoding="utf-8")) == verdict
+
+    # Verify desensitized live v58-wave6 COM7 replay fixture (18/18 PASS, pid=30, wave9_readiness)
+    p_w6 = run_cmd([sys.executable, str(vscript), "--offline-fixture", "live-v58-wave6-com7"])
+    v_w6 = json.loads(p_w6.stdout)
+    assert v_w6["verdict"] == "PASS" and v_w6["checks_passed"] == 18 and v_w6["checks_failed"] == 0
+    assert v_w6["parsed"]["log"]["init"]["pid"] == 30
+    assert v_w6["parsed"]["processes"]["commcenter_pids"] == [30]
+    assert v_w6["parsed"]["wave9_readiness"]["all_wave6789_aligned"] is True
 
     # 6b. CLI --stdin combined bundle (with section headers + headerless)
     log_t, ps_t, crash_t, ba_t, prof = vmod._make_fixture("volte-active")
@@ -938,14 +946,15 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     srl_verdict = json.loads(p_srl.stdout)
     assert srl_verdict["schema"] == "nx789j.bb_userland.serial.v1"
     assert srl_verdict["verdict"] == "PASS" and srl_verdict["zero_pii_ok"] is True
-    assert len(srl_verdict["scenarios"]) == 2 and len(srl_verdict["negative_guards"]) == 4
+    assert len(srl_verdict["scenarios"]) == 3 and "serial-v58-wave6-live" in srl_verdict["scenarios"]
+    assert len(srl_verdict["negative_guards"]) == 4
     assert all(v == "CAUGHT" for v in srl_verdict["negative_guards"].values())
 
     f_serial = work_dir / "com6_boot_clean.log"
-    f_serial.write_text(vmod._make_serial_fixture("serial-boot-clean"), encoding="utf-8")
+    f_serial.write_text(vmod._make_serial_fixture("serial-v58-wave6-live"), encoding="utf-8")
     p_srl_f = run_cmd([sys.executable, str(vscript), "--serial-log", str(f_serial)])
     v_srl_f = json.loads(p_srl_f.stdout)
-    assert v_srl_f["schema"] == "nx789j.bb_userland.serial.v1" and v_srl_f["verdict"] == "PASS"
+    assert v_srl_f["schema"] == "nx789j.bb_userland.serial.v1" and v_srl_f["verdict"] == "PASS" and v_srl_f["zero_pii_ok"] is True
 
     f_serial_pii = work_dir / "com6_boot_pii.log"
     f_serial_pii.write_text(vmod._make_serial_fixture("serial-fault-pii"), encoding="utf-8")
@@ -966,8 +975,38 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     diff_verdict = json.loads(p_diff.stdout)
     assert diff_verdict["schema"] == "nx789j.bb_userland.diff.v1"
     assert diff_verdict["verdict"] == "PASS" and diff_verdict["regression"] is False
-    assert len(diff_verdict["profiles"]) == 2 and len(diff_verdict["negative_guards"]) == 5
+    assert len(diff_verdict["profiles"]) == 3 and "diff-live-v58-w6-to-w7" in diff_verdict["profiles"]
+    assert len(diff_verdict["negative_guards"]) == 5
     assert all(v == "CAUGHT" for v in diff_verdict["negative_guards"].values())
+
+    # Verify --com7-retries transient recovery (attempt 1 empty -> attempt 2 succeeds) & invalid bounds rejection
+    retry_state = {"calls": 0}
+    retry_sleeps: list[float] = []
+    w6_log, w6_ps, w6_cr, w6_ba, _ = vmod._make_fixture("live-v58-wave6-com7")
+    def flaky_transport(cmd: str) -> str:
+        retry_state["calls"] += 1
+        if retry_state["calls"] <= 4:
+            return ""
+        if cmd == vmod.READONLY_LOG_CMD:
+            return w6_log
+        if cmd == vmod.READONLY_PS_CMD:
+            return w6_ps
+        if cmd == vmod.READONLY_CRASH_CMD:
+            return w6_cr
+        if cmd == vmod.READONLY_BOOTARGS_CMD:
+            return w6_ba
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+    v_retry = vmod.run_com7_live(
+        "COM7", None, "boot-ready", 10,
+        transport_fn=flaky_transport, retries=2, sleep_fn=retry_sleeps.append,
+    )
+    assert v_retry["verdict"] == "PASS" and v_retry["checks_passed"] == 18 and retry_sleeps == [0.25]
+    for bad_r in (0, 6):
+        try:
+            vmod.run_com7_live("COM7", None, "boot-ready", 10, transport_fn=flaky_transport, retries=bad_r)
+            raise AssertionError(f"Expected ValueError for retries={bad_r}")
+        except ValueError:
+            pass
 
     b_ok, c_imp = vmod._make_diff_fixture("diff-improved")
     f_base = work_dir / "diff_base.json"
@@ -1006,7 +1045,7 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     htxt = p_help.stdout + "\n" + p_help.stderr
     for req_tok in (
         "--offline-fixture", "series-all", "serial-all", "diff-all",
-        "--serial-log", "--compare", "--com7", "--com7-series", "--interval-ms",
+        "--serial-log", "--compare", "--com7", "--com7-series", "--com7-retries", "--interval-ms",
         "--hot-py", "--timeout", "--report-html", "--report-md",
     ):
         assert req_tok in htxt, f"Missing fleet_dashboard discovery token in --help (COLUMNS=80): {req_tok}\n{htxt}"
@@ -1016,7 +1055,7 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
 
     print(
         f"[PASS] 6. verify_bb_userland_live.py host gates OK "
-        f"(4/2/2/2 healthy, 8/4/4/5 negative guards, series/serial/compare-rc2/HTML+SVG+MD/XSS/fleet-discovery, "
+        f"(5/2/3/3 healthy incl. live-v58-wave6, 8/4/4/5 negative guards, series/serial/compare-rc2/retries/HTML+SVG+MD/XSS/fleet-discovery, "
         f"schemas=verify+series+serial+diff.v1)"
     )
 

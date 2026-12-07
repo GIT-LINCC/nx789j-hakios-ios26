@@ -536,7 +536,7 @@ rw_bb26_should_use_ap_media_stack_decide(bool active, bool is_wifi, bool is_ap_o
 static bool
 rw_bb26_decode_adrp_reg(uint64_t pc, uint32_t insn, uint32_t expected_rd, uint64_t *out_page)
 {
-	if (out_page == NULL || expected_rd > 30u) {
+	if (out_page == NULL || expected_rd > 30u || pc == 0u || (pc & 3u) != 0u) {
 		return false;
 	}
 	/* ADRP: op=1 (bit 31), bits[28:24]=10000 -> (insn & 0x9F000000) == 0x90000000, Rd == expected_rd */
@@ -548,8 +548,19 @@ rw_bb26_decode_adrp_reg(uint64_t pc, uint32_t insn, uint32_t expected_rd, uint64
 	uint32_t imm21 = (immhi << 2) | immlo;
 	int64_t simm = (imm21 & (1u << 20)) != 0u ? (int64_t)((uint64_t)imm21 | ~0x1FFFFFuLL) : (int64_t)imm21;
 	uint64_t base_page = pc & ~0xFFFuLL;
-	uint64_t delta = (uint64_t)simm * 4096uLL;
-	*out_page = base_page + delta;
+	if (simm < 0) {
+		uint64_t mag = (uint64_t)(-simm) * 4096uLL;
+		if (mag > base_page) {
+			return false;
+		}
+		*out_page = base_page - mag;
+	} else {
+		uint64_t mag = (uint64_t)simm * 4096uLL;
+		if (mag > UINT64_MAX - base_page) {
+			return false;
+		}
+		*out_page = base_page + mag;
+	}
 	return true;
 }
 
@@ -571,8 +582,20 @@ rw_bb26_decode_bl_target(uint64_t pc, uint32_t insn, uint64_t *out_target)
 	}
 	uint32_t imm26 = insn & 0x03FFFFFFu;
 	int64_t simm = (imm26 & (1u << 25)) != 0u ? (int64_t)((uint64_t)imm26 | ~0x03FFFFFFuLL) : (int64_t)imm26;
-	uint64_t delta = (uint64_t)simm * 4uLL;
-	uint64_t target = pc + delta;
+	uint64_t target;
+	if (simm < 0) {
+		uint64_t mag = (uint64_t)(-simm) * 4uLL;
+		if (mag > pc) {
+			return false;
+		}
+		target = pc - mag;
+	} else {
+		uint64_t mag = (uint64_t)simm * 4uLL;
+		if (mag > UINT64_MAX - pc) {
+			return false;
+		}
+		target = pc + mag;
+	}
 	if (target == 0u || (target & 3u) != 0u) {
 		return false;
 	}
@@ -600,7 +623,9 @@ rw_bb26_decode_cap_bool_cache(uint64_t fn_pc, const uint32_t insns[RW_BB26_CAP_P
 	uint64_t flag_addr;
 	uint64_t span;
 
-	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out == NULL) {
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u ||
+	    fn_pc > UINT64_MAX - (RW_BB26_CAP_PROLOGUE_INSNS * 4uLL) ||
+	    insns == NULL || out == NULL) {
 		return false;
 	}
 
@@ -642,6 +667,9 @@ rw_bb26_decode_cap_bool_cache(uint64_t fn_pc, const uint32_t insns[RW_BB26_CAP_P
 		return false;
 	}
 
+	if (guard_off > UINT64_MAX - guard_page || flag_off > UINT64_MAX - flag_page) {
+		return false;
+	}
 	guard_addr = guard_page + guard_off;
 	flag_addr = flag_page + flag_off;
 	if (guard_addr == 0u || flag_addr == 0u || guard_addr == flag_addr) {
@@ -699,7 +727,9 @@ rw_bb26_decode_cap_framed_scalar_cache(uint64_t fn_pc, const uint32_t insns[RW_B
 	uint32_t val_off;
 	uint8_t width;
 
-	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out == NULL) {
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u ||
+	    fn_pc > UINT64_MAX - (RW_BB26_CAP_FRAMED_INSNS * 4uLL) ||
+	    insns == NULL || out == NULL) {
 		return false;
 	}
 	if (insns[0] != 0xD503237Fu || insns[1] != 0xA9BE4FF4u ||
@@ -742,6 +772,9 @@ rw_bb26_decode_cap_framed_scalar_cache(uint64_t fn_pc, const uint32_t insns[RW_B
 		return false;
 	}
 
+	if (guard_off > UINT64_MAX - guard_page || val_off > UINT64_MAX - val_page) {
+		return false;
+	}
 	guard_addr = guard_page + guard_off;
 	val_addr = val_page + val_off;
 	if (guard_addr == 0u || val_addr == 0u || guard_addr == val_addr) {
@@ -800,7 +833,9 @@ rw_bb26_decode_ff_env_flag(uint64_t fn_pc, const uint32_t insns[RW_BB26_FF_PROLO
 	uint64_t once_addr;
 	uint64_t flag_addr;
 
-	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out == NULL) {
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u ||
+	    fn_pc > UINT64_MAX - (RW_BB26_FF_PROLOGUE_INSNS * 4uLL) ||
+	    insns == NULL || out == NULL) {
 		return false;
 	}
 	/* [0..8] exact pacibsp + stack frame + x20/x21 saves */
@@ -857,6 +892,9 @@ rw_bb26_decode_ff_env_flag(uint64_t fn_pc, const uint32_t insns[RW_BB26_FF_PROLO
 
 	uint32_t once_off = ((insns[14] >> 10) & 0xFFFu) * 8u;
 	uint32_t flag_off = (insns[20] >> 10) & 0xFFFu;
+	if (once_off > UINT64_MAX - once_page || flag_off > UINT64_MAX - flag_page) {
+		return false;
+	}
 	once_addr = once_page + once_off;
 	flag_addr = flag_page + flag_off;
 	if (once_addr == 0u || flag_addr == 0u || (once_addr & 7u) != 0u ||
@@ -877,7 +915,9 @@ static bool
 rw_bb26_decode_ipt_call_on_queue_bl(uint64_t fn_pc, const uint32_t insns[RW_BB26_IPT_CALL_QUEUE_INSNS],
     uint64_t *out_get_queue_pc)
 {
-	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out_get_queue_pc == NULL) {
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u ||
+	    fn_pc > UINT64_MAX - (RW_BB26_IPT_CALL_QUEUE_INSNS * 4uLL) ||
+	    insns == NULL || out_get_queue_pc == NULL) {
 		return false;
 	}
 	if (insns[0] != 0xD503237Fu || insns[1] != 0xD100C3FFu ||
@@ -899,7 +939,9 @@ rw_bb26_decode_ipt_get_queue_slot(uint64_t fn_pc, const uint32_t insns[RW_BB26_I
 {
 	uint64_t page = 0;
 
-	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out_queue_slot == NULL) {
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u ||
+	    fn_pc > UINT64_MAX - (RW_BB26_IPT_GET_QUEUE_INSNS * 4uLL) ||
+	    insns == NULL || out_queue_slot == NULL) {
 		return false;
 	}
 	if (insns[0] != 0xD503237Fu || insns[1] != 0xA9BD57F6u ||
@@ -928,7 +970,11 @@ rw_bb26_decode_ipt_get_queue_slot(uint64_t fn_pc, const uint32_t insns[RW_BB26_I
 		return false;
 	}
 
-	uint64_t slot = page + (uint64_t)(((insns[7] >> 10) & 0xFFFu) * 8u);
+	uint64_t slot_off = (uint64_t)(((insns[7] >> 10) & 0xFFFu) * 8u);
+	if (slot_off > UINT64_MAX - page) {
+		return false;
+	}
+	uint64_t slot = page + slot_off;
 	if (slot == 0u || (slot & 7u) != 0u) {
 		return false;
 	}
@@ -944,7 +990,9 @@ static bool
 rw_bb26_decode_ipt_send_status_bl(uint64_t fn_pc, const uint32_t insns[RW_BB26_IPT_SEND_STATUS_INSNS],
     uint64_t *out_instance_pc)
 {
-	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out_instance_pc == NULL) {
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u ||
+	    fn_pc > UINT64_MAX - (RW_BB26_IPT_SEND_STATUS_INSNS * 4uLL) ||
+	    insns == NULL || out_instance_pc == NULL) {
 		return false;
 	}
 	if (insns[0] != 0xD503237Fu || insns[1] != 0xD10283FFu ||
@@ -969,7 +1017,9 @@ rw_bb26_decode_ipt_instance_slot(uint64_t fn_pc, const uint32_t insns[RW_BB26_IP
 {
 	uint64_t page = 0;
 
-	if (fn_pc == 0u || (fn_pc & 3u) != 0u || insns == NULL || out_mgr_slot == NULL) {
+	if (fn_pc == 0u || (fn_pc & 3u) != 0u ||
+	    fn_pc > UINT64_MAX - (RW_BB26_IPT_INSTANCE_INSNS * 4uLL) ||
+	    insns == NULL || out_mgr_slot == NULL) {
 		return false;
 	}
 	if (insns[0] != 0xD503237Fu || insns[1] != 0xD10103FFu ||
@@ -994,7 +1044,11 @@ rw_bb26_decode_ipt_instance_slot(uint64_t fn_pc, const uint32_t insns[RW_BB26_IP
 		return false;
 	}
 
-	uint64_t slot = page + (uint64_t)(((insns[7] >> 10) & 0xFFFu) * 8u);
+	uint64_t slot_off = (uint64_t)(((insns[7] >> 10) & 0xFFFu) * 8u);
+	if (slot_off > UINT64_MAX - page) {
+		return false;
+	}
+	uint64_t slot = page + slot_off;
 	if (slot == 0u || (slot & 7u) != 0u) {
 		return false;
 	}
@@ -1116,8 +1170,9 @@ rw_bb26_alias_rtp_controllers_raw(rw_bb26_ctrl_map_t *map, void (*release_fn)(vo
 	}
 
 	/* libc++ __shared_owners_ is 0-based (0 == 1 strong owner, < 0 == expired/corrupt) */
-	if (__atomic_load_n(&ap_cntrl->shared_owners, __ATOMIC_ACQUIRE) < 0 ||
-	    __atomic_load_n(&bb_cntrl->shared_owners, __ATOMIC_ACQUIRE) < 0) {
+	int64_t ap_owners = __atomic_load_n(&ap_cntrl->shared_owners, __ATOMIC_ACQUIRE);
+	int64_t bb_owners = __atomic_load_n(&bb_cntrl->shared_owners, __ATOMIC_ACQUIRE);
+	if (ap_owners < 0 || ap_owners == INT64_MAX || bb_owners < 0) {
 		if (out != NULL) {
 			out->status = RW_BB26_ALIAS_INVALID_LAYOUT;
 		}
@@ -1216,6 +1271,7 @@ struct mock_cf_obj {
 };
 
 static int g_mock_cf_live_objs;
+static int g_mock_cf_fail_after = -1; /* <0 disables host OOM fault injection; 0 fails next alloc */
 static struct mock_cf_obj g_mock_true = { MOCK_CF_TYPE_BOOL, 1, true, NULL, true, NULL, 0, 0 };
 static struct mock_cf_obj g_mock_false = { MOCK_CF_TYPE_BOOL, 1, true, NULL, false, NULL, 0, 0 };
 static const int kCFTypeDictionaryKeyCallBacks = 1;
@@ -1313,6 +1369,13 @@ CFDictionaryCreateMutable(CFAllocatorRef alloc, CFIndex capacity, const void *kc
 	(void)capacity;
 	(void)kcb;
 	(void)vcb;
+	if (g_mock_cf_fail_after >= 0) {
+		if (g_mock_cf_fail_after == 0) {
+			g_mock_cf_fail_after = -1;
+			return NULL;
+		}
+		g_mock_cf_fail_after--;
+	}
 	struct mock_cf_obj *d = (struct mock_cf_obj *)calloc(1, sizeof(*d));
 	if (d == NULL) {
 		return NULL;
@@ -2191,6 +2254,894 @@ mock_release_shared(void *cntrl_void)
 	g_mock_release_calls++;
 	g_mock_released_ptr = cntrl_void;
 	(void)__atomic_fetch_sub(&c->shared_owners, 1, __ATOMIC_ACQ_REL);
+}
+
+/* Deterministic SplitMix64 PRNG for 50,000-step Wave 10 host ASan+LSan+UBSan fuzz suites */
+static uint64_t
+fuzz_next_u64(uint64_t *state)
+{
+	uint64_t z = (*state += 0x9E3779B97F4A7C15uLL);
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9uLL;
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EBuLL;
+	return z ^ (z >> 31);
+}
+
+static uint32_t
+fuzz_next_u32(uint64_t *state)
+{
+	return (uint32_t)(fuzz_next_u64(state) >> 32);
+}
+
+static uint32_t
+fuzz_encode_adrp(uint32_t rd, int32_t page_delta)
+{
+	uint32_t imm21 = (uint32_t)page_delta & 0x1FFFFFu;
+	uint32_t immlo = imm21 & 0x3u;
+	uint32_t immhi = (imm21 >> 2) & 0x7FFFFu;
+	return 0x90000000u | (immlo << 29) | (immhi << 5) | (rd & 0x1Fu);
+}
+
+static uint32_t
+fuzz_encode_bl(int32_t insn_delta)
+{
+	uint32_t imm26 = (uint32_t)insn_delta & 0x03FFFFFFu;
+	return 0x94000000u | imm26;
+}
+
+/* Suite 15 (20,000 steps): ARM64 ADRP/BL + all 7 prologue decoders (23G90 mutations, valid round-trip, wraparound) */
+static int
+fuzz_suite15_arm64_decoders(uint64_t *rng, uint32_t *out_steps)
+{
+	const uint32_t real_bools[3][RW_BB26_CAP_PROLOGUE_INSNS] = {
+		{ 0xf00f9468u, 0x91158108u, 0x38bfc108u, 0x36000088u, 0xf00f9468u, 0x39532900u, 0xd65f03c0u },
+		{ 0xd00f9468u, 0x9115a108u, 0x38bfc108u, 0x36000088u, 0xd00f9468u, 0x39532d00u, 0xd65f03c0u },
+		{ 0xd00f9468u, 0x91164108u, 0x38bfc108u, 0x36000088u, 0xd00f9468u, 0x39533900u, 0xd65f03c0u },
+	};
+	const uint64_t real_bool_pcs[3] = { 0x1cde1bfacuLL, 0x1cde1c004uLL, 0x1cde1c300uLL };
+
+	const uint32_t real_framed[6][RW_BB26_CAP_FRAMED_INSNS] = {
+		{ 0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0x900f93e8u, 0x91118108u, 0x38bfc108u, 0x360000c8u, 0xf00f93c8u, 0xb94f9500u, 0xa9417bfdu, 0xa8c24ff4u, 0xd65f0fffu },
+		{ 0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0xd00f9408u, 0x9105e108u, 0x38bfc108u, 0x360000c8u, 0xd00f9408u, 0xf940b900u, 0xa9417bfdu, 0xa8c24ff4u, 0xd65f0fffu },
+		{ 0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0xf00f94a8u, 0x91282108u, 0x38bfc108u, 0x360000c8u, 0xf00f94a8u, 0xb9498900u, 0xa9417bfdu, 0xa8c24ff4u, 0xd65f0fffu },
+		{ 0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0xf00f93c8u, 0x91158108u, 0x38bfc108u, 0x360000c8u, 0xd00f93c8u, 0x397c7500u, 0xa9417bfdu, 0xa8c24ff4u, 0xd65f0fffu },
+		{ 0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0xf00f94a8u, 0x910a2108u, 0x38bfc108u, 0x360000c8u, 0xf00f94a8u, 0xf9414100u, 0xa9417bfdu, 0xa8c24ff4u, 0xd65f0fffu },
+		{ 0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0x900f93e8u, 0x91130108u, 0x38bfc108u, 0x360000c8u, 0xf00f93c8u, 0x397c2900u, 0xa9417bfdu, 0xa8c24ff4u, 0xd65f0fffu },
+	};
+	const uint64_t real_framed_pcs[6] = {
+		0x1cde2f210uLL, 0x1cde294fcuLL, 0x1cde144e4uLL,
+		0x1cde305a4uLL, 0x1cde14468uLL, 0x1cde2f738uLL
+	};
+
+	const uint32_t real_ff[RW_BB26_FF_PROLOGUE_INSNS] = {
+		0xd503237fu, 0xd101c3ffu, 0xa9035ff8u, 0xa90457f6u,
+		0xa9054ff4u, 0xa9067bfdu, 0x910183fdu, 0xaa0103f4u,
+		0xaa0003f5u, 0xf022a828u, 0xf9424108u, 0xf9400108u,
+		0xf90017e8u, 0xf026cb08u, 0xf9436d08u, 0xb100051fu,
+		0x54003c21u, 0x940001e3u, 0xb40039a0u, 0xf026cb08u,
+		0x395b4108u, 0x37003948u
+	};
+	const uint32_t real_callq[RW_BB26_IPT_CALL_QUEUE_INSNS] = {
+		0xd503237fu, 0xd100c3ffu, 0xa9014ff4u, 0xa9027bfdu,
+		0x910083fdu, 0xaa0003f4u, 0x910023e8u, 0x94000013u
+	};
+	const uint32_t real_getq[RW_BB26_IPT_GET_QUEUE_INSNS] = {
+		0xd503237fu, 0xa9bd57f6u, 0xa9014ff4u, 0xa9027bfdu,
+		0x910083fdu, 0xaa0803f3u, 0xf039a995u, 0xf94532b4u,
+		0xb4000074u, 0xf9000274u
+	};
+	const uint32_t real_sendst[RW_BB26_IPT_SEND_STATUS_INSNS] = {
+		0xd503237fu, 0xd10283ffu, 0xa90757f6u, 0xa9084ff4u,
+		0xa9097bfdu, 0x910243fdu, 0xaa0403f5u, 0xaa0303f6u,
+		0xaa0203f3u, 0xaa0103f4u, 0xb81d83a2u, 0xd10103a8u,
+		0x97fcd964u, 0xf85c03a0u
+	};
+	const uint32_t real_inst[RW_BB26_IPT_INSTANCE_INSNS] = {
+		0xd503237fu, 0xd10103ffu, 0xa9024ff4u, 0xa9037bfdu,
+		0x9100c3fdu, 0xaa0803f3u, 0xf039a994u, 0xf9452288u,
+		0xb5000248u
+	};
+
+	uint32_t steps = 0u;
+	uint32_t valid_ok = 0u;
+	uint32_t rejected_malformed = 0u;
+	uint32_t rejected_wrap = 0u;
+
+	/* 15a. 5,000 steps: ADRP + BL instruction decoders (valid round-trip, random, misaligned, wraparound) */
+	for (uint32_t i = 0u; i < 5000u; i++) {
+		steps++;
+		uint32_t mode = i % 5u;
+		uint64_t out_v = 0uLL;
+		if (mode == 0u) {
+			/* Valid ADRP round-trip */
+			uint32_t rd = fuzz_next_u32(rng) % 31u;
+			uint64_t pc = (0x100000000uLL + ((uint64_t)fuzz_next_u32(rng) << 2)) & ~3uLL;
+			int32_t delta = (int32_t)(fuzz_next_u32(rng) % 1000001u) - 500000;
+			uint32_t insn = fuzz_encode_adrp(rd, delta);
+			ASSERT_TRUE(rw_bb26_decode_adrp_reg(pc, insn, rd, &out_v));
+			uint64_t exp = (pc & ~0xFFFuLL) + (uint64_t)((int64_t)delta * 4096LL);
+			ASSERT_TRUE(out_v == exp);
+			valid_ok++;
+		} else if (mode == 1u) {
+			/* Valid BL round-trip */
+			uint64_t pc = (0x200000000uLL + ((uint64_t)fuzz_next_u32(rng) << 2)) & ~3uLL;
+			int32_t delta = (int32_t)(fuzz_next_u32(rng) % 4000001u) - 2000000;
+			uint32_t insn = fuzz_encode_bl(delta);
+			ASSERT_TRUE(rw_bb26_decode_bl_target(pc, insn, &out_v));
+			uint64_t exp = pc + (uint64_t)((int64_t)delta * 4LL);
+			ASSERT_TRUE(out_v == exp && (out_v & 3u) == 0u);
+			valid_ok++;
+		} else if (mode == 2u) {
+			/* Wraparound underflow/overflow traps for ADRP & BL */
+			if ((i & 1u) == 0u) {
+				uint32_t under_adrp = fuzz_encode_adrp(8u, -4);
+				ASSERT_TRUE(!rw_bb26_decode_adrp_reg(0x1000uLL, under_adrp, 8u, &out_v));
+				uint32_t over_adrp = fuzz_encode_adrp(8u, 4);
+				ASSERT_TRUE(!rw_bb26_decode_adrp_reg(UINT64_MAX - 0xFFFuLL - 3uLL, over_adrp, 8u, &out_v));
+				rejected_wrap += 2u;
+			} else {
+				uint32_t under_bl = fuzz_encode_bl(-64);
+				ASSERT_TRUE(!rw_bb26_decode_bl_target(0x40uLL, under_bl, &out_v));
+				uint32_t over_bl = fuzz_encode_bl(64);
+				ASSERT_TRUE(!rw_bb26_decode_bl_target(UINT64_MAX - 0x3FuLL, over_bl, &out_v));
+				rejected_wrap += 2u;
+			}
+		} else if (mode == 3u) {
+			/* Misaligned / null / out-of-range Rd traps */
+			uint32_t insn = fuzz_encode_adrp(8u, 1);
+			ASSERT_TRUE(!rw_bb26_decode_adrp_reg(0uLL, insn, 8u, &out_v));
+			ASSERT_TRUE(!rw_bb26_decode_adrp_reg(0x100000001uLL, insn, 8u, &out_v));
+			ASSERT_TRUE(!rw_bb26_decode_adrp_reg(0x100000000uLL, insn, 31u, &out_v));
+			ASSERT_TRUE(!rw_bb26_decode_bl_target(0x100000002uLL, fuzz_encode_bl(4), &out_v));
+			rejected_malformed += 4u;
+		} else {
+			/* Pure random word stress */
+			uint64_t pc = fuzz_next_u64(rng);
+			uint32_t insn = fuzz_next_u32(rng);
+			uint32_t rd = fuzz_next_u32(rng) % 35u;
+			if (rw_bb26_decode_adrp_reg(pc, insn, rd, &out_v)) {
+				ASSERT_TRUE(rd <= 30u && pc != 0u && (pc & 3u) == 0u && (out_v & 0xFFFuLL) == 0u);
+			} else {
+				rejected_malformed++;
+			}
+			if (rw_bb26_decode_bl_target(pc, insn, &out_v)) {
+				ASSERT_TRUE(pc != 0u && (pc & 3u) == 0u && out_v != 0u && (out_v & 3u) == 0u);
+			} else {
+				rejected_malformed++;
+			}
+		}
+	}
+
+	/* 15b. 5,000 steps: rw_bb26_decode_cap_bool_cache (7-word bool prologue) */
+	for (uint32_t i = 0u; i < 5000u; i++) {
+		steps++;
+		uint32_t buf[RW_BB26_CAP_PROLOGUE_INSNS];
+		rw_bb26_cap_cache_t out;
+		uint32_t mode = i % 4u;
+		if (mode == 0u) {
+			/* Pure random words */
+			for (size_t k = 0; k < RW_BB26_CAP_PROLOGUE_INSNS; k++) {
+				buf[k] = fuzz_next_u32(rng);
+			}
+			uint64_t pc = (0x100000000uLL + ((uint64_t)fuzz_next_u32(rng) << 2));
+			if (rw_bb26_decode_cap_bool_cache(pc, buf, &out)) {
+				uint64_t span = out.guard_addr > out.flag_addr ? (out.guard_addr - out.flag_addr) : (out.flag_addr - out.guard_addr);
+				ASSERT_TRUE(out.guard_addr != 0u && out.flag_addr != 0u && span > 0u && span <= RW_BB26_CAP_MAX_DATA_SPAN);
+			} else {
+				rejected_malformed++;
+			}
+		} else if (mode == 1u) {
+			/* Near-valid bit-flip mutation of real 23G90 prologues */
+			uint32_t pick = fuzz_next_u32(rng) % 3u;
+			memcpy(buf, real_bools[pick], sizeof(buf));
+			uint32_t flips = 1u + (fuzz_next_u32(rng) % 3u);
+			for (uint32_t f = 0u; f < flips; f++) {
+				uint32_t idx = fuzz_next_u32(rng) % RW_BB26_CAP_PROLOGUE_INSNS;
+				uint32_t bit = fuzz_next_u32(rng) % 32u;
+				buf[idx] ^= (1u << bit);
+			}
+			if (rw_bb26_decode_cap_bool_cache(real_bool_pcs[pick], buf, &out)) {
+				uint64_t span = out.guard_addr > out.flag_addr ? (out.guard_addr - out.flag_addr) : (out.flag_addr - out.guard_addr);
+				ASSERT_TRUE(out.guard_addr != 0u && out.flag_addr != 0u && span > 0u && span <= RW_BB26_CAP_MAX_DATA_SPAN);
+			} else {
+				rejected_malformed++;
+			}
+		} else if (mode == 2u) {
+			/* Valid synthetic bool prologue with random ASLR slide and offsets */
+			uint64_t pc = (0x180000000uLL + ((uint64_t)(fuzz_next_u32(rng) & 0x0FFFFFFCu))) & ~3uLL;
+			int32_t pg_d = (int32_t)(fuzz_next_u32(rng) % 4001u) - 2000;
+			int32_t fp_d = pg_d + (int32_t)(fuzz_next_u32(rng) % 5u) - 2;
+			uint32_t g_off = fuzz_next_u32(rng) & 0xFFFu;
+			uint32_t f_off = (g_off ^ 0x40u) & 0xFFFu;
+			uint32_t tbz_imm = 1u + (fuzz_next_u32(rng) % 1024u);
+			buf[0] = fuzz_encode_adrp(8u, pg_d);
+			buf[1] = 0x91000108u | (g_off << 10);
+			buf[2] = 0x38BFC108u;
+			buf[3] = 0x36000008u | (tbz_imm << 5);
+			buf[4] = fuzz_encode_adrp(8u, fp_d);
+			buf[5] = 0x39400100u | (f_off << 10);
+			buf[6] = 0xD65F03C0u;
+			uint64_t exp_g = (pc & ~0xFFFuLL) + (uint64_t)((int64_t)pg_d * 4096LL) + g_off;
+			uint64_t exp_f = ((pc + 16uLL) & ~0xFFFuLL) + (uint64_t)((int64_t)fp_d * 4096LL) + f_off;
+			uint64_t span = exp_g > exp_f ? (exp_g - exp_f) : (exp_f - exp_g);
+			bool ok = rw_bb26_decode_cap_bool_cache(pc, buf, &out);
+			if (exp_g != exp_f && span <= RW_BB26_CAP_MAX_DATA_SPAN) {
+				ASSERT_TRUE(ok && out.guard_addr == exp_g && out.flag_addr == exp_f);
+				valid_ok++;
+			} else {
+				ASSERT_TRUE(!ok);
+				rejected_malformed++;
+			}
+		} else {
+			/* Span-exceeding & PC wraparound rejection */
+			memcpy(buf, real_bools[0], sizeof(buf));
+			buf[0] = fuzz_encode_adrp(8u, 10);
+			buf[4] = fuzz_encode_adrp(8u, 40); /* 30 pages = 0x1e000 > 0x10000 */
+			ASSERT_TRUE(!rw_bb26_decode_cap_bool_cache(0x1cde1bfacuLL, buf, &out));
+			ASSERT_TRUE(!rw_bb26_decode_cap_bool_cache(UINT64_MAX - 15uLL, real_bools[0], &out));
+			rejected_wrap++;
+		}
+	}
+
+	/* 15c. 5,000 steps: rw_bb26_decode_cap_framed_scalar_cache (13-word width 1/4/8 prologue) */
+	for (uint32_t i = 0u; i < 5000u; i++) {
+		steps++;
+		uint32_t buf[RW_BB26_CAP_FRAMED_INSNS];
+		rw_bb26_cap_scalar_cache_t sc;
+		uint32_t mode = i % 4u;
+		if (mode == 0u) {
+			for (size_t k = 0; k < RW_BB26_CAP_FRAMED_INSNS; k++) {
+				buf[k] = fuzz_next_u32(rng);
+			}
+			uint64_t pc = (0x100000000uLL + ((uint64_t)fuzz_next_u32(rng) << 2));
+			if (rw_bb26_decode_cap_framed_scalar_cache(pc, buf, &sc)) {
+				ASSERT_TRUE(sc.value_width == 1u || sc.value_width == 4u || sc.value_width == 8u);
+				ASSERT_TRUE((sc.value_addr & (uint64_t)(sc.value_width - 1u)) == 0u);
+			} else {
+				rejected_malformed++;
+			}
+		} else if (mode == 1u) {
+			uint32_t pick = fuzz_next_u32(rng) % 6u;
+			memcpy(buf, real_framed[pick], sizeof(buf));
+			uint32_t flips = 1u + (fuzz_next_u32(rng) % 3u);
+			for (uint32_t f = 0u; f < flips; f++) {
+				uint32_t idx = fuzz_next_u32(rng) % RW_BB26_CAP_FRAMED_INSNS;
+				uint32_t bit = fuzz_next_u32(rng) % 32u;
+				buf[idx] ^= (1u << bit);
+			}
+			if (rw_bb26_decode_cap_framed_scalar_cache(real_framed_pcs[pick], buf, &sc)) {
+				uint64_t span = sc.guard_addr > sc.value_addr ? (sc.guard_addr - sc.value_addr) : (sc.value_addr - sc.guard_addr);
+				ASSERT_TRUE(sc.value_width == 1u || sc.value_width == 4u || sc.value_width == 8u);
+				ASSERT_TRUE((sc.value_addr & (uint64_t)(sc.value_width - 1u)) == 0u);
+				ASSERT_TRUE(span > 0u && span <= RW_BB26_CAP_MAX_DATA_SPAN);
+			} else {
+				rejected_malformed++;
+			}
+		} else if (mode == 2u) {
+			/* Valid synthetic framed width 1/4/8 prologue */
+			uint64_t pc = (0x1a0000000uLL + ((uint64_t)(fuzz_next_u32(rng) & 0x0FFFFFFCu))) & ~3uLL;
+			int32_t pg_d = (int32_t)(fuzz_next_u32(rng) % 2001u) - 1000;
+			uint32_t g_off = fuzz_next_u32(rng) & 0xFFFu;
+			uint32_t wsel = fuzz_next_u32(rng) % 3u;
+			uint32_t imm12 = fuzz_next_u32(rng) & 0xFFFu;
+			uint8_t exp_w = (wsel == 0u) ? 1u : ((wsel == 1u) ? 4u : 8u);
+			uint32_t v_off = imm12 * (uint32_t)exp_w;
+			if (v_off == g_off) {
+				g_off ^= 0x10u;
+			}
+			buf[0] = 0xD503237Fu;
+			buf[1] = 0xA9BE4FF4u;
+			buf[2] = 0xA9017BFDu;
+			buf[3] = 0x910043FDu;
+			buf[4] = fuzz_encode_adrp(8u, pg_d);
+			buf[5] = 0x91000108u | (g_off << 10);
+			buf[6] = 0x38BFC108u;
+			buf[7] = 0x36000008u | ((1u + (fuzz_next_u32(rng) % 512u)) << 5);
+			buf[8] = fuzz_encode_adrp(8u, pg_d);
+			buf[9] = ((wsel == 0u) ? 0x39400100u : ((wsel == 1u) ? 0xB9400100u : 0xF9400100u)) | (imm12 << 10);
+			buf[10] = 0xA9417BFDu;
+			buf[11] = 0xA8C24FF4u;
+			buf[12] = 0xD65F0FFFu;
+			uint64_t exp_g = ((pc + 16uLL) & ~0xFFFuLL) + (uint64_t)((int64_t)pg_d * 4096LL) + g_off;
+			uint64_t exp_v = ((pc + 32uLL) & ~0xFFFuLL) + (uint64_t)((int64_t)pg_d * 4096LL) + v_off;
+			uint64_t span = exp_g > exp_v ? (exp_g - exp_v) : (exp_v - exp_g);
+			bool ok = rw_bb26_decode_cap_framed_scalar_cache(pc, buf, &sc);
+			if (exp_g != exp_v && span <= RW_BB26_CAP_MAX_DATA_SPAN) {
+				ASSERT_TRUE(ok && sc.guard_addr == exp_g && sc.value_addr == exp_v && sc.value_width == exp_w);
+				valid_ok++;
+			} else {
+				ASSERT_TRUE(!ok);
+				rejected_malformed++;
+			}
+		} else {
+			/* PC wraparound + backward TBZ rejection */
+			memcpy(buf, real_framed[0], sizeof(buf));
+			buf[7] = 0x36000008u | (0x3FFFu << 5); /* negative TBZ offset */
+			ASSERT_TRUE(!rw_bb26_decode_cap_framed_scalar_cache(real_framed_pcs[0], buf, &sc));
+			ASSERT_TRUE(!rw_bb26_decode_cap_framed_scalar_cache(UINT64_MAX - 23uLL, real_framed[0], &sc));
+			rejected_wrap++;
+		}
+	}
+
+	/* 15d. 5,000 steps: featureflags (22-insn) + 4 libIPTelephony Belt #2 decoders + slot pair validator */
+	for (uint32_t i = 0u; i < 5000u; i++) {
+		steps++;
+		uint32_t sub = i % 5u;
+		if (sub == 0u) {
+			uint32_t buf[RW_BB26_FF_PROLOGUE_INSNS];
+			rw_bb26_ff_env_t ff;
+			if ((i & 1u) == 0u) {
+				memcpy(buf, real_ff, sizeof(buf));
+				uint32_t idx = fuzz_next_u32(rng) % RW_BB26_FF_PROLOGUE_INSNS;
+				buf[idx] ^= (1u << (fuzz_next_u32(rng) % 32u));
+				if (rw_bb26_decode_ff_env_flag(0x232f459b8uLL, buf, &ff)) {
+					ASSERT_TRUE((ff.once_addr & 7u) == 0u && ff.once_addr > ff.flag_addr &&
+					    (ff.once_addr - ff.flag_addr) <= RW_BB26_FF_MAX_DATA_SPAN);
+				} else {
+					rejected_malformed++;
+				}
+			} else {
+				uint64_t slide = ((uint64_t)(fuzz_next_u32(rng) & 0x0FFF0000u));
+				ASSERT_TRUE(rw_bb26_decode_ff_env_flag(0x232f459b8uLL + slide, real_ff, &ff));
+				ASSERT_TRUE(ff.once_addr == 0x2808a86d8uLL + slide && ff.flag_addr == 0x2808a86d0uLL + slide);
+				ASSERT_TRUE(!rw_bb26_decode_ff_env_flag(UINT64_MAX - 31uLL, real_ff, &ff));
+				valid_ok++;
+				rejected_wrap++;
+			}
+		} else if (sub == 1u) {
+			uint32_t buf[RW_BB26_IPT_CALL_QUEUE_INSNS];
+			uint64_t dst = 0uLL;
+			memcpy(buf, real_callq, sizeof(buf));
+			buf[fuzz_next_u32(rng) % RW_BB26_IPT_CALL_QUEUE_INSNS] ^= (1u << (fuzz_next_u32(rng) % 32u));
+			if (rw_bb26_decode_ipt_call_on_queue_bl(0x20da315e0uLL, buf, &dst)) {
+				ASSERT_TRUE(dst != 0u && (dst & 3u) == 0u);
+			} else {
+				rejected_malformed++;
+			}
+		} else if (sub == 2u) {
+			uint32_t buf[RW_BB26_IPT_GET_QUEUE_INSNS];
+			uint64_t slot = 0uLL;
+			memcpy(buf, real_getq, sizeof(buf));
+			buf[fuzz_next_u32(rng) % RW_BB26_IPT_GET_QUEUE_INSNS] ^= (1u << (fuzz_next_u32(rng) % 32u));
+			if (rw_bb26_decode_ipt_get_queue_slot(0x20da31648uLL, buf, &slot)) {
+				ASSERT_TRUE(slot != 0u && (slot & 7u) == 0u);
+			} else {
+				rejected_malformed++;
+			}
+		} else if (sub == 3u) {
+			uint32_t buf[RW_BB26_IPT_SEND_STATUS_INSNS];
+			uint64_t dst = 0uLL;
+			memcpy(buf, real_sendst, sizeof(buf));
+			buf[fuzz_next_u32(rng) % RW_BB26_IPT_SEND_STATUS_INSNS] ^= (1u << (fuzz_next_u32(rng) % 32u));
+			if (rw_bb26_decode_ipt_send_status_bl(0x20dafb30cuLL, buf, &dst)) {
+				ASSERT_TRUE(dst != 0u && (dst & 3u) == 0u);
+			} else {
+				rejected_malformed++;
+			}
+		} else {
+			uint32_t buf[RW_BB26_IPT_INSTANCE_INSNS];
+			uint64_t slot = 0uLL;
+			memcpy(buf, real_inst, sizeof(buf));
+			buf[fuzz_next_u32(rng) % RW_BB26_IPT_INSTANCE_INSNS] ^= (1u << (fuzz_next_u32(rng) % 32u));
+			if (rw_bb26_decode_ipt_instance_slot(0x20da318ccuLL, buf, &slot)) {
+				ASSERT_TRUE(slot != 0u && (slot & 7u) == 0u);
+			} else {
+				rejected_malformed++;
+			}
+			uint64_t a = fuzz_next_u64(rng);
+			uint64_t b = fuzz_next_u64(rng);
+			bool sp_ok = rw_bb26_validate_ipt_slot_pair(a, b);
+			ASSERT_TRUE(sp_ok == (a != 0u && b != 0u && (a & 7u) == 0u && (b & 7u) == 0u &&
+			    b > a && (b - a) <= RW_BB26_IPT_MAX_SLOT_SPAN));
+		}
+	}
+
+	ASSERT_TRUE(steps == 20000u && valid_ok >= 3000u && rejected_malformed >= 5000u && rejected_wrap >= 1500u);
+	*out_steps += steps;
+	return 0;
+}
+
+/* Suite 16 (12,000 steps): IMSConfig CF plist mutator + OOM fault injection (all 6 allocs) + VerifyGuard depth */
+static int
+fuzz_suite16_ims_plist_oom_verify(uint64_t *rng, uint32_t *out_steps)
+{
+	uint32_t steps = 0u;
+	uint32_t patched_ok = 0u;
+	uint32_t oom_unwinds = 0u;
+	uint32_t verify_skips = 0u;
+	uint32_t idemp_ok = 0u;
+
+	g_mock_cf_fail_after = -1;
+	g_mock_cf_live_objs = 0;
+
+	for (uint32_t i = 0u; i < 12000u; i++) {
+		steps++;
+		bool do_ap = (fuzz_next_u32(rng) & 1u) != 0u;
+		bool do_sms = (fuzz_next_u32(rng) & 1u) != 0u;
+		__atomic_store_n(&g_ap_media_active, do_ap ? 1 : 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_sms_fallback_active, do_sms ? 1 : 0, __ATOMIC_RELEASE);
+
+		/* Randomized verify guard nesting + defensive extra leaves */
+		uint32_t v_depth = (fuzz_next_u32(rng) % 5u == 0u) ? (1u + (fuzz_next_u32(rng) % 5u)) : 0u;
+		rw_bb26_verify_leave(); /* defensive underflow test */
+		ASSERT_TRUE(!rw_bb26_in_cb_verify());
+		for (uint32_t d = 0u; d < v_depth; d++) {
+			rw_bb26_verify_enter();
+		}
+		ASSERT_TRUE(rw_bb26_in_cb_verify() == (v_depth > 0u));
+
+		uint32_t shape = fuzz_next_u32(rng) % 10u;
+		CFTypeRef input = NULL;
+		bool expect_has_ims_dict = false;
+		bool expect_has_sms_dict = false;
+		bool has_carrier_key = false;
+
+		g_mock_cf_fail_after = -1;
+		if (shape == 0u) {
+			input = NULL;
+		} else if (shape == 1u) {
+			input = CFSTR("ScalarPlist");
+		} else {
+			CFMutableDictionaryRef root = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			ASSERT_TRUE(root != NULL);
+			if ((fuzz_next_u32(rng) & 1u) != 0u) {
+				CFDictionarySetValue(root, CFSTR("CarrierName"), CFSTR("FuzzCarrier"));
+				has_carrier_key = true;
+			}
+			if (shape == 2u) {
+				/* Dict without IMSConfig */
+				CFDictionarySetValue(root, CFSTR("SiblingA"), kCFBooleanTrue);
+			} else if (shape == 3u) {
+				/* Non-dict IMSConfig */
+				CFDictionarySetValue(root, CFSTR("IMSConfig"), kCFBooleanFalse);
+			} else {
+				expect_has_ims_dict = true;
+				CFMutableDictionaryRef ims = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+				ASSERT_TRUE(ims != NULL);
+				uint32_t m_mode = fuzz_next_u32(rng) % 4u;
+				if (m_mode == 1u) {
+					CFDictionarySetValue(ims, CFSTR("Media"), kCFBooleanFalse); /* wrong type */
+				} else if (m_mode >= 2u) {
+					CFMutableDictionaryRef media = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+					if (m_mode == 3u) {
+						CFMutableDictionaryRef voap = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+						CFDictionarySetValue(voap, CFSTR("EnableAPOnlyMode"),
+						    (fuzz_next_u32(rng) & 1u) ? kCFBooleanTrue : kCFBooleanFalse);
+						CFDictionarySetValue(voap, CFSTR("KeepExistingKey"), CFSTR("preserved"));
+						CFDictionarySetValue(media, CFSTR("VoiceOnAP"), voap);
+						CFRelease(voap);
+					} else {
+						CFDictionarySetValue(media, CFSTR("VoiceOnAP"), CFSTR("badtype"));
+					}
+					CFDictionarySetValue(ims, CFSTR("Media"), media);
+					CFRelease(media);
+				}
+				uint32_t i_mode = fuzz_next_u32(rng) % 3u;
+				if (i_mode == 1u) {
+					CFDictionarySetValue(ims, CFSTR("Internal"), CFSTR("badtype"));
+				} else if (i_mode == 2u) {
+					CFMutableDictionaryRef intern = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+					CFDictionarySetValue(intern, CFSTR("AllowRTPStackHandover"), kCFBooleanTrue);
+					CFDictionarySetValue(intern, CFSTR("OtherFlag"), kCFBooleanFalse);
+					CFDictionarySetValue(ims, CFSTR("Internal"), intern);
+					CFRelease(intern);
+				}
+				uint32_t s_mode = fuzz_next_u32(rng) % 3u;
+				if (s_mode == 1u) {
+					CFDictionarySetValue(ims, CFSTR("SMS"), kCFBooleanTrue); /* wrong type */
+				} else if (s_mode == 2u) {
+					expect_has_sms_dict = true;
+					CFMutableDictionaryRef sms = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+					CFDictionarySetValue(sms, CFSTR("TransportFallback"), kCFBooleanFalse);
+					CFDictionarySetValue(sms, CFSTR("allowCSFBInVolteMode"), kCFBooleanTrue);
+					CFDictionarySetValue(ims, CFSTR("SMS"), sms);
+					CFRelease(sms);
+				}
+				CFDictionarySetValue(root, CFSTR("IMSConfig"), ims);
+				CFRelease(ims);
+			}
+			input = root;
+		}
+
+		/* Inject OOM on ~25% of eligible patches across allocation slots 0..5 */
+		bool want_patch = expect_has_ims_dict && (do_ap || (do_sms && expect_has_sms_dict));
+		bool inject_oom = (v_depth == 0u) && want_patch && ((fuzz_next_u32(rng) % 4u) == 0u);
+		if (inject_oom) {
+			g_mock_cf_fail_after = (int)(fuzz_next_u32(rng) % 6u);
+		} else {
+			g_mock_cf_fail_after = -1;
+		}
+
+		CFTypeRef out = rw_bb26_patch_ims_config_plist(input, "fuzz");
+		g_mock_cf_fail_after = -1;
+
+		if (!want_patch || v_depth > 0u) {
+			ASSERT_TRUE(out == input);
+			if (v_depth > 0u && (do_ap || do_sms) && input != NULL) {
+				verify_skips++;
+			}
+		} else if (out == input) {
+			/* OOM unwind triggered cleanly without leaking or consuming caller's plist */
+			ASSERT_TRUE(inject_oom);
+			oom_unwinds++;
+		} else {
+			/* Patch succeeded: verify invariants & preserved sibling keys */
+			ASSERT_TRUE(out != NULL);
+			CFDictionaryRef o_root = (CFDictionaryRef)out;
+			if (has_carrier_key) {
+				ASSERT_TRUE(CFDictionaryGetValue(o_root, CFSTR("CarrierName")) == CFSTR("FuzzCarrier"));
+			}
+			CFDictionaryRef o_ims = (CFDictionaryRef)CFDictionaryGetValue(o_root, CFSTR("IMSConfig"));
+			ASSERT_TRUE(o_ims != NULL);
+			if (do_ap) {
+				CFDictionaryRef o_media = (CFDictionaryRef)CFDictionaryGetValue(o_ims, CFSTR("Media"));
+				CFDictionaryRef o_voap = (CFDictionaryRef)CFDictionaryGetValue(o_media, CFSTR("VoiceOnAP"));
+				CFDictionaryRef o_int = (CFDictionaryRef)CFDictionaryGetValue(o_ims, CFSTR("Internal"));
+				ASSERT_TRUE(CFDictionaryGetValue(o_voap, CFSTR("EnableAPOnlyMode")) == kCFBooleanTrue);
+				ASSERT_TRUE(CFDictionaryGetValue(o_int, CFSTR("UseAPMediaStack")) == kCFBooleanTrue);
+				ASSERT_TRUE(CFDictionaryGetValue(o_int, CFSTR("AllowRTPStackHandover")) == kCFBooleanFalse);
+			}
+			if (do_sms && expect_has_sms_dict) {
+				CFDictionaryRef o_sms = (CFDictionaryRef)CFDictionaryGetValue(o_ims, CFSTR("SMS"));
+				ASSERT_TRUE(CFDictionaryGetValue(o_sms, CFSTR("TransportFallback")) == kCFBooleanTrue);
+				ASSERT_TRUE(CFDictionaryGetValue(o_sms, CFSTR("allowCSFBInVolteMode")) == kCFBooleanTrue);
+			}
+			patched_ok++;
+			/* 25% idempotent second pass */
+			if ((fuzz_next_u32(rng) & 3u) == 0u) {
+				out = rw_bb26_patch_ims_config_plist(out, "fuzz_idemp");
+				ASSERT_TRUE(out != NULL);
+				idemp_ok++;
+			}
+		}
+
+		if (out != NULL) {
+			CFRelease(out);
+		}
+		ASSERT_TRUE(g_mock_cf_live_objs == 0);
+
+		for (uint32_t d = 0u; d < v_depth + 1u; d++) {
+			rw_bb26_verify_leave();
+		}
+		ASSERT_TRUE(!rw_bb26_in_cb_verify());
+	}
+
+	ASSERT_TRUE(steps == 12000u && patched_ok >= 2000u && oom_unwinds >= 500u && verify_skips >= 500u && idemp_ok >= 500u);
+	*out_steps += steps;
+	return 0;
+}
+
+/* Suite 17 (10,000 steps): boot-args, env bool/u32 range, Wave 6-8 resolvers & canary-guarded FF string builder */
+static int
+fuzz_suite17_policy_env_ff_strings(uint64_t *rng, uint32_t *out_steps)
+{
+	static const char *const k_toks[] = {
+		"bb_fake_boot=0", "bb_fake_boot=1", "bb_fake_boot=2", "bb_fake_boot=01",
+		"xbb_fake_boot=0", "bb_ap_media=0", "bb_ap_media=1", "bb_block_resets=1",
+		"bb_panic_on_reset=1", "bb_no_esim=0", "bb_skywalk=1", "bb_skywalk=0",
+		"bb_pdp_count=9", "bb_emerg_qmi_ext=1", "serial=3", "debug=0x8", "="
+	};
+	static const char *const k_seps[] = { " ", "\t", "\n", "\r", "   ", "\t \n" };
+	static const char *const k_env_vals[] = {
+		NULL, "", "0", "1", "true", "false", "TRUE", "FALSE",
+		"2", "-1", "+1", "10", "11", "4", " 0", "1 ", "000000000000000000000000000004",
+		"4294967295", "4294967296", "99999999999999999999999999", "true1", "abc"
+	};
+	static const char *const k_ff_segs[] = {
+		"CoreAudio/A", "SpringBoard/B", "ipTelephony/PSVoiceOnApUseSkywalk",
+		"ipTelephony/PSVoiceOnApUseSkywalk2", "", "X/Y", "Z"
+	};
+	uint32_t steps = 0u;
+
+	/* 17a. 4,000 steps: random boot-arg tokenization & last-valid-wins oracle */
+	for (uint32_t i = 0u; i < 4000u; i++) {
+		steps++;
+		char ba[256];
+		size_t pos = 0u;
+		uint32_t ntoks = fuzz_next_u32(rng) % 10u;
+		bool exp_found = false;
+		bool exp_fake_boot = true;
+		for (uint32_t t = 0u; t < ntoks; t++) {
+			const char *sep = k_seps[fuzz_next_u32(rng) % 6u];
+			const char *tok = k_toks[fuzz_next_u32(rng) % 17u];
+			size_t sl = strlen(sep);
+			size_t tl = strlen(tok);
+			if (pos + sl + tl + 1u >= sizeof(ba)) {
+				break;
+			}
+			memcpy(ba + pos, sep, sl);
+			pos += sl;
+			memcpy(ba + pos, tok, tl);
+			pos += tl;
+			if (strcmp(tok, "bb_fake_boot=0") == 0) {
+				exp_found = true;
+				exp_fake_boot = false;
+			} else if (strcmp(tok, "bb_fake_boot=1") == 0) {
+				exp_found = true;
+				exp_fake_boot = true;
+			}
+		}
+		ba[pos] = '\0';
+		bool got_val = false;
+		bool got_found = rw_bb26_parse_bootarg_bool(ba, "bb_fake_boot", &got_val);
+		ASSERT_TRUE(got_found == exp_found);
+		if (exp_found) {
+			ASSERT_TRUE(got_val == exp_fake_boot);
+		}
+		rw_bb26_policy_t pol;
+		rw_bb26_resolve_policy(ba, NULL, NULL, NULL, NULL, NULL, NULL, &pol);
+		ASSERT_TRUE(pol.fake_boot == (exp_found ? exp_fake_boot : true));
+		/* Wave 6/7/8 tokens in bootargs must NEVER mutate policy (env-only!) */
+		ASSERT_TRUE(pol.pdp_count == RW_BB26_PDP_COUNT_DEFAULT);
+		ASSERT_TRUE(pol.disable_emerg_qmi_ext == true);
+	}
+
+	/* 17b. 3,000 steps: env bool, env u32 range (incl. UINT32_MAX & random ascii) & Wave 6-8 resolvers */
+	for (uint32_t i = 0u; i < 3000u; i++) {
+		steps++;
+		char rand_s[40];
+		const char *s;
+		if ((i & 1u) == 0u) {
+			s = k_env_vals[fuzz_next_u32(rng) % 22u];
+		} else {
+			size_t len = (size_t)(fuzz_next_u32(rng) % 36u);
+			for (size_t j = 0u; j < len; j++) {
+				uint32_t c = fuzz_next_u32(rng) % 16u;
+				rand_s[j] = (c < 10u) ? (char)('0' + c) : (char)('!' + (fuzz_next_u32(rng) % 90u));
+			}
+			rand_s[len] = '\0';
+			s = rand_s;
+		}
+		uint32_t mn = fuzz_next_u32(rng) % 20u;
+		uint32_t mx = (i % 5u == 0u) ? UINT32_MAX : (fuzz_next_u32(rng) % 30u);
+		uint32_t out_u = 0xDEADBEEFu;
+		bool ok_u = rw_bb26_parse_env_u32_range(s, mn, mx, &out_u);
+		if (ok_u) {
+			ASSERT_TRUE(mn <= mx && out_u >= mn && out_u <= mx);
+		} else {
+			ASSERT_TRUE(out_u == 0xDEADBEEFu);
+		}
+		rw_bb26_policy_t pol;
+		rw_bb26_resolve_policy("", NULL, NULL, NULL, NULL, NULL, NULL, &pol);
+		rw_bb26_resolve_wave6_env(s, s, s, &pol);
+		rw_bb26_resolve_wave7_env(s, &pol);
+		rw_bb26_resolve_wave8_env(s, &pol);
+		ASSERT_TRUE(pol.pdp_count <= RW_BB26_PDP_COUNT_MAX);
+	}
+
+	/* 17c. 3,000 steps: FEATUREFLAGS_DISABLED builder with out-of-bounds canary & dedup idempotency */
+	for (uint32_t i = 0u; i < 3000u; i++) {
+		steps++;
+		char existing[128];
+		size_t epos = 0u;
+		uint32_t nseg = fuzz_next_u32(rng) % 5u;
+		for (uint32_t s = 0u; s < nseg; s++) {
+			const char *seg = k_ff_segs[fuzz_next_u32(rng) % 7u];
+			size_t sl = strlen(seg);
+			if (epos + sl + 2u >= sizeof(existing)) {
+				break;
+			}
+			if (s > 0u) {
+				existing[epos++] = ':';
+			}
+			memcpy(existing + epos, seg, sl);
+			epos += sl;
+		}
+		existing[epos] = '\0';
+		const char *ex_arg = (fuzz_next_u32(rng) % 8u == 0u) ? NULL : existing;
+		size_t cap = (size_t)(fuzz_next_u32(rng) % 129u); /* 0..128 */
+		unsigned char guarded[144];
+		memset(guarded, 0xA5, sizeof(guarded));
+		bool ok = rw_bb26_append_ff_disabled(ex_arg, RW_BB26_FF_SKYWALK_ENTRY, (char *)guarded, cap);
+		/* Canary bytes at [cap..143] must NEVER be modified */
+		for (size_t k = cap; k < sizeof(guarded); k++) {
+			ASSERT_TRUE(guarded[k] == 0xA5u);
+		}
+		if (ok) {
+			ASSERT_TRUE(cap > 0u);
+			size_t out_len = strnlen((const char *)guarded, cap);
+			ASSERT_TRUE(out_len < cap);
+			ASSERT_TRUE(strstr((const char *)guarded, RW_BB26_FF_SKYWALK_ENTRY) != NULL);
+			/* Second append must be idempotent (exact same string!) */
+			char again[144];
+			ASSERT_TRUE(rw_bb26_append_ff_disabled((const char *)guarded, RW_BB26_FF_SKYWALK_ENTRY,
+			    again, sizeof(again)));
+			ASSERT_TRUE(strcmp(again, (const char *)guarded) == 0);
+		}
+	}
+
+	ASSERT_TRUE(steps == 10000u);
+	*out_steps += steps;
+	return 0;
+}
+
+/* Suite 18 (8,000 steps): Belt #2 RTPManager::m_controllers RB-tree & refcount state machine fuzz */
+static int
+fuzz_suite18_rbtree_refcount(uint64_t *rng, uint32_t *out_steps)
+{
+	_Alignas(8) uint8_t ap_obj[0x48];
+	_Alignas(8) uint8_t bb_obj[0x48];
+	_Alignas(8) uint8_t unk_obj[0x48];
+	memset(ap_obj, 0, sizeof(ap_obj));
+	memset(bb_obj, 0, sizeof(bb_obj));
+	memset(unk_obj, 0, sizeof(unk_obj));
+	*(uint32_t *)(ap_obj + RW_BB26_CTRL_TYPE_OFF) = RW_BB26_RTP_TYPE_AP;
+	*(uint32_t *)(bb_obj + RW_BB26_CTRL_TYPE_OFF) = RW_BB26_RTP_TYPE_BASEBAND;
+	*(uint32_t *)(unk_obj + RW_BB26_CTRL_TYPE_OFF) = 77u;
+
+	uint32_t steps = 0u;
+	uint32_t applied_ok = 0u;
+	uint32_t already_ok = 0u;
+	uint32_t not_ready_ok = 0u;
+	uint32_t invalid_ok = 0u;
+
+	for (uint32_t i = 0u; i < 8000u; i++) {
+		steps++;
+		rw_bb26_ctrl_node_t nodes[20];
+		rw_bb26_shared_cntrl_t ctrls[4];
+		memset(nodes, 0, sizeof(nodes));
+		memset(ctrls, 0, sizeof(ctrls));
+		rw_bb26_alias_result_t res;
+		uint32_t mode = i % 5u;
+
+		if (mode == 0u) {
+			/* Valid 2..6 node BST with AP(1) and Baseband(2) in randomized tree orders */
+			uint32_t ncnt = 2u + (fuzz_next_u32(rng) % 5u);
+			uint32_t keys[6] = { 1u, 2u, 0u, 3u, 4u, 5u };
+			for (uint32_t j = 0u; j < ncnt; j++) {
+				uint32_t sw = j + (fuzz_next_u32(rng) % (ncnt - j));
+				uint32_t tmp = keys[j];
+				keys[j] = keys[sw];
+				keys[sw] = tmp;
+			}
+			int64_t ap_init = (int64_t)(fuzz_next_u32(rng) % 16u);
+			int64_t bb_init = (int64_t)(fuzz_next_u32(rng) % 16u);
+			ctrls[0].shared_owners = ap_init;
+			ctrls[1].shared_owners = bb_init;
+			rw_bb26_ctrl_node_t *root = NULL;
+			rw_bb26_ctrl_node_t *bb_node = NULL;
+			for (uint32_t j = 0u; j < ncnt; j++) {
+				nodes[j].key = keys[j];
+				if (keys[j] == RW_BB26_RTP_TYPE_AP) {
+					nodes[j].ctrl_ptr = ap_obj;
+					nodes[j].ctrl_cntrl = &ctrls[0];
+				} else if (keys[j] == RW_BB26_RTP_TYPE_BASEBAND) {
+					nodes[j].ctrl_ptr = bb_obj;
+					nodes[j].ctrl_cntrl = &ctrls[1];
+					bb_node = &nodes[j];
+				}
+				if (root == NULL) {
+					root = &nodes[j];
+				} else {
+					rw_bb26_ctrl_node_t *cur = root;
+					for (;;) {
+						if (nodes[j].key < cur->key) {
+							if (cur->left == NULL) {
+								cur->left = &nodes[j];
+								break;
+							}
+							cur = cur->left;
+						} else {
+							if (cur->right == NULL) {
+								cur->right = &nodes[j];
+								break;
+							}
+							cur = cur->right;
+						}
+					}
+				}
+			}
+			rw_bb26_ctrl_map_t map = { root, root, ncnt };
+			bool with_rel = (fuzz_next_u32(rng) & 1u) != 0u;
+			g_mock_release_calls = 0;
+			rw_bb26_alias_status_t st = rw_bb26_alias_rtp_controllers_raw(&map,
+			    with_rel ? mock_release_shared : NULL, &res);
+			ASSERT_TRUE(st == RW_BB26_ALIAS_APPLIED);
+			ASSERT_TRUE(bb_node != NULL && bb_node->ctrl_ptr == ap_obj && bb_node->ctrl_cntrl == &ctrls[0]);
+			ASSERT_TRUE(ctrls[0].shared_owners == ap_init + 1);
+			ASSERT_TRUE(ctrls[1].shared_owners == bb_init - (with_rel ? 1 : 0));
+			ASSERT_TRUE(g_mock_release_calls == (with_rel ? 1 : 0));
+			applied_ok++;
+			/* Immediate re-invocation must be ALREADY_DONE with zero refcount change */
+			st = rw_bb26_alias_rtp_controllers_raw(&map, mock_release_shared, &res);
+			ASSERT_TRUE(st == RW_BB26_ALIAS_ALREADY_DONE);
+			ASSERT_TRUE(ctrls[0].shared_owners == ap_init + 1);
+			ASSERT_TRUE(g_mock_release_calls == (with_rel ? 1 : 0));
+			already_ok++;
+		} else if (mode == 1u) {
+			/* NOT_READY cases: NULL map, empty, size=1, or missing AP/BB key */
+			uint32_t sub = fuzz_next_u32(rng) % 4u;
+			if (sub == 0u) {
+				ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(NULL, mock_release_shared, &res) == RW_BB26_ALIAS_NOT_READY);
+			} else if (sub == 1u) {
+				rw_bb26_ctrl_map_t m = { NULL, NULL, 0u };
+				ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&m, mock_release_shared, &res) == RW_BB26_ALIAS_NOT_READY);
+			} else if (sub == 2u) {
+				nodes[0].key = RW_BB26_RTP_TYPE_AP;
+				rw_bb26_ctrl_map_t m = { &nodes[0], &nodes[0], 1u };
+				ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&m, mock_release_shared, &res) == RW_BB26_ALIAS_NOT_READY);
+			} else {
+				nodes[0].key = 0u;
+				nodes[1].key = 3u;
+				nodes[0].right = &nodes[1];
+				rw_bb26_ctrl_map_t m = { &nodes[0], &nodes[0], 2u };
+				ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&m, mock_release_shared, &res) == RW_BB26_ALIAS_NOT_READY);
+			}
+			not_ready_ok++;
+		} else if (mode == 2u) {
+			/* Cycles, self-loops & deep chains (> RW_BB26_RBTREE_MAX_DEPTH=16) -> INVALID_LAYOUT */
+			uint32_t sub = fuzz_next_u32(rng) % 3u;
+			if (sub == 0u) {
+				nodes[0].key = 0u;
+				nodes[0].right = &nodes[0]; /* self-loop searching for key=1 */
+				rw_bb26_ctrl_map_t m = { &nodes[0], &nodes[0], 2u };
+				ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&m, mock_release_shared, &res) == RW_BB26_ALIAS_INVALID_LAYOUT);
+			} else if (sub == 1u) {
+				nodes[0].key = 0u;
+				nodes[1].key = 3u;
+				nodes[0].right = &nodes[1];
+				nodes[1].left = &nodes[0]; /* 2-cycle */
+				rw_bb26_ctrl_map_t m = { &nodes[0], &nodes[0], 2u };
+				ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&m, mock_release_shared, &res) == RW_BB26_ALIAS_INVALID_LAYOUT);
+			} else {
+				/* 18-node deep chain exceeding MAX_DEPTH=16 */
+				for (uint32_t k = 0u; k < 18u; k++) {
+					nodes[k].key = 100u - k;
+					if (k + 1u < 18u) {
+						nodes[k].left = &nodes[k + 1u];
+					}
+				}
+				rw_bb26_ctrl_map_t m = { &nodes[17], &nodes[0], 2u };
+				ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&m, mock_release_shared, &res) == RW_BB26_ALIAS_INVALID_LAYOUT);
+			}
+			invalid_ok++;
+		} else if (mode == 3u) {
+			/* Corrupt pointers, wrong m_type, negative or INT64_MAX shared_owners -> zero mutation */
+			nodes[0].key = RW_BB26_RTP_TYPE_AP;
+			nodes[0].ctrl_ptr = ap_obj;
+			nodes[0].ctrl_cntrl = &ctrls[0];
+			nodes[1].key = RW_BB26_RTP_TYPE_BASEBAND;
+			nodes[1].ctrl_ptr = bb_obj;
+			nodes[1].ctrl_cntrl = &ctrls[1];
+			nodes[1].left = &nodes[0];
+			uint32_t fault = fuzz_next_u32(rng) % 7u;
+			if (fault == 0u) {
+				nodes[0].ctrl_ptr = unk_obj;
+			} else if (fault == 1u) {
+				nodes[1].ctrl_ptr = unk_obj;
+			} else if (fault == 2u) {
+				nodes[1].ctrl_ptr = NULL;
+			} else if (fault == 3u) {
+				nodes[0].ctrl_cntrl = (rw_bb26_shared_cntrl_t *)((uintptr_t)&ctrls[0] | 1u);
+			} else if (fault == 4u) {
+				ctrls[0].shared_owners = -1;
+			} else if (fault == 5u) {
+				ctrls[1].shared_owners = -5;
+			} else {
+				ctrls[0].shared_owners = INT64_MAX;
+			}
+			void *orig_bb_ptr = nodes[1].ctrl_ptr;
+			int64_t orig_ap_cnt = ctrls[0].shared_owners;
+			rw_bb26_ctrl_map_t m = { &nodes[0], &nodes[1], 2u };
+			ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&m, mock_release_shared, &res) == RW_BB26_ALIAS_INVALID_LAYOUT);
+			ASSERT_TRUE(nodes[1].ctrl_ptr == orig_bb_ptr && ctrls[0].shared_owners == orig_ap_cnt);
+			invalid_ok++;
+		} else {
+			/* Oversized map or misaligned root pointer -> INVALID_LAYOUT */
+			if ((i & 1u) == 0u) {
+				rw_bb26_ctrl_map_t m = { &nodes[0], &nodes[0], RW_BB26_RTPMGR_MAX_CTRLS + 1u + (fuzz_next_u32(rng) % 100u) };
+				ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&m, mock_release_shared, &res) == RW_BB26_ALIAS_INVALID_LAYOUT);
+			} else {
+				rw_bb26_ctrl_node_t *bad_root = (rw_bb26_ctrl_node_t *)((uintptr_t)&nodes[0] | (1u + (fuzz_next_u32(rng) % 7u)));
+				rw_bb26_ctrl_map_t m = { bad_root, bad_root, 2u };
+				ASSERT_TRUE(rw_bb26_alias_rtp_controllers_raw(&m, mock_release_shared, &res) == RW_BB26_ALIAS_INVALID_LAYOUT);
+			}
+			invalid_ok++;
+		}
+	}
+
+	ASSERT_TRUE(steps == 8000u && applied_ok == 1600u && already_ok == 1600u && not_ready_ok == 1600u && invalid_ok == 4800u);
+	*out_steps += steps;
+	return 0;
 }
 
 int
@@ -3151,7 +4102,26 @@ main(void)
 		ASSERT_TRUE(ve == 0u);
 	}
 
-	printf("[PASS] inject_bb26 host unit tests (all 14 suites, D4-1 IMSConfig+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6+Wave7+Wave8, ASan+LSan+UBSan clean)\n");
+	/* 15-18. Wave 10: 50,000-step deterministic ASan+LSan+UBSan Fuzz (decoders, plist+OOM, strings, RB-tree) */
+	{
+		uint64_t rng = 0x584E3738394A5731uLL;
+		uint32_t total_fuzz_steps = 0u;
+		if (fuzz_suite15_arm64_decoders(&rng, &total_fuzz_steps) != 0) {
+			return 1;
+		}
+		if (fuzz_suite16_ims_plist_oom_verify(&rng, &total_fuzz_steps) != 0) {
+			return 1;
+		}
+		if (fuzz_suite17_policy_env_ff_strings(&rng, &total_fuzz_steps) != 0) {
+			return 1;
+		}
+		if (fuzz_suite18_rbtree_refcount(&rng, &total_fuzz_steps) != 0) {
+			return 1;
+		}
+		ASSERT_TRUE(total_fuzz_steps == 50000u);
+	}
+
+	printf("[PASS] inject_bb26 host unit tests (all 18 suites, 50000 fuzz steps, D4-1 IMSConfig+OOM+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6-10, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
 

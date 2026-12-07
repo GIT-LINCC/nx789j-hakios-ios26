@@ -70,6 +70,7 @@ SINGLE_FIXTURES = (
     "ims-ready",
     "volte-active",
     "wave7-compat",
+    "live-v58-wave6-com7",
     "fault-prologue",
     "fault-skywalk",
     "fault-pdp-cap",
@@ -94,6 +95,7 @@ SERIAL_FIXTURES = (
     "serial-all",
     "serial-boot-clean",
     "serial-kernel-only",
+    "serial-v58-wave6-live",
     "serial-fault-crash",
     "serial-fault-fail-closed",
     "serial-fault-bootarg",
@@ -104,6 +106,7 @@ DIFF_FIXTURES = (
     "diff-all",
     "diff-steady",
     "diff-improved",
+    "diff-live-v58-w6-to-w7",
     "diff-reg-cap-lost",
     "diff-reg-crash",
     "diff-reg-restart",
@@ -201,6 +204,13 @@ SERIAL_BOOT_SIGNAL_RE = re.compile(
     r"(?:hakios-bb:|hakios_bb|AppleBaseband|CommCenter|abm-helper|kern\.bootargs|boot-args|bb_fake_boot=|bb_ap_media=)",
     re.I,
 )
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    """Strip terminal ANSI escape sequences from raw COM6 serial or hot.py streams."""
+    return ANSI_ESCAPE_RE.sub("", text) if "\x1b" in text else text
 
 SAMPLE_DELIM_RE = re.compile(
     r"^\s*(?:---+\s*SAMPLE(?:\s+([^\r\n-]+?))?\s*---+|\[\s*SAMPLE(?:\s+([^\]]+?))?\s*\]|===+\s*SAMPLE(?:\s+([^\r\n=]+?))?\s*===+)\s*$",
@@ -789,6 +799,23 @@ def verify_bb_userland_live(
 
     passed = sum(1 for c in checks if c["pass"])
     failed = len(checks) - passed
+
+    pdp_ov_ent = caps.get("capabilities::ct::supportedPDPContextCount")
+    dsa_ov_ent = caps.get("capabilities::ct::supportsSimultaneousNRStandaloneInDualSIMMode")
+    prov_ov_ent = caps.get("capabilities::ct::getProvisioningProfileSupport")
+    vin_ov_ent = caps.get("capabilities::ct::supportedVinylSlotCount")
+    ee_ov_ent = caps.get("capabilities::ct::supportsEmergencyQMIExtensions")
+    hotspot_pdp_aligned = bool(init.get("pdp_cap") == 4 and pdp_ov_ent and pdp_ov_ent.get("after") == 4)
+    dsds_dual_sa_aligned = bool(init.get("no_dual_sa") == 1 and dsa_ov_ent and dsa_ov_ent.get("after") == 0)
+    no_esim_physical_dsds_aligned = bool(
+        init.get("no_esim") == 1
+        and prov_ov_ent
+        and prov_ov_ent.get("after") == 0
+        and vin_ov_ent
+        and vin_ov_ent.get("after") == 0
+    )
+    emerg_standard_qmi_aligned = bool(init.get("no_emerg_ext") == 1 and ee_ov_ent and ee_ov_ent.get("after") == 0)
+
     return {
         "schema": VERIFY_SCHEMA,
         "verdict": "PASS" if failed == 0 else "FAIL",
@@ -811,6 +838,18 @@ def verify_bb_userland_live(
             "crashes": crashes,
             "bootargs": ba,
             "pii_categories": pii_hits,
+            "wave9_readiness": {
+                "hotspot_pdp_aligned": hotspot_pdp_aligned,
+                "dsds_dual_sa_aligned": dsds_dual_sa_aligned,
+                "no_esim_physical_dsds_aligned": no_esim_physical_dsds_aligned,
+                "emerg_standard_qmi_aligned": emerg_standard_qmi_aligned,
+                "all_wave6789_aligned": (
+                    hotspot_pdp_aligned
+                    and dsds_dual_sa_aligned
+                    and no_esim_physical_dsds_aligned
+                    and emerg_standard_qmi_aligned
+                ),
+            },
         },
     }
 
@@ -1104,8 +1143,9 @@ def verify_bb_userland_series(
 
 def verify_bb_userland_serial_log(text: str, *, mode: str = "serial-log") -> Dict[str, Any]:
     """Read-only replay audit of a captured COM6 boot/serial log (`nx789j.bb_userland.serial.v1`)."""
-    lines = text.splitlines()
-    pii_hits = scan_zero_pii(text)
+    clean_text = _strip_ansi(text)
+    lines = clean_text.splitlines()
+    pii_hits = scan_zero_pii(clean_text)
 
     bb_lines: List[str] = []
     bootarg_lines: List[str] = []
@@ -1453,6 +1493,16 @@ def _make_fixture(name: str) -> Tuple[str, str, str, str, str]:
             "",
         )
         return w7_log + ims_lines, ps_ok, "", bootargs_ok, "wave7-compat"
+    if name == "live-v58-wave6-com7":
+        # Desensitized real-hardware v58-wave6 COM7 capture (#1117: 18/18 PASS, CommCenter pid=30, native hot.py ps/sysctl)
+        live_abm = abm_hdr.replace("pid=241", "pid=29")
+        live_cc = cc_boot_w8.replace("pid=318", "pid=30")
+        live_ps = "1\t0\tlaunchd\n29\t1\tabm-helper\n30\t1\tCommCenter\n"
+        live_ba = (
+            "status=0: serial=3 debug=0x8 keepsyms=1 -v rd=md0 "
+            "bb_fake_boot=1 bb_ap_media=1 bb_no_esim=1 bb_skywalk=0\x00\n"
+        )
+        return live_abm + live_cc, live_ps, "", live_ba, "boot-ready"
     if name == "fault-prologue":
         bad = cc_boot_w8.replace(
             "hakios-bb: capabilities::ct::supportedPDPContextCount 10 -> 4 (val=0x1ed0ab280 width=8 guard=0x1ed0ab288)\n",
@@ -1572,6 +1622,16 @@ def _make_serial_fixture(name: str) -> str:
         return kernel_hdr + boot_log
     if name == "serial-kernel-only":
         return kernel_hdr
+    if name == "serial-v58-wave6-live":
+        # Desensitized real-hardware v58-wave6 COM6 capture (ANSI escapes + ns timestamp + pid=30 + zero PII false positive)
+        live_log, _, _, _, _ = _make_fixture("live-v58-wave6-com7")
+        return (
+            "\x1b[32m[1765063509123456]\x1b[0m XNU-12377 NX789J boot-args: "
+            "serial=3 debug=0x8 keepsyms=1 bb_fake_boot=1 bb_ap_media=1 bb_no_esim=1 bb_skywalk=0\n"
+            "[1765063510450000] hakios_bb: AppleBaseband virtual QMUX bridge online (pdp_max=4)\n"
+            "[1765063514800000] launchd: com.apple.CommCenter started (pid=30)\n"
+            + live_log
+        )
     if name == "serial-fault-crash":
         return kernel_hdr + "[12.301] CommCenter[318]: EXC_BAD_ACCESS (SIGSEGV) PAC auth failure at 0x1cde2f738\n"
     if name == "serial-fault-fail-closed":
@@ -1597,6 +1657,18 @@ def _make_diff_fixture(name: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         return base_ims, verify_bb_userland_live(log_i, ps_ok, "", ba_ok, expect_profile="ims-ready")
     if name == "diff-improved":
         return base_ims, cand_volte
+    if name == "diff-live-v58-w6-to-w7":
+        w6_log, w6_ps, _, w6_ba, _ = _make_fixture("live-v58-wave6-com7")
+        base_w6 = verify_bb_userland_live(w6_log, w6_ps, "", w6_ba, expect_profile="boot-ready")
+        w7_log = (
+            w6_log
+            + "hakios-bb: skip IMSConfig patch during CarrierBundle verify (src=CFPropertyListCreateWithStream depth=1 count=1)\n"
+            + "hakios-bb: patched IMSConfig plist (src=dictAfterMergingPlistsAtPath count=1 ap=1 sms_fb=1)\n"
+            + "hakios-bb: aliased RTPManager::m_controllers[Baseband(2)] -> AVCRTPStackController (status=1 rtp=0x120040000 avc=0x120050100 prev_qmi=0x120050800 released=1)\n"
+            + "hakios-bb: shouldUseAPMediaStack(wifi=0 apOnly=0 cs=0) -> 1 (count=1)\n"
+        )
+        cand_w7 = verify_bb_userland_live(w7_log, w6_ps, "", w6_ba, expect_profile="volte-active")
+        return base_w6, cand_w7
     if name == "diff-reg-cap-lost":
         bad_log = log_i.replace("supportsEmergencyQMIExtensions 1 -> 0", "supportsEmergencyQMIExtensions 1 -> 1")
         return base_ims, verify_bb_userland_live(bad_log, ps_ok, "", ba_ok, expect_profile="ims-ready")
@@ -1690,7 +1762,7 @@ def run_offline_serial_suite(fixture: str) -> Dict[str, Any]:
     if fixture != "serial-all":
         return verify_bb_userland_serial_log(_make_serial_fixture(fixture), mode=f"offline-fixture-{fixture}")
 
-    healthy = ("serial-boot-clean", "serial-kernel-only")
+    healthy = ("serial-boot-clean", "serial-kernel-only", "serial-v58-wave6-live")
     negatives = (
         "serial-fault-crash",
         "serial-fault-fail-closed",
@@ -1749,7 +1821,7 @@ def run_offline_diff_suite(fixture: str) -> Dict[str, Any]:
         b, c = _make_diff_fixture(fixture)
         return compare_bb_userland_verdicts(b, c, base_label=f"{fixture}:base", cand_label=f"{fixture}:cand")
 
-    healthy = ("diff-steady", "diff-improved")
+    healthy = ("diff-steady", "diff-improved", "diff-live-v58-w6-to-w7")
     negatives = (
         "diff-reg-cap-lost",
         "diff-reg-crash",
@@ -1824,7 +1896,7 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
         log, ps, crashes, ba, prof = _make_fixture(fixture)
         return verify_bb_userland_live(log, ps, crashes, ba, expect_profile=prof)
 
-    healthy_profiles = ("boot-ready", "ims-ready", "volte-active", "wave7-compat")
+    healthy_profiles = ("boot-ready", "ims-ready", "volte-active", "wave7-compat", "live-v58-wave6-com7")
     profile_results: Dict[str, Any] = {}
     all_ok = True
     total_passed = 0
@@ -1940,8 +2012,8 @@ def _build_hot_py_ps_argv(hot_py: pathlib.Path, port: str) -> List[str]:
 
 
 def _strip_hot_run_trailer(text: str) -> str:
-    """Strip trailing `[exit=N]` status line emitted by `scripts/host/hot.py run`."""
-    lines = text.splitlines()
+    """Strip ANSI escapes and trailing `[exit=N]` status line emitted by `scripts/host/hot.py run`."""
+    lines = _strip_ansi(text).splitlines()
     while lines and re.match(r"^\[exit=-?\d+\]$", lines[-1].strip()):
         lines.pop()
     return ("\n".join(lines) + "\n") if lines else ""
@@ -1957,14 +2029,17 @@ def _run_readonly_com7_cmd(
 ) -> str:
     """Execute a strictly whitelisted read-only command via scripts/host/hot.py over COM7 (zero writes)."""
     argv = _build_hot_py_argv(hot_py, port, cmd, force_shell=force_shell)
-    proc = subprocess.run(
-        argv,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_s,
-    )
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return ""
     combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     if (
         proc.returncode != 0
@@ -1975,15 +2050,18 @@ def _run_readonly_com7_cmd(
         and "No such file" in combined
     ):
         fb_argv = _build_hot_py_argv(hot_py, port, cmd, shell="/bin/sh", force_shell=True)
-        proc2 = subprocess.run(
-            fb_argv,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-        )
-        combined = (proc2.stdout or "") + ("\n" + proc2.stderr if proc2.stderr else "")
+        try:
+            proc2 = subprocess.run(
+                fb_argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+            )
+            combined = (proc2.stdout or "") + ("\n" + proc2.stderr if proc2.stderr else "")
+        except subprocess.TimeoutExpired:
+            return ""
     return _strip_hot_run_trailer(combined)
 
 
@@ -1992,18 +2070,21 @@ def _run_readonly_com7_log(hot_py: pathlib.Path, port: str, timeout_s: int) -> s
     with tempfile.TemporaryDirectory(prefix="bb26_pull_") as td:
         local_tmp = pathlib.Path(td) / "hakios_bb26.log"
         argv = _build_hot_py_pull_argv(hot_py, port, READONLY_PULL_LOG_PATH, local_tmp)
-        proc = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-        )
-        if proc.returncode == 0 and local_tmp.is_file():
-            data = local_tmp.read_text(encoding="utf-8", errors="replace")
-            if data.strip():
-                return data
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+            )
+            if proc.returncode == 0 and local_tmp.is_file():
+                data = local_tmp.read_text(encoding="utf-8", errors="replace")
+                if data.strip():
+                    return data
+        except subprocess.TimeoutExpired:
+            pass
     return _run_readonly_com7_cmd(hot_py, port, READONLY_LOG_CMD, timeout_s)
 
 
@@ -2013,16 +2094,19 @@ def _run_readonly_com7_ps(hot_py: pathlib.Path, port: str, timeout_s: int) -> st
     parsed = parse_ps_output(out)
     if parsed["commcenter_alive"] or parsed["zombies"]:
         return out
-    proc = subprocess.run(
-        _build_hot_py_ps_argv(hot_py, port),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_s,
-    )
-    native = _strip_hot_run_trailer(proc.stdout or "")
-    return native if (proc.returncode == 0 and native.strip()) else out
+    try:
+        proc = subprocess.run(
+            _build_hot_py_ps_argv(hot_py, port),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
+        native = _strip_hot_run_trailer(proc.stdout or "")
+        return native if (proc.returncode == 0 and native.strip()) else out
+    except subprocess.TimeoutExpired:
+        return out
 
 
 def _run_readonly_com7_bootargs(hot_py: pathlib.Path, port: str, timeout_s: int) -> str:
@@ -2047,15 +2131,32 @@ def _make_live_com7_exec(hot_py: pathlib.Path, port: str, timeout_s: int) -> Cal
     return _exec
 
 
-def _capture_com7_sample(exec_fn: Callable[[str], str], label: str) -> Dict[str, Any]:
-    """Capture one strictly read-only telemetry snapshot over COM7."""
-    return {
-        "label": label,
-        "log": exec_fn(READONLY_LOG_CMD),
-        "ps": exec_fn(READONLY_PS_CMD),
-        "crashes": exec_fn(READONLY_CRASH_CMD),
-        "bootargs": exec_fn(READONLY_BOOTARGS_CMD),
-    }
+def _capture_com7_sample(
+    exec_fn: Callable[[str], str],
+    label: str,
+    *,
+    retries: int = 1,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Dict[str, Any]:
+    """Capture one strictly read-only telemetry snapshot over COM7 with optional transient retries."""
+    if not (1 <= retries <= 5):
+        raise ValueError(f"--com7-retries must be between 1 and 5 (got {retries})")
+    snap: Dict[str, Any] = {"label": label, "log": "", "ps": "", "crashes": "", "bootargs": ""}
+    for attempt in range(retries):
+        snap = {
+            "label": label,
+            "log": exec_fn(READONLY_LOG_CMD),
+            "ps": exec_fn(READONLY_PS_CMD),
+            "crashes": exec_fn(READONLY_CRASH_CMD),
+            "bootargs": exec_fn(READONLY_BOOTARGS_CMD),
+        }
+        has_log = bool(snap["log"].strip())
+        has_cc = parse_ps_output(snap["ps"])["commcenter_alive"]
+        if has_log and has_cc:
+            break
+        if attempt + 1 < retries:
+            sleep_fn(0.25)
+    return snap
 
 
 def run_com7_live(
@@ -2064,8 +2165,12 @@ def run_com7_live(
     expect_profile: str,
     timeout_s: int,
     transport_fn: Optional[Callable[[str], str]] = None,
+    retries: int = 1,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
     """Read-only live single-shot capture over COM7 (or mock transport in CI)."""
+    if not (1 <= retries <= 5):
+        raise ValueError(f"--com7-retries must be between 1 and 5 (got {retries})")
     if transport_fn is None:
         hot_py = _find_hot_py(hot_py_arg)
         _exec = _make_live_com7_exec(hot_py, port, timeout_s)
@@ -2074,7 +2179,7 @@ def run_com7_live(
             assert_readonly_command(cmd, enforce_whitelist=True)
             return transport_fn(cmd)
 
-    snap = _capture_com7_sample(_exec, "live_t0")
+    snap = _capture_com7_sample(_exec, "live_t0", retries=retries, sleep_fn=sleep_fn)
     return verify_bb_userland_live(
         log_text=snap["log"],
         ps_text=snap["ps"],
@@ -2094,12 +2199,15 @@ def run_com7_series(
     timeout_s: int,
     transport_fn: Optional[Callable[[str], str]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    retries: int = 1,
 ) -> Dict[str, Any]:
     """Read-only multi-sample live soak capture over COM7 (2 <= count <= 60, zero writes)."""
     if not (2 <= count <= 60):
         raise ValueError(f"--com7-series count must be between 2 and 60 (got {count})")
     if not (0 <= interval_ms <= 60000):
         raise ValueError(f"--interval-ms must be between 0 and 60000 (got {interval_ms})")
+    if not (1 <= retries <= 5):
+        raise ValueError(f"--com7-retries must be between 1 and 5 (got {retries})")
 
     if transport_fn is None:
         hot_py = _find_hot_py(hot_py_arg)
@@ -2111,7 +2219,7 @@ def run_com7_series(
 
     samples: List[Dict[str, Any]] = []
     for idx in range(count):
-        samples.append(_capture_com7_sample(_exec, f"com7_t{idx}"))
+        samples.append(_capture_com7_sample(_exec, f"com7_t{idx}", retries=retries, sleep_fn=sleep_fn))
         if idx + 1 < count and interval_ms > 0:
             sleep_fn(interval_ms / 1000.0)
 
@@ -2574,6 +2682,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument("--com7", help="Run strictly read-only live check via hot.py on COM port (e.g. COM7)")
     ap.add_argument("--com7-series", type=int, metavar="N", help="Capture N (2..60) sequential read-only COM7 samples")
+    ap.add_argument("--com7-retries", type=int, default=1, metavar="R", help="Read-only transient COM7 retries (1..5, default: 1)")
     ap.add_argument("--interval-ms", type=int, default=500, help="Delay ms between --com7-series samples (default: 500)")
     ap.add_argument("--hot-py", help="Path to hot.py for --com7 / --com7-series mode")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout seconds in --com7 mode (default: 15)")
@@ -2605,9 +2714,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             interval_ms=args.interval_ms,
             series_mode=args.series_mode,
             timeout_s=args.timeout,
+            retries=args.com7_retries,
         )
     elif args.com7:
-        res = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
+        res = run_com7_live(
+            args.com7,
+            args.hot_py,
+            args.expect_profile,
+            args.timeout,
+            retries=args.com7_retries,
+        )
     elif args.series or args.series_stdin:
         raw = sys.stdin.read() if args.series_stdin else args.series.read_text(encoding="utf-8", errors="replace")
         samples = load_series_text(raw)
