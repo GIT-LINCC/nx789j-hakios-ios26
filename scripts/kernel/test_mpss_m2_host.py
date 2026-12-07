@@ -66,6 +66,7 @@ THIS_PY = Path(__file__).resolve()
 C_HARNESS = r"""
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2163,9 +2164,114 @@ test_w16_20k_strict_ubsan_dsds_dms_chaos(void)
 	    cnt_dsds, cnt_ssr_dms, cnt_nas, cnt_uim, cnt_fmt);
 }
 
-int
-main(void)
+struct w17_m2_worker_arg {
+	uint32_t tid;
+	uint32_t steps;
+	uint32_t ops_done;
+};
+
+static void *
+w17_m2_tsan_worker(void *arg)
 {
+	struct w17_m2_worker_arg *wa = (struct w17_m2_worker_arg *)arg;
+	uint64_t rng = 0x5731374D32545341ULL ^ ((uint64_t)(wa->tid + 1U) * 0x9E3779B97F4A7C15ULL);
+
+	struct mpss_m2_state m2;
+	memset(&m2, 0, sizeof(m2));
+	m2.active = true;
+	make_prov_allow_state(&m2.uim);
+	m2.nas.lte_rsrp = MPSS_M2_SIG_UNAVAIL;
+	m2.nas.nr_ss_rsrp = MPSS_M2_SIG_UNAVAIL;
+	m2.nas.nr_ss_rsrq = MPSS_M2_SIG_UNAVAIL;
+	m2.nas.lte_snr_deci = MPSS_M2_SIG_UNAVAIL;
+	m2.nas.nr_ss_snr_deci = MPSS_M2_SIG_UNAVAIL;
+
+	struct mpss_ims_quiesce sub0, sub1;
+	mpss_ims_quiesce_reset(&sub0);
+	mpss_ims_quiesce_reset_sub(&sub1, QMI_IMS_SUB_SECONDARY);
+
+	uint64_t now_ms = 1000ULL + (uint64_t)wa->tid * 500ULL;
+	uint8_t tlvs[128];
+	char fbuf[768];
+
+	for (uint32_t step = 0U; step < wa->steps; step++) {
+		uint64_t r = w14_m2_xorshift64(&rng);
+		uint32_t b = (uint32_t)(r % 100U);
+		now_ms += 25ULL + ((r >> 8) % 1000ULL);
+
+		if (b < 30U) {
+			struct mpss_ims_quiesce *sm = (((r >> 16) & 1U) == 0U) ? &sub0 : &sub1;
+			if (sm == &sub0 || mpss_ims_sub1_should_start(&sub0)) {
+				(void)mpss_ims_quiesce_eval(sm, true, true, true, now_ms);
+			}
+			uint8_t enc[32];
+			uint32_t elen = 0U;
+			assert(mpss_ims_encode_imss_bind(sm->sub_type, enc, sizeof(enc), &elen) && elen == 14U);
+			assert(mpss_ims_encode_imsa_bind(sm->sub_type, enc, sizeof(enc), &elen) && elen == 14U);
+			if (((r >> 20) & 7U) == 0U) {
+				mpss_ims_quiesce_reset(&sub0);
+				mpss_ims_quiesce_reset_sub(&sub1, QMI_IMS_SUB_SECONDARY);
+			}
+		} else if (b < 60U) {
+			uint32_t rlen = (uint32_t)((r >> 16) % 96U);
+			for (uint32_t i = 0U; i < rlen; i++) tlvs[i] = (uint8_t)w14_m2_xorshift64(&rng);
+			if (((r >> 24) & 1U) == 0U) {
+				struct mpss_m2_uim_card_status st;
+				(void)mpss_m2_uim_parse_card_status(tlvs, rlen, ((r >> 25) & 1U) != 0U, &st);
+				(void)mpss_m2_uim_eval_prov(&m2.uim);
+			} else {
+				(void)mpss_m2_nas_parse_serving(tlvs, rlen, ((r >> 25) & 1U) != 0U, &m2.nas);
+				assert(mpss_m2_nas_rat_str(&m2.nas) != NULL);
+			}
+		} else {
+			(void)mpss_m2_dms_online_eval(6U, false, true, true, false, QMI_DMS_OP_LPM);
+			(void)mpss_bb_ssr_dms_online_eval(true, 1U, true, true, true, true, true, true, false, false, 0ULL, now_ms);
+			struct mpss_m4_wda_fmt wf;
+			memset(&wf, 0, sizeof(wf));
+			wf.valid = true; wf.llp = QMI_WDA_LINK_RAW_IP; wf.ul_agg = QMI_WDA_AGG_QMAP_V5; wf.dl_agg = QMI_WDA_AGG_QMAP_V5;
+			assert(mpss_m4_wda_choose_set_agg(&wf, false) == QMI_WDA_AGG_QMAP_V5);
+			m2.health.valid = true; m2.health.glink_open = true; m2.health.efs_fsg_ro = true;
+			m2.health.proxy_held_mask = 0U; m2.health.efs_rb_err = 0U;
+			(void)mpss_m2_selfcheck_is_ok(&m2.health);
+			mpss_m2_format_summary(&m2, fbuf, sizeof(fbuf));
+			assert(strlen(fbuf) > 0U && strstr(fbuf, "a0000000") == NULL);
+		}
+		wa->ops_done++;
+	}
+	return NULL;
+}
+
+static void
+test_w17_4thread_tsan_concurrent_m2_ro(void)
+{
+	/* Wave 17: 4-thread x 5,000 = 20,000 concurrent M2 UIM/NAS/IMS/DMS/Summary ops (zero data races, TSan-verified) */
+	pthread_t th[4];
+	struct w17_m2_worker_arg args[4];
+	for (uint32_t i = 0U; i < 4U; i++) {
+		args[i].tid = i;
+		args[i].steps = 5000U;
+		args[i].ops_done = 0U;
+		assert(pthread_create(&th[i], NULL, w17_m2_tsan_worker, &args[i]) == 0);
+	}
+	uint32_t total = 0U;
+	for (uint32_t i = 0U; i < 4U; i++) {
+		assert(pthread_join(th[i], NULL) == 0);
+		assert(args[i].ops_done == 5000U);
+		total += args[i].ops_done;
+	}
+	assert(total == 20000U);
+	printf("  [PASS] Wave 17 4-thread x 5,000 = 20,000 concurrent M2 TSan/UBSan zero-race stress (0 races, 0 PII)\n");
+}
+
+int
+main(int argc, char **argv)
+{
+	bool tsan_only = (argc > 1 && strcmp(argv[1], "--tsan-only") == 0);
+	if (tsan_only) {
+		test_w17_4thread_tsan_concurrent_m2_ro();
+		printf("ALL_MPSS_M2_TSAN_TESTS_PASS\n");
+		return 0;
+	}
 	touch_m1_symbols_for_werror();
 	test_uim_card_status_formats();
 	test_uim_provisioning_decision_table();
@@ -2176,6 +2282,7 @@ main(void)
 	test_p0_ims_quiesce_codecs_and_sm();
 	test_w14_uim_nas_ims_m4_20k_fuzz();
 	test_w16_20k_strict_ubsan_dsds_dms_chaos();
+	test_w17_4thread_tsan_concurrent_m2_ro();
 	printf("ALL_MPSS_M2_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -2311,32 +2418,38 @@ def check_static_invariants() -> None:
 
 
 def run_asan_ubsan_tests() -> None:
-    print("[3/5] Compiling & running M2 ASan + UBSan host C unit tests...")
-    clang = shutil.which("clang") or shutil.which("clang-18") or shutil.which("cc")
+    print("[3/5] Compiling & running M2 dual-compiler strict ASan+UBSan + 4-thread ThreadSanitizer tests...")
+    clang = shutil.which("clang-18") or shutil.which("clang") or shutil.which("cc")
+    gcc = shutil.which("gcc")
     assert clang is not None, "no host C compiler found"
     with tempfile.TemporaryDirectory(prefix="mpss_m2_host_") as td:
         td_p = Path(td)
         harness = td_p / "harness_m2.c"
         harness.write_text(C_HARNESS, encoding="utf-8", newline="\n")
-        exe = td_p / "test_mpss_m2"
+        inc_flags = [
+            "-I", str(REPO / "patches/xnu-12377/added/bsd/sys"),
+            "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
+            "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+        ]
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+
+        exe = td_p / "test_mpss_m2_clang"
         cmd = [
             clang, "-std=c11", "-O1", "-g",
             "-Wall", "-Wextra", "-Wformat=2", "-Werror",
             "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+            "-pthread",
             "-DHAKIOS_MODEM_M1_HOST_TEST", "-DHAKIOS_MODEM_M2_HOST_TEST",
-            "-I", str(REPO / "patches/xnu-12377/added/bsd/sys"),
-            "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
-            "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+            *inc_flags,
             str(harness),
             "-o", str(exe),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
-            print("HOST COMPILE STDERR:\n" + res.stderr)
-            raise AssertionError(f"M2 host ASan+UBSan compile failed (rc={res.returncode})")
-        env = os.environ.copy()
-        env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
-        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+            print("HOST COMPILE STDERR (clang):\n" + res.stderr)
+            raise AssertionError(f"M2 host ASan+UBSan compile failed (clang, rc={res.returncode})")
         run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
         e2e_lines: dict[str, str] = {}
         cmp_e2e_lines: dict[str, str] = {}
@@ -2365,8 +2478,57 @@ def run_asan_ubsan_tests() -> None:
             else:
                 print(ln)
         if run.returncode != 0 or "ALL_MPSS_M2_HOST_TESTS_PASS" not in run.stdout:
-            print("HOST RUN STDERR:\n" + run.stderr)
-            raise AssertionError(f"M2 host ASan+UBSan run failed (rc={run.returncode})")
+            print("HOST RUN STDERR (clang):\n" + run.stderr)
+            raise AssertionError(f"M2 host ASan+UBSan run failed (clang, rc={run.returncode})")
+
+        # Track B (gcc dual-compiler strict ASan+LSan+UBSan + byte-for-byte stdout parity vs clang)
+        if gcc and Path(gcc).resolve() != Path(clang).resolve():
+            gcc_exe = td_p / "test_mpss_m2_gcc"
+            gcc_cmd = [
+                gcc, "-std=c11", "-O1", "-g",
+                "-Wall", "-Wextra", "-Wno-format-truncation", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                "-pthread",
+                "-DHAKIOS_MODEM_M1_HOST_TEST", "-DHAKIOS_MODEM_M2_HOST_TEST",
+                *inc_flags,
+                str(harness),
+                "-o", str(gcc_exe),
+            ]
+            g_res = subprocess.run(gcc_cmd, capture_output=True, text=True)
+            if g_res.returncode != 0:
+                print("HOST COMPILE STDERR (gcc):\n" + g_res.stderr)
+                raise AssertionError(f"M2 host ASan+UBSan compile failed (gcc, rc={g_res.returncode})")
+            g_run = subprocess.run([str(gcc_exe)], env=env, capture_output=True, text=True)
+            if g_run.returncode != 0 or "ALL_MPSS_M2_HOST_TESTS_PASS" not in g_run.stdout:
+                print("HOST RUN STDERR (gcc):\n" + g_run.stderr)
+                raise AssertionError(f"M2 host ASan+UBSan run failed (gcc, rc={g_run.returncode})")
+            assert g_run.stdout == run.stdout, "M2 dual-compiler (clang vs gcc) stdout/E2E vector parity mismatch!"
+            print("  [PASS] Wave 17 dual-compiler (gcc) strict ASan+LSan+UBSan full M2 suite (60,000 steps, byte-for-byte clang parity)")
+
+        # Track C (clang ThreadSanitizer): 4-thread x 5,000 = 20,000 concurrent M2 ops (0 data races / 0 deadlocks)
+        tsan_exe = td_p / "test_mpss_m2_tsan"
+        tsan_cmd = [
+            clang, "-std=c11", "-O1", "-g",
+            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+            "-fsanitize=thread", "-fno-omit-frame-pointer", "-pthread",
+            "-DHAKIOS_MODEM_M1_HOST_TEST", "-DHAKIOS_MODEM_M2_HOST_TEST",
+            *inc_flags,
+            str(harness),
+            "-o", str(tsan_exe),
+        ]
+        t_res = subprocess.run(tsan_cmd, capture_output=True, text=True)
+        if t_res.returncode != 0:
+            print("TSAN COMPILE STDERR (M2):\n" + t_res.stderr)
+            raise AssertionError(f"M2 TSan compile failed (rc={t_res.returncode})")
+        tsan_env = os.environ.copy()
+        tsan_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        setarch = shutil.which("setarch")
+        tsan_argv = [setarch, os.uname().machine, "-R", str(tsan_exe), "--tsan-only"] if (setarch and hasattr(os, "uname")) else [str(tsan_exe), "--tsan-only"]
+        t_run = subprocess.run(tsan_argv, env=tsan_env, capture_output=True, text=True)
+        if t_run.returncode != 0 or "ALL_MPSS_M2_TSAN_TESTS_PASS" not in t_run.stdout:
+            print("TSAN RUN STDERR (M2):\n" + t_run.stderr)
+            raise AssertionError(f"M2 TSan run failed (rc={t_run.returncode})")
+        print("  [PASS] Wave 17 clang ThreadSanitizer (-fsanitize=thread) 4-thread 20,000-op M2 zero-data-race verification")
 
     # Wave 8/9/10: verify_mpss_live.py offline single+series+serial suite, C->Py E2E & zero-CDN HTML/MD reports
     py_compile.compile(str(VERIFY_LIVE_PY), doraise=True)
@@ -2884,10 +3046,10 @@ def run_asan_ubsan_tests() -> None:
         assert p_tall.returncode == 0, f"--offline-fixture trend-all failed:\n{p_tall.stdout}\n{p_tall.stderr}"
         tall_doc = json.loads(p_tall.stdout)
         assert tall_doc["schema"] == "nx789j.mpss.trend.v1" and tall_doc["verdict"] == "PASS" and tall_doc["overall_pass"] is True
-        assert tall_doc["trend_status"] == "IMPROVED" and tall_doc["total_waves"] == 4 and tall_doc["wave_count"] == 4 and tall_doc["checks_failed"] == 0
-        assert len(tall_doc["negative_guards"]) >= 5 and all(v == "CAUGHT" for v in tall_doc["negative_guards"].values())
+        assert tall_doc["trend_status"] == "IMPROVED" and tall_doc["total_waves"] == 5 and tall_doc["wave_count"] == 5 and tall_doc["checks_failed"] == 0
+        assert len(tall_doc["negative_guards"]) >= 6 and all(v == "CAUGHT" for v in tall_doc["negative_guards"].values())
 
-        # Wave 16: v58-wave8-live baseline + real C->Py --trend-dir natural-order auto-discovery + severity alert SSR_RELAPSE rc=2
+        # Wave 16-17: v58-wave8-live & v58-wave9-live baselines + real C->Py --trend-dir signed-dedup & --verify-signed-inputs tamper rc=2
         w8_live_j = rep_dir / "w8_live.json"
         p_w8 = subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave8-live", "--json-out", str(w8_live_j)],
@@ -2898,22 +3060,33 @@ def run_asan_ubsan_tests() -> None:
         assert w8_doc["schema"] == "nx789j.mpss.verify.v1" and w8_doc["verdict"] == "PASS" and w8_doc["summary"]["efs_verify_rc"] == 0
         assert w8_doc["summary"]["rmtfs"]["rd_bytes"] == 4194304 and w8_doc["summary"]["ssr"]["total_restarts"] == 0
 
+        w9_live_j = rep_dir / "w9_live.json"
+        w9_bnd_src = rep_dir / "w9_live_bundle_src"
+        p_w9 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave9-live",
+             "--json-out", str(w9_live_j), "--export-bundle", str(w9_bnd_src)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_w9.returncode == 0, f"--offline-fixture v58-wave9-live failed:\n{p_w9.stdout}\n{p_w9.stderr}"
+        w9_doc = json.loads(p_w9.stdout)
+        assert w9_doc["schema"] == "nx789j.mpss.verify.v1" and w9_doc["verdict"] == "PASS" and w9_doc["summary"]["rmtfs"]["rd_bytes"] == 4194304
+
         tr_csv = rep_dir / "mpss_trend.csv"
         tr_html = rep_dir / "mpss_trend.html"
         tr_md = rep_dir / "mpss_trend.md"
         tr_bnd = rep_dir / "mpss_trend_bundle"
         p_tr_ok = subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--trend",
-             f"w6_fault={c_cur_err_j}", f"w7_live={w7_live_j}", f"w8_live={w8_live_j}", f"w8_dark={c_cur_ok_j}",
+             f"w6_fault={c_cur_err_j}", f"w7_live={w7_live_j}", f"w8_live={w8_live_j}", f"w9_live={w9_live_j}", f"w9_dark={c_cur_ok_j}",
              "--csv-out", str(tr_csv), "--report-html", str(tr_html),
              "--report-md", str(tr_md), "--export-bundle", str(tr_bnd)],
             capture_output=True, text=True, check=False,
         )
         assert p_tr_ok.returncode == 0, f"Real C->Py --trend positive failed:\n{p_tr_ok.stdout}\n{p_tr_ok.stderr}"
         tr_doc = json.loads(p_tr_ok.stdout)
-        assert tr_doc["schema"] == "nx789j.mpss.trend.v1" and tr_doc["verdict"] == "PASS" and tr_doc["trend_status"] == "IMPROVED" and tr_doc["total_waves"] == 4
+        assert tr_doc["schema"] == "nx789j.mpss.trend.v1" and tr_doc["verdict"] == "PASS" and tr_doc["trend_status"] == "IMPROVED" and tr_doc["total_waves"] == 5
         csv_raw = tr_csv.read_bytes()
-        assert b"\r" not in csv_raw and b"w6_fault" in csv_raw and b"w7_live" in csv_raw and b"w8_live" in csv_raw and b"w8_dark" in csv_raw
+        assert b"\r" not in csv_raw and b"w6_fault" in csv_raw and b"w7_live" in csv_raw and b"w8_live" in csv_raw and b"w9_live" in csv_raw and b"w9_dark" in csv_raw
         h_tr = assert_clean_offline_report(tr_html, tr_md, "Multi-Wave MPSS Evolution Trend")
         assert "Multi-Wave MPSS Evolution" in h_tr and "rmt:" in h_tr
         p_tr_bnd = subprocess.run(
@@ -2924,21 +3097,33 @@ def run_asan_ubsan_tests() -> None:
         tr_bnd_doc = json.loads(p_tr_bnd.stdout)
         assert tr_bnd_doc["schema"] == "nx789j.mpss.bundle_verify.v1" and tr_bnd_doc["verdict"] == "PASS"
 
-        # --trend-dir natural-order chronological auto-discovery (01 < 02 < 03 < 10)
+        # --trend-dir natural-order auto-discovery + dual-source signed-bundle deduplication + --verify-signed-inputs tamper refusal
         tdir = rep_dir / "trend_dir_waves"
         tdir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(c_cur_err_j, tdir / "01_v58w6_fault.json")
         shutil.copy2(w7_live_j, tdir / "02_v58w7_live.json")
         shutil.copy2(w8_live_j, tdir / "03_v58w8_live.json")
-        shutil.copy2(c_cur_ok_j, tdir / "10_v58w8_dark.json")
+        shutil.copy2(w9_live_j, tdir / "04_v58w9_live.json")
+        shutil.copytree(w9_bnd_src, tdir / "04_v58w9_live_bundle")
+        shutil.copy2(c_cur_ok_j, tdir / "10_v58w9_dark.json")
         p_tdir = subprocess.run(
-            [sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(tdir)],
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(tdir), "--verify-signed-inputs"],
             capture_output=True, text=True, check=False,
         )
-        assert p_tdir.returncode == 0, f"--trend-dir failed:\n{p_tdir.stdout}\n{p_tdir.stderr}"
+        assert p_tdir.returncode == 0, f"--trend-dir --verify-signed-inputs failed:\n{p_tdir.stdout}\n{p_tdir.stderr}"
         tdir_doc = json.loads(p_tdir.stdout)
         assert tdir_doc["schema"] == "nx789j.mpss.trend.v1" and tdir_doc["verdict"] == "PASS" and tdir_doc["trend_status"] == "IMPROVED"
-        assert [w["label"] for w in tdir_doc["waves"]] == ["01_v58w6_fault", "02_v58w7_live", "03_v58w8_live", "10_v58w8_dark"]
+        assert [w["label"] for w in tdir_doc["waves"]] == ["01_v58w6_fault", "02_v58w7_live", "03_v58w8_live", "04_v58w9_live", "10_v58w9_dark"]
+
+        # Tamper 1 byte in signed wave 9 bundle -> --verify-signed-inputs MUST fail-closed rc=2 (never fall back to flat JSON!)
+        tamper_v = tdir / "04_v58w9_live_bundle" / "mpss_verdict.json"
+        tamper_v.write_bytes(tamper_v.read_bytes() + b" ")
+        p_tdir_bad = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(tdir), "--verify-signed-inputs"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tdir_bad.returncode == 2, f"tampered signed bundle in --trend-dir should return 2, got {p_tdir_bad.returncode}"
+        assert json.loads(p_tdir_bad.stdout)["verdict"] == "FAIL"
 
         p_tr_bad = subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--trend", f"w8_live={w8_live_j}", f"w9_reg={c_cur_err_j}"],
@@ -2957,8 +3142,8 @@ def run_asan_ubsan_tests() -> None:
         assert tr_ssr_doc["trend_status"] == "REGRESSED" and any(a["code"] == "SSR_RELAPSE" for a in tr_ssr_doc["alerts"])
 
     print(
-        f"  [PASS] Wave 8-16 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
-        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + COM6 serial + --compare diff + v58-w7/w8 + --trend/--trend-dir CSV/SVG + bundle_verify.v1/--require-pass + --com7-retries E2E"
+        f"  [PASS] Wave 8-17 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
+        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + v58-w7/w8/w9 COM6/live + --trend-dir --verify-signed-inputs + bundle_verify.v1 + --com7-retries E2E"
     )
 
 

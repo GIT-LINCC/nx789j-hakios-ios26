@@ -83,6 +83,7 @@ THIS_PY = Path(__file__).resolve()
 C_HARNESS = r"""
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -3424,9 +3425,151 @@ test_w16_30k_strict_ubsan_soak_chaos(void)
 	    cnt_rmt, cnt_dhms, cnt_gl, cnt_tftp, cnt_qmi, cnt_ssr);
 }
 
-int
-main(void)
+struct w17_m1_worker_arg {
+	uint32_t tid;
+	uint32_t steps;
+	uint32_t ops_done;
+};
+
+static void *
+w17_m1_tsan_worker(void *arg)
 {
+	struct w17_m1_worker_arg *wa = (struct w17_m1_worker_arg *)arg;
+	uint64_t rng = 0x5731374D31545341ULL ^ ((uint64_t)(wa->tid + 1U) * 0x9E3779B97F4A7C15ULL);
+
+	uint64_t lowdma = 0xC0000000ULL + ((uint64_t)wa->tid << 28);
+	uint64_t stage = (lowdma + MPSS_LOWDMA_STAGE_OFF + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+	uint64_t rmtfs_pa = (lowdma + (128ULL << 20) - MPSS_RMTFS_MEM_SIZE - MPSS_RMTFS_TOP_GUARD) & ~(uint64_t)PAGE_MASK;
+	uint64_t apa = 0ULL, asz = 0ULL;
+	assert(mpss_m1_memshare_carve_arena(lowdma, 128U, 1U, stage, rmtfs_pa, &apa, &asz));
+
+	struct qmi_cap *qcap = (struct qmi_cap *)calloc(1U, sizeof(*qcap));
+	assert(qcap != NULL);
+	struct mpss_m1_dhms dhms;
+	struct mpss_m1_dhms_ops dops = {
+		.ctx = qcap, .tx = cap_qmi_tx, .log = NULL,
+		.zero_slab = cap_dhms_zero, .assign_slab = cap_dhms_assign,
+	};
+	mpss_m1_dhms_init(&dhms, &dops, apa, asz);
+
+	struct mpss_m1_ssreq ssreq;
+	mpss_m1_ssreq_init(&ssreq, cap_qmi_tx, NULL, qcap);
+	struct mpss_m1_servreg servreg;
+	mpss_m1_servreg_init(&servreg, cap_qmi_tx, NULL, qcap);
+	servreg.found = true; servreg.node = 0U; servreg.port = 400U + wa->tid;
+
+	struct mpss_proxy_tracker pt;
+	memset(&pt, 0, sizeof(pt));
+	struct mpss_ssr_tracker ssr;
+	mpss_ssr_tracker_reset(&ssr);
+	struct mpss_gl_tx_starve_guard sg;
+	mpss_gl_tx_starve_reset(&sg);
+	struct mpss_tftp_guard tg;
+	mpss_tftp_guard_init(&tg);
+
+	static const uint32_t cids[5] = { 1U, 2U, 5U, 7U, 8U };
+	uint64_t now_ms = 5000ULL + (uint64_t)wa->tid * 1000ULL;
+	uint32_t streak = 0U;
+	uint8_t buf[160];
+
+	for (uint32_t step = 0U; step < wa->steps; step++) {
+		uint64_t r = w13_xorshift64(&rng);
+		uint32_t b = (uint32_t)(r % 100U);
+		uint32_t port = 16U + wa->tid * 128U + (uint32_t)((r >> 8) % 64U);
+		now_ms += 10ULL + ((r >> 16) % 200ULL);
+		qcap->cnt = 0U;
+
+		if (b < 35U) {
+			uint32_t cid = cids[(r >> 20) % 5U];
+			uint32_t rp = 0U;
+			uint32_t op = (uint32_t)((r >> 24) & 3U);
+			if (op <= 1U) {
+				uint32_t sz = 0x10000U * (1U + (uint32_t)((r >> 28) % 16U));
+				assert(m1_tlv_put_u32(buf, sizeof(buf), &rp, 0x01U, sz));
+				assert(m1_tlv_put_u32(buf, sizeof(buf), &rp, 0x02U, cid));
+				assert(m1_tlv_put_u32(buf, sizeof(buf), &rp, 0x04U, step));
+				mpss_m1_dhms_handle_req(&dhms, 0U, port, (uint16_t)step, QMI_DHMS_ALLOC_GENERIC, buf, rp);
+			} else if (op == 2U) {
+				assert(m1_tlv_put_u32(buf, sizeof(buf), &rp, 0x10U, cid));
+				mpss_m1_dhms_handle_req(&dhms, 0U, port, (uint16_t)step, QMI_DHMS_FREE_GENERIC, buf, rp);
+			} else {
+				(void)mpss_m1_dhms_release_all(&dhms, true);
+				assert(dhms.active_slabs == 0U && qcap->assign_to_mpss == qcap->assign_to_hlos);
+			}
+			assert(dhms.used_bytes <= dhms.arena_sz);
+		} else if (b < 65U) {
+			uint32_t rp = 0U;
+			uint32_t sub = (uint32_t)((r >> 20) % 3U);
+			if (sub == 0U) {
+				assert(m1_tlv_put_u32(buf, sizeof(buf), &rp, 0x01U, (uint32_t)(r >> 28)));
+				mpss_m1_ssreq_handle_req(&ssreq, 0U, port, (uint16_t)step, QMI_SSREQ_SYSTEM_SHUTDOWN, buf, rp);
+			} else if (sub == 1U) {
+				assert(m1_tlv_put_result(buf, sizeof(buf), &rp, 0U, 0U));
+				assert(m1_tlv_put_u32(buf, sizeof(buf), &rp, 0x10U, QMI_SERVREG_STATE_UP));
+				mpss_m1_servreg_handle_rx(&servreg, 0U, port, QMI_FLAG_RESP, QMI_SERVREG_REGISTER_REQ, buf, rp);
+			} else {
+				struct mpss_m1_dms_op_info di;
+				uint8_t opv = (uint8_t)((r >> 24) & 7U);
+				assert(m1_tlv_put_result(buf, sizeof(buf), &rp, 0U, 0U));
+				assert(m1_tlv_put(buf, sizeof(buf), &rp, 0x01U, &opv, 1U));
+				assert(mpss_m1_dms_parse_op_mode(buf, rp, &di));
+				assert(mpss_m1_dms_op_name(di.op_mode) != NULL);
+			}
+		} else {
+			mpss_proxy_tracker_begin_attempt(&pt);
+			pt.held_mask = MPSS_PROXY_ALL;
+			uint32_t dr = 0U, fl = 0U;
+			mpss_proxy_apply_drop_result(&pt.held_mask, MPSS_PROXY_ALL, MPSS_PROXY_ALL, &dr, &fl);
+			assert(pt.held_mask == 0U && fl == 0U);
+			uint32_t bo = 0U;
+			enum mpss_ssr_deny_reason deny = MPSS_SSR_ALLOW;
+			(void)mpss_ssr_policy_eval(&ssr, true, true, false, 390, MPSS_SSR_HEALTHY_UPTIME_MS,
+			    0, 0, false, true, false, 3U, &bo, &deny);
+			if (ssr.total_restarts >= MPSS_SSR_TOTAL_CAP) mpss_ssr_tracker_reset(&ssr);
+			mpss_gl_tx_starve_on_wake(&sg, &streak, now_ms);
+			(void)mpss_gl_tx_starve_on_eagain(&sg, now_ms - 100ULL, 128U, &streak, false, 128U, now_ms);
+			(void)mpss_tftp_guard_before_poll(&tg, true, true, now_ms);
+		}
+		wa->ops_done++;
+	}
+
+	(void)mpss_m1_dhms_release_all(&dhms, true);
+	assert(dhms.active_slabs == 0U && qcap->assign_to_mpss == qcap->assign_to_hlos);
+	free(qcap);
+	return NULL;
+}
+
+static void
+test_w17_4thread_tsan_concurrent_m1_ro(void)
+{
+	/* Wave 17: 4-thread x 7,500 = 30,000 concurrent M1 state-machine ops (zero shared mutable globals, TSan-verified) */
+	pthread_t th[4];
+	struct w17_m1_worker_arg args[4];
+	for (uint32_t i = 0U; i < 4U; i++) {
+		args[i].tid = i;
+		args[i].steps = 7500U;
+		args[i].ops_done = 0U;
+		assert(pthread_create(&th[i], NULL, w17_m1_tsan_worker, &args[i]) == 0);
+	}
+	uint32_t total = 0U;
+	for (uint32_t i = 0U; i < 4U; i++) {
+		assert(pthread_join(th[i], NULL) == 0);
+		assert(args[i].ops_done == 7500U);
+		total += args[i].ops_done;
+	}
+	assert(total == 30000U);
+	printf("  [PASS] Wave 17 4-thread x 7,500 = 30,000 concurrent M1 TSan/UBSan zero-race stress (0 races, 0 leaks)\n");
+}
+
+int
+main(int argc, char **argv)
+{
+	bool tsan_only = (argc > 1 && strcmp(argv[1], "--tsan-only") == 0);
+	if (tsan_only) {
+		test_w17_4thread_tsan_concurrent_m1_ro();
+		printf("ALL_MPSS_M1_TSAN_TESTS_PASS\n");
+		return 0;
+	}
 	test_fat16_reader();
 	test_tftp_server();
 	test_dhms_memshare();
@@ -3441,6 +3584,7 @@ main(void)
 	test_w14_dhms_ssreq_servreg_tftp_30k_fuzz();
 	test_w15_v58w7_4mb_rmtfs_and_ssr16_exhaustion();
 	test_w16_30k_strict_ubsan_soak_chaos();
+	test_w17_4thread_tsan_concurrent_m1_ro();
 	free(g_fat_img);
 	printf("ALL_MPSS_M1_HOST_TESTS_PASS\n");
 	return 0;
@@ -3555,8 +3699,9 @@ def check_static_invariants() -> None:
     assert "READONLY_ALLOWED_SYSCTLS" in vtxt and "def run_com7_series(" in vtxt
     assert "def verify_mpss_serial_log(" in vtxt and "def compare_mpss_verdicts(" in vtxt
     assert "def export_mpss_bundle(" in vtxt and "def verify_mpss_bundle(" in vtxt
-    assert "def build_mpss_trend_ledger(" in vtxt and '"v58-wave7-live"' in vtxt and '"v58-wave8-live"' in vtxt
+    assert "def build_mpss_trend_ledger(" in vtxt and '"v58-wave7-live"' in vtxt and '"v58-wave8-live"' in vtxt and '"v58-wave9-live"' in vtxt
     assert "def discover_trend_snapshots(" in vtxt and '"--trend-dir"' in vtxt and '"trend_status"' in vtxt
+    assert "def _canonical_trend_wave_key(" in vtxt and '"--verify-signed-inputs"' in vtxt
     assert "def render_report_html(" in vtxt and "def render_report_markdown(" in vtxt
     assert "def _validate_com7_port(" in vtxt and '"long-soak-guard-evolution"' in vtxt
     assert "class Com7TransportError(" in vtxt and "def run_offline_bundle_suite(" in vtxt and '"--require-pass"' in vtxt
@@ -3612,37 +3757,76 @@ def check_static_invariants() -> None:
 
 
 def run_asan_ubsan_tests() -> None:
-    print("[3/5] Compiling & running ASan + UBSan host C unit tests...")
-    clang = shutil.which("clang") or shutil.which("clang-18") or shutil.which("cc")
+    print("[3/5] Compiling & running M1 dual-compiler strict ASan+UBSan + 4-thread ThreadSanitizer tests...")
+    clang = shutil.which("clang-18") or shutil.which("clang") or shutil.which("cc")
+    gcc = shutil.which("gcc")
     assert clang is not None, "no host C compiler found"
     with tempfile.TemporaryDirectory(prefix="mpss_m1_host_") as td:
         td_p = Path(td)
         harness = td_p / "harness.c"
         harness.write_text(C_HARNESS, encoding="utf-8", newline="\n")
-        exe = td_p / "test_mpss_m1"
-        cmd = [
-            clang, "-std=c11", "-O1", "-g",
-            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
-            "-DHAKIOS_TFTP_HOST_TEST", "-DHAKIOS_MODEM_M1_HOST_TEST",
+        inc_flags = [
             "-I", str(REPO / "patches/xnu-12377/added/bsd/sys"),
             "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
             "-I", str(REPO / "patches/xnu-12377/added/bsd"),
-            str(TFTP_C), str(harness),
-            "-o", str(exe),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            print("HOST COMPILE STDERR:\n" + res.stderr)
-            raise AssertionError(f"host ASan+UBSan compile failed (rc={res.returncode})")
         env = os.environ.copy()
         env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
-        print(run.stdout, end="")
-        if run.returncode != 0 or "ALL_MPSS_M1_HOST_TESTS_PASS" not in run.stdout:
-            print("HOST RUN STDERR:\n" + run.stderr)
-            raise AssertionError(f"host ASan+UBSan run failed (rc={run.returncode})")
+
+        # Track A (clang) + Track B (gcc if present): strict -fno-sanitize-recover=undefined ASan+LSan+UBSan (240k steps each)
+        compilers: list[tuple[str, str, list[str]]] = [("clang", clang, ["-Wformat=2"])]
+        if gcc and Path(gcc).resolve() != Path(clang).resolve():
+            compilers.append(("gcc", gcc, ["-Wno-format-truncation"]))
+        for tag, cc_bin, extra_w in compilers:
+            exe = td_p / f"test_mpss_m1_{tag}"
+            cmd = [
+                cc_bin, "-std=c11", "-O1", "-g",
+                "-Wall", "-Wextra", *extra_w, "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                "-pthread",
+                "-DHAKIOS_TFTP_HOST_TEST", "-DHAKIOS_MODEM_M1_HOST_TEST",
+                *inc_flags,
+                str(TFTP_C), str(harness),
+                "-o", str(exe),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                print(f"HOST COMPILE STDERR ({tag}):\n" + res.stderr)
+                raise AssertionError(f"host ASan+UBSan compile failed ({tag}, rc={res.returncode})")
+            run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
+            if tag == "clang":
+                print(run.stdout, end="")
+            if run.returncode != 0 or "ALL_MPSS_M1_HOST_TESTS_PASS" not in run.stdout:
+                print(f"HOST RUN STDERR ({tag}):\n" + run.stderr)
+                raise AssertionError(f"host ASan+UBSan run failed ({tag}, rc={run.returncode})")
+            if tag != "clang":
+                print(f"  [PASS] Wave 17 dual-compiler ({tag}) strict ASan+LSan+UBSan full M1 suite (240,000 steps, 0 errors/leaks)")
+
+        # Track C (clang ThreadSanitizer): 4-thread x 7,500 = 30,000 concurrent M1 ops (0 data races / 0 deadlocks)
+        tsan_exe = td_p / "test_mpss_m1_tsan"
+        tsan_cmd = [
+            clang, "-std=c11", "-O1", "-g",
+            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+            "-fsanitize=thread", "-fno-omit-frame-pointer", "-pthread",
+            "-DHAKIOS_TFTP_HOST_TEST", "-DHAKIOS_MODEM_M1_HOST_TEST",
+            *inc_flags,
+            str(TFTP_C), str(harness),
+            "-o", str(tsan_exe),
+        ]
+        t_res = subprocess.run(tsan_cmd, capture_output=True, text=True)
+        if t_res.returncode != 0:
+            print("TSAN COMPILE STDERR:\n" + t_res.stderr)
+            raise AssertionError(f"M1 TSan compile failed (rc={t_res.returncode})")
+        tsan_env = os.environ.copy()
+        tsan_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        setarch = shutil.which("setarch")
+        tsan_argv = [setarch, os.uname().machine, "-R", str(tsan_exe), "--tsan-only"] if (setarch and hasattr(os, "uname")) else [str(tsan_exe), "--tsan-only"]
+        t_run = subprocess.run(tsan_argv, env=tsan_env, capture_output=True, text=True)
+        if t_run.returncode != 0 or "ALL_MPSS_M1_TSAN_TESTS_PASS" not in t_run.stdout:
+            print("TSAN RUN STDERR:\n" + t_run.stderr)
+            raise AssertionError(f"M1 TSan run failed (rc={t_run.returncode})")
+        print("  [PASS] Wave 17 clang ThreadSanitizer (-fsanitize=thread) 4-thread 30,000-op M1 zero-data-race verification")
 
 
 def check_xnu_shadow_compile() -> None:

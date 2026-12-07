@@ -65,6 +65,7 @@ VALID_PROFILES = (
     "handover-fallback",
     "v58-wave7-live",
     "v58-wave8-live",
+    "v58-wave9-live",
 )
 
 VALID_SERIES_PROFILES = (
@@ -81,6 +82,7 @@ VALID_SERIAL_PROFILES = (
     "ssr-recovered",
     "dsds-active",
     "single-sim-skip",
+    "v58-wave9-live",
 )
 
 # Strictly whitelisted read-only sysctl names for --com7 mode (never pass a value argument!).
@@ -886,6 +888,32 @@ def verify_mpss_snapshot(
             f"vrc={m1['efs']['verify_rc'] if m1 else None} rmtfs_rd={rmt['rd_bytes'] if rmt else None}B "
             f"rmtfs_e={rmt['errs'] if rmt else None} servreg={srvr['reg'] if srvr else None} "
             f"fsg_ro={guard['efs_fsg_ro'] if guard else None}")
+    elif expect_profile == "v58-wave9-live":
+        rmt = m1.get("rmtfs") if m1 is not None else None
+        srvr = m1.get("servreg") if m1 is not None else None
+        w9_ok = (
+            m1 is not None
+            and m1["state"] == "running"
+            and m1["ssr"]["crashes"] == 0
+            and m1["ssr"]["total_restarts"] == 0
+            and m1["efs"]["ready"] == 1
+            and m1["efs"]["verify_rc"] == 0
+            and rmt is not None
+            and rmt["opens"] >= 2
+            and rmt["rd_bytes"] >= 4194304
+            and rmt["errs"] == 0
+            and srvr is not None
+            and srvr["reg"] == 1
+            and guard is not None
+            and guard["efs_fsg_ro"] == 1
+            and guard["efs_rb_err"] == 0
+            and (efs_rc in (None, 0))
+        )
+        add("profile_v58_wave9_live", w9_ok,
+            f"state={m1['state'] if m1 else None} ssr_tot={m1['ssr']['total_restarts'] if m1 else None} "
+            f"vrc={m1['efs']['verify_rc'] if m1 else None} rmtfs_rd={rmt['rd_bytes'] if rmt else None}B "
+            f"rmtfs_e={rmt['errs'] if rmt else None} servreg={srvr['reg'] if srvr else None} "
+            f"fsg_ro={guard['efs_fsg_ro'] if guard else None}")
 
     return _finalize_verdict(expect_profile, checks, m1, m2, efs_rc)
 
@@ -945,6 +973,18 @@ def _make_fixture(profile: str) -> tuple[str, str, int]:
             rmt_open=2, rmt_reaps=0,
             tftp_str="tftp(rrq=51/38,wrq=4/4,err=3,rej=0,req=57,tx=482768B,rx=6B)",
             rmtfs_str="rmtfs(o=2,a=1,r=3/4194304B,w=0/0B,e=0)",
+            servreg_str="servreg(reg=1,i=1,a=1,st=0x1fffffff)",
+            plmn="460-01", oper="CUCC",
+            crash="clean",
+        )
+    elif profile == "v58-wave9-live":
+        # Sanitized live NX789J SM8750 v58-wave9 silicon baseline (#1267: 72.3s boot, verify_mpss_live:com7 PASS, 0 SSR, 4 MiB rmtfs, fsg_ro=1)
+        cfg.update(
+            up_s=91, ssr_c=0, ssr_r=0, ssr_tot=0, ssr_hr=0,
+            efs_rdy=1, efs_vrc=0,
+            rmt_open=2, rmt_reaps=0,
+            tftp_str="tftp(rrq=51/38,wrq=4/4,err=3,rej=0,req=57,tx=482768B,rx=6B)",
+            rmtfs_str="rmtfs(o=2,a=1,r=3/4194304B,w=1/4194304B,e=0)",
             servreg_str="servreg(reg=1,i=1,a=1,st=0x1fffffff)",
             plmn="460-01", oper="CUCC",
             crash="clean",
@@ -2326,6 +2366,21 @@ def verify_mpss_serial_log(
         ssim_ok = bool(sub1_latest) and sub1_latest[-1]["skipped"] == 1
         add("serial_profile_single_sim_skip", ssim_ok,
             f"sub1_latest={sub1_latest[-1] if sub1_latest else None}")
+    elif serial_profile == "v58-wave9-live":
+        w9s_ok = (
+            len(boots) == 1
+            and len(ssrs) == 0
+            and len(parsed["fatals"]) == 0
+            and len(parsed["efs_fsg_ro_locks"]) >= 1
+            and bool(sub0_latest) and sub0_latest[-1]["reason"] == "quiesced"
+            and bool(sub1_latest) and sub1_latest[-1]["reason"] == "quiesced" and sub1_latest[-1]["skipped"] == 0
+            and len(parsed["heartbeats"]) >= 3
+            and len(parsed["rmtfs_errors"]) == 0
+            and (len(efs_bad) + len(end_efs_bad)) == 0
+        )
+        add("serial_profile_v58_wave9_live", w9s_ok,
+            f"boots={len(boots)} last_ms={boots[-1]['ready_ms'] if boots else None} ssrs={len(ssrs)} "
+            f"fsg_ro={len(parsed['efs_fsg_ro_locks'])} hbs={len(parsed['heartbeats'])}")
 
     passed = sum(1 for c in checks if c["ok"])
     failed = len(checks) - passed
@@ -2397,6 +2452,35 @@ def _make_serial_fixture(profile: str) -> str:
         return "\n".join(boot0_head + [sub1_dsds] + tail_ok) + "\n"
     if profile == "single-sim-skip":
         return "\n".join(boot0_head + [sub1_skip] + tail_ok) + "\n"
+    if profile == "v58-wave9-live":
+        # Sanitized live NX789J SM8750 v58-wave9 COM6 boot replay (#1267: 577ms MPSS READY, 4 MiB EFS-RAM R/W, SUB0+SUB1 quiesced, 3 heartbeats)
+        return "\n".join([
+            "mpss-m1: === START M1+M2 RESIDENT+UIM/NAS MPSS MODE (mode=6, keep=1, timeout=0s, ssr_max=3, dms_poll=5s, bb_uim_prov=0, bb_dms_online=0, bb=1, bb_ipa=1, bb_ims_q=1, ZERO LUN5 writes) ===",
+            "mpss-m1:   EFS gate load rc=0 ready=1 (fs1=4194304 fs2=4194304 fsg=4194304 fsc=131072; ZERO LUN5 writes)",
+            "mpss-m1:   per-client RPMh proxy voted (MODEM slot): held=0x1f (cx=1 mss=1 MC0=1(333) SH0=1(333) CE0=1(16383) ACV=1)",
+            "mpss-l2:   ipa_fws (PAS 0xf): PAS_AUTH_AND_RESET rc=0 ans=0x0",
+            "mpss-l2:   modem_dtb (PAS 0x26): PAS_AUTH_AND_RESET rc=0 ans=0x0",
+            "mpss-l2:   modem (PAS 0x4): PAS_AUTH_AND_RESET rc=0 ans=0x0",
+            "mpss-m1:   +577 ms SMP2P slave-kernel=0x6 READY HANDOVER",
+            "mpss-m1:   boot #0 MPSS READY in 577 ms (hakios_mpss_state=1)",
+            "mpss-m1:   EFS golden fsg locked read-only post-boot (ZERO LUN5 writes)",
+            "mpss-m1:   per-client RPMh proxy drop (handover, prev=0x1f dropped=0x1f rem=0x0; shared Wi-Fi/ADSP/GPU rails preserved)",
+            "mpss-m1:   QRTR NEW_SERVER -> node 0: core=4/4 (pd64/rmtfs14/dhms52/ssreq53), tftp4096=16/16, ipa49=1/1",
+            "mpss-m1:   servreg_notif registered (pd_state=0x1fffffff)",
+            "mpss-m1:   rmtfs OPEN \"/boot/modem_fs1\" -> caller=1 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)",
+            "mpss-m1:   rmtfs OPEN \"/boot/modem_fs2\" -> caller=2 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)",
+            "mpss-m1:   rmtfs ALLOC_BUFF caller=1 sz=4194304 -> pa=0xc1274000",
+            "mpss-m1:   rmtfs[EFS-RAM]: READ \"/boot/modem_fs1\" (ents=1 sec=1 phys=0xc1274200 bytes=512 rc=0)",
+            "mpss-m1:   rmtfs[EFS-RAM]: READ \"/boot/modem_fs2\" (ents=1 sec=1 phys=0xc1274200 bytes=512 rc=0)",
+            "mpss-m1:   rmtfs[EFS-RAM]: READ \"/boot/modem_fs2\" (ents=2 sec=8190 phys=0xc1274400 bytes=4193280 rc=0)",
+            "mpss-m1:   M3 baseband bridge -> modem_ready=1 (+1838 ms, dms=1 nas=1 uim=1 wds=1 wda=1 dpm=1 ipa_rdy=1)",
+            "mpss-ims:  done (quiesced: ims_en 1->0 volte 1->1 reg 0->0 retries=0)",
+            "mpss-ims[sub1]: done (quiesced: ims_en 1->0 volte 1->1 skipped=0 retries=0)",
+            "mpss-m1:   heartbeat +31s: op_mode=-1(UNKNOWN) tftp(rrq=51/38 wrq=4/4 req=57) dhms(slabs=0 used=0K) rmtfs(r=3 w=0) servreg(st=0x1fffffff ack=0)",
+            "mpss-m1:   heartbeat +61s: op_mode=-1(UNKNOWN) tftp(rrq=51/38 wrq=4/4 req=57) dhms(slabs=0 used=0K) rmtfs(r=3 w=0) servreg(st=0x1fffffff ack=0)",
+            "mpss-m1:   rmtfs[EFS-RAM]: WRITE(RAM-only) \"/boot/modem_fs1\" (ents=1 sec=0 phys=0xc1274000 bytes=4194304 rc=0)",
+            "mpss-m1:   heartbeat +91s: op_mode=-1(UNKNOWN) tftp(rrq=51/38 wrq=4/4 req=57) dhms(slabs=0 used=0K) rmtfs(r=3 w=1) servreg(st=0x1fffffff ack=0)",
+        ]) + "\n"
     if profile == "ssr-recovered":
         ssr_seq = [
             "mpss-m1:   MPSS FATAL during resident run (+480000 ms): \"dog_hb_expired\"",
@@ -2439,7 +2523,7 @@ def run_offline_serial_suite() -> dict[str, Any]:
     total_passed = 0
     total_failed = 0
 
-    for prof in ("clean-boot", "ssr-recovered", "dsds-active", "single-sim-skip"):
+    for prof in ("clean-boot", "ssr-recovered", "dsds-active", "single-sim-skip", "v58-wave9-live"):
         log_txt = _make_serial_fixture(prof)
         res = verify_mpss_serial_log(log_txt, serial_profile=prof)
         serial_results[prof] = {
@@ -2871,11 +2955,16 @@ def run_offline_compare_suite() -> dict[str, Any]:
     else:
         total_passed += 1
 
-    # Wave 16: Live silicon v58-wave7-live -> #1196 v58-wave8-live zero-regression steady check
+    # Wave 16-17: Live silicon v58-wave7 -> v58-wave8 -> v58-wave9 zero-regression steady checks
     v_w8_live = verify_mpss_snapshot(*_make_fixture("v58-wave8-live"), expect_profile="v58-wave8-live")
     r_snap_w7_w8 = compare_mpss_verdicts(
         v_w7_live, v_w8_live,
         base_label="v58-wave7-live", cur_label="v58-wave8-live",
+    )
+    v_w9_live = verify_mpss_snapshot(*_make_fixture("v58-wave9-live"), expect_profile="v58-wave9-live")
+    r_snap_w8_w9 = compare_mpss_verdicts(
+        v_w8_live, v_w9_live,
+        base_label="v58-wave8-live", cur_label="v58-wave9-live",
     )
 
     for tag, res in (
@@ -2885,6 +2974,7 @@ def run_offline_compare_suite() -> dict[str, Any]:
         ("v58w6-to-v58w7-rmtfs-recovered", r_w6_to_w7),
         ("v58w6-to-v58w7-live-snapshot-recovered", r_snap_w6_w7),
         ("v58w7-to-v58w8-live-steady", r_snap_w7_w8),
+        ("v58w8-to-v58w9-live-steady", r_snap_w8_w9),
     ):
         cmp_results[tag] = {
             "verdict": res["verdict"],
@@ -3286,22 +3376,83 @@ def _render_compare_svg(verdict: dict[str, Any]) -> str:
 
 
 # ==========================================================================
-# Wave 15-16: Multi-Wave MPSS Evolution Trend Ledger (--trend, --trend-dir & trend-all)
+# Wave 15-17: Multi-Wave MPSS Evolution Trend Ledger (--trend, --trend-dir, --verify-signed-inputs & trend-all)
 # ==========================================================================
 
-def _natural_wave_sort_key(path: Path) -> list[Any]:
+def _natural_wave_sort_key(name: str) -> list[Any]:
     """Natural sort key for chronological wave discovery (e.g. w6 < w7 < w8 < w10)."""
-    parts = re.split(r"(\d+)", path.name.lower())
+    parts = re.split(r"(\d+)", name.lower())
     return [int(p) if p.isdigit() else p for p in parts]
 
 
-def discover_trend_snapshots(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
-    """Read-only chronological discovery of MPSS JSON verdicts inside a directory (skips symlinks & non-MPSS JSON)."""
+def _canonical_trend_wave_key(name: str) -> str:
+    """Normalize flat JSON stem or signed bundle dir name into a deduplication key (e.g. 02_v58w7_bundle -> 02_v58w7)."""
+    k = name.strip().lower()
+    if k.endswith(".json"):
+        k = k[:-5]
+    for suf in ("_signed_bundle", "-signed-bundle", "_bundle", "-bundle", "_signed", "-signed", "_verdict", "-verdict", "_mpss", "-mpss"):
+        if k.endswith(suf) and len(k) > len(suf):
+            k = k[: -len(suf)]
+            break
+    return k
+
+
+def discover_trend_snapshots(
+    trend_dir: Path,
+    verify_signed_inputs: bool = False,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Read-only chronological discovery of MPSS verdicts (flat JSON + signed bundle subdirs) with signed-first deduplication.
+
+    When `verify_signed_inputs=True`, EVERY signed bundle subdir is verified with `verify_mpss_bundle()` BEFORE ingestion;
+    any tampered signed bundle raises `ValueError` immediately (fail-closed rc=2, never falling back to a sibling flat JSON).
+    """
     if not trend_dir.is_dir() or trend_dir.is_symlink():
         raise FileNotFoundError(f"Trend directory not found or symlink refused: {trend_dir}")
-    entries: list[tuple[str, dict[str, Any]]] = []
-    for fp in sorted(trend_dir.glob("*.json"), key=_natural_wave_sort_key):
-        if not fp.is_file() or fp.is_symlink():
+
+    # key -> (sort_name, label, is_signed, doc)
+    chosen: dict[str, tuple[str, str, bool, dict[str, Any]]] = {}
+
+    # Phase 1: Signed bundle subdirectories (authoritative — always take precedence over sibling flat JSON)
+    for child in sorted(trend_dir.iterdir(), key=lambda p: _natural_wave_sort_key(p.name)):
+        if not child.is_dir() or child.is_symlink():
+            continue
+        man_p = child / "bundle_manifest.json"
+        sums_p = child / "SHA256SUMS.txt"
+        if not (man_p.is_file() and sums_p.is_file()):
+            continue
+        if verify_signed_inputs:
+            bv = verify_mpss_bundle(child, require_pass=False)
+            if bv.get("verdict") != "PASS":
+                bad_names = [c["name"] for c in bv.get("checks", []) if not c.get("ok")]
+                raise ValueError(f"Tampered signed bundle refused in --trend-dir ({child.name}): {', '.join(bad_names[:4]) or 'integrity_failed'}")
+        try:
+            man = json.loads(man_p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            if verify_signed_inputs:
+                raise ValueError(f"Corrupt bundle_manifest.json in {child.name}: {exc}") from exc
+            continue
+        prim_name = str(man.get("primary_artifact") or "")
+        cand_names = ([prim_name] if prim_name else []) + ["mpss_verdict.json", "mpss_series.json", "mpss_serial.json"]
+        doc: dict[str, Any] | None = None
+        for cname in cand_names:
+            cp = child / cname
+            if cp.is_file() and not cp.is_symlink():
+                try:
+                    loaded = json.loads(cp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(loaded, dict) and str(loaded.get("schema") or "") in (VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA):
+                    doc = loaded
+                    break
+        if doc is None:
+            continue
+        wkey = _canonical_trend_wave_key(child.name)
+        lbl = str(doc.get("wave_label") or wkey)
+        chosen[wkey] = (wkey, lbl, True, doc)
+
+    # Phase 2: Flat *.json verdict files (skipped when same canonical wave key already provided by signed bundle)
+    for fp in sorted(trend_dir.glob("*.json"), key=lambda p: _natural_wave_sort_key(p.name)):
+        if not fp.is_file() or fp.is_symlink() or fp.name == "bundle_manifest.json":
             continue
         try:
             doc = json.loads(fp.read_text(encoding="utf-8"))
@@ -3310,11 +3461,18 @@ def discover_trend_snapshots(trend_dir: Path) -> list[tuple[str, dict[str, Any]]
         if not isinstance(doc, dict):
             continue
         sch = str(doc.get("schema") or "")
-        if sch in (VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA):
-            lbl = str(doc.get("wave_label") or fp.stem)
-            entries.append((lbl, doc))
+        if sch not in (VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA):
+            continue
+        wkey = _canonical_trend_wave_key(fp.stem)
+        if wkey in chosen and chosen[wkey][2]:
+            continue  # Signed bundle takes strict precedence for the same wave
+        lbl = str(doc.get("wave_label") or fp.stem)
+        chosen[wkey] = (wkey, lbl, False, doc)
+
+    ordered = sorted(chosen.values(), key=lambda item: _natural_wave_sort_key(item[0]))
+    entries = [(item[1], item[3]) for item in ordered]
     if len(entries) < 2:
-        raise ValueError(f"Need >=2 MPSS verdict JSON files in {trend_dir} (found {len(entries)})")
+        raise ValueError(f"Need >=2 MPSS verdict JSON/bundle entries in {trend_dir} (found {len(entries)})")
     return entries
 
 
@@ -3546,11 +3704,13 @@ def _render_trend_svg(ledger: dict[str, Any]) -> str:
 
 
 def run_offline_trend_suite() -> dict[str, Any]:
-    """Deterministic 4-wave MPSS evolution trend suite (v58-w6 fault -> v58-w7 live -> v58-w8 live -> dark-soak + --trend-dir + 5 tamper guards)."""
+    """Deterministic 5-wave MPSS evolution trend suite (v58-w6 fault -> w7 -> w8 -> w9 live -> w9 dark + signed-dedup --trend-dir + 6 tamper guards)."""
     m1_w7, m2_w7, efs_w7 = _make_fixture("v58-wave7-live")
     v_w7_live = verify_mpss_snapshot(m1_w7, m2_w7, efs_w7, expect_profile="v58-wave7-live")
     m1_w8, m2_w8, efs_w8 = _make_fixture("v58-wave8-live")
     v_w8_live = verify_mpss_snapshot(m1_w8, m2_w8, efs_w8, expect_profile="v58-wave8-live")
+    m1_w9, m2_w9, efs_w9 = _make_fixture("v58-wave9-live")
+    v_w9_live = verify_mpss_snapshot(m1_w9, m2_w9, efs_w9, expect_profile="v58-wave9-live")
     m1_w6 = (
         m1_w7.replace("state=running", "state=ssr_exhausted")
         .replace("ssr(c=0,r=0/3,tot=0,hr=0)", "ssr(c=4,r=3/3,tot=4,hr=0)")
@@ -3559,13 +3719,14 @@ def run_offline_trend_suite() -> dict[str, Any]:
     )
     m2_w6 = m2_w7.replace("ssr=0/0/hr0", "ssr=4/4/hr0").replace("chk(ok=1", "chk(ok=0")
     v_w6_fail = verify_mpss_snapshot(m1_w6, m2_w6, 0, expect_profile="any")
-    v_w8_dark = verify_mpss_snapshot(*_make_fixture("dark-soak"), expect_profile="dark-soak")
+    v_w9_dark = verify_mpss_snapshot(*_make_fixture("dark-soak"), expect_profile="dark-soak")
 
     good_ledger = build_mpss_trend_ledger([
         ("v58-wave6-fault", v_w6_fail),
         ("v58-wave7-live", v_w7_live),
         ("v58-wave8-live", v_w8_live),
-        ("v58-wave8-dark", v_w8_dark),
+        ("v58-wave9-live", v_w9_live),
+        ("v58-wave9-dark", v_w9_dark),
     ])
     csv_txt = render_trend_csv(good_ledger)
     html_txt = render_report_html(good_ledger)
@@ -3573,47 +3734,63 @@ def run_offline_trend_suite() -> dict[str, Any]:
     exports_ok = (
         good_ledger["verdict"] == "PASS"
         and good_ledger["trend_status"] == "IMPROVED"
-        and good_ledger["wave_count"] == 4
-        and "\r" not in csv_txt and "v58-wave7-live" in csv_txt and "v58-wave8-live" in csv_txt
+        and good_ledger["wave_count"] == 5
+        and "\r" not in csv_txt and "v58-wave7-live" in csv_txt and "v58-wave8-live" in csv_txt and "v58-wave9-live" in csv_txt
         and "<svg " in html_txt and "\r" not in html_txt and "http://" not in html_txt.lower() and "<script" not in html_txt.lower()
         and "\r" not in md_txt and "Multi-Wave MPSS Evolution" in md_txt
     )
 
-    # Verify --trend-dir natural-order chronological auto-discovery round-trip
-    with tempfile.TemporaryDirectory(prefix="mpss_w16_tdir_") as t_td:
+    # Verify --trend-dir natural-order auto-discovery + dual-source signed-bundle deduplication + --verify-signed-inputs tamper rejection
+    tamper_signed_caught = False
+    with tempfile.TemporaryDirectory(prefix="mpss_w17_tdir_") as t_td:
         tdir = Path(t_td)
         (tdir / "01_v58_wave6_fault.json").write_text(json.dumps(v_w6_fail), encoding="utf-8", newline="\n")
         (tdir / "02_v58_wave7_live.json").write_text(json.dumps(v_w7_live), encoding="utf-8", newline="\n")
+        # Dual-source for wave 7 & wave 9: signed bundle subdir MUST win and deduplicate against flat JSON
+        export_mpss_bundle(v_w7_live, tdir / "02_v58_wave7_live_bundle")
         (tdir / "03_v58_wave8_live.json").write_text(json.dumps(v_w8_live), encoding="utf-8", newline="\n")
-        (tdir / "10_v58_wave8_dark.json").write_text(json.dumps(v_w8_dark), encoding="utf-8", newline="\n")
+        (tdir / "04_v58_wave9_live.json").write_text(json.dumps(v_w9_live), encoding="utf-8", newline="\n")
+        w9_bnd = tdir / "04_v58_wave9_live_bundle"
+        export_mpss_bundle(v_w9_live, w9_bnd)
+        (tdir / "10_v58_wave9_dark.json").write_text(json.dumps(v_w9_dark), encoding="utf-8", newline="\n")
         (tdir / "ignore_unrelated.json").write_text('{"hello":1}\n', encoding="utf-8", newline="\n")
-        disc = discover_trend_snapshots(tdir)
+        disc = discover_trend_snapshots(tdir, verify_signed_inputs=True)
         disc_ledger = build_mpss_trend_ledger(disc)
         trend_dir_ok = (
-            len(disc) == 4
-            and [lbl for lbl, _ in disc] == ["01_v58_wave6_fault", "02_v58_wave7_live", "03_v58_wave8_live", "10_v58_wave8_dark"]
+            len(disc) == 5
+            and [lbl for lbl, _ in disc] == [
+                "01_v58_wave6_fault", "02_v58_wave7_live", "03_v58_wave8_live", "04_v58_wave9_live", "10_v58_wave9_dark"
+            ]
             and disc_ledger["verdict"] == "PASS"
             and disc_ledger["trend_status"] == "IMPROVED"
         )
+        # Tamper 1 byte inside signed wave 9 bundle -> --verify-signed-inputs MUST raise (never fall back to flat JSON!)
+        vp = w9_bnd / "mpss_verdict.json"
+        vp.write_bytes(vp.read_bytes() + b" ")
+        try:
+            discover_trend_snapshots(tdir, verify_signed_inputs=True)
+            tamper_signed_caught = False
+        except ValueError:
+            tamper_signed_caught = True
 
     total_passed = good_ledger["checks_passed"] + (1 if exports_ok else 0) + (1 if trend_dir_ok else 0)
     total_failed = good_ledger["checks_failed"] + (0 if exports_ok else 1) + (0 if trend_dir_ok else 1)
     all_ok = (good_ledger["verdict"] == "PASS" and exports_ok and trend_dir_ok)
 
-    # 5 negative trend guards (severity-classified: P0_CRITICAL & P1_HIGH)
-    v_efs_breach = verify_mpss_snapshot(m1_w8.replace("vrc=0", "vrc=-5"), m2_w8, -5, expect_profile="any")
-    v_fsg_unlock = verify_mpss_snapshot(m1_w8.replace("efs_fsg_ro=1", "efs_fsg_ro=0"), m2_w8.replace("efs_fsg_ro=1", "efs_fsg_ro=0"), 0, expect_profile="any")
+    # 6 negative trend guards (severity-classified: P0_CRITICAL, P1_HIGH & signed-bundle tamper refusal)
+    v_efs_breach = verify_mpss_snapshot(m1_w9.replace("vrc=0", "vrc=-5"), m2_w9, -5, expect_profile="any")
+    v_fsg_unlock = verify_mpss_snapshot(m1_w9.replace("efs_fsg_ro=1", "efs_fsg_ro=0"), m2_w9.replace("efs_fsg_ro=1", "efs_fsg_ro=0"), 0, expect_profile="any")
     v_rmtfs_drop = verify_mpss_snapshot(
-        m1_w8.replace("rmtfs(o=2,a=1,r=3/4194304B,w=0/0B,e=0)", "rmtfs(o=2,a=1,r=0/0B,w=0/0B,e=2)"),
-        m2_w8, 0, expect_profile="any",
+        m1_w9.replace("rmtfs(o=2,a=1,r=3/4194304B,w=1/4194304B,e=0)", "rmtfs(o=2,a=1,r=0/0B,w=0/0B,e=2)"),
+        m2_w9, 0, expect_profile="any",
     )
     v_ssr_relapse = verify_mpss_snapshot(*_make_fixture("ssr-recovered"), expect_profile="ssr-recovered")
     neg_cases = [
-        ("tamper_trend_late_regression", [("w8-live", v_w8_live), ("w9-reg", v_w6_fail)], "VERDICT_REGRESSION"),
-        ("tamper_trend_safety_breach", [("w8-live", v_w8_live), ("w9-efs-bad", v_efs_breach)], "SAFETY_BREACH"),
-        ("tamper_trend_fsg_ro_unlock", [("w8-live", v_w8_live), ("w9-fsg-unlock", v_fsg_unlock)], "FSG_RO_UNLOCK"),
-        ("tamper_trend_rmtfs_throughput_drop", [("w8-live", v_w8_live), ("w9-rmt-drop", v_rmtfs_drop)], "RMTFS_THROUGHPUT_DROP"),
-        ("tamper_trend_ssr_relapse", [("w8-live", v_w8_live), ("w9-ssr-relapse", v_ssr_relapse)], "SSR_RELAPSE"),
+        ("tamper_trend_late_regression", [("w9-live", v_w9_live), ("w10-reg", v_w6_fail)], "VERDICT_REGRESSION"),
+        ("tamper_trend_safety_breach", [("w9-live", v_w9_live), ("w10-efs-bad", v_efs_breach)], "SAFETY_BREACH"),
+        ("tamper_trend_fsg_ro_unlock", [("w9-live", v_w9_live), ("w10-fsg-unlock", v_fsg_unlock)], "FSG_RO_UNLOCK"),
+        ("tamper_trend_rmtfs_throughput_drop", [("w9-live", v_w9_live), ("w10-rmt-drop", v_rmtfs_drop)], "RMTFS_THROUGHPUT_DROP"),
+        ("tamper_trend_ssr_relapse", [("w9-live", v_w9_live), ("w10-ssr-relapse", v_ssr_relapse)], "SSR_RELAPSE"),
     ]
     neg_results: dict[str, str] = {}
     for name, entries, want_code in neg_cases:
@@ -3626,8 +3803,14 @@ def run_offline_trend_suite() -> dict[str, Any]:
         else:
             total_failed += 1
             all_ok = False
+    neg_results["tamper_trend_dir_signed_bundle_tampered"] = "CAUGHT" if tamper_signed_caught else "MISSED"
+    if tamper_signed_caught:
+        total_passed += 1
+    else:
+        total_failed += 1
+        all_ok = False
 
-    fixtures_total = 2 + len(neg_cases)
+    fixtures_total = 2 + len(neg_results)
     fixtures_passed = (1 if (good_ledger["verdict"] == "PASS" and exports_ok) else 0) + (1 if trend_dir_ok else 0) + sum(1 for v in neg_results.values() if v == "CAUGHT")
 
     return {
@@ -4460,6 +4643,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         "handover-fallback",
         "v58-wave7-live",
         "v58-wave8-live",
+        "v58-wave9-live",
     )
     results: dict[str, Any] = {}
     all_ok = True
@@ -4867,7 +5051,7 @@ def _parse_trend_spec(spec: str) -> tuple[str, Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-16).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-17).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
@@ -4887,6 +5071,7 @@ def main(argv: list[str] | None = None) -> int:
             "handover-fallback",
             "v58-wave7-live",
             "v58-wave8-live",
+            "v58-wave9-live",
         ),
         help="Run deterministic offline fixture verification (host CI).",
     )
@@ -4910,6 +5095,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for --com7 mode.")
     ap.add_argument("--com7-retries", type=int, default=1, help="Retries (0..3) on transient COM7 busy/timeout errors.")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require bundle manifest and all embedded JSON verdicts to be PASS.")
+    ap.add_argument("--verify-signed-inputs", action="store_true", help="With --trend-dir, verify every signed bundle subdir via verify_mpss_bundle() before ingestion (fail-closed rc=2 on tamper).")
     ap.add_argument(
         "--expect-profile",
         choices=VALID_PROFILES,
@@ -4967,7 +5153,7 @@ def main(argv: list[str] | None = None) -> int:
                 trend_entries.append((lbl, json.loads(jp.read_text(encoding="utf-8"))))
             verdict = build_mpss_trend_ledger(trend_entries)
         elif args.trend_dir:
-            verdict = build_mpss_trend_ledger(discover_trend_snapshots(Path(args.trend_dir)))
+            verdict = build_mpss_trend_ledger(discover_trend_snapshots(Path(args.trend_dir), verify_signed_inputs=args.verify_signed_inputs))
         elif args.compare:
             b_path, c_path = Path(args.compare[0]), Path(args.compare[1])
             b_doc = json.loads(b_path.read_text(encoding="utf-8"))
