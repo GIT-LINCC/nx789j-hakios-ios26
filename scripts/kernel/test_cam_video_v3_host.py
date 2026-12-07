@@ -160,7 +160,7 @@ C_SUITE_234 = r'''
 #include "camera_isp.h"
 #include "redwood_sensors.h"
 
-_Static_assert(RW_SENSOR_EN_MASK == 0x1Fu, "RW_SENSOR_EN_MASK must remain 0x1Fu");
+_Static_assert(RW_SENSOR_EN_MASK == 0x3Fu, "RW_SENSOR_EN_MASK must remain 0x3Fu (with opt-in PROX bit)");
 _Static_assert(sizeof(struct redwood_sensor_event) == 32u, "redwood_sensor_event 32B ABI");
 _Static_assert(sizeof(struct rw_gyro_sample) == 24u, "rw_gyro_sample 24B ABI");
 
@@ -578,7 +578,7 @@ def run_static_hygiene(repo: Path) -> None:
 
     # Verify key V3 invariants & wiring
     sns_h = (repo / "patches/xnu-12377/added/bsd/dev/redwood_sensors.h").read_text(encoding="utf-8")
-    assert "#define RW_SENSOR_EN_MASK               0x1Fu" in sns_h
+    assert "#define RW_SENSOR_EN_MASK               0x3Fu" in sns_h
     assert "SNSIOC_GYRO_CTL" in sns_h and "SNSIOC_G_GYRO_BATCH" in sns_h
 
     aud_h = (repo / "patches/xnu-12377/added/bsd/sys/redwood_audio.h").read_text(encoding="utf-8")
@@ -594,7 +594,7 @@ def run_static_hygiene(repo: Path) -> None:
     cam_c = (repo / "patches/xnu-12377/added/bsd/dev/hakios_dada_camera.c").read_text(encoding="utf-8")
     for sym in ("hakios_camcc_top_get", "hakios_camcc_top_put", "hakios_camcc_quiesce_release_lockless"):
         assert sym in cam_c, f"Missing P0 #1 coordinator symbol {sym}"
-    print("PASS Static Hygiene (CR=0, 0 annibale, 0 kernel FP, RW_SENSOR_EN_MASK=0x1F, P0 #1 gdsc intact)")
+    print("PASS Static Hygiene (CR=0, 0 legacy, 0 kernel FP, RW_SENSOR_EN_MASK=0x3F, P0 #1 gdsc intact)")
 
 
 def main() -> int:

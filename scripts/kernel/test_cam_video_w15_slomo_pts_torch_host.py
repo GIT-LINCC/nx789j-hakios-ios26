@@ -171,10 +171,12 @@ def run_static_gates() -> None:
     assert "flash_restore_ambient(device, &flash, &isp);" in stm_src
     assert "still flash MAIN-FLASH failed; restored ambient exposure/WB and releasing still" in stm_src
 
-    fl_body = _extract_c_function_body(inj_src, "flashlight_set(uint32_t level)")
-    assert "O_CLOEXEC" in fl_body, "flashlight_set must open /dev/redwood-torch with O_CLOEXEC"
-    assert "g_torch_cooldown_until_ns" in fl_body, "flashlight_set must enforce thermal backoff"
-    assert "if (want_on && g_torch_cooldown_until_ns" in fl_body, "OFF (level==0) must bypass backoff"
+    fl_body = _extract_c_function_body(inj_src, "flashlight_apply(uint32_t level, bool is_teardown)")
+    assert "O_CLOEXEC" in fl_body, "flashlight_apply must open /dev/redwood-torch with O_CLOEXEC"
+    assert "rw_torch_fsm_begin" in fl_body and "RW_TORCH_OP_DENY_COOLDOWN" in fl_body, (
+        "flashlight_apply must enforce Wave 15/16 thermal backoff FSM"
+    )
+    assert "rw_torch_fsm_commit" in fl_body, "flashlight_apply must commit result via Wave 16 FSM"
 
     eod_body = _extract_c_function_body(inj_src, "pxfer_node_eod(id self, SEL selector,")
     assert "g_pxfer_iv.off_fmt_desc >= 0" in eod_body and "*fmt_slot = NULL;" in eod_body, (

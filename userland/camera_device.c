@@ -132,6 +132,12 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_AFStable", "kFigCaptureStreamMetadata_FocusPeakSumArray",
 };
 static CFStringRef md_key[MD_KEYS];
+enum { MD_OPT_OIS_MODE = 0, MD_OPT_OIS_ACTIVE, MD_OPT_KEYS };
+static const char *const md_opt_names[MD_OPT_KEYS] = {
+	"kFigCaptureStreamMetadata_OISMode",
+	"kFigCaptureStreamMetadata_OpticalImageStabilizationActive",
+};
+static CFStringRef md_opt_key[MD_OPT_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
 static CFArrayRef md_focus_peaks;       /* 16x SInt64(0) for FocusNow confirmation & still reference choice */
 
@@ -165,6 +171,10 @@ find_functions(void)
 		if (md_key[i] == NULL) {
 			say("%s is not there: the frames' metadata go without it", md_names[i]);
 		}
+	}
+	for (int i = 0; i < MD_OPT_KEYS; i++) {
+		port = dlsym(RTLD_DEFAULT, md_opt_names[i]);
+		md_opt_key[i] = port != NULL ? *port : NULL;
 	}
 	if (md_focus_peaks == NULL) {
 		int64_t zero = 0;
@@ -422,6 +432,7 @@ struct output {
 	CVPixelBufferRef held[HELD];
 	unsigned        held_next;
 	bool            said_pool;
+	uint64_t        config_reuses;          /* Wave 16: VideoOutputConfigurations updates keeping pool/TNR */
 	struct isp_tnr  tnr;                    /* worker-owned 3DNR/spatial-NR scratch & history */
 	bool            tnr_reset;              /* set atomically by let_go(); consumed by worker */
 };
@@ -690,6 +701,8 @@ struct stream {
 	bool            last_af_settled;
 	uint64_t        frames, stills_given;
 	uint64_t        idle_teardowns, active_stops;
+	uint32_t        ois_live_state;         /* Wave 16: 0=off/center, 1=STILL, 2=MOVIE (atomic) */
+	bool            ois_settled;            /* Wave 16: true after DW9784 OIS settle window (atomic) */
 	/* Phase M3: ZSL 8-frame ring, hybrid gyro tracker, seamless zoom & gyro Panorama */
 	struct cam_gyro_tracker gyro_tracker;
 	struct cam_zsl_ring     zsl_ring;
@@ -1024,6 +1037,35 @@ dict_number(CFDictionaryRef d, const char *name, double otherwise)
 #include "camera_device_focus.inc"
 #include "camera_device_orient.inc"
 
+static bool
+output_config_key_equal(CFDictionaryRef a, CFDictionaryRef b, CFStringRef key)
+{
+	CFTypeRef va = CFDictionaryGetValue(a, key);
+	CFTypeRef vb = CFDictionaryGetValue(b, key);
+	if (va == vb) {
+		return true;
+	}
+	if (va == NULL || vb == NULL) {
+		return false;
+	}
+	return CFEqual(va, vb);
+}
+
+/* Wave 16: avoid unnecessary pool drain & TNR history reset when repeated VideoOutputConfigurations
+ * keep the exact same BufferPool, Width, Height, and PixelFormat (e.g. zoom/crop/metadata updates). */
+static bool
+output_config_pool_geom_same(CFDictionaryRef old_cfg, CFDictionaryRef new_cfg)
+{
+	if (old_cfg == NULL || new_cfg == NULL) {
+		return false;
+	}
+	return output_config_key_equal(old_cfg, new_cfg, CFSTR("BufferPool")) &&
+	    output_config_key_equal(old_cfg, new_cfg, CFSTR("Width")) &&
+	    output_config_key_equal(old_cfg, new_cfg, CFSTR("Height")) &&
+	    output_config_key_equal(old_cfg, new_cfg, CFSTR("PixelFormat")) &&
+	    output_config_key_equal(old_cfg, new_cfg, CFSTR("PixelFormatType"));
+}
+
 static OSStatus
 stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 {
@@ -1274,7 +1316,6 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			}
 			out = &s->out[k];
 			if (configs) {
-				let_go(out);
 				if (CFGetTypeID(values[i]) == CFDictionaryGetTypeID()) {
 					CFMutableDictionaryRef merged = out->config != NULL ?
 					    CFDictionaryCreateMutableCopy(NULL, 0, out->config) :
@@ -1289,13 +1330,21 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 					}
 					free(ckeys);
 					free(cvals);
+					if (output_config_pool_geom_same(out->config, merged)) {
+						out->config_reuses++;
+					} else {
+						let_go(out);
+					}
 					if (out->config != NULL) {
 						CFRelease(out->config);
 					}
 					out->config = merged;
-				} else if (out->config != NULL) {
-					CFRelease(out->config);
-					out->config = NULL;
+				} else {
+					let_go(out);
+					if (out->config != NULL) {
+						CFRelease(out->config);
+						out->config = NULL;
+					}
 				}
 			} else if (enabled) {
 				int64_t on = 1;

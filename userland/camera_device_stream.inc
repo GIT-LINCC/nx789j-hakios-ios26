@@ -872,6 +872,369 @@ cam_torch_backoff_record_fault(struct cam_torch_backoff *b, uint64_t now_ns)
 }
 /* REDWOOD_STREAM_W15_HARDENING_END */
 
+/* REDWOOD_STREAM_W16_VIDEO_CORE_BEGIN */
+/*
+ * Wave 16 4K60 HEVC/P010 Video Pipeline Core:
+ *   1. Adaptive buffer-pool backpressure controller (cam_pool_bp_ctrl): caps HFR/4K/P010 parked
+ *      IOSurfaces to 1 in steady state and drops to 0-park during pool pressure so downstream
+ *      Iris VPU / BWVideoCompressorNode retains 6/6 buffers without starvation.
+ *   2. Long-duration 4K60 wall-clock PTS sanitizer & bounded A/V drift guard (cam_av_drift_guard):
+ *      prevents single bad hardware timestamps from permanently latching the global monotonic PTS
+ *      floor ahead of wall clock, and smoothly pulls back temporary lead via sub-period pacing
+ *      while guaranteeing strict monotonicity (zero backwards/duplicate PTS).
+ *   3. Cross-focal-length logarithmic zoom smoother (cam_zoom_smoother): 0-latency passthrough
+ *      for continuous slider drags (<= 0.08 oct/frame) and smooth 4.5 oct/s ramp for discrete
+ *      1x<->2x<->5x button jumps during video recording.
+ *   4. DW9784 OIS active-state & EIS metadata tracker (cam_ois_tracker): 1.0 s write-fault
+ *      backoff, 3-frame settle window, and exact alignment with kernel Wave 15 ois_mode (0/1/2).
+ * (Portable C11, zero heap allocations, host dual-compiler ASan+UBSan+TSan testable.)
+ */
+#define CAM_POOL_BP_COOLDOWN_FRAMES     60u
+#define CAM_AV_WALL_MAX_FUTURE_NS       10000000ULL  /* 10 ms max future hardware timestamp */
+#define CAM_AV_WALL_MAX_PAST_NS         250000000ULL /* 250 ms max stale hardware timestamp */
+#define CAM_AV_DRIFT_GUARD_MAX_NS       2000000LL    /* +-2.0 ms hard wall-clock lock */
+#define CAM_ZOOM_SMOOTH_PASS_OCT        0.08f        /* <= ~5.7% drag step -> 0-latency passthrough */
+#define CAM_ZOOM_SMOOTH_MAX_OCT_PER_SEC 4.5f         /* ~220 ms for 1x->2x discrete recording jump */
+#define CAM_OIS_RETRY_COOLDOWN_NS       1000000000ULL /* 1.0 s retry backoff on OIS write fault */
+#define CAM_OIS_SETTLE_FRAMES           3u
+
+enum cam_ois_live_stat {
+	CAM_OIS_STAT_OFF   = 0u,
+	CAM_OIS_STAT_STILL = 1u,
+	CAM_OIS_STAT_MOVIE = 2u,
+};
+
+struct cam_pool_bp_ctrl {
+	uint32_t cooldown_frames;
+	uint64_t bp_events;
+	uint64_t refusals;
+	uint64_t zero_park_frames;
+};
+
+static void
+cam_pool_bp_init(struct cam_pool_bp_ctrl *bp)
+{
+	if (bp != NULL) {
+		memset(bp, 0, sizeof(*bp));
+	}
+}
+
+static void
+cam_pool_bp_record(struct cam_pool_bp_ctrl *bp, bool alloc_ok, bool forced_reclaim)
+{
+	if (bp == NULL) {
+		return;
+	}
+	if (!alloc_ok || forced_reclaim) {
+		bp->cooldown_frames = CAM_POOL_BP_COOLDOWN_FRAMES;
+		bp->bp_events++;
+		if (!alloc_ok) {
+			bp->refusals++;
+		}
+	} else if (bp->cooldown_frames > 0u) {
+		bp->cooldown_frames--;
+	}
+}
+
+static uint32_t
+cam_pool_bp_keep_limit(struct cam_pool_bp_ctrl *bp, uint32_t pf, uint32_t width, uint32_t height,
+    uint32_t target_fps, uint32_t max_held)
+{
+	if (max_held == 0u) {
+		return 0u;
+	}
+	if (bp != NULL && bp->cooldown_frames > 0u) {
+		bp->zero_park_frames++;
+		return 0u;
+	}
+	bool is_p010 = (pf == 0x78343230u /* 'x420' */ || pf == 0x78663230u /* 'xf20' */);
+	if (is_p010 || width >= 3200u || height >= 1800u || target_fps >= 100u) {
+		return 1u;
+	}
+	return max_held;
+}
+
+static uint64_t
+cam_pts_sanitize_wall_ticks(uint64_t raw_ticks, uint64_t now_ticks,
+    uint64_t max_past_ticks, uint64_t max_future_ticks, bool *sanitized_out)
+{
+	bool bad = false;
+	if (raw_ticks == 0ULL) {
+		bad = true;
+	} else if (raw_ticks > now_ticks) {
+		if ((raw_ticks - now_ticks) > max_future_ticks) {
+			bad = true;
+		}
+	} else if ((now_ticks - raw_ticks) > max_past_ticks) {
+		bad = true;
+	}
+	if (sanitized_out != NULL) {
+		*sanitized_out = bad;
+	}
+	return bad ? now_ticks : raw_ticks;
+}
+
+struct cam_av_drift_guard {
+	int64_t  max_drift_ns;
+	uint64_t frames;
+	uint64_t wall_sanitizes;
+	uint64_t drift_clamps;
+	uint64_t soft_pullbacks;
+	uint64_t max_abs_drift_ns;
+	uint64_t ema_abs_drift_ns;
+};
+
+static void
+cam_av_drift_guard_init(struct cam_av_drift_guard *g, int64_t max_drift_ns)
+{
+	if (g == NULL) {
+		return;
+	}
+	memset(g, 0, sizeof(*g));
+	g->max_drift_ns = (max_drift_ns >= 250000LL && max_drift_ns <= 10000000LL)
+	    ? max_drift_ns : CAM_AV_DRIFT_GUARD_MAX_NS;
+}
+
+static uint64_t
+cam_av_drift_guard_step(struct cam_av_drift_guard *g, uint64_t last_stream_pts_ns,
+    uint64_t *global_floor_ns_io, uint64_t raw_pts_ns, uint64_t synced_pts_ns,
+    uint64_t nom_period_ns, bool *clamped_out)
+{
+	int64_t max_d = (g != NULL && g->max_drift_ns > 0LL) ? g->max_drift_ns : CAM_AV_DRIFT_GUARD_MAX_NS;
+	uint64_t max_du = (uint64_t)max_d;
+	uint64_t nom = (nom_period_ns >= 2000000ULL && nom_period_ns <= 200000000ULL)
+	    ? nom_period_ns : 16666667ULL;
+	uint64_t min_step = nom / 4ULL;
+	if (min_step < 1000ULL) {
+		min_step = 1000ULL;
+	}
+	uint64_t soft_cap = (nom * 7ULL) / 8ULL;
+	if (soft_cap < min_step) {
+		soft_cap = min_step;
+	}
+
+	uint64_t cand = synced_pts_ns != 0ULL ? synced_pts_ns : raw_pts_ns;
+	bool clamped = false;
+
+	/* Hard wall-clock drift clamp: keep candidate inside raw_pts_ns +- max_drift_ns. */
+	if (raw_pts_ns != 0ULL) {
+		uint64_t hi = (raw_pts_ns <= UINT64_MAX - max_du) ? (raw_pts_ns + max_du) : UINT64_MAX;
+		uint64_t lo = (raw_pts_ns > max_du) ? (raw_pts_ns - max_du) : 0ULL;
+		if (cand > hi) {
+			cand = hi;
+			clamped = true;
+			if (g != NULL) g->drift_clamps++;
+		} else if (cand < lo) {
+			cand = lo;
+			clamped = true;
+			if (g != NULL) g->drift_clamps++;
+		}
+	}
+
+	uint64_t gfloor = (global_floor_ns_io != NULL)
+	    ? __atomic_load_n(global_floor_ns_io, __ATOMIC_ACQUIRE) : 0ULL;
+	uint64_t base = last_stream_pts_ns > gfloor ? last_stream_pts_ns : gfloor;
+	uint64_t out = cand;
+
+	if (base != 0ULL) {
+		if (out <= base) {
+			/* Strictly monotonic advance without runaway: advance by min_step so a temporary
+			 * lead decays back onto wall clock within a few frames. */
+			out = (base <= UINT64_MAX - min_step) ? (base + min_step) : UINT64_MAX;
+			clamped = true;
+			if (g != NULL) g->soft_pullbacks++;
+		} else if (raw_pts_ns != 0ULL && base > raw_pts_ns) {
+			/* Already leading wall clock (e.g. right after hot-switch): cap step to 7/8 nom
+			 * so PTS gently converges back within +-2 ms without ever jumping backwards. */
+			uint64_t max_out = (base <= UINT64_MAX - soft_cap) ? (base + soft_cap) : UINT64_MAX;
+			if (out > max_out) {
+				out = max_out;
+				clamped = true;
+				if (g != NULL) g->soft_pullbacks++;
+			}
+		}
+	}
+
+	if (global_floor_ns_io != NULL) {
+		uint64_t cur = gfloor;
+		while (out > cur) {
+			if (__atomic_compare_exchange_n(global_floor_ns_io, &cur, out, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				break;
+			}
+		}
+	}
+
+	if (g != NULL) {
+		g->frames++;
+		if (raw_pts_ns != 0ULL) {
+			uint64_t abs_d = (out >= raw_pts_ns) ? (out - raw_pts_ns) : (raw_pts_ns - out);
+			if (abs_d > g->max_abs_drift_ns) {
+				g->max_abs_drift_ns = abs_d;
+			}
+			g->ema_abs_drift_ns = (g->ema_abs_drift_ns == 0ULL)
+			    ? abs_d : ((g->ema_abs_drift_ns * 7ULL + abs_d) / 8ULL);
+		}
+	}
+	if (clamped_out != NULL) {
+		*clamped_out = clamped;
+	}
+	return out;
+}
+
+struct cam_zoom_smoother {
+	float    cur_zoom;
+	uint64_t last_ns;
+	uint64_t ramp_frames;
+	bool     initialized;
+};
+
+static void
+cam_zoom_smoother_init(struct cam_zoom_smoother *z)
+{
+	if (z != NULL) {
+		memset(z, 0, sizeof(*z));
+		z->cur_zoom = 1.0f;
+	}
+}
+
+static float
+cam_zoom_smoother_step(struct cam_zoom_smoother *z, float target_zoom, float max_zoom,
+    uint64_t now_ns, bool video_recording)
+{
+	float lim = (isfinite(max_zoom) && max_zoom >= 1.0f) ? max_zoom : 16.0f;
+	float tgt = (isfinite(target_zoom) && target_zoom >= 1.0f) ? target_zoom : 1.0f;
+	if (tgt > lim) tgt = lim;
+	if (z == NULL) {
+		return tgt;
+	}
+	if (!z->initialized || !video_recording || now_ns <= z->last_ns) {
+		z->cur_zoom = tgt;
+		z->last_ns = now_ns;
+		z->initialized = true;
+		return tgt;
+	}
+	float cur = (isfinite(z->cur_zoom) && z->cur_zoom >= 1.0f) ? z->cur_zoom : 1.0f;
+	float ratio = tgt / cur;
+	if (!isfinite(ratio) || ratio <= 0.0f) {
+		z->cur_zoom = tgt;
+		z->last_ns = now_ns;
+		return tgt;
+	}
+	float delta_oct = log2f(ratio);
+	if (fabsf(delta_oct) <= CAM_ZOOM_SMOOTH_PASS_OCT) {
+		z->cur_zoom = tgt;
+		z->last_ns = now_ns;
+		return tgt;
+	}
+	double dt_s = (double)(now_ns - z->last_ns) * 1e-9;
+	if (dt_s < 0.002) dt_s = 0.002;
+	if (dt_s > 0.100) dt_s = 0.100;
+	float max_step = CAM_ZOOM_SMOOTH_MAX_OCT_PER_SEC * (float)dt_s;
+	float step = delta_oct;
+	if (step > max_step) {
+		step = max_step;
+		z->ramp_frames++;
+	} else if (step < -max_step) {
+		step = -max_step;
+		z->ramp_frames++;
+	}
+	float next = cur * exp2f(step);
+	if (!isfinite(next) || next < 1.0f) next = 1.0f;
+	if (next > lim) next = lim;
+	if ((delta_oct > 0.0f && next > tgt) || (delta_oct < 0.0f && next < tgt)) {
+		next = tgt;
+	}
+	z->cur_zoom = next;
+	z->last_ns = now_ns;
+	return next;
+}
+
+struct cam_ois_tracker {
+	int      applied_cmd;       /* -1 = unapplied, 0 = STILL, 1 = MOVIE */
+	uint32_t live_stat;         /* enum cam_ois_live_stat (0=OFF, 1=STILL, 2=MOVIE) */
+	uint32_t settle_rem;        /* frames remaining before reporting settled=true */
+	uint64_t retry_after_ns;    /* 1.0 s fault backoff prevents 60-240 Hz ioctl storms */
+	uint32_t write_ok;
+	uint32_t write_fail;
+};
+
+static void
+cam_ois_tracker_init(struct cam_ois_tracker *t)
+{
+	if (t != NULL) {
+		memset(t, 0, sizeof(*t));
+		t->applied_cmd = -1;
+	}
+}
+
+static void
+cam_ois_tracker_plan(const struct cam_ois_tracker *t, uint32_t sensor, bool video_rec,
+    bool ois_movie_off, uint64_t now_ns, bool *need_write_out, uint32_t *cmd_mode_out)
+{
+	if (need_write_out != NULL) *need_write_out = false;
+	if (cmd_mode_out != NULL) *cmd_mode_out = 0u;
+	if (t == NULL || sensor != 1u) {
+		return;
+	}
+	uint32_t want_cmd = (video_rec && !ois_movie_off) ? 1u /* MOVIE */ : 0u /* STILL */;
+	if (cmd_mode_out != NULL) {
+		*cmd_mode_out = want_cmd;
+	}
+	if ((int)want_cmd == t->applied_cmd) {
+		return;
+	}
+	if (t->retry_after_ns != 0ULL && now_ns < t->retry_after_ns) {
+		return;
+	}
+	if (need_write_out != NULL) {
+		*need_write_out = true;
+	}
+}
+
+static void
+cam_ois_tracker_on_write_result(struct cam_ois_tracker *t, uint32_t cmd_mode, bool ok, uint64_t now_ns)
+{
+	if (t == NULL) {
+		return;
+	}
+	if (ok) {
+		t->applied_cmd = (int)cmd_mode;
+		t->live_stat = (cmd_mode == 1u) ? CAM_OIS_STAT_MOVIE : CAM_OIS_STAT_STILL;
+		t->settle_rem = CAM_OIS_SETTLE_FRAMES;
+		t->retry_after_ns = 0ULL;
+		t->write_ok++;
+	} else {
+		t->live_stat = CAM_OIS_STAT_OFF;
+		t->settle_rem = 0u;
+		t->retry_after_ns = (now_ns <= UINT64_MAX - CAM_OIS_RETRY_COOLDOWN_NS)
+		    ? (now_ns + CAM_OIS_RETRY_COOLDOWN_NS) : UINT64_MAX;
+		t->write_fail++;
+	}
+}
+
+static void
+cam_ois_tracker_on_frame(struct cam_ois_tracker *t, uint32_t *live_stat_out, bool *settled_out)
+{
+	if (t == NULL) {
+		if (live_stat_out != NULL) *live_stat_out = CAM_OIS_STAT_OFF;
+		if (settled_out != NULL) *settled_out = false;
+		return;
+	}
+	if (t->live_stat != CAM_OIS_STAT_OFF && t->settle_rem > 0u) {
+		t->settle_rem--;
+	}
+	if (live_stat_out != NULL) {
+		*live_stat_out = t->live_stat;
+	}
+	if (settled_out != NULL) {
+		*settled_out = (t->live_stat != CAM_OIS_STAT_OFF) && (t->settle_rem == 0u);
+	}
+}
+/* REDWOOD_STREAM_W16_VIDEO_CORE_END */
+
+static uint64_t g_last_delivered_pts_ns;
+
 static uint64_t
 stream_now_ns(void)
 {
@@ -1242,9 +1605,11 @@ output_buffer(struct output *out)
 }
 
 static CVPixelBufferRef
-output_buffer_from_pool(struct stream *s, struct output *out, CVPixelBufferPoolRef pool)
+output_buffer_from_pool(struct stream *s, struct output *out, CVPixelBufferPoolRef pool,
+    struct cam_pool_bp_ctrl *bp)
 {
 	CVPixelBufferRef pb = NULL;
+	bool forced_reclaim = false;
 
 	if (pool == NULL) {
 		if (!out->said_shape) {
@@ -1266,6 +1631,7 @@ output_buffer_from_pool(struct stream *s, struct output *out, CVPixelBufferPoolR
 			if (drop == NULL) {
 				continue;
 			}
+			forced_reclaim = true;
 			CVPixelBufferRelease(drop);
 			if (!out->said_pool) {
 				out->said_pool = true;
@@ -1277,6 +1643,7 @@ output_buffer_from_pool(struct stream *s, struct output *out, CVPixelBufferPoolR
 			pb = NULL;
 		}
 	}
+	cam_pool_bp_record(bp, pb != NULL, forced_reclaim);
 	if (pb == NULL) {
 		uint64_t ref = __atomic_fetch_add(&out->refused, 1ULL, __ATOMIC_RELAXED);
 		if (ref % 300ULL == 0ULL) {
@@ -1316,7 +1683,8 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 /* the frame's metadata, as H10ISP/H16ISP's stream gives them (see md_names) */
 static CFDictionaryRef
 frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFStringRef port, float reported_zoom,
-    uint64_t pts_ticks, int af_status, bool af_locked, bool af_stable, unsigned focus_pos, int64_t focus_cmdid)
+    uint64_t pts_ticks, int af_status, bool af_locked, bool af_stable, unsigned focus_pos, int64_t focus_cmdid,
+    uint32_t ois_live_stat, bool ois_settled)
 {
 	CFMutableDictionaryRef m;
 	if (md_attachment == NULL) {
@@ -1335,8 +1703,8 @@ frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFSt
 	if (f->frame_lines != 0 && f->line_ns != 0) {
 		md_put(m, MD_FRAME_RATE, number_f(1e9 / ((double)f->frame_lines * f->line_ns)));
 	}
-	/* Report the requested stream zoom factor (s->zoom) rather than normalized isp->zoom so
-	 * BWVideoPreviewSink never sees a zoom shortfall and never applies a secondary GPU crop! */
+	/* Report the requested/smoothed stream zoom factor so BWVideoPreviewSink never sees a
+	 * zoom shortfall and never applies a secondary GPU crop! */
 	md_put(m, MD_ZOOM, number_f((isfinite(reported_zoom) && reported_zoom >= 1.0f) ? reported_zoom : isp->zoom));
 	if (af_status >= 0) {
 		md_put(m, MD_AFSTATUS, number_i(af_status));
@@ -1349,6 +1717,19 @@ frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFSt
 	}
 	if (md_focus_peaks != NULL) {
 		md_put(m, MD_FOCUSPEAKS, CFRetain(md_focus_peaks));
+	}
+	/* Wave 16: propagate closed-loop DW9784 OIS active state when CMCapture exposes standard keys */
+	if (md_opt_key[MD_OPT_OIS_MODE] != NULL) {
+		CFNumberRef om = number_i32((int32_t)ois_live_stat);
+		if (om != NULL) {
+			CFDictionarySetValue(m, md_opt_key[MD_OPT_OIS_MODE], om);
+			CFRelease(om);
+		}
+	}
+	if (md_opt_key[MD_OPT_OIS_ACTIVE] != NULL) {
+		bool active = (ois_live_stat != CAM_OIS_STAT_OFF) && ois_settled;
+		CFDictionarySetValue(m, md_opt_key[MD_OPT_OIS_ACTIVE],
+		    active ? kCFBooleanTrue : kCFBooleanFalse);
 	}
 	return m;
 }
@@ -1416,9 +1797,9 @@ picture_buffer(struct output *out, uint32_t *pf, uint32_t *width, uint32_t *heig
 
 static CVPixelBufferRef
 picture_buffer_from_pool(struct stream *s, struct output *out, CVPixelBufferPoolRef pool,
-    uint32_t *pf, uint32_t *width, uint32_t *height)
+    struct cam_pool_bp_ctrl *bp, uint32_t *pf, uint32_t *width, uint32_t *height)
 {
-	return picture_buffer_check(out, output_buffer_from_pool(s, out, pool), pf, width, height);
+	return picture_buffer_check(out, output_buffer_from_pool(s, out, pool, bp), pf, width, height);
 }
 
 static uint32_t
@@ -2146,6 +2527,8 @@ struct vid_deliver_snap {
 	uint32_t             last_af_pos;
 	bool                 last_af_settled;
 	float                reported_zoom;
+	struct cam_pool_bp_ctrl *bp;
+	uint32_t             target_fps;
 };
 
 static void
@@ -2155,7 +2538,7 @@ deliver_ex(struct stream *s, struct output *out, const struct vid_deliver_snap *
     bool skip_preview_nr, const struct rendered_nv12_ref *reuse_src, struct rendered_nv12_ref *save_out)
 {
 	uint32_t pf, width, height;
-	CVPixelBufferRef pb = picture_buffer_from_pool(s, out, snap->pool, &pf, &width, &height);
+	CVPixelBufferRef pb = picture_buffer_from_pool(s, out, snap->pool, snap->bp, &pf, &width, &height);
 	bool is_still;
 
 	if (pb == NULL) {
@@ -2317,29 +2700,32 @@ deliver_ex(struct stream *s, struct output *out, const struct vid_deliver_snap *
 		}
 		/* Re-acquire s->lock briefly to park pb in out->held[]; drop cleanly if stream stopped
 		 * or BufferPool was hot-switched during unlocked render/delivery (zero IOSurface leak).
-		 * Wave 14: cap 4K / P010 HDR10-HLG parked ring to 1 IOSurface so Iris VPU / compressor
-		 * retains 5 of 6 pool buffers without stalling or starving. */
+		 * Wave 14/16: cap 4K / P010 / HFR parked ring to 1 IOSurface in steady state and drop
+		 * to 0-park during pool backpressure so Iris VPU / compressor retains 6/6 buffers. */
 		CVPixelBufferRef drops[HELD] = { NULL };
 		unsigned ndrops = 0u;
 		bool keep = false;
-		uint32_t keep_limit = cam_pool_held_limit(pf, width, height, HELD);
+		uint32_t keep_limit = (snap->bp != NULL)
+		    ? cam_pool_bp_keep_limit(snap->bp, pf, width, height, snap->target_fps, HELD)
+		    : cam_pool_held_limit(pf, width, height, HELD);
 		pthread_mutex_lock(&s->lock);
 		if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_ACTIVE && out->config != NULL &&
-		    CFDictionaryGetValue(out->config, CFSTR("BufferPool")) == (CFTypeRef)snap->pool &&
-		    keep_limit > 0u) {
+		    CFDictionaryGetValue(out->config, CFSTR("BufferPool")) == (CFTypeRef)snap->pool) {
 			for (unsigned k = keep_limit; k < HELD; k++) {
 				if (out->held[k] != NULL) {
 					drops[ndrops++] = out->held[k];
 					out->held[k] = NULL;
 				}
 			}
-			unsigned slot = out->held_next % keep_limit;
-			if (out->held[slot] != NULL) {
-				drops[ndrops++] = out->held[slot];
+			if (keep_limit > 0u) {
+				unsigned slot = out->held_next % keep_limit;
+				if (out->held[slot] != NULL) {
+					drops[ndrops++] = out->held[slot];
+				}
+				out->held[slot] = pb;
+				out->held_next = (slot + 1u) % keep_limit;
+				keep = true;
 			}
-			out->held[slot] = pb;
-			out->held_next = (slot + 1u) % keep_limit;
-			keep = true;
 		}
 		pthread_mutex_unlock(&s->lock);
 		for (unsigned k = 0u; k < ndrops; k++) {
@@ -4557,8 +4943,20 @@ worker(void *context)
 	uint8_t *buffer = NULL;
 	size_t bytes = 0, bytes_cap = 0;
 	uint32_t tuned_for = ~0u;
-	int applied_ois_mode = -1;
 	uint64_t last_pts_ticks = 0;
+	uint64_t last_pts_ns = 0;
+	uint64_t worker_start_ns = stream_now_ns();
+	bool first_frame_logged = false;
+	struct cam_ois_tracker ois_trk;
+	struct cam_av_drift_guard drift_guard;
+	struct cam_zoom_smoother zsmooth;
+	struct cam_pool_bp_ctrl out_bp[OUTPUTS];
+	cam_ois_tracker_init(&ois_trk);
+	cam_av_drift_guard_init(&drift_guard, CAM_AV_DRIFT_GUARD_MAX_NS);
+	cam_zoom_smoother_init(&zsmooth);
+	for (int bi = 0; bi < OUTPUTS; bi++) {
+		cam_pool_bp_init(&out_bp[bi]);
+	}
 	int gyro_fd = -1;
 	bool gyro_acquired = false;
 	uint64_t gyro_seq = 0;
@@ -4702,10 +5100,34 @@ worker(void *context)
 	mach_timebase_info(&tb);
 	isp_init(&isp);
 	double init_max_fps = 30.0;
+	bool init_video_rec = false;
 	pthread_mutex_lock(&s->lock);
 	s->exif_mode = orient_exif_mode();
 	init_max_fps = s->max_fps;
+	init_video_rec = s->video_recording;
 	pthread_mutex_unlock(&s->lock);
+	/* Wave 16: pre-queue DW9784 OIS target mode BEFORE Frame 1 CAMIOC_CAPTURE so kernel
+	 * hakios_dada_camera.c starts Frame 1 directly in MOVIE or STILL closed-loop OIS! */
+	{
+		bool need_ois0 = false;
+		uint32_t cmd_ois0 = 0u;
+		uint64_t ois_now0 = stream_now_ns();
+		cam_ois_tracker_plan(&ois_trk, s->camera->sensor, init_video_rec, ois_movie_off,
+		    ois_now0, &need_ois0, &cmd_ois0);
+		if (need_ois0) {
+			struct redwood_camera_command oc0;
+			memset(&oc0, 0, sizeof(oc0));
+			oc0.command = REDWOOD_CAMERA_OIS_MODE;
+			oc0.a = cmd_ois0;
+			bool ok0 = (write(device, &oc0, sizeof(oc0)) == (ssize_t)sizeof(oc0));
+			cam_ois_tracker_on_write_result(&ois_trk, cmd_ois0, ok0, ois_now0);
+			if (ok0) {
+				say("stream: pre-queued DW9784 OIS mode -> %s before frame 1 (video_rec=%u)",
+				    cmd_ois0 == REDWOOD_CAM_OIS_MOVIE ? "MOVIE" : "STILL",
+				    init_video_rec ? 1u : 0u);
+			}
+		}
+	}
 	bool warm_cross_sensor = false;
 	if (cam_warm_load_or_cross_sensor(s->camera->sensor, &warm_snap, &warm_cross_sensor)) {
 		bool init_dyn = (active_mode == 4060u && init_max_fps <= 35.0);
@@ -4766,7 +5188,15 @@ worker(void *context)
 			burst_have = 0u;
 			burst_sensor = 0u;
 			burst_m3_mode = SP_M3_STILL_NONE;
-			if (s->still_queue != NULL) {
+			bool still_busy_any = false;
+			pthread_mutex_lock(&s->lock);
+			for (int si = 0; si < STILL_POOL_SLOTS && !still_busy_any; si++) {
+				if (s->still_pool[si].busy) {
+					still_busy_any = true;
+				}
+			}
+			pthread_mutex_unlock(&s->lock);
+			if (still_busy_any && s->still_queue != NULL) {
 				dispatch_sync(s->still_queue, ^{});
 			}
 			pthread_mutex_lock(&s->lock);
@@ -4823,7 +5253,29 @@ worker(void *context)
 			af.pd_enabled = (profile.info_flags & REDWOOD_CAM_INFO_FLAG_PDAF_2PD) != 0u;
 			af.eep_loaded = false;
 			cam3ad.session_ready = false;
-			applied_ois_mode = -1;
+			cam_ois_tracker_init(&ois_trk);
+			for (int bi = 0; bi < OUTPUTS; bi++) {
+				cam_pool_bp_init(&out_bp[bi]);
+			}
+			{
+				bool sw_vrec = false;
+				pthread_mutex_lock(&s->lock);
+				sw_vrec = s->video_recording;
+				pthread_mutex_unlock(&s->lock);
+				bool need_sw_ois = false;
+				uint32_t cmd_sw_ois = 0u;
+				uint64_t ois_sw_now = stream_now_ns();
+				cam_ois_tracker_plan(&ois_trk, s->camera->sensor, sw_vrec, ois_movie_off,
+				    ois_sw_now, &need_sw_ois, &cmd_sw_ois);
+				if (need_sw_ois) {
+					struct redwood_camera_command oc_sw;
+					memset(&oc_sw, 0, sizeof(oc_sw));
+					oc_sw.command = REDWOOD_CAMERA_OIS_MODE;
+					oc_sw.a = cmd_sw_ois;
+					bool ok_sw = (write(device, &oc_sw, sizeof(oc_sw)) == (ssize_t)sizeof(oc_sw));
+					cam_ois_tracker_on_write_result(&ois_trk, cmd_sw_ois, ok_sw, ois_sw_now);
+				}
+			}
 			isp_eis_reset(&eis);
 			isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, eis_default_ro);
 			isp_av_sync_reset(&av_sync,
@@ -4922,7 +5374,7 @@ worker(void *context)
 				got = 0ULL;
 				last_sequence = 0u;
 				have_last_warm_frame = false;
-				applied_ois_mode = -1;
+				cam_ois_tracker_init(&ois_trk);
 				isp_eis_reset(&eis);
 				isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, eis_default_ro);
 				isp_av_sync_reset(&av_sync,
@@ -5030,13 +5482,25 @@ worker(void *context)
 		af.pdaf_off = stream_switch_on_cached(&g_ttl_pdaf_off,
 		    "REDWOOD_PDAF_OFF", "/private/var/tmp/redwood_pdaf_off");
 
-		/* Phase V3 Pillar 4: 4K30/60 bounded-drift A/V PTS lock (<= 2 ms against hardware wall clock) */
-		uint64_t raw_pts_ticks = f->time != 0 ? f->time : now;
+		/* Phase V3 Pillar 4 + Wave 16: Sanitize hardware wall-clock glitches before A/V PLL so
+		 * no single corrupt sensor timestamp can latch PTS ahead of wall clock during long 4K60 recordings. */
+		uint64_t max_past_ticks = stream_ns_to_ticks(CAM_AV_WALL_MAX_PAST_NS, tb);
+		uint64_t max_fut_ticks = stream_ns_to_ticks(CAM_AV_WALL_MAX_FUTURE_NS, tb);
+		bool wall_sanitized = false;
+		uint64_t raw_pts_ticks = cam_pts_sanitize_wall_ticks(f->time, now,
+		    max_past_ticks, max_fut_ticks, &wall_sanitized);
+		if (wall_sanitized) {
+			drift_guard.wall_sanitizes++;
+		}
 		uint64_t raw_pts_ns = stream_ticks_to_ns(raw_pts_ticks, tb);
 		uint64_t nom_period_ns = (f->frame_lines > 0u && f->line_ns > 0u) ?
 		    ((uint64_t)f->frame_lines * (uint64_t)f->line_ns) :
 		    (profile.fps_milli > 0u ? (1000000000000ULL / profile.fps_milli) : 33333333ULL);
 		uint64_t synced_pts_ns = isp_av_sync_step(&av_sync, raw_pts_ns, f->sequence, nom_period_ns);
+		bool drift_clamped = false;
+		uint64_t guarded_pts_ns = cam_av_drift_guard_step(&drift_guard, last_pts_ns,
+		    &g_last_delivered_pts_ns, raw_pts_ns, synced_pts_ns, nom_period_ns, &drift_clamped);
+		last_pts_ns = guarded_pts_ns;
 
 		/* Phase V3 Pillar 2: Adaptive Time-Lapse decimation + AE/AWB anti-flicker lock */
 		bool want_tl = video_rec_snap && (tl_capture_snap || tl_env_iv > 0u ||
@@ -5326,10 +5790,13 @@ worker(void *context)
 			}
 			isp_lsc_isz_applied = cur_hw_isz_2x;
 		}
-		/* Single atomic ZoomFactor snapshot per frame shared identically by ISP crop, spectral
-		 * handoff, and MD_ZOOM metadata so Magnifier/Camera zoom never jitters or double-crops. */
-		const float frame_zoom = stream_read_zoom_atomic(s);
+		/* Single atomic ZoomFactor snapshot per frame + Wave 16 log-focal smoother during
+		 * video recording (0-latency passthrough for continuous drags; smooth ramp on 1x<->2x jumps)
+		 * shared identically by ISP crop, spectral handoff, and MD_ZOOM metadata. */
+		const float raw_frame_zoom = stream_read_zoom_atomic(s);
 		uint64_t frame_now_ns = stream_ticks_to_ns(now, tb);
+		const float frame_zoom = cam_zoom_smoother_step(&zsmooth, raw_frame_zoom, (float)MAX_ZOOM,
+		    frame_now_ns, video_rec_snap);
 		uint64_t frame_zupd_ns = stream_ticks_to_ns(
 		    __atomic_load_n(&s->zoom_update_mach, __ATOMIC_ACQUIRE), tb);
 		bool zoom_hold_isz = false;
@@ -5437,23 +5904,32 @@ worker(void *context)
 		memcpy(af_win, s->af_window, sizeof(af_win));
 		pthread_mutex_unlock(&s->lock);
 		af.video_recording = video_rec;
-		/* Switch DW9784 hardware OIS servo between Stock Still (0x8000) and Movie (0x8001) modes */
-		if (f->sensor == 1u) {
-			int want_ois = (video_rec && !ois_movie_off) ?
-			    (int)REDWOOD_CAM_OIS_MOVIE : (int)REDWOOD_CAM_OIS_STILL;
-			if (want_ois != applied_ois_mode) {
+		/* Switch DW9784 hardware OIS servo between Stock Still (0x8000) and Movie (0x8001) modes
+		 * with 1.0 s fault backoff and 3-frame settle tracking aligned to kernel Wave 15 ois_mode. */
+		{
+			bool need_ois = false;
+			uint32_t want_ois_cmd = 0u;
+			cam_ois_tracker_plan(&ois_trk, f->sensor, video_rec, ois_movie_off,
+			    frame_now_ns, &need_ois, &want_ois_cmd);
+			if (need_ois) {
 				struct redwood_camera_command oc;
 				memset(&oc, 0, sizeof(oc));
 				oc.command = REDWOOD_CAMERA_OIS_MODE;
-				oc.a = (uint32_t)want_ois;
-				if (write(device, &oc, sizeof(oc)) == (ssize_t)sizeof(oc)) {
-					applied_ois_mode = want_ois;
+				oc.a = want_ois_cmd;
+				bool ois_ok = (write(device, &oc, sizeof(oc)) == (ssize_t)sizeof(oc));
+				cam_ois_tracker_on_write_result(&ois_trk, want_ois_cmd, ois_ok, frame_now_ns);
+				if (ois_ok) {
 					say("stream: DW9784 OIS mode -> %s (video_rec=%u)",
-					    want_ois == (int)REDWOOD_CAM_OIS_MOVIE ? "MOVIE" : "STILL",
+					    want_ois_cmd == REDWOOD_CAM_OIS_MOVIE ? "MOVIE" : "STILL",
 					    video_rec ? 1u : 0u);
 				}
 			}
 		}
+		uint32_t frame_ois_stat = CAM_OIS_STAT_OFF;
+		bool frame_ois_settled = false;
+		cam_ois_tracker_on_frame(&ois_trk, &frame_ois_stat, &frame_ois_settled);
+		__atomic_store_n(&s->ois_live_state, frame_ois_stat, __ATOMIC_RELEASE);
+		__atomic_store_n(&s->ois_settled, frame_ois_settled, __ATOMIC_RELEASE);
 		/* Phase V3 Pillar 3 + Multi-Cam Align: Standard & Action Mode Gyro 2nd-Order HPF EIS +
 		 * Rolling-Shutter Skew Compensation across Rear Wide (s1), Rear Ultra-Wide (s3), and
 		 * Front UDC (s2, rotated 90/270 deg). */
@@ -5571,7 +6047,7 @@ worker(void *context)
 
 		/* Strictly monotonic wall-clock-locked timestamp (<= 2 ms drift) across both
 		 * single-stream and front<->rear<->UW hot-switches for AVAssetWriter / CoreAudio */
-		uint64_t pts_ticks = stream_ns_to_ticks(synced_pts_ns, tb);
+		uint64_t pts_ticks = stream_ns_to_ticks(guarded_pts_ns, tb);
 		if (pts_ticks == 0) {
 			pts_ticks = raw_pts_ticks;
 		}
@@ -5581,7 +6057,7 @@ worker(void *context)
 		bool global_clamped = false;
 		pts_ticks = cam_pts_monotonic_global_step(last_pts_ticks, &g_last_delivered_pts_ticks,
 		    pts_ticks, nom_period_ticks, &global_clamped);
-		bool pts_was_clamped = (pts_ticks != pre_clamp_pts) || global_clamped;
+		bool pts_was_clamped = (pts_ticks != pre_clamp_pts) || global_clamped || drift_clamped;
 		last_pts_ticks = pts_ticks;
 		uint64_t tl_pts_ticks = tl.active ? stream_ns_to_ticks(tl_pts_ns, tb) : pts_ticks;
 
@@ -5590,7 +6066,8 @@ worker(void *context)
 		    af.state == AF_FINE || af.state == AF_SETTLE;
 		int af_status = f->focus == REDWOOD_CAMERA_NO_FOCUS ? -1 : (af_searching ? 2 : 4);
 		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
-		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, frame_zoom, pts_ticks, af_status, af_locked, af_stable, af.at, focus_cmdid);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, frame_zoom, pts_ticks, af_status,
+		    af_locked, af_stable, af.at, focus_cmdid, frame_ois_stat, frame_ois_settled);
 
 		if (metadata != NULL) {
 			pthread_mutex_lock(&s->metadata_lock);
@@ -5895,6 +6372,7 @@ worker(void *context)
 		pthread_mutex_unlock(&s->lock);
 
 		struct rendered_nv12_ref primary_ref = { 0 };
+		uint32_t cur_target_fps = profile.fps_milli >= 1000u ? ((profile.fps_milli + 500u) / 1000u) : 30u;
 		for (int v = 0; v < vid_count; v++) {
 			struct vid_deliver_snap *vs = &vid_snaps[v];
 			int out_i = vs->out_idx;
@@ -5905,6 +6383,8 @@ worker(void *context)
 			    !(tl.active && out_i == 0 && !tl_emit);
 			if (emit_this) {
 				uint64_t out_pts = (tl.active && out_i == 0) ? tl_pts_ticks : pts_ticks;
+				vs->bp = &out_bp[out_i];
+				vs->target_fps = cur_target_fps;
 				out->tnr.af_moving = af_searching;
 				if (primary_ref.pb == NULL) {
 					deliver_ex(s, out, vs, &isp, f, raw, metadata, out_pts,
@@ -5916,6 +6396,14 @@ worker(void *context)
 			}
 			CFRelease(vs->pool);
 			CFRelease(vs->handler);
+		}
+		if (!first_frame_logged && vid_count > 0) {
+			first_frame_logged = true;
+			uint64_t ff_ns = stream_now_ns();
+			double ff_ms = ff_ns >= worker_start_ns ? (double)(ff_ns - worker_start_ns) * 1e-6 : 0.0;
+			say("stream: first video frame delivered s%u mode %u in %.1f ms (ois=%u/%u warm_exp=%u)",
+			    f->sensor, active_mode, ff_ms, frame_ois_stat, frame_ois_settled ? 1u : 0u,
+			    warm_exp_applied ? 1u : 0u);
 		}
 		if (primary_ref.pb != NULL) {
 			last_primary_w = primary_ref.width;
@@ -6207,14 +6695,18 @@ worker(void *context)
 		if (++pace_frames == 300) {
 			double ms = (double)tb.numer / tb.denom / 1e6;
 
-			say("pace: %u frames in %.1f s, %u of the sensor's skipped; at most %.0f ms between two; %.1f ms each here (%.1f giving pictures); av_drift_max=%.2fms av_resync=%llu hdr_jitter_max=%.2fms hdr_drops=%llu zoom_isz_blk=%llu zoom_nr_skip=%llu",
+			say("pace: %u frames in %.1f s, %u of the sensor's skipped; at most %.0f ms between two; %.1f ms each here (%.1f giving pictures); av_drift_max=%.2fms av_resync=%llu hdr_jitter_max=%.2fms hdr_drops=%llu zoom_isz_blk=%llu zoom_nr_skip=%llu ois=%u/%u bp=%llu zsmooth=%llu drift_pb=%llu",
 			    pace_frames, (got - pace_from) * ms / 1000, skipped, longest * ms, work * ms / pace_frames,
 			    rendering * ms / pace_frames, (double)av_sync.max_abs_drift_ns * 1e-6,
 			    (unsigned long long)av_sync.resync_count,
 			    (double)hdr_eis_trk.max_abs_jitter_ns * 1e-6,
 			    (unsigned long long)hdr_eis_trk.est_drops,
 			    (unsigned long long)zguard.isz_blocks,
-			    (unsigned long long)zguard.nr_skips);
+			    (unsigned long long)zguard.nr_skips,
+			    frame_ois_stat, frame_ois_settled ? 1u : 0u,
+			    (unsigned long long)(out_bp[0].bp_events + out_bp[1].bp_events),
+			    (unsigned long long)zsmooth.ramp_frames,
+			    (unsigned long long)drift_guard.soft_pullbacks);
 			pace_frames = skipped = 0;
 			pace_from = got;
 			longest = work = rendering = 0;

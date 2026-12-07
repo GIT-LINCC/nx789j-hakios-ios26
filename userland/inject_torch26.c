@@ -1504,6 +1504,7 @@ rw_isp_hw_chars_compute_isp_power(const struct rw_isp_hw_chars *c,
 #include <IOSurface/IOSurfaceRef.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -1618,6 +1619,167 @@ rw_log_budget_account_banner(struct rw_log_budget *b, size_t banner_len)
 	}
 }
 /* REDWOOD_LOG_W14_CORE_END */
+
+/* REDWOOD_TORCH_W16_RECOVERY_BEGIN */
+/*
+ * Wave 16 Deterministic Torch Thermal-Throttle & Rapid-Teardown/Reentry Recovery FSM
+ * (portable C11, zero heap allocations, host dual-compiler ASan+UBSan+TSan testable):
+ *   - Monotonic generation counter ensures a stale in-flight ON write can never resurrect the
+ *     flashlight after a concurrent teardown/OFF (fl_take_back or rapid toggle).
+ *   - Thermal/hardware faults trigger exponential cooldown (2s->5s->15s->30s), mark
+ *     need_off_reset=true (syncs kernel redwood_torch.c waiting_for_off before next ON), and
+ *     soft-cap the first recovery ON to 500/1000 before restoring full 1000/1000 brightness.
+ *   - OFF (level == 0) and teardown ALWAYS bypass thermal cooldown immediately.
+ *   - EBADF/EPIPE/ENXIO faults trigger deterministic fd close+reopen on the next attempt.
+ */
+#define RW_TORCH_W16_MAX_LEVEL        1000u
+#define RW_TORCH_W16_THERMAL_SOFT_CAP 500u
+
+enum rw_torch_op_kind {
+	RW_TORCH_OP_DENY_COOLDOWN    = 0,
+	RW_TORCH_OP_WRITE            = 1,
+	RW_TORCH_OP_RESET_THEN_WRITE = 2,
+};
+
+struct rw_torch_fsm {
+	uint32_t applied_level;
+	uint64_t generation;
+	uint32_t fault_streak;
+	uint64_t cooldown_until_ns;
+	bool     thermal_throttled;
+	bool     need_off_reset;
+	uint64_t suppressed_on;
+	uint64_t reentry_aborts;
+	uint64_t recoveries;
+};
+
+struct rw_torch_plan {
+	enum rw_torch_op_kind kind;
+	uint64_t              op_gen;
+	uint32_t              target_level;
+};
+
+static void
+rw_torch_fsm_init(struct rw_torch_fsm *f)
+{
+	if (f != NULL) {
+		memset(f, 0, sizeof(*f));
+	}
+}
+
+static bool
+rw_torch_sanitize_float_level(float raw, uint32_t *thousandths_out)
+{
+	if (thousandths_out != NULL) {
+		*thousandths_out = 0u;
+	}
+	if (!isfinite(raw)) {
+		return false;
+	}
+	float clamped = raw < 0.0f ? 0.0f : (raw > 1.0f ? 1.0f : raw);
+	uint32_t val = (uint32_t)(clamped * 1000.0f + 0.5f);
+	if (val > RW_TORCH_W16_MAX_LEVEL) {
+		val = RW_TORCH_W16_MAX_LEVEL;
+	}
+	if (thousandths_out != NULL) {
+		*thousandths_out = val;
+	}
+	return true;
+}
+
+static void
+rw_torch_fsm_begin(struct rw_torch_fsm *f, uint32_t req_level, bool is_teardown,
+    uint64_t now_ns, struct rw_torch_plan *plan_out)
+{
+	if (plan_out != NULL) {
+		memset(plan_out, 0, sizeof(*plan_out));
+	}
+	if (f == NULL || plan_out == NULL) {
+		return;
+	}
+	uint32_t lvl = req_level > RW_TORCH_W16_MAX_LEVEL ? RW_TORCH_W16_MAX_LEVEL : req_level;
+	if (is_teardown || lvl == 0u) {
+		/* Unconditional OFF/teardown bypasses thermal cooldown & invalidates any older ON op. */
+		f->generation++;
+		f->need_off_reset = false;
+		plan_out->kind = RW_TORCH_OP_WRITE;
+		plan_out->op_gen = f->generation;
+		plan_out->target_level = 0u;
+		return;
+	}
+	if (f->cooldown_until_ns != 0ULL && now_ns < f->cooldown_until_ns) {
+		f->suppressed_on++;
+		plan_out->kind = RW_TORCH_OP_DENY_COOLDOWN;
+		plan_out->op_gen = f->generation;
+		plan_out->target_level = 0u;
+		return;
+	}
+	f->generation++;
+	uint32_t eff = lvl;
+	if (f->thermal_throttled && eff > RW_TORCH_W16_THERMAL_SOFT_CAP) {
+		eff = RW_TORCH_W16_THERMAL_SOFT_CAP;
+	}
+	plan_out->kind = f->need_off_reset ? RW_TORCH_OP_RESET_THEN_WRITE : RW_TORCH_OP_WRITE;
+	plan_out->op_gen = f->generation;
+	plan_out->target_level = eff;
+}
+
+static bool
+rw_torch_fsm_commit(struct rw_torch_fsm *f, uint64_t op_gen, uint32_t target_level,
+    bool io_ok, int err_code, uint64_t now_ns, bool *reopen_fd_out, bool *need_quiesce_off_out)
+{
+	static const uint64_t backoff_ns[4] = {
+		2000000000ULL, 5000000000ULL, 15000000000ULL, 30000000000ULL
+	};
+	if (reopen_fd_out != NULL) *reopen_fd_out = false;
+	if (need_quiesce_off_out != NULL) *need_quiesce_off_out = false;
+	if (f == NULL) {
+		return false;
+	}
+	if (!io_ok && (err_code == EBADF || err_code == EPIPE || err_code == ENXIO)) {
+		if (reopen_fd_out != NULL) {
+			*reopen_fd_out = true;
+		}
+	}
+	/* Reentry / rapid-teardown guard: a newer generation superseded this op while in flight. */
+	if (op_gen != f->generation) {
+		f->reentry_aborts++;
+		if (io_ok && target_level > 0u && f->applied_level == 0u) {
+			if (need_quiesce_off_out != NULL) {
+				*need_quiesce_off_out = true;
+			}
+		}
+		return false;
+	}
+	if (io_ok) {
+		f->applied_level = target_level;
+		if (target_level == 0u) {
+			f->need_off_reset = false;
+		} else {
+			if (f->fault_streak > 0u || f->thermal_throttled) {
+				f->recoveries++;
+			}
+			f->fault_streak = 0u;
+			f->cooldown_until_ns = 0ULL;
+			f->thermal_throttled = false;
+			f->need_off_reset = false;
+		}
+		return true;
+	}
+	if (target_level > 0u) {
+		uint32_t idx = f->fault_streak > 3u ? 3u : f->fault_streak;
+		if (f->fault_streak < UINT32_MAX) {
+			f->fault_streak++;
+		}
+		uint64_t dur = backoff_ns[idx];
+		f->cooldown_until_ns = (now_ns <= UINT64_MAX - dur) ? (now_ns + dur) : UINT64_MAX;
+		f->thermal_throttled = true;
+		f->need_off_reset = true;
+		f->applied_level = 0u;
+	}
+	return false;
+}
+/* REDWOOD_TORCH_W16_RECOVERY_END */
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct rw_log_budget g_log_budget;
@@ -2009,8 +2171,9 @@ static const struct { uintptr_t from, to; } flashlight_code[] = {
 
 static int torch_fd = -1;
 static pthread_mutex_t g_torch_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t g_torch_fault_streak;
-static uint64_t g_torch_cooldown_until_ns;
+static pthread_mutex_t g_torch_io_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct rw_torch_fsm g_torch_fsm;
+static bool g_torch_fsm_inited;
 static bool camera_present;
 static uintptr_t cm_slide;
 static bool cm_slide_known;
@@ -2040,65 +2203,86 @@ torch_now_ns(void)
 static void
 resolve_cm_slide(void)
 {
-	if (cm_slide_known) {
-		return;
-	}
-	void *sym = dlsym(RTLD_DEFAULT, "FigFlashlightCreate");
-	if (sym != NULL) {
-		uintptr_t addr = STRIP_FN(sym);
-		cm_slide = addr - FIG_FLASHLIGHT_CREATE_UNSLID;
-		cm_slide_known = true;
-		say("torch26: CMCapture slide=%#lx (FigFlashlightCreate=%#lx)\n",
-		    (unsigned long)cm_slide, (unsigned long)addr);
-	}
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		void *sym = dlsym(RTLD_DEFAULT, "FigFlashlightCreate");
+		if (sym != NULL) {
+			uintptr_t addr = STRIP_FN(sym);
+			cm_slide = addr - FIG_FLASHLIGHT_CREATE_UNSLID;
+			__atomic_store_n(&cm_slide_known, true, __ATOMIC_RELEASE);
+			say("torch26: CMCapture slide=%#lx (FigFlashlightCreate=%#lx)\n",
+			    (unsigned long)cm_slide, (unsigned long)addr);
+		}
+	});
 }
 
-static void
-flashlight_set(uint32_t level)
+static int
+flashlight_apply(uint32_t level, bool is_teardown)
 {
-	static const uint64_t backoff_ns[4] = {
-		2000000000ULL, 5000000000ULL, 15000000000ULL, 30000000000ULL
-	};
-	bool want_on = (level > 0u);
 	uint64_t now_ns = torch_now_ns();
+	struct rw_torch_plan plan;
 
 	pthread_mutex_lock(&g_torch_lock);
-	if (want_on && g_torch_cooldown_until_ns != 0ULL && now_ns < g_torch_cooldown_until_ns) {
-		pthread_mutex_unlock(&g_torch_lock);
-		return;
+	if (!g_torch_fsm_inited) {
+		rw_torch_fsm_init(&g_torch_fsm);
+		g_torch_fsm_inited = true;
 	}
+	rw_torch_fsm_begin(&g_torch_fsm, level, is_teardown, now_ns, &plan);
+	pthread_mutex_unlock(&g_torch_lock);
+
+	if (plan.kind == RW_TORCH_OP_DENY_COOLDOWN) {
+		return -12783; /* ERR_NOT_AVAILABLE during thermal cooldown */
+	}
+
+	bool io_ok = false;
+	int io_err = 0;
+	pthread_mutex_lock(&g_torch_io_lock);
 	if (torch_fd < 0) {
 		torch_fd = open("/dev/redwood-torch", O_WRONLY | O_CLOEXEC);
 	}
-	int fd = torch_fd;
-	if (fd < 0) {
-		if (want_on) {
-			uint32_t idx = g_torch_fault_streak > 3u ? 3u : g_torch_fault_streak;
-			if (g_torch_fault_streak < UINT32_MAX) g_torch_fault_streak++;
-			g_torch_cooldown_until_ns = now_ns + backoff_ns[idx];
+	if (torch_fd < 0) {
+		io_err = errno;
+	} else {
+		if (plan.kind == RW_TORCH_OP_RESET_THEN_WRITE) {
+			uint32_t zero_lvl = 0u;
+			(void)write(torch_fd, &zero_lvl, sizeof(zero_lvl));
 		}
-		pthread_mutex_unlock(&g_torch_lock);
-		return;
-	}
-	ssize_t written = write(fd, &level, sizeof(level));
-	if (written == (ssize_t)sizeof(level)) {
-		if (want_on) {
-			g_torch_fault_streak = 0u;
-			g_torch_cooldown_until_ns = 0ULL;
+		uint32_t wr_lvl = plan.target_level;
+		ssize_t written = write(torch_fd, &wr_lvl, sizeof(wr_lvl));
+		if (written == (ssize_t)sizeof(wr_lvl)) {
+			io_ok = true;
+		} else {
+			io_err = errno != 0 ? errno : EIO;
 		}
-	} else if (want_on) {
-		uint32_t idx = g_torch_fault_streak > 3u ? 3u : g_torch_fault_streak;
-		if (g_torch_fault_streak < UINT32_MAX) g_torch_fault_streak++;
-		g_torch_cooldown_until_ns = now_ns + backoff_ns[idx];
 	}
+
+	bool reopen_fd = false;
+	bool need_quiesce_off = false;
+	uint64_t done_ns = torch_now_ns();
+	pthread_mutex_lock(&g_torch_lock);
+	(void)rw_torch_fsm_commit(&g_torch_fsm, plan.op_gen, plan.target_level,
+	    io_ok, io_err, done_ns, &reopen_fd, &need_quiesce_off);
 	pthread_mutex_unlock(&g_torch_lock);
 
-	unsigned prev_said = __atomic_load_n(&torch_said, __ATOMIC_RELAXED);
-	if (written != (ssize_t)sizeof(level) || prev_said < 60u) {
-		(void)__atomic_fetch_add(&torch_said, 1u, __ATOMIC_RELAXED);
-		say("torch26: flashlight level %u/1000%s\n", level,
-		    written == (ssize_t)sizeof(level) ? "" : " (write FAILED)");
+	if (need_quiesce_off && torch_fd >= 0) {
+		uint32_t off_lvl = 0u;
+		(void)write(torch_fd, &off_lvl, sizeof(off_lvl));
 	}
+	if (reopen_fd && torch_fd >= 0) {
+		close(torch_fd);
+		torch_fd = -1;
+	}
+	pthread_mutex_unlock(&g_torch_io_lock);
+
+	unsigned prev_said = __atomic_load_n(&torch_said, __ATOMIC_RELAXED);
+	if (!io_ok || prev_said < 60u) {
+		(void)__atomic_fetch_add(&torch_said, 1u, __ATOMIC_RELAXED);
+		say("torch26: flashlight level %u/1000%s%s\n", plan.target_level,
+		    io_ok ? "" : " (write FAILED)",
+		    need_quiesce_off ? " [reentry-quiesced]" : "");
+	}
+	return io_ok ? 0 : -12783;
 }
 
 /* +[BWFigCaptureDeviceVendor sharedCaptureDeviceVendorWithDefaultDeviceCreateFunction:] */
@@ -2169,28 +2353,31 @@ shared_vendor(id self, SEL selector)
 	}
 
 	/* Camera absent: exact 23G90 FigFlashlight fallback */
-	pthread_mutex_lock(&g_torch_lock);
+	pthread_mutex_lock(&g_torch_io_lock);
 	if (torch_fd < 0) {
 		torch_fd = open("/dev/redwood-torch", O_WRONLY | O_CLOEXEC);
 	}
 	int cur_torch_fd = torch_fd;
-	pthread_mutex_unlock(&g_torch_lock);
+	pthread_mutex_unlock(&g_torch_io_lock);
 	if (cur_torch_fd < 0 || vendor_class == NULL) {
 		return NULL;
 	}
 	resolve_cm_slide();
-	if (!cm_slide_known) {
+	if (!__atomic_load_n(&cm_slide_known, __ATOMIC_ACQUIRE)) {
 		return NULL;
 	}
 	uintptr_t caller = (uintptr_t)ra - cm_slide;
 	for (size_t i = 0; i < sizeof(flashlight_code) / sizeof(flashlight_code[0]); i++) {
 		if (caller >= flashlight_code[i].from && caller < flashlight_code[i].to) {
+			pthread_mutex_lock(&lock);
 			if (ours == NULL) {
 				ours = class_createInstance(vendor_class, 0);
 				say("torch26: FigFlashlight caller %#lx -> returning RedwoodFlashlightVendor26\n",
 				    (unsigned long)caller);
 			}
-			return ours;
+			id ret = ours;
+			pthread_mutex_unlock(&lock);
+			return ret;
 		}
 	}
 	return NULL;
@@ -2237,25 +2424,38 @@ static void
 fl_take_back(__unused id self, __unused SEL selector, __unused id device, __unused int client,
     __unused BOOL inform, __unused BOOL immediate)
 {
-	flashlight_set(0);
+	(void)flashlight_apply(0u, true);
 }
 
 static id
 fl_stream_props(__unused id self, __unused SEL selector)
 {
 	static CFDictionaryRef empty;
+	static dispatch_once_t once;
 
-	if (empty == NULL) {
-		empty = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	}
+	dispatch_once(&once, ^{
+		empty = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+	});
 	return (id)empty;
 }
 
 static id
-fl_stream_get_prop(__unused id self, __unused SEL selector, __unused id key, int *error)
+fl_stream_get_prop(__unused id self, __unused SEL selector, id key, int *error)
 {
 	if (error != NULL) {
 		*error = 0;
+	}
+	if (key != NULL && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID() &&
+	    CFEqual((CFTypeRef)key, CFSTR("TorchLevel"))) {
+		uint32_t lvl = 0u;
+		pthread_mutex_lock(&g_torch_lock);
+		if (g_torch_fsm_inited) {
+			lvl = g_torch_fsm.applied_level;
+		}
+		pthread_mutex_unlock(&g_torch_lock);
+		double d = (double)lvl / 1000.0;
+		return (id)CFNumberCreate(NULL, kCFNumberDoubleType, &d);
 	}
 	return NULL;
 }
@@ -2265,16 +2465,16 @@ fl_stream_set_prop(__unused id self, __unused SEL selector, id key, id value)
 {
 	float level = 0.0f;
 
-	if (key != NULL && CFEqual((CFTypeRef)key, CFSTR("TorchLevel"))) {
+	if (key != NULL && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID() &&
+	    CFEqual((CFTypeRef)key, CFSTR("TorchLevel"))) {
 		if (value != NULL && CFGetTypeID((CFTypeRef)value) == CFNumberGetTypeID()) {
 			CFNumberGetValue((CFNumberRef)value, kCFNumberFloatType, &level);
 		}
-		if (level < 0.0f) {
-			level = 0.0f;
-		} else if (level > 1.0f) {
-			level = 1.0f;
+		uint32_t thousandths = 0u;
+		if (!rw_torch_sanitize_float_level(level, &thousandths)) {
+			return -12780; /* ERR_PARAM for NaN / Inf */
 		}
-		flashlight_set((uint32_t)(level * 1000.0f + 0.5f));
+		return flashlight_apply(thousandths, thousandths == 0u);
 	}
 	return 0;
 }
@@ -4517,7 +4717,7 @@ redwood_torch26_init(void)
 	preload_shaders_allowed = boot_arg("campreload=1");
 	camera_present = access("/dev/redwood-camera", F_OK) == 0;
 	/* When /dev/redwood-camera is present, camera_device.c opens /dev/redwood-torch lazily;
-	 * fallback flashlight_set() also opens on demand so idle daemons hold zero torch fds. */
+	 * fallback flashlight_apply() also opens on demand so idle daemons hold zero torch fds. */
 	torch_fd = camera_present ? -1 : open("/dev/redwood-torch", O_WRONLY | O_CLOEXEC);
 	register_flashlight_classes();
 	_dyld_register_func_for_add_image(image_added);
