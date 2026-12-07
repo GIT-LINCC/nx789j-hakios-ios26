@@ -7,18 +7,24 @@ Validates:
     on-demand `imu_refs=(a=N@Hz,m=N@Hz)` & `gyro_mrad=(...,refs=N,seq=S)` escalation/release,
     NX789J ak0991x horizontal geomagnetic envelope (Z hard-iron offset tolerant), and
     dark-screen `dark=1 -> sub=0x0` zero-power standby invariant.
-  - Userland `libredwood26_sensors.dylib` 3-service built-in virtual HID bridge
-    (`Redwood motion`, `Redwood gyro`, `Redwood compass`) & `libredwood26_location.dylib`
-    Compass/CoreMotion native-yielding readiness.
+  - Userland `libredwood26_sensors.dylib` 4-service built-in virtual HID bridge
+    (`Redwood motion`, `Redwood gyro`, `Redwood compass`, `Redwood fusion`) &
+    `libredwood26_location.dylib` Compass/CoreMotion native-yielding readiness.
   - Multi-sample time-series monotonicity & ref-release closure (`nx789j.sensors_arkit.series.v1`).
   - COM6 boot/serial log replay audit (`nx789j.sensors_arkit.serial.v1`).
+  - Cross-wave regression comparison (`--compare`, `diff-all`, `nx789j.sensors_arkit.diff.v1`).
+  - Bounded transient COM7 retry (`--com7-retries 0..3`) & self-contained tamper-evident signed
+    archive bundles (`--export-bundle`, `--verify-bundle`, `bundle-all`,
+    `nx789j.sensors_arkit.bundle.v1` / `nx789j.sensors_arkit.bundle_verify.v1`).
 
 Zero hardware writes, zero `sysctl -w`, zero `rwtouch`, zero `LUN 5` / `0x1ee` / `s7i` contact.
-Auto-discovered by `scripts/cam_eval/fleet_dashboard.py` (`--run-all-offline-ci`, `--run-live-com7`, `--serial-log`).
+Auto-discovered by `scripts/cam_eval/fleet_dashboard.py` (`--run-all-offline-ci --include-diffs --include-bundles`,
+`--run-live-com7 --export-subbundles-dir`, `--verify-bundle-tree`, `--serial-log`).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import math
@@ -26,6 +32,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -33,6 +40,8 @@ VERIFY_SCHEMA = "nx789j.sensors_arkit.verify.v1"
 SERIES_SCHEMA = "nx789j.sensors_arkit.series.v1"
 SERIAL_SCHEMA = "nx789j.sensors_arkit.serial.v1"
 DIFF_SCHEMA = "nx789j.sensors_arkit.diff.v1"
+BUNDLE_SCHEMA = "nx789j.sensors_arkit.bundle.v1"
+BUNDLE_VERIFY_SCHEMA = "nx789j.sensors_arkit.bundle_verify.v1"
 
 REQUIRED_SUIDS = ("accel", "gyro", "als", "prox", "mag")
 REQUIRED_VHID_SERVICES = ("Redwood motion", "Redwood gyro", "Redwood compass", "Redwood fusion")
@@ -1238,27 +1247,151 @@ def run_offline_diff_suite() -> Dict[str, Any]:
     }
 
 
-# ---- Live COM7 Strict Read-Only Collection ----
+# ---- Live COM7 Strict Read-Only Collection (with Bounded Transient Retry) ----
 
-def run_hot_readonly(port: str, hot_py: pathlib.Path, cmd_tokens: Sequence[str], timeout_s: int = 15) -> str:
+def is_transient_com7_error(
+    rc: int,
+    stdout: str,
+    stderr: str,
+    timed_out: bool = False,
+) -> bool:
+    """Return True ONLY for transient serial-busy/timeout/transport errors; NEVER retry bad CLI/RO guards."""
+    if timed_out:
+        return True
+    blob = ((stderr or "") + "\n" + (stdout or "")).lower()
+    non_transient = (
+        "syntaxerror",
+        "indentationerror",
+        "modulenotfounderror",
+        "importerror",
+        "filenotfounderror",
+        "no such file or directory",
+        "unrecognized arguments",
+        "invalid choice",
+        "refusing",
+        "readonly guard",
+    )
+    if any(tok in blob for tok in non_transient):
+        return False
+    if not blob.strip():
+        return True
+    transient_tokens = (
+        "busy",
+        "access is denied",
+        "permissionerror",
+        "serialexception",
+        "clearcommerror",
+        "timed out",
+        "timeout",
+        "hotr",
+        "crc",
+        "eof",
+        "broken pipe",
+        "disconnected",
+        "in use",
+        "device not ready",
+    )
+    return rc != 0 and any(tok in blob for tok in transient_tokens)
+
+
+def validate_com7_retry_args(com7_retries: int, retry_delay_ms: int) -> None:
+    if com7_retries < 0 or com7_retries > 3:
+        raise ValueError(f"--com7-retries must be in [0, 3], got {com7_retries}")
+    if retry_delay_ms < 0 or retry_delay_ms > 5000:
+        raise ValueError(f"--retry-delay-ms must be in [0, 5000], got {retry_delay_ms}")
+
+
+def run_hot_readonly_ex(
+    port: str,
+    hot_py: pathlib.Path,
+    cmd_tokens: Sequence[str],
+    timeout_s: int = 15,
+    com7_retries: int = 0,
+    retry_delay_ms: int = 250,
+) -> Tuple[str, int, int]:
+    """Run one strictly read-only hot.py query with bounded transient retry; returns (stdout, attempts, retries_used)."""
     assert_valid_serial_port(port)
     assert_readonly_command(cmd_tokens)
+    validate_com7_retry_args(com7_retries, retry_delay_ms)
+    if not hot_py.is_file():
+        raise RuntimeError(f"hot.py not found: {hot_py}")
+
     if cmd_tokens[0] == "sysctl":
         key = cmd_tokens[-1]
         argv = [sys.executable, str(hot_py), "--port", port, "sysctl", key]
     else:
         argv = [sys.executable, str(hot_py), "--port", port, "run", " ".join(cmd_tokens)]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
-    if proc.returncode != 0:
-        raise RuntimeError(f"hot.py readonly query failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:200]}")
-    return proc.stdout
+
+    last_err = ""
+    for attempt in range(1, com7_retries + 2):
+        timed_out = False
+        rc = 0
+        out_s = ""
+        err_s = ""
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
+            rc = proc.returncode
+            out_s = proc.stdout or ""
+            err_s = proc.stderr or ""
+            if rc == 0 and out_s.strip():
+                return out_s, attempt, attempt - 1
+            if rc == 0 and not out_s.strip():
+                last_err = f"hot.py readonly query returned empty output on {port}"
+                rc = 1
+            else:
+                last_err = f"hot.py readonly query failed (rc={rc}): {(err_s or out_s).strip()[:200]}"
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            rc = 124
+            last_err = f"hot.py readonly query timed out (>{timeout_s}s) on {port}"
+
+        if attempt <= com7_retries and is_transient_com7_error(rc, out_s, err_s, timed_out=timed_out):
+            if retry_delay_ms > 0:
+                time.sleep(min(5.0, (retry_delay_ms * attempt) / 1000.0))
+            continue
+        raise RuntimeError(f"{last_err} (attempts={attempt}, retries={attempt - 1})")
+    raise RuntimeError(last_err or "hot.py readonly query failed")
 
 
-def run_live_com7(port: str, hot_py: pathlib.Path, timeout_s: int = 15, profile: str = "any") -> Dict[str, Any]:
-    raw = run_hot_readonly(port, hot_py, ("sysctl", "-n", "hw.nx789j_sensor_stats"), timeout_s=timeout_s)
+def run_hot_readonly(
+    port: str,
+    hot_py: pathlib.Path,
+    cmd_tokens: Sequence[str],
+    timeout_s: int = 15,
+    com7_retries: int = 0,
+    retry_delay_ms: int = 250,
+) -> str:
+    out, _, _ = run_hot_readonly_ex(
+        port, hot_py, cmd_tokens, timeout_s=timeout_s,
+        com7_retries=com7_retries, retry_delay_ms=retry_delay_ms,
+    )
+    return out
+
+
+def run_live_com7(
+    port: str,
+    hot_py: pathlib.Path,
+    timeout_s: int = 15,
+    profile: str = "any",
+    com7_retries: int = 0,
+    retry_delay_ms: int = 250,
+) -> Dict[str, Any]:
+    raw, attempts, retries_used = run_hot_readonly_ex(
+        port, hot_py, ("sysctl", "-n", "hw.nx789j_sensor_stats"),
+        timeout_s=timeout_s, com7_retries=com7_retries, retry_delay_ms=retry_delay_ms,
+    )
     res = verify_sensor_snapshot(raw, profile=profile)
     res["mode"] = "live-com7"
     res["port"] = port
+    res["com7_attempts"] = attempts
+    res["com7_retries_used"] = retries_used
+    res["com7_transport"] = {
+        "port": port,
+        "retries_configured": com7_retries,
+        "attempts": attempts,
+        "retries_used": retries_used,
+        "retried": retries_used > 0,
+    }
     return res
 
 
@@ -1268,20 +1401,480 @@ def run_live_com7_series(
     count: int,
     interval_ms: int = 500,
     timeout_s: int = 15,
+    com7_retries: int = 0,
+    retry_delay_ms: int = 250,
 ) -> Dict[str, Any]:
     if count < 2 or count > 60:
         raise ValueError(f"--com7-series must be in [2, 60], got {count}")
     if interval_ms < 10 or interval_ms > 30000:
         raise ValueError(f"--interval-ms must be in [10, 30000], got {interval_ms}")
+    validate_com7_retry_args(com7_retries, retry_delay_ms)
     samples: List[Dict[str, Any]] = []
+    total_attempts = 0
+    total_retries = 0
     for i in range(count):
-        raw = run_hot_readonly(port, hot_py, ("sysctl", "-n", "hw.nx789j_sensor_stats"), timeout_s=timeout_s)
+        raw, att, ru = run_hot_readonly_ex(
+            port, hot_py, ("sysctl", "-n", "hw.nx789j_sensor_stats"),
+            timeout_s=timeout_s, com7_retries=com7_retries, retry_delay_ms=retry_delay_ms,
+        )
+        total_attempts += att
+        total_retries += ru
         samples.append({"index": i, "raw": raw, "profile": "any", "ts_ms": int(time.monotonic() * 1000)})
         if i + 1 < count:
             time.sleep(interval_ms / 1000.0)
     res = verify_sensor_series(samples, scenario_name="live-com7-series")
     res["port"] = port
+    res["com7_attempts"] = total_attempts
+    res["com7_retries_used"] = total_retries
+    res["com7_transport"] = {
+        "port": port,
+        "retries_configured": com7_retries,
+        "attempts": total_attempts,
+        "retries_used": total_retries,
+        "retried": total_retries > 0,
+    }
     return res
+
+
+# ---- Self-Contained Read-Only Tamper-Evident Signed Archive Bundle ----
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _is_safe_bundle_relpath(rel_path: str) -> bool:
+    """Reject empty paths, traversal (`..`), absolute paths, backslashes, or Windows drive letters."""
+    if not rel_path or rel_path.startswith("/") or "\\" in rel_path or ":" in rel_path:
+        return False
+    parts = pathlib.PurePosixPath(rel_path).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return False
+    return True
+
+
+def export_sensors_bundle(
+    report: Dict[str, Any],
+    bundle_dir: pathlib.Path,
+    wave_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export pure-LF signed archive bundle (verdict.json, report.{html,md}, bundle_manifest.json, SHA256SUMS.txt)."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    rep_bytes = (json.dumps(report, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    html_bytes = render_report_html(report).encode("utf-8")
+    md_bytes = render_report_markdown(report).encode("utf-8")
+
+    files_to_write: List[Tuple[str, bytes]] = [
+        ("verdict.json", rep_bytes),
+        ("report.html", html_bytes),
+        ("report.md", md_bytes),
+    ]
+    artifacts: List[Dict[str, Any]] = []
+    for rel, raw in files_to_write:
+        (bundle_dir / rel).write_bytes(raw)
+        artifacts.append({"path": rel, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+
+    readonly_ok = report.get("readonly") is not False
+    lun5_touched = bool(report.get("lun5_touched", False))
+    zero_pii_ok = report.get("zero_pii_ok") is not False
+    safety_ok = readonly_ok and (not lun5_touched) and zero_pii_ok
+    overall_pass = bool(report.get("overall_pass"))
+
+    manifest: Dict[str, Any] = {
+        "schema": BUNDLE_SCHEMA,
+        "readonly": True,
+        "lun5_touched": lun5_touched,
+        "zero_pii_ok": zero_pii_ok,
+        "safety_invariants_ok": safety_ok,
+        "wave_name": wave_name or str(report.get("wave_name") or "latest"),
+        "report_schema": str(report.get("schema") or VERIFY_SCHEMA),
+        "mode": str(report.get("mode") or "unknown"),
+        "verdict": str(report.get("verdict") or ("PASS" if overall_pass else "FAIL")),
+        "overall_pass": overall_pass,
+        "checks_passed": int(report.get("checks_passed") or 0),
+        "checks_failed": int(report.get("checks_failed") or 0),
+        "artifact_count": len(artifacts) + 1,  # includes bundle_manifest.json
+        "artifacts": artifacts,
+    }
+    man_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    (bundle_dir / "bundle_manifest.json").write_bytes(man_bytes)
+
+    sum_entries = sorted(
+        [(a["path"], a["sha256"]) for a in artifacts]
+        + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    sums_text = "".join(f"{h}  {p}\n" for p, h in sum_entries)
+    (bundle_dir / "SHA256SUMS.txt").write_text(sums_text, encoding="utf-8", newline="\n")
+    return manifest
+
+
+def verify_sensors_bundle(
+    bundle_dir: pathlib.Path,
+    require_pass: bool = False,
+) -> Dict[str, Any]:
+    """Strictly read-only 7-check anti-tamper auditor (`nx789j.sensors_arkit.bundle_verify.v1`)."""
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def add_chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    core_files = ("verdict.json", "report.html", "report.md", "bundle_manifest.json", "SHA256SUMS.txt")
+    dir_ok = bundle_dir.is_dir() and not bundle_dir.is_symlink()
+    root_res = bundle_dir.resolve() if dir_ok else None
+
+    # 1. Core files & manifest structure
+    man: Dict[str, Any] = {}
+    man_ok = False
+    missing_core: List[str] = []
+    if dir_ok:
+        missing_core = [f for f in core_files if not (bundle_dir / f).is_file()]
+        mp = bundle_dir / "bundle_manifest.json"
+        if mp.is_file() and not mp.is_symlink():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                man_ok = (
+                    isinstance(man, dict)
+                    and man.get("schema") == BUNDLE_SCHEMA
+                    and man.get("readonly") is True
+                    and isinstance(man.get("artifacts"), list)
+                    and len(man.get("artifacts", [])) >= 3
+                )
+            except Exception:
+                man_ok = False
+    add_chk(
+        "bundle_manifest_and_core_valid",
+        dir_ok and man_ok and len(missing_core) == 0,
+        f"dir_ok={dir_ok} manifest_ok={man_ok} missing_core={missing_core}",
+    )
+
+    # 2. Cryptographic SHA256SUMS.txt + path-traversal guard + manifest bijection
+    sums_errs: List[str] = []
+    man_errs: List[str] = []
+    listed_sums: Dict[str, str] = {}
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    if dir_ok and sums_path.is_file() and not sums_path.is_symlink():
+        lines = [ln for ln in sums_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if not lines:
+            sums_errs.append("EMPTY_SHA256SUMS")
+        for ln in lines:
+            parts = ln.split("  ", 1)
+            if len(parts) != 2:
+                sums_errs.append(f"MALFORMED:{ln[:48]}")
+                continue
+            exp_hex, rel = parts[0].strip().lower(), parts[1].strip()
+            if not re.fullmatch(r"[0-9a-f]{64}", exp_hex):
+                sums_errs.append(f"BAD_HEX:{rel}")
+                continue
+            if not _is_safe_bundle_relpath(rel):
+                sums_errs.append(f"UNSAFE_PATH:{rel}")
+                continue
+            if rel in listed_sums:
+                sums_errs.append(f"DUPLICATE:{rel}")
+                continue
+            listed_sums[rel] = exp_hex
+            target = bundle_dir / rel
+            if target.is_symlink() or not target.is_file():
+                sums_errs.append(f"MISSING_OR_SYMLINK:{rel}")
+                continue
+            if root_res is not None and root_res not in target.resolve().parents:
+                sums_errs.append(f"PATH_ESCAPE:{rel}")
+                continue
+            if _sha256_bytes(target.read_bytes()) != exp_hex:
+                sums_errs.append(f"SHA256_MISMATCH:{rel}")
+        if "bundle_manifest.json" not in listed_sums:
+            sums_errs.append("MANIFEST_NOT_SIGNED")
+    else:
+        sums_errs.append("MISSING_SHA256SUMS_TXT")
+
+    if dir_ok and man_ok:
+        man_paths = set()
+        for art in man.get("artifacts", []):
+            if not isinstance(art, dict):
+                man_errs.append("BAD_ART_ENTRY")
+                continue
+            rel = str(art.get("path") or "")
+            if not _is_safe_bundle_relpath(rel):
+                man_errs.append(f"UNSAFE_ART_PATH:{rel}")
+                continue
+            man_paths.add(rel)
+            fp = bundle_dir / rel
+            if fp.is_symlink() or not fp.is_file():
+                man_errs.append(f"MISSING_ART:{rel}")
+                continue
+            raw = fp.read_bytes()
+            if len(raw) != int(art.get("bytes") or -1) or _sha256_bytes(raw) != str(art.get("sha256") or "").lower():
+                man_errs.append(f"ART_MISMATCH:{rel}")
+        expected_sum_keys = man_paths | {"bundle_manifest.json"}
+        if set(listed_sums.keys()) != expected_sum_keys:
+            man_errs.append(f"BIJECTION_DRIFT(sums={len(listed_sums)},man={len(expected_sum_keys)})")
+        if int(man.get("artifact_count") or -1) != len(expected_sum_keys):
+            man_errs.append("ARTIFACT_COUNT_MISMATCH")
+    else:
+        man_errs.append("MANIFEST_INVALID")
+
+    add_chk(
+        "sha256sums_and_manifest_verified",
+        len(sums_errs) == 0 and len(man_errs) == 0,
+        f"sums_errs={sums_errs[:4]} man_errs={man_errs[:4]}",
+    )
+
+    # 3. Zero untracked rogue files & zero symlinks
+    untracked: List[str] = []
+    symlinks: List[str] = []
+    if dir_ok:
+        for fp in sorted(bundle_dir.rglob("*")):
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if fp.is_symlink():
+                symlinks.append(rel)
+                continue
+            if not fp.is_file() or rel == "SHA256SUMS.txt":
+                continue
+            if rel not in listed_sums:
+                untracked.append(rel)
+    add_chk(
+        "no_untracked_files_or_symlinks",
+        dir_ok and len(untracked) == 0 and len(symlinks) == 0,
+        f"untracked={untracked[:4]} symlinks={symlinks[:4]}",
+    )
+
+    # 4. Pure LF (CR=0) across all text artifacts
+    cr_files: List[str] = []
+    text_exts = {".json", ".html", ".md", ".txt", ".csv"}
+    if dir_ok:
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and not fp.is_symlink() and fp.suffix.lower() in text_exts:
+                if b"\r" in fp.read_bytes():
+                    cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    add_chk(
+        "pure_lf_all_text_artifacts",
+        dir_ok and len(cr_files) == 0,
+        f"cr_files={cr_files[:4]}",
+    )
+
+    # 5. HTML zero-CDN & XSS safety
+    html_issues: List[str] = []
+    html_cnt = 0
+    if dir_ok:
+        for fp in sorted(bundle_dir.rglob("*.html")):
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            html_cnt += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            low = txt.lower()
+            if not txt.startswith("<!DOCTYPE html>"):
+                html_issues.append(f"{rel}:missing_doctype")
+            if "http://" in low or "https://" in low:
+                html_issues.append(f"{rel}:external_url")
+            if "<script" in low:
+                html_issues.append(f"{rel}:script_tag")
+    add_chk(
+        "html_zero_cdn_and_xss_safe",
+        dir_ok and html_cnt >= 1 and len(html_issues) == 0,
+        f"html_checked={html_cnt} issues={html_issues[:4]}",
+    )
+
+    # 6. JSON contracts readonly & zero forbidden hardware / PII leaks
+    json_issues: List[str] = []
+    verdict_obj: Dict[str, Any] = {}
+    valid_rep_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA}
+    if dir_ok:
+        for fp in sorted(bundle_dir.rglob("*.json")):
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            rel = fp.relative_to(bundle_dir).as_posix()
+            try:
+                obj = json.loads(fp.read_text(encoding="utf-8"))
+                if not isinstance(obj, dict) or obj.get("readonly") is False:
+                    json_issues.append(f"{rel}:not_readonly")
+                if rel == "verdict.json":
+                    verdict_obj = obj
+                    if obj.get("schema") not in valid_rep_schemas:
+                        json_issues.append(f"verdict.json:bad_schema({obj.get('schema')})")
+                    if obj.get("lun5_touched") is True:
+                        json_issues.append("verdict.json:lun5_touched")
+                    if obj.get("zero_pii_ok") is False:
+                        json_issues.append("verdict.json:zero_pii_false")
+            except Exception as exc:
+                json_issues.append(f"{rel}:parse_err({exc})")
+    add_chk(
+        "json_contracts_readonly_and_zero_pii",
+        dir_ok and bool(verdict_obj) and len(json_issues) == 0,
+        f"verdict_schema={verdict_obj.get('schema')} issues={json_issues[:4]}",
+    )
+
+    # 7. Safety invariants & optional --require-pass verdict gate
+    saf_ok = bool(man.get("safety_invariants_ok")) and (man.get("lun5_touched") is not True) and (man.get("zero_pii_ok") is not False) if man_ok else False
+    man_pass = bool(man.get("overall_pass")) if man_ok else False
+    ver_pass = bool(verdict_obj.get("overall_pass")) if verdict_obj else False
+    gate_ok = saf_ok and ((man_pass and ver_pass) if require_pass else True)
+    add_chk(
+        "safety_invariants_and_verdict_gate",
+        gate_ok,
+        f"safety_ok={saf_ok} man_pass={man_pass} ver_pass={ver_pass} require_pass={require_pass}",
+    )
+
+    c_pass = sum(1 for c in checks if c["ok"])
+    c_fail = len(checks) - c_pass
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "mode": "verify-bundle",
+        "bundle_dir": str(bundle_dir),
+        "wave_name": man.get("wave_name") if man_ok else None,
+        "verdict": "PASS" if c_fail == 0 else "FAIL",
+        "overall_pass": c_fail == 0,
+        "checks_passed": c_pass,
+        "checks_failed": c_fail,
+        "artifact_count": int(man.get("artifact_count") or 0) if man_ok else 0,
+        "failures": failures,
+        "warnings": [],
+        "checks": checks,
+    }
+
+
+def _resign_bundle_for_tamper_test(bundle_dir: pathlib.Path) -> None:
+    """Helper used ONLY by offline anti-tamper self-tests to prove CRLF/XSS guards fire even if re-signed."""
+    man = json.loads((bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+    new_arts = []
+    for art in man["artifacts"]:
+        rel = art["path"]
+        raw = (bundle_dir / rel).read_bytes()
+        new_arts.append({"path": rel, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+    man["artifacts"] = new_arts
+    man_bytes = (json.dumps(man, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    (bundle_dir / "bundle_manifest.json").write_bytes(man_bytes)
+    entries = sorted(
+        [(a["path"], a["sha256"]) for a in new_arts] + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    (bundle_dir / "SHA256SUMS.txt").write_text("".join(f"{h}  {p}\n" for p, h in entries), encoding="utf-8", newline="\n")
+
+
+def run_offline_bundle_suite() -> Dict[str, Any]:
+    """Run deterministic signed-bundle export + 7-check anti-tamper self-test suite (4 positive + 7 tamper traps)."""
+    scenarios_out: Dict[str, Any] = {}
+    neg_guards: Dict[str, str] = {}
+    failures: List[str] = []
+    assertions_total = 0
+
+    with tempfile.TemporaryDirectory(prefix="nx789j_sensors_bundle_ci_") as td:
+        root = pathlib.Path(td)
+
+        # 4 positive signed bundles across all 4 verifier report schemas (4 * 7 = 28 checks)
+        pos_reports = (
+            ("bundle_verify_all", run_offline_single_suite("all")),
+            ("bundle_series_all", run_offline_series_suite()),
+            ("bundle_serial_all", run_offline_serial_suite()),
+            ("bundle_diff_all", run_offline_diff_suite()),
+        )
+        for sname, rep in pos_reports:
+            bdir = root / sname
+            export_sensors_bundle(rep, bdir, wave_name="v58-wave4-ci")
+            vres = verify_sensors_bundle(bdir, require_pass=True)
+            assertions_total += vres["checks_passed"] + vres["checks_failed"]
+            scenarios_out[sname] = {
+                "verdict": vres["verdict"],
+                "checks": vres["checks_passed"],
+                "artifacts": vres["artifact_count"],
+            }
+            if not vres["overall_pass"]:
+                failures.append(f"positive bundle {sname} failed: {vres['failures']}")
+
+        # Archive of a real FAIL verdict must pass cryptographic integrity (require_pass=False)
+        fail_rep = run_offline_single_suite("fault-qerr-spike")
+        fail_bdir = root / "bundle_fail_archive"
+        export_sensors_bundle(fail_rep, fail_bdir, wave_name="v58-fail-archive")
+        vres_fail_ok = verify_sensors_bundle(fail_bdir, require_pass=False)
+        assertions_total += vres_fail_ok["checks_passed"] + vres_fail_ok["checks_failed"]
+        scenarios_out["bundle_fail_verdict_integrity"] = {
+            "verdict": vres_fail_ok["verdict"],
+            "checks": vres_fail_ok["checks_passed"],
+            "artifacts": vres_fail_ok["artifact_count"],
+        }
+        if not vres_fail_ok["overall_pass"]:
+            failures.append(f"fail-archive integrity failed: {vres_fail_ok['failures']}")
+
+        # 7 independent anti-tamper negative traps (ALL must be CAUGHT)
+        base_rep = pos_reports[0][1]
+
+        def _check_trap(tname: str, res: Dict[str, Any], expect_failed_check: str) -> None:
+            nonlocal assertions_total
+            assertions_total += 1
+            failed_names = {c["name"] for c in res.get("checks", []) if not c.get("ok")}
+            caught = (not res["overall_pass"]) and (expect_failed_check in failed_names)
+            neg_guards[tname] = "CAUGHT" if caught else "MISSED"
+            if not caught:
+                failures.append(f"tamper trap {tname} MISSED (expected {expect_failed_check}, failed={sorted(failed_names)})")
+
+        # Trap 1: 1-byte tamper in verdict.json
+        t1 = root / "trap_1byte"
+        export_sensors_bundle(base_rep, t1)
+        raw1 = bytearray((t1 / "verdict.json").read_bytes())
+        raw1[2] ^= 0x20
+        (t1 / "verdict.json").write_bytes(bytes(raw1))
+        _check_trap("tamper_1byte_verdict_json", verify_sensors_bundle(t1, require_pass=True), "sha256sums_and_manifest_verified")
+
+        # Trap 2: Rogue untracked file dropped into bundle
+        t2 = root / "trap_rogue"
+        export_sensors_bundle(base_rep, t2)
+        (t2 / "rogue.txt").write_text("untracked\n", encoding="utf-8", newline="\n")
+        _check_trap("tamper_rogue_untracked_file", verify_sensors_bundle(t2, require_pass=True), "no_untracked_files_or_symlinks")
+
+        # Trap 3: Re-signed CRLF injection in report.md
+        t3 = root / "trap_crlf"
+        export_sensors_bundle(base_rep, t3)
+        (t3 / "report.md").write_bytes((t3 / "report.md").read_bytes().replace(b"\n", b"\r\n"))
+        _resign_bundle_for_tamper_test(t3)
+        _check_trap("tamper_resigned_crlf_injection", verify_sensors_bundle(t3, require_pass=True), "pure_lf_all_text_artifacts")
+
+        # Trap 4: Re-signed HTML <script> + external URL injection
+        t4 = root / "trap_html_xss"
+        export_sensors_bundle(base_rep, t4)
+        (t4 / "report.html").write_text(
+            (t4 / "report.html").read_text(encoding="utf-8") + "<script>alert(1)</script>https://evil.example/\n",
+            encoding="utf-8", newline="\n",
+        )
+        _resign_bundle_for_tamper_test(t4)
+        _check_trap("tamper_resigned_html_script_cdn", verify_sensors_bundle(t4, require_pass=True), "html_zero_cdn_and_xss_safe")
+
+        # Trap 5: Path traversal entry in SHA256SUMS.txt
+        t5 = root / "trap_traversal"
+        export_sensors_bundle(base_rep, t5)
+        (t5 / "SHA256SUMS.txt").write_text(
+            (t5 / "SHA256SUMS.txt").read_text(encoding="utf-8") + ("0" * 64) + "  ../escape.txt\n",
+            encoding="utf-8", newline="\n",
+        )
+        _check_trap("tamper_path_traversal_sums", verify_sensors_bundle(t5, require_pass=True), "sha256sums_and_manifest_verified")
+
+        # Trap 6: FAIL verdict bundle rejected under --require-pass
+        _check_trap("tamper_fail_bundle_require_pass", verify_sensors_bundle(fail_bdir, require_pass=True), "safety_invariants_and_verdict_gate")
+
+        # Trap 7: Missing bundle directory
+        _check_trap("tamper_missing_bundle_dir", verify_sensors_bundle(root / "does_not_exist", require_pass=True), "bundle_manifest_and_core_valid")
+
+    c_fail = len(failures)
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "mode": "bundle-all",
+        "verdict": "PASS" if c_fail == 0 else "FAIL",
+        "overall_pass": c_fail == 0,
+        "checks_passed": assertions_total if c_fail == 0 else max(0, assertions_total - c_fail),
+        "checks_failed": c_fail,
+        "assertions_total": assertions_total,
+        "scenarios": scenarios_out,
+        "negative_guards": neg_guards,
+        "failures": failures,
+        "warnings": [],
+    }
 
 
 # ---- Zero-CDN Offline HTML5 & Markdown Diagnostic Reports ----
@@ -1422,9 +2015,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--offline-fixture",
-        help="Run deterministic offline fixtures:\n  all | series-all | serial-all | diff-all | boot-idle | compass-active | live-v58-wave6-compass | measure-arkit-active | dark-standby",
+        help="Run deterministic offline fixtures:\n  all | series-all | serial-all | diff-all | bundle-all |\n  boot-idle | compass-active | live-v58-wave6-compass | live-v58-wave7-dark-standby | measure-arkit-active | dark-standby",
     )
     p.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), type=pathlib.Path, help="Read-only cross-wave regression comparison (exit 2 on regression)")
+    p.add_argument("--verify-bundle", type=pathlib.Path, default=None, help="Read-only 7-check anti-tamper audit of a signed bundle dir (exit 2 on fail)")
+    p.add_argument("--export-bundle", type=pathlib.Path, default=None, help="Export self-contained pure-LF signed archive bundle (verdict/HTML/MD/manifest/SHA256SUMS.txt)")
+    p.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require bundle_manifest.overall_pass == true")
+    p.add_argument("--wave-name", default=None, help="Optional wave label recorded in bundle_manifest.json (for --export-bundle)")
     p.add_argument("--stdin", action="store_true", help="Read single hw.nx789j_sensor_stats snapshot from stdin")
     p.add_argument("--stats-file", type=pathlib.Path, help="Read single hw.nx789j_sensor_stats snapshot from file")
     p.add_argument("--series-file", type=pathlib.Path, help="Read multi-sample time-series (JSON/NDJSON/SAMPLE) from file")
@@ -1432,6 +2029,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--serial-log", type=pathlib.Path, help="Read COM6 boot/runtime serial log file for replay audit")
     p.add_argument("--com7", help="Readonly live COM7 port (e.g. COM7)")
     p.add_argument("--com7-series", type=int, default=None, help="Collect N sequential readonly COM7 samples (2..60)")
+    p.add_argument("--com7-retries", type=int, default=0, help="Bounded retries (0..3) on transient COM7 serial-busy/timeout errors (default: 0)")
+    p.add_argument("--retry-delay-ms", type=int, default=250, help="Linear backoff base delay ms for --com7-retries (0..5000, default: 250)")
     p.add_argument("--interval-ms", type=int, default=500, help="Delay between --com7-series samples in ms (10..30000)")
     p.add_argument("--hot-py", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[1] / "host/hot.py", help="Path to scripts/host/hot.py")
     p.add_argument("--timeout", type=int, default=15, help="Per-command COM7 timeout in seconds")
@@ -1446,12 +2045,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    is_compare = False
+    exit_code_on_fail = 1
     try:
-        if args.compare is not None:
+        validate_com7_retry_args(args.com7_retries, args.retry_delay_ms)
+        if args.verify_bundle is not None:
+            if args.com7 or args.com7_series is not None or args.export_bundle is not None or args.compare is not None:
+                raise ValueError("--verify-bundle cannot be combined with --com7 / --export-bundle / --compare")
+            exit_code_on_fail = 2
+            report = verify_sensors_bundle(args.verify_bundle, require_pass=args.require_pass)
+        elif args.compare is not None:
             if args.com7 or args.com7_series is not None:
                 raise ValueError("--compare cannot be combined with --com7 / --com7-series")
-            is_compare = True
+            exit_code_on_fail = 2
             base_obj = json.loads(args.compare[0].read_text(encoding="utf-8"))
             cand_obj = json.loads(args.compare[1].read_text(encoding="utf-8"))
             report = compare_sensor_reports(base_obj, cand_obj, label=f"compare:{args.compare[0].name}->{args.compare[1].name}")
@@ -1462,8 +2067,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             elif fx == "serial-all":
                 report = run_offline_serial_suite()
             elif fx == "diff-all":
-                is_compare = True
+                exit_code_on_fail = 2
                 report = run_offline_diff_suite()
+            elif fx == "bundle-all":
+                exit_code_on_fail = 2
+                report = run_offline_bundle_suite()
             else:
                 report = run_offline_single_suite(fx)
         elif args.serial_log is not None:
@@ -1475,21 +2083,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             report = verify_sensor_series(samples, scenario_name="series-input", require_dark_closure=args.require_dark_closure)
         elif args.com7:
             if args.com7_series is not None:
-                report = run_live_com7_series(args.com7, args.hot_py, args.com7_series, args.interval_ms, args.timeout)
+                report = run_live_com7_series(
+                    args.com7, args.hot_py, args.com7_series, args.interval_ms, args.timeout,
+                    com7_retries=args.com7_retries, retry_delay_ms=args.retry_delay_ms,
+                )
             else:
-                report = run_live_com7(args.com7, args.hot_py, args.timeout, profile=args.profile)
+                report = run_live_com7(
+                    args.com7, args.hot_py, args.timeout, profile=args.profile,
+                    com7_retries=args.com7_retries, retry_delay_ms=args.retry_delay_ms,
+                )
         elif args.stdin:
             report = verify_sensor_snapshot(sys.stdin.read(), profile=args.profile)
         elif args.stats_file is not None:
             report = verify_sensor_snapshot(args.stats_file.read_text(encoding="utf-8", errors="replace"), profile=args.profile)
         else:
             report = run_offline_single_suite("all")
-    except (ValueError, KeyError, RuntimeError) as exc:
+    except (ValueError, KeyError, RuntimeError, OSError, json.JSONDecodeError) as exc:
         err_obj = {
-            "schema": VERIFY_SCHEMA,
+            "schema": BUNDLE_VERIFY_SCHEMA if args.verify_bundle is not None else VERIFY_SCHEMA,
             "readonly": True,
+            "lun5_touched": False,
+            "zero_pii_ok": True,
             "verdict": "FAIL",
             "overall_pass": False,
+            "checks_passed": 0,
+            "checks_failed": 1,
             "failures": [str(exc)],
         }
         print(json.dumps(err_obj, indent=2, ensure_ascii=False))
@@ -1505,11 +2123,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.report_md is not None:
         args.report_md.parent.mkdir(parents=True, exist_ok=True)
         args.report_md.write_text(render_report_markdown(report), encoding="utf-8", newline="\n")
+    if args.export_bundle is not None:
+        export_sensors_bundle(report, args.export_bundle, wave_name=args.wave_name)
 
     print(out_json, end="")
     if report.get("overall_pass"):
         return 0
-    return 2 if is_compare else 1
+    return exit_code_on_fail
 
 
 if __name__ == "__main__":

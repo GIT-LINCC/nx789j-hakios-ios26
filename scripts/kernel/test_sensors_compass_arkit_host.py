@@ -578,6 +578,16 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert j_dif["schema"] == "nx789j.sensors_arkit.diff.v1"
         assert all(v == "CAUGHT" for v in j_dif["negative_guards"].values())
 
+        rc_bnd, j_bnd = run_verifier([
+            "--offline-fixture", "bundle-all", "--json",
+            "--report-html", str(tdp / "bundle.html"),
+            "--report-md", str(tdp / "bundle.md"),
+        ])
+        assert rc_bnd == 0 and j_bnd["verdict"] == "PASS", f"bundle-all failed: {j_bnd}"
+        assert j_bnd["schema"] == "nx789j.sensors_arkit.bundle_verify.v1"
+        assert j_bnd["checks_failed"] == 0 and len(j_bnd["negative_guards"]) == 7
+        assert all(v == "CAUGHT" for v in j_bnd["negative_guards"].values())
+
         # Direct --compare CLI positive (RC=0) & regression (RC=2) verification
         base_f = tdp / "base.json"
         cand_ok_f = tdp / "cand_ok.json"
@@ -592,8 +602,34 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert rc_cmp_bad == 2 and j_cmp_bad["verdict"] == "REGRESSED"
         assert "VERDICT_REGRESSION" in j_cmp_bad["blocking_reasons"]
 
-        for rp in (tdp / "all.html", tdp / "series.html", tdp / "serial.html", tdp / "diff.html",
-                   tdp / "all.md", tdp / "series.md", tdp / "serial.md", tdp / "diff.md"):
+        # Direct --export-bundle + --verify-bundle [--require-pass] CLI across all 4 report types
+        tree_dir = tdp / "signed_tree"
+        for sub_name, fx_name in (
+            ("sensors_all", "all"),
+            ("sensors_series", "series-all"),
+            ("sensors_serial", "serial-all"),
+            ("sensors_diff", "diff-all"),
+        ):
+            bsub = tree_dir / sub_name
+            rc_ex, _ = run_verifier([
+                "--offline-fixture", fx_name, "--export-bundle", str(bsub),
+                "--wave-name", "v58-wave4", "--json",
+            ])
+            assert rc_ex == 0, f"export-bundle failed for {fx_name}"
+            rc_vb, j_vb = run_verifier(["--verify-bundle", str(bsub), "--require-pass", "--json"])
+            assert rc_vb == 0 and j_vb["verdict"] == "PASS" and j_vb["checks_passed"] == 7, j_vb
+        # CLI tamper guard (RC=2) + mutually-exclusive flag guard (RC=2)
+        tamper_dir = tdp / "tamper_cli"
+        rc_tex, _ = run_verifier(["--offline-fixture", "all", "--export-bundle", str(tamper_dir), "--json"])
+        assert rc_tex == 0
+        (tamper_dir / "rogue_cli.txt").write_text("rogue\n", encoding="utf-8", newline="\n")
+        rc_tvb, j_tvb = run_verifier(["--verify-bundle", str(tamper_dir), "--require-pass", "--json"])
+        assert rc_tvb == 2 and j_tvb["verdict"] == "FAIL", j_tvb
+        rc_mx, j_mx = run_verifier(["--verify-bundle", str(tamper_dir), "--export-bundle", str(tamper_dir), "--json"])
+        assert rc_mx == 2 and j_mx["verdict"] == "FAIL", j_mx
+
+        for rp in (tdp / "all.html", tdp / "series.html", tdp / "serial.html", tdp / "diff.html", tdp / "bundle.html",
+                   tdp / "all.md", tdp / "series.md", tdp / "serial.md", tdp / "diff.md", tdp / "bundle.md"):
             raw = rp.read_bytes()
             assert b"\r" not in raw, f"CR found in generated report {rp.name}"
             txt = raw.decode("utf-8")
@@ -667,15 +703,77 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         for lc in logged_cmds:
             assert lc == "--port COM7 sysctl hw.nx789j_sensor_stats", f"Unexpected hot.py cmd: {lc!r}"
 
-        # Reject unsafe ports & invalid series counts with RC=2
+        # Reject unsafe ports, invalid series counts & invalid retry bounds with RC=2 (0 subprocesses spawned)
         for bad_args in (
             ["--com7", "COM7;reboot", "--hot-py", str(mock_hot)],
             ["--com7", "COM7", "--com7-series", "1", "--hot-py", str(mock_hot)],
             ["--com7", "COM7", "--com7-series", "0", "--hot-py", str(mock_hot)],
             ["--com7", "COM7", "--com7-series", "61", "--hot-py", str(mock_hot)],
+            ["--com7", "COM7", "--com7-retries", "-1", "--hot-py", str(mock_hot)],
+            ["--com7", "COM7", "--com7-retries", "4", "--hot-py", str(mock_hot)],
+            ["--com7", "COM7", "--retry-delay-ms", "-1", "--hot-py", str(mock_hot)],
+            ["--com7", "COM7", "--retry-delay-ms", "9999", "--hot-py", str(mock_hot)],
         ):
             brc, bobj = run_verifier(bad_args)
             assert brc == 2 and bobj["verdict"] == "FAIL", f"Expected RC=2 for {bad_args}, got rc={brc}"
+
+        # Flaky transient serial-busy retry recovery (2 busy failures -> 3rd succeeds)
+        flaky_cnt = tdp / "flaky_cnt.txt"
+        mock_flaky = tdp / "mock_hot_flaky.py"
+        mock_flaky.write_text(
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(flaky_cnt)!r})\n"
+            "n = int(p.read_text()) if p.exists() else 0\n"
+            "p.write_text(str(n + 1))\n"
+            "if n < 2:\n"
+            "    sys.stderr.write('SerialException: Access is denied (COM7 busy)\\n')\n"
+            "    sys.exit(1)\n"
+            "print('state=suspended svc=400@5:21 en=0x3 sub=0x0 hz=20 dark=1 reg=1 tx=24/0 resp=24 ind=7272 bad=0 qerr=0(0x0/0x0) '\n"
+            "      'suids=[accel:e2170123456789ab:1111222233334444(n=1,st=0,c=6243) gyro:b5120123456789ab:5555666677778888(n=1,st=0,c=144) '\n"
+            "      'als:30f10123456789ab:9999aaaabbbbcccc(n=1,st=1,c=20) prox:99a00123456789ab:ddddeeeeffff0001(n=1,st=1,c=0) '\n"
+            "      'mag:77c40123456789ab:0123456789abcdef(n=1,st=0,c=885)] accel_mg=(12,45,998,a=3) raw_mps2=(117,441,9790) '\n"
+            "      'orient=portrait(1,chg=1,tst=0) lux=0.00(a=3,bl=0/0/0,hold=0,xt=0) prox=na '\n"
+            "      'rpc=running(dom=1,lr=1,lrc=0/0x0,ovf=0,att=0x0,reg=0x0,rev=1746,std=1700,rerr=1(16:0x24:0x14),pst=1/321)')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rc_fl0, j_fl0 = run_verifier(["--com7", "COM7", "--hot-py", str(mock_flaky), "--com7-retries", "0", "--json"])
+        assert rc_fl0 == 2 and j_fl0["verdict"] == "FAIL", f"Expected RC=2 with retries=0: {j_fl0}"
+        flaky_cnt.write_text("0", encoding="utf-8")
+        live_bdir = tdp / "live_subbundle"
+        rc_fl2, j_fl2 = run_verifier([
+            "--com7", "COM7", "--hot-py", str(mock_flaky), "--com7-retries", "2", "--retry-delay-ms", "10",
+            "--export-bundle", str(live_bdir), "--wave-name", "v58-wave8-live", "--json",
+        ])
+        assert rc_fl2 == 0 and j_fl2["verdict"] == "PASS", f"Expected retry recovery PASS: {j_fl2}"
+        assert j_fl2["com7_attempts"] == 3 and j_fl2["com7_retries_used"] == 2
+        assert j_fl2["com7_transport"]["retried"] is True
+        rc_lvb, j_lvb = run_verifier(["--verify-bundle", str(live_bdir), "--require-pass", "--json"])
+        assert rc_lvb == 0 and j_lvb["verdict"] == "PASS" and j_lvb["checks_passed"] == 7, j_lvb
+
+        # Real contract FAIL (qerr=5, rc=0) must NEVER be retried even when --com7-retries 3 is set
+        fail_cnt = tdp / "fail_cnt.txt"
+        mock_contract_fail = tdp / "mock_hot_contract_fail.py"
+        mock_contract_fail.write_text(
+            "import pathlib\n"
+            f"p = pathlib.Path({str(fail_cnt)!r})\n"
+            "n = int(p.read_text()) if p.exists() else 0\n"
+            "p.write_text(str(n + 1))\n"
+            "print('state=streaming svc=400@5:21 en=0x3 sub=0x3 hz=20 dark=0 reg=1 tx=24/0 resp=24 ind=1000 bad=0 qerr=5(0x1/0x2) '\n"
+            "      'suids=[accel:e2170123456789ab:1111222233334444(n=1,st=0,c=500) gyro:b5120123456789ab:5555666677778888(n=1,st=0,c=0) '\n"
+            "      'als:30f10123456789ab:9999aaaabbbbcccc(n=1,st=1,c=10) prox:99a00123456789ab:ddddeeeeffff0001(n=1,st=1,c=0) '\n"
+            "      'mag:77c40123456789ab:0123456789abcdef(n=1,st=0,c=0)] accel_mg=(12,-998,45,a=3) '\n"
+            "      'orient=portrait(1,chg=1,tst=0) lux=100.00(a=3,bl=0/0/0,hold=0,xt=0) prox=na '\n"
+            "      'rpc=running(dom=1,lr=1,lrc=0/0x0,ovf=0,att=0x0,reg=0x0,rev=412,std=390,rerr=0(0:0x0:0x0),pst=1/155)')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rc_cf, j_cf = run_verifier([
+            "--com7", "COM7", "--hot-py", str(mock_contract_fail), "--com7-retries", "3", "--retry-delay-ms", "10", "--json",
+        ])
+        assert rc_cf == 1 and j_cf["verdict"] == "FAIL", f"Expected RC=1 contract FAIL: {j_cf}"
+        assert j_cf["com7_attempts"] == 1 and j_cf["com7_retries_used"] == 0
+        assert int(fail_cnt.read_text(encoding="utf-8").strip()) == 1, "Contract FAIL must NEVER be retried!"
 
         # 4. Real C -> Python E2E (compile real kernel & Compass math, emit hw.nx789j_sensor_stats, verify via stdin)
         c_e2e = r'''
@@ -758,7 +856,13 @@ int main(void) {
                     else:
                         sys.modules["eval_iq"] = prev_eval_iq
 
-            ci_jobs = fmod.discover_offline_ci_jobs(REPO, include_diffs=True) if "include_diffs" in fmod.discover_offline_ci_jobs.__code__.co_varnames else fmod.discover_offline_ci_jobs(REPO)
+            dci_vars = fmod.discover_offline_ci_jobs.__code__.co_varnames
+            dci_kw = {}
+            if "include_diffs" in dci_vars:
+                dci_kw["include_diffs"] = True
+            if "include_bundles" in dci_vars:
+                dci_kw["include_bundles"] = True
+            ci_jobs = fmod.discover_offline_ci_jobs(REPO, **dci_kw)
             ci_tags = {j["tag"] for j in ci_jobs}
             for want in (
                 "scripts/kernel/verify_sensors_arkit_live.py:all",
@@ -766,21 +870,42 @@ int main(void) {
                 "scripts/kernel/verify_sensors_arkit_live.py:serial-all",
             ):
                 assert want in ci_tags, f"fleet_dashboard missed offline CI job {want}; found={sorted(ci_tags)}"
-            if "include_diffs" in fmod.discover_offline_ci_jobs.__code__.co_varnames:
+            if "include_diffs" in dci_vars:
                 assert "scripts/kernel/verify_sensors_arkit_live.py:diff-all" in ci_tags
+            if "include_bundles" in dci_vars:
+                assert "scripts/kernel/verify_sensors_arkit_live.py:bundle-all" in ci_tags
             if hasattr(fmod, "normalize_subsystem_diff"):
                 drow = fmod.normalize_subsystem_diff(j_dif, source="diff-all")
                 assert drow is not None and drow["domain"] == "sensors_arkit" and drow["verdict"] == "PASS" and not drow["blocking_reasons"], drow
                 drow_bad = fmod.normalize_subsystem_diff(j_cmp_bad, source="cmp-bad")
                 assert drow_bad is not None and drow_bad["verdict"] == "REGRESSED" and "VERDICT_REGRESSION" in drow_bad["blocking_reasons"], drow_bad
+            if hasattr(fmod, "normalize_bundle_audit"):
+                brow = fmod.normalize_bundle_audit(j_bnd, source="bundle-all")
+                assert brow is not None and brow["domain"] == "sensors_arkit" and brow["verdict"] == "PASS" and brow["neg_guards_caught"] == 7, brow
+            if hasattr(fmod, "verify_bundle_tree"):
+                tres = fmod.verify_bundle_tree(tree_dir, require_pass=True)
+                assert tres["overall_pass"] is True and tres["bundles_total"] == 4 and tres["bundles_pass"] == 4 and tres["checks_passed"] == 28 and tres["checks_failed"] == 0, tres
+                # Prove verify_bundle_tree catches 1-byte tamper in any signed sub-bundle
+                t_mod = bytearray((tree_dir / "sensors_diff" / "verdict.json").read_bytes())
+                t_mod[2] ^= 0x20
+                (tree_dir / "sensors_diff" / "verdict.json").write_bytes(bytes(t_mod))
+                tres_bad = fmod.verify_bundle_tree(tree_dir, require_pass=True)
+                assert tres_bad["overall_pass"] is False and tres_bad["bundles_fail"] == 1, tres_bad
 
+            dlv_vars = fmod.discover_live_com7_jobs.__code__.co_varnames
+            dlv_kw = {}
+            if "export_subbundles_dir" in dlv_vars:
+                dlv_kw["export_subbundles_dir"] = tdp / "fleet_subbundles"
             live_jobs = fmod.discover_live_com7_jobs(
                 REPO, "COM7", hot_py=mock_hot, include_series=3, interval_ms=50,
-                timeout_s=15, only_filter=["sensors_arkit"],
+                timeout_s=15, only_filter=["sensors_arkit"], **dlv_kw,
             )
             live_tags = {j["tag"] for j in live_jobs}
             assert "scripts/kernel/verify_sensors_arkit_live.py:com7" in live_tags
             assert "scripts/kernel/verify_sensors_arkit_live.py:com7-series" in live_tags
+            if "export_subbundles_dir" in dlv_vars:
+                for lj in live_jobs:
+                    assert "--export-bundle" in lj["args"], f"fleet_dashboard did not inject --export-bundle: {lj}"
 
             fake_serial = tdp / "com6.log"
             fake_serial.write_text("sensors: Stage 1\n", encoding="utf-8")
@@ -800,8 +925,9 @@ int main(void) {
 
     print(
         f"  PASS: verify_sensors_arkit_live.py (all={j_all['checks_passed']}, "
-        f"series={j_ser['checks_passed']}, serial={j_log['checks_passed']}, diff={j_dif['checks_passed']}), "
-        "C->Py E2E, mock COM7 RO guard, XSS escape & fleet_dashboard 7/7 auto-discovery verified"
+        f"series={j_ser['checks_passed']}, serial={j_log['checks_passed']}, "
+        f"diff={j_dif['checks_passed']}, bundle={j_bnd['checks_passed']}), "
+        "C->Py E2E, mock COM7 RO+retries, XSS escape & fleet_dashboard 8/8 + verify_bundle_tree(4/4=28/28) verified"
     )
 
 
