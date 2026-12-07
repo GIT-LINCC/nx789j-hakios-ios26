@@ -97,6 +97,9 @@ enum {
 #define RW_ACM_SCOPE_CONTEXT            1u
 #define RW_ACM_SCOPE_GLOBAL             2u
 
+/* Known 23G90 ACMKernelControl (0x1a) opcodes */
+#define RW_ACM_KCTL_HIDRM_QUERY         0x12u /* bluetoothd HIDRM probe: MUST return -14 (never 0+zeros!) */
+
 /* 23G90 ACMRequirement wire types & states (verified from _DeserializeRequirement & ModuleACM) */
 #define RW_ACM_REQ_TYPE_PASSCODE        1u  /* alloc=0x14, dataLen=0x04 */
 #define RW_ACM_REQ_TYPE_PASSPHRASE      2u  /* alloc=0x98, dataLen=0x88 */
@@ -197,6 +200,30 @@ static inline bool
 rw_acm_is_passcode_cred_type(uint32_t credType)
 {
 	return credType >= RW_ACM_CRED_PASSPHRASE && credType <= RW_ACM_CRED_CUSTOM_PASSPHRASE;
+}
+
+/*
+ * Identify known expected non-SEP hardware probes that MUST keep returning
+ * RW_ACM_ERR_NOT_SUPPORTED (-14) and counting sepRejected, without emitting
+ * false-alarm "unsupported/rejected" warnings on COM6:
+ *   - DRCS 0x1a (ACMKernelControl) with controlCode == 0x12 (bluetoothd HIDRM query;
+ *     returning 0 + zeros would falsely ENABLE HIDRM and block Bluetooth HID on lockscreen)
+ *   - DRCS 0x33 (ACMSEPControl / ACMSEPControlEx: coreauthd DTO Ratchet / Biometry control)
+ */
+static inline bool
+rw_acm_is_expected_nosep_reject(uint8_t cmd, const uint8_t *inBuf, size_t inLen)
+{
+	if (cmd == RW_ACM_CMD_SEP_CONTROL) {
+		return true;
+	}
+	if (cmd == RW_ACM_CMD_KERNEL_CONTROL && inBuf != NULL &&
+	    inLen >= RW_ACM_DRCS_HDR_SIZE + 4u) {
+		uint32_t ctlCode = rw_acm_load32_le(inBuf + RW_ACM_DRCS_HDR_SIZE);
+		if (ctlCode == RW_ACM_KCTL_HIDRM_QUERY) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /*

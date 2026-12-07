@@ -1473,6 +1473,49 @@ main(void)
 			      rw_acm_encode_cred_prop_val(9u, true, true, 4u, 60u) == 1u,
 			    "T10.31 rw_acm_parse_cred_prop_req & rw_acm_encode_cred_prop_val cover 0x1b/0x36 cleanly");
 		}
+
+		/* 10f. Wave 25: Exact 23G90 live COM6 bluetoothd(0x1a inLen=16) & coreauthd(0x33 inLen=44)
+		 *      non-SEP rejection contracts (ZERO HIDRM false-enable, ZERO DTO Ratchet spoofing) */
+		{
+			/* Exact bluetoothd[51] 16B packet: [8B DRCS cmd=0x1a][u32 ctl=0x12][u32 0x0b] */
+			std::vector<uint8_t> btPayload;
+			append_u32(btPayload, RW_ACM_KCTL_HIDRM_QUERY);
+			append_u32(btPayload, 0x0bu);
+			auto btPkt = build_drcs(RW_ACM_CMD_KERNEL_CONTROL, btPayload);
+			uint64_t sepBefore = env.acm.stats.sepRejected;
+			outLen = 99u;
+			CHECK(btPkt.size() == 16u &&
+			      rw_acm_dispatch_drcs(&env.acm, btPkt.data(), btPkt.size(), out, sizeof(out), &outLen) == RW_ACM_ERR_NOT_SUPPORTED &&
+			      outLen == 0u && env.acm.stats.sepRejected == sepBefore + 1u &&
+			      rw_acm_is_expected_nosep_reject(RW_ACM_CMD_KERNEL_CONTROL, btPkt.data(), btPkt.size()),
+			    "T10.32 Wave 25: bluetoothd 16B ACMKernelControl(0x1a, op=0x12 HIDRM) rejected -14 (never 0!) & log-suppressed");
+
+			/* Unknown ACMKernelControl opcode (0x99) or short <12B: still rejected -14, NOT log-suppressed */
+			std::vector<uint8_t> unkPayload;
+			append_u32(unkPayload, 0x99u);
+			auto unkPkt = build_drcs(RW_ACM_CMD_KERNEL_CONTROL, unkPayload);
+			auto shortPkt = build_drcs(RW_ACM_CMD_KERNEL_CONTROL, {});
+			CHECK(rw_acm_dispatch_drcs(&env.acm, unkPkt.data(), unkPkt.size(), out, sizeof(out), &outLen) == RW_ACM_ERR_NOT_SUPPORTED &&
+			      !rw_acm_is_expected_nosep_reject(RW_ACM_CMD_KERNEL_CONTROL, unkPkt.data(), unkPkt.size()) &&
+			      !rw_acm_is_expected_nosep_reject(RW_ACM_CMD_KERNEL_CONTROL, shortPkt.data(), shortPkt.size()),
+			    "T10.33 Wave 25: unknown/short ACMKernelControl opcodes stay rejected -14 and remain logged");
+
+			/* Exact coreauthd[128] 44B packet: +[LACACMHelper ratchetStatusWithConfig:]
+			 * [8B DRCS cmd=0x33][16B zero handle][4B 0 params][4B len=12][u32 1, u32 2, u32 0] */
+			std::vector<uint8_t> sepPayload(16u, 0u);
+			append_u32(sepPayload, 0u);  /* 0 parameters */
+			append_u32(sepPayload, 12u); /* 12B SEP control payload */
+			append_u32(sepPayload, 1u);
+			append_u32(sepPayload, 2u);  /* ratchetStatusWithConfig */
+			append_u32(sepPayload, 0u);
+			auto sepPkt = build_drcs(RW_ACM_CMD_SEP_CONTROL, sepPayload);
+			sepBefore = env.acm.stats.sepRejected;
+			CHECK(sepPkt.size() == 44u &&
+			      rw_acm_dispatch_drcs(&env.acm, sepPkt.data(), sepPkt.size(), out, sizeof(out), &outLen) == RW_ACM_ERR_NOT_SUPPORTED &&
+			      outLen == 0u && env.acm.stats.sepRejected == sepBefore + 1u &&
+			      rw_acm_is_expected_nosep_reject(RW_ACM_CMD_SEP_CONTROL, sepPkt.data(), sepPkt.size()),
+			    "T10.34 Wave 25: coreauthd 44B ACMSEPControl(0x33 DTO Ratchet) rejected -14 (never spoofed!) & log-suppressed");
+		}
 	}
 
 	CHECK(env.allocs == env.frees, "T11.1 zero heap leak (allocs == frees)");
@@ -1817,6 +1860,8 @@ def static_audit() -> None:
     )
     assert "rw_acm_attach_verified_passphrase" in acm_h and "MiniAppleCredentialManagerAttachVerifiedPassphrase" in acm_cpp
     assert "rw_acm_parse_cred_prop_req" in acm_h and "rw_acm_encode_cred_prop_val" in acm_h
+    assert "RW_ACM_KCTL_HIDRM_QUERY" in acm_h and "rw_acm_is_expected_nosep_reject" in acm_h
+    assert "rw_acm_is_expected_nosep_reject(" in acm_cpp
     assert "MiniAppleCredentialManagerAttachVerifiedPassphrase" in ks_cpp
     # Weak bridge & Wave 23 ACM newSecret + two-phase contracts in MiniAppleKeyStore.cpp
     assert "__attribute__((weak))" in ks_cpp

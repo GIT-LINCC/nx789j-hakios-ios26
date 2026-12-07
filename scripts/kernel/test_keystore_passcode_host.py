@@ -115,6 +115,9 @@ def run_static_checks() -> None:
         "rw_aks_parse_verify_packed_ex",
         "rw_aks_is_empty_passcode_probe",
         "MiniAppleCredentialManagerAttachVerifiedPassphrase",
+        "kAKSOperation",
+        "kAKSRemotePeerGetState",
+        "kAKSGetInternalState",
     ):
         assert tok in drv_txt, f"Missing required contract token {tok!r} in MiniAppleKeyStore.cpp"
 
@@ -143,6 +146,18 @@ def run_static_checks() -> None:
     assert hv_unlock_kdf < hv_attach < hv_free, (
         "handleVerify must attach verified passphrase strictly after IOLockUnlock(gKdfLock) and before IOFreeData!"
     )
+
+    # Wave 25 23G90 live-selector contracts:
+    #   - 0x2b (kAKSOperation): honest kIOReturnUnsupported (never spoof SEP RefKey/SIK)
+    #   - 0x39 (kAKSRemotePeerGetState): kIOReturnNotReady (0xe00002d8, exact sharingd no-Watch path)
+    #   - 0x8e (kAKSGetInternalState): DER SET with "lt"=0 and signed "cxw"=-1 (0x02 0x01 0xff)
+    assert "rw_aks_der_put_i32(" in core_code and "0x81u" in core_code
+    assert '"lt"' in core_code and '"cxw"' in core_code
+    op_idx = drv_code.index("case kAKSOperation:")
+    rp_idx = drv_code.index("case kAKSRemotePeerGetState:")
+    assert "kIOReturnUnsupported" in drv_code[op_idx:rp_idx], "kAKSOperation (0x2b) must return kIOReturnUnsupported"
+    assert "kIOReturnNotReady" in drv_code[rp_idx:rp_idx + 220], "kAKSRemotePeerGetState (0x39) must return kIOReturnNotReady"
+    assert "case kAKSGetInternalState:" in drv_code, "kAKSGetInternalState (0x8e) must be handled"
 
     # Verify CONFIG_PROTECT is still NOT enabled in hfs_vnops.c
     if HFS_VNOPS.is_file():
@@ -340,6 +355,45 @@ derFindU32(const uint8_t *der, size_t len, const char *wantKey, uint32_t *valOut
 				v = (v << 8) | num[i];
 			}
 			*valOut = (uint32_t)v;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Signed ASN.1 DER INTEGER decoder matching 23G90 AppleKeyStore::_der_get_number (ldrsb sign-ext) */
+static bool
+derFindI64(const uint8_t *der, size_t len, const char *wantKey, int64_t *valOut,
+    const uint8_t **rawIntOut, size_t *rawLenOut)
+{
+	const uint8_t *p = der, *end = der + len, *body = NULL;
+	size_t bodyLen = 0;
+	uint8_t tag = 0;
+	if (!rw_aks_der_next(&p, end, &tag, &body, &bodyLen) || tag != 0x31u) {
+		return false;
+	}
+	p = body;
+	end = body + bodyLen;
+	while (p < end) {
+		const uint8_t *item = NULL, *k = NULL, *num = NULL;
+		size_t ilen = 0, klen = 0, nlen = 0;
+		uint8_t t1 = 0, t2 = 0;
+		if (!rw_aks_der_next(&p, end, &tag, &item, &ilen) || tag != 0x30u) {
+			return false;
+		}
+		const uint8_t *q = item;
+		if (!rw_aks_der_next(&q, item + ilen, &t1, &k, &klen) || t1 != 0x0cu ||
+		    !rw_aks_der_next(&q, item + ilen, &t2, &num, &nlen) || t2 != 0x02u || nlen == 0u || nlen > 8u) {
+			return false;
+		}
+		if (klen == strlen(wantKey) && memcmp(k, wantKey, klen) == 0) {
+			uint64_t u = (uint64_t)(int64_t)(int8_t)num[0];
+			for (size_t i = 1u; i < nlen; i++) {
+				u = (u << 8) | (uint64_t)num[i];
+			}
+			*valOut = (int64_t)u;
+			if (rawIntOut != NULL) *rawIntOut = num;
+			if (rawLenOut != NULL) *rawLenOut = nlen;
 			return true;
 		}
 	}
@@ -1350,6 +1404,67 @@ main(int argc, char **argv)
 		CHECK("right passcode 123456 still unlocks immediately after 20 empty probes",
 		      rw_aks_try_passcode_sync(&engNil, (const uint8_t *)"123456", 6u, true, &changed, &first) == RW_AKS_RET_SUCCESS &&
 		      !engNil.locked && engNil.record.failedAttempts == 0u);
+	}
+
+	/* --- Test 13: Wave 25 — 23G90 dasd 0x8e DER (lt=0, cxw=-1 signed 0x02 0x01 0xff) & canonical DER --- */
+	{
+		uint8_t der[256];
+		size_t dlen = rw_aks_der_device_state(der, 0u, 6u, 0u, 3u, false);
+		CHECK("device/internal state DER fits within 224B & uses canonical short SET header",
+		      dlen > 90u && dlen < 160u && der[0] == 0x31u && der[1] == (uint8_t)(dlen - 2u));
+
+		int64_t ltVal = 99, cxwVal = 99, ssVal = 0, slsVal = 0;
+		const uint8_t *cxwRaw = nullptr;
+		size_t cxwRawLen = 0u;
+		CHECK("23G90 dasd 0x8e DER encodes lt=0 and cxw=-1 (exact ASN.1 bytes 0x02 0x01 0xff)",
+		      derFindI64(der, dlen, "lt", &ltVal, nullptr, nullptr) && ltVal == 0 &&
+		      derFindI64(der, dlen, "cxw", &cxwVal, &cxwRaw, &cxwRawLen) &&
+		      cxwVal == -1 && cxwRawLen == 1u && cxwRaw[0] == 0xffu &&
+		      derFindI64(der, dlen, "ss", &ssVal, nullptr, nullptr) && ssVal == 6 &&
+		      derFindI64(der, dlen, "sls", &slsVal, nullptr, nullptr) && slsVal == 3);
+
+		/* Verify canonical minimal signed DER integer boundaries (-1, -128, -129, -32768, -32769, INT32_MIN) */
+		uint8_t sder[192];
+		size_t off = 4u;
+		off = rw_aks_der_put_i32(sder, off, "a", -1);
+		off = rw_aks_der_put_i32(sder, off, "b", -128);
+		off = rw_aks_der_put_i32(sder, off, "c", -129);
+		off = rw_aks_der_put_i32(sder, off, "d", -32768);
+		off = rw_aks_der_put_i32(sder, off, "e", -32769);
+		off = rw_aks_der_put_i32(sder, off, "f", (-2147483647 - 1));
+		off = rw_aks_der_put_i32(sder, off, "g", 0);
+		off = rw_aks_der_put_i32(sder, off, "h", 128);
+		size_t slen = rw_aks_der_finish_set(sder, off);
+		int64_t va = 0, vb = 0, vc = 0, vd = 0, ve = 0, vf = 0, vg = 1, vh = 0;
+		const uint8_t *rb = nullptr, *rc = nullptr, *re = nullptr, *rf = nullptr, *rh = nullptr;
+		size_t lb = 0, lc = 0, le = 0, lf = 0, lh = 0;
+		CHECK("rw_aks_der_put_i32 produces canonical minimal ASN.1 DER bytes across signed boundaries",
+		      derFindI64(sder, slen, "a", &va, nullptr, nullptr) && va == -1 &&
+		      derFindI64(sder, slen, "b", &vb, &rb, &lb) && vb == -128 && lb == 1u && rb[0] == 0x80u &&
+		      derFindI64(sder, slen, "c", &vc, &rc, &lc) && vc == -129 && lc == 2u && rc[0] == 0xffu && rc[1] == 0x7fu &&
+		      derFindI64(sder, slen, "d", &vd, nullptr, nullptr) && vd == -32768 &&
+		      derFindI64(sder, slen, "e", &ve, &re, &le) && ve == -32769 && le == 3u && re[0] == 0xffu &&
+		      derFindI64(sder, slen, "f", &vf, &rf, &lf) && vf == -2147483648LL && lf == 4u && rf[0] == 0x80u &&
+		      derFindI64(sder, slen, "g", &vg, nullptr, nullptr) && vg == 0 &&
+		      derFindI64(sder, slen, "h", &vh, &rh, &lh) && vh == 128 && lh == 2u && rh[0] == 0x00u && rh[1] == 0x80u);
+
+		/* Verify canonical DER SET length headers at 127 (short), 128/255 (0x81), and 256 (0x82) */
+		uint8_t lbuf[300];
+		memset(lbuf, 0xaa, sizeof(lbuf));
+		size_t l127 = rw_aks_der_finish_set(lbuf, 4u + 127u);
+		CHECK("DER SET len=127 uses 1B short form (0x31 0x7f)", l127 == 129u && lbuf[0] == 0x31u && lbuf[1] == 127u);
+		memset(lbuf, 0xaa, sizeof(lbuf));
+		size_t l128 = rw_aks_der_finish_set(lbuf, 4u + 128u);
+		CHECK("DER SET len=128 uses canonical 0x81 form (0x31 0x81 0x80)",
+		      l128 == 131u && lbuf[0] == 0x31u && lbuf[1] == 0x81u && lbuf[2] == 128u && lbuf[3] == 0xaa);
+		memset(lbuf, 0xaa, sizeof(lbuf));
+		size_t l255 = rw_aks_der_finish_set(lbuf, 4u + 255u);
+		CHECK("DER SET len=255 uses canonical 0x81 form (0x31 0x81 0xff)",
+		      l255 == 258u && lbuf[0] == 0x31u && lbuf[1] == 0x81u && lbuf[2] == 255u);
+		memset(lbuf, 0xaa, sizeof(lbuf));
+		size_t l256 = rw_aks_der_finish_set(lbuf, 4u + 256u);
+		CHECK("DER SET len=256 uses canonical 0x82 form (0x31 0x82 0x01 0x00)",
+		      l256 == 260u && lbuf[0] == 0x31u && lbuf[1] == 0x82u && lbuf[2] == 0x01u && lbuf[3] == 0x00u);
 	}
 
 	/* Memory balance check (in addition to LSan) */

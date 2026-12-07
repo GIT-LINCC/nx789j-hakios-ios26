@@ -1548,6 +1548,40 @@ rw_aks_der_put_u32(uint8_t *buf, size_t off, const char *key, uint32_t value)
 	return off;
 }
 
+/* Append DER SEQUENCE { UTF8String key, INTEGER value } for signed 32-bit values (canonical minimal DER) */
+static inline size_t
+rw_aks_der_put_i32(uint8_t *buf, size_t off, const char *key, int32_t value)
+{
+	if (value >= 0) {
+		return rw_aks_der_put_u32(buf, off, key, (uint32_t)value);
+	}
+	size_t klen = strlen(key);
+	uint32_t u = (uint32_t)value;
+	uint8_t raw[4] = {
+		(uint8_t)(u >> 24),
+		(uint8_t)(u >> 16),
+		(uint8_t)(u >> 8),
+		(uint8_t)(u & 0xffu),
+	};
+	/* Strip redundant leading 0xFF bytes while next byte still carries sign bit 0x80 */
+	size_t start = 0u;
+	while (start < 3u && raw[start] == 0xffu && (raw[start + 1u] & 0x80u) != 0u) {
+		start++;
+	}
+	size_t ilen = 4u - start;
+	buf[off++] = 0x30u;
+	buf[off++] = (uint8_t)(2u + klen + 2u + ilen);
+	buf[off++] = 0x0cu;
+	buf[off++] = (uint8_t)klen;
+	memcpy(buf + off, key, klen);
+	off += klen;
+	buf[off++] = 0x02u;
+	buf[off++] = (uint8_t)ilen;
+	memcpy(buf + off, raw + start, ilen);
+	off += ilen;
+	return off;
+}
+
 static inline size_t
 rw_aks_der_finish_set(uint8_t *buf, size_t endOff)
 {
@@ -1558,6 +1592,13 @@ rw_aks_der_finish_set(uint8_t *buf, size_t endOff)
 		memmove(buf + 2u, buf + 4u, body);
 		return body + 2u;
 	}
+	if (body < 256u) {
+		buf[0] = 0x31u;
+		buf[1] = 0x81u;
+		buf[2] = (uint8_t)body;
+		memmove(buf + 3u, buf + 4u, body);
+		return body + 3u;
+	}
 	buf[0] = 0x31u;
 	buf[1] = 0x82u;
 	buf[2] = (uint8_t)(body >> 8);
@@ -1565,7 +1606,14 @@ rw_aks_der_finish_set(uint8_t *buf, size_t endOff)
 	return body + 4u;
 }
 
-/* Device state DER (selectors 17, 35): buf must be >= 192 bytes */
+/*
+ * Device / extended / internal state DER (selectors 0x11, 0x23, 0x8e):
+ *   buf must be >= 224 bytes.
+ *   Includes 23G90 dasd _AKSIdentityGetSessionTimeWindows keys:
+ *     "lt"  = 0  (w_locked = 0 s)
+ *     "cxw" = -1 (0x02 0x01 0xff -> signed -1 / unlimited window; omitting "cxw"
+ *                 causes dasd to default to 0 and mark Expired=1!)
+ */
 static inline size_t
 rw_aks_der_device_state(uint8_t *buf, uint32_t blockedSec, uint32_t flags,
     uint32_t failedAttempts, uint32_t lockState, bool graceSet)
@@ -1580,6 +1628,8 @@ rw_aks_der_device_state(uint8_t *buf, uint32_t blockedSec, uint32_t flags,
 	off = rw_aks_der_put_u32(buf, off, "sls", lockState);
 	off = rw_aks_der_put_u32(buf, off, "sgpe", graceSet ? 1u : 0u);
 	off = rw_aks_der_put_u32(buf, off, "srcd", 0u);
+	off = rw_aks_der_put_u32(buf, off, "lt", 0u);
+	off = rw_aks_der_put_i32(buf, off, "cxw", -1);
 	return rw_aks_der_finish_set(buf, off);
 }
 

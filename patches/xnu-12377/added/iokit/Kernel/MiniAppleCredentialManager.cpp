@@ -422,7 +422,9 @@ AppleCredentialManagerUserClient::externalMethod(uint32_t selector, IOExternalMe
 			IOLockUnlock(gACMLock);
 		}
 
-		if (acmRet == RW_ACM_ERR_NOT_SUPPORTED && !(gACMLogged[cmd / 64u] & (1ULL << (cmd % 64u)))) {
+		if (acmRet == RW_ACM_ERR_NOT_SUPPORTED &&
+		    !rw_acm_is_expected_nosep_reject(cmd, inBuf, inLen) &&
+		    !(gACMLogged[cmd / 64u] & (1ULL << (cmd % 64u)))) {
 			char procname[32] = "?";
 			gACMLogged[cmd / 64u] |= 1ULL << (cmd % 64u);
 			proc_selfname(procname, sizeof(procname));

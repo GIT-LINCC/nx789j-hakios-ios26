@@ -112,6 +112,8 @@ enum {
 	kAKSGetExtendedState        = 0x23, /* as kAKSGetDeviceState */
 	kAKSGeneration              = 0x28, /* out: generation */
 	kAKSVerifyPassword          = 0x2a, /* in: 5 scalars (packed ptr/len) or structIn */
+	kAKSOperation               = 0x2b, /* __aks_operation (SEP RefKey/SystemKey/SIK -> unsupported) */
+	kAKSRemotePeerGetState      = 0x39, /* _aks_remote_peer_get_state (sharingd Watch Auto Unlock -> kIOReturnNotReady) */
 	kAKSSESupportInRM           = 0x5e, /* in: 1 scalar */
 	kAKSAssertPromote           = 0x64, /* refused while locked/damaged */
 	kAKSAssertConsume           = 0x65, /* refused while locked/damaged */
@@ -120,6 +122,7 @@ enum {
 	kAKSChangeSecretEpilogue    = 0x69, /* 23G90 two-phase change-secret epilogue */
 	kAKSSESupportInRMIsSet      = 0x6b, /* out: 0 (forces 23G90 keybagd Non-SE path) */
 	kAKSPrewarm                 = 0x73,
+	kAKSGetInternalState        = 0x8e, /* _aks_get_internal_state (dasd time windows DER incl. lt=0, cxw=-1) */
 	kAKSEnableCacheFlow         = 0xa0,
 	kRWStatus                   = 0x102, /* non-secret 5-scalar status telemetry */
 };
@@ -1068,7 +1071,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		break;
 
 	case kAKSGetDeviceState:
-	case kAKSGetExtendedState: {
+	case kAKSGetExtendedState:
+	case kAKSGetInternalState: {
 		uint32_t blk = rw_aks_seconds_blocked(xnuUptimeNs(NULL), gKS.blockedUntilUptimeNs);
 		uint32_t flags = rw_aks_state_flags(gKS.record.hasPasscode != 0u, gKS.locked, gKS.unlockedOnce, gKS.damaged);
 		uint32_t sls = rw_aks_lock_state(gKS.record.hasPasscode != 0u, gKS.locked, gKS.damaged);
@@ -1079,6 +1083,25 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		ret = answer(args, der, n);
 		break;
 	}
+
+	case kAKSOperation:
+		/*
+		 * 23G90 __aks_operation (ctkd TKSEPKey / aks_ref_key_* / aks_system_key_* / SIK):
+		 * pure hardware SEP key channel — honestly return kIOReturnUnsupported without spoofing.
+		 */
+		args->scalarOutputCount = 0;
+		ret = kIOReturnUnsupported;
+		break;
+
+	case kAKSRemotePeerGetState:
+		/*
+		 * 23G90 _aks_remote_peer_get_state (sharingd Apple Watch Auto Unlock):
+		 * sharingd explicitly treats kIOReturnNotReady (0xe00002d8) as "no remote peer"
+		 * with zero error spam and zero retries. Never fabricate a Watch peer key.
+		 */
+		args->scalarOutputCount = 0;
+		ret = kIOReturnNotReady;
+		break;
 
 	case kAKSGetConfiguration: {
 		size_t n = rw_aks_der_configuration(der, gKS.damaged ? 0u : gKS.record.gracePeriod);
