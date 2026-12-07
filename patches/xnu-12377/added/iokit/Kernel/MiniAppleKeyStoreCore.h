@@ -87,6 +87,10 @@
 #define RW_AKS_CHANGE_PARAM_NEW_ACM   0x4u      /* bit 2: newSecret is 16B ACM externalized handle (and 23G90 keybagd ACM flag) */
 #define RW_AKS_CHANGE_PARAM_EXTRA_OUT 0x8u      /* bit 3: extraOut != NULL (non-ACM metadata flag) */
 
+/* 23G90 aks_bak_get_* (selector 0x87, entitlement "com.apple.keystore.bak") sub-ops in scalarInput[0] */
+#define RW_AKS_BAK_OP_BEACON          1u        /* _aks_bak_get_beacon_internal -> 44B SEP FindMy beacon */
+#define RW_AKS_BAK_OP_SWIZZLER        2u        /* _aks_bak_get_swizzler_internal -> 196B SEP FindMy swizzler */
+
 #define RW_AKS_ROOT_SIZE            32u
 #define RW_AKS_KW_OVERHEAD          8u
 #define RW_AKS_WRAPPED_ROOT_SIZE    (RW_AKS_ROOT_SIZE + RW_AKS_KW_OVERHEAD) /* 40 */
@@ -3043,6 +3047,31 @@ rw_aks_build_save_bag_blob(const struct RwAksEngine *eng, uint32_t handle, uint8
 	rw_sha256_update(&c, rec->digest, sizeof(rec->digest));
 	rw_sha256_update(&c, rec->bagUUID, sizeof(rec->bagUUID));
 	rw_sha256_final(&c, blob + 32u);
+}
+
+/*
+ * 23G90 selector 0x87 (AppleSEPKeyStore case 0x87, entitlement "com.apple.keystore.bak"):
+ *   - _aks_bak_get_beacon_internal:   scalarIn = {1, flags}, scalarInCnt = 2, scalarOutCnt = 0,
+ *                                     optional structIn, 16 KiB OOL structOut -> 44B SEP beacon key
+ *                                     (imported by CoverSheet.framework inside SpringBoard[11]).
+ *   - _aks_bak_get_swizzler_internal: scalarIn = {2, arg0},  scalarInCnt = 2, scalarOutCnt = 0,
+ *                                     0B structIn, 16 KiB OOL structOut -> 196B SEP swizzler key.
+ * Pure hardware SEP FindMy/Offline-Finding channel (AppleSEPKeyStore SEP cmd 0x56).
+ * Enforce 23G90 scalar-count ABI checks (scalarInCount == 2, scalarOutCount == 0 -> else BAD_ARGUMENT),
+ * reject unknown sub-ops with BAD_ARGUMENT, and honestly return UNSUPPORTED for valid sub-ops
+ * without ever fabricating or spoofing SEP beacon/swizzler cryptographic keys.
+ */
+static inline int32_t
+rw_aks_handle_bak_get(const uint64_t *scalars, uint32_t scalarInCount, uint32_t scalarOutCount)
+{
+	if (scalarInCount != 2u || scalarOutCount != 0u || scalars == NULL) {
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+	uint64_t subOp = scalars[0];
+	if (subOp != (uint64_t)RW_AKS_BAK_OP_BEACON && subOp != (uint64_t)RW_AKS_BAK_OP_SWIZZLER) {
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+	return RW_AKS_RET_UNSUPPORTED;
 }
 
 #endif /* _IOKIT_MINIAPPLEKEYSTORECORE_H */

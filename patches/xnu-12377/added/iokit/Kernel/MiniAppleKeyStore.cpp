@@ -122,6 +122,7 @@ enum {
 	kAKSChangeSecretEpilogue    = 0x69, /* 23G90 two-phase change-secret epilogue */
 	kAKSSESupportInRMIsSet      = 0x6b, /* out: 0 (forces 23G90 keybagd Non-SE path) */
 	kAKSPrewarm                 = 0x73,
+	kAKSBakGet                  = 0x87, /* _aks_bak_get_{beacon,swizzler}_internal (SEP cmd 0x56 -> unsupported) */
 	kAKSGetInternalState        = 0x8e, /* _aks_get_internal_state (dasd time windows DER incl. lt=0, cxw=-1) */
 	kAKSEnableCacheFlow         = 0xa0,
 	kRWStatus                   = 0x102, /* non-secret 5-scalar status telemetry */
@@ -1101,6 +1102,20 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		 */
 		args->scalarOutputCount = 0;
 		ret = kIOReturnNotReady;
+		break;
+
+	case kAKSBakGet:
+		/*
+		 * 23G90 AppleSEPKeyStore case 0x87 (entitlement "com.apple.keystore.bak"):
+		 * _aks_bak_get_beacon_internal (scalarIn={1, flags}, 16 KiB OOL structOut -> 44B SEP beacon,
+		 * called by SpringBoard/CoverSheet) & _aks_bak_get_swizzler_internal (scalarIn={2, arg0},
+		 * 16 KiB OOL structOut -> 196B SEP swizzler). Pure hardware SEP cmd 0x56: validate ABI
+		 * counts/sub-op and honestly return kIOReturnUnsupported without spoofing SEP keys.
+		 */
+		ret = (IOReturn)rw_aks_handle_bak_get(args->scalarInput, args->scalarInputCount,
+		    args->scalarOutputCount);
+		args->scalarOutputCount = 0;
+		args->structureOutputSize = 0;
 		break;
 
 	case kAKSGetConfiguration: {

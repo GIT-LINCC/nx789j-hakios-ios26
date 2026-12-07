@@ -117,7 +117,9 @@ def run_static_checks() -> None:
         "MiniAppleCredentialManagerAttachVerifiedPassphrase",
         "kAKSOperation",
         "kAKSRemotePeerGetState",
+        "kAKSBakGet",
         "kAKSGetInternalState",
+        "rw_aks_handle_bak_get",
     ):
         assert tok in drv_txt, f"Missing required contract token {tok!r} in MiniAppleKeyStore.cpp"
 
@@ -158,6 +160,23 @@ def run_static_checks() -> None:
     assert "kIOReturnUnsupported" in drv_code[op_idx:rp_idx], "kAKSOperation (0x2b) must return kIOReturnUnsupported"
     assert "kIOReturnNotReady" in drv_code[rp_idx:rp_idx + 220], "kAKSRemotePeerGetState (0x39) must return kIOReturnNotReady"
     assert "case kAKSGetInternalState:" in drv_code, "kAKSGetInternalState (0x8e) must be handled"
+
+    # Wave 26 23G90 live-selector contract:
+    #   - 0x87 (kAKSBakGet): _aks_bak_get_beacon_internal / _aks_bak_get_swizzler_internal (SEP cmd 0x56)
+    #     validates ABI via rw_aks_handle_bak_get and NEVER spoofs SEP keys or returns kIOReturnSuccess.
+    assert "RW_AKS_BAK_OP_BEACON" in core_code and "RW_AKS_BAK_OP_SWIZZLER" in core_code
+    assert "rw_aks_handle_bak_get(" in core_code
+    bak_core_start = core_code.index("rw_aks_handle_bak_get(")
+    bak_core_end = core_code.index("#endif", bak_core_start)
+    bak_core_body = core_code[bak_core_start:bak_core_end]
+    assert "RW_AKS_RET_UNSUPPORTED" in bak_core_body and "RW_AKS_RET_BAD_ARGUMENT" in bak_core_body
+    assert "RW_AKS_RET_SUCCESS" not in bak_core_body and "RW_AKS_RET_BLOCKED" not in bak_core_body
+    bak_idx = drv_code.index("case kAKSBakGet:")
+    bak_end = drv_code.index("break;", bak_idx)
+    bak_drv_body = drv_code[bak_idx:bak_end]
+    assert "rw_aks_handle_bak_get(" in bak_drv_body, "kAKSBakGet (0x87) must delegate to rw_aks_handle_bak_get"
+    assert "kIOReturnSuccess" not in bak_drv_body, "kAKSBakGet (0x87) must NEVER spoof SEP keys / return success"
+    assert "structureOutputSize = 0" in bak_drv_body, "kAKSBakGet (0x87) must zero inline structureOutputSize"
 
     # Verify CONFIG_PROTECT is still NOT enabled in hfs_vnops.c
     if HFS_VNOPS.is_file():
@@ -1467,6 +1486,50 @@ main(int argc, char **argv)
 		      l256 == 260u && lbuf[0] == 0x31u && lbuf[1] == 0x82u && lbuf[2] == 0x01u && lbuf[3] == 0x00u);
 	}
 
+	/* --- Test 14: Wave 26 23G90 AKS selector 0x87 (kAKSBakGet: beacon/swizzler SEP cmd 0x56) --- */
+	{
+		/* Exact 23G90 _aks_bak_get_beacon_internal: scalarIn={1, (arg0^1) | (arg1<<16)}, 2 in, 0 out */
+		uint64_t scBeacon0[2] = { RW_AKS_BAK_OP_BEACON, 0x0000000000000001ULL };
+		uint64_t scBeaconFlags[2] = { RW_AKS_BAK_OP_BEACON, (0x00000000ULL ^ 1ULL) | (0x1234ULL << 16) };
+		uint64_t scBeaconZero[2] = { RW_AKS_BAK_OP_BEACON, 0ULL };
+		uint64_t scBeaconMax[2] = { RW_AKS_BAK_OP_BEACON, UINT64_MAX };
+		CHECK("Wave 26 sel 0x87 beacon subOp=1 (SpringBoard/CoverSheet) returns honest UNSUPPORTED (0xe00002c7)",
+		      rw_aks_handle_bak_get(scBeacon0, 2u, 0u) == RW_AKS_RET_UNSUPPORTED &&
+		      rw_aks_handle_bak_get(scBeaconFlags, 2u, 0u) == RW_AKS_RET_UNSUPPORTED &&
+		      rw_aks_handle_bak_get(scBeaconZero, 2u, 0u) == RW_AKS_RET_UNSUPPORTED &&
+		      rw_aks_handle_bak_get(scBeaconMax, 2u, 0u) == RW_AKS_RET_UNSUPPORTED);
+
+		/* Exact 23G90 _aks_bak_get_swizzler_internal: scalarIn={2, arg0}, 2 in, 0 out */
+		uint64_t scSwiz0[2] = { RW_AKS_BAK_OP_SWIZZLER, 0ULL };
+		uint64_t scSwizArg[2] = { RW_AKS_BAK_OP_SWIZZLER, 0xdeadbeefULL };
+		CHECK("Wave 26 sel 0x87 swizzler subOp=2 returns honest UNSUPPORTED (0xe00002c7)",
+		      rw_aks_handle_bak_get(scSwiz0, 2u, 0u) == RW_AKS_RET_UNSUPPORTED &&
+		      rw_aks_handle_bak_get(scSwizArg, 2u, 0u) == RW_AKS_RET_UNSUPPORTED);
+
+		/* 23G90 AppleSEPKeyStore ABI guards: scalarInCount != 2 or scalarOutCount != 0 or NULL -> BAD_ARGUMENT */
+		uint64_t sc3[3] = { RW_AKS_BAK_OP_BEACON, 1ULL, 0ULL };
+		CHECK("Wave 26 sel 0x87 rejects scalarInCount != 2 or scalarOutCount != 0 or NULL with BAD_ARGUMENT",
+		      rw_aks_handle_bak_get(scBeacon0, 0u, 0u) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_bak_get(scBeacon0, 1u, 0u) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_bak_get(sc3, 3u, 0u) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_bak_get(scBeacon0, 2u, 1u) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_bak_get(scSwiz0, 2u, 2u) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_bak_get(nullptr, 2u, 0u) == RW_AKS_RET_BAD_ARGUMENT);
+
+		/* Unknown BAK sub-operations rejected cleanly with BAD_ARGUMENT (never spoofed or SUCCESS/BLOCKED) */
+		uint64_t badSubOps[] = { 0ULL, 3ULL, 4ULL, 0x56ULL, 0x87ULL, 0xffffffffULL, UINT64_MAX };
+		bool badOpsClean = true;
+		for (size_t i = 0u; i < sizeof(badSubOps) / sizeof(badSubOps[0]); i++) {
+			uint64_t scBad[2] = { badSubOps[i], 0ULL };
+			int32_t rc = rw_aks_handle_bak_get(scBad, 2u, 0u);
+			if (rc != RW_AKS_RET_BAD_ARGUMENT || rc == RW_AKS_RET_SUCCESS || rc == RW_AKS_RET_BLOCKED) {
+				badOpsClean = false;
+			}
+		}
+		CHECK("Wave 26 sel 0x87 rejects unknown sub-ops with BAD_ARGUMENT and never returns SUCCESS/BLOCKED",
+		      badOpsClean);
+	}
+
 	/* Memory balance check (in addition to LSan) */
 	CHECK("alloc/free balance exact (zero leaks)", hctx.allocCount == hctx.freeCount && hctx.allocCount > 0u);
 
@@ -1656,6 +1719,11 @@ main(void)
 			uint8_t blob[64], wrapped[40], plain[32];
 			rw_aks_build_save_bag_blob(&eng, 0u, blob);
 			(void)rw_aks_lock_state(eng.record.hasPasscode != 0u, eng.locked, eng.damaged);
+			uint64_t bakSc[2] = { RW_AKS_BAK_OP_BEACON, 1ULL };
+			if (rw_aks_handle_bak_get(bakSc, 2u, 0u) != RW_AKS_RET_UNSUPPORTED) {
+				failures++;
+				break;
+			}
 			if (rw_aks_bag_wrap(&eng, 8u, item, sizeof(item), wrapped) != RW_AKS_RET_SUCCESS ||
 			    rw_aks_bag_unwrap(&eng, 8u, wrapped, sizeof(wrapped), plain) != RW_AKS_RET_SUCCESS ||
 			    memcmp(plain, item, sizeof(item)) != 0) {
