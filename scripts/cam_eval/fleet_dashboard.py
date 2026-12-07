@@ -436,7 +436,11 @@ def normalize_bundle_audit(obj: Dict[str, Any], source: str = "") -> Optional[Di
     """Normalize any per-subsystem `nx789j.<domain>.bundle_verify.v*` (or `bundle-all` `*.bundle.v*`) anti-tamper report."""
     schema = str(obj.get("schema") or "")
     mode_low = str(obj.get("mode") or "").lower()
-    is_bv = schema.startswith("nx789j.") and ".bundle_verify." in schema and schema != FLEET_BUNDLE_VERIFY_SCHEMA
+    is_bv = (
+        schema.startswith("nx789j.")
+        and ".bundle_verify." in schema
+        and (schema != FLEET_BUNDLE_VERIFY_SCHEMA or "bundle-all" in mode_low)
+    )
     is_ba_mode = (
         schema.startswith("nx789j.")
         and ".bundle." in schema
@@ -2202,6 +2206,7 @@ def compare_fleet_summaries(
     base: Dict[str, Any],
     cand: Dict[str, Any],
     max_parity_drop: float = 0.25,
+    input_integrity_errors: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Diff two `nx789j.fleet.dashboard.v1` snapshots to catch cross-wave regressions."""
     st_rank = {"PASS": 2, "WARN": 1, "FAIL": 0}
@@ -2210,7 +2215,8 @@ def compare_fleet_summaries(
 
     all_keys = sorted(set(base_subs.keys()) | set(cand_subs.keys()))
     sub_diffs: List[Dict[str, Any]] = []
-    blocking: List[str] = []
+    integrity_errs = [str(x) for x in (input_integrity_errors or []) if str(x).strip()]
+    blocking: List[str] = list(integrity_errs)
     cnt_reg = cnt_imp = cnt_same = cnt_add = cnt_miss = 0
 
     for k in all_keys:
@@ -2386,6 +2392,7 @@ def compare_fleet_summaries(
             "failed": tr_failed,
             "regressed": tr_regressed,
         },
+        "input_integrity_errors": integrity_errs,
         "blocking_reasons": blocking,
         "subsystem_diffs": sub_diffs,
     }
@@ -4473,6 +4480,143 @@ def run_offline_fleet_suite() -> Dict[str, Any]:
     }
 
 
+def run_offline_fleet_bundle_suite() -> Dict[str, Any]:
+    """Standalone deterministic CI self-test exercising all 3 signed bundle classes + 6 anti-tamper guards."""
+    green_in, _, _ = _make_offline_fleet_fixtures()
+    f_w1 = build_fleet_summary(green_in[:5])
+    f_w2 = build_fleet_summary(green_in)
+    t_ok = build_fleet_trend_ledger([("v58-wave1", f_w1), ("v58-wave2", f_w2)])
+    t_reg = build_fleet_trend_ledger([("v58-wave2", f_w2), ("v58-wave3-drop", f_w1)])
+
+    scenarios: Dict[str, Any] = {}
+    neg_guards: Dict[str, str] = {}
+    total_passed = 0
+    total_failed = 0
+    all_ok = True
+
+    with tempfile.TemporaryDirectory(prefix="fleet_bundle_all_ci_") as td:
+        tdp = pathlib.Path(td)
+        tree_root = tdp / "signed_tree"
+        b_morn = tree_root / "morning_fleet"
+        b_trend = tree_root / "fleet_trend_signed"
+        b_sub = tree_root / "sub_sysopt"
+
+        # Positive 1: Morning bundle (nx789j.fleet.bundle.v1, 7/0)
+        export_morning_bundle(f_w1, b_morn, wave_name="v58-wave1")
+        export_morning_bundle(f_w2, b_morn, wave_name="v58-wave2")
+        v_morn = verify_any_fleet_bundle(b_morn, require_pass=True)
+        scenarios["export-and-verify-morning-bundle"] = {
+            "verdict": v_morn["verdict"],
+            "checks_passed": v_morn["checks_passed"],
+            "checks_failed": v_morn["checks_failed"],
+        }
+        total_passed += int(v_morn["checks_passed"])
+        total_failed += int(v_morn["checks_failed"])
+        all_ok = all_ok and bool(v_morn["overall_pass"])
+
+        # Positive 2: Fleet trend bundle (nx789j.fleet.trend_bundle.v1, 7/0)
+        export_fleet_trend_bundle(t_ok, b_trend)
+        v_tr = verify_any_fleet_bundle(b_trend, require_pass=True)
+        scenarios["export-and-verify-trend-bundle"] = {
+            "verdict": v_tr["verdict"],
+            "checks_passed": v_tr["checks_passed"],
+            "checks_failed": v_tr["checks_failed"],
+        }
+        total_passed += int(v_tr["checks_passed"])
+        total_failed += int(v_tr["checks_failed"])
+        all_ok = all_ok and bool(v_tr["overall_pass"])
+
+        # Positive 3: Generic subsystem signed bundle + 3-class recursive verify_bundle_tree (21/0)
+        b_sub.mkdir(parents=True, exist_ok=True)
+        sub_vj = (json.dumps({"schema": "nx789j.sysopt.verify.v1", "verdict": "PASS", "readonly": True}) + "\n").encode("utf-8")
+        sub_md = b"# sysopt offline self-test\n"
+        sub_man = (json.dumps({"schema": "nx789j.sysopt.bundle.v1", "readonly": True, "verdict": "PASS", "overall_pass": True}) + "\n").encode("utf-8")
+        (b_sub / "sysopt_verdict.json").write_bytes(sub_vj)
+        (b_sub / "sysopt_report.md").write_bytes(sub_md)
+        (b_sub / "bundle_manifest.json").write_bytes(sub_man)
+        sub_sums = sorted([
+            ("bundle_manifest.json", _sha256_bytes(sub_man)),
+            ("sysopt_report.md", _sha256_bytes(sub_md)),
+            ("sysopt_verdict.json", _sha256_bytes(sub_vj)),
+        ])
+        (b_sub / "SHA256SUMS.txt").write_text("".join(f"{h}  {p}\n" for p, h in sub_sums), encoding="utf-8", newline="\n")
+
+        v_tree = verify_bundle_tree(tree_root, require_pass=True)
+        tree_ok = (
+            bool(v_tree["overall_pass"])
+            and v_tree["bundles_pass"] == 3
+            and v_tree["checks_passed"] == 21
+            and all(int(b.get("artifact_count") or 0) > 0 for b in v_tree.get("bundles", []))
+        )
+        scenarios["verify-mixed-3class-bundle-tree"] = {
+            "verdict": "PASS" if tree_ok else "FAIL",
+            "checks_passed": int(v_tree["checks_passed"]),
+            "checks_failed": int(v_tree["checks_failed"]) if tree_ok else max(1, int(v_tree["checks_failed"])),
+            "bundles_pass": int(v_tree["bundles_pass"]),
+        }
+        total_passed += int(v_tree["checks_passed"])
+        total_failed += int(v_tree["checks_failed"]) if tree_ok else max(1, int(v_tree["checks_failed"]))
+        all_ok = all_ok and tree_ok
+
+        # 6 Negative anti-tamper guards (ALL MUST BE CAUGHT)
+        orig_md = (b_morn / "fleet_summary.md").read_bytes()
+        (b_morn / "fleet_summary.md").write_bytes(orig_md + b"!")
+        c1 = not verify_any_fleet_bundle(b_morn)["overall_pass"]
+        neg_guards["tamper_morning_1byte_sha256"] = "CAUGHT" if c1 else "MISSED"
+
+        # Guard 5 reuses the tampered morning bundle to verify --compare-fleet --verify-signed-inputs fails closed
+        cmp_errs: List[str] = []
+        _load_fleet_snapshot_path(b_morn, verify_signed=True, audit_errors=cmp_errs)
+        d_tamper = compare_fleet_summaries(f_w1, f_w2, input_integrity_errors=cmp_errs)
+        c5 = (not d_tamper["overall_pass"]) and any("SIGNED_INPUT_TAMPERED" in b for b in d_tamper["blocking_reasons"])
+        neg_guards["tamper_compare_fleet_signed_input"] = "CAUGHT" if c5 else "MISSED"
+        (b_morn / "fleet_summary.md").write_bytes(orig_md)
+
+        rg = b_morn / "rogue.txt"
+        rg.write_text("rogue\n", encoding="utf-8", newline="\n")
+        c2 = not verify_any_fleet_bundle(b_morn)["overall_pass"]
+        rg.unlink()
+        neg_guards["tamper_morning_rogue_untracked_file"] = "CAUGHT" if c2 else "MISSED"
+
+        orig_csv = (b_trend / "fleet_trend.csv").read_bytes()
+        (b_trend / "fleet_trend.csv").write_bytes(orig_csv.replace(b"\n", b"\r\n"))
+        v_csv_bad = verify_any_fleet_bundle(b_trend)
+        (b_trend / "fleet_trend.csv").write_bytes(orig_csv)
+        c3 = (not v_csv_bad["overall_pass"]) and any("pure_lf_all_text_artifacts" in f for f in v_csv_bad["failures"])
+        neg_guards["tamper_trend_csv_crlf"] = "CAUGHT" if c3 else "MISSED"
+
+        orig_ht = (b_trend / "fleet_trend.html").read_bytes()
+        (b_trend / "fleet_trend.html").write_bytes(orig_ht + b"<script>x()</script>https://evil.invalid\n")
+        v_ht_bad = verify_any_fleet_bundle(b_trend)
+        (b_trend / "fleet_trend.html").write_bytes(orig_ht)
+        c4 = (not v_ht_bad["overall_pass"]) and any("html_zero_external_urls_and_scripts" in f for f in v_ht_bad["failures"])
+        neg_guards["tamper_trend_html_script_url"] = "CAUGHT" if c4 else "MISSED"
+
+        b_reg = tree_root / "fleet_trend_regressed"
+        export_fleet_trend_bundle(t_reg, b_reg)
+        c6 = not verify_bundle_tree(tree_root, require_pass=True)["overall_pass"]
+        neg_guards["tamper_tree_require_pass_regressed_bundle"] = "CAUGHT" if c6 else "MISSED"
+
+        for st in neg_guards.values():
+            if st == "CAUGHT":
+                total_passed += 1
+            else:
+                total_failed += 1
+                all_ok = False
+
+    return {
+        "schema": FLEET_BUNDLE_VERIFY_SCHEMA,
+        "readonly": True,
+        "mode": "offline-fixture-bundle-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="NX789J multi-subsystem overnight fleet health & camera IQ offline dashboard aggregator"
@@ -4492,18 +4636,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument(
         "--verify-signed-inputs",
         action="store_true",
-        help="With --fleet-trend / --fleet-trend-dir, enforce 7-check verify_morning_bundle() anti-tamper integrity on every signed morning bundle input (exits 2 on tamper)",
+        help="With --fleet-trend / --fleet-trend-dir / --compare-fleet / --export-bundle, enforce 7-check verify_morning_bundle() anti-tamper integrity on signed morning bundle inputs (exits 2 on tamper)",
     )
     ap.add_argument("--csv-out", type=pathlib.Path, help="Write RFC-4180 pure-LF CSV ledger (for --fleet-trend / --fleet-trend-dir)")
     ap.add_argument(
         "--compare-fleet",
         nargs=2,
         type=pathlib.Path,
-        metavar=("BASE_JSON", "CAND_JSON"),
-        help="Diff two nx789j.fleet.dashboard.v1 JSON snapshots and gate cross-wave regressions",
+        metavar=("BASE_JSON_OR_BUNDLE", "CAND_JSON_OR_BUNDLE"),
+        help="Diff two nx789j.fleet.dashboard.v1 snapshots or signed morning bundle dirs and gate cross-wave regressions",
     )
     ap.add_argument("--max-parity-drop", type=float, default=0.25, help="Max allowed Camera ObjParity/10 drop in --compare-fleet / --fleet-trend (default: 0.25)")
-    ap.add_argument("--offline-fixture", choices=("all",), help="Run deterministic offline fleet CI fixture suite")
+    ap.add_argument("--offline-fixture", choices=("all", "bundle-all"), help="Run deterministic offline fleet CI fixture suite (all / bundle-all)")
     ap.add_argument(
         "--run-all-offline-ci",
         action="store_true",
@@ -4644,9 +4788,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.compare_fleet:
-        base_obj = json.loads(args.compare_fleet[0].read_text(encoding="utf-8"))
-        cand_obj = json.loads(args.compare_fleet[1].read_text(encoding="utf-8"))
-        diff = compare_fleet_summaries(base_obj, cand_obj, max_parity_drop=args.max_parity_drop)
+        cmp_audit_errs: List[str] = []
+        base_obj = _load_fleet_snapshot_path(args.compare_fleet[0], verify_signed=args.verify_signed_inputs, audit_errors=cmp_audit_errs)
+        cand_obj = _load_fleet_snapshot_path(args.compare_fleet[1], verify_signed=args.verify_signed_inputs, audit_errors=cmp_audit_errs)
+        diff = compare_fleet_summaries(
+            base_obj,
+            cand_obj,
+            max_parity_drop=args.max_parity_drop,
+            input_integrity_errors=cmp_audit_errs,
+        )
         diff_title = args.title if args.title != "NX789J Overnight Master Fleet Dashboard" else "NX789J Cross-Wave Fleet Regression Diff"
         md = render_fleet_diff_markdown(diff, title=diff_title)
         print(md)
@@ -4659,14 +4809,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.json_out:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_text(json.dumps(diff, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
-        if args.fail_on_regression and not diff["overall_pass"]:
+        if cmp_audit_errs or (args.fail_on_regression and not diff["overall_pass"]):
             return 2
         return 0
 
     if args.offline_fixture:
-        res = run_offline_fleet_suite()
+        res = run_offline_fleet_bundle_suite() if args.offline_fixture == "bundle-all" else run_offline_fleet_suite()
         print(json.dumps(res, indent=2, ensure_ascii=False))
-        return 0 if res["verdict"] == "PASS" else 1
+        return 0 if res["verdict"] == "PASS" else (2 if args.offline_fixture == "bundle-all" else 1)
 
     inputs: List[Tuple[str, Dict[str, Any]]] = []
     ci_runs: List[Dict[str, Any]] = []

@@ -5987,6 +5987,121 @@ class TestEvalIQ(unittest.TestCase):
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 124)
 
+    def test_125_fleet_compare_fleet_signed_morning_bundle_dirs_and_verify_signed_inputs_tamper_exit2(self) -> None:
+        import fleet_dashboard as fd
+
+        sub1 = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 85, "checks_failed": 0}
+        sub2 = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 105, "checks_failed": 0}
+        f36 = fd.build_fleet_summary([("c", sub1)])
+        f37 = fd.build_fleet_summary([("c", sub2)])
+
+        with tempfile.TemporaryDirectory(prefix="test_cmp_vsig_") as td:
+            tdp = pathlib.Path(td)
+            m36 = tdp / "morning_w36"
+            m37 = tdp / "morning_w37"
+            fd.export_morning_bundle(f36, m36, wave_name="v58-wave36")
+            fd.export_morning_bundle(f37, m37, wave_name="v58-wave37")
+
+            j_ok, h_ok, md_ok = tdp / "ok.json", tdp / "ok.html", tdp / "ok.md"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--compare-fleet", str(m36), str(m37), "--verify-signed-inputs",
+                    "--json-out", str(j_ok), "--html-out", str(h_ok), "--md-out", str(md_ok),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            dj = json.loads(j_ok.read_text(encoding="utf-8"))
+            self.assertTrue(dj["overall_pass"])
+            self.assertEqual(dj["input_integrity_errors"], [])
+            self.assertEqual(h_ok.read_bytes().count(b"\r"), 0)
+            self.assertNotIn("<script", h_ok.read_text(encoding="utf-8").lower())
+
+            # Tamper 1 byte inside BASE morning bundle -> MUST fail-closed rc=2 even without --fail-on-regression!
+            orig_b = (m36 / "fleet_summary.md").read_bytes()
+            (m36 / "fleet_summary.md").write_bytes(orig_b + b"!")
+            j_b = tdp / "bad_base.json"
+            r_b = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--compare-fleet", str(m36), str(m37), "--verify-signed-inputs",
+                    "--json-out", str(j_b),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_b.returncode, 2)
+            db = json.loads(j_b.read_text(encoding="utf-8"))
+            self.assertFalse(db["overall_pass"])
+            self.assertTrue(any("SIGNED_INPUT_TAMPERED" in x for x in db["blocking_reasons"]))
+            (m36 / "fleet_summary.md").write_bytes(orig_b)
+
+            # Tamper 1 byte inside CAND morning bundle fleet_trend.csv -> MUST fail-closed rc=2!
+            (m37 / "fleet_trend.csv").write_bytes((m37 / "fleet_trend.csv").read_bytes() + b"!")
+            r_c = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--compare-fleet", str(m36), str(m37), "--verify-signed-inputs",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_c.returncode, 2)
+            self.assertIn("SIGNED_INPUT_TAMPERED", r_c.stdout)
+
+    def test_126_fleet_offline_fixture_bundle_all_3classes_41_checks_and_6_tamper_guards(self) -> None:
+        r = subprocess.run(
+            [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--offline-fixture", "bundle-all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        obj = json.loads(r.stdout)
+        self.assertEqual(obj["schema"], "nx789j.fleet.bundle_verify.v1")
+        self.assertEqual(obj["mode"], "offline-fixture-bundle-all")
+        self.assertEqual(obj["verdict"], "PASS")
+        self.assertTrue(obj["overall_pass"])
+        self.assertGreaterEqual(obj["checks_passed"], 41)
+        self.assertEqual(obj["checks_failed"], 0)
+        for sc in ("export-and-verify-morning-bundle", "export-and-verify-trend-bundle", "verify-mixed-3class-bundle-tree"):
+            self.assertEqual(obj["scenarios"][sc]["verdict"], "PASS", obj["scenarios"])
+        ng = obj["negative_guards"]
+        self.assertGreaterEqual(len(ng), 6)
+        self.assertTrue(all(v == "CAUGHT" for v in ng.values()), ng)
+
+    def test_127_fleet_normalize_bundle_audit_accepts_fleet_bundle_all_without_self_recursion(self) -> None:
+        import fleet_dashboard as fd
+
+        ba = fd.run_offline_fleet_bundle_suite()
+        norm = fd.normalize_bundle_audit(ba, source="fleet_dashboard:bundle-all")
+        self.assertIsNotNone(norm)
+        self.assertEqual(norm["domain"], "fleet")
+        self.assertTrue(norm["overall_pass"])
+        self.assertGreaterEqual(norm["checks_passed"], 41)
+        self.assertEqual((norm["neg_guards_caught"], norm["neg_guards_total"]), (6, 6))
+
+        # Confirm discover_offline_ci_jobs NEVER recursively schedules fleet_dashboard.py itself
+        with tempfile.TemporaryDirectory(prefix="test_no_rec_") as td:
+            mrepo = pathlib.Path(td)
+            (mrepo / "scripts" / "cam_eval").mkdir(parents=True)
+            shutil.copy2(THIS_DIR / "fleet_dashboard.py", mrepo / "scripts" / "cam_eval" / "fleet_dashboard.py")
+            jobs = fd.discover_offline_ci_jobs(mrepo, include_diffs=True, include_bundles=True, include_trends=True)
+            self.assertFalse(any("fleet_dashboard.py" in str(j.get("script", "")) for j in jobs), jobs)
+
+    def test_128_wave37_compare_fleet_xss_escape_and_128_test_milestone(self) -> None:
+        import fleet_dashboard as fd
+
+        sub = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 105, "checks_failed": 0}
+        f1 = fd.build_fleet_summary([("c", sub)])
+        diff = fd.compare_fleet_summaries(f1, f1, input_integrity_errors=["SIGNED_INPUT_TAMPERED:<script>cf()</script>"])
+        self.assertFalse(diff["overall_pass"])
+        ht = fd.render_fleet_diff_html(diff)
+        self.assertEqual(ht.count("\r"), 0)
+        self.assertNotIn("<script>cf()</script>", ht)
+        self.assertIn("&lt;script&gt;cf()&lt;/script&gt;", ht)
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 128)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)
