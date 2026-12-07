@@ -1815,16 +1815,16 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         f15 = json.loads(r15.stdout)
         assert f15["schema"] == "nx789j.dualboot.verify.v1" and f15["verdict"] == "PASS" and f15["readonly"] is True
-        assert f15["checks_passed"] == 25 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
+        assert f15["checks_passed"] == 30 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
         assert f15["boot_b_intact"] is True and f15["boot_a_retries_armed"] == 1
-        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 8
-        assert len(f15["negative_guards"]) == 14 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
+        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 10
+        assert len(f15["negative_guards"]) == 17 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
         md_bytes = fx_md.read_bytes()
         assert b"\r" not in md_bytes and b"Negative Tamper Guards" in md_bytes and b"**PASS**" in md_bytes
         fh_bytes = fx_html.read_bytes()
         assert b"\r" not in fh_bytes and b"Offline Fixture Profiles" in fh_bytes and b"<script" not in fh_bytes.lower()
 
-        # 16. --offline-fixture serial-all --json --report-md -> nx789j.dualboot.serial.v1 PASS (6 profiles + 6 guards)
+        # 16. --offline-fixture serial-all --json --report-md -> nx789j.dualboot.serial.v1 PASS (7 profiles + 8 guards)
         ser_md = tmp / "fixture_serial.md"
         r16 = subprocess.run(
             [
@@ -1838,9 +1838,9 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         f16 = json.loads(r16.stdout)
         assert f16["schema"] == "nx789j.dualboot.serial.v1" and f16["verdict"] == "PASS" and f16["readonly"] is True
-        assert f16["checks_passed"] == 12 and f16["checks_failed"] == 0
-        assert len(f16["profiles"]) == 6 and all(p["ok"] for p in f16["profiles"].values())
-        assert len(f16["negative_guards"]) == 6 and all(v == "CAUGHT" for v in f16["negative_guards"].values())
+        assert f16["checks_passed"] == 15 and f16["checks_failed"] == 0
+        assert len(f16["profiles"]) == 7 and all(p["ok"] for p in f16["profiles"].values())
+        assert len(f16["negative_guards"]) == 8 and all(v == "CAUGHT" for v in f16["negative_guards"].values())
         assert b"nx789j.dualboot.serial.v1" in ser_md.read_bytes()
 
         # 17. Individual fixtures direct-android / ios / panic-badge ALL PASS
@@ -2290,7 +2290,155 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r31_live_ver.returncode != 0 and "Refusing --verify-bundle" in r31_live_ver.stderr
 
-        # 32. Optional fleet_dashboard.py contract & SHA256SUMS.txt interoperability cross-check
+        # 32. Real v58-wave7 live-silicon COM6 replay (76.1s boot, gpu23 2292us, mpss/ipa/gps/efs/cam3ad) -> PASS; panic/SError -> FAIL
+        v58w7_log = tmp / "v58_wave7_com6.log"
+        v58w7_log.write_bytes(
+            b"\x1b]0;NX789J COM6 v58-wave7\x07"
+            b"[1796601001001234567] \x00[BootShim] nx789j v58-wave7 vboot=9e41789f kernel=1d6f2453\r\n"
+            b"[1796601003000000000] \x1b[36mRedwoodMetal_gpu23\x1b[0m: commit-to-complete mean=2292us gmem_pct=42.05% gpu_faults=0\r\n"
+            b"[1796601003400000000] hw.nx789j_mpss_m1: state=running ssr(c=0) | hw.nx789j_ipa_stats: st=4\r\n"
+            b"[1796601003800000000] kern.hakios_bb_efs.status: en=1 fsg_ro=1 wr=0 | hw.nx789j_gps_probe: loc=1(v2.0)\r\n"
+            b"[1796601004200000000] cam3ad: neon_kernels=11 daemon_cur_rss_kb=34259 daemon_svm_live_kb=0 psci_cl5_bright=2\r\n"
+        )
+        r32a = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(v58w7_log), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        j32a = json.loads(r32a.stdout)
+        assert j32a["verdict"] == "PASS" and j32a["log_audit"]["dualboot_mode"] == "single-slot-xnu-passthrough"
+        assert {"RedwoodMetal", "kern.hakios_", "cam3ad"} <= set(j32a["log_audit"]["single_slot_markers"])
+
+        v58w7_panic = tmp / "v58_wave7_panic.log"
+        v58w7_panic.write_bytes(v58w7_log.read_bytes() + b"[1796601009000000000] panic(cpu 2 caller 0xfffffff0): v58-w7 fatal\r\n")
+        r32b = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(v58w7_panic), "--json"],
+            capture_output=True, text=True,
+        )
+        assert r32b.returncode != 0 and json.loads(r32b.stdout)["verdict"] == "FAIL"
+
+        # 33. Multi-wave --trend (incl. legacy pre-schema Wave 7 JSON + XSS escape + CSV/HTML-SVG/MD + standalone bundle + RC=2 regression + --live refusal)
+        tr_w7 = tmp / "v10w7_legacy.json"
+        tr_w14 = tmp / "v10w14.json"
+        tr_w15 = tmp / "v10w15.json"
+        tr_w16 = tmp / "v10w16.json"
+        legacy_obj = {
+            "mode": "offline",
+            "ok": True,
+            "image_audit": {"ok": True, "bootshim": {"used_bytes": 3948}, "uefi_fd": {"free_tail_bytes": 524288}},
+            "safety_audit": {"ok": True, "gpt_single_trial_sim": {"boot_b_intact": True, "boot_a_retries_armed": 1}},
+        }
+        tr_w7.write_bytes((json.dumps(legacy_obj, indent=2) + "\n").encode("utf-8"))
+        w14_obj = json.loads(json.dumps(base_payload))
+        w14_obj["wave_name"] = "v10-w14<script>"
+        w14_obj["checks_passed"] = 22
+        w15_obj = json.loads(json.dumps(base_payload))
+        w15_obj["wave_name"] = "v10-w15"
+        w15_obj["checks_passed"] = 25
+        w16_obj = json.loads(json.dumps(base_payload))
+        w16_obj["wave_name"] = "v10-w16"
+        w16_obj["checks_passed"] = 30
+        tr_w14.write_bytes((json.dumps(w14_obj, indent=2) + "\n").encode("utf-8"))
+        tr_w15.write_bytes((json.dumps(w15_obj, indent=2) + "\n").encode("utf-8"))
+        tr_w16.write_bytes((json.dumps(w16_obj, indent=2) + "\n").encode("utf-8"))
+
+        tr_json = tmp / "trend.json"
+        tr_csv = tmp / "trend.csv"
+        tr_html = tmp / "trend.html"
+        tr_md = tmp / "trend.md"
+        tr_bdir = tmp / "trend_only_bundle"
+        r33a = subprocess.run(
+            [
+                sys.executable, str(verify_py),
+                "--trend", str(tr_w7), str(tr_w14), str(tr_w15), str(tr_w16),
+                "--wave-name", "v10-trend-w7-w16",
+                "--json-out", str(tr_json),
+                "--report-csv", str(tr_csv),
+                "--report-html", str(tr_html),
+                "--report-md", str(tr_md),
+                "--export-bundle", str(tr_bdir),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert "VERIFY_V10_TREND_PASS" in r33a.stdout
+        tj = json.loads(tr_json.read_text(encoding="utf-8"))
+        assert tj["schema"] == "nx789j.dualboot.trend.v1" and tj["verdict"] == "PASS" and tj["wave_count"] == 4
+        assert tj["summary"]["all_waves_pass"] is True and tj["summary"]["all_safety_intact"] is True
+        assert b"\r" not in tr_csv.read_bytes() and b"\r" not in tr_html.read_bytes() and b"\r" not in tr_md.read_bytes()
+        t_htxt = tr_html.read_text(encoding="utf-8")
+        assert "<svg " in t_htxt and "<polyline " in t_htxt and "&lt;script&gt;" in t_htxt and "<script>" not in t_htxt
+        assert "http://" not in t_htxt and "https://" not in t_htxt
+        r33_vb = subprocess.run(
+            [sys.executable, str(verify_py), "--verify-bundle", str(tr_bdir), "--require-pass", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        assert json.loads(r33_vb.stdout)["overall_pass"] is True and json.loads(r33_vb.stdout)["checks_passed"] == 7
+
+        # Negative --trend regression MUST return RC=2
+        tr_bad = tmp / "v10w16_bad.json"
+        w16_bad = json.loads(json.dumps(w16_obj))
+        w16_bad["image_audit"]["bootshim"]["used_bytes"] = 4200
+        w16_bad["lun5_touched"] = True
+        tr_bad.write_bytes((json.dumps(w16_bad, indent=2) + "\n").encode("utf-8"))
+        r33b = subprocess.run(
+            [sys.executable, str(verify_py), "--trend", str(tr_w14), str(tr_bad), "--json"],
+            capture_output=True, text=True,
+        )
+        assert r33b.returncode == 2
+        assert {"TREND_BOOTSHIM_OVERFLOW", "TREND_LUN5_BREACH"} <= {x["code"] for x in json.loads(r33b.stdout)["regressions"]}
+
+        r33_live = subprocess.run(
+            [sys.executable, str(verify_py), "--live", "--trend", str(tr_w14), str(tr_w16)],
+            capture_output=True, text=True,
+        )
+        assert r33_live.returncode != 0 and "Refusing --trend" in r33_live.stderr
+
+        # 34. --offline-fixture trend-all (6/6 PASS, 4/4 CAUGHT) + 11-artifact signed bundle (--prev-verdict + --trend-history) + idempotent purge
+        r34a = subprocess.run(
+            [sys.executable, str(verify_py), "--offline-fixture", "trend-all", "--repo-root", str(repo), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        j34a = json.loads(r34a.stdout)
+        assert j34a["schema"] == "nx789j.dualboot.trend.v1" and j34a["verdict"] == "PASS"
+        assert j34a["checks_passed"] == 6 and j34a["checks_failed"] == 0
+        assert len(j34a["negative_guards"]) == 4 and all(v == "CAUGHT" for v in j34a["negative_guards"].values())
+
+        full_trend_bdir = tmp / "signed_w16_diff_trend_bundle"
+        subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--image", str(db_path),
+                "--uefi-fd", str(fd_path),
+                "--stock-boot", str(stock_path),
+                "--audit-bds-efi", str(bds_ok_p),
+                "--ramoops-bin", str(ramoops_path),
+                "--expect-outcome", "direct-android",
+                "--wave-name", "v58-w16-full",
+                "--prev-verdict", str(prev_v_json),
+                "--trend-history", str(tr_w7), str(prev_v_json),
+                "--export-bundle", str(full_trend_bdir),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        r34b = subprocess.run(
+            [sys.executable, str(verify_py), "--verify-bundle", str(full_trend_bdir), "--require-pass", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        j34b = json.loads(r34b.stdout)
+        assert j34b["overall_pass"] is True and j34b["checks_passed"] == 7 and j34b["artifact_count"] == 11
+        assert (full_trend_bdir / "dualboot_trend.csv").is_file() and (full_trend_bdir / "dualboot_trend.html").is_file()
+
+        # Idempotent re-export without --trend-history purges stale dualboot_trend.*
+        idemp_tdir = tmp / "signed_w16_idemp_purge"
+        shutil.copytree(full_trend_bdir, idemp_tdir)
+        subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--image", str(db_path), "--export-bundle", str(idemp_tdir)],
+            capture_output=True, text=True, check=True,
+        )
+        assert not (idemp_tdir / "dualboot_trend.json").exists() and not (idemp_tdir / "dualboot_trend.csv").exists()
+        assert subprocess.run([sys.executable, str(verify_py), "--verify-bundle", str(idemp_tdir), "--require-pass"], capture_output=True).returncode == 0
+
+        # 35. Optional fleet_dashboard.py contract, SHA256SUMS.txt & verify_bundle_tree interoperability cross-check
         fleet_py = repo / "scripts" / "cam_eval" / "fleet_dashboard.py"
         if fleet_py.is_file():
             sys.path.insert(0, str(fleet_py.parent))
@@ -2300,7 +2448,7 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
                 print(f"[SKIP] fleet_dashboard.py optional cross-check (missing optional dep: {exc})")
                 fleet_dashboard = None
             if fleet_dashboard is not None:
-                for payload_obj in (f15, f16, j26a, j27a, j28a):
+                for payload_obj in (f15, f16, j26a, j27a, j28a, j32a):
                     norm = fleet_dashboard.normalize_subsystem_verdict(payload_obj, source="dualboot_test")
                     assert norm is not None and norm["status"] == "PASS" and not norm["safety_breaches"]
                 ndiff = fleet_dashboard.normalize_subsystem_diff(d23, source="dualboot_diff_test")
@@ -2313,10 +2461,12 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
                 if hasattr(fleet_dashboard, "verify_bundle_tree"):
                     bt_ok = fleet_dashboard.verify_bundle_tree(signed_bdir, require_pass=True)
                     assert bt_ok["overall_pass"] is True and bt_ok["bundles_pass"] == 1 and bt_ok["checks_passed"] == 7
+                    bt_tr = fleet_dashboard.verify_bundle_tree(full_trend_bdir, require_pass=True)
+                    assert bt_tr["overall_pass"] is True and bt_tr["bundles_pass"] == 1 and bt_tr["checks_passed"] == 7
                     bt_bad = fleet_dashboard.verify_bundle_tree(t1_dir_saved, require_pass=True)
                     assert bt_bad["overall_pass"] is False and bt_bad["bundles_fail"] == 1
 
-    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/bundle.v1/bds-efi/v58-wave6-COM6/fixtures/MD+HTML-XSS/replay tests (32 suites)")
+    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/trend.v1/bundle.v1/bds-efi/v58-wave6+7-COM6/fixtures/MD+HTML-XSS/replay tests (35 suites)")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:

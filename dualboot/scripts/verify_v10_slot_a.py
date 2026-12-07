@@ -54,6 +54,7 @@ from typing import Any, Dict, List, Optional, Tuple
 VERIFY_SCHEMA = "nx789j.dualboot.verify.v1"
 SERIAL_SCHEMA = "nx789j.dualboot.serial.v1"
 DIFF_SCHEMA = "nx789j.dualboot.diff.v1"
+TREND_SCHEMA = "nx789j.dualboot.trend.v1"
 BUNDLE_SCHEMA = "nx789j.dualboot.bundle.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.dualboot.bundle_verify.v1"
 OFFLINE_FIXTURE_CHOICES = (
@@ -64,6 +65,7 @@ OFFLINE_FIXTURE_CHOICES = (
     "serial-all",
     "diff-all",
     "bundle-all",
+    "trend-all",
 )
 
 ANDROID_MAGIC = b"ANDROID!"
@@ -676,6 +678,8 @@ SINGLE_SLOT_XNU_TOKENS: Tuple[str, ...] = (
     "RedwoodMetal",
     "hw.nx789j_",
     "nx789j_",
+    "kern.hakios_",
+    "cam3ad",
 )
 
 
@@ -2011,6 +2015,125 @@ def _wrap_dbgc_ring(payload: bytes, ring_size: int = 4096) -> bytes:
 
 def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, Any]:
     """Run strictly read-only self-contained DualBoot v10 offline fixture matrix (zero device access)."""
+    if fixture_name == "trend-all":
+        base_obj = run_offline_fixture_suite("all", repo_root)
+        profiles_t: Dict[str, Any] = {}
+        nguards_t: Dict[str, str] = {}
+        errs_t: List[str] = []
+        c_pass = 0
+        c_fail = 0
+
+        def _wave_clone(wname: str, shim_b: int, free_tail: int, bds_b: Optional[int], checks: int) -> Tuple[str, Dict[str, Any]]:
+            obj = json.loads(json.dumps(base_obj))
+            obj["wave_name"] = wname
+            obj["image_audit"]["bootshim"]["used_bytes"] = shim_b
+            obj["image_audit"]["uefi_fd"]["free_tail_bytes"] = free_tail
+            obj["checks_passed"] = checks
+            if bds_b is None:
+                obj.pop("bds_efi_audit", None)
+            else:
+                obj["bds_efi_audit"]["bytes"] = bds_b
+            return wname, obj
+
+        base_tail = int(base_obj["image_audit"]["uefi_fd"]["free_tail_bytes"])
+        base_bds = int(base_obj["bds_efi_audit"]["bytes"])
+        series_ok = [
+            _wave_clone("v10-w13", 3948, base_tail, None, 18),
+            _wave_clone("v10-w14", 3948, base_tail - 4096, base_bds, 22),
+            _wave_clone("v10-w15", 3948, base_tail - 4096, base_bds, 25),
+            _wave_clone("v10-w16", 3948, base_tail - 4096, base_bds, 30),
+        ]
+        tr_ok = compute_dualboot_trend(series_ok)
+        ok_tr = bool(tr_ok["ok"]) and tr_ok["wave_count"] == 4 and not tr_ok["regressed"] and tr_ok["summary"]["checks_passed_delta"] == 12
+        profiles_t["trend-4wave-healthy"] = {
+            "ok": ok_tr,
+            "detail": f"4 waves, 0 regressions, checks_delta=+{tr_ok['summary'].get('checks_passed_delta')}",
+        }
+        c_pass += 1 if ok_tr else 0
+        c_fail += 0 if ok_tr else 1
+        if not ok_tr:
+            errs_t.append(f"[trend-healthy] unexpected failure: {tr_ok.get('regressions')}")
+
+        t_csv = render_trend_csv(tr_ok)
+        t_md = render_trend_markdown(tr_ok)
+        t_html = render_trend_html(tr_ok)
+        ok_ren = (
+            "\r" not in t_csv
+            and "\r" not in t_md
+            and "\r" not in t_html
+            and t_html.startswith("<!DOCTYPE html>")
+            and "<svg " in t_html
+            and "<script" not in t_html.lower()
+            and "http://" not in t_html.lower()
+            and "https://" not in t_html.lower()
+            and TREND_SCHEMA in t_md
+            and "v10-w16,PASS" in t_csv
+        )
+        profiles_t["trend-csv-html-md-ro"] = {
+            "ok": ok_ren,
+            "detail": "CSV+HTML(SVG)+MD pure LF, 0 external URL, 0 <script>",
+        }
+        c_pass += 1 if ok_ren else 0
+        c_fail += 0 if ok_ren else 1
+        if not ok_ren:
+            errs_t.append("[trend-render] CSV/HTML/MD contract failed")
+
+        neg_t_specs = [
+            (
+                "neg_trend_bootshim_overflow",
+                series_ok[:-1] + [_wave_clone("v10-w16-bad", 4120, base_tail, base_bds, 30)],
+                "TREND_BOOTSHIM_OVERFLOW",
+            ),
+            (
+                "neg_trend_free_tail_shrink",
+                series_ok[:-1] + [_wave_clone("v10-w16-bad", 3948, base_tail - 300000, base_bds, 30)],
+                "TREND_FREE_TAIL_CUMULATIVE_SHRINK",
+            ),
+            (
+                "neg_trend_bds_bloat",
+                series_ok[:-1] + [_wave_clone("v10-w16-bad", 3948, base_tail, base_bds + 200000, 30)],
+                "TREND_BDS_EFI_BLOAT",
+            ),
+        ]
+        bad_lun5_name, bad_lun5_obj = _wave_clone("v10-w16-lun5", 3948, base_tail, base_bds, 30)
+        bad_lun5_obj["lun5_touched"] = True
+        neg_t_specs.append(("neg_trend_lun5_breach", series_ok[:-1] + [(bad_lun5_name, bad_lun5_obj)], "TREND_LUN5_BREACH"))
+
+        for gname, bad_series, expect_code in neg_t_specs:
+            tr_bad = compute_dualboot_trend(bad_series)
+            got_codes = {r["code"] for r in tr_bad["regressions"]}
+            if tr_bad["regressed"] and expect_code in got_codes:
+                nguards_t[gname] = "CAUGHT"
+                c_pass += 1
+            else:
+                nguards_t[gname] = "MISSED"
+                c_fail += 1
+                errs_t.append(f"[{gname}] expected {expect_code}, got {sorted(got_codes)}")
+
+        ok_all = (c_fail == 0 and not errs_t)
+        return {
+            "schema": TREND_SCHEMA,
+            "readonly": True,
+            "mode": "offline-fixture:trend-all",
+            "fixture": "trend-all",
+            "ok": ok_all,
+            "verdict": "PASS" if ok_all else "FAIL",
+            "boot_b_intact": True,
+            "boot_a_retries_armed": 1,
+            "lun5_touched": False,
+            "checks": {
+                "profiles": "pass" if all(p["ok"] for p in profiles_t.values()) else "fail",
+                "negative_guards": "pass" if all(v == "CAUGHT" for v in nguards_t.values()) else "fail",
+                "safety": "pass",
+            },
+            "profiles": profiles_t,
+            "negative_guards": nguards_t,
+            "checks_passed": c_pass,
+            "checks_failed": c_fail,
+            "errors": errs_t,
+            "failures": list(errs_t),
+        }
+
     if fixture_name == "bundle-all":
         base_obj = run_offline_fixture_suite("all", repo_root)
         profiles_b: Dict[str, Any] = {}
@@ -2319,6 +2442,16 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
         "[1796597715400000000] hw.nx789j_bt_stats: a2dp_tx=0 ok=1 | usb_nfc: drd=1 pmic_wr=0\r\n"
         "[1796597716200000000] hakios: cam3ad mode=lazy-idle s0..s3_sum=1795 dma_held=0 (0 panics)\r\n"
     )
+    v58_wave7_com6_log = (
+        "\x1b]0;NX789J COM6 v58-wave7\x07"
+        "[1796601001001234567] \x00[BootShim] nx789j v58-wave7 single-slot boot vboot=9e41789f kernel=1d6f2453\r\n"
+        "[1796601001420000000] == XNULOADER/XNU == boot_time=76.1s ips=0 psci_cl5_bright=2\r\n"
+        "[1796601002150000000] \x1b[32mDarwin Kernel Version 25.4.0: v58-wave7/RELEASE_ARM64_SM8750\x1b[0m\r\n"
+        "[1796601003000000000] \x1b[36mRedwoodMetal_gpu23\x1b[0m: commit-to-complete mean=2292us gmem_pct=42.05% gpu_faults=0\r\n"
+        "[1796601003400000000] hw.nx789j_mpss_m1: state=running ssr(c=0) rmtfs(r=3/4194304B,w=0) | hw.nx789j_ipa_stats: st=4\r\n"
+        "[1796601003800000000] kern.hakios_bb_efs.status: en=1 fsg_ro=1 wr=0 | hw.nx789j_gps_probe: loc=1(v2.0) lun5_touched=0\r\n"
+        "[1796601004200000000] hakios: cam3ad neon_kernels=11 daemon_cur_rss_kb=34259 daemon_svm_live_kb=0 (0 panics)\r\n"
+    )
 
     profiles: Dict[str, Any] = {}
     negative_guards: Dict[str, str] = {}
@@ -2356,6 +2489,7 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
                 "serial-mixed-com6-ansi",
                 "serial-single-slot-xnu",
                 "serial-v58-wave6-com6",
+                "serial-v58-wave7-com6",
             )
             if fixture_name in ("all", "serial-all")
             else (fixture_name,)
@@ -2468,6 +2602,29 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
             checks_passed += 1 if ok else 0
             checks_failed += 0 if ok else 1
 
+        if "serial-v58-wave7-com6" in want_profiles:
+            la = analyze_v10_boot_log(v58_wave7_com6_log, expect_outcome="any")
+            san = la.get("sanitization") or {}
+            mks = la.get("single_slot_markers", [])
+            ok = (
+                bool(la["ok"])
+                and la.get("dualboot_mode") == "single-slot-xnu-passthrough"
+                and la["current_panics_count"] == 0
+                and int(san.get("ansi_stripped", 0)) >= 5
+                and int(san.get("ctrl_stripped", 0)) >= 1
+                and "RedwoodMetal" in mks
+                and "kern.hakios_" in mks
+                and "cam3ad" in mks
+            )
+            if not ok:
+                errors.extend(f"[serial-v58-wave7-com6] {e}" for e in (la["errors"] or ["v58-wave7 COM6 replay assertion failed"]))
+            profiles["serial-v58-wave7-com6"] = {
+                "ok": ok,
+                "detail": "v58-wave7-COM6(gpu23-2292us+mpss/ipa/gps+cam3ad+0-panic)",
+            }
+            checks_passed += 1 if ok else 0
+            checks_failed += 0 if ok else 1
+
         if fixture_name == "all":
             bds_r = verify_bds_efi_binary(arts["bds_efi"])
             report["bds_efi_audit"] = bds_r
@@ -2503,6 +2660,8 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
                 ("neg_current_xnu_panic", direct_log + "== PANIC: fatal current session ==\n", "direct-android"),
                 ("neg_single_slot_xnu_panic", single_slot_xnu_log + "[00:04.200] panic(cpu 0 caller 0xfffffff0): single-slot fatal\r\n", "any"),
                 ("neg_v58_wave6_com6_serror", v58_wave6_com6_log + "[1796597718999000000] Kernel SError abort in single-slot session\r\n", "any"),
+                ("neg_v58_wave7_com6_panic", v58_wave7_com6_log + "[1796601009000000000] panic(cpu 2 caller 0xfffffff0): v58-wave7 fault\r\n", "any"),
+                ("neg_v58_wave7_com6_serror", v58_wave7_com6_log + "[1796601009100000000] Kernel SError abort in v58-wave7 session\r\n", "any"),
             )
             for gname, bad_txt, exp in serial_negs:
                 la_bad = analyze_v10_boot_log(bad_txt, expect_outcome=exp)
@@ -2589,6 +2748,62 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
                 negative_guards["neg_bundle_untracked_file"] = "MISSED"
                 checks_failed += 1
                 errors.append("[neg:neg_bundle_untracked_file] failed to catch untracked bundle file")
+
+            # 5. Multi-wave trend embedded in signed archive bundle + negative headroom regression guard
+            snap_with_img = {
+                **snap,
+                "image_audit": report.get("image_audit", {}),
+                "bds_efi_audit": report.get("bds_efi_audit", {}),
+            }
+            hist_w1 = tmp / "trend_w1.json"
+            hist_w2 = tmp / "trend_w2.json"
+            w1_obj = json.loads(json.dumps(snap_with_img))
+            w1_obj["wave_name"] = "fx-w14"
+            w1_obj["checks_passed"] = 22
+            w2_obj = json.loads(json.dumps(snap_with_img))
+            w2_obj["wave_name"] = "fx-w15"
+            w2_obj["checks_passed"] = 25
+            hist_w1.write_bytes((json.dumps(w1_obj, indent=2) + "\n").encode("utf-8"))
+            hist_w2.write_bytes((json.dumps(w2_obj, indent=2) + "\n").encode("utf-8"))
+            b_tr_dir = tmp / "all_bundle_trend"
+            export_dualboot_bundle(
+                snap_with_img,
+                b_tr_dir,
+                wave_name="fx-w16",
+                prev_json_path=hist_w2,
+                trend_history_paths=[hist_w1, hist_w2],
+            )
+            bv_tr = verify_dualboot_bundle(b_tr_dir, require_pass=True)
+            ok_tr_b = (
+                bool(bv_tr["overall_pass"])
+                and bv_tr["checks_passed"] == 7
+                and (b_tr_dir / "dualboot_trend.json").is_file()
+                and (b_tr_dir / "dualboot_trend.csv").is_file()
+                and (b_tr_dir / "dualboot_trend.html").is_file()
+                and (b_tr_dir / "dualboot_trend.md").is_file()
+            )
+            profiles["trend-multiwave-bundle"] = {
+                "ok": ok_tr_b,
+                "detail": f"3-wave trend+diff signed bundle 7/7 ({bv_tr['artifact_count']} artifacts)",
+            }
+            if ok_tr_b:
+                checks_passed += 1
+            else:
+                checks_failed += 1
+                errors.extend(f"[trend-bundle] {e}" for e in bv_tr["failures"])
+
+            bad_tr_cand = json.loads(json.dumps(snap_with_img))
+            bad_tr_cand["image_audit"]["bootshim"]["used_bytes"] = 4128
+            bad_tr_cand["image_audit"]["uefi_fd"]["free_tail_bytes"] = 65536
+            tr_neg = compute_dualboot_trend([("fx-w14", w1_obj), ("fx-w16-bad", bad_tr_cand)])
+            got_tr_codes = {r["code"] for r in tr_neg["regressions"]}
+            if tr_neg["regressed"] and {"TREND_BOOTSHIM_OVERFLOW", "TREND_FREE_TAIL_FLOOR"} <= got_tr_codes:
+                negative_guards["neg_trend_headroom_regression"] = "CAUGHT"
+                checks_passed += 1
+            else:
+                negative_guards["neg_trend_headroom_regression"] = "MISSED"
+                checks_failed += 1
+                errors.append(f"[neg:neg_trend_headroom_regression] expected headroom regressions, got {sorted(got_tr_codes)}")
 
     all_ok = (checks_failed == 0 and len(errors) == 0 and report["boot_b_intact"])
     report["ok"] = all_ok
@@ -2979,11 +3194,341 @@ def verify_bundle_checksums(bundle_dir: Path) -> Tuple[bool, List[str]]:
     return len(errors) == 0, errors
 
 
+def _derive_wave_label(path: Path, obj: Dict[str, Any], index: int) -> str:
+    """Derive a concise, stable wave label for multi-wave trend series."""
+    wn = str(obj.get("wave_name") or "").strip()
+    if wn:
+        return wn
+    stem = path.stem.strip()
+    if stem and stem not in ("verify_v10_offline", "dualboot_verdict", "verdict", "offline"):
+        return stem
+    for parent in path.parents:
+        nm = parent.name.strip()
+        if not nm or nm in ("out", "signed_bundle", "artifacts", "bundle"):
+            continue
+        m = re.search(r"(v\d+[-_]?w\d+|wave[-_]?\d+)", nm, re.IGNORECASE)
+        if m:
+            return m.group(1)
+        return nm
+    return f"wave-{index + 1}"
+
+
+def compute_dualboot_trend(
+    entries: List[Tuple[str, Dict[str, Any]]],
+    max_free_tail_drop: int = 262144,
+    min_free_tail_bytes: int = 131072,
+    max_bds_efi_growth: int = 131072,
+) -> Dict[str, Any]:
+    """Compute strictly read-only multi-wave DualBoot headroom, contract & safety trend (`nx789j.dualboot.trend.v1`)."""
+    points: List[Dict[str, Any]] = []
+    regressions: List[Dict[str, str]] = []
+    improvements: List[Dict[str, str]] = []
+
+    def add_reg(code: str, detail: str) -> None:
+        regressions.append({"code": code, "detail": detail})
+
+    def add_imp(code: str, detail: str) -> None:
+        improvements.append({"code": code, "detail": detail})
+
+    for label, obj in entries:
+        verdict = str(obj.get("verdict") or ("PASS" if obj.get("ok") else "FAIL")).upper()
+        ok = bool(obj.get("ok", verdict == "PASS")) and verdict == "PASS"
+        readonly = obj.get("readonly") is not False
+        sa = obj.get("safety_audit") if isinstance(obj.get("safety_audit"), dict) else {}
+        gpt = sa.get("gpt_single_trial_sim") if isinstance(sa.get("gpt_single_trial_sim"), dict) else {}
+        boot_b_intact = obj.get("boot_b_intact", gpt.get("boot_b_intact", True)) is not False
+        lun5_touched = bool(obj.get("lun5_touched", False))
+        retries = obj.get("boot_a_retries_armed", gpt.get("boot_a_retries_armed"))
+        img = obj.get("image_audit") if isinstance(obj.get("image_audit"), dict) else {}
+        bs = img.get("bootshim") if isinstance(img.get("bootshim"), dict) else {}
+        fd = img.get("uefi_fd") if isinstance(img.get("uefi_fd"), dict) else {}
+        bds = obj.get("bds_efi_audit") if isinstance(obj.get("bds_efi_audit"), dict) else {}
+        shim_b = bs.get("used_bytes") if isinstance(bs.get("used_bytes"), int) else None
+        free_tail = fd.get("free_tail_bytes") if isinstance(fd.get("free_tail_bytes"), int) else None
+        bds_b = bds.get("bytes") if isinstance(bds.get("bytes"), int) else None
+        abi_tag = str(bds.get("abi_tag")) if bds.get("abi_tag") else None
+        cp = obj.get("checks_passed")
+        if not isinstance(cp, int):
+            chks = obj.get("checks") if isinstance(obj.get("checks"), dict) else {}
+            if chks:
+                cp = sum(1 for v in chks.values() if v == "pass")
+            else:
+                cp = sum(
+                    1
+                    for k in ("image_audit", "safety_audit", "vendor_boot_a_audit", "handoff_audit", "bds_efi_audit", "log_audit")
+                    if isinstance(obj.get(k), dict) and obj[k].get("ok") is True
+                )
+        cf = obj.get("checks_failed")
+        if not isinstance(cf, int):
+            cf = 0 if ok else max(1, len(obj.get("errors") or []))
+        ng = obj.get("negative_guards") if isinstance(obj.get("negative_guards"), dict) else {}
+        points.append(
+            {
+                "wave": label,
+                "verdict": verdict,
+                "ok": ok,
+                "readonly": readonly,
+                "boot_b_intact": boot_b_intact,
+                "lun5_touched": lun5_touched,
+                "boot_a_retries_armed": int(retries) if retries is not None else None,
+                "bootshim_bytes": shim_b,
+                "bootshim_free_bytes": (PAGE_SIZE - shim_b) if shim_b is not None else None,
+                "uefi_fd_free_tail_bytes": free_tail,
+                "bds_efi_bytes": bds_b,
+                "abi_tag": abi_tag,
+                "checks_passed": int(cp),
+                "checks_failed": int(cf),
+                "negative_guards_caught": sum(1 for v in ng.values() if v == "CAUGHT"),
+                "negative_guards_total": len(ng),
+            }
+        )
+
+    if not points:
+        add_reg("TREND_EMPTY_INPUT", "no verdict JSON inputs provided for trend computation")
+    else:
+        for p in points:
+            if not p["readonly"]:
+                add_reg("TREND_READONLY_BREACH", f"wave={p['wave']} lost readonly=true")
+            if not p["boot_b_intact"]:
+                add_reg("TREND_BOOT_B_BREACH", f"wave={p['wave']} reported boot_b_intact=false")
+            if p["lun5_touched"]:
+                add_reg("TREND_LUN5_BREACH", f"wave={p['wave']} reported lun5_touched=true")
+            if p["boot_a_retries_armed"] is not None and p["boot_a_retries_armed"] != 1:
+                add_reg("TREND_SLOT_A_RETRIES_DRIFT", f"wave={p['wave']} boot_a_retries_armed={p['boot_a_retries_armed']} != 1")
+
+        last = points[-1]
+        if not last["ok"]:
+            add_reg("TREND_LATEST_VERDICT_FAIL", f"latest wave={last['wave']} verdict={last['verdict']}")
+        if last["bootshim_bytes"] is not None and (last["bootshim_bytes"] > PAGE_SIZE or last["bootshim_bytes"] <= 0):
+            add_reg("TREND_BOOTSHIM_OVERFLOW", f"latest wave={last['wave']} BootShim={last['bootshim_bytes']} B > 4096 B")
+        if last["uefi_fd_free_tail_bytes"] is not None and last["uefi_fd_free_tail_bytes"] < min_free_tail_bytes:
+            add_reg(
+                "TREND_FREE_TAIL_FLOOR",
+                f"latest wave={last['wave']} free_tail={last['uefi_fd_free_tail_bytes']} B < floor {min_free_tail_bytes} B",
+            )
+
+        tails = [p["uefi_fd_free_tail_bytes"] for p in points if p["uefi_fd_free_tail_bytes"] is not None]
+        if len(tails) >= 2:
+            drop = tails[0] - tails[-1]
+            if drop > max_free_tail_drop:
+                add_reg(
+                    "TREND_FREE_TAIL_CUMULATIVE_SHRINK",
+                    f"SILICIUM_UEFI.fd free_tail shrank {tails[0]:,} -> {tails[-1]:,} B (drop={drop:,} B > {max_free_tail_drop:,} B)",
+                )
+            elif drop < 0:
+                add_imp("TREND_FREE_TAIL_GREW", f"SILICIUM_UEFI.fd free_tail grew {tails[0]:,} -> {tails[-1]:,} B (+{-drop:,} B)")
+
+        bds_vals = [p["bds_efi_bytes"] for p in points if p["bds_efi_bytes"] is not None]
+        if len(bds_vals) >= 2:
+            bds_growth = bds_vals[-1] - bds_vals[0]
+            if bds_growth > max_bds_efi_growth:
+                add_reg(
+                    "TREND_BDS_EFI_BLOAT",
+                    f"BdsDxe.efi grew {bds_vals[0]:,} -> {bds_vals[-1]:,} B (+{bds_growth:,} B > {max_bds_efi_growth:,} B)",
+                )
+            elif bds_growth < 0:
+                add_imp("TREND_BDS_EFI_SHRANK", f"BdsDxe.efi shrank {bds_vals[0]:,} -> {bds_vals[-1]:,} B ({bds_growth:+d} B)")
+
+        shims = [p["bootshim_bytes"] for p in points if p["bootshim_bytes"] is not None]
+        if len(shims) >= 2 and shims[-1] < shims[0]:
+            add_imp("TREND_BOOTSHIM_SHRANK", f"BootShim shrank {shims[0]} -> {shims[-1]} B ({shims[-1] - shims[0]:+d} B)")
+
+        if len(points) >= 2 and points[-1]["checks_passed"] > points[0]["checks_passed"]:
+            add_imp(
+                "TREND_CHECKS_GREW",
+                f"checks_passed grew {points[0]['checks_passed']} -> {points[-1]['checks_passed']} (+{points[-1]['checks_passed'] - points[0]['checks_passed']})",
+            )
+
+    shims_all = [p["bootshim_bytes"] for p in points if p["bootshim_bytes"] is not None]
+    tails_all = [p["uefi_fd_free_tail_bytes"] for p in points if p["uefi_fd_free_tail_bytes"] is not None]
+    bds_all = [p["bds_efi_bytes"] for p in points if p["bds_efi_bytes"] is not None]
+    summary = {
+        "all_waves_pass": bool(points) and all(p["ok"] for p in points),
+        "all_safety_intact": bool(points) and all(p["readonly"] and p["boot_b_intact"] and not p["lun5_touched"] for p in points),
+        "max_bootshim_bytes_seen": max(shims_all) if shims_all else None,
+        "min_free_tail_bytes_seen": min(tails_all) if tails_all else None,
+        "bootshim_delta_bytes": (shims_all[-1] - shims_all[0]) if len(shims_all) >= 2 else 0 if len(shims_all) == 1 else None,
+        "free_tail_delta_bytes": (tails_all[-1] - tails_all[0]) if len(tails_all) >= 2 else 0 if len(tails_all) == 1 else None,
+        "bds_efi_delta_bytes": (bds_all[-1] - bds_all[0]) if len(bds_all) >= 2 else 0 if len(bds_all) == 1 else None,
+        "checks_passed_delta": (points[-1]["checks_passed"] - points[0]["checks_passed"]) if len(points) >= 2 else 0 if len(points) == 1 else None,
+        "latest_abi_tag": next((p["abi_tag"] for p in reversed(points) if p["abi_tag"]), None),
+    }
+    regressed = len(regressions) > 0
+    err_lines = [f"{r['code']}: {r['detail']}" for r in regressions]
+    return {
+        "schema": TREND_SCHEMA,
+        "readonly": True,
+        "mode": "trend",
+        "ok": not regressed,
+        "verdict": "FAIL" if regressed else "PASS",
+        "regressed": regressed,
+        "boot_b_intact": bool(points) and all(p["boot_b_intact"] for p in points),
+        "lun5_touched": any(p["lun5_touched"] for p in points),
+        "wave_count": len(points),
+        "waves": [p["wave"] for p in points],
+        "summary": summary,
+        "points": points,
+        "regressions": regressions,
+        "improvements": improvements,
+        "checks_passed": 0 if regressed else max(1, len(points) + len(improvements)),
+        "checks_failed": len(regressions),
+        "errors": err_lines,
+        "failures": list(err_lines),
+    }
+
+
+def render_trend_csv(trend: Dict[str, Any]) -> str:
+    """Render pure-LF CSV table for multi-wave DualBoot evolution trend."""
+    cols = [
+        "wave",
+        "verdict",
+        "bootshim_bytes",
+        "bootshim_free_bytes",
+        "uefi_fd_free_tail_bytes",
+        "bds_efi_bytes",
+        "abi_tag",
+        "checks_passed",
+        "checks_failed",
+        "boot_b_intact",
+        "lun5_touched",
+    ]
+    rows = [",".join(cols)]
+    for p in trend.get("points", []):
+        vals = []
+        for c in cols:
+            v = p.get(c)
+            s = "" if v is None else str(v)
+            if any(ch in s for ch in (",", '"', "\n", "\r")):
+                s = '"' + s.replace('"', '""') + '"'
+            vals.append(s)
+        rows.append(",".join(vals))
+    return ("\n".join(rows) + "\n").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def render_trend_markdown(trend: Dict[str, Any]) -> str:
+    """Render concise pure-LF GFM Markdown summary for `--trend`."""
+    s = trend.get("summary") or {}
+    lines: List[str] = [
+        "# NX789J DualBoot v10 Multi-Wave Evolution Trend",
+        "",
+        f"- **Verdict**: **{trend['verdict']}** | **Schema**: `{trend['schema']}` | **Waves**: `{trend['wave_count']}` | **All Safe**: `{s.get('all_safety_intact')}` | **Latest ABI**: `{s.get('latest_abi_tag') or 'n/a'}`",
+        f"- **Deltas (First -> Latest)**: BootShim `{s.get('bootshim_delta_bytes')}` B | FD free_tail `{s.get('free_tail_delta_bytes')}` B | BdsDxe `{s.get('bds_efi_delta_bytes')}` B | checks `{s.get('checks_passed_delta')}`",
+        "",
+        "| Wave | Verdict | BootShim (B) | FD Free Tail (B) | BdsDxe (B) | ABI | Checks | Safe |",
+        "| --- | :---: | ---: | ---: | ---: | --- | ---: | :---: |",
+    ]
+    for p in trend.get("points", []):
+        safe_s = "OK" if (p["readonly"] and p["boot_b_intact"] and not p["lun5_touched"]) else "BREACH"
+        lines.append(
+            f"| `{str(p['wave']).replace('|', '/')}` | **{p['verdict']}** | "
+            f"{_fmt_val(p['bootshim_bytes'])} | {_fmt_val(p['uefi_fd_free_tail_bytes'])} | "
+            f"{_fmt_val(p['bds_efi_bytes'])} | `{p['abi_tag'] or '-'}` | "
+            f"{p['checks_passed']}/{p['checks_passed'] + p['checks_failed']} | {safe_s} |"
+        )
+    if trend.get("improvements"):
+        lines.extend(["", "## Improvements", ""])
+        for imp in trend["improvements"]:
+            lines.append(f"- `{imp['code']}`: {imp['detail']}")
+    if trend.get("regressions"):
+        lines.extend(["", "## Regressions", ""])
+        for reg in trend["regressions"]:
+            lines.append(f"- **`{reg['code']}`**: {reg['detail']}")
+    return ("\n".join(lines).rstrip("\n") + "\n").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def render_trend_html(trend: Dict[str, Any]) -> str:
+    """Render zero-CDN, pure-LF, XSS-safe single-file HTML5 + inline SVG trend report."""
+    ok = bool(trend.get("ok", False))
+    cls = "pass" if ok else "fail"
+    pts = trend.get("points") or []
+    s = trend.get("summary") or {}
+
+    def _polyline(vals: List[Optional[int]], x0: float, y0: float, w: float, h: float, lo: float, hi: float) -> Tuple[str, str]:
+        valid = [(i, v) for i, v in enumerate(vals) if isinstance(v, int)]
+        if not valid:
+            return "", ""
+        n = max(1, len(vals) - 1)
+        span = max(1.0, hi - lo)
+        coords: List[str] = []
+        dots: List[str] = []
+        for idx, v in valid:
+            x = x0 + (w * idx / n) if len(vals) > 1 else x0 + w / 2.0
+            frac = max(0.0, min(1.0, (float(v) - lo) / span))
+            y = y0 + h - frac * h
+            coords.append(f"{x:.1f},{y:.1f}")
+            dots.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.5" fill="#8ad899"/>')
+        return " ".join(coords), "".join(dots)
+
+    shim_vals = [p.get("bootshim_bytes") for p in pts]
+    tail_vals = [p.get("uefi_fd_free_tail_bytes") for p in pts]
+    p_shim, d_shim = _polyline(shim_vals, 24, 34, 370, 90, 0.0, float(PAGE_SIZE))
+    p_tail, d_tail = _polyline(tail_vals, 464, 34, 370, 90, 0.0, float(FD_SIZE))
+
+    svg = (
+        '<svg viewBox="0 0 860 148" width="100%" role="img" aria-label="DualBoot Multi-Wave Headroom Trend">'
+        '<text x="24" y="20" fill="#94a3b8" font-size="12" font-family="monospace">BootShim Bytes (budget 4096 B)</text>'
+        '<rect x="24" y="34" width="370" height="90" rx="6" fill="#0f172a" stroke="#1e293b"/>'
+        + (f'<polyline fill="none" stroke="#64b5f6" stroke-width="2.5" points="{p_shim}"/>{d_shim}' if p_shim else "")
+        + '<text x="464" y="20" fill="#94a3b8" font-size="12" font-family="monospace">SILICIUM_UEFI.fd Free Tail (of 3 MiB)</text>'
+        '<rect x="464" y="34" width="370" height="90" rx="6" fill="#0f172a" stroke="#1e293b"/>'
+        + (f'<polyline fill="none" stroke="#8ad899" stroke-width="2.5" points="{p_tail}"/>{d_tail}' if p_tail else "")
+        + f'<text x="24" y="140" fill="#94a3b8" font-size="11" font-family="monospace">waves={len(pts)} | max_shim={_esc(_fmt_val(s.get("max_bootshim_bytes_seen"), " B"))}</text>'
+        + f'<text x="464" y="140" fill="#94a3b8" font-size="11" font-family="monospace">min_free_tail={_esc(_fmt_val(s.get("min_free_tail_bytes_seen"), " B"))}</text>'
+        "</svg>"
+    )
+
+    rows = "".join(
+        f"<tr><td><code>{_esc(p['wave'])}</code></td>"
+        f"<td class=\"{'ok' if p['ok'] else 'bad'}\">{_esc(p['verdict'])}</td>"
+        f"<td><code>{_esc(_fmt_val(p['bootshim_bytes'], ' B'))}</code></td>"
+        f"<td><code>{_esc(_fmt_val(p['uefi_fd_free_tail_bytes'], ' B'))}</code></td>"
+        f"<td><code>{_esc(_fmt_val(p['bds_efi_bytes'], ' B'))}</code></td>"
+        f"<td><code>{_esc(p['abi_tag'] or '-')}</code></td>"
+        f"<td><code>{_esc(p['checks_passed'])}/{_esc(p['checks_passed'] + p['checks_failed'])}</code></td></tr>"
+        for p in pts
+    )
+    reg_html = ""
+    if trend.get("regressions"):
+        items = "".join(
+            f"<li><code>{_esc(r['code'])}</code>: {_esc(r['detail'])}</li>" for r in trend["regressions"]
+        )
+        reg_html = f'<section class="card badcard"><h2>Regressions</h2><ul>{items}</ul></section>\n'
+    out = (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
+        f"<title>NX789J DualBoot Multi-Wave Trend - {_esc(trend.get('verdict', 'FAIL'))}</title>\n"
+        "<style>\n"
+        "body{margin:0;padding:24px;background:#0b0f14;color:#e5e7eb;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.45;}\n"
+        ".wrap{max-width:980px;margin:0 auto;}\n"
+        ".hdr{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;padding:18px 22px;border-radius:16px;background:#131a23;border:1px solid #263242;margin-bottom:18px;}\n"
+        ".hdr h1{margin:0;font-size:20px;}.meta{font-family:monospace;font-size:12px;color:#94a3b8;margin-top:4px;}\n"
+        ".badge{padding:8px 16px;border-radius:999px;font-family:monospace;font-weight:700;font-size:13px;}\n"
+        ".badge.pass{background:#132b1c;color:#8ad899;border:1px solid #8ad899;}\n"
+        ".badge.fail{background:#3a1417;color:#ff8a80;border:1px solid #ff6b62;}\n"
+        ".card{background:#131a23;border:1px solid #263242;border-radius:16px;padding:16px 20px;margin-bottom:16px;}\n"
+        ".badcard{border-color:#ff6b62;}\n"
+        "table{width:100%;border-collapse:collapse;font-size:13px;}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #1e293b;}\n"
+        "th{color:#94a3b8;}code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#e2e8f0;}\n"
+        ".ok{color:#8ad899;font-weight:700;}.bad{color:#ff8a80;font-weight:700;}\n"
+        "</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
+        f'<header class="hdr"><div><h1>NX789J DualBoot v10 Multi-Wave Evolution Trend</h1>'
+        f'<div class="meta">schema={_esc(trend.get("schema", TREND_SCHEMA))} &middot; waves={_esc(trend.get("wave_count", 0))} &middot; READ-ONLY</div></div>'
+        f'<div class="badge {cls}">{_esc(trend.get("verdict", "FAIL"))}</div></header>\n'
+        f'<section class="card">{svg}</section>\n'
+        f'<section class="card"><table><thead><tr><th>Wave</th><th>Verdict</th><th>BootShim</th><th>FD Free Tail</th><th>BdsDxe</th><th>ABI</th><th>Checks</th></tr></thead><tbody>{rows}</tbody></table></section>\n'
+        f"{reg_html}"
+        "</div>\n</body>\n</html>\n"
+    )
+    return out.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def export_dualboot_bundle(
     report: Dict[str, Any],
     bundle_dir: Path,
     wave_name: Optional[str] = None,
     prev_json_path: Optional[Path] = None,
+    trend_history_paths: Optional[List[Path]] = None,
     max_free_tail_drop: int = 262144,
     min_free_tail_bytes: int = 131072,
     allow_stock_change: bool = False,
@@ -2997,8 +3542,16 @@ def export_dualboot_bundle(
     verdict_obj["wave_name"] = wave_id
 
     is_diff = verdict_obj.get("schema") == DIFF_SCHEMA
-    html_str = render_diff_html_report(verdict_obj) if is_diff else render_preflight_html_report(verdict_obj)
-    md_str = render_diff_markdown_report(verdict_obj) if is_diff else render_preflight_markdown_report(verdict_obj)
+    is_trend = verdict_obj.get("schema") == TREND_SCHEMA
+    if is_diff:
+        html_str = render_diff_html_report(verdict_obj)
+        md_str = render_diff_markdown_report(verdict_obj)
+    elif is_trend:
+        html_str = render_trend_html(verdict_obj)
+        md_str = render_trend_markdown(verdict_obj)
+    else:
+        html_str = render_preflight_html_report(verdict_obj)
+        md_str = render_preflight_markdown_report(verdict_obj)
     json_str = (json.dumps(verdict_obj, indent=2, ensure_ascii=False) + "\n").replace("\r\n", "\n").replace("\r", "\n")
 
     (bundle_dir / "dualboot_verdict.json").write_bytes(json_str.encode("utf-8"))
@@ -3008,7 +3561,7 @@ def export_dualboot_bundle(
     # Remove stale diff artifacts on idempotent reruns when --prev-verdict is not supplied
     diff_obj: Optional[Dict[str, Any]] = None
     prev_label: Optional[str] = None
-    if prev_json_path is not None and not is_diff:
+    if prev_json_path is not None and not is_diff and not is_trend:
         if not prev_json_path.is_file():
             raise FileNotFoundError(f"Missing --prev-verdict JSON file: {prev_json_path}")
         prev_obj = json.loads(prev_json_path.read_text(encoding="utf-8"))
@@ -3032,13 +3585,46 @@ def export_dualboot_bundle(
             if sp.is_file():
                 sp.unlink()
 
+    # Optional embedded multi-wave trend (or standalone CSV when exporting a TREND_SCHEMA report)
+    trend_obj: Optional[Dict[str, Any]] = None
+    if is_trend:
+        (bundle_dir / "dualboot_trend.csv").write_bytes(render_trend_csv(verdict_obj).encode("utf-8"))
+        for stale in ("dualboot_trend.json", "dualboot_trend.html", "dualboot_trend.md"):
+            sp = bundle_dir / stale
+            if sp.is_file():
+                sp.unlink()
+    elif trend_history_paths and not is_diff:
+        trend_entries: List[Tuple[str, Dict[str, Any]]] = []
+        for idx, hp in enumerate(trend_history_paths):
+            if not hp.is_file():
+                raise FileNotFoundError(f"Missing --trend-history JSON file: {hp}")
+            hobj = json.loads(hp.read_text(encoding="utf-8"))
+            trend_entries.append((_derive_wave_label(hp, hobj, idx), hobj))
+        trend_entries.append((wave_id, verdict_obj))
+        trend_obj = compute_dualboot_trend(
+            trend_entries,
+            max_free_tail_drop=max_free_tail_drop,
+            min_free_tail_bytes=min_free_tail_bytes,
+        )
+        t_json_s = (json.dumps(trend_obj, indent=2, ensure_ascii=False) + "\n").replace("\r\n", "\n").replace("\r", "\n")
+        (bundle_dir / "dualboot_trend.json").write_bytes(t_json_s.encode("utf-8"))
+        (bundle_dir / "dualboot_trend.csv").write_bytes(render_trend_csv(trend_obj).encode("utf-8"))
+        (bundle_dir / "dualboot_trend.html").write_bytes(render_trend_html(trend_obj).encode("utf-8"))
+        (bundle_dir / "dualboot_trend.md").write_bytes(render_trend_markdown(trend_obj).encode("utf-8"))
+    else:
+        for stale in ("dualboot_trend.json", "dualboot_trend.csv", "dualboot_trend.html", "dualboot_trend.md"):
+            sp = bundle_dir / stale
+            if sp.is_file():
+                sp.unlink()
+
     boot_b_intact = verdict_obj.get("boot_b_intact") is not False
     lun5_clean = verdict_obj.get("lun5_touched") is not True
     ro_ok = verdict_obj.get("readonly") is True
     safety_ok = boot_b_intact and lun5_clean and ro_ok
     verdict_ok = bool(verdict_obj.get("ok", False)) and str(verdict_obj.get("verdict", "")).upper() == "PASS"
     diff_ok = (diff_obj is None) or bool(diff_obj.get("ok", False))
-    overall_pass = verdict_ok and diff_ok and safety_ok
+    trend_ok = (trend_obj is None) or bool(trend_obj.get("ok", False))
+    overall_pass = verdict_ok and diff_ok and trend_ok and safety_ok
 
     artifacts: List[Dict[str, Any]] = []
     for fp in sorted(bundle_dir.rglob("*")):
@@ -3058,6 +3644,8 @@ def export_dualboot_bundle(
         "verdict_schema": verdict_obj.get("schema"),
         "verdict_status": verdict_obj.get("verdict"),
         "diff_verdict": diff_obj.get("verdict") if diff_obj is not None else None,
+        "trend_verdict": trend_obj.get("verdict") if trend_obj is not None else None,
+        "trend_wave_count": trend_obj.get("wave_count") if trend_obj is not None else None,
         "safety_invariants_ok": safety_ok,
         "boot_b_intact": boot_b_intact,
         "lun5_touched": not lun5_clean,
@@ -3210,10 +3798,12 @@ def verify_dualboot_bundle(
 
     # 6. Core JSON contracts parseable, readonly=true, boot_b_intact!=false, lun5_touched!=true
     json_issues: List[str] = []
-    valid_verdict_schemas = {VERIFY_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA}
+    valid_verdict_schemas = {VERIFY_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA, TREND_SCHEMA}
     json_targets: List[Tuple[str, set]] = [("dualboot_verdict.json", valid_verdict_schemas)]
     if (bundle_dir / "dualboot_diff.json").is_file():
         json_targets.append(("dualboot_diff.json", {DIFF_SCHEMA}))
+    if (bundle_dir / "dualboot_trend.json").is_file():
+        json_targets.append(("dualboot_trend.json", {TREND_SCHEMA}))
     for fname, allowed_schemas in json_targets:
         fp = bundle_dir / fname
         if not fp.is_file():
@@ -3407,7 +3997,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--offline-fixture",
         choices=OFFLINE_FIXTURE_CHOICES,
         default=None,
-        help="Run self-contained zero-device fixture matrix (all|direct-android|ios|panic-badge|serial-all|diff-all|bundle-all)",
+        help="Run self-contained zero-device fixture matrix (all|direct-android|ios|panic-badge|serial-all|diff-all|bundle-all|trend-all)",
     )
     ap.add_argument(
         "--export-bundle",
@@ -3425,6 +4015,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         type=Path,
         default=None,
         help="Optional prior verdict JSON for automatic cross-wave dualboot_diff.{json,html,md} inside --export-bundle",
+    )
+    ap.add_argument(
+        "--trend-history",
+        nargs="+",
+        metavar="HIST_JSON",
+        type=Path,
+        default=None,
+        help="Optional chronological prior verdict JSONs to embed multi-wave dualboot_trend.{json,csv,html,md} inside --export-bundle",
+    )
+    ap.add_argument(
+        "--trend",
+        nargs="+",
+        metavar="WAVE_JSON",
+        type=Path,
+        default=None,
+        help="Compute read-only multi-wave headroom & safety evolution trend across chronological verdict JSONs (nx789j.dualboot.trend.v1; RC=2 on regression)",
     )
     ap.add_argument(
         "--verify-bundle",
@@ -3466,6 +4072,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     ap.add_argument("--json", action="store_true", help="Emit JSON verdict to stdout (fleet_dashboard CI compatible)")
     ap.add_argument("--json-out", type=Path, default=None, help="Write structured JSON verdict report to path")
+    ap.add_argument(
+        "--report-csv",
+        type=Path,
+        default=None,
+        help="Write pure-LF CSV summary table (supported with --trend)",
+    )
     ap.add_argument(
         "--report-html",
         type=Path,
@@ -3511,6 +4123,48 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.export_bundle is not None and args.live:
         raise SystemExit("Refusing --export-bundle together with --live (signed archive bundles are offline read-only).")
+
+    if args.trend is not None:
+        if args.live:
+            raise SystemExit("Refusing --trend together with --live.")
+        entries: List[Tuple[str, Dict[str, Any]]] = []
+        for idx, wp in enumerate(args.trend):
+            if not wp.is_file():
+                raise SystemExit(f"Missing --trend JSON file: {wp}")
+            obj = json.loads(wp.read_text(encoding="utf-8"))
+            entries.append((_derive_wave_label(wp, obj, idx), obj))
+        trend = compute_dualboot_trend(
+            entries,
+            max_free_tail_drop=args.max_free_tail_drop,
+            min_free_tail_bytes=args.min_free_tail_bytes,
+        )
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_bytes((json.dumps(trend, indent=2) + "\n").encode("utf-8"))
+        if args.report_csv is not None:
+            args.report_csv.parent.mkdir(parents=True, exist_ok=True)
+            args.report_csv.write_bytes(render_trend_csv(trend).encode("utf-8"))
+        if args.report_html is not None:
+            args.report_html.parent.mkdir(parents=True, exist_ok=True)
+            args.report_html.write_bytes(render_trend_html(trend).encode("utf-8"))
+        if args.report_md is not None:
+            args.report_md.parent.mkdir(parents=True, exist_ok=True)
+            args.report_md.write_bytes(render_trend_markdown(trend).encode("utf-8"))
+        if args.export_bundle is not None:
+            export_dualboot_bundle(trend, args.export_bundle.resolve(), wave_name=args.wave_name)
+        if args.json:
+            print(json.dumps(trend, indent=2), flush=True)
+        elif trend["regressed"]:
+            print(json.dumps(trend, indent=2), file=sys.stderr)
+            print("VERIFY_V10_TREND_REGRESSION", file=sys.stderr)
+        else:
+            print(
+                f"[verify-v10] trend PASS "
+                f"(schema={TREND_SCHEMA}, waves={trend['wave_count']}, regressions=0, improvements={len(trend['improvements'])})",
+                flush=True,
+            )
+            print("VERIFY_V10_TREND_PASS", flush=True)
+        return 2 if trend["regressed"] else 0
 
     if args.compare_preflight is not None:
         if args.live:
@@ -3573,6 +4227,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.export_bundle.resolve(),
                 wave_name=args.wave_name,
                 prev_json_path=args.prev_verdict.resolve() if args.prev_verdict else None,
+                trend_history_paths=[p.resolve() for p in args.trend_history] if args.trend_history else None,
                 max_free_tail_drop=args.max_free_tail_drop,
                 min_free_tail_bytes=args.min_free_tail_bytes,
                 allow_stock_change=args.allow_stock_change,
@@ -3711,6 +4366,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.export_bundle.resolve(),
                 wave_name=args.wave_name,
                 prev_json_path=args.prev_verdict.resolve() if args.prev_verdict else None,
+                trend_history_paths=[p.resolve() for p in args.trend_history] if args.trend_history else None,
                 max_free_tail_drop=args.max_free_tail_drop,
                 min_free_tail_bytes=args.min_free_tail_bytes,
                 allow_stock_change=args.allow_stock_change,
