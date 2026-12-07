@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-write readonly live, time-series, COM6 serial & diff verifier for NX789J Cellular Baseband (Wave 6-12).
+"""Zero-write readonly live, time-series, COM6 serial, diff, signed bundle & trend verifier for NX789J Cellular Baseband (Wave 6-15).
 
 Strictly READ-ONLY: NEVER writes any sysctl, NEVER touches LUN 5 (/dev/block/sdf),
 boot_b/vendor_boot_b, or flashes/reboots the device. Zero PII (enforces strict
@@ -13,13 +13,15 @@ Validates:
   - Multi-sample time-series invariants (nx789j.baseband.series.v1)
   - COM6 boot & dataplane serial log replay audit (nx789j.baseband.serial.v1)
   - Cross-wave regression comparator --compare BASE CUR (nx789j.baseband.diff.v1)
-  - Real scripts/host/hot.py transport (raw-bytes OP_SYSCTL + run /var/jb/usr/bin/sh -c PATH fallback)
+  - Self-contained tamper-evident bundles --export-bundle/--verify-bundle & bundle-all CI (nx789j.baseband.bundle_verify.v1)
+  - Multi-wave read-only evolution ledger --trend & trend-all (nx789j.baseband.trend.v1)
+  - Real scripts/host/hot.py transport (raw-bytes OP_SYSCTL + run /var/jb/usr/bin/sh -c PATH fallback + --com7-retries)
   - Zero-dependency offline HTML (--report-html) & Markdown (--report-md) morning diagnostic
     dashboards with inline SVG charts, strict html.escape XSS safety & pure LF.
 
 Exit codes:
   0 = PASS (all invariants & requested profile satisfied)
-  2 = FAIL (schema, safety, zero-PII, series, serial, diff regression, or profile violation)
+  2 = FAIL (schema, safety, zero-PII, series, serial, diff/trend regression, tamper, or profile violation)
 """
 from __future__ import annotations
 
@@ -29,9 +31,11 @@ import html
 import json
 import re
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -42,6 +46,7 @@ SERIAL_SCHEMA = "nx789j.baseband.serial.v1"
 DIFF_SCHEMA = "nx789j.baseband.diff.v1"
 BUNDLE_SCHEMA = "nx789j.baseband.bundle.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.baseband.bundle_verify.v1"
+TREND_SCHEMA = "nx789j.baseband.trend.v1"
 
 DEFAULT_HOT_PY = "scripts/host/hot.py"
 READONLY_PATH_EXPORT = (
@@ -1457,6 +1462,8 @@ def compare_verdicts(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, An
         regressions.append(f"diff_verdict_regressed({base_status}->{cand_status})")
     elif cand_status != "PASS":
         regressions.append(f"diff_candidate_not_passing(status={cand_status})")
+    elif base_status != "PASS" and cand_status == "PASS":
+        improvements.append(f"verdict_recovered({base_status}->{cand_status})")
 
     def add_metric(
         name: str,
@@ -1480,6 +1487,14 @@ def compare_verdicts(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, An
     if base_schema == cand_schema and base_schema in (VERIFY_SCHEMA, SERIES_SCHEMA):
         bm = _extract_ipa_metrics(base)
         cm = _extract_ipa_metrics(cand)
+        b_core = (base.get("latest") if base_schema == SERIES_SCHEMA else base).get("ipa", {}).get("core", {})
+        c_core = (cand.get("latest") if cand_schema == SERIES_SCHEMA else cand).get("ipa", {}).get("core", {})
+        b_st = int(b_core.get("state", -1)) if isinstance(b_core, dict) else -1
+        c_st = int(c_core.get("state", -1)) if isinstance(c_core, dict) else -1
+        if b_st >= 0 and b_st != 4 and c_st == 4:
+            improvements.append(
+                f"ipa_state_recovered(st={b_st}:{IPA_STATE_NAMES.get(b_st, 'UNKNOWN')}->st=4:DATA_READY)"
+            )
 
         # 1. UL doorbell coalescing savings
         ul_reg = (bm["ul_batches"] > 0 and cm["ul_batches"] == 0) or (
@@ -1638,6 +1653,251 @@ def _render_diff_svg(metrics: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _extract_wave_row(label: str, obj: dict[str, Any]) -> dict[str, Any]:
+    schema = str(obj.get("schema") or "")
+    status = str(obj.get("status") or obj.get("verdict") or "FAIL").upper()
+    readonly_ok = obj.get("readonly") is not False
+    lun5_touched = bool(obj.get("lun5_touched", False))
+    zero_pii_ok = obj.get("zero_pii_ok") is not False
+    safety_ok = readonly_ok and (not lun5_touched) and zero_pii_ok
+
+    src = obj.get("latest") if schema == SERIES_SCHEMA and isinstance(obj.get("latest"), dict) else obj
+    ipa = src.get("ipa", {}) if isinstance(src.get("ipa"), dict) else {}
+    core = ipa.get("core", {}) if isinstance(ipa.get("core"), dict) else {}
+    m = _extract_ipa_metrics(obj)
+    ipa_st = int(core.get("state", -1))
+    tier = str(src.get("diagnostic_tier") or obj.get("diagnostic_tier") or "UNKNOWN")
+    return {
+        "wave": label,
+        "schema": schema,
+        "status": status,
+        "diagnostic_tier": tier,
+        "ipa_state": ipa_st,
+        "ipa_state_name": IPA_STATE_NAMES.get(ipa_st, "UNKNOWN") if ipa_st >= 0 else "UNKNOWN",
+        "tx_pkts": m["tx_pkts"],
+        "rx_pkts": m["rx_pkts"],
+        "rx_cache_hit_pct": m["rx_cache_hit_pct"],
+        "rx_multi_batch_pct": m["rx_multi_batch_pct"],
+        "ul_batches": m["ul_batches"],
+        "ul_db_saved": m["ul_db_saved"],
+        "ul_db_save_pct": m["ul_db_save_pct"],
+        "volte_imm": m["volte_imm"],
+        "pdp1_wake_lat_max_ms": m["pdp1_wake_lat_max_ms"],
+        "pdp1_gap_max_ms": m["pdp1_gap_max_ms"],
+        "pdp1_gaps_gt60ms": m["pdp1_gaps_gt60ms"],
+        "gsi_irq_storm": m["gsi_irq_storm"],
+        "gsi_err_log": m["gsi_err_log"],
+        "readonly": readonly_ok,
+        "lun5_touched": lun5_touched,
+        "zero_pii_ok": zero_pii_ok,
+        "safety_ok": safety_ok,
+    }
+
+
+def evaluate_trend(
+    wave_entries: list[tuple[str, dict[str, Any]]],
+    *,
+    max_ul_sav_drop_pct: float = 15.0,
+) -> dict[str, Any]:
+    """Read-only multi-wave baseband evolution ledger (`nx789j.baseband.trend.v1`)."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    rows: list[dict[str, Any]] = []
+    transitions: list[dict[str, Any]] = []
+
+    if len(wave_entries) < 2:
+        errors.append(f"trend_requires_at_least_2_waves(got={len(wave_entries)})")
+
+    readonly_all = True
+    lun5_any = False
+    pii_all = True
+
+    for label, obj in wave_entries:
+        if not isinstance(obj, dict):
+            errors.append(f"trend_wave_not_dict({label})")
+            continue
+        sch = str(obj.get("schema") or "")
+        if sch not in (VERIFY_SCHEMA, SERIES_SCHEMA):
+            errors.append(f"trend_unsupported_schema({label}:{sch})")
+            continue
+        row = _extract_wave_row(label, obj)
+        rows.append(row)
+        if not row["readonly"]:
+            readonly_all = False
+            errors.append(f"trend_non_readonly({label})")
+        if row["lun5_touched"]:
+            lun5_any = True
+            errors.append(f"trend_lun5_touched({label})")
+        if not row["zero_pii_ok"]:
+            pii_all = False
+            errors.append(f"trend_pii_leak({label})")
+
+    recovered_cnt = 0
+    improved_cnt = 0
+    regressed_cnt = 0
+
+    for i in range(1, len(rows)):
+        prev = rows[i - 1]
+        cur = rows[i]
+        step_regs: list[str] = []
+        step_imps: list[str] = []
+
+        if prev["status"] == "PASS" and cur["status"] != "PASS":
+            step_regs.append(f"status_regressed({prev['status']}->{cur['status']})")
+        elif prev["status"] != "PASS" and cur["status"] == "PASS":
+            step_imps.append(f"recovered({prev['ipa_state_name']}->{cur['ipa_state_name']})")
+
+        if cur["gsi_irq_storm"] > 0:
+            step_regs.append(f"gsi_storm(cnt={cur['gsi_irq_storm']})")
+        if cur["gsi_err_log"] != 0:
+            step_regs.append(f"gsi_err_log(0x{cur['gsi_err_log']:x})")
+        if cur["pdp1_gaps_gt60ms"] > prev["pdp1_gaps_gt60ms"]:
+            step_regs.append(f"volte_g60_increased({prev['pdp1_gaps_gt60ms']}->{cur['pdp1_gaps_gt60ms']})")
+        if cur["pdp1_wake_lat_max_ms"] > prev["pdp1_wake_lat_max_ms"] + 20:
+            step_regs.append(f"wake_lat_regressed({prev['pdp1_wake_lat_max_ms']}->{cur['pdp1_wake_lat_max_ms']}ms)")
+        if prev["ul_batches"] > 0 and cur["ul_batches"] > 0 and cur["ul_db_save_pct"] < prev["ul_db_save_pct"] - max_ul_sav_drop_pct:
+            step_regs.append(f"ul_sav_dropped({prev['ul_db_save_pct']}%->{cur['ul_db_save_pct']}%)")
+        if cur["rx_cache_hit_pct"] < prev["rx_cache_hit_pct"] - 5.0 and prev["rx_pkts"] > 0 and cur["rx_pkts"] > 0:
+            step_regs.append(f"rx_cache_dropped({prev['rx_cache_hit_pct']}%->{cur['rx_cache_hit_pct']}%)")
+
+        if cur["rx_multi_batch_pct"] >= prev["rx_multi_batch_pct"] + 3.0 and not step_regs:
+            step_imps.append(f"rx_batch({prev['rx_multi_batch_pct']}%->{cur['rx_multi_batch_pct']}%)")
+        if cur["ul_db_save_pct"] >= prev["ul_db_save_pct"] + 2.0 and not step_regs:
+            step_imps.append(f"ul_sav({prev['ul_db_save_pct']}%->{cur['ul_db_save_pct']}%)")
+        if prev["pdp1_wake_lat_max_ms"] > 0 and cur["pdp1_wake_lat_max_ms"] <= prev["pdp1_wake_lat_max_ms"] - 2 and not step_regs:
+            step_imps.append(f"wake_lat({prev['pdp1_wake_lat_max_ms']}->{cur['pdp1_wake_lat_max_ms']}ms)")
+
+        if step_regs:
+            outcome = "REGRESSED"
+            regressed_cnt += 1
+            errors.extend(f"{prev['wave']}->{cur['wave']}:{r}" for r in step_regs)
+        elif prev["status"] != "PASS" and cur["status"] == "PASS":
+            outcome = "RECOVERED"
+            recovered_cnt += 1
+        elif step_imps:
+            outcome = "IMPROVED"
+            improved_cnt += 1
+        else:
+            outcome = "STABLE"
+
+        transitions.append(
+            {
+                "from": prev["wave"],
+                "to": cur["wave"],
+                "outcome": outcome,
+                "improvements": step_imps,
+                "regressions": step_regs,
+            }
+        )
+
+    if rows and rows[-1]["status"] != "PASS":
+        errors.append(f"trend_latest_wave_not_passing({rows[-1]['wave']}:{rows[-1]['status']})")
+
+    overall_pass = len(errors) == 0 and len(rows) >= 2
+    if not overall_pass:
+        trajectory = "REGRESSED" if regressed_cnt > 0 else "FAIL"
+    elif recovered_cnt > 0 or improved_cnt > 0:
+        trajectory = "IMPROVED"
+    else:
+        trajectory = "STABLE"
+
+    return {
+        "schema": TREND_SCHEMA,
+        "mode": "trend",
+        "status": "PASS" if overall_pass else "FAIL",
+        "verdict": "PASS" if overall_pass else trajectory,
+        "trajectory": trajectory,
+        "overall_pass": overall_pass,
+        "readonly": readonly_all,
+        "lun5_touched": lun5_any,
+        "zero_pii_ok": pii_all,
+        "wave_count": len(rows),
+        "recovered_steps": recovered_cnt,
+        "improved_steps": improved_cnt,
+        "regressed_steps": regressed_cnt,
+        "waves": rows,
+        "transitions": transitions,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def load_trend_inputs(paths: list[Path]) -> list[tuple[str, dict[str, Any]]]:
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for p in paths:
+        if p.is_dir():
+            cand = None
+            for nm in ("baseband_verdict.json", "baseband_series.json"):
+                if (p / nm).is_file():
+                    cand = p / nm
+                    break
+            if cand is None:
+                continue
+            obj = json.loads(cand.read_text(encoding="utf-8"))
+            label = p.name
+            man = p / "bundle_manifest.json"
+            if man.is_file():
+                try:
+                    w = json.loads(man.read_text(encoding="utf-8")).get("wave_name")
+                    if w:
+                        label = str(w)
+                except Exception:
+                    pass
+            entries.append((label, obj))
+        elif p.is_file():
+            obj = json.loads(p.read_text(encoding="utf-8"))
+            label = str(obj.get("wave_name") or p.stem)
+            entries.append((label, obj))
+    return entries
+
+
+def _render_trend_svg(waves: list[dict[str, Any]]) -> str:
+    w, h = 760, 220
+    pl, pr, pt, pb = 54, 24, 26, 36
+    cw, ch = w - pl - pr, h - pt - pb
+    if len(waves) < 2:
+        return (
+            f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="Baseband Trend Chart">'
+            f'<rect width="{w}" height="{h}" rx="10" fill="#0f172a"/>'
+            f'<text x="380" y="114" text-anchor="middle" fill="#94a3b8" font-size="13">Insufficient waves</text></svg>'
+        )
+    xs = [pl + (cw * i / (len(waves) - 1)) for i in range(len(waves))]
+    lines: list[str] = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="Multi-Wave Baseband Evolution Trend">',
+        f'<rect width="{w}" height="{h}" rx="10" fill="#0f172a" stroke="#1e293b"/>',
+    ]
+    for g in range(5):
+        gy = pt + (ch * g / 4.0)
+        lines.append(f'<line x1="{pl}" y1="{gy:.1f}" x2="{w - pr}" y2="{gy:.1f}" stroke="#1e293b" stroke-dasharray="3,3"/>')
+        lines.append(f'<text x="8" y="{gy + 4:.1f}" fill="#64748b" font-size="10">{int(100 - g * 25)}%</text>')
+    for i, rw in enumerate(waves):
+        lines.append(f'<text x="{xs[i]:.1f}" y="{h - 10}" text-anchor="middle" fill="#94a3b8" font-size="10">{_esc(str(rw.get("wave"))[:18])}</text>')
+
+    series_defs = [
+        ("rx_cache_hit_pct", "#34d399", "RX Cache %"),
+        ("rx_multi_batch_pct", "#38bdf8", "RX Batch %"),
+        ("ul_db_save_pct", "#a78bfa", "UL DB Save %"),
+    ]
+    for key, col, _nm in series_defs:
+        pts = []
+        for i, rw in enumerate(waves):
+            val = max(0.0, min(100.0, float(rw.get(key, 0.0))))
+            py = pt + ch - (ch * val / 100.0)
+            pts.append(f"{xs[i]:.1f},{py:.1f}")
+        lines.append(f'<polyline fill="none" stroke="{col}" stroke-width="2.5" points="{" ".join(pts)}"/>')
+        for i, rw in enumerate(waves):
+            val = max(0.0, min(100.0, float(rw.get(key, 0.0))))
+            py = pt + ch - (ch * val / 100.0)
+            lines.append(f'<circle cx="{xs[i]:.1f}" cy="{py:.1f}" r="3.5" fill="{col}"/>')
+    lx = pl
+    for _k, col, nm in series_defs:
+        lines.append(f'<rect x="{lx}" y="6" width="10" height="10" rx="2" fill="{col}"/>')
+        lines.append(f'<text x="{lx + 14}" y="15" fill="#cbd5e1" font-size="11">{_esc(nm)}</text>')
+        lx += 130
+    lines.append("</svg>")
+    return "\n".join(lines)
+
+
 def _render_series_svg(timeline: list[dict[str, Any]]) -> str:
     w, h = 760, 220
     pl, pr, pt, pb = 54, 24, 24, 34
@@ -1758,6 +2018,8 @@ def render_report_html(payload: dict[str, Any]) -> str:
         svg_block = _render_serial_svg(payload.get("milestones", []))
     elif schema == DIFF_SCHEMA and "metrics" in payload:
         svg_block = _render_diff_svg(payload.get("metrics", []))
+    elif schema == TREND_SCHEMA and isinstance(payload.get("waves"), list):
+        svg_block = _render_trend_svg(payload.get("waves", []))
     elif schema == BUNDLE_VERIFY_SCHEMA and isinstance(payload.get("checks"), list):
         chks = payload.get("checks", [])
         svg_block = _render_kpi_bars_svg(
@@ -1841,6 +2103,29 @@ def render_report_html(payload: dict[str, Any]) -> str:
             "<h2>Cross-Wave Metric Comparison</h2>"
             "<table><thead><tr>"
             "<th>Metric</th><th>Baseline</th><th>Candidate</th><th>Delta</th><th>Outcome</th>"
+            "</tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table>"
+        )
+    elif schema == TREND_SCHEMA and isinstance(payload.get("waves"), list):
+        rows = []
+        for rw in payload.get("waves", []):
+            rows.append(
+                "<tr>"
+                f"<td>{_esc(rw.get('wave'))}</td>"
+                f"<td>{_esc(rw.get('status'))}</td>"
+                f"<td>{_esc(rw.get('ipa_state_name'))}</td>"
+                f"<td>{_esc(rw.get('tx_pkts'))} / {_esc(rw.get('rx_pkts'))}</td>"
+                f"<td>{_esc(rw.get('rx_cache_hit_pct'))}% / {_esc(rw.get('rx_multi_batch_pct'))}%</td>"
+                f"<td>{_esc(rw.get('ul_db_save_pct'))}%</td>"
+                f"<td>{_esc(rw.get('pdp1_wake_lat_max_ms'))} ms / vi={_esc(rw.get('volte_imm'))}</td>"
+                "</tr>"
+            )
+        extra_table_html = (
+            "<h2>Multi-Wave Baseband Evolution Ledger</h2>"
+            "<table><thead><tr>"
+            "<th>Wave</th><th>Status</th><th>IPA State</th><th>TX / RX</th>"
+            "<th>RX Cache / Batch</th><th>UL DB Save</th><th>VoLTE Wake / Imm</th>"
             "</tr></thead><tbody>"
             + "".join(rows)
             + "</tbody></table>"
@@ -2033,6 +2318,21 @@ def render_report_md(payload: dict[str, Any]) -> str:
             lines.append(
                 f"| {m['name']} | {m['base']} {m['unit']} | {m['cand']} {m['unit']} | {m['delta']} | {m['outcome']} |"
             )
+    elif schema == TREND_SCHEMA and isinstance(payload.get("waves"), list):
+        lines.extend(
+            [
+                f"- **Multi-Wave Trend**: `waves={payload.get('wave_count', len(payload.get('waves', [])))}`, `trajectory={payload.get('trajectory')}`, `recovered={payload.get('recovered_steps', 0)}`, `improved={payload.get('improved_steps', 0)}`, `regressed={payload.get('regressed_steps', 0)}`",
+                "",
+                "| Wave | Status | IPA State | TX / RX | RX Cache / Batch | UL DB Save | VoLTE Wake / Imm |",
+                "| :--- | :---: | :--- | ---: | :--- | ---: | :--- |",
+            ]
+        )
+        for rw in payload.get("waves", []):
+            lines.append(
+                f"| `{rw.get('wave')}` | **{rw.get('status')}** | {rw.get('ipa_state_name')} | "
+                f"{rw.get('tx_pkts')} / {rw.get('rx_pkts')} | {rw.get('rx_cache_hit_pct')}% / {rw.get('rx_multi_batch_pct')}% | "
+                f"{rw.get('ul_db_save_pct')}% | {rw.get('pdp1_wake_lat_max_ms')} ms / vi={rw.get('volte_imm')} |"
+            )
     elif schema == BUNDLE_VERIFY_SCHEMA and isinstance(payload.get("checks"), list):
         lines.extend(
             [
@@ -2087,6 +2387,10 @@ def export_baseband_bundle(
     schema = str(payload.get("schema") or VERIFY_SCHEMA)
     if schema == DIFF_SCHEMA:
         primary_name = "baseband_diff.json"
+    elif schema == TREND_SCHEMA:
+        primary_name = "baseband_trend.json"
+    elif schema == BUNDLE_VERIFY_SCHEMA:
+        primary_name = "baseband_bundle_verify.json"
     elif schema == SERIAL_SCHEMA:
         primary_name = "baseband_serial.json"
     elif schema == SERIES_SCHEMA:
@@ -2543,6 +2847,20 @@ OFFLINE_FIXTURES: dict[str, dict[str, Any]] = {
             "w6(db=0,mc=0/0,csk=0,ew=0) w7(b=0/0/0,fc=0/0/0,wm=0,p1w=0/0/0) w8(ub=0/0/0,vi=0)"
         ),
     },
+    "v58-wave7-live-unicom": {
+        "expect_pass": True,
+        "profile": "any",
+        "bb": "ready=1 in_reset=0 bootstage=2 servers=14 clients=18 ctl_reqs=32 local_handled=10 dropped=0 qmux1_tx=100 qmux1_rx=100 qmux2_tx=12 qmux2_rx=12",
+        "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)", "wk(v=2,s=0,dv=1,g=15000)"),
+        "ipa": (
+            "en=1 st=4 ver=0x18 qmap=v5 smmu=1(cb=81,pg=146) uc=1 smp2p=1 "
+            "qmi(reg=1,req=1,rsp=1,done=1,ind=1,fltr=1) flt(4/5) cmd(22/0) "
+            "irq(g=48,i=2,err=0x0) tx(52/10749B,d=0) rx(39/12944B,d=0) ctrl(2/2) "
+            "pdp(v4=0x1,v6=0x2,mtu=1450/1450/1500/1500) pdp1(tx=22/6897B,rx=18/5355B) dad=1 "
+            "gsi_irq(h=48,a=1,s=0,sp=0,un=0,rec=0) rx_mb=3 pdp1_gap(max=18,g60=0) "
+            "w6(db=22,mc=39/0,csk=0,ew=0) w7(b=30/8/3,fc=0/0/0,wm=0,p1w=5/2/1) w8(ub=0/0/1,vi=22)"
+        ),
+    },
 }
 
 
@@ -2876,17 +3194,292 @@ def _build_diff_fixtures() -> dict[str, dict[str, Any]]:
     reg_safety["zero_pii_ok"] = False
     reg_safety["status"] = "FAIL"
 
+    w6_q_fx = OFFLINE_FIXTURES["v58-wave6-quiesced-safe"]
+    w7_l_fx = OFFLINE_FIXTURES["v58-wave7-live-unicom"]
+    w6_quiesced_strict = evaluate_snapshot(w6_q_fx["qmi"], w6_q_fx["ipa"], w6_q_fx["bb"], expect_profile="any")
+    w7_live_active = evaluate_snapshot(w7_l_fx["qmi"], w7_l_fx["ipa"], w7_l_fx["bb"], expect_profile="any")
+
     return {
         "diff-improved-5g-volte": {"expect_pass": True, "base": base_5g, "cand": imp_5g},
         "diff-serial-clean-unchanged": {"expect_pass": True, "base": ser_clean, "cand": ser_clean},
+        "diff-v58w6-to-v58w7-live-recovery": {"expect_pass": True, "base": w6_quiesced_strict, "cand": w7_live_active},
         "diff-fail-ul-batch-drop": {"expect_pass": False, "base": base_5g, "cand": reg_ul_drop},
         "diff-fail-volte-wake-jitter": {"expect_pass": False, "base": base_5g, "cand": reg_volte_jit},
         "diff-fail-serial-smmu-ssr": {"expect_pass": False, "base": ser_clean, "cand": ser_smmu_ssr},
         "diff-fail-safety-pii-lun5": {"expect_pass": False, "base": base_5g, "cand": reg_safety},
+        "diff-fail-v58w7-to-quiesced-regress": {"expect_pass": False, "base": w7_live_active, "cand": w6_quiesced_strict},
     }
 
 
 DIFF_FIXTURES: dict[str, dict[str, Any]] = _build_diff_fixtures()
+
+
+def _build_trend_fixtures() -> dict[str, dict[str, Any]]:
+    w6_q_fx = OFFLINE_FIXTURES["v58-wave6-quiesced-safe"]
+    w7_l_fx = OFFLINE_FIXTURES["v58-wave7-live-unicom"]
+    w8_h_fx = OFFLINE_FIXTURES["healthy-single-sim"]
+    w6_snap = evaluate_snapshot(w6_q_fx["qmi"], w6_q_fx["ipa"], w6_q_fx["bb"], expect_profile="any")
+    w7_snap = evaluate_snapshot(w7_l_fx["qmi"], w7_l_fx["ipa"], w7_l_fx["bb"], expect_profile="any")
+    w8_snap = evaluate_snapshot(w8_h_fx["qmi"], w8_h_fx["ipa"], w8_h_fx["bb"], expect_profile="any")
+    storm_fx = OFFLINE_FIXTURES["fail-storm-degraded"]
+    storm_snap = evaluate_snapshot(storm_fx["qmi"], storm_fx["ipa"], expect_profile="any")
+    bad_saf = dict(w7_snap)
+    bad_saf["lun5_touched"] = True
+    bad_saf["zero_pii_ok"] = False
+
+    return {
+        "trend-v58w6-w7-w8-evolution": {
+            "expect_pass": True,
+            "waves": [
+                ("v58-wave6-quiesced", w6_snap),
+                ("v58-wave7-live-unicom", w7_snap),
+                ("v58-wave8-sustained-5g", w8_snap),
+            ],
+        },
+        "trend-fail-late-regression": {
+            "expect_pass": False,
+            "waves": [
+                ("v58-wave6-quiesced", w6_snap),
+                ("v58-wave7-live-unicom", w7_snap),
+                ("v58-wave8-storm-regress", storm_snap),
+            ],
+        },
+        "trend-fail-safety-breach": {
+            "expect_pass": False,
+            "waves": [
+                ("v58-wave7-live-unicom", w7_snap),
+                ("v58-wave8-safety-breach", bad_saf),
+            ],
+        },
+    }
+
+
+TREND_FIXTURES: dict[str, dict[str, Any]] = _build_trend_fixtures()
+
+
+def _resign_bundle_dir_for_test(bdir: Path) -> None:
+    man_p = bdir / "bundle_manifest.json"
+    man_d = json.loads(man_p.read_text(encoding="utf-8"))
+    arts = []
+    for fp in sorted(bdir.rglob("*")):
+        if fp.is_file() and fp.name not in ("bundle_manifest.json", "SHA256SUMS.txt"):
+            raw = fp.read_bytes()
+            arts.append({"path": fp.relative_to(bdir).as_posix(), "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+    man_d["artifacts"] = arts
+    man_d["artifact_count"] = len(arts) + 1
+    mb = (json.dumps(man_d, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    man_p.write_bytes(mb)
+    entries = sorted([(a["path"], a["sha256"]) for a in arts] + [("bundle_manifest.json", _sha256_bytes(mb))])
+    (bdir / "SHA256SUMS.txt").write_bytes("".join(f"{h}  {p}\n" for p, h in entries).encode("utf-8"))
+
+
+def run_offline_bundle_suite(
+    as_json: bool,
+    html_path: Path | None = None,
+    md_path: Path | None = None,
+    bundle_dir: Path | None = None,
+    wave_name: str | None = None,
+) -> int:
+    """Self-contained zero-residue offline CI suite (`--offline-fixture bundle-all`) for fleet_dashboard --include-bundles."""
+    checks: list[dict[str, Any]] = []
+    scenarios: dict[str, Any] = {}
+    negative_guards: dict[str, str] = {}
+    failures: list[str] = []
+
+    w7_fx = OFFLINE_FIXTURES["v58-wave7-live-unicom"]
+    w7_snap = evaluate_snapshot(w7_fx["qmi"], w7_fx["ipa"], w7_fx["bb"], expect_profile="any")
+    ser_fx = SERIES_FIXTURES["series-5g-upload"]
+    ser_res = evaluate_series(ser_fx["samples"], expect_profile=ser_fx["profile"], interval_ms=int(ser_fx["interval_ms"]))
+    com6_fx = SERIAL_FIXTURES["serial-volte-dsds-boot"]
+    com6_res = evaluate_serial_log(com6_fx["log"], expect_profile=com6_fx["profile"])
+    diff_fx = DIFF_FIXTURES["diff-v58w6-to-v58w7-live-recovery"]
+    diff_res = compare_verdicts(diff_fx["base"], diff_fx["cand"])
+    w6_q_fx = OFFLINE_FIXTURES["v58-wave6-quiesced-safe"]
+    fail_snap = evaluate_snapshot(w6_q_fx["qmi"], w6_q_fx["ipa"], w6_q_fx["bb"], expect_profile="any")
+
+    with tempfile.TemporaryDirectory(prefix="bb_bundle_ci_") as td:
+        td_p = Path(td)
+        pos_items = [
+            ("v58-wave7-live-unicom", w7_snap, "v58-wave7-live"),
+            ("series-5g-upload", ser_res, "v58-wave15-series"),
+            ("serial-volte-dsds-boot", com6_res, "v58-wave15-serial"),
+            ("diff-v58w6-to-v58w7-live-recovery", diff_res, "v58-wave15-diff"),
+        ]
+        base_bdir = td_p / "v58-wave7-live-unicom"
+        for sname, payload, wlbl in pos_items:
+            bdir = td_p / sname
+            export_baseband_bundle(payload, bdir, wave_name=wlbl)
+            vres = verify_baseband_bundle(bdir, require_pass=True)
+            scenarios[sname] = {
+                "verdict": vres["verdict"],
+                "overall_pass": vres["overall_pass"],
+                "checks_passed": vres["checks_passed"],
+                "checks_failed": vres["checks_failed"],
+                "artifact_count": vres["artifact_count"],
+            }
+            for c in vres["checks"]:
+                checks.append({"name": f"{sname}:{c['name']}", "pass": bool(c["pass"]), "detail": c["detail"]})
+                if not c["pass"]:
+                    failures.append(f"{sname}:{c['name']}:{c['detail']}")
+
+        # 8 independent tamper-rejection negative guards
+        def _record_guard(gname: str, res_obj: dict[str, Any], needle: str) -> None:
+            caught = (res_obj.get("overall_pass") is False) and any(needle in e for e in res_obj.get("errors", []))
+            negative_guards[gname] = "CAUGHT" if caught else "MISSED"
+            checks.append({"name": f"neg:{gname}", "pass": caught, "detail": f"verdict={'CAUGHT' if caught else 'MISSED'}"})
+            if not caught:
+                failures.append(f"TAMPER_GUARD_MISSED:{gname}")
+
+        # (1) 1-byte bitflip
+        t1 = td_p / "neg_bitflip"
+        shutil.copytree(base_bdir, t1)
+        (t1 / "baseband_report.md").write_bytes((t1 / "baseband_report.md").read_bytes() + b" ")
+        _record_guard("tamper_1b_bitflip", verify_baseband_bundle(t1, require_pass=True), "sha256sums_and_manifest_verified")
+
+        # (2) untracked rogue file
+        t2 = td_p / "neg_rogue"
+        shutil.copytree(base_bdir, t2)
+        (t2 / "rogue.txt").write_bytes(b"rogue\n")
+        _record_guard("tamper_rogue_untracked_file", verify_baseband_bundle(t2, require_pass=True), "no_untracked_files_in_bundle")
+
+        # (3) CRLF injected + re-signed
+        t3 = td_p / "neg_crlf"
+        shutil.copytree(base_bdir, t3)
+        (t3 / "baseband_report.md").write_bytes((t3 / "baseband_report.md").read_bytes().replace(b"\n", b"\r\n"))
+        _resign_bundle_dir_for_test(t3)
+        _record_guard("tamper_crlf_resigned", verify_baseband_bundle(t3, require_pass=True), "pure_lf_all_text_artifacts")
+
+        # (4) HTML <script> + external URL + re-signed
+        t4 = td_p / "neg_xss"
+        shutil.copytree(base_bdir, t4)
+        (t4 / "baseband_report.html").write_bytes(
+            (t4 / "baseband_report.html").read_bytes().replace(b"</body>", b'<script src="https://evil.example/x.js"></script></body>')
+        )
+        _resign_bundle_dir_for_test(t4)
+        _record_guard("tamper_html_script_cdn_resigned", verify_baseband_bundle(t4, require_pass=True), "html_zero_cdn_script_svg_safe")
+
+        # (5) Bare IMSI PII injected + re-signed
+        t5 = td_p / "neg_pii"
+        shutil.copytree(base_bdir, t5)
+        (t5 / "baseband_report.md").write_bytes((t5 / "baseband_report.md").read_bytes() + b"\n460011234567890\n")
+        _resign_bundle_dir_for_test(t5)
+        _record_guard("tamper_pii_imsi_resigned", verify_baseband_bundle(t5, require_pass=True), "json_contracts_readonly_and_zero_pii")
+
+        # (6) Path traversal in SHA256SUMS.txt
+        t6 = td_p / "neg_trav"
+        shutil.copytree(base_bdir, t6)
+        (t6 / "SHA256SUMS.txt").write_bytes((t6 / "SHA256SUMS.txt").read_bytes() + b"0" * 64 + b"  ../escape.txt\n")
+        _record_guard("tamper_path_traversal_sums", verify_baseband_bundle(t6, require_pass=True), "UNSAFE_PATH")
+
+        # (7) FAILing snapshot rejected by --require-pass (while structural verify passes)
+        t7 = td_p / "neg_fail_req"
+        export_baseband_bundle(fail_snap, t7, wave_name="v58-wave6-quiesced-fail")
+        struct_ok = verify_baseband_bundle(t7, require_pass=False).get("overall_pass") is True
+        req_res = verify_baseband_bundle(t7, require_pass=True)
+        if not struct_ok:
+            req_res["errors"] = []
+        _record_guard("tamper_fail_bundle_require_pass", req_res, "manifest_safety_and_verdict_gate")
+
+        # (8) Forged bundle_manifest.overall_pass=true on FAILing primary JSON + re-signed
+        t8 = td_p / "neg_forge"
+        shutil.copytree(t7, t8)
+        fm = json.loads((t8 / "bundle_manifest.json").read_text(encoding="utf-8"))
+        fm["overall_pass"] = True
+        fm["verdict"] = "PASS"
+        (t8 / "bundle_manifest.json").write_bytes((json.dumps(fm, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        _resign_bundle_dir_for_test(t8)
+        _record_guard("tamper_forged_manifest_verdict_resigned", verify_baseband_bundle(t8, require_pass=True), "manifest_verdict_mismatch")
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    overall_pass = failed == 0 and len(failures) == 0
+    summary = {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "mode": "offline-bundle-fixture",
+        "status": "PASS" if overall_pass else "FAIL",
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "wave_name": wave_name or "v58-wave15-bundle-ci",
+        "artifact_count": sum(s["artifact_count"] for s in scenarios.values()),
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "scenarios": scenarios,
+        "negative_guards": negative_guards,
+        "checks": checks,
+        "errors": failures,
+        "failures": failures,
+        "warnings": [],
+    }
+    write_optional_reports(summary, html_path, md_path, bundle_dir, wave_name)
+    if as_json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print(
+            f"BASEBAND_BUNDLE_CI_{summary['status']} checks={passed}/{len(checks)} "
+            f"scenarios={len(scenarios)} neg_guards={sum(1 for v in negative_guards.values() if v == 'CAUGHT')}/{len(negative_guards)}"
+        )
+    return 0 if overall_pass else 2
+
+
+def run_offline_trend_suite(
+    target_names: list[str],
+    as_json: bool,
+    html_path: Path | None = None,
+    md_path: Path | None = None,
+    bundle_dir: Path | None = None,
+    wave_name: str | None = None,
+) -> int:
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for k in target_names:
+        fx = TREND_FIXTURES[k]
+        res = evaluate_trend(fx["waves"])
+        matched = (res["status"] == "PASS") == bool(fx["expect_pass"])
+        res["fixture"] = k
+        res["expect_pass"] = fx["expect_pass"]
+        res["fixture_matched"] = matched
+        if not matched:
+            all_ok = False
+        results.append(res)
+
+    if len(results) == 1:
+        primary = dict(results[0])
+        primary["mode"] = "offline-trend-fixture"
+        write_optional_reports(primary, html_path, md_path, bundle_dir, wave_name)
+        if as_json:
+            print(json.dumps(primary, indent=2, sort_keys=True))
+        else:
+            print(f"BASEBAND_TREND_FIXTURE_{primary['status']} fixture={target_names[0]} trajectory={primary['trajectory']}")
+        return 0 if primary["fixture_matched"] else 2
+
+    pos_waves = results[0].get("waves", []) if results else []
+    summary = {
+        "schema": TREND_SCHEMA,
+        "mode": "offline-trend-fixture",
+        "status": "PASS" if all_ok else "FAIL",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "trajectory": results[0].get("trajectory", "STABLE") if results else "STABLE",
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "wave_count": len(pos_waves),
+        "waves": pos_waves,
+        "total": len(results),
+        "matched": sum(1 for r in results if r["fixture_matched"]),
+        "results": results,
+        "errors": [] if all_ok else ["trend_fixture_mismatch"],
+        "warnings": [],
+    }
+    write_optional_reports(summary, html_path, md_path, bundle_dir, wave_name)
+    if as_json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print(f"BASEBAND_TREND_FIXTURES_{summary['status']} ({summary['matched']}/{summary['total']})")
+    return 0 if all_ok else 2
 
 
 def run_offline_fixtures(
@@ -2897,6 +3490,13 @@ def run_offline_fixtures(
     bundle_dir: Path | None = None,
     wave_name: str | None = None,
 ) -> int:
+    if name == "bundle-all":
+        return run_offline_bundle_suite(as_json, html_path, md_path, bundle_dir, wave_name)
+    if name == "trend-all":
+        return run_offline_trend_suite(list(TREND_FIXTURES.keys()), as_json, html_path, md_path, bundle_dir, wave_name)
+    if name in TREND_FIXTURES:
+        return run_offline_trend_suite([name], as_json, html_path, md_path, bundle_dir, wave_name)
+
     single_targets: list[str] = []
     series_targets: list[str] = []
     serial_targets: list[str] = []
@@ -3369,14 +3969,19 @@ def main() -> int:
         "series-all",
         "serial-all",
         "diff-all",
+        "bundle-all",
+        "trend-all",
         *OFFLINE_FIXTURES.keys(),
         *SERIES_FIXTURES.keys(),
         *SERIAL_FIXTURES.keys(),
         *DIFF_FIXTURES.keys(),
+        *TREND_FIXTURES.keys(),
     ]
-    ap = argparse.ArgumentParser(description="Zero-write readonly NX789J baseband telemetry, time-series, COM6 serial, diff & signed bundle verifier")
+    ap = argparse.ArgumentParser(description="Zero-write readonly NX789J baseband telemetry, time-series, COM6 serial, diff, signed bundle & trend verifier")
     ap.add_argument("--offline-fixture", choices=fixture_choices)
     ap.add_argument("--compare", nargs=2, type=Path, metavar=("BASE_JSON", "CUR_JSON"), help="Read-only cross-wave regression comparison")
+    ap.add_argument("--trend", nargs="+", type=Path, metavar="WAVE_PATH", help="Read-only multi-wave evolution trend across 2+ JSON files or bundle dirs")
+    ap.add_argument("--max-ul-sav-drop-pct", type=float, default=15.0, help="Max allowed UL doorbell savings drop percentage in --trend (default 15.0)")
     ap.add_argument("--verify-bundle", type=Path, help="Read-only 7-gate SHA256/LF/zero-CDN/zero-PII audit of an exported bundle dir")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, require bundle_manifest.overall_pass == true")
     ap.add_argument("--export-bundle", type=Path, help="Export self-contained tamper-evident bundle (JSON/HTML/MD + manifest + SHA256SUMS.txt)")
@@ -3440,6 +4045,20 @@ def main() -> int:
             print(
                 f"BASEBAND_DIFF_VERIFY_{res['verdict']} base={res['base_status']} cand={res['cand_status']} "
                 f"improvements={len(res['improvements'])} regressions={len(res['regressions'])}"
+            )
+        return 0 if res["overall_pass"] else 2
+
+    if args.trend is not None:
+        wave_entries = load_trend_inputs(args.trend)
+        res = evaluate_trend(wave_entries, max_ul_sav_drop_pct=args.max_ul_sav_drop_pct)
+        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name)
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            print(
+                f"BASEBAND_TREND_VERIFY_{res['status']} waves={res['wave_count']} "
+                f"trajectory={res['trajectory']} recovered={res['recovered_steps']} "
+                f"improved={res['improved_steps']} regressed={res['regressed_steps']}"
             )
         return 0 if res["overall_pass"] else 2
 

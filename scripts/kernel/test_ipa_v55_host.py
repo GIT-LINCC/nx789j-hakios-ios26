@@ -4317,14 +4317,14 @@ def run_verify_live_e2e_tests(
     series_samples: list[str],
     serial_lines: list[str],
 ) -> None:
-    print("[3c/5] Running Wave 8-14 verify_baseband_live.py fixtures, hot.py retries, degraded tiers, signed bundle 7-gate anti-tamper, PII & E2E...")
+    print("[3c/5] Running Wave 8-15 verify_baseband_live.py fixtures, v58-w7 live baseline, bundle-all CI, trend engine, hot.py retries, PII & E2E...")
     if not VERIFY_LIVE_PY.is_file():
         print("  SKIP: verify_baseband_live.py not present")
         return
     py_chk = subprocess.run([sys.executable, "-m", "py_compile", str(VERIFY_LIVE_PY)], capture_output=True, text=True)
     assert py_chk.returncode == 0, f"verify_baseband_live.py py_compile failed: {py_chk.stderr}"
 
-    # 1. Offline fixtures (11 single + 6 series + 10 serial + 6 diff = 33/33)
+    # 1. Offline fixtures (12 single + 6 series + 10 serial + 8 diff = 36/36) + bundle-all (36/36) + trend-all (3/3)
     fx = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all", "--json"],
         capture_output=True,
@@ -4333,12 +4333,12 @@ def run_verify_live_e2e_tests(
     assert fx.returncode == 0, f"verify_baseband_live.py --offline-fixture all failed (rc={fx.returncode}): {fx.stdout}\n{fx.stderr}"
     fx_obj = json.loads(fx.stdout)
     assert fx_obj["schema"] == "nx789j.baseband.verify.v1"
-    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 33 and fx_obj["matched"] == 33
+    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 36 and fx_obj["matched"] == 36
     assert (
-        fx_obj["single_total"] == 11
+        fx_obj["single_total"] == 12
         and fx_obj["series_total"] == 6
         and fx_obj["serial_total"] == 10
-        and fx_obj["diff_total"] == 6
+        and fx_obj["diff_total"] == 8
     )
 
     fx_s = subprocess.run(
@@ -4369,7 +4369,30 @@ def run_verify_live_e2e_tests(
     assert fx_d.returncode == 0
     fx_dobj = json.loads(fx_d.stdout)
     assert fx_dobj["schema"] == "nx789j.baseband.diff.v1"
-    assert fx_dobj["status"] == "PASS" and fx_dobj["total"] == 6 and fx_dobj["matched"] == 6
+    assert fx_dobj["status"] == "PASS" and fx_dobj["total"] == 8 and fx_dobj["matched"] == 8
+
+    fx_b = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "bundle-all", "--json"],
+        capture_output=True,
+        text=True,
+    )
+    assert fx_b.returncode == 0, f"bundle-all failed: {fx_b.stdout}\n{fx_b.stderr}"
+    fx_bobj = json.loads(fx_b.stdout)
+    assert fx_bobj["schema"] == "nx789j.baseband.bundle_verify.v1"
+    assert fx_bobj["overall_pass"] is True and fx_bobj["checks_passed"] == 36 and fx_bobj["checks_failed"] == 0
+    assert len(fx_bobj["scenarios"]) == 4 and len(fx_bobj["negative_guards"]) == 8
+    assert all(v == "CAUGHT" for v in fx_bobj["negative_guards"].values())
+
+    fx_t = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "trend-all", "--json"],
+        capture_output=True,
+        text=True,
+    )
+    assert fx_t.returncode == 0, f"trend-all failed: {fx_t.stdout}\n{fx_t.stderr}"
+    fx_tobj = json.loads(fx_t.stdout)
+    assert fx_tobj["schema"] == "nx789j.baseband.trend.v1"
+    assert fx_tobj["overall_pass"] is True and fx_tobj["matched"] == 3 and fx_tobj["total"] == 3
+    assert fx_tobj["trajectory"] == "IMPROVED"
 
     # 2. Wave 8 single-snapshot C->Py E2E
     assert live_ipa_sample is not None, "missing live_ipa_sample for C->Py E2E"
@@ -5120,6 +5143,66 @@ def run_verify_live_e2e_tests(
         r_forge = vmod.verify_baseband_bundle(t_forge, require_pass=True)
         assert r_forge["overall_pass"] is False and any("manifest_verdict_mismatch" in e for e in r_forge["errors"])
 
+        # 5g. Wave 15 real v58-wave7 China Unicom live silicon baseline, v58-w6->w7 recovery diff & --trend CLI E2E
+        w7_fx = vmod.OFFLINE_FIXTURES["v58-wave7-live-unicom"]
+        w7_res = vmod.evaluate_snapshot(w7_fx["qmi"], w7_fx["ipa"], w7_fx["bb"], expect_profile="any")
+        assert w7_res["status"] == "PASS" and w7_res["diagnostic_tier"] == "ACTIVE_HEALTHY"
+        assert w7_res["ipa"]["core"]["smmu_cb"] == 81 and w7_res["ipa"]["core"]["smmu_mapped_pages"] == 146
+        assert w7_res["ipa"]["w6"]["rx_mbuf_hits"] == 39 and w7_res["ipa"]["w6"]["rx_mbuf_misses"] == 0
+        assert w7_res["ipa"]["w7"]["pdp1_wake_lat_max_ms"] == 1 and w7_res["ipa"]["w8"]["volte_imm"] == 22
+
+        rec_fx = vmod.DIFF_FIXTURES["diff-v58w6-to-v58w7-live-recovery"]
+        rec_diff = vmod.compare_verdicts(rec_fx["base"], rec_fx["cand"])
+        assert rec_diff["overall_pass"] is True and any("verdict_recovered" in x for x in rec_diff["improvements"])
+        assert any("ipa_state_recovered" in x for x in rec_diff["improvements"])
+
+        # CLI --trend across 3 waves (exported bundle dir + JSON files) + HTML/MD SVG + exported trend bundle verify
+        w6_j = td_p / "v58_wave6.json"
+        w7_b = td_p / "v58_wave7_bundle"
+        w8_j = td_p / "v58_wave8.json"
+        w6_j.write_text(json.dumps(rec_fx["base"], indent=2), encoding="utf-8", newline="\n")
+        vmod.export_baseband_bundle(w7_res, w7_b, wave_name="v58-wave7-live-unicom")
+        w8_h = vmod.OFFLINE_FIXTURES["healthy-single-sim"]
+        w8_res = vmod.evaluate_snapshot(w8_h["qmi"], w8_h["ipa"], w8_h["bb"], expect_profile="any")
+        w8_j.write_text(json.dumps(w8_res, indent=2), encoding="utf-8", newline="\n")
+
+        tr_html = td_p / "baseband_trend.html"
+        tr_md = td_p / "baseband_trend.md"
+        tr_bundle = td_p / "bundle_trend"
+        tr_ok = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--trend", str(w6_j), str(w7_b), str(w8_j),
+                "--report-html", str(tr_html),
+                "--report-md", str(tr_md),
+                "--export-bundle", str(tr_bundle),
+                "--wave-name", "v58-wave15-trend",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert tr_ok.returncode == 0, f"--trend PASS failed: {tr_ok.stdout}\n{tr_ok.stderr}"
+        tr_obj = json.loads(tr_ok.stdout)
+        assert tr_obj["schema"] == "nx789j.baseband.trend.v1" and tr_obj["overall_pass"] is True
+        assert tr_obj["wave_count"] == 3 and tr_obj["trajectory"] == "IMPROVED" and tr_obj["recovered_steps"] == 1
+        assert b"\r" not in tr_html.read_bytes() and b"<svg " in tr_html.read_bytes()
+        assert b"<script" not in tr_html.read_bytes().lower() and b"http://" not in tr_html.read_bytes().lower()
+        assert b"\r" not in tr_md.read_bytes() and "Multi-Wave Trend" in tr_md.read_text(encoding="utf-8")
+        assert (tr_bundle / "baseband_trend.json").is_file()
+        tr_vb = vmod.verify_baseband_bundle(tr_bundle, require_pass=True)
+        assert tr_vb["overall_pass"] is True and tr_vb["checks_passed"] == 7
+
+        # Regressed --trend (v58-wave7 active -> v58-wave6 quiesced) MUST fail-closed rc=2
+        tr_reg = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend", str(w7_b), str(w6_j), "--json"],
+            capture_output=True,
+            text=True,
+        )
+        assert tr_reg.returncode == 2
+        tr_robj = json.loads(tr_reg.stdout)
+        assert tr_robj["overall_pass"] is False and tr_robj["regressed_steps"] >= 1
+
     # 6. Fail-closed zero-PII guard test on real C telemetry output
     pii_neg = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--ipa-only", "--json"],
@@ -5131,9 +5214,9 @@ def run_verify_live_e2e_tests(
     pii_obj = json.loads(pii_neg.stdout)
     assert pii_obj["status"] == "FAIL" and pii_obj["zero_pii_ok"] is False
     print(
-        "  PASS: verify_baseband_live.py (py_compile OK, 33/33 offline fixtures [11 single + 6 series + 10 serial + 6 diff], "
-        "C->Py series/COM6-serial/--compare E2E PASS, real hot.py Tier1/2/3 + --com7-retries PASS, "
-        "graded inactive/quiesced tiers PASS, signed bundle 7/7 + 8-vector anti-tamper PASS, PII 8/8+8/8 PASS, readonly guard 6/6+5/5 PASS)"
+        "  PASS: verify_baseband_live.py (py_compile OK, 36/36 offline fixtures [12 single + 6 series + 10 serial + 8 diff] + "
+        "bundle-all 36/36 [8/8 tamper CAUGHT] + trend-all 3/3, v58-w7 live baseline & --trend E2E PASS, "
+        "C->Py series/COM6-serial/--compare E2E PASS, real hot.py Tier1/2/3 + --com7-retries PASS, PII 8/8+8/8 PASS, readonly guard 6/6+5/5 PASS)"
     )
 
 

@@ -1,6 +1,6 @@
 # NX789J 蜂窝基带（SM8750 + iOS 26 `Mav25`）上游情报与架构演进记录
 
-> 最后核验与更新：2026-12-07（`v58-wave14`）
+> 最后核验与更新：2026-12-07（`v58-wave15`）
 > 适用目标：红魔 10 Pro（`NX789J`，SM8750 / Pakala，iOS 26.6.2 `23G90` / `iPhone18,1` / `V53AP`）  
 > **硬件安全红线**：永久严禁向物理 `LUN 5`（`/dev/block/sdf`：`modemst1` / `modemst2` / `fsg` / `fsc` / `ztecfg`）及 `boot_b` / `vendor_boot_b` 执行任何写入操作；所有 `rmtfs` 写操作严格拦截隔离在 RAM / 非 `LUN 5` 独立缓冲中。
 
@@ -49,6 +49,9 @@
 - **Wave 14（`v58-wave14`）防篡改只读基带签名归档包（`nx789j.baseband.bundle.v1`）+ 7 门只读完整性审计（`nx789j.baseband.bundle_verify.v1`）**：
   - **一键自包含证据归档与 7 门防篡改审计（`scripts/kernel/verify_baseband_live.py`）**：新增 `--export-bundle DIR`、`--verify-bundle DIR`、`--require-pass` 与 `--wave-name NAME`，在单帧/时序/COM6 串口/跨波次 diff/离线夹具全模式下导出纯 LF 零外链归档目录（含 `baseband_{verdict,series,serial,diff}.json`、`baseband_report.html`、`baseband_report.md`、`bundle_manifest.json` 与 GNU `SHA256SUMS.txt`，无缝兼容 `fleet_dashboard.py --fleet-dir` / `--verify-bundle-tree` 自动发现且无 manifest 冲突）；7 门只读审计覆盖清单与核心文件校验、SHA-256 与清单双向集合绑定（拦截 `../` 路径穿越）、零未追踪文件、全文本纯 LF（`CR=0`）、HTML 零外部 CDN/零 `<script>`/内联 `<svg>`、全 JSON 只读/零 `LUN 5`/主判决一致性/全文本零 PII 守卫以及 `--require-pass` 判决门禁，并支持渲染内联 SVG 7 门审计 HTML/MD 报告。
   - **8 向量防篡改回归矩阵（`scripts/kernel/test_ipa_v55_host.py` Section 5f）**：在真实 C→Py `series.v1` / `serial.v1` / `diff-all` 导出闭环基础上，实测拦截 1 字节位翻转、未追踪恶意文件注入、重签后 CRLF 注入、重签后 `<script>`+CDN 外链注入、重签后裸 IMSI PII 注入、`../` 路径穿越、`--require-pass` 拦截 FAIL 快照及重签伪造 `bundle_manifest.overall_pass=true` 全部 8 类篡改。
+- **Wave 15（`v58-wave15`）`v58-wave7` 实机中国联通 `DATA_READY` 基线固化 + `--offline-fixture bundle-all` 防篡改单命令 CI + 多波次趋势引擎（`nx789j.baseband.trend.v1`）**：
+  - **真机 `v58-wave7`（`#1158`）脱敏实机基线与跨波次对比**：实机验证 `hw.nx789j_ipa_stats` 进入 `st=4 (DATA_READY)`（`ver=0x18`, `smmu=1(cb=81,pg=146)`, `tx=52/10749B d=0`, `rx=39/12944B d=0`, `pdp(v4=0x1,v6=0x2,mtu=1450/1450)`, `pdp1=22/18`, `w6 mc=39/0 [100%]`, `w7 b=30/8/3 p1w=5/2/1 [1ms 暗屏 VoLTE 唤醒]`, `w8 vi=22`），已固化脱敏夹具 `v58-wave7-live-unicom` 以及 `diff-v58w6-to-v58w7-live-recovery` / `diff-fail-v58w7-to-quiesced-regress`（离线主夹具升至 **36/36**：12 单帧 + 6 时序 + 10 串口 + 8 对比）。
+  - **单命令防篡改离线 CI 与多波次演进账本**：新增 `--offline-fixture bundle-all`（零残留临时沙箱验证 4 类真实签章包 × 7 门 + 8 类独立篡改守卫全部 `CAUGHT` = **36/0 PASS**，自动直通 `fleet_dashboard.py --include-bundles` `normalize_bundle_audit()`）；新增 `--trend WAVE_PATH...` 与 `--offline-fixture trend-all`（`nx789j.baseband.trend.v1`，覆盖 `v58-w6 -> v58-w7 -> v58-w8` 恢复/提速/回归/安全越界追踪，配套零 CDN 内联 SVG 趋势曲线 HTML/MD 与签章归档导出）。
 
 ---
 
