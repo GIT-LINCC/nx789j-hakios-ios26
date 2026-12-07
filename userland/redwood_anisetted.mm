@@ -24,6 +24,7 @@
 #include <apple_auth/store_core.hpp>
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +33,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,8 +42,14 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
+
+extern char **environ;
 
 #include <memory>
 #include <string>
@@ -280,6 +288,156 @@ rw_prov_next_sid(uint32_t *counter)
 	return v;
 }
 /* END RW_V55_ANISETTE_HTTP_LOGIC */
+
+/* BEGIN RW_V58_FPDEC_WATCH_LOGIC */
+#define RW_FPDEC_CRED_DIR_DEFAULT    "/private/var/hakios/fairplay"
+#define RW_FPDEC_APPS_ROOT_DEFAULT   "/private/var/containers/Bundle/Application"
+#define RW_FPDEC_BIN_DEFAULT         "/redwood/bin/redwood_fpdec"
+#define RW_FPDEC_LDID_DEFAULT        "/var/jb/usr/bin/ldid"
+#define RW_FPDEC_LOG_PATH_DEFAULT    "/var/log/redwood_fpdec.log"
+#define RW_FPDEC_DEBOUNCE_MS         1500u
+#define RW_FPDEC_LOG_MAX_BYTES       65536u
+#define RW_FPDEC_MAX_STDOUT_BYTES    32768u
+#define RW_FPDEC_MODEL_V2_SIZE       4184u
+
+static inline bool
+rw_fpdec_ends_with_ci(const char *s, const char *suf)
+{
+	if (s == NULL || suf == NULL) return false;
+	size_t sl = strlen(s);
+	size_t fl = strlen(suf);
+	if (sl < fl) return false;
+	for (size_t i = 0u; i < fl; i++) {
+		int a = (unsigned char)s[sl - fl + i];
+		int b = (unsigned char)suf[i];
+		if (a >= 'A' && a <= 'Z') a += ('a' - 'A');
+		if (b >= 'A' && b <= 'Z') b += ('a' - 'A');
+		if (a != b) return false;
+	}
+	return true;
+}
+
+static inline bool
+rw_fpdec_is_cred_filename(const char *name)
+{
+	if (name == NULL || name[0] == '\0' || name[0] == '.') return false;
+	if (rw_fpdec_ends_with_ci(name, ".tmp")) return false;
+	return rw_fpdec_ends_with_ci(name, ".cred") ||
+	       rw_fpdec_ends_with_ci(name, ".bin") ||
+	       rw_fpdec_ends_with_ci(name, ".hex") ||
+	       rw_fpdec_ends_with_ci(name, ".fpsenr2") ||
+	       rw_fpdec_ends_with_ci(name, ".fpsenr1") ||
+	       rw_fpdec_ends_with_ci(name, ".model");
+}
+
+static inline bool
+rw_fpdec_is_hex_char(int c)
+{
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static inline bool
+rw_fpdec_extract_selector_from_filename(const char *name, char out[18])
+{
+	if (out != NULL) out[0] = '\0';
+	if (name == NULL || out == NULL || strlen(name) < 17u) return false;
+	if (name[8] != '_' && name[8] != ':') return false;
+	if (name[17] != '\0' && name[17] != '.') return false;
+	for (size_t i = 0u; i < 17u; i++) {
+		if (i == 8u) {
+			out[i] = ':';
+			continue;
+		}
+		int c = (unsigned char)name[i];
+		if (!rw_fpdec_is_hex_char(c)) {
+			out[0] = '\0';
+			return false;
+		}
+		if (c >= 'A' && c <= 'F') c += ('a' - 'A');
+		out[i] = (char)c;
+	}
+	out[17] = '\0';
+	return true;
+}
+
+static inline bool
+rw_fpdec_extract_fpsenr2_selector(const uint8_t *hdr56, size_t file_size, char out[18])
+{
+	if (out != NULL) out[0] = '\0';
+	if (hdr56 == NULL || out == NULL || file_size != RW_FPDEC_MODEL_V2_SIZE) return false;
+	if (memcmp(hdr56, "FPSENR2\0", 8u) != 0) return false;
+	uint32_t ver = (uint32_t)hdr56[8] | ((uint32_t)hdr56[9] << 8) |
+	               ((uint32_t)hdr56[10] << 16) | ((uint32_t)hdr56[11] << 24);
+	uint32_t sz  = (uint32_t)hdr56[12] | ((uint32_t)hdr56[13] << 8) |
+	               ((uint32_t)hdr56[14] << 16) | ((uint32_t)hdr56[15] << 24);
+	if (ver != 2u || sz != RW_FPDEC_MODEL_V2_SIZE) return false;
+	uint32_t uid = (uint32_t)hdr56[48] | ((uint32_t)hdr56[49] << 8) |
+	               ((uint32_t)hdr56[50] << 16) | ((uint32_t)hdr56[51] << 24);
+	uint32_t kid = (uint32_t)hdr56[52] | ((uint32_t)hdr56[53] << 8) |
+	               ((uint32_t)hdr56[54] << 16) | ((uint32_t)hdr56[55] << 24);
+	snprintf(out, 18u, "%08x:%08x", uid, kid);
+	return true;
+}
+
+static inline bool
+rw_fpdec_should_spawn_scan(size_t cred_count, bool bin_present)
+{
+	return cred_count > 0u && bin_present;
+}
+
+static inline bool
+rw_fpdec_extract_json_u64_field(const char *json, const char *key, uint64_t *out)
+{
+	if (out != NULL) *out = 0ULL;
+	if (json == NULL || key == NULL || out == NULL) return false;
+	char pat[64];
+	int pn = snprintf(pat, sizeof(pat), "\"%s\":", key);
+	if (pn <= 0 || (size_t)pn >= sizeof(pat)) return false;
+	const char *p = strstr(json, pat);
+	if (p == NULL) return false;
+	p += (size_t)pn;
+	while (*p == ' ' || *p == '\t') p++;
+	if (*p < '0' || *p > '9') return false;
+	uint64_t val = 0ULL;
+	while (*p >= '0' && *p <= '9') {
+		uint64_t d = (uint64_t)(*p - '0');
+		if (val > (UINT64_MAX - d) / 10ULL) return false;
+		val = val * 10ULL + d;
+		p++;
+	}
+	*out = val;
+	return true;
+}
+
+static inline bool
+rw_fpdec_sanitize_scan_summary(const char *raw, size_t raw_len, char *out, size_t cap)
+{
+	if (out == NULL || cap < 32u) return false;
+	if (raw == NULL || raw_len < 2u) {
+		snprintf(out, cap, "{\"status\":\"unavailable\"}");
+		return false;
+	}
+	size_t s = 0u;
+	size_t e = raw_len;
+	while (s < e && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\r' || raw[s] == '\n')) s++;
+	while (e > s && (raw[e - 1u] == ' ' || raw[e - 1u] == '\t' || raw[e - 1u] == '\r' || raw[e - 1u] == '\n')) e--;
+	size_t n = e - s;
+	if (n < 2u || n + 1u > cap || raw[s] != '{' || raw[e - 1u] != '}') {
+		snprintf(out, cap, "{\"status\":\"unavailable\"}");
+		return false;
+	}
+	for (size_t i = 0u; i < n; i++) {
+		unsigned char c = (unsigned char)raw[s + i];
+		if (c < 0x20u || c == 0x7fu) {
+			snprintf(out, cap, "{\"status\":\"unavailable\"}");
+			return false;
+		}
+		out[i] = (char)c;
+	}
+	out[n] = '\0';
+	return true;
+}
+/* END RW_V58_FPDEC_WATCH_LOGIC */
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -1499,6 +1657,428 @@ struct AnisetteState {
 
 static AnisetteState g_state;
 
+/* ============================================================================
+ * Zero-Power Event-Driven FairPlay Auto-Decryptor (kqueue EVFILT_VNODE)
+ * ============================================================================ */
+
+struct FairPlayAutoDecrypt {
+	pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_t scan_mu = PTHREAD_MUTEX_INITIALIZER;
+	std::string cred_dir = RW_FPDEC_CRED_DIR_DEFAULT;
+	std::string apps_root = RW_FPDEC_APPS_ROOT_DEFAULT;
+	std::string fpdec_bin = RW_FPDEC_BIN_DEFAULT;
+	std::string ldid_bin = RW_FPDEC_LDID_DEFAULT;
+	std::string log_path = RW_FPDEC_LOG_PATH_DEFAULT;
+
+	bool watcher_active = false;
+	bool thread_started = false;
+	pthread_t watch_tid{};
+	int kq_fd = -1;
+
+	uint64_t scans_total = 0ULL;
+	int64_t last_scan_ts = 0;
+	int last_scan_rc = 0;
+	std::string last_summary = "{\"status\":\"idle\"}";
+
+	void ensure_cred_dir(void) {
+		size_t sl = cred_dir.rfind('/');
+		if (sl != std::string::npos && sl > 0u) {
+			std::string parent = cred_dir.substr(0, sl);
+			(void)mkdir(parent.c_str(), 0755);
+		}
+		(void)mkdir(cred_dir.c_str(), 0700);
+		struct stat st;
+		if (lstat(cred_dir.c_str(), &st) == 0 && !S_ISLNK(st.st_mode) && S_ISDIR(st.st_mode)) {
+			(void)chmod(cred_dir.c_str(), 0700);
+		}
+	}
+
+	size_t list_credentials(std::vector<std::string> &selectors_out) {
+		selectors_out.clear();
+		struct stat dst;
+		if (lstat(cred_dir.c_str(), &dst) != 0 || S_ISLNK(dst.st_mode) || !S_ISDIR(dst.st_mode)) {
+			return 0u;
+		}
+		DIR *d = opendir(cred_dir.c_str());
+		if (d == NULL) return 0u;
+		size_t count = 0u;
+		struct dirent *de;
+		while ((de = readdir(d)) != NULL && count < 32u) {
+			if (!rw_fpdec_is_cred_filename(de->d_name)) continue;
+			std::string full = cred_dir + "/" + de->d_name;
+			struct stat fst;
+			if (lstat(full.c_str(), &fst) != 0 || S_ISLNK(fst.st_mode) || !S_ISREG(fst.st_mode) ||
+			    fst.st_size <= 0 || fst.st_size > 8192) {
+				continue;
+			}
+			count++;
+			char sel[18] = "";
+			bool got_sel = false;
+			if (fst.st_size == (off_t)RW_FPDEC_MODEL_V2_SIZE) {
+				int fd = open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+				if (fd >= 0) {
+					uint8_t hdr56[56];
+					ssize_t nr = pread(fd, hdr56, sizeof(hdr56), 0);
+					close(fd);
+					if (nr == (ssize_t)sizeof(hdr56)) {
+						got_sel = rw_fpdec_extract_fpsenr2_selector(hdr56, (size_t)fst.st_size, sel);
+					}
+				}
+			}
+			if (!got_sel) {
+				got_sel = rw_fpdec_extract_selector_from_filename(de->d_name, sel);
+			}
+			std::string s = got_sel ? std::string(sel) : std::string("any");
+			bool dup = false;
+			for (const auto &ex : selectors_out) {
+				if (ex == s) { dup = true; break; }
+			}
+			if (!dup) selectors_out.push_back(s);
+		}
+		closedir(d);
+		return count;
+	}
+
+	void append_summary_log(const char *line, size_t len) {
+		if (line == NULL || len == 0u) return;
+		int cfd = open("/dev/console", O_WRONLY | O_APPEND | O_CLOEXEC);
+		if (cfd >= 0) {
+			(void)write(cfd, line, len);
+			close(cfd);
+		}
+		int lfd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
+		if (lfd >= 0) {
+			struct stat st;
+			if (fstat(lfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+			    (size_t)st.st_size + len <= RW_FPDEC_LOG_MAX_BYTES) {
+				(void)write(lfd, line, len);
+			}
+			close(lfd);
+		}
+	}
+
+	std::string run_scan_sync(const char *trigger) {
+		pthread_mutex_lock(&scan_mu);
+		std::vector<std::string> sels;
+		size_t cred_cnt = list_credentials(sels);
+		bool bin_ok = (access(fpdec_bin.c_str(), X_OK) == 0);
+
+		if (!rw_fpdec_should_spawn_scan(cred_cnt, bin_ok)) {
+			pthread_mutex_unlock(&scan_mu);
+			if (cred_cnt == 0u) {
+				return "{\"status\":\"ok\",\"skipped\":\"no_credentials\",\"cred_count\":0}";
+			}
+			return "{\"status\":\"error\",\"error\":\"fpdec_binary_missing\"}";
+		}
+
+		int pfd[2] = { -1, -1 };
+		if (pipe(pfd) != 0) {
+			pthread_mutex_unlock(&scan_mu);
+			return "{\"status\":\"error\",\"error\":\"pipe_failed\"}";
+		}
+		(void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+		(void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+		int fl = fcntl(pfd[0], F_GETFL, 0);
+		if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+
+		posix_spawn_file_actions_t fa;
+		posix_spawn_file_actions_init(&fa);
+		int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+		if (devnull >= 0) {
+			(void)posix_spawn_file_actions_adddup2(&fa, devnull, STDIN_FILENO);
+			(void)posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO);
+		}
+		(void)posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+		(void)posix_spawn_file_actions_addclose(&fa, pfd[0]);
+
+		char *argv_scan[10] = {
+			(char *)fpdec_bin.c_str(),
+			(char *)"--scan-installed",
+			(char *)"--apps-root", (char *)apps_root.c_str(),
+			(char *)"--cred-dir",  (char *)cred_dir.c_str(),
+			(char *)"--resign",    (char *)ldid_bin.c_str(),
+			(char *)"--json",
+			NULL,
+		};
+
+		pid_t pid = -1;
+		int sp = posix_spawn(&pid, fpdec_bin.c_str(), &fa, NULL, argv_scan, environ);
+		posix_spawn_file_actions_destroy(&fa);
+		if (devnull >= 0) close(devnull);
+		close(pfd[1]);
+
+		if (sp != 0 || pid <= 0) {
+			close(pfd[0]);
+			pthread_mutex_unlock(&scan_mu);
+			return "{\"status\":\"error\",\"error\":\"spawn_failed\"}";
+		}
+
+		std::string cap_out;
+		cap_out.reserve(2048u);
+		time_t deadline = time(NULL) + 120;
+		bool timed_out = false;
+		char buf[1024];
+		for (;;) {
+			time_t now = time(NULL);
+			if (now >= deadline) {
+				timed_out = true;
+				break;
+			}
+			struct pollfd rpf;
+			rpf.fd = pfd[0];
+			rpf.events = POLLIN;
+			rpf.revents = 0;
+			int pr = poll(&rpf, 1, 500);
+			if (pr > 0) {
+				ssize_t nr = read(pfd[0], buf, sizeof(buf));
+				if (nr > 0) {
+					if (cap_out.size() < RW_FPDEC_MAX_STDOUT_BYTES) {
+						size_t take = (size_t)nr;
+						if (cap_out.size() + take > RW_FPDEC_MAX_STDOUT_BYTES) {
+							take = RW_FPDEC_MAX_STDOUT_BYTES - cap_out.size();
+						}
+						cap_out.append(buf, take);
+					}
+				} else if (nr == 0) {
+					break;
+				} else if (errno != EAGAIN && errno != EINTR) {
+					break;
+				}
+			} else if (pr < 0 && errno != EINTR) {
+				break;
+			}
+		}
+		close(pfd[0]);
+		if (timed_out) {
+			(void)kill(pid, SIGKILL);
+		}
+		int status = 0;
+		while (waitpid(pid, &status, 0) < 0) {
+			if (errno != EINTR) break;
+		}
+		int exit_rc = (!timed_out && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
+
+		char clean[RW_FPDEC_MAX_STDOUT_BYTES + 64u];
+		(void)rw_fpdec_sanitize_scan_summary(cap_out.data(), cap_out.size(), clean, sizeof(clean));
+
+		uint64_t b_scan = 0ULL, b_dec = 0ULL, bin_dec = 0ULL, pg_dec = 0ULL, errs = 0ULL;
+		(void)rw_fpdec_extract_json_u64_field(clean, "bundles_scanned", &b_scan);
+		(void)rw_fpdec_extract_json_u64_field(clean, "bundles_decrypted", &b_dec);
+		(void)rw_fpdec_extract_json_u64_field(clean, "binaries_decrypted", &bin_dec);
+		(void)rw_fpdec_extract_json_u64_field(clean, "pages_decrypted", &pg_dec);
+		(void)rw_fpdec_extract_json_u64_field(clean, "errors", &errs);
+
+		pthread_mutex_lock(&mu);
+		scans_total++;
+		last_scan_ts = (int64_t)time(NULL);
+		last_scan_rc = exit_rc;
+		last_summary = clean;
+		pthread_mutex_unlock(&mu);
+
+		char logln[256];
+		int ln = snprintf(logln, sizeof(logln),
+		    "redwood_fpdec[auto]: trigger=%s rc=%d bundles=%llu decrypted_bundles=%llu binaries=%llu pages=%llu errors=%llu\n",
+		    trigger ? trigger : "auto", exit_rc,
+		    (unsigned long long)b_scan, (unsigned long long)b_dec,
+		    (unsigned long long)bin_dec, (unsigned long long)pg_dec, (unsigned long long)errs);
+		if (ln > 0) {
+			append_summary_log(logln, (size_t)ln < sizeof(logln) ? (size_t)ln : sizeof(logln) - 1u);
+		}
+
+		pthread_mutex_unlock(&scan_mu);
+		return std::string(clean);
+	}
+
+	std::string build_status_json(void) {
+		std::vector<std::string> sels;
+		size_t cred_cnt = list_credentials(sels);
+		bool bin_ok = (access(fpdec_bin.c_str(), X_OK) == 0);
+
+		pthread_mutex_lock(&mu);
+		bool active = watcher_active;
+		uint64_t scans = scans_total;
+		int64_t ts = last_scan_ts;
+		int rc = last_scan_rc;
+		std::string summary = last_summary;
+		pthread_mutex_unlock(&mu);
+
+		std::string out;
+		out.reserve(512u + summary.size());
+		char head[384];
+		snprintf(head, sizeof(head),
+		    "{\"status\":\"ok\",\"cred_dir\":\"%s\",\"fpdec_bin_present\":%s,"
+		    "\"cred_count\":%zu,\"selectors\":[",
+		    cred_dir.c_str(), bin_ok ? "true" : "false", cred_cnt);
+		out += head;
+		for (size_t i = 0u; i < sels.size(); i++) {
+			if (i > 0u) out += ",";
+			out += "\"";
+			out += sels[i];
+			out += "\"";
+		}
+		char tail[256];
+		snprintf(tail, sizeof(tail),
+		    "],\"watcher_active\":%s,\"scans_total\":%llu,\"last_scan_ts\":%lld,"
+		    "\"last_scan_rc\":%d,\"last_summary\":",
+		    active ? "true" : "false", (unsigned long long)scans,
+		    (long long)ts, rc);
+		out += tail;
+		out += summary;
+		out += "}";
+		return out;
+	}
+
+#ifdef __APPLE__
+	static int open_evtonly_dir(const std::string &path) {
+		struct stat st;
+		if (lstat(path.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+			return -1;
+		}
+		return open(path.c_str(), O_EVTONLY | O_CLOEXEC);
+	}
+
+	static void register_vnode_watch(int kq, int fd, void *udata) {
+		if (kq < 0 || fd < 0) return;
+		struct kevent kev;
+		EV_SET(&kev, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+		    NOTE_WRITE | NOTE_RENAME | NOTE_EXTEND | NOTE_LINK | NOTE_DELETE | NOTE_REVOKE,
+		    0, udata);
+		(void)kevent(kq, &kev, 1, NULL, 0, NULL);
+	}
+
+	static void *watcher_entry(void *arg) {
+		FairPlayAutoDecrypt *self = (FairPlayAutoDecrypt *)arg;
+		self->watcher_loop();
+		return NULL;
+	}
+
+	void watcher_loop(void) {
+		pthread_mutex_lock(&mu);
+		int kq = kq_fd;
+		pthread_mutex_unlock(&mu);
+		if (kq < 0) return;
+
+		int cred_fd = open_evtonly_dir(cred_dir);
+		int apps_fd = open_evtonly_dir(apps_root);
+		register_vnode_watch(kq, cred_fd, (void *)1);
+		register_vnode_watch(kq, apps_fd, (void *)2);
+
+		pthread_mutex_lock(&mu);
+		watcher_active = true;
+		pthread_mutex_unlock(&mu);
+
+		/* One-shot startup scan ONLY if credentials are already installed (zero spawn otherwise) */
+		{
+			std::vector<std::string> sels;
+			if (rw_fpdec_should_spawn_scan(list_credentials(sels), access(fpdec_bin.c_str(), X_OK) == 0)) {
+				(void)run_scan_sync("boot");
+			}
+		}
+
+		bool debounce_pending = false;
+		struct timespec debounce_ts;
+		debounce_ts.tv_sec = (time_t)(RW_FPDEC_DEBOUNCE_MS / 1000u);
+		debounce_ts.tv_nsec = (long)((RW_FPDEC_DEBOUNCE_MS % 1000u) * 1000000u);
+
+		while (!g_stop) {
+			struct kevent evs[4];
+			/* Zero-power idle: infinite timeout (NULL) when no debounce window is active */
+			int n = kevent(kq, NULL, 0, evs, 4, debounce_pending ? &debounce_ts : NULL);
+			if (g_stop) break;
+			if (n < 0) {
+				if (errno == EINTR) continue;
+				break;
+			}
+			if (n == 0) {
+				if (debounce_pending) {
+					debounce_pending = false;
+					if (apps_fd < 0) {
+						apps_fd = open_evtonly_dir(apps_root);
+						register_vnode_watch(kq, apps_fd, (void *)2);
+					}
+					(void)run_scan_sync("kqueue");
+				}
+				continue;
+			}
+			for (int i = 0; i < n; i++) {
+				if (evs[i].filter == EVFILT_USER) {
+					continue;
+				}
+				if (evs[i].filter == EVFILT_VNODE) {
+					if ((evs[i].fflags & (NOTE_DELETE | NOTE_REVOKE)) != 0u) {
+						if (evs[i].udata == (void *)1) {
+							if (cred_fd >= 0) close(cred_fd);
+							ensure_cred_dir();
+							cred_fd = open_evtonly_dir(cred_dir);
+							register_vnode_watch(kq, cred_fd, (void *)1);
+						} else if (evs[i].udata == (void *)2) {
+							if (apps_fd >= 0) close(apps_fd);
+							apps_fd = open_evtonly_dir(apps_root);
+							register_vnode_watch(kq, apps_fd, (void *)2);
+						}
+					}
+					debounce_pending = true;
+				}
+			}
+		}
+
+		pthread_mutex_lock(&mu);
+		watcher_active = false;
+		pthread_mutex_unlock(&mu);
+
+		if (cred_fd >= 0) close(cred_fd);
+		if (apps_fd >= 0) close(apps_fd);
+	}
+
+	void start(void) {
+		ensure_cred_dir();
+		int kq = kqueue();
+		if (kq < 0) return;
+		(void)fcntl(kq, F_SETFD, FD_CLOEXEC);
+		struct kevent uev;
+		EV_SET(&uev, 1u, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+		(void)kevent(kq, &uev, 1, NULL, 0, NULL);
+		pthread_mutex_lock(&mu);
+		kq_fd = kq;
+		pthread_mutex_unlock(&mu);
+		if (pthread_create(&watch_tid, NULL, watcher_entry, this) == 0) {
+			thread_started = true;
+		} else {
+			pthread_mutex_lock(&mu);
+			kq_fd = -1;
+			pthread_mutex_unlock(&mu);
+			close(kq);
+		}
+	}
+
+	void stop(void) {
+		pthread_mutex_lock(&mu);
+		int kq = kq_fd;
+		pthread_mutex_unlock(&mu);
+		if (kq >= 0) {
+			struct kevent trig;
+			EV_SET(&trig, 1u, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+			(void)kevent(kq, &trig, 1, NULL, 0, NULL);
+		}
+		if (thread_started) {
+			(void)pthread_join(watch_tid, NULL);
+			thread_started = false;
+		}
+		pthread_mutex_lock(&mu);
+		if (kq_fd >= 0) {
+			close(kq_fd);
+			kq_fd = -1;
+		}
+		pthread_mutex_unlock(&mu);
+	}
+#else
+	void start(void) { ensure_cred_dir(); }
+	void stop(void) {}
+#endif
+};
+
+static FairPlayAutoDecrypt g_fpdec;
+
 static void
 send_all(int fd, const void *buf, size_t len)
 {
@@ -1681,6 +2261,26 @@ handle_client(int cfd)
 
 		if (strcmp(path, "/health") == 0) {
 			send_http_json(cfd, 200, "OK", g_state.build_health_json());
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/fairplay/status")) {
+			if (strcmp(method, "GET") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			send_http_json(cfd, 200, "OK", g_fpdec.build_status_json());
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/fairplay/scan")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			send_http_json(cfd, 200, "OK", g_fpdec.run_scan_sync("http"));
 			close(cfd);
 			return;
 		}
@@ -1907,6 +2507,8 @@ main(int argc, char **argv)
 	fprintf(stderr, "[redwood_anisetted] listening on 127.0.0.1:%u state_dir=%s (apple-auth %s)\n",
 	    (unsigned)port, g_state.state_dir.c_str(), apple_auth::version());
 
+	g_fpdec.start();
+
 	while (!g_stop) {
 		struct pollfd pfd;
 		pfd.fd = lfd;
@@ -1920,6 +2522,7 @@ main(int argc, char **argv)
 		handle_client(cfd);
 	}
 
+	g_fpdec.stop();
 	close(lfd);
 	fprintf(stderr, "[redwood_anisetted] clean shutdown\n");
 	return 0;

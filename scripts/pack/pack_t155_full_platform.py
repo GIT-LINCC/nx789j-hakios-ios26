@@ -972,8 +972,27 @@ file "$BIN_OUT/redwood_anisetted" | grep -q "arm64e (caps: PAC00)"
 ! "$OTOOL_BIN" -L "$BIN_OUT/redwood_anisetted" | grep -q "PrivateFrameworks"
 grep -qa "midFinishProvisioning" "$BIN_OUT/redwood_anisetted"
 grep -qa "kbsync" "$BIN_OUT/redwood_anisetted"
+grep -qa "/v1/fairplay/status" "$BIN_OUT/redwood_anisetted"
+grep -qa "/v1/fairplay/scan" "$BIN_OUT/redwood_anisetted"
 ! grep -qia "annibale" "$BIN_OUT/redwood_anisetted"
-echo "  [10h/18] redwood_anisetted (arm64e PAC00 clean-room MIT apple-auth loopback daemon) OK ($(stat -c%s "$BIN_OUT/redwood_anisetted") B)"
+echo "  [10h/18] redwood_anisetted (arm64e PAC00 clean-room MIT apple-auth loopback daemon + kqueue fpdec) OK ($(stat -c%s "$BIN_OUT/redwood_anisetted") B)"
+
+# 2.10i arm64e redwood_fpdec (v58-wave14: pure-C FairPlay cryptid=1 offline decryptor, CommonCrypto/libSystem only, 0 PrivateFrameworks)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Os -Wall -Wextra -Werror \
+  -I"$USR" \
+  "$USR/redwood_fpdec.c" \
+  -o "$BIN_OUT/redwood_fpdec"
+"$CODESIGN" -f -s - "$BIN_OUT/redwood_fpdec"
+"$CODESIGN" -v "$BIN_OUT/redwood_fpdec"
+file "$BIN_OUT/redwood_fpdec" | grep -q "arm64e (caps: PAC00)"
+! "$OTOOL_BIN" -L "$BIN_OUT/redwood_fpdec" | grep -q "PrivateFrameworks"
+grep -qa "fpsenr2" "$BIN_OUT/redwood_fpdec"
+grep -qa "fpsenr1" "$BIN_OUT/redwood_fpdec"
+grep -qa -- "--scan-installed" "$BIN_OUT/redwood_fpdec"
+grep -qa "/private/var/hakios/fairplay" "$BIN_OUT/redwood_fpdec"
+! grep -qia "annibale" "$BIN_OUT/redwood_fpdec"
+echo "  [10i/19] redwood_fpdec (arm64e PAC00 pure-C FairPlay offline decryptor, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/redwood_fpdec") B)"
 
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"
@@ -1110,6 +1129,8 @@ install -m 0755 "$BIN_OUT/redwood_bio_ctl" "$STAGE/bin/redwood_bio_ctl"
 install -m 0755 "$BIN_OUT/libredwood26_bio.dylib" "$STAGE/lib/libredwood26_bio.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_ne.dylib" "$STAGE/lib/libredwood26_ne.dylib"
 install -m 0755 "$BIN_OUT/redwood_anisetted" "$STAGE/bin/redwood_anisetted"
+install -m 0755 "$BIN_OUT/redwood_fpdec" "$STAGE/bin/redwood_fpdec"
+"$CODESIGN" -v "$STAGE/bin/redwood_fpdec"
 install -m 0644 "$USR/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist"
 install -m 0644 "$USR/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist"
 install -m 0644 "$USR/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist"
@@ -1879,6 +1900,8 @@ meta = {{
     "store_dylib_bytes": (stage / "lib/libredwood26_store.dylib").stat().st_size,
     "anisetted_sha": sha(stage / "bin/redwood_anisetted"),
     "anisetted_bytes": (stage / "bin/redwood_anisetted").stat().st_size,
+    "fpdec_sha": sha(stage / "bin/redwood_fpdec"),
+    "fpdec_bytes": (stage / "bin/redwood_fpdec").stat().st_size,
     "ne_dylib_sha": sha(stage / "lib/libredwood26_ne.dylib"),
     "ne_dylib_bytes": (stage / "lib/libredwood26_ne.dylib").stat().st_size,
     "isp_ov02f10_sha": sha(stage / "fw/camera-ov02f10.isp") if (stage / "fw/camera-ov02f10.isp").is_file() else "",
@@ -2151,6 +2174,8 @@ def main(argv: list[str] | None = None) -> int:
         "store_dylib_bytes": rmeta.get("store_dylib_bytes", 0),
         "anisetted_sha": rmeta.get("anisetted_sha", ""),
         "anisetted_bytes": rmeta.get("anisetted_bytes", 0),
+        "fpdec_sha": rmeta.get("fpdec_sha", ""),
+        "fpdec_bytes": rmeta.get("fpdec_bytes", 0),
         "ne_dylib_sha": rmeta.get("ne_dylib_sha", ""),
         "ne_dylib_bytes": rmeta.get("ne_dylib_bytes", 0),
         "isp_ov02f10_sha": rmeta.get("isp_ov02f10_sha", ""),

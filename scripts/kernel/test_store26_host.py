@@ -189,7 +189,14 @@ def gate1_static_and_lf() -> None:
     assert '"/store/start"' in amtxt and '"/store/finish"' in amtxt and '"/store/erase"' in amtxt
     assert "RW_ANI_MAX_BODY_BYTES" in amtxt and "RW_ANI_MAX_PROV_SESSIONS" in amtxt and "RW_ANI_PROV_SESSION_TTL_SEC" in amtxt
     assert "poll(&pfd, 1, -1)" in amtxt and "/shutdown" in amtxt
+    assert "RW_V58_FPDEC_WATCH_LOGIC" in amtxt and "/v1/fairplay/status" in amtxt and "/v1/fairplay/scan" in amtxt
+    assert "EVFILT_VNODE" in amtxt and "NOTE_WRITE" in amtxt
     assert "annibale" not in amtxt.lower()
+    fpdec_h = REPO / "userland/redwood_fpdec.h"
+    fpdec_c = REPO / "userland/redwood_fpdec.c"
+    assert fpdec_h.is_file() and b"\r" not in fpdec_h.read_bytes()
+    assert fpdec_c.is_file() and b"\r" not in fpdec_c.read_bytes()
+    assert b"annibale" not in fpdec_c.read_bytes().lower()
     aa_patch = REPO / "patches/apple-auth-store-v1-md.patch"
     assert aa_patch.is_file() and b"\r\n" not in aa_patch.read_bytes()
     aa_ptxt = aa_patch.read_text(encoding="utf-8")
