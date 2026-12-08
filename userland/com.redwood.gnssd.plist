@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnablePressuredExit</key>
+	<true/>
+	<key>ExitTimeOut</key>
+	<integer>3</integer>
+	<key>JetsamProperties</key>
+	<dict>
+		<key>ActiveSoftMemoryLimit</key>
+		<integer>16</integer>
+		<key>InactiveHardMemoryLimit</key>
+		<integer>16</integer>
+		<key>JetsamMemoryLimit</key>
+		<integer>24</integer>
+		<key>JetsamPriority</key>
+		<integer>40</integer>
+	</dict>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>Label</key>
+	<string>com.redwood.gnssd</string>
+	<key>POSIXSpawnType</key>
+	<string>Adaptive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/redwood_gnssd</string>
+		<string>--on-demand</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/private/var/tmp/redwood_gnssd.log</string>
+	<key>StandardOutPath</key>
+	<string>/dev/null</string>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>

@@ -28,6 +28,12 @@
 
 #include "redwood_gps.h"
 
+/* Wave 30: internal prototypes (keeps redwood_gps.h ABI untouched) */
+void rw_gps_state_on_transport_unbind(struct rw_gps_probe_state *st);
+size_t rw_gps_format_gnss_stats(const struct rw_gps_probe_state *st,
+    const struct rw_gps_ring *ring, uint32_t writer_opens, uint32_t quiesced,
+    char *buf, size_t cap);
+
 #ifdef KERNEL
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -1312,6 +1318,8 @@ rw_gps_state_on_qrtr_server(struct rw_gps_probe_state *st, uint32_t svc,
 			st->reg_events_fallback = false;
 			st->xtra_inflight = false;
 			st->xtra_sent_ms = 0ULL;
+			st->orbits_valid_hours = 0u;
+			st->orbits_valid_start_utc = 0ULL;
 			if (was_active) {
 				st->pending_cmd_mask |= RW_GPS_CMD_SET_NMEA | RW_GPS_CMD_SET_OPMODE |
 				    RW_GPS_CMD_START_SESSION;
@@ -1322,6 +1330,38 @@ rw_gps_state_on_qrtr_server(struct rw_gps_probe_state *st, uint32_t svc,
 		st->cdfw_found = true;
 	} else if (svc == RW_GPS_QRTR_SVC_SLIM) {
 		st->slim_found = true;
+	}
+}
+
+/*
+ * Wave 30: Clean MPSS transport disconnect / SSR unbind state transition.
+ * Preserves active Stage 2 session intent into pending_cmd_mask so subsequent
+ * redwood_gps_bind_transport() + QRTR LOC re-discovery seamlessly re-arms GNSS,
+ * while clearing loc_found and stale ephemeris validity so redwood_gnssd observes
+ * a clean 0 -> 1 reconnect edge and immediately re-injects UTC/POS/XTRA.
+ */
+void
+rw_gps_state_on_transport_unbind(struct rw_gps_probe_state *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	bool was_active = st->stage2_active;
+	st->transport_bound = false;
+	st->loc_found = false;
+	st->stage2_active = false;
+	st->fix_session_state = 0u;
+	st->engine_state = (uint32_t)RW_GPS_ENGINE_UNKNOWN;
+	st->stage2_start_ms = 0ULL;
+	st->first_fix_ms = 0ULL;
+	st->xtra_inflight = false;
+	st->xtra_sent_ms = 0ULL;
+	st->orbits_valid_hours = 0u;
+	st->orbits_valid_start_utc = 0ULL;
+	if (was_active) {
+		st->pending_cmd_mask |= RW_GPS_CMD_SET_NMEA | RW_GPS_CMD_SET_OPMODE |
+		    RW_GPS_CMD_START_SESSION;
+		st->pending_cmd_mask &= ~RW_GPS_CMD_STOP_SESSION;
 	}
 }
 
@@ -2587,6 +2627,58 @@ rw_gps_format_probe(const struct rw_gps_probe_state *st, char *buf, size_t cap)
 	return rw_gps_format_probe_ex(st, NULL, buf, cap);
 }
 
+/*
+ * Wave 30: Unified compact fleet telemetry formatter for hw.nx789j_gnss_stats
+ * (pure-integer, FP_ARITH=0, zero secrets, exposes writer open count & quiesce state).
+ */
+size_t
+rw_gps_format_gnss_stats(const struct rw_gps_probe_state *st, const struct rw_gps_ring *ring,
+    uint32_t writer_opens, uint32_t quiesced, char *buf, size_t cap)
+{
+	if (buf == NULL || cap == 0u) {
+		return 0u;
+	}
+	if (st == NULL) {
+		int n0 = snprintf(buf, cap, "state=uninit lun5_touched=0");
+		return (n0 > 0) ? (((size_t)n0 >= cap) ? (cap - 1u) : (size_t)n0) : 0u;
+	}
+	uint32_t active_readers = 0u;
+	uint32_t ring_drops = 0u;
+	if (ring != NULL) {
+		ring_drops = ring->evt_drops;
+		for (uint32_t i = 0u; i < RW_GPS_MAX_READERS; i++) {
+			if (ring->readers[i].active) {
+				active_readers++;
+			}
+		}
+	}
+	uint32_t duty_ms = (st->desired_min_interval_ms > 0u) ? st->desired_min_interval_ms : 1000u;
+	uint32_t duty_acc = (st->desired_accuracy_level >= (uint8_t)RW_GPS_ACCURACY_LOW &&
+	    st->desired_accuracy_level <= (uint8_t)RW_GPS_ACCURACY_HIGH) ?
+	    (uint32_t)st->desired_accuracy_level : (uint32_t)RW_GPS_ACCURACY_HIGH;
+	int n = snprintf(buf, cap,
+	    "state=%s transport=%s loc=%u(n=%u,p=%u) dms=%d s2=%u writers=%u "
+	    "fix=%u/%u ttff_ms=%u orbits=%uh xtra=%u/%u(to=%u) utc=%u pos=%u "
+	    "rx=%u/%u tx=%u/%u duty=(%ums,acc=%u) ring=(r=%u/%u,drop=%u) quiesced=%u lun5_touched=%u",
+	    rw_gps_state_verdict(st),
+	    st->transport_bound ? "bound" : (st->loc_found ? "seen" : "inactive"),
+	    st->loc_found ? 1u : 0u, st->loc_node, st->loc_port,
+	    st->dms_op_mode, st->stage2_active ? 1u : 0u, writer_opens,
+	    st->pos_fix_cnt, st->pos_ind_cnt, st->last_ttff_ms,
+	    (unsigned)st->orbits_valid_hours,
+	    (unsigned)st->xtra_parts_acked, (unsigned)st->xtra_total_parts,
+	    st->xtra_timeout_cnt, st->utc_inject_ok_cnt, st->pos_inject_ok_cnt,
+	    st->rx_packets, st->rx_bad_packets, st->tx_packets, st->tx_errors,
+	    duty_ms, duty_acc,
+	    active_readers, (unsigned)RW_GPS_MAX_READERS, ring_drops,
+	    quiesced != 0u ? 1u : 0u, st->lun5_touched ? 1u : 0u);
+	if (n < 0) {
+		buf[0] = '\0';
+		return 0u;
+	}
+	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
+}
+
 /* ========================================================================== *
  * Section 5: XNU-12377 kernel integration, /dev/redwood-gps & sysctls        *
  * ========================================================================== */
@@ -2882,10 +2974,7 @@ redwood_gps_unbind_transport(void)
 	gps_ensure_init_locked();
 	g_gps_tx_fn = NULL;
 	g_gps_tx_ctx = NULL;
-	g_gps_state.transport_bound = false;
-	g_gps_state.stage2_active = false;
-	g_gps_state.xtra_inflight = false;
-	g_gps_state.xtra_sent_ms = 0ULL;
+	rw_gps_state_on_transport_unbind(&g_gps_state);
 	lck_mtx_unlock(&gps_lock);
 	wakeup(&g_gps_ring.evts);
 }
@@ -2973,6 +3062,22 @@ sysctl_nx789j_gps_probe(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
 
+static int
+sysctl_nx789j_gnss_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char buf[384];
+	uint32_t q = __atomic_load_n(&g_gps_quiesced, __ATOMIC_ACQUIRE);
+
+	lck_mtx_lock(&gps_lock);
+	gps_ensure_init_locked();
+	(void)rw_gps_format_gnss_stats(&g_gps_state, &g_gps_ring, g_gps_writer_opens,
+	    q, buf, sizeof(buf));
+	lck_mtx_unlock(&gps_lock);
+
+	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+}
+
 /*
  * Opt-in runtime control sysctl:
  *   0 = stop Stage 2 session (idle)
@@ -3021,6 +3126,10 @@ sysctl_nx789j_gps_ctrl(__unused struct sysctl_oid *oidp, __unused void *arg1,
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_gps_probe, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sysctl_nx789j_gps_probe, "A",
     "NX789J SM8750 GNSS/QMI_LOC probe & live telemetry summary (zero LUN5 write)");
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_gnss_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_gnss_stats, "A",
+    "NX789J SM8750 unified GNSS/QMI_LOC fleet telemetry summary (zero LUN5 write)");
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_gps_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, sysctl_nx789j_gps_ctrl, "I",

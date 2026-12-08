@@ -60,6 +60,8 @@ _Static_assert(sizeof(struct rw_gnssd_sensor_event) == 32u, "redwood_sensor_even
 #define RW_GNSSD_FALLBACK_TIMEOUT_MS    8000ULL          /* release to Wi-Fi WPS after 8 s indoor */
 #define RW_GNSSD_INDOOR_LP_THRESH_MS    30000ULL         /* switch MPSS to 5s LOW duty after 30s indoor */
 #define RW_GNSSD_LP_INTERVAL_MS         5000u
+#define RW_GNSSD_INDOOR_DEEP_LP_MS      300000ULL        /* switch MPSS to 15s LOW duty after 5m indoor */
+#define RW_GNSSD_DEEP_LP_INTERVAL_MS    15000u
 #define RW_GNSSD_XTRA_MIN_VALID_HOURS   6u               /* renew XTRA when remaining validity <= 6 h */
 #define RW_GNSSD_XTRA_COOLDOWN_MS       300000ULL        /* >= 5 min between XTRA re-injections */
 #define RW_GNSSD_XTRA_MAX_FILE_AGE_SEC  (7ULL * 86400ULL) /* reject >7d stale cached xtra3grc.bin */
@@ -459,8 +461,11 @@ rw_gnssd_compute_poll_sleep_ms(bool loc_found, bool stage2_active, bool sim_acti
 }
 
 /*
- * Adaptive MPSS RF duty-cycle selector: drops to 5 s / LOW accuracy after > 30 s indoor
- * outage, and immediately restores base_interval_ms / HIGH accuracy on first re-acquired fix.
+ * Adaptive MPSS RF duty-cycle selector:
+ *   - 0..30 s indoor: base_interval_ms / HIGH accuracy
+ *   - 30 s..5 m indoor: 5 s / LOW accuracy
+ *   - > 5 m continuous indoor: 15 s / LOW accuracy (3x lower RF wakeup power)
+ *   - Immediately restores base_interval_ms / HIGH accuracy on first re-acquired fix.
  */
 static inline void
 rw_gnssd_compute_mpss_duty(uint32_t base_interval_ms, bool sim_active, uint64_t outage_ms,
@@ -468,6 +473,16 @@ rw_gnssd_compute_mpss_duty(uint32_t base_interval_ms, bool sim_active, uint64_t 
 {
 	uint32_t base = (base_interval_ms >= 200u && base_interval_ms <= 60000u) ?
 	    base_interval_ms : 1000u;
+	if (!sim_active && outage_ms > RW_GNSSD_INDOOR_DEEP_LP_MS) {
+		if (out_interval_ms != NULL) {
+			*out_interval_ms = (base < RW_GNSSD_DEEP_LP_INTERVAL_MS) ?
+			    RW_GNSSD_DEEP_LP_INTERVAL_MS : base;
+		}
+		if (out_accuracy != NULL) {
+			*out_accuracy = (uint8_t)RW_GPS_ACCURACY_LOW;
+		}
+		return;
+	}
 	if (!sim_active && outage_ms > RW_GNSSD_INDOOR_LP_THRESH_MS) {
 		if (out_interval_ms != NULL) {
 			*out_interval_ms = (base < RW_GNSSD_LP_INTERVAL_MS) ? RW_GNSSD_LP_INTERVAL_MS : base;
@@ -483,6 +498,24 @@ rw_gnssd_compute_mpss_duty(uint32_t base_interval_ms, bool sim_active, uint64_t 
 	if (out_accuracy != NULL) {
 		*out_accuracy = (uint8_t)RW_GPS_ACCURACY_HIGH;
 	}
+}
+
+/*
+ * Wave 30: Reset prior-lifecycle XTRA cooldown & retry backoff when MPSS QMI_LOC
+ * transitions 0 -> 1 (cold bring-up or post-SSR reconnect) so fresh cold-start XTRA
+ * assistance uploads immediately instead of waiting out an obsolete 5-minute cooldown.
+ */
+static inline bool
+rw_gnssd_on_mpss_reconnect(bool now_loc, bool prev_loc_found,
+    uint64_t *last_xtra_ok_ms, uint64_t *next_xtra_retry_ms, uint32_t *xtra_fail_streak)
+{
+	if (!now_loc || prev_loc_found) {
+		return false;
+	}
+	if (last_xtra_ok_ms != NULL) *last_xtra_ok_ms = 0ULL;
+	if (next_xtra_retry_ms != NULL) *next_xtra_retry_ms = 0ULL;
+	if (xtra_fail_streak != NULL) *xtra_fail_streak = 0u;
+	return true;
 }
 
 /* Decide whether cached XTRA ephemeris should be uploaded (skip if modem orbits still fresh) */
@@ -1851,6 +1884,8 @@ main(int argc, char **argv)
 			last_status_ms = now_ms;
 			if (ioctl(fd, RW_GPS_IOC_GET_STATUS, &gst) == 0) {
 				bool now_loc = (gst.loc_found != 0u);
+				(void)rw_gnssd_on_mpss_reconnect(now_loc, prev_loc_found,
+				    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak);
 				if (rw_gnssd_should_rearm_session(now_loc, prev_loc_found,
 				    gst.stage2_active != 0u, last_rearm_ms, now_ms)) {
 					last_rearm_ms = now_ms;
@@ -1883,6 +1918,14 @@ main(int argc, char **argv)
 					}
 				}
 				prev_loc_found = now_loc;
+			} else if (errno == EBADF || errno == ENODEV || errno == ENXIO) {
+				int nfd = open(RW_GPS_DEV_PATH, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+				if (nfd >= 0) {
+					close(fd);
+					fd = nfd;
+					prev_loc_found = false;
+					gst.stage2_active = 0u;
+				}
 			}
 		}
 

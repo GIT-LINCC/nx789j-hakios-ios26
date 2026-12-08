@@ -1510,7 +1510,7 @@ rw_locationd_init(void)
 	}
 
 	if (notify_register_check(RW_LOC_DEMAND_NOTIFY_NAME, &dtok) == NOTIFY_STATUS_OK) {
-		(void)notify_set_state(dtok, rw_loc_demand_encode_pid((uint32_t)pid));
+		(void)notify_set_state(dtok, enabled_state == 0 ? 0ULL : rw_loc_demand_encode_pid((uint32_t)pid));
 		(void)notify_post(RW_LOC_DEMAND_NOTIFY_NAME);
 	}
 	say("[redwood26-location] locationd ready (pid=%d, loc_en=%d%s, wifi_loc=%d, wifi_svc=%d)\n",

@@ -210,6 +210,17 @@ def run_static_checks() -> None:
     assert "slotIdx > 0u" in drv_code, "0-byte slot 0 EOF must fail-closed instead of resetting keybag"
     assert "fsync=%llu/%llu wr_us=%llu/%llu perm=%llu" in drv_code
 
+    # Wave 30 unified fleet telemetry (hw.nx789j_aks_stats) + zero-lock-nesting guard across AKS -> ACM:
+    assert "rw_aks_format_stats_line(" in core_code
+    assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_aks_stats," in drv_code
+    assert "CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in drv_code
+    aks_st_start = drv_txt.index("nx789jAksStatsSysctl SYSCTL_HANDLER_ARGS")
+    aks_st_end = drv_txt.index("SYSCTL_PROC(_hw, OID_AUTO, nx789j_aks_stats,", aks_st_start)
+    aks_st_body = drv_txt[aks_st_start:aks_st_end]
+    st_unlock = aks_st_body.index("IOLockUnlock(gAKSLock);")
+    st_acm_q = aks_st_body.index("MiniAppleCredentialManagerQueryStatsKernel(")
+    assert st_unlock < st_acm_q, "nx789jAksStatsSysctl must unlock gAKSLock BEFORE querying ACM stats (zero lock nesting)!"
+
     # Verify CONFIG_PROTECT is still NOT enabled in hfs_vnops.c
     if HFS_VNOPS.is_file():
         hfs_txt = HFS_VNOPS.read_text(encoding="utf-8", errors="replace")
@@ -1897,6 +1908,78 @@ main(int argc, char **argv)
 		}
 		CHECK("Wave 29 50-cycle Set/Change/Reboot-Verify/Off persistence stress 100% consistent",
 		      stressOk && engS.record.generation >= 151u && engS.writeOps > 0u);
+	}
+
+	/* --- Test 18 (Wave 30): Unified hw.nx789j_aks_stats non-secret telemetry formatter & bounds --- */
+	{
+		struct RwAksTelemetrySnap snap;
+		char line[448];
+		memset(&snap, 0, sizeof(snap));
+		snap.loaded = false;
+		snap.cryptoGood = true;
+		snap.resetRequested = false;
+		snap.stats.callsOk = 3u;
+		snap.stats.selUnsup = 2u;
+		snap.acmActive = 1u;
+		snap.acmSepRej = 6u;
+		size_t nUn = rw_aks_format_stats_line(&snap, line, sizeof(line));
+		CHECK("Wave 30 aks_stats unloaded format contains crypto=ok, ops & acm counters",
+		      nUn > 30u && nUn < sizeof(line) &&
+		      strstr(line, "state=unloaded crypto=ok reset=0") != nullptr &&
+		      strstr(line, "ops=(ok=3,err=0,unsup=2)") != nullptr &&
+		      strstr(line, "acm=(act=1,pol=0/0,bio_rej=0,sep_rej=6)") != nullptr);
+
+		memset(&snap, 0, sizeof(snap));
+		snap.loaded = true;
+		snap.cryptoGood = true;
+		snap.damaged = false;
+		snap.hasPasscode = true;
+		snap.sls = RW_AKS_LOCK_UNLOCKED;
+		snap.ss = RW_AKS_STATE_UNLOCKED_ONCE;
+		snap.generation = 17u;
+		snap.kdfAlg = RW_AKS_KDF_ARGON2ID;
+		snap.kdfMemKiB = 16384u;
+		snap.kdfPasses = 2u;
+		snap.lastKdfMs = 48u;
+		snap.fullSyncOk = 12u;
+		snap.fullSyncFb = 0u;
+		snap.lastWriteUs = 320u;
+		snap.maxWriteUs = 1450u;
+		snap.permRepairs = 1u;
+		snap.stats.callsOk = 90u;
+		snap.stats.callsErr = 2u;
+		snap.stats.selUnsup = 4u;
+		snap.stats.wrapOk = 15u;
+		snap.stats.unwrapOk = 40u;
+		snap.stats.unwrapErr = 1u;
+		snap.stats.verifyOk = 3u;
+		snap.stats.verifyFail = 1u;
+		snap.stats.unlockOk = 2u;
+		snap.stats.unlockFail = 0u;
+		snap.stats.changeOk = 1u;
+		snap.stats.changeAbort = 1u;
+		snap.acmActive = 2u;
+		snap.acmPolOk = 5u;
+		snap.acmPolFail = 1u;
+		snap.acmBioRej = 0u;
+		snap.acmSepRej = 7u;
+		size_t nLd = rw_aks_format_stats_line(&snap, line, sizeof(line));
+		CHECK("Wave 30 aks_stats loaded format emits all non-secret AKS + ACM counters",
+		      nLd > 120u && nLd < sizeof(line) &&
+		      strstr(line, "bag=ok passcode=set sls=0 ss=0x4") != nullptr &&
+		      strstr(line, "fsync=12/0 wr_us=320/1450 perm=1") != nullptr &&
+		      strstr(line, "ops=(ok=90,err=2,unsup=4)") != nullptr &&
+		      strstr(line, "wrap=(ok=15,unw=40/1)") != nullptr &&
+		      strstr(line, "auth=(v=3/1,u=2/0,chg=1/1)") != nullptr &&
+		      strstr(line, "acm=(act=2,pol=5/1,bio_rej=0,sep_rej=7)") != nullptr);
+
+		char tiny[24];
+		CHECK("Wave 30 aks_stats short-buffer truncation & NULL guards safe",
+		      rw_aks_format_stats_line(&snap, tiny, sizeof(tiny)) == sizeof(tiny) - 1u &&
+		      tiny[sizeof(tiny) - 1u] == '\0' &&
+		      rw_aks_format_stats_line(nullptr, line, sizeof(line)) == 0u &&
+		      rw_aks_format_stats_line(&snap, nullptr, sizeof(line)) == 0u &&
+		      rw_aks_format_stats_line(&snap, line, 0u) == 0u);
 	}
 
 	/* Memory balance check (in addition to LSan) */

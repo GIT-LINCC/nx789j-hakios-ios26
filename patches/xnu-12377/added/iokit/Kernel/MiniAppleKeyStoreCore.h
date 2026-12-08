@@ -1961,6 +1961,117 @@ struct RwAksPendingChange {
 	uint8_t            roots[RW_AKS_WRAPPED_TIERS][RW_AKS_ROOT_SIZE];
 };
 
+struct RwAksStats {
+	uint64_t callsOk;
+	uint64_t callsErr;
+	uint64_t selUnsup;
+	uint64_t wrapOk;
+	uint64_t unwrapOk;
+	uint64_t unwrapErr;
+	uint64_t verifyOk;
+	uint64_t verifyFail;
+	uint64_t unlockOk;
+	uint64_t unlockFail;
+	uint64_t changeOk;
+	uint64_t changeAbort;
+};
+
+/* Pure-integer non-secret telemetry snapshot for hw.nx789j_aks_stats (populated lock-free across AKS + ACM) */
+struct RwAksTelemetrySnap {
+	bool              loaded;
+	bool              cryptoGood;
+	bool              resetRequested;
+	bool              damaged;
+	bool              hasPasscode;
+	uint32_t          sls;
+	uint32_t          ss;
+	uint32_t          failedAttempts;
+	uint32_t          blockedSec;
+	uint32_t          gracePeriod;
+	uint64_t          generation;
+	uint32_t          kdfAlg;
+	uint32_t          kdfMemKiB;
+	uint32_t          kdfPasses;
+	uint32_t          lastKdfMs;
+	uint32_t          pendingHandle;
+	uint64_t          fullSyncOk;
+	uint64_t          fullSyncFb;
+	uint64_t          lastWriteUs;
+	uint64_t          maxWriteUs;
+	uint64_t          permRepairs;
+	struct RwAksStats stats;
+	uint32_t          acmActive;
+	uint64_t          acmPolOk;
+	uint64_t          acmPolFail;
+	uint64_t          acmBioRej;
+	uint64_t          acmSepRej;
+};
+
+static inline size_t
+rw_aks_format_stats_line(const struct RwAksTelemetrySnap *snap, char *buf, size_t cap)
+{
+	if (snap == NULL || buf == NULL || cap == 0u) {
+		return 0u;
+	}
+	int n;
+	if (!snap->loaded) {
+		n = snprintf(buf, cap,
+		    "state=unloaded crypto=%s reset=%u ops=(ok=%llu,err=%llu,unsup=%llu) "
+		    "acm=(act=%u,pol=%llu/%llu,bio_rej=%llu,sep_rej=%llu)",
+		    snap->cryptoGood ? "ok" : "FAIL",
+		    snap->resetRequested ? 1u : 0u,
+		    (unsigned long long)snap->stats.callsOk,
+		    (unsigned long long)snap->stats.callsErr,
+		    (unsigned long long)snap->stats.selUnsup,
+		    snap->acmActive,
+		    (unsigned long long)snap->acmPolOk,
+		    (unsigned long long)snap->acmPolFail,
+		    (unsigned long long)snap->acmBioRej,
+		    (unsigned long long)snap->acmSepRej);
+	} else {
+		const char *kdfName = (snap->kdfAlg == RW_AKS_KDF_ARGON2ID) ? "argon2id" :
+		                      (snap->kdfAlg == RW_AKS_KDF_PBKDF2) ? "pbkdf2" : "none";
+		n = snprintf(buf, cap,
+		    "bag=%s passcode=%s sls=%u ss=0x%x failed=%u blocked=%u grace=%u gen=%llu "
+		    "kdf=%s(%uKiB,%u) last_ms=%u pending=%u fsync=%llu/%llu wr_us=%llu/%llu perm=%llu "
+		    "ops=(ok=%llu,err=%llu,unsup=%llu) wrap=(ok=%llu,unw=%llu/%llu) "
+		    "auth=(v=%llu/%llu,u=%llu/%llu,chg=%llu/%llu) "
+		    "acm=(act=%u,pol=%llu/%llu,bio_rej=%llu,sep_rej=%llu)",
+		    snap->damaged ? "damaged" : "ok",
+		    snap->hasPasscode ? "set" : "none",
+		    snap->sls, snap->ss, snap->failedAttempts, snap->blockedSec, snap->gracePeriod,
+		    (unsigned long long)snap->generation,
+		    kdfName, snap->kdfMemKiB, snap->kdfPasses, snap->lastKdfMs, snap->pendingHandle,
+		    (unsigned long long)snap->fullSyncOk,
+		    (unsigned long long)snap->fullSyncFb,
+		    (unsigned long long)snap->lastWriteUs,
+		    (unsigned long long)snap->maxWriteUs,
+		    (unsigned long long)snap->permRepairs,
+		    (unsigned long long)snap->stats.callsOk,
+		    (unsigned long long)snap->stats.callsErr,
+		    (unsigned long long)snap->stats.selUnsup,
+		    (unsigned long long)snap->stats.wrapOk,
+		    (unsigned long long)snap->stats.unwrapOk,
+		    (unsigned long long)snap->stats.unwrapErr,
+		    (unsigned long long)snap->stats.verifyOk,
+		    (unsigned long long)snap->stats.verifyFail,
+		    (unsigned long long)snap->stats.unlockOk,
+		    (unsigned long long)snap->stats.unlockFail,
+		    (unsigned long long)snap->stats.changeOk,
+		    (unsigned long long)snap->stats.changeAbort,
+		    snap->acmActive,
+		    (unsigned long long)snap->acmPolOk,
+		    (unsigned long long)snap->acmPolFail,
+		    (unsigned long long)snap->acmBioRej,
+		    (unsigned long long)snap->acmSepRej);
+	}
+	if (n < 0) {
+		buf[0] = '\0';
+		return 0u;
+	}
+	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
+}
+
 struct RwAksEngine {
 	struct RwAksPlatformOps ops;
 	bool     initialized;
@@ -1989,6 +2100,7 @@ struct RwAksEngine {
 	uint64_t blockedUntilUptimeNs;
 	struct RwAksRecord record;
 	struct RwAksPendingChange pending;
+	struct RwAksStats stats;
 	uint8_t  tierRoot[5][RW_AKS_ROOT_SIZE]; /* 0:A, 1:B, 2:C, 3:P, 4:D */
 	bool     tierLoaded[5];
 };

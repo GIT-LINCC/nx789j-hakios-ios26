@@ -41,6 +41,9 @@ bool    MiniAppleCredentialManagerCopyPassphrase(const uint8_t *extHandle, size_
             uint8_t *outBuf, size_t maxLen, size_t *outLen);
 bool    MiniAppleCredentialManagerAttachVerifiedPassphrase(const uint8_t *extHandle, size_t extLen,
             const uint8_t *pass, size_t passLen);
+void    MiniAppleCredentialManagerQueryStatsKernel(uint32_t *activeOut,
+            uint64_t *polOkOut, uint64_t *polFailOut,
+            uint64_t *bioRejOut, uint64_t *sepRejOut);
 int32_t MiniAppleKeyStoreVerifyPasscodeKernel(const uint8_t *passcode, size_t len);
 void    MiniAppleKeyStoreQueryStateKernel(bool *hasPasscodeOut, bool *lockedOut,
             uint32_t *failedOut, uint32_t *blockedSecOut);
@@ -99,6 +102,30 @@ MiniAppleCredentialManagerAttachVerifiedPassphrase(const uint8_t *extHandle, siz
 	bool ok = rw_acm_attach_verified_passphrase(&gACM, extHandle, extLen, pass, passLen);
 	IOLockUnlock(gACMLock);
 	return ok;
+}
+
+void
+MiniAppleCredentialManagerQueryStatsKernel(uint32_t *activeOut,
+    uint64_t *polOkOut, uint64_t *polFailOut,
+    uint64_t *bioRejOut, uint64_t *sepRejOut)
+{
+	uint32_t act = 0u;
+	uint64_t pOk = 0u, pFail = 0u, bRej = 0u, sRej = 0u;
+
+	if (gACMLock != NULL) {
+		IOLockLock(gACMLock);
+		act = rw_acm_active_count(&gACM);
+		pOk = gACM.stats.policyOk;
+		pFail = gACM.stats.policyFail;
+		bRej = gACM.stats.bioRejected;
+		sRej = gACM.stats.sepRejected;
+		IOLockUnlock(gACMLock);
+	}
+	if (activeOut != NULL) *activeOut = act;
+	if (polOkOut != NULL) *polOkOut = pOk;
+	if (polFailOut != NULL) *polFailOut = pFail;
+	if (bioRejOut != NULL) *bioRejOut = bRej;
+	if (sepRejOut != NULL) *sepRejOut = sRej;
 }
 
 /* =========================================================================

@@ -49,6 +49,9 @@ bool    MiniAppleCredentialManagerCopyPassphrase(const uint8_t *extHandle, size_
             uint8_t *outBuf, size_t maxLen, size_t *outLen);
 bool    MiniAppleCredentialManagerAttachVerifiedPassphrase(const uint8_t *extHandle, size_t extLen,
             const uint8_t *pass, size_t passLen);
+void    MiniAppleCredentialManagerQueryStatsKernel(uint32_t *activeOut,
+            uint64_t *polOkOut, uint64_t *polFailOut,
+            uint64_t *bioRejOut, uint64_t *sepRejOut);
 int32_t MiniAppleKeyStoreVerifyPasscodeKernel(const uint8_t *passcode, size_t len);
 void    MiniAppleKeyStoreQueryStateKernel(bool *hasPasscodeOut, bool *lockedOut,
             uint32_t *failedOut, uint32_t *blockedSecOut);
@@ -81,6 +84,18 @@ MiniAppleCredentialManagerAttachVerifiedPassphrase(__unused const uint8_t *extHa
     __unused size_t extLen, __unused const uint8_t *pass, __unused size_t passLen)
 {
 	return false;
+}
+
+extern "C" __attribute__((weak)) void
+MiniAppleCredentialManagerQueryStatsKernel(uint32_t *activeOut,
+    uint64_t *polOkOut, uint64_t *polFailOut,
+    uint64_t *bioRejOut, uint64_t *sepRejOut)
+{
+	if (activeOut != NULL) *activeOut = 0u;
+	if (polOkOut != NULL) *polOkOut = 0u;
+	if (polFailOut != NULL) *polFailOut = 0u;
+	if (bioRejOut != NULL) *bioRejOut = 0u;
+	if (sepRejOut != NULL) *sepRejOut = 0u;
 }
 
 /* =========================================================================
@@ -462,6 +477,65 @@ static SYSCTL_PROC(_hw, OID_AUTO, nx789j_keystore,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, nx789jKeystoreSysctl, "A",
     "NX789J AppleKeyStore non-secret status");
+
+/*
+ * Wave 30: Unified fleet telemetry sysctl (hw.nx789j_aks_stats).
+ * Acquires gAKSLock to snapshot KeyStore state, releases gAKSLock BEFORE querying
+ * MiniAppleCredentialManagerQueryStatsKernel() so gAKSLock and gACMLock NEVER nest.
+ */
+static int
+nx789jAksStatsSysctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	char line[448];
+	struct RwAksTelemetrySnap snap;
+
+	if (gAKSLock == NULL) {
+		return ENOENT;
+	}
+	memset(&snap, 0, sizeof(snap));
+
+	IOLockLock(gAKSLock);
+	snap.loaded = gKS.loaded;
+	snap.cryptoGood = gKS.cryptoGood;
+	snap.resetRequested = gKS.resetRequested;
+	snap.stats = gKS.stats;
+	if (gKS.loaded) {
+		snap.damaged = gKS.damaged;
+		snap.hasPasscode = (gKS.record.hasPasscode != 0u);
+		snap.sls = rw_aks_lock_state(snap.hasPasscode, gKS.locked, gKS.damaged);
+		snap.ss = rw_aks_state_flags(snap.hasPasscode, gKS.locked, gKS.unlockedOnce, gKS.damaged);
+		snap.failedAttempts = gKS.record.failedAttempts;
+		snap.blockedSec = rw_aks_seconds_blocked(xnuUptimeNs(NULL), gKS.blockedUntilUptimeNs);
+		snap.gracePeriod = gKS.record.gracePeriod;
+		snap.generation = gKS.record.generation;
+		snap.kdfAlg = gKS.record.kdfAlg;
+		snap.kdfMemKiB = gKS.record.kdfMemKiB;
+		snap.kdfPasses = gKS.record.kdfPasses;
+		snap.lastKdfMs = gKS.lastKdfMs;
+		snap.pendingHandle = gKS.pendingValid ? gKS.pendingHandle : 0u;
+		snap.fullSyncOk = gAKSFullSyncOk;
+		snap.fullSyncFb = gAKSFullSyncFb;
+		snap.lastWriteUs = gKS.lastWriteUs;
+		snap.maxWriteUs = gKS.maxWriteUs;
+		snap.permRepairs = gAKSPermRepairs;
+	}
+	IOLockUnlock(gAKSLock);
+
+	/* Strictly outside gAKSLock: query ACM non-secret stats with zero lock nesting */
+	MiniAppleCredentialManagerQueryStatsKernel(&snap.acmActive,
+	    &snap.acmPolOk, &snap.acmPolFail, &snap.acmBioRej, &snap.acmSepRej);
+
+	size_t n = rw_aks_format_stats_line(&snap, line, sizeof(line));
+	return SYSCTL_OUT(req, line, n + 1u);
+}
+
+static SYSCTL_PROC(_hw, OID_AUTO, nx789j_aks_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, nx789jAksStatsSysctl, "A",
+    "NX789J AppleKeyStore + ACM unified non-secret fleet telemetry");
 
 /* =========================================================================
  * IOService & IOUserClient
@@ -994,16 +1068,44 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	/* KDF-bearing selectors manage their own lock-free KDF phase with gKdfLock -> gAKSLock */
 	if (selector == kAKSUnlockDevice) {
 		ret = handleUnlock(args, &changed, &first);
+		IOLockLock(gAKSLock);
+		if (ret == kIOReturnSuccess) {
+			gKS.stats.callsOk++;
+			gKS.stats.unlockOk++;
+		} else {
+			gKS.stats.callsErr++;
+			gKS.stats.unlockFail++;
+		}
+		IOLockUnlock(gAKSLock);
 		aksAnnounce(changed, first);
 		return ret;
 	}
 	if (selector == kAKSVerifyPassword) {
 		ret = handleVerify(args, &changed, &first);
+		IOLockLock(gAKSLock);
+		if (ret == kIOReturnSuccess) {
+			gKS.stats.callsOk++;
+			gKS.stats.verifyOk++;
+		} else {
+			gKS.stats.callsErr++;
+			gKS.stats.verifyFail++;
+		}
+		IOLockUnlock(gAKSLock);
 		aksAnnounce(changed, first);
 		return ret;
 	}
 	if (selector == kAKSChangeSecretOpts) {
 		ret = handleChangeSecret(args, &changed, &first);
+		IOLockLock(gAKSLock);
+		if (ret == kIOReturnSuccess) {
+			gKS.stats.callsOk++;
+			if (!gKS.pendingValid) {
+				gKS.stats.changeOk++;
+			}
+		} else {
+			gKS.stats.callsErr++;
+		}
+		IOLockUnlock(gAKSLock);
 		aksAnnounce(changed, first);
 		return ret;
 	}
@@ -1079,6 +1181,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			bool hadOld = false, hasNew = false;
 			ret = (IOReturn)rw_aks_change_secret_activate(&gKS, matched, &changed, &first, &hadOld, &hasNew);
 			if (ret == kIOReturnSuccess) {
+				gKS.stats.changeOk++;
 				IOLog("MiniAppleKeyStore: two-phase passcode %s committed (handle=%u, gen=%llu, kdf=%ums)\n",
 				    hasNew ? (hadOld ? "changed" : "set") : (hadOld ? "removed" : "unchanged-none"),
 				    matched, (unsigned long long)gKS.record.generation, gKS.lastKdfMs);
@@ -1094,6 +1197,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 	case kAKSUnloadBag:
 		if (args->scalarInputCount >= 1u && rw_aks_change_secret_abort(&gKS, (uint32_t)args->scalarInput[0])) {
+			gKS.stats.changeAbort++;
 			IOLog("MiniAppleKeyStore: two-phase passcode aborted & wiped (tempHandle=%u)\n",
 			    (uint32_t)args->scalarInput[0]);
 		}
@@ -1116,25 +1220,16 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 	case kAKSLoadBag: {
 		/* Accepts 23G90 KBSaveSystemBagHandle 4B "0dnh" probe or any serialized bag blob */
-		uint8_t probe[256];
-		size_t plen = 0u;
 		if (args->structureInputDescriptor != NULL) {
 			size_t dlen = (size_t)args->structureInputDescriptor->getLength();
 			if (dlen == 0u || dlen > 65536u) {
 				ret = kIOReturnBadArgument;
 				break;
 			}
-			plen = dlen;
-		} else {
-			if (args->structureInput == NULL || args->structureInputSize == 0u) {
-				ret = kIOReturnBadArgument;
-				break;
-			}
-			size_t copyLen = args->structureInputSize < sizeof(probe) ? args->structureInputSize : sizeof(probe);
-			memcpy(probe, args->structureInput, copyLen);
-			plen = args->structureInputSize;
+		} else if (args->structureInput == NULL || args->structureInputSize == 0u) {
+			ret = kIOReturnBadArgument;
+			break;
 		}
-		(void)plen;
 		if (args->scalarOutputCount >= 1u) {
 			out[0] = (uint64_t)rw_aks_alloc_temp_handle(&gKS);
 			args->scalarOutputCount = 1;
@@ -1308,6 +1403,9 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 					args->scalarOutputCount = 1;
 				}
 				ret = answer(args, wrapped, plainLen + RW_AKS_KW_OVERHEAD);
+				if (ret == kIOReturnSuccess) {
+					gKS.stats.wrapOk++;
+				}
 			}
 		}
 		rw_aks_wipe(plain, sizeof(plain));
@@ -1331,6 +1429,11 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 				ret = answer(args, plain, wrappedLen - RW_AKS_KW_OVERHEAD);
 			}
 		}
+		if (ret == kIOReturnSuccess) {
+			gKS.stats.unwrapOk++;
+		} else {
+			gKS.stats.unwrapErr++;
+		}
 		rw_aks_wipe(wrapped, sizeof(wrapped));
 		rw_aks_wipe(plain, sizeof(plain));
 		break;
@@ -1352,7 +1455,18 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 	default:
 		handled = false;
+		gKS.stats.selUnsup++;
 		break;
+	}
+
+	if (handled) {
+		if (ret == kIOReturnSuccess) {
+			gKS.stats.callsOk++;
+		} else if (ret == kIOReturnUnsupported) {
+			gKS.stats.selUnsup++;
+		} else {
+			gKS.stats.callsErr++;
+		}
 	}
 
 	IOLockUnlock(gAKSLock);
@@ -1366,7 +1480,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		char procname[32] = "?";
 		gAKSLogged[selector / 64u] |= 1ULL << (selector % 64u);
 		proc_selfname(procname, sizeof(procname));
-		IOLog("MiniAppleKeyStore: %s[%d] selector 0x%x not implemented (scalars %u in, %u out; structure %u in, %u out)\n",
+		IOLog("MiniAppleKeyStore: %s[%d] sel 0x%x unsup (sc=%u/%u st=%u/%u)\n",
 		    procname, proc_selfpid(), selector, args->scalarInputCount, args->scalarOutputCount,
 		    args->structureInputSize, args->structureOutputSize);
 	}

@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import struct
@@ -47,6 +48,7 @@ MODEM_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_modem.c"
 GPS_DOC = REPO / "docs/gps_t116.md"
 INJECT_LOC_C = REPO / "userland/inject_location26.c"
 GNSSD_C = REPO / "userland/redwood_gnssd.c"
+GNSSD_PLIST = REPO / "userland/com.redwood.gnssd.plist"
 GNSS_EKF_H = REPO / "userland/redwood_gnss_ekf.h"
 VERIFY_LIVE_PY = REPO / "scripts/userland/verify_bio_gnss_live.py"
 THIS_PY = Path(__file__).resolve()
@@ -61,6 +63,11 @@ C_HARNESS_KERNEL = r"""
 #include <string.h>
 
 #include "redwood_gps.h"
+
+extern void rw_gps_state_on_transport_unbind(struct rw_gps_probe_state *st);
+extern size_t rw_gps_format_gnss_stats(const struct rw_gps_probe_state *st,
+    const struct rw_gps_ring *ring, uint32_t writer_opens, uint32_t quiesced,
+    char *buf, size_t cap);
 
 static uint64_t f64_bits(double v) {
     uint64_t u = 0;
@@ -1275,6 +1282,60 @@ static void test_wave29_gps_ttff_and_xtra_refresh(void) {
     printf("WAVE29_GPS_KERNEL_TTFF_XTRA_PASS\n");
 }
 
+static void test_wave30_gps_ssr_unbind_and_gnss_stats(void) {
+    struct rw_gps_probe_state st;
+    struct rw_gps_ring ring;
+    struct mock_tx tx;
+    char sbuf[384];
+
+    rw_gps_state_reset(&st);
+    rw_gps_ring_reset(&ring);
+    memset(&tx, 0, sizeof(tx));
+    tx.fail_after = -1;
+    st.transport_bound = true;
+    rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_LOC, 0x0002u, 0u, 155u);
+    st.stage2_active = true;
+    st.session_id = 1u;
+    st.desired_session_id = 1u;
+    st.desired_op_mode = RW_GPS_OPMODE_STANDALONE;
+    st.desired_nmea_mask = RW_GPS_NMEA_DEFAULT_MASK;
+    st.desired_min_interval_ms = 1000u;
+    st.orbits_valid_hours = 72u;
+    st.orbits_valid_start_utc = 1796600000ULL;
+    st.xtra_inflight = true;
+    st.xtra_sent_ms = 2000ULL;
+
+    /* 1. Transport unbind (MPSS SSR) clears loc_found + stale orbits & preserves active Stage 2 re-arm intent */
+    rw_gps_state_on_transport_unbind(&st);
+    assert(!st.transport_bound && !st.loc_found && !st.stage2_active && !st.xtra_inflight);
+    assert(st.orbits_valid_hours == 0u && st.orbits_valid_start_utc == 0ULL);
+    assert((st.pending_cmd_mask & (RW_GPS_CMD_SET_NMEA | RW_GPS_CMD_SET_OPMODE | RW_GPS_CMD_START_SESSION)) ==
+           (RW_GPS_CMD_SET_NMEA | RW_GPS_CMD_SET_OPMODE | RW_GPS_CMD_START_SESSION));
+    assert((st.pending_cmd_mask & RW_GPS_CMD_STOP_SESSION) == 0u);
+
+    /* Rebind on new QRTR port + poll_runtime automatically flushes Stage 1 + re-arms Stage 2! */
+    st.transport_bound = true;
+    rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_LOC, 0x0002u, 0u, 162u);
+    assert(st.loc_found && st.loc_port == 162u);
+    assert(rw_gps_state_poll_runtime(&st, mock_send, &tx, 6000ULL) > 0);
+    assert((st.pending_cmd_mask & RW_GPS_CMD_START_SESSION) == 0u && st.stage2_start_ms == 6000ULL);
+
+    /* 2. Unified hw.nx789j_gnss_stats formatter exposes writers, quiesced & lun5_touched=0 safely */
+    size_t n = rw_gps_format_gnss_stats(&st, &ring, 1u, 0u, sbuf, sizeof(sbuf));
+    assert(n > 60u && n < sizeof(sbuf));
+    assert(strstr(sbuf, "loc=1(n=0,p=162)") != NULL);
+    assert(strstr(sbuf, "writers=1") != NULL);
+    assert(strstr(sbuf, "quiesced=0") != NULL);
+    assert(strstr(sbuf, "lun5_touched=0") != NULL);
+    /* Short buffer truncation guard */
+    char tiny[24];
+    assert(rw_gps_format_gnss_stats(&st, &ring, 0u, 1u, tiny, sizeof(tiny)) == sizeof(tiny) - 1u);
+    assert(rw_gps_format_gnss_stats(NULL, NULL, 0u, 0u, sbuf, sizeof(sbuf)) > 0u);
+    assert(strstr(sbuf, "state=uninit lun5_touched=0") != NULL);
+    assert(!st.lun5_touched);
+    printf("WAVE30_GPS_KERNEL_SSR_STATS_PASS\n");
+}
+
 int main(void) {
     test_bidirectional_ieee754();
     test_all_qmi_loc_wire_encoders();
@@ -1286,6 +1347,7 @@ int main(void) {
     test_wave24_gnss_live_online_hardening();
     test_wave27_gps_kernel_hardening();
     test_wave29_gps_ttff_and_xtra_refresh();
+    test_wave30_gps_ssr_unbind_and_gnss_stats();
     printf("GPS_KERNEL_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -2261,6 +2323,36 @@ static void test_wave29_gnssd_xtra_renewal_and_coarse_seed(void) {
     printf("WAVE29_GNSSD_XTRA_RENEWAL_SEED_PASS\n");
 }
 
+static void test_wave30_gnssd_reconnect_xtra_and_deep_lp(void) {
+    /* 1. MPSS 0 -> 1 reconnect edge clears stale prior-lifecycle XTRA cooldown & retry backoff */
+    uint64_t last_ok = 50000ULL;
+    uint64_t next_retry = 90000ULL;
+    uint32_t streak = 3u;
+    /* Steady online (1 -> 1) or offline (0 -> 0 / 1 -> 0) MUST NOT clear cooldown */
+    assert(!rw_gnssd_on_mpss_reconnect(true, true, &last_ok, &next_retry, &streak));
+    assert(last_ok == 50000ULL && next_retry == 90000ULL && streak == 3u);
+    assert(!rw_gnssd_on_mpss_reconnect(false, true, &last_ok, &next_retry, &streak));
+    assert(last_ok == 50000ULL);
+    /* Rising edge (0 -> 1) clears cooldown so post-SSR cold-start XTRA runs immediately! */
+    assert(rw_gnssd_on_mpss_reconnect(true, false, &last_ok, &next_retry, &streak));
+    assert(last_ok == 0ULL && next_retry == 0ULL && streak == 0u);
+    assert(rw_gnssd_xtra_can_attempt_ex(0ULL, 0u, 1796600000000ULL, last_ok, next_retry, 55000ULL));
+
+    /* 2. Three-tier adaptive indoor RF duty-cycle: 1s HIGH -> 5s LOW (>30s) -> 15s LOW (>5m) -> 1s HIGH on lock */
+    uint32_t intv = 0u;
+    uint8_t acc = 0u;
+    rw_gnssd_compute_mpss_duty(1000u, false, 10000ULL, &intv, &acc);
+    assert(intv == 1000u && acc == RW_GPS_ACCURACY_HIGH);
+    rw_gnssd_compute_mpss_duty(1000u, false, 45000ULL, &intv, &acc);
+    assert(intv == 5000u && acc == RW_GPS_ACCURACY_LOW);
+    rw_gnssd_compute_mpss_duty(1000u, false, RW_GNSSD_INDOOR_DEEP_LP_MS + 1000ULL, &intv, &acc);
+    assert(intv == RW_GNSSD_DEEP_LP_INTERVAL_MS && acc == RW_GPS_ACCURACY_LOW);
+    /* Outdoor re-lock immediately restores 1000ms HIGH */
+    rw_gnssd_compute_mpss_duty(1000u, true, RW_GNSSD_INDOOR_DEEP_LP_MS + 60000ULL, &intv, &acc);
+    assert(intv == 1000u && acc == RW_GPS_ACCURACY_HIGH);
+    printf("WAVE30_GNSSD_RECONNECT_DEEP_LP_PASS\n");
+}
+
 int main(void) {
     test_hybrid_fusion_and_gnssd();
     test_wave2_dual_freq_multiconst_and_imu_baro_ekf();
@@ -2271,6 +2363,7 @@ int main(void) {
     test_wave24_gnssd_hardening();
     test_wave27_ekf_multipath_and_ondemand_lifecycle();
     test_wave29_gnssd_xtra_renewal_and_coarse_seed();
+    test_wave30_gnssd_reconnect_xtra_and_deep_lp();
     printf("GPS_USERLAND_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -2565,11 +2658,11 @@ int main(void) {
 
 def check_pure_lf() -> None:
     print("[1/7] Checking pure LF (CR=0) across GNSS/location owned files...")
-    for p in (GPS_H, GPS_C, GPS_PATCH, GPS_DOC, INJECT_LOC_C, GNSSD_C, GNSS_EKF_H, VERIFY_LIVE_PY, THIS_PY):
+    for p in (GPS_H, GPS_C, GPS_PATCH, GPS_DOC, INJECT_LOC_C, GNSSD_C, GNSSD_PLIST, GNSS_EKF_H, VERIFY_LIVE_PY, THIS_PY):
         assert p.is_file(), f"missing owned file: {p}"
         data = p.read_bytes()
         assert b"\r" not in data, f"CR found in {p}"
-    print("  PASS: 9/9 GNSS/location files are pure LF (CR=0)")
+    print("  PASS: 10/10 GNSS/location files are pure LF (CR=0)")
 
 
 def check_static_invariants() -> None:
@@ -2588,6 +2681,8 @@ def check_static_invariants() -> None:
         assert bad_io not in no_comments, f"forbidden storage/heap/MMIO call {bad_io} in redwood_gps"
 
     assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_gps_probe, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in src_c
+    assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_gnss_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in src_c
+    assert "rw_gps_state_on_transport_unbind(" in src_c and "rw_gps_format_gnss_stats(" in src_c
     assert "st->lun5_touched = false;" in src_c
     assert "void\nredwood_gps_quiesce(void)" in src_c
     assert '"redwood-gps"' in src_c
@@ -2619,6 +2714,16 @@ def check_static_invariants() -> None:
     assert "gnssd_persist_coarse_seed(" in gnssd_src and "fsync(tfd)" in gnssd_src and "rename(tmp_path," in gnssd_src, (
         "Wave 29: warm coarse seed persistence must use O_NOFOLLOW + fsync + atomic rename"
     )
+    assert "rw_gnssd_on_mpss_reconnect(" in gnssd_src and "RW_GNSSD_INDOOR_DEEP_LP_MS" in gnssd_src, (
+        "Wave 30: redwood_gnssd must reset stale XTRA cooldown on MPSS reconnect & support 15s deep indoor LP"
+    )
+    # Wave 30: validate com.redwood.gnssd.plist on-demand LaunchDaemon contract
+    gpl = plistlib.loads(GNSSD_PLIST.read_bytes())
+    assert gpl["Label"] == "com.redwood.gnssd"
+    assert gpl["ProgramArguments"] == ["/redwood/bin/redwood_gnssd", "--on-demand"]
+    assert gpl["EnablePressuredExit"] is True and gpl["ExitTimeOut"] == 3
+    assert gpl["StandardOutPath"] == "/dev/null" and gpl["StandardErrorPath"] == "/private/var/tmp/redwood_gnssd.log"
+    assert gpl["JetsamProperties"]["JetsamMemoryLimit"] <= 24
     loc_src = INJECT_LOC_C.read_text(encoding="utf-8")
     assert "!g_mgrs[i].native_seen" in loc_src, "compass reader must stop polling once native locationd heading arrives"
     assert "rw_loc_demand_encode_pid" in loc_src and "RW_LOC_DEMAND_NOTIFY_NAME" in loc_src, (

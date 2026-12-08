@@ -2091,6 +2091,16 @@ def static_audit() -> None:
     assert ks_cpp.index("rw_aks_resolve_change_secrets(", cs_idx) < ks_cpp.index("IOLockLock(gKdfLock);", cs_idx)
     ul_idx = ks_cpp.index("AppleKeyStoreUserClient::handleUnlock(")
     assert ks_cpp.index("rw_aks_resolve_unlock_secret(", ul_idx) < ks_cpp.index("IOLockLock(gKdfLock);", ul_idx)
+    # Wave 30: ACM stats bridge exported cleanly without touching gAKSLock
+    assert "MiniAppleCredentialManagerQueryStatsKernel" in acm_cpp
+    assert "MiniAppleCredentialManagerQueryStatsKernel" in ks_cpp
+    qs_start = acm_cpp.index("\nvoid\nMiniAppleCredentialManagerQueryStatsKernel(uint32_t *activeOut")
+    qs_end = acm_cpp.index("nx789jAcmSysctl", qs_start)
+    qs_body = acm_cpp[qs_start:qs_end]
+    assert "IOLockLock(gACMLock)" in qs_body and "IOLockUnlock(gACMLock)" in qs_body
+    assert "gAKSLock" not in qs_body and "MiniAppleKeyStore" not in qs_body, (
+        "MiniAppleCredentialManagerQueryStatsKernel must stay leaf-locked under gACMLock with zero AKS calls!"
+    )
 
 
 def main() -> None:
