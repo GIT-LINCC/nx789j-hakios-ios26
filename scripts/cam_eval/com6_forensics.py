@@ -112,6 +112,23 @@ BB_SSR_REAL_RE = re.compile(
 CAM_STOCK_INIT_RC_RE = re.compile(r"\b(?:stock_so_init_rc|mfnr_init_rc)=(-?\d+)\b")
 CAM_OIS_MODE_RE = re.compile(r"\bois_mode=(\d+)\b")
 CAM_LIVE_FRAMES_RE = re.compile(r"\blive_frames=(\d+)\b")
+CAM_OIS_SYSCTL_LOG_RE = re.compile(r"live:\s*sysctl\s+hw\.nx789j_cam_ois\s*->\s*(-?\d+)")
+CAM_OIS_SYSCTL_KV_RE = re.compile(r"\bhw\.nx789j_cam_ois\s*[:=]\s*([^\r\n]+)")
+CAM_OIS_SWITCH_RE = re.compile(
+    r"DW9784 OIS mode switched\s*->\s*(\d+)\s*\(([^,)]+),\s*ois_mode=(\d+)\s+rb=(0x[0-9a-fA-F]+|\d+)\)",
+)
+CAM_OIS_FAULT_RE = re.compile(
+    r"DW9784 OIS\s+(fault|watchdog tripped|pre-center NACK)\b([^\r\n]*)",
+)
+CAM_UDC_EXEC_RE = re.compile(
+    r"cam3ad:\s*UDC_DEHAZE\s+(\d+)x(\d+)\b[^\r\n]*\bstatus=(-?\d+)\b[^\r\n]*\bstock_so=(\d+)\b[^\r\n]*\bstock_so_init_rc=(-?\d+)\b",
+)
+CAM_UDC_JETSAM_RE = re.compile(
+    r"cam3ad:\s*WARN\s+UDC_DEHAZE\s+Jetsam safe ceiling exceeded\s+pre_rss=(\d+)KB\s*>\s*(\d+)KB\s*\(status=(-?\d+)\s+stock_so=(\d+)\s+stock_so_init_rc=(-?\d+)\)",
+)
+CAM_UDC_WARN_RE = re.compile(r"cam3ad:\s*WARN\s+UDC_DEHAZE\s+([^\r\n]+)")
+CAM_UDC_RSS_RE = re.compile(r"\brss=(\d+)KB\b")
+CAM_UDC_SVM_RE = re.compile(r"\bsvm_live=(\d+)(KB|B)\b")
 
 # ---------------------------------------------------------------------------
 # Boot Confirmation Regexes
@@ -166,12 +183,163 @@ def _parse_int_auto(tok: str) -> int:
     return int(s, 16) if s.lower().startswith("0x") else int(s, 10)
 
 
+def parse_cam_ois_sysctl(raw: Any) -> Dict[str, Any]:
+    """Parse `hw.nx789j_cam_ois` integer sysctl across ASCII, COM6 log, and real-silicon raw binary forms.
+
+    Real-silicon NX789J `v58-wave17b` captures can yield `hw.nx789j_cam_ois` as:
+      - int/bool: `0` or `1`
+      - ASCII integer: `"0"`, `"1"`, `"0x1"`, `"hw.nx789j_cam_ois: 1"`, `"live: sysctl hw.nx789j_cam_ois -> 1"`
+      - Raw CTLTYPE_INT binary (1/2/4/8-byte little-endian): `"\\x01"` (`"\\u0001"`), `"\\x00"`,
+        `b"\\x01"`, `b"\\x01\\x00\\x00\\x00"`, `"\\x01\\n"`
+    Rejects out-of-range (`<0` or `>1`) or malformed strings fail-closed (`valid=False`, `value=None`).
+    """
+    if raw is None:
+        return {
+            "present": False,
+            "valid": False,
+            "value": None,
+            "encoding": "none",
+            "closed_loop_enabled": None,
+            "error": None,
+        }
+
+    def _finish(val: int, encoding: str) -> Dict[str, Any]:
+        if val not in (0, 1):
+            return {
+                "present": True,
+                "valid": False,
+                "value": None,
+                "encoding": encoding,
+                "closed_loop_enabled": None,
+                "error": f"out_of_range:{val}",
+            }
+        return {
+            "present": True,
+            "valid": True,
+            "value": int(val),
+            "encoding": encoding,
+            "closed_loop_enabled": bool(val == 1),
+            "error": None,
+        }
+
+    if isinstance(raw, bool):
+        return _finish(1 if raw else 0, "bool")
+    if isinstance(raw, int):
+        return _finish(raw, "int")
+
+    if isinstance(raw, (bytes, bytearray)):
+        b = bytes(raw)
+        if not b:
+            return {
+                "present": False,
+                "valid": False,
+                "value": None,
+                "encoding": "empty_bytes",
+                "closed_loop_enabled": None,
+                "error": "empty_bytes",
+            }
+        b_trim = b.rstrip(b"\r\n")
+        has_raw_ctrl = any((x < 32 and x not in (9, 10, 13)) or x > 126 for x in b_trim)
+        if has_raw_ctrl:
+            if len(b_trim) in (1, 2, 4, 8):
+                val = int.from_bytes(b_trim, "little", signed=False)
+                return _finish(val, f"raw_binary_le{len(b_trim)}")
+            return {
+                "present": True,
+                "valid": False,
+                "value": None,
+                "encoding": f"raw_binary_len{len(b_trim)}",
+                "closed_loop_enabled": None,
+                "error": f"invalid_binary_length:{len(b_trim)}",
+            }
+        # Pure printable ASCII bytes -> fall through to text parsing
+        raw = b.decode("ascii", errors="replace")
+
+    if not isinstance(raw, str):
+        return {
+            "present": True,
+            "valid": False,
+            "value": None,
+            "encoding": type(raw).__name__,
+            "closed_loop_enabled": None,
+            "error": f"unsupported_type:{type(raw).__name__}",
+        }
+
+    # Check raw binary control-byte string (e.g. "\u0001", "\x00", "\x01\x00\x00\x00", "\x01\n")
+    s_no_nl = raw.rstrip("\r\n")
+    if s_no_nl and any((ord(ch) < 32 and ch not in "\t\n\r") for ch in s_no_nl):
+        # Handle inline `hw.nx789j_cam_ois: \x01` as well as standalone `\x01`
+        m_kv_bin = re.match(r"^\s*hw\.nx789j_cam_ois\s*[:=]\s*(.+)$", s_no_nl, re.DOTALL)
+        payload_s = m_kv_bin.group(1) if m_kv_bin else s_no_nl
+        if all(ord(ch) <= 255 for ch in payload_s):
+            b_lat = payload_s.encode("latin-1")
+            if len(b_lat) in (1, 2, 4, 8):
+                val = int.from_bytes(b_lat, "little", signed=False)
+                return _finish(val, f"raw_binary_le{len(b_lat)}")
+        return {
+            "present": True,
+            "valid": False,
+            "value": None,
+            "encoding": "raw_binary_invalid",
+            "closed_loop_enabled": None,
+            "error": "invalid_raw_binary_payload",
+        }
+
+    # Strip optional hot.py `[exit=0]` trailing lines
+    cleaned_lines = [
+        ln.strip()
+        for ln in raw.splitlines()
+        if ln.strip() and not re.match(r"^\[exit=-?\d+\]$", ln.strip())
+    ]
+    if not cleaned_lines:
+        return {
+            "present": False,
+            "valid": False,
+            "value": None,
+            "encoding": "empty",
+            "closed_loop_enabled": None,
+            "error": "empty_value",
+        }
+    text = cleaned_lines[-1]
+
+    m_log = CAM_OIS_SYSCTL_LOG_RE.search(text)
+    if m_log:
+        return _finish(int(m_log.group(1), 10), "com6_log")
+
+    m_kv = CAM_OIS_SYSCTL_KV_RE.search(text)
+    if m_kv:
+        rhs = m_kv.group(1).strip()
+        if re.match(r"^(?:0x[0-9a-fA-F]+|-?\d+)$", rhs):
+            return _finish(_parse_int_auto(rhs), "sysctl_kv")
+        return {
+            "present": True,
+            "valid": False,
+            "value": None,
+            "encoding": "sysctl_kv",
+            "closed_loop_enabled": None,
+            "error": f"non_integer_rhs:{_redact_pii_excerpt(rhs, 40)}",
+        }
+
+    if re.match(r"^(?:0x[0-9a-fA-F]+|-?\d+)$", text):
+        return _finish(_parse_int_auto(text), "ascii_int")
+
+    return {
+        "present": True,
+        "valid": False,
+        "value": None,
+        "encoding": "unrecognized",
+        "closed_loop_enabled": None,
+        "error": f"unrecognized_format:{_redact_pii_excerpt(text, 40)}",
+    }
+
+
 def analyze_com6_text(
     log_text: str,
     *,
     source: str = "<memory>",
     strict_p1: bool = False,
     usb_loss_warn_threshold: int = 0,
+    cam_ois_sysctl: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Audit a raw COM6 serial boot log for P0 crashes/panics, P1 subsystem alerts & boot confirmations."""
     lines = log_text.splitlines()
@@ -201,7 +369,17 @@ def analyze_com6_text(
     cam_stock_init_rc_bad: List[Dict[str, Any]] = []
     cam_ois_zero_lines: List[int] = []
     cam_ois_modes_seen: List[int] = []
+    cam_ois_sysctl_seen: List[int] = []
+    cam_ois_switches: List[Dict[str, Any]] = []
+    cam_ois_faults: List[Dict[str, Any]] = []
     cam_live_frames_max = 0
+    udc_events = 0
+    udc_ok_events = 0
+    udc_jetsam_rejects: List[Dict[str, Any]] = []
+    udc_stock_so_bypass = 0
+    udc_other_errors: List[Dict[str, Any]] = []
+    udc_max_rss_kb = 0
+    udc_max_svm_live_kb = 0
     eff_errors: List[Dict[str, Any]] = []
 
     # --- Boot confirmations ---
@@ -222,6 +400,7 @@ def analyze_com6_text(
         "psci_line": None,
         "dcam_ready": False,
         "dcam_ois_hw": None,
+        "cam_ois_sysctl_value": None,
         "cam3ad_spawned": False,
         "mpss_ready_ms": None,
         "zero_lun5_writes": False,
@@ -481,7 +660,7 @@ def analyze_com6_text(
                     "excerpt": _redact_pii_excerpt(raw_line),
                 })
 
-        # Camera init_rc / OIS line-level scan
+        # Camera init_rc / OIS / UDC_DEHAZE line-level scan
         if "stock_so_init_rc=" in raw_line or "mfnr_init_rc=" in raw_line:
             for m_rc in CAM_STOCK_INIT_RC_RE.finditer(raw_line):
                 rc_v = int(m_rc.group(1))
@@ -502,6 +681,104 @@ def analyze_com6_text(
                 cam_ois_modes_seen.append(ov_i)
                 if ov_i == 0:
                     cam_ois_zero_lines.append(idx)
+        if "hw.nx789j_cam_ois" in raw_line:
+            parsed_ois_ln = parse_cam_ois_sysctl(raw_line)
+            if parsed_ois_ln["valid"] and parsed_ois_ln["value"] is not None:
+                cam_ois_sysctl_seen.append(int(parsed_ois_ln["value"]))
+        if "DW9784 OIS" in raw_line:
+            m_osw = CAM_OIS_SWITCH_RE.search(raw_line)
+            if m_osw:
+                cam_ois_switches.append({
+                    "line": idx,
+                    "target_mode": int(m_osw.group(1)),
+                    "label": m_osw.group(2).strip(),
+                    "ois_mode": int(m_osw.group(3)),
+                    "rb": m_osw.group(4),
+                })
+            else:
+                m_oft = CAM_OIS_FAULT_RE.search(raw_line)
+                if m_oft:
+                    cam_ois_faults.append({
+                        "line": idx,
+                        "kind": m_oft.group(1),
+                        "excerpt": _redact_pii_excerpt(raw_line),
+                    })
+        if "UDC_DEHAZE" in raw_line:
+            m_uj = CAM_UDC_JETSAM_RE.search(raw_line)
+            if m_uj:
+                pre_rss = int(m_uj.group(1))
+                lim_rss = int(m_uj.group(2))
+                udc_max_rss_kb = max(udc_max_rss_kb, pre_rss)
+                udc_jetsam_rejects.append({
+                    "line": idx,
+                    "pre_rss_kb": pre_rss,
+                    "limit_kb": lim_rss,
+                    "status": int(m_uj.group(3)),
+                    "stock_so": int(m_uj.group(4)),
+                    "stock_so_init_rc": int(m_uj.group(5)),
+                    "excerpt": _redact_pii_excerpt(raw_line),
+                })
+                if int(m_uj.group(4)) == 0:
+                    udc_stock_so_bypass += 1
+            else:
+                m_ue = CAM_UDC_EXEC_RE.search(raw_line)
+                if m_ue:
+                    udc_events += 1
+                    st_v = int(m_ue.group(3))
+                    so_v = int(m_ue.group(4))
+                    m_rss = CAM_UDC_RSS_RE.search(raw_line)
+                    if m_rss:
+                        udc_max_rss_kb = max(udc_max_rss_kb, int(m_rss.group(1)))
+                    m_svm = CAM_UDC_SVM_RE.search(raw_line)
+                    if m_svm:
+                        sv_v = int(m_svm.group(1))
+                        if m_svm.group(2) == "B":
+                            sv_v = (sv_v + 1023) // 1024
+                        udc_max_svm_live_kb = max(udc_max_svm_live_kb, sv_v)
+                    if st_v == 0 and so_v == 1:
+                        udc_ok_events += 1
+                    else:
+                        if so_v == 0:
+                            udc_stock_so_bypass += 1
+                        if st_v == -6:
+                            udc_jetsam_rejects.append({
+                                "line": idx,
+                                "pre_rss_kb": int(m_rss.group(1)) if m_rss else None,
+                                "limit_kb": 376832,
+                                "status": st_v,
+                                "stock_so": so_v,
+                                "stock_so_init_rc": int(m_ue.group(5)),
+                                "excerpt": _redact_pii_excerpt(raw_line),
+                            })
+                        elif st_v != 0:
+                            udc_other_errors.append({
+                                "line": idx,
+                                "status": st_v,
+                                "stock_so": so_v,
+                                "excerpt": _redact_pii_excerpt(raw_line),
+                            })
+                else:
+                    m_uw = CAM_UDC_WARN_RE.search(raw_line)
+                    if m_uw:
+                        if "status=-6" in raw_line:
+                            udc_jetsam_rejects.append({
+                                "line": idx,
+                                "pre_rss_kb": None,
+                                "limit_kb": 376832,
+                                "status": -6,
+                                "stock_so": 0 if "stock_so=0" in raw_line else 1,
+                                "stock_so_init_rc": None,
+                                "excerpt": _redact_pii_excerpt(raw_line),
+                            })
+                        if "stock_so=0" in raw_line:
+                            udc_stock_so_bypass += 1
+                        if "status=-6" not in raw_line:
+                            udc_other_errors.append({
+                                "line": idx,
+                                "status": None,
+                                "stock_so": 0 if "stock_so=0" in raw_line else None,
+                                "excerpt": _redact_pii_excerpt(raw_line),
+                            })
 
         # --- Boot Confirmations ---
         if "EffaceableStorage" in raw_line:
@@ -567,18 +844,41 @@ def analyze_com6_text(
         if "dwifi:" in raw_line and WIFI_L1SS_RE.search(raw_line):
             boot_conf["wifi_pcie_aspm_l1ss"] = True
 
-    # Camera Stock-First (USED_STOCK_SO 0x08) aggregate audit across full log
+    # Resolve hw.nx789j_cam_ois integer telemetry (external sysctl capture overrides log-only observation)
+    if cam_ois_sysctl is not None:
+        cam_ois_parsed = parse_cam_ois_sysctl(cam_ois_sysctl)
+    elif cam_ois_sysctl_seen:
+        cam_ois_parsed = parse_cam_ois_sysctl(cam_ois_sysctl_seen[-1])
+        cam_ois_parsed["encoding"] = "com6_log"
+    else:
+        cam_ois_parsed = parse_cam_ois_sysctl(None)
+    boot_conf["cam_ois_sysctl_value"] = cam_ois_parsed["value"]
+
+    # Camera Stock-First (USED_STOCK_SO 0x08 + UDC libdehaze_nvx.so) aggregate audit across full log
     m3_stock = iq.parse_m3_stock_so_log(log_text)
+    udc_exercised = bool(udc_events > 0 or udc_jetsam_rejects or udc_stock_so_bypass > 0 or udc_other_errors)
     cam_exercised = bool(
         m3_stock["m3_mf_events"] > 0
         or m3_stock["used_stock_so_ok_events"] > 0
         or m3_stock["used_stock_so_bypass_events"] > 0
         or m3_stock["silent_downgrade_events"] > 0
+        or udc_exercised
     )
-    stock_so_enforced = bool(m3_stock["used_stock_so_enforced"]) if cam_exercised else True
+    m3_exercised = bool(
+        m3_stock["m3_mf_events"] > 0
+        or m3_stock["used_stock_so_ok_events"] > 0
+        or m3_stock["used_stock_so_bypass_events"] > 0
+        or m3_stock["silent_downgrade_events"] > 0
+    )
+    m3_stock_ok = bool(m3_stock["used_stock_so_enforced"]) if m3_exercised else True
+    udc_stock_ok = (udc_stock_so_bypass == 0 and len(udc_jetsam_rejects) == 0)
+    stock_so_enforced = bool(m3_stock_ok and udc_stock_ok) if cam_exercised else True
     cam_ois_flagged = bool(
-        cam_ois_zero_lines
-        and (cam_live_frames_max > 0 or not boot_conf["dcam_ois_hw"] or boot_conf["dcam_ois_hw"].get("ois") != 1)
+        (
+            cam_ois_zero_lines
+            and (cam_live_frames_max > 0 or not boot_conf["dcam_ois_hw"] or boot_conf["dcam_ois_hw"].get("ois") != 1)
+        )
+        or (cam_ois_parsed["valid"] and cam_ois_parsed["value"] == 0 and cam_live_frames_max > 0)
     )
 
     # --- Assemble structured checks, P0 findings, P1 warnings & safety breaches ---
@@ -679,23 +979,44 @@ def analyze_com6_text(
         f"fatal_signal_exits={len(fatal_signals)}" + (f" procs={fatal_proc_counts}" if not fs_ok else ""),
     )
 
-    # P0.5: Camera USED_STOCK_SO (0x08) fail-closed enforcement (when exercised in log)
+    # P0.5: Camera USED_STOCK_SO (0x08) + UDC libdehaze_nvx.so fail-closed enforcement (when exercised in log)
     if not stock_so_enforced:
         safety_breaches.append("STOCK_SO_BYPASS_VIOLATION")
         p0_findings.append({
             "code": "STOCK_SO_BYPASS_VIOLATION",
             "severity": "P0_CRITICAL",
-            "count": m3_stock["used_stock_so_bypass_events"] + m3_stock["silent_downgrade_events"],
+            "count": m3_stock["used_stock_so_bypass_events"] + m3_stock["silent_downgrade_events"] + udc_stock_so_bypass,
             "detail": (
-                f"USED_STOCK_SO=0 bypass={m3_stock['used_stock_so_bypass_events']} "
-                f"silent_downgrade={m3_stock['silent_downgrade_events']} (fail-closed per CAMERA_STOCK_PARITY_RULES.md)"
+                f"USED_STOCK_SO=0 m3_bypass={m3_stock['used_stock_so_bypass_events']} "
+                f"silent_downgrade={m3_stock['silent_downgrade_events']} udc_bypass={udc_stock_so_bypass} "
+                f"udc_jetsam_rejects={len(udc_jetsam_rejects)} (fail-closed per CAMERA_STOCK_PARITY_RULES.md)"
             ),
         })
     _chk(
         "p0_camera_used_stock_so_enforced",
         stock_so_enforced,
-        f"exercised={cam_exercised} ok={m3_stock['used_stock_so_ok_events']} bypass={m3_stock['used_stock_so_bypass_events']} silent={m3_stock['silent_downgrade_events']}",
+        (
+            f"exercised={cam_exercised} m3_ok={m3_stock['used_stock_so_ok_events']} "
+            f"m3_bypass={m3_stock['used_stock_so_bypass_events']} silent={m3_stock['silent_downgrade_events']} "
+            f"udc_ok={udc_ok_events} udc_bypass={udc_stock_so_bypass} udc_jetsam_reject={len(udc_jetsam_rejects)}"
+        ),
     )
+
+    if udc_jetsam_rejects:
+        safety_breaches.append("UDC_DEHAZE_JETSAM_REJECT")
+        p0_findings.append({
+            "code": "UDC_DEHAZE_JETSAM_REJECT",
+            "severity": "P0_CRITICAL",
+            "count": len(udc_jetsam_rejects),
+            "first_line": udc_jetsam_rejects[0]["line"],
+            "detail": f"udc_jetsam_reject(-6)={len(udc_jetsam_rejects)} max_rss={udc_max_rss_kb}KB first=L{udc_jetsam_rejects[0]['line']}",
+        })
+    if udc_exercised:
+        _chk(
+            "p0_camera_udc_zero_jetsam_rejects",
+            len(udc_jetsam_rejects) == 0,
+            f"udc_events={udc_events} udc_ok={udc_ok_events} jetsam_rejects={len(udc_jetsam_rejects)} max_rss_kb={udc_max_rss_kb}",
+        )
 
     # --- P1 Subsystem Alerts ---
     if bt_nonzero_exits:
@@ -756,13 +1077,36 @@ def analyze_com6_text(
         p1_warnings.append({"code": "P1_CAMERA_STOCK_SO_INIT_FAIL", "severity": "P1_HIGH", "count": len(cam_stock_init_rc_bad), "detail": det})
         warnings.append(f"P1_CAMERA_STOCK_SO_INIT_FAIL: {det}")
     if cam_ois_flagged:
-        det = f"ois_mode_zero_flagged(lines={cam_ois_zero_lines[:5]}, live_frames_max={cam_live_frames_max})"
-        p1_warnings.append({"code": "P1_CAMERA_OIS_MODE_ZERO", "severity": "P1_HIGH", "count": len(cam_ois_zero_lines), "detail": det})
+        det = f"ois_mode_zero_flagged(lines={cam_ois_zero_lines[:5]}, live_frames_max={cam_live_frames_max}, sysctl={cam_ois_parsed['value']})"
+        p1_warnings.append({"code": "P1_CAMERA_OIS_MODE_ZERO", "severity": "P1_HIGH", "count": max(1, len(cam_ois_zero_lines)), "detail": det})
         warnings.append(f"P1_CAMERA_OIS_MODE_ZERO: {det}")
+    if cam_ois_faults:
+        det = f"dw9784_ois_faults={len(cam_ois_faults)} first={cam_ois_faults[0]['kind']}@L{cam_ois_faults[0]['line']}"
+        p1_warnings.append({"code": "P1_CAMERA_OIS_FAULT", "severity": "P1_HIGH", "count": len(cam_ois_faults), "detail": det})
+        warnings.append(f"P1_CAMERA_OIS_FAULT: {det}")
+    cam_ois_invalid = bool(cam_ois_sysctl is not None and not cam_ois_parsed["valid"])
+    if cam_ois_invalid:
+        det = f"hw.nx789j_cam_ois invalid ({cam_ois_parsed.get('error')}, encoding={cam_ois_parsed.get('encoding')})"
+        p1_warnings.append({"code": "P1_CAMERA_OIS_SYSCTL_INVALID", "severity": "P1_HIGH", "count": 1, "detail": det})
+        warnings.append(f"P1_CAMERA_OIS_SYSCTL_INVALID: {det}")
+    if udc_other_errors:
+        det = f"udc_dehaze_errors={len(udc_other_errors)} first=L{udc_other_errors[0]['line']}"
+        p1_warnings.append({"code": "P1_CAMERA_UDC_DEHAZE_ERROR", "severity": "P1_HIGH", "count": len(udc_other_errors), "detail": det})
+        warnings.append(f"P1_CAMERA_UDC_DEHAZE_ERROR: {det}")
     _chk(
         "p1_camera_init_rc_and_ois_health",
-        (not strict_p1) or (not cam_stock_init_rc_bad and not cam_ois_flagged),
-        f"bad_init_rc={len(cam_stock_init_rc_bad)} ois_zero_flagged={cam_ois_flagged}",
+        (not strict_p1) or (
+            not cam_stock_init_rc_bad
+            and not cam_ois_flagged
+            and not cam_ois_faults
+            and not cam_ois_invalid
+            and not udc_other_errors
+        ),
+        (
+            f"bad_init_rc={len(cam_stock_init_rc_bad)} ois_zero_flagged={cam_ois_flagged} "
+            f"ois_faults={len(cam_ois_faults)} ois_sysctl={cam_ois_parsed['value']}({cam_ois_parsed['encoding']}) "
+            f"udc_err={len(udc_other_errors)}"
+        ),
     )
 
     if eff_errors:
@@ -779,8 +1123,9 @@ def analyze_com6_text(
     checks_failed = len(checks) - checks_passed
     p0_count = len(p0_findings)
     p1_count = len(p1_warnings)
+    strict_p1_blockers = [w["code"] for w in p1_warnings] if strict_p1 else []
 
-    if p0_count > 0 or checks_failed > 0 or not stock_so_enforced:
+    if p0_count > 0 or checks_failed > 0 or not stock_so_enforced or (strict_p1 and p1_count > 0):
         verdict = "FAIL"
         overall_pass = False
     elif p1_count > 0:
@@ -799,6 +1144,7 @@ def analyze_com6_text(
         "verdict": verdict,
         "overall_pass": overall_pass,
         "strict_p1": bool(strict_p1),
+        "strict_p1_blockers": strict_p1_blockers,
         "stock_so_enforced": stock_so_enforced,
         "safety_breaches": safety_breaches,
         "p0_count": p0_count,
@@ -843,6 +1189,17 @@ def analyze_com6_text(
                 "ois_modes_seen": cam_ois_modes_seen,
                 "ois_zero_flagged": cam_ois_flagged,
                 "ois_zero_lines": cam_ois_zero_lines,
+                "ois_sysctl_values_seen": cam_ois_sysctl_seen,
+                "cam_ois_sysctl": cam_ois_parsed,
+                "ois_switches": cam_ois_switches,
+                "ois_faults": cam_ois_faults,
+                "udc_dehaze_events": udc_events,
+                "udc_dehaze_ok_events": udc_ok_events,
+                "udc_dehaze_jetsam_rejects": udc_jetsam_rejects,
+                "udc_dehaze_stock_so_bypass": udc_stock_so_bypass,
+                "udc_dehaze_other_errors": udc_other_errors,
+                "udc_dehaze_max_rss_kb": udc_max_rss_kb,
+                "udc_dehaze_max_svm_live_kb": udc_max_svm_live_kb,
                 "live_frames_max": cam_live_frames_max,
             },
             "effaceable_errors": eff_errors,
@@ -857,6 +1214,7 @@ def analyze_com6_file(
     *,
     strict_p1: bool = False,
     usb_loss_warn_threshold: int = 0,
+    cam_ois_sysctl: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Read and analyze a COM6 serial log file strictly read-only."""
     p = pathlib.Path(com6_path)
@@ -868,6 +1226,7 @@ def analyze_com6_file(
         source=p.name,
         strict_p1=strict_p1,
         usb_loss_warn_threshold=usb_loss_warn_threshold,
+        cam_ois_sysctl=cam_ois_sysctl,
     )
 
 
@@ -883,14 +1242,20 @@ def format_com6_forensics_markdown(
     ul = p1.get("qcom_usb_loss") or {}
     cam = p1.get("camera") or {}
 
+    strict_lbl = "strict-p1 (zero-P1 gate)" if report.get("strict_p1") else "standard (P0 fail-closed, P1 warn)"
+    cam_ois_info = cam.get("cam_ois_sysctl") or {}
     lines = [
         f"# {title}",
         (
-            f"- **Verdict**: **{ver}** | **Schema**: `{report.get('schema', COM6_FORENSICS_SCHEMA)}` | "
+            f"- **Verdict**: **{ver}** | **Gate Mode**: `{strict_lbl}` | **Schema**: `{report.get('schema', COM6_FORENSICS_SCHEMA)}` | "
             f"**Source**: `{report.get('source', '-')}` ({report.get('lines_scanned', 0)} lines) | "
             f"**P0 Hard Fails**: `{report.get('p0_count', 0)}` | **P1 Alerts**: `{report.get('p1_count', 0)}` | "
             f"**USED_STOCK_SO**: `{report.get('stock_so_enforced')}`"
         ),
+    ]
+    if report.get("strict_p1") and report.get("strict_p1_blockers"):
+        lines.append(f"- **Strict-P1 Blockers**: `{', '.join(report['strict_p1_blockers'])}`")
+    lines.extend([
         "",
         "## P0 Hard Gate Summary (Fail-Closed)",
         "| Check | Count | Status | First Evidence |",
@@ -899,7 +1264,7 @@ def format_com6_forensics_markdown(
         f"| Critical Process Reboot | {len(p0.get('critical_reboots') or [])} | **{'PASS' if not p0.get('critical_reboots') else 'FAIL'}** | {', '.join(r['process'] + '@L' + str(r['line']) for r in (p0.get('critical_reboots') or [])[:3]) or 'none'} |",
         f"| `userabort:` / `hakios: crash` | {len(p0.get('useraborts') or [])}/{len(p0.get('hakios_crashes') or [])} | **{'PASS' if not (p0.get('useraborts') or p0.get('hakios_crashes')) else 'FAIL'}** | {(', '.join(sorted({x['process'] for x in (p0.get('useraborts') or []) + (p0.get('hakios_crashes') or [])}))) or 'none'} |",
         f"| Fatal Signal Exits (`SIGABRT/SEGV/BUS`) | {len(p0.get('fatal_signals') or [])} | **{'PASS' if not p0.get('fatal_signals') else 'FAIL'}** | {p0.get('fatal_process_counts') or 'none'} |",
-        f"| Camera `USED_STOCK_SO (0x08)` | {cam.get('used_stock_so_bypass_events', 0)} bypass | **{'PASS' if report.get('stock_so_enforced') else 'FAIL'}** | exercised={cam.get('exercised', False)}, ok={cam.get('used_stock_so_ok_events', 0)} |",
+        f"| Camera `USED_STOCK_SO (0x08)` / UDC | {cam.get('used_stock_so_bypass_events', 0) + cam.get('udc_dehaze_stock_so_bypass', 0)} bypass | **{'PASS' if report.get('stock_so_enforced') else 'FAIL'}** | exercised={cam.get('exercised', False)}, m3_ok={cam.get('used_stock_so_ok_events', 0)}, udc_ok={cam.get('udc_dehaze_ok_events', 0)}, udc_jetsam={len(cam.get('udc_dehaze_jetsam_rejects') or [])} |",
         "",
         "## P1 Subsystem Alerts",
         f"- **`bluetoothd` non-zero exits**: `{len(p1.get('bluetoothd_nonzero_exits') or [])}`"
@@ -913,8 +1278,13 @@ def format_com6_forensics_markdown(
         ),
         f"- **`QCOM USB LOSS`**: events=`{ul.get('events', 0)}`, max `overflow={ul.get('max_overflow', 0)}`, `contention={ul.get('max_contention', 0)}`, `transport={ul.get('max_transport', 0)}`",
         f"- **`HakiosBaseband`**: `wms err={p1.get('baseband_wms_total', 0)}` (`unique={len(p1.get('baseband_wms_errors') or [])}`), `ssr={len(p1.get('baseband_ssr_events') or [])}`",
-        f"- **Camera Init / OIS**: `stock_so_init_rc_bad={len(cam.get('stock_so_init_rc_bad') or [])}`, `ois_mode_zero_flagged={cam.get('ois_zero_flagged', False)}`",
-    ]
+        (
+            f"- **Camera Init / OIS / UDC**: `stock_so_init_rc_bad={len(cam.get('stock_so_init_rc_bad') or [])}`, "
+            f"`ois_mode_zero_flagged={cam.get('ois_zero_flagged', False)}`, `ois_faults={len(cam.get('ois_faults') or [])}`, "
+            f"`hw.nx789j_cam_ois={cam_ois_info.get('value')}` (`{cam_ois_info.get('encoding', 'none')}`), "
+            f"`udc_ok={cam.get('udc_dehaze_ok_events', 0)}` `udc_jetsam_rejects={len(cam.get('udc_dehaze_jetsam_rejects') or [])}`"
+        ),
+    ])
 
     acm_list = p1.get("acm_aks_unsupported") or []
     if acm_list:
@@ -997,6 +1367,7 @@ def render_com6_forensics_html(
             ("psci_max_cl5", "PSCI Max CL5 Count"),
             ("dcam_ready", "Camera dcam Ready"),
             ("dcam_ois_hw", "Camera DW9784 AF/OIS HW"),
+            ("cam_ois_sysctl_value", "Camera hw.nx789j_cam_ois (int)"),
             ("cam3ad_spawned", "Camera cam3ad Spawned"),
             ("mpss_ready_ms", "MPSS Ready (ms)"),
             ("zero_lun5_writes", "ZERO LUN5 Writes Confirmed"),
@@ -1019,12 +1390,13 @@ def render_com6_forensics_html(
         ".pill-fail{background:#7f1d1d;color:#fecaca;}.pill-warn{background:#78350f;color:#fde68a;}.ok-row{color:#86efac;text-align:center;padding:10px;}"
         "footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:18px;}"
     )
+    strict_tag = " [STRICT-P1]" if report.get("strict_p1") else ""
     return (
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
         f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(title)}</title>\n"
         f"<style>{css}</style>\n</head>\n<body><div class=\"wrap\">\n"
-        f"<header><div><h1>{esc(title)}</h1><div>Schema: <code>{COM6_FORENSICS_SCHEMA}</code> | Source: <code>{esc(report.get('source', '-'))}</code> ({int(report.get('lines_scanned', 0))} lines)</div></div>"
-        f"<div class=\"{b_cls}\">{esc(ver)} (P0={int(report.get('p0_count', 0))}, P1={int(report.get('p1_count', 0))})</div></header>\n"
+        f"<header><div><h1>{esc(title)}</h1><div>Schema: <code>{COM6_FORENSICS_SCHEMA}</code> | Source: <code>{esc(report.get('source', '-'))}</code> ({int(report.get('lines_scanned', 0))} lines) | Strict-P1: <code>{esc(bool(report.get('strict_p1')))}</code></div></div>"
+        f"<div class=\"{b_cls}\">{esc(ver)}{esc(strict_tag)} (P0={int(report.get('p0_count', 0))}, P1={int(report.get('p1_count', 0))})</div></header>\n"
         "<section class=\"card\"><h2>P0 Hard Fail-Closed Findings</h2><table><thead><tr><th>Sev</th><th>Code</th><th>Count</th><th>First Line</th><th>Evidence</th></tr></thead>"
         "<tbody>" + "\n".join(p0_rows) + "</tbody></table></section>\n"
         "<section class=\"card\"><h2>P1 Subsystem Alerts</h2><table><thead><tr><th>Sev</th><th>Code</th><th>Count</th><th>Detail</th></tr></thead>"
@@ -1143,8 +1515,40 @@ def run_offline_com6_forensics_suite() -> Dict[str, Any]:
     r_ws = analyze_com6_text(p1_only_log, source="p1_only.log", strict_p1=True)
     _rec("p1-warn-default-vs-strict-fail", {
         "default_warn_pass": r_w["verdict"] == "WARN" and r_w["overall_pass"] is True and r_w["p1_count"] == 1,
-        "strict_p1_fail": r_ws["verdict"] == "FAIL" and r_ws["overall_pass"] is False,
+        "strict_p1_fail": r_ws["verdict"] == "FAIL" and r_ws["overall_pass"] is False and "P1_QCOM_USB_LOSS" in r_ws["strict_p1_blockers"],
         "usb_loss_max_exact": r_w["p1"]["qcom_usb_loss"]["max_contention"] == 42,
+    })
+
+    # Positive 3 (Wave 43): hw.nx789j_cam_ois binary/ASCII int parsing + DW9784 OIS & UDC_DEHAZE guards
+    ois_bin1 = parse_cam_ois_sysctl("\u0001")
+    ois_bin4 = parse_cam_ois_sysctl(b"\x01\x00\x00\x00")
+    ois_kv = parse_cam_ois_sysctl("hw.nx789j_cam_ois: 1")
+    ois_bad = parse_cam_ois_sysctl("2")
+    r_ois_ok = analyze_com6_text(
+        clean_log
+        + "live: sysctl hw.nx789j_cam_ois -> 1\n"
+        + "live: DW9784 OIS mode switched -> 1 (OIS_ON, ois_mode=1 rb=0x0001)\n"
+        + "cam3ad: UDC_DEHAZE 2304x1728 plane_abi=1 preset=default custom=0 roi=0[0,0,0,0] status=0 stock_so=1 stock_so_init_rc=0 42.3ms svm_live=0KB rss=248000KB\n",
+        source="wave43_ois_udc_ok.log",
+        strict_p1=True,
+        cam_ois_sysctl="\u0001",
+    )
+    r_udc_j = analyze_com6_text(
+        clean_log
+        + "cam3ad: WARN UDC_DEHAZE Jetsam safe ceiling exceeded pre_rss=382000KB > 376832KB (status=-6 stock_so=0 stock_so_init_rc=0)\n",
+        source="wave43_udc_jetsam.log",
+    )
+    _rec("wave43-cam-ois-int-and-udc-dehaze-guards", {
+        "ois_bin_u0001_parsed": ois_bin1["valid"] and ois_bin1["value"] == 1 and ois_bin1["encoding"] == "raw_binary_le1",
+        "ois_bin_le4_parsed": ois_bin4["valid"] and ois_bin4["value"] == 1 and ois_bin4["encoding"] == "raw_binary_le4",
+        "ois_kv_parsed": ois_kv["valid"] and ois_kv["value"] == 1,
+        "ois_out_of_range_rejected": not ois_bad["valid"] and ois_bad["value"] is None,
+        "ois_and_udc_strict_p1_pass": r_ois_ok["verdict"] == "PASS" and r_ois_ok["overall_pass"] is True and r_ois_ok["p1"]["camera"]["udc_dehaze_ok_events"] == 1,
+        "udc_jetsam_neg6_fail_closed": (
+            not r_udc_j["overall_pass"]
+            and "UDC_DEHAZE_JETSAM_REJECT" in r_udc_j["safety_breaches"]
+            and r_udc_j["stock_so_enforced"] is False
+        ),
     })
 
     # 7 Negative fail-closed guards (ALL MUST BE CAUGHT)
@@ -1230,6 +1634,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--offline-fixture", choices=("all",), help="Run deterministic offline COM6 forensics CI suite")
     ap.add_argument("--strict-p1", action="store_true", help="Treat P1 subsystem alerts as FAIL (exit 2)")
     ap.add_argument("--usb-loss-threshold", type=int, default=0, help="Warn threshold for QCOM USB LOSS counters (default: 0)")
+    ap.add_argument("--cam-ois-sysctl", default=None, help="Optional hw.nx789j_cam_ois value (ASCII int or raw binary string)")
+    ap.add_argument("--cam-ois-file", type=pathlib.Path, help="Optional file containing raw hw.nx789j_cam_ois capture bytes")
     ap.add_argument("--json-out", type=pathlib.Path, help="Write structured JSON report (pure LF)")
     ap.add_argument("--md-out", type=pathlib.Path, help="Write concise Markdown summary (pure LF)")
     ap.add_argument("--html-out", type=pathlib.Path, help="Write zero-CDN offline HTML5 report (pure LF)")
@@ -1249,10 +1655,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.com6_log is None:
         ap.error("Specify --com6-log PATH or --offline-fixture all")
 
+    cam_ois_raw: Optional[Any] = args.cam_ois_sysctl
+    if args.cam_ois_file is not None:
+        cam_ois_raw = args.cam_ois_file.read_bytes()
+
     rep = analyze_com6_file(
         args.com6_log,
         strict_p1=args.strict_p1,
         usb_loss_warn_threshold=args.usb_loss_threshold,
+        cam_ois_sysctl=cam_ois_raw,
     )
     jtxt = json.dumps(rep, indent=2, ensure_ascii=False) + "\n"
     mtxt = format_com6_forensics_markdown(rep)
@@ -1267,7 +1678,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.html_out.write_text(render_com6_forensics_html(rep), encoding="utf-8", newline="\n")
 
     print(jtxt.rstrip() if args.json else mtxt.rstrip())
-    if args.fail_on_regression and not rep["overall_pass"]:
+    if (args.fail_on_regression or args.strict_p1) and not rep["overall_pass"]:
         return 2
     return 0
 

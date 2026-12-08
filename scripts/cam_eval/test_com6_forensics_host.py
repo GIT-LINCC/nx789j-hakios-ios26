@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""Host-side unit tests for Wave 43 COM6 Forensics (`--strict-p1`, `hw.nx789j_cam_ois`) & 4-stage M3+UDC+OIS verifier.
+
+Stdlib-only (zero external deps, zero skips on headless Linux `xiaoxin` and Windows).
+Strictly read-only (never touches live COM6/COM7, phone flashing, or LUN 5).
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+THIS_DIR = pathlib.Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+
+import com6_forensics as c6f  # noqa: E402
+import fleet_dashboard as fd  # noqa: E402
+import verify_cam_live as vcl  # noqa: E402
+import verify_cam_m3_udc_live as m3u  # noqa: E402
+
+
+class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
+    def test_01_cam_ois_sysctl_all_integer_and_raw_binary_formats(self) -> None:
+        # Positive valid cases: int, bool, ASCII decimal/hex, sysctl kv, COM6 log, real v58-wave17b raw binary bytes
+        valid_cases = [
+            (0, 0, False),
+            (1, 1, True),
+            (False, 0, False),
+            (True, 1, True),
+            ("0", 0, False),
+            ("1", 1, True),
+            ("0x1", 1, True),
+            ("0x0", 0, False),
+            ("hw.nx789j_cam_ois: 1", 1, True),
+            ("hw.nx789j_cam_ois: 0", 0, False),
+            ("hw.nx789j_cam_ois=1", 1, True),
+            ("live: sysctl hw.nx789j_cam_ois -> 1", 1, True),
+            ("live: sysctl hw.nx789j_cam_ois -> 0", 0, False),
+            ("\u0001", 1, True),              # Real v58-wave17b accept JSON cam_ois_after!
+            ("\u0000", 0, False),
+            ("\x01\n", 1, True),
+            ("\x01\x00\x00\x00", 1, True),    # 4-byte LE CTLTYPE_INT string
+            ("\x00\x00\x00\x00", 0, False),
+            ("hw.nx789j_cam_ois: \x01", 1, True),
+            (b"\x01", 1, True),
+            (b"\x00", 0, False),
+            (b"\x01\n", 1, True),
+            (b"\x01\x00\x00\x00", 1, True),
+            (b"\x00\x00\x00\x00", 0, False),
+            (b"hw.nx789j_cam_ois: 1\n", 1, True),
+            ("1\n[exit=0]\n", 1, True),
+        ]
+        for raw, exp_val, exp_en in valid_cases:
+            res = c6f.parse_cam_ois_sysctl(raw)
+            self.assertTrue(res["present"], f"raw={raw!r} -> {res}")
+            self.assertTrue(res["valid"], f"raw={raw!r} -> {res}")
+            self.assertEqual(res["value"], exp_val, f"raw={raw!r} -> {res}")
+            self.assertEqual(res["closed_loop_enabled"], exp_en, f"raw={raw!r} -> {res}")
+            self.assertIsNone(res["error"], f"raw={raw!r} -> {res}")
+
+        # Real v58-wave17b raw single-byte encoding tag check
+        self.assertEqual(c6f.parse_cam_ois_sysctl("\u0001")["encoding"], "raw_binary_le1")
+        self.assertEqual(c6f.parse_cam_ois_sysctl(b"\x01\x00\x00\x00")["encoding"], "raw_binary_le4")
+
+        # None -> absent
+        none_res = c6f.parse_cam_ois_sysctl(None)
+        self.assertFalse(none_res["present"])
+        self.assertFalse(none_res["valid"])
+        self.assertIsNone(none_res["value"])
+
+        # Negative fail-closed cases: out-of-range, malformed strings, bad binary length
+        invalid_cases = [
+            2, -1, 99, "2", "-1", "abc", "enabled", "hw.nx789j_cam_ois: on",
+            "\x02", b"\x02", b"\x02\x00\x00\x00", b"\x01\x00\x00", "", "   \n", b"",
+        ]
+        for raw in invalid_cases:
+            res = c6f.parse_cam_ois_sysctl(raw)
+            self.assertFalse(res["valid"], f"Must reject {raw!r}: {res}")
+            self.assertIsNone(res["value"], f"Value must be None for {raw!r}: {res}")
+
+    def test_02_com6_strict_p1_exit2_without_fail_on_regression_and_blockers(self) -> None:
+        clean = c6f._make_offline_healthy_com6_log()
+        p1_only = (
+            clean
+            + "com.apple.xpc.launchd|2026-12-08 07:23:10 (user/501/com.apple.bluetoothd [51]) <Notice>: exited with exit reason (namespace: 28 code: 0x105) - (unknown reason), ran for 12000ms\n"
+            + "QCOM USB LOSS overflow=0 contention=52 transport=0\n"
+            + "MiniAppleKeyStore: SpringBoard[40] selector 0x87 not implemented (scalars 1 in, 0 out)\n"
+            + "HakiosBaseband: wms err cid=1 msg=0x0020 err=0x0038 local=0\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="test_w43_strict_p1_") as td:
+            tdp = pathlib.Path(td)
+            p_ok = tdp / "clean.log"
+            p_p1 = tdp / "p1_only.log"
+            p_ok.write_text(clean, encoding="utf-8", newline="\n")
+            p_p1.write_text(p1_only, encoding="utf-8", newline="\n")
+
+            # Clean log under --strict-p1 -> rc=0 PASS
+            r_ok = subprocess.run(
+                [sys.executable, str(THIS_DIR / "com6_forensics.py"), "--com6-log", str(p_ok), "--strict-p1", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            j_ok = json.loads(r_ok.stdout)
+            self.assertEqual(j_ok["verdict"], "PASS")
+            self.assertTrue(j_ok["strict_p1"])
+            self.assertEqual(j_ok["strict_p1_blockers"], [])
+
+            # P1-only log default -> WARN, rc=0
+            r_warn = subprocess.run(
+                [sys.executable, str(THIS_DIR / "com6_forensics.py"), "--com6-log", str(p_p1), "--json", "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_warn.returncode, 0, r_warn.stdout + r_warn.stderr)
+            j_warn = json.loads(r_warn.stdout)
+            self.assertEqual(j_warn["verdict"], "WARN")
+            self.assertTrue(j_warn["overall_pass"])
+            self.assertEqual(j_warn["p0_count"], 0)
+            self.assertEqual(j_warn["p1_count"], 4)
+            self.assertEqual(j_warn["strict_p1_blockers"], [])
+
+            # P1-only log with --strict-p1 ALONE (even without --fail-on-regression) -> FAIL, rc=2!
+            j_out, m_out, h_out = tdp / "strict.json", tdp / "strict.md", tdp / "strict.html"
+            r_str = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "com6_forensics.py"),
+                    "--com6-log", str(p_p1), "--strict-p1",
+                    "--json-out", str(j_out), "--md-out", str(m_out), "--html-out", str(h_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_str.returncode, 2, r_str.stdout + r_str.stderr)
+            js = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(js["verdict"], "FAIL")
+            self.assertFalse(js["overall_pass"])
+            self.assertTrue(js["strict_p1"])
+            self.assertEqual(
+                set(js["strict_p1_blockers"]),
+                {
+                    "P1_BLUETOOTHD_NONZERO_EXIT",
+                    "P1_ACM_AKS_UNSUPPORTED",
+                    "P1_QCOM_USB_LOSS",
+                    "P1_BASEBAND_WMS_OR_SSR",
+                },
+            )
+            md = m_out.read_text(encoding="utf-8")
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertIn("strict-p1 (zero-P1 gate)", md)
+            self.assertIn("Strict-P1 Blockers", md)
+            self.assertIn("[STRICT-P1]", ht)
+            self.assertEqual(md.count("\r"), 0)
+            self.assertEqual(ht.count("\r"), 0)
+            self.assertNotIn("http://", ht.lower())
+            self.assertNotIn("https://", ht.lower())
+            self.assertNotIn("<script", ht.lower())
+
+    def test_03_com6_dw9784_ois_faults_switches_and_udc_dehaze_neg6_guards(self) -> None:
+        clean = c6f._make_offline_healthy_com6_log()
+        with tempfile.TemporaryDirectory(prefix="test_w43_c6_ois_") as td:
+            tdp = pathlib.Path(td)
+            ok_log = tdp / "ois_udc_ok.log"
+            ok_log.write_text(
+                clean
+                + "live: sysctl hw.nx789j_cam_ois -> 1\n"
+                + "live: DW9784 OIS mode switched -> 1 (OIS_ON, ois_mode=1 rb=0x0001)\n"
+                + "cam3ad: UDC_DEHAZE 2304x1728 plane_abi=1 preset=default custom=0 roi=0[0,0,0,0] status=0 stock_so=1 stock_so_init_rc=0 45.2ms svm_live=0KB rss=248000KB\n",
+                encoding="utf-8", newline="\n",
+            )
+            ois_bin = tdp / "cam_ois_raw.bin"
+            ois_bin.write_bytes(b"\x01")
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "com6_forensics.py"),
+                    "--com6-log", str(ok_log), "--cam-ois-file", str(ois_bin),
+                    "--strict-p1", "--json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            jo = json.loads(r_ok.stdout)
+            self.assertEqual(jo["verdict"], "PASS")
+            self.assertEqual(jo["boot_confirmations"]["cam_ois_sysctl_value"], 1)
+            cam = jo["p1"]["camera"]
+            self.assertEqual(cam["cam_ois_sysctl"]["value"], 1)
+            self.assertEqual(cam["cam_ois_sysctl"]["encoding"], "raw_binary_le1")
+            self.assertEqual(len(cam["ois_switches"]), 1)
+            self.assertEqual(cam["udc_dehaze_ok_events"], 1)
+            self.assertEqual(cam["udc_dehaze_jetsam_rejects"], [])
+
+            # DW9784 OIS fault / watchdog / pre-center NACK -> P1_CAMERA_OIS_FAULT, strict-p1 FAIL (rc=2)
+            for fline in (
+                "live: DW9784 OIS fault (wr=1 rb_ok=0 rb=0xffff exp=0x0001 err=1); safely degraded to center-hold (ois_mode=0, VCM AF preserved)\n",
+                "live: DW9784 OIS watchdog tripped (rb_ok=0 rb=0xffff err=2); safely degraded to center-hold (ois_mode=0, VCM AF preserved)\n",
+                "live: DW9784 OIS pre-center NACK; degraded to ois_mode=0 (VCM AF preserved)\n",
+            ):
+                rf = c6f.analyze_com6_text(clean + fline, strict_p1=True)
+                self.assertEqual(rf["verdict"], "FAIL")
+                self.assertIn("P1_CAMERA_OIS_FAULT", rf["strict_p1_blockers"])
+                self.assertEqual(len(rf["p1"]["camera"]["ois_faults"]), 1)
+
+            # UDC_DEHAZE Jetsam -6 reject -> P0 fail-closed even without --strict-p1!
+            r_j6 = c6f.analyze_com6_text(
+                clean
+                + "cam3ad: WARN UDC_DEHAZE Jetsam safe ceiling exceeded pre_rss=382000KB > 376832KB (status=-6 stock_so=0 stock_so_init_rc=0)\n",
+                strict_p1=False,
+            )
+            self.assertEqual(r_j6["verdict"], "FAIL")
+            self.assertFalse(r_j6["overall_pass"])
+            self.assertFalse(r_j6["stock_so_enforced"])
+            self.assertIn("UDC_DEHAZE_JETSAM_REJECT", r_j6["safety_breaches"])
+            self.assertIn("STOCK_SO_BYPASS_VIOLATION", r_j6["safety_breaches"])
+
+            # UDC_DEHAZE stock_so=0 -> P0 fail-closed!
+            r_uso0 = c6f.analyze_com6_text(
+                clean
+                + "cam3ad: UDC_DEHAZE 2304x1728 plane_abi=1 preset=default custom=0 roi=0[0,0,0,0] status=0 stock_so=0 stock_so_init_rc=-22 45.2ms svm_live=0KB rss=248000KB\n",
+                strict_p1=False,
+            )
+            self.assertEqual(r_uso0["verdict"], "FAIL")
+            self.assertFalse(r_uso0["stock_so_enforced"])
+            self.assertIn("STOCK_SO_BYPASS_VIOLATION", r_uso0["safety_breaches"])
+
+            # Invalid binary hw.nx789j_cam_ois file (0x05) -> P1_CAMERA_OIS_SYSCTL_INVALID, strict-p1 FAIL rc=2
+            bad_bin = tdp / "cam_ois_bad.bin"
+            bad_bin.write_bytes(b"\x05")
+            r_bi = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "com6_forensics.py"),
+                    "--com6-log", str(ok_log), "--cam-ois-file", str(bad_bin),
+                    "--strict-p1", "--json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bi.returncode, 2)
+            jbi = json.loads(r_bi.stdout)
+            self.assertIn("P1_CAMERA_OIS_SYSCTL_INVALID", jbi["strict_p1_blockers"])
+
+    def test_04_com6_real_silicon_v58w17_and_v58w17b_strict_p1_and_accept_ois_byte(self) -> None:
+        real_w17b = pathlib.Path(
+            r"L:\hakios-artifacts\nx789j\perf\t155-full-platform-v58-wave17b\com6_v58_wave17b_20261208-072239.log"
+        )
+        real_w17b_acc = pathlib.Path(
+            r"L:\hakios-artifacts\nx789j\perf\t155-full-platform-v58-wave17b\v58_wave17b_accept_20261208-072655.json"
+        )
+        real_w17 = pathlib.Path(
+            r"L:\hakios-artifacts\nx789j\perf\t155-full-platform-v58-wave17\com6_v58_wave17_20261208-064822.log"
+        )
+        if real_w17b.is_file() and real_w17b_acc.is_file():
+            acc = json.loads(real_w17b_acc.read_text(encoding="utf-8"))
+            cam_blk = acc["checks"]["camera_stock_so_ois"]
+            ois_raw = cam_blk["cam_ois_after"]  # literal "\u0001" from real NX789J!
+            ois_p = c6f.parse_cam_ois_sysctl(ois_raw)
+            self.assertTrue(ois_p["valid"])
+            self.assertEqual(ois_p["value"], 1)
+            self.assertEqual(ois_p["encoding"], "raw_binary_le1")
+
+            st_p = m3u.parse_cam_stats_extended(cam_blk["cam_stats_after"])
+            self.assertTrue(st_p["present"])
+            self.assertEqual(st_p["exp_delay"], 2)
+            self.assertEqual(st_p["ois_en"], 1)
+            self.assertEqual(st_p["ois_err"], 0)
+            self.assertEqual(st_p["ois_fault"], 0)
+            self.assertEqual(st_p["ois_mode"], 0)
+            self.assertEqual(st_p["ois_rb"], 0xFFFF)
+
+            r_def = c6f.analyze_com6_file(real_w17b, strict_p1=False, cam_ois_sysctl=ois_raw)
+            self.assertEqual(r_def["verdict"], "WARN")
+            self.assertTrue(r_def["overall_pass"])
+            self.assertEqual(r_def["p0_count"], 0)
+            self.assertEqual(r_def["p1_count"], 4)
+            self.assertEqual(r_def["boot_confirmations"]["cam_ois_sysctl_value"], 1)
+
+            r_str = c6f.analyze_com6_file(real_w17b, strict_p1=True, cam_ois_sysctl=ois_raw)
+            self.assertEqual(r_str["verdict"], "FAIL")
+            self.assertFalse(r_str["overall_pass"])
+            self.assertEqual(len(r_str["strict_p1_blockers"]), 4)
+
+            if real_w17.is_file():
+                r17 = c6f.analyze_com6_file(real_w17)
+                self.assertEqual(r17["verdict"], "FAIL")
+                self.assertEqual(r17["p0_count"], 4)
+                self.assertNotIn("0000052445730001", json.dumps(r17))
+        else:
+            # Portable headless Linux/xiaoxin fallback using sanitized v58-wave17b structure
+            ois_p = c6f.parse_cam_ois_sysctl("\u0001")
+            self.assertTrue(ois_p["valid"] and ois_p["value"] == 1 and ois_p["encoding"] == "raw_binary_le1")
+            w17b_sim = (
+                c6f._make_offline_healthy_com6_log()
+                + "com.apple.xpc.launchd|2026-12-08 (user/501/com.apple.bluetoothd [51]) <Notice>: exited with exit reason (namespace: 28 code: 0x105) - (unknown reason), ran for 15000ms\n"
+                + "QCOM USB LOSS overflow=0 contention=52 transport=0\n"
+                + "MiniAppleKeyStore: SpringBoard[40] selector 0x87 not implemented (scalars 1 in, 0 out)\n"
+                + "HakiosBaseband: wms err cid=1 msg=0x0020 err=0x0038 local=0\n"
+            )
+            r_def = c6f.analyze_com6_text(w17b_sim, strict_p1=False, cam_ois_sysctl="\u0001")
+            self.assertEqual((r_def["verdict"], r_def["p0_count"], r_def["p1_count"]), ("WARN", 0, 4))
+            r_str = c6f.analyze_com6_text(w17b_sim, strict_p1=True, cam_ois_sysctl="\u0001")
+            self.assertEqual(r_str["verdict"], "FAIL")
+            self.assertEqual(len(r_str["strict_p1_blockers"]), 4)
+
+    def test_05_verify_cam_m3_udc_offline_fixture_all_and_reports(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_w43_m3u_fx_") as td:
+            tdp = pathlib.Path(td)
+            j_out, m_out, h_out = tdp / "m3u.json", tdp / "m3u.md", tdp / "m3u.html"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_m3_udc_live.py"),
+                    "--offline-fixture", "all",
+                    "--title", "Wave 43 <script>u()</script>",
+                    "--json-out", str(j_out), "--md-out", str(m_out), "--html-out", str(h_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            obj = json.loads(r.stdout)
+            self.assertEqual(obj["schema"], m3u.CAM_M3_UDC_SCHEMA)
+            self.assertTrue(obj["readonly"])
+            self.assertFalse(obj["lun5_touched"])
+            self.assertTrue(obj["zero_pii_ok"])
+            self.assertEqual(obj["verdict"], "PASS")
+            self.assertTrue(obj["overall_pass"])
+            self.assertEqual(len(obj["scenarios"]), 2)
+            self.assertEqual(len(obj["negative_guards"]), 10)
+            self.assertEqual(set(obj["negative_guards"].values()), {"CAUGHT"})
+
+            for fp in (j_out, m_out, h_out):
+                raw = fp.read_bytes()
+                self.assertEqual(raw.count(b"\r"), 0, f"CR found in {fp.name}")
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("<script>u()</script>", ht)
+            self.assertIn("&lt;script&gt;u()&lt;/script&gt;", ht)
+            self.assertNotIn("http://", ht.lower())
+            self.assertNotIn("https://", ht.lower())
+
+    def test_06_verify_cam_m3_udc_cli_file_and_bundle_modes_pass(self) -> None:
+        fx = m3u._make_offline_m3_udc_fixture()
+        with tempfile.TemporaryDirectory(prefix="test_w43_m3u_cli_") as td:
+            tdp = pathlib.Path(td)
+            f_act = tdp / "act.txt"
+            f_idl = tdp / "idl.txt"
+            f_log = tdp / "cam3ad.log"
+            f_ois = tdp / "ois.bin"
+            f_cr = tdp / "crashes.txt"
+            f_act.write_text(fx["active_cam_stats"], encoding="utf-8", newline="\n")
+            f_idl.write_text(fx["idle_cam_stats"], encoding="utf-8", newline="\n")
+            f_log.write_text(fx["cam3ad_log"], encoding="utf-8", newline="\n")
+            f_ois.write_bytes(b"\x01")
+            f_cr.write_text("", encoding="utf-8", newline="\n")
+
+            j_out, m_out, h_out = tdp / "r.json", tdp / "r.md", tdp / "r.html"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_m3_udc_live.py"),
+                    "--cam-stats-active", str(f_act),
+                    "--cam-stats-idle", str(f_idl),
+                    "--cam3ad-log", str(f_log),
+                    "--cam-ois-active-file", str(f_ois),
+                    "--cam-ois-idle-file", str(f_ois),
+                    "--crash-file", str(f_cr),
+                    "--json-out", str(j_out), "--md-out", str(m_out), "--html-out", str(h_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            rep = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertEqual((rep["checks_passed"], rep["checks_failed"]), (12, 0))
+            self.assertTrue(rep["stock_so_enforced"])
+            self.assertTrue(rep["ois_closed_loop_verified"])
+            self.assertTrue(rep["udc_zero_jetsam_neg6"])
+            self.assertEqual(rep["peak_rss_kb"], 252800)
+            self.assertTrue(all(st["pass"] for st in rep["stages"].values()))
+
+            # Bundle JSON mode with raw "\u0001"
+            b_path = tdp / "bundle.json"
+            b_path.write_text(json.dumps(dict(fx, cam_ois_active="\u0001")), encoding="utf-8", newline="\n")
+            rb = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_m3_udc_live.py"),
+                    "--bundle-json", str(b_path), "--json", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+            self.assertEqual(json.loads(rb.stdout)["verdict"], "PASS")
+
+    def test_07_verify_cam_m3_udc_stage_a_ois_and_exp_delay_fail_closed(self) -> None:
+        fx = m3u._make_offline_m3_udc_fixture()
+        cases = [
+            ("ois_mode_0", dict(fx, active_cam_stats=fx["active_cam_stats"].replace("ois_mode=1", "ois_mode=0"))),
+            ("ois_err_1", dict(fx, active_cam_stats=fx["active_cam_stats"].replace("ois_err=0", "ois_err=1"))),
+            ("ois_fault_1", dict(fx, active_cam_stats=fx["active_cam_stats"].replace("ois_fault=0", "ois_fault=1"))),
+            ("ois_en_0", dict(fx, active_cam_stats=fx["active_cam_stats"].replace("ois_en=1", "ois_en=0"))),
+            ("exp_delay_1", dict(fx, active_cam_stats=fx["active_cam_stats"].replace("exp_delay=2", "exp_delay=1"))),
+            ("live_err_1", dict(fx, active_cam_stats=fx["active_cam_stats"].replace("live_err=0", "live_err=1"))),
+            ("pd_err_1", dict(fx, active_cam_stats=fx["active_cam_stats"].replace("pd_err=0", "pd_err=1"))),
+            ("ois_sysctl_raw0", dict(fx, cam_ois_active="\u0000")),
+            ("ois_sysctl_bad", dict(fx, cam_ois_active="2")),
+        ]
+        with tempfile.TemporaryDirectory(prefix="test_w43_st_a_") as td:
+            tdp = pathlib.Path(td)
+            for lbl, mfx in cases:
+                bp = tdp / f"{lbl}.json"
+                bp.write_text(json.dumps(mfx), encoding="utf-8", newline="\n")
+                r = subprocess.run(
+                    [
+                        sys.executable, str(THIS_DIR / "verify_cam_m3_udc_live.py"),
+                        "--bundle-json", str(bp), "--json", "--fail-on-regression",
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r.returncode, 2, f"{lbl} must fail closed: {r.stdout}")
+                obj = json.loads(r.stdout)
+                self.assertFalse(obj["stages"]["stage_a_ois_closed_loop"]["pass"], lbl)
+
+    def test_08_verify_cam_m3_udc_stage_b_m3_stock_so_and_jetsam_fail_closed(self) -> None:
+        fx = m3u._make_offline_m3_udc_fixture()
+        cases = [
+            (
+                "m3_stock_so_0",
+                fx["cam3ad_log"].replace("stock_so=1 ocl=0", "stock_so=0 ocl=1").replace("flags=0x68", "flags=0x70"),
+                "STOCK_SO_BYPASS_VIOLATION",
+            ),
+            (
+                "m3_missing_0x08_bit",
+                fx["cam3ad_log"].replace("flags=0x68", "flags=0x70"),
+                "STOCK_SO_BYPASS_VIOLATION",
+            ),
+            (
+                "m3_non_stock_warn",
+                fx["cam3ad_log"] + "cam3ad: WARN M3_MF_STILL non-stock fallback (stock_so=0 stock_so_init_rc=-2 ocl=1 flags=0x70 sid=7 cam_id=0 route=3)\n",
+                "STOCK_SO_BYPASS_VIOLATION",
+            ),
+            (
+                "m3_init_rc_bad",
+                fx["cam3ad_log"].replace("mfnr_init_rc=0", "mfnr_init_rc=-22"),
+                None,
+            ),
+            (
+                "m3_rss_at_368mb",
+                fx["cam3ad_log"].replace("rss=218400KB", "rss=376832KB"),
+                "M3_JETSAM_OR_SVM_BREACH",
+            ),
+            (
+                "m3_svm_leak",
+                fx["cam3ad_log"].replace("svm=0KB", "svm=2048KB"),
+                "M3_JETSAM_OR_SVM_BREACH",
+            ),
+        ]
+        for lbl, bad_log, exp_breach in cases:
+            rep = m3u.verify_cam_m3_udc_chain(
+                fx["active_cam_stats"], fx["idle_cam_stats"], bad_log,
+                cam_ois_active=fx["cam_ois_active"], cam_ois_idle=fx["cam_ois_idle"],
+            )
+            self.assertEqual(rep["verdict"], "FAIL", lbl)
+            self.assertFalse(rep["stages"]["stage_b_m3_stock_mfnr"]["pass"], lbl)
+            if exp_breach:
+                self.assertIn(exp_breach, rep["safety_breaches"], lbl)
+
+    def test_09_verify_cam_m3_udc_stage_c_udc_neg6_order_and_memory_fail_closed(self) -> None:
+        fx = m3u._make_offline_m3_udc_fixture()
+        l0, l1, l2 = fx["cam3ad_log"].splitlines()
+        cases = [
+            (
+                "udc_jetsam_neg6",
+                f"{l0}\n{l1}\ncam3ad: WARN UDC_DEHAZE Jetsam safe ceiling exceeded pre_rss=382000KB > 376832KB (status=-6 stock_so=0 stock_so_init_rc=0)\n",
+                "UDC_DEHAZE_JETSAM_REJECT",
+            ),
+            (
+                "udc_unavail_neg3",
+                f"{l0}\n{l1}\ncam3ad: WARN UDC_DEHAZE Stock libdehaze_nvx.so unavailable (status=-3 stock_so=0 stock_so_init_rc=-22 unres=1 rss=220000KB)\n",
+                "STOCK_SO_BYPASS_VIOLATION",
+            ),
+            (
+                "udc_shm_neg4",
+                f"{l0}\n{l1}\ncam3ad: WARN UDC_DEHAZE map_udc_shm(1234) failed (status=-4 stock_so=0 rss=220000KB)\n",
+                "STOCK_SO_BYPASS_VIOLATION",
+            ),
+            (
+                "udc_stock_so_0",
+                f"{l0}\n{l1}\n" + l2.replace("stock_so=1", "stock_so=0") + "\n",
+                "STOCK_SO_BYPASS_VIOLATION",
+            ),
+            (
+                "udc_svm_live_leak",
+                f"{l0}\n{l1}\n" + l2.replace("svm_live=0KB", "svm_live=1024KB") + "\n",
+                "UDC_JETSAM_OR_SVM_BREACH",
+            ),
+            (
+                "udc_rss_over_368mb",
+                f"{l0}\n{l1}\n" + l2.replace("rss=252800KB", "rss=380000KB") + "\n",
+                "UDC_JETSAM_OR_SVM_BREACH",
+            ),
+            (
+                "udc_before_m3_wrong_order",
+                f"{l0}\n{l2}\n{l1}\n",
+                None,
+            ),
+            (
+                "udc_missing_completely",
+                f"{l0}\n{l1}\n",
+                None,
+            ),
+        ]
+        for lbl, bad_log, exp_breach in cases:
+            rep = m3u.verify_cam_m3_udc_chain(
+                fx["active_cam_stats"], fx["idle_cam_stats"], bad_log,
+                cam_ois_active=fx["cam_ois_active"], cam_ois_idle=fx["cam_ois_idle"],
+            )
+            self.assertEqual(rep["verdict"], "FAIL", lbl)
+            self.assertFalse(rep["stages"]["stage_c_udc_stock_dehaze"]["pass"], lbl)
+            if exp_breach:
+                self.assertIn(exp_breach, rep["safety_breaches"], lbl)
+            if lbl == "udc_jetsam_neg6":
+                self.assertFalse(rep["udc_zero_jetsam_neg6"])
+                self.assertFalse(rep["stock_so_enforced"])
+
+    def test_10_verify_cam_m3_udc_stage_d_idle_powerdown_and_crash_fail_closed(self) -> None:
+        fx = m3u._make_offline_m3_udc_fixture()
+        cases = [
+            ("idle_ois_still_on", fx["idle_cam_stats"].replace("ois_mode=0", "ois_mode=1"), ""),
+            ("idle_live_on_1", fx["idle_cam_stats"].replace("live_on=0", "live_on=1"), ""),
+            ("idle_active_1", fx["idle_cam_stats"].replace("active=0", "active=1"), ""),
+            ("idle_dma_held_1", fx["idle_cam_stats"].replace("dma_held=0", "dma_held=1"), ""),
+            ("idle_camcc_1_0", fx["idle_cam_stats"].replace("camcc=0/0", "camcc=1/0"), ""),
+            ("idle_ois_err_1", fx["idle_cam_stats"].replace("ois_err=0", "ois_err=1"), ""),
+            ("idle_ois_fault_1", fx["idle_cam_stats"].replace("ois_fault=0", "ois_fault=1"), ""),
+            ("idle_cam3ad_crash", fx["idle_cam_stats"], "cam3ad-2026-12-08-074500.ips\n"),
+            ("idle_cameracaptured_crash", fx["idle_cam_stats"], "cameracaptured-2026-12-08-074501.ips\n"),
+        ]
+        for lbl, bad_idle, bad_cr in cases:
+            rep = m3u.verify_cam_m3_udc_chain(
+                fx["active_cam_stats"], bad_idle, fx["cam3ad_log"],
+                cam_ois_active=fx["cam_ois_active"], cam_ois_idle=fx["cam_ois_idle"],
+                crashes_text=bad_cr,
+            )
+            self.assertEqual(rep["verdict"], "FAIL", lbl)
+            self.assertFalse(rep["stages"]["stage_d_idle_powerdown"]["pass"], lbl)
+
+    def test_11_verify_cam_m3_udc_com7_readonly_mock_and_write_guard(self) -> None:
+        # 1) Write/mutation command MUST be blocked by readonly guard
+        for bad_cmd in (
+            "sysctl -w hw.nx789j_cam_ois=1",
+            "rm -rf /tmp/x",
+            "dd if=/dev/zero of=/dev/disk0",
+            "echo 1 > /tmp/foo",
+            "reboot",
+        ):
+            with self.assertRaises(RuntimeError, msg=bad_cmd):
+                vcl.assert_readonly_command(bad_cmd)
+
+        # 2) Mock hot.py records every COM7 command and verifies strictly read-only execution
+        fx = m3u._make_offline_m3_udc_fixture()
+        with tempfile.TemporaryDirectory(prefix="test_w43_com7_") as td:
+            tdp = pathlib.Path(td)
+            cmd_log = tdp / "cmds.jsonl"
+            act_f = tdp / "active_stats.txt"
+            ois_f = tdp / "active_ois.bin"
+            act_f.write_text(fx["active_cam_stats"], encoding="utf-8", newline="\n")
+            ois_f.write_bytes(b"\x01")
+            mock_hot = tdp / "mock_hot.py"
+            mock_hot.write_text(
+                "import argparse, json, pathlib, sys\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--port')\n"
+                "sub = ap.add_subparsers(dest='sub', required=True)\n"
+                "pr = sub.add_parser('run')\n"
+                "pr.add_argument('cmd', nargs=argparse.REMAINDER)\n"
+                "args = ap.parse_args()\n"
+                f"LOGF = pathlib.Path({str(cmd_log)!r})\n"
+                f"IDLE_STATS = {fx['idle_cam_stats']!r}\n"
+                f"CAM3AD_LOG = {fx['cam3ad_log']!r}\n"
+                "c = args.cmd[2]\n"
+                "with LOGF.open('a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(c) + '\\n')\n"
+                "if 'hw.nx789j_cam_stats' in c:\n"
+                "    sys.stdout.write(IDLE_STATS)\n"
+                "elif 'hw.nx789j_cam_ois' in c:\n"
+                "    sys.stdout.write('hw.nx789j_cam_ois: 1\\n')\n"
+                "elif 'cam3ad.log' in c:\n"
+                "    sys.stdout.write(CAM3AD_LOG)\n"
+                "elif 'CrashReporter' in c:\n"
+                "    sys.stdout.write('')\n"
+                "print('[exit=0]')\n",
+                encoding="utf-8", newline="\n",
+            )
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_m3_udc_live.py"),
+                    "--com7", "COM7", "--hot-py", str(mock_hot),
+                    "--cam-stats-active", str(act_f),
+                    "--cam-ois-active-file", str(ois_f),
+                    "--json", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = json.loads(r.stdout)
+            self.assertEqual(out["verdict"], "PASS")
+            self.assertTrue(out["readonly"])
+            self.assertFalse(out["lun5_touched"])
+            cmds = [json.loads(ln) for ln in cmd_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(cmds), 4)
+            for c in cmds:
+                vcl.assert_readonly_command(c)
+
+    def test_12_wave43_fleet_interop_and_pure_lf_hygiene(self) -> None:
+        # 1) fleet_dashboard.normalize_subsystem_verdict cleanly ingests both Wave 43 schemas
+        c6_rep = c6f.analyze_com6_text(c6f._make_offline_healthy_com6_log(), cam_ois_sysctl="\u0001")
+        n_c6 = fd.normalize_subsystem_verdict(c6_rep, "com6.json")
+        self.assertIsNotNone(n_c6)
+        self.assertEqual(n_c6["status"], "PASS")
+        self.assertEqual(n_c6["key"], "com6_forensics")
+        self.assertTrue(n_c6["readonly"])
+
+        m3u_rep = m3u.run_offline_m3_udc_suite()
+        n_m3u = fd.normalize_subsystem_verdict(m3u_rep, "m3_udc.json")
+        self.assertIsNotNone(n_m3u)
+        self.assertEqual(n_m3u["status"], "PASS")
+        self.assertEqual(n_m3u["key"], "cam_m3_udc")
+        self.assertTrue(n_m3u["readonly"])
+
+        # 2) Pure LF (zero CR bytes) across all 3 Wave 43 files
+        for fname in (
+            "com6_forensics.py",
+            "verify_cam_m3_udc_live.py",
+            "test_com6_forensics_host.py",
+        ):
+            raw = (THIS_DIR / fname).read_bytes()
+            self.assertEqual(raw.count(b"\r"), 0, f"CR found in {fname}")
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestCom6ForensicsAndM3UdcHost)
+    res = unittest.TextTestRunner(verbosity=2).run(suite)
+    if not res.wasSuccessful():
+        raise SystemExit(1)
+    print("TEST_COM6_FORENSICS_HOST_PASS")
