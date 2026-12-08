@@ -1548,6 +1548,11 @@ main(void)
 			      outLen == 0u && env.acm.stats.sepRejected == sepBefore + 1u &&
 			      rw_acm_is_expected_nosep_reject(RW_ACM_CMD_SEP_CONTROL, sepPkt.data(), sepPkt.size()),
 			    "T10.34 Wave 25: coreauthd 44B ACMSEPControl(0x33 DTO Ratchet) rejected -14 (never spoofed!) & log-suppressed");
+
+			/* Wave 31: verify sepCmdMask accurately records exact DRCS cmd bits for live triage */
+			const uint64_t expectedBits = (1ULL << RW_ACM_CMD_KERNEL_CONTROL) | (1ULL << RW_ACM_CMD_SEP_CONTROL);
+			CHECK((env.acm.stats.sepCmdMask & expectedBits) == expectedBits,
+			    "T10.34b Wave 31: sepCmdMask records exact DRCS 0x1a & 0x33 bits for hw.nx789j_acm / hw.nx789j_aks_stats");
 		}
 		/* 10g. Wave 27: Cold-reboot BFU -> ACM VerifyPolicy vs MKBUnlockDevice(isAcm=1) + 64-slot priority eviction */
 		{
@@ -2091,15 +2096,19 @@ def static_audit() -> None:
     assert ks_cpp.index("rw_aks_resolve_change_secrets(", cs_idx) < ks_cpp.index("IOLockLock(gKdfLock);", cs_idx)
     ul_idx = ks_cpp.index("AppleKeyStoreUserClient::handleUnlock(")
     assert ks_cpp.index("rw_aks_resolve_unlock_secret(", ul_idx) < ks_cpp.index("IOLockLock(gKdfLock);", ul_idx)
-    # Wave 30: ACM stats bridge exported cleanly without touching gAKSLock
+    # Wave 30-31: ACM stats & sepCmdMask bridges exported cleanly without touching gAKSLock
     assert "MiniAppleCredentialManagerQueryStatsKernel" in acm_cpp
     assert "MiniAppleCredentialManagerQueryStatsKernel" in ks_cpp
+    assert "MiniAppleCredentialManagerQuerySepMaskKernel" in acm_cpp
+    assert "MiniAppleCredentialManagerQuerySepMaskKernel" in ks_cpp
+    assert "sep_mask=0x%llx" in acm_cpp
     qs_start = acm_cpp.index("\nvoid\nMiniAppleCredentialManagerQueryStatsKernel(uint32_t *activeOut")
     qs_end = acm_cpp.index("nx789jAcmSysctl", qs_start)
     qs_body = acm_cpp[qs_start:qs_end]
     assert "IOLockLock(gACMLock)" in qs_body and "IOLockUnlock(gACMLock)" in qs_body
+    assert "MiniAppleCredentialManagerQuerySepMaskKernel(uint64_t *sepMaskOut)" in qs_body
     assert "gAKSLock" not in qs_body and "MiniAppleKeyStore" not in qs_body, (
-        "MiniAppleCredentialManagerQueryStatsKernel must stay leaf-locked under gACMLock with zero AKS calls!"
+        "MiniAppleCredentialManagerQueryStatsKernel/QuerySepMaskKernel must stay leaf-locked under gACMLock with zero AKS calls!"
     )
 
 

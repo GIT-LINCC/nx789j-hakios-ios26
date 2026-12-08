@@ -52,6 +52,7 @@ bool    MiniAppleCredentialManagerAttachVerifiedPassphrase(const uint8_t *extHan
 void    MiniAppleCredentialManagerQueryStatsKernel(uint32_t *activeOut,
             uint64_t *polOkOut, uint64_t *polFailOut,
             uint64_t *bioRejOut, uint64_t *sepRejOut);
+void    MiniAppleCredentialManagerQuerySepMaskKernel(uint64_t *sepMaskOut);
 int32_t MiniAppleKeyStoreVerifyPasscodeKernel(const uint8_t *passcode, size_t len);
 void    MiniAppleKeyStoreQueryStateKernel(bool *hasPasscodeOut, bool *lockedOut,
             uint32_t *failedOut, uint32_t *blockedSecOut);
@@ -96,6 +97,12 @@ MiniAppleCredentialManagerQueryStatsKernel(uint32_t *activeOut,
 	if (polFailOut != NULL) *polFailOut = 0u;
 	if (bioRejOut != NULL) *bioRejOut = 0u;
 	if (sepRejOut != NULL) *sepRejOut = 0u;
+}
+
+extern "C" __attribute__((weak)) void
+MiniAppleCredentialManagerQuerySepMaskKernel(uint64_t *sepMaskOut)
+{
+	if (sepMaskOut != NULL) *sepMaskOut = 0u;
 }
 
 /* =========================================================================
@@ -489,7 +496,7 @@ nx789jAksStatsSysctl SYSCTL_HANDLER_ARGS
 	(void)oidp;
 	(void)arg1;
 	(void)arg2;
-	char line[448];
+	char line[512];
 	struct RwAksTelemetrySnap snap;
 
 	if (gAKSLock == NULL) {
@@ -527,6 +534,7 @@ nx789jAksStatsSysctl SYSCTL_HANDLER_ARGS
 	/* Strictly outside gAKSLock: query ACM non-secret stats with zero lock nesting */
 	MiniAppleCredentialManagerQueryStatsKernel(&snap.acmActive,
 	    &snap.acmPolOk, &snap.acmPolFail, &snap.acmBioRej, &snap.acmSepRej);
+	MiniAppleCredentialManagerQuerySepMaskKernel(&snap.acmSepMask);
 
 	size_t n = rw_aks_format_stats_line(&snap, line, sizeof(line));
 	return SYSCTL_OUT(req, line, n + 1u);
@@ -1060,6 +1068,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	bool changed = false, first = false;
 	IOReturn ret = kIOReturnUnsupported;
 	bool handled = true;
+	bool expectedNoSep = false;
 
 	if (gAKSLock == NULL || gKdfLock == NULL) {
 		return kIOReturnNotReady;
@@ -1075,6 +1084,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		} else {
 			gKS.stats.callsErr++;
 			gKS.stats.unlockFail++;
+			gKS.stats.lastErrSel = selector;
+			gKS.stats.lastErrRet = (uint32_t)ret;
 		}
 		IOLockUnlock(gAKSLock);
 		aksAnnounce(changed, first);
@@ -1089,6 +1100,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		} else {
 			gKS.stats.callsErr++;
 			gKS.stats.verifyFail++;
+			gKS.stats.lastErrSel = selector;
+			gKS.stats.lastErrRet = (uint32_t)ret;
 		}
 		IOLockUnlock(gAKSLock);
 		aksAnnounce(changed, first);
@@ -1104,6 +1117,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			}
 		} else {
 			gKS.stats.callsErr++;
+			gKS.stats.lastErrSel = selector;
+			gKS.stats.lastErrRet = (uint32_t)ret;
 		}
 		IOLockUnlock(gAKSLock);
 		aksAnnounce(changed, first);
@@ -1275,6 +1290,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		 */
 		args->scalarOutputCount = 0;
 		ret = kIOReturnUnsupported;
+		gKS.stats.nosepOp++;
+		expectedNoSep = true;
 		break;
 
 	case kAKSRemotePeerGetState:
@@ -1285,6 +1302,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		 */
 		args->scalarOutputCount = 0;
 		ret = kIOReturnNotReady;
+		gKS.stats.nosepPeer++;
+		expectedNoSep = true;
 		break;
 
 	case kAKSBakGet:
@@ -1297,6 +1316,10 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		 */
 		ret = (IOReturn)rw_aks_handle_bak_get(args->scalarInput, args->scalarInputCount,
 		    args->scalarOutputCount);
+		if (ret == kIOReturnUnsupported) {
+			gKS.stats.nosepBak++;
+			expectedNoSep = true;
+		}
 		args->scalarOutputCount = 0;
 		args->structureOutputSize = 0;
 		break;
@@ -1328,6 +1351,10 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		 */
 		ret = (IOReturn)rw_aks_handle_se_passcode_derivation(args->scalarInput,
 		    args->scalarInputCount, args->scalarOutputCount);
+		if (ret == kIOReturnUnsupported) {
+			gKS.stats.nosepSe++;
+			expectedNoSep = true;
+		}
 		args->scalarOutputCount = 0;
 		args->structureOutputSize = 0;
 		break;
@@ -1456,16 +1483,17 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	default:
 		handled = false;
 		gKS.stats.selUnsup++;
+		gKS.stats.lastUnkSel = selector;
 		break;
 	}
 
 	if (handled) {
 		if (ret == kIOReturnSuccess) {
 			gKS.stats.callsOk++;
-		} else if (ret == kIOReturnUnsupported) {
-			gKS.stats.selUnsup++;
-		} else {
+		} else if (!expectedNoSep) {
 			gKS.stats.callsErr++;
+			gKS.stats.lastErrSel = selector;
+			gKS.stats.lastErrRet = (uint32_t)ret;
 		}
 	}
 

@@ -494,6 +494,7 @@ struct RwAcmStats {
 	uint64_t policyFail;
 	uint64_t bioRejected;
 	uint64_t sepRejected;
+	uint64_t sepCmdMask;    /* bit (1ULL << cmd) for DRCS cmd < 64 triggering sepRejected */
 	uint64_t aksLookupsOk;
 	uint64_t aksLookupsMiss;
 };
@@ -506,6 +507,18 @@ struct RwAcmEngine {
 	struct RwAcmEnvSlot envVars[RW_ACM_MAX_ENV_SLOTS];
 	struct RwAcmStats stats;
 };
+
+static inline void
+rw_acm_record_sep_reject(struct RwAcmEngine *eng, uint8_t cmd)
+{
+	if (eng == NULL) {
+		return;
+	}
+	eng->stats.sepRejected++;
+	if (cmd < 64u) {
+		eng->stats.sepCmdMask |= (1ULL << cmd);
+	}
+}
 
 static inline void
 rw_acm_engine_init(struct RwAcmEngine *eng, const struct RwAcmPlatformOps *ops)
@@ -1063,7 +1076,7 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 			return RW_ACM_ERR_INVALID_PARAM;
 		}
 		if (vreq.kind == RW_ACM_POLICY_SEP_REJECT) {
-			eng->stats.sepRejected++;
+			rw_acm_record_sep_reject(eng, cmd);
 			return RW_ACM_ERR_NOT_SUPPORTED;
 		}
 		struct RwAcmContext *c = rw_acm_find_context(eng, vreq.handle, nowNs);
@@ -1329,7 +1342,7 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 		}
 		/* STRICT BOUNDARY: never allow writing fake biometry/SEP/DTO state */
 		if (rw_acm_is_sep_or_bio_env_var(varType)) {
-			eng->stats.sepRejected++;
+			rw_acm_record_sep_reject(eng, cmd);
 			return RW_ACM_ERR_NOT_SUPPORTED;
 		}
 		const uint8_t *ctxHandle = payload + 28u;
@@ -1372,7 +1385,7 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 	case RW_ACM_CMD_GET_UNLOCK_SECRET:
 	case RW_ACM_CMD_SEP_CONTROL:
 		/* Hard security boundary: never spoof SEP/DTO Ratchet/TRM/hardware unlock secrets */
-		eng->stats.sepRejected++;
+		rw_acm_record_sep_reject(eng, cmd);
 		return RW_ACM_ERR_NOT_SUPPORTED;
 
 	default:

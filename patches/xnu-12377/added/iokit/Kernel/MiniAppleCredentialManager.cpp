@@ -44,6 +44,7 @@ bool    MiniAppleCredentialManagerAttachVerifiedPassphrase(const uint8_t *extHan
 void    MiniAppleCredentialManagerQueryStatsKernel(uint32_t *activeOut,
             uint64_t *polOkOut, uint64_t *polFailOut,
             uint64_t *bioRejOut, uint64_t *sepRejOut);
+void    MiniAppleCredentialManagerQuerySepMaskKernel(uint64_t *sepMaskOut);
 int32_t MiniAppleKeyStoreVerifyPasscodeKernel(const uint8_t *passcode, size_t len);
 void    MiniAppleKeyStoreQueryStateKernel(bool *hasPasscodeOut, bool *lockedOut,
             uint32_t *failedOut, uint32_t *blockedSecOut);
@@ -128,6 +129,18 @@ MiniAppleCredentialManagerQueryStatsKernel(uint32_t *activeOut,
 	if (sepRejOut != NULL) *sepRejOut = sRej;
 }
 
+void
+MiniAppleCredentialManagerQuerySepMaskKernel(uint64_t *sepMaskOut)
+{
+	uint64_t mask = 0u;
+	if (gACMLock != NULL) {
+		IOLockLock(gACMLock);
+		mask = gACM.stats.sepCmdMask;
+		IOLockUnlock(gACMLock);
+	}
+	if (sepMaskOut != NULL) *sepMaskOut = mask;
+}
+
 /* =========================================================================
  * Read-Only Non-Secret Sysctl Telemetry (hw.nx789j_acm)
  * ========================================================================= */
@@ -138,14 +151,14 @@ nx789jAcmSysctl SYSCTL_HANDLER_ARGS
 	(void)oidp;
 	(void)arg1;
 	(void)arg2;
-	char line[224];
+	char line[256];
 
 	if (gACMLock == NULL) {
 		return ENOENT;
 	}
 	IOLockLock(gACMLock);
 	snprintf(line, sizeof(line),
-	    "active=%u created=%llu deleted=%llu expired=%llu pass_creds=%llu pol_ok=%llu pol_fail=%llu bio_rej=%llu sep_rej=%llu aks_ok=%llu aks_miss=%llu",
+	    "active=%u created=%llu deleted=%llu expired=%llu pass_creds=%llu pol_ok=%llu pol_fail=%llu bio_rej=%llu sep_rej=%llu aks_ok=%llu aks_miss=%llu sep_mask=0x%llx",
 	    rw_acm_active_count(&gACM),
 	    (unsigned long long)gACM.stats.created,
 	    (unsigned long long)gACM.stats.deleted,
@@ -156,7 +169,8 @@ nx789jAcmSysctl SYSCTL_HANDLER_ARGS
 	    (unsigned long long)gACM.stats.bioRejected,
 	    (unsigned long long)gACM.stats.sepRejected,
 	    (unsigned long long)gACM.stats.aksLookupsOk,
-	    (unsigned long long)gACM.stats.aksLookupsMiss);
+	    (unsigned long long)gACM.stats.aksLookupsMiss,
+	    (unsigned long long)gACM.stats.sepCmdMask);
 	IOLockUnlock(gACMLock);
 	return SYSCTL_OUT(req, line, strlen(line) + 1u);
 }
@@ -330,7 +344,7 @@ AppleCredentialManagerUserClient::externalMethod(uint32_t selector, IOExternalMe
 			    inLen - RW_ACM_DRCS_HDR_SIZE, &vreq)) {
 				if (vreq.kind == RW_ACM_POLICY_SEP_REJECT) {
 					IOLockLock(gACMLock);
-					gACM.stats.sepRejected++;
+					rw_acm_record_sep_reject(&gACM, cmd);
 					IOLockUnlock(gACMLock);
 					acmRet = RW_ACM_ERR_NOT_SUPPORTED;
 				} else {

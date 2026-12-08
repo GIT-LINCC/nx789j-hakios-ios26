@@ -28,11 +28,34 @@
 
 #include "redwood_gps.h"
 
-/* Wave 30: internal prototypes (keeps redwood_gps.h ABI untouched) */
+/* Wave 30-31: internal prototypes & RO recovery context (keeps redwood_gps.h ABI untouched) */
+#define RW_GPS_RO_MAX_RETRIES          2u
+#define RW_GPS_RO_RETRY_INTERVAL_MS    2000ULL
+#define RW_GPS_QMI_ERR_NOT_SUPPORTED   94u
+
+struct rw_gps_ro_retry_ctx {
+	uint8_t  retries[RW_GPS_RO_QUERY_COUNT];
+	uint64_t last_retry_ms;
+	uint32_t retry_sent_cnt;
+	uint32_t unhandled_ind_cnt;
+	uint16_t last_unhandled_ind_msg;
+	bool     post_set_nmea_reprobed;
+};
+
 void rw_gps_state_on_transport_unbind(struct rw_gps_probe_state *st);
+void rw_gps_ro_retry_reset(struct rw_gps_ro_retry_ctx *rc);
+bool rw_gps_ro_slot_needs_serial_retry(const struct rw_gps_probe_state *st,
+    const struct rw_gps_ro_retry_ctx *rc, unsigned idx);
+uint32_t rw_gps_state_poll_stage1_recovery(struct rw_gps_probe_state *st,
+    struct rw_gps_ro_retry_ctx *rc, rw_gps_tx_fn tx_fn, void *tx_ctx, uint64_t now_ms);
+void rw_gps_note_unhandled_ind(struct rw_gps_ro_retry_ctx *rc,
+    const uint8_t *qmi_pkt, uint32_t len);
 size_t rw_gps_format_gnss_stats(const struct rw_gps_probe_state *st,
     const struct rw_gps_ring *ring, uint32_t writer_opens, uint32_t quiesced,
     char *buf, size_t cap);
+size_t rw_gps_format_gnss_stats_ex(const struct rw_gps_probe_state *st,
+    const struct rw_gps_ring *ring, uint32_t writer_opens, uint32_t quiesced,
+    const struct rw_gps_ro_retry_ctx *rc, char *buf, size_t cap);
 
 #ifdef KERNEL
 #include <kern/clock.h>
@@ -1440,6 +1463,176 @@ rw_gps_state_poll_stage1(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 }
 
 /*
+ * Wave 31: Bounded serialized recovery for Stage 1 read-only QMI_LOC queries.
+ * On SM8750 MPSS, issuing all 5 Stage 1 RO queries back-to-back during early cold boot
+ * can return QMI_ERR_INTERNAL (3) on 0x003F GET_NMEA_TYPES (e3=3,i3=-1) or drop the
+ * async 0x0036 GET_ORBITS_SOURCE IND (e4=0,i4=-1). Re-probe at most ONE eligible slot
+ * per >=2000ms window (bounded to RW_GPS_RO_MAX_RETRIES=2 attempts, skipping permanently
+ * unsupported slots and zero LUN5 writes), plus one post-SET_NMEA 0x003F check.
+ */
+void
+rw_gps_ro_retry_reset(struct rw_gps_ro_retry_ctx *rc)
+{
+	if (rc == NULL) {
+		return;
+	}
+	memset(rc, 0, sizeof(*rc));
+}
+
+bool
+rw_gps_ro_slot_needs_serial_retry(const struct rw_gps_probe_state *st,
+    const struct rw_gps_ro_retry_ctx *rc, unsigned idx)
+{
+	if (st == NULL || rc == NULL || idx == 0u || idx >= RW_GPS_RO_QUERY_COUNT) {
+		return false;
+	}
+	if (!st->ro[idx].sent) {
+		return false;
+	}
+	if (st->ro_supp_mask != 0u && (st->ro_supp_mask & (1u << idx)) == 0u) {
+		return false;
+	}
+	if ((st->ro_ind_ok_mask & (1u << idx)) != 0u) {
+		return false;
+	}
+	if ((st->ro_offline_mask & (1u << idx)) != 0u) {
+		return false;
+	}
+	if (rc->retries[idx] >= RW_GPS_RO_MAX_RETRIES) {
+		return false;
+	}
+	if (st->ro[idx].resp_rx && st->ro[idx].qmi_result != 0u &&
+	    st->ro[idx].qmi_error == RW_GPS_QMI_ERR_NOT_SUPPORTED) {
+		return false;
+	}
+	if (st->ro[idx].ind_rx && st->ro[idx].ind_status == RW_GPS_IND_UNSUPPORTED) {
+		return false;
+	}
+	/* Eligible: transient RESP error (e.g. e3=3 QMI_ERR_INTERNAL) or missing IND (e4=0,i4=-1) */
+	if (st->ro[idx].resp_rx && st->ro[idx].qmi_result != 0u) {
+		return true;
+	}
+	if (st->ro[idx].resp_rx && st->ro[idx].qmi_result == 0u && !st->ro[idx].ind_rx) {
+		return true;
+	}
+	return false;
+}
+
+uint32_t
+rw_gps_state_poll_stage1_recovery(struct rw_gps_probe_state *st,
+    struct rw_gps_ro_retry_ctx *rc, rw_gps_tx_fn tx_fn, void *tx_ctx, uint64_t now_ms)
+{
+	uint8_t pkt[RW_GPS_MAX_QMI_REQ];
+	const uint32_t all_ro_mask = (1u << RW_GPS_RO_QUERY_COUNT) - 1u;
+
+	if (st == NULL || rc == NULL || tx_fn == NULL || !st->loc_found) {
+		return 0u;
+	}
+	if ((st->ro_sent_mask & all_ro_mask) != all_ro_mask || st->ro_first_sent_ms == 0ULL) {
+		return 0u;
+	}
+	if (now_ms < st->ro_first_sent_ms ||
+	    (now_ms - st->ro_first_sent_ms) < RW_GPS_RO_RETRY_INTERVAL_MS) {
+		return 0u;
+	}
+	if (rc->last_retry_ms > 0ULL &&
+	    (now_ms < rc->last_retry_ms ||
+	     (now_ms - rc->last_retry_ms) < RW_GPS_RO_RETRY_INTERVAL_MS)) {
+		return 0u;
+	}
+
+	int pick = -1;
+	bool is_post_set_nmea = false;
+	for (unsigned i = 1u; i < RW_GPS_RO_QUERY_COUNT; i++) {
+		if (rw_gps_ro_slot_needs_serial_retry(st, rc, i)) {
+			pick = (int)i;
+			break;
+		}
+	}
+	/* Once SET_NMEA_TYPES (0x003E) succeeds in Stage 2, allow 1 read-only 0x003F verification */
+	if (pick < 0 && st->nmea_set_ok_cnt > 0u && !rc->post_set_nmea_reprobed &&
+	    (st->ro_ind_ok_mask & (1u << RW_GPS_ROQ_NMEA_TYPES)) == 0u &&
+	    (st->ro_supp_mask == 0u || (st->ro_supp_mask & (1u << RW_GPS_ROQ_NMEA_TYPES)) != 0u) &&
+	    !(st->ro[RW_GPS_ROQ_NMEA_TYPES].resp_rx &&
+	      st->ro[RW_GPS_ROQ_NMEA_TYPES].qmi_result != 0u &&
+	      st->ro[RW_GPS_ROQ_NMEA_TYPES].qmi_error == RW_GPS_QMI_ERR_NOT_SUPPORTED)) {
+		pick = (int)RW_GPS_ROQ_NMEA_TYPES;
+		is_post_set_nmea = true;
+	}
+	if (pick < 0) {
+		return 0u;
+	}
+
+	unsigned u = (unsigned)pick;
+	uint16_t txn = gps_alloc_txn(st);
+	uint32_t len = rw_gps_encode_empty_req(pkt, sizeof(pkt), txn, gps_ro_msg_ids[u]);
+	if (len == 0u) {
+		return 0u;
+	}
+	int txrc = tx_fn(tx_ctx, RW_GPS_QRTR_LOCAL_PORT, st->loc_node, st->loc_port, pkt, len);
+	if (txrc != 0) {
+		st->tx_errors++;
+		return 0u;
+	}
+	st->ro[u].txn = txn;
+	st->ro[u].resp_rx = false;
+	st->ro[u].ind_rx = false;
+	st->ro[u].qmi_result = 0u;
+	st->ro[u].qmi_error = 0u;
+	st->ro[u].ind_status = -1;
+	st->ro_resp_ok_mask &= ~(1u << u);
+	st->tx_packets++;
+	if (is_post_set_nmea) {
+		rc->post_set_nmea_reprobed = true;
+	} else {
+		rc->retries[u]++;
+	}
+	rc->retry_sent_cnt++;
+	rc->last_retry_ms = now_ms;
+	return 1u;
+}
+
+void
+rw_gps_note_unhandled_ind(struct rw_gps_ro_retry_ctx *rc, const uint8_t *qmi_pkt, uint32_t len)
+{
+	if (rc == NULL || qmi_pkt == NULL || len < RW_GPS_QMI_HDR_LEN) {
+		return;
+	}
+	if (qmi_pkt[0] != RW_GPS_QMI_FLAG_IND) {
+		return;
+	}
+	uint16_t msg_id = gps_rd16(qmi_pkt + 3u);
+	uint16_t tlv_len = gps_rd16(qmi_pkt + 5u);
+	if ((uint32_t)tlv_len > len - RW_GPS_QMI_HDR_LEN) {
+		return;
+	}
+	if (gps_ro_index_for_msg(msg_id) > 0) {
+		return;
+	}
+	switch (msg_id) {
+	case RW_GPS_LOC_GET_ORBITS_VALIDITY:
+	case RW_GPS_LOC_INJECT_PREDICTED_ORBITS:
+	case RW_GPS_LOC_INJECT_UTC_TIME:
+	case RW_GPS_LOC_INJECT_POSITION:
+	case RW_GPS_LOC_SET_OPERATION_MODE:
+	case RW_GPS_LOC_SET_NMEA_TYPES:
+	case RW_GPS_LOC_EVENT_POSITION_REPORT_IND:
+	case RW_GPS_LOC_EVENT_GNSS_SV_INFO_IND:
+	case RW_GPS_LOC_EVENT_NMEA_IND:
+	case RW_GPS_LOC_EVENT_ENGINE_STATE_IND:
+	case RW_GPS_LOC_EVENT_INJECT_TIME_REQ_IND:
+	case RW_GPS_LOC_EVENT_INJECT_ORBITS_REQ_IND:
+	case RW_GPS_LOC_EVENT_INJECT_POS_REQ_IND:
+	case RW_GPS_LOC_EVENT_FIX_SESSION_STATE_IND:
+		return;
+	default:
+		rc->unhandled_ind_cnt++;
+		rc->last_unhandled_ind_msg = msg_id;
+		return;
+	}
+}
+
+/*
  * Combined runtime poller: runs Stage 1 read-only probe, then drains any opt-in
  * Stage 2 deferred control commands (SET_NMEA, SET_OPMODE, START, STOP, VALIDITY).
  */
@@ -2679,6 +2872,27 @@ rw_gps_format_gnss_stats(const struct rw_gps_probe_state *st, const struct rw_gp
 	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
 }
 
+size_t
+rw_gps_format_gnss_stats_ex(const struct rw_gps_probe_state *st, const struct rw_gps_ring *ring,
+    uint32_t writer_opens, uint32_t quiesced, const struct rw_gps_ro_retry_ctx *rc,
+    char *buf, size_t cap)
+{
+	size_t n = rw_gps_format_gnss_stats(st, ring, writer_opens, quiesced, buf, cap);
+	if (rc != NULL && st != NULL && n > 0u && n + 1u < cap) {
+		int extra = snprintf(buf + n, cap - n,
+		    " ro_retry=%u unh_ind=%u(0x%04x)",
+		    rc->retry_sent_cnt, rc->unhandled_ind_cnt,
+		    (unsigned)rc->last_unhandled_ind_msg);
+		if (extra > 0) {
+			n += (size_t)extra;
+			if (n >= cap) {
+				n = cap - 1u;
+			}
+		}
+	}
+	return n;
+}
+
 /* ========================================================================== *
  * Section 5: XNU-12377 kernel integration, /dev/redwood-gps & sysctls        *
  * ========================================================================== */
@@ -2690,6 +2904,7 @@ static LCK_MTX_DECLARE(gps_lock, &gps_lck_grp);
 
 static struct rw_gps_probe_state g_gps_state;
 static struct rw_gps_ring g_gps_ring;
+static struct rw_gps_ro_retry_ctx g_gps_ro_retry;
 static uint8_t g_gps_xtra_pkt[RW_GPS_MAX_XTRA_QMI_REQ];
 static rw_gps_tx_fn g_gps_tx_fn;
 static void *g_gps_tx_ctx;
@@ -2704,6 +2919,7 @@ gps_ensure_init_locked(void)
 	if (!g_gps_state.initialized) {
 		rw_gps_state_reset(&g_gps_state);
 		rw_gps_ring_reset(&g_gps_ring);
+		rw_gps_ro_retry_reset(&g_gps_ro_retry);
 	}
 }
 
@@ -2943,6 +3159,7 @@ redwood_gps_bind_transport(rw_gps_tx_fn tx_fn, void *tx_ctx)
 	saved_pos_conf = g_gps_state.pending_pos_conf;
 	saved_pos_rel = g_gps_state.pending_pos_rel;
 	rw_gps_state_reset(&g_gps_state);
+	rw_gps_ro_retry_reset(&g_gps_ro_retry);
 	if (saved_pending != 0u) {
 		g_gps_state.pending_cmd_mask = saved_pending;
 		g_gps_state.desired_op_mode = saved_opmode;
@@ -2975,6 +3192,7 @@ redwood_gps_unbind_transport(void)
 	g_gps_tx_fn = NULL;
 	g_gps_tx_ctx = NULL;
 	rw_gps_state_on_transport_unbind(&g_gps_state);
+	rw_gps_ro_retry_reset(&g_gps_ro_retry);
 	lck_mtx_unlock(&gps_lock);
 	wakeup(&g_gps_ring.evts);
 }
@@ -2987,7 +3205,14 @@ redwood_gps_on_qrtr_server(uint32_t svc, uint32_t inst_word, uint32_t node, uint
 	}
 	lck_mtx_lock(&gps_lock);
 	gps_ensure_init_locked();
+	bool had_loc = g_gps_state.loc_found;
+	uint32_t old_node = g_gps_state.loc_node;
+	uint32_t old_port = g_gps_state.loc_port;
 	rw_gps_state_on_qrtr_server(&g_gps_state, svc, inst_word, node, port);
+	if (svc == RW_GPS_QRTR_SVC_LOC && had_loc &&
+	    (old_node != g_gps_state.loc_node || old_port != g_gps_state.loc_port)) {
+		rw_gps_ro_retry_reset(&g_gps_ro_retry);
+	}
 	lck_mtx_unlock(&gps_lock);
 }
 
@@ -3013,6 +3238,8 @@ redwood_gps_poll_runtime(uint64_t now_ms)
 	gps_ensure_init_locked();
 	if (g_gps_tx_fn != NULL) {
 		(void)rw_gps_state_poll_runtime(&g_gps_state, g_gps_tx_fn, g_gps_tx_ctx, now_ms);
+		(void)rw_gps_state_poll_stage1_recovery(&g_gps_state, &g_gps_ro_retry,
+		    g_gps_tx_fn, g_gps_tx_ctx, now_ms);
 	}
 	lck_mtx_unlock(&gps_lock);
 }
@@ -3038,6 +3265,7 @@ redwood_gps_on_qmi_rx(uint32_t src_node, uint32_t src_port, const uint8_t *qmi_p
 	before_tail = g_gps_ring.evt_tail;
 	if (!g_gps_state.loc_found ||
 	    (src_node == g_gps_state.loc_node && src_port == g_gps_state.loc_port)) {
+		rw_gps_note_unhandled_ind(&g_gps_ro_retry, qmi_pkt, len);
 		(void)rw_gps_state_on_qmi_rx_ring(&g_gps_state, &g_gps_ring,
 		    qmi_pkt, len, now_ms, mach_absolute_time());
 	}
@@ -3066,13 +3294,13 @@ static int
 sysctl_nx789j_gnss_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
     __unused int arg2, struct sysctl_req *req)
 {
-	char buf[384];
+	char buf[448];
 	uint32_t q = __atomic_load_n(&g_gps_quiesced, __ATOMIC_ACQUIRE);
 
 	lck_mtx_lock(&gps_lock);
 	gps_ensure_init_locked();
-	(void)rw_gps_format_gnss_stats(&g_gps_state, &g_gps_ring, g_gps_writer_opens,
-	    q, buf, sizeof(buf));
+	(void)rw_gps_format_gnss_stats_ex(&g_gps_state, &g_gps_ring, g_gps_writer_opens,
+	    q, &g_gps_ro_retry, buf, sizeof(buf));
 	lck_mtx_unlock(&gps_lock);
 
 	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);

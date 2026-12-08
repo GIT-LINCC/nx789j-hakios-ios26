@@ -1964,7 +1964,15 @@ struct RwAksPendingChange {
 struct RwAksStats {
 	uint64_t callsOk;
 	uint64_t callsErr;
-	uint64_t selUnsup;
+	uint64_t selUnsup;      /* truly unknown/unhandled default: selectors only */
+	uint64_t nosepOp;       /* 0x2b __aks_operation honest non-SEP reject */
+	uint64_t nosepBak;      /* 0x87 kAKSBakGet honest non-SEP reject */
+	uint64_t nosepPeer;     /* 0x39 kAKSRemotePeerGetState honest NotReady */
+	uint64_t nosepSe;       /* 0x9b kAKSSEGetPasscodeDerivation honest non-SE reject */
+	uint32_t lastErrSel;    /* last selector that returned a genuine callsErr */
+	uint32_t lastErrRet;    /* IOReturn of lastErrSel */
+	uint32_t lastUnkSel;    /* last unknown selector that hit default: */
+	uint32_t reservedPad;
 	uint64_t wrapOk;
 	uint64_t unwrapOk;
 	uint64_t unwrapErr;
@@ -2005,6 +2013,7 @@ struct RwAksTelemetrySnap {
 	uint64_t          acmPolFail;
 	uint64_t          acmBioRej;
 	uint64_t          acmSepRej;
+	uint64_t          acmSepMask;
 };
 
 static inline size_t
@@ -2013,30 +2022,40 @@ rw_aks_format_stats_line(const struct RwAksTelemetrySnap *snap, char *buf, size_
 	if (snap == NULL || buf == NULL || cap == 0u) {
 		return 0u;
 	}
+	uint64_t nosepTot = snap->stats.nosepOp + snap->stats.nosepBak +
+	    snap->stats.nosepPeer + snap->stats.nosepSe;
 	int n;
 	if (!snap->loaded) {
 		n = snprintf(buf, cap,
 		    "state=unloaded crypto=%s reset=%u ops=(ok=%llu,err=%llu,unsup=%llu) "
-		    "acm=(act=%u,pol=%llu/%llu,bio_rej=%llu,sep_rej=%llu)",
+		    "nosep=%llu(op=%llu,bak=%llu,peer=%llu,se=%llu) "
+		    "acm=(act=%u,pol=%llu/%llu,bio_rej=%llu,sep_rej=%llu) acm_sep_mask=0x%llx",
 		    snap->cryptoGood ? "ok" : "FAIL",
 		    snap->resetRequested ? 1u : 0u,
 		    (unsigned long long)snap->stats.callsOk,
 		    (unsigned long long)snap->stats.callsErr,
 		    (unsigned long long)snap->stats.selUnsup,
+		    (unsigned long long)nosepTot,
+		    (unsigned long long)snap->stats.nosepOp,
+		    (unsigned long long)snap->stats.nosepBak,
+		    (unsigned long long)snap->stats.nosepPeer,
+		    (unsigned long long)snap->stats.nosepSe,
 		    snap->acmActive,
 		    (unsigned long long)snap->acmPolOk,
 		    (unsigned long long)snap->acmPolFail,
 		    (unsigned long long)snap->acmBioRej,
-		    (unsigned long long)snap->acmSepRej);
+		    (unsigned long long)snap->acmSepRej,
+		    (unsigned long long)snap->acmSepMask);
 	} else {
 		const char *kdfName = (snap->kdfAlg == RW_AKS_KDF_ARGON2ID) ? "argon2id" :
 		                      (snap->kdfAlg == RW_AKS_KDF_PBKDF2) ? "pbkdf2" : "none";
 		n = snprintf(buf, cap,
 		    "bag=%s passcode=%s sls=%u ss=0x%x failed=%u blocked=%u grace=%u gen=%llu "
 		    "kdf=%s(%uKiB,%u) last_ms=%u pending=%u fsync=%llu/%llu wr_us=%llu/%llu perm=%llu "
-		    "ops=(ok=%llu,err=%llu,unsup=%llu) wrap=(ok=%llu,unw=%llu/%llu) "
+		    "ops=(ok=%llu,err=%llu,unsup=%llu) nosep=%llu(op=%llu,bak=%llu,peer=%llu,se=%llu) "
+		    "wrap=(ok=%llu,unw=%llu/%llu) "
 		    "auth=(v=%llu/%llu,u=%llu/%llu,chg=%llu/%llu) "
-		    "acm=(act=%u,pol=%llu/%llu,bio_rej=%llu,sep_rej=%llu)",
+		    "acm=(act=%u,pol=%llu/%llu,bio_rej=%llu,sep_rej=%llu) acm_sep_mask=0x%llx",
 		    snap->damaged ? "damaged" : "ok",
 		    snap->hasPasscode ? "set" : "none",
 		    snap->sls, snap->ss, snap->failedAttempts, snap->blockedSec, snap->gracePeriod,
@@ -2050,6 +2069,11 @@ rw_aks_format_stats_line(const struct RwAksTelemetrySnap *snap, char *buf, size_
 		    (unsigned long long)snap->stats.callsOk,
 		    (unsigned long long)snap->stats.callsErr,
 		    (unsigned long long)snap->stats.selUnsup,
+		    (unsigned long long)nosepTot,
+		    (unsigned long long)snap->stats.nosepOp,
+		    (unsigned long long)snap->stats.nosepBak,
+		    (unsigned long long)snap->stats.nosepPeer,
+		    (unsigned long long)snap->stats.nosepSe,
 		    (unsigned long long)snap->stats.wrapOk,
 		    (unsigned long long)snap->stats.unwrapOk,
 		    (unsigned long long)snap->stats.unwrapErr,
@@ -2063,11 +2087,20 @@ rw_aks_format_stats_line(const struct RwAksTelemetrySnap *snap, char *buf, size_
 		    (unsigned long long)snap->acmPolOk,
 		    (unsigned long long)snap->acmPolFail,
 		    (unsigned long long)snap->acmBioRej,
-		    (unsigned long long)snap->acmSepRej);
+		    (unsigned long long)snap->acmSepRej,
+		    (unsigned long long)snap->acmSepMask);
 	}
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;
+	}
+	if ((snap->stats.callsErr > 0u || snap->stats.selUnsup > 0u) && (size_t)n < cap) {
+		int extra = snprintf(buf + (size_t)n, cap - (size_t)n,
+		    " diag=(err=0x%x/0x%x,unk=0x%x)",
+		    snap->stats.lastErrSel, snap->stats.lastErrRet, snap->stats.lastUnkSel);
+		if (extra > 0) {
+			n += extra;
+		}
 	}
 	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
 }

@@ -63,9 +63,15 @@ _Static_assert(sizeof(struct rw_gnssd_sensor_event) == 32u, "redwood_sensor_even
 #define RW_GNSSD_INDOOR_DEEP_LP_MS      300000ULL        /* switch MPSS to 15s LOW duty after 5m indoor */
 #define RW_GNSSD_DEEP_LP_INTERVAL_MS    15000u
 #define RW_GNSSD_XTRA_MIN_VALID_HOURS   6u               /* renew XTRA when remaining validity <= 6 h */
+#define RW_GNSSD_XTRA_REFRESH_HOURS     24u              /* shorten probe interval when < 24 h left */
 #define RW_GNSSD_XTRA_COOLDOWN_MS       300000ULL        /* >= 5 min between XTRA re-injections */
+#define RW_GNSSD_XTRA_MISSING_CHECK_MS  (15ULL * 60ULL * 1000ULL) /* 15m re-check when XTRA missing */
 #define RW_GNSSD_XTRA_MAX_FILE_AGE_SEC  (7ULL * 86400ULL) /* reject >7d stale cached xtra3grc.bin */
 #define RW_GNSSD_XTRA_CHECK_PERIOD_MS   (6ULL * 3600ULL * 1000ULL) /* periodic 6h XTRA renewal probe */
+#define RW_GNSSD_NOTIFY_RETRY_MIN_MS    500ULL           /* cold-boot notifyd race retry floor */
+#define RW_GNSSD_NOTIFY_RETRY_MAX_MS    5000ULL          /* cold-boot notifyd race retry ceiling */
+#define RW_GNSSD_XTRA_FALLBACK_PATH1    "/private/var/hakios/gnss/xtra3grc.bin"
+#define RW_GNSSD_XTRA_FALLBACK_PATH2    "/private/var/tmp/xtra3grc.bin"
 #define RW_GNSSD_COARSE_MAX_AGE_MS      (7ULL * 86400ULL * 1000ULL) /* reject >7d stale coarse seed */
 #define RW_GNSSD_COARSE_PERSIST_MIN_MS  60000ULL         /* >= 60 s between warm-seed disk updates */
 #define RW_GNSSD_COARSE_PERSIST_MIN_M   500.0            /* >= 500 m move before periodic disk update */
@@ -715,6 +721,65 @@ rw_gnssd_xtra_can_attempt_ex(uint64_t valid_start_utc_s, uint16_t orbits_valid_h
 	uint16_t rem_hours = rw_gnssd_xtra_remaining_hours(valid_start_utc_s,
 	    orbits_valid_hours, now_utc_ms);
 	return rw_gnssd_xtra_can_attempt(rem_hours, last_ok_ms, next_retry_ms, now_mono_ms);
+}
+
+/*
+ * Wave 31: Cold-boot notifyd registration retry & adaptive XTRA/orbit freshness helpers.
+ * - Eliminates the boot race where redwood_gnssd spawns 73 ms after notifyd and gets stuck
+ *   with demand_fd=-1 (1 Hz idle polling or missed locationd wakeups).
+ * - Eliminates the 6-hour blind spot when xtra3grc.bin is absent before Wi-Fi comes up.
+ */
+static inline uint64_t
+rw_gnssd_notify_retry_backoff_ms(uint32_t streak)
+{
+	if (streak <= 1u) {
+		return RW_GNSSD_NOTIFY_RETRY_MIN_MS;
+	}
+	if (streak == 2u) {
+		return RW_GNSSD_NOTIFY_RETRY_MIN_MS * 2ULL;
+	}
+	if (streak == 3u) {
+		return RW_GNSSD_NOTIFY_RETRY_MIN_MS * 4ULL;
+	}
+	return RW_GNSSD_NOTIFY_RETRY_MAX_MS;
+}
+
+static inline bool
+rw_gnssd_should_retry_notify_reg(bool on_demand, bool tok_valid, bool fd_valid,
+    uint64_t next_retry_ms, uint64_t now_ms)
+{
+	if (!on_demand || (tok_valid && fd_valid)) {
+		return false;
+	}
+	return (next_retry_ms == 0ULL || now_ms >= next_retry_ms);
+}
+
+static inline uint64_t
+rw_gnssd_xtra_next_check_period_ms(uint16_t rem_hours, bool has_xtra_file)
+{
+	if (rem_hours >= RW_GNSSD_XTRA_REFRESH_HOURS) {
+		return RW_GNSSD_XTRA_CHECK_PERIOD_MS;
+	}
+	if (!has_xtra_file) {
+		return RW_GNSSD_XTRA_MISSING_CHECK_MS;
+	}
+	return RW_GNSSD_XTRA_COOLDOWN_MS;
+}
+
+static inline const char *
+rw_gnssd_select_xtra_path(const char *cli_path, bool cli_readable,
+    bool fb1_readable, bool fb2_readable)
+{
+	if (cli_readable && rw_gnssd_validate_xtra_path(cli_path)) {
+		return cli_path;
+	}
+	if (fb1_readable && rw_gnssd_validate_xtra_path(RW_GNSSD_XTRA_FALLBACK_PATH1)) {
+		return RW_GNSSD_XTRA_FALLBACK_PATH1;
+	}
+	if (fb2_readable && rw_gnssd_validate_xtra_path(RW_GNSSD_XTRA_FALLBACK_PATH2)) {
+		return RW_GNSSD_XTRA_FALLBACK_PATH2;
+	}
+	return NULL;
 }
 
 static inline bool
@@ -1522,14 +1587,24 @@ gnssd_wait_orbits_validity(int fd, uint64_t prev_start_utc, uint16_t prev_hours)
 	}
 }
 
+static const char *
+gnssd_resolve_xtra_path(const char *cli_path)
+{
+	bool cli_ok = rw_gnssd_validate_xtra_path(cli_path) && access(cli_path, R_OK) == 0;
+	bool fb1_ok = access(RW_GNSSD_XTRA_FALLBACK_PATH1, R_OK) == 0;
+	bool fb2_ok = access(RW_GNSSD_XTRA_FALLBACK_PATH2, R_OK) == 0;
+	return rw_gnssd_select_xtra_path(cli_path, cli_ok, fb1_ok, fb2_ok);
+}
+
 static void
 gnssd_try_inject_xtra(int fd, const char *xtra_path, uint64_t now_ms,
     uint64_t *last_xtra_ok_ms, uint64_t *next_xtra_retry_ms, uint32_t *xtra_fail_streak)
 {
 	struct redwood_gps_ioctl_status gst;
 	uint64_t now_utc_ms = gnssd_wall_utc_ms();
+	const char *resolved = gnssd_resolve_xtra_path(xtra_path);
 
-	if (!rw_gnssd_validate_xtra_path(xtra_path) || access(xtra_path, R_OK) != 0) {
+	if (resolved == NULL) {
 		return;
 	}
 	memset(&gst, 0, sizeof(gst));
@@ -1543,7 +1618,7 @@ gnssd_try_inject_xtra(int fd, const char *xtra_path, uint64_t now_ms,
 	    now_utc_ms, *last_xtra_ok_ms, *next_xtra_retry_ms, now_ms)) {
 		return;
 	}
-	int xrc = gnssd_inject_xtra_file(fd, xtra_path);
+	int xrc = gnssd_inject_xtra_file(fd, resolved);
 	if (xrc == 0) {
 		*last_xtra_ok_ms = now_ms;
 		*next_xtra_retry_ms = 0ULL;
@@ -1556,18 +1631,21 @@ gnssd_try_inject_xtra(int fd, const char *xtra_path, uint64_t now_ms,
 		*next_xtra_retry_ms = now_ms + rw_gnssd_xtra_retry_backoff_ms(*xtra_fail_streak);
 	}
 	fprintf(stderr, "[redwood-gnssd] xtra %s inject rc=%d (rem=%uh/%uh, streak=%u)\n",
-	    xtra_path, xrc, (unsigned)rem_h, (unsigned)gst.orbits_valid_hours, *xtra_fail_streak);
+	    resolved, xrc, (unsigned)rem_h, (unsigned)gst.orbits_valid_hours, *xtra_fail_streak);
 }
 
 static void
 gnssd_prepare_cold_start_assist(int fd, const char *xtra_path,
     const struct redwood_gps_ioctl_pos *seed, const struct rw_gnssd_sim_fsm *fsm,
     uint64_t now_ms, uint64_t *last_xtra_ok_ms, uint64_t *next_xtra_retry_ms,
-    uint32_t *xtra_fail_streak, uint64_t *last_xtra_check_ms)
+    uint32_t *xtra_fail_streak, uint64_t *last_xtra_check_ms, bool *loc_found_out)
 {
 	struct redwood_gps_ioctl_status pre_st;
 	memset(&pre_st, 0, sizeof(pre_st));
 	(void)ioctl(fd, RW_GPS_IOC_GET_STATUS, &pre_st);
+	if (loc_found_out != NULL) {
+		*loc_found_out = (pre_st.loc_found != 0u);
+	}
 
 	/* 1. Inject validated UTC time + coarse seed BEFORE START */
 	gnssd_inject_utc_now(fd);
@@ -1578,11 +1656,16 @@ gnssd_prepare_cold_start_assist(int fd, const char *xtra_path,
 	if (last_xtra_check_ms != NULL) {
 		*last_xtra_check_ms = now_ms;
 	}
-	if (pre_st.loc_found != 0u &&
-	    rw_gnssd_validate_xtra_path(xtra_path) && access(xtra_path, R_OK) == 0) {
-		gnssd_wait_orbits_validity(fd, pre_st.orbits_valid_start_utc, pre_st.orbits_valid_hours);
-		gnssd_try_inject_xtra(fd, xtra_path, gnssd_mono_ms(),
-		    last_xtra_ok_ms, next_xtra_retry_ms, xtra_fail_streak);
+	if (pre_st.loc_found != 0u) {
+		const char *resolved = gnssd_resolve_xtra_path(xtra_path);
+		if (resolved != NULL) {
+			gnssd_wait_orbits_validity(fd, pre_st.orbits_valid_start_utc, pre_st.orbits_valid_hours);
+			gnssd_try_inject_xtra(fd, resolved, gnssd_mono_ms(),
+			    last_xtra_ok_ms, next_xtra_retry_ms, xtra_fail_streak);
+		} else if (next_xtra_retry_ms != NULL && *next_xtra_retry_ms == 0ULL) {
+			/* File absent at early boot (e.g. before Wi-Fi): re-check in 5m rather than 6h */
+			*next_xtra_retry_ms = now_ms + RW_GNSSD_XTRA_COOLDOWN_MS;
+		}
 	}
 }
 
@@ -1626,7 +1709,40 @@ gnssd_drain_demand_fd(int demand_fd)
 }
 
 static void
-gnssd_wait_demand_idle(int demand_fd)
+gnssd_ensure_demand_notify(bool on_demand, int *demand_fd, int *demand_tok,
+    uint64_t now_ms, uint64_t *next_retry_ms, uint32_t *retry_streak)
+{
+	if (!rw_gnssd_should_retry_notify_reg(on_demand,
+	    *demand_tok != NOTIFY_TOKEN_INVALID, *demand_fd >= 0, *next_retry_ms, now_ms)) {
+		return;
+	}
+	int new_fd = -1;
+	int new_tok = NOTIFY_TOKEN_INVALID;
+	if (notify_register_file_descriptor(RW_GNSSD_DEMAND_NOTIFY_NAME, &new_fd, 0, &new_tok) == NOTIFY_STATUS_OK &&
+	    new_fd >= 0) {
+		if (*demand_tok != NOTIFY_TOKEN_INVALID) {
+			(void)notify_cancel(*demand_tok);
+		}
+		int fl = fcntl(new_fd, F_GETFL, 0);
+		if (fl >= 0) {
+			(void)fcntl(new_fd, F_SETFL, fl | O_NONBLOCK);
+		}
+		(void)fcntl(new_fd, F_SETFD, FD_CLOEXEC);
+		*demand_fd = new_fd;
+		*demand_tok = new_tok;
+		*next_retry_ms = 0ULL;
+		*retry_streak = 0u;
+		return;
+	}
+	if (*demand_tok == NOTIFY_TOKEN_INVALID) {
+		(void)notify_register_check(RW_GNSSD_DEMAND_NOTIFY_NAME, demand_tok);
+	}
+	(*retry_streak)++;
+	*next_retry_ms = now_ms + rw_gnssd_notify_retry_backoff_ms(*retry_streak);
+}
+
+static void
+gnssd_wait_demand_idle(int demand_fd, uint64_t next_notify_retry_ms, uint64_t now_ms)
 {
 	if (demand_fd >= 0) {
 		/* Strictly 0.00 Hz idle CPU wakeups: block in kernel poll(-1) until notify_post or signal */
@@ -1637,7 +1753,15 @@ gnssd_wait_demand_idle(int demand_fd)
 		}
 		return;
 	}
-	usleep(1000000u);
+	/* Transient fallback only while notifyd is still starting during early cold boot */
+	uint64_t wait_ms = RW_GNSSD_NOTIFY_RETRY_MIN_MS;
+	if (next_notify_retry_ms > now_ms) {
+		wait_ms = next_notify_retry_ms - now_ms;
+		if (wait_ms > RW_GNSSD_NOTIFY_RETRY_MAX_MS) {
+			wait_ms = RW_GNSSD_NOTIFY_RETRY_MAX_MS;
+		}
+	}
+	usleep((useconds_t)(wait_ms * 1000ULL));
 }
 
 static void
@@ -1717,24 +1841,17 @@ main(int argc, char **argv)
 		return 1;
 	}
 
+	uint64_t boot_ms = gnssd_mono_ms();
 	int demand_tok = NOTIFY_TOKEN_INVALID;
 	int demand_fd = -1;
+	uint64_t next_notify_retry_ms = 0ULL;
+	uint32_t notify_retry_streak = 0u;
 	if (on_demand) {
-		if (notify_register_file_descriptor(RW_GNSSD_DEMAND_NOTIFY_NAME, &demand_fd, 0, &demand_tok) != NOTIFY_STATUS_OK) {
-			demand_fd = -1;
-			demand_tok = NOTIFY_TOKEN_INVALID;
-			(void)notify_register_check(RW_GNSSD_DEMAND_NOTIFY_NAME, &demand_tok);
-		} else if (demand_fd >= 0) {
-			int fl = fcntl(demand_fd, F_GETFL, 0);
-			if (fl >= 0) {
-				(void)fcntl(demand_fd, F_SETFL, fl | O_NONBLOCK);
-			}
-			(void)fcntl(demand_fd, F_SETFD, FD_CLOEXEC);
-		}
+		gnssd_ensure_demand_notify(true, &demand_fd, &demand_tok,
+		    boot_ms, &next_notify_retry_ms, &notify_retry_streak);
 	}
 	rw_gnssd_demand_init(&demand_fsm, on_demand, RW_GNSSD_DEMAND_GRACE_MS);
 
-	uint64_t boot_ms = gnssd_mono_ms();
 	uint64_t session_start_ms = boot_ms;
 	uint64_t last_xtra_ok_ms = 0ULL;
 	uint64_t next_xtra_retry_ms = 0ULL;
@@ -1772,7 +1889,8 @@ main(int argc, char **argv)
 		/* 1-2. Inject UTC + coarse seed + bounded validity query + XTRA BEFORE START */
 		gnssd_prepare_cold_start_assist(fd, xtra_path,
 		    have_cli_coarse ? &cli_coarse : NULL, &fsm, boot_ms,
-		    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak, &last_xtra_check_ms);
+		    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak,
+		    &last_xtra_check_ms, &prev_loc_found);
 
 		/* 3. Start periodic QMI_LOC positioning session with multi-constellation NMEA 4.11 mask */
 		memset(&scfg, 0, sizeof(scfg));
@@ -1803,6 +1921,8 @@ main(int argc, char **argv)
 
 		/* Evaluate on-demand subscription state (0.00 Hz idle wakeups & 0 open sensor FDs) */
 		if (on_demand) {
+			gnssd_ensure_demand_notify(true, &demand_fd, &demand_tok,
+			    now_ms, &next_notify_retry_ms, &notify_retry_streak);
 			gnssd_drain_demand_fd(demand_fd);
 			uint64_t dcnt = gnssd_read_demand_state(demand_tok);
 			enum rw_gnssd_demand_action dact = rw_gnssd_demand_step(&demand_fsm, dcnt, now_ms);
@@ -1822,7 +1942,7 @@ main(int argc, char **argv)
 				    (have_warm_seed ? &warm_seed : NULL);
 				gnssd_prepare_cold_start_assist(fd, xtra_path, seed, &fsm, now_ms,
 				    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak,
-				    &last_xtra_check_ms);
+				    &last_xtra_check_ms, &prev_loc_found);
 				cur_duty_interval = interval_ms;
 				cur_duty_acc = (uint8_t)RW_GPS_ACCURACY_HIGH;
 				memset(&scfg, 0, sizeof(scfg));
@@ -1873,7 +1993,7 @@ main(int argc, char **argv)
 				fprintf(stderr, "[redwood-gnssd] on-demand idle grace elapsed -> STOP (zero-wake sleep)\n");
 			}
 			if (!demand_fsm.session_wanted) {
-				gnssd_wait_demand_idle(demand_fd);
+				gnssd_wait_demand_idle(demand_fd, next_notify_retry_ms, now_ms);
 				continue;
 			}
 		}
@@ -1894,7 +2014,7 @@ main(int argc, char **argv)
 					    (have_warm_seed ? &warm_seed : NULL);
 					gnssd_prepare_cold_start_assist(fd, xtra_path, rseed, &fsm, now_ms,
 					    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak,
-					    &last_xtra_check_ms);
+					    &last_xtra_check_ms, NULL);
 					memset(&scfg, 0, sizeof(scfg));
 					scfg.session_id = 1u;
 					scfg.reserved[0] = cur_duty_acc;
@@ -1903,18 +2023,28 @@ main(int argc, char **argv)
 					scfg.min_interval_ms = cur_duty_interval;
 					(void)ioctl(fd, RW_GPS_IOC_START, &scfg);
 				} else if (now_loc) {
-					if (now_ms >= last_xtra_check_ms + RW_GNSSD_XTRA_CHECK_PERIOD_MS) {
+					const char *resolved_xtra = gnssd_resolve_xtra_path(xtra_path);
+					uint16_t rem_h = rw_gnssd_xtra_remaining_hours(
+					    gst.orbits_valid_start_utc, gst.orbits_valid_hours,
+					    gnssd_wall_utc_ms());
+					uint64_t check_period = rw_gnssd_xtra_next_check_period_ms(
+					    rem_h, resolved_xtra != NULL);
+					if (now_ms >= last_xtra_check_ms + check_period) {
 						last_xtra_check_ms = now_ms;
 						(void)ioctl(fd, RW_GPS_IOC_QUERY_ORBITS_VALID);
-						if (rw_gnssd_validate_xtra_path(xtra_path) && access(xtra_path, R_OK) == 0) {
+						if (resolved_xtra != NULL) {
 							gnssd_wait_orbits_validity(fd, gst.orbits_valid_start_utc,
 							    gst.orbits_valid_hours);
-							gnssd_try_inject_xtra(fd, xtra_path, gnssd_mono_ms(),
+							gnssd_try_inject_xtra(fd, resolved_xtra, gnssd_mono_ms(),
 							    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak);
 						}
 					} else if (next_xtra_retry_ms > 0ULL && now_ms >= next_xtra_retry_ms) {
-						gnssd_try_inject_xtra(fd, xtra_path, now_ms,
-						    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak);
+						if (resolved_xtra != NULL) {
+							gnssd_try_inject_xtra(fd, resolved_xtra, now_ms,
+							    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak);
+						} else {
+							next_xtra_retry_ms = now_ms + RW_GNSSD_XTRA_MISSING_CHECK_MS;
+						}
 					}
 				}
 				prev_loc_found = now_loc;

@@ -219,7 +219,13 @@ def run_static_checks() -> None:
     aks_st_body = drv_txt[aks_st_start:aks_st_end]
     st_unlock = aks_st_body.index("IOLockUnlock(gAKSLock);")
     st_acm_q = aks_st_body.index("MiniAppleCredentialManagerQueryStatsKernel(")
-    assert st_unlock < st_acm_q, "nx789jAksStatsSysctl must unlock gAKSLock BEFORE querying ACM stats (zero lock nesting)!"
+    st_acm_m = aks_st_body.index("MiniAppleCredentialManagerQuerySepMaskKernel(")
+    assert st_unlock < st_acm_q and st_unlock < st_acm_m, (
+        "nx789jAksStatsSysctl must unlock gAKSLock BEFORE querying ACM stats/sep_mask (zero lock nesting)!"
+    )
+    assert "expectedNoSep = true;" in drv_code and "gKS.stats.nosepOp++" in drv_code
+    assert "gKS.stats.nosepPeer++" in drv_code and "gKS.stats.nosepBak++" in drv_code
+    assert "gKS.stats.nosepSe++" in drv_code and "gKS.stats.lastUnkSel = selector;" in drv_code
 
     # Verify CONFIG_PROTECT is still NOT enabled in hfs_vnops.c
     if HFS_VNOPS.is_file():
@@ -1910,24 +1916,32 @@ main(int argc, char **argv)
 		      stressOk && engS.record.generation >= 151u && engS.writeOps > 0u);
 	}
 
-	/* --- Test 18 (Wave 30): Unified hw.nx789j_aks_stats non-secret telemetry formatter & bounds --- */
+	/* --- Test 18 (Wave 30-31): Unified hw.nx789j_aks_stats non-secret telemetry formatter, nosep separation & bounds --- */
 	{
 		struct RwAksTelemetrySnap snap;
-		char line[448];
+		char line[512];
 		memset(&snap, 0, sizeof(snap));
 		snap.loaded = false;
 		snap.cryptoGood = true;
 		snap.resetRequested = false;
 		snap.stats.callsOk = 3u;
 		snap.stats.selUnsup = 2u;
+		snap.stats.nosepOp = 4u;
+		snap.stats.nosepBak = 2u;
+		snap.stats.nosepPeer = 1u;
+		snap.stats.lastUnkSel = 0x99u;
 		snap.acmActive = 1u;
 		snap.acmSepRej = 6u;
+		snap.acmSepMask = (1ULL << 0x1au) | (1ULL << 0x33u);
 		size_t nUn = rw_aks_format_stats_line(&snap, line, sizeof(line));
-		CHECK("Wave 30 aks_stats unloaded format contains crypto=ok, ops & acm counters",
+		CHECK("Wave 30-31 aks_stats unloaded format contains crypto=ok, ops, nosep, acm & diag",
 		      nUn > 30u && nUn < sizeof(line) &&
 		      strstr(line, "state=unloaded crypto=ok reset=0") != nullptr &&
 		      strstr(line, "ops=(ok=3,err=0,unsup=2)") != nullptr &&
-		      strstr(line, "acm=(act=1,pol=0/0,bio_rej=0,sep_rej=6)") != nullptr);
+		      strstr(line, "nosep=7(op=4,bak=2,peer=1,se=0)") != nullptr &&
+		      strstr(line, "acm=(act=1,pol=0/0,bio_rej=0,sep_rej=6)") != nullptr &&
+		      strstr(line, "acm_sep_mask=0x8000004000000") != nullptr &&
+		      strstr(line, "diag=(err=0x0/0x0,unk=0x99)") != nullptr);
 
 		memset(&snap, 0, sizeof(snap));
 		snap.loaded = true;
@@ -1946,9 +1960,13 @@ main(int argc, char **argv)
 		snap.lastWriteUs = 320u;
 		snap.maxWriteUs = 1450u;
 		snap.permRepairs = 1u;
-		snap.stats.callsOk = 90u;
-		snap.stats.callsErr = 2u;
-		snap.stats.selUnsup = 4u;
+		snap.stats.callsOk = 2211u;
+		snap.stats.callsErr = 0u;
+		snap.stats.selUnsup = 0u;
+		snap.stats.nosepOp = 4u;
+		snap.stats.nosepBak = 2u;
+		snap.stats.nosepPeer = 1u;
+		snap.stats.nosepSe = 0u;
 		snap.stats.wrapOk = 15u;
 		snap.stats.unwrapOk = 40u;
 		snap.stats.unwrapErr = 1u;
@@ -1962,19 +1980,36 @@ main(int argc, char **argv)
 		snap.acmPolOk = 5u;
 		snap.acmPolFail = 1u;
 		snap.acmBioRej = 0u;
+		snap.acmSepRej = 3u;
+		snap.acmSepMask = (1ULL << 0x1au) | (1ULL << 0x33u);
+		size_t nClean = rw_aks_format_stats_line(&snap, line, sizeof(line));
+		CHECK("Wave 31 clean cold-boot aks_stats reports err=0,unsup=0 with nosep breakdown and omits diag",
+		      nClean > 120u && nClean < sizeof(line) &&
+		      strstr(line, "ops=(ok=2211,err=0,unsup=0)") != nullptr &&
+		      strstr(line, "nosep=7(op=4,bak=2,peer=1,se=0)") != nullptr &&
+		      strstr(line, "acm=(act=2,pol=5/1,bio_rej=0,sep_rej=3)") != nullptr &&
+		      strstr(line, "diag=") == nullptr);
+
+		snap.stats.callsOk = 90u;
+		snap.stats.callsErr = 2u;
+		snap.stats.selUnsup = 4u;
+		snap.stats.lastErrSel = 0x09u;
+		snap.stats.lastErrRet = 0xe00002e2u;
+		snap.stats.lastUnkSel = 0xaau;
 		snap.acmSepRej = 7u;
 		size_t nLd = rw_aks_format_stats_line(&snap, line, sizeof(line));
-		CHECK("Wave 30 aks_stats loaded format emits all non-secret AKS + ACM counters",
+		CHECK("Wave 30-31 aks_stats loaded format emits all non-secret AKS + ACM counters & diag on error",
 		      nLd > 120u && nLd < sizeof(line) &&
 		      strstr(line, "bag=ok passcode=set sls=0 ss=0x4") != nullptr &&
 		      strstr(line, "fsync=12/0 wr_us=320/1450 perm=1") != nullptr &&
 		      strstr(line, "ops=(ok=90,err=2,unsup=4)") != nullptr &&
 		      strstr(line, "wrap=(ok=15,unw=40/1)") != nullptr &&
 		      strstr(line, "auth=(v=3/1,u=2/0,chg=1/1)") != nullptr &&
-		      strstr(line, "acm=(act=2,pol=5/1,bio_rej=0,sep_rej=7)") != nullptr);
+		      strstr(line, "acm=(act=2,pol=5/1,bio_rej=0,sep_rej=7)") != nullptr &&
+		      strstr(line, "diag=(err=0x9/0xe00002e2,unk=0xaa)") != nullptr);
 
 		char tiny[24];
-		CHECK("Wave 30 aks_stats short-buffer truncation & NULL guards safe",
+		CHECK("Wave 30-31 aks_stats short-buffer truncation & NULL guards safe",
 		      rw_aks_format_stats_line(&snap, tiny, sizeof(tiny)) == sizeof(tiny) - 1u &&
 		      tiny[sizeof(tiny) - 1u] == '\0' &&
 		      rw_aks_format_stats_line(nullptr, line, sizeof(line)) == 0u &&

@@ -65,9 +65,27 @@ C_HARNESS_KERNEL = r"""
 #include "redwood_gps.h"
 
 extern void rw_gps_state_on_transport_unbind(struct rw_gps_probe_state *st);
+struct rw_gps_ro_retry_ctx {
+    uint8_t  retries[RW_GPS_RO_QUERY_COUNT];
+    uint64_t last_retry_ms;
+    uint32_t retry_sent_cnt;
+    uint32_t unhandled_ind_cnt;
+    uint16_t last_unhandled_ind_msg;
+    bool     post_set_nmea_reprobed;
+};
+extern void rw_gps_ro_retry_reset(struct rw_gps_ro_retry_ctx *rc);
+extern bool rw_gps_ro_slot_needs_serial_retry(const struct rw_gps_probe_state *st,
+    const struct rw_gps_ro_retry_ctx *rc, unsigned idx);
+extern uint32_t rw_gps_state_poll_stage1_recovery(struct rw_gps_probe_state *st,
+    struct rw_gps_ro_retry_ctx *rc, rw_gps_tx_fn tx_fn, void *tx_ctx, uint64_t now_ms);
+extern void rw_gps_note_unhandled_ind(struct rw_gps_ro_retry_ctx *rc,
+    const uint8_t *qmi_pkt, uint32_t len);
 extern size_t rw_gps_format_gnss_stats(const struct rw_gps_probe_state *st,
     const struct rw_gps_ring *ring, uint32_t writer_opens, uint32_t quiesced,
     char *buf, size_t cap);
+extern size_t rw_gps_format_gnss_stats_ex(const struct rw_gps_probe_state *st,
+    const struct rw_gps_ring *ring, uint32_t writer_opens, uint32_t quiesced,
+    const struct rw_gps_ro_retry_ctx *rc, char *buf, size_t cap);
 
 static uint64_t f64_bits(double v) {
     uint64_t u = 0;
@@ -1336,6 +1354,140 @@ static void test_wave30_gps_ssr_unbind_and_gnss_stats(void) {
     printf("WAVE30_GPS_KERNEL_SSR_STATS_PASS\n");
 }
 
+static void test_wave31_ro_serial_retry_and_unhandled_ind(void) {
+    struct rw_gps_probe_state st;
+    struct rw_gps_ring ring;
+    struct rw_gps_ro_retry_ctx rc;
+    struct mock_tx tx;
+    uint8_t pkt[256], tlvs[128], b4[4], b8[8];
+    uint32_t plen;
+    char sbuf[448];
+
+    rw_gps_state_reset(&st);
+    rw_gps_ring_reset(&ring);
+    rw_gps_ro_retry_reset(&rc);
+    memset(&tx, 0, sizeof(tx));
+    tx.fail_after = -1;
+    st.transport_bound = true;
+    rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_LOC, 0x0002u, 0u, 134u);
+
+    /* 1. Reproduce exact v58-wave24 live state: supp=0x1f, e3=3 (QMI_ERR_INTERNAL), i3=-1, e4=0, i4=-1 */
+    assert(rw_gps_state_poll_stage1(&st, mock_send, &tx, 1000ULL) == 5u);
+    assert(st.ro_sent_mask == 0x1fu);
+    /* 0x001E RESP with all 5 RO queries supported */
+    uint8_t bm[24];
+    memset(bm, 0, sizeof(bm));
+    const uint16_t supp_ids[] = {
+        RW_GPS_LOC_GET_SUPPORTED_MSGS, RW_GPS_LOC_GET_ENGINE_LOCK,
+        RW_GPS_LOC_GET_OPERATION_MODE, RW_GPS_LOC_GET_NMEA_TYPES,
+        RW_GPS_LOC_GET_ORBITS_SOURCE, RW_GPS_LOC_START, RW_GPS_LOC_STOP,
+        RW_GPS_LOC_SET_NMEA_TYPES, RW_GPS_LOC_SET_OPERATION_MODE,
+        RW_GPS_LOC_INJECT_PREDICTED_ORBITS, RW_GPS_LOC_GET_ORBITS_VALIDITY,
+        RW_GPS_LOC_INJECT_UTC_TIME, RW_GPS_LOC_INJECT_POSITION
+    };
+    for (size_t k = 0; k < sizeof(supp_ids) / sizeof(supp_ids[0]); k++) {
+        bm[supp_ids[k] >> 3] |= (uint8_t)(1u << (supp_ids[k] & 7u));
+    }
+    uint8_t bm_tlv[2 + sizeof(bm)];
+    wr16(bm_tlv, (uint16_t)sizeof(bm));
+    memcpy(bm_tlv + 2, bm, sizeof(bm));
+    uint32_t pos = 0u;
+    uint8_t ok_res[4] = {0, 0, 0, 0};
+    pos = put_tlv(tlvs, pos, RW_GPS_QMI_TLV_RESULT, ok_res, 4u);
+    pos = put_tlv(tlvs, pos, 0x10u, bm_tlv, (uint16_t)sizeof(bm_tlv));
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_RESP, 0x0100u, RW_GPS_LOC_GET_SUPPORTED_MSGS, tlvs, (uint16_t)pos);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 1010ULL, 1010ULL));
+    assert(st.ro_supp_mask == 0x1fu);
+
+    /* ro[1] & ro[2] succeed cleanly */
+    wr32(b4, RW_GPS_LOCK_MT);
+    plen = w16_build_result_resp(pkt, 0x0101u, RW_GPS_LOC_GET_ENGINE_LOCK, 0u, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 1020ULL, 1020ULL));
+    plen = w16_build_ind(pkt, 0x0101u, RW_GPS_LOC_GET_ENGINE_LOCK, 0u, 0x10u, b4, 4u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 1025ULL, 1025ULL));
+    wr32(b4, RW_GPS_OPMODE_STANDALONE);
+    plen = w16_build_result_resp(pkt, 0x0102u, RW_GPS_LOC_GET_OPERATION_MODE, 0u, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 1030ULL, 1030ULL));
+    plen = w16_build_ind(pkt, 0x0102u, RW_GPS_LOC_GET_OPERATION_MODE, 0u, 0x10u, b4, 4u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 1035ULL, 1035ULL));
+
+    /* ro[3] (0x003F GET_NMEA_TYPES) returns QMI_ERR_INTERNAL=3; ro[4] (0x0036) returns RESP OK, no IND */
+    plen = w16_build_result_resp(pkt, 0x0103u, RW_GPS_LOC_GET_NMEA_TYPES, 1u, 3u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 1040ULL, 1040ULL));
+    plen = w16_build_result_resp(pkt, 0x0104u, RW_GPS_LOC_GET_ORBITS_SOURCE, 0u, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 1045ULL, 1045ULL));
+    assert(st.ro[3].qmi_error == 3u && st.ro[3].ind_status == -1 && st.ro[4].qmi_error == 0u && st.ro[4].ind_status == -1);
+
+    /* Before 2000 ms elapsed -> zero retries */
+    assert(rw_gps_state_poll_stage1_recovery(&st, &rc, mock_send, &tx, 2500ULL) == 0u);
+
+    /* At t=3100 ms -> serially retries ONLY ro[3] (0x003F) */
+    uint32_t pre_tx = tx.count;
+    assert(rw_gps_state_poll_stage1_recovery(&st, &rc, mock_send, &tx, 3100ULL) == 1u);
+    assert(tx.count == pre_tx + 1u && rd16(tx.pkt[pre_tx] + 3) == RW_GPS_LOC_GET_NMEA_TYPES);
+    assert(rc.retries[3] == 1u && rc.retries[4] == 0u && rc.retry_sent_cnt == 1u);
+    /* Simulate clean RESP + IND recovery for 0x003F */
+    wr32(b4, RW_GPS_NMEA_DEFAULT_MASK);
+    plen = w16_build_result_resp(pkt, rd16(tx.pkt[pre_tx] + 1), RW_GPS_LOC_GET_NMEA_TYPES, 0u, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 3120ULL, 3120ULL));
+    plen = w16_build_ind(pkt, 0u, RW_GPS_LOC_GET_NMEA_TYPES, 0u, 0x10u, b4, 4u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 3130ULL, 3130ULL));
+    assert((st.ro_ind_ok_mask & (1u << 3)) != 0u && st.nmea_types == RW_GPS_NMEA_DEFAULT_MASK);
+
+    /* Must respect 2000 ms spacing before retrying ro[4] */
+    assert(rw_gps_state_poll_stage1_recovery(&st, &rc, mock_send, &tx, 4500ULL) == 0u);
+    pre_tx = tx.count;
+    assert(rw_gps_state_poll_stage1_recovery(&st, &rc, mock_send, &tx, 5200ULL) == 1u);
+    assert(tx.count == pre_tx + 1u && rd16(tx.pkt[pre_tx] + 3) == RW_GPS_LOC_GET_ORBITS_SOURCE);
+    wr32(b8, 65536u); wr32(b8 + 4, 1024u);
+    plen = w16_build_result_resp(pkt, rd16(tx.pkt[pre_tx] + 1), RW_GPS_LOC_GET_ORBITS_SOURCE, 0u, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 5210ULL, 5210ULL));
+    plen = w16_build_ind(pkt, 0u, RW_GPS_LOC_GET_ORBITS_SOURCE, 0u, 0x10u, b8, 8u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 5220ULL, 5220ULL));
+    assert(st.ro_ind_ok_mask == 0x1fu && st.orbits_max_file == 65536u && st.orbits_max_part == 1024u);
+    assert(rw_gps_state_poll_stage1_recovery(&st, &rc, mock_send, &tx, 8000ULL) == 0u);
+
+    /* 2. Permanent QMI_ERR_NOT_SUPPORTED (94) must NEVER retry; retry cap <= 2 enforced */
+    struct rw_gps_probe_state st2;
+    struct rw_gps_ro_retry_ctx rc2;
+    rw_gps_state_reset(&st2);
+    rw_gps_ro_retry_reset(&rc2);
+    st2.transport_bound = true;
+    rw_gps_state_on_qrtr_server(&st2, RW_GPS_QRTR_SVC_LOC, 0x0002u, 0u, 134u);
+    assert(rw_gps_state_poll_stage1(&st2, mock_send, &tx, 1000ULL) == 5u);
+    st2.ro_supp_mask = 0x1fu;
+    st2.ro_ind_ok_mask = 0x07u;
+    plen = w16_build_result_resp(pkt, 0x0103u, RW_GPS_LOC_GET_NMEA_TYPES, 1u, 94u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st2, &ring, pkt, plen, 1010ULL, 1010ULL));
+    assert(!rw_gps_ro_slot_needs_serial_retry(&st2, &rc2, RW_GPS_ROQ_NMEA_TYPES));
+    /* Transient e4=0,i4=-1 stops strictly after 2 retries */
+    plen = w16_build_result_resp(pkt, 0x0104u, RW_GPS_LOC_GET_ORBITS_SOURCE, 0u, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st2, &ring, pkt, plen, 1020ULL, 1020ULL));
+    assert(rw_gps_state_poll_stage1_recovery(&st2, &rc2, mock_send, &tx, 3500ULL) == 1u);
+    plen = w16_build_result_resp(pkt, 0x0104u, RW_GPS_LOC_GET_ORBITS_SOURCE, 0u, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st2, &ring, pkt, plen, 3520ULL, 3520ULL));
+    assert(rw_gps_state_poll_stage1_recovery(&st2, &rc2, mock_send, &tx, 6000ULL) == 1u);
+    plen = w16_build_result_resp(pkt, 0x0104u, RW_GPS_LOC_GET_ORBITS_SOURCE, 0u, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st2, &ring, pkt, plen, 6020ULL, 6020ULL));
+    assert(rw_gps_state_poll_stage1_recovery(&st2, &rc2, mock_send, &tx, 9000ULL) == 0u);
+    assert(rc2.retries[4] == 2u);
+
+    /* 3. Unhandled QMI_LOC IND tracking + gnss_stats_ex formatting (lun5_touched=0) */
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0u, 0x005Bu, NULL, 0u);
+    rw_gps_note_unhandled_ind(&rc, pkt, plen);
+    /* Known IND (0x002B) must NOT count as unhandled */
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0u, RW_GPS_LOC_EVENT_ENGINE_STATE_IND, NULL, 0u);
+    rw_gps_note_unhandled_ind(&rc, pkt, plen);
+    assert(rc.unhandled_ind_cnt == 1u && rc.last_unhandled_ind_msg == 0x005Bu);
+    size_t n = rw_gps_format_gnss_stats_ex(&st, &ring, 1u, 0u, &rc, sbuf, sizeof(sbuf));
+    assert(n > 80u && n < sizeof(sbuf));
+    assert(strstr(sbuf, "ro_retry=2") != NULL);
+    assert(strstr(sbuf, "unh_ind=1(0x005b)") != NULL);
+    assert(strstr(sbuf, "lun5_touched=0") != NULL);
+    assert(!st.lun5_touched && !st2.lun5_touched);
+    printf("WAVE31_GPS_RO_RECOVERY_UNHANDLED_IND_PASS\n");
+}
+
 int main(void) {
     test_bidirectional_ieee754();
     test_all_qmi_loc_wire_encoders();
@@ -1348,6 +1500,7 @@ int main(void) {
     test_wave27_gps_kernel_hardening();
     test_wave29_gps_ttff_and_xtra_refresh();
     test_wave30_gps_ssr_unbind_and_gnss_stats();
+    test_wave31_ro_serial_retry_and_unhandled_ind();
     printf("GPS_KERNEL_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -2353,6 +2506,42 @@ static void test_wave30_gnssd_reconnect_xtra_and_deep_lp(void) {
     printf("WAVE30_GNSSD_RECONNECT_DEEP_LP_PASS\n");
 }
 
+static void test_wave31_gnssd_notify_retry_and_xtra_freshness(void) {
+    /* 1. Cold-boot notifyd race backoff (500 -> 1000 -> 2000 -> 5000 ms) & 0 Hz steady stop */
+    assert(rw_gnssd_notify_retry_backoff_ms(0u) == 500ULL);
+    assert(rw_gnssd_notify_retry_backoff_ms(1u) == 500ULL);
+    assert(rw_gnssd_notify_retry_backoff_ms(2u) == 1000ULL);
+    assert(rw_gnssd_notify_retry_backoff_ms(3u) == 2000ULL);
+    assert(rw_gnssd_notify_retry_backoff_ms(4u) == 5000ULL);
+    assert(rw_gnssd_notify_retry_backoff_ms(99u) == 5000ULL);
+    assert(!rw_gnssd_should_retry_notify_reg(false, false, false, 0ULL, 1000ULL));
+    assert(!rw_gnssd_should_retry_notify_reg(true, true, true, 0ULL, 1000ULL)); /* steady 0.00 Hz */
+    assert(rw_gnssd_should_retry_notify_reg(true, false, false, 0ULL, 1000ULL));
+    assert(!rw_gnssd_should_retry_notify_reg(true, true, false, 2000ULL, 1500ULL));
+    assert(rw_gnssd_should_retry_notify_reg(true, true, false, 2000ULL, 2000ULL));
+
+    /* 2. Adaptive XTRA/orbit check cadence eliminates 6h blind spot when file absent at early boot */
+    assert(rw_gnssd_xtra_next_check_period_ms(72u, true) == RW_GNSSD_XTRA_CHECK_PERIOD_MS);
+    assert(rw_gnssd_xtra_next_check_period_ms(24u, false) == RW_GNSSD_XTRA_CHECK_PERIOD_MS);
+    assert(rw_gnssd_xtra_next_check_period_ms(0u, false) == RW_GNSSD_XTRA_MISSING_CHECK_MS);
+    assert(rw_gnssd_xtra_next_check_period_ms(12u, false) == RW_GNSSD_XTRA_MISSING_CHECK_MS);
+    assert(rw_gnssd_xtra_next_check_period_ms(0u, true) == RW_GNSSD_XTRA_COOLDOWN_MS);
+    assert(rw_gnssd_xtra_next_check_period_ms(6u, true) == RW_GNSSD_XTRA_COOLDOWN_MS);
+
+    /* 3. Multi-path read-only XTRA selector honors CLI priority & rejects LUN5 / traversal paths */
+    const char *p = rw_gnssd_select_xtra_path("/private/var/db/locationd/xtra3grc.bin", true, true, true);
+    assert(p != NULL && strcmp(p, "/private/var/db/locationd/xtra3grc.bin") == 0);
+    p = rw_gnssd_select_xtra_path("/private/var/db/locationd/xtra3grc.bin", false, true, true);
+    assert(p != NULL && strcmp(p, RW_GNSSD_XTRA_FALLBACK_PATH1) == 0);
+    p = rw_gnssd_select_xtra_path("/private/var/db/locationd/xtra3grc.bin", false, false, true);
+    assert(p != NULL && strcmp(p, RW_GNSSD_XTRA_FALLBACK_PATH2) == 0);
+    p = rw_gnssd_select_xtra_path("/dev/block/sdf", true, false, false);
+    assert(p == NULL);
+    p = rw_gnssd_select_xtra_path("/private/var/../dev/sdf", true, false, false);
+    assert(p == NULL);
+    printf("WAVE31_GNSSD_NOTIFY_XTRA_FRESHNESS_PASS\n");
+}
+
 int main(void) {
     test_hybrid_fusion_and_gnssd();
     test_wave2_dual_freq_multiconst_and_imu_baro_ekf();
@@ -2364,6 +2553,7 @@ int main(void) {
     test_wave27_ekf_multipath_and_ondemand_lifecycle();
     test_wave29_gnssd_xtra_renewal_and_coarse_seed();
     test_wave30_gnssd_reconnect_xtra_and_deep_lp();
+    test_wave31_gnssd_notify_retry_and_xtra_freshness();
     printf("GPS_USERLAND_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -2716,6 +2906,12 @@ def check_static_invariants() -> None:
     )
     assert "rw_gnssd_on_mpss_reconnect(" in gnssd_src and "RW_GNSSD_INDOOR_DEEP_LP_MS" in gnssd_src, (
         "Wave 30: redwood_gnssd must reset stale XTRA cooldown on MPSS reconnect & support 15s deep indoor LP"
+    )
+    assert "rw_gps_state_poll_stage1_recovery(" in src_c and "rw_gps_note_unhandled_ind(" in src_c, (
+        "Wave 31: redwood_gps must run bounded serial Stage 1 RO recovery & track unhandled QMI_LOC INDs"
+    )
+    assert "gnssd_ensure_demand_notify(" in gnssd_src and "rw_gnssd_xtra_next_check_period_ms(" in gnssd_src, (
+        "Wave 31: redwood_gnssd must self-heal cold-boot notifyd race & adapt XTRA freshness check period"
     )
     # Wave 30: validate com.redwood.gnssd.plist on-demand LaunchDaemon contract
     gpl = plistlib.loads(GNSSD_PLIST.read_bytes())
