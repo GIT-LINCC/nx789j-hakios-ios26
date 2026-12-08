@@ -1200,6 +1200,81 @@ static void test_wave27_gps_kernel_hardening(void) {
     printf("WAVE27_GPS_KERNEL_HARDENING_PASS\n");
 }
 
+static void test_wave29_gps_ttff_and_xtra_refresh(void) {
+    struct rw_gps_probe_state st;
+    struct rw_gps_ring ring;
+    struct mock_tx tx;
+    uint8_t scratch[RW_GPS_MAX_XTRA_QMI_REQ];
+    uint8_t pkt[256], tlvs[192], b2[2], b4[4];
+    uint32_t pos, plen;
+
+    rw_gps_state_reset(&st);
+    rw_gps_ring_reset(&ring);
+    memset(&tx, 0, sizeof(tx));
+    tx.fail_after = -1;
+    st.transport_bound = true;
+    rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_LOC, 0x0002u, 0u, 131u);
+    (void)rw_gps_state_poll_stage1(&st, mock_send, &tx, 1000ULL);
+
+    /* 1. XTRA 2-part upload with transient chunk-2 timeout -> retry chunk 2 -> auto-queue 0x0037 validity refresh! */
+    struct redwood_gps_ioctl_xtra_part xp;
+    memset(&xp, 0, sizeof(xp));
+    xp.total_size = 2048u; xp.total_parts = 2u; xp.part_num = 1u; xp.data_len = 1024u;
+    assert(rw_gps_state_inject_xtra_part(&st, mock_send, &tx, &xp, scratch, sizeof(scratch)) == 0);
+    wr32(b4, 0u); pos = put_tlv(tlvs, 0u, 0x01u, b4, 4u);
+    wr16(b2, 1u); pos = put_tlv(tlvs, pos, 0x10u, b2, 2u);
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0u, RW_GPS_LOC_INJECT_PREDICTED_ORBITS, tlvs, (uint16_t)pos);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 1100ULL, 1100ULL));
+    assert(st.xtra_parts_acked == 1u && (st.pending_cmd_mask & RW_GPS_CMD_QUERY_VALIDITY) == 0u);
+
+    /* Chunk 2 times out after 3000ms watchdog -> kernel keeps xtra_parts_acked=1 so chunk 2 can retry cleanly */
+    xp.part_num = 2u; xp.data_len = 1024u;
+    assert(rw_gps_state_inject_xtra_part(&st, mock_send, &tx, &xp, scratch, sizeof(scratch)) == 0);
+    (void)rw_gps_state_poll_runtime(&st, mock_send, &tx, 1200ULL);
+    (void)rw_gps_state_poll_runtime(&st, mock_send, &tx, 4300ULL);
+    assert(!st.xtra_inflight && st.xtra_last_ind_status == RW_GPS_IND_TIMEOUT && st.xtra_parts_acked == 1u);
+    assert((st.pending_cmd_mask & RW_GPS_CMD_QUERY_VALIDITY) == 0u);
+
+    /* Retry exact chunk 2 -> ACK succeeds -> kernel auto-queues RW_GPS_CMD_QUERY_VALIDITY! */
+    assert(rw_gps_state_inject_xtra_part(&st, mock_send, &tx, &xp, scratch, sizeof(scratch)) == 0);
+    wr32(b4, 0u); pos = put_tlv(tlvs, 0u, 0x01u, b4, 4u);
+    wr16(b2, 2u); pos = put_tlv(tlvs, pos, 0x10u, b2, 2u);
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0u, RW_GPS_LOC_INJECT_PREDICTED_ORBITS, tlvs, (uint16_t)pos);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 4400ULL, 4400ULL));
+    assert(!st.xtra_inflight && st.xtra_parts_acked == 2u);
+    assert((st.pending_cmd_mask & RW_GPS_CMD_QUERY_VALIDITY) != 0u);
+
+    /* poll_runtime drains auto-queued 0x0037 GET_ORBITS_VALIDITY immediately */
+    tx.count = 0u;
+    assert(rw_gps_state_poll_runtime(&st, mock_send, &tx, 4500ULL) == 1u);
+    assert(tx.count == 1u && rd16(tx.pkt[0] + 3u) == RW_GPS_LOC_GET_ORBITS_VALIDITY);
+    assert((st.pending_cmd_mask & RW_GPS_CMD_QUERY_VALIDITY) == 0u);
+
+    /* 2. In-session duty-cycle re-config (same session_id) preserves TTFF anchor; new session resets it */
+    struct redwood_gps_ioctl_start cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.session_id = 1u;
+    cfg.reserved[0] = (uint8_t)RW_GPS_ACCURACY_HIGH;
+    cfg.op_mode = RW_GPS_OPMODE_STANDALONE;
+    cfg.nmea_mask = RW_GPS_NMEA_DEFAULT_MASK;
+    cfg.min_interval_ms = 1000u;
+    assert(rw_gps_state_start_configured(&st, mock_send, &tx, &cfg) == 0);
+    st.stage2_active = true;
+    st.stage2_start_ms = 5000ULL;
+    st.first_fix_ms = 8200ULL;
+    /* Duty-cycle drop to 5000ms LOW on same active session_id=1 MUST preserve stage2_start_ms & first_fix_ms */
+    cfg.min_interval_ms = 5000u;
+    cfg.reserved[0] = (uint8_t)RW_GPS_ACCURACY_LOW;
+    assert(rw_gps_state_start_configured(&st, mock_send, &tx, &cfg) == 0);
+    assert(st.stage2_start_ms == 5000ULL && st.first_fix_ms == 8200ULL);
+    /* Switching to a different session_id=2 resets TTFF anchor cleanly */
+    cfg.session_id = 2u;
+    assert(rw_gps_state_start_configured(&st, mock_send, &tx, &cfg) == 0);
+    assert(st.stage2_start_ms == 0ULL && st.first_fix_ms == 0ULL);
+    assert(!st.lun5_touched);
+    printf("WAVE29_GPS_KERNEL_TTFF_XTRA_PASS\n");
+}
+
 int main(void) {
     test_bidirectional_ieee754();
     test_all_qmi_loc_wire_encoders();
@@ -1210,6 +1285,7 @@ int main(void) {
     test_wave21_mpss_ssr_qrtr_rebind();
     test_wave24_gnss_live_online_hardening();
     test_wave27_gps_kernel_hardening();
+    test_wave29_gps_ttff_and_xtra_refresh();
     printf("GPS_KERNEL_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -2123,6 +2199,68 @@ static void test_wave27_ekf_multipath_and_ondemand_lifecycle(void) {
     printf("WAVE27_EKF_MULTIPATH_ONDEMAND_PASS\n");
 }
 
+static void test_wave29_gnssd_xtra_renewal_and_coarse_seed(void) {
+    /* 1. XTRA remaining validity hours & multi-day renewal math */
+    const uint64_t start_s = 1796600000ULL;
+    const uint64_t start_ms = start_s * 1000ULL;
+    /* 1 hour into 72h XTRA -> 71h remaining -> skip upload */
+    assert(rw_gnssd_xtra_remaining_hours(start_s, 72u, start_ms + 3600ULL * 1000ULL) == 71u);
+    assert(!rw_gnssd_xtra_can_attempt_ex(start_s, 72u, start_ms + 3600ULL * 1000ULL, 0ULL, 0ULL, 10000ULL));
+    /* 67 hours into 72h XTRA -> 5h remaining (<= 6h threshold) -> MUST trigger renewal! */
+    assert(rw_gnssd_xtra_remaining_hours(start_s, 72u, start_ms + 67ULL * 3600ULL * 1000ULL) == 5u);
+    assert(rw_gnssd_xtra_can_attempt_ex(start_s, 72u, start_ms + 67ULL * 3600ULL * 1000ULL, 0ULL, 0ULL, 10000ULL));
+    /* 75 hours into 72h XTRA -> expired (0h remaining) -> MUST trigger renewal! */
+    assert(rw_gnssd_xtra_remaining_hours(start_s, 72u, start_ms + 75ULL * 3600ULL * 1000ULL) == 0u);
+    assert(rw_gnssd_xtra_can_attempt_ex(start_s, 72u, start_ms + 75ULL * 3600ULL * 1000ULL, 0ULL, 0ULL, 10000ULL));
+    /* Millisecond timestamp normalization + cooldown/backoff guards still enforced */
+    assert(rw_gnssd_xtra_remaining_hours(start_ms, 72u, start_ms + 70ULL * 3600ULL * 1000ULL) == 2u);
+    assert(!rw_gnssd_xtra_can_attempt_ex(start_s, 72u, start_ms + 75ULL * 3600ULL * 1000ULL,
+        10000ULL, 0ULL, 10000ULL + 60000ULL)); /* inside 5m cooldown */
+    assert(rw_gnssd_xtra_can_attempt_ex(start_s, 72u, start_ms + 75ULL * 3600ULL * 1000ULL,
+        10000ULL, 0ULL, 10000ULL + RW_GNSSD_XTRA_COOLDOWN_MS));
+    /* Zero start UTC or invalid wall clock falls back conservatively to valid_hours */
+    assert(rw_gnssd_xtra_remaining_hours(0ULL, 48u, start_ms) == 48u);
+    assert(rw_gnssd_xtra_remaining_hours(start_s, 48u, 0ULL) == 48u);
+    assert(rw_gnssd_xtra_remaining_hours(start_s, 0u, start_ms) == 0u);
+    /* Clock lagging > 1h behind start_s clamps cleanly to valid_hours */
+    assert(rw_gnssd_xtra_remaining_hours(start_s + 7200ULL, 48u, start_ms) == 48u);
+
+    /* 2. Stale >7d XTRA cache file & coarse seed freshness filtering */
+    assert(rw_gnssd_xtra_file_is_fresh((int64_t)(start_s - 2ULL * 86400ULL), start_ms));
+    assert(!rw_gnssd_xtra_file_is_fresh((int64_t)(start_s - 8ULL * 86400ULL), start_ms));
+    assert(rw_gnssd_xtra_file_is_fresh((int64_t)(start_s - 8ULL * 86400ULL), 0ULL)); /* no wall clock -> allow */
+
+    assert(rw_gnssd_coarse_seed_is_fresh(start_ms - 3ULL * 86400ULL * 1000ULL, start_ms));
+    assert(!rw_gnssd_coarse_seed_is_fresh(start_ms - 8ULL * 86400ULL * 1000ULL, start_ms));
+    assert(!rw_gnssd_coarse_seed_is_fresh(start_ms + 2ULL * 86400ULL * 1000ULL, start_ms)); /* bogus future >24h */
+    assert(rw_gnssd_coarse_seed_is_fresh(0ULL, start_ms)); /* legacy 3-field compatibility */
+
+    /* 3. Warm coarse seed format <-> parse roundtrip with >= 250m inflated uncertainty */
+    char sbuf[160];
+    size_t slen = rw_gnssd_format_coarse_seed(39.9042111, 116.4073963, 3.5, start_ms, sbuf, sizeof(sbuf));
+    assert(slen > 20u && slen < sizeof(sbuf));
+    struct redwood_gps_ioctl_pos parsed;
+    assert(rw_gnssd_parse_coarse_pos_text(sbuf, 0ULL, &parsed));
+    assert(llabs(parsed.lat_e7 - 399042111LL) <= 2LL && llabs(parsed.lon_e7 - 1164073963LL) <= 2LL);
+    assert(parsed.hor_unc_mm == 250000); /* 3.5m * 4 -> clamped up to safe 250m coarse hint */
+    assert(parsed.utc_ms == start_ms);
+    /* Reject Null Island / NaN / out-of-range */
+    assert(rw_gnssd_format_coarse_seed(0.0, 0.0, 5.0, start_ms, sbuf, sizeof(sbuf)) == 0u);
+    assert(rw_gnssd_format_coarse_seed(NAN, 116.4, 5.0, start_ms, sbuf, sizeof(sbuf)) == 0u);
+    assert(rw_gnssd_format_coarse_seed(95.0, 116.4, 5.0, start_ms, sbuf, sizeof(sbuf)) == 0u);
+
+    /* 4. Throttled persistence policy (anti flash wear + high-quality fixes only) */
+    assert(rw_gnssd_should_persist_coarse_seed(false, 0.0, 0.0, 0ULL, 39.9042, 116.4074, 4.0, 1000ULL, false));
+    assert(!rw_gnssd_should_persist_coarse_seed(false, 0.0, 0.0, 0ULL, 39.9042, 116.4074, 80.0, 1000ULL, false));
+    /* Same spot within 60s -> skip; after 60s with 100m move -> skip; after 60s with ~1.1km move -> persist */
+    assert(!rw_gnssd_should_persist_coarse_seed(true, 39.9042, 116.4074, 1000ULL, 39.9042, 116.4074, 4.0, 15000ULL, false));
+    assert(!rw_gnssd_should_persist_coarse_seed(true, 39.9042, 116.4074, 1000ULL, 39.9051, 116.4074, 4.0, 70000ULL, false));
+    assert(rw_gnssd_should_persist_coarse_seed(true, 39.9042, 116.4074, 1000ULL, 39.9142, 116.4074, 4.0, 70000ULL, false));
+    /* Clean-stop force_flush allows persisting >= 50m shift immediately */
+    assert(rw_gnssd_should_persist_coarse_seed(true, 39.9042, 116.4074, 1000ULL, 39.9051, 116.4074, 4.0, 5000ULL, true));
+    printf("WAVE29_GNSSD_XTRA_RENEWAL_SEED_PASS\n");
+}
+
 int main(void) {
     test_hybrid_fusion_and_gnssd();
     test_wave2_dual_freq_multiconst_and_imu_baro_ekf();
@@ -2132,6 +2270,7 @@ int main(void) {
     test_wave21_gnssd_outdoor_readiness();
     test_wave24_gnssd_hardening();
     test_wave27_ekf_multipath_and_ondemand_lifecycle();
+    test_wave29_gnssd_xtra_renewal_and_coarse_seed();
     printf("GPS_USERLAND_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -2466,6 +2605,19 @@ def check_static_invariants() -> None:
     )
     assert "rw_gnssd_sim_fsm_reset_session(" in gnssd_src and "rw_gnssd_compute_outage_ms(" in gnssd_src, (
         "Wave 27: on-demand sessions must reset stale EKF/anchor and anchor outage_ms to session_start_ms"
+    )
+    assert "st->pending_cmd_mask |= RW_GPS_CMD_QUERY_VALIDITY;" in src_c and "same_active_session" in src_c, (
+        "Wave 29: kernel must auto-refresh 0x0037 validity on final XTRA ACK and preserve TTFF across duty-cycle"
+    )
+    assert "rw_gnssd_xtra_remaining_hours(" in gnssd_src and "rw_gnssd_xtra_can_attempt_ex(" in gnssd_src, (
+        "Wave 29: XTRA renewal must compute remaining hours from orbits_valid_start_utc + orbits_valid_hours"
+    )
+    assert "rw_gnssd_xtra_file_is_fresh(" in gnssd_src and "RW_GNSSD_XTRA_CHECK_PERIOD_MS" in gnssd_src
+    assert gnssd_src.count("gnssd_prepare_cold_start_assist(") >= 4, (
+        "Wave 29: startup, RW_GNSSD_DEMAND_START, and MPSS rearm must all run unified cold-start XTRA assist"
+    )
+    assert "gnssd_persist_coarse_seed(" in gnssd_src and "fsync(tfd)" in gnssd_src and "rename(tmp_path," in gnssd_src, (
+        "Wave 29: warm coarse seed persistence must use O_NOFOLLOW + fsync + atomic rename"
     )
     loc_src = INJECT_LOC_C.read_text(encoding="utf-8")
     assert "!g_mgrs[i].native_seen" in loc_src, "compass reader must stop polling once native locationd heading arrives"

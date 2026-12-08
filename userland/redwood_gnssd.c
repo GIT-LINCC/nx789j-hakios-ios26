@@ -60,8 +60,15 @@ _Static_assert(sizeof(struct rw_gnssd_sensor_event) == 32u, "redwood_sensor_even
 #define RW_GNSSD_FALLBACK_TIMEOUT_MS    8000ULL          /* release to Wi-Fi WPS after 8 s indoor */
 #define RW_GNSSD_INDOOR_LP_THRESH_MS    30000ULL         /* switch MPSS to 5s LOW duty after 30s indoor */
 #define RW_GNSSD_LP_INTERVAL_MS         5000u
-#define RW_GNSSD_XTRA_MIN_VALID_HOURS   6u               /* skip XTRA upload if orbits valid > 6 h */
+#define RW_GNSSD_XTRA_MIN_VALID_HOURS   6u               /* renew XTRA when remaining validity <= 6 h */
 #define RW_GNSSD_XTRA_COOLDOWN_MS       300000ULL        /* >= 5 min between XTRA re-injections */
+#define RW_GNSSD_XTRA_MAX_FILE_AGE_SEC  (7ULL * 86400ULL) /* reject >7d stale cached xtra3grc.bin */
+#define RW_GNSSD_XTRA_CHECK_PERIOD_MS   (6ULL * 3600ULL * 1000ULL) /* periodic 6h XTRA renewal probe */
+#define RW_GNSSD_COARSE_MAX_AGE_MS      (7ULL * 86400ULL * 1000ULL) /* reject >7d stale coarse seed */
+#define RW_GNSSD_COARSE_PERSIST_MIN_MS  60000ULL         /* >= 60 s between warm-seed disk updates */
+#define RW_GNSSD_COARSE_PERSIST_MIN_M   500.0            /* >= 500 m move before periodic disk update */
+#define RW_GNSSD_ORBITS_WAIT_MAX_MS     250u             /* bounded poll cap for 0x0037 validity IND */
+#define RW_GNSSD_ORBITS_WAIT_STEP_MS    25u
 #define RW_GNSSD_DR_INTERVAL_MS         1000ULL          /* 1 Hz tunnel dead-reckoning cadence */
 #define RW_GNSSD_OUTLIER_SPEED_M_S      350.0
 #define RW_GNSSD_CONFIRM_STREAK         3u
@@ -635,6 +642,125 @@ rw_gnssd_xtra_can_attempt(uint16_t orbits_valid_hours, uint64_t last_ok_ms,
 }
 
 /*
+ * Wave 29: Compute actual remaining XTRA validity hours by combining MPSS-reported
+ * orbits_valid_start_utc + orbits_valid_hours against current wall UTC time.
+ * Prevents multi-day sessions from skipping XTRA renewal just because the original
+ * duration header (e.g. 72 h) is still > 6 h after 70+ hours have elapsed.
+ */
+static inline uint16_t
+rw_gnssd_xtra_remaining_hours(uint64_t valid_start_utc_s, uint16_t valid_hours, uint64_t now_utc_ms)
+{
+	if (valid_hours == 0u) {
+		return 0u;
+	}
+	if (valid_start_utc_s == 0ULL || !rw_gnssd_validate_utc_ms(now_utc_ms)) {
+		return valid_hours;
+	}
+	/* Normalize ms timestamps (> 1e11) to seconds defensively */
+	uint64_t start_s = (valid_start_utc_s > 100000000000ULL) ?
+	    (valid_start_utc_s / 1000ULL) : valid_start_utc_s;
+	uint64_t now_s = now_utc_ms / 1000ULL;
+	uint64_t span_s = (uint64_t)valid_hours * 3600ULL;
+	if (start_s > (UINT64_MAX - span_s)) {
+		return valid_hours;
+	}
+	uint64_t expire_s = start_s + span_s;
+	if (now_s >= expire_s) {
+		return 0u;
+	}
+	if (now_s + 3600ULL < start_s) {
+		return valid_hours;
+	}
+	uint64_t rem_h = (expire_s - now_s) / 3600ULL;
+	return (rem_h > (uint64_t)valid_hours) ? valid_hours : (uint16_t)rem_h;
+}
+
+static inline bool
+rw_gnssd_xtra_can_attempt_ex(uint64_t valid_start_utc_s, uint16_t orbits_valid_hours,
+    uint64_t now_utc_ms, uint64_t last_ok_ms, uint64_t next_retry_ms, uint64_t now_mono_ms)
+{
+	uint16_t rem_hours = rw_gnssd_xtra_remaining_hours(valid_start_utc_s,
+	    orbits_valid_hours, now_utc_ms);
+	return rw_gnssd_xtra_can_attempt(rem_hours, last_ok_ms, next_retry_ms, now_mono_ms);
+}
+
+static inline bool
+rw_gnssd_xtra_file_is_fresh(int64_t file_mtime_sec, uint64_t now_utc_ms)
+{
+	if (file_mtime_sec <= 0 || !rw_gnssd_validate_utc_ms(now_utc_ms)) {
+		return true;
+	}
+	uint64_t now_s = now_utc_ms / 1000ULL;
+	uint64_t mtime_s = (uint64_t)file_mtime_sec;
+	if (now_s > mtime_s && (now_s - mtime_s) > RW_GNSSD_XTRA_MAX_FILE_AGE_SEC) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+rw_gnssd_coarse_seed_is_fresh(uint64_t seed_utc_ms, uint64_t now_utc_ms)
+{
+	if (seed_utc_ms == 0ULL || !rw_gnssd_validate_utc_ms(now_utc_ms)) {
+		return true;
+	}
+	if (seed_utc_ms > now_utc_ms && (seed_utc_ms - now_utc_ms) > 86400000ULL) {
+		return false; /* reject bogus future timestamp > 24h ahead */
+	}
+	if (now_utc_ms >= seed_utc_ms && (now_utc_ms - seed_utc_ms) > RW_GNSSD_COARSE_MAX_AGE_MS) {
+		return false;
+	}
+	return true;
+}
+
+static inline size_t
+rw_gnssd_format_coarse_seed(double lat_deg, double lon_deg, double hacc_m, uint64_t utc_ms,
+    char *buf, size_t cap)
+{
+	if (buf == NULL || cap < 32u || !isfinite(lat_deg) || !isfinite(lon_deg) || !isfinite(hacc_m)) {
+		return 0u;
+	}
+	if (lat_deg < -90.0 || lat_deg > 90.0 || lon_deg < -180.0 || lon_deg > 180.0 ||
+	    (fabs(lat_deg) < 1e-6 && fabs(lon_deg) < 1e-6) || hacc_m <= 0.0) {
+		return 0u;
+	}
+	/* Inflate persisted uncertainty >= 250 m (4x fix hAcc) so MPSS treats it as a safe coarse hint */
+	double unc_m = hacc_m * 4.0;
+	if (unc_m < 250.0) unc_m = 250.0;
+	if (unc_m > 50000.0) unc_m = 50000.0;
+	uint64_t ts = rw_gnssd_validate_utc_ms(utc_ms) ? utc_ms : 0ULL;
+	int n = snprintf(buf, cap, "%.7f,%.7f,%.1f,%llu\n",
+	    lat_deg, lon_deg, unc_m, (unsigned long long)ts);
+	if (n <= 0 || (size_t)n >= cap) {
+		return 0u;
+	}
+	return (size_t)n;
+}
+
+static inline bool
+rw_gnssd_should_persist_coarse_seed(bool has_persisted, double prev_lat, double prev_lon,
+    uint64_t prev_mono_ms, double lat, double lon, double hacc_m, uint64_t now_mono_ms,
+    bool force_flush)
+{
+	if (!isfinite(lat) || !isfinite(lon) || !isfinite(hacc_m) ||
+	    lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0 ||
+	    (fabs(lat) < 1e-6 && fabs(lon) < 1e-6) || hacc_m <= 0.0 || hacc_m > 50.0) {
+		return false;
+	}
+	if (!has_persisted) {
+		return true;
+	}
+	if (force_flush) {
+		return rw_gnssd_haversine_m(prev_lat, prev_lon, lat, lon) >= 50.0;
+	}
+	if (now_mono_ms < prev_mono_ms ||
+	    (now_mono_ms - prev_mono_ms) < RW_GNSSD_COARSE_PERSIST_MIN_MS) {
+		return false;
+	}
+	return rw_gnssd_haversine_m(prev_lat, prev_lon, lat, lon) >= RW_GNSSD_COARSE_PERSIST_MIN_M;
+}
+
+/*
  * Wave 24: Validate and quantize coarse Wi-Fi/network position seed for QMI_LOC 0x0039 INJECT_POSITION.
  * Rejects NaN/Inf, out-of-range coordinates, Null Island (0,0), and non-positive uncertainty.
  */
@@ -1155,6 +1281,10 @@ gnssd_inject_xtra_file(int fd, const char *path)
 		close(xfd);
 		return -1;
 	}
+	if (!rw_gnssd_xtra_file_is_fresh((int64_t)st.st_mtime, gnssd_wall_utc_ms())) {
+		close(xfd);
+		return -2; /* stale > 7d XTRA cache: skip until refreshed */
+	}
 	fsz = (uint32_t)st.st_size;
 	buf = (uint8_t *)malloc(fsz);
 	if (buf == NULL) {
@@ -1202,27 +1332,39 @@ gnssd_inject_xtra_file(int fd, const char *path)
 			rc = -1;
 			break;
 		}
-		int irc = -1;
-		for (int attempt = 0; attempt < 4 && !g_stop; attempt++) {
-			if (ioctl(fd, RW_GPS_IOC_INJECT_XTRA_PART, &part) == 0) {
-				irc = 0;
-				break;
-			}
-			if (errno != EAGAIN && errno != EBUSY) {
-				break;
-			}
-			usleep(50000u);
-		}
-		if (irc != 0) {
-			rc = -1;
-			break;
-		}
-		/* Stop-and-wait up to 3.2 s per chunk (exceeds kernel 3000 ms watchdog) for 0x0035 IND ack */
 		bool acked = false;
-		for (int w = 0; w < 160 && !g_stop; w++) {
-			usleep(20000u);
-			if (ioctl(fd, RW_GPS_IOC_GET_STATUS, &gst) == 0 && gst.xtra_inflight == 0u) {
-				acked = (gst.xtra_last_ind_status == 0);
+		/* Wave 29: Allow 1 bounded chunk-level retry on transient 3s IND timeout */
+		for (int cretry = 0; cretry < 2 && !g_stop; cretry++) {
+			int irc = -1;
+			for (int attempt = 0; attempt < 4 && !g_stop; attempt++) {
+				if (ioctl(fd, RW_GPS_IOC_INJECT_XTRA_PART, &part) == 0) {
+					irc = 0;
+					break;
+				}
+				if (errno != EAGAIN && errno != EBUSY) {
+					break;
+				}
+				usleep(50000u);
+			}
+			if (irc != 0) {
+				break;
+			}
+			/* Stop-and-wait up to 3.2 s per chunk (exceeds kernel 3000 ms watchdog) for 0x0035 IND ack */
+			bool got_ind = false;
+			for (int w = 0; w < 160 && !g_stop; w++) {
+				usleep(20000u);
+				if (ioctl(fd, RW_GPS_IOC_GET_STATUS, &gst) == 0 && gst.xtra_inflight == 0u) {
+					got_ind = true;
+					acked = (gst.xtra_last_ind_status == 0);
+					break;
+				}
+			}
+			if (acked) {
+				break;
+			}
+			/* Only retry if kernel watchdog reported TIMEOUT and chunk index did not advance */
+			if (!got_ind || gst.xtra_last_ind_status != (int16_t)RW_GPS_IND_TIMEOUT ||
+			    gst.xtra_parts_acked != (uint16_t)(p - 1u)) {
 				break;
 			}
 		}
@@ -1277,7 +1419,11 @@ gnssd_inject_coarse_pos(int fd, const struct redwood_gps_ioctl_pos *cli_seed,
 			close(pfd);
 			if (n > 0) {
 				buf[n] = '\0';
-				if (rw_gnssd_parse_coarse_pos_text(buf, utc_ms, &pos)) {
+				if (rw_gnssd_parse_coarse_pos_text(buf, 0ULL, &pos) &&
+				    rw_gnssd_coarse_seed_is_fresh(pos.utc_ms, utc_ms)) {
+					if (pos.utc_ms == 0ULL && rw_gnssd_validate_utc_ms(utc_ms)) {
+						pos.utc_ms = utc_ms;
+					}
 					return ioctl(fd, RW_GPS_IOC_INJECT_POS, &pos) == 0;
 				}
 			}
@@ -1292,11 +1438,63 @@ gnssd_inject_coarse_pos(int fd, const struct redwood_gps_ioctl_pos *cli_seed,
 	return false;
 }
 
+static bool
+gnssd_persist_coarse_seed(double lat_deg, double lon_deg, double hacc_m, uint64_t utc_ms)
+{
+	char line[160];
+	char tmp_path[256];
+	size_t len;
+
+	if (!rw_gnssd_validate_xtra_path(RW_GNSSD_COARSE_SEED_PATH)) {
+		return false;
+	}
+	len = rw_gnssd_format_coarse_seed(lat_deg, lon_deg, hacc_m, utc_ms, line, sizeof(line));
+	if (len == 0u) {
+		return false;
+	}
+	int pn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", RW_GNSSD_COARSE_SEED_PATH);
+	if (pn <= 0 || (size_t)pn >= sizeof(tmp_path)) {
+		return false;
+	}
+	int tfd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (tfd < 0) {
+		return false;
+	}
+	ssize_t wn = write(tfd, line, len);
+	bool ok = (wn == (ssize_t)len) && (fsync(tfd) == 0);
+	close(tfd);
+	if (!ok || rename(tmp_path, RW_GNSSD_COARSE_SEED_PATH) != 0) {
+		(void)unlink(tmp_path);
+		return false;
+	}
+	return true;
+}
+
+static void
+gnssd_wait_orbits_validity(int fd, uint64_t prev_start_utc, uint16_t prev_hours)
+{
+	struct redwood_gps_ioctl_status gst;
+	const uint32_t steps = RW_GNSSD_ORBITS_WAIT_MAX_MS / RW_GNSSD_ORBITS_WAIT_STEP_MS;
+
+	for (uint32_t i = 0u; i < steps && !g_stop; i++) {
+		usleep(RW_GNSSD_ORBITS_WAIT_STEP_MS * 1000u);
+		memset(&gst, 0, sizeof(gst));
+		if (ioctl(fd, RW_GPS_IOC_GET_STATUS, &gst) != 0 || gst.loc_found == 0u) {
+			break;
+		}
+		if (gst.orbits_valid_start_utc != prev_start_utc ||
+		    gst.orbits_valid_hours != prev_hours) {
+			break;
+		}
+	}
+}
+
 static void
 gnssd_try_inject_xtra(int fd, const char *xtra_path, uint64_t now_ms,
     uint64_t *last_xtra_ok_ms, uint64_t *next_xtra_retry_ms, uint32_t *xtra_fail_streak)
 {
 	struct redwood_gps_ioctl_status gst;
+	uint64_t now_utc_ms = gnssd_wall_utc_ms();
 
 	if (!rw_gnssd_validate_xtra_path(xtra_path) || access(xtra_path, R_OK) != 0) {
 		return;
@@ -1306,8 +1504,10 @@ gnssd_try_inject_xtra(int fd, const char *xtra_path, uint64_t now_ms,
 	if (gst.loc_found == 0u) {
 		return;
 	}
-	if (!rw_gnssd_xtra_can_attempt(gst.orbits_valid_hours, *last_xtra_ok_ms,
-	    *next_xtra_retry_ms, now_ms)) {
+	uint16_t rem_h = rw_gnssd_xtra_remaining_hours(gst.orbits_valid_start_utc,
+	    gst.orbits_valid_hours, now_utc_ms);
+	if (!rw_gnssd_xtra_can_attempt_ex(gst.orbits_valid_start_utc, gst.orbits_valid_hours,
+	    now_utc_ms, *last_xtra_ok_ms, *next_xtra_retry_ms, now_ms)) {
 		return;
 	}
 	int xrc = gnssd_inject_xtra_file(fd, xtra_path);
@@ -1315,12 +1515,42 @@ gnssd_try_inject_xtra(int fd, const char *xtra_path, uint64_t now_ms,
 		*last_xtra_ok_ms = now_ms;
 		*next_xtra_retry_ms = 0ULL;
 		*xtra_fail_streak = 0u;
+	} else if (xrc == -2) {
+		/* Stale cached XTRA file (>7d): cool down 5m without escalating failure streak */
+		*next_xtra_retry_ms = now_ms + RW_GNSSD_XTRA_COOLDOWN_MS;
 	} else {
 		(*xtra_fail_streak)++;
 		*next_xtra_retry_ms = now_ms + rw_gnssd_xtra_retry_backoff_ms(*xtra_fail_streak);
 	}
-	fprintf(stderr, "[redwood-gnssd] xtra %s inject rc=%d (prev_valid=%uh, streak=%u)\n",
-	    xtra_path, xrc, (unsigned)gst.orbits_valid_hours, *xtra_fail_streak);
+	fprintf(stderr, "[redwood-gnssd] xtra %s inject rc=%d (rem=%uh/%uh, streak=%u)\n",
+	    xtra_path, xrc, (unsigned)rem_h, (unsigned)gst.orbits_valid_hours, *xtra_fail_streak);
+}
+
+static void
+gnssd_prepare_cold_start_assist(int fd, const char *xtra_path,
+    const struct redwood_gps_ioctl_pos *seed, const struct rw_gnssd_sim_fsm *fsm,
+    uint64_t now_ms, uint64_t *last_xtra_ok_ms, uint64_t *next_xtra_retry_ms,
+    uint32_t *xtra_fail_streak, uint64_t *last_xtra_check_ms)
+{
+	struct redwood_gps_ioctl_status pre_st;
+	memset(&pre_st, 0, sizeof(pre_st));
+	(void)ioctl(fd, RW_GPS_IOC_GET_STATUS, &pre_st);
+
+	/* 1. Inject validated UTC time + coarse seed BEFORE START */
+	gnssd_inject_utc_now(fd);
+	(void)gnssd_inject_coarse_pos(fd, seed, fsm);
+
+	/* 2. Query predicted orbits validity; bounded-poll up to 250ms then inject XTRA if needed */
+	(void)ioctl(fd, RW_GPS_IOC_QUERY_ORBITS_VALID);
+	if (last_xtra_check_ms != NULL) {
+		*last_xtra_check_ms = now_ms;
+	}
+	if (pre_st.loc_found != 0u &&
+	    rw_gnssd_validate_xtra_path(xtra_path) && access(xtra_path, R_OK) == 0) {
+		gnssd_wait_orbits_validity(fd, pre_st.orbits_valid_start_utc, pre_st.orbits_valid_hours);
+		gnssd_try_inject_xtra(fd, xtra_path, gnssd_mono_ms(),
+		    last_xtra_ok_ms, next_xtra_retry_ms, xtra_fail_streak);
+	}
 }
 
 static uint64_t
@@ -1475,6 +1705,7 @@ main(int argc, char **argv)
 	uint64_t session_start_ms = boot_ms;
 	uint64_t last_xtra_ok_ms = 0ULL;
 	uint64_t next_xtra_retry_ms = 0ULL;
+	uint64_t last_xtra_check_ms = boot_ms;
 	uint32_t xtra_fail_streak = 0u;
 	uint64_t last_status_ms = 0ULL;
 	uint64_t last_rearm_ms = boot_ms;
@@ -1482,6 +1713,9 @@ main(int argc, char **argv)
 	bool have_warm_seed = false;
 	struct redwood_gps_ioctl_pos warm_seed;
 	memset(&warm_seed, 0, sizeof(warm_seed));
+	bool has_persisted_seed = false;
+	double persisted_lat = 0.0, persisted_lon = 0.0;
+	uint64_t persisted_mono_ms = 0ULL;
 	mach_timebase_info_data_t tb_info = { .numer = 625u, .denom = 12u }; /* SM8750 19.2 MHz fallback */
 	(void)mach_timebase_info(&tb_info);
 	if (tb_info.numer == 0u || tb_info.denom == 0u) {
@@ -1502,17 +1736,10 @@ main(int argc, char **argv)
 	uint64_t accel_seq = 0ULL;
 	uint64_t gyro_seq = 0ULL;
 	if (demand_fsm.session_wanted) {
-		/* 1. Inject validated UTC time + optional coarse seed BEFORE START */
-		gnssd_inject_utc_now(fd);
-		(void)gnssd_inject_coarse_pos(fd, have_cli_coarse ? &cli_coarse : NULL, &fsm);
-
-		/* 2. Query predicted orbits validity; wait briefly for 0x0037 IND before deciding XTRA upload */
-		(void)ioctl(fd, RW_GPS_IOC_QUERY_ORBITS_VALID);
-		if (prev_loc_found) {
-			usleep(250000u);
-			gnssd_try_inject_xtra(fd, xtra_path, gnssd_mono_ms(),
-			    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak);
-		}
+		/* 1-2. Inject UTC + coarse seed + bounded validity query + XTRA BEFORE START */
+		gnssd_prepare_cold_start_assist(fd, xtra_path,
+		    have_cli_coarse ? &cli_coarse : NULL, &fsm, boot_ms,
+		    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak, &last_xtra_check_ms);
 
 		/* 3. Start periodic QMI_LOC positioning session with multi-constellation NMEA 4.11 mask */
 		memset(&scfg, 0, sizeof(scfg));
@@ -1558,11 +1785,11 @@ main(int argc, char **argv)
 				if (sfd < 0) {
 					sfd = open(RW_GNSSD_SENSORS_DEV_PATH, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 				}
-				gnssd_inject_utc_now(fd);
 				const struct redwood_gps_ioctl_pos *seed = have_cli_coarse ? &cli_coarse :
 				    (have_warm_seed ? &warm_seed : NULL);
-				(void)gnssd_inject_coarse_pos(fd, seed, &fsm);
-				(void)ioctl(fd, RW_GPS_IOC_QUERY_ORBITS_VALID);
+				gnssd_prepare_cold_start_assist(fd, xtra_path, seed, &fsm, now_ms,
+				    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak,
+				    &last_xtra_check_ms);
 				cur_duty_interval = interval_ms;
 				cur_duty_acc = (uint8_t)RW_GPS_ACCURACY_HIGH;
 				memset(&scfg, 0, sizeof(scfg));
@@ -1577,10 +1804,23 @@ main(int argc, char **argv)
 				    (unsigned long long)dcnt);
 			} else if (dact == RW_GNSSD_DEMAND_STOP) {
 				if (fsm.has_last_fix) {
+					uint64_t wutc = gnssd_wall_utc_ms();
 					have_warm_seed = rw_gnssd_build_coarse_pos(
 					    fsm.last_fix.lat_deg, fsm.last_fix.lon_deg,
 					    fsm.last_fix.hacc_m > 100.0 ? fsm.last_fix.hacc_m : 100.0,
-					    (uint32_t)RW_GPS_POS_SRC_HYBRID, gnssd_wall_utc_ms(), &warm_seed);
+					    (uint32_t)RW_GPS_POS_SRC_HYBRID, wutc, &warm_seed);
+					if (!fsm.last_fix.dead_reckoning &&
+					    rw_gnssd_should_persist_coarse_seed(has_persisted_seed,
+					        persisted_lat, persisted_lon, persisted_mono_ms,
+					        fsm.last_fix.lat_deg, fsm.last_fix.lon_deg,
+					        fsm.last_fix.hacc_m, now_ms, true) &&
+					    gnssd_persist_coarse_seed(fsm.last_fix.lat_deg,
+					        fsm.last_fix.lon_deg, fsm.last_fix.hacc_m, wutc)) {
+						has_persisted_seed = true;
+						persisted_lat = fsm.last_fix.lat_deg;
+						persisted_lon = fsm.last_fix.lon_deg;
+						persisted_mono_ms = now_ms;
+					}
 				}
 				if (fsm.sim_active) {
 					gnssd_sim_stop(sim_mgr);
@@ -1615,11 +1855,11 @@ main(int argc, char **argv)
 				    gst.stage2_active != 0u, last_rearm_ms, now_ms)) {
 					last_rearm_ms = now_ms;
 					fprintf(stderr, "[redwood-gnssd] MPSS QMI_LOC online/rearm -> injecting UTC/POS/XTRA & START\n");
-					gnssd_inject_utc_now(fd);
-					(void)gnssd_inject_coarse_pos(fd, have_cli_coarse ? &cli_coarse : NULL, &fsm);
-					(void)ioctl(fd, RW_GPS_IOC_QUERY_ORBITS_VALID);
-					gnssd_try_inject_xtra(fd, xtra_path, now_ms,
-					    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak);
+					const struct redwood_gps_ioctl_pos *rseed = have_cli_coarse ? &cli_coarse :
+					    (have_warm_seed ? &warm_seed : NULL);
+					gnssd_prepare_cold_start_assist(fd, xtra_path, rseed, &fsm, now_ms,
+					    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak,
+					    &last_xtra_check_ms);
 					memset(&scfg, 0, sizeof(scfg));
 					scfg.session_id = 1u;
 					scfg.reserved[0] = cur_duty_acc;
@@ -1627,9 +1867,20 @@ main(int argc, char **argv)
 					scfg.nmea_mask = RW_GNSSD_NMEA_MULTICONST_MASK;
 					scfg.min_interval_ms = cur_duty_interval;
 					(void)ioctl(fd, RW_GPS_IOC_START, &scfg);
-				} else if (now_loc && next_xtra_retry_ms > 0ULL && now_ms >= next_xtra_retry_ms) {
-					gnssd_try_inject_xtra(fd, xtra_path, now_ms,
-					    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak);
+				} else if (now_loc) {
+					if (now_ms >= last_xtra_check_ms + RW_GNSSD_XTRA_CHECK_PERIOD_MS) {
+						last_xtra_check_ms = now_ms;
+						(void)ioctl(fd, RW_GPS_IOC_QUERY_ORBITS_VALID);
+						if (rw_gnssd_validate_xtra_path(xtra_path) && access(xtra_path, R_OK) == 0) {
+							gnssd_wait_orbits_validity(fd, gst.orbits_valid_start_utc,
+							    gst.orbits_valid_hours);
+							gnssd_try_inject_xtra(fd, xtra_path, gnssd_mono_ms(),
+							    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak);
+						}
+					} else if (next_xtra_retry_ms > 0ULL && now_ms >= next_xtra_retry_ms) {
+						gnssd_try_inject_xtra(fd, xtra_path, now_ms,
+						    &last_xtra_ok_ms, &next_xtra_retry_ms, &xtra_fail_streak);
+					}
 				}
 				prev_loc_found = now_loc;
 			}
@@ -1717,12 +1968,20 @@ main(int argc, char **argv)
 			}
 			struct rw_gnssd_location loc;
 			enum rw_gnssd_action act = rw_gnssd_sim_fsm_on_event(&fsm, &ev, now_ms, wall_sec, &loc);
-			if (act == RW_GNSSD_ACT_START_AND_PUSH) {
+			if (act == RW_GNSSD_ACT_START_AND_PUSH || act == RW_GNSSD_ACT_PUSH) {
 				gnssd_sim_ensure(&sim_mgr, enable_sim, now_ms, &last_sim_retry_ms);
-				gnssd_sim_push(sim_mgr, &loc, true);
-			} else if (act == RW_GNSSD_ACT_PUSH) {
-				gnssd_sim_ensure(&sim_mgr, enable_sim, now_ms, &last_sim_retry_ms);
-				gnssd_sim_push(sim_mgr, &loc, false);
+				gnssd_sim_push(sim_mgr, &loc, act == RW_GNSSD_ACT_START_AND_PUSH);
+				if (!loc.dead_reckoning &&
+				    rw_gnssd_should_persist_coarse_seed(has_persisted_seed,
+				        persisted_lat, persisted_lon, persisted_mono_ms,
+				        loc.lat_deg, loc.lon_deg, loc.hacc_m, now_ms, false) &&
+				    gnssd_persist_coarse_seed(loc.lat_deg, loc.lon_deg,
+				        loc.hacc_m, gnssd_wall_utc_ms())) {
+					has_persisted_seed = true;
+					persisted_lat = loc.lat_deg;
+					persisted_lon = loc.lon_deg;
+					persisted_mono_ms = now_ms;
+				}
 			}
 		}
 
@@ -1779,6 +2038,14 @@ main(int argc, char **argv)
 		close(sfd);
 	}
 
+	if (fsm.has_last_fix && !fsm.last_fix.dead_reckoning &&
+	    rw_gnssd_should_persist_coarse_seed(has_persisted_seed,
+	        persisted_lat, persisted_lon, persisted_mono_ms,
+	        fsm.last_fix.lat_deg, fsm.last_fix.lon_deg,
+	        fsm.last_fix.hacc_m, gnssd_mono_ms(), true)) {
+		(void)gnssd_persist_coarse_seed(fsm.last_fix.lat_deg, fsm.last_fix.lon_deg,
+		    fsm.last_fix.hacc_m, gnssd_wall_utc_ms());
+	}
 	if (fsm.sim_active) {
 		gnssd_sim_stop(sim_mgr);
 	}

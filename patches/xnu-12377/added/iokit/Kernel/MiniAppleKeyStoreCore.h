@@ -72,7 +72,22 @@
 
 #define RW_AKS_BAG_PATH             "/private/var/hakios-keybag"
 #define RW_AKS_SLOT_SIZE            4096u
+#define RW_AKS_EXPECTED_MODE        0600u       /* root-only rw------- */
+#define RW_AKS_EXPECTED_UID         0u          /* root */
+#define RW_AKS_EXPECTED_GID         0u          /* wheel */
 #define RW_AKS_MAGIC                0x52574b42u /* 'RWKB' */
+
+/* Portable XNU/BSD errno values for F_FULLFSYNC fallback classification */
+#define RW_AKS_ERRNO_EINVAL         22
+#define RW_AKS_ERRNO_ENOTTY         25
+#define RW_AKS_ERRNO_ENOTSUP        45
+
+/* Durability sync policy outcomes for rw_aks_select_sync_policy() */
+enum {
+	RW_AKS_SYNC_FULL_OK         = 0, /* F_FULLFSYNC barrier succeeded */
+	RW_AKS_SYNC_FALLBACK_FSYNC  = 1, /* F_FULLFSYNC unsupported -> fall back to VNOP_FSYNC */
+	RW_AKS_SYNC_ERR             = 2, /* Real I/O error -> propagate failure fail-closed */
+};
 #define RW_AKS_VERSION              1u
 #define RW_AKS_MAX_SECRET           256u
 #define RW_AKS_MAX_OPAQUE           1024u
@@ -193,6 +208,28 @@ rw_aks_is_all_zero(const uint8_t *a, size_t len)
 		acc |= a[i];
 	}
 	return acc == 0u;
+}
+
+static inline bool
+rw_aks_perm_needs_repair(uint16_t mode, uint32_t uid, uint32_t gid)
+{
+	return ((mode & 07777u) != RW_AKS_EXPECTED_MODE) ||
+	       (uid != RW_AKS_EXPECTED_UID) ||
+	       (gid != RW_AKS_EXPECTED_GID);
+}
+
+static inline int
+rw_aks_select_sync_policy(int fullSyncErr)
+{
+	if (fullSyncErr == 0) {
+		return RW_AKS_SYNC_FULL_OK;
+	}
+	if (fullSyncErr == RW_AKS_ERRNO_ENOTSUP ||
+	    fullSyncErr == RW_AKS_ERRNO_ENOTTY ||
+	    fullSyncErr == RW_AKS_ERRNO_EINVAL) {
+		return RW_AKS_SYNC_FALLBACK_FSYNC;
+	}
+	return RW_AKS_SYNC_ERR;
 }
 
 static inline uint32_t
@@ -1946,6 +1983,9 @@ struct RwAksEngine {
 	bool     pendingValid;          /* true iff pending holds an uncommitted two-phase change */
 	uint64_t secretEpoch;           /* monotonic counter bumped on every committed passcode change */
 	uint32_t lastKdfMs;
+	uint64_t writeOps;              /* successful durable slot writes */
+	uint64_t lastWriteUs;           /* last slot write latency (microseconds, pure integer) */
+	uint64_t maxWriteUs;            /* peak slot write latency (microseconds, pure integer) */
 	uint64_t blockedUntilUptimeNs;
 	struct RwAksRecord record;
 	struct RwAksPendingChange pending;
@@ -2016,7 +2056,7 @@ rw_aks_alloc_temp_handle(struct RwAksEngine *eng)
 }
 
 static inline int
-rw_aks_write_record_slot(const struct RwAksEngine *eng, uint32_t slotIdx, struct RwAksRecord *rec)
+rw_aks_write_record_slot(struct RwAksEngine *eng, uint32_t slotIdx, struct RwAksRecord *rec)
 {
 	uint8_t *slotBuf = (uint8_t *)eng->ops.allocBuf(eng->ops.ctx, RW_AKS_SLOT_SIZE);
 	if (slotBuf == NULL) {
@@ -2027,7 +2067,17 @@ rw_aks_write_record_slot(const struct RwAksEngine *eng, uint32_t slotIdx, struct
 	rec->version = RW_AKS_VERSION;
 	rw_aks_record_compute_digest(rec, rec->digest);
 	memcpy(slotBuf, rec, sizeof(*rec));
+	uint64_t t0 = (eng->ops.uptimeNs != NULL) ? eng->ops.uptimeNs(eng->ops.ctx) : 0u;
 	int rc = eng->ops.writeSlot(eng->ops.ctx, slotIdx, slotBuf);
+	uint64_t t1 = (eng->ops.uptimeNs != NULL) ? eng->ops.uptimeNs(eng->ops.ctx) : t0;
+	if (rc == 0) {
+		uint64_t elapsedUs = (t1 >= t0) ? ((t1 - t0) / 1000u) : 0u;
+		eng->writeOps++;
+		eng->lastWriteUs = elapsedUs;
+		if (elapsedUs > eng->maxWriteUs) {
+			eng->maxWriteUs = elapsedUs;
+		}
+	}
 	rw_aks_wipe(slotBuf, RW_AKS_SLOT_SIZE);
 	eng->ops.freeBuf(eng->ops.ctx, slotBuf, RW_AKS_SLOT_SIZE);
 	return rc;

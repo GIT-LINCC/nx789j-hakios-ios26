@@ -140,10 +140,41 @@ static IOService          *gAKSService;
 static struct RwAksEngine  gKS;
 static uint64_t            gAKSLogged[4];
 static bool                gAKSWriteErrLogged;
+static uint64_t            gAKSFullSyncOk;
+static uint64_t            gAKSFullSyncFb;
+static uint64_t            gAKSPermRepairs;
 
 /* =========================================================================
  * XNU Platform Callbacks for RwAksEngine
  * ========================================================================= */
+
+static void
+xnuAksEnforcePermissions(vnode_t vp, vfs_context_t vctx)
+{
+	struct vnode_attr va;
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_mode);
+	VATTR_WANTED(&va, va_uid);
+	VATTR_WANTED(&va, va_gid);
+	if (vnode_getattr(vp, &va, vctx) != 0) {
+		return;
+	}
+	uint16_t curMode = VATTR_IS_SUPPORTED(&va, va_mode) ? (uint16_t)va.va_mode : (uint16_t)RW_AKS_EXPECTED_MODE;
+	uint32_t curUid = VATTR_IS_SUPPORTED(&va, va_uid) ? (uint32_t)va.va_uid : RW_AKS_EXPECTED_UID;
+	uint32_t curGid = VATTR_IS_SUPPORTED(&va, va_gid) ? (uint32_t)va.va_gid : RW_AKS_EXPECTED_GID;
+	if (!rw_aks_perm_needs_repair(curMode, curUid, curGid)) {
+		return;
+	}
+
+	struct vnode_attr setva;
+	VATTR_INIT(&setva);
+	VATTR_SET(&setva, va_mode, (mode_t)RW_AKS_EXPECTED_MODE);
+	VATTR_SET(&setva, va_uid, (uid_t)RW_AKS_EXPECTED_UID);
+	VATTR_SET(&setva, va_gid, (gid_t)RW_AKS_EXPECTED_GID);
+	if (vnode_setattr(vp, &setva, vctx) == 0) {
+		gAKSPermRepairs++;
+	}
+}
 
 static int
 xnuReadSlot(__unused void *ctx, uint32_t slotIdx, uint8_t buf[RW_AKS_SLOT_SIZE])
@@ -152,21 +183,31 @@ xnuReadSlot(__unused void *ctx, uint32_t slotIdx, uint8_t buf[RW_AKS_SLOT_SIZE])
 	vnode_t vp = NULL;
 	int resid = 0;
 
-	int err = vnode_open(RW_AKS_BAG_PATH, FREAD, 0, 0, &vp, vctx);
+	/* Never follow symlinks; require a regular file */
+	int err = vnode_open(RW_AKS_BAG_PATH, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, vctx);
 	if (err == ENOENT) {
 		return 1;
 	}
 	if (err != 0 || vp == NULL) {
 		return -1;
 	}
+	if (!vnode_isreg(vp)) {
+		vnode_close(vp, FREAD, vctx);
+		return -1;
+	}
 	err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)RW_AKS_SLOT_SIZE,
 	    (off_t)slotIdx * (off_t)RW_AKS_SLOT_SIZE, UIO_SYSSPACE, 0,
 	    vfs_context_ucred(vctx), &resid, vfs_context_proc(vctx));
 	vnode_close(vp, FREAD, vctx);
-	if (err != 0 || resid != 0) {
-		return -1;
+	if (err == 0 && resid == 0) {
+		return 0;
 	}
-	return 0;
+	if (err == 0 && resid == (int)RW_AKS_SLOT_SIZE && slotIdx > 0u) {
+		/* Clean EOF at secondary slot boundary (slot 1 not yet written on first save);
+		 * slot 0 EOF on an existing 0-byte file still returns -1 (fail-closed damaged!). */
+		return 1;
+	}
+	return -1;
 }
 
 static int
@@ -176,7 +217,9 @@ xnuWriteSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[RW_AKS_SLOT
 	vnode_t vp = NULL;
 	int resid = 0;
 
-	int err = vnode_open(RW_AKS_BAG_PATH, O_CREAT | FREAD | FWRITE, 0600, 0, &vp, vctx);
+	/* Never follow symlinks; enforce 0600 root:wheel on creation & pre-existing upgrade files */
+	int err = vnode_open(RW_AKS_BAG_PATH, O_CREAT | FREAD | FWRITE,
+	    (int)RW_AKS_EXPECTED_MODE, VNODE_LOOKUP_NOFOLLOW, &vp, vctx);
 	if (err != 0 || vp == NULL) {
 		if (!gAKSWriteErrLogged) {
 			gAKSWriteErrLogged = true;
@@ -184,11 +227,35 @@ xnuWriteSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[RW_AKS_SLOT
 		}
 		return -1;
 	}
+	if (!vnode_isreg(vp)) {
+		vnode_close(vp, FREAD | FWRITE, vctx);
+		if (!gAKSWriteErrLogged) {
+			gAKSWriteErrLogged = true;
+			IOLog("MiniAppleKeyStore: refusing non-regular store %s\n", RW_AKS_BAG_PATH);
+		}
+		return -1;
+	}
+	xnuAksEnforcePermissions(vp, vctx);
+
 	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)buf, (int)RW_AKS_SLOT_SIZE,
 	    (off_t)slotIdx * (off_t)RW_AKS_SLOT_SIZE, UIO_SYSSPACE, IO_SYNC,
 	    vfs_context_ucred(vctx), &resid, vfs_context_proc(vctx));
 	if (err == 0 && resid == 0) {
-		(void)VNOP_FSYNC(vp, MNT_WAIT, vctx);
+		/* Issue APFS/UFS media cache flush barrier (F_FULLFSYNC), falling back to VNOP_FSYNC if unsupported */
+		int fullErr = VNOP_IOCTL(vp, F_FULLFSYNC, (caddr_t)NULL, 0, vctx);
+		int policy = rw_aks_select_sync_policy(fullErr);
+		if (policy == RW_AKS_SYNC_FULL_OK) {
+			gAKSFullSyncOk++;
+		} else {
+			int fsErr = VNOP_FSYNC(vp, MNT_WAIT, vctx);
+			if (policy == RW_AKS_SYNC_FALLBACK_FSYNC && fsErr == 0) {
+				gAKSFullSyncFb++;
+			} else if (fsErr != 0) {
+				err = fsErr;
+			} else if (policy == RW_AKS_SYNC_ERR) {
+				err = fullErr;
+			}
+		}
 	}
 	vnode_close(vp, FREAD | FWRITE, vctx);
 	if (err != 0 || resid != 0) {
@@ -198,6 +265,7 @@ xnuWriteSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[RW_AKS_SLOT
 		}
 		return -1;
 	}
+	gAKSWriteErrLogged = false;
 	return 0;
 }
 
@@ -357,7 +425,7 @@ nx789jKeystoreSysctl SYSCTL_HANDLER_ARGS
 	(void)oidp;
 	(void)arg1;
 	(void)arg2;
-	char line[224];
+	char line[288];
 
 	if (gAKSLock == NULL) {
 		return ENOENT;
@@ -373,13 +441,18 @@ nx789jKeystoreSysctl SYSCTL_HANDLER_ARGS
 		const char *kdfName = (gKS.record.kdfAlg == RW_AKS_KDF_ARGON2ID) ? "argon2id" :
 		                      (gKS.record.kdfAlg == RW_AKS_KDF_PBKDF2) ? "pbkdf2" : "none";
 		snprintf(line, sizeof(line),
-		    "bag=%s passcode=%s sls=%u ss=0x%x failed=%u blocked=%u grace=%u gen=%llu kdf=%s(%uKiB,%u) last_ms=%u pending=%u",
+		    "bag=%s passcode=%s sls=%u ss=0x%x failed=%u blocked=%u grace=%u gen=%llu kdf=%s(%uKiB,%u) last_ms=%u pending=%u fsync=%llu/%llu wr_us=%llu/%llu perm=%llu",
 		    gKS.damaged ? "damaged" : "ok",
 		    gKS.record.hasPasscode != 0u ? "set" : "none",
 		    sls, ss, gKS.record.failedAttempts, blk, gKS.record.gracePeriod,
 		    (unsigned long long)gKS.record.generation,
 		    kdfName, gKS.record.kdfMemKiB, gKS.record.kdfPasses, gKS.lastKdfMs,
-		    gKS.pendingValid ? gKS.pendingHandle : 0u);
+		    gKS.pendingValid ? gKS.pendingHandle : 0u,
+		    (unsigned long long)gAKSFullSyncOk,
+		    (unsigned long long)gAKSFullSyncFb,
+		    (unsigned long long)gKS.lastWriteUs,
+		    (unsigned long long)gKS.maxWriteUs,
+		    (unsigned long long)gAKSPermRepairs);
 	}
 	IOLockUnlock(gAKSLock);
 	return SYSCTL_OUT(req, line, strlen(line) + 1u);

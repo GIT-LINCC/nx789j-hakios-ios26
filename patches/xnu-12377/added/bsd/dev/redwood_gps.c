@@ -1842,6 +1842,11 @@ rw_gps_state_on_qmi_rx_ring(struct rw_gps_probe_state *st, struct rw_gps_ring *r
 			if (ind_st == RW_GPS_IND_SUCCESS &&
 			    st->xtra_parts_acked < st->xtra_total_parts) {
 				st->xtra_parts_acked++;
+				if (st->xtra_parts_acked == st->xtra_total_parts &&
+				    st->xtra_total_parts > 0u) {
+					/* Auto-refresh MPSS ephemeris validity window on final XTRA chunk ACK */
+					st->pending_cmd_mask |= RW_GPS_CMD_QUERY_VALIDITY;
+				}
 			}
 			return true;
 		}
@@ -2080,6 +2085,7 @@ rw_gps_state_start_configured(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 	interval = (cfg->min_interval_ms == 0u) ? 1000u : cfg->min_interval_ms;
 	sid = (cfg->session_id == 0u) ? 1u : cfg->session_id;
 
+	bool same_active_session = (st->stage2_active && st->session_id == sid);
 	st->desired_op_mode = op_mode;
 	st->desired_nmea_mask = nmea_mask;
 	st->desired_min_interval_ms = interval;
@@ -2087,8 +2093,10 @@ rw_gps_state_start_configured(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 	st->desired_accuracy_level = (cfg->reserved[0] >= (uint8_t)RW_GPS_ACCURACY_LOW &&
 	    cfg->reserved[0] <= (uint8_t)RW_GPS_ACCURACY_HIGH) ?
 	    cfg->reserved[0] : (uint8_t)RW_GPS_ACCURACY_HIGH;
-	st->stage2_start_ms = 0ULL;
-	st->first_fix_ms = 0ULL;
+	if (!same_active_session) {
+		st->stage2_start_ms = 0ULL;
+		st->first_fix_ms = 0ULL;
+	}
 
 	if (tx_fn == NULL || !st->loc_found) {
 		st->pending_cmd_mask |= RW_GPS_CMD_SET_NMEA | RW_GPS_CMD_SET_OPMODE |

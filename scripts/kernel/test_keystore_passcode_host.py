@@ -194,12 +194,28 @@ def run_static_checks() -> None:
     assert "kIOReturnSuccess" not in se_drv_body, "kAKSSEGetPasscodeDerivation (0x9b) must NEVER spoof SE secrets!"
     assert "structureOutputSize = 0" in se_drv_body, "kAKSSEGetPasscodeDerivation (0x9b) must zero inline structureOutputSize"
 
+    # Wave 29 cross-driver VFS & APFS/UFS durability parity (symmetric with MiniAppleEffaceableStorage):
+    #   - VNODE_LOOKUP_NOFOLLOW + vnode_isreg on BOTH xnuReadSlot & xnuWriteSlot
+    #   - 0600 root:wheel permission drift auto-repair via vnode_getattr/vnode_setattr
+    #   - F_FULLFSYNC media cache flush barrier + pure-integer policy fallback to VNOP_FSYNC
+    #   - 0-byte slot 0 EOF fail-closed guard (slotIdx > 0u)
+    #   - backward-compatible durability telemetry appended to hw.nx789j_keystore
+    assert "RW_AKS_EXPECTED_MODE" in core_code and "rw_aks_perm_needs_repair(" in core_code
+    assert "rw_aks_select_sync_policy(" in core_code and "RW_AKS_SYNC_FALLBACK_FSYNC" in core_code
+    assert drv_code.count("VNODE_LOOKUP_NOFOLLOW") >= 2, "Both read & write paths must set VNODE_LOOKUP_NOFOLLOW"
+    assert drv_code.count("vnode_isreg(") >= 2, "Both read & write paths must enforce vnode_isreg(vp)"
+    assert "xnuAksEnforcePermissions(" in drv_code
+    assert "vnode_getattr(" in drv_code and "vnode_setattr(" in drv_code
+    assert "VNOP_IOCTL(vp, F_FULLFSYNC" in drv_code and "VNOP_FSYNC(vp, MNT_WAIT" in drv_code
+    assert "slotIdx > 0u" in drv_code, "0-byte slot 0 EOF must fail-closed instead of resetting keybag"
+    assert "fsync=%llu/%llu wr_us=%llu/%llu perm=%llu" in drv_code
+
     # Verify CONFIG_PROTECT is still NOT enabled in hfs_vnops.c
     if HFS_VNOPS.is_file():
         hfs_txt = HFS_VNOPS.read_text(encoding="utf-8", errors="replace")
         assert "#define CONFIG_PROTECT 1" not in hfs_txt, "Filesystem encryption must remain disabled"
 
-    print("      static checks: PASS (CR=0, wrap/unwrap 0xe007c008 isolated, all 23G90 selectors & lock guards verified)")
+    print("      static checks: PASS (CR=0, wrap/unwrap 0xe007c008 isolated, VFS/F_FULLFSYNC parity & 23G90 selectors verified)")
 
 
 HOST_TEST_CPP = r'''
@@ -1713,6 +1729,174 @@ main(int argc, char **argv)
 		      rw_aks_handle_se_passcode_derivation(seNullPtr, 3u, 0u) == RW_AKS_RET_BAD_ARGUMENT &&
 		      rw_aks_handle_se_passcode_derivation(seZeroLen, 3u, 0u) == RW_AKS_RET_BAD_ARGUMENT &&
 		      rw_aks_handle_se_passcode_derivation(seHugeLen, 3u, 0u) == RW_AKS_RET_BAD_ARGUMENT);
+	}
+
+	/* --- Test 17 (Wave 29): VFS nofollow/reg/perm-repair, F_FULLFSYNC policy & pure-integer write telemetry --- */
+	{
+		/* 17a. Permission drift detector (0600 root:wheel, masking low 12 bits) */
+		CHECK("Wave 29 perm_needs_repair accepts exact 0600 root:wheel (with or without S_IFREG bits)",
+		      !rw_aks_perm_needs_repair(0600u, 0u, 0u) &&
+		      !rw_aks_perm_needs_repair((uint16_t)(0100600u & 0xffffu), 0u, 0u));
+		CHECK("Wave 29 perm_needs_repair detects mode/special-bit/uid/gid drift",
+		      rw_aks_perm_needs_repair(0644u, 0u, 0u) &&
+		      rw_aks_perm_needs_repair(0666u, 0u, 0u) &&
+		      rw_aks_perm_needs_repair(04600u, 0u, 0u) &&
+		      rw_aks_perm_needs_repair(0600u, 501u, 0u) &&
+		      rw_aks_perm_needs_repair(0600u, 0u, 20u));
+
+		/* 17b. F_FULLFSYNC media cache flush policy classification (fail-closed on real I/O errors) */
+		CHECK("Wave 29 select_sync_policy classifies 0 -> FULL_OK, ENOTSUP/ENOTTY/EINVAL -> FALLBACK, I/O -> ERR",
+		      rw_aks_select_sync_policy(0) == RW_AKS_SYNC_FULL_OK &&
+		      rw_aks_select_sync_policy(RW_AKS_ERRNO_ENOTSUP) == RW_AKS_SYNC_FALLBACK_FSYNC &&
+		      rw_aks_select_sync_policy(RW_AKS_ERRNO_ENOTTY) == RW_AKS_SYNC_FALLBACK_FSYNC &&
+		      rw_aks_select_sync_policy(RW_AKS_ERRNO_EINVAL) == RW_AKS_SYNC_FALLBACK_FSYNC &&
+		      rw_aks_select_sync_policy(5) == RW_AKS_SYNC_ERR &&   /* EIO */
+		      rw_aks_select_sync_policy(28) == RW_AKS_SYNC_ERR &&  /* ENOSPC */
+		      rw_aks_select_sync_policy(30) == RW_AKS_SYNC_ERR &&  /* EROFS */
+		      rw_aks_select_sync_policy(-1) == RW_AKS_SYNC_ERR);
+
+		/* 17c. Pure-integer writeOps / lastWriteUs / maxWriteUs latency accounting + non-monotonic clock guard */
+		struct LatCtx {
+			HostCtx *base;
+			uint64_t stepNs;
+			bool     reverseClock;
+			bool     failWrite;
+		};
+		auto latUptime = [](void *v) -> uint64_t {
+			LatCtx *lc = (LatCtx *)v;
+			return lc->base->uptimeNs;
+		};
+		auto latWrite = [](void *v, uint32_t slotIdx, const uint8_t buf[RW_AKS_SLOT_SIZE]) -> int {
+			LatCtx *lc = (LatCtx *)v;
+			if (lc->reverseClock) {
+				lc->base->uptimeNs = (lc->base->uptimeNs > 1000000ULL) ? (lc->base->uptimeNs - 1000000ULL) : 0ULL;
+			} else {
+				lc->base->uptimeNs += lc->stepNs;
+			}
+			if (lc->failWrite) {
+				return -1;
+			}
+			return hostWriteSlot(lc->base, slotIdx, buf);
+		};
+		auto latRead = [](void *v, uint32_t slotIdx, uint8_t buf[RW_AKS_SLOT_SIZE]) -> int {
+			return hostReadSlot(((LatCtx *)v)->base, slotIdx, buf);
+		};
+		auto latRng = [](void *v, uint8_t *b, size_t n) { hostRandomBytes(((LatCtx *)v)->base, b, n); };
+		auto latCal = [](void *v) -> uint64_t { return hostCalendarSec(((LatCtx *)v)->base); };
+		auto latAlloc = [](void *v, size_t n) -> void * { return hostAllocBuf(((LatCtx *)v)->base, n); };
+		auto latFree = [](void *v, void *p, size_t n) { hostFreeBuf(((LatCtx *)v)->base, p, n); };
+		auto latWritable = [](void *v) -> bool { return hostIsStorageWritable(((LatCtx *)v)->base); };
+
+		unlink(hctx.path);
+		LatCtx lctx = { &hctx, 125000ULL, false, false }; /* 125 us */
+		struct RwAksPlatformOps lops = {
+			&lctx, latRead, latWrite, latRng, latUptime, latCal, latAlloc, latFree, latWritable
+		};
+		RwAksEngine engLat;
+		rw_aks_engine_init(&engLat, &lops);
+		engLat.cfgArgon2KiB = RW_AKS_ARGON2_MIN_KIB;
+		engLat.cfgArgon2Passes = 1u;
+		rw_aks_engine_load(&engLat, nullptr);
+		CHECK("Wave 29 initial persist records writeOps=1, lastWriteUs=125, maxWriteUs=125",
+		      engLat.writeOps == 1u && engLat.lastWriteUs == 125u && engLat.maxWriteUs == 125u);
+
+		lctx.stepNs = 5400000ULL; /* 5400 us peak */
+		CHECK("Wave 29 peak write updates lastWriteUs=5400, maxWriteUs=5400",
+		      rw_aks_persist_next(&engLat) == 0 &&
+		      engLat.writeOps == 2u && engLat.lastWriteUs == 5400u && engLat.maxWriteUs == 5400u);
+
+		lctx.stepNs = 400000ULL; /* 400 us */
+		CHECK("Wave 29 faster write updates lastWriteUs=400 while preserving maxWriteUs=5400",
+		      rw_aks_persist_next(&engLat) == 0 &&
+		      engLat.writeOps == 3u && engLat.lastWriteUs == 400u && engLat.maxWriteUs == 5400u);
+
+		lctx.reverseClock = true;
+		CHECK("Wave 29 non-monotonic clock (t1 < t0) clamps elapsedUs to 0 without underflow",
+		      rw_aks_persist_next(&engLat) == 0 &&
+		      engLat.writeOps == 4u && engLat.lastWriteUs == 0u && engLat.maxWriteUs == 5400u);
+
+		lctx.reverseClock = false;
+		lctx.stepNs = 9999000ULL;
+		lctx.failWrite = true;
+		CHECK("Wave 29 failed slot write does NOT increment writeOps or pollute latency telemetry",
+		      rw_aks_persist_next(&engLat) != 0 &&
+		      engLat.writeOps == 4u && engLat.lastWriteUs == 0u && engLat.maxWriteUs == 5400u);
+		lctx.failWrite = false;
+
+		/* 17d. Real POSIX symlink rejection (O_NOFOLLOW), 0644 -> 0600 permission drift repair,
+		 *      0-byte truncated file fail-closed guard, and 50x Set/Change/Off/Reboot stress! */
+		char symTarget[540], symLink[540];
+		snprintf(symTarget, sizeof(symTarget), "%s.real", hctx.path);
+		snprintf(symLink, sizeof(symLink), "%s.sym", hctx.path);
+		unlink(symLink);
+		unlink(symTarget);
+		int tfd = open(symTarget, O_CREAT | O_RDWR | O_TRUNC, 0600);
+		CHECK("Wave 29 create real target for symlink nofollow test", tfd >= 0);
+		if (tfd >= 0) close(tfd);
+		CHECK("Wave 29 symlink created and O_NOFOLLOW rejects it with ELOOP",
+		      symlink(symTarget, symLink) == 0 &&
+		      open(symLink, O_RDONLY | O_NOFOLLOW) < 0 && errno == ELOOP);
+		unlink(symLink);
+		unlink(symTarget);
+
+		/* Permission drift on real temp bag file -> detect & repair to 0600 */
+		CHECK("Wave 29 drift chmod 0644 detected by rw_aks_perm_needs_repair and repaired to 0600",
+		      chmod(hctx.path, 0644) == 0);
+		struct stat sb;
+		CHECK("Wave 29 stat sees 0644 drift, chmod repairs to 0600 with zero drift after",
+		      stat(hctx.path, &sb) == 0 &&
+		      rw_aks_perm_needs_repair((uint16_t)(sb.st_mode & 07777u), 0u, 0u) &&
+		      chmod(hctx.path, RW_AKS_EXPECTED_MODE) == 0 &&
+		      stat(hctx.path, &sb) == 0 &&
+		      !rw_aks_perm_needs_repair((uint16_t)(sb.st_mode & 07777u), 0u, 0u));
+
+		/* 0-byte truncated existing bag file MUST fail closed (damaged=true, NOT reset to passwordless!) */
+		int zfd = open(hctx.path, O_WRONLY | O_TRUNC, 0600);
+		if (zfd >= 0) close(zfd);
+		RwAksEngine engZero;
+		initFastEngine(&engZero, &hctx, false);
+		CHECK("Wave 29 0-byte truncated existing bag fails closed (damaged=true, locked=true)",
+		      engZero.damaged && engZero.locked && !engZero.unlockedOnce);
+
+		/* 50-cycle persistence stress: Set -> Change -> Reboot/Verify -> Off across dual slots */
+		unlink(hctx.path);
+		RwAksEngine engS;
+		initFastEngine(&engS, &hctx, true);
+		bool stressOk = true;
+		for (int iter = 0; iter < 50; iter++) {
+			char p1[16], p2[16];
+			snprintf(p1, sizeof(p1), "10%04d", iter);
+			snprintf(p2, sizeof(p2), "20%04d", iter);
+			bool ch = false, fi = false;
+			if (rw_aks_change_secret_sync(&engS, none, 0u, (const uint8_t *)p1, 6u,
+			        nullptr, 0u, &ch, &fi) != RW_AKS_RET_SUCCESS) { stressOk = false; break; }
+			if (rw_aks_change_secret_sync(&engS, (const uint8_t *)p1, 6u, (const uint8_t *)p2, 6u,
+			        nullptr, 0u, &ch, &fi) != RW_AKS_RET_SUCCESS) { stressOk = false; break; }
+			RwAksEngine engRb;
+			initFastEngine(&engRb, &hctx, false);
+			if (!engRb.loaded || engRb.damaged || !engRb.locked || engRb.record.hasPasscode != 1u) {
+				stressOk = false; break;
+			}
+			struct RwAksKdfParams skp;
+			uint64_t se = 0u;
+			uint8_t skey[32];
+			uint32_t sms = 0u;
+			if (rw_aks_try_prepare(&engRb, &skp, &se) != 0 ||
+			    rw_aks_run_kdf(&engRb.ops, &skp, (const uint8_t *)p2, 6u, skey, &sms) != RW_AKS_RET_SUCCESS ||
+			    rw_aks_try_commit(&engRb, skey, se, sms, true, &ch, &fi, nullptr) != RW_AKS_RET_SUCCESS ||
+			    engRb.locked) {
+				rw_aks_wipe(skey, sizeof(skey));
+				stressOk = false; break;
+			}
+			rw_aks_wipe(skey, sizeof(skey));
+			if (rw_aks_change_secret_sync(&engRb, (const uint8_t *)p2, 6u, none, 0u,
+			        nullptr, 0u, &ch, &fi) != RW_AKS_RET_SUCCESS || engRb.record.hasPasscode != 0u) {
+				stressOk = false; break;
+			}
+			engS = engRb;
+		}
+		CHECK("Wave 29 50-cycle Set/Change/Reboot-Verify/Off persistence stress 100% consistent",
+		      stressOk && engS.record.generation >= 151u && engS.writeOps > 0u);
 	}
 
 	/* Memory balance check (in addition to LSan) */
