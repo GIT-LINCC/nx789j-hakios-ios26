@@ -335,6 +335,37 @@ def parse_cpu_stats(line: str) -> dict[str, Any]:
         out["qlt"] = _parse_int(kv["qlt"], "qlt")
     if "gslp" in kv:
         out["gslp_ms"] = _parse_int(kv["gslp"], "gslp")
+    for k in ("c0_fb", "c0_c4", "c0_cl5", "c0_sgi", "c0_tmr", "c0_stray"):
+        if k in kv:
+            out[k] = _parse_int(kv[k], k)
+    if "cl5_bo" in kv:
+        bl, bt = _parse_slash_pair(kv["cl5_bo"], "cl5_bo")
+        out["cl5_bo_lvl"] = bl
+        out["cl5_bo_trips"] = bt
+    if "td_ign" in kv:
+        out["td_ign"] = _parse_int(kv["td_ign"], "td_ign")
+    if "cl5_inh" in kv:
+        ia, ik = _parse_slash_pair(kv["cl5_inh"], "cl5_inh")
+        out["cl5_inh_active"] = ia
+        out["cl5_inh_skips"] = ik
+    if "pr_damp" in kv:
+        out["pr_damp"] = _parse_int(kv["pr_damp"], "pr_damp")
+    if "dcl5_inh" in kv:
+        da, dt = _parse_slash_pair(kv["dcl5_inh"], "dcl5_inh")
+        out["dcl5_inh_active"] = da
+        out["dcl5_inh_trips"] = dt
+    if "tpress" in kv:
+        out["tpress"] = _parse_int(kv["tpress"], "tpress")
+    if "bcap" in kv:
+        out["bcap"] = _parse_int(kv["bcap"], "bcap")
+    if "ddr_st" in kv:
+        out["ddr_st"] = _parse_int(kv["ddr_st"], "ddr_st")
+    if "cl5_d01" in kv:
+        d0, d1 = _parse_slash_pair(kv["cl5_d01"], "cl5_d01")
+        out["cl5_den_c0"] = d0
+        out["cl5_den_c1"] = d1
+    if "cl5_mb" in kv:
+        out["cl5_mb"] = _parse_int(kv["cl5_mb"], "cl5_mb")
     return out
 
 
@@ -385,7 +416,7 @@ def parse_touch_power(line: str) -> dict[str, Any]:
 
 
 def parse_ufs_power(line: str) -> dict[str, Any]:
-    """Verbatim parser for hw.nx789j_ufs_power (redwood_ufshc.c:1149-1161)."""
+    """Verbatim parser for hw.nx789j_ufs_power (redwood_ufshc.c, incl. Wave 22/24/26 optional fields)."""
     s = line.strip()
     if "enabled=" in s and "axi_mhz=" in s:
         s = s[s.index("enabled="):]
@@ -394,7 +425,17 @@ def parse_ufs_power(line: str) -> dict[str, Any]:
     missing = [k for k in req if k not in kv]
     if missing:
         raise ValueError(f"hw.nx789j_ufs_power missing keys: {missing}")
-    return {k: _parse_int(kv[k], k) for k in req}
+    out = {k: _parse_int(kv[k], k) for k in req}
+    opt_keys = (
+        "scaled", "scale_dn", "scale_up", "scale_err", "io_err_latch",
+        "cap_ah8", "ah8_en", "ahit", "ah8_cfg", "hwcg",
+        "dark_hold_ms", "hold_defer", "eff_hold_ms", "thrash_ext",
+        "bw_ms", "ah8_ref",
+    )
+    for k in opt_keys:
+        if k in kv:
+            out[k] = _parse_int(kv[k], k)
+    return out
 
 
 def parse_sysopt_health(line: str) -> dict[str, Any]:
@@ -638,6 +679,54 @@ def verify_snapshot(
                 f"btherm_en={cpu['btherm_en']} soc={cpu['soc_dc']/10:.1f}C "
                 f"gpu={cpu['gpu_dc']/10:.1f}C batt={cpu['batt_dc']/10:.1f}C",
             )
+            if any(k in cpu for k in ("dcl5_inh_active", "tpress", "bcap")):
+                dcl5_ok = (
+                    (cpu["dcl5_inh_active"] in (0, 1) and cpu["dcl5_inh_trips"] >= 0)
+                    if "dcl5_inh_active" in cpu else True
+                )
+                tpress_ok = (0 <= cpu["tpress"] <= 3) if "tpress" in cpu else True
+                bcap_ok = (cpu["bcap"] >= 0) if "bcap" in cpu else True
+                add_check(
+                    "cpu_w25_thermal_dcl5_valid",
+                    dcl5_ok and tpress_ok and bcap_ok,
+                    f"dcl5_inh={cpu.get('dcl5_inh_active', '-')}/{cpu.get('dcl5_inh_trips', '-')} "
+                    f"tpress={cpu.get('tpress', '-')} bcap={cpu.get('bcap', '-')}",
+                )
+            if "ddr_st" in cpu:
+                add_check(
+                    "cpu_w26_ddr_smooth_valid",
+                    cpu["ddr_st"] >= 0 and 0x200 <= cpu["ddr_ib"] <= 0x4000,
+                    f"ddr_st={cpu['ddr_st']} ddr_ib={cpu['ddr_ib']:#x}",
+                )
+            if "cl5_den_c0" in cpu or "cl5_mb" in cpu:
+                d0 = cpu.get("cl5_den_c0", 0)
+                d1 = cpu.get("cl5_den_c1", 0)
+                mb = cpu.get("cl5_mb", 0)
+                split_ok = d0 >= 0 and d1 >= 0 and (d0 + d1) <= cpu["cl5_den"] and mb >= 0
+                add_check(
+                    "cpu_w27_cl5_micro_backoff_valid",
+                    split_ok,
+                    f"cl5_d01={d0}/{d1} cl5_den={cpu['cl5_den']} cl5_mb={mb}",
+                )
+            if all(k in cpu for k in ("c0_c4", "c0_cl5", "c0_sgi", "c0_tmr", "c0_stray")):
+                c0_entries = cpu["c0_c4"] + cpu["c0_cl5"]
+                c0_wakes = cpu["c0_sgi"] + cpu["c0_tmr"]
+                c0_fb = cpu.get("c0_fb", 0)
+                c0_ok = (
+                    cpu["c0_stray"] == 0
+                    and c0_fb == 0
+                    and cpu["c0_c4"] >= 0
+                    and cpu["c0_cl5"] >= 0
+                    and cpu["c0_sgi"] >= 0
+                    and cpu["c0_tmr"] >= 0
+                    and (c0_entries == 0 or c0_wakes > 0)
+                )
+                add_check(
+                    "psci_core0_wake_conservation",
+                    c0_ok,
+                    f"c0_fb={c0_fb} c0_c4={cpu['c0_c4']} c0_cl5={cpu['c0_cl5']} c0_sgi={cpu['c0_sgi']} "
+                    f"c0_tmr={cpu['c0_tmr']} c0_stray={cpu['c0_stray']}",
+                )
         except ValueError as exc:
             add_check("cpu_stats_parse", False, str(exc))
     else:
@@ -745,6 +834,30 @@ def verify_snapshot(
                 up_ok,
                 f"enabled={up['enabled']} axi_mhz={up['axi_mhz']} cx={up['cx']} mx={up['mx']}",
             )
+            if any(k in up for k in ("scale_err", "io_err_latch", "ah8_en", "hwcg", "bw_ms", "ah8_ref")):
+                se = up.get("scale_err", 0)
+                ioe = up.get("io_err_latch", 0)
+                ah8_en = up.get("ah8_en", 0)
+                hwcg = up.get("hwcg", None)
+                bw_ms = up.get("bw_ms", None)
+                ah8_ref = up.get("ah8_ref", None)
+                eff_hold = up.get("eff_hold_ms", None)
+                w26_ok = (
+                    se == 0
+                    and ioe == 0
+                    and (not (ah8_en != 0 and hwcg is not None and hwcg != 0x7))
+                    and (50 <= bw_ms <= 300 if bw_ms is not None else True)
+                    and (ah8_ref >= 0 and (ah8_en != 0 or ah8_ref == 0) if ah8_ref is not None else True)
+                    and (0 <= eff_hold <= 5000 if eff_hold is not None else True)
+                )
+                add_check(
+                    "ufs_w26_ah8_bw_safe",
+                    w26_ok,
+                    f"scale_err={se} io_err_latch={ioe} ah8_en={ah8_en} "
+                    f"hwcg={f'{hwcg:#x}' if hwcg is not None else '-'} "
+                    f"bw_ms={bw_ms if bw_ms is not None else '-'} "
+                    f"ah8_ref={ah8_ref if ah8_ref is not None else '-'}",
+                )
         except ValueError as exc:
             add_check("ufs_power_parse", False, str(exc))
 
@@ -1177,6 +1290,22 @@ def verify_serial_log(
     if ufs_var_m is not None:
         ufs_var_info = {"size_mb": int(ufs_var_m.group(1)), "upper_gib": ufs_var_m.group(2)}
 
+    # Wave 27: cold-boot swapfile ENOENT (2) one-shot audit (VM_PAGER_COMPRESSOR_NO_SWAP)
+    swap_open_re = re.compile(r"Failed to open swap file\s+(\d+)")
+    swap_open_errnos = [int(m.group(1)) for ln in lines if (m := swap_open_re.search(ln)) is not None]
+    swap_low_hits = [ln.strip() for ln in lines if "low swap: failed to create swapfile" in ln]
+    swap_ok = (
+        len(swap_open_errnos) <= 1
+        and len(swap_low_hits) <= 1
+        and all(err == 2 for err in swap_open_errnos)
+    )
+    add_check(
+        "serial_swap_init_no_retry_storm",
+        swap_ok,
+        f"swap_open_fails={len(swap_open_errnos)} errnos={swap_open_errnos} low_swap={len(swap_low_hits)} "
+        "(<=1 cold-boot ENOENT(2) under NO_SWAP allowed; 0 runtime retries)",
+    )
+
     failed = [c for c in checks if not c["ok"]]
     passed_cnt = len(checks) - len(failed)
     out_serial: dict[str, Any] = {
@@ -1197,6 +1326,11 @@ def verify_serial_log(
         "failed_codes": [c["code"] for c in failed],
         "failures": [f"{c['code']}: {c['detail']}" for c in failed],
         "checks": checks,
+        "swap_init_audit": {
+            "open_fails": len(swap_open_errnos),
+            "errnos": swap_open_errnos,
+            "low_swap_lines": len(swap_low_hits),
+        },
     }
     if ufs_var_info:
         out_serial["ufs_var"] = ufs_var_info
@@ -1666,6 +1800,33 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
     )
     out["v58w14_live_verbatim_com7"] = (w14_com7, True, None)
 
+    # Positive 9: Wave 25/26/27 bright snapshot (dcl5_inh, tpress, bcap, ddr_st, cl5_d01, cl5_mb, bw_ms, ah8_ref)
+    w26_bright = _base_healthy_snapshot()
+    w26_bright["hw.nx789j_cpu_stats"] = (
+        HEALTHY_CPU_BRIGHT
+        + " gslp=100 cl5_bo=0/1 td_ign=0 cl5_inh=0/12 pr_damp=3 dcl5_inh=0/2 tpress=0 bcap=14 ddr_st=24 cl5_d01=4/8 cl5_mb=6"
+    )
+    w26_bright["hw.nx789j_ufs_power"] = (
+        HEALTHY_UFS_POWER
+        + " scaled=0 scale_dn=0 scale_up=0 scale_err=0 io_err_latch=0 cap_ah8=1 ah8_en=0 ahit=0x0 ah8_cfg=0x1800 hwcg=0x0"
+        + " dark_hold_ms=300 hold_defer=0 eff_hold_ms=300 thrash_ext=0 bw_ms=100 ah8_ref=0"
+    )
+    out["v58w26_live_bright"] = (w26_bright, True, None)
+
+    # Positive 10: Wave 25/26/27 dark standby snapshot
+    w26_dark = _base_healthy_snapshot()
+    w26_dark["hw.nx789j_cpu_stats"] = (
+        HEALTHY_CPU_DARK
+        + " gslp=2000 cl5_bo=0/2 td_ign=1 cl5_inh=0/12 pr_damp=3 dcl5_inh=1/4 tpress=0 bcap=14 ddr_st=31 cl5_d01=7/12 cl5_mb=15"
+    )
+    w26_dark["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("pflags=0", "pflags=2")
+    w26_dark["hw.nx789j_ufs_power"] = (
+        "enabled=1 axi_mhz=201 unipro_mhz=201 ice_mhz=201 corner=128 cx=1 mx=1 bw_on=0 bw_ons=62 bw_offs=62"
+        + " scaled=1 scale_dn=4 scale_up=3 scale_err=0 io_err_latch=0 cap_ah8=1 ah8_en=0 ahit=0x0 ah8_cfg=0x1800 hwcg=0x0"
+        + " dark_hold_ms=300 hold_defer=18 eff_hold_ms=600 thrash_ext=2 bw_ms=50 ah8_ref=0"
+    )
+    out["v58w26_live_dark"] = (w26_dark, True, None)
+
     # Negative 1: cmdline > 1023 B hard cap
     f1 = _base_healthy_snapshot()
     f1["kern.bootargs"] = HEALTHY_V58W8_CMDLINE + " " + " ".join(f"pad{i}=1234567890" for i in range(45))
@@ -1742,6 +1903,41 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
     f14["hw.ncpu"] = "7"
     f14["hw.activecpu"] = "6"
     out["neg_activecpu_drop"] = (f14, False, "cpu_all_active_online")
+
+    # Negative 15: Wave 25 thermal pressure critical runaway (tpress=4)
+    f15 = dict(w26_bright)
+    f15["hw.nx789j_cpu_stats"] = w26_bright["hw.nx789j_cpu_stats"].replace("tpress=0", "tpress=4")
+    out["neg_w25_tpress_critical"] = (f15, False, "cpu_w25_thermal_dcl5_valid")
+
+    # Negative 16: Wave 25 malformed dcl5_inh active flag (>1)
+    f16 = dict(w26_dark)
+    f16["hw.nx789j_cpu_stats"] = w26_dark["hw.nx789j_cpu_stats"].replace("dcl5_inh=1/4", "dcl5_inh=3/4")
+    out["neg_w25_dcl5_inh_oob"] = (f16, False, "cpu_w25_thermal_dcl5_valid")
+
+    # Negative 17: Wave 26 SM8750 AH8 enabled with HWCG off (hwcg=0x0)
+    f17 = dict(w26_dark)
+    f17["hw.nx789j_ufs_power"] = w26_dark["hw.nx789j_ufs_power"].replace("ah8_en=0", "ah8_en=1")
+    out["neg_w26_ufs_ah8_hwcg_unsafe"] = (f17, False, "ufs_w26_ah8_bw_safe")
+
+    # Negative 18: Wave 26 UFS scale_err non-zero latch
+    f18 = dict(w26_dark)
+    f18["hw.nx789j_ufs_power"] = w26_dark["hw.nx789j_ufs_power"].replace("scale_err=0", "scale_err=1")
+    out["neg_w26_ufs_scale_err"] = (f18, False, "ufs_w26_ah8_bw_safe")
+
+    # Negative 19: Wave 26 UFS adaptive BW gating out of safe [50..300] ms bounds
+    f19 = dict(w26_bright)
+    f19["hw.nx789j_ufs_power"] = w26_bright["hw.nx789j_ufs_power"].replace("bw_ms=100", "bw_ms=999")
+    out["neg_w26_ufs_bw_ms_oob"] = (f19, False, "ufs_w26_ah8_bw_safe")
+
+    # Negative 20: Wave 27 per-cluster DENIED split exceeds total cl5_den
+    f20 = dict(w26_bright)
+    f20["hw.nx789j_cpu_stats"] = w26_bright["hw.nx789j_cpu_stats"].replace("cl5_d01=4/8", "cl5_d01=800/800")
+    out["neg_w27_cl5_den_split_mismatch"] = (f20, False, "cpu_w27_cl5_micro_backoff_valid")
+
+    # Negative 21: Wave 27 Core-0 stray IRQ non-zero
+    f21 = dict(w26_dark)
+    f21["hw.nx789j_cpu_stats"] = w26_dark["hw.nx789j_cpu_stats"].replace("c0_stray=0", "c0_stray=3")
+    out["neg_w27_core0_stray_irq"] = (f21, False, "psci_core0_wake_conservation")
 
     return out
 
@@ -1972,6 +2168,25 @@ def build_serial_offline_fixtures() -> dict[str, tuple[str, bool, str | None]]:
         HEALTHY_SERIAL_V58W11_LIVE.replace("online cpu mask 0x7f (7 configured)", "online cpu mask 0x3f (7 configured)"),
         False,
         "serial_all_cpus_online",
+    )
+    out["serial_v58w17b_swap_oneshot"] = (
+        HEALTHY_SERIAL_V58W14_LIVE
+        + "VM Swap Subsystem is ON\nFailed to open swap file 2\nlow swap: failed to create swapfile\n",
+        True,
+        None,
+    )
+    out["serial_neg_swap_retry_storm"] = (
+        HEALTHY_SERIAL_V58W14_LIVE
+        + "Failed to open swap file 2\nlow swap: failed to create swapfile\n"
+        + "Failed to open swap file 2\nlow swap: failed to create swapfile\n",
+        False,
+        "serial_swap_init_no_retry_storm",
+    )
+    out["serial_neg_swap_eio"] = (
+        HEALTHY_SERIAL_V58W14_LIVE
+        + "Failed to open swap file 5\nlow swap: failed to create swapfile\n",
+        False,
+        "serial_swap_init_no_retry_storm",
     )
     return out
 

@@ -3811,9 +3811,14 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	}
 	if (len > 0 && (size_t)len < sizeof(buf) - 1u) {
 		extern uint64_t psci_smp_cl5_busy_skips(void) __attribute__((weak));
+		extern void psci_smp_w27_stats(uint64_t *c0_den, uint64_t *c1_den, uint64_t *mb_skips) __attribute__((weak));
 		uint64_t cl5_bsk = (psci_smp_cl5_busy_skips != NULL) ? psci_smp_cl5_busy_skips() : 0ull;
+		uint64_t cl5_d0 = 0ull, cl5_d1 = 0ull, cl5_mb = 0ull;
+		if (psci_smp_w27_stats != NULL) {
+			psci_smp_w27_stats(&cl5_d0, &cl5_d1, &cl5_mb);
+		}
 		int extra4 = snprintf(buf + len, sizeof(buf) - (size_t)len,
-		    " cl5_bo=%u/%llu td_ign=%llu cl5_inh=%u/%llu pr_damp=%llu dcl5_inh=%u/%llu tpress=%d bcap=%llu ddr_st=%llu",
+		    " cl5_bo=%u/%llu td_ign=%llu cl5_inh=%u/%llu pr_damp=%llu dcl5_inh=%u/%llu tpress=%d bcap=%llu ddr_st=%llu cl5_d01=%llu/%llu cl5_mb=%llu",
 		    g_stat_cl5_backoff_lvl,
 		    (unsigned long long)__atomic_load_n(&g_stat_cl5_backoff_trips, __ATOMIC_RELAXED),
 		    (unsigned long long)__atomic_load_n(&g_stat_touch_dark_ignored, __ATOMIC_RELAXED),
@@ -3823,7 +3828,8 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 		    (unsigned long long)__atomic_load_n(&g_stat_dark_cl5_trips, __ATOMIC_RELAXED),
 		    g_thermal_pressure,
 		    (unsigned long long)__atomic_load_n(&g_stat_boot_therm_caps, __ATOMIC_RELAXED),
-		    (unsigned long long)__atomic_load_n(&g_stat_ddr_steps, __ATOMIC_RELAXED));
+		    (unsigned long long)__atomic_load_n(&g_stat_ddr_steps, __ATOMIC_RELAXED),
+		    (unsigned long long)cl5_d0, (unsigned long long)cl5_d1, (unsigned long long)cl5_mb);
 		if (extra4 > 0) {
 			len += extra4;
 		}
