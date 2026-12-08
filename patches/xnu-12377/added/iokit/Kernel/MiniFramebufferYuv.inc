@@ -182,13 +182,76 @@ fbPrepareRect(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH,
 	return true;
 }
 
+static inline bool
+fbIsLayerUnscaledBgra(const struct fb_comp_layer * L)
+{
+	if (L->isYuv || L->isL10r) {
+		return false;
+	}
+	int64_t dw = (int64_t) L->px1 - L->px0;
+	int64_t dh = (int64_t) L->py1 - L->py0;
+	return dw == (int64_t) L->sw && dh == (int64_t) L->sh;
+}
+
+/* Stream one 1:1 unscaled BGRA row directly to device/WC panel memory with aligned 64-bit stores
+ * (zero rowBuf round-trip, zero sdiv, zero DC ZVA; maps 0x00000000 -> 0xff000000 for bit-exact parity). */
+static inline void
+fbStreamSingleUnscaledBgraRow(uint8_t * dstRow, const uint32_t * src, uint32_t dstW)
+{
+	if ((((uintptr_t) dstRow) & 7u) == 0u) {
+		volatile uint64_t * out64 = (volatile uint64_t *) dstRow;
+		uint32_t pairs = dstW / 2u;
+
+		for (uint32_t i = 0; i < pairs; i++) {
+			uint32_t p0 = src[i * 2u];
+			uint32_t p1 = src[i * 2u + 1u];
+			if (p0 == 0u) {
+				p0 = 0xff000000u;
+			}
+			if (p1 == 0u) {
+				p1 = 0xff000000u;
+			}
+			out64[i] = (uint64_t) p0 | ((uint64_t) p1 << 32);
+		}
+		if ((dstW & 1u) != 0u) {
+			uint32_t p = src[dstW - 1u];
+			((volatile uint32_t *) dstRow)[dstW - 1u] = (p == 0u) ? 0xff000000u : p;
+		}
+	} else {
+		volatile uint32_t * out32 = (volatile uint32_t *) dstRow;
+		for (uint32_t x = 0; x < dstW; x++) {
+			uint32_t p = src[x];
+			out32[x] = (p == 0u) ? 0xff000000u : p;
+		}
+	}
+}
+
 /* Composite one full scanline y into cached rowBuf[0..dstW-1] from back-to-front layers[0..count-1]. */
 static void
 fbCompositeRow(uint32_t * rowBuf, uint32_t dstW, int32_t y,
     const struct fb_comp_layer * layers, unsigned count)
 {
-	for (uint32_t x = 0; x < dstW; x++) {
-		rowBuf[x] = 0xff000000u;
+	/* Skip initial black pre-fill when the first active layer on this row is a full-width 1:1 BGRA layer. */
+	bool skipPrefill = false;
+	for (unsigned i = 0; i < count; i++) {
+		const struct fb_comp_layer * L = &layers[i];
+		if (!L->active || y < L->cy0 || y >= L->cy1) {
+			continue;
+		}
+		if (fbIsLayerUnscaledBgra(L) && L->cx0 == 0 && L->cx1 == (int32_t) dstW) {
+			int64_t sy64 = (int64_t) L->sy + ((int64_t) y - L->py0);
+			int64_t sx64 = (int64_t) L->sx + ((int64_t) L->cx0 - L->px0);
+			if (sy64 >= 0 && (uint64_t) sy64 < L->bgraH &&
+			    sx64 >= 0 && (uint64_t) sx64 + dstW <= L->bgraW) {
+				skipPrefill = true;
+			}
+		}
+		break;
+	}
+	if (!skipPrefill) {
+		for (uint32_t x = 0; x < dstW; x++) {
+			rowBuf[x] = 0xff000000u;
+		}
 	}
 	bool hasPixel = false;
 	for (unsigned i = 0; i < count; i++) {
@@ -230,6 +293,58 @@ fbCompositeRow(uint32_t * rowBuf, uint32_t dstW, int32_t y,
 				}
 			}
 			hasPixel = true;
+		} else if (fbIsLayerUnscaledBgra(L)) {
+			/* 1:1 unscaled BGRA fast path: zero per-pixel 64-bit sdiv, bit-exact parity with generic path. */
+			int64_t sy64 = (int64_t) L->sy + ((int64_t) y - L->py0);
+			int64_t sx64 = (int64_t) L->sx + ((int64_t) L->cx0 - L->px0);
+			uint32_t n = (uint32_t) (L->cx1 - L->cx0);
+			if (sy64 >= 0 && (uint64_t) sy64 < L->bgraH &&
+			    sx64 >= 0 && (uint64_t) sx64 + n <= L->bgraW) {
+				const uint32_t * src = (const uint32_t *) (L->bgraBase + (size_t) sy64 * L->bgraBPR) + (uint32_t) sx64;
+				uint32_t * dst = rowBuf + L->cx0;
+
+				if (!hasPixel) {
+					if (skipPrefill && L->cx0 == 0 && L->cx1 == (int32_t) dstW) {
+						for (uint32_t k = 0; k < n; k++) {
+							uint32_t sp = src[k];
+							dst[k] = (sp == 0u) ? 0xff000000u : sp;
+						}
+					} else {
+						for (uint32_t k = 0; k < n; k++) {
+							uint32_t sp = src[k];
+							if (sp != 0u) {
+								dst[k] = sp;
+							}
+						}
+					}
+				} else {
+					for (uint32_t k = 0; k < n; k++) {
+						uint32_t sp = src[k];
+						if (sp == 0u) {
+							continue;
+						}
+						uint32_t sa = sp >> 24;
+						dst[k] = (sa == 255u) ? sp : fbBlendPremulSrcOver(dst[k], sp);
+					}
+				}
+				hasPixel = true;
+				continue;
+			}
+			/* Defensive fallback if layer struct was manually constructed with out-of-range coords. */
+			uint32_t syRow = (uint32_t) (L->sy + (int64_t) (y - L->py0) * L->sh / dh);
+			if (syRow >= L->bgraH) syRow = L->bgraH - 1u;
+			const uint32_t * from = (const uint32_t *) (L->bgraBase + (size_t) syRow * L->bgraBPR);
+			for (int32_t x = L->cx0; x < L->cx1; x++) {
+				uint32_t sxCol = (uint32_t) (L->sx + (int64_t) (x - L->px0) * L->sw / dw);
+				if (sxCol >= L->bgraW) sxCol = L->bgraW - 1u;
+				uint32_t sp = from[sxCol];
+				if (sp == 0u) {
+					continue;
+				}
+				uint32_t sa = sp >> 24;
+				rowBuf[x] = (!hasPixel || sa == 255u) ? sp : fbBlendPremulSrcOver(rowBuf[x], sp);
+			}
+			hasPixel = true;
 		} else {
 			uint32_t syRow = (uint32_t) (L->sy + (int64_t) (y - L->py0) * L->sh / dh);
 			if (syRow >= L->bgraH) syRow = L->bgraH - 1u;
@@ -260,15 +375,56 @@ fbCompositeRow(uint32_t * rowBuf, uint32_t dstW, int32_t y,
 static inline void
 fbStreamRowToPanel(uint8_t * dstRow, const uint32_t * rowBuf, uint32_t dstW)
 {
-	volatile uint64_t * out64 = (volatile uint64_t *) dstRow;
-	const uint64_t * in64 = (const uint64_t *) rowBuf;
-	uint32_t pairs = dstW / 2u;
+	if ((((uintptr_t) dstRow) & 7u) == 0u && (((uintptr_t) rowBuf) & 7u) == 0u) {
+		volatile uint64_t * out64 = (volatile uint64_t *) dstRow;
+		const uint64_t * in64 = (const uint64_t *) rowBuf;
+		uint32_t pairs = dstW / 2u;
 
-	for (uint32_t i = 0; i < pairs; i++) {
-		out64[i] = in64[i];
+		for (uint32_t i = 0; i < pairs; i++) {
+			out64[i] = in64[i];
+		}
+		if ((dstW & 1u) != 0) {
+			((volatile uint32_t *) dstRow)[dstW - 1u] = rowBuf[dstW - 1u];
+		}
+	} else {
+		volatile uint32_t * out32 = (volatile uint32_t *) dstRow;
+		for (uint32_t x = 0; x < dstW; x++) {
+			out32[x] = rowBuf[x];
+		}
 	}
-	if ((dstW & 1u) != 0) {
-		((volatile uint32_t *) dstRow)[dstW - 1u] = rowBuf[dstW - 1u];
+}
+
+/* Composite panel scanline range [y0, y1) — supports multi-threaded helper striping and single-covering-row fast path. */
+static void
+fbCompositeLayersRange(uint8_t * dstBase, uint32_t dstW, uint32_t y0, uint32_t y1, uint32_t dstRowBytes,
+    uint32_t * rowBuf, const struct fb_comp_layer * layers, unsigned count)
+{
+	for (uint32_t y = y0; y < y1; y++) {
+		int32_t yi = (int32_t) y;
+		unsigned activeOnRow = 0u;
+		unsigned singleIdx = 0u;
+
+		for (unsigned i = 0; i < count; i++) {
+			if (layers[i].active && yi >= layers[i].cy0 && yi < layers[i].cy1) {
+				activeOnRow++;
+				singleIdx = i;
+			}
+		}
+		if (activeOnRow == 1u) {
+			const struct fb_comp_layer * L = &layers[singleIdx];
+			if (fbIsLayerUnscaledBgra(L) && L->cx0 == 0 && L->cx1 == (int32_t) dstW) {
+				int64_t sy64 = (int64_t) L->sy + ((int64_t) yi - L->py0);
+				int64_t sx64 = (int64_t) L->sx + ((int64_t) L->cx0 - L->px0);
+				if (sy64 >= 0 && (uint64_t) sy64 < L->bgraH &&
+				    sx64 >= 0 && (uint64_t) sx64 + dstW <= L->bgraW) {
+					const uint32_t * src = (const uint32_t *) (L->bgraBase + (size_t) sy64 * L->bgraBPR) + (uint32_t) sx64;
+					fbStreamSingleUnscaledBgraRow(dstBase + (size_t) y * dstRowBytes, src, dstW);
+					continue;
+				}
+			}
+		}
+		fbCompositeRow(rowBuf, dstW, yi, layers, count);
+		fbStreamRowToPanel(dstBase + (size_t) y * dstRowBytes, rowBuf, dstW);
 	}
 }
 
@@ -281,10 +437,7 @@ fbCompositeLayersFrame(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t
 	    dstRowBytes < dstW * 4u || layers == NULL || count == 0) {
 		return false;
 	}
-	for (uint32_t y = 0; y < dstH; y++) {
-		fbCompositeRow(rowBuf, dstW, (int32_t) y, layers, count);
-		fbStreamRowToPanel(dstBase + (size_t) y * dstRowBytes, rowBuf, dstW);
-	}
+	fbCompositeLayersRange(dstBase, dstW, 0u, dstH, dstRowBytes, rowBuf, layers, count);
 	return true;
 }
 
@@ -384,11 +537,15 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 	*layersOut = layers;
 
 	if (layers == 0) {
-		if ((set & 1) && fGraphics) {
+		bzero(fFlushed, sizeof(fFlushed));
+		if ((set & 0xfu) && fGraphics) {
 			for (uint32_t y = 0; y < fPanelHeight; y++) {
 				volatile uint64_t * row = (volatile uint64_t *) (fBase + (size_t) y * fRowBytes);
 				for (uint32_t x = 0; x < fPanelWidth / 2; x++) {
 					row[x] = 0;
+				}
+				if ((fPanelWidth & 1u) != 0u) {
+					((volatile uint32_t *) (fBase + (size_t) y * fRowBytes))[fPanelWidth - 1u] = 0;
 				}
 			}
 		}
@@ -397,7 +554,8 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 
 	/* Fast path: single 32-bit BGRA layer uses existing multi-threaded drawLayer(). */
 	if (activeCount == 1u && singleIdx >= 0 && surfaces[singleIdx] != NULL &&
-	    surfaces[singleIdx]->info.bytesPerElement == 4 && surfaces[singleIdx]->info.planeCount == 0) {
+	    surfaces[singleIdx]->info.bytesPerElement == 4 && surfaces[singleIdx]->info.planeCount == 0 &&
+	    surfaces[singleIdx]->info.pixelFormat != FOURCC('l', '1', '0', 'r')) {
 		MiniIOSurface * s = surfaces[singleIdx];
 		int32_t src[4], dst[4];
 		memcpy(src, swap + SWAP_SOURCE((unsigned) singleIdx), sizeof(src));
@@ -410,14 +568,27 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 			    (int)(s->info.pixelFormat >> 8 & 0xff), (int)(s->info.pixelFormat & 0xff),
 			    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], set);
 		}
+		uint32_t d = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
+		if (d != 0u) {
+			uint32_t d0 = __atomic_load_n(&s->drawnOn[0], __ATOMIC_ACQUIRE);
+			uint32_t d1 = __atomic_load_n(&s->drawnOn[1], __ATOMIC_ACQUIRE);
+			if (fb_should_flush_layer_w33(fFlushed[singleIdx].sid, fFlushed[singleIdx].drawn,
+			    fFlushed[singleIdx].drawnOn[0], fFlushed[singleIdx].drawnOn[1], s->sid, d, d0, d1)) {
+				MiniIOSurfaceFlushPixels(s);
+				if ((fLayerDrawnOkMask & (1u << (unsigned) singleIdx)) != 0u) {
+					fFlushed[singleIdx].sid = s->sid;
+					fFlushed[singleIdx].drawn = d;
+					fFlushed[singleIdx].drawnOn[0] = d0;
+					fFlushed[singleIdx].drawnOn[1] = d1;
+				}
+			}
+		}
 		if (!fGraphics) {
 			fGraphics = true;
 			PE_initialize_console(NULL, kPEGraphicsMode);
 		}
 		drawLayer(s, src, dst);
-		if (singleIdx == 0) {
-			*recordedOut = s;
-		}
+		*recordedOut = s;
 		return;
 	}
 
@@ -429,6 +600,7 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 	for (int layer = SWAP_LAYERS - 1; layer >= 0; layer--) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE((unsigned) layer));
 		if (sid == 0) {
+			bzero(&fFlushed[layer], sizeof(fFlushed[layer]));
 			continue;
 		}
 		MiniIOSurface * s = surfaces[layer];
@@ -459,8 +631,20 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 
 		struct fb_comp_layer * L = &comp[ncomp];
 		if (fbValidateYuv420Surface(s, &L->yuv)) {
-			if (s->drawn != 0) {
-				MiniIOSurfaceFlushPixels(s);
+			uint32_t d = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
+			if (d != 0u) {
+				uint32_t d0 = __atomic_load_n(&s->drawnOn[0], __ATOMIC_ACQUIRE);
+				uint32_t d1 = __atomic_load_n(&s->drawnOn[1], __ATOMIC_ACQUIRE);
+				if (fb_should_flush_layer_w33(fFlushed[layer].sid, fFlushed[layer].drawn,
+				    fFlushed[layer].drawnOn[0], fFlushed[layer].drawnOn[1], s->sid, d, d0, d1)) {
+					MiniIOSurfaceFlushPixels(s);
+					if ((fLayerDrawnOkMask & (1u << (unsigned) layer)) != 0u) {
+						fFlushed[layer].sid = s->sid;
+						fFlushed[layer].drawn = d;
+						fFlushed[layer].drawnOn[0] = d0;
+						fFlushed[layer].drawnOn[1] = d1;
+					}
+				}
 			}
 			if (fbPrepareRect(L->yuv.yW, L->yuv.yH, fPanelWidth, fPanelHeight,
 			    src[0], src[1], src[2], src[3], px0, py0, px1, py1, L)) {
@@ -484,8 +668,20 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 			    (uint64_t) (s->info.height > 0 ? s->info.height - 1u : 0u) * s->info.bytesPerRow +
 			    (uint64_t) s->info.width * 4u;
 			if (s->info.width != 0 && s->info.height != 0 && srcEnd <= s->info.allocSize) {
-				if (s->drawn != 0) {
-					MiniIOSurfaceFlushPixels(s);
+				uint32_t d = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
+				if (d != 0u) {
+					uint32_t d0 = __atomic_load_n(&s->drawnOn[0], __ATOMIC_ACQUIRE);
+					uint32_t d1 = __atomic_load_n(&s->drawnOn[1], __ATOMIC_ACQUIRE);
+					if (fb_should_flush_layer_w33(fFlushed[layer].sid, fFlushed[layer].drawn,
+					    fFlushed[layer].drawnOn[0], fFlushed[layer].drawnOn[1], s->sid, d, d0, d1)) {
+						MiniIOSurfaceFlushPixels(s);
+						if ((fLayerDrawnOkMask & (1u << (unsigned) layer)) != 0u) {
+							fFlushed[layer].sid = s->sid;
+							fFlushed[layer].drawn = d;
+							fFlushed[layer].drawnOn[0] = d0;
+							fFlushed[layer].drawnOn[1] = d1;
+						}
+					}
 				}
 				if (fbPrepareRect(s->info.width, s->info.height, fPanelWidth, fPanelHeight,
 				    src[0], src[1], src[2], src[3], px0, py0, px1, py1, L)) {
@@ -512,7 +708,34 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 		fGraphics = true;
 		PE_initialize_console(NULL, kPEGraphicsMode);
 	}
-	fbCompositeLayersFrame(fBase, fPanelWidth, fPanelHeight, fRowBytes, fCompRow, comp, ncomp);
+	bool mtComp = (fThreads > 1 && fHelpersStarted + 1 >= fThreads);
+	for (unsigned i = 0; mtComp && i + 1 < fThreads; i++) {
+		if (i >= 7u || fHelperCompRow[i] == NULL) {
+			mtComp = false;
+		}
+	}
+	if (!mtComp) {
+		fbCompositeLayersFrame(fBase, fPanelWidth, fPanelHeight, fRowBytes, fCompRow, comp, ncomp);
+	} else {
+		RowJob cjob;
+
+		bzero(&cjob, sizeof(cjob));
+		cjob.scanout_mode = 3u;
+		cjob.comp_layers = comp;
+		cjob.comp_count = ncomp;
+		IOLockLock(fHelperLock);
+		fHelperJob = &cjob;
+		fHelpersBusy = fThreads - 1;
+		fHelperGeneration++;
+		IOLockWakeup(fHelperLock, &fHelperGeneration, false);
+		IOLockUnlock(fHelperLock);
+		compositeRows(&cjob, 0u, (uint32_t) ((uint64_t) fPanelHeight / fThreads), fCompRow);
+		IOLockLock(fHelperLock);
+		while (fHelpersBusy != 0) {
+			IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
+		}
+		IOLockUnlock(fHelperLock);
+	}
 }
 
 #endif /* !MINI_FB_YUV_HOST_TEST */

@@ -391,9 +391,169 @@ swapWord(const uint8_t * swap, unsigned offset)
 	return value;
 }
 
+static inline void
+writeSwapWord(uint8_t * swap, unsigned offset, uint32_t value)
+{
+	memcpy(swap + offset, &value, sizeof(value));
+}
+
+/* ---- Pure v58-w33 incremental multi-layer swap retention & scanout helpers (host-testable, FP_ARITH=0) ---- */
+/*
+ * Apple iOS 26 (23G90) IOMobileFramebufferSwapEnd is incremental:
+ *   - SWAP_LAYERS_SET (0x104) marks layers updated in this swap; SWAP_LAYERS_CLEARED (0x108) marks layers disabled.
+ *   - SwapSetLayer(NULL) sets both bits (bit in set & cleared); SwapSetLayer(surf) sets bit in set only.
+ *   - Layers omitted from both masks with sid == 0 MUST RETAIN their previously committed surface & rects,
+ *     otherwise an overlay-only update (e.g. SpringBoard Location popup pulsing blue dot on Layer 1) wipes
+ *     an underlying retained surface (e.g. MKMapView map on Layer 2) to solid black through the transparent cutout.
+ */
+enum fb_layer_action {
+	FB_LAYER_RETAIN = 0,
+	FB_LAYER_UPDATE = 1,
+	FB_LAYER_CLEAR  = 2,
+};
+
+struct fb_layer_geom {
+	uint32_t sid;
+	int32_t  src[4];
+	int32_t  dst[4];
+};
+
+static inline enum fb_layer_action
+fb_layer_state_decide(uint32_t set_mask, uint32_t cleared_mask, uint32_t sid, unsigned layer)
+{
+	if (layer >= SWAP_LAYERS) {
+		return FB_LAYER_CLEAR;
+	}
+	uint32_t bit = 1u << layer;
+	if ((cleared_mask & bit) != 0u || ((set_mask & bit) != 0u && sid == 0u)) {
+		return FB_LAYER_CLEAR;
+	}
+	if (sid != 0u) {
+		return FB_LAYER_UPDATE;
+	}
+	return FB_LAYER_RETAIN;
+}
+
+static inline void
+fb_resolve_swap_layers(uint32_t set_mask, uint32_t cleared_mask,
+    const struct fb_layer_geom in_layers[SWAP_LAYERS],
+    struct fb_layer_geom committed[SWAP_LAYERS],
+    struct fb_layer_geom out_layers[SWAP_LAYERS],
+    uint32_t * out_updated_mask, uint32_t * out_retained_mask, uint32_t * out_cleared_mask)
+{
+	uint32_t updated = 0u, retained = 0u, cleared = 0u;
+
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		enum fb_layer_action act = fb_layer_state_decide(set_mask, cleared_mask, in_layers[layer].sid, layer);
+		uint32_t bit = 1u << layer;
+
+		if (act == FB_LAYER_CLEAR) {
+			bzero(&committed[layer], sizeof(committed[layer]));
+			bzero(&out_layers[layer], sizeof(out_layers[layer]));
+			cleared |= bit;
+		} else if (act == FB_LAYER_UPDATE) {
+			committed[layer] = in_layers[layer];
+			out_layers[layer] = in_layers[layer];
+			updated |= bit;
+		} else {
+			out_layers[layer] = committed[layer];
+			if (committed[layer].sid != 0u) {
+				retained |= bit;
+			}
+		}
+	}
+	if (out_updated_mask != NULL) {
+		*out_updated_mask = updated;
+	}
+	if (out_retained_mask != NULL) {
+		*out_retained_mask = retained;
+	}
+	if (out_cleared_mask != NULL) {
+		*out_cleared_mask = cleared;
+	}
+}
+
+static inline int
+fb_find_single_active_layer_w33(const uint32_t sids[SWAP_LAYERS], const bool has_surface[SWAP_LAYERS])
+{
+	int singleIdx = -1;
+	unsigned activeCount = 0u;
+
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		if (sids[layer] != 0u) {
+			activeCount++;
+			singleIdx = (int) layer;
+		}
+	}
+	if (activeCount != 1u || singleIdx < 0 || !has_surface[singleIdx]) {
+		return -1;
+	}
+	return singleIdx;
+}
+
+static inline bool
+fb_rect_is_fullscreen_w33(const int32_t src[4], const int32_t dst[4],
+    uint32_t surf_w, uint32_t surf_h, uint32_t disp_w, uint32_t disp_h)
+{
+	if (surf_w == 0u || surf_h == 0u || disp_w == 0u || disp_h == 0u) {
+		return false;
+	}
+	if (src[2] > 0 && src[3] > 0) {
+		if (src[0] != 0 || src[1] != 0 || (uint32_t) src[2] != surf_w || (uint32_t) src[3] != surf_h) {
+			return false;
+		}
+	}
+	if (dst[2] > 0 && dst[3] > 0) {
+		if (dst[0] != 0 || dst[1] != 0 || (uint32_t) dst[2] != disp_w || (uint32_t) dst[3] != disp_h) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static inline bool
+fb_should_wait_stale_w33(uint32_t updated_mask, unsigned layer)
+{
+	return layer < SWAP_LAYERS && ((updated_mask & (1u << layer)) != 0u);
+}
+
+static inline bool
+fb_should_flush_layer_w33(uint32_t cached_sid, uint32_t cached_drawn, uint32_t cached_d0, uint32_t cached_d1,
+    uint32_t cur_sid, uint32_t cur_drawn, uint32_t cur_d0, uint32_t cur_d1)
+{
+	if (cur_drawn == 0u) {
+		return false;
+	}
+	return cached_sid != cur_sid || cached_drawn != cur_drawn || cached_d0 != cur_d0 || cached_d1 != cur_d1;
+}
+/* ---- End pure v58-w33 incremental multi-layer swap retention & scanout helpers ----------------------------- */
+
+static inline MiniIOSurface *
+fbAcquireSurfaceUse(uint32_t sid)
+{
+	if (sid == 0u) {
+		return NULL;
+	}
+	MiniIOSurface * s = MiniIOSurfaceCopy(sid);
+	if (s != NULL) {
+		MiniIOSurfaceSetKernelUse(s, 1);
+	}
+	return s;
+}
+
+static inline void
+fbReleaseSurfaceUse(MiniIOSurface * s)
+{
+	if (s != NULL) {
+		MiniIOSurfaceSetKernelUse(s, -1);
+		MiniIOSurfaceDrop(s);
+	}
+}
+
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 struct RowJob;
+struct fb_comp_layer;
 
 class IOMobileFramebuffer : public IOService
 {
@@ -419,9 +579,15 @@ public:
 	 * clock of its own, and a SwapEnd held past its next tick makes that tick late, the clock going
 	 * on from there (rc.jobs.fps: 28% of the frames over 16.7 ms with two, 33% with one).
 	 */
-	IOLock *        fSwapLock;              /* around the next five */
+	IOLock *        fSwapLock;              /* around the next seven */
 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+	uint32_t        fSwapUpdatedMask[SWAP_QUEUE];   /* v58-w33: bitmask of layers updated by this swap (retained layers clear) */
+	struct {
+		struct fb_layer_geom geom;
+		MiniIOSurface *      surface;   /* owns (holders +1, kernelUse +1); NEVER acquired/dropped under fSwapLock */
+	}               fCommitted[SWAP_LAYERS];        /* v58-w33: persistent incremental IOMFB layer table */
+	uint32_t        fCommittedSid[SWAP_LAYERS];     /* lock-free mirror of fCommitted[l].geom.sid for pre-lock copy */
 	unsigned        fSwapFirst, fSwapsWaiting;
 	/*
 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
@@ -471,6 +637,13 @@ public:
 	uint32_t *      fBlendRow;              /* ... and a row of the picture blended from two (fBlendRowSize pixels) */
 	uint32_t        fBlendRowSize;
 	uint32_t *      fCompRow;               /* cached row buffer for multi-layer/YUV panel compositing */
+	uint32_t *      fHelperCompRow[7];      /* v58-w33: per-helper cached row buffers for parallel multi-layer compositing */
+	struct {
+		uint32_t sid;
+		uint32_t drawn;
+		uint32_t drawnOn[2];
+	}               fFlushed[SWAP_LAYERS];  /* v58-w33: presenter-only cache of last D-cache-flushed GPU fences */
+	uint32_t        fLayerDrawnOkMask;      /* v58-w33: presenter-only bitmask of layers where MiniIOSurfaceDrawn succeeded */
 	uint8_t *       fRecBase;
 	uint64_t        fRecSize, fRecUsed;
 	uint64_t        fFirstFrame, fRecFirst; /* when the first frame was shown, and the first recorded */
@@ -478,14 +651,17 @@ public:
 	bool            fRecWrapped;            /* (rec_ring) the memory has been full once: frames go over the oldest */
 
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+	virtual void stop(IOService * provider) APPLE_KEXT_OVERRIDE;
+	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE
 	{
 		return MiniAppleARMBacklightFramebufferProperties(properties);
 	}
 	void publishModes(void);
 	MiniIOSurface * defaultSurface(void);
+	void clearCommittedLayers(void);
 	void present(const uint8_t * swap);
-	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	void show(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t updatedMask = 0xfu);
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
@@ -493,6 +669,7 @@ public:
 	void showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set,
 	    bool report, uint32_t * layersOut, MiniIOSurface ** recordedOut);
 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
+	void compositeRows(const struct RowJob * job, uint32_t y0, uint32_t y1, uint32_t * compRow);
 	static void helperMain(void * self, wait_result_t result);
 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
 	unsigned        fThreads;
@@ -824,6 +1001,9 @@ IOMobileFramebuffer::start(IOService * provider)
 	fColumn = IONewZero(uint32_t, fPanelWidth);
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	fCompRow = IONewZero(uint32_t, fPanelWidth);
+	for (unsigned i = 0; i + 1 < fThreads && i < 7u; i++) {
+		fHelperCompRow[i] = IONewZero(uint32_t, fPanelWidth);
+	}
 	fDiff = gDiff != 0;
 	fDiffLeft = fDiffTop = ~0u;
 	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
@@ -876,6 +1056,27 @@ IOMobileFramebuffer::start(IOService * provider)
 	setName("disp0");
 	registerService();
 	return true;
+}
+
+void
+IOMobileFramebuffer::stop(IOService * provider)
+{
+	clearCommittedLayers();
+	releaseScanLiveSurface();
+	IOService::stop(provider);
+}
+
+void
+IOMobileFramebuffer::free(void)
+{
+	clearCommittedLayers();
+	for (unsigned i = 0; i < 7u; i++) {
+		if (fHelperCompRow[i] != NULL) {
+			IODelete(fHelperCompRow[i], uint32_t, fPanelWidth);
+			fHelperCompRow[i] = NULL;
+		}
+	}
+	IOService::free();
 }
 
 /* Keep a small copy of the frame that is about to be shown (the surface is the whole screen). */
@@ -997,10 +1198,12 @@ struct RowJob {
 	const uint8_t * pixels;
 	uint8_t *       scanout_dst;
 	uint32_t        scanout_bytes;
-	uint8_t         scanout_mode;           /* 0: invalidate+copy, 1: invalidate-only, 2: copy-only */
+	uint8_t         scanout_mode;           /* 0: invalidate+copy, 1: invalidate-only, 2: copy-only, 3: multi-layer composite */
 	uint32_t        stride;
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
 	bool            filter, unscaled;
+	const struct fb_comp_layer * comp_layers;
+	unsigned        comp_count;
 };
 
 void
@@ -1170,6 +1373,10 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 			scanoutInvalidateSlice(job->pixels, job->scanout_bytes, index + 1, fb->fThreads);
 		} else if (job->scanout_mode == 2u) {
 			scanoutCopyOnlySlice(job->pixels, job->scanout_dst, job->scanout_bytes, index + 1, fb->fThreads);
+		} else if (job->scanout_mode == 3u) {
+			uint32_t cy0 = (uint32_t) ((uint64_t) fb->fPanelHeight * (index + 1) / fb->fThreads);
+			uint32_t cy1 = (uint32_t) ((uint64_t) fb->fPanelHeight * (index + 2) / fb->fThreads);
+			fb->compositeRows(job, cy0, cy1, fb->fHelperCompRow[index]);
 		} else if (job->scanout_dst != NULL) {
 			scanoutSlice(job->pixels, job->scanout_dst, job->scanout_bytes, index + 1, fb->fThreads);
 		} else {
@@ -1432,6 +1639,29 @@ IOMobileFramebuffer::reportFrameTimes(void)
 	fGestureFramePauses = fGestureFrameLongest = 0;
 }
 
+void
+IOMobileFramebuffer::clearCommittedLayers(void)
+{
+	MiniIOSurface * old[SWAP_LAYERS];
+	unsigned nOld = 0;
+
+	if (fSwapLock == NULL) {
+		return;
+	}
+	IOLockLock(fSwapLock);
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		if (fCommitted[layer].surface != NULL) {
+			old[nOld++] = fCommitted[layer].surface;
+		}
+		bzero(&fCommitted[layer], sizeof(fCommitted[layer]));
+		__atomic_store_n(&fCommittedSid[layer], 0u, __ATOMIC_RELEASE);
+	}
+	IOLockUnlock(fSwapLock);
+	for (unsigned i = 0; i < nOld; i++) {
+		fbReleaseSurfaceUse(old[i]);
+	}
+}
+
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
 void
 IOMobileFramebuffer::present(const uint8_t * swap)
@@ -1440,10 +1670,41 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	uint32_t swapID = swapWord(swap, SWAP_ID);
 
 	if (hakios_dada_panel_is_shutting_down()) {
+		clearCommittedLayers();
 		markSwapLatched(swapID);
 		return;
 	}
 	uint64_t now = mach_absolute_time(), period, pause;
+	uint32_t origSet = swapWord(swap, SWAP_LAYERS_SET);
+	uint32_t origCleared = swapWord(swap, SWAP_LAYERS_CLEARED);
+	struct fb_layer_geom inGeom[SWAP_LAYERS];
+	enum fb_layer_action actions[SWAP_LAYERS];
+	MiniIOSurface * inCommit[SWAP_LAYERS] = { NULL, NULL, NULL, NULL };
+	MiniIOSurface * inQueue[SWAP_LAYERS] = { NULL, NULL, NULL, NULL };
+	MiniIOSurface * retQueue[SWAP_LAYERS] = { NULL, NULL, NULL, NULL };
+	MiniIOSurface * dropSurf[SWAP_LAYERS] = { NULL, NULL, NULL, NULL };
+	uint32_t retSid[SWAP_LAYERS] = { 0, 0, 0, 0 };
+	unsigned nDrop = 0;
+	bool queued = false;
+
+	/* Acquire all incoming & retained surface references strictly OUTSIDE fSwapLock (no fSwapLock -> gSurfaceLock). */
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		inGeom[layer].sid = swapWord(swap, SWAP_SURFACE(layer));
+		memcpy(inGeom[layer].src, swap + SWAP_SOURCE(layer), sizeof(inGeom[layer].src));
+		memcpy(inGeom[layer].dst, swap + SWAP_DEST(layer), sizeof(inGeom[layer].dst));
+		actions[layer] = fb_layer_state_decide(origSet, origCleared, inGeom[layer].sid, layer);
+		if (actions[layer] == FB_LAYER_UPDATE) {
+			inCommit[layer] = fbAcquireSurfaceUse(inGeom[layer].sid);
+			if (inCommit[layer] != NULL) {
+				inQueue[layer] = fbAcquireSurfaceUse(inGeom[layer].sid);
+			}
+		} else if (actions[layer] == FB_LAYER_RETAIN) {
+			retSid[layer] = __atomic_load_n(&fCommittedSid[layer], __ATOMIC_ACQUIRE);
+			if (retSid[layer] != 0u) {
+				retQueue[layer] = fbAcquireSurfaceUse(retSid[layer]);
+			}
+		}
+	}
 
 	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
@@ -1452,37 +1713,131 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	if (gTouchLat) {
 		redwood_tl("tl: s %u at %llu\n", swapID, micros(now));
 	}
-	IOLockLock(fSwapLock);
-	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
-	fSwapTime = now;
-	fStatHeld += fSwapsWaiting >= swapQueue();
-	while (fSwapsWaiting >= swapQueue()) {
-		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
-		    fSwapsWaiting >= swapQueue()) {
-			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
-			IOLockUnlock(fSwapLock);
-			markSwapLatched(swapID);
-			return;
+
+	bool timedOut = false;
+	bool statsRecorded = false;
+	for (unsigned attempt = 0; attempt < 4u && !queued && !timedOut; attempt++) {
+		uint32_t needRetSid[SWAP_LAYERS] = { 0, 0, 0, 0 };
+		bool needRefresh = false;
+
+		IOLockLock(fSwapLock);
+		if (!statsRecorded) {
+			fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
+			fSwapTime = now;
+			fStatHeld += fSwapsWaiting >= swapQueue();
+			statsRecorded = true;
+		}
+		while (fSwapsWaiting >= swapQueue()) {
+			if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
+			    fSwapsWaiting >= swapQueue()) {
+				fStatLost++;            /* (the GPU has stopped answering: the frame before is waiting for it) */
+				timedOut = true;
+				break;
+			}
+		}
+		if (!timedOut) {
+			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+				if (actions[layer] == FB_LAYER_RETAIN && fCommitted[layer].geom.sid != retSid[layer]) {
+					needRetSid[layer] = fCommitted[layer].geom.sid;
+					needRefresh = true;
+				} else {
+					needRetSid[layer] = retSid[layer];
+				}
+			}
+			if (!needRefresh || attempt == 3u) {
+				unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
+				struct fb_layer_geom committedGeom[SWAP_LAYERS];
+				struct fb_layer_geom resolvedGeom[SWAP_LAYERS];
+				uint32_t updatedMask = 0u;
+
+				for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+					committedGeom[layer] = fCommitted[layer].geom;
+				}
+				fb_resolve_swap_layers(origSet, origCleared, inGeom, committedGeom, resolvedGeom,
+				    &updatedMask, NULL, NULL);
+				memcpy(fSwap[slot], swap, SWAP_SIZE);
+				fSwapUpdatedMask[slot] = updatedMask;
+
+				for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+					if (actions[layer] == FB_LAYER_CLEAR) {
+						if (fCommitted[layer].surface != NULL) {
+							dropSurf[nDrop++] = fCommitted[layer].surface;
+						}
+						bzero(&fCommitted[layer], sizeof(fCommitted[layer]));
+						__atomic_store_n(&fCommittedSid[layer], 0u, __ATOMIC_RELEASE);
+						fSwapSurfaces[slot][layer] = NULL;
+						writeSwapWord(fSwap[slot], SWAP_SURFACE(layer), 0u);
+						bzero(fSwap[slot] + SWAP_SOURCE(layer), 16);
+						bzero(fSwap[slot] + SWAP_DEST(layer), 16);
+					} else if (actions[layer] == FB_LAYER_UPDATE) {
+						if (fCommitted[layer].surface != NULL) {
+							dropSurf[nDrop++] = fCommitted[layer].surface;
+						}
+						if (inCommit[layer] != NULL) {
+							fCommitted[layer].geom = committedGeom[layer];
+							fCommitted[layer].surface = inCommit[layer];
+							inCommit[layer] = NULL;
+							__atomic_store_n(&fCommittedSid[layer], committedGeom[layer].sid, __ATOMIC_RELEASE);
+						} else {
+							bzero(&fCommitted[layer], sizeof(fCommitted[layer]));
+							__atomic_store_n(&fCommittedSid[layer], 0u, __ATOMIC_RELEASE);
+						}
+						fSwapSurfaces[slot][layer] = inQueue[layer];
+						inQueue[layer] = NULL;
+					} else {
+						/* FB_LAYER_RETAIN: carry committed surface & rects into this queued frame. */
+						bool match = (fCommitted[layer].geom.sid == retSid[layer]) && (retQueue[layer] != NULL);
+						if (match && resolvedGeom[layer].sid != 0u) {
+							fSwapSurfaces[slot][layer] = retQueue[layer];
+							retQueue[layer] = NULL;
+							writeSwapWord(fSwap[slot], SWAP_SURFACE(layer), resolvedGeom[layer].sid);
+							memcpy(fSwap[slot] + SWAP_SOURCE(layer), resolvedGeom[layer].src, sizeof(resolvedGeom[layer].src));
+							memcpy(fSwap[slot] + SWAP_DEST(layer), resolvedGeom[layer].dst, sizeof(resolvedGeom[layer].dst));
+						} else {
+							fSwapSurfaces[slot][layer] = NULL;
+							writeSwapWord(fSwap[slot], SWAP_SURFACE(layer), 0u);
+							bzero(fSwap[slot] + SWAP_SOURCE(layer), 16);
+							bzero(fSwap[slot] + SWAP_DEST(layer), 16);
+						}
+					}
+				}
+				if (swapID != 0u) {
+					fb_swap_id_advance_atomic(&fLastPresentedSwapID, swapID);
+				}
+				fSwapsWaiting++;
+				IOLockWakeup(fSwapLock, fSwap, true);
+				queued = true;
+			}
+		}
+		IOLockUnlock(fSwapLock);
+
+		if (needRefresh && !queued && !timedOut) {
+			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+				if (actions[layer] == FB_LAYER_RETAIN && needRetSid[layer] != retSid[layer]) {
+					fbReleaseSurfaceUse(retQueue[layer]);
+					retQueue[layer] = NULL;
+					retSid[layer] = needRetSid[layer];
+					if (retSid[layer] != 0u) {
+						retQueue[layer] = fbAcquireSurfaceUse(retSid[layer]);
+					}
+				}
+			}
 		}
 	}
-	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
 
-	memcpy(fSwap[slot], swap, SWAP_SIZE);
+	/* Release replaced committed surfaces & any unused temporary refs strictly AFTER unlocking fSwapLock. */
+	for (unsigned i = 0; i < nDrop; i++) {
+		fbReleaseSurfaceUse(dropSurf[i]);
+	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
-
-		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
-		if (fSwapSurfaces[slot][layer] != NULL) {
-			/* Keep IOSurfaceIsInUse() true until presenter() finishes scanout()/drawLayer(). */
-			MiniIOSurfaceSetKernelUse(fSwapSurfaces[slot][layer], 1);
-		}
+		fbReleaseSurfaceUse(inCommit[layer]);
+		fbReleaseSurfaceUse(inQueue[layer]);
+		fbReleaseSurfaceUse(retQueue[layer]);
 	}
-	if (swapID != 0u) {
-		fb_swap_id_advance_atomic(&fLastPresentedSwapID, swapID);
+	if (!queued) {
+		markSwapLatched(swapID);
+		return;
 	}
-	fSwapsWaiting++;
-	IOLockWakeup(fSwapLock, fSwap, true);
-	IOLockUnlock(fSwapLock);
 	/* v54: something moves again: the VSync clock back to the panel rate if it was slowed down */
 	__atomic_store_n(&gFBLastPresentAbs, now, __ATOMIC_RELAXED);
 	if (__atomic_load_n(&gFBVsyncSlowed, __ATOMIC_ACQUIRE) != 0u) {
@@ -1503,14 +1858,17 @@ IOMobileFramebuffer::presenter(void)
 	MiniIOSurface * surfaces[SWAP_LAYERS];
 
 	for (;;) {
+		uint32_t updatedMask;
+
 		IOLockLock(fSwapLock);
 		while (fSwapsWaiting == 0) {
 			IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
 		}
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+		updatedMask = fSwapUpdatedMask[fSwapFirst];
 		IOLockUnlock(fSwapLock);
-		show(swap, surfaces);
+		show(swap, surfaces, updatedMask);
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
 				MiniIOSurfaceSetKernelUse(surfaces[layer], -1);
@@ -1771,7 +2129,8 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 	if (asyncLatchOut != NULL) {
 		*asyncLatchOut = false;
 	}
-	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || s->info.width != fWidth || s->info.height != fHeight) {
+	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || s->info.width != fWidth || s->info.height != fHeight ||
+	    s->info.pixelFormat == FOURCC('l', '1', '0', 'r')) {
 		return 0;
 	}
 	/* Opt-in SM8750 DPU zero-copy path (dadascan_zc=1): GPU drew directly into splash_region slot. */
@@ -1925,6 +2284,15 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 
 #include "MiniFramebufferYuv.inc"
 
+void
+IOMobileFramebuffer::compositeRows(const RowJob * job, uint32_t y0, uint32_t y1, uint32_t * compRow)
+{
+	if (job == NULL || job->comp_layers == NULL || job->comp_count == 0u || compRow == NULL) {
+		return;
+	}
+	fbCompositeLayersRange(fBase, fPanelWidth, y0, y1, fRowBytes, compRow, job->comp_layers, job->comp_count);
+}
+
 /* ---- Pure adaptive stale-surface wait budget (host-testable, FP_ARITH=0) ----------------------- */
 static inline uint32_t
 fb_stale_wait_budget_ms(uint32_t hz, uint32_t stale_streak)
@@ -1950,7 +2318,7 @@ fb_stale_wait_budget_ms(uint32_t hz, uint32_t stale_streak)
 
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
-IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t updatedMask)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, drawn;
@@ -1964,13 +2332,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * of its frame two or three swaps ago, long done, and that old picture went on the panel -- the flicker of everything that moves
 	 * (still frames are the same picture). A surface whose last submission has not changed since it was last shown is waited for, up
 	 * to an adaptive refresh-scaled budget (fb_stale_wait_budget_ms), to be named by a newer one; then for the GPU, as before.
+	 *
+	 * v58-w33: ONLY run the stale-surface sleep-wait on layers updated in this swap (updatedMask); an unchanged
+	 * retained layer (e.g. MKMapView map on Layer 2 while Layer 1 updates) skips stale-wait completely.
 	 */
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		MiniIOSurface * s = surfaces[layer];
 		unsigned slot;
 		uint32_t curDrawn;
 
-		if (s == NULL) {
+		if (s == NULL || !fb_should_wait_stale_w33(updatedMask, layer)) {
 			continue;
 		}
 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {
@@ -2009,10 +2380,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		fShown[slot].drawn = curDrawn;
 	}
+	fLayerDrawnOkMask = 0u;
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
-			IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
-			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+		if (surfaces[layer] != NULL) {
+			if (MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
+				fLayerDrawnOkMask |= (1u << layer);
+			} else {
+				IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
+				    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+			}
 		}
 	}
 	fStatWaiting += mach_absolute_time() - began;
@@ -2097,14 +2473,28 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	bool scanned = false;
 	bool asyncLatch = false;
-	if (fScan && swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 &&
-	    swapWord(swap, SWAP_SURFACE(3)) == 0 && surfaces[0] != NULL) {
-		int32_t src[4], dst[4];
-		int scanRes;
+	int singleScanIdx = -1;
+	if (fScan) {
+		uint32_t resolvedSids[SWAP_LAYERS];
+		bool hasSurf[SWAP_LAYERS];
 
-		memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
-		memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
-		scanRes = scanout(surfaces[0], src, dst, swapID, &asyncLatch);
+		for (unsigned l = 0; l < SWAP_LAYERS; l++) {
+			resolvedSids[l] = swapWord(swap, SWAP_SURFACE(l));
+			hasSurf[l] = (surfaces[l] != NULL);
+		}
+		singleScanIdx = fb_find_single_active_layer_w33(resolvedSids, hasSurf);
+	}
+	if (fScan && singleScanIdx >= 0) {
+		MiniIOSurface * singleSurf = surfaces[singleScanIdx];
+		int32_t src[4], dst[4];
+		int scanRes = 0;
+
+		memcpy(src, swap + SWAP_SOURCE((unsigned) singleScanIdx), sizeof(src));
+		memcpy(dst, swap + SWAP_DEST((unsigned) singleScanIdx), sizeof(dst));
+		if (singleScanIdx == 0 ||
+		    fb_rect_is_fullscreen_w33(src, dst, singleSurf->info.width, singleSurf->info.height, fWidth, fHeight)) {
+			scanRes = scanout(singleSurf, src, dst, swapID, &asyncLatch);
+		}
 		if (scanRes < 0) {
 			/* Previous DPU flip still pending (or panel autorefresh paused while dark).
 			 * Never overwrite the live buffer and never tear down scanout to CPU fallback. */
@@ -2119,7 +2509,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				IOLockLock(fLock);
 			}
 			if (!drop) {
-				scanRes = scanout(surfaces[0], src, dst, swapID, &asyncLatch);
+				scanRes = scanout(singleSurf, src, dst, swapID, &asyncLatch);
 			}
 			if (scanRes < 0) {
 				fStatLost++;
@@ -2141,8 +2531,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		releaseScanLiveSurface();
 	}
 	if (scanned) {
-		layers = 1u;
-		recorded = surfaces[0];
+		layers = 1u << (unsigned) singleScanIdx;
+		recorded = surfaces[singleScanIdx];
 		fGraphics = true;
 	} else {
 		showLayers(swap, surfaces, set, report, &layers, &recorded);
@@ -2279,6 +2669,7 @@ MiniIOMobileFramebufferPowerOff(void)
 	IOMobileFramebuffer * fb = gFramebuffer;
 
 	if (fb != NULL) {
+		fb->clearCommittedLayers();
 		bool locked = IOLockTryLock(fb->fLock);
 		hakios_dada_panel_shutdown_blank(fb->fBase, fb->fRowBytes, false);
 		if (locked) {
@@ -2420,6 +2811,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	void armVSync(void);
 
 public:
+	IOMobileFramebuffer * owner(void) const { return fOwner; }
 	void wakeVSyncOnPanelOn(void);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
@@ -2465,13 +2857,23 @@ fbUnregisterClient(IOMobileFramebufferUserClient * client)
 	if (gFBClientsLock == NULL || client == NULL) {
 		return;
 	}
+	bool removed = false;
+	unsigned remaining = 0;
+
 	IOLockLock(gFBClientsLock);
 	for (unsigned i = 0; i < kFBMaxTrackedClients; i++) {
 		if (gFBClients[i] == client) {
 			gFBClients[i] = NULL;
+			removed = true;
+		} else if (gFBClients[i] != NULL) {
+			remaining++;
 		}
 	}
 	IOLockUnlock(gFBClientsLock);
+	/* v58-w33: clear committed layers ONLY after gFBClientsLock is released (zero lock nesting). */
+	if (removed && remaining == 0u && client->owner() != NULL) {
+		client->owner()->clearCommittedLayers();
+	}
 }
 
 void
@@ -2867,7 +3269,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		}
 		return kIOReturnSuccess;
 	case kFBMethodSwapCancel:
+		fOwner->advanceSwapLatchedToCurrent();
+		return kIOReturnSuccess;
 	case kFBMethodSwapCancelAll:
+		fOwner->clearCommittedLayers();
 		fOwner->advanceSwapLatchedToCurrent();
 		return kIOReturnSuccess;
 	case kFBMethodSwapSignal:
