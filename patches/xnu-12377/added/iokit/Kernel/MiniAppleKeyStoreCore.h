@@ -1648,6 +1648,27 @@ rw_aks_der_configuration(uint8_t *buf, uint32_t gracePeriod)
 	return rw_aks_der_finish_set(buf, off);
 }
 
+/*
+ * 23G90 selector 0x8b (_aks_memento_get_state, entitlement "com.apple.keystore.memento"):
+ * Decoded by AppleKeyStore.framework memento_decode (0x1e4b2a5bc) via 4 exact UTF8String keys:
+ *   "ses" (0c 03 73 65 73) -> out[0]   u8  (memento session active: 0 = none)
+ *   "sfa" (0c 03 73 66 61) -> out[4]   u32 (memento failed attempts: 0)
+ *   "mua" (0c 03 6d 75 61) -> out[8]   u32 (memento max unlock attempts: 0)
+ *   "ss"  (0c 02 73 73)    -> out[0xc] u32 (memento state / remaining window: 0)
+ * Honestly reports no active previous-passcode memento blob without spoofing SEP state.
+ * buf must be >= 64 bytes (encodes to 41 bytes <= 4096 B).
+ */
+static inline size_t
+rw_aks_der_memento_state(uint8_t *buf)
+{
+	size_t off = 4u;
+	off = rw_aks_der_put_u32(buf, off, "ses", 0u);
+	off = rw_aks_der_put_u32(buf, off, "sfa", 0u);
+	off = rw_aks_der_put_u32(buf, off, "mua", 0u);
+	off = rw_aks_der_put_u32(buf, off, "ss", 0u);
+	return rw_aks_der_finish_set(buf, off);
+}
+
 static inline bool
 rw_aks_der_next(const uint8_t **p, const uint8_t *end, uint8_t *tag,
     const uint8_t **val, size_t *vlen)
@@ -3101,6 +3122,26 @@ rw_aks_build_save_bag_blob(const struct RwAksEngine *eng, uint32_t handle, uint8
 }
 
 /*
+ * 23G90 selector 0x8b (AppleSEPKeyStore case 0x8b, entitlement "com.apple.keystore.memento"):
+ *   _aks_memento_get_state(bag_handle, &state): scalarInCount == 1, scalarOutCount == 0,
+ *   structureOut <= 4096 B DER dictionary {"ses":0, "sfa":0, "mua":0, "ss":0}.
+ */
+static inline int32_t
+rw_aks_handle_memento_get_state(uint32_t scalarInCount, uint32_t scalarOutCount,
+    uint8_t *derOut, size_t derCap, size_t *derLenOut)
+{
+	if (derLenOut != NULL) {
+		*derLenOut = 0u;
+	}
+	if (scalarInCount != 1u || scalarOutCount != 0u || derOut == NULL || derCap < 64u ||
+	    derLenOut == NULL) {
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+	*derLenOut = rw_aks_der_memento_state(derOut);
+	return RW_AKS_RET_SUCCESS;
+}
+
+/*
  * 23G90 selector 0x87 (AppleSEPKeyStore case 0x87, entitlement "com.apple.keystore.bak"):
  *   - _aks_bak_get_beacon_internal:   scalarIn = {1, flags}, scalarInCnt = 2, scalarOutCnt = 0,
  *                                     optional structIn, 16 KiB OOL structOut -> 44B SEP beacon key
@@ -3120,6 +3161,27 @@ rw_aks_handle_bak_get(const uint64_t *scalars, uint32_t scalarInCount, uint32_t 
 	}
 	uint64_t subOp = scalars[0];
 	if (subOp != (uint64_t)RW_AKS_BAK_OP_BEACON && subOp != (uint64_t)RW_AKS_BAK_OP_SWIZZLER) {
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+	return RW_AKS_RET_UNSUPPORTED;
+}
+
+/*
+ * 23G90 selector 0x9b (AppleSEPKeyStore case 0x9b, entitlement
+ * "com.apple.keystore.se.passcode_derivation", SEP cmd 0x25):
+ *   _aks_se_get_passcode_derivation: scalarIn = {bag_handle, user_der_ptr, user_der_len},
+ *   scalarInCount == 3, scalarOutCount == 0, structureOut = 128 B hardware SE derived blob.
+ * Pure hardware Secure Element (JCOP/NFC SE) channel on Non-SE hardware: enforce exact
+ * 23G90 ABI checks and honestly return UNSUPPORTED without ever fabricating SE secrets.
+ */
+static inline int32_t
+rw_aks_handle_se_passcode_derivation(const uint64_t *scalars, uint32_t scalarInCount,
+    uint32_t scalarOutCount)
+{
+	if (scalarInCount != 3u || scalarOutCount != 0u || scalars == NULL) {
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+	if (scalars[1] == 0u || scalars[2] == 0u || scalars[2] > 4096u) {
 		return RW_AKS_RET_BAD_ARGUMENT;
 	}
 	return RW_AKS_RET_UNSUPPORTED;

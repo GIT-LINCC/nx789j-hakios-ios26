@@ -123,7 +123,9 @@ enum {
 	kAKSSESupportInRMIsSet      = 0x6b, /* out: 0 (forces 23G90 keybagd Non-SE path) */
 	kAKSPrewarm                 = 0x73,
 	kAKSBakGet                  = 0x87, /* _aks_bak_get_{beacon,swizzler}_internal (SEP cmd 0x56 -> unsupported) */
+	kAKSMementoGetState         = 0x8b, /* _aks_memento_get_state (1 in, 0 out, 4096B DER -> honest inactive memento) */
 	kAKSGetInternalState        = 0x8e, /* _aks_get_internal_state (dasd time windows DER incl. lt=0, cxw=-1) */
+	kAKSSEGetPasscodeDerivation = 0x9b, /* _aks_se_get_passcode_derivation (3 in, 0 out, 128B SE -> honest unsupported) */
 	kAKSEnableCacheFlow         = 0xa0,
 	kRWStatus                   = 0x102, /* non-secret 5-scalar status telemetry */
 };
@@ -1127,6 +1129,37 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		 */
 		ret = (IOReturn)rw_aks_handle_bak_get(args->scalarInput, args->scalarInputCount,
 		    args->scalarOutputCount);
+		args->scalarOutputCount = 0;
+		args->structureOutputSize = 0;
+		break;
+
+	case kAKSMementoGetState: {
+		/*
+		 * 23G90 AppleSEPKeyStore case 0x8b (entitlement "com.apple.keystore.memento"):
+		 * _aks_memento_get_state(handle, &state) invoked by keybagd after passcode change.
+		 * Returns exact 23G90 4-key DER {"ses":0, "sfa":0, "mua":0, "ss":0} (no active memento).
+		 */
+		size_t mLen = 0u;
+		ret = (IOReturn)rw_aks_handle_memento_get_state(args->scalarInputCount,
+		    args->scalarOutputCount, der, sizeof(der), &mLen);
+		args->scalarOutputCount = 0;
+		if (ret == kIOReturnSuccess) {
+			ret = answer(args, der, mLen);
+		} else {
+			args->structureOutputSize = 0;
+		}
+		break;
+	}
+
+	case kAKSSEGetPasscodeDerivation:
+		/*
+		 * 23G90 AppleSEPKeyStore case 0x9b ("com.apple.keystore.se.passcode_derivation"):
+		 * _aks_se_get_passcode_derivation (SEP cmd 0x25, 3 scalars in, 128B SE blob out)
+		 * invoked by keybagd after passcode set. Pure hardware SE channel on Non-SE device:
+		 * validate 23G90 ABI and honestly return kIOReturnUnsupported without spoofing SE keys.
+		 */
+		ret = (IOReturn)rw_aks_handle_se_passcode_derivation(args->scalarInput,
+		    args->scalarInputCount, args->scalarOutputCount);
 		args->scalarOutputCount = 0;
 		args->structureOutputSize = 0;
 		break;

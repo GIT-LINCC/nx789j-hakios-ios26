@@ -104,6 +104,10 @@ def run_static_checks() -> None:
         "RW_AKS_CHANGE_PARAM_NEW_ACM",
         "rw_aks_change_secret_extract_params",
         "rw_aks_resolve_unlock_secret",
+        "kAKSMementoGetState",
+        "kAKSSEGetPasscodeDerivation",
+        "rw_aks_handle_memento_get_state",
+        "rw_aks_handle_se_passcode_derivation",
         "oldIsAcm",
         "newIsAcm",
         "acmOldResolved",
@@ -178,6 +182,17 @@ def run_static_checks() -> None:
     assert "rw_aks_handle_bak_get(" in bak_drv_body, "kAKSBakGet (0x87) must delegate to rw_aks_handle_bak_get"
     assert "kIOReturnSuccess" not in bak_drv_body, "kAKSBakGet (0x87) must NEVER spoof SEP keys / return success"
     assert "structureOutputSize = 0" in bak_drv_body, "kAKSBakGet (0x87) must zero inline structureOutputSize"
+
+    # Wave 28 23G90 keybagd post-passcode selectors:
+    #   - 0x8b (kAKSMementoGetState): 4-key inactive memento DER ("ses","sfa","mua","ss" = 0)
+    #   - 0x9b (kAKSSEGetPasscodeDerivation): pure hardware SE channel -> NEVER spoofs SE keys / NEVER returns success
+    assert "case kAKSMementoGetState:" in drv_code
+    se_idx = drv_code.index("case kAKSSEGetPasscodeDerivation:")
+    se_end = drv_code.index("break;", se_idx)
+    se_drv_body = drv_code[se_idx:se_end]
+    assert "rw_aks_handle_se_passcode_derivation(" in se_drv_body
+    assert "kIOReturnSuccess" not in se_drv_body, "kAKSSEGetPasscodeDerivation (0x9b) must NEVER spoof SE secrets!"
+    assert "structureOutputSize = 0" in se_drv_body, "kAKSSEGetPasscodeDerivation (0x9b) must zero inline structureOutputSize"
 
     # Verify CONFIG_PROTECT is still NOT enabled in hfs_vnops.c
     if HFS_VNOPS.is_file():
@@ -1632,6 +1647,72 @@ main(int argc, char **argv)
 		      rw_aks_try_commit(&engCold, derivedKey, staleEpoch, kMs, true, &changed, &first, nullptr) == RW_AKS_RET_NOT_READY);
 		rw_aks_wipe(derivedKey, sizeof(derivedKey));
 		rw_aks_wipe(uOut, sizeof(uOut));
+	}
+
+	/* --- Test 16 (Wave 28): 23G90 keybagd[407] post-passcode selectors 0x8b & 0x9b --- */
+	{
+		/* 16a. Selector 0x8b (_aks_memento_get_state): exact 4-key DER {"ses":0,"sfa":0,"mua":0,"ss":0} */
+		uint8_t mDer[128];
+		size_t mLen = 0u;
+		memset(mDer, 0xaa, sizeof(mDer));
+		CHECK("Wave 28 sel 0x8b valid (1 in, 0 out) returns SUCCESS + exact 41B DER",
+		      rw_aks_handle_memento_get_state(1u, 0u, mDer, sizeof(mDer), &mLen) == RW_AKS_RET_SUCCESS &&
+		      mLen == 41u && mDer[0] == 0x31u);
+
+		/* Parse all 4 UTF8String->INTEGER(0) pairs strictly via rw_aks_der_next */
+		const uint8_t *p = mDer;
+		const uint8_t *end = mDer + mLen;
+		const uint8_t *body = nullptr;
+		size_t bodyLen = 0u;
+		uint8_t tag = 0u;
+		CHECK("Wave 28 sel 0x8b outer DER is 0x31 SET with no trailing bytes",
+		      rw_aks_der_next(&p, end, &tag, &body, &bodyLen) && tag == 0x31u && p == end);
+		bool gotSes = false, gotSfa = false, gotMua = false, gotSs = false;
+		uint32_t pairCount = 0u;
+		const uint8_t *q = body;
+		const uint8_t *bend = body + bodyLen;
+		while (q < bend) {
+			const uint8_t *item = nullptr, *k = nullptr, *v = nullptr;
+			size_t ilen = 0u, klen = 0u, vlen = 0u;
+			uint8_t ti = 0u, tk = 0u, tv = 0u;
+			if (!rw_aks_der_next(&q, bend, &ti, &item, &ilen) || ti != 0x30u) break;
+			const uint8_t *ip = item, *iend = item + ilen;
+			if (!rw_aks_der_next(&ip, iend, &tk, &k, &klen) || tk != 0x0cu) break;
+			if (!rw_aks_der_next(&ip, iend, &tv, &v, &vlen) || tv != 0x02u || vlen != 1u || v[0] != 0u) break;
+			if (ip != iend) break;
+			pairCount++;
+			if (klen == 3u && memcmp(k, "ses", 3u) == 0) gotSes = true;
+			else if (klen == 3u && memcmp(k, "sfa", 3u) == 0) gotSfa = true;
+			else if (klen == 3u && memcmp(k, "mua", 3u) == 0) gotMua = true;
+			else if (klen == 2u && memcmp(k, "ss", 2u) == 0) gotSs = true;
+		}
+		CHECK("Wave 28 sel 0x8b DER contains exact 23G90 keys ses=0, sfa=0, mua=0, ss=0",
+		      q == bend && pairCount == 4u && gotSes && gotSfa && gotMua && gotSs);
+
+		CHECK("Wave 28 sel 0x8b rejects invalid scalar counts & undersized buffer with BAD_ARGUMENT",
+		      rw_aks_handle_memento_get_state(0u, 0u, mDer, sizeof(mDer), &mLen) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_memento_get_state(2u, 0u, mDer, sizeof(mDer), &mLen) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_memento_get_state(1u, 1u, mDer, sizeof(mDer), &mLen) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_memento_get_state(1u, 0u, mDer, 32u, &mLen) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_memento_get_state(1u, 0u, nullptr, sizeof(mDer), &mLen) == RW_AKS_RET_BAD_ARGUMENT);
+
+		/* 16b. Selector 0x9b (_aks_se_get_passcode_derivation): exact 23G90 ABI + honest UNSUPPORTED */
+		uint64_t seValid[3] = { 0u, 0x16f001000ULL, 32u };
+		int32_t seRc = rw_aks_handle_se_passcode_derivation(seValid, 3u, 0u);
+		CHECK("Wave 28 sel 0x9b valid keybagd shape (3 in, 0 out) honestly returns UNSUPPORTED (never spoofed!)",
+		      seRc == RW_AKS_RET_UNSUPPORTED && seRc != RW_AKS_RET_SUCCESS && seRc != RW_AKS_RET_BLOCKED);
+
+		uint64_t seNullPtr[3] = { 0u, 0u, 32u };
+		uint64_t seZeroLen[3] = { 0u, 0x16f001000ULL, 0u };
+		uint64_t seHugeLen[3] = { 0u, 0x16f001000ULL, 8192u };
+		CHECK("Wave 28 sel 0x9b rejects wrong scalar counts / null ptr / bad len with BAD_ARGUMENT",
+		      rw_aks_handle_se_passcode_derivation(seValid, 2u, 0u) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_se_passcode_derivation(seValid, 4u, 0u) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_se_passcode_derivation(seValid, 3u, 1u) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_se_passcode_derivation(nullptr, 3u, 0u) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_se_passcode_derivation(seNullPtr, 3u, 0u) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_se_passcode_derivation(seZeroLen, 3u, 0u) == RW_AKS_RET_BAD_ARGUMENT &&
+		      rw_aks_handle_se_passcode_derivation(seHugeLen, 3u, 0u) == RW_AKS_RET_BAD_ARGUMENT);
 	}
 
 	/* Memory balance check (in addition to LSan) */
