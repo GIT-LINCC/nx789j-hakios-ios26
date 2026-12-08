@@ -529,40 +529,48 @@ AppleKeyStoreUserClient::copyUserBytes(uint64_t userAddr, uint64_t len, uint8_t 
 IOReturn
 AppleKeyStoreUserClient::handleUnlock(IOExternalMethodArguments *args, bool *changed, bool *first)
 {
+	uint8_t rawIn[RW_AKS_MAX_SECRET];
 	uint8_t passcode[RW_AKS_MAX_SECRET];
+	size_t rawLen = 0u;
 	size_t passLen = 0u;
 	bool isAcm = (args->scalarInputCount >= 4u && args->scalarInput[3] != 0u);
+	bool acmResolved = false;
 
-	if (isAcm) {
-		/* Stage 2 bridge: resolve real passcode from live kernel ACM externalized context */
-		uint8_t acmHandle[16];
-		size_t hLen = 0u;
-		if (args->scalarInputCount < 3u ||
-		    !copyUserBytes(args->scalarInput[1], args->scalarInput[2], acmHandle, sizeof(acmHandle), &hLen) ||
-		    hLen < 16u ||
-		    !MiniAppleCredentialManagerCopyPassphrase(acmHandle, hLen, passcode, sizeof(passcode), &passLen)) {
-			rw_aks_wipe(acmHandle, sizeof(acmHandle));
+	if (args->scalarInputCount >= 3u) {
+		if (!copyUserBytes(args->scalarInput[1], args->scalarInput[2], rawIn, sizeof(rawIn), &rawLen)) {
+			rw_aks_wipe(rawIn, sizeof(rawIn));
 			rw_aks_wipe(passcode, sizeof(passcode));
-			return kIOReturnNotPermitted;
+			args->scalarOutputCount = 0;
+			return isAcm ? kIOReturnNotPermitted : kIOReturnBadArgument;
 		}
-		rw_aks_wipe(acmHandle, sizeof(acmHandle));
-	} else if (args->scalarInputCount >= 3u) {
-		if (!copyUserBytes(args->scalarInput[1], args->scalarInput[2], passcode, sizeof(passcode), &passLen)) {
-			rw_aks_wipe(passcode, sizeof(passcode));
-			return kIOReturnBadArgument;
-		}
-	} else if (args->structureInput != NULL || args->structureInputDescriptor != NULL) {
-		IOReturn r = readStructInput(args, passcode, sizeof(passcode), &passLen);
+	} else if (!isAcm && (args->structureInput != NULL || args->structureInputDescriptor != NULL)) {
+		IOReturn r = readStructInput(args, rawIn, sizeof(rawIn), &rawLen);
 		if (r != kIOReturnSuccess) {
+			rw_aks_wipe(rawIn, sizeof(rawIn));
 			rw_aks_wipe(passcode, sizeof(passcode));
+			args->scalarOutputCount = 0;
 			return r;
 		}
+	}
+
+	/*
+	 * Resolve ACM externalized handle strictly BEFORE acquiring gKdfLock / gAKSLock
+	 * (preserving strictly acyclic lock hierarchy across BFU/AFU unlock).
+	 */
+	int32_t resRet = rw_aks_resolve_unlock_secret(isAcm, rawIn, rawLen,
+	    xnuCopyAcmPassphrase, NULL, passcode, &passLen, &acmResolved);
+	rw_aks_wipe(rawIn, sizeof(rawIn));
+	if (resRet != RW_AKS_RET_SUCCESS) {
+		rw_aks_wipe(passcode, sizeof(passcode));
+		args->scalarOutputCount = 0;
+		return (IOReturn)resRet;
 	}
 
 	IOLockLock(gKdfLock);
 
 	struct RwAksKdfParams kp;
 	uint64_t genSnap = 0u;
+	memset(&kp, 0, sizeof(kp));
 	IOLockLock(gAKSLock);
 	rw_aks_engine_load(&gKS, changed);
 	int32_t prep = rw_aks_try_prepare(&gKS, &kp, &genSnap);
@@ -573,6 +581,9 @@ AppleKeyStoreUserClient::handleUnlock(IOExternalMethodArguments *args, bool *cha
 		ret = kIOReturnSuccess;
 	} else if (prep < 0) {
 		ret = (IOReturn)prep;
+	} else if (isAcm && !acmResolved) {
+		/* Fail closed (0 strikes): NEVER hash unresolved ACM handle bytes as a passcode! */
+		ret = kIOReturnNotPermitted;
 	} else if (rw_aks_is_empty_passcode_probe(prep, passLen)) {
 		ret = kIOReturnNotReadable;
 	} else {
@@ -632,24 +643,24 @@ AppleKeyStoreUserClient::handleVerify(IOExternalMethodArguments *args, bool *cha
 	}
 
 	uint8_t resolvedPass[RW_AKS_MAX_SECRET];
-	const uint8_t *secretPtr = buf + passOff;
-	size_t secretLen = passLen;
-	if (isAcm) {
-		if (passLen < 16u ||
-		    !MiniAppleCredentialManagerCopyPassphrase(buf + passOff, passLen, resolvedPass, sizeof(resolvedPass), &secretLen)) {
-			rw_aks_wipe(resolvedPass, sizeof(resolvedPass));
-			rw_aks_wipe(buf, maxBuf);
-			IOFreeData(buf, maxBuf);
-			args->scalarOutputCount = 0;
-			return kIOReturnNotPermitted;
-		}
-		secretPtr = resolvedPass;
+	size_t secretLen = 0u;
+	bool acmResolved = false;
+	int32_t vRes = rw_aks_resolve_unlock_secret(isAcm, buf + passOff, passLen,
+	    xnuCopyAcmPassphrase, NULL, resolvedPass, &secretLen, &acmResolved);
+	if (vRes != RW_AKS_RET_SUCCESS) {
+		rw_aks_wipe(resolvedPass, sizeof(resolvedPass));
+		rw_aks_wipe(buf, maxBuf);
+		IOFreeData(buf, maxBuf);
+		args->scalarOutputCount = 0;
+		return (IOReturn)vRes;
 	}
+	const uint8_t *secretPtr = resolvedPass;
 
 	IOLockLock(gKdfLock);
 
 	struct RwAksKdfParams kp;
 	uint64_t genSnap = 0u;
+	memset(&kp, 0, sizeof(kp));
 	IOLockLock(gAKSLock);
 	rw_aks_engine_load(&gKS, changed);
 	int32_t prep = rw_aks_try_prepare(&gKS, &kp, &genSnap);
@@ -660,6 +671,8 @@ AppleKeyStoreUserClient::handleVerify(IOExternalMethodArguments *args, bool *cha
 		ret = kIOReturnSuccess;
 	} else if (prep < 0) {
 		ret = (IOReturn)prep;
+	} else if (isAcm && !acmResolved) {
+		ret = kIOReturnNotPermitted;
 	} else if (rw_aks_is_empty_passcode_probe(prep, secretLen)) {
 		ret = kIOReturnNotReadable;
 	} else {

@@ -558,12 +558,47 @@ rw_acm_find_context(struct RwAcmEngine *eng, const uint8_t handle[RW_ACM_HANDLE_
 	return NULL;
 }
 
+/* Passcode-carrying ACMContextSetData dataTypes used by 23G90 ManagedConfiguration */
+#define RW_ACM_DATA_TYPE_MC_SECURE_PASSCODE       5u
+#define RW_ACM_DATA_TYPE_MC_EXTRACTABLE_PASSCODE  7u
+
+static inline bool
+rw_acm_ctx_has_passcode_payload(const struct RwAcmContext *c)
+{
+	if (c == NULL || !c->inUse) {
+		return false;
+	}
+	if (c->hasPassphrase) {
+		return true;
+	}
+	for (uint32_t i = 0u; i < RW_ACM_MAX_DATA_SLOTS; i++) {
+		if (c->data[i].inUse &&
+		    (c->data[i].dataType == RW_ACM_DATA_TYPE_MC_SECURE_PASSCODE ||
+		     c->data[i].dataType == RW_ACM_DATA_TYPE_MC_EXTRACTABLE_PASSCODE)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static inline struct RwAcmContext *
 rw_acm_alloc_context(struct RwAcmEngine *eng, uint64_t nowNs)
 {
 	rw_acm_sweep_expired(eng, nowNs);
 	struct RwAcmContext *freeSlot = NULL;
-	struct RwAcmContext *oldest = NULL;
+	/*
+	 * Wave 27 priority-aware 64-slot eviction:
+	 *   Tier 1: oldest empty single-ref probe context (!passcode && refCount <= 1)
+	 *   Tier 2: oldest empty multi-ref context        (!passcode)
+	 *   Tier 3: oldest single-ref credential context  (refCount <= 1)
+	 *   Tier 4: oldest overall fallback
+	 * Prevents background daemons (bluetoothd/coreauthd/SpringBoard probe churn) from
+	 * evicting an active Settings/SpringBoard/keybagd passcode context mid-unlock.
+	 */
+	struct RwAcmContext *victimEmptySingle = NULL;
+	struct RwAcmContext *victimEmptyAny = NULL;
+	struct RwAcmContext *victimSingle = NULL;
+	struct RwAcmContext *victimAny = NULL;
 
 	for (uint32_t i = 0u; i < RW_ACM_MAX_CONTEXTS; i++) {
 		struct RwAcmContext *c = &eng->contexts[i];
@@ -571,18 +606,35 @@ rw_acm_alloc_context(struct RwAcmEngine *eng, uint64_t nowNs)
 			freeSlot = c;
 			break;
 		}
-		if (oldest == NULL || c->lastTouchNs < oldest->lastTouchNs) {
-			oldest = c;
+		bool hasPass = rw_acm_ctx_has_passcode_payload(c);
+		bool singleRef = (c->refCount <= 1u);
+		if (!hasPass && singleRef &&
+		    (victimEmptySingle == NULL || c->lastTouchNs < victimEmptySingle->lastTouchNs)) {
+			victimEmptySingle = c;
+		}
+		if (!hasPass &&
+		    (victimEmptyAny == NULL || c->lastTouchNs < victimEmptyAny->lastTouchNs)) {
+			victimEmptyAny = c;
+		}
+		if (singleRef &&
+		    (victimSingle == NULL || c->lastTouchNs < victimSingle->lastTouchNs)) {
+			victimSingle = c;
+		}
+		if (victimAny == NULL || c->lastTouchNs < victimAny->lastTouchNs) {
+			victimAny = c;
 		}
 	}
 	if (freeSlot == NULL) {
-		/* Evict oldest idle context cleanly with full secret wipe */
-		if (oldest == NULL) {
+		struct RwAcmContext *victim = victimEmptySingle;
+		if (victim == NULL) victim = victimEmptyAny;
+		if (victim == NULL) victim = victimSingle;
+		if (victim == NULL) victim = victimAny;
+		if (victim == NULL) {
 			return NULL;
 		}
-		rw_acm_wipe_context(oldest);
+		rw_acm_wipe_context(victim);
 		eng->stats.expired++;
-		freeSlot = oldest;
+		freeSlot = victim;
 	}
 	rw_acm_wipe_context(freeSlot);
 	freeSlot->inUse = true;
@@ -609,16 +661,12 @@ rw_acm_active_count(const struct RwAcmEngine *eng)
 	return n;
 }
 
-/* Passcode-carrying ACMContextSetData dataTypes used by 23G90 ManagedConfiguration */
-#define RW_ACM_DATA_TYPE_MC_SECURE_PASSCODE       5u
-#define RW_ACM_DATA_TYPE_MC_EXTRACTABLE_PASSCODE  7u
-
 /* Kernel-to-kernel lookup used by MiniAppleKeyStore (aks_*_with_acm) */
 static inline bool
 rw_acm_copy_passphrase(struct RwAcmEngine *eng, const uint8_t *extHandle, size_t extLen,
     uint8_t *outBuf, size_t maxLen, size_t *outLen)
 {
-	if (!eng->initialized || extHandle == NULL || extLen < RW_ACM_HANDLE_SIZE ||
+	if (!eng->initialized || extHandle == NULL || extLen != RW_ACM_HANDLE_SIZE ||
 	    outBuf == NULL || outLen == NULL) {
 		eng->stats.aksLookupsMiss++;
 		return false;

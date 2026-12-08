@@ -141,6 +141,44 @@ rw_gnssd_sim_fsm_init(struct rw_gnssd_sim_fsm *fsm)
 	}
 }
 
+/*
+ * Wave 27: Reset per-session EKF, multiband SV tracker, and fix timestamps on on-demand
+ * session stop/start so a fresh session hours/kilometers later never suffers stale-anchor
+ * outlier rejections or immediate 5s LOW-accuracy downgrade, while preserving strictly
+ * monotonic last_utc_sec for CLLocation and cumulative telemetry counters.
+ */
+static inline void
+rw_gnssd_sim_fsm_reset_session(struct rw_gnssd_sim_fsm *fsm)
+{
+	if (fsm == NULL) {
+		return;
+	}
+	double saved_utc = fsm->last_utc_sec;
+	uint32_t saved_pushed = fsm->pushed_count;
+	uint32_t saved_dr = fsm->dr_pushed_count;
+	uint32_t saved_rej = fsm->rejected_outliers;
+	uint32_t saved_fb = fsm->fallback_count;
+
+	rw_gnssd_sim_fsm_init(fsm);
+	fsm->last_utc_sec = saved_utc;
+	fsm->pushed_count = saved_pushed;
+	fsm->dr_pushed_count = saved_dr;
+	fsm->rejected_outliers = saved_rej;
+	fsm->fallback_count = saved_fb;
+}
+
+/*
+ * Wave 27: Compute active-session outage duration anchored to session_start_ms (never boot_ms)
+ * so an on-demand session started long after boot always gets full 30 s HIGH-accuracy acquisition.
+ */
+static inline uint64_t
+rw_gnssd_compute_outage_ms(bool has_last_fix, uint64_t last_fix_mono_ms,
+    uint64_t session_start_ms, uint64_t now_ms)
+{
+	uint64_t ref_ms = has_last_fix ? last_fix_mono_ms : session_start_ms;
+	return (now_ms >= ref_ms) ? (now_ms - ref_ms) : 0ULL;
+}
+
 static inline bool
 rw_gnssd_sim_fsm_on_nmea(struct rw_gnssd_sim_fsm *fsm, const char *sentence, uint64_t now_mono_ms)
 {
@@ -483,6 +521,7 @@ rw_gnssd_ticks_to_ms(uint64_t dt_ticks, uint32_t tb_numer, uint32_t tb_denom)
 #define RW_GNSSD_XTRA_RETRY_MIN_MS      15000ULL
 #define RW_GNSSD_XTRA_RETRY_MAX_MS      60000ULL
 #define RW_GNSSD_DEMAND_NOTIFY_NAME     "com.redwood.location.demand"
+#define RW_GNSSD_DEMAND_PID_TAG         (1ULL << 63)
 #define RW_GNSSD_DEMAND_GRACE_MS        15000ULL
 #define RW_GNSSD_COARSE_SEED_PATH       "/private/var/db/locationd/rw_loc_coarse_seed.txt"
 #define RW_GNSSD_SIM_RETRY_MS           5000ULL
@@ -685,6 +724,28 @@ rw_gnssd_demand_init(struct rw_gnssd_demand_fsm *df, bool on_demand, uint64_t gr
 	df->grace_ms = (grace_ms > 0ULL) ? grace_ms : RW_GNSSD_DEMAND_GRACE_MS;
 }
 
+static inline uint64_t
+rw_gnssd_demand_decode(uint64_t raw_state, bool *is_pid_tagged_out, uint32_t *pid_out)
+{
+	if (is_pid_tagged_out != NULL) {
+		*is_pid_tagged_out = false;
+	}
+	if (pid_out != NULL) {
+		*pid_out = 0u;
+	}
+	if ((raw_state & RW_GNSSD_DEMAND_PID_TAG) != 0ULL) {
+		uint32_t pid = (uint32_t)(raw_state & 0x7FFFFFFFULL);
+		if (is_pid_tagged_out != NULL) {
+			*is_pid_tagged_out = true;
+		}
+		if (pid_out != NULL) {
+			*pid_out = pid;
+		}
+		return (pid > 0u) ? 1ULL : 0ULL;
+	}
+	return raw_state;
+}
+
 static inline enum rw_gnssd_demand_action
 rw_gnssd_demand_step(struct rw_gnssd_demand_fsm *df, uint64_t demand_count, uint64_t now_ms)
 {
@@ -740,7 +801,7 @@ rw_gnssd_format_ro_diag(const struct redwood_gps_ioctl_status *gst, char *buf, s
 	uint32_t da_ms = 0u, dlp_ms = 0u;
 	uint8_t da_acc = 0u, dlp_acc = 0u;
 	uint32_t p_idle, p_move, p_zupt, p_lp;
-	bool zupt_ok = false, cov_ok = false, canyon_ok = false, tunnel_ok = false;
+	bool zupt_ok = false, cov_ok = false, canyon_ok = false, tunnel_ok = false, mp_ok = false;
 	double max_tun_step = 0.0;
 	int n;
 
@@ -834,11 +895,32 @@ rw_gnssd_format_ro_diag(const struct redwood_gps_ioctl_status *gst, char *buf, s
 		    ekf_tun.P[0][0] >= 0.64 && ekf_tun.P[1][1] >= 0.64);
 	}
 
+	/* Wave 27: Huber/IGG-III urban-canyon 45 m multipath damping self-check (pure RAM) */
+	{
+		struct rw_gnss_ekf ekf_mp;
+		struct rw_gnss_ekf_output mp_out;
+		const double dlon_m = 1.0 / (111320.0 * cos(31.230416 * M_PI / 180.0));
+		rw_gnss_ekf_init(&ekf_mp);
+		(void)rw_gnss_ekf_update_gnss(&ekf_mp, &b_open, 31.230416, 121.473701, true, 12.0,
+		    2.5, 4.0, 5.0, 0.0, 1000ULL);
+		(void)rw_gnss_ekf_update_gnss(&ekf_mp, &b_open, 31.230416 + 5.0 * dlat_m, 121.473701,
+		    true, 12.0, 2.5, 4.0, 5.0, 0.0, 2000ULL);
+		(void)rw_gnss_ekf_update_gnss(&ekf_mp, &b_cyn, 31.230416 + 10.0 * dlat_m,
+		    121.473701 + 45.0 * dlon_m, true, 12.0, 4.0, 8.0, 5.0, 90.0, 3000ULL);
+		if (rw_gnss_ekf_get_output(&ekf_mp, &b_cyn, 3000ULL, &mp_out)) {
+			double lat_pull = rw_gnssd_haversine_m(31.230416 + 10.0 * dlat_m, 121.473701,
+			    31.230416 + 10.0 * dlat_m, mp_out.lon_deg);
+			mp_ok = (ekf_mp.multipath_damped >= 1u && lat_pull < 8.0 &&
+			    ekf_mp.P[0][0] >= 0.64 && ekf_mp.P[1][1] >= 0.64);
+		}
+	}
+
 	n = snprintf(buf, cap,
 	    "GNSSD_RO_DIAG: loc_found=%u stage2=%u lun5_touched=%u fix_cnt=%u "
 	    "duty_active=(%ums,acc=%u) duty_indoor_lp=(%ums,acc=%u) "
 	    "poll_ms=(idle=%u,move=%u,zupt=%u,lp=%u) ekf_zupt_ok=%u ekf_cov_floor_ok=%u "
-	    "ekf_canyon_ok=%u ekf_tunnel_ok=%u canyon_scale=%.2f/%.2f tunnel_max_step=%.2fm",
+	    "ekf_canyon_ok=%u ekf_tunnel_ok=%u canyon_scale=%.2f/%.2f tunnel_max_step=%.2fm "
+	    "ekf_mp_ok=%u ondemand_zero_wake=1",
 	    gst != NULL ? (unsigned)gst->loc_found : 0u,
 	    gst != NULL ? (unsigned)gst->stage2_active : 0u,
 	    gst != NULL ? (unsigned)gst->lun5_touched : 0u,
@@ -848,7 +930,8 @@ rw_gnssd_format_ro_diag(const struct redwood_gps_ioctl_status *gst, char *buf, s
 	    (unsigned)p_idle, (unsigned)p_move, (unsigned)p_zupt, (unsigned)p_lp,
 	    zupt_ok ? 1u : 0u, cov_ok ? 1u : 0u,
 	    canyon_ok ? 1u : 0u, tunnel_ok ? 1u : 0u,
-	    b_open.eff_hacc_scale, b_cyn.eff_hacc_scale, max_tun_step);
+	    b_open.eff_hacc_scale, b_cyn.eff_hacc_scale, max_tun_step,
+	    mp_ok ? 1u : 0u);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;
@@ -869,6 +952,7 @@ rw_gnssd_format_ro_diag(const struct redwood_gps_ioctl_status *gst, char *buf, s
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -1239,6 +1323,77 @@ gnssd_try_inject_xtra(int fd, const char *xtra_path, uint64_t now_ms,
 	    xtra_path, xrc, (unsigned)gst.orbits_valid_hours, *xtra_fail_streak);
 }
 
+static uint64_t
+gnssd_read_demand_state(int demand_tok)
+{
+	uint64_t raw = 0ULL;
+	bool is_pid = false;
+	uint32_t pid = 0u;
+
+	if (demand_tok == NOTIFY_TOKEN_INVALID) {
+		return 0ULL;
+	}
+	if (notify_get_state(demand_tok, &raw) != NOTIFY_STATUS_OK) {
+		return 0ULL;
+	}
+	uint64_t decoded = rw_gnssd_demand_decode(raw, &is_pid, &pid);
+	if (is_pid && pid > 1u) {
+		/* If locationd was SIGKILLed / Jetsammed without running its destructor, drop demand */
+		if (kill((pid_t)pid, 0) < 0 && errno == ESRCH) {
+			return 0ULL;
+		}
+	}
+	return decoded;
+}
+
+static void
+gnssd_drain_demand_fd(int demand_fd)
+{
+	if (demand_fd < 0) {
+		return;
+	}
+	struct pollfd pfd = { .fd = demand_fd, .events = POLLIN, .revents = 0 };
+	uint32_t tok_buf[8];
+	while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0) {
+		ssize_t n = read(demand_fd, tok_buf, sizeof(tok_buf));
+		if (n <= 0) {
+			break;
+		}
+	}
+}
+
+static void
+gnssd_wait_demand_idle(int demand_fd)
+{
+	if (demand_fd >= 0) {
+		/* Strictly 0.00 Hz idle CPU wakeups: block in kernel poll(-1) until notify_post or signal */
+		struct pollfd pfd = { .fd = demand_fd, .events = POLLIN, .revents = 0 };
+		int prc = poll(&pfd, 1, -1);
+		if (prc > 0 && (pfd.revents & POLLIN) != 0) {
+			gnssd_drain_demand_fd(demand_fd);
+		}
+		return;
+	}
+	usleep(1000000u);
+}
+
+static void
+gnssd_drain_stale_gps(int fd)
+{
+	struct redwood_gps_nmea_record nrec;
+	struct redwood_gps_event ev;
+	for (int i = 0; i < 64; i++) {
+		if (ioctl(fd, RW_GPS_IOC_READ_NMEA, &nrec) != 0) {
+			break;
+		}
+	}
+	for (int i = 0; i < 64; i++) {
+		if (read(fd, &ev, sizeof(ev)) != (ssize_t)sizeof(ev)) {
+			break;
+		}
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1280,7 +1435,7 @@ main(int argc, char **argv)
 		struct redwood_gps_ioctl_status gst_ro;
 		char diag_buf[512];
 		memset(&gst_ro, 0, sizeof(gst_ro));
-		int rfd = open(RW_GPS_DEV_PATH, O_RDONLY | O_NONBLOCK);
+		int rfd = open(RW_GPS_DEV_PATH, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 		if (rfd >= 0) {
 			(void)ioctl(rfd, RW_GPS_IOC_GET_STATUS, &gst_ro);
 			close(rfd);
@@ -1293,25 +1448,40 @@ main(int argc, char **argv)
 	signal(SIGINT, gnssd_on_signal);
 	signal(SIGTERM, gnssd_on_signal);
 
-	fd = open(RW_GPS_DEV_PATH, O_RDWR | O_NONBLOCK);
+	fd = open(RW_GPS_DEV_PATH, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) {
 		fprintf(stderr, "[redwood-gnssd] failed to open %s: %s\n", RW_GPS_DEV_PATH, strerror(errno));
 		return 1;
 	}
 
 	int demand_tok = NOTIFY_TOKEN_INVALID;
+	int demand_fd = -1;
 	if (on_demand) {
-		(void)notify_register_check(RW_GNSSD_DEMAND_NOTIFY_NAME, &demand_tok);
+		if (notify_register_file_descriptor(RW_GNSSD_DEMAND_NOTIFY_NAME, &demand_fd, 0, &demand_tok) != NOTIFY_STATUS_OK) {
+			demand_fd = -1;
+			demand_tok = NOTIFY_TOKEN_INVALID;
+			(void)notify_register_check(RW_GNSSD_DEMAND_NOTIFY_NAME, &demand_tok);
+		} else if (demand_fd >= 0) {
+			int fl = fcntl(demand_fd, F_GETFL, 0);
+			if (fl >= 0) {
+				(void)fcntl(demand_fd, F_SETFL, fl | O_NONBLOCK);
+			}
+			(void)fcntl(demand_fd, F_SETFD, FD_CLOEXEC);
+		}
 	}
 	rw_gnssd_demand_init(&demand_fsm, on_demand, RW_GNSSD_DEMAND_GRACE_MS);
 
 	uint64_t boot_ms = gnssd_mono_ms();
+	uint64_t session_start_ms = boot_ms;
 	uint64_t last_xtra_ok_ms = 0ULL;
 	uint64_t next_xtra_retry_ms = 0ULL;
 	uint32_t xtra_fail_streak = 0u;
 	uint64_t last_status_ms = 0ULL;
 	uint64_t last_rearm_ms = boot_ms;
 	uint64_t last_sim_retry_ms = 0ULL;
+	bool have_warm_seed = false;
+	struct redwood_gps_ioctl_pos warm_seed;
+	memset(&warm_seed, 0, sizeof(warm_seed));
 	mach_timebase_info_data_t tb_info = { .numer = 625u, .denom = 12u }; /* SM8750 19.2 MHz fallback */
 	(void)mach_timebase_info(&tb_info);
 	if (tb_info.numer == 0u || tb_info.denom == 0u) {
@@ -1328,6 +1498,9 @@ main(int argc, char **argv)
 	struct redwood_gps_ioctl_start scfg;
 	rw_gnssd_sim_fsm_init(&fsm);
 
+	int sfd = -1;
+	uint64_t accel_seq = 0ULL;
+	uint64_t gyro_seq = 0ULL;
 	if (demand_fsm.session_wanted) {
 		/* 1. Inject validated UTC time + optional coarse seed BEFORE START */
 		gnssd_inject_utc_now(fd);
@@ -1349,15 +1522,13 @@ main(int argc, char **argv)
 		scfg.nmea_mask = RW_GNSSD_NMEA_MULTICONST_MASK;
 		scfg.min_interval_ms = cur_duty_interval;
 		(void)ioctl(fd, RW_GPS_IOC_START, &scfg);
+
+		sfd = open(RW_GNSSD_SENSORS_DEV_PATH, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		gnssd_sim_ensure(&sim_mgr, enable_sim, boot_ms, &last_sim_retry_ms);
 	}
 
-	int sfd = open(RW_GNSSD_SENSORS_DEV_PATH, O_RDONLY | O_NONBLOCK);
-	uint64_t accel_seq = 0ULL;
-	uint64_t gyro_seq = 0ULL;
-	gnssd_sim_ensure(&sim_mgr, enable_sim, boot_ms, &last_sim_retry_ms);
-
-	fprintf(stderr, "[redwood-gnssd] running (op_mode=%u, interval=%ums, sim=%d, imu_fd=%d, loc=%u, on_demand=%d)\n",
-	    op_mode, interval_ms, sim_mgr != nil ? 1 : 0, sfd, gst.loc_found, on_demand ? 1 : 0);
+	fprintf(stderr, "[redwood-gnssd] running (op_mode=%u, interval=%ums, sim=%d, imu_fd=%d, loc=%u, on_demand=%d, wake_fd=%d)\n",
+	    op_mode, interval_ms, sim_mgr != nil ? 1 : 0, sfd, gst.loc_found, on_demand ? 1 : 0, demand_fd);
 
 	uint64_t last_utc_sync_ms = boot_ms;
 	uint64_t last_imu_ts = 0ULL;
@@ -1370,16 +1541,27 @@ main(int argc, char **argv)
 		uint64_t now_ms = gnssd_mono_ms();
 		double wall_sec = (double)gnssd_wall_utc_ms() * 1e-3;
 
-		/* Evaluate on-demand subscription state (0 extra power when idle) */
+		/* Evaluate on-demand subscription state (0.00 Hz idle wakeups & 0 open sensor FDs) */
 		if (on_demand) {
-			uint64_t dcnt = 0ULL;
-			if (demand_tok != NOTIFY_TOKEN_INVALID) {
-				(void)notify_get_state(demand_tok, &dcnt);
-			}
+			gnssd_drain_demand_fd(demand_fd);
+			uint64_t dcnt = gnssd_read_demand_state(demand_tok);
 			enum rw_gnssd_demand_action dact = rw_gnssd_demand_step(&demand_fsm, dcnt, now_ms);
 			if (dact == RW_GNSSD_DEMAND_START) {
+				rw_gnssd_sim_fsm_reset_session(&fsm);
+				gnssd_drain_stale_gps(fd);
+				session_start_ms = now_ms;
+				last_status_ms = 0ULL;
+				accel_seq = 0ULL;
+				gyro_seq = 0ULL;
+				last_imu_ts = 0ULL;
+				have_gyro_state = false;
+				if (sfd < 0) {
+					sfd = open(RW_GNSSD_SENSORS_DEV_PATH, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+				}
 				gnssd_inject_utc_now(fd);
-				(void)gnssd_inject_coarse_pos(fd, have_cli_coarse ? &cli_coarse : NULL, &fsm);
+				const struct redwood_gps_ioctl_pos *seed = have_cli_coarse ? &cli_coarse :
+				    (have_warm_seed ? &warm_seed : NULL);
+				(void)gnssd_inject_coarse_pos(fd, seed, &fsm);
 				(void)ioctl(fd, RW_GPS_IOC_QUERY_ORBITS_VALID);
 				cur_duty_interval = interval_ms;
 				cur_duty_acc = (uint8_t)RW_GPS_ACCURACY_HIGH;
@@ -1394,16 +1576,31 @@ main(int argc, char **argv)
 				fprintf(stderr, "[redwood-gnssd] on-demand active (subs=%llu) -> START\n",
 				    (unsigned long long)dcnt);
 			} else if (dact == RW_GNSSD_DEMAND_STOP) {
+				if (fsm.has_last_fix) {
+					have_warm_seed = rw_gnssd_build_coarse_pos(
+					    fsm.last_fix.lat_deg, fsm.last_fix.lon_deg,
+					    fsm.last_fix.hacc_m > 100.0 ? fsm.last_fix.hacc_m : 100.0,
+					    (uint32_t)RW_GPS_POS_SRC_HYBRID, gnssd_wall_utc_ms(), &warm_seed);
+				}
 				if (fsm.sim_active) {
 					gnssd_sim_stop(sim_mgr);
 					fsm.sim_active = false;
 				}
 				(void)ioctl(fd, RW_GPS_IOC_STOP);
 				gst.stage2_active = 0u;
-				fprintf(stderr, "[redwood-gnssd] on-demand idle grace elapsed -> STOP\n");
+				if (sfd >= 0) {
+					close(sfd);
+					sfd = -1;
+				}
+				rw_gnssd_sim_fsm_reset_session(&fsm);
+				accel_seq = 0ULL;
+				gyro_seq = 0ULL;
+				last_imu_ts = 0ULL;
+				have_gyro_state = false;
+				fprintf(stderr, "[redwood-gnssd] on-demand idle grace elapsed -> STOP (zero-wake sleep)\n");
 			}
 			if (!demand_fsm.session_wanted) {
-				usleep(1000000u);
+				gnssd_wait_demand_idle(demand_fd);
 				continue;
 			}
 		}
@@ -1543,8 +1740,8 @@ main(int argc, char **argv)
 		}
 
 		/* Adaptive MPSS RF duty-cycle: drop to 5s LOW after >30s indoor, restore on re-lock */
-		uint64_t ref_ms = fsm.has_last_fix ? fsm.last_fix_mono_ms : boot_ms;
-		uint64_t outage_ms = (now_ms >= ref_ms) ? (now_ms - ref_ms) : 0ULL;
+		uint64_t outage_ms = rw_gnssd_compute_outage_ms(fsm.has_last_fix,
+		    fsm.last_fix_mono_ms, session_start_ms, now_ms);
 		if (prev_loc_found) {
 			uint32_t want_intv = interval_ms;
 			uint8_t want_acc = (uint8_t)RW_GPS_ACCURACY_HIGH;

@@ -772,8 +772,8 @@ main(void)
 		}
 		CHECK(allZero, "T8.2 expired contexts completely zeroed");
 
-		/* Fill all 64 slots, attach secret to oldest slot #0, allocate #65 -> evicts & wipes #0 */
-		uint8_t oldestH[16];
+		/* Fill all 64 slots: attach secret to #0, empty probes in #1..#63 -> #65 evicts #1 (protecting #0)! */
+		uint8_t oldestH[16], oldestEmptyH[16];
 		for (uint32_t i = 0; i < RW_ACM_MAX_CONTEXTS; i++) {
 			env.nowNs += 1000000ULL;
 			auto cr = build_drcs(RW_ACM_CMD_CREATE);
@@ -789,6 +789,8 @@ main(void)
 				auto ac = build_drcs(RW_ACM_CMD_ADD_CRED, p);
 				CHECK(rw_acm_dispatch_drcs(&env.acm, ac.data(), ac.size(), out, sizeof(out), &outLen) == 0,
 				    "T8.4 attach secret to oldest slot");
+			} else if (i == 1u) {
+				std::memcpy(oldestEmptyH, out, 16);
 			}
 		}
 		CHECK(rw_acm_active_count(&env.acm) == RW_ACM_MAX_CONTEXTS, "T8.5 64 active contexts");
@@ -796,13 +798,44 @@ main(void)
 		env.nowNs += 1000000ULL;
 		auto cr65 = build_drcs(RW_ACM_CMD_CREATE);
 		CHECK(rw_acm_dispatch_drcs(&env.acm, cr65.data(), cr65.size(), out, sizeof(out), &outLen) == 0,
-		    "T8.6 65th create evicts oldest cleanly");
+		    "T8.6 65th create evicts oldest empty probe cleanly");
 		CHECK(rw_acm_active_count(&env.acm) == RW_ACM_MAX_CONTEXTS, "T8.7 active stays 64");
-		CHECK(rw_acm_find_context(&env.acm, oldestH, env.nowNs) == nullptr, "T8.8 oldest handle evicted");
+		CHECK(rw_acm_find_context(&env.acm, oldestEmptyH, env.nowNs) == nullptr &&
+		      rw_acm_find_context(&env.acm, oldestH, env.nowNs) != nullptr,
+		    "T8.8 priority eviction evicts oldest empty probe #1 while protecting passcode slot #0");
+
+		/* Now fill ALL 64 slots with passcode payloads -> #65 MUST evict & wipe the oldest passcode slot! */
+		env.nowNs += RW_ACM_CTX_TTL_NS + 1000000ULL;
+		rw_acm_sweep_expired(&env.acm, env.nowNs);
+		uint8_t oldestPassH[16];
+		for (uint32_t i = 0; i < RW_ACM_MAX_CONTEXTS; i++) {
+			env.nowNs += 1000000ULL;
+			auto cr = build_drcs(RW_ACM_CMD_CREATE);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, cr.data(), cr.size(), out, sizeof(out), &outLen) == 0, "T8.8b fill passcode slot");
+			uint8_t hCur[16];
+			std::memcpy(hCur, out, 16);
+			if (i == 0u) {
+				std::memcpy(oldestPassH, hCur, 16);
+			}
+			std::vector<uint8_t> p(hCur, hCur + 16);
+			append_u32(p, RW_ACM_CRED_PASSPHRASE_ENTERED);
+			p.insert(p.end(), 24, 0u);
+			append_u32(p, 4u);
+			p.insert(p.end(), { 'E', 'V', 'I', 'C' });
+			append_u32(p, RW_ACM_SCOPE_CONTEXT);
+			auto ac = build_drcs(RW_ACM_CMD_ADD_CRED, p);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, ac.data(), ac.size(), out, sizeof(out), &outLen) == 0,
+			    "T8.8c attach secret to passcode slot");
+		}
+		env.nowNs += 1000000ULL;
+		auto cr65p = build_drcs(RW_ACM_CMD_CREATE);
+		CHECK(rw_acm_dispatch_drcs(&env.acm, cr65p.data(), cr65p.size(), out, sizeof(out), &outLen) == 0 &&
+		      rw_acm_find_context(&env.acm, oldestPassH, env.nowNs) == nullptr,
+		    "T8.8d when all 64 slots carry passcodes, oldest passcode slot #0 is evicted");
 		uint8_t tmpPass[64];
 		size_t tmpLen = 0;
-		CHECK(!rw_acm_copy_passphrase(&env.acm, oldestH, 16, tmpPass, sizeof(tmpPass), &tmpLen),
-		    "T8.9 evicted handle lookup misses");
+		CHECK(!rw_acm_copy_passphrase(&env.acm, oldestPassH, 16, tmpPass, sizeof(tmpPass), &tmpLen),
+		    "T8.9 evicted passcode handle lookup misses & secret wiped");
 
 		/* Expire all 64 before T9 */
 		env.nowNs += RW_ACM_CTX_TTL_NS + 1000000ULL;
@@ -1516,6 +1549,106 @@ main(void)
 			      rw_acm_is_expected_nosep_reject(RW_ACM_CMD_SEP_CONTROL, sepPkt.data(), sepPkt.size()),
 			    "T10.34 Wave 25: coreauthd 44B ACMSEPControl(0x33 DTO Ratchet) rejected -14 (never spoofed!) & log-suppressed");
 		}
+		/* 10g. Wave 27: Cold-reboot BFU -> ACM VerifyPolicy vs MKBUnlockDevice(isAcm=1) + 64-slot priority eviction */
+		{
+			/* Set passcode "246810", wrap A/C/D/P, then simulate cold reboot (fresh RwAksEngine from disk slots) */
+			uint8_t hSet[16];
+			CHECK(makeAcmWithPass("246810", true, hSet) &&
+			      runChangeSecret23g90(4u, 0x4u, nullptr, 0u, hSet, 16u, &th) == RW_AKS_RET_SUCCESS &&
+			      rw_aks_change_secret_activate(&env.aks, th, &c, &f, nullptr, nullptr) == RW_AKS_RET_SUCCESS,
+			    "T10.35 Wave 27 BFU: set passcode 246810");
+			uint8_t kIn[32], wA[40], wC[40], wD[40], wP[40], kOut[32];
+			cb_rand(&env, kIn, sizeof(kIn));
+			CHECK(rw_aks_bag_wrap(&env.aks, 6u, kIn, 32u, wA) == 0 &&
+			      rw_aks_bag_wrap(&env.aks, 7u, kIn, 32u, wC) == 0 &&
+			      rw_aks_bag_wrap(&env.aks, 8u, kIn, 32u, wD) == 0 &&
+			      rw_aks_bag_wrap(&env.aks, 12u, kIn, 32u, wP) == 0,
+			    "T10.36 Wave 27 BFU: wrap A/C/D/P before cold reboot");
+
+			/* Cold reboot: fresh RwAksEngine + fresh RwAcmEngine loaded from persistent disk slots */
+			init_env(&env);
+			bool lchg = false;
+			rw_aks_engine_load(&env.aks, &lchg);
+			CHECK(env.aks.record.hasPasscode == 1u && env.aks.locked && !env.aks.unlockedOnce &&
+			      rw_aks_state_flags(true, env.aks.locked, env.aks.unlockedOnce, env.aks.damaged) == 1u &&
+			      rw_aks_bag_unwrap(&env.aks, 6u, wA, 40u, kOut) == RW_AKS_RET_NOT_PERMITTED &&
+			      rw_aks_bag_unwrap(&env.aks, 7u, wC, 40u, kOut) == RW_AKS_RET_NOT_PERMITTED &&
+			      rw_aks_bag_unwrap(&env.aks, 12u, wP, 40u, kOut) == RW_AKS_RET_NOT_PERMITTED &&
+			      rw_aks_bag_unwrap(&env.aks, 8u, wD, 40u, kOut) == RW_AKS_RET_SUCCESS,
+			    "T10.37 Wave 27 BFU: cold reboot starts BFU (ss=0x1, A/C/P shut 0xe00002e2, D open)");
+
+			/* Create ACM ctx with passcode, VerifyPolicy succeeds (sat=1) WITHOUT unlocking BFU! */
+			uint8_t hBfu[16];
+			CHECK(makeAcmWithPass("246810", false, hBfu), "T10.38 create BFU ACM context");
+			uint32_t satB = 0u;
+			ParsedReq prB;
+			auto vpB = build_verify_req(hBfu, "DeviceOwnerAuthentication", 0u);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vpB.data(), vpB.size(), out, sizeof(out), &outLen) == 0 &&
+			      parse_verify_resp_23g90(out, outLen, &satB, &prB) && satB == 1u &&
+			      env.aks.locked && !env.aks.unlockedOnce,
+			    "T10.39 Wave 27 BFU: ACMContextVerifyPolicy verifies without prematurely unlocking BFU");
+
+			/* MKBUnlockDevice(isAcm=1) via rw_aks_resolve_unlock_secret transitions BFU -> AFU! */
+			uint8_t uPass[RW_AKS_MAX_SECRET];
+			size_t uLen = 0u;
+			bool acmRes = false;
+			CHECK(rw_aks_resolve_unlock_secret(true, hBfu, 16u, acmBridge, &env, uPass, &uLen, &acmRes) == RW_AKS_RET_SUCCESS &&
+			      acmRes && uLen == 6u && std::memcmp(uPass, "246810", 6u) == 0,
+			    "T10.40 Wave 27 BFU: rw_aks_resolve_unlock_secret(isAcm=1) unwraps live BFU ACM handle");
+			bool uChg = false, uFirst = false;
+			CHECK(rw_aks_try_passcode_sync(&env.aks, uPass, uLen, true, &uChg, &uFirst) == RW_AKS_RET_SUCCESS &&
+			      uChg && uFirst && !env.aks.locked && env.aks.unlockedOnce &&
+			      rw_aks_state_flags(true, env.aks.locked, env.aks.unlockedOnce, env.aks.damaged) == 4u &&
+			      rw_aks_bag_unwrap(&env.aks, 6u, wA, 40u, kOut) == RW_AKS_RET_SUCCESS &&
+			      rw_aks_bag_unwrap(&env.aks, 7u, wC, 40u, kOut) == RW_AKS_RET_SUCCESS &&
+			      rw_aks_bag_unwrap(&env.aks, 12u, wP, 40u, kOut) == RW_AKS_RET_SUCCESS,
+			    "T10.41 Wave 27 BFU: MKBUnlockDevice(ACM) triggers first=true AFU (ss=0x4) & opens A/C/P");
+			rw_aks_wipe(uPass, sizeof(uPass));
+
+			/* Re-lock -> ss=0x5, Class C stays open, A/P shut */
+			rw_aks_engine_lock(&env.aks, &uChg);
+			CHECK(env.aks.locked && env.aks.unlockedOnce &&
+			      rw_aks_state_flags(true, env.aks.locked, env.aks.unlockedOnce, env.aks.damaged) == 5u &&
+			      rw_aks_bag_unwrap(&env.aks, 7u, wC, 40u, kOut) == RW_AKS_RET_SUCCESS &&
+			      rw_aks_bag_unwrap(&env.aks, 6u, wA, 40u, kOut) == RW_AKS_RET_NOT_PERMITTED &&
+			      rw_aks_bag_unwrap(&env.aks, 12u, wP, 40u, kOut) == RW_AKS_RET_NOT_PERMITTED,
+			    "T10.42 Wave 27 AFU re-lock: ss=0x5, Class C stays open, A/P wiped");
+
+			/* Priority-aware 64-slot eviction: pin 2 passcode contexts + 1 multi-ref context, flood 200 empty probes! */
+			uint8_t hPinPass[16], hPinMc[16], hPinRef[16];
+			CHECK(makeAcmWithPass("246810", false, hPinPass) &&
+			      makeAcmWithPass("654321", true, hPinMc),
+			    "T10.43 create 2 active passcode contexts");
+			auto crRef = build_drcs(RW_ACM_CMD_CREATE);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, crRef.data(), crRef.size(), out, sizeof(out), &outLen) == 0,
+			    "T10.44a create multi-ref context");
+			std::memcpy(hPinRef, out, 16u);
+			auto extCmd = build_drcs(RW_ACM_CMD_CREATE_EXT, std::vector<uint8_t>(hPinRef, hPinRef + 16));
+			CHECK(rw_acm_dispatch_drcs(&env.acm, extCmd.data(), extCmd.size(), out, sizeof(out), &outLen) == 0,
+			    "T10.44b bump refCount=2 on hPinRef");
+			for (int i = 0; i < 200; i++) {
+				env.nowNs += 1000000ULL; /* +1 ms each (well inside 300 s TTL) */
+				auto crProbe = build_drcs(RW_ACM_CMD_CREATE);
+				CHECK(rw_acm_dispatch_drcs(&env.acm, crProbe.data(), crProbe.size(), out, sizeof(out), &outLen) == 0,
+				    "T10.45 background daemon probe context create");
+			}
+			uint8_t pCheck[RW_ACM_MAX_SECRET];
+			size_t pCheckLen = 0u;
+			CHECK(rw_acm_active_count(&env.acm) == RW_ACM_MAX_CONTEXTS &&
+			      rw_acm_copy_passphrase(&env.acm, hPinPass, 16u, pCheck, sizeof(pCheck), &pCheckLen) &&
+			      pCheckLen == 6u && std::memcmp(pCheck, "246810", 6u) == 0 &&
+			      rw_acm_copy_passphrase(&env.acm, hPinMc, 16u, pCheck, sizeof(pCheck), &pCheckLen) &&
+			      pCheckLen == 6u && std::memcmp(pCheck, "654321", 6u) == 0 &&
+			      rw_acm_find_context(&env.acm, hPinRef, env.nowNs) != nullptr,
+			    "T10.46 Wave 27 priority eviction: 200 probe floods NEVER evict active passcode or multi-ref contexts!");
+			/* Oversized 20B handle MUST be rejected by rw_acm_copy_passphrase (exact 16B guard) */
+			uint8_t overH[20];
+			std::memcpy(overH, hPinPass, 16u);
+			overH[16] = overH[17] = overH[18] = overH[19] = 0xAAu;
+			CHECK(!rw_acm_copy_passphrase(&env.acm, overH, sizeof(overH), pCheck, sizeof(pCheck), &pCheckLen),
+			    "T10.47 Wave 27 exact 16B ACM handle guard rejects 20B oversized handle");
+			rw_aks_wipe(pCheck, sizeof(pCheck));
+		}
 	}
 
 	CHECK(env.allocs == env.frees, "T11.1 zero heap leak (allocs == frees)");
@@ -1803,9 +1936,84 @@ int main(void) {
 		}
 	});
 
+	/* Thread 4 (Wave 27): multi-process 64-slot CREATE/CREATE_EXT/DELETE churn + concurrent MKBUnlockDevice(isAcm=1) */
+	std::thread t4([&]() {
+		uint8_t out[64];
+		size_t outLen = 0u;
+		while (!stop.load()) {
+			uint8_t h1[16], h2[16];
+			{
+				std::lock_guard<std::mutex> mg(env.acmLock);
+				auto cr1 = mk_drcs(RW_ACM_CMD_CREATE);
+				if (rw_acm_dispatch_drcs(&env.acm, cr1.data(), cr1.size(), out, sizeof(out), &outLen) != 0) {
+					fails++; break;
+				}
+				std::memcpy(h1, out, 16u);
+				auto crExt = mk_drcs(RW_ACM_CMD_CREATE_EXT, std::vector<uint8_t>(h1, h1 + 16));
+				(void)rw_acm_dispatch_drcs(&env.acm, crExt.data(), crExt.size(), out, sizeof(out), &outLen);
+				/* Also churn an uncredentialed probe context */
+				auto cr2 = mk_drcs(RW_ACM_CMD_CREATE);
+				if (rw_acm_dispatch_drcs(&env.acm, cr2.data(), cr2.size(), out, sizeof(out), &outLen) != 0) {
+					fails++; break;
+				}
+				std::memcpy(h2, out, 16u);
+				std::vector<uint8_t> ap(h1, h1 + 16);
+				uint8_t hdr[32] = {};
+				rw_acm_store32_le(hdr, RW_ACM_CRED_PASSPHRASE_ENTERED);
+				rw_acm_store32_le(hdr + 28u, 6u);
+				ap.insert(ap.end(), hdr, hdr + 32u);
+				const char *p = "246810";
+				ap.insert(ap.end(), (const uint8_t *)p, (const uint8_t *)p + 6);
+				uint8_t sc[4] = {};
+				rw_acm_store32_le(sc, RW_ACM_SCOPE_CONTEXT);
+				ap.insert(ap.end(), sc, sc + 4u);
+				auto ac = mk_drcs(RW_ACM_CMD_ADD_CRED, ap);
+				(void)rw_acm_dispatch_drcs(&env.acm, ac.data(), ac.size(), out, sizeof(out), &outLen);
+			}
+			/* Resolve ACM outside kdfLock/aksLock, then run MKBUnlockDevice path */
+			uint8_t uPass[RW_AKS_MAX_SECRET];
+			size_t uLen = 0u;
+			bool acmRes = false;
+			(void)rw_aks_resolve_unlock_secret(true, h1, 16u, ts_copy_acm, &env, uPass, &uLen, &acmRes);
+			if (acmRes) {
+				std::lock_guard<std::mutex> kg(env.kdfLock);
+				RwAksKdfParams kp;
+				uint64_t gSnap = 0u;
+				int32_t prep = 1;
+				{
+					std::lock_guard<std::mutex> ag(env.aksLock);
+					prep = rw_aks_try_prepare(&env.aks, &kp, &gSnap);
+				}
+				if (prep == 0) {
+					uint8_t key[32]; uint32_t ms = 0u;
+					if (rw_aks_run_kdf(&env.aks.ops, &kp, uPass, uLen, key, &ms) == 0) {
+						std::lock_guard<std::mutex> ag(env.aksLock);
+						(void)rw_aks_try_commit(&env.aks, key, gSnap, ms, true, nullptr, nullptr, nullptr);
+					}
+					rw_aks_wipe(key, sizeof(key));
+				}
+			}
+			rw_aks_wipe(uPass, sizeof(uPass));
+			{
+				std::lock_guard<std::mutex> mg(env.acmLock);
+				/* Drop both refs on h1 + delete h2 cleanly -> zero leaked slots */
+				auto d1 = mk_drcs(RW_ACM_CMD_DELETE, std::vector<uint8_t>(h1, h1 + 16));
+				(void)rw_acm_dispatch_drcs(&env.acm, d1.data(), d1.size(), out, sizeof(out), &outLen);
+				(void)rw_acm_dispatch_drcs(&env.acm, d1.data(), d1.size(), out, sizeof(out), &outLen);
+				auto d2 = mk_drcs(RW_ACM_CMD_DELETE, std::vector<uint8_t>(h2, h2 + 16));
+				(void)rw_acm_dispatch_drcs(&env.acm, d2.data(), d2.size(), out, sizeof(out), &outLen);
+			}
+		}
+	});
+
 	t1.join();
 	t2.join();
 	t3.join();
+	t4.join();
+	{
+		std::lock_guard<std::mutex> mg(env.acmLock);
+		if (rw_acm_active_count(&env.acm) != 0u) fails++;
+	}
 	if (env.allocs.load() != env.frees.load()) fails++;
 	std::printf("ACM_KS_TSAN_SUMMARY: fails=%d allocs=%zu frees=%zu\n",
 	    fails.load(), env.allocs.load(), env.frees.load());
@@ -1873,11 +2081,16 @@ def static_audit() -> None:
     assert "rw_aks_change_secret_extract_params(args->scalarInput, args->scalarInputCount)" in ks_cpp
     assert "params = args->scalarInput[2]" not in ks_cpp, "P0 regression: scalarInput[2] is slot, NEVER params!"
     assert "rw_aks_resolve_change_secrets" in ks_cpp
+    assert "rw_aks_resolve_unlock_secret" in ks_cpp
+    assert "rw_acm_ctx_has_passcode_payload" in acm_h
+    assert "extLen != RW_ACM_HANDLE_SIZE" in acm_h
     assert "rw_aks_change_secret_stage" in ks_cpp
     assert "rw_aks_change_secret_activate" in ks_cpp
     assert "rw_aks_change_secret_abort" in ks_cpp
     cs_idx = ks_cpp.index("AppleKeyStoreUserClient::handleChangeSecret(")
     assert ks_cpp.index("rw_aks_resolve_change_secrets(", cs_idx) < ks_cpp.index("IOLockLock(gKdfLock);", cs_idx)
+    ul_idx = ks_cpp.index("AppleKeyStoreUserClient::handleUnlock(")
+    assert ks_cpp.index("rw_aks_resolve_unlock_secret(", ul_idx) < ks_cpp.index("IOLockLock(gKdfLock);", ul_idx)
 
 
 def main() -> None:

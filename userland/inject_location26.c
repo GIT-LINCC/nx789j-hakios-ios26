@@ -211,12 +211,17 @@ rw_loc_verify_heading_type_encoding(const char *enc)
 	if (enc == NULL) {
 		return false;
 	}
-	p = strchr(enc, '{');
-	if (p == NULL) {
+	p = enc;
+	while (*p != '\0' && *p != '{') {
+		p++;
+	}
+	if (*p != '{') {
 		return false;
 	}
-	p = strchr(p, '=');
-	if (p == NULL) {
+	while (*p != '\0' && *p != '=') {
+		p++;
+	}
+	if (*p != '=') {
 		return false;
 	}
 	p++;
@@ -1331,6 +1336,16 @@ rw_loc_normalize_heading_orient(int64_t raw_orient)
 	return RW_CL_ORIENT_PORTRAIT;
 }
 
+/* Wave 27: locationd <-> redwood_gnssd zero-idle on-demand demand token encoder */
+#define RW_LOC_DEMAND_NOTIFY_NAME       "com.redwood.location.demand"
+#define RW_LOC_DEMAND_PID_TAG           (1ULL << 63)
+
+static inline uint64_t
+rw_loc_demand_encode_pid(uint32_t pid)
+{
+	return (pid > 0u) ? (RW_LOC_DEMAND_PID_TAG | (uint64_t)(pid & 0x7FFFFFFFu)) : 0ULL;
+}
+
 /* ========================================================================== *
  * Darwin / iOS 26 Runtime Integration (arm64e dylib only; skipped in tests)  *
  * ========================================================================== */
@@ -1342,6 +1357,7 @@ rw_loc_normalize_heading_orient(int64_t raw_orient)
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
@@ -1388,12 +1404,19 @@ say(const char *fmt, ...)
 	}
 }
 
-static void
+static id
+rw_msg0(id obj, const char *sel)
+{
+	if (obj == nil) {
+		return nil;
+	}
+	return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel));
+}
+
+static inline void
 rw_objc_rel(id obj)
 {
-	if (obj != nil) {
-		((void (*)(id, SEL))objc_msgSend)(obj, sel_registerName("release"));
-	}
+	(void)rw_msg0(obj, "release");
 }
 
 static bool
@@ -1409,16 +1432,22 @@ static void
 rw_mkdir_p(const char *path, mode_t mode)
 {
 	char tmp[256];
-	size_t len;
+	size_t len = 0u;
 
 	if (path == NULL) {
 		return;
 	}
-	len = strlen(path);
-	if (len == 0u || len >= sizeof(tmp)) {
+	while (path[len] != '\0') {
+		if (len + 1u >= sizeof(tmp)) {
+			return;
+		}
+		tmp[len] = path[len];
+		len++;
+	}
+	if (len == 0u) {
 		return;
 	}
-	memcpy(tmp, path, len + 1u);
+	tmp[len] = '\0';
 	for (char *p = tmp + 1; *p != '\0'; p++) {
 		if (*p == '/') {
 			*p = '\0';
@@ -1431,12 +1460,14 @@ rw_mkdir_p(const char *path, mode_t mode)
 
 /* ---- Role 1: locationd startup hygiene (zero background threads, fast ExitTimeOut=3) ---- */
 
-static void
+static inline void
 rw_locationd_init(void)
 {
 	CFPropertyListRef cur;
 	bool seeded = false;
 	int enabled_state = -1;
+	int dtok = 0;
+	pid_t pid = getpid();
 	void *pool = objc_autoreleasePoolPush();
 
 	rw_mkdir_p("/private/var/root/Library/Caches/locationd", 0755);
@@ -1478,8 +1509,12 @@ rw_locationd_init(void)
 		wifi_svc_sup = ((BOOL (*)(Class, SEL))objc_msgSend)(wsv, s_sup) ? 1 : 0;
 	}
 
+	if (notify_register_check(RW_LOC_DEMAND_NOTIFY_NAME, &dtok) == NOTIFY_STATUS_OK) {
+		(void)notify_set_state(dtok, rw_loc_demand_encode_pid((uint32_t)pid));
+		(void)notify_post(RW_LOC_DEMAND_NOTIFY_NAME);
+	}
 	say("[redwood26-location] locationd ready (pid=%d, loc_en=%d%s, wifi_loc=%d, wifi_svc=%d)\n",
-	    (int)getpid(), enabled_state, seeded ? ":seeded" : "", wifi_loc_sup, wifi_svc_sup);
+	    (int)pid, enabled_state, seeded ? ":seeded" : "", wifi_loc_sup, wifi_svc_sup);
 	objc_autoreleasePoolPop(pool);
 }
 
@@ -1592,39 +1627,55 @@ rw_clear_slot_locked(unsigned idx)
 	return old_h;
 }
 
-static id
-rw_remove_mgr_locked(id mgr)
+static int
+rw_find_mgr_locked(uintptr_t key)
 {
-	uintptr_t key = (uintptr_t)mgr;
-	for (unsigned i = 0u; i < RW_MAX_HEADING_MANAGERS; i++) {
-		if (g_mgrs[i].mgr_key == key && key != 0u) {
-			return rw_clear_slot_locked(i);
+	if (key != 0u) {
+		for (unsigned i = 0u; i < RW_MAX_HEADING_MANAGERS; i++) {
+			if (g_mgrs[i].mgr_key == key) {
+				return (int)i;
+			}
 		}
 	}
-	return nil;
+	return -1;
 }
 
-static id
+static int
+rw_find_cm_locked(uintptr_t key)
+{
+	if (key != 0u) {
+		for (unsigned i = 0u; i < RW_MAX_CM_MANAGERS; i++) {
+			if (g_cm_mgrs[i].mgr_key == key) {
+				return (int)i;
+			}
+		}
+	}
+	return -1;
+}
+
+static inline id
+rw_remove_mgr_locked(id mgr)
+{
+	int idx = rw_find_mgr_locked((uintptr_t)mgr);
+	return (idx >= 0) ? rw_clear_slot_locked((unsigned)idx) : nil;
+}
+
+static inline id
 rw_make_cl_heading(const struct rw_cl_client_heading *ch)
 {
 	Class cls;
-	SEL s_alloc, s_init;
 	id obj;
 
 	if (!g_heading_abi_ok || ch == NULL) {
 		return nil;
 	}
 	cls = objc_getClass("CLHeading");
-	if (cls == Nil) {
-		return nil;
-	}
-	s_alloc = sel_registerName("alloc");
-	s_init = sel_registerName("initWithClientHeading:");
-	obj = ((id (*)(Class, SEL))objc_msgSend)(cls, s_alloc);
+	obj = rw_msg0((id)cls, "alloc");
 	if (obj == nil) {
 		return nil;
 	}
-	return ((id (*)(id, SEL, struct rw_cl_client_heading))objc_msgSend)(obj, s_init, *ch);
+	return ((id (*)(id, SEL, struct rw_cl_client_heading))objc_msgSend)(
+	    obj, sel_registerName("initWithClientHeading:"), *ch);
 }
 
 typedef struct {
@@ -1656,12 +1707,18 @@ rw_loc_mag_ctl(int fd, uint32_t en)
 	return (fd >= 0) && (ioctl(fd, RW_LOC_SNSIOC_MAG_CTL, &ctl) == 0);
 }
 
+static uint64_t
+rw_mono_uptime_ms(void)
+{
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
+}
+
 static void
 rw_dispatch_heading_main_cb(void *raw_ctx)
 {
 	struct rw_heading_dispatch_ctx *ctx = (struct rw_heading_dispatch_ctx *)raw_ctx;
 	void *pool;
-	SEL s_del, s_cb, s_loc, s_coord, s_hacc, s_hfilt, s_ret;
+	SEL s_del, s_cb, s_loc, s_coord, s_hacc, s_hfilt;
 
 	if (ctx == NULL) {
 		return;
@@ -1673,7 +1730,6 @@ rw_dispatch_heading_main_cb(void *raw_ctx)
 	s_coord = sel_registerName("coordinate");
 	s_hacc = sel_registerName("horizontalAccuracy");
 	s_hfilt = sel_registerName("headingFilter");
-	s_ret = sel_registerName("retain");
 
 	for (unsigned i = 0u; i < ctx->count; i++) {
 		id mgr = ctx->mgrs[i]; /* strongly retained until loop iteration end */
@@ -1684,12 +1740,8 @@ rw_dispatch_heading_main_cb(void *raw_ctx)
 			continue;
 		}
 		os_unfair_lock_lock(&g_loc_lock);
-		for (unsigned j = 0u; j < RW_MAX_HEADING_MANAGERS; j++) {
-			if (g_mgrs[j].mgr_key == key && !g_mgrs[j].native_seen) {
-				still_active = true;
-				break;
-			}
-		}
+		int j = rw_find_mgr_locked(key);
+		still_active = (j >= 0 && !g_mgrs[j].native_seen);
 		os_unfair_lock_unlock(&g_loc_lock);
 		if (!still_active) {
 			rw_objc_rel(mgr);
@@ -1703,7 +1755,7 @@ rw_dispatch_heading_main_cb(void *raw_ctx)
 				double hacc = ((double (*)(id, SEL))objc_msgSend)(loc, s_hacc);
 				if (hacc >= 0.0 && hacc < 50000.0) {
 					rw_cl_coord2d_t c = ((rw_cl_coord2d_t (*)(id, SEL))objc_msgSend)(loc, s_coord);
-					uint64_t now_ms = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
+					uint64_t now_ms = rw_mono_uptime_ms();
 					struct rw_loc_fix best;
 					os_unfair_lock_lock(&g_loc_lock);
 					(void)rw_loc_fusion_ingest_wifi(&g_fusion, c.lat, c.lon, hacc, now_ms);
@@ -1729,19 +1781,17 @@ rw_dispatch_heading_main_cb(void *raw_ctx)
 
 		bool should_deliver = false;
 		id old_h = nil;
-		id new_h_ret = ((id (*)(id, SEL))objc_msgSend)(heading, s_ret);
+		id new_h_ret = rw_msg0(heading, "retain");
 
 		os_unfair_lock_lock(&g_loc_lock);
 		g_heading_orient = norm_o;
-		for (unsigned j = 0u; j < RW_MAX_HEADING_MANAGERS; j++) {
-			if (g_mgrs[j].mgr_key == key && !g_mgrs[j].native_seen) {
-				should_deliver = rw_heading_filter_should_deliver(
-				    &g_mgrs[j].flt, ctx->ch.magneticHeading, filter_deg);
-				old_h = g_mgrs[j].last_heading;
-				g_mgrs[j].last_heading = new_h_ret;
-				new_h_ret = nil; /* ownership transferred into slot */
-				break;
-			}
+		j = rw_find_mgr_locked(key);
+		if (j >= 0 && !g_mgrs[j].native_seen) {
+			should_deliver = rw_heading_filter_should_deliver(
+			    &g_mgrs[j].flt, ctx->ch.magneticHeading, filter_deg);
+			old_h = g_mgrs[j].last_heading;
+			g_mgrs[j].last_heading = new_h_ret;
+			new_h_ret = nil; /* ownership transferred into slot */
 		}
 		os_unfair_lock_unlock(&g_loc_lock);
 
@@ -1799,12 +1849,6 @@ rw_dispatch_heading_on_main(struct rw_cl_client_heading ch)
 		return;
 	}
 	dispatch_async_f(dispatch_get_main_queue(), ctx, rw_dispatch_heading_main_cb);
-}
-
-static uint64_t
-rw_mono_uptime_ms(void)
-{
-	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
 }
 
 static bool
@@ -1973,7 +2017,7 @@ rw_maybe_spawn_reader_thread(bool start_thread)
 	}
 }
 
-static void
+static inline void
 rw_cl_detach(id self)
 {
 	id old_h;
@@ -1983,6 +2027,20 @@ rw_cl_detach(id self)
 	rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
 	os_unfair_lock_unlock(&g_loc_lock);
 	rw_objc_rel(old_h);
+}
+
+static inline void
+rw_cm_detach(id mgr)
+{
+	os_unfair_lock_lock(&g_loc_lock);
+	int idx = rw_find_cm_locked((uintptr_t)mgr);
+	if (idx >= 0) {
+		g_cm_mgrs[idx].mgr_key = 0u;
+		g_cm_mgrs[idx].ref_frame = 0u;
+		g_cm_mgrs[idx].native_seen = false;
+	}
+	rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
+	os_unfair_lock_unlock(&g_loc_lock);
 }
 
 static void
@@ -2002,32 +2060,28 @@ rw_start_updating_heading(id self, SEL cmd)
 
 	os_unfair_lock_lock(&g_loc_lock);
 	g_heading_orient = norm_o;
+	int slot = -1;
 	bool found = false;
 	for (unsigned i = 0u; i < RW_MAX_HEADING_MANAGERS; i++) {
 		if (g_mgrs[i].mgr_key == key) {
 			found = true;
 			break;
 		}
-	}
-	if (!found) {
-		for (unsigned i = 0u; i < RW_MAX_HEADING_MANAGERS; i++) {
-			if (g_mgrs[i].mgr_key == 0u) {
-				g_mgrs[i].mgr_key = key;
-				(void)objc_storeWeak(&g_mgrs[i].weak_mgr, self);
-				g_mgrs[i].last_heading = nil;
-				memset(&g_mgrs[i].flt, 0, sizeof(g_mgrs[i].flt));
-				g_mgrs[i].native_seen = false;
-				break;
-			}
+		if (slot < 0 && g_mgrs[i].mgr_key == 0u) {
+			slot = (int)i;
 		}
+	}
+	if (!found && slot >= 0) {
+		g_mgrs[slot].mgr_key = key;
+		(void)objc_storeWeak(&g_mgrs[slot].weak_mgr, self);
+		g_mgrs[slot].last_heading = nil;
+		memset(&g_mgrs[slot].flt, 0, sizeof(g_mgrs[slot].flt));
+		g_mgrs[slot].native_seen = false;
 	}
 	start_thread = rw_reader_ctl_on_start(&g_reader_ctl, rw_active_mgr_count_locked());
 	os_unfair_lock_unlock(&g_loc_lock);
 	rw_maybe_spawn_reader_thread(start_thread);
 }
-
-static void
-rw_cm_detach(id mgr);
 
 static void
 rw_detach_and_call(id self, SEL cmd, unsigned orig_idx, bool is_cm)
@@ -2064,31 +2118,22 @@ rw_get_heading(id self, SEL cmd)
 		return native_h;
 	}
 	id cached = nil;
-	uintptr_t key = (uintptr_t)self;
 	os_unfair_lock_lock(&g_loc_lock);
-	for (unsigned i = 0u; i < RW_MAX_HEADING_MANAGERS; i++) {
-		if (g_mgrs[i].mgr_key == key && key != 0u && g_mgrs[i].last_heading != nil) {
-			cached = ((id (*)(id, SEL))objc_msgSend)(g_mgrs[i].last_heading, sel_registerName("retain"));
-			break;
-		}
+	int i = rw_find_mgr_locked((uintptr_t)self);
+	if (i >= 0) {
+		cached = rw_msg0(g_mgrs[i].last_heading, "retain");
 	}
 	os_unfair_lock_unlock(&g_loc_lock);
-	if (cached != nil) {
-		return ((id (*)(id, SEL))objc_msgSend)(cached, sel_registerName("autorelease"));
-	}
-	return nil;
+	return rw_msg0(cached, "autorelease");
 }
 
 static void
 rw_on_client_event_heading(id self, SEL cmd, id evt)
 {
-	uintptr_t key = (uintptr_t)self;
 	os_unfair_lock_lock(&g_loc_lock);
-	for (unsigned i = 0u; i < RW_MAX_HEADING_MANAGERS; i++) {
-		if (g_mgrs[i].mgr_key == key && key != 0u) {
-			g_mgrs[i].native_seen = true; /* yield to native locationd heading */
-			break;
-		}
+	int i = rw_find_mgr_locked((uintptr_t)self);
+	if (i >= 0) {
+		g_mgrs[i].native_seen = true; /* yield to native locationd heading */
 	}
 	rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
 	os_unfair_lock_unlock(&g_loc_lock);
@@ -2144,8 +2189,9 @@ rw_try_hook_group(bool *hooked, bool *abi_ok, const char *cls_name, const char *
 	*hooked = true;
 	os_unfair_lock_unlock(&g_loc_lock);
 
+	const char *pn = getprogname();
 	say("[redwood26-location] %s %s armed (hooks=%d, %s=%d)\n",
-	    getprogname() ? getprogname() : "?", label, hooks, abi_tag, *abi_ok ? 1 : 0);
+	    pn ? pn : "?", label, hooks, abi_tag, *abi_ok ? 1 : 0);
 }
 
 static inline void
@@ -2166,24 +2212,6 @@ rw_try_hook_corelocation(void)
 }
 
 /* ---- Native-yielding CMMotionManager DeviceMotion fallback (Compass / Maps / Weather) ---- */
-
-static void
-rw_cm_detach(id mgr)
-{
-	uintptr_t key = (uintptr_t)mgr;
-
-	os_unfair_lock_lock(&g_loc_lock);
-	for (unsigned i = 0u; i < RW_MAX_CM_MANAGERS; i++) {
-		if (g_cm_mgrs[i].mgr_key == key && key != 0u) {
-			g_cm_mgrs[i].mgr_key = 0u;
-			g_cm_mgrs[i].ref_frame = 0u;
-			g_cm_mgrs[i].native_seen = false;
-			break;
-		}
-	}
-	rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
-	os_unfair_lock_unlock(&g_loc_lock);
-}
 
 static void
 rw_cm_start_common(id self, uint64_t ref_frame)
@@ -2272,11 +2300,9 @@ rw_cm_get_device_motion(id self, SEL cmd)
 		double nh = ((double (*)(id, SEL))objc_msgSend)(native_dm, sel_registerName("heading"));
 		if (isfinite(nh) && nh >= 0.0) {
 			os_unfair_lock_lock(&g_loc_lock);
-			for (unsigned i = 0u; i < RW_MAX_CM_MANAGERS; i++) {
-				if (g_cm_mgrs[i].mgr_key == key && key != 0u) {
-					g_cm_mgrs[i].native_seen = true;
-					break;
-				}
+			int idx = rw_find_cm_locked(key);
+			if (idx >= 0) {
+				g_cm_mgrs[idx].native_seen = true;
 			}
 			rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
 			os_unfair_lock_unlock(&g_loc_lock);
@@ -2287,33 +2313,22 @@ rw_cm_get_device_motion(id self, SEL cmd)
 		return native_dm;
 	}
 
-	bool active = false;
-	bool want_true = false;
 	struct rw_cm_device_motion_arg dm_arg;
 	struct rw_cm_device_motion_internal_arg dm_int;
 	bool ok = false;
 
 	os_unfair_lock_lock(&g_loc_lock);
-	for (unsigned i = 0u; i < RW_MAX_CM_MANAGERS; i++) {
-		if (g_cm_mgrs[i].mgr_key == key && key != 0u) {
-			active = true;
-			want_true = (g_cm_mgrs[i].ref_frame == 8ULL);
-			break;
-		}
-	}
-	if (active) {
-		ok = rw_compass_compute_device_motion(&g_compass, want_true, &dm_arg, &dm_int);
+	int idx = rw_find_cm_locked(key);
+	if (idx >= 0) {
+		ok = rw_compass_compute_device_motion(&g_compass,
+		    g_cm_mgrs[idx].ref_frame == 8ULL, &dm_arg, &dm_int);
 	}
 	os_unfair_lock_unlock(&g_loc_lock);
 	if (!ok) {
 		return native_dm;
 	}
 
-	Class dm_cls = objc_getClass("CMDeviceMotion");
-	if (dm_cls == Nil) {
-		return native_dm;
-	}
-	id obj = ((id (*)(Class, SEL))objc_msgSend)(dm_cls, sel_registerName("alloc"));
+	id obj = rw_msg0((id)objc_getClass("CMDeviceMotion"), "alloc");
 	if (obj == nil) {
 		return native_dm;
 	}
@@ -2321,10 +2336,7 @@ rw_cm_get_device_motion(id self, SEL cmd)
 	obj = ((id (*)(id, SEL, struct rw_cm_device_motion_arg,
 	    struct rw_cm_device_motion_internal_arg, double))objc_msgSend)(
 	    obj, sel_registerName("initWithDeviceMotion:internal:timestamp:"), dm_arg, dm_int, ts_s);
-	if (obj == nil) {
-		return native_dm;
-	}
-	return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("autorelease"));
+	return (obj != nil) ? rw_msg0(obj, "autorelease") : native_dm;
 }
 
 static inline void

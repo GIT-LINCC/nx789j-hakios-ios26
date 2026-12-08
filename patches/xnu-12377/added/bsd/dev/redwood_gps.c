@@ -1815,6 +1815,10 @@ rw_gps_state_on_qmi_rx_ring(struct rw_gps_probe_state *st, struct rw_gps_ring *r
 			    gps_qmi_find_tlv(tlvs, tlv_len, 0x10u, &v, &vl) && vl >= 10u) {
 				st->orbits_valid_start_utc = gps_rd64(v);
 				st->orbits_valid_hours = gps_rd16(v + 8u);
+			} else if (ind_st != RW_GPS_IND_SUCCESS && ind_st != RW_GPS_IND_PHONE_OFFLINE) {
+				/* Expired/absent ephemeris on modem: clear cached validity so XTRA refreshes */
+				st->orbits_valid_start_utc = 0ULL;
+				st->orbits_valid_hours = 0u;
 			}
 			return true;
 		}
@@ -1823,18 +1827,21 @@ rw_gps_state_on_qmi_rx_ring(struct rw_gps_probe_state *st, struct rw_gps_ring *r
 				st->rx_bad_packets++;
 				return false;
 			}
+			/* Ignore duplicate or stale late INDs from timed-out parts while another part is inflight */
+			if (!st->xtra_inflight) {
+				return true;
+			}
+			bool has_part_tlv = (gps_qmi_find_tlv(tlvs, tlv_len, 0x10u, &v, &vl) && vl >= 2u);
+			uint16_t ack_part = has_part_tlv ? gps_rd16(v) : st->xtra_last_part_sent;
+			if (has_part_tlv && ack_part != st->xtra_last_part_sent) {
+				return true;
+			}
 			st->xtra_inflight = false;
 			st->xtra_sent_ms = 0ULL;
 			st->xtra_last_ind_status = (int16_t)ind_st;
-			if (ind_st == RW_GPS_IND_SUCCESS) {
-				uint16_t ack_part = st->xtra_last_part_sent;
-				if (gps_qmi_find_tlv(tlvs, tlv_len, 0x10u, &v, &vl) && vl >= 2u) {
-					ack_part = gps_rd16(v);
-				}
-				if (ack_part == st->xtra_last_part_sent &&
-				    st->xtra_parts_acked < st->xtra_total_parts) {
-					st->xtra_parts_acked++;
-				}
+			if (ind_st == RW_GPS_IND_SUCCESS &&
+			    st->xtra_parts_acked < st->xtra_total_parts) {
+				st->xtra_parts_acked++;
 			}
 			return true;
 		}
@@ -2150,7 +2157,9 @@ rw_gps_state_stop_stage2(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn, void
 		st->stage2_active = false;
 		return ENOTCONN;
 	}
-	len = rw_gps_encode_stop_req(pkt, sizeof(pkt), gps_alloc_txn(st), st->session_id);
+	uint8_t stop_sid = (st->session_id != 0u) ? st->session_id :
+	    ((st->desired_session_id != 0u) ? st->desired_session_id : 1u);
+	len = rw_gps_encode_stop_req(pkt, sizeof(pkt), gps_alloc_txn(st), stop_sid);
 	if (len == 0u) {
 		return EINVAL;
 	}
@@ -2614,16 +2623,24 @@ gps_dev_open(__unused dev_t dev, int flags, __unused int devtype, __unused struc
 }
 
 static int
-gps_dev_close(__unused dev_t dev, int flags, __unused int devtype, struct proc *p)
+gps_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
 {
 	lck_mtx_lock(&gps_lock);
 	if (p != NULL) {
 		rw_gps_ring_release_pid(&g_gps_ring, (int32_t)proc_pid(p));
 	}
-	if ((flags & FWRITE) != 0 && g_gps_writer_opens > 0u) {
-		g_gps_writer_opens--;
+	/*
+	 * In XNU BSD spec_close(), d_close fires once when ALL open file descriptors
+	 * on /dev/redwood-gps (both O_RDWR writers and O_RDONLY readers) have closed,
+	 * and flags reflect only the last-closed fd. Reset g_gps_writer_opens to 0
+	 * and unconditionally stop orphaned Stage 2 RF + clear wedged XTRA inflight state.
+	 */
+	if (g_gps_writer_opens > 0u) {
+		g_gps_writer_opens = 0u;
+		g_gps_state.xtra_inflight = false;
+		g_gps_state.xtra_sent_ms = 0ULL;
 		/* Prevent orphaned MPSS GNSS RF power drain if redwood_gnssd crashes or is SIGKILLed */
-		if (g_gps_writer_opens == 0u && g_gps_ctrl_mode == 0 &&
+		if (g_gps_ctrl_mode == 0 &&
 		    (g_gps_state.stage2_active ||
 		    (g_gps_state.pending_cmd_mask & RW_GPS_CMD_START_SESSION) != 0u)) {
 			(void)rw_gps_state_stop_stage2(&g_gps_state, g_gps_tx_fn, g_gps_tx_ctx);

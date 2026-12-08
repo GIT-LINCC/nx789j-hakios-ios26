@@ -349,7 +349,9 @@ rw_gnss_multiband_ingest_nmea(struct rw_gnss_multiband *mb, const char *sentence
 	if (strcmp(hdr + 3, "GGA") == 0 && nf >= 10) {
 		long qual = (fields[6][0] != '\0') ? strtol(fields[6], NULL, 10) : 0L;
 		double hdop = (fields[8][0] != '\0') ? strtod(fields[8], NULL) : 0.0;
-		if (qual >= 1L && mb->fix_mode_gsa < 2u) {
+		if (qual == 0L) {
+			mb->fix_mode_gsa = 1u;
+		} else if (qual >= 1L && mb->fix_mode_gsa < 2u) {
 			mb->fix_mode_gsa = 3u;
 		}
 		if (isfinite(hdop) && hdop > 0.0 && hdop < 99.9 &&
@@ -564,6 +566,7 @@ struct rw_gnss_ekf {
 	uint32_t gnss_updates;
 	uint32_t imu_predictions;
 	uint32_t nis_rejections;
+	uint32_t multipath_damped;      /* Wave 27: Huber/IGG-III canyon multipath R-inflation count */
 	uint32_t reanchor_count;
 	uint32_t outlier_streak;
 	uint32_t tunnel_exit_epochs;    /* Wave 10: remaining smooth DR->GNSS convergence epochs */
@@ -984,8 +987,10 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 	    ((double)(now_mono_ms - ekf->last_gnss_ms) * 1e-3) : 1.0;
 	if (dt_gnss_s < 0.25) dt_gnss_s = 0.25;
 
-	/* Wave 10: Detect DR/tunnel exit (2.0..15.0 s GNSS gap, <= 80 m offset) for smooth convergence */
-	if (dt_gnss_s >= 2.0 && dt_gnss_s <= 15.0 && dist_m <= 80.0 && ekf->tunnel_exit_epochs == 0u) {
+	/* Wave 10+27: Detect moving DR/tunnel exit (2.0..15.0 s GNSS gap, <= 80 m offset) for smooth convergence;
+	 * never misclassify a stationary ZUPT device or an active outlier confirmation streak as tunnel exit. */
+	if (dt_gnss_s >= 2.0 && dt_gnss_s <= 15.0 && dist_m <= 80.0 &&
+	    ekf->tunnel_exit_epochs == 0u && ekf->outlier_streak == 0u && !ekf->zupt_active) {
 		ekf->tunnel_exit_epochs = 4u;
 		ekf->tunnel_exit_count++;
 	}
@@ -999,8 +1004,16 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 	double nis = (det > 1e-9) ? ((s11 * yE * yE - 2.0 * s01 * yE * yN + s00 * yN * yN) / det) : 0.0;
 	double nis_gate = (ekf->tunnel_exit_epochs > 0u) ? (RW_EKF_NIS_GATE_2D * 2.0) : RW_EKF_NIS_GATE_2D;
 
+	/*
+	 * Wave 27: Stationary ZUPT urban-canyon reflection rejection + gross teleport guard.
+	 * A stationary device (ZUPT active outside tunnel exit) cannot teleport >35 m in one epoch
+	 * at >5 sigma NIS; route through the 3-frame confirmation gate so single-epoch building
+	 * reflections drop cleanly while real 3-frame confirmed relocation still re-anchors.
+	 */
+	bool zupt_reflection = (ekf->zupt_active && ekf->tunnel_exit_epochs == 0u &&
+	    nis > nis_gate && dist_m > 35.0);
 	bool gross_jump = (dist_m / dt_gnss_s > 350.0 && dist_m > 500.0) ||
-	    (nis > nis_gate && dist_m > 80.0);
+	    (nis > nis_gate && dist_m > 80.0) || zupt_reflection;
 	if (gross_jump) {
 		double pE = 0.0, pN = 0.0;
 		bool close_to_pending = false;
@@ -1022,6 +1035,7 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 		ekf->tunnel_exit_epochs = 0u;
 		rw_gnss_ekf_set_anchor(ekf, lat_deg, lon_deg, has_alt ? alt_m : ekf->ref_alt_m);
 		memset(ekf->x, 0, sizeof(ekf->x));
+		memset(ekf->P, 0, sizeof(ekf->P));
 		ekf->P[0][0] = r_h;
 		ekf->P[1][1] = r_h;
 		ekf->P[2][2] = eff_vacc * eff_vacc;
@@ -1037,13 +1051,20 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 
 	ekf->outlier_streak = 0u;
 	/*
-	 * Stationary ZUPT multipath damping & Wave 10 tunnel-exit smooth convergence ramp:
+	 * Stationary ZUPT multipath damping, Wave 10 tunnel-exit smooth convergence ramp, and
+	 * Wave 27 Huber / IGG-III adaptive innovation variance inflation for urban-canyon multipath:
 	 *   - Stationary ZUPT: inflate R by 4x to keep pin rock-steady under multipath scatter.
 	 *   - Tunnel-exit DR->GNSS ramp (4 epochs): progressively tighten observation weight and
 	 *     bound single-epoch position pull via exact variance inflation so Kalman covariance P
 	 *     stays mathematically consistent while eliminating jarring 10-20 m re-lock snaps.
+	 *   - Urban-canyon medium-scale multipath (e.g., 25..75 m building reflection, NIS > 4..9):
+	 *     inflate R smoothly via Huber/IGG-III scaling (capped at 16x), preserving exact
+	 *     Joseph-form SPD covariance while strongly suppressing cross-street jumps.
 	 */
+	double canyon_risk = (band_opt != NULL && isfinite(band_opt->canyon_multipath_risk) &&
+	    band_opt->canyon_multipath_risk > 0.0) ? band_opt->canyon_multipath_risk : 0.0;
 	double r_h_eff = r_h;
+	double mp_inflate = 1.0;
 	uint8_t tunnel_rem = 0u;
 	if (ekf->zupt_active && dist_m < fmax(12.0, 2.5 * eff_hacc)) {
 		r_h_eff = r_h * 4.0;
@@ -1065,6 +1086,21 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 			}
 		}
 		ekf->tunnel_exit_epochs--;
+	}
+	if (tunnel_rem == 0u) {
+		double mp_thresh = (canyon_risk >= 0.40) ? 4.0 : 9.0;
+		if (nis > mp_thresh) {
+			mp_inflate = (nis / mp_thresh) * (1.0 + 1.5 * canyon_risk);
+			if (mp_inflate < 1.0) {
+				mp_inflate = 1.0;
+			} else if (mp_inflate > 16.0) {
+				mp_inflate = 16.0;
+			}
+			if (mp_inflate > 1.05) {
+				r_h_eff *= mp_inflate;
+				ekf->multipath_damped++;
+			}
+		}
 	}
 	rw_gnss_ekf_scalar_update(ekf, 0, zE, r_h_eff);
 	rw_gnss_ekf_scalar_update(ekf, 1, zN, r_h_eff);
@@ -1115,10 +1151,16 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 					double req = (crossN / max_cross_m) - ekf->P[4][4];
 					if (req > rvN) rvN = req;
 				}
+			} else if (mp_inflate > 1.05) {
+				/* Wave 27: down-weight reflected multipath Doppler so vE/vN & yaw stay clean */
+				rvE *= mp_inflate;
+				rvN *= mp_inflate;
 			}
 			rw_gnss_ekf_scalar_update(ekf, 3, zvE, rvE);
 			rw_gnss_ekf_scalar_update(ekf, 4, zvN, rvN);
-			if (speed_m_s >= 1.5) {
+			bool suppress_course = (tunnel_rem == 0u &&
+			    (nis > 16.0 || (canyon_risk >= 0.65 && nis > 6.0)));
+			if (speed_m_s >= 1.5 && !suppress_course) {
 				rw_gnss_ekf_update_heading_deg(ekf, course_deg, 0.35);
 			}
 		} else if (speed_m_s < 0.35) {

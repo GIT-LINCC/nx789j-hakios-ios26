@@ -2318,7 +2318,14 @@ rw_aks_try_prepare(struct RwAksEngine *eng, struct RwAksKdfParams *outKp, uint64
 	outKp->passes = eng->record.kdfPasses;
 	memcpy(outKp->salt, eng->record.kdfSalt, sizeof(outKp->salt));
 	if (genSnapOut != NULL) {
-		*genSnapOut = eng->record.generation;
+		/*
+		 * Snapshot secretEpoch (not record.generation) so concurrent non-secret metadata
+		 * persists (e.g. kAKSSetConfiguration gracePeriod updates during BFU->AFU unlock)
+		 * never spuriously fail an in-flight KDF with NOT_READY, while any committed
+		 * passcode change (single-phase or kAKSSetSystem) still bumps secretEpoch and
+		 * invalidates stale KDFs cleanly.
+		 */
+		*genSnapOut = eng->secretEpoch;
 	}
 	return 0;
 }
@@ -2338,7 +2345,7 @@ rw_aks_try_commit(struct RwAksEngine *eng, const uint8_t passcodeKey[32], uint64
 	if (eng->record.hasPasscode == 0u) {
 		return RW_AKS_RET_SUCCESS;
 	}
-	if (eng->record.generation != genSnap) {
+	if (eng->secretEpoch != genSnap) {
 		return RW_AKS_RET_NOT_READY;
 	}
 	if (rw_aks_seconds_blocked(eng->ops.uptimeNs(eng->ops.ctx), eng->blockedUntilUptimeNs) > 0u) {
@@ -2449,6 +2456,50 @@ rw_aks_derive_new_secret_key(const struct RwAksEngine *eng, const uint8_t *newSe
 	newKpOut->memKiB = 0u;
 	newKpOut->passes = eng->cfgPbkdf2Iter;
 	return rw_aks_run_kdf(&eng->ops, newKpOut, newSecret, newLen, newKeyOut, elapsedMsOut);
+}
+
+/*
+ * Resolve MKBUnlockDevice (selector 9) / kAKSVerifyPassword (selector 42) dual-path secret
+ * strictly BEFORE acquiring gKdfLock / gAKSLock (preserving acyclic lock hierarchy):
+ *   - isAcm == false: copies raw plaintext passcode bytes (0..RW_AKS_MAX_SECRET).
+ *   - isAcm == true:  requires exact 16B ACM externalized handle and unwraps real passcode via
+ *                     copyAcm; sets *acmResolvedOut = true on success or wipes passOut and sets
+ *                     *acmResolvedOut = false on miss/invalid length so callers return SUCCESS
+ *                     if passwordless (prep == 1) and fail closed with NOT_PERMITTED (0 strikes,
+ *                     never hashing raw handle bytes!) whenever a passcode is configured.
+ */
+static inline int32_t
+rw_aks_resolve_unlock_secret(bool isAcm, const uint8_t *rawIn, size_t rawLen,
+    RwAksCopyAcmPassFn copyAcm, void *acmCtx,
+    uint8_t passOut[RW_AKS_MAX_SECRET], size_t *passLenOut, bool *acmResolvedOut)
+{
+	if (passOut == NULL || passLenOut == NULL || acmResolvedOut == NULL) {
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+	*passLenOut = 0u;
+	*acmResolvedOut = false;
+	if ((rawLen > 0u && rawIn == NULL) || rawLen > RW_AKS_MAX_SECRET) {
+		rw_aks_wipe(passOut, RW_AKS_MAX_SECRET);
+		return RW_AKS_RET_BAD_ARGUMENT;
+	}
+	if (isAcm) {
+		if (rawLen == RW_AKS_ACM_HANDLE_SIZE && copyAcm != NULL) {
+			size_t resolvedLen = 0u;
+			if (copyAcm(acmCtx, rawIn, rawLen, passOut, RW_AKS_MAX_SECRET, &resolvedLen) &&
+			    resolvedLen <= RW_AKS_MAX_SECRET) {
+				*passLenOut = resolvedLen;
+				*acmResolvedOut = true;
+			} else {
+				rw_aks_wipe(passOut, RW_AKS_MAX_SECRET);
+			}
+		}
+		return RW_AKS_RET_SUCCESS;
+	}
+	if (rawLen > 0u) {
+		memcpy(passOut, rawIn, rawLen);
+	}
+	*passLenOut = rawLen;
+	return RW_AKS_RET_SUCCESS;
 }
 
 /*

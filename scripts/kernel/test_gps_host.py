@@ -1129,6 +1129,77 @@ static void test_wave24_gnss_live_online_hardening(void) {
     printf("WAVE24_GPS_LIVE_ONLINE_HARDENING_PASS\n");
 }
 
+static void test_wave27_gps_kernel_hardening(void) {
+    struct rw_gps_probe_state st;
+    struct rw_gps_ring ring;
+    struct mock_tx tx;
+    uint8_t scratch[RW_GPS_MAX_XTRA_QMI_REQ];
+    uint8_t pkt[256], tlvs[192], b2[2], b4[4], val10[10];
+    uint32_t pos, plen;
+
+    rw_gps_state_reset(&st);
+    rw_gps_ring_reset(&ring);
+    memset(&tx, 0, sizeof(tx));
+    tx.fail_after = -1;
+    st.transport_bound = true;
+    rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_LOC, 0x0002u, 0u, 129u);
+
+    /* 1. XTRA late/out-of-order part-1 IND MUST NOT falsely ack inflight part-2; duplicate IND ignored */
+    struct redwood_gps_ioctl_xtra_part xp;
+    memset(&xp, 0, sizeof(xp));
+    xp.total_size = 2048u; xp.total_parts = 2u; xp.part_num = 1u; xp.data_len = 1024u;
+    assert(rw_gps_state_inject_xtra_part(&st, mock_send, &tx, &xp, scratch, sizeof(scratch)) == 0);
+    assert(st.xtra_inflight && st.xtra_last_part_sent == 1u);
+    /* Ack part 1 */
+    wr32(b4, 0u); pos = put_tlv(tlvs, 0u, 0x01u, b4, 4u);
+    wr16(b2, 1u); pos = put_tlv(tlvs, pos, 0x10u, b2, 2u);
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0u, RW_GPS_LOC_INJECT_PREDICTED_ORBITS, tlvs, (uint16_t)pos);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 2000ULL, 2000ULL));
+    assert(!st.xtra_inflight && st.xtra_parts_acked == 1u);
+    /* Duplicate part-1 IND while !xtra_inflight MUST NOT increment xtra_parts_acked */
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 2010ULL, 2010ULL));
+    assert(!st.xtra_inflight && st.xtra_parts_acked == 1u);
+    /* Send part 2, then deliver stale late part-1 IND -> MUST stay inflight! */
+    xp.part_num = 2u; xp.data_len = 1024u;
+    assert(rw_gps_state_inject_xtra_part(&st, mock_send, &tx, &xp, scratch, sizeof(scratch)) == 0);
+    assert(st.xtra_inflight && st.xtra_last_part_sent == 2u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 2020ULL, 2020ULL));
+    assert(st.xtra_inflight && st.xtra_parts_acked == 1u);
+    /* Deliver genuine part-2 IND -> completes cleanly */
+    wr32(b4, 0u); pos = put_tlv(tlvs, 0u, 0x01u, b4, 4u);
+    wr16(b2, 2u); pos = put_tlv(tlvs, pos, 0x10u, b2, 2u);
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0u, RW_GPS_LOC_INJECT_PREDICTED_ORBITS, tlvs, (uint16_t)pos);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 2030ULL, 2030ULL));
+    assert(!st.xtra_inflight && st.xtra_parts_acked == 2u);
+
+    /* 2. GET_ORBITS_VALIDITY expiry (GENERAL_FAILURE) clears stale valid_hours; PHONE_OFFLINE preserves */
+    wr64(val10, 1796600000ULL); wr16(val10 + 8, 48u);
+    wr32(b4, 0u); pos = put_tlv(tlvs, 0u, 0x01u, b4, 4u);
+    pos = put_tlv(tlvs, pos, 0x10u, val10, 10u);
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0u, RW_GPS_LOC_GET_ORBITS_VALIDITY, tlvs, (uint16_t)pos);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 2100ULL, 2100ULL));
+    assert(st.orbits_valid_hours == 48u);
+    /* PHONE_OFFLINE keeps cached validity */
+    wr32(b4, RW_GPS_IND_PHONE_OFFLINE); pos = put_tlv(tlvs, 0u, 0x01u, b4, 4u);
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0u, RW_GPS_LOC_GET_ORBITS_VALIDITY, tlvs, (uint16_t)pos);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 2110ULL, 2110ULL));
+    assert(st.orbits_valid_hours == 48u);
+    /* GENERAL_FAILURE clears stale cached validity so daemon re-uploads XTRA */
+    wr32(b4, RW_GPS_IND_GENERAL_FAILURE); pos = put_tlv(tlvs, 0u, 0x01u, b4, 4u);
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0u, RW_GPS_LOC_GET_ORBITS_VALIDITY, tlvs, (uint16_t)pos);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 2120ULL, 2120ULL));
+    assert(st.orbits_valid_hours == 0u && st.orbits_valid_start_utc == 0ULL);
+
+    /* 3. rw_gps_state_stop_stage2 when session_id==0 falls back to desired_session_id (or 1) */
+    st.session_id = 0u;
+    st.desired_session_id = 5u;
+    tx.count = 0u;
+    assert(rw_gps_state_stop_stage2(&st, mock_send, &tx) == 0);
+    assert(tx.count == 1u && rd16(tx.pkt[0] + 3u) == RW_GPS_LOC_STOP && tx.pkt[0][10] == 5u);
+    assert(!st.lun5_touched);
+    printf("WAVE27_GPS_KERNEL_HARDENING_PASS\n");
+}
+
 int main(void) {
     test_bidirectional_ieee754();
     test_all_qmi_loc_wire_encoders();
@@ -1138,6 +1209,7 @@ int main(void) {
     test_wave16_v58w7_live_online_promotion_and_ro_diag();
     test_wave21_mpss_ssr_qrtr_rebind();
     test_wave24_gnss_live_online_hardening();
+    test_wave27_gps_kernel_hardening();
     printf("GPS_KERNEL_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -1490,6 +1562,7 @@ static void test_wave6_ekf_drift_suppression_and_gnssd_power(void) {
     assert(strstr(diag_line, "ekf_zupt_ok=1 ekf_cov_floor_ok=1") != NULL);
     assert(strstr(diag_line, "ekf_canyon_ok=1 ekf_tunnel_ok=1") != NULL);
     assert(strstr(diag_line, "canyon_scale=") != NULL && strstr(diag_line, "tunnel_max_step=") != NULL);
+    assert(strstr(diag_line, "ekf_mp_ok=1 ondemand_zero_wake=1") != NULL);
     printf("E2E_GNSSD_DIAG: %s\n", diag_line);
 }
 
@@ -1934,6 +2007,122 @@ static void test_wave24_gnssd_hardening(void) {
     printf("WAVE24_GNSSD_HARDENING_PASS\n");
 }
 
+static void test_wave27_ekf_multipath_and_ondemand_lifecycle(void) {
+    const double lat0 = 31.230416, lon0 = 121.473701;
+    const double dlat_m = 1.0 / 111132.0;
+    const double dlon_m = 1.0 / (111320.0 * cos(lat0 * M_PI / 180.0));
+    struct rw_gnss_multiband mb_open, mb_cyn;
+    struct rw_gnss_band_summary b_open, b_cyn;
+    char sbuf[160];
+
+    /* 1. $GNGGA qual=0 clears stale 3D fix_mode_gsa to 1 (no fix) */
+    rw_gnss_multiband_init(&mb_open);
+    make_nmea(sbuf, sizeof(sbuf), "GNGGA,123519,3954.252,N,11624.444,E,1,10,0.9,50.0,M,0.0,M,,");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_open, sbuf, 1000ULL));
+    assert(mb_open.fix_mode_gsa == 3u);
+    make_nmea(sbuf, sizeof(sbuf), "GNGGA,123520,3954.252,N,11624.444,E,0,00,99.9,50.0,M,0.0,M,,");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_open, sbuf, 2000ULL));
+    assert(mb_open.fix_mode_gsa == 1u);
+
+    /* Build open-sky and severe urban-canyon band summaries */
+    rw_gnss_multiband_init(&mb_open);
+    make_nmea(sbuf, sizeof(sbuf), "GPGSV,1,1,04,01,55,120,40,02,62,210,41,03,48,300,39,04,45,045,40,1");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_open, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GPGSV,1,1,03,01,55,120,38,02,62,210,39,03,48,300,37,8");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_open, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GNGSA,A,3,01,02,03,04,,,,,,,,,1.4,0.9,1.1");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_open, sbuf, 1000ULL));
+    rw_gnss_multiband_summarize(&mb_open, 1200ULL, &b_open);
+
+    rw_gnss_multiband_init(&mb_cyn);
+    make_nmea(sbuf, sizeof(sbuf), "GPGSV,1,1,04,05,12,080,18,06,14,190,19,07,11,260,17,08,15,340,20,1");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_cyn, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GNGSA,A,3,05,06,07,08,,,,,,,,,5.2,3.8,3.6");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_cyn, sbuf, 1000ULL));
+    rw_gnss_multiband_summarize(&mb_cyn, 1200ULL, &b_cyn);
+
+    /* 2. Huber/IGG-III 45 m urban-canyon reflection damping while moving + Doppler yaw protection */
+    struct rw_gnss_ekf ekf;
+    struct rw_gnss_ekf_output eo;
+    rw_gnss_ekf_init(&ekf);
+    assert(rw_gnss_ekf_update_gnss(&ekf, &b_open, lat0, lon0, true, 12.0, 2.5, 4.0, 5.0, 0.0, 1000ULL));
+    assert(rw_gnss_ekf_update_gnss(&ekf, &b_open, lat0 + 5.0 * dlat_m, lon0, true, 12.0, 2.5, 4.0, 5.0, 0.0, 2000ULL));
+    double yaw_before = ekf.yaw_rad;
+    /* Inject 45 m cross-street canyon reflection with corrupted 90 deg East Doppler course */
+    assert(rw_gnss_ekf_update_gnss(&ekf, &b_cyn, lat0 + 10.0 * dlat_m, lon0 + 45.0 * dlon_m,
+        true, 12.0, 4.0, 8.0, 5.0, 90.0, 3000ULL));
+    assert(ekf.multipath_damped >= 1u);
+    assert(rw_test_cov_is_spd(ekf.P));
+    assert(rw_gnss_ekf_get_output(&ekf, &b_cyn, 3000ULL, &eo));
+    double lat_pull = rw_gnssd_haversine_m(lat0 + 10.0 * dlat_m, lon0, lat0 + 10.0 * dlat_m, eo.lon_deg);
+    assert(lat_pull < 8.0);            /* absorbed >82% of 45 m canyon reflection! */
+    assert(fabs(ekf.yaw_rad - yaw_before) < 1e-6); /* corrupted multipath course suppressed! */
+
+    /* 3. Stationary ZUPT 45 m single-epoch canyon reflection rejected; 3 consistent frames re-anchor */
+    rw_gnss_ekf_init(&ekf);
+    assert(rw_gnss_ekf_update_gnss(&ekf, &b_open, lat0, lon0, true, 12.0, 2.5, 4.0, 0.0, -1.0, 1000ULL));
+    for (int i = 1; i <= 12; i++) {
+        assert(rw_gnss_ekf_predict_imu(&ekf, 0.0, 0.0, RW_EKF_GRAVITY_MPS2, true, 0.0, 0.0, 0.0,
+            1000ULL + (uint64_t)(i * 50)));
+    }
+    assert(ekf.zupt_active);
+    double e_before = ekf.x[0], n_before = ekf.x[1];
+    assert(!rw_gnss_ekf_update_gnss(&ekf, &b_open, lat0, lon0 + 45.0 * dlon_m, true, 12.0, 2.5, 4.0, 0.0, -1.0, 2000ULL));
+    assert(ekf.nis_rejections == 1u && fabs(ekf.x[0] - e_before) < 1e-9 && fabs(ekf.x[1] - n_before) < 1e-9);
+    /* 2nd and 3rd mutually consistent frames re-anchor cleanly */
+    assert(!rw_gnss_ekf_update_gnss(&ekf, &b_open, lat0, lon0 + 45.0 * dlon_m, true, 12.0, 2.5, 4.0, 0.0, -1.0, 3000ULL));
+    assert(rw_gnss_ekf_update_gnss(&ekf, &b_open, lat0, lon0 + 45.0 * dlon_m, true, 12.0, 2.5, 4.0, 0.0, -1.0, 4000ULL));
+    assert(ekf.reanchor_count == 1u && rw_test_cov_is_spd(ekf.P));
+
+    /* 4. On-demand session reset + post-idle outage_ms anchor (no instant 5s LOW downgrade after 2h idle!) */
+    struct rw_gnssd_sim_fsm fsm;
+    struct rw_gnssd_location gloc;
+    struct redwood_gps_event kev;
+    rw_gnssd_sim_fsm_init(&fsm);
+    memset(&kev, 0, sizeof(kev));
+    kev.magic = RW_GPS_EVENT_MAGIC;
+    kev.version = RW_GPS_EVENT_VERSION;
+    kev.type = RW_GPS_EVENT_TYPE_POSITION;
+    kev.session_status = RW_GPS_SESS_SUCCESS;
+    kev.valid_mask = RW_GPS_POS_VALID_LAT | RW_GPS_POS_VALID_LON | RW_GPS_POS_VALID_HOR_UNC | RW_GPS_POS_VALID_UTC;
+    kev.lat_e7 = 312304160LL;
+    kev.lon_e7 = 1214737010LL;
+    kev.hor_unc_mm = 3000;
+    kev.utc_ms = 1796600000000ULL;
+    assert(rw_gnssd_sim_fsm_on_event(&fsm, &kev, 5000ULL, 1796600000.0, &gloc) == RW_GNSSD_ACT_START_AND_PUSH);
+    assert(fsm.has_last_fix && fsm.ekf.initialized && fsm.pushed_count == 1u);
+
+    /* Session stops, device stays idle for 2 hours, moves to Beijing -> session resets cleanly */
+    rw_gnssd_sim_fsm_reset_session(&fsm);
+    assert(!fsm.sim_active && !fsm.has_last_fix && !fsm.ekf.initialized);
+    assert(fsm.last_utc_sec >= 1796600000.0 && fsm.pushed_count == 1u);
+    uint64_t new_sess_ms = 7200000ULL;
+    uint64_t out_ms = rw_gnssd_compute_outage_ms(fsm.has_last_fix, fsm.last_fix_mono_ms, new_sess_ms, new_sess_ms + 500ULL);
+    assert(out_ms == 500ULL);
+    uint32_t d_intv = 0u;
+    uint8_t d_acc = 0u;
+    rw_gnssd_compute_mpss_duty(1000u, fsm.sim_active, out_ms, &d_intv, &d_acc);
+    assert(d_intv == 1000u && d_acc == RW_GPS_ACCURACY_HIGH); /* NOT downgraded to 5000ms LOW! */
+    /* First Beijing fix immediately accepted (no 3-frame stale Shanghai gross_jump rejection!) */
+    kev.lat_e7 = 399042111LL;
+    kev.lon_e7 = 1164073963LL;
+    kev.utc_ms = 1796600000000ULL; /* duplicate UTC still advanced monotonically */
+    assert(rw_gnssd_sim_fsm_on_event(&fsm, &kev, new_sess_ms + 1000ULL, 1796607200.0, &gloc) == RW_GNSSD_ACT_START_AND_PUSH);
+    assert(gloc.utc_sec > 1796600000.0 && fabs(gloc.lat_deg - 39.9042111) < 1e-6);
+
+    /* 5. locationd <-> redwood_gnssd PID-tagged & plain-count demand token ABI */
+    bool is_pid = false;
+    uint32_t pid_out = 0u;
+    uint64_t enc = rw_loc_demand_encode_pid(412u);
+    assert(enc == (RW_GNSSD_DEMAND_PID_TAG | 412ULL));
+    assert(rw_gnssd_demand_decode(enc, &is_pid, &pid_out) == 1ULL && is_pid && pid_out == 412u);
+    assert(rw_gnssd_demand_decode(0ULL, &is_pid, &pid_out) == 0ULL && !is_pid && pid_out == 0u);
+    assert(rw_gnssd_demand_decode(3ULL, &is_pid, &pid_out) == 3ULL && !is_pid && pid_out == 0u);
+    assert(rw_gnssd_demand_decode(RW_GNSSD_DEMAND_PID_TAG, &is_pid, &pid_out) == 0ULL && is_pid && pid_out == 0u);
+    assert(rw_loc_demand_encode_pid(0u) == 0ULL);
+    printf("WAVE27_EKF_MULTIPATH_ONDEMAND_PASS\n");
+}
+
 int main(void) {
     test_hybrid_fusion_and_gnssd();
     test_wave2_dual_freq_multiconst_and_imu_baro_ekf();
@@ -1942,6 +2131,7 @@ int main(void) {
     test_wave11_ekf_50k_spd_fuzz();
     test_wave21_gnssd_outdoor_readiness();
     test_wave24_gnssd_hardening();
+    test_wave27_ekf_multipath_and_ondemand_lifecycle();
     printf("GPS_USERLAND_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -2264,16 +2454,25 @@ def check_static_invariants() -> None:
     assert '"redwood-gps"' in src_c
     assert "(fflag & FWRITE) == 0" in src_c, "mutating gps_dev_ioctl commands must enforce FWRITE permission"
     assert "lck_mtx_lock(&gps_lock);\n\tval = g_gps_ctrl_mode;\n\tlck_mtx_unlock(&gps_lock);" in src_c
-    assert "g_gps_writer_opens" in src_c, "Wave 24: gps_dev_close must stop orphaned Stage 2 RF on last FWRITE close"
+    assert "g_gps_writer_opens = 0u;" in src_c, "Wave 27: XNU spec_close d_close resets g_gps_writer_opens to 0"
     gnssd_src = GNSSD_C.read_text(encoding="utf-8")
     assert "SNSIOC_G_ACCEL_BATCH" in gnssd_src and "SNSIOC_G_GYRO_BATCH" in gnssd_src, (
         "Wave 24: redwood_gnssd must read IMU via non-destructive batch ioctls (zero backboardd contention)"
     )
     assert "read(sfd," not in gnssd_src, "Wave 24: destructive read(sfd, ...) on /dev/redwood-sensors must be removed"
     assert "O_NOFOLLOW" in gnssd_src and "S_ISREG" in gnssd_src, "Wave 24: XTRA/seed reads must reject symlinks & non-regular files"
+    assert "notify_register_file_descriptor(" in gnssd_src and "poll(&pfd, 1, -1)" in gnssd_src, (
+        "Wave 27: --on-demand idle must block in poll(-1) on notify fd for strictly 0.00 Hz idle wakeups"
+    )
+    assert "rw_gnssd_sim_fsm_reset_session(" in gnssd_src and "rw_gnssd_compute_outage_ms(" in gnssd_src, (
+        "Wave 27: on-demand sessions must reset stale EKF/anchor and anchor outage_ms to session_start_ms"
+    )
     loc_src = INJECT_LOC_C.read_text(encoding="utf-8")
     assert "!g_mgrs[i].native_seen" in loc_src, "compass reader must stop polling once native locationd heading arrives"
-    print("  PASS: 0 FP types, 0 __uint128_t, 0 UFS/LUN5/heap/MMIO calls, FWRITE gate, /dev/redwood-gps + non-destructive IMU batch + O_NOFOLLOW")
+    assert "rw_loc_demand_encode_pid" in loc_src and "RW_LOC_DEMAND_NOTIFY_NAME" in loc_src, (
+        "Wave 27: inject_location26 locationd role must signal com.redwood.location.demand"
+    )
+    print("  PASS: 0 FP types, 0 __uint128_t, 0 UFS/LUN5/heap/MMIO calls, FWRITE gate, /dev/redwood-gps + 0-wake on-demand + Huber EKF")
 
 
 def pick_host_cc() -> str | None:

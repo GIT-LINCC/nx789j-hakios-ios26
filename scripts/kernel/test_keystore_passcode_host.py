@@ -103,6 +103,7 @@ def run_static_checks() -> None:
         "RW_AKS_CHANGE_PARAM_OLD_ACM",
         "RW_AKS_CHANGE_PARAM_NEW_ACM",
         "rw_aks_change_secret_extract_params",
+        "rw_aks_resolve_unlock_secret",
         "oldIsAcm",
         "newIsAcm",
         "acmOldResolved",
@@ -1530,6 +1531,109 @@ main(int argc, char **argv)
 		      badOpsClean);
 	}
 
+	/* --- Test 15: Wave 27 — BFU MKBUnlockDevice dual-path + concurrent gracePeriod vs secretEpoch --- */
+	{
+		struct MockUnlockAcm {
+			uint8_t handle[16];
+			const char *pass;
+			bool live;
+		};
+		auto mockUnlockCopyAcm = [](void *vctx, const uint8_t *extHandle, size_t extLen,
+		                            uint8_t *outBuf, size_t maxLen, size_t *outLen) -> bool {
+			MockUnlockAcm *m = (MockUnlockAcm *)vctx;
+			if (!m->live || extHandle == nullptr || extLen != 16u || outBuf == nullptr || outLen == nullptr) {
+				return false;
+			}
+			if (memcmp(extHandle, m->handle, 16u) != 0) return false;
+			size_t pl = strlen(m->pass);
+			if (pl > maxLen) return false;
+			memcpy(outBuf, m->pass, pl);
+			*outLen = pl;
+			return true;
+		};
+
+		/* 15a. rw_aks_resolve_unlock_secret dual-path matrix */
+		MockUnlockAcm mAcm;
+		for (size_t i = 0u; i < 16u; i++) mAcm.handle[i] = (uint8_t)(0x40u + i);
+		mAcm.pass = "246810";
+		mAcm.live = true;
+
+		uint8_t uOut[RW_AKS_MAX_SECRET];
+		size_t uLen = 0u;
+		bool acmRes = false;
+		/* Plaintext path */
+		CHECK("Wave 27 resolve_unlock_secret plaintext copies raw bytes",
+		      rw_aks_resolve_unlock_secret(false, (const uint8_t *)"246810", 6u, mockUnlockCopyAcm, &mAcm,
+		          uOut, &uLen, &acmRes) == RW_AKS_RET_SUCCESS &&
+		      !acmRes && uLen == 6u && memcmp(uOut, "246810", 6u) == 0);
+		/* Valid 16B ACM handle path */
+		CHECK("Wave 27 resolve_unlock_secret(isAcm=true) unwraps 16B live ACM handle",
+		      rw_aks_resolve_unlock_secret(true, mAcm.handle, 16u, mockUnlockCopyAcm, &mAcm,
+		          uOut, &uLen, &acmRes) == RW_AKS_RET_SUCCESS &&
+		      acmRes && uLen == 6u && memcmp(uOut, "246810", 6u) == 0);
+		/* Invalid / expired / wrong-length ACM handles leave acmRes=false & wiped buffer */
+		uint8_t bogus16[16];
+		memset(bogus16, 0x99, sizeof(bogus16));
+		uint8_t over20[20];
+		memcpy(over20, mAcm.handle, 16u);
+		over20[16] = over20[17] = over20[18] = over20[19] = 0x11u;
+		memset(uOut, 0xcc, sizeof(uOut));
+		CHECK("Wave 27 resolve_unlock_secret(isAcm=true) rejects unknown/short/oversized handles fail-closed",
+		      rw_aks_resolve_unlock_secret(true, bogus16, 16u, mockUnlockCopyAcm, &mAcm, uOut, &uLen, &acmRes) == RW_AKS_RET_SUCCESS &&
+		      !acmRes && uLen == 0u && rw_aks_is_all_zero(uOut, sizeof(uOut)) &&
+		      rw_aks_resolve_unlock_secret(true, (const uint8_t *)"246810", 6u, mockUnlockCopyAcm, &mAcm, uOut, &uLen, &acmRes) == RW_AKS_RET_SUCCESS &&
+		      !acmRes && uLen == 0u &&
+		      rw_aks_resolve_unlock_secret(true, over20, 20u, mockUnlockCopyAcm, &mAcm, uOut, &uLen, &acmRes) == RW_AKS_RET_SUCCESS &&
+		      !acmRes && uLen == 0u);
+
+		/* 15b. Cold-reboot BFU unlock survives concurrent kAKSSetConfiguration (gracePeriod persist),
+		 *      while concurrent passcode change (secretEpoch bump) still rejects stale KDF! */
+		RwAksEngine engBfu;
+		initFastEngine(&engBfu, &hctx, true);
+		CHECK("Wave 27 BFU setup passcode 246810",
+		      rw_aks_change_secret_sync(&engBfu, none, 0u, (const uint8_t *)"246810", 6u,
+		          nullptr, 0u, &changed, &first) == RW_AKS_RET_SUCCESS);
+		/* Cold reboot -> BFU (sls=1, ss=1, locked=true, unlockedOnce=false) */
+		RwAksEngine engCold;
+		initFastEngine(&engCold, &hctx, false);
+		CHECK("Wave 27 BFU cold reboot starts locked & !unlockedOnce",
+		      engCold.record.hasPasscode == 1u && engCold.locked && !engCold.unlockedOnce);
+
+		struct RwAksKdfParams bkp;
+		uint64_t epochSnap = 0u;
+		CHECK("Wave 27 BFU try_prepare snapshots secretEpoch",
+		      rw_aks_try_prepare(&engCold, &bkp, &epochSnap) == 0 && epochSnap == engCold.secretEpoch);
+		uint8_t derivedKey[32];
+		uint32_t kMs = 0u;
+		CHECK("Wave 27 BFU lock-free KDF succeeds",
+		      rw_aks_run_kdf(&engCold.ops, &bkp, (const uint8_t *)"246810", 6u, derivedKey, &kMs) == RW_AKS_RET_SUCCESS);
+
+		/* Simulate concurrent kAKSSetConfiguration (gracePeriod=60 -> bumps record.generation, NOT secretEpoch!) */
+		uint64_t genPreGrace = engCold.record.generation;
+		engCold.record.gracePeriod = 60u;
+		CHECK("Wave 27 concurrent gracePeriod persist bumps generation only",
+		      rw_aks_persist_next(&engCold) == 0 && engCold.record.generation == genPreGrace + 1u &&
+		      engCold.secretEpoch == epochSnap);
+		changed = first = false;
+		CHECK("Wave 27 BFU try_commit STILL succeeds after concurrent gracePeriod update (first=true -> AFU!)",
+		      rw_aks_try_commit(&engCold, derivedKey, epochSnap, kMs, true, &changed, &first, nullptr) == RW_AKS_RET_SUCCESS &&
+		      changed && first && !engCold.locked && engCold.unlockedOnce);
+
+		/* Now test that a concurrent passcode change (secretEpoch bump) DOES reject a stale KDF! */
+		rw_aks_engine_lock(&engCold, &changed);
+		uint64_t staleEpoch = 0u;
+		CHECK("Wave 27 snapshot epoch before concurrent passcode change",
+		      rw_aks_try_prepare(&engCold, &bkp, &staleEpoch) == 0);
+		CHECK("Wave 27 concurrent passcode change bumps secretEpoch",
+		      rw_aks_change_secret_sync(&engCold, (const uint8_t *)"246810", 6u,
+		          (const uint8_t *)"998877", 6u, nullptr, 0u, &changed, &first) == RW_AKS_RET_SUCCESS &&
+		      engCold.secretEpoch > staleEpoch);
+		CHECK("Wave 27 stale KDF from pre-change secretEpoch rejected with NOT_READY (0xe00002d8)",
+		      rw_aks_try_commit(&engCold, derivedKey, staleEpoch, kMs, true, &changed, &first, nullptr) == RW_AKS_RET_NOT_READY);
+		rw_aks_wipe(derivedKey, sizeof(derivedKey));
+		rw_aks_wipe(uOut, sizeof(uOut));
+	}
+
 	/* Memory balance check (in addition to LSan) */
 	CHECK("alloc/free balance exact (zero leaks)", hctx.allocCount == hctx.freeCount && hctx.allocCount > 0u);
 
@@ -1733,13 +1837,19 @@ main(void)
 		}
 	});
 
-	/* Worker 3: concurrent lock / unlock probes */
+	/* Worker 3: concurrent lock + kAKSSetConfiguration (gracePeriod) + unlock KDF (Wave 27) */
 	std::thread tLock([&]() {
+		uint32_t g = 0u;
 		while (!stop.load()) {
 			{
 				std::lock_guard<std::mutex> ag(aksLock);
 				bool lc = false;
 				rw_aks_engine_lock(&eng, &lc);
+				/* Periodically persist gracePeriod metadata concurrently with KDF/change */
+				if ((++g & 7u) == 0u && !eng.damaged) {
+					eng.record.gracePeriod = (g & 8u) ? 60u : 0u;
+					(void)rw_aks_persist_next(&eng);
+				}
 			}
 			std::this_thread::yield();
 		}
