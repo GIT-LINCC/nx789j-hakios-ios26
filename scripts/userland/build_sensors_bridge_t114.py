@@ -548,6 +548,21 @@ rw_sensors_prox_ctl_wake_dark(uint32_t want_prox)
 	return (want_prox == RW_PROX_WANT_ACTIVE_DARK) ? 1u : 0u;
 }
 
+static inline uint32_t
+rw_sensors_prox_ctl_enable_for_transition(uint32_t active_prox, uint32_t want_prox)
+{
+	if (want_prox == RW_PROX_WANT_NONE) {
+		return 0u;
+	}
+	return (active_prox == RW_PROX_WANT_NONE) ? 1u : 2u;
+}
+
+static inline bool
+rw_sensors_prox_needs_far_reset(uint32_t active_prox, uint32_t want_prox, bool last_near)
+{
+	return active_prox != RW_PROX_WANT_NONE && want_prox == RW_PROX_WANT_NONE && last_near;
+}
+
 static inline bool
 rw_sensors_imu_rearm_step(uint32_t *slot_empty, bool got_slot_samples)
 {
@@ -776,6 +791,7 @@ static pthread_mutex_t g_imu_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_imu_cond = PTHREAD_COND_INITIALIZER;
 static uint32_t        g_imu_gen = 0u;
 static bool            g_imu_rearm_hint = false;
+static uint32_t        g_prox_last_near = 0u;
 static struct rw_vhid_svc_ctx g_vhid_ctxs[RW_VHID_SLOT_COUNT];
 static struct rw_hid_api g_hid_api;
 
@@ -897,8 +913,15 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 		bool is_interval = (strcmp(kbuf, "ReportInterval") == 0 ||
 		    strcmp(kbuf, "ReportIntervalUS") == 0 ||
 		    strcmp(kbuf, "SensorPropertyReportInterval") == 0);
-		if (value == NULL && is_interval) {
-			ctx->report_interval_us = 0u;
+		bool is_prox_mode = (strcmp(kbuf, "DetectionMode") == 0 ||
+		    strcmp(kbuf, "ProximityDetectionMode") == 0 ||
+		    strcmp(kbuf, "ProxDetectionMode") == 0);
+		if (value == NULL && (is_interval || is_prox_mode)) {
+			if (is_interval) {
+				ctx->report_interval_us = 0u;
+			} else {
+				ctx->prox_mode = 0u;
+			}
 			uint32_t nhz = rw_sensors_slot_desired_hz(
 			    ctx->report_interval_us, ctx->min_hz, ctx->max_hz,
 			    ctx->reporting_enabled, ctx->power_enabled,
@@ -927,9 +950,7 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 			} else if (strcmp(kbuf, "SensorPropertyPowerState") == 0) {
 				ctx->power_enabled = (num != 0);
 				upd = true;
-			} else if (strcmp(kbuf, "DetectionMode") == 0 ||
-			           strcmp(kbuf, "ProximityDetectionMode") == 0 ||
-			           strcmp(kbuf, "ProxDetectionMode") == 0) {
+			} else if (is_prox_mode) {
 				ctx->prox_mode = (num <= 0 || num > 255) ? 0u : (uint32_t)num;
 				upd = true;
 			}
@@ -997,6 +1018,18 @@ rw_dispatch_hid(IOHIDServiceClientRef svc, IOHIDEventRef hev)
 		(void)g_hid_api.vhid_dispatch(svc, hev);
 	}
 	CFRelease(hev);
+}
+
+static void
+rw_dispatch_prox_state(bool near, uint64_t ts)
+{
+	IOHIDServiceClientRef prox_svc = g_vhid_ctxs[RW_VHID_SLOT_PROX].svc;
+	if (prox_svc != NULL && g_hid_api.ev_prox != NULL) {
+		uint32_t mask = rw_sensors_prox_to_hid_mask(near);
+		__atomic_store_n(&g_prox_last_near, near ? 1u : 0u, __ATOMIC_RELEASE);
+		rw_dispatch_hid(prox_svc,
+		    g_hid_api.ev_prox(NULL, ts ? ts : mach_absolute_time(), mask, 0u));
+	}
 }
 
 static CFNumberRef
@@ -1329,35 +1362,31 @@ rw_imu_pump_thread(void *arg)
 		{
 			uint32_t want_prox = want_hz[RW_VHID_SLOT_PROX];
 			if (want_prox != active_prox) {
+				struct rw_imu_ctl pctl = {
+					.enable = rw_sensors_prox_ctl_enable_for_transition(active_prox, want_prox),
+					.rate_hz = rw_sensors_prox_ctl_wake_dark(want_prox),
+				};
 				if (want_prox == RW_PROX_WANT_NONE) {
-					struct rw_imu_ctl pctl = { .enable = 0u, .rate_hz = 0u };
 					(void)ioctl(fd, RW_SNSIOC_PROX_CTL, &pctl);
+					if (rw_sensors_prox_needs_far_reset(active_prox, want_prox,
+					    __atomic_load_n(&g_prox_last_near, __ATOMIC_ACQUIRE) != 0u)) {
+						rw_dispatch_prox_state(false, 0ULL);
+					}
 					say("[redwood26-sensors] prox mode=%u->0\n", active_prox);
 					active_prox = RW_PROX_WANT_NONE;
 					prox_keep = 0u;
+				} else if (ioctl(fd, RW_SNSIOC_PROX_CTL, &pctl) == 0) {
+					uint32_t prev_prox = active_prox;
+					say("[redwood26-sensors] prox mode=%u->%u\n", prev_prox, want_prox);
+					active_prox = want_prox;
+					prox_keep = 0u;
+					if (prev_prox == RW_PROX_WANT_NONE && (pctl.applied_mhz & 1u) != 0u) {
+						rw_dispatch_prox_state((pctl.applied_mhz & 2u) != 0u, 0ULL);
+					}
 				} else {
-					bool dropped_dark = (active_prox == RW_PROX_WANT_ACTIVE_DARK &&
-					    want_prox == RW_PROX_WANT_BRIGHT);
-					if (dropped_dark) {
-						struct rw_imu_ctl rctl = { .enable = 0u, .rate_hz = 0u };
-						(void)ioctl(fd, RW_SNSIOC_PROX_CTL, &rctl);
-					}
-					struct rw_imu_ctl pctl = {
-						.enable = (active_prox == RW_PROX_WANT_NONE || dropped_dark) ? 1u : 2u,
-						.rate_hz = rw_sensors_prox_ctl_wake_dark(want_prox),
-					};
-					if (ioctl(fd, RW_SNSIOC_PROX_CTL, &pctl) == 0) {
-						say("[redwood26-sensors] prox mode=%u->%u\n", active_prox, want_prox);
-						active_prox = want_prox;
-						prox_keep = 0u;
-					} else {
-						if (dropped_dark) {
-							active_prox = RW_PROX_WANT_NONE;
-						}
-						ctl_failed = true;
-					}
+					ctl_failed = true;
 				}
-			} else if (active_prox != RW_PROX_WANT_NONE && ++prox_keep >= 8u) {
+			} else if (active_prox != RW_PROX_WANT_NONE && (wake_rearm || ++prox_keep >= 8u)) {
 				struct rw_imu_ctl pctl = {
 					.enable = 2u,
 					.rate_hz = rw_sensors_prox_ctl_wake_dark(active_prox),
@@ -1627,12 +1656,7 @@ rw_sensors_bridge_thread(void *arg)
 				    rw_sensors_mg_to_apple_g(ev.v2), 0u));
 			}
 		} else if (ev.type == RW_SENSOR_EVT_PROX) {
-			IOHIDServiceClientRef prox_svc = g_vhid_ctxs[RW_VHID_SLOT_PROX].svc;
-			if (prox_svc != NULL && g_hid_api.ev_prox != NULL) {
-				uint64_t ts = ev.timestamp_abs ? ev.timestamp_abs : mach_absolute_time();
-				uint32_t mask = rw_sensors_prox_to_hid_mask((ev.flags & 1u) != 0u);
-				rw_dispatch_hid(prox_svc, g_hid_api.ev_prox(NULL, ts, mask, 0u));
-			}
+			rw_dispatch_prox_state((ev.flags & 1u) != 0u, ev.timestamp_abs);
 		}
 	}
 

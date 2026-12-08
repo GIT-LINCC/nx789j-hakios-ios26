@@ -1674,6 +1674,95 @@ rw_sensors_want_prox(bool panel_dark, bool svc_ok, bool sysctl_prox_on,
 }
 
 /*
+ * Wave-14 atomic on-demand proximity refcount & dark-wake FSM (FP_ARITH=0):
+ *   - enable == 1 (acquire): refuses bright-only pocket refs while panel_dark so dark=1 stays
+ *     sub=0x0 / 5000 ms standby; otherwise increments refs (<= 16) and ORs in wake_dark.
+ *   - enable == 2 (atomic update/keepalive):
+ *       * panel_dark && !wake_dark: releases single bright-only ref cleanly (0 leaks / 0 dark wakes).
+ *       * !panel_dark || wake_dark != 0: acquires refs=1 if 0; if refs == 1 updates prox_wake_dark
+ *         ATOMICALLY so active(2) <-> pocket(3) never drops & resubscribes SSC proximity; if
+ *         refs > 1 ORs in wake_dark to preserve concurrent active-call clients.
+ *   - enable == 0 (release): decrements refs and clears prox_wake_dark on zero.
+ */
+bool
+rw_sensors_prox_ctl_apply(uint32_t enable, uint32_t wake_dark, bool panel_dark,
+    uint32_t *refs, bool *prox_wake_dark, uint64_t *last_poll_ms, uint64_t now_ms)
+{
+	uint32_t prev_refs;
+	bool prev_wd;
+
+	if (refs == NULL || prox_wake_dark == NULL || last_poll_ms == NULL) {
+		return false;
+	}
+	prev_refs = *refs;
+	prev_wd = *prox_wake_dark;
+
+	if (enable == 1u) {
+		if (panel_dark && wake_dark == 0u) {
+			if (*refs > 0u && !*prox_wake_dark) {
+				*refs = 0u;
+				*prox_wake_dark = false;
+			}
+			return prev_refs != *refs || prev_wd != *prox_wake_dark;
+		}
+		if (*refs < 16u) {
+			(*refs)++;
+		}
+		if (wake_dark != 0u) {
+			*prox_wake_dark = true;
+		}
+		*last_poll_ms = now_ms;
+	} else if (enable == 2u) {
+		if (panel_dark && wake_dark == 0u) {
+			if (*refs == 1u) {
+				*refs = 0u;
+				*prox_wake_dark = false;
+				return true;
+			}
+			if (*refs > 1u) {
+				*last_poll_ms = now_ms;
+			}
+			return false;
+		}
+		if (*refs == 0u) {
+			*refs = 1u;
+			*prox_wake_dark = (wake_dark != 0u);
+			*last_poll_ms = now_ms;
+		} else if (*refs == 1u) {
+			*prox_wake_dark = (wake_dark != 0u);
+			*last_poll_ms = now_ms;
+		} else {
+			if (wake_dark != 0u) {
+				*prox_wake_dark = true;
+			}
+			*last_poll_ms = now_ms;
+		}
+	} else {
+		if (*refs > 0u) {
+			(*refs)--;
+		}
+		if (*refs == 0u) {
+			*prox_wake_dark = false;
+		}
+	}
+	return prev_refs != *refs || prev_wd != *prox_wake_dark;
+}
+
+/*
+ * Wave-14 ON-CHANGE proximity event deduplicator (FP_ARITH=0):
+ * Always emits the first reading after (re-)subscription (!prev_valid) and every real
+ * FAR <-> NEAR transition with zero delay, while suppressing duplicate unchanged echoes.
+ */
+bool
+rw_sensors_prox_should_emit(bool prev_valid, int32_t prev_near, int32_t new_near)
+{
+	if (!prev_valid) {
+		return true;
+	}
+	return (prev_near != 0) != (new_near != 0);
+}
+
+/*
  * Pure-integer QTimer (19.2 MHz SSC) -> mach_absolute_time() (19.2 MHz CNTVCT_EL0) clock sync
  * (FP_ARITH=0, 0 ___udivti3, 100% unsigned modular arithmetic -> zero signed-overflow UB):
  *   - Tracks minimum-latency offset floor (IEEE 1588 / Apple SPU / Android TimeSync):
@@ -2045,6 +2134,69 @@ rw_sensors_lux_to_millinits(uint32_t lux_milli)
 		}
 	}
 	return curve[n - 1u].mn;
+}
+
+/* Exact nearest-integer DBV (16..3515) -> millinits (5,000..400,000), matching MiniAppleARMBacklight.cpp. */
+uint32_t
+rw_als_dbv_to_millinits(uint32_t panel_dbv)
+{
+	const uint64_t dbv_min = 16ULL, dbv_max = 3515ULL;
+	const uint64_t mn_min = 5000ULL, mn_max = 400000ULL;
+	const uint64_t dbv_span = dbv_max - dbv_min;
+
+	if (panel_dbv == 0u) {
+		return 0u;
+	}
+	if (panel_dbv <= (uint32_t)dbv_min) {
+		return (uint32_t)mn_min;
+	}
+	if (panel_dbv >= (uint32_t)dbv_max) {
+		return (uint32_t)mn_max;
+	}
+	return (uint32_t)(mn_min + (((uint64_t)panel_dbv - dbv_min) * (mn_max - mn_min) + dbv_span / 2ULL) / dbv_span);
+}
+
+/*
+ * Wave-14 pure-integer perceptual ALS auto-BL step ramp (FP_ARITH=0, driven on existing
+ * 250 ms bright worker ticks -> 0 extra wakeups). Limits each step to max(35% of cur_mn,
+ * 8 nit brighten / 5 nit dim), capped at 60 nits/tick, snapping cleanly within 1.5 nits.
+ */
+uint32_t
+rw_als_ramp_step_millinits(uint32_t cur_mn, uint32_t target_mn)
+{
+	uint32_t diff, step, min_step;
+	bool up;
+
+	if (target_mn < 5000u) {
+		target_mn = 5000u;
+	} else if (target_mn > 400000u) {
+		target_mn = 400000u;
+	}
+	if (cur_mn == 0u || cur_mn == target_mn) {
+		return target_mn;
+	}
+	if (cur_mn < 5000u) {
+		cur_mn = 5000u;
+	} else if (cur_mn > 400000u) {
+		cur_mn = 400000u;
+	}
+	if (cur_mn == target_mn) {
+		return target_mn;
+	}
+	up = (target_mn > cur_mn);
+	diff = up ? (target_mn - cur_mn) : (cur_mn - target_mn);
+	step = (uint32_t)(((uint64_t)cur_mn * 35ULL + 50ULL) / 100ULL);
+	min_step = up ? 8000u : 5000u;
+	if (step < min_step) {
+		step = min_step;
+	}
+	if (step > 60000u) {
+		step = 60000u;
+	}
+	if (diff <= step || diff <= 1500u) {
+		return target_mn;
+	}
+	return up ? (cur_mn + step) : (cur_mn - step);
 }
 
 /*
@@ -5430,6 +5582,8 @@ static struct {
 	uint64_t                client_id;
 	bool                    registry_found;
 	bool                    need_attr_probe;
+	uint8_t                 logged_suid_mask;       /* bitmask of SUIDs already printed in Stage 1 COM6 log */
+	uint8_t                 logged_attr_mask;       /* bitmask of SUIDs already printed with complete attrs */
 	uint32_t                tx_req;
 	uint32_t                tx_err;
 	uint32_t                rx_resp;
@@ -5463,6 +5617,9 @@ static struct {
 	bool                    bl_sync_manual_seq;
 	bool                    pending_bl_update;
 	uint32_t                pending_bl_millinits;
+	bool                    als_ramp_active;
+	uint32_t                als_ramp_cur_mn;
+	uint32_t                als_ramp_target_mn;
 	uint32_t                last_bl_millinits;
 	uint32_t                bl_updates_ok;
 	uint32_t                bl_updates_yield;
@@ -5873,13 +6030,16 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 		if (idx >= 0) {
 			g_sns.slots[idx].samples++;
 		}
+		bool emit = rw_sensors_prox_should_emit(g_sns.prox_valid, g_sns.prox_near, pev.near);
 		g_sns.prox_near = pev.near;
 		g_sns.prox_dist = pev.distance;
 		g_sns.prox_acc = pev.accuracy;
 		g_sns.prox_valid = true;
-		sensors_ring_push_locked(REDWOOD_SENSOR_EVT_PROX,
-		    (uint32_t)((pev.near ? 1u : 0u) | ((uint32_t)(pev.accuracy & 0xFF) << 8)),
-		    pev.distance, 0, 0);
+		if (emit) {
+			sensors_ring_push_locked(REDWOOD_SENSOR_EVT_PROX,
+			    (uint32_t)((pev.near ? 1u : 0u) | ((uint32_t)(pev.accuracy & 0xFF) << 8)),
+			    pev.distance, 0, 0);
+		}
 		lck_mtx_unlock(&sensors_lock);
 	}
 }
@@ -6108,10 +6268,22 @@ sensors_log_stage1_summary(unsigned found_total)
 	    snode, sport, sreg ? 1u : 0u, found_total, stx, sresp, sind, sqerr);
 	for (unsigned i = 0; i < RW_SENSOR_COUNT; i++) {
 		struct rw_sensor_slot sl;
+		uint8_t bit = (uint8_t)(1u << i);
+		bool should_log = false;
+
 		lck_mtx_lock(&sensors_lock);
 		sl = g_sns.slots[i];
+		if (sl.discovered &&
+		    ((g_sns.logged_suid_mask & bit) == 0u ||
+		     (sl.attr_done && (g_sns.logged_attr_mask & bit) == 0u))) {
+			g_sns.logged_suid_mask |= bit;
+			if (sl.attr_done) {
+				g_sns.logged_attr_mask |= bit;
+			}
+			should_log = true;
+		}
 		lck_mtx_unlock(&sensors_lock);
-		if (sl.discovered) {
+		if (should_log) {
 			sensors_say("sensors:   %-13s suid=%016llx:%016llx (n=%u) name=\"%s\" vendor=\"%s\" st=%u rates=%u plc=%u(%d,%d,%d,%d)\n",
 			    kSensorTypes[i], (unsigned long long)sl.suid.high, (unsigned long long)sl.suid.low,
 			    sl.suid_count, sl.attr.name[0] ? sl.attr.name : "?",
@@ -6293,6 +6465,12 @@ sensors_unsubscribe_slot(enum rw_sensor_kind kind, const char *reason)
 		g_sns.mag_applied_hz = 0u;
 	} else if (kind == RW_SENSOR_GYRO) {
 		g_sns.gyro_applied_hz = 0u;
+	} else if (kind == RW_SENSOR_PROX) {
+		/* Never leak stale NEAR state across unsubscribe -> later pocket/active re-arm */
+		g_sns.prox_valid = false;
+		g_sns.prox_near = 0;
+		g_sns.prox_dist = 0;
+		g_sns.prox_acc = 0;
 	}
 	lck_mtx_unlock(&sensors_lock);
 	sensors_say("sensors: unsubscribed %s (%s)\n", kSensorTypes[kind], reason);
@@ -6485,45 +6663,15 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 	if (cmd == SNSIOC_PROX_CTL) {
 		struct rw_prox_ctl *ctl = (struct rw_prox_ctl *)data;
 		uint64_t now_ms = sensors_now_ms();
-		uint32_t prev_refs;
-		bool prev_wd;
+		bool wake;
 
 		lck_mtx_lock(&sensors_lock);
-		prev_refs = g_sns.prox_client_refs;
-		prev_wd = g_sns.prox_wake_dark;
-		if (ctl->enable == 1u) {
-			if (g_sns.prox_client_refs < 16u) {
-				g_sns.prox_client_refs++;
-			}
-			if (ctl->wake_dark != 0u) {
-				g_sns.prox_wake_dark = true;
-			}
-			g_sns.prox_last_poll_ms = now_ms;
-		} else if (ctl->enable == 2u) {
-			if (g_sns.prox_client_refs == 0u) {
-				if (!g_sns.panel_dark || ctl->wake_dark != 0u) {
-					g_sns.prox_client_refs = 1u;
-					g_sns.prox_wake_dark = (ctl->wake_dark != 0u);
-					g_sns.prox_last_poll_ms = now_ms;
-				}
-			} else {
-				if (ctl->wake_dark != 0u) {
-					g_sns.prox_wake_dark = true;
-				}
-				g_sns.prox_last_poll_ms = now_ms;
-			}
-		} else {
-			if (g_sns.prox_client_refs > 0u) {
-				g_sns.prox_client_refs--;
-			}
-			if (g_sns.prox_client_refs == 0u) {
-				g_sns.prox_wake_dark = false;
-			}
-		}
+		wake = rw_sensors_prox_ctl_apply(ctl->enable, ctl->wake_dark, g_sns.panel_dark,
+		    &g_sns.prox_client_refs, &g_sns.prox_wake_dark, &g_sns.prox_last_poll_ms, now_ms);
 		ctl->active_refs = g_sns.prox_client_refs;
 		ctl->near_state = (g_sns.prox_valid ? 1u : 0u) | (g_sns.prox_near ? 2u : 0u);
-		if (prev_refs != g_sns.prox_client_refs || prev_wd != g_sns.prox_wake_dark ||
-		    (g_sns.prox_client_refs > 0u && !g_sns.slots[RW_SENSOR_PROX].subscribed)) {
+		if (wake || ((!g_sns.panel_dark || g_sns.prox_wake_dark) &&
+		    g_sns.prox_client_refs > 0u && !g_sns.slots[RW_SENSOR_PROX].subscribed)) {
 			g_sns.ctl_seq++;
 			wakeup(&g_sns);
 		}
@@ -7386,7 +7534,12 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			rw_als_filter_init(&g_sns.als_filter);
 			rw_qtimer_sync_reset_offset(&g_sns.qtsync);
 			g_sns.pending_bl_update = false;
+			g_sns.als_ramp_active = false;
 			g_sns.bl_manual_seq_valid = false;
+			if (g_sns.prox_client_refs > 0u && !g_sns.prox_wake_dark) {
+				/* Release bright-only pocket prox refs immediately on dark standby (keep call wake_dark=1). */
+				g_sns.prox_client_refs = 0u;
+			}
 		} else if (!dark && g_sns.panel_dark) {
 			rw_qtimer_sync_reset_offset(&g_sns.qtsync);
 			if ((g_sns.enable_mask & RW_SENSOR_EN_AUTO_BL) != 0u) {
@@ -7476,9 +7629,28 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			if (!dark && !need_mseq_sync && g_sns.bl_manual_seq_valid &&
 			    (en & (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) ==
 			    (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) {
+				if (!g_sns.als_ramp_active) {
+					g_sns.als_ramp_cur_mn = (live_dbv > 0u) ?
+					    rw_als_dbv_to_millinits(live_dbv) : g_sns.last_bl_millinits;
+				}
+				g_sns.als_ramp_target_mn = g_sns.pending_bl_millinits;
+				g_sns.als_ramp_active = true;
+			}
+		}
+		if (g_sns.als_ramp_active) {
+			if (!dark && !need_mseq_sync && g_sns.bl_manual_seq_valid &&
+			    !g_sns.als_filter.manual_hold &&
+			    (en & (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) ==
+			    (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) {
+				bl_mn = rw_als_ramp_step_millinits(g_sns.als_ramp_cur_mn, g_sns.als_ramp_target_mn);
+				g_sns.als_ramp_cur_mn = bl_mn;
+				if (bl_mn == g_sns.als_ramp_target_mn) {
+					g_sns.als_ramp_active = false;
+				}
 				do_bl = true;
-				bl_mn = g_sns.pending_bl_millinits;
 				bl_mseq = g_sns.bl_manual_seq;
+			} else {
+				g_sns.als_ramp_active = false;
 			}
 		}
 		if (!svc_ok) {
@@ -7576,6 +7748,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 				} else {
 					lck_mtx_lock(&sensors_lock);
 					rw_als_filter_on_manual_hold(&g_sns.als_filter);
+					g_sns.als_ramp_active = false;
 					g_sns.bl_updates_yield++;
 					lck_mtx_unlock(&sensors_lock);
 				}
@@ -7589,6 +7762,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 					uint64_t y_ms = sensors_now_ms();
 					lck_mtx_lock(&sensors_lock);
 					rw_als_filter_on_yield(&g_sns.als_filter, y_ms);
+					g_sns.als_ramp_active = false;
 					g_sns.bl_updates_yield++;
 					lck_mtx_unlock(&sensors_lock);
 				}
@@ -7783,12 +7957,14 @@ sysctl_nx789j_sensor_enable(__unused struct sysctl_oid *oidp, __unused void *arg
 		    (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) {
 			rw_als_filter_init(&g_sns.als_filter);
 			g_sns.pending_bl_update = false;
+			g_sns.als_ramp_active = false;
 			g_sns.bl_manual_seq_valid = false;
 			g_sns.bl_sync_manual_seq = false;
 		} else {
 			/* Re-arming opt-in AUTO_BL clears prior manual_hold and latches fresh manual_seq */
 			rw_als_filter_init(&g_sns.als_filter);
 			g_sns.pending_bl_update = false;
+			g_sns.als_ramp_active = false;
 			g_sns.bl_manual_seq_valid = false;
 			g_sns.bl_sync_manual_seq = true;
 		}
@@ -7888,6 +8064,12 @@ redwood_sensors_service_event(bool arrived, uint32_t node, uint32_t port)
 		g_sns.applied_accel_hz = 0u;
 		g_sns.mag_applied_hz = 0u;
 		g_sns.gyro_applied_hz = 0u;
+		g_sns.logged_suid_mask = 0u;
+		g_sns.logged_attr_mask = 0u;
+		g_sns.prox_valid = false;
+		g_sns.prox_near = 0;
+		g_sns.prox_dist = 0;
+		g_sns.prox_acc = 0;
 		rw_qtimer_sync_reset_offset(&g_sns.qtsync);
 		for (unsigned i = 0; i < RW_SENSOR_COUNT; i++) {
 			g_sns.slots[i].subscribed = false;
@@ -7930,6 +8112,9 @@ redwood_sensors_adsp_up(void)
 	g_sns.quiesced = false;
 	g_sns.boot_mode = mode;
 	g_sns.stage2_auto_logged = false;
+	g_sns.logged_suid_mask = 0u;
+	g_sns.logged_attr_mask = 0u;
+	g_sns.als_ramp_active = false;
 	g_sns.orient_test_override = 0u;
 	g_sns.cur_panel_dbv = 0u;
 	g_sns.bl_manual_seq = 0u;

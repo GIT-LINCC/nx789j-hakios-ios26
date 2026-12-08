@@ -41,6 +41,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 VERIFY_SCHEMA = "nx789j.sensors_arkit.verify.v1"
 SERIES_SCHEMA = "nx789j.sensors_arkit.series.v1"
 SERIAL_SCHEMA = "nx789j.sensors_arkit.serial.v1"
+HAPTIC_SCHEMA = "nx789j.sensors_arkit.haptic.v1"
 DIFF_SCHEMA = "nx789j.sensors_arkit.diff.v1"
 TREND_SCHEMA = "nx789j.sensors_arkit.trend.v1"
 BUNDLE_SCHEMA = "nx789j.sensors_arkit.bundle.v1"
@@ -57,6 +58,8 @@ ALLOWED_READONLY_HOT_CMDS: Tuple[Tuple[str, ...], ...] = (
     ("sysctl", "-n", "hw.nx789j_sensor_enable"),
     ("sysctl", "-n", "hw.nx789j_sensor_accel_hz"),
     ("sysctl", "hw.nx789j_sensor_stats"),
+    ("sysctl", "-n", "hw.nx789j_haptic_stats"),
+    ("sysctl", "hw.nx789j_haptic_stats"),
     ("ls", "-l", "/dev/redwood-sensors"),
 )
 
@@ -66,6 +69,7 @@ FORBIDDEN_CMD_TOKENS: Tuple[str, ...] = (
     "sensor_enable=",
     "sensor_accel_hz=",
     "orient_test=",
+    "haptic_thresh=",
     "rwtouch",
     "launchctl",
     "kill ",
@@ -374,14 +378,18 @@ def verify_sensor_snapshot(
     else:
         add_check("fastrpc_sensorspd_healthy", False, "rpc section missing from hw.nx789j_sensor_stats")
 
-    # Dark-screen power invariant: dark=1 MUST unsubscribe all SSC sensors (sub=0x0) and hold 0 prox refs
+    # Dark-screen power invariant: dark=1 MUST unsubscribe all SSC sensors (sub=0x0) and hold 0 on-demand refs
     dark = parsed["dark"]
     sub = parsed["sub_mask"] or 0
     if dark == 1:
+        a_refs = parsed["imu_refs"]["accel_refs"]
+        g_refs = parsed["gyro_refs"]
+        m_refs = parsed["imu_refs"]["mag_refs"]
+        p_refs = parsed["prox_refs"]
         add_check(
             "dark_screen_zero_sub",
-            sub == 0 and parsed["prox_refs"] == 0,
-            f"dark=1 sub={hex(sub)} prox_refs={parsed['prox_refs']} (must be sub=0x0 & prox_refs=0 for 5000ms standby)",
+            sub == 0 and a_refs == 0 and g_refs == 0 and m_refs == 0 and p_refs == 0,
+            f"dark=1 sub={hex(sub)} refs=(a={a_refs},g={g_refs},m={m_refs},p={p_refs}) (must be sub=0x0 & refs=0 for 5000ms standby)",
         )
     else:
         add_check("bright_screen_accel_subscribed", (sub & 0x1) != 0, f"dark=0 sub={hex(sub)}")
@@ -457,6 +465,149 @@ def verify_sensor_snapshot(
         "mode": "single-shot",
         "profile": profile,
         "verdict": verdict,
+        "overall_pass": c_fail == 0,
+        "checks_passed": c_pass,
+        "checks_failed": c_fail,
+        "checks": checks,
+        "failures": failures,
+        "warnings": warnings,
+        "parsed": parsed,
+    }
+
+
+def parse_haptic_stats(raw_text: str) -> Dict[str, Any]:
+    """Parse strictly read-only `hw.nx789j_haptic_stats` emitted by redwood_haptic.c."""
+    clean = strip_ansi(raw_text or "").replace("\x00", "").strip()
+    line = ""
+    for ln in clean.splitlines():
+        s = ln.strip()
+        if "chip=" in s and "dropped=" in s and "thresh=" in s:
+            line = re.sub(r"^(?:status=\d+:\s*|hw\.nx789j_haptic_stats\s*[:=]\s*)", "", s)
+            break
+
+    out: Dict[str, Any] = {
+        "raw_present": bool(line),
+        "mode": None,
+        "sm8750": None,
+        "found": None,
+        "chip": None,
+        "nwav": None,
+        "ready": None,
+        "ahs": None,
+        "broken": None,
+        "taps": None,
+        "loops": None,
+        "capped": None,
+        "dropped": None,
+        "thresh": None,
+        "frames": None,
+        "last_peak": None,
+        "last_gain": None,
+        "linear": None,
+        "last_str": None,
+        "last_hz": None,
+        "last_wav": None,
+        "periods": None,
+        "off_res": None,
+        "pdrop": None,
+        "tail": None,
+        "icache_hits": None,
+        "icache_misses": None,
+    }
+    if not line:
+        return out
+
+    for key in (
+        "mode", "sm8750", "found", "chip", "nwav", "ready", "ahs", "broken",
+        "taps", "loops", "capped", "dropped", "thresh", "frames", "last_peak",
+        "last_gain", "linear", "last_str", "last_hz", "last_wav",
+        "periods", "off_res", "pdrop", "tail",
+    ):
+        m = re.search(rf"\b{key}=(0x[0-9a-fA-F]+|\d+)\b", line)
+        if m:
+            out[key] = int(m.group(1), 0)
+    mic = re.search(r"\bicache=(\d+)/(\d+)\b", line)
+    if mic:
+        out["icache_hits"] = int(mic.group(1))
+        out["icache_misses"] = int(mic.group(2))
+    return out
+
+
+def verify_haptic_snapshot(raw_text: str, label: str = "haptic-stats") -> Dict[str, Any]:
+    """Read-only Wave 13/14 AW86927 `hw.nx789j_haptic_stats` regression gate (zero writes)."""
+    parsed = parse_haptic_stats(raw_text)
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+    warnings: List[str] = []
+
+    def add_check(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    add_check(
+        "haptic_stats_parsed",
+        parsed["raw_present"] and parsed["chip"] is not None and parsed["dropped"] is not None,
+        f"chip={hex(parsed['chip']) if parsed['chip'] is not None else None} ready={parsed['ready']}",
+    )
+    if not parsed["raw_present"] or parsed["chip"] is None:
+        return {
+            "schema": HAPTIC_SCHEMA,
+            "readonly": True,
+            "lun5_touched": False,
+            "zero_pii_ok": True,
+            "mode": label,
+            "verdict": "FAIL",
+            "overall_pass": False,
+            "checks_passed": 0,
+            "checks_failed": len(checks),
+            "checks": checks,
+            "failures": failures,
+            "warnings": warnings,
+            "parsed": parsed,
+        }
+
+    add_check(
+        "haptic_chip_aw86927",
+        parsed["sm8750"] == 1 and parsed["found"] == 1 and parsed["chip"] == 0x9270 and (parsed["nwav"] or 0) >= 1,
+        f"sm8750={parsed['sm8750']} found={parsed['found']} chip={hex(parsed['chip'])} nwav={parsed['nwav']}",
+    )
+    add_check(
+        "haptic_ready_and_ahs_published",
+        parsed["ready"] == 1 and parsed["ahs"] == 1 and parsed["broken"] == 0,
+        f"ready={parsed['ready']} ahs={parsed['ahs']} broken={parsed['broken']}",
+    )
+    add_check(
+        "haptic_linear_and_thresh_640",
+        parsed["linear"] == 1 and parsed["thresh"] == 640,
+        f"linear={parsed['linear']} thresh={parsed['thresh']}",
+    )
+    add_check(
+        "haptic_zero_dropped_and_pdrop",
+        parsed["dropped"] == 0 and (parsed["pdrop"] or 0) == 0,
+        f"dropped={parsed['dropped']} pdrop={parsed['pdrop']} tail={parsed['tail']}",
+    )
+    add_check(
+        "haptic_zero_capped",
+        (parsed["capped"] or 0) == 0,
+        f"capped={parsed['capped']} taps={parsed['taps']} loops={parsed['loops']}",
+    )
+    lg = parsed["last_gain"] if parsed["last_gain"] is not None else 0
+    add_check(
+        "haptic_gain_in_safe_envelope",
+        0 <= lg <= 0x80,
+        f"last_gain={hex(lg)} (cap 0x80)",
+    )
+
+    c_pass = sum(1 for c in checks if c["ok"])
+    c_fail = len(checks) - c_pass
+    return {
+        "schema": HAPTIC_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "mode": label,
+        "verdict": "PASS" if c_fail == 0 else "FAIL",
         "overall_pass": c_fail == 0,
         "checks_passed": c_pass,
         "checks_failed": c_fail,
@@ -776,6 +927,18 @@ def verify_serial_log(log_text: str, label: str = "serial-log") -> Dict[str, Any
                 emb_bad.append(f"line#{idx}({'; '.join(r['failures'][:2])})")
         add_check("embedded_sensor_stats_healthy", emb_ok, "; ".join(emb_bad) if emb_bad else f"{len(embedded_stats)} embedded snapshot(s) PASS")
 
+    # Audit any embedded Wave 13/14 `hw.nx789j_haptic_stats` lines inside the serial log
+    embedded_haptic = [ln for ln in clean.splitlines() if "chip=" in ln and "dropped=" in ln and "thresh=" in ln]
+    if embedded_haptic:
+        hap_ok = True
+        hap_bad: List[str] = []
+        for idx, ln in enumerate(embedded_haptic):
+            hr = verify_haptic_snapshot(ln, label=f"embedded-haptic#{idx}")
+            if not hr["overall_pass"]:
+                hap_ok = False
+                hap_bad.append(f"line#{idx}({'; '.join(hr['failures'][:2])})")
+        add_check("embedded_haptic_stats_healthy", hap_ok, "; ".join(hap_bad) if hap_bad else f"{len(embedded_haptic)} embedded haptic snapshot(s) PASS")
+
     c_pass = sum(1 for c in checks if c["ok"])
     c_fail = len(checks) - c_pass
     return {
@@ -946,6 +1109,15 @@ def get_single_fixtures() -> Dict[str, Tuple[str, str, str, bool]]:
             "dark",
             True,
         ),
+        "live-v58-wave19-bright-idle-0gyro": (
+            _mk_stats(
+                sub="0x3", svc="400@5:18", ind=8000, accel_c=4000, gyro_c=0, als_c=200, mag_c=0,
+                mag_ut=None, qt="(ok=1,rs=0,cl=0,fb=0)", rpc_rerr=0, rpc_pst="1/321",
+            ),
+            all4,
+            "any",
+            True,
+        ),
         "fault-bright-suspended": (_mk_stats(state="suspended", dark=0, sub="0x3"), "", "any", False),
         "fault-qtimer-fallback-active": (
             _mk_stats(sub="0x3", ind=4000, accel_c=2000, gyro_c=1200, qt="(ok=0,rs=0,cl=0,fb=12)"),
@@ -955,6 +1127,12 @@ def get_single_fixtures() -> Dict[str, Tuple[str, str, str, bool]]:
         ),
         "fault-dark-prox-ref-leak": (
             _mk_stats(state="suspended", sub="0x0", dark=1, prox_refs="(r=1,wd=1)", mag_ut=None),
+            "",
+            "dark",
+            False,
+        ),
+        "fault-dark-gyro-ref-leak": (
+            _mk_stats(state="suspended", sub="0x0", dark=1, gyro_mrad="(0,0,0,a=3,refs=1,seq=100)", mag_ut=None),
             "",
             "dark",
             False,
@@ -987,6 +1165,8 @@ def run_readonly_guard_self_test() -> Tuple[int, List[str]]:
         ("sysctl", "-w", "hw.nx789j_sensor_enable=31"),
         ("sysctl", "hw.nx789j_sensor_enable=0"),
         ("sysctl", "hw.nx789j_sensor_orient_test=3"),
+        ("sysctl", "-w", "hw.nx789j_haptic_thresh=200"),
+        ("sysctl", "hw.nx789j_haptic_thresh=200"),
         ("rwtouch", "tap", "0.5", "0.5"),
         ("launchctl", "kickstart", "-k", "system/com.apple.backboardd"),
         ("kill", "-9", "1"),
@@ -1254,7 +1434,34 @@ def run_offline_serial_suite() -> Dict[str, Any]:
             mag_ut=None, qt="(ok=1,rs=0,cl=0,fb=0)", rpc_rerr=0, rpc_pst="1/321",
         ) + "\n"
     )
+    good_v58_wave19_quiet_com6_boot = (
+        "[0.25] haptic: level 5 (sm8750=1 sda=72 scl=73 rst=178 int=177): the motor for iOS\n"
+        "[0.27] haptic: the chip at 0x5a is 0x9270, an AW86927\n"
+        "[0.29] haptic: 23 registers differ from what Android leaves in them\n"
+        "[0.30] haptic: Android's NX789J configuration is written\n"
+        "[0.32] haptic: Android's waveforms are in the chip's RAM and read back as written\n"
+        "[0.33] haptic: ready: /dev/redwood-haptic, AW86927 LRA 167.2 Hz\n"
+        "[0.34] haptic: AppleHapticsSupport published\n"
+        "[0.40] MiniAppleARMBacklight: ready dbv 16..3515 (start=900, 104.803 nits), calibration 5/140/400 nits\n"
+        "[1.18] sensors: FastRPC sensorspd active (dom=1, ext4=1, json=52, reg_files=321, dma=0xb9808000)\n"
+        "[1.42] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=5/5, tx=17 resp=17 ind=22 err=0)\n"
+        "sensors:   accel         suid=424d9ff8d50e42b6:e8118510b84e37ce (n=1) name=\"bmi26x\" vendor=\"BOSCH\" st=0 rates=3 plc=12(100,100,100,0)\n"
+        "sensors:   gyro          suid=424d9ff8d50e42b6:e8118510b84e3a76 (n=1) name=\"bmi26x\" vendor=\"BOSCH\" st=0 rates=3 plc=12(100,100,100,0)\n"
+        "sensors:   ambient_light suid=4895ecea146f6a22:2a462eac2a9a1172 (n=1) name=\"stk_stk3a7x\" vendor=\"sensortek\" st=1 rates=3 plc=0(0,0,0,0)\n"
+        "sensors:   proximity     suid=4895ecea14996a44:2a462eac2a9a1477 (n=1) name=\"stk_stk3a7x\" vendor=\"sensortek\" st=1 rates=0 plc=0(0,0,0,0)\n"
+        "sensors:   mag           suid=ebd5604d09d379bc:a54dcf30ec041e0f (n=1) name=\"ak0991x\" vendor=\"akm\" st=0 rates=5 plc=12(0,0,0,0)\n"
+        "[1.43] sensors: subscribed accel (continuous, 26000 mHz)\n"
+        "[4.05] [redwood26-sensors] ready dev=8 vhid=0x10c09ca00/0x10d09bca0/0x10c09c780/0x10d248000 prox=0x10d248900\n"
+        + _mk_stats(
+            sub="0x3", svc="400@5:18", ind=3200, accel_c=1600, gyro_c=0, als_c=40, mag_c=0,
+            mag_ut=None, qt="(ok=1,rs=0,cl=0,fb=0)", rpc_rerr=0, rpc_pst="1/321",
+        ) + "\n"
+        + "mode=5 sm8750=1 found=1 chip=0x9270 nwav=127 ready=1 ahs=1 broken=0 taps=0 loops=1 capped=0 "
+          "dropped=0 thresh=640 frames=17408 last_peak=6232 last_gain=0x2a linear=1 last_str=21 last_hz=129 "
+          "last_wav=12 periods=55 off_res=54 pdrop=0 tail=16 icache=58/12\n"
+    )
     neg_logs = {
+        "fault_wave13_embedded_haptic_dropped_5": good_v58_wave19_quiet_com6_boot.replace("dropped=0 ", "dropped=5 ", 1),
         "fault_missing_4service_hid": "[1.4] sensors: Stage 1 discovered 5/5\n[4.1] Redwood motion Redwood gyro Redwood compass ready\n",
         "fault_vhid_null_4th_fusion_ptr": "[1.42] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=5/5, tx=16 resp=16 ind=21 err=0)\n[4.12] [redwood26-sensors] ready dev=14 vhid=0x1020a2120/0x1020a2f80/0x1020a3480/0x0\n",
         "fault_wave11_prox_null_ptr": "[1.42] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=5/5, tx=17 resp=17 ind=22 err=0)\n[4.12] [redwood26-sensors] ready dev=14 vhid=0x1020a2120/0x1020a2f80/0x1020a3480/0x1020a3d40 prox=0x0\n",
@@ -1285,6 +1492,7 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         ("live_v58_wave9_com6_progressive", good_v58_wave9_com6_progressive),
         ("live_v58_wave13_com6_boot", good_v58_wave13_com6_boot),
         ("live_v58_wave17b_com6_boot", good_v58_wave17b_com6_boot),
+        ("live_v58_wave19_quiet_com6_boot", good_v58_wave19_quiet_com6_boot),
     ):
         r = verify_serial_log(txt, label=name)
         assertions_total += r["checks_passed"] + r["checks_failed"]
@@ -1307,6 +1515,74 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         "lun5_touched": False,
         "zero_pii_ok": True,
         "mode": "serial-all",
+        "verdict": "PASS" if c_fail == 0 else "FAIL",
+        "overall_pass": c_fail == 0,
+        "checks_passed": assertions_total if c_fail == 0 else max(0, assertions_total - c_fail),
+        "checks_failed": c_fail,
+        "assertions_total": assertions_total,
+        "scenarios": scenarios_out,
+        "negative_guards": neg_guards,
+        "failures": failures,
+        "warnings": [],
+    }
+
+
+def run_offline_haptic_suite() -> Dict[str, Any]:
+    """Deterministic Wave 13/14 `hw.nx789j_haptic_stats` positive + negative regression suite."""
+    pos_cases = {
+        "wave13_charger_clean_0drop": (
+            "mode=5 sm8750=1 found=1 chip=0x9270 nwav=127 ready=1 ahs=1 broken=0 taps=0 loops=1 capped=0 "
+            "dropped=0 thresh=640 frames=17408 last_peak=6232 last_gain=0x2a linear=1 last_str=21 last_hz=129 "
+            "last_wav=12 periods=55 off_res=54 pdrop=0 tail=16 icache=58/12"
+        ),
+        "wave14_idle_boot_ready": (
+            "hw.nx789j_haptic_stats: mode=5 sm8750=1 found=1 chip=0x9270 nwav=127 ready=1 ahs=1 broken=0 "
+            "taps=0 loops=0 capped=0 dropped=0 thresh=640 frames=0 last_peak=0 last_gain=0x00 linear=1 "
+            "last_str=0 last_hz=0 last_wav=0 periods=0 off_res=0 pdrop=0 tail=0 icache=0/0"
+        ),
+        "wave14_taps_icache_hot": (
+            "mode=5 sm8750=1 found=1 chip=0x9270 nwav=127 ready=1 ahs=1 broken=0 taps=12 loops=2 capped=0 "
+            "dropped=0 thresh=640 frames=40960 last_peak=14200 last_gain=0x68 linear=1 last_str=52 last_hz=167 "
+            "last_wav=4 periods=80 off_res=10 pdrop=0 tail=24 icache=140/18"
+        ),
+    }
+    base_ok = pos_cases["wave13_charger_clean_0drop"]
+    neg_cases = {
+        "fault_v58_wave17b_dropped_5": base_ok.replace("dropped=0 ", "dropped=5 ", 1),
+        "fault_pdrop_nonzero": base_ok.replace("pdrop=0 ", "pdrop=3 ", 1),
+        "fault_chip_broken": base_ok.replace("broken=0 ", "broken=1 ", 1),
+        "fault_wrong_chip_id": base_ok.replace("found=1 chip=0x9270", "found=0 chip=0x0000", 1),
+        "fault_thresh_tampered": base_ok.replace("thresh=640 ", "thresh=200 ", 1),
+        "fault_capped_motor_runaway": base_ok.replace("capped=0 ", "capped=1 ", 1),
+    }
+
+    scenarios_out: Dict[str, Any] = {}
+    neg_guards: Dict[str, str] = {}
+    failures: List[str] = []
+    assertions_total = 0
+
+    for name, raw in pos_cases.items():
+        r = verify_haptic_snapshot(raw, label=name)
+        assertions_total += r["checks_passed"] + r["checks_failed"]
+        scenarios_out[name] = {"verdict": r["verdict"], "checks": r["checks_passed"]}
+        if not r["overall_pass"]:
+            failures.append(f"haptic {name} failed: {r['failures']}")
+
+    for nname, raw in neg_cases.items():
+        r = verify_haptic_snapshot(raw, label=nname)
+        assertions_total += r["checks_passed"] + r["checks_failed"]
+        caught = not r["overall_pass"]
+        neg_guards[nname] = "CAUGHT" if caught else "MISSED"
+        if not caught:
+            failures.append(f"negative haptic {nname} was NOT caught!")
+
+    c_fail = len(failures)
+    return {
+        "schema": HAPTIC_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "mode": "haptic-all",
         "verdict": "PASS" if c_fail == 0 else "FAIL",
         "overall_pass": c_fail == 0,
         "checks_passed": assertions_total if c_fail == 0 else max(0, assertions_total - c_fail),
@@ -2611,7 +2887,7 @@ def verify_sensors_bundle(
     # 6. JSON contracts readonly & zero forbidden hardware / PII leaks
     json_issues: List[str] = []
     verdict_obj: Dict[str, Any] = {}
-    valid_rep_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA, TREND_SCHEMA}
+    valid_rep_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, HAPTIC_SCHEMA, DIFF_SCHEMA, TREND_SCHEMA}
     if dir_ok:
         for fp in sorted(bundle_dir.rglob("*.json")):
             if not fp.is_file() or fp.is_symlink():
@@ -3048,7 +3324,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--offline-fixture",
-        help="Run deterministic offline fixtures:\n  all | series-all | serial-all | diff-all | trend-all | bundle-all |\n  boot-idle | compass-active | live-v58-wave6-compass | live-v58-wave7-dark-standby | live-v58-wave8-measure | measure-arkit-active | dark-standby",
+        help="Run deterministic offline fixtures:\n  all | series-all | serial-all | haptic-all | diff-all | trend-all | bundle-all |\n  boot-idle | compass-active | live-v58-wave6-compass | live-v58-wave7-dark-standby | live-v58-wave8-measure | measure-arkit-active | dark-standby",
     )
     p.add_argument("--compare", nargs=2, metavar=("BASE", "CAND"), type=pathlib.Path, help="Read-only cross-wave regression comparison across flat JSON or signed bundle dirs (exit 2 on regression)")
     p.add_argument("--trend", nargs="+", metavar="[LABEL=]JSON", help="Read-only chronological multi-wave trend ledger (exit 2 on regression)")
@@ -3061,6 +3337,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--wave-name", default=None, help="Optional wave label recorded in bundle_manifest.json (for --export-bundle)")
     p.add_argument("--stdin", action="store_true", help="Read single hw.nx789j_sensor_stats snapshot from stdin")
     p.add_argument("--stats-file", type=pathlib.Path, help="Read single hw.nx789j_sensor_stats snapshot from file")
+    p.add_argument("--haptic-stats", default=None, help="Verify inline hw.nx789j_haptic_stats snapshot (read-only)")
+    p.add_argument("--haptic-file", type=pathlib.Path, default=None, help="Read hw.nx789j_haptic_stats snapshot from file (or - for stdin)")
     p.add_argument("--series-file", type=pathlib.Path, help="Read multi-sample time-series (JSON/NDJSON/SAMPLE) from file")
     p.add_argument("--series-stdin", action="store_true", help="Read multi-sample time-series from stdin")
     p.add_argument("--serial-log", type=pathlib.Path, help="Read COM6 boot/runtime serial log file for replay audit")
@@ -3167,6 +3445,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 report = run_offline_series_suite()
             elif fx == "serial-all":
                 report = run_offline_serial_suite()
+            elif fx == "haptic-all":
+                report = run_offline_haptic_suite()
             elif fx == "diff-all":
                 exit_code_on_fail = 2
                 report = run_offline_diff_suite()
@@ -3178,6 +3458,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 report = run_offline_bundle_suite()
             else:
                 report = run_offline_single_suite(fx)
+        elif args.haptic_stats is not None:
+            report = verify_haptic_snapshot(args.haptic_stats, label="haptic-inline")
+        elif args.haptic_file is not None:
+            txt = sys.stdin.read() if str(args.haptic_file) == "-" else args.haptic_file.read_text(encoding="utf-8", errors="replace")
+            report = verify_haptic_snapshot(txt, label=str(args.haptic_file.name))
         elif args.serial_log is not None:
             txt = sys.stdin.read() if str(args.serial_log) == "-" else args.serial_log.read_text(encoding="utf-8", errors="replace")
             report = verify_serial_log(txt, label=str(args.serial_log.name))

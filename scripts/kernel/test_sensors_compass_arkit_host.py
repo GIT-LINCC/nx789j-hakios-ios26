@@ -792,6 +792,18 @@ int main(void) {
             assert(rw_sensors_prox_ctl_wake_dark(RW_PROX_WANT_NONE) == 0u);
             assert(rw_sensors_prox_ctl_wake_dark(RW_PROX_WANT_BRIGHT) == 0u);
             assert(rw_sensors_prox_ctl_wake_dark(RW_PROX_WANT_ACTIVE_DARK) == 1u);
+            /* Wave 14: atomic 1-ioctl active<->pocket transition & clean NEAR->FAR reset on disable */
+            assert(rw_sensors_prox_ctl_enable_for_transition(RW_PROX_WANT_NONE, RW_PROX_WANT_BRIGHT) == 1u);
+            assert(rw_sensors_prox_ctl_enable_for_transition(RW_PROX_WANT_NONE, RW_PROX_WANT_ACTIVE_DARK) == 1u);
+            assert(rw_sensors_prox_ctl_enable_for_transition(RW_PROX_WANT_ACTIVE_DARK, RW_PROX_WANT_BRIGHT) == 2u);
+            assert(rw_sensors_prox_ctl_enable_for_transition(RW_PROX_WANT_BRIGHT, RW_PROX_WANT_ACTIVE_DARK) == 2u);
+            assert(rw_sensors_prox_ctl_enable_for_transition(RW_PROX_WANT_ACTIVE_DARK, RW_PROX_WANT_NONE) == 0u);
+            assert(rw_sensors_prox_ctl_enable_for_transition(RW_PROX_WANT_BRIGHT, RW_PROX_WANT_NONE) == 0u);
+            assert(rw_sensors_prox_needs_far_reset(RW_PROX_WANT_ACTIVE_DARK, RW_PROX_WANT_NONE, true) == true);
+            assert(rw_sensors_prox_needs_far_reset(RW_PROX_WANT_BRIGHT, RW_PROX_WANT_NONE, true) == true);
+            assert(rw_sensors_prox_needs_far_reset(RW_PROX_WANT_ACTIVE_DARK, RW_PROX_WANT_NONE, false) == false);
+            assert(rw_sensors_prox_needs_far_reset(RW_PROX_WANT_ACTIVE_DARK, RW_PROX_WANT_BRIGHT, true) == false);
+            assert(rw_sensors_prox_needs_far_reset(RW_PROX_WANT_NONE, RW_PROX_WANT_NONE, true) == false);
 
             /* Verify re-arm fires at 8, 25, then every 16 polls forever (no saturation lockup after 4 min!) */
             uint32_t rem = 0u, fires = 0u;
@@ -1452,10 +1464,12 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert "live-v58-wave13-dark" in j_all["profiles"]
         assert "live-v58-wave17b-arkit-qt" in j_all["profiles"]
         assert "live-v58-wave17b-dark-standby" in j_all["profiles"]
+        assert "live-v58-wave19-bright-idle-0gyro" in j_all["profiles"]
         assert j_all["negative_guards"].get("fault-bright-suspended") == "CAUGHT"
         assert j_all["negative_guards"].get("fault-hid-65292-5-not-ready") == "CAUGHT"
         assert j_all["negative_guards"].get("fault-qtimer-fallback-active") == "CAUGHT"
         assert j_all["negative_guards"].get("fault-dark-prox-ref-leak") == "CAUGHT"
+        assert j_all["negative_guards"].get("fault-dark-gyro-ref-leak") == "CAUGHT"
         assert all(v == "CAUGHT" for v in j_all["negative_guards"].values())
 
         rc_ser, j_ser = run_verifier([
@@ -1477,17 +1491,43 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert "live_v58_wave9_com6_progressive" in j_log["scenarios"]
         assert "live_v58_wave13_com6_boot" in j_log["scenarios"]
         assert "live_v58_wave17b_com6_boot" in j_log["scenarios"]
+        assert "live_v58_wave19_quiet_com6_boot" in j_log["scenarios"]
         for req_ng in (
             "fault_vhid_null_4th_fusion_ptr",
             "fault_wave11_prox_null_ptr",
             "fault_wave11_prox_placement_crash",
             "fault_wave12_accel_missing_attrs",
+            "fault_wave13_embedded_haptic_dropped_5",
             "fault_real_lun5_write",
             "fault_piggyback_0x1ee_with_zero_lun5",
             "fault_partial_4of5_suids",
         ):
             assert j_log["negative_guards"].get(req_ng) == "CAUGHT", j_log["negative_guards"]
         assert all(v == "CAUGHT" for v in j_log["negative_guards"].values())
+
+        # Wave 14: Read-only hw.nx789j_haptic_stats regression suite + inline positive/negative CLI + signed bundle
+        rc_hap, j_hap = run_verifier([
+            "--offline-fixture", "haptic-all", "--json",
+            "--report-html", str(tdp / "haptic.html"),
+            "--report-md", str(tdp / "haptic.md"),
+            "--export-bundle", str(tdp / "bundle_haptic"),
+            "--wave-name", "v58-wave19",
+        ])
+        assert rc_hap == 0 and j_hap["verdict"] == "PASS", f"haptic-all failed: {j_hap}"
+        assert j_hap["schema"] == "nx789j.sensors_arkit.haptic.v1"
+        assert j_hap["checks_failed"] == 0 and len(j_hap["negative_guards"]) == 6
+        assert j_hap["negative_guards"].get("fault_v58_wave17b_dropped_5") == "CAUGHT"
+        assert all(v == "CAUGHT" for v in j_hap["negative_guards"].values())
+        rc_hvb, j_hvb = run_verifier(["--verify-bundle", str(tdp / "bundle_haptic"), "--require-pass", "--json"])
+        assert rc_hvb == 0 and j_hvb["verdict"] == "PASS" and j_hvb["checks_passed"] == 8, j_hvb
+        rc_hbad, j_hbad = run_verifier([
+            "--haptic-stats",
+            "mode=5 sm8750=1 found=1 chip=0x9270 nwav=127 ready=1 ahs=1 broken=0 taps=0 loops=1 capped=0 "
+            "dropped=5 thresh=640 frames=17408 last_peak=6232 last_gain=0x2a linear=1 last_str=21 last_hz=129 "
+            "last_wav=12 periods=55 off_res=54 pdrop=0 tail=0 icache=58/12",
+            "--json",
+        ])
+        assert rc_hbad == 1 and j_hbad["verdict"] == "FAIL", f"dropped=5 not caught: {j_hbad}"
 
         rc_dif, j_dif = run_verifier([
             "--offline-fixture", "diff-all", "--json",

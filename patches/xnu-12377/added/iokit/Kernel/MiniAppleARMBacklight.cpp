@@ -62,6 +62,8 @@ bool hakios_dada_panel_is_off(void);
 static TUNABLE(uint32_t, gBLArb, "bl_arb", 1);
 static TUNABLE(uint32_t, gBLDedup, "bl_dedup", 1);
 
+#define kBLQuietLogMS           1000u           /* coalesce routine steady-state ramp COM6 logs to 1 Hz */
+
 /* 11-point 5 + 395*x^1.55 perceptual curve matching CoreBrightness 23G90 (0x1e2746810). */
 static const uint32_t kBLMarketingMilliNits[] = {
 	5000, 16160, 37660, 66190, 100550, 140000, 184050, 232340, 284570, 340520, 400000,
@@ -70,7 +72,7 @@ static const uint32_t kBLMarketingMilliNits[] = {
 static inline uint64_t
 fixed_nits(uint64_t millinits)
 {
-	return (millinits << 16) / 1000;
+	return ((millinits << 16) + 500ULL) / 1000ULL;
 }
 
 static void
@@ -114,25 +116,31 @@ millinits_to_slider16(uint32_t millinits)
 static uint64_t
 dbv_to_millinits(uint64_t v)
 {
+	const uint64_t dbv_span = kBLValueMax - kBLValueMin;
+
 	if (v <= kBLValueMin) {
 		return kBLMilliNitsMin;
 	}
 	if (v >= kBLValueMax) {
 		return kBLMilliNitsMax;
 	}
-	return kBLMilliNitsMin + (v - kBLValueMin) * (kBLMilliNitsMax - kBLMilliNitsMin) / (kBLValueMax - kBLValueMin);
+	return kBLMilliNitsMin +
+	    ((v - kBLValueMin) * (kBLMilliNitsMax - kBLMilliNitsMin) + dbv_span / 2ULL) / dbv_span;
 }
 
 static uint64_t
 millinits_to_dbv(uint64_t mn)
 {
+	const uint64_t mn_span = kBLMilliNitsMax - kBLMilliNitsMin;
+
 	if (mn <= kBLMilliNitsMin) {
 		return kBLValueMin;
 	}
 	if (mn >= kBLMilliNitsMax) {
 		return kBLValueMax;
 	}
-	return kBLValueMin + (mn - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) / (kBLMilliNitsMax - kBLMilliNitsMin);
+	return kBLValueMin +
+	    ((mn - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) + mn_span / 2ULL) / mn_span;
 }
 
 class AppleARMBacklight : public IOService
@@ -304,15 +312,18 @@ static void
 bl_log(void)
 {
 	uint64_t now = mach_absolute_time(), interval;
+	uint32_t log_ms = (bl.req_count > 2u) ? kBLQuietLogMS : kBLLogMS;
 
-	nanoseconds_to_absolutetime(kBLLogMS * NSEC_PER_MSEC, &interval);
+	nanoseconds_to_absolutetime((uint64_t) log_ms * NSEC_PER_MSEC, &interval);
 	bl.unlogged++;
 	if (bl.logged == 0 || now - bl.logged >= interval) {
 		bl_print(now);
 	} else if (bl.unlogged == 1) {
 		uint64_t leeway;
 
-		nanoseconds_to_absolutetime(bl_log_leeway_ns_w16(kBLLogMS), &leeway);
+		nanoseconds_to_absolutetime(
+		    (log_ms == kBLLogMS) ? bl_log_leeway_ns_w16(kBLLogMS) : bl_log_leeway_ns_w16(log_ms),
+		    &leeway);
 		thread_call_enter_delayed_with_leeway(bl.log_call, NULL, bl.logged + interval, leeway,
 		    THREAD_CALL_DELAY_SYS_BACKGROUND | THREAD_CALL_DELAY_LEEWAY);
 	}
@@ -412,9 +423,8 @@ bl_def_drop_locked(void)
 }
 
 static void
-bl_commit_locked(uint64_t v, uint64_t millinits, bool from_service)
+bl_commit_locked(uint64_t v, uint64_t millinits, bool from_service, const char * prefix)
 {
-	size_t used = strlen(bl.line);
 	bool may = bl_may_write(from_service);
 
 	bl.req_count++;
@@ -428,9 +438,15 @@ bl_commit_locked(uint64_t v, uint64_t millinits, bool from_service)
 		bl_schedule_apply_locked((uint32_t) v);
 	}
 	bl.service->publish(v, millinits);
-	snprintf(bl.line + used, sizeof(bl.line) - used, "; dbv=%llu (%llu.%03llu nits) req=%u%s",
-	    v, millinits / 1000, millinits % 1000, bl.req_count, may ? "" : " [arb-skip]");
-	bl_log();
+	if (may) {
+		size_t used = (size_t) snprintf(bl.line, sizeof(bl.line), "%s", prefix != NULL ? prefix : "");
+		if (used >= sizeof(bl.line)) {
+			used = sizeof(bl.line) - 1;
+		}
+		snprintf(bl.line + used, sizeof(bl.line) - used, "; dbv=%llu (%llu.%03llu nits) req=%u",
+		    v, millinits / 1000, millinits % 1000, bl.req_count);
+		bl_log();
+	}
 }
 
 static void
@@ -442,8 +458,7 @@ bl_def_fire(thread_call_param_t, thread_call_param_t)
 		uint64_t mn = bl.def_millinits;
 
 		bl.def_pending = false;
-		memcpy(bl.line, bl.def_line, sizeof(bl.line));
-		bl_commit_locked(v, mn, true);
+		bl_commit_locked(v, mn, true, bl.def_line);
 	}
 	IOLockUnlock(bl.lock);
 }
@@ -459,6 +474,7 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 	bool plain_nits = false;
 	uint64_t v, millinits, raw_nits = 0;
 	char who[24] = "?";
+	char tmp_line[320];
 	size_t used;
 
 	if (from_service && nits == NULL && value == NULL && db_dict != NULL) {
@@ -470,10 +486,15 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 		plain_nits = nits != NULL;
 	}
 
+	/* Silently ignore routine metadata properties (e.g. CompensationTweak, brightness-nits-cap). */
+	if (nits == NULL && value == NULL) {
+		return;
+	}
+
 	proc_selfname(who, sizeof(who));
-	used = (size_t) snprintf(bl.line, sizeof(bl.line), "%s[%d] -> %s:", who, proc_selfpid(),
+	used = (size_t) snprintf(tmp_line, sizeof(tmp_line), "%s[%d] -> %s:", who, proc_selfpid(),
 	    from_service ? "backlight" : "framebuffer");
-	used = list_keys(bl.line, sizeof(bl.line), used < sizeof(bl.line) ? used : sizeof(bl.line), dict);
+	(void) list_keys(tmp_line, sizeof(tmp_line), used < sizeof(tmp_line) ? used : sizeof(tmp_line), dict);
 
 	if (nits != NULL) {
 		uint64_t n16 = nits->unsigned64BitValue();
@@ -495,23 +516,25 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 				bl_def_drop_locked();
 				bl.precise_valid = false;
 				bl_schedule_blank_locked();
+				snprintf(bl.line, sizeof(bl.line),
+				    "%s; off (%lld), blanking dbv=0 (keeping wake dbv=%llu, %llu.%03llu nits)",
+				    tmp_line, (long long) s16,
+				    bl.last_v, bl.last_millinits / 1000, bl.last_millinits % 1000);
+				bl_log();
 			}
-			snprintf(bl.line + used, sizeof(bl.line) - used,
-			    "; off (%lld), %s (keeping wake dbv=%llu, %llu.%03llu nits)",
-			    (long long) s16, may ? "blanking dbv=0" : "arb-skip",
-			    bl.last_v, bl.last_millinits / 1000, bl.last_millinits % 1000);
-			bl_log();
 			return;
 		}
 		if (plain_nits) {
 			millinits = (n16 < kBLMilliNitsMax / 1000 ? n16 : kBLMilliNitsMax / 1000) * 1000;
 		} else {
-			millinits = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;
+			uint64_t max_fn = fixed_nits(kBLMilliNitsMax);
+			uint64_t clamped = n16 < max_fn ? n16 : max_fn;
+			millinits = (clamped * 1000ULL + 32768ULL) >> 16;
 		}
 		millinits = millinits < kBLMilliNitsMin ? kBLMilliNitsMin :
 		    millinits > kBLMilliNitsMax ? kBLMilliNitsMax : millinits;
 		v = millinits_to_dbv(millinits);
-	} else if (value != NULL) {
+	} else {
 		v = value->unsigned64BitValue();
 		if (v == 0) {
 			bool may = bl_may_write(from_service);
@@ -523,20 +546,16 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 				bl_def_drop_locked();
 				bl.precise_valid = false;
 				bl_schedule_blank_locked();
+				snprintf(bl.line, sizeof(bl.line),
+				    "%s; off (value 0), blanking dbv=0 (keeping wake dbv=%llu, %llu.%03llu nits)",
+				    tmp_line,
+				    bl.last_v, bl.last_millinits / 1000, bl.last_millinits % 1000);
+				bl_log();
 			}
-			snprintf(bl.line + used, sizeof(bl.line) - used,
-			    "; off (value 0), %s (keeping wake dbv=%llu, %llu.%03llu nits)",
-			    may ? "blanking dbv=0" : "arb-skip",
-			    bl.last_v, bl.last_millinits / 1000, bl.last_millinits % 1000);
-			bl_log();
 			return;
 		}
 		v = v < kBLValueMin ? kBLValueMin : v > kBLValueMax ? kBLValueMax : v;
 		millinits = dbv_to_millinits(v);
-	} else {
-		snprintf(bl.line + used, sizeof(bl.line) - used, "; ignored");
-		bl_log();
-		return;
 	}
 
 	if (!plain_nits) {
@@ -547,7 +566,7 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 		if (bl_may_write(from_service)) {
 			bl_def_drop_locked();
 		}
-		bl_commit_locked(v, millinits, from_service);
+		bl_commit_locked(v, millinits, from_service, tmp_line);
 		return;
 	}
 
@@ -559,7 +578,7 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 
 		bl.def_v = v;
 		bl.def_millinits = millinits;
-		memcpy(bl.def_line, bl.line, sizeof(bl.def_line));
+		memcpy(bl.def_line, tmp_line, sizeof(bl.def_line));
 		bl.def_pending = true;
 		nanoseconds_to_absolutetime((uint64_t) kBLDedupUS * NSEC_PER_USEC, &interval);
 		(void) thread_call_cancel(bl.def_call);
@@ -567,7 +586,7 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 		return;
 	}
 
-	bl_commit_locked(v, millinits, from_service);
+	bl_commit_locked(v, millinits, from_service, tmp_line);
 }
 
 IOReturn

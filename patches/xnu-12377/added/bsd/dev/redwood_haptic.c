@@ -166,6 +166,9 @@ show_pins(void)
 		{ pin_int, "interrupt" },
 	};
 
+	if (level >= 5) {
+		return;
+	}
 	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
 		uint32_t cfg = rd(GPIO_CFG(pins[i].pin)), io = rd(GPIO_IO(pins[i].pin));
 
@@ -479,7 +482,7 @@ put(uint8_t reg, uint8_t value)
 		give_up("a register could not be read back");
 		return false;
 	}
-	if (level < 5 || !dev_ready || after != value) {
+	if (level < 5 || after != value) {
 		say("haptic: %#04x <- %#04x, reads %#04x%s\n", reg, value, after, after == value ? "" : ": NOT AS WRITTEN");
 	}
 	if (after != value) {
@@ -585,7 +588,7 @@ show_registers(void)
 		}
 		if (value != ref[reg]) {
 			differ++;
-			if (differ <= 24) {
+			if (level < 5 && differ <= 24) {
 				say("haptic: %#04x = %#04x (Android leaves %#04x)\n", reg, value, ref[reg]);
 			}
 		}
@@ -655,7 +658,9 @@ unlock(bool open)
 		give_up("the analog registers could not be opened");
 		return false;
 	}
-	say("haptic: %#04x <- %#04x (the analog registers %s)\n", AW_TMCFG, value, open ? "opened" : "closed");
+	if (level < 5) {
+		say("haptic: %#04x <- %#04x (the analog registers %s)\n", AW_TMCFG, value, open ? "opened" : "closed");
+	}
 	return true;
 }
 

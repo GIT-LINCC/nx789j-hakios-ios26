@@ -476,6 +476,9 @@ bool     rw_sensors_ctl_apply_dark_aware(uint32_t enable, uint32_t rate_hz, uint
              uint32_t *target_hz, uint64_t *last_poll_ms, uint64_t now_ms);
 bool     rw_sensors_want_prox(bool panel_dark, bool svc_ok, bool sysctl_prox_on,
              uint32_t prox_client_refs, bool prox_wake_dark);
+bool     rw_sensors_prox_ctl_apply(uint32_t enable, uint32_t wake_dark, bool panel_dark,
+             uint32_t *refs, bool *prox_wake_dark, uint64_t *last_poll_ms, uint64_t now_ms);
+bool     rw_sensors_prox_should_emit(bool prev_valid, int32_t prev_near, int32_t new_near);
 
 void     rw_qtimer_sync_init(struct rw_qtimer_sync *sync);
 void     rw_qtimer_sync_reset_offset(struct rw_qtimer_sync *sync);
@@ -498,6 +501,8 @@ const char *rw_orient_name(uint32_t orient);
 
 void     rw_als_filter_init(struct rw_als_filter *f);
 uint32_t rw_sensors_lux_to_millinits(uint32_t lux_milli);
+uint32_t rw_als_dbv_to_millinits(uint32_t panel_dbv);
+uint32_t rw_als_ramp_step_millinits(uint32_t cur_mn, uint32_t target_mn);
 uint32_t rw_als_white_crosstalk_mlux(uint32_t panel_dbv);
 bool     rw_als_filter_update(struct rw_als_filter *f, uint32_t lux_milli, uint64_t now_ms,
              uint32_t *millinits_out);

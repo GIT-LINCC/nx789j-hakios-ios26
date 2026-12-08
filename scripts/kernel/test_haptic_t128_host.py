@@ -697,6 +697,11 @@ def main() -> int:
         "tail=%u icache=%u/%u",
     ):
         assert tok in drv, f"missing Wave-15 symbol {tok} in redwood_haptic.c"
+    # Wave-14 COM6 cold-boot quiet-logging invariants (keep full verbose output on level < 5 + all faults/mismatches)
+    assert "if (level >= 5) {\n\t\treturn;\n\t}" in drv, "show_pins() must stay quiet on level >= 5"
+    assert "if (level < 5 || after != value) {" in drv, "put() must suppress routine ok prints on level >= 5 while preserving mismatches"
+    assert "if (level < 5 && differ <= 24) {" in drv, "show_registers() must suppress per-reg dump on level >= 5 while preserving summary"
+    assert "if (level < 5) {\n\t\tsay(\"haptic: %#04x <- %#04x (the analog registers %s)\\n\"" in drv, "unlock() must stay quiet on level >= 5"
 
     extracted = "\n".join([
         _extract_block(drv, "enum {\n\tHCACHE_PLAYCFG3", "static struct haptic_reg_cache reg_cache;"),

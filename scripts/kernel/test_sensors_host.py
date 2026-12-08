@@ -1709,6 +1709,106 @@ test_ext4_and_regfs_and_fastrpc(const char *ext4_img_path, const char *ext4_lega
 	free(img);
 }
 
+static void
+test_wave14_als_ramp_and_prox_fsm(void)
+{
+	/* 1. Exact DBV <-> millinits consistency & strict monotonicity across low..high brightness */
+	CHECK(rw_als_dbv_to_millinits(0u) == 0u);
+	CHECK(rw_als_dbv_to_millinits(16u) == 5000u);
+	CHECK(rw_als_dbv_to_millinits(3515u) == 400000u);
+	uint32_t prev_mn = rw_als_dbv_to_millinits(16u);
+	for (uint32_t dbv = 17u; dbv <= 3515u; dbv++) {
+		uint32_t mn = rw_als_dbv_to_millinits(dbv);
+		CHECK(mn > prev_mn);
+		CHECK((mn - prev_mn) == 112u || (mn - prev_mn) == 113u);
+		prev_mn = mn;
+	}
+
+	/* 2. Smooth perceptual ALS auto-BL ramp: brighten 25k -> 310k, dim 230k -> 25k & 25k -> 5k */
+	CHECK(rw_als_ramp_step_millinits(0u, 110000u) == 110000u);
+	CHECK(rw_als_ramp_step_millinits(50000u, 50000u) == 50000u);
+	CHECK(rw_als_ramp_step_millinits(50000u, 51200u) == 51200u); /* <= 1.5 nit snap */
+
+	uint32_t cur = 25000u;
+	unsigned up_steps = 0u;
+	while (cur != 310000u && up_steps < 32u) {
+		uint32_t next = rw_als_ramp_step_millinits(cur, 310000u);
+		CHECK(next > cur && next <= 310000u);
+		CHECK((next - cur) <= 60000u);
+		cur = next;
+		up_steps++;
+	}
+	CHECK(cur == 310000u && up_steps >= 6u && up_steps <= 12u);
+
+	cur = 230000u;
+	unsigned dn_steps = 0u;
+	while (cur != 25000u && dn_steps < 32u) {
+		uint32_t next = rw_als_ramp_step_millinits(cur, 25000u);
+		CHECK(next < cur && next >= 25000u);
+		CHECK((cur - next) <= 60000u);
+		cur = next;
+		dn_steps++;
+	}
+	CHECK(cur == 25000u && dn_steps >= 4u && dn_steps <= 10u);
+
+	/* Low-brightness dim 25k -> 5k strictly monotonic, zero overshoot */
+	cur = 25000u;
+	unsigned low_steps = 0u;
+	while (cur != 5000u && low_steps < 16u) {
+		uint32_t next = rw_als_ramp_step_millinits(cur, 5000u);
+		CHECK(next < cur && next >= 5000u);
+		cur = next;
+		low_steps++;
+	}
+	CHECK(cur == 5000u && low_steps >= 3u && low_steps <= 6u);
+
+	/* 3. Atomic 23G90 proximity refcount & dark-wake FSM (active <-> pocket <-> dark standby) */
+	uint32_t refs = 0u;
+	bool wd = false;
+	uint64_t lp = 0ULL;
+	/* Dark screen + bright-only pocket acquire -> MUST stay 0 refs (0 wakeups, dark sub=0x0) */
+	CHECK(!rw_sensors_prox_ctl_apply(1u, 0u, true, &refs, &wd, &lp, 1000ULL));
+	CHECK(refs == 0u && !wd);
+	CHECK(!rw_sensors_prox_ctl_apply(2u, 0u, true, &refs, &wd, &lp, 1100ULL));
+	CHECK(refs == 0u && !wd);
+
+	/* Bright screen: acquire active call (wd=1) -> atomic switch to pocket (wd=0) in ONE enable=2! */
+	CHECK(rw_sensors_prox_ctl_apply(1u, 1u, false, &refs, &wd, &lp, 2000ULL));
+	CHECK(refs == 1u && wd && lp == 2000ULL);
+	CHECK(rw_sensors_prox_ctl_apply(2u, 0u, false, &refs, &wd, &lp, 2100ULL));
+	CHECK(refs == 1u && !wd && lp == 2100ULL);
+	/* Switch back pocket (wd=0) -> active (wd=1) atomically */
+	CHECK(rw_sensors_prox_ctl_apply(2u, 1u, false, &refs, &wd, &lp, 2200ULL));
+	CHECK(refs == 1u && wd && lp == 2200ULL);
+	/* Active call survives panel_dark=true so ear-away wakes display! */
+	CHECK(!rw_sensors_prox_ctl_apply(2u, 1u, true, &refs, &wd, &lp, 2500ULL));
+	CHECK(refs == 1u && wd && rw_sensors_want_prox(true, true, false, refs, wd));
+	/* Call ends while panel_dark=true (switches to pocket wd=0) -> cleanly releases to 0 refs! */
+	CHECK(rw_sensors_prox_ctl_apply(2u, 0u, true, &refs, &wd, &lp, 2600ULL));
+	CHECK(refs == 0u && !wd && !rw_sensors_want_prox(true, true, false, refs, wd));
+
+	/* Multi-client protection: 2 concurrent clients, pocket keepalive does NOT clobber active call's wd=1 */
+	CHECK(rw_sensors_prox_ctl_apply(1u, 1u, false, &refs, &wd, &lp, 3000ULL));
+	CHECK(rw_sensors_prox_ctl_apply(1u, 0u, false, &refs, &wd, &lp, 3050ULL));
+	CHECK(refs == 2u && wd);
+	CHECK(!rw_sensors_prox_ctl_apply(2u, 0u, false, &refs, &wd, &lp, 3100ULL));
+	CHECK(refs == 2u && wd);
+	CHECK(rw_sensors_prox_ctl_apply(0u, 0u, false, &refs, &wd, &lp, 3200ULL));
+	CHECK(refs == 1u && wd);
+	CHECK(rw_sensors_prox_ctl_apply(0u, 0u, false, &refs, &wd, &lp, 3300ULL));
+	CHECK(refs == 0u && !wd);
+
+	/* 4. ON-CHANGE proximity deduplicator: first post-subscribe always emits, duplicates dropped, edges immediate */
+	CHECK(rw_sensors_prox_should_emit(false, 0, 0) == true);
+	CHECK(rw_sensors_prox_should_emit(false, 0, 1) == true);
+	CHECK(rw_sensors_prox_should_emit(false, 1, 1) == true);
+	CHECK(rw_sensors_prox_should_emit(true,  0, 0) == false);
+	CHECK(rw_sensors_prox_should_emit(true,  1, 1) == false);
+	CHECK(rw_sensors_prox_should_emit(true,  0, 1) == true);
+	CHECK(rw_sensors_prox_should_emit(true,  1, 0) == true);
+	printf("PASS test_wave14_als_ramp_and_prox_fsm (DBV bijection, smooth ALS ramp, atomic prox FSM, dedup)\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1721,6 +1821,7 @@ main(int argc, char **argv)
 	test_orient_fsm();
 	test_als_filter();
 	test_qtimer_sync_and_batch_window();
+	test_wave14_als_ramp_and_prox_fsm();
 	test_wire_cases_from_args(argc, argv);
 	test_fuzz_boundaries();
 	CHECK(ext4_img != NULL && ext4_img[0] != '\0');
@@ -2319,8 +2420,87 @@ def run_t117_static_patch_and_xnu_gates() -> None:
         "MiniAppleARMBacklightGetManualSeq",
         "MiniAppleARMBacklightGetCurrentDBV",
         "MiniAppleARMBacklightSetAutoMillinitsEx",
+        "kBLQuietLogMS",
+        "char tmp_line[320];",
+        "dbv_span / 2ULL",
+        "mn_span / 2ULL",
     ):
         assert sym in bl_txt, f"missing {sym} in MiniAppleARMBacklight.cpp"
+    assert '"; ignored"' not in bl_txt, "Routine ignored metadata must not spam COM6"
+    sns_c_txt = SENSORS_C.read_text(encoding="utf-8")
+    for sym in (
+        "logged_suid_mask",
+        "logged_attr_mask",
+        "rw_sensors_prox_ctl_apply(",
+        "rw_sensors_prox_should_emit(",
+        "rw_als_ramp_step_millinits(",
+    ):
+        assert sym in sns_c_txt, f"missing {sym} in redwood_sensors.c"
+
+    # 2b. Exhaustive 3500-step DBV <-> millinits bijection & 16.16 rounding test extracted from MiniAppleARMBacklight.cpp
+    def _extract_fn(txt: str, sig: str) -> str:
+        i0 = txt.index(sig)
+        b0 = txt.index("{", i0)
+        depth = 0
+        for i in range(b0, len(txt)):
+            if txt[i] == "{":
+                depth += 1
+            elif txt[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    return txt[i0:i + 1]
+        raise RuntimeError(f"unterminated {sig}")
+
+    bl_math_c = (
+        "#include <assert.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+        "#define kBLValueMin 16u\n#define kBLValueMax 0xdbbu\n"
+        "#define kBLMilliNitsMin 5000u\n#define kBLMilliNitsMax 400000u\n"
+        + _extract_fn(bl_txt, "static inline uint64_t\nfixed_nits(") + "\n"
+        + _extract_fn(bl_txt, "static uint64_t\ndbv_to_millinits(") + "\n"
+        + _extract_fn(bl_txt, "static uint64_t\nmillinits_to_dbv(") + "\n"
+        + r"""
+int main(void) {
+    /* 1. Exact 1-to-1 bijection across ALL 3500 DBV steps 16..3515 (zero low-brightness truncation drift!) */
+    uint64_t prev_mn = 0;
+    for (uint64_t v = kBLValueMin; v <= kBLValueMax; v++) {
+        uint64_t mn = dbv_to_millinits(v);
+        assert(mn >= kBLMilliNitsMin && mn <= kBLMilliNitsMax);
+        if (v > kBLValueMin) assert(mn > prev_mn);
+        assert(millinits_to_dbv(mn) == v);
+        /* 16.16 fixed_nits roundtrip into nearest-integer millinits must also recover exact DBV */
+        uint64_t fn = fixed_nits(mn);
+        uint64_t rt_mn = (fn * 1000ULL + 32768ULL) >> 16;
+        assert(millinits_to_dbv(rt_mn) == v);
+        prev_mn = mn;
+    }
+    /* 2. Strict monotonicity across [0..500000] mNits */
+    uint64_t prev_v = 0;
+    for (uint64_t mn = 0; mn <= 500000; mn += 17) {
+        uint64_t v = millinits_to_dbv(mn);
+        assert(v >= kBLValueMin && v <= kBLValueMax);
+        assert(v >= prev_v);
+        prev_v = v;
+    }
+    printf("PASS gate_bl_dbv_bijection (3500/3500 exact DBV<->mNits<->16.16 bijection + strict monotonicity)\n");
+    return 0;
+}
+"""
+    )
+    if platform.system() != "Windows":
+        cc_bl = shutil.which("clang") or shutil.which("gcc")
+        assert cc_bl, "no host compiler for BL DBV bijection check"
+        with tempfile.TemporaryDirectory(prefix="nx789j_bl_bijection_") as btd:
+            bsrc = Path(btd) / "bl_bijection.c"
+            bexe = Path(btd) / "bl_bijection"
+            bsrc.write_text(bl_math_c, encoding="utf-8", newline="\n")
+            subprocess.run(
+                [cc_bl, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                 str(bsrc), "-o", str(bexe)],
+                check=True,
+            )
+            br = subprocess.run([str(bexe)], check=True, capture_output=True, text=True)
+            print(br.stdout.strip())
 
     # 3. Verify sensors-hook-t111.patch & sensors-stage2-t112.patch still apply with --fuzz=0
     #    and run real XNU-12377 arm64e clang-24 -Werror shadow compilation in WSL when available.
@@ -2460,9 +2640,13 @@ with tempfile.TemporaryDirectory(prefix="nx789j_t117_als_bl_") as td:
         assert must in bl_defs, f"missing defined symbol {{must}} in MiniAppleARMBacklight.o"
     for must in (
         "_rw_als_white_crosstalk_mlux",
+        "_rw_als_dbv_to_millinits",
+        "_rw_als_ramp_step_millinits",
         "_rw_als_filter_update_ex",
         "_rw_als_filter_poll_dwell",
         "_rw_als_filter_on_manual_hold",
+        "_rw_sensors_prox_ctl_apply",
+        "_rw_sensors_prox_should_emit",
         "_rw_qtimer_sync_map",
         "_rw_sensors_batch_window",
         "_rw_sensors_batch_window_fresh",
