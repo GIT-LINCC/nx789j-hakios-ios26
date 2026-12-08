@@ -2797,16 +2797,38 @@ extern int nw_wifi_scan(const uint8_t *ssid, size_t len) __attribute__((weak));
 /*
  * The DMA heap: the driver asks for memory many times over and gives it back (the receive buffers above all), so the
  * bump allocator above (dadawifi=3, which never frees) will not do. This is the loader's memory below 4 GB from 4 MB
- * on, in blocks rounded up to a power of two (at least 64 bytes), 64-byte aligned, with an 8-byte length kept in the
- * eight bytes before each block; a freed block goes on the free list of its size and is handed back whole next time.
+ * on:
+ *   - <= 2 KiB: power-of-two slabs (64 B aligned, 8 B length header before block) with per-class freelist.
+ *   - 4..64 KiB: power-of-two slabs naturally aligned to their own size (satisfying MHI ring/context & SKB alignment).
+ *   - > 64 KiB (Wave-4): 64 KiB-aligned, 64 KiB-granular extents with sorted coalescing freelist, tail-trim, alignment
+ *     gap donation, and lazy 4 KiB tail-carving for SKBs (reclaiming freed MHI BHIe boot segments & eliminating
+ *     multi-MiB power-of-two over-alignment gaps on QMI/HAL-SRNG allocations).
  */
 static struct {
 	vm_offset_t base_va;
 	uint64_t base_pa, size, used, peak;
-	uint32_t free_off[32];          /* per size class: the offset of the first free block, plus one (0 = none) */
+	uint32_t free_off[32];          /* per size class (6..16): offset of first free block + 1 (0 = none) */
 	uint32_t live, fails, bad_frees;
-	uint8_t *big;                   /* per 4 KB page: the size class of a block of 4 KB or more that starts there */
+	uint8_t *big;                   /* per 4 KB page: 12..16 = pow2 class, 0x7f = freed extent, 0x80+slot = live extent */
+	struct {
+		uint32_t off;
+		uint32_t bytes;
+		uint8_t in_use;
+	} ext[127];
+	struct {
+		uint32_t off;
+		uint32_t bytes;
+	} free_ext[64];
+	uint32_t n_free_ext;
+	uint64_t free_ext_bytes;
+	uint64_t reclaimed_bytes;
 } hp;
+
+#define HP_LARGE_THRESH   65536ULL
+#define HP_LARGE_ALIGN    65536ULL
+#define HP_MAX_EXTENTS    127u
+#define HP_MAX_FREE_EXT   64u
+#define HP_TAG_FREED_EXT  0x7fu
 
 static unsigned
 hp_class(uint64_t n)
@@ -2821,15 +2843,194 @@ hp_class(uint64_t n)
 	return c;
 }
 
+static void
+hp_free_ext_insert(uint32_t off, uint32_t bytes)
+{
+	uint32_t pos = 0u;
+
+	if (bytes == 0u || (off & 0xfffu) != 0u || (bytes & 0xfffu) != 0u ||
+	    (uint64_t)off > hp.size || (uint64_t)bytes > hp.size - (uint64_t)off) {
+		return;
+	}
+	if (hp.big != NULL) {
+		hp.big[off >> 12] = HP_TAG_FREED_EXT;
+	}
+	while (pos < hp.n_free_ext && hp.free_ext[pos].off < off) {
+		pos++;
+	}
+	bool merge_prev = (pos > 0u &&
+	    (uint64_t)hp.free_ext[pos - 1u].off + (uint64_t)hp.free_ext[pos - 1u].bytes == (uint64_t)off);
+	bool merge_next = (pos < hp.n_free_ext &&
+	    (uint64_t)off + (uint64_t)bytes == (uint64_t)hp.free_ext[pos].off);
+
+	if (merge_prev && merge_next) {
+		hp.free_ext[pos - 1u].bytes += bytes + hp.free_ext[pos].bytes;
+		hp.free_ext_bytes += (uint64_t)bytes;
+		for (uint32_t k = pos; k + 1u < hp.n_free_ext; k++) {
+			hp.free_ext[k] = hp.free_ext[k + 1u];
+		}
+		hp.n_free_ext--;
+	} else if (merge_prev) {
+		hp.free_ext[pos - 1u].bytes += bytes;
+		hp.free_ext_bytes += (uint64_t)bytes;
+	} else if (merge_next) {
+		hp.free_ext[pos].off = off;
+		hp.free_ext[pos].bytes += bytes;
+		hp.free_ext_bytes += (uint64_t)bytes;
+	} else if (hp.n_free_ext < HP_MAX_FREE_EXT) {
+		for (uint32_t k = hp.n_free_ext; k > pos; k--) {
+			hp.free_ext[k] = hp.free_ext[k - 1u];
+		}
+		hp.free_ext[pos].off = off;
+		hp.free_ext[pos].bytes = bytes;
+		hp.n_free_ext++;
+		hp.free_ext_bytes += (uint64_t)bytes;
+	}
+	/* Tail-trim contiguous free extents right at the top of hp.used. */
+	while (hp.n_free_ext > 0u) {
+		uint32_t last = hp.n_free_ext - 1u;
+		if ((uint64_t)hp.free_ext[last].off + (uint64_t)hp.free_ext[last].bytes != hp.used) {
+			break;
+		}
+		hp.used = (uint64_t)hp.free_ext[last].off;
+		hp.free_ext_bytes -= (uint64_t)hp.free_ext[last].bytes;
+		hp.n_free_ext--;
+	}
+}
+
+static void *
+hp_alloc_large(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
+{
+	uint64_t need, off = 0;
+	uint32_t slot = HP_MAX_EXTENTS;
+	bool from_free = false;
+
+	if (hp.big == NULL || hp.size > 0xffffffffULL || bytes > (1ULL << 31) - HP_LARGE_ALIGN) {
+		__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
+		return NULL;
+	}
+	need = (bytes + (HP_LARGE_ALIGN - 1ULL)) & ~(HP_LARGE_ALIGN - 1ULL);
+	if (need == 0ULL || need > hp.size) {
+		__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
+		return NULL;
+	}
+	for (uint32_t i = 0u; i < HP_MAX_EXTENTS; i++) {
+		if (hp.ext[i].in_use == 0u) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot >= HP_MAX_EXTENTS) {
+		__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
+		return NULL;
+	}
+
+	/* Best-fit search over coalesced freed large extents (reuses MHI BHIe boot segments!). */
+	int best = -1;
+	uint32_t best_bytes = 0xffffffffu;
+	uint64_t best_al_off = 0ULL;
+	for (uint32_t i = 0u; i < hp.n_free_ext; i++) {
+		uint64_t e_off = (uint64_t)hp.free_ext[i].off;
+		uint64_t e_len = (uint64_t)hp.free_ext[i].bytes;
+		uint64_t raw_pa = hp.base_pa + e_off;
+		uint64_t pa_al, al_off, pad;
+
+		if (raw_pa < hp.base_pa || raw_pa + (HP_LARGE_ALIGN - 1ULL) < raw_pa) {
+			continue;
+		}
+		pa_al = (raw_pa + (HP_LARGE_ALIGN - 1ULL)) & ~(HP_LARGE_ALIGN - 1ULL);
+		al_off = pa_al - hp.base_pa;
+		if (al_off < e_off) {
+			continue;
+		}
+		pad = al_off - e_off;
+		if (pad <= e_len && need <= e_len - pad && hp.free_ext[i].bytes < best_bytes) {
+			best = (int)i;
+			best_bytes = hp.free_ext[i].bytes;
+			best_al_off = al_off;
+		}
+	}
+
+	if (best >= 0) {
+		uint32_t bi = (uint32_t)best;
+		uint32_t orig_off = hp.free_ext[bi].off;
+		uint32_t orig_len = hp.free_ext[bi].bytes;
+		uint32_t pre_len = (uint32_t)(best_al_off - (uint64_t)orig_off);
+		uint32_t post_off = (uint32_t)(best_al_off + need);
+		uint32_t post_len = orig_len - pre_len - (uint32_t)need;
+
+		hp.free_ext_bytes -= (uint64_t)orig_len;
+		for (uint32_t k = bi; k + 1u < hp.n_free_ext; k++) {
+			hp.free_ext[k] = hp.free_ext[k + 1u];
+		}
+		hp.n_free_ext--;
+		if (pre_len != 0u) {
+			hp_free_ext_insert(orig_off, pre_len);
+		}
+		if (post_len != 0u) {
+			hp_free_ext_insert(post_off, post_len);
+		}
+		off = best_al_off;
+		from_free = true;
+		__atomic_fetch_add(&hp.reclaimed_bytes, need, __ATOMIC_RELAXED);
+	}
+
+	if (!from_free) {
+		uint64_t prev_used = hp.used;
+		uint64_t raw_pa, pa_off, gap_start;
+
+		if (hp.used > hp.size || hp.base_pa + hp.used < hp.base_pa) {
+			__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
+			return NULL;
+		}
+		raw_pa = hp.base_pa + hp.used;
+		if (raw_pa + (HP_LARGE_ALIGN - 1ULL) < raw_pa) {
+			__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
+			return NULL;
+		}
+		pa_off = (raw_pa + (HP_LARGE_ALIGN - 1ULL)) & ~(HP_LARGE_ALIGN - 1ULL);
+		off = pa_off - hp.base_pa;
+		if (off > hp.size || need > hp.size - off) {
+			__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
+			return NULL;
+		}
+		hp.used = off + need;
+		if (hp.used > __atomic_load_n(&hp.peak, __ATOMIC_RELAXED)) {
+			__atomic_store_n(&hp.peak, hp.used, __ATOMIC_RELAXED);
+		}
+		/* Donate any >=4 KiB page-aligned alignment gap to free_ext so 4 KiB SKBs reclaim it! */
+		gap_start = (prev_used + 4095ULL) & ~4095ULL;
+		if (gap_start < off && off - gap_start >= 4096ULL) {
+			hp_free_ext_insert((uint32_t)gap_start, (uint32_t)(off - gap_start));
+		}
+	}
+
+	hp.ext[slot].off = (uint32_t)off;
+	hp.ext[slot].bytes = (uint32_t)need;
+	hp.ext[slot].in_use = 1u;
+	hp.big[off >> 12] = (uint8_t)(0x80u + slot);
+	__atomic_fetch_add(&hp.live, 1u, __ATOMIC_RELAXED);
+	if (pa != NULL) {
+		*pa = hp.base_pa + off;
+	}
+	if (block_out != NULL) {
+		*block_out = need;
+	}
+	return (void *)(hp.base_va + off);
+}
+
 static void *
 hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 {
 	unsigned c;
-	uint64_t block, off;
+	uint64_t block, off = 0ULL;
 
 	if (hp.base_va == 0 || hp.size == 0 || bytes > (1ull << 31) || bytes > hp.size) {
 		__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
 		return NULL;
+	}
+	if (bytes > HP_LARGE_THRESH) {
+		return hp_alloc_large(bytes, pa, block_out);
 	}
 	c = hp_class(bytes);
 	block = 1ull << c;
@@ -2850,14 +3051,38 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 			from_free = true;
 		}
 	}
+	/* Wave-4: lazily tail-carve 4 KiB SKB slabs from smallest freed large extent (preserves 64 KiB base alignment). */
+	if (!from_free && c == 12u && hp.n_free_ext > 0u && hp.big != NULL) {
+		int best = -1;
+		uint32_t best_len = 0xffffffffu;
+
+		for (uint32_t i = 0u; i < hp.n_free_ext; i++) {
+			if (hp.free_ext[i].bytes >= 4096u && hp.free_ext[i].bytes < best_len) {
+				best = (int)i;
+				best_len = hp.free_ext[i].bytes;
+			}
+		}
+		if (best >= 0) {
+			uint32_t bi = (uint32_t)best;
+			hp.free_ext[bi].bytes -= 4096u;
+			off = (uint64_t)hp.free_ext[bi].off + (uint64_t)hp.free_ext[bi].bytes;
+			hp.free_ext_bytes -= 4096ULL;
+			if (hp.free_ext[bi].bytes == 0u) {
+				for (uint32_t k = bi; k + 1u < hp.n_free_ext; k++) {
+					hp.free_ext[k] = hp.free_ext[k + 1u];
+				}
+				hp.n_free_ext--;
+			}
+			hp.big[off >> 12] = 12u;
+			from_free = true;
+			__atomic_fetch_add(&hp.reclaimed_bytes, 4096ULL, __ATOMIC_RELAXED);
+		}
+	}
 	if (!from_free) {
-		/* aligned as Linux's dma_alloc_coherent is (pages of the block's own order): a block of 4 KB or more to its
+		/* aligned as Linux's dma_alloc_coherent is (pages of the block's own order): a block of 4..64 KB to its
 		 * own size, a smaller one to 64 bytes. MHI hands the chip these addresses as they are -- the firmware's
 		 * segments, the BHIe vector table, the rings -- and with 8-byte alignment (the length used to sit right
 		 * before a 64-byte boundary) the chip's first DMA after BHI took the whole phone down (runs wifi7..9). */
-		/* A block of 4 KB or more keeps its size in hp.big, by page, and nothing before it: with the length in the
-		 * eight bytes before, every such block was pushed to the next boundary of its own size and the heap ran
-		 * out (a 512 KB block took 1 MB; run wifi21: "failed to set up tcl_comp ring: -12"). */
 		uint64_t align = block >= 4096 ? block : 64;
 		uint64_t head = block >= 4096 ? 0 : 8;
 		uint64_t raw_pa, pa_off;
@@ -2880,6 +3105,9 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 		if (block >= 4096) {
 			hp.big[off >> 12] = (uint8_t)c;
 		} else {
+			if ((off & 0xfffu) == 0u && hp.big != NULL) {
+				hp.big[off >> 12] = 0u;         /* clear any tail-trimmed extent tombstone */
+			}
 			memcpy((void *)(hp.base_va + off - 8), &block, 8);      /* the eight bytes before hold the length */
 		}
 		hp.used = off + block;
@@ -2978,8 +3206,31 @@ hp_free(void *p)
 		return;
 	}
 	if ((off & 0xfff) == 0 && hp.big != NULL && hp.big[off >> 12] != 0) {
-		c = hp.big[off >> 12];                                  /* a block of 4 KB or more (hp_alloc) */
-		if (c < 12u || c >= 32u) {
+		uint8_t tag = hp.big[off >> 12];
+
+		if (tag >= 0x80u) {
+			uint32_t slot = (uint32_t)(tag - 0x80u);
+
+			if (slot >= HP_MAX_EXTENTS || hp.ext[slot].in_use == 0u ||
+			    hp.ext[slot].off != (uint32_t)off || hp.ext[slot].bytes == 0u ||
+			    (uint64_t)hp.ext[slot].bytes > hp.size - off ||
+			    ((hp.base_pa + off) & (HP_LARGE_ALIGN - 1ULL)) != 0ULL) {
+				__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
+				return;
+			}
+			uint32_t sz = hp.ext[slot].bytes;
+			hp.ext[slot].in_use = 0u;
+			hp.ext[slot].off = 0u;
+			hp.ext[slot].bytes = 0u;
+			hp.big[off >> 12] = HP_TAG_FREED_EXT;
+			hp_free_ext_insert((uint32_t)off, sz);
+			if (__atomic_load_n(&hp.live, __ATOMIC_RELAXED) > 0u) {
+				__atomic_fetch_sub(&hp.live, 1u, __ATOMIC_RELAXED);
+			}
+			return;
+		}
+		c = tag;                                                /* a pow2 block of 4..64 KB (hp_alloc) */
+		if (c < 12u || c > 16u) {
 			__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
 			return;
 		}
@@ -3266,9 +3517,15 @@ wifi_log_is_chatter(const char *line, bool verbose)
 		"ath12k_pull_reg_chan_list_ext_update_ev:", "wmi_ext2_service bitmap",
 		"frequency range: ", "hw_mode_cfg ", "hw_idx ",
 		"mac pdev 0 freq limit updated", "dp_htt rx msg type",
-		"WMI pdev set param", "mgmt tx compl ev"
+		"WMI pdev set param", "mgmt tx compl ev",
+		/* Wave-4: suppress remaining regulatory table, IRQ group, devmem, FILS & QMI req chatter under !verbose. */
+		") (FLAGS ", "Unknown eventid:", "devmem [",
+		"set FILS discovery interval", "qmi req mem_seg["
 	};
 
+	if (!verbose && (line[0] == '\0' || (strncmp(line, "irq:", 4) == 0 && has(line, " group:")))) {
+		return true;
+	}
 	for (size_t k = 0; k < sizeof(always_chatter) / sizeof(always_chatter[0]); k++) {
 		if (has(line, always_chatter[k])) {
 			return true;
@@ -3476,7 +3733,10 @@ plat_dma_alloc(size_t n, uint64_t *bus)
 			rddm_seg0_va = (const uint8_t *)p;
 			rddm_seg0_pa = bus ? *bus : 0ULL;
 		}
-		say("dma: %zu bytes at %#llx (%p)\n", n, bus ? *bus : 0ULL, p);
+		/* Wave-4: log only >=2 MiB allocations by default (cuts 38 -> 4 COM6 lines); dadawifi_verbose=1 logs all. */
+		if (n >= (2u << 20) || hakios_dada_wifi_verbose() != 0) {
+			say("dma: %zu bytes at %#llx (%p)\n", n, bus ? *bus : 0ULL, p);
+		}
 		wifi_slow(1);
 	}
 	return p;
@@ -5043,8 +5303,12 @@ driver(void)
 			}
 		}
 		if (nw_wifi_stats.scans > 0 && (i % 20000) == 19999) {
-			say("ath12k: still up (DMA %u KiB of %llu MB used, %u live, %u oom, %u bad_free)\n",
-			    (uint32_t)(hp.peak >> 10), hp.size >> 20, hp.live, hp.fails, hp.bad_frees);
+			say("ath12k: still up (DMA %u KiB peak / %u KiB reclaimed of %llu MB, %u live, %u oom, %u bad_free)\n",
+			    (uint32_t)(__atomic_load_n(&hp.peak, __ATOMIC_RELAXED) >> 10),
+			    (uint32_t)(__atomic_load_n(&hp.reclaimed_bytes, __ATOMIC_RELAXED) >> 10),
+			    hp.size >> 20, __atomic_load_n(&hp.live, __ATOMIC_RELAXED),
+			    __atomic_load_n(&hp.fails, __ATOMIC_RELAXED),
+			    __atomic_load_n(&hp.bad_frees, __ATOMIC_RELAXED));
 		}
 	}
 }

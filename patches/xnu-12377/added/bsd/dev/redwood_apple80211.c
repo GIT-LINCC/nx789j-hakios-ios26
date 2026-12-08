@@ -35,6 +35,8 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
+extern int hakios_dada_wifi_verbose(void) __attribute__((weak));
+
 #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
 #define SIOCGA80211             0xc02869c9u     /* _IOWR('i', 201, struct apple80211req) */
 
@@ -732,7 +734,7 @@ get(struct apple80211req *request)
 				break;
 			}
 		}
-		if (there && shown_results < 32) {
+		if (there && hakios_dada_wifi_verbose != NULL && hakios_dada_wifi_verbose() != 0 && shown_results < 32) {
 			shown_results++;
 			printf("apple80211: scan result #%u: %u MHz, %d dBm, ssid_len=%u, ie_len=%u\n",
 			    index, bss->frequency, (int)bss->rssi, bss->ssid_length, bss->elements_length);
@@ -1347,10 +1349,20 @@ post(uint32_t code, const void *data, uint32_t length)
 void
 redwood_apple80211_event(enum redwood_sta_event event, int status)
 {
-	static unsigned said;
+	static unsigned said, scan_done_said;
+	bool verbose = hakios_dada_wifi_verbose != NULL && hakios_dada_wifi_verbose() != 0;
+	bool log_ev = false;
 
-	if (said < 200) {
+	lck_mtx_lock(&apple80211_lock);
+	if (said < 200u && (event != REDWOOD_STA_SCAN_DONE || status != 0 || verbose || scan_done_said < 1u)) {
 		said++;
+		if (event == REDWOOD_STA_SCAN_DONE && status == 0) {
+			scan_done_said++;
+		}
+		log_ev = true;
+	}
+	lck_mtx_unlock(&apple80211_lock);
+	if (log_ev) {
 		printf("apple80211: the station says: %s, %d\n", event == REDWOOD_STA_POWER ? "power" : event == REDWOOD_STA_SCAN_DONE ?
 		    "a scan is over" : event == REDWOOD_STA_JOIN_DONE ? "a join is over" : "the link", status);
 	}
@@ -1518,15 +1530,102 @@ redwood_apple80211_summary(void)
 	}
 }
 
+/* ---- Pure Wave-4 Apple80211 console noise filter (host-testable, FP_ARITH=0) -------------------- */
+static inline bool
+apple80211_ioctl_is_state_transition(bool is_set, int32_t req_type)
+{
+	if (is_set) {
+		return req_type == 10 || req_type == 19 || req_type == 20 ||
+		    req_type == 21 || req_type == 22 || req_type == 86;
+	}
+	return req_type == 29;          /* DEAUTH reason readback */
+}
+
+static inline bool
+apple80211_ioctl_is_expected_unjoined_enxio(bool is_set, int32_t req_type, int error)
+{
+	if (is_set || error != ENXIO) {
+		return false;
+	}
+	switch (req_type) {
+	case 1:                         /* SSID */
+	case 2:                         /* AUTH_TYPE */
+	case 4:                         /* CHANNEL */
+	case 8:                         /* RATE */
+	case 9:                         /* BSSID */
+	case 16:                        /* RSSI */
+	case 57:                        /* MCS */
+	case 103:                       /* CURRENT_NETWORK */
+	case 254:                       /* HW_SUPPORTED_CHANNELS */
+		return true;
+	default:
+		return false;
+	}
+}
+
+static inline bool
+apple80211_should_log_ioctl(bool is_set, int32_t req_type, int error, bool verbose,
+    unsigned *said_cnt, unsigned *nxio_cnt, unsigned *ebusy_cnt, unsigned *down_cnt,
+    unsigned *refused_cnt)
+{
+	bool transition = apple80211_ioctl_is_state_transition(is_set, req_type);
+
+	if (is_set && error == ENETDOWN && (req_type == 10 || req_type == 86)) {
+		if (*down_cnt >= (verbose ? 5u : 2u)) {
+			return false;
+		}
+		(*down_cnt)++;
+		return true;
+	}
+	if (is_set && error == EBUSY && (req_type == 10 || req_type == 86)) {
+		if (*ebusy_cnt >= (verbose ? 10u : 2u)) {
+			return false;
+		}
+		(*ebusy_cnt)++;
+		return true;
+	}
+	if (apple80211_ioctl_is_expected_unjoined_enxio(is_set, req_type, error)) {
+		if (*nxio_cnt >= (verbose ? 5u : 2u)) {
+			return false;
+		}
+		(*nxio_cnt)++;
+		return true;
+	}
+	if (error == EOPNOTSUPP) {
+		if (!verbose && *refused_cnt >= 16u) {
+			return false;
+		}
+		(*refused_cnt)++;
+		return true;
+	}
+	if (error != 0) {
+		return true;            /* Always log every unexpected error */
+	}
+	if (transition) {
+		return true;            /* Always log every state-machine transition */
+	}
+	if (verbose && *said_cnt < 120u) {
+		(*said_cnt)++;
+		return true;
+	}
+	return false;
+}
+/* ---- End pure Wave-4 Apple80211 console noise filter -------------------------------------------- */
+
 /* An Apple80211 request for the radio's interface, from the process that is running now. */
 errno_t
 redwood_apple80211_ioctl(u_long command, void *data)
 {
 	static unsigned said;
+	static unsigned scan_down_said;
+	static unsigned scan_busy_said;
+	static unsigned nxio_said;
+	static unsigned refused_said;
 	struct apple80211req *request = data;
 	char who[32] = "?", what[200] = "";
 	bool is_set = command == SIOCSA80211;
-	bool important;
+	bool verbose = hakios_dada_wifi_verbose != NULL && hakios_dada_wifi_verbose() != 0;
+	bool should_log;
 	int error;
 
 	if (command != SIOCSA80211 && command != SIOCGA80211) {
@@ -1535,38 +1634,26 @@ redwood_apple80211_ioctl(u_long command, void *data)
 	proc_selfname(who, sizeof(who));
 	error = is_set ? set(request, what, sizeof(what)) : get(request);
 	note(request, is_set, error);
-	important = request->req_type == 2 || request->req_type == 10 || request->req_type == 19 ||
-	    request->req_type == 20 || request->req_type == 21 || request->req_type == 22 ||
-	    request->req_type == 29 || request->req_type == 86;
-	/* Suppress repeated ENETDOWN SCAN_REQ console spam while ifconfig down (still counted in note()). */
-	if (is_set && error == ENETDOWN && (request->req_type == 10 || request->req_type == 86)) {
-		static unsigned scan_down_said;
-		if (scan_down_said >= 5) {
-			return error;
-		}
-		scan_down_said++;
-	}
-	/* Suppress repeated expected unjoined ENXIO console spam (still counted in note()). */
-	if (!is_set && error == ENXIO && (request->req_type == 103 || request->req_type == 254)) {
-		static unsigned nxio_said;
-		if (nxio_said >= 5) {
-			return error;
-		}
-		nxio_said++;
-	}
 	/* Suppress per-BSS SCAN_RESULT (11) console spam (~560 lines/boot; still counted in note()). */
 	if (!is_set && request->req_type == 11) {
 		static unsigned scanres_said;
-		if (scanres_said >= 10) {
+		bool log_sr = false;
+
+		lck_mtx_lock(&apple80211_lock);
+		if (verbose && scanres_said < 10u) {
+			scanres_said++;
+			log_sr = true;
+		}
+		lck_mtx_unlock(&apple80211_lock);
+		if (!log_sr) {
 			return error;
 		}
-		scanres_said++;
 	}
-	/* (a request that is repeated for ever is capped at 120 lines; scan and join requests are always logged) */
-	if (said < 120 || important) {
-		if (said < 120) {
-			said++;
-		}
+	lck_mtx_lock(&apple80211_lock);
+	should_log = apple80211_should_log_ioctl(is_set, request->req_type, error, verbose,
+	    &said, &nxio_said, &scan_busy_said, &scan_down_said, &refused_said);
+	lck_mtx_unlock(&apple80211_lock);
+	if (should_log) {
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
 		    EOPNOTSUPP ? "REFUSED\n" : "");
