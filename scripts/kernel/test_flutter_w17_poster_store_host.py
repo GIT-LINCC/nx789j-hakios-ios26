@@ -130,11 +130,31 @@ def gate1_static_arc_mrr_lifecycle() -> None:
         "rw_register_add_image_cb",
         "rw_store_boot_summary_format",
         "rw_store_should_emit_routine_console",
+        "rw_open_retry",
+        "O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC",
         "O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC",
     ):
-        assert tok in mtxt, f"Missing expected Wave 17 token in {STORE_M}: {tok}"
+        assert tok in mtxt, f"Missing expected Wave 17/18 token in {STORE_M}: {tok}"
 
-    print(f"  PASS: static/LF/ARC({len(init_hooks)} init hooks)/CF/FD invariants verified")
+    # Verify Wave 17/18 quiet boot-summary format remains 100% compatible with verify_store_install_live.py
+    vsil_py = REPO_ROOT / "scripts/kernel/verify_store_install_live.py"
+    if vsil_py.is_file():
+        sys.path.insert(0, str(vsil_py.parent))
+        import verify_store_install_live as vsil  # noqa: E402
+        sample_log = (
+            "[redwood-poster26] PosterBoard v30 hooks installed (render=2, snapshot=1, role=1, mode=quiet)\n"
+            "redwood_ne[nehelper]: armed opt-in NEUserNotification hook (flag=1)\n"
+            "redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n"
+            "redwood_store[appstored]: loaded (store=1 appstore=0 akd=0 kc=1 sf=143465-19,29 "
+            "hooks=pat:1,mescal:9,ssv:4,fp:3,rp:2,ams:15,asd:1,ak_apc:11,ak_req:1,ams_ani:6,ams_kb:5,kc:2,ipa:1)\n"
+            "redwood_store[appstored]: plaintext IPA rewrite OK "
+            "(src=DownloadDispatch item=6477489729 bytes=182450176 disk=547350528 chunks=14 sinf=1072)\n"
+            "StreamingUnzipService: complete com.google.gemini\n"
+        )
+        res = vsil.verify_store_serial_log(sample_log, mode="w17-w18-quiet-e2e")
+        assert res["verdict"] == "PASS" and res["zero_pii_ok"] is True and res["checks_failed"] == 0, res
+
+    print(f"  PASS: static/LF/ARC({len(init_hooks)} init hooks)/CF/FD/verify_store_install_live E2E invariants verified")
 
 
 def gate2_and_3_dual_cc_asan_ubsan() -> None:

@@ -1688,6 +1688,26 @@ rw_fpdec_decrypt_buffer(uint8_t *macho_buf, size_t macho_len,
 static volatile uint64_t g_fpdec_tmp_seq = 0ULL;
 
 static int
+open_retry(const char *path, int flags, mode_t mode)
+{
+	int fd;
+	do {
+		fd = open(path, flags, mode);
+	} while (fd < 0 && errno == EINTR);
+	return fd;
+}
+
+static int
+fsync_retry(int fd)
+{
+	int rc;
+	do {
+		rc = fsync(fd);
+	} while (rc != 0 && errno == EINTR);
+	return rc;
+}
+
+static int
 open_unique_temp_file(const char *prefix_path, const char *tag, char out_path[PATH_MAX], mode_t mode)
 {
 	if (prefix_path == NULL || tag == NULL || out_path == NULL) return -1;
@@ -1700,7 +1720,7 @@ open_unique_temp_file(const char *prefix_path, const char *tag, char out_path[PA
 			errno = ENAMETOOLONG;
 			return -1;
 		}
-		int fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+		int fd = open_retry(out_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
 		if (fd >= 0) {
 			return fd;
 		}
@@ -1719,7 +1739,7 @@ read_file_strict(const char *path, size_t max_bytes, uint8_t **out_buf, size_t *
 	}
 	*out_buf = NULL;
 	*out_len = 0u;
-	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	int fd = open_retry(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
 	if (fd < 0) return RW_FPDEC_ERR_IO;
 	struct stat st;
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
@@ -1743,7 +1763,10 @@ read_file_strict(const char *path, size_t max_bytes, uint8_t **out_buf, size_t *
 		return RW_FPDEC_ERR_IO;
 	}
 	uint8_t extra = 0u;
-	ssize_t tr = pread(fd, &extra, 1u, (off_t)sz);
+	ssize_t tr;
+	do {
+		tr = pread(fd, &extra, 1u, (off_t)sz);
+	} while (tr < 0 && errno == EINTR);
 	if (tr > 0 && sz >= max_bytes) {
 		free(buf);
 		close(fd);
@@ -1793,29 +1816,81 @@ rw_fpdec_monotonic_ms(void)
 	return 0LL;
 }
 
+int64_t
+rw_fpdec_spawn_deadline_ms(int64_t now_ms, int64_t timeout_ms)
+{
+	if (timeout_ms <= 0LL) {
+		return now_ms;
+	}
+	if (now_ms > INT64_MAX - timeout_ms) {
+		return INT64_MAX;
+	}
+	return now_ms + timeout_ms;
+}
+
+long
+rw_fpdec_spawn_next_nap_ms(long cur_ms)
+{
+	if (cur_ms < 1L) {
+		return 1L;
+	}
+	if (cur_ms < 5L) {
+		return 5L;
+	}
+	return 20L;
+}
+
+bool
+rw_fpdec_resign_should_abort_on_extract(int extract_rc)
+{
+	return extract_rc < 0;
+}
+
 static int
 spawn_and_wait(const char *exe, char *const argv[], int stdout_fd)
 {
 	posix_spawn_file_actions_t fa;
 	if (posix_spawn_file_actions_init(&fa) != 0) return -1;
-	int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
-	if (devnull >= 0) {
-		(void)posix_spawn_file_actions_adddup2(&fa, devnull, STDIN_FILENO);
-		(void)posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO);
+	int devnull = open_retry("/dev/null", O_RDWR | O_CLOEXEC, 0);
+	if (devnull < 0) {
+		posix_spawn_file_actions_destroy(&fa);
+		return -1;
 	}
-	if (stdout_fd >= 0) {
-		(void)posix_spawn_file_actions_adddup2(&fa, stdout_fd, STDOUT_FILENO);
-	} else if (devnull >= 0) {
-		(void)posix_spawn_file_actions_adddup2(&fa, devnull, STDOUT_FILENO);
+	if (posix_spawn_file_actions_adddup2(&fa, devnull, STDIN_FILENO) != 0 ||
+	    posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO) != 0 ||
+	    posix_spawn_file_actions_adddup2(&fa, (stdout_fd >= 0) ? stdout_fd : devnull, STDOUT_FILENO) != 0) {
+		posix_spawn_file_actions_destroy(&fa);
+		close(devnull);
+		return -1;
 	}
 	pid_t pid = -1;
+#ifdef __APPLE__
+	posix_spawnattr_t attr;
+	if (posix_spawnattr_init(&attr) != 0) {
+		posix_spawn_file_actions_destroy(&fa);
+		close(devnull);
+		return -1;
+	}
+	if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT) != 0) {
+		posix_spawnattr_destroy(&attr);
+		posix_spawn_file_actions_destroy(&fa);
+		close(devnull);
+		return -1;
+	}
+	int sp = posix_spawn(&pid, exe, &fa, &attr, argv, environ);
+	posix_spawnattr_destroy(&attr);
+#else
 	int sp = posix_spawn(&pid, exe, &fa, NULL, argv, environ);
+#endif
 	posix_spawn_file_actions_destroy(&fa);
-	if (devnull >= 0) close(devnull);
+	close(devnull);
 	if (sp != 0 || pid <= 0) return -1;
 
 	int status = 0;
-	int64_t deadline_ms = rw_fpdec_monotonic_ms() + (int64_t)RW_FPDEC_SPAWN_TIMEOUT_MS;
+	int64_t timeout_ms = (int64_t)RW_FPDEC_SPAWN_TIMEOUT_MS;
+	int64_t start_ms = rw_fpdec_monotonic_ms();
+	int64_t deadline_ms = rw_fpdec_spawn_deadline_ms(start_ms, timeout_ms);
+	int64_t slept_ms = 0LL;
 	long sleep_ms = 1L;
 	for (;;) {
 		pid_t wr = waitpid(pid, &status, WNOHANG);
@@ -1826,7 +1901,10 @@ spawn_and_wait(const char *exe, char *const argv[], int stdout_fd)
 			if (errno == EINTR) continue;
 			return -1;
 		}
-		if (rw_fpdec_monotonic_ms() >= deadline_ms) {
+		int64_t now_ms = rw_fpdec_monotonic_ms();
+		bool timed_out = (now_ms > 0LL && start_ms > 0LL && now_ms >= deadline_ms) ||
+		    (timeout_ms <= 0LL) || (slept_ms >= timeout_ms);
+		if (timed_out) {
 			(void)kill(pid, SIGKILL);
 			while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
 			}
@@ -1836,9 +1914,10 @@ spawn_and_wait(const char *exe, char *const argv[], int stdout_fd)
 		nap.tv_sec = 0;
 		nap.tv_nsec = sleep_ms * 1000000L;
 		(void)nanosleep(&nap, NULL);
-		if (sleep_ms < 20L) {
-			sleep_ms = (sleep_ms < 5L) ? 5L : 20L;
+		if (slept_ms <= INT64_MAX - (int64_t)sleep_ms) {
+			slept_ms += (int64_t)sleep_ms;
 		}
+		sleep_ms = rw_fpdec_spawn_next_nap_ms(sleep_ms);
 	}
 	if (!WIFEXITED(status)) return -1;
 	return WEXITSTATUS(status);
@@ -1855,12 +1934,21 @@ resign_preserving_entitlements(const char *ldid_path, const char *orig_path, con
 	if (en <= 0 || (size_t)en >= sizeof(ent_path)) return RW_FPDEC_ERR_BOUNDS;
 	(void)unlink(ent_path);
 
-	int ent_fd = open(ent_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	int ent_fd = open_retry(ent_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (ent_fd < 0) return RW_FPDEC_ERR_IO;
 
 	char *e_argv[4] = { (char *)ldid_path, (char *)"-e", (char *)orig_path, NULL };
 	int e_rc = spawn_and_wait(ldid_path, e_argv, ent_fd);
 	close(ent_fd);
+
+	/*
+	 * Fail closed if ldid -e failed to spawn, crashed by signal, or timed out (e_rc < 0):
+	 * prevents both 2x timeout stalls (60s) and silent entitlement stripping.
+	 */
+	if (rw_fpdec_resign_should_abort_on_extract(e_rc)) {
+		(void)unlink(ent_path);
+		return RW_FPDEC_ERR_RESIGN;
+	}
 
 	bool has_ent = false;
 	if (e_rc == 0) {
@@ -1929,7 +2017,7 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 		return RW_FPDEC_ERR_INVALID_ARG;
 	}
 
-	int in_fd = open(macho_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	int in_fd = open_retry(macho_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
 	if (in_fd < 0) return RW_FPDEC_ERR_IO;
 	struct stat st;
 	if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32) {
@@ -2130,7 +2218,7 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 	rw_fpdec_secure_zero(plain_page, sizeof(plain_page));
 	rw_fpdec_ecb_free(&ecb);
 
-	if (fsync(out_fd) != 0) {
+	if (fsync_retry(out_fd) != 0) {
 		err = RW_FPDEC_ERR_IO;
 		goto fail_cleanup;
 	}
@@ -2148,7 +2236,7 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 			(void)unlink(tmp_path);
 			return err;
 		}
-		int rfd = open(tmp_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		int rfd = open_retry(tmp_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
 		if (rfd < 0) {
 			(void)unlink(tmp_path);
 			return RW_FPDEC_ERR_IO;
@@ -2163,7 +2251,7 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 			/* Best-effort ownership preservation when running non-root */
 		}
 		(void)fchmod(rfd, target_mode);
-		if (fsync(rfd) != 0) {
+		if (fsync_retry(rfd) != 0) {
 			close(rfd);
 			(void)unlink(tmp_path);
 			return RW_FPDEC_ERR_IO;
@@ -2174,7 +2262,7 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 			/* Best-effort ownership preservation when running non-root */
 		}
 		(void)fchmod(out_fd, target_mode);
-		if (fsync(out_fd) != 0) {
+		if (fsync_retry(out_fd) != 0) {
 			err = RW_FPDEC_ERR_IO;
 			goto fail_cleanup;
 		}
@@ -2205,6 +2293,24 @@ fail_cleanup:
  * ============================================================================ */
 
 #ifndef RW_FPDEC_LIBRARY_ONLY
+
+static DIR *
+opendir_nofollow_cloexec(const char *path)
+{
+	if (path == NULL || path[0] == '\0') {
+		return NULL;
+	}
+	int dfd = open_retry(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+	if (dfd < 0) {
+		return NULL;
+	}
+	DIR *d = fdopendir(dfd);
+	if (d == NULL) {
+		close(dfd);
+		return NULL;
+	}
+	return d;
+}
 
 static bool
 ends_with(const char *s, const char *suf)
@@ -2318,7 +2424,7 @@ load_cred_dir(const char *dir_path, rw_fpdec_cred_t *creds, size_t max_creds)
 	if (lstat(dir_path, &dst) != 0 || S_ISLNK(dst.st_mode) || !S_ISDIR(dst.st_mode)) {
 		return 0u;
 	}
-	DIR *d = opendir(dir_path);
+	DIR *d = opendir_nofollow_cloexec(dir_path);
 	if (d == NULL) return 0u;
 	size_t loaded = 0u;
 	struct dirent *de;
@@ -2421,7 +2527,7 @@ find_enclosing_app_sinf(const char *root_real, const char *bundle_dir, char out[
 						return true;
 					}
 				}
-				DIR *d = opendir(sc_dir);
+				DIR *d = opendir_nofollow_cloexec(sc_dir);
 				if (d != NULL) {
 					char any_v4[PATH_MAX] = "";
 					struct dirent *de;
@@ -2462,46 +2568,65 @@ register_bundle_target(const char *root_real, const char *parent_dir, const char
 	if (stem[0] == '\0' || strchr(stem, '/') != NULL || strcmp(stem, ".") == 0 || strcmp(stem, "..") == 0) {
 		return RW_FPDEC_ERR_UNSAFE_PATH;
 	}
-	bundle_target_t t;
-	memset(&t, 0, sizeof(t));
+	bundle_target_t *t = (bundle_target_t *)calloc(1u, sizeof(*t));
+	if (t == NULL) {
+		return RW_FPDEC_ERR_OOM;
+	}
+	rw_fpdec_err_t rc = RW_FPDEC_OK;
 
-	int n = snprintf(t.bin_path, sizeof(t.bin_path), "%s/%s", parent_dir, stem);
-	if (n <= 0 || (size_t)n >= sizeof(t.bin_path)) return RW_FPDEC_ERR_BOUNDS;
-	if (!verify_regular_inside_root(root_real, t.bin_path)) {
-		return RW_FPDEC_OK; /* skip missing/symlink non-regular entry */
+	int n = snprintf(t->bin_path, sizeof(t->bin_path), "%s/%s", parent_dir, stem);
+	if (n <= 0 || (size_t)n >= sizeof(t->bin_path)) {
+		rc = RW_FPDEC_ERR_BOUNDS;
+		goto out;
+	}
+	if (!verify_regular_inside_root(root_real, t->bin_path)) {
+		goto out; /* skip missing/symlink non-regular entry */
 	}
 
-	char cand_v5[PATH_MAX], cand_v3[PATH_MAX];
-	int n5 = snprintf(cand_v5, sizeof(cand_v5), "%s/SC_Info/%s.v5.supf", parent_dir, stem);
-	int n3 = snprintf(cand_v3, sizeof(cand_v3), "%s/SC_Info/%s.supf", parent_dir, stem);
-	if (n5 > 0 && (size_t)n5 < sizeof(cand_v5) && verify_regular_inside_root(root_real, cand_v5)) {
-		strcpy(t.supf_v5_path, cand_v5);
+	char cand[PATH_MAX];
+	int n5 = snprintf(cand, sizeof(cand), "%s/SC_Info/%s.v5.supf", parent_dir, stem);
+	if (n5 > 0 && (size_t)n5 < sizeof(cand) && verify_regular_inside_root(root_real, cand)) {
+		strcpy(t->supf_v5_path, cand);
 	}
-	if (n3 > 0 && (size_t)n3 < sizeof(cand_v3) && verify_regular_inside_root(root_real, cand_v3)) {
-		strcpy(t.supf_v3_path, cand_v3);
+	int n3 = snprintf(cand, sizeof(cand), "%s/SC_Info/%s.supf", parent_dir, stem);
+	if (n3 > 0 && (size_t)n3 < sizeof(cand) && verify_regular_inside_root(root_real, cand)) {
+		strcpy(t->supf_v3_path, cand);
 	}
-	if (t.supf_v5_path[0] == '\0' && t.supf_v3_path[0] == '\0') {
-		return RW_FPDEC_OK;
+	if (t->supf_v5_path[0] == '\0' && t->supf_v3_path[0] == '\0') {
+		goto out;
 	}
 
 	/* Locate adjacent SINF first, then enclosing <App>.app/SC_Info/<App>.sinf */
-	char s1[PATH_MAX], s2[PATH_MAX];
-	int ns1 = snprintf(s1, sizeof(s1), "%s/SC_Info/%s.v4.sinf", parent_dir, stem);
-	int ns2 = snprintf(s2, sizeof(s2), "%s/SC_Info/%s.sinf", parent_dir, stem);
-	if (t.supf_v5_path[0] != '\0' && ns1 > 0 && (size_t)ns1 < sizeof(s1) &&
-	    verify_regular_inside_root(root_real, s1)) {
-		strcpy(t.sinf_path, s1);
-	} else if (ns2 > 0 && (size_t)ns2 < sizeof(s2) &&
-	    verify_regular_inside_root(root_real, s2)) {
-		strcpy(t.sinf_path, s2);
-	} else if (ns1 > 0 && (size_t)ns1 < sizeof(s1) &&
-	    verify_regular_inside_root(root_real, s1)) {
-		strcpy(t.sinf_path, s1);
-	} else if (!find_enclosing_app_sinf(root_real, parent_dir, t.sinf_path)) {
-		return RW_FPDEC_OK;
+	bool found_sinf = false;
+	if (t->supf_v5_path[0] != '\0') {
+		int ns1 = snprintf(cand, sizeof(cand), "%s/SC_Info/%s.v4.sinf", parent_dir, stem);
+		if (ns1 > 0 && (size_t)ns1 < sizeof(cand) && verify_regular_inside_root(root_real, cand)) {
+			strcpy(t->sinf_path, cand);
+			found_sinf = true;
+		}
+	}
+	if (!found_sinf) {
+		int ns2 = snprintf(cand, sizeof(cand), "%s/SC_Info/%s.sinf", parent_dir, stem);
+		if (ns2 > 0 && (size_t)ns2 < sizeof(cand) && verify_regular_inside_root(root_real, cand)) {
+			strcpy(t->sinf_path, cand);
+			found_sinf = true;
+		}
+	}
+	if (!found_sinf) {
+		int ns1 = snprintf(cand, sizeof(cand), "%s/SC_Info/%s.v4.sinf", parent_dir, stem);
+		if (ns1 > 0 && (size_t)ns1 < sizeof(cand) && verify_regular_inside_root(root_real, cand)) {
+			strcpy(t->sinf_path, cand);
+			found_sinf = true;
+		}
+	}
+	if (!found_sinf && !find_enclosing_app_sinf(root_real, parent_dir, t->sinf_path)) {
+		goto out;
 	}
 
-	return target_list_push(tl, &t);
+	rc = target_list_push(tl, t);
+out:
+	free(t);
+	return rc;
 }
 
 static void
@@ -2622,7 +2747,7 @@ walk_bundle_dir_recursive(const char *root_real, const char *cur_dir, unsigned d
 	if (realpath(cur_dir, cur_real) == NULL || !path_within_root(root_real, cur_real)) {
 		return RW_FPDEC_ERR_UNSAFE_PATH;
 	}
-	DIR *d = opendir(cur_real);
+	DIR *d = opendir_nofollow_cloexec(cur_real);
 	if (d == NULL) return RW_FPDEC_OK;
 	struct dirent *de;
 	while ((de = readdir(d)) != NULL) {
@@ -2636,7 +2761,7 @@ walk_bundle_dir_recursive(const char *root_real, const char *cur_dir, unsigned d
 		if (!S_ISDIR(cst.st_mode)) continue;
 
 		if (strcmp(de->d_name, "SC_Info") == 0) {
-			DIR *sd = opendir(child);
+			DIR *sd = opendir_nofollow_cloexec(child);
 			if (sd != NULL) {
 				struct dirent *sde;
 				while ((sde = readdir(sd)) != NULL) {
@@ -2706,7 +2831,7 @@ process_bundle(const char *bundle_path, const rw_fpdec_cred_t *creds, size_t cre
 		const bundle_target_t *t = &tl.items[i];
 		stats->binaries_inspected++;
 
-		int fd = open(t->bin_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		int fd = open_retry(t->bin_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
 		if (fd < 0) {
 			stats->errors++;
 			worst_err = RW_FPDEC_ERR_IO;
@@ -2865,15 +2990,18 @@ cmd_import(const char *src_path, const char *dest_dir, const char *selector_opt,
 		}
 	}
 	(void)mkdir(dest_dir, 0700);
+	int dfd = open_retry(dest_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
 	struct stat dst;
-	if (lstat(dest_dir, &dst) != 0 || S_ISLNK(dst.st_mode) || !S_ISDIR(dst.st_mode)) {
+	if (dfd < 0 || fstat(dfd, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+		if (dfd >= 0) close(dfd);
 		rw_fpdec_secure_zero(raw, raw_len);
 		rw_fpdec_secure_zero(&cred, sizeof(cred));
 		free(raw);
 		if (as_json) printf("{\"status\":\"error\",\"error\":\"unsafe_cred_dir\"}\n");
 		return 1;
 	}
-	(void)chmod(dest_dir, 0700);
+	(void)fchmod(dfd, 0700);
+	close(dfd);
 
 	const char *ext = (cred.kind == RW_FPDEC_CRED_FPSENR2) ? "fpsenr2" :
 	                  (cred.kind == RW_FPDEC_CRED_FPSENR1) ? "fpsenr1" : "cred";
@@ -2908,7 +3036,7 @@ cmd_import(const char *src_path, const char *dest_dir, const char *selector_opt,
 	bool wr_ok = false;
 	if (fd >= 0) {
 		wr_ok = (pwrite_exact(fd, write_ptr, write_len, 0ULL) == 0 &&
-		         fchmod(fd, 0600) == 0 && fsync(fd) == 0);
+		         fchmod(fd, 0600) == 0 && fsync_retry(fd) == 0);
 		close(fd);
 	}
 	rw_fpdec_secure_zero(norm16, sizeof(norm16));
@@ -2947,7 +3075,7 @@ cmd_inspect(const char *target_path, const rw_fpdec_cred_t *creds, size_t cred_c
 		return 1;
 	}
 	if (S_ISREG(st.st_mode)) {
-		int fd = open(target_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		int fd = open_retry(target_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
 		if (fd < 0) return 1;
 		struct stat fst;
 		if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < 0) {
@@ -2995,7 +3123,7 @@ cmd_inspect(const char *target_path, const rw_fpdec_cred_t *creds, size_t cred_c
 	bool first = true;
 	for (size_t i = 0u; i < tl.count; i++) {
 		const bundle_target_t *t = &tl.items[i];
-		int fd = open(t->bin_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		int fd = open_retry(t->bin_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
 		if (fd < 0) continue;
 		struct stat fst;
 		if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < 0) { close(fd); continue; }
@@ -3073,7 +3201,7 @@ cmd_scan_installed(const char *apps_root, const rw_fpdec_cred_t *creds, size_t c
 		    dry_run ? "true" : "false", cred_count);
 	}
 	bool first_item = true;
-	DIR *rd = opendir(apps_root);
+	DIR *rd = opendir_nofollow_cloexec(apps_root);
 	if (rd != NULL) {
 		struct dirent *rde;
 		while ((rde = readdir(rd)) != NULL) {
@@ -3089,7 +3217,7 @@ cmd_scan_installed(const char *apps_root, const rw_fpdec_cred_t *creds, size_t c
 				continue;
 			}
 			/* Standard iOS layout: <apps_root>/<UUID>/<AppName>.app */
-			DIR *ud = opendir(entry);
+			DIR *ud = opendir_nofollow_cloexec(entry);
 			if (ud == NULL) continue;
 			struct dirent *ude;
 			while ((ude = readdir(ud)) != NULL) {

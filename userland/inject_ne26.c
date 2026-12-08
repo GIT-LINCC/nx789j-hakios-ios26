@@ -52,8 +52,41 @@
 #define RW_LA_ERR_INVALID_CTX       (-10L)
 #define RW_LA_ERR_UNKNOWN           (-1000L)
 #define RW_MKB_LOCK_DISABLED        3
+#define RW_NE_COMPAT_LOG_CAP_DEFAULT 2u
+#define RW_NE_COMPAT_LOG_CAP_VERBOSE 8u
 
 /* ---- Pure decision helpers (shared verbatim with host ASan+UBSan unit tests) ---- */
+
+static inline bool
+rw_ne_verbose_enabled(const char *env_val)
+{
+	if (env_val == NULL || env_val[0] == '\0') {
+		return false;
+	}
+	return strcmp(env_val, "1") == 0 ||
+	       strcmp(env_val, "on") == 0 ||
+	       strcmp(env_val, "ON") == 0 ||
+	       strcmp(env_val, "true") == 0 ||
+	       strcmp(env_val, "TRUE") == 0 ||
+	       strcmp(env_val, "yes") == 0 ||
+	       strcmp(env_val, "YES") == 0;
+}
+
+static inline bool
+rw_ne_should_log_compat(uint32_t prior_count, bool verbose)
+{
+	uint32_t cap = verbose ? RW_NE_COMPAT_LOG_CAP_VERBOSE : RW_NE_COMPAT_LOG_CAP_DEFAULT;
+	return prior_count < cap;
+}
+
+static inline bool
+rw_ne_image_wants_probe(bool in_register, bool hook_installed, bool has_dylib_id, const char *base_name)
+{
+	if (in_register || hook_installed || !has_dylib_id || base_name == NULL || base_name[0] == '\0') {
+		return false;
+	}
+	return strcmp(base_name, "NetworkExtension") == 0;
+}
 
 static inline bool
 rw_ne_is_target_process(const char *progname)
@@ -192,6 +225,8 @@ rw_ne_read_flag_file_uid(const char *path, uid_t expected_uid)
 #ifndef RW_NE_MOCK_OBJC_TEST
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #endif
@@ -210,7 +245,13 @@ typedef int (*rw_mkb_lock_state_fn_t)(CFDictionaryRef);
 
 static IMP g_orig_should_prompt = NULL;
 static volatile int g_hooked = 0;
-static volatile int g_log_count = 0;
+static uint32_t g_log_count = 0u;
+static int g_ne_verbose = 0;
+#ifndef RW_NE_MOCK_OBJC_TEST
+static pthread_mutex_t g_hook_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_ne_hook_installed = 0;
+static int g_in_add_image_register = 0;
+#endif
 static pthread_mutex_t g_mkb_lock = PTHREAD_MUTEX_INITIALIZER;
 static rw_mkb_lock_state_fn_t g_mkb_fn = NULL;
 static volatile int g_mkb_resolved = 0;
@@ -241,9 +282,14 @@ rw_ne_log(const char *fmt, ...)
 	if (n >= (int)sizeof(line)) {
 		n = (int)sizeof(line) - 1;
 	}
-	fd = open("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	do {
+		fd = open("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	} while (fd < 0 && errno == EINTR);
 	if (fd >= 0) {
-		ssize_t wr = write(fd, line, (size_t)n);
+		ssize_t wr;
+		do {
+			wr = write(fd, line, (size_t)n);
+		} while (wr < 0 && errno == EINTR);
 		(void)wr;
 		close(fd);
 	}
@@ -393,10 +439,14 @@ hook_should_prompt_local_auth(id self, SEL _cmd)
 		if (rw_ne_should_skip_local_auth_no_passcode(
 		        true, true, lock_state, can ? true : false, dom_buf[0] ? dom_buf : NULL, code)) {
 			skip = YES;
-			if (__atomic_load_n(&g_log_count, __ATOMIC_RELAXED) < 8 &&
-			    __atomic_fetch_add(&g_log_count, 1, __ATOMIC_RELAXED) < 8) {
-				rw_ne_log("redwood_ne[nehelper]: no-passcode compat (MKB=%d, LA=%s/%ld) -> shouldPromptForLocalAuthentication=NO\n",
-				    lock_state, dom_buf, code);
+			bool verbose = __atomic_load_n(&g_ne_verbose, __ATOMIC_RELAXED) != 0;
+			uint32_t prior = __atomic_load_n(&g_log_count, __ATOMIC_RELAXED);
+			if (rw_ne_should_log_compat(prior, verbose)) {
+				uint32_t seq = __atomic_fetch_add(&g_log_count, 1u, __ATOMIC_RELAXED);
+				if (rw_ne_should_log_compat(seq, verbose)) {
+					rw_ne_log("redwood_ne[nehelper]: no-passcode compat (MKB=%d, LA=%s/%ld) -> shouldPromptForLocalAuthentication=NO\n",
+					    lock_state, dom_buf, code);
+				}
 			}
 		}
 	}
@@ -450,6 +500,89 @@ rw_ne_hook_class_method(const char *cls_name, const char *sel_name, IMP replacem
 }
 
 #ifndef RW_NE_MOCK_OBJC_TEST
+static const char *
+rw_ne_image_dylib_base(const struct mach_header *mh)
+{
+	if (mh == NULL || mh->magic != MH_MAGIC_64) {
+		return NULL;
+	}
+	const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+	if (mh64->ncmds == 0u || mh64->ncmds > 4096u || mh64->sizeofcmds > (4u * 1024u * 1024u)) {
+		return NULL;
+	}
+	const uint8_t *cmd_base = (const uint8_t *)(mh64 + 1);
+	const uint8_t *cmd_end = cmd_base + mh64->sizeofcmds;
+	const uint8_t *cur = cmd_base;
+	for (uint32_t i = 0u; i < mh64->ncmds; i++) {
+		if ((size_t)(cmd_end - cur) < sizeof(struct load_command)) {
+			return NULL;
+		}
+		const struct load_command *lc = (const struct load_command *)cur;
+		if (lc->cmdsize < sizeof(struct load_command) ||
+		    (size_t)(cmd_end - cur) < (size_t)lc->cmdsize) {
+			return NULL;
+		}
+		if (lc->cmd == LC_ID_DYLIB && lc->cmdsize >= sizeof(struct dylib_command)) {
+			const struct dylib_command *dc = (const struct dylib_command *)cur;
+			uint32_t off = dc->dylib.name.offset;
+			if (off >= sizeof(struct dylib_command) && off < lc->cmdsize) {
+				const char *name = (const char *)(cur + off);
+				size_t max_len = (size_t)(lc->cmdsize - off);
+				if (memchr(name, '\0', max_len) != NULL) {
+					const char *slash = strrchr(name, '/');
+					return (slash != NULL && slash[1] != '\0') ? (slash + 1) : name;
+				}
+			}
+			return NULL;
+		}
+		cur += lc->cmdsize;
+	}
+	return NULL;
+}
+
+static bool
+rw_ne_try_arm_hook(bool deferred)
+{
+	bool armed = false;
+
+	pthread_mutex_lock(&g_hook_lock);
+	if (__atomic_load_n(&g_ne_hook_installed, __ATOMIC_RELAXED) != 0) {
+		pthread_mutex_unlock(&g_hook_lock);
+		return true;
+	}
+	if (rw_ne_hook_class_method(
+	        "NEUserNotification",
+	        "shouldPromptForLocalAuthentication",
+	        (IMP)hook_should_prompt_local_auth,
+	        &g_orig_should_prompt)) {
+		__atomic_store_n(&g_ne_hook_installed, 1, __ATOMIC_RELEASE);
+		armed = true;
+	}
+	pthread_mutex_unlock(&g_hook_lock);
+	if (armed) {
+		rw_ne_log("redwood_ne[nehelper]: armed opt-in NEUserNotification hook (flag=%d%s)\n",
+		    rw_ne_compat_flag_enabled() ? 1 : 0,
+		    deferred ? ", deferred=1" : "");
+	}
+	return armed;
+}
+
+static void
+rw_ne_image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
+{
+	(void)vmaddr_slide;
+	bool in_reg = __atomic_load_n(&g_in_add_image_register, __ATOMIC_ACQUIRE) != 0;
+	bool installed = __atomic_load_n(&g_ne_hook_installed, __ATOMIC_ACQUIRE) != 0;
+	if (in_reg || installed) {
+		return;
+	}
+	const char *base = rw_ne_image_dylib_base(mh);
+	if (!rw_ne_image_wants_probe(false, false, base != NULL, base)) {
+		return;
+	}
+	(void)rw_ne_try_arm_hook(true);
+}
+
 __attribute__((constructor))
 static void
 redwood_ne26_init(void)
@@ -462,15 +595,20 @@ redwood_ne26_init(void)
 	if (!__sync_bool_compare_and_swap(&g_hooked, 0, 1)) {
 		return;
 	}
-	if (rw_ne_hook_class_method(
-	        "NEUserNotification",
-	        "shouldPromptForLocalAuthentication",
-	        (IMP)hook_should_prompt_local_auth,
-	        &g_orig_should_prompt)) {
-		rw_ne_log("redwood_ne[nehelper]: armed opt-in NEUserNotification hook (flag=%d)\n",
-		    rw_ne_compat_flag_enabled() ? 1 : 0);
-	} else {
-		rw_ne_log("redwood_ne[nehelper]: NEUserNotification class/method not found\n");
+	__atomic_store_n(&g_ne_verbose,
+	    rw_ne_verbose_enabled(getenv("RW_NE_VERBOSE")) ? 1 : 0, __ATOMIC_RELEASE);
+	if (rw_ne_try_arm_hook(false)) {
+		return;
+	}
+	/*
+	 * NetworkExtension not yet loaded at constructor time: register a lazy add_image
+	 * observer while suppressing dyld's synchronous 400-600x already-loaded replay storm.
+	 */
+	__atomic_store_n(&g_in_add_image_register, 1, __ATOMIC_RELEASE);
+	_dyld_register_func_for_add_image(rw_ne_image_added);
+	__atomic_store_n(&g_in_add_image_register, 0, __ATOMIC_RELEASE);
+	if (!rw_ne_try_arm_hook(true)) {
+		rw_ne_log("redwood_ne[nehelper]: NEUserNotification deferred pending NetworkExtension load\n");
 	}
 }
 

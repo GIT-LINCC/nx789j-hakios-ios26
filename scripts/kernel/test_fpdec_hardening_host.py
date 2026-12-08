@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -85,7 +86,15 @@ def gate1_static_and_lf() -> None:
     assert "st.st_mode & (mode_t)0777u" in ctxt
     assert "RW_FPDEC_SPAWN_TIMEOUT_MS" in ctxt and "rw_fpdec_monotonic_ms" in ctxt
     assert "malloc(copy_cap)" in ctxt
-    print("  PASS: static & LF invariants verified")
+    # Wave 18 hardening invariants: POSIX_SPAWN_CLOEXEC_DEFAULT, opendir_nofollow_cloexec, fail-closed extract abort
+    assert "POSIX_SPAWN_CLOEXEC_DEFAULT" in ctxt
+    assert "opendir_nofollow_cloexec" in ctxt
+    assert "open_retry" in ctxt and "fsync_retry" in ctxt
+    assert "rw_fpdec_spawn_deadline_ms" in htxt and "rw_fpdec_spawn_deadline_ms" in ctxt
+    assert "rw_fpdec_spawn_next_nap_ms" in htxt and "rw_fpdec_spawn_next_nap_ms" in ctxt
+    assert "rw_fpdec_resign_should_abort_on_extract" in htxt and "rw_fpdec_resign_should_abort_on_extract" in ctxt
+    assert re.search(r"\bopendir\s*\(", ctxt) is None, "Raw opendir() found in redwood_fpdec.c; must use opendir_nofollow_cloexec()"
+    print("  PASS: static & LF invariants verified (Wave 15-18)")
 
 
 def gate2_asan_ubsan_boundaries(cc: str, vec_c: str) -> None:
@@ -97,6 +106,7 @@ def gate2_asan_ubsan_boundaries(cc: str, vec_c: str) -> None:
         "#include <dirent.h>\n"
         "#include <errno.h>\n"
         "#include <fcntl.h>\n"
+        "#include <limits.h>\n"
         "#include <stdbool.h>\n"
         "#include <stdint.h>\n"
         "#include <stdio.h>\n"
@@ -340,15 +350,37 @@ int main(void) {
         &cred, 1u, NULL, true, &pages, &unmatched);
     assert(terr == RW_FPDEC_ERR_IO || terr == RW_FPDEC_ERR_FORMAT);
 
-    /* 6b. Wave 16 hung ldid timeout + SIGKILL + zero orphan temp files + original binary intact */
-    char hung_bin[256], hung_ldid[256];
+    /* 6b. Wave 16+18 hung ldid timeout + SIGKILL + single-invocation abort (NO 2x timeout) + zero orphan temp files */
+    assert(rw_fpdec_spawn_deadline_ms(1000LL, 30000LL) == 31000LL);
+    assert(rw_fpdec_spawn_deadline_ms(1000LL, 0LL) == 1000LL);
+    assert(rw_fpdec_spawn_deadline_ms(1000LL, -50LL) == 1000LL);
+    assert(rw_fpdec_spawn_deadline_ms(INT64_MAX - 10LL, 30000LL) == INT64_MAX);
+    assert(rw_fpdec_spawn_deadline_ms(INT64_MAX, 30000LL) == INT64_MAX);
+    assert(rw_fpdec_spawn_next_nap_ms(0L) == 1L);
+    assert(rw_fpdec_spawn_next_nap_ms(1L) == 5L);
+    assert(rw_fpdec_spawn_next_nap_ms(4L) == 5L);
+    assert(rw_fpdec_spawn_next_nap_ms(5L) == 20L);
+    assert(rw_fpdec_spawn_next_nap_ms(20L) == 20L);
+    assert(rw_fpdec_resign_should_abort_on_extract(-1) == true);
+    assert(rw_fpdec_resign_should_abort_on_extract(INT_MIN) == true);
+    assert(rw_fpdec_resign_should_abort_on_extract(0) == false);
+    assert(rw_fpdec_resign_should_abort_on_extract(1) == false);
+    assert(rw_fpdec_resign_should_abort_on_extract(99) == false);
+
+    char hung_bin[256], hung_ldid[256], hung_cnt[256];
     snprintf(hung_bin, sizeof(hung_bin), "%s/hung_target", dir);
     snprintf(hung_ldid, sizeof(hung_ldid), "%s/hung_ldid.sh", dir);
+    snprintf(hung_cnt, sizeof(hung_cnt), "%s/hung_invocations.log", dir);
     {
         int hfd = open(hung_ldid, O_WRONLY | O_CREAT | O_TRUNC, 0755);
         assert(hfd >= 0);
-        const char *hscr = "#!/bin/sh\nexec sleep 30\n";
-        assert(write(hfd, hscr, strlen(hscr)) == (ssize_t)strlen(hscr));
+        char hscr[512];
+        int hsn = snprintf(hscr, sizeof(hscr),
+            "#!/bin/sh\n"
+            "printf x >> \"%s\"\n"
+            "exec sleep 30\n",
+            hung_cnt);
+        assert(hsn > 0 && write(hfd, hscr, (size_t)hsn) == hsn);
         close(hfd);
     }
     {
@@ -361,6 +393,9 @@ int main(void) {
         &cred, 1u, hung_ldid, false, &pages, &unmatched);
     assert(herr == RW_FPDEC_ERR_RESIGN);
     {
+        /* Wave 18: hung ldid -e must abort fail-closed after exactly 1 invocation (never run ldid -S) */
+        struct stat cst;
+        assert(stat(hung_cnt, &cst) == 0 && cst.st_size == 1);
         uint8_t *orig_chk = (uint8_t *)malloc(sizeof(k_enc_sig));
         assert(orig_chk != NULL);
         int cfd = open(hung_bin, O_RDONLY);
@@ -377,7 +412,30 @@ int main(void) {
         }
         closedir(dd);
     }
-    unlink(hung_bin); unlink(hung_ldid);
+    unlink(hung_cnt);
+
+    /* 6c. Wave 18 signal-killed ldid -e fails closed after 1 invocation (never strips entitlements via ldid -S) */
+    {
+        int kfd = open(hung_ldid, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        assert(kfd >= 0);
+        char kscr[512];
+        int ksn = snprintf(kscr, sizeof(kscr),
+            "#!/bin/sh\n"
+            "printf x >> \"%s\"\n"
+            "kill -9 $$\n",
+            hung_cnt);
+        assert(ksn > 0 && write(kfd, kscr, (size_t)ksn) == ksn);
+        close(kfd);
+    }
+    rw_fpdec_err_t kerr = rw_fpdec_decrypt_file_atomic(hung_bin, k_sinf, sizeof(k_sinf),
+        k_supf_v3_sig, sizeof(k_supf_v3_sig), NULL, 0u,
+        &cred, 1u, hung_ldid, false, &pages, &unmatched);
+    assert(kerr == RW_FPDEC_ERR_RESIGN);
+    {
+        struct stat cst;
+        assert(stat(hung_cnt, &cst) == 0 && cst.st_size == 1);
+    }
+    unlink(hung_cnt); unlink(hung_bin); unlink(hung_ldid);
 
     unlink(ro_path); unlink(fifo_path); unlink(trunc_path); unlink(ldid_path); unlink(ldid_mark);
     rmdir(dir);
@@ -435,7 +493,29 @@ int main(void) {
         )
         assert '"creds_loaded":1' in r_cli.stdout and '"bundles_scanned":1' in r_cli.stdout
         assert '"binaries_inspected":0' in r_cli.stdout and '"errors":0' in r_cli.stdout
-    print(f"  PASS: ASan+strict-UBSan ({Path(cc).name}) malformed Mach-O/FAT, sig-binding, 0444 resign, FIFO & CLI verified")
+
+        # Wave 18: symlink directory rejection via opendir_nofollow_cloexec & cmd_import O_NOFOLLOW|O_DIRECTORY
+        outside_dir = Path(td) / "outside_escape"
+        outside_dir.mkdir(mode=0o700)
+        (outside_dir / "Evil.sinf").write_bytes(b"X" * 32)
+        sym_app = apps_root / "UUID-2" / "SymEscape.app"
+        sym_app.mkdir(parents=True)
+        (sym_app / "SC_Info").symlink_to(outside_dir)
+        sym_cred_dir = Path(td) / "sym_creds"
+        sym_cred_dir.symlink_to(cred_dir)
+        r_sym = subprocess.run(
+            [str(cli_exe), "--scan-installed", "--apps-root", str(apps_root), "--cred-dir", str(sym_cred_dir), "--dry-run", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        assert '"creds_loaded":0' in r_sym.stdout and '"errors":0' in r_sym.stdout
+        src_cred = Path(td) / "in.cred"
+        src_cred.write_bytes(bytes(range(0x41, 0x51)))
+        r_imp_sym = subprocess.run(
+            [str(cli_exe), "--import", str(src_cred), "--dir", str(sym_cred_dir), "--json"],
+            capture_output=True, text=True,
+        )
+        assert r_imp_sym.returncode != 0 and '"unsafe_cred_dir"' in r_imp_sym.stdout
+    print(f"  PASS: ASan+strict-UBSan ({Path(cc).name}) malformed Mach-O/FAT, sig-binding, 0444 resign, FIFO, single-shot hung/killed ldid & symlink-dir CLI verified")
 
 
 def gate3_tsan_concurrent_atomic_decrypt(cc: str, vec_c: str) -> None:

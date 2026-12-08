@@ -56,13 +56,17 @@ def gate1_static_no_create_la_context() -> None:
     assert "RW_LA_ERR_INVALID_CTX" in txt and "(-10L)" in txt
     assert "RW_LA_ERR_UNKNOWN" in txt and "(-1000L)" in txt
     assert "RW_LA_ERR_PASSCODE_NOT_SET" in txt and "(-5L)" in txt
-    # Wave 15+16 hardening invariants
+    # Wave 15+16+18 hardening invariants
     assert "t_in_ne_hook" in txt and "g_mkb_fail_count" in txt and "g_la_fail_count" in txt
     assert "O_CLOEXEC" in txt and "cur_imp == replacement" in txt
+    assert "rw_ne_image_wants_probe" in txt and "rw_ne_verbose_enabled" in txt and "rw_ne_should_log_compat" in txt
+    assert "g_in_add_image_register" in txt and "g_ne_hook_installed" in txt and "g_hook_lock" in txt
+    assert "rw_ne_image_added" in txt and "rw_ne_try_arm_hook" in txt
+    assert "RW_NE_COMPAT_LOG_CAP_DEFAULT" in txt and "RW_NE_COMPAT_LOG_CAP_VERBOSE" in txt
 
     pack_txt = PACK_PY.read_text(encoding="utf-8")
     assert "libredwood26_ne.dylib" in pack_txt and "inject_ne26.c" in pack_txt
-    print("  PASS: static & LF gate verified (0 createLAContext references + Wave 15 guards)")
+    print("  PASS: static & LF gate verified (0 createLAContext references + Wave 15-18 guards)")
 
 
 def gate2_asan_mock_objc_runtime(cc: str) -> None:
@@ -576,6 +580,56 @@ int main(void) {
     g_mock_dlopen_succeeds = true;
     reset_la_cache();
 
+    /* Case 8: Wave 18 add_image zero-replay gate, RW_NE_VERBOSE parser & console spam cap */
+    assert(!rw_ne_image_wants_probe(true, false, true, "NetworkExtension"));
+    assert(!rw_ne_image_wants_probe(false, true, true, "NetworkExtension"));
+    assert(!rw_ne_image_wants_probe(false, false, false, "NetworkExtension"));
+    assert(!rw_ne_image_wants_probe(false, false, true, NULL));
+    assert(!rw_ne_image_wants_probe(false, false, true, ""));
+    assert(!rw_ne_image_wants_probe(false, false, true, "UIKitCore"));
+    assert(!rw_ne_image_wants_probe(false, false, true, "LocalAuthentication"));
+    assert(rw_ne_image_wants_probe(false, false, true, "NetworkExtension"));
+
+    assert(!rw_ne_verbose_enabled(NULL));
+    assert(!rw_ne_verbose_enabled(""));
+    assert(!rw_ne_verbose_enabled("0"));
+    assert(!rw_ne_verbose_enabled("off"));
+    assert(!rw_ne_verbose_enabled("false"));
+    assert(rw_ne_verbose_enabled("1"));
+    assert(rw_ne_verbose_enabled("on"));
+    assert(rw_ne_verbose_enabled("ON"));
+    assert(rw_ne_verbose_enabled("true"));
+    assert(rw_ne_verbose_enabled("TRUE"));
+    assert(rw_ne_verbose_enabled("yes"));
+    assert(rw_ne_verbose_enabled("YES"));
+
+    assert(rw_ne_should_log_compat(0u, false) && rw_ne_should_log_compat(1u, false));
+    assert(!rw_ne_should_log_compat(2u, false) && !rw_ne_should_log_compat(UINT32_MAX, false));
+    assert(rw_ne_should_log_compat(0u, true) && rw_ne_should_log_compat(7u, true));
+    assert(!rw_ne_should_log_compat(8u, true) && !rw_ne_should_log_compat(UINT32_MAX, true));
+
+    /* Verify live hook enforces default cap (2) then verbose cap (8) with zero extra log increments */
+    reset_counters();
+    __atomic_store_n(&g_log_count, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ne_verbose, 0, __ATOMIC_RELEASE);
+    g_mock_flag_on = true;
+    g_mock_orig_ret = YES;
+    g_mock_mkb_state = 3;
+    g_mock_can_eval = NO;
+    g_mock_err_dom = "com.apple.LocalAuthentication";
+    g_mock_err_code = -1000L;
+    for (int k = 0; k < 10; k++) {
+        assert(hook_should_prompt_local_auth((id)&kClsNEUserNotification, "shouldPromptForLocalAuthentication") == NO);
+    }
+    assert(__atomic_load_n(&g_log_count, __ATOMIC_ACQUIRE) == RW_NE_COMPAT_LOG_CAP_DEFAULT);
+    assert(g_live_la_objects == 0 && g_pool_depth == 0);
+    __atomic_store_n(&g_ne_verbose, 1, __ATOMIC_RELEASE);
+    for (int k = 0; k < 12; k++) {
+        assert(hook_should_prompt_local_auth((id)&kClsNEUserNotification, "shouldPromptForLocalAuthentication") == NO);
+    }
+    assert(__atomic_load_n(&g_log_count, __ATOMIC_ACQUIRE) == RW_NE_COMPAT_LOG_CAP_VERBOSE);
+    assert(g_live_la_objects == 0 && g_pool_depth == 0);
+
     puts("ASAN_NE26_MOCK_OBJC_PASS");
     return 0;
 }
@@ -785,6 +839,8 @@ static void *worker_fn(void *arg) {
         }
         BOOL r = hook_should_prompt_local_auth((id)&kClsNEUserNotification, "shouldPromptForLocalAuthentication");
         (void)r;
+        assert(!rw_ne_image_wants_probe(true, false, true, "NetworkExtension"));
+        assert(rw_ne_image_wants_probe(false, false, true, "NetworkExtension"));
         assert(t_pool_depth == 0);
     }
     return NULL;
@@ -801,6 +857,8 @@ int main(void) {
     close(fd);
 
     __atomic_store_n(&g_orig_should_prompt, (IMP)mock_orig_yes, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ne_verbose, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_log_count, 0u, __ATOMIC_RELEASE);
 
     pthread_t th[8];
     for (int i = 0; i < 8; i++) {
@@ -812,6 +870,8 @@ int main(void) {
     assert(__atomic_load_n(&g_live_la, __ATOMIC_ACQUIRE) == 0);
     assert(__atomic_load_n(&g_dlopen_la_cnt, __ATOMIC_ACQUIRE) == 1);
     assert(__atomic_load_n(&g_dlopen_mkb_cnt, __ATOMIC_ACQUIRE) == 1);
+    uint32_t lc = __atomic_load_n(&g_log_count, __ATOMIC_ACQUIRE);
+    assert(lc >= RW_NE_COMPAT_LOG_CAP_DEFAULT && lc <= RW_NE_COMPAT_LOG_CAP_DEFAULT + 8u);
 
     unlink(g_flag_file_path);
     rmdir(dir);
@@ -880,6 +940,8 @@ def gate3_optional_arm64e_cross_verify() -> None:
         assert "LAContext" in st_out
         assert "NEUserNotification" in st_out
         assert "shouldPromptForLocalAuthentication" in st_out
+        assert "NetworkExtension" in st_out
+        assert "RW_NE_VERBOSE" in st_out
         assert "annibale" not in st_out.lower()
         raw = out_dylib.read_bytes()
         zlen = len(zlib.compress(raw, 9))

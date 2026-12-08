@@ -1586,6 +1586,16 @@ rw_store_log_get_boot_sec(void)
 	return 0;
 }
 
+static int
+rw_open_retry(const char *path, int flags, mode_t mode)
+{
+	int fd;
+	do {
+		fd = open(path, flags, mode);
+	} while (fd < 0 && errno == EINTR);
+	return fd;
+}
+
 static void
 rw_store_log_reset_on_boot(void)
 {
@@ -1608,8 +1618,8 @@ rw_store_log_reset_on_boot(void)
 			need_trunc = rw_store_log_should_reset_on_init(true,
 			    (int64_t)st.st_mtime, boot_sec, cur_sz, RW_STORE_LOG_MAX_BYTES);
 		}
-		int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (need_trunc ? O_TRUNC : O_APPEND);
-		int fd = open(k_paths[i], flags, 0644);
+		int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (need_trunc ? O_TRUNC : O_APPEND);
+		int fd = rw_open_retry(k_paths[i], flags, 0644);
 		if (fd >= 0) {
 			struct stat fst;
 			bool ok = (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode));
@@ -1690,7 +1700,7 @@ rw_log_tee_appstored(const char *line, size_t len)
 	};
 	pthread_mutex_lock(&g_store_log_mu);
 	for (size_t i = 0u; i < 2u; i++) {
-		int fd = open(k_paths[i], O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+		int fd = rw_open_retry(k_paths[i], O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
 		if (fd < 0) {
 			continue;
 		}
@@ -1779,9 +1789,13 @@ rw_log(const char *fmt, ...)
 			line[n] = '\0';
 		}
 	}
-	fd = open("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	fd = rw_open_retry("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
 	if (fd >= 0) {
-		(void)write(fd, line, (size_t)n);
+		ssize_t wr;
+		do {
+			wr = write(fd, line, (size_t)n);
+		} while (wr < 0 && errno == EINTR);
+		(void)wr;
 		close(fd);
 	}
 	if (g_is_appstored) {
@@ -3682,7 +3696,7 @@ rw_anisette_configured_url(void)
 {
 	char raw[320] = "";
 	char clean[320] = "";
-	int fd = open(RW_ANISETTE_URL_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	int fd = rw_open_retry(RW_ANISETTE_URL_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
 	if (fd < 0) {
 		return nil;
 	}
@@ -8057,7 +8071,7 @@ static void
 rw_load_storefront(void)
 {
 	char buf[64] = "";
-	int fd = open("/private/var/hakios_sapd/storefront.txt", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	int fd = rw_open_retry("/private/var/hakios_sapd/storefront.txt", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
 	if (fd >= 0) {
 		struct stat st;
 		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {

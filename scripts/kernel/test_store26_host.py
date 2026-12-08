@@ -2471,7 +2471,73 @@ def gate2e_verify_store_install_live() -> None:
                     )
                     assert r_vb_bad.returncode == 2
 
-    print("  PASS: verify_store_install_live.py (all + series-all + serial-all + diff-all + bundle-all + --com7-retries + --verify-bundle + fleet_dashboard tree) verified")
+        # 5. Wave 17/18 compact boot-summary + PosterBoard/NE26 quiet serial & stdin E2E compatibility
+        sys.path.insert(0, str(vscript.parent))
+        import verify_store_install_live as vsil  # noqa: E402
+
+        w18_serial_log = (
+            "[redwood-poster26] PosterBoard v30 hooks installed (render=2, snapshot=1, role=1, mode=quiet)\n"
+            "redwood_ne[nehelper]: armed opt-in NEUserNotification hook (flag=1)\n"
+            "redwood_ne[nehelper]: no-passcode compat (MKB=3, LA=com.apple.LocalAuthentication/-1000) -> shouldPromptForLocalAuthentication=NO\n"
+            "redwood_store[passd]: loaded (passd_finance_cloud_guard=1 hooks=passd_fin:5,passd_cd:2,passd_ck:1)\n"
+            "redwood_store[Preferences]: loaded (aa_anisette_only=1 hooks=aa:5,ak_req:1)\n"
+            "redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n"
+            "redwood_store[appstored]: loaded (store=1 appstore=0 akd=0 kc=1 sf=143465-19,29 "
+            "hooks=pat:1,mescal:9,ssv:4,fp:3,rp:2,ams:15,asd:1,ak_apc:11,ak_req:1,ams_ani:6,ams_kb:5,kc:2,ipa:1)\n"
+            "redwood_store[appstored]: plaintext IPA rewrite OK "
+            "(src=DownloadDispatch item=6477489729 bytes=182450176 disk=547350528 chunks=14 sinf=1072)\n"
+            "StreamingUnzipService: complete com.google.gemini\n"
+        )
+        res_w18_ser = vsil.verify_store_serial_log(w18_serial_log, mode="wave18-compact-e2e")
+        assert res_w18_ser["verdict"] == "PASS" and res_w18_ser["overall_pass"] is True, res_w18_ser
+        assert res_w18_ser["zero_pii_ok"] is True and res_w18_ser["checks_failed"] == 0, res_w18_ser
+        assert res_w18_ser["checks_passed"] == 6 and res_w18_ser["secret_leaks"] == []
+        chk_map = {c["name"]: c["pass"] for c in res_w18_ser["checks"]}
+        assert chk_map["serial_appstored_dylib_loaded"] is True
+        assert chk_map["serial_path_b_armed"] is True
+        assert chk_map["serial_plaintext_ipa_rewrite"] is True
+        assert chk_map["serial_zero_secret_leak"] is True
+        assert chk_map["serial_zero_fatal_store_mi_errors"] is True
+        assert chk_map["serial_zero_store_crashes"] is True
+
+        # Negative E2E: missing loaded line and leaked token in compact log must both fail closed
+        res_w18_missing = vsil.verify_store_serial_log(
+            w18_serial_log.replace("redwood_store[appstored]: loaded", "redwood_store[appstored]: init"),
+            mode="wave18-missing-loaded",
+        )
+        assert res_w18_missing["verdict"] == "FAIL"
+        res_w18_leak = vsil.verify_store_serial_log(
+            w18_serial_log + "redwood_store[appstored]: leak mz_at0-123456=AQAAABSecretTokenValue123456\n",
+            mode="wave18-secret-leak",
+        )
+        assert res_w18_leak["verdict"] == "FAIL" and res_w18_leak["zero_pii_ok"] is False
+
+        # Full --stdin snapshot E2E with Wave 17/18 compact store_console.log lines
+        w18_bundle = (
+            "=== ANISETTED_HEALTH ===\n"
+            '{"status":"ok","provisioned":true,"store_provisioned":true,"md_v1":true,"kbsync":true,"rinfo":"17106176"}\n'
+            "=== ANISETTE_URL ===\n"
+            "http://127.0.0.1:6969\n"
+            "=== INJECT_CONF ===\n"
+            "/redwood/lib/libredwood26_fp.dylib installd com.apple.MobileInstallationHelperService installcoordinationd ; "
+            "/redwood/lib/libredwood26_store.dylib AppStore appstored accountsd ; "
+            "/redwood/lib/libredwood26_ne.dylib nehelper\n"
+            "=== CONTAINERS ===\n"
+            "UUID-1/Gemini.app\n"
+            "=== LOGS ===\n"
+            + w18_serial_log
+        )
+        r_w18_in = subprocess.run(
+            [sys.executable, str(vscript), "--stdin", "--strict-app", "com.google.gemini"],
+            input=w18_bundle,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        obj_w18_in = json.loads(r_w18_in.stdout)
+        assert obj_w18_in["verdict"] == "PASS" and obj_w18_in["zero_pii_ok"] is True and obj_w18_in["checks_failed"] == 0
+
+    print("  PASS: verify_store_install_live.py (all + series-all + serial-all + diff-all + bundle-all + Wave 17/18 compact E2E + --com7-retries + --verify-bundle + fleet_dashboard tree) verified")
 
 
 def gate2f_wave15_hardening_dual_cc_and_tsan() -> None:
