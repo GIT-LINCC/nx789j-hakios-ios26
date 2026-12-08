@@ -394,6 +394,10 @@ typedef void (*rw_ssc_event_cb_t)(void *ctx, struct rw_ssc_suid suid, uint32_t m
 
 /* ---- Orientation Hysteresis FSM & ALS Filter state ---- */
 
+#define RW_ORIENT_FLAT_NONE             0u
+#define RW_ORIENT_FLAT_POS_Z            1u      /* flat posture with az_mg >= 0 */
+#define RW_ORIENT_FLAT_NEG_Z            2u      /* flat posture with az_mg < 0 */
+
 struct rw_orient_fsm {
 	uint32_t current;                       /* enum rw_device_orientation */
 	uint32_t pending;                       /* candidate orientation awaiting debounce */
@@ -402,6 +406,8 @@ struct rw_orient_fsm {
 	uint32_t transitions;
 	uint32_t rejected_mag;
 	uint32_t rejected_flat;
+	uint8_t  flat_posture;                  /* RW_ORIENT_FLAT_* latest flat Z-sign state */
+	uint8_t  flat_pad[3];
 };
 
 struct rw_als_filter {
@@ -437,8 +443,8 @@ struct rw_als_filter {
  */
 #define RW_QT_TICKS_PER_MS              19200ULL
 #define RW_QT_STEP_RESYNC_TICKS         9600000ULL      /* 500 ms: step resync (ADSP SSR) */
-#define RW_QT_MAX_LAG_TICKS             4800000ULL      /* 250 ms: max allowed lag behind now_abs */
-#define RW_QT_DRIFT_CAP_TICKS           19ULL           /* ~1 us/sample: slow upward drift floor */
+#define RW_QT_MAX_LAG_TICKS             6144000ULL      /* 320 ms: 250 ms idle batch + 70 ms GLINK headroom */
+#define RW_QT_DRIFT_CAP_TICKS           2ULL            /* ~0.1 us/sample: shared 19.2 MHz XO ultra-low-jitter floor */
 
 struct rw_qtimer_sync {
 	bool     initialized;
@@ -555,6 +561,8 @@ uint32_t rw_ssc_pick_low_power_rate_milli_hz(const struct rw_ssc_attr_info *attr
 bool     rw_ssc_accel_needs_resampler(const struct rw_ssc_attr_info *attr, uint32_t rate_mhz);
 uint32_t rw_sensors_pick_batch_period_us(enum rw_sensor_kind kind, uint32_t target_hz,
              uint32_t enable_mask, uint32_t client_refs);
+bool     rw_sensors_reconfig_needs_disable(bool was_sub, bool prev_rsmp, bool new_rsmp,
+             uint32_t prev_batch_us, uint32_t new_batch_us);
 uint32_t rw_sensors_worker_sleep_ms_w16(bool panel_dark, uint32_t active_sub_mask, uint32_t enable_mask,
              uint32_t any_client_refs, bool gyro_subscribed, bool als_ramp_active,
              bool als_dwell_active, bool need_attr_or_reprobe, bool coalesce);
@@ -575,6 +583,8 @@ bool     rw_sensors_prox_should_emit(bool prev_valid, int32_t prev_near, int32_t
 
 void     rw_qtimer_sync_init(struct rw_qtimer_sync *sync);
 void     rw_qtimer_sync_reset_offset(struct rw_qtimer_sync *sync);
+void     rw_qtimer_sync_prime_cont(struct rw_qtimer_sync *sync, uint64_t newest_qtimer_ts,
+             uint64_t now_cont, uint64_t now_abs);
 uint64_t rw_qtimer_sync_map_cont(struct rw_qtimer_sync *sync, uint64_t qtimer_ts,
              uint64_t now_cont, uint64_t now_abs, uint64_t *stream_last_ts);
 uint64_t rw_qtimer_sync_map(struct rw_qtimer_sync *sync, uint64_t qtimer_ts, uint64_t now_abs,
@@ -901,6 +911,7 @@ struct rw_regfs {
 	/* Diagnostic counters for hw.nx789j_sensor_stats */
 	uint32_t                   open_ok;
 	uint32_t                   open_err;
+	uint32_t                   so_miss;     /* expected optional DSP .so misses (e.g. sns_tppe.so) */
 	uint32_t                   stat_ok;
 	uint32_t                   stat_err;
 	uint32_t                   read_ops;

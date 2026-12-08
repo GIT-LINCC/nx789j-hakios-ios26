@@ -1971,11 +1971,13 @@ test_ext4_and_regfs_and_fastrpc(const char *ext4_img_path, const char *ext4_lega
 		sbuf_unpack_resp(sbuf_out, out_len, 2u, optrs, olens);
 		CHECK(strstr((const char *)optrs[1], "/vendor/etc/sensors") != NULL);
 
-		/* Verify harmless ENOENT on apps_std does not trip rev_err_cnt, increments open_err ONCE (not 5x),
-		 * and records the clean requested name in last_miss rather than synthetic .../registry/registry/<so>. */
+		/* Wave-18: optional DSP .so probe misses (e.g. sns_tppe.so) return exact ENOENT, keep rev_err_cnt == 0,
+		 * record the clean requested name in last_miss, and increment so_miss instead of registry open_err;
+		 * genuine non-.so registry misses still increment open_err ONCE (not 5x). */
 		CHECK(rstats.rev_err_cnt == 0u);
 		{
 			uint32_t oerr_before = vfs->open_err;
+			uint32_t som_before = vfs->so_miss;
 			const char *s_tppe = "sns_tppe.so";
 			pin_fenv[2] = (uint32_t)strlen(s_tppe) + 1u;
 			iptrs5[3] = s_tppe; ilens5[3] = pin_fenv[2];
@@ -1983,8 +1985,42 @@ test_ext4_and_regfs_and_fastrpc(const char *ext4_img_path, const char *ext4_lega
 			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(19u, 5u, 1u),
 			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == RW_LIN_ENOENT);
 			CHECK(rstats.rev_err_cnt == 0u);
-			CHECK(vfs->open_err == oerr_before + 1u);
+			CHECK(vfs->open_err == oerr_before);
+			CHECK(vfs->so_miss == som_before + 1u);
 			CHECK(strcmp(vfs->last_miss, "sns_tppe.so") == 0);
+
+			/* Absolute persist .so miss via fopen (mid=0) also classifies into so_miss, not open_err */
+			const char *s_abs_so = "/mnt/vendor/persist/sensors/registry/sns_tppe.so";
+			const char *s_rmode = "r";
+			uint32_t pin_so0[2] = { (uint32_t)strlen(s_abs_so) + 1u, (uint32_t)strlen(s_rmode) + 1u };
+			const void *ip_so0[3] = { pin_so0, s_abs_so, s_rmode };
+			uint32_t il_so0[3] = { 8u, pin_so0[0], pin_so0[1] };
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), ip_so0, il_so0, 3u, olens1, 1u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(0u, 3u, 1u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == RW_LIN_ENOENT);
+			CHECK(vfs->open_err == oerr_before);
+			CHECK(vfs->so_miss == som_before + 2u);
+
+			/* Genuine non-.so missing registry file MUST still increment open_err ONCE (fail-visible) */
+			const char *s_miss_reg = "missing_reg_node_w18";
+			pin_fenv[2] = (uint32_t)strlen(s_miss_reg) + 1u;
+			iptrs5[3] = s_miss_reg; ilens5[3] = pin_fenv[2];
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs5, ilens5, 5u, olens1, 1u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(19u, 5u, 1u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == RW_LIN_ENOENT);
+			CHECK(vfs->open_err == oerr_before + 1u);
+			CHECK(vfs->so_miss == som_before + 2u);
+			CHECK(strcmp(vfs->last_miss, "missing_reg_node_w18") == 0);
+
+			/* /vendor/etc/sensors/config/sns_reg_config virtual alias succeeds with 0 open_err,
+			 * while /mnt/vendor/persist/sensors/registry/sns_reg_config is NEVER aliased to vendor cfg */
+			oerr_before = vfs->open_err;
+			int32_t vcfg_fd = -1;
+			CHECK(rw_regfs_fopen(vfs, "/vendor/etc/sensors/config/sns_reg_config", "r", &vcfg_fd) == 0);
+			CHECK(vcfg_fd >= RW_REGFS_FD_BASE && vfs->open_err == oerr_before);
+			CHECK(rw_regfs_fclose(vfs, vcfg_fd) == 0);
+			CHECK(rw_regfs_fopen(vfs, "/mnt/vendor/persist/sensors/registry/sns_reg_config", "r", &vcfg_fd) == RW_LIN_ENOENT);
+			CHECK(vfs->open_err == oerr_before + 1u);
 
 			/* Bare registry node found in kRegSearchDirs[3] must incur ZERO open_err inflation */
 			oerr_before = vfs->open_err;
@@ -2329,6 +2365,160 @@ test_wave17_qsh_resampler_and_batching(void)
 	printf("PASS test_wave17_qsh_resampler_and_batching (bmi26x 100->20Hz resampler, 250ms/1000ms batching, 5k cfg fuzz)\n");
 }
 
+static void
+test_wave18_orient_flat_arkit_jitter(void)
+{
+	/* 1. Cold-boot flat posture initialization (exact v58-wave24 live accel_mg=(-19,36,-1009)) */
+	struct rw_orient_fsm fsm;
+	uint32_t o = 0u;
+	rw_orient_fsm_init(&fsm);
+	CHECK(fsm.current == RW_ORIENT_UNKNOWN && fsm.flat_posture == RW_ORIENT_FLAT_NONE);
+	/* Must debounce across >= 4 samples AND >= 300 ms even when flat */
+	CHECK(!rw_orient_fsm_update(&fsm, -19, 36, -1009, 1000ULL, &o));
+	CHECK(fsm.current == RW_ORIENT_UNKNOWN && fsm.flat_posture == RW_ORIENT_FLAT_NEG_Z);
+	CHECK(!rw_orient_fsm_update(&fsm, -19, 36, -1009, 1100ULL, &o));
+	CHECK(!rw_orient_fsm_update(&fsm, -19, 36, -1009, 1200ULL, &o));
+	CHECK(!rw_orient_fsm_update(&fsm, -19, 36, -1009, 1299ULL, &o)); /* < 300 ms */
+	CHECK(fsm.current == RW_ORIENT_UNKNOWN);
+	CHECK(rw_orient_fsm_update(&fsm, -19, 36, -1009, 1300ULL, &o));  /* >= 300 ms & >= 4 samples */
+	CHECK(o == RW_ORIENT_PORTRAIT && fsm.current == RW_ORIENT_PORTRAIT && fsm.transitions == 1u);
+	CHECK(fsm.flat_posture == RW_ORIENT_FLAT_NEG_Z);
+
+	/* 2. Cold-boot flat face-up (+Z) also bootstraps cleanly to Portrait */
+	rw_orient_fsm_init(&fsm);
+	CHECK(!rw_orient_fsm_update(&fsm, 12, 45, 998, 2000ULL, &o));
+	CHECK(fsm.flat_posture == RW_ORIENT_FLAT_POS_Z);
+	CHECK(!rw_orient_fsm_update(&fsm, 12, 45, 998, 2100ULL, &o));
+	CHECK(!rw_orient_fsm_update(&fsm, 12, 45, 998, 2200ULL, &o));
+	CHECK(rw_orient_fsm_update(&fsm, 12, 45, 998, 2300ULL, &o));
+	CHECK(o == RW_ORIENT_PORTRAIT && fsm.current == RW_ORIENT_PORTRAIT && fsm.transitions == 1u);
+
+	/* 3. Cold-boot flat interrupted by pickup into LandscapeLeft -> zero Portrait flash */
+	rw_orient_fsm_init(&fsm);
+	CHECK(!rw_orient_fsm_update(&fsm, -19, 36, -1009, 3000ULL, &o));
+	CHECK(!rw_orient_fsm_update(&fsm, -19, 36, -1009, 3100ULL, &o));
+	CHECK(!rw_orient_fsm_update(&fsm, 990, 0, 100, 3150ULL, &o)); /* cancels flat pending */
+	CHECK(fsm.current == RW_ORIENT_UNKNOWN && fsm.flat_posture == RW_ORIENT_FLAT_NONE);
+	CHECK(!rw_orient_fsm_update(&fsm, 990, 0, 100, 3250ULL, &o));
+	CHECK(!rw_orient_fsm_update(&fsm, 990, 0, 100, 3350ULL, &o));
+	CHECK(rw_orient_fsm_update(&fsm, 990, 0, 100, 3450ULL, &o));
+	CHECK(o == RW_ORIENT_LANDSCAPE_LEFT && fsm.current == RW_ORIENT_LANDSCAPE_LEFT && fsm.transitions == 1u);
+
+	/* 4. Once oriented in LandscapeLeft, laying flat on table MUST hold LandscapeLeft (never snap to Portrait) */
+	uint32_t rf_before = fsm.rejected_flat;
+	for (uint64_t t = 4000ULL; t <= 5000ULL; t += 100ULL) {
+		CHECK(!rw_orient_fsm_update(&fsm, -19, 36, -1009, t, &o));
+		CHECK(!rw_orient_fsm_update(&fsm, 12, 45, 998, t + 50ULL, &o));
+	}
+	CHECK(fsm.current == RW_ORIENT_LANDSCAPE_LEFT && fsm.transitions == 1u && fsm.rejected_flat >= rf_before + 20u);
+
+	/* 5. Cold-boot free-fall / shake never prematurely locks flat orientation */
+	rw_orient_fsm_init(&fsm);
+	CHECK(!rw_orient_fsm_update(&fsm, -19, 36, -1009, 6000ULL, &o));
+	CHECK(!rw_orient_fsm_update(&fsm, -19, 36, -1009, 6150ULL, &o));
+	CHECK(!rw_orient_fsm_update(&fsm, 0, 0, 200, 6200ULL, &o));  /* free-fall */
+	CHECK(!rw_orient_fsm_update(&fsm, 0, 0, 1900, 6250ULL, &o)); /* shock */
+	CHECK(!rw_orient_fsm_update(&fsm, -19, 36, -1009, 6350ULL, &o));
+	CHECK(fsm.current == RW_ORIENT_UNKNOWN && fsm.rejected_mag == 2u);
+
+	/* 6. Batched 20 Hz (250 ms QSH batch, 5 samples/ind) using hardware QTimer timestamps:
+	 *    - Zero lag clamps with 250 ms batch + 15 ms GLINK latency (265 ms < 320 ms RW_QT_MAX_LAG_TICKS)
+	 *    - Rotation Portrait -> LandscapeRight resolves at exact 300 ms (Batch 2, not 750 ms!) */
+	struct rw_qtimer_sync qs;
+	rw_qtimer_sync_init(&qs);
+	uint64_t a_last = 0ULL, g_last = 0ULL;
+	const uint64_t q0 = 500000000ULL;
+	const uint64_t off = 123456789ULL;
+	const uint64_t dt_20hz = 960000ULL; /* 50 ms @ 19.2 MHz */
+	rw_orient_fsm_init(&fsm);
+	bool switched_lr = false;
+	uint64_t switch_ms = 0ULL;
+	for (unsigned b = 0u; b < 6u; b++) {
+		uint64_t batch_end_q = q0 + ((uint64_t)b * 5ULL + 4ULL) * dt_20hz;
+		uint64_t lat_ms = (b == 3u) ? 3ULL : 15ULL; /* also exercise mid-run lower-latency batch arrival */
+		uint64_t arr_cont = batch_end_q + off + lat_ms * RW_QT_TICKS_PER_MS;
+		rw_qtimer_sync_prime_cont(&qs, batch_end_q, arr_cont, arr_cont);
+		for (unsigned k = 0u; k < 5u; k++) {
+			uint64_t idx = (uint64_t)b * 5ULL + k;
+			uint64_t qts = q0 + idx * dt_20hz;
+			uint64_t ts_abs = rw_qtimer_sync_map_cont(&qs, qts, arr_cont, arr_cont, &a_last);
+			uint64_t ts_ms = ts_abs / RW_QT_TICKS_PER_MS;
+			int32_t ax = (b < 2u) ? -19 : -990;
+			int32_t ay = (b < 2u) ? 36 : 0;
+			int32_t az = (b < 2u) ? -1009 : 100;
+			if (rw_orient_fsm_update(&fsm, ax, ay, az, ts_ms, &o)) {
+				if (o == RW_ORIENT_LANDSCAPE_RIGHT) {
+					switched_lr = true;
+					switch_ms = ts_ms;
+				}
+			}
+		}
+	}
+	CHECK(qs.clamp_count == 0u && qs.resync_count == 0u);
+	CHECK(fsm.current == RW_ORIENT_LANDSCAPE_RIGHT && switched_lr);
+	/* Batch 2 starts at idx=10 (500 ms from q0); 300 ms debounce finishes at idx=16 (800 ms, inside Batch 3) */
+	uint64_t start_lr_ms = (q0 + 10ULL * dt_20hz + off) / RW_QT_TICKS_PER_MS;
+	CHECK(switch_ms >= start_lr_ms + 295ULL && switch_ms <= start_lr_ms + 360ULL);
+
+	/* 7. QSH topology transition guard rw_sensors_reconfig_needs_disable truth table */
+	CHECK(!rw_sensors_reconfig_needs_disable(false, false, true, 0u, 250000u));    /* fresh subscribe */
+	CHECK(!rw_sensors_reconfig_needs_disable(false, true, false, 250000u, 0u));    /* not yet sub */
+	CHECK(rw_sensors_reconfig_needs_disable(true, true, false, 250000u, 0u));      /* idle 20Hz rsmp -> ARKit 100Hz */
+	CHECK(rw_sensors_reconfig_needs_disable(true, false, true, 0u, 250000u));      /* ARKit 100Hz -> idle 20Hz rsmp */
+	CHECK(rw_sensors_reconfig_needs_disable(true, true, true, 250000u, 0u));       /* idle 20Hz batched -> active 20Hz RT */
+	CHECK(!rw_sensors_reconfig_needs_disable(true, true, true, 0u, 250000u));      /* active 20Hz -> idle 20Hz batched */
+	CHECK(!rw_sensors_reconfig_needs_disable(true, false, false, 0u, 0u));         /* ARKit 100Hz -> 200Hz seamless */
+	CHECK(!rw_sensors_reconfig_needs_disable(true, true, true, 250000u, 250000u)); /* idle 20Hz -> 15Hz seamless */
+
+	/* 8. Bright-active hz=20..100..200 ARKit IMU jitter + accel_fresh_seq zero-stale replay */
+	uint32_t adrop = 0u;
+	uint64_t astart = 0ULL, anext = 0ULL;
+	/* Pre-ARKit ring already has 80 idle batched 20 Hz samples; accel_fresh_seq = 80 suppresses stale replay */
+	CHECK(rw_sensors_batch_window_fresh(0ULL, 80ULL, 80ULL, RW_ACCEL_RING_SIZE, RW_ACCEL_BATCH_MAX,
+	    &adrop, &astart, &anext) == 0u && anext == 80ULL && adrop == 0u);
+	/* First 4 fresh 100 Hz ARKit samples arrive (head=84): exact 4 returned, 0 stale 20 Hz samples */
+	CHECK(rw_sensors_batch_window_fresh(0ULL, 84ULL, 80ULL, RW_ACCEL_RING_SIZE, RW_ACCEL_BATCH_MAX,
+	    &adrop, &astart, &anext) == 4u && astart == 80ULL && anext == 84ULL && adrop == 0u);
+
+	/* Simulate bright-active 20 Hz, 50 Hz, 100 Hz, 200 Hz accel + 100 Hz gyro concurrent QTimer sync */
+	const uint32_t rates_hz[4] = { 20u, 50u, 100u, 200u };
+	uint64_t cur_q = q0 + 100ULL * dt_20hz;
+	uint64_t max_spacing_err_ticks = 0ULL;
+	uint64_t max_phase_skew_ticks = 0ULL;
+	uint32_t cl_pre = qs.clamp_count;
+	for (unsigned ri = 0u; ri < 4u; ri++) {
+		uint64_t dt_q = 19200000ULL / rates_hz[ri];
+		uint64_t prev_ta = 0ULL;
+		for (unsigned s = 0u; s < 250u; s++) {
+			cur_q += dt_q;
+			uint64_t jitter_a = (uint64_t)((s * 37u) % 120u) * 192ULL; /* 0..1.2 ms AP wakeup jitter */
+			uint64_t jitter_g = (uint64_t)((s * 53u) % 150u) * 192ULL; /* 0..1.5 ms AP wakeup jitter */
+			uint64_t ta = rw_qtimer_sync_map_cont(&qs, cur_q, cur_q + off + 9600ULL + jitter_a,
+			    cur_q + off + 9600ULL + jitter_a, &a_last);
+			uint64_t tg = rw_qtimer_sync_map_cont(&qs, cur_q + 5ULL, cur_q + off + 9600ULL + jitter_g,
+			    cur_q + off + 9600ULL + jitter_g, &g_last);
+			if (prev_ta != 0ULL) {
+				uint64_t sp = ta - prev_ta;
+				uint64_t err = (sp > dt_q) ? (sp - dt_q) : (dt_q - sp);
+				if (err > max_spacing_err_ticks) {
+					max_spacing_err_ticks = err;
+				}
+			}
+			prev_ta = ta;
+			uint64_t pskew = (tg > ta + 5ULL) ? (tg - (ta + 5ULL)) : ((ta + 5ULL) - tg);
+			if (pskew > max_phase_skew_ticks) {
+				max_phase_skew_ticks = pskew;
+			}
+		}
+	}
+	CHECK(qs.clamp_count == cl_pre && qs.resync_count == 0u);
+	/* < 50 us spacing jitter (< 960 ticks) & < 50 us accel/gyro phase skew across all 20..200 Hz */
+	CHECK(max_spacing_err_ticks < 960ULL);
+	CHECK(max_phase_skew_ticks < 960ULL);
+	printf("PASS test_wave18_orient_flat_arkit_jitter (flat-boot->portrait, batch-300ms-orient, hz=20..200 jitter=%lluticks skew=%lluticks)\n",
+	    (unsigned long long)max_spacing_err_ticks, (unsigned long long)max_phase_skew_ticks);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2345,6 +2535,7 @@ main(int argc, char **argv)
 	test_wave16_coldboot_als_idle_power_and_mag_spins();
 	test_wave14_als_ramp_and_prox_fsm();
 	test_wave17_qsh_resampler_and_batching();
+	test_wave18_orient_flat_arkit_jitter();
 	test_wire_cases_from_args(argc, argv);
 	test_fuzz_boundaries();
 	CHECK(ext4_img != NULL && ext4_img[0] != '\0');
@@ -3221,6 +3412,7 @@ with tempfile.TemporaryDirectory(prefix="nx789j_t117_als_bl_") as td:
         "_rw_sensors_prox_should_emit",
         "_rw_qtimer_sync_map",
         "_rw_qtimer_sync_map_cont",
+        "_rw_qtimer_sync_prime_cont",
         "_rw_mag_cal_init",
         "_rw_mag_cal_update",
         "_rw_als_cold_boot_ready",
@@ -3233,6 +3425,7 @@ with tempfile.TemporaryDirectory(prefix="nx789j_t117_als_bl_") as td:
         "_rw_ssc_pb_decode_resampler_cfg_event",
         "_rw_ssc_accel_needs_resampler",
         "_rw_sensors_pick_batch_period_us",
+        "_rw_sensors_reconfig_needs_disable",
         "_rw_sensors_batch_window",
         "_rw_sensors_batch_window_fresh",
         "_rw_sensors_missing_attr_mask",

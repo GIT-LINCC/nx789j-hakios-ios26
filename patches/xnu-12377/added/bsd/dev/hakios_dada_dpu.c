@@ -186,10 +186,11 @@ dpu(uint32_t off)
 #define DISPCC_PHYS             0x0af00000UL
 #define DISPCC_SIZE             0x10000UL
 #define MDSS_GDSCR              0x9000
+#define MDSS_INT2_GDSCR         0xb000  /* upstream Linux dispcc-sm8750.c: mdss_int2_gdsc (0xa000 block) */
 #define CBCR_OFF                (1u << 31)
 
 static bool
-branch_on(vm_offset_t cbcr, const char *name, bool verbose)
+branch_on(vm_offset_t cbcr, const char *name, bool needed, bool verbose)
 {
 	uint32_t was = rd(cbcr), now;
 	bool ok;
@@ -203,7 +204,7 @@ branch_on(vm_offset_t cbcr, const char *name, bool verbose)
 	now = rd(cbcr);
 	/* (under hardware control, bit 1, a branch reads off while nothing asks for it: it is on when something does) */
 	ok = !(now & CBCR_OFF) || (now & 2);
-	if (verbose || !ok) {
+	if (verbose || (needed && !ok)) {
 		say("%s %08x -> %08x\n", name, was, now);
 	}
 	return ok;
@@ -216,15 +217,19 @@ clocks(bool verbose)
 		uint32_t off;
 		const char *name;
 		bool needed;
+		bool int2_domain;
 	} branches[] = {
-		{ 0x80b0, "disp_cc_mdss_ahb_clk", true }, { 0xc004, "disp_cc_mdss_non_gdsc_ahb_clk", false },
-		{ 0xa028, "disp_cc_mdss_ahb1_clk", false }, { 0x8010, "disp_cc_mdss_mdp_clk", true },
-		{ 0x8030, "disp_cc_mdss_vsync_clk", false },
+		{ 0x80b0, "disp_cc_mdss_ahb_clk", true, false },
+		{ 0xc004, "disp_cc_mdss_non_gdsc_ahb_clk", false, false },
+		{ 0xa028, "disp_cc_mdss_ahb1_clk", false, true },
+		{ 0x8010, "disp_cc_mdss_mdp_clk", true, false },
+		{ 0x8030, "disp_cc_mdss_vsync_clk", false, false },
 	};
 	vm_offset_t gcc = ml_io_map(GCC_DISP_AHB_CBCR & ~0xfffUL, 0x1000), dispcc;
-	uint32_t gdsc;
+	uint32_t gdsc, int2_gdsc;
+	bool int2_on;
 
-	if (gcc == 0 || !branch_on(gcc + (GCC_DISP_AHB_CBCR & 0xfff), "gcc_disp_ahb_clk", verbose)) {
+	if (gcc == 0 || !branch_on(gcc + (GCC_DISP_AHB_CBCR & 0xfff), "gcc_disp_ahb_clk", true, verbose)) {
 		return false;
 	}
 	dispcc = ml_io_map(DISPCC_PHYS, DISPCC_SIZE);
@@ -238,8 +243,17 @@ clocks(bool verbose)
 	if (!(gdsc >> 31)) {
 		return false;
 	}
+	int2_gdsc = rd(dispcc + MDSS_INT2_GDSCR);
+	int2_on = (int2_gdsc >> 31) != 0u;
+	if (verbose) {
+		say("mdss_int2_gdsc %08x (%s)\n", int2_gdsc, int2_on ? "on" : "off");
+	}
 	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
-		if (!branch_on(dispcc + branches[i].off, branches[i].name, verbose) && branches[i].needed) {
+		/* Secondary MDSS_INT2 domain (0xa000, disp_cc_mdss_ahb1_clk) stays halted while MDSS_INT2_GDSC is off */
+		if (branches[i].int2_domain && !int2_on) {
+			continue;
+		}
+		if (!branch_on(dispcc + branches[i].off, branches[i].name, branches[i].needed, verbose) && branches[i].needed) {
 			return false;
 		}
 	}

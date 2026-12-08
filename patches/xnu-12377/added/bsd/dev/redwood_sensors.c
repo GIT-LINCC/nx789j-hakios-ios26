@@ -1613,6 +1613,24 @@ rw_sensors_pick_batch_period_us(enum rw_sensor_kind kind, uint32_t target_hz,
 }
 
 /*
+ * Wave-18 QSH stream topology transition guard (FP_ARITH=0, host-testable):
+ * When switching an active accel subscription across inline-resampler modes (e.g. 20 Hz resampled
+ * idle <-> 100 Hz native ARKit VIO) or exiting QSH batching (250 ms -> 0 us), sending DISABLE
+ * before the new CONFIG cleanly flushes the ADSP resampler/batch FIFO so ARKit receives crisp
+ * unbatched hardware timestamps immediately with zero residual group-delay or 20 Hz burst jitter.
+ * In-place high-rate steps (e.g. 100 -> 200 Hz, rsmp=0->0, batch=0->0) stay seamless without DISABLE.
+ */
+bool
+rw_sensors_reconfig_needs_disable(bool was_sub, bool prev_rsmp, bool new_rsmp,
+    uint32_t prev_batch_us, uint32_t new_batch_us)
+{
+	if (!was_sub) {
+		return false;
+	}
+	return (prev_rsmp != new_rsmp) || (prev_batch_us > 0u && new_batch_us == 0u);
+}
+
+/*
  * Wave-16 /dev/redwood-sensors ALS wakeup throttle (FP_ARITH=0):
  * Kernel telemetry & rw_als_filter_update_ex() still process every ALS sample in real time,
  * while userland /dev/redwood-sensors push suppresses minor OLED-crosstalk micro-jitter
@@ -2037,6 +2055,48 @@ rw_qtimer_sync_reset_offset(struct rw_qtimer_sync *sync)
 }
 
 /*
+ * Wave 18 batch-newest QTimer floor primer (FP_ARITH=0, 0 ___udivti3):
+ * When a multi-sample QSH batched indication arrives (e.g. 5 samples @ 20 Hz in a 250 ms batch),
+ * priming offset_cont with the newest sample's hardware timestamp BEFORE mapping samples 0..N-1
+ * prevents cold-boot sample 0 (lag ~215 ms) from initializing offset_cont too high and clamping
+ * samples 1..4 to identical timestamps, and keeps all samples within a lower-latency batch on one
+ * coherent offset floor with 0 intra-batch spacing distortion.
+ */
+void
+rw_qtimer_sync_prime_cont(struct rw_qtimer_sync *sync, uint64_t newest_qtimer_ts,
+    uint64_t now_cont, uint64_t now_abs)
+{
+	uint64_t sleep_delta, obs_cont;
+
+	if (sync == NULL || newest_qtimer_ts == 0ULL) {
+		return;
+	}
+	if (now_cont < now_abs) {
+		now_cont = now_abs;
+	}
+	sleep_delta = now_cont - now_abs;
+	obs_cont = now_cont - newest_qtimer_ts;
+	if (!sync->initialized) {
+		sync->offset_cont = obs_cont;
+		sync->offset_abs = now_abs - newest_qtimer_ts;
+		sync->last_sleep_delta = sleep_delta;
+		sync->initialized = true;
+		return;
+	}
+	if (sleep_delta > sync->last_sleep_delta) {
+		if (sleep_delta - sync->last_sleep_delta >= RW_QT_TICKS_PER_MS) {
+			sync->sleep_bridge_count++;
+		}
+		sync->last_sleep_delta = sleep_delta;
+	}
+	uint64_t delta_u = obs_cont - sync->offset_cont;
+	if (delta_u >= (0ULL - RW_QT_STEP_RESYNC_TICKS)) {
+		sync->offset_cont = obs_cont;
+		sync->offset_abs = sync->offset_cont - sleep_delta;
+	}
+}
+
+/*
  * Wave 15 continuous-clock QTimer synchronizer (FP_ARITH=0, 0 ___udivti3):
  *   - Hardware ADSP QTimer (19.2 MHz) and ARM64 CNTVCT_EL0 / mach_continuous_time() tick
  *     on the identical continuous oscillator (never paused during system sleep).
@@ -2088,7 +2148,7 @@ rw_qtimer_sync_map_cont(struct rw_qtimer_sync *sync, uint64_t qtimer_ts,
 		} else {
 			uint64_t delta_u = obs_cont - sync->offset_cont;
 			if (delta_u <= RW_QT_STEP_RESYNC_TICKS) {
-				uint64_t step = delta_u >> 10;
+				uint64_t step = delta_u >> 13;
 				if (step > RW_QT_DRIFT_CAP_TICKS) {
 					step = RW_QT_DRIFT_CAP_TICKS;
 				}
@@ -2705,23 +2765,36 @@ rw_orient_fsm_update(struct rw_orient_fsm *fsm, int32_t ax_mg, int32_t ay_mg, in
 	}
 	abs_z = iabs32(az_mg);
 	if (abs_z > ORIENT_FLAT_Z_MG) {
+		fsm->flat_posture = (az_mg >= 0) ? RW_ORIENT_FLAT_POS_Z : RW_ORIENT_FLAT_NEG_Z;
 		fsm->rejected_flat++;
-		fsm->pending = RW_ORIENT_UNKNOWN;
-		fsm->pending_samples = 0u;
-		return false;
-	}
-	abs_x = iabs32(ax_mg);
-	abs_y = iabs32(ay_mg);
-
-	if (abs_y >= ORIENT_ENTER_DOM_MG && (int64_t)abs_y * 100LL >= (int64_t)abs_x * ORIENT_RATIO_PCT) {
-		cand = (ay_mg >= 0) ? RW_ORIENT_PORTRAIT : RW_ORIENT_PORTRAIT_UPSIDE_DOWN;
-	} else if (abs_x >= ORIENT_ENTER_DOM_MG && (int64_t)abs_x * 100LL >= (int64_t)abs_y * ORIENT_RATIO_PCT) {
-		cand = (ax_mg >= 0) ? RW_ORIENT_LANDSCAPE_LEFT : RW_ORIENT_LANDSCAPE_RIGHT;
+		if (fsm->current != RW_ORIENT_UNKNOWN) {
+			/* Already oriented (e.g. Landscape placed flat on desk): hold current orientation */
+			fsm->pending = RW_ORIENT_UNKNOWN;
+			fsm->pending_samples = 0u;
+			return false;
+		}
+		/*
+		 * Wave-18 cold-boot flat posture initialization (face-up +Z or face-down -Z, valid ~1g):
+		 * Never remain trapped in RW_ORIENT_UNKNOWN(0) indefinitely while sitting flat on a table.
+		 * Debounce into Portrait (1, canonical iOS initial interface orientation) using the standard
+		 * >= 4-sample / >= 300 ms window so a quick pickup into Landscape never flashes Portrait.
+		 */
+		cand = RW_ORIENT_PORTRAIT;
 	} else {
-		/* Inside diagonal hysteresis deadband: hold current state and cancel pending switch */
-		fsm->pending = RW_ORIENT_UNKNOWN;
-		fsm->pending_samples = 0u;
-		return false;
+		fsm->flat_posture = RW_ORIENT_FLAT_NONE;
+		abs_x = iabs32(ax_mg);
+		abs_y = iabs32(ay_mg);
+
+		if (abs_y >= ORIENT_ENTER_DOM_MG && (int64_t)abs_y * 100LL >= (int64_t)abs_x * ORIENT_RATIO_PCT) {
+			cand = (ay_mg >= 0) ? RW_ORIENT_PORTRAIT : RW_ORIENT_PORTRAIT_UPSIDE_DOWN;
+		} else if (abs_x >= ORIENT_ENTER_DOM_MG && (int64_t)abs_x * 100LL >= (int64_t)abs_y * ORIENT_RATIO_PCT) {
+			cand = (ax_mg >= 0) ? RW_ORIENT_LANDSCAPE_LEFT : RW_ORIENT_LANDSCAPE_RIGHT;
+		} else {
+			/* Inside diagonal hysteresis deadband: hold current state and cancel pending switch */
+			fsm->pending = RW_ORIENT_UNKNOWN;
+			fsm->pending_samples = 0u;
+			return false;
+		}
 	}
 
 	if (cand == fsm->current) {
@@ -3949,8 +4022,11 @@ static bool
 regfs_is_virt_cfg_path(const char *norm)
 {
 	return strcmp(norm, "/vendor/etc/sensors/sns_reg_config") == 0 ||
+	       strcmp(norm, "/vendor/etc/sensors/config/sns_reg_config") == 0 ||
 	       strcmp(norm, "/etc/sensors/sns_reg_config") == 0 ||
+	       strcmp(norm, "/etc/sensors/config/sns_reg_config") == 0 ||
 	       strcmp(norm, "/odm/etc/sensors/sns_reg_config") == 0 ||
+	       strcmp(norm, "/odm/etc/sensors/config/sns_reg_config") == 0 ||
 	       strcmp(norm, "sns_reg_config") == 0;
 }
 
@@ -4454,7 +4530,11 @@ regfs_fopen_inner(struct rw_regfs *vfs, const char *path, const char *mode, int3
 			return 0;
 		}
 		if (track_err) {
-			vfs->open_err++;
+			if (!want_write && regfs_ends_with(norm, ".so")) {
+				vfs->so_miss++;
+			} else {
+				vfs->open_err++;
+			}
 			regfs_record_path(vfs, norm, false);
 		}
 		return RW_LIN_ENOENT;
@@ -4495,7 +4575,11 @@ regfs_fopen_inner(struct rw_regfs *vfs, const char *path, const char *mode, int3
 	}
 
 	if (track_err) {
-		vfs->open_err++;
+		if (!want_write && regfs_ends_with(norm, ".so")) {
+			vfs->so_miss++;
+		} else {
+			vfs->open_err++;
+		}
 		regfs_record_path(vfs, norm, false);
 	}
 	return RW_LIN_ENOENT;
@@ -5584,8 +5668,14 @@ frpc_apps_std_open_search(struct rw_regfs *vfs, const char *name, const char *mo
 			}
 		}
 	}
-	/* Record ONE miss with the requested normalized name rather than 5x synthetic dir misses */
-	vfs->open_err++;
+	/* Record ONE miss with the requested normalized name rather than 5x synthetic dir misses.
+	 * Separate expected optional DSP .so probes (e.g. sns_tppe.so / oemconfig.so) into so_miss
+	 * so open_err strictly reflects genuine sensor registry file open failures. */
+	if (is_so && !want_write) {
+		vfs->so_miss++;
+	} else {
+		vfs->open_err++;
+	}
 	regfs_record_path(vfs, req_norm, false);
 	return RW_LIN_ENOENT;
 }
@@ -6485,6 +6575,7 @@ static struct {
 	uint64_t                accel_last_poll_ms;
 	struct rw_accel_sample  accel_ring[RW_ACCEL_RING_SIZE];
 	uint64_t                accel_seq;
+	uint64_t                accel_fresh_seq;        /* seq floor on idle->active ARKit/CoreMotion switch */
 	uint32_t                accel_dropped;
 
 	/* On-demand high-rate gyroscope ring (disjoint from evt_ring; Camera Action Mode EIS / CoreMotion / ARKit) */
@@ -6785,6 +6876,9 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			uint32_t new_orient = RW_ORIENT_UNKNOWN;
 			uint64_t ts_abs = rw_qtimer_sync_map_cont(&g_sns.qtsync, timestamp,
 			    now_cont, now_abs, &g_sns.accel_last_ts);
+			uint64_t orient_ts_ns = 0ULL;
+			absolutetime_to_nanoseconds(ts_abs, &orient_ts_ns);
+			uint64_t orient_ms = orient_ts_ns / NSEC_PER_MSEC;
 
 			g_sns.accel_raw_mps2_milli[0] = rx;
 			g_sns.accel_raw_mps2_milli[1] = ry;
@@ -6808,8 +6902,8 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			}
 
 			if (g_sns.orient_test_override == 0u &&
-			    rw_orient_fsm_update(&g_sns.orient_fsm, ax_mg, ay_mg, az_mg, now_ms, &new_orient)) {
-				sensors_ring_push_locked(REDWOOD_SENSOR_EVT_ORIENTATION, new_orient,
+			    rw_orient_fsm_update(&g_sns.orient_fsm, ax_mg, ay_mg, az_mg, orient_ms, &new_orient)) {
+				sensors_ring_push_ts_locked(ts_abs, REDWOOD_SENSOR_EVT_ORIENTATION, new_orient,
 				    ax_mg, ay_mg, az_mg);
 			}
 			if ((g_sns.enable_mask & RW_SENSOR_EN_RAW_ACCEL_DEV) != 0u) {
@@ -6938,6 +7032,17 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 }
 
 static void
+sensors_collect_max_std_ts_cb(void *ctx, __unused struct rw_ssc_suid suid, uint32_t msg_id,
+    uint64_t timestamp, __unused const uint8_t *payload, __unused size_t payload_len)
+{
+	uint64_t *max_ts = (uint64_t *)ctx;
+
+	if (msg_id == RW_SSC_MSG_STD_EVENT && timestamp > *max_ts) {
+		*max_ts = timestamp;
+	}
+}
+
+static void
 sensors_qrtr_rx(__unused uint32_t from_node, __unused uint32_t from_port, __unused uint32_t to_port,
     const uint8_t *data, uint32_t length)
 {
@@ -6995,6 +7100,21 @@ sensors_qrtr_rx(__unused uint32_t from_node, __unused uint32_t from_port, __unus
 		lck_mtx_unlock(&sensors_lock);
 
 		if (ind.pb_data != NULL && ind.pb_len != 0u) {
+			uint64_t max_std_ts = 0ULL;
+			if (rw_ssc_pb_decode_event_msg(ind.pb_data, ind.pb_len,
+			    sensors_collect_max_std_ts_cb, &max_std_ts) < 0) {
+				lck_mtx_lock(&sensors_lock);
+				g_sns.rx_bad++;
+				lck_mtx_unlock(&sensors_lock);
+				return;
+			}
+			if (max_std_ts != 0ULL) {
+				uint64_t now_abs = mach_absolute_time();
+				uint64_t now_cont = mach_continuous_time();
+				lck_mtx_lock(&sensors_lock);
+				rw_qtimer_sync_prime_cont(&g_sns.qtsync, max_std_ts, now_cont, now_abs);
+				lck_mtx_unlock(&sensors_lock);
+			}
 			if (rw_ssc_pb_decode_event_msg(ind.pb_data, ind.pb_len,
 			    sensors_dispatch_pb_event, NULL) < 0) {
 				lck_mtx_lock(&sensors_lock);
@@ -7301,8 +7421,9 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz, uint32_t ba
 	uint8_t pb[RW_SSC_MAX_REQ_PB];
 	struct rw_ssc_suid uid;
 	struct rw_ssc_attr_info attr;
-	bool disc, rsmp_unsup;
-	bool use_rsmp = false;
+	bool disc, rsmp_unsup, was_sub_pre, prev_rsmp;
+	bool use_rsmp = false, need_disable = false;
+	uint32_t prev_batch_us = 0u;
 	int len = -1;
 	uint32_t rate_mhz = 0u;
 	uint32_t flush_us = (batch_period_us > 0u) ? (batch_period_us * 2u) : 0u;
@@ -7311,7 +7432,10 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz, uint32_t ba
 	disc = g_sns.slots[kind].discovered;
 	uid = g_sns.slots[kind].suid;
 	attr = g_sns.slots[kind].attr;
+	was_sub_pre = g_sns.slots[kind].subscribed;
 	rsmp_unsup = g_sns.accel_resampler_unsupported;
+	prev_rsmp = g_sns.applied_accel_rsmp;
+	prev_batch_us = g_sns.applied_accel_batch_us;
 	lck_mtx_unlock(&sensors_lock);
 
 	if (!disc) {
@@ -7320,6 +7444,15 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz, uint32_t ba
 	if (kind == RW_SENSOR_ACCEL) {
 		rate_mhz = rw_ssc_pick_accel_high_rate_milli_hz(&attr, target_hz);
 		use_rsmp = !rsmp_unsup && rw_ssc_accel_needs_resampler(&attr, rate_mhz);
+		need_disable = rw_sensors_reconfig_needs_disable(was_sub_pre, prev_rsmp, use_rsmp,
+		    prev_batch_us, batch_period_us);
+		if (need_disable) {
+			uint8_t dpb[RW_SSC_MAX_REQ_PB];
+			int dlen = rw_ssc_pb_encode_disable(uid, dpb, sizeof(dpb));
+			if (dlen > 0) {
+				(void)sensors_send_pb(dpb, dlen);
+			}
+		}
 		len = rw_ssc_pb_encode_enable_continuous_ex(uid, rate_mhz,
 		    batch_period_us, flush_us, use_rsmp, RW_SSC_RESAMPLER_RATE_FIXED, true,
 		    pb, sizeof(pb));
@@ -7377,6 +7510,10 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz, uint32_t ba
 				g_sns.accel_rsmp_pending_txn = 0u;
 				g_sns.slots[RW_SENSOR_ACCEL].resampled_rate_mhz = 0u;
 			}
+			if (need_disable && g_sns.accel_client_refs > 0u && batch_period_us == 0u) {
+				/* Advance fresh_seq past any in-flight 20 Hz batched samples from before DISABLE */
+				g_sns.accel_fresh_seq = g_sns.accel_seq;
+			}
 			if ((g_sns.subscribed_logged_mask & 1u) == 0u) {
 				g_sns.subscribed_logged_mask |= 1u;
 				first_accel_log = true;
@@ -7397,6 +7534,18 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz, uint32_t ba
 			sensors_say("sensors: subscribed accel (continuous, %u mHz, rsmp=%u, bp=%ums)\n",
 			    rate_mhz, use_rsmp ? 1u : 0u, batch_period_us / 1000u);
 		}
+	} else if (kind == RW_SENSOR_ACCEL && need_disable) {
+		/* DISABLE already sent but ENABLE TX failed: mark unsubscribed so supervisory loop retries */
+		lck_mtx_lock(&sensors_lock);
+		g_sns.slots[RW_SENSOR_ACCEL].subscribed = false;
+		g_sns.slots[RW_SENSOR_ACCEL].active_rate_mhz = 0u;
+		g_sns.slots[RW_SENSOR_ACCEL].active_batch_us = 0u;
+		g_sns.active_sub_mask &= ~RW_SENSOR_EN_ACCEL;
+		g_sns.applied_accel_hz = 0u;
+		g_sns.applied_accel_batch_us = 0u;
+		g_sns.applied_accel_rsmp = false;
+		g_sns.accel_rsmp_pending_txn = 0u;
+		lck_mtx_unlock(&sensors_lock);
 	}
 }
 
@@ -7595,17 +7744,22 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 	if (cmd == SNSIOC_ACCEL_CTL) {
 		struct rw_accel_ctl *ctl = (struct rw_accel_ctl *)data;
 		uint64_t now_ms = sensors_now_ms();
+		uint32_t prev_refs;
 		bool wake;
 
 		lck_mtx_lock(&sensors_lock);
+		prev_refs = g_sns.accel_client_refs;
 		wake = rw_sensors_ctl_apply_dark_aware(ctl->enable, ctl->rate_hz,
 		    RW_SENSOR_ACCEL_HIGH_HZ_MIN, RW_SENSOR_ACCEL_HIGH_HZ_MAX,
 		    RW_SENSOR_ACCEL_HIGH_HZ_DEFAULT, g_sns.panel_dark,
 		    &g_sns.accel_client_refs, &g_sns.accel_target_hz, &g_sns.accel_last_poll_ms, now_ms);
+		if (prev_refs == 0u && g_sns.accel_client_refs > 0u) {
+			g_sns.accel_fresh_seq = g_sns.accel_seq;
+		}
 		ctl->active_refs = g_sns.accel_client_refs;
 		ctl->applied_mhz = g_sns.slots[RW_SENSOR_ACCEL].active_rate_mhz;
 		if (wake || (!g_sns.panel_dark && g_sns.accel_client_refs > 0u &&
-		    !g_sns.slots[RW_SENSOR_ACCEL].subscribed)) {
+		    (!g_sns.slots[RW_SENSOR_ACCEL].subscribed || g_sns.applied_accel_batch_us > 0u))) {
 			g_sns.ctl_seq++;
 			wakeup(&g_sns);
 		}
@@ -7623,8 +7777,11 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 		}
 		uint64_t head = g_sns.accel_seq;
 		uint64_t start = 0ULL, next_since = head;
-		uint32_t cnt = rw_sensors_batch_window(since, head, RW_ACCEL_RING_SIZE,
-		    RW_ACCEL_BATCH_MAX, &g_sns.accel_dropped, &start, &next_since);
+		uint32_t cnt = (g_sns.accel_client_refs > 0u) ?
+		    rw_sensors_batch_window_fresh(since, head, g_sns.accel_fresh_seq,
+		        RW_ACCEL_RING_SIZE, RW_ACCEL_BATCH_MAX, &g_sns.accel_dropped, &start, &next_since) :
+		    rw_sensors_batch_window(since, head, RW_ACCEL_RING_SIZE,
+		        RW_ACCEL_BATCH_MAX, &g_sns.accel_dropped, &start, &next_since);
 		for (uint32_t k = 0u; k < cnt; k++) {
 			batch->samples[k] = g_sns.accel_ring[(start + (uint64_t)k) & (RW_ACCEL_RING_SIZE - 1u)];
 		}
@@ -8957,7 +9114,7 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 	lck_mtx_lock(&frpc_lock);
 	pos = buf_append(buf, sizeof(buf), pos,
 	    "rpc=%s(dom=%u,lr=%u,lrc=%d/%#x,ovf=%u,att=%#x,reg=%#x,rev=%u,std=%u,"
-	    "rerr=%u(%u:%#x:%#x),pst=%u/%u,uc=%u,j=%u,op=%u/%u,st=%u/%u,rd=%u,wr=%u,dr=%u,um=%s,lp=%s,lm=%s)",
+	    "rerr=%u(%u:%#x:%#x),pst=%u/%u,uc=%u,j=%u,op=%u/%u,st=%u/%u,rd=%u,wr=%u,dr=%u,um=%s,lp=%s,lm=%s",
 	    g_frpc.state[0] ? g_frpc.state : "idle",
 	    g_frpc.domain_api ? 1u : 0u,
 	    g_frpc.listener_running ? 1u : 0u,
@@ -8973,6 +9130,10 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 	    g_frpc.rev_stats.last_unknown_mod[0] ? g_frpc.rev_stats.last_unknown_mod : "-",
 	    g_regfs.last_path[0] ? g_regfs.last_path : "-",
 	    g_regfs.last_miss[0] ? g_regfs.last_miss : "-");
+	if (g_regfs.so_miss > 0u) {
+		pos = buf_append(buf, sizeof(buf), pos, ",som=%u", g_regfs.so_miss);
+	}
+	pos = buf_append(buf, sizeof(buf), pos, ")");
 	lck_mtx_unlock(&frpc_lock);
 	return SYSCTL_OUT(req, buf, pos + 1u);
 }
