@@ -7100,6 +7100,7 @@ nx_exp_pipe_max_vts(const struct nx_live_exp_pipe *p, uint32_t written_vts, uint
 #define NX_OIS_MAX_PLAN_OPS          4u
 #define NX_OIS_MAX_RECOV_PER_SESSION 3u     /* max watchdog smooth re-lock attempts per session */
 #define NX_OIS_RECOV_COOLDOWN_FRAMES 60u    /* ~2s anti-oscillation cooldown between recoveries */
+#define NX_OIS_WDOG_MAX_BURST_DEFER  4u     /* max consecutive burst-busy VBI deferrals (zero starvation) */
 
 #define NX_OIS_WDOG_ACT_NONE         0u     /* healthy or strike-1 fast re-probe next frame */
 #define NX_OIS_WDOG_ACT_RECOVER      1u     /* strike-2 within budget: bounded smooth EnableOIS re-lock */
@@ -7140,6 +7141,9 @@ struct nx_ois_fsm {
 	uint64_t ok_checks;         /* cumulative verified enable/switch/watchdog checks (ois_ok=) */
 	uint64_t wdog_next_frame;   /* next session_frames tick for periodic watchdog readback */
 	uint64_t recov_cooldown_frame; /* earliest session_frames eligible for next recovery */
+	uint32_t wdog_burst_defer;  /* consecutive healthy watchdog deferrals during shutter/VCM bursts */
+	uint32_t wdog_defer_total;  /* cumulative burst-busy watchdog deferrals (ois_dfr=) */
+	uint32_t wdog_retries;      /* cumulative transient 1-read retries recovered clean (ois_rty=) */
 };
 
 static inline uint32_t
@@ -7181,6 +7185,9 @@ nx_ois_fsm_init(struct nx_ois_fsm *f, uint32_t enable)
 	__atomic_store_n(&f->ok_checks, 0ULL, __ATOMIC_RELAXED);
 	f->wdog_next_frame = 0u;
 	f->recov_cooldown_frame = 0u;
+	f->wdog_burst_defer = 0u;
+	__atomic_store_n(&f->wdog_defer_total, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&f->wdog_retries, 0u, __ATOMIC_RELAXED);
 }
 
 static inline void
@@ -7200,6 +7207,7 @@ nx_ois_fsm_on_stream_start(struct nx_ois_fsm *f, uint32_t enable)
 	__atomic_store_n(&f->submode_rb, 0xffffu, __ATOMIC_RELAXED);
 	f->wdog_next_frame = NX_OIS_WDOG_PERIOD_FRAMES;
 	f->recov_cooldown_frame = 0u;
+	f->wdog_burst_defer = 0u;
 }
 
 static inline void
@@ -7213,6 +7221,7 @@ nx_ois_fsm_on_stream_stop(struct nx_ois_fsm *f)
 	f->consec_err = 0u;
 	f->wdog_next_frame = 0u;
 	f->recov_cooldown_frame = 0u;
+	f->wdog_burst_defer = 0u;
 }
 
 static inline void
@@ -7229,6 +7238,7 @@ nx_ois_fsm_set_enable(struct nx_ois_fsm *f, uint32_t enable)
 		f->consec_err = 0u;
 		f->session_recov = 0u;
 		f->recov_cooldown_frame = 0u;
+		f->wdog_burst_defer = 0u;
 	}
 }
 
@@ -7352,6 +7362,34 @@ nx_ois_fsm_wdog_due(const struct nx_ois_fsm *f, uint64_t session_frames, uint32_
 	    vbi_us >= NX_OIS_WDOG_MIN_VBI_US && session_frames >= f->wdog_next_frame);
 }
 
+/* Burst-aware watchdog gate: defers ONLY healthy periodic probes (consec_err == 0) up to
+ * NX_OIS_WDOG_MAX_BURST_DEFER (4) frames while HDR-bracket exposure or VCM AF I2C writes
+ * are active in the same VBI, avoiding CCI0-M1 contention without ever starving strike
+ * re-probes or long AF sweeps. */
+static inline bool
+nx_ois_fsm_wdog_due_burst(struct nx_ois_fsm *f, uint64_t session_frames, uint32_t vbi_us,
+    bool burst_i2c_busy)
+{
+	if (!nx_ois_fsm_wdog_due(f, session_frames, vbi_us)) {
+		return false;
+	}
+	if (burst_i2c_busy && f->consec_err == 0u && f->wdog_burst_defer < NX_OIS_WDOG_MAX_BURST_DEFER) {
+		f->wdog_burst_defer++;
+		(void)__atomic_add_fetch(&f->wdog_defer_total, 1u, __ATOMIC_RELAXED);
+		return false;
+	}
+	f->wdog_burst_defer = 0u;
+	return true;
+}
+
+static inline void
+nx_ois_fsm_record_wdog_retry(struct nx_ois_fsm *f)
+{
+	if (f != NULL) {
+		(void)__atomic_add_fetch(&f->wdog_retries, 1u, __ATOMIC_RELAXED);
+	}
+}
+
 static inline uint32_t
 nx_ois_fsm_on_wdog_sample_ex(struct nx_ois_fsm *f, bool rb_ok, uint16_t rb_val,
     bool sub_ok, uint16_t sub_val, uint64_t session_frames)
@@ -7359,6 +7397,7 @@ nx_ois_fsm_on_wdog_sample_ex(struct nx_ois_fsm *f, bool rb_ok, uint16_t rb_val,
 	if (f == NULL) {
 		return NX_OIS_WDOG_ACT_NONE;
 	}
+	f->wdog_burst_defer = 0u;
 	__atomic_store_n(&f->last_rb, rb_ok ? (uint32_t)rb_val : 0xffffu, __ATOMIC_RELAXED);
 	if (sub_ok) {
 		__atomic_store_n(&f->submode_rb, (uint32_t)sub_val, __ATOMIC_RELAXED);
@@ -8537,15 +8576,28 @@ nx_live_vcm_apply_ois_mode_locked(uint32_t mode)
  * Strike 1 filters 1-frame I2C noise; Strike 2 executes bounded smooth EnableOIS re-lock
  * (max 3/session, 60-frame cooldown); Strike 3 or failed recovery degrades safely to center-hold. */
 static void
-nx_live_ois_wdog_service_locked(uint32_t vbi_us)
+nx_live_ois_wdog_service_locked(uint32_t vbi_us, bool burst_i2c_busy)
 {
 	if (!nx_live_vcm_ok || !nx_live_bus.taken ||
-	    !nx_ois_fsm_wdog_due(&nx_live_ois_fsm, nx_live_session_frames, vbi_us)) {
+	    !nx_ois_fsm_wdog_due_burst(&nx_live_ois_fsm, nx_live_session_frames, vbi_us, burst_i2c_busy)) {
 		return;
 	}
 	uint16_t rb_val = 0xffffu;
 	bool rb_ok = s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7,
 	    NX_DW9784_REG_OIS_CENTER, 2u, &rb_val, 2u);
+	if ((!rb_ok || rb_val != NX_DW9784_OIS_ON) &&
+	    vbi_us >= (NX_OIS_WDOG_MIN_VBI_US + 500u)) {
+		/* Bounded 1x 500 us transient I2C glitch retry (prevents false ois_err during bursts) */
+		us(500);
+		uint16_t rb_retry = 0xffffu;
+		bool rb_retry_ok = s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7,
+		    NX_DW9784_REG_OIS_CENTER, 2u, &rb_retry, 2u);
+		if (rb_retry_ok && rb_retry == NX_DW9784_OIS_ON) {
+			rb_ok = true;
+			rb_val = rb_retry;
+			nx_ois_fsm_record_wdog_retry(&nx_live_ois_fsm);
+		}
+	}
 	uint16_t sub_val = 0xffffu;
 	bool sub_ok = false;
 	uint32_t cur_stat = __atomic_load_n(&nx_live_ois_fsm.live_stat, __ATOMIC_RELAXED);
@@ -8580,6 +8632,17 @@ nx_live_ois_wdog_service_locked(uint32_t vbi_us)
 				us(2000);
 				rrb_ok = s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7,
 				    rec_plan.verify_reg0, 2u, &rrb, 2u);
+				if (!rrb_ok || rrb != rec_plan.verify_exp0) {
+					us(2000);
+					uint16_t rrb2 = 0xffffu;
+					bool rrb2_ok = s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7,
+					    rec_plan.verify_reg0, 2u, &rrb2, 2u);
+					if (rrb2_ok && rrb2 == rec_plan.verify_exp0) {
+						rrb_ok = true;
+						rrb = rrb2;
+						nx_ois_fsm_record_wdog_retry(&nx_live_ois_fsm);
+					}
+				}
 			}
 			bool need_degrade = nx_ois_fsm_on_recovery_result(&nx_live_ois_fsm, &rec_plan,
 			    wr_ok, rrb_ok, rrb, nx_live_session_frames);
@@ -10342,6 +10405,7 @@ nx_live_capture_one_locked(void)
 		}
 		lck_mtx_unlock(&nx_live_exp_lock);
 
+		bool exp_written_vbi = false;
 		if (have_req &&
 		    (req_vts != nx_live_written_vts || req_exp != nx_live_written_exp ||
 		     req_gain != nx_live_written_gain)) {
@@ -10362,6 +10426,7 @@ nx_live_capture_one_locked(void)
 			nx_live_written_vts = req_vts;
 			nx_live_written_exp = req_exp;
 			nx_live_written_gain = req_gain;
+			exp_written_vbi = true;
 			nx_exp_pipe_stage(&nx_live_exp_pipe, req_vts, req_exp, req_gain);
 			if (defer_vts != 0u && defer_vts != req_vts) {
 				lck_mtx_lock(&nx_live_exp_lock);
@@ -10388,7 +10453,8 @@ nx_live_capture_one_locked(void)
 			uint32_t vbi_us_ois = 0u;
 			nx_live_compute_vbi_timing(cur_vts_ois, active_h_ois, sp->line_ns, sp->fps_milli,
 			    sp->vbi_vcm_steps, &vbi_us_ois, NULL, NULL, NULL, NULL, NULL);
-			nx_live_ois_wdog_service_locked(vbi_us_ois);
+			const bool burst_i2c_busy = exp_written_vbi || (have_focus && req_focus != nx_live_vcm_pos);
+			nx_live_ois_wdog_service_locked(vbi_us_ois, burst_i2c_busy);
 		}
 		if (have_focus && nx_live_vcm_ok && req_focus != nx_live_vcm_pos) {
 			uint32_t cur_vts_vcm = nx_live_exp_pipe.active.vts ? nx_live_exp_pipe.active.vts : sp->init_vts;
@@ -11384,7 +11450,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "vcm_ok=%u vcm_pos=%u vcm_steps=%u ois_mode=%u af_cal=%u/%u/%u pd_en=%u pd_frames=%llu pd_err=%u eep=0x%x/0x%x "
 	    "live_err=%u live_rearm=%u live_ovf=%u live_wdog=%u dma_held=%u "
 	    "active=%u camcc=%u/%u q=%u exp_delay=%u exp_w=%u exp_p=%u "
-	    "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x ois_rec=%u/%u ois_srvoff=%u",
+	    "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x ois_rec=%u/%u ois_srvoff=%u ois_rty=%u ois_dfr=%u",
 	    dev != NULL ? dev : "unknown", cam_probe_mode, st,
 	    s1_cmddb_found, s1_pm8010m_cnt,
 	    s1_smmu_free_smr, s1_smmu_total_smr, s1_smmu_free_cb, s1_smmu_total_cb,
@@ -11425,7 +11491,9 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    __atomic_load_n(&nx_live_ois_fsm.last_rb, __ATOMIC_RELAXED),
 	    __atomic_load_n(&nx_live_ois_fsm.recov_ok, __ATOMIC_RELAXED),
 	    __atomic_load_n(&nx_live_ois_fsm.recov_attempts, __ATOMIC_RELAXED),
-	    __atomic_load_n(&nx_live_ois_fsm.servo_off_cnt, __ATOMIC_RELAXED));
+	    __atomic_load_n(&nx_live_ois_fsm.servo_off_cnt, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_live_ois_fsm.wdog_retries, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_live_ois_fsm.wdog_defer_total, __ATOMIC_RELAXED));
 	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
 	return SYSCTL_OUT(req, buf, len + 1);
 }

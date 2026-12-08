@@ -537,9 +537,28 @@ int32_t cam3ad_m2_init_image_format_fallback(cam3ad_camx_image_format_t *fmt,
 /* Populate Stock RedMagic 10 Pro ChiTuningModeParameter (numModes=7, sensor=1, usecase=1 Snapshot, feature1=2). */
 void cam3ad_m2_init_tuning_mode_default(cam3ad_chi_tuning_mode_param_t *out);
 
-/* Sensor-aware ChiTuningModeParameter: OV50D40 UltraWide (sensor_id=3) selects SensorMode 0 (4096x3072),
- * while OV50E40 Wide (sensor_id=0/1) preserves SensorMode 1 (4096x3072). */
+/* Canonical all-4-sensor NX789J Chromatix / M4 hardware descriptor */
+typedef struct cam3ad_m2_sensor_profile {
+	uint32_t    sensor_id;             /* 0=OV02F10, 1=OV50E40, 2=OV16A1Q, 3=OV50D40 */
+	uint32_t    stock_camera_id;       /* Stock XML camera_id: 3, 0 (or 30 ISZ), 1, 2 */
+	uint32_t    sensor_mode;           /* Chromatix modes[1].subMode: 0, 1, 0, 0 */
+	uint32_t    bayer_order;           /* redwood f->bayer: 3=BGGR, 0=RGGB, 2=GBRG, 0=RGGB */
+	uint32_t    camx_pixel_fmt;        /* OFESensorModeInfo.sensorPixelFormat: 1, 3, 0, 3 */
+	uint32_t    exp_frame_delay;       /* Stock sensormodule N+k: 1 (OV02F10), 2 (others) */
+	bool        m4_dual_icp_supported; /* true for 12MP Spectra sensors (OV50E40/OV50D40) */
+	const char *tuned_bin_name;        /* Stock com.zte.tuned.zte_*_aston.bin filename */
+} cam3ad_m2_sensor_profile_t;
+
+bool cam3ad_m2_get_sensor_profile(uint32_t sensor_id, cam3ad_m2_sensor_profile_t *out);
+
+/* Sensor-aware ChiTuningModeParameter:
+ *   - sensor_id=2 (OV16A1Q Front UDC) & sensor_id=3 (OV50D40 UltraWide) select SensorMode 0;
+ *   - sensor_id=1 (OV50E40 Wide) & legacy zero-init (0) preserve SensorMode 1 (4096x3072). */
 void cam3ad_m2_init_tuning_mode_for_sensor(uint32_t sensor_id, cam3ad_chi_tuning_mode_param_t *out);
+
+/* Unambiguous Stock XML camera_id variant (covers all 4 sensors incl. OV02F10 Macro cam_id=3 -> SensorMode 0):
+ *   cam_id 0/30 (OV50E40 Wide/ISZ) -> SensorMode 1; cam_id 1/2/3 (OV16A1Q/OV50D40/OV02F10) -> SensorMode 0. */
+void cam3ad_m2_init_tuning_mode_for_camera(uint32_t camera_id, cam3ad_chi_tuning_mode_param_t *out);
 
 /* Binary-verified Bayer order -> CamX OFE sensorPixelFormat inverse table
  * (libcamxofehwl.so:0x38a58 & libhwliqinterface2.so:0x750e0:
@@ -803,6 +822,15 @@ typedef struct cam3ad_m4_session {
 void     cam3ad_m2_apply_ofe_warm_state(const cam3ad_m4_session_t *sess,
              const cam3ad_m2_scene_cfg_t *scene,
              const cam3ad_chi_tuning_mode_param_t *tmode,
+             bool force_reconfig, bool force_tuning,
+             cam3ad_m2_ofe_exec_scratch_t *scratch,
+             cam3ad_ofe_hwl_execute_in_t *exec_in);
+/* TDM-aware variant: forces reconfigFlags=1 & forceTuningUpdate=1 whenever TuningDataManager* switches
+ * (e.g. Wide OV50E40 <-> UltraWide OV50D40 sharing 4096x3072 RGGB geometry). */
+void     cam3ad_m2_apply_ofe_warm_state_ex(const cam3ad_m4_session_t *sess,
+             const cam3ad_m2_scene_cfg_t *scene,
+             const cam3ad_chi_tuning_mode_param_t *tmode,
+             const void *tdm,
              bool force_reconfig, bool force_tuning,
              cam3ad_m2_ofe_exec_scratch_t *scratch,
              cam3ad_ofe_hwl_execute_in_t *exec_in);

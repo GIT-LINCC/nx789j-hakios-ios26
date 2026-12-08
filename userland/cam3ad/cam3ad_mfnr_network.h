@@ -137,10 +137,24 @@ typedef struct {
 	uint64_t           stage3_hdr_runs;
 	uint64_t           stage3_deghost_runs;
 	uint64_t           model_releases;    /* cross-camera / idle TFLite model release count */
+	/* Wave 18: monotonic init/release latency & burst/mode-switch telemetry */
+	uint64_t           model_inits;
+	uint64_t           mode_switches;
+	uint32_t           last_init_us;
+	uint32_t           last_release_us;
+	uint64_t           total_init_us;
+	uint64_t           total_release_us;
 } cam3ad_mfnr_ctx_t;
 
 /* Register OpenCL + TFLite + zlib shims required to close libmfnr_network.so with 0 UNDEFs */
 int  cam3ad_mfnr_register_shims(bionic_elf_ctx_t *elf);
+
+/* Canonical 4-sensor Stock XML camera_id <-> runtime kernel sensor_id mapping:
+ *   cam_id 0 (OV50E40 Wide) <-> sid 1 | cam_id 1 (OV16A1Q UDC) <-> sid 2
+ *   cam_id 2 (OV50D40 UW)   <-> sid 3 | cam_id 3 (OV02F10 Macro) <-> sid 0
+ *   cam_id 30 (OV50E40 ISZ) <-> sid 1 (is_isz_2x=true) */
+uint32_t cam3ad_mfnr_camera_id_to_sensor_id(uint32_t camera_id);
+uint32_t cam3ad_mfnr_sensor_id_to_camera_id(uint32_t sensor_id, bool is_isz_2x);
 
 /* Lookup verified Stock NX789J XML noise parameters for camera_id (0, 1, 2, 3, 30) */
 int  cam3ad_mfnr_get_stock_noise_profile(int32_t camera_id, int32_t mode_id,

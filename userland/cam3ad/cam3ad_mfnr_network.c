@@ -1,6 +1,11 @@
 /*
  * cam3ad_mfnr_network.c — Stock libmfnr_network.so Stage 1 (0-OpenCL) & Stage 2 (Multi-Frame RAW MFNR) wrapper.
  */
+#ifndef __APPLE__
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
 #include "cam3ad_mfnr_network.h"
 #include "cam3ad_stock_opencl_shim.h"
 
@@ -9,9 +14,48 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #ifdef __APPLE__
 #include <malloc/malloc.h>
 #endif
+
+static uint64_t
+mfnr_mono_us(void)
+{
+#ifdef __APPLE__
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000ULL;
+#else
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+#endif
+}
+
+uint32_t
+cam3ad_mfnr_camera_id_to_sensor_id(uint32_t camera_id)
+{
+	switch (camera_id) {
+	case CAM3AD_MFNR_CAM_MAIN_OV50E40:  return 1u;
+	case CAM3AD_MFNR_CAM_UDC_OV16A1Q:   return 2u;
+	case CAM3AD_MFNR_CAM_UW_OV50D40:    return 3u;
+	case CAM3AD_MFNR_CAM_MACRO_OV02F10: return 0u;
+	case CAM3AD_MFNR_CAM_ISZ_OV50E40:   return 1u;
+	default:                            return 1u;
+	}
+}
+
+uint32_t
+cam3ad_mfnr_sensor_id_to_camera_id(uint32_t sensor_id, bool is_isz_2x)
+{
+	switch (sensor_id) {
+	case 0u: return (uint32_t)CAM3AD_MFNR_CAM_MACRO_OV02F10;
+	case 1u: return is_isz_2x ? (uint32_t)CAM3AD_MFNR_CAM_ISZ_OV50E40
+	                          : (uint32_t)CAM3AD_MFNR_CAM_MAIN_OV50E40;
+	case 2u: return (uint32_t)CAM3AD_MFNR_CAM_UDC_OV16A1Q;
+	case 3u: return (uint32_t)CAM3AD_MFNR_CAM_UW_OV50D40;
+	default: return (uint32_t)CAM3AD_MFNR_CAM_MAIN_OV50E40;
+	}
+}
 
 /* Verified Stock NX789J XML camera noise profiles from /vendor/etc/camera/mfnr_network_denoise_config*.xml */
 static const cam3ad_mfnr_stock_noise_profile_t k_stock_profiles[] = {
@@ -256,7 +300,12 @@ cam3ad_mfnr_init(cam3ad_mfnr_ctx_t *ctx, bionic_elf_ctx_t *elf,
 			    ctx->xml_path[0] ? ctx->xml_path : "(null)");
 			return -7;
 		}
+		const uint64_t t0 = mfnr_mono_us();
 		ctx->ops.model_init_with_xml(ctx->xml_path, ctx->mode_id);
+		const uint64_t dt = mfnr_mono_us() - t0;
+		ctx->last_init_us = (dt <= (uint64_t)UINT32_MAX) ? (uint32_t)dt : UINT32_MAX;
+		ctx->total_init_us += dt;
+		ctx->model_inits++;
 		ctx->model_loaded = true;
 		if (ctx->mode_id >= 1 && ctx->mode_id < 31) {
 			ctx->loaded_modes_mask |= (1u << (uint32_t)ctx->mode_id);
@@ -287,7 +336,12 @@ cam3ad_mfnr_init_with_ops(cam3ad_mfnr_ctx_t *ctx, const cam3ad_mfnr_ops_t *ops,
 		snprintf(ctx->xml_path, sizeof(ctx->xml_path), "%s", xml_path);
 	}
 	if (ctx->ops.model_init_with_xml != NULL && ctx->xml_path[0] != '\0') {
+		const uint64_t t0 = mfnr_mono_us();
 		ctx->ops.model_init_with_xml(ctx->xml_path, ctx->mode_id);
+		const uint64_t dt = mfnr_mono_us() - t0;
+		ctx->last_init_us = (dt <= (uint64_t)UINT32_MAX) ? (uint32_t)dt : UINT32_MAX;
+		ctx->total_init_us += dt;
+		ctx->model_inits++;
 		ctx->model_loaded = true;
 		if (ctx->mode_id >= 1 && ctx->mode_id < 31) {
 			ctx->loaded_modes_mask |= (1u << (uint32_t)ctx->mode_id);
@@ -311,20 +365,35 @@ int
 cam3ad_mfnr_ensure_mode(cam3ad_mfnr_ctx_t *ctx, const char *xml_path, int32_t mode_id)
 {
 	if (ctx == NULL || !ctx->initialized) return -1;
-	if (mode_id < 1 || mode_id >= 31) return -2;
-	if (cam3ad_mfnr_mode_is_loaded(ctx, mode_id)) return 0;
+	if (mode_id < 1 || mode_id >= 31) {
+		ctx->last_init_rc = -2;
+		return -2;
+	}
+	if (cam3ad_mfnr_mode_is_loaded(ctx, mode_id)) {
+		ctx->last_init_rc = 0;
+		return 0;
+	}
 	if (xml_path == NULL || xml_path[0] == '\0' || ctx->ops.model_init_with_xml == NULL) {
+		ctx->last_init_rc = -3;
 		return -3;
 	}
 	if (!ctx->using_mock) {
 		struct stat st;
 		if (stat(xml_path, &st) != 0 || st.st_size <= 0) {
+			ctx->last_init_rc = -4;
 			return -4;
 		}
 	}
+	const uint64_t t0 = mfnr_mono_us();
 	ctx->ops.model_init_with_xml(xml_path, mode_id);
+	const uint64_t dt = mfnr_mono_us() - t0;
+	ctx->last_init_us = (dt <= (uint64_t)UINT32_MAX) ? (uint32_t)dt : UINT32_MAX;
+	ctx->total_init_us += dt;
+	ctx->model_inits++;
 	ctx->loaded_modes_mask |= (1u << (uint32_t)mode_id);
+	if (ctx->mode_id <= 0) ctx->mode_id = mode_id;
 	ctx->model_loaded = true;
+	ctx->last_init_rc = 0;
 	return 0;
 }
 
@@ -335,6 +404,7 @@ cam3ad_mfnr_release_models(cam3ad_mfnr_ctx_t *ctx)
 		return 0u;
 	}
 	uint32_t released = 0u;
+	const uint64_t t0 = mfnr_mono_us();
 	if (ctx->loaded_modes_mask != 0u) {
 		for (int32_t m = 1; m < 31; m++) {
 			if ((ctx->loaded_modes_mask & (1u << (uint32_t)m)) != 0u) {
@@ -349,6 +419,9 @@ cam3ad_mfnr_release_models(cam3ad_mfnr_ctx_t *ctx)
 	ctx->loaded_modes_mask = 0u;
 	ctx->model_loaded = false;
 	if (released > 0u) {
+		const uint64_t dt = mfnr_mono_us() - t0;
+		ctx->last_release_us = (dt <= (uint64_t)UINT32_MAX) ? (uint32_t)dt : UINT32_MAX;
+		ctx->total_release_us += dt;
 		ctx->model_releases += (uint64_t)released;
 	}
 	return released;
@@ -358,12 +431,17 @@ int
 cam3ad_mfnr_switch_single_mode(cam3ad_mfnr_ctx_t *ctx, const char *xml_path, int32_t target_mode)
 {
 	if (ctx == NULL || !ctx->initialized) return -1;
-	if (target_mode < 1 || target_mode >= 31) return -2;
+	if (target_mode < 1 || target_mode >= 31) {
+		ctx->last_init_rc = -2;
+		return -2;
+	}
 	const uint32_t target_bit = (1u << (uint32_t)target_mode);
 	if (ctx->loaded_modes_mask == target_bit && ctx->model_loaded) {
 		ctx->mode_id = target_mode;
+		ctx->last_init_rc = 0;
 		return 0;
 	}
+	const uint32_t prev_mask = ctx->loaded_modes_mask;
 	/* Enforce strict single-mode residency: release ALL currently loaded modes first */
 	if (ctx->loaded_modes_mask != 0u || ctx->model_loaded) {
 		(void)cam3ad_mfnr_release_models(ctx);
@@ -374,6 +452,9 @@ cam3ad_mfnr_switch_single_mode(cam3ad_mfnr_ctx_t *ctx, const char *xml_path, int
 	int rc = cam3ad_mfnr_ensure_mode(ctx, xml_path, target_mode);
 	if (rc == 0) {
 		ctx->mode_id = target_mode;
+		if (prev_mask != 0u && prev_mask != target_bit) {
+			ctx->mode_switches++;
+		}
 	}
 	return rc;
 }

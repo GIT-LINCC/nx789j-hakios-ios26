@@ -260,6 +260,42 @@ cam3ad_m2_init_tuning_mode_default(cam3ad_chi_tuning_mode_param_t *out)
 	out->modes[3].subMode = 2u; /* Feature1 = 2 (ADRCLuxFaceCap) */
 }
 
+bool
+cam3ad_m2_get_sensor_profile(uint32_t sensor_id, cam3ad_m2_sensor_profile_t *out)
+{
+	static const cam3ad_m2_sensor_profile_t k_profiles[4] = {
+		{ /* sid=0: OV02F10 Macro (1600x1200 BGGR, N+1 immediate commit, SensorMode 0) */
+			.sensor_id = 0u, .stock_camera_id = 3u, .sensor_mode = 0u,
+			.bayer_order = 3u, .camx_pixel_fmt = 1u, .exp_frame_delay = 1u,
+			.m4_dual_icp_supported = false,
+			.tuned_bin_name = "com.zte.tuned.zte_ov02f10_aston.bin",
+		},
+		{ /* sid=1: OV50E40 Rear Wide (4096x3072 RGGB, N+2 group-hold, SensorMode 1) */
+			.sensor_id = 1u, .stock_camera_id = 0u, .sensor_mode = 1u,
+			.bayer_order = 0u, .camx_pixel_fmt = 3u, .exp_frame_delay = 2u,
+			.m4_dual_icp_supported = true,
+			.tuned_bin_name = "com.zte.tuned.zte_ov50e40_aston.bin",
+		},
+		{ /* sid=2: OV16A1Q Front UDC (2304x1728/2320x1744 GBRG, N+2 group-hold, SensorMode 0) */
+			.sensor_id = 2u, .stock_camera_id = 1u, .sensor_mode = 0u,
+			.bayer_order = 2u, .camx_pixel_fmt = 0u, .exp_frame_delay = 2u,
+			.m4_dual_icp_supported = false,
+			.tuned_bin_name = "com.zte.tuned.zte_ov16a1q_aston.bin",
+		},
+		{ /* sid=3: OV50D40 Rear UltraWide (4096x3072 RGGB, N+2 group-hold, SensorMode 0) */
+			.sensor_id = 3u, .stock_camera_id = 2u, .sensor_mode = 0u,
+			.bayer_order = 0u, .camx_pixel_fmt = 3u, .exp_frame_delay = 2u,
+			.m4_dual_icp_supported = true,
+			.tuned_bin_name = "com.zte.tuned.zte_ov50d40_aston.bin",
+		},
+	};
+	if (out == NULL || sensor_id > 3u) {
+		return false;
+	}
+	*out = k_profiles[sensor_id];
+	return true;
+}
+
 void
 cam3ad_m2_init_tuning_mode_for_sensor(uint32_t sensor_id, cam3ad_chi_tuning_mode_param_t *out)
 {
@@ -267,9 +303,24 @@ cam3ad_m2_init_tuning_mode_for_sensor(uint32_t sensor_id, cam3ad_chi_tuning_mode
 		return;
 	}
 	cam3ad_m2_init_tuning_mode_default(out);
-	/* Stock NX789J OV50D40 UltraWide 4096x3072 uses SensorMode 0 (tbl_id=0),
-	 * while OV50E40 Wide 4096x3072 uses SensorMode 1 (tbl_id=1). */
-	if (sensor_id == 3u) {
+	/* Stock NX789J OV50D40 UltraWide (sid=3) & OV16A1Q Front UDC (sid=2) use SensorMode 0,
+	 * while OV50E40 Wide (sid=1, plus legacy zero-init sid=0) uses SensorMode 1 (4096x3072). */
+	if (sensor_id == 2u || sensor_id == 3u) {
+		out->modes[1].subMode = 0u;
+	}
+}
+
+void
+cam3ad_m2_init_tuning_mode_for_camera(uint32_t camera_id, cam3ad_chi_tuning_mode_param_t *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	cam3ad_m2_init_tuning_mode_default(out);
+	/* Unambiguous Stock XML camera_id mapping across all 4 sensors:
+	 *   0 / 30 (OV50E40 Wide / 2x ISZ) -> SensorMode 1
+	 *   1 (OV16A1Q UDC), 2 (OV50D40 UW), 3 (OV02F10 Macro) -> SensorMode 0 */
+	if (camera_id == 1u || camera_id == 2u || camera_id == 3u) {
 		out->modes[1].subMode = 0u;
 	}
 }
@@ -3545,9 +3596,10 @@ cam3ad_m4_session_open(cam3ad_m4_session_t *sess, cam3ad_csl_shim_ctx_t *csl,
 }
 
 void
-cam3ad_m2_apply_ofe_warm_state(const cam3ad_m4_session_t *sess,
+cam3ad_m2_apply_ofe_warm_state_ex(const cam3ad_m4_session_t *sess,
     const cam3ad_m2_scene_cfg_t *scene,
     const cam3ad_chi_tuning_mode_param_t *tmode,
+    const void *tdm,
     bool force_reconfig, bool force_tuning,
     cam3ad_m2_ofe_exec_scratch_t *scratch,
     cam3ad_ofe_hwl_execute_in_t *exec_in)
@@ -3566,10 +3618,10 @@ cam3ad_m2_apply_ofe_warm_state(const cam3ad_m4_session_t *sess,
 	 * 0xac0120..0xac02f4 + libcamxofehwl.so:0xe3770..0xe37e4, 0x9a820..0x9b3dc, 0x6ddf0):
 	 *  1. Restore prior frame trigger vector into trigger_prev so IQInterface2::FillMasterTriggerDataMask
 	 *     computes the exact 128-bit changedTriggerMask for live 3A deltas (lux/gain/drc/cct/flash).
-	 *  2. Clear reconfigFlags (+0xa40) when geometry & raw format are unchanged, skipping
+	 *  2. Clear reconfigFlags (+0xa40) when geometry, TDM, & raw format are unchanged, skipping
 	 *     GeoLibOfeCalcFrame + ReconfigIO + sl_v2_run_striping + CalculateClockBW (~100+ ms)
 	 *     while FillFrameProcessCmd (0x75ea0) writes cmd0+0x34280=0 for ICP1 FW striping reuse.
-	 *  3. Clear forceTuningUpdate (+0xc30) when tuningMode, geometry, and non-trigger 3A scalars
+	 *  3. Clear forceTuningUpdate (+0xc30) when tuningMode, TDM, geometry, and non-trigger 3A scalars
 	 *     (awbGainR/G/B, digitalGain, drcGainDark) are unchanged; OFEIQModule::Execute (0x9a824)
 	 *     reuses cached Chromatix/NcLib outputs while OFEHWModule::Execute (0x6ddf0) still emits
 	 *     fresh CDM/DMI streams into the current frame's CmdBuffer slot. */
@@ -3579,13 +3631,15 @@ cam3ad_m2_apply_ofe_warm_state(const cam3ad_m4_session_t *sess,
 
 	const uint32_t cur_sid   = scene->sensor_id ? scene->sensor_id : 1u;
 	const uint32_t cur_bayer = scene->bayer_order & 3u;
+	const bool tdm_same = (tdm == NULL || sess->ofe_prev_tdm == tdm);
 	const bool geom_same = (sess->ofe_prev_width == scene->width &&
 	                        sess->ofe_prev_height == scene->height &&
 	                        sess->ofe_prev_raw_format == scene->raw_format &&
 	                        sess->ofe_prev_camera_id == scene->camera_id &&
 	                        sess->ofe_prev_sensor_id == cur_sid &&
 	                        sess->ofe_prev_bayer_order == cur_bayer &&
-	                        sess->ofe_prev_is_isz_2x == scene->is_isz_2x);
+	                        sess->ofe_prev_is_isz_2x == scene->is_isz_2x &&
+	                        tdm_same);
 	const bool do_reconfig = force_reconfig || !geom_same;
 	exec_in->reconfigFlags = do_reconfig ? 1u : 0u;
 
@@ -3618,6 +3672,18 @@ cam3ad_m2_apply_ofe_warm_state(const cam3ad_m4_session_t *sess,
 	    (cur_tl_hash != sess->ofe_prev_tintless_hash);
 	const bool do_ftune = force_tuning || do_reconfig || !tmode_same || scalar_changed;
 	exec_in->forceTuningUpdate = do_ftune ? 1u : 0u;
+}
+
+void
+cam3ad_m2_apply_ofe_warm_state(const cam3ad_m4_session_t *sess,
+    const cam3ad_m2_scene_cfg_t *scene,
+    const cam3ad_chi_tuning_mode_param_t *tmode,
+    bool force_reconfig, bool force_tuning,
+    cam3ad_m2_ofe_exec_scratch_t *scratch,
+    cam3ad_ofe_hwl_execute_in_t *exec_in)
+{
+	cam3ad_m2_apply_ofe_warm_state_ex(sess, scene, tmode, NULL,
+	    force_reconfig, force_tuning, scratch, exec_in);
 }
 
 bool
@@ -3836,7 +3902,7 @@ cam3ad_m4_session_render_frame(cam3ad_m4_session_t *sess, const cam3ad_m2_scene_
 				rc = -11;
 			}
 		} else {
-			cam3ad_m2_apply_ofe_warm_state(sess, &ofe_scene, &sess->tmode,
+			cam3ad_m2_apply_ofe_warm_state_ex(sess, &ofe_scene, &sess->tmode, tdm,
 			    force_rcfg, force_ftun, sess->ofe_scratch, sess->ofe_exec_in);
 			res->ofe_reconfig     = (sess->ofe_exec_in->reconfigFlags != 0u);
 			res->ofe_force_tuning = (sess->ofe_exec_in->forceTuningUpdate != 0u);

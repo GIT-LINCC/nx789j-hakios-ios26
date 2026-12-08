@@ -149,6 +149,13 @@ typedef struct {
 	uint64_t dispatches_hdr_kernels;
 	uint64_t tflite_xnnpack_redirects;
 	uint64_t tflite_passthrough_calls;
+	/* Wave 18: physical backing & LRU slab-cache fragmentation telemetry (strictly additive) */
+	uint64_t svm_phys_live_bytes;
+	uint64_t svm_phys_peak_bytes;
+	uint64_t svm_cache_hits;
+	uint64_t svm_cache_misses;
+	uint64_t svm_cache_evictions;
+	uint64_t svm_cache_peak_bytes;
 } cam3ad_stock_opencl_stats_t;
 
 void   cam3ad_stock_opencl_get_stats(cam3ad_stock_opencl_stats_t *out_stats);

@@ -86,9 +86,11 @@ def gate1_static_and_hygiene() -> str:
         "SYSCTL_PROC(_hw, OID_AUTO, nx789j_cam_ois",
         "sysctl_nx789j_cam_ois",
         "char buf[1280];",
-        "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x ois_rec=%u/%u ois_srvoff=%u",
+        "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x ois_rec=%u/%u ois_srvoff=%u ois_rty=%u ois_dfr=%u",
         "nx_live_ois_wdog_service_locked",
         "nx_live_ois_center_safe_locked",
+        "nx_ois_fsm_wdog_due_burst",
+        "nx_ois_fsm_record_wdog_retry",
         "nx_ois_fsm_on_wdog_sample_ex",
         "nx_ois_fsm_on_recovery_result",
         "nx_ois_fsm_plan_servo_off",
@@ -117,7 +119,7 @@ def gate1_static_and_hygiene() -> str:
             "pd_en=1 pd_frames=250 pd_err=0 eep=0xf/0xf "
             f"live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held={3 if live_on else 0} "
             f"active={live_on} camcc={live_on}/{live_on} q=0 exp_delay=2 exp_w=42 exp_p=41 "
-            f"ois_en=1 ois_err=0 ois_fault=0 ois_ok=11 ois_cal=1 ois_last=1 ois_rb={ois_rb} ois_rec=1/1 ois_srvoff=1"
+            f"ois_en=1 ois_err=0 ois_fault=0 ois_ok=11 ois_cal=1 ois_last=1 ois_rb={ois_rb} ois_rec=1/1 ois_srvoff=1 ois_rty=2 ois_dfr=4"
         )
         parsed = vmod.parse_cam_stats(sample)
         assert parsed["present"] is True
@@ -675,6 +677,108 @@ test_2i_factory_servo_off_standby_zero_residual(void)
 	printf("  [C-PASS] 2I: Factory ServoOff (0x7011=0x0002) + Standby (0xD002=0x0000) zero-residual exit verified\n");
 }
 
+static void *
+tsan_w18_burst_reader(void *arg)
+{
+	struct nx_ois_fsm *fsm = (struct nx_ois_fsm *)arg;
+	uint64_t acc = 0ULL;
+	for (uint32_t i = 0u; i < 40000u; i++) {
+		acc += __atomic_load_n(&fsm->wdog_defer_total, __ATOMIC_RELAXED);
+		acc += __atomic_load_n(&fsm->wdog_retries, __ATOMIC_RELAXED);
+		acc += __atomic_load_n(&fsm->total_err, __ATOMIC_RELAXED);
+		acc += __atomic_load_n(&fsm->fault_latched, __ATOMIC_RELAXED);
+		acc += __atomic_load_n(&fsm->ok_checks, __ATOMIC_RELAXED);
+	}
+	return (void *)(uintptr_t)(acc & 1ULL);
+}
+
+static void
+test_2j_w18_burst_wdog_defer_and_retry(void)
+{
+	struct sim_dw9784 hw;
+	struct nx_ois_fsm fsm;
+	struct nx_ois_plan plan;
+
+	sim_hw_init(&hw);
+	nx_ois_fsm_init(&fsm, 1u);
+	nx_ois_fsm_on_stream_start(&fsm, 1u);
+	assert(nx_ois_fsm_plan_transition(&fsm, REDWOOD_CAM_OIS_STILL, true, &plan));
+	assert(sim_hw_exec_plan(&hw, &fsm, &plan, true, 0u));
+	assert(fsm.live_stat == NX_OIS_STAT_STILL && fsm.total_err == 0u && fsm.fault_latched == 0u);
+
+	/* 1. Continuous 5x shutter burst: repeated STILL mode writes are strict no-op (0 redundant I2C) */
+	uint64_t ok_before = fsm.ok_checks;
+	for (uint32_t s = 0u; s < 5u; s++) {
+		assert(nx_ois_fsm_plan_transition(&fsm, REDWOOD_CAM_OIS_STILL, false, &plan));
+		assert(plan.is_noop && plan.target_stat == NX_OIS_STAT_STILL);
+	}
+	assert(fsm.ok_checks == ok_before && hw.center_fallback_calls == 0u);
+
+	/* 2. Burst-busy VBI (HDR bracket exposure / VCM AF) defers healthy periodic probe up to 4 frames,
+	 *    then forces probe on frame 5 (zero starvation under continuous 60fps AF+AE sweeps!) */
+	uint64_t f = fsm.wdog_next_frame;
+	for (uint32_t d = 0u; d < NX_OIS_WDOG_MAX_BURST_DEFER; d++) {
+		assert(!nx_ois_fsm_wdog_due_burst(&fsm, f + d, 5000u, true));
+		assert(fsm.wdog_burst_defer == d + 1u);
+		assert(__atomic_load_n(&fsm.wdog_defer_total, __ATOMIC_RELAXED) == d + 1u);
+	}
+	/* 5th consecutive busy VBI MUST fire watchdog (anti-starvation bound) and reset wdog_burst_defer */
+	assert(nx_ois_fsm_wdog_due_burst(&fsm, f + NX_OIS_WDOG_MAX_BURST_DEFER, 5000u, true));
+	assert(fsm.wdog_burst_defer == 0u);
+
+	/* 3. Transient 1-read glitch recovered on bounded 500us retry -> ois_rty++, ois_err==0, ois_fault==0 */
+	nx_ois_fsm_record_wdog_retry(&fsm);
+	assert(__atomic_load_n(&fsm.wdog_retries, __ATOMIC_RELAXED) == 1u);
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_ON, true, NX_DW9784_OIS_STILL,
+	    f + NX_OIS_WDOG_MAX_BURST_DEFER) == NX_OIS_WDOG_ACT_NONE);
+	assert(fsm.total_err == 0u && fsm.fault_latched == 0u && fsm.live_stat == NX_OIS_STAT_STILL);
+
+	/* 4. Idle VBI immediately runs a 2-frame deferred probe with 0 extra wait */
+	uint64_t f2 = fsm.wdog_next_frame;
+	assert(!nx_ois_fsm_wdog_due_burst(&fsm, f2, 5000u, true));
+	assert(!nx_ois_fsm_wdog_due_burst(&fsm, f2 + 1u, 5000u, true));
+	assert(fsm.wdog_burst_defer == 2u);
+	assert(nx_ois_fsm_wdog_due_burst(&fsm, f2 + 2u, 5000u, false));
+	assert(fsm.wdog_burst_defer == 0u);
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_ON, true, NX_DW9784_OIS_STILL,
+	    f2 + 2u) == NX_OIS_WDOG_ACT_NONE);
+	assert(fsm.total_err == 0u && fsm.fault_latched == 0u);
+
+	/* 5. Active Strike 1/2 re-probe MUST NEVER be deferred even during burst_i2c_busy == true */
+	uint64_t f3 = fsm.wdog_next_frame;
+	assert(nx_ois_fsm_wdog_due_burst(&fsm, f3, 5000u, false));
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, false, 0xffffu, false, 0xffffu, f3) == NX_OIS_WDOG_ACT_NONE);
+	assert(fsm.consec_err == 1u);
+	uint32_t dfr_snap = __atomic_load_n(&fsm.wdog_defer_total, __ATOMIC_RELAXED);
+	assert(nx_ois_fsm_wdog_due_burst(&fsm, f3 + 1u, 5000u, true)); /* NOT deferred! */
+	assert(__atomic_load_n(&fsm.wdog_defer_total, __ATOMIC_RELAXED) == dfr_snap);
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_ON, false, 0xffffu, f3 + 1u) ==
+	    NX_OIS_WDOG_ACT_NONE);
+	assert(fsm.consec_err == 0u && fsm.fault_latched == 0u);
+
+	/* 6. TSan concurrent burst defer + retry + sysctl reader stress (0 data races) */
+	pthread_t rth;
+	assert(pthread_create(&rth, NULL, tsan_w18_burst_reader, &fsm) == 0);
+	uint64_t ft = fsm.wdog_next_frame;
+	for (uint32_t i = 0u; i < 2000u; i++) {
+		bool busy = ((i & 3u) != 3u);
+		if (nx_ois_fsm_wdog_due_burst(&fsm, ft, 5000u, busy)) {
+			if ((i & 7u) == 0u) nx_ois_fsm_record_wdog_retry(&fsm);
+			(void)nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_ON, true, NX_DW9784_OIS_STILL, ft);
+			ft = fsm.wdog_next_frame;
+		} else {
+			ft++;
+		}
+	}
+	void *ret = NULL;
+	assert(pthread_join(rth, &ret) == 0);
+	assert(fsm.fault_latched == 0u && fsm.live_stat == NX_OIS_STAT_STILL);
+	printf("  [C-PASS] 2J (Wave 18): 5x burst noop + bounded defer(max=%u) + non-defer strike + retry(ois_rty=%u ois_dfr=%u) + TSan 0-race\n",
+	    NX_OIS_WDOG_MAX_BURST_DEFER,
+	    __atomic_load_n(&fsm.wdog_retries, __ATOMIC_RELAXED),
+	    __atomic_load_n(&fsm.wdog_defer_total, __ATOMIC_RELAXED));
+}
+
 int
 main(void)
 {
@@ -687,6 +791,7 @@ main(void)
 	test_2g_tsan_concurrent_stats_and_sysctl();
 	test_2h_wdog_self_recovery_cooldown_and_budget();
 	test_2i_factory_servo_off_standby_zero_residual();
+	test_2j_w18_burst_wdog_defer_and_retry();
 	printf("GATE2_CAM_OIS_ALL_PASS\n");
 	return 0;
 }

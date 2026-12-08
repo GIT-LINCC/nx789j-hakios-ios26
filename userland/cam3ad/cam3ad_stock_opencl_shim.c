@@ -1535,9 +1535,10 @@ struct ocl_svm_rec {
 };
 
 struct ocl_svm_cache_slot {
-	void  *ptr;
-	size_t cap;
-	size_t align;
+	void    *ptr;
+	size_t   cap;
+	size_t   align;
+	uint64_t last_use_seq;
 };
 
 static pthread_mutex_t g_ocl_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -1545,19 +1546,34 @@ static struct ocl_mem_s *g_ocl_mems[OCL_MAX_MEMS];
 static struct ocl_svm_rec g_ocl_svms[OCL_MAX_SVMS];
 static struct ocl_svm_cache_slot g_ocl_svm_cache[OCL_SVM_CACHE_MAX];
 static uint64_t g_ocl_svm_cache_bytes = 0ULL;
+static uint64_t g_ocl_svm_cache_seq = 0ULL;
 static int      g_ocl_svm_cache_depth = 0;
 static uint64_t g_ocl_mem_limit_bytes = 0ULL;
 static cam3ad_stock_opencl_stats_t g_ocl_stats;
 
+static inline uint64_t
+ocl_phys_live_total_locked(void)
+{
+	const uint64_t svm_phys = (g_ocl_stats.svm_phys_live_bytes >= g_ocl_stats.svm_live_bytes)
+	    ? g_ocl_stats.svm_phys_live_bytes : g_ocl_stats.svm_live_bytes;
+	return svm_phys + g_ocl_stats.buf_live_bytes;
+}
+
 static int
-ocl_svm_cache_collect_evict_locked(uint64_t max_cache_bytes, void *evict_ptrs[OCL_SVM_CACHE_MAX])
+ocl_svm_cache_collect_evict_locked(uint64_t max_cache_bytes, bool count_eviction,
+                                   void *evict_ptrs[OCL_SVM_CACHE_MAX])
 {
 	int n_evict = 0;
-	while (g_ocl_svm_cache_bytes > max_cache_bytes) {
+	while (g_ocl_svm_cache_bytes > max_cache_bytes && n_evict < OCL_SVM_CACHE_MAX) {
 		int pick = -1;
+		uint64_t oldest_seq = UINT64_MAX;
 		size_t best_cap = 0u;
+		/* Evict strictly LRU (oldest last_use_seq; break ties by largest cap) to keep hot burst slabs warm */
 		for (int i = 0; i < OCL_SVM_CACHE_MAX; i++) {
-			if (g_ocl_svm_cache[i].ptr != NULL && g_ocl_svm_cache[i].cap >= best_cap) {
+			if (g_ocl_svm_cache[i].ptr == NULL) continue;
+			if (g_ocl_svm_cache[i].last_use_seq < oldest_seq ||
+			    (g_ocl_svm_cache[i].last_use_seq == oldest_seq && g_ocl_svm_cache[i].cap >= best_cap)) {
+				oldest_seq = g_ocl_svm_cache[i].last_use_seq;
 				best_cap = g_ocl_svm_cache[i].cap;
 				pick = i;
 			}
@@ -1569,6 +1585,10 @@ ocl_svm_cache_collect_evict_locked(uint64_t max_cache_bytes, void *evict_ptrs[OC
 		g_ocl_svm_cache[pick].ptr = NULL;
 		g_ocl_svm_cache[pick].cap = 0u;
 		g_ocl_svm_cache[pick].align = 0u;
+		g_ocl_svm_cache[pick].last_use_seq = 0ULL;
+		if (count_eviction) {
+			g_ocl_stats.svm_cache_evictions++;
+		}
 	}
 	return n_evict;
 }
@@ -1591,7 +1611,7 @@ ocl_svm_cache_scope_end(void)
 		g_ocl_svm_cache_depth--;
 	}
 	if (g_ocl_svm_cache_depth == 0) {
-		n_evict = ocl_svm_cache_collect_evict_locked(0ULL, evict_ptrs);
+		n_evict = ocl_svm_cache_collect_evict_locked(0ULL, false, evict_ptrs);
 	}
 	pthread_mutex_unlock(&g_ocl_mtx);
 	for (int i = 0; i < n_evict; i++) {
@@ -1617,7 +1637,7 @@ cam3ad_ocl_svm_cache_purge(void)
 	pthread_mutex_lock(&g_ocl_mtx);
 	if (g_ocl_svm_cache_depth == 0 && g_ocl_svm_cache_bytes > 0ULL) {
 		uint64_t before = g_ocl_svm_cache_bytes;
-		n_evict = ocl_svm_cache_collect_evict_locked(0ULL, evict_ptrs);
+		n_evict = ocl_svm_cache_collect_evict_locked(0ULL, false, evict_ptrs);
 		purged = (before >= g_ocl_svm_cache_bytes) ? (before - g_ocl_svm_cache_bytes) : before;
 	}
 	pthread_mutex_unlock(&g_ocl_mtx);
@@ -2021,11 +2041,11 @@ shim_clCreateBuffer(cl_context ctx, cl_mem_flags flags, size_t size, void *host_
 		int n_evict = 0;
 		pthread_mutex_lock(&g_ocl_mtx);
 		if (g_ocl_mem_limit_bytes > 0ULL) {
-			uint64_t total_live = g_ocl_stats.svm_live_bytes + g_ocl_stats.buf_live_bytes;
+			uint64_t total_phys = ocl_phys_live_total_locked();
 			uint64_t avail = ((uint64_t)size < g_ocl_mem_limit_bytes &&
-			                  total_live < g_ocl_mem_limit_bytes - (uint64_t)size)
-			    ? (g_ocl_mem_limit_bytes - (uint64_t)size - total_live) : 0ULL;
-			n_evict = ocl_svm_cache_collect_evict_locked(avail, evict_ptrs);
+			                  total_phys < g_ocl_mem_limit_bytes - (uint64_t)size)
+			    ? (g_ocl_mem_limit_bytes - (uint64_t)size - total_phys) : 0ULL;
+			n_evict = ocl_svm_cache_collect_evict_locked(avail, true, evict_ptrs);
 		}
 		bool ok_cap = ocl_mem_budget_try_reserve_locked(size, false);
 		pthread_mutex_unlock(&g_ocl_mtx);
@@ -2395,12 +2415,13 @@ shim_clSVMAlloc(cl_context ctx, cl_svm_mem_flags flags, size_t size, cl_uint ali
 	int n_evict = 0;
 
 	pthread_mutex_lock(&g_ocl_mtx);
+	const uint64_t phys_before = g_ocl_stats.svm_phys_live_bytes + g_ocl_stats.buf_live_bytes;
 	bool ok_cap = ocl_mem_budget_try_reserve_locked(alloc_sz, true);
 	if (!ok_cap) {
 		pthread_mutex_unlock(&g_ocl_mtx);
 		return NULL;
 	}
-	/* Job-scoped best-fit slab recycle (eliminates repeated 24 MiB mmap/page-fault churn!) */
+	/* Job-scoped best-fit slab recycle with physical-capacity Jetsam budget guard */
 	if (g_ocl_svm_cache_depth > 0 && alloc_sz >= OCL_SVM_CACHE_MIN_BYTES) {
 		int best_idx = -1;
 		size_t best_cap = SIZE_MAX;
@@ -2411,6 +2432,11 @@ shim_clSVMAlloc(cl_context ctx, cl_svm_mem_flags flags, size_t size, cl_uint ali
 			    g_ocl_svm_cache[i].cap >= alloc_sz &&
 			    g_ocl_svm_cache[i].cap <= max_cap &&
 			    g_ocl_svm_cache[i].cap < best_cap) {
+				if (g_ocl_mem_limit_bytes > 0ULL &&
+				    ((uint64_t)g_ocl_svm_cache[i].cap > g_ocl_mem_limit_bytes ||
+				     phys_before > g_ocl_mem_limit_bytes - (uint64_t)g_ocl_svm_cache[i].cap)) {
+					continue; /* do not let +25% recycled slack silently breach mem_limit */
+				}
 				best_cap = g_ocl_svm_cache[i].cap;
 				best_idx = i;
 			}
@@ -2421,17 +2447,25 @@ shim_clSVMAlloc(cl_context ctx, cl_svm_mem_flags flags, size_t size, cl_uint ali
 			phys_align = g_ocl_svm_cache[best_idx].align;
 			g_ocl_svm_cache_bytes = (g_ocl_svm_cache_bytes >= (uint64_t)phys_cap)
 			    ? (g_ocl_svm_cache_bytes - (uint64_t)phys_cap) : 0ULL;
-			g_ocl_svm_cache[best_idx].ptr   = NULL;
-			g_ocl_svm_cache[best_idx].cap   = 0u;
-			g_ocl_svm_cache[best_idx].align = 0u;
+			g_ocl_svm_cache[best_idx].ptr          = NULL;
+			g_ocl_svm_cache[best_idx].cap          = 0u;
+			g_ocl_svm_cache[best_idx].align        = 0u;
+			g_ocl_svm_cache[best_idx].last_use_seq = 0ULL;
+			g_ocl_stats.svm_cache_hits++;
+		} else {
+			g_ocl_stats.svm_cache_misses++;
 		}
 	}
+	g_ocl_stats.svm_phys_live_bytes += (uint64_t)phys_cap;
+	if (g_ocl_stats.svm_phys_live_bytes > g_ocl_stats.svm_phys_peak_bytes) {
+		g_ocl_stats.svm_phys_peak_bytes = g_ocl_stats.svm_phys_live_bytes;
+	}
 	/* Keep physical (live + cached) strictly within mem_limit before any fresh OS allocation */
-	if (p == NULL && g_ocl_mem_limit_bytes > 0ULL && g_ocl_svm_cache_bytes > 0ULL) {
-		uint64_t total_live = g_ocl_stats.svm_live_bytes + g_ocl_stats.buf_live_bytes;
-		uint64_t avail = (g_ocl_mem_limit_bytes > total_live)
-		    ? (g_ocl_mem_limit_bytes - total_live) : 0ULL;
-		n_evict = ocl_svm_cache_collect_evict_locked(avail, evict_ptrs);
+	if (g_ocl_mem_limit_bytes > 0ULL && g_ocl_svm_cache_bytes > 0ULL) {
+		uint64_t total_phys = ocl_phys_live_total_locked();
+		uint64_t avail = (g_ocl_mem_limit_bytes > total_phys)
+		    ? (g_ocl_mem_limit_bytes - total_phys) : 0ULL;
+		n_evict = ocl_svm_cache_collect_evict_locked(avail, true, evict_ptrs);
 	}
 	pthread_mutex_unlock(&g_ocl_mtx);
 
@@ -2441,6 +2475,8 @@ shim_clSVMAlloc(cl_context ctx, cl_svm_mem_flags flags, size_t size, cl_uint ali
 		if (posix_memalign(&p, align, alloc_sz) != 0 || p == NULL) {
 			pthread_mutex_lock(&g_ocl_mtx);
 			ocl_mem_budget_release_locked(alloc_sz, true);
+			g_ocl_stats.svm_phys_live_bytes = (g_ocl_stats.svm_phys_live_bytes >= (uint64_t)phys_cap)
+			    ? (g_ocl_stats.svm_phys_live_bytes - (uint64_t)phys_cap) : 0ULL;
 			pthread_mutex_unlock(&g_ocl_mtx);
 			return NULL;
 		}
@@ -2459,6 +2495,8 @@ shim_clSVMAlloc(cl_context ctx, cl_svm_mem_flags flags, size_t size, cl_uint ali
 	}
 	if (!tracked) {
 		ocl_mem_budget_release_locked(alloc_sz, true);
+		g_ocl_stats.svm_phys_live_bytes = (g_ocl_stats.svm_phys_live_bytes >= (uint64_t)phys_cap)
+		    ? (g_ocl_stats.svm_phys_live_bytes - (uint64_t)phys_cap) : 0ULL;
 		g_ocl_stats.mem_rejects_oom++;
 	}
 	pthread_mutex_unlock(&g_ocl_mtx);
@@ -2479,6 +2517,7 @@ shim_clSVMFree(cl_context ctx, void *svm_pointer)
 		size_t phys_align = 64u;
 		bool found = false;
 		bool cached = false;
+		bool already_cached = false;
 		void *evict_ptrs[OCL_SVM_CACHE_MAX];
 		int n_evict = 0;
 
@@ -2488,6 +2527,8 @@ shim_clSVMFree(cl_context ctx, void *svm_pointer)
 				ocl_mem_budget_release_locked(g_ocl_svms[i].size, true);
 				phys_cap   = g_ocl_svms[i].cap;
 				phys_align = g_ocl_svms[i].align;
+				g_ocl_stats.svm_phys_live_bytes = (g_ocl_stats.svm_phys_live_bytes >= (uint64_t)phys_cap)
+				    ? (g_ocl_stats.svm_phys_live_bytes - (uint64_t)phys_cap) : 0ULL;
 				g_ocl_svms[i].ptr   = NULL;
 				g_ocl_svms[i].size  = 0u;
 				g_ocl_svms[i].cap   = 0u;
@@ -2496,43 +2537,57 @@ shim_clSVMFree(cl_context ctx, void *svm_pointer)
 				break;
 			}
 		}
+		if (!found) {
+			/* Guard against double-free of a slab already sitting in the recycle cache */
+			for (int i = 0; i < OCL_SVM_CACHE_MAX; i++) {
+				if (g_ocl_svm_cache[i].ptr == svm_pointer) {
+					already_cached = true;
+					break;
+				}
+			}
+		}
 		if (found && g_ocl_svm_cache_depth > 0 && phys_cap >= OCL_SVM_CACHE_MIN_BYTES) {
 			uint64_t cap_budget = OCL_SVM_CACHE_DEFAULT_CAP;
 			if (g_ocl_mem_limit_bytes > 0ULL) {
-				uint64_t total_live = g_ocl_stats.svm_live_bytes + g_ocl_stats.buf_live_bytes;
-				uint64_t headroom = (g_ocl_mem_limit_bytes > total_live)
-				    ? (g_ocl_mem_limit_bytes - total_live) : 0ULL;
+				uint64_t total_phys = ocl_phys_live_total_locked();
+				uint64_t headroom = (g_ocl_mem_limit_bytes > total_phys)
+				    ? (g_ocl_mem_limit_bytes - total_phys) : 0ULL;
 				if (headroom < cap_budget) cap_budget = headroom;
 			}
 			if ((uint64_t)phys_cap <= cap_budget) {
 				if (g_ocl_svm_cache_bytes + (uint64_t)phys_cap > cap_budget) {
 					n_evict = ocl_svm_cache_collect_evict_locked(
-					    cap_budget - (uint64_t)phys_cap, evict_ptrs);
+					    cap_budget - (uint64_t)phys_cap, true, evict_ptrs);
 				}
 				int empty_idx = -1;
-				int smallest_idx = -1;
-				size_t smallest_cap = SIZE_MAX;
+				int oldest_idx = -1;
+				uint64_t oldest_seq = UINT64_MAX;
 				for (int i = 0; i < OCL_SVM_CACHE_MAX; i++) {
 					if (g_ocl_svm_cache[i].ptr == NULL) {
 						empty_idx = i;
 						break;
 					}
-					if (g_ocl_svm_cache[i].cap < smallest_cap) {
-						smallest_cap = g_ocl_svm_cache[i].cap;
-						smallest_idx = i;
+					if (g_ocl_svm_cache[i].last_use_seq < oldest_seq) {
+						oldest_seq = g_ocl_svm_cache[i].last_use_seq;
+						oldest_idx = i;
 					}
 				}
-				if (empty_idx < 0 && smallest_idx >= 0 && n_evict < OCL_SVM_CACHE_MAX) {
-					evict_ptrs[n_evict++] = g_ocl_svm_cache[smallest_idx].ptr;
-					g_ocl_svm_cache_bytes = (g_ocl_svm_cache_bytes >= (uint64_t)g_ocl_svm_cache[smallest_idx].cap)
-					    ? (g_ocl_svm_cache_bytes - (uint64_t)g_ocl_svm_cache[smallest_idx].cap) : 0ULL;
-					empty_idx = smallest_idx;
+				if (empty_idx < 0 && oldest_idx >= 0 && n_evict < OCL_SVM_CACHE_MAX) {
+					evict_ptrs[n_evict++] = g_ocl_svm_cache[oldest_idx].ptr;
+					g_ocl_svm_cache_bytes = (g_ocl_svm_cache_bytes >= (uint64_t)g_ocl_svm_cache[oldest_idx].cap)
+					    ? (g_ocl_svm_cache_bytes - (uint64_t)g_ocl_svm_cache[oldest_idx].cap) : 0ULL;
+					g_ocl_stats.svm_cache_evictions++;
+					empty_idx = oldest_idx;
 				}
 				if (empty_idx >= 0) {
-					g_ocl_svm_cache[empty_idx].ptr   = svm_pointer;
-					g_ocl_svm_cache[empty_idx].cap   = phys_cap;
-					g_ocl_svm_cache[empty_idx].align = phys_align;
+					g_ocl_svm_cache[empty_idx].ptr          = svm_pointer;
+					g_ocl_svm_cache[empty_idx].cap          = phys_cap;
+					g_ocl_svm_cache[empty_idx].align        = phys_align;
+					g_ocl_svm_cache[empty_idx].last_use_seq = ++g_ocl_svm_cache_seq;
 					g_ocl_svm_cache_bytes += (uint64_t)phys_cap;
+					if (g_ocl_svm_cache_bytes > g_ocl_stats.svm_cache_peak_bytes) {
+						g_ocl_stats.svm_cache_peak_bytes = g_ocl_svm_cache_bytes;
+					}
 					cached = true;
 				}
 			}
@@ -2540,7 +2595,7 @@ shim_clSVMFree(cl_context ctx, void *svm_pointer)
 		pthread_mutex_unlock(&g_ocl_mtx);
 
 		for (int i = 0; i < n_evict; i++) free(evict_ptrs[i]);
-		if (!cached) {
+		if (!cached && !already_cached) {
 			free(svm_pointer);
 		}
 		__atomic_add_fetch(&g_ocl_stats.svm_frees, 1u, __ATOMIC_RELAXED);
@@ -3563,6 +3618,12 @@ cam3ad_stock_opencl_get_stats(cam3ad_stock_opencl_stats_t *out_stats)
 	out_stats->buf_peak_bytes = g_ocl_stats.buf_peak_bytes;
 	out_stats->mem_limit_bytes = g_ocl_mem_limit_bytes;
 	out_stats->mem_rejects_oom = g_ocl_stats.mem_rejects_oom;
+	out_stats->svm_phys_live_bytes = g_ocl_stats.svm_phys_live_bytes;
+	out_stats->svm_phys_peak_bytes = g_ocl_stats.svm_phys_peak_bytes;
+	out_stats->svm_cache_hits = g_ocl_stats.svm_cache_hits;
+	out_stats->svm_cache_misses = g_ocl_stats.svm_cache_misses;
+	out_stats->svm_cache_evictions = g_ocl_stats.svm_cache_evictions;
+	out_stats->svm_cache_peak_bytes = g_ocl_stats.svm_cache_peak_bytes;
 	pthread_mutex_unlock(&g_ocl_mtx);
 	out_stats->svm_allocs = __atomic_load_n(&g_ocl_stats.svm_allocs, __ATOMIC_RELAXED);
 	out_stats->svm_frees = __atomic_load_n(&g_ocl_stats.svm_frees, __ATOMIC_RELAXED);
@@ -3584,6 +3645,11 @@ cam3ad_stock_opencl_reset_stats(void)
 	g_ocl_stats.svm_peak_bytes = g_ocl_stats.svm_live_bytes;
 	g_ocl_stats.buf_peak_bytes = g_ocl_stats.buf_live_bytes;
 	g_ocl_stats.mem_rejects_oom = 0ULL;
+	g_ocl_stats.svm_phys_peak_bytes = g_ocl_stats.svm_phys_live_bytes;
+	g_ocl_stats.svm_cache_hits = 0ULL;
+	g_ocl_stats.svm_cache_misses = 0ULL;
+	g_ocl_stats.svm_cache_evictions = 0ULL;
+	g_ocl_stats.svm_cache_peak_bytes = g_ocl_svm_cache_bytes;
 	pthread_mutex_unlock(&g_ocl_mtx);
 	__atomic_store_n(&g_ocl_stats.svm_allocs, 0u, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_ocl_stats.svm_frees, 0u, __ATOMIC_RELAXED);
@@ -3606,10 +3672,10 @@ cam3ad_stock_opencl_set_mem_limit(size_t max_bytes)
 	pthread_mutex_lock(&g_ocl_mtx);
 	g_ocl_mem_limit_bytes = (uint64_t)max_bytes;
 	if (g_ocl_mem_limit_bytes > 0ULL && g_ocl_svm_cache_bytes > 0ULL) {
-		uint64_t total_live = g_ocl_stats.svm_live_bytes + g_ocl_stats.buf_live_bytes;
-		uint64_t avail = (g_ocl_mem_limit_bytes > total_live)
-		    ? (g_ocl_mem_limit_bytes - total_live) : 0ULL;
-		n_evict = ocl_svm_cache_collect_evict_locked(avail, evict_ptrs);
+		uint64_t total_phys = ocl_phys_live_total_locked();
+		uint64_t avail = (g_ocl_mem_limit_bytes > total_phys)
+		    ? (g_ocl_mem_limit_bytes - total_phys) : 0ULL;
+		n_evict = ocl_svm_cache_collect_evict_locked(avail, true, evict_ptrs);
 	}
 	pthread_mutex_unlock(&g_ocl_mtx);
 	for (int i = 0; i < n_evict; i++) free(evict_ptrs[i]);

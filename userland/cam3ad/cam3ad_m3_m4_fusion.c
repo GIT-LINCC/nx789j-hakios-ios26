@@ -5135,6 +5135,8 @@ cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf,
 	const uint32_t resident_threads = cam3ad_ocl_job_pool_active_workers();
 	const uint64_t svm_cache_bytes = cam3ad_ocl_svm_cache_bytes();
 	const size_t ocl_kernels = cam3ad_stock_opencl_kernel_count();
+	cam3ad_stock_opencl_stats_t ocl_st;
+	cam3ad_stock_opencl_get_stats(&ocl_st);
 
 	int n = snprintf(out_buf, out_cap,
 	    "{\n"
@@ -5177,7 +5179,12 @@ cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf,
 	    "  \"stock_so_default\": true,\n"
 	    "  \"daemon_udc_frames\": %llu,\n"
 	    "  \"daemon_svm_peak_kb\": %u,\n"
-	    "  \"daemon_within_safe_jetsam\": %s\n"
+	    "  \"daemon_within_safe_jetsam\": %s,\n"
+	    "  \"svm_phys_live_bytes\": %llu,\n"
+	    "  \"svm_cache_hits\": %llu,\n"
+	    "  \"svm_cache_misses\": %llu,\n"
+	    "  \"svm_cache_evictions\": %llu,\n"
+	    "  \"svm_cache_peak_bytes\": %llu\n"
 	    "}\n",
 	    arch_str,
 	    neon_enabled ? "true" : "false",
@@ -5215,7 +5222,12 @@ cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf,
 	    snap->daemon_m3_status_ok ? snap->daemon_m3.svm_peak_kb : 0u,
 	    (snap->daemon_m3_status_ok &&
 	     snap->daemon_m3.cur_rss_kb <= CAM3AD_M3_JETSAM_SAFE_TARGET_MB * 1024u &&
-	     snap->daemon_m3.svm_live_kb == 0u) ? "true" : "false");
+	     snap->daemon_m3.svm_live_kb == 0u) ? "true" : "false",
+	    (unsigned long long)ocl_st.svm_phys_live_bytes,
+	    (unsigned long long)ocl_st.svm_cache_hits,
+	    (unsigned long long)ocl_st.svm_cache_misses,
+	    (unsigned long long)ocl_st.svm_cache_evictions,
+	    (unsigned long long)ocl_st.svm_cache_peak_bytes);
 	if (n < 0 || (size_t)n >= out_cap) return -2;
 	return n;
 }
