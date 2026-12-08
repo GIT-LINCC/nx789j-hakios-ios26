@@ -243,15 +243,22 @@ def test_static_redlines():
         "redwood_bt_bten_reset_pulse_ms_w23(",
         "redwood_bt_remaining_settle_ms_w23(",
         "redwood_bt_patch_batch_segs_w23(",
+        "redwood_bt_stage2_evt_hdr_valid_w24(",
+        "redwood_bt_remaining_deadline_ms_w24(",
+        "redwood_bt_hci_reset_timeout_ms_w24(",
+        "redwood_bt_hci_reset_backoff_ms_w24(",
+        "bt_hci_drain_quiet_w24(",
         "REDWOOD_BT_PERI_BAUD_SETTLE_MS",
         "REDWOOD_BT_POST_NVM_SETTLE_MS",
+        "REDWOOD_BT_POST_DLOG_QUIET_MS",
         "REDWOOD_BT_PATCH_BATCH_MAX_SEGS",
-        "bringup_ms=%u",
+        "bringup_ms=%u bphase=%u/%u/%u/%u s2r=%u",
         "bt: Stage 3 serving",
     ):
-        assert w21_tok in code_only, f"Wave-21/23 BT symbol missing: {w21_tok}"
+        assert w21_tok in code_only, f"Wave-21/23/24 BT symbol missing: {w21_tok}"
     assert "#define REDWOOD_BT_PERI_BAUD_SETTLE_MS  5u" in BT_C
-    assert "#define REDWOOD_BT_POST_NVM_SETTLE_MS   15u" in BT_C
+    assert "#define REDWOOD_BT_POST_NVM_SETTLE_MS   30u" in BT_C
+    assert "#define REDWOOD_BT_POST_DLOG_QUIET_MS   3u" in BT_C
     assert "#define REDWOOD_BT_PATCH_BATCH_MAX_SEGS 16u" in BT_C
     kconn_fn = strip_c_comments(extract_func(BT_C, "static errno_t\nbt_kctl_connect("))
     idx_h4_lock = kconn_fn.index("lck_mtx_lock(&g_h4_lock);")
@@ -1879,13 +1886,13 @@ int main(void) {
             assert(bluetool_should_sync_cfprefsd(true) == true);
             assert(bluetool_should_sync_cfprefsd(false) == false);
 
-            /* Wave-23 Handshake settle + 4-probe schedule preserves exact 560 ms worst-case ROM window
-             * while letting fast cold boot finish in 25 ms (probe 1 still hits at exact 60 ms mark!) */
-            assert(redwood_bt_handshake_settle_ms(0u) == 25u);
+            /* Wave-24 Handshake settle + 4-probe schedule preserves exact 560 ms worst-case ROM window
+             * while preventing early-ROM Probe 0 misses (40ms overlapped with ~15ms FAT16 mount) */
+            assert(redwood_bt_handshake_settle_ms(0u) == 40u);
             assert(redwood_bt_handshake_settle_ms(1u) == 20u);
             assert(redwood_bt_handshake_probe_count_w23(0u) == 4u);
             assert(redwood_bt_handshake_probe_count_w23(1u) == 1u);
-            assert(redwood_bt_handshake_probe_timeout_ms(0u, 0u) == 35u);
+            assert(redwood_bt_handshake_probe_timeout_ms(0u, 0u) == 50u);
             uint32_t win0 = redwood_bt_handshake_settle_ms(0u);
             for (unsigned p = 0u; p < redwood_bt_handshake_probe_count_w23(0u); p++) {
                 win0 += redwood_bt_handshake_probe_timeout_ms(0u, p);
@@ -1893,19 +1900,47 @@ int main(void) {
             assert(win0 == 560u);
             assert(redwood_bt_handshake_probe_timeout_ms(1u, 0u) == 300u);
 
-            /* Wave-23 cold BT_EN reset pulse + FAT-mount settle overlap + 16-seg pipelined rampatch TX */
+            /* Wave-23/24 cold BT_EN reset pulse + FAT-mount settle overlap + 16-seg pipelined rampatch TX */
             assert(redwood_bt_bten_reset_pulse_ms_w23(true)  == 10u);
             assert(redwood_bt_bten_reset_pulse_ms_w23(false) == 100u);
-            assert(redwood_bt_remaining_settle_ms_w23(25u, 0u)  == 25u);
-            assert(redwood_bt_remaining_settle_ms_w23(25u, 15u) == 10u);
-            assert(redwood_bt_remaining_settle_ms_w23(25u, 25u) == 0u);
-            assert(redwood_bt_remaining_settle_ms_w23(25u, 45u) == 0u);
+            assert(redwood_bt_remaining_settle_ms_w23(40u, 0u)  == 40u);
+            assert(redwood_bt_remaining_settle_ms_w23(40u, 15u) == 25u);
+            assert(redwood_bt_remaining_settle_ms_w23(40u, 40u) == 0u);
+            assert(redwood_bt_remaining_settle_ms_w23(40u, 65u) == 0u);
             assert(redwood_bt_patch_batch_segs_w23(3200000u, QCA_SKIP_EVT_VSE_CC) == 16u);
             assert(redwood_bt_patch_batch_segs_w23(921600u,  QCA_SKIP_EVT_VSE_CC) == 16u);
             assert(redwood_bt_patch_batch_segs_w23(115200u,  QCA_SKIP_EVT_VSE_CC) == 1u);
             assert(redwood_bt_patch_batch_segs_w23(3200000u, QCA_SKIP_EVT_NONE)   == 1u);
             assert(redwood_bt_patch_batch_segs_w23(3200000u, QCA_SKIP_EVT_VSE)    == 1u);
-            printf("[PASS] Wave-21/22/23 discovery dedup, 720us/1200us spin, 25ms+4probe(560ms), cold 10ms/warm 100ms BT_EN & 16-seg patch batch verified\n");
+
+            /* Wave-24 Stage-2 HCI header validator (rejects ev1=0x00/0x01 real-silicon desyncs!),
+             * shared overall command deadline math, and fast HCI_RESET timeout/backoff schedule */
+            assert( redwood_bt_stage2_evt_hdr_valid_w24(QCA_HCI_EVT_CMD_COMPLETE, 3u));
+            assert( redwood_bt_stage2_evt_hdr_valid_w24(QCA_HCI_EVT_CMD_COMPLETE, 4u));
+            assert(!redwood_bt_stage2_evt_hdr_valid_w24(QCA_HCI_EVT_CMD_COMPLETE, 2u));
+            assert( redwood_bt_stage2_evt_hdr_valid_w24(QCA_HCI_EVT_CMD_STATUS, 4u));
+            assert(!redwood_bt_stage2_evt_hdr_valid_w24(QCA_HCI_EVT_CMD_STATUS, 3u));
+            assert(!redwood_bt_stage2_evt_hdr_valid_w24(QCA_HCI_EVT_CMD_STATUS, 5u));
+            assert( redwood_bt_stage2_evt_hdr_valid_w24(QCA_HCI_EVT_HW_ERROR, 1u));
+            assert(!redwood_bt_stage2_evt_hdr_valid_w24(QCA_HCI_EVT_HW_ERROR, 0u));
+            assert(!redwood_bt_stage2_evt_hdr_valid_w24(QCA_HCI_EVT_HW_ERROR, 2u));
+            assert( redwood_bt_stage2_evt_hdr_valid_w24(QCA_HCI_EVT_LE_META, 1u));
+            assert( redwood_bt_stage2_evt_hdr_valid_w24(QCA_HCI_EVT_VENDOR, 1u));
+            assert(!redwood_bt_stage2_evt_hdr_valid_w24(QCA_HCI_EVT_VENDOR, 0u));
+            assert(!redwood_bt_stage2_evt_hdr_valid_w24(0x00u, 0x0cu)); /* wave6/15b/23b ev1=0 */
+            assert(!redwood_bt_stage2_evt_hdr_valid_w24(0x01u, 0x40u)); /* wave16/23/25 ev1=0x1 st=0x40 */
+            assert(!redwood_bt_stage2_evt_hdr_valid_w24(0x01u, 0x01u)); /* impossible in Stage 2 */
+            assert(!redwood_bt_stage2_evt_hdr_valid_w24(0x05u, 0x04u));
+            assert(redwood_bt_remaining_deadline_ms_w24(400000000ULL, 0ULL)         == 400u);
+            assert(redwood_bt_remaining_deadline_ms_w24(400000000ULL, 1ULL)         == 400u);
+            assert(redwood_bt_remaining_deadline_ms_w24(400000000ULL, 1000000ULL)   == 399u);
+            assert(redwood_bt_remaining_deadline_ms_w24(400000000ULL, 399999999ULL) == 1u);
+            assert(redwood_bt_remaining_deadline_ms_w24(400000000ULL, 400000000ULL) == 0u);
+            assert(redwood_bt_remaining_deadline_ms_w24(400000000ULL, 900000000ULL) == 0u);
+            assert(redwood_bt_hci_reset_timeout_ms_w24(0u) == 400u);
+            assert(redwood_bt_hci_reset_timeout_ms_w24(1u) == 1000u);
+            assert(redwood_bt_hci_reset_backoff_ms_w24()   == 50u);
+            printf("[PASS] Wave-21..24 dedup, spin, 40ms+4probe(560ms), 16-seg batch, Stage-2 hdr resync & deadline verified\n");
         }
     }
 
@@ -2046,6 +2081,9 @@ static bool mock_chip_accept_peri_baud = true;
 static bool mock_pending_peri_reply = false;
 static bool mock_chip_placeholder_mac = false;
 static uint32_t mock_fail_hci_reset_cnt = 0;
+static bool mock_inject_w24_reset_tail_glitch = false;
+static uint32_t mock_inject_w24_vse_burst_cnt = 0;
+static bool mock_inject_w24_post_dlog_vse = false;
 static uint8_t mock_chip_bdaddr_le[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0x12 };
 static bool mock_got_write_bdaddr = false;
 static uint8_t mock_acl_rx[2060];
@@ -2182,7 +2220,33 @@ static void mock_chip_handle_cmd(const uint8_t *p, uint32_t n) {
     } else if (op == 0xfc17) {
         uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x17, 0xfc, 0x00 };
         q_push(ev, sizeof(ev));
+        if (mock_inject_w24_post_dlog_vse) {
+            /* Simulate trailing unsolicited QCA boot/log VSE containing interior 0x04 0x01 ... 0x40 */
+            uint8_t vse[12] = { 0x04, 0xff, 0x09, 0x01, 0xaa, 0x04, 0x01, 0x40, 0x11, 0x22, 0x33, 0x40 };
+            q_push(vse, sizeof(vse));
+        }
     } else if (op == 0x0c03) {
+        if (mock_inject_w24_reset_tail_glitch) {
+            /* Exact v58-wave25 / wave15b / wave23b real-silicon repro:
+             *   IBS 0xFE + chopped tail bytes [0x04 0x01 0x40 ... 0x40] + [0x04 0x00 0x20 ... 0x0c]
+             *   + valid QCA VSE + real HCI_RESET Command Complete right behind them! */
+            uint8_t glitch[] = {
+                0xfe,
+                0x04, 0x01, 0x40, 0x11, 0x22, 0x33, 0x40,
+                0x04, 0x00, 0x20, 0xaa, 0xbb, 0x0c,
+                0x04, 0xff, 0x04, 0x01, 0x55, 0x66, 0x77,
+            };
+            q_push(glitch, sizeof(glitch));
+            mock_inject_w24_reset_tail_glitch = false;
+        }
+        if (mock_inject_w24_vse_burst_cnt > 0u) {
+            /* Simulate >32 QCA VSE burst (wave16/wave23 exhaustion repro) before HCI_RESET CC */
+            uint8_t vse_one[6] = { 0x04, 0xff, 0x03, 0x01, 0x02, 0x03 };
+            for (uint32_t k = 0u; k < mock_inject_w24_vse_burst_cnt; k++) {
+                q_push(vse_one, sizeof(vse_one));
+            }
+            mock_inject_w24_vse_burst_cnt = 0u;
+        }
         if (mock_fail_hci_reset_cnt > 0) {
             mock_fail_hci_reset_cnt--;
             uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x01 }; /* simulate transient warm-reboot error */
@@ -2625,13 +2689,14 @@ int main(void) {
     assert(g_bt.tx_fifo_depth == 48u && g_bt.rx_fifo_depth == 48u);
     assert(strcmp(g_bt.patch_name, "gngbtfw20.mbn") == 0 && g_bt.patch_bytes == sizeof(expected_mbn));
     assert(mock_patch_rx_len == sizeof(expected_mbn) && memcmp(mock_patch_rx, expected_mbn, sizeof(expected_mbn)) == 0);
-    /* Wave-23 fast cold bring-up assertions:
+    /* Wave-23/24 fast cold bring-up assertions:
      *   - 25 TLV segments (6000 B, m3 @ 3.2 Mbps) sent in just 3 pipelined GENI TX bursts (16 + 8 + 1)!
-     *   - Cold boot with BT_EN already physically LOW uses 10 ms pulse (not 100 ms), total sleep = 70 ms! */
+     *   - Cold boot with BT_EN already physically LOW uses 10 ms pulse + 40 ms overlapped settle + 30 ms post-NVM
+     *     (total fixed sleeps = 95 ms vs Wave-22 235 ms, quiescent RX drain replaces blind 5 ms mid-frame wipe!) */
     assert(mock_patch_segs == 25u && mock_patch_tx_calls == 3u);
-    assert(mock_sleep_ms_cnt == 6u && mock_sleep_ms_log[0] == 10u && mock_sleep_ms_log[1] == 25u &&
+    assert(mock_sleep_ms_cnt == 5u && mock_sleep_ms_log[0] == 10u && mock_sleep_ms_log[1] == 40u &&
            mock_sleep_ms_log[2] == 5u && mock_sleep_ms_log[3] == 10u &&
-           mock_sleep_ms_log[4] == 15u && mock_sleep_ms_log[5] == 5u);
+           mock_sleep_ms_log[4] == 30u);
     assert(g_bt_fat.ready == true); /* Overlapped FAT16 mount succeeded during handshake settle */
     assert(strcmp(g_bt.nvm_name, "gngbtnv20.b2a") == 0 && g_bt.nvm_bytes == sizeof(expected_nvm));
     assert(g_bt.nvm_info.patched_bdaddr_tag == true); /* Tag 2 BD_ADDR patched in RAM for HCI_Reset persistence */
@@ -3370,6 +3435,32 @@ int main(void) {
         printf("[PASS] Wave-20 Case 6f: dark ADV dedup + ring headroom SCO/CC guard + Inquiry/HWE scan cleanup verified\n");
     }
 
+    /* Case 6g (Wave-24): Exact v58-wave25 real-silicon repro (ev1=0x01 st=0x40 & ev1=0x00 st=0x0c/0x20
+     * mid-frame tail glitch + post-dlog VSE burst + 40-VSE storm > old 32 cap) -> HCI_RESET succeeds on TRY 1/2! */
+    {
+        char st_w24[1280];
+        uint32_t lost_before = g_bt.rx_lost;
+        mock_chip_is_peach = true;
+        mock_chip_ignore_fc48 = true;
+        mock_chip_accept_peri_baud = true;
+        mock_chip_board_id = 0x0000u;
+        mock_inject_w24_post_dlog_vse = true;
+        mock_inject_w24_reset_tail_glitch = true;
+        mock_inject_w24_vse_burst_cnt = 40u;
+        bt_stage2_worker((void *)(uintptr_t)REDWOOD_BT_CTL_UP_FAST, 0);
+        mock_inject_w24_post_dlog_vse = false;
+        assert(g_bt.state == REDWOOD_BT_STATE_READY && g_bt.last_err == 0);
+        assert(g_bt.baud_active == 3200000u && g_bt.hci_reset_ok == true);
+        assert(g_bt.s2_rx_resyncs >= 2u); /* Both bogus 0x04 0x01 0x40 and 0x04 0x00 0x20 rejected & resynced! */
+        assert(g_bt.rx_lost == lost_before && g_bt.shared_rails_touched == 0u);
+        assert(mock_patch_segs == 25u && mock_patch_tx_calls == 3u);
+        redwood_bt_format_stats(st_w24, sizeof(st_w24));
+        assert(strstr(st_w24, "bphase=") != NULL && strstr(st_w24, "s2r=") != NULL);
+        printf("W24_CASE6G_END\n");
+        printf("[PASS] Wave-24 Case 6g: ev1=0x1/st=0x40 + ev1=0x0/st=0x0c resync (s2r=%u) + 40-VSE burst + post-dlog quiet drain -> HCI_RESET try 1/2 PASS\n",
+            g_bt.s2_rx_resyncs);
+    }
+
     /* Case 7: IRQ-off / panic redwood_bt_quiesce() -> ZERO sleeps, ZERO blocking locks, serving=0, BT_EN=0 */
     int spmi_ops_before = mock_spmi_lock_ops;
     int mtx_ops_before = mock_mtx_lock_ops;
@@ -3465,6 +3556,11 @@ int main(void) {
     ):
         assert any(req_tok in ln for ln in cold_bt_lines), f"Wave-21 missing critical boot line '{req_tok}'"
     assert "bringup_ms=" in c2py["C2PY_BT_STATS_A2DP"], f"Missing bringup_ms telemetry: {c2py['C2PY_BT_STATS_A2DP']}"
+    assert "bphase=" in c2py["C2PY_BT_STATS_A2DP"] and "s2r=" in c2py["C2PY_BT_STATS_A2DP"]
+    # Wave-24: Case 6g (ev1=0x1 st=0x40 tail glitch + 40-VSE storm + post-dlog VSE) MUST pass on HCI_RESET try 1/2!
+    assert "W24_CASE6G_END" in out_txt
+    w24_section = out_txt.split("Wave-20 Case 6f:", 1)[1].split("W24_CASE6G_END", 1)[0]
+    assert "HCI_RESET try 1/2 failed" not in w24_section, f"Wave-24 Case 6g must NOT retry HCI_RESET!\n{w24_section}"
     print(f"[PASS] Wave-21 quiet-boot gate: cold_boot={len(cold_bt_lines)} bt: lines (<=6), boot+scan+burst={len(boot_scan_bt_lines)} bt: lines (<20)")
     # Feed captured kernel C BT COM6 log (stripped of intentional Case 3e HW Error) straight into verifier --serial-log
     clean_bt_com6 = "\n".join(
