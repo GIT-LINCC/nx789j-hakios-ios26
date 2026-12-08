@@ -547,7 +547,8 @@ static volatile int      g_gov_eff = 1;            /* 0=v27 legacy, 1=v28/v54 ba
 static volatile int      g_gpu_bright_slumber = 2; /* 0=off, 1=idle_bw only, 2=idle_bw+IFPC slumber (v54 default) */
 static volatile int      g_batt_therm_en = 1;      /* 0=off, 1=closed-loop battery/chassis thermal guard (v54 default) */
 static volatile int32_t  g_batt_temp_dc = -2730;   /* ADSP battmgr raw_batt_deci_c (-2730 until ready) */
-static volatile uint32_t g_batt_therm_lvl;         /* 0=normal, 1=warm(>=39C), 2=hot(>=41.5C), 3=crit(>=44.5C) */
+static volatile int32_t  g_batt_cap_c = -273;      /* iOS battmgr_tempcap-clamped batt_c (-273 until ready) */
+static volatile uint32_t g_batt_therm_lvl;         /* 0=normal, 1=warm(>=41.5C NX789J), 2=hot(>=43.5C), 3=crit(>=45.5C) */
 static volatile uint64_t g_stat_gpu_bright_slumbers;
 static volatile bool     g_gov_running;
 static uint32_t          g_gov_wake_event;
@@ -3064,6 +3065,198 @@ dada_cpu_burst_floor_khz_w23e(int eff_mode, int profile, uint32_t domain, uint32
 }
 /* ---- End pure v58-w23e post-tap & Ring-1 GPU-burst CPU floor helpers ---------------------------- */
 
+/* ---- Pure v58-w30 NX789J battery thermal calibration, w23e burst guard & bright CL5 inhibit helpers (host-testable, FP_ARITH=0) ---- */
+/*
+ * Root-cause evidence from v58-wave6..wave23e live silicon & redwood_adsp.c:
+ *   - ADSP qcom_battmgr (BATT_TEMP - 1 = 12) reports real uncapped battery temperature in raw_batt_deci_c
+ *     (30.0..40.0 C across cool..USB-HDR loads), while redwood_adsp.c deliberately caps the copy sent to
+ *     iOS (kern.redwood.battery_temperature_c / hw.nx789j_fan_stats:batt_c) at battmgr_tempcap=35 C so
+ *     iOS thermalmonitord will not dim the display.
+ *   - On NX789J (dual-cell 2S 7050 mAh Li-Po on USB), 39.0..40.0 C is normal operating temperature, yet
+ *     v54/v56 batt_therm tripped L1 at 39.0 C (even during 56.2 C cold boot!), capping CPU to 2400/2438 MHz,
+ *     GPU to 734 MHz, touch boost to 180 ms, and raising iOS tpress=1 prematurely.
+ *   - Wave-30 calibrates NX789J thresholds (L1 41.5/42.5/43.0 C, L2 43.5/44.5/45.0 C, L3 45.5/45.5/46.0 C
+ *     with 2.0 C hysteresis + 2-sample step-up glitch filter + cold-boot L1 bypass <43.5 C), shifts passive
+ *     knee warm_passive to >=40.5 C, protects active w23e foreground bursts from <78 C steady soft-caps,
+ *     and extends bright Prime CL5 inhibit to cover moderate GPU+Prime UI bursts (zero dark/quiet impact).
+ */
+#define DADA_BATT_THERM_CONFIRM_W30         2u      /* 2 consecutive 500 ms samples (1.0 s) for L1/L2 step-up */
+#define DADA_BATT_KNEE_WARM_DC_W30          405     /* 40.5 C passive knee threshold on NX789J 2S pack */
+#define DADA_SOFT_CAP_BURST_CEIL_DC_W30     780     /* 78.0 C ceiling where w29 soft-cap overrides w23e burst */
+#define DADA_CL5_INH_W30_PRIME_GPU_EMA      150u    /* >=15% Prime + >=10% GPU active UI burst -> inhibit bright CL5 */
+#define DADA_CL5_INH_W30_GPU_EMA            100u
+#define DADA_CL5_INH_W30_PERF_EMA           400u    /* >=40% Perf + >=12% Prime multi-core UI decode -> inhibit bright CL5 */
+#define DADA_CL5_INH_W30_PRIME_MID_EMA      120u
+
+struct dada_batt_therm_state_w30 {
+	uint8_t up_streak;
+	uint8_t pending_lvl;
+};
+
+static inline int32_t
+dada_batt_temp_select_w30(int32_t raw_deci_c, int32_t cap_c)
+{
+	if (raw_deci_c > -2000 && raw_deci_c < 1000) {
+		return raw_deci_c;
+	}
+	if (cap_c > -200 && cap_c < 100) {
+		return cap_c * 10;
+	}
+	return -2730;
+}
+
+static inline int32_t
+dada_batt_dc_for_knee_w30(int32_t batt_dc)
+{
+	if (batt_dc <= -2000 || batt_dc > 1000) {
+		return batt_dc;
+	}
+	if (batt_dc < DADA_BATT_KNEE_WARM_DC_W30) {
+		return (batt_dc >= 375) ? 374 : batt_dc;
+	}
+	return batt_dc;
+}
+
+static inline uint32_t
+dada_batt_therm_next_level_w30(struct dada_batt_therm_state_w30 *st, bool enabled, int profile,
+    int fan_duty, int32_t batt_dc, uint32_t uptime_s, uint32_t prev_lvl)
+{
+	if (!enabled || batt_dc <= -2000 || batt_dc > 1000) {
+		if (st != NULL) {
+			st->up_streak = 0u;
+			st->pending_lvl = 0u;
+		}
+		return 0u;
+	}
+	if (prev_lvl > 3u) {
+		prev_lvl = 3u;
+	}
+	int32_t l1_up, l1_dn, l2_up, l2_dn, l3_up, l3_dn;
+	if (profile == 2 || fan_duty >= 80) {
+		l1_up = 430; l1_dn = 410;
+		l2_up = 450; l2_dn = 430;
+		l3_up = 460; l3_dn = 440;
+	} else if (fan_duty >= 40) {
+		l1_up = 425; l1_dn = 405;
+		l2_up = 445; l2_dn = 425;
+		l3_up = 455; l3_dn = 435;
+	} else {
+		l1_up = 415; l1_dn = 395;
+		l2_up = 435; l2_dn = 415;
+		l3_up = 455; l3_dn = 435;
+	}
+
+	uint32_t target = prev_lvl;
+	if (batt_dc >= l3_up) {
+		target = 3u;
+	} else if (batt_dc >= l2_up && target < 2u) {
+		target = 2u;
+	} else if (batt_dc >= l1_up && target < 1u) {
+		target = 1u;
+	}
+	if (target == 3u && batt_dc <= l3_dn) {
+		target = 2u;
+	}
+	if (target == 2u && batt_dc <= l2_dn) {
+		target = 1u;
+	}
+	if (target == 1u && batt_dc <= l1_dn) {
+		target = 0u;
+	}
+	/* During 45 s cold-boot window, do not trip mild L1 below L2 so warm USB boots keep Wave-29 boost. */
+	if (uptime_s < DADA_BOOT_THERM_WINDOW_S_W25 && prev_lvl == 0u && target == 1u) {
+		target = 0u;
+	}
+	/* Emergency L3 commits immediately; L1/L2 step-up requires 2 consecutive samples (1.0 s glitch filter). */
+	if (target > prev_lvl && target < 3u && st != NULL) {
+		if (st->pending_lvl == (uint8_t)target) {
+			if (st->up_streak < 255u) {
+				st->up_streak++;
+			}
+		} else {
+			st->pending_lvl = (uint8_t)target;
+			st->up_streak = 1u;
+		}
+		if (st->up_streak < DADA_BATT_THERM_CONFIRM_W30) {
+			return prev_lvl;
+		}
+		st->up_streak = 0u;
+		st->pending_lvl = 0u;
+		return target;
+	}
+	if (st != NULL) {
+		st->up_streak = 0u;
+		st->pending_lvl = 0u;
+	}
+	return target;
+}
+
+static inline void
+dada_batt_therm_caps_w30(uint32_t batt_lvl, int profile, int fan_duty, struct dada_batt_therm_caps *out)
+{
+	dada_batt_therm_caps_v56(batt_lvl, profile, fan_duty, out);
+	if (batt_lvl == 1u) {
+		if (profile == 2 || fan_duty >= 80) {
+			out->perf_max_khz = 2745600u;
+			out->prime_max_khz = 3072000u;
+			out->gpu_max_idx = 11u; /* 900 MHz gaming/high-fan mild headroom */
+		} else if (fan_duty >= 40) {
+			out->perf_max_khz = 2745600u;
+			out->prime_max_khz = 2880000u;
+			out->gpu_max_idx = 10u; /* 832 MHz mid-fan mild headroom */
+		} else {
+			out->perf_max_khz = 2572800u;
+			out->prime_max_khz = 2668800u;
+			out->gpu_max_idx = 10u; /* 832 MHz passive mild headroom (vs 734 MHz v54) */
+		}
+		out->touch_cap = 1u;
+	}
+}
+
+static inline uint32_t
+dada_soft_cap_touch_stage_w30(uint32_t touch_stage, uint64_t burst_floor_khz,
+    int32_t soc_temp_dc, int32_t dom_temp_dc)
+{
+	if (touch_stage != 0u || burst_floor_khz == 0ull) {
+		return touch_stage;
+	}
+	int32_t eff_dc = -2730;
+	if (soc_temp_dc > -2000 && soc_temp_dc < 1500) {
+		eff_dc = soc_temp_dc;
+	}
+	if (dom_temp_dc > -2000 && dom_temp_dc < 1500 && dom_temp_dc > eff_dc) {
+		eff_dc = dom_temp_dc;
+	}
+	if (eff_dc >= DADA_SOFT_CAP_BURST_CEIL_DC_W30) {
+		return 0u;
+	}
+	return 1u;
+}
+
+static inline bool
+dada_bright_cl5_inhibit_ext_w30(struct dada_bright_cl5_inhibit_w24 *st, bool enabled, bool panel_dark,
+    uint32_t perf_ema, uint32_t prime_ema, uint32_t gpu_ema,
+    uint64_t touch_since_ns, uint64_t gburst_since_ns)
+{
+	if (st == NULL) {
+		return false;
+	}
+	if (!enabled || panel_dark) {
+		return st->active != 0u;
+	}
+	bool fg_burst = (touch_since_ns < DADA_POST_TAP_CPU_WIN_NS_W23E) ||
+	    (gburst_since_ns < DADA_GPU_BURST_CPU_WIN_NS_W23E) ||
+	    (prime_ema >= DADA_CL5_INH_W30_PRIME_GPU_EMA && gpu_ema >= DADA_CL5_INH_W30_GPU_EMA) ||
+	    (perf_ema >= DADA_CL5_INH_W30_PERF_EMA && prime_ema >= DADA_CL5_INH_W30_PRIME_MID_EMA);
+	if (fg_burst) {
+		st->hold_ms = DADA_CL5_INH_HOLD_MS_W24;
+		st->active = 1u;
+		return true;
+	}
+	return st->active != 0u;
+}
+/* ---- End pure v58-w30 NX789J battery thermal calibration, w23e burst guard & bright CL5 inhibit helpers ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -3119,6 +3312,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t ddr_dark_ib = nx789j ? NX789J_DDR_DEF_DARK_IB : 0x400u;
 	uint32_t ddr_acv_dark = 1, ddr_quiet = 0, gov_log = 0;
 	uint32_t dark_ticks = 0, dark_gpu_idle_ticks = 0, bright_gpu_idle_ticks = 0, cur_ddr_ib = 0, batt_therm_lvl = 0;
+	struct dada_batt_therm_state_w30 batt_therm_st = { 0, 0 };
 	uint32_t wake_grace_ticks = 0u, gov_log_emits = 0u;
 	int32_t last_log_temp = INT32_MIN, last_log_gpu_temp = INT32_MIN;
 	bool last_log_dark = false, last_log_acv = false;
@@ -3458,29 +3652,31 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			}
 			/* Battery / chassis closed-loop thermal state (sampled every 500 ms bright / every deep tick) */
 			if (ticks % 25 == 0 || sleep_ms >= 1000u) {
-				int32_t cur_batt_dc = -2730;
+				int32_t cap_c = (redwood_battery_temperature != NULL) ? redwood_battery_temperature() : -273;
 				struct hakios_battmgr_telem btelem;
 				bzero(&btelem, sizeof(btelem));
 				btelem.raw_batt_deci_c = -2730;
 				hakios_battmgr_telemetry(&btelem);
-				if (btelem.raw_batt_deci_c > -2000 && btelem.raw_batt_deci_c < 1000) {
-					cur_batt_dc = btelem.raw_batt_deci_c;
-				}
-				if (cur_batt_dc <= -2000 && redwood_battery_temperature != NULL) {
-					int tc = redwood_battery_temperature();
-					if (tc > -200 && tc < 100) {
-						cur_batt_dc = (int32_t)tc * 10;
-					}
-				}
+				int32_t cur_batt_dc = dada_batt_temp_select_w30(btelem.raw_batt_deci_c, cap_c);
 				batt_dc = cur_batt_dc;
 				g_batt_temp_dc = cur_batt_dc;
+				g_batt_cap_c = cap_c;
+				uint32_t therm_uptime_s = 0u;
+				if (now >= gov_t0) {
+					uint64_t up_ns = 0ull;
+					absolutetime_to_nanoseconds(now - gov_t0, &up_ns);
+					therm_uptime_s = (uint32_t)MIN(up_ns / NSEC_PER_SEC, 0xffffffffull);
+				}
 				int fan_duty = (redwood_rm_fan_active_duty != NULL) ? redwood_rm_fan_active_duty() : 0;
-				uint32_t next_blvl = dada_batt_therm_next_level_v56(g_batt_therm_en != 0,
-				    g_cpu_profile, fan_duty, batt_dc, batt_therm_lvl);
+				uint32_t next_blvl = nx789j
+				    ? dada_batt_therm_next_level_w30(&batt_therm_st, g_batt_therm_en != 0,
+				          g_cpu_profile, fan_duty, batt_dc, therm_uptime_s, batt_therm_lvl)
+				    : dada_batt_therm_next_level_v56(g_batt_therm_en != 0,
+				          g_cpu_profile, fan_duty, batt_dc, batt_therm_lvl);
 				if (next_blvl != batt_therm_lvl) {
-					say("the governor: batt_therm L%u -> L%u (batt=%d.%d C profile=%d fan=%d%%)\n",
+					say("the governor: batt_therm L%u -> L%u (batt=%d.%d C iOS_cap=%d C profile=%d fan=%d%%)\n",
 					    batt_therm_lvl, next_blvl, batt_dc / 10,
-					    (batt_dc < 0 ? -batt_dc : batt_dc) % 10, g_cpu_profile, fan_duty);
+					    (batt_dc < 0 ? -batt_dc : batt_dc) % 10, cap_c, g_cpu_profile, fan_duty);
 					batt_therm_lvl = next_blvl;
 				}
 				g_batt_therm_lvl = batt_therm_lvl;
@@ -3517,8 +3713,13 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		}
 		int fan_duty_now = (redwood_rm_fan_active_duty != NULL) ? redwood_rm_fan_active_duty() : 0;
 		struct dada_batt_therm_caps bcaps;
-		dada_batt_therm_caps_v56(g_batt_therm_en != 0 ? batt_therm_lvl : 0u,
-		    g_cpu_profile, fan_duty_now, &bcaps);
+		if (nx789j) {
+			dada_batt_therm_caps_w30(g_batt_therm_en != 0 ? batt_therm_lvl : 0u,
+			    g_cpu_profile, fan_duty_now, &bcaps);
+		} else {
+			dada_batt_therm_caps_v56(g_batt_therm_en != 0 ? batt_therm_lvl : 0u,
+			    g_cpu_profile, fan_duty_now, &bcaps);
+		}
 		uint32_t touch_stage = 0u;
 		uint64_t touch_since_ns = UINT64_MAX;
 		uint64_t gburst_since_ns = UINT64_MAX;
@@ -3606,12 +3807,13 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				cpu_demand_khz[d] = dada_cpu_demand_ema_v56(cpu_demand_khz[d],
 				    dom[d].khz[level[d]], eff_busy, window_ms);
 			}
-			uint32_t knee_khz = dada_cpu_knee_khz_v56(eff_mode, d, batt_dc, fan_duty_now);
+			int32_t knee_batt_dc = nx789j ? dada_batt_dc_for_knee_w30(batt_dc) : batt_dc;
+			uint32_t knee_khz = dada_cpu_knee_khz_v56(eff_mode, d, knee_batt_dc, fan_duty_now);
 			uint32_t down_hyst = dada_cpu_down_hyst_v56(eff_mode, panel_dark, touch_stage,
 			    dom[d].khz[level[d]], knee_khz, eff_busy, window_ms);
 			uint64_t want_khz = dada_cpu_target_khz_v56(eff_mode, g_cpu_profile, d,
 			    dom[d].khz[level[d]], eff_busy, cpu_ema[d], cpu_demand_khz[d], busy_sum[d],
-			    panel_dark, touch_stage, batt_dc, fan_duty_now);
+			    panel_dark, touch_stage, knee_batt_dc, fan_duty_now);
 			uint64_t burst_floor_khz = dada_cpu_burst_floor_khz_w23e(eff_mode, g_cpu_profile, d,
 			    eff_busy, knee_khz, panel_dark, g_batt_therm_en != 0 ? batt_therm_lvl : 0u,
 			    touch_since_ns, gburst_since_ns);
@@ -3654,8 +3856,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			if (d <= 1u) {
 				uint32_t knee_lvl = dada_cpu_level_for_max_khz(dom[d].khz, dom[d].levels,
 				    dom[d].top_sustained, knee_khz);
+				uint32_t soft_touch = dada_soft_cap_touch_stage_w30(touch_stage, burst_floor_khz,
+				    temp, dom_temp[d]);
 				uint32_t capped = dada_cpu_thermal_soft_cap_lvl_w29(eff_mode, g_cpu_profile, d,
-				    panel_dark, touch_stage, gov_uptime_s, temp, dom_temp[d], fan_duty_now,
+				    panel_dark, soft_touch, gov_uptime_s, temp, dom_temp[d], fan_duty_now,
 				    want, knee_lvl, eff_cap[d], dom[d].khz);
 				if (capped < want) {
 					want = capped;
@@ -3712,6 +3916,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				uint32_t p1_sum = domains > 1 ? busy_sum[1] : 0u;
 				bool inh = dada_bright_cl5_inhibit_update_w24(&cl5_inh, g_cl5_backoff_en != 0,
 				    panel_dark, short_sample ? 0u : window_ms, p1_ema, p1_sum, p0_ema);
+				inh = dada_bright_cl5_inhibit_ext_w30(&cl5_inh, g_cl5_backoff_en != 0,
+				    panel_dark, p0_ema, p1_ema, gpu_ema, touch_since_ns, gburst_since_ns);
 				g_stat_cl5_busy_inh = inh ? 1u : 0u;
 				if (hakios_psci_set_bright_cl5_inhibit != NULL) {
 					hakios_psci_set_bright_cl5_inhibit(inh);
@@ -4123,7 +4329,7 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	extern int hakios_prime_bias_get(void) __attribute__((weak));
 	extern uint64_t hakios_prime_cpu_mask(void) __attribute__((weak));
 	extern void hakios_prime_sched_stats(uint64_t *to_prime, uint64_t *to_perf, uint64_t *hint_migr) __attribute__((weak));
-	char buf[896];
+	char buf[1024];
 	uint64_t c4 = 0, cl5 = 0, perr = 0;
 	uint64_t cl5_c0 = 0, cl5_c1 = 0, cl5_den = 0;
 	uint32_t osi_on = 0, c0_m = 0, c0_fb = 0;
@@ -4204,13 +4410,18 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	if (len > 0 && (size_t)len < sizeof(buf) - 1u) {
 		extern uint64_t psci_smp_cl5_busy_skips(void) __attribute__((weak));
 		extern void psci_smp_w27_stats(uint64_t *c0_den, uint64_t *c1_den, uint64_t *mb_skips) __attribute__((weak));
+		extern void psci_smp_w23_stats(uint64_t *short_c4_kept, uint64_t *sib_skips, uint64_t *cool_blocks) __attribute__((weak));
 		uint64_t cl5_bsk = (psci_smp_cl5_busy_skips != NULL) ? psci_smp_cl5_busy_skips() : 0ull;
 		uint64_t cl5_d0 = 0ull, cl5_d1 = 0ull, cl5_mb = 0ull;
+		uint64_t cl5_sh = 0ull, cl5_sib = 0ull, cl5_cb = 0ull;
 		if (psci_smp_w27_stats != NULL) {
 			psci_smp_w27_stats(&cl5_d0, &cl5_d1, &cl5_mb);
 		}
+		if (psci_smp_w23_stats != NULL) {
+			psci_smp_w23_stats(&cl5_sh, &cl5_sib, &cl5_cb);
+		}
 		int extra4 = snprintf(buf + len, sizeof(buf) - (size_t)len,
-		    " cl5_bo=%u/%llu td_ign=%llu cl5_inh=%u/%llu pr_damp=%llu dcl5_inh=%u/%llu tpress=%d bcap=%llu ddr_st=%llu cl5_d01=%llu/%llu cl5_mb=%llu",
+		    " cl5_bo=%u/%llu td_ign=%llu cl5_inh=%u/%llu pr_damp=%llu dcl5_inh=%u/%llu tpress=%d bcap=%llu ddr_st=%llu cl5_d01=%llu/%llu cl5_mb=%llu batt_cap=%d cl5_sib=%llu cl5_sh=%llu",
 		    g_stat_cl5_backoff_lvl,
 		    (unsigned long long)__atomic_load_n(&g_stat_cl5_backoff_trips, __ATOMIC_RELAXED),
 		    (unsigned long long)__atomic_load_n(&g_stat_touch_dark_ignored, __ATOMIC_RELAXED),
@@ -4221,7 +4432,8 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 		    g_thermal_pressure,
 		    (unsigned long long)__atomic_load_n(&g_stat_boot_therm_caps, __ATOMIC_RELAXED),
 		    (unsigned long long)__atomic_load_n(&g_stat_ddr_steps, __ATOMIC_RELAXED),
-		    (unsigned long long)cl5_d0, (unsigned long long)cl5_d1, (unsigned long long)cl5_mb);
+		    (unsigned long long)cl5_d0, (unsigned long long)cl5_d1, (unsigned long long)cl5_mb,
+		    (int)g_batt_cap_c, (unsigned long long)cl5_sib, (unsigned long long)cl5_sh);
 		if (extra4 > 0) {
 			len += extra4;
 		}
