@@ -2633,6 +2633,27 @@ dada_gpu_classify_submit_ticks(uint64_t ticks, uint32_t ring_idx, bool preempted
 	}
 	return 0u;
 }
+
+/* Pure-integer heavy Ring-1 preempted compute floor helper (host-testable, FP_ARITH=0):
+ * - Keeps busy_ticks == 0 (never double-counts Ring-0 work in between) and returns 0 during dark
+ *   screen, short Ring-1 spans (< 20 ms = 384,000 ticks @ 19.2 MHz, i.e., <= 2.4 VSync frames), or
+ *   > 500 ms (9,600,000 ticks) corrupted/cross-slumber spans.
+ * - Unblocks genuine sustained foreground Ring-1 compute bursts (e.g. ImageIO HDR GainMap / CoreImage
+ *   >= 20 ms mid / >= 40 ms heavy) from staying trapped at 342 MHz when preempted by 120 Hz Ring-0. */
+static inline uint32_t
+dada_gpu_r1_preempt_floor_tier(uint64_t ticks, uint32_t ring_idx, bool preempted, bool panel_dark)
+{
+	if (panel_dark || ring_idx == 0u || !preempted) {
+		return 0u;
+	}
+	if (ticks < 384000ull || ticks > 9600000ull) {
+		return 0u;
+	}
+	if (ticks >= 768000ull) {
+		return 2u;
+	}
+	return 1u;
+}
 static struct {
 	int32_t pid;
 	uint32_t count;
@@ -2683,7 +2704,12 @@ time_taken(uint64_t ticks, uint32_t which, int32_t pid, uint32_t ring_idx, bool 
 	static const uint32_t under[6] = { 1920, 4800, 9600, 19200, 38400, 76800 };
 	unsigned by = 0;
 	uint64_t eff_ticks = 0ull;
-	uint32_t floor_tier = dada_gpu_classify_submit_ticks(ticks, ring_idx, preempted, gpu_panel_is_dark(), &eff_ticks);
+	bool panel_dark = gpu_panel_is_dark();
+	uint32_t floor_tier = dada_gpu_classify_submit_ticks(ticks, ring_idx, preempted, panel_dark, &eff_ticks);
+	uint32_t r1_floor = dada_gpu_r1_preempt_floor_tier(ticks, ring_idx, preempted, panel_dark);
+	if (r1_floor > floor_tier) {
+		floor_tier = r1_floor;
+	}
 
 	if (gpu_log) {
 		redwood_tl("tl: q %u took %llu\n", which, ticks * 10 / 192);

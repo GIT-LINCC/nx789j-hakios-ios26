@@ -154,6 +154,7 @@ def test_static_invariants() -> None:
     # FP_ARITH=0 lexical check on all 3 new pure helpers
     for marker in (
         "\nstatic inline uint32_t\ndada_gpu_classify_submit_ticks(",
+        "\nstatic inline uint32_t\ndada_gpu_r1_preempt_floor_tier(",
         "\nstatic inline uint32_t\ndada_gpu_preempt_idle_wait_ms(",
         "\nstatic inline uint32_t\ndada_gpu_idle_bw_wake_speed(",
     ):
@@ -169,6 +170,7 @@ def test_static_invariants() -> None:
 def test_verbatim_c_helpers(single_compiler: bool) -> None:
     gpu_s = GPU_C.read_text(encoding="utf-8")
     fn_cls = extract_function(gpu_s, "\nstatic inline uint32_t\ndada_gpu_classify_submit_ticks(")
+    fn_r1 = extract_function(gpu_s, "\nstatic inline uint32_t\ndada_gpu_r1_preempt_floor_tier(")
     fn_wait = extract_function(gpu_s, "\nstatic inline uint32_t\ndada_gpu_preempt_idle_wait_ms(")
     fn_wake_sp = extract_function(gpu_s, "\nstatic inline uint32_t\ndada_gpu_idle_bw_wake_speed(")
     fn_need_wake = extract_function(gpu_s, "\nstatic inline bool\ndada_gpu_need_preempt_wake(")
@@ -183,6 +185,7 @@ def test_verbatim_c_helpers(single_compiler: bool) -> None:
 enum {{ PREEMPT_NONE = 0, PREEMPT_TRIGGERED = 3 }};
 
 {fn_cls}
+{fn_r1}
 {fn_wait}
 {fn_wake_sp}
 {fn_need_wake}
@@ -279,6 +282,17 @@ static void test_classify_submit_ticks_50k(void) {{
     /* Bright-screen slow submit wakes preempt_thread immediately */
     assert(dada_gpu_need_preempt_wake(PREEMPT_NONE, false, true, 3u, 3u, 7u, 0u, 0u));
     assert(r1_filtered > 4000u && dark_sup > 2000u && r0_boosted > 10000u);
+    /* Sustained foreground Ring-1 preempted compute bursts (>=20ms mid, >=40ms heavy) escape 342 MHz trap */
+    assert(dada_gpu_r1_preempt_floor_tier(80000ull, 1u, true, false) == 0u);
+    assert(dada_gpu_r1_preempt_floor_tier(383999ull, 1u, true, false) == 0u);
+    assert(dada_gpu_r1_preempt_floor_tier(384000ull, 1u, true, false) == 1u);
+    assert(dada_gpu_r1_preempt_floor_tier(767999ull, 1u, true, false) == 1u);
+    assert(dada_gpu_r1_preempt_floor_tier(768000ull, 1u, true, false) == 2u);
+    assert(dada_gpu_r1_preempt_floor_tier(2200000ull, 1u, true, false) == 2u);
+    assert(dada_gpu_r1_preempt_floor_tier(9600001ull, 1u, true, false) == 0u);
+    assert(dada_gpu_r1_preempt_floor_tier(2200000ull, 1u, true, true) == 0u);
+    assert(dada_gpu_r1_preempt_floor_tier(2200000ull, 0u, true, false) == 0u);
+    assert(dada_gpu_r1_preempt_floor_tier(2200000ull, 1u, false, false) == 0u);
     printf("W18_C_HELPERS_PASS r1_flt=%llu dark_sup=%llu r0_boost=%llu\\n",
            (unsigned long long)r1_filtered, (unsigned long long)dark_sup, (unsigned long long)r0_boosted);
 }}
