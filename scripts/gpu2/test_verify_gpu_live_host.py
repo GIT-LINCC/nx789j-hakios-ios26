@@ -109,12 +109,13 @@ def test_offline_all_and_series_all() -> None:
         assert d1["lun5_touched"] is False
         assert d1["boot_b_intact"] is True
         assert d1["checks_failed"] == 0
-        assert d1["fixtures_passed"] == d1["fixtures_total"] == 21
+        assert d1["fixtures_passed"] == d1["fixtures_total"] == 22
         assert "v58-wave16b-soak-8h2" in d1["scenarios"]
         assert "w17-kernel-nc-ring" in d1["scenarios"]
         assert "w18-dark-spike-guard" in d1["scenarios"]
         assert "w19-hysteresis-coalesce-gate" in d1["scenarios"]
         assert "w20-slumber-zero-ddr-bw" in d1["scenarios"]
+        assert "w21-inline-preempt-smooth-ramp" in d1["scenarios"]
         assert d1["readonly_guard_checks"] >= 16
         assert all(v == "CAUGHT" for v in d1["negative_guards"].values())
         assert len(d1["negative_guards"]) == 14
@@ -464,13 +465,14 @@ def test_serial_log_audit_and_offline_suite() -> None:
         assert d["verdict"] == "PASS"
         assert d["readonly"] is True and d["zero_pii_ok"] is True and d["lun5_touched"] is False
         assert d["checks_failed"] == 0
-        assert d["fixtures_passed"] == d["fixtures_total"] == 19
+        assert d["fixtures_passed"] == d["fixtures_total"] == 20
         assert "boot-v58-wave8-live-prc-active" in d["scenarios"]
         assert "boot-v58-wave9-gpu25-live" in d["scenarios"]
         assert "boot-v58-wave11-gpu26-live" in d["scenarios"]
         assert "boot-v58-wave16b-8h2-gpu26" in d["scenarios"]
         assert "boot-v58-wave17-live-com6" in d["scenarios"]
         assert "boot-v58-wave20-compact-com6" in d["scenarios"]
+        assert "boot-v58-wave21-compact-com6" in d["scenarios"]
         assert len(d["negative_guards"]) == 10 and all(v == "CAUGHT" for v in d["negative_guards"].values())
         assert d["negative_guards"].get("fault-serial-ring-nc-fallback") == "CAUGHT"
         assert d["negative_guards"].get("fault-serial-preempt-window-faulted") == "CAUGHT"
@@ -1089,8 +1091,82 @@ def test_wave20_slumber_zero_ddr_bw_and_compact_com6_gates() -> None:
     print("  [PASS] 15. Wave 20 slumber zero-DDR-BW gate (0 KB/s PASS vs 2.14 GB/s leak FAIL) + compact COM6 (20 dgpu / 4 MiniIOSurface) PASS")
 
 
+def test_wave21_inline_preempt_smooth_ramp_and_redwoodgpu_compact_com6() -> None:
+    # 16a. Wave 21 positive snapshot fixture: in_pre + sm_step parsed & sanity-checked
+    p21 = run_cli("--offline-fixture", "w21-inline-preempt-smooth-ramp", "--json")
+    assert p21.returncode == 0, p21.stdout
+    d21 = json.loads(p21.stdout)
+    assert d21["verdict"] == "PASS", d21["failures"]
+    assert d21["kernel_inline_preempts"] == 842 and d21["kernel_smooth_steps"] == 37
+    assert d21["kernel_wake_coalesced"] == 1420
+    sc21 = d21["parsed"]["sysctls"]
+    assert sc21["in_pre"] == 842 and sc21["sm_step"] == 37 and sc21["wk_coal"] == 1420 and sc21["preempts"] == 1210
+
+    # 16b. Wave 21 negative guard: impossible in_pre > preempts MUST FAIL
+    snap_bad = vgl._make_snapshot_bundle(wave_tag="G22-v58+G26-v58")
+    snap_bad["stats"] = (
+        "hw.nx789j_gpu_stats: ready=1 cur_mhz=342 idx=3/14 max_mhz=1100 bus=3 bus_kbps=5285156 "
+        "busy_us=512840120 submits_r0=248910 submits_r1=2405 preempts=100 scratch_nc=1 "
+        "ring_flushes=0 slumber=0 idle_bw=0 floor_hot_dc=810 splash_zc=1 slumb_e=122 slumb_w=122 "
+        "ring_nc=1 rec_nc=1 nc_sub=251315 pre_wakes=1420 dk_sup=48 spk_flt=21 "
+        "sl_def=19 r1_def=132 rclm=0/192 pre_flt=0 slumber_bus_kbps=0 sl_bw_blk=3 "
+        "in_pre=101 sm_step=5\n"
+    )
+    r_bad = vgl.verify_gpu_live(
+        stats_text=snap_bad["stats"], prime_text=snap_bad["prime"],
+        log_text=snap_bad["log"], ps_text=snap_bad["ps"],
+    )
+    assert r_bad["verdict"] == "FAIL"
+    assert any(f.startswith("kernel_gpu_inline_preempt_sanity:") for f in r_bad["failures"]), r_bad["failures"]
+
+    # 16c. Wave 21 compact COM6 log replay: RedwoodGPU compressed from 47 -> 3 lines while preserving
+    # async zero-pool 2.0 active, gpu_work_mean_us (215 us), and Ring-0/Ring-1 sync telemetry!
+    w21_lines = "\n".join([
+        "[0.405] dgpu: speed bin: the fuse says 0xe8: bin 0xe8 allows 1100 MHz; its levels used (dadagpu_bin=1), to 1100 MHz (15 speeds)",
+        "[0.406] dgpu: Adreno 830: phases 1..6",
+        "[0.412] dgpu: 1: PLL0 locked: mode 00000007 L 00440034 user 00000407",
+        "[0.416] dgpu: 1: GMU crystal counter: 19200000 Hz; sysreset 00000000, fw version word 05000001",
+        "[0.425] dgpu: 2: SMMU context 1 for the GMU's stream 5 (the first SMMU writes)",
+        "[0.440] dgpu: 3: THE GMU'S FIRMWARE RUNS (init result 00000100)",
+        "[0.444] dgpu: 3: THE GMU'S MESSAGE QUEUES ARE UP (hfi status 00000001)",
+        "[0.452] dgpu: 4: GMU IFPC feature enabled (hyst 0x1680)",
+        "[0.455] dgpu: 4: THE GMU HAS ITS TABLES",
+        "[0.458] dgpu: 4: the 3D core at 734 MHz (speed 9), bus level 8 (12449218 KB/s)",
+        "[0.470] dgpu: 5: SMMU context 0 for the core's streams 0 and 1",
+        "[0.474] dgpu: 5: Adreno 830 HWCG enabled (p2s 00000001)",
+        "[0.480] dgpu: 6: the word reads 600dc0de: THE 3D CORE WRITES OUR MEMORY ON COMMAND",
+        "[0.482] dgpu: TWO RINGS, PREEMPTION ON: ring 0 for backboardd, ring 1 for everybody else (on ring 0; ring 0 rptr 12, its shadow 12, wptr 12; ring 1's shadow 0)",
+        "[0.490] dgpu: ring_nc=1/1 rec_nc=1/1 (scratch_nc=1)",
+        "[0.494] dgpu: splash_zc probe PASS (pa=0xff2ff000 done=1 fault=0 word=5a0c0de9)",
+        "[0.496] dgpu: THE GPU STAYS ON for the system to draw with: the service RedwoodGPU",
+        "[0.510] RedwoodGPU: async zero-pool 2.0 active (cap=192 MB: big=128 MB/16 + mid=64 MB/16, prewarm=4)",
+        "[5.200] MiniIOSurface: opened by backboardd[25], type 0",
+        "[5.210] MiniIOSurface: opened by SpringBoard[41], type 0",
+        "[5.400] MiniIOSurface: surface 1 backed by DPU splash slot 0 (pa=0xfc800000, 14680064 B, zero-copy)",
+        "[5.410] MiniIOSurface: surface 2 backed by DPU splash slot 1 (pa=0xfd600000, 14680064 B, zero-copy)",
+        "[35.800] dgpu: IFPC slumber entered #1 (gx 00000000)",
+        "[36.120] dgpu: IFPC wake #1 (g2h 80000000 gx 80000000)",
+        "[52.001] dgpu: gpu: preemption, 10 s: 2 triggered, 2 completed, 0 faulted; a switch took 48 us on average, 64 at most; submissions 42 to ring 0, 2 to ring 1 (0, 0 waited for room); now on ring 0",
+        "[52.005] RedwoodGPU: 48 submissions in 5010 ms: 56 command buffers and 312 buffers named, 0 KB out of the cache in 2 us a submission; the GPU worked 215 us on each of 48 (18 under 0.1 ms, 16 under 0.25, 10 under 0.5, 3 under 1, 1 under 2, 0 under 4, 0 longer; 10 ms in all); 24 waits of 145 us, 0 over before they began; 4 IOSurfaces taken as buffers in 18 us each; 42 buffers, 184 MB",
+        "[52.006] RedwoodGPU: 2 Ring-0 compositor submits synced Ring-1 surfaces (gpu_ring_sync_ms=3, skipped=0), 112 us each",
+        "[52.100] redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 "
+        "G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58 "
+        "+ m2v 87a869f7+0001..0014+0096 (cache=/private/var/mobile/Library/Caches/RedwoodMetal/m2v "
+        "TU_DEBUG=nocb TU_AUTOTUNE=bw PRIME=1/90s SYS_CACHE=1 PRIME_YIELD=1 RS_SYNC=0 LR_GMEM=1 SFLUSH=0 CLKU=0)",
+        "[52.110] list embedded lines=129 kept=126 stat-failed=0 opt-skip=3 errno=0 invalid=0 inventory=1",
+        f"[52.112] pass boot=22A8F4D0-8B51-4C92-9E14-9F10B4A10001 scope=2 build={vgl.DEFAULT_EXPECTED_RUNTIME_ID} inputs=3 "
+        "libraries=126 eligible=126 finished=126 failed=0 refused=14 bad=0 missing=0 excluded=0 binary=1480 complete=1 ms=112",
+    ]) + "\n"
+    r21s = vgl.verify_gpu_serial_log(w21_lines)
+    assert r21s["verdict"] == "PASS", r21s["failures"]
+    assert r21s["redwood_gpu_log_lines"] == 3, r21s["redwood_gpu_log_lines"]
+    assert r21s["dgpu_log_lines"] == 20 and r21s["minisurf_log_lines"] == 4
+    assert r21s["zero_pool_active"] is True and r21s["gpu_work_mean_us"] == 215
+    print("  [PASS] 16. Wave 21 inline R0 preempt + smooth ramp gates (in_pre/sm_step) + RedwoodGPU compact COM6 (3 lines) PASS")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-20) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-21) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -1106,6 +1182,7 @@ def main() -> int:
     test_wave17_v58_w16b_live_kernel_baseline_and_sha_lock()
     test_wave19_hysteresis_coalesce_and_v58_w17_com6_gates()
     test_wave20_slumber_zero_ddr_bw_and_compact_com6_gates()
+    test_wave21_inline_preempt_smooth_ramp_and_redwoodgpu_compact_com6()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 

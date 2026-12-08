@@ -88,6 +88,7 @@ ALL_FIXTURES = (
     "w18-dark-spike-guard",
     "w19-hysteresis-coalesce-gate",
     "w20-slumber-zero-ddr-bw",
+    "w21-inline-preempt-smooth-ramp",
     "gmem-regression",
     "imageio-fallback",
     "espresso-fail",
@@ -290,6 +291,9 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
         "pre_flt": None,
         "slumber_bus_kbps": None,
         "sl_bw_blk": None,
+        "in_pre": None,
+        "sm_step": None,
+        "wk_coal": None,
         "slumber": None,
         "idle_bw": None,
         "floor_hot_dc": None,
@@ -328,6 +332,9 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
         ("pre_flt", r"\bpre_flt\s*[=:]\s*([0-9]+)"),
         ("slumber_bus_kbps", r"\bslumber_bus_kbps\s*[=:]\s*([0-9]+)"),
         ("sl_bw_blk", r"\bsl_bw_blk\s*[=:]\s*([0-9]+)"),
+        ("in_pre", r"\bin_pre\s*[=:]\s*([0-9]+)"),
+        ("sm_step", r"\bsm_step\s*[=:]\s*([0-9]+)"),
+        ("wk_coal", r"\bwk_coal\s*[=:]\s*([0-9]+)"),
         ("slumber", r"\bslumber\s*[=:]\s*([0-9]+)"),
         ("idle_bw", r"\bidle_bw\s*[=:]\s*([0-9]+)"),
         ("floor_hot_dc", r"\bfloor_hot_dc\s*[=:]\s*([0-9]+)"),
@@ -368,7 +375,7 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
         "ready", "max_mhz", "bus", "bus_kbps", "busy_us",
         "submits_r0", "submits_r1", "preempts", "scratch_nc",
         "ring_flushes", "ring_nc", "rec_nc", "nc_sub", "pre_wakes", "dk_sup", "spk_flt",
-        "sl_def", "r1_def", "pre_flt", "slumber_bus_kbps", "sl_bw_blk",
+        "sl_def", "r1_def", "pre_flt", "slumber_bus_kbps", "sl_bw_blk", "in_pre", "sm_step", "wk_coal",
         "slumber", "idle_bw", "floor_hot_dc", "splash_zc", "slumb_e", "slumb_w",
         "kernel_gpu_faults", "kernel_gpu_hangs", "kernel_gpu_resets",
     ):
@@ -1157,6 +1164,18 @@ def verify_gpu_live(
             f"slumber={sysctls.get('slumber')} idle_bw={sysctls.get('idle_bw')} "
             f"bus={bus_v} bus_kbps={bus_kbps_v} slumber_bus_kbps={sb_kbps} sl_bw_blk={sysctls.get('sl_bw_blk')}",
         )
+    if sysctls.get("in_pre") is not None:
+        in_pre_v = int(sysctls["in_pre"])
+        pre_tot_v = sysctls.get("preempts")
+        sm_step_v = sysctls.get("sm_step")
+        in_pre_ok = in_pre_v >= 0 and (pre_tot_v is None or in_pre_v <= int(pre_tot_v))
+        if sm_step_v is not None:
+            in_pre_ok = in_pre_ok and int(sm_step_v) >= 0
+        _chk(
+            "kernel_gpu_inline_preempt_sanity",
+            in_pre_ok,
+            f"in_pre={in_pre_v} preempts={pre_tot_v} sm_step={sm_step_v}",
+        )
 
     # 10. Profile-specific contract assertions
     if expect_profile == "healthy-g22":
@@ -1226,6 +1245,9 @@ def verify_gpu_live(
         "kernel_reclaim_cap_mb": sysctls.get("rclm_cap_mb"),
         "kernel_slumber_bus_kbps": sysctls.get("slumber_bus_kbps"),
         "kernel_slumber_bw_blocked": sysctls.get("sl_bw_blk"),
+        "kernel_inline_preempts": sysctls.get("in_pre"),
+        "kernel_smooth_steps": sysctls.get("sm_step"),
+        "kernel_wake_coalesced": sysctls.get("wk_coal"),
         "gpu_faults": total_gpu_faults,
         "gpu_fault_detected": total_gpu_faults > 0,
         "checks_passed": passed,
@@ -1432,6 +1454,26 @@ def build_offline_fixture(name: str) -> Tuple[Dict[str, str], str, bool]:
             "ring_nc=1 rec_nc=1 nc_sub=233517 pre_wakes=2180 dk_sup=42 spk_flt=19 "
             "sl_def=18 r1_def=124 rclm=2/0 pre_flt=0 slumber_bus_kbps=0 sl_bw_blk=3\n"
             "hw.nx789j_fan_stats: soc_dc=368 batt_dc=296 rpm=0 auto=1\n"
+            "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
+        )
+        return snap, "healthy-g22", True
+    if name == "w21-inline-preempt-smooth-ramp":
+        snap = _make_snapshot_bundle(
+            wave_tag="G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58",
+            gpu_mhz=342,
+            busy_us=512840120,
+            soc_dc=382,
+            batt_dc=302,
+            fan_rpm=0,
+        )
+        snap["stats"] = (
+            "hw.nx789j_gpu_stats: ready=1 cur_mhz=342 idx=3/14 max_mhz=1100 bus=3 bus_kbps=5285156 "
+            "busy_us=512840120 submits_r0=248910 submits_r1=2405 preempts=1210 scratch_nc=1 "
+            "ring_flushes=0 slumber=0 idle_bw=0 floor_hot_dc=810 splash_zc=1 slumb_e=122 slumb_w=122 "
+            "ring_nc=1 rec_nc=1 nc_sub=251315 pre_wakes=1420 dk_sup=48 spk_flt=21 "
+            "sl_def=19 r1_def=132 rclm=0/192 pre_flt=0 slumber_bus_kbps=0 sl_bw_blk=3 "
+            "in_pre=842 sm_step=37 wk_coal=1420\n"
+            "hw.nx789j_fan_stats: soc_dc=382 batt_dc=302 rpm=0 auto=1\n"
             "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
         )
         return snap, "healthy-g22", True
@@ -2490,6 +2532,7 @@ def verify_gpu_serial_log(
     )
     dgpu_log_lines = sum(1 for ln in log_text.splitlines() if "dgpu:" in ln)
     minisurf_log_lines = sum(1 for ln in log_text.splitlines() if "MiniIOSurface:" in ln)
+    redwood_gpu_log_lines = sum(1 for ln in log_text.splitlines() if "RedwoodGPU:" in ln)
     passed = sum(1 for c in checks if c["pass"])
     failed = len(checks) - passed
     return {
@@ -2501,6 +2544,7 @@ def verify_gpu_serial_log(
         "pii_other_com6_lines": pii_other_lines,
         "dgpu_log_lines": dgpu_log_lines,
         "minisurf_log_lines": minisurf_log_lines,
+        "redwood_gpu_log_lines": redwood_gpu_log_lines,
         "lun5_touched": False,
         "boot_b_intact": True,
         "mode": "serial-log-replay",
@@ -2724,6 +2768,14 @@ def run_offline_serial_suite(
         f"[52.112] pass boot=22A8F4D0-8B51-4C92-9E14-9F10B4A10001 scope=2 build={expected_runtime_id} inputs=3 "
         "libraries=126 eligible=126 finished=126 failed=0 refused=14 bad=0 missing=0 excluded=0 binary=1480 complete=1 ms=112",
     ]) + "\n"
+    w21_compact_com6_log = (
+        w20_compact_com6_log
+        + "[52.005] RedwoodGPU: 48 submissions in 5010 ms: 56 command buffers and 312 buffers named, 0 KB out of the cache "
+        "in 2 us a submission; the GPU worked 215 us on each of 48 (18 under 0.1 ms, 16 under 0.25, 10 under 0.5, "
+        "3 under 1, 1 under 2, 0 under 4, 0 longer; 10 ms in all); 24 waits of 145 us, 0 over before they began; "
+        "4 IOSurfaces taken as buffers in 18 us each; 42 buffers, 184 MB\n"
+        + "[52.006] RedwoodGPU: 2 Ring-0 compositor submits synced Ring-1 surfaces (gpu_ring_sync_ms=3, skipped=0), 112 us each\n"
+    )
     pos_cases = (
         ("boot-cold-g22-ready", _make_serial_boot_log(runtime_id=expected_runtime_id), True),
         ("boot-preempt-ifpc-active", _make_serial_boot_log(
@@ -2737,6 +2789,7 @@ def run_offline_serial_suite(
         ("boot-v58-wave16b-8h2-gpu26", w16b_live_log, True),
         ("boot-v58-wave17-live-com6", w17_live_com6_log, True),
         ("boot-v58-wave20-compact-com6", w20_compact_com6_log, True),
+        ("boot-v58-wave21-compact-com6", w21_compact_com6_log, True),
         ("boot-kernel-only-probe", _make_serial_boot_log(include_metal=False), False),
     )
     scenarios: Dict[str, Any] = {}
