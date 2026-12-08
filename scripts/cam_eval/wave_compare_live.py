@@ -1,0 +1,1114 @@
+#!/usr/bin/env python3
+"""NX789J Cross-Wave Real-Silicon Regression & Noise Comparator (`nx789j.wave.compare.v1`).
+
+Strictly READ-ONLY & offline (zero device I/O, zero sysctl writes, zero LUN 5 / Slot B touches,
+zero external CDN/JS/fonts, strict XSS escaping, and zero-PII ECID/MAC/BLE redaction).
+
+Compares two real-silicon trial waves (accept JSON + COM6 serial log, e.g. `v58-wave17b` vs `v58-wave18`):
+  1. Boot & COM6 Noise: `boot_to_com7_s`, total COM6 lines, Top noise prefix deltas (`adsp`, `apple80211`,
+     `HakiosBaseband`, `periph-bt`, `dwifi`, `mpss-*`, `dgpu`, `bt`), `com6_forensics` P0/P1 & `strict_p1_blockers` diff.
+  2. WCN7860 Wi-Fi 7 (`hw.nx789j_wifi_stats`): dynamic 35..48+ field parser, `hp_peak_kib` (target `63785 -> ~41372 KiB`),
+     `hp_oom`, `hp_bad_frees`, `rddm`, `aspm_armed`, `l1ss`, `dark_wakes`, `ctrl_fast_flush`, `tx_drop`.
+  3. SM8750 Thermal & PSCI (`hw.nx789j_cpu_stats` + COM6 `dcpu: governor:`): dynamic 48..51+ field parser,
+     cold-boot peak junction temp (target `85.3°C -> <78°C`, sensor 104), settled `soc_dc`, `cl5_den` & `cl5_den_pct`.
+  4. Core P0/P1 Closure & Camera Stock-First (`CAMERA_STOCK_PARITY_RULES.md`):
+     `bluetoothd` non-zero exits (`2 -> 0`), `ACM/AKS` unsupported selectors (`6 -> 0`),
+     `QCOM USB LOSS contention` (`52 -> 0`), `HakiosBaseband` `wms err`,
+     `cam3ad` post-capture RSS (`555 MiB -> <368 MiB`), `USED_STOCK_SO (0x08)==1` (M3+UDC fail-closed),
+     UDC `-6` Jetsam rejects (`== 0`), `hw.nx789j_cam_ois` integer (incl. raw binary `"\\u0001"`), `.ips` crashes (`== 0`).
+
+Modes:
+  --base-accept PATH --base-com6 PATH --cand-accept PATH --cand-com6 PATH [--base-label L1] [--cand-label L2] [...]
+  --base-dir DIR --cand-dir DIR [--base-label L1] [--cand-label L2] [...]
+  --offline-fixture all [--json-out PATH] [--md-out PATH] [--html-out PATH] [--json]
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import html
+import json
+import pathlib
+import re
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+THIS_DIR = pathlib.Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+
+import com6_forensics as c6f  # noqa: E402
+import verify_cam_m3_udc_live as m3u  # noqa: E402
+
+WAVE_COMPARE_SCHEMA = "nx789j.wave.compare.v1"
+JETSAM_CEILING_MB = 368.0
+JETSAM_CEILING_KB = 368 * 1024
+
+_PREFIX_RE = re.compile(r"^\s*(?:\[([A-Za-z0-9_.\-]+)\]|([A-Za-z0-9_.\-]+)\s*:)")
+_HOTTEST_RE = re.compile(r"hottest\s+(\d+(?:\.\d+)?)\s*C(?:\s*\(sensor\s+(\d+)\))?", re.IGNORECASE)
+_PSCI_CL5_D_RE = re.compile(r"\bpsci\s+c4=(\d+)\s+cl5=(\d+)\([^)]*d=(\d+)[^)]*\)")
+_PS_CAM3AD_RE = re.compile(r"^\s*(\d+)\s+(\d+)\s+.*(?:cam3ad\b)", re.IGNORECASE)
+_KV_TOKEN_RE = re.compile(r"^([A-Za-z0-9_]+)=(.+)$")
+_TRACKED_NOISE_PREFIXES = (
+    "adsp", "apple80211", "HakiosBaseband", "periph-bt", "dwifi",
+    "mpss-tftp", "mpss-m1", "mpss-ipa", "dgpu", "dcam", "speaker", "bt",
+    "mobileassetd", "redwood26", "MiniIOSurface", "MiniIOMobileFramebuffer",
+)
+
+
+def _try_int(v: str) -> Optional[int]:
+    s = str(v).strip().rstrip("%")
+    try:
+        return int(s, 16) if s.lower().startswith("0x") else int(s, 10)
+    except ValueError:
+        return None
+
+
+def _parse_kv_sysctl(raw: str) -> Dict[str, Any]:
+    """Parse arbitrary space-separated `k=v` sysctl blobs (handles 35..60+ fields cleanly, zero PII)."""
+    fields: Dict[str, str] = {}
+    if not raw:
+        return {"present": False, "field_count": 0, "fields": fields}
+    txt = str(raw).strip()
+    if ":" in txt and txt.split(":", 1)[0].strip().startswith("hw."):
+        txt = txt.split(":", 1)[1].strip()
+    for tok in txt.split():
+        m = _KV_TOKEN_RE.match(tok)
+        if not m:
+            continue
+        k = m.group(1)
+        if k.lower() in ("ssid", "bssid", "mac", "ecid", "imsi", "imei", "iccid", "psk", "pmk"):
+            continue
+        fields[k] = m.group(2)
+    return {"present": len(fields) > 0, "field_count": len(fields), "fields": fields}
+
+
+def parse_wifi_stats_full(raw: str) -> Dict[str, Any]:
+    """Parse full `hw.nx789j_wifi_stats` (35..48+ fields) including `hp_peak_kib` & DMA/ASPM safety counters."""
+    kv = _parse_kv_sysctl(raw)
+    f = kv["fields"]
+    int_keys = (
+        "stage", "state", "freq", "rssi", "aspm_armed", "l1ss",
+        "hp_live", "hp_peak_kib", "hp_oom", "hp_bad_frees", "hp_reclaim_kib",
+        "hot_resets", "cycles", "rddm", "burst_yields", "dark_wakes",
+        "hs_caps", "dark_scan_ms", "dark_scan_coal", "scan_coal", "ctrl_fast_flush",
+        "rx_pkts", "tx_pkts", "tx_drop", "tx_ring_full", "tx_bp_retry", "tx_bp_ok", "tx_oom",
+        "roam_cnt", "rejoin_cnt", "disc_cnt", "link_loss", "deauth_cnt", "bmiss_cnt",
+        "last_reason", "vdev_dirty",
+    )
+    out: Dict[str, Any] = {
+        "present": kv["present"],
+        "field_count": kv["field_count"],
+    }
+    for k in int_keys:
+        if k in f:
+            iv = _try_int(f[k])
+            if iv is not None:
+                out[k] = iv
+    return out
+
+
+def parse_cpu_stats_full(raw: str) -> Dict[str, Any]:
+    """Parse full `hw.nx789j_cpu_stats` (48..51+ fields) including `soc_dc`, `cl5_den`, `dcl5_inh`, `tpress`."""
+    kv = _parse_kv_sysctl(raw)
+    f = kv["fields"]
+    int_keys = (
+        "gov", "profile", "busy0", "busy1", "gbusy", "soc_dc", "gpu_dc", "hot_s",
+        "ddr_ib", "psci_c4", "cl5", "cl5_c0", "cl5_c1", "cl5_den", "osi",
+        "wfiskip", "pbias", "c0_m", "c0_c4", "c0_cl5", "cl5_storm", "cl5_bright",
+        "gov_eff", "batt_dc", "tpress", "bcap",
+    )
+    out: Dict[str, Any] = {
+        "present": kv["present"],
+        "field_count": kv["field_count"],
+    }
+    for k in int_keys:
+        if k in f:
+            iv = _try_int(f[k])
+            if iv is not None:
+                out[k] = iv
+    if "soc_dc" in out:
+        out["soc_temp_c"] = round(out["soc_dc"] / 10.0, 1)
+    if "gpu_dc" in out:
+        out["gpu_temp_c"] = round(out["gpu_dc"] / 10.0, 1)
+    if "batt_dc" in out:
+        out["batt_temp_c"] = round(out["batt_dc"] / 10.0, 1)
+    if "dcl5_inh" in f:
+        out["dcl5_inh"] = f["dcl5_inh"]
+    if "perf_khz" in f and "/" in f["perf_khz"]:
+        a, b = f["perf_khz"].split("/", 1)
+        out["perf_cur_khz"] = _try_int(a)
+        out["perf_max_khz"] = _try_int(b)
+    if "prime_khz" in f and "/" in f["prime_khz"]:
+        a, b = f["prime_khz"].split("/", 1)
+        out["prime_cur_khz"] = _try_int(a)
+        out["prime_max_khz"] = _try_int(b)
+    return out
+
+
+def analyze_com6_noise_and_thermal(com6_text: str) -> Dict[str, Any]:
+    """Extract COM6 line count, Top noise prefix counts, cold-boot peak temp & PSCI CL5 DENIED from COM6."""
+    lines = (com6_text or "").splitlines()
+    prefix_counts: "collections.Counter[str]" = collections.Counter()
+    max_temp_c: Optional[float] = None
+    max_temp_sensor: Optional[int] = None
+    min_temp_c: Optional[float] = None
+    max_cl5: Optional[int] = None
+    max_cl5_den: Optional[int] = None
+
+    for ln in lines:
+        m_p = _PREFIX_RE.match(ln)
+        if m_p:
+            tok = (m_p.group(1) or m_p.group(2) or "").strip()
+            if tok and not tok.startswith("0x") and not tok.isdigit():
+                prefix_counts[tok] += 1
+        if "hottest " in ln:
+            m_t = _HOTTEST_RE.search(ln)
+            if m_t:
+                tc = float(m_t.group(1))
+                sens = int(m_t.group(2)) if m_t.group(2) else None
+                if max_temp_c is None or tc > max_temp_c:
+                    max_temp_c = round(tc, 1)
+                    max_temp_sensor = sens
+                if min_temp_c is None or tc < min_temp_c:
+                    min_temp_c = round(tc, 1)
+        if "psci c4=" in ln:
+            m_c = _PSCI_CL5_D_RE.search(ln)
+            if m_c:
+                c5 = int(m_c.group(2))
+                d5 = int(m_c.group(3))
+                max_cl5 = max(max_cl5 or 0, c5)
+                max_cl5_den = max(max_cl5_den or 0, d5)
+
+    top_prefixes = [{"prefix": k, "lines": int(v)} for k, v in prefix_counts.most_common(15)]
+    tracked_counts = {k: int(prefix_counts.get(k, 0)) for k in _TRACKED_NOISE_PREFIXES if prefix_counts.get(k, 0) > 0}
+    return {
+        "total_lines": len(lines),
+        "top_prefixes": top_prefixes,
+        "prefix_counts": dict(prefix_counts),
+        "tracked_counts": tracked_counts,
+        "cold_boot_max_temp_c": max_temp_c,
+        "cold_boot_hottest_sensor": max_temp_sensor,
+        "com6_min_temp_c": min_temp_c,
+        "com6_max_cl5": max_cl5,
+        "com6_max_cl5_den": max_cl5_den,
+    }
+
+
+def _find_sysctl_str(acc: Dict[str, Any], key: str, fallback_check_substr: str = "") -> str:
+    sysctls = acc.get("sysctls") if isinstance(acc.get("sysctls"), dict) else {}
+    if key in sysctls and sysctls[key] is not None:
+        return str(sysctls[key])
+    checks = acc.get("checks") if isinstance(acc.get("checks"), dict) else {}
+    for ck, cv in checks.items():
+        if fallback_check_substr and fallback_check_substr not in str(ck).lower():
+            continue
+        if isinstance(cv, dict):
+            for subk in ("out", "stdout", key):
+                if isinstance(cv.get(subk), str) and (key in cv[subk] or "=" in cv[subk]):
+                    return str(cv[subk])
+    return ""
+
+
+def _extract_cam3ad_rss_kb(acc: Dict[str, Any], com6_text: str, m3u_log: Dict[str, Any]) -> Optional[int]:
+    """Determine peak `cam3ad` RSS (KB) across M3/UDC logs, accept JSON explicit RSS, and `ps` snapshots."""
+    candidates: List[int] = []
+    if int(m3u_log.get("peak_rss_kb") or 0) > 0:
+        candidates.append(int(m3u_log["peak_rss_kb"]))
+
+    checks = acc.get("checks") if isinstance(acc.get("checks"), dict) else {}
+    cam_blk = checks.get("camera_stock_so_ois") if isinstance(checks.get("camera_stock_so_ois"), dict) else {}
+    if isinstance(cam_blk.get("cam3ad_peak_rss_kb"), (int, float)):
+        candidates.append(int(cam_blk["cam3ad_peak_rss_kb"]))
+    elif isinstance(cam_blk.get("cam3ad_peak_rss_mb"), (int, float)):
+        candidates.append(int(round(float(cam_blk["cam3ad_peak_rss_mb"]) * 1024.0)))
+    if isinstance(acc.get("cam3ad_peak_rss_kb"), (int, float)):
+        candidates.append(int(acc["cam3ad_peak_rss_kb"]))
+    elif isinstance(acc.get("cam3ad_peak_rss_mb"), (int, float)):
+        candidates.append(int(round(float(acc["cam3ad_peak_rss_mb"]) * 1024.0)))
+
+    # Scan `ps` output inside `camera_stock_so_ois.out` and top-level `procs_now`
+    blobs = [str(cam_blk.get("out") or ""), str(acc.get("procs_now") or ""), com6_text or ""]
+    for blob in blobs:
+        for ln in blob.splitlines():
+            m_ps = _PS_CAM3AD_RE.match(ln)
+            if m_ps:
+                candidates.append(int(m_ps.group(2)))
+    return max(candidates) if candidates else None
+
+
+def extract_wave_metrics(
+    accept_obj: Optional[Dict[str, Any]],
+    com6_text: str,
+    *,
+    label: str = "wave",
+    source: str = "<memory>",
+) -> Dict[str, Any]:
+    """Extract normalized real-silicon KPIs from an accept JSON + COM6 serial log (strictly zero-PII)."""
+    acc = accept_obj if isinstance(accept_obj, dict) else {}
+    checks = acc.get("checks") if isinstance(acc.get("checks"), dict) else {}
+    sysctls = acc.get("sysctls") if isinstance(acc.get("sysctls"), dict) else {}
+    cam_blk = checks.get("camera_stock_so_ois") if isinstance(checks.get("camera_stock_so_ois"), dict) else {}
+
+    # Raw hw.nx789j_cam_ois (prefer post-capture cam_ois_after, fallback to sysctls)
+    cam_ois_raw: Any = cam_blk.get("cam_ois_after")
+    if cam_ois_raw is None:
+        cam_ois_raw = sysctls.get("hw.nx789j_cam_ois")
+    cam_ois_parsed = c6f.parse_cam_ois_sysctl(cam_ois_raw)
+
+    # Full COM6 forensics (default + strict-p1)
+    c6_strict = c6f.analyze_com6_text(com6_text or "", source=source, strict_p1=True, cam_ois_sysctl=cam_ois_raw)
+    noise = analyze_com6_noise_and_thermal(com6_text or "")
+
+    # Wi-Fi 7 stats (35..48+ fields)
+    wifi_raw = _find_sysctl_str(acc, "hw.nx789j_wifi_stats", fallback_check_substr="wifi")
+    wifi_p = parse_wifi_stats_full(wifi_raw)
+
+    # CPU / thermal / PSCI stats (48..51+ fields)
+    cpu_raw = _find_sysctl_str(acc, "hw.nx789j_cpu_stats", fallback_check_substr="dark")
+    cpu_p = parse_cpu_stats_full(cpu_raw)
+
+    # Camera stats + combined M3/UDC logs from COM6 & accept JSON
+    cam_stats_raw = str(cam_blk.get("cam_stats_after") or sysctls.get("hw.nx789j_cam_stats") or "")
+    cam_stats_p = m3u.parse_cam_stats_extended(cam_stats_raw)
+    combined_cam_log = (com6_text or "") + "\n" + str(cam_blk.get("out") or "")
+    m3u_log = m3u.parse_cam3ad_m3_udc_log(combined_cam_log)
+
+    cam_exercised = bool(
+        len(m3u_log["m3_events"]) > 0
+        or len(m3u_log["m3_non_stock_warns"]) > 0
+        or len(m3u_log["udc_events"]) > 0
+        or len(m3u_log["udc_jetsam_rejects"]) > 0
+        or len(m3u_log["udc_unavailable_errors"]) > 0
+    )
+    used_stock_so_enforced = bool(
+        c6_strict["stock_so_enforced"]
+        and (m3u_log["m3_bypass_count"] == 0)
+        and (m3u_log["udc_bypass_count"] == 0)
+        and (len(m3u_log["udc_jetsam_rejects"]) == 0)
+    ) if cam_exercised else bool(c6_strict["stock_so_enforced"])
+
+    cam3ad_rss_kb = _extract_cam3ad_rss_kb(acc, com6_text or "", m3u_log)
+    cam3ad_rss_mb = round(cam3ad_rss_kb / 1024.0, 1) if cam3ad_rss_kb is not None else None
+
+    # Cold-boot peak temperature: prefer COM6 dcpu peak, fallback to settled soc_dc
+    cold_max_c = noise["cold_boot_max_temp_c"]
+    if cold_max_c is None and cpu_p.get("soc_temp_c") is not None:
+        cold_max_c = float(cpu_p["soc_temp_c"])
+
+    # PSCI cl5 & cl5_den: prefer hw.nx789j_cpu_stats, fallback to COM6 max
+    cl5_val = cpu_p.get("cl5") if cpu_p.get("cl5") is not None else noise["com6_max_cl5"]
+    cl5_den_val = cpu_p.get("cl5_den") if cpu_p.get("cl5_den") is not None else noise["com6_max_cl5_den"]
+    cl5_den_pct: Optional[float] = None
+    if cl5_val is not None and cl5_den_val is not None and (cl5_val + cl5_den_val) > 0:
+        cl5_den_pct = round(100.0 * float(cl5_den_val) / float(cl5_val + cl5_den_val), 2)
+
+    # Boot latency
+    boot_s: Optional[float] = None
+    for bk in ("boot_to_com7_s", "boot_s", "cold_boot_s"):
+        if acc.get(bk) is not None:
+            boot_s = round(float(acc[bk]), 1)
+            break
+
+    # CrashReporter `.ips` count
+    ips_crashes: Optional[int] = None
+    if isinstance(checks.get("ips_after_ui"), int):
+        ips_crashes = int(checks["ips_after_ui"])
+    elif isinstance(acc.get("ips_crashes"), int):
+        ips_crashes = int(acc["ips_crashes"])
+
+    p1 = c6_strict["p1"]
+    acm_list = p1["acm_aks_unsupported"]
+
+    return {
+        "label": str(label),
+        "trial": str(acc.get("trial") or label),
+        "git_commit": str(acc.get("git_commit") or "")[:7] or None,
+        "boot_to_com7_s": boot_s,
+        "com6_total_lines": noise["total_lines"],
+        "com6_top_prefixes": noise["top_prefixes"],
+        "com6_prefix_counts": noise["prefix_counts"],
+        "com6_p0_count": int(c6_strict["p0_count"]),
+        "com6_p1_count": int(c6_strict["p1_count"]),
+        "com6_panic_count": int(c6_strict["p0"]["panic_count"]),
+        "com6_fatal_signals": len(c6_strict["p0"]["fatal_signals"]),
+        "strict_p1_blockers": list(c6_strict["strict_p1_blockers"]),
+        "bluetoothd_exits": len(p1["bluetoothd_nonzero_exits"]),
+        "acm_aks_unique": len(acm_list),
+        "acm_aks_total": sum(int(r.get("count") or 0) for r in acm_list),
+        "usb_loss_events": int(p1["qcom_usb_loss"]["events"]),
+        "usb_loss_max_contention": int(p1["qcom_usb_loss"]["max_contention"]),
+        "usb_loss_max_overflow": int(p1["qcom_usb_loss"]["max_overflow"]),
+        "usb_loss_max_transport": int(p1["qcom_usb_loss"]["max_transport"]),
+        "bb_wms_total": int(p1["baseband_wms_total"]),
+        "bb_wms_unique": len(p1["baseband_wms_errors"]),
+        "bb_ssr_count": len(p1["baseband_ssr_events"]),
+        "wifi": wifi_p,
+        "wifi_field_count": int(wifi_p["field_count"]),
+        "wifi_hp_peak_kib": wifi_p.get("hp_peak_kib"),
+        "wifi_hp_oom": wifi_p.get("hp_oom"),
+        "wifi_hp_bad_frees": wifi_p.get("hp_bad_frees"),
+        "wifi_rddm": wifi_p.get("rddm"),
+        "wifi_aspm_armed": wifi_p.get("aspm_armed"),
+        "wifi_l1ss": wifi_p.get("l1ss"),
+        "cpu": cpu_p,
+        "cpu_field_count": int(cpu_p["field_count"]),
+        "cold_boot_max_temp_c": cold_max_c,
+        "cold_boot_hottest_sensor": noise["cold_boot_hottest_sensor"],
+        "settled_soc_temp_c": cpu_p.get("soc_temp_c"),
+        "cl5": cl5_val,
+        "cl5_den": cl5_den_val,
+        "cl5_den_pct": cl5_den_pct,
+        "cam_ois_sysctl": cam_ois_parsed,
+        "cam_ois_value": cam_ois_parsed["value"],
+        "cam_stats": cam_stats_p,
+        "cam_ois_mode": cam_stats_p.get("ois_mode"),
+        "cam_exp_delay": cam_stats_p.get("exp_delay"),
+        "cam_exercised": cam_exercised,
+        "cam_used_stock_so_enforced": used_stock_so_enforced,
+        "cam_m3_events": len(m3u_log["m3_events"]),
+        "cam_udc_events": len(m3u_log["udc_events"]),
+        "cam_udc_jetsam_neg6": len(m3u_log["udc_jetsam_rejects"]),
+        "cam3ad_peak_rss_kb": cam3ad_rss_kb,
+        "cam3ad_peak_rss_mb": cam3ad_rss_mb,
+        "ips_crashes": ips_crashes,
+    }
+
+
+def _pct_delta(base_v: Optional[float], cand_v: Optional[float]) -> Optional[float]:
+    if base_v is None or cand_v is None or base_v == 0:
+        return None
+    return round(100.0 * (cand_v - base_v) / abs(base_v), 1)
+
+
+def compare_waves(
+    base: Dict[str, Any],
+    cand: Dict[str, Any],
+    *,
+    max_boot_regress_s: float = 3.0,
+    max_temp_regress_c: float = 2.0,
+    max_wifi_peak_regress_pct: float = 5.0,
+    max_com6_lines_regress_pct: float = 15.0,
+) -> Dict[str, Any]:
+    """Compare two extracted wave snapshots and produce a fail-closed regression/improvement verdict."""
+    rows: List[Dict[str, Any]] = []
+    blocking_reasons: List[str] = []
+    safety_breaches: List[str] = []
+    improvements: List[str] = []
+    regressed_metrics: List[str] = []
+
+    def _add_num(
+        key: str,
+        label: str,
+        category: str,
+        b_val: Optional[float],
+        c_val: Optional[float],
+        *,
+        unit: str = "",
+        lower_is_better: bool = True,
+        target: str = "",
+        hard_max: Optional[float] = None,
+        hard_breach_code: Optional[str] = None,
+        regress_abs_tol: float = 0.0,
+        regress_pct_tol: float = 0.0,
+        allow_increase: bool = False,
+    ) -> None:
+        delta: Optional[float] = None
+        pct: Optional[float] = None
+        status = "N/A"
+        if b_val is not None and c_val is not None:
+            delta = round(c_val - b_val, 2)
+            if isinstance(b_val, int) and isinstance(c_val, int):
+                delta = int(c_val - b_val)
+            pct = _pct_delta(float(b_val), float(c_val))
+
+        if hard_max is not None and c_val is not None and c_val > hard_max:
+            status = "BREACH"
+            code = hard_breach_code or f"BREACH_{key.upper()}"
+            if code not in safety_breaches:
+                safety_breaches.append(code)
+            blocking_reasons.append(f"{code}:{key}={c_val}{unit}(>{hard_max}{unit})")
+            regressed_metrics.append(key)
+        elif b_val is not None and c_val is not None:
+            if c_val == b_val:
+                status = "UNCHANGED"
+            elif lower_is_better:
+                if c_val < b_val:
+                    status = "IMPROVED"
+                    improvements.append(f"{key}({b_val}->{c_val}{unit})")
+                else:
+                    inc_abs = float(c_val - b_val)
+                    inc_pct = (100.0 * inc_abs / abs(float(b_val))) if b_val != 0 else 100.0
+                    if (not allow_increase) and inc_abs > regress_abs_tol and inc_pct > regress_pct_tol:
+                        status = "REGRESSED"
+                        blocking_reasons.append(f"REGRESSED_{key.upper()}:{b_val}->{c_val}{unit}")
+                        regressed_metrics.append(key)
+                    else:
+                        status = "UNCHANGED"
+            else:
+                if c_val > b_val:
+                    status = "IMPROVED"
+                    improvements.append(f"{key}({b_val}->{c_val}{unit})")
+                elif not allow_increase:
+                    status = "REGRESSED"
+                    blocking_reasons.append(f"REGRESSED_{key.upper()}:{b_val}->{c_val}{unit}")
+                    regressed_metrics.append(key)
+                else:
+                    status = "UNCHANGED"
+        elif c_val is not None:
+            status = "UNCHANGED"
+
+        rows.append({
+            "key": key,
+            "label": label,
+            "category": category,
+            "base": b_val,
+            "cand": c_val,
+            "delta": delta,
+            "delta_pct": pct,
+            "unit": unit,
+            "target": target,
+            "status": status,
+        })
+
+    # 1. Boot & COM6 Forensics
+    _add_num("boot_to_com7_s", "Cold Boot to COM7", "boot", base["boot_to_com7_s"], cand["boot_to_com7_s"], unit="s", lower_is_better=True, target="<60s", regress_abs_tol=max_boot_regress_s)
+    _add_num("com6_total_lines", "COM6 Serial Total Lines", "noise", base["com6_total_lines"], cand["com6_total_lines"], unit=" lines", lower_is_better=True, target="lower", regress_pct_tol=max_com6_lines_regress_pct)
+    _add_num("com6_p0_count", "COM6 P0 Hard Fails", "forensics", base["com6_p0_count"], cand["com6_p0_count"], lower_is_better=True, target="0", hard_max=0, hard_breach_code="COM6_P0_REGRESSION")
+    _add_num("com6_p1_count", "COM6 P1 Subsystem Alerts", "forensics", base["com6_p1_count"], cand["com6_p1_count"], lower_is_better=True, target="0")
+
+    # 2. P1 Closure Targets (BT / ACM-AKS / USB LOSS / Baseband WMS)
+    _add_num("bluetoothd_exits", "bluetoothd Non-Zero Exits", "p1_closure", base["bluetoothd_exits"], cand["bluetoothd_exits"], lower_is_better=True, target="2 -> 0")
+    _add_num("acm_aks_unique", "ACM/AKS Unsupported Selectors", "p1_closure", base["acm_aks_unique"], cand["acm_aks_unique"], lower_is_better=True, target="6 -> 0")
+    _add_num("usb_loss_max_contention", "QCOM USB LOSS Max Contention", "p1_closure", base["usb_loss_max_contention"], cand["usb_loss_max_contention"], lower_is_better=True, target="52 -> 0")
+    _add_num("bb_wms_total", "HakiosBaseband wms err Total", "p1_closure", base["bb_wms_total"], cand["bb_wms_total"], lower_is_better=True, target="-> 0")
+
+    # 3. Wi-Fi 7 (`hw.nx789j_wifi_stats`)
+    _add_num("wifi_hp_peak_kib", "Wi-Fi DMA Heap Peak (hp_peak_kib)", "wifi", base["wifi_hp_peak_kib"], cand["wifi_hp_peak_kib"], unit=" KiB", lower_is_better=True, target="63785 -> ~41372 KiB", regress_pct_tol=max_wifi_peak_regress_pct)
+    _add_num("wifi_field_count", "hw.nx789j_wifi_stats Fields Parsed", "wifi", base["wifi_field_count"], cand["wifi_field_count"], lower_is_better=False, target=">=35 (up to 48)", allow_increase=True)
+    _add_num("wifi_hp_bad_frees", "Wi-Fi DMA Bad Frees", "wifi", base["wifi_hp_bad_frees"], cand["wifi_hp_bad_frees"], lower_is_better=True, target="0", hard_max=0, hard_breach_code="WIFI_DMA_HEAP_BAD_FREE")
+    _add_num("wifi_hp_oom", "Wi-Fi DMA OOM", "wifi", base["wifi_hp_oom"], cand["wifi_hp_oom"], lower_is_better=True, target="0", hard_max=0, hard_breach_code="WIFI_DMA_HEAP_OOM")
+    _add_num("wifi_rddm", "Wi-Fi RDDM Crashes", "wifi", base["wifi_rddm"], cand["wifi_rddm"], lower_is_better=True, target="0", hard_max=0, hard_breach_code="WIFI_RDDM_CRASH")
+
+    # 4. CPU Thermal & PSCI (`hw.nx789j_cpu_stats`)
+    _add_num("cold_boot_max_temp_c", "Cold-Boot Peak Junction Temp", "thermal", base["cold_boot_max_temp_c"], cand["cold_boot_max_temp_c"], unit="°C", lower_is_better=True, target="85.3 -> <78°C", regress_abs_tol=max_temp_regress_c)
+    _add_num("cl5_den", "PSCI CL5 DENIED (cl5_den)", "power", base["cl5_den"], cand["cl5_den"], lower_is_better=True, target="lower", regress_pct_tol=10.0)
+    _add_num("cpu_field_count", "hw.nx789j_cpu_stats Fields Parsed", "power", base["cpu_field_count"], cand["cpu_field_count"], lower_is_better=False, target=">=48", allow_increase=True)
+
+    # 5. Camera Stock-First (`cam3ad` RSS < 368 MiB, USED_STOCK_SO=1, UDC -6 == 0, OIS, .ips == 0)
+    # Transitioning from lazy-idle base (`cam_exercised=False`, e.g. 36.5 MiB) to active M3+UDC candidate
+    # (`cam_exercised=True`, e.g. 246.9 MiB < 368 MiB) is expected lazy allocation, NOT an RSS regression;
+    # the hard fail-closed ceiling (`< 368 MiB`) ALWAYS remains enforced!
+    cam_lazy_to_active = bool((not base["cam_exercised"]) and cand["cam_exercised"])
+    _add_num(
+        "cam3ad_peak_rss_mb",
+        "cam3ad Post-Capture Peak RSS",
+        "camera",
+        base["cam3ad_peak_rss_mb"],
+        cand["cam3ad_peak_rss_mb"],
+        unit=" MiB",
+        lower_is_better=True,
+        target="555 -> <368 MiB",
+        hard_max=JETSAM_CEILING_MB - 0.01,
+        hard_breach_code="CAM3AD_JETSAM_OVER_368MB",
+        regress_abs_tol=16.0,
+        allow_increase=cam_lazy_to_active,
+    )
+    _add_num("cam_udc_jetsam_neg6", "Camera UDC -6 Jetsam Rejects", "camera", base["cam_udc_jetsam_neg6"], cand["cam_udc_jetsam_neg6"], lower_is_better=True, target="0", hard_max=0, hard_breach_code="UDC_DEHAZE_JETSAM_REJECT")
+    _add_num("ips_crashes", "CrashReporter .ips Crashes", "stability", base["ips_crashes"], cand["ips_crashes"], lower_is_better=True, target="0", hard_max=0, hard_breach_code="IPS_CRASH_DETECTED")
+
+    # Boolean / exact Stock-First & OIS invariants
+    so_b, so_c = bool(base["cam_used_stock_so_enforced"]), bool(cand["cam_used_stock_so_enforced"])
+    so_status = "BREACH" if not so_c else ("IMPROVED" if (not so_b and so_c) else "UNCHANGED")
+    if not so_c:
+        if "STOCK_SO_BYPASS_VIOLATION" not in safety_breaches:
+            safety_breaches.append("STOCK_SO_BYPASS_VIOLATION")
+        blocking_reasons.append("STOCK_SO_BYPASS_VIOLATION:cand_used_stock_so_enforced=False")
+        regressed_metrics.append("cam_used_stock_so_enforced")
+    elif not so_b and so_c:
+        improvements.append("cam_used_stock_so_enforced(False->True)")
+    rows.append({
+        "key": "cam_used_stock_so_enforced",
+        "label": "Camera USED_STOCK_SO (0x08) M3+UDC",
+        "category": "camera",
+        "base": so_b,
+        "cand": so_c,
+        "delta": None,
+        "delta_pct": None,
+        "unit": "",
+        "target": "True (fail-closed)",
+        "status": so_status,
+    })
+
+    ois_b, ois_c = base["cam_ois_value"], cand["cam_ois_value"]
+    ois_status = "UNCHANGED"
+    if ois_b == 0 and ois_c == 1:
+        ois_status = "IMPROVED"
+        improvements.append("cam_ois_value(0->1)")
+    elif ois_b == 1 and ois_c == 0:
+        ois_status = "REGRESSED"
+        blocking_reasons.append("REGRESSED_CAM_OIS:1->0")
+        regressed_metrics.append("cam_ois_value")
+    elif ois_c is None and ois_b is None:
+        ois_status = "N/A"
+    rows.append({
+        "key": "cam_ois_value",
+        "label": "Camera hw.nx789j_cam_ois (int)",
+        "category": "camera",
+        "base": ois_b,
+        "cand": ois_c,
+        "delta": (ois_c - ois_b) if (ois_b is not None and ois_c is not None) else None,
+        "delta_pct": None,
+        "unit": "",
+        "target": "1",
+        "status": ois_status,
+    })
+
+    # Top COM6 Noise Source Deltas
+    b_pref = base.get("com6_prefix_counts") or {}
+    c_pref = cand.get("com6_prefix_counts") or {}
+    all_keys = set(b_pref.keys()) | set(c_pref.keys())
+    ranked_keys = sorted(all_keys, key=lambda k: max(int(b_pref.get(k, 0)), int(c_pref.get(k, 0))), reverse=True)
+    noise_deltas: List[Dict[str, Any]] = []
+    for k in ranked_keys[:14]:
+        bv = int(b_pref.get(k, 0))
+        cv = int(c_pref.get(k, 0))
+        noise_deltas.append({
+            "prefix": k,
+            "base_lines": bv,
+            "cand_lines": cv,
+            "delta": cv - bv,
+            "delta_pct": _pct_delta(float(bv), float(cv)) if bv > 0 else (None if cv == 0 else 100.0),
+        })
+
+    # strict_p1_blockers diff
+    b_blk = set(base.get("strict_p1_blockers") or [])
+    c_blk = set(cand.get("strict_p1_blockers") or [])
+    strict_p1_diff = {
+        "base_blockers": sorted(b_blk),
+        "cand_blockers": sorted(c_blk),
+        "resolved": sorted(b_blk - c_blk),
+        "introduced": sorted(c_blk - b_blk),
+        "persisting": sorted(b_blk & c_blk),
+    }
+
+    has_breach = len(safety_breaches) > 0
+    has_reg = len(blocking_reasons) > 0
+    if has_breach:
+        verdict = "FAIL"
+        trend_outcome = "BREACH"
+        overall_pass = False
+    elif has_reg:
+        verdict = "REGRESSED"
+        trend_outcome = "REGRESSED"
+        overall_pass = False
+    else:
+        verdict = "PASS"
+        trend_outcome = "IMPROVED" if improvements else "UNCHANGED"
+        overall_pass = True
+
+    checks_passed = sum(1 for r in rows if r["status"] in ("IMPROVED", "UNCHANGED", "N/A"))
+    checks_failed = sum(1 for r in rows if r["status"] in ("REGRESSED", "BREACH"))
+
+    return {
+        "schema": WAVE_COMPARE_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "base_label": base["label"],
+        "cand_label": cand["label"],
+        "base_commit": base["git_commit"],
+        "cand_commit": cand["git_commit"],
+        "verdict": verdict,
+        "trend_outcome": trend_outcome,
+        "overall_pass": overall_pass,
+        "has_regression": has_reg,
+        "stock_so_enforced": bool(cand["cam_used_stock_so_enforced"]),
+        "checks_passed": checks_passed,
+        "checks_failed": checks_failed,
+        "safety_breaches": safety_breaches,
+        "blocking_reasons": blocking_reasons,
+        "improvements": improvements,
+        "regressed_metrics": regressed_metrics,
+        "strict_p1_blockers_diff": strict_p1_diff,
+        "metrics_table": rows,
+        "noise_source_deltas": noise_deltas,
+        "base_summary": {k: v for k, v in base.items() if k not in ("com6_prefix_counts", "wifi", "cpu", "cam_stats")},
+        "cand_summary": {k: v for k, v in cand.items() if k not in ("com6_prefix_counts", "wifi", "cpu", "cam_stats")},
+    }
+
+
+def _discover_wave_files(wave_dir: pathlib.Path) -> Tuple[Optional[pathlib.Path], Optional[pathlib.Path], str]:
+    """Find latest `*accept*.json` and `com6_*.log` inside a trial directory (strictly read-only)."""
+    d = pathlib.Path(wave_dir)
+    if not d.is_dir():
+        raise FileNotFoundError(f"Wave directory not found: {d}")
+    acc_list = sorted(p for p in d.glob("*accept*.json") if p.is_file())
+    com6_list = sorted(p for p in d.glob("com6_*.log") if p.is_file() and p.stat().st_size > 0)
+    m_lbl = re.search(r"(v\d+[-_]wave\d+[a-z0-9]*)", d.name, re.I)
+    lbl = m_lbl.group(1) if m_lbl else d.name
+    return (acc_list[-1] if acc_list else None), (com6_list[-1] if com6_list else None), lbl
+
+
+def render_wave_compare_markdown(
+    diff: Dict[str, Any],
+    title: Optional[str] = None,
+) -> str:
+    """Render concise pure-LF GFM Markdown comparison table."""
+    b_lbl = diff.get("base_label", "base")
+    c_lbl = diff.get("cand_label", "cand")
+    hdr = title or f"NX789J Cross-Wave Real-Silicon Regression & Noise Diff ({b_lbl} -> {c_lbl})"
+    lines = [
+        f"# {hdr}",
+        (
+            f"- **Verdict**: **{diff.get('verdict')}** (`{diff.get('trend_outcome')}`) | "
+            f"**Schema**: `{diff.get('schema', WAVE_COMPARE_SCHEMA)}` | "
+            f"**Read-Only**: `{diff.get('readonly', True)}` | **Zero-PII**: `{diff.get('zero_pii_ok', True)}` | "
+            f"**Checks**: `{diff.get('checks_passed', 0)} passed / {diff.get('checks_failed', 0)} failed` | "
+            f"**USED_STOCK_SO**: `{diff.get('stock_so_enforced')}`"
+        ),
+    ]
+    sp = diff.get("strict_p1_blockers_diff") or {}
+    lines.append(
+        f"- **Strict-P1 Blockers**: `{len(sp.get('base_blockers') or [])} -> {len(sp.get('cand_blockers') or [])}` "
+        f"(resolved: `{', '.join(sp.get('resolved') or []) or 'none'}`; introduced: `{', '.join(sp.get('introduced') or []) or 'none'}`)"
+    )
+    if diff.get("safety_breaches"):
+        lines.append(f"- **Safety Breaches**: `{', '.join(diff['safety_breaches'])}`")
+
+    lines.extend([
+        "",
+        "## Core Real-Silicon Metrics Comparison",
+        f"| Metric | {b_lbl} | {c_lbl} | Delta | Target | Status |",
+        "| --- | ---: | ---: | ---: | --- | :---: |",
+    ])
+    for r in diff.get("metrics_table") or []:
+        u = r.get("unit") or ""
+        bv = "-" if r["base"] is None else f"{r['base']}{u}"
+        cv = "-" if r["cand"] is None else f"{r['cand']}{u}"
+        if r["delta"] is None:
+            dv = "-"
+        else:
+            ds = f"{r['delta']:+.1f}" if isinstance(r["delta"], float) else f"{r['delta']:+d}"
+            ps = f" ({r['delta_pct']:+.1f}%)" if r.get("delta_pct") is not None else ""
+            dv = f"{ds}{u}{ps}"
+        lines.append(f"| {r['label']} | `{bv}` | `{cv}` | `{dv}` | {r.get('target') or '-'} | **{r['status']}** |")
+
+    nd = diff.get("noise_source_deltas") or []
+    if nd:
+        lines.extend([
+            "",
+            "## Top COM6 Serial Noise Sources Delta",
+            f"| Module Prefix | {b_lbl} Lines | {c_lbl} Lines | Delta | Change |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ])
+        for row in nd[:12]:
+            ps = f"{row['delta_pct']:+.1f}%" if row.get("delta_pct") is not None else "-"
+            lines.append(f"| `{row['prefix']}` | {row['base_lines']} | {row['cand_lines']} | {row['delta']:+d} | {ps} |")
+
+    if diff.get("blocking_reasons"):
+        lines.extend(["", "## Blocking Regressions / Breaches"])
+        for b in diff["blocking_reasons"]:
+            lines.append(f"- `{b}`")
+    return "\n".join(lines) + "\n"
+
+
+def _render_compare_svg(diff: Dict[str, Any]) -> str:
+    """Compact zero-dependency inline SVG bar chart comparing normalized Base vs Cand key metrics."""
+    by_k = {r["key"]: r for r in (diff.get("metrics_table") or [])}
+    items = [
+        ("Wi-Fi hp_peak_kib", by_k.get("wifi_hp_peak_kib"), "KiB"),
+        ("Peak Temp (C)", by_k.get("cold_boot_max_temp_c"), "C"),
+        ("cam3ad RSS (MiB)", by_k.get("cam3ad_peak_rss_mb"), "MiB"),
+        ("COM6 Lines", by_k.get("com6_total_lines"), ""),
+        ("PSCI cl5_den", by_k.get("cl5_den"), ""),
+        ("P1 Alerts", by_k.get("com6_p1_count"), ""),
+    ]
+    rows_svg: List[str] = []
+    y = 26
+    for lbl, r, unit in items:
+        if not r or (r["base"] is None and r["cand"] is None):
+            continue
+        bv = float(r["base"] or 0.0)
+        cv = float(r["cand"] or 0.0)
+        mx = max(bv, cv, 1.0)
+        bw = int(round(320.0 * bv / mx))
+        cw = int(round(320.0 * cv / mx))
+        col_c = "#22c55e" if r["status"] in ("IMPROVED", "UNCHANGED") else "#ef4444"
+        rows_svg.append(
+            f'<text x="12" y="{y + 11}" fill="#cbd5e1" font-size="11.5" font-weight="600">{html.escape(lbl)}</text>'
+            f'<rect x="165" y="{y}" width="{bw}" height="8" rx="3" fill="#64748b"/>'
+            f'<text x="{171 + bw}" y="{y + 8}" fill="#94a3b8" font-size="10">{bv:g}{unit}</text>'
+            f'<rect x="165" y="{y + 11}" width="{cw}" height="8" rx="3" fill="{col_c}"/>'
+            f'<text x="{171 + cw}" y="{y + 19}" fill="#f8fafc" font-size="10" font-weight="700">{cv:g}{unit}</text>'
+        )
+        y += 30
+    h = max(60, y + 12)
+    return (
+        f'<svg viewBox="0 0 640 {h}" width="100%" height="{h}" role="img" aria-label="Cross-Wave Comparison">'
+        f'<rect x="0" y="0" width="640" height="{h}" rx="8" fill="#0f172a"/>'
+        f'<text x="165" y="15" fill="#94a3b8" font-size="10.5">Gray = {html.escape(str(diff.get("base_label", "base")))} | Color = {html.escape(str(diff.get("cand_label", "cand")))}</text>'
+        + "".join(rows_svg)
+        + "</svg>"
+    )
+
+
+def render_wave_compare_html(
+    diff: Dict[str, Any],
+    title: Optional[str] = None,
+) -> str:
+    """Render self-contained zero-CDN XSS-safe HTML5 trend comparison report (pure LF)."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    b_lbl = str(diff.get("base_label") or "base")
+    c_lbl = str(diff.get("cand_label") or "cand")
+    hdr = title or f"NX789J Cross-Wave Real-Silicon Regression Diff ({b_lbl} -> {c_lbl})"
+    ok = bool(diff.get("overall_pass"))
+    ver = str(diff.get("verdict") or "FAIL")
+
+    m_rows: List[str] = []
+    for r in diff.get("metrics_table") or []:
+        u = r.get("unit") or ""
+        bv = "-" if r["base"] is None else f"{r['base']}{u}"
+        cv = "-" if r["cand"] is None else f"{r['cand']}{u}"
+        if r["delta"] is None:
+            dv = "-"
+        else:
+            ds = f"{r['delta']:+.1f}" if isinstance(r["delta"], float) else f"{r['delta']:+d}"
+            ps = f" ({r['delta_pct']:+.1f}%)" if r.get("delta_pct") is not None else ""
+            dv = f"{ds}{u}{ps}"
+        st = r["status"]
+        pcls = "pill-ok" if st == "IMPROVED" else ("pill-fail" if st in ("REGRESSED", "BREACH") else "pill-info")
+        m_rows.append(
+            f"<tr><td><b>{esc(r['label'])}</b></td><td><code>{esc(bv)}</code></td><td><code>{esc(cv)}</code></td>"
+            f"<td><code>{esc(dv)}</code></td><td>{esc(r.get('target') or '-')}</td>"
+            f"<td><span class='pill {pcls}'>{esc(st)}</span></td></tr>"
+        )
+
+    n_rows: List[str] = []
+    for row in (diff.get("noise_source_deltas") or [])[:12]:
+        ps = f"{row['delta_pct']:+.1f}%" if row.get("delta_pct") is not None else "-"
+        n_rows.append(
+            f"<tr><td><code>{esc(row['prefix'])}</code></td><td>{int(row['base_lines'])}</td>"
+            f"<td>{int(row['cand_lines'])}</td><td>{int(row['delta']):+d}</td><td>{esc(ps)}</td></tr>"
+        )
+
+    sp = diff.get("strict_p1_blockers_diff") or {}
+    css = (
+        "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.45;}"
+        ".wrap{max-width:1180px;margin:0 auto;}header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px;}"
+        "h1{margin:0;font-size:1.45rem;color:#f8fafc;}h2{margin:0 0 10px 0;font-size:1.02rem;color:#38bdf8;}"
+        ".badge-pass{background:#14532d;color:#86efac;border:1px solid #22c55e;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".badge-fail{background:#7f1d1d;color:#fecaca;border:1px solid #ef4444;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;margin-bottom:14px;}"
+        "table{width:100%;border-collapse:collapse;font-size:0.84rem;}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #334155;}"
+        "th{color:#94a3b8;background:#162033;}code{background:#0f172a;padding:1px 5px;border-radius:4px;font-family:ui-monospace,Consolas,monospace;font-size:0.82em;color:#cbd5e1;}"
+        ".pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:0.74rem;font-weight:700;}"
+        ".pill-ok{background:#14532d;color:#86efac;}.pill-fail{background:#7f1d1d;color:#fecaca;}.pill-info{background:#1e3a5f;color:#bae6fd;}"
+        "footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:18px;}"
+    )
+    return (
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
+        f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(hdr)}</title>\n"
+        f"<style>{css}</style>\n</head>\n<body><div class=\"wrap\">\n"
+        f"<header><div><h1>{esc(hdr)}</h1><div>Schema: <code>{WAVE_COMPARE_SCHEMA}</code> | "
+        f"Commits: <code>{esc(diff.get('base_commit') or '-')}</code> &rarr; <code>{esc(diff.get('cand_commit') or '-')}</code> | "
+        f"Strict-P1 Blockers: <code>{len(sp.get('base_blockers') or [])} &rarr; {len(sp.get('cand_blockers') or [])}</code></div></div>"
+        f"<div class=\"{'badge-pass' if ok else 'badge-fail'}\">{esc(ver)} ({esc(diff.get('trend_outcome', '-'))})</div></header>\n"
+        f"<section class=\"card\"><h2>Key KPI Visual Delta</h2>{_render_compare_svg(diff)}</section>\n"
+        f"<section class=\"card\"><h2>Core Real-Silicon Metrics</h2><table><thead><tr><th>Metric</th><th>{esc(b_lbl)}</th><th>{esc(c_lbl)}</th><th>Delta</th><th>Target</th><th>Status</th></tr></thead>"
+        "<tbody>" + "\n".join(m_rows) + "</tbody></table></section>\n"
+        f"<section class=\"card\"><h2>Top COM6 Serial Noise Sources Delta</h2><table><thead><tr><th>Prefix</th><th>{esc(b_lbl)}</th><th>{esc(c_lbl)}</th><th>Delta</th><th>Change</th></tr></thead>"
+        "<tbody>" + ("\n".join(n_rows) or "<tr><td colspan='5'>No serial prefixes observed.</td></tr>") + "</tbody></table></section>\n"
+        "<footer>Generated offline by scripts/cam_eval/wave_compare_live.py (zero external assets).</footer>\n"
+        "</div></body>\n</html>\n"
+    )
+
+
+def _make_offline_w17b_vs_w18_fixtures() -> Tuple[Dict[str, Any], str, Dict[str, Any], str]:
+    """Sanitized real-silicon v58-wave17b baseline vs v58-wave18 target convergence fixtures."""
+    w17b_acc = {
+        "trial": "t155-full-platform-v58-wave17b",
+        "git_commit": "dcfbc0fbd4a604e50edd91e4172790749e4702b5",
+        "boot_to_com7_s": 61.5,
+        "sysctls": {
+            "hw.nx789j_wifi_stats": (
+                "stage=8 state=6 freq=5180 rssi=-68 aspm_armed=1 l1ss=1 hp_live=3572 hp_peak_kib=63785 "
+                "hp_oom=0 hp_bad_frees=0 hot_resets=1 cycles=0 rddm=0 burst_yields=0 dark_wakes=0 hs_caps=3 "
+                "dark_scan_ms=180000 dark_scan_coal=13 scan_coal=14 ctrl_fast_flush=90 rx_pkts=31897 tx_pkts=10862 "
+                "tx_drop=0 tx_ring_full=0 tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 roam_cnt=0 rejoin_cnt=0 disc_cnt=0 "
+                "link_loss=0 deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0"
+            ),
+            "hw.nx789j_cpu_stats": (
+                "gov=1 profile=1 perf_khz=384000/3072000 busy0=1% prime_khz=1017600/3513600 busy1=0% "
+                "gpu_mhz=342/1100 gbusy=0% soc_dc=390 gpu_dc=393 hot_s=202 ddr_ib=0x200 psci_c4=243523 "
+                "cl5=9363 cl5_c0=5669 cl5_c1=3694 cl5_den=1096 osi=1 perr=0(0) wfiskip=21785 pbias=1 "
+                "pmask=0x60 p2p=21901 p2e=126476 pmig=10251 twake=0 c0_m=2 c0_fb=0 c0_c4=636 c0_cl5=81 "
+                "c0_sgi=683 c0_tmr=34 c0_err=0(0) c0_stray=0 cl5_storm=0 cl5_bright=2 gavg=0% gema=0% "
+                "gov_eff=1 batt_dc=330 btherm=0/1 bslumb=2/4 cema=1/0 qlt=0 dem=4/0 gslp=2000 cl5_bo=0/3 td_ign=0"
+            ),
+            "hw.nx789j_cam_ois": "\u0001",
+        },
+        "checks": {
+            "ips_after_ui": 0,
+            "camera_stock_so_ois": {
+                "cam_ois_after": "\u0001",
+                "cam_stats_after": "dev=nx789j live=1 live_on=0 live_sensor=1 live_frames=0 exp_delay=2 ois_mode=0 ois_en=1 ois_err=0 ois_fault=0 live_err=0 pd_err=0",
+                "cam3ad_peak_rss_mb": 555.0,
+                "out": "cam3ad: M3_MF_STILL sid=1 cam_id=0 route=3 N=4+2 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 stock_so_init_rc=0 flags=0x68 svm=0KB rss=568320KB pred=248MB\n",
+            },
+        },
+        "procs_now": "  13  37344 /redwood/bin/cam3ad\n",
+    }
+    w17b_com6 = (
+        c6f._make_offline_healthy_com6_log()
+        + "ECID: 0000052445730001\n"
+        + "dcpu: governor: cpu 3072000 kHz (level 13/13, busiest 100%) prime 3513600 kHz (level 11/11, busiest 100%); GPU 342 MHz; hottest 85.3 C (sensor 104), the GPU's 54 C\n"
+        + "com.apple.xpc.launchd|2026-12-08 07:23:45 (user/501/com.apple.bluetoothd [52]) <Notice>: exited with exit reason (namespace: 28 code: 0x105) - (unknown reason), ran for 12000ms\n"
+        + "com.apple.xpc.launchd|2026-12-08 07:24:05 (user/501/com.apple.bluetoothd [91]) <Notice>: exited with exit reason (namespace: 28 code: 0x105) - (unknown reason), ran for 11500ms\n"
+        + "MiniAppleCredentialManager: bluetoothd[52] DRCS cmd 0x1a unsupported/rejected (inLen=16)\n"
+        + "MiniAppleCredentialManager: coreauthd[128] DRCS cmd 0x33 unsupported/rejected (inLen=44)\n"
+        + "MiniAppleKeyStore: ctkd[127] selector 0x2b not implemented (scalars 1 in, 0 out)\n"
+        + "MiniAppleKeyStore: dasd[80] selector 0x8e not implemented (scalars 1 in, 0 out)\n"
+        + "MiniAppleKeyStore: sharingd[84] selector 0x39 not implemented (scalars 1 in, 0 out)\n"
+        + "MiniAppleKeyStore: SpringBoard[11] selector 0x87 not implemented (scalars 2 in, 0 out)\n"
+        + "QCOM USB LOSS overflow=0 contention=52 transport=0\n"
+        + "HakiosBaseband: wms err cid=1 msg=0x0020 err=0x0038 local=0\n"
+        + "HakiosBaseband: wms err cid=1 msg=0x0020 err=0x0038 local=0\n"
+        + ("adsp: ping\n" * 60)
+        + ("apple80211: configd gets 12/1\n" * 40)
+        + ("periph-bt: file entry\n" * 30)
+    )
+
+    w18_acc = {
+        "trial": "t155-full-platform-v58-wave18",
+        "git_commit": "466c4ca1234567890abcdef",
+        "boot_to_com7_s": 54.2,
+        "sysctls": {
+            "hw.nx789j_wifi_stats": (
+                w17b_acc["sysctls"]["hw.nx789j_wifi_stats"]
+                .replace("hp_peak_kib=63785", "hp_peak_kib=41372")
+                .replace("hot_resets=1", "hot_resets=0")
+                + " hp_reclaim_kib=22413"
+            ),
+            "hw.nx789j_cpu_stats": (
+                w17b_acc["sysctls"]["hw.nx789j_cpu_stats"]
+                .replace("soc_dc=390", "soc_dc=365")
+                .replace("cl5_den=1096", "cl5_den=195")
+                + " dcl5_inh=12/180 tpress=0 bcap=0"
+            ),
+            "hw.nx789j_cam_ois": "\u0001",
+        },
+        "checks": {
+            "ips_after_ui": 0,
+            "camera_stock_so_ois": {
+                "cam_ois_after": "\u0001",
+                "cam_stats_after": "dev=nx789j live=1 live_on=0 live_sensor=1 live_frames=540 exp_delay=2 ois_mode=0 ois_en=1 ois_err=0 ois_fault=0 live_err=0 pd_err=0",
+                "out": (
+                    "cam3ad: M3_MF_STILL sid=6 cam_id=0 route=3 N=4+2 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 stock_so_init_rc=0 flags=0x68 svm=0KB rss=218400KB pred=248MB\n"
+                    "cam3ad: UDC_DEHAZE 2304x1728 plane_abi=1 preset=default custom=0 roi=0[0,0,0,0] status=0 stock_so=1 stock_so_init_rc=0 46.2ms svm_live=0KB rss=252800KB\n"
+                ),
+            },
+        },
+        "procs_now": "  13  36800 /redwood/bin/cam3ad\n",
+    }
+    w18_com6 = (
+        c6f._make_offline_healthy_com6_log()
+        + "dcpu: governor: cpu 2400000 kHz (level 10/13, busiest 92%) prime 2476800 kHz (level 8/11, busiest 88%); GPU 342 MHz; hottest 74.1 C (sensor 104), the GPU's 49 C\n"
+        + ("adsp: summary\n" * 10)
+        + ("apple80211: state change\n" * 5)
+        + ("periph-bt: compact summary\n" * 1)
+    )
+    return w17b_acc, w17b_com6, w18_acc, w18_com6
+
+
+def run_offline_wave_compare_suite() -> Dict[str, Any]:
+    """Deterministic CI suite: 1 full v58-wave17b -> v58-wave18 convergence PASS + 7 fail-closed negative guards."""
+    b_acc, b_c6, c_acc, c_c6 = _make_offline_w17b_vs_w18_fixtures()
+    m_base = extract_wave_metrics(b_acc, b_c6, label="v58-wave17b", source="v58_wave17b.log")
+    m_cand = extract_wave_metrics(c_acc, c_c6, label="v58-wave18", source="v58_wave18.log")
+    d_ok = compare_waves(m_base, m_cand)
+    ht_ok = render_wave_compare_html(d_ok, title="Wave 44 <script>wc()</script>")
+    md_ok = render_wave_compare_markdown(d_ok)
+
+    sc_checks = {
+        "verdict_pass_improved": d_ok["verdict"] == "PASS" and d_ok["trend_outcome"] == "IMPROVED" and d_ok["overall_pass"] is True,
+        "strict_p1_blockers_all_resolved": len(d_ok["strict_p1_blockers_diff"]["base_blockers"]) == 4 and len(d_ok["strict_p1_blockers_diff"]["cand_blockers"]) == 0,
+        "wifi_peak_reduced": m_base["wifi_hp_peak_kib"] == 63785 and m_cand["wifi_hp_peak_kib"] == 41372,
+        "thermal_under_78c": m_base["cold_boot_max_temp_c"] == 85.3 and m_cand["cold_boot_max_temp_c"] == 74.1,
+        "cam3ad_rss_under_368mb": m_base["cam3ad_peak_rss_mb"] == 555.0 and m_cand["cam3ad_peak_rss_mb"] < 368.0,
+        "bt_acm_usb_zero": m_cand["bluetoothd_exits"] == 0 and m_cand["acm_aks_unique"] == 0 and m_cand["usb_loss_max_contention"] == 0,
+        "ois_raw_byte_parsed": m_base["cam_ois_value"] == 1 and m_cand["cam_ois_value"] == 1,
+        "html_xss_zero_cdn_zero_pii_lf": (
+            ht_ok.startswith("<!DOCTYPE html>")
+            and "\r" not in ht_ok and "\r" not in md_ok
+            and "<script>wc()</script>" not in ht_ok
+            and "&lt;script&gt;wc()&lt;/script&gt;" in ht_ok
+            and "http://" not in ht_ok.lower() and "https://" not in ht_ok.lower()
+            and "0000052445730001" not in json.dumps(d_ok)
+        ),
+    }
+    sp = sum(1 for v in sc_checks.values() if v)
+    sf = len(sc_checks) - sp
+    scenarios = {
+        "v58-wave17b-to-v58-wave18-convergence": {"verdict": "PASS" if sf == 0 else "FAIL", "checks_passed": sp, "checks_failed": sf},
+    }
+
+    # 7 Fail-Closed Negative Regression / Breach Guards (ALL MUST BE CAUGHT!)
+    neg_guards: Dict[str, str] = {}
+    neg_cases: List[Tuple[str, Dict[str, Any], str]] = [
+        ("neg_cand_kernel_panic_p0_breach", c_acc, c_c6 + "panic(cpu 0 caller 0xfffffff007001122): test @mtx.c:184\n"),
+        (
+            "neg_cand_used_stock_so_zero_breach",
+            c_acc,
+            c_c6.replace("stock_so=1 ocl=0", "stock_so=0 ocl=1").replace("flags=0x68", "flags=0x70"),
+        ),
+        (
+            "neg_cand_udc_jetsam_neg6_and_rss_over_368mb",
+            c_acc,
+            c_c6 + "cam3ad: WARN UDC_DEHAZE Jetsam safe ceiling exceeded pre_rss=382000KB > 376832KB (status=-6 stock_so=0 stock_so_init_rc=0)\n",
+        ),
+        (
+            "neg_cand_wifi_dma_bad_free_and_peak_regression",
+            dict(
+                c_acc,
+                sysctls=dict(
+                    c_acc["sysctls"],
+                    **{"hw.nx789j_wifi_stats": c_acc["sysctls"]["hw.nx789j_wifi_stats"].replace("hp_bad_frees=0", "hp_bad_frees=2").replace("hp_peak_kib=41372", "hp_peak_kib=72000")},
+                ),
+            ),
+            c_c6,
+        ),
+        (
+            "neg_cand_bluetoothd_and_acm_aks_p1_regression",
+            c_acc,
+            c_c6
+            + "com.apple.xpc.launchd|2026-12-08 (user/501/com.apple.bluetoothd [99]) <Notice>: exited with exit reason (namespace: 28 code: 0x105) - (unknown), ran for 8000ms\n"
+            + "MiniAppleKeyStore: SpringBoard[11] selector 0x87 not implemented (scalars 2 in, 0 out)\n",
+        ),
+        (
+            "neg_cand_thermal_and_cl5_den_regression",
+            dict(
+                c_acc,
+                sysctls=dict(
+                    c_acc["sysctls"],
+                    **{"hw.nx789j_cpu_stats": c_acc["sysctls"]["hw.nx789j_cpu_stats"].replace("cl5_den=195", "cl5_den=1850")},
+                ),
+            ),
+            c_c6.replace("hottest 74.1 C", "hottest 91.2 C"),
+        ),
+        (
+            "neg_cand_usb_loss_contention_regression",
+            c_acc,
+            c_c6 + "QCOM USB LOSS overflow=0 contention=120 transport=0\n",
+        ),
+    ]
+
+    tp = sp
+    tf = sf
+    all_ok = (sf == 0)
+    # Compare against clean m_cand as baseline for pure P1 regressions where base had P1>0
+    for gname, g_acc, g_c6 in neg_cases:
+        mg = extract_wave_metrics(g_acc, g_c6, label=gname, source=gname)
+        ref_base = m_cand if gname in ("neg_cand_bluetoothd_and_acm_aks_p1_regression", "neg_cand_usb_loss_contention_regression") else m_base
+        dg = compare_waves(ref_base, mg)
+        caught = (not dg["overall_pass"]) and dg["has_regression"] is True
+        neg_guards[gname] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            tp += 1
+        else:
+            tf += 1
+            all_ok = False
+
+    return {
+        "schema": WAVE_COMPARE_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "mode": "offline-fixture-wave-compare-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "has_regression": not all_ok,
+        "stock_so_enforced": True,
+        "checks_passed": tp,
+        "checks_failed": tf,
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="NX789J read-only cross-wave real-silicon regression & serial noise comparator"
+    )
+    ap.add_argument("--offline-fixture", choices=("all",), help="Run deterministic offline cross-wave comparison CI suite")
+    ap.add_argument("--base-dir", type=pathlib.Path, help="Baseline real-silicon trial directory (auto-discovers *accept*.json & com6_*.log)")
+    ap.add_argument("--cand-dir", type=pathlib.Path, help="Candidate real-silicon trial directory")
+    ap.add_argument("--base-accept", type=pathlib.Path, help="Baseline accept JSON path")
+    ap.add_argument("--base-com6", type=pathlib.Path, help="Baseline COM6 serial log path")
+    ap.add_argument("--cand-accept", type=pathlib.Path, help="Candidate accept JSON path")
+    ap.add_argument("--cand-com6", type=pathlib.Path, help="Candidate COM6 serial log path")
+    ap.add_argument("--base-label", default=None, help="Baseline wave label (e.g. v58-wave17b)")
+    ap.add_argument("--cand-label", default=None, help="Candidate wave label (e.g. v58-wave18)")
+    ap.add_argument("--title", default=None, help="Custom report title")
+    ap.add_argument("--json-out", type=pathlib.Path, help="Write JSON diff report (pure LF)")
+    ap.add_argument("--md-out", type=pathlib.Path, help="Write GFM Markdown trend table (pure LF)")
+    ap.add_argument("--html-out", type=pathlib.Path, help="Write zero-CDN XSS-safe HTML5 report (pure LF)")
+    ap.add_argument("--json", action="store_true", help="Print JSON to stdout instead of Markdown")
+    ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 on FAIL / REGRESSED")
+    args = ap.parse_args(argv)
+
+    if args.offline_fixture == "all":
+        rep = run_offline_wave_compare_suite()
+        jtxt = json.dumps(rep, indent=2, ensure_ascii=False) + "\n"
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(jtxt, encoding="utf-8", newline="\n")
+        print(jtxt.rstrip())
+        return 0 if rep["overall_pass"] else 2
+
+    b_acc_p, b_c6_p, b_lbl = args.base_accept, args.base_com6, args.base_label
+    c_acc_p, c_c6_p, c_lbl = args.cand_accept, args.cand_com6, args.cand_label
+    if args.base_dir:
+        da, dc, dl = _discover_wave_files(args.base_dir)
+        b_acc_p = b_acc_p or da
+        b_c6_p = b_c6_p or dc
+        b_lbl = b_lbl or dl
+    if args.cand_dir:
+        da, dc, dl = _discover_wave_files(args.cand_dir)
+        c_acc_p = c_acc_p or da
+        c_c6_p = c_c6_p or dc
+        c_lbl = c_lbl or dl
+
+    if not (b_acc_p or b_c6_p) or not (c_acc_p or c_c6_p):
+        ap.error("Specify --offline-fixture all, or --base-dir/--cand-dir, or --base-accept/--base-com6 and --cand-accept/--cand-com6")
+
+    b_acc = json.loads(b_acc_p.read_text(encoding="utf-8", errors="replace")) if (b_acc_p and b_acc_p.is_file()) else None
+    c_acc = json.loads(c_acc_p.read_text(encoding="utf-8", errors="replace")) if (c_acc_p and c_acc_p.is_file()) else None
+    b_c6 = b_c6_p.read_text(encoding="utf-8", errors="replace") if (b_c6_p and b_c6_p.is_file()) else ""
+    c_c6 = c_c6_p.read_text(encoding="utf-8", errors="replace") if (c_c6_p and c_c6_p.is_file()) else ""
+
+    m_base = extract_wave_metrics(b_acc, b_c6, label=b_lbl or "base", source=(b_c6_p.name if b_c6_p else "base"))
+    m_cand = extract_wave_metrics(c_acc, c_c6, label=c_lbl or "cand", source=(c_c6_p.name if c_c6_p else "cand"))
+    diff = compare_waves(m_base, m_cand)
+
+    jtxt = json.dumps(diff, indent=2, ensure_ascii=False) + "\n"
+    mtxt = render_wave_compare_markdown(diff, title=args.title)
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(jtxt, encoding="utf-8", newline="\n")
+    if args.md_out:
+        args.md_out.parent.mkdir(parents=True, exist_ok=True)
+        args.md_out.write_text(mtxt, encoding="utf-8", newline="\n")
+    if args.html_out:
+        args.html_out.parent.mkdir(parents=True, exist_ok=True)
+        args.html_out.write_text(render_wave_compare_html(diff, title=args.title), encoding="utf-8", newline="\n")
+
+    print(jtxt.rstrip() if args.json else mtxt.rstrip())
+    if args.fail_on_regression and not diff["overall_pass"]:
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

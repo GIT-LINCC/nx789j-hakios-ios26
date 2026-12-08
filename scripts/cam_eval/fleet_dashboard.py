@@ -55,6 +55,8 @@ import com6_forensics as c6f  # noqa: E402
 import eval_iq as iq  # noqa: E402
 import golden_raw_replay as grr  # noqa: E402
 import verify_cam_live as vcl  # noqa: E402
+import verify_cam_m3_udc_live as m3u  # noqa: E402
+import wave_compare_live as wcl  # noqa: E402
 
 FLEET_SCHEMA = "nx789j.fleet.dashboard.v1"
 FLEET_DIFF_SCHEMA = "nx789j.fleet.diff.v1"
@@ -72,6 +74,7 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.cam.serial.v1": ("cam_serial", "Camera COM6 Boot & Serial Log", 0),
     "nx789j.cam.parity5.v1": ("cam_parity5", "Camera 5-Stage Stock-Parity Diff", 0),
     "nx789j.cam.golden_raw.v1": ("cam_golden_raw", "Camera Golden-RAW 5-Stage Replay", 0),
+    "nx789j.cam_m3_udc.verify.v1": ("cam_m3_udc", "Camera 4-Stage OIS + M3 MFNR + Front UDC Dehaze", 0),
     "nx789j.com6.forensics.v1": ("com6_forensics", "COM6 Full-System Boot & Crash Forensics", 0),
     "nx789j.effaceable.verify.v1": ("effaceable", "EffaceableStorage (BAG1 / KeyStore)", 0),
     "nx789j.effaceable.series.v1": ("effaceable_series", "EffaceableStorage Time-Series", 0),
@@ -125,6 +128,7 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
 
 SUBSYSTEM_DIFF_META: Dict[str, Tuple[str, str, int]] = {
     # schema -> (domain, Display Name, P0 criticality on non-safety regression: 0=P0/P1, 1=P1)
+    "nx789j.wave.compare.v1": ("wave_compare", "Cross-Wave Real-Silicon Regression & Noise Diff", 0),
     "nx789j.cam.diff.v1": ("cam", "Camera Live & Series Diff", 0),
     "nx789j.effaceable.diff.v1": ("effaceable", "EffaceableStorage BAG1 Diff", 0),
     "nx789j.wifi.diff.v1": ("wifi", "WCN7860 Wi-Fi 7 Diff", 0),
@@ -197,6 +201,19 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
             f"scenes=G:{obj.get('scenes_green', 0)}/Y:{obj.get('scenes_yellow', 0)}/R:{obj.get('scenes_red', 0)}, "
             f"same_raw={obj.get('same_raw_verified')}, USED_STOCK_SO={obj.get('stock_so_enforced')}, "
             f"ois_flagged={obj.get('ois_flagged', False)}"
+        )
+    if schema == "nx789j.cam_m3_udc.verify.v1":
+        if "scenarios" in obj and isinstance(obj.get("scenarios"), dict):
+            ng = obj.get("negative_guards") or {}
+            return (
+                f"mode={obj.get('mode', 'm3-udc-all')}, scenarios={len(obj['scenarios'])}, "
+                f"neg_caught={sum(1 for v in ng.values() if v == 'CAUGHT')}/{len(ng)}"
+            )
+        st = obj.get("stages") if isinstance(obj.get("stages"), dict) else {}
+        sp = sum(1 for v in st.values() if isinstance(v, dict) and v.get("pass"))
+        return (
+            f"stages={sp}/4, USED_STOCK_SO={obj.get('stock_so_enforced')}, "
+            f"udc_zero_neg6={obj.get('udc_zero_jetsam_neg6')}, peak_rss={obj.get('peak_rss_kb', 0)}KB"
         )
     if schema == "nx789j.com6.forensics.v1":
         if "scenarios" in obj and isinstance(obj.get("scenarios"), dict):
@@ -1874,6 +1891,10 @@ def discover_offline_ci_jobs(
             continue
         if p.name.endswith("_live.py") or p.name == "verify_v10_slot_a.py":
             candidates.append(p)
+    for extra_rel in ("scripts/cam_eval/com6_forensics.py", "scripts/cam_eval/wave_compare_live.py"):
+        ep = repo_root / extra_rel
+        if ep.is_file() and ep not in candidates:
+            candidates.append(ep)
 
     for script in candidates:
         rel = script.relative_to(repo_root).as_posix()
@@ -2172,6 +2193,10 @@ def discover_live_com7_jobs(
         if rel_parts & skip_dirs or any(part.startswith("tmp_") for part in rel_parts):
             continue
         dom = re.sub(r"^verify_|_live\.py$", "", p.name).lower()
+        # Active post-burst workflow verifiers (e.g. verify_cam_m3_udc_live.py) require an explicit
+        # `--only cam_m3_udc` opt-in rather than cold-boot idle COM7 auto-discovery.
+        if not only_set and p.name == "verify_cam_m3_udc_live.py":
+            continue
         if only_set and dom not in only_set and p.stem.lower() not in only_set:
             continue
         scripts.append(p)
@@ -2601,6 +2626,10 @@ def discover_serial_log_jobs(repo_root: pathlib.Path, serial_log: pathlib.Path) 
             continue
         if p.name.endswith("_live.py") or p.name == "verify_v10_slot_a.py":
             candidates.append(p)
+    for extra_rel in ("scripts/cam_eval/com6_forensics.py", "scripts/cam_eval/wave_compare_live.py"):
+        ep = repo_root / extra_rel
+        if ep.is_file() and ep not in candidates:
+            candidates.append(ep)
 
     for script in candidates:
         rel = script.relative_to(repo_root).as_posix()
@@ -3153,6 +3182,7 @@ def extract_silicon_wave_snapshot(
     merge_live_com7: bool = False,
     timeout_s: int = 30,
     strict_live: bool = False,
+    strict_p1: bool = False,
 ) -> Dict[str, Any]:
     """Build a read-only `nx789j.fleet.dashboard.v1` snapshot enriched with real-silicon boot/thermal/power telemetry."""
     wdir = pathlib.Path(wave_dir)
@@ -3174,6 +3204,7 @@ def extract_silicon_wave_snapshot(
     live_runs: List[Dict[str, Any]] = []
 
     # 1. Read latest `*accept*.json` for cold-boot latency, dark/bright thermal & battery current
+    cam_ois_raw_acc: Any = None
     accept_files = sorted(wdir.glob("*accept*.json"))
     if accept_files:
         try:
@@ -3184,6 +3215,12 @@ def extract_silicon_wave_snapshot(
                 if acc.get("boot_to_com7_s") is not None:
                     sil["cold_boot_s"] = round(float(acc["boot_to_com7_s"]), 1)
                 checks = acc.get("checks") if isinstance(acc.get("checks"), dict) else {}
+                sysctls_acc = acc.get("sysctls") if isinstance(acc.get("sysctls"), dict) else {}
+                cam_so_blk = checks.get("camera_stock_so_ois") if isinstance(checks.get("camera_stock_so_ois"), dict) else {}
+                if cam_so_blk.get("cam_ois_after") is not None:
+                    cam_ois_raw_acc = cam_so_blk.get("cam_ois_after")
+                elif sysctls_acc.get("hw.nx789j_cam_ois") is not None:
+                    cam_ois_raw_acc = sysctls_acc.get("hw.nx789j_cam_ois")
                 if isinstance(checks.get("ips_after_ui"), int):
                     sil["ips_crashes"] = int(checks["ips_after_ui"])
                 dark_keys = ["dark_t60s", "dark_t20s", "dark_and_qtee", "wave10_sysctls_dark", "wave9_sysctls"]
@@ -3367,13 +3404,15 @@ def extract_silicon_wave_snapshot(
     if com6_files:
         com6 = com6_files[-1]
         com6_tel: Dict[str, Any] = {}
-        com6_forensics_rep = c6f.analyze_com6_file(com6, strict_p1=False)
+        com6_forensics_rep = c6f.analyze_com6_file(com6, strict_p1=strict_p1, cam_ois_sysctl=cam_ois_raw_acc)
         p0b = com6_forensics_rep.get("p0") or {}
         p1b = com6_forensics_rep.get("p1") or {}
         bc = com6_forensics_rep.get("boot_confirmations") or {}
         ul = p1b.get("qcom_usb_loss") or {}
         sil["com6_p0_count"] = int(com6_forensics_rep.get("p0_count", 0))
         sil["com6_p1_count"] = int(com6_forensics_rep.get("p1_count", 0))
+        sil["com6_strict_p1"] = bool(strict_p1)
+        sil["com6_strict_p1_blockers"] = list(com6_forensics_rep.get("strict_p1_blockers") or [])
         sil["com6_panic_count"] = int(p0b.get("panic_count", 0))
         sil["com6_fatal_signal_count"] = len(p0b.get("fatal_signals") or [])
         sil["com6_bt_nonzero_exits"] = len(p1b.get("bluetoothd_nonzero_exits") or [])
@@ -3383,7 +3422,11 @@ def extract_silicon_wave_snapshot(
         sil["com6_effaceable_ok"] = bool(bc.get("effaceable_started") and bc.get("effaceable_crypto_pass"))
         sil["com6_gpu_ring_nc_ok"] = bool(bc.get("gpu_ring_nc_ok"))
         sil["com6_psci_osi_ok"] = bool(bc.get("psci_runtime_osi") == 1 or bc.get("psci_ldr_osi") == 1)
-        if int(com6_forensics_rep.get("p0_count", 0)) > 0 or com6_forensics_rep.get("stock_so_enforced") is False:
+        if (
+            int(com6_forensics_rep.get("p0_count", 0)) > 0
+            or com6_forensics_rep.get("stock_so_enforced") is False
+            or (strict_p1 and int(com6_forensics_rep.get("p1_count", 0)) > 0)
+        ):
             inputs.append(("com6_forensics", com6_forensics_rep))
         if replay_com6:
             sr_in, serial_runs = run_fleet_serial_log_audit(
@@ -6703,7 +6746,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Diff two nx789j.fleet.dashboard.v1 snapshots or signed morning bundle dirs and gate cross-wave regressions",
     )
     ap.add_argument("--max-parity-drop", type=float, default=0.25, help="Max allowed Camera ObjParity/10 drop in --compare-fleet / --fleet-trend (default: 0.25)")
-    ap.add_argument("--offline-fixture", choices=("all", "bundle-all", "trend-all", "parity5-all", "golden-raw-all", "com6-forensics-all"), help="Run deterministic offline fleet CI fixture suite (all / bundle-all / trend-all / parity5-all / golden-raw-all / com6-forensics-all)")
+    ap.add_argument(
+        "--offline-fixture",
+        choices=("all", "bundle-all", "trend-all", "parity5-all", "golden-raw-all", "com6-forensics-all", "m3-udc-all", "wave-compare-all"),
+        help="Run deterministic offline fleet CI fixture suite (all / bundle-all / trend-all / parity5-all / golden-raw-all / com6-forensics-all / m3-udc-all / wave-compare-all)",
+    )
     ap.add_argument(
         "--run-all-offline-ci",
         action="store_true",
@@ -6828,6 +6875,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     merge_live_com7=args.silicon_merge_live_com7,
                     timeout_s=args.ci_timeout,
                     strict_live=(args.strict_live or args.strict_serial),
+                    strict_p1=args.strict_p1,
                 )
                 sil_entries.append((str(snap.get("wave_name") or sdir.name), snap))
             sil_entries.sort(key=lambda item: _natural_wave_sort_key(item[0]))
@@ -6876,7 +6924,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"(waves={tb_man['total_waves']}, latest={tb_man['wave_name']}, verdict={tb_man['verdict']}, "
                 f"artifacts={tb_man['artifact_count']}, verify={tb_man.get('self_verify_summary', '-')})"
             )
-        if t_audit_errs or (args.fail_on_regression and (not ledger["overall_pass"] or not tb_ok)):
+        if t_audit_errs or ((args.fail_on_regression or args.strict_p1) and (not ledger["overall_pass"] or not tb_ok)):
             return 2
         return 0
 
@@ -6917,10 +6965,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             res = grr.run_offline_golden_raw_suite()
         elif args.offline_fixture == "com6-forensics-all":
             res = c6f.run_offline_com6_forensics_suite()
+        elif args.offline_fixture == "m3-udc-all":
+            res = m3u.run_offline_m3_udc_suite()
+        elif args.offline_fixture == "wave-compare-all":
+            res = wcl.run_offline_wave_compare_suite()
         else:
             res = run_offline_fleet_suite()
         print(json.dumps(res, indent=2, ensure_ascii=False))
-        return 0 if res["verdict"] == "PASS" else (2 if args.offline_fixture in ("bundle-all", "trend-all", "parity5-all", "golden-raw-all", "com6-forensics-all") else 1)
+        return 0 if res["verdict"] == "PASS" else (2 if args.offline_fixture in ("bundle-all", "trend-all", "parity5-all", "golden-raw-all", "com6-forensics-all", "m3-udc-all", "wave-compare-all") else 1)
 
     if (
         args.com6_forensics
@@ -6943,7 +6995,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.json_out:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_text(json.dumps(crep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
-        if args.fail_on_regression and not crep["overall_pass"]:
+        if (args.fail_on_regression or args.strict_p1) and not crep["overall_pass"]:
             return 2
         return 0
 
@@ -7094,7 +7146,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.live_digest_md.write_text(digest_md, encoding="utf-8", newline="\n")
 
     if (bundle_man and bundle_man.get("input_integrity_errors")) or (
-        args.fail_on_regression and (not fleet["overall_pass"] or not bundle_ok or not bundle_tree_ok)
+        (args.fail_on_regression or args.strict_p1) and (not fleet["overall_pass"] or not bundle_ok or not bundle_tree_ok)
     ):
         return 2
     return 0

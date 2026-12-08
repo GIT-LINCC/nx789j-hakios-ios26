@@ -22,6 +22,7 @@ import com6_forensics as c6f  # noqa: E402
 import fleet_dashboard as fd  # noqa: E402
 import verify_cam_live as vcl  # noqa: E402
 import verify_cam_m3_udc_live as m3u  # noqa: E402
+import wave_compare_live as wcl  # noqa: E402
 
 
 class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
@@ -624,14 +625,267 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
         self.assertEqual(n_m3u["key"], "cam_m3_udc")
         self.assertTrue(n_m3u["readonly"])
 
-        # 2) Pure LF (zero CR bytes) across all 3 Wave 43 files
+        # 2) Pure LF (zero CR bytes) across all Wave 43/44 files
         for fname in (
             "com6_forensics.py",
             "verify_cam_m3_udc_live.py",
+            "wave_compare_live.py",
+            "fleet_dashboard.py",
             "test_com6_forensics_host.py",
         ):
             raw = (THIS_DIR / fname).read_bytes()
             self.assertEqual(raw.count(b"\r"), 0, f"CR found in {fname}")
+
+    def test_13_wave_compare_offline_fixture_all_and_schema(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_w44_wc_fx_") as td:
+            j_out = pathlib.Path(td) / "wc_fx.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_compare_live.py"),
+                    "--offline-fixture", "all", "--json-out", str(j_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            obj = json.loads(r.stdout)
+            self.assertEqual(obj["schema"], wcl.WAVE_COMPARE_SCHEMA)
+            self.assertTrue(obj["readonly"])
+            self.assertFalse(obj["lun5_touched"])
+            self.assertTrue(obj["zero_pii_ok"])
+            self.assertEqual(obj["verdict"], "PASS")
+            self.assertTrue(obj["overall_pass"])
+            self.assertFalse(obj["has_regression"])
+            self.assertEqual(len(obj["negative_guards"]), 7)
+            self.assertEqual(set(obj["negative_guards"].values()), {"CAUGHT"})
+            self.assertEqual(j_out.read_bytes().count(b"\r"), 0)
+
+    def test_14_wave_compare_cli_files_and_dirs_w17b_vs_w18_convergence_xss_zero_pii(self) -> None:
+        b_acc, b_c6, c_acc, c_c6 = wcl._make_offline_w17b_vs_w18_fixtures()
+        with tempfile.TemporaryDirectory(prefix="test_w44_wc_cli_") as td:
+            tdp = pathlib.Path(td)
+            bdir = tdp / "t155-full-platform-v58-wave17b"
+            cdir = tdp / "t155-full-platform-v58-wave18"
+            bdir.mkdir()
+            cdir.mkdir()
+            (bdir / "v58_wave17b_accept.json").write_text(json.dumps(b_acc) + "\n", encoding="utf-8", newline="\n")
+            (bdir / "com6_v58_wave17b.log").write_text(b_c6, encoding="utf-8", newline="\n")
+            (cdir / "v58_wave18_accept.json").write_text(json.dumps(c_acc) + "\n", encoding="utf-8", newline="\n")
+            (cdir / "com6_v58_wave18.log").write_text(c_c6, encoding="utf-8", newline="\n")
+
+            j_out, m_out, h_out = tdp / "cmp.json", tdp / "cmp.md", tdp / "cmp.html"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_compare_live.py"),
+                    "--base-dir", str(bdir), "--cand-dir", str(cdir),
+                    "--title", "Wave 44 <script>cmp()</script>",
+                    "--json-out", str(j_out), "--md-out", str(m_out), "--html-out", str(h_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            dj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(dj["verdict"], "PASS")
+            self.assertEqual(dj["trend_outcome"], "IMPROVED")
+            self.assertEqual((dj["base_label"], dj["cand_label"]), ("v58-wave17b", "v58-wave18"))
+            by_k = {row["key"]: row for row in dj["metrics_table"]}
+            self.assertEqual((by_k["wifi_hp_peak_kib"]["base"], by_k["wifi_hp_peak_kib"]["cand"]), (63785, 41372))
+            self.assertEqual((by_k["cold_boot_max_temp_c"]["base"], by_k["cold_boot_max_temp_c"]["cand"]), (85.3, 74.1))
+            self.assertEqual((by_k["cl5_den"]["base"], by_k["cl5_den"]["cand"]), (1096, 195))
+            self.assertEqual((by_k["bluetoothd_exits"]["base"], by_k["bluetoothd_exits"]["cand"]), (2, 0))
+            self.assertEqual((by_k["acm_aks_unique"]["base"], by_k["acm_aks_unique"]["cand"]), (6, 0))
+            self.assertEqual((by_k["usb_loss_max_contention"]["base"], by_k["usb_loss_max_contention"]["cand"]), (52, 0))
+            self.assertLess(by_k["cam3ad_peak_rss_mb"]["cand"], 368.0)
+            self.assertTrue(by_k["cam_used_stock_so_enforced"]["cand"])
+            self.assertEqual(len(dj["strict_p1_blockers_diff"]["resolved"]), 4)
+            self.assertEqual(dj["strict_p1_blockers_diff"]["cand_blockers"], [])
+
+            nd = {row["prefix"]: row for row in dj["noise_source_deltas"]}
+            self.assertLess(nd["adsp"]["delta"], 0)
+            self.assertLess(nd["apple80211"]["delta"], 0)
+            self.assertLess(nd["periph-bt"]["delta"], 0)
+
+            for fp in (j_out, m_out, h_out):
+                raw = fp.read_bytes()
+                self.assertEqual(raw.count(b"\r"), 0, f"CR in {fp.name}")
+                self.assertNotIn(b"0000052445730001", raw)
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("<script>cmp()</script>", ht)
+            self.assertIn("&lt;script&gt;cmp()&lt;/script&gt;", ht)
+            self.assertNotIn("http://", ht.lower())
+            self.assertNotIn("https://", ht.lower())
+
+    def test_15_wave_compare_all_regression_and_breach_gates_exit2(self) -> None:
+        _, _, c_acc, c_c6 = wcl._make_offline_w17b_vs_w18_fixtures()
+        bad_cases = [
+            ("panic", c_acc, c_c6 + "panic(cpu 0 caller 0xfffffff007001122): test @mtx.c:184\n", "COM6_P0_REGRESSION"),
+            ("stock_so_0", c_acc, c_c6.replace("stock_so=1 ocl=0", "stock_so=0 ocl=1").replace("flags=0x68", "flags=0x70"), "STOCK_SO_BYPASS_VIOLATION"),
+            ("udc_neg6", c_acc, c_c6 + "cam3ad: WARN UDC_DEHAZE Jetsam safe ceiling exceeded pre_rss=382000KB > 376832KB (status=-6 stock_so=0 stock_so_init_rc=0)\n", "UDC_DEHAZE_JETSAM_REJECT"),
+            ("cam_rss_400mb", dict(c_acc, checks=dict(c_acc["checks"], camera_stock_so_ois=dict(c_acc["checks"]["camera_stock_so_ois"], cam3ad_peak_rss_mb=400.0))), c_c6, "CAM3AD_JETSAM_OVER_368MB"),
+            ("wifi_bad_free", dict(c_acc, sysctls=dict(c_acc["sysctls"], **{"hw.nx789j_wifi_stats": c_acc["sysctls"]["hw.nx789j_wifi_stats"].replace("hp_bad_frees=0", "hp_bad_frees=1")})), c_c6, "WIFI_DMA_HEAP_BAD_FREE"),
+            ("bt_p1_reg", c_acc, c_c6 + "com.apple.xpc.launchd|2026-12-08 (user/501/com.apple.bluetoothd [55]) <Notice>: exited with exit reason (namespace: 28 code: 0x105) - (unknown), ran for 9000ms\n", None),
+            ("usb_p1_reg", c_acc, c_c6 + "QCOM USB LOSS overflow=0 contention=80 transport=0\n", None),
+            ("therm_reg", c_acc, c_c6.replace("hottest 74.1 C", "hottest 89.5 C"), None),
+        ]
+        with tempfile.TemporaryDirectory(prefix="test_w44_wc_bad_") as td:
+            tdp = pathlib.Path(td)
+            ba = tdp / "b_acc.json"
+            bc = tdp / "b_c6.log"
+            ba.write_text(json.dumps(c_acc) + "\n", encoding="utf-8", newline="\n")
+            bc.write_text(c_c6, encoding="utf-8", newline="\n")
+            for lbl, g_acc, g_c6, exp_sb in bad_cases:
+                ca = tdp / f"{lbl}_acc.json"
+                cc = tdp / f"{lbl}_c6.log"
+                ca.write_text(json.dumps(g_acc) + "\n", encoding="utf-8", newline="\n")
+                cc.write_text(g_c6, encoding="utf-8", newline="\n")
+                r = subprocess.run(
+                    [
+                        sys.executable, str(THIS_DIR / "wave_compare_live.py"),
+                        "--base-accept", str(ba), "--base-com6", str(bc),
+                        "--cand-accept", str(ca), "--cand-com6", str(cc),
+                        "--json", "--fail-on-regression",
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r.returncode, 2, f"{lbl} must exit 2: {r.stdout}")
+                dj = json.loads(r.stdout)
+                self.assertFalse(dj["overall_pass"], lbl)
+                self.assertTrue(dj["has_regression"], lbl)
+                if exp_sb:
+                    self.assertIn(exp_sb, dj["safety_breaches"], lbl)
+
+    def test_16_wave_compare_real_silicon_v58w17b_baseline_extraction(self) -> None:
+        real_w17b_dir = pathlib.Path(r"L:\hakios-artifacts\nx789j\perf\t155-full-platform-v58-wave17b")
+        _, _, w18_acc, w18_c6 = wcl._make_offline_w17b_vs_w18_fixtures()
+        if real_w17b_dir.is_dir() and list(real_w17b_dir.glob("*accept*.json")) and list(real_w17b_dir.glob("com6_*.log")):
+            with tempfile.TemporaryDirectory(prefix="test_w44_real_w17b_") as td:
+                cdir = pathlib.Path(td) / "t155-full-platform-v58-wave18"
+                cdir.mkdir()
+                (cdir / "v58_wave18_accept.json").write_text(json.dumps(w18_acc) + "\n", encoding="utf-8", newline="\n")
+                (cdir / "com6_v58_wave18.log").write_text(w18_c6, encoding="utf-8", newline="\n")
+                r = subprocess.run(
+                    [
+                        sys.executable, str(THIS_DIR / "wave_compare_live.py"),
+                        "--base-dir", str(real_w17b_dir), "--cand-dir", str(cdir),
+                        "--json", "--fail-on-regression",
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                dj = json.loads(r.stdout)
+                bs = dj["base_summary"]
+                self.assertEqual(bs["com6_total_lines"], 9536)
+                self.assertEqual(bs["wifi_hp_peak_kib"], 63785)
+                self.assertGreaterEqual(bs["wifi_field_count"], 35)
+                self.assertGreaterEqual(bs["cpu_field_count"], 48)
+                self.assertEqual(bs["cold_boot_max_temp_c"], 85.3)
+                self.assertEqual(bs["cold_boot_hottest_sensor"], 104)
+                self.assertEqual(bs["cl5_den"], 1096)
+                self.assertEqual(bs["bluetoothd_exits"], 2)
+                self.assertEqual(bs["acm_aks_unique"], 6)
+                self.assertEqual(bs["usb_loss_max_contention"], 52)
+                self.assertEqual(bs["cam_ois_value"], 1)
+                self.assertEqual(dj["verdict"], "PASS")
+                self.assertEqual(dj["trend_outcome"], "IMPROVED")
+                self.assertNotIn("0000052445730001", r.stdout)
+        else:
+            # Portable headless Linux/xiaoxin fallback using sanitized v58-wave17b fixture
+            b_acc, b_c6, _, _ = wcl._make_offline_w17b_vs_w18_fixtures()
+            mb = wcl.extract_wave_metrics(b_acc, b_c6, label="v58-wave17b")
+            mc = wcl.extract_wave_metrics(w18_acc, w18_c6, label="v58-wave18")
+            dj = wcl.compare_waves(mb, mc)
+            self.assertEqual((mb["wifi_hp_peak_kib"], mb["cold_boot_max_temp_c"], mb["cl5_den"]), (63785, 85.3, 1096))
+            self.assertEqual((dj["verdict"], dj["trend_outcome"]), ("PASS", "IMPROVED"))
+
+    def test_17_fleet_dashboard_w44_offline_ci_discovery_strict_p1_and_com7_filter(self) -> None:
+        repo_root = THIS_DIR.parents[1]
+
+        # 1) discover_offline_ci_jobs discovers verify_cam_m3_udc_live.py, com6_forensics.py & wave_compare_live.py
+        ci_jobs = fd.discover_offline_ci_jobs(repo_root)
+        ci_tags = [j["tag"] for j in ci_jobs]
+        self.assertTrue(any("verify_cam_m3_udc_live.py:all" in t for t in ci_tags), ci_tags)
+        self.assertTrue(any("com6_forensics.py:all" in t for t in ci_tags), ci_tags)
+        self.assertTrue(any("wave_compare_live.py:all" in t for t in ci_tags), ci_tags)
+
+        # 2) discover_live_com7_jobs skips burst-only verify_cam_m3_udc_live.py by default, includes with --only cam_m3_udc
+        live_def = fd.discover_live_com7_jobs(repo_root, "COM7")
+        self.assertFalse(any("verify_cam_m3_udc_live.py" in j["tag"] for j in live_def))
+        live_opt = fd.discover_live_com7_jobs(repo_root, "COM7", only_filter=["cam_m3_udc"])
+        self.assertEqual(len(live_opt), 1)
+        self.assertIn("verify_cam_m3_udc_live.py", live_opt[0]["tag"])
+
+        # 3) fleet_dashboard --offline-fixture m3-udc-all & wave-compare-all PASS
+        for fx_name in ("m3-udc-all", "wave-compare-all"):
+            r_fx = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--offline-fixture", fx_name],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_fx.returncode, 0, f"{fx_name}: {r_fx.stdout + r_fx.stderr}")
+            self.assertEqual(json.loads(r_fx.stdout)["verdict"], "PASS")
+
+        # 4) --strict-p1 forwarding across --com6-forensics, --serial-log & extract_silicon_wave_snapshot
+        p1_only = c6f._make_offline_healthy_com6_log() + "QCOM USB LOSS overflow=0 contention=52 transport=0\n"
+        with tempfile.TemporaryDirectory(prefix="test_w44_fl_sp1_") as td:
+            tdp = pathlib.Path(td)
+            p1_log = tdp / "com6_p1.log"
+            p1_log.write_text(p1_only, encoding="utf-8", newline="\n")
+            mrepo = tdp / "mrepo"
+            (mrepo / "scripts").mkdir(parents=True)
+
+            # Standalone --com6-forensics --strict-p1 exits 2 even without --fail-on-regression
+            r_c6s = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--com6-forensics", str(p1_log), "--strict-p1"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_c6s.returncode, 2)
+
+            # Combined --serial-log --strict-p1 exits 2 and includes strict_p1=True in fleet JSON
+            fj_out = tdp / "ser_sp1.json"
+            r_sers = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--serial-log", str(p1_log), "--repo-root", str(mrepo),
+                    "--strict-p1", "--json-out", str(fj_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_sers.returncode, 2)
+            fj = json.loads(fj_out.read_text(encoding="utf-8"))
+            self.assertFalse(fj["overall_pass"])
+            self.assertTrue(fj["com6_forensics"]["strict_p1"])
+
+            # extract_silicon_wave_snapshot(..., strict_p1=True) fails closed on P1
+            wdir = tdp / "t155-full-platform-v58-wave17b"
+            wdir.mkdir()
+            (wdir / "com6_v58_wave17b.log").write_text(p1_only, encoding="utf-8", newline="\n")
+            snap_def = fd.extract_silicon_wave_snapshot(wdir, mrepo, replay_com6=False, strict_p1=False)
+            snap_str = fd.extract_silicon_wave_snapshot(wdir, mrepo, replay_com6=False, strict_p1=True)
+            self.assertTrue(snap_def["overall_pass"])
+            self.assertFalse(snap_str["overall_pass"])
+            self.assertEqual(snap_str["verdict"], "FAIL")
+            self.assertTrue(snap_str["silicon_telemetry"]["com6_strict_p1"])
+            self.assertIn("P1_QCOM_USB_LOSS", snap_str["silicon_telemetry"]["com6_strict_p1_blockers"])
+
+    def test_18_wave44_run_all_host_tests_other_zero_and_fleet_diff_interop(self) -> None:
+        # 1) normalize_subsystem_diff ingests nx789j.wave.compare.v1 as first-class `wave_compare`
+        wc_ok = wcl.run_offline_wave_compare_suite()
+        nd = fd.normalize_subsystem_diff(wc_ok, "wave_compare.json")
+        self.assertIsNotNone(nd)
+        self.assertEqual(nd["domain"], "wave_compare")
+        self.assertEqual(nd["verdict"], "PASS")
+        self.assertTrue(nd["readonly"])
+
+        # 2) scripts/kernel/run_all_host_tests.py --list preserves `other == 0` when present in repo
+        runner = THIS_DIR.parents[1] / "scripts" / "kernel" / "run_all_host_tests.py"
+        if runner.is_file():
+            r_ls = subprocess.run(
+                [sys.executable, str(runner), "--list"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ls.returncode, 0, r_ls.stdout + r_ls.stderr)
+            self.assertNotIn("[other/", r_ls.stdout)
+            self.assertNotIn("other:", r_ls.stdout)
+            self.assertIn("test_com6_forensics_host.py", r_ls.stdout)
 
 
 if __name__ == "__main__":
