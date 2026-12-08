@@ -564,6 +564,7 @@ static volatile uint64_t g_stat_prime_ramp_damps;  /* total Wave-24 non-touch Pr
 static volatile uint32_t g_stat_dark_cl5_inh;      /* active Wave-25 dark high-concurrency/burst CL5 inhibit */
 static volatile uint64_t g_stat_dark_cl5_trips;    /* total Wave-25 dark CL5 inhibit activations */
 static volatile uint64_t g_stat_boot_therm_caps;   /* total Wave-25 cold-boot/passive thermal soft-cap hits */
+static volatile uint64_t g_stat_ddr_steps;         /* total Wave-26 smooth DDR IB step-down/filter actions */
 static volatile int      g_thermal_running;        /* kern.redwood.thermal_running (default 0: zero 1Hz dark wakeup) */
 static volatile int      g_thermal_pressure;       /* kern.redwood.thermal_pressure (iOS OSThermalPressureLevel 0..4) */
 
@@ -2686,6 +2687,75 @@ dada_ios_thermal_pressure_w25(int32_t soc_dc, int32_t gpu_dc, uint32_t batt_lvl,
 }
 /* ---- End pure v58-w25 cold-boot thermal envelope, dark CL5 burst inhibit & iOS thermal pressure ---- */
 
+/* ---- Pure v58-w26 smooth light-load & dark-screen DDR IB tiering helpers (host-testable, FP_ARITH=0) ---- */
+#define DADA_DDR_DARK_FADEOUT_TICKS_W26 5u      /* 100 ms screen-off fadeout before 0x600 -> 0x200 drop */
+
+/*
+ * Absorb 1-tick (20 ms) non-touch raw gpu_busy blips while calmly at ddr_idle_ib (0x600) so brief
+ * micro-blips (gpu_ema < 80, low CPU freq/demand) do not flap MC0/SH0 0x600 <-> 0x1000 via RPMh.
+ */
+static inline uint32_t
+dada_ddr_smooth_target_ib_w26(int eff_mode, bool panel_dark, bool cam_live, uint32_t touch_stage,
+    uint32_t cur_ib, uint32_t base_target_ib, uint32_t gpu_ema,
+    uint32_t perf_khz, uint32_t perf_demand_khz, uint32_t prime_khz, uint32_t prime_demand_khz,
+    uint32_t ddr_active_ib, uint32_t ddr_idle_ib)
+{
+	if (eff_mode <= 0 || panel_dark || cam_live || touch_stage != 0u) {
+		return base_target_ib;
+	}
+	uint32_t mid_ib = 0x1000u;
+	if (mid_ib > ddr_active_ib) {
+		mid_ib = ddr_active_ib;
+	}
+	if (mid_ib < ddr_idle_ib) {
+		mid_ib = ddr_idle_ib;
+	}
+	uint32_t mid_perf_khz = (eff_mode >= 2) ? 1996800u : 1785600u;
+	if (cur_ib <= ddr_idle_ib && base_target_ib == mid_ib && mid_ib > ddr_idle_ib &&
+	    gpu_ema < 80u && perf_khz < mid_perf_khz && prime_khz < 1958400u &&
+	    perf_demand_khz < 950000u && prime_demand_khz < 1150000u) {
+		return ddr_idle_ib;
+	}
+	return base_target_ib;
+}
+
+/*
+ * Smooth multi-tier DDR IB step-down (eliminates 3.3x bright 0x2000->0x600 & 10x dark tick-0
+ * 0x2000->0x200 cliffs while preserving 100% instant upward scaling and steady-state 0x200 dark):
+ *   - Upward (target_ib >= cur_ib): immediate jump (zero latency penalty).
+ *   - Bright downward: 0x2000 -> 0x1000 intermediate step before 0x1000 -> 0x600.
+ *   - Dark downward: during first 5 ticks (100 ms screen-off fadeout), step 0x2000 -> 0x600;
+ *     once dark_ticks >= 5 (well before dark_ticks>=15 ACV drop), drop cleanly to ddr_dark_ib (0x200).
+ */
+static inline uint32_t
+dada_ddr_step_down_ib_w26(int eff_mode, bool panel_dark, uint32_t dark_ticks,
+    uint32_t cur_ib, uint32_t target_ib, uint32_t ddr_active_ib, uint32_t ddr_idle_ib, uint32_t ddr_dark_ib)
+{
+	if (eff_mode <= 0 || target_ib >= cur_ib) {
+		return target_ib;
+	}
+	if (panel_dark) {
+		uint32_t dark_floor = (ddr_dark_ib < ddr_idle_ib) ? ddr_dark_ib : ddr_idle_ib;
+		if (dark_ticks < DADA_DDR_DARK_FADEOUT_TICKS_W26 &&
+		    cur_ib > ddr_idle_ib && target_ib < ddr_idle_ib) {
+			return ddr_idle_ib;
+		}
+		return (target_ib < dark_floor) ? dark_floor : target_ib;
+	}
+	uint32_t mid_ib = 0x1000u;
+	if (mid_ib > ddr_active_ib) {
+		mid_ib = ddr_active_ib;
+	}
+	if (mid_ib < ddr_idle_ib) {
+		mid_ib = ddr_idle_ib;
+	}
+	if (cur_ib > mid_ib && target_ib < mid_ib) {
+		return mid_ib;
+	}
+	return target_ib;
+}
+/* ---- End pure v58-w26 smooth light-load & dark-screen DDR IB tiering helpers ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -3399,9 +3469,15 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			uint32_t p1_khz = domains > 1 ? dom[1].khz[level[1]] : 0u;
 			uint32_t p1_busy = domains > 1 ? busy[1] : 0u;
 			uint32_t p1_dem = domains > 1 ? cpu_demand_khz[1] : 0u;
-			uint32_t target_ib = dada_ddr_target_ib_v56(eff_mode, panel_dark, cam_live, touch_stage,
+			uint32_t base_target_ib = dada_ddr_target_ib_v56(eff_mode, panel_dark, cam_live, touch_stage,
 			    gpu, gpu_busy, gpu_ema, level[0], p0_khz, busy[0], p0_dem,
 			    p1_lvl, p1_khz, p1_busy, p1_dem, ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
+			uint32_t target_ib = dada_ddr_smooth_target_ib_w26(eff_mode, panel_dark, cam_live, touch_stage,
+			    cur_ddr_ib, base_target_ib, gpu_ema, p0_khz, p0_dem, p1_khz, p1_dem,
+			    ddr_active_ib, ddr_idle_ib);
+			if (target_ib != base_target_ib) {
+				__atomic_add_fetch(&g_stat_ddr_steps, 1ull, __ATOMIC_RELAXED);
+			}
 
 			if (target_ib > cur_ddr_ib) {
 				uint32_t v = 1u << 30 | 1u << 29 | (target_ib & 0x3fff) << 14 | (target_ib & 0x3fff);
@@ -3415,11 +3491,16 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				uint32_t hold_ticks = dada_ddr_hold_ticks_v56(eff_mode, panel_dark, touch_stage,
 				    target_ib, ddr_idle_ib, gpu_ema, window_ms);
 				if (panel_dark || ++ddr_quiet >= hold_ticks) {
-					uint32_t v = 1u << 30 | 1u << 29 | (target_ib & 0x3fff) << 14 | (target_ib & 0x3fff);
+					uint32_t next_ib = dada_ddr_step_down_ib_w26(eff_mode, panel_dark, dark_ticks,
+					    cur_ddr_ib, target_ib, ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
+					if (next_ib != target_ib) {
+						__atomic_add_fetch(&g_stat_ddr_steps, 1ull, __ATOMIC_RELAXED);
+					}
+					uint32_t v = 1u << 30 | 1u << 29 | (next_ib & 0x3fff) << 14 | (next_ib & 0x3fff);
 					ddr_quiet = 0;
 					(void)hakios_rpmh_write("MC0", v);
 					(void)hakios_rpmh_write("SH0", v);
-					cur_ddr_ib = target_ib;
+					cur_ddr_ib = next_ib;
 				}
 			}
 		}
@@ -3732,7 +3813,7 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 		extern uint64_t psci_smp_cl5_busy_skips(void) __attribute__((weak));
 		uint64_t cl5_bsk = (psci_smp_cl5_busy_skips != NULL) ? psci_smp_cl5_busy_skips() : 0ull;
 		int extra4 = snprintf(buf + len, sizeof(buf) - (size_t)len,
-		    " cl5_bo=%u/%llu td_ign=%llu cl5_inh=%u/%llu pr_damp=%llu dcl5_inh=%u/%llu tpress=%d bcap=%llu",
+		    " cl5_bo=%u/%llu td_ign=%llu cl5_inh=%u/%llu pr_damp=%llu dcl5_inh=%u/%llu tpress=%d bcap=%llu ddr_st=%llu",
 		    g_stat_cl5_backoff_lvl,
 		    (unsigned long long)__atomic_load_n(&g_stat_cl5_backoff_trips, __ATOMIC_RELAXED),
 		    (unsigned long long)__atomic_load_n(&g_stat_touch_dark_ignored, __ATOMIC_RELAXED),
@@ -3741,7 +3822,8 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 		    g_stat_dark_cl5_inh,
 		    (unsigned long long)__atomic_load_n(&g_stat_dark_cl5_trips, __ATOMIC_RELAXED),
 		    g_thermal_pressure,
-		    (unsigned long long)__atomic_load_n(&g_stat_boot_therm_caps, __ATOMIC_RELAXED));
+		    (unsigned long long)__atomic_load_n(&g_stat_boot_therm_caps, __ATOMIC_RELAXED),
+		    (unsigned long long)__atomic_load_n(&g_stat_ddr_steps, __ATOMIC_RELAXED));
 		if (extra4 > 0) {
 			len += extra4;
 		}

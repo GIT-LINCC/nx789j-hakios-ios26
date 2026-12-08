@@ -934,6 +934,8 @@ extern void ufshc_v24_on_idle_locked(void) __attribute__((weak));
 extern bool ufshc_v24_hold_pending(void) __attribute__((weak));
 extern bool ufshc_v24_quiesce_can_cancel_call(void) __attribute__((weak));
 extern void ufshc_v24_on_quiesce(void) __attribute__((weak));
+extern uint32_t ufshc_v26_bw_gating_delay_ms(void) __attribute__((weak));
+extern void ufshc_v26_on_bw_on_locked(void) __attribute__((weak));
 
 static uint32_t
 ufs_rcg_hz(vm_offset_t page, uint32_t rcg)
@@ -990,13 +992,15 @@ ufshc_power_idle_cb(__unused thread_call_param_t p0, __unused thread_call_param_
 	if (ufs_bw_on && !hc_dead && !hc_closed && !ufs_power_quiesced &&
 	    os_atomic_load(&hc_in_flight, relaxed) == 0 &&
 	    os_atomic_load(&ufs_io_in_flight, relaxed) == 0) {
-		if (hc_us_since(os_atomic_load(&ufs_bw_last, relaxed)) >= UFS_GATING_DELAY_MS * 1000ULL) {
+		uint32_t gate_ms = (ufshc_v26_bw_gating_delay_ms != NULL)
+		    ? ufshc_v26_bw_gating_delay_ms() : UFS_GATING_DELAY_MS;
+		if (hc_us_since(os_atomic_load(&ufs_bw_last, relaxed)) >= (uint64_t)gate_ms * 1000ULL) {
 			bool ok = ufshc_power_bandwidth(false);
 			os_atomic_store(&ufs_bw_on, false, release);
 			uint64_t offs = ++ufs_bw_offs;
 			if (offs == 1u) {
 				hc_say("ufs: native: bandwidth given back after %u ms idle: %s\n",
-				    UFS_GATING_DELAY_MS, ok ? "ok" : "a request failed");
+				    gate_ms, ok ? "ok" : "a request failed");
 			}
 			if (ufshc_v24_on_idle_locked != NULL &&
 			    os_atomic_load(&hc_in_flight, acquire) == 0 &&
@@ -1005,7 +1009,7 @@ ufshc_power_idle_cb(__unused thread_call_param_t p0, __unused thread_call_param_
 			}
 		} else if (ufs_idle_call != NULL) {
 			uint64_t deadline = 0;
-			clock_interval_to_deadline(UFS_GATING_DELAY_MS, NSEC_PER_MSEC, &deadline);
+			clock_interval_to_deadline(gate_ms, NSEC_PER_MSEC, &deadline);
 			(void)thread_call_enter_delayed(ufs_idle_call, deadline);
 		}
 	} else if (!ufs_bw_on && !hc_dead && !hc_closed && !ufs_power_quiesced &&
@@ -1078,6 +1082,9 @@ ufshc_power_busy(void)
 			if (!ufs_bw_on) {
 				bool ok = ufshc_power_bandwidth(true);
 				os_atomic_store(&ufs_bw_on, true, release);
+				if (ufshc_v26_on_bw_on_locked != NULL) {
+					ufshc_v26_on_bw_on_locked();
+				}
 				if (ufs_bw_ons++ == 0) {
 					hc_say("ufs: native: bandwidth asked (MODE_MAX peak %u KB/s on ufs-ddr, cpu-ufs enabled): %s\n",
 					    UFS_MEM_PEAK_KBPS, ok ? "ok" : "a request failed");
@@ -1097,8 +1104,10 @@ ufshc_power_maybe_schedule_idle(void)
 	if (ufs_power_enabled && ufs_idle_call != NULL && !hc_dead && !hc_closed && !ufs_power_quiesced &&
 	    os_atomic_load(&ufs_bw_on, acquire)) {
 		uint64_t deadline = 0;
+		uint32_t gate_ms = (ufshc_v26_bw_gating_delay_ms != NULL)
+		    ? ufshc_v26_bw_gating_delay_ms() : UFS_GATING_DELAY_MS;
 		os_atomic_store(&ufs_bw_last, mach_absolute_time(), relaxed);
-		clock_interval_to_deadline(UFS_GATING_DELAY_MS, NSEC_PER_MSEC, &deadline);
+		clock_interval_to_deadline(gate_ms, NSEC_PER_MSEC, &deadline);
 		(void)thread_call_enter_delayed(ufs_idle_call, deadline);
 	}
 }
@@ -1388,6 +1397,138 @@ ufs_v24_quiesce_can_cancel_call(int preempt_lvl, bool irqs_en)
 }
 /* ---- End pure v58-w23b UFS quiesce atomic-context safety helpers ---- */
 
+/* ---- Pure v58-w26 UFS adaptive BW gating, sustained dark-hold & SM8750 AH8/HWCG safety helpers ---- */
+#define UFS_W26_BW_GATE_DARK_MS         50u     /* dark idle keeps fast 50 ms BW retirement for standby power */
+#define UFS_W26_BW_GATE_BRIGHT_BASE_MS  100u    /* bright base coalesces 50..99 ms inter-page RPMh vote flaps */
+#define UFS_W26_BW_GATE_BRIGHT_MID_MS   200u    /* bright rapid burst tier 1 */
+#define UFS_W26_BW_GATE_BRIGHT_MAX_MS   300u    /* bright sustained burst cap (still retires <=300 ms idle) */
+#define UFS_W26_BW_BURST_WIN_US         500000ULL  /* consecutive bw_on <=500 ms indicates burst thrash */
+#define UFS_W26_BW_QUIET_RESET_US       2000000ULL /* >=2 s quiet resets bright BW burst streak */
+#define UFS_W26_DARK_THRASH_EXT_WIN_US  5000000ULL /* 5 s iOS dark journal write spacing */
+#define UFS_W26_DARK_THRASH_QUIET_US    15000000ULL/* 15 s quiet resets extended dark hold back to 300 ms */
+#define UFS_W26_DARK_HOLD_EXT_CAP_MS    2000u   /* tier-3 dark burst cap (2 s) cuts NOM<->SVS flaps */
+#define UFS_W26_HWCG_ALL_MASK           0x7u    /* AXI + UniPro + ICE CBCR HW_CTL all armed */
+
+/*
+ * SM8750 AH8/HWCG fail-closed opt-in gate (upstream Linux ufs-qcom.c + live v58-wave17b silicon):
+ *   - ufs_ah8 stays strictly 0 by default (UEFI UFSDxe dual-driver has no DME_HIBER_EXIT recovery).
+ *   - Even when explicitly opted in (ufs_ah8=1), refuse AH8 programming if GCC CBCR HW_CTL is off
+ *     (hwcg_mask != 0x7, live NX789J reports hwcg=0x0) or any prior RCG/IO error has latched.
+ */
+static inline bool
+ufs_v26_ah8_hwcg_safe(uint32_t hwcg_mask, uint32_t scale_err, uint32_t io_err_latch)
+{
+	return (hwcg_mask == UFS_W26_HWCG_ALL_MASK) && (scale_err == 0u) && (io_err_latch == 0u);
+}
+
+/*
+ * Adaptive UFS RPMh bandwidth retirement delay (ms):
+ *   - Dark screen: stays 50 ms (fast standby vote retirement; 100 ms only on tight dark burst).
+ *   - Bright screen: 100 ms base -> 200 ms -> 300 ms cap on back-to-back bw_on flaps (<=500 ms),
+ *     eliminating 6-BCM RPMh vote churn during boot/app launch while retiring <=300 ms after idle.
+ */
+static inline uint32_t
+ufs_v26_bw_gating_delay_ms(bool panel_dark, uint64_t since_last_on_us, uint32_t burst_streak)
+{
+	if (since_last_on_us >= UFS_W26_BW_QUIET_RESET_US) {
+		burst_streak = 0u;
+	}
+	if (panel_dark) {
+		return (burst_streak >= 2u) ? UFS_W26_BW_GATE_BRIGHT_BASE_MS : UFS_W26_BW_GATE_DARK_MS;
+	}
+	if (burst_streak >= 3u) {
+		return UFS_W26_BW_GATE_BRIGHT_MAX_MS;
+	}
+	if (burst_streak >= 1u) {
+		return UFS_W26_BW_GATE_BRIGHT_MID_MS;
+	}
+	return UFS_W26_BW_GATE_BRIGHT_BASE_MS;
+}
+
+static inline void
+ufs_v26_note_bw_on(uint64_t now_us, uint64_t *last_on_us, uint32_t *burst_streak)
+{
+	if (last_on_us == NULL || burst_streak == NULL) {
+		return;
+	}
+	uint64_t prev = *last_on_us;
+	*last_on_us = now_us;
+	if (prev == 0ull || now_us < prev) {
+		*burst_streak = 0u;
+		return;
+	}
+	uint64_t gap = now_us - prev;
+	if (gap <= UFS_W26_BW_BURST_WIN_US) {
+		if (*burst_streak < 4u) {
+			(*burst_streak)++;
+		}
+	} else if (gap >= UFS_W26_BW_QUIET_RESET_US) {
+		*burst_streak = 0u;
+	} else if (*burst_streak > 0u) {
+		(*burst_streak)--;
+	}
+}
+
+/*
+ * Sustained dark-burst hold extension layered cleanly over Wave-22 ufs_v24_adaptive_hold_ms_w22():
+ *   - base_ms == 0 always returns 0 (exact v24-r3 rollback).
+ *   - On sustained iOS dark background bursts (streak >= 3 within 5 s upscale spacing), extends
+ *     hold from 1000 ms to 2000 ms (capped at MAX(base_ms, 2000 ms)) to halve NOM<->SVS flaps
+ *     while resetting cleanly back to base_ms after 15 s quiet (>=94% dark SVS residency).
+ */
+static inline uint32_t
+ufs_v26_dark_hold_ms(uint32_t base_ms, uint32_t w22_eff_ms, uint64_t since_last_up_us, uint32_t streak)
+{
+	uint32_t clamped = ufs_v24_clamp_hold_ms(base_ms);
+	if (clamped == 0u) {
+		return 0u;
+	}
+	if (since_last_up_us >= UFS_W26_DARK_THRASH_QUIET_US) {
+		return clamped;
+	}
+	if (streak >= 3u) {
+		uint32_t cap = (clamped > UFS_W26_DARK_HOLD_EXT_CAP_MS) ? clamped : UFS_W26_DARK_HOLD_EXT_CAP_MS;
+		return ufs_v24_clamp_hold_ms(cap > w22_eff_ms ? cap : w22_eff_ms);
+	}
+	return ufs_v24_clamp_hold_ms(w22_eff_ms);
+}
+
+static inline bool
+ufs_v26_note_dark_upscale(uint32_t base_ms, uint64_t now_us, uint64_t *last_up_us, uint32_t *thrash_streak)
+{
+	if (last_up_us == NULL || thrash_streak == NULL) {
+		return false;
+	}
+	uint64_t prev = *last_up_us;
+	uint32_t prev_streak = *thrash_streak;
+	if (ufs_v24_note_dark_upscale_w22(base_ms, now_us, last_up_us, thrash_streak)) {
+		return true;
+	}
+	if (base_ms != 0u && prev != 0ull && now_us >= prev &&
+	    (now_us - prev) <= UFS_W26_DARK_THRASH_EXT_WIN_US) {
+		*thrash_streak = (prev_streak < 4u) ? (prev_streak + 1u) : 4u;
+		return true;
+	}
+	return false;
+}
+
+static inline void
+ufs_v26_on_dark_hold_cancel(bool was_pending, bool panel_dark, uint64_t now_us,
+    uint64_t *last_up_us, uint32_t *thrash_streak)
+{
+	if (last_up_us == NULL || thrash_streak == NULL) {
+		return;
+	}
+	if (!panel_dark) {
+		*thrash_streak = 0u;
+		return;
+	}
+	if (was_pending && *thrash_streak > 0u) {
+		*last_up_us = now_us;
+	}
+}
+/* ---- End pure v58-w26 UFS adaptive BW gating, sustained dark-hold & SM8750 AH8/HWCG safety helpers ---- */
+
 extern int get_preemption_level(void);
 
 extern const char *hakios_soc_device(void) __attribute__((weak));
@@ -1424,6 +1565,10 @@ static uint64_t ufs_v24_hold_defer;
 static uint64_t ufs_v24_last_dark_up_us;
 static uint32_t ufs_v24_thrash_streak;
 static uint64_t ufs_v24_thrash_ext;
+static uint64_t ufs_v26_last_bw_on_us;
+static uint32_t ufs_v26_bw_burst_streak;
+static uint32_t ufs_v26_last_gate_ms = UFS_GATING_DELAY_MS;
+static uint32_t ufs_v26_ah8_refused;
 
 static bool ufs_v24_ah8_en;
 static bool ufs_v24_cap_ah8;
@@ -1560,7 +1705,7 @@ ufs_v24_apply_upscale_locked(bool force_full)
 		ufs_v24_scale_up++;
 		if (panel_dark) {
 			uint64_t now_us = hc_us_since(ufs_v24_init_time);
-			if (ufs_v24_note_dark_upscale_w22(ufs_v24_dark_hold_ms, now_us,
+			if (ufs_v26_note_dark_upscale(ufs_v24_dark_hold_ms, now_us,
 			    &ufs_v24_last_dark_up_us, &ufs_v24_thrash_streak)) {
 				ufs_v24_thrash_ext++;
 			}
@@ -1697,7 +1842,13 @@ ufshc_v24_hold_pending(void)
 void
 ufshc_v24_on_busy_locked(void)
 {
+	bool was_pending = ufs_v24_hold_pending;
 	ufs_v24_hold_pending = false;
+	if (was_pending) {
+		bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+		ufs_v26_on_dark_hold_cancel(true, panel_dark, hc_us_since(ufs_v24_init_time),
+		    &ufs_v24_last_dark_up_us, &ufs_v24_thrash_streak);
+	}
 	if (os_atomic_load(&ufs_v24_scaled_down, acquire) == 0u && !ufs_v24_ah8_active) {
 		return;
 	}
@@ -1745,7 +1896,8 @@ ufshc_v24_on_idle_locked(void)
 	    panel_dark, uptime_us, hc_inf, io_inf, utrldbr, utmrldbr);
 	uint64_t since_up_us = (ufs_v24_last_dark_up_us != 0ull && uptime_us >= ufs_v24_last_dark_up_us)
 	    ? (uptime_us - ufs_v24_last_dark_up_us) : UFS_V24_DARK_HOLD_QUIET_RESET_US;
-	uint32_t eff_hold_ms = ufs_v24_adaptive_hold_ms_w22(ufs_v24_dark_hold_ms, since_up_us, &ufs_v24_thrash_streak);
+	uint32_t w22_hold_ms = ufs_v24_adaptive_hold_ms_w22(ufs_v24_dark_hold_ms, since_up_us, &ufs_v24_thrash_streak);
+	uint32_t eff_hold_ms = ufs_v26_dark_hold_ms(ufs_v24_dark_hold_ms, w22_hold_ms, since_up_us, ufs_v24_thrash_streak);
 	ufs_v24_eff_hold_ms = eff_hold_ms;
 	uint64_t hold_rem = can_dn ? ufs_v24_dark_hold_remaining_us(hc_us_since(os_atomic_load(&ufs_bw_last, relaxed)),
 	    (uint64_t)eff_hold_ms * 1000ULL) : 0u;
@@ -1815,22 +1967,28 @@ ufshc_v24_on_idle_locked(void)
 		}
 	}
 
-	/* H7-2 (v24-r2 + w22): Opt-in (ufs_ah8=1) Auto-Hibern8, dark-screen + post-boot (>=60 s) only,
-	 * NEVER armed while a deferred dark RCG downscale is pending (avoids HWCG ROOT_OFF=1 race). */
+	/* H7-2 (v24-r2 + w22 + w26): Opt-in (ufs_ah8=1) Auto-Hibern8, dark-screen + post-boot (>=60 s) only,
+	 * NEVER armed while a deferred dark RCG downscale is pending, HWCG CBCRs are off (hwcg!=0x7),
+	 * or any scale/IO error has latched. */
 	if (ufs_v24_hc != 0 && ufs_v24_can_program_ah8_w22(ufs_v24_ah8_ready, ufs_v24_hold_pending,
 	    panel_dark, uptime_us, hc_inf, io_inf, utrldbr, utmrldbr)) {
-		uint32_t want = ufs_v24_target_ahit(ufs_v24_cap_ah8, ufs_v24_ah8_en, panel_dark, ufs_v24_boot_ahit);
-		if (!ufs_v24_ah8_active || ufs_v24_cur_ahit != want) {
-			uint32_t cfg = ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG);
-			if ((cfg & UFS_HW_CLK_CTRL_EN) != UFS_HW_CLK_CTRL_EN) {
-				ufs_v24_hc_wr(UFSHC_UFS_AH8_CFG, cfg | UFS_HW_CLK_CTRL_EN);
-			}
-			ufs_v24_hc_wr(UFSHC_AHIT, want);
-			ufs_v24_cur_ahit = want;
-			if (!ufs_v24_ah8_active) {
-				ufs_v24_ah8_active = true;
-				hc_say("ufs: v24: Auto-Hibern8 armed (AHIT=%#x, AH8_CFG=%#x, dark=%u)\n",
-				    want, ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG), panel_dark ? 1u : 0u);
+		if (!ufs_v26_ah8_hwcg_safe(ufs_v24_hwcg_mask, ufs_v24_scale_err, ufs_v24_io_err_latch)) {
+			ufs_v24_ah8_ready = false;
+			ufs_v26_ah8_refused++;
+		} else {
+			uint32_t want = ufs_v24_target_ahit(ufs_v24_cap_ah8, ufs_v24_ah8_en, panel_dark, ufs_v24_boot_ahit);
+			if (!ufs_v24_ah8_active || ufs_v24_cur_ahit != want) {
+				uint32_t cfg = ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG);
+				if ((cfg & UFS_HW_CLK_CTRL_EN) != UFS_HW_CLK_CTRL_EN) {
+					ufs_v24_hc_wr(UFSHC_UFS_AH8_CFG, cfg | UFS_HW_CLK_CTRL_EN);
+				}
+				ufs_v24_hc_wr(UFSHC_AHIT, want);
+				ufs_v24_cur_ahit = want;
+				if (!ufs_v24_ah8_active) {
+					ufs_v24_ah8_active = true;
+					hc_say("ufs: v24: Auto-Hibern8 armed (AHIT=%#x, AH8_CFG=%#x, dark=%u)\n",
+					    want, ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG), panel_dark ? 1u : 0u);
+				}
 			}
 		}
 	}
@@ -1870,13 +2028,14 @@ ufshc_v24_sysctl_append(char *buf, size_t cap)
 
 	return snprintf(buf, cap,
 	    " scaled=%u scale_dn=%llu scale_up=%llu scale_err=%u io_err_latch=%u cap_ah8=%u ah8_en=%u ahit=0x%x ah8_cfg=0x%x hwcg=0x%x"
-	    " dark_hold_ms=%u hold_defer=%llu eff_hold_ms=%u thrash_ext=%llu",
+	    " dark_hold_ms=%u hold_defer=%llu eff_hold_ms=%u thrash_ext=%llu bw_ms=%u ah8_ref=%u",
 	    os_atomic_load(&ufs_v24_scaled_down, relaxed) ? 1u : 0u,
 	    (unsigned long long)ufs_v24_scale_dn, (unsigned long long)ufs_v24_scale_up,
 	    ufs_v24_scale_err, ufs_v24_io_err_latch, ufs_v24_cap_ah8 ? 1u : 0u,
 	    ufs_v24_ah8_active ? 1u : 0u, cur_ahit, cur_cfg, ufs_v24_hwcg_mask,
 	    ufs_v24_dark_hold_ms, (unsigned long long)ufs_v24_hold_defer,
-	    ufs_v24_eff_hold_ms, (unsigned long long)ufs_v24_thrash_ext);
+	    ufs_v24_eff_hold_ms, (unsigned long long)ufs_v24_thrash_ext,
+	    ufs_v26_last_gate_ms, ufs_v26_ah8_refused);
 }
 
 bool
@@ -1911,6 +2070,30 @@ sysctl_nx789j_ufs_dark_hold_ms(__unused struct sysctl_oid *oidp, __unused void *
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_ufs_dark_hold_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_ufs_dark_hold_ms, "I",
     "NX789J UFS dark-screen downscale hold base hysteresis in ms (0=v24-r3 immediate, default 300, max 10000)");
+
+void
+ufshc_v26_on_bw_on_locked(void)
+{
+	uint64_t now_us = (ufs_v24_init_time != 0ull) ? hc_us_since(ufs_v24_init_time) : 0ull;
+	uint64_t last_on = __atomic_load_n(&ufs_v26_last_bw_on_us, __ATOMIC_RELAXED);
+	uint32_t streak = __atomic_load_n(&ufs_v26_bw_burst_streak, __ATOMIC_RELAXED);
+	ufs_v26_note_bw_on(now_us, &last_on, &streak);
+	__atomic_store_n(&ufs_v26_last_bw_on_us, last_on, __ATOMIC_RELEASE);
+	__atomic_store_n(&ufs_v26_bw_burst_streak, streak, __ATOMIC_RELEASE);
+}
+
+uint32_t
+ufshc_v26_bw_gating_delay_ms(void)
+{
+	bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+	uint64_t now_us = (ufs_v24_init_time != 0ull) ? hc_us_since(ufs_v24_init_time) : 0ull;
+	uint64_t last_on = __atomic_load_n(&ufs_v26_last_bw_on_us, __ATOMIC_RELAXED);
+	uint32_t streak = __atomic_load_n(&ufs_v26_bw_burst_streak, __ATOMIC_RELAXED);
+	uint64_t since = (last_on != 0ull && now_us >= last_on) ? (now_us - last_on) : UFS_W26_BW_QUIET_RESET_US;
+	uint32_t ms = ufs_v26_bw_gating_delay_ms(panel_dark, since, streak);
+	__atomic_store_n(&ufs_v26_last_gate_ms, ms, __ATOMIC_RELAXED);
+	return ms;
+}
 
 static struct hc_slot *
 hc_take(bool wait)
