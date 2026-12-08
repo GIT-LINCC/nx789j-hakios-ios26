@@ -1339,6 +1339,7 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
         for k in (
             "cold_boot_s", "soc_temp_c", "com6_hottest_min_c", "mpss_ready_ms", "psci_cl5",
             "eff_state", "wifi_aspm_armed", "cam_ois_mode", "cam_used_stock_so",
+            "cam3ad_m3_peak_rss_kb", "cam3ad_xnnpack_applied", "iris_dec_test_fails", "ips_crash_count",
         )
     ):
         parts: List[str] = []
@@ -1362,8 +1363,9 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
             parts.append(f"Dark Batt: `{int(sil['dark_batt_current_ma']):+d}mA`")
         if sil.get("mpss_ready_ms") is not None:
             parts.append(f"MPSS Ready: `{int(sil['mpss_ready_ms'])}ms`")
-        if sil.get("ips_crashes") is not None:
-            parts.append(f"Crashes (.ips): `{int(sil['ips_crashes'])}`")
+        ips_v = sil.get("ips_crash_count") if sil.get("ips_crash_count") is not None else sil.get("ips_crashes")
+        if ips_v is not None:
+            parts.append(f"Crashes (.ips): `{int(ips_v)}`")
         if sil.get("eff_state") is not None:
             parts.append(
                 f"Effaceable: `{sil['eff_state']}` (crypto=`{sil.get('eff_crypto', '-')}`, "
@@ -1382,6 +1384,23 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
                 f"`ois_closed_loop={sil.get('cam_ois_closed_loop', '-')}`, "
                 f"`USED_STOCK_SO={sil.get('cam_used_stock_so', '-')}`"
             )
+        if (
+            sil.get("cam3ad_m3_peak_rss_kb") is not None
+            or sil.get("cam3ad_xnnpack_applied") is not None
+            or (sil.get("cam3ad_crash_count") or 0) > 0
+        ):
+            m3_bits = []
+            if sil.get("cam3ad_m3_peak_rss_kb") is not None:
+                m3_bits.append(f"m3_peak_rss={int(sil['cam3ad_m3_peak_rss_kb'])}KB")
+            if sil.get("cam3ad_xnnpack_applied") is not None:
+                xnn_n = f" ({sil['cam3ad_xnnpack_nodes']})" if sil.get("cam3ad_xnnpack_nodes") else ""
+                m3_bits.append(f"xnnpack={int(sil['cam3ad_xnnpack_applied'])}{xnn_n}")
+            if sil.get("cam3ad_crash_count") is not None:
+                m3_bits.append(f"crashes={int(sil['cam3ad_crash_count'])}")
+            parts.append("cam3ad M3: `" + ", ".join(m3_bits) + "`")
+        if sil.get("iris_dec_test_fails") is not None:
+            iver = sil.get("iris_dec_test_verdict") or "-"
+            parts.append(f"Iris VPU: `iris_dec_test_fails={int(sil['iris_dec_test_fails'])}` (`{iver}`)")
         if parts:
             lines.extend(["", "## Real-Silicon Boot, Thermal & Power Telemetry", "- " + " | ".join(parts)])
 
@@ -1718,9 +1737,11 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
         for k in (
             "cold_boot_s", "soc_temp_c", "com6_hottest_min_c", "mpss_ready_ms", "psci_cl5",
             "eff_state", "wifi_aspm_armed", "cam_ois_mode", "cam_used_stock_so",
+            "cam3ad_m3_peak_rss_kb", "cam3ad_xnnpack_applied", "iris_dec_test_fails", "ips_crash_count",
         )
     ):
         sil_items: List[str] = []
+        ips_key = "ips_crash_count" if sil.get("ips_crash_count") is not None else "ips_crashes"
         for k, lbl in (
             ("git_commit", "Commit"),
             ("cold_boot_s", "Cold Boot (s)"),
@@ -1733,7 +1754,7 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
             ("psci_cl5", "PSCI CL5 Count"),
             ("dark_batt_current_ma", "Dark Screen Batt (mA)"),
             ("mpss_ready_ms", "MPSS Ready (ms)"),
-            ("ips_crashes", "Crash Reports (.ips)"),
+            (ips_key, "Crash Reports (.ips)"),
             ("ble_adv_redacted_lines", "BLE Adv Redacted Lines"),
             ("eff_state", "Effaceable State (BAG1)"),
             ("eff_crypto", "Effaceable Crypto"),
@@ -1745,6 +1766,13 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
             ("cam_ois_mode", "Camera OIS Mode"),
             ("cam_ois_closed_loop", "Camera OIS Closed-Loop"),
             ("cam_used_stock_so", "Camera USED_STOCK_SO (0x08)"),
+            ("cam3ad_m3_peak_rss_kb", "cam3ad M3 Peak RSS (KB)"),
+            ("cam3ad_post_release_rss_kb", "cam3ad Post-Release RSS (KB)"),
+            ("cam3ad_xnnpack_applied", "cam3ad XNNPACK Applied"),
+            ("cam3ad_xnnpack_nodes", "cam3ad XNNPACK Nodes"),
+            ("cam3ad_crash_count", "cam3ad Crash Signals"),
+            ("iris_dec_test_fails", "Iris VPU iris_dec_test Fails"),
+            ("iris_dec_test_verdict", "Iris VPU iris_dec_test Verdict"),
         ):
             if sil.get(k) is not None:
                 sil_items.append(f"<tr><td><b>{esc(lbl, quote=True)}</b></td><td><code>{esc(str(sil[k]), quote=True)}</code></td></tr>")
@@ -3309,8 +3337,30 @@ def extract_silicon_wave_snapshot(
                     cam_ois_raw_acc = cam_so_blk.get("cam_ois_after")
                 elif sysctls_acc.get("hw.nx789j_cam_ois") is not None:
                     cam_ois_raw_acc = sysctls_acc.get("hw.nx789j_cam_ois")
-                if isinstance(checks.get("ips_after_ui"), int):
-                    sil["ips_crashes"] = int(checks["ips_after_ui"])
+                ips_cnt = wcl._extract_ips_crash_count(acc)
+                if ips_cnt is not None:
+                    sil["ips_crash_count"] = ips_cnt
+                    sil["ips_crashes"] = ips_cnt
+                cam_b2b_tel = wcl.parse_cam3ad_b2b_telemetry(acc, "")
+                for bk in (
+                    "cam3ad_m3_peak_rss_kb",
+                    "cam3ad_post_release_rss_kb",
+                    "cam3ad_xnnpack_applied",
+                    "cam3ad_xnnpack_nodes",
+                ):
+                    if cam_b2b_tel.get(bk) is not None:
+                        sil[bk] = cam_b2b_tel[bk]
+                if (
+                    cam_b2b_tel["cam3ad_crash_count"] > 0
+                    or cam_b2b_tel["cam3ad_m3_peak_rss_kb"] is not None
+                    or cam_b2b_tel["cam3ad_xnnpack_applied"] is not None
+                ):
+                    sil["cam3ad_crash_count"] = int(cam_b2b_tel["cam3ad_crash_count"])
+                iris_res = wcl.parse_iris_dec_test_result(acc, "")
+                if iris_res.get("present"):
+                    sil["iris_dec_test_fails"] = iris_res["fails"]
+                    if iris_res.get("verdict"):
+                        sil["iris_dec_test_verdict"] = iris_res["verdict"]
                 dark_keys = ["dark_t60s", "dark_t20s", "dark_and_qtee", "wave10_sysctls_dark", "wave9_sysctls"]
                 for ck in checks:
                     if "dark" in str(ck).lower() and ck not in dark_keys:
@@ -3345,7 +3395,12 @@ def extract_silicon_wave_snapshot(
                     if "battery_current_ma" in parsed and sil.get("bright_batt_current_ma") is None:
                         sil["bright_batt_current_ma"] = parsed["battery_current_ma"]
                 for ck, cv in checks.items():
-                    txt = str(cv.get("out") or cv.get("stdout") or "") if isinstance(cv, dict) else (str(cv) if isinstance(cv, str) else "")
+                    if isinstance(cv, dict):
+                        txt = "\n".join(str(cv[sk]) for sk in ("out", "stdout", "logs") if cv.get(sk))
+                    elif isinstance(cv, str):
+                        txt = cv
+                    else:
+                        txt = ""
                     if not txt:
                         continue
                     cparsed = _parse_accept_sysctl_blob(txt)
@@ -3411,6 +3466,8 @@ def extract_silicon_wave_snapshot(
                         sil["psci_cl5"] = max(int(sil.get("psci_cl5") or 0), int(bp["cl5"]))
                     if hl.get("ips_total") is not None and sil.get("ips_crashes") is None:
                         sil["ips_crashes"] = int(hl["ips_total"])
+                        if sil.get("ips_crash_count") is None:
+                            sil["ips_crash_count"] = int(hl["ips_total"])
                 elif vsch == "nx789j.fan.verify.v1":
                     ft = vo.get("telemetry") if isinstance(vo.get("telemetry"), dict) else {}
                     if ft.get("soc_dc") is not None and sil.get("soc_temp_c") is None:
@@ -3486,9 +3543,14 @@ def extract_silicon_wave_snapshot(
             if merge_live_com7:
                 inputs.extend(cal_lv)
 
-    # 3. Read & replay latest `com6_*.log`
+    # 3. Read & replay latest non-shutdown boot `com6_*.log`
     com6_forensics_rep: Optional[Dict[str, Any]] = None
-    com6_files = sorted(p for p in wdir.glob("com6_*.log") if p.is_file() and p.stat().st_size > 0)
+    all_com6 = sorted(p for p in wdir.glob("com6_*.log") if p.is_file() and p.stat().st_size > 0)
+    non_shut_com6 = [p for p in all_com6 if "shutdown" not in p.name.lower()]
+    com6_pool = non_shut_com6 if non_shut_com6 else all_com6
+    lbl_tok = str(inferred).lower().replace("-", "_")
+    matched_com6 = [p for p in com6_pool if (lbl_tok in p.name.lower() or str(inferred).lower() in p.name.lower())]
+    com6_files = matched_com6 if matched_com6 else com6_pool
     if com6_files:
         com6 = com6_files[-1]
         com6_tel: Dict[str, Any] = {}

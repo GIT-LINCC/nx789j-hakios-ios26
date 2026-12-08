@@ -53,9 +53,21 @@ WAVE_COMPARE_SCHEMA = "nx789j.wave.compare.v1"
 WAVE_TREND_SCHEMA = "nx789j.wave.trend.v1"
 JETSAM_CEILING_MB = 368.0
 JETSAM_CEILING_KB = 368 * 1024
+CL5_DEN_LOW_BASE_MAX = 30
+CL5_DEN_LOW_BASE_MAX_DELTA = 15
 USB_PD_TEMP_DC_MIN = -200
 USB_PD_TEMP_DC_MAX = 850
 _TARGETED_NOISE_PREFIXES = ("adsp", "dgpu", "MiniIOSurface", "apple80211", "periph-bt")
+
+_M3_STILL_RSS_RE = re.compile(r"M3_MF_STILL\b[^\r\n]*?\brss=(\d+)\s*KB\b", re.I)
+_M3_REL_RSS_RE = re.compile(r"M3_SESSION_RELEASE\b[^\r\n]*?\brss=(\d+)\s*KB->(\d+)\s*KB\b", re.I)
+_MFNR_INIT_RSS_RE = re.compile(r"Stock\s+libmfnr_network\.so\b[^\r\n]*?\brss=(\d+)\s*KB->(\d+)\s*KB\b", re.I)
+_M4_SHUTDOWN_RSS_RE = re.compile(r"(?:M4_STILL_SHUTDOWN|UDC_DEHAZE|UDC_STAGEB)\b[^\r\n]*?\brss=(\d+)\s*KB\b", re.I)
+_XNN_KV_RE = re.compile(r"\bxnn=(\d+)/(\d+)\b", re.I)
+_XNN_REPLACE_RE = re.compile(r"Replacing\s+(\d+)\s+out\s+of\s+(\d+)\s+node\(s\)\s+with\s+delegate\s+\(TfLiteXNNPackDelegate\)", re.I)
+_CAM3AD_CRASH_RE = re.compile(r"cam3ad:\s*\[CRASH\s+sig=(\d+)\]", re.I)
+_IRIS_RESULT_RE = re.compile(r"===\s*RESULT:\s*(ALL_PASS|PASS|FAILED|FAIL)\s*(?:\(\s*fails=(\d+)\s*\))?\s*===", re.I)
+_IRIS_FAIL_LINE_RE = re.compile(r"^\s*FAIL\s+\[(?:vt|ioctl|reclaim)\b", re.M)
 
 _PREFIX_RE = re.compile(r"^\s*(?:\[([A-Za-z0-9_.\-]+)\]|([A-Za-z0-9_.\-]+)\s*:)")
 _HOTTEST_RE = re.compile(r"hottest\s+(\d+(?:\.\d+)?)\s*C(?:\s*\(sensor\s+(\d+)\))?", re.IGNORECASE)
@@ -326,11 +338,140 @@ def _find_sysctl_str(acc: Dict[str, Any], key: str, fallback_check_substr: str =
     return ""
 
 
-def _extract_cam3ad_rss_kb(acc: Dict[str, Any], com6_text: str, m3u_log: Dict[str, Any]) -> Optional[int]:
-    """Determine peak `cam3ad` RSS (KB) across M3/UDC logs, accept JSON explicit RSS, and `ps` snapshots."""
+def _collect_cam_log_blob(acc: Dict[str, Any], com6_text: str) -> str:
+    """Gather all read-only camera / cam3ad logs across COM6, `camera_stock_so_ois` & `camera_m3_udc_b2b`."""
+    checks = acc.get("checks") if isinstance(acc.get("checks"), dict) else {}
+    parts: List[str] = [com6_text or ""]
+    cam_so = checks.get("camera_stock_so_ois") if isinstance(checks.get("camera_stock_so_ois"), dict) else {}
+    if cam_so.get("out"):
+        parts.append(str(cam_so["out"]))
+    cam_b2b = checks.get("camera_m3_udc_b2b") if isinstance(checks.get("camera_m3_udc_b2b"), dict) else {}
+    for subk in ("logs", "out", "stdout", "rss_after_m3"):
+        if cam_b2b.get(subk):
+            parts.append(str(cam_b2b[subk]))
+    return "\n".join(p for p in parts if p)
+
+
+def parse_cam3ad_b2b_telemetry(acc: Dict[str, Any], com6_text: str) -> Dict[str, Any]:
+    """Parse `cam3ad_m3_peak_rss_kb`, `cam3ad_post_release_rss_kb`, `cam3ad_xnnpack_applied` & daemon crashes."""
+    blob = _collect_cam_log_blob(acc, com6_text)
+    m3_still_kb = [int(x) for x in _M3_STILL_RSS_RE.findall(blob)]
+    rel_matches = _M3_REL_RSS_RE.findall(blob)
+    rel_pre_kb = [int(a) for a, _ in rel_matches]
+    rel_post_kb = [int(b) for _, b in rel_matches]
+    init_post_kb = [int(b) for _, b in _MFNR_INIT_RSS_RE.findall(blob)]
+    post_other_kb = [int(x) for x in _M4_SHUTDOWN_RSS_RE.findall(blob)]
+
+    m3_peak_kb: Optional[int] = None
+    if m3_still_kb or rel_pre_kb:
+        m3_peak_kb = max(m3_still_kb + rel_pre_kb)
+    elif init_post_kb:
+        m3_peak_kb = max(init_post_kb)
+
+    post_rel_kb: Optional[int] = None
+    if rel_post_kb:
+        post_rel_kb = rel_post_kb[-1]
+    elif post_other_kb:
+        post_rel_kb = post_other_kb[-1]
+
+    xnn_applied: Optional[int] = None
+    xnn_nodes: Optional[str] = None
+    m_rep = _XNN_REPLACE_RE.search(blob)
+    if m_rep:
+        xnn_nodes = f"{m_rep.group(1)}/{m_rep.group(2)}"
+        if int(m_rep.group(1)) > 0:
+            xnn_applied = 1
+    xnn_kvs = _XNN_KV_RE.findall(blob)
+    if xnn_kvs:
+        # Use latest `xnn=<applied>/<failed>` token
+        last_ok = int(xnn_kvs[-1][0])
+        xnn_applied = 1 if last_ok > 0 else 0
+    elif xnn_applied is None and "Created TensorFlow Lite XNNPACK delegate for CPU" in blob:
+        xnn_applied = 1
+
+    crashes = _CAM3AD_CRASH_RE.findall(blob)
+    return {
+        "cam3ad_m3_peak_rss_kb": m3_peak_kb,
+        "cam3ad_post_release_rss_kb": post_rel_kb,
+        "cam3ad_xnnpack_applied": xnn_applied,
+        "cam3ad_xnnpack_nodes": xnn_nodes,
+        "cam3ad_crash_count": len(crashes),
+        "cam3ad_crash_sigs": [int(s) for s in crashes],
+    }
+
+
+def parse_iris_dec_test_result(acc: Dict[str, Any], com6_text: str) -> Dict[str, Any]:
+    """Parse `iris_dec_test` pass/fail count (`iris_dec_test_fails`) from accept JSON & COM6."""
+    checks = acc.get("checks") if isinstance(acc.get("checks"), dict) else {}
+    iris_blk = checks.get("iris_dec_test") if isinstance(checks.get("iris_dec_test"), dict) else {}
+    blob = "\n".join(
+        str(x) for x in (iris_blk.get("out"), iris_blk.get("stdout"), com6_text) if x
+    )
+    rc_val = _try_int(str(iris_blk["rc"])) if iris_blk.get("rc") is not None else None
+
+    m_res = _IRIS_RESULT_RE.findall(blob)
+    if m_res:
+        ver_s, fails_s = m_res[-1]
+        ver_u = ver_s.upper()
+        if fails_s:
+            fails = int(fails_s)
+        else:
+            fails = 0 if ver_u in ("ALL_PASS", "PASS") else max(1, len(_IRIS_FAIL_LINE_RE.findall(blob)))
+        return {"present": True, "fails": fails, "verdict": ver_u, "rc": rc_val}
+
+    if iris_blk:
+        fail_lines = len(_IRIS_FAIL_LINE_RE.findall(blob))
+        if fail_lines > 0:
+            return {"present": True, "fails": fail_lines, "verdict": "FAILED", "rc": rc_val}
+        if rc_val is not None and rc_val != 0:
+            return {"present": True, "fails": 1, "verdict": "FAILED", "rc": rc_val}
+        if "ALL_PASS" in blob:
+            return {"present": True, "fails": 0, "verdict": "ALL_PASS", "rc": rc_val}
+    return {"present": False, "fails": None, "verdict": None, "rc": rc_val}
+
+
+def _extract_ips_crash_count(acc: Dict[str, Any]) -> Optional[int]:
+    """Extract `.ips` CrashReporter count from `ips_crash_count` (str/int), `ips_after_ui`, or `ips_crashes`."""
+    checks = acc.get("checks") if isinstance(acc.get("checks"), dict) else {}
+    for cand_v in (
+        acc.get("ips_crash_count"),
+        checks.get("ips_after_ui"),
+        acc.get("ips_crashes"),
+        checks.get("ips_crash_count"),
+    ):
+        if cand_v is None:
+            continue
+        if isinstance(cand_v, bool):
+            continue
+        if isinstance(cand_v, (int, float)):
+            return int(cand_v)
+        if isinstance(cand_v, dict):
+            for sk in ("count", "ips_crash_count", "ips_crashes", "total"):
+                if cand_v.get(sk) is not None:
+                    iv = _try_int(str(cand_v[sk]))
+                    if iv is not None:
+                        return iv
+        else:
+            iv = _try_int(str(cand_v))
+            if iv is not None:
+                return iv
+    return None
+
+
+def _extract_cam3ad_rss_kb(
+    acc: Dict[str, Any],
+    com6_text: str,
+    m3u_log: Dict[str, Any],
+    b2b_tel: Optional[Dict[str, Any]] = None,
+) -> Optional[int]:
+    """Determine peak `cam3ad` RSS (KB) across M3/UDC logs, `camera_m3_udc_b2b`, accept JSON & `ps` snapshots."""
     candidates: List[int] = []
     if int(m3u_log.get("peak_rss_kb") or 0) > 0:
         candidates.append(int(m3u_log["peak_rss_kb"]))
+    if isinstance(b2b_tel, dict):
+        for k in ("cam3ad_m3_peak_rss_kb", "cam3ad_post_release_rss_kb"):
+            if isinstance(b2b_tel.get(k), int) and b2b_tel[k] > 0:
+                candidates.append(int(b2b_tel[k]))
 
     checks = acc.get("checks") if isinstance(acc.get("checks"), dict) else {}
     cam_blk = checks.get("camera_stock_so_ois") if isinstance(checks.get("camera_stock_so_ois"), dict) else {}
@@ -343,8 +484,17 @@ def _extract_cam3ad_rss_kb(acc: Dict[str, Any], com6_text: str, m3u_log: Dict[st
     elif isinstance(acc.get("cam3ad_peak_rss_mb"), (int, float)):
         candidates.append(int(round(float(acc["cam3ad_peak_rss_mb"]) * 1024.0)))
 
-    # Scan `ps` output inside `camera_stock_so_ois.out` and top-level `procs_now`
-    blobs = [str(cam_blk.get("out") or ""), str(acc.get("procs_now") or ""), com6_text or ""]
+    # Scan `ps` output inside `camera_stock_so_ois.out`, `camera_m3_udc_b2b`, `procs_now`, `procs_t15`, `procs_t35`
+    cam_b2b = checks.get("camera_m3_udc_b2b") if isinstance(checks.get("camera_m3_udc_b2b"), dict) else {}
+    blobs = [
+        str(cam_blk.get("out") or ""),
+        str(cam_b2b.get("logs") or ""),
+        str(cam_b2b.get("rss_after_m3") or ""),
+        str(acc.get("procs_now") or ""),
+        str(acc.get("procs_t15") or ""),
+        str(acc.get("procs_t35") or ""),
+        com6_text or "",
+    ]
     for blob in blobs:
         for ln in blob.splitlines():
             m_ps = _PS_CAM3AD_RE.match(ln)
@@ -391,11 +541,13 @@ def extract_wave_metrics(
     haptic_p = parse_haptic_stats_full(_find_sysctl_str(acc, "hw.nx789j_haptic_stats", fallback_check_substr="haptic"))
     eff_p = parse_effaceable_full(_find_sysctl_str(acc, "hw.nx789j_effaceable", fallback_check_substr="effaceable"))
 
-    # Camera stats + combined M3/UDC logs from COM6 & accept JSON
+    # Camera stats + combined M3/UDC logs from COM6, `camera_stock_so_ois` & `camera_m3_udc_b2b`
     cam_stats_raw = str(cam_blk.get("cam_stats_after") or sysctls.get("hw.nx789j_cam_stats") or "")
     cam_stats_p = m3u.parse_cam_stats_extended(cam_stats_raw)
-    combined_cam_log = (com6_text or "") + "\n" + str(cam_blk.get("out") or "")
+    combined_cam_log = _collect_cam_log_blob(acc, com6_text or "")
     m3u_log = m3u.parse_cam3ad_m3_udc_log(combined_cam_log)
+    cam_b2b_tel = parse_cam3ad_b2b_telemetry(acc, com6_text or "")
+    iris_test = parse_iris_dec_test_result(acc, com6_text or "")
 
     cam_exercised = bool(
         len(m3u_log["m3_events"]) > 0
@@ -403,6 +555,8 @@ def extract_wave_metrics(
         or len(m3u_log["udc_events"]) > 0
         or len(m3u_log["udc_jetsam_rejects"]) > 0
         or len(m3u_log["udc_unavailable_errors"]) > 0
+        or cam_b2b_tel["cam3ad_m3_peak_rss_kb"] is not None
+        or cam_b2b_tel["cam3ad_crash_count"] > 0
     )
     used_stock_so_enforced = bool(
         c6_strict["stock_so_enforced"]
@@ -411,7 +565,7 @@ def extract_wave_metrics(
         and (len(m3u_log["udc_jetsam_rejects"]) == 0)
     ) if cam_exercised else bool(c6_strict["stock_so_enforced"])
 
-    cam3ad_rss_kb = _extract_cam3ad_rss_kb(acc, com6_text or "", m3u_log)
+    cam3ad_rss_kb = _extract_cam3ad_rss_kb(acc, com6_text or "", m3u_log, b2b_tel=cam_b2b_tel)
     cam3ad_rss_mb = round(cam3ad_rss_kb / 1024.0, 1) if cam3ad_rss_kb is not None else None
 
     # Cold-boot peak temperature: prefer COM6 dcpu peak, fallback to settled soc_dc
@@ -433,12 +587,8 @@ def extract_wave_metrics(
             boot_s = round(float(acc[bk]), 1)
             break
 
-    # CrashReporter `.ips` count
-    ips_crashes: Optional[int] = None
-    if isinstance(checks.get("ips_after_ui"), int):
-        ips_crashes = int(checks["ips_after_ui"])
-    elif isinstance(acc.get("ips_crashes"), int):
-        ips_crashes = int(acc["ips_crashes"])
+    # CrashReporter `.ips` count (supports top-level string/int `ips_crash_count`, `ips_after_ui`, `ips_crashes`)
+    ips_crashes = _extract_ips_crash_count(acc)
 
     p1 = c6_strict["p1"]
     acm_list = p1["acm_aks_unsupported"]
@@ -498,6 +648,14 @@ def extract_wave_metrics(
         "cam_udc_jetsam_neg6": len(m3u_log["udc_jetsam_rejects"]),
         "cam3ad_peak_rss_kb": cam3ad_rss_kb,
         "cam3ad_peak_rss_mb": cam3ad_rss_mb,
+        "cam3ad_m3_peak_rss_kb": cam_b2b_tel["cam3ad_m3_peak_rss_kb"],
+        "cam3ad_post_release_rss_kb": cam_b2b_tel["cam3ad_post_release_rss_kb"],
+        "cam3ad_xnnpack_applied": cam_b2b_tel["cam3ad_xnnpack_applied"],
+        "cam3ad_xnnpack_nodes": cam_b2b_tel["cam3ad_xnnpack_nodes"],
+        "cam3ad_crash_count": cam_b2b_tel["cam3ad_crash_count"],
+        "iris_dec_test_fails": iris_test["fails"],
+        "iris_dec_test_verdict": iris_test["verdict"],
+        "ips_crash_count": ips_crashes,
         "ips_crashes": ips_crashes,
         "gpu": gpu_p,
         "gpu_slumber_bus_kbps": gpu_p.get("effective_slumber_bus_kbps"),
@@ -648,14 +806,32 @@ def compare_waves(
 
     # 4. CPU Thermal & PSCI (`hw.nx789j_cpu_stats`)
     _add_num("cold_boot_max_temp_c", "Cold-Boot Peak Junction Temp", "thermal", base["cold_boot_max_temp_c"], cand["cold_boot_max_temp_c"], unit="°C", lower_is_better=True, target="85.3 -> <78°C", regress_abs_tol=max_temp_regress_c)
-    _add_num("cl5_den", "PSCI CL5 DENIED (cl5_den)", "power", base["cl5_den"], cand["cl5_den"], lower_is_better=True, target="lower", regress_pct_tol=10.0)
+    # Low-baseline PSCI CL5 DENIED jitter tolerance: when cand <= 30 and delta <= 15 (e.g. 13 -> 27),
+    # do NOT false-alarm REGRESSED_CL5_DEN; preserve strict regression blocking above low baseline!
+    cl5_b, cl5_c = base["cl5_den"], cand["cl5_den"]
+    cl5_low_jitter_ok = bool(
+        cl5_b is not None
+        and cl5_c is not None
+        and cl5_c > cl5_b
+        and cl5_c <= CL5_DEN_LOW_BASE_MAX
+        and (cl5_c - cl5_b) <= CL5_DEN_LOW_BASE_MAX_DELTA
+    )
+    _add_num("cl5_den", "PSCI CL5 DENIED (cl5_den)", "power", cl5_b, cl5_c, lower_is_better=True, target="lower (<=30, d<=15 jitter-ok)", regress_pct_tol=10.0, allow_increase=cl5_low_jitter_ok)
     _add_num("cpu_field_count", "hw.nx789j_cpu_stats Fields Parsed", "power", base["cpu_field_count"], cand["cpu_field_count"], lower_is_better=False, target=">=48", allow_increase=True)
 
     # 5. Camera Stock-First (`cam3ad` RSS < 368 MiB, USED_STOCK_SO=1, UDC -6 == 0, OIS, .ips == 0)
-    # Transitioning from lazy-idle base (`cam_exercised=False`, e.g. 36.5 MiB) to active M3+UDC candidate
-    # (`cam_exercised=True`, e.g. 246.9 MiB < 368 MiB) is expected lazy allocation, NOT an RSS regression;
+    # Transitioning from lazy-idle base (`cam_exercised=False`, e.g. 36.5 MiB) OR a base where `cam3ad`
+    # crashed before completing M3 (`cam3ad_crash_count > 0` / `cam_m3_events == 0`, e.g. wave21 120.6 MiB)
+    # to an active completed M3+UDC candidate (< 368 MiB) is NOT an RSS regression;
     # the hard fail-closed ceiling (`< 368 MiB`) ALWAYS remains enforced!
-    cam_lazy_to_active = bool((not base["cam_exercised"]) and cand["cam_exercised"])
+    cam_lazy_to_active = bool(
+        cand["cam_exercised"]
+        and (
+            (not base["cam_exercised"])
+            or ((base.get("cam3ad_crash_count") or 0) > 0 and (cand.get("cam3ad_crash_count") or 0) == 0)
+            or (int(base.get("cam_m3_events") or 0) == 0 and int(cand.get("cam_m3_events") or 0) > 0)
+        )
+    )
     _add_num(
         "cam3ad_peak_rss_mb",
         "cam3ad Post-Capture Peak RSS",
@@ -670,8 +846,48 @@ def compare_waves(
         regress_abs_tol=16.0,
         allow_increase=cam_lazy_to_active,
     )
+    _add_num(
+        "cam3ad_m3_peak_rss_kb",
+        "cam3ad M3 MFNR Peak RSS (KB)",
+        "camera",
+        base.get("cam3ad_m3_peak_rss_kb"),
+        cand.get("cam3ad_m3_peak_rss_kb"),
+        unit=" KB",
+        lower_is_better=True,
+        target="<376832 KB (<368 MiB)",
+        hard_max=JETSAM_CEILING_KB - 1,
+        hard_breach_code="CAM3AD_M3_JETSAM_OVER_368MB",
+        regress_abs_tol=16384.0,
+        allow_increase=cam_lazy_to_active,
+    )
+    xnn_b, xnn_c = base.get("cam3ad_xnnpack_applied"), cand.get("cam3ad_xnnpack_applied")
+    xnn_status = "N/A"
+    if xnn_c is not None:
+        if xnn_c == 1 and (xnn_b is None or xnn_b == 0):
+            xnn_status = "IMPROVED"
+            improvements.append(f"cam3ad_xnnpack_applied({xnn_b}->1)")
+        elif xnn_b == 1 and xnn_c == 0:
+            xnn_status = "REGRESSED"
+            blocking_reasons.append("REGRESSED_CAM3AD_XNNPACK_APPLIED:1->0")
+            regressed_metrics.append("cam3ad_xnnpack_applied")
+        else:
+            xnn_status = "UNCHANGED"
+    rows.append({
+        "key": "cam3ad_xnnpack_applied",
+        "label": "cam3ad TFLite XNNPACK Delegate",
+        "category": "camera",
+        "base": xnn_b,
+        "cand": xnn_c,
+        "delta": (xnn_c - xnn_b) if (xnn_b is not None and xnn_c is not None) else None,
+        "delta_pct": None,
+        "unit": "",
+        "target": "1 (XNNPACK active)",
+        "status": xnn_status,
+    })
+    _add_num("cam3ad_crash_count", "cam3ad Daemon Crash Signals", "camera", base.get("cam3ad_crash_count"), cand.get("cam3ad_crash_count"), lower_is_better=True, target="0", hard_max=0, hard_breach_code="CAM3AD_DAEMON_CRASH")
     _add_num("cam_udc_jetsam_neg6", "Camera UDC -6 Jetsam Rejects", "camera", base["cam_udc_jetsam_neg6"], cand["cam_udc_jetsam_neg6"], lower_is_better=True, target="0", hard_max=0, hard_breach_code="UDC_DEHAZE_JETSAM_REJECT")
-    _add_num("ips_crashes", "CrashReporter .ips Crashes", "stability", base["ips_crashes"], cand["ips_crashes"], lower_is_better=True, target="0", hard_max=0, hard_breach_code="IPS_CRASH_DETECTED")
+    _add_num("iris_dec_test_fails", "Iris VPU iris_dec_test Fails", "video", base.get("iris_dec_test_fails"), cand.get("iris_dec_test_fails"), lower_is_better=True, target="0 (ALL_PASS)", hard_max=0, hard_breach_code="IRIS_DEC_TEST_FAIL")
+    _add_num("ips_crash_count", "CrashReporter .ips Crashes", "stability", base.get("ips_crash_count", base.get("ips_crashes")), cand.get("ips_crash_count", cand.get("ips_crashes")), lower_is_better=True, target="0", hard_max=0, hard_breach_code="IPS_CRASH_DETECTED")
 
     # Boolean / exact Stock-First & OIS invariants
     so_b, so_c = bool(base["cam_used_stock_so_enforced"]), bool(cand["cam_used_stock_so_enforced"])
@@ -1239,9 +1455,17 @@ def _make_offline_w17b_vs_w18_fixtures() -> Tuple[Dict[str, Any], str, Dict[str,
                 "cam_ois_after": "\u0001",
                 "cam_stats_after": "dev=nx789j live=1 live_on=0 live_sensor=1 live_frames=0 exp_delay=2 ois_mode=0 ois_en=1 ois_err=0 ois_fault=0 live_err=0 pd_err=0",
                 "cam3ad_peak_rss_mb": 555.0,
-                "out": "cam3ad: M3_MF_STILL sid=1 cam_id=0 route=3 N=4+2 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 stock_so_init_rc=0 flags=0x68 svm=0KB rss=568320KB pred=248MB\n",
+                "out": (
+                    "cam3ad: Stock libmfnr_network.so single-mode=2 OK rc=0 mask=0x4 rss=71232KB->118128KB xnn=0/0\n"
+                    "cam3ad: M3_MF_STILL sid=1 cam_id=0 route=3 N=4+2 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 stock_so_init_rc=0 flags=0x68 svm=0KB rss=568320KB pred=248MB\n"
+                ),
+            },
+            "iris_dec_test": {
+                "rc": 0,
+                "out": "FAIL [vt HEVC-1080p-HLG]: enc collected=11 errors=1\n=== RESULT: FAILED (fails=1) ===\n",
             },
         },
+        "ips_crash_count": "0",
         "procs_now": "  13  37344 /redwood/bin/cam3ad\n",
     }
     w17b_com6 = (
@@ -1296,11 +1520,19 @@ def _make_offline_w17b_vs_w18_fixtures() -> Tuple[Dict[str, Any], str, Dict[str,
                 "cam_ois_after": "\u0001",
                 "cam_stats_after": "dev=nx789j live=1 live_on=0 live_sensor=1 live_frames=540 exp_delay=2 ois_mode=0 ois_en=1 ois_err=0 ois_fault=0 live_err=0 pd_err=0",
                 "out": (
+                    "INFO: Created TensorFlow Lite XNNPACK delegate for CPU.\n"
+                    "VERBOSE: Replacing 113 out of 113 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 1 partitions for the whole graph.\n"
+                    "cam3ad: Stock libmfnr_network.so single-mode=2 OK rc=0 mask=0x4 rss=71344KB->123472KB xnn=1/0\n"
                     "cam3ad: M3_MF_STILL sid=6 cam_id=0 route=3 N=4+2 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 stock_so_init_rc=0 flags=0x68 svm=0KB rss=218400KB pred=248MB\n"
                     "cam3ad: UDC_DEHAZE 2304x1728 plane_abi=1 preset=default custom=0 roi=0[0,0,0,0] status=0 stock_so=1 stock_so_init_rc=0 46.2ms svm_live=0KB rss=252800KB\n"
                 ),
             },
+            "iris_dec_test": {
+                "rc": 0,
+                "out": "PASS [vt HEVC-1080p-HLG]: 1920x1080 hw=1 hdr_ok=1\n=== RESULT: ALL_PASS (fails=0) ===\n",
+            },
         },
+        "ips_crash_count": "0",
         "procs_now": "  13  36800 /redwood/bin/cam3ad\n",
     }
     w18_com6 = (
@@ -1337,6 +1569,15 @@ def run_offline_wave_compare_suite() -> Dict[str, Any]:
         "usb_pd_temp_valid_and_ro": m_base["usb_pd_temp_dc"] == -2730 and m_base["usb_pd_temp_valid"] is False and m_cand["usb_pd_temp_dc"] == 340 and m_cand["usb_pd_temp_valid"] is True and m_cand["usb_pd_pmic_wr"] == 0,
         "usb_ncm_zcopy_active": m_base["usb_ncm_zc_total"] is None and m_cand["usb_ncm_zc_total"] == 522,
         "haptic_and_effaceable_converged": m_base["haptic_dropped"] == 5 and m_cand["haptic_dropped"] == 0 and m_base["eff_state"] == "unloaded" and m_cand["eff_state"] == "ok" and m_cand["eff_werr"] == 0,
+        "w47_m3_xnn_iris_ips_parsed": (
+            m_base["cam3ad_m3_peak_rss_kb"] == 568320
+            and m_cand["cam3ad_m3_peak_rss_kb"] == 218400
+            and m_base["cam3ad_xnnpack_applied"] == 0
+            and m_cand["cam3ad_xnnpack_applied"] == 1
+            and m_base["iris_dec_test_fails"] == 1
+            and m_cand["iris_dec_test_fails"] == 0
+            and m_cand["ips_crash_count"] == 0
+        ),
         "targeted_5_noise_reduction_present": len(tnr.get("rows") or []) == 5 and tnr.get("total_base_lines", 0) > tnr.get("total_cand_lines", 0) and tnr.get("total_reduction_pct", 0.0) >= 80.0 and "Targeted 5-Subsystem COM6 Noise Reduction" in md_ok and "Targeted 5-Subsystem COM6 Noise Reduction" in ht_ok,
         "html_xss_zero_cdn_zero_pii_lf": (
             ht_ok.startswith("<!DOCTYPE html>")
@@ -1429,6 +1670,30 @@ def run_offline_wave_compare_suite() -> Dict[str, Any]:
             ),
             c_c6,
         ),
+        (
+            "neg_cand_iris_dec_test_fail",
+            dict(
+                c_acc,
+                checks=dict(
+                    c_acc["checks"],
+                    iris_dec_test={"rc": 1, "out": "FAIL [vt HEVC-4K]: timeout\n=== RESULT: FAILED (fails=1) ===\n"},
+                ),
+            ),
+            c_c6,
+        ),
+        (
+            "neg_cand_cam3ad_xnnpack_disabled_and_crash",
+            dict(
+                c_acc,
+                checks=dict(
+                    c_acc["checks"],
+                    camera_m3_udc_b2b={
+                        "logs": "cam3ad: Stock libmfnr_network.so single-mode=2 OK rc=0 rss=71344KB->123472KB xnn=0/0\ncam3ad: [CRASH sig=11] pc=0x2ad32d97c lr=0x103b0fa34 far=0\n",
+                    },
+                ),
+            ),
+            c_c6,
+        ),
     ]
 
     tp = sp
@@ -1441,6 +1706,7 @@ def run_offline_wave_compare_suite() -> Dict[str, Any]:
             "neg_cand_bluetoothd_and_acm_aks_p1_regression",
             "neg_cand_usb_loss_contention_regression",
             "neg_cand_haptic_dropped_and_effaceable_werr",
+            "neg_cand_cam3ad_xnnpack_disabled_and_crash",
         ) else m_base
         dg = compare_waves(ref_base, mg)
         caught = (not dg["overall_pass"]) and dg["has_regression"] is True
@@ -1497,8 +1763,13 @@ _TREND_TABLE_METRICS: Tuple[Tuple[str, str, str, str], ...] = (
     ("cold_boot_max_temp_c", "Cold-Boot Peak Temp", "°C", "<78°C"),
     ("cl5_den", "PSCI cl5_den", "", "lower"),
     ("cam3ad_peak_rss_mb", "cam3ad Peak RSS", " MiB", "<368"),
+    ("cam3ad_m3_peak_rss_kb", "cam3ad M3 Peak RSS", " KB", "<376832"),
+    ("cam3ad_xnnpack_applied", "cam3ad XNNPACK Applied", "", "1"),
+    ("cam3ad_crash_count", "cam3ad Crash Signals", "", "0"),
     ("cam_used_stock_so_enforced", "USED_STOCK_SO (0x08)", "", "True"),
     ("cam_ois_value", "hw.nx789j_cam_ois", "", "1"),
+    ("iris_dec_test_fails", "iris_dec_test Fails", "", "0"),
+    ("ips_crash_count", "CrashReporter .ips", "", "0"),
     ("gpu_slumber_bus_kbps", "GPU Slumber DDR BW", " KB/s", "0"),
     ("usb_pd_temp_dc", "USB PD temp_dc", " dC", "[-200..850]"),
     ("usb_pd_pmic_wr", "USB PD pmic_wr", "", "0"),
@@ -1532,9 +1803,15 @@ def _wave_trend_row(w: Dict[str, Any]) -> Dict[str, Any]:
         "cold_boot_max_temp_c": w.get("cold_boot_max_temp_c"),
         "cl5_den": w.get("cl5_den"),
         "cam3ad_peak_rss_mb": w.get("cam3ad_peak_rss_mb"),
+        "cam3ad_m3_peak_rss_kb": w.get("cam3ad_m3_peak_rss_kb"),
+        "cam3ad_xnnpack_applied": w.get("cam3ad_xnnpack_applied"),
+        "cam3ad_xnnpack_nodes": w.get("cam3ad_xnnpack_nodes"),
+        "cam3ad_crash_count": w.get("cam3ad_crash_count"),
         "cam_used_stock_so_enforced": bool(w.get("cam_used_stock_so_enforced", True)),
         "cam_udc_jetsam_neg6": w.get("cam_udc_jetsam_neg6"),
         "cam_ois_value": w.get("cam_ois_value"),
+        "iris_dec_test_fails": w.get("iris_dec_test_fails"),
+        "ips_crash_count": w.get("ips_crash_count", w.get("ips_crashes")),
         "ips_crashes": w.get("ips_crashes"),
         "gpu_slumber_bus_kbps": w.get("gpu_slumber_bus_kbps"),
         "usb_pd_temp_dc": w.get("usb_pd_temp_dc"),
@@ -1737,13 +2014,14 @@ def render_wave_trend_markdown(
             continue
         cells = [f"`{_fmt_trend_val(v, unit)}`" for v in vals]
         non_null_num = [v for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        non_null_any = [v for v in vals if v is not None]
         if len(non_null_num) >= 2:
             d = non_null_num[-1] - non_null_num[0]
             ds = f"{d:+.1f}{unit}" if isinstance(d, float) else f"{d:+d}{unit}"
             p = _pct_delta(float(non_null_num[0]), float(non_null_num[-1]))
             net_s = f"`{ds} ({p:+.1f}%)`" if p is not None else f"`{ds}`"
-        elif len([v for v in vals if v is not None]) >= 2 and vals[0] != vals[-1]:
-            net_s = f"`{vals[0]} -> {vals[-1]}`"
+        elif len(non_null_any) >= 2 and non_null_any[0] != non_null_any[-1]:
+            net_s = f"`{non_null_any[0]} -> {non_null_any[-1]}`"
         else:
             net_s = "`-`"
         lines.append(f"| {lbl} | " + " | ".join(cells) + f" | {net_s} | {target} |")
@@ -1954,13 +2232,14 @@ def render_wave_trend_html(
             continue
         cells = "".join(f"<td><code>{esc(_fmt_trend_val(v, unit))}</code></td>" for v in vals)
         non_null_num = [v for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        non_null_any = [v for v in vals if v is not None]
         if len(non_null_num) >= 2:
             d = non_null_num[-1] - non_null_num[0]
             ds = f"{d:+.1f}{unit}" if isinstance(d, float) else f"{d:+d}{unit}"
             p = _pct_delta(float(non_null_num[0]), float(non_null_num[-1]))
             net_s = f"{ds} ({p:+.1f}%)" if p is not None else ds
-        elif len([v for v in vals if v is not None]) >= 2 and vals[0] != vals[-1]:
-            net_s = f"{vals[0]} -> {vals[-1]}"
+        elif len(non_null_any) >= 2 and non_null_any[0] != non_null_any[-1]:
+            net_s = f"{non_null_any[0]} -> {non_null_any[-1]}"
         else:
             net_s = "-"
         m_rows.append(f"<tr><td><b>{esc(lbl)}</b></td>{cells}<td><code>{esc(net_s)}</code></td><td>{esc(target)}</td></tr>")

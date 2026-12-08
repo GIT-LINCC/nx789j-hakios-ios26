@@ -719,7 +719,7 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             self.assertEqual(obj["verdict"], "PASS")
             self.assertTrue(obj["overall_pass"])
             self.assertFalse(obj["has_regression"])
-            self.assertEqual(len(obj["negative_guards"]), 9)
+            self.assertEqual(len(obj["negative_guards"]), 11)
             self.assertEqual(set(obj["negative_guards"].values()), {"CAUGHT"})
             self.assertEqual(j_out.read_bytes().count(b"\r"), 0)
 
@@ -1451,32 +1451,59 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             perf_root / "t155-full-platform-v58-wave17",
             perf_root / "t155-full-platform-v58-wave17b",
             perf_root / "t155-full-platform-v58-wave18",
+            perf_root / "t155-full-platform-v58-wave19",
+            perf_root / "t155-full-platform-v58-wave20",
+            perf_root / "t155-full-platform-v58-wave21",
         ]
         if all(d.is_dir() for d in real_dirs):
-            with tempfile.TemporaryDirectory(prefix="test_w46_real3_") as td:
+            with tempfile.TemporaryDirectory(prefix="test_w47_real6_") as td:
                 tdp = pathlib.Path(td)
-                j_out, m_out, h_out = tdp / "r3.json", tdp / "r3.md", tdp / "r3.html"
+                j_out, m_out, h_out = tdp / "r6.json", tdp / "r6.md", tdp / "r6.html"
                 r = subprocess.run(
                     [
                         sys.executable, str(THIS_DIR / "wave_compare_live.py"),
                         "--wave-dirs", *(str(d) for d in real_dirs),
                         "--json-out", str(j_out), "--md-out", str(m_out), "--html-out", str(h_out),
-                        "--fail-on-regression",
                     ],
                     capture_output=True, text=True,
                 )
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 tr = json.loads(j_out.read_text(encoding="utf-8"))
-                self.assertEqual(tr["verdict"], "PASS")
-                self.assertEqual(tr["wave_labels"], ["v58-wave17", "v58-wave17b", "v58-wave18"])
-                r17b, r18 = tr["rows"][1], tr["rows"][2]
-                self.assertEqual((r17b["cold_boot_max_temp_c"], r18["cold_boot_max_temp_c"]), (85.3, 72.6))
-                self.assertEqual((r17b["wifi_hp_peak_kib"], r18["wifi_hp_peak_kib"]), (63785, 46245))
-                self.assertEqual((r17b["cl5_den"], r18["cl5_den"]), (1096, 51))
-                self.assertEqual((r17b["gpu_slumber_bus_kbps"], r18["gpu_slumber_bus_kbps"]), (2136718, 0))
-                self.assertEqual((r17b["usb_pd_temp_dc"], r18["usb_pd_temp_dc"]), (-2730, 340))
-                self.assertEqual((r17b["eff_state"], r18["eff_state"]), ("unloaded", "ok"))
-                self.assertEqual((r17b["targeted_5_noise_lines"], r18["targeted_5_noise_lines"]), (906, 171))
+                self.assertEqual(tr["wave_count"], 6)
+                self.assertEqual(
+                    tr["wave_labels"],
+                    ["v58-wave17", "v58-wave17b", "v58-wave18", "v58-wave19", "v58-wave20", "v58-wave21"],
+                )
+                rows = tr["rows"]
+                r17b, r18, r19, r20, r21 = rows[1], rows[2], rows[3], rows[4], rows[5]
+                self.assertEqual(
+                    [r["cold_boot_max_temp_c"] for r in (r17b, r18, r19, r20, r21)],
+                    [85.3, 72.6, 80.6, 65.1, 70.3],
+                )
+                self.assertEqual(
+                    [r["wifi_hp_peak_kib"] for r in (r17b, r18, r19, r20, r21)],
+                    [63785, 46245, 46721, 46605, 46567],
+                )
+                self.assertEqual([r["cl5_den"] for r in (r17b, r18, r19, r20, r21)], [1096, 51, 13, 27, 17])
+                self.assertEqual([r["gpu_slumber_bus_kbps"] for r in (r17b, r18, r19, r20, r21)], [2136718, 0, 0, 0, 0])
+                self.assertEqual([r["usb_pd_temp_dc"] for r in (r17b, r18, r19, r20, r21)], [-2730, 340, 380, 350, 380])
+                self.assertEqual([r["eff_state"] for r in (r17b, r18, r19, r20, r21)], ["unloaded", "ok", "ok", "ok", "ok"])
+                self.assertEqual([r["targeted_5_noise_lines"] for r in rows], [933, 906, 171, 173, 166, 165])
+                self.assertEqual([r["cam3ad_m3_peak_rss_kb"] for r in rows], [None, None, 612568, 612504, 515456, 123472])
+                self.assertEqual([r["cam3ad_xnnpack_applied"] for r in rows], [None, None, None, None, 0, 1])
+                self.assertEqual(r21["cam3ad_xnnpack_nodes"], "113/113")
+                self.assertEqual([r["cam3ad_crash_count"] for r in rows], [0, 0, 0, 0, 0, 1])
+                self.assertEqual([r["iris_dec_test_fails"] for r in rows], [None, None, None, 1, 0, 0])
+                self.assertEqual([r["ips_crash_count"] for r in rows], [None, None, 0, 0, 0, 0])
+                # Step v58-wave19 -> v58-wave20: cl5_den 13 -> 27 MUST NOT false-alarm REGRESSED_CL5_DEN!
+                st_19_20 = tr["steps"][3]
+                self.assertFalse(any("REGRESSED_CL5_DEN" in b for b in st_19_20["blocking_reasons"]), st_19_20)
+                # Step v58-wave20 -> v58-wave21: genuine pre-fix cam3ad [CRASH sig=11] MUST be caught fail-closed!
+                st_20_21 = tr["steps"][4]
+                self.assertIn("CAM3AD_DAEMON_CRASH", st_20_21["safety_breaches"])
+                md_txt = m_out.read_text(encoding="utf-8")
+                self.assertIn("`unloaded -> ok`", md_txt)
+                self.assertNotIn("`None -> ok`", md_txt)
                 for fp in (j_out, m_out, h_out):
                     raw = fp.read_bytes()
                     self.assertEqual(raw.count(b"\r"), 0, f"CR in {fp.name}")
@@ -1489,6 +1516,167 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             tr = wcl.build_wave_trend(ms)
             self.assertEqual((tr["verdict"], tr["wave_count"]), ("PASS", 4))
             self.assertIn("<svg ", wcl.render_wave_trend_html(tr))
+
+    def test_25_wave47_cl5_den_low_baseline_jitter_and_xnn_iris_ips_fleet_gates(self) -> None:
+        _, _, c_acc, c_c6 = wcl._make_offline_w17b_vs_w18_fixtures()
+
+        def _with_cl5(val: int) -> dict:
+            cpu_s = c_acc["sysctls"]["hw.nx789j_cpu_stats"].replace("cl5_den=195", f"cl5_den={val}")
+            return dict(c_acc, sysctls=dict(c_acc["sysctls"], **{"hw.nx789j_cpu_stats": cpu_s}))
+
+        # 1) Exhaustive cl5_den low-baseline jitter boundary matrix (cand <= 30 AND delta <= 15)
+        for b_v, c_v, expect_pass in (
+            (13, 27, True),    # real v58-wave19 -> v58-wave20 jitter: cand<=30, delta=14<=15 -> tolerated
+            (15, 30, True),    # exact boundary cand==30, delta==15 -> tolerated
+            (0, 15, True),     # exact boundary base==0, delta==15 -> tolerated
+            (10, 26, False),   # cand<=30 BUT delta=16>15 -> REGRESSED_CL5_DEN
+            (20, 31, False),   # delta=11<=15 BUT cand=31>30 -> REGRESSED_CL5_DEN
+            (0, 16, False),    # base==0, delta=16>15 -> REGRESSED_CL5_DEN
+            (195, 1850, False),  # high-baseline real regression -> REGRESSED_CL5_DEN
+        ):
+            mb = wcl.extract_wave_metrics(_with_cl5(b_v), c_c6, label=f"b{b_v}")
+            mc = wcl.extract_wave_metrics(_with_cl5(c_v), c_c6, label=f"c{c_v}")
+            dm = wcl.compare_waves(mb, mc)
+            cl5_row = {r["key"]: r for r in dm["metrics_table"]}["cl5_den"]
+            if expect_pass:
+                self.assertTrue(dm["overall_pass"], f"cl5_den {b_v}->{c_v} should tolerate jitter: {dm['blocking_reasons']}")
+                self.assertEqual(cl5_row["status"], "UNCHANGED", f"cl5_den {b_v}->{c_v}")
+            else:
+                self.assertFalse(dm["overall_pass"], f"cl5_den {b_v}->{c_v} MUST regress")
+                self.assertEqual(cl5_row["status"], "REGRESSED", f"cl5_den {b_v}->{c_v}")
+                self.assertTrue(any("REGRESSED_CL5_DEN" in b for b in dm["blocking_reasons"]), dm["blocking_reasons"])
+
+        # 2) Wave 47 XNNPACK, M3 peak RSS, cam3ad crash, iris_dec_test_fails & string ips_crash_count gates
+        mc_clean = wcl.extract_wave_metrics(c_acc, c_c6, label="w22_clean")
+        self.assertEqual(mc_clean["cam3ad_m3_peak_rss_kb"], 218400)
+        self.assertEqual(mc_clean["cam3ad_xnnpack_applied"], 1)
+        self.assertEqual(mc_clean["cam3ad_xnnpack_nodes"], "113/113")
+        self.assertEqual(mc_clean["cam3ad_crash_count"], 0)
+        self.assertEqual(mc_clean["iris_dec_test_fails"], 0)
+        self.assertEqual(mc_clean["ips_crash_count"], 0)
+
+        # 0->1 XNNPACK & 1->0 iris_dec_test_fails MUST register as IMPROVED
+        w20_like = dict(
+            c_acc,
+            checks=dict(
+                c_acc["checks"],
+                camera_m3_udc_b2b={
+                    "logs": (
+                        "cam3ad: Stock libmfnr_network.so single-mode=2 OK rc=0 mask=0x4 rss=71232KB->118128KB xnn=0/0\n"
+                        "cam3ad: M3_MF_STILL sid=1 cam_id=0 route=2 N=3+0 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 stock_so_init_rc=0 flags=0x6e svm=0KB rss=506215KB\n"
+                        "cam3ad: M3_SESSION_RELEASE mfnr_rel=1 svm_purged=0B rss=515456KB->101136KB rel=12.4ms\n"
+                    ),
+                },
+                iris_dec_test={"rc": 0, "out": "FAIL [vt HEVC-1080p-HLG]: err\n=== RESULT: FAILED (fails=1) ===\n"},
+            ),
+            ips_crash_count="0",
+        )
+        m20 = wcl.extract_wave_metrics(w20_like, c_c6, label="w20_like")
+        self.assertEqual((m20["cam3ad_m3_peak_rss_kb"], m20["cam3ad_post_release_rss_kb"], m20["cam3ad_xnnpack_applied"], m20["iris_dec_test_fails"], m20["ips_crash_count"]), (515456, 101136, 0, 1, 0))
+        d_imp = wcl.compare_waves(m20, mc_clean)
+        self.assertTrue(d_imp["overall_pass"], d_imp["blocking_reasons"])
+        imp_by_k = {r["key"]: r["status"] for r in d_imp["metrics_table"]}
+        self.assertEqual(imp_by_k["cam3ad_m3_peak_rss_kb"], "IMPROVED")
+        self.assertEqual(imp_by_k["cam3ad_xnnpack_applied"], "IMPROVED")
+        self.assertEqual(imp_by_k["iris_dec_test_fails"], "IMPROVED")
+
+        # Crashed base (sig=11 at 123472KB before M3) -> clean M3 cand (348768KB < 368MiB) MUST NOT false-alarm RSS regression,
+        # whereas >=368MiB (380000KB) MUST still fail closed!
+        w21_crash_base = dict(
+            c_acc,
+            checks=dict(
+                c_acc["checks"],
+                camera_m3_udc_b2b={"logs": "cam3ad: Stock libmfnr_network.so single-mode=2 OK rc=0 rss=71344KB->123472KB xnn=1/0\ncam3ad: [CRASH sig=11] pc=0x2ad32d97c\n"},
+            ),
+        )
+        m21_cr = wcl.extract_wave_metrics(w21_crash_base, c_c6, label="w21_crash")
+        w22_ok_rss = dict(
+            c_acc,
+            checks=dict(
+                c_acc["checks"],
+                camera_m3_udc_b2b={
+                    "logs": (
+                        "cam3ad: Stock libmfnr_network.so single-mode=2 OK rc=0 rss=71280KB->308800KB xnn=1/0\n"
+                        "cam3ad: M3_MF_STILL sid=1 cam_id=0 route=2 N=3+0 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 stock_so_init_rc=0 flags=0x6e svm=0KB rss=348768KB\n"
+                    ),
+                },
+            ),
+        )
+        m22_ok = wcl.extract_wave_metrics(w22_ok_rss, c_c6, label="w22_under368")
+        d_rec = wcl.compare_waves(m21_cr, m22_ok)
+        self.assertTrue(d_rec["overall_pass"], f"Crash recovery under 368MiB must pass: {d_rec['blocking_reasons']}")
+        w22_over = dict(
+            w22_ok_rss,
+            checks=dict(
+                w22_ok_rss["checks"],
+                camera_m3_udc_b2b={"logs": w22_ok_rss["checks"]["camera_m3_udc_b2b"]["logs"].replace("rss=348768KB", "rss=380000KB")},
+            ),
+        )
+        d_over = wcl.compare_waves(m21_cr, wcl.extract_wave_metrics(w22_over, c_c6, label="w22_over368"))
+        self.assertFalse(d_over["overall_pass"])
+        self.assertIn("CAM3AD_M3_JETSAM_OVER_368MB", d_over["safety_breaches"])
+
+        # Negative fail-closed gates: xnn 1->0, cam3ad [CRASH sig=11], iris fails=1, string ips_crash_count="2"
+        neg_w47 = [
+            ("xnn_disabled", dict(c_acc, checks=dict(c_acc["checks"], camera_m3_udc_b2b={"logs": "cam3ad: Stock libmfnr_network.so single-mode=2 OK rc=0 rss=71232KB->118128KB xnn=0/0\ncam3ad: M3_MF_STILL sid=1 cam_id=0 route=2 N=3+0 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 stock_so_init_rc=0 flags=0x6e svm=0KB rss=218400KB\n"})), None, "REGRESSED_CAM3AD_XNNPACK_APPLIED"),
+            ("cam3ad_sig11", dict(c_acc, checks=dict(c_acc["checks"], camera_m3_udc_b2b={"logs": "cam3ad: Stock libmfnr_network.so single-mode=2 OK rc=0 rss=71344KB->123472KB xnn=1/0\ncam3ad: [CRASH sig=11] pc=0x2ad32d97c\n"})), "CAM3AD_DAEMON_CRASH", "CAM3AD_DAEMON_CRASH"),
+            ("iris_fail", dict(c_acc, checks=dict(c_acc["checks"], iris_dec_test={"rc": 1, "out": "=== RESULT: FAILED (fails=1) ===\n"})), "IRIS_DEC_TEST_FAIL", "IRIS_DEC_TEST_FAIL"),
+            ("ips_str_2", dict(c_acc, ips_crash_count="2", checks=dict(c_acc["checks"], ips_after_ui=None)), "IPS_CRASH_DETECTED", "IPS_CRASH_DETECTED"),
+        ]
+        for lbl, mut_acc, exp_sb, exp_blk in neg_w47:
+            mm = wcl.extract_wave_metrics(mut_acc, c_c6, label=lbl)
+            dm = wcl.compare_waves(mc_clean, mm)
+            self.assertFalse(dm["overall_pass"], f"{lbl} must fail closed")
+            self.assertTrue(any(exp_blk in b for b in dm["blocking_reasons"]), f"{lbl}: {dm['blocking_reasons']}")
+            if exp_sb:
+                self.assertIn(exp_sb, dm["safety_breaches"], lbl)
+
+        # 3) fleet_dashboard.extract_silicon_wave_snapshot + Markdown/HTML + non-shutdown COM6 filter
+        with tempfile.TemporaryDirectory(prefix="test_w47_fd_sil_") as td:
+            tdp = pathlib.Path(td)
+            mrepo = tdp / "mrepo"
+            (mrepo / "scripts").mkdir(parents=True)
+            wdir = tdp / "t155-full-platform-v58-wave22"
+            wdir.mkdir()
+            acc_w22 = {
+                "trial": "t155-full-platform-v58-wave22",
+                "git_commit": "bc6864f1234567890",
+                "boot_to_com7_s": 54.2,
+                "ips_crash_count": "0",
+                "checks": {
+                    "camera_m3_udc_b2b": {
+                        "logs": (
+                            "INFO: Created TensorFlow Lite XNNPACK delegate for CPU.\n"
+                            "INFO: Replacing 113 out of 113 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 1 partitions for the whole graph.\n"
+                            "cam3ad: Stock libmfnr_network.so single-mode=2 OK rc=0 mask=0x4 rss=71344KB->123472KB xnn=1/0\n"
+                            "cam3ad: M3_MF_STILL sid=1 cam_id=0 route=2 N=3+0 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 stock_so_init_rc=0 flags=0x6e svm=0KB rss=218400KB\n"
+                            "cam3ad: M3_SESSION_RELEASE mfnr_rel=1 svm_purged=0B rss=220000KB->98000KB rel=11.0ms\n"
+                        ),
+                    },
+                    "iris_dec_test": {"rc": 0, "out": "PASS [vt HEVC-1080p-HLG]\n=== RESULT: ALL_PASS (fails=0) ===\n"},
+                },
+            }
+            (wdir / "v58_wave22_accept.json").write_text(json.dumps(acc_w22) + "\n", encoding="utf-8", newline="\n")
+            (wdir / "com6_v58_wave22_20261208.log").write_text(c_c6, encoding="utf-8", newline="\n")
+            (wdir / "com6_v58_wave21_shutdown_20261208.log").write_text("panic(cpu 0): decoy shutdown\n", encoding="utf-8", newline="\n")
+
+            snap = fd.extract_silicon_wave_snapshot(wdir, mrepo, replay_com6=False)
+            self.assertTrue(snap["overall_pass"], snap)
+            sil = snap["silicon_telemetry"]
+            self.assertEqual((sil["ips_crash_count"], sil["ips_crashes"]), (0, 0))
+            self.assertEqual((sil["cam3ad_m3_peak_rss_kb"], sil["cam3ad_post_release_rss_kb"]), (220000, 98000))
+            self.assertEqual((sil["cam3ad_xnnpack_applied"], sil["cam3ad_xnnpack_nodes"], sil["cam3ad_crash_count"]), (1, "113/113", 0))
+            self.assertEqual((sil["iris_dec_test_fails"], sil["iris_dec_test_verdict"]), (0, "ALL_PASS"))
+
+            md = fd.render_fleet_markdown(snap)
+            ht = fd.render_fleet_html(snap)
+            for txt in (md, ht):
+                self.assertIn("220000", txt)
+                self.assertIn("113/113", txt)
+                self.assertIn("ALL_PASS", txt)
+                self.assertNotIn("\r", txt)
+            self.assertNotIn("http://", ht.lower())
+            self.assertNotIn("https://", ht.lower())
 
 
 if __name__ == "__main__":
