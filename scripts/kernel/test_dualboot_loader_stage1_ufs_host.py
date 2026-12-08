@@ -632,7 +632,170 @@ def gate4_run_stage1_trial_safety_and_retry() -> None:
     except RuntimeError as exc:
         assert "Slot A retry=1 was NOT consumed" in str(exc)
 
-    print("  [4/6] run_stage1_trial.py Slot B / LUN 5 firewall, fastboot guard, retry, reboot fallback & GPT readback PASS")
+    # 4h. Wave 28 real-silicon wave19/20/21 post-write transient drop & rc=0 empty/truncated output recovery
+    #   - wave19: `error: device 'FY243261035B' not found` with Windows ADB rc=4294967295
+    assert st1.is_transient_adb_error(b"error: device 'FY243261035B' not found\n", 4294967295)
+    assert st1.is_transient_adb_error(b"", 4294967295)
+    assert not st1.is_transient_adb_error(b"Permission denied\n", 4294967295)
+    assert not st1.is_transient_adb_error(b"error: more than one device/emulator\n", 4294967295)
+
+    #   - Pure stdout validators
+    assert st1.validate_decimal_int_output(b"4294967296\n")
+    assert not st1.validate_decimal_int_output(b"")
+    assert not st1.validate_decimal_int_output(b"not-a-num\n")
+    assert st1.validate_service_parcel_output(b"Result: Parcel(\t00000000    '....')\n")
+    assert not st1.validate_service_parcel_output(b"")
+    assert not st1.validate_service_parcel_output(b"Result: Parcel(")
+    good_b_lines = (
+        f"{st1.VERIFIED_DUALBOOT_V9_BOOT_B_SHA}  /dev/block/by-name/boot_b\n"
+        f"{st1.EXPECTED_B['vendor_boot_b']}  /dev/block/by-name/vendor_boot_b\n"
+    ).encode("utf-8")
+    parsed_b = st1.parse_sha256_lines(good_b_lines, ("boot_b", "vendor_boot_b"))
+    assert parsed_b is not None and parsed_b["boot_b"] == st1.VERIFIED_DUALBOOT_V9_BOOT_B_SHA
+    assert st1.parse_sha256_lines(b"", ("boot_b", "vendor_boot_b")) is None
+    assert st1.parse_sha256_lines(good_b_lines.splitlines()[0] + b"\n", ("boot_b", "vendor_boot_b")) is None
+
+    #   - settle_adb_transport(): waits for device + retries su ADB_READY probe cleanly
+    clk2 = {"t": 0.0}
+    settle_calls: list[list[str]] = []
+    def fake_settle_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+        settle_calls.append(list(cmd))
+        if "wait-for-device" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        # First exec-out returns rc=0 empty (hiccup), second succeeds with ADB_READY
+        if len(settle_calls) == 2:
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return subprocess.CompletedProcess(cmd, 0, b"ADB_READY\n", b"")
+    assert st1.settle_adb_transport(
+        "FY243261035B",
+        run_fn=fake_settle_run,
+        sleep_fn=lambda dt: clk2.__setitem__("t", clk2["t"] + dt),
+        monotonic_fn=lambda: clk2["t"],
+        wait_timeout_s=10.0,
+        post_write_delay_s=0.5,
+    ) is True
+    assert clk2["t"] >= 0.5 and len(settle_calls) == 3
+
+    #   - run_adb_command_with_retry() exact reproduction of ALL 3 real-silicon wave19/20/21 failures + GPT truncation
+    with tempfile.TemporaryDirectory(prefix="stage1-w28-retry-") as td28:
+        tdp28 = Path(td28)
+        settle_hits = {"n": 0}
+        def bump_settle() -> bool:
+            settle_hits["n"] += 1
+            return True
+
+        # Repro wave19: rc=4294967295 device '<SERIAL>' not found on attempts 1 & 2, succeeds on attempt 3
+        rep19: dict[str, Any] = {"commands": []}
+        seq19 = iter([
+            subprocess.CompletedProcess([], 4294967295, b"", b"error: device 'FY243261035B' not found\n"),
+            subprocess.CompletedProcess([], 4294967295, b"", b"error: device 'FY243261035B' not found\n"),
+            subprocess.CompletedProcess([], 0, b"4294967296\n", b""),
+        ])
+        out19 = st1.run_adb_command_with_retry(
+            ["adb", "-s", "FY243261035B", "exec-out", "su -c 'blockdev --getsize64 /dev/block/sde'"],
+            "lun4-active-a-size",
+            out_dir=tdp28,
+            report=rep19,
+            save_fn=lambda: None,
+            max_attempts=5,
+            output_validator=st1.validate_decimal_int_output,
+            settle_fn=bump_settle,
+            run_fn=lambda *_a, **_k: next(seq19),
+            sleep_fn=lambda _dt: None,
+        )
+        assert int(out19) == 4294967296 and len(rep19["commands"]) == 3 and settle_hits["n"] == 2
+        assert (tdp28 / "lun4-active-a-size.attempt1.err").is_file()
+
+        # Repro wave20: pre-reboot-b-hashes rc=0 empty stdout -> retries & succeeds with full 2-line SHA-256
+        rep20: dict[str, Any] = {"commands": []}
+        seq20 = iter([
+            subprocess.CompletedProcess([], 0, b"", b""),
+            subprocess.CompletedProcess([], 0, good_b_lines.splitlines()[0] + b"\n", b""),
+            subprocess.CompletedProcess([], 0, good_b_lines, b""),
+        ])
+        out20 = st1.run_adb_command_with_retry(
+            ["adb", "-s", "FY243261035B", "exec-out", "su -c 'sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b'"],
+            "pre-reboot-b-hashes",
+            out_dir=tdp28,
+            report=rep20,
+            save_fn=lambda: None,
+            max_attempts=5,
+            output_validator=lambda b: st1.parse_sha256_lines(b, ("boot_b", "vendor_boot_b")) is not None,
+            settle_fn=bump_settle,
+            run_fn=lambda *_a, **_k: next(seq20),
+            sleep_fn=lambda _dt: None,
+        )
+        assert st1.parse_sha256_lines(out20, ("boot_b", "vendor_boot_b")) is not None
+        assert len(rep20["commands"]) == 3 and rep20["commands"][0]["retry_reason"] == "empty_or_truncated_output"
+
+        # Repro wave21: select-a-through-hal rc=0 empty stdout -> retries & succeeds with Result: Parcel(...)
+        rep21: dict[str, Any] = {"commands": []}
+        seq21 = iter([
+            subprocess.CompletedProcess([], 0, b"", b""),
+            subprocess.CompletedProcess([], 0, b"Result: Parcel(\t00000000    '....')\n", b""),
+        ])
+        out21 = st1.run_adb_command_with_retry(
+            ["adb", "-s", "FY243261035B", "exec-out", "su -c 'service call ...'"],
+            "select-a-through-hal",
+            out_dir=tdp28,
+            report=rep21,
+            save_fn=lambda: None,
+            max_attempts=5,
+            output_validator=st1.validate_service_parcel_output,
+            settle_fn=bump_settle,
+            run_fn=lambda *_a, **_k: next(seq21),
+            sleep_fn=lambda _dt: None,
+        )
+        assert b"00000000" in out21 and len(rep21["commands"]) == 2
+
+        # Repro truncated GPT dd (< 139264 B) -> retries & succeeds when full 139264 B arrives
+        rep_gpt: dict[str, Any] = {"commands": []}
+        seq_gpt = iter([
+            subprocess.CompletedProcess([], 0, b"X" * 4096, b""),
+            subprocess.CompletedProcess([], 0, b"G" * st1.GPT_READ_BYTES, b""),
+        ])
+        out_gpt = st1.run_adb_command_with_retry(
+            ["adb", "-s", "FY243261035B", "exec-out", "su -c 'dd if=/dev/block/sde bs=4096 count=34 status=none'"],
+            "lun4-after-images-primary",
+            out_dir=tdp28,
+            report=rep_gpt,
+            save_fn=lambda: None,
+            max_attempts=5,
+            output_validator=st1.validate_exact_bytes_output(st1.GPT_READ_BYTES),
+            settle_fn=bump_settle,
+            run_fn=lambda *_a, **_k: next(seq_gpt),
+            sleep_fn=lambda _dt: None,
+        )
+        assert len(out_gpt) == st1.GPT_READ_BYTES and len(rep_gpt["commands"]) == 2
+
+        # Negative: persistent rc=0 empty output after all retries exhausted MUST raise loudly
+        rep_ex: dict[str, Any] = {"commands": []}
+        try:
+            st1.run_adb_command_with_retry(
+                ["adb", "-s", "FY243261035B", "exec-out", "su -c 'service call ...'"],
+                "select-a-exhausted",
+                out_dir=tdp28,
+                report=rep_ex,
+                save_fn=lambda: None,
+                max_attempts=3,
+                output_validator=st1.validate_service_parcel_output,
+                settle_fn=bump_settle,
+                run_fn=lambda *_a, **_k: subprocess.CompletedProcess([], 0, b"", b""),
+                sleep_fn=lambda _dt: None,
+            )
+            raise AssertionError("Exhausted empty-stdout retries must raise RuntimeError!")
+        except RuntimeError as exc:
+            assert "empty/truncated output" in str(exc) and len(rep_ex["commands"]) == 3
+
+        # CLI bound check for --post-write-settle
+        (tdp28 / "payload.json").write_text(json.dumps({"kernel_args": "rd=md0 nxlog-id=w28test"}), encoding="utf-8")
+        r_bad_settle = subprocess.run(
+            [sys.executable, str(STAGE1_PY), "--trial-dir", str(tdp28), "--post-write-settle", "99", "--dry-run"],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert r_bad_settle.returncode != 0, "--post-write-settle 99 must fail!"
+
+    print("  [4/6] run_stage1_trial.py Slot B / LUN 5 firewall, fastboot guard, retry, post-write settle, reboot fallback & GPT readback PASS")
 
 
 def gate5_ramoops_dbgc_fault_classification() -> None:

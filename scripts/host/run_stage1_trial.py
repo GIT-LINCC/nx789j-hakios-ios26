@@ -23,6 +23,11 @@ SLOT_A_PARTITION_BYTES = 96 * 1024 * 1024
 ALLOWED_SLOT_A_PARTITIONS = frozenset({'boot_a', 'vendor_boot_a'})
 REBOOT_FALLBACK_QUERY = 'sync; svc power reboot || reboot'
 DEFAULT_REBOOT_DISCONNECT_TIMEOUT_S = 15.0
+DEFAULT_ADB_RETRIES = 4
+MAX_ADB_RETRIES = 8
+DEFAULT_POST_WRITE_SETTLE_S = 0.5
+ADB_READY_QUERY = 'echo ADB_READY'
+GPT_READ_BYTES = 34 * SECTOR
 VERIFIED_DUALBOOT_V9_BOOT_B_SHA = 'fcee9ee8f30056aa2b8543819a6ae7b482f6a5feac5a49c2be5ded30218ad866'
 RETIRED_STALE_BOOT_B_SHA = 'eb3f58e1cef43ced6b940b7d205f6d05a2d80eb0338c4317ac15af1f5a768639'
 EXPECTED_B = {
@@ -60,7 +65,10 @@ TRANSIENT_ADB_ERROR_MARKERS = (
     'daemon not running',
     'no devices/emulators found',
     'device still authorizing',
+    'transport closed',
+    'device inaccessible',
 )
+RE_ADB_SERIAL_NOT_FOUND = re.compile(r"device\s+['\"]?[^\s'\"]+['\"]?\s+not\s+found", re.IGNORECASE)
 ALLOWED_PRIOR_A = {
     'boot_a': {
         '675067065b91bac30e625a24593864bfceaf14065b8e6c09fede2ca27f00b3f3',  # stock backup
@@ -354,9 +362,188 @@ def is_transient_adb_error(stderr_bytes: bytes, returncode: int) -> bool:
     if returncode == 0:
         return False
     low = (stderr_bytes or b'').decode('utf-8', errors='replace').lower()
-    if 'more than one' in low:
+    if 'more than one' in low or 'permission denied' in low:
         return False
-    return any(m in low for m in TRANSIENT_ADB_ERROR_MARKERS)
+    if any(m in low for m in TRANSIENT_ADB_ERROR_MARKERS):
+        return True
+    if RE_ADB_SERIAL_NOT_FOUND.search(low):
+        return True
+    # Windows adb.exe returns -1 (4294967295) / 255 on abrupt USB/adbd drop with empty or short transport stderr.
+    if returncode in (-1, 255, 4294967295) and (
+        not low.strip()
+        or any(tok in low for tok in ('not found', 'offline', 'closed', 'reset', 'fault', 'transport', 'inaccessible'))
+    ):
+        return True
+    return False
+
+
+def validate_nonempty_output(raw: bytes) -> bool:
+    return bool(raw and raw.strip())
+
+
+def validate_decimal_int_output(raw: bytes) -> bool:
+    s = (raw or b'').decode('utf-8', errors='replace').strip()
+    return bool(s and s.isdigit() and int(s) > 0)
+
+
+def validate_exact_bytes_output(expected_len: int):
+    def _check(raw: bytes) -> bool:
+        return isinstance(raw, (bytes, bytearray)) and len(raw) == expected_len
+    return _check
+
+
+def validate_service_parcel_output(raw: bytes) -> bool:
+    return bool(raw and b'Result: Parcel(' in raw and b')' in raw)
+
+
+def validate_single_sha256_output(raw: bytes) -> bool:
+    parts = (raw or b'').decode('utf-8', errors='replace').strip().split()
+    return bool(parts and re.fullmatch(r'[0-9a-fA-F]{64}', parts[0]))
+
+
+def parse_sha256_lines(raw: bytes, expected_names: tuple[str, ...]) -> dict[str, str] | None:
+    """Parse sha256sum output; return {basename: sha256} only if ALL expected_names have valid 64-hex digests."""
+    seen: dict[str, str] = {}
+    for line in (raw or b'').decode('utf-8', errors='replace').splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        digest, path = parts[0].lower(), parts[1]
+        if not re.fullmatch(r'[0-9a-f]{64}', digest):
+            continue
+        pname = path.rsplit('/', 1)[-1]
+        seen[pname] = digest
+    if all(name in seen for name in expected_names):
+        return seen
+    return None
+
+
+def settle_adb_transport(
+    serial: str,
+    *,
+    run_fn=subprocess.run,
+    sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
+    wait_timeout_s: float = 15.0,
+    post_write_delay_s: float = 0.0,
+) -> bool:
+    """Wait for ADB USB transport and Magisk su exec-out channel to settle after heavy 100 MiB writes or hiccups."""
+    assert_safe_adb_query(ADB_READY_QUERY, has_write_data=False)
+    if post_write_delay_s > 0.0:
+        sleep_fn(float(post_write_delay_s))
+    deadline = monotonic_fn() + max(0.5, float(wait_timeout_s))
+    try:
+        rem = max(1.0, deadline - monotonic_fn())
+        run_fn(['adb', '-s', serial, 'wait-for-device'], capture_output=True, timeout=min(10.0, rem))
+    except (subprocess.SubprocessError, OSError):
+        pass
+    while True:
+        try:
+            rem = max(1.0, deadline - monotonic_fn())
+            res = run_fn(
+                ['adb', '-s', serial, 'exec-out', 'su -c ' + shlex.quote(ADB_READY_QUERY)],
+                capture_output=True,
+                timeout=min(5.0, rem),
+            )
+            if res.returncode == 0 and b'ADB_READY' in (res.stdout or b''):
+                return True
+        except (subprocess.SubprocessError, OSError):
+            pass
+        rem = deadline - monotonic_fn()
+        if rem <= 0.0:
+            return False
+        sleep_fn(min(0.5, rem))
+
+
+def run_adb_command_with_retry(
+    cmd: list[str],
+    label: str,
+    *,
+    out_dir: Path | None,
+    report: dict,
+    save_fn,
+    timeout: int = 60,
+    required: bool = True,
+    data: bytes | None = None,
+    max_attempts: int = 1,
+    output_validator=None,
+    settle_fn=None,
+    run_fn=subprocess.run,
+    sleep_fn=time.sleep,
+):
+    """Execute ADB command with bounded retries for transient transport drops AND rc=0 empty/truncated exec-out output."""
+    last_rc = 0
+    last_reason = ''
+    last_stdout_len = 0
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        item: dict = {'label': label, 'command': cmd, 'state': 'started', 'attempt': attempt}
+        if data is not None:
+            item.update(stdin_bytes=len(data), stdin_sha256=sha(data))
+        report['commands'].append(item)
+        save_fn()
+        try:
+            result = run_fn(cmd, input=data, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            if out_dir is not None:
+                (out_dir / f'{label}.out').write_bytes(error.stdout or b'')
+                (out_dir / f'{label}.err').write_bytes(error.stderr or b'')
+            item['state'] = 'timeout'
+            last_reason = 'timeout'
+            save_fn()
+            if attempt < attempts:
+                item['transient_retry'] = True
+                item['retry_reason'] = 'timeout'
+                save_fn()
+                if settle_fn is not None:
+                    settle_fn()
+                sleep_fn(min(0.75 * attempt, 3.0))
+                continue
+            if required:
+                raise RuntimeError(f'{label}: timeout') from error
+            return None
+        if out_dir is not None:
+            (out_dir / f'{label}.out').write_bytes(result.stdout)
+            (out_dir / f'{label}.err').write_bytes(result.stderr)
+            if attempt < attempts and result.stderr:
+                (out_dir / f'{label}.attempt{attempt}.err').write_bytes(result.stderr)
+        item.update(state='exited', exit_status=result.returncode)
+        save_fn()
+        last_rc = result.returncode
+        last_stdout_len = len(result.stdout)
+        if result.returncode == 0:
+            if output_validator is None or output_validator(result.stdout):
+                return result.stdout
+            last_reason = 'empty_or_truncated_output'
+            item['stdout_bytes'] = last_stdout_len
+            if attempt < attempts:
+                item['transient_retry'] = True
+                item['retry_reason'] = 'empty_or_truncated_output'
+                save_fn()
+                if settle_fn is not None:
+                    settle_fn()
+                sleep_fn(min(0.5 * attempt, 2.0))
+                continue
+            item['retry_reason'] = 'empty_or_truncated_output_exhausted'
+            save_fn()
+            break
+        if attempt < attempts and is_transient_adb_error(result.stderr, result.returncode):
+            last_reason = 'transient_adb_error'
+            item['transient_retry'] = True
+            item['retry_reason'] = 'transient_adb_error'
+            save_fn()
+            if settle_fn is not None:
+                settle_fn()
+            sleep_fn(min(0.75 * attempt, 3.0))
+            continue
+        break
+    if required:
+        if last_rc == 0 and last_reason == 'empty_or_truncated_output':
+            raise RuntimeError(
+                f'{label}: ADB returned rc=0 with empty/truncated output ({last_stdout_len} B) after {attempts} attempts'
+            )
+        raise RuntimeError(f'{label}: ADB exit {last_rc}')
+    return None
 
 
 def verify_single_trial_gpt_readback(
@@ -609,15 +796,19 @@ def main() -> int:
                         help='Skip prior boot_a/vendor_boot_a allowlist check (Slot B & GPT guards still enforced)')
     parser.add_argument('--boot-b-sha', default=None,
                         help='Expected SHA-256 for boot_b when DualBoot is installed on boot_b (vendor_boot_b still strictly matches stock backup)')
-    parser.add_argument('--adb-retries', type=int, default=2,
-                        help='Bounded retries for transient ADB transport errors (0..5, default: 2)')
+    parser.add_argument('--adb-retries', type=int, default=DEFAULT_ADB_RETRIES,
+                        help=f'Bounded retries for transient ADB drops & empty exec-out output (0..{MAX_ADB_RETRIES}, default: {DEFAULT_ADB_RETRIES})')
+    parser.add_argument('--post-write-settle', type=float, default=DEFAULT_POST_WRITE_SETTLE_S,
+                        help=f'Seconds to settle USB/ADB after 96 MiB image write before readback (0..10, default: {DEFAULT_POST_WRITE_SETTLE_S})')
     parser.add_argument('--reboot-disconnect-timeout', type=float, default=DEFAULT_REBOOT_DISCONNECT_TIMEOUT_S,
                         help='Seconds to wait for ADB disconnect after adb reboot before su reboot fallback (0..60, default: 15.0)')
     parser.add_argument('--dry-run', action='store_true',
                         help='100% offline pre-flight check of trial-dir images, SHA-256, payload.json & Slot-B guards (ZERO ADB/device access)')
     args = parser.parse_args()
-    if args.adb_retries < 0 or args.adb_retries > 5:
-        parser.error(f'--adb-retries must be in [0, 5], got {args.adb_retries}')
+    if args.adb_retries < 0 or args.adb_retries > MAX_ADB_RETRIES:
+        parser.error(f'--adb-retries must be in [0, {MAX_ADB_RETRIES}], got {args.adb_retries}')
+    if args.post_write_settle < 0.0 or args.post_write_settle > 10.0:
+        parser.error(f'--post-write-settle must be in [0, 10], got {args.post_write_settle}')
     if args.reboot_disconnect_timeout < 0.0 or args.reboot_disconnect_timeout > 60.0:
         parser.error(f'--reboot-disconnect-timeout must be in [0, 60], got {args.reboot_disconnect_timeout}')
 
@@ -704,45 +895,23 @@ def main() -> int:
         required: bool = True,
         data: bytes | None = None,
         retry_transient: bool = True,
+        output_validator=None,
     ):
         cmd = ['adb', '-s', serial, *tail]
         max_attempts = (args.adb_retries + 1) if retry_transient else 1
-        last_rc = 0
-        for attempt in range(1, max_attempts + 1):
-            item: dict = {'label': label, 'command': cmd, 'state': 'started', 'attempt': attempt}
-            if data is not None:
-                item.update(stdin_bytes=len(data), stdin_sha256=sha(data))
-            report['commands'].append(item)
-            save()
-            try:
-                result = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
-            except subprocess.TimeoutExpired as error:
-                (out / f'{label}.out').write_bytes(error.stdout or b'')
-                (out / f'{label}.err').write_bytes(error.stderr or b'')
-                item['state'] = 'timeout'
-                save()
-                if attempt < max_attempts:
-                    time.sleep(1.0 * attempt)
-                    continue
-                if required:
-                    raise RuntimeError(f'{label}: timeout') from error
-                return None
-            (out / f'{label}.out').write_bytes(result.stdout)
-            (out / f'{label}.err').write_bytes(result.stderr)
-            item.update(state='exited', exit_status=result.returncode)
-            save()
-            last_rc = result.returncode
-            if result.returncode == 0:
-                return result.stdout
-            if attempt < max_attempts and is_transient_adb_error(result.stderr, result.returncode):
-                item['transient_retry'] = True
-                save()
-                time.sleep(1.0 * attempt)
-                continue
-            break
-        if required:
-            raise RuntimeError(f'{label}: ADB exit {last_rc}')
-        return None
+        return run_adb_command_with_retry(
+            cmd,
+            label,
+            out_dir=out,
+            report=report,
+            save_fn=save,
+            timeout=timeout,
+            required=required,
+            data=data,
+            max_attempts=max_attempts,
+            output_validator=output_validator,
+            settle_fn=(lambda: settle_adb_transport(serial, wait_timeout_s=15.0)) if retry_transient else None,
+        )
 
     def root(label: str, query: str, **kwargs):
         data = kwargs.pop('data', None)
@@ -759,6 +928,7 @@ def main() -> int:
                     f'{label}-tmpfs-sha',
                     ['exec-out', 'su -c ' + shlex.quote(f'sha256sum {remote}')],
                     retry_transient=True,
+                    output_validator=validate_single_sha256_output,
                 )
                 assert checksum.split()[0].decode().lower() == sha(data), f'{label}: staged transfer SHA mismatch'
                 write_query = query.replace('dd ', f'dd if={remote} ', 1)
@@ -774,18 +944,16 @@ def main() -> int:
         return command(label, ['exec-out', 'su -c ' + shlex.quote(query)], **kwargs)
 
     def verify_slot_b_hashes(label: str) -> None:
-        raw_b = root(label, 'sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b')
-        seen: dict[str, str] = {}
-        for line in raw_b.decode(errors='replace').splitlines():
-            parts = line.split()
-            if len(parts) < 2:
-                continue
-            digest, path = parts[0].lower(), parts[1]
-            pname = path.rsplit('/', 1)[-1]
-            seen[pname] = digest
+        raw_b = root(
+            label,
+            'sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b',
+            timeout=120,
+            output_validator=lambda b: parse_sha256_lines(b, ('boot_b', 'vendor_boot_b')) is not None,
+        )
+        seen = parse_sha256_lines(raw_b, ('boot_b', 'vendor_boot_b'))
+        if seen is None:
+            raise RuntimeError(f'{label}: missing SHA-256 line for boot_b or vendor_boot_b')
         for pname in ('boot_b', 'vendor_boot_b'):
-            if pname not in seen:
-                raise RuntimeError(f'{label}: missing SHA-256 line for {pname}')
             if expected_b[pname] != seen[pname]:
                 raise RuntimeError(
                     f'SAFETY BLOCK ({label}): {pname} SHA-256 mismatch! '
@@ -794,10 +962,22 @@ def main() -> int:
                 )
 
     def primary_and_backup(label: str, block: str):
-        size = int(root(f'{label}-size', f'blockdev --getsize64 /dev/block/{block}'))
+        size = int(root(
+            f'{label}-size',
+            f'blockdev --getsize64 /dev/block/{block}',
+            output_validator=validate_decimal_int_output,
+        ))
         sectors = size // SECTOR
-        primary = root(f'{label}-primary', f'dd if=/dev/block/{block} bs=4096 count=34 status=none')
-        backup = root(f'{label}-backup', f'dd if=/dev/block/{block} bs=4096 skip={sectors - 34} count=34 status=none')
+        primary = root(
+            f'{label}-primary',
+            f'dd if=/dev/block/{block} bs=4096 count=34 status=none',
+            output_validator=validate_exact_bytes_output(GPT_READ_BYTES),
+        )
+        backup = root(
+            f'{label}-backup',
+            f'dd if=/dev/block/{block} bs=4096 skip={sectors - 34} count=34 status=none',
+            output_validator=validate_exact_bytes_output(GPT_READ_BYTES),
+        )
         hp, _, _, _, pe = validate(primary, 0, 1)
         hb, _, _, _, be = validate(backup, sectors - 34, sectors - 1)
         assert hp[9] == hb[9] and hp[13] == hb[13] and pe.keys() == be.keys()
@@ -813,7 +993,12 @@ def main() -> int:
         else:
             original = (backup_dir / f'{name}.img').read_bytes()
             expected = data + original[len(data):]
-        current = root(f'{label}-precheck', f'sha256sum /dev/block/by-name/{name}', timeout=120).split()[0].decode().lower()
+        current = root(
+            f'{label}-precheck',
+            f'sha256sum /dev/block/by-name/{name}',
+            timeout=120,
+            output_validator=validate_single_sha256_output,
+        ).split()[0].decode().lower()
         if current == sha(expected):
             print(f'SKIP_IDENTICAL_A_IMAGE {name} sha256={current}', flush=True)
             report.setdefault('image_readbacks', []).append({
@@ -824,7 +1009,15 @@ def main() -> int:
         print(f'WRITING_A_IMAGE {name} ({len(data)} bytes)', flush=True)
         root(f'{label}-write', f'dd of=/dev/block/by-name/{name} bs=1048576 conv=notrunc,fsync status=none',
              timeout=120, data=data)
-        actual_sha = root(f'{label}-readback-sha', f'sha256sum /dev/block/by-name/{name}', timeout=120).split()[0].decode().lower()
+        settled = settle_adb_transport(serial, wait_timeout_s=15.0, post_write_delay_s=args.post_write_settle)
+        report.setdefault('post_write_settles', []).append({'label': label, 'partition': name, 'settled': settled})
+        save()
+        actual_sha = root(
+            f'{label}-readback-sha',
+            f'sha256sum /dev/block/by-name/{name}',
+            timeout=120,
+            output_validator=validate_single_sha256_output,
+        ).split()[0].decode().lower()
         assert actual_sha == sha(expected), f'{name} readback SHA mismatch: {actual_sha} != {sha(expected)}'
         report.setdefault('image_readbacks', []).append({
             'label': label, 'partition': name, 'bytes': len(expected), 'sha256': actual_sha
@@ -833,8 +1026,8 @@ def main() -> int:
         print(f'A_FULL_READBACK_VERIFIED {name} {actual_sha}', flush=True)
 
     if args.collect_only:
-        assert command('collect-slot', ['shell', 'getprop', 'ro.boot.slot_suffix']).strip() == b'_b'
-        assert command('collect-complete', ['shell', 'getprop', 'sys.boot_completed']).strip() == b'1'
+        assert command('collect-slot', ['shell', 'getprop', 'ro.boot.slot_suffix'], output_validator=validate_nonempty_output).strip() == b'_b'
+        assert command('collect-complete', ['shell', 'getprop', 'sys.boot_completed'], output_validator=validate_nonempty_output).strip() == b'1'
         root('collect-tmpfs-create', 'rm -rf /dev/nxlog-sol3 && mkdir -m 0777 /dev/nxlog-sol3')
 
         pstore_dir = out / 'pstore-raw'
@@ -850,10 +1043,10 @@ def main() -> int:
 
         verify_slot_b_hashes('after-b-hashes')
         report['b_images_full_sha256_unchanged'] = True
-        root('select-b-after-trial', f'service call {SERVICE} 9 i32 1')
-        root('mark-b-successful-after', f'service call {SERVICE} 8')
-        assert b'00000000 00000001' in root('active-slot-final-b', f'service call {SERVICE} 1')
-        assert b'00000000 00000001' in root('b-successful-final', f'service call {SERVICE} 7 i32 1')
+        root('select-b-after-trial', f'service call {SERVICE} 9 i32 1', output_validator=validate_service_parcel_output)
+        root('mark-b-successful-after', f'service call {SERVICE} 8', output_validator=validate_service_parcel_output)
+        assert b'00000000 00000001' in root('active-slot-final-b', f'service call {SERVICE} 1', output_validator=validate_service_parcel_output)
+        assert b'00000000 00000001' in root('b-successful-final', f'service call {SERVICE} 7 i32 1', output_validator=validate_service_parcel_output)
         if args.restore_a:
             for name in ('vendor_boot_a', 'boot_a'):
                 write_image(name, backup_dir / f'{name}.img', f'restore-{name}')
@@ -863,18 +1056,18 @@ def main() -> int:
         print(f'COLLECT_DONE hardware_success={report["hardware_success"]} exit=0 out={out}', flush=True)
         return 0
 
-    assert command('model', ['shell', 'getprop', 'ro.product.model']).strip() == b'NX789J'
-    assert command('slot-before', ['shell', 'getprop', 'ro.boot.slot_suffix']).strip() == b'_b'
-    assert command('complete-before', ['shell', 'getprop', 'sys.boot_completed']).strip() == b'1'
-    boot_before = command('boot-before', ['shell', 'cat', '/proc/sys/kernel/random/boot_id']).strip().decode()
+    assert command('model', ['shell', 'getprop', 'ro.product.model'], output_validator=validate_nonempty_output).strip() == b'NX789J'
+    assert command('slot-before', ['shell', 'getprop', 'ro.boot.slot_suffix'], output_validator=validate_nonempty_output).strip() == b'_b'
+    assert command('complete-before', ['shell', 'getprop', 'sys.boot_completed'], output_validator=validate_nonempty_output).strip() == b'1'
+    boot_before = command('boot-before', ['shell', 'cat', '/proc/sys/kernel/random/boot_id'], output_validator=validate_nonempty_output).strip().decode()
     report['boot_before'] = boot_before
 
-    assert root('tmpfs-check', 'stat -f -c %T /dev').strip() == b'tmpfs'
+    assert root('tmpfs-check', 'stat -f -c %T /dev', output_validator=validate_nonempty_output).strip() == b'tmpfs'
     root('tmpfs-stage-create', 'rm -rf /dev/nxlog-sol3 && mkdir -m 0777 /dev/nxlog-sol3')
-    assert b'00000000 00000000' in root('merge-status', f'service call {SERVICE} 4')
-    if b'00000000 00000001' not in root('b-successful-before', f'service call {SERVICE} 7 i32 1'):
-        root('mark-b-successful-before', f'service call {SERVICE} 8')
-    assert b'00000000 00000001' in root('b-successful-confirm', f'service call {SERVICE} 7 i32 1')
+    assert b'00000000 00000000' in root('merge-status', f'service call {SERVICE} 4', output_validator=validate_service_parcel_output)
+    if b'00000000 00000001' not in root('b-successful-before', f'service call {SERVICE} 7 i32 1', output_validator=validate_service_parcel_output):
+        root('mark-b-successful-before', f'service call {SERVICE} 8', output_validator=validate_service_parcel_output)
+    assert b'00000000 00000001' in root('b-successful-confirm', f'service call {SERVICE} 7 i32 1', output_validator=validate_service_parcel_output)
 
     verify_slot_b_hashes('before-b-hashes')
 
@@ -883,7 +1076,12 @@ def main() -> int:
         before_gpts[lun] = primary_and_backup(f'lun{lun}-before', block)
 
     for name in ('boot_a', 'vendor_boot_a'):
-        actual_sha = root(f'{name}-prior-check', f'sha256sum /dev/block/by-name/{name}', timeout=120).split()[0].decode().lower()
+        actual_sha = root(
+            f'{name}-prior-check',
+            f'sha256sum /dev/block/by-name/{name}',
+            timeout=120,
+            output_validator=validate_single_sha256_output,
+        ).split()[0].decode().lower()
         if not args.allow_any_prior_a:
             assert actual_sha in allowed_prior_a[name], (
                 f'{name} unexpected prior sha256: {actual_sha} '
@@ -895,9 +1093,9 @@ def main() -> int:
     unchanged = primary_and_backup('lun4-after-images', 'sde')
     assert unchanged == before_gpts[4], 'Image deployment unexpectedly changed GPT'
 
-    response = root('select-a-through-hal', f'service call {SERVICE} 9 i32 0')
+    response = root('select-a-through-hal', f'service call {SERVICE} 9 i32 0', output_validator=validate_service_parcel_output)
     assert b'00000000' in response
-    assert b'00000000 00000000' in root('active-slot-confirm-a', f'service call {SERVICE} 1')
+    assert b'00000000 00000000' in root('active-slot-confirm-a', f'service call {SERVICE} 1', output_validator=validate_service_parcel_output)
 
     primary, backup, sectors = primary_and_backup('lun4-active-a', 'sde')
     _, _, _, _, entries = validate(primary, 0, 1)
@@ -916,15 +1114,18 @@ def main() -> int:
             root(f'one-trial-{label}-{lba}',
                  f'dd of=/dev/block/sde bs=1 seek={lba * SECTOR} count=4096 conv=notrunc,fsync status=none',
                  data=data)
-        actual = root(f'one-trial-{label}-verify',
-                      f'dd if=/dev/block/sde bs=4096 skip={first} count=34 status=none')
+        actual = root(
+            f'one-trial-{label}-verify',
+            f'dd if=/dev/block/sde bs=4096 skip={first} count=34 status=none',
+            output_validator=validate_exact_bytes_output(GPT_READ_BYTES),
+        )
         assert actual == modified
         gpt_check = verify_single_trial_gpt_readback(raw, actual, first, header)
         report.setdefault('gpt_readback_checks', {})[label] = gpt_check
 
-    assert b'00000000 00000001' in root('a-bootable', f'service call {SERVICE} 6 i32 0')
-    assert b'00000000 00000001' in root('b-bootable', f'service call {SERVICE} 6 i32 1')
-    assert b'00000000 00000001' in root('b-successful-ready', f'service call {SERVICE} 7 i32 1')
+    assert b'00000000 00000001' in root('a-bootable', f'service call {SERVICE} 6 i32 0', output_validator=validate_service_parcel_output)
+    assert b'00000000 00000001' in root('b-bootable', f'service call {SERVICE} 6 i32 1', output_validator=validate_service_parcel_output)
+    assert b'00000000 00000001' in root('b-successful-ready', f'service call {SERVICE} 7 i32 1', output_validator=validate_service_parcel_output)
     # Hard pre-reboot immutability re-check: prove Slot B images & LUN 5 (sdf) GPT were never touched!
     verify_slot_b_hashes('pre-reboot-b-hashes')
     report['b_images_verified_pre_reboot'] = True
