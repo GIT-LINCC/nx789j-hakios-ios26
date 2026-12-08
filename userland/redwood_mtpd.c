@@ -17,8 +17,8 @@
  *       0x00010002 -> /private/var/mobile/Media/Downloads
  *     Rejects path traversal ("..", "/", "\\", NUL, control chars), skips symlinks (lstat + O_NOFOLLOW),
  *     canonicalizes parent paths with realpath(), never exposes "/".
- *   - Constant-memory 64 KiB streaming I/O for GB-scale videos, >4 GiB 0xFFFFFFFF container framing,
- *     and exact 512B/64B Bulk ZLP + container boundary sync via RWMTP_IOC_TX_SYNC.
+ *   - Constant-memory 128 KiB coalesced streaming I/O for GB-scale videos, >4 GiB 0xFFFFFFFF
+ *     container framing, and exact 512B/1024B Bulk ZLP + container boundary sync via RWMTP_IOC_TX_SYNC.
  */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -66,7 +66,7 @@
 #define MTP_HDR_BYTES                   12u
 #define MTP_MAX_CMD_BYTES               32u
 #define MTP_MAX_OBJINFO_BYTES           65536u
-#define MTP_STREAM_CHUNK_BYTES          65536u
+#define MTP_STREAM_CHUNK_BYTES          131072u
 #define MTP_MAX_HANDLES                 65536u
 #define MTP_MAX_DEPTH                   32u
 #define MTP_MAX_EVENTS_PER_SCAN         64u
@@ -246,7 +246,7 @@ struct mtpd_ctx {
 	uint8_t   watch_stop;
 #endif
 
-	/* Constant-memory streaming I/O buffer (64 KiB, main command thread only) */
+	/* Constant-memory streaming I/O buffer (128 KiB, main command thread only) */
 	uint8_t  stream_buf[MTP_STREAM_CHUNK_BYTES];
 };
 
@@ -917,11 +917,16 @@ static int mtpd_write_all(struct mtpd_ctx *ctx, const void *buf, size_t len)
 	return 0;
 }
 
+static inline size_t mtpd_first_chunk_payload_cap(size_t buf_cap)
+{
+	return (buf_cap > MTP_HDR_BYTES) ? (buf_cap - MTP_HDR_BYTES) : 0u;
+}
+
 static int mtpd_finish_tx_container(struct mtpd_ctx *ctx, uint64_t total_wire_bytes)
 {
 	uint32_t mps = mtpd_current_mps(ctx);
 	uint32_t need_zlp = (total_wire_bytes > 0u && (total_wire_bytes % (uint64_t)mps) == 0u) ? 1u : 0u;
-	uint32_t tmo_ms = total_wire_bytes >= MTP_STREAM_CHUNK_BYTES
+	uint32_t tmo_ms = total_wire_bytes >= 65536u
 	                      ? RWMTP_TX_SYNC_MAX_MS
 	                      : RWMTP_TX_SYNC_DEFAULT_MS;
 	if (ctx->io.tx_sync_fn) {
@@ -1079,18 +1084,18 @@ static int mtpd_send_data_buf(struct mtpd_ctx *ctx, uint16_t code, uint32_t txid
 	wr_le16(hdr + 6u, code);
 	wr_le32(hdr + 8u, txid);
 
-	if (payload_len <= sizeof(ctx->stream_buf) - MTP_HDR_BYTES) {
-		/* Coalesce header + small payload into one write syscall (lower latency). */
-		memcpy(ctx->stream_buf, hdr, MTP_HDR_BYTES);
-		if (payload_len > 0u) {
-			memcpy(ctx->stream_buf + MTP_HDR_BYTES, payload, payload_len);
-		}
-		rc = mtpd_write_all(ctx, ctx->stream_buf, MTP_HDR_BYTES + payload_len);
-	} else {
-		rc = mtpd_write_all(ctx, hdr, MTP_HDR_BYTES);
-		if (rc == 0 && payload_len > 0u) {
-			rc = mtpd_write_all(ctx, payload, payload_len);
-		}
+	/* Always coalesce the 12-byte MTP DATA header with the leading payload chunk so
+	 * DWC3 Bulk IN never emits a standalone 12-byte short packet (< 512/1024 MPS) that
+	 * could prematurely terminate the MTP container on Windows WpdMtp.dll. */
+	size_t first_cap = mtpd_first_chunk_payload_cap(sizeof(ctx->stream_buf));
+	size_t first_len = payload_len < first_cap ? payload_len : first_cap;
+	memcpy(ctx->stream_buf, hdr, MTP_HDR_BYTES);
+	if (first_len > 0u) {
+		memcpy(ctx->stream_buf + MTP_HDR_BYTES, payload, first_len);
+	}
+	rc = mtpd_write_all(ctx, ctx->stream_buf, MTP_HDR_BYTES + first_len);
+	if (rc == 0 && first_len < payload_len) {
+		rc = mtpd_write_all(ctx, payload + first_len, payload_len - first_len);
 	}
 	if (rc < 0) return rc;
 	return mtpd_finish_tx_container(ctx, total);
@@ -1604,7 +1609,10 @@ static int handle_get_object_info(struct mtpd_ctx *ctx, uint32_t txid, uint32_t 
 	mtpd_unlock(ctx);
 
 	if (!is_dir && format == MTP_FMT_EXIF_JPEG) {
-		if (mtpd_probe_jpeg_thumb_file(path_copy, ctx->stream_buf, sizeof(ctx->stream_buf),
+		size_t scan_cap = sizeof(ctx->stream_buf) < MTP_EXIF_SCAN_MAX
+		                      ? sizeof(ctx->stream_buf)
+		                      : MTP_EXIF_SCAN_MAX;
+		if (mtpd_probe_jpeg_thumb_file(path_copy, ctx->stream_buf, scan_cap,
 		                               NULL, &thumb_size)) {
 			thumb_fmt = MTP_FMT_EXIF_JPEG;
 		}
@@ -1676,7 +1684,10 @@ static int handle_get_thumb(struct mtpd_ctx *ctx, uint32_t txid, uint32_t handle
 	    !S_ISREG(sb.st_mode)) {
 		return mtpd_send_response(ctx, MTP_RESP_NO_THUMBNAIL, txid, 0u, NULL);
 	}
-	if (!mtpd_probe_jpeg_thumb_file(path_copy, ctx->stream_buf, sizeof(ctx->stream_buf),
+	size_t scan_cap = sizeof(ctx->stream_buf) < MTP_EXIF_SCAN_MAX
+	                      ? sizeof(ctx->stream_buf)
+	                      : MTP_EXIF_SCAN_MAX;
+	if (!mtpd_probe_jpeg_thumb_file(path_copy, ctx->stream_buf, scan_cap,
 	                                &thumb_off, &thumb_len)) {
 		return mtpd_send_response(ctx, MTP_RESP_NO_THUMBNAIL, txid, 0u, NULL);
 	}
@@ -1764,30 +1775,42 @@ static int handle_get_object_range(struct mtpd_ctx *ctx, uint16_t op, uint32_t t
 	wr_le16(hdr + 6u, op);
 	wr_le32(hdr + 8u, txid);
 
-	/* Stream header + file data in constant 64 KiB memory chunks. */
-	if (to_send <= sizeof(ctx->stream_buf) - MTP_HDR_BYTES) {
-		memcpy(ctx->stream_buf, hdr, MTP_HDR_BYTES);
-		while (sent < to_send) {
-			ssize_t r = read(fd, ctx->stream_buf + MTP_HDR_BYTES + sent, (size_t)(to_send - sent));
-			if (r < 0) {
-				if (errno == EINTR) continue;
-				break;
-			}
-			if (r == 0) break;
-			sent += (uint64_t)r;
+	/* Stream 12-byte MTP DATA header coalesced with the leading file payload in
+	 * constant 128 KiB memory chunks. Never emit an isolated 12-byte Bulk IN write
+	 * or an unaligned mid-stream chunk (< 512/1024 MPS) that could prematurely
+	 * terminate the MTP container on Windows WpdMtp.dll. */
+	size_t first_cap = mtpd_first_chunk_payload_cap(sizeof(ctx->stream_buf));
+	size_t first_want = to_send < (uint64_t)first_cap ? (size_t)to_send : first_cap;
+	size_t first_got = 0u;
+	memcpy(ctx->stream_buf, hdr, MTP_HDR_BYTES);
+	rc = 0;
+	while (first_got < first_want) {
+		ssize_t r = read(fd, ctx->stream_buf + MTP_HDR_BYTES + first_got,
+		                 first_want - first_got);
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			rc = -errno;
+			break;
 		}
-		close(fd);
-		if (sent < to_send) {
-			memset(ctx->stream_buf + MTP_HDR_BYTES + sent, 0, (size_t)(to_send - sent));
+		if (r == 0) {
+			/* File shrank mid-read: zero-pad remaining promised bytes so USB framing stays intact. */
+			memset(ctx->stream_buf + MTP_HDR_BYTES + first_got, 0, first_want - first_got);
+			first_got = first_want;
+			break;
 		}
-		rc = mtpd_write_all(ctx, ctx->stream_buf, (size_t)total_wire);
-	} else {
-		rc = mtpd_write_all(ctx, hdr, MTP_HDR_BYTES);
-		while (rc == 0 && sent < to_send) {
-			size_t want = (to_send - sent) > sizeof(ctx->stream_buf)
-			                  ? sizeof(ctx->stream_buf)
-			                  : (size_t)(to_send - sent);
-			ssize_t r = read(fd, ctx->stream_buf, want);
+		first_got += (size_t)r;
+	}
+	if (rc == 0) {
+		rc = mtpd_write_all(ctx, ctx->stream_buf, MTP_HDR_BYTES + first_want);
+		sent = (uint64_t)first_want;
+	}
+	while (rc == 0 && sent < to_send) {
+		size_t want = (to_send - sent) > sizeof(ctx->stream_buf)
+		                  ? sizeof(ctx->stream_buf)
+		                  : (size_t)(to_send - sent);
+		size_t got = 0u;
+		while (got < want) {
+			ssize_t r = read(fd, ctx->stream_buf + got, want - got);
 			if (r < 0) {
 				if (errno == EINTR) continue;
 				rc = -errno;
@@ -1795,14 +1818,18 @@ static int handle_get_object_range(struct mtpd_ctx *ctx, uint16_t op, uint32_t t
 			}
 			if (r == 0) {
 				/* File shrank mid-read: zero-pad remaining promised bytes so USB framing stays intact. */
-				memset(ctx->stream_buf, 0, want);
-				r = (ssize_t)want;
+				memset(ctx->stream_buf + got, 0, want - got);
+				got = want;
+				break;
 			}
-			rc = mtpd_write_all(ctx, ctx->stream_buf, (size_t)r);
-			sent += (uint64_t)r;
+			got += (size_t)r;
 		}
-		close(fd);
+		if (rc == 0) {
+			rc = mtpd_write_all(ctx, ctx->stream_buf, want);
+			sent += (uint64_t)want;
+		}
 	}
+	close(fd);
 	if (rc < 0) return rc;
 	rc = mtpd_finish_tx_container(ctx, total_wire);
 	if (rc < 0) return rc;

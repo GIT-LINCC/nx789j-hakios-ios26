@@ -121,7 +121,15 @@ def test_static_redlines():
         assert fb.index("lck_mtx_lock(&rwdrd_lock)") < fb.index("redwood_xhci_kernel_lock()") < fb.index("redwood_xhci_kernel_unlock()") < fb.index("lck_mtx_unlock(&rwdrd_lock)"), (
             f"{fn}() MUST obey strict lock hierarchy rwdrd_lock -> rxhci_lock"
         )
-    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee/GSNPSID/LPM/acyclic-lock guards, 8x RO sysctls")
+    # Wave 23: read-only USB-PD temperature fusion (0 PMIC writes, unlocked fallback)
+    assert "rwpd_select_temp_dc(" in DRD_H.read_text(encoding="utf-8")
+    assert "rwpd_select_temp_dc(" in drd_txt
+    m_pd_sys = re.search(r"sysctl_nx789j_usb_pd_stats\([^)]*\)\s*\{(.+?)\n\}", drd_txt, flags=re.S)
+    assert m_pd_sys is not None and "rwpd_fill_missing_temp_ro(&snap)" in m_pd_sys.group(1)
+    assert m_pd_sys.group(1).index("lck_mtx_unlock(&rwdrd_lock)") < m_pd_sys.group(1).index("rwpd_fill_missing_temp_ro(&snap)"), (
+        "rwpd_fill_missing_temp_ro() MUST run after releasing rwdrd_lock"
+    )
+    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee/GSNPSID/LPM/acyclic-lock/Wave23-PD-temp guards, 8x RO sysctls")
 
 
 HARNESS_C = r"""
@@ -2794,6 +2802,34 @@ test_wave22_fast_reboot_quiesce_and_hotplug_ucsi(void)
 	printf("[PASS] Wave-22 DRD fast-reboot quiesce VBUS_VALID restore & hotplug UCSI RO sync verified\n");
 }
 
+static void
+test_wave23_usb_pd_temp_readonly_fusion(void)
+{
+	/* 1. Pure rwpd_select_temp_dc() selection & bounds matrix */
+	assert(rwpd_select_temp_dc(-2730, 340) == 340);     /* NX789J unpopulated USB NTC -> live ADSP batt 34.0 C */
+	assert(rwpd_select_temp_dc(385, 340) == 385);       /* Populated connector NTC preferred over batt */
+	assert(rwpd_select_temp_dc(-105, 340) == -105);     /* Sub-zero winter -10.5 C valid */
+	assert(rwpd_select_temp_dc(-2730, -2730) == -2730); /* Cold-boot both unpopulated -> sentinel */
+	assert(rwpd_select_temp_dc(9999, 315) == 315);      /* Out-of-range high USB garbage rejected */
+	assert(rwpd_select_temp_dc(-3000, 315) == 315);     /* Out-of-range low USB garbage rejected */
+	assert(rwpd_select_temp_dc(-2730, 1500) == -2730);  /* Exact upper bound excluded */
+	assert(rwpd_select_temp_dc(-2730, -2000) == -2730); /* Exact lower bound excluded */
+	assert(rwpd_select_temp_dc(-2730, 1499) == 1499);
+	assert(rwpd_select_temp_dc(-2730, -1999) == -1999);
+
+	/* 2. End-to-end ingest + rwpd_format_stats() outputs live temp_dc=340 with pmic_wr=0 */
+	struct rwdrd_ctx ctx;
+	rwdrd_ctx_init(&ctx, NULL);
+	assert(ctx.pd.temp_deci_c == -2730);
+	int eff = (int)rwpd_select_temp_dc(-2730, 340);
+	rwpd_ingest_battmgr(&ctx, 1, 1, 1, 1, 5027, 480, 5000, 500, 500, eff, 2, 1);
+	assert(ctx.pd.temp_deci_c == 340 && ctx.pd.pmic_writes == 0u);
+	char buf[384];
+	int len = rwpd_format_stats(&ctx.pd, buf, sizeof(buf));
+	assert(len > 0 && strstr(buf, "temp_dc=340") != NULL && strstr(buf, "pmic_wr=0") != NULL);
+	printf("[PASS] Wave-23 USB-PD read-only temperature fusion (-2730 -> 340, pmic_wr=0) verified\n");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
@@ -2818,6 +2854,7 @@ int main(int argc, char **argv)
 	test_wave20_drd_ucsi_cci_error_and_susphy_clear();
 	test_wave21_drd_role_auto_ucsi_and_unplug_recovery();
 	test_wave22_fast_reboot_quiesce_and_hotplug_ucsi();
+	test_wave23_usb_pd_temp_readonly_fusion();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }

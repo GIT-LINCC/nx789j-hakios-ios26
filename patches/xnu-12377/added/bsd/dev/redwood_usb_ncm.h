@@ -28,7 +28,7 @@
 #define RWNCM_ETH_MTU_DEFAULT    1500u
 #define RWNCM_ETH_MTU_MIN        576u
 #define RWNCM_FRAME_MAX          1518u
-#define RWNCM_RX_BATCH_MAX       64u
+#define RWNCM_RX_BATCH_MAX       128u
 /* Wave 19 conflict-free point-to-point /30 subnet (avoids en0 169.254/16 & PC Tailscale conflicts).
  * Zero default gateway (no Option 3) and zero DNS (no Option 6): never hijacks Wi-Fi/Cellular/PC LAN. */
 #define RWNCM_NET_IPV4_HOST      0xAC144E00u /* 172.20.78.0/30 */
@@ -424,7 +424,23 @@ rwncm_frame_len_valid(size_t len)
 {
 	return (len >= RWNCM_ETH_HDR_LEN) && (len <= RWNCM_FRAME_MAX);
 }
-/* ---- End pure Wave 17 USB CDC-NCM ifnet policy helpers ---- */
+
+/* Wave 23 zero-copy eligibility helpers (host-testable, FP_ARITH=0):
+ *   - TX: single contiguous mbuf segment covering the whole frame avoids rwncm_tx_bounce copy.
+ *   - RX: pre-allocated single-segment mbuf with >= RWNCM_FRAME_MAX capacity receives
+ *         qcom_usb_ncm_rx_dequeue() directly without rwncm_rx_bounce or mbuf_copyback(). */
+static inline bool
+rwncm_tx_can_zero_copy(size_t pkt_len, size_t seg0_len)
+{
+	return rwncm_frame_len_valid(pkt_len) && (seg0_len >= pkt_len);
+}
+
+static inline bool
+rwncm_rx_mbuf_usable(size_t maxlen, bool has_next)
+{
+	return !has_next && (maxlen >= RWNCM_FRAME_MAX);
+}
+/* ---- End pure Wave 17/23 USB CDC-NCM ifnet policy helpers ---- */
 
 #ifndef RWNCM_HOST_TEST
 
@@ -472,6 +488,8 @@ static volatile uint64_t rwncm_if_tx_ok;
 static volatile uint64_t rwncm_if_tx_drop;
 static volatile uint64_t rwncm_if_rx_ok;
 static volatile uint64_t rwncm_if_rx_drop;
+static volatile uint64_t rwncm_tx_zcopy;
+static volatile uint64_t rwncm_rx_zcopy;
 static volatile uint64_t rwncm_dhcp_rx;
 static volatile uint64_t rwncm_dhcp_tx;
 static volatile uint64_t rwncm_link_transitions;
@@ -583,12 +601,25 @@ rwncm_output(ifnet_t ifp, mbuf_t packet)
 
 	if (rwncm_frame_len_valid(length) &&
 	    __atomic_load_n(&rwncm_link_up, __ATOMIC_ACQUIRE) != 0u) {
+		const uint8_t *direct = (const uint8_t *)mbuf_data(packet);
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
-		lck_mtx_lock(&rwncm_tx_lock);
-		if (mbuf_copydata(packet, 0, length, rwncm_tx_bounce) == 0) {
-			queued = qcom_usb_ncm_tx_enqueue(rwncm_tx_bounce, length);
+		if (direct != NULL && rwncm_tx_can_zero_copy(length, mbuf_len(packet))) {
+			/* Zero-copy TX fast path: enqueue contiguous mbuf payload directly
+			 * without intermediate rwncm_tx_bounce copy (halves lock hold time). */
+			lck_mtx_lock(&rwncm_tx_lock);
+			queued = qcom_usb_ncm_tx_enqueue(direct, length);
+			lck_mtx_unlock(&rwncm_tx_lock);
+			if (queued) {
+				(void)__atomic_add_fetch(&rwncm_tx_zcopy, 1u, __ATOMIC_RELAXED);
+			}
+		} else {
+			/* Scatter-gather fallback: linearize multi-segment mbuf chain. */
+			lck_mtx_lock(&rwncm_tx_lock);
+			if (mbuf_copydata(packet, 0, length, rwncm_tx_bounce) == 0) {
+				queued = qcom_usb_ncm_tx_enqueue(rwncm_tx_bounce, length);
+			}
+			lck_mtx_unlock(&rwncm_tx_lock);
 		}
-		lck_mtx_unlock(&rwncm_tx_lock);
 	}
 	if (queued) {
 		(void)__atomic_add_fetch(&rwncm_if_tx_ok, 1u, __ATOMIC_RELAXED);
@@ -653,6 +684,32 @@ rwncm_ioctl(ifnet_t ifp, u_long command, void *data)
 }
 
 static mbuf_t
+rwncm_finalize_rx_mbuf(ifnet_t ifp, mbuf_t packet, size_t length)
+{
+	char *header;
+
+	if (ifp == NULL || packet == NULL || !rwncm_frame_len_valid(length)) {
+		if (packet != NULL) {
+			mbuf_freem(packet);
+		}
+		(void)__atomic_add_fetch(&rwncm_if_rx_drop, 1u, __ATOMIC_RELAXED);
+		return NULL;
+	}
+	mbuf_setlen(packet, length);
+	mbuf_pkthdr_setlen(packet, length);
+	header = mbuf_data(packet);
+	mbuf_pkthdr_setrcvif(packet, ifp);
+	mbuf_pkthdr_setheader(packet, header);
+	mbuf_pkthdr_adjustlen(packet, -(int)ETHER_HDR_LEN);
+	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
+	mbuf_setnextpkt(packet, NULL);
+	bpf_tap_in(ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
+	(void)__atomic_add_fetch(&rwncm_if_rx_ok, 1u, __ATOMIC_RELAXED);
+	(void)__atomic_add_fetch(&rwncm_rx_zcopy, 1u, __ATOMIC_RELAXED);
+	return packet;
+}
+
+static mbuf_t
 rwncm_build_rx_mbuf(ifnet_t ifp, const uint8_t *frame, size_t length)
 {
 	unsigned int chunks = 1;
@@ -686,6 +743,7 @@ rwncm_rx_thread(__unused void *parameter, __unused wait_result_t result)
 	bool applied_link = false;
 	uint32_t applied_speed = 0u;
 	uint16_t dhcp_ip_id = 0x7800u;
+	mbuf_t rx_spare = NULL;
 
 	for (;;) {
 		ifnet_t ifp = rwncm_ifp;
@@ -720,23 +778,41 @@ rwncm_rx_thread(__unused void *parameter, __unused wait_result_t result)
 			did_work = true;
 		}
 
-		/* Drain up to RWNCM_RX_BATCH_MAX frames into one batched ifnet_input() call. */
+		/* Drain up to RWNCM_RX_BATCH_MAX frames directly into mbufs (zero-bounce fast path)
+		 * and deliver one batched ifnet_input() call. */
 		if (ifp != NULL) {
+			struct qcom_usb_ncm_stats pre_st;
 			mbuf_t head = NULL, tail = NULL;
 			struct ifnet_stat_increment_param stats;
 			uint32_t batch = 0u;
 
 			bzero(&stats, sizeof(stats));
-			while (batch < RWNCM_RX_BATCH_MAX) {
-				size_t len = qcom_usb_ncm_rx_dequeue(rwncm_rx_bounce, sizeof(rwncm_rx_bounce));
+			qcom_usb_ncm_get_stats(&pre_st);
+			while (batch < RWNCM_RX_BATCH_MAX && (batch > 0u || pre_st.rx_ring_used > 0u)) {
+				if (rx_spare == NULL) {
+					unsigned int chunks = 1u;
+					mbuf_t cand = NULL;
+					if (mbuf_allocpacket(MBUF_DONTWAIT, RWNCM_FRAME_MAX, &chunks, &cand) == 0 &&
+					    cand != NULL) {
+						if (rwncm_rx_mbuf_usable(mbuf_maxlen(cand), mbuf_next(cand) != NULL)) {
+							rx_spare = cand;
+						} else {
+							mbuf_freem(cand);
+						}
+					}
+				}
+				uint8_t *rx_dst = (rx_spare != NULL) ? (uint8_t *)mbuf_data(rx_spare) : rwncm_rx_bounce;
+				size_t rx_cap = (rx_spare != NULL) ? RWNCM_FRAME_MAX : sizeof(rwncm_rx_bounce);
+				size_t len = qcom_usb_ncm_rx_dequeue(rx_dst, rx_cap);
 				size_t dhcp_rlen = 0u;
 				int dhcp_rc;
 				if (len == 0u) {
 					break;
 				}
 				did_work = true;
-				/* Intercept UDP 68->67 DHCPv4 directly in-kernel (zero wakeups, zero ICMP Unreach). */
-				dhcp_rc = rwncm_dhcp_handle_frame(rwncm_rx_bounce, len, rwncm_dev_mac,
+				/* Intercept UDP 68->67 DHCPv4 directly in-kernel (zero wakeups, zero ICMP Unreach).
+				 * Reuses rx_spare in-place without extra mbuf alloc/free! */
+				dhcp_rc = rwncm_dhcp_handle_frame(rx_dst, len, rwncm_dev_mac,
 				    ++dhcp_ip_id, rwncm_dhcp_reply, sizeof(rwncm_dhcp_reply), &dhcp_rlen);
 				if (dhcp_rc != RWNCM_DHCP_NOT_DHCP) {
 					(void)__atomic_add_fetch(&rwncm_dhcp_rx, 1u, __ATOMIC_RELAXED);
@@ -760,7 +836,13 @@ rwncm_rx_thread(__unused void *parameter, __unused wait_result_t result)
 					batch++;
 					continue;
 				}
-				mbuf_t m = rwncm_build_rx_mbuf(ifp, rwncm_rx_bounce, len);
+				mbuf_t m;
+				if (rx_spare != NULL) {
+					m = rwncm_finalize_rx_mbuf(ifp, rx_spare, len);
+					rx_spare = NULL;
+				} else {
+					m = rwncm_build_rx_mbuf(ifp, rwncm_rx_bounce, len);
+				}
 				if (m == NULL) {
 					stats.errors_in++;
 					continue;
@@ -784,6 +866,11 @@ rwncm_rx_thread(__unused void *parameter, __unused wait_result_t result)
 
 		if (did_work) {
 			continue;
+		}
+		if (rx_spare != NULL) {
+			/* Never hold idle mbuf clusters across sleep. */
+			mbuf_freem(rx_spare);
+			rx_spare = NULL;
 		}
 
 		/* Strictly event-driven sleep: 0 wakeups/sec while cable idle or link down! */
@@ -817,7 +904,8 @@ sysctl_nx789j_usb_ncm_stats(__unused struct sysctl_oid *oidp, __unused void *arg
 	    "reqs=%u stalls=%u last_req=0x%08x notif_tx=%llu notif_st=%u ep11=%u "
 	    "rx_ntb=%llu rx_pkt=%llu rx_bytes=%llu rx_drop=%llu rx_err=%llu "
 	    "tx_ntb=%llu tx_pkt=%llu tx_bytes=%llu tx_drop=%llu tx_err=%llu "
-	    "ip_st=%u dhcp_rx=%llu dhcp_tx=%llu link_ev=%llu mac=%02x:%02x:%02x:%02x:%02x:%02x",
+	    "ip_st=%u dhcp_rx=%llu dhcp_tx=%llu link_ev=%llu mac=%02x:%02x:%02x:%02x:%02x:%02x "
+	    "tx_zc=%llu rx_zc=%llu",
 	    rwncm_ifp != NULL ? "en1" : "none",
 	    st.enabled, st.disable_reason, st.link_up, st.alt_setting, st.speed_bps / 1000000u,
 	    st.ntb_in_max, st.pkt_filter, st.txfifo_depth_words, st.generation,
@@ -838,7 +926,9 @@ sysctl_nx789j_usb_ncm_stats(__unused struct sysctl_oid *oidp, __unused void *arg
 	    (unsigned long long)__atomic_load_n(&rwncm_dhcp_tx, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&rwncm_link_transitions, __ATOMIC_RELAXED),
 	    rwncm_dev_mac[0], rwncm_dev_mac[1], rwncm_dev_mac[2],
-	    rwncm_dev_mac[3], rwncm_dev_mac[4], rwncm_dev_mac[5]);
+	    rwncm_dev_mac[3], rwncm_dev_mac[4], rwncm_dev_mac[5],
+	    (unsigned long long)__atomic_load_n(&rwncm_tx_zcopy, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&rwncm_rx_zcopy, __ATOMIC_RELAXED));
 	if (len < 0) {
 		return EINVAL;
 	}

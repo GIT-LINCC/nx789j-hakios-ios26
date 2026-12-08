@@ -915,6 +915,25 @@ rwpd_ingest_ucsi_con_status(struct rwdrd_ctx *ctx, const uint8_t *msg_in, uint32
 	ctx->pd.ucsi_pd_updates++;
 }
 
+/*
+ * Select valid read-only USB-PD telemetry temperature in deci-degC (0 PMIC writes).
+ * NX789J has no populated USB-C connector thermistor, so ADSP BATTMGR_USB_GET(USB_TEMP)
+ * returns 0 -> sentinel -2730 (0 K). Prefer a valid connector thermistor reading when
+ * populated; otherwise fall back to the live read-only ADSP battery/charger loop
+ * temperature (same valid window -2000..1500 deci-degC used across redwood telemetry).
+ */
+int32_t
+rwpd_select_temp_dc(int32_t usb_temp_dc, int32_t batt_temp_dc)
+{
+	if (usb_temp_dc > -2000 && usb_temp_dc < 1500) {
+		return usb_temp_dc;
+	}
+	if (batt_temp_dc > -2000 && batt_temp_dc < 1500) {
+		return batt_temp_dc;
+	}
+	return -2730;
+}
+
 void
 rwpd_ingest_battmgr(struct rwdrd_ctx *ctx, int online, int real_type, int adap_type, int usb_type,
                     int vbus_mv, int curr_ma, int vmax_mv, int cmax_ma, int icl_ma,
@@ -1497,13 +1516,31 @@ redwood_usb_drd_on_battmgr_pd(int online, int real_type, int adap_type, int usb_
 	telem.chgr_state = -1;
 	hakios_battmgr_telemetry(&telem);
 	bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+	int eff_temp_dc = (int)rwpd_select_temp_dc(temp_dc, telem.raw_batt_deci_c);
 
 	lck_mtx_lock(&rwdrd_lock);
 	rwpd_ingest_battmgr(&rwdrd_kern, online, real_type, adap_type, usb_type,
-	    vbus_mv, curr_ma, vmax_mv, cmax_ma, icl_ma, temp_dc, cc_orient, typec_comp);
+	    vbus_mv, curr_ma, vmax_mv, cmax_ma, icl_ma, eff_temp_dc, cc_orient, typec_comp);
 	rwpd_eval_thermal_policy(&rwdrd_kern.thermal, telem.raw_batt_deci_c, telem.batt_health,
 	    panel_dark, online != 0, cmax_ma, icl_ma, curr_ma);
 	lck_mtx_unlock(&rwdrd_lock);
+}
+
+/* Strictly read-only fallback when sysctl/ioctl is queried before first battmgr PD tick
+ * or while USB connector NTC is unpopulated (-2730). Called unlocked (0 PMIC writes). */
+static void
+rwpd_fill_missing_temp_ro(struct rwpd_telem *snap)
+{
+	if (!rwdrd_ready || snap == NULL ||
+	    (snap->temp_deci_c > -2000 && snap->temp_deci_c < 1500)) {
+		return;
+	}
+	struct hakios_battmgr_telem telem;
+	bzero(&telem, sizeof(telem));
+	telem.raw_batt_deci_c = -2730;
+	telem.chgr_state = -1;
+	hakios_battmgr_telemetry(&telem);
+	snap->temp_deci_c = rwpd_select_temp_dc(snap->temp_deci_c, telem.raw_batt_deci_c);
 }
 
 /* Strictly READ-ONLY (CTLFLAG_RD) USB-PD PPS fast-charge telemetry sysctls (0 PMIC writes) */
@@ -1517,6 +1554,7 @@ sysctl_nx789j_usb_pd_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 	lck_mtx_lock(&rwdrd_lock);
 	snap = rwdrd_kern.pd;
 	lck_mtx_unlock(&rwdrd_lock);
+	rwpd_fill_missing_temp_ro(&snap);
 
 	int len = rwpd_format_stats(&snap, buf, sizeof(buf));
 	if (len < 0) {
@@ -1762,11 +1800,15 @@ rwdrd_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __
 		int rc = redwood_adsp_pmic_glink_send(msg, n);
 		return rc < 0 ? -rc : rc;
 	}
-	case RWDRD_IOC_GET_PD_TELEM:
+	case RWDRD_IOC_GET_PD_TELEM: {
+		struct rwpd_telem snap;
 		lck_mtx_lock(&rwdrd_lock);
-		*(struct rwpd_telem *)(void *)data = rwdrd_kern.pd;
+		snap = rwdrd_kern.pd;
 		lck_mtx_unlock(&rwdrd_lock);
+		rwpd_fill_missing_temp_ro(&snap);
+		*(struct rwpd_telem *)(void *)data = snap;
 		return 0;
+	}
 	case RWDRD_IOC_GET_THERMAL_POLICY:
 		lck_mtx_lock(&rwdrd_lock);
 		*(struct rwpd_thermal_policy *)(void *)data = rwdrd_kern.thermal;

@@ -146,6 +146,8 @@ def test_static_invariants() -> None:
     assert "CTLFLAG_RD | CTLFLAG_LOCKED" in mtp_h_s
     assert "nx789j_usb_mtp_stats" in mtp_h_s
     assert "assert_wait((event_t)&rwmtp_wait_chan, THREAD_ABORTSAFE)" in mtp_h_s
+    # Wave 23: 128 KiB double-buffered bounce + coalesced 12B MTP DATA header (0 short-packet race)
+    assert re.search(r"#define\s+RWMTP_BOUNCE_BYTES\s+131072u", mtp_h_s), "Missing RWMTP_BOUNCE_BYTES=131072u"
 
     # Strict header parity between usbcdc/include/QcomXnuUsbDebug.h and pexpert/qcom_usb_debug.h
     dbg_h_s = USB_DBG_H.read_text(encoding="utf-8")
@@ -188,6 +190,12 @@ def test_static_invariants() -> None:
         "fcntl(ctx->kq_fd, F_SETFD, FD_CLOEXEC)",
     ):
         assert tok in mtpd_s, f"Missing Wave 22 MTP resilience invariant: {tok}"
+    # Wave 23: 128 KiB streaming chunk + zero isolated 12-byte DATA header write syscall
+    assert re.search(r"#define\s+MTP_STREAM_CHUNK_BYTES\s+131072u", mtpd_s), "Missing MTP_STREAM_CHUNK_BYTES=131072u"
+    assert "mtpd_first_chunk_payload_cap(" in mtpd_s
+    assert "mtpd_write_all(ctx, hdr, MTP_HDR_BYTES)" not in strip_c_comments(mtpd_s), (
+        "FORBIDDEN: standalone 12-byte MTP DATA header write risks DWC3 Bulk IN short-packet premature termination"
+    )
 
     # Validate LaunchDaemon plist schema
     pl = plistlib.loads(MTPD_PLIST.read_bytes())
@@ -718,6 +726,9 @@ struct xfer_rec {
     uint8_t *data;
     size_t   len;
     uint32_t zlp;
+    uint32_t write_calls;
+    size_t   first_write_len;
+    size_t   min_nonfinal_write_len;
 };
 
 struct mock_mtp_bus {
@@ -732,6 +743,10 @@ struct mock_mtp_bus {
     uint8_t *cur_tx;
     size_t   cur_tx_len;
     size_t   cur_tx_cap;
+    uint32_t cur_write_calls;
+    size_t   cur_first_write_len;
+    size_t   cur_prev_write_len;
+    size_t   cur_min_nonfinal_write_len;
 
     struct xfer_rec xfers[64];
     uint32_t xfer_cnt;
@@ -746,6 +761,10 @@ static void bus_reset_tx(struct mock_mtp_bus *b) {
     for (uint32_t i = 0u; i < b->xfer_cnt; ++i) free(b->xfers[i].data);
     b->xfer_cnt = 0u;
     b->cur_tx_len = 0u;
+    b->cur_write_calls = 0u;
+    b->cur_first_write_len = 0u;
+    b->cur_prev_write_len = 0u;
+    b->cur_min_nonfinal_write_len = 0u;
 }
 
 static void bus_free(struct mock_mtp_bus *b) {
@@ -794,6 +813,15 @@ static ssize_t mock_bus_write(void *vctx, const void *buf, size_t len) {
     }
     memcpy(b->cur_tx + b->cur_tx_len, buf, len);
     b->cur_tx_len += len;
+    if (b->cur_write_calls == 0u) {
+        b->cur_first_write_len = len;
+    } else {
+        if (b->cur_min_nonfinal_write_len == 0u || b->cur_prev_write_len < b->cur_min_nonfinal_write_len) {
+            b->cur_min_nonfinal_write_len = b->cur_prev_write_len;
+        }
+    }
+    b->cur_prev_write_len = len;
+    b->cur_write_calls++;
     return (ssize_t)len;
 }
 
@@ -803,16 +831,27 @@ static int mock_bus_tx_sync(void *vctx, uint32_t send_zlp, uint32_t timeout_ms) 
     if (b->inject_tx_sync_timeout_once) {
         b->inject_tx_sync_timeout_once = 0;
         b->cur_tx_len = 0u;
+        b->cur_write_calls = 0u;
+        b->cur_first_write_len = 0u;
+        b->cur_prev_write_len = 0u;
+        b->cur_min_nonfinal_write_len = 0u;
         return -ETIMEDOUT;
     }
     assert(b->xfer_cnt < 64u);
     struct xfer_rec *xr = &b->xfers[b->xfer_cnt++];
     xr->len = b->cur_tx_len;
     xr->zlp = send_zlp;
+    xr->write_calls = b->cur_write_calls;
+    xr->first_write_len = b->cur_first_write_len;
+    xr->min_nonfinal_write_len = b->cur_min_nonfinal_write_len;
     xr->data = (uint8_t *)malloc(xr->len ? xr->len : 1u);
     assert(xr->data != NULL);
     if (xr->len) memcpy(xr->data, b->cur_tx, xr->len);
     b->cur_tx_len = 0u;
+    b->cur_write_calls = 0u;
+    b->cur_first_write_len = 0u;
+    b->cur_prev_write_len = 0u;
+    b->cur_min_nonfinal_write_len = 0u;
     return 0;
 }
 
@@ -1695,6 +1734,104 @@ static void test_wave22_mtp_sigkill_atomic_upload_and_stale_tmp_cleanup(void) {
     printf("  [2F] Wave 22 MTP SIGKILL stale temp cleanup + atomic SendObject rollback/publish PASS\n");
 }
 
+static void test_wave23_mtp_128k_coalesced_burst_no_short_hdr(void) {
+    assert(RWMTP_BOUNCE_BYTES == 131072u && MTP_STREAM_CHUNK_BYTES == 131072u);
+    assert(mtpd_first_chunk_payload_cap(131072u) == 131060u);
+    assert(mtpd_first_chunk_payload_cap(MTP_HDR_BYTES) == 0u);
+    assert(mtpd_first_chunk_payload_cap(0u) == 0u);
+
+    char tmpl[] = "/tmp/nx789j_mtp_w23_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+    char dcim[512], dl[512], exact_p[1024], unaligned_p[1024];
+    snprintf(dcim, sizeof(dcim), "%s/DCIM", root);
+    snprintf(dl, sizeof(dl), "%s/Downloads", root);
+    assert(mkdir(dcim, 0755) == 0 && mkdir(dl, 0755) == 0);
+
+    /* File 1: 2 MiB - 12B => wire container is EXACT 2 MiB (16 x 128 KiB, exact 512/1024 MPS ZLP) */
+    const size_t sz_exact = (2u * 1024u * 1024u) - MTP_HDR_BYTES;
+    const size_t sz_odd = (2u * 1024u * 1024u) + 333u;
+    uint8_t *buf_exact = (uint8_t *)malloc(sz_exact);
+    uint8_t *buf_odd = (uint8_t *)malloc(sz_odd);
+    assert(buf_exact != NULL && buf_odd != NULL);
+    for (size_t i = 0u; i < sz_exact; ++i) buf_exact[i] = (uint8_t)((i * 53u + 11u) & 0xffu);
+    for (size_t i = 0u; i < sz_odd; ++i) buf_odd[i] = (uint8_t)((i * 97u + 23u) & 0xffu);
+    snprintf(exact_p, sizeof(exact_p), "%s/EXACT_2M.MP4", dcim);
+    snprintf(unaligned_p, sizeof(unaligned_p), "%s/ODD_2M.MP4", dcim);
+    write_file_bytes(exact_p, buf_exact, sz_exact);
+    write_file_bytes(unaligned_p, buf_odd, sz_odd);
+
+    struct mock_mtp_bus bus;
+    memset(&bus, 0, sizeof(bus));
+    bus.mps = 512u;
+    struct mtpd_transport io = {
+        .ctx = &bus, .read_fn = mock_bus_read, .write_fn = mock_bus_write,
+        .tx_sync_fn = mock_bus_tx_sync, .flush_fn = mock_bus_flush, .get_status_fn = mock_bus_status,
+    };
+    struct mtpd_ctx *ctx = (struct mtpd_ctx *)calloc(1u, sizeof(*ctx));
+    assert(ctx != NULL && mtpd_init_ctx(ctx, &io, dcim, dl, "NX789J W23") == 0);
+
+    uint32_t sid = 1u;
+    run_cmd(ctx, &bus, MTP_OP_OPEN_SESSION, 1u, 1u, &sid, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+
+    uint32_t q_dcim[3] = { MTP_STORAGE_DCIM, 0u, 0u };
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT_HANDLES, 2u, 3u, q_dcim, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && rd_le32(bus.xfers[0].data + 12u) == 2u);
+    uint32_t h_exact = 0u, h_odd = 0u;
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        uint32_t h = rd_le32(bus.xfers[0].data + 16u + i * 4u);
+        struct mtpd_obj *o = mtpd_find_obj(ctx, h);
+        assert(o != NULL);
+        if (strcmp(o->name, "EXACT_2M.MP4") == 0) h_exact = h;
+        if (strcmp(o->name, "ODD_2M.MP4") == 0) h_odd = h;
+    }
+    assert(h_exact && h_odd);
+
+    /* 1. HS 512B MPS GetObject on EXACT_2M.MP4: 16 full 128 KiB writes, 0 short 12B hdr, zlp=1 */
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT, 3u, 1u, &h_exact, NULL, 0u);
+    assert(bus.xfer_cnt == 2u && resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    assert(bus.xfers[0].len == (2u * 1024u * 1024u) && bus.xfers[0].zlp == 1u);
+    assert(bus.xfers[0].first_write_len == 131072u);
+    assert(bus.xfers[0].min_nonfinal_write_len == 131072u);
+    assert(bus.xfers[0].write_calls == 16u);
+    assert(memcmp(bus.xfers[0].data + MTP_HDR_BYTES, buf_exact, sz_exact) == 0);
+
+    /* 2. SS 1024B MPS GetObject on EXACT_2M.MP4: exact 1024B ZLP preserved & 0 short writes */
+    bus.mps = 1024u;
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT, 4u, 1u, &h_exact, NULL, 0u);
+    assert(bus.xfer_cnt == 2u && resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    assert(bus.xfers[0].len == (2u * 1024u * 1024u) && bus.xfers[0].zlp == 1u);
+    assert(bus.xfers[0].first_write_len == 131072u && bus.xfers[0].write_calls == 16u);
+
+    /* 3. Unaligned 2 MiB + 333B GetObject: 17 writes, all 16 non-final writes == 128 KiB, zlp=0 */
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT, 5u, 1u, &h_odd, NULL, 0u);
+    assert(bus.xfer_cnt == 2u && resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    assert(bus.xfers[0].len == MTP_HDR_BYTES + sz_odd && bus.xfers[0].zlp == 0u);
+    assert(bus.xfers[0].first_write_len == 131072u);
+    assert(bus.xfers[0].min_nonfinal_write_len == 131072u);
+    assert(bus.xfers[0].write_calls == 17u);
+    assert(memcmp(bus.xfers[0].data + MTP_HDR_BYTES, buf_odd, sz_odd) == 0);
+
+    /* 4. Large in-memory mtpd_send_data_buf() (200 KiB > 128 KiB): 1st write == 131072B, 2 writes total */
+    const size_t big_meta = 200000u;
+    uint8_t *meta = (uint8_t *)malloc(big_meta);
+    assert(meta != NULL);
+    for (size_t i = 0u; i < big_meta; ++i) meta[i] = (uint8_t)((i * 19u + 5u) & 0xffu);
+    bus_reset_tx(&bus);
+    assert(mtpd_send_data_buf(ctx, MTP_OP_GET_OBJ_PROP_LIST, 99u, meta, big_meta) == 0);
+    assert(bus.xfer_cnt == 1u && bus.xfers[0].len == MTP_HDR_BYTES + big_meta);
+    assert(bus.xfers[0].first_write_len == 131072u && bus.xfers[0].write_calls == 2u);
+    assert(memcmp(bus.xfers[0].data + MTP_HDR_BYTES, meta, big_meta) == 0);
+    free(meta);
+
+    mtpd_destroy_ctx(ctx); free(ctx); bus_free(&bus);
+    free(buf_exact); free(buf_odd);
+    unlink(exact_p); unlink(unaligned_p);
+    rmdir(dcim); rmdir(dl); rmdir(root);
+    printf("  [2G] Wave 23 MTP 128 KiB coalesced burst (0x 12B short hdr, 16 writes/2MiB, HS/SS ZLP) PASS\n");
+}
+
 int main(void) {
     test_dwc3_mtp_composite_and_ms_os();
     test_mtpd_wpd_e2e_and_security();
@@ -1702,6 +1839,7 @@ int main(void) {
     test_xnu_mtp_wait_guards();
     test_wave21_mtp_superspeed_328b_and_1024b_zlp();
     test_wave22_mtp_sigkill_atomic_upload_and_stale_tmp_cleanup();
+    test_wave23_mtp_128k_coalesced_burst_no_short_hdr();
     printf("ALL_MTP_ASAN_TESTS_PASSED\n");
     return 0;
 }

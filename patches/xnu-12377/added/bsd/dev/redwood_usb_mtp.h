@@ -6,7 +6,7 @@
  * Design:
  *   - Shared UAPI ioctl ABI (included by both kernel redwood_usb_data.c and
  *     userspace userland/redwood_mtpd.c via RWMTP_USERSPACE=1).
- *   - Split RX/TX mutexes + 64 KiB bounce buffers + race-free atomic sequence waits.
+ *   - Split RX/TX mutexes + 128 KiB bounce buffers + race-free atomic sequence waits.
  *   - Strictly 0 Hz idle wakeups: rwmtp_read() blocks indefinitely on rwmtp_wait_chan
  *     (no polling timer) until USB Bulk OUT data, USB Reset, Still Image Cancel (0x64),
  *     disconnect, or device close occurs.
@@ -60,6 +60,7 @@ struct rwmtp_tx_sync_req {
 #define RWMTP_IOC_SEND_EVENT _IOW('M', 5, struct rwmtp_event_req)
 #endif
 
+#define RWMTP_BOUNCE_BYTES          131072u
 #define RWMTP_WRITE_BACKPRESSURE_MS 10u
 #define RWMTP_TX_SYNC_DEFAULT_MS    2000u
 #define RWMTP_TX_SYNC_MAX_MS        10000u
@@ -129,8 +130,8 @@ static LCK_MTX_DECLARE(rwmtp_rx_lock, &rwmtp_lck_grp);
 static LCK_MTX_DECLARE(rwmtp_tx_lock, &rwmtp_lck_grp);
 
 static volatile int rwmtp_open_count;
-static uint8_t rwmtp_rx_bounce[65536];
-static uint8_t rwmtp_tx_bounce[65536];
+static uint8_t rwmtp_rx_bounce[RWMTP_BOUNCE_BYTES];
+static uint8_t rwmtp_tx_bounce[RWMTP_BOUNCE_BYTES];
 static int rwmtp_wait_chan;
 static volatile uint32_t rwmtp_io_seq;
 static volatile uint32_t rwmtp_seen_gen;

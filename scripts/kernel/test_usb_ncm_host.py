@@ -151,6 +151,21 @@ def test_static_invariants() -> None:
     assert "CTLFLAG_RD | CTLFLAG_LOCKED" in ncm_h_s
     assert "nx789j_usb_ncm_stats" in ncm_h_s
     assert "assert_wait((event_t)&rwncm_wait_chan, THREAD_UNINT)" in ncm_h_s
+    # Wave 23 zero-copy TX/RX & 128-frame RX batch invariants
+    assert re.search(r"#define\s+RWNCM_RX_BATCH_MAX\s+128u", ncm_h_s), "Missing RWNCM_RX_BATCH_MAX=128u"
+    for tok in (
+        "rwncm_tx_can_zero_copy(",
+        "rwncm_rx_mbuf_usable(",
+        "rwncm_finalize_rx_mbuf(",
+        "rwncm_tx_zcopy",
+        "rwncm_rx_zcopy",
+        "tx_zc=%llu rx_zc=%llu",
+    ):
+        assert tok in ncm_h_s, f"Missing Wave 23 NCM zero-copy token in redwood_usb_ncm.h: {tok}"
+    rx_th_s = between(ncm_h_s, "rwncm_rx_thread(", "sysctl_nx789j_usb_ncm_stats(")
+    assert rx_th_s.index("mbuf_freem(rx_spare)") < rx_th_s.index("assert_wait((event_t)&rwncm_wait_chan"), (
+        "rx_spare MUST be freed before blocking in rwncm_rx_thread (0 idle mbuf hold)"
+    )
 
     # Strict header parity between usbcdc/include/QcomXnuUsbDebug.h and pexpert/qcom_usb_debug.h
     dbg_h_s = USB_DBG_H.read_text(encoding="utf-8")
@@ -1773,6 +1788,71 @@ static void test_wave22_dwc3_fast_tx_and_pcpu_log(void) {{
     assert(soc_usb_pcpu_ring_used(&pcpu.cpu[1]) == 6u && mb.overflow == 0u && mb.contended == 0u);
 }}
 
+static void test_wave23_ncm_zcopy_and_burst_zero_drop(void) {{
+    /* 1. Pure zero-copy eligibility & 128-frame batch policy verification */
+    assert(RWNCM_RX_BATCH_MAX == 128u);
+    assert(rwncm_tx_can_zero_copy(14u, 14u));
+    assert(rwncm_tx_can_zero_copy(60u, 60u));
+    assert(rwncm_tx_can_zero_copy(1514u, 1514u));
+    assert(rwncm_tx_can_zero_copy(1514u, 2048u));
+    assert(rwncm_tx_can_zero_copy(1518u, 1518u));
+    assert(!rwncm_tx_can_zero_copy(1514u, 64u));   /* scatter-gather -> bounce fallback */
+    assert(!rwncm_tx_can_zero_copy(1514u, 1513u));
+    assert(!rwncm_tx_can_zero_copy(60u, 0u));
+    assert(!rwncm_tx_can_zero_copy(0u, 0u));
+    assert(!rwncm_tx_can_zero_copy(13u, 13u));
+    assert(!rwncm_tx_can_zero_copy(1519u, 1519u));
+
+    assert(rwncm_rx_mbuf_usable(1518u, false));
+    assert(rwncm_rx_mbuf_usable(2048u, false));
+    assert(!rwncm_rx_mbuf_usable(1517u, false));
+    assert(!rwncm_rx_mbuf_usable(0u, false));
+    assert(!rwncm_rx_mbuf_usable(2048u, true));    /* chained mbuf rejected */
+
+    /* 2. 1,000-frame mixed-size NTB16 burst pack -> Win11 validator -> unpack: 0 drops, 0 errors */
+    static uint8_t frames[32][1514];
+    static uint32_t flens[32];
+    static uint8_t ntb[USB_NCM_NTB_MAX_SIZE];
+    uint32_t total_packed = 0u, total_unpacked = 0u, total_ntbs = 0u;
+    uint16_t seq = 1u;
+
+    while (total_packed < 1000u) {{
+        struct usb_ncm_ntb16_builder tb;
+        assert(usb_ncm_ntb16_begin(&tb, ntb, sizeof(ntb), seq++) == USB_NCM_OK);
+        uint32_t in_ntb = 0u;
+        while (total_packed + in_ntb < 1000u && in_ntb < 32u) {{
+            uint32_t idx = total_packed + in_ntb;
+            uint32_t flen = ((idx & 3u) == 0u) ? 1514u : (60u + ((idx * 137u) % 1455u));
+            for (uint32_t k = 0u; k < flen; k++) {{
+                frames[in_ntb][k] = (uint8_t)((idx * 31u + k * 7u + 3u) & 0xffu);
+            }}
+            int rc = usb_ncm_ntb16_add(&tb, frames[in_ntb], flen);
+            if (rc == USB_NCM_ERR_NO_SPACE) break;
+            assert(rc == USB_NCM_OK);
+            flens[in_ntb] = flen;
+            in_ntb++;
+        }}
+        assert(in_ntb >= 10u || (total_packed + in_ntb) == 1000u);
+        uint32_t ntb_len = usb_ncm_ntb16_finish(&tb);
+        assert(ntb_len > 0u && ntb_len <= USB_NCM_NTB_MAX_SIZE);
+        assert(ms_usbncm_validate_ntb16(ntb, ntb_len, in_ntb, flens) == in_ntb);
+
+        struct unpack_capture cap;
+        memset(&cap, 0, sizeof(cap));
+        struct usb_ncm_unpack_result ures;
+        assert(usb_ncm_ntb16_unpack(ntb, ntb_len, capture_rx_cb, &cap, &ures) == USB_NCM_OK);
+        assert(ures.datagrams_ok == in_ntb && ures.datagrams_bad == 0u && cap.count == in_ntb);
+        for (uint32_t j = 0u; j < in_ntb; j++) {{
+            assert(cap.lens[j] == flens[j]);
+            assert(memcmp(cap.frames[j], frames[j], flens[j]) == 0);
+        }}
+        total_packed += in_ntb;
+        total_unpacked += cap.count;
+        total_ntbs++;
+    }}
+    assert(total_packed == 1000u && total_unpacked == 1000u && total_ntbs <= 70u);
+}}
+
 int main(void) {{
     test_descriptors_and_fifo_budget();
     test_ep0_protocol_ntb16_hotplug_and_com7_64mb();
@@ -1782,7 +1862,8 @@ int main(void) {{
     test_wave20_ncm_zero_tx_drop_max_dgrams_and_ep0_guard();
     test_wave21_superspeed_bos_fallback_and_200mb_concurrent();
     test_wave22_dwc3_fast_tx_and_pcpu_log();
-    printf("    [PASS] Wave 22 8B DWC3 TX + Per-CPU SPSC Log + Wave 21 SS BOS/200MiB + Wave 20 NCM/DHCPv4 PASS\\n");
+    test_wave23_ncm_zcopy_and_burst_zero_drop();
+    printf("    [PASS] Wave 23 NCM Zero-Copy/1000-Frame Burst + Wave 22 8B DWC3 TX/Per-CPU SPSC + Wave 21 SS BOS PASS\\n");
     return 0;
 }}
 """

@@ -318,6 +318,7 @@ bool rwpd_decode_rdo(uint32_t raw_rdo, const struct rwpd_pdo_info *src_pdos, uin
                      struct rwpd_rdo_info *out);
 void rwpd_ingest_ucsi_pdos(struct rwdrd_ctx *ctx, const uint32_t *raw_pdos, uint8_t count, bool is_source);
 void rwpd_ingest_ucsi_con_status(struct rwdrd_ctx *ctx, const uint8_t *msg_in, uint32_t len);
+int32_t rwpd_select_temp_dc(int32_t usb_temp_dc, int32_t batt_temp_dc);
 void rwpd_ingest_battmgr(struct rwdrd_ctx *ctx, int online, int real_type, int adap_type, int usb_type,
                          int vbus_mv, int curr_ma, int vmax_mv, int cmax_ma, int icl_ma,
                          int temp_dc, int cc_orient, int typec_comp);
