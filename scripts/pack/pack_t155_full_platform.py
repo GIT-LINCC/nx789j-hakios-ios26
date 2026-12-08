@@ -530,7 +530,7 @@ for libname in \
   "libAudioDSP.dylib" \
   "VoiceProcessor.framework/VoiceProcessor" \
   "libAudioDSPCore.dylib"; do
-  strings "$BIN_OUT/hotd" | grep -q "$libname" || {{ echo "MISSING VPIO LIB in hotd: $libname" >&2; exit 1; }}
+  grep -qaF "$libname" "$BIN_OUT/hotd" || {{ echo "MISSING VPIO LIB in hotd: $libname" >&2; exit 1; }}
 done
 echo "  [1b/13] hotd (arm64e PAC00 + 4 v22 VoLTE/VPIO 19.2MHz libs) OK ($(stat -c%s "$BIN_OUT/hotd") B)"
 
@@ -1123,7 +1123,7 @@ grep -qa "cleared MobileGestalt cache" "$STAGE/sbin/init"
 grep -qa "PersonaVolumes" "$STAGE/sbin/init"
 install -m 0755 "$BIN_OUT/hotd" "$STAGE/bin/hotd"
 "$CODESIGN" -v "$STAGE/bin/hotd"
-strings "$STAGE/bin/hotd" | grep -q "libEmbeddedSystemAUs.dylib"
+grep -qaF "libEmbeddedSystemAUs.dylib" "$STAGE/bin/hotd"
 install -m 0755 "$BIN_OUT/cam3ad" "$STAGE/bin/cam3ad"
 install -m 0644 "$USR/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist"
 install -m 0755 "$BIN_OUT/libredwood-torch26.dylib" "$STAGE/lib/libredwood-torch26.dylib"
@@ -1636,8 +1636,8 @@ test -L "$STAGE/videoencoders/HEVCH9.videoencoder"
 test -s "$STAGE/LaunchDaemons/com.redwood.mtpd.plist"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
 "$CODESIGN" -v "$STAGE/bin/hotd"
-strings "$STAGE/bin/hotd" | grep -q "libEmbeddedSystemAUs.dylib"
-strings "$STAGE/bin/hotd" | grep -q "VoiceProcessor.framework/VoiceProcessor"
+grep -qaF "libEmbeddedSystemAUs.dylib" "$STAGE/bin/hotd"
+grep -qaF "VoiceProcessor.framework/VoiceProcessor" "$STAGE/bin/hotd"
 if [ -n "{audiomxd_remote_str}" ]; then
   test "$(sha256sum "$STAGE/lib/libredwood26_audiomxd.dylib" | awk '{{print $1}}')" = "{audiomxd_sha_str}"
   "$CODESIGN" -v "$STAGE/lib/libredwood26_audiomxd.dylib"
