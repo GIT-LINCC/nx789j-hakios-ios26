@@ -69,6 +69,9 @@ extern void hakios_bb_qmux_set_default_qmap_cb(hakios_bb_qmap_cb_fn cb, void *ct
 extern void hakios_bb_qmux_set_pdp_block_mask(struct hakios_bb_qmux *q, uint32_t blocked_mask);
 extern void hakios_bb_qmux_set_voice_dial_tlv_strip(struct hakios_bb_qmux *q, bool enable);
 extern bool hakios_bb_qmux_get_voice_dial_tlv_strip(const struct hakios_bb_qmux *q);
+extern bool hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_t local_err);
+extern bool hakios_bb_host_dedup_try(uint64_t *slots, uint32_t cap, uint64_t raw_key);
+extern void hakios_bb_host_dedup_reset(uint64_t *slots, uint32_t cap);
 
 struct bb_tx_item {
 	uint32_t local_port;
@@ -2972,6 +2975,61 @@ test_wave21_wms_tlv13_nas_injection_and_cause_obs(void)
 	printf("  [PASS] Suite T: Wave 21 WMS 0x0020 missing-TLV13 NAS injection, bounds guard & zero-PII delivery-cause telemetry\n");
 }
 
+/* ---- Suite U: Wave 22 WMS Benign Probe Stratification + Atomic Serial Dedup ---- */
+static void
+test_wave22_wms_probe_stratification_and_dedup(void)
+{
+	/* 1. Exact modem-side benign WMS probe classification */
+	assert(hakios_bb_qmux_wms_err_is_benign_probe(0x003CU, 0x0019U, 0U) == true);  /* SetBroadcastActivation CDMA UNSUPPORTED */
+	assert(hakios_bb_qmux_wms_err_is_benign_probe(0x003CU, 0x0046U, 0U) == true);  /* SetBroadcastActivation GW INVALID_OP */
+	assert(hakios_bb_qmux_wms_err_is_benign_probe(0x0034U, 0x0034U, 0U) == true);  /* GetSmscAddress DEVICE_NOT_READY */
+
+	/* 2. Locally synthesized errors are NEVER suppressed as benign probes */
+	assert(hakios_bb_qmux_wms_err_is_benign_probe(0x003CU, 0x0019U, 1U) == false);
+	assert(hakios_bb_qmux_wms_err_is_benign_probe(0x003CU, 0x0046U, 1U) == false);
+	assert(hakios_bb_qmux_wms_err_is_benign_probe(0x0034U, 0x0034U, 1U) == false);
+
+	/* 3. Unexpected errors on 0x0034 / 0x003C MUST still surface as wms err */
+	assert(hakios_bb_qmux_wms_err_is_benign_probe(0x003CU, 0x0003U, 0U) == false);
+	assert(hakios_bb_qmux_wms_err_is_benign_probe(0x003CU, 0x0038U, 0U) == false);
+	assert(hakios_bb_qmux_wms_err_is_benign_probe(0x0034U, 0x0019U, 0U) == false);
+	assert(hakios_bb_qmux_wms_err_is_benign_probe(0x0034U, 0x0046U, 0U) == false);
+	assert(hakios_bb_qmux_wms_err_is_benign_probe(0x0034U, 0x0003U, 0U) == false);
+
+	/* 4. ALL real SMS send / read / write / ack / route / register errors MUST return false */
+	static const uint16_t real_msgs[] = {
+		0x0020U, 0x0021U, 0x0022U, 0x0023U, 0x0024U,
+		0x0031U, 0x0032U, 0x0033U, 0x0035U, 0x0037U,
+		0x003DU, 0x003EU, 0x0042U, 0x0047U
+	};
+	static const uint16_t errs[] = { 0x0003U, 0x0019U, 0x0034U, 0x0038U, 0x0046U, 0x0050U };
+	for (size_t i = 0; i < sizeof(real_msgs) / sizeof(real_msgs[0]); i++) {
+		for (size_t j = 0; j < sizeof(errs) / sizeof(errs[0]); j++) {
+			assert(hakios_bb_qmux_wms_err_is_benign_probe(real_msgs[i], errs[j], 0U) == false);
+		}
+	}
+
+	/* 5. Atomic tuple deduplicator handles key=0, duplicates, table saturation, NULL/0-cap, & SSR reset */
+	uint64_t slots[4];
+	memset(slots, 0, sizeof(slots));
+	assert(hakios_bb_host_dedup_try(NULL, 4U, 1ULL) == false);
+	assert(hakios_bb_host_dedup_try(slots, 0U, 1ULL) == false);
+	assert(hakios_bb_host_dedup_try(slots, 4U, 0ULL) == true);
+	assert(hakios_bb_host_dedup_try(slots, 4U, 0ULL) == false);
+	assert(hakios_bb_host_dedup_try(slots, 4U, 0x03004F004AULL) == true);
+	assert(hakios_bb_host_dedup_try(slots, 4U, 0x03004F004AULL) == false);
+	assert(hakios_bb_host_dedup_try(slots, 4U, 0x0B00200050ULL) == true);
+	assert(hakios_bb_host_dedup_try(slots, 4U, 0x01003E0019ULL) == true);
+	/* Table full (4/4): new distinct key fails closed without OOB */
+	assert(hakios_bb_host_dedup_try(slots, 4U, 0x0200530019ULL) == false);
+	/* Post-SSR reset re-arms dedup cleanly */
+	hakios_bb_host_dedup_reset(slots, 4U);
+	assert(hakios_bb_host_dedup_try(slots, 4U, 0ULL) == true);
+	assert(hakios_bb_host_dedup_try(slots, 4U, 0x0200530019ULL) == true);
+
+	printf("  [PASS] Suite U: Wave 22 WMS 0x003C/0x0034 benign-probe stratification & lock-free serial dedup + SSR reset\n");
+}
+
 int
 main(void)
 {
@@ -2995,6 +3053,7 @@ main(void)
 	test_v23_nas_callstate_pt_and_active_subs_004b();
 	test_wave20_passive_uim_ext_dms_and_drop_diag();
 	test_wave21_wms_tlv13_nas_injection_and_cause_obs();
+	test_wave22_wms_probe_stratification_and_dedup();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -3097,10 +3156,13 @@ def check_static_invariants() -> None:
         for pii_tok in ("imei", "imsi", "iccid", "msisdn", "apn"):
             assert pii_tok not in lit.lower(), f"Privacy violation in hw.nx789j_bb_qmi_stats literal: {lit}"
     assert "bb_log_qmux_event(" in cpp_code
-    assert "log_qmi_err" in cpp_code and "< 32U" in cpp_code
-    assert "log_qmi_unsupp" in cpp_code and "< 24U" in cpp_code
-    assert "log_wms_err" in cpp_code and "log_ims_wms_ms" in cpp_code and "log_nas_ims_pref" in cpp_code
-    assert "log_qmi_ms" in cpp_code and "< 16U" in cpp_code
+    assert "log_qmi_err" in cpp_code and "< 12U" in cpp_code
+    assert "log_qmi_unsupp" in cpp_code and "< 12U" in cpp_code
+    assert "log_wms_err" in cpp_code and "log_wms_probe" in cpp_code
+    assert "log_ims_wms_ms" in cpp_code and "log_nas_ims_pref" in cpp_code
+    assert "log_qmi_ms" in cpp_code and "< 12U" in cpp_code
+    assert "hakios_bb_qmux_wms_err_is_benign_probe(" in cpp_code
+    assert "bb_log_dedup_try(" in cpp_code and "new_mask != prev_mask" in cpp_code
     assert "HAKIOS_BB_CH_QUEUE_CAP          1024U" in cpp_txt
     # Verify all 21 AppleIPAppender selectors 0..20 exist
     for sel in range(21):
@@ -3179,7 +3241,10 @@ def check_static_invariants() -> None:
         "&g_bb->log_qmi_err, 0U",
         "&g_bb->log_qmi_unsupp, 0U",
         "&g_bb->log_wms_err, 0U",
+        "&g_bb->log_wms_probe, 0U",
         "&g_bb->log_qmi_ms, 0U",
+        "bb_log_dedup_reset(g_bb->dedup_qmi_err",
+        "bb_log_dedup_reset(g_bb->dedup_wms_probe",
         "&g_bb->log_ims_wms_ms, 0U",
         "&g_bb->log_nas_ims_pref, 0U",
         "&g_bb->log_drop, 0U",

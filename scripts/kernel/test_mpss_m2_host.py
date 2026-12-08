@@ -2492,6 +2492,50 @@ test_w20_bb_passive_dms_uim_observer(void)
 	printf("  [PASS] Wave 20 zero-TX passive DMS(0x21..0x2E/0x01) + UIM(0x2F/0x32/0x47/0x48) observer & 2,000-step fuzz (0 PII)\n");
 }
 
+static void
+test_w22_tftp_log_filter_compact_and_errors(void)
+{
+	struct mpss_tftp_log_filter flt;
+	mpss_tftp_log_filter_reset(&flt);
+
+	/* 1. Routine RRQ/WRQ/WRQ done/UNLINK: first 2 emitted, subsequent suppressed */
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: WRQ \"/readwrite/server_check.txt\" (ram, 0 B)\n") == true);
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: WRQ done \"/readwrite/server_check.txt\" (5 B)\n") == true);
+	for (uint32_t i = 0U; i < 40U; i++) {
+		assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: RRQ \"/readonly/firmware/image/modem_pr/so/rffe_pid0x83a.mbn\" (ro, 186460 B)\n") == false);
+	}
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: UNLINK \"/readwrite/mcfg.tmp\" (ram, 1 B) -> OK\n") == false);
+
+	/* 2. Benign optional-file probes (-> not found) and ELF probe abort (client error 9): 1 each */
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: RRQ \"/readonly/.../rf_static.mbn\" -> not found (fat err=2)\n") == true);
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: RRQ \"/readwrite/mcfg.tmp\" -> not found (ram)\n") == false);
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: client error 9 on \"/readonly/.../rffe_pid0x83a.mbn\" (0:42)\n") == true);
+	for (uint32_t i = 0U; i < 10U; i++) {
+		assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: client error 9 on \"/readonly/.../rffe_pid0x1ae.mbn\" (0:49)\n") == false);
+	}
+	assert(flt.routine_logged == 2U && flt.notfound_logged == 1U && flt.err9_logged == 1U);
+	assert(flt.suppressed == 52U);
+
+	/* 3. ALL real TFTP errors, non-9 client errors, timeouts, rejections & unknown lines MUST emit */
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: client error 1 on \"/readonly/x\" (0:42)\n") == true);
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: client error 2 on \"/readonly/x\" (0:42)\n") == true);
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: pending_errs full -> dropped ERROR(1)\n") == true);
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: ctrl send failed rc=-11 -> closing session 0:42\n") == true);
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: DATA send failed rc=-11 (blk=1) -> aborting\n") == true);
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: WRQ rejected read-only path \"/readonly/x\"\n") == true);
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: session timeout (0:42 \"/readonly/x\") -> reaped\n") == true);
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: RRQ unserved path \"/bad\" -> file not found\n") == true);
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: future unexpected diagnostic warning\n") == true);
+	assert(mpss_tftp_log_should_emit(&flt, NULL) == false);
+	assert(mpss_tftp_log_should_emit(NULL, "mpss-tftp: RRQ \"/readonly/x\"\n") == true);
+
+	/* 4. SSR reset restores clean log budget */
+	mpss_tftp_log_filter_reset(&flt);
+	assert(flt.routine_logged == 0U && flt.err9_logged == 0U && flt.notfound_logged == 0U && flt.suppressed == 0U);
+	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: RRQ \"/readonly/after_ssr.mbn\" (ro, 64 B)\n") == true);
+	printf("  [PASS] Wave 22 mpss-tftp bounded log filter (keeps 100%% real errors + SSR reset, cuts routine/err9 spam)\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2513,6 +2557,7 @@ main(int argc, char **argv)
 	test_w16_20k_strict_ubsan_dsds_dms_chaos();
 	test_w17_4thread_tsan_concurrent_m2_ro();
 	test_w20_bb_passive_dms_uim_observer();
+	test_w22_tftp_log_filter_compact_and_errors();
 	printf("ALL_MPSS_M2_HOST_TESTS_PASS\n");
 	return 0;
 }

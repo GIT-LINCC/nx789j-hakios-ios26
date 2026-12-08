@@ -824,6 +824,11 @@ struct qmux_wds_dad_cache {
 #define QMUX_DMS_MSG_EVENT_IND  0x0001U
 #define QMUX_DMS_MSG_GET_OP     0x002DU
 #define QMUX_WMS_MSG_RAW_SEND   0x0020U
+#define QMUX_WMS_MSG_GET_SMSC_ADDR      0x0034U /* QMI_WMS_GET_SMSC_ADDRESS (23G90 getSmsc) */
+#define QMUX_WMS_MSG_SET_BC_ACTIVATION  0x003CU /* QMI_WMS_SET_BROADCAST_ACTIVATION */
+#define QMUX_QMI_ERR_DEVICE_UNSUPPORTED 0x0019U /* QMI_ERR_DEVICE_UNSUPPORTED */
+#define QMUX_QMI_ERR_DEVICE_NOT_READY   0x0034U /* QMI_ERR_DEVICE_NOT_READY */
+#define QMUX_QMI_ERR_INVALID_OPERATION  0x0046U /* QMI_ERR_INVALID_OPERATION */
 #define QMUX_NAS_SYS_MODE_GSM   0x04U
 #define QMUX_NAS_SYS_MODE_WCDMA 0x05U
 #define QMUX_NAS_SYS_MODE_LTE   0x08U
@@ -1951,6 +1956,43 @@ qmux_radio_observe_dms(struct hakios_bb_qmux *q, uint8_t flags, uint16_t msg_id,
 	}
 	__atomic_store_n(&g_bb_radio_obs.dms_op_mode, (int32_t)op, __ATOMIC_RELEASE);
 	__atomic_fetch_add(&g_bb_radio_obs.dms_obs_cnt, 1U, __ATOMIC_RELAXED);
+}
+
+/*
+ * Wave 22: Classify expected modem-side benign WMS probe responses versus real SMS errors.
+ *
+ * Verified against upstream libqmi (qmi-service-wms.json), oFono (drivers/qmimodem/wms.h),
+ * and 23G90 libCommCenterMCommandDrivers.dylib disassembly:
+ *   1. QMI_WMS_SET_BROADCAST_ACTIVATION (0x003C): QMISMSCommandDriver::sendSetBroadcastActivation()
+ *      configures both 3GPP2/CDMA (mode=0) and 3GPP/GW (mode=1) cell broadcast per SIM.
+ *      SM8750 MPSS legitimately returns QMI_ERR_DEVICE_UNSUPPORTED (0x0019) on 3GPP-only
+ *      carrier profiles and QMI_ERR_INVALID_OPERATION (0x0046) when CB is inactive/unprovisioned.
+ *   2. QMI_WMS_GET_SMSC_ADDRESS (0x0034): QMISMSCommandDriver::getSmsc() sends a zero-TLV query
+ *      during early boot before DMS ONLINE / secondary SIM EF_SMSP readiness; MPSS returns
+ *      QMI_ERR_DEVICE_NOT_READY (0x0034) and CommCenter refreshes via 0x0046 SMSC_ADDRESS_IND.
+ *
+ * All real P2P SMS / storage / routing failures (0x0020 RAW_SEND, 0x0021..0x0024, 0x0031..0x0033,
+ * 0x0035, 0x0037, 0x0042, 0x0047), any locally synthesized error (local_err != 0), and any
+ * unexpected error code on 0x0034/0x003C return false so 100% of real errors stay visible.
+ */
+bool hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_t local_err);
+
+bool
+hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_t local_err)
+{
+	if (local_err != 0U) {
+		return false;
+	}
+	if (msg_id == QMUX_WMS_MSG_SET_BC_ACTIVATION &&
+	    (qmi_err == QMUX_QMI_ERR_DEVICE_UNSUPPORTED ||
+	     qmi_err == QMUX_QMI_ERR_INVALID_OPERATION)) {
+		return true;
+	}
+	if (msg_id == QMUX_WMS_MSG_GET_SMSC_ADDR &&
+	    qmi_err == QMUX_QMI_ERR_DEVICE_NOT_READY) {
+		return true;
+	}
+	return false;
 }
 
 /*

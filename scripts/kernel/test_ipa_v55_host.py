@@ -2387,25 +2387,35 @@ test_ipv6_dad_ns_interception(void)
 	assert(hakios_ipa_data_send(1u, sip_v6, sizeof(sip_v6)) == 0);
 	assert(hakios_ipa_data_send(2u, sip_v6, sizeof(sip_v6)) == 0);
 	assert(strstr(e->last_log, "pdp1 TX #") != NULL && strstr(e->last_log, "nh=17 sp=5060 dp=5060 len=64") != NULL);
-	assert(hakios_ipa_data_send(2u, esp_v6, sizeof(esp_v6)) == 0);
-	assert(strstr(e->last_log, "pdp1 TX #") != NULL && strstr(e->last_log, "nh=50 len=80") != NULL);
+	assert(hakios_ipa_data_send(2u, esp_v6, sizeof(esp_v6)) == 0); /* TX #3 (after L2359 #1 and L2388 #2) */
+	assert(strstr(e->last_log, "pdp1 TX #3") != NULL && strstr(e->last_log, "nh=50 len=80") != NULL);
 
 	/* Inject RX on mux=2 (ESP) and mux=1 (UDP) */
 	ipa_dispatch_rx_packet(NULL, 2u, 6u, esp_v6, sizeof(esp_v6), true);
-	assert(strstr(e->last_log, "pdp1 RX #") != NULL && strstr(e->last_log, "nh=50 len=80") != NULL);
+	assert(strstr(e->last_log, "pdp1 RX #1") != NULL && strstr(e->last_log, "nh=50 len=80") != NULL);
 	ipa_dispatch_rx_packet(NULL, 1u, 6u, sip_v6, sizeof(sip_v6), true);
+	/* Wave 22: Verify compact pdp1 TX/RX log cap (3u) stops spam on 4th+ packet */
+	e->last_log[0] = '\0';
+	assert(hakios_ipa_data_send(2u, esp_v6, sizeof(esp_v6)) == 0); /* TX #4: suppressed */
+	assert(e->last_log[0] == '\0');
+	ipa_dispatch_rx_packet(NULL, 2u, 6u, esp_v6, sizeof(esp_v6), true); /* RX #2 */
+	ipa_dispatch_rx_packet(NULL, 2u, 6u, esp_v6, sizeof(esp_v6), true); /* RX #3 */
+	assert(strstr(e->last_log, "pdp1 RX #3") != NULL);
+	e->last_log[0] = '\0';
+	ipa_dispatch_rx_packet(NULL, 2u, 6u, esp_v6, sizeof(esp_v6), true); /* RX #4: suppressed */
+	assert(e->last_log[0] == '\0');
 
 	hakios_ipa_get_stats(&st);
 	assert(st.pdp_tx_pkts[0] == st_before.pdp_tx_pkts[0] + 1u);
 	assert(st.pdp_tx_bytes[0] == st_before.pdp_tx_bytes[0] + 64u);
-	assert(st.pdp_tx_pkts[1] == st_before.pdp_tx_pkts[1] + 2u);
-	assert(st.pdp_tx_bytes[1] == st_before.pdp_tx_bytes[1] + 144u);
+	assert(st.pdp_tx_pkts[1] == st_before.pdp_tx_pkts[1] + 3u);
+	assert(st.pdp_tx_bytes[1] == st_before.pdp_tx_bytes[1] + 224u);
 	assert(st.pdp_rx_pkts[0] == st_before.pdp_rx_pkts[0] + 1u);
-	assert(st.pdp_rx_pkts[1] == st_before.pdp_rx_pkts[1] + 1u);
-	assert(st.pdp_rx_bytes[1] == st_before.pdp_rx_bytes[1] + 80u);
+	assert(st.pdp_rx_pkts[1] == st_before.pdp_rx_pkts[1] + 4u);
+	assert(st.pdp_rx_bytes[1] == st_before.pdp_rx_bytes[1] + 320u);
 	char sbuf2[512];
 	assert(hakios_ipa_format_stats(sbuf2, sizeof(sbuf2)) > 0u);
-	assert(strstr(sbuf2, "pdp1(tx=") != NULL && strstr(sbuf2, ",rx=1/80B)") != NULL);
+	assert(strstr(sbuf2, "pdp1(tx=") != NULL && strstr(sbuf2, ",rx=4/320B)") != NULL);
 
 	hakios_ipa_set_ipv6_dad_cb(NULL, NULL);
 	assert(hakios_ipa_quiesce(true) == 0);

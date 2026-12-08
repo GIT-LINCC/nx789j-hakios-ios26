@@ -3542,10 +3542,12 @@ hakios_ipa_on_qmi_msg(uint32_t src_node, uint32_t src_port, const uint8_t *msg, 
 			p += 3u + l;
 		}
 		__atomic_fetch_add(&g_ipa.stats.qmi_ind_reg_rx, 1u, __ATOMIC_RELAXED);
-		(void)snprintf(lbuf, sizeof(lbuf),
-		    "qmi rx 0x0020 IND_REG from %u:%u (sub=%u)",
-		    src_node, src_port, g_ipa.modem_ind_subscribed ? 1u : 0u);
-		ipa_log(lbuf);
+		if (!g_ipa.modem_ind_subscribed) {
+			(void)snprintf(lbuf, sizeof(lbuf),
+			    "qmi rx 0x0020 IND_REG from %u:%u (sub=0)",
+			    src_node, src_port);
+			ipa_log(lbuf);
+		}
 		if (g_ipa.ops.qmi_send != NULL) {
 			uint8_t rsp[16];
 			size_t rlen = qmi_append_rsp_result(rsp, sizeof(rsp), 0u, 0u, 0u);
@@ -3618,10 +3620,12 @@ hakios_ipa_on_qmi_msg(uint32_t src_node, uint32_t src_port, const uint8_t *msg, 
 			return EBADMSG;
 		}
 		__atomic_fetch_add(&g_ipa.stats.qmi_drv_done_rx, 1u, __ATOMIC_RELAXED);
-		(void)snprintf(lbuf, sizeof(lbuf),
-		    "qmi rx 0x0035 DRV_INIT_COMPLETE from %u:%u status=%u",
-		    src_node, src_port, (unsigned)st);
-		ipa_log(lbuf);
+		if (st == 0u) {
+			(void)snprintf(lbuf, sizeof(lbuf),
+			    "qmi rx 0x0035 DRV_INIT_COMPLETE from %u:%u status=0",
+			    src_node, src_port);
+			ipa_log(lbuf);
+		}
 		if (g_ipa.ops.qmi_send != NULL) {
 			uint8_t rsp[16];
 			size_t rlen = qmi_append_rsp_result(rsp, sizeof(rsp), 0u, 0u, 0u);
@@ -3652,10 +3656,6 @@ hakios_ipa_on_qmi_msg(uint32_t src_node, uint32_t src_port, const uint8_t *msg, 
 	     msg_id == HAKIOS_QMI_IPA_MSG_DISABLE_FORCE_CLEAR ||
 	     msg_id == HAKIOS_QMI_IPA_MSG_CONFIG ||
 	     msg_id == HAKIOS_QMI_IPA_MSG_DEINSTALL_FLTR_EX)) {
-		(void)snprintf(lbuf, sizeof(lbuf),
-		    "qmi rx 0x%04x REQ from %u:%u (tlv_len=%u) -> ack OK",
-		    (unsigned)msg_id, src_node, src_port, (unsigned)tlv_len);
-		ipa_log(lbuf);
 		if (g_ipa.ops.qmi_send != NULL) {
 			uint8_t rsp[16];
 			size_t rlen = qmi_append_rsp_result(rsp, sizeof(rsp), 0u, 0u, 0u);
@@ -4048,7 +4048,7 @@ ipa_pdp_output(ifnet_t ifp, mbuf_t packet)
 				}
 			}
 			if (!log_pdp1_tx && pdp->mux_id == 2u &&
-			    __atomic_load_n(&g_ipa.pdp1_tx_log_cnt, __ATOMIC_RELAXED) < 16u) {
+			    __atomic_load_n(&g_ipa.pdp1_tx_log_cnt, __ATOMIC_RELAXED) < 3u) {
 				pdp1_meta_len = (length < sizeof(pdp1_meta)) ? length : sizeof(pdp1_meta);
 				if (mbuf_copydata(cur, 0, pdp1_meta_len, pdp1_meta) == 0) {
 					pdp1_wire_len = length;
@@ -4092,7 +4092,7 @@ ipa_pdp_output(ifnet_t ifp, mbuf_t packet)
 	}
 	if (log_pdp1_tx && out_pkts > 0u) {
 		uint32_t seq = __atomic_fetch_add(&g_ipa.pdp1_tx_log_cnt, 1u, __ATOMIC_RELAXED);
-		if (seq < 16u) {
+		if (seq < 3u) {
 			ipa_log_pdp1_pkt_meta("TX", seq + 1u, pdp1_meta, pdp1_meta_len, pdp1_wire_len);
 		}
 	}
@@ -4806,7 +4806,7 @@ ipa_dispatch_rx_packet(void *ctx, uint8_t mux_id, uint8_t ip_ver,
 					    false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 					}
 					uint32_t wseq = __atomic_fetch_add(&g_ipa.pdp1_wake_log_cnt, 1u, __ATOMIC_RELAXED);
-					if (wseq < 16u) {
+					if (wseq < 2u || (lat > 50u && wseq < 16u)) {
 						char wbuf[96];
 						(void)snprintf(wbuf, sizeof(wbuf),
 						    "pdp1 wake #%u lat=%ums sig=%u len=%zu",
@@ -4865,7 +4865,7 @@ ipa_dispatch_rx_packet(void *ctx, uint8_t mux_id, uint8_t ip_ver,
 			}
 		}
 		uint32_t seq = __atomic_fetch_add(&g_ipa.pdp1_rx_log_cnt, 1u, __ATOMIC_RELAXED);
-		if (seq < 16u) {
+		if (seq < 3u) {
 			ipa_log_pdp1_pkt_meta("RX", seq + 1u, pkt, len, len);
 		}
 	}
@@ -5702,7 +5702,7 @@ hakios_ipa_data_send(uint8_t mux_id, const uint8_t *pkt, size_t len)
 	if (rc == 0) {
 		if (mux_id == 2u) {
 			uint32_t seq = __atomic_fetch_add(&g_ipa.pdp1_tx_log_cnt, 1u, __ATOMIC_RELAXED);
-			if (seq < 16u) {
+			if (seq < 3u) {
 				ipa_log_pdp1_pkt_meta("TX", seq + 1u, pkt, len, len);
 			}
 		}

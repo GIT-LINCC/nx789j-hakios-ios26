@@ -6046,7 +6046,9 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 					r->wr_bytes += batch_wr_bytes;
 				}
 			}
-			if (r->iovec_logged < 24U) {
+			if (res[0] != 0U ||
+			    (direction != 0U && r->iovec_logged < 4U) ||
+			    (direction == 0U && r->iovec_logged < 1U)) {
 				r->iovec_logged++;
 				snprintf(lbuf, sizeof(lbuf),
 				    "mpss-m1:   rmtfs[%s]: %s \"%s\" (ents=%u sec=%u phys=0x%x bytes=%llu rc=%u)\n",
@@ -7146,6 +7148,105 @@ static inline bool
 mpss_tftp_peer_owns_all_active(uint32_t total_active, uint32_t matched_active)
 {
 	return total_active > 0U && matched_active == total_active;
+}
+
+/*
+ * Wave 22: Bounded serial-log filter for mpss-tftp callbacks (pure C, zero heap alloc,
+ * kernel + host-testable). Preserves 100% of real TFTP faults/rejections/timeouts/non-9
+ * client errors and any unrecognized line (fail-open), while rate-limiting repetitive
+ * routine RRQ/WRQ/UNLINK transfers, benign optional-file not-found probes, and Qualcomm
+ * ELF-header probe abort "client error 9" chatter. Full exact counters remain in
+ * hw.nx789j_mpss_stats tftp(...) and heartbeat telemetry.
+ */
+struct mpss_tftp_log_filter {
+	uint32_t routine_logged;
+	uint32_t err9_logged;
+	uint32_t notfound_logged;
+	uint32_t suppressed;
+};
+
+static inline void
+mpss_tftp_log_filter_reset(struct mpss_tftp_log_filter *f)
+{
+	if (f == NULL) {
+		return;
+	}
+	f->routine_logged = 0U;
+	f->err9_logged = 0U;
+	f->notfound_logged = 0U;
+	f->suppressed = 0U;
+}
+
+static inline bool
+mpss_str_contains_bounded(const char *hay, const char *needle)
+{
+	if (hay == NULL || needle == NULL || needle[0] == '\0') {
+		return false;
+	}
+	for (uint32_t i = 0U; i < 512U && hay[i] != '\0'; i++) {
+		uint32_t j = 0U;
+		while (j < 64U && needle[j] != '\0' && hay[i + j] == needle[j]) {
+			j++;
+		}
+		if (needle[j] == '\0') {
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline bool
+mpss_tftp_log_should_emit(struct mpss_tftp_log_filter *f, const char *line)
+{
+	if (line == NULL) {
+		return false;
+	}
+	if (f == NULL) {
+		return true;
+	}
+	/* Always emit real errors, rejections, drops, and timeouts */
+	if (mpss_str_contains_bounded(line, "pending_errs full") ||
+	    mpss_str_contains_bounded(line, "send failed") ||
+	    mpss_str_contains_bounded(line, "rejected") ||
+	    mpss_str_contains_bounded(line, "session timeout") ||
+	    mpss_str_contains_bounded(line, "unserved path")) {
+		return true;
+	}
+	/* Client errors: always emit non-9 errors; rate-limit benign ELF probe abort err 9 */
+	if (mpss_str_contains_bounded(line, "client error ")) {
+		if (!mpss_str_contains_bounded(line, "client error 9 ")) {
+			return true;
+		}
+		if (f->err9_logged < 1U) {
+			f->err9_logged++;
+			return true;
+		}
+		f->suppressed++;
+		return false;
+	}
+	/* Benign optional-file probes (rf_static / mcfg.tmp / mbn_hw.dig) */
+	if (mpss_str_contains_bounded(line, "-> not found")) {
+		if (f->notfound_logged < 1U) {
+			f->notfound_logged++;
+			return true;
+		}
+		f->suppressed++;
+		return false;
+	}
+	/* Routine RRQ / WRQ / WRQ done / UNLINK success chatter */
+	if (mpss_str_contains_bounded(line, "mpss-tftp: RRQ \"") ||
+	    mpss_str_contains_bounded(line, "mpss-tftp: WRQ \"") ||
+	    mpss_str_contains_bounded(line, "mpss-tftp: WRQ done \"") ||
+	    mpss_str_contains_bounded(line, "mpss-tftp: UNLINK \"")) {
+		if (f->routine_logged < 2U) {
+			f->routine_logged++;
+			return true;
+		}
+		f->suppressed++;
+		return false;
+	}
+	/* Fail-open for any future/unclassified diagnostic line */
+	return true;
 }
 
 /* ==========================================================================================
@@ -10918,6 +11019,8 @@ struct mpss_m1_ctx {
 	struct mpss_proxy_tracker proxy_tr;
 	struct mpss_ssr_tracker  ssr_tr;
 	struct mpss_tftp_guard   tftp_guard;
+	struct mpss_tftp_log_filter tftp_log_flt;
+	uint32_t                 last_wda_qmap_ver;
 	struct mpss_gl_tx_starve_guard gl_starve;
 	bool                     efs_fsg_ro_locked;
 	bool                     last_dark_backoff;
@@ -11182,6 +11285,18 @@ static void
 m1_cb_log(__unused void *arg, const char *line)
 {
 	if (line != NULL) {
+		say("%s", line);
+	}
+}
+
+static void
+m1_cb_tftp_log(void *arg, const char *line)
+{
+	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)arg;
+	if (line == NULL) {
+		return;
+	}
+	if (ctx == NULL || mpss_tftp_log_should_emit(&ctx->tftp_log_flt, line)) {
 		say("%s", line);
 	}
 }
@@ -11628,7 +11743,12 @@ m1_ipa_sync_pdp_state(struct mpss_m1_ctx *ctx)
 	uint32_t want_qmap = __atomic_exchange_n(&mpss_ipa_want_qmap_ver, 0U, __ATOMIC_ACQ_REL);
 	if (want_qmap == 1U || want_qmap == 4U || want_qmap == 5U) {
 		int qrc = hakios_ipa_set_qmap_mode((enum hakios_qmap_mode)want_qmap, false, false);
-		say("mpss-ipa:  WDA QMAP sync -> v%u (rc=%d)\n", want_qmap, qrc);
+		if (qrc != 0 || want_qmap != ctx->last_wda_qmap_ver) {
+			if (qrc == 0) {
+				ctx->last_wda_qmap_ver = want_qmap;
+			}
+			say("mpss-ipa:  WDA QMAP sync -> v%u (rc=%d)\n", want_qmap, qrc);
+		}
 	}
 	uint32_t blocked = 0U;
 	if (ctx->bb_bridge_active) {
@@ -11926,8 +12046,10 @@ mpss_m1_ipa_check_smp2p_in(struct mpss_m1_ctx *ctx, const struct mpss_smp2p_item
 	    ctx->ipa_smp2p_ready_fired, &fire_clk, &clk_asserted, &fire_ready);
 	ctx->ipa_smp2p_in_seen = true;
 	ctx->ipa_smp2p_in_val = cur;
-	say("mpss-ipa:  SMP2P ipa in=0x%x (clk_qry=%u ready=%u)\n",
-	    cur, clk_asserted ? 1U : 0U, (cur & (1U << 1)) ? 1U : 0U);
+	if (cur != 0U || fire_clk || fire_ready) {
+		say("mpss-ipa:  SMP2P ipa in=0x%x (clk_qry=%u ready=%u)\n",
+		    cur, clk_asserted ? 1U : 0U, (cur & (1U << 1)) ? 1U : 0U);
+	}
 	if (fire_clk) {
 		hakios_ipa_on_smp2p_clock_query(clk_asserted);
 	}
@@ -13060,52 +13182,71 @@ mpss_ims_handle_rx(struct mpss_m1_ctx *ctx, bool is_imsa, uint32_t src_node, uin
 		return;
 	}
 
+	/*
+	 * Wave 22: Suppress routine OK intermediate IMS quiesce step chatter; mpss_ims_log_done()
+	 * reports the full before->after summary (required by verify_mpss_live.py). Always emit
+	 * any non-zero error, skip-unavail, or TLV fallback step for full failure forensics.
+	 */
 	switch (prev_phase) {
 	case MPSS_IMS_P_IMSS_BIND:
-		say("mpss-ims%s:  imss bind(sub=%u) %s (res=%u err=%u serr=%d)\n",
-		    sub_tag, st->sub_type,
-		    st->imss_bound ? "OK" : (st->skipped_unavail ? "SKIP" : "ERR"),
-		    (unsigned)res, (unsigned)err, serr);
+		if (!st->imss_bound || res != 0U || err != 0U) {
+			say("mpss-ims%s:  imss bind(sub=%u) %s (res=%u err=%u serr=%d)\n",
+			    sub_tag, st->sub_type,
+			    st->imss_bound ? "OK" : (st->skipped_unavail ? "SKIP" : "ERR"),
+			    (unsigned)res, (unsigned)err, serr);
+		}
 		break;
 	case MPSS_IMS_P_IMSS_PRE_GET:
-		say("mpss-ims%s:  imss get(before) res=%u err=%u serr=%d volte=%d ims_en=%d vt=%d wfc=%d sms=%d\n",
-		    sub_tag, (unsigned)st->imss_before.res, (unsigned)st->imss_before.err,
-		    st->imss_before.settings_err, (int)st->imss_before.volte,
-		    (int)st->imss_before.ims_en, (int)st->imss_before.vt,
-		    (int)st->imss_before.wfc, (int)st->imss_before.sms);
+		if (st->imss_before.res != 0U || st->imss_before.err != 0U) {
+			say("mpss-ims%s:  imss get(before) res=%u err=%u serr=%d volte=%d ims_en=%d vt=%d wfc=%d sms=%d\n",
+			    sub_tag, (unsigned)st->imss_before.res, (unsigned)st->imss_before.err,
+			    st->imss_before.settings_err, (int)st->imss_before.volte,
+			    (int)st->imss_before.ims_en, (int)st->imss_before.vt,
+			    (int)st->imss_before.wfc, (int)st->imss_before.sms);
+		}
 		break;
 	case MPSS_IMS_P_IMSA_BIND:
-		say("mpss-ims%s:  imsa bind(sub=%u) %s (res=%u err=%u)\n",
-		    sub_tag, st->sub_type, st->imsa_bound ? "OK" : "SKIP", (unsigned)res, (unsigned)err);
+		if (!st->imsa_bound || res != 0U || err != 0U) {
+			say("mpss-ims%s:  imsa bind(sub=%u) %s (res=%u err=%u)\n",
+			    sub_tag, st->sub_type, st->imsa_bound ? "OK" : "SKIP", (unsigned)res, (unsigned)err);
+		}
 		break;
 	case MPSS_IMS_P_IMSA_PRE_SVC:
-		say("mpss-ims%s:  imsa(before) reg=%d tech=%d errc=%u svc(v=%d/t=%d sms=%d/t=%d vt=%d)\n",
-		    sub_tag, st->imsa_before.reg_state, st->imsa_before.reg_tech,
-		    (unsigned)st->imsa_before.reg_err_code,
-		    st->imsa_before.voice_st, st->imsa_before.voice_tech,
-		    st->imsa_before.sms_st, st->imsa_before.sms_tech,
-		    st->imsa_before.vt_st);
+		if (st->imsa_before.reg_err_code != 0U) {
+			say("mpss-ims%s:  imsa(before) reg=%d tech=%d errc=%u svc(v=%d/t=%d sms=%d/t=%d vt=%d)\n",
+			    sub_tag, st->imsa_before.reg_state, st->imsa_before.reg_tech,
+			    (unsigned)st->imsa_before.reg_err_code,
+			    st->imsa_before.voice_st, st->imsa_before.voice_tech,
+			    st->imsa_before.sms_st, st->imsa_before.sms_tech,
+			    st->imsa_before.vt_st);
+		}
 		break;
 	case MPSS_IMS_P_IMSS_SET:
-		say("mpss-ims%s:  imss set(0x008F volte=1 ims_en=0%s) %s (res=%u err=%u serr=%d%s)\n",
-		    sub_tag, sent_sms_off ? " sms=0" : "",
-		    st->set_done ? "OK" : "ERR", (unsigned)res, (unsigned)err, serr,
-		    (sent_sms_off && st->sms_tlv_fallback) ? " -> fallback_2tlv" : "");
+		if (!st->set_done || res != 0U || err != 0U || (sent_sms_off && st->sms_tlv_fallback)) {
+			say("mpss-ims%s:  imss set(0x008F volte=1 ims_en=0%s) %s (res=%u err=%u serr=%d%s)\n",
+			    sub_tag, sent_sms_off ? " sms=0" : "",
+			    st->set_done ? "OK" : "ERR", (unsigned)res, (unsigned)err, serr,
+			    (sent_sms_off && st->sms_tlv_fallback) ? " -> fallback_2tlv" : "");
+		}
 		break;
 	case MPSS_IMS_P_IMSS_POST_GET:
-		say("mpss-ims%s:  imss get(after) res=%u err=%u serr=%d volte=%d ims_en=%d vt=%d wfc=%d sms=%d\n",
-		    sub_tag, (unsigned)st->imss_after.res, (unsigned)st->imss_after.err,
-		    st->imss_after.settings_err, (int)st->imss_after.volte,
-		    (int)st->imss_after.ims_en, (int)st->imss_after.vt,
-		    (int)st->imss_after.wfc, (int)st->imss_after.sms);
+		if (st->imss_after.res != 0U || st->imss_after.err != 0U) {
+			say("mpss-ims%s:  imss get(after) res=%u err=%u serr=%d volte=%d ims_en=%d vt=%d wfc=%d sms=%d\n",
+			    sub_tag, (unsigned)st->imss_after.res, (unsigned)st->imss_after.err,
+			    st->imss_after.settings_err, (int)st->imss_after.volte,
+			    (int)st->imss_after.ims_en, (int)st->imss_after.vt,
+			    (int)st->imss_after.wfc, (int)st->imss_after.sms);
+		}
 		break;
 	case MPSS_IMS_P_IMSA_POST_SVC:
-		say("mpss-ims%s:  imsa(after) reg=%d tech=%d errc=%u svc(v=%d/t=%d sms=%d/t=%d vt=%d)\n",
-		    sub_tag, st->imsa_after.reg_state, st->imsa_after.reg_tech,
-		    (unsigned)st->imsa_after.reg_err_code,
-		    st->imsa_after.voice_st, st->imsa_after.voice_tech,
-		    st->imsa_after.sms_st, st->imsa_after.sms_tech,
-		    st->imsa_after.vt_st);
+		if (st->imsa_after.reg_err_code != 0U) {
+			say("mpss-ims%s:  imsa(after) reg=%d tech=%d errc=%u svc(v=%d/t=%d sms=%d/t=%d vt=%d)\n",
+			    sub_tag, st->imsa_after.reg_state, st->imsa_after.reg_tech,
+			    (unsigned)st->imsa_after.reg_err_code,
+			    st->imsa_after.voice_st, st->imsa_after.voice_tech,
+			    st->imsa_after.sms_st, st->imsa_after.sms_tech,
+			    st->imsa_after.vt_st);
+		}
 		break;
 	default:
 		(void)parsed;
@@ -13318,13 +13459,7 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 		uint32_t svc = ctrl.w[0], inst = ctrl.w[1], node = ctrl.w[2], port = ctrl.w[3];
 		uint32_t ver = inst & 0xFFU, idx = inst >> 8;
 		q->svcs++;
-		if (q->svcs <= 28U || svc == QMI_SVC_DMS || svc == QMI_SVC_UIM || svc == QMI_SVC_NAS ||
-		    svc == QMI_SVC_EFS || svc == QMI_SVC_IPA || svc == QMI_SVC_SERVREG || svc == QMI_SVC_SSCTL ||
-		    svc == QMI_SVC_DPM_M4 || svc == QMI_SVC_WDA_M4 || svc == QMI_SVC_WDS_M4 ||
-		    svc == RW_GPS_QRTR_SVC_LOC || svc == QMI_SVC_IMSS || svc == QMI_SVC_IMSA) {
-			say("mpss-m1:   QRTR NEW_SERVER svc=%u v%u.%u @ node %u port %u\n",
-			    svc, ver, idx, node, port);
-		}
+		/* Wave 22: Per-service QRTR NEW_SERVER spam omitted; core/tftp/ipa summary + M3 ready report readiness. */
 		redwood_gps_on_qrtr_server(svc, inst, node, port);
 		if (svc == QMI_SVC_DMS && !q->dms_found) {
 			q->dms_found = true;
@@ -13379,7 +13514,6 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 			ctx->ipa_mpss_found = true;
 			ctx->ipa_mpss_node = node;
 			ctx->ipa_mpss_port = port;
-			say("mpss-ipa:  MPSS QMI IPA server online (svc=49 v%u.%u @ %u:%u)\n", ver, idx, node, port);
 			hakios_ipa_on_mpss_qmi_server(node, port, true);
 		}
 		if (mpss_m2_bb_should_forward_server(ctx->bb_bridge_active, node)) {
@@ -13905,7 +14039,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			.send = m1_cb_tftp_tx,
 			.ro_read = m1_cb_tftp_ro_read,
 			.now_ms = m1_cb_now_ms,
-			.log = m1_cb_log,
+			.log = m1_cb_tftp_log,
 		};
 		struct mpss_m1_dhms_ops dops = {
 			.ctx = ctx,
@@ -14059,6 +14193,8 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs, false);
 		mpss_gl_tx_starve_reset_session(&ctx->gl_starve);
 		hakios_tftp_reset_sessions(&ctx->tftp);
+		mpss_tftp_log_filter_reset(&ctx->tftp_log_flt);
+		ctx->last_wda_qmap_ver = 0U;
 
 		/* Record previous SMP2P RESTART_DONE polarity before restart so stale FATAL/READY bits are ignored */
 		if (attempt > 0U) {
@@ -14978,6 +15114,8 @@ attempt_teardown:
 		gl_cleanup(&ctx->gl);
 		mpss_gl_tx_starve_reset_session(&ctx->gl_starve);
 		hakios_tftp_reset_sessions(&ctx->tftp);
+		mpss_tftp_log_filter_reset(&ctx->tftp_log_flt);
+		ctx->last_wda_qmap_ver = 0U;
 		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs, crashed || fatal || ssreq_restart);
 
 		if (mod_loaded) {

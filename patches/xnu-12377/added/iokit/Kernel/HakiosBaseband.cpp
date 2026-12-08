@@ -33,6 +33,7 @@ extern "C" {
 #else
 #include "../../bsd/sys/hakios_bb_bridge.h"
 #endif
+extern bool hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_t local_err);
 }
 
 #include <IOKit/IODeviceTreeSupport.h>
@@ -56,6 +57,7 @@ extern "C" {
 #include <stdint.h>
 #include <string.h>
 #include "../../bsd/sys/hakios_bb_bridge.h"
+extern "C" bool hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_t local_err);
 #endif
 
 #define HAKIOS_BB_CH_QUEUE_CAP          1024U
@@ -68,6 +70,62 @@ extern "C" {
 #define HAKIOS_BB_MAX_FLOWS             16U
 #define HAKIOS_BB_MAX_PDP_UNITS         8U
 #define HAKIOS_BB_RECENT_QMI_CAP        16U
+#define HAKIOS_BB_DEDUP_QMI_ERR_CAP     16U
+#define HAKIOS_BB_DEDUP_QMI_UNSUPP_CAP  12U
+#define HAKIOS_BB_DEDUP_WMS_PROBE_CAP   8U
+#define HAKIOS_BB_DEDUP_QMI_MS_CAP      12U
+
+/* Wave 22: Lock-free atomic serial-log tuple deduplicator (zero heap alloc, SSR-resettable) */
+static inline bool
+bb_log_dedup_try(uint64_t *slots, uint32_t cap, uint64_t raw_key)
+{
+	if (slots == nullptr || cap == 0U) {
+		return false;
+	}
+	const uint64_t key = raw_key | (1ULL << 63);
+	for (uint32_t i = 0U; i < cap; i++) {
+		uint64_t cur = __atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
+		if (cur == key) {
+			return false;
+		}
+		if (cur == 0ULL) {
+			uint64_t expected = 0ULL;
+			if (__atomic_compare_exchange_n(&slots[i], &expected, key,
+			    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				return true;
+			}
+			if (expected == key) {
+				return false;
+			}
+		}
+	}
+	return false;
+}
+
+static inline void
+bb_log_dedup_reset(uint64_t *slots, uint32_t cap)
+{
+	if (slots == nullptr) {
+		return;
+	}
+	for (uint32_t i = 0U; i < cap; i++) {
+		__atomic_store_n(&slots[i], 0ULL, __ATOMIC_RELEASE);
+	}
+}
+
+#ifdef HAKIOS_BB_HOST_LOGIC_ONLY
+extern "C" bool
+hakios_bb_host_dedup_try(uint64_t *slots, uint32_t cap, uint64_t raw_key)
+{
+	return bb_log_dedup_try(slots, cap, raw_key);
+}
+
+extern "C" void
+hakios_bb_host_dedup_reset(uint64_t *slots, uint32_t cap)
+{
+	bb_log_dedup_reset(slots, cap);
+}
+#endif
 
 /* Privacy-safe recent QMI metadata ring (zero payload bytes, zero PII) */
 struct bb_recent_qmi_entry {
@@ -915,6 +973,7 @@ struct hakios_bb_runtime {
 	uint32_t                      log_qmi_err;
 	uint32_t                      log_qmi_unsupp;
 	uint32_t                      log_wms_err;
+	uint32_t                      log_wms_probe;
 	uint32_t                      log_qmi_ms;
 	uint32_t                      log_ims_wms_ms;
 	uint32_t                      log_nas_ims_pref;
@@ -926,6 +985,10 @@ struct hakios_bb_runtime {
 	uint32_t                      log_bb_reset;
 	uint32_t                      log_pdp_block;
 	uint32_t                      log_ctl_sync;
+	uint64_t                      dedup_qmi_err[HAKIOS_BB_DEDUP_QMI_ERR_CAP];
+	uint64_t                      dedup_qmi_unsupp[HAKIOS_BB_DEDUP_QMI_UNSUPP_CAP];
+	uint64_t                      dedup_wms_probe[HAKIOS_BB_DEDUP_WMS_PROBE_CAP];
+	uint64_t                      dedup_qmi_ms[HAKIOS_BB_DEDUP_QMI_MS_CAP];
 	bb_recent_qmi_ring            recent_qmi;
 	bb_dsds_guard                 dsds;
 	bb_wake_obs                   wake_obs;
@@ -1366,20 +1429,35 @@ bb_log_qmux_event(const struct hakios_bb_qmux_result &r)
 	}
 	if (r.evt_has_err != 0U) {
 		if (r.service == HAKIOS_BB_SVC_WMS) {
-			if (__atomic_fetch_add(&g_bb->log_wms_err, 1U, __ATOMIC_RELAXED) < 16U) {
+			if (hakios_bb_qmux_wms_err_is_benign_probe(r.evt_msg_id, r.evt_qmi_err, r.evt_local_err)) {
+				uint64_t pkey = ((uint64_t)r.evt_msg_id << 16) | (uint64_t)r.evt_qmi_err;
+				if (bb_log_dedup_try(g_bb->dedup_wms_probe, HAKIOS_BB_DEDUP_WMS_PROBE_CAP, pkey) &&
+				    __atomic_fetch_add(&g_bb->log_wms_probe, 1U, __ATOMIC_RELAXED) < 4U) {
+					IOLog("HakiosBaseband: wms probe cid=%u msg=0x%04x err=0x%04x (expected)\n",
+					    (unsigned)r.cid, (unsigned)r.evt_msg_id, (unsigned)r.evt_qmi_err);
+				}
+			} else if (__atomic_fetch_add(&g_bb->log_wms_err, 1U, __ATOMIC_RELAXED) < 16U) {
 				IOLog("HakiosBaseband: wms err cid=%u msg=0x%04x err=0x%04x local=%u\n",
 				    (unsigned)r.cid, (unsigned)r.evt_msg_id, (unsigned)r.evt_qmi_err,
 				    (unsigned)r.evt_local_err);
 			}
 		} else if (r.evt_qmi_err == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED) {
-			if (__atomic_fetch_add(&g_bb->log_qmi_unsupp, 1U, __ATOMIC_RELAXED) < 24U) {
+			uint64_t ukey = ((uint64_t)r.service << 24) | ((uint64_t)r.evt_msg_id << 8) |
+			    (uint64_t)r.evt_local_err;
+			if (bb_log_dedup_try(g_bb->dedup_qmi_unsupp, HAKIOS_BB_DEDUP_QMI_UNSUPP_CAP, ukey) &&
+			    __atomic_fetch_add(&g_bb->log_qmi_unsupp, 1U, __ATOMIC_RELAXED) < 12U) {
 				IOLog("HakiosBaseband: qmi unsupp svc=0x%02x cid=%u msg=0x%04x local=%u\n",
 				    (unsigned)r.service, (unsigned)r.cid, (unsigned)r.evt_msg_id,
 				    (unsigned)r.evt_local_err);
 			}
-		} else if (__atomic_fetch_add(&g_bb->log_qmi_err, 1U, __ATOMIC_RELAXED) < 32U) {
-			IOLog("HakiosBaseband: qmi err svc=0x%02x msg=0x%04x err=0x%04x\n",
-			    (unsigned)r.service, (unsigned)r.evt_msg_id, (unsigned)r.evt_qmi_err);
+		} else {
+			uint64_t ekey = ((uint64_t)r.service << 32) | ((uint64_t)r.evt_msg_id << 16) |
+			    (uint64_t)r.evt_qmi_err;
+			if (bb_log_dedup_try(g_bb->dedup_qmi_err, HAKIOS_BB_DEDUP_QMI_ERR_CAP, ekey) &&
+			    __atomic_fetch_add(&g_bb->log_qmi_err, 1U, __ATOMIC_RELAXED) < 12U) {
+				IOLog("HakiosBaseband: qmi err svc=0x%02x msg=0x%04x err=0x%04x\n",
+				    (unsigned)r.service, (unsigned)r.evt_msg_id, (unsigned)r.evt_qmi_err);
+			}
 		}
 	}
 	if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_00A1_RSP) {
@@ -1409,26 +1487,39 @@ bb_log_qmux_event(const struct hakios_bb_qmux_result &r)
 				    (unsigned)r.evt_ms_b, (unsigned)r.evt_ms_a);
 			}
 		}
-	} else if (r.evt_ms_kind != (uint8_t)HAKIOS_BB_MS_NONE &&
-	    __atomic_fetch_add(&g_bb->log_qmi_ms, 1U, __ATOMIC_RELAXED) < 16U) {
-		switch (r.evt_ms_kind) {
-		case HAKIOS_BB_MS_WDS_BIND_MUX:
-			IOLog("HakiosBaseband: ms wds_a2 mux=%u err=0x%x\n",
-			    (unsigned)r.evt_ms_a, (unsigned)r.evt_qmi_err);
-			break;
-		case HAKIOS_BB_MS_WDS_START_NET:
-			IOLog("HakiosBaseband: ms wds_20 mux=%u ip=%u err=0x%x\n",
-			    (unsigned)r.evt_ms_a, (unsigned)r.evt_ms_b, (unsigned)r.evt_qmi_err);
-			break;
-		case HAKIOS_BB_MS_BSP_ACT_IND:
-			IOLog("HakiosBaseband: ms bsp_b00c id=0x%x/0x%x\n",
-			    (unsigned)r.evt_ms_a, (unsigned)r.evt_ms_b);
-			break;
-		case HAKIOS_BB_MS_DMS_SET_OP_MODE:
-			IOLog("HakiosBaseband: ms dms_op mode=%u\n", (unsigned)r.evt_ms_a);
-			break;
-		default:
-			break;
+	} else if (r.evt_ms_kind != (uint8_t)HAKIOS_BB_MS_NONE) {
+		bool emit_ms = true;
+		if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_BSP_ACT_IND) {
+			/* Only log initial empty or final complete dual-slot capture to avoid bit-flip chatter */
+			emit_ms = ((r.evt_ms_a == 0U && r.evt_ms_b == 0U) ||
+			    (r.evt_ms_a == 0x3U && r.evt_ms_b == 0x3U));
+		}
+		if (emit_ms) {
+			uint64_t mkey = ((uint64_t)r.evt_ms_kind << 32) | ((uint64_t)r.evt_ms_a << 24) |
+			    ((uint64_t)r.evt_ms_b << 16) | (uint64_t)r.evt_qmi_err;
+			bool allow_ms = (r.evt_qmi_err != 0U) ||
+			    bb_log_dedup_try(g_bb->dedup_qmi_ms, HAKIOS_BB_DEDUP_QMI_MS_CAP, mkey);
+			if (allow_ms && __atomic_fetch_add(&g_bb->log_qmi_ms, 1U, __ATOMIC_RELAXED) < 12U) {
+				switch (r.evt_ms_kind) {
+				case HAKIOS_BB_MS_WDS_BIND_MUX:
+					IOLog("HakiosBaseband: ms wds_a2 mux=%u err=0x%x\n",
+					    (unsigned)r.evt_ms_a, (unsigned)r.evt_qmi_err);
+					break;
+				case HAKIOS_BB_MS_WDS_START_NET:
+					IOLog("HakiosBaseband: ms wds_20 mux=%u ip=%u err=0x%x\n",
+					    (unsigned)r.evt_ms_a, (unsigned)r.evt_ms_b, (unsigned)r.evt_qmi_err);
+					break;
+				case HAKIOS_BB_MS_BSP_ACT_IND:
+					IOLog("HakiosBaseband: ms bsp_b00c id=0x%x/0x%x\n",
+					    (unsigned)r.evt_ms_a, (unsigned)r.evt_ms_b);
+					break;
+				case HAKIOS_BB_MS_DMS_SET_OP_MODE:
+					IOLog("HakiosBaseband: ms dms_op mode=%u\n", (unsigned)r.evt_ms_a);
+					break;
+				default:
+					break;
+				}
+			}
 		}
 	}
 }
@@ -1485,7 +1576,8 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 		IOLockUnlock(g_bb->lock);
 
 		if (host_ctl_sync && r.action == HAKIOS_BB_ACT_TO_HOST &&
-		    __atomic_fetch_add(&g_bb->log_ctl_sync, 1U, __ATOMIC_RELAXED) < 16U) {
+		    (prev_blk_mask != 0U ||
+		     __atomic_fetch_add(&g_bb->log_ctl_sync, 1U, __ATOMIC_RELAXED) < 1U)) {
 			IOLog("HakiosBaseband: host CTL_SYNC ch=%u cleared pdp_blocked_mask (was 0x%x)\n",
 			    (unsigned)qch, (unsigned)prev_blk_mask);
 		}
@@ -1557,7 +1649,7 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 			bb_notify_tx_wake_unlocked();
 		}
 		if (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX1) {
-			if (__atomic_fetch_add(&g_bb->stat_qmux1_tx, 1U, __ATOMIC_RELAXED) < 16U) {
+			if (__atomic_fetch_add(&g_bb->stat_qmux1_tx, 1U, __ATOMIC_RELAXED) < 2U) {
 				uint8_t svc = 0xFFU;
 				uint16_t msgid = 0xFFFFU;
 				bb_qmux_peek_hdr(data, len, &svc, &msgid);
@@ -1575,7 +1667,7 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 				}
 			}
 		} else if (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX2) {
-			if (__atomic_fetch_add(&g_bb->stat_qmux2_tx, 1U, __ATOMIC_RELAXED) < 8U) {
+			if (__atomic_fetch_add(&g_bb->stat_qmux2_tx, 1U, __ATOMIC_RELAXED) < 1U) {
 				uint8_t svc = 0xFFU;
 				uint16_t msgid = 0xFFFFU;
 				bb_qmux_peek_hdr(data, len, &svc, &msgid);
@@ -1717,7 +1809,8 @@ AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		bb_publish_bootstage(next_stage, true);
 	}
 	if (selector == HAKIOS_BB_SEL_SELF_IDENTIFY &&
-	    __atomic_fetch_add(&g_bb->log_bb_ident, 1U, __ATOMIC_RELAXED) < 4U) {
+	    (rc != kIOReturnSuccess ||
+	     __atomic_fetch_add(&g_bb->log_bb_ident, 1U, __ATOMIC_RELAXED) < 1U)) {
 		char cname[64];
 		size_t clen = 0U;
 		if (args->structureInput != nullptr && args->structureInputSize > 0U) {
@@ -1762,7 +1855,9 @@ AppleBaseband::newUserClient(task_t task, void *security, UInt32 type,
     OSDictionary *props, IOUserClient **out)
 {
 	IOReturn rc = bb_open_client<AppleBasebandUserClient>(this, task, security, type, props, out);
-	if (g_bb != nullptr && __atomic_fetch_add(&g_bb->log_bb_uc, 1U, __ATOMIC_RELAXED) < 4U) {
+	if (g_bb != nullptr &&
+	    (rc != kIOReturnSuccess ||
+	     __atomic_fetch_add(&g_bb->log_bb_uc, 1U, __ATOMIC_RELAXED) < 1U)) {
 		char pname[32];
 		bb_copy_proc_name(pname, sizeof(pname));
 		IOLog("HakiosBaseband: AppleBaseband::newUserClient proc=%s[%d] type=%u rc=0x%x\n",
@@ -2452,14 +2547,7 @@ AppleBasebandPCIInterface::newUserClient(task_t task, void *security, UInt32 typ
 	*out = client;
 	if (g_bb != nullptr && fChannel < 32U) {
 		uint32_t bit = (1U << fChannel);
-		if ((__atomic_fetch_or(&g_bb->log_iface_uc_mask, bit, __ATOMIC_RELAXED) & bit) == 0U) {
-			const struct hakios_bb_channel_desc *d = hakios_bb_channel_info(fChannel);
-			char pname[32];
-			bb_copy_proc_name(pname, sizeof(pname));
-			IOLog("HakiosBaseband: PCIInterface::newUserClient proto=%s ch=%u proc=%s[%d] type=%u\n",
-			    (d != nullptr && d->protocol != nullptr) ? d->protocol : "?",
-			    (unsigned)fChannel, pname, proc_selfpid(), (unsigned)type);
-		}
+		(void)__atomic_fetch_or(&g_bb->log_iface_uc_mask, bit, __ATOMIC_RELAXED);
 	}
 	return kIOReturnSuccess;
 }
@@ -2672,8 +2760,10 @@ AppleIPAppenderUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 		}
 		uint32_t idx = (uint32_t)args->scalarInput[0];
 		bool block = (args->scalarInput[1] != 0ULL);
+		uint32_t prev_mask = 0U;
 		uint32_t new_mask = 0U;
 		IOLockLock(g_bb->lock);
+		prev_mask = g_bb->appender.pdp_blocked_mask;
 		if (block) {
 			g_bb->appender.pdp_blocked_mask |= (1U << idx);
 		} else {
@@ -2681,7 +2771,8 @@ AppleIPAppenderUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 		}
 		new_mask = g_bb->appender.pdp_blocked_mask;
 		IOLockUnlock(g_bb->lock);
-		if (__atomic_fetch_add(&g_bb->log_pdp_block, 1U, __ATOMIC_RELAXED) < 32U) {
+		if (new_mask != prev_mask &&
+		    __atomic_fetch_add(&g_bb->log_pdp_block, 1U, __ATOMIC_RELAXED) < 8U) {
 			char pname[32];
 			bb_copy_proc_name(pname, sizeof(pname));
 			IOLog("HakiosBaseband: AppleIPAppender sel=16 blockPDPTraffic pdp=%u blk=%u mask=0x%x proc=%s[%d]\n",
@@ -3369,7 +3460,7 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 			    (unsigned)r.cid, (unsigned)ndad);
 		}
 		if (hchs[0] == (uint32_t)HAKIOS_BB_CH_QMUX1) {
-			if (__atomic_fetch_add(&g_bb->stat_qmux1_rx, 1U, __ATOMIC_RELAXED) < 16U) {
+			if (__atomic_fetch_add(&g_bb->stat_qmux1_rx, 1U, __ATOMIC_RELAXED) < 2U) {
 				const uint8_t *sb = static_cast<const uint8_t *>(sdu);
 				uint16_t msgid = (len >= 5U)
 				    ? (uint16_t)((uint16_t)sb[3] | ((uint16_t)sb[4] << 8)) : 0xFFFFU;
@@ -3378,7 +3469,7 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 				    (unsigned)r.service, (unsigned)msgid, (unsigned)nhost);
 			}
 		} else if (hchs[0] == (uint32_t)HAKIOS_BB_CH_QMUX2) {
-			if (__atomic_fetch_add(&g_bb->stat_qmux2_rx, 1U, __ATOMIC_RELAXED) < 8U) {
+			if (__atomic_fetch_add(&g_bb->stat_qmux2_rx, 1U, __ATOMIC_RELAXED) < 1U) {
 				const uint8_t *sb = static_cast<const uint8_t *>(sdu);
 				uint16_t msgid = (len >= 5U)
 				    ? (uint16_t)((uint16_t)sb[3] | ((uint16_t)sb[4] << 8)) : 0xFFFFU;
@@ -3613,6 +3704,7 @@ hakios_bb_bridge_ssr_notify(void)
 	__atomic_store_n(&g_bb->log_qmi_err, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_qmi_unsupp, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_wms_err, 0U, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_bb->log_wms_probe, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_qmi_ms, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_ims_wms_ms, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_nas_ims_pref, 0U, __ATOMIC_RELAXED);
@@ -3624,6 +3716,10 @@ hakios_bb_bridge_ssr_notify(void)
 	__atomic_store_n(&g_bb->log_bb_reset, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_pdp_block, 0U, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_bb->log_ctl_sync, 0U, __ATOMIC_RELAXED);
+	bb_log_dedup_reset(g_bb->dedup_qmi_err, HAKIOS_BB_DEDUP_QMI_ERR_CAP);
+	bb_log_dedup_reset(g_bb->dedup_qmi_unsupp, HAKIOS_BB_DEDUP_QMI_UNSUPP_CAP);
+	bb_log_dedup_reset(g_bb->dedup_wms_probe, HAKIOS_BB_DEDUP_WMS_PROBE_CAP);
+	bb_log_dedup_reset(g_bb->dedup_qmi_ms, HAKIOS_BB_DEDUP_QMI_MS_CAP);
 	IOLockUnlock(g_bb->lock);
 
 	/* Bounded drain of stale pre-SSR txq frames (IOFreeData strictly outside g_bb->lock) */
