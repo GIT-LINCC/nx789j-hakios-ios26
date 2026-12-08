@@ -267,6 +267,7 @@ def test_static_redlines():
         "180u",
         "152u",
         "ready ? 0 : -1",
+        "O_CLOEXEC | O_NOFOLLOW",
     ):
         assert tok in bt_tool_code, f"missing {tok} in bluetool_nx789j.c"
 
@@ -1585,6 +1586,34 @@ int main(void) {
         bluetool_bt_audio_route_step(&w16_fsm, &w16_zero_links, BT_AUDIO_ROUTE_BT_A2DP, &w16_ap, &w16_tgt);
         assert(w16_ap && w16_tgt == BT_AUDIO_ROUTE_SPEAKER);
         printf("[PASS] Wave-16 BT 5.4 LE Enh Conn v2, dual-SCO codec isolation, multi-disconn burst & 0-link route exit verified\n");
+
+        /* 17f. Wave-19 BlueTool <-> RedwoodAudio cross-component sync & VoLTE RECEIVER protection:
+         *  (a) Fresh FSM (active_bt_route=0) seeing kernel already at BT_HFP (set by audio_plugin.c 100 ms poll)
+         *      MUST adopt BT_HFP and immediately restore SPEAKER when BT disconnects (0 dangling mute!).
+         *  (b) Fresh FSM seeing dangling BT_A2DP with acl=1 MUST adopt BT_A2DP and exit after 3-tick debounce.
+         *  (c) When VoLTE call already switched kernel to RECEIVER while BT drops, BlueTool MUST adopt RECEIVER
+         *      and NEVER clobber it back to stale saved_local_route==SPEAKER! */
+        struct bt_route_fsm w19_fsm;
+        memset(&w19_fsm, 0, sizeof(w19_fsm));
+        w19_fsm.saved_local_route = BT_AUDIO_ROUTE_SPEAKER;
+        bluetool_bt_audio_route_step(&w19_fsm, &w16_zero_links, BT_AUDIO_ROUTE_BT_HFP, &w16_ap, &w16_tgt);
+        assert(w16_ap && w16_tgt == BT_AUDIO_ROUTE_SPEAKER && w19_fsm.active_bt_route == 0u);
+
+        memset(&w19_fsm, 0, sizeof(w19_fsm));
+        bluetool_bt_audio_route_step(&w19_fsm, &w16_acl_idle, BT_AUDIO_ROUTE_BT_A2DP, &w16_ap, &w16_tgt);
+        assert(!w16_ap && w19_fsm.active_bt_route == BT_AUDIO_ROUTE_BT_A2DP);
+        bluetool_bt_audio_route_step(&w19_fsm, &w16_acl_idle, BT_AUDIO_ROUTE_BT_A2DP, &w16_ap, &w16_tgt);
+        assert(!w16_ap);
+        bluetool_bt_audio_route_step(&w19_fsm, &w16_acl_idle, BT_AUDIO_ROUTE_BT_A2DP, &w16_ap, &w16_tgt);
+        assert(w16_ap && w16_tgt == BT_AUDIO_ROUTE_SPEAKER && w19_fsm.active_bt_route == 0u);
+
+        memset(&w19_fsm, 0, sizeof(w19_fsm));
+        bluetool_bt_audio_route_step(&w19_fsm, &w16_a2dp, BT_AUDIO_ROUTE_SPEAKER, &w16_ap, &w16_tgt);
+        assert(w16_ap && w16_tgt == BT_AUDIO_ROUTE_BT_A2DP && w19_fsm.saved_local_route == BT_AUDIO_ROUTE_SPEAKER);
+        /* Incoming VoLTE answered on RECEIVER while BT disconnects -> MUST NOT overwrite RECEIVER to SPEAKER! */
+        bluetool_bt_audio_route_step(&w19_fsm, &w16_zero_links, BT_AUDIO_ROUTE_RECEIVER, &w16_ap, &w16_tgt);
+        assert(!w16_ap && w19_fsm.active_bt_route == 0u && w19_fsm.saved_local_route == BT_AUDIO_ROUTE_RECEIVER);
+        printf("[PASS] Wave-19 BlueTool cross-component dangling-BT adoption & VoLTE RECEIVER anti-clobber verified\n");
     }
 
     printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, RF-NVM, A2DP/HFP router & Stage 3 VSC/BlueTool (ASan+UBSan clean)\n");

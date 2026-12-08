@@ -252,6 +252,10 @@ bool hakios_dada_feeder_can_park_ex(bool idle_en, bool panel_off, bool amps_on,
     bool local_amp_allowed);
 bool hakios_dada_depop_local_ready(bool local_amp_allowed, bool has_nx_amp,
     uint32_t want_spk_route, uint32_t hw_spk_route);
+bool hakios_dada_depop_local_ready_ex(bool local_amp_allowed, bool has_nx_amp,
+    uint32_t want_spk_route, uint32_t hw_spk_route, bool amps_on, bool hold_amps_on_dtx);
+uint32_t hakios_dada_depop_route_key(uint32_t resolved_route, uint32_t vmode);
+void hakios_dada_depop_decode_key(uint32_t key, uint32_t *route_out, uint32_t *vmode_out);
 uint32_t hakios_dada_effective_below(uint32_t base_below, uint32_t spk_hw_route,
     uint32_t vmode, uint32_t ios_extra);
 
@@ -923,6 +927,58 @@ hakios_dada_depop_local_ready(bool local_amp_allowed, bool has_nx_amp,
 		return false;
 	}
 	return true;
+}
+
+/*
+ * Wave-19 extended VoLTE amp-ready de-pop gate (FP_ARITH=0):
+ * Preserves hakios_dada_depop_local_ready() for normal media playback, and additionally holds
+ * digital PCM at exact zero during active VoLTE calls (hold_amps_on_dtx == true) until
+ * nx_amp_watcher_thread() finishes redwood_speaker_start() + volume ramp and sets amps_on=true,
+ * preventing premature fade-in clipping and unmute pops on BT_HFP/A2DP -> RECEIVER/SPEAKER switches.
+ */
+bool
+hakios_dada_depop_local_ready_ex(bool local_amp_allowed, bool has_nx_amp,
+    uint32_t want_spk_route, uint32_t hw_spk_route, bool amps_on, bool hold_amps_on_dtx)
+{
+	if (!hakios_dada_depop_local_ready(local_amp_allowed, has_nx_amp, want_spk_route, hw_spk_route)) {
+		return false;
+	}
+	if (has_nx_amp && hold_amps_on_dtx && !amps_on) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Wave-19 zero-pop DSP & route crossfade key (FP_ARITH=0):
+ * Encodes both resolved audio route (bits [3:0]) and active DSP voice mode (bits [7:4]:
+ * NORMAL vs VOICE_SPEAKER vs VOICE_EARPIECE) into a single depop token so both route switches
+ * and live Music EQ <-> VoLTE +8.5 dB voice_dl swaps crossfade strictly through exact zero
+ * without wiping biquad/DRC state or jumping +8.5 dB at full scale.
+ */
+uint32_t
+hakios_dada_depop_route_key(uint32_t resolved_route, uint32_t vmode)
+{
+	uint32_t dsp_vm = REDWOOD_AUDIO_VOICE_NORMAL;
+
+	if (resolved_route == REDWOOD_AUDIO_ROUTE_RECEIVER) {
+		dsp_vm = REDWOOD_AUDIO_VOICE_EARPIECE;
+	} else if (resolved_route == REDWOOD_AUDIO_ROUTE_SPEAKER &&
+	    vmode == REDWOOD_AUDIO_VOICE_SPEAKER) {
+		dsp_vm = REDWOOD_AUDIO_VOICE_SPEAKER;
+	}
+	return (resolved_route & 0x0fu) | ((dsp_vm & 0x0fu) << 4);
+}
+
+void
+hakios_dada_depop_decode_key(uint32_t key, uint32_t *route_out, uint32_t *vmode_out)
+{
+	if (route_out != NULL) {
+		*route_out = key & 0x0fu;
+	}
+	if (vmode_out != NULL) {
+		*vmode_out = (key >> 4) & 0x0fu;
+	}
 }
 
 /*
@@ -1955,18 +2011,25 @@ fill_period(uint32_t slot)
 			spk_dsp_applied_gen = dgen;
 		}
 	}
-	/* De-pop 10 ms crossfade state machine: fade out old route to exact zero and hold silent
-	 * until nx_amp_watcher_thread() commits the new AW88261 hardware route profile, clearing
-	 * stale biquad/DRC/ref_ring/AEC history at the zero crossing. */
+	/* De-pop 10 ms crossfade state machine: fade out old route/DSP chain to exact zero and hold silent
+	 * until nx_amp_watcher_thread() commits the new AW88261 hardware route profile (and powers amps ON
+	 * during VoLTE DTX), clearing stale biquad/DRC/ref_ring/AEC history strictly at the zero crossing. */
 	{
 		struct hakios_dada_route_plan active_rp;
+		struct hakios_dada_voice_params vp_cur;
 		uint32_t hw_route = __atomic_load_n(&nx_hw_active_route, __ATOMIC_ACQUIRE);
-		bool local_ready = hakios_dada_depop_local_ready(rp.local_amp_allowed, nx_aw88261,
-		    rp.speaker_hw_route, hw_route);
+		bool amps_now = __atomic_load_n(&nx_amps_active, __ATOMIC_ACQUIRE) != 0u;
+		uint32_t want_key, active_route_id = REDWOOD_AUDIO_ROUTE_SPEAKER, active_vmode = REDWOOD_AUDIO_VOICE_NORMAL;
+		bool local_ready;
 		bool route_switched;
 
-		redwood_depop_request_route(&spk_depop, rp.route, local_ready);
-		hakios_dada_audio_plan_route(spk_depop.active_route, vmode, &active_rp);
+		hakios_dada_voice_params_for(vmode, &vp_cur);
+		local_ready = hakios_dada_depop_local_ready_ex(rp.local_amp_allowed, nx_aw88261,
+		    rp.speaker_hw_route, hw_route, amps_now, vp_cur.hold_amps_on_dtx);
+		want_key = hakios_dada_depop_route_key(rp.route, vmode);
+		redwood_depop_request_route(&spk_depop, want_key, local_ready);
+		hakios_dada_depop_decode_key(spk_depop.active_route, &active_route_id, &active_vmode);
+		hakios_dada_audio_plan_route(active_route_id, active_vmode, &active_rp);
 		if (!active_rp.local_amp_allowed && redwood_depop_is_silent(&spk_depop)) {
 			/* External BT A2DP/HFP or USB-C route owns playback: emit silence to local I2S */
 			memset(period_pcm, 0, sizeof(period_pcm));
@@ -1980,7 +2043,7 @@ fill_period(uint32_t slot)
 			}
 			voice_earpiece_periods++;
 		} else if (nx_aw88261) {
-			if (vmode == REDWOOD_AUDIO_VOICE_SPEAKER && voice_dl_enable != 0u &&
+			if (active_vmode == REDWOOD_AUDIO_VOICE_SPEAKER && voice_dl_enable != 0u &&
 			    spk_dsp.cfg.preset != REDWOOD_DSP_PRESET_BYPASS) {
 				/* VoLTE speakerphone: voice presence EQ + makeup gain + soft-knee DRC */
 				redwood_voice_dl_process(&voice_dl, period_pcm, PERIOD_FRAMES,
@@ -2237,6 +2300,8 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 				applied_below = eff_below;
 				__atomic_store_n(&nx_last_eff_below, eff_below, __ATOMIC_RELEASE);
 				amps_on = true;
+				__atomic_store_n(&nx_amps_active, 1u, __ATOMIC_RELEASE);
+				feeder_kick();
 				dtx_hold_counted = false;
 				last_health = mach_absolute_time();
 				last_mon = 0;
@@ -4984,12 +5049,16 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 	{
 		struct redwood_speaker_dsp_config init_dsp;
 
+		struct hakios_dada_route_plan init_rp;
+		uint32_t init_vmode = __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE);
+
+		hakios_dada_audio_plan_route(__atomic_load_n(&audio_route, __ATOMIC_ACQUIRE), init_vmode, &init_rp);
 		hakios_dada_audio_get_dsp_config(&init_dsp);
 		redwood_speaker_dsp_reset(&spk_dsp, init_dsp.preset);
 		redwood_speaker_dsp_set_config(&spk_dsp, &init_dsp);
 		redwood_voice_dl_reset(&voice_dl);
 		spk_dsp_applied_gen = __atomic_load_n(&spk_dsp_cfg_gen, __ATOMIC_ACQUIRE);
-		redwood_depop_init(&spk_depop, __atomic_load_n(&audio_route, __ATOMIC_ACQUIRE), true);
+		redwood_depop_init(&spk_depop, hakios_dada_depop_route_key(init_rp.route, init_vmode), true);
 		__atomic_store_n(&spk_depop_silent, 0u, __ATOMIC_RELEASE);
 	}
 	redwood_audio_set_sink(nx_aw88261 ? "the speakers (SM8750 AudioReach + dual AW88261)" : "the speakers (the audio DSP, dada)", sink);

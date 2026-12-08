@@ -2224,9 +2224,21 @@ speaker_write_with_depop(const int16_t *src, UInt32 frames, bool mono_mirror)
 	uint32_t g = __atomic_load_n(&spk_ramp_gain_q15, __ATOMIC_RELAXED);
 
 	if (do_reset != 0u && want_open != 0u) {
-		g = 0u;
-		spk_ramp_pending_fadein = false;
-		spk_ramp_mode = PLUGIN_DEPOP_FADING_IN;
+		if (spk_ramp_mode == PLUGIN_DEPOP_FADING_OUT || spk_ramp_mode == PLUGIN_DEPOP_FADING_IN) {
+			if (do_xfade != 0u && g > 0u) {
+				/* Wave-19: route changed mid-fade -> finish smooth fade-out to 0 before fading in (0 pop) */
+				spk_ramp_pending_fadein = true;
+				spk_ramp_mode = PLUGIN_DEPOP_FADING_OUT;
+			} else {
+				/* Wave-19: rapid BT <-> local bounce mid-fade -> reverse smoothly from current g (0 snap pop) */
+				spk_ramp_pending_fadein = false;
+				spk_ramp_mode = PLUGIN_DEPOP_FADING_IN;
+			}
+		} else {
+			g = 0u;
+			spk_ramp_pending_fadein = false;
+			spk_ramp_mode = PLUGIN_DEPOP_FADING_IN;
+		}
 	} else if (do_xfade != 0u && want_open != 0u) {
 		if (g > 0u) {
 			spk_ramp_pending_fadein = true;

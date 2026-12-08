@@ -93,6 +93,11 @@ struct redwood_speaker_test_state {
 	uint16_t volume[2], music_vol_at[2], rcv_vol_at[2], active_sysctrl[2], vcalb[2];
 };
 extern void redwood_speaker_test_snapshot(struct redwood_speaker_test_state *out);
+extern uint32_t redwood_speaker_test_say_lines(void);
+extern void redwood_speaker_test_reset_say_lines(void);
+extern bool redwood_speaker_test_monitor_row_log(uint32_t verbose, uint16_t less);
+extern bool redwood_speaker_test_lifecycle_log(uint32_t verbose, bool first_start);
+extern bool redwood_speaker_test_monitor_log(uint32_t verbose, bool tell, uint32_t less, uint32_t last_less);
 
 struct sim_aw88261 {
 	uint8_t addr;
@@ -358,10 +363,20 @@ main(int argc, char **argv)
 		assert(fread(real_acf, 1, (size_t)fsz, fp) == (size_t)fsz);
 		fclose(fp);
 		sim_init_pair();
+		redwood_speaker_test_reset_say_lines();
 		assert(redwood_speaker_prepare(real_acf, (uint64_t)fsz));
 		assert(redwood_speaker_has_receiver_profile());
 		redwood_speaker_test_snapshot(&st);
 		assert(st.music_vol_at[1] == 17u && st.rcv_vol_at[1] == 108u);
+		assert(redwood_speaker_start());
+		for (int m = 0; m < 5; m++) {
+			(void)redwood_speaker_monitor(true);
+		}
+		redwood_speaker_stop();
+		assert(redwood_speaker_start());
+		redwood_speaker_stop();
+		uint32_t real_boot_lines = redwood_speaker_test_say_lines();
+		assert(real_boot_lines <= 10u);
 		assert(redwood_speaker_start());
 		assert(redwood_speaker_set_route(1u));
 		assert(redwood_speaker_set_route(2u));
@@ -371,7 +386,8 @@ main(int argc, char **argv)
 		redwood_speaker_stop();
 		assert(g_bad_reg_writes == 0u);
 		free(real_acf);
-		printf("  [PASS] Real NX789J stock aw882xx_acf.bin (%ld B) profile=0/10 & EXTERNAL verified!\n", fsz);
+		printf("  [PASS] Real NX789J stock aw882xx_acf.bin (%ld B) profile=0/10, EXTERNAL & Wave-19 quiet log (%u lines <= 10) verified!\n",
+		    fsz, real_boot_lines);
 	}
 
 	/* 4. Wave-11: 25,000-step deterministic AW88261 ACF parser / route / volume / I2C-fault fuzz */
@@ -503,6 +519,47 @@ main(int argc, char **argv)
 		    prep_ok, prep_bad, rsw_ok, vol_ok, faults_caught);
 	}
 
+	/* 5. Wave-19: Quiet daily speaker log policy (48 -> <=10 lines, 0 runtime spam) & lockstep dual-amp stop */
+	{
+		/* Pure log policy truth tables */
+		assert(!redwood_speaker_test_monitor_row_log(0u, 0u));
+		assert(redwood_speaker_test_monitor_row_log(0u, 24u));
+		assert(redwood_speaker_test_monitor_row_log(1u, 0u));
+		assert(redwood_speaker_test_lifecycle_log(0u, true));
+		assert(!redwood_speaker_test_lifecycle_log(0u, false));
+		assert(redwood_speaker_test_lifecycle_log(1u, false));
+		assert(!redwood_speaker_test_monitor_log(0u, true,  0u,  0u));
+		assert(redwood_speaker_test_monitor_log(0u, false, 24u,  0u));
+		assert(redwood_speaker_test_monitor_log(0u, false,  0u, 24u));
+		assert(redwood_speaker_test_monitor_log(0u, true,  24u, 24u));
+		assert(redwood_speaker_test_monitor_log(1u, true,   0u,  0u));
+
+		/* Full prepare + 3x play/pause + 10x monitor(true) stays <= 10 lines (0 repeat spam!) */
+		sim_init_pair();
+		size_t qlen = build_acf(acf, sizeof(acf), true, 0x32c0, 0x008c, 0, false);
+		redwood_speaker_test_reset_say_lines();
+		assert(redwood_speaker_prepare(acf, qlen));
+		assert(redwood_speaker_start());
+		uint32_t after_first_start = redwood_speaker_test_say_lines();
+		assert(after_first_start <= 10u);
+		assert(redwood_speaker_volume(0u, 0u));
+		for (int m = 0; m < 10; m++) {
+			(void)redwood_speaker_monitor(true);
+		}
+		/* Lockstep dual-amp stop: <= 18 ms total wait (vs >= 32 ms sequential) & 0 extra log lines */
+		uint32_t waits_before = g_total_waits;
+		redwood_speaker_stop();
+		uint32_t stop_waits_ms = g_total_waits - waits_before;
+		assert(stop_waits_ms > 0u && stop_waits_ms <= 18u);
+		assert(redwood_speaker_start());
+		redwood_speaker_stop();
+		assert(redwood_speaker_start());
+		redwood_speaker_stop();
+		assert(redwood_speaker_test_say_lines() == after_first_start);
+		printf("  [PASS] Wave-19 quiet speaker log (%u lines, 0 repeat/monitor spam) & lockstep stop (%u ms <= 18 ms)\n",
+		    after_first_start, stop_waits_ms);
+	}
+
 	printf("ALL_SPEAKER_ADV_TESTS_PASS\n");
 	return 0;
 }
@@ -591,6 +648,10 @@ extern bool hakios_dada_feeder_can_park_ex(bool idle_en, bool panel_off, bool am
     bool local_amp_allowed);
 extern bool hakios_dada_depop_local_ready(bool local_amp_allowed, bool has_nx_amp,
     uint32_t want_spk_route, uint32_t hw_spk_route);
+extern bool hakios_dada_depop_local_ready_ex(bool local_amp_allowed, bool has_nx_amp,
+    uint32_t want_spk_route, uint32_t hw_spk_route, bool amps_on, bool hold_amps_on_dtx);
+extern uint32_t hakios_dada_depop_route_key(uint32_t resolved_route, uint32_t vmode);
+extern void hakios_dada_depop_decode_key(uint32_t key, uint32_t *route_out, uint32_t *vmode_out);
 extern bool hakios_dada_amp_watcher_should_wait_depop(bool amps_on, bool feeder_up,
     bool depop_silent, uint32_t depop_wait_ticks);
 struct hakios_dada_adv_snapshot {
@@ -1371,6 +1432,73 @@ main(void)
 		assert(hakios_dada_amp_watcher_should_wait_depop(false, true,  false, 0u) == false); /* amps already OFF */
 		assert(hakios_dada_amp_watcher_should_wait_depop(true,  false, false, 0u) == false); /* feeder not running */
 		printf("  [PASS] Wave-15 zero-pop local->external amp-off de-pop gate verified\n");
+
+		/* 12g. Wave-19 VoLTE <-> BT HFP/A2DP DSP-key crossfade & amp-ready zero-pop handshake */
+		{
+			uint32_t k_norm = hakios_dada_depop_route_key(REDWOOD_AUDIO_ROUTE_SPEAKER, 0u);
+			uint32_t k_vspk = hakios_dada_depop_route_key(REDWOOD_AUDIO_ROUTE_SPEAKER, 1u);
+			uint32_t k_vrcv = hakios_dada_depop_route_key(REDWOOD_AUDIO_ROUTE_RECEIVER, 2u);
+			uint32_t k_a2dp = hakios_dada_depop_route_key(REDWOOD_AUDIO_ROUTE_BT_A2DP, 0u);
+			uint32_t k_hfp  = hakios_dada_depop_route_key(REDWOOD_AUDIO_ROUTE_BT_HFP, 2u);
+			assert(k_norm != k_vspk && k_vspk != k_vrcv && k_vrcv != k_a2dp && k_a2dp != k_hfp);
+			uint32_t dec_r = 99u, dec_v = 99u;
+			hakios_dada_depop_decode_key(k_vspk, &dec_r, &dec_v);
+			assert(dec_r == REDWOOD_AUDIO_ROUTE_SPEAKER && dec_v == 1u);
+			hakios_dada_depop_decode_key(k_vrcv, &dec_r, &dec_v);
+			assert(dec_r == REDWOOD_AUDIO_ROUTE_RECEIVER && dec_v == 2u);
+
+			/* VoLTE DTX hold waits for AW88261 amps_on=true before fade-in; normal media keeps immediate readiness */
+			assert(hakios_dada_depop_local_ready_ex(true, true, 1u, 1u, false, true)  == false);
+			assert(hakios_dada_depop_local_ready_ex(true, true, 1u, 1u, true,  true)  == true);
+			assert(hakios_dada_depop_local_ready_ex(true, true, 0u, 0u, false, false) == true);
+			assert(hakios_dada_depop_local_ready_ex(false, true, 2u, 2u, true, true)  == false);
+
+			/* Multi-hop live 48 kHz PCM check: NORMAL -> VOICE_SPK -> RECEIVER -> BT_HFP -> RECEIVER (amps wait) */
+			struct redwood_depop_ramp w19_r;
+			redwood_depop_init(&w19_r, k_norm, true);
+			struct { uint32_t route, vmode, hw_spk; bool amps_on; } hops[6] = {
+				{ REDWOOD_AUDIO_ROUTE_SPEAKER,  1u, 0u, true  }, /* Music -> VoLTE Speakerphone (+8.5 dB DSP swap!) */
+				{ REDWOOD_AUDIO_ROUTE_RECEIVER, 2u, 1u, true  }, /* Speakerphone -> Receiver */
+				{ REDWOOD_AUDIO_ROUTE_BT_HFP,   2u, 2u, false }, /* Receiver -> BT HFP */
+				{ REDWOOD_AUDIO_ROUTE_RECEIVER, 2u, 1u, false }, /* BT HFP -> Receiver while amp powering on (HOLD 0!) */
+				{ REDWOOD_AUDIO_ROUTE_RECEIVER, 2u, 1u, true  }, /* Amp locked & unmuted -> smooth fade-in */
+				{ REDWOOD_AUDIO_ROUTE_SPEAKER,  0u, 0u, true  }, /* Call end -> Normal Music */
+			};
+			int16_t prev_s = 20000;
+			int32_t max_d = 0;
+			for (int h = 0; h < 6; h++) {
+				struct hakios_dada_route_plan hr;
+				struct hakios_dada_voice_params hv;
+				hakios_dada_audio_plan_route(hops[h].route, hops[h].vmode, &hr);
+				hakios_dada_voice_params_for(hops[h].vmode, &hv);
+				bool rdy = hakios_dada_depop_local_ready_ex(hr.local_amp_allowed, true,
+				    hr.speaker_hw_route, hops[h].hw_spk, hops[h].amps_on, hv.hold_amps_on_dtx);
+				uint32_t wkey = hakios_dada_depop_route_key(hr.route, hops[h].vmode);
+				for (int p = 0; p < 2; p++) {
+					int16_t buf[960 * 2];
+					for (int i = 0; i < 960; i++) { buf[2 * i] = 20000; buf[2 * i + 1] = 20000; }
+					redwood_depop_request_route(&w19_r, wkey, rdy);
+					/* While fading out, active_route stays locked to outgoing key (never mid-fade DSP swap!) */
+					if (w19_r.mode == REDWOOD_DEPOP_FADING_OUT && w19_r.pending_switch) {
+						assert(w19_r.active_route != wkey);
+					}
+					(void)redwood_depop_apply(&w19_r, buf, 960u, rdy);
+					if (h == 3) {
+						/* While amp is still powering on after BT_HFP, output MUST stay exact 0 */
+						assert(redwood_depop_is_silent(&w19_r));
+						for (int i = 0; i < 960; i++) assert(buf[2 * i] == 0);
+					}
+					for (int i = 0; i < 960; i++) {
+						int32_t d = (int32_t)buf[2 * i] - (int32_t)prev_s;
+						if (d < 0) d = -d;
+						if (d > max_d) max_d = d;
+						prev_s = buf[2 * i];
+					}
+				}
+			}
+			assert(max_d <= 64);
+			printf("  [PASS] Wave-19 6-hop VoLTE<->BT_HFP DSP-key & amp-ready zero-pop timeline: max_delta=%d/32768 (<=64)\n", max_d);
+		}
 	}
 
 	/* 13. Wave-16: WCD9395 self-healing cold-start backoff + Q15 NLMS AEC DTD/low-energy/divergence guard */
@@ -2370,6 +2498,51 @@ main(void)
 		g_mock_bt_audio_link[0] = '\0';
 		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
 		printf("  [PASS] Wave-6/18 HAL background BT 3-tick exit debounce, srv=0 & H4BC acl=0 immediate recovery verified\n");
+
+		/* 6e. Wave-19: Rapid mid-fade-out SPEAKER -> BT_HFP -> SPEAKER & -> RECEIVER bounce + fast pause/resume
+		 *     MUST NEVER snap gain to 0 mid-ramp (0 DC-step pop, max adjacent sample delta <= 64/32768)! */
+		g_audio_out_frames = 0;
+		g_capture_audio_writes = true;
+		assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 32768u);
+		/* Enter BT_HFP and advance ONLY 240 frames (5 ms mid-fade-out: g ~ 16384!) */
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=1 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=2 hint=3 acl_tx=9 sco_tx=9 a2dp_tx=0");
+		redwood_audio_test_poll_bt();
+		assert(redwood_audio_test_get_route() == 3u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 240, NULL, const_tone, NULL) == 0);
+		uint32_t mid_g = redwood_audio_test_ramp_gain();
+		assert(mid_g > 8000u && mid_g < 24000u);
+		/* Rapid bounce back to SPEAKER mid-fade-out: must smoothly reverse up from mid_g (ZERO snap to 0!) */
+		g_mock_bt_audio_link[0] = '\0';
+		redwood_audio_test_poll_bt();
+		assert(redwood_audio_test_get_route() == 0u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 32768u);
+		/* Enter BT_HFP mid-fade-out again, then switch straight to RECEIVER mid-fade-out */
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=1 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=2 hint=3 acl_tx=10 sco_tx=10 a2dp_tx=0");
+		redwood_audio_test_poll_bt();
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 240, NULL, const_tone, NULL) == 0);
+		g_mock_bt_audio_link[0] = '\0';
+		assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER_SRC, 0, &spk_src, 0, NULL, sizeof(earp), &earp) == 0);
+		assert(redwood_audio_test_get_route() == 1u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 32768u);
+		int32_t w19_bounce_delta = 0;
+		for (uint32_t i = 1u; i < g_audio_out_frames; i++) {
+			int32_t d = (int32_t)g_audio_out_cap[i * 2u] - (int32_t)g_audio_out_cap[(i - 1u) * 2u];
+			if (d < 0) d = -d;
+			if (d > w19_bounce_delta) w19_bounce_delta = d;
+		}
+		assert(w19_bounce_delta <= 64);
+		assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER_SRC, 0, &spk_src, 0, NULL, sizeof(spkr), &spkr) == 0);
+		g_capture_audio_writes = false;
+		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+		printf("  [PASS] Wave-19 mid-fade-out SPEAKER<->BT_HFP<->RECEIVER bounce zero-pop: %u frames, max_delta=%d/32768 (<=64)\n",
+		    g_audio_out_frames, w19_bounce_delta);
 	}
 
 	/* 7. Audit regression lock: LATENCY_MIC_STR_NORMAL == 480u (50 ms normal A/V sync),
@@ -3152,6 +3325,15 @@ def check_static_invariants() -> None:
     assert '"micgrace"' in dau and "ref_ring_resync_cursor(" in dau
     assert "HAKIOS_AEC_MIN_ENERGY" in dau and "div_guard_triggers" in dau
     assert "bool pre_pushed = mic_config_to_kernel_locked();" in plg
+
+    # Wave-19 speaker quiet log helpers, lockstep dual-amp stop, VoLTE DSP-key crossfade & amp-ready zero-pop
+    assert "speaker_monitor_row_log_enabled(" in spk
+    assert "speaker_lifecycle_log_enabled(" in spk
+    assert "speaker_monitor_log_enabled(" in spk
+    assert "show_pins_compact(" in spk
+    assert "hakios_dada_depop_local_ready_ex(" in dau
+    assert "hakios_dada_depop_route_key(" in dau
+    assert "hakios_dada_depop_decode_key(" in dau
 
     # redwood_audio.c ioctl forwarding for 5..13
     for tok in (

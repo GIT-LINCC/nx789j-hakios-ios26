@@ -226,6 +226,30 @@ show_pins(void)
 	}
 }
 
+static void
+show_pins_compact(void)
+{
+	const unsigned count = sm8750 ? (unsigned)(sizeof(pins_sm8750) / sizeof(pins_sm8750[0])) :
+	    (unsigned)(sizeof(pins_redwood) / sizeof(pins_redwood[0]));
+	char line[256];
+	int at = snprintf(line, sizeof(line), "speaker: pins (sm8750=%u):", sm8750 ? 1u : 0u);
+
+	if (at < 0) {
+		return;
+	}
+	for (unsigned i = 0; i < count && (size_t)at < sizeof(line) - 24u; i++) {
+		unsigned pin = sm8750 ? pins_sm8750[i].pin : pins_redwood[i].pin;
+		uint32_t cfg = rd(GPIO_CFG(pin)), io = rd(GPIO_IO(pin));
+		int n = snprintf(line + at, sizeof(line) - (size_t)at, " g%u=f%u/p%u/r%u",
+		    pin, (cfg >> 2) & 15u, cfg & 3u, io & 1u);
+
+		if (n > 0) {
+			at += n;
+		}
+	}
+	say("%s\n", line);
+}
+
 /* ---- I2C by hand ----------------------------------------------------------------------------------- */
 
 static void
@@ -406,10 +430,13 @@ extern bool host_i2c_read(uint8_t address, uint8_t reg, uint16_t *value);
 extern bool host_i2c_write(uint8_t address, uint8_t reg, uint16_t value);
 extern void host_wait_ms(uint32_t ms);
 
+static uint32_t host_say_lines;
+
 static int
 say(const char *format, ...)
 {
 	(void)format;
+	host_say_lines++;
 	return 0;
 }
 
@@ -427,6 +454,12 @@ speaker_hw_init(void)
 static void
 show_pins(void)
 {
+}
+
+static void
+show_pins_compact(void)
+{
+	say("speaker: pins (compact)\n");
 }
 
 static bool
@@ -463,6 +496,32 @@ speaker_step_trace_enabled(uint32_t verbose, bool abnormal)
 	return abnormal || verbose != 0u;
 }
 /* ---- End pure Wave-4 speaker daily log-noise filter ---- */
+
+/* ---- Pure Wave-19 speaker daily quiet log-policy helpers (host-testable, FP_ARITH=0) ---- */
+static inline bool
+speaker_monitor_row_log_enabled(uint32_t verbose, uint16_t less)
+{
+	/* Emit ACF monitor table rows only when speaker_verbose=1 or the row applies non-zero derating. */
+	return verbose != 0u || less != 0u;
+}
+
+static inline bool
+speaker_lifecycle_log_enabled(uint32_t verbose, bool first_start)
+{
+	/* Emit routine RUNS/POWERED-DOWN notices only on first boot bring-up or speaker_verbose=1; faults always log. */
+	return verbose != 0u || first_start;
+}
+
+static inline bool
+speaker_monitor_log_enabled(uint32_t verbose, bool tell, uint32_t less, uint32_t last_less)
+{
+	/* Always emit thermal/vbat derating transitions immediately; suppress repetitive 0.000 dB normal snapshots. */
+	if (less != last_less) {
+		return true;
+	}
+	return tell && (verbose != 0u || less != 0u);
+}
+/* ---- End pure Wave-19 speaker daily quiet log-policy helpers ---- */
 
 static const char *
 amplifier_name(uint16_t id)
@@ -566,12 +625,13 @@ struct amplifier {
 	const struct amplifier_profile *active_prof;
 	uint16_t vcalb;                 /* efuse-derived 0x50 calibration preserved across profile switches */
 	uint16_t volume;                /* where it is now */
-	bool prepared, started;
+	bool prepared, started, start_logged;
 	/* the monitor's tables (from the file) and what was last seen */
 	struct { int16_t min, max; uint16_t less; } temp_rows[MONITOR_ROWS], vbat_rows[MONITOR_ROWS];
 	unsigned temp_count, vbat_count, looks;
 	int temps[3], vbats[3];
 	int temp_row, vbat_row;
+	uint32_t last_less;
 };
 
 static struct amplifier amplifiers[2] = {
@@ -687,12 +747,18 @@ acf_monitor(uint16_t device, const uint8_t *block, uint32_t length)
 	a->temp_count = temp_count;
 	a->vbat_count = vbat_count;
 	for (uint32_t i = 0; i < temp_count; i++) {
-		say("speaker: the amplifier %s's monitor: at %d to %d degrees, %u.%03u dB less\n", a->where, a->temp_rows[i].min,
-		    a->temp_rows[i].max, a->temp_rows[i].less / 8, a->temp_rows[i].less % 8 * 125);
+		if (speaker_monitor_row_log_enabled(speaker_verbose_enabled(), a->temp_rows[i].less)) {
+			say("speaker: the amplifier %s's monitor: at %d to %d degrees, %u.%03u dB less\n", a->where,
+			    a->temp_rows[i].min, a->temp_rows[i].max, a->temp_rows[i].less / 8,
+			    a->temp_rows[i].less % 8 * 125);
+		}
 	}
 	for (uint32_t i = 0; i < vbat_count; i++) {
-		say("speaker: the amplifier %s's monitor: at %d to %d mV, %u.%03u dB less\n", a->where, a->vbat_rows[i].min,
-		    a->vbat_rows[i].max, a->vbat_rows[i].less / 8, a->vbat_rows[i].less % 8 * 125);
+		if (speaker_monitor_row_log_enabled(speaker_verbose_enabled(), a->vbat_rows[i].less)) {
+			say("speaker: the amplifier %s's monitor: at %d to %d mV, %u.%03u dB less\n", a->where,
+			    a->vbat_rows[i].min, a->vbat_rows[i].max, a->vbat_rows[i].less / 8,
+			    a->vbat_rows[i].less % 8 * 125);
+		}
 	}
 }
 
@@ -835,14 +901,14 @@ acf_profiles(const uint8_t *acf, uint64_t size)
 			    a->device, a->address);
 			return false;
 		}
-		say("speaker: the amplifier %s: Music profile of %u registers; Android's volume there is -%u.%03u dB (%#x)\n", a->where,
-		    a->music_prof.count, a->music_prof.volume_at / 8, a->music_prof.volume_at % 8 * 125, a->music_prof.volume_at);
 		if (a->rcv_prof.count > 0 && acf_validate_profile(a, &a->rcv_prof, "Receiver", true)) {
-			say("speaker: the amplifier %s: Receiver profile (profile=10) of %u registers; RCV_MODE=1, -%u.%03u dB (%#x)\n",
-			    a->where, a->rcv_prof.count, a->rcv_prof.volume_at / 8, a->rcv_prof.volume_at % 8 * 125,
-			    a->rcv_prof.volume_at);
+			say("speaker: %s: Music %u regs (-%u.%03u dB) + Receiver profile (profile=10) %u regs (RCV_MODE=1, -%u.%03u dB)\n",
+			    a->where, a->music_prof.count, a->music_prof.volume_at / 8, a->music_prof.volume_at % 8 * 125,
+			    a->rcv_prof.count, a->rcv_prof.volume_at / 8, a->rcv_prof.volume_at % 8 * 125);
 		} else {
 			a->rcv_prof.valid = false;
+			say("speaker: %s: Music %u regs (-%u.%03u dB)\n", a->where,
+			    a->music_prof.count, a->music_prof.volume_at / 8, a->music_prof.volume_at % 8 * 125);
 		}
 	}
 	return true;
@@ -967,7 +1033,9 @@ program_profile(struct amplifier *a, const struct amplifier_profile *prof, const
 	if (broken || prof == NULL || !prof->valid) {
 		return false;
 	}
-	say("speaker: the amplifier %s: soft reset (0x00 <- 0x55aa) for %s profile\n", a->where, label);
+	if (speaker_step_trace_enabled(speaker_verbose_enabled(), false)) {
+		say("speaker: the amplifier %s: soft reset (0x00 <- 0x55aa) for %s profile\n", a->where, label);
+	}
 	if (!register_write(a->address, AW_ID, AW_SOFT_RESET)) {
 		power_down_now("the soft reset was not acknowledged");
 		return false;
@@ -1024,14 +1092,20 @@ redwood_speaker_prepare(const uint8_t *acf, uint64_t size)
 		a->volume = VOLUME_LOWEST;
 		a->prepared = false;
 		a->started = false;
+		a->start_logged = false;
 		a->temp_count = 0;
 		a->vbat_count = 0;
 		a->looks = 0;
 		a->temp_row = -1;
 		a->vbat_row = -1;
+		a->last_less = 0u;
 	}
-	say("speaker: the amplifiers are prepared as Android's driver prepares them; the I2C pins as found:\n");
-	show_pins();
+	if (speaker_verbose_enabled() != 0u) {
+		say("speaker: the amplifiers are prepared as Android's driver prepares them; the I2C pins as found:\n");
+		show_pins();
+	} else {
+		show_pins_compact();
+	}
 	if (!acf_profiles(acf, size)) {
 		return false;
 	}
@@ -1047,8 +1121,8 @@ redwood_speaker_prepare(const uint8_t *acf, uint64_t size)
 			return false;
 		}
 		seen_chip_id[i] = id;
-		say("speaker: the amplifier %s: chip ID %#06x, %s\n", a->where, id, amplifier_name(id));
 		if (id != AW_ID_AW88261) {
+			say("speaker: the amplifier %s: chip ID %#06x, %s\n", a->where, id, amplifier_name(id));
 			return false;
 		}
 		if (!get(a, AW_EFRH4, &h4) || !get(a, AW_EFRH3, &h3) || !get(a, AW_EFRL4, &l4) || !get(a, AW_EFRL3, &l3)) {
@@ -1070,8 +1144,8 @@ redwood_speaker_prepare(const uint8_t *acf, uint64_t size)
 		}
 		vcalb = (uint16_t)(8192 * icalk / vcalk);
 		a->vcalb = vcalb;
-		say("speaker: the amplifier %s: fuses %#06x %#06x %#06x %#06x: icalk %d, vcalk %d, so 0x50 is to be %#06x\n", a->where,
-		    h4, h3, l4, l3, icalk, vcalk, vcalb);
+		say("speaker: the amplifier %s: chip ID %#06x, %s (icalk=%d vcalk=%d vcalb=%#06x)\n", a->where,
+		    id, amplifier_name(id), icalk, vcalk, vcalb);
 
 		a->prepared = true;
 		if (!program_profile(a, &a->music_prof, "Music")) {
@@ -1158,7 +1232,10 @@ start_one(struct amplifier *a)
 		power_down_now("an amplifier reports a fault");
 		return false;
 	}
-	say("speaker: THE AMPLIFIER %s RUNS, unmuted at the lowest volume (status %#06x)\n", a->where, status);
+	if (speaker_lifecycle_log_enabled(speaker_verbose_enabled(), !a->start_logged)) {
+		say("speaker: THE AMPLIFIER %s RUNS, unmuted at the lowest volume (status %#06x)\n", a->where, status);
+		a->start_logged = true;
+	}
 	return true;
 }
 
@@ -1191,7 +1268,9 @@ stop_one(struct amplifier *a)
 		return false;
 	}
 	a->started = false;
-	say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
+	if (speaker_lifecycle_log_enabled(speaker_verbose_enabled(), false)) {
+		say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
+	}
 	return true;
 }
 
@@ -1383,12 +1462,17 @@ redwood_speaker_monitor(bool tell)
 		if (less > wanted) {
 			wanted = less;
 		}
-		if (tell) {
-			(void)get(a, AW_PVDD, &pvdd);
-			(void)get(a, AW_ISNDAT, &isn);
-			(void)get(a, AW_VSNDAT, &vsn);
-			say("speaker: the amplifier %s: %d degrees, the battery %d mV (%#05x, %#05x; supply %#05x, sense %#06x %#06x): "
-			    "%u.%03u dB less\n", a->where, t, v, temp, vbat, pvdd, isn, vsn, less / 8, less % 8 * 125);
+		{
+			bool emit = speaker_monitor_log_enabled(speaker_verbose_enabled(), tell, less, a->last_less);
+
+			a->last_less = less;
+			if (emit) {
+				(void)get(a, AW_PVDD, &pvdd);
+				(void)get(a, AW_ISNDAT, &isn);
+				(void)get(a, AW_VSNDAT, &vsn);
+				say("speaker: the amplifier %s: %d degrees, the battery %d mV (%#05x, %#05x; supply %#05x, sense %#06x %#06x): "
+				    "%u.%03u dB less\n", a->where, t, v, temp, vbat, pvdd, isn, vsn, less / 8, less % 8 * 125);
+			}
 		}
 	}
 	return wanted;
@@ -1397,12 +1481,80 @@ redwood_speaker_monitor(bool tell)
 void
 redwood_speaker_stop(void)
 {
+	bool any = false;
+
 	if (broken) {
 		return;                 /* (already powered down) */
 	}
+	/*
+	 * Wave-19 L/R-matched lockstep shutdown: follows Android's exact per-chip register order
+	 * (ULS_HMUTE -> 6 dB/ms ramp to -90 dB -> HMUTE + TXEN off -> 1 ms -> AMPPD -> PWDN)
+	 * across both running chips simultaneously, halving dual-amp stop latency (~32 ms -> ~16 ms)
+	 * and eliminating 15 ms single-channel L/R imbalance during route switches.
+	 */
 	for (unsigned i = 0; i < 2; i++) {
-		if (!stop_one(&amplifiers[i])) {
+		struct amplifier *a = &amplifiers[i];
+
+		if (!a->started) {
+			continue;
+		}
+		any = true;
+		if (speaker_step_trace_enabled(speaker_verbose_enabled(), false)) {
+			say("speaker: the amplifier %s is stopped as Android's driver stops it\n", a->where);
+		}
+		if (!sysctrl(a, SYSCTRL_ULS_HMUTE, true)) {
 			return;
+		}
+	}
+	if (any) {
+		for (;;) {
+			bool moved = false;
+
+			for (unsigned i = 0; i < 2; i++) {
+				struct amplifier *a = &amplifiers[i];
+
+				if (!a->started || a->volume >= VOLUME_LOWEST) {
+					continue;
+				}
+				uint16_t next = (uint16_t)(a->volume + VOLUME_STEP > VOLUME_LOWEST ?
+				    VOLUME_LOWEST : a->volume + VOLUME_STEP);
+				if (!set_volume(a, next)) {
+					return;
+				}
+				moved = true;
+			}
+			if (!moved) {
+				break;
+			}
+			wait_ms(1);
+		}
+		for (unsigned i = 0; i < 2; i++) {
+			struct amplifier *a = &amplifiers[i];
+			const struct amplifier_profile *p;
+
+			if (!a->started) {
+				continue;
+			}
+			p = a->active_prof != NULL ? a->active_prof : &a->music_prof;
+			if (!sysctrl(a, SYSCTRL_HMUTE, true) ||
+			    !put(a, AW_I2SCTRL3, (uint16_t)(p->i2sctrl3 & ~I2SCTRL3_TXEN))) {
+				return;
+			}
+		}
+		wait_ms(1);
+		for (unsigned i = 0; i < 2; i++) {
+			struct amplifier *a = &amplifiers[i];
+
+			if (!a->started) {
+				continue;
+			}
+			if (!sysctrl(a, SYSCTRL_AMPPD, true) || !sysctrl(a, SYSCTRL_PWDN, true)) {
+				return;
+			}
+			a->started = false;
+			if (speaker_lifecycle_log_enabled(speaker_verbose_enabled(), false)) {
+				say("speaker: THE AMPLIFIER %s IS POWERED DOWN\n", a->where);
+			}
 		}
 	}
 	stat_stops++;
@@ -1700,6 +1852,41 @@ struct redwood_speaker_test_state {
 };
 
 void redwood_speaker_test_snapshot(struct redwood_speaker_test_state *out);
+uint32_t redwood_speaker_test_say_lines(void);
+void redwood_speaker_test_reset_say_lines(void);
+bool redwood_speaker_test_monitor_row_log(uint32_t verbose, uint16_t less);
+bool redwood_speaker_test_lifecycle_log(uint32_t verbose, bool first_start);
+bool redwood_speaker_test_monitor_log(uint32_t verbose, bool tell, uint32_t less, uint32_t last_less);
+
+uint32_t
+redwood_speaker_test_say_lines(void)
+{
+	return host_say_lines;
+}
+
+void
+redwood_speaker_test_reset_say_lines(void)
+{
+	host_say_lines = 0u;
+}
+
+bool
+redwood_speaker_test_monitor_row_log(uint32_t verbose, uint16_t less)
+{
+	return speaker_monitor_row_log_enabled(verbose, less);
+}
+
+bool
+redwood_speaker_test_lifecycle_log(uint32_t verbose, bool first_start)
+{
+	return speaker_lifecycle_log_enabled(verbose, first_start);
+}
+
+bool
+redwood_speaker_test_monitor_log(uint32_t verbose, bool tell, uint32_t less, uint32_t last_less)
+{
+	return speaker_monitor_log_enabled(verbose, tell, less, last_less);
+}
 
 void
 redwood_speaker_test_snapshot(struct redwood_speaker_test_state *out)

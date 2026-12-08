@@ -569,6 +569,27 @@ bluetool_bt_audio_route_step(struct bt_route_fsm *fsm, const struct bt_audio_lin
 		fsm->exit_debounce = 0u;
 		return;
 	}
+	/*
+	 * Wave-19 cross-component sync (RedwoodAudio 100 ms poll <-> BlueTool 250/2000 ms poll):
+	 *   1. If RedwoodAudio already switched the kernel to BT_A2DP or BT_HFP before BlueTool
+	 *      observed it, adopt that active BT route so a subsequent BT disconnect or downgrade
+	 *      never leaves the kernel stranded on a dangling BT route with local amps/mic muted.
+	 *   2. If BT is no longer active (!bt_hfp && !bt_a2dp) and the kernel is ALREADY on a local
+	 *      route (e.g. an active VoLTE RECEIVER call or user-selected SPEAKER), adopt it cleanly
+	 *      without clobbering RECEIVER back to a stale saved_local_route == SPEAKER.
+	 */
+	if (fsm->active_bt_route == 0u &&
+	    (cur_sys_route == BT_AUDIO_ROUTE_BT_A2DP || cur_sys_route == BT_AUDIO_ROUTE_BT_HFP)) {
+		fsm->active_bt_route = cur_sys_route;
+	}
+	if (!bt_hfp && !bt_a2dp &&
+	    (cur_sys_route == BT_AUDIO_ROUTE_SPEAKER || cur_sys_route == BT_AUDIO_ROUTE_RECEIVER)) {
+		fsm->saved_local_route = cur_sys_route;
+		fsm->active_bt_route = 0u;
+		fsm->exit_debounce = 0u;
+		fsm->pending_route = cur_sys_route;
+		return;
+	}
 	/* Remember user's active local route before BT takes ownership */
 	if (fsm->active_bt_route == 0u &&
 	    (cur_sys_route == BT_AUDIO_ROUTE_SPEAKER || cur_sys_route == BT_AUDIO_ROUTE_RECEIVER)) {
@@ -833,7 +854,7 @@ write_bt_audio_state_file(uint32_t route, const struct bt_audio_link_state *lnk)
 	if (n <= 0 || (size_t)n >= sizeof(buf)) {
 		return;
 	}
-	int fd = open(kStateTmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	int fd = open(kStateTmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
 	if (fd < 0) {
 		return;
 	}

@@ -2183,6 +2183,7 @@ def verify_serial_log(
     periph_bt_file_spam_lines = 0
     adsp_lines = 0
     bt_local_cc_lines = 0
+    spk_lines = 0
 
     spk_configured = False
     spk_chip_id_seen = False
@@ -2214,6 +2215,7 @@ def verify_serial_log(
         re.I,
     )
     re_periph_bt_spam = re.compile(r"periph-bt:\s+(?:\[\s*\d+\]|\[DIR\])\s", re.I)
+    re_spk_line = re.compile(r"(?:^|\s)speaker:", re.I)
     re_audio_bad = re.compile(r"daudio:.*(?:smmu.*fail|gpr.*timeout|fatal|abort|panic)", re.I)
     re_iris_fatal = re.compile(r"iris:.*(?:fatal|panic|smmu\s+fault|pas\s+auth\s+fail|hfi\s+sys\s+error|iova.*zero)", re.I)
     re_iris_leak = re.compile(r"iris:.*(?:dma[_\s]?leak|dma_live=[1-9])", re.I)
@@ -2280,6 +2282,8 @@ def verify_serial_log(
             bt_local_cc_lines += 1
 
         if "speaker:" in low:
+            if re_spk_line.search(ln):
+                spk_lines += 1
             if "chip id 0x2013" in low or "aw88261" in low:
                 spk_chip_id_seen = True
             if "both amplifiers are configured" in low:
@@ -2344,6 +2348,11 @@ def verify_serial_log(
         f"adsp_lines={adsp_lines} (<=120) bt_local_cc_lines={bt_local_cc_lines} (<=8)",
     )
     rec(
+        "serial_speaker_compact_log",
+        spk_lines <= 20,
+        f"speaker_lines={spk_lines} (<=20)",
+    )
+    rec(
         "serial_speaker_zero_hw_faults",
         spk_i2c_nack_cnt == 0 and spk_emergency_pd_cnt == 0 and spk_bus_busy_cnt == 0 and spk_rcv_reject_cnt == 0,
         f"i2c_nack={spk_i2c_nack_cnt} emerg_pd={spk_emergency_pd_cnt} bus_busy={spk_bus_busy_cnt} rcv_rej={spk_rcv_reject_cnt}",
@@ -2401,6 +2410,7 @@ def verify_serial_log(
             "periph_bt_file_spam_lines": periph_bt_file_spam_lines,
             "adsp_lines": adsp_lines,
             "bt_local_cc_lines": bt_local_cc_lines,
+            "speaker_lines": spk_lines,
             "spk_configured": spk_configured,
             "spk_rcv_prof": spk_rcv_prof_seen,
             "audio_ready_lines": audio_ready_lines,
@@ -2518,6 +2528,11 @@ def build_negative_serial_fixtures() -> dict[str, tuple[str, str, str]]:
             "clean-boot",
             base + ("\nbt: s3 local CC for 0x2031 (plen=3 -> 7 B)" * 12),
             "serial_adsp_bt_compact_log",
+        ),
+        "neg_serial_speaker_console_spam": (
+            "clean-boot",
+            base + ("\nspeaker: the amplifier 0x35, slot 0's monitor: at 1 to 15 degrees, 0.000 dB less" * 24),
+            "serial_speaker_compact_log",
         ),
     }
 
