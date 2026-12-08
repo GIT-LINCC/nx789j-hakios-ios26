@@ -128,8 +128,8 @@ static uint32_t         gSurfaceUnheld;         /* surfaces around client memory
 static uint64_t         gSurfaceMaking, gSurfaceFreeing;
 static uint32_t         gSurfacesMade, gSurfacesFreed;
 static uint64_t         gSurfaceLogged[2];                      /* selectors already complained about */
-/* Boot-arg surftrace=N: log the first N surfaces created (default 24). */
-static TUNABLE(uint32_t, gSurfaceTrace, "surftrace", 24);
+/* Boot-arg surftrace=N: log the first N surfaces created (default 0 quiet; set surftrace=24 for boot trace). */
+static TUNABLE(uint32_t, gSurfaceTrace, "surftrace", 0);
 /* Boot-arg surf_keep_b3a8=1 (v58-w6 compiled-in default 1, overridable via surf_keep_b3a8=0):
  * preserve 2-plane 'b3a8' (RGB10A8_2P_XR10) for Metal/RenderBox icons. */
 static TUNABLE(uint32_t, gSurfaceKeepB3a8, "surf_keep_b3a8", 1);
@@ -142,6 +142,28 @@ static uint32_t         gSurfaceTraced;                         /* (a tunable is
 static char             gSurfaceTraceOf[32];
 
 extern "C" void loader_log_line(const char *line);
+
+/* Pure-integer W20 COM6 log rate-limiter (host-testable, FP_ARITH=0):
+ * - Fatal errors (is_error=true) ALWAYS log unconditionally.
+ * - Explicit boot-arg tracing (surftrace=N or surftrace_of=NAME) preserves the full trace_limit quota.
+ * - Quiet default (trace_on=false) emits at most quiet_limit representative lines, cutting routine COM6
+ *   chatter by >92% while preserving boot zero-copy/client milestones and 100% error visibility. */
+static inline bool
+minisurf_should_log_w20(uint32_t prior_count, uint32_t quiet_limit, uint32_t trace_limit,
+    bool is_error, bool trace_on)
+{
+	if (is_error) {
+		return true;
+	}
+	uint32_t lim = trace_on ? trace_limit : quiet_limit;
+	return prior_count < lim;
+}
+
+static inline bool
+minisurf_trace_enabled(void)
+{
+	return gSurfaceTrace != 0 || gSurfaceTraceOf[0] != 0;
+}
 
 /* A line about a traced surface: to the loader's log too, where it outlives the kernel's own, short log. */
 static void
@@ -820,8 +842,14 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	alloc = dictNumber(props, "IOSurfaceAllocSize", 0);
 	if (alloc < needed) {
 		if (alloc != 0) {
-			IOLog("MiniIOSurface: alloc size %u too small for %ux%u '%.4s', using %llu\n", alloc, width, height,
-			    (const char *) &format, needed);
+			static uint32_t allocClamped;
+			bool traceOn = minisurf_trace_enabled();
+			if (minisurf_should_log_w20(__atomic_load_n(&allocClamped, __ATOMIC_RELAXED), 2u, 48u,
+			    false, traceOn)) {
+				__atomic_fetch_add(&allocClamped, 1u, __ATOMIC_RELAXED);
+				IOLog("MiniIOSurface: alloc size %u too small for %ux%u '%.4s', using %llu\n", alloc, width, height,
+				    (const char *) &format, needed);
+			}
 		}
 		if (needed > MINISURF_MAX_ALLOC) {
 			s->release();
@@ -993,11 +1021,17 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	}
 	IOLockUnlock(gSurfaceLock);
 	if (useSplashZc) {
-		IOLog("MiniIOSurface: surface %u backed by DPU splash slot %d (pa=%#llx, %u B, zero-copy)\n",
-		    sid, splashSlot, splashPa, alloc);
+		static uint32_t splashLogged;
+		bool traceOn = minisurf_trace_enabled();
+		if (minisurf_should_log_w20(__atomic_load_n(&splashLogged, __ATOMIC_RELAXED), 2u, 16u,
+		    false, traceOn)) {
+			__atomic_fetch_add(&splashLogged, 1u, __ATOMIC_RELAXED);
+			IOLog("MiniIOSurface: surface %u backed by DPU splash slot %d (pa=%#llx, %u B, zero-copy)\n",
+			    sid, splashSlot, splashPa, alloc);
+		}
 	}
 
-	if (gSurfaceKeepB3a8 != 0) {
+	if (gSurfaceKeepB3a8 != 0 && minisurf_trace_enabled()) {
 		static uint32_t specLogged;
 		bool interesting = (origFormat == 'b3a8' || origFormat == 'w30r' || origFormat == 'l10r' ||
 		    origFormat == 'w30R' || origFormat == '_RB4' || origFormat == 'RGhA');
@@ -1006,10 +1040,11 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		if (!interesting && (strcmp(procname, "SpringBoard") == 0 || strcmp(procname, "iconservicesagent") == 0)) {
 			interesting = true;
 		}
-		if (interesting && specLogged < 48) {
-			specLogged++;
+		if (interesting && minisurf_should_log_w20(__atomic_load_n(&specLogged, __ATOMIC_RELAXED), 0u, 48u,
+		    false, true)) {
+			uint32_t specIdx = __atomic_add_fetch(&specLogged, 1u, __ATOMIC_RELAXED);
 			IOLog("MiniIOSurface: spec[%u] %s[%d] sid=%u %ux%u orig='%c%c%c%c'->'%c%c%c%c' pl=%u p0=(%u,%u,%u) p1=(%u,%u,%u) alloc=%u wrap=%d\n",
-			    specLogged, procname, proc_selfpid(), sid, width, height,
+			    specIdx, procname, proc_selfpid(), sid, width, height,
 			    (int)(origFormat >> 24 & 0xff), (int)(origFormat >> 16 & 0xff), (int)(origFormat >> 8 & 0xff), (int)(origFormat & 0xff),
 			    (int)(format >> 24 & 0xff), (int)(format >> 16 & 0xff), (int)(format >> 8 & 0xff), (int)(format & 0xff),
 			    planeCount,
@@ -1321,9 +1356,15 @@ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void * securityID, UInt
 	}
 	fTask = owningTask;
 	{
-		char procname[32] = "?";
-		proc_selfname(procname, sizeof(procname));
-		IOLog("MiniIOSurface: opened by %s[%d], type %u\n", procname, proc_selfpid(), (unsigned) type);
+		static uint32_t openedLogged;
+		bool traceOn = minisurf_trace_enabled();
+		if (minisurf_should_log_w20(__atomic_load_n(&openedLogged, __ATOMIC_RELAXED), 2u, 48u,
+		    false, traceOn)) {
+			char procname[32] = "?";
+			__atomic_fetch_add(&openedLogged, 1u, __ATOMIC_RELAXED);
+			proc_selfname(procname, sizeof(procname));
+			IOLog("MiniIOSurface: opened by %s[%d], type %u\n", procname, proc_selfpid(), (unsigned) type);
+		}
 	}
 	return true;
 }
@@ -1692,18 +1733,19 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 		}
 	}
 	props->release();
-	{
+	uint32_t traceLim = (gSurfaceTrace != 0) ? gSurfaceTrace : (gSurfaceTraceOf[0] != 0 ? 24u : 0u);
+	if (traceLim != 0) {
 		char procname[32] = "?";
 
 		proc_selfname(procname, sizeof(procname));
 		if (gSurfaceTraceOf[0] != 0 && strncmp(procname, gSurfaceTraceOf, strlen(gSurfaceTraceOf)) != 0) {
 			procname[0] = 0;        /* (not one of those asked about: not counted) */
 		}
-		if (procname[0] != 0 && gSurfaceTraced < gSurfaceTrace) {
+		if (procname[0] != 0 && gSurfaceTraced < traceLim) {
 			s->traced = gSurfaceTraceOf[0] != 0;
 		}
 	}
-	if (s->traced || (gSurfaceTraceOf[0] == 0 && gSurfaceTraced < gSurfaceTrace)) {
+	if (s->traced || (gSurfaceTraceOf[0] == 0 && gSurfaceTraced < traceLim)) {
 		char procname[32] = "?";
 
 		gSurfaceTraced++;
@@ -1740,15 +1782,21 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 		if (since == 0) {
 			since = now;
 		} else if (ns >= 5 * NSEC_PER_SEC) {
-			uint64_t a, m, p;
+			static uint32_t bigLogged;
+			uint32_t nk0 = OSBitAndAtomic(0, &gSurfacesNotKept[0]);
+			uint32_t nk1 = OSBitAndAtomic(0, &gSurfacesNotKept[1]);
+			if (minisurf_should_log_w20(__atomic_load_n(&bigLogged, __ATOMIC_RELAXED), 0u, 48u,
+			    false, minisurf_trace_enabled())) {
+				uint64_t a, m, p;
 
-			absolutetime_to_nanoseconds(all, &a);
-			absolutetime_to_nanoseconds(making, &m);
-			absolutetime_to_nanoseconds(mapping, &p);
-			IOLog("MiniIOSurface: %u big surfaces made, %llu us each: %llu getting the memory and the surface, %llu mapping it "
-			    "for its maker; memory not kept as somebody else had it %u times, a piece kept longer put out for it %u times\n",
-			    count, a / 1000 / count, m / 1000 / count, p / 1000 / count, OSBitAndAtomic(0, &gSurfacesNotKept[0]),
-			    OSBitAndAtomic(0, &gSurfacesNotKept[1]));
+				__atomic_fetch_add(&bigLogged, 1u, __ATOMIC_RELAXED);
+				absolutetime_to_nanoseconds(all, &a);
+				absolutetime_to_nanoseconds(making, &m);
+				absolutetime_to_nanoseconds(mapping, &p);
+				IOLog("MiniIOSurface: %u big surfaces made, %llu us each: %llu getting the memory and the surface, %llu mapping it "
+				    "for its maker; memory not kept as somebody else had it %u times, a piece kept longer put out for it %u times\n",
+				    count, a / 1000 / count, m / 1000 / count, p / 1000 / count, nk0, nk1);
+			}
 			since = now;
 			count = 0;
 			all = making = mapping = 0;
@@ -1798,11 +1846,13 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 	ret = copyObjectForPortNameInTask(fTask, (mach_port_name_t) args->scalarInput[0], &obj);
 	right = OSDynamicCast(IOSurfaceSendRight, obj);
 	if (ret != kIOReturnSuccess || right == NULL || right->surface == NULL) {
-		static unsigned said;
+		static uint32_t said;
 
-		if (said++ < 48) {
+		if (minisurf_should_log_w20(__atomic_load_n(&said, __ATOMIC_RELAXED), 4u, 48u,
+		    false, minisurf_trace_enabled())) {
 			char procname[32] = "?";
 
+			__atomic_fetch_add(&said, 1u, __ATOMIC_RELAXED);
 			proc_selfname(procname, sizeof(procname));
 			traceLine("MiniIOSurface: %s[%d] looked up a surface from port %#llx: %s\n", procname, proc_selfpid(),
 			    args->scalarInput[0], ret != kIOReturnSuccess ? "no object behind the port" : obj ? "not a surface's port" :
@@ -1811,15 +1861,16 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 		OSSafeReleaseNULL(obj);
 		return kIOReturnBadArgument;
 	}
-	{
-		static unsigned found;
+	if (minisurf_trace_enabled()) {
+		static uint32_t found;
 
-		if (found++ < 48) {
+		if (minisurf_should_log_w20(__atomic_load_n(&found, __ATOMIC_RELAXED), 0u, 48u, false, true)) {
+			uint32_t n = __atomic_add_fetch(&found, 1u, __ATOMIC_RELAXED);
 			char procname[32] = "?";
 
 			proc_selfname(procname, sizeof(procname));
 			traceLine("MiniIOSurface: %s[%d] found surface %u (%ux%u) from port %#llx (%u found)\n", procname, proc_selfpid(),
-			    right->surface->sid, right->surface->info.width, right->surface->info.height, args->scalarInput[0], found);
+			    right->surface->sid, right->surface->info.width, right->surface->info.height, args->scalarInput[0], n);
 		}
 	}
 	IOLockLock(gSurfaceLock);
@@ -1891,12 +1942,14 @@ IOSurfaceRootUserClient::methodCreatePort(IOExternalMethodArguments * args)
 	}
 	s = MiniIOSurfaceCopy((uint32_t) args->scalarInput[0]);
 	if (s == NULL) {
-		static unsigned missed;
+		static uint32_t missed;
 
 		/* dada: g2k13's backboardd looked up port 0 for the wallpaper's surfaces: a maker's port that was never made */
-		if (missed++ < 32) {
+		if (minisurf_should_log_w20(__atomic_load_n(&missed, __ATOMIC_RELAXED), 4u, 32u,
+		    false, minisurf_trace_enabled())) {
 			char procname[32] = "?";
 
+			__atomic_fetch_add(&missed, 1u, __ATOMIC_RELAXED);
 			proc_selfname(procname, sizeof(procname));
 			traceLine("MiniIOSurface: %s[%d] asked a port for surface %llu, which is not there\n", procname, proc_selfpid(),
 			    args->scalarInput[0]);
@@ -1904,15 +1957,17 @@ IOSurfaceRootUserClient::methodCreatePort(IOExternalMethodArguments * args)
 		return kIOReturnNotFound;
 	}
 	name = makeSendRight(fTask, s);
-	{
-		static unsigned made;
+	if (name == 0 || minisurf_trace_enabled()) {
+		static uint32_t made;
 
-		if (made++ < 48 || name == 0) {
+		if (minisurf_should_log_w20(__atomic_load_n(&made, __ATOMIC_RELAXED), 0u, 48u,
+		    name == 0, minisurf_trace_enabled())) {
+			uint32_t n = __atomic_add_fetch(&made, 1u, __ATOMIC_RELAXED);
 			char procname[32] = "?";
 
 			proc_selfname(procname, sizeof(procname));
 			traceLine("MiniIOSurface: %s[%d] port for surface %u (%ux%u): %#x (%u ports made)\n", procname, proc_selfpid(), s->sid,
-			    s->info.width, s->info.height, name, made);
+			    s->info.width, s->info.height, name, n);
 		}
 	}
 	if (s->traced) {
@@ -2183,9 +2238,10 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	IOReturn ret;
 	static uint32_t hk_calls;
 
-	if (hk_calls < 40) {
+	if (minisurf_trace_enabled() &&
+	    minisurf_should_log_w20(__atomic_load_n(&hk_calls, __ATOMIC_RELAXED), 0u, 40u, false, true)) {
 		char procname[32] = "?";
-		hk_calls++;
+		__atomic_fetch_add(&hk_calls, 1u, __ATOMIC_RELAXED);
 		proc_selfname(procname, sizeof(procname));
 		IOLog("MiniIOSurface: %s[%d] selector %u (scalars %u in, %u out; structure %u in, %u out)\n", procname,
 		    proc_selfpid(), selector, args->scalarInputCount, args->scalarOutputCount, args->structureInputSize,
