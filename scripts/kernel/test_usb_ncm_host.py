@@ -135,11 +135,28 @@ def test_static_invariants() -> None:
     assert "data_sync_init_owned();" in res_fn and "ncm_sync_init_owned();" in res_fn and "mtp_sync_init_owned();" in res_fn
     assert "usb_data_wake_worker_cb" in res_fn and "usb_ncm_wake_worker_cb" in res_fn and "usb_mtp_wake_worker_cb" in res_fn
     assert "usb_ncm_on_event_cb" in res_fn and "usb_mtp_on_io_cb" in res_fn and "usb_data_on_io_cb" in res_fn
-    # Wave 28: COM7 EP_DATA_IN pacing, pre-poll TX refill order, irq_arm/poll_active parity & hw.nx789j_usb_stats
-    poll_fn = between(dbg_c_s, "void qcom_usb_debug_poll(void)", "int qcom_usb_debug_poll_active(void)")
-    assert poll_fn.index("data_moved = service_data_pipe_owned();") < poll_fn.index("(void)poll_owned_ex(&log_moved);"), (
-        "service_data_pipe_owned() MUST run before poll_owned_ex() to prevent spurious mid-stream ZLPs"
+    # Wave 28 / P0 early-boot COM6 isolation: fast-path pre-poll TX staging, minimal init, aligned stage,
+    # struct dwc3 tail-placed telemetry & bounded EP_DATA_OUT/EP_DATA_IN fault backoff (0 irq_arm livelock)
+    init_fn = between(dbg_c_s, "int qcom_usb_debug_init(void)", "static int poll_owned_ex(")
+    assert "data_reset_cached_owned();" in init_fn and "data_sync_init_owned();" not in init_fn, (
+        "qcom_usb_debug_init() MUST use lightweight data_reset_cached_owned() for strict early-boot COM6 isolation"
     )
+    assert "static uint8_t usb_data_stage[32768] __attribute__((aligned(64)));" in dbg_c_s
+    prepoll_fn = between(dbg_c_s, "static unsigned int data_stage_tx_prepoll_owned(void)", "/* Service Port 1 SPSC")
+    assert "!dwc3_data_ready(native.core)" in prepoll_fn and "spsc_used(&usb_data_tx_spsc) == 0u" in prepoll_fn
+    assert "dwc3_data_rx_generation(native.core) + usb_resume_epoch" in prepoll_fn
+    poll_fn = between(dbg_c_s, "void qcom_usb_debug_poll(void)", "int qcom_usb_debug_poll_active(void)")
+    assert poll_fn.index("data_moved = data_stage_tx_prepoll_owned();") < poll_fn.index("(void)poll_owned_ex(&log_moved);"), (
+        "data_stage_tx_prepoll_owned() MUST run before poll_owned_ex() (no-op at early boot, avoids mid-stream ZLPs when active)"
+    )
+    assert "data_moved = service_data_pipe_owned();" not in poll_fn, (
+        "Full service_data_pipe_owned() MUST NOT run ahead of COM6 poll_owned_ex()"
+    )
+    dwc3_struct = between(DWC3_C.read_text(encoding="utf-8"), "struct dwc3 {", "_Static_assert(sizeof(struct dwc3)")
+    assert dwc3_struct.index("mtp_ms_os_string") < dwc3_struct.index("data_rx_bytes"), (
+        "Port 1 telemetry counters MUST sit at tail of struct dwc3 to preserve COM6/EP0 field offsets"
+    )
+    assert "DWC3_DATA_ERR_STREAK_MAX" in DWC3_C.read_text(encoding="utf-8")
     irq_arm_fn = between(dbg_c_s, "int qcom_usb_debug_irq_arm(void)", "void qcom_usb_debug_irq_disarm(void)")
     assert "dwc3_data_tx_can_submit(native.core)" in irq_arm_fn
     assert "spsc_free(&usb_data_rx_spsc) != 0u" in irq_arm_fn
@@ -2291,6 +2308,147 @@ static void test_wave28_com7_203406_tail_boundaries_and_buserr_recovery(void) {{
     assert(dwc3_stop(d) == 0);
 }}
 
+/* Wave 28 P0 Early-Boot COM6 Isolation & Bounded Port 1 Fault Backoff Regression:
+ *   1. Exact cold-boot sequence (USBRST -> CONNECTDONE -> GET_DESC -> SET_ADDR -> SET_CONFIG ->
+ *      100 pre-DTR polls -> COM6 DTR=1 banner flush with COM7 DTR=0): 0 COM6 drops, 0 COM7 chatter.
+ *   2. Persistent EP_DATA_OUT (EP8) STARTTRANSFER fault during SET_CONFIG: caps retries at 4
+ *      (zero unbounded COMMAND_POLLS burn), COM6 stays 100% healthy, recovers on COM7 DTR 0->1.
+ *   3. Persistent EP_DATA_IN (EP9) STARTTRANSFER fault & 4x BUSERR storm: caps retries at 4,
+ *      drains stuck TX ring so dwc3_data_tx_can_submit()==0 && dwc3_data_tx_free()==0
+ *      (guarantees poll_active()==0 & irq_arm()==1, zero livelock), COM6 stays 100% healthy,
+ *      and CLEAR_FEATURE(0x84) / DTR 1->0->1 restores full COM7 transfer + terminating ZLP. */
+static void test_wave28_p0_earlyboot_isolation_and_fault_backoff(void) {{
+    static uint8_t ctx[DWC3_CONTEXT_BYTES] __attribute__((aligned(8)));
+    static uint8_t dma[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+    struct mock_hw hw;
+    struct dwc3_platform plat = {{
+        .cookie = &hw, .read32 = hw_rd, .write32 = hw_wr,
+        .delay_us = hw_delay, .dma_sync = hw_sync, .barrier = hw_barrier,
+    }};
+    struct dwc3_identity id = {{ 0x1209u, 0x316eu, "UniXNU", "Qualcomm XNU Debug", "QcomXnuUsbDebug" }};
+
+    /* 1. Cold-boot early enumeration with persistent EP_DATA_OUT (EP8) STARTTRANSFER fault */
+    init_mock_hw(&hw, dma, 32u, 16u, 134u, 4096u);
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    struct dwc3 *d = (struct dwc3 *)(void *)ctx;
+    assert(dwc3_start(d) == 0);
+
+    push_devt(&hw, DWC3_DEVT_USBRST);
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) == 2);
+
+    uint8_t dev_desc[18], cfg_desc[256];
+    uint32_t got_len = 0u;
+    host_ctrl_in(&hw, d, 0x80u, 6u, 0x0100u, 0u, 18u, dev_desc, &got_len, 0);
+    assert(got_len == 18u && dev_desc[0] == 18u && dev_desc[1] == 1u);
+    host_ctrl_out(&hw, d, 0x00u, 5u, 7u, 0u, NULL, 0u, 0); /* SET_ADDRESS(7) */
+    host_ctrl_in(&hw, d, 0x80u, 6u, 0x0200u, 0u, 226u, cfg_desc, &got_len, 0);
+    assert(got_len == 226u);
+
+    /* Inject persistent EP8 STARTTRANSFER error BEFORE SET_CONFIGURATION(1) */
+    hw.fail_ep_cmd_mask = (1u << 8);
+    host_ctrl_out(&hw, d, 0x00u, 9u, 1u, 0u, NULL, 0u, 0); /* SET_CONFIGURATION(1) */
+
+    /* Rapid pre-DTR polling (100 rounds): COM6/DWC3 must stay alive and EP8 must stop retrying at 4! */
+    for (unsigned i = 0; i < 100u; i++) {{
+        assert(dwc3_poll(d, 16) == 0);
+    }}
+    struct dwc3_data_stats dst;
+    struct dwc3_snapshot snap;
+    dwc3_data_get_stats(d, &dst);
+    dwc3_snapshot(d, &snap);
+    assert(snap.failed == 0 && snap.configured == 1u);
+    assert(dwc3_ready(d) == 0 && dwc3_data_ready(d) == 0 && dwc3_data_tx_can_submit(d) == 0);
+    assert(dst.rx_errors == 4u && dst.ep_out_active == 0u && hw.startxfer_count[8] == 4u);
+
+    /* COM6 DTR=1 banner flush MUST succeed cleanly even while EP8 is faulted & COM7 DTR=0 */
+    static const char banner[] = "QCOM XNU USB CDC ACM v2 (early-boot isolation check)\\n";
+    assert(dwc3_queue(d, banner, sizeof(banner) - 1u) == sizeof(banner) - 1u);
+    host_ctrl_out(&hw, d, 0x21u, 0x22u, 1u, 0u, NULL, 0u, 0); /* COM6 DTR=1 */
+    assert(dwc3_ready(d) == 1 && dwc3_data_ready(d) == 0);
+    assert((mock_trb(&hw, 5)->size & DWC3_TRB_SIZE_MASK) == sizeof(banner) - 1u);
+    assert(memcmp(dma + 8192u + 5u * 4096u, banner, sizeof(banner) - 1u) == 0);
+    mock_trb(&hw, 5)->size = 0u;
+    push_depevt(&hw, 5, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    assert(dwc3_queued(d) == 0u && dwc3_dropped(d) == 0u && hw.startxfer_count[8] == 4u);
+
+    /* Clear EP8 fault and open COM7 (DTR 0->1): EP8 MUST immediately self-heal and arm! */
+    hw.fail_ep_cmd_mask = 0u;
+    host_ctrl_out(&hw, d, 0x21u, 0x22u, 1u, 2u, NULL, 0u, 0); /* COM7 DTR=1 */
+    assert(dwc3_data_ready(d) == 1);
+    dwc3_data_get_stats(d, &dst);
+    assert(dst.ep_out_active == 1u && hw.startxfer_count[8] == 5u);
+    /* Deliver 1024 B RX on recovered EP8 */
+    static uint8_t rx_pat[1024], rx_got[1024];
+    for (size_t i = 0; i < sizeof(rx_pat); i++) rx_pat[i] = (uint8_t)(i ^ 0xA5u);
+    memcpy(dma + 0x10000u, rx_pat, sizeof(rx_pat));
+    mock_trb(&hw, 8)->size = 32768u - (uint32_t)sizeof(rx_pat);
+    push_depevt(&hw, 8, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    assert(dwc3_data_read(d, rx_got, sizeof(rx_got)) == sizeof(rx_pat));
+    assert(memcmp(rx_got, rx_pat, sizeof(rx_pat)) == 0);
+
+    /* 2. Persistent EP_DATA_IN (EP9) STARTTRANSFER fault: caps at 4, drains ring, 0 livelock! */
+    static uint8_t tx_pat[8192];
+    for (size_t i = 0; i < sizeof(tx_pat); i++) tx_pat[i] = (uint8_t)((i * 13u + 7u) & 0xffu);
+    hw.fail_ep_cmd_mask = (1u << 9);
+    uint32_t ep9_before = hw.startxfer_count[9];
+    assert(dwc3_data_write(d, tx_pat, sizeof(tx_pat)) == sizeof(tx_pat));
+    assert(dwc3_data_tx_can_submit(d) == 1);
+    for (unsigned i = 0; i < 20u; i++) {{
+        assert(dwc3_poll(d, 16) == 0);
+    }}
+    dwc3_data_get_stats(d, &dst);
+    assert(hw.startxfer_count[9] == ep9_before + 4u && dst.tx_errors == 4u);
+    assert(dst.ep_in_active == 0u && dst.tx_pending == 0u && dst.zlp_pending == 0u);
+    assert(dst.tx_free == 0u && dwc3_data_tx_free(d) == 0u && dwc3_data_tx_can_submit(d) == 0);
+    /* Writing while faulted must return 0 (never refills stuck ring to re-trigger irq_arm spin) */
+    assert(dwc3_data_write(d, tx_pat, 64u) == 0u);
+    /* COM6 MUST remain 100% unaffected during EP9 fault */
+    assert(dwc3_queue(d, "OK\\n", 3u) == 3u);
+    assert(dwc3_poll(d, 16) == 0);
+    assert((mock_trb(&hw, 5)->size & DWC3_TRB_SIZE_MASK) == 3u);
+    mock_trb(&hw, 5)->size = 0u;
+    push_depevt(&hw, 5, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1 && dwc3_queued(d) == 0u);
+
+    /* Clear EP9 fault & issue CLEAR_FEATURE(ENDPOINT_HALT, ep=0x84): full COM7 recovery + ZLP! */
+    hw.fail_ep_cmd_mask = 0u;
+    host_ctrl_out(&hw, d, 0x02u, 0x01u, 0u, 0x84u, NULL, 0u, 0);
+    assert(dwc3_data_tx_free(d) == DWC3_DATA_TX_BYTES);
+    assert(dwc3_data_write(d, tx_pat, 4096u) == 4096u);
+    assert(dwc3_data_tx_can_submit(d) == 1);
+    assert(dwc3_poll(d, 16) == 0);
+    assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 4096u);
+    assert(memcmp(dma + 0x18000u, tx_pat, 4096u) == 0);
+    mock_trb(&hw, 9)->size = 0u;
+    push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    /* Exact 4096 B end-of-stream must arm terminating ZLP */
+    assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 0u);
+    push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    dwc3_data_get_stats(d, &dst);
+    assert(dst.tx_zlp == 1u && dst.tx_pending == 0u && dst.ep_in_active == 0u);
+
+    /* 3. Persistent 4x EP_DATA_IN BUSERR storm: caps at 4, drains ring, recovers on DTR 1->0->1 */
+    assert(dwc3_data_write(d, tx_pat, 4096u) == 4096u);
+    assert(dwc3_poll(d, 16) == 0);
+    for (unsigned b = 0; b < 4u; b++) {{
+        push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, DEPEVT_STATUS_BUSERR);
+        assert(dwc3_poll(d, 16) == 1);
+    }}
+    dwc3_data_get_stats(d, &dst);
+    assert(dst.tx_errors == 8u && dst.ep_in_active == 0u && dst.tx_pending == 0u);
+    assert(dwc3_data_tx_free(d) == 0u && dwc3_data_tx_can_submit(d) == 0);
+    /* DTR 1->0->1 resets fault streak cleanly */
+    host_ctrl_out(&hw, d, 0x21u, 0x22u, 0u, 2u, NULL, 0u, 0);
+    host_ctrl_out(&hw, d, 0x21u, 0x22u, 1u, 2u, NULL, 0u, 0);
+    assert(dwc3_data_ready(d) == 1 && dwc3_data_tx_free(d) == DWC3_DATA_TX_BYTES);
+    assert(dwc3_ready(d) == 1 && dwc3_stop(d) == 0);
+}}
+
 int main(void) {{
     test_descriptors_and_fifo_budget();
     test_ep0_protocol_ntb16_hotplug_and_com7_64mb();
@@ -2303,8 +2461,9 @@ int main(void) {{
     test_wave23_ncm_zcopy_and_burst_zero_drop();
     test_wave25_pcpu_no_false_drop_and_dwc3_fault_cleanup();
     test_wave26_dwc3_esd_errticerr_overflow_and_phy_reinit();
+    test_wave28_p0_earlyboot_isolation_and_fault_backoff();
     test_wave28_com7_203406_tail_boundaries_and_buserr_recovery();
-    printf("    [PASS] Wave 28 COM7 203406B/ZLP/BUSERR + Wave 26 ESD/QMP + Wave 25 PCPU/DWC3 + Wave 23 NCM ZC + Wave 21 SS PASS\\n");
+    printf("    [PASS] Wave 28 P0 EarlyBoot/Backoff + COM7 203406B/ZLP/BUSERR + Wave 26 ESD/QMP + Wave 25 PCPU/DWC3 + Wave 23 NCM ZC + Wave 21 SS PASS\\n");
     return 0;
 }}
 """

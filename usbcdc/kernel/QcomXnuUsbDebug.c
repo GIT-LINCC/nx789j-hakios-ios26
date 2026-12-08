@@ -101,6 +101,7 @@ static volatile uint32_t control_reboot_seq, control_reboot_generation;
 static volatile uint64_t control_reboot_session;
 
 static void platform_smc_reset(void) __attribute__((noreturn));
+static void data_reset_cached_owned(void);
 static void data_sync_init_owned(void);
 static void data_mark_down_owned(void);
 static void ncm_sync_init_owned(void);
@@ -1346,7 +1347,7 @@ int qcom_usb_debug_init(void)
     usb_diag_polling = 0;
     if (usb_diag_mode >= 201u && usb_diag_mode <= 203u) diag_reset(12);
     diag_checkpoint(QCOM_USB_DEBUG_DIAG_ENUM_DONE);
-    data_sync_init_owned();
+    data_reset_cached_owned();
     ncm_sync_init_owned();
     mtp_sync_init_owned();
     native.status.phase = QCOM_USB_DEBUG_ACTIVE;
@@ -1845,6 +1846,7 @@ struct qud_spsc {
 
 static struct qud_spsc usb_data_rx_spsc;
 static struct qud_spsc usb_data_tx_spsc;
+static uint8_t usb_data_stage[32768] __attribute__((aligned(64)));
 static volatile uint32_t usb_data_rx_floor;
 static volatile uint32_t usb_data_ready_flag;
 static volatile uint32_t usb_data_gen_cached;
@@ -2019,6 +2021,29 @@ void qcom_usb_data_get_stats(struct qcom_usb_data_stats *out)
     out->rx_overflow = __atomic_load_n(&usb_data_rx_ovf_cached, __ATOMIC_RELAXED);
 }
 
+/* Minimal early-boot Port 1 cache init: zero calls into dwc3_data_get_stats() during
+ * STARTUP_SUB_KPRINTF so COM6 early-boot execution stays strictly isolated. */
+static void data_reset_cached_owned(void)
+{
+    __atomic_store_n(&usb_data_ready_flag, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_gen_cached, usb_resume_epoch, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_speed_mbps_cached, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_mps_cached, 512u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_trb_max_cached, 4096u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_ep_in_act_cached, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_ep_out_act_cached, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_zlp_pend_cached, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_dwc_rx_pend_cached, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_dwc_tx_pend_cached, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_dwc_tx_free_cached, DWC3_DATA_TX_BYTES, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_tx_can_submit_flag, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_tx_has_room_flag, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_rx_floor, __atomic_load_n(&usb_data_rx_spsc.head, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+    usb_data_prev_rx_bytes = 0u;
+    usb_data_prev_tx_bytes = 0u;
+    usb_data_prev_tx_zlp = 0u;
+}
+
 static void data_sync_init_owned(void)
 {
     struct dwc3_data_stats dst;
@@ -2060,11 +2085,38 @@ static void data_mark_down_owned(void)
     __atomic_store_n(&usb_data_burst_until, 0u, __ATOMIC_RELEASE);
 }
 
+/* Fast-path pre-poll Port 1 TX staging: strict 2-load no-op during early boot and whenever
+ * COM7 is idle or has no pending TX SPSC data (preserves COM6 poll_owned_ex() call order),
+ * while staging active 200 KiB+ COM7 TX before dwc3_poll() handles XFERCOMPLETE so no
+ * spurious mid-stream ZLP fires. Skips staging if generation rolled over so post-poll
+ * service_data_pipe_owned() flushes stale pre-reconnect bytes cleanly. */
+static unsigned int data_stage_tx_prepoll_owned(void)
+{
+    unsigned int moved = 0u;
+    if (!native.core_initialized || !dwc3_data_ready(native.core) ||
+        spsc_used(&usb_data_tx_spsc) == 0u)
+        return 0u;
+    if (dwc3_data_rx_generation(native.core) + usb_resume_epoch !=
+        __atomic_load_n(&usb_data_gen_cached, __ATOMIC_RELAXED))
+        return 0u;
+    for (unsigned int step = 0u; step < 4u; step++) {
+        size_t tx_avail = spsc_used(&usb_data_tx_spsc);
+        size_t dwc_room = dwc3_data_tx_free(native.core);
+        size_t chunk = tx_avail < dwc_room ? tx_avail : dwc_room;
+        if (chunk > sizeof(usb_data_stage)) chunk = sizeof(usb_data_stage);
+        if (!chunk) break;
+        size_t got = spsc_pop(&usb_data_tx_spsc, usb_data_stage, chunk);
+        if (!got) break;
+        (void)dwc3_data_write(native.core, usb_data_stage, got);
+        moved = 1u;
+    }
+    return moved;
+}
+
 /* Service Port 1 SPSC <-> DWC3 inside acquire() on boot CPU. Returns 1 if data moved or progressed. */
 static unsigned int service_data_pipe_owned(void)
 {
     unsigned int moved = 0;
-    static uint8_t stage[32768];
     struct dwc3_data_stats dst;
     uint32_t prev_gen, gen;
     int rdy;
@@ -2115,11 +2167,11 @@ static unsigned int service_data_pipe_owned(void)
         size_t rx_avail = dwc3_data_rx_pending(native.core);
         size_t spsc_room = spsc_free(&usb_data_rx_spsc);
         size_t chunk = rx_avail < spsc_room ? rx_avail : spsc_room;
-        if (chunk > sizeof(stage)) chunk = sizeof(stage);
+        if (chunk > sizeof(usb_data_stage)) chunk = sizeof(usb_data_stage);
         if (!chunk) break;
-        size_t got = dwc3_data_read(native.core, stage, chunk);
+        size_t got = dwc3_data_read(native.core, usb_data_stage, chunk);
         if (!got) break;
-        (void)spsc_push(&usb_data_rx_spsc, stage, got);
+        (void)spsc_push(&usb_data_rx_spsc, usb_data_stage, got);
         moved = 1u;
     }
 
@@ -2135,11 +2187,11 @@ static unsigned int service_data_pipe_owned(void)
             size_t tx_avail = spsc_used(&usb_data_tx_spsc);
             size_t dwc_room = dwc3_data_tx_free(native.core);
             size_t chunk = tx_avail < dwc_room ? tx_avail : dwc_room;
-            if (chunk > sizeof(stage)) chunk = sizeof(stage);
+            if (chunk > sizeof(usb_data_stage)) chunk = sizeof(usb_data_stage);
             if (!chunk) break;
-            size_t got = spsc_pop(&usb_data_tx_spsc, stage, chunk);
+            size_t got = spsc_pop(&usb_data_tx_spsc, usb_data_stage, chunk);
             if (!got) break;
-            (void)dwc3_data_write(native.core, stage, got);
+            (void)dwc3_data_write(native.core, usb_data_stage, got);
             moved = 1u;
         }
     }
@@ -3084,9 +3136,9 @@ void qcom_usb_debug_poll(void)
         control_bytes_count = 0;
         if (native.status.phase != QCOM_USB_DEBUG_ACTIVE || !acquire(&flags)) break;
         mtp_sync_status_code_owned();
-        /* Stage pending Port 1 TX into dwc3.data_tx BEFORE dwc3_poll() handles XFERCOMPLETE
-         * and runs pump(), matching COM6 backlog_drain_owned() order so no mid-stream ZLP fires. */
-        data_moved = service_data_pipe_owned();
+        /* Fast-path pre-poll Port 1 TX staging (strict no-op during early boot / idle COM7;
+         * stages active 200 KiB+ TX before dwc3_poll() handles XFERCOMPLETE to avoid mid-stream ZLP). */
+        data_moved = data_stage_tx_prepoll_owned();
         (void)poll_owned_ex(&log_moved);
         data_moved |= service_data_pipe_owned();
         ncm_moved = service_ncm_pipe_owned(&ncm_ev);
@@ -3135,7 +3187,7 @@ void qcom_usb_debug_poll(void)
             unsigned int ncm_ev = 0;
             unsigned int mtp_ev = 0;
             unsigned int dm, nm, mm;
-            dm = service_data_pipe_owned();
+            dm = data_stage_tx_prepoll_owned();
             (void)poll_owned();
             dm |= service_data_pipe_owned();
             nm = service_ncm_pipe_owned(&ncm_ev);

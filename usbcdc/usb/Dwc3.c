@@ -49,6 +49,7 @@
  * prevents Windows 10/11 KMDF usbser.sys ContinuousReader silent 1024 B CE_RXOVER drops while
  * keeping full 32 KiB Bulk-OUT RX and full 32 KiB SuperSpeed Bulk-IN throughput. */
 #define DATA_IN_HS_BYTES 4096u
+#define DWC3_DATA_ERR_STREAK_MAX 4u
 #define NCM_NOTIFY_OFFSET 0x20000u
 #define NCM_OUT_OFFSET    0x24000u
 #define NCM_IN_OFFSET     0x28000u
@@ -90,8 +91,6 @@ struct dwc3 {
     uint64_t rx_overflow;
     uint32_t data_rx_head, data_rx_tail, data_rx_used, data_rx_generation;
     uint32_t data_tx_head, data_tx_tail, data_tx_used, data_in_length;
-    uint64_t data_rx_bytes, data_tx_bytes, data_tx_chunks, data_tx_zlp;
-    uint64_t data_tx_errors, data_rx_errors, data_rx_overflow;
     uint32_t packet_size;
     uint32_t resource[EP_COUNT];
     uint8_t active[EP_COUNT];
@@ -123,6 +122,10 @@ struct dwc3 {
     uint64_t dropped;
     uint8_t device_descriptor[18], manufacturer[64], product[64], serial[64], ncm_mac_string[32];
     uint8_t mtp_if_string[16], mtp_ms_os_string[USB_MTP_MS_OS_STR_BYTES];
+    /* Keep Port 1 telemetry & fault-backoff counters at tail so COM6/EP0/NCM/MTP offsets stay invariant. */
+    uint8_t data_rx_err_streak, data_tx_err_streak;
+    uint64_t data_rx_bytes, data_tx_bytes, data_tx_chunks, data_tx_zlp;
+    uint64_t data_tx_errors, data_rx_errors, data_rx_overflow;
 };
 
 _Static_assert(sizeof(struct dwc3) <= DWC3_CONTEXT_BYTES,
@@ -423,6 +426,8 @@ static void data_rings_reset(struct dwc3 *d)
     d->data_rx_head = d->data_rx_tail = d->data_rx_used = 0;
     d->data_tx_head = d->data_tx_tail = d->data_tx_used = 0;
     d->data_zlp_pending = 0;
+    d->data_rx_err_streak = 0u;
+    d->data_tx_err_streak = 0u;
     d->data_rx_generation++;
 }
 static uint32_t txf_dep(const struct dwc3 *d, uint32_t reg)
@@ -948,6 +953,10 @@ static int setup_request(struct dwc3 *d)
                 }
                 d->data_in_length = 0;
                 data_rings_reset(d);
+            } else if (!d->data_dtr && new_dtr) {
+                /* Fresh COM7 host open clears any bounded Port 1 error backoff. */
+                d->data_rx_err_streak = 0u;
+                d->data_tx_err_streak = 0u;
             }
             d->data_dtr = new_dtr;
         }
@@ -1066,7 +1075,8 @@ static int setup_request(struct dwc3 *d)
         if (ep == EP_MTP_IN) { d->mtp_in_length = 0u; d->mtp_zlp_pending = 0u; }
         else if (ep == EP_MTP_OUT) { d->mtp_rx_pending = 0u; d->mtp_rx_len = 0u; }
         else if (ep == EP_MTP_INTR) { d->mtp_intr_pending = 0u; d->mtp_intr_len = 0u; }
-        else if (ep == EP_DATA_IN) { d->data_in_length = 0u; d->data_zlp_pending = 0u; }
+        else if (ep == EP_DATA_IN) { d->data_in_length = 0u; d->data_zlp_pending = 0u; d->data_tx_err_streak = 0u; }
+        else if (ep == EP_DATA_OUT) { d->data_rx_err_streak = 0u; }
         else if (ep == EP_IN) { d->in_length = 0u; d->zlp_pending = 0u; }
         if (ep >= EP_MTP_OUT) {
             if (ep_command(d, ep, DWC3_DEPCMD_CLEARSTALL, 0, 0, 0) != 0) {
@@ -1213,15 +1223,18 @@ static int pump(struct dwc3 *d)
             d->in_length = n;
         }
     }
-    /* Port 1 (High-Speed Data): arm 32 KiB bulk-OUT only when >= 32 KiB ring space free (HW NAK flow control!) */
-    if (!d->active[EP_DATA_OUT] && (DWC3_DATA_RX_BYTES - d->data_rx_used) >= DATA_EP_BYTES) {
+    /* Port 1 (High-Speed Data): arm 32 KiB bulk-OUT only when >= 32 KiB ring space free (HW NAK flow control!).
+     * Bound consecutive STARTTRANSFER failures so a faulted EP8 can never burn COMMAND_POLLS or starve COM6. */
+    if (!d->active[EP_DATA_OUT] && d->data_rx_err_streak < DWC3_DATA_ERR_STREAK_MAX &&
+        (DWC3_DATA_RX_BYTES - d->data_rx_used) >= DATA_EP_BYTES) {
         if (transfer(d, EP_DATA_OUT, DWC3_TRBCTL_NORMAL, DATA_EP_BYTES)) {
             d->data_rx_errors++;
+            d->data_rx_err_streak++;
         }
     }
     /* Port 1 bulk-IN: 4 KiB paced chunks in HS (protects Win11 usbser.sys ContinuousReader from
-     * silent 1024 B CE_RXOVER drops), full 32 KiB chunks in SuperSpeed, with fast linear copy. */
-    if (d->data_dtr && !d->active[EP_DATA_IN]) {
+     * silent 1024 B CE_RXOVER drops), full 32 KiB chunks in SuperSpeed, with bounded fault backoff. */
+    if (d->data_dtr && !d->active[EP_DATA_IN] && d->data_tx_err_streak < DWC3_DATA_ERR_STREAK_MAX) {
         uint32_t max_trb = d->super_speed ? DATA_EP_BYTES : DATA_IN_HS_BYTES;
         n = d->data_tx_used < max_trb ? d->data_tx_used : max_trb;
         if (n || d->data_zlp_pending) {
@@ -1232,6 +1245,12 @@ static int pump(struct dwc3 *d)
             if (n > first) copy(dst + first, d->data_tx, n - first);
             if (transfer(d, EP_DATA_IN, DWC3_TRBCTL_NORMAL, n)) {
                 d->data_tx_errors++;
+                if (++d->data_tx_err_streak >= DWC3_DATA_ERR_STREAK_MAX) {
+                    /* Persistent HW failure after bounded retries: drain stuck TX ring & ZLP
+                     * so dwc3_data_tx_can_submit() returns 0 and never livelocks irq_arm(). */
+                    d->data_tx_head = d->data_tx_tail = d->data_tx_used = 0u;
+                    d->data_zlp_pending = 0u;
+                }
             } else {
                 d->data_in_length = n;
                 d->data_zlp_pending = 0u;
@@ -1454,8 +1473,19 @@ static int handle_event(struct dwc3 *d, uint32_t event)
             if (ep >= EP_MTP_OUT) { d->mtp_drops++; return 0; }
             if (ep == EP_NCM_IN) { d->ncm_in_length = 0u; d->ncm_tx_errors++; return 0; }
             if (ep >= EP_NCM_NOTIFY) { d->ncm_rx_errors++; return 0; }
-            if (ep == EP_DATA_IN) { d->data_in_length = 0u; d->data_zlp_pending = 0u; d->data_tx_errors++; return 0; }
-            if (ep == EP_DATA_OUT) { d->data_rx_errors++; return 0; }
+            if (ep == EP_DATA_IN) {
+                d->data_in_length = 0u; d->data_zlp_pending = 0u; d->data_tx_errors++;
+                if (d->data_tx_err_streak < DWC3_DATA_ERR_STREAK_MAX &&
+                    ++d->data_tx_err_streak >= DWC3_DATA_ERR_STREAK_MAX) {
+                    d->data_tx_head = d->data_tx_tail = d->data_tx_used = 0u;
+                }
+                return 0;
+            }
+            if (ep == EP_DATA_OUT) {
+                d->data_rx_errors++;
+                if (d->data_rx_err_streak < DWC3_DATA_ERR_STREAK_MAX) d->data_rx_err_streak++;
+                return 0;
+            }
             return -8;
         }
         if (ep < 2 && DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) == DWC3_TRBSTS_SETUP_PENDING)
@@ -1467,8 +1497,19 @@ static int handle_event(struct dwc3 *d, uint32_t event)
             if (ep >= EP_MTP_OUT) { d->mtp_drops++; return 0; }
             if (ep == EP_NCM_IN) { d->ncm_in_length = 0u; d->ncm_tx_errors++; return 0; }
             if (ep >= EP_NCM_NOTIFY) { d->ncm_rx_errors++; return 0; }
-            if (ep == EP_DATA_IN) { d->data_in_length = 0u; d->data_zlp_pending = 0u; d->data_tx_errors++; return 0; }
-            if (ep == EP_DATA_OUT) { d->data_rx_errors++; return 0; }
+            if (ep == EP_DATA_IN) {
+                d->data_in_length = 0u; d->data_zlp_pending = 0u; d->data_tx_errors++;
+                if (d->data_tx_err_streak < DWC3_DATA_ERR_STREAK_MAX &&
+                    ++d->data_tx_err_streak >= DWC3_DATA_ERR_STREAK_MAX) {
+                    d->data_tx_head = d->data_tx_tail = d->data_tx_used = 0u;
+                }
+                return 0;
+            }
+            if (ep == EP_DATA_OUT) {
+                d->data_rx_errors++;
+                if (d->data_rx_err_streak < DWC3_DATA_ERR_STREAK_MAX) d->data_rx_err_streak++;
+                return 0;
+            }
             return -8;
         }
         if (ep == EP_OUT) {
@@ -1487,7 +1528,12 @@ static int handle_event(struct dwc3 *d, uint32_t event)
             d->zlp_pending = d->in_length != 0 && residual == 0 &&
                              (d->in_length % d->packet_size) == 0;
         } else if (ep == EP_DATA_OUT) {
-            if (residual > DATA_EP_BYTES) { d->data_rx_errors++; return 0; }
+            if (residual > DATA_EP_BYTES) {
+                d->data_rx_errors++;
+                if (d->data_rx_err_streak < DWC3_DATA_ERR_STREAK_MAX) d->data_rx_err_streak++;
+                return 0;
+            }
+            d->data_rx_err_streak = 0u;
             uint32_t got = DATA_EP_BYTES - residual;
             if (got) {
                 uint32_t sbytes = (got + 63u) & ~63u;
@@ -1501,8 +1547,13 @@ static int handle_event(struct dwc3 *d, uint32_t event)
                 d->data_tx_errors++;
                 d->data_in_length = 0u;
                 d->data_zlp_pending = 0u;
+                if (d->data_tx_err_streak < DWC3_DATA_ERR_STREAK_MAX &&
+                    ++d->data_tx_err_streak >= DWC3_DATA_ERR_STREAK_MAX) {
+                    d->data_tx_head = d->data_tx_tail = d->data_tx_used = 0u;
+                }
                 return 0;
             }
+            d->data_tx_err_streak = 0u;
             uint32_t sent = d->data_in_length - residual;
             if (sent > d->data_tx_used) sent = d->data_tx_used;
             d->data_tx_tail = (d->data_tx_tail + sent) & DATA_TX_MASK;
@@ -2062,7 +2113,9 @@ size_t dwc3_data_write(struct dwc3 *d, const void *bytes, size_t count)
 {
     const uint8_t *p = bytes;
     size_t avail, n, first;
-    if (!d || !d->initialized || !bytes || !count || d->data_tx_used >= DWC3_DATA_TX_BYTES) return 0;
+    if (!d || !d->initialized || !bytes || !count ||
+        d->data_tx_err_streak >= DWC3_DATA_ERR_STREAK_MAX ||
+        d->data_tx_used >= DWC3_DATA_TX_BYTES) return 0;
     avail = DWC3_DATA_TX_BYTES - d->data_tx_used;
     n = count < avail ? count : avail;
     first = DWC3_DATA_TX_BYTES - d->data_tx_head;
@@ -2089,11 +2142,16 @@ size_t dwc3_data_read(struct dwc3 *d, void *bytes, size_t count)
 }
 size_t dwc3_data_rx_pending(const struct dwc3 *d) { return d ? d->data_rx_used : 0; }
 size_t dwc3_data_tx_pending(const struct dwc3 *d) { return d ? d->data_tx_used : 0; }
-size_t dwc3_data_tx_free(const struct dwc3 *d) { return d ? (DWC3_DATA_TX_BYTES - d->data_tx_used) : 0; }
+size_t dwc3_data_tx_free(const struct dwc3 *d)
+{
+    if (!d || !d->initialized || d->data_tx_err_streak >= DWC3_DATA_ERR_STREAK_MAX) return 0u;
+    return DWC3_DATA_TX_BYTES - d->data_tx_used;
+}
 uint32_t dwc3_data_rx_generation(const struct dwc3 *d) { return d ? d->data_rx_generation : 0; }
 int dwc3_data_tx_can_submit(const struct dwc3 *d)
 {
     return dwc3_data_ready(d) && !d->active[EP_DATA_IN] &&
+           d->data_tx_err_streak < DWC3_DATA_ERR_STREAK_MAX &&
            (d->data_tx_used > 0u || d->data_zlp_pending != 0u);
 }
 void dwc3_data_get_stats(const struct dwc3 *d, struct dwc3_data_stats *out)
@@ -2110,7 +2168,8 @@ void dwc3_data_get_stats(const struct dwc3 *d, struct dwc3_data_stats *out)
     out->zlp_pending = d->data_zlp_pending;
     out->rx_pending = d->data_rx_used;
     out->tx_pending = d->data_tx_used;
-    out->tx_free = DWC3_DATA_TX_BYTES - d->data_tx_used;
+    out->tx_free = (d->data_tx_err_streak >= DWC3_DATA_ERR_STREAK_MAX) ?
+                   0u : (DWC3_DATA_TX_BYTES - d->data_tx_used);
     out->rx_bytes = d->data_rx_bytes;
     out->tx_bytes = d->data_tx_bytes;
     out->tx_chunks = d->data_tx_chunks;
