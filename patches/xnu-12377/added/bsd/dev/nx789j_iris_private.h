@@ -516,7 +516,75 @@ struct iris_session {
 	uint8_t             dec_out_fifo[IRIS_RAW_POOL_MAX];
 	uint32_t            dec_out_head;
 	uint32_t            dec_out_tail;
+	uint8_t             close_retries;
 };
+
+/* REDWOOD_IRIS_W18_KERNEL_CORE_BEGIN */
+/*
+ * Wave 18 SM8750 Iris VPU v3.5 Kernel Hardening Core (pure integer C11, FP_ARITH=0):
+ *   - Workload-tiered MC0 DDR bandwidth scaling (light 1.2GB/s, std 1.6GB/s, 4K60/P010 3.2GB/s, idle 0)
+ *   - Adaptive low-latency HFI polling backoff (50us fast window -> steady interval)
+ *   - Bounds-checked HFI CMDQ/MSGQ ring arithmetic + 4K60 CMDQ backpressure retry constants
+ */
+#define IRIS_BCM_MC0_BW_LIGHT_KBPS      1200000ULL
+#define IRIS_BCM_MC0_BW_STD_KBPS        1600000ULL
+#define IRIS_BCM_MC0_BW_HIGH_KBPS       3200000ULL
+#define IRIS_CMDQ_BP_MAX_RETRIES        40u
+#define IRIS_SESSION_CLOSE_MAX_RETRIES  2u
+
+static inline uint64_t
+iris_session_eff_px_per_sec(uint32_t width, uint32_t height, uint32_t fps, bool is_10bit)
+{
+	uint64_t f = (fps == 0u) ? 30ULL : (fps > 240u ? 240ULL : (uint64_t)fps);
+	uint64_t px = (uint64_t)width * (uint64_t)height * f;
+	if (is_10bit) {
+		px = (px * 5ULL) / 4ULL;
+	}
+	return px;
+}
+
+static inline uint32_t
+iris_aggregate_mc0_bw_kbps(uint64_t total_eff_px_per_sec, uint32_t active_sessions)
+{
+	if (active_sessions == 0u) {
+		return 0u;
+	}
+	if (active_sessions > 1u || total_eff_px_per_sec > 270000000ULL) {
+		return (uint32_t)IRIS_BCM_MC0_BW_HIGH_KBPS;
+	}
+	if (total_eff_px_per_sec > 65000000ULL) {
+		return (uint32_t)IRIS_BCM_MC0_BW_STD_KBPS;
+	}
+	return (uint32_t)IRIS_BCM_MC0_BW_LIGHT_KBPS;
+}
+
+static inline uint32_t
+iris_poll_sleep_us(uint32_t iter, uint32_t steady_us)
+{
+	if (iter < 16u && steady_us > 50u) {
+		return 50u;
+	}
+	return steady_us;
+}
+
+static inline uint32_t
+iris_cmdq_free_dwords(uint32_t rd, uint32_t wr, uint32_t q_dwords)
+{
+	if (q_dwords < 2u || rd >= q_dwords || wr >= q_dwords) {
+		return 0u;
+	}
+	return (rd > wr) ? (rd - wr - 1u) : (q_dwords - (wr - rd) - 1u);
+}
+
+static inline uint32_t
+iris_msgq_avail_dwords(uint32_t rd, uint32_t wr, uint32_t q_dwords)
+{
+	if (q_dwords < 2u || rd >= q_dwords || wr >= q_dwords) {
+		return 0u;
+	}
+	return (wr >= rd) ? (wr - rd) : (q_dwords - rd + wr);
+}
+/* REDWOOD_IRIS_W18_KERNEL_CORE_END */
 
 struct iris_controller {
 	bool                    fw_checked;
@@ -555,7 +623,7 @@ struct iris_controller {
 	uint32_t                next_packet_id;
 	uint32_t                next_wire_session_id;
 
-	/* Diagnostic telemetry */
+	/* Diagnostic telemetry & Wave 18 power/backpressure counters */
 	uint32_t                enc_sessions_opened;
 	uint32_t                dec_sessions_opened;
 	uint64_t                enc_frames_total;
@@ -565,6 +633,14 @@ struct iris_controller {
 	uint64_t                dec_us_total;
 	uint32_t                dec_us_max;
 	int                     last_error;
+	uint32_t                target_mc0_bw_kbps;
+	uint32_t                mc0_bw_kbps;
+	uint32_t                bringup_us;
+	uint32_t                rpmh_drops;
+	uint32_t                reap_count;
+	uint32_t                cmdq_backpressure;
+	uint32_t                msgq_drops;
+	uint8_t                 hfi_rx_buf[2048];
 
 	struct iris_session     sessions[IRIS_MAX_SESSIONS];
 };

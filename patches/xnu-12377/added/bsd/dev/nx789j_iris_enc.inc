@@ -387,10 +387,6 @@ iris_hfi_enc_session_open(struct iris_session *s)
 		return EBUSY;
 	}
 	s->wire_session_id = ++g_iris.next_wire_session_id;
-	iris_say("enc open slot=%u wire=%u codec=%s %ux%u@%ufps br=%u gop=%u rc=%u stg=%u\n",
-	    s->session_id, s->wire_session_id, is_hevc ? "HEVC" : "H264",
-	    s->width, s->height, s->enc_fps, s->enc_bitrate, s->enc_gop,
-	    s->enc_rc_mode, s->enc_stage);
 
 	int err = iris_enc_alloc_buffers(s);
 	if (err != 0) {
@@ -506,8 +502,10 @@ iris_hfi_enc_session_open(struct iris_session *s)
 		s->enc_bs_state[i] = IRIS_BUF_QUEUED;
 	}
 
-	iris_say("enc ready slot=%u wire=%u raw_sz=%u bs_pool=%u\n",
-	    s->session_id, s->wire_session_id, s->raw_frame_size, s->bs_count);
+	iris_say("enc ready slot=%u wire=%u codec=%s %ux%u@%ufps br=%u gop=%u rc=%u stg=%u 10b=%u raw_sz=%u bs_pool=%u\n",
+	    s->session_id, s->wire_session_id, is_hevc ? "HEVC" : "H264",
+	    s->width, s->height, s->enc_fps, s->enc_bitrate, s->enc_gop,
+	    s->enc_rc_mode, s->enc_stage, s->is_10bit ? 1u : 0u, s->raw_frame_size, s->bs_count);
 	return 0;
 }
 
@@ -695,7 +693,7 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 				return -r;
 			}
 			if (r == 0) {
-				iris_sleep_us(200u);
+				iris_sleep_us(iris_poll_sleep_us(wait, 200u));
 			}
 		}
 		if (raw_idx < 0) {
@@ -773,7 +771,8 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 			return -out;
 		}
 		if (out > 0) {
-			uint64_t dt = iris_now_us() - t0;
+			uint64_t t1 = iris_now_us();
+			uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
 			req->encode_us = dt > UINT32_MAX ? UINT32_MAX : (uint32_t)dt;
 			g_iris.enc_frames_total++;
 			g_iris.enc_us_total += dt;
@@ -803,7 +802,7 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 			req->flags = IRIS_ENC_OUT_NEED_MORE;
 			return 0;
 		}
-		iris_sleep_us(200u);
+		iris_sleep_us(iris_poll_sleep_us(i, 200u));
 	}
 	if (poll) {
 		req->flags = IRIS_ENC_OUT_NEED_MORE;

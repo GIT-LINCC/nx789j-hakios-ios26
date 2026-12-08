@@ -27,6 +27,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 SCHEMA_VERSION = "nx789j.iris.video_e2e.v1"
+DEVICE_SAFE_PATH = "/redwood/bin:/var/jb/usr/sbin:/var/jb/usr/bin:/usr/sbin:/sbin:/usr/bin:/bin"
+READONLY_SYSCTL_ALLOWLIST = frozenset({"hw.nx789j_iris_diag"})
+LIVE_PORT_RE = re.compile(
+    r"^(?:COM\d{1,3}|/dev/(?:tty(?:USB|ACM|S)\d+|(?:tty|cu)\.[A-Za-z0-9._-]+))$",
+    re.I,
+)
+HOT_STATUS_RE = re.compile(r"^status\s*=\s*(-?\d+)\s*:\s*(.*)$")
 
 DIAG_KV_RE = re.compile(r"\b([a-zA-Z0-9_]+)=(-?\d+)\b")
 DIAG_LINE_RE = re.compile(r"(?:\[(before|after)\]\s*)?hw\.nx789j_iris_diag:\s*(.+)$")
@@ -89,6 +96,12 @@ def parse_diag_snapshot(raw: str) -> Dict[str, Any]:
         "last_err": kv.get("last_err", -1),
         "rpmh_active": kv.get("rpmh_active", -1),
         "dma_live": kv.get("dma_live", -1),
+        "mc0_kbps": kv.get("mc0_kbps", 0),
+        "has_mc0_kbps": "mc0_kbps" in kv,
+        "bringup_us": kv.get("bringup_us", 0),
+        "rpmh_drops": kv.get("rpmh_drops", 0),
+        "reaped": kv.get("reaped", 0),
+        "cmdq_bp": kv.get("cmdq_bp", 0),
     }
 
 
@@ -120,9 +133,17 @@ def parse_run_log(text: str, com6_text: str = "") -> Dict[str, Any]:
     summary_result: Optional[Dict[str, Any]] = None
 
     for raw_line in text.splitlines():
-        line = raw_line.strip()
+        line = raw_line.replace("\x00", "").strip()
         if not line:
             continue
+
+        hm = HOT_STATUS_RE.match(line)
+        if hm:
+            if int(hm.group(1)) != 0:
+                continue
+            line = hm.group(2).strip()
+            if not line:
+                continue
 
         dm = DIAG_LINE_RE.search(line)
         if dm:
@@ -291,16 +312,19 @@ def evaluate_parsed(
     else:
         add_check("iris_fw_present", False, "hw.nx789j_iris_diag missing or unparseable")
 
-    # 2. Idle resource reclaim (active=0, rpmh_active=0, dma_live=0, last_err=0)
+    # 2. Idle resource reclaim (active=0, rpmh_active=0, dma_live=0, mc0_kbps=0, last_err=0)
     if da is not None and da["valid"]:
-        idle_ok = (da["active"] == 0 and da["rpmh_active"] == 0 and da["dma_live"] == 0 and da["last_err"] == 0)
+        mc0_idle_ok = (not da["has_mc0_kbps"]) or (da["mc0_kbps"] == 0)
+        idle_ok = (da["active"] == 0 and da["rpmh_active"] == 0 and da["dma_live"] == 0 and
+                   da["last_err"] == 0 and mc0_idle_ok)
         add_check(
             "idle_resource_clean",
             idle_ok,
-            f"active={da['active']} rpmh_active={da['rpmh_active']} dma_live={da['dma_live']} last_err={da['last_err']}",
+            f"active={da['active']} rpmh_active={da['rpmh_active']} dma_live={da['dma_live']} mc0_kbps={da['mc0_kbps']} last_err={da['last_err']}",
         )
         add_check("dma_live_zero", da["dma_live"] == 0, f"dma_live={da['dma_live']}")
-        add_check("rpmh_active_zero", da["rpmh_active"] == 0, f"rpmh_active={da['rpmh_active']}")
+        add_check("rpmh_active_zero", da["rpmh_active"] == 0 and mc0_idle_ok,
+                  f"rpmh_active={da['rpmh_active']} mc0_kbps={da['mc0_kbps']}")
     else:
         add_check("idle_resource_clean", False, "missing post-run diag")
         add_check("dma_live_zero", False, "missing post-run diag")
@@ -602,13 +626,18 @@ def render_html(report: Dict[str, Any]) -> str:
     )
 
 
-def find_hot_py() -> Optional[Path]:
+def find_hot_py(explicit: Optional[str] = None) -> Optional[Path]:
+    if explicit:
+        ep = Path(explicit)
+        return ep if ep.is_file() else None
     env_p = os.environ.get("HOT_PY")
     if env_p and Path(env_p).is_file():
         return Path(env_p)
+    repo_root = Path(__file__).resolve().parents[2]
     candidates = [
+        repo_root / "scripts" / "host" / "hot.py",
+        repo_root / "scripts" / "hot.py",
         Path(r"H:\unixnu-work\hot.py"),
-        Path(__file__).resolve().parents[2] / "scripts" / "hot.py",
     ]
     for p in candidates:
         if p.is_file():
@@ -616,17 +645,47 @@ def find_hot_py() -> Optional[Path]:
     return None
 
 
-def run_com7_readonly_cmd(cmd: str, retries: int = 2, timeout_s: int = 60) -> Tuple[int, str]:
-    hot_py = find_hot_py()
-    if hot_py is None:
-        return 127, "hot.py not found (set HOT_PY env var)"
-    py = shutil.which("python3") or shutil.which("python") or sys.executable
+def _validate_com7_port(port: Optional[str]) -> Optional[str]:
+    if port is None:
+        return None
+    s = port.strip()
+    if not s or s.upper() == "AUTO":
+        return None
+    if not LIVE_PORT_RE.match(s):
+        raise ValueError(f"READONLY_VIOLATION: invalid serial port {port!r}")
+    return s
+
+
+def run_com7_readonly_sysctl(
+    sysctl_name: str,
+    *,
+    port: Optional[str] = None,
+    hot_py: Optional[str] = None,
+    retries: int = 2,
+    timeout_s: int = 30,
+) -> Tuple[int, str]:
+    if sysctl_name not in READONLY_SYSCTL_ALLOWLIST:
+        return 2, f"READONLY_VIOLATION: sysctl not allowlisted: {sysctl_name!r}"
+    hp = find_hot_py(hot_py)
+    if hp is None:
+        return 127, "hot.py not found (pass --hot-py PATH or set HOT_PY env var)"
+    try:
+        clean_port = _validate_com7_port(port)
+    except ValueError as exc:
+        return 2, str(exc)
+
+    py = sys.executable or shutil.which("python3") or shutil.which("python") or "python3"
+    argv: List[str] = [py, str(hp)]
+    if clean_port:
+        argv.extend(["--port", clean_port])
+    argv.extend(["sysctl", sysctl_name])
+
     last_rc = 1
     last_out = ""
     for _ in range(max(1, min(3, retries))):
         try:
             cp = subprocess.run(
-                [py, str(hot_py), "exec", cmd],
+                argv,
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,
@@ -634,7 +693,66 @@ def run_com7_readonly_cmd(cmd: str, retries: int = 2, timeout_s: int = 60) -> Tu
                 errors="replace",
             )
             last_rc = cp.returncode
-            last_out = (cp.stdout or "") + ("\n" + cp.stderr if cp.stderr else "")
+            raw = ((cp.stdout or "") + ("\n" + cp.stderr if cp.stderr else "")).replace("\x00", "")
+            last_out = raw
+            if cp.returncode == 0 and raw.strip():
+                for ln in raw.splitlines():
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    hm = HOT_STATUS_RE.match(s)
+                    if hm:
+                        if int(hm.group(1)) != 0:
+                            last_rc = int(hm.group(1))
+                            break
+                        val = hm.group(2).strip()
+                        if val:
+                            return 0, f"  [after] {sysctl_name}: {val}\n"
+                    elif "fw=" in s and "dma_live=" in s:
+                        return 0, f"  [after] {sysctl_name}: {s}\n"
+        except subprocess.TimeoutExpired as exc:
+            last_rc = 124
+            last_out = f"COM7 timeout after {timeout_s}s: {exc}"
+    return last_rc, last_out
+
+
+def run_com7_readonly_cmd(
+    cmd: str,
+    retries: int = 2,
+    timeout_s: int = 60,
+    *,
+    port: Optional[str] = None,
+    hot_py: Optional[str] = None,
+) -> Tuple[int, str]:
+    hp = find_hot_py(hot_py)
+    if hp is None:
+        return 127, "hot.py not found (pass --hot-py PATH or set HOT_PY env var)"
+    try:
+        clean_port = _validate_com7_port(port)
+    except ValueError as exc:
+        return 2, str(exc)
+
+    py = sys.executable or shutil.which("python3") or shutil.which("python") or "python3"
+    wrapped = f"export PATH={DEVICE_SAFE_PATH}; {cmd}"
+    argv: List[str] = [py, str(hp)]
+    if clean_port:
+        argv.extend(["--port", clean_port])
+    argv.extend(["run", "/bin/sh", "-c", wrapped])
+
+    last_rc = 1
+    last_out = ""
+    for _ in range(max(1, min(3, retries))):
+        try:
+            cp = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                encoding="utf-8",
+                errors="replace",
+            )
+            last_rc = cp.returncode
+            last_out = ((cp.stdout or "") + ("\n" + cp.stderr if cp.stderr else "")).replace("\x00", "")
             if cp.returncode == 0 and last_out.strip():
                 return 0, last_out
         except subprocess.TimeoutExpired as exc:
@@ -724,7 +842,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     src.add_argument("--from-file", metavar="PATH", help="Read iris_dec_test/sysctl log from file")
     src.add_argument("--series-stdin", action="store_true", help="Read multi-run series (NDJSON or --- RUN ---) from stdin")
     src.add_argument("--live", action="store_true", help="Collect read-only Iris telemetry from live device via COM7")
-    ap.add_argument("--com7", action="store_true", help="Use COM7 hot.py transport with --live")
+    ap.add_argument(
+        "--com7",
+        nargs="?",
+        const="AUTO",
+        default=None,
+        metavar="PORT",
+        help="Use COM7 hot.py transport (optional PORT, e.g. --com7 COM7; auto-detects if omitted)",
+    )
+    ap.add_argument(
+        "--hot-py",
+        metavar="PATH",
+        help="Explicit path to scripts/host/hot.py (defaults to repo scripts/host/hot.py or HOT_PY env)",
+    )
     ap.add_argument("--com7-retries", type=int, default=2, choices=[1, 2, 3], help="COM7 read-only retries (1..3)")
     ap.add_argument("--run-selftest", action="store_true",
                     help="With --live, also execute read-only /redwood/bin/iris_dec_test on device")
@@ -772,12 +902,23 @@ def main(argv: Optional[List[str]] = None) -> int:
             "runs": runs,
         }
         exit_code = 0 if all_ok else 1
-    elif args.live or args.com7:
+    elif args.live or args.com7 is not None:
+        port_arg = None if args.com7 in (None, "", "AUTO") else args.com7
         if args.run_selftest:
-            cmd = "/redwood/bin/iris_dec_test"
+            rc, out = run_com7_readonly_cmd(
+                "/redwood/bin/iris_dec_test",
+                retries=args.com7_retries,
+                timeout_s=90,
+                port=port_arg,
+                hot_py=args.hot_py,
+            )
         else:
-            cmd = "echo \"  [before] hw.nx789j_iris_diag: $(sysctl -n hw.nx789j_iris_diag)\""
-        rc, out = run_com7_readonly_cmd(cmd, retries=args.com7_retries)
+            rc, out = run_com7_readonly_sysctl(
+                "hw.nx789j_iris_diag",
+                retries=args.com7_retries,
+                port=port_arg,
+                hot_py=args.hot_py,
+            )
         parsed = parse_run_log(out, com6_text=com6_text)
         ev = evaluate_parsed(
             parsed,

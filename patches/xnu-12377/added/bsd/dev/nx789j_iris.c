@@ -70,16 +70,22 @@ iris_reap_dead_sessions(void)
 			continue;
 		}
 		bool dead_owner = (s->owner_pid > 0 && !iris_pid_alive(s->owner_pid));
-		bool retry_retained = (s->closing && (!s->opened || (g_iris.hw_ready && s->error == 0)));
+		bool retry_retained = (s->closing &&
+		    (!s->opened || (g_iris.hw_ready && s->close_retries < IRIS_SESSION_CLOSE_MAX_RETRIES)));
 		if (dead_owner || retry_retained) {
 			iris_say("reaping %s slot=%u pid=%d domain=%u\n",
 			    dead_owner ? "orphaned" : "retained-closing",
 			    s->session_id, s->owner_pid, s->domain);
 			int res = iris_hfi_session_close(s);
 			if (res == 0) {
+				g_iris.reap_count++;
 				memset(s, 0, sizeof(*s));
 			} else {
-				iris_say("reap retained slot=%u err=%d\n", s->session_id, res);
+				if (s->close_retries < 255u) {
+					s->close_retries++;
+				}
+				iris_say("reap retained slot=%u err=%d retries=%u\n",
+				    s->session_id, res, (unsigned)s->close_retries);
 			}
 		}
 	}
@@ -93,7 +99,7 @@ iris_active_session_count(void)
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		const struct iris_session *s = &g_iris.sessions[i];
 		/*
-		 * Wave-16: do not let a fault-retained closing slot with hw_ready==false
+		 * Wave-16/18: do not let a fault-retained closing slot with hw_ready==false
 		 * pin RPMh active indefinitely (mirrors Linux qcom-iris runtime PM leak fix).
 		 */
 		if (s->active && !(s->closing && !g_iris.hw_ready)) {
@@ -101,6 +107,26 @@ iris_active_session_count(void)
 		}
 	}
 	return count;
+}
+
+static uint32_t
+iris_calc_active_mc0_bw_kbps_locked(void)
+{
+	uint64_t total_eff_px = 0ULL;
+	uint32_t active = 0u;
+
+	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+		const struct iris_session *s = &g_iris.sessions[i];
+		if (!s->active || s->closing) {
+			continue;
+		}
+		uint32_t fps = (s->domain == IRIS_DOMAIN_ENCODER) ?
+		    (s->enc_fps ? s->enc_fps : 30u) :
+		    ((s->width >= 3840u && s->is_10bit) ? 60u : 30u);
+		total_eff_px += iris_session_eff_px_per_sec(s->width, s->height, fps, s->is_10bit);
+		active++;
+	}
+	return iris_aggregate_mc0_bw_kbps(total_eff_px, active);
 }
 
 static bool
@@ -135,12 +161,20 @@ static void
 iris_sync_rpmh_activity(void)
 {
 	if (!g_iris.hw_ready) {
+		g_iris.target_mc0_bw_kbps = 0u;
 		if (g_iris.rpmh_active) {
 			iris_hw_set_rpmh_active(false);
 		}
 		return;
 	}
-	iris_hw_set_rpmh_active(iris_active_session_count() > 0);
+	uint32_t active = iris_active_session_count();
+	if (active == 0u) {
+		g_iris.target_mc0_bw_kbps = 0u;
+		iris_hw_set_rpmh_active(false);
+		return;
+	}
+	g_iris.target_mc0_bw_kbps = iris_calc_active_mc0_bw_kbps_locked();
+	iris_hw_set_rpmh_active(true);
 }
 
 static int
@@ -156,18 +190,26 @@ iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, str
 			continue;
 		}
 		/*
-		 * Wave-16: when d_close is invoked with p==NULL (pid==0, e.g. vnode reclaim),
+		 * Wave-16/18: when d_close is invoked with p==NULL (pid==0, e.g. vnode reclaim),
 		 * NEVER kill live sessions owned by other active processes; only reap dead
-		 * owners, owner_pid==0, or retained-closing slots.
+		 * owners, owner_pid==0, or retained-closing slots within retry budget.
 		 */
+		bool dead_owner = (s->owner_pid > 0 && !iris_pid_alive(s->owner_pid));
 		bool match = (pid > 0) ?
-		    (s->owner_pid == pid || (s->owner_pid > 0 && !iris_pid_alive(s->owner_pid))) :
-		    (s->owner_pid == 0 || !iris_pid_alive(s->owner_pid) || s->closing);
+		    (s->owner_pid == pid || dead_owner) :
+		    (s->owner_pid == 0 || dead_owner ||
+		     (s->closing && s->close_retries < IRIS_SESSION_CLOSE_MAX_RETRIES));
 		if (match) {
 			int result = iris_hfi_session_close(s);
 			if (result == 0) {
+				if (dead_owner) {
+					g_iris.reap_count++;
+				}
 				memset(s, 0, sizeof(*s));
 			} else {
+				if (s->close_retries < 255u) {
+					s->close_retries++;
+				}
 				if (error == 0) {
 					error = result;
 				}
@@ -211,6 +253,7 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid)
 		return val_err;
 	}
 	if (!iris_hw_ensure_ready()) {
+		iris_sync_rpmh_activity();
 		return EOPNOTSUPP;
 	}
 
@@ -288,6 +331,7 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid)
 		}
 	}
 
+	g_iris.target_mc0_bw_kbps = iris_calc_active_mc0_bw_kbps_locked();
 	iris_hw_set_rpmh_active(true);
 
 	int err = iris_hfi_session_open(slot);
@@ -437,6 +481,7 @@ iris_format_diag(char *buf, size_t cap)
 	uint32_t active = 0, dma_live = 0;
 	uint64_t enc_frames = 0, enc_avg_us = 0, dec_frames = 0, dec_avg_us = 0;
 	uint32_t enc_max_us = 0, dec_max_us = 0, enc_sess = 0, dec_sess = 0;
+	uint32_t mc0_kbps = 0, bringup_us = 0, rpmh_drops = 0, reaped = 0, cmdq_bp = 0;
 	bool fw = false, hw = false, rpmh_act = false;
 	int last_err = 0;
 	int n;
@@ -457,6 +502,11 @@ iris_format_diag(char *buf, size_t cap)
 	dec_avg_us = dec_frames > 0 ? (g_iris.dec_us_total / dec_frames) : 0;
 	dec_max_us = g_iris.dec_us_max;
 	last_err = g_iris.last_error;
+	mc0_kbps = g_iris.mc0_bw_kbps;
+	bringup_us = g_iris.bringup_us;
+	rpmh_drops = g_iris.rpmh_drops;
+	reaped = g_iris.reap_count;
+	cmdq_bp = g_iris.cmdq_backpressure;
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		if (g_iris.sessions[i].active) {
 			active++;
@@ -466,11 +516,12 @@ iris_format_diag(char *buf, size_t cap)
 	iris_lock_release();
 
 	n = snprintf(buf, cap,
-	    "fw=%u hw=%u active=%u enc_sess=%u enc_frames=%llu enc_avg_us=%llu enc_max_us=%u dec_sess=%u dec_frames=%llu last_err=%d dec_avg_us=%llu dec_max_us=%u rpmh_active=%u dma_live=%u",
+	    "fw=%u hw=%u active=%u enc_sess=%u enc_frames=%llu enc_avg_us=%llu enc_max_us=%u dec_sess=%u dec_frames=%llu last_err=%d dec_avg_us=%llu dec_max_us=%u rpmh_active=%u dma_live=%u mc0_kbps=%u bringup_us=%u rpmh_drops=%u reaped=%u cmdq_bp=%u",
 	    fw ? 1u : 0u, hw ? 1u : 0u, active, enc_sess,
 	    (unsigned long long)enc_frames, (unsigned long long)enc_avg_us, enc_max_us,
 	    dec_sess, (unsigned long long)dec_frames, last_err,
-	    (unsigned long long)dec_avg_us, dec_max_us, rpmh_act ? 1u : 0u, dma_live);
+	    (unsigned long long)dec_avg_us, dec_max_us, rpmh_act ? 1u : 0u, dma_live,
+	    mc0_kbps, bringup_us, rpmh_drops, reaped, cmdq_bp);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0;
@@ -484,7 +535,7 @@ static int
 sysctl_nx789j_iris_diag(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[352];
+	char buf[448];
 
 	(void)iris_format_diag(buf, sizeof(buf));
 	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);

@@ -183,20 +183,35 @@ pkt_add_u32(struct iris_pkt_buf *b, uint32_t type, uint32_t flags, uint32_t info
 static bool
 iris_cmdq_write(const struct iris_pkt_buf *b)
 {
+	if (b == NULL || b->used < sizeof(struct hfi_header) || (b->used & 3u) != 0u ||
+	    b->used > sizeof(b->bytes)) {
+		return false;
+	}
 	struct hfi_queue_header *qh = iris_qhdr(0u);
 	uint32_t *ring = iris_qring(IRIS_HFI_CMDQ_OFF);
 	uint32_t dwords = b->used / 4u;
 	const uint32_t *src = (const uint32_t *)b->bytes;
+	uint32_t rd = 0u, wr = 0u;
+	bool bp_counted = false;
 
-	iris_cache_clean_inval(qh, sizeof(*qh));
-	uint32_t rd = qh->read_idx;
-	uint32_t wr = qh->write_idx;
-	if (rd >= IRIS_HFI_Q_DWORDS || wr >= IRIS_HFI_Q_DWORDS) {
-		return false;
-	}
-	uint32_t free_dw = (rd > wr) ? (rd - wr - 1u) : (IRIS_HFI_Q_DWORDS - (wr - rd) - 1u);
-	if (dwords == 0 || dwords > free_dw) {
-		return false;
+	for (uint32_t attempt = 0u; attempt <= IRIS_CMDQ_BP_MAX_RETRIES; attempt++) {
+		iris_cache_clean_inval(qh, sizeof(*qh));
+		rd = qh->read_idx;
+		wr = qh->write_idx;
+		uint32_t free_dw = iris_cmdq_free_dwords(rd, wr, IRIS_HFI_Q_DWORDS);
+		if (dwords <= free_dw) {
+			break;
+		}
+		if (rd >= IRIS_HFI_Q_DWORDS || wr >= IRIS_HFI_Q_DWORDS ||
+		    attempt == IRIS_CMDQ_BP_MAX_RETRIES) {
+			return false;
+		}
+		if (!bp_counted) {
+			g_iris.cmdq_backpressure++;
+			bp_counted = true;
+		}
+		mmio_w32(g_iris.mmio, VPU_HOST2XTENSA_INTR, 1u);
+		iris_sleep_us(50u);
 	}
 
 	uint32_t first = IRIS_HFI_Q_DWORDS - wr;
@@ -230,15 +245,20 @@ iris_msgq_read_one(uint8_t *dst, uint32_t dst_cap)
 	iris_cache_clean_inval(qh, sizeof(*qh));
 	uint32_t rd = qh->read_idx;
 	uint32_t wr = qh->write_idx;
-	if (rd == wr || rd >= IRIS_HFI_Q_DWORDS || wr >= IRIS_HFI_Q_DWORDS) {
+	uint32_t avail = iris_msgq_avail_dwords(rd, wr, IRIS_HFI_Q_DWORDS);
+	if (avail == 0u) {
 		return 0;
 	}
 
 	iris_cache_clean_inval(&ring[rd], 64u);
 	uint32_t byte_len = ring[rd];
 	uint32_t dwords = iris_align(byte_len, 4u) / 4u;
-	uint32_t avail = (wr >= rd) ? (wr - rd) : (IRIS_HFI_Q_DWORDS - rd + wr);
 	if (byte_len < sizeof(struct hfi_header) || dwords > avail || dwords * 4u > dst_cap) {
+		g_iris.msgq_drops++;
+		if (g_iris.msgq_drops <= 4u) {
+			iris_say("msgq drop #%u len=%u dw=%u avail=%u cap=%u\n",
+			    g_iris.msgq_drops, byte_len, dwords, avail, dst_cap);
+		}
 		qh->read_idx = wr;
 		iris_cache_clean_inval(qh, sizeof(*qh));
 		return 0;
@@ -325,9 +345,9 @@ iris_hfi_sys_init(void)
 		return false;
 	}
 
-	uint8_t msg[2048];
+	uint8_t *msg = g_iris.hfi_rx_buf;
 	for (uint32_t i = 0; i < 1000u; i++) {
-		uint32_t len = iris_msgq_read_one(msg, sizeof(msg));
+		uint32_t len = iris_msgq_read_one(msg, sizeof(g_iris.hfi_rx_buf));
 		if (len >= sizeof(struct hfi_header)) {
 			const struct hfi_header *hdr = (const struct hfi_header *)msg;
 			if (!iris_validate_message(msg, len)) {
@@ -355,7 +375,7 @@ iris_hfi_sys_init(void)
 				return true;
 			}
 		}
-		iris_sleep_us(250u);
+		iris_sleep_us(iris_poll_sleep_us(i, 250u));
 	}
 	iris_drain_dbgq();
 	iris_say("HFI INIT timeout id=%u\n", init_packet_id);
@@ -784,6 +804,11 @@ iris_dec_start_output(struct iris_session *s)
 	iris_say("dec psc ok sid=%u codec=%u coded=%ux%u disp=%ux%u 10bit=%u min=%u y=%ux%u\n",
 	    s->wire_session_id, s->codec_type, coded_w, coded_h, s->width, s->height,
 	    s->is_10bit ? 1u : 0u, count, s->y_stride, s->y_scanlines);
+	if (s->is_10bit && s->width >= 3840u &&
+	    g_iris.target_mc0_bw_kbps < (uint32_t)IRIS_BCM_MC0_BW_HIGH_KBPS) {
+		g_iris.target_mc0_bw_kbps = (uint32_t)IRIS_BCM_MC0_BW_HIGH_KBPS;
+		iris_hw_set_rpmh_active(true);
+	}
 	struct iris_pkt_buf b;
 	pkt_begin(&b, s->wire_session_id);
 	uint32_t hfi_y = s->is_10bit ? (s->y_stride / 2u) : s->y_stride;
@@ -828,6 +853,8 @@ static void
 iris_protocol_fault(void)
 {
 	g_iris.hw_ready = false;
+	g_iris.target_mc0_bw_kbps = 0u;
+	iris_hw_set_rpmh_active(false);
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		if (g_iris.sessions[i].active) {
 			g_iris.sessions[i].error = EIO;
@@ -1050,7 +1077,8 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 
 	for (uint32_t off = sizeof(*hdr); off < len; ) {
 		const struct hfi_packet *pkt = (const struct hfi_packet *)(msg + off);
-		if (pkt->type != HFI_CMD_BUFFER && pkt->type >= 0x01000000u && pkt->type < 0x02000000u) {
+		if (pkt->type != HFI_CMD_BUFFER && pkt->type >= 0x01000000u && pkt->type < 0x02000000u &&
+		    (pkt->flags & HFI_FW_FLAGS_SUCCESS) == 0u) {
 			iris_say("cmd rx sid=%u type=0x%x id=%u port=%u flags=0x%x\n",
 			    hdr->session_id, pkt->type, pkt->packet_id, pkt->port, pkt->flags);
 		}
@@ -1091,8 +1119,8 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 static int
 iris_receive(struct iris_session *s, struct iris_reply_wait *wait)
 {
-	uint8_t msg[2048];
-	uint32_t len = iris_msgq_read_one(msg, sizeof(msg));
+	uint8_t *msg = g_iris.hfi_rx_buf;
+	uint32_t len = iris_msgq_read_one(msg, sizeof(g_iris.hfi_rx_buf));
 	if (len == 0) {
 		return 0;
 	}
@@ -1109,7 +1137,7 @@ iris_wait_reply(struct iris_session *s, uint32_t type, uint32_t id, uint32_t por
 		int received = iris_receive(s, &wait);
 		if (received < 0) return -received;
 		if (wait.done) return 0;
-		iris_sleep_us(250u);
+		iris_sleep_us(iris_poll_sleep_us(i, 250u));
 	}
 	iris_say("wait timeout sid=%u type=0x%x id=%u port=%u\n", s->wire_session_id, type, id, port);
 	return ETIMEDOUT;
@@ -1361,12 +1389,12 @@ iris_dec_collect_output(struct iris_session *s, struct iris_decode_frame *req, b
 			if (err != 0) s->error = err;
 			return err;
 		}
-		if (!drain && !poll && !s->input_queued && i > 20u && received == 0) {
+		if (!drain && !poll && !s->input_queued && i > 24u && received == 0) {
 			if (req != NULL) req->flags = IRIS_FRAME_NEED_MORE;
 			return 0;
 		}
 		if (poll && received == 0) return 0;
-		iris_sleep_us(250u);
+		iris_sleep_us(iris_poll_sleep_us(i, 250u));
 	}
 	if (poll && !drain) return 0;
 	iris_drain_dbgq();
@@ -1436,7 +1464,7 @@ iris_hfi_session_flush(struct iris_session *s)
 			if (s->drain_ack && s->drain_last && iris_enc_queued_raw_count(s) == 0) {
 				return iris_enc_finish_drain(s);
 			}
-			iris_sleep_us(250u);
+			iris_sleep_us(iris_poll_sleep_us(i, 250u));
 		}
 		return ETIMEDOUT;
 	}
@@ -1452,12 +1480,18 @@ iris_hfi_session_close(struct iris_session *s)
 {
 	s->closing = true;
 	if (s->opened) {
-		if (s->psc_rejected && s->error == EOPNOTSUPP && g_iris.hw_ready &&
-		    (s->started_ports & (1u << HFI_PORT_RAW)) == 0) {
-			s->error = 0;
-		}
-		if (s->error != 0 || !g_iris.hw_ready) {
+		if (!g_iris.hw_ready) {
 			return s->error != 0 ? s->error : EIO;
+		}
+		/*
+		 * Wave 18: even after a session-level error (HFI_SESSION_ERROR, buffer overflow,
+		 * short RAW EIO, or PSC ENOMEM/EOPNOTSUPP), as long as the VPU controller itself
+		 * is healthy (hw_ready==true), execute best-effort STOP + mandatory HFI_CMD_CLOSE
+		 * so the VPU relinquishes all DMA buffers and we safely unmap/free them (dma_live=0).
+		 */
+		int prior_err = s->error;
+		if (prior_err != 0) {
+			s->error = 0;
 		}
 		uint32_t flags = HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_RESPONSE_REQUIRED |
 		    HFI_HOST_FLAGS_NON_DISCARDABLE;
@@ -1469,21 +1503,37 @@ iris_hfi_session_close(struct iris_session *s)
 			uint32_t port = stop_ports[k];
 			if ((s->started_ports & (1u << port)) == 0) continue;
 			uint32_t id = 0;
-			if (!iris_send_command(s, HFI_CMD_STOP, port, flags, 0u, &id)) return EIO;
+			if (!iris_send_command(s, HFI_CMD_STOP, port, flags, 0u, &id)) {
+				s->error = prior_err != 0 ? prior_err : EIO;
+				return EIO;
+			}
 			int err = iris_wait_reply(s, HFI_CMD_STOP, id, port, 1000u);
 			if (err != 0) {
 				iris_say("close stop warn sid=%u port=%u err=%d (continuing to CLOSE)\n",
 				    s->wire_session_id, port, err);
-				if (s->error != 0) {
-					return s->error;
+				if (!g_iris.hw_ready) {
+					s->error = err;
+					return err;
 				}
+				/* Clear transient session error on STOP so HFI_CMD_CLOSE can still run. */
+				s->error = 0;
 			}
 			s->started_ports &= ~(1u << port);
 		}
+		if (!g_iris.hw_ready) {
+			s->error = prior_err != 0 ? prior_err : EIO;
+			return s->error;
+		}
 		uint32_t id = 0;
-		if (!iris_send_command(s, HFI_CMD_CLOSE, HFI_PORT_NONE, flags, 0u, &id)) return EIO;
+		if (!iris_send_command(s, HFI_CMD_CLOSE, HFI_PORT_NONE, flags, 0u, &id)) {
+			s->error = prior_err != 0 ? prior_err : EIO;
+			return EIO;
+		}
 		int err = iris_wait_reply(s, HFI_CMD_CLOSE, id, HFI_PORT_NONE, 1000u);
-		if (err != 0) return err;
+		if (err != 0) {
+			s->error = err;
+			return err;
+		}
 		s->opened = false;
 		s->input_queued = false;
 	}

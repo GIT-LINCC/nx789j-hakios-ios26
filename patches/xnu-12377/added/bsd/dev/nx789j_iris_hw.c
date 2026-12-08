@@ -734,18 +734,28 @@ iris_enable_gdsc(vm_offset_t base, uint32_t off, const char *name)
 	return false;
 }
 
-#define IRIS_BCM_MC0_BW_KBPS    1600000ULL
+#define IRIS_BCM_MC0_BW_KBPS    IRIS_BCM_MC0_BW_STD_KBPS
 #define IRIS_BCM_MC0_BUSWIDTH   4u      /* Linux sm8750.c ebi.buswidth */
 #define IRIS_BCM_MC0_MAX_VOTE   0x1000u /* guard against BCM_VOTE_MASK (0x3fff) saturation */
 
 static uint32_t
-iris_mc0_vote_calc(void)
+iris_mc0_vote_calc_kbps(uint64_t bw_kbps)
 {
-	uint32_t mc0_v = hakios_rpmh_bcm_kbps("MC0", IRIS_BCM_MC0_BW_KBPS, IRIS_BCM_MC0_BUSWIDTH);
+	if (bw_kbps == 0ULL) {
+		return 0u;
+	}
+	uint32_t mc0_v = hakios_rpmh_bcm_kbps("MC0", bw_kbps, IRIS_BCM_MC0_BUSWIDTH);
 	if (mc0_v > IRIS_BCM_MC0_MAX_VOTE) {
 		mc0_v = IRIS_BCM_MC0_MAX_VOTE;
 	}
 	return mc0_v;
+}
+
+static uint32_t
+iris_mc0_vote_calc(void)
+{
+	uint64_t bw = g_iris.target_mc0_bw_kbps ? (uint64_t)g_iris.target_mc0_bw_kbps : IRIS_BCM_MC0_BW_KBPS;
+	return iris_mc0_vote_calc_kbps(bw);
 }
 
 void
@@ -753,12 +763,23 @@ iris_hw_set_rpmh_active(bool active)
 {
 	if (!g_iris.rpmh_voted && !active) {
 		g_iris.rpmh_active = false;
-		return;
-	}
-	if (g_iris.rpmh_voted && g_iris.rpmh_active == active) {
+		g_iris.mc0_bw_kbps = 0u;
 		return;
 	}
 	if (active) {
+		uint32_t want_bw = g_iris.target_mc0_bw_kbps ?
+		    g_iris.target_mc0_bw_kbps : (uint32_t)IRIS_BCM_MC0_BW_KBPS;
+		if (g_iris.rpmh_voted && g_iris.rpmh_active) {
+			if (g_iris.mc0_bw_kbps == want_bw) {
+				return;
+			}
+			uint32_t mc0_v = iris_mc0_vote_calc_kbps(want_bw);
+			if (mc0_v != 0u &&
+			    hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MC0", mc0_v, mc0_v, false)) {
+				g_iris.mc0_bw_kbps = want_bw;
+			}
+			return;
+		}
 		/*
 		 * Upstream Linux drivers/interconnect/qcom/sm8750.c:
 		 *  - qnm_video_{mvp,v_cpu,cv_cpu} route through qns_mem_noc_sf -> bcm_mm1
@@ -770,10 +791,11 @@ iris_hw_set_rpmh_active(bool active)
 		bool mmcx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mmcx.lvl", HAKIOS_RPMPD_LEVEL_NOM);
 		bool mxc_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mxc.lvl", HAKIOS_RPMPD_LEVEL_NOM);
 		bool mm1_ok = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MM1", 0u, 1u, false);
-		uint32_t mc0_v = iris_mc0_vote_calc();
+		uint32_t mc0_v = iris_mc0_vote_calc_kbps(want_bw);
 		bool mc0_ok = mc0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MC0", mc0_v, mc0_v, false) : false;
 		g_iris.rpmh_voted = g_iris.rpmh_voted || mmcx_ok || mxc_ok || mm1_ok || mc0_ok;
 		g_iris.rpmh_active = true;
+		g_iris.mc0_bw_kbps = mc0_ok ? want_bw : 0u;
 	} else {
 		/*
 		 * Release only Iris's private MM1 (enable_mask) and MC0 bandwidth votes while
@@ -781,15 +803,24 @@ iris_hw_set_rpmh_active(bool active)
 		 * mxc.lvl to SVS: MDSS/DPU (120 Hz display) and Adreno GPU do not hold ARC/MM0
 		 * slots in redwood_adsp.c, so dropping them stalls display/GPU 200x until reboot.
 		 */
+		if (g_iris.rpmh_voted && !g_iris.rpmh_active && g_iris.mc0_bw_kbps == 0u) {
+			return;
+		}
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MM1", 0u, 0u, false);
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MC0", 0u, 0u, false);
+		if (g_iris.rpmh_active) {
+			g_iris.rpmh_drops++;
+		}
 		g_iris.rpmh_active = false;
+		g_iris.mc0_bw_kbps = 0u;
 	}
 }
 
 static bool
 iris_power_and_clocks(void)
 {
+	uint32_t want_bw = g_iris.target_mc0_bw_kbps ?
+	    g_iris.target_mc0_bw_kbps : (uint32_t)IRIS_BCM_MC0_BW_KBPS;
 	bool mmcx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mmcx.lvl", HAKIOS_RPMPD_LEVEL_NOM);
 	bool mxc_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mxc.lvl", HAKIOS_RPMPD_LEVEL_NOM);
 	bool mm1_ok = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MM1", 0u, 1u, false);
@@ -797,6 +828,7 @@ iris_power_and_clocks(void)
 	bool mc0_ok = mc0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MC0", mc0_v, mc0_v, false) : false;
 	g_iris.rpmh_voted = mmcx_ok || mxc_ok || mm1_ok || mc0_ok;
 	g_iris.rpmh_active = g_iris.rpmh_voted;
+	g_iris.mc0_bw_kbps = mc0_ok ? want_bw : 0u;
 	iris_say("RPMh votes mmcx=%u mxc=%u mm1=%u mc0=%u(%u)\n",
 	    (unsigned)mmcx_ok, (unsigned)mxc_ok, (unsigned)mm1_ok, (unsigned)mc0_ok, mc0_v);
 
@@ -1238,6 +1270,9 @@ nx789j_iris_quiesce(void)
 	}
 	(void)iris_smmu_return_quiesce();
 	g_iris.hw_ready = false;
+	g_iris.rpmh_active = false;
+	g_iris.mc0_bw_kbps = 0u;
+	g_iris.target_mc0_bw_kbps = 0u;
 }
 
 static bool
@@ -1326,7 +1361,7 @@ iris_boot_controller(void)
 			mmio_w32(g_iris.mmio, VPU_CPU_CS_X2RPMH, 0u);
 			return iris_hfi_sys_init();
 		}
-		iris_sleep_us(250);
+		iris_sleep_us(iris_poll_sleep_us(i, 250u));
 	}
 	iris_say("CTRL_STATUS ready timeout (%#x)\n", mmio_r32(g_iris.mmio, VPU_CPU_CS_SCIACMDARG0));
 	return false;
@@ -1354,26 +1389,34 @@ iris_hw_ensure_ready(void)
 	}
 
 	g_iris.hw_attempted = true;
+	uint64_t t_start = iris_now_us();
 	iris_say("bring-up begin (SM8750 Iris VPU v3.5)\n");
 	if (!iris_power_and_clocks()) {
 		iris_say("power/clocks failed\n");
+		iris_hw_set_rpmh_active(false);
 		return false;
 	}
 	if (!iris_smmu_setup()) {
 		iris_say("SMMU setup failed\n");
+		iris_hw_set_rpmh_active(false);
 		return false;
 	}
 	if (!iris_pas_authenticate()) {
 		iris_say("PAS 9 auth failed\n");
+		iris_hw_set_rpmh_active(false);
 		return false;
 	}
 	if (!iris_boot_controller()) {
 		iris_say("HFI controller boot failed\n");
+		iris_hw_set_rpmh_active(false);
 		return false;
 	}
 
+	uint64_t t_end = iris_now_us();
+	uint64_t dt = (t_end >= t_start) ? (t_end - t_start) : 0ULL;
+	g_iris.bringup_us = dt > UINT32_MAX ? UINT32_MAX : (uint32_t)dt;
 	g_iris.hw_ready = true;
-	iris_say("SM8750 Iris VPU v3.5 online (HFI Gen2 encode+decode ready)\n");
+	iris_say("SM8750 Iris VPU v3.5 online (%u us, HFI Gen2 encode+decode ready)\n", g_iris.bringup_us);
 	return true;
 }
 
