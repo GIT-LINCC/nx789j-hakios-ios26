@@ -463,6 +463,63 @@ run_ioctl_roundtrip(int fd, const char *label, uint32_t codec, uint32_t w, uint3
 		}
 	}
 
+	/* Drain any pipeline-buffered Stage-2 encoder frames (e.g. 4K VBR holding 1 frame) */
+	for (uint32_t estep = 0; ok && encoded < nframes && estep < 8u; estep++) {
+		struct iris_encode_frame ereq;
+		memset(&ereq, 0, sizeof(ereq));
+		ereq.session_id = esp.session_id;
+		ereq.flags = IRIS_ENC_FLAG_DRAIN;
+		ereq.out_user_addr = (uint64_t)(uintptr_t)bs;
+		ereq.out_capacity = (uint32_t)bs_cap;
+		if (ioctl(fd, IRIS_IOC_ENCODE_FRAME, &ereq) != 0) {
+			printf("FAIL [ioctl %s]: enc drain step=%u errno=%d\n", label, estep, errno);
+			ok = false;
+			break;
+		}
+		if ((ereq.flags & IRIS_ENC_OUT_ENCODED) != 0 && ereq.out_len > 0) {
+			encoded++;
+			struct iris_decode_frame dreq;
+			memset(&dreq, 0, sizeof(dreq));
+			dreq.session_id = dsp.session_id;
+			dreq.input_user_addr = (uint64_t)(uintptr_t)bs;
+			dreq.input_len = ereq.out_len;
+			dreq.in_tag = ereq.out_tag ? ereq.out_tag : (uint64_t)(nframes + estep + 1u);
+			dreq.out_user_y = (uint64_t)(uintptr_t)out_y;
+			dreq.out_user_uv = (uint64_t)(uintptr_t)out_uv;
+			dreq.out_stride = stride;
+			uint64_t dt0 = now_us();
+			if (ioctl(fd, IRIS_IOC_DECODE_FRAME, &dreq) != 0) {
+				printf("FAIL [ioctl %s]: decode drain step=%u bytes=%u errno=%d\n",
+				    label, estep, ereq.out_len, errno);
+				ok = false;
+				break;
+			}
+			dec_us += now_us() - dt0;
+			if ((dreq.flags & IRIS_FRAME_DECODED) != 0) {
+				if (is_10bit) {
+					uint16_t lo = 0, hi = 0;
+					last_hash = hash_p010_planes((const uint16_t *)out_y, stride,
+					    (const uint16_t *)out_uv, stride, w, h, &lo, &hi);
+					if (lo >= hi) {
+						ok = false;
+						break;
+					}
+				} else {
+					uint8_t lo = 0, hi = 0;
+					last_hash = hash_nv12_planes(out_y, stride, out_uv, stride, w, h, &lo, &hi);
+					if (lo >= hi) {
+						ok = false;
+						break;
+					}
+				}
+				decoded++;
+			}
+		}
+		if ((ereq.flags & IRIS_ENC_OUT_EOS) != 0) {
+			break;
+		}
+	}
+
 	/* Drain delayed decoder frames */
 	for (uint32_t step = 0; ok && step < 16u; step++) {
 		struct iris_decode_frame dreq;
@@ -529,16 +586,24 @@ struct vt_enc_collector {
 	uint32_t dts_errors;
 	bool     have_pts;
 	CMTime   last_pts;
+	bool     have_err;
+	OSStatus first_err_status;
+	uint32_t first_err_frame;
+	VTEncodeInfoFlags first_err_flags;
 };
 
 static void
 vt_enc_cb(void *refcon, void *src_refcon, OSStatus status, VTEncodeInfoFlags flags,
     CMSampleBufferRef sample_buf)
 {
-	(void)src_refcon;
-	(void)flags;
 	struct vt_enc_collector *c = (struct vt_enc_collector *)refcon;
 	if (status != noErr || sample_buf == NULL) {
+		if (!c->have_err) {
+			c->have_err = true;
+			c->first_err_status = status;
+			c->first_err_frame = (uint32_t)(uintptr_t)src_refcon;
+			c->first_err_flags = flags;
+		}
 		c->errors++;
 		return;
 	}
@@ -736,6 +801,16 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 		printf("FAIL [vt %s]: VTCompressionSessionCreate err=%d\n", label, (int)st);
 		return 1;
 	}
+	/* SMPTE ST 2086 Display P3 D65 1000-nit mastering display (24B) + CTA 861.3 CLLI (4B) */
+	static const uint8_t k_mdcv_24[24] = {
+		0x33, 0xC2, 0x86, 0xC4, 0x1D, 0x4C, 0x0B, 0xB8,
+		0x84, 0xD0, 0x3E, 0x80, 0x3D, 0x13, 0x40, 0x42,
+		0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x00, 0x32
+	};
+	static const uint8_t k_clli_4[4] = { 0x03, 0xE8, 0x01, 0x90 };
+	CFDataRef d_mdcv = NULL;
+	CFDataRef d_clli = NULL;
+
 	VTSessionSetProperty(enc, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
 	VTSessionSetProperty(enc, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
 	if (is_10bit) {
@@ -745,37 +820,77 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 		if (hdr_mode == IRIS_TEST_BT2020_HLG) {
 			VTSessionSetProperty(enc, kVTCompressionPropertyKey_TransferFunction, CFSTR("ITU_R_2100_HLG"));
 		} else {
-			/* SMPTE ST 2086 Display P3 D65 1000-nit mastering display (24B) + CTA 861.3 CLLI (4B) */
-			static const uint8_t k_mdcv_24[24] = {
-				0x33, 0xC2, 0x86, 0xC4, 0x1D, 0x4C, 0x0B, 0xB8,
-				0x84, 0xD0, 0x3E, 0x80, 0x3D, 0x13, 0x40, 0x42,
-				0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x00, 0x32
-			};
-			static const uint8_t k_clli_4[4] = { 0x03, 0xE8, 0x01, 0x90 };
-			CFDataRef d_mdcv = CFDataCreate(kCFAllocatorDefault, k_mdcv_24, sizeof(k_mdcv_24));
-			CFDataRef d_clli = CFDataCreate(kCFAllocatorDefault, k_clli_4, sizeof(k_clli_4));
+			d_mdcv = CFDataCreate(kCFAllocatorDefault, k_mdcv_24, sizeof(k_mdcv_24));
+			d_clli = CFDataCreate(kCFAllocatorDefault, k_clli_4, sizeof(k_clli_4));
 			VTSessionSetProperty(enc, kVTCompressionPropertyKey_TransferFunction, CFSTR("SMPTE_ST_2084_PQ"));
 			if (d_mdcv != NULL) {
 				VTSessionSetProperty(enc, CFSTR("MasteringDisplayColorVolume"), d_mdcv);
-				CFRelease(d_mdcv);
 			}
 			if (d_clli != NULL) {
 				VTSessionSetProperty(enc, CFSTR("ContentLightLevelInfo"), d_clli);
-				CFRelease(d_clli);
 			}
 		}
 	}
 	VTCompressionSessionPrepareToEncodeFrames(enc);
 
+	/*
+	 * Create IOSurface-backed CVPixelBuffers with explicit colorimetry attachments:
+	 * on iOS 26.6.2 (23G90), VideoToolbox enables VTHDRImageStatisticsGenerationSession
+	 * for HEVC Main10 HLG (HDRMetadataInsertionMode=Auto) and fails frame 0 with
+	 * kVTParameterErr (-12902) before invoking the codec plugin if IOSurface or
+	 * CVImageBufferTransferFunction is absent on the input CVPixelBuffer.
+	 */
+	CFDictionaryRef iosurf_empty = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	const void *pb_k[1] = { kCVPixelBufferIOSurfacePropertiesKey };
+	const void *pb_v[1] = { iosurf_empty };
+	CFDictionaryRef pb_attrs = (iosurf_empty != NULL) ?
+	    CFDictionaryCreate(kCFAllocatorDefault, pb_k, pb_v, 1,
+	        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+
 	OSType in_fmt = is_10bit ? PIXFMT_P010_VIDEO : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 	for (uint32_t f = 0; f < nframes; f++) {
 		CVPixelBufferRef pb = NULL;
-		CVReturn cvr = CVPixelBufferCreate(kCFAllocatorDefault, w, h, in_fmt, NULL, &pb);
+		CVReturn cvr = CVPixelBufferCreate(kCFAllocatorDefault, w, h, in_fmt, pb_attrs, &pb);
 		if (cvr != kCVReturnSuccess || pb == NULL) {
 			printf("FAIL [vt %s]: CVPixelBufferCreate(0x%08x) err=%d\n", label, (unsigned)in_fmt, (int)cvr);
+			if (pb_attrs != NULL) CFRelease(pb_attrs);
+			if (iosurf_empty != NULL) CFRelease(iosurf_empty);
+			if (d_mdcv != NULL) CFRelease(d_mdcv);
+			if (d_clli != NULL) CFRelease(d_clli);
 			VTCompressionSessionInvalidate(enc);
 			CFRelease(enc);
 			return 1;
+		}
+		if (is_10bit) {
+			CVBufferSetAttachment(pb, CFSTR("CVImageBufferColorPrimaries"), CFSTR("ITU_R_2020"),
+			    kCVAttachmentMode_ShouldPropagate);
+			CVBufferSetAttachment(pb, CFSTR("CVImageBufferYCbCrMatrix"), CFSTR("ITU_R_2020"),
+			    kCVAttachmentMode_ShouldPropagate);
+			CVBufferSetAttachment(pb, CFSTR("CVImageBufferTransferFunction"),
+			    hdr_mode == IRIS_TEST_BT2020_HLG ? CFSTR("ITU_R_2100_HLG") : CFSTR("SMPTE_ST_2084_PQ"),
+			    kCVAttachmentMode_ShouldPropagate);
+			CVBufferSetAttachment(pb, CFSTR("CVImageBufferChromaLocationTopField"), CFSTR("Left"),
+			    kCVAttachmentMode_ShouldPropagate);
+			CVBufferSetAttachment(pb, CFSTR("CVImageBufferChromaLocationBottomField"), CFSTR("Left"),
+			    kCVAttachmentMode_ShouldPropagate);
+			if (hdr_mode == IRIS_TEST_HDR10_PQ) {
+				if (d_mdcv != NULL) {
+					CVBufferSetAttachment(pb, CFSTR("MasteringDisplayColorVolume"), d_mdcv,
+					    kCVAttachmentMode_ShouldPropagate);
+				}
+				if (d_clli != NULL) {
+					CVBufferSetAttachment(pb, CFSTR("ContentLightLevelInfo"), d_clli,
+					    kCVAttachmentMode_ShouldPropagate);
+				}
+			}
+		} else {
+			CVBufferSetAttachment(pb, CFSTR("CVImageBufferColorPrimaries"), CFSTR("ITU_R_709_2"),
+			    kCVAttachmentMode_ShouldPropagate);
+			CVBufferSetAttachment(pb, CFSTR("CVImageBufferYCbCrMatrix"), CFSTR("ITU_R_709_2"),
+			    kCVAttachmentMode_ShouldPropagate);
+			CVBufferSetAttachment(pb, CFSTR("CVImageBufferTransferFunction"), CFSTR("ITU_R_709_2"),
+			    kCVAttachmentMode_ShouldPropagate);
 		}
 		CVPixelBufferLockBaseAddress(pb, 0);
 		if (is_10bit) {
@@ -796,19 +911,25 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 		CVPixelBufferUnlockBaseAddress(pb, 0);
 		CMTime pts = CMTimeMake((int64_t)f, 30);
 		CMTime dur = CMTimeMake(1, 30);
-		st = VTCompressionSessionEncodeFrame(enc, pb, pts, dur, NULL, NULL, NULL);
+		st = VTCompressionSessionEncodeFrame(enc, pb, pts, dur, NULL, (void *)(uintptr_t)f, NULL);
 		CFRelease(pb);
 		if (st != noErr) {
 			printf("FAIL [vt %s]: encode f=%u err=%d\n", label, f, (int)st);
 			break;
 		}
 	}
+	if (pb_attrs != NULL) CFRelease(pb_attrs);
+	if (iosurf_empty != NULL) CFRelease(iosurf_empty);
+	if (d_mdcv != NULL) CFRelease(d_mdcv);
+	if (d_clli != NULL) CFRelease(d_clli);
 	VTCompressionSessionCompleteFrames(enc, kCMTimeInvalid);
 	VTCompressionSessionInvalidate(enc);
 	CFRelease(enc);
 
-	if (ec.count == 0 || ec.errors != 0) {
-		printf("FAIL [vt %s]: enc collected=%u errors=%u\n", label, ec.count, ec.errors);
+	if (ec.count != nframes || ec.errors != 0) {
+		printf("FAIL [vt %s]: enc collected=%u/%u errors=%u first_err=%d f=%u flags=0x%x\n",
+		    label, ec.count, nframes, ec.errors,
+		    (int)ec.first_err_status, ec.first_err_frame, (unsigned)ec.first_err_flags);
 		for (uint32_t i = 0; i < ec.count; i++) CFRelease(ec.samples[i]);
 		return 1;
 	}

@@ -761,7 +761,36 @@ def gate_1_static_hygiene() -> None:
     assert "(pkt->flags & HFI_FW_FLAGS_SUCCESS) == 0u" in hfi, "cmd rx noise-gating missing"
     assert "iris_hw_set_rpmh_active(false)" in hfi, "protocol fault RPMh drop missing"
 
-    print("  [PASS] Gate 1: pure LF, 0 forbidden tokens, 0 new boot-args, Wave 18 kernel core verified")
+    # Wave 19 regression gates:
+    # (1) nx789j_iris_enc.inc MUST gate Stage-2 NEED_MORE & drain-ack on elapsed_us (12ms / 8ms)
+    #     instead of raw loop count (i>=60 shrunk to 4.2ms under adaptive sleep), and drain MSGQ
+    #     before returning IRIS_ENC_OUT_EOS.
+    enc_inc = (BSD_DEV / "nx789j_iris_enc.inc").read_text(encoding="utf-8")
+    assert "elapsed_us >= 12000ULL" in enc_inc, "Stage-2 NEED_MORE must use 12ms elapsed_us threshold"
+    assert "elapsed_us >= 8000ULL" in enc_inc, "drain ack fallback must use 8ms elapsed_us threshold"
+    assert "received == 0 && s->enc_out_head == s->enc_out_tail" in enc_inc, \
+        "drain EOS must wait for empty MSGQ and enc_out_fifo"
+
+    # (2) userland/iris_dec_test.c MUST pass IOSurface-backed CVPixelBuffers with explicit
+    #     BT.2020 + HLG/PQ CVBufferSetAttachment() (23G90 VTHDRImageStatisticsGenerationSession
+    #     fails frame 0 with -12902 if absent -> collected=11/12 errors=1), verify ec.count == nframes,
+    #     and drain Stage-2 ioctl encoder frames.
+    dec_test_p = REPO_ROOT / "userland/iris_dec_test.c"
+    raw_dt = dec_test_p.read_bytes()
+    assert b"\r" not in raw_dt, "CR found in userland/iris_dec_test.c"
+    dec_test = raw_dt.decode("utf-8")
+    for tok in (
+        "kCVPixelBufferIOSurfacePropertiesKey",
+        'CVBufferSetAttachment(pb, CFSTR("CVImageBufferColorPrimaries"), CFSTR("ITU_R_2020")',
+        'CVBufferSetAttachment(pb, CFSTR("CVImageBufferYCbCrMatrix"), CFSTR("ITU_R_2020")',
+        'CFSTR("ITU_R_2100_HLG")',
+        "ec.count != nframes",
+        "first_err_status",
+        "IRIS_ENC_FLAG_DRAIN",
+    ):
+        assert tok in dec_test, f"Wave 19 regression guard missing {tok!r} in userland/iris_dec_test.c"
+
+    print("  [PASS] Gate 1: pure LF, 0 forbidden tokens, 0 new boot-args, Wave 18/19 kernel + HLG gates verified")
 
 
 def gate_2_dual_compiler_sanitizers(tmp: Path) -> str:

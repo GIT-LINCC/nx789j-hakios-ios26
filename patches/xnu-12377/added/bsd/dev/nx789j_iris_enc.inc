@@ -781,8 +781,11 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 			}
 			return 0;
 		}
-		if (drain && s->drain_last && iris_enc_queued_raw_count(s) == 0 &&
-		    (s->drain_ack || i >= 40u)) {
+		uint64_t now = iris_now_us();
+		uint64_t elapsed_us = (now >= t0) ? (now - t0) : 0ULL;
+		if (drain && received == 0 && s->enc_out_head == s->enc_out_tail &&
+		    s->drain_last && iris_enc_queued_raw_count(s) == 0 &&
+		    (s->drain_ack || elapsed_us >= 8000ULL)) {
 			int err = iris_enc_finish_drain(s);
 			if (err != 0) {
 				s->error = err;
@@ -794,7 +797,8 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 		/* In STAGE_2 pipeline mode, VPU may hold 1 frame before emitting first bitstream. */
 		if (!drain && !poll && s->enc_stage == 2u &&
 		    iris_enc_queued_raw_count(s) < s->raw_count &&
-		    s->enc_emitted + 1u == s->enc_submitted && i >= 60u && received == 0) {
+		    s->enc_emitted + 1u == s->enc_submitted &&
+		    elapsed_us >= 12000ULL && received == 0) {
 			req->flags = IRIS_ENC_OUT_NEED_MORE;
 			return 0;
 		}
