@@ -864,7 +864,7 @@ struct key_op_rec {{
 	u8 key[16];
 	struct ieee80211_key_conf *ptr;
 }};
-static struct key_op_rec g_key_ops[64];
+static struct key_op_rec g_key_ops[128];
 static unsigned g_key_op_n;
 static int g_mcast_keyidx = -1;
 static int g_ucast_keyidx = -1;
@@ -879,7 +879,7 @@ struct tx_rec {{
 	unsigned len;
 	u8 data[256];
 }};
-static struct tx_rec g_tx_recs[32];
+static struct tx_rec g_tx_recs[64];
 static unsigned g_tx_n;
 
 static unsigned g_ev_rx_calls;
@@ -1098,7 +1098,7 @@ static int mock_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd, struct ie
 		g_fail_next_set_key = 0;
 		return -EIO;
 	}}
-	if (g_key_op_n < 64) {{
+	if (g_key_op_n < 128) {{
 		struct key_op_rec *r = &g_key_ops[g_key_op_n++];
 		r->cmd = cmd;
 		r->pairwise = (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) != 0;
@@ -1129,7 +1129,7 @@ static int mock_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd, struct ie
 
 static void mock_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctl, struct sk_buff *skb) {{
 	assert(hw == g_hw && ctl != NULL && skb != NULL);
-	if (g_tx_n < 32) {{
+	if (g_tx_n < 64) {{
 		struct tx_rec *r = &g_tx_recs[g_tx_n++];
 		r->flags = skb->cb.flags;
 		r->hw_key = skb->cb.control.hw_key;
@@ -1214,6 +1214,36 @@ int main(void) {{
 	assert(g_tx_recs[0].hw_key == NULL);
 	assert(g_tx_recs[0].protocol == cpu_to_be16(ETH_P_PAE) && g_tx_recs[0].priority == 7);
 
+	/* 1b. Wave-11 (IEEE 802.11-2020 12.7.6.2): M1 retransmit with same ANonce preserves SNonce/PTK! */
+	u8 orig_snonce[32], orig_ptk[48];
+	memcpy(orig_snonce, C.snonce, 32);
+	memcpy(orig_ptk, C.ptk, 48);
+	/* Rollback replay (< C.replay) on same ANonce MUST be dropped */
+	put_be64(m1->replay, 0);
+	handle_eapol(m1_buf, (unsigned)sizeof(*m1));
+	assert(g_tx_n == 1 && C.replay == 1);
+	/* Retried M1 with incremented replay & same ANonce MUST preserve SNonce/PTK and emit M2(replay=2) */
+	put_be64(m1->replay, 2);
+	handle_eapol(m1_buf, (unsigned)sizeof(*m1));
+	assert(g_tx_n == 2 && C.replay == 2);
+	assert(memcmp(C.snonce, orig_snonce, 32) == 0 && memcmp(C.ptk, orig_ptk, 48) == 0);
+	{{
+		struct eapol_key m2_retry;
+		assert(g_tx_recs[1].len >= 34 + sizeof(m2_retry));
+		memcpy(&m2_retry, g_tx_recs[1].data + 34, sizeof(m2_retry));
+		assert(be64(m2_retry.replay) == 2 && memcmp(m2_retry.nonce, orig_snonce, 32) == 0);
+	}}
+	/* Retried M1 with identical replay==C.replay & same ANonce is also tolerated during initial handshake */
+	handle_eapol(m1_buf, (unsigned)sizeof(*m1));
+	assert(g_tx_n == 3 && C.replay == 2);
+	assert(memcmp(C.snonce, orig_snonce, 32) == 0 && memcmp(C.ptk, orig_ptk, 48) == 0);
+	/* Fresh M1 with DIFFERENT ANonce MUST regenerate SNonce & PTK */
+	put_be64(m1->replay, 3);
+	for (int i = 0; i < 32; i++) m1->nonce[i] = (u8)(0x20 + i);
+	handle_eapol(m1_buf, (unsigned)sizeof(*m1));
+	assert(g_tx_n == 4 && C.replay == 3);
+	assert(memcmp(C.snonce, orig_snonce, 32) != 0 && memcmp(C.ptk, orig_ptk, 48) != 0);
+
 	/* Install initial PTK (idx=0) + GTK (idx=1) and move to NW_STA_UP (hs_stage=4) */
 	u8 gtk1[16];
 	for (int i = 0; i < 16; i++) gtk1[i] = (u8)(0x30 + i);
@@ -1228,7 +1258,7 @@ int main(void) {{
 	u8 gtk2[16];
 	for (int i = 0; i < 16; i++) gtk2[i] = (u8)(0x50 + i);
 	u8 gm1[256];
-	unsigned gm1_len = build_gtk_m1(gm1, 2, 2, gtk2, false, false);
+	unsigned gm1_len = build_gtk_m1(gm1, 4, 2, gtk2, false, false);
 	struct sk_buff *rx_skb = make_8023_eapol(C.ap.bssid, (const struct eapol_key *)gm1, gm1_len);
 	unsigned ops_before = g_key_op_n;
 	unsigned tx_before = g_tx_n;
@@ -1256,7 +1286,7 @@ int main(void) {{
 	struct eapol_key m2_copy;
 	memcpy(&m2_copy, m2->data + 14, sizeof(m2_copy));
 	assert(m2_copy.info[0] == 0x03 && m2_copy.info[1] == 0x02);
-	assert(be64(m2_copy.replay) == 2);
+	assert(be64(m2_copy.replay) == 4);
 	u8 got_mic[16];
 	memcpy(got_mic, m2_copy.mic, 16);
 	sign(&m2_copy, (unsigned)sizeof(m2_copy));
@@ -1266,8 +1296,26 @@ int main(void) {{
 	nw_sta_eapol_status(true);
 	assert(g_log_m4_ack == 0);
 
+	/* 2b. Wave-11: Retransmitted Group Key M1 (lost M2, replay=5, identical idx=2 & gtk2)
+	 * MUST skip DISABLE_KEY/SET_KEY (0 HW PN reset, 0 extra alloc) yet still reply with encrypted M2! */
+	struct ieee80211_key_conf *gtk2_ptr = C.gtk_key;
+	ops_before = g_key_op_n;
+	tx_before = g_tx_n;
+	gm1_len = build_gtk_m1(gm1, 5, 2, gtk2, false, false);
+	rx_skb = make_8023_eapol(C.ap.bssid, (const struct eapol_key *)gm1, gm1_len);
+	nw_sta_rx_8023(rx_skb);
+	free_frame(rx_skb);
+	assert(g_key_op_n == ops_before);
+	assert(C.gtk_key == gtk2_ptr && g_mcast_keyidx == 2);
+	assert(g_tx_n == tx_before + 1);
+	assert(g_tx_recs[tx_before].flags == IEEE80211_TX_CTL_HW_80211_ENCAP);
+	memcpy(&m2_copy, g_tx_recs[tx_before].data + 14, sizeof(m2_copy));
+	assert(be64(m2_copy.replay) == 5 && m2_copy.info[0] == 0x03 && m2_copy.info[1] == 0x02);
+
 	/* 3. Verify 10 consecutive 30-min GTK rotations (5 hours uptime): idx 1<->2, 0 LSan leaks */
-	for (u64 r = 3; r <= 12; r++) {{
+	u8 last_gtk[16];
+	memset(last_gtk, 0, sizeof(last_gtk));
+	for (u64 r = 6; r <= 15; r++) {{
 		u8 idx = (r & 1) ? 1 : 2;
 		u8 kbytes[16];
 		for (int i = 0; i < 16; i++) kbytes[i] = (u8)(r * 13 + i);
@@ -1276,8 +1324,9 @@ int main(void) {{
 		nw_sta_rx_8023(rx_skb);
 		free_frame(rx_skb);
 		assert(g_mcast_keyidx == idx);
+		if (r == 15) memcpy(last_gtk, kbytes, 16);
 	}}
-	assert(g_log_gtk_upd == 11);
+	assert(g_log_gtk_upd == 12 && g_mcast_keyidx == 1);
 
 	/* 4. Negative security checks: forged BSSID, bad MIC, replay rollback, missing GTK, non-EAPOL 802.3 pass-through */
 	tx_before = g_tx_n;
@@ -1293,7 +1342,7 @@ int main(void) {{
 	nw_sta_rx_8023(rx_skb); free_frame(rx_skb);
 	assert(g_tx_n == tx_before && g_key_op_n == ops_before); /* bad MIC rejected */
 
-	l_bad = build_gtk_m1(gm1, 12, 1, gtk1, false, false); /* replay rollback == C.replay */
+	l_bad = build_gtk_m1(gm1, 15, 1, gtk1, false, false); /* replay rollback == C.replay */
 	rx_skb = make_8023_eapol(C.ap.bssid, (const struct eapol_key *)gm1, l_bad);
 	nw_sta_rx_8023(rx_skb); free_frame(rx_skb);
 	assert(g_tx_n == tx_before && g_key_op_n == ops_before); /* replay rollback rejected */
@@ -1311,7 +1360,7 @@ int main(void) {{
 	nw_sta_rx_8023(ip_skb); free_frame(ip_skb);
 	assert(g_ev_rx_calls == 1);
 
-	/* 5. PTK Rekey while NW_STA_UP: stale M1 rejected; fresh M1->M2(old PTK)->M3->M4(old PTK)->timer_fn installs new PTK */
+	/* 5. PTK Rekey while NW_STA_UP: stale M1 rejected; fresh M1 + Wave-11 M1 retry -> M3(unchanged GTK) -> M4 -> timer_fn */
 	tx_before = g_tx_n;
 	put_be64(m1->replay, 20); /* stale replay <= 21 */
 	rx_skb = make_8023_eapol(C.ap.bssid, m1, (unsigned)sizeof(*m1));
@@ -1326,11 +1375,23 @@ int main(void) {{
 	assert(g_tx_recs[tx_before].flags == IEEE80211_TX_CTL_HW_80211_ENCAP);
 	assert(g_tx_recs[tx_before].hw_key == initial_ptk); /* encrypted with OLD active PTK! */
 
-	/* Build M3 signed/wrapped with NEW C.ptk */
+	/* Wave-11: PTK-rekey M1 retry (replay=31, same ANonce) preserves SNonce/PTK! */
+	u8 rekey_snonce[32], rekey_ptk[48];
+	memcpy(rekey_snonce, C.snonce, 32);
+	memcpy(rekey_ptk, C.ptk, 48);
+	put_be64(m1->replay, 31);
+	rx_skb = make_8023_eapol(C.ap.bssid, m1, (unsigned)sizeof(*m1));
+	nw_sta_rx_8023(rx_skb); free_frame(rx_skb);
+	assert(g_tx_n == tx_before + 2);
+	assert(memcmp(C.snonce, rekey_snonce, 32) == 0 && memcmp(C.ptk, rekey_ptk, 48) == 0);
+	assert(g_tx_recs[tx_before + 1].flags == IEEE80211_TX_CTL_HW_80211_ENCAP);
+	assert(g_tx_recs[tx_before + 1].hw_key == initial_ptk);
+
+	/* Build M3 signed/wrapped with preserved rekey C.ptk carrying UNCHANGED current GTK (idx=1, last_gtk) */
 	u8 m3_buf[256];
 	u8 m3_plain[32]; memset(m3_plain, 0, sizeof(m3_plain));
 	m3_plain[0] = 0xdd; m3_plain[1] = 22; m3_plain[2] = 0x00; m3_plain[3] = 0x0f; m3_plain[4] = 0xac; m3_plain[5] = 1;
-	m3_plain[6] = 1; memcpy(m3_plain + 8, gtk1, 16);
+	m3_plain[6] = 1; memcpy(m3_plain + 8, last_gtk, 16);
 	u8 m3_wrap[40]; mock_aes_wrap(C.ptk + 16, m3_plain, 32, m3_wrap);
 	struct eapol_key *m3 = (void *)m3_buf;
 	memset(m3, 0, sizeof(*m3) + 40);
@@ -1338,32 +1399,39 @@ int main(void) {{
 	unsigned m3_body = (unsigned)(sizeof(*m3) - 4 + 40);
 	m3->len[0] = (u8)(m3_body >> 8); m3->len[1] = (u8)m3_body;
 	m3->info[0] = 0x13; m3->info[1] = 0xca; /* Pairwise | Install | ACK | MIC | Secure | EncKeyData | ver=2 */
-	put_be64(m3->replay, 31);
+	put_be64(m3->replay, 32);
 	memcpy(m3->nonce, C.anonce, 32);
 	m3->datalen[0] = 0; m3->datalen[1] = 40;
 	memcpy(m3->data, m3_wrap, 40);
 	sign(m3, (unsigned)(sizeof(*m3) + 40));
 	rx_skb = make_8023_eapol(C.ap.bssid, m3, (unsigned)(sizeof(*m3) + 40));
 	nw_sta_rx_8023(rx_skb); free_frame(rx_skb);
-	assert(C.hs_stage == 3 && g_tx_n == tx_before + 2);
-	assert(g_tx_recs[tx_before + 1].flags == IEEE80211_TX_CTL_HW_80211_ENCAP);
-	assert(g_tx_recs[tx_before + 1].hw_key == initial_ptk);
+	assert(C.hs_stage == 3 && g_tx_n == tx_before + 3);
+	assert(g_tx_recs[tx_before + 2].flags == IEEE80211_TX_CTL_HW_80211_ENCAP);
+	assert(g_tx_recs[tx_before + 2].hw_key == initial_ptk);
 
-	/* M4 ack + timer_fn_up() disables OLD PTK and installs NEW PTK + GTK */
+	/* M4 ack + timer_fn_up() disables OLD PTK and installs NEW PTK while skipping redundant unchanged GTK! */
 	nw_sta_eapol_status(true);
 	assert(g_log_m4_ack == 1 && C.m4_done == 1);
 	ops_before = g_key_op_n;
+	struct ieee80211_key_conf *gtk_before_ptk = C.gtk_key;
 	timer_fn_up(g_now_ms);
 	assert(C.hs_stage == 4 && g_log_ptk_upd == 1 && g_teardown_calls == 0);
+	assert(g_key_op_n == ops_before + 2); /* PTK DISABLE+SET only; unchanged GTK short-circuited! */
+	assert(C.gtk_key == gtk_before_ptk && g_mcast_keyidx == 1);
 	assert(g_key_ops[ops_before + 0].cmd == DISABLE_KEY && g_key_ops[ops_before + 0].pairwise == 1);
 	assert(g_key_ops[ops_before + 1].cmd == SET_KEY     && g_key_ops[ops_before + 1].pairwise == 1);
 	assert(memcmp(g_key_ops[ops_before + 1].key, C.ptk + 32, 16) == 0);
+
+	/* Verify same-idx GTK with DIFFERENT key bytes is NOT skipped by Wave-11 idempotency! */
+	assert(install_key(0, 1, gtk1, 16) == 0);
+	assert(g_key_op_n == ops_before + 4 && C.gtk_key != gtk_before_ptk && g_mcast_keyidx == 1);
 
 	/* Cleanup final keys for LSan zero-leak check */
 	lx_free(C.ptk_key); C.ptk_key = NULL;
 	lx_free(C.gtk_key); C.gtk_key = NULL;
 	assert(g_connect_done_calls == 0);
-	printf("[PASS] test_wifi_gtk_rekey_host (initial-4way-open + 802.3-GTK-rekey-HW-encap + 10x-rotation-0-leak + security-neg + NW_STA_UP-PTK-rekey)\\n");
+	printf("[PASS] test_wifi_gtk_rekey_host (initial-4way-open + Wave11-M1-retry-SNonce + 802.3-GTK-rekey + Wave11-idem-key + 10x-rotation-0-leak + security-neg + NW_STA_UP-PTK-rekey)\\n");
 	return 0;
 }}
 """
@@ -1385,7 +1453,9 @@ def verify_static_build_script_clauses(sh_text: str, patches: dict[str, list[tup
     assert any("IEEE80211_TX_CTL_HW_80211_ENCAP; info->control.hw_key = C.ptk_key;" in new for _, new in patches["gen/src/nw_sta.c"])
     assert any("wifi: group key updated (idx=%d)" in new for _, new in patches["gen/src/nw_sta.c"])
     assert any("handle_eapol(skb->data + 14, skb->len - 14);" in new for _, new in patches["gen/src/nw_sta.c"])
-    print("[PASS] test_wifi_v16_build_script_clauses (15/15 v16+Wave-9/10 patch & anti-shadowing assertions)")
+    assert any("(int)(*slot)->keyidx == idx && (int)(*slot)->keylen == len" in new for _, new in patches["gen/src/nw_sta.c"])
+    assert any("if (C.hs_stage == 1 && !memcmp(k->nonce, C.anonce, 32))" in new for _, new in patches["gen/src/nw_sta.c"])
+    print("[PASS] test_wifi_v16_build_script_clauses (17/17 v16+Wave-9/10/11 patch & anti-shadowing assertions)")
 
 
 def main() -> int:

@@ -45,6 +45,14 @@
 #        1024->128 (-3.6 MiB idle monitor status SKBs, net -2.4 MiB vs shadowed 512/1024) alongside
 #        upstream LOW_512_M DP ring/pool counts (tx_comp 16384, tx_desc 16384, rx_desc 6144;
 #        keeping QMI/WMI MEMORY_MODE_DEFAULT num_vdevs/max_client unchanged).
+#   9. Wave-11 RSN retransmission hardening (cross-audited against u0er/unixnu-wcn7860-wifidriver
+#      PeachRsn.c / PeachWmi.c & IEEE 802.11-2020 12.7.6.2):
+#      - nw_sta.c: preserve SNonce/PTK when AP retries 4-way M1 with identical ANonce while
+#        hs_stage==1 (rejecting replay rollback < C.replay so in-flight M3 for our first M2
+#        still passes MIC instead of tripping NW_RES_BAD_KEY / 8s timeout), and short-circuit
+#        install_key() when (keyidx, keylen, key) is identical to the active slot (avoiding
+#        unnecessary DISABLE_KEY->SET_KEY multicast blackhole & HW CCMP PN reset on retransmitted
+#        Group Key M1 or unchanged GTK during PTK rekey).
 set -euo pipefail
 
 ORIG="${ATH12K_ORIG:-/root/hakios-nx789j/repo/base/xnu-deps/build/ath12k}"
@@ -870,6 +878,11 @@ patch_file("gen/src/nw_sta.c", [
         "  return 0; }",
         "static int install_key(int pairwise, int idx, const u8 *key, int len) {\n"
         "  struct ieee80211_key_conf **slot = pairwise ? &C.ptk_key : &C.gtk_key;\n"
+        "  /* Wave-11: idempotent same-key retransmit (lost Group M2 / unchanged GTK on PTK rekey)\n"
+        "   * avoids DISABLE_KEY->SET_KEY multicast blackhole, HW CCMP PN reset, and extra alloc. */\n"
+        "  if (*slot && key && len > 0 && (int)(*slot)->keyidx == idx && (int)(*slot)->keylen == len &&\n"
+        "      !memcmp((*slot)->key, key, (size_t)len))\n"
+        "    return 0;\n"
         "  struct ieee80211_key_conf *kc = lx_alloc(sizeof *kc + 32, 1); if (!kc) return -ENOMEM;\n"
         "  kc->cipher = WLAN_CIPHER_SUITE_CCMP; kc->keyidx = idx; kc->keylen = len; kc->icv_len = 8; kc->iv_len = 8; kc->hw_key_idx = 0xff; kc->link_id = -1;\n"
         "  kc->flags = pairwise ? IEEE80211_KEY_FLAG_PAIRWISE : 0; memcpy(kc->key, key, len);\n"
@@ -896,7 +909,14 @@ patch_file("gen/src/nw_sta.c", [
         "    memcpy(C.anonce, k->nonce, 32); make_nonce(C.snonce); derive_ptk(); C.replay = be64(k->replay); C.have_replay = 1; C.hs_stage = 1;",
         "  if (pairwise && ack && !mic) {   /* message 1: the access point's nonce */\n"
         "    if (C.state == NW_STA_UP && C.have_replay && be64(k->replay) <= C.replay) return;\n"
-        "    memcpy(C.anonce, k->nonce, 32); make_nonce(C.snonce); derive_ptk(); C.replay = be64(k->replay); C.have_replay = 1; C.hs_stage = 1;",
+        "    if (C.hs_stage == 1 && !memcmp(k->nonce, C.anonce, 32)) {\n"
+        "      /* Wave-11 (IEEE 802.11-2020 12.7.6.2): AP retried M1 with same ANonce; reject replay\n"
+        "       * rollback and preserve SNonce/PTK so an in-flight M3 for earlier M2 still verifies. */\n"
+        "      if (C.have_replay && be64(k->replay) < C.replay) return;\n"
+        "    } else {\n"
+        "      memcpy(C.anonce, k->nonce, 32); make_nonce(C.snonce); derive_ptk();\n"
+        "    }\n"
+        "    C.replay = be64(k->replay); C.have_replay = 1; C.hs_stage = 1;",
     ),
     (
         "  if (!pairwise && ack) {   /* group key update */\n"
