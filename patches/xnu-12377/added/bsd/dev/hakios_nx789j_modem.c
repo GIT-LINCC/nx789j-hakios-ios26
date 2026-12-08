@@ -11698,6 +11698,8 @@ m1_ipa_qmap_cb(__unused void *opaque, uint32_t ul_proto, uint32_t dl_proto)
 	}
 }
 
+extern void hakios_ipa_clear_irq_coalesce(void);
+
 static void
 m1_ipa_ipv6_dad_cb(__unused void *opaque, uint8_t mux_id, const uint8_t target_ipv6[16])
 {
@@ -14923,13 +14925,17 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					}
 				}
 				bool ipa_irq_armed = false;
-				if (ctx->ipa_hw_started && !did_work && !tftp_pending &&
-				    base_wait_ms >= 2U && hakios_ipa_gsi_irq_is_ready()) {
-					ipa_irq_armed = hakios_ipa_gsi_irq_arm();
-					if (!ipa_irq_armed && ipa_arm_retries < 2U) {
-						ipa_arm_retries++;
-						prev_woken = false;
-						continue;
+				if (ctx->ipa_hw_started && !did_work && !tftp_pending && base_wait_ms >= 2U) {
+					if (panel_dark) {
+						hakios_ipa_clear_irq_coalesce();
+					}
+					if (hakios_ipa_gsi_irq_is_ready()) {
+						ipa_irq_armed = hakios_ipa_gsi_irq_arm();
+						if (!ipa_irq_armed && ipa_arm_retries < 2U) {
+							ipa_arm_retries++;
+							prev_woken = false;
+							continue;
+						}
 					}
 				}
 				ipa_arm_retries = 0U;

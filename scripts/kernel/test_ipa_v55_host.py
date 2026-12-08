@@ -4219,6 +4219,118 @@ test_wave20_gsi_redrain_arm_disarm_smp_and_rx_drop_diag(bool tsan_fast)
 	    fired_seen);
 }
 
+struct w23_order_ctx {
+	uint8_t  mux[32];
+	uint32_t cnt;
+};
+
+static void
+w23_order_rx_cb(void *ctx, uint8_t mux_id, uint8_t ip_ver, const uint8_t *pkt, size_t len, bool csum_valid)
+{
+	struct w23_order_ctx *o = (struct w23_order_ctx *)ctx;
+	(void)ip_ver;
+	(void)pkt;
+	(void)len;
+	(void)csum_valid;
+	if (o->cnt < 32u) {
+		o->mux[o->cnt] = mux_id;
+	}
+	o->cnt++;
+}
+
+static void
+test_wave23_high_bw_5g_zero_drop_and_dark_volte_wake(void)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	struct hakios_ipa_stats st;
+	struct w23_order_ctx octx;
+	static uint8_t ul_pkt[1400];
+	uint8_t ip4[80], rtp6[80], sip6[88], q4[128], qrtp[128], qsip[128];
+	size_t q4l = 0u, qrtpl = 0u, qsipl = 0u;
+	char sbuf[768];
+
+	bring_up_data_ready(e, &ops);
+	e->now_ms_val = 90000ULL;
+	e->auto_complete_tx = true;
+	assert(hakios_ipa_set_pdp_family_state(1u, 4u, true, 1428u) == 0);
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1400u) == 0);
+	assert(hakios_ipa_set_qmap_mode(HAKIOS_QMAP_MODE_V5, false, false) == 0);
+
+	make_ipv4_udp(ul_pkt, sizeof(ul_pkt), 0x33u);
+	make_ipv4_udp(ip4, sizeof(ip4), 0x44u);
+	make_ipv6_udp_ports(rtp6, sizeof(rtp6), 20000u, 20002u, 0x55u);
+	make_ipv6_udp_ports(sip6, sizeof(sip6), 5060u, 5060u, 0x66u);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 1u, ip4, sizeof(ip4), q4, sizeof(q4), &q4l) == 0);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, rtp6, sizeof(rtp6), qrtp, sizeof(qrtp), &qrtpl) == 0);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, sip6, sizeof(sip6), qsip, sizeof(qsip), &qsipl) == 0);
+
+	/* 1. High-bandwidth 5G UL 128-packet continuous burst without external poll: inline reclaim -> 0 drops! */
+	for (uint32_t i = 0u; i < 128u; i++) {
+		assert(hakios_ipa_data_send(1u, ul_pkt, sizeof(ul_pkt)) == 0);
+	}
+	hakios_ipa_get_stats(&st);
+	assert(st.tx_pkts == 128u && st.tx_drops == 0u);
+	assert(__atomic_load_n(&g_ipa.tx_ul_reclaim_inline, __ATOMIC_ACQUIRE) >= IPA_TX_BULK_HI_WM);
+	while (hakios_ipa_poll() > 0u) {
+	}
+	assert(g_ipa.tx_slots_in_use == 0u);
+
+	/* 2. Active VoLTE + 72-packet 5G UL burst with HW-completed TREs: inline reclaim prevents false WM throttle */
+	assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0);
+	for (uint32_t i = 0u; i < 72u; i++) {
+		assert(hakios_ipa_data_send(1u, ul_pkt, sizeof(ul_pkt)) == 0);
+	}
+	hakios_ipa_get_stats(&st);
+	assert(st.tx_drops == 0u && __atomic_load_n(&g_ipa.tx_wm_throttles, __ATOMIC_ACQUIRE) == 0u);
+	while (hakios_ipa_poll() > 0u) {
+	}
+
+	/* 3. Mixed 5G DL burst (1 VoLTE pdp1 + 19 bulk pdp0): mid-burst preemption flushes pdp1 at count==4, 0 rx_drops */
+	memset(&octx, 0, sizeof(octx));
+	hakios_ipa_set_rx_cb(w23_order_rx_cb, &octx);
+	emu_inject_modem_rx(e, qrtp, qrtpl);
+	for (uint32_t i = 0u; i < 19u; i++) {
+		emu_inject_modem_rx(e, q4, q4l);
+	}
+	assert(hakios_ipa_poll() == IPA_RX_PDP1_PREEMPT_MIN);
+	assert(__atomic_load_n(&g_ipa.rx_pdp1_preempts, __ATOMIC_ACQUIRE) == 1u);
+	assert(octx.cnt == IPA_RX_PDP1_PREEMPT_MIN && octx.mux[0] == 2u);
+	assert(hakios_ipa_poll() == (20u - IPA_RX_PDP1_PREEMPT_MIN));
+	assert(octx.cnt == 20u);
+	hakios_ipa_get_stats(&st);
+	assert(st.rx_drops == 0u && st.rx_pkts == 20u);
+	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
+	assert(strstr(sbuf, "w11(ur=") != NULL && strstr(sbuf, ",pp=1)") != NULL);
+
+	/* 4. Dark-screen VoLTE wake: hakios_ipa_clear_irq_coalesce() overrides bright->dark holdoff -> <3ms wake */
+	e->now_ms_val = 95000ULL;
+	for (uint32_t b = 0u; b < 3u; b++) {
+		e->now_ms_val += 5ULL;
+		for (uint32_t i = 0u; i < 10u; i++) {
+			emu_inject_modem_rx(e, q4, q4l);
+		}
+		assert(hakios_ipa_poll() == 10u);
+	}
+	assert(!hakios_ipa_gsi_irq_is_ready());
+	hakios_ipa_clear_irq_coalesce();
+	assert(hakios_ipa_gsi_irq_is_ready());
+	assert(hakios_ipa_gsi_irq_arm());
+	e->now_ms_val += 1000ULL;
+	emu_inject_modem_rx(e, qsip, qsipl);
+	e->irq_handler(e->irq_hctx, HAKIOS_GSI_IRQ_INTID);
+	assert(hakios_ipa_gsi_irq_disarm());
+	e->now_ms_val += 2ULL;
+	assert(hakios_ipa_poll() == 1u);
+	assert(__atomic_load_n(&g_ipa.pdp1_wake_sig_cnt, __ATOMIC_ACQUIRE) == 1u);
+	assert(__atomic_load_n(&g_ipa.pdp1_wake_lat_max_ms, __ATOMIC_ACQUIRE) == 2u);
+
+	hakios_ipa_set_rx_cb(NULL, NULL);
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(e->dma_allocs > 0u && e->dma_allocs == e->dma_frees);
+	printf("  [PASS] Suite AA: Wave 23 5G UL 128-pkt inline TX reclaim (0 drop), mixed 5G DL VoLTE preemption & dark-screen coalesce clear (<3ms wake)\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4253,6 +4365,7 @@ main(int argc, char **argv)
 	test_v58_wave10_serial_e2e_and_fuzz();
 	test_v58_wave18_pdp1_rtp_vs_sip_and_priority_flush();
 	test_wave20_gsi_redrain_arm_disarm_smp_and_rx_drop_diag(false);
+	test_wave23_high_bw_5g_zero_drop_and_dark_volte_wake();
 	test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(50000u);
 
 	free(emu);
@@ -4622,6 +4735,23 @@ main(void)
 	assert(bb_dsds_sync_qmux(&g, &q));
 	assert(g.applied_mask == 0x03U);
 	expect_4b_mask(&q, 0x03U);
+
+	/* Wave 23: Primary SIM0 drop/switch resets stale sub1_unreg_streak & releases mask=0x01 -> 0x03 */
+	for (uint32_t k = 0U; k < 4U; k++) {
+		slen = build_nas_sys_info_sdu(sdu, true, 0x4CU, 1U);
+		assert(bb_dsds_observe_nas_sdu(&g, 1U, sdu, slen));
+	}
+	assert(bb_dsds_sync_qmux(&g, &q) && g.applied_mask == 0x01U);
+	expect_4b_mask(&q, 0x01U);
+	slen = build_nas_sys_info_sdu(sdu, true, 0x14U, 0U); /* SUB 0 drops OOS / primary switch */
+	assert(bb_dsds_observe_nas_sdu(&g, 0U, sdu, slen));
+	assert(g.sub1_unreg_streak == 0U);
+	assert(bb_dsds_sync_qmux(&g, &q) && g.applied_mask == 0x03U);
+	expect_4b_mask(&q, 0x03U);
+	/* Even if SUB 0 immediately returns FULL, SUB 1 gets a fresh 4-sample debounce instead of instant re-suppression */
+	slen = build_nas_sys_info_sdu(sdu, false, 0x14U, 2U);
+	assert(bb_dsds_observe_nas_sdu(&g, 0U, sdu, slen));
+	assert(!bb_dsds_sync_qmux(&g, &q) && g.applied_mask == 0x03U);
 
 	/* 6. Clean empty-both via 0x0032 IND legacy TLV 0x10 -> leaves untouched (desired=0) */
 	bb_dsds_on_ssr(&g);
@@ -5113,7 +5243,7 @@ def run_verify_live_e2e_tests(
     py_chk = subprocess.run([sys.executable, "-m", "py_compile", str(VERIFY_LIVE_PY)], capture_output=True, text=True)
     assert py_chk.returncode == 0, f"verify_baseband_live.py py_compile failed: {py_chk.stderr}"
 
-    # 1. Offline fixtures (17 single + 6 series + 12 serial + 8 diff = 43/43) + bundle-all (57/57) + trend-all (6/6) + e2e-all (9/9)
+    # 1. Offline fixtures (17 single + 6 series + 12 serial + 12 diff = 47/47) + bundle-all (57/57) + trend-all (7/7) + e2e-all (9/9)
     fx = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all", "--json"],
         capture_output=True,
@@ -5122,12 +5252,12 @@ def run_verify_live_e2e_tests(
     assert fx.returncode == 0, f"verify_baseband_live.py --offline-fixture all failed (rc={fx.returncode}): {fx.stdout}\n{fx.stderr}"
     fx_obj = json.loads(fx.stdout)
     assert fx_obj["schema"] == "nx789j.baseband.verify.v1"
-    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 43 and fx_obj["matched"] == 43
+    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 47 and fx_obj["matched"] == 47
     assert (
         fx_obj["single_total"] == 17
         and fx_obj["series_total"] == 6
         and fx_obj["serial_total"] == 12
-        and fx_obj["diff_total"] == 8
+        and fx_obj["diff_total"] == 12
     )
 
     fx_s = subprocess.run(
@@ -5158,7 +5288,7 @@ def run_verify_live_e2e_tests(
     assert fx_d.returncode == 0
     fx_dobj = json.loads(fx_d.stdout)
     assert fx_dobj["schema"] == "nx789j.baseband.diff.v1"
-    assert fx_dobj["status"] == "PASS" and fx_dobj["total"] == 8 and fx_dobj["matched"] == 8
+    assert fx_dobj["status"] == "PASS" and fx_dobj["total"] == 12 and fx_dobj["matched"] == 12
 
     fx_b = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "bundle-all", "--json"],
@@ -5180,7 +5310,7 @@ def run_verify_live_e2e_tests(
     assert fx_t.returncode == 0, f"trend-all failed: {fx_t.stdout}\n{fx_t.stderr}"
     fx_tobj = json.loads(fx_t.stdout)
     assert fx_tobj["schema"] == "nx789j.baseband.trend.v1"
-    assert fx_tobj["overall_pass"] is True and fx_tobj["matched"] == 6 and fx_tobj["total"] == 6
+    assert fx_tobj["overall_pass"] is True and fx_tobj["matched"] == 7 and fx_tobj["total"] == 7
     assert fx_tobj["trajectory"] == "IMPROVED"
 
     fx_e2e = subprocess.run(
@@ -6536,9 +6666,9 @@ def run_verify_live_e2e_tests(
     pii_obj = json.loads(pii_neg.stdout)
     assert pii_obj["status"] == "FAIL" and pii_obj["zero_pii_ok"] is False
     print(
-        "  PASS: verify_baseband_live.py (py_compile OK, 43/43 offline fixtures [17 single + 6 series + 12 serial + 8 diff] + "
-        "bundle-all 57/57 [6 scenarios x 8 gates + 9/9 tamper CAUGHT] + trend-all 6/6 + e2e-all 9/9, "
-        "v58-w15b live 0-warn/6-wave trend & 4-tier auto-probe --live-cellular-e2e [ping/python3/curl/ssh_bind_if] + Wave 19 guards PASS, "
+        "  PASS: verify_baseband_live.py (py_compile OK, 47/47 offline fixtures [17 single + 6 series + 12 serial + 12 diff] + "
+        "bundle-all 57/57 [6 scenarios x 8 gates + 9/9 tamper CAUGHT] + trend-all 7/7 + e2e-all 9/9, "
+        "v58-w15b/w23 live 0-warn/7-wave trend & 4-tier auto-probe --live-cellular-e2e [ping/python3/curl/ssh_bind_if] + Wave 19-23 guards PASS, "
         "C->Py series/COM6-serial/--compare E2E PASS, real hot.py Tier1/2/3 + --com7-retries PASS, PII 8/8+8/8 PASS, readonly guard 6/6+5/5 PASS)"
     )
 
@@ -6646,6 +6776,7 @@ def check_xnu_shadow_compile() -> None:
         assert "_hakios_ipa_set_tx_wake_cb" in defs, "missing _hakios_ipa_set_tx_wake_cb export"
         assert "_hakios_ipa_set_rx_irq_wake_cb" in defs, "missing _hakios_ipa_set_rx_irq_wake_cb export"
         assert "_hakios_ipa_gsi_irq_is_ready" in defs, "missing _hakios_ipa_gsi_irq_is_ready export"
+        assert "_hakios_ipa_clear_irq_coalesce" in defs, "missing _hakios_ipa_clear_irq_coalesce export"
         assert "_hakios_ipa_gsi_irq_arm" in defs, "missing _hakios_ipa_gsi_irq_arm export"
         assert "_hakios_ipa_gsi_irq_disarm" in defs, "missing _hakios_ipa_gsi_irq_disarm export"
         assert "_hakios_ipa_gsi_irq_note_poll" in defs, "missing _hakios_ipa_gsi_irq_note_poll export"

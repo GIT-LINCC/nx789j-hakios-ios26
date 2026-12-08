@@ -936,6 +936,23 @@ def parse_ipa_stats(text: str) -> tuple[dict[str, Any], list[str]]:
             "pdp1_rx_imm_flushes": int(m_w9.group(4)),
         }
 
+    m_w10 = re.search(r"w10\(rd=(\d+),drp=(\d+)/(\d+)/(\d+)/(\d+)\)", text)
+    if m_w10:
+        parsed["w10"] = {
+            "gsi_irq_redrain_hits": int(m_w10.group(1)),
+            "rx_drop_pdp_down": int(m_w10.group(2)),
+            "rx_drop_qmap": int(m_w10.group(3)),
+            "rx_drop_bad_ev": int(m_w10.group(4)),
+            "rx_drop_mbuf": int(m_w10.group(5)),
+        }
+
+    m_w11 = re.search(r"w11\(ur=(\d+),pp=(\d+)\)", text)
+    if m_w11:
+        parsed["w11"] = {
+            "tx_ul_reclaim_inline": int(m_w11.group(1)),
+            "rx_pdp1_preempts": int(m_w11.group(2)),
+        }
+
     return parsed, errs
 
 
@@ -1587,6 +1604,9 @@ def evaluate_serial_log(
     bb_published = False
     bb_modem_ready = False
     gsi_irq_attached_ok = True
+    wms_err_cnt = 0
+    wms_probe_cnt = 0
+    baseband_log_lines = 0
 
     ipa_pfx = r"(?:ipa-v55|mpss-ipa):\s+"
     phase_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -1603,6 +1623,8 @@ def evaluate_serial_log(
         s = line.strip()
         if not s:
             continue
+        if re.match(r"^(?:ipa-v55|mpss-ipa|mpss-m1|HakiosBaseband):", s):
+            baseband_log_lines += 1
 
         if LUN5_MUTATION_RE.search(s) and not LUN5_SAFE_RE.search(s):
             lun5_touched = True
@@ -1767,6 +1789,12 @@ def evaluate_serial_log(
             errors.append(f"serial_dsds_004b_tx_dropped(line={lineno})")
             add_ms(lineno, "fault", "DSDS_4B_DROP", ok=False)
 
+        if "HakiosBaseband: wms err " in s:
+            wms_err_cnt += 1
+            add_ms(lineno, "fault", "WMS_ERR", ok=False)
+        elif "HakiosBaseband: wms probe " in s or "HakiosBaseband: wms defer " in s:
+            wms_probe_cnt += 1
+
     if qmap_drop_cnt >= 8:
         errors.append(f"serial_excessive_qmap_rx_drops(count={qmap_drop_cnt})")
 
@@ -1832,6 +1860,9 @@ def evaluate_serial_log(
         "hw_start_fail_count": hw_start_fail_cnt,
         "hw_err_count": hw_err_cnt,
         "smmu_fault_count": smmu_fault_cnt,
+        "wms_err_count": wms_err_cnt,
+        "wms_probe_count": wms_probe_cnt,
+        "baseband_log_lines": baseband_log_lines,
         "milestones": milestones,
         "embedded_sysctl": embedded_eval,
         "errors": errors,
@@ -1883,10 +1914,12 @@ def _extract_ipa_metrics(payload: dict[str, Any]) -> dict[str, Any]:
     schema = str(payload.get("schema", ""))
     src = payload.get("latest") if schema == SERIES_SCHEMA and isinstance(payload.get("latest"), dict) else payload
     ipa = src.get("ipa", {}) if isinstance(src.get("ipa"), dict) else {}
+    bb = src.get("bb", {}) if isinstance(src.get("bb"), dict) else {}
     tx_pkts = _nested_int(ipa, "traffic", "tx_pkts")
     rx_pkts = _nested_int(ipa, "traffic", "rx_pkts")
     tx_drops = _nested_int(ipa, "traffic", "tx_drops")
     rx_drops = _nested_int(ipa, "traffic", "rx_drops")
+    bb_dropped = int(bb.get("dropped", 0)) if isinstance(bb, dict) else 0
     mc_hit = _nested_int(ipa, "w6", "rx_mbuf_hits")
     mc_mis = _nested_int(ipa, "w6", "rx_mbuf_misses")
     rb_sub = _nested_int(ipa, "w7", "rx_batch_submits")
@@ -1899,6 +1932,7 @@ def _extract_ipa_metrics(payload: dict[str, Any]) -> dict[str, Any]:
         "rx_pkts": rx_pkts,
         "tx_drops": tx_drops,
         "rx_drops": rx_drops,
+        "bb_dropped": bb_dropped,
         "ul_batches": ul_batches,
         "ul_db_saved": ul_db_saved,
         "ul_db_save_pct": round(100.0 * ul_db_saved / max(1, tx_pkts), 1),
@@ -1919,7 +1953,11 @@ def _extract_ipa_metrics(payload: dict[str, Any]) -> dict[str, Any]:
             else _nested_int(ipa, "gsi_irq", "pdp1_gaps_gt60ms")
         ),
         "gsi_irq_storm": _nested_int(ipa, "gsi_irq", "storm"),
+        "gsi_irq_spurious": _nested_int(ipa, "gsi_irq", "spurious"),
         "gsi_err_log": _nested_int(ipa, "irq", "gsi_err_log"),
+        "gsi_irq_redrain_hits": _nested_int(ipa, "w10", "gsi_irq_redrain_hits"),
+        "tx_ul_reclaim_inline": _nested_int(ipa, "w11", "tx_ul_reclaim_inline"),
+        "rx_pdp1_preempts": _nested_int(ipa, "w11", "rx_pdp1_preempts"),
     }
 
 
@@ -2039,17 +2077,41 @@ def compare_verdicts(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, An
         elif jg_imp:
             improvements.append(f"volte_jitter_gt60ms_reduced({bm['pdp1_gaps_gt60ms']}->{cm['pdp1_gaps_gt60ms']})")
 
-        # 6. GSI IRQ storm / error log / packet drops
+        # 6. GSI IRQ storm / spurious spikes / error log / dataplane & QMUX drops
         if cm["gsi_irq_storm"] > bm["gsi_irq_storm"] or cm["gsi_irq_storm"] != 0:
             regressions.append(f"diff_gsi_irq_storm_regression({bm['gsi_irq_storm']}->{cm['gsi_irq_storm']})")
         if cm["gsi_err_log"] != 0:
             regressions.append(f"diff_gsi_err_log_nonzero(0x{cm['gsi_err_log']:x})")
+        sp_reg = cm["gsi_irq_spurious"] > bm["gsi_irq_spurious"] + 2
+        sp_imp = bm["gsi_irq_spurious"] > 0 and cm["gsi_irq_spurious"] < bm["gsi_irq_spurious"]
+        add_metric(
+            "gsi_irq_spurious",
+            bm["gsi_irq_spurious"],
+            cm["gsi_irq_spurious"],
+            "irqs",
+            "REGRESSED" if sp_reg else ("IMPROVED" if sp_imp else "UNCHANGED"),
+        )
+        if sp_reg:
+            regressions.append(f"diff_gsi_irq_spurious_spike({bm['gsi_irq_spurious']}->{cm['gsi_irq_spurious']})")
+        elif sp_imp:
+            improvements.append(f"gsi_irq_spurious_reduced({bm['gsi_irq_spurious']}->{cm['gsi_irq_spurious']})")
+
         drop_b = bm["tx_drops"] + bm["rx_drops"]
         drop_c = cm["tx_drops"] + cm["rx_drops"]
-        dr_reg = drop_c > drop_b + 5
+        dr_reg = (drop_b == 0 and drop_c > 0) or (drop_c > drop_b + 5)
         add_metric("total_drops", drop_b, drop_c, "pkts", "REGRESSED" if dr_reg else ("IMPROVED" if drop_c < drop_b else "UNCHANGED"))
         if dr_reg:
             regressions.append(f"diff_dataplane_drops_regressed({drop_b}->{drop_c})")
+        elif drop_c < drop_b:
+            improvements.append(f"dataplane_drops_reduced({drop_b}->{drop_c})")
+
+        bb_reg = cm["bb_dropped"] > bm["bb_dropped"]
+        bb_imp = cm["bb_dropped"] < bm["bb_dropped"]
+        add_metric("bb_dropped", bm["bb_dropped"], cm["bb_dropped"], "msgs", "REGRESSED" if bb_reg else ("IMPROVED" if bb_imp else "UNCHANGED"))
+        if bb_reg:
+            regressions.append(f"diff_bb_qmux_dropped_increased({bm['bb_dropped']}->{cm['bb_dropped']})")
+        elif bb_imp:
+            improvements.append(f"bb_qmux_dropped_reduced({bm['bb_dropped']}->{cm['bb_dropped']})")
 
         # 7. Series-specific invariants
         if base_schema == SERIES_SCHEMA:
@@ -2077,12 +2139,22 @@ def compare_verdicts(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, An
             ("smmu_fault_count", "diff_serial_smmu_fault_increased"),
             ("ssr_count", "diff_serial_ssr_count_increased"),
             ("dsds_004b_drops", "diff_serial_dsds_004b_drops_increased"),
+            ("wms_err_count", "diff_serial_wms_err_increased"),
         ):
             bv = int(base.get(key, 0))
             cv = int(cand.get(key, 0))
             add_metric(key, bv, cv, "cnt", "REGRESSED" if cv > bv else ("IMPROVED" if cv < bv else "UNCHANGED"))
             if cv > bv:
                 regressions.append(f"{err_code}({bv}->{cv})")
+            elif cv < bv:
+                improvements.append(f"{key}_reduced({bv}->{cv})")
+
+        b_ll = int(base.get("baseband_log_lines", 0))
+        c_ll = int(cand.get("baseband_log_lines", 0))
+        ll_imp = b_ll > 0 and c_ll <= int(b_ll * 0.75)
+        add_metric("baseband_log_lines", b_ll, c_ll, "lines", "IMPROVED" if ll_imp else "UNCHANGED")
+        if ll_imp:
+            improvements.append(f"serial_baseband_log_compacted({b_ll}->{c_ll})")
 
         bw = int(base.get("pdp1_wake_max_ms", 0))
         cw = int(cand.get("pdp1_wake_max_ms", 0))
@@ -2180,7 +2252,14 @@ def _extract_wave_row(label: str, obj: dict[str, Any]) -> dict[str, Any]:
         "pdp1_gap_max_ms": m["pdp1_gap_max_ms"],
         "pdp1_gaps_gt60ms": m["pdp1_gaps_gt60ms"],
         "gsi_irq_storm": m["gsi_irq_storm"],
+        "gsi_irq_spurious": m["gsi_irq_spurious"],
         "gsi_err_log": m["gsi_err_log"],
+        "tx_drops": m["tx_drops"],
+        "rx_drops": m["rx_drops"],
+        "total_drops": m["tx_drops"] + m["rx_drops"],
+        "bb_dropped": m["bb_dropped"],
+        "tx_ul_reclaim_inline": m["tx_ul_reclaim_inline"],
+        "rx_pdp1_preempts": m["rx_pdp1_preempts"],
         "readonly": readonly_ok,
         "lun5_touched": lun5_touched,
         "zero_pii_ok": zero_pii_ok,
@@ -2245,6 +2324,12 @@ def evaluate_trend(
             step_regs.append(f"gsi_storm(cnt={cur['gsi_irq_storm']})")
         if cur["gsi_err_log"] != 0:
             step_regs.append(f"gsi_err_log(0x{cur['gsi_err_log']:x})")
+        if cur["gsi_irq_spurious"] > prev["gsi_irq_spurious"] + 2:
+            step_regs.append(f"gsi_spurious_spike({prev['gsi_irq_spurious']}->{cur['gsi_irq_spurious']})")
+        if (prev["total_drops"] == 0 and cur["total_drops"] > 0) or (cur["total_drops"] > prev["total_drops"] + 5):
+            step_regs.append(f"dataplane_drops({prev['total_drops']}->{cur['total_drops']})")
+        if cur["bb_dropped"] > prev["bb_dropped"]:
+            step_regs.append(f"bb_qmux_dropped({prev['bb_dropped']}->{cur['bb_dropped']})")
         if cur["pdp1_gaps_gt60ms"] > prev["pdp1_gaps_gt60ms"]:
             step_regs.append(f"volte_g60_increased({prev['pdp1_gaps_gt60ms']}->{cur['pdp1_gaps_gt60ms']})")
         if cur["pdp1_wake_lat_max_ms"] > prev["pdp1_wake_lat_max_ms"] + 20:
@@ -4090,15 +4175,57 @@ def _build_diff_fixtures() -> dict[str, dict[str, Any]]:
     w6_quiesced_strict = evaluate_snapshot(w6_q_fx["qmi"], w6_q_fx["ipa"], w6_q_fx["bb"], expect_profile="any")
     w7_live_active = evaluate_snapshot(w7_l_fx["qmi"], w7_l_fx["ipa"], w7_l_fx["bb"], expect_profile="any")
 
+    # Wave 23 cross-wave regression fixtures (Wave 20/21/22/23 telemetry parity)
+    w20_noisy = evaluate_snapshot(
+        _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
+        _base_ipa(
+            rx="rx(1414/648954B,d=4)",
+            girq="gsi_irq(h=1102,a=1,s=0,sp=14,un=0,rec=0) rx_mb=16 pdp1_gap(max=20,g60=0)",
+            w7="w7(b=120/72/16,fc=0/0/0,wm=0,p1w=1/1/6)",
+            w8="w8(ub=64/448/8,vi=20)",
+        )
+        + " w10(rd=0,drp=4/0/0/0)",
+        "fake_boot=0 bootstage=2 in_reset=0 qmux1_tx=80 qmux1_rx=80 dropped=2",
+    )
+    w23_clean = evaluate_snapshot(
+        _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
+        _base_ipa(
+            rx="rx(2400/1800000B,d=0)",
+            girq="gsi_irq(h=1102,a=1,s=0,sp=0,un=0,rec=0) rx_mb=24 pdp1_gap(max=20,g60=0)",
+            w6="w6(db=1800,mc=2400/0,csk=40,ew=0)",
+            w7="w7(b=120/108/24,fc=0/0/0,wm=0,p1w=2/2/2)",
+            w8="w8(ub=128/896/8,vi=20)",
+        )
+        + " w10(rd=1,drp=0/0/0/0) w11(ur=64,pp=2)",
+        "fake_boot=0 bootstage=2 in_reset=0 qmux1_tx=80 qmux1_rx=80 dropped=0",
+    )
+    reg_bb_rx_drop = evaluate_snapshot(
+        _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
+        _base_ipa(rx="rx(2400/1800000B,d=4)"),
+        "fake_boot=0 bootstage=2 in_reset=0 qmux1_tx=80 qmux1_rx=80 dropped=2",
+    )
+    reg_spurious = evaluate_snapshot(
+        _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
+        _base_ipa(girq="gsi_irq(h=1102,a=1,s=0,sp=14,un=0,rec=0) rx_mb=16 pdp1_gap(max=20,g60=0)"),
+    )
+    ser_wms_err = evaluate_serial_log(
+        SERIAL_FIXTURES["serial-clean-boot"]["log"]
+        + "\nHakiosBaseband: wms err msg=0x0020 res=1 err=0x0032\n"
+    )
+
     return {
         "diff-improved-5g-volte": {"expect_pass": True, "base": base_5g, "cand": imp_5g},
         "diff-serial-clean-unchanged": {"expect_pass": True, "base": ser_clean, "cand": ser_clean},
         "diff-v58w6-to-v58w7-live-recovery": {"expect_pass": True, "base": w6_quiesced_strict, "cand": w7_live_active},
+        "diff-wave23-clean-w10-w11-improved": {"expect_pass": True, "base": w20_noisy, "cand": w23_clean},
         "diff-fail-ul-batch-drop": {"expect_pass": False, "base": base_5g, "cand": reg_ul_drop},
         "diff-fail-volte-wake-jitter": {"expect_pass": False, "base": base_5g, "cand": reg_volte_jit},
         "diff-fail-serial-smmu-ssr": {"expect_pass": False, "base": ser_clean, "cand": ser_smmu_ssr},
         "diff-fail-safety-pii-lun5": {"expect_pass": False, "base": base_5g, "cand": reg_safety},
         "diff-fail-v58w7-to-quiesced-regress": {"expect_pass": False, "base": w7_live_active, "cand": w6_quiesced_strict},
+        "diff-fail-bb-dropped-and-rx-drop": {"expect_pass": False, "base": w23_clean, "cand": reg_bb_rx_drop},
+        "diff-fail-gsi-spurious-spike": {"expect_pass": False, "base": base_5g, "cand": reg_spurious},
+        "diff-fail-serial-wms-err": {"expect_pass": False, "base": ser_clean, "cand": ser_wms_err},
     }
 
 
@@ -4118,6 +4245,20 @@ def _build_trend_fixtures() -> dict[str, dict[str, Any]]:
     w9_snap = evaluate_snapshot(w9_l_fx["qmi"], w9_l_fx["ipa"], w9_l_fx["bb"], expect_profile="any")
     w14_snap = evaluate_snapshot(w14_l_fx["qmi"], w14_l_fx["ipa"], w14_l_fx["bb"], expect_profile="any")
     w15b_snap = evaluate_snapshot(w15b_l_fx["qmi"], w15b_l_fx["ipa"], w15b_l_fx["bb"], expect_profile="any")
+    w23_snap = evaluate_snapshot(
+        w15b_l_fx["qmi"],
+        _base_ipa(
+            tx="tx(1800/1620000B,d=0)",
+            rx="rx(3200/3200000B,d=0)",
+            girq="gsi_irq(h=1600,a=1,s=0,sp=0,un=0,rec=0) rx_mb=24 pdp1_gap(max=20,g60=0)",
+            w6="w6(db=2400,mc=3200/0,csk=45,ew=0)",
+            w7="w7(b=200/180/24,fc=0/0/0,wm=0,p1w=2/2/2)",
+            w8="w8(ub=180/1260/8,vi=40)",
+        )
+        + " w9(rtp=20,sig=4,sgap=3200,p1imm=24) w10(rd=1,drp=0/0/0/0) w11(ur=64,pp=2)",
+        w15b_l_fx["bb"],
+        expect_profile="any",
+    )
     storm_fx = OFFLINE_FIXTURES["fail-storm-degraded"]
     storm_snap = evaluate_snapshot(storm_fx["qmi"], storm_fx["ipa"], expect_profile="any")
     bad_saf = dict(w7_snap)
@@ -4161,6 +4302,18 @@ def _build_trend_fixtures() -> dict[str, dict[str, Any]]:
                 ("v58-wave9-live-unicom", w9_snap),
                 ("v58-wave14-live-unicom", w14_snap),
                 ("v58-wave15b-live-unicom", w15b_snap),
+            ],
+        },
+        "trend-v58-7wave-wave23-live-silicon": {
+            "expect_pass": True,
+            "waves": [
+                ("v58-wave6-quiesced", w6_snap),
+                ("v58-wave7-live-unicom", w7_snap),
+                ("v58-wave8-sustained-5g", w8_snap),
+                ("v58-wave9-live-unicom", w9_snap),
+                ("v58-wave14-live-unicom", w14_snap),
+                ("v58-wave15b-live-unicom", w15b_snap),
+                ("v58-wave23-zero-drop-5g", w23_snap),
             ],
         },
         "trend-fail-late-regression": {

@@ -828,6 +828,7 @@ struct qmux_wds_dad_cache {
 #define QMUX_WMS_MSG_SET_BC_ACTIVATION  0x003CU /* QMI_WMS_SET_BROADCAST_ACTIVATION */
 #define QMUX_QMI_ERR_DEVICE_UNSUPPORTED 0x0019U /* QMI_ERR_DEVICE_UNSUPPORTED */
 #define QMUX_QMI_ERR_DEVICE_NOT_READY   0x0034U /* QMI_ERR_DEVICE_NOT_READY */
+#define QMUX_QMI_ERR_WMS_DELIVERY_FAIL  0x0038U /* QMI_ERR_WMS_MESSAGE_DELIVERY_FAILURE */
 #define QMUX_QMI_ERR_INVALID_OPERATION  0x0046U /* QMI_ERR_INVALID_OPERATION */
 #define QMUX_NAS_SYS_MODE_GSM   0x04U
 #define QMUX_NAS_SYS_MODE_WCDMA 0x05U
@@ -872,17 +873,18 @@ struct qmux_radio_obs {
 	uint32_t rat_code[HAKIOS_BB_NAS_POOL_SUBS];
 	uint32_t endc_avail[HAKIOS_BB_NAS_POOL_SUBS];
 	uint32_t dcnr_restrict[HAKIOS_BB_NAS_POOL_SUBS];
+	uint32_t srv_domain[HAKIOS_BB_NAS_POOL_SUBS]; /* 0=NONE, 1=CS_ONLY, 2=PS_ONLY, 3=CS_PS */
 	uint32_t nas_obs_cnt[HAKIOS_BB_NAS_POOL_SUBS];
-	uint32_t sig_obs_cnt;
-	uint32_t lte_sig_valid;
-	int32_t  lte_rsrp;
-	int32_t  lte_rsrq;
-	int32_t  lte_snr_deci;
-	uint32_t nr_sig_valid;
-	int32_t  nr_rsrp;
-	int32_t  nr_rsrq;
-	int32_t  nr_snr_deci;
-	uint32_t sig_bars;
+	uint32_t sig_obs_cnt[HAKIOS_BB_NAS_POOL_SUBS];
+	uint32_t lte_sig_valid[HAKIOS_BB_NAS_POOL_SUBS];
+	int32_t  lte_rsrp[HAKIOS_BB_NAS_POOL_SUBS];
+	int32_t  lte_rsrq[HAKIOS_BB_NAS_POOL_SUBS];
+	int32_t  lte_snr_deci[HAKIOS_BB_NAS_POOL_SUBS];
+	uint32_t nr_sig_valid[HAKIOS_BB_NAS_POOL_SUBS];
+	int32_t  nr_rsrp[HAKIOS_BB_NAS_POOL_SUBS];
+	int32_t  nr_rsrq[HAKIOS_BB_NAS_POOL_SUBS];
+	int32_t  nr_snr_deci[HAKIOS_BB_NAS_POOL_SUBS];
+	uint32_t sig_bars[HAKIOS_BB_NAS_POOL_SUBS];
 	/* Wave 20 zero-PII QMUX drop diagnostics (numeric bucket + last reason/svc/msg_id) */
 	uint32_t drop_host;
 	uint32_t drop_stale_cli;
@@ -902,12 +904,15 @@ struct qmux_radio_obs {
 	uint32_t wms_last_fcause; /* TLV 0x14 u8 failure cause, or 0xFF absent */
 	uint32_t wms_last_rp;     /* TLV 0x12 u16 GSM/WCDMA RP cause, or 0 absent */
 	uint32_t wms_last_tp;     /* TLV 0x12 u8 GSM/WCDMA TP cause, or 0 absent */
+	uint32_t wms_last_fmt;    /* TLV 0x01 u8 QmiWmsMessageFormat (numeric only), or 0xFF absent */
+	uint32_t wms_last_pdp1_up;/* 1 if pdp_ip1 IMS PDN was UP on 0x0020 RSP, 0 if pre-IMS boot */
 };
 
 static struct qmux_radio_obs g_bb_radio_obs = {
 	.dms_op_mode = -1,
 	.wms_last_ftype = 0xFFU,
 	.wms_last_fcause = 0xFFU,
+	.wms_last_fmt = 0xFFU,
 };
 
 static inline void
@@ -1010,18 +1015,19 @@ hakios_bb_qmux_reset_radio_stats(void)
 		__atomic_store_n(&g_bb_radio_obs.rat_code[s], (uint32_t)QMUX_RAT_NONE, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bb_radio_obs.endc_avail[s], 0U, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bb_radio_obs.dcnr_restrict[s], 0U, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.srv_domain[s], 0U, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bb_radio_obs.nas_obs_cnt[s], 0U, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.sig_obs_cnt[s], 0U, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.lte_sig_valid[s], 0U, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.lte_rsrp[s], QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.lte_rsrq[s], QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.lte_snr_deci[s], QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.nr_sig_valid[s], 0U, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.nr_rsrp[s], QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.nr_rsrq[s], QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.nr_snr_deci[s], QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.sig_bars[s], 0U, __ATOMIC_RELEASE);
 	}
-	__atomic_store_n(&g_bb_radio_obs.sig_obs_cnt, 0U, __ATOMIC_RELEASE);
-	__atomic_store_n(&g_bb_radio_obs.lte_sig_valid, 0U, __ATOMIC_RELEASE);
-	__atomic_store_n(&g_bb_radio_obs.lte_rsrp, QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
-	__atomic_store_n(&g_bb_radio_obs.lte_rsrq, QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
-	__atomic_store_n(&g_bb_radio_obs.lte_snr_deci, QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
-	__atomic_store_n(&g_bb_radio_obs.nr_sig_valid, 0U, __ATOMIC_RELEASE);
-	__atomic_store_n(&g_bb_radio_obs.nr_rsrp, QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
-	__atomic_store_n(&g_bb_radio_obs.nr_rsrq, QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
-	__atomic_store_n(&g_bb_radio_obs.nr_snr_deci, QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
-	__atomic_store_n(&g_bb_radio_obs.sig_bars, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.drop_host, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.drop_stale_cli, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.drop_nas_txn, 0U, __ATOMIC_RELEASE);
@@ -1039,6 +1045,8 @@ hakios_bb_qmux_reset_radio_stats(void)
 	__atomic_store_n(&g_bb_radio_obs.wms_last_fcause, 0xFFU, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_last_rp, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_last_tp, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bb_radio_obs.wms_last_fmt, 0xFFU, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bb_radio_obs.wms_last_pdp1_up, 0U, __ATOMIC_RELEASE);
 }
 
 enum qmux_nas_bind_state {
@@ -1493,7 +1501,11 @@ qmux_wds_handle_modem_sdu(struct hakios_bb_qmux *q, uint32_t slot,
 	if (msg_id == QMUX_WDS_MSG_BIND_MUX && w->bind_pending != 0U && w->bind_txn == txn) {
 		w->bind_pending = 0U;
 		if (res == 0U) {
+			uint8_t old_mux = w->mux_id;
 			w->mux_id = w->pending_mux_id;
+			if (w->up != 0U && old_mux != w->mux_id) {
+				qmux_wds_reconcile(q, st);
+			}
 		} else {
 			w->mux_id = 0U;
 			if (w->up != 0U) {
@@ -1995,14 +2007,58 @@ hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_
 	return false;
 }
 
+bool hakios_bb_qmux_wms_err_is_pre_ims_defer(uint16_t msg_id, uint16_t qmi_err,
+    uint8_t local_err, uint32_t *out_dom, uint32_t *out_pdp1, uint32_t *out_fmt);
+
+/*
+ * Wave 23: Classify pre-IMS boot-window transient WMS 0x0020 err=0x0038 deferrals vs real SMS errors.
+ *
+ * On v58-wave17/17b/18 live silicon (EPS-only VoLTE LTE before pdp_ip1 IMS PDN comes up at +37s),
+ * CommCenter/imagent sends 3 boot-time WMS 0x0020 retries at +2/+7/+15s while pdp_ip1 is still DOWN
+ * and Modem IMS is quiesced. SM8750 MPSS rejects locally in ~18 ms with:
+ *   err=0x0038 (MESSAGE_DELIVERY_FAILURE), TLV 0x13=0 (TEMPORARY), TLV 0x14 absent, RP/TP=0/0.
+ * Once pdp_ip1 comes up, AP libIPTelephony handles SMS over SIP MESSAGE cleanly with 0 further 0x0020
+ * errors. Fail-closed: ANY post-IMS failure (pdp1_up!=0), PERMANENT failure (ftype!=0), explicit
+ * failure cause (fcause!=0xFF), network RP/TP cause, non-0x0038 error, or local bridge error returns
+ * false so 100% of real SMS failures remain P1-visible.
+ */
+bool
+hakios_bb_qmux_wms_err_is_pre_ims_defer(uint16_t msg_id, uint16_t qmi_err,
+    uint8_t local_err, uint32_t *out_dom, uint32_t *out_pdp1, uint32_t *out_fmt)
+{
+	uint32_t dom = __atomic_load_n(&g_bb_radio_obs.srv_domain[0], __ATOMIC_ACQUIRE);
+	uint32_t pdp1 = __atomic_load_n(&g_bb_radio_obs.wms_last_pdp1_up, __ATOMIC_ACQUIRE);
+	uint32_t fmt = __atomic_load_n(&g_bb_radio_obs.wms_last_fmt, __ATOMIC_ACQUIRE);
+	if (out_dom != NULL) {
+		*out_dom = dom;
+	}
+	if (out_pdp1 != NULL) {
+		*out_pdp1 = pdp1;
+	}
+	if (out_fmt != NULL) {
+		*out_fmt = fmt;
+	}
+	if (local_err != 0U || msg_id != QMUX_WMS_MSG_RAW_SEND ||
+	    qmi_err != QMUX_QMI_ERR_WMS_DELIVERY_FAIL) {
+		return false;
+	}
+	uint32_t ftype = __atomic_load_n(&g_bb_radio_obs.wms_last_ftype, __ATOMIC_ACQUIRE);
+	uint32_t fcause = __atomic_load_n(&g_bb_radio_obs.wms_last_fcause, __ATOMIC_ACQUIRE);
+	uint32_t rp = __atomic_load_n(&g_bb_radio_obs.wms_last_rp, __ATOMIC_ACQUIRE);
+	uint32_t tp = __atomic_load_n(&g_bb_radio_obs.wms_last_tp, __ATOMIC_ACQUIRE);
+	return (pdp1 == 0U && ftype == 0U && fcause == 0xFFU && rp == 0U && tp == 0U);
+}
+
 /*
  * Wave 21 zero-PII passive QMI WMS 0x0020 (RawSend) observer: records strictly numeric
- * TX/TLV13-inject/OK/ERR counts and optional delivery failure TLVs 0x12 (RP/TP cause),
- * 0x13 (failure type), 0x14 (failure cause). NEVER inspects TLV 0x01 PDU or phone numbers.
+ * TX/TLV13-inject/OK/ERR counts, numeric message format enum (TLV 0x01 byte 0), pdp_ip1
+ * readiness, and optional delivery failure TLVs 0x12 (RP/TP), 0x13 (type), 0x14 (cause).
+ * NEVER inspects TLV 0x01 PDU payload bytes or phone numbers.
  */
 static void
-qmux_radio_observe_wms_tx(bool injected_tlv13)
+qmux_radio_observe_wms_tx(bool injected_tlv13, uint32_t msg_fmt)
 {
+	__atomic_store_n(&g_bb_radio_obs.wms_last_fmt, msg_fmt, __ATOMIC_RELEASE);
 	__atomic_fetch_add(&g_bb_radio_obs.wms_tx_cnt, 1U, __ATOMIC_RELAXED);
 	if (injected_tlv13) {
 		__atomic_fetch_add(&g_bb_radio_obs.wms_tlv13_inj_cnt, 1U, __ATOMIC_RELAXED);
@@ -2010,7 +2066,7 @@ qmux_radio_observe_wms_tx(bool injected_tlv13)
 }
 
 static void
-qmux_radio_observe_wms_rsp(const uint8_t *tlvs, uint32_t tlv_len)
+qmux_radio_observe_wms_rsp(const struct hakios_bb_qmux *q, const uint8_t *tlvs, uint32_t tlv_len)
 {
 	if (tlvs == NULL || !qmi_tlv_stream_valid(tlvs, tlv_len)) {
 		return;
@@ -2020,6 +2076,21 @@ qmux_radio_observe_wms_rsp(const uint8_t *tlvs, uint32_t tlv_len)
 	if (rv == NULL || rvl < 4U) {
 		return;
 	}
+	const struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
+	uint32_t pdp1_up = 0U;
+	if (st != NULL) {
+		if ((((uint32_t)st->notified_v4 | (uint32_t)st->notified_v6) & (1U << 1)) != 0U) {
+			pdp1_up = 1U;
+		} else {
+			for (uint32_t i = 0U; i < HAKIOS_BB_MAX_CLIENTS; i++) {
+				if (st->wds[i].up != 0U && st->wds[i].mux_id == 2U) {
+					pdp1_up = 1U;
+					break;
+				}
+			}
+		}
+	}
+	__atomic_store_n(&g_bb_radio_obs.wms_last_pdp1_up, pdp1_up, __ATOMIC_RELEASE);
 	uint16_t res = bb_rd16(rv);
 	uint16_t err = bb_rd16(rv + 2U);
 	if (res == 0U) {
@@ -2052,6 +2123,57 @@ qmux_radio_observe_wms_rsp(const uint8_t *tlvs, uint32_t tlv_len)
 }
 
 static void
+qmux_radio_clear_sig(uint8_t sub, bool clear_lte, bool clear_nr)
+{
+	if (sub >= HAKIOS_BB_NAS_POOL_SUBS) {
+		return;
+	}
+	if (clear_lte) {
+		__atomic_store_n(&g_bb_radio_obs.lte_sig_valid[sub], 0U, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.lte_rsrp[sub], QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.lte_rsrq[sub], QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.lte_snr_deci[sub], QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
+	}
+	if (clear_nr) {
+		__atomic_store_n(&g_bb_radio_obs.nr_sig_valid[sub], 0U, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.nr_rsrp[sub], QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.nr_rsrq[sub], QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bb_radio_obs.nr_snr_deci[sub], QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
+	}
+}
+
+static void
+qmux_radio_recompute_bars(uint8_t sub)
+{
+	if (sub >= HAKIOS_BB_NAS_POOL_SUBS) {
+		return;
+	}
+	uint32_t nr_ok = __atomic_load_n(&g_bb_radio_obs.nr_sig_valid[sub], __ATOMIC_ACQUIRE);
+	uint32_t lte_ok = __atomic_load_n(&g_bb_radio_obs.lte_sig_valid[sub], __ATOMIC_ACQUIRE);
+	uint32_t rat = __atomic_load_n(&g_bb_radio_obs.rat_code[sub], __ATOMIC_ACQUIRE);
+	int32_t best_rsrp = QMUX_RADIO_SIG_UNAVAIL;
+	if (nr_ok != 0U && lte_ok != 0U) {
+		int32_t nr_r = __atomic_load_n(&g_bb_radio_obs.nr_rsrp[sub], __ATOMIC_ACQUIRE);
+		int32_t lte_r = __atomic_load_n(&g_bb_radio_obs.lte_rsrp[sub], __ATOMIC_ACQUIRE);
+		if (rat == (uint32_t)QMUX_RAT_NR5G_SA) {
+			best_rsrp = nr_r;
+		} else if (rat == (uint32_t)QMUX_RAT_LTE) {
+			best_rsrp = lte_r;
+		} else if (nr_r < -115 && lte_r > nr_r) {
+			/* EN-DC weak-signal edge: anchor LTE RSRP carries control/VoLTE when NR leg fades */
+			best_rsrp = lte_r;
+		} else {
+			best_rsrp = nr_r;
+		}
+	} else if (nr_ok != 0U) {
+		best_rsrp = __atomic_load_n(&g_bb_radio_obs.nr_rsrp[sub], __ATOMIC_ACQUIRE);
+	} else if (lte_ok != 0U) {
+		best_rsrp = __atomic_load_n(&g_bb_radio_obs.lte_rsrp[sub], __ATOMIC_ACQUIRE);
+	}
+	__atomic_store_n(&g_bb_radio_obs.sig_bars[sub], qmux_radio_rsrp_to_bars(best_rsrp), __ATOMIC_RELEASE);
+}
+
+static void
 qmux_radio_observe_nas(uint8_t sub, uint8_t flags, uint16_t msg_id,
     const uint8_t *tlvs, uint32_t tlv_len)
 {
@@ -2064,6 +2186,8 @@ qmux_radio_observe_nas(uint8_t sub, uint8_t flags, uint16_t msg_id,
 		uint8_t g_srv = 0xFFU, w_srv = 0xFFU, l_srv = 0xFFU, n_srv = 0xFFU;
 		uint32_t endc = __atomic_load_n(&g_bb_radio_obs.endc_avail[sub], __ATOMIC_ACQUIRE);
 		uint32_t dcnr = __atomic_load_n(&g_bb_radio_obs.dcnr_restrict[sub], __ATOMIC_ACQUIRE);
+		bool saw_endc_tlv = false;
+		bool saw_dcnr_tlv = false;
 		const uint8_t *v;
 		if ((v = qmi_tlv_find(tlvs, tlv_len, 0x12U, &vl)) != NULL && vl >= 1U) {
 			g_srv = v[0];
@@ -2086,9 +2210,19 @@ qmux_radio_observe_nas(uint8_t sub, uint8_t flags, uint16_t msg_id,
 		uint8_t dcnr_tlv = is_ind ? 0x51U : 0x4FU;
 		if ((v = qmi_tlv_find(tlvs, tlv_len, endc_tlv, &vl)) != NULL && vl >= 1U) {
 			endc = (v[0] != 0U) ? 1U : 0U;
+			saw_endc_tlv = true;
 		}
 		if ((v = qmi_tlv_find(tlvs, tlv_len, dcnr_tlv, &vl)) != NULL && vl >= 1U) {
 			dcnr = (v[0] != 0U) ? 1U : 0U;
+			saw_dcnr_tlv = true;
+		}
+		if (l_srv != 2U && n_srv != 2U) {
+			if (!saw_endc_tlv) {
+				endc = 0U;
+			}
+			if (!saw_dcnr_tlv) {
+				dcnr = 0U;
+			}
 		}
 		uint32_t rat = (uint32_t)QMUX_RAT_NONE;
 		uint32_t srv = 0U;
@@ -2108,12 +2242,40 @@ qmux_radio_observe_nas(uint8_t sub, uint8_t flags, uint16_t msg_id,
 			srv = 1U;
 		}
 		if (g_srv != 0xFFU || w_srv != 0xFFU || l_srv != 0xFFU || n_srv != 0xFFU) {
+			/* Optional LTE/NR5G System Info srv_domain (0=NONE, 1=CS, 2=PS, 3=CS_PS) */
+			uint8_t dom_tlv = (n_srv == 2U) ? (is_ind ? 0x4DU : 0x4BU) : 0x18U;
+			if ((v = qmi_tlv_find(tlvs, tlv_len, dom_tlv, &vl)) != NULL &&
+			    vl >= 2U && v[0] != 0U && v[1] <= 4U) {
+				__atomic_store_n(&g_bb_radio_obs.srv_domain[sub],
+				    (v[1] <= 3U) ? (uint32_t)v[1] : 0U, __ATOMIC_RELEASE);
+			}
 			__atomic_store_n(&g_bb_radio_obs.srv_status[sub], srv, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_bb_radio_obs.rat_code[sub], rat, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_bb_radio_obs.endc_avail[sub], endc, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_bb_radio_obs.dcnr_restrict[sub], dcnr, __ATOMIC_RELEASE);
 			if (srv == 2U) {
 				__atomic_store_n(&g_bb_radio_obs.reg_state[sub], 1U, __ATOMIC_RELEASE);
+				if (rat == (uint32_t)QMUX_RAT_LTE) {
+					qmux_radio_clear_sig(sub, false, true);
+					qmux_radio_recompute_bars(sub);
+				} else if (rat == (uint32_t)QMUX_RAT_WCDMA || rat == (uint32_t)QMUX_RAT_GSM) {
+					qmux_radio_clear_sig(sub, true, true);
+					qmux_radio_recompute_bars(sub);
+				} else if (rat == (uint32_t)QMUX_RAT_NR5G_SA && l_srv != 2U) {
+					qmux_radio_clear_sig(sub, true, false);
+					qmux_radio_recompute_bars(sub);
+				}
+			} else if (srv == 0U) {
+				__atomic_store_n(&g_bb_radio_obs.reg_state[sub], 0U, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_bb_radio_obs.srv_domain[sub], 0U, __ATOMIC_RELEASE);
+				qmux_radio_clear_sig(sub, true, true);
+				__atomic_store_n(&g_bb_radio_obs.sig_bars[sub], 0U, __ATOMIC_RELEASE);
+			} else {
+				__atomic_store_n(&g_bb_radio_obs.reg_state[sub], 0U, __ATOMIC_RELEASE);
+				if (n_srv != 1U && n_srv != 2U) {
+					qmux_radio_clear_sig(sub, false, true);
+					qmux_radio_recompute_bars(sub);
+				}
 			}
 			__atomic_fetch_add(&g_bb_radio_obs.nas_obs_cnt[sub], 1U, __ATOMIC_RELAXED);
 		}
@@ -2124,6 +2286,8 @@ qmux_radio_observe_nas(uint8_t sub, uint8_t flags, uint16_t msg_id,
 			uint32_t reg = (uint32_t)v[0];
 			__atomic_store_n(&g_bb_radio_obs.reg_state[sub], reg, __ATOMIC_RELEASE);
 			if (reg == 1U) {
+				uint32_t dom = ((v[1] == 1U) ? 1U : 0U) | ((v[2] == 1U) ? 2U : 0U);
+				__atomic_store_n(&g_bb_radio_obs.srv_domain[sub], dom, __ATOMIC_RELEASE);
 				uint32_t best = (uint32_t)QMUX_RAT_NONE;
 				for (uint8_t i = 0U; i < v[4]; i++) {
 					uint8_t rcode = v[5U + i];
@@ -2147,29 +2311,50 @@ qmux_radio_observe_nas(uint8_t sub, uint8_t flags, uint16_t msg_id,
 				}
 			} else if (reg == 0U) {
 				__atomic_store_n(&g_bb_radio_obs.srv_status[sub], 0U, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_bb_radio_obs.srv_domain[sub], 0U, __ATOMIC_RELEASE);
 				__atomic_store_n(&g_bb_radio_obs.rat_code[sub], (uint32_t)QMUX_RAT_NONE, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_bb_radio_obs.endc_avail[sub], 0U, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_bb_radio_obs.dcnr_restrict[sub], 0U, __ATOMIC_RELEASE);
+				qmux_radio_clear_sig(sub, true, true);
+				__atomic_store_n(&g_bb_radio_obs.sig_bars[sub], 0U, __ATOMIC_RELEASE);
 			}
 			__atomic_fetch_add(&g_bb_radio_obs.nas_obs_cnt[sub], 1U, __ATOMIC_RELAXED);
 		}
 	} else if (msg_id == QMUX_NAS_MSG_GET_SIG || msg_id == QMUX_NAS_MSG_SIG_IND) {
+		if (flags == HAKIOS_BB_QMI_FLAG_RESP) {
+			uint16_t rvl = 0U;
+			const uint8_t *rv = qmi_tlv_find(tlvs, tlv_len, 0x02U, &rvl);
+			if (rv != NULL && (rvl < 4U || bb_rd16(rv) != 0U)) {
+				return;
+			}
+		}
 		uint16_t vl = 0U;
 		const uint8_t *v;
-		bool updated = false;
+		bool saw_lte_tlv = false;
+		bool saw_nr_tlv = false;
+		bool valid_lte = false;
+		bool valid_nr = false;
+		bool cleared_any = false;
 		if ((v = qmi_tlv_find(tlvs, tlv_len, 0x14U, &vl)) != NULL && vl >= 6U) {
+			saw_lte_tlv = true;
 			int32_t rsrq = (int32_t)(int8_t)v[1];
 			int32_t rsrp = (int32_t)(int16_t)bb_rd16(v + 2U);
 			int32_t snr = (int32_t)(int16_t)bb_rd16(v + 4U);
 			if (rsrp >= -140 && rsrp <= -40) {
-				__atomic_store_n(&g_bb_radio_obs.lte_rsrp, rsrp, __ATOMIC_RELEASE);
-				__atomic_store_n(&g_bb_radio_obs.lte_rsrq,
+				__atomic_store_n(&g_bb_radio_obs.lte_rsrp[sub], rsrp, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_bb_radio_obs.lte_rsrq[sub],
 				    (rsrq >= -40 && rsrq <= 20) ? rsrq : QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
-				__atomic_store_n(&g_bb_radio_obs.lte_snr_deci,
+				__atomic_store_n(&g_bb_radio_obs.lte_snr_deci[sub],
 				    (snr >= -200 && snr <= 400) ? snr : QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
-				__atomic_store_n(&g_bb_radio_obs.lte_sig_valid, 1U, __ATOMIC_RELEASE);
-				updated = true;
+				__atomic_store_n(&g_bb_radio_obs.lte_sig_valid[sub], 1U, __ATOMIC_RELEASE);
+				valid_lte = true;
+			} else {
+				qmux_radio_clear_sig(sub, true, false);
+				cleared_any = true;
 			}
 		}
 		if ((v = qmi_tlv_find(tlvs, tlv_len, 0x17U, &vl)) != NULL && vl >= 4U) {
+			saw_nr_tlv = true;
 			int32_t rsrp = (int32_t)(int16_t)bb_rd16(v + 0U);
 			int32_t snr = (int32_t)(int16_t)bb_rd16(v + 2U);
 			int32_t rsrq = QMUX_RADIO_SIG_UNAVAIL;
@@ -2183,22 +2368,40 @@ qmux_radio_observe_nas(uint8_t sub, uint8_t flags, uint16_t msg_id,
 				}
 			}
 			if (rsrp >= -156 && rsrp <= -31) {
-				__atomic_store_n(&g_bb_radio_obs.nr_rsrp, rsrp, __ATOMIC_RELEASE);
-				__atomic_store_n(&g_bb_radio_obs.nr_snr_deci,
+				__atomic_store_n(&g_bb_radio_obs.nr_rsrp[sub], rsrp, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_bb_radio_obs.nr_snr_deci[sub],
 				    (snr >= -230 && snr <= 400) ? snr : QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
-				__atomic_store_n(&g_bb_radio_obs.nr_rsrq,
+				__atomic_store_n(&g_bb_radio_obs.nr_rsrq[sub],
 				    (rsrq >= -43 && rsrq <= 20) ? rsrq : QMUX_RADIO_SIG_UNAVAIL, __ATOMIC_RELEASE);
-				__atomic_store_n(&g_bb_radio_obs.nr_sig_valid, 1U, __ATOMIC_RELEASE);
-				updated = true;
+				__atomic_store_n(&g_bb_radio_obs.nr_sig_valid[sub], 1U, __ATOMIC_RELEASE);
+				valid_nr = true;
+			} else {
+				qmux_radio_clear_sig(sub, false, true);
+				cleared_any = true;
 			}
 		}
-		if (updated) {
-			uint32_t nr_ok = __atomic_load_n(&g_bb_radio_obs.nr_sig_valid, __ATOMIC_ACQUIRE);
-			uint32_t lte_ok = __atomic_load_n(&g_bb_radio_obs.lte_sig_valid, __ATOMIC_ACQUIRE);
-			int32_t best_rsrp = nr_ok ? __atomic_load_n(&g_bb_radio_obs.nr_rsrp, __ATOMIC_ACQUIRE)
-			    : (lte_ok ? __atomic_load_n(&g_bb_radio_obs.lte_rsrp, __ATOMIC_ACQUIRE) : QMUX_RADIO_SIG_UNAVAIL);
-			__atomic_store_n(&g_bb_radio_obs.sig_bars, qmux_radio_rsrp_to_bars(best_rsrp), __ATOMIC_RELEASE);
-			__atomic_fetch_add(&g_bb_radio_obs.sig_obs_cnt, 1U, __ATOMIC_RELAXED);
+		/*
+		 * Full GET_SIG_INFO (0x004F RESP) reports every active RAT simultaneously, so an
+		 * omitted leg clears stale readings; delta SIG_INFO_IND (0x0051) only clears an
+		 * omitted leg when observed RAT already dropped off that leg.
+		 */
+		uint32_t cur_rat = __atomic_load_n(&g_bb_radio_obs.rat_code[sub], __ATOMIC_ACQUIRE);
+		if (flags == HAKIOS_BB_QMI_FLAG_RESP) {
+			if (valid_lte && !saw_nr_tlv) {
+				qmux_radio_clear_sig(sub, false, true);
+			} else if (valid_nr && !saw_lte_tlv) {
+				qmux_radio_clear_sig(sub, true, false);
+			}
+		} else if (flags == HAKIOS_BB_QMI_FLAG_IND) {
+			if (valid_lte && !saw_nr_tlv && cur_rat == (uint32_t)QMUX_RAT_LTE) {
+				qmux_radio_clear_sig(sub, false, true);
+			} else if (valid_nr && !saw_lte_tlv && cur_rat == (uint32_t)QMUX_RAT_NR5G_SA) {
+				qmux_radio_clear_sig(sub, true, false);
+			}
+		}
+		if (valid_lte || valid_nr || cleared_any) {
+			qmux_radio_recompute_bars(sub);
+			__atomic_fetch_add(&g_bb_radio_obs.sig_obs_cnt[sub], 1U, __ATOMIC_RELAXED);
 		}
 	}
 }
@@ -2222,17 +2425,26 @@ hakios_bb_qmux_format_radio_stats(char *buf, size_t cap)
 	uint32_t reg1 = __atomic_load_n(&g_bb_radio_obs.reg_state[1], __ATOMIC_ACQUIRE);
 	uint32_t srv1 = __atomic_load_n(&g_bb_radio_obs.srv_status[1], __ATOMIC_ACQUIRE);
 	uint32_t rat1 = __atomic_load_n(&g_bb_radio_obs.rat_code[1], __ATOMIC_ACQUIRE);
-	uint32_t sobs = __atomic_load_n(&g_bb_radio_obs.sig_obs_cnt, __ATOMIC_ACQUIRE);
-	uint32_t lv = __atomic_load_n(&g_bb_radio_obs.lte_sig_valid, __ATOMIC_ACQUIRE);
-	uint32_t nv = __atomic_load_n(&g_bb_radio_obs.nr_sig_valid, __ATOMIC_ACQUIRE);
-	uint32_t bars = __atomic_load_n(&g_bb_radio_obs.sig_bars, __ATOMIC_ACQUIRE);
+	/* DSDS active signal selector: show primary sub0 when registered; seamlessly follow sub1 on switch */
+	uint32_t act_sub = 0U;
+	if (srv0 != 2U && srv1 == 2U) {
+		act_sub = 1U;
+	} else if (srv0 == 0U && srv1 == 0U &&
+	    __atomic_load_n(&g_bb_radio_obs.sig_obs_cnt[0], __ATOMIC_ACQUIRE) == 0U &&
+	    __atomic_load_n(&g_bb_radio_obs.sig_obs_cnt[1], __ATOMIC_ACQUIRE) > 0U) {
+		act_sub = 1U;
+	}
+	uint32_t sobs = __atomic_load_n(&g_bb_radio_obs.sig_obs_cnt[act_sub], __ATOMIC_ACQUIRE);
+	uint32_t lv = __atomic_load_n(&g_bb_radio_obs.lte_sig_valid[act_sub], __ATOMIC_ACQUIRE);
+	uint32_t nv = __atomic_load_n(&g_bb_radio_obs.nr_sig_valid[act_sub], __ATOMIC_ACQUIRE);
+	uint32_t bars = __atomic_load_n(&g_bb_radio_obs.sig_bars[act_sub], __ATOMIC_ACQUIRE);
 
 	char lte_s[36];
 	char nr_s[36];
 	if (lv != 0U) {
-		int32_t rsrp = __atomic_load_n(&g_bb_radio_obs.lte_rsrp, __ATOMIC_ACQUIRE);
-		int32_t rsrq = __atomic_load_n(&g_bb_radio_obs.lte_rsrq, __ATOMIC_ACQUIRE);
-		int32_t snr = __atomic_load_n(&g_bb_radio_obs.lte_snr_deci, __ATOMIC_ACQUIRE);
+		int32_t rsrp = __atomic_load_n(&g_bb_radio_obs.lte_rsrp[act_sub], __ATOMIC_ACQUIRE);
+		int32_t rsrq = __atomic_load_n(&g_bb_radio_obs.lte_rsrq[act_sub], __ATOMIC_ACQUIRE);
+		int32_t snr = __atomic_load_n(&g_bb_radio_obs.lte_snr_deci[act_sub], __ATOMIC_ACQUIRE);
 		char snr_s[12];
 		qmux_radio_fmt_deci(snr_s, sizeof(snr_s), snr);
 		if (rsrq != QMUX_RADIO_SIG_UNAVAIL) {
@@ -2244,9 +2456,9 @@ hakios_bb_qmux_format_radio_stats(char *buf, size_t cap)
 		(void)snprintf(lte_s, sizeof(lte_s), "0:na");
 	}
 	if (nv != 0U) {
-		int32_t rsrp = __atomic_load_n(&g_bb_radio_obs.nr_rsrp, __ATOMIC_ACQUIRE);
-		int32_t rsrq = __atomic_load_n(&g_bb_radio_obs.nr_rsrq, __ATOMIC_ACQUIRE);
-		int32_t snr = __atomic_load_n(&g_bb_radio_obs.nr_snr_deci, __ATOMIC_ACQUIRE);
+		int32_t rsrp = __atomic_load_n(&g_bb_radio_obs.nr_rsrp[act_sub], __ATOMIC_ACQUIRE);
+		int32_t rsrq = __atomic_load_n(&g_bb_radio_obs.nr_rsrq[act_sub], __ATOMIC_ACQUIRE);
+		int32_t snr = __atomic_load_n(&g_bb_radio_obs.nr_snr_deci[act_sub], __ATOMIC_ACQUIRE);
 		char snr_s[12];
 		qmux_radio_fmt_deci(snr_s, sizeof(snr_s), snr);
 		if (rsrq != QMUX_RADIO_SIG_UNAVAIL) {
@@ -4272,14 +4484,19 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 			}
 		}
 	}
-	/* Track WMS RawSend (0x0020) SMS-on-IMS flag (TLV 0x13 only; ZERO PDU / phone number!) */
+	/* Track WMS RawSend (0x0020) SMS-on-IMS flag & numeric format enum (ZERO PDU / phone number!) */
 	bool wms_0020_req = false;
 	bool wms_0020_missing_tlv13 = false;
+	uint32_t wms_0020_fmt = 0xFFU;
 	if (service == HAKIOS_BB_SVC_WMS && msg_id == QMUX_WMS_MSG_RAW_SEND) {
-		uint16_t imsl = 0U;
+		uint16_t imsl = 0U, rawl = 0U;
 		const uint8_t *imsv = qmi_tlv_find(tlvs, tlv_len, 0x13U, &imsl);
+		const uint8_t *rawv = qmi_tlv_find(tlvs, tlv_len, 0x01U, &rawl);
 		wms_0020_req = true;
 		wms_0020_missing_tlv13 = (imsv == NULL);
+		if (rawv != NULL && rawl >= 1U) {
+			wms_0020_fmt = (uint32_t)rawv[0];
+		}
 		q->wms_0020_tx++;
 		r.evt_ms_kind = HAKIOS_BB_MS_WMS_RAW_SEND;
 		r.evt_msg_id = msg_id;
@@ -4294,7 +4511,7 @@ hakios_bb_qmux_from_host(struct hakios_bb_qmux *q,
 		return r;
 	}
 	if (wms_0020_req) {
-		qmux_radio_observe_wms_tx(wms_0020_missing_tlv13);
+		qmux_radio_observe_wms_tx(wms_0020_missing_tlv13, wms_0020_fmt);
 	}
 	if (service == HAKIOS_BB_SVC_NAS && nas_st != NULL) {
 		if (msg_id == QMUX_NAS_MSG_IND_REG) {
@@ -4810,7 +5027,7 @@ hakios_bb_qmux_from_modem(struct hakios_bb_qmux *q,
 	} else if (c->service == HAKIOS_BB_SVC_WMS &&
 	    sdu_flags == HAKIOS_BB_QMI_FLAG_RESP && sdu_msg == QMUX_WMS_MSG_RAW_SEND &&
 	    qmi_tlv_stream_valid(sdu_tlvs, sdu_tlen)) {
-		qmux_radio_observe_wms_rsp(sdu_tlvs, sdu_tlen);
+		qmux_radio_observe_wms_rsp(q, sdu_tlvs, sdu_tlen);
 	}
 
 	if (c->service == HAKIOS_BB_SVC_WDS) {

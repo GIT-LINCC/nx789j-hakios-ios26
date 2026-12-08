@@ -34,6 +34,8 @@ extern "C" {
 #include "../../bsd/sys/hakios_bb_bridge.h"
 #endif
 extern bool hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_t local_err);
+extern bool hakios_bb_qmux_wms_err_is_pre_ims_defer(uint16_t msg_id, uint16_t qmi_err,
+    uint8_t local_err, uint32_t *out_dom, uint32_t *out_pdp1, uint32_t *out_fmt);
 }
 
 #include <IOKit/IODeviceTreeSupport.h>
@@ -58,6 +60,8 @@ extern bool hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi
 #include <string.h>
 #include "../../bsd/sys/hakios_bb_bridge.h"
 extern "C" bool hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_t local_err);
+extern "C" bool hakios_bb_qmux_wms_err_is_pre_ims_defer(uint16_t msg_id, uint16_t qmi_err,
+    uint8_t local_err, uint32_t *out_dom, uint32_t *out_pdp1, uint32_t *out_fmt);
 #endif
 
 #define HAKIOS_BB_CH_QUEUE_CAP          1024U
@@ -640,7 +644,10 @@ bb_dsds_observe_nas_sdu(bb_dsds_guard *g, uint8_t sub, const uint8_t *sdu, uint3
 		return false;
 	}
 	g->sub_srv[sub] = best;
-	if (sub == 1U) {
+	if (sub == 0U && best != BB_DSDS_SRV_FULL) {
+		/* Primary SIM dropped or switched away: clear stale sub1 streak so SIM2 can take over cleanly */
+		g->sub1_unreg_streak = 0U;
+	} else if (sub == 1U) {
 		if (best == BB_DSDS_SRV_FULL) {
 			g->sub1_unreg_streak = 0U;
 		} else if (g->sub_srv[0] == BB_DSDS_SRV_FULL) {
@@ -1429,6 +1436,7 @@ bb_log_qmux_event(const struct hakios_bb_qmux_result &r)
 	}
 	if (r.evt_has_err != 0U) {
 		if (r.service == HAKIOS_BB_SVC_WMS) {
+			uint32_t wdom = 0U, wp1 = 0U, wfmt = 0xFFU;
 			if (hakios_bb_qmux_wms_err_is_benign_probe(r.evt_msg_id, r.evt_qmi_err, r.evt_local_err)) {
 				uint64_t pkey = ((uint64_t)r.evt_msg_id << 16) | (uint64_t)r.evt_qmi_err;
 				if (bb_log_dedup_try(g_bb->dedup_wms_probe, HAKIOS_BB_DEDUP_WMS_PROBE_CAP, pkey) &&
@@ -1436,10 +1444,19 @@ bb_log_qmux_event(const struct hakios_bb_qmux_result &r)
 					IOLog("HakiosBaseband: wms probe cid=%u msg=0x%04x err=0x%04x (expected)\n",
 					    (unsigned)r.cid, (unsigned)r.evt_msg_id, (unsigned)r.evt_qmi_err);
 				}
+			} else if (hakios_bb_qmux_wms_err_is_pre_ims_defer(r.evt_msg_id, r.evt_qmi_err,
+			    r.evt_local_err, &wdom, &wp1, &wfmt)) {
+				uint64_t dkey = ((uint64_t)r.evt_msg_id << 16) | (uint64_t)r.evt_qmi_err;
+				if (bb_log_dedup_try(g_bb->dedup_wms_probe, HAKIOS_BB_DEDUP_WMS_PROBE_CAP, dkey) &&
+				    __atomic_fetch_add(&g_bb->log_wms_probe, 1U, __ATOMIC_RELAXED) < 4U) {
+					IOLog("HakiosBaseband: wms defer cid=%u msg=0x%04x err=0x%04x ft=0 dom=%u p1=0 fmt=%u (pre-ims-temp)\n",
+					    (unsigned)r.cid, (unsigned)r.evt_msg_id, (unsigned)r.evt_qmi_err,
+					    (unsigned)wdom, (unsigned)wfmt);
+				}
 			} else if (__atomic_fetch_add(&g_bb->log_wms_err, 1U, __ATOMIC_RELAXED) < 16U) {
-				IOLog("HakiosBaseband: wms err cid=%u msg=0x%04x err=0x%04x local=%u\n",
+				IOLog("HakiosBaseband: wms err cid=%u msg=0x%04x err=0x%04x local=%u dom=%u p1=%u fmt=%u\n",
 				    (unsigned)r.cid, (unsigned)r.evt_msg_id, (unsigned)r.evt_qmi_err,
-				    (unsigned)r.evt_local_err);
+				    (unsigned)r.evt_local_err, (unsigned)wdom, (unsigned)wp1, (unsigned)wfmt);
 			}
 		} else if (r.evt_qmi_err == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED) {
 			uint64_t ukey = ((uint64_t)r.service << 24) | ((uint64_t)r.evt_msg_id << 8) |

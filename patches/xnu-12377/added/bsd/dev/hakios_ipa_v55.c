@@ -112,6 +112,8 @@ enum ipa_ap_chan_idx {
 #define IPA_UL_BATCH_MIN_PKT_BYTES      128u
 #define IPA_POLL_EV_BUDGET              64u
 #define IPA_DB_BATCH_STRIDE             16u
+#define IPA_RX_CH_REFILL_STRIDE         12u
+#define IPA_RX_PDP1_PREEMPT_MIN         4u
 #define IPA_RX_MBUF_CACHE_CAP           64u
 #define IPA_RX_MBUF_CACHE_LOW_WM        48u
 #define IPA_QMAP_FC_MAX_HOLD_MS         15000ULL
@@ -490,6 +492,9 @@ struct ipa_driver_ctx {
 	uint32_t rx_drop_qmap;
 	uint32_t rx_drop_bad_ev;
 	uint32_t rx_drop_mbuf;
+	/* Wave 23: high-bandwidth 5G UL inline TX reclaim & mixed 5G DL VoLTE pdp1 preemption */
+	uint32_t tx_ul_reclaim_inline;
+	uint32_t rx_pdp1_preempts;
 #ifdef HAKIOS_IPA_HOST_TEST
 	void    *rx_mbuf_cache[IPA_RX_MBUF_CACHE_CAP];
 #else
@@ -2008,6 +2013,63 @@ static bool
 gsi_pop_event(struct ipa_gsi_chan *c, struct hakios_gsi_event *out)
 {
 	return gsi_pop_event_ex(c, out, true);
+}
+
+/*
+ * Wave 23: Reclaim completed AP_MODEM_TX GSI events (requires g_ipa_tx_lock held).
+ * Shared between poll-loop drain and inline high-bandwidth 5G UL pressure reclaim so
+ * sustained bursts recycle HW-completed TX DMA slots before hitting ENOBUFS/tx_drops.
+ */
+static uint32_t
+ipa_tx_reclaim_events_locked(uint32_t budget)
+{
+	struct ipa_gsi_chan *c = &g_ipa.chans[IPA_CHAN_MODEM_TX];
+	struct hakios_gsi_event ev;
+	uint32_t count = 0u;
+	uint32_t ev_pending_db = 0u;
+
+	if (!g_ipa.initialized ||
+	    __atomic_load_n(&g_ipa.tx_quiescing, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&g_ipa.wan_chans_up, __ATOMIC_ACQUIRE) ||
+	    !c->started || g_ipa.modem_tx_pool.va == NULL) {
+		return 0u;
+	}
+	while (count < budget && gsi_pop_event_ex(c, &ev, false)) {
+		count++;
+		ev_pending_db++;
+		uint64_t base = g_ipa.modem_tx_pool.iova;
+		if (ev.xfer_ptr < c->tre_ring.iova ||
+		    ev.xfer_ptr >= c->tre_ring.iova + c->tre_ring.size ||
+		    ((ev.xfer_ptr - c->tre_ring.iova) % HAKIOS_GSI_RING_ELEM_SIZE) != 0ULL) {
+			g_ipa.stats.tx_drops++;
+		} else {
+			uint32_t tre_idx = (uint32_t)((ev.xfer_ptr - c->tre_ring.iova) /
+			    HAKIOS_GSI_RING_ELEM_SIZE);
+			const struct hakios_gsi_tre *tre =
+			    &((const struct hakios_gsi_tre *)c->tre_ring.va)[tre_idx];
+			if (tre->addr >= base && tre->addr < base + g_ipa.modem_tx_pool.size) {
+				uint32_t slot = (uint32_t)((tre->addr - base) / HAKIOS_IPA_TX_BUF_SIZE);
+				if (slot < IPA_MODEM_TX_SLOTS && g_ipa.tx_slot_busy[slot] != 0u) {
+					g_ipa.tx_slot_busy[slot] = 0u;
+					if (g_ipa.tx_slots_in_use > 0u) {
+						g_ipa.tx_slots_in_use--;
+					}
+				}
+			}
+		}
+		if (ev_pending_db >= IPA_DB_BATCH_STRIDE) {
+			gsi_ring_ev_db(c);
+			__atomic_fetch_add(&g_ipa.db_batched_saved, ev_pending_db - 1u, __ATOMIC_RELAXED);
+			ev_pending_db = 0u;
+		}
+	}
+	if (ev_pending_db > 0u) {
+		gsi_ring_ev_db(c);
+		if (ev_pending_db > 1u) {
+			__atomic_fetch_add(&g_ipa.db_batched_saved, ev_pending_db - 1u, __ATOMIC_RELAXED);
+		}
+	}
+	return count;
 }
 
 /* ---- IPA v5.5 Immediate Commands, SRAM, Endpoints & Status Decoder -------------------------- */
@@ -3914,6 +3976,15 @@ ipa_pdp_send_mbuf_locked(uint8_t mux_id, mbuf_t packet, size_t length, bool has_
 		g_ipa.stats.tx_drops++;
 		return ENETDOWN;
 	}
+	if (g_ipa.tx_slots_in_use >= IPA_TX_BULK_HI_WM) {
+		if (g_ipa.tx_ul_pending_tres > 0u) {
+			(void)ipa_tx_flush_ul_batch_locked();
+		}
+		uint32_t rec = ipa_tx_reclaim_events_locked(IPA_MODEM_TX_SLOTS);
+		if (rec > 0u) {
+			__atomic_fetch_add(&g_ipa.tx_ul_reclaim_inline, rec, __ATOMIC_RELAXED);
+		}
+	}
 	int bp_rc = ipa_pdp_check_tx_backpressure_locked(mux_id);
 	if (bp_rc != 0) {
 		if (g_ipa.tx_ul_pending_tres > 0u) {
@@ -4284,6 +4355,7 @@ struct ipa_rx_batch {
 	void                    *rx_ctx;
 	bool                     need_tx_wake;
 	bool                     pdp1_seen;
+	bool                     bulk_seen;
 };
 
 static void
@@ -4434,6 +4506,7 @@ ipa_rx_batch_flush_unlocked(struct ipa_rx_batch *batch)
 	batch->tail = NULL;
 	batch->need_tx_wake = false;
 	batch->pdp1_seen = false;
+	batch->bulk_seen = false;
 	if (p1 != NULL) {
 		__atomic_fetch_add(&g_ipa.pdp1_rx_imm_flushes, 1u, __ATOMIC_RELAXED);
 		while (p1 != NULL) {
@@ -4469,6 +4542,7 @@ struct ipa_rx_batch {
 	void            *rx_ctx;
 	bool             need_tx_wake;
 	bool             pdp1_seen;
+	bool             bulk_seen;
 };
 
 static void
@@ -4653,6 +4727,7 @@ ipa_rx_batch_flush_unlocked(struct ipa_rx_batch *batch)
 	bool wake_tx = batch->need_tx_wake;
 	batch->need_tx_wake = false;
 	batch->pdp1_seen = false;
+	batch->bulk_seen = false;
 	ipa_rx_mbuf_cache_refill_unlocked(false);
 	if (wake_tx) {
 		ipa_notify_tx_wake_unlocked();
@@ -4868,6 +4943,8 @@ ipa_dispatch_rx_packet(void *ctx, uint8_t mux_id, uint8_t ip_ver,
 		if (seq < 3u) {
 			ipa_log_pdp1_pkt_meta("RX", seq + 1u, pkt, len, len);
 		}
+	} else if (batch != NULL) {
+		batch->bulk_seen = true;
 	}
 	if (batch != NULL) {
 		ipa_rx_batch_enqueue_locked(batch, mux_id, ip_ver, pkt, len, csum_valid);
@@ -4889,53 +4966,14 @@ ipa_drain_channel_events_rx_locked(enum ipa_ap_chan_idx idx, struct ipa_rx_batch
 
 	if (idx == IPA_CHAN_MODEM_TX) {
 		ipa_tx_lock();
-		if (!g_ipa.initialized ||
-		    __atomic_load_n(&g_ipa.tx_quiescing, __ATOMIC_ACQUIRE) ||
-		    !__atomic_load_n(&g_ipa.wan_chans_up, __ATOMIC_ACQUIRE) ||
-		    !c->started || g_ipa.modem_tx_pool.va == NULL) {
-			ipa_tx_unlock();
-			return 0u;
-		}
-		if (g_ipa.tx_ul_pending_tres > 0u) {
-			(void)ipa_tx_flush_ul_batch_locked();
-		}
-		uint32_t ev_pending_db = 0u;
-		while (count < IPA_POLL_EV_BUDGET && gsi_pop_event_ex(c, &ev, false)) {
-			count++;
-			ev_pending_db++;
-			uint64_t base = g_ipa.modem_tx_pool.iova;
-			if (ev.xfer_ptr < c->tre_ring.iova ||
-			    ev.xfer_ptr >= c->tre_ring.iova + c->tre_ring.size ||
-			    ((ev.xfer_ptr - c->tre_ring.iova) % HAKIOS_GSI_RING_ELEM_SIZE) != 0ULL) {
-				g_ipa.stats.tx_drops++;
-			} else {
-				uint32_t tre_idx = (uint32_t)((ev.xfer_ptr - c->tre_ring.iova) /
-				    HAKIOS_GSI_RING_ELEM_SIZE);
-				const struct hakios_gsi_tre *tre =
-				    &((const struct hakios_gsi_tre *)c->tre_ring.va)[tre_idx];
-				if (tre->addr >= base && tre->addr < base + g_ipa.modem_tx_pool.size) {
-					uint32_t slot = (uint32_t)((tre->addr - base) / HAKIOS_IPA_TX_BUF_SIZE);
-					if (slot < IPA_MODEM_TX_SLOTS) {
-						if (g_ipa.tx_slot_busy[slot] != 0u) {
-							g_ipa.tx_slot_busy[slot] = 0u;
-							if (g_ipa.tx_slots_in_use > 0u) {
-								g_ipa.tx_slots_in_use--;
-							}
-						}
-					}
-				}
+		if (g_ipa.initialized &&
+		    !__atomic_load_n(&g_ipa.tx_quiescing, __ATOMIC_ACQUIRE) &&
+		    __atomic_load_n(&g_ipa.wan_chans_up, __ATOMIC_ACQUIRE) &&
+		    c->started && g_ipa.modem_tx_pool.va != NULL) {
+			if (g_ipa.tx_ul_pending_tres > 0u) {
+				(void)ipa_tx_flush_ul_batch_locked();
 			}
-			if (ev_pending_db >= IPA_DB_BATCH_STRIDE) {
-				gsi_ring_ev_db(c);
-				__atomic_fetch_add(&g_ipa.db_batched_saved, ev_pending_db - 1u, __ATOMIC_RELAXED);
-				ev_pending_db = 0u;
-			}
-		}
-		if (ev_pending_db > 0u) {
-			gsi_ring_ev_db(c);
-			if (ev_pending_db > 1u) {
-				__atomic_fetch_add(&g_ipa.db_batched_saved, ev_pending_db - 1u, __ATOMIC_RELAXED);
-			}
+			count = ipa_tx_reclaim_events_locked(IPA_POLL_EV_BUDGET);
 		}
 		ipa_tx_unlock();
 		return count;
@@ -4946,6 +4984,7 @@ ipa_drain_channel_events_rx_locked(enum ipa_ap_chan_idx idx, struct ipa_rx_batch
 	}
 	uint32_t ev_pending_db = 0u;
 	uint32_t ch_pending_db = 0u;
+	uint32_t ch_stride = (idx == IPA_CHAN_MODEM_RX) ? IPA_RX_CH_REFILL_STRIDE : IPA_DB_BATCH_STRIDE;
 	while (count < IPA_POLL_EV_BUDGET && gsi_pop_event_ex(c, &ev, false)) {
 		count++;
 		ev_pending_db++;
@@ -5039,10 +5078,16 @@ ipa_drain_channel_events_rx_locked(enum ipa_ap_chan_idx idx, struct ipa_rx_batch
 			__atomic_fetch_add(&g_ipa.db_batched_saved, ev_pending_db - 1u, __ATOMIC_RELAXED);
 			ev_pending_db = 0u;
 		}
-		if (ch_pending_db >= IPA_DB_BATCH_STRIDE) {
+		if (ch_pending_db >= ch_stride) {
 			gsi_ring_ch_db(c);
 			__atomic_fetch_add(&g_ipa.db_batched_saved, ch_pending_db - 1u, __ATOMIC_RELAXED);
 			ch_pending_db = 0u;
+		}
+		if (idx == IPA_CHAN_MODEM_RX && rx_batch != NULL &&
+		    rx_batch->pdp1_seen && rx_batch->bulk_seen &&
+		    count >= IPA_RX_PDP1_PREEMPT_MIN) {
+			__atomic_fetch_add(&g_ipa.rx_pdp1_preempts, 1u, __ATOMIC_RELAXED);
+			break;
 		}
 	}
 	if (ev_pending_db > 0u) {
@@ -5573,6 +5618,15 @@ ipa_data_send_locked_ex(uint8_t mux_id, const uint8_t *pkt, size_t len, bool has
 		g_ipa.stats.tx_drops++;
 		return ENETDOWN;
 	}
+	if (g_ipa.tx_slots_in_use >= IPA_TX_BULK_HI_WM) {
+		if (g_ipa.tx_ul_pending_tres > 0u) {
+			(void)ipa_tx_flush_ul_batch_locked();
+		}
+		uint32_t rec = ipa_tx_reclaim_events_locked(IPA_MODEM_TX_SLOTS);
+		if (rec > 0u) {
+			__atomic_fetch_add(&g_ipa.tx_ul_reclaim_inline, rec, __ATOMIC_RELAXED);
+		}
+	}
 	int bp_rc = ipa_pdp_check_tx_backpressure_locked(mux_id);
 	if (bp_rc != 0) {
 		if (g_ipa.tx_ul_pending_tres > 0u) {
@@ -5814,6 +5868,18 @@ ipa_coalesce_note_poll_locked(uint32_t drained_events, bool saw_pdp1)
 	    (now - g_ipa.gsi_irq_coalesce_last_ms) > IPA_COALESCE_GAP_MAX_MS) {
 		g_ipa.gsi_irq_coalesce_streak = 0u;
 	}
+}
+
+void hakios_ipa_clear_irq_coalesce(void);
+
+/*
+ * Wave 23: Clear any lingering bright-to-dark 5G bulk IRQ coalesce holdoff right before
+ * dark-screen sleep so GSI SPI 464 always arms for <3 ms VoLTE/IMS SIP wake latency.
+ */
+void
+hakios_ipa_clear_irq_coalesce(void)
+{
+	__atomic_store_n(&g_ipa.gsi_irq_coalesce_until_ms, 0ULL, __ATOMIC_RELEASE);
 }
 
 bool
@@ -6933,6 +6999,14 @@ hakios_ipa_format_stats(char *buf, size_t cap)
 	uint32_t drp_qmap = __atomic_load_n(&g_ipa.rx_drop_qmap, __ATOMIC_RELAXED);
 	uint32_t drp_ev = __atomic_load_n(&g_ipa.rx_drop_bad_ev, __ATOMIC_RELAXED);
 	uint32_t drp_mb = __atomic_load_n(&g_ipa.rx_drop_mbuf, __ATOMIC_RELAXED);
+	uint32_t ur_cnt = __atomic_load_n(&g_ipa.tx_ul_reclaim_inline, __ATOMIC_RELAXED);
+	uint32_t pp_cnt = __atomic_load_n(&g_ipa.rx_pdp1_preempts, __ATOMIC_RELAXED);
+	char w11_s[32];
+	if (ur_cnt != 0u || pp_cnt != 0u) {
+		(void)snprintf(w11_s, sizeof(w11_s), " w11(ur=%u,pp=%u)", ur_cnt, pp_cnt);
+	} else {
+		w11_s[0] = '\0';
+	}
 	int n = snprintf(buf, cap,
 	    "en=%u st=%u ver=0x%x qmap=v%u smmu=%u(cb=%u,pg=%u) uc=%u smp2p=%u "
 	    "qmi(reg=%u,req=%u,rsp=%u,done=%u,ind=%u,fltr=%u) flt(%u/%u) cmd(%u/%u) irq(g=%u,i=%u,err=0x%x) "
@@ -6940,7 +7014,7 @@ hakios_ipa_format_stats(char *buf, size_t cap)
 	    "pdp1(tx=%u/%uB,rx=%u/%uB) dad=%u "
 	    "gsi_irq(h=%u,a=%u,s=%u,sp=%u,un=%u,rec=%u) rx_mb=%u pdp1_gap(max=%u,g60=%u) "
 	    "w6(db=%u,mc=%u/%u,csk=%u,ew=%u) w7(b=%u/%u/%u,fc=%u/%u/%u,wm=%u,p1w=%u/%u/%u) "
-	    "w8(ub=%u/%u/%u,vi=%u) w9(rtp=%u,sig=%u,sgap=%u,p1imm=%u) w10(rd=%u,drp=%u/%u/%u/%u)",
+	    "w8(ub=%u/%u/%u,vi=%u) w9(rtp=%u,sig=%u,sgap=%u,p1imm=%u) w10(rd=%u,drp=%u/%u/%u/%u)%s",
 	    st.enabled, st.state, st.hw_ver, st.qmap_mode,
 	    st.smmu_ready, st.smmu_cb, st.smmu_mapped_pages,
 	    st.uc_ready, st.smp2p_ready,
@@ -6964,7 +7038,7 @@ hakios_ipa_format_stats(char *buf, size_t cap)
 	    rb_sub, rb_mul, rb_max, fc_dis, fc_en, fc_drp, wm_thr, p1_wk, p1_sig, p1_lat,
 	    ub_cnt, ub_sav, ub_max, vi_cnt,
 	    p1_rtp, p1_sig_rx, p1_sgap, p1_imm,
-	    gsi_rd, drp_pdp, drp_qmap, drp_ev, drp_mb);
+	    gsi_rd, drp_pdp, drp_qmap, drp_ev, drp_mb, w11_s);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;
