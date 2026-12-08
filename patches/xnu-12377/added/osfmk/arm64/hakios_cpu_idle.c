@@ -351,6 +351,28 @@ hakios_boot_boost_active_pure_w29(uint32_t boost_flag, uint64_t now, uint64_t de
 }
 /* W29_BOOT_BOOST_PURE_END */
 
+/* W32_GPU_BURST_LEASE_PURE_START */
+/*
+ * Wave-32 non-touch active Ring-1 GPU-burst Prime scheduler lease (host-testable, lock-free, FP_ARITH=0):
+ *   - Adapted from upstream UniXNU-sheng#177 (250 ms GPU render lease) onto NX789J's lock-free
+ *     single-pset Oryon 5P+2Prime selector (0 sched_prim.c / struct thread ABI changes, 0 new boot-args,
+ *     0 periodic timers).
+ *   - hakios_dada_gpu.c invokes hakios_dada_cpu_gpu_burst_hint() ONLY on heavy bright-screen Ring-1
+ *     bursts (>=12..15 ms compute/3D bursts or Ring-1 multi-IB count>=4; NEVER Ring-0 120 Hz UI,
+ *     reading, video, or dark standby).
+ *   - Unlocks Prime CPUs 5/6 for high-QoS render threads (pri>=37/46) for 250 ms when no finger touch
+ *     occurred in the last 1.5 s, auto-expiring cleanly after 250 ms and immediately cleared on
+ *     panel_dark or severe thermal pressure (>=3 / batt L3).
+ */
+#define HAKIOS_GPU_BURST_LEASE_NS_W32       250000000ULL    /* 250 ms self-expiring GPU render lease */
+
+static inline bool
+hakios_gpu_burst_active_pure_w32(uint64_t now, uint64_t last_burst, uint64_t window_ticks)
+{
+	return last_burst != 0ULL && window_ticks != 0ULL && now >= last_burst && (now - last_burst) < window_ticks;
+}
+/* W32_GPU_BURST_LEASE_PURE_END */
+
 extern uint64_t redwood_touch_last;     /* bsd/dev/redwood_input.c: mach time of the latest touch report */
 static uint64_t hakios_touch_window_ticks;
 static uint64_t hakios_sched_quiet_keep;        /* v54: Perf->Prime overrides declined on a quiet lit screen */
@@ -359,6 +381,42 @@ static uint32_t hakios_sched_quiet_light;       /* v56: governor-confirmed susta
 static uint64_t hakios_sched_prime_guard;       /* v58-w23: low-pri Prime hints blocked while dark/quiet_light */
 static uint32_t hakios_sched_boot_boost = 1u;   /* v58-w29: active during cold boot until settled/dark/35s */
 static uint64_t hakios_boot_boost_deadline;
+static uint64_t hakios_gpu_burst_last_abs;      /* v58-w32: mach time of latest Ring-1 GPU burst (0=inactive) */
+static uint64_t hakios_gpu_burst_window_ticks;  /* v58-w32: cached 250 ms lease window in mach ticks */
+
+static inline uint64_t
+hakios_gpu_burst_window_now_w32(void)
+{
+	uint64_t win = os_atomic_load(&hakios_gpu_burst_window_ticks, acquire);
+	if (win == 0ULL) {
+		uint64_t span = 0ULL;
+		nanoseconds_to_absolutetime(HAKIOS_GPU_BURST_LEASE_NS_W32, &span);
+		if (span == 0ULL) {
+			span = 1ULL;
+		}
+		(void)os_atomic_cmpxchg(&hakios_gpu_burst_window_ticks, 0ULL, span, acq_rel);
+		win = os_atomic_load(&hakios_gpu_burst_window_ticks, acquire);
+	}
+	return win;
+}
+
+static inline bool
+hakios_gpu_burst_active_now_w32(void)
+{
+	uint64_t last = os_atomic_load(&hakios_gpu_burst_last_abs, acquire);
+	if (last == 0ULL) {
+		return false;
+	}
+	uint64_t win = hakios_gpu_burst_window_now_w32();
+	uint64_t now = mach_absolute_time();
+	if (hakios_gpu_burst_active_pure_w32(now, last, win)) {
+		return true;
+	}
+	if (now >= last) {
+		(void)os_atomic_cmpxchg(&hakios_gpu_burst_last_abs, last, 0ULL, acq_rel);
+	}
+	return false;
+}
 
 static inline bool
 hakios_boot_boost_active_now_w29(void)
@@ -474,6 +532,9 @@ hakios_cpu_idle_set_panel_dark(bool dark)
 	if (dark && os_atomic_load(&hakios_sched_boot_boost, relaxed) != 0u) {
 		os_atomic_store(&hakios_sched_boot_boost, 0u, release);
 	}
+	if (dark && os_atomic_load(&hakios_gpu_burst_last_abs, relaxed) != 0ULL) {
+		os_atomic_store(&hakios_gpu_burst_last_abs, 0ULL, release);
+	}
 }
 
 bool hakios_cpu_idle_panel_dark_get(void);
@@ -517,6 +578,31 @@ hakios_cpu_idle_boot_boost_get(void)
 	return os_atomic_load(&hakios_sched_boot_boost, relaxed) != 0u;
 }
 
+void hakios_cpu_idle_set_gpu_burst(bool active);
+void
+hakios_cpu_idle_set_gpu_burst(bool active)
+{
+	if (!active || os_atomic_load(&hakios_sched_panel_dark, acquire) != 0u) {
+		if (os_atomic_load(&hakios_gpu_burst_last_abs, relaxed) != 0ULL) {
+			os_atomic_store(&hakios_gpu_burst_last_abs, 0ULL, release);
+		}
+		return;
+	}
+	(void)hakios_gpu_burst_window_now_w32();
+	uint64_t now = mach_absolute_time();
+	if (now == 0ULL) {
+		now = 1ULL;
+	}
+	os_atomic_store(&hakios_gpu_burst_last_abs, now, release);
+}
+
+bool hakios_cpu_idle_gpu_burst_get(void);
+bool
+hakios_cpu_idle_gpu_burst_get(void)
+{
+	return hakios_gpu_burst_active_now_w32();
+}
+
 bool hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri);
 bool
 hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri)
@@ -526,6 +612,9 @@ hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri)
 	uint64_t pmask = hakios_prime_cpu_mask();
 	bool touch = (mode == 1 && !dark) ? hakios_touch_active_now() : false;
 	if (mode == 1 && !dark && !touch && hakios_boot_boost_active_now_w29()) {
+		touch = true;
+	}
+	if (mode == 1 && !dark && !touch && hakios_gpu_burst_active_now_w32()) {
 		touch = true;
 	}
 	bool qlight = (mode == 1 && !dark && !touch) &&
@@ -557,6 +646,9 @@ hakios_pick_idle_cpu(uint64_t idle_map, int pri, int *rr_cursor)
 	uint64_t pmask = hakios_prime_cpu_mask();
 	bool touch = (mode == 1 && !dark) ? hakios_touch_active_now() : false;
 	if (mode == 1 && !dark && !touch && hakios_boot_boost_active_now_w29()) {
+		touch = true;
+	}
+	if (mode == 1 && !dark && !touch && hakios_gpu_burst_active_now_w32()) {
 		touch = true;
 	}
 	bool qlight = (mode == 1 && !dark && !touch) &&

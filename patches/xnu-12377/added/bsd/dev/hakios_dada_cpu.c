@@ -572,6 +572,8 @@ static volatile int      g_thermal_running;        /* kern.redwood.thermal_runni
 static volatile int      g_thermal_pressure;       /* kern.redwood.thermal_pressure (iOS OSThermalPressureLevel 0..4) */
 
 static inline bool dada_cpu_touch_hint_allowed_w22(bool gov_running, bool panel_dark);
+static inline bool dada_gpu_burst_sched_lease_allowed_w32(bool gov_running, bool panel_dark,
+    int thermal_pressure, uint32_t batt_therm_lvl);
 
 void hakios_dada_cpu_panel_wake(void);
 
@@ -626,6 +628,7 @@ void
 hakios_dada_cpu_gpu_burst_hint(void)
 {
 	extern void hakios_cpu_idle_set_quiet_light(bool quiet_light) __attribute__((weak));
+	extern void hakios_cpu_idle_set_gpu_burst(bool active) __attribute__((weak));
 	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 	bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
 
@@ -635,6 +638,14 @@ hakios_dada_cpu_gpu_burst_hint(void)
 	__atomic_store_n(&g_gov_gpu_burst_last_abs, mach_absolute_time(), __ATOMIC_RELEASE);
 	if (hakios_cpu_idle_set_quiet_light != NULL) {
 		hakios_cpu_idle_set_quiet_light(false);
+	}
+	if (hakios_cpu_idle_set_gpu_burst != NULL) {
+		int tpress = __atomic_load_n(&g_thermal_pressure, __ATOMIC_RELAXED);
+		uint32_t blvl = (__atomic_load_n(&g_batt_therm_en, __ATOMIC_RELAXED) != 0)
+		    ? __atomic_load_n(&g_batt_therm_lvl, __ATOMIC_RELAXED) : 0u;
+		if (dada_gpu_burst_sched_lease_allowed_w32(true, panel_dark, tpress, blvl)) {
+			hakios_cpu_idle_set_gpu_burst(true);
+		}
 	}
 	if (__atomic_exchange_n(&g_gov_gpu_burst_pending, 1u, __ATOMIC_ACQ_REL) == 0u) {
 		thread_wakeup((event_t)&g_gov_wake_event);
@@ -3257,6 +3268,31 @@ dada_bright_cl5_inhibit_ext_w30(struct dada_bright_cl5_inhibit_w24 *st, bool ena
 }
 /* ---- End pure v58-w30 NX789J battery thermal calibration, w23e burst guard & bright CL5 inhibit helpers ---- */
 
+/* ---- Pure v58-w32 GPU-burst Prime lease thermal gate & short-sample cap-clamping helpers (host-testable, FP_ARITH=0) ---- */
+/*
+ * Adapted from upstream UniXNU-sheng#177 thermal-precedence & GPU render-lease discipline:
+ *   1. GPU-burst Prime scheduler lease is permitted ONLY while the governor is active, the panel is
+ *      lit, and severe thermal safety (iOS thermal_pressure >= 3 TRAPPING/SLEEPING or battery L3) is
+ *      NOT active — thermal safety strictly overrides scheduler boost.
+ *   2. Early sub-window wakes (short_sample && (touch_woken || gpu_burst_woken)) still refuse to
+ *      step down on incomplete load samples, but NEVER hold CPU/GPU clocks above a freshly lowered
+ *      thermal/battery ceiling eff_cap.
+ */
+static inline bool
+dada_gpu_burst_sched_lease_allowed_w32(bool gov_running, bool panel_dark, int thermal_pressure,
+    uint32_t batt_therm_lvl)
+{
+	return gov_running && !panel_dark && thermal_pressure < 3 && batt_therm_lvl < 3u;
+}
+
+static inline uint32_t
+dada_short_sample_floor_lvl_w32(uint32_t want, uint32_t cur, uint32_t eff_cap)
+{
+	uint32_t hold = (cur < eff_cap) ? cur : eff_cap;
+	return (want < hold) ? hold : want;
+}
+/* ---- End pure v58-w32 GPU-burst Prime lease thermal gate & short-sample cap-clamping helpers ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -3618,75 +3654,84 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			}
 		}
 
-		/* heat, every fifth window (or every tick when sleeping >=1 s in deep dark idle) */
-		if (ticks % 5 == 0 || sleep_ms >= 1000u) {
-			temp = hottest();
-			if (temp > -2000 && temp < 1500) {
-				g_soc_temp_dc = temp;
-			}
-			for (uint32_t d = 0; d < domains; d++) {
-				/* (split: the six by tsens0 1-14, the two by tsens1 1-6; more domains go by everything) */
-				int32_t t = !therm_split ? temp : d == 0 ? hottest_of(0, 1, 14) : d == 1 ? hottest_of(1, 1, 6) : temp;
-				int32_t h = pcfg.cpu_hot_dc, k = pcfg.cpu_cool_dc;
-				int32_t th = pcfg.cpu_too_hot_dc;
-				dom_temp[d] = t;
+		/* heat, every fifth full window (or every tick when sleeping >=1 s in deep dark idle);
+		 * skip on short_sample early touch/GPU-burst wakes so ticks % 5 / % 25 never double-step. */
+		if (!short_sample) {
+			if (ticks % 5 == 0 || sleep_ms >= 1000u) {
+				temp = hottest();
+				if (temp > -2000 && temp < 1500) {
+					g_soc_temp_dc = temp;
+				}
+				for (uint32_t d = 0; d < domains; d++) {
+					/* (split: the six by tsens0 1-14, the two by tsens1 1-6; more domains go by everything) */
+					int32_t t = !therm_split ? temp : d == 0 ? hottest_of(0, 1, 14) : d == 1 ? hottest_of(1, 1, 6) : temp;
+					int32_t h = pcfg.cpu_hot_dc, k = pcfg.cpu_cool_dc;
+					int32_t th = pcfg.cpu_too_hot_dc;
+					dom_temp[d] = t;
 
-				if (t > th || (therm_split && temp > ANY_TOO_HOT)) {
-					cap[d] = MIN(cap[d], dom[d].top_sustained / 2);
-				} else if (t > h && cap[d] > 0) {
-					cap[d]--;
-				} else if (t < k && cap[d] < dom[d].top_sustained) {
-					cap[d]++;
+					if (t > th || (therm_split && temp > ANY_TOO_HOT)) {
+						cap[d] = MIN(cap[d], dom[d].top_sustained / 2);
+					} else if (t > h && cap[d] > 0) {
+						cap[d]--;
+					} else if (t < k && cap[d] < dom[d].top_sustained) {
+						cap[d]++;
+					}
 				}
-			}
-			gpu_temp = therm_split ? hottest_of(2, 1, 8) : temp;
-			if (gpu_temp > -2000 && gpu_temp < 1500) {
-				g_gpu_temp_dc = gpu_temp;
-			}
-			if (gpu_temp > too_hot || (therm_split && temp > ANY_TOO_HOT)) {
-				gpu_cap = GPU_LOW;
-			} else if (gpu_temp > hot && gpu_cap > GPU_LOW) {
-				gpu_cap--;
-			} else if (gpu_temp < cool && gpu_cap < gpu_high) {
-				gpu_cap++;
-			}
-			/* Battery / chassis closed-loop thermal state (sampled every 500 ms bright / every deep tick) */
-			if (ticks % 25 == 0 || sleep_ms >= 1000u) {
-				int32_t cap_c = (redwood_battery_temperature != NULL) ? redwood_battery_temperature() : -273;
-				struct hakios_battmgr_telem btelem;
-				bzero(&btelem, sizeof(btelem));
-				btelem.raw_batt_deci_c = -2730;
-				hakios_battmgr_telemetry(&btelem);
-				int32_t cur_batt_dc = dada_batt_temp_select_w30(btelem.raw_batt_deci_c, cap_c);
-				batt_dc = cur_batt_dc;
-				g_batt_temp_dc = cur_batt_dc;
-				g_batt_cap_c = cap_c;
-				uint32_t therm_uptime_s = 0u;
-				if (now >= gov_t0) {
-					uint64_t up_ns = 0ull;
-					absolutetime_to_nanoseconds(now - gov_t0, &up_ns);
-					therm_uptime_s = (uint32_t)MIN(up_ns / NSEC_PER_SEC, 0xffffffffull);
+				gpu_temp = therm_split ? hottest_of(2, 1, 8) : temp;
+				if (gpu_temp > -2000 && gpu_temp < 1500) {
+					g_gpu_temp_dc = gpu_temp;
 				}
-				int fan_duty = (redwood_rm_fan_active_duty != NULL) ? redwood_rm_fan_active_duty() : 0;
-				uint32_t next_blvl = nx789j
-				    ? dada_batt_therm_next_level_w30(&batt_therm_st, g_batt_therm_en != 0,
-				          g_cpu_profile, fan_duty, batt_dc, therm_uptime_s, batt_therm_lvl)
-				    : dada_batt_therm_next_level_v56(g_batt_therm_en != 0,
-				          g_cpu_profile, fan_duty, batt_dc, batt_therm_lvl);
-				if (next_blvl != batt_therm_lvl) {
-					say("the governor: batt_therm L%u -> L%u (batt=%d.%d C iOS_cap=%d C profile=%d fan=%d%%)\n",
-					    batt_therm_lvl, next_blvl, batt_dc / 10,
-					    (batt_dc < 0 ? -batt_dc : batt_dc) % 10, cap_c, g_cpu_profile, fan_duty);
-					batt_therm_lvl = next_blvl;
+				if (gpu_temp > too_hot || (therm_split && temp > ANY_TOO_HOT)) {
+					gpu_cap = GPU_LOW;
+				} else if (gpu_temp > hot && gpu_cap > GPU_LOW) {
+					gpu_cap--;
+				} else if (gpu_temp < cool && gpu_cap < gpu_high) {
+					gpu_cap++;
 				}
-				g_batt_therm_lvl = batt_therm_lvl;
-			}
-			{
-				bool p0_thr = (domains > 0u && cap[0] < dom[0].top_sustained);
-				bool p1_thr = (domains > 1u && cap[1] < dom[1].top_sustained);
-				bool g_thr = (gpu_cap < gpu_high);
-				g_thermal_pressure = dada_ios_thermal_pressure_w25(temp, gpu_temp,
-				    g_batt_therm_en != 0 ? batt_therm_lvl : 0u, p0_thr, p1_thr, g_thr);
+				/* Battery / chassis closed-loop thermal state (sampled every 500 ms bright / every deep tick) */
+				if (ticks % 25 == 0 || sleep_ms >= 1000u) {
+					int32_t cap_c = (redwood_battery_temperature != NULL) ? redwood_battery_temperature() : -273;
+					struct hakios_battmgr_telem btelem;
+					bzero(&btelem, sizeof(btelem));
+					btelem.raw_batt_deci_c = -2730;
+					hakios_battmgr_telemetry(&btelem);
+					int32_t cur_batt_dc = dada_batt_temp_select_w30(btelem.raw_batt_deci_c, cap_c);
+					batt_dc = cur_batt_dc;
+					g_batt_temp_dc = cur_batt_dc;
+					g_batt_cap_c = cap_c;
+					uint32_t therm_uptime_s = 0u;
+					if (now >= gov_t0) {
+						uint64_t up_ns = 0ull;
+						absolutetime_to_nanoseconds(now - gov_t0, &up_ns);
+						therm_uptime_s = (uint32_t)MIN(up_ns / NSEC_PER_SEC, 0xffffffffull);
+					}
+					int fan_duty = (redwood_rm_fan_active_duty != NULL) ? redwood_rm_fan_active_duty() : 0;
+					uint32_t next_blvl = nx789j
+					    ? dada_batt_therm_next_level_w30(&batt_therm_st, g_batt_therm_en != 0,
+					          g_cpu_profile, fan_duty, batt_dc, therm_uptime_s, batt_therm_lvl)
+					    : dada_batt_therm_next_level_v56(g_batt_therm_en != 0,
+					          g_cpu_profile, fan_duty, batt_dc, batt_therm_lvl);
+					if (next_blvl != batt_therm_lvl) {
+						say("the governor: batt_therm L%u -> L%u (batt=%d.%d C iOS_cap=%d C profile=%d fan=%d%%)\n",
+						    batt_therm_lvl, next_blvl, batt_dc / 10,
+						    (batt_dc < 0 ? -batt_dc : batt_dc) % 10, cap_c, g_cpu_profile, fan_duty);
+						batt_therm_lvl = next_blvl;
+					}
+					__atomic_store_n(&g_batt_therm_lvl, batt_therm_lvl, __ATOMIC_RELEASE);
+				}
+				{
+					extern void hakios_cpu_idle_set_gpu_burst(bool active) __attribute__((weak));
+					bool p0_thr = (domains > 0u && cap[0] < dom[0].top_sustained);
+					bool p1_thr = (domains > 1u && cap[1] < dom[1].top_sustained);
+					bool g_thr = (gpu_cap < gpu_high);
+					uint32_t eff_blvl = (g_batt_therm_en != 0) ? batt_therm_lvl : 0u;
+					int tpress = dada_ios_thermal_pressure_w25(temp, gpu_temp, eff_blvl, p0_thr, p1_thr, g_thr);
+					__atomic_store_n(&g_thermal_pressure, tpress, __ATOMIC_RELEASE);
+					if (hakios_cpu_idle_set_gpu_burst != NULL &&
+					    !dada_gpu_burst_sched_lease_allowed_w32(true, false, tpress, eff_blvl)) {
+						hakios_cpu_idle_set_gpu_burst(false);
+					}
+				}
 			}
 		}
 
@@ -3866,9 +3911,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 					__atomic_add_fetch(&g_stat_boot_therm_caps, 1ull, __ATOMIC_RELAXED);
 				}
 			}
-			if (short_sample && (touch_woken || gpu_burst_woken) && want < level[d]) {
-				/* Early touch/GPU-burst wake only boosts upward; never step down on a sub-window wake. */
-				want = level[d];
+			if (short_sample && (touch_woken || gpu_burst_woken)) {
+				/* Early touch/GPU-burst wake only boosts upward; never step down on a sub-window wake (bounded by eff_cap). */
+				want = dada_short_sample_floor_lvl_w32(want, level[d], eff_cap[d]);
 			}
 			if (want > level[d] || level[d] > eff_cap[d]) {
 				down[d] = 0;
@@ -3939,8 +3984,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			          gpu_low, eff_gpu_cap, gpu_boost, gpu_speeds, &gpu_down)
 			    : dada_gpu_next_level_v28(eff_mode, panel_dark, touch_stage, gpu, gpu_busy, gpu_ema,
 			          gpu_low, eff_gpu_cap, eff_gpu_boost, eff_gpu_mid, gpu_speeds, &gpu_down);
-			if (short_sample && (touch_woken || gpu_burst_woken) && want < gpu) {
-				want = gpu;
+			if (short_sample && (touch_woken || gpu_burst_woken)) {
+				want = dada_short_sample_floor_lvl_w32(want, gpu, eff_gpu_cap);
 			}
 			uint64_t submits_now = (hakios_dada_gpu_total_submits != NULL) ? hakios_dada_gpu_total_submits() : gpu_submits_was;
 			bool gpu_new_submit = (submits_now != gpu_submits_was);
