@@ -177,6 +177,7 @@ struct iris_stats_snap {
 	uint32_t rpmh_active;
 	uint32_t mc0_kbps;
 	int32_t  last_err;
+	uint64_t dma_pool_hits;
 	char     raw[512];
 };
 
@@ -208,6 +209,7 @@ read_iris_stats(struct iris_stats_snap *snap)
 	if (parse_diag_u64(snap->raw, "rpmh_active=", &v)) snap->rpmh_active = (uint32_t)v;
 	if (parse_diag_u64(snap->raw, "mc0_kbps=", &v)) snap->mc0_kbps = (uint32_t)v;
 	(void)parse_diag_i32(snap->raw, "last_err=", &snap->last_err);
+	if (parse_diag_u64(snap->raw, "dma_pool_hits=", &v)) snap->dma_pool_hits = v;
 	snap->valid = true;
 	return true;
 }
@@ -718,6 +720,8 @@ struct vt_dec_collector {
 	OSType last_fmt;
 	size_t last_w;
 	size_t last_h;
+	size_t last_y_stride;
+	size_t last_uv_stride;
 };
 
 static bool
@@ -836,6 +840,8 @@ vt_dec_cb(void *refcon, void *src_refcon, OSStatus status, VTDecodeInfoFlags fla
 			const uint8_t *uv = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
 			size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
 			size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+			c->last_y_stride = ys;
+			c->last_uv_stride = uvs;
 			size_t min_row = p010 ? (c->last_w * 2u) : c->last_w;
 			bool stride_ok = (ys >= min_row && uvs >= min_row &&
 			    (!p010 || ((ys & 1u) == 0u && (uvs & 1u) == 0u)));
@@ -1141,11 +1147,12 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 	    (pts_err == 0) && (ec.dts_errors == 0) &&
 	    (use_software ? (hw_used != 1) : (hw_used == 1 && enc_hw_used == 1));
 	double ms_per_frame = dc.decoded > 0 ? ((double)elapsed_us / (double)dc.decoded / 1000.0) : 0.0;
-	printf("%s [vt %s]: %zux%zu fmt=0x%08x hw=%d enc_hw=%d hdr_ok=%d pts_err=%u dts_err=%u id=%s in=%u out=%u err=%u drop=%u flat=%u avg=%.2f ms/f (%.1f fps) hash=%016" PRIx64 "\n",
+	printf("%s [vt %s]: %zux%zu fmt=0x%08x hw=%d enc_hw=%d hdr_ok=%d pts_err=%u dts_err=%u id=%s in=%u out=%u err=%u drop=%u flat=%u avg=%.2f ms/f (%.1f fps) hash=%016" PRIx64 " strides=%zu/%zu\n",
 	    pass ? "PASS" : "FAIL", label, dc.last_w, dc.last_h, (unsigned)dc.last_fmt, hw_used, enc_hw_used,
 	    hdr_ok ? 1 : 0, pts_err, ec.dts_errors, did_buf,
 	    ec.count, dc.decoded, dc.errors, dc.dropped, dc.flat_frames,
-	    ms_per_frame, ms_per_frame > 0.0 ? (1000.0 / ms_per_frame) : 0.0, dc.last_hash);
+	    ms_per_frame, ms_per_frame > 0.0 ? (1000.0 / ms_per_frame) : 0.0, dc.last_hash,
+	    dc.last_y_stride, dc.last_uv_stride);
 	return pass ? 0 : 1;
 }
 

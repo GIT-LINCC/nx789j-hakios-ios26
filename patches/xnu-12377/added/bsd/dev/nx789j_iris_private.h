@@ -376,6 +376,11 @@ typedef uintptr_t vm_offset_t;
 #define IRIS_MAX_HEIGHT                  4096u
 #define IRIS_MIN_DIM                     64u
 #define IRIS_SMMU_MAX_TABLES             2048u
+#define IRIS_DMA_POOL_MAX                32u
+#define IRIS_DMA_POOL_MAX_BYTES          (256u * 1024u * 1024u)
+#define IRIS_DMA_BATCH_FREE_MAX          64u
+#define IRIS_DMA_POOL_MIN_BUF_BYTES      65536u
+#define IRIS_DMA_POOL_MAX_BUF_BYTES      (160u * 1024u * 1024u)
 
 struct hfi_queue_table_header {
 	uint32_t version;
@@ -439,6 +444,7 @@ struct iris_dma_buf {
 	vm_offset_t kva;
 	uint32_t    iova;
 	uint32_t    size;
+	bool        cached;
 };
 
 struct iris_smmu_table {
@@ -446,6 +452,16 @@ struct iris_smmu_table {
 	uint64_t    pa;
 	uint32_t    key;
 	uint8_t     level;
+};
+
+struct iris_dma_pool_entry {
+	vm_offset_t kva;
+	uint32_t    iova;
+	uint32_t    size;
+	int         owner_pid;
+	uint32_t    last_used_seq;
+	bool        cached;
+	bool        in_use;
 };
 
 struct iris_session {
@@ -491,6 +507,8 @@ struct iris_session {
 	uint32_t            next_input_idx;
 	uint32_t            dpb_frame_size;
 	uint32_t            dpb_count;
+	uint32_t            dpb_iova_base;      /* Decoder: IOVA base reserved for lazy PSC DPB */
+	uint32_t            pref_out_stride;    /* Decoder: caller preferred aligned output stride */
 	uint32_t            raw_count;
 	uint32_t            bs_count;           /* Encoder: bitstream pool count */
 	uint32_t            psc_seen;
@@ -504,6 +522,7 @@ struct iris_session {
 	uint8_t             enc_out_fifo[IRIS_ENC_BS_POOL_COUNT];
 	uint32_t            enc_out_head;
 	uint32_t            enc_out_tail;
+	struct iris_dma_buf intern_slab;        /* Contiguous backing for bin/comv/non_comv/line/persist */
 	struct iris_dma_buf intern_bin;
 	struct iris_dma_buf intern_comv;
 	struct iris_dma_buf intern_non_comv;
@@ -619,6 +638,55 @@ iris_msgq_avail_dwords(uint32_t rd, uint32_t wr, uint32_t q_dwords)
 }
 /* REDWOOD_IRIS_W18_KERNEL_CORE_END */
 
+/* REDWOOD_IRIS_W22_PERF_CORE_BEGIN */
+/*
+ * Wave 22 SM8750 Iris VPU v3.5 Performance & SMMU Churn Reduction Core (pure integer, FP_ARITH=0):
+ *   - Resolution/bit-depth-adaptive bitstream & encoder bitstream pool sizing (cuts 720p/1080p SMMU L3 churn)
+ *   - Post-PSC decoder HIGH MC0 DDR bandwidth qualification (4K 8/10-bit & >=1080p 10-bit P010 -> 3.2 GB/s)
+ *   - Hardware-aligned caller preferred stride adoption (eliminates row-by-row copyout on padded IOSurfaces)
+ */
+static inline uint32_t
+iris_bitstream_buf_size(uint32_t width, uint32_t height, bool is_10bit)
+{
+	uint64_t pixels = (uint64_t)width * (uint64_t)height;
+	if (pixels >= 3840ULL * 2160ULL) {
+		return IRIS_MAX_BITSTREAM_BYTES; /* 4 MiB for 4K */
+	}
+	if (pixels >= 1920ULL * 1080ULL || is_10bit) {
+		return 2u * 1024u * 1024u;       /* 2 MiB for 1080p / 10-bit */
+	}
+	return 1024u * 1024u;                    /* 1 MiB for <= 720p 8-bit */
+}
+
+static inline bool
+iris_dec_post_psc_needs_high_bw(uint32_t width, uint32_t height, bool is_10bit)
+{
+	uint64_t pixels = (uint64_t)width * (uint64_t)height;
+	if (pixels >= 3840ULL * 2160ULL) {
+		return true;
+	}
+	if (is_10bit && pixels >= 1920ULL * 1080ULL) {
+		return true;
+	}
+	return false;
+}
+
+static inline uint32_t
+iris_dec_choose_aligned_stride(uint32_t min_stride, uint32_t pref_stride, uint32_t align_bytes)
+{
+	if (pref_stride < min_stride || align_bytes == 0u || (align_bytes & (align_bytes - 1u)) != 0u) {
+		return min_stride;
+	}
+	if ((pref_stride & (align_bytes - 1u)) != 0u) {
+		return min_stride;
+	}
+	if (pref_stride > min_stride + 512u || pref_stride > IRIS_MAX_USER_STRIDE) {
+		return min_stride;
+	}
+	return pref_stride;
+}
+/* REDWOOD_IRIS_W22_PERF_CORE_END */
+
 struct iris_controller {
 	bool                    fw_checked;
 	bool                    fw_present;
@@ -649,6 +717,17 @@ struct iris_controller {
 	uint32_t                smmu_smr_pix;
 	struct iris_smmu_table  tables[IRIS_SMMU_MAX_TABLES];
 	uint32_t                table_count;
+	uint32_t                smmu_l3_cache_idx;
+	uint32_t                smmu_batch_depth;
+	bool                    smmu_tlb_dirty;
+	struct iris_dma_buf     smmu_deferred_free[IRIS_DMA_BATCH_FREE_MAX];
+	uint32_t                smmu_deferred_count;
+	struct iris_dma_pool_entry dma_pool[IRIS_DMA_POOL_MAX];
+	uint32_t                dma_pool_count;
+	uint64_t                dma_pool_bytes;
+	uint32_t                dma_pool_seq;
+	uint64_t                dma_pool_hits;
+	int                     dma_owner_pid;
 
 	struct iris_dma_buf     uc_region;
 	struct iris_dma_buf     sfr_region;
@@ -698,6 +777,21 @@ void iris_sleep_us(uint32_t us);
 void iris_cache_clean_inval(const void *addr, size_t len);
 bool iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, bool cached);
 bool iris_dma_free_unmap(struct iris_dma_buf *buf);
+#if !defined(NX789J_IRIS_HOST_TEST) || defined(NX789J_IRIS_HOST_TEST_HW)
+void iris_dma_set_owner_pid(int pid);
+void iris_dma_batch_begin(void);
+bool iris_dma_batch_end(void);
+void iris_dma_pool_purge_pid(int pid);
+void iris_dma_pool_purge_all(void);
+uint32_t iris_dma_pool_live_count(void);
+#else
+static inline void iris_dma_set_owner_pid(int pid) { g_iris.dma_owner_pid = pid; }
+static inline void iris_dma_batch_begin(void) {}
+static inline bool iris_dma_batch_end(void) { return true; }
+static inline void iris_dma_pool_purge_pid(int pid) { (void)pid; }
+static inline void iris_dma_pool_purge_all(void) {}
+static inline uint32_t iris_dma_pool_live_count(void) { return 0u; }
+#endif
 bool iris_hw_probe_firmware(void);
 bool iris_hw_ensure_ready(void);
 void iris_hw_set_rpmh_active(bool active);

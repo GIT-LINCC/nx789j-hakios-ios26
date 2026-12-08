@@ -73,13 +73,18 @@ iris_reap_dead_sessions(void)
 		bool retry_retained = (s->closing &&
 		    (!s->opened || (g_iris.hw_ready && s->close_retries < IRIS_SESSION_CLOSE_MAX_RETRIES)));
 		if (dead_owner || retry_retained) {
+			int dead_pid = s->owner_pid;
 			iris_say("reaping %s slot=%u pid=%d domain=%u\n",
 			    dead_owner ? "orphaned" : "retained-closing",
 			    s->session_id, s->owner_pid, s->domain);
+			iris_dma_set_owner_pid(0);
 			int res = iris_hfi_session_close(s);
 			if (res == 0) {
 				g_iris.reap_count++;
 				memset(s, 0, sizeof(*s));
+				if (dead_owner && dead_pid > 0) {
+					iris_dma_pool_purge_pid(dead_pid);
+				}
 			} else {
 				if (s->close_retries < 255u) {
 					s->close_retries++;
@@ -114,11 +119,17 @@ iris_calc_active_mc0_bw_kbps_locked(void)
 {
 	uint64_t total_eff_px = 0ULL;
 	uint32_t active = 0u;
+	bool need_high = false;
 
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		const struct iris_session *s = &g_iris.sessions[i];
 		if (!s->active || s->closing) {
 			continue;
+		}
+		if (s->domain == IRIS_DOMAIN_DECODER &&
+		    (s->started_ports & (1u << HFI_PORT_RAW)) != 0u &&
+		    iris_dec_post_psc_needs_high_bw(s->width, s->height, s->is_10bit)) {
+			need_high = true;
 		}
 		uint32_t fps = (s->domain == IRIS_DOMAIN_ENCODER) ?
 		    (s->enc_fps ? s->enc_fps : 30u) :
@@ -126,7 +137,11 @@ iris_calc_active_mc0_bw_kbps_locked(void)
 		total_eff_px += iris_session_eff_px_per_sec(s->width, s->height, fps, s->is_10bit);
 		active++;
 	}
-	return iris_aggregate_mc0_bw_kbps(total_eff_px, active);
+	uint32_t bw = iris_aggregate_mc0_bw_kbps(total_eff_px, active);
+	if (need_high && bw < (uint32_t)IRIS_BCM_MC0_BW_HIGH_KBPS) {
+		bw = (uint32_t)IRIS_BCM_MC0_BW_HIGH_KBPS;
+	}
+	return bw;
 }
 
 static bool
@@ -184,6 +199,8 @@ iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, str
 	int error = 0;
 
 	iris_lock_acquire();
+	/* Device close / process exit: bypass DMA pool caching and purge cached mappings to free RAM. */
+	iris_dma_set_owner_pid(0);
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		struct iris_session *s = &g_iris.sessions[i];
 		if (!s->active) {
@@ -216,6 +233,12 @@ iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, str
 				iris_say("device close retained slot=%u error=%d\n", s->session_id, result);
 			}
 		}
+	}
+	if (pid > 0) {
+		iris_dma_pool_purge_pid(pid);
+	}
+	if (iris_active_session_count() == 0u) {
+		iris_dma_pool_purge_all();
 	}
 	iris_sync_rpmh_activity();
 	iris_lock_release();
@@ -395,6 +418,7 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 	int pid = iris_caller_pid(p);
 	int err = 0;
 	iris_lock_acquire();
+	iris_dma_set_owner_pid(pid);
 	switch (cmd) {
 	case IRIS_IOC_GET_INFO:
 		err = iris_ioctl_get_info((struct iris_device_info *)data);
@@ -457,11 +481,12 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 static uint32_t
 iris_count_session_dma_live_locked(void)
 {
-	uint32_t live = 0;
+	uint32_t live = iris_dma_pool_live_count();
 
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		const struct iris_session *s = &g_iris.sessions[i];
 		if (s->bitstream.kva != 0) live++;
+		if (s->intern_slab.kva != 0) live++;
 		if (s->intern_bin.kva != 0) live++;
 		if (s->intern_comv.kva != 0) live++;
 		if (s->intern_non_comv.kva != 0) live++;
@@ -540,7 +565,7 @@ iris_format_stats(char *buf, size_t cap)
 	uint64_t enc_frames = 0, dec_frames = 0, p010_enc = 0, p010_dec = 0;
 	uint32_t faults = 0, hangs = 0, timeouts = 0, oob_drops = 0, corrupt_frames = 0;
 	uint32_t smmu_tables = 0, smmu_l3_batches = 0, smmu_tlb_syncs = 0, smmu_tlb_fails = 0;
-	uint64_t smmu_pages_mapped = 0;
+	uint64_t smmu_pages_mapped = 0, dma_pool_hits = 0;
 	uint32_t mc0_kbps = 0, cmdq_bp = 0, msgq_drops = 0, reaped = 0;
 	bool fw = false, hw = false, rpmh_act = false;
 	int last_err = 0;
@@ -570,6 +595,7 @@ iris_format_stats(char *buf, size_t cap)
 	smmu_pages_mapped = g_iris.smmu_pages_mapped;
 	smmu_tlb_syncs = g_iris.smmu_tlb_syncs;
 	smmu_tlb_fails = g_iris.smmu_tlb_fails;
+	dma_pool_hits = g_iris.dma_pool_hits;
 	mc0_kbps = g_iris.mc0_bw_kbps;
 	cmdq_bp = g_iris.cmdq_backpressure;
 	msgq_drops = g_iris.msgq_drops;
@@ -584,14 +610,15 @@ iris_format_stats(char *buf, size_t cap)
 	iris_lock_release();
 
 	n = snprintf(buf, cap,
-	    "fw=%u hw=%u active=%u enc_sess=%u dec_sess=%u p010_sess=%u enc_frames=%llu dec_frames=%llu p010_enc=%llu p010_dec=%llu faults=%u hangs=%u timeouts=%u oob_drops=%u corrupt_frames=%u smmu_tables=%u smmu_l3_batches=%u smmu_pages_mapped=%llu smmu_tlb_syncs=%u smmu_tlb_fails=%u dma_live=%u rpmh_active=%u mc0_kbps=%u cmdq_bp=%u msgq_drops=%u reaped=%u last_err=%d",
+	    "fw=%u hw=%u active=%u enc_sess=%u dec_sess=%u p010_sess=%u enc_frames=%llu dec_frames=%llu p010_enc=%llu p010_dec=%llu faults=%u hangs=%u timeouts=%u oob_drops=%u corrupt_frames=%u smmu_tables=%u smmu_l3_batches=%u smmu_pages_mapped=%llu smmu_tlb_syncs=%u smmu_tlb_fails=%u dma_live=%u rpmh_active=%u mc0_kbps=%u cmdq_bp=%u msgq_drops=%u reaped=%u last_err=%d dma_pool_hits=%llu",
 	    fw ? 1u : 0u, hw ? 1u : 0u, active, enc_sess, dec_sess, p010_sess,
 	    (unsigned long long)enc_frames, (unsigned long long)dec_frames,
 	    (unsigned long long)p010_enc, (unsigned long long)p010_dec,
 	    faults, hangs, timeouts, oob_drops, corrupt_frames,
 	    smmu_tables, smmu_l3_batches, (unsigned long long)smmu_pages_mapped,
 	    smmu_tlb_syncs, smmu_tlb_fails, dma_live, rpmh_act ? 1u : 0u,
-	    mc0_kbps, cmdq_bp, msgq_drops, reaped, last_err);
+	    mc0_kbps, cmdq_bp, msgq_drops, reaped, last_err,
+	    (unsigned long long)dma_pool_hits);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0;

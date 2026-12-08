@@ -327,34 +327,48 @@ iris_enc_alloc_buffers(struct iris_session *s)
 
 	uint32_t sizes[6];
 	iris_enc_internal_sizes_ex(s->codec_type, s->width, s->height, s->enc_stage, s->is_10bit, sizes);
-	uint64_t total_intern = 0;
-	for (uint32_t i = 0; i < 6u; i++) {
-		total_intern += sizes[i];
+	uint64_t slab_bytes = 0;
+	for (uint32_t i = 0; i < 5u; i++) {
+		slab_bytes += sizes[i];
 	}
-	if (total_intern > IRIS_IOVA_SESSION_STRIDE ||
+	uint64_t total_intern = slab_bytes + sizes[5];
+	uint32_t bs_buf_sz = iris_bitstream_buf_size(s->width, s->height, s->is_10bit);
+	if (slab_bytes == 0 || total_intern > IRIS_IOVA_SESSION_STRIDE ||
 	    (uint64_t)s->raw_frame_size * IRIS_RAW_POOL_COUNT > IRIS_IOVA_RAW_SESSION_STRIDE ||
-	    (uint64_t)IRIS_ENC_BS_BUF_SIZE * IRIS_ENC_BS_POOL_COUNT > IRIS_IOVA_BITSTREAM_STRIDE) {
+	    (uint64_t)bs_buf_sz * IRIS_ENC_BS_POOL_COUNT > IRIS_IOVA_BITSTREAM_STRIDE) {
 		iris_say("enc buffer bounds exceeded slot=%u intern=%llu raw=%u\n",
 		    s->session_id, (unsigned long long)total_intern, s->raw_frame_size);
 		return EOPNOTSUPP;
 	}
 
-	struct iris_dma_buf *bufs[6] = {
+	struct iris_dma_buf *slices[5] = {
 		&s->intern_bin, &s->intern_comv, &s->intern_non_comv,
-		&s->intern_line, &s->intern_persist, &s->intern_dpb
+		&s->intern_line, &s->intern_persist
 	};
 	uint32_t slot = s->session_id - 1u;
 	uint32_t cur = IRIS_IOVA_INTERNAL_BASE + slot * IRIS_IOVA_SESSION_STRIDE;
-	for (uint32_t i = 0; i < 6u; i++) {
-		if (!iris_dma_alloc_map(bufs[i], cur, sizes[i], false)) {
-			return ENOMEM;
-		}
-		cur += bufs[i]->size;
+
+	iris_dma_batch_begin();
+	if (!iris_dma_alloc_map(&s->intern_slab, cur, (uint32_t)slab_bytes, false)) {
+		(void)iris_dma_batch_end();
+		return ENOMEM;
+	}
+	for (uint32_t i = 0; i < 5u; i++) {
+		slices[i]->kva = 0;
+		slices[i]->iova = cur;
+		slices[i]->size = sizes[i];
+		slices[i]->cached = false;
+		cur += sizes[i];
+	}
+	if (!iris_dma_alloc_map(&s->intern_dpb, cur, sizes[5], false)) {
+		(void)iris_dma_batch_end();
+		return ENOMEM;
 	}
 
 	cur = IRIS_IOVA_BITSTREAM_BASE + slot * IRIS_IOVA_BITSTREAM_STRIDE;
 	for (uint32_t i = 0; i < IRIS_ENC_BS_POOL_COUNT; i++) {
-		if (!iris_dma_alloc_map(&s->enc_bs[i], cur, IRIS_ENC_BS_BUF_SIZE, true)) {
+		if (!iris_dma_alloc_map(&s->enc_bs[i], cur, bs_buf_sz, true)) {
+			(void)iris_dma_batch_end();
 			return ENOMEM;
 		}
 		cur += s->enc_bs[i].size;
@@ -365,11 +379,15 @@ iris_enc_alloc_buffers(struct iris_session *s)
 	cur = IRIS_IOVA_RAW_BASE + slot * IRIS_IOVA_RAW_SESSION_STRIDE;
 	for (uint32_t i = 0; i < IRIS_RAW_POOL_COUNT; i++) {
 		if (!iris_dma_alloc_map(&s->raw[i], cur, s->raw_frame_size, true)) {
+			(void)iris_dma_batch_end();
 			return ENOMEM;
 		}
 		cur += s->raw[i].size;
 		s->raw_state[i] = IRIS_BUF_HOST;
 		s->raw_count = i + 1u;
+	}
+	if (!iris_dma_batch_end()) {
+		return EIO;
 	}
 	return 0;
 }
@@ -761,11 +779,23 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 	}
 
 	/* Collect encoded bitstream output (extended budget for 4K 10-bit P010 ~25 MB frames). */
-	uint32_t max_loops = poll ? 8u : iris_4k_p010_timeout_loops(2000u, s->width, s->height, s->is_10bit);
+	uint32_t max_loops = poll ? 8u : iris_4k_p010_timeout_loops(4000u, s->width, s->height, s->is_10bit);
 	for (uint32_t i = 0; i < max_loops; i++) {
-		int received = iris_receive(s, NULL);
-		if (received < 0) {
-			return -received;
+		int received = 0;
+		for (uint32_t burst = 0; burst < 32u; burst++) {
+			if (drain && s->drain_last && s->drain_ack &&
+			    iris_enc_queued_raw_count(s) == 0 && s->enc_out_head == s->enc_out_tail) {
+				received = 0;
+				break;
+			}
+			int r = iris_receive(s, NULL);
+			if (r < 0) {
+				return -r;
+			}
+			received = r;
+			if (r == 0 || s->enc_out_head != s->enc_out_tail) {
+				break;
+			}
 		}
 		int out = iris_enc_take_output(s, req);
 		if (out < 0) {
@@ -810,7 +840,9 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 			req->flags = IRIS_ENC_OUT_NEED_MORE;
 			return 0;
 		}
-		iris_sleep_us(iris_poll_sleep_us(i, 200u));
+		if (received == 0) {
+			iris_sleep_us(iris_poll_sleep_us(i, 100u));
+		}
 	}
 	if (poll) {
 		req->flags = IRIS_ENC_OUT_NEED_MORE;

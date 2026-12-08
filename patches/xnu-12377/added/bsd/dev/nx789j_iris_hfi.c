@@ -431,13 +431,24 @@ iris_send_command(struct iris_session *s, uint32_t type, uint32_t port,
 static bool
 iris_free_session_buffers(struct iris_session *s)
 {
-	struct iris_dma_buf *bufs[] = { &s->bitstream, &s->intern_bin, &s->intern_comv,
-		&s->intern_non_comv, &s->intern_line, &s->intern_persist, &s->intern_dpb };
+	struct iris_dma_buf *bufs[] = { &s->bitstream, &s->intern_slab, &s->intern_bin,
+		&s->intern_comv, &s->intern_non_comv, &s->intern_line, &s->intern_persist,
+		&s->intern_dpb };
 	bool freed = true;
+
+	iris_dma_batch_begin();
 	for (uint32_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) {
 		if (!iris_dma_free_unmap(bufs[i])) {
 			freed = false;
 		}
+	}
+	/* Clear slab sub-slice descriptors (whose kva==0) once slab backing is released. */
+	if (s->intern_slab.kva == 0) {
+		if (s->intern_bin.kva == 0) memset(&s->intern_bin, 0, sizeof(s->intern_bin));
+		if (s->intern_comv.kva == 0) memset(&s->intern_comv, 0, sizeof(s->intern_comv));
+		if (s->intern_non_comv.kva == 0) memset(&s->intern_non_comv, 0, sizeof(s->intern_non_comv));
+		if (s->intern_line.kva == 0) memset(&s->intern_line, 0, sizeof(s->intern_line));
+		if (s->intern_persist.kva == 0) memset(&s->intern_persist, 0, sizeof(s->intern_persist));
 	}
 	for (uint32_t i = 0; i < IRIS_ENC_BS_POOL_COUNT; i++) {
 		if (iris_dma_free_unmap(&s->enc_bs[i])) {
@@ -452,6 +463,9 @@ iris_free_session_buffers(struct iris_session *s)
 		} else {
 			freed = false;
 		}
+	}
+	if (!iris_dma_batch_end()) {
+		freed = false;
 	}
 	return freed;
 }
@@ -722,7 +736,9 @@ iris_dec_start_output(struct iris_session *s)
 
 	uint32_t raw_target = count < IRIS_RAW_POOL_COUNT ? IRIS_RAW_POOL_COUNT : count;
 	uint32_t intern_base = IRIS_IOVA_INTERNAL_BASE + (s->session_id - 1u) * IRIS_IOVA_SESSION_STRIDE;
-	uint32_t new_y_stride = is_10bit ? iris_align(coded_w * 2u, 256u) : iris_align(coded_w, 128u);
+	uint32_t min_y_stride = is_10bit ? iris_align(coded_w * 2u, 256u) : iris_align(coded_w, 128u);
+	uint32_t new_y_stride = iris_dec_choose_aligned_stride(min_y_stride, s->pref_out_stride,
+	    is_10bit ? 256u : 128u);
 	uint32_t new_y_scanlines = iris_align(coded_h, 32u);
 	uint32_t new_uv_stride = new_y_stride;
 	uint32_t new_uv_scanlines = iris_align(coded_h / 2u, 16u);
@@ -732,6 +748,18 @@ iris_dec_start_output(struct iris_session *s)
 	    iris_qc10c_size_wh(coded_w, coded_h) :
 	    iris_qc08c_size_wh(new_y_stride, new_y_scanlines);
 
+	if (new_y_stride != min_y_stride &&
+	    (new_raw_size == 0 || new_dpb_frame == 0 ||
+	     (uint64_t)new_raw_size * raw_target > IRIS_IOVA_RAW_SESSION_STRIDE)) {
+		new_y_stride = min_y_stride;
+		new_uv_stride = min_y_stride;
+		new_raw_size = iris_align(new_y_stride * new_y_scanlines +
+		    new_uv_stride * new_uv_scanlines, (uint32_t)PAGE_SIZE);
+		new_dpb_frame = is_10bit ?
+		    iris_qc10c_size_wh(coded_w, coded_h) :
+		    iris_qc08c_size_wh(new_y_stride, new_y_scanlines);
+	}
+
 	if (new_raw_size == 0 || new_dpb_frame == 0 ||
 	    (uint64_t)new_raw_size * raw_target > IRIS_IOVA_RAW_SESSION_STRIDE) {
 		iris_say("dec psc raw bounds sid=%u coded=%ux%u 10bit=%u raw_sz=%u cnt=%u\n",
@@ -740,16 +768,21 @@ iris_dec_start_output(struct iris_session *s)
 		return EOPNOTSUPP;
 	}
 
-	bool reconfig_raw = is_10bit ||
+	uint32_t dpb_iova = s->intern_dpb.iova ? s->intern_dpb.iova : s->dpb_iova_base;
+	bool need_dpb_alloc = (s->intern_dpb.kva == 0);
+	bool raw_geom_changed = is_10bit ||
 	    new_y_stride != s->y_stride || new_y_scanlines != s->y_scanlines ||
 	    new_uv_stride != s->uv_stride || new_uv_scanlines != s->uv_scanlines ||
-	    new_raw_size != s->raw_frame_size || new_dpb_frame != s->dpb_frame_size;
+	    new_raw_size != s->raw_frame_size;
+	bool dpb_geom_changed = need_dpb_alloc || raw_geom_changed ||
+	    new_dpb_frame != s->dpb_frame_size;
 
-	if (reconfig_raw) {
-		uint32_t dpb_cnt = raw_target > IRIS_DPB_POOL_COUNT ? raw_target : IRIS_DPB_POOL_COUNT;
+	iris_dma_batch_begin();
+	if (dpb_geom_changed) {
+		uint32_t dpb_cnt = count;
 		uint64_t dpb_bytes = (uint64_t)new_dpb_frame * dpb_cnt;
-		uint32_t dpb_iova = s->intern_dpb.iova;
 		if (dpb_bytes > IRIS_IOVA_SESSION_STRIDE || dpb_iova < intern_base) {
+			(void)iris_dma_batch_end();
 			iris_say("dec psc dpb bounds sid=%u dpb_bytes=%llu iova=0x%x\n",
 			    s->wire_session_id, (unsigned long long)dpb_bytes, dpb_iova);
 			s->psc_rejected = true;
@@ -757,41 +790,61 @@ iris_dec_start_output(struct iris_session *s)
 		}
 		uint32_t dpb_sz = iris_align((uint32_t)dpb_bytes, 65536u);
 		if ((uint64_t)(dpb_iova - intern_base) + dpb_sz > IRIS_IOVA_SESSION_STRIDE) {
+			(void)iris_dma_batch_end();
 			iris_say("dec psc dpb iova overflow sid=%u off=0x%x sz=0x%x\n",
 			    s->wire_session_id, dpb_iova - intern_base, dpb_sz);
 			s->psc_rejected = true;
 			return EOPNOTSUPP;
 		}
-		if (!iris_dma_free_unmap(&s->intern_dpb)) return EIO;
-		for (uint32_t i = 0; i < s->raw_count; i++) {
-			if (!iris_dma_free_unmap(&s->raw[i])) return EIO;
-			s->raw_state[i] = IRIS_BUF_HOST;
+		if (!iris_dma_free_unmap(&s->intern_dpb)) {
+			(void)iris_dma_batch_end();
+			return EIO;
 		}
-		s->raw_count = 0;
-		s->y_stride = new_y_stride;
-		s->uv_stride = new_uv_stride;
-		s->y_scanlines = new_y_scanlines;
-		s->uv_scanlines = new_uv_scanlines;
-		s->raw_frame_size = new_raw_size;
+		if (raw_geom_changed) {
+			for (uint32_t i = 0; i < s->raw_count; i++) {
+				if (!iris_dma_free_unmap(&s->raw[i])) {
+					(void)iris_dma_batch_end();
+					return EIO;
+				}
+				s->raw_state[i] = IRIS_BUF_HOST;
+			}
+			s->raw_count = 0;
+			s->y_stride = new_y_stride;
+			s->uv_stride = new_uv_stride;
+			s->y_scanlines = new_y_scanlines;
+			s->uv_scanlines = new_uv_scanlines;
+			s->raw_frame_size = new_raw_size;
+		}
 		s->dpb_frame_size = new_dpb_frame;
 		s->is_10bit = is_10bit;
-		if (!iris_dma_alloc_map(&s->intern_dpb, dpb_iova, dpb_sz, false)) return ENOMEM;
-	} else if (count > IRIS_DPB_POOL_COUNT) {
+		if (!iris_dma_alloc_map(&s->intern_dpb, dpb_iova, dpb_sz, false)) {
+			(void)iris_dma_batch_end();
+			return ENOMEM;
+		}
+	} else if (count > s->intern_dpb.size / s->dpb_frame_size) {
 		uint64_t dpb_bytes = (uint64_t)s->dpb_frame_size * count;
-		uint32_t dpb_iova = s->intern_dpb.iova;
 		if (dpb_bytes > IRIS_IOVA_SESSION_STRIDE || dpb_iova < intern_base) {
+			(void)iris_dma_batch_end();
 			s->psc_rejected = true;
 			return EOPNOTSUPP;
 		}
 		uint32_t dpb_sz = iris_align((uint32_t)dpb_bytes, 65536u);
 		if ((uint64_t)(dpb_iova - intern_base) + dpb_sz > IRIS_IOVA_SESSION_STRIDE) {
+			(void)iris_dma_batch_end();
 			s->psc_rejected = true;
 			return EOPNOTSUPP;
 		}
-		if (!iris_dma_free_unmap(&s->intern_dpb)) return EIO;
-		if (!iris_dma_alloc_map(&s->intern_dpb, dpb_iova, dpb_sz, false)) return ENOMEM;
+		if (!iris_dma_free_unmap(&s->intern_dpb)) {
+			(void)iris_dma_batch_end();
+			return EIO;
+		}
+		if (!iris_dma_alloc_map(&s->intern_dpb, dpb_iova, dpb_sz, false)) {
+			(void)iris_dma_batch_end();
+			return ENOMEM;
+		}
 	}
 	if (s->dpb_frame_size == 0 || count > s->intern_dpb.size / s->dpb_frame_size) {
+		(void)iris_dma_batch_end();
 		s->psc_rejected = true;
 		return EOPNOTSUPP;
 	}
@@ -799,15 +852,22 @@ iris_dec_start_output(struct iris_session *s)
 		uint32_t i = s->raw_count;
 		uint32_t addr = IRIS_IOVA_RAW_BASE + (s->session_id - 1u) * IRIS_IOVA_RAW_SESSION_STRIDE +
 		    i * s->raw_frame_size;
-		if (!iris_dma_alloc_map(&s->raw[i], addr, s->raw_frame_size, true)) return ENOMEM;
+		if (!iris_dma_alloc_map(&s->raw[i], addr, s->raw_frame_size, true)) {
+			(void)iris_dma_batch_end();
+			return ENOMEM;
+		}
 		s->raw_count++;
+	}
+	if (!iris_dma_batch_end()) {
+		return EIO;
 	}
 	s->dec_out_head = 0;
 	s->dec_out_tail = 0;
 	iris_say("dec psc ok sid=%u codec=%u coded=%ux%u disp=%ux%u 10bit=%u min=%u y=%ux%u\n",
 	    s->wire_session_id, s->codec_type, coded_w, coded_h, s->width, s->height,
 	    s->is_10bit ? 1u : 0u, count, s->y_stride, s->y_scanlines);
-	if (iris_is_4k_p010(s->width, s->height, s->is_10bit) &&
+	if ((iris_is_4k_p010(s->width, s->height, s->is_10bit) ||
+	     iris_dec_post_psc_needs_high_bw(s->width, s->height, s->is_10bit)) &&
 	    g_iris.target_mc0_bw_kbps < (uint32_t)IRIS_BCM_MC0_BW_HIGH_KBPS) {
 		g_iris.target_mc0_bw_kbps = (uint32_t)IRIS_BCM_MC0_BW_HIGH_KBPS;
 		iris_hw_set_rpmh_active(true);
@@ -1175,9 +1235,12 @@ iris_wait_reply(struct iris_session *s, uint32_t type, uint32_t id, uint32_t por
 	struct iris_reply_wait wait = { s->wire_session_id, type, id, port, false };
 	for (uint32_t i = 0; i < timeout_ms * 4u; i++) {
 		if (s->error != 0) return s->error;
-		int received = iris_receive(s, &wait);
-		if (received < 0) return -received;
-		if (wait.done) return 0;
+		for (uint32_t burst = 0; burst < 32u; burst++) {
+			int received = iris_receive(s, &wait);
+			if (received < 0) return -received;
+			if (wait.done) return 0;
+			if (received == 0) break;
+		}
 		iris_sleep_us(iris_poll_sleep_us(i, 250u));
 	}
 	g_iris.timeout_count++;
@@ -1216,28 +1279,56 @@ iris_hfi_dec_session_open(struct iris_session *s)
 	uint32_t alloc_h = iris_align(s->height, ctu);
 	uint32_t sizes[6];
 	iris_dec_internal_sizes(s, alloc_w, alloc_h, sizes);
-	uint64_t total = 0;
-	for (uint32_t i = 0; i < 6u; i++) total += sizes[i];
-	if (total > IRIS_IOVA_SESSION_STRIDE ||
+	uint64_t slab_bytes = 0;
+	for (uint32_t i = 0; i < 5u; i++) slab_bytes += sizes[i];
+	uint64_t total = slab_bytes + sizes[5];
+	if (slab_bytes == 0 || total > IRIS_IOVA_SESSION_STRIDE ||
 	    (uint64_t)s->raw_frame_size * IRIS_RAW_POOL_COUNT > IRIS_IOVA_RAW_SESSION_STRIDE) {
 		return EOPNOTSUPP;
 	}
 
-	struct iris_dma_buf *bufs[6] = { &s->intern_bin, &s->intern_comv, &s->intern_non_comv,
-		&s->intern_line, &s->intern_persist, &s->intern_dpb };
+	/*
+	 * Wave 22: pack BIN/COMV/NON_COMV/LINE/PERSIST into 1 contiguous SMMU-mapped slab and
+	 * defer giant DPB + RAW allocation until PSC reports exact bit depth, CTU size, min_count,
+	 * and preferred aligned stride. For H.264 (always 8-bit 16-MB), pre-allocate RAW[0] in the
+	 * same OPEN batch so standard-stride PSC reuses it in place with zero extra SMMU churn;
+	 * for HEVC (bit depth 8b/10b and 32/64-CTU unknown pre-PSC), keep RAW[0..N-1] fully lazy
+	 * to prevent evicting pooled 10-bit/aligned RAW[0] mappings on repeat sessions.
+	 */
+	struct iris_dma_buf *slices[5] = { &s->intern_bin, &s->intern_comv, &s->intern_non_comv,
+		&s->intern_line, &s->intern_persist };
 	uint32_t slot = s->session_id - 1u;
 	uint32_t cur = IRIS_IOVA_INTERNAL_BASE + slot * IRIS_IOVA_SESSION_STRIDE;
-	for (uint32_t i = 0; i < 6u; i++) {
-		if (!iris_dma_alloc_map(bufs[i], cur, sizes[i], false)) return ENOMEM;
-		cur += bufs[i]->size;
-	}
+	uint32_t bs_sz = iris_bitstream_buf_size(s->width, s->height, false);
 	uint32_t bs = IRIS_IOVA_BITSTREAM_BASE + slot * IRIS_IOVA_BITSTREAM_STRIDE;
-	if (!iris_dma_alloc_map(&s->bitstream, bs, IRIS_MAX_BITSTREAM_BYTES, true)) return ENOMEM;
-	cur = IRIS_IOVA_RAW_BASE + slot * IRIS_IOVA_RAW_SESSION_STRIDE;
-	for (uint32_t i = 0; i < IRIS_RAW_POOL_COUNT; i++) {
-		if (!iris_dma_alloc_map(&s->raw[i], cur, s->raw_frame_size, true)) return ENOMEM;
-		cur += s->raw[i].size;
-		s->raw_count = i + 1u;
+
+	iris_dma_batch_begin();
+	if (!iris_dma_alloc_map(&s->intern_slab, cur, (uint32_t)slab_bytes, false)) {
+		(void)iris_dma_batch_end();
+		return ENOMEM;
+	}
+	for (uint32_t i = 0; i < 5u; i++) {
+		slices[i]->kva = 0;
+		slices[i]->iova = cur;
+		slices[i]->size = sizes[i];
+		slices[i]->cached = false;
+		cur += sizes[i];
+	}
+	s->dpb_iova_base = cur;
+	if (!iris_dma_alloc_map(&s->bitstream, bs, bs_sz, true)) {
+		(void)iris_dma_batch_end();
+		return ENOMEM;
+	}
+	if (s->codec_type == IRIS_CODEC_H264) {
+		uint32_t raw0 = IRIS_IOVA_RAW_BASE + slot * IRIS_IOVA_RAW_SESSION_STRIDE;
+		if (!iris_dma_alloc_map(&s->raw[0], raw0, s->raw_frame_size, true)) {
+			(void)iris_dma_batch_end();
+			return ENOMEM;
+		}
+		s->raw_count = 1u;
+	}
+	if (!iris_dma_batch_end()) {
+		return EIO;
 	}
 
 	struct iris_pkt_buf b;
@@ -1278,13 +1369,17 @@ static int
 iris_copy_decoded_nv12(struct iris_session *s, uint32_t raw_idx, struct iris_decode_frame *req)
 {
 	const struct iris_dma_buf *rb = &s->raw[raw_idx];
-	iris_cache_clean_inval((const void *)rb->kva, rb->size);
 	uint32_t copy_w = s->width * (s->is_10bit ? 2u : 1u);
 	uint32_t dst_stride = req->out_stride ? req->out_stride : s->y_stride;
 	if (!iris_stride_valid(dst_stride, s->width, s->is_10bit)) return EINVAL;
+	uint32_t uv_rows = (s->height + 1u) / 2u;
+	size_t active_span = (size_t)s->y_stride * s->y_scanlines + (size_t)s->uv_stride * uv_rows;
+	if (active_span > rb->size) {
+		active_span = rb->size;
+	}
+	iris_cache_clean_inval((const void *)rb->kva, active_span);
 	const uint8_t *src_y = (const uint8_t *)rb->kva;
 	const uint8_t *src_uv = src_y + (size_t)s->y_stride * s->y_scanlines;
-	uint32_t uv_rows = (s->height + 1u) / 2u;
 	if (req->out_user_y != 0) {
 		if (dst_stride == s->y_stride && s->height > 0) {
 			size_t span = (size_t)(s->height - 1u) * dst_stride + copy_w;
@@ -1422,11 +1517,24 @@ iris_dec_finish_drain(struct iris_session *s)
 static int
 iris_dec_collect_output(struct iris_session *s, struct iris_decode_frame *req, bool drain, bool poll)
 {
-	uint32_t loops = poll ? 4u : iris_4k_p010_timeout_loops(1200u, s->width, s->height, s->is_10bit);
+	uint32_t loops = poll ? 4u : iris_4k_p010_timeout_loops(3000u, s->width, s->height, s->is_10bit);
 	uint64_t t0 = iris_now_us();
 	for (uint32_t i = 0; i < loops; i++) {
-		int received = iris_receive(s, NULL);
-		if (received < 0) return -received;
+		bool drained_empty = false;
+		for (uint32_t burst = 0; burst < 32u; burst++) {
+			if (drain && s->drain_ack && s->drain_last && !s->input_queued) {
+				break;
+			}
+			int received = iris_receive(s, NULL);
+			if (received < 0) return -received;
+			if (received == 0) {
+				drained_empty = true;
+				break;
+			}
+			if ((drain || poll || !s->input_queued) && iris_dec_has_ready_output(s)) {
+				break;
+			}
+		}
 		int out = (drain || poll || !s->input_queued) ? iris_dec_take_output(s, req) : 0;
 		if (out < 0) return -out;
 		if (out > 0 && req != NULL) return 0;
@@ -1438,12 +1546,14 @@ iris_dec_collect_output(struct iris_session *s, struct iris_decode_frame *req, b
 		}
 		uint64_t now = iris_now_us();
 		uint64_t elapsed_us = (now >= t0) ? (now - t0) : 0ULL;
-		if (!drain && !poll && !s->input_queued && elapsed_us >= 6000ULL && received == 0) {
+		if (!drain && !poll && !s->input_queued && elapsed_us >= 6000ULL && drained_empty) {
 			if (req != NULL) req->flags = IRIS_FRAME_NEED_MORE;
 			return 0;
 		}
-		if (poll && received == 0) return 0;
-		iris_sleep_us(iris_poll_sleep_us(i, 250u));
+		if (poll && drained_empty) return 0;
+		if (drained_empty) {
+			iris_sleep_us(iris_poll_sleep_us(i, 100u));
+		}
 	}
 	if (poll && !drain) return 0;
 	g_iris.timeout_count++;
@@ -1467,6 +1577,9 @@ iris_hfi_decode_frame(struct iris_session *s, struct iris_decode_frame *req)
 		     !iris_stride_valid(req->out_stride, s->width, s->is_10bit))) {
 			return EINVAL;
 		}
+		if ((s->started_ports & (1u << HFI_PORT_RAW)) == 0u) {
+			s->pref_out_stride = req->out_stride;
+		}
 	}
 	uint64_t t0 = iris_now_us();
 	if (drain) {
@@ -1476,6 +1589,12 @@ iris_hfi_decode_frame(struct iris_session *s, struct iris_decode_frame *req)
 		if (s->input_queued || s->draining) return EBUSY;
 		if (req->input_len == 0 || req->input_len > IRIS_MAX_BITSTREAM_BYTES - 512u ||
 		    req->input_user_addr == 0) return EINVAL;
+		if (s->bitstream.size < 512u || req->input_len > s->bitstream.size - 512u) {
+			uint32_t bs_iova = s->bitstream.iova ? s->bitstream.iova :
+			    (IRIS_IOVA_BITSTREAM_BASE + (s->session_id - 1u) * IRIS_IOVA_BITSTREAM_STRIDE);
+			if (!iris_dma_free_unmap(&s->bitstream)) return EIO;
+			if (!iris_dma_alloc_map(&s->bitstream, bs_iova, IRIS_MAX_BITSTREAM_BYTES, true)) return ENOMEM;
+		}
 		int err = copyin((user_addr_t)req->input_user_addr, (void *)s->bitstream.kva, req->input_len);
 		if (err != 0) return err;
 		uint32_t bytes = iris_align(req->input_len, 256u);
@@ -1515,13 +1634,25 @@ iris_hfi_session_flush(struct iris_session *s)
 			s->drain_last = false;
 		}
 		for (uint32_t i = 0; i < 2000u; i++) {
-			int r = iris_receive(s, NULL);
-			if (r < 0) return -r;
+			bool drained_empty = false;
+			for (uint32_t burst = 0; burst < 32u; burst++) {
+				if (s->drain_ack && s->drain_last && iris_enc_queued_raw_count(s) == 0) {
+					break;
+				}
+				int r = iris_receive(s, NULL);
+				if (r < 0) return -r;
+				if (r == 0) {
+					drained_empty = true;
+					break;
+				}
+			}
 			(void)iris_enc_take_output(s, NULL);
 			if (s->drain_ack && s->drain_last && iris_enc_queued_raw_count(s) == 0) {
 				return iris_enc_finish_drain(s);
 			}
-			iris_sleep_us(iris_poll_sleep_us(i, 250u));
+			if (drained_empty) {
+				iris_sleep_us(iris_poll_sleep_us(i, 250u));
+			}
 		}
 		g_iris.timeout_count++;
 		return ETIMEDOUT;

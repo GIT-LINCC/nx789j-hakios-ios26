@@ -198,7 +198,12 @@ static size_t
 iris_find_start_code(const uint8_t *buf, size_t len, size_t pos, size_t *out_sc_len)
 {
 	while (pos + 3u <= len) {
-		if (buf[pos] == 0x00 && buf[pos + 1u] == 0x00) {
+		const uint8_t *z = (const uint8_t *)memchr(buf + pos, 0x00, len - pos - 2u);
+		if (z == NULL) {
+			break;
+		}
+		pos = (size_t)(z - buf);
+		if (buf[pos + 1u] == 0x00) {
 			if (buf[pos + 2u] == 0x01) {
 				*out_sc_len = 3u;
 				return pos;
@@ -778,15 +783,22 @@ iris_enc_pending_pop(struct iris_vt_encoder *enc, uint64_t tag, struct iris_enc_
 	return false;
 }
 
+static uint32_t
+iris_enc_pending_count(const struct iris_vt_encoder *enc)
+{
+	uint32_t n = 0u;
+	for (uint32_t i = 0; i < IRIS_VT_ENC_PENDING_MAX; i++) {
+		if (enc->pending[i].in_use) {
+			n++;
+		}
+	}
+	return n;
+}
+
 static bool
 iris_enc_pending_any(const struct iris_vt_encoder *enc)
 {
-	for (uint32_t i = 0; i < IRIS_VT_ENC_PENDING_MAX; i++) {
-		if (enc->pending[i].in_use) {
-			return true;
-		}
-	}
-	return false;
+	return iris_enc_pending_count(enc) > 0u;
 }
 
 static uint32_t
@@ -2254,13 +2266,22 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 		return kVTVideoEncoderMalfunctionErr;
 	}
 
+	bool emitted = false;
 	if ((ef.flags & IRIS_ENC_OUT_ENCODED) != 0 && ef.out_len > 0) {
 		status = iris_enc_emit_output_locked(enc, &ef);
+		emitted = true;
 	} else if (info_flags_out != NULL) {
 		*info_flags_out |= kVTEncodeInfo_Asynchronous;
 	}
-	/* Poll any extra ready bitstream packets (e.g. 4K60 P010 bursts when HW flushed multiple) */
-	for (uint32_t p = 0; p < 8u && status == noErr && !enc->invalidated &&
+	/*
+	 * Wave 22: only poll extra bitstream packets when a frame was emitted AND either >1
+	 * pending frames remain (burst) or the current frame returned synchronously ahead of
+	 * an older pending slot. Eliminates 1 wasted POLL ioctl per steady-state Stage-2 frame.
+	 */
+	uint32_t pending_rem = iris_enc_pending_count(enc);
+	bool run_extra_poll = emitted &&
+	    (pending_rem > 1u || (pending_rem == 1u && ef.out_tag == tag));
+	for (uint32_t p = 0; run_extra_poll && p < 8u && status == noErr && !enc->invalidated &&
 	    enc->hw_opened && enc->fd >= 0 && enc->session_id != 0 && iris_enc_pending_any(enc); p++) {
 		struct iris_encode_frame pf_req;
 		memset(&pf_req, 0, sizeof(pf_req));
