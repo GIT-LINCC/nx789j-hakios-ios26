@@ -3251,6 +3251,35 @@ dada_gpu_inline_preempt_spin_us(uint32_t submit_ring_idx, uint32_t pstate, uint3
 	return cfg_spin_us > DADA_PREEMPT_INLINE_R0_MAX_US ? DADA_PREEMPT_INLINE_R0_MAX_US : cfg_spin_us;
 }
 
+#define DADA_PREEMPT_INLINE_HEAVY_US     110u           /* heavy GMEM CP switches (137-167 us on A830) skip inline spin */
+#define DADA_PREEMPT_INLINE_ADAPT_MAX_US 90u            /* cap adaptive inline spin for fast/light CP switches (<=90 us) */
+
+/* Pure-integer adaptive inline Ring-0 preemption spin budget (host-testable, FP_ARITH=0):
+ * uses real-silicon gpu_last_switch_us (v58-wave21 measured 137-167 us A830 GMEM CP switches):
+ * - prev_switch_us > 110 us: returns 0 immediately (zero wasted 35 us spin under preempt_lock;
+ *   hands off at once to priority-86 preempt_thread).
+ * - 1..90 us (fast light switch): adapts up to min(prev_switch_us + 10, 90, cfg_spin_us) to catch
+ *   fast switches inline without cross-core wakeup jitter.
+ * - 0 (cold/unknown) or 91..110 us: bounded probe min(cfg_spin_us, 35 us). */
+static inline uint32_t
+dada_gpu_inline_preempt_spin_us_ex(uint32_t submit_ring_idx, uint32_t pstate, uint32_t cur_r,
+    uint32_t next_r, uint32_t cfg_spin_us, uint32_t prev_switch_us, bool panel_dark)
+{
+	uint32_t base = dada_gpu_inline_preempt_spin_us(submit_ring_idx, pstate, cur_r, next_r,
+	    cfg_spin_us, panel_dark);
+	if (base == 0u || prev_switch_us > DADA_PREEMPT_INLINE_HEAVY_US) {
+		return 0u;
+	}
+	if (prev_switch_us >= 1u && prev_switch_us <= DADA_PREEMPT_INLINE_ADAPT_MAX_US) {
+		uint32_t want = prev_switch_us + 10u;
+		if (want > DADA_PREEMPT_INLINE_ADAPT_MAX_US) {
+			want = DADA_PREEMPT_INLINE_ADAPT_MAX_US;
+		}
+		return want > cfg_spin_us ? cfg_spin_us : want;
+	}
+	return base;
+}
+
 /* Complete an in-flight CP context switch once SWITCH_STOP clears (preempt_lock held); returns switch duration in us. */
 static uint32_t
 preempt_complete_locked(uint64_t now)
@@ -4267,8 +4296,8 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	}
 	preempt_trigger();
 	{
-		uint32_t inline_spin = dada_gpu_inline_preempt_spin_us(r, preempt_state, cur_ring, next_ring,
-		    gpu_preempt_spin_us, panel_dark);
+		uint32_t inline_spin = dada_gpu_inline_preempt_spin_us_ex(r, preempt_state, cur_ring, next_ring,
+		    gpu_preempt_spin_us, __atomic_load_n(&gpu_last_switch_us, __ATOMIC_RELAXED), panel_dark);
 		if (inline_spin != 0u) {
 			uint64_t t0 = mach_absolute_time(), lim = 0;
 			uint32_t cntl = G(G8_CP_CONTEXT_SWITCH_CNTL);

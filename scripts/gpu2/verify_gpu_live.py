@@ -1000,7 +1000,9 @@ def verify_gpu_live(
     _chk("gpu_prime_zero_inventory_failures", inv_ok, " ".join(inv_detail_parts))
 
     # 4. GMEM / SYSMEM render mode ratio gate
+    rm_telemetry_scope = "missing"
     if telem["rm_present"] and telem["total_passes"] >= 10:
+        rm_telemetry_scope = "inline"
         ratio = float(telem["gmem_ratio_pct"] or 0.0)
         _chk(
             "turnip_gmem_ratio_healthy",
@@ -1009,17 +1011,27 @@ def verify_gpu_live(
             f"sys_auto={telem['sys_auto_passes']} sys_other={telem['sys_other_passes']} rmb={telem['rmb_reasons']}",
         )
     elif telem["rm_present"]:
+        rm_telemetry_scope = "inline"
         _chk(
             "turnip_gmem_ratio_healthy",
             True,
             f"low_sample_count total_passes={telem['total_passes']} gmem={telem['gmem_passes']}",
         )
     elif allow_missing_rm_on_live_com7 and sysctls["present"]:
-        warnings.append("live_com7_rm_on_com6_console_only")
+        rm_telemetry_scope = "com6_console_only"
+        live_gpu_active = (
+            sysctls.get("ready") in (None, 1)
+            and sysctls.get("kernel_gpu_faults", 0) == 0
+            and ((sysctls.get("busy_us") or 0) > 0 or (sysctls.get("submits_total") or 0) > 0)
+        )
+        if not live_gpu_active:
+            warnings.append("live_com7_rm_on_com6_console_only_idle")
         _chk(
             "turnip_gmem_ratio_healthy",
             True,
-            "live_com7_console_only (RM telemetry streamed on COM6; hw.nx789j_gpu_stats active)",
+            "live_com7_console_only (RM telemetry streamed on COM6; hw.nx789j_gpu_stats active)"
+            if live_gpu_active
+            else "live_com7_console_only_idle (RM telemetry on COM6; hw.nx789j_gpu_stats shows zero activity)",
         )
     else:
         _chk("turnip_gmem_ratio_healthy", False, "missing RM gmem/sys telemetry row")
@@ -1231,6 +1243,7 @@ def verify_gpu_live(
         "observed_runtime_id": observed_rid,
         "nmb_runtime_id": observed_rid or "",
         "prime_inventory_failed": inv_failed_cnt,
+        "rm_telemetry_scope": rm_telemetry_scope,
         "gmem_pct": telem.get("gmem_ratio_pct"),
         "commit_to_complete_mean_us": telem["c2c"]["mean_us"] if telem.get("c2c") else None,
         "commit_to_complete_max_ms": telem["c2c"]["max_ms"] if telem.get("c2c") else None,

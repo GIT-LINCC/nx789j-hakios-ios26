@@ -198,7 +198,9 @@ OSDefineMetaClassAndStructors(MiniIOSurface, OSObject);
  * out, or by whoever asks for the memory if that comes first.
  */
 #define SURFACE_KEEP_FROM       (4u << 20)      /* bytes: smaller ones are not worth it */
-#define SURFACE_KEPT            4
+#define SURFACE_KEPT            8
+#define SURFACE_KEPT_BRIGHT_MAX (112u << 20)    /* bright-screen budget: 120 Hz swapchain + camera NV12/P010 coexist */
+#define SURFACE_KEPT_DARK_MAX   (32u << 20)     /* dark-screen budget: cap standby wired footprint */
 #define SURFACE_CLEAR_MS        12              /* kept memory is cleared asynchronously after idle gap (surf_clear_ms) */
 #define SURFACE_CLEAR_CHUNK     (1u << 20)      /* 1 MiB L2-friendly zero+writeback slices */
 
@@ -211,10 +213,74 @@ static struct {
 static uint32_t         gSurfacesNotKept[2];    /* memory not kept: somebody else had it too; it put out a piece kept longer */
 static IOLock *         gSurfaceKeptLock;
 static thread_call_t    gSurfaceClearing;
+static bool             gSurfaceClearArmed;     /* dedup thread_call_enter_delayed under 120 Hz + camera bursts */
+static bool             gSurfaceClearArmedDark; /* true if current armed timer used 500 ms dark delay */
 static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 /* boot-arg surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
 static TUNABLE(uint32_t, gSurfaceClearMs, "surf_clear_ms", SURFACE_CLEAR_MS);
+
+/* Pure-integer 8-slot kept-surface placement & anti-thrash victim selector (host-testable, FP_ARITH=0):
+ * allows 120 Hz full-screen BGRA swapchain surfaces (~14 MB) and concurrent camera NV12/P010/RAW
+ * buffers (~12-24 MB) to coexist without evicting each other while respecting bright/dark byte budgets.
+ * Returns slot index [0..slot_count-1], or -1 if incoming_bytes exceeds budget_bytes or all slots are busy. */
+static inline int
+minisurf_kept_pick_slot(const uint64_t * slot_bytes, const uint64_t * slot_since, const bool * slot_busy,
+    uint32_t slot_count, uint64_t incoming_bytes, uint64_t budget_bytes, bool * out_evict)
+{
+	if (out_evict != NULL) {
+		*out_evict = false;
+	}
+	if (slot_bytes == NULL || slot_since == NULL || slot_busy == NULL || slot_count == 0u ||
+	    incoming_bytes == 0ull || incoming_bytes > budget_bytes) {
+		return -1;
+	}
+	uint64_t total = 0;
+	int empty = -1;
+	uint32_t same_count = 0;
+	int oldest_same = -1;
+	int oldest_any = -1;
+
+	for (uint32_t i = 0; i < slot_count; i++) {
+		if (slot_bytes[i] == 0ull) {
+			if (empty < 0) {
+				empty = (int) i;
+			}
+			continue;
+		}
+		total += slot_bytes[i];
+		if (slot_bytes[i] == incoming_bytes) {
+			same_count++;
+		}
+		if (!slot_busy[i]) {
+			if (slot_bytes[i] == incoming_bytes &&
+			    (oldest_same < 0 || slot_since[i] < slot_since[oldest_same])) {
+				oldest_same = (int) i;
+			}
+			if (oldest_any < 0 || slot_since[i] < slot_since[oldest_any]) {
+				oldest_any = (int) i;
+			}
+		}
+	}
+	/* If an empty slot fits within budget and this size class doesn't already monopolize >= 4 slots, use it. */
+	if (empty >= 0 && total + incoming_bytes <= budget_bytes && same_count < 4u) {
+		return empty;
+	}
+	/* Prefer evicting the oldest same-size slot when >= 3 slots of this size already exist (prevents camera/UI thrash). */
+	if (oldest_same >= 0 && (same_count >= 3u || total + incoming_bytes > budget_bytes)) {
+		if (out_evict != NULL) {
+			*out_evict = true;
+		}
+		return oldest_same;
+	}
+	if (oldest_any >= 0) {
+		if (out_evict != NULL) {
+			*out_evict = true;
+		}
+		return oldest_any;
+	}
+	return -1;
+}
 
 /*
  * dada: zeroes the processor wrote are in its cache, dirty, until they are written back: the GPU then draws into the memory
@@ -264,6 +330,8 @@ MiniIOSurfaceClearKept(void)
 		return;
 	}
 	IOLockLock(gSurfaceKeptLock);
+	gSurfaceClearArmed = false;
+	gSurfaceClearArmedDark = false;
 	for (unsigned i = 0; i < SURFACE_KEPT; i++) {
 		IOBufferMemoryDescriptor * memory = gSurfaceKept[i].memory;
 
@@ -358,43 +426,77 @@ extern "C" bool hakios_dada_panel_is_off(void) __attribute__((weak));
 static void
 surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 {
-	IOBufferMemoryDescriptor * evicted = NULL;
+	IOBufferMemoryDescriptor * evicted[SURFACE_KEPT];
+	uint32_t evCount = 0;
+	vm_size_t cap = memory->getCapacity();
 
-	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() != 1) {
+	if (cap >= SURFACE_KEEP_FROM && memory->getRetainCount() != 1) {
 		OSIncrementAtomic(&gSurfacesNotKept[0]);
 	}
-	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() == 1 && gSurfaceKeptLock != NULL) {
-		int oldest = -1;
+	if (cap >= SURFACE_KEEP_FROM && memory->getRetainCount() == 1 && gSurfaceKeptLock != NULL) {
+		bool panelDark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+		uint64_t budget = panelDark ? SURFACE_KEPT_DARK_MAX : SURFACE_KEPT_BRIGHT_MAX;
+		bool needSchedule = false;
 
 		IOLockLock(gSurfaceKeptLock);
-		for (unsigned i = 0; i < SURFACE_KEPT && memory != NULL; i++) {
-			if (gSurfaceKept[i].memory == NULL) {
-				gSurfaceKept[i].memory = memory;
-				gSurfaceKept[i].clear = gSurfaceKept[i].busy = false;
-				gSurfaceKept[i].since = mach_absolute_time();
-				memory = NULL;
-			} else if (!gSurfaceKept[i].busy && (oldest < 0 || gSurfaceKept[i].since < gSurfaceKept[oldest].since)) {
-				oldest = (int) i;
+		uint64_t slotBytes[SURFACE_KEPT], slotSince[SURFACE_KEPT];
+		bool slotBusy[SURFACE_KEPT];
+		for (unsigned i = 0; i < SURFACE_KEPT; i++) {
+			slotBytes[i] = gSurfaceKept[i].memory != NULL ? (uint64_t) gSurfaceKept[i].memory->getCapacity() : 0ull;
+			slotSince[i] = gSurfaceKept[i].since;
+			slotBusy[i] = gSurfaceKept[i].busy;
+		}
+		int slot = minisurf_kept_pick_slot(slotBytes, slotSince, slotBusy, SURFACE_KEPT, (uint64_t) cap, budget, NULL);
+		if (slot >= 0) {
+			if (gSurfaceKept[slot].memory != NULL) {
+				evicted[evCount++] = gSurfaceKept[slot].memory;
+				gSurfacesNotKept[1]++;
+			}
+			gSurfaceKept[slot].memory = memory;
+			gSurfaceKept[slot].clear = gSurfaceKept[slot].busy = false;
+			gSurfaceKept[slot].since = mach_absolute_time();
+			memory = NULL;
+		}
+		/* Enforce byte budget strictly (e.g. when transitioning bright -> dark) by trimming oldest non-busy slots. */
+		for (;;) {
+			uint64_t tot = 0;
+			int victim = -1;
+			for (unsigned i = 0; i < SURFACE_KEPT; i++) {
+				if (gSurfaceKept[i].memory == NULL) {
+					continue;
+				}
+				tot += gSurfaceKept[i].memory->getCapacity();
+				if (!gSurfaceKept[i].busy && (int) i != slot &&
+				    (victim < 0 || gSurfaceKept[i].since < gSurfaceKept[victim].since)) {
+					victim = (int) i;
+				}
+			}
+			if (tot <= budget || victim < 0 || evCount >= SURFACE_KEPT) {
+				break;
+			}
+			evicted[evCount++] = gSurfaceKept[victim].memory;
+			gSurfaceKept[victim].memory = NULL;
+			gSurfaceKept[victim].clear = gSurfaceKept[victim].busy = false;
+			gSurfaceKept[victim].since = 0;
+		}
+		if (memory == NULL && gSurfaceClear) {
+			/* Coalesce redundant thread_call_enter_delayed calls under 120 Hz + camera bursts,
+			 * while still rescheduling immediately if transitioning dark->bright (500 ms -> 12 ms). */
+			if (!gSurfaceClearArmed || (gSurfaceClearArmedDark && !panelDark)) {
+				gSurfaceClearArmed = true;
+				gSurfaceClearArmedDark = panelDark;
+				needSchedule = true;
 			}
 		}
-		if (memory != NULL && oldest >= 0) {
-			evicted = gSurfaceKept[oldest].memory;
-			gSurfaceKept[oldest].memory = memory;
-			gSurfaceKept[oldest].clear = gSurfaceKept[oldest].busy = false;
-			gSurfaceKept[oldest].since = mach_absolute_time();
-			memory = NULL;
-			gSurfacesNotKept[1]++;
-		}
 		IOLockUnlock(gSurfaceKeptLock);
-		if (evicted != NULL) {
-			evicted->release();
+		for (uint32_t e = 0; e < evCount; e++) {
+			evicted[e]->release();
 		}
 		if (memory == NULL) {
-			if (gSurfaceClear) {
+			if (needSchedule) {
 				AbsoluteTime deadline;
 				uint32_t delayMs = SURFACE_CLEAR_MS;
 				uint32_t leewayMs = 0u;
-				bool panelDark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
 
 				minisurf_clear_schedule_w22(panelDark, gSurfaceClearMs, SURFACE_CLEAR_MS, &delayMs, &leewayMs);
 				clock_interval_to_deadline(delayMs, kMillisecondScale, &deadline);
@@ -980,6 +1082,19 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	info->sliceCount = dictNumber(props, "IOSurfaceSliceCount", 0);
 	info->protectionOptions = dictNumber(props, "IOSurfaceProtectionOptions", 0);
 
+	struct minisurf_shared * sh = s->shared();
+	sh->seed = 1;
+	sh->valuesSeed = 1;
+	sh->pixelSizeCasting = (uint8_t) dictNumber(props, "IOSurfacePixelSizeCastingAllowed", 1);
+	sh->displayable = 1;
+	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
+	if (OSData * ba = OSDynamicCast(OSData, props->getObject("IOSurfaceBulkAttachments"))) {
+		unsigned int blen = ba->getLength();
+		if (blen > 0 && blen <= sizeof(sh->attachments)) {
+			memcpy(sh->attachments, ba->getBytesNoCopy(), blen);
+		}
+	}
+
 	IOLockLock(gSurfaceLock);
 	uint32_t sid = 0;
 	for (uint32_t tries = 0; tries < MINISURF_TABLE_SIZE - 1; tries++) {
@@ -1002,23 +1117,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	s->holders = 1;
 	info->sid = sid;
 	info->traceID = sid;
+	sh->registryID = 0x100000000ULL + sid;
 	gSurfaceTable[sid] = s;                 /* the table owns the object until the last holder goes */
 	gSurfaceCount++;
 	gSurfaceBytes += alloc;
-
-	struct minisurf_shared * sh = s->shared();
-	sh->registryID = 0x100000000ULL + sid;
-	sh->seed = 1;
-	sh->valuesSeed = 1;
-	sh->pixelSizeCasting = (uint8_t) dictNumber(props, "IOSurfacePixelSizeCastingAllowed", 1);
-	sh->displayable = 1;
-	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
-	if (OSData * ba = OSDynamicCast(OSData, props->getObject("IOSurfaceBulkAttachments"))) {
-		unsigned int blen = ba->getLength();
-		if (blen > 0 && blen <= sizeof(sh->attachments)) {
-			memcpy(sh->attachments, ba->getBytesNoCopy(), blen);
-		}
-	}
 	IOLockUnlock(gSurfaceLock);
 	if (useSplashZc) {
 		static uint32_t splashLogged;
@@ -1067,17 +1169,18 @@ surfaceHold(MiniIOSurface * s)
 	s->holders++;
 }
 
-/* With the lock held. The caller must not touch the surface afterwards. */
-static void
-surfaceUnhold(MiniIOSurface * s)
+/* With gSurfaceLock held: decrement holders and unlink from table if 0; returns non-NULL surface
+ * ONLY when caller MUST call dead->release() strictly AFTER IOLockUnlock(gSurfaceLock). */
+static MiniIOSurface *
+surfaceUnholdDeferred(MiniIOSurface * s)
 {
 	if (--s->holders != 0) {
-		return;
+		return NULL;
 	}
 	gSurfaceTable[s->sid] = NULL;
 	gSurfaceCount--;
 	gSurfaceBytes -= s->info.allocSize;
-	s->release();
+	return s;
 }
 
 MiniIOSurface *
@@ -1126,12 +1229,17 @@ MiniIOSurfaceSetKernelUse(MiniIOSurface * s, int delta)
 void
 MiniIOSurfaceDrop(MiniIOSurface * s)
 {
+	MiniIOSurface * dead;
+
 	if (s == NULL) {
 		return;
 	}
 	IOLockLock(gSurfaceLock);
-	surfaceUnhold(s);
+	dead = surfaceUnholdDeferred(s);
 	IOLockUnlock(gSurfaceLock);
+	if (dead != NULL) {
+		dead->release();
+	}
 }
 
 MiniIOSurface *
@@ -1294,8 +1402,11 @@ class IOSurfaceRootUserClient : public IOUserClient
 	OSArray *                       fEventMaps;     /* the event pages mapped into the task */
 
 	struct minisurf_client_ref * findRef(uint32_t sid, bool detached);
-	struct minisurf_client_ref * addRef(MiniIOSurface * surface);
-	void dropRef(struct minisurf_client_ref * ref);
+	bool createRefMapsUnlocked(MiniIOSurface * surface, IOMemoryMap ** mapOut, IOMemoryMap ** pixelMapOut);
+	struct minisurf_client_ref * attachRefLocked(MiniIOSurface * surface, IOMemoryMap * map, IOMemoryMap * pixelMap);
+	void dropRefDeferred(struct minisurf_client_ref * ref, IOMemoryMap ** mapOut, IOMemoryMap ** pixelMapOut,
+	    MiniIOSurface ** deadOut);
+	void drainAllRefs(void);
 	IOReturn returnSurface(struct minisurf_client_ref * ref, bool known, IOExternalMethodArguments * args);
 	IOReturn returnSurface26(struct minisurf_client_ref * ref, bool known, IOExternalMethodArguments * args);
 
@@ -1391,15 +1502,41 @@ IOSurfaceRootUserClient::start(IOService * provider)
 	return true;
 }
 
+void
+IOSurfaceRootUserClient::drainAllRefs(void)
+{
+	struct {
+		IOMemoryMap *   map;
+		IOMemoryMap *   pixelMap;
+		MiniIOSurface * dead;
+	} batch[16];
+	uint32_t count;
+
+	if (gSurfaceLock == NULL) {
+		return;
+	}
+	do {
+		count = 0;
+		IOLockLock(gSurfaceLock);
+		while (fRefCount != 0 && count < 16u) {
+			dropRefDeferred(&fRefs[fRefCount - 1], &batch[count].map, &batch[count].pixelMap, &batch[count].dead);
+			count++;
+		}
+		IOLockUnlock(gSurfaceLock);
+		/* Release heavy userland VM mappings and wired surfaces strictly OUTSIDE gSurfaceLock. */
+		for (uint32_t i = 0; i < count; i++) {
+			OSSafeReleaseNULL(batch[i].map);
+			OSSafeReleaseNULL(batch[i].pixelMap);
+			OSSafeReleaseNULL(batch[i].dead);
+		}
+	} while (count == 16u);
+}
+
 IOReturn
 IOSurfaceRootUserClient::clientClose(void)
 {
 	forgetEventWaits();
-	IOLockLock(gSurfaceLock);
-	while (fRefCount != 0) {
-		dropRef(&fRefs[fRefCount - 1]);
-	}
-	IOLockUnlock(gSurfaceLock);
+	drainAllRefs();
 	if (!isInactive()) {
 		terminate();
 	}
@@ -1410,13 +1547,7 @@ void
 IOSurfaceRootUserClient::free(void)
 {
 	if (fRefs != NULL) {
-		if (gSurfaceLock != NULL) {
-			IOLockLock(gSurfaceLock);
-			while (fRefCount != 0) {
-				dropRef(&fRefs[fRefCount - 1]);
-			}
-			IOLockUnlock(gSurfaceLock);
-		}
+		drainAllRefs();
 		IODelete(fRefs, struct minisurf_client_ref, fRefCapacity);
 		fRefs = NULL;
 	}
@@ -1425,7 +1556,7 @@ IOSurfaceRootUserClient::free(void)
 	IOUserClient::free();
 }
 
-/* All three with the lock held. */
+/* With gSurfaceLock held. */
 struct minisurf_client_ref *
 IOSurfaceRootUserClient::findRef(uint32_t sid, bool detached)
 {
@@ -1437,11 +1568,42 @@ IOSurfaceRootUserClient::findRef(uint32_t sid, bool detached)
 	return NULL;
 }
 
+/* Strictly OUTSIDE gSurfaceLock (caller holds surface alive via holders>=1): perform heavy task VM mappings
+ * without stalling 120 Hz backboardd or concurrent camera threads on the global surface mutex. */
+bool
+IOSurfaceRootUserClient::createRefMapsUnlocked(MiniIOSurface * surface, IOMemoryMap ** mapOut, IOMemoryMap ** pixelMapOut)
+{
+	IOMemoryMap * map;
+	IOMemoryMap * pixelMap = NULL;
+
+	*mapOut = NULL;
+	*pixelMapOut = NULL;
+	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere);
+	if (map == NULL) {
+		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
+		return false;
+	}
+	if (surface->splashMem != NULL) {
+		pixelMap = surface->splashMem->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+		if (pixelMap == NULL) {
+			map->release();
+			IOLog("MiniIOSurface: cannot map zero-copy splash surface %u (%u bytes) into the client\n",
+			    surface->sid, surface->info.allocSize);
+			return false;
+		}
+	} else if (surface->client != NULL && surface->clientTask != fTask) {
+		pixelMap = surface->client->createMappingInTask(fTask, 0, kIOMapAnywhere);
+	}
+	*mapOut = map;
+	*pixelMapOut = pixelMap;
+	return true;
+}
+
+/* With gSurfaceLock held: attach pre-created task mappings in O(1) without blocking VM operations. */
 struct minisurf_client_ref *
-IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
+IOSurfaceRootUserClient::attachRefLocked(MiniIOSurface * surface, IOMemoryMap * map, IOMemoryMap * pixelMap)
 {
 	struct minisurf_client_ref * ref;
-	IOMemoryMap * map;
 
 	if (fRefCount == fRefCapacity) {
 		uint32_t capacity = fRefCapacity ? fRefCapacity * 2 : 16;
@@ -1457,23 +1619,6 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 		fRefs = refs;
 		fRefCapacity = capacity;
 	}
-	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere);
-	if (map == NULL) {
-		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
-		return NULL;
-	}
-	IOMemoryMap * pixelMap = NULL;
-	if (surface->splashMem != NULL) {
-		pixelMap = surface->splashMem->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-		if (pixelMap == NULL) {
-			map->release();
-			IOLog("MiniIOSurface: cannot map zero-copy splash surface %u (%u bytes) into the client\n",
-			    surface->sid, surface->info.allocSize);
-			return NULL;
-		}
-	} else if (surface->client != NULL && surface->clientTask != fTask) {
-		pixelMap = surface->client->createMappingInTask(fTask, 0, kIOMapAnywhere);
-	}
 	ref = &fRefs[fRefCount++];
 	bzero(ref, sizeof(*ref));
 	ref->surface = surface;
@@ -1483,8 +1628,10 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 	return ref;
 }
 
+/* With gSurfaceLock held: detach ref and extract heavy map/surface pointers for lock-free release after unlock. */
 void
-IOSurfaceRootUserClient::dropRef(struct minisurf_client_ref * ref)
+IOSurfaceRootUserClient::dropRefDeferred(struct minisurf_client_ref * ref, IOMemoryMap ** mapOut,
+    IOMemoryMap ** pixelMapOut, MiniIOSurface ** deadOut)
 {
 	MiniIOSurface * s = ref->surface;
 
@@ -1492,10 +1639,12 @@ IOSurfaceRootUserClient::dropRef(struct minisurf_client_ref * ref)
 		s->useCount[c] -= ref->use[c];
 	}
 	s->shared()->useCount = (uint64_t) s->useCount[1] << 32 | s->useCount[0];
-	OSSafeReleaseNULL(ref->map);
-	OSSafeReleaseNULL(ref->pixelMap);
+	*mapOut = ref->map;
+	*pixelMapOut = ref->pixelMap;
+	ref->map = NULL;
+	ref->pixelMap = NULL;
 	*ref = fRefs[--fRefCount];
-	surfaceUnhold(s);
+	*deadOut = surfaceUnholdDeferred(s);
 }
 
 static uint32_t
@@ -1757,18 +1906,41 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 	}
 
 	uint64_t mapped_at = mach_absolute_time();
-	IOLockLock(gSurfaceLock);
-	ref = addRef(s);
-	ret = ref ? returnSurface(ref, false, args) : kIOReturnNoMemory;
-	if (ref != NULL && ret != kIOReturnSuccess) {
-		dropRef(ref);
+	IOMemoryMap * map = NULL, * pixelMap = NULL;
+	IOMemoryMap * dropMap = NULL, * dropPixelMap = NULL;
+	MiniIOSurface * deadRef = NULL, * deadCreate = NULL;
+	uint32_t allocSize = s->info.allocSize;
+
+	if (createRefMapsUnlocked(s, &map, &pixelMap)) {
+		IOLockLock(gSurfaceLock);
+		ref = attachRefLocked(s, map, pixelMap);
+		if (ref != NULL) {
+			map = pixelMap = NULL;
+			ret = returnSurface(ref, false, args);
+			if (ret != kIOReturnSuccess) {
+				dropRefDeferred(ref, &dropMap, &dropPixelMap, &deadRef);
+			}
+		} else {
+			ret = kIOReturnNoMemory;
+		}
+		deadCreate = surfaceUnholdDeferred(s);  /* release creator's hold; client's own is in ref */
+		IOLockUnlock(gSurfaceLock);
+	} else {
+		ret = kIOReturnNoMemory;
+		IOLockLock(gSurfaceLock);
+		deadCreate = surfaceUnholdDeferred(s);
+		IOLockUnlock(gSurfaceLock);
 	}
-	surfaceUnhold(s);                       /* the creator's hold; the client's own is in the ref */
-	IOLockUnlock(gSurfaceLock);
+	OSSafeReleaseNULL(map);
+	OSSafeReleaseNULL(pixelMap);
+	OSSafeReleaseNULL(dropMap);
+	OSSafeReleaseNULL(dropPixelMap);
+	OSSafeReleaseNULL(deadRef);
+	OSSafeReleaseNULL(deadCreate);
 	mapped_at = mach_absolute_time() - mapped_at;
 	OSAddAtomic64((SInt64) (mach_absolute_time() - began), (SInt64 *) &gSurfaceMaking);
 	OSIncrementAtomic(&gSurfacesMade);
-	if (s->info.allocSize >= SURFACE_KEEP_FROM) {
+	if (allocSize >= SURFACE_KEEP_FROM) {
 		/* the big ones (the window server's of the whole display): where the time to make one goes, every 5 s */
 		static uint64_t since, all, making, mapping;
 		static uint32_t count;
@@ -1811,6 +1983,10 @@ IOSurfaceRootUserClient::methodLookup(IOExternalMethodArguments * args)
 	IOReturn ret = kIOReturnNotFound;
 	uint32_t sid;
 	struct minisurf_client_ref * ref;
+	MiniIOSurface * s = NULL;
+	IOMemoryMap * map = NULL, * pixelMap = NULL;
+	IOMemoryMap * dropMap = NULL, * dropPixelMap = NULL;
+	MiniIOSurface * deadDrop = NULL, * deadHold = NULL;
 
 	if (args->scalarInputCount < 1) {
 		return kIOReturnBadArgument;
@@ -1818,16 +1994,50 @@ IOSurfaceRootUserClient::methodLookup(IOExternalMethodArguments * args)
 	sid = (uint32_t) args->scalarInput[0];
 	IOLockLock(gSurfaceLock);
 	ref = findRef(sid, false);
-	if (ref == NULL && sid != 0 && sid < MINISURF_TABLE_SIZE && gSurfaceTable[sid] != NULL) {
-		ref = addRef(gSurfaceTable[sid]);
-		if (ref == NULL) {
-			ret = kIOReturnNoMemory;
-		}
-	}
 	if (ref != NULL) {
 		ret = returnSurface(ref, false, args);
+		IOLockUnlock(gSurfaceLock);
+		return ret;
+	}
+	if (sid != 0 && sid < MINISURF_TABLE_SIZE && gSurfaceTable[sid] != NULL) {
+		s = gSurfaceTable[sid];
+		surfaceHold(s);
 	}
 	IOLockUnlock(gSurfaceLock);
+	if (s == NULL) {
+		return kIOReturnNotFound;
+	}
+	if (createRefMapsUnlocked(s, &map, &pixelMap)) {
+		IOLockLock(gSurfaceLock);
+		ref = findRef(sid, false);
+		if (ref == NULL) {
+			ref = attachRefLocked(s, map, pixelMap);
+			if (ref != NULL) {
+				map = pixelMap = NULL;
+			}
+		}
+		if (ref != NULL) {
+			ret = returnSurface(ref, false, args);
+			if (ret != kIOReturnSuccess && map == NULL) {
+				dropRefDeferred(ref, &dropMap, &dropPixelMap, &deadDrop);
+			}
+		} else {
+			ret = kIOReturnNoMemory;
+		}
+		deadHold = surfaceUnholdDeferred(s);
+		IOLockUnlock(gSurfaceLock);
+	} else {
+		ret = kIOReturnNoMemory;
+		IOLockLock(gSurfaceLock);
+		deadHold = surfaceUnholdDeferred(s);
+		IOLockUnlock(gSurfaceLock);
+	}
+	OSSafeReleaseNULL(map);
+	OSSafeReleaseNULL(pixelMap);
+	OSSafeReleaseNULL(dropMap);
+	OSSafeReleaseNULL(dropPixelMap);
+	OSSafeReleaseNULL(deadDrop);
+	OSSafeReleaseNULL(deadHold);
 	return ret;
 }
 
@@ -1876,11 +2086,42 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 	IOLockLock(gSurfaceLock);
 	ref = findRef(right->surface->sid, false);
 	known = ref != NULL;
-	if (ref == NULL) {
-		ref = addRef(right->surface);
+	if (known) {
+		ret = returnSurface(ref, true, args);
+		IOLockUnlock(gSurfaceLock);
+	} else {
+		IOLockUnlock(gSurfaceLock);
+		IOMemoryMap * map = NULL, * pixelMap = NULL;
+		IOMemoryMap * dropMap = NULL, * dropPixelMap = NULL;
+		MiniIOSurface * deadDrop = NULL;
+		if (createRefMapsUnlocked(right->surface, &map, &pixelMap)) {
+			IOLockLock(gSurfaceLock);
+			ref = findRef(right->surface->sid, false);
+			known = ref != NULL;
+			if (!known) {
+				ref = attachRefLocked(right->surface, map, pixelMap);
+				if (ref != NULL) {
+					map = pixelMap = NULL;
+				}
+			}
+			if (ref != NULL) {
+				ret = returnSurface(ref, known, args);
+				if (ret != kIOReturnSuccess && !known && map == NULL) {
+					dropRefDeferred(ref, &dropMap, &dropPixelMap, &deadDrop);
+				}
+			} else {
+				ret = kIOReturnNoMemory;
+			}
+			IOLockUnlock(gSurfaceLock);
+			OSSafeReleaseNULL(map);
+			OSSafeReleaseNULL(pixelMap);
+			OSSafeReleaseNULL(dropMap);
+			OSSafeReleaseNULL(dropPixelMap);
+			OSSafeReleaseNULL(deadDrop);
+		} else {
+			ret = kIOReturnNoMemory;
+		}
 	}
-	ret = ref ? returnSurface(ref, known, args) : kIOReturnNoMemory;
-	IOLockUnlock(gSurfaceLock);
 	if (right->surface->traced) {
 		char procname[32] = "?";
 		uint32_t format = right->surface->info.pixelFormat, nonzero = 0, first = 0, middle = 0;
@@ -2828,8 +3069,9 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 			sh->seed++;
 		}
 		seed = sh->seed;
-		surfaceUnhold(s);
+		MiniIOSurface * dead = surfaceUnholdDeferred(s);
 		IOLockUnlock(gSurfaceLock);
+		OSSafeReleaseNULL(dead);
 	}
 	if (seedOut != 0) {
 		copyout(&seed, seedOut, sizeof(seed));
@@ -2872,6 +3114,8 @@ IOSurfaceRootUserClient::trapRelease(void * p1, void * p2, void * p3, void * p4,
 {
 	struct minisurf_client_ref * ref;
 	uint32_t sid = (uint32_t) (uintptr_t) p1;
+	IOMemoryMap * map = NULL, * pixelMap = NULL;
+	MiniIOSurface * dead = NULL;
 
 	IOLockLock(gSurfaceLock);
 	ref = findRef(sid, true);
@@ -2879,9 +3123,13 @@ IOSurfaceRootUserClient::trapRelease(void * p1, void * p2, void * p3, void * p4,
 		ref = findRef(sid, false);
 	}
 	if (ref != NULL) {
-		dropRef(ref);
+		dropRefDeferred(ref, &map, &pixelMap, &dead);
 	}
 	IOLockUnlock(gSurfaceLock);
+	/* Release userland VM mappings & wired backing pages strictly outside gSurfaceLock. */
+	OSSafeReleaseNULL(map);
+	OSSafeReleaseNULL(pixelMap);
+	OSSafeReleaseNULL(dead);
 	return ref ? kIOReturnSuccess : kIOReturnNotFound;
 }
 

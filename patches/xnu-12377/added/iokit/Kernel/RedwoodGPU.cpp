@@ -537,6 +537,29 @@ redwood_dedup_fences(const uint32_t * in_fences, uint32_t in_count, uint32_t * o
 	return out_n;
 }
 
+/* Pure-integer wraparound-safe newest fence selector for a single FIFO ring (host-testable, FP_ARITH=0):
+ * collapses N in-flight Ring-1 surface fences into one newest fence wait, eliminating N-1 redundant
+ * gGPULock unlock/relock cycles during multi-layer 120 Hz + camera composition with no 16-fence cap. */
+static inline uint32_t
+redwood_newest_ring_fence(const uint32_t * fences, uint32_t count)
+{
+	uint32_t newest = 0;
+
+	if (fences == NULL) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t f = fences[i];
+		if (f == 0) {
+			continue;
+		}
+		if (newest == 0 || (int32_t) (f - newest) > 0) {
+			newest = f;
+		}
+	}
+	return newest;
+}
+
 /* Lock-free microsecond wait across multiple fences (strictly outside gGPULock). */
 static bool
 gpuWaitListLockFree(const uint32_t * fences, unsigned count, uint64_t timeout_us)
@@ -3061,38 +3084,28 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
 	 * so hardware preemption cannot read half-rendered tiles or stale surface contents.
 	 */
 	if (gGPURingSyncMs != 0 && !fYields && dada_gpu_rings()) {
-		uint32_t ring1_fences[16];
-		unsigned n_ring1 = 0;
+		uint32_t max_f1 = 0;
 
-		for (uint32_t i = 0; i < request->nr_bos && n_ring1 < 16; i++) {
+		for (uint32_t i = 0; i < request->nr_bos; i++) {
 			struct gpu_buffer * b = buffer(bos[i].handle);
 
 			if (b != NULL && b->surface != NULL) {
 				uint32_t f1 = b->surface->drawnOn[1];
 
 				if (f1 != 0 && !redwood_gpu_done(f1)) {
-					bool dup = false;
-
-					for (unsigned k = 0; k < n_ring1; k++) {
-						if (ring1_fences[k] == f1) {
-							dup = true;
-							break;
-						}
-					}
-					if (!dup) {
-						ring1_fences[n_ring1++] = f1;
-					}
+					uint32_t pair[2] = { max_f1, f1 };
+					max_f1 = redwood_newest_ring_fence(pair, 2u);
 				}
 			}
 		}
-		if (n_ring1 != 0) {
+		if (max_f1 != 0) {
 			uint32_t budgetMs = redwood_ring_sync_budget_ms(gGPURingSyncMs, gGPURingSyncAdapt != 0,
 			    gGPURingSyncTimeoutStreak, &gGPURingSyncSkipLeft);
 
 			gGPURingSyncCleanStreak = 0;
 			if (budgetMs != 0) {
 				uint64_t waited = mach_absolute_time();
-				bool synced = gpuWaitList(ring1_fences, n_ring1, budgetMs);
+				bool synced = gpuWait(max_f1, budgetMs);
 
 				gGPURingSyncWaits++;
 				gGPURingSyncWaited += mach_absolute_time() - waited;

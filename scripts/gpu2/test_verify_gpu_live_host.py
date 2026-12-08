@@ -702,7 +702,8 @@ def test_compare_diff_and_com7_live_fallback() -> None:
         )
         assert r_hw["verdict"] == "PASS", f"Live COM7 console-only mock failed: {r_hw['failures']}"
         assert r_hw["nmb_runtime_id"] == vgl.DEFAULT_EXPECTED_RUNTIME_ID
-        assert "live_com7_rm_on_com6_console_only" in r_hw["warnings"]
+        assert r_hw["rm_telemetry_scope"] == "com6_console_only", r_hw.get("rm_telemetry_scope")
+        assert r_hw["warnings"] == [], f"Active live COM7 should have 0 spurious warnings: {r_hw['warnings']}"
 
         # Cross-repo fleet_dashboard.normalize_subsystem_diff check (when sibling sysopt repo exists)
         fleet_py = Path(r"H:\nx789j-hakios-sysopt\scripts\cam_eval\fleet_dashboard.py")
@@ -1165,8 +1166,76 @@ def test_wave21_inline_preempt_smooth_ramp_and_redwoodgpu_compact_com6() -> None
     print("  [PASS] 16. Wave 21 inline R0 preempt + smooth ramp gates (in_pre/sm_step) + RedwoodGPU compact COM6 (3 lines) PASS")
 
 
+def test_wave22_live_com7_zero_warn_and_v58_w21_replay() -> None:
+    """Wave 22: active live COM7 telemetry produces clean 0-warn PASS (clearing Fleet P2 GPU_WARN),
+    while an unready/zero-activity COM7 capture still surfaces live_com7_rm_on_com6_console_only_idle."""
+    base_snap = vgl._make_snapshot_bundle(wave_tag="G26-v58")
+
+    # 17a. Exact v58-wave21 real-silicon COM7 replay -> verdict=PASS, warnings=[], 18 checks passed
+    def w21_live_com7_mock(cmd: str) -> str:
+        if cmd == vgl.READONLY_SYSCTL_CMD:
+            return (
+                "hw.nx789j_gpu_stats: ready=1 cur_mhz=195 idx=1/14 max_mhz=1100 bus=0 bus_kbps=0 "
+                "busy_us=10756037 submits_r0=5242 submits_r1=103 preempts=138 scratch_nc=1 ring_flushes=0 "
+                "min_mhz=0 max_cap_mhz=0 lock_mhz=0 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 "
+                "slumb_e=13 slumb_w=12 ring_nc=1 rec_nc=1 nc_sub=5345 pre_wakes=174 dk_sup=0 spk_flt=0 "
+                "sl_def=27 r1_def=15 rclm=0/192 pre_flt=0 slumber_bus_kbps=0 sl_bw_blk=0 in_pre=0 sm_step=17 wk_coal=1399\x00\n"
+                "hw.nx789j_fan_stats: soc_dc=412 batt_dc=335 rpm=0\x00\n"
+                "kern.bootsessionuuid: 99B4E210-1234-4567-89AB-000000000021\n[exit=0]\n"
+            )
+        if cmd == vgl.READONLY_PRIME_CMD:
+            return base_snap["prime"] + "[exit=0]\n"
+        if cmd == vgl.READONLY_LOG_CMD:
+            return (
+                "[installed-bundle] G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58\n"
+                f"[installed-bundle] {vgl.DEFAULT_EXPECTED_RUNTIME_ID}\n[exit=0]\n"
+            )
+        if cmd == vgl.READONLY_PS_CMD:
+            return "25 /usr/libexec/backboardd\n11 /System/Library/CoreServices/SpringBoard.app/SpringBoard\n"
+        if cmd == vgl.READONLY_CRASH_CMD:
+            return "[exit=0]\n"
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    r_w21 = vgl.run_com7_live(
+        "COM7", None, "healthy-g22", vgl.DEFAULT_EXPECTED_RUNTIME_ID, 65.0, 10, transport_fn=w21_live_com7_mock
+    )
+    assert r_w21["verdict"] == "PASS", f"v58-wave21 COM7 replay failed: {r_w21['failures']}"
+    assert r_w21["warnings"] == [], f"Expected 0 warnings on active v58-wave21 COM7: {r_w21['warnings']}"
+    assert r_w21["rm_telemetry_scope"] == "com6_console_only", r_w21.get("rm_telemetry_scope")
+    assert r_w21["kernel_wake_coalesced"] == 1399
+    assert r_w21["kernel_smooth_steps"] == 17
+    assert r_w21["kernel_slumber_bus_kbps"] == 0
+
+    # 17b. Zero-activity COM7 mock -> still warns live_com7_rm_on_com6_console_only_idle
+    def idle_com7_mock(cmd: str) -> str:
+        if cmd == vgl.READONLY_SYSCTL_CMD:
+            return (
+                "hw.nx789j_gpu_stats: ready=1 cur_mhz=195 idx=1/14 max_mhz=1100 bus=0 bus_kbps=0 "
+                "busy_us=0 submits_r0=0 submits_r1=0 preempts=0 scratch_nc=1 ring_flushes=0 "
+                "slumber=1 idle_bw=1 slumber_bus_kbps=0 pre_flt=0\x00\n"
+                "hw.nx789j_fan_stats: soc_dc=350 batt_dc=310 rpm=0\x00\n"
+                "kern.bootsessionuuid: 99B4E210-1234-4567-89AB-000000000022\n[exit=0]\n"
+            )
+        return w21_live_com7_mock(cmd)
+
+    r_idle = vgl.run_com7_live(
+        "COM7", None, "healthy-g22", vgl.DEFAULT_EXPECTED_RUNTIME_ID, 65.0, 10, transport_fn=idle_com7_mock
+    )
+    assert r_idle["verdict"] == "PASS", r_idle["failures"]
+    assert r_idle["rm_telemetry_scope"] == "com6_console_only"
+    assert "live_com7_rm_on_com6_console_only_idle" in r_idle["warnings"], r_idle["warnings"]
+
+    # 17c. Inline RM telemetry still reports rm_telemetry_scope == "inline"
+    r_inline = vgl.verify_gpu_live(
+        stats_text=base_snap["stats"], prime_text=base_snap["prime"],
+        log_text=base_snap["log"], ps_text=base_snap["ps"],
+    )
+    assert r_inline["verdict"] == "PASS" and r_inline["rm_telemetry_scope"] == "inline"
+    print("  [PASS] 17. Wave 22 live COM7 0-warn active PASS (v58-wave21 replay) + idle warning guard + rm_telemetry_scope PASS")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-21) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-22) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -1183,6 +1252,7 @@ def main() -> int:
     test_wave19_hysteresis_coalesce_and_v58_w17_com6_gates()
     test_wave20_slumber_zero_ddr_bw_and_compact_com6_gates()
     test_wave21_inline_preempt_smooth_ramp_and_redwoodgpu_compact_com6()
+    test_wave22_live_com7_zero_warn_and_v58_w21_replay()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 
