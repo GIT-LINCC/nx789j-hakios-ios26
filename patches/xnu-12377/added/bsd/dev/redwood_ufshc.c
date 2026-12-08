@@ -969,6 +969,7 @@ extern bool ufshc_v28_idle_call_try_skip_arm(uint32_t gate_ms) __attribute__((we
 extern void ufshc_v28_idle_call_note_armed(void) __attribute__((weak));
 extern void ufshc_v28_idle_call_note_disarmed(void) __attribute__((weak));
 extern uint64_t ufshc_v28_idle_rearm_us(uint64_t elapsed_us, uint32_t gate_ms) __attribute__((weak));
+extern bool ufshc_v31_consume_dark_poke(void) __attribute__((weak));
 
 static uint32_t
 ufs_rcg_hz(vm_offset_t page, uint32_t rcg)
@@ -1061,9 +1062,10 @@ ufshc_power_idle_cb(__unused thread_call_param_t p0, __unused thread_call_param_
 	} else if (!ufs_bw_on && !hc_dead && !hc_closed && !ufs_power_quiesced &&
 	    os_atomic_load(&hc_in_flight, acquire) == 0 &&
 	    os_atomic_load(&ufs_io_in_flight, acquire) == 0 &&
-	    ufshc_v24_hold_pending != NULL && ufshc_v24_hold_pending() &&
+	    ((ufshc_v24_hold_pending != NULL && ufshc_v24_hold_pending()) ||
+	     (ufshc_v31_consume_dark_poke != NULL && ufshc_v31_consume_dark_poke())) &&
 	    ufshc_v24_on_idle_locked != NULL) {
-		/* v25: the dark downscale hold has run out with the bandwidth already given back. */
+		/* v25/w31: deferred dark downscale hold expired OR panel entered dark standby while UFS was already idle. */
 		ufshc_v24_on_idle_locked();
 	}
 	lck_mtx_unlock(&ufs_power_lock);
@@ -1212,7 +1214,7 @@ sysctl_nx789j_ufs_power(__unused struct sysctl_oid *oidp, __unused void *arg1, _
     struct sysctl_req *req)
 {
 	extern int ufshc_v24_sysctl_append(char *buf, size_t cap);
-	char buf[448];
+	char buf[512];
 	int len = snprintf(buf, sizeof(buf),
 	    "enabled=%u axi_mhz=%d unipro_mhz=%d ice_mhz=%d corner=%u cx=%u mx=%u bw_on=%u bw_ons=%llu bw_offs=%llu",
 	    ufs_power_enabled ? 1u : 0u, ufs_axi_mhz, ufs_unipro_mhz, ufs_ice_mhz, ufs_corner_lvl,
@@ -1621,6 +1623,71 @@ ufs_v28_rearm_delay_us(uint64_t elapsed_us, uint32_t gate_ms)
 }
 /* ---- End pure v58-w28 UFS idle-timer coalescing & exact re-arm helpers ---- */
 
+/* ---- Pure v58-w31 UFS SM8750 AH8 audit & dark-transition downscale trigger helpers (host-testable, FP_ARITH=0) ---- */
+/*
+ * SM8750 / NX789J UFS 4.0 Auto-Hibern8 (AH8) audit findings (live v58-wave24 + loader.c + ufs-qcom.c):
+ *   1. ufs_ah8 defaults to 0 (UFS_W31_AH8_BLK_OPT_OUT).
+ *   2. UEFI leaves all 3 GCC UFS CBCR HW_CTL bits off (hwcg=0x0, ah8_cfg=0x1800 -> UFS_W31_AH8_BLK_HWCG_OFF).
+ *   3. On UFSHCI 4.0 (ver=0x400), all I/O runs through Core-0 loader.c:nx_ufshc_submit() / nx_ufshc_restore()
+ *      which lacks runtime DME_HIBERNATE_EXIT (0x18) recovery and permanently poisons storage (nx_ufshc_poisoned=1)
+ *      on any IS & 0x71880 (ULSS|DFES|UTPES|HCFES|SBFES|CEFES) if AH8 fires while RCGs are at 201.5 MHz with
+ *      UEFI's 403 MHz UFS_SYS1CLK_1US / DME_VS_CORE_CLK_CTRL divider (UFS_W31_AH8_BLK_DUAL_DRV).
+ *   4. Conversely, dark-idle RCG 403->201.5 MHz (same gpll4) + CX/MX NOM(256)->SVS(128) is 100% proven
+ *      zero-error (scale_err=0, io_err_latch=0), YET missed every bright-idle -> dark-standby transition
+ *      whenever bw_on had already dropped before panel_dark flipped true (or before 60 s boot grace expired),
+ *      leaving CX/MX rails pinned at NOM(256) until a random dark I/O occurred!
+ *   - Wave-31 keeps AH8 strictly fail-closed with explicit ah8_blk bitmask telemetry, fixes AHIT-before-RCG
+ *     disarm ordering on upscale, and closes the bright-idle -> dark-standby SVS gap via lockless poke.
+ */
+#define UFS_W31_AH8_BLK_OPT_OUT         (1u << 0)
+#define UFS_W31_AH8_BLK_HWCG_OFF        (1u << 1)
+#define UFS_W31_AH8_BLK_DUAL_DRV        (1u << 2)
+#define UFS_W31_AH8_BLK_NO_CAP          (1u << 3)
+#define UFS_W31_AH8_BLK_ERR_LATCH       (1u << 4)
+
+static inline uint32_t
+ufs_v31_ah8_block_mask(bool ah8_en, bool cap_ah8, uint32_t ver, uint32_t hce,
+    uint32_t hwcg_mask, bool native_list_in, uint32_t scale_err, uint32_t io_err_latch)
+{
+	uint32_t mask = 0u;
+
+	if (!ah8_en) {
+		mask |= UFS_W31_AH8_BLK_OPT_OUT;
+	}
+	if (hwcg_mask != UFS_W26_HWCG_ALL_MASK) {
+		mask |= UFS_W31_AH8_BLK_HWCG_OFF;
+	}
+	if (!native_list_in) {
+		mask |= UFS_W31_AH8_BLK_DUAL_DRV;
+	}
+	if (!cap_ah8 || ver < 0x200u || (hce & 1u) == 0u) {
+		mask |= UFS_W31_AH8_BLK_NO_CAP;
+	}
+	if (scale_err != 0u || io_err_latch != 0u) {
+		mask |= UFS_W31_AH8_BLK_ERR_LATCH;
+	}
+	return mask;
+}
+
+static inline bool
+ufs_v31_ah8_safe_to_arm(bool ah8_en, bool cap_ah8, uint32_t ver, uint32_t hce,
+    uint32_t hwcg_mask, bool native_list_in, uint32_t scale_err, uint32_t io_err_latch)
+{
+	return ufs_v31_ah8_block_mask(ah8_en, cap_ah8, ver, hce, hwcg_mask, native_list_in,
+	    scale_err, io_err_latch) == 0u;
+}
+
+static inline bool
+ufs_v31_should_poke_dark_downscale(bool power_enabled, bool dead, bool closed, bool quiesced,
+    bool scale_ready, bool scaled_down, bool bw_on, bool hold_pending, bool panel_dark,
+    uint64_t uptime_us, uint32_t hc_inf, uint32_t io_inf, bool poke_pending)
+{
+	return power_enabled && !dead && !closed && !quiesced &&
+	    scale_ready && !scaled_down && !bw_on && !hold_pending && panel_dark &&
+	    uptime_us >= UFS_V24_BOOT_GRACE_US && hc_inf == 0u && io_inf == 0u && !poke_pending;
+}
+/* ---- End pure v58-w31 UFS SM8750 AH8 audit & dark-transition downscale trigger helpers ---- */
+
 extern int get_preemption_level(void);
 
 extern const char *hakios_soc_device(void) __attribute__((weak));
@@ -1664,6 +1731,10 @@ static uint32_t ufs_v26_ah8_refused;
 static volatile uint32_t ufs_v28_idle_armed;
 static volatile uint64_t ufs_v28_idle_armed_at_us;
 static volatile uint64_t ufs_v28_idle_arm_skips;
+static volatile uint32_t ufs_v31_dark_poke;
+static volatile uint64_t ufs_v31_dark_pokes;
+static uint32_t ufs_v31_ver;
+static uint32_t ufs_v31_hce;
 
 static bool ufs_v24_ah8_en;
 static bool ufs_v24_cap_ah8;
@@ -1746,7 +1817,6 @@ static void
 ufs_v24_apply_upscale_locked(bool force_full)
 {
 	bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
-	bool ungated_ah8 = false;
 	bool ok = true;
 
 	if (!ufs_v24_should_upscale_on_busy(os_atomic_load(&ufs_v24_scaled_down, acquire) != 0u,
@@ -1762,17 +1832,22 @@ ufs_v24_apply_upscale_locked(bool force_full)
 	}
 	ufs_corner_lvl = ufs_v24_boot_lvl;
 
-	/* If Auto-Hibern8 HWCG gated UFS RCGs (ROOT_OFF=1), temporarily clear UFS_HW_CLK_CTRL_EN
-	 * so GCC forces the root clock ON before issuing CMD_UPDATE. */
-	if (ufs_v24_any_root_off() && ufs_v24_hc != 0 && ufs_v24_ah8_active &&
+	/* Wave-31: ALWAYS disarm AHIT before RCG CMD_UPDATE when AH8 was active (upstream ufshcd order),
+	 * and if HWCG gated UFS RCGs (ROOT_OFF=1), clear UFS_HW_CLK_CTRL_EN so GCC forces roots ON first. */
+	if (ufs_v24_hc != 0 && ufs_v24_ah8_active &&
 	    ufs_v24_hc_rd(UFSHC_UTRLDBR) == 0u && ufs_v24_hc_rd(UFSHC_UTMRLDBR) == 0u) {
-		ufs_v24_hc_wr(UFSHC_UFS_AH8_CFG, ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG) & ~UFS_HW_CLK_CTRL_EN);
-		ungated_ah8 = true;
-		for (unsigned i = 0; i < 3u; i++) {
-			if (ufs_v24_rcg_scalable[i]) {
-				(void)ufs_v24_rcg_wait_root_on(ufs_v24_rcg_offs[i]);
+		ufs_v24_hc_wr(UFSHC_AHIT, ufs_v24_boot_ahit);
+		ufs_v24_cur_ahit = ufs_v24_boot_ahit;
+		if (ufs_v24_any_root_off() ||
+		    (ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG) & UFS_HW_CLK_CTRL_EN) != 0u) {
+			ufs_v24_hc_wr(UFSHC_UFS_AH8_CFG, ufs_v24_boot_ah8_cfg);
+			for (unsigned i = 0; i < 3u; i++) {
+				if (ufs_v24_rcg_scalable[i]) {
+					(void)ufs_v24_rcg_wait_root_on(ufs_v24_rcg_offs[i]);
+				}
 			}
 		}
+		__atomic_store_n(&ufs_v24_ah8_active, false, __ATOMIC_RELEASE);
 	}
 
 	/* STRICT VF ORDER (STEP 2): restore saved 403 MHz RCGs AFTER voltage is confirmed at NOM! */
@@ -1783,14 +1858,6 @@ ufs_v24_apply_upscale_locked(bool force_full)
 		if (!ufs_v24_rcg_write_cfg(ufs_v24_rcg_offs[i], ufs_v24_saved_cfg[i])) {
 			ok = false;
 		}
-	}
-	if (ungated_ah8 && ufs_v24_hc != 0 && ufs_v24_ah8_active &&
-	    ufs_v24_hc_rd(UFSHC_UTRLDBR) == 0u && ufs_v24_hc_rd(UFSHC_UTMRLDBR) == 0u) {
-		/* Disarm dark-only Auto-Hibern8 when returning to bright/full-speed operation. */
-		ufs_v24_hc_wr(UFSHC_AHIT, ufs_v24_boot_ahit);
-		ufs_v24_hc_wr(UFSHC_UFS_AH8_CFG, ufs_v24_boot_ah8_cfg);
-		ufs_v24_cur_ahit = ufs_v24_boot_ahit;
-		ufs_v24_ah8_active = false;
 	}
 	if (ok) {
 		ufs_axi_mhz = ufs_v24_boot_mhz[0];
@@ -1908,15 +1975,18 @@ ufshc_v24_on_resident(vm_offset_t gcc_page, uint32_t boot_lvl)
 		uint32_t ver = ufs_v24_hc_rd(UFSHC_VER);
 		uint32_t hce = ufs_v24_hc_rd(UFSHC_HCE);
 
+		ufs_v31_ver = ver;
+		ufs_v31_hce = hce;
 		ufs_v24_cap_ah8 = ((cap & UFSHC_CAP_AH8) != 0u);
 		ufs_v24_boot_ahit = ufs_v24_hc_rd(UFSHC_AHIT);
 		ufs_v24_boot_ah8_cfg = ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG);
 		ufs_v24_cur_ahit = ufs_v24_boot_ahit;
-		ufs_v24_ah8_ready = ufs_v24_ah8_en && ufs_v24_cap_ah8 &&
-		    ver >= 0x200u && (hce & 1u) != 0u;
-		hc_say("ufs: v24: scale=%u(rdy=%u,rcgs=%u) ah8=%u(cap=%u,ver=%#x,rdy=%u) boot_ahit=%#x ah8_cfg=%#x hwcg=%#x dark_hold=%ums\n",
+		uint32_t ah8_blk = ufs_v31_ah8_block_mask(ufs_v24_ah8_en, ufs_v24_cap_ah8, ver, hce,
+		    ufs_v24_hwcg_mask, hc_in, ufs_v24_scale_err, ufs_v24_io_err_latch);
+		ufs_v24_ah8_ready = (ah8_blk == 0u);
+		hc_say("ufs: v24: scale=%u(rdy=%u,rcgs=%u) ah8=%u(cap=%u,ver=%#x,rdy=%u,blk=%#x) boot_ahit=%#x ah8_cfg=%#x hwcg=%#x dark_hold=%ums\n",
 		    ufs_v24_scale_en ? 1u : 0u, ufs_v24_scale_ready ? 1u : 0u, scalable,
-		    ufs_v24_ah8_en ? 1u : 0u, ufs_v24_cap_ah8 ? 1u : 0u, ver, ufs_v24_ah8_ready ? 1u : 0u,
+		    ufs_v24_ah8_en ? 1u : 0u, ufs_v24_cap_ah8 ? 1u : 0u, ver, ufs_v24_ah8_ready ? 1u : 0u, ah8_blk,
 		    ufs_v24_boot_ahit, ufs_v24_boot_ah8_cfg, ufs_v24_hwcg_mask, ufs_v24_dark_hold_ms);
 	}
 }
@@ -1939,6 +2009,7 @@ ufshc_v24_on_busy_locked(void)
 {
 	bool was_pending = ufs_v24_hold_pending;
 	ufs_v24_hold_pending = false;
+	__atomic_store_n(&ufs_v31_dark_poke, 0u, __ATOMIC_RELEASE);
 	if (was_pending) {
 		bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
 		ufs_v26_on_dark_hold_cancel(true, panel_dark, hc_us_since(ufs_v24_init_time),
@@ -2067,7 +2138,9 @@ ufshc_v24_on_idle_locked(void)
 	 * or any scale/IO error has latched. */
 	if (ufs_v24_hc != 0 && ufs_v24_can_program_ah8_w22(ufs_v24_ah8_ready, ufs_v24_hold_pending,
 	    panel_dark, uptime_us, hc_inf, io_inf, utrldbr, utmrldbr)) {
-		if (!ufs_v26_ah8_hwcg_safe(ufs_v24_hwcg_mask, ufs_v24_scale_err, ufs_v24_io_err_latch)) {
+		if (!ufs_v26_ah8_hwcg_safe(ufs_v24_hwcg_mask, ufs_v24_scale_err, ufs_v24_io_err_latch) ||
+		    !ufs_v31_ah8_safe_to_arm(ufs_v24_ah8_en, ufs_v24_cap_ah8, ufs_v31_ver, ufs_v31_hce,
+		        ufs_v24_hwcg_mask, hc_in, ufs_v24_scale_err, ufs_v24_io_err_latch)) {
 			ufs_v24_ah8_ready = false;
 			ufs_v26_ah8_refused++;
 		} else {
@@ -2120,10 +2193,12 @@ ufshc_v24_sysctl_append(char *buf, size_t cap)
 {
 	uint32_t cur_ahit = (ufs_v24_hc != 0) ? ufs_v24_hc_rd(UFSHC_AHIT) : ufs_v24_cur_ahit;
 	uint32_t cur_cfg = (ufs_v24_hc != 0) ? ufs_v24_hc_rd(UFSHC_UFS_AH8_CFG) : ufs_v24_boot_ah8_cfg;
+	uint32_t ah8_blk = ufs_v31_ah8_block_mask(ufs_v24_ah8_en, ufs_v24_cap_ah8, ufs_v31_ver, ufs_v31_hce,
+	    ufs_v24_hwcg_mask, hc_in, ufs_v24_scale_err, ufs_v24_io_err_latch);
 
 	return snprintf(buf, cap,
 	    " scaled=%u scale_dn=%llu scale_up=%llu scale_err=%u io_err_latch=%u cap_ah8=%u ah8_en=%u ahit=0x%x ah8_cfg=0x%x hwcg=0x%x"
-	    " dark_hold_ms=%u hold_defer=%llu eff_hold_ms=%u thrash_ext=%llu bw_ms=%u ah8_ref=%u arm_sk=%llu",
+	    " dark_hold_ms=%u hold_defer=%llu eff_hold_ms=%u thrash_ext=%llu bw_ms=%u ah8_ref=%u arm_sk=%llu ah8_blk=0x%x dark_poke=%llu",
 	    os_atomic_load(&ufs_v24_scaled_down, relaxed) ? 1u : 0u,
 	    (unsigned long long)ufs_v24_scale_dn, (unsigned long long)ufs_v24_scale_up,
 	    ufs_v24_scale_err, ufs_v24_io_err_latch, ufs_v24_cap_ah8 ? 1u : 0u,
@@ -2131,7 +2206,8 @@ ufshc_v24_sysctl_append(char *buf, size_t cap)
 	    ufs_v24_dark_hold_ms, (unsigned long long)ufs_v24_hold_defer,
 	    ufs_v24_eff_hold_ms, (unsigned long long)ufs_v24_thrash_ext,
 	    ufs_v26_last_gate_ms, ufs_v26_ah8_refused,
-	    (unsigned long long)__atomic_load_n(&ufs_v28_idle_arm_skips, __ATOMIC_RELAXED));
+	    (unsigned long long)__atomic_load_n(&ufs_v28_idle_arm_skips, __ATOMIC_RELAXED),
+	    ah8_blk, (unsigned long long)__atomic_load_n(&ufs_v31_dark_pokes, __ATOMIC_RELAXED));
 }
 
 bool
@@ -2225,6 +2301,42 @@ uint64_t
 ufshc_v28_idle_rearm_us(uint64_t elapsed_us, uint32_t gate_ms)
 {
 	return ufs_v28_rearm_delay_us(elapsed_us, gate_ms);
+}
+
+bool
+ufshc_v31_consume_dark_poke(void)
+{
+	return __atomic_exchange_n(&ufs_v31_dark_poke, 0u, __ATOMIC_ACQ_REL) != 0u;
+}
+
+/*
+ * Wave-31 lockless bright-idle -> dark-standby UFS downscale poke:
+ *   Called from hakios_dada_cpu.c once panel_dark has been steady (>=300 ms). If UFS retired BW
+ *   while bright (or during the 60 s boot grace) and is still parked at 403 MHz + CX/MX NOM (256),
+ *   schedule ufs_idle_call ONCE so ufshc_v24_on_idle_locked() drops to 201.5 MHz + SVS (128)
+ *   without waiting for a random dark I/O. Zero locks, zero MMIO, zero wakeups once scaled.
+ */
+void ufshc_v31_poke_dark_idle(void);
+void
+ufshc_v31_poke_dark_idle(void)
+{
+	if (!ufs_power_enabled || ufs_idle_call == NULL) {
+		return;
+	}
+	bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+	uint64_t uptime_us = (ufs_v24_init_time != 0ull) ? hc_us_since(ufs_v24_init_time) : 0ull;
+	if (!ufs_v31_should_poke_dark_downscale(ufs_power_enabled, hc_dead, hc_closed,
+	    __atomic_load_n(&ufs_power_quiesced, __ATOMIC_ACQUIRE),
+	    ufs_v24_scale_ready, os_atomic_load(&ufs_v24_scaled_down, acquire) != 0u,
+	    os_atomic_load(&ufs_bw_on, acquire), ufs_v24_hold_pending, panel_dark, uptime_us,
+	    os_atomic_load(&hc_in_flight, acquire), os_atomic_load(&ufs_io_in_flight, acquire),
+	    __atomic_load_n(&ufs_v31_dark_poke, __ATOMIC_ACQUIRE) != 0u)) {
+		return;
+	}
+	if (__atomic_exchange_n(&ufs_v31_dark_poke, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		(void)__atomic_add_fetch(&ufs_v31_dark_pokes, 1ull, __ATOMIC_RELAXED);
+		(void)thread_call_enter(ufs_idle_call);
+	}
 }
 
 static struct hc_slot *
