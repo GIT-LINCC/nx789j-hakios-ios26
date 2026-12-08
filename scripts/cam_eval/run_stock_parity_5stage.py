@@ -22,6 +22,9 @@ Strictly READ-ONLY & Stock-First (per `docs/cam_eval/CAMERA_STOCK_PARITY_RULES.m
 
 Modes:
   --offline-fixture all [--json-out PATH] [--md-out PATH] [--html-out PATH] [--fail-on-regression]
+  --seq69-replay --ref-nv12 PATH --cand-nv12 PATH [--width 4096 --height 3072 --ref-fmt nv21 --cand-fmt auto --subsample 2]
+                 [--golden-manifest PATH --ebpf-dir PATH --ios-cdm-dir PATH] [--ofe-key KEY --ipe-key KEY]
+                 [--cam3ad-log PATH] [--require-cdm-zero-diff] [--json-out PATH] [--md-out PATH] [--html-out PATH] [--fail-on-regression]
   --android-scene DIR --ios-scene DIR [--scene-id NAME] [--require-ois] [--json-out PATH] [--md-out PATH] [--html-out PATH]
   --android-root DIR --ios-root DIR [--require-ois] [--json-out PATH] [--md-out PATH] [--html-out PATH]
   --manifest PATH [--require-ois] [--json-out PATH] [--md-out PATH] [--html-out PATH] [--fail-on-regression]
@@ -30,11 +33,14 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import collections
 import html
 import json
 import math
 import pathlib
+import struct
 import sys
+import tarfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 THIS_DIR = pathlib.Path(__file__).resolve().parent
@@ -47,6 +53,48 @@ import verify_cam_m3_udc_live as m3u  # noqa: E402
 
 STOCK_PARITY_5STAGE_SCHEMA = "nx789j.cam.stock_parity_5stage.v1"
 IMAGE_EXTS = (".heic", ".heif", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
+
+# Qualcomm Titan 980 (SM8750) CDM command opcodes (verbatim cam3ad_csl_shim.h:L92-L101)
+CDM_CMD_DMI = 0x1
+CDM_CMD_REG_CONT = 0x3
+CDM_CMD_REG_RANDOM = 0x4
+CDM_CMD_BUFF_INDIRECT = 0x5
+CDM_CMD_GEN_IRQ = 0x6
+CDM_CMD_WAIT_EVENT = 0x7
+CDM_CMD_CHANGE_BASE = 0x8
+CDM_CMD_PERF_CTRL = 0x9
+CDM_CMD_DMI32 = 0xA
+CDM_CMD_DMI64 = 0xB
+
+TITAN980_DMI_MODULE_MAP: Dict[Tuple[str, int], str] = {
+    ("ofe", 0x00D408): "LSC502",
+    ("ofe", 0x004008): "OFE_LTM203_SWTMC",
+    ("ofe", 0x004508): "OFE_LTM203_SWTMC",
+    ("ofe", 0x004D08): "OFE_GTM_LTM",
+    ("ofe", 0x005108): "OFE_GAMMA",
+    ("ofe", 0x00CE08): "OFE_PEDESTAL_BPC",
+    ("ofe", 0x00D008): "OFE_ABF_DEMUX",
+    ("ofe", 0x00DA08): "OFE_DEMOSAIC",
+    ("ofe", 0x015408): "OFE_ANR_ASF",
+    ("ipe", 0x004008): "IPE_ICA_GRID",
+    ("ipe", 0x004408): "IPE_ICA_REF",
+    ("ipe", 0x004808): "IPE_TF_ANR",
+    ("ipe", 0x005808): "IPE_ASF_SHARP",
+    ("ipe", 0x010208): "IPE_LTM_CHROMA",
+    ("ipe", 0x010E08): "IPE_GAMMA",
+    ("ipe", 0x011408): "IPE_COLOR_LUT",
+    ("ipe", 0x011C08): "IPE_GRA_TONE",
+    ("ipe", 0x014E08): "IPE_LTM_MASK",
+    ("ipe", 0x015508): "IPE_SWTMC",
+}
+
+LUMA_BAND_SPECS: Tuple[Tuple[str, float, float], ...] = (
+    ("Y[0,48)", 0.0, 48.0),
+    ("Y[48,96)", 48.0, 96.0),
+    ("Y[96,156)", 96.0, 156.0),
+    ("Y[156,210)", 156.0, 210.0),
+    ("Y[210,256)", 210.0, 256.0),
+)
 
 
 def _to_luma_2d(img: Any) -> List[List[float]]:
@@ -568,6 +616,1048 @@ def _make_clean_paired_scene(
     }
 
 
+# ---------------------------------------------------------------------------
+# Wave 50: Raw NV12/NV21 Pixel, Spatial Center/4-Corner & Tone-Band Diagnostics
+# ---------------------------------------------------------------------------
+
+def load_yuv420_sp(
+    src: Any,
+    width: int = 4096,
+    height: int = 3072,
+    fmt: str = "nv21",
+    stride: int = 0,
+    slice_height: int = 0,
+) -> Tuple[Any, Any, Any]:
+    """Load semi-planar YUV420 (NV12 or NV21) from file path or raw bytes (NumPy fast path + stdlib fallback)."""
+    raw = src.read_bytes() if isinstance(src, pathlib.Path) else (pathlib.Path(src).read_bytes() if isinstance(src, str) else bytes(src))
+    st = stride if stride >= width else width
+    sh = slice_height if slice_height >= height else height
+    y_bytes = st * sh
+    uv_bytes = st * (sh // 2)
+    need = y_bytes + uv_bytes
+    if len(raw) < need:
+        raise ValueError(f"YUV420 buffer too small: {len(raw)} < {need} ({width}x{height} stride={st} slice={sh})")
+    fl = fmt.lower().strip()
+    if fl not in ("nv12", "nv21"):
+        raise ValueError(f"Unsupported YUV420 format {fmt!r} (expected 'nv12' or 'nv21')")
+
+    if iq.np is not None:
+        arr = iq.np.frombuffer(raw[:need], dtype=iq.np.uint8)
+        y = arr[:y_bytes].reshape(sh, st)[:height, :width].astype(iq.np.float32)
+        uv = arr[y_bytes:need].reshape(sh // 2, st)[: height // 2, :width]
+        if fl == "nv21":
+            v = uv[:, 0::2].astype(iq.np.float32)
+            u = uv[:, 1::2].astype(iq.np.float32)
+        else:
+            u = uv[:, 0::2].astype(iq.np.float32)
+            v = uv[:, 1::2].astype(iq.np.float32)
+        return y, u, v
+
+    # Pure-Python stdlib fallback (2D float lists)
+    y_mat: List[List[float]] = []
+    for r in range(height):
+        base = r * st
+        y_mat.append([float(b) for b in raw[base : base + width]])
+    u_mat: List[List[float]] = []
+    v_mat: List[List[float]] = []
+    cw = width // 2
+    for r in range(height // 2):
+        base = y_bytes + r * st
+        u_row: List[float] = []
+        v_row: List[float] = []
+        for c in range(cw):
+            b0 = float(raw[base + 2 * c])
+            b1 = float(raw[base + 2 * c + 1])
+            if fl == "nv21":
+                v_row.append(b0)
+                u_row.append(b1)
+            else:
+                u_row.append(b0)
+                v_row.append(b1)
+        u_mat.append(u_row)
+        v_mat.append(v_row)
+    return y_mat, u_mat, v_mat
+
+
+def yuv420_to_rgb(y: Any, u: Any, v: Any, *, subsample: int = 1) -> Any:
+    """Convert full-range BT.601 YUV420 (Y, U, V) planes to 8-bit RGB (NumPy + stdlib fallback)."""
+    step = max(1, int(subsample))
+    if iq.np is not None and isinstance(y, iq.np.ndarray):
+        ys = y[::step, ::step].astype(iq.np.float32, copy=False)
+        u_full = iq.np.repeat(iq.np.repeat(u, 2, axis=0), 2, axis=1)
+        v_full = iq.np.repeat(iq.np.repeat(v, 2, axis=0), 2, axis=1)
+        us = u_full[::step, ::step].astype(iq.np.float32, copy=False) - 128.0
+        vs = v_full[::step, ::step].astype(iq.np.float32, copy=False) - 128.0
+        mh = min(ys.shape[0], us.shape[0])
+        mw = min(ys.shape[1], us.shape[1])
+        ys, us, vs = ys[:mh, :mw], us[:mh, :mw], vs[:mh, :mw]
+        r = iq.np.clip(ys + 1.40200 * vs, 0.0, 255.0)
+        g = iq.np.clip(ys - 0.34414 * us - 0.71414 * vs, 0.0, 255.0)
+        b = iq.np.clip(ys + 1.77200 * us, 0.0, 255.0)
+        return iq.np.stack([r, g, b], axis=-1).astype(iq.np.uint8)
+
+    h = len(y)
+    w = len(y[0]) if h > 0 else 0
+    out: List[List[List[int]]] = []
+    for r_i in range(0, h, step):
+        ur = u[min(len(u) - 1, r_i // 2)]
+        vr = v[min(len(v) - 1, r_i // 2)]
+        yr = y[r_i]
+        row: List[List[int]] = []
+        for c_i in range(0, w, step):
+            yv = yr[c_i]
+            uv = ur[min(len(ur) - 1, c_i // 2)] - 128.0
+            vv = vr[min(len(vr) - 1, c_i // 2)] - 128.0
+            rv = max(0, min(255, int(round(yv + 1.40200 * vv))))
+            gv = max(0, min(255, int(round(yv - 0.34414 * uv - 0.71414 * vv))))
+            bv = max(0, min(255, int(round(yv + 1.77200 * uv))))
+            row.append([rv, gv, bv])
+        out.append(row)
+    return out
+
+
+def compute_yuv_plane_stats(y: Any, u: Any, v: Any, label: str = "") -> Dict[str, Any]:
+    """Compute concise Y/U/V histogram & highlight-clip summary statistics (NumPy + stdlib fallback)."""
+    if iq.np is not None and isinstance(y, iq.np.ndarray):
+        yf = y.astype(iq.np.float64, copy=False).ravel()
+        uf = u.astype(iq.np.float64, copy=False).ravel()
+        vf = v.astype(iq.np.float64, copy=False).ravel()
+        return {
+            "label": label,
+            "width": int(y.shape[1]),
+            "height": int(y.shape[0]),
+            "y_mean": round(float(iq.np.mean(yf)), 3),
+            "y_std": round(float(iq.np.std(yf)), 3),
+            "y_p1": round(float(iq.np.percentile(yf, 1.0)), 2),
+            "y_p50": round(float(iq.np.percentile(yf, 50.0)), 2),
+            "y_p99": round(float(iq.np.percentile(yf, 99.0)), 2),
+            "y_p99_9": round(float(iq.np.percentile(yf, 99.9)), 2),
+            "y_ge253_pct": round(float(iq.np.mean(yf >= 253.0) * 100.0), 4),
+            "u_mean": round(float(iq.np.mean(uf)), 3),
+            "u_std": round(float(iq.np.std(uf)), 3),
+            "v_mean": round(float(iq.np.mean(vf)), 3),
+            "v_std": round(float(iq.np.std(vf)), 3),
+        }
+
+    h = len(y)
+    w = len(y[0]) if h > 0 else 0
+    yf_l = sorted(val for row in y for val in row)
+    uf_l = [val for row in u for val in row]
+    vf_l = [val for row in v for val in row]
+    n_y = max(1, len(yf_l))
+    n_u = max(1, len(uf_l))
+    y_mu = sum(yf_l) / float(n_y)
+    u_mu = sum(uf_l) / float(n_u)
+    v_mu = sum(vf_l) / float(n_u)
+    return {
+        "label": label,
+        "width": w,
+        "height": h,
+        "y_mean": round(y_mu, 3),
+        "y_std": round(math.sqrt(sum((x - y_mu) ** 2 for x in yf_l) / float(n_y)), 3),
+        "y_p1": round(iq._percentile_sorted(yf_l, 1.0), 2),
+        "y_p50": round(iq._percentile_sorted(yf_l, 50.0), 2),
+        "y_p99": round(iq._percentile_sorted(yf_l, 99.0), 2),
+        "y_p99_9": round(iq._percentile_sorted(yf_l, 99.9), 2),
+        "y_ge253_pct": round(100.0 * sum(1 for x in yf_l if x >= 253.0) / float(n_y), 4),
+        "u_mean": round(u_mu, 3),
+        "u_std": round(math.sqrt(sum((x - u_mu) ** 2 for x in uf_l) / float(n_u)), 3),
+        "v_mean": round(v_mu, 3),
+        "v_std": round(math.sqrt(sum((x - v_mu) ** 2 for x in vf_l) / float(n_u)), 3),
+    }
+
+
+def compute_spatial_corner_diagnostics(
+    ref_y: Any, ref_u: Any, ref_v: Any,
+    cand_y: Any, cand_u: Any, cand_v: Any,
+) -> Dict[str, Any]:
+    """Measure Center vs 4-Corner (TL/TR/BL/BR) dY/dU/dV to pinpoint radial LSC502 shading/color cast."""
+    if iq.np is not None and isinstance(ref_y, iq.np.ndarray):
+        h, w = ref_y.shape[:2]
+        uh, uw = ref_u.shape[:2]
+        cy0, cy1 = int(h * 0.375), int(h * 0.625)
+        cx0, cx1 = int(w * 0.375), int(w * 0.625)
+        bh, bw = max(2, int(h * 0.20)), max(2, int(w * 0.20))
+        boxes_y = {
+            "center": (cy0, cy1, cx0, cx1),
+            "top_left": (0, bh, 0, bw),
+            "top_right": (0, bh, w - bw, w),
+            "bottom_left": (h - bh, h, 0, bw),
+            "bottom_right": (h - bh, h, w - bw, w),
+        }
+        regions: Dict[str, Dict[str, float]] = {}
+        for name, (y0, y1, x0, x1) in boxes_y.items():
+            uy0, uy1 = max(0, y0 // 2), min(uh, max(y0 // 2 + 1, y1 // 2))
+            ux0, ux1 = max(0, x0 // 2), min(uw, max(x0 // 2 + 1, x1 // 2))
+            dy = cand_y[y0:y1, x0:x1].astype(iq.np.float64) - ref_y[y0:y1, x0:x1].astype(iq.np.float64)
+            du = cand_u[uy0:uy1, ux0:ux1].astype(iq.np.float64) - ref_u[uy0:uy1, ux0:ux1].astype(iq.np.float64)
+            dv = cand_v[uy0:uy1, ux0:ux1].astype(iq.np.float64) - ref_v[uy0:uy1, ux0:ux1].astype(iq.np.float64)
+            regions[name] = {
+                "dY": round(float(iq.np.mean(dy)), 3),
+                "dU": round(float(iq.np.mean(du)), 3),
+                "dV": round(float(iq.np.mean(dv)), 3),
+                "y_mae": round(float(iq.np.mean(iq.np.abs(dy))), 3),
+                "u_mae": round(float(iq.np.mean(iq.np.abs(du))), 3),
+                "v_mae": round(float(iq.np.mean(iq.np.abs(dv))), 3),
+            }
+    else:
+        h = len(ref_y)
+        w = len(ref_y[0]) if h > 0 else 0
+        uh = len(ref_u)
+        uw = len(ref_u[0]) if uh > 0 else 0
+        cy0, cy1 = int(h * 0.375), max(int(h * 0.375) + 1, int(h * 0.625))
+        cx0, cx1 = int(w * 0.375), max(int(w * 0.375) + 1, int(w * 0.625))
+        bh, bw = max(2, int(h * 0.20)), max(2, int(w * 0.20))
+        boxes_y = {
+            "center": (cy0, cy1, cx0, cx1),
+            "top_left": (0, bh, 0, bw),
+            "top_right": (0, bh, w - bw, w),
+            "bottom_left": (h - bh, h, 0, bw),
+            "bottom_right": (h - bh, h, w - bw, w),
+        }
+        regions = {}
+        for name, (y0, y1, x0, x1) in boxes_y.items():
+            uy0, uy1 = max(0, y0 // 2), min(uh, max(y0 // 2 + 1, y1 // 2))
+            ux0, ux1 = max(0, x0 // 2), min(uw, max(x0 // 2 + 1, x1 // 2))
+            dys = [cand_y[r][c] - ref_y[r][c] for r in range(y0, y1) for c in range(x0, x1)]
+            dus = [cand_u[r][c] - ref_u[r][c] for r in range(uy0, uy1) for c in range(ux0, ux1)]
+            dvs = [cand_v[r][c] - ref_v[r][c] for r in range(uy0, uy1) for c in range(ux0, ux1)]
+            ny, nu = max(1, len(dys)), max(1, len(dus))
+            regions[name] = {
+                "dY": round(sum(dys) / float(ny), 3),
+                "dU": round(sum(dus) / float(nu), 3),
+                "dV": round(sum(dvs) / float(nu), 3),
+                "y_mae": round(sum(abs(x) for x in dys) / float(ny), 3),
+                "u_mae": round(sum(abs(x) for x in dus) / float(nu), 3),
+                "v_mae": round(sum(abs(x) for x in dvs) / float(nu), 3),
+            }
+
+    c_du = regions["center"]["dU"]
+    c_dv = regions["center"]["dV"]
+    corners = ("top_left", "top_right", "bottom_left", "bottom_right")
+    corner_max_du = max(abs(regions[k]["dU"]) for k in corners)
+    radial_du_spread = max(abs(regions[k]["dU"] - c_du) for k in corners)
+    radial_dv_spread = max(abs(regions[k]["dV"] - c_dv) for k in corners)
+    radial_drift = bool(max(radial_du_spread, radial_dv_spread) >= 1.5)
+    return {
+        "regions": regions,
+        "center_dU": c_du,
+        "corner_max_abs_dU": round(corner_max_du, 3),
+        "radial_dU_spread": round(radial_du_spread, 3),
+        "radial_dV_spread": round(radial_dv_spread, 3),
+        "radial_chroma_drift_flag": radial_drift,
+    }
+
+
+def compute_luminance_band_diagnostics(
+    ref_y: Any, ref_u: Any, ref_v: Any,
+    cand_y: Any, cand_u: Any, cand_v: Any,
+) -> Dict[str, Any]:
+    """Measure per-band dY/dU/dV across 5 luminance bands (Y[0,48) .. Y[210,256)) to isolate LTM/SWTMC shadow lift."""
+    bands: List[Dict[str, Any]] = []
+    if iq.np is not None and isinstance(ref_y, iq.np.ndarray):
+        # Sample on 2x2 grid aligned to UV planes for fast exact per-band Y/U/V stats
+        ry = ref_y[::2, ::2].astype(iq.np.float64, copy=False)
+        cy = cand_y[::2, ::2].astype(iq.np.float64, copy=False)
+        mh = min(ry.shape[0], ref_u.shape[0])
+        mw = min(ry.shape[1], ref_u.shape[1])
+        ry, cy = ry[:mh, :mw], cy[:mh, :mw]
+        ru, cu = ref_u[:mh, :mw].astype(iq.np.float64, copy=False), cand_u[:mh, :mw].astype(iq.np.float64, copy=False)
+        rv, cv = ref_v[:mh, :mw].astype(iq.np.float64, copy=False), cand_v[:mh, :mw].astype(iq.np.float64, copy=False)
+        tot = float(max(1, ry.size))
+        for bname, lo, hi in LUMA_BAND_SPECS:
+            mask = (ry >= lo) & (ry < hi)
+            cnt = int(iq.np.sum(mask))
+            if cnt == 0:
+                bands.append({
+                    "band": bname, "pixel_pct": 0.0, "ref_y_mean": None, "cand_y_mean": None,
+                    "dY": None, "y_mae": None, "ref_over_cand": None, "dU": None, "dV": None,
+                })
+                continue
+            rm = float(iq.np.mean(ry[mask]))
+            cm = float(iq.np.mean(cy[mask]))
+            dy_v = cm - rm
+            bands.append({
+                "band": bname,
+                "pixel_pct": round(100.0 * cnt / tot, 2),
+                "ref_y_mean": round(rm, 3),
+                "cand_y_mean": round(cm, 3),
+                "dY": round(dy_v, 3),
+                "y_mae": round(float(iq.np.mean(iq.np.abs(cy[mask] - ry[mask]))), 3),
+                "ref_over_cand": round(rm / max(cm, 1e-6), 4),
+                "dU": round(float(iq.np.mean(cu[mask] - ru[mask])), 3),
+                "dV": round(float(iq.np.mean(cv[mask] - rv[mask])), 3),
+            })
+    else:
+        uh = min(len(ref_u), len(ref_y) // 2)
+        uw = min(len(ref_u[0]) if uh else 0, (len(ref_y[0]) // 2) if ref_y else 0)
+        tot = float(max(1, uh * uw))
+        for bname, lo, hi in LUMA_BAND_SPECS:
+            rys: List[float] = []
+            cys: List[float] = []
+            dus: List[float] = []
+            dvs: List[float] = []
+            for r in range(uh):
+                for c in range(uw):
+                    rv_y = ref_y[2 * r][2 * c]
+                    if lo <= rv_y < hi:
+                        rys.append(rv_y)
+                        cys.append(cand_y[2 * r][2 * c])
+                        dus.append(cand_u[r][c] - ref_u[r][c])
+                        dvs.append(cand_v[r][c] - ref_v[r][c])
+            cnt = len(rys)
+            if cnt == 0:
+                bands.append({
+                    "band": bname, "pixel_pct": 0.0, "ref_y_mean": None, "cand_y_mean": None,
+                    "dY": None, "y_mae": None, "ref_over_cand": None, "dU": None, "dV": None,
+                })
+                continue
+            rm = sum(rys) / float(cnt)
+            cm = sum(cys) / float(cnt)
+            bands.append({
+                "band": bname,
+                "pixel_pct": round(100.0 * cnt / tot, 2),
+                "ref_y_mean": round(rm, 3),
+                "cand_y_mean": round(cm, 3),
+                "dY": round(cm - rm, 3),
+                "y_mae": round(sum(abs(a - b) for a, b in zip(cys, rys)) / float(cnt), 3),
+                "ref_over_cand": round(rm / max(cm, 1e-6), 4),
+                "dU": round(sum(dus) / float(cnt), 3),
+                "dV": round(sum(dvs) / float(cnt), 3),
+            })
+
+    shadow_dy_max = max(
+        (abs(b["dY"]) for b in bands[:2] if b["dY"] is not None),
+        default=0.0,
+    )
+    return {
+        "bands": bands,
+        "shadow_max_abs_dY": round(shadow_dy_max, 3),
+        "shadow_lift_detected": bool(shadow_dy_max >= 3.0),
+    }
+
+
+def evaluate_nv12_pair(
+    ref_src: Any,
+    cand_src: Any,
+    *,
+    width: int = 4096,
+    height: int = 3072,
+    ref_fmt: str = "nv21",
+    cand_fmt: str = "auto",
+    stride: int = 0,
+    slice_height: int = 0,
+    subsample: int = 2,
+    center_crop_px: int = 1024,
+    cam3ad_peak_rss_mb: Optional[float] = None,
+    thresholds: Optional[iq.StockParity5Thresholds] = None,
+) -> Dict[str, Any]:
+    """Compare paired Stock Android vs iOS NV12/NV21 buffers across Y/U/V, 4-corner, 5-band & 7 hard gates."""
+    thr = thresholds or iq.StockParity5Thresholds()
+    ry, ru, rv = load_yuv420_sp(ref_src, width, height, ref_fmt, stride, slice_height)
+
+    # Auto-detect candidate NV12 vs NV21 order by comparing raw UV MAE (same vs swapped)
+    cand_fmt_req = cand_fmt.lower().strip()
+    if cand_fmt_req == "auto":
+        cy_s, cu_s, cv_s = load_yuv420_sp(cand_src, width, height, ref_fmt, stride, slice_height)
+        if iq.np is not None and isinstance(ru, iq.np.ndarray):
+            mae_same = float(0.5 * (iq.np.mean(iq.np.abs(cu_s - ru)) + iq.np.mean(iq.np.abs(cv_s - rv))))
+            mae_swap = float(0.5 * (iq.np.mean(iq.np.abs(cv_s - ru)) + iq.np.mean(iq.np.abs(cu_s - rv))))
+        else:
+            uh = len(ru)
+            uw = len(ru[0]) if uh else 0
+            n_uv = float(max(1, uh * uw))
+            mae_same = 0.5 * sum(abs(cu_s[r][c] - ru[r][c]) + abs(cv_s[r][c] - rv[r][c]) for r in range(uh) for c in range(uw)) / n_uv
+            mae_swap = 0.5 * sum(abs(cv_s[r][c] - ru[r][c]) + abs(cu_s[r][c] - rv[r][c]) for r in range(uh) for c in range(uw)) / n_uv
+        if mae_swap < mae_same:
+            detected_fmt = "nv12" if ref_fmt.lower() == "nv21" else "nv21"
+            cy, cu, cv = cy_s, cv_s, cu_s
+        else:
+            detected_fmt = ref_fmt.lower()
+            cy, cu, cv = cy_s, cu_s, cv_s
+    else:
+        detected_fmt = cand_fmt_req
+        cy, cu, cv = load_yuv420_sp(cand_src, width, height, detected_fmt, stride, slice_height)
+        if iq.np is not None and isinstance(ru, iq.np.ndarray):
+            mae_same = float(0.5 * (iq.np.mean(iq.np.abs(cu - ru)) + iq.np.mean(iq.np.abs(cv - rv))))
+            mae_swap = float(0.5 * (iq.np.mean(iq.np.abs(cv - ru)) + iq.np.mean(iq.np.abs(cu - rv))))
+        else:
+            uh = len(ru)
+            uw = len(ru[0]) if uh else 0
+            n_uv = float(max(1, uh * uw))
+            mae_same = 0.5 * sum(abs(cu[r][c] - ru[r][c]) + abs(cv[r][c] - rv[r][c]) for r in range(uh) for c in range(uw)) / n_uv
+            mae_swap = 0.5 * sum(abs(cv[r][c] - ru[r][c]) + abs(cu[r][c] - rv[r][c]) for r in range(uh) for c in range(uw)) / n_uv
+
+    # Plane-level Y/U/V error stats
+    if iq.np is not None and isinstance(ry, iq.np.ndarray):
+        dy_f = cy.astype(iq.np.float64) - ry.astype(iq.np.float64)
+        y_mae = float(iq.np.mean(iq.np.abs(dy_f)))
+        y_rmse = float(math.sqrt(float(iq.np.mean(dy_f * dy_f))))
+        u_mae = float(iq.np.mean(iq.np.abs(cu.astype(iq.np.float64) - ru.astype(iq.np.float64))))
+        v_mae = float(iq.np.mean(iq.np.abs(cv.astype(iq.np.float64) - rv.astype(iq.np.float64))))
+    else:
+        ny = float(max(1, height * width))
+        nu = float(max(1, (height // 2) * (width // 2)))
+        y_abs = sum(abs(cy[r][c] - ry[r][c]) for r in range(height) for c in range(width))
+        y_sq = sum((cy[r][c] - ry[r][c]) ** 2 for r in range(height) for c in range(width))
+        y_mae = y_abs / ny
+        y_rmse = math.sqrt(y_sq / ny)
+        u_mae = sum(abs(cu[r][c] - ru[r][c]) for r in range(height // 2) for c in range(width // 2)) / nu
+        v_mae = sum(abs(cv[r][c] - rv[r][c]) for r in range(height // 2) for c in range(width // 2)) / nu
+    y_psnr = 99.0 if y_rmse <= 1e-9 else 20.0 * math.log10(255.0 / y_rmse)
+
+    # Full-frame RGB (optionally subsampled for 12MP speed) + 7 Hard Metric Gates
+    step = max(1, int(subsample)) if min(width, height) >= 512 else 1
+    ref_rgb = yuv420_to_rgb(ry, ru, rv, subsample=step)
+    cand_rgb = yuv420_to_rgb(cy, cu, cv, subsample=step)
+    hm_full_vals = compute_paired_photo_hard_metrics(ref_rgb, cand_rgb)
+    hard_gate_full = iq.evaluate_hard_parity_gates(
+        hm_full_vals,
+        thresholds=thr,
+        cam3ad_peak_rss_mb=cam3ad_peak_rss_mb,
+        require_all=(cam3ad_peak_rss_mb is not None),
+    )
+
+    # Optional native 1:1 center crop (e.g. 1024x1024) hard metrics when frame is large enough
+    center_hm: Optional[Dict[str, Any]] = None
+    if center_crop_px > 0 and width >= center_crop_px and height >= center_crop_px:
+        cpx = center_crop_px & ~1
+        y0 = ((height - cpx) // 2) & ~1
+        x0 = ((width - cpx) // 2) & ~1
+        if iq.np is not None and isinstance(ry, iq.np.ndarray):
+            ref_c_rgb = yuv420_to_rgb(
+                ry[y0 : y0 + cpx, x0 : x0 + cpx],
+                ru[y0 // 2 : (y0 + cpx) // 2, x0 // 2 : (x0 + cpx) // 2],
+                rv[y0 // 2 : (y0 + cpx) // 2, x0 // 2 : (x0 + cpx) // 2],
+                subsample=1,
+            )
+            cand_c_rgb = yuv420_to_rgb(
+                cy[y0 : y0 + cpx, x0 : x0 + cpx],
+                cu[y0 // 2 : (y0 + cpx) // 2, x0 // 2 : (x0 + cpx) // 2],
+                cv[y0 // 2 : (y0 + cpx) // 2, x0 // 2 : (x0 + cpx) // 2],
+                subsample=1,
+            )
+        else:
+            ref_c_rgb = yuv420_to_rgb(
+                [row[x0 : x0 + cpx] for row in ry[y0 : y0 + cpx]],
+                [row[x0 // 2 : (x0 + cpx) // 2] for row in ru[y0 // 2 : (y0 + cpx) // 2]],
+                [row[x0 // 2 : (x0 + cpx) // 2] for row in rv[y0 // 2 : (y0 + cpx) // 2]],
+                subsample=1,
+            )
+            cand_c_rgb = yuv420_to_rgb(
+                [row[x0 : x0 + cpx] for row in cy[y0 : y0 + cpx]],
+                [row[x0 // 2 : (x0 + cpx) // 2] for row in cu[y0 // 2 : (y0 + cpx) // 2]],
+                [row[x0 // 2 : (x0 + cpx) // 2] for row in cv[y0 // 2 : (y0 + cpx) // 2]],
+                subsample=1,
+            )
+        c_vals = compute_paired_photo_hard_metrics(ref_c_rgb, cand_c_rgb)
+        c_gate = iq.evaluate_hard_parity_gates(c_vals, thresholds=thr, cam3ad_peak_rss_mb=cam3ad_peak_rss_mb, require_all=False)
+        center_hm = {
+            "crop_px": cpx,
+            "overall_pass": c_gate["overall_pass"],
+            "values": c_vals,
+            "failures": c_gate["failures"],
+        }
+
+    spatial = compute_spatial_corner_diagnostics(ry, ru, rv, cy, cu, cv)
+    luma_bands = compute_luminance_band_diagnostics(ry, ru, rv, cy, cu, cv)
+
+    return {
+        "width": width,
+        "height": height,
+        "subsample": step,
+        "ref_fmt": ref_fmt.lower(),
+        "detected_cand_fmt": detected_fmt,
+        "y_mae": round(y_mae, 4),
+        "y_rmse": round(y_rmse, 4),
+        "y_psnr_db": round(y_psnr, 3),
+        "u_mae": round(u_mae, 4),
+        "v_mae": round(v_mae, 4),
+        "uv_mae_same": round(mae_same, 4),
+        "uv_mae_swap": round(mae_swap, 4),
+        "yuv_stats": {
+            "ref": compute_yuv_plane_stats(ry, ru, rv, label=f"ref_{ref_fmt.lower()}"),
+            "cand": compute_yuv_plane_stats(cy, cu, cv, label=f"cand_{detected_fmt}"),
+        },
+        "hard_metrics": hard_gate_full,
+        "hard_metrics_raw": hm_full_vals,
+        "center_crop_hard_metrics": center_hm,
+        "spatial_corners": spatial,
+        "luminance_bands": luma_bands,
+        "overall_pass": bool(hard_gate_full["overall_pass"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wave 50: Qualcomm Titan 980 CDM Register & DMI LUT Byte-Exact 0-Diff Engine
+# ---------------------------------------------------------------------------
+
+def decode_cdm_stream_bytes(data: bytes) -> Tuple[Dict[int, int], List[Dict[str, Any]]]:
+    """Decode Titan 980 CDM stream bytes into `{reg_offset: last_val}` and ordered DMI descriptor list."""
+    regs: Dict[int, int] = {}
+    dmis: List[Dict[str, Any]] = []
+    nwords = len(data) // 4
+    if nwords <= 0:
+        return regs, dmis
+    words = struct.unpack_from(f"<{nwords}I", data, 0)
+    idx = 0
+    base_off = 0
+    while idx < nwords:
+        hdr = words[idx]
+        op = (hdr >> 24) & 0xFF
+        if op in (CDM_CMD_DMI, CDM_CMD_DMI32, CDM_CMD_DMI64):
+            if idx + 3 > nwords:
+                break
+            byte_len = (hdr & 0xFFFF) + 1
+            iova = words[idx + 1]
+            dmi_cfg = words[idx + 2]
+            dmis.append({
+                "cmd_byte_off": idx * 4,
+                "op": op,
+                "bytes": byte_len,
+                "iova": iova,
+                "dmi_cfg": dmi_cfg,
+                "dmi_addr": dmi_cfg & 0xFFFFFF,
+                "dmi_sel": (dmi_cfg >> 24) & 0xFF,
+            })
+            idx += 3
+        elif op == CDM_CMD_REG_CONT:
+            cnt = hdr & 0xFFFF
+            if idx + 2 + cnt > nwords:
+                break
+            reg_off = base_off + (words[idx + 1] & 0xFFFFFF)
+            for k in range(cnt):
+                regs[reg_off + 4 * k] = words[idx + 2 + k]
+            idx += 2 + cnt
+        elif op == CDM_CMD_REG_RANDOM:
+            cnt = hdr & 0xFFFF
+            if idx + 1 + 2 * cnt > nwords:
+                break
+            for k in range(cnt):
+                reg_off = base_off + (words[idx + 1 + 2 * k] & 0xFFFFFF)
+                regs[reg_off] = words[idx + 2 + 2 * k]
+            idx += 1 + 2 * cnt
+        elif op == CDM_CMD_BUFF_INDIRECT:
+            idx += 2
+        elif op == CDM_CMD_CHANGE_BASE:
+            base_off = hdr & 0xFFFFFF
+            idx += 1
+        elif op == CDM_CMD_PERF_CTRL:
+            idx += 1
+        elif op == CDM_CMD_GEN_IRQ:
+            idx += 2
+        elif op == CDM_CMD_WAIT_EVENT:
+            idx += 3
+        else:
+            break
+    return regs, dmis
+
+
+def _load_ios_cdm_files(ios_cdm_path: pathlib.Path) -> Tuple[Dict[str, Any], Dict[str, bytes]]:
+    """Read iOS `m2_cdm_manifest.json` & binary files from an extracted directory or `.tar` archive (read-only)."""
+    files: Dict[str, bytes] = {}
+    if ios_cdm_path.is_dir():
+        man_p = ios_cdm_path / "m2_cdm_manifest.json"
+        if not man_p.is_file():
+            raise FileNotFoundError(f"Missing m2_cdm_manifest.json in {ios_cdm_path}")
+        manifest = json.loads(man_p.read_text(encoding="utf-8", errors="replace"))
+        for p in ios_cdm_path.iterdir():
+            if p.is_file() and p.suffix == ".bin":
+                files[p.name] = p.read_bytes()
+        return manifest, files
+    if ios_cdm_path.is_file():
+        with tarfile.open(ios_cdm_path, "r:*") as tf:
+            manifest = {}
+            for mem in tf.getmembers():
+                if not mem.isfile():
+                    continue
+                bname = pathlib.Path(mem.name).name
+                fobj = tf.extractfile(mem)
+                if fobj is None:
+                    continue
+                raw = fobj.read()
+                if bname == "m2_cdm_manifest.json":
+                    manifest = json.loads(raw.decode("utf-8", errors="replace"))
+                elif bname.endswith(".bin"):
+                    files[bname] = raw
+        if not manifest:
+            raise FileNotFoundError(f"Missing m2_cdm_manifest.json inside {ios_cdm_path}")
+        return manifest, files
+    raise FileNotFoundError(f"iOS CDM path not found: {ios_cdm_path}")
+
+
+def _resolve_android_dmi_payloads(
+    pkt_golden: Dict[str, Any],
+    ebpf_dir: pathlib.Path,
+    ios_dmis_by_cfg: Optional[Dict[int, List[bytes]]] = None,
+) -> Tuple[Dict[int, int], List[Dict[str, Any]]]:
+    """Decode all Android Golden CDM streams & resolve 100% of DMI LUT payloads (`unmapped == 0`)."""
+    seq = int(pkt_golden.get("seq") or 0)
+    regs: Dict[int, int] = {}
+    file_cache: Dict[str, bytes] = {}
+
+    def _read_eb(fname: str) -> bytes:
+        if fname not in file_cache:
+            fp = ebpf_dir / fname
+            file_cache[fname] = fp.read_bytes() if fp.is_file() else b""
+        return file_cache[fname]
+
+    # Collect per-stream decoded CDM commands
+    stream_entries: List[Tuple[str, List[Dict[str, Any]]]] = []
+    for st in pkt_golden.get("cdm_streams") or []:
+        fname = str(st.get("file") or "")
+        buf = _read_eb(fname)
+        off = int(st["start_off"], 16) if isinstance(st.get("start_off"), str) else int(st.get("start_off") or 0)
+        blen = int(st.get("bytes") or 0)
+        chunk = buf[off : off + blen]
+        s_regs, s_dmis = decode_cdm_stream_bytes(chunk)
+        regs.update(s_regs)
+        if s_dmis:
+            stream_entries.append((fname, s_dmis))
+
+    # Group DMIs by source CDM stream file to determine each buffer's exact IOVA base
+    by_src: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    for fname, s_dmis in stream_entries:
+        for d in s_dmis:
+            d["_src_file"] = fname
+            by_src[fname].append(d)
+
+    # Candidate auxiliary DMI pool files for this packet seq (e.g. IPE680 `cmd_p71_00b30041.bin`)
+    seq_cmd_files: List[Tuple[str, bytes]] = []
+    if seq > 0 and ebpf_dir.is_dir():
+        for fp in sorted(ebpf_dir.glob(f"cmd_p{seq}_*.bin")):
+            seq_cmd_files.append((fp.name, _read_eb(fp.name)))
+
+    resolved_dmis: List[Dict[str, Any]] = []
+    for fname, d_list in by_src.items():
+        min_iova = min(d["iova"] for d in d_list)
+        max_end = max(d["iova"] + d["bytes"] for d in d_list)
+        span = max_end - min_iova
+
+        # Candidate buffers: owning stream buffer first, then seq-matched auxiliary DMI pool buffers (e.g. IPE680 `cmd_p71_00b30041.bin`)
+        own_buf = _read_eb(fname)
+        cand_bufs: List[Tuple[str, bytes]] = []
+        seen_names: set = set()
+        if own_buf and len(own_buf) >= span:
+            cand_bufs.append((fname, own_buf))
+            seen_names.add(fname)
+        for p_name, pbuf in sorted(seq_cmd_files, key=lambda x: len(x[1]), reverse=True):
+            if p_name not in seen_names and len(pbuf) >= span:
+                cand_bufs.append((p_name, pbuf))
+                seen_names.add(p_name)
+
+        target_buf: Optional[bytes] = None
+        target_base: Optional[int] = None
+
+        # 1) All-occurrence non-zero DMI payload consensus anchoring across candidate buffers.
+        #    Multi-pass ring pools (like Titan 980 IPE680 `cmd_p71_00b30041.bin`, 0x94000 bytes at 64KB-aligned 0x80e80000)
+        #    may contain earlier frames' identical LUTs at smaller offsets, so we scan EVERY occurrence of each non-zero
+        #    payload and pick the bounds-valid base maximizing `(distinct_dmi_votes, is_64k_aligned, is_4k_aligned, matched_bytes)`.
+        if ios_dmis_by_cfg and cand_bufs:
+            best_score: Optional[Tuple[int, int, int, int]] = None
+            for _, pbuf in cand_bufs:
+                buf_len = len(pbuf)
+                votes: Dict[int, int] = collections.defaultdict(int)
+                byte_votes: Dict[int, int] = collections.defaultdict(int)
+                for d in d_list:
+                    cands = ios_dmis_by_cfg.get(d["dmi_cfg"]) or []
+                    d_len = d["bytes"]
+                    d_iova = d["iova"]
+                    seen_cb_for_dmi: set = set()
+                    for ib in cands:
+                        if len(ib) != d_len or d_len < 16 or not any(ib):
+                            continue
+                        start = 0
+                        while True:
+                            pos = pbuf.find(ib, start)
+                            if pos < 0:
+                                break
+                            cb = d_iova - pos
+                            if cb not in seen_cb_for_dmi:
+                                if (min_iova - cb) >= 0 and (max_end - cb) <= buf_len:
+                                    seen_cb_for_dmi.add(cb)
+                                    votes[cb] += 1
+                                    byte_votes[cb] += d_len
+                            start = pos + 4
+                for cb, vcnt in votes.items():
+                    sc = (
+                        vcnt,
+                        1 if (cb & 0xFFFF) == 0 else 0,
+                        1 if (cb & 0xFFF) == 0 else 0,
+                        byte_votes[cb],
+                    )
+                    if best_score is None or sc > best_score:
+                        best_score = sc
+                        target_buf = pbuf
+                        target_base = cb
+
+        # 2) Deterministic fallback when no iOS reference payloads matched (or standalone Android decode)
+        if target_buf is None:
+            for _, pbuf in cand_bufs:
+                buf_len = len(pbuf)
+                low_64k = ((max_end - buf_len + 0xFFFF) & ~0xFFFF) if max_end > buf_len else 0
+                for cand_base in (min_iova & ~0xFFFF, low_64k, min_iova & ~0xFFF, min_iova):
+                    if (min_iova - cand_base) >= 0 and (max_end - cand_base) <= buf_len:
+                        target_buf = pbuf
+                        target_base = cand_base
+                        break
+                if target_buf is not None:
+                    break
+
+        for d in d_list:
+            payload: Optional[bytes] = None
+            if target_buf is not None and target_base is not None:
+                poff = d["iova"] - target_base
+                if 0 <= poff and poff + d["bytes"] <= len(target_buf):
+                    payload = target_buf[poff : poff + d["bytes"]]
+            resolved_dmis.append({
+                "dmi_cfg": d["dmi_cfg"],
+                "dmi_addr": d["dmi_addr"],
+                "dmi_sel": d["dmi_sel"],
+                "bytes": d["bytes"],
+                "payload": payload,
+            })
+    return regs, resolved_dmis
+
+
+def diff_cdm_device(
+    dev_name: str,
+    android_regs: Dict[int, int],
+    android_dmis: Sequence[Dict[str, Any]],
+    ios_regs: Dict[int, int],
+    ios_dmis: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Perform exact register-by-register & DMI-LUT word-by-word diff between Android Golden and iOS CDM."""
+    dev_l = dev_name.lower()
+    common_addrs = sorted(set(android_regs) & set(ios_regs))
+    only_a = sorted(set(android_regs) - set(ios_regs))
+    only_i = sorted(set(ios_regs) - set(android_regs))
+    reg_diffs: List[Dict[str, Any]] = []
+    for addr in common_addrs:
+        av = android_regs[addr]
+        iv = ios_regs[addr]
+        if av != iv:
+            reg_diffs.append({
+                "addr": f"0x{addr:06x}",
+                "android": f"0x{av:08x}",
+                "ios": f"0x{iv:08x}",
+                "abs_delta": abs(int(iv) - int(av)),
+            })
+    regs_total = len(common_addrs)
+    regs_matched = regs_total - len(reg_diffs)
+
+    # Align DMI LUT uploads by `(dmi_cfg, bytes)` in chronological order (handles multi-pass stripes cleanly)
+    a_buckets: Dict[Tuple[int, int], List[Optional[bytes]]] = collections.defaultdict(list)
+    i_buckets: Dict[Tuple[int, int], List[Optional[bytes]]] = collections.defaultdict(list)
+    for d in android_dmis:
+        a_buckets[(int(d["dmi_cfg"]), int(d["bytes"]))].append(d.get("payload"))
+    for d in ios_dmis:
+        i_buckets[(int(d["dmi_cfg"]), int(d["bytes"]))].append(d.get("payload"))
+
+    dmis_total = 0
+    dmis_matched = 0
+    dmis_diff = 0
+    dmis_unmapped = 0
+    dmi_diff_groups: List[Dict[str, Any]] = []
+    all_keys = sorted(set(a_buckets) | set(i_buckets))
+    for cfg, blen in all_keys:
+        al = a_buckets.get((cfg, blen)) or []
+        il = i_buckets.get((cfg, blen)) or []
+        n_pair = min(len(al), len(il))
+        dmis_unmapped += abs(len(al) - len(il))
+        grp_diffs = 0
+        first_w_a: Optional[int] = None
+        first_w_i: Optional[int] = None
+        words_diff_max = 0
+        words_total = blen // 4
+        for idx_p in range(n_pair):
+            dmis_total += 1
+            ap = al[idx_p]
+            ip = il[idx_p]
+            if ap is None or ip is None:
+                dmis_unmapped += 1
+                continue
+            if ap == ip:
+                dmis_matched += 1
+            else:
+                dmis_diff += 1
+                grp_diffs += 1
+                if words_total > 0:
+                    aw = struct.unpack_from(f"<{words_total}I", ap, 0)
+                    iw = struct.unpack_from(f"<{words_total}I", ip, 0)
+                    wd = sum(1 for x, y in zip(aw, iw) if x != y)
+                    words_diff_max = max(words_diff_max, wd)
+                    if first_w_a is None:
+                        for x, y in zip(aw, iw):
+                            if x != y:
+                                first_w_a, first_w_i = x, y
+                                break
+        if grp_diffs > 0:
+            mod_lbl = TITAN980_DMI_MODULE_MAP.get((dev_l, cfg & 0xFFFFFF), f"{dev_l.upper()}_DMI_0x{cfg & 0xFFFFFF:06x}")
+            dmi_diff_groups.append({
+                "dmi_cfg": f"0x{cfg:08x}",
+                "module": mod_lbl,
+                "bytes": blen,
+                "diff_instances": grp_diffs,
+                "total_instances": n_pair,
+                "words_diff_max": words_diff_max,
+                "words_total": words_total,
+                "first_android_word": f"0x{first_w_a:x}" if first_w_a is not None else None,
+                "first_ios_word": f"0x{first_w_i:x}" if first_w_i is not None else None,
+            })
+
+    return {
+        "dev": dev_l.upper(),
+        "regs_total": regs_total,
+        "regs_matched": regs_matched,
+        "regs_diff": len(reg_diffs),
+        "regs_only_android": len(only_a),
+        "regs_only_ios": len(only_i),
+        "reg_diffs": reg_diffs[:32],
+        "dmis_total": dmis_total,
+        "dmis_matched": dmis_matched,
+        "dmis_diff": dmis_diff,
+        "dmis_unmapped": dmis_unmapped,
+        "dmi_diff_groups": dmi_diff_groups,
+        "zero_diff_ok": bool(len(reg_diffs) == 0 and dmis_diff == 0 and dmis_unmapped == 0 and regs_total > 0),
+    }
+
+
+def evaluate_cdm_golden_vs_ios(
+    golden_manifest_path: pathlib.Path,
+    ebpf_dir: pathlib.Path,
+    ios_cdm_path: pathlib.Path,
+    *,
+    ofe_key: str = "ofe_1f_converged_seq69",
+    ipe_key: str = "ipe_1f_converged_seq71",
+) -> Dict[str, Any]:
+    """Compare Stock Android `eea_cdm_golden_manifest.json` + `ebpf_mfnr/` against iOS `m2_cdm_manifest.json`."""
+    gm = json.loads(golden_manifest_path.read_text(encoding="utf-8", errors="replace"))
+    grp = gm.get("golden_reference_packets") or {}
+    ios_man, ios_files = _load_ios_cdm_files(ios_cdm_path)
+    ios_pkts = {str(p.get("dev") or "").lower(): p for p in (ios_man.get("packets") or [])}
+
+    results: Dict[str, Any] = {}
+    for dev_l, gkey in (("ofe", ofe_key), ("ipe", ipe_key)):
+        gpkt = grp.get(gkey)
+        ipkt = ios_pkts.get(dev_l)
+        if not gpkt or not ipkt:
+            continue
+        ios_regs: Dict[int, int] = {}
+        ios_dmis: List[Dict[str, Any]] = []
+        ios_by_cfg: Dict[int, List[bytes]] = collections.defaultdict(list)
+        for st in ipkt.get("cdm_streams") or []:
+            s_raw = ios_files.get(str(st.get("file") or ""), b"")
+            s_regs, _ = decode_cdm_stream_bytes(s_raw)
+            ios_regs.update(s_regs)
+            for dl in st.get("dmi_luts") or []:
+                d_addr = int(dl["dmi_addr"], 16) if isinstance(dl.get("dmi_addr"), str) else int(dl.get("dmi_addr") or 0)
+                d_sel = int(dl.get("dmi_sel") or 0)
+                d_cfg = ((d_sel & 0xFF) << 24) | (d_addr & 0xFFFFFF)
+                d_bytes = ios_files.get(str(dl.get("file") or ""))
+                ios_dmis.append({
+                    "dmi_cfg": d_cfg,
+                    "dmi_addr": d_addr,
+                    "dmi_sel": d_sel,
+                    "bytes": int(dl.get("bytes") or (len(d_bytes) if d_bytes else 0)),
+                    "payload": d_bytes,
+                })
+                if d_bytes:
+                    ios_by_cfg[d_cfg].append(d_bytes)
+
+        a_regs, a_dmis = _resolve_android_dmi_payloads(gpkt, ebpf_dir, ios_dmis_by_cfg=ios_by_cfg)
+        results[dev_l] = diff_cdm_device(dev_l, a_regs, a_dmis, ios_regs, ios_dmis)
+        results[dev_l]["golden_key"] = gkey
+
+    all_unmapped = sum(int(v["dmis_unmapped"]) for v in results.values())
+    all_zero_diff = bool(results and all(v["zero_diff_ok"] for v in results.values()))
+    return {
+        "ofe": results.get("ofe"),
+        "ipe": results.get("ipe"),
+        "total_unmapped": all_unmapped,
+        "zero_diff_ok": all_zero_diff,
+    }
+
+
+def evaluate_seq69_replay(
+    ref_nv12_path: pathlib.Path,
+    cand_nv12_path: pathlib.Path,
+    *,
+    scene_id: str = "seq69_same_raw_replay",
+    width: int = 4096,
+    height: int = 3072,
+    ref_fmt: str = "nv21",
+    cand_fmt: str = "auto",
+    subsample: int = 2,
+    center_crop_px: int = 1024,
+    golden_manifest_path: Optional[pathlib.Path] = None,
+    ebpf_dir: Optional[pathlib.Path] = None,
+    ios_cdm_path: Optional[pathlib.Path] = None,
+    ofe_key: str = "ofe_1f_converged_seq69",
+    ipe_key: str = "ipe_1f_converged_seq71",
+    cam3ad_log_path: Optional[pathlib.Path] = None,
+    require_cdm_zero_diff: bool = False,
+    thresholds: Optional[iq.StockParity5Thresholds] = None,
+) -> Dict[str, Any]:
+    """Run unified Same-RAW NV12/NV21 + Spatial/Tone-Band + Optional CDM/DMI 0-Diff Parity Audit."""
+    thr = thresholds or iq.StockParity5Thresholds()
+    log_txt = cam3ad_log_path.read_text(encoding="utf-8", errors="replace") if (cam3ad_log_path and cam3ad_log_path.is_file()) else ""
+    m3_tel = iq.parse_m3_stock_so_log(log_txt) if log_txt else None
+    peak_rss_mb = m3_tel["peak_rss_mb"] if (m3_tel and m3_tel.get("peak_rss_mb") is not None) else None
+    stock_so_enforced = bool(m3_tel["used_stock_so_enforced"]) if (m3_tel and m3_tel.get("m3_mf_events", 0) > 0) else True
+
+    nv_res = evaluate_nv12_pair(
+        ref_nv12_path,
+        cand_nv12_path,
+        width=width,
+        height=height,
+        ref_fmt=ref_fmt,
+        cand_fmt=cand_fmt,
+        subsample=subsample,
+        center_crop_px=center_crop_px,
+        cam3ad_peak_rss_mb=peak_rss_mb,
+        thresholds=thr,
+    )
+
+    cdm_res: Optional[Dict[str, Any]] = None
+    if golden_manifest_path and ebpf_dir and ios_cdm_path:
+        cdm_res = evaluate_cdm_golden_vs_ios(
+            golden_manifest_path,
+            ebpf_dir,
+            ios_cdm_path,
+            ofe_key=ofe_key,
+            ipe_key=ipe_key,
+        )
+
+    checks: List[Dict[str, Any]] = list(nv_res["hard_metrics"]["checks"])
+    failures: List[str] = list(nv_res["hard_metrics"]["failures"])
+    warnings: List[str] = []
+    safety_breaches: List[str] = []
+
+    if not stock_so_enforced:
+        safety_breaches.append("STOCK_SO_BYPASS_VIOLATION")
+        failures.append("stage3_used_stock_so_enforced: USED_STOCK_SO=0 bypass detected in cam3ad log")
+    if not nv_res["hard_metrics"]["overall_pass"]:
+        safety_breaches.append("HARD_METRIC_PARITY_BREACH")
+    if nv_res["spatial_corners"]["radial_chroma_drift_flag"]:
+        warnings.append(
+            f"radial_chroma_drift: center_dU={nv_res['spatial_corners']['center_dU']} "
+            f"corner_max_abs_dU={nv_res['spatial_corners']['corner_max_abs_dU']} "
+            f"(suspect LSC502 shading/WB table)"
+        )
+    if nv_res["luminance_bands"]["shadow_lift_detected"]:
+        warnings.append(
+            f"shadow_tone_lift: shadow_max_abs_dY={nv_res['luminance_bands']['shadow_max_abs_dY']} "
+            f"(suspect OFE LTM203/SWTMC shadow curve)"
+        )
+    if cdm_res is not None:
+        unmapped_ok = (cdm_res["total_unmapped"] == 0)
+        checks.append({
+            "name": "stage4_cdm_dmi_all_mapped",
+            "pass": unmapped_ok,
+            "detail": f"total_unmapped={cdm_res['total_unmapped']}",
+        })
+        if not unmapped_ok:
+            failures.append(f"stage4_cdm_dmi_all_mapped: unmapped={cdm_res['total_unmapped']}")
+        if require_cdm_zero_diff:
+            checks.append({
+                "name": "stage4_cdm_zero_diff",
+                "pass": cdm_res["zero_diff_ok"],
+                "detail": f"ofe_reg_diff={cdm_res['ofe']['regs_diff'] if cdm_res.get('ofe') else '-'} ofe_dmi_diff={cdm_res['ofe']['dmis_diff'] if cdm_res.get('ofe') else '-'} ipe_reg_diff={cdm_res['ipe']['regs_diff'] if cdm_res.get('ipe') else '-'} ipe_dmi_diff={cdm_res['ipe']['dmis_diff'] if cdm_res.get('ipe') else '-'}",
+            })
+            if not cdm_res["zero_diff_ok"]:
+                failures.append("stage4_cdm_zero_diff: non-zero OFE/IPE register or DMI diff detected")
+                safety_breaches.append("STAGE4_CDM_DIFF_BREACH")
+
+    checks_passed = sum(1 for c in checks if c["pass"])
+    checks_failed = len(checks) - checks_passed
+    overall_pass = bool(checks_failed == 0 and stock_so_enforced and len(safety_breaches) == 0)
+    return {
+        "schema": STOCK_PARITY_5STAGE_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "mode": "seq69-same-raw-nv12-cdm-replay",
+        "scene_id": scene_id,
+        "source": f"{ref_nv12_path.name}_vs_{cand_nv12_path.name}",
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "stock_so_enforced": stock_so_enforced,
+        "checks_passed": checks_passed,
+        "checks_failed": checks_failed,
+        "safety_breaches": safety_breaches,
+        "warnings": warnings,
+        "failures": failures,
+        "checks": checks,
+        "nv12_parity": nv_res,
+        "cdm_diff": cdm_res,
+    }
+
+
+def _make_synthetic_nv21_bytes(
+    width: int = 64,
+    height: int = 64,
+    *,
+    corner_u_bias: float = 0.0,
+    shadow_y_lift: float = 0.0,
+    shadow_noise_amp: float = 0.0,
+    as_nv12: bool = False,
+) -> bytes:
+    """Build deterministic synthetic YUV420 NV21/NV12 frame covering shadow/mid/highlight + corners (pure Python)."""
+    y_plane = bytearray(width * height)
+    uv_plane = bytearray((width // 2) * (height // 2) * 2)
+    for r in range(height):
+        for c in range(width):
+            if r < height // 2:
+                if 8 <= r <= 24 and 8 <= c <= width - 8 and ((c % 4) in (0, 1)):
+                    yv = 232.0
+                elif 8 <= r <= 24 and 8 <= c <= width - 8 and ((c % 4) in (2, 3)):
+                    yv = 26.0 + shadow_y_lift
+                else:
+                    n = float(((c * 7 + r * 13) % 5) - 2) * (1.0 + shadow_noise_amp)
+                    yv = 30.0 + shadow_y_lift + n
+            elif c < width // 2:
+                tex = 8.0 if ((c // 2 + r // 2) % 2 == 0) else -8.0
+                yv = 128.0 + tex
+            else:
+                n = float(((c * 11 + r * 17) % 7) - 3) * (1.0 + shadow_noise_amp)
+                yv = 58.0 + shadow_y_lift + n
+            y_plane[r * width + c] = max(0, min(255, int(round(yv))))
+
+    cw = width // 2
+    ch = height // 2
+    for r in range(ch):
+        for c in range(cw):
+            in_corner = (r < ch // 4 or r >= ch - ch // 4) and (c < cw // 4 or c >= cw - cw // 4)
+            # Subtle warm chroma patch in bottom-right so NV12 vs NV21 UV order is uniquely distinguishable
+            base_u = 118.0 if (r >= ch // 2 and c >= cw // 2) else 128.0
+            base_v = 140.0 if (r >= ch // 2 and c >= cw // 2) else 128.0
+            u_val = max(0, min(255, int(round(base_u + (corner_u_bias if in_corner else 0.0)))))
+            v_val = max(0, min(255, int(round(base_v))))
+            idx = (r * cw + c) * 2
+            if as_nv12:
+                uv_plane[idx] = u_val
+                uv_plane[idx + 1] = v_val
+            else:
+                uv_plane[idx] = v_val
+                uv_plane[idx + 1] = u_val
+    return bytes(y_plane) + bytes(uv_plane)
+
+
+def _encode_synthetic_cdm_stream(reg_writes: Sequence[Tuple[int, int]], dmi_specs: Sequence[Tuple[int, int, int]]) -> bytes:
+    """Encode a minimal valid Titan 980 CDM stream (`REG_CONT` + `DMI`) for offline 0-diff unit tests."""
+    words: List[int] = []
+    for addr, val in reg_writes:
+        words.append((CDM_CMD_REG_CONT << 24) | 1)
+        words.append(addr & 0xFFFFFF)
+        words.append(val & 0xFFFFFFFF)
+    for dmi_cfg, iova, blen in dmi_specs:
+        words.append((CDM_CMD_DMI << 24) | ((blen - 1) & 0xFFFF))
+        words.append(iova & 0xFFFFFFFF)
+        words.append(dmi_cfg & 0xFFFFFFFF)
+    return struct.pack(f"<{len(words)}I", *words)
+
+
 def run_offline_stock_parity_5stage_suite() -> Dict[str, Any]:
     """Deterministic CI suite: 3 clean multi-sensor paired scenes PASS + 12 fail-closed negative guards."""
     positive_scenes = [
@@ -670,9 +1760,60 @@ def run_offline_stock_parity_5stage_suite() -> Dict[str, Any]:
     s["ios"]["stage5"]["color_profile"] = "sRGB IEC61966-2.1"
     _check_neg("neg_stage5_non_p3_srgb_profile", s, expect_sub="stage5_display_p3_color_profile")
 
+    # Wave 50 Positive & Negative Self-Checks: NV12/NV21 Spatial/Tone-Band + Titan 980 CDM/DMI 0-Diff
+    ref_nv21 = _make_synthetic_nv21_bytes(64, 64)
+    cand_nv12_clean = _make_synthetic_nv21_bytes(64, 64, as_nv12=True)
+    nv_ok = evaluate_nv12_pair(ref_nv21, cand_nv12_clean, width=64, height=64, ref_fmt="nv21", cand_fmt="auto", subsample=1, center_crop_px=32, cam3ad_peak_rss_mb=224.5)
+
+    # Synthetic Titan 980 OFE CDM 0-diff positive check (0x0100d408 LSC502 + 0x00d274 reg)
+    lut_a = struct.pack("<8I", 0x02EBCC6B, 0x02EBCC6C, 0x02EBCC6D, 0x02EBCC6E, 0x02EBCC6F, 0x02EBCC70, 0x02EBCC71, 0x02EBCC72)
+    cdm_clean_bytes = _encode_synthetic_cdm_stream([(0x00D274, 0x00000100), (0x011D00, 0x00000AD9)], [(0x0100D408, 0x80F50400, len(lut_a))])
+    r_cdm_a, d_cdm_a = decode_cdm_stream_bytes(cdm_clean_bytes)
+    d_cdm_a[0]["payload"] = lut_a
+    cdm_zero = diff_cdm_device("ofe", r_cdm_a, d_cdm_a, dict(r_cdm_a), [dict(d_cdm_a[0])])
+
+    w50_nv_cdm_ok = bool(
+        nv_ok["overall_pass"]
+        and nv_ok["detected_cand_fmt"] == "nv12"
+        and not nv_ok["spatial_corners"]["radial_chroma_drift_flag"]
+        and not nv_ok["luminance_bands"]["shadow_lift_detected"]
+        and cdm_zero["zero_diff_ok"]
+        and cdm_zero["dmis_unmapped"] == 0
+    )
+
+    # 13. Wave 50 Negative: NV21 LSC502 radial blue corner cast (center dU=0 vs corners dU=+14)
+    cand_corner_cast = _make_synthetic_nv21_bytes(64, 64, corner_u_bias=14.0)
+    nv_lsc = evaluate_nv12_pair(ref_nv21, cand_corner_cast, width=64, height=64, ref_fmt="nv21", cand_fmt="nv21", subsample=1, center_crop_px=0)
+    lsc_caught = bool(nv_lsc["spatial_corners"]["radial_chroma_drift_flag"] and nv_lsc["spatial_corners"]["corner_max_abs_dU"] >= 10.0)
+    neg_guards["neg_w50_nv21_lsc502_radial_blue_corner_cast"] = "CAUGHT" if lsc_caught else "MISSED"
+    neg_details["neg_w50_nv21_lsc502_radial_blue_corner_cast"] = f"radial_drift={nv_lsc['spatial_corners']['radial_chroma_drift_flag']} corner_max_dU={nv_lsc['spatial_corners']['corner_max_abs_dU']}"
+
+    # 14. Wave 50 Negative: NV21 OFE LTM203/SWTMC shadow lift + dark noise > 1.15x
+    cand_shadow_lift = _make_synthetic_nv21_bytes(64, 64, shadow_y_lift=10.0, shadow_noise_amp=2.0)
+    nv_ltm = evaluate_nv12_pair(ref_nv21, cand_shadow_lift, width=64, height=64, ref_fmt="nv21", cand_fmt="nv21", subsample=1, center_crop_px=0)
+    ltm_caught = bool(not nv_ltm["overall_pass"] and nv_ltm["luminance_bands"]["shadow_lift_detected"])
+    neg_guards["neg_w50_nv21_ltm203_shadow_lift_and_dark_noise"] = "CAUGHT" if ltm_caught else "MISSED"
+    neg_details["neg_w50_nv21_ltm203_shadow_lift_and_dark_noise"] = f"pass={nv_ltm['overall_pass']} shadow_lift={nv_ltm['luminance_bands']['shadow_lift_detected']} max_dY={nv_ltm['luminance_bands']['shadow_max_abs_dY']}"
+
+    # 15. Wave 50 Negative: Titan 980 OFE CDM reg & LSC502 DMI LUT diff caught with unmapped==0
+    lut_i = struct.pack("<8I", 0x03234D5B, 0x02EBCC6C, 0x02EBCC6D, 0x02EBCC6E, 0x02EBCC6F, 0x02EBCC70, 0x02EBCC71, 0x02EBCC72)
+    r_cdm_i = dict(r_cdm_a)
+    r_cdm_i[0x00D274] = 0x00000101
+    d_cdm_i = [dict(d_cdm_a[0], payload=lut_i)]
+    cdm_diff = diff_cdm_device("ofe", r_cdm_a, d_cdm_a, r_cdm_i, d_cdm_i)
+    cdm_caught = bool(
+        not cdm_diff["zero_diff_ok"]
+        and cdm_diff["regs_diff"] == 1
+        and cdm_diff["dmis_diff"] == 1
+        and cdm_diff["dmis_unmapped"] == 0
+        and cdm_diff["dmi_diff_groups"][0]["module"] == "LSC502"
+    )
+    neg_guards["neg_w50_cdm_ofe_reg_and_lsc502_dmi_diff"] = "CAUGHT" if cdm_caught else "MISSED"
+    neg_details["neg_w50_cdm_ofe_reg_and_lsc502_dmi_diff"] = f"regs_diff={cdm_diff['regs_diff']} dmis_diff={cdm_diff['dmis_diff']} unmapped={cdm_diff['dmis_unmapped']}"
+
     neg_passed = sum(1 for v in neg_guards.values() if v == "CAUGHT")
     neg_failed = len(neg_guards) - neg_passed
-    all_ok = bool(pos_suite["overall_pass"] and neg_failed == 0)
+    all_ok = bool(pos_suite["overall_pass"] and w50_nv_cdm_ok and neg_failed == 0)
     scenarios = {
         sc["scene_id"]: {
             "verdict": sc["verdict"],
@@ -685,6 +1826,13 @@ def run_offline_stock_parity_5stage_suite() -> Dict[str, Any]:
         }
         for sc in pos_suite["scenes"]
     }
+    scenarios["wave50_nv12_auto_and_cdm_zero_diff"] = {
+        "verdict": "PASS" if w50_nv_cdm_ok else "FAIL",
+        "checks_passed": 5 if w50_nv_cdm_ok else 0,
+        "checks_failed": 0 if w50_nv_cdm_ok else 1,
+        "detected_cand_fmt": nv_ok["detected_cand_fmt"],
+        "cdm_zero_diff_ok": cdm_zero["zero_diff_ok"],
+    }
     return {
         "schema": STOCK_PARITY_5STAGE_SCHEMA,
         "readonly": True,
@@ -694,8 +1842,8 @@ def run_offline_stock_parity_5stage_suite() -> Dict[str, Any]:
         "verdict": "PASS" if all_ok else "FAIL",
         "overall_pass": all_ok,
         "stock_so_enforced": bool(pos_suite["stock_so_enforced"]),
-        "checks_passed": int(pos_suite["checks_passed"]) + neg_passed,
-        "checks_failed": int(pos_suite["checks_failed"]) + neg_failed,
+        "checks_passed": int(pos_suite["checks_passed"]) + (5 if w50_nv_cdm_ok else 0) + neg_passed,
+        "checks_failed": int(pos_suite["checks_failed"]) + (0 if w50_nv_cdm_ok else 1) + neg_failed,
         "scenarios": scenarios,
         "negative_guards": neg_guards,
         "negative_guard_details": neg_details,
@@ -741,6 +1889,53 @@ def render_stock_parity_markdown(
                 f"| {_fmt(hv.get('white_text_clip_diff_pct'), '{:.3f}%')} | {_fmt(hv.get('stroke_contrast_ratio'), '{:.4f}')} "
                 f"| {_fmt(hv.get('sharpness_ratio'), '{:.3f}x')} | {_fmt(hv.get('dark_noise_ratio'), '{:.3f}x')} "
                 f"| {_fmt(hv.get('cam3ad_peak_rss_mb'), '{:.1f}')} |"
+            )
+
+    nv = report.get("nv12_parity")
+    if isinstance(nv, dict):
+        hv = (nv.get("hard_metrics") or {}).get("values") or {}
+        lines.extend([
+            f"## Same-RAW NV12/NV21 Pixel Parity (`{nv.get('width')}x{nv.get('height')}`, ref=`{nv.get('ref_fmt')}`, cand=`{nv.get('detected_cand_fmt')}`)",
+            f"- **Y Plane**: `MAE={nv.get('y_mae')}`, `RMSE={nv.get('y_rmse')}`, `PSNR={nv.get('y_psnr_db')} dB` | **UV**: `U_MAE={nv.get('u_mae')}`, `V_MAE={nv.get('v_mae')}`",
+            f"- **Hard Gates**: `SSIM={hv.get('ssim')}` (>=0.92), `dE00={hv.get('delta_e00_neutral')}/{hv.get('delta_e00_shadow')}` (<2.5), `TextClip={hv.get('white_text_clip_diff_pct')}%` (<0.5%), `Stroke={hv.get('stroke_contrast_ratio')}` (>=0.90), `Sharp={hv.get('sharpness_ratio')}x` (0.90..1.10x), `DarkNoise={hv.get('dark_noise_ratio')}x` (<=1.15x)",
+            "",
+            "### Spatial Center vs 4-Corner Diagnostics",
+            "| Region | dY | dU | dV | Y MAE | U MAE | V MAE |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for rname, rv in ((nv.get("spatial_corners") or {}).get("regions") or {}).items():
+            lines.append(f"| `{rname}` | {rv['dY']:+.3f} | {rv['dU']:+.3f} | {rv['dV']:+.3f} | {rv['y_mae']:.3f} | {rv['u_mae']:.3f} | {rv['v_mae']:.3f} |")
+        lines.extend([
+            "",
+            "### Luminance Tone-Band Error Breakdown",
+            "| Band | Pixels % | Ref Y | Cand Y | dY | Y MAE | dU | dV |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for b in (nv.get("luminance_bands") or {}).get("bands") or []:
+            dy_s = f"{b['dY']:+.3f}" if b.get("dY") is not None else "-"
+            du_s = f"{b['dU']:+.3f}" if b.get("dU") is not None else "-"
+            dv_s = f"{b['dV']:+.3f}" if b.get("dV") is not None else "-"
+            rm_s = f"{b['ref_y_mean']:.2f}" if b.get("ref_y_mean") is not None else "-"
+            cm_s = f"{b['cand_y_mean']:.2f}" if b.get("cand_y_mean") is not None else "-"
+            ym_s = f"{b['y_mae']:.3f}" if b.get("y_mae") is not None else "-"
+            lines.append(f"| `{b['band']}` | {b['pixel_pct']:.2f}% | {rm_s} | {cm_s} | {dy_s} | {ym_s} | {du_s} | {dv_s} |")
+
+    cdm = report.get("cdm_diff")
+    if isinstance(cdm, dict):
+        lines.extend([
+            "",
+            f"## Titan 980 CDM Register & DMI LUT 0-Diff Audit (`unmapped={cdm.get('total_unmapped', 0)}`, `zero_diff={cdm.get('zero_diff_ok')}`)",
+            "| HW Dev | Golden Key | Regs Matched | Regs Diff | DMIs Matched | DMIs Diff | Unmapped | Differing DMI Modules |",
+            "| :---: | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+        ])
+        for dk in ("ofe", "ipe"):
+            dv = cdm.get(dk)
+            if not isinstance(dv, dict):
+                continue
+            mods = ", ".join(f"{g['module']}({g['dmi_cfg']}x{g['diff_instances']})" for g in (dv.get("dmi_diff_groups") or [])) or "none"
+            lines.append(
+                f"| `{dv['dev']}` | `{dv.get('golden_key', '-')}` | {dv['regs_matched']}/{dv['regs_total']} | {dv['regs_diff']} "
+                f"| {dv['dmis_matched']}/{dv['dmis_total']} | {dv['dmis_diff']} | {dv['dmis_unmapped']} | {mods} |"
             )
 
     ngs = report.get("negative_guards")
@@ -802,6 +1997,54 @@ def render_stock_parity_html(
     if not scene_rows:
         scene_rows.append("<tr><td colspan='14'>No paired scenes evaluated.</td></tr>")
 
+    nv_section = ""
+    nv = report.get("nv12_parity")
+    if isinstance(nv, dict):
+        sp_rows = "".join(
+            f"<tr><td><code>{esc(rn)}</code></td><td><code>{rv['dY']:+.3f}</code></td><td><code>{rv['dU']:+.3f}</code></td>"
+            f"<td><code>{rv['dV']:+.3f}</code></td><td><code>{rv['y_mae']:.3f}</code></td></tr>"
+            for rn, rv in ((nv.get("spatial_corners") or {}).get("regions") or {}).items()
+        )
+        lb_rows_list: List[str] = []
+        for b in (nv.get("luminance_bands") or {}).get("bands") or []:
+            dy_s = f"{b['dY']:+.3f}" if b.get("dY") is not None else "-"
+            du_s = f"{b['dU']:+.3f}" if b.get("dU") is not None else "-"
+            dv_s = f"{b['dV']:+.3f}" if b.get("dV") is not None else "-"
+            lb_rows_list.append(
+                f"<tr><td><code>{esc(b['band'])}</code></td><td>{b['pixel_pct']:.2f}%</td>"
+                f"<td><code>{esc(dy_s)}</code></td><td><code>{esc(du_s)}</code></td><td><code>{esc(dv_s)}</code></td></tr>"
+            )
+        lb_rows = "".join(lb_rows_list)
+        nv_section = (
+            f"<section class=\"card\"><h2>Same-RAW NV12/NV21 Spatial &amp; Tone-Band Diagnostics "
+            f"(Y PSNR={esc(nv.get('y_psnr_db'))} dB, MAE={esc(nv.get('y_mae'))})</h2>"
+            "<table><thead><tr><th>Region</th><th>dY</th><th>dU</th><th>dV</th><th>Y MAE</th></tr></thead>"
+            f"<tbody>{sp_rows}</tbody></table>"
+            "<table><thead><tr><th>Luminance Band</th><th>Pixels %</th><th>dY</th><th>dU</th><th>dV</th></tr></thead>"
+            f"<tbody>{lb_rows}</tbody></table></section>\n"
+        )
+
+    cdm_section = ""
+    cdm = report.get("cdm_diff")
+    if isinstance(cdm, dict):
+        c_rows = []
+        for dk in ("ofe", "ipe"):
+            dv = cdm.get(dk)
+            if not isinstance(dv, dict):
+                continue
+            mods = ", ".join(f"{g['module']}({g['dmi_cfg']}x{g['diff_instances']})" for g in (dv.get("dmi_diff_groups") or [])) or "none"
+            c_rows.append(
+                f"<tr><td><code>{esc(dv['dev'])}</code></td><td><code>{dv['regs_matched']}/{dv['regs_total']}</code></td>"
+                f"<td><code>{dv['dmis_matched']}/{dv['dmis_total']}</code></td><td><code>{dv['dmis_unmapped']}</code></td>"
+                f"<td>{esc(mods)}</td></tr>"
+            )
+        if c_rows:
+            cdm_section = (
+                "<section class=\"card\"><h2>Titan 980 CDM Register &amp; DMI LUT 0-Diff Audit</h2>"
+                "<table><thead><tr><th>HW</th><th>Regs Matched</th><th>DMIs Matched</th><th>Unmapped</th><th>Diff Modules</th></tr></thead>"
+                f"<tbody>{''.join(c_rows)}</tbody></table></section>\n"
+            )
+
     neg_section = ""
     ngs = report.get("negative_guards")
     if isinstance(ngs, dict) and ngs:
@@ -843,6 +2086,8 @@ def render_stock_parity_html(
         "<table><thead><tr><th>Scene</th><th>Verdict</th><th>S1</th><th>S2</th><th>S3</th><th>S4</th><th>S5</th>"
         "<th>SSIM</th><th>dE00</th><th>Text Clip</th><th>Stroke</th><th>Sharp</th><th>DarkNoise</th><th>RSS MiB</th></tr></thead>"
         "<tbody>" + "\n".join(scene_rows) + "</tbody></table></section>\n"
+        + nv_section
+        + cdm_section
         + neg_section
         + "<footer>Generated offline by scripts/cam_eval/run_stock_parity_5stage.py (zero external assets).</footer>\n"
         "</div></body>\n</html>\n"
@@ -854,6 +2099,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="NX789J read-only 5-Stage Android Slot B vs iOS Slot A Stock-Parity Evaluator"
     )
     ap.add_argument("--offline-fixture", choices=("all",), help="Run deterministic offline 5-stage paired CI suite")
+    ap.add_argument("--seq69-replay", action="store_true", help="Evaluate raw NV12/NV21 Same-RAW replay + spatial/tone-band + optional Titan 980 CDM/DMI 0-diff")
+    ap.add_argument("--ref-nv12", type=pathlib.Path, help="Reference Stock Android NV12/NV21 file (e.g. io_ipe_p71_00a70092.bin or cam2_r0_hq.nv12)")
+    ap.add_argument("--cand-nv12", type=pathlib.Path, help="Candidate iOS cam3ad M4/M3 NV12/NV21 output file")
+    ap.add_argument("--width", type=int, default=4096, help="NV12/NV21 frame width (default: 4096)")
+    ap.add_argument("--height", type=int, default=3072, help="NV12/NV21 frame height (default: 3072)")
+    ap.add_argument("--ref-fmt", choices=("nv12", "nv21"), default="nv21", help="Reference YUV420 chroma order (default: nv21)")
+    ap.add_argument("--cand-fmt", choices=("auto", "nv12", "nv21"), default="auto", help="Candidate YUV420 chroma order (default: auto)")
+    ap.add_argument("--subsample", type=int, default=2, help="Subsample stride for full-frame 12MP RGB hard metrics (default: 2)")
+    ap.add_argument("--center-crop", type=int, default=1024, help="Native 1:1 center crop size in pixels (default: 1024, 0 to disable)")
+    ap.add_argument("--golden-manifest", type=pathlib.Path, help="Android Stock eea_cdm_golden_manifest.json path")
+    ap.add_argument("--ebpf-dir", type=pathlib.Path, help="Android Stock ebpf_mfnr/ directory containing cmd_p*.bin")
+    ap.add_argument("--ios-cdm-dir", type=pathlib.Path, help="iOS extracted CDM directory or .tar archive containing m2_cdm_manifest.json")
+    ap.add_argument("--ofe-key", default="ofe_1f_converged_seq69", help="Golden manifest OFE packet key (default: ofe_1f_converged_seq69)")
+    ap.add_argument("--ipe-key", default="ipe_1f_converged_seq71", help="Golden manifest IPE packet key (default: ipe_1f_converged_seq71)")
+    ap.add_argument("--cam3ad-log", type=pathlib.Path, help="Optional cam3ad log for USED_STOCK_SO & Jetsam RSS linkage")
+    ap.add_argument("--require-cdm-zero-diff", action="store_true", help="Fail closed if OFE/IPE CDM registers or DMI LUTs have any non-zero diff")
     ap.add_argument("--manifest", type=pathlib.Path, help="Paired multi-scene JSON manifest (`scenes: [{scene_id, android, ios}]`)")
     ap.add_argument("--android-scene", type=pathlib.Path, help="Single paired Stock Android (Slot B) reference scene directory")
     ap.add_argument("--ios-scene", type=pathlib.Path, help="Single paired iOS (Slot A) candidate scene directory")
@@ -883,6 +2144,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.html_out.write_text(render_stock_parity_html(rep, title=args.title), encoding="utf-8", newline="\n")
         print(jtxt.rstrip())
         return 0 if rep["overall_pass"] else 2
+
+    if args.seq69_replay or (args.ref_nv12 is not None and args.cand_nv12 is not None):
+        if args.ref_nv12 is None or args.cand_nv12 is None:
+            ap.error("--seq69-replay requires both --ref-nv12 PATH and --cand-nv12 PATH")
+        ebpf_d = args.ebpf_dir
+        if ebpf_d is None and args.golden_manifest is not None:
+            cand_eb = args.golden_manifest.parent / "ebpf_mfnr"
+            if cand_eb.is_dir():
+                ebpf_d = cand_eb
+        rep = evaluate_seq69_replay(
+            args.ref_nv12,
+            args.cand_nv12,
+            scene_id=args.scene_id if args.scene_id != "paired_scene" else "seq69_same_raw_replay",
+            width=args.width,
+            height=args.height,
+            ref_fmt=args.ref_fmt,
+            cand_fmt=args.cand_fmt,
+            subsample=args.subsample,
+            center_crop_px=args.center_crop,
+            golden_manifest_path=args.golden_manifest,
+            ebpf_dir=ebpf_d,
+            ios_cdm_path=args.ios_cdm_dir,
+            ofe_key=args.ofe_key,
+            ipe_key=args.ipe_key,
+            cam3ad_log_path=args.cam3ad_log,
+            require_cdm_zero_diff=args.require_cdm_zero_diff,
+        )
+        jtxt = json.dumps(rep, indent=2, ensure_ascii=False) + "\n"
+        mtxt = render_stock_parity_markdown(rep, title=args.title)
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(jtxt, encoding="utf-8", newline="\n")
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(mtxt, encoding="utf-8", newline="\n")
+        if args.html_out:
+            args.html_out.parent.mkdir(parents=True, exist_ok=True)
+            args.html_out.write_text(render_stock_parity_html(rep, title=args.title), encoding="utf-8", newline="\n")
+        print(jtxt.rstrip() if args.json else mtxt.rstrip())
+        if args.fail_on_regression and not rep["overall_pass"]:
+            return 2
+        return 0
 
     scenes: List[Dict[str, Any]] = []
     source = "cli"

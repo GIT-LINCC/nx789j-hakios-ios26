@@ -13,6 +13,7 @@ import pathlib
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -387,8 +388,8 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             self.assertTrue(obj["zero_pii_ok"])
             self.assertEqual(obj["verdict"], "PASS")
             self.assertTrue(obj["overall_pass"])
-            self.assertEqual(len(obj["scenarios"]), 2)
-            self.assertEqual(len(obj["negative_guards"]), 10)
+            self.assertEqual(len(obj["scenarios"]), 4)
+            self.assertEqual(len(obj["negative_guards"]), 12)
             self.assertEqual(set(obj["negative_guards"].values()), {"CAUGHT"})
 
             for fp in (j_out, m_out, h_out):
@@ -2118,8 +2119,8 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             self.assertEqual(obj["verdict"], "PASS")
             self.assertTrue(obj["overall_pass"])
             self.assertTrue(obj["stock_so_enforced"])
-            self.assertEqual(len(obj["scenarios"]), 3)
-            self.assertEqual(len(obj["negative_guards"]), 12)
+            self.assertEqual(len(obj["scenarios"]), 4)
+            self.assertEqual(len(obj["negative_guards"]), 15)
             self.assertEqual(set(obj["negative_guards"].values()), {"CAUGHT"})
             for sc in obj["positive_suite"]["scenes"]:
                 self.assertEqual(sc["pixel_source"], "paired_rgb")
@@ -2188,6 +2189,281 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             self.assertEqual(jf["verdict"], "FAIL")
             self.assertFalse(jf["stock_so_enforced"])
             self.assertIn("STOCK_SO_BYPASS_VIOLATION", jf["safety_breaches"])
+
+    def test_30_wave50_m3_svm_peak_vs_live_v58w30_fixture_and_real_live_m3_noflash_12of12_pass(self) -> None:
+        # 1) verify_cam_live.py --offline-fixture v58-wave30-live baseline PASS (OIS active, exp_delay=2, stock_so=1, neon=23)
+        r_v30 = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "v58-wave30-live"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_v30.returncode, 0, r_v30.stdout + r_v30.stderr)
+        j30 = json.loads(r_v30.stdout)
+        self.assertEqual(j30["verdict"], "PASS")
+        self.assertEqual(j30["checks_failed"], 0)
+        self.assertTrue(j30["stock_so_enforced"])
+        self.assertFalse(j30["ois_flagged"])
+        st30 = j30["parsed"]["stats"]
+        self.assertEqual((st30["live_frames"], st30["pd_frames"], st30["exp_delay"]), (5742, 5038, 2))
+        self.assertEqual((st30["ois_mode"], st30["ois_st"], st30["vcm_sync"]), (1, "active", 1))
+        dg30 = j30["parsed"]["diag_json"]
+        self.assertEqual((dg30["neon_kernels"], dg30["daemon_svm_live_kb"], dg30["daemon_svm_peak_kb"]), (23, 0, 41088))
+
+        # 2) M3 SVM Peak vs Live-Leak discriminator (CAM3AD_M3_RESP_F_ZERO_SVM_LEAK = 1u<<6 = 0x40)
+        self.assertEqual(m3u.CAM3AD_M3_RESP_F_USED_M4_ICP, 0x20)
+        self.assertEqual(m3u.CAM3AD_M3_RESP_F_ZERO_SVM_LEAK, 0x40)
+        fx30 = m3u._make_offline_v58w30_live_m3_udc_fixture()
+        r_leg = m3u.verify_cam_m3_udc_chain(
+            fx30["active_cam_stats"], fx30["idle_cam_stats"], fx30["cam3ad_log"],
+            cam_ois_active=fx30["cam_ois_active"], cam_ois_idle=fx30["cam_ois_idle"],
+        )
+        self.assertTrue(r_leg["overall_pass"], r_leg["failures"])
+        self.assertEqual((r_leg["checks_passed"], r_leg["checks_failed"]), (12, 0))
+        self.assertEqual(r_leg["safety_breaches"], [])
+        self.assertEqual(r_leg["max_m3_svm_live_kb"], 0)
+        self.assertEqual(r_leg["max_m3_svm_peak_kb"], 41088)
+        self.assertTrue(r_leg["m3_zero_svm_leak_flag_ok"])
+        self.assertEqual(r_leg["peak_rss_kb"], 331574)
+
+        # Wave 24 dual-field `svm=0KB svm_peak=41088KB` and explicit `svm_live=0KB svm_peak=41088KB` -> 12/12 PASS
+        for rep_str in ("svm=0KB svm_peak=41088KB", "svm_live=0KB svm_peak=41088KB"):
+            r_w24 = m3u.verify_cam_m3_udc_chain(
+                fx30["active_cam_stats"], fx30["idle_cam_stats"],
+                fx30["cam3ad_log"].replace("svm=41088KB", rep_str),
+                cam_ois_active=fx30["cam_ois_active"], cam_ois_idle=fx30["cam_ois_idle"],
+            )
+            self.assertTrue(r_w24["overall_pass"], f"{rep_str}: {r_w24['failures']}")
+            self.assertEqual((r_w24["checks_passed"], r_w24["checks_failed"]), (12, 0))
+            self.assertEqual((r_w24["max_m3_svm_live_kb"], r_w24["max_m3_svm_peak_kb"]), (0, 41088))
+
+        # Fail-closed rejections: missing ZERO_SVM_LEAK 0x40 bit, live SVM leak > 0, or ocl_disp=0 non-zero svm
+        neg_logs = [
+            ("missing_0x40_flag", fx30["cam3ad_log"].replace("flags=0x6e", "flags=0x2e")),
+            ("explicit_svm_live_512", fx30["cam3ad_log"].replace("svm=41088KB", "svm_live=512KB svm_peak=41088KB")),
+            ("wave24_svm_live_512", fx30["cam3ad_log"].replace("svm=41088KB", "svm=512KB svm_peak=41088KB")),
+            ("ocl_disp_zero_svm_nonzero", fx30["cam3ad_log"].replace("ocl_disp=24", "ocl_disp=0")),
+        ]
+        for lbl, bad_log in neg_logs:
+            rb = m3u.verify_cam_m3_udc_chain(
+                fx30["active_cam_stats"], fx30["idle_cam_stats"], bad_log,
+                cam_ois_active=fx30["cam_ois_active"], cam_ois_idle=fx30["cam_ois_idle"],
+            )
+            self.assertFalse(rb["overall_pass"], f"{lbl} MUST fail closed")
+            self.assertIn("M3_JETSAM_OR_SVM_BREACH", rb["safety_breaches"], lbl)
+
+        # 3) Real-silicon v58-wave30 live_m3_noflash CLI audit -> exact 12/12 PASS (with portable xiaoxin fallback, 0 skips)
+        live_dir = pathlib.Path(
+            r"C:\Users\lcc\.gemini\antigravity\brain\299eb0a9-eaa1-4397-a5de-29e7587285f0\scratch\cam_parity_audit\live_m3_noflash"
+        )
+        with tempfile.TemporaryDirectory(prefix="test_w50_m3_live_") as td:
+            tdp = pathlib.Path(td)
+            if (live_dir / "cam_stats_active.txt").is_file() and (live_dir / "cam3ad_log.txt").is_file():
+                f_act = live_dir / "cam_stats_active.txt"
+                f_idl = live_dir / "cam_stats_idle.txt"
+                f_log = live_dir / "cam3ad_log.txt"
+                f_cr = live_dir / "crashes.txt"
+            else:
+                f_act = tdp / "cam_stats_active.txt"
+                f_idl = tdp / "cam_stats_idle.txt"
+                f_log = tdp / "cam3ad_log.txt"
+                f_cr = tdp / "crashes.txt"
+                f_act.write_text(fx30["active_cam_stats"] + "hw.nx789j_cam_ois: 1\n", encoding="utf-8", newline="\n")
+                f_idl.write_text(fx30["idle_cam_stats"] + "hw.nx789j_cam_ois: 1\n", encoding="utf-8", newline="\n")
+                f_log.write_text(fx30["cam3ad_log"], encoding="utf-8", newline="\n")
+                f_cr.write_text("", encoding="utf-8", newline="\n")
+            r_cli = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_m3_udc_live.py"),
+                    "--cam-stats-active", str(f_act),
+                    "--cam-stats-idle", str(f_idl),
+                    "--cam3ad-log", str(f_log),
+                    "--crash-file", str(f_cr),
+                    "--json", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_cli.returncode, 0, r_cli.stdout + r_cli.stderr)
+            jc = json.loads(r_cli.stdout)
+            self.assertEqual((jc["verdict"], jc["checks_passed"], jc["checks_failed"]), ("PASS", 12, 0))
+            self.assertEqual(jc["safety_breaches"], [])
+            self.assertEqual((jc["max_m3_svm_live_kb"], jc["max_m3_svm_peak_kb"]), (0, 41088))
+            self.assertEqual(jc["peak_rss_kb"], 331574)
+            self.assertTrue(jc["m3_zero_svm_leak_flag_ok"])
+            self.assertTrue(jc["stock_so_enforced"])
+            self.assertTrue(jc["ois_closed_loop_verified"])
+            self.assertTrue(jc["udc_zero_jetsam_neg6"])
+
+    def test_31_wave50_seq69_nv12_spatial_tone_and_cdm_dmi_real_silicon_audit(self) -> None:
+        # 1) Synthetic --seq69-replay CLI (clean NV21/NV12 + multi-pass 64KB-aligned ring-pool CDM/DMI in .tar & dir)
+        with tempfile.TemporaryDirectory(prefix="test_w50_seq69_") as td:
+            tdp = pathlib.Path(td)
+            eb_dir = tdp / "ebpf_mfnr"
+            ios_dir = tdp / "ios_cdm"
+            eb_dir.mkdir()
+            ios_dir.mkdir()
+
+            ref_nv = sp5._make_synthetic_nv21_bytes(64, 64)
+            cand_nv_clean = sp5._make_synthetic_nv21_bytes(64, 64, as_nv12=True)
+            cand_nv_bad = sp5._make_synthetic_nv21_bytes(64, 64, corner_u_bias=14.0, shadow_y_lift=10.0, shadow_noise_amp=2.0)
+            p_ref = tdp / "ref.nv21"
+            p_ok = tdp / "cand_ok.nv12"
+            p_bad = tdp / "cand_bad.nv21"
+            p_ref.write_bytes(ref_nv)
+            p_ok.write_bytes(cand_nv_clean)
+            p_bad.write_bytes(cand_nv_bad)
+
+            # Build Android eBPF CDM + 64KB-aligned multi-pass ring-pool (0x80e80000 with decoy earlier LUT copy!)
+            lut_ofe = struct.pack("<8I", 0x02EBCC6B, 0x02EBCC6C, 0x02EBCC6D, 0x02EBCC6E, 0x02EBCC6F, 0x02EBCC70, 0x02EBCC71, 0x02EBCC72)
+            lut_ipe_a = struct.pack("<8I", 0x00002828, 0x11223344, 0x55667788, 0x99AABBCC, 0x01020304, 0x05060708, 0x090A0B0C, 0x0D0E0F10)
+            lut_ipe_b = struct.pack("<8I", 0x00008038, 0xAABBCCDD, 0x12345678, 0x87654321, 0xCAFEBABE, 0xDEADBEEF, 0x10203040, 0x50607080)
+
+            ofe_cdm = sp5._encode_synthetic_cdm_stream([(0x00D274, 0x044B044A)], [(0x0100D408, 0x80F50400, len(lut_ofe))])
+            ofe_buf = bytearray(0x2000)
+            ofe_buf[0:len(ofe_cdm)] = ofe_cdm
+            ofe_buf[0x400:0x400 + len(lut_ofe)] = lut_ofe
+            (eb_dir / "cmd_p69_00bc004a.bin").write_bytes(bytes(ofe_buf))
+
+            # IPE680 ring-pool at base 0x80e80000: decoy copy of lut_ipe_a at +0x1000, real current pass at +0x4a6c0 & +0x4b000
+            ipe_cdm = sp5._encode_synthetic_cdm_stream(
+                [(0x011D00, 0x00000AD9)],
+                [(0x05010208, 0x80ECA6C0, len(lut_ipe_a)), (0x0B011C08, 0x80ECB000, len(lut_ipe_b))],
+            )
+            ipe_stream_buf = bytearray(0x2000)
+            ipe_stream_buf[0:len(ipe_cdm)] = ipe_cdm
+            (eb_dir / "cmd_p71_00ff008a.bin").write_bytes(bytes(ipe_stream_buf))
+            ipe_pool = bytearray(0x60000)
+            ipe_pool[0x1000:0x1000 + len(lut_ipe_a)] = lut_ipe_a  # earlier ping-pong slot decoy
+            ipe_pool[0x4A6C0:0x4A6C0 + len(lut_ipe_a)] = lut_ipe_a
+            ipe_pool[0x4B000:0x4B000 + len(lut_ipe_b)] = lut_ipe_b
+            (eb_dir / "cmd_p71_00b30041.bin").write_bytes(bytes(ipe_pool))
+
+            gman = {
+                "golden_reference_packets": {
+                    "ofe_1f_converged_seq69": {
+                        "seq": 69, "dev": "OFE",
+                        "cdm_streams": [{"file": "cmd_p69_00bc004a.bin", "start_off": "0x0", "bytes": len(ofe_cdm)}],
+                    },
+                    "ipe_1f_converged_seq71": {
+                        "seq": 71, "dev": "IPE680",
+                        "cdm_streams": [{"file": "cmd_p71_00ff008a.bin", "start_off": "0x0", "bytes": len(ipe_cdm)}],
+                    },
+                }
+            }
+            p_gman = tdp / "eea_cdm_golden_manifest.json"
+            p_gman.write_text(json.dumps(gman) + "\n", encoding="utf-8", newline="\n")
+
+            (ios_dir / "pkt_001_ofe_cdm00.bin").write_bytes(ofe_cdm)
+            (ios_dir / "pkt_001_ofe_cdm00_dmi00.bin").write_bytes(lut_ofe)
+            (ios_dir / "pkt_002_ipe_cdm00.bin").write_bytes(ipe_cdm)
+            (ios_dir / "pkt_002_ipe_cdm00_dmi00.bin").write_bytes(lut_ipe_a)
+            (ios_dir / "pkt_002_ipe_cdm00_dmi01.bin").write_bytes(lut_ipe_b)
+            ios_man = {
+                "packets": [
+                    {
+                        "dev": "ofe",
+                        "cdm_streams": [{
+                            "file": "pkt_001_ofe_cdm00.bin",
+                            "dmi_luts": [{"dmi_sel": 1, "dmi_addr": "0x00d408", "bytes": len(lut_ofe), "file": "pkt_001_ofe_cdm00_dmi00.bin"}],
+                        }],
+                    },
+                    {
+                        "dev": "ipe",
+                        "cdm_streams": [{
+                            "file": "pkt_002_ipe_cdm00.bin",
+                            "dmi_luts": [
+                                {"dmi_sel": 5, "dmi_addr": "0x010208", "bytes": len(lut_ipe_a), "file": "pkt_002_ipe_cdm00_dmi00.bin"},
+                                {"dmi_sel": 11, "dmi_addr": "0x011c08", "bytes": len(lut_ipe_b), "file": "pkt_002_ipe_cdm00_dmi01.bin"},
+                            ],
+                        }],
+                    },
+                ]
+            }
+            (ios_dir / "m2_cdm_manifest.json").write_text(json.dumps(ios_man) + "\n", encoding="utf-8", newline="\n")
+            p_tar = tdp / "ios_cdm.tar"
+            with tarfile.open(p_tar, "w") as tf:
+                for fp in sorted(ios_dir.iterdir()):
+                    tf.add(fp, arcname=fp.name)
+
+            # Clean --seq69-replay with .tar + --require-cdm-zero-diff -> rc=0 PASS, unmapped=0, XSS-safe, pure LF
+            md_o, ht_o = tdp / "ok.md", tdp / "ok.html"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"),
+                    "--seq69-replay", "--ref-nv12", str(p_ref), "--cand-nv12", str(p_ok),
+                    "--width", "64", "--height", "64", "--subsample", "1", "--center-crop", "32",
+                    "--golden-manifest", str(p_gman), "--ebpf-dir", str(eb_dir), "--ios-cdm-dir", str(p_tar),
+                    "--require-cdm-zero-diff", "--fail-on-regression", "--json",
+                    "--title", "Wave50 <script>seq69()</script>",
+                    "--md-out", str(md_o), "--html-out", str(ht_o),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            jok = json.loads(r_ok.stdout)
+            self.assertEqual(jok["verdict"], "PASS")
+            self.assertEqual(jok["nv12_parity"]["detected_cand_fmt"], "nv12")
+            self.assertFalse(jok["nv12_parity"]["spatial_corners"]["radial_chroma_drift_flag"])
+            self.assertFalse(jok["nv12_parity"]["luminance_bands"]["shadow_lift_detected"])
+            self.assertTrue(jok["cdm_diff"]["zero_diff_ok"])
+            self.assertEqual(jok["cdm_diff"]["total_unmapped"], 0)
+            self.assertEqual((jok["cdm_diff"]["ipe"]["dmis_matched"], jok["cdm_diff"]["ipe"]["dmis_total"]), (2, 2))
+            for fp in (md_o, ht_o):
+                self.assertEqual(fp.read_bytes().count(b"\r"), 0)
+            ht_s = ht_o.read_text(encoding="utf-8")
+            self.assertNotIn("<script>seq69()</script>", ht_s)
+            self.assertIn("&lt;script&gt;seq69()&lt;/script&gt;", ht_s)
+            self.assertNotIn("http://", ht_s.lower())
+            self.assertNotIn("https://", ht_s.lower())
+
+            # Inject LSC502 corner cast + shadow lift + OFE LSC502 DMI LUT diff -> MUST exit 2 FAIL!
+            lut_ofe_bad = struct.pack("<8I", 0x03234D5B, 0x02EBCC6C, 0x02EBCC6D, 0x02EBCC6E, 0x02EBCC6F, 0x02EBCC70, 0x02EBCC71, 0x02EBCC72)
+            (ios_dir / "pkt_001_ofe_cdm00_dmi00.bin").write_bytes(lut_ofe_bad)
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"),
+                    "--seq69-replay", "--ref-nv12", str(p_ref), "--cand-nv12", str(p_bad),
+                    "--width", "64", "--height", "64", "--subsample", "1", "--center-crop", "0",
+                    "--golden-manifest", str(p_gman), "--ebpf-dir", str(eb_dir), "--ios-cdm-dir", str(ios_dir),
+                    "--require-cdm-zero-diff", "--fail-on-regression", "--json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+            jbad = json.loads(r_bad.stdout)
+            self.assertEqual(jbad["verdict"], "FAIL")
+            self.assertTrue(jbad["nv12_parity"]["spatial_corners"]["radial_chroma_drift_flag"])
+            self.assertTrue(jbad["nv12_parity"]["luminance_bands"]["shadow_lift_detected"])
+            self.assertFalse(jbad["cdm_diff"]["zero_diff_ok"])
+            self.assertEqual(jbad["cdm_diff"]["ofe"]["dmi_diff_groups"][0]["module"], "LSC502")
+            self.assertIn("STAGE4_CDM_DIFF_BREACH", jbad["safety_breaches"])
+
+        # 2) Real-silicon seq69 Same-RAW NV21 + OFE/IPE CDM/DMI 0-unmapped reconciliation (Windows real artifacts; headless already verified above, 0 skips)
+        a_nv = pathlib.Path(r"L:\hakios-artifacts\nx789j\slotb_gt\20261205_103431_S2_v19_cdm\ebpf_mfnr\io_ipe_p71_00a70092.bin")
+        i_nv = pathlib.Path(r"C:\Users\lcc\.gemini\antigravity\brain\299eb0a9-eaa1-4397-a5de-29e7587285f0\scratch\cam_parity_audit\seq69_replay\golden_seq69_ios.nv12")
+        g_man = pathlib.Path(r"L:\hakios-artifacts\nx789j\slotb_gt\20261205_103431_S2_v19_cdm\eea_cdm_golden_manifest.json")
+        g_eb = pathlib.Path(r"L:\hakios-artifacts\nx789j\slotb_gt\20261205_103431_S2_v19_cdm\ebpf_mfnr")
+        i_tar = pathlib.Path(r"C:\Users\lcc\.gemini\antigravity\brain\299eb0a9-eaa1-4397-a5de-29e7587285f0\scratch\cam_parity_audit\seq69_replay\golden_seq69_cdm.tar")
+        if a_nv.is_file() and i_nv.is_file() and g_man.is_file() and i_tar.is_file():
+            rep_real = sp5.evaluate_seq69_replay(
+                a_nv, i_nv, width=4096, height=3072, ref_fmt="nv21", cand_fmt="auto",
+                subsample=2, center_crop_px=1024,
+                golden_manifest_path=g_man, ebpf_dir=g_eb, ios_cdm_path=i_tar,
+            )
+            nv_r = rep_real["nv12_parity"]
+            self.assertEqual(nv_r["detected_cand_fmt"], "nv21")
+            self.assertAlmostEqual(nv_r["y_mae"], 3.0077, places=2)
+            self.assertGreater(nv_r["y_psnr_db"], 35.0)
+            self.assertGreaterEqual(nv_r["hard_metrics"]["values"]["ssim"], 0.99)
+            self.assertTrue(nv_r["center_crop_hard_metrics"]["overall_pass"])
+            self.assertTrue(nv_r["spatial_corners"]["radial_chroma_drift_flag"])
+            self.assertTrue(nv_r["luminance_bands"]["shadow_lift_detected"])
+            cdm_r = rep_real["cdm_diff"]
+            self.assertEqual(cdm_r["total_unmapped"], 0)
+            self.assertEqual((cdm_r["ofe"]["regs_matched"], cdm_r["ofe"]["regs_total"]), (700, 701))
+            self.assertEqual((cdm_r["ofe"]["dmis_matched"], cdm_r["ofe"]["dmis_total"], cdm_r["ofe"]["dmis_unmapped"]), (68, 84, 0))
+            self.assertEqual({g["module"] for g in cdm_r["ofe"]["dmi_diff_groups"]}, {"LSC502", "OFE_LTM203_SWTMC"})
+            self.assertEqual((cdm_r["ipe"]["regs_matched"], cdm_r["ipe"]["regs_total"]), (831, 834))
+            self.assertEqual((cdm_r["ipe"]["dmis_matched"], cdm_r["ipe"]["dmis_total"], cdm_r["ipe"]["dmis_unmapped"]), (137, 139, 0))
+            self.assertEqual({g["dmi_cfg"] for g in cdm_r["ipe"]["dmi_diff_groups"]}, {"0x05010208", "0x0b011c08"})
 
 
 if __name__ == "__main__":

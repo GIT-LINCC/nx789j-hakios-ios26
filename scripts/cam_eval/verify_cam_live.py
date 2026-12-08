@@ -93,6 +93,7 @@ ALL_FIXTURES = (
     "v58-wave7-live",
     "v58-wave9-live",
     "v58-wave16b-live",
+    "v58-wave30-live",
     "streaming-1x",
     "post-capture",
     "multicam-done",
@@ -488,8 +489,10 @@ def parse_cam3ad_diag_json(text: str) -> Dict[str, Any]:
         "daemon_hdr_ready": None,
         "daemon_udc_ready": None,
         "daemon_svm_live_kb": None,
+        "daemon_svm_peak_kb": None,
         "daemon_cur_rss_kb": None,
         "daemon_mf_shots": None,
+        "daemon_udc_frames": None,
         "raw": None,
     }
     raw = text.strip()
@@ -558,8 +561,10 @@ def parse_cam3ad_diag_json(text: str) -> Dict[str, Any]:
         "stock_libs_present",
         "stock_libs_checked",
         "daemon_svm_live_kb",
+        "daemon_svm_peak_kb",
         "daemon_cur_rss_kb",
         "daemon_mf_shots",
+        "daemon_udc_frames",
     ):
         if ik in obj and isinstance(obj[ik], int) and not isinstance(obj[ik], bool):
             out[ik] = obj[ik]
@@ -1062,6 +1067,41 @@ def _make_fixture(name: str) -> Tuple[str, str, str, str, str, str]:
         )
         return ping, stats, ps_ok, "", log_w16b, "post-capture"
 
+    if name == "v58-wave30-live":
+        # Real NX789J v58-wave30-fpinstall live silicon baseline (Wave 50):
+        # Active 1x main OV50E40 streaming with DW9784 OIS closed-loop active (`ois_mode=1 ois_st=active vcm_sync=1
+        # ois_ok=181 ois_err=0 ois_fault=0 exp_delay=2 live_frames=5742 pd_frames=5038`), Stock libmfnr_network.so
+        # `M3_MF_STILL flags=0x6e` (USED_STOCK_SO 0x08 | USED_M4_ICP 0x20 | ZERO_SVM_LEAK 0x40), peak RSS 331574KB
+        # (< 368 MiB), SVM runtime peak 41088KB with 0KB live leak, Stock libdehaze_nvx.so UDC_DEHAZE rss=84848KB, 0 .ips.
+        ping = (
+            "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=21 f3a=2868 fpd=31 "
+            "neon=1 workers=7 job_pool=1 m3_ready=1 m4_ready=1 resident_threads=0\n"
+        )
+        stats = (
+            "dev=nx789j mode=0 state=idle cmddb=0/16 pm8010m=0 smmu_smr=0/0 smmu_cb=0/0 "
+            "gdsc=1 pll0=1 mclk_khz=24000 s3_id=0x00 s3_ok=0 s3_mclk=0 s3_bus=0/0 "
+            "s0_id=0x5045 s0_ok=1 s0_mclk=496 s0_bus=1/1 "
+            "s3a_tpg=0x0 s3a_csid=0x30000004 s3a_vfe=0x20050000 s3a_frames=0 s3a_nz=0 s3a_bars=0 "
+            "s3a_fnv=0x00000000 s3a_sf=0x0 s3a_ok=0 s3a_err=0 "
+            "s3b_ok=0 s3b_pat_frames=0 s3b_scene_frames=0 s3b_fnv=0x00000000 s3b_err=0 "
+            "live=1 live_on=1 live_sensor=1 live_frames=5742 s0=0 s1=5214 s2=414 s3=114 "
+            "vcm_ok=1 vcm_pos=431 vcm_steps=428 ois_mode=1 af_cal=369/649/415 pd_en=1 pd_frames=5038 pd_err=0 eep=0x3f/0x27 "
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=1 active=1 camcc=1/0 q=0 "
+            "exp_delay=2 exp_w=45 exp_p=45 ois_en=1 ois_err=0 ois_fault=0 ois_ok=181 ois_cal=1 ois_last=1 "
+            "ois_rb=0x0000 ois_rec=0/0 ois_srvoff=11 ois_rty=0 ois_dfr=3 ois_probe=12 ois_st=active vcm_sync=1 ois_sw=0/0 cam_sw=5\n"
+        )
+        log_w30 = (
+            "cam3ad: M4_RENDER_STILL shot=#1 sid=1 tl=1 status=0 warm=0 ofe=41.6ms(cpu=0.8[pre=0.7/dn=0.0/r=1/ft=1/rep=0]) ipe=26.4ms tot=81.1ms 3a(lux=384.2 cct=4999 g=3.82 drc=1.00 wb=2.444/1.930) hw_bufs=38 rss=86032KB\n"
+            "cam3ad: Stock libmfnr_network.so single-mode=2 OK rc=0 mask=0x4 rss=75888KB->122096KB(+46MB unfaulted=82MB) init=66.6ms inits=1 sw=0 xnn=0/0 defer=1\n"
+            "VERBOSE: Replacing 113 out of 113 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 1 partitions for the whole graph.\n"
+            "cam3ad: M3_SESSION_RELEASE mfnr_rel=1 svm_purged=0B rss=268160KB->100048KB rel=5.2ms\n"
+            "cam3ad: M3_MF_STILL sid=1 cam_id=0 route=2 N=6+0 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 stock_so_init_rc=0 flags=0x6e ocl_disp=24 m3=2425.0ms(u=49.6/a=2373.5/p=1.9) m4=347.4ms tot=2795.6ms snr=+21.33dB hl=0.0% ghost=0.0% svm=41088KB rss=331574KB pred=352MB init=66.6ms rel=5.2ms svm_hits=0 svm_miss=7 svm_ev=0 xnn=1/0\n"
+            "cam3ad: M4_STILL_SHUTDOWN shots=1 live_hw_bufs=0 rss=84784KB\n"
+            "cam3ad: UDC_STAGEB 2304x1728 iso=1550 haze=0.35 glare=0.00 status=0 stock_so=1 stock_so_init_rc=0 tile=608(4t) noise=2.09->0.66(+9.95dB) 780.0ms rss=84848KB xnn=1(3/0)\n"
+            "cam3ad: UDC_DEHAZE 2496x2496 plane_abi=1 preset=FULL custom=1 roi=0[-1,-1,-1,-1] status=0 stock_so=1 stock_so_init_rc=0 37.4ms svm_live=0KB rss=84848KB\n"
+        )
+        return ping, stats, ps_ok, "", log_w30, "streaming-1x"
+
     if name == "streaming-1x":
         ping = "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=1 f3a=240 fpd=238\n"
         stats = base_stats + (
@@ -1214,6 +1254,47 @@ def _make_fixture_diag(name: str) -> str:
             "daemon_cur_rss_kb": 218400,
             "daemon_svm_live_kb": 0,
             "daemon_mf_shots": 18,
+        })
+    if name == "v58-wave30-live":
+        return json.dumps({
+            "schema": "nx789j.cam3ad.diag.v1",
+            "readonly": True,
+            "status": 0,
+            "arch": "arm64",
+            "neon_enabled": True,
+            "neon_kernels": 23,
+            "max_workers": 7,
+            "job_pool_supported": True,
+            "resident_threads": 0,
+            "svm_cache_bytes": 0,
+            "ocl_kernels": 32,
+            "m3_ready": True,
+            "m4_ready": True,
+            "jetsam_soft_mb": 384,
+            "jetsam_hard_mb": 512,
+            "stock_libs_present": 6,
+            "stock_libs_checked": 6,
+            "daemon_ping_ok": True,
+            "daemon_status": 0,
+            "daemon_libs": 1,
+            "daemon_awb": 1,
+            "daemon_aec": 1,
+            "daemon_pdlib": 1,
+            "daemon_sessions": 21,
+            "daemon_f3a": 2868,
+            "daemon_fpd": 31,
+            "daemon_m3_status_ok": True,
+            "daemon_mfnr_ready": 1,
+            "daemon_hdr_ready": 1,
+            "daemon_udc_ready": 1,
+            "daemon_cur_rss_kb": 81044,
+            "daemon_svm_live_kb": 0,
+            "daemon_svm_peak_kb": 41088,
+            "daemon_mf_shots": 1,
+            "daemon_udc_frames": 3,
+            "jetsam_safe_mb": 368,
+            "stock_so_default": True,
+            "daemon_within_safe_jetsam": True,
         })
     return ""
 
@@ -1371,7 +1452,7 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
 
     healthy_profiles = (
         "boot-idle", "v58-wave7-live", "v58-wave9-live", "v58-wave16b-live",
-        "streaming-1x", "post-capture", "multicam-done",
+        "v58-wave30-live", "streaming-1x", "post-capture", "multicam-done",
     )
     profile_results: Dict[str, Any] = {}
     all_ok = True

@@ -52,6 +52,8 @@ import verify_cam_live as vcl  # noqa: E402
 CAM_M3_UDC_SCHEMA = "nx789j.cam_m3_udc.verify.v1"
 CAM3AD_M3_RESP_F_USED_STOCK_SO = 0x08
 CAM3AD_M3_RESP_F_USED_STOCK_OCL = 0x10
+CAM3AD_M3_RESP_F_USED_M4_ICP = 0x20
+CAM3AD_M3_RESP_F_ZERO_SVM_LEAK = 0x40  # cam3ad_m3_m4_fusion.h:L92 (1u << 6): svm_live_bytes==0 && buf_live_bytes==0
 JETSAM_CEILING_MB = 368
 JETSAM_CEILING_KB = JETSAM_CEILING_MB * 1024  # 376832 KB
 
@@ -177,9 +179,18 @@ def parse_cam3ad_m3_udc_log(log_text: str) -> Dict[str, Any]:
 
     timeline: List[Tuple[str, int]] = []  # ("M3" | "UDC", line_no)
     peak_m3_rss_kb = 0
-    max_m3_svm_kb = 0
+    max_m3_svm_live_kb = 0
+    max_m3_svm_peak_kb = 0
     peak_udc_rss_kb = 0
     max_udc_svm_live_kb = 0
+
+    def _to_kb(val_u: Tuple[int, str]) -> int:
+        v, u = val_u
+        if u == "B":
+            return (int(v) + 1023) // 1024
+        if u == "MB":
+            return int(v) * 1024
+        return int(v)
 
     for idx, raw_line in enumerate((log_text or "").splitlines(), 1):
         if "M3_MF_STILL" in raw_line:
@@ -205,16 +216,42 @@ def parse_cam3ad_m3_udc_log(log_text: str) -> Dict[str, Any]:
                 so_rc = kv.get("stock_so_init_rc", (0, ""))[0]
                 flags_v = kv.get("flags", (None, ""))[0]
                 flags_08 = bool(flags_v is not None and (int(flags_v) & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0)
-                svm_v, svm_u = kv.get("svm", (0, "KB"))
-                if svm_u == "B":
-                    svm_v = (svm_v + 1023) // 1024
-                elif svm_u == "MB":
-                    svm_v = svm_v * 1024
-                rss_v, rss_u = kv.get("rss", (0, "KB"))
-                if rss_u == "MB":
-                    rss_v = rss_v * 1024
+                flags_zero_svm = bool(flags_v is not None and (int(flags_v) & CAM3AD_M3_RESP_F_ZERO_SVM_LEAK) != 0)
+                ocl_disp_v = kv.get("ocl_disp", (0, ""))[0] or 0
+
+                # Wave 50 SVM Peak vs Live-Leak discrimination (per cam3ad_m3_m4_fusion.h:L92 & cam3ad_main.c:L3109):
+                #   1. Explicit `svm_live=...` (optionally with `svm_peak=...`): live leak is `svm_live`.
+                #   2. Wave 24 `svm=<live> svm_peak=<peak>`: live leak is `svm`, runtime peak is `svm_peak`.
+                #   3. Legacy `v58-wave30` `svm=<peak>` (no `svm_live`/`svm_peak`): when `ocl_disp > 0` AND
+                #      `flags & CAM3AD_M3_RESP_F_ZERO_SVM_LEAK (0x40) != 0`, `svm=` is verified runtime peak
+                #      (`svm_live_kb = 0`); otherwise any non-zero `svm=` or missing `0x40` fails closed!
+                has_svm_live = "svm_live" in kv
+                has_svm_peak = "svm_peak" in kv
+                raw_svm_kb = _to_kb(kv["svm"]) if "svm" in kv else 0
+                if has_svm_live:
+                    svm_live_kb = _to_kb(kv["svm_live"])
+                    svm_peak_kb = _to_kb(kv["svm_peak"]) if has_svm_peak else max(raw_svm_kb, svm_live_kb)
+                    svm_source = "explicit_svm_live"
+                elif has_svm_peak:
+                    svm_live_kb = raw_svm_kb
+                    svm_peak_kb = _to_kb(kv["svm_peak"])
+                    svm_source = "wave24_svm_and_peak"
+                else:
+                    svm_peak_kb = raw_svm_kb
+                    if raw_svm_kb == 0:
+                        svm_live_kb = 0
+                        svm_source = "legacy_zero"
+                    elif int(ocl_disp_v) > 0 and flags_zero_svm:
+                        svm_live_kb = 0
+                        svm_source = "legacy_peak_zero_leak_flag"
+                    else:
+                        svm_live_kb = raw_svm_kb
+                        svm_source = "legacy_unverified_svm"
+
+                rss_v = _to_kb(kv.get("rss", (0, "KB")))
                 peak_m3_rss_kb = max(peak_m3_rss_kb, int(rss_v))
-                max_m3_svm_kb = max(max_m3_svm_kb, int(svm_v))
+                max_m3_svm_live_kb = max(max_m3_svm_live_kb, int(svm_live_kb))
+                max_m3_svm_peak_kb = max(max_m3_svm_peak_kb, int(svm_peak_kb))
                 m3_events.append({
                     "line": idx,
                     "sid": kv.get("sid", (None, ""))[0],
@@ -223,12 +260,17 @@ def parse_cam3ad_m3_udc_log(log_text: str) -> Dict[str, Any]:
                     "status": status_v,
                     "stock_so": stock_so_v,
                     "ocl": ocl_v,
+                    "ocl_disp": int(ocl_disp_v),
                     "mfnr_init_rc": mfnr_rc,
                     "stock_so_init_rc": so_rc,
                     "flags": flags_v,
                     "flags_hex": hex(flags_v) if flags_v is not None else None,
                     "flags_has_0x08": flags_08,
-                    "svm_kb": int(svm_v),
+                    "flags_has_zero_svm_leak": flags_zero_svm,
+                    "svm_kb": int(svm_live_kb),
+                    "svm_live_kb": int(svm_live_kb),
+                    "svm_peak_kb": int(svm_peak_kb),
+                    "svm_source": svm_source,
                     "rss_kb": int(rss_v),
                     "pred_mb": kv.get("pred", (None, ""))[0],
                 })
@@ -392,7 +434,12 @@ def parse_cam3ad_m3_udc_log(log_text: str) -> Dict[str, Any]:
         "m3_bypass_count": m3_bypass_count,
         "m3_non_stock_warns": m3_non_stock_warns,
         "peak_m3_rss_kb": peak_m3_rss_kb,
-        "max_m3_svm_kb": max_m3_svm_kb,
+        "max_m3_svm_kb": max_m3_svm_live_kb,
+        "max_m3_svm_live_kb": max_m3_svm_live_kb,
+        "max_m3_svm_peak_kb": max_m3_svm_peak_kb,
+        "m3_zero_svm_leak_flag_ok": all(
+            (e["flags"] is None) or bool(e["flags_has_zero_svm_leak"]) for e in m3_events
+        ),
         "udc_events": udc_events,
         "udc_ok_count": udc_ok_count,
         "udc_bypass_count": udc_bypass_count,
@@ -531,14 +578,25 @@ def verify_cam_m3_udc_chain(
         f"events={len(m3_ev)} bypass={log_p['m3_bypass_count']} non_stock_warns={len(log_p['m3_non_stock_warns'])}",
     )
 
-    m3_mem_ok = bool(len(m3_ev) > 0 and log_p["peak_m3_rss_kb"] < max_rss_kb and log_p["max_m3_svm_kb"] == 0)
+    m3_zero_svm_flag_ok = bool(log_p.get("m3_zero_svm_leak_flag_ok", True))
+    m3_mem_ok = bool(
+        len(m3_ev) > 0
+        and log_p["peak_m3_rss_kb"] < max_rss_kb
+        and log_p["max_m3_svm_live_kb"] == 0
+        and m3_zero_svm_flag_ok
+    )
     if len(m3_ev) > 0 and not m3_mem_ok:
         safety_breaches.append("M3_JETSAM_OR_SVM_BREACH")
     b3 = _chk(
         "stage_b_m3_stock_mfnr",
         "stage_b_m3_jetsam_under_368mb_and_zero_svm",
         m3_mem_ok,
-        f"peak_m3_rss_kb={log_p['peak_m3_rss_kb']}(<{max_rss_kb}) max_m3_svm_kb={log_p['max_m3_svm_kb']}(==0)",
+        (
+            f"peak_m3_rss_kb={log_p['peak_m3_rss_kb']}(<{max_rss_kb}) "
+            f"max_m3_svm_live_kb={log_p['max_m3_svm_live_kb']}(==0) "
+            f"svm_peak_kb={log_p['max_m3_svm_peak_kb']} "
+            f"zero_svm_flag_0x40={m3_zero_svm_flag_ok}"
+        ),
     )
 
     # -----------------------------------------------------------------------
@@ -680,6 +738,9 @@ def verify_cam_m3_udc_chain(
         "jetsam_ceiling_mb": JETSAM_CEILING_MB,
         "jetsam_ceiling_kb": max_rss_kb,
         "peak_rss_kb": log_p["peak_rss_kb"],
+        "max_m3_svm_live_kb": log_p["max_m3_svm_live_kb"],
+        "max_m3_svm_peak_kb": log_p["max_m3_svm_peak_kb"],
+        "m3_zero_svm_leak_flag_ok": m3_zero_svm_flag_ok,
         "checks_passed": checks_passed,
         "checks_failed": checks_failed,
         "safety_breaches": safety_breaches,
@@ -899,9 +960,54 @@ def _make_offline_m3_udc_fixture() -> Dict[str, Any]:
     }
 
 
+def _make_offline_v58w30_live_m3_udc_fixture() -> Dict[str, Any]:
+    """Verbatim sanitized real-silicon `v58-wave30-fpinstall` M3 no-flash + UDC back-to-back burst fixture."""
+    active_stats = (
+        "hw.nx789j_cam_stats: dev=nx789j mode=0 state=idle cmddb=0/16 pm8010m=0 smmu_smr=0/0 smmu_cb=0/0 "
+        "gdsc=1 pll0=1 mclk_khz=24000 s3_id=0x00 s3_ok=0 s3_mclk=0 s3_bus=0/0 "
+        "s0_id=0x5045 s0_ok=1 s0_mclk=496 s0_bus=1/1 "
+        "s3a_tpg=0x0 s3a_csid=0x30000004 s3a_vfe=0x20050000 s3a_frames=0 s3a_nz=0 s3a_bars=0 "
+        "s3a_fnv=0x00000000 s3a_sf=0x0 s3a_ok=0 s3a_err=0 "
+        "s3b_ok=0 s3b_pat_frames=0 s3b_scene_frames=0 s3b_fnv=0x00000000 s3b_err=0 "
+        "live=1 live_on=1 live_sensor=1 live_frames=5742 s0=0 s1=5214 s2=414 s3=114 "
+        "vcm_ok=1 vcm_pos=431 vcm_steps=428 ois_mode=1 af_cal=369/649/415 pd_en=1 pd_frames=5038 pd_err=0 eep=0x3f/0x27 "
+        "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=1 active=1 camcc=1/0 q=0 "
+        "exp_delay=2 exp_w=45 exp_p=45 ois_en=1 ois_err=0 ois_fault=0 ois_ok=181 ois_cal=1 ois_last=1 ois_rb=0x0000 "
+        "ois_rec=0/0 ois_srvoff=11 ois_rty=0 ois_dfr=3 ois_probe=12 ois_st=active vcm_sync=1\n"
+    )
+    idle_stats = (
+        "hw.nx789j_cam_stats: dev=nx789j mode=0 state=idle cmddb=0/16 pm8010m=0 smmu_smr=0/0 smmu_cb=0/0 "
+        "gdsc=1 pll0=1 mclk_khz=24000 s3_id=0x00 s3_ok=0 s3_mclk=0 s3_bus=0/0 "
+        "s0_id=0x5045 s0_ok=1 s0_mclk=506 s0_bus=1/1 "
+        "s3a_tpg=0x0 s3a_csid=0x30000004 s3a_vfe=0x20050000 s3a_frames=0 s3a_nz=0 s3a_bars=0 "
+        "s3a_fnv=0x00000000 s3a_sf=0x0 s3a_ok=0 s3a_err=0 "
+        "s3b_ok=0 s3b_pat_frames=0 s3b_scene_frames=0 s3b_fnv=0x00000000 s3b_err=0 "
+        "live=1 live_on=0 live_sensor=1 live_frames=6212 s0=0 s1=5458 s2=640 s3=114 "
+        "vcm_ok=0 vcm_pos=200 vcm_steps=462 ois_mode=0 af_cal=369/649/415 pd_en=1 pd_frames=5273 pd_err=0 eep=0x3f/0x27 "
+        "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0 "
+        "exp_delay=2 exp_w=45 exp_p=45 ois_en=1 ois_err=0 ois_fault=0 ois_ok=181 ois_cal=1 ois_last=0 ois_rb=0xffff "
+        "ois_rec=0/0 ois_srvoff=12 ois_rty=0 ois_dfr=3 ois_probe=12 ois_st=standby vcm_sync=0\n"
+    )
+    cam3ad_log = "\n".join([
+        "cam3ad: Stock libmfnr_network.so single-mode=2 OK rc=0 mask=0x4 rss=75888KB->122096KB(+46MB unfaulted=82MB) init=66.6ms inits=1 sw=0 xnn=0/0 defer=1",
+        "cam3ad: M3_MF_STILL sid=1 cam_id=0 route=2 N=6+0 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 stock_so_init_rc=0 flags=0x6e ocl_disp=24 m3=2425.0ms(u=49.6/a=2373.5/p=1.9) m4=347.4ms tot=2795.6ms snr=+21.33dB hl=0.0% ghost=0.0% svm=41088KB rss=331574KB pred=352MB init=66.6ms rel=5.2ms svm_hits=0 svm_miss=7 svm_ev=0 xnn=1/0",
+        "cam3ad: UDC_STAGEB 2304x1728 iso=1550 haze=0.35 glare=0.00 status=0 stock_so=1 stock_so_init_rc=0 tile=608(4t) noise=2.09->0.66(+9.95dB) 780.0ms rss=84848KB xnn=1(3/0)",
+        "cam3ad: UDC_DEHAZE 2496x2496 plane_abi=1 preset=FULL custom=1 roi=0[-1,-1,-1,-1] status=0 stock_so=1 stock_so_init_rc=0 37.4ms svm_live=0KB rss=84848KB",
+    ]) + "\n"
+    return {
+        "active_cam_stats": active_stats,
+        "idle_cam_stats": idle_stats,
+        "cam3ad_log": cam3ad_log,
+        "cam_ois_active": "1",
+        "cam_ois_idle": None,
+        "crashes": "",
+    }
+
+
 def run_offline_m3_udc_suite() -> Dict[str, Any]:
-    """Deterministic CI suite: 2 positive 4-stage PASS scenarios + 10 fail-closed negative guards."""
+    """Deterministic CI suite: 4 positive 4-stage PASS scenarios (incl. v58-wave30-live & Wave 24 svm_peak) + 12 fail-closed negative guards."""
     fx = _make_offline_m3_udc_fixture()
+    fx_w30 = _make_offline_v58w30_live_m3_udc_fixture()
     scenarios: Dict[str, Any] = {}
     neg_guards: Dict[str, str] = {}
     total_passed = 0
@@ -934,7 +1040,24 @@ def run_offline_m3_udc_suite() -> Dict[str, Any]:
     )
     _rec("m3-udc-burst-v58w17b-raw-binary-ois", r2)
 
-    # 10 Fail-Closed Negative Guards (ALL MUST FAIL & BE CAUGHT!)
+    # Positive 3 (Wave 50): Real-silicon v58-wave30-fpinstall M3 no-flash + UDC (`flags=0x6e, ocl_disp=24, svm=41088KB`) -> 12/12 PASS
+    r3 = verify_cam_m3_udc_chain(
+        fx_w30["active_cam_stats"], fx_w30["idle_cam_stats"], fx_w30["cam3ad_log"],
+        cam_ois_active=fx_w30["cam_ois_active"], cam_ois_idle=fx_w30["cam_ois_idle"],
+        crashes_text=fx_w30["crashes"], source="offline_v58w30_live_m3_noflash",
+    )
+    _rec("m3-udc-burst-v58w30-live-peak-svm", r3)
+
+    # Positive 4 (Wave 50): Wave 24 updated log format `svm=0KB svm_peak=41088KB` + `svm_live=0KB svm_peak=41088KB` -> 12/12 PASS
+    w24_log = fx_w30["cam3ad_log"].replace("svm=41088KB", "svm=0KB svm_peak=41088KB")
+    r4 = verify_cam_m3_udc_chain(
+        fx_w30["active_cam_stats"], fx_w30["idle_cam_stats"], w24_log,
+        cam_ois_active=fx_w30["cam_ois_active"], cam_ois_idle=fx_w30["cam_ois_idle"],
+        crashes_text="", source="offline_wave24_svm_live_and_peak",
+    )
+    _rec("m3-udc-burst-wave24-svm-live-and-peak", r4)
+
+    # 12 Fail-Closed Negative Guards (ALL MUST FAIL & BE CAUGHT!)
     neg_specs: List[Tuple[str, Dict[str, Any]]] = [
         (
             "neg_stage_a_ois_mode_zero_while_streaming",
@@ -959,6 +1082,14 @@ def run_offline_m3_udc_suite() -> Dict[str, Any]:
         (
             "neg_stage_b_m3_jetsam_rss_over_368mb",
             dict(fx, cam3ad_log=fx["cam3ad_log"].replace("rss=218400KB", "rss=376832KB")),
+        ),
+        (
+            "neg_stage_b_m3_missing_zero_svm_leak_0x40_flag",
+            dict(fx_w30, cam3ad_log=fx_w30["cam3ad_log"].replace("flags=0x6e", "flags=0x2e")),
+        ),
+        (
+            "neg_stage_b_m3_explicit_svm_live_nonzero",
+            dict(fx_w30, cam3ad_log=fx_w30["cam3ad_log"].replace("svm=41088KB", "svm_live=512KB svm_peak=41088KB")),
         ),
         (
             "neg_stage_c_udc_jetsam_neg6_reject",
