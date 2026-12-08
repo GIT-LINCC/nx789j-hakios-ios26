@@ -706,7 +706,14 @@ rwnfc_auto_probe_and_init(struct rwnfc_ctx *ctx)
 	if (rc == 0) {
 		return 0;
 	}
-	/* 2. Auto-fallback to ST ST21NFC at 0x08 (nx789j-stock.dts: st21nfc@08) */
+	/* 2. Auto-fallback to ST ST21NFC / ST54J at 0x08 (nx789j-stock.dts: st21nfc@08).
+	 * Per upstream Linux drivers/nfc/st21nfc.c (ST21NFC_PULSE_RESET), a cold-boot ST54J
+	 * held in reset may be in Quick-Boot hibernation and require a double reset pulse to
+	 * wake its I2C NCI interface; retry once on failure while keeping single-pulse fast path. */
+	rc = try_probe_chip(ctx, RWNFC_CHIP_ST_ST21, RWNFC_I2C_ADDR_ST21NFC);
+	if (rc == 0) {
+		return 0;
+	}
 	rc = try_probe_chip(ctx, RWNFC_CHIP_ST_ST21, RWNFC_I2C_ADDR_ST21NFC);
 	if (rc == 0) {
 		return 0;
@@ -956,14 +963,23 @@ rwnfc_snapshot_info(struct rwnfc_ctx *ctx, struct rwnfc_info *out)
 #ifdef KERNEL
 #define NFC_GPIO_CFG(n)         (nfc_tlmm + 0x1000UL * (n))
 #define NFC_GPIO_IO(n)          (nfc_tlmm + 0x1000UL * (n) + 4UL)
-#define NFC_CFG_PULL_NONE       0u
-#define NFC_CFG_PULL_DOWN       1u
-#define NFC_CFG_PULL_UP         3u
-#define NFC_CFG_OE              (1u << 9)
-#define NFC_CFG_EGPIO_PRESENT   (1u << 11)
-#define NFC_CFG_EGPIO_ENABLE    (1u << 12)
-#define NFC_CFG_I2C_PULL        (1u << 13)  /* SM8750 qcom,i2c_pull */
-#define NFC_I2C_HALF_US         5u          /* ~100 kHz open-drain */
+#define NFC_CFG_PULL_NONE       RWNFC_TLMM_CFG_PULL_NONE
+#define NFC_CFG_PULL_DOWN       RWNFC_TLMM_CFG_PULL_DOWN
+#define NFC_CFG_PULL_UP         RWNFC_TLMM_CFG_PULL_UP
+#define NFC_CFG_OE              RWNFC_TLMM_CFG_OE
+#define NFC_CFG_EGPIO_PRESENT   RWNFC_TLMM_CFG_EGPIO_PRESENT
+#define NFC_CFG_EGPIO_ENABLE    RWNFC_TLMM_CFG_EGPIO_ENABLE
+#define NFC_CFG_I2C_PULL        RWNFC_TLMM_CFG_I2C_PULL  /* SM8750 qcom,i2c_pull */
+#define NFC_I2C_HALF_US         5u                       /* ~100 kHz open-drain */
+
+enum {
+	RWNFC_SAVED_SDA    = 0,
+	RWNFC_SAVED_SCL    = 1,
+	RWNFC_SAVED_VEN    = 2,
+	RWNFC_SAVED_CLKREQ = 3,
+	RWNFC_SAVED_IRQ    = 4,
+	RWNFC_SAVED_COUNT  = 5
+};
 
 static LCK_GRP_DECLARE(rwnfc_lck_grp, "redwood-nfc");
 static LCK_MTX_DECLARE(rwnfc_lock, &rwnfc_lck_grp);
@@ -973,6 +989,9 @@ static bool rwnfc_dev_ready;
 static bool rwnfc_fd_owned;
 static int rwnfc_wait_chan;
 static bool rwnfc_leaving;
+static bool rwnfc_saved_valid;
+static bool rwnfc_bus_claimed;
+static uint32_t rwnfc_saved_cfg[RWNFC_SAVED_COUNT];
 
 static inline uint32_t
 tlmm_rd(vm_offset_t a)
@@ -1006,19 +1025,86 @@ egpio_bit(unsigned pin)
 }
 
 static void
-i2c_line(unsigned pin, bool high)
+k_nfc_capture_cold_cfg(void)
 {
-	if (!high) {
-		tlmm_wr(NFC_GPIO_IO(pin), 0u);
+	if (nfc_tlmm == 0 || rwnfc_saved_valid) {
+		return;
 	}
-	tlmm_wr(NFC_GPIO_CFG(pin),
-	    NFC_CFG_PULL_UP | NFC_CFG_I2C_PULL | egpio_bit(pin) | (high ? 0u : NFC_CFG_OE));
+	static const unsigned pins[RWNFC_SAVED_COUNT] = {
+		RWNFC_PIN_SDA, RWNFC_PIN_SCL, RWNFC_PIN_VEN, RWNFC_PIN_CLKREQ, RWNFC_PIN_IRQ
+	};
+	for (unsigned i = 0u; i < RWNFC_SAVED_COUNT; i++) {
+		rwnfc_saved_cfg[i] = tlmm_rd(NFC_GPIO_CFG(pins[i]));
+	}
+	rwnfc_saved_valid = true;
 }
 
 static bool
 i2c_level(unsigned pin)
 {
 	return (tlmm_rd(NFC_GPIO_IO(pin)) & 1u) != 0u;
+}
+
+static void
+k_nfc_bus_claim_active(void)
+{
+	if (nfc_tlmm == 0 || rwnfc_bus_claimed) {
+		return;
+	}
+	k_nfc_capture_cold_cfg();
+	/* Safely hand over QUP1 SE0 I2C (GPIO32/33) & control pads from Island eGPIO to APSS
+	 * open-drain with internal qcom,i2c_pull BEFORE releasing VEN, and wait up to 200 us
+	 * for cold-boot RC rise to V_IH so i2c_bus_recover() never bangs spurious clocks. */
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SDA),
+	    rwnfc_tlmm_i2c_line_cfg(rwnfc_saved_cfg[RWNFC_SAVED_SDA], true));
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SCL),
+	    rwnfc_tlmm_i2c_line_cfg(rwnfc_saved_cfg[RWNFC_SAVED_SCL], true));
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_CLKREQ),
+	    rwnfc_tlmm_claim_apss_cfg(rwnfc_saved_cfg[RWNFC_SAVED_CLKREQ], NFC_CFG_PULL_NONE));
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_IRQ),
+	    rwnfc_tlmm_claim_apss_cfg(rwnfc_saved_cfg[RWNFC_SAVED_IRQ], NFC_CFG_PULL_DOWN));
+	for (uint32_t i = 0u; i < 40u && (!i2c_level(RWNFC_PIN_SDA) || !i2c_level(RWNFC_PIN_SCL)); i++) {
+		tlmm_spin_us(NFC_I2C_HALF_US);
+	}
+	rwnfc_bus_claimed = true;
+}
+
+static void
+k_nfc_bus_restore_standby(void)
+{
+	if (nfc_tlmm == 0 || !rwnfc_bus_claimed) {
+		return;
+	}
+	/* Restore exact cold-boot TLMM pinmux (0 residual drift on probe failure/standby/quiesce),
+	 * while keeping VEN IO driven LOW so an OE-enabled cold config can never re-assert VEN. */
+	tlmm_wr(NFC_GPIO_IO(RWNFC_PIN_VEN), 0u);
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SDA), rwnfc_saved_cfg[RWNFC_SAVED_SDA]);
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SCL), rwnfc_saved_cfg[RWNFC_SAVED_SCL]);
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_CLKREQ), rwnfc_saved_cfg[RWNFC_SAVED_CLKREQ]);
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_IRQ), rwnfc_saved_cfg[RWNFC_SAVED_IRQ]);
+	if ((rwnfc_saved_cfg[RWNFC_SAVED_VEN] & NFC_CFG_OE) == 0u) {
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_VEN), rwnfc_saved_cfg[RWNFC_SAVED_VEN]);
+	} else {
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_VEN),
+		    rwnfc_tlmm_claim_apss_cfg(rwnfc_saved_cfg[RWNFC_SAVED_VEN],
+		        NFC_CFG_PULL_NONE | NFC_CFG_OE));
+	}
+	rwnfc_bus_claimed = false;
+}
+
+static void
+i2c_line(unsigned pin, bool high)
+{
+	uint32_t orig_cfg;
+	if (rwnfc_bus_claimed && (pin == RWNFC_PIN_SDA || pin == RWNFC_PIN_SCL)) {
+		orig_cfg = rwnfc_saved_cfg[(pin == RWNFC_PIN_SDA) ? RWNFC_SAVED_SDA : RWNFC_SAVED_SCL];
+	} else {
+		orig_cfg = tlmm_rd(NFC_GPIO_CFG(pin));
+	}
+	if (!high) {
+		tlmm_wr(NFC_GPIO_IO(pin), 0u);
+	}
+	tlmm_wr(NFC_GPIO_CFG(pin), rwnfc_tlmm_i2c_line_cfg(orig_cfg, high));
 }
 
 static bool
@@ -1125,8 +1211,14 @@ k_nfc_i2c_write(void *c, uint8_t addr, const uint8_t *buf, uint32_t len)
 	if (nfc_tlmm == 0) {
 		return -ENODEV;
 	}
-	uint32_t saved_sda = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
-	uint32_t saved_scl = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
+	/* Keep session-owned APSS open-drain pull-ups HIGH across NCI frames; only save/restore
+	 * per-transfer if invoked outside an active k_nfc_set_ven(true) session. */
+	bool temp_claim = !rwnfc_bus_claimed;
+	uint32_t saved_sda = 0u, saved_scl = 0u;
+	if (temp_claim) {
+		saved_sda = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
+		saved_scl = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
+	}
 	i2c_bus_recover();
 	i2c_start();
 	bool ok = i2c_put_byte((uint8_t)(addr << 1));
@@ -1134,8 +1226,10 @@ k_nfc_i2c_write(void *c, uint8_t addr, const uint8_t *buf, uint32_t len)
 		ok = i2c_put_byte(buf[i]);
 	}
 	i2c_stop();
-	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SDA), saved_sda);
-	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SCL), saved_scl);
+	if (temp_claim) {
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SDA), saved_sda);
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SCL), saved_scl);
+	}
 	return ok ? 0 : -EIO;
 }
 
@@ -1146,8 +1240,12 @@ k_nfc_i2c_read(void *c, uint8_t addr, uint8_t *buf, uint32_t len)
 	if (nfc_tlmm == 0) {
 		return -ENODEV;
 	}
-	uint32_t saved_sda = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
-	uint32_t saved_scl = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
+	bool temp_claim = !rwnfc_bus_claimed;
+	uint32_t saved_sda = 0u, saved_scl = 0u;
+	if (temp_claim) {
+		saved_sda = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
+		saved_scl = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
+	}
 	i2c_bus_recover();
 	i2c_start();
 	bool ok = i2c_put_byte((uint8_t)((addr << 1) | 1u));
@@ -1157,8 +1255,10 @@ k_nfc_i2c_read(void *c, uint8_t addr, uint8_t *buf, uint32_t len)
 		}
 	}
 	i2c_stop();
-	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SDA), saved_sda);
-	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SCL), saved_scl);
+	if (temp_claim) {
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SDA), saved_sda);
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SCL), saved_scl);
+	}
 	return ok ? 0 : -EIO;
 }
 
@@ -1169,8 +1269,20 @@ k_nfc_set_ven(void *c, bool high)
 	if (nfc_tlmm == 0) {
 		return;
 	}
-	tlmm_wr(NFC_GPIO_IO(RWNFC_PIN_VEN), high ? 2u : 0u);
-	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_VEN), NFC_CFG_PULL_NONE | NFC_CFG_OE | egpio_bit(RWNFC_PIN_VEN));
+	k_nfc_capture_cold_cfg();
+	if (high) {
+		k_nfc_bus_claim_active();
+		tlmm_wr(NFC_GPIO_IO(RWNFC_PIN_VEN), 2u);
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_VEN),
+		    rwnfc_tlmm_claim_apss_cfg(rwnfc_saved_cfg[RWNFC_SAVED_VEN],
+		        NFC_CFG_PULL_NONE | NFC_CFG_OE));
+	} else {
+		tlmm_wr(NFC_GPIO_IO(RWNFC_PIN_VEN), 0u);
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_VEN),
+		    rwnfc_tlmm_claim_apss_cfg(rwnfc_saved_cfg[RWNFC_SAVED_VEN],
+		        NFC_CFG_PULL_NONE | NFC_CFG_OE));
+		k_nfc_bus_restore_standby();
+	}
 }
 
 static bool
@@ -1200,8 +1312,12 @@ k_nfc_i2c_probe_ro(void *c, uint8_t addr)
 		return -ENODEV;
 	}
 	/* Strictly read-only address ACK probe: START + (addr<<1)|1, read 1 dummy byte w/ NACK, STOP. */
-	uint32_t saved_sda = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
-	uint32_t saved_scl = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
+	bool temp_claim = !rwnfc_bus_claimed;
+	uint32_t saved_sda = 0u, saved_scl = 0u;
+	if (temp_claim) {
+		saved_sda = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
+		saved_scl = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
+	}
 	i2c_bus_recover();
 	i2c_start();
 	bool ok = i2c_put_byte((uint8_t)((addr << 1) | 1u));
@@ -1209,8 +1325,10 @@ k_nfc_i2c_probe_ro(void *c, uint8_t addr)
 		(void)i2c_get_byte(false);
 	}
 	i2c_stop();
-	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SDA), saved_sda);
-	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SCL), saved_scl);
+	if (temp_claim) {
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SDA), saved_sda);
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SCL), saved_scl);
+	}
 	return ok ? 0 : -ENODEV;
 }
 
@@ -1639,7 +1757,7 @@ void
 redwood_nfc_quiesce(void)
 {
 	rwnfc_leaving = true;
-	if (nfc_tlmm != 0 && rwnfc_kern.powered) {
+	if (nfc_tlmm != 0 && (rwnfc_kern.powered || rwnfc_bus_claimed)) {
 		k_nfc_set_ven(NULL, false);
 		rwnfc_kern.powered = false;
 		rwnfc_kern.nci_ready = false;

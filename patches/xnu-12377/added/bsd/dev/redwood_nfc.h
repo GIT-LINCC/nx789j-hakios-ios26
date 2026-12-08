@@ -38,6 +38,37 @@
 #define RWNFC_I2C_ADDR_ST21NFC      0x08u   /* st21nfc@08: st,st21nfc (ST ST21NFC) */
 #define RWNFC_ST21_IDLE_BYTE        0x7eu   /* ST21NFC idle padding byte on I2C read */
 
+/* SM8750 TLMM GPIO_CFG bit definitions (verified against Linux drivers/pinctrl/qcom/pinctrl-msm.c) */
+#define RWNFC_TLMM_CFG_PULL_NONE     0u
+#define RWNFC_TLMM_CFG_PULL_DOWN     1u
+#define RWNFC_TLMM_CFG_PULL_UP       3u
+#define RWNFC_TLMM_CFG_OE            (1u << 9)
+#define RWNFC_TLMM_CFG_EGPIO_PRESENT (1u << 11) /* RO capability: 1 on GPIO32..35, 0 on GPIO75 */
+#define RWNFC_TLMM_CFG_EGPIO_ENABLE  (1u << 12) /* RW owner: 1=APSS TLMM, 0=Island/LPASS eGPIO */
+#define RWNFC_TLMM_CFG_I2C_PULL      (1u << 13) /* SM8750 qcom,i2c_pull internal I2C pull-up */
+
+/* Wave 25 pure SM8750 TLMM eGPIO->APSS handover helpers (host-testable, FP_ARITH=0):
+ * - Preserves RO bit11 (EGPIO_PRESENT) and sets bit12 (EGPIO_ENABLE=1 -> APSS owner)
+ *   iff the pad implements eGPIO; never sets bit11/12 on APSS-only pads (e.g. GPIO75).
+ * - Open-drain I2C helper enables PULL_UP | qcom,i2c_pull + APSS ownership cleanly. */
+static inline uint32_t
+rwnfc_tlmm_claim_apss_cfg(uint32_t orig_cfg, uint32_t desired_cfg)
+{
+	uint32_t clean = desired_cfg & ~(RWNFC_TLMM_CFG_EGPIO_PRESENT | RWNFC_TLMM_CFG_EGPIO_ENABLE);
+	if ((orig_cfg & RWNFC_TLMM_CFG_EGPIO_PRESENT) != 0u) {
+		clean |= (RWNFC_TLMM_CFG_EGPIO_PRESENT | RWNFC_TLMM_CFG_EGPIO_ENABLE);
+	}
+	return clean;
+}
+
+static inline uint32_t
+rwnfc_tlmm_i2c_line_cfg(uint32_t orig_cfg, bool high)
+{
+	uint32_t desired = RWNFC_TLMM_CFG_PULL_UP | RWNFC_TLMM_CFG_I2C_PULL |
+	                   (high ? 0u : RWNFC_TLMM_CFG_OE);
+	return rwnfc_tlmm_claim_apss_cfg(orig_cfg, desired);
+}
+
 /* NCI 2.0 / 1.x frame constants (NFC Forum NCI 2.0 Specification) */
 #define RWNFC_NCI_HDR_LEN           3u
 #define RWNFC_NCI_MAX_PAYLOAD       255u

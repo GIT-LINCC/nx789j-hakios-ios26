@@ -1410,7 +1410,10 @@ static int handle_event(struct dwc3 *d, uint32_t event)
         residual = trb(d, ep)->size & DWC3_TRB_SIZE_MASK;
         d->active[ep] = 0;
         if (status & DEPEVT_STATUS_BUSERR) {
+            if (ep == EP_MTP_IN) { d->mtp_in_length = 0u; d->mtp_drops++; return 0; }
+            if (ep == EP_MTP_INTR) { d->mtp_intr_len = 0u; d->mtp_drops++; return 0; }
             if (ep >= EP_MTP_OUT) { d->mtp_drops++; return 0; }
+            if (ep == EP_NCM_IN) { d->ncm_in_length = 0u; d->ncm_tx_errors++; return 0; }
             if (ep >= EP_NCM_NOTIFY) { d->ncm_rx_errors++; return 0; }
             return -8;
         }
@@ -1418,7 +1421,10 @@ static int handle_event(struct dwc3 *d, uint32_t event)
             return stall(d);
         if (ep < 2) return control_complete(d, ep, residual);
         if (DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) != DWC3_TRBSTS_OK) {
+            if (ep == EP_MTP_IN) { d->mtp_in_length = 0u; d->mtp_drops++; return 0; }
+            if (ep == EP_MTP_INTR) { d->mtp_intr_len = 0u; d->mtp_drops++; return 0; }
             if (ep >= EP_MTP_OUT) { d->mtp_drops++; return 0; }
+            if (ep == EP_NCM_IN) { d->ncm_in_length = 0u; d->ncm_tx_errors++; return 0; }
             if (ep >= EP_NCM_NOTIFY) { d->ncm_rx_errors++; return 0; }
             return -8;
         }
@@ -1471,7 +1477,7 @@ static int handle_event(struct dwc3 *d, uint32_t event)
                 d->ncm_rx_bytes += got;
             }
         } else if (ep == EP_NCM_IN) {
-            if (residual > d->ncm_in_length) { d->ncm_tx_errors++; return 0; }
+            if (residual > d->ncm_in_length) { d->ncm_tx_errors++; d->ncm_in_length = 0u; return 0; }
             uint32_t sent = d->ncm_in_length - residual;
             if (d->ncm_in_length != 0u) {
                 d->ncm_tx_ntbs++;

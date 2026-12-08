@@ -96,6 +96,15 @@ def test_static_redlines():
     assert m_diag is not None and "tlmm_wr(" not in m_diag.group(1), (
         "k_nfc_get_bus_diag() MUST be 100% read-only (zero tlmm_wr calls)"
     )
+    # Wave 25: session-scoped eGPIO->APSS handover + Quick-Boot double-pulse guard
+    assert "rwnfc_tlmm_claim_apss_cfg(" in h_txt and "rwnfc_tlmm_i2c_line_cfg(" in h_txt
+    assert "k_nfc_bus_claim_active(" in nfc_txt and "k_nfc_bus_restore_standby(" in nfc_txt
+    assert "rwnfc_bus_claimed" in nfc_txt
+    for i2c_fn in ("k_nfc_i2c_write", "k_nfc_i2c_read"):
+        mi = re.search(rf"{i2c_fn}\([^)]*\)\s*\{{(.+?)\n\}}", nfc_txt, flags=re.S)
+        assert mi is not None and "bool temp_claim = !rwnfc_bus_claimed;" in mi.group(1), (
+            f"{i2c_fn}() MUST preserve session-owned APSS I2C pull-ups while rwnfc_bus_claimed"
+        )
     assert "--idle-timeout" in bridge_nc
     for forbidden_sig in ("alarm(", "SIGALRM", "sigaction(", "signal("):
         assert forbidden_sig not in bridge_nc, f"Forbidden signal API {forbidden_sig} in redwood_nfcd_bridge.c (arm64e PAC safety)"
@@ -248,6 +257,7 @@ struct mock_nfc {
 	int      busy_ff_left;     /* Simulate 0xFF 0xFF 0xFF bus idle reads before ready */
 	bool     force_irq_high;   /* Simulate stuck/early IRQ=1 during read settle */
 	bool     reject_nfcv_disc; /* Reject RF_DISCOVER containing NFC-V (0x06) with STATUS 0x09 */
+	int      quickboot_pulses; /* Wave 25: ST54J Quick-Boot wake requires ven_high_cnt >= quickboot_pulses */
 	int      disc_cmd_cnt;
 	uint8_t  last_disc_n;
 	int      sel_cmd_cnt;
@@ -281,6 +291,9 @@ mock_set_ven(void *c, bool high)
 		m->cur_off = 0u;
 	} else {
 		m->ven_high_cnt++;
+		if (m->quickboot_pulses > 0 && m->ven_high_cnt < m->quickboot_pulses) {
+			return;
+		}
 		if (m->inject_st_idle) {
 			m->st_idle_left = 2;
 		}
@@ -316,7 +329,8 @@ static int
 mock_i2c_write(void *c, uint8_t addr, const uint8_t *buf, uint32_t len)
 {
 	struct mock_nfc *m = (struct mock_nfc *)c;
-	if (!m->ven_high || addr != m->active_addr) {
+	if (!m->ven_high || addr != m->active_addr ||
+	    (m->quickboot_pulses > 0 && m->ven_high_cnt < m->quickboot_pulses)) {
 		return -EIO;
 	}
 	assert(len >= 3u);
@@ -2244,6 +2258,65 @@ test_wave24_nfc_ro_bus_diag_and_state_matrix(void)
 	printf("[PASS] Wave-24 NFC RO TLMM eGPIO/pull-up/ST54J-eSE diagnostic & 9-state matrix (0 writes) verified\n");
 }
 
+static void
+test_wave25_nfc_egpio_apss_handover_and_st21_quickboot(void)
+{
+	/* 1. Exhaustive SM8750 TLMM eGPIO->APSS handover truth table (pinctrl-msm.c bit11/bit12 semantics) */
+	const uint32_t island_sleep = RWNFC_TLMM_CFG_EGPIO_PRESENT | RWNFC_TLMM_CFG_PULL_DOWN; /* bit11=1, bit12=0 */
+	const uint32_t apss_alt1    = RWNFC_TLMM_CFG_EGPIO_PRESENT | RWNFC_TLMM_CFG_EGPIO_ENABLE | (1u << 2);
+	const uint32_t non_egpio    = RWNFC_TLMM_CFG_PULL_DOWN; /* GPIO75: bit11=0 */
+
+	uint32_t sda_hi = rwnfc_tlmm_i2c_line_cfg(island_sleep, true);
+	uint32_t sda_lo = rwnfc_tlmm_i2c_line_cfg(island_sleep, false);
+	assert(sda_hi == (RWNFC_TLMM_CFG_PULL_UP | RWNFC_TLMM_CFG_I2C_PULL |
+	                  RWNFC_TLMM_CFG_EGPIO_PRESENT | RWNFC_TLMM_CFG_EGPIO_ENABLE));
+	assert((sda_hi & RWNFC_TLMM_CFG_OE) == 0u);
+	assert(sda_lo == (sda_hi | RWNFC_TLMM_CFG_OE));
+	assert(rwnfc_tlmm_i2c_line_cfg(apss_alt1, true) == sda_hi);
+
+	uint32_t ven_out = rwnfc_tlmm_claim_apss_cfg(island_sleep, RWNFC_TLMM_CFG_PULL_NONE | RWNFC_TLMM_CFG_OE);
+	assert(ven_out == (RWNFC_TLMM_CFG_OE | RWNFC_TLMM_CFG_EGPIO_PRESENT | RWNFC_TLMM_CFG_EGPIO_ENABLE));
+	uint32_t clk_in = rwnfc_tlmm_claim_apss_cfg(island_sleep, RWNFC_TLMM_CFG_PULL_NONE);
+	assert(clk_in == (RWNFC_TLMM_CFG_EGPIO_PRESENT | RWNFC_TLMM_CFG_EGPIO_ENABLE));
+
+	/* Non-eGPIO pad (GPIO75): MUST NEVER set bit11 or bit12 even if caller passes noisy desired bits */
+	uint32_t irq_in = rwnfc_tlmm_claim_apss_cfg(
+	    non_egpio, RWNFC_TLMM_CFG_PULL_DOWN | RWNFC_TLMM_CFG_EGPIO_PRESENT | RWNFC_TLMM_CFG_EGPIO_ENABLE);
+	assert(irq_in == RWNFC_TLMM_CFG_PULL_DOWN);
+	assert((irq_in & (RWNFC_TLMM_CFG_EGPIO_PRESENT | RWNFC_TLMM_CFG_EGPIO_ENABLE)) == 0u);
+
+	/* 2. ST54J (ST21NFC @ 0x08) Quick-Boot hibernation: ignores 1st ST21 pulse, wakes on 2nd pulse! */
+	struct mock_nfc m;
+	memset(&m, 0, sizeof(m));
+	m.active_addr = RWNFC_I2C_ADDR_ST21NFC;
+	m.mfr_id = RWNFC_MFR_ST;
+	m.inject_st_idle = true;
+	m.quickboot_pulses = 3; /* pulse 1 = SN300 attempt, pulse 2 = ST21 #1 (hibernated), pulse 3 = ST21 #2 (awake!) */
+
+	struct rwnfc_ops ops = {
+		.cookie = &m, .i2c_write = mock_i2c_write, .i2c_read = mock_i2c_read,
+		.set_ven = mock_set_ven, .get_irq = mock_get_irq, .get_clkreq = mock_get_clkreq,
+		.delay_ms = mock_delay_ms,
+	};
+	struct rwnfc_ctx ctx;
+	rwnfc_ctx_init(&ctx, &ops);
+
+	assert(rwnfc_auto_probe_and_init(&ctx) == 0);
+	assert(ctx.chip_type == RWNFC_CHIP_ST_ST21 && ctx.i2c_addr == 0x08u);
+	assert(ctx.nci_version == 0x20u && ctx.mfr_id == RWNFC_MFR_ST && ctx.nci_ready && ctx.powered);
+	assert(m.ven_high_cnt == 3);
+	assert(rwnfc_power_down(&ctx) == 0 && !ctx.powered && !m.ven_high);
+
+	/* 3. Permanently absent chip still bounds retries cleanly and powers down VEN=0 */
+	memset(&m, 0, sizeof(m));
+	m.active_addr = RWNFC_I2C_ADDR_ST21NFC;
+	m.quickboot_pulses = 99;
+	rwnfc_ctx_init(&ctx, &ops);
+	assert(rwnfc_auto_probe_and_init(&ctx) == -ENODEV);
+	assert(!ctx.powered && !m.ven_high && ctx.chip_type == RWNFC_CHIP_NONE && m.ven_high_cnt == 3);
+	printf("[PASS] Wave-25 SM8750 eGPIO->APSS handover truth table & ST54J Quick-Boot double-pulse wake verified\n");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
@@ -2267,6 +2340,7 @@ int main(int argc, char **argv)
 	test_wave16_50k_4thread_concurrent_nfc_serve_and_ro_probe_stress();
 	test_wave20_nfc_ro_probe_unpowered_bus_and_bounds();
 	test_wave24_nfc_ro_bus_diag_and_state_matrix();
+	test_wave25_nfc_egpio_apss_handover_and_st21_quickboot();
 	printf("ALL_NFC_NCI_HOST_TESTS_PASSED\n");
 	return 0;
 }

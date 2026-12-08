@@ -60,6 +60,37 @@ static inline int soc_usb_buffer_try_acquire(struct soc_usb_buffer *b, unsigned 
 }
 /* ---- End Wave-5/22 TTAS bounded spin acquisition ---- */
 
+/* Wave 25 non-dropping write helper for retryable staging flushers (e.g. per-CPU SPSC rings):
+ * writes as many bytes as fit right now and returns accepted count WITHOUT incrementing
+ * b->contended or b->overflow for unconsumed bytes that remain safely queued in the caller. */
+static inline size_t soc_usb_buffer_try_write_no_drop(struct soc_usb_buffer *b,
+                                                      const void *bytes, size_t count)
+{
+    const uint8_t *p = (const uint8_t *)bytes;
+    size_t n, first, new_used;
+    if (!b || !bytes || !count || !b->capacity) return 0u;
+    if (!soc_usb_buffer_try_acquire(b, SOC_USB_BUF_SPIN_LIMIT)) {
+        return 0u;
+    }
+    n = count;
+    if (n > SOC_USB_LOG_WRITE_BUDGET) n = SOC_USB_LOG_WRITE_BUDGET;
+    if (n > b->capacity - b->used) n = b->capacity - b->used;
+    if (n) {
+        first = b->capacity - b->head;
+        if (first > n) first = n;
+        soc_usb_buf_copy(b->data + b->head, p, first);
+        if (n > first) soc_usb_buf_copy(b->data, p + first, n - first);
+        b->head += n;
+        if (b->head >= b->capacity) b->head -= b->capacity;
+        new_used = b->used + n;
+        __atomic_store_n(&b->used, new_used, __ATOMIC_RELEASE);
+        if (new_used > b->high_water) __atomic_store_n(&b->high_water, new_used, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&b->accepted, n, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&b->busy, 0u, __ATOMIC_RELEASE);
+    return n;
+}
+
 static inline size_t soc_usb_buffer_write(struct soc_usb_buffer *b,
                                           const void *bytes, size_t count)
 {
@@ -255,7 +286,7 @@ static inline size_t soc_usb_pcpu_flush_to_main(struct soc_usb_pcpu_log *p,
             soc_usb_buf_copy(stage, r->data + pos, first);
             if (want > first) soc_usb_buf_copy(stage + first, r->data, want - first);
         }
-        wrote = soc_usb_buffer_write(main_buf, stage, want);
+        wrote = soc_usb_buffer_try_write_no_drop(main_buf, stage, want);
         if (wrote > 0u) {
             __atomic_store_n(&r->tail, t + (uint32_t)wrote, __ATOMIC_RELEASE);
             moved += wrote;

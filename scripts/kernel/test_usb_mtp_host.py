@@ -235,7 +235,10 @@ def test_static_invariants() -> None:
         "EVFILT_VNODE",
     ):
         assert tok in mtpd_s, f"Missing Wave 20 MTP feature in redwood_mtpd.c: {tok}"
-    print("  [1/3] Static LF=clean, FP_ARITH=0, header/DMA parity, plist, Wave 20 & USB2 redlines PASS")
+    # Wave 25 MTP IRQ arm parity & peek-before-commit resilience invariants
+    assert "QUD_MTP_COMMIT_MAX_RETRIES" in dbg_c_s and "mtp_spsc_peek(" in dbg_c_s
+    assert "dwc3_mtp_rx_peek(native.core, &mtp_rx_len)" in dbg_c_s
+    print("  [1/3] Static LF=clean, FP_ARITH=0, header/DMA parity, plist, Wave 20/25 & USB2 redlines PASS")
 
 
 def build_asan_harness() -> str:
@@ -1832,6 +1835,60 @@ static void test_wave23_mtp_128k_coalesced_burst_no_short_hdr(void) {
     printf("  [2G] Wave 23 MTP 128 KiB coalesced burst (0x 12B short hdr, 16 writes/2MiB, HS/SS ZLP) PASS\n");
 }
 
+static void test_wave25_mtp_fault_cleanup_and_com6_isolation(void) {
+    static uint8_t ctx_buf[DWC3_CONTEXT_BYTES] __attribute__((aligned(8)));
+    static uint8_t dma_buf[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+    struct mock_hw hw;
+    init_mock_hw(&hw, dma_buf, 32u, 16u, 134u, 32u, 4u, 4096u);
+    struct dwc3_platform plat = {
+        .cookie = &hw, .read32 = hw_rd, .write32 = hw_wr,
+        .delay_us = hw_delay, .dma_sync = hw_sync, .barrier = hw_barrier,
+    };
+    struct dwc3_identity id = { 0x1209u, 0x316eu, "UniXNU", "Qualcomm XNU Debug", "QcomXnuUsbDebug" };
+    assert(dwc3_init(ctx_buf, sizeof(ctx_buf), &plat, &id, dma_buf, 0x90000000ULL, sizeof(dma_buf)) == 0);
+    struct dwc3 *d = (struct dwc3 *)(void *)ctx_buf;
+    assert(dwc3_start(d) == 0);
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) >= 1);
+    host_ctrl_out(&hw, d, 0x00, 5, 17, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x00, 9, 1, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 2, NULL, 0, 0);
+
+    /* 1. Inject BUSERR on EP15 (MTP Bulk IN) and TRBSTS!=OK on EP17 (MTP Intr IN) -> clean recovery, 0 COM6 impact */
+    uint32_t cap = 0u;
+    uint8_t *txb = dwc3_mtp_tx_buffer(d, &cap);
+    assert(txb != NULL && cap == USB_MTP_BULK_DMA_BYTES);
+    memset(txb, 0x42, 1024u);
+    assert(dwc3_mtp_tx_commit(d, 1024u) == 0);
+    mock_trb(&hw, 15)->size = 0u;
+    push_depevt(&hw, 15, DWC3_DEPEVT_XFERCOMPLETE, DEPEVT_STATUS_BUSERR);
+    assert(dwc3_poll(d, 16) >= 1);
+    assert(dwc3_mtp_tx_can_submit(d) == 1 && dwc3_mtp_tx_idle(d) == 1);
+
+    uint8_t ev[16] = { 16u, 0u, 0u, 0u, 4u, 0u, 0x02u, 0x40u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u };
+    assert(dwc3_mtp_intr_send(d, ev, sizeof(ev)) == 0);
+    mock_trb(&hw, 17)->size = (1u << 28); /* TRBSTS != OK */
+    push_depevt(&hw, 17, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    /* EP17 immediately accepts next event without lingering state */
+    assert(dwc3_mtp_intr_send(d, ev, sizeof(ev)) == 0);
+    mock_trb(&hw, 17)->size = 0u;
+    push_depevt(&hw, 17, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+
+    /* Subsequent MTP Bulk IN succeeds cleanly and COM6/COM7 remain 100% healthy */
+    assert(dwc3_mtp_tx_commit(d, 1024u) == 0);
+    mock_trb(&hw, 15)->size = 0u;
+    push_depevt(&hw, 15, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    struct dwc3_mtp_stats mst;
+    dwc3_mtp_get_stats(d, &mst);
+    assert(mst.drops == 2u && mst.tx_bytes == 1024u && dwc3_ready(d) == 1 && dwc3_data_ready(d) == 1);
+    assert(dwc3_stop(d) == 0);
+    printf("  [2H] Wave 25 MTP EP15/EP17 BUSERR/TRBSTS cleanup & COM6/COM7 isolation PASS\n");
+}
+
 int main(void) {
     test_dwc3_mtp_composite_and_ms_os();
     test_mtpd_wpd_e2e_and_security();
@@ -1840,6 +1897,7 @@ int main(void) {
     test_wave21_mtp_superspeed_328b_and_1024b_zlp();
     test_wave22_mtp_sigkill_atomic_upload_and_stale_tmp_cleanup();
     test_wave23_mtp_128k_coalesced_burst_no_short_hdr();
+    test_wave25_mtp_fault_cleanup_and_com6_isolation();
     printf("ALL_MTP_ASAN_TESTS_PASSED\n");
     return 0;
 }
