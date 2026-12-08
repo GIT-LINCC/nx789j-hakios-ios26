@@ -92,6 +92,7 @@
 #define RWPD_PDO_TYPE_APDO          3u
 #define RWPD_APDO_TYPE_PPS          0u
 #define RWPD_APDO_TYPE_EPR_AVS      1u
+#define RWPD_APDO_TYPE_SPR_AVS      2u
 #define RWPD_MAX_PDOS               8u
 
 struct rwpd_pdo_info {
@@ -139,8 +140,11 @@ struct rwpd_telem {
 	uint8_t  epr_active;        /* 1 when PD 3.1 EPR active */
 	uint8_t  src_pdo_count;
 	uint8_t  pps_pdo_count;
-	uint8_t  reserved[3];
+	uint8_t  sink_pdo_count;
+	uint8_t  sink_pps_pdo_count;
+	uint8_t  reserved[1];
 	struct rwpd_pdo_info src_pdos[RWPD_MAX_PDOS];
+	struct rwpd_pdo_info sink_pdos[RWPD_MAX_PDOS];
 	struct rwpd_rdo_info rdo;
 	uint32_t ucsi_pd_updates;
 	uint32_t battmgr_updates;
@@ -280,6 +284,9 @@ struct rwdrd_ctx {
 	uint8_t          drp_host_streak;
 	uint8_t          ucsi_pending_cmd;
 	uint8_t          drp_reserved[2];
+	uint8_t          ucsi_pdo_offset;    /* 0..7 page offset for pending GET_PDOS */
+	uint8_t          ucsi_pdo_is_source; /* 1=Source PDOs, 0=SinkCap PDOs */
+	uint8_t          ucsi_pdo_pad[2];
 	int32_t          last_err;
 	struct rwdrd_ucsi_state    ucsi;
 	struct rwdrd_altmode_state altmode;
@@ -317,6 +324,8 @@ bool rwpd_decode_pdo(uint32_t raw_pdo, struct rwpd_pdo_info *out);
 bool rwpd_decode_rdo(uint32_t raw_rdo, const struct rwpd_pdo_info *src_pdos, uint8_t src_cnt,
                      struct rwpd_rdo_info *out);
 void rwpd_ingest_ucsi_pdos(struct rwdrd_ctx *ctx, const uint32_t *raw_pdos, uint8_t count, bool is_source);
+void rwpd_ingest_ucsi_pdos_at(struct rwdrd_ctx *ctx, const uint32_t *raw_pdos, uint8_t count,
+                              uint8_t offset, bool is_source);
 void rwpd_ingest_ucsi_con_status(struct rwdrd_ctx *ctx, const uint8_t *msg_in, uint32_t len);
 int32_t rwpd_select_temp_dc(int32_t usb_temp_dc, int32_t batt_temp_dc);
 void rwpd_ingest_battmgr(struct rwdrd_ctx *ctx, int online, int real_type, int adap_type, int usb_type,
@@ -328,6 +337,7 @@ uint32_t rwpd_build_ucsi_get_pdos_cmd(uint8_t *cmd8, uint8_t connector, bool par
                                       uint8_t offset, uint8_t num_pdos, bool source);
 int  rwpd_format_stats(const struct rwpd_telem *t, char *dst, size_t cap);
 int  rwpd_format_caps(const struct rwpd_telem *t, char *dst, size_t cap);
+int  rwpd_format_sink_caps(const struct rwpd_telem *t, char *dst, size_t cap);
 int  rwpd_format_thermal_policy(const struct rwpd_thermal_policy *tp, char *dst, size_t cap);
 
 #ifdef KERNEL

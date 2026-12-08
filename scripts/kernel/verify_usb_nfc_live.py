@@ -260,7 +260,7 @@ def parse_usb_pd_stats(line: str) -> dict[str, Any]:
     missing = [k for k in req if k not in kv]
     if missing:
         raise ValueError(f"hw.nx789j_usb_pd_stats missing keys: {missing}")
-    return {
+    out = {
         "online": _parse_int(kv["online"], "online"),
         "proto": kv["proto"],
         "pps": _parse_int(kv["pps"], "pps"),
@@ -283,6 +283,10 @@ def parse_usb_pd_stats(line: str) -> dict[str, Any]:
         "rdo": _parse_int(kv["rdo"], "rdo"),
         "pmic_wr": _parse_int(kv["pmic_wr"], "pmic_wr"),
     }
+    for opt_k in ("sink_pdos", "sink_pps"):
+        if opt_k in kv:
+            out[opt_k] = _parse_int(kv[opt_k], opt_k)
+    return out
 
 
 def parse_chg_thermal(line: str) -> dict[str, Any]:
@@ -333,7 +337,7 @@ def parse_usb_pd_caps(line: str) -> dict[str, Any]:
     s = line.strip()
     if not s:
         raise ValueError("empty hw.nx789j_usb_pd_caps line")
-    m_none = re.fullmatch(r"none\s*\(\s*src_pdos=(\d+)\s+pmic_wr=(\d+)\s*\)", s)
+    m_none = re.fullmatch(r"none\s*\(\s*(?:src_pdos|sink_pdos)=(\d+)\s+pmic_wr=(\d+)\s*\)", s)
     if m_none:
         return {
             "pdo_count": int(m_none.group(1)),
@@ -627,6 +631,11 @@ def verify_snapshot(
         if pd["online"] == 0:
             rec("PD_OFFLINE_CLEAR", pd["pps"] == 0 and pd["epr"] == 0,
                 f"online=0 requires pps=0 epr=0, got pps={pd['pps']} epr={pd['epr']}")
+        if "sink_pdos" in pd or "sink_pps" in pd:
+            sp = pd.get("sink_pdos", 0)
+            spps = pd.get("sink_pps", 0)
+            rec("PD_SINK_CAPS_BOUNDS", 0 <= spps <= sp <= 8,
+                f"sink_pdos={sp} sink_pps={spps}")
 
     # 4. Fast-charge thermal-throttling policy invariants (stock DT 6-tier table, 0 PMIC writes)
     th = parsed.get("hw.nx789j_chg_thermal")
@@ -672,6 +681,27 @@ def verify_snapshot(
             rec("PD_CAPS_CONSISTENT_WITH_STATS",
                 pdcaps["pdo_count"] == pd["src_pdos"] and pdcaps["pps_count"] == pd["pps_pdos"],
                 f"caps={pdcaps['pdo_count']}/{pdcaps['pps_count']} stats={pd['src_pdos']}/{pd['pps_pdos']}")
+
+    # 7b. Optional USB-PD SinkCap capabilities audit (hw.nx789j_usb_pd_sink_caps, 0 PMIC writes)
+    if "hw.nx789j_usb_pd_sink_caps" in raw_lines:
+        try:
+            pdsink = parse_usb_pd_caps(raw_lines["hw.nx789j_usb_pd_sink_caps"])
+            parsed["hw.nx789j_usb_pd_sink_caps"] = pdsink
+        except ValueError as exc:
+            rec("PD_SINK_CAPS_PARSE_ERROR", False, str(exc))
+            pdsink = None
+    else:
+        pdsink = None
+    if pdsink is not None:
+        rec("PD_SINK_CAPS_PMIC_WR_ZERO", pdsink["pmic_wr"] == 0,
+            f"pmic_wr={pdsink['pmic_wr']} (must be 0)")
+        rec("PD_SINK_CAPS_RANGE",
+            0 <= pdsink["max_mv"] <= 48000 and 0 <= pdsink["max_ma"] <= 10000 and 0 <= pdsink["max_w"] <= 240,
+            f"sink_pdos={pdsink['pdo_count']} sink_pps={pdsink['pps_count']} max_mv={pdsink['max_mv']} max_w={pdsink['max_w']}")
+        if pd is not None and "sink_pdos" in pd and pd["sink_pdos"] > 0:
+            rec("PD_SINK_CAPS_CONSISTENT",
+                pdsink["pdo_count"] == pd["sink_pdos"] and pdsink["pps_count"] == pd.get("sink_pps", 0),
+                f"sink_caps={pdsink['pdo_count']}/{pdsink['pps_count']} stats={pd['sink_pdos']}/{pd.get('sink_pps', 0)}")
 
     # 8. Optional xHCI OTG read-only preflight & host class audit (hw.nx789j_usb_xhci_stats)
     xhci = parsed.get("hw.nx789j_usb_xhci_stats")
@@ -752,6 +782,10 @@ def verify_snapshot(
         rec("MTP_COUNTERS_NONNEG", cnt_ok,
             f"rx={mtp['rx_bytes']}B tx={mtp['tx_bytes']}B resets={mtp['resets']} drops={mtp['drops']}")
         rec("MTP_ZERO_DROPS", mtp["drops"] == 0, f"drops={mtp['drops']} (expect 0)")
+        rec("MTP_ENUM_NO_RX_STALL",
+            not (mtp["en"] == 1 and mtp["open"] == 1 and mtp["active"] == 1 and
+                 mtp["rx_bytes"] > 0 and mtp["tx_bytes"] == 0),
+            f"en={mtp['en']} open={mtp['open']} active={mtp['active']} rx={mtp['rx_bytes']}B tx={mtp['tx_bytes']}B resets={mtp['resets']}")
 
     verdict = "PASS" if not failures else "FAIL"
     return {
@@ -1107,6 +1141,38 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
             }),
             False,
             "NFC_EGPIO_AP_RANGE",
+        ),
+        "fault-mtp-enum-rx16-tx0-stall": (
+            mk(**{
+                "hw.nx789j_usb_mtp_stats": (
+                    "en=1 open=1 active=1 mps=512 gen=1 cancel=0 fifo=131 "
+                    "rx_bytes=16 tx_bytes=0 resets=1 drops=0"
+                ),
+            }),
+            False,
+            "MTP_ENUM_NO_RX_STALL",
+        ),
+        "pd-pps-sinkcap-100w-ro": (
+            mk(**{
+                "hw.nx789j_usb_pd_stats": (
+                    "online=1 proto=PD_PPS pps=1 epr=0 live_mv=18000 live_ma=4500 live_mw=81000 "
+                    "neg_mv=18000 neg_ma=4500 neg_mw=81000 max_mv=21000 max_ma=5000 max_w=105 icl_ma=4500 "
+                    "pdo_pos=6 src_pdos=7 pps_pdos=2 cc=CC2 temp_dc=335 rdo=0x6007085a pmic_wr=0 "
+                    "sink_pdos=4 sink_pps=1"
+                ),
+                "hw.nx789j_chg_thermal": therm_pps,
+                "hw.nx789j_usb_pd_caps": (
+                    "PDO1:FIX 5000mV 3000mA; PDO2:FIX 9000mV 3000mA; PDO3:FIX 12000mV 3000mA; "
+                    "PDO4:FIX 15000mV 3000mA; PDO5:FIX 20000mV 5000mA; "
+                    "PDO6:PPS 3300-11000mV 5000mA; PDO7:PPS 3300-21000mV 5000mA"
+                ),
+                "hw.nx789j_usb_pd_sink_caps": (
+                    "PDO1:FIX 5000mV 3000mA; PDO2:FIX 9000mV 3000mA; "
+                    "PDO3:FIX 15000mV 3000mA; PDO4:PPS 3300-21000mV 5000mA"
+                ),
+            }),
+            True,
+            None,
         ),
     }
 

@@ -305,8 +305,12 @@ rwdrd_pmic_glink_rx(struct rwdrd_ctx *ctx, const uint8_t *data, uint32_t len)
 						for (uint8_t i = 0u; i < n_pdos; i++) {
 							raw_pdos[i] = rd_le32(ubuf + 16u + (uint32_t)i * 4u);
 						}
-						rwpd_ingest_ucsi_pdos(ctx, raw_pdos, n_pdos, true);
+						/* Default to source=true unless caller explicitly targeted SinkCap (0x80 flag) */
+						bool is_src = (ctx->ucsi_pdo_is_source != 0x80u);
+						rwpd_ingest_ucsi_pdos_at(ctx, raw_pdos, n_pdos, ctx->ucsi_pdo_offset, is_src);
 						ctx->ucsi_pending_cmd = 0u;
+						ctx->ucsi_pdo_offset = 0u;
+						ctx->ucsi_pdo_is_source = 0u;
 					} else if (cci_len >= 9u && (16u + 9u) <= buf_sz) {
 						rwpd_ingest_ucsi_con_status(ctx, ubuf + 16u,
 						    cci_len <= (buf_sz - 16u) ? cci_len : (buf_sz - 16u));
@@ -820,6 +824,24 @@ rwpd_decode_pdo(uint32_t raw_pdo, struct rwpd_pdo_info *out)
 			out->valid = (out->max_mv >= out->min_mv && out->max_mv > 0u && pdp_w > 0u) ? 1u : 0u;
 			return out->valid != 0u;
 		}
+		if (out->apdo_type == RWPD_APDO_TYPE_SPR_AVS) {
+			/* USB PD 3.1/3.2 SPR AVS APDO: [19:10]=max_ma_15V*10mA, [9:0]=max_ma_20V*10mA */
+			uint32_t ma15 = ((raw_pdo >> 10) & 0x3ffu) * 10u;
+			uint32_t ma20 = (raw_pdo & 0x3ffu) * 10u;
+			out->min_mv = 9000u;
+			if (ma20 > 0u) {
+				out->max_mv = 20000u;
+				out->max_ma = ma20;
+			} else if (ma15 > 0u) {
+				out->max_mv = 15000u;
+				out->max_ma = ma15;
+			} else {
+				return false;
+			}
+			out->max_mw = (uint32_t)(((uint64_t)out->max_mv * (uint64_t)out->max_ma) / 1000ULL);
+			out->valid = 1u;
+			return true;
+		}
 		return false;
 	}
 	default:
@@ -827,9 +849,9 @@ rwpd_decode_pdo(uint32_t raw_pdo, struct rwpd_pdo_info *out)
 	}
 }
 
-bool
-rwpd_decode_rdo(uint32_t raw_rdo, const struct rwpd_pdo_info *src_pdos, uint8_t src_cnt,
-                struct rwpd_rdo_info *out)
+static bool
+rwpd_decode_rdo_ex(uint32_t raw_rdo, const struct rwpd_pdo_info *src_pdos, uint8_t src_cnt,
+                   bool hint_pps, bool hint_epr, struct rwpd_rdo_info *out)
 {
 	if (out == NULL || raw_rdo == 0u) {
 		return false;
@@ -847,20 +869,23 @@ rwpd_decode_rdo(uint32_t raw_rdo, const struct rwpd_pdo_info *src_pdos, uint8_t 
 		matched = &src_pdos[pos - 1u];
 	}
 
-	if (matched != NULL && matched->type == RWPD_PDO_TYPE_APDO &&
-	    matched->apdo_type == RWPD_APDO_TYPE_PPS) {
+	if ((matched != NULL && matched->type == RWPD_PDO_TYPE_APDO &&
+	     matched->apdo_type == RWPD_APDO_TYPE_PPS) ||
+	    (matched == NULL && hint_pps && !hint_epr)) {
 		/* PPS RDO: bits [19:9] = output voltage * 20mV, bits [6:0] = operating current * 50mA */
 		out->is_pps = 1u;
 		out->req_mv = ((raw_rdo >> 9) & 0x7ffu) * 20u;
 		out->req_ma = (raw_rdo & 0x7fu) * 50u;
-		out->max_ma = matched->max_ma;
-	} else if (matched != NULL && matched->type == RWPD_PDO_TYPE_APDO &&
-	           matched->apdo_type == RWPD_APDO_TYPE_EPR_AVS) {
-		/* EPR AVS RDO: bits [20:9] = output voltage * 25mV (LSB 2 bits 0 -> 100mV steps), [6:0]=50mA */
+		out->max_ma = (matched != NULL) ? matched->max_ma : out->req_ma;
+	} else if ((matched != NULL && matched->type == RWPD_PDO_TYPE_APDO &&
+	            (matched->apdo_type == RWPD_APDO_TYPE_EPR_AVS ||
+	             matched->apdo_type == RWPD_APDO_TYPE_SPR_AVS)) ||
+	           (matched == NULL && hint_epr)) {
+		/* AVS RDO: bits [20:9] = output voltage * 25mV (LSB 2 bits 0 -> 100mV steps), [6:0]=50mA */
 		out->is_pps = 1u;
 		out->req_mv = ((raw_rdo >> 9) & 0xfffu) * 25u;
 		out->req_ma = (raw_rdo & 0x7fu) * 50u;
-		out->max_ma = matched->max_ma;
+		out->max_ma = (matched != NULL) ? matched->max_ma : out->req_ma;
 	} else {
 		/* Fixed/Variable RDO: bits [19:10] = op_curr * 10mA, [9:0] = max_curr * 10mA */
 		out->is_pps = 0u;
@@ -873,44 +898,80 @@ rwpd_decode_rdo(uint32_t raw_rdo, const struct rwpd_pdo_info *src_pdos, uint8_t 
 	return true;
 }
 
-void
-rwpd_ingest_ucsi_pdos(struct rwdrd_ctx *ctx, const uint32_t *raw_pdos, uint8_t count, bool is_source)
+bool
+rwpd_decode_rdo(uint32_t raw_rdo, const struct rwpd_pdo_info *src_pdos, uint8_t src_cnt,
+                struct rwpd_rdo_info *out)
 {
-	if (ctx == NULL || raw_pdos == NULL || !is_source) {
+	return rwpd_decode_rdo_ex(raw_rdo, src_pdos, src_cnt, false, false, out);
+}
+
+void
+rwpd_ingest_ucsi_pdos_at(struct rwdrd_ctx *ctx, const uint32_t *raw_pdos, uint8_t count,
+                         uint8_t offset, bool is_source)
+{
+	if (ctx == NULL || raw_pdos == NULL || offset >= RWPD_MAX_PDOS) {
 		return;
 	}
-	uint8_t n = 0u;
-	uint8_t pps_n = 0u;
-	bool has_epr = false;
-	for (uint8_t i = 0u; i < count && n < RWPD_MAX_PDOS; i++) {
+	struct rwpd_pdo_info *tbl = is_source ? ctx->pd.src_pdos : ctx->pd.sink_pdos;
+	if (offset == 0u) {
+		memset(tbl, 0, sizeof(ctx->pd.src_pdos));
+	}
+	uint8_t pos = offset;
+	for (uint8_t i = 0u; i < count && pos < RWPD_MAX_PDOS; i++) {
 		struct rwpd_pdo_info info;
 		if (rwpd_decode_pdo(raw_pdos[i], &info)) {
-			ctx->pd.src_pdos[n++] = info;
-			if (info.type == RWPD_PDO_TYPE_APDO) {
-				if (info.apdo_type == RWPD_APDO_TYPE_PPS) {
-					pps_n++;
-				} else if (info.apdo_type == RWPD_APDO_TYPE_EPR_AVS) {
-					pps_n++;
-					has_epr = true;
-				}
+			tbl[pos++] = info;
+		}
+	}
+
+	uint8_t valid_cnt = 0u;
+	uint8_t pps_n = 0u;
+	bool has_epr = false;
+	for (uint8_t i = 0u; i < RWPD_MAX_PDOS; i++) {
+		if (!tbl[i].valid) {
+			continue;
+		}
+		valid_cnt = (uint8_t)(i + 1u);
+		if (tbl[i].type == RWPD_PDO_TYPE_APDO) {
+			if (tbl[i].apdo_type == RWPD_APDO_TYPE_PPS ||
+			    tbl[i].apdo_type == RWPD_APDO_TYPE_SPR_AVS) {
+				pps_n++;
+			} else if (tbl[i].apdo_type == RWPD_APDO_TYPE_EPR_AVS) {
+				pps_n++;
+				has_epr = true;
 			}
 		}
 	}
-	ctx->pd.src_pdo_count = n;
-	ctx->pd.pps_pdo_count = pps_n;
-	if (has_epr) {
-		ctx->pd.epr_active = 1u;
-	} else if (ctx->pd.pwr_op_mode != RWPD_UCSI_OPMODE_PD_EPR && ctx->pd.max_mv <= 21000) {
-		ctx->pd.epr_active = 0u;
-	}
-	/* Re-decode cached RDO if we already have one so PPS voltage/current resolves immediately */
-	if (ctx->pd.rdo.raw != 0u) {
-		(void)rwpd_decode_rdo(ctx->pd.rdo.raw, ctx->pd.src_pdos, ctx->pd.src_pdo_count, &ctx->pd.rdo);
-		if (ctx->pd.rdo.is_pps) {
-			ctx->pd.pps_active = 1u;
+
+	if (is_source) {
+		ctx->pd.src_pdo_count = valid_cnt;
+		ctx->pd.pps_pdo_count = pps_n;
+		if (has_epr) {
+			ctx->pd.epr_active = 1u;
+		} else if (ctx->pd.pwr_op_mode != RWPD_UCSI_OPMODE_PD_EPR && ctx->pd.max_mv <= 21000) {
+			ctx->pd.epr_active = 0u;
 		}
+		/* Re-decode cached RDO if we already have one so PPS voltage/current resolves immediately */
+		if (ctx->pd.rdo.raw != 0u) {
+			bool hint_pps = (ctx->pd.real_type == 8 || ctx->pd.pps_active != 0u);
+			bool hint_epr = (ctx->pd.pwr_op_mode == RWPD_UCSI_OPMODE_PD_EPR || ctx->pd.epr_active != 0u);
+			(void)rwpd_decode_rdo_ex(ctx->pd.rdo.raw, ctx->pd.src_pdos, ctx->pd.src_pdo_count,
+			    hint_pps, hint_epr, &ctx->pd.rdo);
+			if (ctx->pd.rdo.is_pps) {
+				ctx->pd.pps_active = 1u;
+			}
+		}
+	} else {
+		ctx->pd.sink_pdo_count = valid_cnt;
+		ctx->pd.sink_pps_pdo_count = pps_n;
 	}
 	ctx->pd.ucsi_pd_updates++;
+}
+
+void
+rwpd_ingest_ucsi_pdos(struct rwdrd_ctx *ctx, const uint32_t *raw_pdos, uint8_t count, bool is_source)
+{
+	rwpd_ingest_ucsi_pdos_at(ctx, raw_pdos, count, 0u, is_source);
 }
 
 void
@@ -937,18 +998,26 @@ rwpd_ingest_ucsi_con_status(struct rwdrd_ctx *ctx, const uint8_t *msg_in, uint32
 	if (ctx->ucsi.connected == 0u) {
 		memset(&ctx->pd.rdo, 0, sizeof(ctx->pd.rdo));
 		memset(ctx->pd.src_pdos, 0, sizeof(ctx->pd.src_pdos));
+		memset(ctx->pd.sink_pdos, 0, sizeof(ctx->pd.sink_pdos));
 		ctx->pd.src_pdo_count = 0u;
 		ctx->pd.pps_pdo_count = 0u;
+		ctx->pd.sink_pdo_count = 0u;
+		ctx->pd.sink_pps_pdo_count = 0u;
 		ctx->pd.pps_active = 0u;
 		ctx->pd.epr_active = 0u;
 		ctx->ucsi_pending_cmd = 0u;
+		ctx->ucsi_pdo_offset = 0u;
+		ctx->ucsi_pdo_is_source = 0u;
 	} else {
 		if (opmode == RWPD_UCSI_OPMODE_PD_EPR) {
 			ctx->pd.epr_active = 1u;
 		}
 		uint32_t raw_rdo = rd_le32(msg_in + 4u);
 		if (raw_rdo != 0u && (opmode == RWPD_UCSI_OPMODE_PD || opmode == RWPD_UCSI_OPMODE_PD_EPR)) {
-			if (rwpd_decode_rdo(raw_rdo, ctx->pd.src_pdos, ctx->pd.src_pdo_count, &ctx->pd.rdo)) {
+			bool hint_pps = (ctx->pd.real_type == 8 || ctx->pd.pps_active != 0u);
+			bool hint_epr = (opmode == RWPD_UCSI_OPMODE_PD_EPR);
+			if (rwpd_decode_rdo_ex(raw_rdo, ctx->pd.src_pdos, ctx->pd.src_pdo_count,
+			    hint_pps, hint_epr, &ctx->pd.rdo)) {
 				if (ctx->pd.rdo.is_pps) {
 					ctx->pd.pps_active = 1u;
 				}
@@ -1007,6 +1076,11 @@ rwpd_ingest_battmgr(struct rwdrd_ctx *ctx, int online, int real_type, int adap_t
 		ctx->pd.pps_active = 1u;
 		if (ctx->pd.max_mv > 21000) {
 			ctx->pd.epr_active = 1u;
+		}
+		/* If RDO arrived before GET_PDOS and BATTMGR confirms PD_PPS, refine PPS req_mv/req_ma. */
+		if (ctx->pd.rdo.raw != 0u && ctx->pd.src_pdo_count == 0u && !ctx->pd.rdo.is_pps) {
+			(void)rwpd_decode_rdo_ex(ctx->pd.rdo.raw, NULL, 0u, true,
+			    ctx->pd.epr_active != 0u, &ctx->pd.rdo);
 		}
 	} else {
 		ctx->pd.pps_active = 0u;
@@ -1083,23 +1157,35 @@ rwpd_format_stats(const struct rwpd_telem *t, char *dst, size_t cap)
 	    t->max_mv, t->max_ma, (long long)t->max_w, t->icl_ma,
 	    t->rdo.obj_pos, t->src_pdo_count, t->pps_pdo_count,
 	    cc, t->temp_deci_c, t->rdo.raw, t->pmic_writes);
+	if (n > 0 && (size_t)n + 1u < cap && t->sink_pdo_count > 0u) {
+		int extra = snprintf(dst + n, cap - (size_t)n, " sink_pdos=%u sink_pps=%u",
+		    t->sink_pdo_count, t->sink_pps_pdo_count);
+		if (extra > 0) {
+			n += extra;
+		}
+	}
 	return n;
 }
 
-int
-rwpd_format_caps(const struct rwpd_telem *t, char *dst, size_t cap)
+static int
+rwpd_format_pdo_table(const struct rwpd_pdo_info *pdos, uint8_t count, const char *empty_tag,
+                      uint32_t pmic_writes, char *dst, size_t cap)
 {
-	if (t == NULL || dst == NULL || cap < 32u) {
+	if (pdos == NULL || dst == NULL || cap < 32u) {
 		return -EINVAL;
 	}
-	if (t->src_pdo_count == 0u) {
-		return snprintf(dst, cap, "none (src_pdos=0 pmic_wr=%u)", t->pmic_writes);
+	if (count == 0u) {
+		return snprintf(dst, cap, "none (%s=0 pmic_wr=%u)", empty_tag, pmic_writes);
 	}
-	uint8_t cnt = (t->src_pdo_count <= RWPD_MAX_PDOS) ? t->src_pdo_count : RWPD_MAX_PDOS;
+	uint8_t cnt = (count <= RWPD_MAX_PDOS) ? count : RWPD_MAX_PDOS;
 	size_t used = 0u;
+	uint8_t emitted = 0u;
 	for (uint8_t i = 0u; i < cnt && used + 1u < cap; i++) {
-		const struct rwpd_pdo_info *p = &t->src_pdos[i];
-		const char *sep = (i > 0u) ? "; " : "";
+		const struct rwpd_pdo_info *p = &pdos[i];
+		if (!p->valid) {
+			continue;
+		}
+		const char *sep = (emitted > 0u) ? "; " : "";
 		int w = 0;
 		if (p->type == RWPD_PDO_TYPE_FIXED) {
 			w = snprintf(dst + used, cap - used, "%sPDO%u:FIX %umV %umA",
@@ -1107,7 +1193,9 @@ rwpd_format_caps(const struct rwpd_telem *t, char *dst, size_t cap)
 		} else if (p->type == RWPD_PDO_TYPE_APDO && p->apdo_type == RWPD_APDO_TYPE_PPS) {
 			w = snprintf(dst + used, cap - used, "%sPDO%u:PPS %u-%umV %umA",
 			    sep, (unsigned)(i + 1u), p->min_mv, p->max_mv, p->max_ma);
-		} else if (p->type == RWPD_PDO_TYPE_APDO && p->apdo_type == RWPD_APDO_TYPE_EPR_AVS) {
+		} else if (p->type == RWPD_PDO_TYPE_APDO &&
+		           (p->apdo_type == RWPD_APDO_TYPE_EPR_AVS ||
+		            p->apdo_type == RWPD_APDO_TYPE_SPR_AVS)) {
 			w = snprintf(dst + used, cap - used, "%sPDO%u:AVS %u-%umV %uW",
 			    sep, (unsigned)(i + 1u), p->min_mv, p->max_mv, p->max_mw / 1000u);
 		} else if (p->type == RWPD_PDO_TYPE_VARIABLE) {
@@ -1125,8 +1213,32 @@ rwpd_format_caps(const struct rwpd_telem *t, char *dst, size_t cap)
 			break;
 		}
 		used += (size_t)w;
+		emitted++;
+	}
+	if (emitted == 0u) {
+		return snprintf(dst, cap, "none (%s=0 pmic_wr=%u)", empty_tag, pmic_writes);
 	}
 	return (int)used;
+}
+
+int
+rwpd_format_caps(const struct rwpd_telem *t, char *dst, size_t cap)
+{
+	if (t == NULL) {
+		return -EINVAL;
+	}
+	return rwpd_format_pdo_table(t->src_pdos, t->src_pdo_count, "src_pdos",
+	    t->pmic_writes, dst, cap);
+}
+
+int
+rwpd_format_sink_caps(const struct rwpd_telem *t, char *dst, size_t cap)
+{
+	if (t == NULL) {
+		return -EINVAL;
+	}
+	return rwpd_format_pdo_table(t->sink_pdos, t->sink_pdo_count, "sink_pdos",
+	    t->pmic_writes, dst, cap);
 }
 
 /*
@@ -1635,6 +1747,30 @@ sysctl_nx789j_usb_pd_caps(__unused struct sysctl_oid *oidp, __unused void *arg1,
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_usb_pd_caps, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_usb_pd_caps, "A", "NX789J read-only USB-PD / PPS Source PDO capabilities");
+
+static int
+sysctl_nx789j_usb_pd_sink_caps(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+                               struct sysctl_req *req)
+{
+	struct rwpd_telem snap;
+	char buf[384];
+
+	lck_mtx_lock(&rwdrd_lock);
+	snap = rwdrd_kern.pd;
+	lck_mtx_unlock(&rwdrd_lock);
+
+	int len = rwpd_format_sink_caps(&snap, buf, sizeof(buf));
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_usb_pd_sink_caps, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_usb_pd_sink_caps, "A", "NX789J read-only USB-PD / PPS SinkCap PDO capabilities");
 
 static int
 sysctl_nx789j_usb_pd_int(__unused struct sysctl_oid *oidp, __unused void *arg1, int arg2,

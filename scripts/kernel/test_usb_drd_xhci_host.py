@@ -90,7 +90,7 @@ def test_static_redlines():
     )
     assert "partner_type == 4u" in drd_txt, "Missing UCSI Cable+UFP (partner_type=4) support"
     assert "return rc < 0 ? -rc : rc;" in drd_txt
-    for node in ("nx789j_usb_pd_stats", "nx789j_usb_pd_caps", "nx789j_usb_pd_mv",
+    for node in ("nx789j_usb_pd_stats", "nx789j_usb_pd_caps", "nx789j_usb_pd_sink_caps", "nx789j_usb_pd_mv",
                  "nx789j_usb_pd_ma", "nx789j_usb_pd_mw", "nx789j_usb_pd_pps_active",
                  "nx789j_chg_thermal", "nx789j_usb_xhci_stats"):
         m = re.search(rf"SYSCTL_PROC\(_hw,\s*OID_AUTO,\s*{node},\s*([^,]+),", drd_txt)
@@ -151,7 +151,11 @@ def test_static_redlines():
     assert "memset(ctx->pd.src_pdos, 0, sizeof(ctx->pd.src_pdos));" in drd_txt, (
         "UCSI cable detach MUST clear stale src_pdos[]"
     )
-    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee/GSNPSID/LPM/acyclic-lock/Wave23-PD-temp/Wave26-ESD guards, 8x RO sysctls")
+    # Wave 27: USB-PD 3.1/3.2 SPR AVS, multi-page PDO & SinkCap read-only telemetry invariants
+    assert "RWPD_APDO_TYPE_SPR_AVS" in DRD_H.read_text(encoding="utf-8")
+    assert "rwpd_ingest_ucsi_pdos_at(" in drd_txt and "rwpd_format_sink_caps(" in drd_txt
+    assert "memset(ctx->pd.sink_pdos, 0, sizeof(ctx->pd.sink_pdos));" in drd_txt
+    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee/GSNPSID/LPM/acyclic-lock/Wave23-27 guards, 9x RO sysctls")
 
 
 HARNESS_C = r"""
@@ -3296,6 +3300,99 @@ test_wave26_tsan_concurrent_esd_role_churn(void)
 	printf("[PASS] Wave-26 4-thread concurrent DRD/xHCI ESD churn + detach/attach TSan stress verified\n");
 }
 
+static void
+test_wave27_usb_pd_pps_spr_avs_and_sinkcap_telemetry(void)
+{
+	struct rwdrd_ctx ctx;
+	rwdrd_ctx_init(&ctx, NULL);
+
+	/* 1. Multi-page SourceCap ingestion (7 PDOs across offset=0 + offset=4: 5 Fixed + 1 PPS + 1 SPR AVS) */
+	uint32_t src_p0[4] = {
+		(0u << 30) | ((5000u / 50u) << 10) | (3000u / 10u),   /* PDO1: 5V 3A */
+		(0u << 30) | ((9000u / 50u) << 10) | (3000u / 10u),   /* PDO2: 9V 3A */
+		(0u << 30) | ((12000u / 50u) << 10) | (3000u / 10u),  /* PDO3: 12V 3A */
+		(0u << 30) | ((15000u / 50u) << 10) | (3000u / 10u),  /* PDO4: 15V 3A */
+	};
+	uint32_t src_p1[3] = {
+		(0u << 30) | ((20000u / 50u) << 10) | (5000u / 10u),                     /* PDO5: 20V 5A */
+		(3u << 30) | (0u << 28) | ((21000u / 100u) << 17) | ((3300u / 100u) << 8) | (5000u / 50u), /* PDO6: PPS 3.3-21V 5A */
+		(3u << 30) | (2u << 28) | ((3000u / 10u) << 10) | (5000u / 10u),         /* PDO7: SPR AVS 9-20V 5A (100W) */
+	};
+	rwpd_ingest_ucsi_pdos_at(&ctx, src_p0, 4u, 0u, true);
+	rwpd_ingest_ucsi_pdos_at(&ctx, src_p1, 3u, 4u, true);
+	assert(ctx.pd.src_pdo_count == 7u && ctx.pd.pps_pdo_count == 2u && ctx.pd.epr_active == 0u);
+	assert(ctx.pd.src_pdos[6].type == RWPD_PDO_TYPE_APDO &&
+	       ctx.pd.src_pdos[6].apdo_type == RWPD_APDO_TYPE_SPR_AVS &&
+	       ctx.pd.src_pdos[6].min_mv == 9000u && ctx.pd.src_pdos[6].max_mv == 20000u &&
+	       ctx.pd.src_pdos[6].max_ma == 5000u && ctx.pd.src_pdos[6].max_mw == 100000u);
+
+	char caps[384];
+	assert(rwpd_format_caps(&ctx.pd, caps, sizeof(caps)) > 0);
+	assert(strstr(caps, "PDO1:FIX 5000mV 3000mA") != NULL);
+	assert(strstr(caps, "PDO6:PPS 3300-21000mV 5000mA") != NULL);
+	assert(strstr(caps, "PDO7:AVS 9000-20000mV 100W") != NULL);
+
+	/* 2. SinkCap PDO ingestion (4 Sink PDOs including 1 PPS APDO) via UCSI GLink READ_BUF */
+	uint8_t sink_resp[12u + 48u + 4u];
+	memset(sink_resp, 0, sizeof(sink_resp));
+	sink_resp[0] = (uint8_t)(32779u & 0xffu); sink_resp[1] = (uint8_t)(32779u >> 8);
+	sink_resp[4] = 1u; sink_resp[8] = RWDRD_UCSI_READ_BUF_REQ;
+	sink_resp[12] = 0x20u; sink_resp[13] = 0x01u;
+	sink_resp[12 + 5] = 16u; /* CCI len = 16 (4 PDOs) */
+	uint32_t sink_raw[4] = {
+		(0u << 30) | ((5000u / 50u) << 10) | (3000u / 10u),
+		(0u << 30) | ((9000u / 50u) << 10) | (3000u / 10u),
+		(0u << 30) | ((15000u / 50u) << 10) | (3000u / 10u),
+		(3u << 30) | (0u << 28) | ((21000u / 100u) << 17) | ((3300u / 100u) << 8) | (5000u / 50u),
+	};
+	for (uint8_t i = 0u; i < 4u; i++) {
+		sink_resp[12u + 16u + i * 4u + 0u] = (uint8_t)(sink_raw[i] & 0xffu);
+		sink_resp[12u + 16u + i * 4u + 1u] = (uint8_t)((sink_raw[i] >> 8) & 0xffu);
+		sink_resp[12u + 16u + i * 4u + 2u] = (uint8_t)((sink_raw[i] >> 16) & 0xffu);
+		sink_resp[12u + 16u + i * 4u + 3u] = (uint8_t)((sink_raw[i] >> 24) & 0xffu);
+	}
+	ctx.ucsi_pending_cmd = RWPD_UCSI_CMD_GET_PDOS;
+	ctx.ucsi_pdo_offset = 0u;
+	ctx.ucsi_pdo_is_source = 0x80u; /* SinkCap */
+	rwdrd_pmic_glink_rx(&ctx, sink_resp, sizeof(sink_resp));
+	assert(ctx.pd.sink_pdo_count == 4u && ctx.pd.sink_pps_pdo_count == 1u);
+	assert(ctx.ucsi_pending_cmd == 0u && ctx.ucsi_pdo_is_source == 0u);
+
+	char scaps[384], sbuf[384];
+	assert(rwpd_format_sink_caps(&ctx.pd, scaps, sizeof(scaps)) > 0);
+	assert(strstr(scaps, "PDO1:FIX 5000mV 3000mA") != NULL);
+	assert(strstr(scaps, "PDO4:PPS 3300-21000mV 5000mA") != NULL);
+	assert(rwpd_format_stats(&ctx.pd, sbuf, sizeof(sbuf)) > 0);
+	assert(strstr(sbuf, "sink_pdos=4 sink_pps=1") != NULL && strstr(sbuf, "pmic_wr=0") != NULL);
+
+	/* 3. Cable detach clears BOTH src_pdos[] AND sink_pdos[] (0 stale charger ghosts) */
+	uint8_t uresp[12u + 48u + 4u];
+	build_ucsi_constat_resp(uresp, 0u, 0u, 0u);
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	assert(ctx.pd.src_pdo_count == 0u && ctx.pd.sink_pdo_count == 0u && ctx.pd.sink_pps_pdo_count == 0u);
+	assert(rwpd_format_sink_caps(&ctx.pd, scaps, sizeof(scaps)) > 0);
+	assert(strcmp(scaps, "none (sink_pdos=0 pmic_wr=0)") == 0);
+
+	/* 4. Out-of-order PPS RDO arriving BEFORE GET_PDOS + BATTMGR PD_PPS(real_type=8) refines neg_mv/ma! */
+	uint8_t msg[9];
+	memset(msg, 0, sizeof(msg));
+	/* flags: opmode=3(PD), connected=1, pwr_dir=0(sink), partner=1(DFP) => 0x200B */
+	msg[2] = 0x0bu; msg[3] = 0x20u;
+	/* PPS RDO: pos=6, 18000mV (900 * 20mV), 4500mA (90 * 50mA) */
+	uint32_t pps_rdo = (6u << 28) | ((18000u / 20u) << 9) | (4500u / 50u);
+	msg[4] = (uint8_t)(pps_rdo & 0xffu);
+	msg[5] = (uint8_t)((pps_rdo >> 8) & 0xffu);
+	msg[6] = (uint8_t)((pps_rdo >> 16) & 0xffu);
+	msg[7] = (uint8_t)((pps_rdo >> 24) & 0xffu);
+	rwpd_ingest_ucsi_con_status(&ctx, msg, sizeof(msg));
+	/* BATTMGR reports real_type=8 (PD_PPS) -> automatically refines cached RDO to 18000mV/4500mA/81000mW! */
+	rwpd_ingest_battmgr(&ctx, 1, 8, 8, 5, 18000, 4500, 21000, 5000, 4500, 335, 2, 1);
+	assert(ctx.pd.pps_active == 1u && ctx.pd.rdo.is_pps == 1u);
+	assert(ctx.pd.rdo.req_mv == 18000u && ctx.pd.rdo.req_ma == 4500u && ctx.pd.rdo.req_mw == 81000u);
+	assert(ctx.pd.pmic_writes == 0u);
+	printf("[PASS] Wave-27 USB-PD multi-page 7-PDO, SPR AVS, SinkCap RO telemetry & pre-PDO PPS RDO verified\n");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
@@ -3325,6 +3422,7 @@ int main(int argc, char **argv)
 	test_wave26_xhci_zombie_irq_slot_leak_and_esd_hse();
 	test_wave26_drd_esd_detach_resume_retry_and_role_churn();
 	test_wave26_tsan_concurrent_esd_role_churn();
+	test_wave27_usb_pd_pps_spr_avs_and_sinkcap_telemetry();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }
@@ -3340,7 +3438,7 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     )
     j_fix = json.loads(r_fix.stdout)
     assert j_fix["schema"] == "nx789j.usbnfc.verify.v1" and j_fix["readonly"] is True
-    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 30
+    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 32
 
     # 2. Multi-sample series offline fixtures (8/8 + 17 readonly-guard checks)
     r_sfix = subprocess.run(

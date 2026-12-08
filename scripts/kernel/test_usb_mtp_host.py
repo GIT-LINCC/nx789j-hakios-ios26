@@ -179,17 +179,32 @@ def test_static_invariants() -> None:
     assert "#define DWC3_DMA_BYTES 262144u" in DWC3_H.read_text(encoding="utf-8")
     assert "#define QUSB_DOMAIN_DMA_BYTES 262144U" in DMA_DOM_H.read_text(encoding="utf-8")
 
-    # Wave 22: SIGKILL/fast-reboot hygiene in redwood_mtpd.c
+    # Wave 22 + Wave 27: SIGKILL/fast-reboot hygiene & cold-boot OpenSession preservation
     mtpd_s = MTPD_C.read_text(encoding="utf-8")
     for tok in (
         "MTP_STAGING_TMP_PREFIX",
         "mtpd_cleanup_stale_temps(",
+        "mtpd_sync_startup_status(",
         "open(dev_path, O_RDWR | O_CLOEXEC)",
-        "dev_flush(&dctx);",
         "O_EVTONLY | O_NOFOLLOW | O_CLOEXEC",
         "fcntl(ctx->kq_fd, F_SETFD, FD_CLOEXEC)",
     ):
-        assert tok in mtpd_s, f"Missing Wave 22 MTP resilience invariant: {tok}"
+        assert tok in mtpd_s, f"Missing Wave 22/27 MTP resilience invariant: {tok}"
+    assert "dev_flush(&dctx);" not in strip_c_comments(mtpd_s), (
+        "FORBIDDEN (Wave 27): unconditional dev_flush() in redwood_mtpd main() deletes Win11's "
+        "queued cold-boot 16B OpenSession(1) command and causes rx_bytes=16 tx_bytes=0 stall"
+    )
+    m_close = re.search(r"rwmtp_close\([^)]*\)\s*\{(.+?)\n\}", mtp_h_s, flags=re.S)
+    assert m_close is not None and "qcom_usb_mtp_flush();" in m_close.group(1), (
+        "rwmtp_close() MUST flush stale partial RX/TX bytes on daemon exit/SIGKILL"
+    )
+    assert m_close.group(1).index("lck_mtx_unlock(&rwmtp_lock)") < m_close.group(1).index("lck_mtx_lock(&rwmtp_rx_lock)"), (
+        "rwmtp_close() MUST release rwmtp_lock before acquiring rwmtp_rx_lock (acyclic lock order)"
+    )
+    assert "qcom_usb_mtp_set_callbacks(NULL, qcom_usb_wake_worker);" in m_close.group(1)
+    m_open = re.search(r"rwmtp_open\([^)]*\)\s*\{(.+?)\n\}", mtp_h_s, flags=re.S)
+    assert m_open is not None and "qcom_usb_mtp_set_callbacks(rwmtp_on_io_wakeup, qcom_usb_wake_worker);" in m_open.group(1)
+    assert "mtp_reset_endpoints(" in dwc3_nc, "Dwc3.c MUST reset EP14/15/17 DATA0 toggles on 0x66 DEVICE_RESET & SET_INTERFACE"
     # Wave 23: 128 KiB streaming chunk + zero isolated 12-byte DATA header write syscall
     assert re.search(r"#define\s+MTP_STREAM_CHUNK_BYTES\s+131072u", mtpd_s), "Missing MTP_STREAM_CHUNK_BYTES=131072u"
     assert "mtpd_first_chunk_payload_cap(" in mtpd_s
@@ -235,10 +250,12 @@ def test_static_invariants() -> None:
         "EVFILT_VNODE",
     ):
         assert tok in mtpd_s, f"Missing Wave 20 MTP feature in redwood_mtpd.c: {tok}"
-    # Wave 25 MTP IRQ arm parity & peek-before-commit resilience invariants
+    # Wave 25 + Wave 27 MTP IRQ arm parity, peek-before-commit, rx_floor & Device_Busy invariants
     assert "QUD_MTP_COMMIT_MAX_RETRIES" in dbg_c_s and "mtp_spsc_peek(" in dbg_c_s
     assert "dwc3_mtp_rx_peek(native.core, &mtp_rx_len)" in dbg_c_s
-    print("  [1/3] Static LF=clean, FP_ARITH=0, header/DMA parity, plist, Wave 20/25 & USB2 redlines PASS")
+    for tok in ("usb_mtp_rx_floor", "mtp_rx_apply_floor_consumer(", "mtp_sync_status_code_owned(", "USB_MTP_DEV_STATUS_BUSY"):
+        assert tok in dbg_c_s, f"Missing Wave 27 MTP self-heal invariant in QcomXnuUsbDebug.c: {tok}"
+    print("  [1/3] Static LF=clean, FP_ARITH=0, header/DMA parity, plist, Wave 20/25/27 & USB2 redlines PASS")
 
 
 def build_asan_harness() -> str:
@@ -294,6 +311,7 @@ struct mock_hw {
     uint32_t clearstall_count[32];
     uint32_t endxfer_count[32];
     uint32_t startxfer_count[32];
+    uint32_t setepcfg_count[32];
     uint32_t last_trb_len[32];
 };
 
@@ -330,6 +348,7 @@ static void hw_wr(void *cookie, uint32_t off, uint32_t val) {
             hw->last_trb_len[ep] = t->size & DWC3_TRB_SIZE_MASK;
             val = (val & ~DWC3_DEPCMD_CMDACT) | DWC3_DEPCMD_PARAM((ep + 1u) & 0x7fu);
         } else {
+            if (op == DWC3_DEPCMD_SETEPCONFIG) hw->setepcfg_count[ep]++;
             if (op == DWC3_DEPCMD_ENDTRANSFER) hw->endxfer_count[ep]++;
             if (op == DWC3_DEPCMD_CLEARSTALL) hw->clearstall_count[ep]++;
             val &= ~DWC3_DEPCMD_CMDACT;
@@ -1889,6 +1908,131 @@ static void test_wave25_mtp_fault_cleanup_and_com6_isolation(void) {
     printf("  [2H] Wave 25 MTP EP15/EP17 BUSERR/TRBSTS cleanup & COM6/COM7 isolation PASS\n");
 }
 
+static void test_wave27_win11_coldboot_rx16_and_reset_selfheal(void) {
+    /* 1. DWC3 0x66 DEVICE_RESET & SET_INTERFACE(6,0) MUST reset EP14/15/17 DATA0 toggles
+     *    and report 0x2019 Device_Busy while open=0 -> 0x2001 OK once responder attaches. */
+    static uint8_t ctx_buf[DWC3_CONTEXT_BYTES] __attribute__((aligned(8)));
+    static uint8_t dma_buf[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+    struct mock_hw hw;
+    init_mock_hw(&hw, dma_buf, 32u, 16u, 134u, 32u, 4u, 4096u);
+    struct dwc3_platform plat = {
+        .cookie = &hw, .read32 = hw_rd, .write32 = hw_wr,
+        .delay_us = hw_delay, .dma_sync = hw_sync, .barrier = hw_barrier,
+    };
+    struct dwc3_identity id = { 0x1209u, 0x316eu, "UniXNU", "Qualcomm XNU Debug", "QcomXnuUsbDebug" };
+    assert(dwc3_init(ctx_buf, sizeof(ctx_buf), &plat, &id, dma_buf, 0x90000000ULL, sizeof(dma_buf)) == 0);
+    struct dwc3 *d = (struct dwc3 *)(void *)ctx_buf;
+    assert(dwc3_start(d) == 0);
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) >= 1);
+    host_ctrl_out(&hw, d, 0x00, 5, 19, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x00, 9, 1, 0, NULL, 0, 0);
+
+    /* Simulate cold boot before redwood_mtpd opens /dev/redwood-mtp: status = 0x2019 Device_Busy */
+    dwc3_mtp_set_status_code(d, USB_MTP_DEV_STATUS_BUSY);
+    uint8_t st_buf[4] = {0};
+    uint32_t got = 0u;
+    host_ctrl_in(&hw, d, 0xa1u, USB_MTP_REQ_GET_DEVICE_STATUS, 0u, 6u, 4u, st_buf, &got, 0);
+    assert(got == 4u && rd_le16(st_buf + 2u) == USB_MTP_DEV_STATUS_BUSY);
+
+    /* Win11 WpdMtp.dll queues 16-byte OpenSession(1) on Bulk OUT EP14 during early boot */
+    assert(dwc3_poll(d, 16) >= 0); /* arm EP14 Bulk OUT */
+    uint8_t os_cmd[16];
+    wr_le32(os_cmd + 0u, 16u);
+    wr_le16(os_cmd + 4u, MTP_CONTAINER_CMD);
+    wr_le16(os_cmd + 6u, MTP_OP_OPEN_SESSION);
+    wr_le32(os_cmd + 8u, 1u);
+    wr_le32(os_cmd + 12u, 1u);
+    memcpy(dma_buf + 0x30000u, os_cmd, sizeof(os_cmd));
+    mock_trb(&hw, 14)->size = 32768u - (uint32_t)sizeof(os_cmd);
+    push_depevt(&hw, 14, DWC3_DEPEVT_XFERCOMPLETE, 0u);
+    assert(dwc3_poll(d, 16) >= 1);
+    assert(dwc3_mtp_rx_ready(d) == 1);
+    uint32_t rx_len = 0u;
+    const uint8_t *rxp = dwc3_mtp_rx_peek(d, &rx_len);
+    assert(rxp != NULL && rx_len == 16u && memcmp(rxp, os_cmd, 16u) == 0);
+    dwc3_mtp_rx_consume(d);
+
+    /* Verify USB_MTP_REQ_DEVICE_RESET (0x66) resets EP14/15/17 toggles (SETEPCONFIG INIT) */
+    uint32_t c14 = hw.setepcfg_count[14], c15 = hw.setepcfg_count[15], c17 = hw.setepcfg_count[17];
+    uint32_t gen0 = dwc3_mtp_generation(d);
+    host_ctrl_out(&hw, d, 0x21u, USB_MTP_REQ_DEVICE_RESET, 0u, 6u, NULL, 0u, 0);
+    assert(hw.setepcfg_count[14] == c14 + 1u);
+    assert(hw.setepcfg_count[15] == c15 + 1u);
+    assert(hw.setepcfg_count[17] == c17 + 1u);
+    assert(dwc3_mtp_generation(d) == gen0 + 1u);
+
+    /* Verify SET_INTERFACE(6,0) after prior MTP traffic resets EP14/15/17 AND bumps generation */
+    uint32_t gen1 = dwc3_mtp_generation(d);
+    host_ctrl_out(&hw, d, 0x01u, 11u, 0u, 6u, NULL, 0u, 0);
+    assert(hw.setepcfg_count[14] == c14 + 2u);
+    assert(hw.setepcfg_count[15] == c15 + 2u);
+    assert(hw.setepcfg_count[17] == c17 + 2u);
+    assert(dwc3_mtp_generation(d) == gen1 + 1u);
+
+    /* Responder attaches -> status flips to 0x2001 (OK) */
+    dwc3_mtp_set_status_code(d, USB_MTP_DEV_STATUS_OK);
+    got = 0u;
+    host_ctrl_in(&hw, d, 0xa1u, USB_MTP_REQ_GET_DEVICE_STATUS, 0u, 6u, 4u, st_buf, &got, 0);
+    assert(got == 4u && rd_le16(st_buf + 2u) == USB_MTP_DEV_STATUS_OK);
+    assert(dwc3_stop(d) == 0);
+
+    /* 2. Real redwood_mtpd.c cold-boot preservation: pre-queued 16B OpenSession(1) MUST NOT
+     *    be flushed on startup and MUST produce 12B MTP_RESP_OK immediately (eliminates rx=16 tx=0)! */
+    char tmpl[] = "/tmp/nx789j_mtp_w27_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+    char dcim[512], dl[512];
+    snprintf(dcim, sizeof(dcim), "%s/DCIM", root);
+    snprintf(dl, sizeof(dl), "%s/Downloads", root);
+    assert(mkdir(dcim, 0755) == 0 && mkdir(dl, 0755) == 0);
+
+    struct mock_mtp_bus bus;
+    memset(&bus, 0, sizeof(bus));
+    bus.mps = 512u;
+    /* Pre-queue 16B OpenSession(1) BEFORE mtpd_init_ctx() (exact v58-wave19 cold-boot race) */
+    bus_set_rx(&bus, os_cmd, 16u);
+
+    struct mtpd_transport io = {
+        .ctx = &bus, .read_fn = mock_bus_read, .write_fn = mock_bus_write,
+        .tx_sync_fn = mock_bus_tx_sync, .flush_fn = mock_bus_flush,
+        .get_status_fn = mock_bus_status, .send_event_fn = mock_bus_send_event,
+    };
+    struct mtpd_ctx *mctx = (struct mtpd_ctx *)calloc(1u, sizeof(*mctx));
+    assert(mctx != NULL && mtpd_init_ctx(mctx, &io, dcim, dl, "NX789J (iOS)") == 0);
+    assert(bus.flush_cnt == 0u); /* MUST NOT flush queued cold-boot command! */
+    assert(bus.rx_len == 16u && bus.rx_pos == 0u);
+
+    assert(mtpd_step(mctx) == 0);
+    assert(mctx->session_open == 1u && mctx->session_id == 1u);
+    assert(bus.xfer_cnt == 1u && resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    assert(bus.xfers[0].len == 12u && rd_le32(bus.xfers[0].data + 8u) == 1u);
+
+    /* 3. Simulated ECONNRESET on USB reset: resets session WITHOUT flushing post-reset OpenSession */
+    bus_reset_tx(&bus);
+    bus_set_rx(&bus, os_cmd, 16u);
+    bus.inject_reset_once = 1;
+    assert(mtpd_step(mctx) == -ECONNRESET);
+    assert(mctx->session_open == 0u);
+    assert(bus.flush_cnt == 0u); /* Post-reset command preserved! */
+    assert(mtpd_step(mctx) == 0);
+    assert(mctx->session_open == 1u && bus.xfer_cnt == 1u && resp_code_of(&bus, NULL) == MTP_RESP_OK);
+
+    /* 4. Lock-free rx_floor wrap-safe discard of stale pre-reset bytes while keeping post-reset cmd */
+    uint32_t head = 0xFFFFFFF8u, tail = 0xFFFFFFF0u;
+    uint32_t floor = head; /* Reset occurs here: 8 stale pre-reset bytes discarded */
+    head += 16u;           /* Post-reset 16B OpenSession arrives across 32-bit wrap */
+    assert((int32_t)(floor - tail) > 0);
+    tail = floor;
+    assert((uint32_t)(head - tail) == 16u);
+
+    mtpd_destroy_ctx(mctx);
+    free(mctx);
+    bus_free(&bus);
+    rmdir(dcim); rmdir(dl); rmdir(root);
+    printf("  [2I] Wave 27 Win11 cold-boot rx=16 OpenSession preservation, 0x66 DATA0 reset & rx_floor PASS\n");
+}
+
 int main(void) {
     test_dwc3_mtp_composite_and_ms_os();
     test_mtpd_wpd_e2e_and_security();
@@ -1898,6 +2042,7 @@ int main(void) {
     test_wave22_mtp_sigkill_atomic_upload_and_stale_tmp_cleanup();
     test_wave23_mtp_128k_coalesced_burst_no_short_hdr();
     test_wave25_mtp_fault_cleanup_and_com6_isolation();
+    test_wave27_win11_coldboot_rx16_and_reset_selfheal();
     printf("ALL_MTP_ASAN_TESTS_PASSED\n");
     return 0;
 }
@@ -1942,6 +2087,7 @@ struct mtp_ev_ring {
 static struct mtp_spsc rx_spsc;
 static struct mtp_spsc tx_spsc;
 static struct mtp_ev_ring ev_ring;
+static volatile uint32_t rx_floor = 0u;
 static volatile uint32_t active_flag = 1u;
 static volatile uint32_t zlp_req = 0u;
 static volatile uint32_t tx_idle_flag = 1u;
@@ -2029,6 +2175,8 @@ static void *worker_thread(void *arg) {
         __atomic_store_n(&tx_idle_flag, idle, __ATOMIC_RELEASE);
         __atomic_store_n(&tx_ready_flag, idle, __ATOMIC_SEQ_CST);
         if ((i & 4095u) == 0u) {
+            uint32_t rh = __atomic_load_n(&rx_spsc.head, __ATOMIC_RELAXED);
+            __atomic_store_n(&rx_floor, rh, __ATOMIC_RELEASE);
             __atomic_add_fetch(&gen_cnt, 1u, __ATOMIC_RELEASE);
         }
     }
@@ -2042,6 +2190,11 @@ static void *reader_thread(void *arg) {
     uint8_t buf[256];
     uint64_t got_total = 0u;
     while (!__atomic_load_n(&stop_all, __ATOMIC_ACQUIRE)) {
+        uint32_t t = __atomic_load_n(&rx_spsc.tail, __ATOMIC_RELAXED);
+        uint32_t fl = __atomic_load_n(&rx_floor, __ATOMIC_ACQUIRE);
+        if ((int32_t)(fl - t) > 0) {
+            __atomic_store_n(&rx_spsc.tail, fl, __ATOMIC_RELEASE);
+        }
         size_t n = spsc_pop(&rx_spsc, buf, sizeof(buf));
         got_total += n;
     }

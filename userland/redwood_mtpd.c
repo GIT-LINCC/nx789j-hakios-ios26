@@ -2805,6 +2805,16 @@ static void mtpd_watcher_kick(struct mtpd_ctx *ctx) { (void)ctx; }
 #endif
 
 /* ---- Main Single-Command Dispatcher (Event-Driven, Host-Testable) ---- */
+static void mtpd_sync_startup_status(struct mtpd_ctx *ctx)
+{
+	/* Non-destructive startup sync: refresh current USB MPS (512/1024B) without flushing
+	 * any cold-boot OpenSession(16B)/GetDeviceInfo(12B) already queued in /dev/redwood-mtp
+	 * by Windows 11 WpdMtp.dll before launchd spawned redwood_mtpd. Stale partial bytes from
+	 * any SIGKILL'd prior instance are already flushed by kernel rwmtp_close(). */
+	if (!ctx) return;
+	(void)mtpd_current_mps(ctx);
+}
+
 static int mtpd_init_ctx(struct mtpd_ctx *ctx, const struct mtpd_transport *io,
                          const char *dcim_root, const char *dl_root,
                          const char *friendly_name)
@@ -2836,6 +2846,7 @@ static int mtpd_init_ctx(struct mtpd_ctx *ctx, const struct mtpd_transport *io,
 
 	mtpd_refresh_storage_roots(ctx);
 	mtpd_cleanup_stale_temps(ctx);
+	mtpd_sync_startup_status(ctx);
 	return 0;
 }
 
@@ -3129,9 +3140,9 @@ int main(int argc, char **argv)
 	}
 
 	struct dev_io_ctx dctx = { .fd = fd };
-	/* Clear any stale partial RX/TX container bytes left behind if a previous
-	 * redwood_mtpd instance was terminated abruptly via SIGKILL during fast reboot. */
-	(void)dev_flush(&dctx);
+	/* Do NOT call dev_flush() on startup: Win11 WpdMtp.dll commonly queues its initial
+	 * 16-byte OpenSession(1) command during early boot before launchd launches redwood_mtpd.
+	 * Stale partial bytes from any SIGKILL'd prior daemon are cleared by kernel rwmtp_close(). */
 	struct mtpd_transport io = {
 		.ctx = &dctx,
 		.read_fn = dev_read,

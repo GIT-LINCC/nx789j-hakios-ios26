@@ -155,6 +155,9 @@ rwmtp_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unuse
 	__atomic_store_n(&rwmtp_seen_gen, qcom_usb_mtp_generation(), __ATOMIC_RELEASE);
 	__atomic_store_n(&rwmtp_seen_cancel, qcom_usb_mtp_cancel_seq(), __ATOMIC_RELEASE);
 	__atomic_store_n(&rwmtp_open_count, 1, __ATOMIC_RELEASE);
+	/* Attach wakeup callback so QcomXnuUsbDebug flips GET_DEVICE_STATUS 0x2019 -> 0x2001 (OK)
+	 * while preserving any valid cold-boot OpenSession/GetDeviceInfo already queued in RX ring. */
+	qcom_usb_mtp_set_callbacks(rwmtp_on_io_wakeup, qcom_usb_wake_worker);
 	lck_mtx_unlock(&rwmtp_lock);
 	qcom_usb_wake_worker();
 	return 0;
@@ -165,7 +168,15 @@ rwmtp_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unus
 {
 	lck_mtx_lock(&rwmtp_lock);
 	__atomic_store_n(&rwmtp_open_count, 0, __ATOMIC_RELEASE);
+	qcom_usb_mtp_set_callbacks(NULL, qcom_usb_wake_worker);
 	lck_mtx_unlock(&rwmtp_lock);
+	/* Guaranteed by XNU even on SIGKILL: discard any partial RX/TX container bytes left
+	 * behind by a terminated responder instance so the next launch starts clean without
+	 * having to flush fresh cold-boot host commands on open(). Strict acyclic lock order:
+	 * rwmtp_lock released before acquiring rwmtp_rx_lock. */
+	lck_mtx_lock(&rwmtp_rx_lock);
+	qcom_usb_mtp_flush();
+	lck_mtx_unlock(&rwmtp_rx_lock);
 	rwmtp_on_io_wakeup();
 	return 0;
 }
@@ -515,7 +526,9 @@ redwood_usb_mtp_init(void)
 		printf("redwood-mtp: cannot create /dev/redwood-mtp\n");
 		return;
 	}
-	qcom_usb_mtp_set_callbacks(rwmtp_on_io_wakeup, qcom_usb_wake_worker);
+	/* Start with on_io=NULL until redwood_mtpd opens /dev/redwood-mtp so GET_DEVICE_STATUS
+	 * honestly reports 0x2019 (Device_Busy) during early cold boot before launchd spawns mtpd. */
+	qcom_usb_mtp_set_callbacks(NULL, qcom_usb_wake_worker);
 	printf("redwood-mtp: /dev/redwood-mtp ready (IF 6 MTP 1.1, MS OS 1.0, 0 Hz idle)\n");
 }
 

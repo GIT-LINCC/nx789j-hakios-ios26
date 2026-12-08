@@ -606,6 +606,26 @@ static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
                                modify ? CONFIG_ACTION_MODIFY : CONFIG_ACTION_INIT,
                                modify ? 0 : 1);
 }
+static void mtp_reset_endpoints(struct dwc3 *d)
+{
+    if (!d->mtp_enabled) return;
+    mtp_abort_transfers(d);
+    /* USB 2.0 sec 9.1.1.5 & USB Still Image 1.0 sec 5.2.2: reset EP14/15/17 data
+     * toggles to DATA0 (CONFIG_ACTION_INIT, alloc_resource=0) so post-reset host
+     * OpenSession/GetDeviceInfo is never silently dropped as a DATA1 duplicate PID. */
+    if (configure_ep_action(d, EP_MTP_OUT, DWC3_DEPCMD_TYPE_BULK,
+                            d->packet_size, CONFIG_ACTION_INIT, 0)) {
+        d->mtp_drops++;
+    }
+    if (configure_ep_action(d, EP_MTP_IN, DWC3_DEPCMD_TYPE_BULK,
+                            d->packet_size, CONFIG_ACTION_INIT, 0)) {
+        d->mtp_drops++;
+    }
+    if (configure_ep_action(d, EP_MTP_INTR, DWC3_DEPCMD_TYPE_INTR,
+                            USB_MTP_INTR_MAX_PACKET, CONFIG_ACTION_INIT, 0)) {
+        d->mtp_drops++;
+    }
+}
 static int transfer(struct dwc3 *d, unsigned ep, uint32_t type, unsigned bytes)
 {
     struct dwc3_trb *t = trb(d, ep);
@@ -894,20 +914,11 @@ static int setup_request(struct dwc3 *d)
             }
             ok = 1;
         } else if (d->mtp_enabled && index == USB_MTP_IF_NUM && value == 0u) {
-            /* USB 2.0 sec 9.1.1.5: abort active MTP transfers first so CONFIG_ACTION_INIT
-             * always resets EP14/15/17 data toggles to DATA0 (prevents WpdMtp timeout -> 0x66 reset). */
-            mtp_abort_transfers(d);
-            if (configure_ep_action(d, EP_MTP_OUT, DWC3_DEPCMD_TYPE_BULK,
-                                    d->packet_size, CONFIG_ACTION_INIT, 0)) {
-                d->mtp_drops++;
-            }
-            if (configure_ep_action(d, EP_MTP_IN, DWC3_DEPCMD_TYPE_BULK,
-                                    d->packet_size, CONFIG_ACTION_INIT, 0)) {
-                d->mtp_drops++;
-            }
-            if (configure_ep_action(d, EP_MTP_INTR, DWC3_DEPCMD_TYPE_INTR,
-                                    USB_MTP_INTR_MAX_PACKET, CONFIG_ACTION_INIT, 0)) {
-                d->mtp_drops++;
+            /* USB 2.0 sec 9.1.1.5: abort active MTP transfers & reset EP14/15/17 to DATA0.
+             * If prior MTP traffic occurred, bump generation so redwood_mtpd resets session. */
+            mtp_reset_endpoints(d);
+            if (d->mtp_rx_bytes > 0u || d->mtp_tx_bytes > 0u) {
+                d->mtp_generation++;
             }
             ok = 1;
         } else if (value == 0u) {
@@ -1020,7 +1031,8 @@ static int setup_request(struct dwc3 *d)
         return 0;
     } else if (d->mtp_enabled && s[0] == 0x21u && s[1] == USB_MTP_REQ_DEVICE_RESET &&
                value == 0u && index == USB_MTP_IF_NUM && length == 0u) {
-        mtp_abort_transfers(d);
+        /* USB Still Image 1.0 sec 5.2.2: abort transfers AND reset EP14/15/17 DATA0 toggle. */
+        mtp_reset_endpoints(d);
         d->mtp_generation++;
         d->mtp_resets++;
         d->mtp_status_code = USB_MTP_DEV_STATUS_OK;

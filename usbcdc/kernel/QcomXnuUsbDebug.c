@@ -2473,6 +2473,10 @@ struct qud_mtp_ev_ring {
 static struct qud_mtp_spsc usb_mtp_rx_spsc;
 static struct qud_mtp_spsc usb_mtp_tx_spsc;
 static struct qud_mtp_ev_ring usb_mtp_ev_ring;
+/* Lock-free generation/cancel RX floor published by boot CPU (sole head writer) and
+ * consumed by /dev/redwood-mtp reader (sole tail writer): discards stale pre-reset
+ * bytes while preserving post-reset OpenSession/GetDeviceInfo with 0 SPSC races. */
+static volatile uint32_t usb_mtp_rx_floor;
 static volatile uint32_t usb_mtp_enabled_flag;
 static volatile uint32_t usb_mtp_active_flag;
 static volatile uint32_t usb_mtp_mps_cached = 512u;
@@ -2561,6 +2565,37 @@ static uint32_t mtp_ev_used(void)
     return h - t;
 }
 
+static void mtp_rx_apply_floor_consumer(void)
+{
+    uint32_t t = __atomic_load_n(&usb_mtp_rx_spsc.tail, __ATOMIC_RELAXED);
+    uint32_t fl = __atomic_load_n(&usb_mtp_rx_floor, __ATOMIC_ACQUIRE);
+    if ((int32_t)(fl - t) > 0) {
+        __atomic_store_n(&usb_mtp_rx_spsc.tail, fl, __ATOMIC_RELEASE);
+    }
+}
+
+static size_t mtp_rx_pending_effective(void)
+{
+    uint32_t h = __atomic_load_n(&usb_mtp_rx_spsc.head, __ATOMIC_ACQUIRE);
+    uint32_t t = __atomic_load_n(&usb_mtp_rx_spsc.tail, __ATOMIC_ACQUIRE);
+    uint32_t fl = __atomic_load_n(&usb_mtp_rx_floor, __ATOMIC_ACQUIRE);
+    if ((int32_t)(fl - t) > 0 && (int32_t)(h - fl) >= 0) {
+        t = fl;
+    }
+    return (size_t)(h - t);
+}
+
+static void mtp_sync_status_code_owned(void)
+{
+    if (!native.core_initialized) return;
+    /* Report Device_Busy (0x2019) while /dev/redwood-mtp is not yet opened (cold boot
+     * before launchd spawns redwood_mtpd), and OK (0x2001) once responder is attached. */
+    uint16_t code = (__atomic_load_n(&usb_mtp_on_io_cb, __ATOMIC_ACQUIRE) != 0)
+                        ? USB_MTP_DEV_STATUS_OK
+                        : USB_MTP_DEV_STATUS_BUSY;
+    dwc3_mtp_set_status_code(native.core, code);
+}
+
 void qcom_usb_mtp_set_callbacks(qcom_usb_mtp_callback on_io, qcom_usb_mtp_callback wake_worker)
 {
     __atomic_store_n(&usb_mtp_on_io_cb, on_io, __ATOMIC_RELEASE);
@@ -2571,6 +2606,7 @@ size_t qcom_usb_mtp_read(void *bytes, size_t count)
 {
     size_t got;
     if (!bytes || !count) return 0u;
+    mtp_rx_apply_floor_consumer();
     got = mtp_spsc_pop(&usb_mtp_rx_spsc, (uint8_t *)bytes, count);
     if (got) {
         qcom_usb_mtp_callback wake = __atomic_load_n(&usb_mtp_wake_worker_cb, __ATOMIC_ACQUIRE);
@@ -2592,7 +2628,7 @@ size_t qcom_usb_mtp_write(const void *bytes, size_t count)
     return put;
 }
 
-size_t qcom_usb_mtp_rx_pending(void) { return mtp_spsc_used(&usb_mtp_rx_spsc); }
+size_t qcom_usb_mtp_rx_pending(void) { return mtp_rx_pending_effective(); }
 size_t qcom_usb_mtp_tx_free(void)    { return mtp_spsc_free(&usb_mtp_tx_spsc); }
 size_t qcom_usb_mtp_tx_pending(void) { return mtp_spsc_used(&usb_mtp_tx_spsc); }
 
@@ -2657,7 +2693,7 @@ void qcom_usb_mtp_get_stats(struct qcom_usb_mtp_stats *out)
     out->cancel_seq = __atomic_load_n(&usb_mtp_cancel_seq_cached, __ATOMIC_ACQUIRE);
     out->cancel_txid = __atomic_load_n(&usb_mtp_cancel_txid_cached, __ATOMIC_ACQUIRE);
     out->txfifo_depth_words = __atomic_load_n(&usb_mtp_txf_cached, __ATOMIC_ACQUIRE);
-    out->rx_ring_used = (uint32_t)mtp_spsc_used(&usb_mtp_rx_spsc);
+    out->rx_ring_used = (uint32_t)mtp_rx_pending_effective();
     out->tx_ring_used = (uint32_t)mtp_spsc_used(&usb_mtp_tx_spsc);
     out->rx_bytes = __atomic_load_n(&usb_mtp_rx_bytes_cached, __ATOMIC_RELAXED);
     out->tx_bytes = __atomic_load_n(&usb_mtp_tx_bytes_cached, __ATOMIC_RELAXED);
@@ -2680,6 +2716,8 @@ static void mtp_sync_init_owned(void)
     __atomic_store_n(&usb_mtp_tx_idle_flag, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_tx_ready_flag, dwc3_mtp_tx_can_submit(native.core) ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_intr_ready_flag, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_rx_floor, __atomic_load_n(&usb_mtp_rx_spsc.head, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+    mtp_sync_status_code_owned();
     usb_mtp_tx_commit_retries = 0u;
 }
 
@@ -2689,6 +2727,7 @@ static void mtp_mark_down_owned(void)
     __atomic_store_n(&usb_mtp_tx_spsc.tail, h, __ATOMIC_RELEASE);
     h = __atomic_load_n(&usb_mtp_ev_ring.head, __ATOMIC_ACQUIRE);
     __atomic_store_n(&usb_mtp_ev_ring.tail, h, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_rx_floor, __atomic_load_n(&usb_mtp_rx_spsc.head, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_zlp_req, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_active_flag, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_tx_idle_flag, 1u, __ATOMIC_RELEASE);
@@ -2704,6 +2743,7 @@ static unsigned int service_mtp_pipe_owned(unsigned int *event_out)
     uint32_t prev_active, prev_gen, prev_cancel, prev_idle, flush_req, now_idle, cur_gen;
 
     if (!native.core_initialized) return 0u;
+    mtp_sync_status_code_owned();
     dwc3_mtp_get_stats(native.core, &st);
     cur_gen = st.generation + usb_resume_epoch;
 
@@ -2735,8 +2775,13 @@ static unsigned int service_mtp_pipe_owned(unsigned int *event_out)
         if (__atomic_load_n(&usb_mtp_tx_spsc.tail, __ATOMIC_RELAXED) != h) {
             __atomic_store_n(&usb_mtp_tx_spsc.tail, h, __ATOMIC_RELEASE);
         }
-        /* Also drop stale interrupt events across USB reset / cancel / explicit flush. */
+        /* Also drop stale pre-reset RX bytes (via lock-free floor) & stale interrupt events
+         * BEFORE pushing any post-reset packet, so Win11's fresh OpenSession is 100% preserved. */
         if (flush_req != usb_mtp_tx_flush_ack || prev_gen != cur_gen || prev_cancel != st.cancel_seq) {
+            if (prev_gen != cur_gen || prev_cancel != st.cancel_seq) {
+                uint32_t rh = __atomic_load_n(&usb_mtp_rx_spsc.head, __ATOMIC_RELAXED);
+                __atomic_store_n(&usb_mtp_rx_floor, rh, __ATOMIC_RELEASE);
+            }
             uint32_t eh = __atomic_load_n(&usb_mtp_ev_ring.head, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&usb_mtp_ev_ring.tail, __ATOMIC_RELAXED) != eh) {
                 __atomic_store_n(&usb_mtp_ev_ring.tail, eh, __ATOMIC_RELEASE);
@@ -2875,6 +2920,7 @@ void qcom_usb_debug_poll(void)
         observed = 0;
         control_bytes_count = 0;
         if (native.status.phase != QCOM_USB_DEBUG_ACTIVE || !acquire(&flags)) break;
+        mtp_sync_status_code_owned();
         (void)poll_owned_ex(&log_moved);
         data_moved = service_data_pipe_owned();
         ncm_moved = service_ncm_pipe_owned(&ncm_ev);
