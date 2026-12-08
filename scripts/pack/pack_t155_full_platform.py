@@ -2157,14 +2157,14 @@ file "$METAL_SRC" | grep -q "arm64e (caps: PAC00)"
 install -m 0755 "$TURNIP_SRC" "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"
 install -m 0755 "$METAL_SRC" "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal"
 test -L "$STAGE/share/gpu2/libvulkan_freedreno.dylib"
-VKTEST_W24="/root/hakios-nx789j-gpu/out/vktest_w24"
-VKTEST_W24_SHA="b2b60fdb0ffdc5761bb644bc9c22fd6dde1f034d3af6e17bf2935780e089d2ce"
-if [ -f "$VKTEST_W24" ] && [ "$(sha256sum "$VKTEST_W24" | awk '{{print $1}}')" = "$VKTEST_W24_SHA" ]; then
-  file "$VKTEST_W24" | grep -q "arm64e (caps: PAC00)"
-  "$CODESIGN" -v "$VKTEST_W24"
-  install -m 0755 "$VKTEST_W24" "$STAGE/bin/vktest"
+VKTEST_W25="/root/hakios-nx789j-gpu/out/vktest_w25"
+VKTEST_W25_SHA="fc563075e096f2522cd028868896083c282282c52871b0a24db7764a80358bda"
+if [ -f "$VKTEST_W25" ] && [ "$(sha256sum "$VKTEST_W25" | awk '{{print $1}}')" = "$VKTEST_W25_SHA" ]; then
+  file "$VKTEST_W25" | grep -q "arm64e (caps: PAC00)"
+  "$CODESIGN" -v "$VKTEST_W25"
+  install -m 0755 "$VKTEST_W25" "$STAGE/bin/vktest"
   "$CODESIGN" -v "$STAGE/bin/vktest"
-  echo "  vktest_w24 (0 sleep(5), 2-line COM6) installed OK"
+  echo "  vktest_w25 (0 sleep(5), Part5 CCU subpass dep, 2-line COM6) installed OK"
 fi
 
 # 3d. Strict POST-OVERLAY audit of ALL immutable assets + Jetsam + bluetoothd
