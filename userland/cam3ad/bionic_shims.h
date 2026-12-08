@@ -5,6 +5,7 @@
 #define CAM3AD_BIONIC_SHIMS_H
 
 #include <pthread.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -87,5 +88,12 @@ const char *bionic_shim_resolve_vendor_path_in_dir(const char *path, const char 
 /* Virtual read-only Linux procfs/sysfs responder for Android cpuinfo/XNNPACK (exported for host unit tests) */
 int         bionic_format_virtual_cpu_file(const char *path, char *buf, size_t cap);
 int         bionic_try_open_virtual_cpu_fd(const char *path, int bflags);
+
+/* Wave 22: Stock Qualcomm StripingDump / debug dump interceptor & startup cleaner
+ * (redirects write-mode opens to /dev/null instead of NULL so libofestriping.so never fails). */
+bool        bionic_shim_is_stock_debug_dump_path(const char *path);
+uint64_t    bionic_shim_stock_dump_suppressed_count(void);
+void        bionic_shim_reset_stock_dump_suppressed_count(void);
+int         bionic_shim_cleanup_striping_dumps(const char *dir_path, uint32_t *out_removed, uint64_t *out_bytes);
 
 #endif /* CAM3AD_BIONIC_SHIMS_H */

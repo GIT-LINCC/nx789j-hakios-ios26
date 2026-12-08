@@ -654,10 +654,162 @@ bionic_remap_path_for_fopen(const char *path, const char *mode, char *remapped, 
 	return path;
 }
 
+/* Wave 22: Defense-in-depth Stock Qualcomm debug dump interceptor + startup cleaner.
+ * Binary-verified in libcamxofehwl.so @ 0xbe9d0..0xbea8c, libofestriping.so @ 0x24660..0x24724 /
+ * 0x21a1c..0x21a4c, and libipebpsstriping.so:
+ *   - If fopen() returns NULL, libofestriping.so returns rc=1 and FAILS sl_v2_run_striping!
+ *   - Redirecting write-mode dump opens to /dev/null returns a valid FILE* or fd with 0 disk bytes
+ *     and 0 impact on Stock OFE/IPE striping output.
+ *   - Debug opt-in: CAM3AD_ALLOW_STRIPING_DUMP=1 disables interception. */
+static uint64_t g_stock_dump_suppressed = 0ULL;
+
+static bool
+bionic_striping_dump_allowed(void)
+{
+	const char *env = getenv("CAM3AD_ALLOW_STRIPING_DUMP");
+	return (env != NULL && env[0] == '1' && env[1] == '\0');
+}
+
+static bool
+bionic_has_pfx_sfx(const char *base, size_t len, const char *pfx, size_t pfx_len,
+    const char *sfx, size_t sfx_len)
+{
+	return (len > pfx_len + sfx_len &&
+	    strncmp(base, pfx, pfx_len) == 0 &&
+	    strcmp(base + len - sfx_len, sfx) == 0);
+}
+
+bool
+bionic_shim_is_stock_debug_dump_path(const char *path)
+{
+	if (path == NULL || path[0] == '\0') return false;
+	const char *slash = strrchr(path, '/');
+	const char *base = (slash != NULL) ? (slash + 1) : path;
+	size_t len = strlen(base);
+	if (len <= 13u) return false;
+
+	if (len > 4u && strcmp(base + len - 4u, ".txt") == 0) {
+		if (bionic_has_pfx_sfx(base, len, "StripingDump_", 13u, ".txt", 4u) ||
+		    bionic_has_pfx_sfx(base, len, "StripingLog_", 12u, ".txt", 4u) ||
+		    bionic_has_pfx_sfx(base, len, "OFEBLMemoryDump_", 16u, ".txt", 4u) ||
+		    bionic_has_pfx_sfx(base, len, "OFECLKBW_", 9u, ".txt", 4u) ||
+		    bionic_has_pfx_sfx(base, len, "IpeStripingLibOutput_", 21u, ".txt", 4u) ||
+		    bionic_has_pfx_sfx(base, len, "BpsStripingLibOutput_", 21u, ".txt", 4u) ||
+		    bionic_has_pfx_sfx(base, len, "IpeFrameInput_", 14u, ".txt", 4u) ||
+		    bionic_has_pfx_sfx(base, len, "BpsFrameInput_", 14u, ".txt", 4u)) {
+			return true;
+		}
+	} else if (len > 4u && strcmp(base + len - 4u, ".log") == 0) {
+		if (bionic_has_pfx_sfx(base, len, "GeoLib_CalcFrame_", 17u, ".log", 4u) ||
+		    bionic_has_pfx_sfx(base, len, "GeoLib_Init_", 12u, ".log", 4u)) {
+			return true;
+		}
+	} else if (len > 4u && strcmp(base + len - 4u, ".csv") == 0) {
+		if (bionic_has_pfx_sfx(base, len, "stripingDimDump_", 16u, ".csv", 4u) ||
+		    bionic_has_pfx_sfx(base, len, "bps_stripingDimDump_", 20u, ".csv", 4u)) {
+			return true;
+		}
+	} else if (len > 17u && strcmp(base + len - 17u, "_HWLDebugData.bin") == 0) {
+		return true;
+	}
+	return false;
+}
+
+uint64_t
+bionic_shim_stock_dump_suppressed_count(void)
+{
+	return __atomic_load_n(&g_stock_dump_suppressed, __ATOMIC_RELAXED);
+}
+
+void
+bionic_shim_reset_stock_dump_suppressed_count(void)
+{
+	__atomic_store_n(&g_stock_dump_suppressed, 0ULL, __ATOMIC_RELAXED);
+}
+
+static bool
+bionic_try_sink_stock_debug_dump_fp(const char *path, const char *mode, FILE **out_fp)
+{
+	if (out_fp != NULL) *out_fp = NULL;
+	if (path == NULL || mode == NULL) return false;
+	const bool is_write = (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL);
+	if (!is_write || bionic_striping_dump_allowed() ||
+	    !bionic_shim_is_stock_debug_dump_path(path)) {
+		return false;
+	}
+	__atomic_add_fetch(&g_stock_dump_suppressed, 1ULL, __ATOMIC_RELAXED);
+	if (out_fp != NULL) {
+		*out_fp = fopen("/dev/null", (strchr(mode, '+') != NULL) ? "w+" : "w");
+	}
+	return true;
+}
+
+static int
+bionic_try_sink_stock_debug_dump_fd(const char *path, int bflags)
+{
+	if (path == NULL) return -2;
+	/* Only intercept write/create/truncate/append modes; leave pure O_RDONLY untouched. */
+	if ((bflags & (3 | 0100 | 01000 | 02000)) == 0) return -2;
+	if (bionic_striping_dump_allowed() || !bionic_shim_is_stock_debug_dump_path(path)) {
+		return -2;
+	}
+	__atomic_add_fetch(&g_stock_dump_suppressed, 1ULL, __ATOMIC_RELAXED);
+	int acc = ((bflags & 3) == 2) ? O_RDWR : O_WRONLY;
+	if ((bflags & 02000000) != 0) acc |= O_CLOEXEC;
+	return open("/dev/null", acc);
+}
+
+int
+bionic_shim_cleanup_striping_dumps(const char *dir_path, uint32_t *out_removed, uint64_t *out_bytes)
+{
+	if (out_removed != NULL) *out_removed = 0u;
+	if (out_bytes != NULL) *out_bytes = 0ULL;
+	if (dir_path == NULL || dir_path[0] == '\0') return -EINVAL;
+
+	int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dfd < 0) return -errno;
+	DIR *dir = fdopendir(dfd);
+	if (dir == NULL) {
+		int saved = errno;
+		close(dfd);
+		return -saved;
+	}
+
+	uint32_t removed = 0u;
+	uint64_t bytes = 0ULL;
+	for (uint32_t scanned = 0u; scanned < 8192u; scanned++) {
+		struct dirent *de = readdir(dir);
+		if (de == NULL) break;
+		const char *nm = de->d_name;
+		size_t nlen = strlen(nm);
+		/* Strict exact prefix + non-empty body + exact suffix (never touches .so/.bin/.xml/subdirs/symlinks). */
+		if (nlen <= 17u || strchr(nm, '/') != NULL ||
+		    strncmp(nm, "StripingDump_", 13u) != 0 ||
+		    strcmp(nm + nlen - 4u, ".txt") != 0) {
+			continue;
+		}
+		struct stat st;
+		if (fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+		if (!S_ISREG(st.st_mode)) continue;
+		if (unlinkat(dfd, nm, 0) == 0) {
+			removed++;
+			if (st.st_size > 0) bytes += (uint64_t)st.st_size;
+		}
+	}
+	closedir(dir);
+	if (out_removed != NULL) *out_removed = removed;
+	if (out_bytes != NULL) *out_bytes = bytes;
+	return 0;
+}
+
 static FILE *
 bionic_fopen(const char *path, const char *mode)
 {
 	if (path == NULL || mode == NULL) return NULL;
+	FILE *sink_fp = NULL;
+	if (bionic_try_sink_stock_debug_dump_fp(path, mode, &sink_fp)) {
+		return sink_fp;
+	}
 	const int vflags = (mode[0] == 'r' && strchr(mode, '+') == NULL) ? 0 : 2;
 	int vfd = bionic_try_open_virtual_cpu_fd(path, vflags);
 	if (vfd >= 0) {
@@ -806,6 +958,8 @@ static int
 bionic_open(const char *path, int bflags, int mode)
 {
 	if (path == NULL) { errno = EINVAL; return -1; }
+	int sfd = bionic_try_sink_stock_debug_dump_fd(path, bflags);
+	if (sfd != -2) return sfd;
 	int vfd = bionic_try_open_virtual_cpu_fd(path, bflags);
 	if (vfd != -2) return vfd;
 	char remapped[512];
@@ -818,6 +972,8 @@ static int
 bionic_open_2(const char *path, int bflags)
 {
 	if (path == NULL) { errno = EINVAL; return -1; }
+	int sfd = bionic_try_sink_stock_debug_dump_fd(path, bflags);
+	if (sfd != -2) return sfd;
 	int vfd = bionic_try_open_virtual_cpu_fd(path, bflags);
 	if (vfd != -2) return vfd;
 	char remapped[512];
@@ -829,6 +985,8 @@ static int
 bionic_openat(int dirfd, const char *path, int bflags, int mode)
 {
 	if (path == NULL) { errno = EINVAL; return -1; }
+	int sfd = bionic_try_sink_stock_debug_dump_fd(path, bflags);
+	if (sfd != -2) return sfd;
 	int vfd = bionic_try_open_virtual_cpu_fd(path, bflags);
 	if (vfd != -2) return vfd;
 	char remapped[512];
@@ -2550,6 +2708,10 @@ static FILE *
 camx_os_fopen(const char *path, const char *mode)
 {
 	if (path == NULL || mode == NULL) return NULL;
+	FILE *sink_fp = NULL;
+	if (bionic_try_sink_stock_debug_dump_fp(path, mode, &sink_fp)) {
+		return sink_fp;
+	}
 	char remapped[512];
 	const char *p = bionic_remap_path_for_fopen(path, mode, remapped, sizeof(remapped));
 	return fopen(p, mode);

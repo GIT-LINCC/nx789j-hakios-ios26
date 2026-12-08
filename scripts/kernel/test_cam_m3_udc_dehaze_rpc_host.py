@@ -118,6 +118,8 @@ def gate1_static_and_stock_elf() -> None:
     rel_files = [
         "userland/cam3ad/bionic_shims.h",
         "userland/cam3ad/bionic_shims.c",
+        "userland/cam3ad/cam3ad_m2_cdm.h",
+        "userland/cam3ad/cam3ad_m2_cdm.c",
         "userland/cam3ad/cam3ad_stock_opencl_shim.h",
         "userland/cam3ad/cam3ad_stock_opencl_shim.c",
         "userland/cam3ad/cam3ad_udc_dehaze.h",
@@ -158,8 +160,21 @@ def gate1_static_and_stock_elf() -> None:
         "bionic_try_open_virtual_cpu_fd(",
         "/sys/devices/system/cpu/kernel_max",
         "Features\\t: fp asimd",
+        "bionic_shim_is_stock_debug_dump_path(",
+        "bionic_shim_cleanup_striping_dumps(",
+        "bionic_try_sink_stock_debug_dump_fp(",
+        "bionic_try_sink_stock_debug_dump_fd(",
+        "AT_SYMLINK_NOFOLLOW",
     ):
         assert tok in bsh_c, f"Missing token in bionic_shims.c: {tok}"
+
+    m2_c = (ROOT / "userland/cam3ad/cam3ad_m2_cdm.c").read_text("utf-8")
+    for tok in (
+        "CAM3AD_OFE_SIM_FLAGS_STRIPING_DUMP_MODE_OFF",
+        "CAM3AD_OFE_STRIPING_DUMP_MODE_DISABLED",
+        "CAM3AD_ALLOW_STRIPING_DUMP",
+    ):
+        assert tok in m2_c, f"Missing token in cam3ad_m2_cdm.c: {tok}"
 
     ocl_c = (ROOT / "userland/cam3ad/cam3ad_stock_opencl_shim.c").read_text("utf-8")
     assert "cam3ad_tflite: WARN TfLiteXNNPackDelegateCreate returned NULL" in ocl_c
@@ -179,6 +194,8 @@ def gate1_static_and_stock_elf() -> None:
         "cam3ad_ocl_svm_cache_purge(",
         "WARN UDC_STAGEB Stock libtensorflowlite_jni.so unavailable",
         "m3-idle-timeout",
+        "bionic_shim_cleanup_striping_dumps(",
+        "cleaned %u legacy StripingDump_*.txt",
     ):
         assert tok in main_c, f"Missing token in cam3ad_main.c: {tok}"
 
@@ -2007,6 +2024,7 @@ GATE2D_W19_XNNPACK_TWOPHASE_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "bionic_elf.h"
@@ -2018,6 +2036,12 @@ GATE2D_W19_XNNPACK_TWOPHASE_C = r"""
 
 typedef void *(*w19_clSVMAlloc_fn)(void *, uint64_t, size_t, uint32_t);
 typedef void  (*w19_clSVMFree_fn)(void *, void *);
+typedef FILE *(*w22_fopen_fn)(const char *, const char *);
+typedef int   (*w22_open_fn)(const char *, int, int);
+
+static w22_fopen_fn g_w22_tsan_fopen = NULL;
+static w22_fopen_fn g_w22_tsan_camx_fopen = NULL;
+static w22_open_fn  g_w22_tsan_open = NULL;
 
 static uint32_t g_xnn_def_calls = 0u;
 static uint32_t g_xnn_cre_calls = 0u;
@@ -2364,6 +2388,24 @@ w19_tsan_xnn_worker(void *arg)
 			size_t rn = w21_read_all_fd(vfd, rbuf, sizeof(rbuf));
 			close(vfd);
 			assert(rn > 0u);
+		}
+		if ((i & 7) == 0 && g_w22_tsan_fopen != NULL && g_w22_tsan_camx_fopen != NULL && g_w22_tsan_open != NULL) {
+			char dpath[160];
+			snprintf(dpath, sizeof(dpath),
+			    "/nonexistent_w22_dir/StripingDump_OFE_TITAN980_frame_%d_tid_%d_Input.txt", i, tid);
+			assert(bionic_shim_is_stock_debug_dump_path(dpath));
+			FILE *fp1 = g_w22_tsan_fopen(dpath, "w");
+			assert(fp1 != NULL);
+			assert(fprintf(fp1, "tsan_sink=%d\n", i) > 0);
+			assert(fflush(fp1) == 0);
+			assert(fclose(fp1) == 0);
+			FILE *fp2 = g_w22_tsan_camx_fopen(dpath, "wb");
+			assert(fp2 != NULL);
+			assert(fclose(fp2) == 0);
+			int dfd = g_w22_tsan_open(dpath, 1 | 0100 | 01000, 0644);
+			assert(dfd >= 0);
+			assert(close(dfd) == 0);
+			(void)bionic_shim_stock_dump_suppressed_count();
 		}
 	}
 	return NULL;
@@ -2826,7 +2868,234 @@ main(void)
 		assert(cam3ad_tflite_xnnpack_uses_transient_indirection());
 	}
 
-	/* 3. 4T TSan stress on XNNPACK delegate slot table + virtual cpuinfo pipes + stats + diag-json */
+	/* 7. Wave 22: Stock StripingDump /dev/null sink (fopen/CamX::OsUtils::FOpen/open/__open_2/openat)
+	 *    + symlink-safe startup cleanup (0 false deletes, 0 FD leaks, -ELOOP on symlinked root). */
+	{
+		int w22_base_fd = dup(0);
+		assert(w22_base_fd >= 0);
+		close(w22_base_fd);
+
+		unsetenv("CAM3AD_ALLOW_STRIPING_DUMP");
+		bionic_shim_reset_stock_dump_suppressed_count();
+		assert(bionic_shim_stock_dump_suppressed_count() == 0ULL);
+
+		/* 7a. Positive & negative dump filename classifier matrix */
+		static const char *const k_pos[] = {
+			"/private/var/hakios/cam3a/StripingDump_OFE_TITAN980_OFE_PIPELINE_BAYER_PROCESS_DS4_frame_1_Input.txt",
+			"/private/var/hakios/cam3a/StripingDump_OFE_TITAN980_OFE_PIPELINE_BAYER_PROCESS_DS4_frame_1_Output.txt",
+			"StripingDump_1.txt",
+			"/tmp/StripingLog_OFE_frame_2.txt",
+			"/tmp/OFEBLMemoryDump_frame_3.txt",
+			"/tmp/OFECLKBW_frame_4.txt",
+			"/tmp/IpeStripingLibOutput_5.txt",
+			"/tmp/BpsStripingLibOutput_6.txt",
+			"/tmp/IpeFrameInput_7.txt",
+			"/tmp/BpsFrameInput_8.txt",
+			"/tmp/GeoLib_CalcFrame_9.log",
+			"/tmp/GeoLib_Init_10.log",
+			"/tmp/stripingDimDump_11.csv",
+			"/tmp/bps_stripingDimDump_12.csv",
+			"/tmp/OFE_13_HWLDebugData.bin",
+		};
+		for (size_t i = 0u; i < sizeof(k_pos) / sizeof(k_pos[0]); i++) {
+			assert(bionic_shim_is_stock_debug_dump_path(k_pos[i]));
+		}
+		static const char *const k_neg[] = {
+			NULL,
+			"",
+			"/",
+			"/private/var/hakios/cam3a/libcamxofehwl.so",
+			"/private/var/hakios/cam3a/libofestriping.so",
+			"/private/var/hakios/cam3a/com.zte.tuned.zte_ov50e40_aston.bin",
+			"/private/var/hakios/cam3a/com.qti.ofe.profiledb.default.bin",
+			"/private/var/hakios/cam3a/StripingDump_.txt",
+			"/private/var/hakios/cam3a/_HWLDebugData.bin",
+			"/private/var/hakios/cam3a/StripingDump_keep.bin",
+			"/private/var/hakios/cam3a/other_StripingDump_1.txt",
+			"/private/var/tmp/hdr_config.xml",
+			"/private/var/tmp/mfnr_cache_foo.bin",
+		};
+		for (size_t i = 0u; i < sizeof(k_neg) / sizeof(k_neg[0]); i++) {
+			assert(!bionic_shim_is_stock_debug_dump_path(k_neg[i]));
+		}
+
+		/* 7b. Live PLT dispatch through all 5 entrypoints into a real temp directory */
+		char tdir[] = "/tmp/w22_striping_XXXXXX";
+		assert(mkdtemp(tdir) != NULL);
+
+		bionic_elf_ctx_t w22_elf;
+		assert(bionic_elf_ctx_init(&w22_elf, tdir) == 0);
+		assert(bionic_shims_register(&w22_elf) == 0);
+		typedef FILE *(*w22_fopen_t)(const char *, const char *);
+		typedef int   (*w22_open_t)(const char *, int, int);
+		typedef int   (*w22_open2_t)(const char *, int);
+		typedef int   (*w22_openat_t)(int, const char *, int, int);
+		w22_fopen_t  p_fopen      = (w22_fopen_t)(uintptr_t)bionic_elf_lookup_global(&w22_elf, "fopen", NULL);
+		w22_fopen_t  p_camx_fopen = (w22_fopen_t)(uintptr_t)bionic_elf_lookup_global(&w22_elf, "_ZN4CamX7OsUtils5FOpenEPKcS2_", NULL);
+		w22_open_t   p_open       = (w22_open_t)(uintptr_t)bionic_elf_lookup_global(&w22_elf, "open", NULL);
+		w22_open2_t  p_open2      = (w22_open2_t)(uintptr_t)bionic_elf_lookup_global(&w22_elf, "__open_2", NULL);
+		w22_openat_t p_openat     = (w22_openat_t)(uintptr_t)bionic_elf_lookup_global(&w22_elf, "openat", NULL);
+		assert(p_fopen && p_camx_fopen && p_open && p_open2 && p_openat);
+
+		char p0[256], p1[256], p2[256], p3[256], p4[256], p_norm[256];
+		snprintf(p0, sizeof(p0), "%s/StripingDump_OFE_TITAN980_frame_1_Input.txt", tdir);
+		snprintf(p1, sizeof(p1), "%s/StripingDump_OFE_TITAN980_frame_1_Output.txt", tdir);
+		snprintf(p2, sizeof(p2), "%s/OFECLKBW_frame_1.txt", tdir);
+		snprintf(p3, sizeof(p3), "%s/GeoLib_CalcFrame_1.log", tdir);
+		snprintf(p4, sizeof(p4), "%s/OFE_frame_1_HWLDebugData.bin", tdir);
+		snprintf(p_norm, sizeof(p_norm), "%s/normal_keep.bin", tdir);
+
+		/* All 5 write entrypoints MUST return valid non-NULL FILE* / fd>=0 and leave 0 files on disk */
+		FILE *sf0 = p_fopen(p0, "w");
+		assert(sf0 != NULL && fprintf(sf0, "dump_line=%u\n", 1u) > 0 && fflush(sf0) == 0 && fclose(sf0) == 0);
+		FILE *sf0x = p_fopen(p0, "wx");
+		assert(sf0x != NULL && fprintf(sf0x, "wx_mode_safe\n") > 0 && fclose(sf0x) == 0);
+		FILE *sf1 = p_camx_fopen(p1, "wb+");
+		assert(sf1 != NULL && fwrite("abcd", 1u, 4u, sf1) == 4u && fclose(sf1) == 0);
+		int sd2 = p_open(p2, 1 | 0100 | 01000 | 02000000, 0644);
+		assert(sd2 >= 0 && (fcntl(sd2, F_GETFD) & FD_CLOEXEC) != 0);
+		assert(write(sd2, "clk", 3u) == 3 && close(sd2) == 0);
+		int sd3 = p_open2(p3, 2 | 0100);
+		assert(sd3 >= 0 && write(sd3, "geo", 3u) == 3 && close(sd3) == 0);
+		int sd4 = p_openat(AT_FDCWD, p4, 1 | 0100 | 02000, 0644);
+		assert(sd4 >= 0 && write(sd4, "hwl", 3u) == 3 && close(sd4) == 0);
+		assert(bionic_shim_stock_dump_suppressed_count() == 6ULL);
+
+		struct stat st_chk;
+		assert(lstat(p0, &st_chk) != 0 && errno == ENOENT);
+		assert(lstat(p1, &st_chk) != 0 && errno == ENOENT);
+		assert(lstat(p2, &st_chk) != 0 && errno == ENOENT);
+		assert(lstat(p3, &st_chk) != 0 && errno == ENOENT);
+		assert(lstat(p4, &st_chk) != 0 && errno == ENOENT);
+
+		/* Non-dump file writes pass straight through to disk untouched */
+		FILE *nf = p_fopen(p_norm, "wb");
+		assert(nf != NULL && fwrite("KEEP", 1u, 4u, nf) == 4u && fclose(nf) == 0);
+		assert(lstat(p_norm, &st_chk) == 0 && st_chk.st_size == 4);
+
+		/* Debug override CAM3AD_ALLOW_STRIPING_DUMP=1 allows real dump creation + RO read-back */
+		setenv("CAM3AD_ALLOW_STRIPING_DUMP", "1", 1);
+		FILE *af = p_fopen(p0, "w");
+		assert(af != NULL && fprintf(af, "REAL_DUMP") == 9 && fclose(af) == 0);
+		unsetenv("CAM3AD_ALLOW_STRIPING_DUMP");
+		assert(lstat(p0, &st_chk) == 0 && st_chk.st_size == 9);
+		assert(bionic_shim_stock_dump_suppressed_count() == 6ULL);
+		/* Pure read-only fopen("r") & open(O_RDONLY) are NEVER sunk */
+		FILE *rf = p_fopen(p0, "r");
+		assert(rf != NULL);
+		char rtmp[16] = { 0 };
+		assert(fread(rtmp, 1u, 9u, rf) == 9u && strcmp(rtmp, "REAL_DUMP") == 0 && fclose(rf) == 0);
+		int rfd_ro = p_open(p0, 0, 0);
+		assert(rfd_ro >= 0 && close(rfd_ro) == 0);
+		assert(bionic_shim_stock_dump_suppressed_count() == 6ULL);
+		assert(unlink(p0) == 0);
+
+		/* 7c. Startup cleanup bionic_shim_cleanup_striping_dumps(): 12 dumps + protected files + dir/symlink traps */
+		uint64_t expected_bytes = 0ULL;
+		for (uint32_t k = 0u; k < 12u; k++) {
+			char dp[256];
+			snprintf(dp, sizeof(dp), "%s/StripingDump_OFE_TITAN980_frame_%u_%s.txt",
+			    tdir, k / 2u + 1u, (k & 1u) ? "Output" : "Input");
+			FILE *f = fopen(dp, "wb");
+			assert(f != NULL);
+			char payload[128];
+			memset(payload, 'A' + (int)k, 64u + k * 4u);
+			assert(fwrite(payload, 1u, 64u + k * 4u, f) == 64u + k * 4u);
+			assert(fclose(f) == 0);
+			expected_bytes += (uint64_t)(64u + k * 4u);
+		}
+		static const char *const k_keep_names[] = {
+			"libcamxofehwl.so",
+			"com.zte.tuned.zte_ov50e40_aston.bin",
+			"hdr_config.xml",
+			"StripingDump_.txt",
+			"StripingDump_keep.bin",
+			"other_StripingDump_1.txt",
+		};
+		for (size_t i = 0u; i < sizeof(k_keep_names) / sizeof(k_keep_names[0]); i++) {
+			char kp[256];
+			snprintf(kp, sizeof(kp), "%s/%s", tdir, k_keep_names[i]);
+			FILE *f = fopen(kp, "wb");
+			assert(f != NULL && fwrite("SAFE", 1u, 4u, f) == 4u && fclose(f) == 0);
+		}
+		/* Subdirectory trap & symlink trap with exact StripingDump_*.txt names */
+		char trap_dir[256], trap_child[300], victim[256], trap_sym[256];
+		snprintf(trap_dir, sizeof(trap_dir), "%s/StripingDump_trap_dir.txt", tdir);
+		snprintf(trap_child, sizeof(trap_child), "%s/inside.bin", trap_dir);
+		snprintf(victim, sizeof(victim), "%s/victim_target.bin", tdir);
+		snprintf(trap_sym, sizeof(trap_sym), "%s/StripingDump_symlink_trap.txt", tdir);
+		assert(mkdir(trap_dir, 0755) == 0);
+		FILE *fc = fopen(trap_child, "wb");
+		assert(fc != NULL && fwrite("IN", 1u, 2u, fc) == 2u && fclose(fc) == 0);
+		FILE *fv = fopen(victim, "wb");
+		assert(fv != NULL && fwrite("VICTIM", 1u, 6u, fv) == 6u && fclose(fv) == 0);
+		assert(symlink(victim, trap_sym) == 0);
+
+		/* Symlinked root directory MUST fail closed (-ELOOP on Darwin, -ENOTDIR on Linux) and delete 0 files */
+		char sym_root[280];
+		snprintf(sym_root, sizeof(sym_root), "%s_symroot", tdir);
+		assert(symlink(tdir, sym_root) == 0);
+		uint32_t rm_cnt = 99u;
+		uint64_t rm_bytes = 99ULL;
+		int sym_rc = bionic_shim_cleanup_striping_dumps(sym_root, &rm_cnt, &rm_bytes);
+		assert(sym_rc == -ELOOP || sym_rc == -ENOTDIR);
+		assert(rm_cnt == 0u && rm_bytes == 0ULL);
+		assert(unlink(sym_root) == 0);
+
+		/* Real cleanup removes EXACTLY the 12 regular StripingDump_*.txt files */
+		assert(bionic_shim_cleanup_striping_dumps(tdir, &rm_cnt, &rm_bytes) == 0);
+		assert(rm_cnt == 12u && rm_bytes == expected_bytes);
+		for (uint32_t k = 0u; k < 12u; k++) {
+			char dp[256];
+			snprintf(dp, sizeof(dp), "%s/StripingDump_OFE_TITAN980_frame_%u_%s.txt",
+			    tdir, k / 2u + 1u, (k & 1u) ? "Output" : "Input");
+			assert(lstat(dp, &st_chk) != 0 && errno == ENOENT);
+		}
+		/* All protected files + subdir + child + symlink + victim target remain 100% intact */
+		for (size_t i = 0u; i < sizeof(k_keep_names) / sizeof(k_keep_names[0]); i++) {
+			char kp[256];
+			snprintf(kp, sizeof(kp), "%s/%s", tdir, k_keep_names[i]);
+			assert(lstat(kp, &st_chk) == 0 && S_ISREG(st_chk.st_mode));
+			assert(unlink(kp) == 0);
+		}
+		assert(lstat(trap_dir, &st_chk) == 0 && S_ISDIR(st_chk.st_mode));
+		assert(lstat(trap_child, &st_chk) == 0 && S_ISREG(st_chk.st_mode));
+		assert(lstat(trap_sym, &st_chk) == 0 && S_ISLNK(st_chk.st_mode));
+		assert(lstat(victim, &st_chk) == 0 && S_ISREG(st_chk.st_mode) && st_chk.st_size == 6);
+
+		/* Idempotent second call removes 0 files */
+		assert(bionic_shim_cleanup_striping_dumps(tdir, &rm_cnt, &rm_bytes) == 0);
+		assert(rm_cnt == 0u && rm_bytes == 0ULL);
+
+		/* Invalid args fail cleanly */
+		assert(bionic_shim_cleanup_striping_dumps(NULL, &rm_cnt, &rm_bytes) == -EINVAL);
+		assert(bionic_shim_cleanup_striping_dumps("", &rm_cnt, &rm_bytes) == -EINVAL);
+		assert(bionic_shim_cleanup_striping_dumps("/nonexistent_w22_dir_999", &rm_cnt, &rm_bytes) == -ENOENT);
+
+		/* Tear down temp dir & verify 0 FD leak */
+		assert(unlink(p_norm) == 0);
+		assert(unlink(trap_child) == 0);
+		assert(rmdir(trap_dir) == 0);
+		assert(unlink(trap_sym) == 0);
+		assert(unlink(victim) == 0);
+		assert(rmdir(tdir) == 0);
+
+		/* Keep PLT pointers registered in a clean ctx for 4T TSan stress right below */
+		bionic_elf_ctx_destroy(&w22_elf);
+		int w22_after_fd = dup(0);
+		assert(w22_after_fd == w22_base_fd);
+		close(w22_after_fd);
+	}
+
+	/* 3. 4T TSan stress on XNNPACK delegate slot table + virtual cpuinfo pipes + StripingDump sink + stats + diag-json */
+	bionic_elf_ctx_t tsan_elf;
+	assert(bionic_elf_ctx_init(&tsan_elf, "/nonexistent_w22_tsan") == 0);
+	assert(bionic_shims_register(&tsan_elf) == 0);
+	g_w22_tsan_fopen = (w22_fopen_fn)(uintptr_t)bionic_elf_lookup_global(&tsan_elf, "fopen", NULL);
+	g_w22_tsan_camx_fopen = (w22_fopen_fn)(uintptr_t)bionic_elf_lookup_global(&tsan_elf, "_ZN4CamX7OsUtils5FOpenEPKcS2_", NULL);
+	g_w22_tsan_open = (w22_open_fn)(uintptr_t)bionic_elf_lookup_global(&tsan_elf, "open", NULL);
+	assert(g_w22_tsan_fopen && g_w22_tsan_camx_fopen && g_w22_tsan_open);
+	uint64_t tsan_sink_before = bionic_shim_stock_dump_suppressed_count();
 	int tsan_base_fd = dup(0);
 	assert(tsan_base_fd >= 0);
 	close(tsan_base_fd);
@@ -2834,6 +3103,11 @@ main(void)
 	int tids[4] = { 0, 1, 2, 3 };
 	for (int t = 0; t < 4; t++) assert(pthread_create(&th[t], NULL, w19_tsan_xnn_worker, &tids[t]) == 0);
 	for (int t = 0; t < 4; t++) assert(pthread_join(th[t], NULL) == 0);
+	g_w22_tsan_fopen = NULL;
+	g_w22_tsan_camx_fopen = NULL;
+	g_w22_tsan_open = NULL;
+	bionic_elf_ctx_destroy(&tsan_elf);
+	assert(bionic_shim_stock_dump_suppressed_count() >= tsan_sink_before + 300ULL);
 	int tsan_after_fd = dup(0);
 	assert(tsan_after_fd == tsan_base_fd);
 	close(tsan_after_fd);
@@ -3039,7 +3313,8 @@ def gate4_ios_dual_arch_cross_compile() -> None:
                   b"svm_cache_hits", b"svm_phys_live_bytes", b"svm_ev=",
                   b"com.zte.tuned.zte_ov02f10_aston.bin", b"com.zte.tuned.zte_ov50d40_aston.bin",
                   b"TfLiteXNNPackDelegateCreate", b"/sys/devices/system/cpu/kernel_max",
-                  b"cam3ad_udc_stageb: WARN TfLiteXNNPackDelegateCreate returned NULL"):
+                  b"cam3ad_udc_stageb: WARN TfLiteXNNPackDelegateCreate returned NULL",
+                  b"StripingDump_", b"cleaned %u legacy StripingDump_*.txt"):
             assert m in c3a_bytes, f"Missing runtime marker {m!r} in cam3ad"
         c3a_undef = run([str(nm), "-u", str(cam3ad_out)]).stdout
         assert "_malloc_zone_pressure_relief" in c3a_undef, "Missing Darwin _malloc_zone_pressure_relief in cam3ad"

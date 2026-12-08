@@ -264,6 +264,22 @@ test_builders_and_10op_cdm_audit(void)
 	       ofe_ex_tmp->pPassInputFormat[0] == &raw_fmt &&
 	       ofe_ex_tmp->reconfigFlags == 1u &&
 	       ofe_ex_tmp->pManualControlData == ofe_sc_tmp->manual_ctrl);
+	/* Wave 22: Verify OFEStripingDumpMode @ sim_flags[+0x48] defaults to 2u (DISABLED) and respects opt-in env */
+	{
+		uint32_t dm = 99u;
+		memcpy(&dm, (const uint8_t *)ofe_ex_tmp->pSimInputFlags + CAM3AD_OFE_SIM_FLAGS_STRIPING_DUMP_MODE_OFF, sizeof(dm));
+		assert(dm == CAM3AD_OFE_STRIPING_DUMP_MODE_DISABLED);
+		setenv("CAM3AD_ALLOW_STRIPING_DUMP", "1", 1);
+		assert(cam3ad_m2_build_ofe_execute_in(&sc, &tmode, &ofe_dummy_tdm, &good_sm, &raw_fmt,
+		       &ofe_ex_in_ok, 1u, &ofe_ex_out_ok, 1u, ofe_sc_tmp, ofe_ex_tmp) == 0);
+		memcpy(&dm, (const uint8_t *)ofe_ex_tmp->pSimInputFlags + CAM3AD_OFE_SIM_FLAGS_STRIPING_DUMP_MODE_OFF, sizeof(dm));
+		assert(dm == CAM3AD_OFE_STRIPING_DUMP_MODE_ALL);
+		unsetenv("CAM3AD_ALLOW_STRIPING_DUMP");
+		assert(cam3ad_m2_build_ofe_execute_in(&sc, &tmode, &ofe_dummy_tdm, &good_sm, &raw_fmt,
+		       &ofe_ex_in_ok, 1u, &ofe_ex_out_ok, 1u, ofe_sc_tmp, ofe_ex_tmp) == 0);
+		memcpy(&dm, (const uint8_t *)ofe_ex_tmp->pSimInputFlags + CAM3AD_OFE_SIM_FLAGS_STRIPING_DUMP_MODE_OFF, sizeof(dm));
+		assert(dm == CAM3AD_OFE_STRIPING_DUMP_MODE_DISABLED);
+	}
 	assert(cam3ad_m2_init_ofe_execute_out(NULL, ofe_out_tmp) < 0);
 	assert(cam3ad_m2_init_ofe_execute_out(ofe_sc_tmp, NULL) < 0);
 	assert(cam3ad_m2_init_ofe_execute_out(ofe_sc_tmp, ofe_out_tmp) == 0);
@@ -608,9 +624,10 @@ mock_ofe_exec(void *ofe_obj, cam3ad_ofe_hwl_execute_in_t *in, cam3ad_ofe_hwl_exe
 	/* Binary-verified @ 0xe5348 (+0xa28), 0xbccc4 (+0x40), 0xbea48 (+0x48) & OFEIQModule::Execute 0x9a834 (+0xa30) */
 	assert(in->pSimInputFlags != NULL && in->pTriggerMask != NULL);
 	assert(((const uint8_t *)in->pSimInputFlags)[0x40] == 0u);
-	uint32_t sim48 = 1u;
-	memcpy(&sim48, (const uint8_t *)in->pSimInputFlags + 0x48u, sizeof(sim48));
-	assert(sim48 == 0u);
+	/* Wave 22: sim_flags[+0x48] MUST default to SL_V2_DUMP_DISABLED (2u), never 0u (SL_V2_DUMP_ALL)! */
+	uint32_t sim48 = 0u;
+	memcpy(&sim48, (const uint8_t *)in->pSimInputFlags + CAM3AD_OFE_SIM_FLAGS_STRIPING_DUMP_MODE_OFF, sizeof(sim48));
+	assert(sim48 == CAM3AD_OFE_STRIPING_DUMP_MODE_DISABLED);
 	assert((in->pTriggerMask[0] & 1ULL) != 0ULL);
 	assert(in->numInputConfigIO == 1u && in->numOutputConfigIO == 4u);
 	assert(in->pInputConfigIO[0].pImageBuffer != NULL);

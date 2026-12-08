@@ -938,6 +938,10 @@ def gate1_hygiene(repo: Path) -> None:
         repo / "userland/cam3ad/cam3ad_hwliq.c",
         repo / "userland/cam3ad/cam3ad_ipehwl.h",
         repo / "userland/cam3ad/cam3ad_ipehwl.c",
+        repo / "userland/cam3ad/cam3ad_m2_cdm.h",
+        repo / "userland/cam3ad/cam3ad_m2_cdm.c",
+        repo / "userland/cam3ad/bionic_shims.h",
+        repo / "userland/cam3ad/bionic_shims.c",
         repo / "userland/cam3ad/cam3ad_main.c",
         repo / "userland/cam3ad_client.h",
         repo / "userland/cam3ad_client.c",
@@ -1051,7 +1055,7 @@ def gate4_arm64_cross_compile(repo: Path, work_dir: Path) -> None:
         assert not bad_gz, f"Unexpected libz undefs in {obj}: {bad_gz}"
         print(f"  [PASS] {stem}.arm64.o compiled clean ({obj.stat().st_size} B, {len(undefs)} Mach-O undefs)")
 
-    # Unified arm64 cam3ad full link (all 11 production TUs incl. cam3ad_ipehwl + cam3ad_m2_cdm + cam3ad_spectra_exec) + codesign -v
+    # Unified arm64 cam3ad full link (all 15 production TUs incl. M2/M3/M4/UDC/OpenCL) + codesign -v + otool -L
     cam3ad_srcs = [
         repo / "userland/cam3ad/cam3ad_main.c",
         repo / "userland/cam3ad/cam3ad_ccm.c",
@@ -1062,11 +1066,15 @@ def gate4_arm64_cross_compile(repo: Path, work_dir: Path) -> None:
         repo / "userland/cam3ad/cam3ad_csl_shim.c",
         repo / "userland/cam3ad/cam3ad_spectra_exec.c",
         repo / "userland/cam3ad/cam3ad_swreg.c",
+        repo / "userland/cam3ad/cam3ad_udc_dehaze.c",
+        repo / "userland/cam3ad/cam3ad_stock_opencl_shim.c",
+        repo / "userland/cam3ad/cam3ad_mfnr_network.c",
+        repo / "userland/cam3ad/cam3ad_m3_m4_fusion.c",
         repo / "userland/cam3ad/bionic_elf.c",
         repo / "userland/cam3ad/bionic_shims.c",
     ]
     if all(s.is_file() for s in cam3ad_srcs):
-        cam3ad_bin = work_dir.parent / "cam3ad_10tu_arm64"
+        cam3ad_bin = work_dir / "cam3ad_15tu_arm64"
         link_cmd = [
             xnu_clang, "-arch", "arm64", "-miphoneos-version-min=17.0",
             "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
@@ -1075,18 +1083,29 @@ def gate4_arm64_cross_compile(repo: Path, work_dir: Path) -> None:
             link_cmd += ["-isysroot", str(ios_sdk)]
         link_cmd += [
             f"-I{repo / 'patches/xnu-12377/added/bsd/sys'}",
+            f"-I{repo / 'patches/xnu-12377/added/bsd/dev'}",
+            f"-I{repo / 'patches/xnu-12377/added/bsd'}",
             f"-I{repo / 'userland/cam3ad'}",
             f"-I{repo / 'userland'}",
             *(str(s) for s in cam3ad_srcs),
-            "-lm",
+            "-lm", "-lz", "-ldl", "-lpthread",
             "-o", str(cam3ad_bin),
         ]
         subprocess.run(link_cmd, env=env, check=True)
         codesign = shutil.which("codesign", path=env["PATH"])
         if codesign:
-            subprocess.run([codesign, "-f", "-s", "-", str(cam3ad_bin)], env=env, check=True)
+            ent = repo / "userland/cam3ad/cam3ad.entitlements"
+            sign_cmd = [codesign, "-f", "-s", "-"]
+            if ent.is_file():
+                sign_cmd += ["--entitlements", str(ent)]
+            sign_cmd.append(str(cam3ad_bin))
+            subprocess.run(sign_cmd, env=env, check=True)
             subprocess.run([codesign, "-v", str(cam3ad_bin)], env=env, check=True)
-        print(f"  [PASS] Unified 10-TU arm64 cam3ad linked & signed clean: {cam3ad_bin} ({cam3ad_bin.stat().st_size} B)")
+        otool = shutil.which("otool", path=env["PATH"])
+        if otool:
+            ot_out = subprocess.check_output([otool, "-L", str(cam3ad_bin)], env=env, text=True)
+            assert "PrivateFrameworks" not in ot_out, f"PrivateFrameworks leaked into cam3ad:\n{ot_out}"
+        print(f"  [PASS] Unified 15-TU arm64 cam3ad linked & signed clean: {cam3ad_bin} ({cam3ad_bin.stat().st_size} B)")
 
     # Production arm64e -Werror compile check for camera_isp_spectra.c & cam3ad_client.c
     for stem in ("camera_isp_spectra", "cam3ad_client"):

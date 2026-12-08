@@ -36,6 +36,15 @@
 #define CAM3AD_M2_FEATURE_FLAG_PATH "/private/var/tmp/redwood_m2_dynamic_cdm"
 /* Optional Slot B seq=69 converged 3A reference preset (--m2-ref-3a or CAM3AD_M2_REF_3A=1) */
 #define CAM3AD_M2_REF_3A_ENV        "CAM3AD_M2_REF_3A"
+/* Binary-verified Stock libcamxofehwl.so @ 0xbea48 / 0xc07f4 & libofestriping.so @ 0x43708 / 0x24660:
+ *   pSimInputFlags[+0x48] (uint32_t) = OFEStripingDumpMode passed directly into sl_v2_run_striping:
+ *     0 = SL_V2_DUMP_ALL (writes ~440 KB StripingDump_OFE_*_{Input,Output}.txt on EVERY shot!),
+ *     1 = SL_V2_DUMP_ON_ERROR (writes only when sl_v2_run_striping fails),
+ *     2 = SL_V2_DUMP_DISABLED (0 fopen / 0 fprintf / 0 disk writes on both success and error). */
+#define CAM3AD_OFE_SIM_FLAGS_STRIPING_DUMP_MODE_OFF 0x48u
+#define CAM3AD_OFE_STRIPING_DUMP_MODE_ALL           0u
+#define CAM3AD_OFE_STRIPING_DUMP_MODE_ON_ERROR      1u
+#define CAM3AD_OFE_STRIPING_DUMP_MODE_DISABLED      2u
 
 /* Fence descriptor shared by IPEInputPort.pFenceInfo (+0x10) and IPEOutputPort.pFenceInfo (+0x18)
  * -> [+0x08] = const int32_t* pFence.

@@ -740,6 +740,21 @@ cam3ad_m2_build_ofe_execute_in(const cam3ad_m2_scene_cfg_t *scene,
 	 * 0xe37dc..0xe37e4 (+0xa40 reconfigFlags == 1 REQUIRED to execute OFEPass::ReconfigIO on all 7 passes,
 	 * sl_v2_run_striping, CalculateClockBW @ 0xe4ad0, and per-pass IQModule::Execute @ 0xe5180!),
 	 * and unconditional ldr w9,[x8] @ 0x8c9b8..0x8c9bc (+0xc00 pManualControlData, >=0x6400 B)! */
+	/* Wave 22: Disable Stock libofestriping.so per-frame StripingDump_OFE_*.txt disk dump by default!
+	 * Zero-filled sim_flags[+0x48] == 0 means SL_V2_DUMP_ALL in libofestriping.so @ 0x43708, which
+	 * dumped 288 files / 112.5 MiB into /private/var/hakios/cam3a/. Setting 2u (SL_V2_DUMP_DISABLED)
+	 * eliminates all StripingDump fopen/fprintf I/O while keeping OFE striping output bit-identical.
+	 * Opt-in debug override: CAM3AD_ALLOW_STRIPING_DUMP=1 restores 0u (DUMP_ALL). */
+	{
+		const char *allow_dump = getenv("CAM3AD_ALLOW_STRIPING_DUMP");
+		uint32_t dump_mode = (allow_dump != NULL && allow_dump[0] == '1' && allow_dump[1] == '\0')
+		    ? CAM3AD_OFE_STRIPING_DUMP_MODE_ALL
+		    : CAM3AD_OFE_STRIPING_DUMP_MODE_DISABLED;
+		_Static_assert(sizeof(scratch->sim_flags) >= CAM3AD_OFE_SIM_FLAGS_STRIPING_DUMP_MODE_OFF + sizeof(uint32_t),
+		    "sim_flags too small for OFEStripingDumpMode @+0x48");
+		memcpy(scratch->sim_flags + CAM3AD_OFE_SIM_FLAGS_STRIPING_DUMP_MODE_OFF,
+		    &dump_mode, sizeof(dump_mode));
+	}
 	out->pSimInputFlags = scratch->sim_flags;
 	out->pTriggerMask = scratch->trigger_mask;
 	out->reconfigFlags = 1u;

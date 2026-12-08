@@ -4498,6 +4498,18 @@ main(int argc, char **argv)
 		return rc;
 	}
 
+	/* Wave 22: Reclaim historical Stock libofestriping.so StripingDump_*.txt files on daemon startup
+	 * (strict prefix+suffix+O_NOFOLLOW+S_ISREG only; never runs in --ping/--diag-json/selftest modes). */
+	{
+		uint32_t dump_rm = 0u;
+		uint64_t dump_bytes = 0ULL;
+		if (bionic_shim_cleanup_striping_dumps(lib_dir, &dump_rm, &dump_bytes) == 0 && dump_rm > 0u) {
+			fprintf(stderr, "cam3ad: cleaned %u legacy StripingDump_*.txt (%llu KB) from %s\n",
+			    dump_rm, (unsigned long long)(dump_bytes / 1024ULL), lib_dir);
+			fflush(stderr);
+		}
+	}
+
 	if (setup_pd_shm(st) != 0) {
 		return 3;
 	}
