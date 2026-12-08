@@ -98,6 +98,13 @@ extern bool redwood_adsp_rpmh_should_log_w21(bool done, uint32_t mode, const cha
 extern bool redwood_adsp_console_should_log_w22(bool quiet_mode, bool aloud, const char *line);
 extern bool redwood_adsp_battmgr_should_log_w22(unsigned round, bool good, bool state_changed, bool quiet_mode);
 extern bool hakios_dada_should_log_runtime_event_w22(uint32_t count, bool is_error);
+extern bool hakios_dada_dsp_can_bypass_idle_w23(uint32_t take, bool loud, bool amps_on,
+    uint32_t vmode, uint32_t mic_wants, uint32_t depop_mode, bool local_ready,
+    bool route_settled, uint32_t idle_silent_periods);
+extern uint32_t hakios_dada_mic_idle_wait_ms_w23(bool hw_up, bool panel_off);
+extern uint32_t hakios_dada_amp_watcher_sleep_ms_w23(bool amps_on, uint32_t vmode,
+    bool route_pending, uint32_t depop_wait_ticks, bool local_amp_allowed,
+    bool panel_off, bool feeder_parked);
 
 static void
 test_volte_ring_simulation(void)
@@ -557,6 +564,51 @@ test_wave22_adsp_daudio_quiet_replay(void)
 	printf("[PASS] Wave-22 ADSP/daudio COM6 quiet replay (21 routine->0, 29 faults+milestones->100%%, battmgr/daudio caps) verified\n");
 }
 
+static void
+test_wave23_audio_idle_power_and_dsp_bypass(void)
+{
+	/* 1. Wave-23 silent DSP/guard/ref idle bypass exhaustive safety matrix:
+	 *    depop_mode: 0=SILENT, 1=FADING_IN, 2=OPEN, 3=FADING_OUT */
+	/* Settled local OPEN & settled external SILENT after >=4 silent periods with amps OFF -> bypass allowed */
+	assert( hakios_dada_dsp_can_bypass_idle_w23(0u, false, false, 0u, 0u, 2u, true,  true, 4u));
+	assert( hakios_dada_dsp_can_bypass_idle_w23(0u, false, false, 0u, 0u, 2u, true,  true, 50u));
+	assert( hakios_dada_dsp_can_bypass_idle_w23(0u, false, false, 0u, 0u, 0u, false, true, 4u));
+
+	/* Every active / transition / voice / mic / decay guard strictly blocks bypass */
+	assert(!hakios_dada_dsp_can_bypass_idle_w23(1u, false, false, 0u, 0u, 2u, true,  true, 4u)); /* ring take > 0 */
+	assert(!hakios_dada_dsp_can_bypass_idle_w23(0u, true,  false, 0u, 0u, 2u, true,  true, 4u)); /* loud */
+	assert(!hakios_dada_dsp_can_bypass_idle_w23(0u, false, true,  0u, 0u, 2u, true,  true, 4u)); /* amps ON */
+	assert(!hakios_dada_dsp_can_bypass_idle_w23(0u, false, false, 1u, 0u, 2u, true,  true, 4u)); /* VoLTE speaker */
+	assert(!hakios_dada_dsp_can_bypass_idle_w23(0u, false, false, 2u, 0u, 2u, true,  true, 4u)); /* VoLTE earpiece */
+	assert(!hakios_dada_dsp_can_bypass_idle_w23(0u, false, false, 0u, 1u, 2u, true,  true, 4u)); /* mic/AEC active */
+	assert(!hakios_dada_dsp_can_bypass_idle_w23(0u, false, false, 0u, 0u, 2u, true,  false, 4u)); /* route pending */
+	assert(!hakios_dada_dsp_can_bypass_idle_w23(0u, false, false, 0u, 0u, 2u, true,  true, 3u)); /* < 80 ms decay */
+	assert(!hakios_dada_dsp_can_bypass_idle_w23(0u, false, false, 0u, 0u, 1u, true,  true, 4u)); /* FADING_IN */
+	assert(!hakios_dada_dsp_can_bypass_idle_w23(0u, false, false, 0u, 0u, 3u, true,  true, 4u)); /* FADING_OUT */
+	assert(!hakios_dada_dsp_can_bypass_idle_w23(0u, false, false, 0u, 0u, 0u, true,  true, 4u)); /* SILENT waiting fade-in */
+	assert(!hakios_dada_dsp_can_bypass_idle_w23(0u, false, false, 0u, 0u, 2u, false, true, 4u)); /* OPEN waiting fade-out */
+
+	/* 2. Wave-23 adaptive mic_ios_thread() idle sleep: 5s warm / 30s bright / 60s dark */
+	assert(hakios_dada_mic_idle_wait_ms_w23(true,  false) == 5000u);
+	assert(hakios_dada_mic_idle_wait_ms_w23(true,  true)  == 5000u);
+	assert(hakios_dada_mic_idle_wait_ms_w23(false, false) == 30000u);
+	assert(hakios_dada_mic_idle_wait_ms_w23(false, true)  == 60000u);
+
+	/* 3. Wave-23 deep-idle AW88261 watcher sleep: 2500 ms when parked dark/external, 0 regression when active */
+	assert(hakios_dada_amp_watcher_sleep_ms_w23(false, 0u, false, 0u, true,  true,  true)  == 2500u); /* dark parked */
+	assert(hakios_dada_amp_watcher_sleep_ms_w23(false, 0u, false, 0u, false, false, true)  == 2500u); /* BT/USB-C parked */
+	assert(hakios_dada_amp_watcher_sleep_ms_w23(false, 1u, false, 0u, false, false, true)  == 2500u); /* BT HFP parked */
+	assert(hakios_dada_amp_watcher_sleep_ms_w23(false, 0u, false, 0u, true,  true,  false) == 1000u); /* dark pre-park */
+	assert(hakios_dada_amp_watcher_sleep_ms_w23(false, 0u, false, 0u, false, false, false) == 1000u); /* ext pre-park */
+	assert(hakios_dada_amp_watcher_sleep_ms_w23(false, 0u, false, 0u, true,  false, true)  == 200u);  /* bright parked */
+	assert(hakios_dada_amp_watcher_sleep_ms_w23(true,  0u, false, 0u, true,  true,  true)  == 5u);    /* amps ON -> 5 ms */
+	assert(hakios_dada_amp_watcher_sleep_ms_w23(false, 1u, false, 0u, true,  true,  true)  == 5u);    /* VoLTE local -> 5 ms */
+	assert(hakios_dada_amp_watcher_sleep_ms_w23(false, 0u, true,  0u, false, true,  true)  == 5u);    /* route pending -> 5 ms */
+	assert(hakios_dada_amp_watcher_sleep_ms_w23(false, 0u, false, 1u, false, true,  true)  == 5u);    /* depop wait -> 5 ms */
+
+	printf("[PASS] Wave-23 silent DSP idle bypass (15 guards), mic 5s/30s/60s idle & watcher 2500ms deep-park verified\n");
+}
+
 int
 main(void)
 {
@@ -565,6 +617,7 @@ main(void)
 	test_adsp_link_wait_policy();
 	test_wave21_audio_adsp_and_rpmh();
 	test_wave22_adsp_daudio_quiet_replay();
+	test_wave23_audio_idle_power_and_dsp_bypass();
 	printf("ALL_DAUDIO_ADSP_IDLE_TESTS_PASS\n");
 	return 0;
 }
@@ -1068,6 +1121,9 @@ def check_pure_lf_and_invariants() -> None:
         "hakios_dada_underrun_recover_fadein(",
         "hakios_dada_mic_idle_wait_ms(",
         "hakios_dada_should_log_runtime_event_w22(",
+        "hakios_dada_dsp_can_bypass_idle_w23(",
+        "hakios_dada_mic_idle_wait_ms_w23(",
+        "hakios_dada_amp_watcher_sleep_ms_w23(",
         "ADSP audio graphs ready (48 kHz stereo;",
         "AW88261 amplifiers ON",
     ):

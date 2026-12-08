@@ -1287,6 +1287,80 @@ hakios_dada_should_log_runtime_event_w22(uint32_t count, bool is_error)
 	return is_error || count < 1u;
 }
 
+/*
+ * Wave-23 pure fixed-point (FP_ARITH=0) idle silent DSP/guard/ref bypass gate:
+ * Skips redundant 5-band Q30 biquad EQ + DRC + guard + ref_ring processing on pure-zero
+ * DMA periods during pre-park silence (amps OFF, normal media mode, zero mic/AEC capture,
+ * settled de-pop state, and >=4 consecutive silent periods = 80 ms decay after amp shutdown).
+ * Preserves 100% of VoLTE DTX, active mic/AEC reference timestamps, and 10 ms de-pop ramps.
+ */
+#define HAKIOS_DSP_IDLE_BYPASS_PERIODS  4u
+
+bool hakios_dada_dsp_can_bypass_idle_w23(uint32_t take, bool loud, bool amps_on,
+    uint32_t vmode, uint32_t mic_wants, uint32_t depop_mode, bool local_ready,
+    bool route_settled, uint32_t idle_silent_periods);
+
+bool
+hakios_dada_dsp_can_bypass_idle_w23(uint32_t take, bool loud, bool amps_on,
+    uint32_t vmode, uint32_t mic_wants, uint32_t depop_mode, bool local_ready,
+    bool route_settled, uint32_t idle_silent_periods)
+{
+	if (take != 0u || loud || amps_on || vmode != REDWOOD_AUDIO_VOICE_NORMAL ||
+	    mic_wants != 0u || !route_settled ||
+	    idle_silent_periods < HAKIOS_DSP_IDLE_BYPASS_PERIODS) {
+		return false;
+	}
+	if (local_ready) {
+		return depop_mode == REDWOOD_DEPOP_OPEN;
+	}
+	return depop_mode == REDWOOD_DEPOP_SILENT;
+}
+
+/*
+ * Wave-23 adaptive idle sleep for mic_ios_thread() (FP_ARITH=0):
+ *   - hw_up == true (WCD9395 capture warm-held via dadamic_keep): 5000 ms (matches legacy).
+ *   - hw_up == false && !panel_off (bright idle, mic closed): 30000 ms (-83% idle wakes).
+ *   - hw_up == false && panel_off  (dark screen, mic closed): 60000 ms (-91.7% dark wakes).
+ * Every open("/dev/redwood-mic") immediately wakes via wakeup(&mic_ios_wants) (<1 ms latency).
+ */
+uint32_t hakios_dada_mic_idle_wait_ms_w23(bool hw_up, bool panel_off);
+
+uint32_t
+hakios_dada_mic_idle_wait_ms_w23(bool hw_up, bool panel_off)
+{
+	if (hw_up) {
+		return MIC_IDLE_WAIT_MS;
+	}
+	return panel_off ? 60000u : 30000u;
+}
+
+/*
+ * Wave-23 deep-idle adaptive sleep for nx_amp_watcher_thread() (FP_ARITH=0):
+ * Preserves hakios_dada_amp_watcher_sleep_ms_ex() whenever active or feeder is running,
+ * and extends sleep to 2500 ms (0.4 Hz, -60% vs 1000 ms) once AW88261 amps are OFF and
+ * either external route owns audio or screen is dark with feeder parked (instant <1 ms
+ * wakeup via amp_watcher_kick() on any audio write or route/volume/mode change).
+ */
+uint32_t hakios_dada_amp_watcher_sleep_ms_w23(bool amps_on, uint32_t vmode,
+    bool route_pending, uint32_t depop_wait_ticks, bool local_amp_allowed,
+    bool panel_off, bool feeder_parked);
+
+uint32_t
+hakios_dada_amp_watcher_sleep_ms_w23(bool amps_on, uint32_t vmode,
+    bool route_pending, uint32_t depop_wait_ticks, bool local_amp_allowed,
+    bool panel_off, bool feeder_parked)
+{
+	if (route_pending || depop_wait_ticks != 0u) {
+		return AMP_WATCH_ACTIVE_MS;
+	}
+	if (!amps_on && feeder_parked &&
+	    (!local_amp_allowed || (panel_off && vmode == REDWOOD_AUDIO_VOICE_NORMAL))) {
+		return 2500u;
+	}
+	return hakios_dada_amp_watcher_sleep_ms_ex(amps_on, vmode, route_pending,
+	    depop_wait_ticks, local_amp_allowed, panel_off);
+}
+
 #ifndef HAKIOS_DAUDIO_HOST_TEST
 
 /* ---- Pure v58-w7 NX789J audio cmdline-diet default helpers (host-testable, FP_ARITH=0) ------- */
@@ -2104,6 +2178,8 @@ static bool
 fill_period(uint32_t slot)
 {
 	static bool ring_had_underrun;
+	static uint32_t idle_silent_periods;
+	static bool dsp_idle_bypassed;
 	volatile int16_t *out = (volatile int16_t *)(buffer + slot * PERIOD_BYTES);
 	uint32_t take = 0, trim_delta = 0;
 	bool loud = false;
@@ -2170,8 +2246,10 @@ fill_period(uint32_t slot)
 		struct hakios_dada_voice_params vp_cur;
 		uint32_t hw_route = __atomic_load_n(&nx_hw_active_route, __ATOMIC_ACQUIRE);
 		bool amps_now = __atomic_load_n(&nx_amps_active, __ATOMIC_ACQUIRE) != 0u;
+		uint32_t mic_wants_now = __atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE);
 		uint32_t want_key, active_route_id = REDWOOD_AUDIO_ROUTE_SPEAKER, active_vmode = REDWOOD_AUDIO_VOICE_NORMAL;
 		bool local_ready;
+		bool route_settled;
 		bool route_switched;
 
 		hakios_dada_voice_params_for(vmode, &vp_cur);
@@ -2179,6 +2257,33 @@ fill_period(uint32_t slot)
 		    rp.speaker_hw_route, hw_route, amps_now, vp_cur.hold_amps_on_dtx);
 		want_key = hakios_dada_depop_route_key(rp.route, vmode);
 		redwood_depop_request_route(&spk_depop, want_key, local_ready);
+		route_settled = !spk_depop.pending_switch &&
+		    spk_depop.active_route == want_key && spk_depop.target_route == want_key;
+		if (take == 0u && !loud && !amps_now) {
+			if (idle_silent_periods < HAKIOS_DSP_IDLE_BYPASS_PERIODS) {
+				idle_silent_periods++;
+			}
+		} else {
+			idle_silent_periods = 0u;
+		}
+		if (hakios_dada_dsp_can_bypass_idle_w23(take, loud, amps_now, vmode, mic_wants_now,
+		    spk_depop.mode, local_ready, route_settled, idle_silent_periods)) {
+			volatile uint64_t *out64 = (volatile uint64_t *)(uintptr_t)out;
+
+			if (!dsp_idle_bypassed) {
+				redwood_speaker_dsp_clear_history(&spk_dsp);
+				redwood_voice_dl_clear_history(&voice_dl);
+				ref_ring_clear();
+				dsp_idle_bypassed = true;
+			}
+			__atomic_store_n(&spk_depop_silent, redwood_depop_is_silent(&spk_depop) ? 1u : 0u,
+			    __ATOMIC_RELEASE);
+			for (uint32_t i = 0u; i < PERIOD_BYTES / 8u; i++) {
+				out64[i] = 0ULL;
+			}
+			return false;
+		}
+		dsp_idle_bypassed = false;
 		hakios_dada_depop_decode_key(spk_depop.active_route, &active_route_id, &active_vmode);
 		hakios_dada_audio_plan_route(active_route_id, active_vmode, &active_rp);
 		if (!active_rp.local_amp_allowed && redwood_depop_is_silent(&spk_depop)) {
@@ -2510,8 +2615,9 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 		    __atomic_load_n(&done_bad, __ATOMIC_RELAXED), last_bad_status, true, amps_on);
 		route_pending = (route_key != failed_route_key && rp.speaker_hw_route != cur_route && !given_up);
 		bool panel_off = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
-		sleep_ms = hakios_dada_amp_watcher_sleep_ms_ex(amps_on, vmode, route_pending,
-		    depop_wait_ticks, rp.local_amp_allowed, panel_off);
+		bool f_parked = __atomic_load_n(&feeder_parked, __ATOMIC_ACQUIRE) != 0u;
+		sleep_ms = hakios_dada_amp_watcher_sleep_ms_w23(amps_on, vmode, route_pending,
+		    depop_wait_ticks, rp.local_amp_allowed, panel_off, f_parked);
 		assert_wait_timeout((event_t)&amp_watch_event, THREAD_INTERRUPTIBLE, sleep_ms, NSEC_PER_MSEC);
 		if (nx_watcher_stop || __atomic_load_n(&amp_watch_gen, __ATOMIC_ACQUIRE) != watch_gen) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
@@ -4184,8 +4290,10 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 		uint32_t period_bytes, sample_align;
 
 		while (!__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing) {
+			bool p_off = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+			uint32_t idle_ms = hakios_dada_mic_idle_wait_ms_w23(up, p_off);
 			(void)tsleep((void *)(uintptr_t)&mic_ios_wants, PZERO, "micwait",
-			    MAX(1, (int)(hakios_dada_mic_idle_wait_ms() * (uint32_t)hz / 1000u)));
+			    MAX(1, (int)((uint64_t)idle_ms * (uint64_t)(uint32_t)hz / 1000ULL)));
 		}
 		if (mic_quiescing) {
 			break;
