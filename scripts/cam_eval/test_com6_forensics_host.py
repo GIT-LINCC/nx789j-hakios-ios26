@@ -23,6 +23,7 @@ if str(THIS_DIR) not in sys.path:
 import com6_forensics as c6f  # noqa: E402
 import eval_iq as eiq  # noqa: E402
 import fleet_dashboard as fd  # noqa: E402
+import run_stock_parity_5stage as sp5  # noqa: E402
 import verify_cam_live as vcl  # noqa: E402
 import verify_cam_m3_udc_live as m3u  # noqa: E402
 import wave_compare_live as wcl  # noqa: E402
@@ -688,10 +689,12 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
         self.assertEqual(n_m3u["key"], "cam_m3_udc")
         self.assertTrue(n_m3u["readonly"])
 
-        # 2) Pure LF (zero CR bytes) across all Wave 43/44/45 files
+        # 2) Pure LF (zero CR bytes) across all Wave 43/44/45/49 files
         for fname in (
             "com6_forensics.py",
+            "verify_cam_live.py",
             "verify_cam_m3_udc_live.py",
+            "run_stock_parity_5stage.py",
             "wave_compare_live.py",
             "fleet_dashboard.py",
             "eval_iq.py",
@@ -1917,6 +1920,274 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             self.assertEqual(tr["rows"][-1]["redwood_metal_label"], "RedwoodMetal_gpu29 (G29-v58)")
             self.assertTrue(tr["rows"][-1]["redwood_metal_gpu29"])
             self.assertIn("<svg ", wcl.render_wave_trend_html(tr))
+
+    def test_28_wave49_com6_sysctls_file_live_zero_na_6_new_gates_and_verify_cam_vcm_sync(self) -> None:
+        # 1) CLI --offline-fixture wave49-all -> PASS with 8/8 fail-closed negative guards CAUGHT
+        r_fx = subprocess.run(
+            [sys.executable, str(THIS_DIR / "com6_forensics.py"), "--offline-fixture", "wave49-all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_fx.returncode, 0, r_fx.stdout + r_fx.stderr)
+        fx = json.loads(r_fx.stdout)
+        self.assertEqual(fx["verdict"], "PASS")
+        self.assertTrue(fx["overall_pass"])
+        self.assertEqual(len(fx["negative_guards"]), 8)
+        self.assertEqual(set(fx["negative_guards"].values()), {"CAUGHT"})
+
+        # 2) CLI --sysctls-file (raw sysctl text + optional --accept-json merge) -> 10/10 evaluated, ZERO N/A!
+        clean_log = (
+            c6f._make_offline_healthy_com6_log()
+            + "4+G28-v58+G29-v58+G30-v58 + m2v 87a869f7+0001..0014+0096\n"
+        )
+        sysc_txt = c6f._make_offline_wave49_sysctls_text(active_cam=True)
+        with tempfile.TemporaryDirectory(prefix="test_w49_sysc_") as td:
+            tdp = pathlib.Path(td)
+            p_log = tdp / "boot_w24.log"
+            p_sc = tdp / "sysctls_w24.txt"
+            j_out, m_out, h_out = tdp / "w49.json", tdp / "w49.md", tdp / "w49.html"
+            p_log.write_text(clean_log, encoding="utf-8", newline="\n")
+            p_sc.write_text(sysc_txt, encoding="utf-8", newline="\n")
+
+            r_cli = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "com6_forensics.py"),
+                    "--com6-log", str(p_log), "--sysctls-file", str(p_sc),
+                    "--strict-p1", "--json-out", str(j_out), "--md-out", str(m_out), "--html-out", str(h_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_cli.returncode, 0, r_cli.stdout + r_cli.stderr)
+            rep = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertTrue(rep["runtime_gate_summary"]["zero_na"])
+            self.assertEqual(rep["runtime_gate_summary"]["na"], 0)
+            self.assertEqual(rep["runtime_gate_summary"]["evaluated"], 10)
+            self.assertTrue(rep["boot_confirmations"]["redwood_metal_gpu30"])
+            self.assertEqual(rep["boot_confirmations"]["redwood_metal_label"], "RedwoodMetal_gpu30 (G30-v58)")
+            self.assertEqual(rep["boot_confirmations"]["cam_ois_sysctl_value"], 1)
+            md = m_out.read_text(encoding="utf-8")
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertIn("N/A=`0`", md)
+            self.assertIn("Iris VPU v3.5", md)
+            self.assertIn("MiniMAC Policy", ht)
+            self.assertEqual(md.count("\r"), 0)
+            self.assertEqual(ht.count("\r"), 0)
+            self.assertNotIn("<script", ht.lower())
+            self.assertNotIn("http://", ht.lower())
+            self.assertNotIn("https://", ht.lower())
+
+            # Negative CLI: Iris faults=1 in --sysctls-file -> exit 2 even WITHOUT --strict-p1 (P0 fail-closed)
+            p_sc_ir = tdp / "sysctls_iris_fault.txt"
+            p_sc_ir.write_text(sysc_txt.replace("faults=0", "faults=1"), encoding="utf-8", newline="\n")
+            r_ir = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "com6_forensics.py"),
+                    "--com6-log", str(p_log), "--sysctls-file", str(p_sc_ir),
+                    "--json", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ir.returncode, 2, r_ir.stdout + r_ir.stderr)
+            jir = json.loads(r_ir.stdout)
+            self.assertIn("IRIS_VPU_HW_FAULT", jir["safety_breaches"])
+
+            # Negative CLI: USB tx_err=4 & MiniMAC img4_cons_deny=0 under flood -> exit 2 under --strict-p1
+            p_sc_bad = tdp / "sysctls_bad.txt"
+            p_sc_bad.write_text(
+                sysc_txt.replace("tx_err=0", "tx_err=4").replace("img4_cons_deny=335", "img4_cons_deny=0").replace("vcm_sync=1", "vcm_sync=0"),
+                encoding="utf-8", newline="\n",
+            )
+            p_log_fl = tdp / "flood.log"
+            p_log_fl.write_text(
+                clean_log
+                + ("mobileassetd: AppleImage4 [DEBUG] queried property: iuob\n" * 60)
+                + "gpu2-metal[backboardd 25]: problem: native-metal: newLibraryWithSource: program_source:1:1: fatal error: shader fault\n",
+                encoding="utf-8", newline="\n",
+            )
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "com6_forensics.py"),
+                    "--com6-log", str(p_log_fl), "--sysctls-file", str(p_sc_bad),
+                    "--strict-p1", "--json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+            jbad = json.loads(r_bad.stdout)
+            for code in (
+                "P1_CAMERA_OIS_VCM_SYNC",
+                "P1_MINIMAC_IMG4_CONS_DENY_INACTIVE",
+                "P1_USB_CDC_TX_ERR",
+                "P1_GPU2_METAL_FATAL_ERROR",
+            ):
+                self.assertIn(code, jbad["strict_p1_blockers"], f"missing {code}")
+
+        # 3) verify_cam_live & verify_cam_m3_udc_live Wave 19 ois_probe / ois_st / vcm_sync parsing & fail-closed checks
+        act_st = (
+            "dev=nx789j mode=0 state=running live=1 live_on=1 live_sensor=0 live_frames=512 "
+            "s0=512 s1=0 s2=0 s3=0 vcm_ok=1 vcm_pos=510 ois_mode=1 pd_en=1 pd_frames=500 pd_err=0 "
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=4 active=1 camcc=1/1 q=0 "
+            "exp_delay=2 exp_w=64 exp_p=62 ois_en=1 ois_err=0 ois_fault=0 ois_probe=1 ois_st=active vcm_sync=1\n"
+        )
+        idl_unprobed = (
+            "dev=nx789j mode=0 state=idle live=1 live_on=0 live_sensor=0 live_frames=0 "
+            "s0=0 s1=0 s2=0 s3=0 vcm_ok=0 vcm_pos=0 ois_mode=0 pd_en=0 pd_frames=0 pd_err=0 "
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0 "
+            "exp_delay=2 exp_w=0 exp_p=0 ois_en=1 ois_err=0 ois_fault=0 ois_probe=0 ois_st=unprobed vcm_sync=0\n"
+        )
+        ping_ok = "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=1 f3a=100 fpd=100\n"
+        ping_idle = "CAM3AD_PING_OK status=0 libs=1 awb=0 aec=0 pdlib=0 sessions=0 f3a=0 fpd=0\n"
+        ps_ok = "root 13 0.0 0.5 0 0 ?? Ss 00:00 0:00 /redwood/bin/cam3ad\nmobile 40 0.0 0.5 0 0 ?? Ss 00:00 0:00 /usr/libexec/cameracaptured\n"
+        self.assertEqual(vcl.verify_camera_live(ping_ok, act_st, ps_ok)["verdict"], "PASS")
+        self.assertEqual(vcl.verify_camera_live(ping_idle, idl_unprobed, ps_ok, expect_profile="boot-idle")["verdict"], "PASS")
+        self.assertEqual(vcl.verify_camera_live(ping_ok, act_st.replace("vcm_sync=1", "vcm_sync=0"), ps_ok)["verdict"], "FAIL")
+        self.assertEqual(vcl.verify_camera_live(ping_ok, act_st.replace("ois_st=active", "ois_st=fault"), ps_ok)["verdict"], "FAIL")
+
+        m3fx = m3u._make_offline_m3_udc_fixture()
+        self.assertEqual(m3u.parse_cam_stats_extended(m3fx["active_cam_stats"])["vcm_sync"], 1)
+        self.assertEqual(m3u.parse_cam_stats_extended(m3fx["active_cam_stats"])["ois_st"], "active")
+        self.assertFalse(
+            m3u.verify_cam_m3_udc_chain(
+                m3fx["active_cam_stats"].replace("vcm_sync=1", "vcm_sync=0"),
+                m3fx["idle_cam_stats"],
+                m3fx["cam3ad_log"],
+                cam_ois_active=m3fx["cam_ois_active"],
+            )["overall_pass"]
+        )
+        self.assertFalse(
+            m3u.verify_cam_m3_udc_chain(
+                m3fx["active_cam_stats"],
+                m3fx["idle_cam_stats"].replace("ois_st=standby", "ois_st=fault"),
+                m3fx["cam3ad_log"],
+                cam_ois_active=m3fx["cam_ois_active"],
+            )["overall_pass"]
+        )
+
+        # 4) Real-silicon v58-wave24-diag-usb23e COM6 log audit (with portable headless xiaoxin fallback, 0 skips)
+        w24_log = pathlib.Path(
+            r"L:\hakios-artifacts\nx789j\perf\t155-full-platform-v58-wave24-diag-usb23e\com6_diag_usb23e_20261208-195427.log"
+        )
+        if w24_log.is_file():
+            r24 = c6f.analyze_com6_file(w24_log, strict_p1=True, runtime_telemetry=c6f.parse_sysctls_text(sysc_txt))
+            self.assertEqual((r24["verdict"], r24["p0_count"], r24["p1_count"]), ("PASS", 0, 0))
+            self.assertEqual(r24["lines_scanned"], 5915)
+            self.assertTrue(r24["runtime_gate_summary"]["zero_na"])
+            self.assertTrue(r24["boot_confirmations"]["redwood_metal_gpu30"])
+            self.assertEqual(r24["boot_confirmations"]["redwood_metal_label"], "RedwoodMetal_gpu30 (G30-v58)")
+            self.assertEqual(r24["cold_boot_waterfall"]["subsystems_detected"], 15)
+            g2 = r24["runtime_anomaly_gates"]["gpu2_metal_fatal"]
+            self.assertEqual((g2["total_fatal"], g2["known_ci_header_fatal"], g2["unexpected_fatal"]), (1, 1, 0))
+            self.assertEqual(g2["status"], "WARN_KNOWN")
+            self.assertEqual(g2["events"][0]["process"], "SBRendererService")
+            r24_sg2 = c6f.analyze_com6_file(w24_log, strict_p1=True, strict_gpu2_metal=True)
+            self.assertEqual(r24_sg2["verdict"], "FAIL")
+            self.assertIn("P1_GPU2_METAL_FATAL_ERROR", r24_sg2["strict_p1_blockers"])
+        else:
+            sim24 = (
+                clean_log
+                + "gpu2-metal[SBRendererService 220]: problem: native-metal: newLibraryWithSource: program_source:420:10: fatal error: 'CIKernelMetalLib.h' file not found\n"
+            )
+            r24 = c6f.analyze_com6_text(sim24, strict_p1=True, runtime_telemetry=c6f.parse_sysctls_text(sysc_txt))
+            self.assertEqual(r24["verdict"], "PASS")
+            self.assertTrue(r24["runtime_gate_summary"]["zero_na"])
+            self.assertEqual(r24["runtime_anomaly_gates"]["gpu2_metal_fatal"]["status"], "WARN_KNOWN")
+            r24_sg2 = c6f.analyze_com6_text(sim24, strict_p1=True, strict_gpu2_metal=True)
+            self.assertEqual(r24_sg2["verdict"], "FAIL")
+            self.assertIn("P1_GPU2_METAL_FATAL_ERROR", r24_sg2["strict_p1_blockers"])
+
+    def test_29_wave49_run_stock_parity_5stage_paired_evaluator_and_fail_closed_guards(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_w49_sp5_") as td:
+            tdp = pathlib.Path(td)
+            j_out, m_out, h_out = tdp / "sp5.json", tdp / "sp5.md", tdp / "sp5.html"
+            # 1) CLI --offline-fixture all -> PASS, 3 scenes, 12/12 negative guards CAUGHT, pure LF, XSS-safe, zero CDN
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"),
+                    "--offline-fixture", "all",
+                    "--title", "Wave 49 <script>p5()</script>",
+                    "--json-out", str(j_out), "--md-out", str(m_out), "--html-out", str(h_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            obj = json.loads(r.stdout)
+            self.assertEqual(obj["schema"], sp5.STOCK_PARITY_5STAGE_SCHEMA)
+            self.assertTrue(obj["readonly"])
+            self.assertFalse(obj["lun5_touched"])
+            self.assertTrue(obj["zero_pii_ok"])
+            self.assertEqual(obj["verdict"], "PASS")
+            self.assertTrue(obj["overall_pass"])
+            self.assertTrue(obj["stock_so_enforced"])
+            self.assertEqual(len(obj["scenarios"]), 3)
+            self.assertEqual(len(obj["negative_guards"]), 12)
+            self.assertEqual(set(obj["negative_guards"].values()), {"CAUGHT"})
+            for sc in obj["positive_suite"]["scenes"]:
+                self.assertEqual(sc["pixel_source"], "paired_rgb")
+                hv = sc["hard_metrics"]["values"]
+                self.assertGreaterEqual(hv["ssim"], 0.92)
+                self.assertLess(hv["delta_e00_max"], 2.5)
+                self.assertLess(hv["white_text_clip_diff_pct"], 0.5)
+                self.assertGreaterEqual(hv["stroke_contrast_ratio"], 0.90)
+                self.assertGreaterEqual(hv["sharpness_ratio"], 0.90)
+                self.assertLessEqual(hv["sharpness_ratio"], 1.10)
+                self.assertLessEqual(hv["dark_noise_ratio"], 1.15)
+                self.assertLess(hv["cam3ad_peak_rss_mb"], 368.0)
+
+            for fp in (j_out, m_out, h_out):
+                raw = fp.read_bytes()
+                self.assertEqual(raw.count(b"\r"), 0, f"CR found in {fp.name}")
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("<script>p5()</script>", ht)
+            self.assertIn("&lt;script&gt;p5()&lt;/script&gt;", ht)
+            self.assertNotIn("http://", ht.lower())
+            self.assertNotIn("https://", ht.lower())
+
+            # 2) Paired --android-scene / --ios-scene directory CLI + --manifest CLI + --fail-on-regression exit 2
+            clean_sc = sp5._make_clean_paired_scene("dark_text_cli_pair")
+            a_dir = tdp / "android_root" / "dark_text_cli_pair"
+            i_dir = tdp / "ios_root" / "dark_text_cli_pair"
+            a_dir.mkdir(parents=True)
+            i_dir.mkdir(parents=True)
+            (a_dir / "stage_params.json").write_text(json.dumps(clean_sc["android"]) + "\n", encoding="utf-8", newline="\n")
+            ios_params = dict(clean_sc["ios"])
+            cam_log = ios_params.pop("cam3ad_log")
+            cam_st = ios_params.pop("cam_stats")
+            (i_dir / "stage_params.json").write_text(json.dumps(ios_params) + "\n", encoding="utf-8", newline="\n")
+            (i_dir / "cam3ad.log").write_text(cam_log, encoding="utf-8", newline="\n")
+            (i_dir / "cam_stats.txt").write_text(cam_st, encoding="utf-8", newline="\n")
+
+            r_dir = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"),
+                    "--android-root", str(tdp / "android_root"),
+                    "--ios-root", str(tdp / "ios_root"),
+                    "--require-ois", "--json", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_dir.returncode, 0, r_dir.stdout + r_dir.stderr)
+            jdir = json.loads(r_dir.stdout)
+            self.assertEqual((jdir["verdict"], jdir["scenes_passed"], jdir["scenes_total"]), ("PASS", 1, 1))
+
+            # Inject USED_STOCK_SO=0 in manifest -> MUST exit 2 with STOCK_SO_BYPASS_VIOLATION
+            bad_sc = json.loads(json.dumps(clean_sc))
+            bad_sc["ios"]["stage3"]["used_stock_so"] = 0
+            bad_sc["ios"]["stage3"]["resp_flags"] = 0x70
+            bad_sc["ios"]["cam3ad_log"] = bad_sc["ios"]["cam3ad_log"].replace("stock_so=1", "stock_so=0").replace("flags=0x68", "flags=0x70")
+            p_man = tdp / "bad_manifest.json"
+            p_man.write_text(json.dumps({"scenes": [bad_sc]}) + "\n", encoding="utf-8", newline="\n")
+            r_fail = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"),
+                    "--manifest", str(p_man), "--json", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_fail.returncode, 2, r_fail.stdout + r_fail.stderr)
+            jf = json.loads(r_fail.stdout)
+            self.assertEqual(jf["verdict"], "FAIL")
+            self.assertFalse(jf["stock_so_enforced"])
+            self.assertIn("STOCK_SO_BYPASS_VIOLATION", jf["safety_breaches"])
 
 
 if __name__ == "__main__":

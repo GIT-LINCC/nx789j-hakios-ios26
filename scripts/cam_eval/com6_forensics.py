@@ -24,9 +24,9 @@ Directly audits real-silicon `com6_*.log` captures for every post-flash trial (`
       * `mpss-m1` READY ms + `ZERO LUN5 writes` + `HakiosBaseband` services + `dwifi` PCIe L1SS/ASPM
 
 Modes:
-  --com6-log PATH [--json-out PATH] [--md-out PATH] [--html-out PATH] [--strict-p1] [--fail-on-regression]
+  --com6-log PATH [--sysctls-file PATH] [--accept-json PATH] [--json-out PATH] [--md-out PATH] [--html-out PATH] [--strict-p1] [--strict-gpu2-metal] [--fail-on-regression]
   --serial-log PATH [...]   (alias for --com6-log)
-  --offline-fixture all
+  --offline-fixture <all|wave49-all>
 """
 
 from __future__ import annotations
@@ -60,6 +60,10 @@ SENSOR_ACCEL_RATE_MAX_HZ = 50.0
 SENSOR_ACCEL_TARGET_HZ_REF = 20
 DEFAULT_LAUNCHD_FAILED_LOOKUP_BUDGET = 400
 DEFAULT_TOP_NOISE_PREFIX_BUDGET = 400
+
+# Wave 49 Live Sysctl & Telemetry Gate Constants
+VALID_CAM_OIS_STATES = ("unprobed", "active", "standby", "disabled", "fault")
+MINIMAC_MOBILEASSETD_FLOOD_THRESHOLD = 50
 
 # ---------------------------------------------------------------------------
 # P0 Hard Gate Regexes (exact real-silicon XNU/launchd/hakios formats)
@@ -202,6 +206,25 @@ SENSOR_RERR_RE = re.compile(r"\brerr=(\d+)(?:\(([^)]+)\))?")
 PMAP_STARTUP_US_RE = re.compile(r"pmap_startup\(\)\s+init/release time:\s*(\d+)\s*microsec")
 DWIFI_WAIT_MS_RE = re.compile(r"dwifi:\s*the modem is up:.*?waited=(\d+)ms", re.IGNORECASE)
 DWIFI_LINK_MS_RE = re.compile(r"dwifi:\s*the link IS UP after\s+(\d+)\s*ms", re.IGNORECASE)
+
+# Wave 49: Live sysctl telemetry (cam vcm_sync/ois_st, iris, minimac, usb) & gpu2-metal fatal error
+CAM_OIS_PROBE_RE = re.compile(r"\bois_probe=(\d+)\b")
+CAM_OIS_ST_RE = re.compile(r"\bois_st=([A-Za-z0-9_.\-]+)\b")
+CAM_VCM_SYNC_RE = re.compile(r"\bvcm_sync=(\d+)\b")
+CAM_LIVE_ON_RE = re.compile(r"\blive_on=(\d+)\b")
+CAM_OIS_ERR_RE = re.compile(r"\bois_err=(\d+)\b")
+CAM_OIS_FAULT_VAL_RE = re.compile(r"\bois_fault=(\d+)\b")
+GPU2_METAL_FATAL_RE = re.compile(
+    r"gpu2-metal\[([^\]]+)\]:\s*problem:\s*([^\r\n]*\bfatal\s+error:[^\r\n]*)",
+    re.IGNORECASE,
+)
+KNOWN_GPU2_METAL_CIKERNEL_RE = re.compile(
+    r"SBRendererService\s+\d+[^\r\n]*?CIKernelMetalLib\.h",
+    re.IGNORECASE,
+)
+MOBILEASSETD_IMG4_LINE_RE = re.compile(r"\bmobileassetd\b[^\r\n]*\bAppleImage4\b", re.IGNORECASE)
+SYSCTL_LINE_RE = re.compile(r"^\s*((?:hw|kern|machdep|vm|net|vfs|debug|security)\.[A-Za-z0-9_.\-]+)\s*(?::|=)\s*(.*)$")
+SYSCTL_META_KV_RE = re.compile(r"^\s*(uptime_s|sensor_window_s|accel_window_s|striping_dump_files|striping_dump_kb)\s*(?::|=)\s*(\d+(?:\.\d+)?)\s*$", re.IGNORECASE)
 
 # Zero-PII redaction regexes for displayed excerpts
 _PII_ECID_RE = re.compile(r"\b(ECID:\s*)[0-9A-Fa-f]{8,}\b")
@@ -423,6 +446,10 @@ def detect_redwood_metal_version(log_text: str) -> Dict[str, Any]:
         (gpu_gen is not None and gpu_gen >= 29)
         or (max_g_tag is not None and max_g_tag.upper().startswith("G29-"))
     )
+    is_gpu30 = bool(
+        (gpu_gen is not None and gpu_gen >= 30)
+        or (max_g_tag is not None and max_g_tag.upper().startswith("G30-"))
+    )
     label: Optional[str] = None
     if gpu_gen is not None and max_g_tag:
         label = f"RedwoodMetal_gpu{gpu_gen} ({max_g_tag})"
@@ -437,6 +464,7 @@ def detect_redwood_metal_version(log_text: str) -> Dict[str, Any]:
         "latest_tag": max_g_tag,
         "label": label,
         "is_gpu29": is_gpu29,
+        "is_gpu30": is_gpu30,
         "tags_count": len(tags_seen),
         "m2v_rev": m2v_rev,
         "line": first_line,
@@ -594,14 +622,125 @@ def extract_cold_boot_waterfall(log_text: str) -> Dict[str, Any]:
     }
 
 
+def _parse_int_kv_map(text: str) -> Dict[str, int]:
+    """Extract `key=int` pairs from a single sysctl telemetry string (non-mutating)."""
+    out: Dict[str, int] = {}
+    for m in re.finditer(r"\b([A-Za-z0-9_]+)=(-?\d+)\b", text or ""):
+        try:
+            out[m.group(1)] = int(m.group(2), 10)
+        except ValueError:
+            pass
+    return out
+
+
+def parse_sysctls_text(raw: str) -> Dict[str, Any]:
+    """Parse raw `sysctl hw.nx789j_*` / `sysctl -a` capture text (or JSON dict) into `runtime_telemetry`.
+
+    Supports:
+      - `hw.nx789j_*: value` and `hw.nx789j_* = value` lines (strips optional `hot.py` `[exit=N]` banners)
+      - Optional metadata lines: `uptime_s: N`, `striping_dump_files: N`, `striping_dump_kb: N`, or `uptime` (`up X mins`)
+      - JSON files containing `{"sysctls": {...}}` or flat `{"hw.nx789j_*": "..."}`
+    """
+    txt = (raw or "").strip()
+    if not txt:
+        return {"sysctls": {}, "source_format": "empty"}
+
+    if txt.startswith("{"):
+        try:
+            obj = json.loads(txt)
+            if isinstance(obj, dict):
+                if isinstance(obj.get("sysctls"), dict):
+                    res = dict(obj)
+                    res["sysctls"] = dict(obj["sysctls"])
+                    res.setdefault("source_format", "json_telemetry")
+                    return res
+                sysc = {str(k): v for k, v in obj.items() if str(k).startswith(("hw.", "kern.", "machdep.", "vm.", "net.", "vfs.", "debug.", "security."))}
+                res = {"sysctls": sysc, "source_format": "json_sysctls"}
+                for mk in ("uptime_s", "sensor_window_s", "accel_window_s", "striping_dump_files", "striping_dump_kb"):
+                    if obj.get(mk) is not None:
+                        res[mk] = obj[mk]
+                return res
+        except Exception:
+            pass
+
+    sysctls: Dict[str, str] = {}
+    meta: Dict[str, Any] = {"sysctls": sysctls, "source_format": "sysctl_text"}
+    striping_files_seen: List[str] = []
+
+    for raw_ln in raw.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#") or re.match(r"^\[exit=-?\d+\]$", ln):
+            continue
+        m_meta = SYSCTL_META_KV_RE.match(ln)
+        if m_meta:
+            mk = m_meta.group(1).lower()
+            mv = float(m_meta.group(2))
+            meta[mk] = int(mv) if mk in ("striping_dump_files", "striping_dump_kb") else mv
+            continue
+        m_sc = SYSCTL_LINE_RE.match(ln)
+        if m_sc:
+            sysctls[m_sc.group(1).strip()] = m_sc.group(2).strip()
+            continue
+        for sd_hit in STRIPING_DUMP_FILE_RE.findall(ln):
+            if sd_hit not in striping_files_seen:
+                striping_files_seen.append(sd_hit)
+        # Optional `uptime` line fallback (e.g., `19:55  up 32 mins, 1 user` or `up 1:05,`)
+        if "uptime_s" not in meta and " up " in f" {ln} ":
+            m_up_hm = re.search(r"\bup\s+(\d+):(\d{2})\b", ln)
+            m_up_m = re.search(r"\bup\s+(\d+)\s+min", ln)
+            m_up_s = re.search(r"\bup\s+(\d+)\s+sec", ln)
+            if m_up_hm:
+                meta["uptime_s"] = float(int(m_up_hm.group(1)) * 3600 + int(m_up_hm.group(2)) * 60)
+            elif m_up_m:
+                meta["uptime_s"] = float(int(m_up_m.group(1)) * 60)
+            elif m_up_s:
+                meta["uptime_s"] = float(int(m_up_s.group(1)))
+
+    if striping_files_seen and "striping_dump_files" not in meta:
+        meta["striping_dump_files"] = len(striping_files_seen)
+        meta["striping_dump_sample_files"] = striping_files_seen[:5]
+    return meta
+
+
+def load_runtime_telemetry(
+    accept_json_path: Optional[pathlib.Path] = None,
+    sysctls_file_path: Optional[pathlib.Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load and merge optional `--accept-json` and `--sysctls-file` into a unified read-only telemetry dict."""
+    if accept_json_path is None and sysctls_file_path is None:
+        return None
+    merged: Dict[str, Any] = {"sysctls": {}}
+    if accept_json_path is not None:
+        acc_obj = json.loads(accept_json_path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(acc_obj, dict):
+            merged.update(acc_obj)
+            merged["sysctls"] = dict(acc_obj.get("sysctls") or {}) if isinstance(acc_obj.get("sysctls"), dict) else {}
+    if sysctls_file_path is not None:
+        raw_bytes = sysctls_file_path.read_bytes()
+        # Preserve single-byte binary values (e.g., hw.nx789j_cam_ois: \x01) via latin-1 fallback when non-UTF8
+        try:
+            raw_txt = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raw_txt = raw_bytes.decode("latin-1")
+        parsed = parse_sysctls_text(raw_txt)
+        p_sysc = parsed.get("sysctls") if isinstance(parsed.get("sysctls"), dict) else {}
+        merged["sysctls"].update(p_sysc)
+        for mk, mv in parsed.items():
+            if mk != "sysctls" and mv is not None:
+                merged[mk] = mv
+        merged["sysctls_file_loaded"] = sysctls_file_path.name
+    return merged
+
+
 def evaluate_runtime_anomaly_gates(
     log_text: str = "",
     *,
     runtime_telemetry: Optional[Dict[str, Any]] = None,
     launchd_failed_lookup_budget: int = DEFAULT_LAUNCHD_FAILED_LOOKUP_BUDGET,
     top_noise_prefix_budget: int = DEFAULT_TOP_NOISE_PREFIX_BUDGET,
+    strict_gpu2_metal: bool = False,
 ) -> Dict[str, Any]:
-    """Evaluate the 5 Wave 48 real-silicon anomaly CI gates across COM6 + optional accept/sysctl telemetry."""
+    """Evaluate Wave 48 + Wave 49 real-silicon anomaly & telemetry CI gates across COM6 + sysctl/accept inputs."""
     rt = runtime_telemetry if isinstance(runtime_telemetry, dict) else {}
     sysctls = rt.get("sysctls") if isinstance(rt.get("sysctls"), dict) else {}
     checks_in = rt.get("checks") if isinstance(rt.get("checks"), dict) else {}
@@ -908,12 +1047,285 @@ def evaluate_runtime_anomaly_gates(
         ),
     }
 
+    # --- Wave 49 Gate 6: Camera OIS 5-state (`ois_st`) & VCM sync (`vcm_sync==1`) ---
+    cam_blob = str(sysctls.get("hw.nx789j_cam_stats") or "")
+    if not cam_blob:
+        cam_chk = checks_in.get("camera_stock_so_ois")
+        if isinstance(cam_chk, dict):
+            for ck in ("cam_stats_active", "cam_stats_after", "cam_stats"):
+                if cam_chk.get(ck):
+                    cam_blob = str(cam_chk[ck])
+                    break
+    if not cam_blob and ("ois_st=" in (log_text or "") or "vcm_sync=" in (log_text or "")):
+        cam_blob = log_text or ""
+
+    m_ost = CAM_OIS_ST_RE.search(cam_blob)
+    m_vs = CAM_VCM_SYNC_RE.search(cam_blob)
+    m_op = CAM_OIS_PROBE_RE.search(cam_blob)
+    m_lo = CAM_LIVE_ON_RE.search(cam_blob)
+    m_om6 = CAM_OIS_MODE_RE.search(cam_blob)
+    m_oe6 = CAM_OIS_ERR_RE.search(cam_blob)
+    m_of6 = CAM_OIS_FAULT_VAL_RE.search(cam_blob)
+    cam_w49_present = bool(m_ost or m_vs or m_op)
+    ois_st_val = m_ost.group(1) if m_ost else None
+    vcm_sync_val = int(m_vs.group(1)) if m_vs else None
+    ois_probe_val = int(m_op.group(1)) if m_op else None
+    cam_live_on_val = int(m_lo.group(1)) if m_lo else None
+    cam_ois_mode_val = int(m_om6.group(1)) if m_om6 else None
+    cam_ois_err_val = int(m_oe6.group(1)) if m_oe6 else 0
+    cam_ois_fault_val = int(m_of6.group(1)) if m_of6 else 0
+
+    g6_status = "N/A"
+    g6_code: Optional[str] = None
+    g6_det = "hw.nx789j_cam_stats vcm_sync/ois_st not present"
+    if cam_w49_present:
+        bad_reasons: List[str] = []
+        if ois_st_val is not None and ois_st_val not in VALID_CAM_OIS_STATES:
+            bad_reasons.append(f"invalid ois_st={ois_st_val}")
+        if ois_st_val == "fault" or cam_ois_fault_val > 0 or cam_ois_err_val > 0:
+            bad_reasons.append(f"ois_st={ois_st_val} ois_err={cam_ois_err_val} ois_fault={cam_ois_fault_val}")
+        is_active_ois = (ois_st_val == "active") or (cam_live_on_val == 1 and (cam_ois_mode_val or 0) > 0)
+        if is_active_ois and vcm_sync_val is not None and vcm_sync_val != 1:
+            bad_reasons.append(f"active OIS with vcm_sync={vcm_sync_val} (need 1)")
+        if bad_reasons:
+            g6_status = "WARN"
+            g6_code = "P1_CAMERA_OIS_VCM_SYNC"
+            g6_det = "; ".join(bad_reasons)
+        else:
+            g6_status = "PASS"
+            g6_det = (
+                f"ois_st={ois_st_val or '-'} ois_probe={ois_probe_val} vcm_sync={vcm_sync_val} "
+                f"ois_mode={cam_ois_mode_val} live_on={cam_live_on_val} ois_err={cam_ois_err_val} ois_fault={cam_ois_fault_val}"
+            )
+    gate6 = {
+        "present": cam_w49_present,
+        "ois_probe": ois_probe_val,
+        "ois_st": ois_st_val,
+        "vcm_sync": vcm_sync_val,
+        "live_on": cam_live_on_val,
+        "ois_mode": cam_ois_mode_val,
+        "ois_err": cam_ois_err_val if cam_w49_present else None,
+        "ois_fault": cam_ois_fault_val if cam_w49_present else None,
+        "status": g6_status,
+        "code": g6_code,
+        "detail": g6_det,
+    }
+
+    # --- Wave 49 Gate 7: Iris VPU v3.5 (`hw.nx789j_iris_stats` faults==0 / hangs==0 / smmu_tlb_fails==0) ---
+    iris_blob = str(sysctls.get("hw.nx789j_iris_stats") or "")
+    iris_kv = _parse_int_kv_map(iris_blob) if iris_blob else {}
+    iris_present = bool(iris_blob and ("faults" in iris_kv or "fw" in iris_kv))
+    g7_status = "N/A"
+    g7_code: Optional[str] = None
+    g7_det = "hw.nx789j_iris_stats not present"
+    if iris_present:
+        ir_faults = iris_kv.get("faults", 0)
+        ir_hangs = iris_kv.get("hangs", 0)
+        ir_timeouts = iris_kv.get("timeouts", 0)
+        ir_oob = iris_kv.get("oob_drops", 0)
+        ir_corrupt = iris_kv.get("corrupt_frames", 0)
+        ir_tlb_fail = iris_kv.get("smmu_tlb_fails", 0)
+        ir_msgq = iris_kv.get("msgq_drops", 0)
+        if ir_faults > 0 or ir_hangs > 0 or ir_tlb_fail > 0:
+            g7_status = "FAIL"
+            g7_code = "IRIS_VPU_HW_FAULT"
+        elif ir_timeouts > 0 or ir_oob > 0 or ir_corrupt > 0 or ir_msgq > 0:
+            g7_status = "WARN"
+            g7_code = "P1_IRIS_VPU_ERR"
+        else:
+            g7_status = "PASS"
+        g7_det = (
+            f"fw={iris_kv.get('fw')} hw={iris_kv.get('hw')} faults={ir_faults} hangs={ir_hangs} "
+            f"timeouts={ir_timeouts} oob_drops={ir_oob} smmu_tlb_fails={ir_tlb_fail} "
+            f"p010_sess={iris_kv.get('p010_sess', 0)} p010_enc={iris_kv.get('p010_enc', 0)} p010_dec={iris_kv.get('p010_dec', 0)}"
+        )
+    gate7 = {
+        "present": iris_present,
+        "fw": iris_kv.get("fw"),
+        "hw": iris_kv.get("hw"),
+        "faults": iris_kv.get("faults"),
+        "hangs": iris_kv.get("hangs"),
+        "timeouts": iris_kv.get("timeouts"),
+        "oob_drops": iris_kv.get("oob_drops"),
+        "corrupt_frames": iris_kv.get("corrupt_frames"),
+        "smmu_tlb_fails": iris_kv.get("smmu_tlb_fails"),
+        "msgq_drops": iris_kv.get("msgq_drops"),
+        "p010_sess": iris_kv.get("p010_sess"),
+        "p010_enc": iris_kv.get("p010_enc"),
+        "p010_dec": iris_kv.get("p010_dec"),
+        "enc_frames": iris_kv.get("enc_frames"),
+        "dec_frames": iris_kv.get("dec_frames"),
+        "status": g7_status,
+        "code": g7_code,
+        "detail": g7_det,
+    }
+
+    # --- Wave 49 Gate 8: MiniMAC / MiniSandbox (`hw.nx789j_minimac_stats` img4_cons_deny & sb_err==0) ---
+    mm_blob = str(sysctls.get("hw.nx789j_minimac_stats") or "")
+    mm_kv = _parse_int_kv_map(mm_blob) if mm_blob else {}
+    mm_present = bool(mm_blob and ("img4_cons_deny" in mm_kv or "sb_ext" in mm_kv))
+    ma_img4_lines = sum(1 for ln in (log_text or "").splitlines() if MOBILEASSETD_IMG4_LINE_RE.search(ln))
+    sb_ok_pair: Optional[List[int]] = None
+    m_sbok = re.search(r"\bsb_ok=(\d+)/(\d+)\b", mm_blob)
+    if m_sbok:
+        sb_ok_pair = [int(m_sbok.group(1)), int(m_sbok.group(2))]
+    g8_status = "N/A"
+    g8_code: Optional[str] = None
+    g8_det = "hw.nx789j_minimac_stats not present"
+    if mm_present:
+        img4_deny = mm_kv.get("img4_cons_deny", 0)
+        sb_err = mm_kv.get("sb_err", 0)
+        priv_deny = mm_kv.get("priv_deny", 0)
+        if sb_err > 0:
+            g8_status = "WARN"
+            g8_code = "P1_MINIMAC_SB_ERR"
+            g8_det = f"sb_err={sb_err} (>0) img4_cons_deny={img4_deny} priv_deny={priv_deny} mobileassetd_img4_lines={ma_img4_lines}"
+        elif img4_deny == 0 and ma_img4_lines >= MINIMAC_MOBILEASSETD_FLOOD_THRESHOLD:
+            g8_status = "WARN"
+            g8_code = "P1_MINIMAC_IMG4_CONS_DENY_INACTIVE"
+            g8_det = (
+                f"img4_cons_deny=0 while mobileassetd AppleImage4 COM6 lines={ma_img4_lines} "
+                f"(>={MINIMAC_MOBILEASSETD_FLOOD_THRESHOLD}; console flood unmitigated)"
+            )
+        else:
+            g8_status = "PASS"
+            g8_det = (
+                f"sb_ext={mm_kv.get('sb_ext')} img4_cons_deny={img4_deny} sb_ok={sb_ok_pair} "
+                f"sb_err={sb_err} priv_deny={priv_deny} mobileassetd_img4_lines={ma_img4_lines}"
+            )
+    gate8 = {
+        "present": mm_present,
+        "sb_ext": mm_kv.get("sb_ext"),
+        "log": mm_kv.get("log"),
+        "img4_cons_deny": mm_kv.get("img4_cons_deny"),
+        "sb_ok": sb_ok_pair,
+        "sb_err": mm_kv.get("sb_err"),
+        "priv_deny": mm_kv.get("priv_deny"),
+        "mobileassetd_img4_lines": ma_img4_lines,
+        "status": g8_status,
+        "code": g8_code,
+        "detail": g8_det,
+    }
+
+    # --- Wave 49 Gate 9: USB-C DWC3 CDC/NCM/MTP (`hw.nx789j_usb_stats` tx_err==0 / rx_err==0 / rx_ovf==0) ---
+    usb_blob = str(sysctls.get("hw.nx789j_usb_stats") or "")
+    usb_kv = _parse_int_kv_map(usb_blob) if usb_blob else {}
+    usb_present = bool(usb_blob and ("tx_err" in usb_kv or "com7_rdy" in usb_kv))
+    g9_status = "N/A"
+    g9_code: Optional[str] = None
+    g9_det = "hw.nx789j_usb_stats not present"
+    if usb_present:
+        u_tx_err = usb_kv.get("tx_err", 0)
+        u_rx_err = usb_kv.get("rx_err", 0)
+        u_rx_ovf = usb_kv.get("rx_ovf", 0)
+        if u_tx_err > 0 or u_rx_err > 0 or u_rx_ovf > 0:
+            g9_status = "WARN"
+            g9_code = "P1_USB_CDC_TX_ERR"
+            g9_det = f"tx_err={u_tx_err} rx_err={u_rx_err} rx_ovf={u_rx_ovf} (need all 0) com7_rdy={usb_kv.get('com7_rdy')} ncm_up={usb_kv.get('ncm_up')}"
+        else:
+            g9_status = "PASS"
+            g9_det = (
+                f"tx_err=0 rx_err=0 rx_ovf=0 com7_rdy={usb_kv.get('com7_rdy')} "
+                f"tx_bytes={usb_kv.get('tx_bytes')} rx_bytes={usb_kv.get('rx_bytes')} ncm_up={usb_kv.get('ncm_up')} mtp_act={usb_kv.get('mtp_act')}"
+            )
+    gate9 = {
+        "present": usb_present,
+        "tx_err": usb_kv.get("tx_err"),
+        "rx_err": usb_kv.get("rx_err"),
+        "rx_ovf": usb_kv.get("rx_ovf"),
+        "com7_rdy": usb_kv.get("com7_rdy"),
+        "tx_bytes": usb_kv.get("tx_bytes"),
+        "rx_bytes": usb_kv.get("rx_bytes"),
+        "ncm_up": usb_kv.get("ncm_up"),
+        "mtp_act": usb_kv.get("mtp_act"),
+        "status": g9_status,
+        "code": g9_code,
+        "detail": g9_det,
+    }
+
+    # --- Wave 49 Gate 10: `gpu2-metal` Fatal Error COM6 Detection ---
+    g2_events_map: "OrderedDict[Tuple[str, str], Dict[str, Any]]" = OrderedDict()
+    g2_total = 0
+    g2_known_ci = 0
+    g2_unexpected = 0
+    for lno, ln in enumerate((log_text or "").splitlines(), 1):
+        if "gpu2-metal" not in ln:
+            continue
+        m_g2 = GPU2_METAL_FATAL_RE.search(ln)
+        if not m_g2:
+            continue
+        g2_total += 1
+        proc_pid = m_g2.group(1).strip()
+        proc_name = proc_pid.split()[0] if proc_pid else "unknown"
+        pid_val = int(proc_pid.split()[1]) if len(proc_pid.split()) >= 2 and proc_pid.split()[1].isdigit() else None
+        msg_clean = _redact_pii_excerpt(m_g2.group(2).strip(), 160)
+        is_known_ci = bool(KNOWN_GPU2_METAL_CIKERNEL_RE.search(ln))
+        if is_known_ci:
+            g2_known_ci += 1
+        else:
+            g2_unexpected += 1
+        ekey = (proc_name, msg_clean)
+        row = g2_events_map.get(ekey)
+        if row is None:
+            g2_events_map[ekey] = {
+                "process": proc_name,
+                "pid": pid_val,
+                "message": msg_clean,
+                "known_ci_header_bug": is_known_ci,
+                "count": 1,
+                "first_line": lno,
+                "lines": [lno],
+            }
+        else:
+            row["count"] += 1
+            if len(row["lines"]) < 10:
+                row["lines"].append(lno)
+
+    g2_events = list(g2_events_map.values())
+    g2_alert = bool(g2_unexpected > 0 or (strict_gpu2_metal and g2_total > 0))
+    if g2_alert:
+        g10_status = "WARN"
+        g10_code: Optional[str] = "P1_GPU2_METAL_FATAL_ERROR"
+        first_e = g2_events[0]
+        g10_det = (
+            f"gpu2-metal fatal errors={g2_total} (unexpected={g2_unexpected}, known_ci_header={g2_known_ci}) "
+            f"first={first_e['process']}@L{first_e['first_line']}: {first_e['message'][:96]}"
+        )
+    elif g2_known_ci > 0:
+        g10_status = "WARN_KNOWN"
+        g10_code = "KNOWN_GPU2_METAL_CIKERNEL_HEADER"
+        first_e = g2_events[0]
+        g10_det = (
+            f"gpu2-metal known CIKernelMetalLib.h fatal error={g2_known_ci} (unexpected=0) "
+            f"{first_e['process']}@L{first_e['first_line']} (pass --strict-gpu2-metal to block)"
+        )
+    else:
+        g10_status = "PASS"
+        g10_code = None
+        g10_det = "0 gpu2-metal fatal errors"
+    gate10 = {
+        "total_fatal": g2_total,
+        "known_ci_header_fatal": g2_known_ci,
+        "unexpected_fatal": g2_unexpected,
+        "strict_gpu2_metal": bool(strict_gpu2_metal),
+        "events": g2_events,
+        "alert": g2_alert,
+        "status": g10_status,
+        "code": g10_code,
+        "detail": g10_det,
+    }
+
     return {
         "striping_dump_leak": gate1,
         "batt_temp_discrepancy": gate2,
         "gpu_pre_wakes": gate3,
         "sensor_accel_rate": gate4,
         "com6_noise_and_launchd_budget": gate5,
+        "cam_ois_vcm_sync": gate6,
+        "iris_vpu_stats": gate7,
+        "minimac_img4_policy": gate8,
+        "usb_cdc_stats": gate9,
+        "gpu2_metal_fatal": gate10,
     }
 
 
@@ -922,6 +1334,7 @@ def analyze_com6_text(
     *,
     source: str = "<memory>",
     strict_p1: bool = False,
+    strict_gpu2_metal: bool = False,
     usb_loss_warn_threshold: int = 0,
     cam_ois_sysctl: Optional[Any] = None,
     runtime_telemetry: Optional[Dict[str, Any]] = None,
@@ -997,6 +1410,7 @@ def analyze_com6_text(
         "redwood_metal": None,
         "redwood_metal_label": None,
         "redwood_metal_gpu29": False,
+        "redwood_metal_gpu30": False,
     }
 
     for idx, raw_line in enumerate(lines, 1):
@@ -1439,22 +1853,27 @@ def analyze_com6_text(
             if m_dp:
                 boot_conf["wifi_dma_peak_kib"] = max(int(boot_conf["wifi_dma_peak_kib"] or 0), int(m_dp.group(1)))
 
-    # Wave 48: 15-subsystem cold-boot waterfall, RedwoodMetal G29-v58 & 5 runtime anomaly CI gates
+    # Wave 48/49: 15-subsystem cold-boot waterfall, RedwoodMetal G29/G30-v58 & 10 runtime anomaly/sysctl CI gates
     waterfall = extract_cold_boot_waterfall(log_text)
     rm_info = waterfall["redwood_metal"]
     boot_conf["redwood_metal"] = rm_info
     boot_conf["redwood_metal_label"] = rm_info.get("label")
     boot_conf["redwood_metal_gpu29"] = bool(rm_info.get("is_gpu29"))
+    boot_conf["redwood_metal_gpu30"] = bool(rm_info.get("is_gpu30"))
     rt_gates = evaluate_runtime_anomaly_gates(
         log_text,
         runtime_telemetry=runtime_telemetry,
         launchd_failed_lookup_budget=launchd_failed_lookup_budget,
         top_noise_prefix_budget=top_noise_prefix_budget,
+        strict_gpu2_metal=strict_gpu2_metal,
     )
 
-    # Resolve hw.nx789j_cam_ois integer telemetry (external sysctl capture overrides log-only observation)
+    # Resolve hw.nx789j_cam_ois integer telemetry (explicit > sysctls-file/accept-json > COM6 log)
+    rt_sysctls = runtime_telemetry.get("sysctls") if isinstance(runtime_telemetry, dict) and isinstance(runtime_telemetry.get("sysctls"), dict) else {}
     if cam_ois_sysctl is not None:
         cam_ois_parsed = parse_cam_ois_sysctl(cam_ois_sysctl)
+    elif rt_sysctls.get("hw.nx789j_cam_ois") is not None:
+        cam_ois_parsed = parse_cam_ois_sysctl(rt_sysctls.get("hw.nx789j_cam_ois"))
     elif cam_ois_sysctl_seen:
         cam_ois_parsed = parse_cam_ois_sysctl(cam_ois_sysctl_seen[-1])
         cam_ois_parsed["encoding"] = "com6_log"
@@ -1826,6 +2245,96 @@ def analyze_com6_text(
         g5_nl["detail"],
     )
 
+    # --- Wave 49: 5 Live Sysctl & gpu2-metal Fatal Error CI Gates ---
+    g6_cam = rt_gates["cam_ois_vcm_sync"]
+    if g6_cam["status"] == "WARN":
+        p1_warnings.append({
+            "code": str(g6_cam["code"] or "P1_CAMERA_OIS_VCM_SYNC"),
+            "severity": "P1_HIGH",
+            "count": 1,
+            "detail": g6_cam["detail"],
+        })
+        warnings.append(f"{g6_cam['code'] or 'P1_CAMERA_OIS_VCM_SYNC'}: {g6_cam['detail']}")
+    _chk(
+        "w49_camera_ois_st_and_vcm_sync",
+        (not strict_p1) or (g6_cam["status"] != "WARN"),
+        g6_cam["detail"],
+    )
+
+    g7_iris = rt_gates["iris_vpu_stats"]
+    if g7_iris["status"] == "FAIL":
+        safety_breaches.append("IRIS_VPU_HW_FAULT")
+        p0_findings.append({
+            "code": "IRIS_VPU_HW_FAULT",
+            "severity": "P0_CRITICAL",
+            "count": max(1, int(g7_iris.get("faults") or 0) + int(g7_iris.get("hangs") or 0) + int(g7_iris.get("smmu_tlb_fails") or 0)),
+            "first_line": None,
+            "detail": g7_iris["detail"],
+        })
+    elif g7_iris["status"] == "WARN":
+        p1_warnings.append({
+            "code": "P1_IRIS_VPU_ERR",
+            "severity": "P1_HIGH",
+            "count": 1,
+            "detail": g7_iris["detail"],
+        })
+        warnings.append(f"P1_IRIS_VPU_ERR: {g7_iris['detail']}")
+    _chk(
+        "w49_iris_vpu_zero_faults",
+        (g7_iris["status"] != "FAIL") and ((not strict_p1) or (g7_iris["status"] != "WARN")),
+        g7_iris["detail"],
+    )
+
+    g8_mm = rt_gates["minimac_img4_policy"]
+    if g8_mm["status"] == "WARN":
+        mm_code = str(g8_mm["code"] or "P1_MINIMAC_IMG4_CONS_DENY_INACTIVE")
+        p1_warnings.append({
+            "code": mm_code,
+            "severity": "P1_HIGH",
+            "count": max(1, int(g8_mm.get("mobileassetd_img4_lines") or 0) if mm_code.endswith("INACTIVE") else int(g8_mm.get("sb_err") or 1)),
+            "detail": g8_mm["detail"],
+        })
+        warnings.append(f"{mm_code}: {g8_mm['detail']}")
+    _chk(
+        "w49_minimac_img4_policy_health",
+        (not strict_p1) or (g8_mm["status"] != "WARN"),
+        g8_mm["detail"],
+    )
+
+    g9_usb = rt_gates["usb_cdc_stats"]
+    if g9_usb["status"] == "WARN":
+        p1_warnings.append({
+            "code": "P1_USB_CDC_TX_ERR",
+            "severity": "P1_HIGH",
+            "count": max(1, int(g9_usb.get("tx_err") or 0) + int(g9_usb.get("rx_err") or 0) + int(g9_usb.get("rx_ovf") or 0)),
+            "detail": g9_usb["detail"],
+        })
+        warnings.append(f"P1_USB_CDC_TX_ERR: {g9_usb['detail']}")
+    _chk(
+        "w49_usb_cdc_zero_tx_rx_err",
+        (not strict_p1) or (g9_usb["status"] != "WARN"),
+        g9_usb["detail"],
+    )
+
+    g10_g2 = rt_gates["gpu2_metal_fatal"]
+    if g10_g2["alert"]:
+        p1_warnings.append({
+            "code": "P1_GPU2_METAL_FATAL_ERROR",
+            "severity": "P1_HIGH",
+            "count": max(1, int(g10_g2["total_fatal"])),
+            "detail": g10_g2["detail"],
+        })
+        warnings.append(f"P1_GPU2_METAL_FATAL_ERROR: {g10_g2['detail']}")
+    _chk(
+        "w49_gpu2_metal_zero_fatal_errors",
+        (not strict_p1) or (not g10_g2["alert"]),
+        g10_g2["detail"],
+    )
+
+    rt_gate_statuses = [str(v.get("status") or "N/A") for v in rt_gates.values() if isinstance(v, dict)]
+    rt_na_count = sum(1 for s in rt_gate_statuses if s == "N/A")
+    rt_eval_count = len(rt_gate_statuses) - rt_na_count
+
     checks_passed = sum(1 for c in checks if c["pass"])
     checks_failed = len(checks) - checks_passed
     p0_count = len(p0_findings)
@@ -1910,10 +2419,17 @@ def analyze_com6_text(
                 "live_frames_max": cam_live_frames_max,
             },
             "effaceable_errors": eff_errors,
+            "gpu2_metal_fatal": g10_g2,
         },
         "boot_confirmations": boot_conf,
         "cold_boot_waterfall": waterfall,
         "runtime_anomaly_gates": rt_gates,
+        "runtime_gate_summary": {
+            "total": len(rt_gate_statuses),
+            "evaluated": rt_eval_count,
+            "na": rt_na_count,
+            "zero_na": rt_na_count == 0,
+        },
         "checks": checks,
     }
 
@@ -1922,6 +2438,7 @@ def analyze_com6_file(
     com6_path: pathlib.Path,
     *,
     strict_p1: bool = False,
+    strict_gpu2_metal: bool = False,
     usb_loss_warn_threshold: int = 0,
     cam_ois_sysctl: Optional[Any] = None,
     runtime_telemetry: Optional[Dict[str, Any]] = None,
@@ -1937,6 +2454,7 @@ def analyze_com6_file(
         txt,
         source=p.name,
         strict_p1=strict_p1,
+        strict_gpu2_metal=strict_gpu2_metal,
         usb_loss_warn_threshold=usb_loss_warn_threshold,
         cam_ois_sysctl=cam_ois_sysctl,
         runtime_telemetry=runtime_telemetry,
@@ -2052,9 +2570,10 @@ def format_com6_forensics_markdown(
 
     rtg = report.get("runtime_anomaly_gates")
     if isinstance(rtg, dict):
+        rgs = report.get("runtime_gate_summary") or {}
         lines.extend([
             "",
-            "## Runtime Anomaly & Noise Budget CI Gates (Wave 48)",
+            f"## Runtime Anomaly, Live Sysctl & Noise Budget CI Gates (Wave 48/49, evaluated=`{rgs.get('evaluated', '-')}/{rgs.get('total', 10)}`, N/A=`{rgs.get('na', '-')}`)",
             "| Gate | Status | Detail |",
             "| --- | :---: | --- |",
         ])
@@ -2064,6 +2583,11 @@ def format_com6_forensics_markdown(
             ("gpu_pre_wakes", "GPU pre_wakes Ratio (>20% WARN / >25% FAIL)"),
             ("sensor_accel_rate", "Stationary accel Rate (>50 Hz @ hz=20)"),
             ("com6_noise_and_launchd_budget", "COM6 Top Noise & launchd failed lookup Budget"),
+            ("cam_ois_vcm_sync", "Camera OIS 5-State (ois_st) & VCM Sync (vcm_sync==1)"),
+            ("iris_vpu_stats", "Iris VPU v3.5 Telemetry (faults==0 / hangs==0 / p010)"),
+            ("minimac_img4_policy", "MiniMAC Policy (img4_cons_deny & sb_err==0)"),
+            ("usb_cdc_stats", "USB-C DWC3 Telemetry (tx_err==0 / rx_err==0 / rx_ovf==0)"),
+            ("gpu2_metal_fatal", "gpu2-metal Fatal Error COM6 Detector"),
         ):
             gv = rtg.get(gkey) or {}
             lines.append(f"| {glbl} | **{gv.get('status', 'N/A')}** | {gv.get('detail', '-')} |")
@@ -2154,16 +2678,21 @@ def render_com6_forensics_html(
             ("gpu_pre_wakes", "GPU pre_wakes Ratio (>20% WARN / >25% FAIL)"),
             ("sensor_accel_rate", "Stationary accel Rate (>50 Hz @ hz=20)"),
             ("com6_noise_and_launchd_budget", "COM6 Top Noise & launchd failed lookup Budget"),
+            ("cam_ois_vcm_sync", "Camera OIS 5-State (ois_st) & VCM Sync"),
+            ("iris_vpu_stats", "Iris VPU v3.5 Telemetry (faults==0 / p010)"),
+            ("minimac_img4_policy", "MiniMAC Policy (img4_cons_deny / sb_err==0)"),
+            ("usb_cdc_stats", "USB-C DWC3 Telemetry (tx_err==0 / rx_err==0)"),
+            ("gpu2_metal_fatal", "gpu2-metal Fatal Error COM6 Detector"),
         ):
             gv = rtg.get(gkey) or {}
             st = str(gv.get("status") or "N/A")
-            pcls = "pill-fail" if st == "FAIL" else ("pill-warn" if st == "WARN" else "pill-ok")
+            pcls = "pill-fail" if st == "FAIL" else ("pill-warn" if st in ("WARN", "WARN_KNOWN") else "pill-ok")
             rtg_rows.append(
                 f"<tr><td><b>{esc(glbl)}</b></td><td><span class='pill {pcls}'>{esc(st)}</span></td>"
                 f"<td>{esc(gv.get('detail', '-'))}</td></tr>"
             )
         rtg_section = (
-            "<section class=\"card\"><h2>Wave 48 Runtime Anomaly &amp; Noise Budget CI Gates</h2>"
+            "<section class=\"card\"><h2>Wave 48/49 Runtime Anomaly, Live Sysctl &amp; Noise Budget CI Gates</h2>"
             "<table><thead><tr><th>Gate</th><th>Status</th><th>Evidence</th></tr></thead>"
             "<tbody>" + "\n".join(rtg_rows) + "</tbody></table></section>\n"
         )
@@ -2555,17 +3084,161 @@ def run_offline_com6_forensics_suite() -> Dict[str, Any]:
     }
 
 
+def _make_offline_wave49_sysctls_text(*, active_cam: bool = True) -> str:
+    """Verbatim NX789J `sysctl hw.nx789j_*` text fixture for zero-N/A Wave 48/49 live gate verification."""
+    cam_line = (
+        "dev=nx789j mode=0 state=running live=1 live_on=1 live_sensor=1 live_frames=520 "
+        "vcm_ok=1 vcm_pos=512 ois_mode=1 pd_en=1 pd_frames=510 pd_err=0 live_err=0 "
+        "dma_held=4 active=1 camcc=1/1 q=0 exp_delay=2 exp_w=64 exp_p=62 "
+        "ois_en=1 ois_err=0 ois_fault=0 ois_ok=1 ois_cal=1 ois_last=1 ois_rb=0x0000 "
+        "ois_rec=0/0 ois_srvoff=0 ois_rty=0 ois_dfr=0 ois_probe=1 ois_st=active vcm_sync=1"
+        if active_cam
+        else "dev=nx789j mode=0 state=idle live=1 live_on=0 live_sensor=0 live_frames=0 "
+        "vcm_ok=0 vcm_pos=0 ois_mode=0 pd_en=0 pd_frames=0 pd_err=0 live_err=0 "
+        "dma_held=0 active=0 camcc=0/0 q=0 exp_delay=2 exp_w=0 exp_p=0 "
+        "ois_en=1 ois_err=0 ois_fault=0 ois_ok=0 ois_cal=0 ois_last=0 ois_rb=0xffff "
+        "ois_rec=0/0 ois_srvoff=0 ois_rty=0 ois_dfr=0 ois_probe=0 ois_st=unprobed vcm_sync=0"
+    )
+    return "\n".join([
+        "uptime_s: 1920",
+        "striping_dump_files: 0",
+        "striping_dump_kb: 0",
+        "hw.nx789j_cpu_stats: gov=1 batt_dc=400 batt_cap=35 soc_dc=445 cl5_den=0",
+        "hw.nx789j_fan_stats: mode=1 batt_c=35 rpm=0",
+        "hw.nx789j_gpu_stats: ready=1 submits_r0=30000 submits_r1=333 pre_wakes=3200 slumber_bus_kbps=0",
+        "hw.nx789j_sensor_stats: state=running hz=20 suids=[accel:424d(n=1,st=0,c=38400)] rpc=running(rerr=0)",
+        f"hw.nx789j_cam_stats: {cam_line}",
+        "hw.nx789j_cam_ois: 1",
+        "hw.nx789j_iris_stats: fw=1 hw=1 active=0 enc_sess=2 dec_sess=1 p010_sess=1 enc_frames=240 dec_frames=120 p010_enc=60 p010_dec=30 faults=0 hangs=0 timeouts=0 oob_drops=0 corrupt_frames=0 smmu_tables=4 smmu_l3_batches=12 smmu_pages_mapped=512 smmu_tlb_syncs=24 smmu_tlb_fails=0 dma_live=0 rpmh_active=0 mc0_kbps=0 cmdq_bp=0 msgq_drops=0 reaped=0 last_err=0",
+        "hw.nx789j_minimac_stats: sb_ext=1 log=0 img4_cons_deny=335 sb_ok=552/280 sb_err=0 req_mask=0x104190f6 priv_deny=0",
+        "hw.nx789j_usb_stats: phase=4 spd=480 mps=512 trb=32 com7_rdy=1 open=1 gen=2 rx_bytes=4096 tx_bytes=65536 tx_chunks=128 tx_zlp=4 rx_pend=0 tx_pend=0 tx_spsc=0 tx_free=4096 ep9_act=0 zlp_pend=0 tx_err=0 rx_err=0 rx_ovf=0 irq_armed=1 susp=0 ncm_up=1 mtp_act=0",
+        "[exit=0]",
+    ]) + "\n"
+
+
+def run_offline_wave49_suite() -> Dict[str, Any]:
+    """Deterministic Wave 49 CI suite: `--sysctls-file` 0-N/A ingestion + 6 new telemetry gates & 8 fail-closed guards."""
+    scenarios: Dict[str, Any] = {}
+    neg_guards: Dict[str, str] = {}
+    total_passed = 0
+    total_failed = 0
+    all_ok = True
+
+    def _rec(name: str, cmap: Dict[str, bool]) -> None:
+        nonlocal total_passed, total_failed, all_ok
+        cp = sum(1 for v in cmap.values() if v)
+        cf = len(cmap) - cp
+        scenarios[name] = {"verdict": "PASS" if cf == 0 else "FAIL", "checks_passed": cp, "checks_failed": cf}
+        total_passed += cp
+        total_failed += cf
+        all_ok = all_ok and (cf == 0)
+
+    clean_log = _make_offline_healthy_com6_log() + "4+G28-v58+G29-v58+G30-v58 + m2v 87a869f7+0001..0014+0096\n"
+    rt_active = parse_sysctls_text(_make_offline_wave49_sysctls_text(active_cam=True))
+    r_act = analyze_com6_text(clean_log, source="wave49_active_sysctls.log", strict_p1=True, runtime_telemetry=rt_active)
+    rtg = r_act["runtime_anomaly_gates"]
+    _rec("wave49-sysctls-file-zero-na-active-g30-pass", {
+        "strict_p1_pass": r_act["verdict"] == "PASS" and r_act["overall_pass"] is True,
+        "zero_na_all_10_gates": r_act["runtime_gate_summary"]["na"] == 0 and r_act["runtime_gate_summary"]["evaluated"] == 10 and r_act["runtime_gate_summary"]["zero_na"] is True,
+        "all_10_gates_pass": all(g["status"] == "PASS" for g in rtg.values()),
+        "gpu30_banner_detected": r_act["boot_confirmations"]["redwood_metal_gpu30"] is True and r_act["boot_confirmations"]["redwood_metal_label"] == "RedwoodMetal_gpu30 (G30-v58)",
+        "cam_vcm_sync_1_ois_active": rtg["cam_ois_vcm_sync"]["vcm_sync"] == 1 and rtg["cam_ois_vcm_sync"]["ois_st"] == "active",
+        "iris_p010_and_zero_faults": rtg["iris_vpu_stats"]["faults"] == 0 and rtg["iris_vpu_stats"]["p010_sess"] == 1,
+        "minimac_img4_deny_parsed": rtg["minimac_img4_policy"]["img4_cons_deny"] == 335 and rtg["minimac_img4_policy"]["sb_err"] == 0,
+        "usb_zero_tx_err": rtg["usb_cdc_stats"]["tx_err"] == 0 and rtg["usb_cdc_stats"]["com7_rdy"] == 1,
+    })
+
+    # Positive 2: Idle unprobed camera (ois_probe=0 ois_st=unprobed) zero-FP + known SBRendererService CIKernelMetalLib.h visibility
+    rt_idle = parse_sysctls_text(_make_offline_wave49_sysctls_text(active_cam=False))
+    ci_line = "gpu2-metal[SBRendererService 220]: problem: native-metal: newLibraryWithSource: program_source:420:10: fatal error: 'CIKernelMetalLib.h' file not found\n"
+    r_idl = analyze_com6_text(clean_log + ci_line, source="wave49_idle_unprobed.log", strict_p1=True, strict_gpu2_metal=False, runtime_telemetry=rt_idle)
+    _rec("wave49-idle-unprobed-ois-zero-fp-and-known-ci-header-vis", {
+        "idle_unprobed_pass": r_idl["verdict"] == "PASS" and r_idl["runtime_anomaly_gates"]["cam_ois_vcm_sync"]["status"] == "PASS" and r_idl["runtime_anomaly_gates"]["cam_ois_vcm_sync"]["ois_st"] == "unprobed",
+        "known_ci_header_inventoried": r_idl["runtime_anomaly_gates"]["gpu2_metal_fatal"]["status"] == "WARN_KNOWN" and r_idl["runtime_anomaly_gates"]["gpu2_metal_fatal"]["known_ci_header_fatal"] == 1,
+        "zero_na": r_idl["runtime_gate_summary"]["na"] == 0,
+    })
+
+    # 8 Wave 49 Fail-Closed Negative Guards
+    def _mut_rt(key: str, old: str, new: str) -> Dict[str, Any]:
+        c = dict(rt_active)
+        c["sysctls"] = dict(rt_active["sysctls"])
+        c["sysctls"][key] = str(c["sysctls"][key]).replace(old, new)
+        return c
+
+    # 1. Active camera vcm_sync=0
+    r_vs0 = analyze_com6_text(clean_log, strict_p1=True, runtime_telemetry=_mut_rt("hw.nx789j_cam_stats", "vcm_sync=1", "vcm_sync=0"))
+    neg_guards["neg_w49_cam_active_vcm_sync_zero"] = "CAUGHT" if (not r_vs0["overall_pass"] and "P1_CAMERA_OIS_VCM_SYNC" in r_vs0["strict_p1_blockers"]) else "MISSED"
+
+    # 2. Camera ois_st=fault
+    r_oft = analyze_com6_text(clean_log, strict_p1=True, runtime_telemetry=_mut_rt("hw.nx789j_cam_stats", "ois_st=active", "ois_st=fault"))
+    neg_guards["neg_w49_cam_ois_st_fault"] = "CAUGHT" if (not r_oft["overall_pass"] and "P1_CAMERA_OIS_VCM_SYNC" in r_oft["strict_p1_blockers"]) else "MISSED"
+
+    # 3. Iris VPU faults=1 -> P0 fail-closed even when strict_p1=False!
+    r_irf = analyze_com6_text(clean_log, strict_p1=False, runtime_telemetry=_mut_rt("hw.nx789j_iris_stats", "faults=0", "faults=1"))
+    neg_guards["neg_w49_iris_vpu_fault_p0"] = "CAUGHT" if (not r_irf["overall_pass"] and r_irf["verdict"] == "FAIL" and "IRIS_VPU_HW_FAULT" in r_irf["safety_breaches"]) else "MISSED"
+
+    # 4. Iris VPU timeouts=1 -> P1 alert under strict_p1=True
+    r_irt = analyze_com6_text(clean_log, strict_p1=True, runtime_telemetry=_mut_rt("hw.nx789j_iris_stats", "timeouts=0", "timeouts=1"))
+    neg_guards["neg_w49_iris_vpu_timeout_p1"] = "CAUGHT" if (not r_irt["overall_pass"] and "P1_IRIS_VPU_ERR" in r_irt["strict_p1_blockers"]) else "MISSED"
+
+    # 5. MiniMAC img4_cons_deny=0 while mobileassetd AppleImage4 floods >=50 lines
+    flood_log = clean_log + ("mobileassetd: AppleImage4 [DEBUG] queried property: iuob\n" * 60)
+    r_mm0 = analyze_com6_text(flood_log, strict_p1=True, runtime_telemetry=_mut_rt("hw.nx789j_minimac_stats", "img4_cons_deny=335", "img4_cons_deny=0"))
+    neg_guards["neg_w49_minimac_img4_cons_deny_zero_under_flood"] = "CAUGHT" if (not r_mm0["overall_pass"] and "P1_MINIMAC_IMG4_CONS_DENY_INACTIVE" in r_mm0["strict_p1_blockers"]) else "MISSED"
+
+    # 6. MiniMAC sb_err=2
+    r_mme = analyze_com6_text(clean_log, strict_p1=True, runtime_telemetry=_mut_rt("hw.nx789j_minimac_stats", "sb_err=0", "sb_err=2"))
+    neg_guards["neg_w49_minimac_sb_err_nonzero"] = "CAUGHT" if (not r_mme["overall_pass"] and "P1_MINIMAC_SB_ERR" in r_mme["strict_p1_blockers"]) else "MISSED"
+
+    # 7. USB CDC tx_err=3
+    r_utx = analyze_com6_text(clean_log, strict_p1=True, runtime_telemetry=_mut_rt("hw.nx789j_usb_stats", "tx_err=0", "tx_err=3"))
+    neg_guards["neg_w49_usb_cdc_tx_err_nonzero"] = "CAUGHT" if (not r_utx["overall_pass"] and "P1_USB_CDC_TX_ERR" in r_utx["strict_p1_blockers"]) else "MISSED"
+
+    # 8. gpu2-metal unexpected fatal error (caught default strict_p1) AND known CIKernelMetalLib.h (caught under strict_gpu2_metal=True)
+    unexp_g2 = clean_log + "gpu2-metal[backboardd 25]: problem: native-metal: newLibraryWithSource: program_source:12:1: fatal error: 'metal_stdlib' crash\n"
+    r_g2u = analyze_com6_text(unexp_g2, strict_p1=True, runtime_telemetry=rt_active)
+    r_g2s = analyze_com6_text(clean_log + ci_line, strict_p1=True, strict_gpu2_metal=True, runtime_telemetry=rt_active)
+    neg_guards["neg_w49_gpu2_metal_fatal_unexpected_and_strict_ci_header"] = "CAUGHT" if (
+        not r_g2u["overall_pass"]
+        and "P1_GPU2_METAL_FATAL_ERROR" in r_g2u["strict_p1_blockers"]
+        and not r_g2s["overall_pass"]
+        and "P1_GPU2_METAL_FATAL_ERROR" in r_g2s["strict_p1_blockers"]
+    ) else "MISSED"
+
+    for st in neg_guards.values():
+        if st == "CAUGHT":
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": COM6_FORENSICS_SCHEMA,
+        "readonly": True,
+        "mode": "offline-fixture-com6-forensics-wave49-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "stock_so_enforced": True,
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="NX789J read-only COM6 serial full-system boot & crash forensics verifier"
     )
     ap.add_argument("--com6-log", "--serial-log", dest="com6_log", type=pathlib.Path, help="Path to captured COM6 serial log")
-    ap.add_argument("--offline-fixture", choices=("all",), help="Run deterministic offline COM6 forensics CI suite")
+    ap.add_argument("--offline-fixture", choices=("all", "wave49-all"), help="Run deterministic offline COM6 forensics CI suite")
     ap.add_argument("--strict-p1", action="store_true", help="Treat P1 subsystem alerts as FAIL (exit 2)")
+    ap.add_argument("--strict-gpu2-metal", action="store_true", help="Also treat known SBRendererService CIKernelMetalLib.h gpu2-metal fatal errors as P1 blockers")
     ap.add_argument("--usb-loss-threshold", type=int, default=0, help="Warn threshold for QCOM USB LOSS counters (default: 0)")
     ap.add_argument("--cam-ois-sysctl", default=None, help="Optional hw.nx789j_cam_ois value (ASCII int or raw binary string)")
     ap.add_argument("--cam-ois-file", type=pathlib.Path, help="Optional file containing raw hw.nx789j_cam_ois capture bytes")
-    ap.add_argument("--accept-json", type=pathlib.Path, help="Optional *accept*.json for batt_dc/batt_c, pre_wakes, accel & StripingDump anomaly gates")
+    ap.add_argument("--accept-json", type=pathlib.Path, help="Optional *accept*.json for Wave 48/49 runtime anomaly & sysctl gates")
+    ap.add_argument("--sysctls-file", type=pathlib.Path, help="Optional raw `sysctl hw.nx789j_*` text (or JSON) dump for zero-N/A live anomaly gates")
     ap.add_argument("--launchd-lookup-budget", type=int, default=DEFAULT_LAUNCHD_FAILED_LOOKUP_BUDGET, help=f"Budget for launchd failed lookup count (default: {DEFAULT_LAUNCHD_FAILED_LOOKUP_BUDGET})")
     ap.add_argument("--noise-prefix-budget", type=int, default=DEFAULT_TOP_NOISE_PREFIX_BUDGET, help=f"Budget for single top non-launchd COM6 prefix lines (default: {DEFAULT_TOP_NOISE_PREFIX_BUDGET})")
     ap.add_argument("--json-out", type=pathlib.Path, help="Write structured JSON report (pure LF)")
@@ -2575,8 +3248,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 when verdict is FAIL")
     args = ap.parse_args(argv)
 
-    if args.offline_fixture == "all":
-        res = run_offline_com6_forensics_suite()
+    if args.offline_fixture in ("all", "wave49-all"):
+        res = run_offline_com6_forensics_suite() if args.offline_fixture == "all" else run_offline_wave49_suite()
         out_txt = json.dumps(res, indent=2, ensure_ascii=False)
         print(out_txt)
         if args.json_out:
@@ -2585,19 +3258,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if res["overall_pass"] else 2
 
     if args.com6_log is None:
-        ap.error("Specify --com6-log PATH or --offline-fixture all")
+        ap.error("Specify --com6-log PATH or --offline-fixture <all|wave49-all>")
 
     cam_ois_raw: Optional[Any] = args.cam_ois_sysctl
     if args.cam_ois_file is not None:
         cam_ois_raw = args.cam_ois_file.read_bytes()
 
-    rt_obj: Optional[Dict[str, Any]] = None
-    if args.accept_json is not None:
-        rt_obj = json.loads(args.accept_json.read_text(encoding="utf-8", errors="replace"))
+    rt_obj = load_runtime_telemetry(args.accept_json, args.sysctls_file)
 
     rep = analyze_com6_file(
         args.com6_log,
         strict_p1=args.strict_p1,
+        strict_gpu2_metal=args.strict_gpu2_metal,
         usb_loss_warn_threshold=args.usb_loss_threshold,
         cam_ois_sysctl=cam_ois_raw,
         runtime_telemetry=rt_obj,

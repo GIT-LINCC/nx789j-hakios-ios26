@@ -251,19 +251,21 @@ def parse_cam_stats(text: str) -> Dict[str, Any]:
         "live", "live_on", "live_sensor", "live_frames",
         "s0", "s1", "s2", "s3",
         "vcm_ok", "vcm_pos", "vcm_steps", "ois_mode", "ois_err",
+        "ois_en", "ois_fault", "ois_ok", "ois_cal", "ois_last",
+        "ois_srvoff", "ois_rty", "ois_dfr", "ois_probe", "vcm_sync",
         "pd_en", "pd_frames", "pd_err",
         "live_err", "live_rearm", "live_ovf", "live_wdog", "dma_held",
         "active", "q",
         "exp_delay", "exp_w", "exp_p",
     }
-    hex_fields = {"s3_id", "s0_id", "s3a_tpg", "s3a_csid", "s3a_vfe", "s3a_fnv", "s3a_sf", "s3b_fnv"}
-    pair_fields = {"cmddb", "smmu_smr", "smmu_cb", "s3_bus", "s0_bus", "camcc"}
+    hex_fields = {"s3_id", "s0_id", "s3a_tpg", "s3a_csid", "s3a_vfe", "s3a_fnv", "s3a_sf", "s3b_fnv", "ois_rb"}
+    pair_fields = {"cmddb", "smmu_smr", "smmu_cb", "s3_bus", "s0_bus", "camcc", "ois_rec"}
 
     for tok in target_line.split():
         if "=" not in tok:
             continue
         k, v = tok.split("=", 1)
-        if k in ("dev", "state"):
+        if k in ("dev", "state", "ois_st"):
             out[k] = v
         elif k in int_fields:
             out[k] = _parse_int(v, 10)
@@ -742,6 +744,21 @@ def verify_camera_live(
                 "dcam_exp_delay_calibrated",
                 int(stats["exp_delay"]) == exp_want,
                 f"live_sensor={lsid} exp_delay={stats['exp_delay']} (expected N+{exp_want})",
+            )
+        # Wave 49 (763334e): 5-state OIS (`ois_st`) & VCM sync (`vcm_sync==1` when active; `unprobed` zero-FP when idle)
+        if stats.get("ois_st") is not None or stats.get("vcm_sync") is not None:
+            ois_st_v = stats.get("ois_st")
+            vcm_sync_v = stats.get("vcm_sync")
+            ois_fault_v = int(stats.get("ois_fault") or 0)
+            ois_err_v = int(stats.get("ois_err") or 0)
+            valid_st = ois_st_v in (None, "unprobed", "active", "standby", "disabled", "fault")
+            is_act = (ois_st_v == "active") or (stats.get("live_on") == 1 and (stats.get("ois_mode") or 0) > 0)
+            vcm_ok_w49 = (not is_act) or (vcm_sync_v is None) or (int(vcm_sync_v) == 1)
+            ois_st_ok = valid_st and (ois_st_v != "fault") and ois_fault_v == 0 and ois_err_v == 0 and vcm_ok_w49
+            _chk(
+                "dcam_ois_st_and_vcm_sync_healthy",
+                ois_st_ok,
+                f"ois_probe={stats.get('ois_probe')} ois_st={ois_st_v} vcm_sync={vcm_sync_v} ois_fault={ois_fault_v} ois_err={ois_err_v}",
             )
 
     # Wave 40 Iron Law 2: Explicitly flag ois_mode=0 on main sensor after/during capture frames

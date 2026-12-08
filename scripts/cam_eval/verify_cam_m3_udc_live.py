@@ -118,19 +118,20 @@ def parse_cam_stats_extended(text: str) -> Dict[str, Any]:
         "s0", "s1", "s2", "s3",
         "vcm_ok", "vcm_pos", "vcm_steps",
         "ois_mode", "ois_en", "ois_err", "ois_fault", "ois_ok", "ois_cal", "ois_last",
+        "ois_srvoff", "ois_rty", "ois_dfr", "ois_probe", "vcm_sync",
         "pd_en", "pd_frames", "pd_err",
         "live_err", "live_rearm", "live_ovf", "live_wdog", "dma_held",
         "active", "q",
         "exp_delay", "exp_w", "exp_p",
     }
     hex_fields = {"s3_id", "s0_id", "s3a_tpg", "s3a_csid", "s3a_vfe", "s3a_fnv", "s3a_sf", "s3b_fnv", "ois_rb"}
-    pair_fields = {"cmddb", "smmu_smr", "smmu_cb", "s3_bus", "s0_bus", "camcc"}
+    pair_fields = {"cmddb", "smmu_smr", "smmu_cb", "s3_bus", "s0_bus", "camcc", "ois_rec"}
 
     for tok in target_line.split():
         if "=" not in tok:
             continue
         k, v = tok.split("=", 1)
-        if k in ("dev", "state", "af_cal", "eep"):
+        if k in ("dev", "state", "af_cal", "eep", "ois_st"):
             out[k] = v
         elif k in int_fields:
             try:
@@ -467,16 +468,28 @@ def verify_cam_m3_udc_chain(
     ois_err_ok = ((act.get("ois_err") or 0) == 0)
     ois_fault_ok = ((act.get("ois_fault") or 0) == 0)
     ois_mode_ok = (act.get("ois_mode") == 1)
+    ois_st_act_ok = (act.get("ois_st") in (None, "active"))
+    vcm_sync_act_ok = (act.get("vcm_sync") in (None, 1))
     ois_sysctl_ok = True
     if cam_ois_active is not None:
         ois_sysctl_ok = bool(ois_act["valid"] and ois_act["value"] == 1)
     a2 = _chk(
         "stage_a_ois_closed_loop",
         "stage_a_dw9784_ois_closed_loop_active",
-        bool(act.get("present") and ois_mode_ok and ois_en_ok and ois_err_ok and ois_fault_ok and ois_sysctl_ok),
+        bool(
+            act.get("present")
+            and ois_mode_ok
+            and ois_en_ok
+            and ois_err_ok
+            and ois_fault_ok
+            and ois_st_act_ok
+            and vcm_sync_act_ok
+            and ois_sysctl_ok
+        ),
         (
             f"ois_mode={act.get('ois_mode')} ois_en={act.get('ois_en')} ois_err={act.get('ois_err', 0)} "
-            f"ois_fault={act.get('ois_fault', 0)} hw.nx789j_cam_ois={ois_act['value']}({ois_act['encoding']})"
+            f"ois_fault={act.get('ois_fault', 0)} ois_st={act.get('ois_st')} vcm_sync={act.get('vcm_sync')} "
+            f"hw.nx789j_cam_ois={ois_act['value']}({ois_act['encoding']})"
         ),
     )
 
@@ -601,6 +614,7 @@ def verify_cam_m3_udc_chain(
     )
 
     idl_ois_sysctl_ok = True if cam_ois_idle is None else bool(ois_idl["valid"])
+    idl_ois_st_ok = (idl.get("ois_st") in (None, "unprobed", "standby", "disabled"))
     d2 = _chk(
         "stage_d_idle_powerdown",
         "stage_d_dw9784_ois_powered_down_zero_faults",
@@ -609,10 +623,11 @@ def verify_cam_m3_udc_chain(
             and idl.get("ois_mode") == 0
             and (idl.get("ois_err") or 0) == 0
             and (idl.get("ois_fault") or 0) == 0
+            and idl_ois_st_ok
             and idl_ois_sysctl_ok
         ),
         (
-            f"idle_ois_mode={idl.get('ois_mode')} ois_err={idl.get('ois_err', 0)} "
+            f"idle_ois_mode={idl.get('ois_mode')} ois_st={idl.get('ois_st')} ois_err={idl.get('ois_err', 0)} "
             f"ois_fault={idl.get('ois_fault', 0)} cam_ois_idle={ois_idl['value']}({ois_idl['encoding']})"
         ),
     )
@@ -855,7 +870,7 @@ def _make_offline_m3_udc_fixture() -> Dict[str, Any]:
         "live=1 live_on=1 live_sensor=1 live_frames=482 s0=0 s1=482 s2=0 s3=0 "
         "vcm_ok=1 vcm_pos=518 vcm_steps=24 ois_mode=1 af_cal=210/780/512 pd_en=1 pd_frames=476 pd_err=0 eep=0x7/0x7 "
         "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=4 active=1 camcc=1/1 q=0 "
-        "exp_delay=2 exp_w=64 exp_p=62 ois_en=1 ois_err=0 ois_fault=0 ois_ok=1 ois_cal=1 ois_last=1 ois_rb=0x0001\n"
+        "exp_delay=2 exp_w=64 exp_p=62 ois_en=1 ois_err=0 ois_fault=0 ois_ok=1 ois_cal=1 ois_last=1 ois_rb=0x0001 ois_rec=0/0 ois_srvoff=0 ois_rty=0 ois_dfr=0 ois_probe=1 ois_st=active vcm_sync=1\n"
     )
     idle_stats = (
         "dev=nx789j mode=0 state=idle cmddb=0/16 pm8010m=0 smmu_smr=0/0 smmu_cb=0/0 "
@@ -867,7 +882,7 @@ def _make_offline_m3_udc_fixture() -> Dict[str, Any]:
         "live=1 live_on=0 live_sensor=1 live_frames=540 s0=0 s1=482 s2=58 s3=0 "
         "vcm_ok=0 vcm_pos=200 vcm_steps=24 ois_mode=0 af_cal=0/0/416 pd_en=1 pd_frames=476 pd_err=0 eep=0x0/0x0 "
         "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0 "
-        "exp_delay=2 exp_w=64 exp_p=64 ois_en=1 ois_err=0 ois_fault=0 ois_ok=0 ois_cal=0 ois_last=0 ois_rb=0xffff\n"
+        "exp_delay=2 exp_w=64 exp_p=64 ois_en=1 ois_err=0 ois_fault=0 ois_ok=0 ois_cal=0 ois_last=0 ois_rb=0xffff ois_rec=0/0 ois_srvoff=0 ois_rty=0 ois_dfr=0 ois_probe=0 ois_st=standby vcm_sync=0\n"
     )
     cam3ad_log = "\n".join([
         "cam3ad: ready on /private/var/tmp/cam3ad.sock (pd_shm=/private/var/tmp/cam3ad_pd.shm, swreg_shm=/private/var/tmp/cam3ad_swreg.shm, m4_shm=/private/var/tmp/cam3ad_m4.shm[lazy], pid=13)",
