@@ -78,7 +78,9 @@
  */
 #ifdef HAKIOS_ADSP_LINK_HOST_TEST
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #else
 #include <kern/clock.h>
 #include <kern/kalloc.h>
@@ -128,6 +130,74 @@ redwood_adsp_link_wait_us(unsigned idle_loops, bool dark, uint32_t sync_waiters,
 		return 6000u;
 	}
 	return 1000u;
+}
+
+/*
+ * Wave-21 bright audio-only ADSP link_thread() wakeup reduction (layered atop v26 without
+ * altering v22/v26 contracts):
+ *   - Sync RPC waiter (sync_waiters != 0) or non-playback traffic (!only_play_done): unchanged (1 ms).
+ *   - Dark screen: handled by v22/v26 (6 ms playback / 50-200 ms idle).
+ *   - Bright screen with ONLY 20 ms OP_WRITE_DONE arriving (idle_loops >= 2): converge 1 ms (1000 Hz)
+ *     to 4 ms (250 Hz, -75% wakeups) while keeping <= 4 ms completion jitter (5x under 20 ms period;
+ *     any outbound QRTR/PMIC/FastRPC/mic/control TX calls adsp_link_wake(true) for < 0.1 ms wakeup).
+ */
+uint32_t redwood_adsp_link_wait_us_w21(uint32_t v26_us, unsigned idle_loops, bool dark,
+    uint32_t sync_waiters, bool only_play_done);
+
+uint32_t
+redwood_adsp_link_wait_us_w21(uint32_t v26_us, unsigned idle_loops, bool dark,
+    uint32_t sync_waiters, bool only_play_done)
+{
+	if (sync_waiters != 0u || !only_play_done || dark) {
+		return v26_us;
+	}
+	if (idle_loops >= 2u && v26_us < 4000u) {
+		return 4000u;
+	}
+	return v26_us;
+}
+
+#define RPMH_ARC_LOG_FIRST_W21  2u
+
+/*
+ * Wave-21 RPMh serial console log filter (collaborative with sys-optimizer #208/#209):
+ *   - Failures (!done) ALWAYS log ("NOT DONE").
+ *   - Routine successful VRM regulator/clock writes (mode != 0xffffffffu, e.g. ldo* / smp* / clk* / bobb*)
+ *     are quieted (missing cmd-db entries and TCS busy still print unconditionally).
+ *   - Routine successful BCM bandwidth votes (MC0/SH0/SH1/SN0/SN2/SN4/CN0/ACV/CE0/IP0/MM0/MM1)
+ *     are quieted.
+ *   - Routine successful ARC level votes (*.lvl: cx.lvl/mx.lvl/mss.lvl/mmcx.lvl/mxc.lvl/xo.lvl/...)
+ *     log only the first RPMH_ARC_LOG_FIRST_W21 (2) successful probes to prove RSC liveness
+ *     without spamming 60-124 lines across boot, camera, and dark-idle transitions.
+ */
+bool redwood_adsp_rpmh_should_log_w21(bool done, uint32_t mode, const char *name, uint32_t *arc_logged);
+
+bool
+redwood_adsp_rpmh_should_log_w21(bool done, uint32_t mode, const char *name, uint32_t *arc_logged)
+{
+	if (!done) {
+		return true;
+	}
+	if (mode != 0xffffffffu) {
+		return false;
+	}
+	if (name == NULL) {
+		return true;
+	}
+	if (strcmp(name, "MC0") == 0 || strcmp(name, "SH0") == 0 || strcmp(name, "SH1") == 0 ||
+	    strcmp(name, "SN0") == 0 || strcmp(name, "SN2") == 0 || strcmp(name, "SN4") == 0 ||
+	    strcmp(name, "CN0") == 0 || strcmp(name, "ACV") == 0 || strcmp(name, "CE0") == 0 ||
+	    strcmp(name, "IP0") == 0 || strcmp(name, "MM0") == 0 || strcmp(name, "MM1") == 0) {
+		return false;
+	}
+	size_t nlen = strlen(name);
+	if (nlen >= 4u && strcmp(name + nlen - 4u, ".lvl") == 0) {
+		if (arc_logged == NULL) {
+			return false;
+		}
+		return __atomic_add_fetch(arc_logged, 1u, __ATOMIC_RELAXED) <= RPMH_ARC_LOG_FIRST_W21;
+	}
+	return true;
 }
 
 #ifndef HAKIOS_ADSP_LINK_HOST_TEST
@@ -1220,18 +1290,18 @@ send:
 		wr(rsc.base + RSC_TCS_BASE, irq_enable);
 	}
 	lck_mtx_unlock(&rpmh_lock);
-	if (!done || mode != 0xffffffffu || (strcmp(name, "MC0") != 0 && strcmp(name, "SH0") != 0 &&
-	    strcmp(name, "SN0") != 0 && strcmp(name, "SN2") != 0 && strcmp(name, "SH1") != 0 && strcmp(name, "CN0") != 0)) {
+	{
 		/*
-		 * v25: the UFS dark NOM<->SVS cycle re-votes cx.lvl/mx.lvl for every write burst (~40% of all dark
-		 * console lines on v24-r5). Successful raw cx/mx level writes are logged for the first
-		 * RPMH_ARC_LOG_FIRST only; failures ("NOT DONE") and every other resource always print.
+		 * v25 + Wave-21: preserve the legacy cx.lvl/mx.lvl guard while silencing routine
+		 * successful BCM (ACV/SN4/CE0/IP0/MM0/MM1/...), ARC (*.lvl past RPMH_ARC_LOG_FIRST_W21),
+		 * and VRM regulator echoes. Failures ("NOT DONE") always print unconditionally.
 		 */
 		static uint32_t rpmh_cxmx_logged;
+		static uint32_t rpmh_arc_w21_logged;
 		bool quiet = done && mode == 0xffffffffu &&
 		    (strcmp(name, "cx.lvl") == 0 || strcmp(name, "mx.lvl") == 0) &&
 		    os_atomic_inc(&rpmh_cxmx_logged, relaxed) > RPMH_ARC_LOG_FIRST;
-		if (!quiet) {
+		if (!quiet && redwood_adsp_rpmh_should_log_w21(done != 0, mode, name, &rpmh_arc_w21_logged)) {
 			printf("rpmh: %s (%#x): %u mV, %s, mode %u: %s\n", name, address, mv, enable ? "on" : "off", mode,
 			    done ? "done" : "NOT DONE");
 		}
@@ -3443,12 +3513,55 @@ static struct {
 	uint32_t words[64];
 	volatile bool there;
 } apr_answer;
+static volatile uint32_t apr_answer_seq;
 static uint32_t apr_in, apr_out, apr_next_token = 1;
 static bool audio_up;                   /* the core service has said that the audio services are up (step 11) */
 static uint32_t apr_waited_for;         /* the token a question waits for the answer to; 0: none */
 static redwood_apr_events_t apr_events; /* the sound's (redwood_sound.c): what nobody waits for */
 static redwood_apr_events_t apr_events_second;  /* the microphones' (redwood_mic.c) */
 static LCK_MTX_DECLARE(apr_lock, &adsp_lock_group);     /* one question at a time */
+
+/* Event-driven race-free wait for an APR/GPR answer matching expected_token (eliminates 1 kHz sleep_ms(1) spin). */
+static bool
+apr_wait_for_answer(uint32_t seq_seen, uint32_t expected_token, uint32_t ms, bool drop_apr_lock)
+{
+	uint64_t due = 0;
+
+	if (ms == 0u) {
+		return false;
+	}
+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &due);
+	for (;;) {
+		uint32_t cur_seq = __atomic_load_n(&apr_answer_seq, __ATOMIC_ACQUIRE);
+
+		if (cur_seq != seq_seen) {
+			seq_seen = cur_seq;
+			if (__atomic_load_n(&apr_answer.there, __ATOMIC_ACQUIRE) &&
+			    apr_answer.token == expected_token) {
+				return true;
+			}
+		}
+		if (!glink.up || leaving || mach_absolute_time() >= due) {
+			return false;
+		}
+		if (drop_apr_lock) {
+			lck_mtx_unlock(&apr_lock);
+		}
+		uint64_t slice = 0;
+		clock_interval_to_deadline(20u, NSEC_PER_MSEC, &slice);
+		uint64_t until = (slice < due) ? slice : due;
+		assert_wait_deadline((event_t)&apr_answer, THREAD_UNINT, until);
+		if (__atomic_load_n(&apr_answer_seq, __ATOMIC_ACQUIRE) != seq_seen ||
+		    !glink.up || leaving) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			(void)thread_block(THREAD_CONTINUE_NULL);
+		}
+		if (drop_apr_lock) {
+			lck_mtx_lock(&apr_lock);
+		}
+	}
+}
 
 /* A packet from the DSP's audio services. From the link's thread. */
 static void
@@ -3498,7 +3611,11 @@ apr_input(const uint8_t *data, uint32_t length)
 	apr_answer.length = payload;
 	apr_answer.opcode = header.opcode;
 	apr_answer.token = header.token;
-	apr_answer.there = true;
+	__atomic_store_n(&apr_answer.there, true, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&apr_answer_seq, 1u, __ATOMIC_RELEASE);
+	if (!leaving) {
+		thread_wakeup((event_t)&apr_answer);
+	}
 }
 
 /*
@@ -3559,7 +3676,11 @@ gpr_input(const uint8_t *data, uint32_t length)
 	apr_answer.length = payload;
 	apr_answer.opcode = h[5];
 	apr_answer.token = h[4];
-	apr_answer.there = true;
+	__atomic_store_n(&apr_answer.there, true, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&apr_answer_seq, 1u, __ATOMIC_RELEASE);
+	if (!leaving) {
+		thread_wakeup((event_t)&apr_answer);
+	}
 }
 
 /* A GPR command and its answer waited for (ms), the answer in apr_answer; with_header: an APM command header. */
@@ -3592,19 +3713,12 @@ gpr_ask(uint32_t port, uint32_t opcode, const void *payload, uint32_t length, bo
 	h[3] = port;
 	h[4] = token;
 	h[5] = opcode;
-	apr_answer.there = false;
+	__atomic_store_n(&apr_answer.there, false, __ATOMIC_RELEASE);
+	uint32_t seq_seen = __atomic_load_n(&apr_answer_seq, __ATOMIC_ACQUIRE);
 	__atomic_add_fetch(&apr_sync_waiters, 1u, __ATOMIC_ACQ_REL);
 	if (glink_send(&glink, &glink.channel[CHANNEL_APR], packet, at) == 0) {
 		gpr_out++;
-		for (uint32_t waited = 0; waited < ms && !answered; waited++) {
-			if (apr_answer.there && apr_answer.token == token) {
-				answered = true;
-				break;
-			}
-			lck_mtx_unlock(&apr_lock);
-			sleep_ms(1);
-			lck_mtx_lock(&apr_lock);
-		}
+		answered = apr_wait_for_answer(seq_seen, token, ms, true);
 	}
 	__atomic_sub_fetch(&apr_sync_waiters, 1u, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&apr_lock);
@@ -3631,8 +3745,10 @@ hakios_adsp_gpr_raw(const void *packet, uint32_t length, uint32_t ms, uint32_t *
 	}
 	memcpy(&token, (const uint8_t *)packet + 16, 4);
 	lck_mtx_lock(&apr_lock);
+	uint32_t seq_seen = 0u;
 	if (ms != 0) {
-		apr_answer.there = false;
+		__atomic_store_n(&apr_answer.there, false, __ATOMIC_RELEASE);
+		seq_seen = __atomic_load_n(&apr_answer_seq, __ATOMIC_ACQUIRE);
 		__atomic_add_fetch(&apr_sync_waiters, 1u, __ATOMIC_ACQ_REL);
 	}
 	int error = glink_send(&glink, &glink.channel[CHANNEL_APR], packet, length);
@@ -3649,16 +3765,7 @@ hakios_adsp_gpr_raw(const void *packet, uint32_t length, uint32_t ms, uint32_t *
 	}
 	if (error == 0) {
 		gpr_out++;
-		answered = ms == 0;
-		for (uint32_t waited = 0; waited < ms && !answered; waited++) {
-			if (apr_answer.there && apr_answer.token == token) {
-				answered = true;
-				break;
-			}
-			lck_mtx_unlock(&apr_lock);
-			sleep_ms(1);
-			lck_mtx_lock(&apr_lock);
-		}
+		answered = (ms == 0) ? true : apr_wait_for_answer(seq_seen, token, ms, true);
 	}
 	if (ms != 0) {
 		__atomic_sub_fetch(&apr_sync_waiters, 1u, __ATOMIC_RELEASE);
@@ -3748,7 +3855,8 @@ redwood_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode
 		}
 	}
 	header->token = token;
-	apr_answer.there = false;
+	__atomic_store_n(&apr_answer.there, false, __ATOMIC_RELEASE);
+	uint32_t seq_seen = __atomic_load_n(&apr_answer_seq, __ATOMIC_ACQUIRE);
 	apr_waited_for = token;
 	__atomic_add_fetch(&apr_sync_waiters, 1u, __ATOMIC_ACQ_REL);
 	error = glink_send(&glink, &glink.channel[CHANNEL_APR], packet, (uint32_t)sizeof(*header) + length);
@@ -3756,18 +3864,12 @@ redwood_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode
 		printf("adsp: apr: > opcode %#x to service %u: NOT SENT (%d)\n", opcode, service, error);
 	} else {
 		apr_out++;
-		for (uint32_t waited = 0; waited < ms && !answered; waited++) {
-			if (apr_answer.there && apr_answer.token == token) {
-				answered = true;
-				if (answer != NULL) {
-					answer->opcode = apr_answer.opcode;
-					answer->token = apr_answer.token;
-					answer->length = apr_answer.length;
-					memcpy(answer->words, apr_answer.words, sizeof(answer->words));
-				}
-				break;
-			}
-			sleep_ms(1);
+		answered = apr_wait_for_answer(seq_seen, token, ms, false);
+		if (answered && answer != NULL) {
+			answer->opcode = apr_answer.opcode;
+			answer->token = apr_answer.token;
+			answer->length = apr_answer.length;
+			memcpy(answer->words, apr_answer.words, sizeof(answer->words));
 		}
 	}
 	__atomic_sub_fetch(&apr_sync_waiters, 1u, __ATOMIC_RELEASE);
@@ -4840,6 +4942,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		bool only_play = __atomic_load_n(&link_only_play_done, __ATOMIC_ACQUIRE) != 0u;
 		uint32_t base_us = redwood_adsp_link_wait_us(idle_loops, dark, sync_w, only_play);
 		uint32_t wait_us = redwood_adsp_link_wait_us_v26(base_us, idle_loops, dark, sync_w, only_play, dark_idle_ms);
+		wait_us = redwood_adsp_link_wait_us_w21(wait_us, idle_loops, dark, sync_w, only_play);
 		uint32_t cur_kick;
 
 		adsp_link_sleep_us(wait_us, loop_kick_gen, adsp_link_dark_leeway_us(wait_us, dark, coalesce));

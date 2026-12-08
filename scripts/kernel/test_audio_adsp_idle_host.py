@@ -81,7 +81,20 @@ extern bool hakios_dada_feeder_can_park(bool idle_en, bool panel_off, bool amps_
 extern uint32_t hakios_dada_amp_watcher_sleep_ms(bool amps_on, uint32_t vmode,
     bool route_pending, uint32_t depop_wait_ticks);
 extern uint32_t hakios_dada_feeder_park_wait_ms(bool panel_off, bool local_amp_allowed);
+extern bool hakios_dada_feeder_can_park_w21(bool idle_en, bool panel_off, bool amps_on,
+    uint32_t vmode, uint32_t ring_avail, uint32_t mic_wants,
+    bool depop_busy, uint32_t silent_periods,
+    uint64_t now_ticks, uint64_t last_activity_ticks,
+    uint64_t min_quiet_ticks, uint64_t bright_quiet_ticks,
+    bool local_amp_allowed);
+extern bool hakios_dada_feeder_send_retry_plan(uint32_t consecutive_fails, uint32_t *backoff_ms_out);
+extern void hakios_dada_underrun_conceal(int16_t *pcm, uint32_t take, uint32_t period_frames);
+extern void hakios_dada_underrun_recover_fadein(int16_t *pcm, uint32_t take);
+extern uint32_t hakios_dada_mic_idle_wait_ms(void);
 extern uint32_t redwood_adsp_link_wait_us(unsigned idle_loops, bool dark, uint32_t sync_waiters, bool only_play_done);
+extern uint32_t redwood_adsp_link_wait_us_w21(uint32_t v26_us, unsigned idle_loops, bool dark,
+    uint32_t sync_waiters, bool only_play_done);
+extern bool redwood_adsp_rpmh_should_log_w21(bool done, uint32_t mode, const char *name, uint32_t *arc_logged);
 
 static void
 test_volte_ring_simulation(void)
@@ -304,12 +317,138 @@ test_adsp_link_wait_policy(void)
 	printf("[PASS] ADSP GLINK link_thread adaptive poll policy (1ms/6ms/10ms/50ms) verified\n");
 }
 
+static void
+test_wave21_audio_adsp_and_rpmh(void)
+{
+	/* 1. Wave-21 ADSP bright audio-only link_thread convergence (1000 Hz -> 250 Hz, -75% wakeups) */
+	assert(redwood_adsp_link_wait_us_w21(1000u, 0u,  false, 0u, true)  == 1000u); /* burst stays 1 ms */
+	assert(redwood_adsp_link_wait_us_w21(1000u, 1u,  false, 0u, true)  == 1000u);
+	assert(redwood_adsp_link_wait_us_w21(1000u, 2u,  false, 0u, true)  == 4000u); /* bright OP_WRITE_DONE -> 4 ms */
+	assert(redwood_adsp_link_wait_us_w21(1000u, 49u, false, 0u, true)  == 4000u);
+	assert(redwood_adsp_link_wait_us_w21(10000u, 50u, false, 0u, true) == 10000u); /* deep idle untouched */
+	assert(redwood_adsp_link_wait_us_w21(1000u, 20u, false, 1u, true)  == 1000u); /* sync RPC waiter forces 1 ms */
+	assert(redwood_adsp_link_wait_us_w21(1000u, 20u, false, 0u, false) == 1000u); /* QRTR/PMIC/mic stays 1 ms */
+	assert(redwood_adsp_link_wait_us_w21(6000u, 20u, true,  0u, true)  == 6000u); /* dark screen v22/v26 untouched */
+
+	/* 2. Wave-21 RPMh console quiet filter (collaborative #208/#209): replay v58-wave20/21 boot + shutdown */
+	uint32_t arc_logged = 0u;
+	uint32_t rpmh_boot_lines = 0u;
+	static const char *const bcm_list[] = {
+		"MC0", "SH0", "SH1", "SN0", "SN2", "SN4", "CN0", "ACV", "CE0", "IP0", "MM0", "MM1"
+	};
+	for (size_t i = 0; i < sizeof(bcm_list) / sizeof(bcm_list[0]); i++) {
+		assert(!redwood_adsp_rpmh_should_log_w21(true,  0xffffffffu, bcm_list[i], &arc_logged));
+		assert( redwood_adsp_rpmh_should_log_w21(false, 0xffffffffu, bcm_list[i], &arc_logged)); /* NOT DONE prints! */
+	}
+	/* Routine VRM regulator/clock writes (mode != 0xffffffffu): success quieted, failure ALWAYS logs */
+	static const char *const reg_list[] = {
+		"smpi7", "ldof3", "clka3", "smpf5", "clka1", "ldof2", "smpg3", "smpd4",
+		"ldok6", "ldob14", "ldom1", "ldom3", "ldom5", "ldom7", "bobb1"
+	};
+	for (size_t i = 0; i < sizeof(reg_list) / sizeof(reg_list[0]); i++) {
+		assert(!redwood_adsp_rpmh_should_log_w21(true,  0u, reg_list[i], &arc_logged));
+		assert(!redwood_adsp_rpmh_should_log_w21(true,  7u, reg_list[i], &arc_logged));
+		assert( redwood_adsp_rpmh_should_log_w21(false, 0u, reg_list[i], &arc_logged));
+	}
+	/* Routine ARC *.lvl writes (cx.lvl/mx.lvl/mss.lvl/mmcx.lvl/mxc.lvl/xo.lvl): first 2 only, failure ALWAYS logs */
+	static const char *const arc_list[] = {
+		"cx.lvl", "mx.lvl", "mss.lvl", "mmcx.lvl", "mxc.lvl", "xo.lvl"
+	};
+	for (int rep = 0; rep < 10; rep++) {
+		for (size_t i = 0; i < sizeof(arc_list) / sizeof(arc_list[0]); i++) {
+			if (redwood_adsp_rpmh_should_log_w21(true, 0xffffffffu, arc_list[i], &arc_logged)) {
+				rpmh_boot_lines++;
+			}
+		}
+	}
+	assert(rpmh_boot_lines == 2u && arc_logged == 60u);
+	assert(redwood_adsp_rpmh_should_log_w21(false, 0xffffffffu, "cx.lvl", &arc_logged));
+	assert(redwood_adsp_rpmh_should_log_w21(false, 0xffffffffu, "mss.lvl", &arc_logged));
+	assert(redwood_adsp_rpmh_should_log_w21(true,  0xffffffffu, "custom_probe", &arc_logged)); /* unknown stays visible */
+
+	/* 3. Wave-21 partial-underrun anti-click concealment & recovery fade-in (pure fixed-point) */
+	int16_t pcm[960 * 2];
+	for (uint32_t i = 0; i < 960u * 2u; i++) {
+		pcm[i] = 16000;
+	}
+	/* Full period (take == 960) MUST remain 100% untouched */
+	hakios_dada_underrun_conceal(pcm, 960u, 960u);
+	assert(pcm[0] == 16000 && pcm[959 * 2] == 16000);
+	/* Empty period (take == 0) MUST zero-fill entire period cleanly */
+	hakios_dada_underrun_conceal(pcm, 0u, 960u);
+	assert(pcm[0] == 0 && pcm[959 * 2] == 0);
+
+	/* Partial underrun with tail >= 16 (take=480): keeps all 480 valid frames bit-exact,
+	 * then linearly ramps tail frames 480..543 from 16000 -> 0 and zeros 544..959! */
+	for (uint32_t i = 0; i < 480u * 2u; i++) {
+		pcm[i] = 16000;
+	}
+	memset(pcm + 480u * 2u, 0x55, 480u * 2u * sizeof(int16_t));
+	hakios_dada_underrun_conceal(pcm, 480u, 960u);
+	assert(pcm[0] == 16000 && pcm[479 * 2] == 16000); /* 100% lossless valid samples */
+	assert(pcm[480 * 2] == 15750 && pcm[543 * 2] == 0);
+	for (uint32_t f = 479u; f < 543u; f++) {
+		int32_t step = (int32_t)pcm[f * 2u] - (int32_t)pcm[(f + 1u) * 2u];
+		assert(step == 250); /* exact linear ramp 16000 / 64 = 250 per frame */
+	}
+	assert(pcm[544 * 2] == 0 && pcm[959 * 2] == 0);
+
+	/* Tight-tail partial underrun (take=950, tail=10 < 16): fades last 32 valid frames (918..949) to 0 */
+	for (uint32_t i = 0; i < 950u * 2u; i++) {
+		pcm[i] = -12800;
+	}
+	hakios_dada_underrun_conceal(pcm, 950u, 960u);
+	assert(pcm[917 * 2] == -12800);
+	assert(pcm[918 * 2] == -12400 && pcm[949 * 2] == 0);
+	assert(pcm[950 * 2] == 0 && pcm[959 * 2] == 0);
+
+	/* Recovery fade-in over first 32 frames (0.67 ms): frame 0 = 0, monotone ramp, frame >= 32 untouched */
+	for (uint32_t i = 0; i < 960u * 2u; i++) {
+		pcm[i] = 16000;
+	}
+	hakios_dada_underrun_recover_fadein(pcm, 960u);
+	assert(pcm[0] == 0 && pcm[1] == 0);
+	assert(pcm[16 * 2] == 8000);
+	assert(pcm[31 * 2] == 15500);
+	assert(pcm[32 * 2] == 16000 && pcm[959 * 2] == 16000);
+
+	/* 4. Wave-21 feeder GLINK/ADSP transient send retry backoff (10/20/40/80/160 ms, bounded at 5) */
+	uint32_t bo = 0u;
+	assert(!hakios_dada_feeder_send_retry_plan(0u, &bo) && bo == 0u);
+	assert( hakios_dada_feeder_send_retry_plan(1u, &bo) && bo == 10u);
+	assert( hakios_dada_feeder_send_retry_plan(2u, &bo) && bo == 20u);
+	assert( hakios_dada_feeder_send_retry_plan(3u, &bo) && bo == 40u);
+	assert( hakios_dada_feeder_send_retry_plan(4u, &bo) && bo == 80u);
+	assert( hakios_dada_feeder_send_retry_plan(5u, &bo) && bo == 160u);
+	assert(!hakios_dada_feeder_send_retry_plan(6u, &bo) && bo == 0u);
+
+	/* 5. Wave-21 bright-idle feeder park (>= 500 silent periods / 10 s + all safety guards) & mic idle 5000 ms */
+	assert(hakios_dada_feeder_can_park_w21(true, false, false, 0u, 0u, 0u, false, 500u, 20000u, 10000u, 5000u, 10000u, true));
+	assert(hakios_dada_feeder_can_park_w21(true, false, false, 0u, 0u, 0u, false, 500u, 20000u, 0u,     5000u, 10000u, true));
+	assert(!hakios_dada_feeder_can_park_w21(false, false, false, 0u, 0u, 0u, false, 500u, 20000u, 10000u, 5000u, 10000u, true)); /* idle=0 */
+	assert(!hakios_dada_feeder_can_park_w21(true,  false, true,  0u, 0u, 0u, false, 500u, 20000u, 10000u, 5000u, 10000u, true)); /* amps on */
+	assert(!hakios_dada_feeder_can_park_w21(true,  false, false, 1u, 0u, 0u, false, 500u, 20000u, 10000u, 5000u, 10000u, true)); /* voice */
+	assert(!hakios_dada_feeder_can_park_w21(true,  false, false, 0u, 1u, 0u, false, 500u, 20000u, 10000u, 5000u, 10000u, true)); /* ring */
+	assert(!hakios_dada_feeder_can_park_w21(true,  false, false, 0u, 0u, 1u, false, 500u, 20000u, 10000u, 5000u, 10000u, true)); /* mic */
+	assert(!hakios_dada_feeder_can_park_w21(true,  false, false, 0u, 0u, 0u, true,  500u, 20000u, 10000u, 5000u, 10000u, true)); /* depop */
+	assert(!hakios_dada_feeder_can_park_w21(true,  false, false, 0u, 0u, 0u, false, 499u, 20000u, 10000u, 5000u, 10000u, true)); /* <10s periods */
+	assert(!hakios_dada_feeder_can_park_w21(true,  false, false, 0u, 0u, 0u, false, 500u, 19999u, 10000u, 5000u, 10000u, true)); /* <10s ticks */
+	assert(!hakios_dada_feeder_can_park_w21(true,  false, false, 0u, 0u, 0u, false, 500u, 5000u,  10000u, 5000u, 10000u, true)); /* monotonic */
+	/* Dark screen & external BT/USB-C preserve fast 5 s (250 period) park */
+	assert(hakios_dada_feeder_can_park_w21(true, true,  false, 0u, 0u, 0u, false, 250u, 10000u, 5000u, 5000u, 10000u, true));
+	assert(hakios_dada_feeder_can_park_w21(true, false, false, 0u, 0u, 0u, false, 250u, 10000u, 5000u, 5000u, 10000u, false));
+	assert(hakios_dada_mic_idle_wait_ms() == 5000u);
+
+	printf("[PASS] Wave-21 ADSP 4ms bright-play, RPMh quiet (60 ARC->2, BCM/reg->0, fail->100%%), underrun conceal/retry & bright-park/mic-5s verified\n");
+}
+
 int
 main(void)
 {
 	test_volte_ring_simulation();
 	test_feeder_and_amp_watcher_policies();
 	test_adsp_link_wait_policy();
+	test_wave21_audio_adsp_and_rpmh();
 	printf("ALL_DAUDIO_ADSP_IDLE_TESTS_PASS\n");
 	return 0;
 }
@@ -807,6 +946,11 @@ def check_pure_lf_and_invariants() -> None:
         "LCK_SPIN_DECLARE(mring_lock",
         "mring_epoch",
         "parks=%u parked=%u",
+        "hakios_dada_feeder_can_park_w21(",
+        "hakios_dada_feeder_send_retry_plan(",
+        "hakios_dada_underrun_conceal(",
+        "hakios_dada_underrun_recover_fadein(",
+        "hakios_dada_mic_idle_wait_ms(",
     ):
         assert tok in dau, f"missing {tok} in hakios_dada_audio.c"
 
@@ -848,9 +992,16 @@ def check_pure_lf_and_invariants() -> None:
         "NO ROOM IN OUR QUEUE",
         "NO ANSWER to all of",
         "THE AUDIO DSP'S LAST WORDS",
+        "redwood_adsp_link_wait_us_w21(",
+        "redwood_adsp_rpmh_should_log_w21(",
+        "RPMH_ARC_LOG_FIRST_W21",
+        "apr_answer_seq",
+        "apr_wait_for_answer(",
+        "thread_wakeup((event_t)&apr_answer);",
     ):
         assert tok in adsp, f"missing {tok} in redwood_adsp.c"
     assert "glink.trace = 60;" not in adsp, "ADSP glink.trace=60 spam must stay suppressed"
+    assert "while (!apr_answer.there && now_us()" not in adsp, "Wave-21: APR/GPR RPC wait must use event-driven apr_wait_for_answer()"
 
     # 4. redwood_audio.c: weak hook notify_volume called after unlocking audio_lock
     assert "hakios_dada_audio_notify_volume(" in aud

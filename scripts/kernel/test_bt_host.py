@@ -225,8 +225,24 @@ def test_static_redlines():
     assert "btsk_kick_inflight" in btsk_code and "btsk_drain_kicks_bounded" in btsk_code
     assert "btsk_conn_gen" in btsk_code
 
-    # Wave 18: BT console quiet + atomic kctl_up inside g_h4_lock + detached standby backoff
-    assert "if (logged++ < 4u)" in code_only, "bt: s3 local CC log must be capped at 4 lines"
+    # Wave 18 + Wave 21: BT console quiet (<=4 unique LE ADV dedup + bounded budgets) +
+    # atomic kctl_up inside g_h4_lock + detached standby backoff + 16 KiB FAT16 cluster streaming + cold-boot timing
+    assert "#define BT_FAT_STREAM_BUF_SZ    16384u" in BT_C, "FAT16 streaming buffer must match 16 KiB cluster size"
+    assert "#define REDWOOD_BT_LOG_LOCAL_CC_MAX     1u" in BT_C
+    assert "#define REDWOOD_BT_LOG_SCAN_CMD_MAX     1u" in BT_C
+    assert "#define REDWOOD_BT_LOG_LE_ADV_MAX       4u" in BT_C
+    assert "if (logged++ < REDWOOD_BT_LOG_LOCAL_CC_MAX)" in code_only
+    for w21_tok in (
+        "redwood_bt_disc_log_would_emit(",
+        "redwood_bt_disc_log_record(",
+        "redwood_bt_tx_wait_us(",
+        "redwood_bt_rx_event_poll_us(",
+        "redwood_bt_handshake_settle_ms(",
+        "redwood_bt_handshake_probe_timeout_ms(",
+        "bringup_ms=%u",
+        "bt: Stage 3 serving",
+    ):
+        assert w21_tok in code_only, f"Wave-21 BT symbol missing: {w21_tok}"
     kconn_fn = strip_c_comments(extract_func(BT_C, "static errno_t\nbt_kctl_connect("))
     idx_h4_lock = kconn_fn.index("lck_mtx_lock(&g_h4_lock);")
     idx_kctl_up = kconn_fn.index("__atomic_store_n(&g_bt_kctl_up, 1u")
@@ -441,6 +457,7 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w14("),
         extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w18("),
         extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w20("),
+        BT_C[BT_C.index("struct redwood_bt_disc_log_filter {"):BT_C.index("/*\n * Wave-20 LE Advertising Report")],
         extract_func(BLUETOOL_C, "static bool\nbluetool_plist_needs_upgrade("),
         BLUETOOL_C[BLUETOOL_C.index("enum bt_wait_action {"):BLUETOOL_C.index("static bool\nensure_kernel_bt_ready(")],
         BLUETOOL_C[BLUETOOL_C.index("#define BT_ROUTE_POLL_ACTIVE_MS"):BLUETOOL_C.index("static void\nwrite_bt_audio_state_file(")],
@@ -473,6 +490,7 @@ def test_suite_protocol_and_policy():
 #define GENI_S_IRQ_RX_DRAIN_MASK    (GENI_S_IRQ_RX_FIFO_RD_ERR | GENI_S_IRQ_RX_FIFO_WR_ERR | \
                                      GENI_S_IRQ_RX_FIFO_WM | GENI_S_IRQ_RX_FIFO_LAST)
 #define REDWOOD_BT_H4_CMD_MAX_LEN   259u
+#define REDWOOD_BT_LOG_LE_ADV_MAX   4u
 #define QCA_HCI_EVT_SYNC_CONN_CHANGED   0x2du
 #define QCA_HCI_LE_SUB_ENH_CONN_COMP_V2 0x29u
 #include "redwood_bt.h"
@@ -1795,6 +1813,61 @@ int main(void) {
         bluetool_bt_audio_route_step(&w20_fsm, &w16_a2dp, BT_AUDIO_ROUTE_BT_HFP, &w16_ap, &w16_tgt);
         assert(!w16_ap && w20_fsm.exit_debounce == 1u);
         printf("[PASS] Wave-20 LE ADV dedup/headroom, H4 aligned ring, pump_w20 & BlueTool fast-reconnect verified\n");
+
+        /* 18e. Wave-21: discovery console dedup filter + Stage 2 high-baud spin/sleep & handshake timing */
+        {
+            struct redwood_bt_disc_log_filter dflt;
+            memset(&dflt, 0, sizeof(dflt));
+            const uint8_t p1[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x01 };
+            const uint8_t p2[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x02 };
+            const uint8_t p3[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x03 };
+            const uint8_t p4[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x04 };
+            const uint8_t p5[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x05 };
+            /* Simulate v58-wave21 real log: 16 interleaved reports from 3 nearby peers -> exactly 3 lines! */
+            uint32_t emitted = 0u;
+            for (int r = 0; r < 16; r++) {
+                const uint8_t *addr = (r % 3 == 0) ? p1 : ((r % 3 == 1) ? p2 : p3);
+                if (redwood_bt_disc_log_would_emit(&dflt, addr, REDWOOD_BT_LOG_LE_ADV_MAX)) {
+                    assert(redwood_bt_disc_log_record(&dflt, addr, REDWOOD_BT_LOG_LE_ADV_MAX));
+                    emitted++;
+                } else {
+                    assert(!redwood_bt_disc_log_record(&dflt, addr, REDWOOD_BT_LOG_LE_ADV_MAX));
+                }
+            }
+            assert(emitted == 3u && dflt.seen_cnt == 3u && dflt.total_logged == 3u);
+            /* 4th distinct peer passes; 5th distinct peer capped at REDWOOD_BT_LOG_LE_ADV_MAX (4) */
+            assert(redwood_bt_disc_log_record(&dflt, p4, REDWOOD_BT_LOG_LE_ADV_MAX));
+            assert(dflt.seen_cnt == 4u && dflt.total_logged == 4u);
+            assert(!redwood_bt_disc_log_would_emit(&dflt, p5, REDWOOD_BT_LOG_LE_ADV_MAX));
+            assert(!redwood_bt_disc_log_record(&dflt, p5, REDWOOD_BT_LOG_LE_ADV_MAX));
+            assert(!redwood_bt_disc_log_would_emit(NULL, p1, 4u));
+            assert(!redwood_bt_disc_log_record(&dflt, NULL, 4u));
+
+            /* Stage 2 high-baud TX wait: 15 us spin for iter 0..15, then 50 us sleep; Stage 3 & 115200 NEVER spin */
+            bool spin = false;
+            assert(redwood_bt_tx_wait_us(3200000u, 0u,  false, &spin) == 15u && spin == true);
+            assert(redwood_bt_tx_wait_us(3200000u, 15u, false, &spin) == 15u && spin == true);
+            assert(redwood_bt_tx_wait_us(3200000u, 16u, false, &spin) == 50u && spin == false);
+            assert(redwood_bt_tx_wait_us(115200u,  0u,  false, &spin) == 50u && spin == false);
+            assert(redwood_bt_tx_wait_us(3200000u, 0u,  true,  &spin) == 50u && spin == false);
+
+            /* Stage 2 high-baud RX event poll: 25 us spin for iter 0..7, then 100 us sleep; 115200 NEVER spins */
+            assert(redwood_bt_rx_event_poll_us(3200000u, 0u, &spin) == 25u  && spin == true);
+            assert(redwood_bt_rx_event_poll_us(3200000u, 7u, &spin) == 25u  && spin == true);
+            assert(redwood_bt_rx_event_poll_us(3200000u, 8u, &spin) == 100u && spin == false);
+            assert(redwood_bt_rx_event_poll_us(115200u,  0u, &spin) == 100u && spin == false);
+
+            /* Handshake settle + multi-probe coverage window >= 560 ms on attempt 0 */
+            assert(redwood_bt_handshake_settle_ms(0u) == 60u);
+            assert(redwood_bt_handshake_settle_ms(1u) == 20u);
+            uint32_t win0 = redwood_bt_handshake_settle_ms(0u) +
+                            redwood_bt_handshake_probe_timeout_ms(0u, 0u) +
+                            redwood_bt_handshake_probe_timeout_ms(0u, 1u) +
+                            redwood_bt_handshake_probe_timeout_ms(0u, 2u);
+            assert(win0 == 560u);
+            assert(redwood_bt_handshake_probe_timeout_ms(1u, 0u) == 300u);
+            printf("[PASS] Wave-21 discovery log dedup (16->3, cap=4) & Stage 2 high-baud/handshake timing verified\n");
+        }
     }
 
     printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, RF-NVM, A2DP/HFP router & Stage 3 VSC/BlueTool (ASan+UBSan clean)\n");
@@ -1867,6 +1940,7 @@ static bool mock_irqs_enabled = true;
 
 static uint64_t mach_absolute_time(void) { mock_time_ns += 1000ULL; return mock_time_ns; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
+static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *out) { *out = a; }
 static bool ml_get_interrupts_enabled(void) { return mock_irqs_enabled; }
 static void loader_log_putc(char c) { (void)c; }
 static bool hakios_soc_is_sm8750(void) { return true; }
@@ -2500,6 +2574,7 @@ int main(void) {
     assert(g_bt.shared_rails_touched == 0u);                            /* s7i NEVER touched! */
     assert(mock_spmi_lock_ops > 0 && mock_spmi_lock_depth == 0);        /* SPMI lock balanced */
     assert(redwood_bt_is_ready() && mock_s3_on_ready_calls == 1u && g_bt_serving == 1u);
+    printf("W21_COLD_BOOT_END\n");
 
     /* Case 3: Stage 3 Skywalk H4 session (coalesced VSC/fake + real 0x1002 chunked octet18 patch + transparent ACL) */
     uint8_t coalesced_tx[] = {
@@ -2627,6 +2702,31 @@ int main(void) {
         assert(bt_se14_pull() == 7u);
         assert(redwood_bt_sk_take(rx_pii, sizeof(rx_pii)) == 7u);
         assert(g_h4_rx_filter.le_adv_evts == 4u && g_h4_rx_asm.resync_drops == 0u);
+
+        /* Wave-21 quiet-boot replay: 10 duplicate ADV reports + 5th peer + 10 LE scan cmds + 5 VSCs
+         * MUST add ZERO extra bt: console lines while delivering 100% of frames intact to bluetoothd! */
+        for (int dup = 0; dup < 10; dup++) {
+            q_push(adv_pii_15d, sizeof(adv_pii_15d));
+            assert(bt_se14_pull() == sizeof(adv_pii_15d));
+            assert(redwood_bt_sk_take(rx_pii, sizeof(rx_pii)) == sizeof(adv_pii_15d));
+            assert(memcmp(rx_pii, adv_pii_15d, sizeof(adv_pii_15d)) == 0);
+        }
+        uint8_t adv_peer5[32];
+        memcpy(adv_peer5, adv_pii_15d, sizeof(adv_pii_15d));
+        adv_peer5[7] = 0x99u; /* 5th distinct peer -> suppressed from console by cap=4, still delivered! */
+        q_push(adv_peer5, sizeof(adv_peer5));
+        assert(bt_se14_pull() == sizeof(adv_peer5));
+        assert(redwood_bt_sk_take(rx_pii, sizeof(rx_pii)) == sizeof(adv_peer5));
+        uint8_t scan_rep[6] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 };
+        uint8_t vsc_rep[5] = { 0x01, 0xd7, 0xfd, 0x01, 0x42 };
+        for (int rep = 0; rep < 5; rep++) {
+            redwood_bt_sk_put(scan_rep, sizeof(scan_rep));
+            assert(bt_se14_pull() > 0u);
+            while (redwood_bt_sk_take(rx_pii, sizeof(rx_pii)) > 0u) {}
+            redwood_bt_sk_put(vsc_rep, sizeof(vsc_rep));
+            assert(redwood_bt_sk_take(rx_pii, sizeof(rx_pii)) == 16u);
+        }
+        printf("W21_BOOT_AND_SCAN_END\n");
     }
 
     /* Case 3d: Classic Inquiry (0x0401) + Write_Scan_Enable (0x0c1a) + 258-byte EIR (0x2f) + Inquiry Complete (0x01) */
@@ -3270,6 +3370,26 @@ int main(void) {
     assert 'Write_Local_Name (0x0c13): nm_len=11 nm="***********"' in out_txt, out_txt
     for leaked in ("861234567890123", "bob@icloud.com", "13812345678", "82:05:30:58:70:92", "aa:bb:cc:dd:ee:ff"):
         assert leaked not in out_txt, f"PII leaked in kernel COM6 output: {leaked}"
+
+    # Wave-21: Serial boot + Stage 3 scan quiet gate (v58-wave21 62 bt: lines -> strictly < 20 lines)
+    assert "W21_COLD_BOOT_END" in out_txt and "W21_BOOT_AND_SCAN_END" in out_txt
+    cold_boot_section = out_txt.split("W21_COLD_BOOT_END", 1)[0]
+    boot_and_scan_section = out_txt.split("W21_BOOT_AND_SCAN_END", 1)[0]
+    cold_bt_lines = [ln for ln in cold_boot_section.splitlines() if ln.startswith("bt: ")]
+    boot_scan_bt_lines = [ln for ln in boot_and_scan_section.splitlines() if ln.startswith("bt: ")]
+    assert len(cold_bt_lines) <= 6, f"Wave-21 cold boot bt: lines={len(cold_bt_lines)} > 6:\n" + "\n".join(cold_bt_lines)
+    assert len(boot_scan_bt_lines) < 20, (
+        f"Wave-21 boot+scan bt: lines={len(boot_scan_bt_lines)} >= 20:\n" + "\n".join(boot_scan_bt_lines)
+    )
+    for req_tok in (
+        "Stage 3 armed",
+        "bt: BT_EN(0x58a)",
+        "bt: BD_ADDR",
+        "bt: Stage 2 READY",
+    ):
+        assert any(req_tok in ln for ln in cold_bt_lines), f"Wave-21 missing critical boot line '{req_tok}'"
+    assert "bringup_ms=" in c2py["C2PY_BT_STATS_A2DP"], f"Missing bringup_ms telemetry: {c2py['C2PY_BT_STATS_A2DP']}"
+    print(f"[PASS] Wave-21 quiet-boot gate: cold_boot={len(cold_bt_lines)} bt: lines (<=6), boot+scan+burst={len(boot_scan_bt_lines)} bt: lines (<20)")
     # Feed captured kernel C BT COM6 log (stripped of intentional Case 3e HW Error) straight into verifier --serial-log
     clean_bt_com6 = "\n".join(
         ln for ln in out_txt.splitlines()
@@ -3646,6 +3766,7 @@ def test_suite_bt_tsan():
 #include <stdio.h>
 #include <string.h>
 #define REDWOOD_BT_H4_CMD_MAX_LEN   259u
+#define REDWOOD_BT_LOG_LE_ADV_MAX   4u
 #define QCA_HCI_EVT_SYNC_CONN_CHANGED   0x2du
 #define QCA_HCI_LE_SUB_ENH_CONN_COMP_V2 0x29u
 #include "redwood_bt.h"

@@ -139,6 +139,11 @@ struct redwood_aec_config {
 
 #define FEEDER_IDLE_PARK_PERIODS 250u           /* >= 5 s silence @ 20 ms/period before screen-off park */
 #define FEEDER_IDLE_PARK_MS      5000u          /* >= 5 s since last write/sound before park */
+#define FEEDER_BRIGHT_PARK_PERIODS 500u         /* >= 10 s continuous bright silence with amps OFF */
+#define FEEDER_BRIGHT_PARK_MS    10000u         /* >= 10 s since last write/sound before bright park */
+#define FEEDER_SEND_MAX_RETRIES  5u             /* bounded transient GPR retry before fatal feeder stop */
+#define HAKIOS_UNDERRUN_FADE_FRAMES 32u         /* 0.67 ms @ 48 kHz click-free underrun ramp */
+#define MIC_IDLE_WAIT_MS         5000u          /* 0.2 Hz idle standby for mic_ios_thread (event-woken on open) */
 #define AMP_WATCH_ACTIVE_MS      5u             /* 200 Hz while amps ON / voice active / route switching */
 #define AMP_WATCH_IDLE_MS        200u           /* 5 Hz idle standby (event-woken in < 1 ms) */
 #define DEFAULT_NX_BELOW         48u            /* 6.000 dB under Android Music (-2.125 dB) */
@@ -258,6 +263,16 @@ uint32_t hakios_dada_depop_route_key(uint32_t resolved_route, uint32_t vmode);
 void hakios_dada_depop_decode_key(uint32_t key, uint32_t *route_out, uint32_t *vmode_out);
 uint32_t hakios_dada_effective_below(uint32_t base_below, uint32_t spk_hw_route,
     uint32_t vmode, uint32_t ios_extra);
+bool hakios_dada_feeder_can_park_w21(bool idle_en, bool panel_off, bool amps_on,
+    uint32_t vmode, uint32_t ring_avail, uint32_t mic_wants,
+    bool depop_busy, uint32_t silent_periods,
+    uint64_t now_ticks, uint64_t last_activity_ticks,
+    uint64_t min_quiet_ticks, uint64_t bright_quiet_ticks,
+    bool local_amp_allowed);
+bool hakios_dada_feeder_send_retry_plan(uint32_t consecutive_fails, uint32_t *backoff_ms_out);
+void hakios_dada_underrun_conceal(int16_t *pcm, uint32_t take, uint32_t period_frames);
+void hakios_dada_underrun_recover_fadein(int16_t *pcm, uint32_t take);
+uint32_t hakios_dada_mic_idle_wait_ms(void);
 
 void
 hakios_dada_voice_params_for(uint32_t mode, struct hakios_dada_voice_params *out)
@@ -1010,6 +1025,127 @@ uint32_t
 hakios_dada_feeder_park_wait_ms(bool panel_off, bool local_amp_allowed)
 {
 	return (panel_off || !local_amp_allowed) ? 5000u : 1000u;
+}
+
+/*
+ * Wave-21 bright long-silence feeder park gate (layered atop Wave-14 without altering v22/w14 invariants):
+ *   - Keeps SG_SPEAKER + SG_PLAY live (MI2S BCLK never drops) while stopping silent 50 Hz GPR DMA
+ *     after >= 10 s continuous bright silence with local AW88261 amplifiers already powered OFF,
+ *     normal voice mode, empty ring, closed mic, and idle de-pop state.
+ *   - Any sink() write, mic open, route change, or voice_mode change calls feeder_kick() for < 1 ms wakeup.
+ */
+bool
+hakios_dada_feeder_can_park_w21(bool idle_en, bool panel_off, bool amps_on,
+    uint32_t vmode, uint32_t ring_avail, uint32_t mic_wants,
+    bool depop_busy, uint32_t silent_periods,
+    uint64_t now_ticks, uint64_t last_activity_ticks,
+    uint64_t min_quiet_ticks, uint64_t bright_quiet_ticks,
+    bool local_amp_allowed)
+{
+	if (hakios_dada_feeder_can_park_ex(idle_en, panel_off, amps_on, vmode, ring_avail,
+	    mic_wants, depop_busy, silent_periods, now_ticks, last_activity_ticks,
+	    min_quiet_ticks, local_amp_allowed)) {
+		return true;
+	}
+	if (!idle_en || panel_off || amps_on || vmode != REDWOOD_AUDIO_VOICE_NORMAL ||
+	    ring_avail != 0u || mic_wants != 0u || depop_busy ||
+	    silent_periods < FEEDER_BRIGHT_PARK_PERIODS) {
+		return false;
+	}
+	if (last_activity_ticks != 0u &&
+	    (now_ticks < last_activity_ticks || (now_ticks - last_activity_ticks) < bright_quiet_ticks)) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Wave-21 transient GPR send_period() retry planner (FP_ARITH=0):
+ * Prevents a single transient ADSP/GLINK intent contention burst from permanently terminating
+ * feeder() and nx_amp_watcher_thread() (total bounded retry span: 10+20+40+80+160 = 310 ms).
+ */
+bool
+hakios_dada_feeder_send_retry_plan(uint32_t consecutive_fails, uint32_t *backoff_ms_out)
+{
+	static const uint32_t backoff_tbl[FEEDER_SEND_MAX_RETRIES] = { 10u, 20u, 40u, 80u, 160u };
+
+	if (backoff_ms_out != NULL) {
+		*backoff_ms_out = 0u;
+	}
+	if (consecutive_fails == 0u || consecutive_fails > FEEDER_SEND_MAX_RETRIES) {
+		return false;
+	}
+	if (backoff_ms_out != NULL) {
+		*backoff_ms_out = backoff_tbl[consecutive_fails - 1u];
+	}
+	return true;
+}
+
+/*
+ * Wave-21 pure fixed-point (FP_ARITH=0) partial-underrun click/pop concealment:
+ * Smoothly ramps stereo PCM down to exact zero across the underrun boundary instead of hard
+ * zero-padding from peak amplitude; bit-identical no-op on full (take == period_frames) or
+ * empty (take == 0) periods.
+ */
+void
+hakios_dada_underrun_conceal(int16_t *pcm, uint32_t take, uint32_t period_frames)
+{
+	if (pcm == NULL || take >= period_frames) {
+		return;
+	}
+	if (take == 0u) {
+		memset(pcm, 0, (size_t)period_frames * CHANNELS * sizeof(int16_t));
+		return;
+	}
+	uint32_t tail = period_frames - take;
+	if (tail >= 16u) {
+		uint32_t fade = (tail > 64u) ? 64u : tail;
+		int32_t last_l = (int32_t)pcm[2u * (take - 1u)];
+		int32_t last_r = (int32_t)pcm[2u * (take - 1u) + 1u];
+
+		for (uint32_t i = 0u; i < fade; i++) {
+			int32_t num = (int32_t)(fade - 1u - i);
+
+			pcm[2u * (take + i)] = sat_i16((last_l * num) / (int32_t)fade);
+			pcm[2u * (take + i) + 1u] = sat_i16((last_r * num) / (int32_t)fade);
+		}
+		if (take + fade < period_frames) {
+			memset(&pcm[2u * (take + fade)], 0,
+			    (size_t)(period_frames - take - fade) * CHANNELS * sizeof(int16_t));
+		}
+	} else {
+		uint32_t fade = (take > HAKIOS_UNDERRUN_FADE_FRAMES) ? HAKIOS_UNDERRUN_FADE_FRAMES : take;
+		uint32_t start = take - fade;
+
+		for (uint32_t i = 0u; i < fade; i++) {
+			int32_t num = (int32_t)(fade - 1u - i);
+			uint32_t idx = start + i;
+
+			pcm[2u * idx] = sat_i16(((int32_t)pcm[2u * idx] * num) / (int32_t)fade);
+			pcm[2u * idx + 1u] = sat_i16(((int32_t)pcm[2u * idx + 1u] * num) / (int32_t)fade);
+		}
+		memset(&pcm[2u * take], 0, (size_t)tail * CHANNELS * sizeof(int16_t));
+	}
+}
+
+void
+hakios_dada_underrun_recover_fadein(int16_t *pcm, uint32_t take)
+{
+	if (pcm == NULL || take == 0u) {
+		return;
+	}
+	uint32_t fade = (take > HAKIOS_UNDERRUN_FADE_FRAMES) ? HAKIOS_UNDERRUN_FADE_FRAMES : take;
+
+	for (uint32_t i = 0u; i < fade; i++) {
+		pcm[2u * i] = sat_i16(((int32_t)pcm[2u * i] * (int32_t)i) / (int32_t)fade);
+		pcm[2u * i + 1u] = sat_i16(((int32_t)pcm[2u * i + 1u] * (int32_t)i) / (int32_t)fade);
+	}
+}
+
+uint32_t
+hakios_dada_mic_idle_wait_ms(void)
+{
+	return MIC_IDLE_WAIT_MS;
 }
 
 struct hakios_dada_adv_snapshot {
@@ -1957,6 +2093,7 @@ sink(const int16_t *frames, uint32_t count)
 static bool
 fill_period(uint32_t slot)
 {
+	static bool ring_had_underrun;
 	volatile int16_t *out = (volatile int16_t *)(buffer + slot * PERIOD_BYTES);
 	uint32_t take = 0, trim_delta = 0;
 	bool loud = false;
@@ -1984,10 +2121,6 @@ fill_period(uint32_t slot)
 	if (trim_delta != 0u) {
 		__atomic_add_fetch(&voice_ring_trims, trim_delta, __ATOMIC_RELAXED);
 	}
-	for (uint32_t i = take; i < PERIOD_FRAMES; i++) {
-		period_pcm[2 * i] = 0;
-		period_pcm[2 * i + 1] = 0;
-	}
 	for (uint32_t i = 0; i < take; i++) {
 		int16_t l = period_pcm[2 * i], r = period_pcm[2 * i + 1];
 
@@ -1996,8 +2129,16 @@ fill_period(uint32_t slot)
 			break;
 		}
 	}
+	if (take > 0u && ring_had_underrun) {
+		hakios_dada_underrun_recover_fadein(period_pcm, take);
+		ring_had_underrun = false;
+	}
+	if (take < PERIOD_FRAMES) {
+		hakios_dada_underrun_conceal(period_pcm, take, PERIOD_FRAMES);
+	}
 	if (take > 0 && take < PERIOD_FRAMES && loud) {
 		ring_underruns++;
+		ring_had_underrun = true;
 	}
 	/* Apply any pending speaker DSP preset/config update on the audio feeder thread */
 	{
@@ -2112,7 +2253,7 @@ wait_done_or_kick(uint32_t seen_done, uint32_t seen_kick, uint32_t ms)
 }
 
 static bool
-feeder_can_park_now(uint32_t silent_periods, uint64_t now, uint64_t min_quiet_ticks)
+feeder_can_park_now(uint32_t silent_periods, uint64_t now, uint64_t min_quiet_ticks, uint64_t bright_quiet_ticks)
 {
 	bool panel_off = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 	bool amps_on = __atomic_load_n(&nx_amps_active, __ATOMIC_ACQUIRE) != 0u;
@@ -2133,9 +2274,9 @@ feeder_can_park_now(uint32_t silent_periods, uint64_t now, uint64_t min_quiet_ti
 	last_sound = __atomic_load_n(&last_sound_time, __ATOMIC_ACQUIRE);
 	last_act = last_write >= last_sound ? last_write : last_sound;
 
-	return hakios_dada_feeder_can_park_ex(dadaaudio_idle_en != 0u, panel_off, amps_on,
+	return hakios_dada_feeder_can_park_w21(dadaaudio_idle_en != 0u, panel_off, amps_on,
 	    vmode, avail, wants, depop_busy, silent_periods, now, last_act, min_quiet_ticks,
-	    rp.local_amp_allowed);
+	    bright_quiet_ticks, rp.local_amp_allowed);
 }
 
 /*
@@ -2374,11 +2515,13 @@ static void
 feeder(void)
 {
 	uint32_t next = 0, quiet = QUIET_PERIODS, silent_periods = FEEDER_IDLE_PARK_PERIODS, reported = 0;
+	uint32_t send_fails = 0u, send_fail_logs = 0u;
 	bool amps_on = false;
-	uint64_t last_report = mach_absolute_time(), now, interval, park_quiet_ticks;
+	uint64_t last_report = mach_absolute_time(), now, interval, park_quiet_ticks, bright_park_quiet_ticks;
 
 	nanoseconds_to_absolutetime(10ull * NSEC_PER_SEC, &interval);
 	nanoseconds_to_absolutetime((uint64_t)FEEDER_IDLE_PARK_MS * NSEC_PER_MSEC, &park_quiet_ticks);
+	nanoseconds_to_absolutetime((uint64_t)FEEDER_BRIGHT_PARK_MS * NSEC_PER_MSEC, &bright_park_quiet_ticks);
 	__atomic_store_n(&feeder_running, 1u, __ATOMIC_RELEASE);
 	for (;;) {
 		uint32_t cur_kick = __atomic_load_n(&feeder_kick_gen, __ATOMIC_ACQUIRE);
@@ -2388,23 +2531,26 @@ feeder(void)
 		struct hakios_dada_voice_params vp;
 
 		now = mach_absolute_time();
-		if (feeder_can_park_now(silent_periods, now, park_quiet_ticks)) {
+		if (feeder_can_park_now(silent_periods, now, park_quiet_ticks, bright_park_quiet_ticks)) {
 			/* Drain in-flight periods cleanly (0 done_bad); keep SG_SPEAKER+SG_PLAY running so BCLK stays alive */
 			for (unsigned d = 0; d < 15u; d++) {
 				uint32_t dk = __atomic_load_n(&feeder_kick_gen, __ATOMIC_ACQUIRE);
 				uint32_t dd = __atomic_load_n(&done_count, __ATOMIC_ACQUIRE);
 				uint32_t ds = __atomic_load_n(&sent_count, __ATOMIC_ACQUIRE);
 
-				if (ds == dd || !feeder_can_park_now(silent_periods, mach_absolute_time(), park_quiet_ticks)) {
+				if (ds == dd || !feeder_can_park_now(silent_periods, mach_absolute_time(),
+				    park_quiet_ticks, bright_park_quiet_ticks)) {
 					break;
 				}
 				wait_done_or_kick(dd, dk, 20u);
 			}
 			if (__atomic_load_n(&sent_count, __ATOMIC_ACQUIRE) == __atomic_load_n(&done_count, __ATOMIC_ACQUIRE) &&
-			    feeder_can_park_now(silent_periods, mach_absolute_time(), park_quiet_ticks)) {
+			    feeder_can_park_now(silent_periods, mach_absolute_time(),
+			        park_quiet_ticks, bright_park_quiet_ticks)) {
 				__atomic_store_n(&feeder_parked, 1u, __ATOMIC_RELEASE);
 				__atomic_add_fetch(&feeder_parks, 1u, __ATOMIC_RELAXED);
-				while (feeder_can_park_now(silent_periods, mach_absolute_time(), park_quiet_ticks)) {
+				while (feeder_can_park_now(silent_periods, mach_absolute_time(),
+				    park_quiet_ticks, bright_park_quiet_ticks)) {
 					uint32_t pk = __atomic_load_n(&feeder_kick_gen, __ATOMIC_ACQUIRE);
 					uint32_t pd = __atomic_load_n(&done_count, __ATOMIC_ACQUIRE);
 					bool p_off = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
@@ -2441,13 +2587,26 @@ feeder(void)
 				}
 			}
 			if (!send_period(next % SLOTS)) {
-				say("a period could not be sent: the feeder stops\n");
+				uint32_t retry_ms = 0u;
+
+				send_fails++;
+				if (hakios_dada_feeder_send_retry_plan(send_fails, &retry_ms)) {
+					if (send_fail_logs++ < 8u) {
+						say("period send transient fail #%u/%u: retrying after %u ms\n",
+						    send_fails, FEEDER_SEND_MAX_RETRIES, retry_ms);
+					}
+					wait_done_or_kick(__atomic_load_n(&done_count, __ATOMIC_ACQUIRE),
+					    __atomic_load_n(&feeder_kick_gen, __ATOMIC_ACQUIRE), retry_ms);
+					break;
+				}
+				say("a period could not be sent after %u retries: the feeder stops\n", send_fails);
 				if (nx_aw88261) {
 					nx_watcher_stop = true;
 					amp_watcher_kick();
 				}
 				return;
 			}
+			send_fails = 0u;
 			next++;
 			cur_sent = __atomic_load_n(&sent_count, __ATOMIC_ACQUIRE);
 			cur_done = __atomic_load_n(&done_count, __ATOMIC_ACQUIRE);
@@ -4006,7 +4165,8 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 		uint32_t period_bytes, sample_align;
 
 		while (!__atomic_load_n(&mic_ios_wants, __ATOMIC_ACQUIRE) && !mic_quiescing) {
-			(void)tsleep((void *)(uintptr_t)&mic_ios_wants, PZERO, "micwait", MAX(1, (int)(200 * hz / 1000)));
+			(void)tsleep((void *)(uintptr_t)&mic_ios_wants, PZERO, "micwait",
+			    MAX(1, (int)(hakios_dada_mic_idle_wait_ms() * (uint32_t)hz / 1000u)));
 		}
 		if (mic_quiescing) {
 			break;

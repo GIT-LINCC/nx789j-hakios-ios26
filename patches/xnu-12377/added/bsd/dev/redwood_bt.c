@@ -180,9 +180,30 @@ extern struct nw_wifi_stats nw_wifi_stats __attribute__((weak));
 
 #define BT_COLD                 __attribute__((noinline, minsize))
 #define BT_RX_BUF_CAP           2048u
-#define BT_FAT_STREAM_BUF_SZ    4096u
+#define BT_FAT_STREAM_BUF_SZ    16384u  /* Matches NX789J FAT16 cluster size (16 KiB -> -75% UFS reads, 0 B ramdisk) */
 #define BT_NVM_MAX_FILE_SZ      (64u << 10)
 #define BT_PATCH_MAX_FILE_SZ    (1u << 20)
+
+/*
+ * Wave-21 bounded console log budgets & QCC2072 cold-bringup pacing constants
+ * (Zero new boot-args, FP_ARITH=0, preserves all error/retry/fallback/ready & zero-PII lines).
+ */
+#define REDWOOD_BT_LOG_LOCAL_CC_MAX     1u
+#define REDWOOD_BT_LOG_SCAN_CMD_MAX     1u
+#define REDWOOD_BT_LOG_INQ_CMD_MAX      2u
+#define REDWOOD_BT_LOG_SCAN_EN_MAX      1u
+#define REDWOOD_BT_LOG_LOCAL_NAME_MAX   2u
+#define REDWOOD_BT_LOG_HCI_RESET_MAX    2u
+#define REDWOOD_BT_LOG_CONN_CMD_MAX     2u
+#define REDWOOD_BT_LOG_LE_ADV_MAX       4u
+#define REDWOOD_BT_LOG_INQ_DISC_MAX     2u
+#define REDWOOD_BT_LOG_INQ_COMP_MAX     2u
+#define REDWOOD_BT_LOG_KCTL_CONN_MAX    2u
+#define REDWOOD_BT_LOG_KCTL_DISC_MAX    2u
+#define REDWOOD_BT_AUTO_WIFI_POLL_MS    100u
+#define REDWOOD_BT_AUTO_WIFI_SETTLE_MS  150u
+#define REDWOOD_BT_PERI_BAUD_SETTLE_MS  10u
+#define REDWOOD_BT_POST_DLOG_SETTLE_MS  5u
 
 /* ---- Logging & MMIO helpers ---- */
 
@@ -1415,6 +1436,88 @@ redwood_bt_se14_s_irq_plan(uint32_t s_irq, bool rx_stalled, uint32_t rx_words_af
 		*rearm_read_out = rearm;
 	}
 	return rearm ? 0xffffffffu : (s_irq & GENI_S_IRQ_RX_DRAIN_MASK);
+}
+
+/*
+ * Wave-21 Stage 3 discovery log deduplicator & QCC2072 cold-bringup timing helpers (FP_ARITH=0):
+ *   - redwood_bt_disc_log_should_emit(): bounds routine LE ADV console samples to <= 4 unique
+ *     peer addresses (eliminating 6-8x same-peer serial spam while keeping full zero-PII coverage).
+ *   - redwood_bt_tx_wait_us() / redwood_bt_rx_event_poll_us(): during high-baud (>= 921600 bps)
+ *     Stage 2 rampatch/NVM download, uses bounded short spin-yield before falling back to scheduler
+ *     sleep so 767 TLV segments are not serialized by 150-400 us XNU timer-wake jitter; never spins
+ *     during Stage 3 runtime or 115200 bps mode.
+ *   - redwood_bt_handshake_probe_ms(): polls ROM EDL_PATCH_VER_REQ starting at 60 ms post BT_EN
+ *     HIGH across bounded probes (total window >= 560 ms) instead of blindly sleeping 200 ms.
+ */
+struct redwood_bt_disc_log_filter {
+	uint8_t  seen_addrs[REDWOOD_BT_LOG_LE_ADV_MAX][6];
+	uint8_t  seen_cnt;
+	uint32_t total_logged;
+};
+
+static bool
+redwood_bt_disc_log_would_emit(const struct redwood_bt_disc_log_filter *f,
+    const uint8_t addr[6], uint32_t max_lines)
+{
+	if (f == NULL || addr == NULL || f->total_logged >= max_lines) {
+		return false;
+	}
+	uint8_t n = f->seen_cnt < REDWOOD_BT_LOG_LE_ADV_MAX ? f->seen_cnt : REDWOOD_BT_LOG_LE_ADV_MAX;
+	for (uint8_t i = 0; i < n; i++) {
+		if (memcmp(f->seen_addrs[i], addr, 6u) == 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+redwood_bt_disc_log_record(struct redwood_bt_disc_log_filter *f,
+    const uint8_t addr[6], uint32_t max_lines)
+{
+	if (!redwood_bt_disc_log_would_emit(f, addr, max_lines)) {
+		return false;
+	}
+	if (f->seen_cnt < REDWOOD_BT_LOG_LE_ADV_MAX) {
+		memcpy(f->seen_addrs[f->seen_cnt++], addr, 6u);
+	}
+	f->total_logged++;
+	return true;
+}
+
+static inline uint32_t
+redwood_bt_tx_wait_us(uint32_t baud, uint32_t iter, bool stage3_serving, bool *use_spin_out)
+{
+	bool fast_spin = (!stage3_serving && baud >= 921600u && iter < 16u);
+	if (use_spin_out != NULL) {
+		*use_spin_out = fast_spin;
+	}
+	return fast_spin ? 15u : 50u;
+}
+
+static inline uint32_t
+redwood_bt_rx_event_poll_us(uint32_t baud, uint32_t iter, bool *use_spin_out)
+{
+	bool fast_spin = (baud >= 921600u && iter < 8u);
+	if (use_spin_out != NULL) {
+		*use_spin_out = fast_spin;
+	}
+	return fast_spin ? 25u : 100u;
+}
+
+static inline uint32_t
+redwood_bt_handshake_settle_ms(unsigned attempt)
+{
+	return (attempt == 0u) ? 60u : 20u;
+}
+
+static inline uint32_t
+redwood_bt_handshake_probe_timeout_ms(unsigned attempt, unsigned probe_idx)
+{
+	if (attempt == 0u) {
+		return (probe_idx == 0u) ? 150u : ((probe_idx == 1u) ? 150u : 200u);
+	}
+	return 300u;
 }
 
 /*
@@ -2781,9 +2884,6 @@ bt_fat_ensure_mounted(void)
 			g_bt_fat.dir_len = root_len;
 		}
 		g_bt_fat.ready = true;
-		say("bt: FAT%u /dev/rufs_%s mounted RO (%s, bps=%u csz=%u, 0 B ramdisk)\n",
-		    g_bt_fat.bits, g_bt_fat.part, g_bt_fat.has_image_dir ? "/image/" : "/",
-		    g_bt_fat.bps, g_bt_fat.csz);
 		return true;
 	}
 	return false;
@@ -3044,6 +3144,7 @@ static struct {
 	uint32_t                       power_up_cnt;
 	uint32_t                       power_dn_cnt;
 	uint32_t                       bringup_retries;
+	uint32_t                       bringup_ms;
 	uint32_t                       shared_rails_touched; /* INVARIANT: ALWAYS 0 */
 
 	/* TLMM saved pre-bringup configs for gpio24..27 */
@@ -3711,8 +3812,7 @@ bt_se14_reconfig_baud(const struct redwood_bt_uart_clk_cfg *clk_cfg)
 static uint32_t
 bt_se14_pull(void)
 {
-	static uint32_t le_disc_logged;
-	static uint32_t le_named_logged;
+	static struct redwood_bt_disc_log_filter le_disc_log_flt;
 	static uint32_t inq_disc_logged;
 	static uint32_t inq_comp_logged;
 	static uint32_t hw_err_logged;
@@ -3816,31 +3916,29 @@ bt_se14_pull(void)
 						    f[3] == QCA_HCI_LE_SUB_ADV_REPORT && f[4] >= 1u) {
 							uint32_t dlen = f[13];
 							if (15u + dlen <= flen &&
-							    (le_disc_logged < 12u || le_named_logged < 8u)) {
+							    redwood_bt_disc_log_would_emit(&le_disc_log_flt,
+							        f + 7u, REDWOOD_BT_LOG_LE_ADV_MAX)) {
 								char tmp_name[24];
 								uint32_t tmp_nlen = 0;
 								uint16_t u16 = 0, mfg = 0;
 								redwood_bt_parse_ad_summary(f + 14u, dlen,
 								    tmp_name, sizeof(tmp_name), &tmp_nlen, &u16, &mfg);
-								if (le_disc_logged < 12u ||
-								    ((tmp_nlen != 0 || u16 != 0) &&
-								     le_named_logged < 8u)) {
-									dlog.kind = 1u;
-									dlog.ev_type = f[5];
-									dlog.addr_type = f[6];
-									memcpy(dlog.addr, f + 7u, 6u);
-									dlog.rssi = (int8_t)f[14u + dlen];
-									dlog.cod = 0;
-									dlog.uuid16 = u16;
-									dlog.mfg = mfg;
-									dlog.name_len = tmp_nlen;
-									memcpy(dlog.name, tmp_name, sizeof(dlog.name));
-								}
+								dlog.kind = 1u;
+								dlog.ev_type = f[5];
+								dlog.addr_type = f[6];
+								memcpy(dlog.addr, f + 7u, 6u);
+								dlog.rssi = (int8_t)f[14u + dlen];
+								dlog.cod = 0;
+								dlog.uuid16 = u16;
+								dlog.mfg = mfg;
+								dlog.name_len = tmp_nlen;
+								memcpy(dlog.name, tmp_name, sizeof(dlog.name));
 							}
 						} else if ((ec == QCA_HCI_EVT_INQ_RESULT ||
 						    ec == QCA_HCI_EVT_INQ_RSSI ||
 						    ec == QCA_HCI_EVT_EXT_INQ_RESULT) &&
-						    flen >= 18u && f[3] >= 1u && inq_disc_logged < 12u) {
+						    flen >= 18u && f[3] >= 1u &&
+						    inq_disc_logged < REDWOOD_BT_LOG_INQ_DISC_MAX) {
 							dlog.kind = 2u;
 							dlog.ev_type = ec;
 							dlog.addr_type = 0;
@@ -3871,7 +3969,7 @@ bt_se14_pull(void)
 								}
 							}
 						} else if (ec == QCA_HCI_EVT_INQ_COMPLETE &&
-						    inq_comp_logged < 8u) {
+						    inq_comp_logged < REDWOOD_BT_LOG_INQ_COMP_MAX) {
 							dlog.kind = 3u;
 							dlog.ev_type = f[3];
 						} else if (ec == QCA_HCI_EVT_HW_ERROR &&
@@ -3896,15 +3994,12 @@ bt_se14_pull(void)
 		lck_mtx_unlock(&g_h4_lock);
 	}
 	if (dlog.kind == 1u) {
-		if (le_disc_logged < 12u) {
-			le_disc_logged++;
-		} else {
-			le_named_logged++;
+		if (redwood_bt_disc_log_record(&le_disc_log_flt, dlog.addr, REDWOOD_BT_LOG_LE_ADV_MAX)) {
+			say("bt: s3 rx LE adv %02x:%02x:xx:xx:%02x:%02x (ev=%u,at=%u,rssi=%d,u16=0x%04x,mfg=0x%04x,nm_len=%u,nm=\"%s\")\n",
+			    dlog.addr[5], dlog.addr[4], dlog.addr[1], dlog.addr[0],
+			    (unsigned)dlog.ev_type, (unsigned)dlog.addr_type, (int)dlog.rssi,
+			    (unsigned)dlog.uuid16, (unsigned)dlog.mfg, (unsigned)dlog.name_len, dlog.name);
 		}
-		say("bt: s3 rx LE adv %02x:%02x:xx:xx:%02x:%02x (ev=%u,at=%u,rssi=%d,u16=0x%04x,mfg=0x%04x,nm_len=%u,nm=\"%s\")\n",
-		    dlog.addr[5], dlog.addr[4], dlog.addr[1], dlog.addr[0],
-		    (unsigned)dlog.ev_type, (unsigned)dlog.addr_type, (int)dlog.rssi,
-		    (unsigned)dlog.uuid16, (unsigned)dlog.mfg, (unsigned)dlog.name_len, dlog.name);
 	} else if (dlog.kind == 2u) {
 		inq_disc_logged++;
 		say("bt: s3 rx Classic inq(%#04x) %02x:%02x:xx:xx:%02x:%02x (cod=%#08x,rssi=%d,u16=0x%04x,nm_len=%u,nm=\"%s\")\n",
@@ -3948,11 +4043,13 @@ bt_se14_send(const uint8_t *pkt, uint32_t len)
 {
 	uint64_t deadline, span;
 	uint32_t depth;
+	bool stage3_serving;
 
 	if (g_se14 == 0 || pkt == NULL || len == 0) {
 		return false;
 	}
 	depth = g_bt.tx_fifo_depth != 0 ? g_bt.tx_fifo_depth : 16u;
+	stage3_serving = __atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) != 0u;
 	mmio_wr32(g_se14 + SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
 	mmio_wr32(g_se14 + SE_UART_TX_TRANS_LEN, len);
 	mmio_wr32(g_se14 + SE_GENI_M_CMD0, UART_START_TX_CMD);
@@ -3960,23 +4057,40 @@ bt_se14_send(const uint8_t *pkt, uint32_t len)
 	nanoseconds_to_absolutetime(500ULL * NSEC_PER_MSEC, &span);
 	deadline = mach_absolute_time() + span;
 
-	for (uint32_t i = 0; i < len; i += 4u) {
-		uint32_t w = 0;
-		while ((mmio_rd32(g_se14 + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu) + 1u >= depth) {
+	for (uint32_t i = 0; i < len; ) {
+		uint32_t wait_iter = 0u;
+		uint32_t wc = mmio_rd32(g_se14 + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu;
+		while (wc + 1u >= depth) {
 			if (mach_absolute_time() > deadline || __atomic_load_n(&g_bt_abort, __ATOMIC_ACQUIRE)) {
-				say("bt: TX FIFO stalled (CTS? wc=%u)\n",
-				    mmio_rd32(g_se14 + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu);
+				say("bt: TX FIFO stalled (CTS? wc=%u)\n", wc);
 				bt_se14_stop_m_cmd();
 				return false;
 			}
-			(void)bt_se14_pull();
-			bt_sleep_us(50u);
+			if (stage3_serving || (mmio_rd32(g_se14 + SE_GENI_RX_FIFO_STATUS) & 0x01ffffffu) != 0u) {
+				(void)bt_se14_pull();
+			}
+			bool use_spin = false;
+			uint32_t w_us = redwood_bt_tx_wait_us(g_bt.baud_active, wait_iter++,
+			    stage3_serving, &use_spin);
+			if (use_spin) {
+				bt_spin_us(w_us);
+			} else {
+				bt_sleep_us(w_us);
+			}
+			wc = mmio_rd32(g_se14 + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu;
 		}
-		for (uint32_t k = 0; k < 4u && i + k < len; k++) {
-			w |= (uint32_t)pkt[i + k] << (8u * k);
+		uint32_t avail_words = depth - 1u - wc;
+		while (avail_words > 0u && i < len) {
+			uint32_t w = 0u;
+			for (uint32_t k = 0; k < 4u && i + k < len; k++) {
+				w |= (uint32_t)pkt[i + k] << (8u * k);
+			}
+			mmio_wr32(g_se14 + SE_GENI_TX_FIFO, w);
+			i += 4u;
+			avail_words--;
 		}
-		mmio_wr32(g_se14 + SE_GENI_TX_FIFO, w);
 	}
+	uint32_t done_iter = 0u;
 	while (mach_absolute_time() <= deadline) {
 		if (mmio_rd32(g_se14 + SE_GENI_M_IRQ_STATUS) & GENI_IRQ_CMD_DONE) {
 			mmio_wr32(g_se14 + SE_GENI_M_IRQ_CLEAR, GENI_IRQ_CMD_DONE);
@@ -3985,8 +4099,17 @@ bt_se14_send(const uint8_t *pkt, uint32_t len)
 		if (__atomic_load_n(&g_bt_abort, __ATOMIC_ACQUIRE)) {
 			break;
 		}
-		(void)bt_se14_pull();
-		bt_sleep_us(50u);
+		if (stage3_serving || (mmio_rd32(g_se14 + SE_GENI_RX_FIFO_STATUS) & 0x01ffffffu) != 0u) {
+			(void)bt_se14_pull();
+		}
+		bool use_spin = false;
+		uint32_t w_us = redwood_bt_tx_wait_us(g_bt.baud_active, done_iter++,
+		    stage3_serving, &use_spin);
+		if (use_spin) {
+			bt_spin_us(w_us);
+		} else {
+			bt_sleep_us(w_us);
+		}
 	}
 	bt_se14_stop_m_cmd();
 	return false;
@@ -4000,6 +4123,7 @@ static uint32_t
 bt_hci_read_event(uint8_t *ev, uint32_t max_len, uint32_t wait_ms)
 {
 	uint64_t end, span;
+	uint32_t poll_iter = 0u;
 
 	nanoseconds_to_absolutetime((uint64_t)wait_ms * NSEC_PER_MSEC, &span);
 	end = mach_absolute_time() + span;
@@ -4031,7 +4155,15 @@ bt_hci_read_event(uint8_t *ev, uint32_t max_len, uint32_t wait_ms)
 			return 0;
 		}
 		if (bt_se14_pull() == 0) {
-			bt_sleep_us(100u);
+			bool use_spin = false;
+			uint32_t w_us = redwood_bt_rx_event_poll_us(g_bt.baud_active, poll_iter++, &use_spin);
+			if (use_spin) {
+				bt_spin_us(w_us);
+			} else {
+				bt_sleep_us(w_us);
+			}
+		} else {
+			poll_iter = 0u;
 		}
 	}
 }
@@ -4072,13 +4204,19 @@ bt_hci_cmd(uint16_t opcode, const uint8_t *param, uint32_t plen,
 }
 
 static bool BT_COLD
-bt_qca_read_version(struct redwood_bt_edl_version *out)
+bt_qca_read_version_timeout(struct redwood_bt_edl_version *out, uint32_t wait_ms)
 {
 	uint8_t sub = QCA_EDL_PATCH_VER_REQ_CMD;
 	uint8_t ev[64];
-	uint32_t n = bt_hci_cmd(QCA_EDL_PATCH_CMD_OPCODE, &sub, 1u, ev, sizeof(ev), 500u);
+	uint32_t n = bt_hci_cmd(QCA_EDL_PATCH_CMD_OPCODE, &sub, 1u, ev, sizeof(ev), wait_ms);
 
 	return redwood_bt_parse_edl_version(ev, n, out);
+}
+
+static bool BT_COLD
+bt_qca_read_version(struct redwood_bt_edl_version *out)
+{
+	return bt_qca_read_version_timeout(out, 500u);
 }
 
 static bool BT_COLD
@@ -4150,8 +4288,6 @@ bt_qca_switch_baud(uint32_t target_baud, uint32_t oversampling)
 		say("bt: 3.2 Mbps probe silent after 0xFC48 (code=%#x)\n", (unsigned)cfg.qca_baud_code);
 		return false;
 	}
-	say("bt: UART switched to %u bps (src=%u Hz div=%u os=%u, verified soc_ver=%#x)\n",
-	    cfg.baud, cfg.src_hz, cfg.divider, cfg.oversampling, check_ver.soc_ver);
 	return true;
 }
 
@@ -4159,6 +4295,7 @@ static uint32_t BT_COLD
 bt_peri_read_event(uint8_t *ev, uint32_t max_len, uint32_t wait_ms, uint8_t *status_out)
 {
 	uint64_t end, span;
+	uint32_t poll_iter = 0u;
 
 	if (status_out != NULL) {
 		*status_out = 0xffu;
@@ -4197,7 +4334,15 @@ bt_peri_read_event(uint8_t *ev, uint32_t max_len, uint32_t wait_ms, uint8_t *sta
 			return 0;
 		}
 		if (bt_se14_pull() == 0) {
-			bt_sleep_us(100u);
+			bool use_spin = false;
+			uint32_t w_us = redwood_bt_rx_event_poll_us(g_bt.baud_active, poll_iter++, &use_spin);
+			if (use_spin) {
+				bt_spin_us(w_us);
+			} else {
+				bt_sleep_us(w_us);
+			}
+		} else {
+			poll_iter = 0u;
 		}
 	}
 }
@@ -4205,7 +4350,7 @@ bt_peri_read_event(uint8_t *ev, uint32_t max_len, uint32_t wait_ms, uint8_t *sta
 /*
  * Switch Peach/Ganges (soc=0x40210200, QCA_WCN7861) UART from 115200 bps -> target_baud
  * via PERI generic set-baud command (0x31 00 f1 ff 02 02 <baud_code>):
- *   disable HW flow -> send 7 B PERI cmd -> wait 20 ms -> reprogram host GCC RCG + SE14 ->
+ *   disable HW flow -> send 7 B PERI cmd -> wait 10 ms -> reprogram host GCC RCG + SE14 ->
  *   re-enable HW flow -> receive 0x34 PERI reply at new rate -> verify EDL_PATCH_VER_REQ.
  */
 static bool BT_COLD
@@ -4228,7 +4373,7 @@ bt_qca_switch_baud_peri(uint32_t target_baud, uint32_t oversampling)
 		bt_se14_set_flow_control(false);
 		return false;
 	}
-	bt_sleep_ms(20u);
+	bt_sleep_ms(REDWOOD_BT_PERI_BAUD_SETTLE_MS);
 	if (bt_se14_reconfig_baud(&cfg) != 0) {
 		bt_se14_set_flow_control(false);
 		return false;
@@ -4249,8 +4394,6 @@ bt_qca_switch_baud_peri(uint32_t target_baud, uint32_t oversampling)
 		    cfg.baud);
 		return false;
 	}
-	say("bt: Peach PERI UART switched to %u bps (src=%u Hz div=%u os=%u, verified soc_ver=%#x)\n",
-	    cfg.baud, cfg.src_hz, cfg.divider, cfg.oversampling, check_ver.soc_ver);
 	return true;
 }
 
@@ -4281,9 +4424,6 @@ bt_stream_download_patch(const char *name, uint8_t fw_type)
 		bt_fat_stream_close(&st);
 		return err;
 	}
-
-	say("bt: streaming %s (%u B, type=%u, dnld_mode=%u, baud=%u)\n",
-	    name, st.size, (unsigned)fw_type, (unsigned)dnld_mode, g_bt.baud_active);
 
 	while (sent < st.size) {
 		if (__atomic_load_n(&g_bt_abort, __ATOMIC_ACQUIRE)) {
@@ -4339,7 +4479,6 @@ bt_stream_download_patch(const char *name, uint8_t fw_type)
 		g_bt.patch_bytes = sent;
 		g_bt.patch_segs = segs;
 		g_bt.patch_dnld_mode = dnld_mode;
-		say("bt: %s downloaded (%u B, %u segs)\n", name, sent, segs);
 	}
 	return err;
 }
@@ -4384,14 +4523,6 @@ bt_download_nvm(const char *name, uint8_t qca_baud_code)
 		kfree_data(blob, (vm_size_t)st.size);
 		return err;
 	}
-	say("bt: sending NVM %s (%u B, tags=%u, hci %02x/%02x->%02x/%02x, ds %02x->%02x, mac_tag=%u, rf=86:%02x%02x,222:%u,267:%u/%04x)\n",
-	    name, st.size, ninfo.total_tags,
-	    (unsigned)ninfo.old_hci_flags, (unsigned)ninfo.old_hci_baud,
-	    (unsigned)ninfo.new_hci_flags, (unsigned)ninfo.new_hci_baud,
-	    (unsigned)ninfo.old_ds_flags, (unsigned)ninfo.new_ds_flags,
-	    ninfo.patched_bdaddr_tag ? 1u : 0u,
-	    (unsigned)ninfo.tag86_b0, (unsigned)ninfo.tag86_b1,
-	    (unsigned)ninfo.tag222_en, (unsigned)ninfo.tag267_len, (unsigned)ninfo.tag267_op0);
 
 	while (sent < st.size) {
 		if (__atomic_load_n(&g_bt_abort, __ATOMIC_ACQUIRE)) {
@@ -4437,7 +4568,6 @@ bt_download_nvm(const char *name, uint8_t qca_baud_code)
 		g_bt.nvm_bytes = sent;
 		g_bt.nvm_segs = segs;
 		g_bt.nvm_info = ninfo;
-		say("bt: NVM %s downloaded (%u B, %u segs)\n", name, sent, segs);
 	}
 	return err;
 }
@@ -4583,7 +4713,7 @@ bt_vsc_try_answer(const uint8_t *pkt, uint32_t len)
 		__atomic_add_fetch(&g_bt.s3_lpcore_vsc, 1u, __ATOMIC_RELAXED);
 	}
 	bt_h4_push_synthetic(ev, ev_len);
-	if (logged++ < 4u) {
+	if (logged++ < REDWOOD_BT_LOG_LOCAL_CC_MAX) {
 		say("bt: s3 local CC for %#06x (plen=%u -> %u B)\n",
 		    (unsigned)op, (unsigned)pkt[3], ev_len);
 	}
@@ -4620,7 +4750,7 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 				lck_mtx_unlock(&g_h4_lock);
 			}
 		}
-		if (scan_logged < 16u) {
+		if (scan_logged < REDWOOD_BT_LOG_SCAN_CMD_MAX) {
 			scan_logged++;
 			say("bt: s3 std LE scan cmd %#06x (plen=%u, p0=%#x, p1=%#x)\n",
 			    (unsigned)op, (unsigned)plen,
@@ -4630,7 +4760,7 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 	} else if (op == QCA_HCI_OP_INQUIRY || op == QCA_HCI_OP_INQUIRY_CANCEL) {
 		__atomic_add_fetch(&g_bt.s3_inq_cmds, 1u, __ATOMIC_RELAXED);
 		__atomic_store_n(&g_bt.s3_inq_active, (op == QCA_HCI_OP_INQUIRY) ? 1u : 0u, __ATOMIC_RELEASE);
-		if (inq_cmd_logged < 16u) {
+		if (inq_cmd_logged < REDWOOD_BT_LOG_INQ_CMD_MAX) {
 			inq_cmd_logged++;
 			if (op == QCA_HCI_OP_INQUIRY && len >= 9u) {
 				say("bt: s3 Classic Inquiry (0x0401): lap=%02x%02x%02x len=%u nresp=%u\n",
@@ -4643,11 +4773,11 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		}
 	} else if (op == QCA_HCI_OP_WRITE_SCAN_ENABLE && len >= 5u) {
 		__atomic_store_n(&g_bt.s3_scan_en_mode, cmd[4], __ATOMIC_RELEASE);
-		if (scan_en_logged < 8u) {
+		if (scan_en_logged < REDWOOD_BT_LOG_SCAN_EN_MAX) {
 			scan_en_logged++;
 			say("bt: s3 Write_Scan_Enable (0x0c1a): mode=%#x\n", (unsigned)cmd[4]);
 		}
-	} else if (op == QCA_HCI_OP_WRITE_LOCAL_NAME && len > 4u && name_logged < 4u) {
+	} else if (op == QCA_HCI_OP_WRITE_LOCAL_NAME && len > 4u && name_logged < REDWOOD_BT_LOG_LOCAL_NAME_MAX) {
 		char nm[48];
 		uint32_t raw_n = 0;
 		while (4u + raw_n < len && cmd[4u + raw_n] != '\0') {
@@ -4670,7 +4800,7 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		__atomic_store_n(&g_bt.s3_scan_enabled, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bt.s3_inq_active, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bt.s3_scan_en_mode, 0u, __ATOMIC_RELEASE);
-		if (resets <= 8u) {
+		if (resets <= REDWOOD_BT_LOG_HCI_RESET_MAX) {
 			say("bt: s3 host HCI_Reset (0x0c03) #%u (cleared active ACL/SCO/ISO handles)\n",
 			    resets);
 		}
@@ -4687,7 +4817,7 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		    op == QCA_HCI_OP_WR_SCO_FLOW_CTL || op == QCA_HCI_OP_LE_CREATE_CIS) {
 			__atomic_add_fetch(&g_bt.s3_audio_cmds, 1u, __ATOMIC_RELAXED);
 		}
-		if (conn_logged < 16u) {
+		if (conn_logged < REDWOOD_BT_LOG_CONN_CMD_MAX) {
 			conn_logged++;
 			say("bt: s3 conn/audio HCI cmd %#06x (plen=%u)\n", (unsigned)op, (unsigned)plen);
 		}
@@ -4942,7 +5072,7 @@ bt_power_on_and_handshake_115200(uint32_t *os_out, struct redwood_bt_edl_version
 	static const uint32_t os_list[2] = { 16u, 32u };
 	uint8_t ev[64];
 
-	/* Clean reset pulse on BT_EN (100 ms LOW -> HIGH + 200 ms ROM boot settle) */
+	/* Clean reset pulse on BT_EN (100 ms LOW preserved for full discharge -> HIGH + early ROM probe) */
 	if (bt_bten_set(false) != 0) {
 		return false;
 	}
@@ -4955,6 +5085,7 @@ bt_power_on_and_handshake_115200(uint32_t *os_out, struct redwood_bt_edl_version
 	for (unsigned attempt = 0; attempt < 2u; attempt++) {
 		struct redwood_bt_uart_clk_cfg cfg;
 		uint32_t os = os_list[attempt];
+		unsigned max_probes = (attempt == 0u) ? 3u : 1u;
 
 		if (!redwood_bt_calc_baud_cfg(115200u, os, &cfg)) {
 			continue;
@@ -4962,17 +5093,19 @@ bt_power_on_and_handshake_115200(uint32_t *os_out, struct redwood_bt_edl_version
 		if (bt_se14_setup(&cfg) != 0) {
 			return false;
 		}
-		if (attempt == 0) {
-			bt_sleep_ms(200u);
-		} else {
-			bt_sleep_ms(20u);
-		}
+		bt_sleep_ms(redwood_bt_handshake_settle_ms(attempt));
 		(void)bt_se14_pull();
 		g_rx_len = 0;
 
-		if (bt_qca_read_version(ver_out)) {
-			*os_out = os;
-			return true;
+		for (unsigned p = 0; p < max_probes; p++) {
+			if (bt_qca_read_version_timeout(ver_out,
+			    redwood_bt_handshake_probe_timeout_ms(attempt, p))) {
+				*os_out = os;
+				return true;
+			}
+			if (__atomic_load_n(&g_bt_abort, __ATOMIC_ACQUIRE)) {
+				return false;
+			}
 		}
 		/* Retry after HCI_RESET in case ROM requires an initial reset */
 		(void)bt_hci_cmd(QCA_HCI_OP_RESET, NULL, 0, ev, sizeof(ev), 300u);
@@ -4998,6 +5131,8 @@ bt_stage2_worker(void *param, __unused wait_result_t wres)
 	    mode == REDWOOD_BT_CTL_FORCE_3200K) ? 1u : 2u;
 	unsigned attempt = 0;
 	int err = 0;
+
+	uint64_t bringup_start = mach_absolute_time();
 
 	if (PE_parse_boot_argn("nx789j_bt_baud", &target_baud, sizeof(target_baud))) {
 		if (!redwood_bt_calc_baud_cfg(target_baud, 16u, &chk_cfg)) {
@@ -5049,10 +5184,6 @@ retry_attempt:
 		goto fail;
 	}
 	g_bt.ver_ok = true;
-	say("bt: QCA version prod=%#x soc=%#x rom=%#x patch=%#x soc_ver=%#x rv=%02x peach_quirk=%u\n",
-	    g_bt.ver.product_id, g_bt.ver.soc_id, (unsigned)g_bt.ver.rom_ver,
-	    (unsigned)g_bt.ver.patch_ver, g_bt.ver.soc_ver, (unsigned)g_bt.ver.rom_ver_byte,
-	    g_bt.ver.peach_no_fc48 ? 1u : 0u);
 
 	/*
 	 * Phase 2: Baudrate policy (A2DP/HFP requires >115200 bps; zero-regression fallback):
@@ -5124,10 +5255,6 @@ retry_attempt:
 	memset(g_bt.bid_raw, 0, sizeof(g_bt.bid_raw));
 	g_bt.bid_raw_len = 0;
 	g_bt.bid_ok = bt_qca_read_board_id(&g_bt.board_id, g_bt.bid_raw, &g_bt.bid_raw_len);
-	say("bt: board_id=%#04x (ok=%u, raw=%uB:%02x %02x %02x %02x %02x)\n",
-	    (unsigned)g_bt.board_id, g_bt.bid_ok ? 1u : 0u, g_bt.bid_raw_len,
-	    (unsigned)g_bt.bid_raw[0], (unsigned)g_bt.bid_raw[1], (unsigned)g_bt.bid_raw[2],
-	    (unsigned)g_bt.bid_raw[3], (unsigned)g_bt.bid_raw[4]);
 
 	bt_set_phase("fw_nvm");
 	{
@@ -5166,7 +5293,7 @@ retry_attempt:
 		(void)bt_hci_cmd(QCA_DISABLE_LOGGING_OPCODE, disable_log, sizeof(disable_log), ev, sizeof(ev), 500u);
 		(void)bt_se14_pull();
 		g_rx_len = 0;
-		bt_sleep_ms(20u);
+		bt_sleep_ms(REDWOOD_BT_POST_DLOG_SETTLE_MS);
 	}
 	{
 		uint32_t n = 0;
@@ -5194,9 +5321,7 @@ retry_attempt:
 	{
 		uint8_t sub = QCA_EDL_GET_BUILD_INFO_CMD;
 		uint32_t n = bt_hci_cmd(QCA_EDL_PATCH_CMD_OPCODE, &sub, 1u, ev, sizeof(ev), 500u);
-		if (redwood_bt_parse_edl_build_info(ev, n, g_bt.build_info, sizeof(g_bt.build_info))) {
-			say("bt: firmware build: %s\n", g_bt.build_info);
-		}
+		(void)redwood_bt_parse_edl_build_info(ev, n, g_bt.build_info, sizeof(g_bt.build_info));
 	}
 	{
 		uint32_t n = bt_hci_cmd(QCA_HCI_OP_READ_LOCAL_VER, NULL, 0, ev, sizeof(ev), 500u);
@@ -5206,10 +5331,6 @@ retry_attempt:
 			goto fail;
 		}
 		g_bt.local_ver_ok = true;
-		say("bt: HCI ver=%u rev=%#x LMP ver=%u mfg=%#06x sub=%#x\n",
-		    (unsigned)g_bt.local_ver.hci_ver, (unsigned)g_bt.local_ver.hci_rev,
-		    (unsigned)g_bt.local_ver.lmp_ver, (unsigned)g_bt.local_ver.manufacturer,
-		    (unsigned)g_bt.local_ver.lmp_subver);
 	}
 	{
 		uint32_t n = bt_hci_cmd(QCA_HCI_OP_READ_BD_ADDR, NULL, 0, ev, sizeof(ev), 500u);
@@ -5257,6 +5378,14 @@ retry_attempt:
 
 	g_bt.state = REDWOOD_BT_STATE_READY;
 	g_bt.last_err = 0;
+	{
+		uint64_t elapsed_abs = mach_absolute_time();
+		uint64_t elapsed_ns = 0ULL;
+		if (elapsed_abs >= bringup_start) {
+			absolutetime_to_nanoseconds(elapsed_abs - bringup_start, &elapsed_ns);
+		}
+		g_bt.bringup_ms = (uint32_t)(elapsed_ns / NSEC_PER_MSEC);
+	}
 	bt_set_phase("ready");
 	if (mode == REDWOOD_BT_CTL_UP_AND_SCAN) {
 		bt_set_phase("le_scan");
@@ -5722,7 +5851,7 @@ bt_kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unit
 	__atomic_store_n(&g_bt_last_io_at, mach_absolute_time(), __ATOMIC_RELEASE);
 	bt_pump_wake();
 	uint32_t conns = __atomic_add_fetch(&g_bt.s3_kctl_conns, 1u, __ATOMIC_RELAXED);
-	if (conns <= 8u) {
+	if (conns <= REDWOOD_BT_LOG_KCTL_CONN_MAX) {
 		say("bt: s3 bluetoothd connected to com.apple.uart.sk.bluetooth (unit %u, conn #%u)\n",
 		    sac->sc_unit, conns);
 	}
@@ -5750,7 +5879,7 @@ bt_kctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *uni
 		__atomic_store_n(&g_bt.s3_inq_active, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bt.s3_scan_en_mode, 0u, __ATOMIC_RELEASE);
 	}
-	if (disc_logged++ < 8u) {
+	if (disc_logged++ < REDWOOD_BT_LOG_KCTL_DISC_MAX) {
 		say("bt: s3 bluetoothd disconnected from com.apple.uart.sk.bluetooth (unit %u)\n", unit);
 	}
 	return 0;
@@ -5783,16 +5912,12 @@ static errno_t
 bt_kctl_setopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo,
     int opt, void *data, size_t len)
 {
-	static uint32_t said;
 	uint32_t uopt = (uint32_t)opt;
 
 	if ((uopt == (uint32_t)BT_TIOCSETA || uopt == (uint32_t)BT_TIOCSETAW ||
 	     uopt == (uint32_t)BT_TIOCSETAF) && data != NULL && len >= sizeof(g_bt_termios)) {
 		memcpy(&g_bt_termios, data, sizeof(g_bt_termios));
 		g_bt_termios_set = true;
-	}
-	if (said++ < 2u) {
-		say("bt: s3 kctl setopt %#x (%zu B): ok\n", opt, len);
 	}
 	return 0;
 }
@@ -5801,7 +5926,6 @@ static errno_t
 bt_kctl_getopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo,
     int opt, void *data, size_t *len)
 {
-	static uint32_t said;
 	uint32_t uopt = (uint32_t)opt;
 
 	if (data != NULL && len != NULL) {
@@ -5813,11 +5937,6 @@ bt_kctl_getopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void
 			bt_termios_get(&t);
 			memcpy(data, &t, sizeof(t));
 		}
-	}
-	if (said++ < 2u) {
-		say("bt: s3 kctl getopt %#x (%zu B)%s\n", opt, len != NULL ? *len : 0u,
-		    (opt & 0xffff) == 0x5412 ? " -> Skywalk nexus UUID" :
-		    (uopt == (uint32_t)BT_TIOCGETA ? " -> termios" : ""));
 	}
 	return 0;
 }
@@ -6003,8 +6122,10 @@ bt_stage3_setup_plumbing(void)
 			g_bt.s3_kctl_reg = true;
 			__atomic_store_n(&g_bt_s3_owned, 1u, __ATOMIC_RELEASE);
 		}
-		say("bt: s3 plumbing node=%u kctl(com.apple.uart.sk.bluetooth)=%d\n",
-		    g_bt.s3_node_made ? 1u : 0u, err);
+		if (!g_bt.s3_node_made || err != 0) {
+			say("bt: s3 plumbing node=%u kctl(com.apple.uart.sk.bluetooth)=%d\n",
+			    g_bt.s3_node_made ? 1u : 0u, err);
+		}
 	}
 }
 
@@ -6046,19 +6167,17 @@ bt_auto_bringup_thread(__unused void *arg, __unused wait_result_t wres)
 	bool wait_wifi = PE_parse_boot_argn("dadawifi", &dadawifi, sizeof(dadawifi)) && dadawifi >= 4u;
 
 	if (wait_wifi && &nw_wifi_stats != NULL) {
-		for (uint32_t ms_waited = 0; ms_waited < 35000u; ms_waited += 500u) {
+		for (uint32_t ms_waited = 0; ms_waited < 35000u; ms_waited += REDWOOD_BT_AUTO_WIFI_POLL_MS) {
 			if (__atomic_load_n(&g_bt_leaving, __ATOMIC_ACQUIRE) ||
 			    __atomic_load_n(&g_bt_busy, __ATOMIC_ACQUIRE) ||
 			    g_bt.state != REDWOOD_BT_STATE_IDLE) {
 				goto done;
 			}
 			if (nw_wifi_stats.stage >= 6u) {
-				say("bt: s3 auto-start after Wi-Fi stage %u (%u ms)\n",
-				    nw_wifi_stats.stage, ms_waited);
-				bt_sleep_ms(500u);
+				bt_sleep_ms(REDWOOD_BT_AUTO_WIFI_SETTLE_MS);
 				break;
 			}
-			bt_sleep_ms(500u);
+			bt_sleep_ms(REDWOOD_BT_AUTO_WIFI_POLL_MS);
 		}
 	} else {
 		bt_sleep_ms(2000u);
@@ -6294,7 +6413,7 @@ redwood_bt_format_stats(char *buf, size_t cap)
 	pos = buf_append(buf, cap, pos,
 	    "adv=%u,advf=%u,inq=%u,h4=%u/%u,hwm=%u,acl=%u/%u,sco=%u/%u,iso=%u/%u,hwe=%u,p18=%u,ref=%u/%#x:%#x) "
 	    "aud(acl=%u,sco=%u,iso=%u,am=%u,cmd=%u,rst=%u,hid=%u,nrdy=%u,kw=%u) "
-	    "shared_rails_touched=%u",
+	    "shared_rails_touched=%u bringup_ms=%u",
 	    adv_cnt, __atomic_load_n(&g_bt.s3_adv_filtered, __ATOMIC_RELAXED),
 	    inq_cnt, h4_ok, h4_resync, h4_hwm,
 	    acl_tx, acl_rx, sco_tx, sco_rx, iso_tx, iso_rx, hwe_cnt,
@@ -6305,7 +6424,7 @@ redwood_bt_format_stats(char *buf, size_t cap)
 	    __atomic_load_n(&g_bt.s3_hid_policy_cmds, __ATOMIC_RELAXED),
 	    __atomic_load_n(&g_bt.s3_tx_not_ready, __ATOMIC_RELAXED),
 	    __atomic_load_n(&g_bt.s3_kctl_waits, __ATOMIC_RELAXED),
-	    g_bt.shared_rails_touched);
+	    g_bt.shared_rails_touched, g_bt.bringup_ms);
 	if (g_bt.build_info[0] != '\0') {
 		pos = buf_append(buf, cap, pos, " build=\"%s\"", g_bt.build_info);
 	}
