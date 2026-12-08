@@ -26,9 +26,11 @@
 #include <sys/kernel.h>
 #include <sys/codesign.h>
 #include <sys/errno.h>
+#include <sys/fcntl.h>
 #include <sys/kpi_socket.h>
 #include <sys/priv.h>
 #include <sys/proc_internal.h>
+#include <sys/sysctl.h>
 #include <sys/ubc_internal.h>
 #include <sys/vnode_internal.h>
 #include <libkern/libkern.h>
@@ -43,6 +45,10 @@
 #include <vm/vm_map_xnu.h>  /* xnu-12377 internal VM API split */
 #include <security/mac_framework.h>
 #include <security/mac_policy.h>
+#include "MiniSandboxPolicyCore.h"
+
+_Static_assert(FWRITE == RW_MSBX_FWRITE, "RW_MSBX_FWRITE must match BSD FWRITE");
+_Static_assert(makedev(0, 0) == RW_MSBX_CONSOLE_RDEV, "RW_MSBX_CONSOLE_RDEV must match /dev/console");
 
 void minimac_policy_init(void);
 
@@ -302,8 +308,11 @@ struct minimac_sb_consume {
 };
 
 static uint64_t minisandbox_sb_serial;
-static uint32_t minisandbox_sb_logged;
+static struct RwMiniSandboxState minisandbox_state;
 static int minisandbox_sb_on = -1;
+/* Wave 6: quiet routine success logs & deflect mobileassetd RestoreOS /dev/console flood by default;
+ * boot-arg minisandbox_log=1 restores legacy verbose output (0 new default boot-args). */
+static TUNABLE(uint32_t, minisandbox_log_verbose, "minisandbox_log", 0);
 
 static bool
 minisandbox_ext_enabled(void)
@@ -317,12 +326,11 @@ minisandbox_ext_enabled(void)
 }
 
 static void
-minisandbox_sb_log(struct proc *p, const char *what, const char *detail, int error)
+minisandbox_sb_log(struct proc *p, bool is_issue, const char *what, const char *detail, int error)
 {
-	if (minisandbox_sb_logged >= 32) {
+	if (!rw_msbx_record_sb_op(&minisandbox_state, is_issue, error, minisandbox_log_verbose)) {
 		return;
 	}
-	minisandbox_sb_logged++;
 	printf("minisandbox: %s %s %s -> %d\n",
 	    p != NULL ? p->p_comm : "?", what, detail != NULL ? detail : "?", error);
 }
@@ -341,7 +349,7 @@ minisandbox_extension_issue(struct proc *p, user_addr_t arg)
 		error = copyinstr(a.class_name, cls, sizeof(cls), &len);
 	}
 	if (error) {
-		minisandbox_sb_log(p, "issue", "(unreadable)", error);
+		minisandbox_sb_log(p, true, "issue", "(unreadable)", error);
 		return error;
 	}
 	name = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
@@ -374,7 +382,7 @@ minisandbox_extension_issue(struct proc *p, user_addr_t arg)
 		error = (n <= 0 || n >= MINIMAC_SB_TOKEN) ? ENAMETOOLONG :
 		    copyout(token, a.token, (size_t)n + 1);
 	}
-	minisandbox_sb_log(p, "issue", cls, error);
+	minisandbox_sb_log(p, true, "issue", cls, error);
 	if (name != NULL) {
 		kfree_data(name, MAXPATHLEN);
 	}
@@ -397,7 +405,7 @@ minisandbox_extension_consume(struct proc *p, user_addr_t arg)
 		const int64_t handle = (int64_t)__atomic_add_fetch(&minisandbox_sb_serial, 1, __ATOMIC_RELAXED);
 		error = copyout(&handle, a.handle, sizeof(handle));
 	}
-	minisandbox_sb_log(p, "consume", "token", error);
+	minisandbox_sb_log(p, false, "consume", "token", error);
 	return error;
 }
 
@@ -442,9 +450,6 @@ minisandbox_sandbox_check(user_addr_t arg)
 	return 0;
 }
 
-/* Which request numbers have been seen: one log line each, to learn what user space asks for. */
-static uint64_t minisandbox_seen;
-
 static int
 minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 {
@@ -453,8 +458,7 @@ minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 	    (minisandbox_ext_enabled() &&
 	    (call == SANDBOX_SYSCALL_EXTENSION_ISSUE || call == SANDBOX_SYSCALL_EXTENSION_CONSUME));
 
-	if (call >= 0 && call < 64 && (minisandbox_seen & (1ULL << call)) == 0) {
-		minisandbox_seen |= 1ULL << call;
+	if (rw_msbx_record_syscall_first_seen(&minisandbox_state, call, minisandbox_log_verbose)) {
 		printf("minisandbox: request %d (first seen from %s[%d]): %s\n", call, p->p_comm, proc_getpid(p),
 		    answered ? "answered" : "allowed");
 	}
@@ -552,8 +556,6 @@ static TUNABLE(uint32_t, minisandbox_by_entitlement, "privs", 1);
 static int
 minisandbox_priv_grant(kauth_cred_t cred, int priv)
 {
-	static int seen[32];
-	static unsigned seen_count;
 	proc_t proc = current_proc();
 
 	if (priv == PRIV_WORK_INTERVAL || priv == PRIV_GLOBAL_PROC_INFO ||
@@ -570,22 +572,81 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
 			break;
 		}
 	}
-	for (unsigned i = 0; i < seen_count; i++) {
-		if (seen[i] == priv) {
-			return EPERM;
-		}
-	}
-	if (seen_count < sizeof(seen) / sizeof(seen[0])) {
-		seen[seen_count++] = priv;
+	if (rw_msbx_record_priv_refused(&minisandbox_state, (int32_t)priv)) {
 		printf("minisandbox: privilege %d refused to %s[%d] (first time)\n", priv, proc->p_comm,
 		    proc_getpid(proc));
 	}
 	return EPERM;
 }
 
+/*
+ * Wave 6: Deflect mobileassetd's RestoreOS-misdetected libimg4 fopen("/dev/console", "w")
+ * flood (344 lines/boot of "mobileassetd: AppleImage4 [DEBUG]/[INFO]/[INIT]").
+ * Stock 23G90 libimg4.dylib (_restore_runtime_log_handle @ 0x2a443ec80) treats EPERM
+ * by permanently caching g_fp = stderr (/dev/null per com.apple.mobileassetd.plist)
+ * with zero impact on AppleImage4 verification and zero impact on any other process.
+ */
+static int
+minisandbox_vnode_check_open(__unused kauth_cred_t cred, struct vnode *vp,
+    __unused struct label *label, int acc_mode)
+{
+	if (vp == NULL || (acc_mode & FWRITE) == 0 || vp->v_type != VCHR) {
+		return 0;
+	}
+	uint32_t rdev = (uint32_t)vnode_specrdev(vp);
+	if (rdev != RW_MSBX_CONSOLE_RDEV) {
+		return 0;
+	}
+	proc_t proc = current_proc();
+	if (proc == PROC_NULL) {
+		return 0;
+	}
+	if (rw_msbx_should_deny_console_open(&minisandbox_state, true, rdev, acc_mode,
+	    proc->p_comm, proc->p_name, minisandbox_log_verbose)) {
+		return EPERM;
+	}
+	return 0;
+}
+
+static int
+nx789j_minimac_stats_sysctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	char line[192];
+	uint64_t deny = __atomic_load_n(&minisandbox_state.img4ConsoleDenied, __ATOMIC_RELAXED);
+	uint64_t iss_ok = __atomic_load_n(&minisandbox_state.sbIssueOk, __ATOMIC_RELAXED);
+	uint64_t con_ok = __atomic_load_n(&minisandbox_state.sbConsumeOk, __ATOMIC_RELAXED);
+	uint64_t sb_err = __atomic_load_n(&minisandbox_state.sbErrCount, __ATOMIC_RELAXED);
+	uint64_t mask = __atomic_load_n(&minisandbox_state.seenSyscallMask, __ATOMIC_RELAXED);
+	uint32_t pdeny = __atomic_load_n(&minisandbox_state.privSeenCount, __ATOMIC_RELAXED);
+	int n = snprintf(line, sizeof(line),
+	    "sb_ext=%u log=%u img4_cons_deny=%llu sb_ok=%llu/%llu sb_err=%llu req_mask=0x%llx priv_deny=%u",
+	    minisandbox_ext_enabled() ? 1u : 0u,
+	    minisandbox_log_verbose != 0u ? 1u : 0u,
+	    (unsigned long long)deny,
+	    (unsigned long long)iss_ok,
+	    (unsigned long long)con_ok,
+	    (unsigned long long)sb_err,
+	    (unsigned long long)mask,
+	    (unsigned int)pdeny);
+	if (n < 0) {
+		return EINVAL;
+	}
+	size_t outlen = ((size_t)n < sizeof(line)) ? (size_t)n + 1u : sizeof(line);
+	return SYSCTL_OUT(req, line, outlen);
+}
+
+static SYSCTL_PROC(_hw, OID_AUTO, nx789j_minimac_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, nx789j_minimac_stats_sysctl, "A",
+    "NX789J minimac/minisandbox non-PII policy telemetry");
+
 static const struct mac_policy_ops minisandbox_ops = {
 	.mpo_policy_syscall = minisandbox_policy_syscall,
 	.mpo_priv_grant = minisandbox_priv_grant,
+	.mpo_vnode_check_open = minisandbox_vnode_check_open,
 };
 
 SECURITY_READ_ONLY_LATE(static struct mac_policy_conf) minisandbox_conf = {

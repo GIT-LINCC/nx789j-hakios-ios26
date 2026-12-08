@@ -1,0 +1,240 @@
+/*
+ * MiniSandboxPolicyCore.h
+ *
+ * Self-contained, pure-integer (FP_ARITH=0, 0 ___udivti3), lock-free atomic
+ * policy & serial-log noise-convergence helpers shared between:
+ *   1. XNU-12377 kernel MAC policy stand-in (bsd/kern/kern_minimac.c)
+ *   2. Host dual-compiler ASan+UBSan+LSan+TSan suite (test_effaceable_sec_w6_host.py)
+ *
+ * Wave 6 real-silicon fixes (post v58-wave23e COM6 audit):
+ *   1. Eliminate 344 lines/boot of "mobileassetd: AppleImage4 [DEBUG]/[INFO]/[INIT]":
+ *      In stock 23G90 libimg4.dylib (__darwin_runtime_init -> 0x2a443e7c0), the
+ *      presence of boot-arg rd=md0 (0x0030646d) causes libimg4 to select
+ *      _restore_runtime_log (0x2a443eab0) -> fopen("/dev/console", "w") (0x2a443ec50).
+ *      Stock libimg4 explicitly handles EPERM (1) / EACCES (13) at 0x2a443ec80 by
+ *      permanently caching g_fp = stderr (which com.apple.mobileassetd.plist routes
+ *      to /dev/null). Returning EPERM from mpo_vnode_check_open ONLY for write opens
+ *      of /dev/console (VCHR, rdev==makedev(0,0)) by mobileassetd cleanly silences
+ *      all 344 console lines with ZERO impact on AppleImage4 trust verification,
+ *      ZERO crashes, ZERO extra opens, and ZERO impact on any other process.
+ *   2. Eliminate 43 lines/boot of routine "minisandbox:" noise while preserving 100%
+ *      of errors, unknown syscall numbers, and first-time privilege refusals, and
+ *      fixing pre-existing non-atomic counter/bitmap races under SMP concurrency.
+ */
+
+#ifndef _SECURITY_MINISANDBOXPOLICYCORE_H
+#define _SECURITY_MINISANDBOXPOLICYCORE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(__clang__) || defined(__GNUC__)
+#define RW_MSBX_INLINE static inline __attribute__((unused))
+#else
+#define RW_MSBX_INLINE static inline
+#endif
+
+/* Standard BSD FWRITE bit (sys/fcntl.h) */
+#define RW_MSBX_FWRITE                  0x0002
+
+/* DevFS /dev/console canonical rdev = makedev(0, 0) = 0 (bsd/dev/arm64/conf.c cdevsw[0]) */
+#define RW_MSBX_CONSOLE_RDEV            0u
+
+/* Max error lines logged by minisandbox_sb_log (prevents serial flood on fault storms) */
+#define RW_MSBX_SB_LOG_MAX              32u
+
+/* Max distinct privilege refusals tracked in minisandbox_priv_grant */
+#define RW_MSBX_PRIV_SEEN_MAX           32u
+
+/*
+ * Audited routine iOS 26.6.2 (23G90) Sandbox __mac_syscall numbers seen on every
+ * normal cold boot (11 requests total in v58-wave23e COM6):
+ *   1, 2 (CHECK), 4 (CONTAINER_PATH), 5 (EXT_ISSUE), 6 (EXT_CONSUME),
+ *   7, 12, 15, 16, 22, 28
+ * Routine first-seen prints for these known numbers are suppressed by default
+ * (recorded atomically in seenMask for hw.nx789j_minimac_stats), while any
+ * unknown new request number is STILL logged once on first sight.
+ */
+#define RW_MSBX_KNOWN_SYSCALL_MASK ( \
+	(1ULL << 1)  | (1ULL << 2)  | (1ULL << 4)  | (1ULL << 5)  | \
+	(1ULL << 6)  | (1ULL << 7)  | (1ULL << 12) | (1ULL << 15) | \
+	(1ULL << 16) | (1ULL << 22) | (1ULL << 28))
+
+struct RwMiniSandboxState {
+	uint64_t seenSyscallMask;
+	uint64_t sbIssueOk;
+	uint64_t sbConsumeOk;
+	uint64_t sbErrCount;
+	uint64_t img4ConsoleDenied;
+	uint32_t sbErrLogged;
+	uint32_t sbVerboseLogged;
+	uint32_t privSeenCount;
+	int32_t  privSeen[RW_MSBX_PRIV_SEEN_MAX];
+};
+
+RW_MSBX_INLINE void
+rw_msbx_state_init(struct RwMiniSandboxState *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	memset(st, 0, sizeof(*st));
+}
+
+/*
+ * Exact match for processes whose RestoreOS-misdetected libimg4 /dev/console
+ * write spam should be deflected with EPERM (so libimg4 caches stderr=/dev/null).
+ * Only matches "mobileassetd" — never affects init, launchd, hotd, cam3ad,
+ * SpringBoard, vktest, or any other daemon.
+ */
+RW_MSBX_INLINE bool
+rw_msbx_is_img4_console_spam_proc(const char *p_comm, const char *p_name)
+{
+	if (p_comm != NULL && strcmp(p_comm, "mobileassetd") == 0) {
+		return true;
+	}
+	if (p_name != NULL && strcmp(p_name, "mobileassetd") == 0) {
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Hot-path check for mpo_vnode_check_open:
+ *   - Caller already short-circuited (!isChr || (accMode & FWRITE) == 0).
+ *   - Denies ONLY write opens of /dev/console (rdev == 0) by mobileassetd
+ *     when verboseDebug == 0.
+ *   - Lock-free, allocation-free, FP-free.
+ */
+RW_MSBX_INLINE bool
+rw_msbx_should_deny_console_open(struct RwMiniSandboxState *st, bool isChr,
+    uint32_t specRdev, int accMode, const char *p_comm, const char *p_name,
+    uint32_t verboseDebug)
+{
+	if (verboseDebug != 0u) {
+		return false;
+	}
+	if (!isChr || (accMode & RW_MSBX_FWRITE) == 0 || specRdev != RW_MSBX_CONSOLE_RDEV) {
+		return false;
+	}
+	if (!rw_msbx_is_img4_console_spam_proc(p_comm, p_name)) {
+		return false;
+	}
+	if (st != NULL) {
+		(void)__atomic_add_fetch(&st->img4ConsoleDenied, 1ULL, __ATOMIC_RELAXED);
+	}
+	return true;
+}
+
+/*
+ * Decide whether minisandbox_extension_{issue,consume} should emit a console
+ * printf line, while atomically accounting ok/error telemetry.
+ *   - Routine success (error == 0): suppressed by default (32 -> 0 lines/boot),
+ *     restored up to RW_MSBX_SB_LOG_MAX lines when verboseDebug != 0.
+ *   - Any real failure (error != 0): ALWAYS logged up to RW_MSBX_SB_LOG_MAX.
+ */
+RW_MSBX_INLINE bool
+rw_msbx_record_sb_op(struct RwMiniSandboxState *st, bool isIssue, int error,
+    uint32_t verboseDebug)
+{
+	if (st == NULL) {
+		return (error != 0 || verboseDebug != 0u);
+	}
+	if (error == 0) {
+		if (isIssue) {
+			(void)__atomic_add_fetch(&st->sbIssueOk, 1ULL, __ATOMIC_RELAXED);
+		} else {
+			(void)__atomic_add_fetch(&st->sbConsumeOk, 1ULL, __ATOMIC_RELAXED);
+		}
+		if (verboseDebug == 0u) {
+			return false;
+		}
+		uint32_t prev = __atomic_fetch_add(&st->sbVerboseLogged, 1u, __ATOMIC_RELAXED);
+		return prev < RW_MSBX_SB_LOG_MAX;
+	}
+	(void)__atomic_add_fetch(&st->sbErrCount, 1ULL, __ATOMIC_RELAXED);
+	uint32_t prevErr = __atomic_fetch_add(&st->sbErrLogged, 1u, __ATOMIC_RELAXED);
+	return prevErr < RW_MSBX_SB_LOG_MAX;
+}
+
+/*
+ * Atomically record first sight of a Sandbox MAC syscall number in [0..63].
+ * Returns true iff the caller should emit the one-time printf line:
+ *   - Known routine iOS 26.6.2 requests (RW_MSBX_KNOWN_SYSCALL_MASK): silent
+ *     unless verboseDebug != 0 (eliminates 11 routine lines/boot).
+ *   - Any unknown request number: ALWAYS logs once on first sight.
+ */
+RW_MSBX_INLINE bool
+rw_msbx_record_syscall_first_seen(struct RwMiniSandboxState *st, int call,
+    uint32_t verboseDebug)
+{
+	if (st == NULL || call < 0 || call >= 64) {
+		return false;
+	}
+	uint64_t bit = 1ULL << (unsigned int)call;
+	uint64_t prev = __atomic_fetch_or(&st->seenSyscallMask, bit, __ATOMIC_RELAXED);
+	if ((prev & bit) != 0ULL) {
+		return false;
+	}
+	if (verboseDebug != 0u) {
+		return true;
+	}
+	return (RW_MSBX_KNOWN_SYSCALL_MASK & bit) == 0ULL;
+}
+
+/*
+ * Lock-free atomic first-time deduplication for refused privileges in
+ * minisandbox_priv_grant. Preserves 100% of EPERM enforcement and first-time
+ * refusal visibility while fixing SMP races on seen[] / seen_count.
+ * Returns true iff this thread is the first to record `priv`.
+ */
+RW_MSBX_INLINE bool
+rw_msbx_record_priv_refused(struct RwMiniSandboxState *st, int32_t priv)
+{
+	if (st == NULL || priv == 0) {
+		return false;
+	}
+	uint32_t cnt = __atomic_load_n(&st->privSeenCount, __ATOMIC_ACQUIRE);
+	if (cnt > RW_MSBX_PRIV_SEEN_MAX) {
+		cnt = RW_MSBX_PRIV_SEEN_MAX;
+	}
+	for (uint32_t i = 0u; i < cnt; i++) {
+		if (__atomic_load_n(&st->privSeen[i], __ATOMIC_ACQUIRE) == priv) {
+			return false;
+		}
+	}
+	/* Claim a fresh slot atomically (0 == unclaimed sentinel; XNU PRIV_* are > 0) */
+	for (uint32_t i = 0u; i < RW_MSBX_PRIV_SEEN_MAX; i++) {
+		int32_t expected = 0;
+		int32_t cur = __atomic_load_n(&st->privSeen[i], __ATOMIC_ACQUIRE);
+		if (cur == priv) {
+			return false;
+		}
+		if (cur == 0 && __atomic_compare_exchange_n(&st->privSeen[i], &expected, priv,
+		    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			/* Advance privSeenCount high-water mark monotonically */
+			uint32_t want = i + 1u;
+			uint32_t oldCnt = __atomic_load_n(&st->privSeenCount, __ATOMIC_RELAXED);
+			while (oldCnt < want && !__atomic_compare_exchange_n(&st->privSeenCount,
+			    &oldCnt, want, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+			}
+			return true;
+		}
+		if (expected == priv) {
+			return false;
+		}
+	}
+	return false;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* _SECURITY_MINISANDBOXPOLICYCORE_H */
