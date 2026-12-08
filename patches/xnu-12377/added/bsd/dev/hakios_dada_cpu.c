@@ -561,6 +561,11 @@ static volatile uint64_t g_stat_cl5_backoff_trips; /* total Wave-22 bright CL5 b
 static volatile uint64_t g_stat_touch_dark_ignored;/* dark-screen stray touch hints dropped before PSCI/idle clobber */
 static volatile uint32_t g_stat_cl5_busy_inh;      /* active Wave-24 bright high-concurrency CL5 inhibit */
 static volatile uint64_t g_stat_prime_ramp_damps;  /* total Wave-24 non-touch Prime ramp/thermal dampings */
+static volatile uint32_t g_stat_dark_cl5_inh;      /* active Wave-25 dark high-concurrency/burst CL5 inhibit */
+static volatile uint64_t g_stat_dark_cl5_trips;    /* total Wave-25 dark CL5 inhibit activations */
+static volatile uint64_t g_stat_boot_therm_caps;   /* total Wave-25 cold-boot/passive thermal soft-cap hits */
+static volatile int      g_thermal_running;        /* kern.redwood.thermal_running (default 0: zero 1Hz dark wakeup) */
+static volatile int      g_thermal_pressure;       /* kern.redwood.thermal_pressure (iOS OSThermalPressureLevel 0..4) */
 
 static inline bool dada_cpu_touch_hint_allowed_w22(bool gov_running, bool panel_dark);
 
@@ -2453,6 +2458,234 @@ dada_cpu_prime_ramp_damp_lvl_w24(int eff_mode, int profile, uint32_t domain, boo
 }
 /* ---- End pure v58-w24 bright CL5 concurrency inhibit & Prime thermal ramp damping ---- */
 
+/* ---- Pure v58-w25 cold-boot thermal envelope, dark CL5 burst inhibit & iOS thermal pressure (host-testable, FP_ARITH=0) ---- */
+#define DADA_BOOT_THERM_WINDOW_S_W25    45u     /* cold-boot non-touch thermal envelope duration (s) */
+#define DADA_BOOT_PERF_BASE_KHZ_W25     2400000u/* cold-boot non-touch Perf sweet-spot cap (L10) */
+#define DADA_BOOT_PERF_WARM_KHZ_W25     2227200u/* >=72.0 C cold-boot Perf cap (L9) */
+#define DADA_BOOT_PERF_HOT_KHZ_W25      1996800u/* >=75.0 C cold-boot Perf cap (L8) */
+#define DADA_BOOT_PRIME_BASE_KHZ_W25    2476800u/* cold-boot non-touch Prime sweet-spot cap (L6) */
+#define DADA_BOOT_PRIME_WARM_KHZ_W25    2246400u/* >=72.0 C cold-boot Prime cap (L5 knee) */
+#define DADA_BOOT_PRIME_HOT_KHZ_W25     1958400u/* >=75.0 C cold-boot Prime cap (L4) */
+
+#define DADA_STEADY_SOFT_L1_DC_W25      740     /* 74.0 C passive steady-state pre-throttle L1 */
+#define DADA_STEADY_SOFT_L2_DC_W25      770     /* 77.0 C passive steady-state pre-throttle L2 */
+#define DADA_STEADY_SOFT_L3_DC_W25      800     /* 80.0 C passive steady-state pre-throttle L3 */
+
+#define DADA_DARK_CL5_PERF_EMA_HI_W25   280u    /* >=28% dark Perf EWMA (post-boot indexing/backup) */
+#define DADA_DARK_CL5_PRIME_EMA_HI_W25  220u    /* >=22% dark Prime EWMA */
+#define DADA_DARK_CL5_PERF_SUM_HI_W25   1100u   /* >=110% sum across 5 Perf cores in dark */
+#define DADA_DARK_CL5_PRIME_SUM_HI_W25  400u    /* >=40% sum across 2 Prime cores in dark */
+#define DADA_DARK_CL5_LOAD_HOLD_MS_W25  600u    /* 600 ms cooldown after dark busy burst */
+#define DADA_DARK_CL5_DEN_WIN_MS_W25    2000u   /* 2 s sliding dark DENIED observation window */
+#define DADA_DARK_CL5_DEN_THRESH_W25    8u      /* >=8 CL5 DENIED in 2 s dark window -> 2 s pause */
+#define DADA_DARK_CL5_DEN_HOLD_MS_W25   2000u   /* 2 s bounded pause (C4 stays at 600 us!) */
+
+struct dada_dark_cl5_inhibit_w25 {
+	uint64_t last_den;
+	uint32_t win_ms;
+	uint32_t win_den;
+	uint32_t hold_ms;
+	uint8_t  active;
+	uint8_t  inited;
+};
+
+/*
+ * Wave-25 cold-boot (<45 s) & steady-state passive non-touch thermal soft-cap (both Perf & Prime):
+ *   - 100% bypassed for active touch (touch_stage!=0), Gaming (profile==2), legacy (eff_mode<=0),
+ *     panel_dark, or active RedMagic fan (fan_duty>=40%).
+ *   - During non-touch cold boot (<45 s), bounds simultaneous Perf/Prime clocks inside the Oryon
+ *     V^2*f sweet spot (2.40 / 2.48 GHz, stepping smoothly to 2.23/2.25 @ 72 C and 2.00/1.96 @ 75 C)
+ *     to converge the v58-wave17b 85.3 C sensor-104 boot spike safely below 78 C.
+ *   - After 45 s (steady state), stays 100% transparent below 74 C (zero Geekbench/compute loss)
+ *     and progressively damps passive non-touch spikes at 74/77/80 C before hitting the 90 C cliff.
+ */
+static inline uint32_t
+dada_cpu_thermal_soft_cap_lvl_w25(int eff_mode, int profile, uint32_t domain, bool panel_dark,
+    uint32_t touch_stage, uint32_t uptime_s, int32_t soc_temp_dc, int32_t dom_temp_dc,
+    int fan_duty, uint32_t want_lvl, uint32_t knee_lvl, uint32_t max_lvl, const uint32_t *khz)
+{
+	if (eff_mode <= 0 || profile == 2 || panel_dark || touch_stage != 0u ||
+	    fan_duty >= 40 || khz == NULL || max_lvl == 0u || domain > 1u) {
+		return want_lvl;
+	}
+	if (want_lvl > max_lvl) {
+		want_lvl = max_lvl;
+	}
+	int32_t eff_dc = -2730;
+	if (soc_temp_dc > -2000 && soc_temp_dc < 1500) {
+		eff_dc = soc_temp_dc;
+	}
+	if (dom_temp_dc > -2000 && dom_temp_dc < 1500 && dom_temp_dc > eff_dc) {
+		eff_dc = dom_temp_dc;
+	}
+	bool valid_temp = (eff_dc > -2000 && eff_dc < 1500);
+	uint32_t soft_khz = 0u;
+	uint32_t floor_lvl = knee_lvl;
+
+	if (uptime_s < DADA_BOOT_THERM_WINDOW_S_W25) {
+		if (domain == 0u) {
+			soft_khz = DADA_BOOT_PERF_BASE_KHZ_W25;
+			if (valid_temp && eff_dc >= 750) {
+				soft_khz = DADA_BOOT_PERF_HOT_KHZ_W25;
+			} else if (valid_temp && eff_dc >= 720) {
+				soft_khz = DADA_BOOT_PERF_WARM_KHZ_W25;
+			}
+		} else {
+			soft_khz = DADA_BOOT_PRIME_BASE_KHZ_W25;
+			if (valid_temp && eff_dc >= 750) {
+				soft_khz = DADA_BOOT_PRIME_HOT_KHZ_W25;
+				if (floor_lvl > 4u) {
+					floor_lvl = 4u; /* L4 1958.4 MHz floor keeps boot snappy */
+				}
+			} else if (valid_temp && eff_dc >= 720) {
+				soft_khz = DADA_BOOT_PRIME_WARM_KHZ_W25;
+			}
+		}
+	} else if (valid_temp && eff_dc >= DADA_STEADY_SOFT_L1_DC_W25) {
+		if (domain == 0u) {
+			if (eff_dc >= DADA_STEADY_SOFT_L3_DC_W25) {
+				soft_khz = 2227200u;
+			} else if (eff_dc >= DADA_STEADY_SOFT_L2_DC_W25) {
+				soft_khz = 2400000u;
+			} else {
+				soft_khz = 2745600u;
+			}
+		} else {
+			if (eff_dc >= DADA_STEADY_SOFT_L3_DC_W25) {
+				soft_khz = 2246400u;
+			} else if (eff_dc >= DADA_STEADY_SOFT_L2_DC_W25) {
+				soft_khz = 2476800u;
+			} else {
+				soft_khz = 2880000u;
+			}
+		}
+	}
+	if (soft_khz == 0u || want_lvl <= floor_lvl) {
+		return want_lvl;
+	}
+	while (want_lvl > floor_lvl && khz[want_lvl] > soft_khz) {
+		want_lvl--;
+	}
+	return want_lvl;
+}
+
+/*
+ * Wave-25 dark-screen high-concurrency & DENIED-burst CL5 inhibit (host-testable, FP_ARITH=0):
+ *   - Active ONLY while panel_dark==true (bright path stays 100% owned by Wave 22 + Wave 24).
+ *   - Paired with hakios_psci_set_interactive(true, true): in psci_smp.c, dark==true ALWAYS locks
+ *     the C4 floor at 600 us (zero extra wfiskip) and never invokes hakios_fb_touch_kick, while
+ *     cleanly skipping doomed CL5 collapses and Core-0 c0_xnu_idle toggles during dark post-boot
+ *     indexing bursts (v58-wave17b L8803/L9385: 27..64% busy, +484 cl5_den) or >=4/s DENIED bursts.
+ *   - Decays back to active=0 in <=0.6..2.0 s once dark standby settles to idle, preserving 100%
+ *     of deep dark Core-0 / Cluster-0 / Cluster-1 CL5 residency.
+ */
+static inline bool
+dada_dark_cl5_inhibit_update_w25(struct dada_dark_cl5_inhibit_w25 *st, bool enabled, bool panel_dark,
+    uint32_t window_ms, uint32_t perf_ema, uint32_t perf_busy_sum, uint32_t prime_ema,
+    uint32_t prime_busy_sum, uint64_t cl5_den, bool *newly_armed)
+{
+	if (newly_armed != NULL) {
+		*newly_armed = false;
+	}
+	if (st == NULL) {
+		return false;
+	}
+	if (!st->inited) {
+		st->last_den = cl5_den;
+		st->win_ms = 0u;
+		st->win_den = 0u;
+		st->hold_ms = 0u;
+		st->active = 0u;
+		st->inited = 1u;
+		return false;
+	}
+	uint64_t d_den = (cl5_den >= st->last_den) ? (cl5_den - st->last_den) : 0ull;
+	st->last_den = cl5_den;
+
+	if (!enabled || !panel_dark) {
+		st->win_ms = 0u;
+		st->win_den = 0u;
+		st->hold_ms = 0u;
+		st->active = 0u;
+		return false;
+	}
+	uint32_t dt = (window_ms < WINDOW_MS) ? WINDOW_MS : (window_ms > 60000u ? 60000u : window_ms);
+	uint32_t d_den32 = (d_den > 0xffffffffull) ? 0xffffffffu : (uint32_t)d_den;
+	if (st->win_ms >= DADA_DARK_CL5_DEN_WIN_MS_W25) {
+		st->win_ms = dt;
+		st->win_den = d_den32;
+	} else {
+		st->win_ms += dt;
+		st->win_den = (st->win_den > 0xffffffffu - d_den32) ? 0xffffffffu : (st->win_den + d_den32);
+	}
+
+	bool high_conc = (perf_ema >= DADA_DARK_CL5_PERF_EMA_HI_W25) ||
+	    (prime_ema >= DADA_DARK_CL5_PRIME_EMA_HI_W25) ||
+	    (perf_busy_sum >= DADA_DARK_CL5_PERF_SUM_HI_W25) ||
+	    (prime_busy_sum >= DADA_DARK_CL5_PRIME_SUM_HI_W25);
+	bool den_burst = (st->win_den >= DADA_DARK_CL5_DEN_THRESH_W25);
+	uint8_t was_active = st->active;
+
+	if (den_burst) {
+		if (st->hold_ms < DADA_DARK_CL5_DEN_HOLD_MS_W25) {
+			st->hold_ms = DADA_DARK_CL5_DEN_HOLD_MS_W25;
+		}
+		st->win_ms = 0u;
+		st->win_den = 0u;
+		st->active = 1u;
+		if (!was_active && newly_armed != NULL) {
+			*newly_armed = true;
+		}
+		return true;
+	}
+	if (high_conc) {
+		if (st->hold_ms < DADA_DARK_CL5_LOAD_HOLD_MS_W25) {
+			st->hold_ms = DADA_DARK_CL5_LOAD_HOLD_MS_W25;
+		}
+		st->active = 1u;
+		if (!was_active && newly_armed != NULL) {
+			*newly_armed = true;
+		}
+		return true;
+	}
+	if (st->hold_ms > 0u) {
+		st->hold_ms = (dt >= st->hold_ms) ? 0u : (st->hold_ms - dt);
+		st->active = (st->hold_ms > 0u) ? 1u : 0u;
+		return st->active != 0u;
+	}
+	st->active = 0u;
+	return false;
+}
+
+/*
+ * Wave-25 iOS OSThermalPressureLevel (0=nominal, 1=moderate, 2=heavy, 3=trapping, 4=sleeping)
+ * synthesized directly from SM8750 TSENS + battery thermal + active throttling (zero extra wakeups).
+ */
+static inline int
+dada_ios_thermal_pressure_w25(int32_t soc_dc, int32_t gpu_dc, uint32_t batt_lvl,
+    bool perf_throttled, bool prime_throttled, bool gpu_throttled)
+{
+	bool s_ok = (soc_dc > -2000 && soc_dc < 1500);
+	bool g_ok = (gpu_dc > -2000 && gpu_dc < 1500);
+
+	if ((s_ok && soc_dc >= 980) || (g_ok && gpu_dc >= 900)) {
+		return 4; /* sleeping */
+	}
+	if ((s_ok && soc_dc >= 920) || (g_ok && gpu_dc >= 850) || batt_lvl >= 3u) {
+		return 3; /* trapping */
+	}
+	if ((s_ok && soc_dc >= 850) || (g_ok && gpu_dc >= 780) || batt_lvl >= 2u ||
+	    (perf_throttled && prime_throttled)) {
+		return 2; /* heavy */
+	}
+	if ((s_ok && soc_dc >= 750) || (g_ok && gpu_dc >= 700) || batt_lvl >= 1u ||
+	    perf_throttled || prime_throttled || gpu_throttled) {
+		return 1; /* moderate */
+	}
+	return 0; /* nominal */
+}
+/* ---- End pure v58-w25 cold-boot thermal envelope, dark CL5 burst inhibit & iOS thermal pressure ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -2497,9 +2730,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t gpu_mhz[16] = { 0 }, gpu_speeds = hakios_dada_gpu_speeds(gpu_mhz, 16), gpu = 10, gpu_cap = GPU_HIGH;
 	uint32_t gpu_down = 0, gpu_ema = 0, gpu_busy_sum = 0, ticks = 0, stat_samples = 0, busy_shown[4] = { 0 }, gpu_busy_shown = 0, cpu_busy_sum[MAX_CPUS] = { 0 };
 	uint32_t last_max_cpu_busy = 0, last_gpu_busy = 0, quiet_light_ticks = 0, cpu_online_mask = 0u;
-	uint64_t stat_t0 = 0;
+	uint64_t stat_t0 = 0, gov_t0 = 0;
 	int cluster[MAX_CPUS];
 	int32_t temp = INT32_MIN, gpu_temp = INT32_MIN;
+	int32_t dom_temp[4] = { INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN };
 	uint32_t gpu_high = GPU_HIGH, gpu_low = GPU_LOW, boost_khz = 2227200;
 	bool nx789j = is_nx789j_board();
 	uint32_t ddr_active_ib = nx789j ? NX789J_DDR_DEF_ACTIVE_IB : 0x1000u;
@@ -2512,6 +2746,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	bool gpu_dark_idle = false, gpu_bright_idle = false, acv_dropped = false, quiet_light = false;
 	struct dada_cl5_backoff_w22 cl5_bo = { 0 };
 	struct dada_bright_cl5_inhibit_w24 cl5_inh = { 0 };
+	struct dada_dark_cl5_inhibit_w25 dark_cl5_bo = { 0 };
 	uint32_t ddr_dark_arg = ddr_dark_ib;
 	bool ddr_dark_explicit = false;
 	(void)PE_parse_boot_argn("dadacpu_log", &gov_log, sizeof(gov_log));
@@ -2615,6 +2850,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	g_stat_ddr_ib = cur_ddr_ib;
 	at_was = mach_absolute_time();
 	stat_t0 = at_was;
+	gov_t0 = at_was;
 	gpu_was = hakios_dada_gpu_busy_us();
 	say("the governor: heat caps over %d, back under %d, halved over %d (tenths of a degree)\n", hot, cool, too_hot);
 	say("the governor: %u CPUs (clusters %d %d %d %d %d %d %d %d), %u domains, GPU %u speeds\n", cpus, cluster[0],
@@ -2794,6 +3030,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				int32_t t = !therm_split ? temp : d == 0 ? hottest_of(0, 1, 14) : d == 1 ? hottest_of(1, 1, 6) : temp;
 				int32_t h = pcfg.cpu_hot_dc, k = pcfg.cpu_cool_dc;
 				int32_t th = pcfg.cpu_too_hot_dc;
+				dom_temp[d] = t;
 
 				if (t > th || (therm_split && temp > ANY_TOO_HOT)) {
 					cap[d] = MIN(cap[d], dom[d].top_sustained / 2);
@@ -2843,6 +3080,13 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				}
 				g_batt_therm_lvl = batt_therm_lvl;
 			}
+			{
+				bool p0_thr = (domains > 0u && cap[0] < dom[0].top_sustained);
+				bool p1_thr = (domains > 1u && cap[1] < dom[1].top_sustained);
+				bool g_thr = (gpu_cap < gpu_high);
+				g_thermal_pressure = dada_ios_thermal_pressure_w25(temp, gpu_temp,
+				    g_batt_therm_en != 0 ? batt_therm_lvl : 0u, p0_thr, p1_thr, g_thr);
+			}
 		}
 
 		/* touch boost (dadaboost); suppressed when display is off & shortened when chassis is warm */
@@ -2875,6 +3119,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 
 		/* the CPU domains: v56 two-band EMA DVFS + time-scaled down_hyst + fan-aware battery thermal cap */
 		bool cpu_below_boost = false;
+		uint32_t gov_uptime_s = 0u;
+		if (now >= gov_t0) {
+			uint64_t up_ns = 0ull;
+			absolutetime_to_nanoseconds(now - gov_t0, &up_ns);
+			gov_uptime_s = (uint32_t)MIN(up_ns / NSEC_PER_SEC, 0xffffffffull);
+		}
 		{
 			extern void hakios_psci_set_interactive(bool interactive, bool dark) __attribute__((weak));
 			extern void psci_smp_cl5_detail_stats(uint64_t *c0_cl5, uint64_t *c1_cl5, uint64_t *denied, uint32_t *osi_active) __attribute__((weak));
@@ -2893,12 +3143,27 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 					__atomic_add_fetch(&g_stat_cl5_backoff_trips, 1ull, __ATOMIC_RELAXED);
 				}
 				g_stat_cl5_backoff_lvl = (cl5_bo.hold_ms > 0u) ? cl5_bo.lvl : 0u;
+				{
+					bool d_armed = false;
+					uint32_t p0_ema = domains > 0u ? cpu_ema[0] : 0u;
+					uint32_t p0_sum = domains > 0u ? busy_sum[0] : 0u;
+					uint32_t p1_ema = domains > 1u ? cpu_ema[1] : 0u;
+					uint32_t p1_sum = domains > 1u ? busy_sum[1] : 0u;
+					bool d_inh = dada_dark_cl5_inhibit_update_w25(&dark_cl5_bo,
+					    g_cl5_backoff_en != 0, panel_dark, short_sample ? 0u : window_ms,
+					    p0_ema, p0_sum, p1_ema, p1_sum, cl5_den_s, &d_armed);
+					if (d_armed) {
+						__atomic_add_fetch(&g_stat_dark_cl5_trips, 1ull, __ATOMIC_RELAXED);
+					}
+					g_stat_dark_cl5_inh = d_inh ? 1u : 0u;
+				}
 			}
 			if (hakios_psci_set_interactive != NULL) {
 				uint32_t prime_busy_now = (domains > 1) ? busy[1] : 0u;
 				bool base_interactive = dada_psci_interactive_v54(eff_mode, panel_dark, touch_stage, gpu_busy, gpu_ema);
 				bool interactive = base_interactive || dada_psci_interactive_w22(eff_mode, panel_dark, touch_stage,
-				    gpu_busy, gpu_ema, prime_busy_now, (g_cl5_backoff_en != 0 && cl5_bo.hold_ms > 0u));
+				    gpu_busy, gpu_ema, prime_busy_now, (g_cl5_backoff_en != 0 && cl5_bo.hold_ms > 0u)) ||
+				    (panel_dark && g_cl5_backoff_en != 0 && dark_cl5_bo.active != 0u);
 				hakios_psci_set_interactive(interactive, panel_dark);
 			}
 		}
@@ -2957,6 +3222,17 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				if (damped < want) {
 					want = damped;
 					__atomic_add_fetch(&g_stat_prime_ramp_damps, 1ull, __ATOMIC_RELAXED);
+				}
+			}
+			if (d <= 1u) {
+				uint32_t knee_lvl = dada_cpu_level_for_max_khz(dom[d].khz, dom[d].levels,
+				    dom[d].top_sustained, knee_khz);
+				uint32_t capped = dada_cpu_thermal_soft_cap_lvl_w25(eff_mode, g_cpu_profile, d,
+				    panel_dark, touch_stage, gov_uptime_s, temp, dom_temp[d], fan_duty_now,
+				    want, knee_lvl, eff_cap[d], dom[d].khz);
+				if (capped < want) {
+					want = capped;
+					__atomic_add_fetch(&g_stat_boot_therm_caps, 1ull, __ATOMIC_RELAXED);
 				}
 			}
 			if (short_sample && touch_woken && want < level[d]) {
@@ -3456,11 +3732,16 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 		extern uint64_t psci_smp_cl5_busy_skips(void) __attribute__((weak));
 		uint64_t cl5_bsk = (psci_smp_cl5_busy_skips != NULL) ? psci_smp_cl5_busy_skips() : 0ull;
 		int extra4 = snprintf(buf + len, sizeof(buf) - (size_t)len,
-		    " cl5_bo=%u/%llu td_ign=%llu cl5_inh=%u/%llu pr_damp=%llu", g_stat_cl5_backoff_lvl,
+		    " cl5_bo=%u/%llu td_ign=%llu cl5_inh=%u/%llu pr_damp=%llu dcl5_inh=%u/%llu tpress=%d bcap=%llu",
+		    g_stat_cl5_backoff_lvl,
 		    (unsigned long long)__atomic_load_n(&g_stat_cl5_backoff_trips, __ATOMIC_RELAXED),
 		    (unsigned long long)__atomic_load_n(&g_stat_touch_dark_ignored, __ATOMIC_RELAXED),
 		    g_stat_cl5_busy_inh, (unsigned long long)cl5_bsk,
-		    (unsigned long long)__atomic_load_n(&g_stat_prime_ramp_damps, __ATOMIC_RELAXED));
+		    (unsigned long long)__atomic_load_n(&g_stat_prime_ramp_damps, __ATOMIC_RELAXED),
+		    g_stat_dark_cl5_inh,
+		    (unsigned long long)__atomic_load_n(&g_stat_dark_cl5_trips, __ATOMIC_RELAXED),
+		    g_thermal_pressure,
+		    (unsigned long long)__atomic_load_n(&g_stat_boot_therm_caps, __ATOMIC_RELAXED));
 		if (extra4 > 0) {
 			len += extra4;
 		}
@@ -3560,6 +3841,87 @@ sysctl_nx789j_cl5_backoff(__unused struct sysctl_oid *oidp, __unused void *arg1,
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_cl5_backoff, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_cl5_backoff, "I",
     "NX789J Wave-22 bright-screen CL5 DENIED-storm hysteresis backoff (0=off, 1=on)");
+
+/*
+ * Wave-25 kern.redwood.thermal* compatibility sysctls for SM8750 (replaces SM7325 redwood_thermal.c):
+ *   - kern.redwood.thermal_pressure (RD, 0..4): live iOS OSThermalPressureLevel from TSENS + battery.
+ *   - kern.redwood.thermal (RD, string): live thermal summary table (powers `thermald show`).
+ *   - kern.redwood.thermal_running (RW, default 0): kept 0 by default so legacy /redwood/bin/thermald
+ *     (which polls usleep(1000000) = 1 Hz unconditionally even in dark standby) does not add 3600/h
+ *     dark wakeups; can be toggled to 1 live via sysctl if user explicitly starts thermald forwarding.
+ */
+SYSCTL_DECL(_kern_redwood);
+
+static int
+sysctl_kern_redwood_thermal_running(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = g_thermal_running;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	g_thermal_running = val;
+	return 0;
+}
+
+SYSCTL_PROC(_kern_redwood, OID_AUTO, thermal_running, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_kern_redwood_thermal_running, "I",
+    "SM8750 thermald daemon opt-in (0=passive kernel-only zero-wakeup default, 1=enable 1Hz thermald)");
+
+static int
+sysctl_kern_redwood_thermal_pressure(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = g_thermal_pressure;
+	return sysctl_handle_int(oidp, &val, 0, req);
+}
+
+SYSCTL_PROC(_kern_redwood, OID_AUTO, thermal_pressure, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_kern_redwood_thermal_pressure, "I",
+    "SM8750 iOS thermal pressure level (0=nominal, 1=moderate, 2=heavy, 3=trapping, 4=sleeping)");
+
+static int
+sysctl_kern_redwood_thermal(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	static const char *const pnames[5] = { "nominal", "moderate", "heavy", "trapping", "sleeping" };
+	char buf[384];
+	int p = g_thermal_pressure;
+	if (p < 0 || p > 4) {
+		p = 0;
+	}
+	int len = snprintf(buf, sizeof(buf),
+	    "sm8750 thermal (governor=%u, thermal_running=%d)\n"
+	    "  pressure: %d (%s)\n"
+	    "  soc_hottest: %d.%d C (sensor %u), gpu: %d.%d C, batt: %d.%d C (L%u)\n"
+	    "  perf: %u/%u kHz, prime: %u/%u kHz, gpu: %u/%u MHz, boot_caps: %llu\n",
+	    g_gov_running ? 1u : 0u, g_thermal_running,
+	    p, pnames[p],
+	    (int)(g_soc_temp_dc / 10), (int)((g_soc_temp_dc < 0 ? -g_soc_temp_dc : g_soc_temp_dc) % 10), hot_where,
+	    (int)(g_gpu_temp_dc / 10), (int)((g_gpu_temp_dc < 0 ? -g_gpu_temp_dc : g_gpu_temp_dc) % 10),
+	    (int)(g_batt_temp_dc / 10), (int)((g_batt_temp_dc < 0 ? -g_batt_temp_dc : g_batt_temp_dc) % 10),
+	    g_batt_therm_lvl,
+	    g_stat_perf_khz, g_stat_perf_cap_khz,
+	    g_stat_prime_khz, g_stat_prime_cap_khz,
+	    g_stat_gpu_mhz, g_stat_gpu_cap_mhz,
+	    (unsigned long long)__atomic_load_n(&g_stat_boot_therm_caps, __ATOMIC_RELAXED));
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_kern_redwood, OID_AUTO, thermal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_kern_redwood_thermal, "A",
+    "SM8750 live thermal sensor & governor pressure summary (thermald show)");
 
 void hakios_dada_cpu_init(void);
 
