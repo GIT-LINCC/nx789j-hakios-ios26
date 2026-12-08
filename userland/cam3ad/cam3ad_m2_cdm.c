@@ -3159,6 +3159,108 @@ cam3ad_m4_parse_scene_arg(const char *arg, cam3ad_m2_scene_cfg_t *out_scene)
 	return true;
 }
 
+bool
+cam3ad_m2_audit_stock_tuning_pack(const cam3ad_m2_scene_cfg_t *scene,
+    const cam3ad_chi_tuning_mode_param_t *tmode, cam3ad_m2_parity_audit_t *out)
+{
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+		out->required_iq_mask = CAM3AD_M2_PARITY_IQ_ALL_7_MASK;
+	}
+	if (scene == NULL) {
+		if (out != NULL) out->fail_mask = CAM3AD_M2_PARITY_FAIL_PROFILE;
+		return false;
+	}
+
+	cam3ad_chi_tuning_mode_param_t derived_tm;
+	if (tmode == NULL) {
+		cam3ad_m2_init_tuning_mode_for_sensor(scene->sensor_id, &derived_tm);
+		tmode = &derived_tm;
+	}
+
+	uint32_t fails = 0u;
+	cam3ad_m2_sensor_profile_t prof;
+	memset(&prof, 0, sizeof(prof));
+	const bool prof_ok = cam3ad_m2_get_sensor_profile(scene->sensor_id, &prof) &&
+	    prof.m4_dual_icp_supported;
+	if (!prof_ok) {
+		fails |= CAM3AD_M2_PARITY_FAIL_PROFILE;
+	}
+
+	bool tm_ok = (tmode->numModes == 7u);
+	for (uint32_t i = 0u; i < 7u && tm_ok; i++) {
+		if (tmode->modes[i].modeType != i) tm_ok = false;
+	}
+	if (tm_ok && prof_ok) {
+		if (tmode->modes[0].subMode != 0u ||
+		    tmode->modes[1].subMode != prof.sensor_mode ||
+		    tmode->modes[2].subMode != 1u ||
+		    tmode->modes[3].subMode != 2u ||
+		    tmode->modes[4].subMode != 0u ||
+		    tmode->modes[5].subMode != 0u ||
+		    tmode->modes[6].subMode != 0u) {
+			tm_ok = false;
+		}
+	}
+	if (!tm_ok) {
+		fails |= CAM3AD_M2_PARITY_FAIL_TMODE;
+	}
+
+	const uint32_t camx_fmt = cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer(scene->bayer_order);
+	if (prof_ok && camx_fmt != prof.camx_pixel_fmt) {
+		fails |= CAM3AD_M2_PARITY_FAIL_BAYER;
+	}
+
+	if (scene->width != 4096u || scene->height != 3072u) {
+		fails |= CAM3AD_M2_PARITY_FAIL_DIMS;
+	}
+
+	const bool isz_ok = (!scene->is_isz_2x) || (scene->sensor_id == 1u);
+	if (!isz_ok) {
+		fails |= CAM3AD_M2_PARITY_FAIL_ISZ_CROP;
+	}
+
+	const bool tl_ok = (!scene->is_isz_2x) || (scene->p_tintless_stats == NULL);
+	if (!tl_ok) {
+		fails |= CAM3AD_M2_PARITY_FAIL_TINTLESS;
+	}
+
+	const bool adrc_ok =
+	    m4_finite_in(scene->drc_gain, 1.0f, 2.40f) &&
+	    m4_finite_in(scene->ofe_drc_gain_dark, 1.0f, 1.45f) &&
+	    m4_finite_in(scene->drc_gain_dark, 1.0f, 1.45f) &&
+	    m4_finite_in(scene->lux_index, 0.0f, 800.0f) &&
+	    m4_finite_in(scene->gain, 1.0f, 128.0f);
+	if (!adrc_ok) {
+		fails |= CAM3AD_M2_PARITY_FAIL_ADRC;
+	}
+
+	const bool awb_ok =
+	    m4_finite_in(scene->awb_gain_r, 0.5f, 8.0f) &&
+	    m4_finite_in(scene->awb_gain_g, 0.5f, 4.0f) &&
+	    m4_finite_in(scene->awb_gain_b, 0.5f, 8.0f) &&
+	    m4_finite_in(scene->cct, 1500.0f, 15000.0f);
+	if (!awb_ok) {
+		fails |= CAM3AD_M2_PARITY_FAIL_AWB;
+	}
+
+	if (out != NULL) {
+		out->sensor_id = scene->sensor_id;
+		out->stock_camera_id = prof_ok ? prof.stock_camera_id : 0xffu;
+		out->sensor_mode = tmode->modes[1].subMode;
+		out->usecase_mode = tmode->modes[2].subMode;
+		out->feature1_mode = tmode->modes[3].subMode;
+		out->camx_pixel_fmt = camx_fmt;
+		out->exp_frame_delay = prof_ok ? prof.exp_frame_delay : 0u;
+		out->fail_mask = fails;
+		out->isz_2x_crop_ok = isz_ok;
+		out->tintless_guard_ok = tl_ok;
+		out->adrc_bounds_ok = adrc_ok;
+		out->ok = (fails == 0u);
+	}
+	return (fails == 0u);
+}
+
 void
 cam3ad_m4_build_live_scene(const cam3ad_m4_shot_params_t *params,
     const cam3ad_m4_live_3a_t *live_3a, cam3ad_m2_scene_cfg_t *out_scene)

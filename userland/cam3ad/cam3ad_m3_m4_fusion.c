@@ -306,10 +306,28 @@ cam3ad_m3_select_route(const cam3ad_m3_mf_req_t *req)
 	if (n_short >= 1u && hdr_valid) return CAM3AD_M3_ROUTE_STAGE3_HDR;
 	if (n_norm >= 2u) return CAM3AD_M3_ROUTE_STAGE2_MFNR;
 
+	/* Wave 23: align 1F low-light lux trigger with Stock NX789J adaptive_shutter_config.xml
+	 * (OV50E40 Wide cam0/30 = 350.0, OV50D40 UW cam2 = 345.0, fallback = 380.0) and inspect
+	 * the first normal exposure slot (is_short == 0) instead of hardcoded slots[0]. */
+	const cam3ad_m3_mf_frame_slot_t *anchor_sl = &req->slots[0];
+	uint32_t total_sl = n_norm + n_short;
+	if (total_sl > CAM3AD_M3_MAX_TOTAL_FRAMES) total_sl = CAM3AD_M3_MAX_TOTAL_FRAMES;
+	for (uint32_t si = 0u; si < total_sl; si++) {
+		if (req->slots[si].is_short == 0u) {
+			anchor_sl = &req->slots[si];
+			break;
+		}
+	}
+	float lowlight_lux_thr = 380.0f;
+	if (req->camera_id == 0u || req->camera_id == 30u) {
+		lowlight_lux_thr = 350.0f;
+	} else if (req->camera_id == 2u) {
+		lowlight_lux_thr = 345.0f;
+	}
 	const bool night_flag = (req->flags & CAM3AD_M3_MF_F_NIGHT_MODE) != 0u;
-	const bool high_iso = (req->slots[0].iso >= 800) ||
-	                      (isfinite(req->slots[0].sensor_gain) && req->slots[0].sensor_gain >= 4.0f) ||
-	                      (isfinite(req->lux_index) && req->lux_index >= 380.0f);
+	const bool high_iso = (anchor_sl->iso >= 800) ||
+	                      (isfinite(anchor_sl->sensor_gain) && anchor_sl->sensor_gain >= 4.0f) ||
+	                      (isfinite(req->lux_index) && req->lux_index >= lowlight_lux_thr);
 	if (night_flag || high_iso) {
 		return CAM3AD_M3_ROUTE_STAGE1_AI_1F;
 	}
@@ -4908,12 +4926,62 @@ cam3ad_m3_m4_execute_multiframe(
 			}
 
 			if (!have_valid_short) {
-				/* Total short-bracket exposure lag: run pure Stock MFNR / 1F AI rather than corrupting HDR */
+				/* Wave 23: Total short-bracket exposure lag -> free unused short_u16 (-24..48 MiB) FIRST,
+				 * then execute Wave 19 two-phase Stock MFNR (mfnr_denoise_in_raw -> free norm_u16[1..N-1]
+				 * + purge SVM -> network_denoise_in_raw) so deferred XNNPACK stays strictly < 368 MiB! */
+				for (uint32_t si = 0u; si < CAM3AD_M3_MAX_SHORT_FRAMES; si++) {
+					free(short_u16[si]);
+					short_u16[si] = NULL;
+				}
 				stock_downgraded_to_mfnr = true;
-				stock_run_rc = (plan.eff_normal_frames >= 2u)
-				    ? cam3ad_mfnr_run_stage2_multiframe(stock_ctx, &fdesc, norm_u16, fused_u16)
-				    : cam3ad_mfnr_run_stage1_single(stock_ctx, &fdesc, norm_u16[0], fused_u16);
+				if (plan.eff_normal_frames >= 2u) {
+					if (stock_ctx->ops.mfnr_denoise_in_raw != NULL &&
+					    stock_ctx->ops.network_denoise_in_raw != NULL) {
+						pre_anchor_std = m3_estimate_bayer_noise_std(norm_u16[0], width, height);
+						have_pre_anchor_std = true;
+						stock_run_rc = cam3ad_mfnr_run_stage2_align_merge(stock_ctx, &fdesc, norm_u16, fused_u16);
+						if (stock_run_rc == 0) {
+							const uint32_t rss_p1 = (ops != NULL && ops->get_rss_kb != NULL)
+							    ? ops->get_rss_kb(ops->user_ctx) : cam3ad_m3_get_rss_kb();
+							if (rss_p1 > peak_rss_kb) peak_rss_kb = rss_p1;
+							for (uint32_t fi = 1u; fi < CAM3AD_M3_MAX_NORMAL_FRAMES; fi++) {
+								free(norm_u16[fi]);
+								norm_u16[fi] = NULL;
+							}
+							if (ocl_scope_open) {
+								cam3ad_ocl_job_scope_end();
+								ocl_scope_open = false;
+							}
+							(void)cam3ad_ocl_svm_cache_purge();
+							cam3ad_m3_trim_heap();
+							stock_run_rc = cam3ad_mfnr_run_stage2_net_denoise(stock_ctx, &fdesc, fused_u16, norm_u16[0]);
+							if (stock_run_rc == 0) {
+								uint16_t *tmp_u16 = fused_u16;
+								fused_u16 = norm_u16[0];
+								norm_u16[0] = NULL;
+								free(tmp_u16);
+							} else {
+								memcpy(norm_u16[0], fused_u16, raw16_bytes);
+								plan.eff_normal_frames = 1u;
+								if (!ocl_scope_open) { cam3ad_ocl_job_scope_begin(); ocl_scope_open = true; }
+							}
+						}
+					} else {
+						stock_run_rc = cam3ad_mfnr_run_stage2_multiframe(stock_ctx, &fdesc, norm_u16, fused_u16);
+					}
+				} else {
+					stock_run_rc = cam3ad_mfnr_run_stage1_single(stock_ctx, &fdesc, norm_u16[0], fused_u16);
+				}
 			} else {
+				/* Wave 23: Immediately release any discarded short_u16 frame (-24 MiB) before Stock HDR */
+				if (alt_short == NULL) {
+					for (uint32_t si = 0u; si < CAM3AD_M3_MAX_SHORT_FRAMES; si++) {
+						if (short_u16[si] != NULL && short_u16[si] != primary_short) {
+							free(short_u16[si]);
+							short_u16[si] = NULL;
+						}
+					}
+				}
 				float stock_ccm[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
 				cam3ad_mfnr_hdr_desc_t hdesc;
 				memset(&hdesc, 0, sizeof(hdesc));

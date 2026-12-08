@@ -424,6 +424,35 @@ cam3ad_hwliq_prepare_ltm_in(uint8_t *ltm_in, uint32_t ltm_in_size,
 	return tmc_wired;
 }
 
+bool
+cam3ad_hwliq_prepare_gtm_in(uint8_t *gtm_in, uint32_t gtm_in_size,
+    const uint8_t *tmc_out, uint32_t tmc_out_size)
+{
+	if (gtm_in == NULL || gtm_in_size < 0x70u) {
+		return false;
+	}
+	/* Binary-verified libhwliqinterface2.so @0x213da0..0x214394 & IPEHWLGTM133P @0x262280..0x2622f0:
+	 *   +0x30 (u32) = Titan 980 ISP version 0x00090800 (selects 12/14-bit table, NOT legacy 16-bit!)
+	 *   +0x34 (u16) = 3u (Stock IPEHWLGTM133P mode)
+	 *   +0x20 (ptr) = validated SWTMC201 pOutTmc (+0x0c gtm_valid != 0, finite knees @+0x1c/+0x38) */
+	uint32_t isp_ver = CAM3AD_HWLIQ_TITAN980_ISP_VER;
+	uint16_t mode_v  = 3u;
+	memcpy(gtm_in + 0x30u, &isp_ver, sizeof(isp_ver));
+	memcpy(gtm_in + 0x34u, &mode_v,  sizeof(mode_v));
+
+	if (tmc_out != NULL && tmc_out_size >= 0x140cu) {
+		uint32_t gtm_valid = 0u;
+		memcpy(&gtm_valid, tmc_out + 0x0cu, sizeof(gtm_valid));
+		if (gtm_valid != 0u &&
+		    hwliq_tmc_knees_inspect(tmc_out, tmc_out_size, 0x1cu, 0x38u, NULL)) {
+			uintptr_t p = (uintptr_t)tmc_out;
+			memcpy(gtm_in + 0x20u, &p, sizeof(p));
+			return true;
+		}
+	}
+	return false;
+}
+
 #ifndef CAM3AD_HWLIQ_HOST_TEST
 
 /* ---- 2. Runtime Shims for libhwliqinterface2.so (registered without touching bionic_shims.c) ---- */
@@ -869,7 +898,7 @@ cam3ad_hwliq_eval(cam3ad_hwliq_ctx_t *h, const cam3ad_hwliq_eval_in_t *in, cam3a
 		}
 	}
 
-	/* ---- 4. gtm133 (IPE Global Tone Mapping — pChromatix@+0x08, aux_desc@+0x60) ---- */
+	/* ---- 4. gtm133 (IPE Global Tone Mapping — pChromatix@+0x08, pOutTmc@+0x20, ver@+0x30, mode@+0x34, aux@+0x60) ---- */
 	cam3ad_hwliq_slot_t *s_gtm = &h->slots[CAM3AD_HWLIQ_SLOT_GTM133];
 	if (s_gtm->ready) {
 		memset(s_gtm->in_buf, 0, s_gtm->in_size);
@@ -877,6 +906,9 @@ cam3ad_hwliq_eval(cam3ad_hwliq_ctx_t *h, const cam3ad_hwliq_eval_in_t *in, cam3a
 		memset(s_gtm->out_buf, 0, s_gtm->out_size);
 		memset(s_gtm->aux_buf, 0, s_gtm->aux_alloc_size);
 		hwliq_wr_ptr(s_gtm->in_buf, 0x08u, s_gtm->pChromatix);
+		out->gtm133_tmc_wired = cam3ad_hwliq_prepare_gtm_in(s_gtm->in_buf, s_gtm->in_size,
+		    out->swtmc201_ok ? s_tmc->out_buf : NULL,
+		    out->swtmc201_ok ? s_tmc->out_size : 0u);
 		(void)cam3ad_hwliq_fill_aux_desc(CAM3AD_HWLIQ_SLOT_GTM133,
 		    s_gtm->in_buf, s_gtm->in_size, s_gtm->aux_buf, &s_gtm->query);
 		cam3ad_iq2_calc_req_t req = {
@@ -1156,7 +1188,7 @@ cam3ad_hwliq_selftest(cam3ad_hwliq_ctx_t *h, const cam3ad_cc14_table_t *cc14_ref
 
 		printf("  [HWLIQ %s] ok=%d/7 cc141(ok=%d rc=%d en=%d q=%d diag=%.3f/%.3f/%.3f diff=%.4f) "
 		    "cc131(ok=%d rc=%d) swtmc201(ok=%d rc=%d nz=%u) ltm203(ok=%d rc=%d nz=%u lut=%u[%u/%u/%u/%u/%u/%u/%u] tmc=%d(m=%#x) mc=%#x/%#x ms=%#x,%#x) "
-		    "gtm133(ok=%d rc=%d nz=%u w0=%#x) anr142(ok=%d rc=%d nz=%u) asf352(ok=%d rc=%d nz=%u)\n",
+		    "gtm133(ok=%d rc=%d nz=%u tmc=%d w0=%#x) anr142(ok=%d rc=%d nz=%u) asf352(ok=%d rc=%d nz=%u)\n",
 		    cases[ci].label, ok_cnt,
 		    out.cc141_ok ? 1 : 0, out.mod_rc[0], (int)out.cc141_hw_en, (int)out.cc141_qfactor,
 		    out.cc141_ccm[0], out.cc141_ccm[4], out.cc141_ccm[8], diff,
@@ -1166,7 +1198,7 @@ cam3ad_hwliq_selftest(cam3ad_hwliq_ctx_t *h, const cam3ad_cc14_table_t *cc14_ref
 		    lnz[0], lnz[1], lnz[2], lnz[3], lnz[4], lnz[5], lnz[6],
 		    out.ltm203_tmc_wired ? 1 : 0, out.ltm203_tmc_mask,
 		    mc0, mc63, ms0, ms1,
-		    out.gtm133_ok ? 1 : 0, out.mod_rc[4], out.gtm133_nonzero_words, gtm0,
+		    out.gtm133_ok ? 1 : 0, out.mod_rc[4], out.gtm133_nonzero_words, out.gtm133_tmc_wired ? 1 : 0, gtm0,
 		    out.anr142_ok ? 1 : 0, out.mod_rc[5], out.anr142_nonzero_words,
 		    out.asf352_ok ? 1 : 0, out.mod_rc[6], out.asf352_nonzero_words);
 

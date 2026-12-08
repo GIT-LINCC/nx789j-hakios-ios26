@@ -226,6 +226,7 @@ typedef struct {
 	uint32_t ltm203_tmc_mask;
 	bool     ltm203_tmc_wired;
 	uint32_t gtm133_nonzero_words;
+	bool     gtm133_tmc_wired;
 	uint32_t anr142_nonzero_words;
 	uint32_t asf352_nonzero_words;
 	int      mod_rc[CAM3AD_HWLIQ_SLOT_COUNT];
@@ -263,6 +264,11 @@ void cam3ad_hwliq_prepare_swtmc_in(uint8_t *in_buf, uint32_t in_size,
 bool cam3ad_hwliq_prepare_ltm_in(uint8_t *ltm_in, uint32_t ltm_in_size,
     uint8_t *tmc_out, uint32_t tmc_out_size, float drc_gain,
     uint32_t img_w, uint32_t img_h);
+/* Binary-verified Stock libhwliqinterface2.so @0x213da0..0x214394 & IPEHWLGTM133P @0x262280..0x2622f0:
+ * populates Titan 980 ispVer@+0x30 (0x00090800), mode@+0x34 (3u), and wires validated SWTMC201
+ * pOutTmc -> gtm_in+0x20 when tmc_out+0x0c != 0 and GTM knees (+0x1c/+0x38) are finite & non-zero. */
+bool cam3ad_hwliq_prepare_gtm_in(uint8_t *gtm_in, uint32_t gtm_in_size,
+    const uint8_t *tmc_out, uint32_t tmc_out_size);
 
 #ifndef CAM3AD_HWLIQ_HOST_TEST
 /*

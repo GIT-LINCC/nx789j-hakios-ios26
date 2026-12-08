@@ -22,7 +22,9 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <locale.h>
+#include <pwd.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -799,6 +801,209 @@ bionic_shim_cleanup_striping_dumps(const char *dir_path, uint32_t *out_removed, 
 	closedir(dir);
 	if (out_removed != NULL) *out_removed = removed;
 	if (out_bytes != NULL) *out_bytes = bytes;
+	return 0;
+}
+
+typedef struct {
+	char     name[256];
+	time_t   mtime;
+	uint64_t size;
+} bionic_mfnr_gc_ent_t;
+
+static int
+bionic_mfnr_gc_cmp(const void *a, const void *b)
+{
+	const bionic_mfnr_gc_ent_t *ea = (const bionic_mfnr_gc_ent_t *)a;
+	const bionic_mfnr_gc_ent_t *eb = (const bionic_mfnr_gc_ent_t *)b;
+	if (ea->mtime < eb->mtime) return -1;
+	if (ea->mtime > eb->mtime) return 1;
+	return strcmp(ea->name, eb->name);
+}
+
+int
+bionic_shim_gc_mfnr_cache(const char *dir_path, uint64_t max_age_sec,
+    uint32_t max_files, uint64_t max_total_bytes,
+    uint32_t *out_removed, uint64_t *out_bytes)
+{
+	if (out_removed != NULL) *out_removed = 0u;
+	if (out_bytes != NULL) *out_bytes = 0ULL;
+	if (dir_path == NULL || dir_path[0] == '\0') return -EINVAL;
+
+	int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dfd < 0) return -errno;
+	DIR *dir = fdopendir(dfd);
+	if (dir == NULL) {
+		int saved = errno;
+		close(dfd);
+		return -saved;
+	}
+
+	enum { GC_TRACK_MAX = 256u, GC_SCAN_MAX = 4096u };
+	static const char k_pfx[] = "mfnr_cache_";
+	const size_t k_pfx_len = sizeof(k_pfx) - 1u;
+	const time_t now_s = time(NULL);
+
+	bionic_mfnr_gc_ent_t *ents = (bionic_mfnr_gc_ent_t *)calloc(GC_TRACK_MAX, sizeof(*ents));
+	uint32_t tracked = 0u;
+	uint64_t live_bytes = 0ULL;
+	uint32_t removed = 0u;
+	uint64_t rm_bytes = 0ULL;
+
+	for (uint32_t scanned = 0u; scanned < GC_SCAN_MAX; scanned++) {
+		struct dirent *de = readdir(dir);
+		if (de == NULL) break;
+		const char *nm = de->d_name;
+		size_t nlen = strlen(nm);
+		if (nlen <= k_pfx_len || nlen >= sizeof(ents[0].name) ||
+		    strchr(nm, '/') != NULL ||
+		    strncmp(nm, k_pfx, k_pfx_len) != 0) {
+			continue;
+		}
+		struct stat st;
+		if (fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+		if (!S_ISREG(st.st_mode)) continue;
+		uint64_t fsz = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+
+		/* Pass 1: immediate TTL expiration */
+		if (max_age_sec > 0ULL && now_s > (time_t)0 && st.st_mtime < now_s &&
+		    (uint64_t)(now_s - st.st_mtime) >= max_age_sec) {
+			if (unlinkat(dfd, nm, 0) == 0) {
+				removed++;
+				rm_bytes += fsz;
+			}
+			continue;
+		}
+		if (ents == NULL) {
+			continue;
+		}
+		if (tracked < GC_TRACK_MAX) {
+			memcpy(ents[tracked].name, nm, nlen + 1u);
+			ents[tracked].mtime = st.st_mtime;
+			ents[tracked].size = fsz;
+			tracked++;
+			live_bytes += fsz;
+		} else {
+			/* Bounded flood eviction (>256 surviving files): evict oldest immediately */
+			uint32_t oldest = 0u;
+			for (uint32_t j = 1u; j < GC_TRACK_MAX; j++) {
+				if (ents[j].mtime < ents[oldest].mtime ||
+				    (ents[j].mtime == ents[oldest].mtime &&
+				     strcmp(ents[j].name, ents[oldest].name) < 0)) {
+					oldest = j;
+				}
+			}
+			if (st.st_mtime < ents[oldest].mtime ||
+			    (st.st_mtime == ents[oldest].mtime && strcmp(nm, ents[oldest].name) <= 0)) {
+				if (unlinkat(dfd, nm, 0) == 0) {
+					removed++;
+					rm_bytes += fsz;
+				}
+			} else {
+				if (unlinkat(dfd, ents[oldest].name, 0) == 0) {
+					removed++;
+					rm_bytes += ents[oldest].size;
+				}
+				live_bytes = (live_bytes >= ents[oldest].size)
+				    ? (live_bytes - ents[oldest].size) : 0ULL;
+				memcpy(ents[oldest].name, nm, nlen + 1u);
+				ents[oldest].mtime = st.st_mtime;
+				ents[oldest].size = fsz;
+				live_bytes += fsz;
+			}
+		}
+	}
+
+	/* Pass 2: enforce bounded count + total bytes ceiling (oldest mtime evicted first) */
+	if (ents != NULL && tracked > 0u &&
+	    (tracked > max_files || live_bytes > max_total_bytes)) {
+		qsort(ents, tracked, sizeof(ents[0]), bionic_mfnr_gc_cmp);
+		uint32_t live = tracked;
+		for (uint32_t i = 0u; i < tracked && (live > max_files || live_bytes > max_total_bytes); i++) {
+			if (unlinkat(dfd, ents[i].name, 0) == 0) {
+				removed++;
+				rm_bytes += ents[i].size;
+			}
+			live--;
+			live_bytes = (live_bytes >= ents[i].size) ? (live_bytes - ents[i].size) : 0ULL;
+		}
+	}
+
+	free(ents);
+	closedir(dir);
+	if (out_removed != NULL) *out_removed = removed;
+	if (out_bytes != NULL) *out_bytes = rm_bytes;
+	return 0;
+}
+
+static bool
+bionic_resolve_group_gid(const char *group_name, gid_t *out_gid)
+{
+	if (out_gid == NULL || group_name == NULL || group_name[0] == '\0') {
+		return false;
+	}
+	char buf[1024];
+	struct group grp;
+	struct group *gres = NULL;
+	if (getgrnam_r(group_name, &grp, buf, sizeof(buf), &gres) == 0 && gres != NULL) {
+		*out_gid = gres->gr_gid;
+		return true;
+	}
+	struct passwd pwd;
+	struct passwd *pres = NULL;
+	if (getpwnam_r(group_name, &pwd, buf, sizeof(buf), &pres) == 0 && pres != NULL) {
+		*out_gid = pres->pw_gid;
+		return true;
+	}
+#ifdef __APPLE__
+	if (strcmp(group_name, "mobile") == 0) {
+		*out_gid = (gid_t)501u;
+		return true;
+	}
+#endif
+	return false;
+}
+
+int
+bionic_shim_harden_shm_fd(int fd, mode_t mode, const char *group_name)
+{
+	if (fd < 0) return -EINVAL;
+	struct stat st;
+	if (fstat(fd, &st) != 0) return -errno;
+	if (!S_ISREG(st.st_mode)) return -EINVAL;
+
+	const mode_t target_mode = (mode != (mode_t)0) ? (mode & (mode_t)0777u) : (mode_t)0660u;
+	if (geteuid() == 0) {
+		gid_t gid = (gid_t)0;
+		bool have_gid = bionic_resolve_group_gid(group_name, &gid);
+		bool gid_ok = !have_gid;
+		if (have_gid) {
+			if (fchown(fd, (uid_t)-1, gid) == 0) {
+				gid_ok = true;
+			} else {
+#ifdef __APPLE__
+				fprintf(stderr,
+				    "cam3ad: WARN shm fchown(gid=%u) failed errno=%d; keeping 0666 for cameracaptured\n",
+				    (unsigned)gid, errno);
+				if (fchmod(fd, (mode_t)0666u) != 0) return -errno;
+				return 0;
+#else
+				gid_ok = false;
+#endif
+			}
+		}
+		(void)gid_ok;
+		if (fchmod(fd, target_mode) != 0) return -errno;
+		return 0;
+	}
+
+	if (fchmod(fd, target_mode) != 0) {
+		int saved = errno;
+		/* Unprivileged mobile client opening an existing root:mobile 0660 SHM gets EPERM on fchmod */
+		if (saved == EPERM && (st.st_mode & (mode_t)0060u) == (mode_t)0060u) {
+			return 0;
+		}
+		return -saved;
+	}
 	return 0;
 }
 

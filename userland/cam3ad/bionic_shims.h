@@ -96,4 +96,12 @@ uint64_t    bionic_shim_stock_dump_suppressed_count(void);
 void        bionic_shim_reset_stock_dump_suppressed_count(void);
 int         bionic_shim_cleanup_striping_dumps(const char *dir_path, uint32_t *out_removed, uint64_t *out_bytes);
 
+/* Wave 23: Bounded startup/idle GC for stale mfnr_cache_* files + hardened 0660 SHM helper.
+ * GC strictly operates on regular files with exact prefix "mfnr_cache_" (O_NOFOLLOW + S_ISREG);
+ * never touches cam3ad_*.shm, cam3ad.sock, symlinks, or subdirectories. */
+int         bionic_shim_gc_mfnr_cache(const char *dir_path, uint64_t max_age_sec,
+                uint32_t max_files, uint64_t max_total_bytes,
+                uint32_t *out_removed, uint64_t *out_bytes);
+int         bionic_shim_harden_shm_fd(int fd, mode_t mode, const char *group_name);
+
 #endif /* CAM3AD_BIONIC_SHIMS_H */

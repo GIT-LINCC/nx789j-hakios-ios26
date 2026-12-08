@@ -861,6 +861,37 @@ bool     cam3ad_m4_analyze_nv12(const uint8_t *buf, size_t buf_len, uint32_t wid
              uint32_t stride, uint32_t slice_height, cam3ad_m4_nv12_stats_t *out_stats);
 uint32_t cam3ad_m4_get_rss_kb(void);
 bool     cam3ad_m4_parse_scene_arg(const char *arg, cam3ad_m2_scene_cfg_t *out_scene);
+/* Wave 23: Read-only 5-stage Stock NX789J tuning-pack parity auditor (host-testable,
+ * validates sensor profile, Chromatix 7-tuple, Bayer/ISZ/Tintless/ADRC/AWB & 7-IQ contract). */
+#define CAM3AD_M2_PARITY_IQ_ALL_7_MASK  0x7fu
+#define CAM3AD_M2_PARITY_FAIL_PROFILE   (1u << 0)
+#define CAM3AD_M2_PARITY_FAIL_TMODE     (1u << 1)
+#define CAM3AD_M2_PARITY_FAIL_BAYER     (1u << 2)
+#define CAM3AD_M2_PARITY_FAIL_ISZ_CROP  (1u << 3)
+#define CAM3AD_M2_PARITY_FAIL_TINTLESS  (1u << 4)
+#define CAM3AD_M2_PARITY_FAIL_ADRC      (1u << 5)
+#define CAM3AD_M2_PARITY_FAIL_AWB       (1u << 6)
+#define CAM3AD_M2_PARITY_FAIL_DIMS      (1u << 7)
+
+typedef struct cam3ad_m2_parity_audit {
+	bool     ok;
+	uint32_t sensor_id;
+	uint32_t stock_camera_id;
+	uint32_t sensor_mode;
+	uint32_t usecase_mode;
+	uint32_t feature1_mode;
+	uint32_t camx_pixel_fmt;
+	uint32_t exp_frame_delay;
+	uint32_t required_iq_mask;
+	uint32_t fail_mask;
+	bool     isz_2x_crop_ok;
+	bool     tintless_guard_ok;
+	bool     adrc_bounds_ok;
+} cam3ad_m2_parity_audit_t;
+
+bool     cam3ad_m2_audit_stock_tuning_pack(const cam3ad_m2_scene_cfg_t *scene,
+             const cam3ad_chi_tuning_mode_param_t *tmode,
+             cam3ad_m2_parity_audit_t *out);
 void     cam3ad_m4_build_live_scene(const cam3ad_m4_shot_params_t *params,
              const cam3ad_m4_live_3a_t *live_3a, cam3ad_m2_scene_cfg_t *out_scene);
 int      cam3ad_m4_session_open_ex(cam3ad_m4_session_t *sess, cam3ad_csl_shim_ctx_t *csl,

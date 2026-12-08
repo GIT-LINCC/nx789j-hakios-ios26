@@ -10,7 +10,7 @@
  *
  * Serves arm64e libredwood-torch26.dylib (cameracaptured) over:
  *   - Unix socket: /private/var/tmp/cam3ad.sock (chmod 0666)
- *   - Shared 2PD mmap: /private/var/tmp/cam3ad_pd.shm (4 MiB, chmod 0666)
+ *   - Shared 2PD mmap: /private/var/tmp/cam3ad_pd.shm (4 MiB, root:mobile 0660)
  */
 #include "bionic_elf.h"
 #include "bionic_shims.h"
@@ -1771,15 +1771,60 @@ cam3ad_handle_step_pd(cam3ad_state_t *st, const cam3ad_step_pd_req_t *req, cam3a
 	resp->proc_us = (uint32_t)(mono_us() - t0);
 }
 
+static void
+cam3ad_gc_mfnr_cache_default(const char *tag)
+{
+#ifdef __APPLE__
+	const char *cache_dir = "/private/var/tmp";
+#else
+	const char *cache_dir = "/tmp";
+#endif
+	uint32_t rm_cnt = 0u;
+	uint64_t rm_bytes = 0ULL;
+	if (bionic_shim_gc_mfnr_cache(cache_dir,
+	        CAM3AD_MFNR_CACHE_MAX_AGE_SEC,
+	        CAM3AD_MFNR_CACHE_MAX_FILES,
+	        CAM3AD_MFNR_CACHE_MAX_BYTES,
+	        &rm_cnt, &rm_bytes) == 0 && rm_cnt > 0u) {
+		fprintf(stderr, "cam3ad: GC(%s) reclaimed %u stale mfnr_cache_* (%llu KB) from %s\n",
+		    tag != NULL ? tag : "gc", rm_cnt,
+		    (unsigned long long)(rm_bytes / 1024ULL), cache_dir);
+		fflush(stderr);
+	}
+}
+
+static int
+open_hardened_shm(const char *path, int oflags)
+{
+	int flags = oflags | O_NOFOLLOW | O_CLOEXEC;
+	int fd = open(path, flags, (mode_t)CAM3AD_SHM_MODE);
+	if (fd < 0) return -1;
+	if ((oflags & O_CREAT) != 0) {
+		int hrc = bionic_shim_harden_shm_fd(fd, (mode_t)CAM3AD_SHM_MODE, "mobile");
+		if (hrc != 0) {
+			close(fd);
+			errno = -hrc;
+			return -1;
+		}
+	} else {
+		struct stat sb;
+		if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+			close(fd);
+			errno = EINVAL;
+			return -1;
+		}
+	}
+	return fd;
+}
+
 static int
 setup_pd_shm(cam3ad_state_t *st)
 {
-	int fd = open(CAM3AD_PD_SHM_PATH, O_RDWR | O_CREAT, 0666);
+	int fd = open_hardened_shm(CAM3AD_PD_SHM_PATH, O_RDWR | O_CREAT);
 	if (fd < 0) {
 		fprintf(stderr, "cam3ad: open(%s) failed: %s\n", CAM3AD_PD_SHM_PATH, strerror(errno));
 		return -1;
 	}
-	(void)fchmod(fd, 0666);
 	if (ftruncate(fd, (off_t)CAM3AD_PD_SHM_BYTES) != 0) {
 		fprintf(stderr, "cam3ad: ftruncate(%s) failed: %s\n", CAM3AD_PD_SHM_PATH, strerror(errno));
 		close(fd);
@@ -1799,12 +1844,11 @@ setup_pd_shm(cam3ad_state_t *st)
 static int
 setup_swreg_shm(cam3ad_state_t *st)
 {
-	int fd = open(CAM3AD_SWREG_SHM_PATH, O_RDWR | O_CREAT, 0666);
+	int fd = open_hardened_shm(CAM3AD_SWREG_SHM_PATH, O_RDWR | O_CREAT);
 	if (fd < 0) {
 		fprintf(stderr, "cam3ad: open(%s) failed: %s\n", CAM3AD_SWREG_SHM_PATH, strerror(errno));
 		return -1;
 	}
-	(void)fchmod(fd, 0666);
 	if (ftruncate(fd, (off_t)CAM3AD_SWREG_SHM_BYTES) != 0) {
 		fprintf(stderr, "cam3ad: ftruncate(%s) failed: %s\n", CAM3AD_SWREG_SHM_PATH, strerror(errno));
 		close(fd);
@@ -2098,14 +2142,15 @@ cam3ad_handle_eval_isp(cam3ad_state_t *st, const cam3ad_eval_isp_req_t *req, cam
 static void
 prep_m4_shm_file(void)
 {
-	/* Create a 0-byte 0666 placeholder at startup (ZERO HFS+ /private/var disk blocks until
+	/* Create a 0-byte root:mobile 0660 placeholder at startup (ZERO HFS+ /private/var disk blocks until
 	 * first M4 shot; both cam3ad_client_map_m4_shm() and ensure_m4_shm() ftruncate(20 MiB) lazily). */
-	int fd = open(CAM3AD_M4_SHM_PATH, O_RDWR | O_CREAT, 0666);
+	int fd = open_hardened_shm(CAM3AD_M4_SHM_PATH, O_RDWR | O_CREAT);
 	if (fd < 0) {
 		return;
 	}
-	(void)fchmod(fd, 0666);
-	(void)ftruncate(fd, 0);
+	if (ftruncate(fd, 0) != 0) {
+		/* best-effort zero placeholder */
+	}
 	close(fd);
 }
 
@@ -2115,12 +2160,11 @@ ensure_m4_shm(cam3ad_state_t *st)
 	if (st->m4_shm != NULL) {
 		return 0;
 	}
-	int fd = open(CAM3AD_M4_SHM_PATH, O_RDWR | O_CREAT, 0666);
+	int fd = open_hardened_shm(CAM3AD_M4_SHM_PATH, O_RDWR | O_CREAT);
 	if (fd < 0) {
 		fprintf(stderr, "cam3ad: open(%s) failed: %s\n", CAM3AD_M4_SHM_PATH, strerror(errno));
 		return -1;
 	}
-	(void)fchmod(fd, 0666);
 	struct stat sb;
 	if (fstat(fd, &sb) != 0 || (size_t)sb.st_size < CAM3AD_M4_SHM_BYTES) {
 		if (ftruncate(fd, (off_t)CAM3AD_M4_SHM_BYTES) != 0) {
@@ -2416,9 +2460,8 @@ map_udc_shm(cam3ad_state_t *st, size_t need_bytes)
 		if (st->udc_shm_len >= need_bytes) return 0;
 		unmap_udc_shm_keep_file(st);
 	}
-	int fd = open(CAM3AD_UDC_SHM_PATH, O_RDWR | O_CREAT, 0666);
+	int fd = open_hardened_shm(CAM3AD_UDC_SHM_PATH, O_RDWR | O_CREAT);
 	if (fd < 0) return -1;
-	(void)fchmod(fd, 0666);
 	struct stat sb;
 	if (fstat(fd, &sb) != 0 || sb.st_size < (off_t)need_bytes) {
 		close(fd);
@@ -2699,7 +2742,7 @@ map_m3_mf_shm(cam3ad_state_t *st, size_t need_bytes)
 	const size_t max_bytes = (size_t)CAM3AD_M3_MAX_TOTAL_FRAMES * (size_t)CAM3AD_M3_RAW10_SLOT_BYTES;
 	if (need_bytes == 0u || need_bytes > max_bytes) return -1;
 	release_m3_mf_shm(st);
-	int fd = open(CAM3AD_M3_MF_SHM_PATH, O_RDWR);
+	int fd = open_hardened_shm(CAM3AD_M3_MF_SHM_PATH, O_RDWR);
 	if (fd < 0) return -1;
 	struct stat sb;
 	if (fstat(fd, &sb) != 0 || (size_t)sb.st_size < need_bytes) {
@@ -2774,10 +2817,20 @@ m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
 		dst_cap = CAM3AD_M4_SHM_BYTES;
 	}
 
+	/* Wave 23: pick first normal anchor slot (is_short == 0) instead of hardcoded slots[0]. */
+	uint64_t anchor_exp_ns = orig_req->slots[0].exp_time_ns;
+	uint32_t total_slots = orig_req->num_normal + orig_req->num_short;
+	if (total_slots > CAM3AD_M3_MAX_TOTAL_FRAMES) total_slots = CAM3AD_M3_MAX_TOTAL_FRAMES;
+	for (uint32_t si = 0u; si < total_slots; si++) {
+		if (orig_req->slots[si].is_short == 0u && orig_req->slots[si].exp_time_ns >= 10000ULL) {
+			anchor_exp_ns = orig_req->slots[si].exp_time_ns;
+			break;
+		}
+	}
 	cam3ad_m4_shot_params_t sp;
 	memset(&sp, 0, sizeof(sp));
 	sp.frame_id        = orig_req->frame_id;
-	sp.exp_time_ns     = orig_req->slots[0].exp_time_ns;
+	sp.exp_time_ns     = anchor_exp_ns;
 	sp.width           = orig_req->width;
 	sp.height          = orig_req->height;
 	sp.stride          = orig_req->stride;
@@ -2827,6 +2880,12 @@ m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
 	l3a.prev_lux_index = (st->prev_lux > 0.0f) ? st->prev_lux : st->last_lux;
 	l3a.adrc_gain      = (st->last_adrc >= 1.0f) ? st->last_adrc : 1.0f;
 	l3a.dark_boost     = (st->last_dark_boost >= 1.0f) ? st->last_dark_boost : 1.0f;
+	/* Wave 23: Stage 3 Stock RawHDR/DeghostHDR already fused short+normal dynamic range;
+	 * cap M4 OFE SWTMC dark_boost <= post-M3 eff_drc_gain to avoid double shadow lift. */
+	if (orig_req->num_short > 0u && isfinite(hoff->eff_drc_gain) &&
+	    hoff->eff_drc_gain >= 1.0f && l3a.dark_boost > hoff->eff_drc_gain) {
+		l3a.dark_boost = hoff->eff_drc_gain;
+	}
 	l3a.cct            = st->last_cct;
 	l3a.wb_r           = st->last_wb_r;
 	l3a.wb_g           = (st->last_wb_g > 0.1f) ? st->last_wb_g : 1.0f;
@@ -3017,9 +3076,8 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	release_m3_mf_shm(st);
 	if (skip_m4) {
 		if (rc == 0 && resp->out_bytes > 0u) {
-			int ofd = open(CAM3AD_M3_MF_SHM_PATH, O_RDWR | O_CREAT, 0666);
+			int ofd = open_hardened_shm(CAM3AD_M3_MF_SHM_PATH, O_RDWR | O_CREAT);
 			if (ofd >= 0) {
-				(void)fchmod(ofd, 0666);
 				if (ftruncate(ofd, (off_t)resp->out_bytes) == 0 &&
 				    pwrite(ofd, raw_tmp, resp->out_bytes, 0) != (ssize_t)resp->out_bytes) {
 					resp->status = -5;
@@ -4509,6 +4567,8 @@ main(int argc, char **argv)
 			fflush(stderr);
 		}
 	}
+	/* Wave 23: Bounded startup GC for stale mfnr_cache_* files (strictly after --ping/--diag-json/selftest). */
+	cam3ad_gc_mfnr_cache_default("startup");
 
 	if (setup_pd_shm(st) != 0) {
 		return 3;
@@ -4570,13 +4630,15 @@ main(int argc, char **argv)
 				fflush(stderr);
 			}
 		}
-		if (st->m4_idle_timeout_sec > 0u && st->m3_last_activity_us > 0ULL &&
-		    st->mfnr_ctx.initialized &&
-		    (st->mfnr_ctx.loaded_modes_mask != 0u || st->mfnr_ctx.model_loaded)) {
+		if (st->m4_idle_timeout_sec > 0u && st->m3_last_activity_us > 0ULL) {
 			uint64_t now_us = mono_us();
 			if (now_us >= st->m3_last_activity_us &&
 			    (now_us - st->m3_last_activity_us) >= (uint64_t)st->m4_idle_timeout_sec * 1000000ULL) {
-				cam3ad_reclaim_cross_camera(st, "m3-idle-timeout", false, true, true, true);
+				if (st->mfnr_ctx.initialized &&
+				    (st->mfnr_ctx.loaded_modes_mask != 0u || st->mfnr_ctx.model_loaded)) {
+					cam3ad_reclaim_cross_camera(st, "m3-idle-timeout", false, true, true, true);
+				}
+				cam3ad_gc_mfnr_cache_default("m3-idle");
 				st->m3_last_activity_us = 0ULL;
 			}
 		}

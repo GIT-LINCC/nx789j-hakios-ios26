@@ -12,7 +12,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <math.h>
+#include <pwd.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +48,66 @@ client_ftruncate_zero(int fd)
 	if (ftruncate(fd, 0) != 0) {
 		/* Best-effort SHM shrink; ignore transient errors on teardown */
 	}
+}
+
+static int
+client_harden_shm_fd(int fd)
+{
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		return -1;
+	}
+	if (geteuid() == 0) {
+		char gbuf[1024];
+		struct group grp, *gres = NULL;
+		gid_t gid = (gid_t)0;
+		bool have_gid = false;
+		if (getgrnam_r("mobile", &grp, gbuf, sizeof(gbuf), &gres) == 0 && gres != NULL) {
+			gid = gres->gr_gid;
+			have_gid = true;
+		} else {
+			struct passwd pwd, *pres = NULL;
+			if (getpwnam_r("mobile", &pwd, gbuf, sizeof(gbuf), &pres) == 0 && pres != NULL) {
+				gid = pres->pw_gid;
+				have_gid = true;
+			}
+#ifdef __APPLE__
+			else {
+				gid = (gid_t)501u;
+				have_gid = true;
+			}
+#endif
+		}
+		if (have_gid && fchown(fd, (uid_t)-1, gid) != 0) {
+#ifdef __APPLE__
+			(void)fchmod(fd, (mode_t)0666u);
+			return 0;
+#endif
+		}
+		return (fchmod(fd, (mode_t)CAM3AD_SHM_MODE) == 0) ? 0 : -1;
+	}
+	if (fchmod(fd, (mode_t)CAM3AD_SHM_MODE) != 0) {
+		/* Unprivileged mobile client opening an existing root:mobile 0660 SHM gets EPERM */
+		if (errno == EPERM && (st.st_mode & (mode_t)0060u) == (mode_t)0060u) {
+			return 0;
+		}
+		return -1;
+	}
+	return 0;
+}
+
+static int
+client_open_shm_rw_creat(const char *path)
+{
+	int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, (mode_t)CAM3AD_SHM_MODE);
+	if (fd < 0) return -1;
+	if (client_harden_shm_fd(fd) != 0) {
+		int saved = errno;
+		close(fd);
+		errno = saved;
+		return -1;
+	}
+	return fd;
 }
 
 static inline uint16_t
@@ -1226,10 +1288,10 @@ static bool
 cam3ad_client_map_pd_shm(struct cam3ad_client *c)
 {
 	if (c->pd_shm != NULL) return true;
-	int fd = open(CAM3AD_PD_SHM_PATH, O_RDWR);
+	int fd = open(CAM3AD_PD_SHM_PATH, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0) return false;
 	struct stat st;
-	if (fstat(fd, &st) != 0 || (size_t)st.st_size < CAM3AD_PD_SHM_BYTES) {
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (size_t)st.st_size < CAM3AD_PD_SHM_BYTES) {
 		close(fd);
 		return false;
 	}
@@ -1436,10 +1498,10 @@ cam3ad_client_map_swreg_shm(struct cam3ad_client *c)
 {
 	if (c->swreg_shm != NULL) return true;
 	const char *path = (c->swreg_shm_path[0] != '\0') ? c->swreg_shm_path : CAM3AD_SWREG_SHM_PATH;
-	int fd = open(path, O_RDWR);
+	int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0) return false;
 	struct stat st;
-	if (fstat(fd, &st) != 0 || (size_t)st.st_size < CAM3AD_SWREG_SHM_BYTES) {
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (size_t)st.st_size < CAM3AD_SWREG_SHM_BYTES) {
 		close(fd);
 		return false;
 	}
@@ -1551,18 +1613,19 @@ cam3ad_client_map_m4_shm(struct cam3ad_client *c)
 		return true;
 	}
 	const char *path = (c->m4_shm_path[0] != '\0') ? c->m4_shm_path : CAM3AD_M4_SHM_PATH;
-	int fd = open(path, O_RDWR);
+	int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0 && errno == ENOENT) {
-		fd = open(path, O_RDWR | O_CREAT, 0666);
-		if (fd >= 0) {
-			(void)fchmod(fd, 0666);
-		}
+		fd = client_open_shm_rw_creat(path);
 	}
 	if (fd < 0) {
 		return false;
 	}
 	struct stat st;
-	if (fstat(fd, &st) != 0 || (size_t)st.st_size < CAM3AD_M4_SHM_BYTES) {
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return false;
+	}
+	if ((size_t)st.st_size < CAM3AD_M4_SHM_BYTES) {
 		if (ftruncate(fd, (off_t)CAM3AD_M4_SHM_BYTES) != 0) {
 			close(fd);
 			return false;
@@ -1727,7 +1790,7 @@ cam3ad_client_udc_dehaze_nv12_roi(struct cam3ad_client *c, uint64_t frame_id,
 	}
 
 	const char *shm_path = (c->udc_shm_path[0] != '\0') ? c->udc_shm_path : CAM3AD_UDC_SHM_PATH;
-	int fd = open(shm_path, O_RDWR | O_CREAT, 0666);
+	int fd = client_open_shm_rw_creat(shm_path);
 	if (fd < 0) {
 		local_resp.status = -4;
 		if (resp_out != NULL) *resp_out = local_resp;
@@ -1736,7 +1799,6 @@ cam3ad_client_udc_dehaze_nv12_roi(struct cam3ad_client *c, uint64_t frame_id,
 		    shm_path, errno);
 		return false;
 	}
-	(void)fchmod(fd, 0666);
 	if (ftruncate(fd, (off_t)CAM3AD_UDC_SHM_BYTES) != 0) {
 		int err = errno;
 		close(fd);
@@ -1955,9 +2017,8 @@ cam3ad_client_udc_stageb_raw10(struct cam3ad_client *c, uint64_t frame_id,
 	}
 
 	const char *shm_path = (c->udc_shm_path[0] != '\0') ? c->udc_shm_path : CAM3AD_UDC_SHM_PATH;
-	int fd = open(shm_path, O_RDWR | O_CREAT, 0666);
+	int fd = client_open_shm_rw_creat(shm_path);
 	if (fd < 0) return false;
-	(void)fchmod(fd, 0666);
 	if (ftruncate(fd, (off_t)CAM3AD_UDC_SHM_BYTES) != 0) {
 		close(fd);
 		return false;
@@ -2031,9 +2092,8 @@ cam3ad_client_render_still_mf(struct cam3ad_client *c, const cam3ad_m3_mf_req_t 
 	if ((size_t)req->total_shm_bytes > max_bytes) return false;
 
 	const char *shm_path = (c->m3_mf_shm_path[0] != '\0') ? c->m3_mf_shm_path : CAM3AD_M3_MF_SHM_PATH;
-	int fd = open(shm_path, O_RDWR | O_CREAT, 0666);
+	int fd = client_open_shm_rw_creat(shm_path);
 	if (fd < 0) return false;
-	(void)fchmod(fd, 0666);
 	if (ftruncate(fd, (off_t)req->total_shm_bytes) != 0) {
 		close(fd);
 		return false;
@@ -2075,16 +2135,18 @@ cam3ad_client_render_still_mf(struct cam3ad_client *c, const cam3ad_m3_mf_req_t 
 		const char *out_path = (resp_out->out_format == 1u)
 		    ? shm_path
 		    : ((c->m4_shm_path[0] != '\0') ? c->m4_shm_path : CAM3AD_M4_SHM_PATH);
-		int ofd = open(out_path, O_RDONLY);
+		int ofd = open(out_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 		if (ofd >= 0) {
-			ssize_t nr = pread(ofd, out_buf, resp_out->out_bytes, 0);
+			struct stat ost;
+			ssize_t nr = (fstat(ofd, &ost) == 0 && S_ISREG(ost.st_mode))
+			    ? pread(ofd, out_buf, resp_out->out_bytes, 0) : -1;
 			close(ofd);
 			if (nr != (ssize_t)resp_out->out_bytes) success = false;
 		} else {
 			success = false;
 		}
 	}
-	int tfd = open(shm_path, O_RDWR);
+	int tfd = open(shm_path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
 	if (tfd >= 0) {
 		client_ftruncate_zero(tfd);
 		close(tfd);

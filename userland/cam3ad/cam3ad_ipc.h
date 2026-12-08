@@ -4,7 +4,7 @@
  *
  * Transport:
  *   - Unix domain stream socket: /private/var/tmp/cam3ad.sock (chmod 0666)
- *   - Zero-copy 2PD RAW10 shared mmap: /private/var/tmp/cam3ad_pd.shm (4 MiB, chmod 0666)
+ *   - Zero-copy 2PD RAW10 shared mmap: /private/var/tmp/cam3ad_pd.shm (4 MiB, root:mobile 0660)
  */
 #ifndef CAM3AD_IPC_H
 #define CAM3AD_IPC_H
@@ -20,6 +20,10 @@
 #define CAM3AD_SWREG_SHM_BYTES  (4u * 1024u * 1024u) /* >= 5 * 1024*768 = 3,932,160 B (DS4 5F) */
 #define CAM3AD_M4_SHM_PATH      "/private/var/tmp/cam3ad_m4.shm"
 #define CAM3AD_M4_SHM_BYTES     (20u * 1024u * 1024u) /* single shared 20 MiB buffer: 15.7 MB RAW10 IN -> 18.9 MB NV12 OUT */
+#define CAM3AD_SHM_MODE                 0660u
+#define CAM3AD_MFNR_CACHE_MAX_AGE_SEC   86400u                /* 24h TTL for stale mfnr_cache_* artifacts */
+#define CAM3AD_MFNR_CACHE_MAX_FILES     8u                    /* bounded live mfnr_cache_* file count */
+#define CAM3AD_MFNR_CACHE_MAX_BYTES     (16u * 1024u * 1024u) /* 16 MiB bounded mfnr_cache_* total cap */
 #define CAM3AD_DEFAULT_LIB_DIR  "/private/var/hakios/cam3a"
 #define CAM3AD_FALLBACK_LIB_DIR "/private/var/tmp/cam3a"
 
