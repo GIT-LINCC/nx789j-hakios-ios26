@@ -827,6 +827,7 @@ struct qmux_wds_dad_cache {
 #define QMUX_WMS_MSG_RAW_SEND   0x0020U
 #define QMUX_WMS_MSG_GET_SMSC_ADDR      0x0034U /* QMI_WMS_GET_SMSC_ADDRESS (23G90 getSmsc) */
 #define QMUX_WMS_MSG_SET_BC_ACTIVATION  0x003CU /* QMI_WMS_SET_BROADCAST_ACTIVATION */
+#define QMUX_WMS_MSG_GET_MSG_WAITING    0x0043U /* QMI_WMS_GET_MESSAGE_WAITING (23G90 MWI query) */
 #define QMUX_QMI_ERR_DEVICE_UNSUPPORTED 0x0019U /* QMI_ERR_DEVICE_UNSUPPORTED */
 #define QMUX_QMI_ERR_DEVICE_NOT_READY   0x0034U /* QMI_ERR_DEVICE_NOT_READY */
 #define QMUX_QMI_ERR_WMS_DELIVERY_FAIL  0x0038U /* QMI_ERR_WMS_MESSAGE_DELIVERY_FAILURE */
@@ -908,6 +909,8 @@ struct qmux_radio_obs {
 	uint32_t wms_last_tp;     /* TLV 0x12 u8 GSM/WCDMA TP cause, or 0 absent */
 	uint32_t wms_last_fmt;    /* TLV 0x01 u8 QmiWmsMessageFormat (numeric only), or 0xFF absent */
 	uint32_t wms_last_pdp1_up;/* 1 if pdp_ip1 IMS PDN was UP on 0x0020 RSP, 0 if pre-IMS boot */
+	uint32_t wms_last_reg0;   /* Snapshot of sub0 reg_state on 0x0020 RSP (zero TOCTOU) */
+	uint32_t wms_last_dom0;   /* Snapshot of sub0 srv_domain on 0x0020 RSP (zero TOCTOU) */
 	/* Wave 24: 5G NR SA/NSA switching anti-jitter state (reset on SSR/reset) */
 	uint32_t endc_drop_streak[HAKIOS_BB_NAS_POOL_SUBS];
 	uint32_t rat_jitter_suppressed;
@@ -1080,6 +1083,8 @@ hakios_bb_qmux_reset_radio_stats(void)
 	__atomic_store_n(&g_bb_radio_obs.wms_last_tp, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_last_fmt, 0xFFU, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_last_pdp1_up, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bb_radio_obs.wms_last_reg0, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bb_radio_obs.wms_last_dom0, 0U, __ATOMIC_RELEASE);
 }
 
 enum qmux_nas_bind_state {
@@ -2017,21 +2022,27 @@ qmux_radio_observe_dms(struct hakios_bb_qmux *q, uint8_t flags, uint16_t msg_id,
 }
 
 /*
- * Wave 22: Classify expected modem-side benign WMS probe responses versus real SMS errors.
+ * Wave 22 / Wave 27: Classify expected modem-side benign WMS probe responses versus real SMS errors.
  *
  * Verified against upstream libqmi (qmi-service-wms.json), oFono (drivers/qmimodem/wms.h),
  * and 23G90 libCommCenterMCommandDrivers.dylib disassembly:
  *   1. QMI_WMS_SET_BROADCAST_ACTIVATION (0x003C): QMISMSCommandDriver::sendSetBroadcastActivation()
  *      configures both 3GPP2/CDMA (mode=0) and 3GPP/GW (mode=1) cell broadcast per SIM.
  *      SM8750 MPSS legitimately returns QMI_ERR_DEVICE_UNSUPPORTED (0x0019) on 3GPP-only
- *      carrier profiles and QMI_ERR_INVALID_OPERATION (0x0046) when CB is inactive/unprovisioned.
+ *      carrier profiles, QMI_ERR_INVALID_OPERATION (0x0046) when CB is inactive/unprovisioned,
+ *      and QMI_ERR_DEVICE_NOT_READY (0x0034) during early cold-boot / unregistered secondary slot
+ *      (v58-wave17 L3556 cid=1, v58-wave25 L4139 cid=2).
  *   2. QMI_WMS_GET_SMSC_ADDRESS (0x0034): QMISMSCommandDriver::getSmsc() sends a zero-TLV query
  *      during early boot before DMS ONLINE / secondary SIM EF_SMSP readiness; MPSS returns
  *      QMI_ERR_DEVICE_NOT_READY (0x0034) and CommCenter refreshes via 0x0046 SMSC_ADDRESS_IND.
+ *   3. QMI_WMS_GET_MESSAGE_WAITING (0x0043): zero-TLV MWI/voicemail query sent during early boot /
+ *      on unregistered secondary SIM slot before EF_MWIS readiness (v58-wave17 L3555 cid=1,
+ *      v58-wave25 L4141 cid=2); MPSS returns QMI_ERR_DEVICE_NOT_READY (0x0034) and CommCenter
+ *      receives asynchronous MWI updates via 0x0001 EVENT_REPORT_IND (ReportMwiMessage TLV 0x12).
  *
  * All real P2P SMS / storage / routing failures (0x0020 RAW_SEND, 0x0021..0x0024, 0x0031..0x0033,
  * 0x0035, 0x0037, 0x0042, 0x0047), any locally synthesized error (local_err != 0), and any
- * unexpected error code on 0x0034/0x003C return false so 100% of real errors stay visible.
+ * unexpected error code on 0x0034/0x003C/0x0043 return false so 100% of real errors stay visible.
  */
 bool hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_t local_err);
 
@@ -2043,10 +2054,12 @@ hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_
 	}
 	if (msg_id == QMUX_WMS_MSG_SET_BC_ACTIVATION &&
 	    (qmi_err == QMUX_QMI_ERR_DEVICE_UNSUPPORTED ||
-	     qmi_err == QMUX_QMI_ERR_INVALID_OPERATION)) {
+	     qmi_err == QMUX_QMI_ERR_INVALID_OPERATION ||
+	     qmi_err == QMUX_QMI_ERR_DEVICE_NOT_READY)) {
 		return true;
 	}
-	if (msg_id == QMUX_WMS_MSG_GET_SMSC_ADDR &&
+	if ((msg_id == QMUX_WMS_MSG_GET_SMSC_ADDR ||
+	     msg_id == QMUX_WMS_MSG_GET_MSG_WAITING) &&
 	    qmi_err == QMUX_QMI_ERR_DEVICE_NOT_READY) {
 		return true;
 	}
@@ -2055,32 +2068,50 @@ hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_
 
 bool hakios_bb_qmux_wms_err_is_pre_ims_defer(uint16_t msg_id, uint16_t qmi_err,
     uint8_t local_err, uint32_t *out_dom, uint32_t *out_pdp1, uint32_t *out_fmt);
+void hakios_bb_qmux_wms_last_diag(uint32_t *out_ft, uint32_t *out_fc,
+    uint32_t *out_rp, uint32_t *out_tp);
 
 /*
- * Wave 23: Classify pre-IMS boot-window transient WMS 0x0020 err=0x0038 deferrals vs real SMS errors.
+ * Wave 23 / Wave 26 / Wave 27: Classify pre-camp / pre-IMS boot-window WMS 0x0020 err=0x0038
+ * deferrals versus real SMS errors.
  *
- * On v58-wave17/17b/18 live silicon (EPS-only VoLTE LTE before pdp_ip1 IMS PDN comes up at +37s),
- * CommCenter/imagent sends 3 boot-time WMS 0x0020 retries at +2/+7/+15s while pdp_ip1 is still DOWN
- * and Modem IMS is quiesced. SM8750 MPSS rejects locally in ~18 ms with:
- *   err=0x0038 (MESSAGE_DELIVERY_FAILURE), TLV 0x13=0 (TEMPORARY), TLV 0x14 absent, RP/TP=0/0.
- * Once pdp_ip1 comes up, AP libIPTelephony handles SMS over SIP MESSAGE cleanly with 0 further 0x0020
- * errors. Fail-closed: ANY post-IMS failure (pdp1_up!=0), PERMANENT failure (ftype!=0), explicit
- * failure cause (fcause!=0xFF), network RP/TP cause, non-0x0038 error, or local bridge error returns
- * false so 100% of real SMS failures remain P1-visible.
+ * Verified on v58-wave18..wave25 live silicon + 23G90 QMISMSCommandDriver::sendSegment
+ * disassembly (0x23e1d2d6c->0x23e1d2df0: err=0x38 always schedules retry status=5):
+ *   - Strictly requires pdp1_up == 0, qmi_err == 0x0038, rp == 0, tp == 0, local_err == 0.
+ *   - Tier 1 (pre-camp cold boot: reg0 == 0 && dom0 == 0, e.g. v58-wave25 L4137 at +1.31s after
+ *     DMS ONLINE alongside 0x0034 DEVICE_NOT_READY): zero cellular registration exists so zero
+ *     OTA TX is possible; MPSS rejects locally before SIM/NAS ready and may omit TLV 0x13
+ *     (ftype=0xFF), attach a local TLV 0x14 cause, or tag local pre-ready failure_type without
+ *     any 3GPP RP/TP cause.
+ *   - Tier 2 (registered PS-only pre-IMS window: reg0 != 0 || dom0 != 0, pdp1_up == 0, e.g.
+ *     v58-wave19..24 & v58-wave25 L5116): defer only TEMPORARY (ftype==0) or omitted TLV 0x13
+ *     (ftype==0xFF) with zero RP/TP cause; explicit PERMANENT (ftype==1) once registered MUST
+ *     fail closed as P1 wms err.
+ *   - Fail-closed: ANY post-IMS failure (pdp1_up!=0), ANY air-interface RP/TP cause (rp!=0||tp!=0),
+ *     ANY non-0x0038 error (0x0036/0x003A/0x003B/0x0003/etc.), ANY local bridge error, or ANY
+ *     registered PERMANENT failure returns false so 100% of real SMS faults remain P1-visible.
  */
 static inline bool
-qmux_wms_err_is_pre_ims_defer_fields(uint32_t pdp1_up, uint16_t qmi_err,
-    uint32_t ftype, uint32_t fcause, uint32_t rp, uint32_t tp)
+qmux_wms_err_is_pre_ims_defer_fields(uint32_t pdp1_up, uint32_t reg0, uint32_t dom0,
+    uint16_t qmi_err, uint32_t ftype, uint32_t rp, uint32_t tp)
 {
-	return (pdp1_up == 0U && qmi_err == QMUX_QMI_ERR_WMS_DELIVERY_FAIL &&
-	    ftype == 0U && fcause == 0xFFU && rp == 0U && tp == 0U);
+	if (pdp1_up != 0U || qmi_err != QMUX_QMI_ERR_WMS_DELIVERY_FAIL ||
+	    rp != 0U || tp != 0U) {
+		return false;
+	}
+	if (reg0 == 0U && dom0 == 0U) {
+		return true;
+	}
+	return (ftype == 0U || ftype == 0xFFU);
 }
 
 bool
 hakios_bb_qmux_wms_err_is_pre_ims_defer(uint16_t msg_id, uint16_t qmi_err,
     uint8_t local_err, uint32_t *out_dom, uint32_t *out_pdp1, uint32_t *out_fmt)
 {
-	uint32_t dom = __atomic_load_n(&g_bb_radio_obs.srv_domain[0], __ATOMIC_ACQUIRE);
+	uint32_t dom = (msg_id == QMUX_WMS_MSG_RAW_SEND)
+	    ? __atomic_load_n(&g_bb_radio_obs.wms_last_dom0, __ATOMIC_ACQUIRE)
+	    : __atomic_load_n(&g_bb_radio_obs.srv_domain[0], __ATOMIC_ACQUIRE);
 	uint32_t pdp1 = __atomic_load_n(&g_bb_radio_obs.wms_last_pdp1_up, __ATOMIC_ACQUIRE);
 	uint32_t fmt = __atomic_load_n(&g_bb_radio_obs.wms_last_fmt, __ATOMIC_ACQUIRE);
 	if (out_dom != NULL) {
@@ -2095,11 +2126,29 @@ hakios_bb_qmux_wms_err_is_pre_ims_defer(uint16_t msg_id, uint16_t qmi_err,
 	if (local_err != 0U || msg_id != QMUX_WMS_MSG_RAW_SEND) {
 		return false;
 	}
+	uint32_t reg0 = __atomic_load_n(&g_bb_radio_obs.wms_last_reg0, __ATOMIC_ACQUIRE);
 	uint32_t ftype = __atomic_load_n(&g_bb_radio_obs.wms_last_ftype, __ATOMIC_ACQUIRE);
-	uint32_t fcause = __atomic_load_n(&g_bb_radio_obs.wms_last_fcause, __ATOMIC_ACQUIRE);
 	uint32_t rp = __atomic_load_n(&g_bb_radio_obs.wms_last_rp, __ATOMIC_ACQUIRE);
 	uint32_t tp = __atomic_load_n(&g_bb_radio_obs.wms_last_tp, __ATOMIC_ACQUIRE);
-	return qmux_wms_err_is_pre_ims_defer_fields(pdp1, qmi_err, ftype, fcause, rp, tp);
+	return qmux_wms_err_is_pre_ims_defer_fields(pdp1, reg0, dom, qmi_err, ftype, rp, tp);
+}
+
+void
+hakios_bb_qmux_wms_last_diag(uint32_t *out_ft, uint32_t *out_fc,
+    uint32_t *out_rp, uint32_t *out_tp)
+{
+	if (out_ft != NULL) {
+		*out_ft = __atomic_load_n(&g_bb_radio_obs.wms_last_ftype, __ATOMIC_ACQUIRE);
+	}
+	if (out_fc != NULL) {
+		*out_fc = __atomic_load_n(&g_bb_radio_obs.wms_last_fcause, __ATOMIC_ACQUIRE);
+	}
+	if (out_rp != NULL) {
+		*out_rp = __atomic_load_n(&g_bb_radio_obs.wms_last_rp, __ATOMIC_ACQUIRE);
+	}
+	if (out_tp != NULL) {
+		*out_tp = __atomic_load_n(&g_bb_radio_obs.wms_last_tp, __ATOMIC_ACQUIRE);
+	}
 }
 
 bool hakios_bb_qmux_qmi_err_is_benign_probe(uint8_t svc, uint16_t msg_id, uint16_t qmi_err);
@@ -2184,7 +2233,11 @@ qmux_radio_observe_wms_rsp(const struct hakios_bb_qmux *q, const uint8_t *tlvs, 
 			}
 		}
 	}
+	uint32_t reg0 = __atomic_load_n(&g_bb_radio_obs.reg_state[0], __ATOMIC_ACQUIRE);
+	uint32_t dom0 = __atomic_load_n(&g_bb_radio_obs.srv_domain[0], __ATOMIC_ACQUIRE);
 	__atomic_store_n(&g_bb_radio_obs.wms_last_pdp1_up, pdp1_up, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bb_radio_obs.wms_last_reg0, reg0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bb_radio_obs.wms_last_dom0, dom0, __ATOMIC_RELEASE);
 	uint16_t res = bb_rd16(rv);
 	uint16_t err = bb_rd16(rv + 2U);
 	if (res == 0U) {
@@ -2213,8 +2266,8 @@ qmux_radio_observe_wms_rsp(const struct hakios_bb_qmux *q, const uint8_t *tlvs, 
 	__atomic_store_n(&g_bb_radio_obs.wms_last_fcause, fcause, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_last_rp, rp, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_last_tp, tp, __ATOMIC_RELEASE);
-	/* Wave 26: Stratify pre-IMS/pre-attach transient 0x0038 deferrals (def=N) from real SMS failures (err=N) */
-	if (qmux_wms_err_is_pre_ims_defer_fields(pdp1_up, eff_err, ftype, fcause, rp, tp)) {
+	/* Wave 26 / Wave 27: Stratify pre-camp/pre-IMS 0x0038 deferrals (def=N) from real SMS failures (err=N) */
+	if (qmux_wms_err_is_pre_ims_defer_fields(pdp1_up, reg0, dom0, eff_err, ftype, rp, tp)) {
 		__atomic_fetch_add(&g_bb_radio_obs.wms_defer_cnt, 1U, __ATOMIC_RELAXED);
 	} else {
 		__atomic_fetch_add(&g_bb_radio_obs.wms_err_cnt, 1U, __ATOMIC_RELAXED);

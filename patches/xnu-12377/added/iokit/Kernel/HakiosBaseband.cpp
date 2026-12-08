@@ -36,6 +36,8 @@ extern "C" {
 extern bool hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_t local_err);
 extern bool hakios_bb_qmux_wms_err_is_pre_ims_defer(uint16_t msg_id, uint16_t qmi_err,
     uint8_t local_err, uint32_t *out_dom, uint32_t *out_pdp1, uint32_t *out_fmt);
+extern void hakios_bb_qmux_wms_last_diag(uint32_t *out_ft, uint32_t *out_fc,
+    uint32_t *out_rp, uint32_t *out_tp);
 extern bool hakios_bb_qmux_qmi_err_is_benign_probe(uint8_t svc, uint16_t msg_id, uint16_t qmi_err);
 }
 
@@ -63,6 +65,8 @@ extern bool hakios_bb_qmux_qmi_err_is_benign_probe(uint8_t svc, uint16_t msg_id,
 extern "C" bool hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_t local_err);
 extern "C" bool hakios_bb_qmux_wms_err_is_pre_ims_defer(uint16_t msg_id, uint16_t qmi_err,
     uint8_t local_err, uint32_t *out_dom, uint32_t *out_pdp1, uint32_t *out_fmt);
+extern "C" void hakios_bb_qmux_wms_last_diag(uint32_t *out_ft, uint32_t *out_fc,
+    uint32_t *out_rp, uint32_t *out_tp);
 extern "C" bool hakios_bb_qmux_qmi_err_is_benign_probe(uint8_t svc, uint16_t msg_id, uint16_t qmi_err);
 #endif
 
@@ -1449,16 +1453,20 @@ bb_log_qmux_event(const struct hakios_bb_qmux_result &r)
 			} else if (hakios_bb_qmux_wms_err_is_pre_ims_defer(r.evt_msg_id, r.evt_qmi_err,
 			    r.evt_local_err, &wdom, &wp1, &wfmt)) {
 				uint64_t dkey = ((uint64_t)r.evt_msg_id << 16) | (uint64_t)r.evt_qmi_err;
-				if (bb_log_dedup_try(g_bb->dedup_wms_probe, HAKIOS_BB_DEDUP_WMS_PROBE_CAP, dkey) &&
-				    __atomic_fetch_add(&g_bb->log_wms_probe, 1U, __ATOMIC_RELAXED) < 4U) {
-					IOLog("HakiosBaseband: wms defer cid=%u msg=0x%04x err=0x%04x ft=0 dom=%u p1=0 fmt=%u (pre-ims-temp)\n",
+				if (bb_log_dedup_try(g_bb->dedup_wms_probe, HAKIOS_BB_DEDUP_WMS_PROBE_CAP, dkey)) {
+					uint32_t wft = 0xFFU, wfc = 0xFFU;
+					hakios_bb_qmux_wms_last_diag(&wft, &wfc, nullptr, nullptr);
+					IOLog("HakiosBaseband: wms defer cid=%u msg=0x%04x err=0x%04x ft=%u fc=%u dom=%u p1=0 fmt=%u (pre-ims-temp)\n",
 					    (unsigned)r.cid, (unsigned)r.evt_msg_id, (unsigned)r.evt_qmi_err,
-					    (unsigned)wdom, (unsigned)wfmt);
+					    (unsigned)wft, (unsigned)wfc, (unsigned)wdom, (unsigned)wfmt);
 				}
 			} else if (__atomic_fetch_add(&g_bb->log_wms_err, 1U, __ATOMIC_RELAXED) < 16U) {
-				IOLog("HakiosBaseband: wms err cid=%u msg=0x%04x err=0x%04x local=%u dom=%u p1=%u fmt=%u\n",
+				uint32_t wft = 0xFFU, wfc = 0xFFU, wrp = 0U, wtp = 0U;
+				hakios_bb_qmux_wms_last_diag(&wft, &wfc, &wrp, &wtp);
+				IOLog("HakiosBaseband: wms err cid=%u msg=0x%04x err=0x%04x local=%u dom=%u p1=%u fmt=%u ft=%u fc=%u rp=%u tp=%u\n",
 				    (unsigned)r.cid, (unsigned)r.evt_msg_id, (unsigned)r.evt_qmi_err,
-				    (unsigned)r.evt_local_err, (unsigned)wdom, (unsigned)wp1, (unsigned)wfmt);
+				    (unsigned)r.evt_local_err, (unsigned)wdom, (unsigned)wp1, (unsigned)wfmt,
+				    (unsigned)wft, (unsigned)wfc, (unsigned)wrp, (unsigned)wtp);
 			}
 		} else if (r.evt_qmi_err == HAKIOS_BB_QMI_ERR_NOT_SUPPORTED) {
 			/* Wave 24: local Apple-private NOT_SUPPORTED is already counted in local_handled; only log unexpected modem-side unsupp */
