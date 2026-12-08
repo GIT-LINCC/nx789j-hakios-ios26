@@ -670,16 +670,32 @@ static void test_skb_selective_dma_zeroing(void) {{
 	memset(ring, 0xA5, 4096);
 	hp_free(ring);
 
-	/* 3. Re-allocate via hakios_dada_wifi_skb_dma_alloc(2080, 16, &pa):
-	 *    - [0..512) strictly 0x00 (covers 32-64 B headroom + 400 B QCC2072 hal_rx_desc)
-	 *    - [512..2080) untouched (0xA5 -> avoids uncached payload bzero)
-	 *    - [2080..2160) strictly 0x00 (covers skb_shared_info + 64 B tail guard) */
-	uint8_t *skb_buf = (uint8_t *)hakios_dada_wifi_skb_dma_alloc(2080, 16, &pa);
+	/* 3a. Re-allocate via hakios_dada_wifi_skb_dma_alloc(3200, 16, &pa) (>2496 B -> 4 KiB class):
+	 *     - reuses freed 4 KiB block with selective zeroing:
+	 *       [0..512) strictly 0x00, [512..3200) untouched (0xA5), [3200..3280) strictly 0x00. */
+	uint8_t *skb_buf = (uint8_t *)hakios_dada_wifi_skb_dma_alloc(3200, 16, &pa);
 	assert(skb_buf == blk);
+	assert((pa & 0xfffULL) == 0);
 	for (size_t i = 0; i < 512; i++) assert(skb_buf[i] == 0);
-	for (size_t i = 512; i < 2080; i++) assert(skb_buf[i] == 0xA5);
-	for (size_t i = 2080; i < 2160; i++) assert(skb_buf[i] == 0);
+	for (size_t i = 512; i < 3200; i++) assert(skb_buf[i] == 0xA5);
+	for (size_t i = 3200; i < 3280; i++) assert(skb_buf[i] == 0);
 	hp_free(skb_buf);
+
+	/* 3b. Wave-8 compact 2.5 KiB SKB slab (2080+16+64 = 2160 B -> HP_CLASS_SKB2K5, 2560 B stride, 64 B aligned):
+	 *     - poison entire 2496 B usable block with 0xA5, free & re-allocate -> MUST reuse exact slot,
+	 *     - [0..512) strictly 0x00 (covers headroom + 400 B QCC2072 hal_rx_desc)
+	 *     - [512..2080) untouched (0xA5 -> avoids uncached payload bzero)
+	 *     - [2080..2160) strictly 0x00 (covers skb_shared_info + 64 B tail guard). */
+	uint8_t *skb_2k5 = (uint8_t *)hakios_dada_wifi_skb_dma_alloc(2080, 16, &pa);
+	assert(skb_2k5 != NULL && (pa & 63ULL) == 0);
+	memset(skb_2k5, 0xA5, 2496);
+	hp_free(skb_2k5);
+	uint8_t *skb_2k5_re = (uint8_t *)hakios_dada_wifi_skb_dma_alloc(2080, 16, &pa);
+	assert(skb_2k5_re == skb_2k5 && (pa & 63ULL) == 0);
+	for (size_t i = 0; i < 512; i++) assert(skb_2k5_re[i] == 0);
+	for (size_t i = 512; i < 2080; i++) assert(skb_2k5_re[i] == 0xA5);
+	for (size_t i = 2080; i < 2160; i++) assert(skb_2k5_re[i] == 0);
+	hp_free(skb_2k5_re);
 
 	/* 4. Small SKB (<= 512 B block) falls back cleanly to full block zero */
 	uint8_t *sm = (uint8_t *)hp_alloc(512, &pa);

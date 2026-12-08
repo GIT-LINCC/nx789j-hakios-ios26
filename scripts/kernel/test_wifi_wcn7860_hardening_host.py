@@ -60,6 +60,7 @@ APPLE80211_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_apple80211.c"
 STA_H = REPO / "patches/xnu-12377/added/bsd/sys/redwood_sta.h"
 PROBE_C = REPO / "userland/nx789j_wifi_probe.c"
 TELEM_PY = REPO / "scripts/kernel/test_wifi_telemetry_verify.py"
+V16_PY = REPO / "scripts/kernel/test_wifi_v16_ath12k_host.py"
 SELF_PY = Path(__file__).resolve()
 
 
@@ -93,7 +94,7 @@ def discover_compilers() -> list[tuple[str, str]]:
 
 def gate1_static() -> None:
     forbidden = b"anni" + b"bale"
-    for p in (WIFI_C, WLAN_C, APPLE80211_C, PROBE_C, TELEM_PY, SELF_PY):
+    for p in (WIFI_C, WLAN_C, APPLE80211_C, PROBE_C, TELEM_PY, V16_PY, SELF_PY):
         assert p.is_file(), f"missing {p}"
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
@@ -148,6 +149,13 @@ def gate1_static() -> None:
             wifi_s,
             "/* ---- Pure Wave-7 PCIe hot-reset/suspend guard & effective-stage normalizer",
             "/* ---- End pure Wave-7 PCIe hot-reset/suspend guard & effective-stage normalizer",
+        )
+    )
+    wifi_w8 = strip_c_comments(
+        between(
+            wifi_s,
+            "/* ---- Pure Wave-8 cold-boot fast poll, link delays & stage-log filter",
+            "/* ---- End pure Wave-8 cold-boot fast poll, link delays & stage-log filter",
         )
     )
     wlan_l2 = strip_c_comments(
@@ -206,6 +214,7 @@ def gate1_static() -> None:
         ("wifi_w5", wifi_w5),
         ("wifi_w6", wifi_w6),
         ("wifi_w7", wifi_w7),
+        ("wifi_w8", wifi_w8),
         ("wlan_l2", wlan_l2),
         ("wlan_w2", wlan_w2),
         ("wlan_sc", wlan_sc),
@@ -249,6 +258,14 @@ def gate1_static() -> None:
     assert "wifi_pcie_hot_rst_ready(" in wifi_s
     assert "wifi_effective_stage(" in wifi_s
     assert "wifi_stage8_hold_start_ms(" in wifi_s
+    assert "HP_CLASS_SKB2K5" in wifi_s
+    assert "hp_is_skb2k5_bytes(" in wifi_s
+    assert "hp_reclaim_skb2k5_from_free_ext(" in wifi_s
+    assert "wifi_coldboot_link_delays_ms(" in wifi_s
+    assert "wifi_wave8_coldboot_cap_us(" in wifi_s
+    assert "wifi_should_log_stage(" in wifi_s
+    assert "WIFI_COLDBOOT_MPSS_POLL_MS" in wifi_s
+    assert "say_v(" in wifi_s
     assert "wifi_link_ready" in wifi_s
     assert "hakios_dada_wlan_get_link_hint(" in wifi_s
     assert "HP_TAG_FREED_EXT" in wifi_s
@@ -295,7 +312,7 @@ def gate1_static() -> None:
     for bad_key in ("ssid=", "bssid=", "psk=", "passphrase=", "pmk=", "mac="):
         assert bad_key not in wlan_w2.lower(), f"PII/secret key {bad_key} found in telemetry formatter!"
 
-    print("[1/6] Static hygiene (LF=clean, zero-float, pmic_wr=0 delta, Wave-1..7 invariants, zero-PII) PASS")
+    print("[1/6] Static hygiene (LF=clean, zero-float, pmic_wr=0 delta, Wave-1..8 invariants, zero-PII) PASS")
 
 
 def build_wifi_heap_pcie_harness(wifi_s: str, wlan_s: str, a8_s: str) -> str:
@@ -338,6 +355,11 @@ def build_wifi_heap_pcie_harness(wifi_s: str, wlan_s: str, a8_s: str) -> str:
         wifi_s,
         "/* ---- Pure Wave-7 PCIe hot-reset/suspend guard & effective-stage normalizer",
         "/* ---- End pure Wave-7 PCIe hot-reset/suspend guard & effective-stage normalizer",
+    )
+    w8_block = between(
+        wifi_s,
+        "/* ---- Pure Wave-8 cold-boot fast poll, link delays & stage-log filter",
+        "/* ---- End pure Wave-8 cold-boot fast poll, link delays & stage-log filter",
     )
     chatter_block = between(
         wifi_s,
@@ -417,6 +439,8 @@ static bool has(const char *hay, const char *needle) {{
 {w6_block}
 
 {w7_block}
+
+{w8_block}
 
 {a8_w4_block}
 
@@ -546,6 +570,7 @@ static void test_hp_boundaries_and_fuzz(void) {{
 				size_t psz = (size_t)(256 + (r % 2500ULL));
 				slots[idx] = hakios_dada_wifi_skb_dma_alloc(psz, 32, &pa);
 				if (slots[idx] != NULL) {{
+					assert(pa >= hp.base_pa && pa < hp.base_pa + hp.size && (pa & 63ULL) == 0);
 					uint8_t *b = (uint8_t *)slots[idx];
 					size_t zlen = psz + 32 + 64 <= 512 ? 256 : 512;
 					for (size_t k = 0; k < zlen; k++) assert(b[k] == 0);
@@ -609,20 +634,40 @@ static void test_hp_boundaries_and_fuzz(void) {{
 	}}
 	void *s2k = hakios_dada_wifi_skb_dma_alloc(1400, 16, &pa); /* c=11 (2048 B) -> reclaims page from e1! */
 	assert(s2k != NULL && (pa & 63ULL) == 0);
+	/* Wave-8: compact 2.5 KiB SKB slab boundaries, 4 KiB preservation for hp_alloc(2304), double-free & 20 KiB chunk reclaim! */
+	assert(!hp_is_skb2k5_bytes(2048ULL) && hp_is_skb2k5_bytes(2049ULL) && hp_is_skb2k5_bytes(2288ULL));
+	assert(hp_is_skb2k5_bytes(HP_SKB2K5_BLOCK) && !hp_is_skb2k5_bytes(HP_SKB2K5_BLOCK + 1ULL));
+	void *ring2k3 = hp_alloc(2304, &pa); /* non-SKB ring/desc MUST stay 4 KiB page-aligned! */
+	assert(ring2k3 != NULL && (pa & 0xfffULL) == 0);
+	void *s2k5[16];
+	for (int i = 0; i < 16; i++) {{
+		s2k5[i] = hakios_dada_wifi_skb_dma_alloc(2208, 16, &pa); /* 2288 B -> 2x20 KiB (5-page -> 8x2560 B) carved from e1! */
+		assert(s2k5[i] != NULL && (pa & 63ULL) == 0);
+	}}
 	assert(hp.fails == 0 && hp.bad_frees == 0);
+	hp_free(s2k5[0]);
+	uint32_t bf_2k5 = hp.bad_frees;
+	hp_free(s2k5[0]); /* immediate double-free on HP_CLASS_SKB2K5 MUST be caught! */
+	assert(hp.bad_frees == bf_2k5 + 1u);
+	s2k5[0] = hakios_dada_wifi_skb_dma_alloc(2208, 16, &pa);
+	assert(s2k5[0] != NULL && (pa & 63ULL) == 0);
+	for (int i = 0; i < 16; i++) hp_free(s2k5[i]);
+	hp_free(ring2k3);
 	for (int i = 0; i < 20; i++) hp_free(s128[i]);
 	hp_free(s2k); hp_free(k16); hp_free(k64);
 	hp_free(e0); hp_free(e2); hp_free(e3);
-	assert(hp.live == 0 && hp.bad_frees == 0 && hp.fails == 0);
+	assert(hp.live == 0 && hp.bad_frees == bf_2k5 + 1u && hp.fails == 0);
 
 	free(bigmap);
 	free(arena);
 }}
 
 static void test_wave4_v58_wave17b_dma_replay(void) {{
-	/* Exact replay of v58-wave17b real-silicon 123 MiB DMA window (base_pa=0xb9a88000):
-	 * Legacy power-of-two allocator peaked at 63,785 KiB (62.3 MiB); Wave-4 extent+carve
-	 * must stay <= 42,000 KiB (<41 MiB, saving >21 MiB) with 0 OOM and 0 bad_frees! */
+	/* Exact replay of v58-wave21 real-silicon DMA window (base_pa=0xb9a88000), WITH 14x512 KiB
+	 * fbc_image kept LIVE (matching nw_mhi.c:30 demand-paging on real silicon!):
+	 *   - Legacy pow2 (v58-wave17b): 63,785 KiB (62.3 MiB)
+	 *   - Wave-4..7 (v58-wave21):    46,567 KiB (45.5 MiB)
+	 *   - Wave-8 compact 2.5 KiB SKB slab: MUST stay <= 42,500 KiB (~41.0 MiB, saving >5 MiB vs w21)! */
 	const size_t arena_sz = 64u << 20;
 	uint8_t *arena = NULL;
 	assert(posix_memalign((void **)&arena, 16384, arena_sz) == 0);
@@ -631,7 +676,7 @@ static void test_wave4_v58_wave17b_dma_replay(void) {{
 
 	memset(&hp, 0, sizeof(hp));
 	hp.base_va = (vm_offset_t)arena;
-	hp.base_pa = 0xb9a88000ULL; /* real non-64K-aligned base_pa from v58-wave17b! */
+	hp.base_pa = 0xb9a88000ULL; /* real non-64K-aligned base_pa from v58-wave17b/21! */
 	hp.size = arena_sz;
 	hp.big = bigmap;
 
@@ -646,69 +691,67 @@ static void test_wave4_v58_wave17b_dma_replay(void) {{
 		assert(rddm[i] != NULL && (pa & 0xffffULL) == 0);
 	}}
 
-	/* 2. MHI BHIe firmware load: 1 probe (freed) + 13 x 512 KiB amss20.bin (freed after Mission Mode!) */
+	/* 2. MHI BHIe firmware load: 1 probe (freed) + amss20.bin (6,840,384 B = 13x512 KiB + 180,288 B, LIVE per nw_mhi.c:30!) */
 	void *probe = hp_alloc(524288, &pa);
 	assert(probe != NULL);
 	hp_free(probe);
-	void *bhie[13];
-	for (int i = 0; i < 13; i++) {{
-		bhie[i] = hp_alloc(524288, &pa);
-		assert(bhie[i] != NULL && (pa & 0xffffULL) == 0);
+	void *fbc[14];
+	for (int i = 0; i < 14; i++) {{
+		uint64_t seg_sz = (i < 13) ? 524288ULL : 180288ULL;
+		fbc[i] = hp_alloc(seg_sz, &pa);
+		assert(fbc[i] != NULL && (pa & 0xffffULL) == 0);
 	}}
-	for (int i = 0; i < 13; i++) {{
-		hp_free(bhie[i]);
-	}}
-	/* All 13 contiguous 512 KiB BHIe segments coalesce and tail-trim back cleanly! */
 	assert(hp.bad_frees == 0 && hp.fails == 0);
 
-	/* 3. QMI target memory segments (exact v58-wave17b sizes: 7,405,568 + 4,145,152 + 4,096) */
+	/* 3. QMI target memory segments (exact v58-wave21 sizes: 7,405,568 + 4,145,152 + 4,096) */
 	void *qmi0 = hp_alloc(7405568, &pa); assert(qmi0 != NULL && (pa & 0xffffULL) == 0);
 	void *qmi1 = hp_alloc(4145152, &pa); assert(qmi1 != NULL && (pa & 0xffffULL) == 0);
 	void *qmi2 = hp_alloc(4096, &pa);    assert(qmi2 != NULL && (pa & 0xfffULL) == 0);
 
-	/* 4. HAL DP SRNGs (exact v58-wave17b sizes, incl. +7 B HAL_RING_BASE_ALIGN rings!) */
+	/* 4. HAL DP SRNGs (exact v58-wave21 silicon footprint that peaked at 46,539 KiB with 4 KiB SKBs!) */
 	static const uint64_t srng_sz[] = {{
-		290816, 262151, 2097152, 2097152, 1048583, 1048583, 1048583
+		290816, 262151, 2097152, 2097152, 1048583
 	}};
-	void *srngs[7];
-	for (int i = 0; i < 7; i++) {{
-		void *tiny = hp_alloc(4096, &pa); /* interleaved small rings as on real silicon! */
-		assert(tiny != NULL);
+	void *srngs[5], *tinys[5];
+	for (int i = 0; i < 5; i++) {{
+		tinys[i] = hp_alloc(4096, &pa); /* interleaved small rings as on real silicon! */
+		assert(tinys[i] != NULL);
 		srngs[i] = hp_alloc(srng_sz[i], &pa);
 		assert(srngs[i] != NULL && (pa & 0xffffULL) == 0);
 	}}
 
-	/* 5. Test mid-heap freed large extent reuse + 4 KiB SKB tail-carving */
+	/* 5. Test mid-heap freed large extent reuse + Wave-8 20 KiB -> 8x2560 B SKB carving */
 	void *mid_tmp = hp_alloc(524288, &pa);
 	void *pin = hp_alloc(131072, &pa);
 	assert(mid_tmp != NULL && pin != NULL);
-	hp_free(mid_tmp); /* trapped below pin -> MUST be carved by 4 KiB SKBs below! */
+	hp_free(mid_tmp); /* trapped below pin -> MUST be carved by 2.5 KiB SKBs below! */
 
-	/* 6. 3,550 live RX/TX SKB buffers (~2080 B payload -> 4 KiB slabs) */
+	/* 6. 3,550 live RX/TX SKB buffers (exact ath12k_dp_rx.o 2176 + 32 B = 2208 B -> HP_CLASS_SKB2K5 2560 B stride!) */
 	void **skbs = calloc(3550, sizeof(void *));
 	assert(skbs != NULL);
 	for (int i = 0; i < 3550; i++) {{
-		skbs[i] = hakios_dada_wifi_skb_dma_alloc(2080, 16, &pa);
-		assert(skbs[i] != NULL && (pa & 0xfffULL) == 0);
+		skbs[i] = hakios_dada_wifi_skb_dma_alloc(2208, 16, &pa);
+		assert(skbs[i] != NULL && (pa & 63ULL) == 0);
 	}}
 
 	uint32_t peak_kib = (uint32_t)(hp.peak >> 10);
 	uint32_t recl_kib = (uint32_t)(hp.reclaimed_bytes >> 10);
 	assert(hp.fails == 0 && hp.bad_frees == 0);
-	assert(hp.live >= 3570u);
-	assert(peak_kib <= 42000u); /* Down from 63,785 KiB -> saves >21 MiB (>34%)! */
-	assert(recl_kib >= 512u);   /* Proves mid_tmp 512 KiB + gaps reclaimed into 4 KiB SKBs! */
+	assert(hp.live >= 3580u);
+	assert(peak_kib <= 41500u); /* Even WITH 6.84 MiB amss20.bin LIVE: <=40.5 MiB (vs 46,539 KiB w21 & 63,785 KiB w17b)! */
+	assert(recl_kib >= 720u);   /* Proves mid_tmp (512 KiB) + 4K-granularity alignment gaps (>=208 KiB) reclaimed into 2.5 KiB SKBs! */
 
 	/* Cleanup all live allocs and verify zero bad_frees & zero leaks */
 	for (int i = 0; i < 3550; i++) hp_free(skbs[i]);
 	free(skbs);
 	hp_free(pin);
-	for (int i = 0; i < 7; i++) hp_free(srngs[i]);
+	for (int i = 0; i < 5; i++) {{ hp_free(srngs[i]); hp_free(tinys[i]); }}
 	hp_free(qmi0); hp_free(qmi1); hp_free(qmi2);
+	for (int i = 0; i < 14; i++) hp_free(fbc[i]);
 	for (int i = 0; i < 15; i++) hp_free(rddm[i]);
 	hp_free(sink);
-	assert(hp.bad_frees == 0 && hp.fails == 0);
-	printf("REPLAY_DMA peak=%uKiB (vs 63785KiB) reclaimed=%uKiB\\n", peak_kib, recl_kib);
+	assert(hp.live == 0 && hp.bad_frees == 0 && hp.fails == 0);
+	printf("REPLAY_DMA peak=%uKiB (live-fbc vs 46567KiB w21 / 63785KiB w17b) reclaimed=%uKiB\\n", peak_kib, recl_kib);
 
 	free(bigmap);
 	free(arena);
@@ -901,7 +944,7 @@ static void test_pcie_dma_burst_helpers(void) {{
 	assert(wifi_coldboot_floor_ms(true, false) == 12000u);
 	assert(wifi_coldboot_floor_ms(false, true) == 20000u);
 	assert(wifi_coldboot_floor_ms(false, false) == 20000u);
-	assert(wifi_coldboot_mpss_settle_ms(true, 1) == 3000u);
+	assert(wifi_coldboot_mpss_settle_ms(true, 1) == 1500u);
 	assert(wifi_coldboot_mpss_settle_ms(true, 0) == 0u);
 	assert(wifi_coldboot_mpss_settle_ms(true, -1) == 0u);
 	assert(wifi_coldboot_mpss_settle_ms(false, 1) == 0u);
@@ -1003,7 +1046,44 @@ static void test_pcie_dma_burst_helpers(void) {{
 	assert(wifi_stage8_hold_start_ms(10000ULL, 8u, 8u, 1u, 1u, 12000ULL) == 10000ULL);
 	assert(wifi_stage8_hold_start_ms(10000ULL, 8u, 8u, 2u, 1u, 25000ULL) == 25000ULL);
 
-	/* 6. 20,000-iter randomized fuzz over L1SS + cfg + DMA + Wave-2/3/5/6/7 cadence & stage helpers */
+	/* 5f. Wave-8 cold-boot fast poll, link delays, stage-log filter & WMI hex-dump chatter */
+	uint32_t wlo = 0u, whi = 0u, wperst = 0u;
+	wifi_coldboot_link_delays_ms(true, &wlo, &whi, &wperst);
+	assert(wlo == 80u && whi == 80u && wperst == 25u);
+	assert(whi + wperst >= 100u); /* T_PVPERL >= 105 ms (plus ~20 ms PHY init) > 100 ms PCIe 5.0 spec */
+	wifi_coldboot_link_delays_ms(false, &wlo, &whi, &wperst);
+	assert(wlo == 150u && whi == 100u && wperst == 100u);
+
+	assert(wifi_wave8_coldboot_cap_us(2000u, 500u, false, 3u, false, &lw, &capped) == 500u && lw == 0u && capped);
+	assert(wifi_wave8_coldboot_cap_us(2000u, 500u, false, 5u, false, &lw, &capped) == 500u && lw == 0u && capped);
+	assert(wifi_wave8_coldboot_cap_us(2000u, 500u, false, 6u, false, &lw, &capped) == 2000u && lw == 500u && !capped);
+	assert(wifi_wave8_coldboot_cap_us(2000u, 500u, false, 3u, true,  &lw, &capped) == 2000u && lw == 500u && !capped);
+	assert(wifi_wave8_coldboot_cap_us(2000u, 500u, true,  3u, false, &lw, &capped) == 2000u && lw == 500u && !capped);
+	assert(wifi_wave8_coldboot_cap_us(300u,  0u,   false, 3u, false, &lw, &capped) == 300u  && lw == 0u   && !capped);
+
+	assert(wifi_should_log_stage(2u, 0u, 0u, 0u, 0, 0, 0u, 1500u, false) == false);
+	assert(wifi_should_log_stage(5u, 2u, 0u, 0u, 0, 0, 0u, 1500u, false) == false);
+	assert(wifi_should_log_stage(6u, 5u, 1u, 0u, 0, 0, 0u, 1500u, false) == true);
+	assert(wifi_should_log_stage(7u, 6u, 1u, 1u, 0, 0, 0u, 1500u, false) == false);
+	assert(wifi_should_log_stage(8u, 7u, 1u, 1u, 0, 0, 0u, 7500u, false) == true);
+	assert(wifi_should_log_stage(8u, 8u, 2u, 1u, 0, 0, 0u, 7500u, false) == false);
+	assert(wifi_should_log_stage(2u, 0u, 0u, 0u, 0, 0, 0u, 1500u, true)  == true);
+	assert(wifi_should_log_stage(8u, 8u, 2u, 1u, 0, 0, 0u, 7500u, true)  == true);
+	assert(wifi_should_log_stage(5u, 5u, 0u, 0u, -5, 0, 0u, 1500u, false) == true);
+	assert(wifi_should_log_stage(8u, 8u, 1u, 1u, 0, 0, 7499u, 7500u, false) == true);
+
+	assert(wifi_log_is_chatter("0000: 10 00 00 00 01 00 00 00", false) == true);
+	assert(wifi_log_is_chatter("0000: 10 00 00 00 01 00 00 00", true)  == false);
+	assert(wifi_log_is_chatter("boot htc service WMI", false) == true);
+	assert(wifi_log_is_chatter("qmi mem seg 0: 0x0 7405568", false) == true);
+	assert(wifi_log_is_chatter("qmi BDF download 100%", false) == true);
+	assert(wifi_log_is_chatter("mlo hw_link_id 0", false) == true);
+	assert(wifi_log_is_chatter("WMI no.of chan = 41", false) == true);
+	assert(wifi_log_is_chatter("mac ht peer 0", false) == true);
+	assert(wifi_log_is_chatter("vdev install key ev 0", false) == true);
+	assert(wifi_log_is_chatter("BHIe programming for RDDM", false) == false);
+
+	/* 6. 20,000-iter randomized fuzz over L1SS + cfg + DMA + Wave-2/3/5/6/7/8 cadence & stage helpers */
 	for (int i = 0; i < 20000; i++) {{
 		uint32_t raw = (uint32_t)next_u64();
 		int sz = (int)(next_u64() % 10ULL) - 1;
@@ -1080,6 +1160,13 @@ static void test_pcie_dma_burst_helpers(void) {{
 		if (eff_s < 8u) assert(hms == 0ULL);
 		else if (ep_cur != 0u && ep_cur != ep_prev) assert(hms == now);
 		else assert(hms == s8);
+
+		uint32_t w8_lw = 0u;
+		bool w8_cap = false;
+		uint32_t w8 = wifi_wave8_coldboot_cap_us(w6, w6_lw, pc, eff_s, dk, &w8_lw, &w8_cap);
+		assert(w8 <= w6 && w8_lw <= w6_lw);
+		if (dk || pc || eff_s >= 6u) assert(w8 == w6 && w8_lw == w6_lw && !w8_cap);
+		if (!dk && !pc && eff_s < 6u) assert(w8 <= WIFI_COLDBOOT_FAST_POLL_US);
 	}}
 }}
 
@@ -1088,7 +1175,7 @@ int main(void) {{
 	test_wave4_v58_wave17b_dma_replay();
 	test_wave4_apple80211_console_filter();
 	test_pcie_dma_burst_helpers();
-	printf("PASS wifi_heap_pcie_hardening (10k DMA fuzz + tight-arena reclaim + v58-w17b replay + apple80211/6GHz/LQM/epoch + 20k PCIe/Wave2-7 fuzz)\\n");
+	printf("PASS wifi_heap_pcie_hardening (10k DMA fuzz + tight-arena SKB2K5 reclaim + v58-w21 live-fbc replay + apple80211/6GHz/LQM/epoch + 20k PCIe/Wave2-8 fuzz)\\n");
 	return 0;
 }}
 """
@@ -2385,7 +2472,15 @@ def main() -> int:
         )
         c6_spam.write_text(
             "dwifi/ath12k: BHIe programming for RDDM\n"
+            + "".join("dwifi: rails: ldof3 voted 1800 mV (mode 7)\n" for _ in range(72))
             + "".join("apple80211: wifid gets 19 (POWER), value 0, 24 bytes: answered\n" for _ in range(80)),
+            encoding="utf-8",
+            newline="\n",
+        )
+        c6_dwifi_spam = Path(c6d) / "dwifi_spam.log"
+        c6_dwifi_spam.write_text(
+            "dwifi/ath12k: BHIe programming for RDDM\n"
+            + "".join("dwifi: rails: ldof3 voted 1800 mV (mode 7)\n" for _ in range(72)),
             encoding="utf-8",
             newline="\n",
         )
@@ -2395,8 +2490,10 @@ def main() -> int:
             encoding="utf-8",
             newline="\n",
         )
-        run_checked([sys.executable, str(TELEM_PY), "--com6-log", str(c6_ok)])
+        run_checked([sys.executable, str(TELEM_PY), "--com6-log", str(c6_ok), "--max-dwifi-lines", "35"])
         assert subprocess.run([sys.executable, str(TELEM_PY), "--com6-log", str(c6_spam)],
+                              capture_output=True, text=True, check=False).returncode == 1
+        assert subprocess.run([sys.executable, str(TELEM_PY), "--com6-log", str(c6_dwifi_spam), "--max-dwifi-lines", "35"],
                               capture_output=True, text=True, check=False).returncode == 1
         assert subprocess.run([sys.executable, str(TELEM_PY), "--com6-log", str(c6_rddm)],
                               capture_output=True, text=True, check=False).returncode == 1
@@ -2443,10 +2540,12 @@ def main() -> int:
             sys.executable, str(TELEM_PY),
             "--compare", str(base_f), str(cand_ok_f),
             "--compare-com6", str(c6_spam), str(c6_ok),
+            "--max-dwifi-lines", "35",
             "--require-associated", "--require-wave5", "--require-wave6", "--require-wave7",
         ])
         imp_json = json.loads(p_imp.stdout)
         assert imp_json["ok"] is True and imp_json["verdict"] == "IMPROVED", f"unexpected compare verdict: {imp_json}"
+        assert imp_json["com6_compare"]["delta_dwifi_lines"] < 0, f"expected dwifi line reduction: {imp_json}"
 
         p_stb = run_checked([
             sys.executable, str(TELEM_PY),
@@ -2484,9 +2583,9 @@ def main() -> int:
             "--com7", "COM7", "--hot-py", str(mock_hot),
             "--require-associated", "--require-wave5", "--require-wave6", "--require-wave7",
         ])
-    print(f"[6/6] PASS test_wifi_telemetry_verify.py (18+4+8 offline fixtures + Wave-4..7 peak/COM6/compare/COM7-sysctl gates + {len(captured_telem)}x C->Python E2E)")
+    print(f"[6/6] PASS test_wifi_telemetry_verify.py (18+4+9 offline fixtures + Wave-4..8 peak/COM6/dwifi/compare/COM7-sysctl gates + {len(captured_telem)}x C->Python E2E)")
 
-    print(f"=== ALL WAVE-1..7 WCN7860 HARDENING SUITES PASSED ({len(compilers)} compilers x ASan+UBSan+TSan + E2E) ===")
+    print(f"=== ALL WAVE-1..8 WCN7860 HARDENING SUITES PASSED ({len(compilers)} compilers x ASan+UBSan+TSan + E2E) ===")
     return 0
 
 

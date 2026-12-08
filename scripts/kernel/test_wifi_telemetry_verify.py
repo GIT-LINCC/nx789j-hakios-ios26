@@ -466,6 +466,36 @@ _W18_SILICON_LINE = (
 
 _W19_WAVE7_LINE = FIXTURES["healthy-wave7-switch"][0]
 
+_W21_SILICON_LINE = (
+    "stage=8 state=6 freq=5180 rssi=-58 aspm_armed=1 l1ss=1 "
+    "hp_live=3572 hp_peak_kib=46567 hp_oom=0 hp_bad_frees=0 "
+    "hot_resets=1 cycles=0 rddm=0 burst_yields=4 dark_wakes=0 hs_caps=3 "
+    "dark_scan_ms=180000 dark_scan_coal=13 scan_coal=15 ctrl_fast_flush=90 "
+    "rx_pkts=31897 tx_pkts=10862 tx_drop=0 tx_ring_full=4 "
+    "tx_bp_retry=4 tx_bp_ok=4 tx_oom=0 "
+    "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
+    "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+    "boot_ms=16250 ctrl_tx=24 ctrl_tx_drop=0 "
+    "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+    "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0 "
+    "dark_mcast_drop=15 weak_sig=0 weak_holds=214 arp_ndp_rx=78 net_switch=0"
+)
+
+_W22_WAVE8_LINE = (
+    "stage=8 state=6 freq=5180 rssi=-56 aspm_armed=1 l1ss=1 "
+    "hp_live=3572 hp_peak_kib=41242 hp_oom=0 hp_bad_frees=0 "
+    "hot_resets=1 cycles=0 rddm=0 burst_yields=4 dark_wakes=0 hs_caps=3 "
+    "dark_scan_ms=180000 dark_scan_coal=13 scan_coal=15 ctrl_fast_flush=90 "
+    "rx_pkts=31897 tx_pkts=10862 tx_drop=0 tx_ring_full=4 "
+    "tx_bp_retry=4 tx_bp_ok=4 tx_oom=0 "
+    "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
+    "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+    "boot_ms=14200 ctrl_tx=24 ctrl_tx_drop=0 "
+    "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+    "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0 "
+    "dark_mcast_drop=15 weak_sig=0 weak_holds=214 arp_ndp_rx=78 net_switch=0"
+)
+
 COMPARE_FIXTURES: dict[str, tuple[str, str, bool, str, str]] = {
     "compare-w17b-to-w18-real": (
         _W17B_LEGACY_LINE,
@@ -473,6 +503,13 @@ COMPARE_FIXTURES: dict[str, tuple[str, str, bool, str, str]] = {
         True,
         "IMPROVED",
         "Real-silicon v58-wave17b (63785 KiB) -> v58-wave18 (46245 KiB, dark_mcast_drop=11, dark_wakes=0) IMPROVED",
+    ),
+    "compare-w21-to-wave8-improved": (
+        _W21_SILICON_LINE,
+        _W22_WAVE8_LINE,
+        True,
+        "IMPROVED",
+        "Real-silicon v58-wave21 (46567 KiB, boot_ms=16250) -> Wave-8 (41242 KiB, boot_ms=14200) IMPROVED",
     ),
     "compare-w17b-to-w19-improved": (
         _W17B_LEGACY_LINE,
@@ -559,6 +596,7 @@ def extract_stats_line(raw_text: str) -> str:
 def verify_com6_log(
     raw_log: str,
     max_apple80211_lines: int = DEFAULT_MAX_APPLE80211_LINES,
+    max_dwifi_lines: int = 0,
 ) -> dict[str, Any]:
     lines = raw_log.splitlines()
     errors: list[str] = []
@@ -566,6 +604,8 @@ def verify_com6_log(
 
     a8_runtime = 0
     a8_summary = 0
+    dwifi_lines = 0
+    dwifi_ath12k_lines = 0
     dwifi_dma = 0
     benign_bhie_rddm = 0
     rddm_hits = 0
@@ -579,6 +619,10 @@ def verify_com6_log(
                 a8_summary += 1
             else:
                 a8_runtime += 1
+        if "dwifi:" in line:
+            dwifi_lines += 1
+        if "dwifi/ath12k:" in line:
+            dwifi_ath12k_lines += 1
         if "dwifi: dma:" in line:
             dwifi_dma += 1
         if "BHIe programming for RDDM" in line:
@@ -600,6 +644,10 @@ def verify_com6_log(
         errors.append(
             f"Wave-4 apple80211 console spam regression: runtime_lines={a8_runtime} > limit={max_apple80211_lines}"
         )
+    if max_dwifi_lines > 0 and dwifi_lines > max_dwifi_lines:
+        errors.append(
+            f"Wave-8 dwifi console noise regression: dwifi_lines={dwifi_lines} > limit={max_dwifi_lines}"
+        )
     if dwifi_dma > DEFAULT_WARN_DMA_LOG_LINES:
         warnings.append(
             f"dwifi: dma: log lines elevated ({dwifi_dma} > {DEFAULT_WARN_DMA_LOG_LINES}; Wave-4 default is <=4)"
@@ -613,11 +661,14 @@ def verify_com6_log(
             "total_lines": len(lines),
             "apple80211_runtime_lines": a8_runtime,
             "apple80211_summary_lines": a8_summary,
+            "dwifi_lines": dwifi_lines,
+            "dwifi_ath12k_lines": dwifi_ath12k_lines,
             "dwifi_dma_lines": dwifi_dma,
             "benign_bhie_rddm_lines": benign_bhie_rddm,
             "rddm_crash_hits": rddm_hits,
             "wmi_stuck_hits": stuck_hits,
             "max_apple80211_lines": max_apple80211_lines,
+            "max_dwifi_lines": max_dwifi_lines,
         },
         "rddm_samples": rddm_samples,
         "stuck_samples": stuck_samples,
@@ -847,6 +898,7 @@ def compare_wifi_stats(
     baseline_com6: str | None = None,
     candidate_com6: str | None = None,
     max_apple80211_lines: int = DEFAULT_MAX_APPLE80211_LINES,
+    max_dwifi_lines: int = 0,
 ) -> dict[str, Any]:
     base_norm, base_pii = _normalize_compare_input(baseline_raw)
     cand_norm, cand_pii = _normalize_compare_input(candidate_raw)
@@ -954,18 +1006,26 @@ def compare_wifi_stats(
 
     com6_compare: dict[str, Any] | None = None
     if baseline_com6 is not None and candidate_com6 is not None:
-        bc6 = verify_com6_log(baseline_com6, max_apple80211_lines=0)
-        cc6 = verify_com6_log(candidate_com6, max_apple80211_lines=max_apple80211_lines)
+        bc6 = verify_com6_log(baseline_com6, max_apple80211_lines=0, max_dwifi_lines=0)
+        cc6 = verify_com6_log(candidate_com6, max_apple80211_lines=max_apple80211_lines, max_dwifi_lines=max_dwifi_lines)
         b_a8 = bc6["metrics"]["apple80211_runtime_lines"]
         c_a8 = cc6["metrics"]["apple80211_runtime_lines"]
+        b_dw = bc6["metrics"]["dwifi_lines"]
+        c_dw = cc6["metrics"]["dwifi_lines"]
+        b_da = bc6["metrics"]["dwifi_ath12k_lines"]
+        c_da = cc6["metrics"]["dwifi_ath12k_lines"]
         for e in cc6["errors"]:
             regressions.append(f"candidate COM6: {e}")
         if c_a8 < b_a8:
             improvements.append(f"COM6 apple80211 runtime lines reduced: {b_a8} -> {c_a8}")
+        if c_dw < b_dw:
+            improvements.append(f"COM6 dwifi lines reduced: {b_dw} -> {c_dw}")
         com6_compare = {
             "baseline_metrics": bc6["metrics"],
             "candidate_metrics": cc6["metrics"],
             "delta_apple80211_runtime_lines": c_a8 - b_a8,
+            "delta_dwifi_lines": c_dw - b_dw,
+            "delta_dwifi_ath12k_lines": c_da - b_da,
             "delta_dwifi_dma_lines": cc6["metrics"]["dwifi_dma_lines"] - bc6["metrics"]["dwifi_dma_lines"],
         }
 
@@ -1147,6 +1207,12 @@ def main() -> int:
         default=DEFAULT_MAX_APPLE80211_LINES,
         help=f"Max allowed runtime apple80211: lines in --com6-log (default {DEFAULT_MAX_APPLE80211_LINES}; 0 disables)",
     )
+    ap.add_argument(
+        "--max-dwifi-lines",
+        type=int,
+        default=0,
+        help="Optional Wave-8 max allowed dwifi: lines in --com6-log (target <=35; 0 disables)",
+    )
     args = ap.parse_args()
 
     if args.offline_fixture is not None:
@@ -1173,6 +1239,7 @@ def main() -> int:
             baseline_com6=base_c6,
             candidate_com6=cand_c6,
             max_apple80211_lines=args.max_apple80211_lines,
+            max_dwifi_lines=args.max_dwifi_lines,
         )
         print(json.dumps(cmp_res, indent=2, sort_keys=True))
         return 0 if cmp_res["ok"] else 1
@@ -1208,7 +1275,11 @@ def main() -> int:
 
     if args.com6_log is not None:
         com6_text = args.com6_log.read_text(encoding="utf-8", errors="replace")
-        com6_res = verify_com6_log(com6_text, max_apple80211_lines=args.max_apple80211_lines)
+        com6_res = verify_com6_log(
+            com6_text,
+            max_apple80211_lines=args.max_apple80211_lines,
+            max_dwifi_lines=args.max_dwifi_lines,
+        )
         res["com6"] = com6_res
         res["errors"] = list(res["errors"]) + list(com6_res["errors"])
         res["warnings"] = list(res["warnings"]) + list(com6_res["warnings"])

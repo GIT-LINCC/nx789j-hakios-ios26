@@ -30,6 +30,8 @@
 
 #define say(...) redwood_tl("dwifi: " __VA_ARGS__)
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
+int hakios_dada_wifi_verbose(void);
+#define say_v(...) do { if (hakios_dada_wifi_verbose() != 0) say(__VA_ARGS__); } while (0)
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern lck_mtx_t redwood_smmu_lock;
@@ -471,14 +473,22 @@ sleep_clock(void)
 		say("no SPMI channel for PMK8550 GPIO3\n");
 		return;
 	}
-	pmic_gpio_look("the sleep clock's pin before", apid);
+	if (hakios_dada_wifi_verbose() != 0) {
+		pmic_gpio_look("the sleep clock's pin before", apid);
+	}
 	rc = spmi_write8(apid, 0x42, 5);
 	rc = rc ?: spmi_write8(apid, 0x41, 0);
 	rc = rc ?: spmi_write8(apid, 0x44, 2);
 	rc = rc ?: spmi_write8(apid, 0x40, 1);
 	rc = rc ?: spmi_write8(apid, 0x46, 0x80);
-	say("the sleep clock's pin set up: %d\n", rc);
-	pmic_gpio_look("the sleep clock's pin after", apid);
+	if (rc != 0) {
+		say("the sleep clock's pin set up: %d\n", rc);
+	} else {
+		say_v("the sleep clock's pin set up: %d\n", rc);
+	}
+	if (hakios_dada_wifi_verbose() != 0) {
+		pmic_gpio_look("the sleep clock's pin after", apid);
+	}
 }
 
 extern const char *hakios_soc_device(void);
@@ -555,6 +565,8 @@ rails(void)
 	 * same LDO): the shared antenna's switch/front end.
 	 */
 	(void)PE_parse_boot_argn("dadawifi_antshare", &antshare, sizeof(antshare));
+	uint32_t voted_ok = 0u, voted_total = 0u;
+	bool hpm_any = false;
 	for (unsigned i = 0; i < sizeof(r) / sizeof(r[0]); i++) {
 		/* On NX789J, force all 4 WCN7860 SMPS rails (smpd4/smpf5/smpg3/smpi7, including 1.9V PA & 1.3V RF)
 		 * to HPM (mode 7) so sustained 5 GHz 80 MHz VHT large-frame bursts cannot droop any RF/PA rail. */
@@ -567,15 +579,21 @@ rails(void)
 		if (strcmp(r[i].name, "ldok6") == 0 && !more && !antshare) {
 			continue;
 		}
+		if (force_hpm) {
+			hpm_any = true;
+		}
+		voted_total++;
 		if (strcmp(r[i].name, "ldok6") == 0) {
-			say("rails: the antenna share LDO K6 on (%s)\n", antshare ? "dadawifi_antshare" : "dadawifi_rails");
+			say_v("rails: the antenna share LDO K6 on (%s)\n", antshare ? "dadawifi_antshare" : "dadawifi_rails");
 		}
 		if (!hakios_rpmh_regulator(r[i].name, mv, true, mode)) {
 			say("rails: %s not voted\n", r[i].name);
 		} else {
-			say("rails: %s voted %u mV (mode %u)\n", r[i].name, mv, mode);
+			voted_ok++;
+			say_v("rails: %s voted %u mV (mode %u)\n", r[i].name, mv, mode);
 		}
 	}
+	say("rails: %u/%u voted (hpm=%u antshare=%u)\n", voted_ok, voted_total, hpm_any ? 1u : 0u, antshare ? 1u : 0u);
 	/*
 	 * AOP's WLAN PDC (cnss_aop_pdc_reconfig; DT qcom,pdc_init_table + qcom,vreg_pdc_map).
 	 * Note: dadawifi_pdc=2 sent Xiaomi 15's fused OL CPR values (s5f upval: 814 < dwnval: 876, s4d upval: 822 < 876 DT min),
@@ -664,7 +682,7 @@ coex_idle(void)
 	pin(151, 1u << 9, 1);
 	pin(148, 3u, -1);
 	pin(150, 3u, -1);
-	say("coex UARTs idle: tx gpio149/151 high, rx gpio148/150 pulled up\n");
+	say_v("coex UARTs idle: tx gpio149/151 high, rx gpio148/150 pulled up\n");
 }
 
 static void
@@ -695,6 +713,69 @@ static vm_offset_t ep_dbi, ep_conf, ep_mhi; /* root port DBI, endpoint config sp
 static uint64_t ep_bar_pa, ep_bar_size;
 static uint16_t ep_msi_cap;
 static volatile uint32_t wifi_link_ready;
+
+/* ---- Pure Wave-8 cold-boot fast poll, link delays & stage-log filter (host-testable, FP_ARITH=0) */
+#define WIFI_COLDBOOT_MPSS_POLL_MS       50u    /* 50 ms poll on hakios_mpss_state (was 200 ms -> -75..150 ms avg) */
+#define WIFI_COLDBOOT_NX_WLAN_LO_MS      80u    /* 1.6x upstream cnss2/pwrseq-qcom-wcn 50 ms reset low pulse */
+#define WIFI_COLDBOOT_NX_WLAN_HI_MS      80u    /* 1.6x upstream cnss2/pwrseq-qcom-wcn 50 ms post-high settle */
+#define WIFI_COLDBOOT_NX_PERST_POST_MS   25u    /* +80 ms WLAN_EN high + ~20 ms PHY init => T_PVPERL >= 125 ms > 100 ms spec */
+#define WIFI_COLDBOOT_LEGACY_WLAN_LO_MS  150u
+#define WIFI_COLDBOOT_LEGACY_WLAN_HI_MS  100u
+#define WIFI_COLDBOOT_LEGACY_PERST_MS    100u
+#define WIFI_COLDBOOT_FAST_POLL_US       500u   /* 4x faster QMI/BDF/HTC/WMI/41-ch-scan turnaround during stage < 6 */
+
+static inline void
+wifi_coldboot_link_delays_ms(bool is_nx789j, uint32_t *wlan_lo_ms, uint32_t *wlan_hi_ms, uint32_t *perst_ms)
+{
+	if (wlan_lo_ms != NULL) {
+		*wlan_lo_ms = is_nx789j ? WIFI_COLDBOOT_NX_WLAN_LO_MS : WIFI_COLDBOOT_LEGACY_WLAN_LO_MS;
+	}
+	if (wlan_hi_ms != NULL) {
+		*wlan_hi_ms = is_nx789j ? WIFI_COLDBOOT_NX_WLAN_HI_MS : WIFI_COLDBOOT_LEGACY_WLAN_HI_MS;
+	}
+	if (perst_ms != NULL) {
+		*perst_ms = is_nx789j ? WIFI_COLDBOOT_NX_PERST_POST_MS : WIFI_COLDBOOT_LEGACY_PERST_MS;
+	}
+}
+
+static inline uint32_t
+wifi_wave8_coldboot_cap_us(uint32_t sleep_us, uint32_t leeway_us, bool poll_custom,
+    uint32_t stage, bool dark, uint32_t *leeway_out, bool *capped_out)
+{
+	uint32_t out_us = sleep_us;
+	uint32_t out_lw = leeway_us;
+	bool capped = false;
+
+	if (!poll_custom && !dark && stage < 6u && out_us > WIFI_COLDBOOT_FAST_POLL_US) {
+		out_us = WIFI_COLDBOOT_FAST_POLL_US;
+		out_lw = 0u;
+		capped = true;
+	}
+	if (leeway_out != NULL) {
+		*leeway_out = out_lw;
+	}
+	if (capped_out != NULL) {
+		*capped_out = capped;
+	}
+	return out_us;
+}
+
+static inline bool
+wifi_should_log_stage(uint32_t stage, uint32_t stage_was, uint32_t scans, uint32_t scans_was,
+    int last_err, int err_was, uint32_t quiet, uint32_t log_iv, bool verbose)
+{
+	if (last_err != 0 || last_err != err_was) {
+		return true;    /* Always log any error state or transition */
+	}
+	if (log_iv != 0u && (quiet % log_iv) == (log_iv - 1u)) {
+		return true;    /* Periodic steady-state heartbeat preserved */
+	}
+	if (verbose) {
+		return stage != stage_was || scans != scans_was;
+	}
+	return stage != stage_was && (stage == 6u || stage >= 8u);
+}
+/* ---- End pure Wave-8 cold-boot fast poll, link delays & stage-log filter ----------------------- */
 
 static void
 link_up(void)
@@ -747,23 +828,36 @@ link_up(void)
 		(void)PE_parse_boot_argn("dadawifi_icc", &icc, sizeof(icc));
 		if (icc != 0) {
 			bw = 1u << 30 | 1u << 29 | (icc & 0x3fff) << 14 | (icc & 0x3fff);
-			say("the chip's path to memory: SN4 %s (%#x), SH1 %s, ACV %s, SH0 %s, MC0 %s\n",
-			    hakios_rpmh_write("SN4", bw) ? "voted" : "NOT VOTED", bw, hakios_rpmh_write("SH1", on) ? "on" : "NOT ON",
-			    hakios_rpmh_write("ACV", on) ? "on" : "NOT ON", hakios_rpmh_write("SH0", bw) ? "voted" : "NOT VOTED",
-			    hakios_rpmh_write("MC0", bw) ? "voted" : "NOT VOTED");
+			bool sn4_ok = hakios_rpmh_write("SN4", bw);
+			bool sh1_ok = hakios_rpmh_write("SH1", on);
+			bool acv_ok = hakios_rpmh_write("ACV", on);
+			bool sh0_ok = hakios_rpmh_write("SH0", bw);
+			bool mc0_ok = hakios_rpmh_write("MC0", bw);
+			if (!sn4_ok || !sh1_ok || !acv_ok || !sh0_ok || !mc0_ok) {
+				say("the chip's path to memory: SN4 %s (%#x), SH1 %s, ACV %s, SH0 %s, MC0 %s\n",
+				    sn4_ok ? "voted" : "NOT VOTED", bw, sh1_ok ? "on" : "NOT ON",
+				    acv_ok ? "on" : "NOT ON", sh0_ok ? "voted" : "NOT VOTED",
+				    mc0_ok ? "voted" : "NOT VOTED");
+			} else {
+				say_v("the chip's path to memory: SN4 voted (%#x), SH1 on, ACV on, SH0 voted, MC0 voted\n", bw);
+			}
 		}
 	}
 	ms(5);
+	uint32_t wlan_lo_ms = 150u, wlan_hi_ms = 100u, perst_post_ms = 100u;
+	wifi_coldboot_link_delays_ms(is_nx789j_board(), &wlan_lo_ms, &wlan_hi_ms, &perst_post_ms);
 	/* PERST# held low, CLKREQ# to its function, the chip restarted: WLAN_EN low, then high (cnss: 50 ms and more) */
 	pin(PIN_PERST, 1u | 1u << 9, 0);
 	pin(PIN_CLKREQ, 3u | 1u << 2, -1);
 	coex_idle();
 	sw_ctrl();
 	pin(PIN_WLAN_EN, 1u | 7u << 6 | 1u << 9, 0);
-	ms(150);
+	ms(wlan_lo_ms);
 	pin(PIN_WLAN_EN, 1u | 7u << 6 | 1u << 9, 1);
-	ms(100);
-	look("WLAN_EN up");
+	ms(wlan_hi_ms);
+	if (hakios_dada_wifi_verbose() != 0) {
+		look("WLAN_EN up");
+	}
 
 	/* the two power domains (votable: a set collapse bit keeps them down) */
 	wr(gcc + GCC_COLLAPSE, rd(gcc + GCC_COLLAPSE) & ~(1u << 0 | 1u << 2));
@@ -810,9 +904,11 @@ link_up(void)
 	}
 	wr(clkref + 8, rd(clkref + 8) | 1);
 	us(200);
-	say("the PCIe 0 reference clock's switch (TCSR): %#x\n", rd(clkref + 8));
+	say_v("the PCIe 0 reference clock's switch (TCSR): %#x\n", rd(clkref + 8));
 	off = branches_off();
-	look("clocks voted");
+	if ((off & NEEDED) != 0 || hakios_dada_wifi_verbose() != 0) {
+		look("clocks voted");
+	}
 	if (off & NEEDED) {
 		return;         /* the controller's registers would stall the bus */
 	}
@@ -880,12 +976,14 @@ link_up(void)
 	wr(phy + 0x444, 3);
 	us(1000);
 	t = wait_clear(phy + PHY_STATUS, PHY_STATUS_BIT, 200);
-	say("the PHY %s: status %#x, pipe clock %s\n", t ? "is ready" : "IS NOT READY", rd(phy + PHY_STATUS),
-	    (rd(gcc + 0x6b054) & (1u << 31)) ? "off" : "running");
 	if (!t) {
+		say("the PHY IS NOT READY: status %#x, pipe clock %s\n", rd(phy + PHY_STATUS),
+		    (rd(gcc + 0x6b054) & (1u << 31)) ? "off" : "running");
 		return;
 	}
-	say("the root port: %#x\n", rd(dbi));
+	say_v("the PHY is ready: status %#x, pipe clock %s\n", rd(phy + PHY_STATUS),
+	    (rd(gcc + 0x6b054) & (1u << 31)) ? "off" : "running");
+	say_v("the root port: %#x\n", rd(dbi));
 	wr(dbi + DBI_BUS_NUMBERS, 0x00010100);
 	wr(dbi + DBI_COMMAND, rd(dbi + DBI_COMMAND) | 6);
 	/*
@@ -903,12 +1001,12 @@ link_up(void)
 			wr(dbi + DBI_LINK_CONTROL2, (rd(dbi + DBI_LINK_CONTROL2) & ~0xfu) | gen);
 			wr(dbi + DBI_MISC_CONTROL_1, rd(dbi + DBI_MISC_CONTROL_1) & ~1u);
 		}
-		say("the link's top speed: %u (0: the hardware's; link capabilities %#x, control 2 %#x)\n", gen, rd(dbi + DBI_LINK_CAP),
+		say_v("the link's top speed: %u (0: the hardware's; link capabilities %#x, control 2 %#x)\n", gen, rd(dbi + DBI_LINK_CAP),
 		    rd(dbi + DBI_LINK_CONTROL2));
 	}
 
-	/* PERST# low for 100 ms, then high; the LTSSM */
-	ms(100);
+	/* PERST# low hold (cumulative T_PVPERL >= 125 ms > 100 ms PCIe 5.0 spec on NX789J), then high; the LTSSM */
+	ms(perst_post_ms);
 	pin(PIN_PERST, 1u | 1u << 9, 1);
 	us(1000);
 	wr(parf + PARF_LTSSM, rd(parf + PARF_LTSSM) | 1u << 8);
@@ -932,13 +1030,13 @@ link_up(void)
 	 * default bypass the controller tags the chip's DMA with a stream nobody let through, and the chip's first write
 	 * after its boot loader started (its first MSI) took the whole SoC down a second later (runs wifi3..wifi11).
 	 */
-	say("BDF-to-SID: config %#x before\n", rd(parf + 0x2c00));
+	say_v("BDF-to-SID: config %#x before\n", rd(parf + 0x2c00));
 	for (uint32_t i = 0; i < 256; i++) {
 		wr(parf + 0x2000 + 4 * i, 0);
 	}
 	wr(parf + 0x2c00, rd(parf + 0x2c00) & ~1u);
 	wr(parf + 0x2000 + 4 * 0x15, 0x100u << 16 | 1u << 8);
-	say("BDF-to-SID: config %#x, slot 0x15 %#x\n", rd(parf + 0x2c00), rd(parf + 0x2000 + 4 * 0x15));
+	say_v("BDF-to-SID: config %#x, slot 0x15 %#x\n", rd(parf + 0x2c00), rd(parf + 0x2000 + 4 * 0x15));
 	/* iATU region 0 (unrolled at the ATU base): the config window to type 0 accesses of bus 1 */
 	if (cached_atu == 0) {
 		cached_atu = ml_io_map(ATU_PHYS, 0x1000);
@@ -985,7 +1083,7 @@ link_up(void)
 				wr(dbi + DBI_LINK_CONTROL, rd(dbi + DBI_LINK_CONTROL) | 3u);
 				wr(conf + 0x80, rd(conf + 0x80) | 3u);
 			}
-			say("LTR/L1SS as Android (dadawifi_ltr=%u, th=%#x): root port devctl2 %#x l1ss %#x lnkctl %#x; endpoint devctl2 %#x "
+			say_v("LTR/L1SS as Android (dadawifi_ltr=%u, th=%#x): root port devctl2 %#x l1ss %#x lnkctl %#x; endpoint devctl2 %#x "
 			    "l1ss %#x lnkctl %#x\n", ltr, th, rd(dbi + 0x98), rd(dbi + 0x184), rd(dbi + DBI_LINK_CONTROL), rd(conf + 0x98),
 			    rd(conf + 0x204), rd(conf + 0x80));
 		}
@@ -1005,8 +1103,9 @@ link_up(void)
 		mask = (uint64_t)rd(conf + 0x14) << 32 | (rd(conf + 0x10) & ~0xfu);
 		size = ~mask + 1;
 		bar = (0x40300000ull + size - 1) & ~(size - 1);
-		say("BAR0 wants %#llx bytes: at %#llx\n", size, bar);
+		say_v("BAR0 wants %#llx bytes: at %#llx\n", size, bar);
 		if (size == 0 || size > 0x2000000 || bar + size > 0x40300000ull + 0x3d00000ull) {
+			say("BAR0 invalid size %#llx at %#llx\n", size, bar);
 			return;
 		}
 		wr(conf + 0x10, (uint32_t)bar | 4);
@@ -1038,10 +1137,10 @@ link_up(void)
 		ep_bar_size = size > 0x100000 ? 0x100000 : size;
 		__atomic_store_n(&wifi_link_ready, 1u, __ATOMIC_RELEASE);
 		bhi = rd(mhi + 0x28);
-		say("MHI: REGLEN %#x, version %#x, config %#x, BHI at %#x, BHIe at %#x, control %#x, status %#x\n", rd(mhi + 0),
+		say_v("MHI: REGLEN %#x, version %#x, config %#x, BHI at %#x, BHIe at %#x, control %#x, status %#x\n", rd(mhi + 0),
 		    rd(mhi + 8), rd(mhi + 0x10), bhi, rd(mhi + 0x2c), rd(mhi + 0x38), rd(mhi + 0x48));
 		if (bhi != 0 && bhi < 0x100000 - 0x40) {
-			say("BHI: version %#x / %#x, execution environment %u, status %#x, error %#x\n", rd(mhi + bhi), rd(mhi + bhi + 4),
+			say_v("BHI: version %#x / %#x, execution environment %u, status %#x, error %#x\n", rd(mhi + bhi), rd(mhi + bhi + 4),
 			    rd(mhi + bhi + 0x28), rd(mhi + bhi + 0x2c), rd(mhi + bhi + 0x30));
 		}
 	}
@@ -1091,7 +1190,7 @@ smmu_pass(uint16_t stream)
 		}
 		if (((smr ^ stream) & 0x7fff & ~mask) == 0) {
 			uint32_t s2cr = rd(smmu + 0xc00 + 4 * i);
-			say("fw: stream %#x is matched already (%u: %#x -> %#x)\n", stream, i, smr, s2cr);
+			say_v("fw: stream %#x is matched already (%u: %#x -> %#x)\n", stream, i, smr, s2cr);
 			ok = ((s2cr >> 16) & 3) == 1 ||
 			     ((s2cr & 0xff) == bank && !(rd(smmu + cb) & 1));
 			goto out_unlock;
@@ -1107,7 +1206,7 @@ smmu_pass(uint16_t stream)
 	}
 	wr(smmu + 0xc00 + 4 * slot, bank);
 	wr(smmu + 0x800 + 4 * slot, (1u << 31) | stream);
-	say("fw: stream %#x passes through: match %u, bank %u\n", stream, slot, bank);
+	say_v("fw: stream %#x passes through: match %u, bank %u\n", stream, slot, bank);
 	ok = (rd(smmu + 0x800 + 4 * slot) == ((1u << 31) | stream));
 
 out_unlock:
@@ -2872,6 +2971,18 @@ static struct {
 #define HP_MAX_EXTENTS    127u
 #define HP_MAX_FREE_EXT   64u
 #define HP_TAG_FREED_EXT  0x7fu
+/* Wave-8 compact 2.5 KiB SKB DMA slab (2496 B usable + 64 B header/align = 2560 B exact stride;
+ * 8 x 2560 B = 20 KiB = 5 x 4 KiB pages with 0 B waste; cuts 3550 RX SKBs by 5.2 MiB vs 4 KiB slabs!). */
+#define HP_CLASS_SKB2K5   17u
+#define HP_SKB2K5_BLOCK   2496ULL
+#define HP_SKB2K5_STRIDE  2560ULL
+#define HP_SKB2K5_CHUNK   20480ULL
+
+static inline bool
+hp_is_skb2k5_bytes(uint64_t n)
+{
+	return n > 2048ULL && n <= HP_SKB2K5_BLOCK;
+}
 
 static unsigned
 hp_class(uint64_t n)
@@ -2952,7 +3063,10 @@ hp_alloc_large(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 		__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
 		return NULL;
 	}
-	need = (bytes + (HP_LARGE_ALIGN - 1ULL)) & ~(HP_LARGE_ALIGN - 1ULL);
+	/* Align start PA to 64 KiB (HP_LARGE_ALIGN) while rounding extent size to 4 KiB pages so
+	 * trailing 4..60 KiB alignment gaps (e.g. +7 B SRNGs, 180 KiB amss20 tail) are donated to
+	 * hp.free_ext and reclaimed by compact 2.5 KiB SKBs / 4 KiB rings instead of pinned dead. */
+	need = (bytes + 4095ULL) & ~4095ULL;
 	if (need == 0ULL || need > hp.size) {
 		__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
 		return NULL;
@@ -3146,11 +3260,73 @@ hp_reclaim_small_from_free_ext(unsigned c, uint64_t block, uint64_t *off_out)
 	return !first;
 }
 
+static bool
+hp_reclaim_skb2k5_from_free_ext(uint64_t *off_out)
+{
+	int best = -1;
+	uint32_t best_len = 0xffffffffu;
+
+	if (hp.n_free_ext == 0u || hp.big == NULL) {
+		return false;
+	}
+	/* Prefer an exact 20 KiB (5-page -> 8 x 2560 B, 100% packing efficiency) tail slice. */
+	for (uint32_t i = 0u; i < hp.n_free_ext; i++) {
+		if ((uint64_t)hp.free_ext[i].bytes >= HP_SKB2K5_CHUNK && hp.free_ext[i].bytes < best_len) {
+			best = (int)i;
+			best_len = hp.free_ext[i].bytes;
+		}
+	}
+	if (best >= 0) {
+		uint32_t bi = (uint32_t)best;
+		uint32_t orig_off = hp.free_ext[bi].off;
+		uint32_t orig_len = hp.free_ext[bi].bytes;
+		uint32_t chunk_off = orig_off + orig_len - (uint32_t)HP_SKB2K5_CHUNK;
+		uint32_t pre_len = orig_len - (uint32_t)HP_SKB2K5_CHUNK;
+		uint64_t blk = HP_SKB2K5_BLOCK;
+
+		hp.free_ext_bytes -= (uint64_t)orig_len;
+		for (uint32_t k = bi; k + 1u < hp.n_free_ext; k++) {
+			hp.free_ext[k] = hp.free_ext[k + 1u];
+		}
+		hp.n_free_ext--;
+		if (pre_len != 0u) {
+			hp_free_ext_insert(orig_off, pre_len);
+		}
+		for (uint32_t p = 0u; p < 5u; p++) {
+			hp.big[(chunk_off >> 12) + p] = 0u;
+		}
+		for (uint32_t k = 0u; k < 8u; k++) {
+			uint64_t cur = (uint64_t)chunk_off + 64ULL + (uint64_t)k * HP_SKB2K5_STRIDE;
+			memcpy((void *)(hp.base_va + cur - 8ULL), &blk, 8);
+			if (k == 0u) {
+				*off_out = cur;
+			} else {
+				memcpy((void *)(hp.base_va + cur), &hp.free_off[HP_CLASS_SKB2K5], 4);
+				hp.free_off[HP_CLASS_SKB2K5] = (uint32_t)cur + 1u;
+			}
+		}
+		__atomic_fetch_add(&hp.reclaimed_bytes, HP_SKB2K5_CHUNK, __ATOMIC_RELAXED);
+		return true;
+	}
+	/* Fallback: carve a single 4 KiB page for 1 x 2560 B slot from smaller alignment gaps. */
+	uint64_t pg_off = 0ULL;
+	if (hp_carve_from_free_ext(12u, 4096ULL, &pg_off)) {
+		uint64_t blk = HP_SKB2K5_BLOCK;
+		uint64_t cur = pg_off + 64ULL;
+		hp.big[pg_off >> 12] = 0u;
+		memcpy((void *)(hp.base_va + cur - 8ULL), &blk, 8);
+		*off_out = cur;
+		return true;
+	}
+	return false;
+}
+
 static void *
-hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
+hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out, bool allow_skb2k5)
 {
 	unsigned c;
 	uint64_t block, off = 0ULL;
+	bool is_skb2k5;
 
 	if (hp.base_va == 0 || hp.size == 0 || bytes > (1ull << 31) || bytes > hp.size) {
 		__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
@@ -3159,8 +3335,14 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 	if (bytes > HP_LARGE_THRESH) {
 		return hp_alloc_large(bytes, pa, block_out);
 	}
-	c = hp_class(bytes);
-	block = 1ull << c;
+	is_skb2k5 = allow_skb2k5 && hp_is_skb2k5_bytes(bytes);
+	if (is_skb2k5) {
+		c = HP_CLASS_SKB2K5;
+		block = HP_SKB2K5_BLOCK;
+	} else {
+		c = hp_class(bytes);
+		block = 1ull << c;
+	}
 	if (block > hp.size) {
 		__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
 		return NULL;
@@ -3178,17 +3360,22 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 			from_free = true;
 		}
 	}
-	/* Wave-4/5: lazily tail-carve naturally aligned 4..64 KiB slabs from smallest freed large extent. */
-	if (!from_free && c >= 12u && c <= 16u && hp_carve_from_free_ext(c, block, &off)) {
+	/* Wave-4/5/8: lazily carve compact 2.5 KiB SKBs or 4..64 KiB slabs from freed large extents / gaps. */
+	if (!from_free && is_skb2k5 && hp_reclaim_skb2k5_from_free_ext(&off)) {
+		from_free = true;
+	} else if (!from_free && !is_skb2k5 && c >= 12u && c <= 16u && hp_carve_from_free_ext(c, block, &off)) {
 		from_free = true;
 	}
 	if (!from_free) {
 		/* aligned as Linux's dma_alloc_coherent is (pages of the block's own order): a block of 4..64 KB to its
-		 * own size, a smaller one to 64 bytes. MHI hands the chip these addresses as they are -- the firmware's
-		 * segments, the BHIe vector table, the rings -- and with 8-byte alignment (the length used to sit right
-		 * before a 64-byte boundary) the chip's first DMA after BHI took the whole phone down (runs wifi7..9). */
-		uint64_t align = block >= 4096 ? block : 64;
-		uint64_t head = block >= 4096 ? 0 : 8;
+		 * own size, a smaller one (incl. 2.5 KiB SKB slabs) to 64 bytes. MHI hands the chip these addresses as
+		 * they are -- the firmware's segments, the BHIe vector table, the rings -- and with 8-byte alignment
+		 * (the length used to sit right before a 64-byte boundary) the chip's first DMA after BHI took the whole
+		 * phone down (runs wifi7..9). */
+		bool is_page_pow2 = !is_skb2k5 && block >= 4096ULL;
+		uint64_t align = is_page_pow2 ? block : 64ULL;
+		uint64_t head = is_page_pow2 ? 0ULL : 8ULL;
+		uint64_t prev_used = hp.used;
 		uint64_t raw_pa, pa_off;
 
 		if (hp.used > hp.size || hp.base_pa + hp.used < hp.base_pa) {
@@ -3202,9 +3389,9 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 		}
 		pa_off = (raw_pa + align - 1) & ~(align - 1);   /* aligned in BUS addresses */
 		off = pa_off - hp.base_pa;
-		if (off > hp.size || block > hp.size - off || (block >= 4096 && hp.big == NULL)) {
+		if (off > hp.size || block > hp.size - off || (is_page_pow2 && hp.big == NULL)) {
 			/* Wave-5 OOM-avoidance fallback: slice a freed extent page for <=2 KiB TX/RX burst slabs. */
-			if (c < 12u && hp_reclaim_small_from_free_ext(c, block, &off)) {
+			if (!is_skb2k5 && c < 12u && hp_reclaim_small_from_free_ext(c, block, &off)) {
 				from_free = true;
 			} else {
 				__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
@@ -3212,17 +3399,28 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 			}
 		}
 		if (!from_free) {
-			if (block >= 4096) {
+			if (is_page_pow2) {
 				hp.big[off >> 12] = (uint8_t)c;
 			} else {
-				if ((off & 0xfffu) == 0u && hp.big != NULL) {
-					hp.big[off >> 12] = 0u; /* clear any tail-trimmed extent tombstone */
+				if (hp.big != NULL) {
+					uint64_t p0 = off >> 12;
+					uint64_t p1 = (off + block - 1ULL) >> 12;
+					hp.big[p0] = 0u;
+					if (p1 != p0) {
+						hp.big[p1] = 0u;
+					}
 				}
 				memcpy((void *)(hp.base_va + off - 8), &block, 8); /* the eight bytes before hold the length */
 			}
 			hp.used = off + block;
 			if (hp.used > __atomic_load_n(&hp.peak, __ATOMIC_RELAXED)) {
 				__atomic_store_n(&hp.peak, hp.used, __ATOMIC_RELAXED);
+			}
+			if (is_page_pow2) {
+				uint64_t gap_start = (prev_used + 4095ULL) & ~4095ULL;
+				if (gap_start < off && off - gap_start >= 4096ULL) {
+					hp_free_ext_insert((uint32_t)gap_start, (uint32_t)(off - gap_start));
+				}
 			}
 		}
 	}
@@ -3240,7 +3438,7 @@ static void *
 hp_alloc(uint64_t bytes, uint64_t *pa)
 {
 	uint64_t block = 0;
-	void *p = hp_alloc_raw(bytes, pa, &block);
+	void *p = hp_alloc_raw(bytes, pa, &block, false);
 
 	if (p != NULL) {
 		bzero(p, (size_t)block);        /* full zero for all DMA rings, REO queues, and descriptors */
@@ -3270,7 +3468,7 @@ hakios_dada_wifi_skb_dma_alloc(size_t payload_sz, size_t shared_info_sz, uint64_
 		return NULL;
 	}
 	total = (uint64_t)payload_sz + (uint64_t)shared_info_sz + 64ULL;
-	p = (uint8_t *)hp_alloc_raw(total, bus, &block);
+	p = (uint8_t *)hp_alloc_raw(total, bus, &block, true);
 
 	if (p == NULL) {
 		return NULL;
@@ -3356,11 +3554,13 @@ hp_free(void *p)
 			return;
 		}
 		memcpy(&block, (void *)(hp.base_va + off - 8), 8);
-		if (block < 64u || block > 2048u || (block & (block - 1u)) != 0 || block > hp.size - off) {
+		bool valid_small = (block >= 64u && block <= 2048u && (block & (block - 1u)) == 0) ||
+		    block == HP_SKB2K5_BLOCK;
+		if (!valid_small || block > hp.size - off) {
 			__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
 			return;
 		}
-		c = hp_class(block);
+		c = (block == HP_SKB2K5_BLOCK) ? HP_CLASS_SKB2K5 : hp_class(block);
 	}
 	if (hp.free_off[c] == (uint32_t)off + 1u) {
 		__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
@@ -3631,11 +3831,23 @@ wifi_log_is_chatter(const char *line, bool verbose)
 		"WMI pdev set param", "mgmt tx compl ev",
 		/* Wave-4: suppress remaining regulatory table, IRQ group, devmem, FILS & QMI req chatter under !verbose. */
 		") (FLAGS ", "Unknown eventid:", "devmem [",
-		"set FILS discovery interval", "qmi req mem_seg["
+		"set FILS discovery interval", "qmi req mem_seg[",
+		/* Wave-8: suppress WMI TLV hex dumps & routine cold-boot HTC/BDF/MLO/peer echo under !verbose. */
+		"boot htc service", "boot using board name", "boot firmware request",
+		"qmi mem seg ", "qmi bdf_type ", "qmi BDF download",
+		"mlo hw_link_id", "WMI no.of chan =", "WMI vdev 0 peer ",
+		"mac handle link ", "mac ht peer ", "mac vht peer ", "mac peer ",
+		"vdev install key ev "
 	};
 
-	if (!verbose && (line[0] == '\0' || (strncmp(line, "irq:", 4) == 0 && has(line, " group:")))) {
-		return true;
+	if (!verbose) {
+		if (line[0] == '\0' || (strncmp(line, "irq:", 4) == 0 && has(line, " group:"))) {
+			return true;
+		}
+		/* Suppress WMI/HTC hex-dump lines ("0000: ...", "0010: ...", etc.) under !verbose. */
+		if (line[0] == '0' && line[1] == '0' && line[4] == ':' && line[5] == ' ') {
+			return true;
+		}
 	}
 	for (size_t k = 0; k < sizeof(always_chatter) / sizeof(always_chatter[0]); k++) {
 		if (has(line, always_chatter[k])) {
@@ -3985,7 +4197,7 @@ plat_fw_get(const char *name, const uint8_t **data, size_t *size)
 			/* Xiaomi 15 (dada) board data */
 			file = "bd_o3.elf";
 		}
-		say("fw: board data %s\n", file);
+		say_v("fw: board data %s\n", file);
 	} else if (strcmp(base, "qdss_trace_config.cfg") == 0) {
 		file = "qdss_trace_config_v2.cfg";      /* cnss2: "peach/qdss_trace_config_v2.cfg" */
 	} else if (strcmp(base, "regdb.bin") == 0) {
@@ -4011,7 +4223,7 @@ plat_fw_get(const char *name, const uint8_t **data, size_t *size)
 		say("fw: no /redwood/fw/%s (for %s)\n", file, base);
 		return 2;
 	}
-	say("fw: %s (for %s): %u bytes at %p\n", file, base, n, buf);
+	say_v("fw: %s (for %s): %u bytes at %p\n", file, base, n, buf);
 	if (hakios_dada_wifi_verbose() != 0) {
 		link_state("the firmware file");
 	}
@@ -4125,7 +4337,7 @@ hakios_dada_wifi_skip_nss(void)
 	if (skip == 0xffffffffu) {
 		skip = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_NONSS, 0u);
 		(void)PE_parse_boot_argn("dadawifi_nonss", &skip, sizeof(skip));
-		say("ath12k: the post-create NSS set_param is %s (dadawifi_nonss)\n", skip ? "SKIPPED" : "sent");
+		say_v("ath12k: the post-create NSS set_param is %s (dadawifi_nonss)\n", skip ? "SKIPPED" : "sent");
 	}
 	return skip != 0;
 }
@@ -4139,7 +4351,7 @@ hakios_dada_wifi_idle_ps(void)
 	uint32_t no = 0;
 
 	(void)PE_parse_boot_argn("dadawifi_noidleps", &no, sizeof(no));
-	say("ath12k: idle power save is %s (dadawifi_noidleps)\n", no ? "NOT enabled" : "enabled");
+	say_v("ath12k: idle power save is %s (dadawifi_noidleps)\n", no ? "NOT enabled" : "enabled");
 	return no == 0;
 }
 
@@ -4155,7 +4367,7 @@ hakios_dada_wifi_sta_ps(void)
 	if (ms_val == 0xffffffffu) {
 		ms_val = 200;
 		(void)PE_parse_boot_argn("dadawifi_staps", &ms_val, sizeof(ms_val));
-		say("ath12k: STA power save timeout %u ms (dadawifi_staps)\n", ms_val);
+		say_v("ath12k: STA power save timeout %u ms (dadawifi_staps)\n", ms_val);
 	}
 	return (int)ms_val;
 }
@@ -4169,7 +4381,7 @@ hakios_dada_wifi_hw_mode(void)
 	uint32_t m = 1;
 
 	(void)PE_parse_boot_argn("dadawifi_hwmode", &m, sizeof(m));
-	say("ath12k: hw mode %u sent (dadawifi_hwmode; 255 = none)\n", m);
+	say_v("ath12k: hw mode %u sent (dadawifi_hwmode; 255 = none)\n", m);
 	return m == 255 ? -1 : (int)m;
 }
 
@@ -4188,7 +4400,7 @@ hakios_dada_wifi_sar(void)
 
 		(void)PE_parse_boot_argn("dadawifi_sar", &v, sizeof(v));
 		cached = (int32_t)v;
-		say("ath12k: SAR TX power limit %u sent (dadawifi_sar; 0 = none)\n", v);
+		say_v("ath12k: SAR TX power limit %u sent (dadawifi_sar; 0 = none)\n", v);
 	}
 	return (int)cached;
 }
@@ -4209,7 +4421,7 @@ hakios_dada_wifi_max_bw(void)
 			bw = 80u;
 		}
 		cached = (int32_t)bw;
-		say("ath12k: max STA channel bandwidth %u MHz (dadawifi_maxbw)\n", bw);
+		say_v("ath12k: max STA channel bandwidth %u MHz (dadawifi_maxbw)\n", bw);
 	}
 	return (int)cached;
 }
@@ -4230,7 +4442,7 @@ hakios_dada_wifi_max_nss(void)
 			nss = 2u;
 		}
 		cached = (int32_t)nss;
-		say("ath12k: max STA spatial streams %u (dadawifi_maxnss)\n", nss);
+		say_v("ath12k: max STA spatial streams %u (dadawifi_maxnss)\n", nss);
 	}
 	return (int)cached;
 }
@@ -4288,7 +4500,7 @@ hakios_dada_wifi_vdev_ac(void)
 		(void)PE_parse_boot_argn("dadawifi_vdev_ac", &v, sizeof(v));
 		cached = v != 0 ? 1 : 0;
 		if (cached) {
-			say("ath12k: 5 GHz vdev_start downgraded to 11ac-vht (dadawifi_vdev_ac=1)\n");
+			say_v("ath12k: 5 GHz vdev_start downgraded to 11ac-vht (dadawifi_vdev_ac=1)\n");
 		}
 	}
 	return (int)cached;
@@ -4323,7 +4535,7 @@ hakios_dada_wifi_passive(void)
 	if (v == 0xffffffffu) {
 		v = 0;
 		(void)PE_parse_boot_argn("dadawifi_passive", &v, sizeof(v));
-		say("ath12k: scans are %s (dadawifi_passive)\n", v ? "PASSIVE only" : "active when asked");
+		say_v("ath12k: scans are %s (dadawifi_passive)\n", v ? "PASSIVE only" : "active when asked");
 	}
 	return v != 0;
 }
@@ -4337,7 +4549,7 @@ hakios_dada_wifi_nm_modem(void)
 	uint32_t v = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_NMMODEM, 0u);
 
 	(void)PE_parse_boot_argn("dadawifi_nmmodem", &v, sizeof(v));
-	say("ath12k: host capability nm_modem (HOST_CSTATE + internal sleep clock) %s (dadawifi_nmmodem)\n", v ? "SENT" : "not sent");
+	say_v("ath12k: host capability nm_modem (HOST_CSTATE + internal sleep clock) %s (dadawifi_nmmodem)\n", v ? "SENT" : "not sent");
 	return v != 0;
 }
 
@@ -4352,10 +4564,10 @@ hakios_dada_wifi_credits(uint32_t offered)
 
 	(void)PE_parse_boot_argn("dadawifi_credits", &most, sizeof(most));
 	if (most != 0 && most < offered) {
-		say("HTC credits: the firmware offers %u, %u taken (one WMI command at a time, as Android)\n", offered, most);
+		say_v("HTC credits: the firmware offers %u, %u taken (one WMI command at a time, as Android)\n", offered, most);
 		return most;
 	}
-	say("HTC credits: the firmware offers %u\n", offered);
+	say_v("HTC credits: the firmware offers %u\n", offered);
 	return offered;
 }
 
@@ -4369,7 +4581,7 @@ hakios_dada_wifi_vcmode(void)
 
 	(void)PE_parse_boot_argn("dadawifi_vcmode", &vc, sizeof(vc));
 	if (vc != 0) {
-		say("voltage-corner mode %#x sent (pdev param 0x9a, as cld3's gConfigVCmode)\n", vc);
+		say_v("voltage-corner mode %#x sent (pdev param 0x9a, as cld3's gConfigVCmode)\n", vc);
 	}
 	return vc;
 }
@@ -4428,7 +4640,7 @@ hakios_dada_wifi_no_async_sbs(void)
 
 		(void)PE_parse_boot_argn("dadawifi_sbs", &sbs, sizeof(sbs));
 		no_sbs = sbs == 0 ? 1 : 0;
-		say("ath12k: async SBS is %s (dadawifi_sbs)\n",
+		say_v("ath12k: async SBS is %s (dadawifi_sbs)\n",
 		    no_sbs ? "DISABLED (single_pdev DBS mode)" : "left enabled");
 	}
 	return no_sbs;
@@ -4706,7 +4918,7 @@ hakios_dada_wifi_features(uint64_t own)
 	uint64_t want = dada_wifi_nx_default_u64(is_nx789j_board(), NX789J_WIFI_DEF_FEATURES, own);
 
 	(void)PE_parse_boot_argn("dadawifi_features", &want, sizeof(want));
-	say("ath12k: host capability features %#llx (dadawifi_features; the driver's %#llx)\n", want, own);
+	say_v("ath12k: host capability features %#llx (dadawifi_features; the driver's %#llx)\n", want, own);
 	return want;
 }
 
@@ -4720,7 +4932,7 @@ hakios_dada_wifi_no_cbc(void)
 
 	(void)PE_parse_boot_argn("dadawifi_nocbc", &no, sizeof(no));
 	if (no) {
-		say("ath12k: no cold-boot calibration (dadawifi_nocbc)\n");
+		say_v("ath12k: no cold-boot calibration (dadawifi_nocbc)\n");
 	}
 	return no != 0;
 }
@@ -4736,7 +4948,7 @@ hakios_dada_wifi_settle_ms(void)
 		settle = is_nx789j_board() ? 150u : 0u;
 		(void)PE_parse_boot_argn("dadawifi_settle", &settle, sizeof(settle));
 		if (settle != 0) {
-			say("ath12k: a %u ms ring-pumped settle after each vdev create (dadawifi_settle)\n", settle);
+			say_v("ath12k: a %u ms ring-pumped settle after each vdev create (dadawifi_settle)\n", settle);
 		}
 	}
 	return settle;
@@ -5181,7 +5393,7 @@ wifi_wave2_sleep_cap_us(uint32_t sleep_us, uint32_t leeway_us, bool poll_custom,
 #define WIFI_COLDBOOT_NX_MPSS_FLOOR_MS   6000u  /* ADSP up in ~5.2s on NX789J; poll MPSS immediately after */
 #define WIFI_COLDBOOT_NX_NOMPSS_FLOOR_MS 12000u /* NX789J without MPSS boot-arg: clears ADSP + early launchd */
 #define WIFI_COLDBOOT_LEGACY_FLOOR_MS    20000u /* Non-NX789J (dada) preserves exact legacy 20 s delay */
-#define WIFI_COLDBOOT_MPSS_SETTLE_MS     3000u  /* Clears MPSS TFTP RFFE (+1.97s) & DMS ONLINE (+2.60s) */
+#define WIFI_COLDBOOT_MPSS_SETTLE_MS     1500u  /* Clears MPSS RPMh handover (+2ms), TFTP RFFE/IPA (+337ms) & DPM (+1382ms) */
 #define WIFI_POSTJOIN_HOLD_MS            5000u  /* Bright-only 5 s DHCPv4 + IPv6 RS/RA/DAD settlement window */
 #define WIFI_POSTJOIN_CAP_US             2000u
 
@@ -5506,7 +5718,7 @@ driver(void)
 				poll_custom = PE_parse_boot_argn("dadawifi_pollus", &poll_us, sizeof(poll_us));
 				(void)PE_parse_boot_argn("wifi_dark_unjoined_ms", &unjoined_dark_ms, sizeof(unjoined_dark_ms));
 				(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
-				say("ath12k: the driver's idle pause: %u us (dadawifi_pollus%s, dark_unjoined=%ums)\n", poll_us,
+				say_v("ath12k: the driver's idle pause: %u us (dadawifi_pollus%s, dark_unjoined=%ums)\n", poll_us,
 				    poll_custom ? "" : ", adaptive 150us burst -> 8/16/32/80ms idle + TX-wake",
 				    unjoined_dark_ms);
 			}
@@ -5535,6 +5747,8 @@ driver(void)
 			if (w6_capped) {
 				__atomic_fetch_add(&wifi_wake_hold_caps, 1u, __ATOMIC_RELAXED);
 			}
+			sleep_us_now = wifi_wave8_coldboot_cap_us(sleep_us_now, lw_us, poll_custom,
+			    eff_stage, dark, &lw_us, NULL);
 			if (wifi_poll_wait_us(sleep_us_now, lw_us)) {
 				quiet = 0;
 			} else if (quiet < 0xfffffff0u) {
@@ -5617,15 +5831,16 @@ driver(void)
 		}
 		{
 			uint32_t log_iv = wifi_status_log_interval(nw_wifi_stats.stage, nw_wifi_stats.last_err);
-			if (nw_wifi_stats.stage != stage_was || nw_wifi_stats.scans != scans_was ||
-			    nw_wifi_stats.last_err != err_was || (quiet % log_iv) == (log_iv - 1u)) {
+			bool verbose = hakios_dada_wifi_verbose() != 0;
+			if (wifi_should_log_stage(nw_wifi_stats.stage, stage_was, nw_wifi_stats.scans, scans_was,
+			    nw_wifi_stats.last_err, err_was, quiet, log_iv, verbose)) {
 				say("ath12k: stage %u, scans %u, networks seen %u, error %d; where %llu/%#llx depth %llu\n",
 				    nw_wifi_stats.stage, nw_wifi_stats.scans, nw_wifi_stats.bss_seen, nw_wifi_stats.last_err,
 				    nw_wifi_where[0], nw_wifi_where[1], nw_wifi_where[2]);
-				stage_was = nw_wifi_stats.stage;
-				scans_was = nw_wifi_stats.scans;
-				err_was = nw_wifi_stats.last_err;
 			}
+			stage_was = nw_wifi_stats.stage;
+			scans_was = nw_wifi_stats.scans;
+			err_was = nw_wifi_stats.last_err;
 		}
 		if (nw_wifi_stats.scans > 0 && (i % 20000) == 19999) {
 			say("ath12k: still up (DMA %u KiB peak / %u KiB reclaimed of %llu MB, %u live, %u oom, %u bad_free)\n",
@@ -5660,8 +5875,8 @@ wifi_thread(void *arg, wait_result_t w __unused)
 			/* the modem first, when it is brought up (dadampss=1 or mpss_probe>=5): with the Wi-Fi's start beside it, it never came up (w131, w133a) */
 			uint32_t waited_ms = 0u;
 			while (__atomic_load_n(&hakios_mpss_state, __ATOMIC_ACQUIRE) == 0 && waited_ms < 150000u) {
-				ms(200);
-				waited_ms += 200u;
+				ms(WIFI_COLDBOOT_MPSS_POLL_MS);
+				waited_ms += WIFI_COLDBOOT_MPSS_POLL_MS;
 			}
 			int st = __atomic_load_n(&hakios_mpss_state, __ATOMIC_ACQUIRE);
 			uint32_t settle_ms = wifi_coldboot_mpss_settle_ms(nx, st);
@@ -5672,7 +5887,9 @@ wifi_thread(void *arg, wait_result_t w __unused)
 			    st > 0 ? "up" : "NOT up", floor_ms, waited_ms, settle_ms);
 		}
 	}
-	look("as the boot left it");
+	if (hakios_dada_wifi_verbose() != 0) {
+		look("as the boot left it");
+	}
 	/*
 	 * The chip from cold (boot-arg dadawifi_coldms=MS; default 0: not): Android reboots into the loader with Wi-Fi and
 	 * Bluetooth up, and a warm reset leaves the TLMM and PMIC pins as they were. (2 s of both enables low did not
@@ -5682,7 +5899,7 @@ wifi_thread(void *arg, wait_result_t w __unused)
 		uint32_t cold = 0, bten = 0;
 		int apid = spmi_apid(0x58a);
 
-		if (apid >= 0) {
+		if (apid >= 0 && hakios_dada_wifi_verbose() != 0) {
 			pmic_gpio_look("BT_EN before", apid);
 		}
 		(void)PE_parse_boot_argn("dadawifi_coldms", &cold, sizeof(cold));
