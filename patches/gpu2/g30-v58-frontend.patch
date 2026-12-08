@@ -1,0 +1,73 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -692,10 +692,18 @@
+ static thread_local bool tQuietProblems;
+ extern "C" void native_bridge_metal_quiet_problems(bool quiet) {tQuietProblems=quiet;}
+ // Notes every process makes and that change nothing it draws: they must not stand in the one line a client's failure is reported on.
++static inline bool m30IsBinaryArchiveMissError(const char *err) {
++ return err!=nullptr && strstr(err,"binary archive miss")!=nullptr;
++}
++static inline bool m30IsExpectedArchiveMiss(uint64_t options,const char *err) {
++ // MTLPipelineOptionFailOnBinaryArchiveMiss == (1ULL << 2) == 4
++ return ((options & 4ULL)!=0ULL) && m30IsBinaryArchiveMissError(err);
++}
+ static bool harmlessProblem(NSString *what) {
+  for(NSString *prefix in @[@"native-metal: no device answer",@"native-metal: setGPUPriority",@"native-metal: setBackgroundGPUPriority",
+-                           @"native-metal: binary archive refused",@"native-metal: texture layouts are"])
++                           @"native-metal: binary archive refused",@"native-metal: system binary archive",@"native-metal: texture layouts are"])
+   if([what hasPrefix:prefix])return true;
++ if([what rangeOfString:@"binary archive miss"].location!=NSNotFound)return true;
+  return false;
+ }
+ static void noteProblem(NSString *what) {
+@@ -7232,9 +7240,11 @@
+  const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
+  uint64_t cacheBefore[32]={};const bool haveCacheBefore=!gJournalPath.empty() && nmb_device_runtime_metrics(gDevice,cacheBefore);
+  NmbComputePipeline *handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);
++ const bool archiveMiss=(!handle && m30IsExpectedArchiveMiss((uint64_t)options,nmb_last_error()));
+  NBFunction *built=(NBFunction *)d.computeFunction;
+  // Metal builds a kernel that reads a constant nobody set; the runtime refuses it: once more with those constants zero.
+- if(!handle) {
++ // Skip the retry on expected MTLPipelineOptionFailOnBinaryArchiveMiss probes so zeroRestFunction() isn't wasted.
++ if(!handle && !archiveMiss) {
+   NBFunction *rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);
+   if(rebuilt){p.function=rebuilt.handle;handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);if(handle)built=rebuilt;}
+  }
+@@ -7254,6 +7264,12 @@
+  }
+  if(!handle) {
+   NBFunction *f=(NBFunction *)d.computeFunction;
++  if(archiveMiss) {
++   static std::atomic<int> toldComputeArchiveMiss{0};
++   if(toldComputeArchiveMiss.fetch_add(1)<8)GLOG(@"native-metal: compute pipeline binary archive miss (expected probe): %@",f.name);
++   if(error)*error=nbError([NSString stringWithFormat:@"compute pipeline: %@",lastError()]);
++   return nil;
++  }
+   noteProblem([NSString stringWithFormat:@"compute %@ k=%s: %@",f.name,f.constantsText.c_str(),lastError()]);
+   return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
+  }
+@@ -7331,8 +7347,13 @@
+   // state: a missing linked function there is RenderBox's stitched custom_blend, which needs the compiler.
+   NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,
+       (unsigned long)d.fragmentLinkedFunctions.functions.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];
+-  static std::atomic<int> told{0};
+-  if(told.fetch_add(1)<64)NBLOG(@"native-metal: render pipeline refused: %@",why);else noteProblem([@"render pipeline: " stringByAppendingString:why]);
++  if(m30IsExpectedArchiveMiss((uint64_t)options,nmb_last_error())) {
++   static std::atomic<int> toldRenderArchiveMiss{0};
++   if(toldRenderArchiveMiss.fetch_add(1)<8)GLOG(@"native-metal: render pipeline binary archive miss (expected probe): %@",why);
++  } else {
++   static std::atomic<int> told{0};
++   if(told.fetch_add(1)<64)NBLOG(@"native-metal: render pipeline refused: %@",why);else noteProblem([@"render pipeline: " stringByAppendingString:why]);
++  }
+   if(error)*error=nbError([@"render pipeline: " stringByAppendingString:why]);
+   return nil;
+  }
+@@ -7469,7 +7490,7 @@
+        isAppleSystemEmptyArchiveAllowlistedPath(canon) && isAppleSystemForeignArchiveMagic(magic,got)) {
+      gEmptySystemArchives.fetch_add(1,std::memory_order_relaxed);
+      static std::atomic<int> toldSysEmpty{0};
+-     if(toldSysEmpty.fetch_add(1)<8)NBLOG(@"native-metal: system binary archive (foreign Apple format) opened empty: %s",canon);
++     if(toldSysEmpty.fetch_add(1)<8)GLOG(@"native-metal: system binary archive (foreign Apple format) opened empty: %s",canon);
+      openEmptySystemArchive=true;
+     } else {
+      gForeignArchives.fetch_add(1,std::memory_order_relaxed);

@@ -1140,6 +1140,8 @@ def verify_gpu_live(
         and int(sysctls["submits_total"]) >= 1000
     ):
         wake_pct = float(sysctls.get("preempt_wake_rate_pct") or 0.0)
+        if 20.0 < wake_pct <= 25.0:
+            warnings.append(f"kernel_gpu_wake_rate_elevated={wake_pct:.2f}%")
         _chk(
             "kernel_gpu_wake_efficiency",
             wake_pct <= 25.0,

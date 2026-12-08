@@ -1234,8 +1234,49 @@ def test_wave22_live_com7_zero_warn_and_v58_w21_replay() -> None:
     print("  [PASS] 17. Wave 22 live COM7 0-warn active PASS (v58-wave21 replay) + idle warning guard + rm_telemetry_scope PASS")
 
 
+def test_wave23_prewakes_elevated_warn_and_g30_banner() -> None:
+    """Wave 23: v58-wave23e near-redline pre_wakes=7270/30333 (23.97%) surfaces proactive
+    kernel_gpu_wake_rate_elevated=23.97% warning, while Wave 23 (<10%, in_pre>0) + G29/G30
+    banner produces clean 0-warn PASS with exact locked NMB_RUNTIME_ID."""
+    # 18a. Exact v58-wave23e CoolMarket HDR 15-min stress stats -> PASS with proactive >20% WARN
+    snap_w23e = vgl._make_snapshot_bundle(wave_tag="G26-v58+G27-v58+G28-v58+G29-v58")
+    snap_w23e["stats"] = (
+        "hw.nx789j_gpu_stats: ready=1 cur_mhz=1100 idx=13/14 max_mhz=1100 bus=11 bus_kbps=16885742 "
+        "busy_us=185420310 submits_r0=20112 submits_r1=10221 preempts=9908 scratch_nc=1 ring_flushes=0 "
+        "slumber=0 idle_bw=0 floor_hot_dc=810 splash_zc=1 slumb_e=18 slumb_w=18 "
+        "ring_nc=1 rec_nc=1 nc_sub=30333 pre_wakes=7270 dk_sup=0 spk_flt=4 "
+        "sl_def=12 r1_def=418 rclm=0/192 pre_flt=0 slumber_bus_kbps=0 sl_bw_blk=0 in_pre=0 sm_step=88 wk_coal=19382\n"
+    )
+    r_w23e = vgl.verify_gpu_live(
+        stats_text=snap_w23e["stats"], prime_text=snap_w23e["prime"],
+        log_text=snap_w23e["log"], ps_text=snap_w23e["ps"],
+    )
+    assert r_w23e["verdict"] == "PASS", r_w23e["failures"]
+    assert "kernel_gpu_wake_rate_elevated=23.97%" in r_w23e["warnings"], r_w23e["warnings"]
+
+    # 18b. Wave 23 optimized CoolMarket HDR stats (<10% pre_wakes, in_pre=4120) + G29/G30 banner -> 0-warn PASS
+    snap_w23 = vgl._make_snapshot_bundle(wave_tag="G26-v58+G27-v58+G28-v58+G29-v58+G30-v58")
+    snap_w23["stats"] = (
+        "hw.nx789j_gpu_stats: ready=1 cur_mhz=1100 idx=13/14 max_mhz=1100 bus=11 bus_kbps=16885742 "
+        "busy_us=185420310 submits_r0=20112 submits_r1=10221 preempts=9908 scratch_nc=1 ring_flushes=0 "
+        "slumber=0 idle_bw=0 floor_hot_dc=810 splash_zc=1 slumb_e=18 slumb_w=18 "
+        "ring_nc=1 rec_nc=1 nc_sub=30333 pre_wakes=2410 dk_sup=0 spk_flt=4 "
+        "sl_def=12 r1_def=418 rclm=0/192 pre_flt=0 slumber_bus_kbps=0 sl_bw_blk=0 in_pre=4120 sm_step=88 wk_coal=24242\n"
+    )
+    r_w23 = vgl.verify_gpu_live(
+        stats_text=snap_w23["stats"], prime_text=snap_w23["prime"],
+        log_text=snap_w23["log"], ps_text=snap_w23["ps"],
+    )
+    assert r_w23["verdict"] == "PASS", r_w23["failures"]
+    assert r_w23["warnings"] == [], f"Unexpected warnings on clean Wave 23: {r_w23['warnings']}"
+    assert "G30-v58" in r_w23["parsed"]["banner"]["wave_tags"]
+    assert r_w23["kernel_inline_preempts"] == 4120
+    assert r_w23["parsed"]["sysctls"]["preempt_wake_rate_pct"] < 10.0
+    print("  [PASS] 18. Wave 23 pre_wakes >20% proactive WARN (23.97%) vs clean <10% + G30-v58 banner PASS")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-22) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-23) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -1253,6 +1294,7 @@ def main() -> int:
     test_wave20_slumber_zero_ddr_bw_and_compact_com6_gates()
     test_wave21_inline_preempt_smooth_ramp_and_redwoodgpu_compact_com6()
     test_wave22_live_com7_zero_warn_and_v58_w21_replay()
+    test_wave23_prewakes_elevated_warn_and_g30_banner()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 

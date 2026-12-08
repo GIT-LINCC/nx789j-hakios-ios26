@@ -1,0 +1,223 @@
+--- a/src/freedreno/ir3/ir3_nir.h
++++ b/src/freedreno/ir3/ir3_nir.h
+@@ -105,6 +105,7 @@
+ void ir3_nir_analyze_ubo_ranges(nir_shader *nir, struct ir3_shader_variant *v);
+ bool ir3_nir_lower_ubo_loads(nir_shader *nir, struct ir3_shader_variant *v);
+ bool ir3_nir_lower_const_global_loads(nir_shader *nir, struct ir3_shader_variant *v);
++bool ir3_nir_can_lower_to_ldg_k(nir_intrinsic_instr *intrin);
+ bool ir3_nir_fixup_load_const_ir3(nir_shader *nir);
+ bool ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v);
+ bool ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v);
+--- a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
++++ b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+@@ -473,16 +473,10 @@
+    return op == nir_intrinsic_load_ubo;
+ }
+ 
+-static bool
+-instr_is_load_const(nir_instr *instr)
+-{
+-   if (instr->type != nir_instr_type_intrinsic)
+-      return false;
+-
+-   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+-   nir_intrinsic_op op = intrin->intrinsic;
+-
+-   if (op != nir_intrinsic_load_global_ir3)
++bool
++ir3_nir_can_lower_to_ldg_k(nir_intrinsic_instr *intrin)
++{
++   if (intrin->intrinsic != nir_intrinsic_load_global_ir3)
+       return false;
+ 
+    /* TODO handle non-aligned accesses */
+@@ -492,6 +486,16 @@
+ 
+    enum gl_access_qualifier access = nir_intrinsic_access(intrin);
+    return (access & ACCESS_NON_WRITEABLE) && (access & ACCESS_CAN_SPECULATE);
++}
++
++static bool
++instr_is_load_const(nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++   return ir3_nir_can_lower_to_ldg_k(intrin);
+ }
+ 
+ /* For now, everything we upload is accessed statically and thus will be
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -177,6 +177,16 @@
+             return 0;
+ 
+          /* TODO: get actual numbers for ldc */
++         return 8;
++      }
++
++      case nir_intrinsic_load_global_ir3: {
++         /* If we can lower this to ldg.k, that should be preferred as it can
++          * use shared sources. Otherwise hoist uniform NonWritable BDA loads
++          * (e.g. metal2vulkan constant Argument Buffers) into the preamble.
++          */
++         if (ir3_nir_can_lower_to_ldg_k(intrin))
++            return 0;
+          return 8;
+       }
+ 
+--- a/src/freedreno/ir3/ir3_cf.c
++++ b/src/freedreno/ir3/ir3_cf.c
+@@ -9,8 +9,8 @@
+ #include "ir3_shader.h"
+ 
+ static bool
+-is_safe_conv(struct ir3_instruction *instr, type_t src_type, opc_t *src_opc,
+-             struct ir3_instruction *src_instr)
++is_safe_conv(struct ir3_instruction *instr, type_t src_type, type_t dst_type,
++             opc_t *src_opc, struct ir3_instruction *src_instr)
+ {
+    if (instr->opc != OPC_MOV)
+       return false;
+@@ -20,6 +20,12 @@
+     */
+    if (type_size(instr->cat1.src_type) == type_size(instr->cat1.dst_type) ||
+        full_type(instr->cat1.src_type) != full_type(instr->cat1.dst_type))
++      return false;
++
++   /* All uses are retyped to dst_type, so they must convert to the same size
++    * (u8 is a half type, so u16->u8 and u16->u32 can't both fold).
++    */
++   if (type_size(instr->cat1.dst_type) != type_size(dst_type))
+       return false;
+ 
+    /* mul.s24/u24 always return 32b result regardless of its sources size,
+@@ -80,13 +86,14 @@
+ }
+ 
+ static bool
+-all_uses_safe_conv(struct ir3_instruction *conv_src, type_t src_type)
++all_uses_safe_conv(struct ir3_instruction *conv_src, type_t src_type,
++                   type_t dst_type)
+ {
+    opc_t opc = conv_src->opc;
+    bool first = true;
+    foreach_ssa_use (use, conv_src) {
+       opc_t new_opc = conv_src->opc;
+-      if (!is_safe_conv(use, src_type, &new_opc, conv_src))
++      if (!is_safe_conv(use, src_type, dst_type, &new_opc, conv_src))
+          return false;
+       /* Check if multiple uses have conflicting requirements on the opcode.
+        */
+@@ -210,7 +217,7 @@
+ 
+       src->cat1.src_type = conv->cat1.src_type;
+       src->cat1.dst_type = conv->cat1.dst_type;
+-   } else if (!all_uses_safe_conv(src, src_type)) {
++   } else if (!all_uses_safe_conv(src, src_type, conv->cat1.dst_type)) {
+       return false;
+    }
+ 
+--- a/src/freedreno/ir3/ir3_merge_regs.c
++++ b/src/freedreno/ir3/ir3_merge_regs.c
+@@ -241,9 +241,10 @@
+    if (b_offset < 0)
+       return merge_sets_interfere(live, b, a, -b_offset);
+ 
+-   struct merge_def dom[a->regs_count + b->regs_count];
++   struct merge_def a_dom[a->regs_count];
++   struct merge_def b_dom[b->regs_count];
+    unsigned a_index = 0, b_index = 0;
+-   int dom_index = -1;
++   int a_dom_index = -1, b_dom_index = -1;
+ 
+    /* Reject trying to merge the sets if the alignment doesn't work out */
+    if ((a->alignment + b_offset) % b->alignment != 0)
+@@ -251,58 +252,72 @@
+ 
+    while (a_index < a->regs_count || b_index < b->regs_count) {
+       struct merge_def current;
++      bool current_in_b;
+       if (a_index == a->regs_count) {
+          current.reg = b->regs[b_index];
+          current.offset = current.reg->merge_set_offset + b_offset;
++         current_in_b = true;
+          b_index++;
+       } else if (b_index == b->regs_count) {
+          current.reg = a->regs[a_index];
+          current.offset = current.reg->merge_set_offset;
++         current_in_b = false;
+          a_index++;
+       } else {
+          if (def_after(b->regs[b_index], a->regs[a_index])) {
+             current.reg = a->regs[a_index];
+             current.offset = current.reg->merge_set_offset;
++            current_in_b = false;
+             a_index++;
+          } else {
+             current.reg = b->regs[b_index];
+             current.offset = current.reg->merge_set_offset + b_offset;
++            current_in_b = true;
+             b_index++;
+          }
+       }
+ 
+-      while (dom_index >= 0 &&
+-             !def_dominates(dom[dom_index].reg, current.reg)) {
+-         dom_index--;
+-      }
+-
+-      /* TODO: in the original paper, just dom[dom_index] needs to be
++      while (a_dom_index >= 0 &&
++             !def_dominates(a_dom[a_dom_index].reg, current.reg)) {
++         a_dom_index--;
++      }
++      while (b_dom_index >= 0 &&
++             !def_dominates(b_dom[b_dom_index].reg, current.reg)) {
++         b_dom_index--;
++      }
++
++      /* TODO: in the original paper, just other_dom[other_dom_index] needs to be
+        * checked for interference. We implement the value-chasing extension
+        * as well as support for sub-registers, which complicates this
+        * significantly because it's no longer the case that if a dominates b
+        * dominates c and a and b don't interfere then we only need to check
+        * interference between b and c to be sure a and c don't interfere --
+        * this means we may have to check for interference against values
+-       * higher in the stack then dom[dom_index]. In the paper there's a
++       * higher in the stack then other_dom[other_dom_index]. In the paper there's a
+        * description of a way to do less interference tests with the
+        * value-chasing extension, but we'd have to come up with something
+        * ourselves for handling the similar problems that come up with
+        * allowing values to contain subregisters. For now we just test
+-       * everything in the stack.
++       * everything in the other merge set's stack.
+        */
+-      for (int i = 0; i <= dom_index; i++) {
+-         if (can_skip_interference(&current, &dom[i]))
++      struct merge_def *other_dom = current_in_b ? a_dom : b_dom;
++      int other_dom_index = current_in_b ? a_dom_index : b_dom_index;
++      for (int i = 0; i <= other_dom_index; i++) {
++         if (can_skip_interference(&current, &other_dom[i]))
+             continue;
+ 
+          /* Ok, now we actually have to check interference. Since we know
+-          * that dom[i] dominates current, this boils down to checking
+-          * whether dom[i] is live after current.
++          * that other_dom[i] dominates current, this boils down to checking
++          * whether other_dom[i] is live after current.
+           */
+-         if (ir3_def_live_after(live, dom[i].reg, current.reg->instr))
++         if (ir3_def_live_after(live, other_dom[i].reg, current.reg->instr))
+             return true;
+       }
+ 
+-      dom[++dom_index] = current;
++      if (current_in_b)
++         b_dom[++b_dom_index] = current;
++      else
++         a_dom[++a_dom_index] = current;
+    }
+ 
+    return false;

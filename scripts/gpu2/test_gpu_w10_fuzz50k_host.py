@@ -2272,6 +2272,7 @@ static int run_25k_g26_thermal_prime_mt_fuzz() {
     std::atomic<uint64_t> dark_paced{0};
     std::atomic<uint64_t> logical_records{0};
     std::atomic<bool> stop_sensor{false};
+    std::atomic<bool> feeder_ready{false};
 
     // Deterministic single-threaded hysteresis boundary exactness check first
     {
@@ -2287,10 +2288,19 @@ static int run_25k_g26_thermal_prime_mt_fuzz() {
         assert(ThermalController::pacing_ms_for_age(30000000ULL) == 300u);
     }
 
-    // Sensor feeder thread: cycles cool (420..465) -> hot (525..565) -> cooling (485..510) -> cool
-    // continuously until workers join, ensuring realistic thermal pauses without starving workers.
+    // Sensor feeder thread: starts with a deterministic hot+dark window until at least one
+    // worker observes both hot pause & dark pacing (eliminating OS scheduler startup flakes),
+    // then cycles cool (420..465) -> hot (525..565) -> cooling (485..510) -> cool until join.
     std::thread feeder([&]() {
         Rng rng(0x62616001ULL);
+        sensor.soc_dc.store(545, std::memory_order_relaxed);
+        sensor.present_age_us.store(35000000ULL, std::memory_order_relaxed);
+        feeder_ready.store(true, std::memory_order_release);
+        while (!stop_sensor.load(std::memory_order_acquire) &&
+               (hot_pauses.load(std::memory_order_relaxed) == 0u ||
+                dark_paced.load(std::memory_order_relaxed) == 0u)) {
+            std::this_thread::yield();
+        }
         uint32_t ticks = 0;
         while (!stop_sensor.load(std::memory_order_acquire) || ticks < 32u) {
             uint32_t phase = ticks & 31u;
@@ -2312,6 +2322,9 @@ static int run_25k_g26_thermal_prime_mt_fuzz() {
     workers.reserve(kWorkers);
     for (int tid = 0; tid < kWorkers; ++tid) {
         workers.emplace_back([&, tid]() {
+            while (!feeder_ready.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
             Rng rng(0x62616100ULL + static_cast<uint64_t>(tid) * 0x10009ULL);
             BatchLogWriter writer(log_sink);
             for (int step = 0; step < kStepsPerWorker; ++step) {
