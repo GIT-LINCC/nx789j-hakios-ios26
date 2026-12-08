@@ -229,12 +229,24 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
         p1b = obj.get("p1") or {}
         ul = p1b.get("qcom_usb_loss") or {}
         bc = obj.get("boot_confirmations") or {}
+        wf = obj.get("cold_boot_waterfall") or {}
+        rtg = obj.get("runtime_anomaly_gates") or {}
+        g5 = rtg.get("com6_noise_and_launchd_budget") or {}
+        rm_lbl = bc.get("redwood_metal_label")
+        extra_bits = []
+        if wf.get("subsystems_detected") is not None:
+            extra_bits.append(f"wf={wf['subsystems_detected']}/{wf.get('subsystems_total', 15)}")
+        if rm_lbl:
+            extra_bits.append(f"metal={rm_lbl}")
+        if g5.get("launchd_failed_lookup_total") is not None:
+            extra_bits.append(f"fl={g5['launchd_failed_lookup_total']}")
+        ext_s = (", " + ", ".join(extra_bits)) if extra_bits else ""
         return (
             f"P0={obj.get('p0_count', 0)}(panic={p0b.get('panic_count', 0)},fatal={len(p0b.get('fatal_signals') or [])}), "
             f"P1={obj.get('p1_count', 0)}(bt={len(p1b.get('bluetoothd_nonzero_exits') or [])},"
             f"acm_aks={len(p1b.get('acm_aks_unsupported') or [])},usb_ct={ul.get('max_contention', 0)},"
             f"wms={p1b.get('baseband_wms_total', 0)}), "
-            f"eff={bc.get('effaceable_started')}, rnc={bc.get('gpu_ring_nc_ok')}, osi={bc.get('psci_runtime_osi')}"
+            f"eff={bc.get('effaceable_started')}, rnc={bc.get('gpu_ring_nc_ok')}, osi={bc.get('psci_runtime_osi')}{ext_s}"
         )
     if schema in ("nx789j.effaceable.verify.v1", "nx789j.effaceable.series.v1", "nx789j.effaceable.serial.v1"):
         ef = obj.get("effaceable") or obj.get("telemetry") or obj.get("parsed") or {}
@@ -1401,6 +1413,18 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
         if sil.get("iris_dec_test_fails") is not None:
             iver = sil.get("iris_dec_test_verdict") or "-"
             parts.append(f"Iris VPU: `iris_dec_test_fails={int(sil['iris_dec_test_fails'])}` (`{iver}`)")
+        if sil.get("redwood_metal_label"):
+            parts.append(f"Metal: `{sil['redwood_metal_label']}` (`gpu29={sil.get('redwood_metal_gpu29', False)}`)")
+        if sil.get("cold_boot_waterfall_detected") is not None:
+            parts.append(f"Waterfall: `{sil['cold_boot_waterfall_detected']}/15` (flip=`+{sil.get('first_frame_flip_rel_ms', '-')}ms`, wifi=`+{sil.get('wifi_link_rel_ms', '-')}ms`, bt=`+{sil.get('bt_ready_rel_ms', '-')}ms`)")
+        if sil.get("striping_dump_files") is not None and int(sil["striping_dump_files"]) > 0:
+            parts.append(f"StripingDump Leak: `{sil['striping_dump_files']}` files (`{sil.get('striping_dump_kb', '-')}` KB)")
+        if sil.get("gpu_pre_wakes_pct") is not None:
+            parts.append(f"GPU pre_wakes: `{sil['gpu_pre_wakes_pct']}%`")
+        if sil.get("sensor_accel_rate_hz") is not None:
+            parts.append(f"Sensors accel: `{sil['sensor_accel_rate_hz']}Hz` (`hz={sil.get('sensor_hz', '-')}`)")
+        if sil.get("com6_launchd_failed_lookup") is not None:
+            parts.append(f"COM6 Noise: `top={sil.get('com6_top_noise_prefix', '-')}({sil.get('com6_top_noise_lines', 0)})`, `failed_lookup={sil['com6_launchd_failed_lookup']}`")
         if parts:
             lines.extend(["", "## Real-Silicon Boot, Thermal & Power Telemetry", "- " + " | ".join(parts)])
 
@@ -1410,6 +1434,8 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
         p1b = c6f_rep.get("p1") or {}
         ul = p1b.get("qcom_usb_loss") or {}
         bc = c6f_rep.get("boot_confirmations") or {}
+        wf = c6f_rep.get("cold_boot_waterfall") or {}
+        rtg = c6f_rep.get("runtime_anomaly_gates") or {}
         lines.extend([
             "",
             "## COM6 Full-System Boot & Crash Forensics",
@@ -1424,9 +1450,21 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
             (
                 f"- **Boot Confirmations**: Effaceable=`{bc.get('effaceable_started')}` (crypto=`{bc.get('effaceable_crypto_pass')}`), "
                 f"GPU `ring_nc={bc.get('gpu_ring_nc_ok')}`, PSCI `osi={bc.get('psci_runtime_osi')}` (`ldr={bc.get('psci_ldr_osi')}`), "
-                f"dcam=`{bc.get('dcam_ready')}`, MPSS=`{bc.get('mpss_ready_ms')}ms`, `ZERO LUN5={bc.get('zero_lun5_writes')}`"
+                f"dcam=`{bc.get('dcam_ready')}`, MPSS=`{bc.get('mpss_ready_ms')}ms`, `ZERO LUN5={bc.get('zero_lun5_writes')}`, "
+                f"Metal=`{bc.get('redwood_metal_label') or '-'}` (`gpu29={bc.get('redwood_metal_gpu29', False)}`)"
             ),
         ])
+        if wf.get("subsystems_detected") is not None:
+            lines.append(
+                f"- **15-Subsystem Cold-Boot Waterfall**: `{wf['subsystems_detected']}/{wf.get('subsystems_total', 15)}` detected | "
+                f"1st_flip=`+{wf.get('first_frame_flip_rel_ms')}ms`, wifi=`+{wf.get('wifi_link_rel_ms')}ms`, bt=`+{wf.get('bt_ready_rel_ms')}ms`"
+            )
+        if rtg:
+            g_sum = ", ".join(
+                f"{gk}=`{(rtg.get(gk) or {}).get('status', 'N/A')}`"
+                for gk in ("striping_dump_leak", "batt_temp_discrepancy", "gpu_pre_wakes", "sensor_accel_rate", "com6_noise_and_launchd_budget")
+            )
+            lines.append(f"- **Wave 48 Runtime Anomaly Gates**: {g_sum}")
     return "\n".join(lines) + "\n"
 
 
@@ -1773,6 +1811,19 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
             ("cam3ad_crash_count", "cam3ad Crash Signals"),
             ("iris_dec_test_fails", "Iris VPU iris_dec_test Fails"),
             ("iris_dec_test_verdict", "Iris VPU iris_dec_test Verdict"),
+            ("redwood_metal_label", "RedwoodMetal GPU Banner"),
+            ("redwood_metal_gpu29", "RedwoodMetal_gpu29 (G29-v58)"),
+            ("cold_boot_waterfall_detected", "15-Sub Cold-Boot Waterfall Detected"),
+            ("first_frame_flip_rel_ms", "1st Frame Flip (+launchd ms)"),
+            ("wifi_link_rel_ms", "Wi-Fi Link Up (+launchd ms)"),
+            ("bt_ready_rel_ms", "BT Stage 2 READY (+launchd ms)"),
+            ("striping_dump_files", "StripingDump_OFE_*.txt Files"),
+            ("batt_temp_delta_c", "Battery batt_dc vs batt_c Delta (C)"),
+            ("gpu_pre_wakes_pct", "GPU pre_wakes Ratio (%)"),
+            ("sensor_accel_rate_hz", "Stationary accel Rate (Hz)"),
+            ("com6_top_noise_prefix", "COM6 Top Noise Prefix"),
+            ("com6_top_noise_lines", "COM6 Top Prefix Lines"),
+            ("com6_launchd_failed_lookup", "launchd failed lookup Total"),
         ):
             if sil.get(k) is not None:
                 sil_items.append(f"<tr><td><b>{esc(lbl, quote=True)}</b></td><td><code>{esc(str(sil[k]), quote=True)}</code></td></tr>")
@@ -1794,8 +1845,23 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
             f"<tr><td><b>Verdict / Source</b></td><td><b>{esc(str(c6f_rep.get('verdict', '-')), quote=True)}</b> (<code>{esc(str(c6f_rep.get('source', '-')), quote=True)}</code>, {int(c6f_rep.get('lines_scanned', 0))} lines)</td></tr>",
             f"<tr><td><b>P0 Hard Gates</b></td><td><code>P0={int(c6f_rep.get('p0_count', 0))}</code> (panics={int(p0b.get('panic_count', 0))}, reboots={len(p0b.get('critical_reboots') or [])}, userabort/crash={len(p0b.get('useraborts') or [])}/{len(p0b.get('hakios_crashes') or [])}, fatals={len(p0b.get('fatal_signals') or [])}, USED_STOCK_SO={esc(str(c6f_rep.get('stock_so_enforced', True)), quote=True)})</td></tr>",
             f"<tr><td><b>P1 Subsystem Alerts</b></td><td><code>P1={int(c6f_rep.get('p1_count', 0))}</code> (bt_nonzero={len(p1b.get('bluetoothd_nonzero_exits') or [])}, acm_aks_unique={len(p1b.get('acm_aks_unsupported') or [])}, usb_loss_max_ct={int(ul.get('max_contention', 0))}, wms_err={int(p1b.get('baseband_wms_total', 0))}, ssr={len(p1b.get('baseband_ssr_events') or [])})</td></tr>",
-            f"<tr><td><b>Boot Confirmations</b></td><td>Effaceable=<code>{esc(str(bc.get('effaceable_started')), quote=True)}</code> (crypto={esc(str(bc.get('effaceable_crypto_pass')), quote=True)}), GPU ring_nc=<code>{esc(str(bc.get('gpu_ring_nc_ok')), quote=True)}</code>, PSCI osi=<code>{esc(str(bc.get('psci_runtime_osi')), quote=True)}</code>, MPSS=<code>{esc(str(bc.get('mpss_ready_ms')), quote=True)}ms</code></td></tr>",
+            f"<tr><td><b>Boot Confirmations</b></td><td>Effaceable=<code>{esc(str(bc.get('effaceable_started')), quote=True)}</code> (crypto={esc(str(bc.get('effaceable_crypto_pass')), quote=True)}), GPU ring_nc=<code>{esc(str(bc.get('gpu_ring_nc_ok')), quote=True)}</code>, PSCI osi=<code>{esc(str(bc.get('psci_runtime_osi')), quote=True)}</code>, MPSS=<code>{esc(str(bc.get('mpss_ready_ms')), quote=True)}ms</code>, Metal=<code>{esc(str(bc.get('redwood_metal_label') or '-'), quote=True)}</code></td></tr>",
         ]
+        wf_c6 = c6f_rep.get("cold_boot_waterfall") or {}
+        if wf_c6.get("subsystems_detected") is not None:
+            c6f_rows.append(
+                f"<tr><td><b>15-Sub Waterfall</b></td><td><code>{int(wf_c6['subsystems_detected'])}/{int(wf_c6.get('subsystems_total', 15))}</code> detected | "
+                f"1st_flip=<code>+{esc(str(wf_c6.get('first_frame_flip_rel_ms')), quote=True)}ms</code>, "
+                f"wifi=<code>+{esc(str(wf_c6.get('wifi_link_rel_ms')), quote=True)}ms</code>, "
+                f"bt=<code>+{esc(str(wf_c6.get('bt_ready_rel_ms')), quote=True)}ms</code></td></tr>"
+            )
+        rtg_c6 = c6f_rep.get("runtime_anomaly_gates") or {}
+        if rtg_c6:
+            g_html = ", ".join(
+                f"{esc(gk, quote=True)}=<code>{esc(str((rtg_c6.get(gk) or {}).get('status', 'N/A')), quote=True)}</code>"
+                for gk in ("striping_dump_leak", "batt_temp_discrepancy", "gpu_pre_wakes", "sensor_accel_rate", "com6_noise_and_launchd_budget")
+            )
+            c6f_rows.append(f"<tr><td><b>Wave 48 Anomaly Gates</b></td><td>{g_html}</td></tr>")
         c6f_section = (
             "<section class=\"card\"><h2>COM6 Full-System Boot &amp; Crash Forensics</h2><div class=\"tbl-wrap\"><table>"
             "<thead><tr><th>Category</th><th>Forensic Evidence</th></tr></thead>"
@@ -3321,11 +3387,13 @@ def extract_silicon_wave_snapshot(
 
     # 1. Read latest `*accept*.json` for cold-boot latency, dark/bright thermal & battery current
     cam_ois_raw_acc: Any = None
+    acc_parsed: Optional[Dict[str, Any]] = None
     accept_files = sorted(wdir.glob("*accept*.json"))
     if accept_files:
         try:
             acc = json.loads(accept_files[-1].read_text(encoding="utf-8", errors="replace"))
             if isinstance(acc, dict):
+                acc_parsed = acc
                 if acc.get("git_commit"):
                     sil["git_commit"] = str(acc["git_commit"])[:7]
                 if acc.get("boot_to_com7_s") is not None:
@@ -3554,10 +3622,17 @@ def extract_silicon_wave_snapshot(
     if com6_files:
         com6 = com6_files[-1]
         com6_tel: Dict[str, Any] = {}
-        com6_forensics_rep = c6f.analyze_com6_file(com6, strict_p1=strict_p1, cam_ois_sysctl=cam_ois_raw_acc)
+        com6_forensics_rep = c6f.analyze_com6_file(
+            com6,
+            strict_p1=strict_p1,
+            cam_ois_sysctl=cam_ois_raw_acc,
+            runtime_telemetry=acc_parsed,
+        )
         p0b = com6_forensics_rep.get("p0") or {}
         p1b = com6_forensics_rep.get("p1") or {}
         bc = com6_forensics_rep.get("boot_confirmations") or {}
+        wf_c6 = com6_forensics_rep.get("cold_boot_waterfall") or {}
+        rtg_c6 = com6_forensics_rep.get("runtime_anomaly_gates") or {}
         ul = p1b.get("qcom_usb_loss") or {}
         sil["com6_p0_count"] = int(com6_forensics_rep.get("p0_count", 0))
         sil["com6_p1_count"] = int(com6_forensics_rep.get("p1_count", 0))
@@ -3572,6 +3647,36 @@ def extract_silicon_wave_snapshot(
         sil["com6_effaceable_ok"] = bool(bc.get("effaceable_started") and bc.get("effaceable_crypto_pass"))
         sil["com6_gpu_ring_nc_ok"] = bool(bc.get("gpu_ring_nc_ok"))
         sil["com6_psci_osi_ok"] = bool(bc.get("psci_runtime_osi") == 1 or bc.get("psci_ldr_osi") == 1)
+        if bc.get("redwood_metal_label"):
+            sil["redwood_metal_label"] = bc["redwood_metal_label"]
+        sil["redwood_metal_gpu29"] = bool(bc.get("redwood_metal_gpu29", False))
+        if wf_c6.get("subsystems_detected") is not None:
+            sil["cold_boot_waterfall_detected"] = int(wf_c6["subsystems_detected"])
+        for wfk in ("first_frame_flip_rel_ms", "wifi_link_rel_ms", "bt_ready_rel_ms"):
+            if wf_c6.get(wfk) is not None:
+                sil[wfk] = wf_c6[wfk]
+        g1_sd = rtg_c6.get("striping_dump_leak") or {}
+        g2_bt = rtg_c6.get("batt_temp_discrepancy") or {}
+        g3_pw = rtg_c6.get("gpu_pre_wakes") or {}
+        g4_ac = rtg_c6.get("sensor_accel_rate") or {}
+        g5_nl = rtg_c6.get("com6_noise_and_launchd_budget") or {}
+        sil["striping_dump_files"] = int(g1_sd.get("file_count") or 0)
+        if g1_sd.get("total_kb") is not None:
+            sil["striping_dump_kb"] = int(g1_sd["total_kb"])
+        if g2_bt.get("effective_delta_c") is not None:
+            sil["batt_temp_delta_c"] = g2_bt["effective_delta_c"]
+            sil["batt_tempcap_clamped"] = bool(g2_bt.get("tempcap_clamped", False))
+        if g3_pw.get("pre_wakes_pct") is not None:
+            sil["gpu_pre_wakes_pct"] = g3_pw["pre_wakes_pct"]
+        if g4_ac.get("accel_rate_hz") is not None:
+            sil["sensor_accel_rate_hz"] = g4_ac["accel_rate_hz"]
+            if g4_ac.get("hz") is not None:
+                sil["sensor_hz"] = int(g4_ac["hz"])
+        if g5_nl.get("top_prefix_name") is not None:
+            sil["com6_top_noise_prefix"] = g5_nl["top_prefix_name"]
+            sil["com6_top_noise_lines"] = int(g5_nl.get("top_prefix_lines") or 0)
+        if g5_nl.get("launchd_failed_lookup_total") is not None:
+            sil["com6_launchd_failed_lookup"] = int(g5_nl["launchd_failed_lookup_total"])
         if (
             int(com6_forensics_rep.get("p0_count", 0)) > 0
             or com6_forensics_rep.get("stock_so_enforced") is False

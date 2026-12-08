@@ -32,6 +32,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import collections
 import html
 import json
 import pathlib
@@ -47,6 +48,18 @@ if str(THIS_DIR) not in sys.path:
 import eval_iq as iq  # noqa: E402
 
 COM6_FORENSICS_SCHEMA = "nx789j.com6.forensics.v1"
+
+# Wave 48 Real-Silicon Anomaly Gate Thresholds
+BATT_TEMP_DISCREPANCY_MAX_C = 3.0
+BATT_TEMPCAP_DEFAULT_C = 35.0
+BATT_DC_RUNAWAY_MAX = 550
+BATT_TEMPCAP_RAW_MAX_DC = 500
+GPU_PRE_WAKES_WARN_PCT = 20.0
+GPU_PRE_WAKES_FAIL_PCT = 25.0
+SENSOR_ACCEL_RATE_MAX_HZ = 50.0
+SENSOR_ACCEL_TARGET_HZ_REF = 20
+DEFAULT_LAUNCHD_FAILED_LOOKUP_BUDGET = 400
+DEFAULT_TOP_NOISE_PREFIX_BUDGET = 400
 
 # ---------------------------------------------------------------------------
 # P0 Hard Gate Regexes (exact real-silicon XNU/launchd/hakios formats)
@@ -158,6 +171,37 @@ MPSS_READY_RE = re.compile(r"mpss-m1:\s*boot\s+#\d+\s+MPSS READY in\s+(\d+)\s*ms
 ZERO_LUN5_RE = re.compile(r"ZERO LUN5 writes")
 BB_SERVICES_RE = re.compile(r"HakiosBaseband:\s*published\s+(\d+)/(\d+)\s+services")
 WIFI_L1SS_RE = re.compile(r"dwifi:\s*ath12k:\s*(?:PCIe L1SS armed|post-boot PCIe ASPM\s*\([^)]*l1ss=1)")
+DWIFI_DMA_PEAK_RE = re.compile(r"dwifi:\s*ath12k:.*?\bDMA\s+(\d+)\s+KiB\s+peak\b", re.IGNORECASE)
+
+# Wave 48: RedwoodMetal G29-v58, 15-Subsystem Cold-Boot Waterfall & 5 Runtime Anomaly Gates
+REDWOOD_METAL_GEN_RE = re.compile(r"\bRedwoodMetal_gpu(\d+)\b", re.IGNORECASE)
+REDWOOD_METAL_GTAG_RE = re.compile(r"\bG(\d+)(?:r\d+)?-v(\d+)\b")
+REDWOOD_METAL_M2V_RE = re.compile(r"\bm2v\s+([0-9a-fA-F]+\+[0-9a-fA-F.+]+)")
+STRIPING_DUMP_FILE_RE = re.compile(r"\bStripingDump_OFE_[A-Za-z0-9_.\-]+\.txt\b", re.IGNORECASE)
+STRIPING_DUMP_STAT_RE = re.compile(
+    r"\bstriping_dump_(?:files|count)=(\d+)(?:[^\r\n]*?\bstriping_dump_kb=(\d+))?",
+    re.IGNORECASE,
+)
+LAUNCHD_TS_RE = re.compile(r"com\.apple\.xpc\.launchd\|(\d{4}-\d{2}-\d{2})\s+(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)")
+LAUNCHD_FAILED_LOOKUP_RE = re.compile(r"failed lookup:.*?name\s*=\s*([^\s,]+)", re.IGNORECASE)
+LAUNCHD_FAILED_ACT_RE = re.compile(r"failed activation:.*?name\s*=\s*([^\s,]+)", re.IGNORECASE)
+LAUNCHD_BOOTSTRAP_ERR_RE = re.compile(r"Failed to bootstrap path:.*?path\s*=\s*([^\s,]+)", re.IGNORECASE)
+COM6_PREFIX_RE = re.compile(r"^\s*(?:\[([A-Za-z0-9_.\-]+)\]|([A-Za-z0-9_.\-]+)\s*:)")
+BATT_DC_RE = re.compile(r"\bbatt_dc=(-?\d+)\b")
+BATT_CAP_RE = re.compile(r"\bbatt_cap=(\d+)\b")
+BATT_C_RE = re.compile(r"\bbatt_c=(-?\d+(?:\.\d+)?)\b")
+GPU_PRE_WAKES_RE = re.compile(r"\bpre_wakes=(\d+)\b")
+GPU_SUBMITS_R0_RE = re.compile(r"\bsubmits_r0=(\d+)\b")
+GPU_SUBMITS_R1_RE = re.compile(r"\bsubmits_r1=(\d+)\b")
+GPU_NC_SUB_RE = re.compile(r"\bnc_sub=(\d+)\b")
+SENSOR_HZ_RE = re.compile(r"\bhz=(\d+)\b")
+SENSOR_ACCEL_C_RE = re.compile(r"\baccel:[^\)\r\n]*?\bc=(\d+)\b")
+SENSOR_ACCEL_RATE_RE = re.compile(r"\b(?:accel_rate_hz|accel_hz)=(\d+(?:\.\d+)?)\b")
+SENSOR_WINDOW_S_RE = re.compile(r"\b(?:sensor_window_s|accel_window_s|uptime_s)=(\d+(?:\.\d+)?)\b")
+SENSOR_RERR_RE = re.compile(r"\brerr=(\d+)(?:\(([^)]+)\))?")
+PMAP_STARTUP_US_RE = re.compile(r"pmap_startup\(\)\s+init/release time:\s*(\d+)\s*microsec")
+DWIFI_WAIT_MS_RE = re.compile(r"dwifi:\s*the modem is up:.*?waited=(\d+)ms", re.IGNORECASE)
+DWIFI_LINK_MS_RE = re.compile(r"dwifi:\s*the link IS UP after\s+(\d+)\s*ms", re.IGNORECASE)
 
 # Zero-PII redaction regexes for displayed excerpts
 _PII_ECID_RE = re.compile(r"\b(ECID:\s*)[0-9A-Fa-f]{8,}\b")
@@ -333,6 +377,546 @@ def parse_cam_ois_sysctl(raw: Any) -> Dict[str, Any]:
     }
 
 
+def detect_redwood_metal_version(log_text: str) -> Dict[str, Any]:
+    """Identify RedwoodMetal build / GPU generation tag (e.g. `RedwoodMetal_gpu29 (G29-v58)`), SMP-interleave tolerant."""
+    lines = (log_text or "").splitlines()
+    explicit_gen: Optional[int] = None
+    max_g_num: Optional[int] = None
+    max_g_tag: Optional[str] = None
+    tags_seen: List[str] = []
+    tags_set = set()
+    m2v_rev: Optional[str] = None
+    first_line: Optional[int] = None
+    metal_plugin_seen = False
+
+    for idx, ln in enumerate(lines, 1):
+        if "MetalPluginName" in ln and "RedwoodMetal" in ln:
+            metal_plugin_seen = True
+            if first_line is None:
+                first_line = idx
+        m_gen = REDWOOD_METAL_GEN_RE.search(ln)
+        if m_gen:
+            g_i = int(m_gen.group(1))
+            if explicit_gen is None or g_i > explicit_gen:
+                explicit_gen = g_i
+            if first_line is None:
+                first_line = idx
+        if "G" in ln and "-v" in ln:
+            for m_gt in REDWOOD_METAL_GTAG_RE.finditer(ln):
+                g_num = int(m_gt.group(1))
+                tag = m_gt.group(0)
+                if tag not in tags_set:
+                    tags_set.add(tag)
+                    tags_seen.append(tag)
+                if max_g_num is None or g_num > max_g_num:
+                    max_g_num = g_num
+                    max_g_tag = tag
+                    first_line = idx
+        if m2v_rev is None and "m2v " in ln:
+            m_m2v = REDWOOD_METAL_M2V_RE.search(ln)
+            if m_m2v:
+                m2v_rev = m_m2v.group(1)
+
+    gpu_gen = explicit_gen if explicit_gen is not None else max_g_num
+    present = bool(gpu_gen is not None or metal_plugin_seen)
+    is_gpu29 = bool(
+        (gpu_gen is not None and gpu_gen >= 29)
+        or (max_g_tag is not None and max_g_tag.upper().startswith("G29-"))
+    )
+    label: Optional[str] = None
+    if gpu_gen is not None and max_g_tag:
+        label = f"RedwoodMetal_gpu{gpu_gen} ({max_g_tag})"
+    elif gpu_gen is not None:
+        label = f"RedwoodMetal_gpu{gpu_gen}"
+    elif metal_plugin_seen:
+        label = "RedwoodMetal"
+
+    return {
+        "present": present,
+        "gpu_gen": gpu_gen,
+        "latest_tag": max_g_tag,
+        "label": label,
+        "is_gpu29": is_gpu29,
+        "tags_count": len(tags_seen),
+        "m2v_rev": m2v_rev,
+        "line": first_line,
+    }
+
+
+_WATERFALL_SUBSYSTEM_SPECS: Tuple[Tuple[str, str, str, str], ...] = (
+    # (key, display_name, first_pattern, ready_pattern)
+    ("usb_ncm_acm", "USB-C CDC-ACM / NCM / MTP", r"QCOM XNU USB CDC ACM|QCOM USB NCM init:", r"QCOM USB NCM init:|QCOM USB MTP init:"),
+    ("ufs_storage", "UFS v24 Storage", r"\bufs:\s*(?:9 partitions|v24:)", r"\bufs:\s*/dev/ufs_var\b.*?\bready\b|\bufs:\s*v24:"),
+    ("dcam_camera", "Camera 4-Sensor dcam / DW9784", r"dcam:\s*live:\s*/dev/redwood-camera ready", r"dcam:\s*live:\s*/dev/redwood-camera ready"),
+    ("ddpu_display", "Display ddpu 3-Slot ZC & 1st Flip", r"ddpu:\s*(?:ctl0 drives pipes|ctl0:|panel:)", r"ddpu:\s*1 frames flipped|ddpu:\s*ctl0 drives pipes"),
+    ("security_aks_effaceable", "KeyStore AKS & EffaceableStorage", r"MiniApple(?:KeyStore|EffaceableStorage):\s*started", r"MiniAppleEffaceableStorage:\s*started|MiniAppleKeyStore:\s*started"),
+    ("nxtouch_input", "Touchscreen nxtouch (240 Hz)", r"nxtouch:\s*ready", r"nxtouch:\s*ready"),
+    ("dgpu_gmu", "Adreno 830 GPU / GMU HFI / ring_nc", r"dgpu:\s*(?:1:\s*GMU|3:\s*THE GMU|ring_nc=)", r"dgpu:\s*(?:ring_nc=|TWO RINGS|3:\s*THE GMU'S MESSAGE QUEUES ARE UP)"),
+    ("adsp_audio", "ADSP & daudio Dual AW88261", r"adsp:\s*the audio DSP|daudio:\s*the DSP's audio framework is ready", r"daudio:\s*the DSP's audio framework is ready|adsp:\s*the audio DSP"),
+    ("sensors_fastrpc", "Sensors FastRPC sensorspd", r"sensors:\s*FastRPC sensorspd active|sensors:\s*Stage 1", r"sensors:\s*Stage 2 auto-enabled|sensors:\s*Stage 1 RO discovery done|sensors:\s*FastRPC sensorspd active"),
+    ("metal_vktest", "Vulkan VKTEST & RedwoodMetal", r"VKTEST:\s*start|MetalPluginName\s*=\s*RedwoodMetal|G\d+(?:r\d+)?-v\d+", r"G\d+(?:r\d+)?-v\d+|VKTEST:\s*PASS|RedwoodMetal_gpu\d+"),
+    ("launchd_ui", "launchd -> backboardd / SpringBoard", r"com\.apple\.xpc\.launchd\|.*?entering ondemand mode", r"com\.apple\.SpringBoard.*?(?:SPAWNED|running|constantly running)|com\.apple\.backboardd.*?(?:SPAWNED|running)"),
+    ("mpss_baseband", "MPSS Modem & HakiosBaseband", r"HakiosBaseband:\s*published|mpss-m1:\s*=== START", r"mpss-m1:\s*boot\s+#\d+\s+MPSS READY in\s+\d+\s*ms"),
+    ("iris_vpu", "Iris VPU v3.5 Firmware", r"iris:\s*firmware ready", r"iris:\s*firmware ready"),
+    ("wifi_wcn7860", "WCN7860 Wi-Fi 7 PCIe / L1SS / Link", r"dwifi:\s*the modem is up|dwifi:\s*ath12k:\s*(?:starting|PCIe L1SS)", r"apple80211:\s*the station says:\s*the link,\s*1|dwifi:\s*ath12k:\s*PCIe L1SS armed|dwifi:\s*the link IS UP"),
+    ("bt_qcc2072", "QCC2072 Bluetooth Stage 2 READY", r"com\.apple\.bluetoothd.*?(?:SPAWNED|uncorking)|bt:\s*Stage 2 READY", r"bt:\s*Stage 2 READY"),
+)
+
+
+def _launchd_ts_to_sec(m: re.Match) -> float:
+    return int(m.group(2)) * 3600.0 + int(m.group(3)) * 60.0 + float(m.group(4))
+
+
+def extract_cold_boot_waterfall(log_text: str) -> Dict[str, Any]:
+    """Extract chronological 15-subsystem cold-boot timing waterfall & RedwoodMetal version from COM6."""
+    lines = (log_text or "").splitlines()
+    # Build ordered launchd wall-clock index (line_1based -> sec)
+    ts_lines: List[Tuple[int, float]] = []
+    for idx, ln in enumerate(lines, 1):
+        if "com.apple.xpc.launchd|" in ln:
+            m_ts = LAUNCHD_TS_RE.search(ln)
+            if m_ts:
+                ts_lines.append((idx, _launchd_ts_to_sec(m_ts)))
+
+    t0_line: Optional[int] = ts_lines[0][0] if ts_lines else None
+    t0_sec: Optional[float] = ts_lines[0][1] if ts_lines else None
+    t_end_sec: Optional[float] = ts_lines[-1][1] if ts_lines else None
+    launchd_span_ms: Optional[int] = None
+    if t0_sec is not None and t_end_sec is not None:
+        dt = t_end_sec - t0_sec
+        if dt < 0:
+            dt += 86400.0
+        launchd_span_ms = int(round(dt * 1000.0))
+
+    def _rel_ms_for_line(line_no: Optional[int]) -> Optional[int]:
+        if line_no is None or t0_line is None or t0_sec is None or line_no < t0_line:
+            return None
+        # Find nearest launchd timestamp at or before line_no (or immediately after within 40 lines)
+        best_sec: Optional[float] = None
+        for tl, tsec in ts_lines:
+            if tl <= line_no:
+                best_sec = tsec
+            else:
+                if best_sec is None and (tl - line_no) <= 40:
+                    best_sec = tsec
+                break
+        if best_sec is None:
+            return None
+        dt = best_sec - t0_sec
+        if dt < -43200.0:
+            dt += 86400.0
+        return max(0, int(round(dt * 1000.0)))
+
+    # Explicit kernel/driver durations
+    pmap_ms: Optional[float] = None
+    m_pmap = PMAP_STARTUP_US_RE.search(log_text or "")
+    if m_pmap:
+        pmap_ms = round(int(m_pmap.group(1)) / 1000.0, 2)
+    mpss_ms: Optional[int] = None
+    m_mpss = MPSS_READY_RE.search(log_text or "")
+    if m_mpss:
+        mpss_ms = int(m_mpss.group(1))
+    dwifi_wait_ms: Optional[int] = None
+    m_dw = DWIFI_WAIT_MS_RE.search(log_text or "")
+    if m_dw:
+        dwifi_wait_ms = int(m_dw.group(1))
+    dwifi_link_ms: Optional[int] = None
+    m_dl = DWIFI_LINK_MS_RE.search(log_text or "")
+    if m_dl:
+        dwifi_link_ms = int(m_dl.group(1))
+    vktest_pass = bool(re.search(r"VKTEST:\s*PASS\b", log_text or "", re.IGNORECASE))
+    rm_info = detect_redwood_metal_version(log_text or "")
+
+    subsystems: List[Dict[str, Any]] = []
+    by_key: Dict[str, Dict[str, Any]] = {}
+    for key, name, first_pat, ready_pat in _WATERFALL_SUBSYSTEM_SPECS:
+        rx_first = re.compile(first_pat, re.IGNORECASE)
+        rx_ready = re.compile(ready_pat, re.IGNORECASE)
+        first_ln: Optional[int] = None
+        ready_ln: Optional[int] = None
+        ready_excerpt = ""
+        for idx, ln in enumerate(lines, 1):
+            if first_ln is None and rx_first.search(ln):
+                first_ln = idx
+            if rx_ready.search(ln):
+                # Prefer highest-priority ready milestone (for ddpu prefer "1 frames flipped", for wifi prefer "the link, 1", for metal prefer G-tag)
+                if ready_ln is None:
+                    ready_ln = idx
+                    ready_excerpt = _redact_pii_excerpt(ln, 110)
+                elif key == "ddpu_display" and "1 frames flipped" in ln:
+                    ready_ln = idx
+                    ready_excerpt = _redact_pii_excerpt(ln, 110)
+                elif key == "wifi_wcn7860" and "the link, 1" in ln and "the link, 1" not in ready_excerpt:
+                    ready_ln = idx
+                    ready_excerpt = _redact_pii_excerpt(ln, 110)
+                elif key == "metal_vktest" and ("G29-v58" in ln or REDWOOD_METAL_GTAG_RE.search(ln)) and "G29-v58" not in ready_excerpt:
+                    ready_ln = idx
+                    ready_excerpt = _redact_pii_excerpt(ln, 110)
+        detected = (first_ln is not None or ready_ln is not None)
+        anchor_ln = ready_ln if ready_ln is not None else first_ln
+        phase = "userspace_post_launchd" if (anchor_ln is not None and t0_line is not None and anchor_ln >= t0_line) else "kernel_pre_launchd"
+        rel_ms = _rel_ms_for_line(anchor_ln)
+        exp_ms: Optional[float] = None
+        if key == "mpss_baseband" and mpss_ms is not None:
+            exp_ms = float(mpss_ms)
+        elif key == "wifi_wcn7860" and dwifi_link_ms is not None:
+            exp_ms = float(dwifi_link_ms)
+        row = {
+            "key": key,
+            "name": name,
+            "detected": detected,
+            "phase": phase if detected else "absent",
+            "first_line": first_ln,
+            "ready_line": ready_ln,
+            "launchd_rel_ms": rel_ms,
+            "explicit_duration_ms": exp_ms,
+            "detail": ready_excerpt or ("not seen in log" if not detected else ""),
+        }
+        subsystems.append(row)
+        by_key[key] = row
+
+    detected_count = sum(1 for s in subsystems if s["detected"])
+    return {
+        "subsystems_total": len(subsystems),
+        "subsystems_detected": detected_count,
+        "launchd_t0_line": t0_line,
+        "launchd_span_ms": launchd_span_ms,
+        "pmap_startup_ms": pmap_ms,
+        "mpss_ready_ms": mpss_ms,
+        "dwifi_waited_ms": dwifi_wait_ms,
+        "dwifi_link_up_ms": dwifi_link_ms,
+        "first_frame_flip_rel_ms": by_key["ddpu_display"]["launchd_rel_ms"],
+        "wifi_link_rel_ms": by_key["wifi_wcn7860"]["launchd_rel_ms"],
+        "bt_ready_rel_ms": by_key["bt_qcc2072"]["launchd_rel_ms"],
+        "vktest_pass": vktest_pass,
+        "redwood_metal": rm_info,
+        "subsystems": subsystems,
+    }
+
+
+def evaluate_runtime_anomaly_gates(
+    log_text: str = "",
+    *,
+    runtime_telemetry: Optional[Dict[str, Any]] = None,
+    launchd_failed_lookup_budget: int = DEFAULT_LAUNCHD_FAILED_LOOKUP_BUDGET,
+    top_noise_prefix_budget: int = DEFAULT_TOP_NOISE_PREFIX_BUDGET,
+) -> Dict[str, Any]:
+    """Evaluate the 5 Wave 48 real-silicon anomaly CI gates across COM6 + optional accept/sysctl telemetry."""
+    rt = runtime_telemetry if isinstance(runtime_telemetry, dict) else {}
+    sysctls = rt.get("sysctls") if isinstance(rt.get("sysctls"), dict) else {}
+    checks_in = rt.get("checks") if isinstance(rt.get("checks"), dict) else {}
+
+    # Gather combined text for optional sysctl / log scanning (without mutating inputs)
+    text_blobs: List[str] = [log_text or ""]
+    for sk in (
+        "hw.nx789j_cpu_stats",
+        "hw.nx789j_fan_stats",
+        "hw.nx789j_chg_thermal",
+        "hw.nx789j_gpu_stats",
+        "hw.nx789j_sensor_stats",
+    ):
+        if sysctls.get(sk):
+            text_blobs.append(str(sysctls[sk]))
+    for cv in checks_in.values():
+        if isinstance(cv, dict):
+            for subk in ("out", "stdout", "logs", "striping_dump_list"):
+                if cv.get(subk):
+                    text_blobs.append(str(cv[subk]))
+        elif isinstance(cv, str):
+            text_blobs.append(cv)
+    combined_blob = "\n".join(b for b in text_blobs if b)
+
+    # --- Gate 1: StripingDump_OFE_*.txt disk leak ---
+    sd_matches = STRIPING_DUMP_FILE_RE.findall(combined_blob)
+    sd_unique = list(dict.fromkeys(sd_matches))
+    sd_count = len(sd_unique)
+    sd_kb: Optional[int] = None
+    for m_sd in STRIPING_DUMP_STAT_RE.finditer(combined_blob):
+        sd_count = max(sd_count, int(m_sd.group(1)))
+        if m_sd.group(2):
+            sd_kb = max(sd_kb or 0, int(m_sd.group(2)))
+    if rt.get("striping_dump_files") is not None:
+        sd_count = max(sd_count, int(rt["striping_dump_files"]))
+    if rt.get("striping_dump_kb") is not None:
+        sd_kb = max(sd_kb or 0, int(rt["striping_dump_kb"]))
+    sd_leak = bool(sd_count > 0 or (sd_kb is not None and sd_kb > 0))
+    sd_mb = round(float(sd_kb) / 1024.0, 2) if sd_kb is not None else None
+    gate1 = {
+        "file_count": sd_count,
+        "total_kb": sd_kb,
+        "total_mb": sd_mb,
+        "sample_files": sd_unique[:5],
+        "leak_detected": sd_leak,
+        "status": "WARN" if sd_leak else "PASS",
+        "code": "P1_CAMERA_STRIPING_DUMP_LEAK" if sd_leak else None,
+        "detail": (
+            f"StripingDump_OFE_*.txt leak detected: files={sd_count}"
+            + (f" ({sd_kb} KB / {sd_mb:.1f} MiB)" if sd_kb is not None and sd_mb is not None else "")
+            if sd_leak
+            else "0 StripingDump_OFE_*.txt leaks"
+        ),
+    }
+
+    # --- Gate 2: batt_dc vs batt_c phantom thermal discrepancy (> 3.0 C P1, battmgr_tempcap=35 aware) ---
+    # Per real-silicon trace (#227): `batt_dc` is raw ADSP `qcom_battmgr` deci-C, whereas `hw.nx789j_fan_stats:batt_c`
+    # may be intentionally clamped at `battmgr_tempcap=35` (or explicit `batt_cap=N`) to prevent iOS thermalmonitord
+    # black-screen dimming. Uncapped sources (`hw.nx789j_chg_thermal`, `hw.nx789j_usbc_stats`) report raw C directly.
+    batt_dc_val: Optional[int] = int(rt["batt_dc"]) if rt.get("batt_dc") is not None else None
+    batt_c_val: Optional[float] = float(rt["batt_c"]) if rt.get("batt_c") is not None else None
+    batt_cap_val: Optional[int] = int(rt["batt_cap"]) if rt.get("batt_cap") is not None else None
+    batt_c_source = "explicit" if batt_c_val is not None else None
+    cpu_str = str(sysctls.get("hw.nx789j_cpu_stats") or combined_blob)
+    if batt_dc_val is None:
+        m_bdc = BATT_DC_RE.search(cpu_str)
+        if m_bdc:
+            v = int(m_bdc.group(1))
+            if -500 < v < 1200:
+                batt_dc_val = v
+    if batt_cap_val is None:
+        m_bcap = BATT_CAP_RE.search(cpu_str)
+        if m_bcap:
+            batt_cap_val = int(m_bcap.group(1))
+    if batt_c_val is None:
+        for src_name, src_txt in (
+            ("chg_thermal", sysctls.get("hw.nx789j_chg_thermal")),
+            ("usbc_stats", sysctls.get("hw.nx789j_usbc_stats")),
+            ("fan_stats", sysctls.get("hw.nx789j_fan_stats")),
+            ("log", combined_blob),
+        ):
+            if not src_txt:
+                continue
+            m_bc = BATT_C_RE.search(str(src_txt))
+            if m_bc:
+                fv = float(m_bc.group(1))
+                if -50.0 < fv < 120.0:
+                    batt_c_val = fv
+                    batt_c_source = src_name
+                    break
+    batt_dc_c = round(batt_dc_val / 10.0, 2) if batt_dc_val is not None else None
+    batt_delta_c: Optional[float] = None
+    batt_signed_c: Optional[float] = None
+    batt_tempcap_clamped = False
+    batt_alert = False
+    cap_c = float(batt_cap_val) if (batt_cap_val is not None and 25 <= batt_cap_val <= 50) else BATT_TEMPCAP_DEFAULT_C
+    if batt_dc_c is not None and batt_c_val is not None and batt_dc_val is not None:
+        batt_signed_c = round(batt_dc_c - batt_c_val, 2)
+        batt_delta_c = round(abs(batt_signed_c), 2)
+        is_uncapped_raw_src = batt_c_source in ("chg_thermal", "usbc_stats")
+        if batt_dc_val > BATT_DC_RUNAWAY_MAX:
+            batt_alert = True
+        elif is_uncapped_raw_src:
+            batt_alert = bool(batt_delta_c > BATT_TEMP_DISCREPANCY_MAX_C)
+        else:
+            # Capped iOS thermal source (`fan_stats` / `battmgr_tempcap=35` / explicit `batt_cap`)
+            if abs(batt_c_val - cap_c) < 0.05 and int(round(cap_c * 10.0)) <= batt_dc_val <= BATT_TEMPCAP_RAW_MAX_DC:
+                batt_tempcap_clamped = True
+                batt_alert = False
+            elif (batt_c_val < cap_c and batt_delta_c > BATT_TEMP_DISCREPANCY_MAX_C) or (batt_dc_val < int(round(batt_c_val * 10.0)) - 30) or (batt_delta_c > BATT_TEMP_DISCREPANCY_MAX_C):
+                batt_alert = True
+    if batt_delta_c is not None and batt_dc_c is not None and batt_c_val is not None and batt_signed_c is not None:
+        if batt_tempcap_clamped:
+            g2_det = (
+                f"battmgr_tempcap={cap_c:.0f}C clamped (raw batt_dc={batt_dc_val}={batt_dc_c:.1f}C vs capped batt_c={batt_c_val:.1f}C, expected anti-blackscreen clamp)"
+            )
+        else:
+            g2_det = (
+                f"batt_dc={batt_dc_val} ({batt_dc_c:.1f}C) vs batt_c={batt_c_val:.1f}C [{batt_c_source}] "
+                f"delta={batt_signed_c:+.1f}C (|delta|={batt_delta_c:.1f}C {'>' if batt_alert else '<='} {BATT_TEMP_DISCREPANCY_MAX_C:.1f}C)"
+            )
+    else:
+        g2_det = "batt_dc/batt_c pair not present"
+    gate2 = {
+        "batt_dc": batt_dc_val,
+        "batt_dc_c": batt_dc_c,
+        "batt_c": batt_c_val,
+        "batt_c_source": batt_c_source,
+        "batt_cap": batt_cap_val,
+        "tempcap_clamped": batt_tempcap_clamped,
+        "delta_c": batt_delta_c,
+        "effective_delta_c": 0.0 if batt_tempcap_clamped else batt_delta_c,
+        "signed_delta_c": batt_signed_c,
+        "threshold_c": BATT_TEMP_DISCREPANCY_MAX_C,
+        "status": ("WARN" if batt_alert else "PASS") if batt_delta_c is not None else "N/A",
+        "code": "P1_BATT_TEMP_DISCREPANCY" if batt_alert else None,
+        "detail": g2_det,
+    }
+
+    # --- Gate 3: GPU pre_wakes ratio (> 20% WARN / > 25% FAIL) ---
+    gpu_blob = str(sysctls.get("hw.nx789j_gpu_stats") or combined_blob)
+    pre_wakes_v: Optional[int] = int(rt["pre_wakes"]) if rt.get("pre_wakes") is not None else None
+    submits_tot_v: Optional[int] = int(rt["submits_total"]) if rt.get("submits_total") is not None else None
+    if pre_wakes_v is None:
+        m_pw = GPU_PRE_WAKES_RE.search(gpu_blob)
+        if m_pw:
+            pre_wakes_v = int(m_pw.group(1))
+    if submits_tot_v is None:
+        m_r0 = GPU_SUBMITS_R0_RE.search(gpu_blob)
+        m_r1 = GPU_SUBMITS_R1_RE.search(gpu_blob)
+        if m_r0 or m_r1:
+            submits_tot_v = (int(m_r0.group(1)) if m_r0 else 0) + (int(m_r1.group(1)) if m_r1 else 0)
+        else:
+            m_nc = GPU_NC_SUB_RE.search(gpu_blob)
+            if m_nc:
+                submits_tot_v = int(m_nc.group(1))
+    pw_pct: Optional[float] = None
+    pw_status = "N/A"
+    pw_code: Optional[str] = None
+    if pre_wakes_v is not None and submits_tot_v is not None and submits_tot_v > 0:
+        pw_pct = round(100.0 * float(pre_wakes_v) / float(submits_tot_v), 2)
+        if pw_pct > GPU_PRE_WAKES_FAIL_PCT:
+            pw_status = "FAIL"
+            pw_code = "GPU_PRE_WAKES_RATIO_FAIL"
+        elif pw_pct > GPU_PRE_WAKES_WARN_PCT:
+            pw_status = "WARN"
+            pw_code = "P1_GPU_PRE_WAKES_RATIO_WARN"
+        else:
+            pw_status = "PASS"
+    gate3 = {
+        "pre_wakes": pre_wakes_v,
+        "submits_total": submits_tot_v,
+        "pre_wakes_pct": pw_pct,
+        "warn_pct": GPU_PRE_WAKES_WARN_PCT,
+        "fail_pct": GPU_PRE_WAKES_FAIL_PCT,
+        "status": pw_status,
+        "code": pw_code,
+        "detail": (
+            f"pre_wakes={pre_wakes_v}/{submits_tot_v} ({pw_pct:.2f}%, warn>{GPU_PRE_WAKES_WARN_PCT:.0f}% fail>{GPU_PRE_WAKES_FAIL_PCT:.0f}%)"
+            if pw_pct is not None
+            else "gpu pre_wakes telemetry not present"
+        ),
+    }
+
+    # --- Gate 4: Stationary accel indication rate (> 50 Hz @ hz=20) ---
+    sens_blob = str(sysctls.get("hw.nx789j_sensor_stats") or combined_blob)
+    sens_hz: Optional[int] = int(rt["sensor_hz"]) if rt.get("sensor_hz") is not None else None
+    accel_cnt: Optional[int] = int(rt["accel_count"]) if rt.get("accel_count") is not None else None
+    accel_win_s: Optional[float] = float(rt["accel_window_s"]) if rt.get("accel_window_s") is not None else None
+    accel_rate_hz: Optional[float] = float(rt["accel_rate_hz"]) if rt.get("accel_rate_hz") is not None else None
+    if sens_hz is None:
+        m_shz = SENSOR_HZ_RE.search(sens_blob)
+        if m_shz and ("accel:" in sens_blob or "suids=" in sens_blob or "accel_rate_hz=" in sens_blob or "accel_hz=" in sens_blob):
+            sens_hz = int(m_shz.group(1))
+    if accel_cnt is None:
+        m_ac = SENSOR_ACCEL_C_RE.search(sens_blob)
+        if m_ac:
+            accel_cnt = int(m_ac.group(1))
+    if accel_rate_hz is None:
+        m_ar = SENSOR_ACCEL_RATE_RE.search(sens_blob)
+        if m_ar:
+            accel_rate_hz = float(m_ar.group(1))
+    if accel_win_s is None:
+        for wk in ("uptime_s", "sensor_window_s", "duration_s"):
+            if rt.get(wk) is not None and float(rt[wk]) > 0:
+                accel_win_s = float(rt[wk])
+                break
+        if accel_win_s is None:
+            m_ws = SENSOR_WINDOW_S_RE.search(sens_blob)
+            if m_ws and float(m_ws.group(1)) > 0:
+                accel_win_s = float(m_ws.group(1))
+    if accel_rate_hz is None and accel_cnt is not None and accel_win_s is not None and accel_win_s > 0:
+        accel_rate_hz = round(float(accel_cnt) / float(accel_win_s), 2)
+    rerr_cnt: Optional[int] = None
+    rerr_detail: Optional[str] = None
+    m_re = SENSOR_RERR_RE.search(sens_blob)
+    if m_re and ("rpc=" in sens_blob or "suids=" in sens_blob):
+        rerr_cnt = int(m_re.group(1))
+        rerr_detail = m_re.group(2)
+    accel_limit_hz = SENSOR_ACCEL_RATE_MAX_HZ if (sens_hz is None or sens_hz <= SENSOR_ACCEL_TARGET_HZ_REF) else max(SENSOR_ACCEL_RATE_MAX_HZ, float(sens_hz) * 2.5)
+    accel_alert = bool(accel_rate_hz is not None and accel_rate_hz > accel_limit_hz)
+    gate4 = {
+        "hz": sens_hz,
+        "accel_count": accel_cnt,
+        "window_s": accel_win_s,
+        "accel_rate_hz": accel_rate_hz,
+        "max_hz": accel_limit_hz,
+        "rerr": rerr_cnt,
+        "rerr_detail": rerr_detail,
+        "status": ("WARN" if accel_alert else "PASS") if accel_rate_hz is not None else "N/A",
+        "code": "P1_SENSOR_ACCEL_RATE_ANOMALY" if accel_alert else None,
+        "detail": (
+            f"accel_rate={accel_rate_hz:.2f}Hz @ hz={sens_hz if sens_hz is not None else '?'} (limit<={accel_limit_hz:.1f}Hz"
+            + (f", c={accel_cnt}/{accel_win_s:.0f}s" if accel_cnt is not None and accel_win_s is not None else "")
+            + ")"
+            if accel_rate_hz is not None
+            else "stationary accel rate telemetry not present"
+        ),
+    }
+
+    # --- Gate 5: COM6 Top Noise Prefixes & launchd failed lookup / activation budget ---
+    pfx_counts: "collections.Counter[str]" = collections.Counter()
+    fl_counts: "collections.Counter[str]" = collections.Counter()
+    fa_counts: "collections.Counter[str]" = collections.Counter()
+    boot_err_total = 0
+    for ln in (log_text or "").splitlines():
+        has_launchd = ("com.apple.xpc.launchd|" in ln)
+        if "failed lookup:" in ln:
+            fl_hits = LAUNCHD_FAILED_LOOKUP_RE.findall(ln)
+            for svc in (fl_hits if fl_hits else ["unknown"]):
+                fl_counts[svc] += 1
+        if "failed activation:" in ln:
+            fa_hits = LAUNCHD_FAILED_ACT_RE.findall(ln)
+            for svc in (fa_hits if fa_hits else ["unknown"]):
+                fa_counts[svc] += 1
+        if "Failed to bootstrap path:" in ln:
+            boot_err_total += len(LAUNCHD_BOOTSTRAP_ERR_RE.findall(ln)) or 1
+        if has_launchd:
+            continue
+        m_p = COM6_PREFIX_RE.match(ln)
+        if m_p:
+            tok = (m_p.group(1) or m_p.group(2) or "").strip()
+            if tok and not tok.startswith("0x") and not tok.isdigit():
+                pfx_counts[tok] += 1
+
+    top_prefixes = [{"prefix": k, "lines": int(v)} for k, v in pfx_counts.most_common(15)]
+    top_pfx_name = top_prefixes[0]["prefix"] if top_prefixes else None
+    top_pfx_lines = top_prefixes[0]["lines"] if top_prefixes else 0
+    fl_total = int(sum(fl_counts.values()))
+    fa_total = int(sum(fa_counts.values()))
+    top_pfx_over = bool(top_noise_prefix_budget > 0 and top_pfx_lines > top_noise_prefix_budget)
+    fl_over = bool(launchd_failed_lookup_budget > 0 and fl_total > launchd_failed_lookup_budget)
+    g5_codes: List[str] = []
+    if top_pfx_over:
+        g5_codes.append("P1_COM6_TOP_NOISE_BUDGET")
+    if fl_over:
+        g5_codes.append("P1_LAUNCHD_FAILED_LOOKUP_BUDGET")
+    gate5 = {
+        "top_prefixes": top_prefixes,
+        "top_prefix_name": top_pfx_name,
+        "top_prefix_lines": top_pfx_lines,
+        "top_prefix_budget": int(top_noise_prefix_budget),
+        "top_prefix_over_budget": top_pfx_over,
+        "mobileassetd_lines": int(pfx_counts.get("mobileassetd", 0)),
+        "redwood26_lines": int(pfx_counts.get("redwood26", 0)),
+        "minisandbox_lines": int(pfx_counts.get("minisandbox", 0)),
+        "adsp_lines": int(pfx_counts.get("adsp", 0)),
+        "vktest_lines": int(pfx_counts.get("VKTEST", 0)),
+        "umd_init_lines": int(pfx_counts.get("UMD_INIT", 0)),
+        "launchd_failed_lookup_total": fl_total,
+        "launchd_failed_lookup_unique": len(fl_counts),
+        "launchd_failed_lookup_top": [{"service": k, "count": int(v)} for k, v in fl_counts.most_common(12)],
+        "launchd_failed_lookup_budget": int(launchd_failed_lookup_budget),
+        "launchd_failed_lookup_over_budget": fl_over,
+        "launchd_failed_activation_total": fa_total,
+        "launchd_failed_activation_top": [{"service": k, "count": int(v)} for k, v in fa_counts.most_common(10)],
+        "launchd_bootstrap_errors_total": boot_err_total,
+        "status": "WARN" if g5_codes else "PASS",
+        "codes": g5_codes,
+        "detail": (
+            f"top_prefix={top_pfx_name or '-'}({top_pfx_lines}/{top_noise_prefix_budget}), "
+            f"failed_lookup={fl_total}/{launchd_failed_lookup_budget} (unique={len(fl_counts)}), "
+            f"failed_activation={fa_total}, bootstrap_err={boot_err_total}"
+        ),
+    }
+
+    return {
+        "striping_dump_leak": gate1,
+        "batt_temp_discrepancy": gate2,
+        "gpu_pre_wakes": gate3,
+        "sensor_accel_rate": gate4,
+        "com6_noise_and_launchd_budget": gate5,
+    }
+
+
 def analyze_com6_text(
     log_text: str,
     *,
@@ -340,6 +924,9 @@ def analyze_com6_text(
     strict_p1: bool = False,
     usb_loss_warn_threshold: int = 0,
     cam_ois_sysctl: Optional[Any] = None,
+    runtime_telemetry: Optional[Dict[str, Any]] = None,
+    launchd_failed_lookup_budget: int = DEFAULT_LAUNCHD_FAILED_LOOKUP_BUDGET,
+    top_noise_prefix_budget: int = DEFAULT_TOP_NOISE_PREFIX_BUDGET,
 ) -> Dict[str, Any]:
     """Audit a raw COM6 serial boot log for P0 crashes/panics, P1 subsystem alerts & boot confirmations."""
     lines = log_text.splitlines()
@@ -406,6 +993,10 @@ def analyze_com6_text(
         "zero_lun5_writes": False,
         "baseband_services": None,
         "wifi_pcie_aspm_l1ss": False,
+        "wifi_dma_peak_kib": None,
+        "redwood_metal": None,
+        "redwood_metal_label": None,
+        "redwood_metal_gpu29": False,
     }
 
     for idx, raw_line in enumerate(lines, 1):
@@ -843,6 +1434,23 @@ def analyze_com6_text(
                 boot_conf["baseband_services"] = f"{m_bs.group(1)}/{m_bs.group(2)}"
         if "dwifi:" in raw_line and WIFI_L1SS_RE.search(raw_line):
             boot_conf["wifi_pcie_aspm_l1ss"] = True
+        if "KiB peak" in raw_line and "dwifi:" in raw_line:
+            m_dp = DWIFI_DMA_PEAK_RE.search(raw_line)
+            if m_dp:
+                boot_conf["wifi_dma_peak_kib"] = max(int(boot_conf["wifi_dma_peak_kib"] or 0), int(m_dp.group(1)))
+
+    # Wave 48: 15-subsystem cold-boot waterfall, RedwoodMetal G29-v58 & 5 runtime anomaly CI gates
+    waterfall = extract_cold_boot_waterfall(log_text)
+    rm_info = waterfall["redwood_metal"]
+    boot_conf["redwood_metal"] = rm_info
+    boot_conf["redwood_metal_label"] = rm_info.get("label")
+    boot_conf["redwood_metal_gpu29"] = bool(rm_info.get("is_gpu29"))
+    rt_gates = evaluate_runtime_anomaly_gates(
+        log_text,
+        runtime_telemetry=runtime_telemetry,
+        launchd_failed_lookup_budget=launchd_failed_lookup_budget,
+        top_noise_prefix_budget=top_noise_prefix_budget,
+    )
 
     # Resolve hw.nx789j_cam_ois integer telemetry (external sysctl capture overrides log-only observation)
     if cam_ois_sysctl is not None:
@@ -1119,6 +1727,105 @@ def analyze_com6_text(
         f"started={boot_conf['effaceable_started']} crypto_pass={boot_conf['effaceable_crypto_pass']} errors={len(eff_errors)}",
     )
 
+    # --- Wave 48: 5 Real-Silicon Anomaly CI Gates ---
+    g1_sd = rt_gates["striping_dump_leak"]
+    if g1_sd["leak_detected"]:
+        p1_warnings.append({
+            "code": "P1_CAMERA_STRIPING_DUMP_LEAK",
+            "severity": "P1_HIGH",
+            "count": max(1, int(g1_sd["file_count"])),
+            "detail": g1_sd["detail"],
+        })
+        warnings.append(f"P1_CAMERA_STRIPING_DUMP_LEAK: {g1_sd['detail']}")
+    _chk(
+        "w48_camera_zero_striping_dump_leak",
+        (not strict_p1) or (not g1_sd["leak_detected"]),
+        g1_sd["detail"],
+    )
+
+    g2_bt = rt_gates["batt_temp_discrepancy"]
+    if g2_bt["status"] == "WARN":
+        p1_warnings.append({
+            "code": "P1_BATT_TEMP_DISCREPANCY",
+            "severity": "P1_HIGH",
+            "count": 1,
+            "detail": g2_bt["detail"],
+        })
+        warnings.append(f"P1_BATT_TEMP_DISCREPANCY: {g2_bt['detail']}")
+    _chk(
+        "w48_batt_dc_vs_batt_c_within_3c",
+        (not strict_p1) or (g2_bt["status"] != "WARN"),
+        g2_bt["detail"],
+    )
+
+    g3_pw = rt_gates["gpu_pre_wakes"]
+    if g3_pw["status"] == "FAIL":
+        safety_breaches.append("GPU_PRE_WAKES_RATIO_FAIL")
+        p0_findings.append({
+            "code": "GPU_PRE_WAKES_RATIO_FAIL",
+            "severity": "P0_CRITICAL",
+            "count": 1,
+            "first_line": None,
+            "detail": g3_pw["detail"],
+        })
+    elif g3_pw["status"] == "WARN":
+        p1_warnings.append({
+            "code": "P1_GPU_PRE_WAKES_RATIO_WARN",
+            "severity": "P1_HIGH",
+            "count": 1,
+            "detail": g3_pw["detail"],
+        })
+        warnings.append(f"P1_GPU_PRE_WAKES_RATIO_WARN: {g3_pw['detail']}")
+    _chk(
+        "w48_gpu_pre_wakes_within_budget",
+        (g3_pw["status"] != "FAIL") and ((not strict_p1) or (g3_pw["status"] != "WARN")),
+        g3_pw["detail"],
+    )
+
+    g4_ac = rt_gates["sensor_accel_rate"]
+    if g4_ac["status"] == "WARN":
+        p1_warnings.append({
+            "code": "P1_SENSOR_ACCEL_RATE_ANOMALY",
+            "severity": "P1_HIGH",
+            "count": 1,
+            "detail": g4_ac["detail"],
+        })
+        warnings.append(f"P1_SENSOR_ACCEL_RATE_ANOMALY: {g4_ac['detail']}")
+    _chk(
+        "w48_sensor_stationary_accel_rate_within_50hz",
+        (not strict_p1) or (g4_ac["status"] != "WARN"),
+        g4_ac["detail"],
+    )
+
+    g5_nl = rt_gates["com6_noise_and_launchd_budget"]
+    if g5_nl["top_prefix_over_budget"]:
+        det = f"top_prefix={g5_nl['top_prefix_name']} lines={g5_nl['top_prefix_lines']} > budget={g5_nl['top_prefix_budget']}"
+        p1_warnings.append({
+            "code": "P1_COM6_TOP_NOISE_BUDGET",
+            "severity": "P1_HIGH",
+            "count": int(g5_nl["top_prefix_lines"]),
+            "detail": det,
+        })
+        warnings.append(f"P1_COM6_TOP_NOISE_BUDGET: {det}")
+    if g5_nl["launchd_failed_lookup_over_budget"]:
+        top_svc = (g5_nl["launchd_failed_lookup_top"] or [{}])[0]
+        det = (
+            f"launchd failed_lookup={g5_nl['launchd_failed_lookup_total']} > budget={g5_nl['launchd_failed_lookup_budget']} "
+            f"(unique={g5_nl['launchd_failed_lookup_unique']}, top={top_svc.get('service', '-')}[{top_svc.get('count', 0)}x])"
+        )
+        p1_warnings.append({
+            "code": "P1_LAUNCHD_FAILED_LOOKUP_BUDGET",
+            "severity": "P1_HIGH",
+            "count": int(g5_nl["launchd_failed_lookup_total"]),
+            "detail": det,
+        })
+        warnings.append(f"P1_LAUNCHD_FAILED_LOOKUP_BUDGET: {det}")
+    _chk(
+        "w48_com6_noise_and_launchd_lookup_budget",
+        (not strict_p1) or (not g5_nl["top_prefix_over_budget"] and not g5_nl["launchd_failed_lookup_over_budget"]),
+        g5_nl["detail"],
+    )
+
     checks_passed = sum(1 for c in checks if c["pass"])
     checks_failed = len(checks) - checks_passed
     p0_count = len(p0_findings)
@@ -1205,6 +1912,8 @@ def analyze_com6_text(
             "effaceable_errors": eff_errors,
         },
         "boot_confirmations": boot_conf,
+        "cold_boot_waterfall": waterfall,
+        "runtime_anomaly_gates": rt_gates,
         "checks": checks,
     }
 
@@ -1215,6 +1924,9 @@ def analyze_com6_file(
     strict_p1: bool = False,
     usb_loss_warn_threshold: int = 0,
     cam_ois_sysctl: Optional[Any] = None,
+    runtime_telemetry: Optional[Dict[str, Any]] = None,
+    launchd_failed_lookup_budget: int = DEFAULT_LAUNCHD_FAILED_LOOKUP_BUDGET,
+    top_noise_prefix_budget: int = DEFAULT_TOP_NOISE_PREFIX_BUDGET,
 ) -> Dict[str, Any]:
     """Read and analyze a COM6 serial log file strictly read-only."""
     p = pathlib.Path(com6_path)
@@ -1227,6 +1939,9 @@ def analyze_com6_file(
         strict_p1=strict_p1,
         usb_loss_warn_threshold=usb_loss_warn_threshold,
         cam_ois_sysctl=cam_ois_sysctl,
+        runtime_telemetry=runtime_telemetry,
+        launchd_failed_lookup_budget=launchd_failed_lookup_budget,
+        top_noise_prefix_budget=top_noise_prefix_budget,
     )
 
 
@@ -1318,7 +2033,40 @@ def format_com6_forensics_markdown(
         f"- **GPU Normal-NC (`ring_nc`)**: ok=`{bc.get('gpu_ring_nc_ok')}` splash_zc=`{bc.get('gpu_splash_zc_pass')}` (L{bc.get('gpu_ring_nc_line') or '-'})",
         f"- **PSCI OSI**: init=`{bc.get('psci_init_seen')}` ldr_osi=`{bc.get('psci_ldr_osi')}` runtime_osi=`{bc.get('psci_runtime_osi')}` max_cl5=`{bc.get('psci_max_cl5')}` err=`{bc.get('psci_err')}`",
         f"- **Camera / Baseband / Wi-Fi**: dcam_ready=`{bc.get('dcam_ready')}` ois_hw=`{bc.get('dcam_ois_hw')}` cam3ad=`{bc.get('cam3ad_spawned')}` mpss_ms=`{bc.get('mpss_ready_ms')}` zero_lun5=`{bc.get('zero_lun5_writes')}` bb_svcs=`{bc.get('baseband_services')}` wifi_l1ss=`{bc.get('wifi_pcie_aspm_l1ss')}`",
+        f"- **RedwoodMetal GPU Banner**: `{bc.get('redwood_metal_label') or '-'}` (`gpu29={bc.get('redwood_metal_gpu29', False)}`)",
     ])
+
+    wf = report.get("cold_boot_waterfall")
+    if isinstance(wf, dict) and wf.get("subsystems"):
+        lines.extend([
+            "",
+            f"## 15-Subsystem Cold-Boot Waterfall (`{wf.get('subsystems_detected', 0)}/{wf.get('subsystems_total', 15)}` detected, launchd_span=`{wf.get('launchd_span_ms')}ms`, 1st_flip=`+{wf.get('first_frame_flip_rel_ms')}ms`, wifi=`+{wf.get('wifi_link_rel_ms')}ms`, bt=`+{wf.get('bt_ready_rel_ms')}ms`)",
+            "| # | Subsystem | Phase | Ready Line | Rel to launchd | Explicit | Detail |",
+            "| ---: | --- | --- | ---: | ---: | ---: | --- |",
+        ])
+        for i_s, sub in enumerate(wf["subsystems"], 1):
+            rel_s = f"+{sub['launchd_rel_ms']} ms" if sub.get("launchd_rel_ms") is not None else "-"
+            exp_s = f"{sub['explicit_duration_ms']:.0f} ms" if sub.get("explicit_duration_ms") is not None else "-"
+            rln = f"L{sub['ready_line']}" if sub.get("ready_line") is not None else "-"
+            lines.append(f"| {i_s} | {sub['name']} | `{sub['phase']}` | {rln} | {rel_s} | {exp_s} | {sub.get('detail') or '-'} |")
+
+    rtg = report.get("runtime_anomaly_gates")
+    if isinstance(rtg, dict):
+        lines.extend([
+            "",
+            "## Runtime Anomaly & Noise Budget CI Gates (Wave 48)",
+            "| Gate | Status | Detail |",
+            "| --- | :---: | --- |",
+        ])
+        for gkey, glbl in (
+            ("striping_dump_leak", "Camera StripingDump_OFE_*.txt Disk Leak"),
+            ("batt_temp_discrepancy", "Battery batt_dc vs batt_c Delta (>3.0C P1)"),
+            ("gpu_pre_wakes", "GPU pre_wakes Ratio (>20% WARN / >25% FAIL)"),
+            ("sensor_accel_rate", "Stationary accel Rate (>50 Hz @ hz=20)"),
+            ("com6_noise_and_launchd_budget", "COM6 Top Noise & launchd failed lookup Budget"),
+        ):
+            gv = rtg.get(gkey) or {}
+            lines.append(f"| {glbl} | **{gv.get('status', 'N/A')}** | {gv.get('detail', '-')} |")
     return "\n".join(lines) + "\n"
 
 
@@ -1373,8 +2121,52 @@ def render_com6_forensics_html(
             ("zero_lun5_writes", "ZERO LUN5 Writes Confirmed"),
             ("baseband_services", "HakiosBaseband Services Published"),
             ("wifi_pcie_aspm_l1ss", "WCN7860 PCIe ASPM/L1SS Armed"),
+            ("redwood_metal_label", "RedwoodMetal GPU Banner"),
+            ("redwood_metal_gpu29", "RedwoodMetal_gpu29 (G29-v58) Active"),
         )
     )
+
+    wf_section = ""
+    wf = report.get("cold_boot_waterfall")
+    if isinstance(wf, dict) and wf.get("subsystems"):
+        wf_rows = []
+        for i_s, sub in enumerate(wf["subsystems"], 1):
+            rel_s = f"+{sub['launchd_rel_ms']} ms" if sub.get("launchd_rel_ms") is not None else "-"
+            rln = f"L{sub['ready_line']}" if sub.get("ready_line") is not None else "-"
+            wf_rows.append(
+                f"<tr><td>{i_s}</td><td><b>{esc(sub['name'])}</b></td><td><code>{esc(sub['phase'])}</code></td>"
+                f"<td><code>{esc(rln)}</code></td><td><code>{esc(rel_s)}</code></td>"
+                f"<td>{esc(sub.get('detail') or '-')}</td></tr>"
+            )
+        wf_section = (
+            f"<section class=\"card\"><h2>15-Subsystem Cold-Boot Waterfall ({int(wf.get('subsystems_detected', 0))}/{int(wf.get('subsystems_total', 15))} detected)</h2>"
+            "<table><thead><tr><th>#</th><th>Subsystem</th><th>Phase</th><th>Ready Line</th><th>Rel to launchd</th><th>Detail</th></tr></thead>"
+            "<tbody>" + "\n".join(wf_rows) + "</tbody></table></section>\n"
+        )
+
+    rtg_section = ""
+    rtg = report.get("runtime_anomaly_gates")
+    if isinstance(rtg, dict):
+        rtg_rows = []
+        for gkey, glbl in (
+            ("striping_dump_leak", "StripingDump_OFE_*.txt Disk Leak"),
+            ("batt_temp_discrepancy", "Battery batt_dc vs batt_c Delta (>3.0C)"),
+            ("gpu_pre_wakes", "GPU pre_wakes Ratio (>20% WARN / >25% FAIL)"),
+            ("sensor_accel_rate", "Stationary accel Rate (>50 Hz @ hz=20)"),
+            ("com6_noise_and_launchd_budget", "COM6 Top Noise & launchd failed lookup Budget"),
+        ):
+            gv = rtg.get(gkey) or {}
+            st = str(gv.get("status") or "N/A")
+            pcls = "pill-fail" if st == "FAIL" else ("pill-warn" if st == "WARN" else "pill-ok")
+            rtg_rows.append(
+                f"<tr><td><b>{esc(glbl)}</b></td><td><span class='pill {pcls}'>{esc(st)}</span></td>"
+                f"<td>{esc(gv.get('detail', '-'))}</td></tr>"
+            )
+        rtg_section = (
+            "<section class=\"card\"><h2>Wave 48 Runtime Anomaly &amp; Noise Budget CI Gates</h2>"
+            "<table><thead><tr><th>Gate</th><th>Status</th><th>Evidence</th></tr></thead>"
+            "<tbody>" + "\n".join(rtg_rows) + "</tbody></table></section>\n"
+        )
 
     css = (
         "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.45;}"
@@ -1387,7 +2179,7 @@ def render_com6_forensics_html(
         "table{width:100%;border-collapse:collapse;font-size:0.84rem;}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #334155;}"
         "th{color:#94a3b8;background:#162033;}code{background:#0f172a;padding:1px 5px;border-radius:4px;font-family:ui-monospace,Consolas,monospace;font-size:0.82em;color:#cbd5e1;}"
         ".pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:0.74rem;font-weight:700;}"
-        ".pill-fail{background:#7f1d1d;color:#fecaca;}.pill-warn{background:#78350f;color:#fde68a;}.ok-row{color:#86efac;text-align:center;padding:10px;}"
+        ".pill-fail{background:#7f1d1d;color:#fecaca;}.pill-warn{background:#78350f;color:#fde68a;}.pill-ok{background:#14532d;color:#86efac;}.ok-row{color:#86efac;text-align:center;padding:10px;}"
         "footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:18px;}"
     )
     strict_tag = " [STRICT-P1]" if report.get("strict_p1") else ""
@@ -1403,7 +2195,9 @@ def render_com6_forensics_html(
         "<tbody>" + "\n".join(p1_rows) + "</tbody></table></section>\n"
         "<section class=\"card\"><h2>Boot Confirmations</h2><table><thead><tr><th>Subsystem Milestone</th><th>Observed Value</th></tr></thead>"
         "<tbody>" + bc_rows + "</tbody></table></section>\n"
-        "<footer>Generated offline by scripts/cam_eval/com6_forensics.py (zero external assets).</footer>\n"
+        + wf_section
+        + rtg_section
+        + "<footer>Generated offline by scripts/cam_eval/com6_forensics.py (zero external assets).</footer>\n"
         "</div></body>\n</html>\n"
     )
 
@@ -1551,7 +2345,51 @@ def run_offline_com6_forensics_suite() -> Dict[str, Any]:
         ),
     })
 
-    # 7 Negative fail-closed guards (ALL MUST BE CAUGHT)
+    # Positive 4 (Wave 48): 15-subsystem waterfall + RedwoodMetal_gpu29 (G29-v58) + all 5 clean anomaly gates
+    w48_clean_log = "\n".join([
+        "QCOM USB NCM init: en=1 rsn=0 eps=32/16",
+        "pmap_startup() init/release time: 30101 microsec",
+        "ufs: /dev/ufs_var (18432 MB) ready",
+        "ddpu: ctl0 drives pipes 0x3 (3-slot ZC ready)",
+        "MiniAppleKeyStore: started (crypto_selftest=PASS, kdf=argon2id 16384KiB x2)",
+        "nxtouch: ready (rate 240 Hz)",
+        "adsp: the audio DSP is being brought up beside the system's start (adsp=1)",
+        "daudio: the DSP's audio framework is ready (after 5 tries)",
+        "sensors: FastRPC sensorspd active (dom=1, ext4=1)",
+        "sensors: Stage 2 auto-enabled (en=0x3, found=1/5)",
+        "VKTEST: start (service PandoraAdrenoGpu)",
+        "VKTEST: PASS (0 failures)",
+        clean_log.rstrip("\n"),
+        "com.apple.xpc.launchd|2026-12-08 17:34:08.953750 (system) <Notice>: entering ondemand mode",
+        "com.apple.xpc.launchd|2026-12-08 17:34:09.126409 (user/501/com.apple.SpringBoard [11]) <Notice>: service spawned",
+        "iris: firmware ready: vpu35_4v.mbn (2388680 B)",
+        "4+G27-v58+G28-v58+G29-v58 + m2v 87a869f7+0001..0014+0096",
+        "com.apple.xpc.launchd|2026-12-08 17:34:11.828062 (user/501) <Notice>: frame ready",
+        "ddpu: 1 frames flipped (1 zero-copy, 0 not taken within 40 ms)",
+        "apple80211: the station says: the link, 1",
+        "com.apple.xpc.launchd|2026-12-08 17:34:15.646960 (user/501) <Notice>: bt ready",
+        "bt: Stage 2 READY (baud=3200000, shared_rails_touched=0)",
+    ]) + "\n"
+    w48_clean_rt = {
+        "striping_dump_files": 0,
+        "striping_dump_kb": 0,
+        "uptime_s": 1920,
+        "sysctls": {
+            "hw.nx789j_cpu_stats": "gov=1 batt_dc=390 soc_dc=450",
+            "hw.nx789j_chg_thermal": "level=1 batt_c=39.0 pmic_wr=0",
+            "hw.nx789j_gpu_stats": "ready=1 submits_r0=30000 submits_r1=333 pre_wakes=3200",
+            "hw.nx789j_sensor_stats": "state=running hz=20 suids=[accel:424d(n=1,st=0,c=38400)] rpc=running(rerr=0)",
+        },
+    }
+    r_w48 = analyze_com6_text(w48_clean_log, source="wave48_clean_w23e.log", strict_p1=True, runtime_telemetry=w48_clean_rt)
+    _rec("wave48-waterfall-15sub-g29-and-5-gates-clean", {
+        "strict_p1_pass": r_w48["verdict"] == "PASS" and r_w48["overall_pass"] is True,
+        "waterfall_15_of_15": r_w48["cold_boot_waterfall"]["subsystems_total"] == 15 and r_w48["cold_boot_waterfall"]["subsystems_detected"] == 15,
+        "redwood_metal_g29_detected": r_w48["boot_confirmations"]["redwood_metal_gpu29"] is True and r_w48["boot_confirmations"]["redwood_metal_label"] == "RedwoodMetal_gpu29 (G29-v58)",
+        "all_5_gates_pass": all(r_w48["runtime_anomaly_gates"][k]["status"] == "PASS" for k in ("striping_dump_leak", "batt_temp_discrepancy", "gpu_pre_wakes", "sensor_accel_rate", "com6_noise_and_launchd_budget")),
+    })
+
+    # 12 Negative fail-closed guards (7 original + 5 Wave 48 real-silicon anomalies; ALL MUST BE CAUGHT)
     # 1. Full v58-wave17 real-silicon 6-class anomaly excerpt
     r_w17 = analyze_com6_text(_make_offline_v58w17_failure_excerpt(), source="v58_wave17_real_excerpt.log")
     g1 = (
@@ -1605,6 +2443,97 @@ def run_offline_com6_forensics_suite() -> Dict[str, Any]:
         and len(r_ep["p1"]["effaceable_errors"]) == 1
     ) else "MISSED"
 
+    # 8. Wave 48 Gate 1: StripingDump_OFE_*.txt disk leak
+    r_sd = analyze_com6_text(
+        clean_log + "StripingDump_OFE_TITAN980_OFE_PIPELINE_BAYER_PROCESS_DS4_frame_1_Input.txt\n",
+        strict_p1=True,
+        runtime_telemetry={"striping_dump_files": 288, "striping_dump_kb": 115208},
+    )
+    neg_guards["neg_w48_striping_dump_disk_leak"] = "CAUGHT" if (
+        not r_sd["overall_pass"]
+        and "P1_CAMERA_STRIPING_DUMP_LEAK" in r_sd["strict_p1_blockers"]
+        and r_sd["runtime_anomaly_gates"]["striping_dump_leak"]["file_count"] == 288
+    ) else "MISSED"
+
+    # 9. Wave 48 Gate 2: batt_dc vs batt_c real sensor discrepancy (> 3.0C P1) while allowing battmgr_tempcap=35 clamp
+    r_bd_cap_ok = analyze_com6_text(
+        clean_log,
+        strict_p1=True,
+        runtime_telemetry={"sysctls": {"hw.nx789j_cpu_stats": "batt_dc=400 batt_cap=35 btherm=1/1", "hw.nx789j_fan_stats": "batt_c=35"}},
+    )
+    r_bd_subcap = analyze_com6_text(
+        clean_log,
+        strict_p1=True,
+        runtime_telemetry={"sysctls": {"hw.nx789j_cpu_stats": "batt_dc=360", "hw.nx789j_fan_stats": "batt_c=30"}},
+    )
+    r_bd_raw_bad = analyze_com6_text(
+        clean_log,
+        strict_p1=True,
+        runtime_telemetry={"sysctls": {"hw.nx789j_cpu_stats": "batt_dc=400", "hw.nx789j_chg_thermal": "batt_c=35.0"}},
+    )
+    r_bd_runaway = analyze_com6_text(
+        clean_log,
+        strict_p1=True,
+        runtime_telemetry={"sysctls": {"hw.nx789j_cpu_stats": "batt_dc=560", "hw.nx789j_fan_stats": "batt_c=35"}},
+    )
+    neg_guards["neg_w48_batt_dc_vs_batt_c_discrepancy"] = "CAUGHT" if (
+        r_bd_cap_ok["overall_pass"]
+        and r_bd_cap_ok["runtime_anomaly_gates"]["batt_temp_discrepancy"]["tempcap_clamped"] is True
+        and not r_bd_subcap["overall_pass"]
+        and "P1_BATT_TEMP_DISCREPANCY" in r_bd_subcap["strict_p1_blockers"]
+        and not r_bd_raw_bad["overall_pass"]
+        and "P1_BATT_TEMP_DISCREPANCY" in r_bd_raw_bad["strict_p1_blockers"]
+        and not r_bd_runaway["overall_pass"]
+        and "P1_BATT_TEMP_DISCREPANCY" in r_bd_runaway["strict_p1_blockers"]
+    ) else "MISSED"
+
+    # 10. Wave 48 Gate 3: GPU pre_wakes 23.97% WARN & 26.0% FAIL
+    r_pw_w = analyze_com6_text(
+        clean_log,
+        strict_p1=False,
+        runtime_telemetry={"sysctls": {"hw.nx789j_gpu_stats": "submits_r0=29000 submits_r1=1333 pre_wakes=7270"}},
+    )
+    r_pw_f = analyze_com6_text(
+        clean_log,
+        strict_p1=False,
+        runtime_telemetry={"sysctls": {"hw.nx789j_gpu_stats": "submits_r0=29000 submits_r1=1333 pre_wakes=7887"}},
+    )
+    neg_guards["neg_w48_gpu_pre_wakes_warn_and_fail"] = "CAUGHT" if (
+        r_pw_w["verdict"] == "WARN"
+        and r_pw_w["runtime_anomaly_gates"]["gpu_pre_wakes"]["status"] == "WARN"
+        and r_pw_f["verdict"] == "FAIL"
+        and not r_pw_f["overall_pass"]
+        and "GPU_PRE_WAKES_RATIO_FAIL" in r_pw_f["safety_breaches"]
+    ) else "MISSED"
+
+    # 11. Wave 48 Gate 4: Stationary accel rate 101.74 Hz > 50 Hz @ hz=20
+    r_ac = analyze_com6_text(
+        clean_log,
+        strict_p1=True,
+        runtime_telemetry={
+            "uptime_s": 1920,
+            "sysctls": {"hw.nx789j_sensor_stats": "hz=20 suids=[accel:424d(n=1,st=0,c=195339)] rpc=running(rerr=1(16:0x24:0x14))"},
+        },
+    )
+    neg_guards["neg_w48_sensor_accel_rate_storm"] = "CAUGHT" if (
+        not r_ac["overall_pass"]
+        and "P1_SENSOR_ACCEL_RATE_ANOMALY" in r_ac["strict_p1_blockers"]
+        and (r_ac["runtime_anomaly_gates"]["sensor_accel_rate"]["accel_rate_hz"] or 0.0) > 100.0
+    ) else "MISSED"
+
+    # 12. Wave 48 Gate 5: COM6 top noise prefix & launchd failed lookup budget overrun
+    noisy_log = (
+        clean_log
+        + ("mobileassetd: AppleImage4 [DEBUG] queried property: iuob\n" * 405)
+        + ("com.apple.xpc.launchd|2026-12-08 17:34:10.100000 (user/501) <Warning>: failed lookup: name = com.apple.nfcd.hwmanager, error = 3\n" * 405)
+    )
+    r_nl = analyze_com6_text(noisy_log, strict_p1=True)
+    neg_guards["neg_w48_com6_noise_and_launchd_lookup_budget"] = "CAUGHT" if (
+        not r_nl["overall_pass"]
+        and "P1_COM6_TOP_NOISE_BUDGET" in r_nl["strict_p1_blockers"]
+        and "P1_LAUNCHD_FAILED_LOOKUP_BUDGET" in r_nl["strict_p1_blockers"]
+    ) else "MISSED"
+
     for st in neg_guards.values():
         if st == "CAUGHT":
             total_passed += 1
@@ -1636,6 +2565,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--usb-loss-threshold", type=int, default=0, help="Warn threshold for QCOM USB LOSS counters (default: 0)")
     ap.add_argument("--cam-ois-sysctl", default=None, help="Optional hw.nx789j_cam_ois value (ASCII int or raw binary string)")
     ap.add_argument("--cam-ois-file", type=pathlib.Path, help="Optional file containing raw hw.nx789j_cam_ois capture bytes")
+    ap.add_argument("--accept-json", type=pathlib.Path, help="Optional *accept*.json for batt_dc/batt_c, pre_wakes, accel & StripingDump anomaly gates")
+    ap.add_argument("--launchd-lookup-budget", type=int, default=DEFAULT_LAUNCHD_FAILED_LOOKUP_BUDGET, help=f"Budget for launchd failed lookup count (default: {DEFAULT_LAUNCHD_FAILED_LOOKUP_BUDGET})")
+    ap.add_argument("--noise-prefix-budget", type=int, default=DEFAULT_TOP_NOISE_PREFIX_BUDGET, help=f"Budget for single top non-launchd COM6 prefix lines (default: {DEFAULT_TOP_NOISE_PREFIX_BUDGET})")
     ap.add_argument("--json-out", type=pathlib.Path, help="Write structured JSON report (pure LF)")
     ap.add_argument("--md-out", type=pathlib.Path, help="Write concise Markdown summary (pure LF)")
     ap.add_argument("--html-out", type=pathlib.Path, help="Write zero-CDN offline HTML5 report (pure LF)")
@@ -1659,11 +2591,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cam_ois_file is not None:
         cam_ois_raw = args.cam_ois_file.read_bytes()
 
+    rt_obj: Optional[Dict[str, Any]] = None
+    if args.accept_json is not None:
+        rt_obj = json.loads(args.accept_json.read_text(encoding="utf-8", errors="replace"))
+
     rep = analyze_com6_file(
         args.com6_log,
         strict_p1=args.strict_p1,
         usb_loss_warn_threshold=args.usb_loss_threshold,
         cam_ois_sysctl=cam_ois_raw,
+        runtime_telemetry=rt_obj,
+        launchd_failed_lookup_budget=args.launchd_lookup_budget,
+        top_noise_prefix_budget=args.noise_prefix_budget,
     )
     jtxt = json.dumps(rep, indent=2, ensure_ascii=False) + "\n"
     mtxt = format_com6_forensics_markdown(rep)

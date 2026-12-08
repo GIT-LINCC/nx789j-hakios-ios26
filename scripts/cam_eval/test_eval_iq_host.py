@@ -7811,7 +7811,7 @@ class TestEvalIQ(unittest.TestCase):
         fx = json.loads(r_fx.stdout)
         self.assertEqual(fx["schema"], "nx789j.com6.forensics.v1")
         self.assertEqual(fx["verdict"], "PASS")
-        self.assertEqual(len(fx["negative_guards"]), 7)
+        self.assertEqual(len(fx["negative_guards"]), 12)
         self.assertEqual(set(fx["negative_guards"].values()), {"CAUGHT"})
 
         # 2) Full v58-wave17 real-silicon 6-class anomaly excerpt via CLI -> rc=2 FAIL, PII redacted, pure LF, zero CDN

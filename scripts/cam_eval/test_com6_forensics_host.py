@@ -1678,6 +1678,246 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             self.assertNotIn("http://", ht.lower())
             self.assertNotIn("https://", ht.lower())
 
+    def test_26_wave48_5_runtime_anomaly_gates_batt_tempcap_pre_wakes_accel_striping_noise(self) -> None:
+        base_log = "\n".join([
+            "QCOM USB NCM init: en=1 rsn=0 eps=32/16",
+            "pmap_startup() init/release time: 30101 microsec",
+            "ufs: /dev/ufs_var (18432 MB) ready",
+            "ddpu: ctl0 drives pipes 0x3 (3-slot ZC ready)",
+            "MiniAppleKeyStore: started (crypto_selftest=PASS, kdf=argon2id 16384KiB x2)",
+            "nxtouch: ready (rate 240 Hz)",
+            "adsp: the audio DSP is being brought up beside the system's start (adsp=1)",
+            "daudio: the DSP's audio framework is ready (after 5 tries)",
+            "sensors: FastRPC sensorspd active (dom=1, ext4=1)",
+            "sensors: Stage 2 auto-enabled (en=0x3, found=1/5)",
+            "VKTEST: start (service PandoraAdrenoGpu)",
+            "VKTEST: PASS (0 failures)",
+            c6f._make_offline_healthy_com6_log().rstrip("\n"),
+            "com.apple.xpc.launchd|2026-12-08 17:34:08.953750 (system) <Notice>: entering ondemand mode",
+            "com.apple.xpc.launchd|2026-12-08 17:34:09.126409 (user/501/com.apple.SpringBoard [11]) <Notice>: service spawned",
+            "iris: firmware ready: vpu35_4v.mbn (2388680 B)",
+            "4+G27-v58+G28-v58+G29-v58 + m2v 87a869f7+0001..0014+0096",
+            "com.apple.xpc.launchd|2026-12-08 17:34:11.828062 (user/501) <Notice>: frame ready",
+            "ddpu: 1 frames flipped (1 zero-copy, 0 not taken within 40 ms)",
+            "apple80211: the station says: the link, 1",
+            "com.apple.xpc.launchd|2026-12-08 17:34:15.646960 (user/501) <Notice>: bt ready",
+            "bt: Stage 2 READY (baud=3200000, shared_rails_touched=0)",
+        ]) + "\n"
+
+        # Gate 1: StripingDump_OFE_*.txt disk leak (0 PASS, 288 files / 115208 KB CAUGHT)
+        r_sd_ok = c6f.analyze_com6_text(base_log, strict_p1=True, runtime_telemetry={"striping_dump_files": 0, "striping_dump_kb": 0})
+        self.assertEqual(r_sd_ok["verdict"], "PASS")
+        self.assertEqual(r_sd_ok["runtime_anomaly_gates"]["striping_dump_leak"]["status"], "PASS")
+        r_sd_bad = c6f.analyze_com6_text(
+            base_log + "StripingDump_OFE_TITAN980_OFE_PIPELINE_BAYER_PROCESS_DS4_frame_1_Input.txt\n",
+            strict_p1=True,
+            runtime_telemetry={"striping_dump_files": 288, "striping_dump_kb": 115208},
+        )
+        self.assertFalse(r_sd_bad["overall_pass"])
+        self.assertIn("P1_CAMERA_STRIPING_DUMP_LEAK", r_sd_bad["strict_p1_blockers"])
+        self.assertEqual(r_sd_bad["runtime_anomaly_gates"]["striping_dump_leak"]["file_count"], 288)
+
+        # Gate 2: batt_dc vs batt_c (>3.0C P1) WITH battmgr_tempcap=35 awareness (#227)
+        for lbl, sysc, expect_pass, expect_clamped in (
+            ("tempcap_35_at_40c_ok", {"hw.nx789j_cpu_stats": "batt_dc=400 batt_cap=35", "hw.nx789j_fan_stats": "batt_c=35"}, True, True),
+            ("tempcap_35_implicit_40c_ok", {"hw.nx789j_cpu_stats": "batt_dc=400", "hw.nx789j_fan_stats": "batt_c=35"}, True, True),
+            ("raw_chg_39_vs_390_ok", {"hw.nx789j_cpu_stats": "batt_dc=390", "hw.nx789j_chg_thermal": "batt_c=39.0"}, True, False),
+            ("subcap_30_vs_360_fail", {"hw.nx789j_cpu_stats": "batt_dc=360", "hw.nx789j_fan_stats": "batt_c=30"}, False, False),
+            ("inverted_35_vs_310_fail", {"hw.nx789j_cpu_stats": "batt_dc=310", "hw.nx789j_fan_stats": "batt_c=35"}, False, False),
+            ("runaway_560_vs_35_fail", {"hw.nx789j_cpu_stats": "batt_dc=560", "hw.nx789j_fan_stats": "batt_c=35"}, False, False),
+            ("uncapped_raw_chg_35_vs_400_fail", {"hw.nx789j_cpu_stats": "batt_dc=400", "hw.nx789j_chg_thermal": "batt_c=35.0"}, False, False),
+        ):
+            rb = c6f.analyze_com6_text(base_log, strict_p1=True, runtime_telemetry={"sysctls": sysc})
+            g2 = rb["runtime_anomaly_gates"]["batt_temp_discrepancy"]
+            self.assertEqual(rb["overall_pass"], expect_pass, f"{lbl}: {g2}")
+            self.assertEqual(g2["tempcap_clamped"], expect_clamped, lbl)
+            if not expect_pass:
+                self.assertIn("P1_BATT_TEMP_DISCREPANCY", rb["strict_p1_blockers"], lbl)
+
+        # Gate 3: GPU pre_wakes (>20% WARN / >25% FAIL)
+        for lbl, pw, tot, exp_st, exp_ver_std in (
+            ("10pct_pass", 3200, 30333, "PASS", "PASS"),
+            ("20pct_exact_pass", 6066, 30333, "PASS", "PASS"),
+            ("23_97pct_w23e_warn", 7270, 30333, "WARN", "WARN"),
+            ("25pct_exact_warn", 7583, 30333, "WARN", "WARN"),
+            ("26pct_fail", 7887, 30333, "FAIL", "FAIL"),
+        ):
+            rp = c6f.analyze_com6_text(
+                base_log,
+                strict_p1=False,
+                runtime_telemetry={"sysctls": {"hw.nx789j_gpu_stats": f"submits_r0={tot} submits_r1=0 pre_wakes={pw}"}},
+            )
+            self.assertEqual(rp["runtime_anomaly_gates"]["gpu_pre_wakes"]["status"], exp_st, lbl)
+            self.assertEqual(rp["verdict"], exp_ver_std, lbl)
+            if exp_st == "FAIL":
+                self.assertFalse(rp["overall_pass"], lbl)
+                self.assertIn("GPU_PRE_WAKES_RATIO_FAIL", rp["safety_breaches"], lbl)
+
+        # Gate 4: Stationary accel indication rate (>50 Hz @ hz=20)
+        for lbl, ac_cnt, win_s, exp_pass in (
+            ("20hz_ok", 38400, 1920, True),
+            ("50hz_boundary_ok", 96000, 1920, True),
+            ("101_74hz_w23e_storm_fail", 195339, 1920, False),
+        ):
+            ra = c6f.analyze_com6_text(
+                base_log,
+                strict_p1=True,
+                runtime_telemetry={
+                    "uptime_s": win_s,
+                    "sysctls": {"hw.nx789j_sensor_stats": f"hz=20 suids=[accel:424d(n=1,st=0,c={ac_cnt})] rpc=running(rerr=1(16:0x24:0x14))"},
+                },
+            )
+            self.assertEqual(ra["overall_pass"], exp_pass, lbl)
+            g4 = ra["runtime_anomaly_gates"]["sensor_accel_rate"]
+            self.assertEqual(g4["rerr"], 1)
+            if not exp_pass:
+                self.assertIn("P1_SENSOR_ACCEL_RATE_ANOMALY", ra["strict_p1_blockers"])
+
+        # Gate 5: COM6 Top Noise Prefixes & launchd failed lookup custom budget enforcement
+        noisy = (
+            base_log
+            + ("mobileassetd: AppleImage4 [DEBUG] queried property: iuob\n" * 180)
+            + ("com.apple.xpc.launchd|2026-12-08 17:34:12.000000 (user/501) <Warning>: failed lookup: name = com.apple.nfcd.hwmanager, error = 3\n" * 220)
+        )
+        r_nl_def = c6f.analyze_com6_text(noisy, strict_p1=True)
+        self.assertTrue(r_nl_def["overall_pass"])
+        r_nl_tight = c6f.analyze_com6_text(noisy, strict_p1=True, launchd_failed_lookup_budget=200, top_noise_prefix_budget=150)
+        self.assertFalse(r_nl_tight["overall_pass"])
+        self.assertIn("P1_COM6_TOP_NOISE_BUDGET", r_nl_tight["strict_p1_blockers"])
+        self.assertIn("P1_LAUNCHD_FAILED_LOOKUP_BUDGET", r_nl_tight["strict_p1_blockers"])
+
+        # Fleet Dashboard & wave_compare_live integration + pure LF / zero-CDN / XSS check
+        with tempfile.TemporaryDirectory(prefix="test_w48_fd_") as td:
+            tdp = pathlib.Path(td)
+            mrepo = tdp / "mrepo"
+            (mrepo / "scripts").mkdir(parents=True)
+            wdir = tdp / "t155-full-platform-v58-wave23e"
+            wdir.mkdir()
+            acc_23e = {
+                "trial": "t155-full-platform-v58-wave23e",
+                "git_commit": "d02771a000000",
+                "uptime_s": 1920,
+                "striping_dump_files": 0,
+                "sysctls": {
+                    "hw.nx789j_cpu_stats": "batt_dc=400 batt_cap=35 soc_dc=440 cl5_den=0",
+                    "hw.nx789j_fan_stats": "batt_c=35",
+                    "hw.nx789j_gpu_stats": "ready=1 submits_r0=29000 submits_r1=1333 pre_wakes=3500 slumber_bus_kbps=0",
+                    "hw.nx789j_sensor_stats": "hz=20 suids=[accel:424d(n=1,st=0,c=38400)] rpc=running(rerr=0)",
+                },
+            }
+            (wdir / "v58_wave23e_accept.json").write_text(json.dumps(acc_23e) + "\n", encoding="utf-8", newline="\n")
+            (wdir / "com6_v58_wave23e_boot_20261208-173113.log").write_text(base_log, encoding="utf-8", newline="\n")
+            snap = fd.extract_silicon_wave_snapshot(wdir, mrepo, replay_com6=False, strict_p1=True)
+            self.assertTrue(snap["overall_pass"], snap)
+            sil = snap["silicon_telemetry"]
+            self.assertTrue(sil["redwood_metal_gpu29"])
+            self.assertEqual(sil["redwood_metal_label"], "RedwoodMetal_gpu29 (G29-v58)")
+            self.assertEqual(sil["cold_boot_waterfall_detected"], 15)
+            self.assertTrue(sil["batt_tempcap_clamped"])
+            md = fd.render_fleet_markdown(snap)
+            ht = fd.render_fleet_html(snap, title="Wave 48 <script>w48()</script>")
+            self.assertIn("RedwoodMetal_gpu29 (G29-v58)", md)
+            self.assertIn("RedwoodMetal_gpu29 (G29-v58)", ht)
+            self.assertIn("15/15", md)
+            self.assertNotIn("<script>w48()</script>", ht)
+            self.assertIn("&lt;script&gt;w48()&lt;/script&gt;", ht)
+            self.assertNotIn("\r", md)
+            self.assertNotIn("\r", ht)
+
+            # wave_compare_live catches all 4 hard breaches when injected into candidate
+            m_clean = wcl.extract_wave_metrics(acc_23e, base_log, label="clean")
+            for b_lbl, mut_acc, exp_sb in (
+                ("sd_leak", dict(acc_23e, striping_dump_files=12), "CAMERA_STRIPING_DUMP_LEAK"),
+                ("batt_raw", dict(acc_23e, sysctls=dict(acc_23e["sysctls"], **{"hw.nx789j_chg_thermal": "batt_c=35.0"})), "BATT_TEMP_DISCREPANCY_OVER_3C"),
+                ("pw_fail", dict(acc_23e, sysctls=dict(acc_23e["sysctls"], **{"hw.nx789j_gpu_stats": "submits_r0=30000 submits_r1=333 pre_wakes=8000"})), "GPU_PRE_WAKES_RATIO_FAIL"),
+                ("accel_storm", dict(acc_23e, sysctls=dict(acc_23e["sysctls"], **{"hw.nx789j_sensor_stats": "hz=20 suids=[accel:424d(n=1,st=0,c=195339)]"})), "SENSOR_ACCEL_RATE_ANOMALY"),
+            ):
+                dm = wcl.compare_waves(m_clean, wcl.extract_wave_metrics(mut_acc, base_log, label=b_lbl))
+                self.assertFalse(dm["overall_pass"], f"{b_lbl} must fail closed")
+                self.assertIn(exp_sb, dm["safety_breaches"], b_lbl)
+
+    def test_27_wave48_real_silicon_v58w23e_15sub_waterfall_g29_and_8wave_trend(self) -> None:
+        perf_root = pathlib.Path(r"L:\hakios-artifacts\nx789j\perf")
+        real_8_dirs = [
+            perf_root / "t155-full-platform-v58-wave16",
+            perf_root / "t155-full-platform-v58-wave17",
+            perf_root / "t155-full-platform-v58-wave18",
+            perf_root / "t155-full-platform-v58-wave19",
+            perf_root / "t155-full-platform-v58-wave20",
+            perf_root / "t155-full-platform-v58-wave21",
+            perf_root / "t155-full-platform-v58-wave23",
+            perf_root / "t155-full-platform-v58-wave23e",
+        ]
+        w23e_log = perf_root / "t155-full-platform-v58-wave23e" / "com6_v58_wave23e_boot_20261208-173113.log"
+        if w23e_log.is_file() and all(d.is_dir() for d in real_8_dirs):
+            # 1) Direct com6_forensics audit on real v58-wave23e boot log
+            rep = c6f.analyze_com6_file(w23e_log, strict_p1=True)
+            self.assertEqual((rep["verdict"], rep["p0_count"], rep["p1_count"]), ("PASS", 0, 0))
+            self.assertEqual(rep["lines_scanned"], 6661)
+            self.assertTrue(rep["boot_confirmations"]["redwood_metal_gpu29"])
+            self.assertEqual(rep["boot_confirmations"]["redwood_metal_label"], "RedwoodMetal_gpu29 (G29-v58)")
+            self.assertEqual(rep["boot_confirmations"]["wifi_dma_peak_kib"], 43755)
+            wf = rep["cold_boot_waterfall"]
+            self.assertEqual((wf["subsystems_detected"], wf["subsystems_total"]), (15, 15))
+            self.assertEqual(wf["mpss_ready_ms"], 582)
+            g5 = rep["runtime_anomaly_gates"]["com6_noise_and_launchd_budget"]
+            self.assertEqual(g5["launchd_failed_lookup_total"], 288)
+            self.assertEqual(g5["mobileassetd_lines"], 338)
+            self.assertEqual(g5["redwood26_lines"], 179)
+
+            # 2) Full 8-wave real-silicon trend (v58-wave16..wave23e) MUST exit 0 under --fail-on-regression
+            with tempfile.TemporaryDirectory(prefix="test_w48_real8_") as td:
+                tdp = pathlib.Path(td)
+                j_out, m_out, h_out = tdp / "r8.json", tdp / "r8.md", tdp / "r8.html"
+                r = subprocess.run(
+                    [
+                        sys.executable, str(THIS_DIR / "wave_compare_live.py"),
+                        "--wave-dirs", *(str(d) for d in real_8_dirs),
+                        "--json-out", str(j_out), "--md-out", str(m_out), "--html-out", str(h_out),
+                        "--fail-on-regression",
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                tr = json.loads(j_out.read_text(encoding="utf-8"))
+                self.assertEqual((tr["verdict"], tr["trend_outcome"], tr["wave_count"]), ("PASS", "IMPROVED", 8))
+                rows = tr["rows"]
+                self.assertTrue(all(row["cold_boot_waterfall_detected"] == 15 for row in rows))
+                self.assertEqual(rows[0]["redwood_metal_label"], "RedwoodMetal_gpu26 (G26-v58)")
+                self.assertEqual(rows[-2]["redwood_metal_label"], "RedwoodMetal_gpu27 (G27-v58)")
+                self.assertEqual(rows[-1]["redwood_metal_label"], "RedwoodMetal_gpu29 (G29-v58)")
+                self.assertTrue(rows[-1]["redwood_metal_gpu29"])
+                self.assertEqual((rows[0]["com6_total_lines"], rows[-1]["com6_total_lines"]), (10534, 6661))
+                self.assertEqual((rows[0]["targeted_5_noise_lines"], rows[-1]["targeted_5_noise_lines"]), (923, 154))
+                self.assertLess(rows[-1]["wifi_link_rel_ms"], rows[0]["wifi_link_rel_ms"])
+                self.assertLess(rows[-1]["bt_ready_rel_ms"], rows[0]["bt_ready_rel_ms"])
+                for fp in (j_out, m_out, h_out):
+                    raw = fp.read_bytes()
+                    self.assertEqual(raw.count(b"\r"), 0, f"CR in {fp.name}")
+                    self.assertNotIn(b"0000052445730001", raw)
+                self.assertIn("<svg ", h_out.read_text(encoding="utf-8"))
+
+            # 3) fleet_dashboard silicon snapshot on real v58-wave23e
+            snap23e = fd.extract_silicon_wave_snapshot(real_8_dirs[-1], THIS_DIR.parents[1], replay_com6=False, strict_p1=True)
+            self.assertTrue(snap23e["overall_pass"])
+            self.assertTrue(snap23e["silicon_telemetry"]["redwood_metal_gpu29"])
+            self.assertEqual(snap23e["silicon_telemetry"]["cold_boot_waterfall_detected"], 15)
+        else:
+            # Portable headless Linux/xiaoxin fallback: 8-wave synthetic evolution (v58-wave16..wave23e, 0 skips)
+            raw4 = wcl._make_offline_4wave_trend_fixtures()
+            w19_acc, w19_c6 = raw4[-1][1], raw4[-1][2]
+            synth_labels = ("v58-wave16", "v58-wave17", "v58-wave18", "v58-wave19", "v58-wave20", "v58-wave21", "v58-wave23", "v58-wave23e")
+            ms = []
+            for idx_w, lbl in enumerate(synth_labels):
+                gtag = "G26-v58" if idx_w < 6 else ("G27-v58" if idx_w == 6 else "G29-v58")
+                c6 = w19_c6 + f"4+{gtag} + m2v 87a869f7+0001..0014+0096\n"
+                ms.append(wcl.extract_wave_metrics(w19_acc, c6, label=lbl, source=f"{lbl}.log"))
+            tr = wcl.build_wave_trend(ms)
+            self.assertEqual((tr["verdict"], tr["wave_count"]), ("PASS", 8))
+            self.assertEqual(tr["rows"][-1]["redwood_metal_label"], "RedwoodMetal_gpu29 (G29-v58)")
+            self.assertTrue(tr["rows"][-1]["redwood_metal_gpu29"])
+            self.assertIn("<svg ", wcl.render_wave_trend_html(tr))
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestCom6ForensicsAndM3UdcHost)

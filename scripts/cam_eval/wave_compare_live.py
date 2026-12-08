@@ -522,9 +522,19 @@ def extract_wave_metrics(
         cam_ois_raw = sysctls.get("hw.nx789j_cam_ois")
     cam_ois_parsed = c6f.parse_cam_ois_sysctl(cam_ois_raw)
 
-    # Full COM6 forensics (default + strict-p1)
-    c6_strict = c6f.analyze_com6_text(com6_text or "", source=source, strict_p1=True, cam_ois_sysctl=cam_ois_raw)
+    # Full COM6 forensics (default + strict-p1, incl. Wave 48 15-sub waterfall, G29-v58 & 5 runtime anomaly gates)
+    c6_strict = c6f.analyze_com6_text(
+        com6_text or "",
+        source=source,
+        strict_p1=True,
+        cam_ois_sysctl=cam_ois_raw,
+        runtime_telemetry=acc,
+    )
     noise = analyze_com6_noise_and_thermal(com6_text or "")
+    wf = c6_strict.get("cold_boot_waterfall") or {}
+    rtg = c6_strict.get("runtime_anomaly_gates") or {}
+    bc = c6_strict.get("boot_confirmations") or {}
+    rm_info = wf.get("redwood_metal") or {}
 
     # Wi-Fi 7 stats (35..48+ fields)
     wifi_raw = _find_sysctl_str(acc, "hw.nx789j_wifi_stats", fallback_check_substr="wifi")
@@ -595,6 +605,17 @@ def extract_wave_metrics(
     tn_breakdown = {tp_k: int(noise["prefix_counts"].get(tp_k, 0)) for tp_k in _TARGETED_NOISE_PREFIXES}
     tn_total = sum(tn_breakdown.values())
 
+    # Wi-Fi DMA peak KiB: prefer hw.nx789j_wifi_stats, fallback to COM6 `dwifi: ath12k: still up (DMA N KiB peak)`
+    wifi_hp_peak_kib = wifi_p.get("hp_peak_kib")
+    if wifi_hp_peak_kib is None and bc.get("wifi_dma_peak_kib") is not None:
+        wifi_hp_peak_kib = int(bc["wifi_dma_peak_kib"])
+
+    g1_sd = rtg.get("striping_dump_leak") or {}
+    g2_bt = rtg.get("batt_temp_discrepancy") or {}
+    g3_pw = rtg.get("gpu_pre_wakes") or {}
+    g4_ac = rtg.get("sensor_accel_rate") or {}
+    g5_nl = rtg.get("com6_noise_and_launchd_budget") or {}
+
     return {
         "label": str(label),
         "trial": str(acc.get("trial") or label),
@@ -622,7 +643,7 @@ def extract_wave_metrics(
         "bb_ssr_count": len(p1["baseband_ssr_events"]),
         "wifi": wifi_p,
         "wifi_field_count": int(wifi_p["field_count"]),
-        "wifi_hp_peak_kib": wifi_p.get("hp_peak_kib"),
+        "wifi_hp_peak_kib": wifi_hp_peak_kib,
         "wifi_hp_oom": wifi_p.get("hp_oom"),
         "wifi_hp_bad_frees": wifi_p.get("hp_bad_frees"),
         "wifi_rddm": wifi_p.get("rddm"),
@@ -686,6 +707,36 @@ def extract_wave_metrics(
         "eff_crypto_ok": eff_p.get("crypto_ok"),
         "eff_werr": eff_p.get("werr"),
         "eff_lockers": eff_p.get("lockers"),
+        # Wave 48: RedwoodMetal G29-v58, 15-subsystem waterfall & 5 runtime anomaly gates
+        "redwood_metal_label": rm_info.get("label"),
+        "redwood_metal_gpu_gen": rm_info.get("gpu_gen"),
+        "redwood_metal_gpu29": bool(rm_info.get("is_gpu29")),
+        "cold_boot_waterfall_detected": wf.get("subsystems_detected"),
+        "cold_boot_waterfall_total": wf.get("subsystems_total", 15),
+        "first_frame_flip_rel_ms": wf.get("first_frame_flip_rel_ms"),
+        "wifi_link_rel_ms": wf.get("wifi_link_rel_ms"),
+        "bt_ready_rel_ms": wf.get("bt_ready_rel_ms"),
+        "mpss_ready_ms": wf.get("mpss_ready_ms"),
+        "striping_dump_files": g1_sd.get("file_count"),
+        "striping_dump_kb": g1_sd.get("total_kb"),
+        "batt_temp_delta_c": g2_bt.get("effective_delta_c"),
+        "batt_temp_raw_delta_c": g2_bt.get("delta_c"),
+        "batt_tempcap_clamped": bool(g2_bt.get("tempcap_clamped", False)),
+        "batt_dc_c": g2_bt.get("batt_dc_c"),
+        "batt_c": g2_bt.get("batt_c"),
+        "gpu_pre_wakes": g3_pw.get("pre_wakes"),
+        "gpu_submits_total": g3_pw.get("submits_total"),
+        "gpu_pre_wakes_pct": g3_pw.get("pre_wakes_pct"),
+        "sensor_hz": g4_ac.get("hz"),
+        "sensor_accel_rate_hz": g4_ac.get("accel_rate_hz"),
+        "sensor_rerr": g4_ac.get("rerr"),
+        "top_noise_prefix": g5_nl.get("top_prefix_name"),
+        "top_noise_prefix_lines": g5_nl.get("top_prefix_lines"),
+        "mobileassetd_lines": g5_nl.get("mobileassetd_lines"),
+        "redwood26_lines": g5_nl.get("redwood26_lines"),
+        "launchd_failed_lookup_total": g5_nl.get("launchd_failed_lookup_total"),
+        "launchd_failed_lookup_unique": g5_nl.get("launchd_failed_lookup_unique"),
+        "launchd_failed_activation_total": g5_nl.get("launchd_failed_activation_total"),
     }
 
 
@@ -1075,6 +1126,37 @@ def compare_waves(
         "status": eff_c_status,
     })
     _add_num("eff_werr", "Effaceable Write Errors (werr)", "effaceable", base.get("eff_werr"), cand.get("eff_werr"), lower_is_better=True, target="0", hard_max=0, hard_breach_code="EFFACEABLE_WERR_BREACH")
+
+    # 6. Wave 48 Real-Silicon Anomaly & RedwoodMetal G29 Gates
+    _add_num("striping_dump_files", "Camera StripingDump_OFE_*.txt Files", "camera", base.get("striping_dump_files"), cand.get("striping_dump_files"), lower_is_better=True, target="0", hard_max=0, hard_breach_code="CAMERA_STRIPING_DUMP_LEAK")
+    _add_num("batt_temp_delta_c", "Battery batt_dc vs batt_c Delta", "thermal", base.get("batt_temp_delta_c"), cand.get("batt_temp_delta_c"), unit="°C", lower_is_better=True, target="<=3.0°C", hard_max=c6f.BATT_TEMP_DISCREPANCY_MAX_C, hard_breach_code="BATT_TEMP_DISCREPANCY_OVER_3C", regress_abs_tol=1.0)
+    _add_num("gpu_pre_wakes_pct", "GPU pre_wakes Ratio", "gpu", base.get("gpu_pre_wakes_pct"), cand.get("gpu_pre_wakes_pct"), unit="%", lower_is_better=True, target="<=20% (fail>25%)", hard_max=c6f.GPU_PRE_WAKES_FAIL_PCT, hard_breach_code="GPU_PRE_WAKES_RATIO_FAIL", regress_abs_tol=5.0)
+    sens_hz_c = cand.get("sensor_hz")
+    accel_cap_c = c6f.SENSOR_ACCEL_RATE_MAX_HZ if (sens_hz_c is None or sens_hz_c <= c6f.SENSOR_ACCEL_TARGET_HZ_REF) else max(c6f.SENSOR_ACCEL_RATE_MAX_HZ, float(sens_hz_c) * 2.5)
+    _add_num("sensor_accel_rate_hz", "Stationary accel Indication Rate", "sensors", base.get("sensor_accel_rate_hz"), cand.get("sensor_accel_rate_hz"), unit=" Hz", lower_is_better=True, target="<=50 Hz @ hz=20", hard_max=accel_cap_c, hard_breach_code="SENSOR_ACCEL_RATE_ANOMALY", regress_abs_tol=10.0)
+    _add_num("launchd_failed_lookup_total", "launchd failed lookup Total", "noise", base.get("launchd_failed_lookup_total"), cand.get("launchd_failed_lookup_total"), lower_is_better=True, target="<=400 (lower)", hard_max=c6f.DEFAULT_LAUNCHD_FAILED_LOOKUP_BUDGET, hard_breach_code="LAUNCHD_FAILED_LOOKUP_OVER_BUDGET", regress_pct_tol=15.0)
+    _add_num("top_noise_prefix_lines", "COM6 Top Prefix Lines", "noise", base.get("top_noise_prefix_lines"), cand.get("top_noise_prefix_lines"), unit=" lines", lower_is_better=True, target="<=400 (lower)", hard_max=c6f.DEFAULT_TOP_NOISE_PREFIX_BUDGET, hard_breach_code="COM6_TOP_NOISE_PREFIX_OVER_BUDGET", regress_pct_tol=15.0)
+
+    rm_gb, rm_gc = base.get("redwood_metal_gpu_gen"), cand.get("redwood_metal_gpu_gen")
+    rm_status = "N/A"
+    if cand.get("redwood_metal_label") is not None:
+        if rm_gb is not None and rm_gc is not None and rm_gc > rm_gb:
+            rm_status = "IMPROVED"
+            improvements.append(f"redwood_metal({base.get('redwood_metal_label')}->{cand.get('redwood_metal_label')})")
+        else:
+            rm_status = "UNCHANGED"
+    rows.append({
+        "key": "redwood_metal_label",
+        "label": "RedwoodMetal GPU Banner",
+        "category": "gpu",
+        "base": base.get("redwood_metal_label"),
+        "cand": cand.get("redwood_metal_label"),
+        "delta": (rm_gc - rm_gb) if (rm_gb is not None and rm_gc is not None) else None,
+        "delta_pct": None,
+        "unit": "",
+        "target": "RedwoodMetal_gpu29 (G29-v58)",
+        "status": rm_status,
+    })
 
     # Top COM6 Noise Source Deltas
     b_pref = base.get("com6_prefix_counts") or {}
@@ -1777,6 +1859,19 @@ _TREND_TABLE_METRICS: Tuple[Tuple[str, str, str, str], ...] = (
     ("haptic_dropped", "Haptic Dropped", "", "0"),
     ("eff_state", "Effaceable State", "", "ok"),
     ("eff_werr", "Effaceable werr", "", "0"),
+    ("redwood_metal_label", "RedwoodMetal GPU Banner", "", "G29-v58"),
+    ("cold_boot_waterfall_detected", "Cold-Boot Subsystems (15)", "", "15"),
+    ("first_frame_flip_rel_ms", "1st Frame Flip (+launchd)", " ms", "lower"),
+    ("wifi_link_rel_ms", "Wi-Fi Link Up (+launchd)", " ms", "lower"),
+    ("bt_ready_rel_ms", "BT Stage 2 READY (+launchd)", " ms", "lower"),
+    ("launchd_failed_lookup_total", "launchd failed lookup", "", "<=400"),
+    ("top_noise_prefix_lines", "COM6 Top Prefix Lines", "", "<=400"),
+    ("mobileassetd_lines", "COM6 mobileassetd Lines", "", "lower"),
+    ("redwood26_lines", "COM6 redwood26 Lines", "", "lower"),
+    ("striping_dump_files", "StripingDump_OFE Files", "", "0"),
+    ("batt_temp_delta_c", "Battery batt_dc vs batt_c Delta", "°C", "<=3.0°C"),
+    ("gpu_pre_wakes_pct", "GPU pre_wakes Ratio", "%", "<=20%"),
+    ("sensor_accel_rate_hz", "Stationary accel Rate", " Hz", "<=50 Hz"),
 )
 
 
@@ -1824,6 +1919,23 @@ def _wave_trend_row(w: Dict[str, Any]) -> Dict[str, Any]:
         "eff_crypto": w.get("eff_crypto"),
         "eff_crypto_ok": w.get("eff_crypto_ok"),
         "eff_werr": w.get("eff_werr"),
+        "redwood_metal_label": w.get("redwood_metal_label"),
+        "redwood_metal_gpu_gen": w.get("redwood_metal_gpu_gen"),
+        "redwood_metal_gpu29": bool(w.get("redwood_metal_gpu29", False)),
+        "cold_boot_waterfall_detected": w.get("cold_boot_waterfall_detected"),
+        "first_frame_flip_rel_ms": w.get("first_frame_flip_rel_ms"),
+        "wifi_link_rel_ms": w.get("wifi_link_rel_ms"),
+        "bt_ready_rel_ms": w.get("bt_ready_rel_ms"),
+        "mpss_ready_ms": w.get("mpss_ready_ms"),
+        "launchd_failed_lookup_total": w.get("launchd_failed_lookup_total"),
+        "top_noise_prefix": w.get("top_noise_prefix"),
+        "top_noise_prefix_lines": w.get("top_noise_prefix_lines"),
+        "mobileassetd_lines": w.get("mobileassetd_lines"),
+        "redwood26_lines": w.get("redwood26_lines"),
+        "striping_dump_files": w.get("striping_dump_files"),
+        "batt_temp_delta_c": w.get("batt_temp_delta_c"),
+        "gpu_pre_wakes_pct": w.get("gpu_pre_wakes_pct"),
+        "sensor_accel_rate_hz": w.get("sensor_accel_rate_hz"),
     }
 
 
