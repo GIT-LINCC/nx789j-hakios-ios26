@@ -88,6 +88,12 @@ def gate1_static_and_hygiene() -> str:
         "char buf[1280];",
         "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x ois_rec=%u/%u ois_srvoff=%u ois_rty=%u ois_dfr=%u",
         "ois_probe=%u ois_st=%s vcm_sync=%u",
+        "ois_sw=%u/%u cam_sw=%u",
+        "nx_live_started_mode",
+        "nx_cam_sensor_exp_delay_expected",
+        "nx_cam_sensor_supports_ois",
+        "nx_ois_fsm_should_defer_runtime_switch",
+        "nx_ois_fsm_short_vbi_focus_budget",
         "nx_live_ois_wdog_service_locked",
         "nx_live_ois_center_safe_locked",
         "nx_ois_fsm_wdog_due_burst",
@@ -131,7 +137,7 @@ def gate1_static_and_hygiene() -> str:
             f"live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held={3 if live_on else 0} "
             f"active={live_on} camcc={live_on}/{live_on} q=0 exp_delay=2 exp_w=42 exp_p=41 "
             f"ois_en=1 ois_err=0 ois_fault=0 ois_ok=11 ois_cal=1 ois_last=1 ois_rb={ois_rb} "
-            f"ois_rec=1/1 ois_srvoff=1 ois_rty=2 ois_dfr=4 ois_probe={ois_probe} ois_st={ois_st} vcm_sync={vcm_sync}"
+            f"ois_rec=1/1 ois_srvoff=1 ois_rty=2 ois_dfr=4 ois_probe={ois_probe} ois_st={ois_st} vcm_sync={vcm_sync} ois_sw=3/1 cam_sw=5"
         )
         parsed = vmod.parse_cam_stats(sample)
         assert parsed["present"] is True
@@ -914,6 +920,97 @@ test_2k_w19_init_prequeue_readback_and_state_labels(void)
 	printf("  [C-PASS] 2K (Wave 19): 5-state ois_st labels + pre-queue MOVIE absorb + 0xD013 readback eval + TSan 0-race\n");
 }
 
+static void *
+tsan_w20_switch_reader(void *arg)
+{
+	struct nx_ois_fsm *fsm = (struct nx_ois_fsm *)arg;
+	uint64_t acc = 0ULL;
+	for (uint32_t i = 0u; i < 40000u; i++) {
+		acc += __atomic_load_n(&fsm->mode_switches, __ATOMIC_RELAXED);
+		acc += __atomic_load_n(&fsm->thermal_defers, __ATOMIC_RELAXED);
+		acc += __atomic_load_n(&fsm->live_stat, __ATOMIC_RELAXED);
+		acc += __atomic_load_n(&fsm->ok_checks, __ATOMIC_RELAXED);
+	}
+	return (void *)(uintptr_t)(acc & 1ULL);
+}
+
+static void
+test_2l_w20_prequeue_still_movie_thermal_cooldown_and_tsan(void)
+{
+	struct sim_dw9784 hw;
+	struct nx_ois_fsm fsm;
+	struct nx_ois_plan plan;
+
+	/* 1. 4-sensor stock exp_delay & OIS ownership invariants */
+	assert(nx_cam_sensor_exp_delay_expected(0u) == 1u); /* OV02F10 Macro N+1 */
+	assert(nx_cam_sensor_exp_delay_expected(1u) == 2u); /* OV50E40 Main N+2 */
+	assert(nx_cam_sensor_exp_delay_expected(2u) == 2u); /* OV16A1Q Front UDC N+2 */
+	assert(nx_cam_sensor_exp_delay_expected(3u) == 2u); /* OV50D40 Ultra-Wide N+2 */
+	assert(!nx_cam_sensor_supports_ois(0u) && nx_cam_sensor_supports_ois(1u) &&
+	    !nx_cam_sensor_supports_ois(2u) && !nx_cam_sensor_supports_ois(3u));
+
+	/* 2. Short-VBI OIS + VCM focus contention guard (4K60 2PD VBI = 298 us < 1200 us) */
+	assert(nx_ois_fsm_short_vbi_focus_budget(true, 298u, 4u) == 0u);
+	assert(nx_ois_fsm_short_vbi_focus_budget(false, 298u, 4u) == 4u);
+	assert(nx_ois_fsm_short_vbi_focus_budget(true, 5000u, 4u) == 4u);
+
+	/* 3. Pre-queued MOVIE bring-up + rapid STILL <-> MOVIE 3-frame mechanical/thermal settle */
+	sim_hw_init(&hw);
+	nx_ois_fsm_init(&fsm, 1u);
+	nx_ois_fsm_on_stream_start(&fsm, 1u);
+	nx_ois_fsm_record_probe(&fsm);
+	uint32_t init_abi = nx_ois_fsm_resolve_init_abi(&fsm, false, 0u, true, REDWOOD_CAM_OIS_MOVIE);
+	assert(init_abi == REDWOOD_CAM_OIS_MOVIE);
+	assert(nx_ois_fsm_plan_transition(&fsm, init_abi, true, &plan));
+	assert(sim_hw_exec_plan(&hw, &fsm, &plan, true, 0u));
+	assert(fsm.live_stat == NX_OIS_STAT_MOVIE);
+	assert(__atomic_load_n(&fsm.mode_switches, __ATOMIC_RELAXED) == 0u); /* init doesn't inflate runtime switches */
+
+	/* Runtime MOVIE -> STILL at frame 10 succeeds immediately */
+	assert(!nx_ois_fsm_should_defer_runtime_switch(&fsm, REDWOOD_CAM_OIS_STILL, 10u));
+	assert(nx_ois_fsm_plan_transition(&fsm, REDWOOD_CAM_OIS_STILL, false, &plan));
+	assert(plan.nops == 2u && sim_hw_exec_plan(&hw, &fsm, &plan, false, 10u));
+	assert(fsm.live_stat == NX_OIS_STAT_STILL && fsm.last_switch_frame == 10u);
+	assert(__atomic_load_n(&fsm.mode_switches, __ATOMIC_RELAXED) == 1u);
+
+	/* Immediate STILL -> MOVIE at frames 11 and 12 (< 10 + 3) MUST defer cleanly */
+	assert(nx_ois_fsm_should_defer_runtime_switch(&fsm, REDWOOD_CAM_OIS_MOVIE, 11u));
+	assert(nx_ois_fsm_should_defer_runtime_switch(&fsm, REDWOOD_CAM_OIS_MOVIE, 12u));
+	assert(__atomic_load_n(&fsm.thermal_defers, __ATOMIC_RELAXED) == 2u);
+
+	/* Safety CENTER ALWAYS bypasses cooldown immediately (even on frame 12!) */
+	assert(!nx_ois_fsm_should_defer_runtime_switch(&fsm, REDWOOD_CAM_OIS_CENTER, 12u));
+
+	/* Frame 13 (10 + NX_OIS_SWITCH_MIN_GAP_FRAMES) allows STILL -> MOVIE cleanly */
+	assert(!nx_ois_fsm_should_defer_runtime_switch(&fsm, REDWOOD_CAM_OIS_MOVIE, 13u));
+	assert(nx_ois_fsm_plan_transition(&fsm, REDWOOD_CAM_OIS_MOVIE, false, &plan));
+	assert(sim_hw_exec_plan(&hw, &fsm, &plan, false, 13u));
+	assert(fsm.live_stat == NX_OIS_STAT_MOVIE && __atomic_load_n(&fsm.mode_switches, __ATOMIC_RELAXED) == 2u);
+
+	/* NULL / invalid bounds */
+	assert(!nx_ois_fsm_should_defer_runtime_switch(NULL, REDWOOD_CAM_OIS_STILL, 14u));
+	assert(!nx_ois_fsm_should_defer_runtime_switch(&fsm, 99u, 14u));
+
+	/* 4. TSan stress: concurrent atomic reads of mode_switches & thermal_defers */
+	pthread_t rth;
+	assert(pthread_create(&rth, NULL, tsan_w20_switch_reader, &fsm) == 0);
+	for (uint64_t f = 14u; f < 3014u; f++) {
+		uint32_t want = (f & 1u) ? REDWOOD_CAM_OIS_STILL : REDWOOD_CAM_OIS_MOVIE;
+		if (!nx_ois_fsm_should_defer_runtime_switch(&fsm, want, f)) {
+			if (nx_ois_fsm_plan_transition(&fsm, want, false, &plan) && !plan.is_noop) {
+				(void)sim_hw_exec_plan(&hw, &fsm, &plan, false, f);
+			}
+		}
+	}
+	void *rret = NULL;
+	assert(pthread_join(rth, &rret) == 0);
+	assert(__atomic_load_n(&fsm.mode_switches, __ATOMIC_RELAXED) > 500u);
+	assert(__atomic_load_n(&fsm.thermal_defers, __ATOMIC_RELAXED) > 500u);
+	printf("  [C-PASS] 2L (Wave 20): 4-sensor contracts + short-VBI focus cap + 3F STILL<->MOVIE cooldown(sw=%u dfr=%u) + TSan 0-race\n",
+	    __atomic_load_n(&fsm.mode_switches, __ATOMIC_RELAXED),
+	    __atomic_load_n(&fsm.thermal_defers, __ATOMIC_RELAXED));
+}
+
 int
 main(void)
 {
@@ -928,6 +1025,7 @@ main(void)
 	test_2i_factory_servo_off_standby_zero_residual();
 	test_2j_w18_burst_wdog_defer_and_retry();
 	test_2k_w19_init_prequeue_readback_and_state_labels();
+	test_2l_w20_prequeue_still_movie_thermal_cooldown_and_tsan();
 	printf("GATE2_CAM_OIS_ALL_PASS\n");
 	return 0;
 }

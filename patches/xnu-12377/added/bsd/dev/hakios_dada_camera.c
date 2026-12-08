@@ -6844,7 +6844,9 @@ static uint32_t nx_live_skew_uw = 1u;
 static uint32_t nx_live_active_sensor = 1u;
 static uint32_t nx_live_active_mode;    /* 0=default 30fps, 6/10=Night LongExp, 60=1080p60/UW4K60, 4060=4K60, 120=1080p120, 240=1080p240 */
 static uint32_t nx_live_started_sensor;
+static uint32_t nx_live_started_mode;
 static bool nx_live_started_valid;
+static uint32_t nx_live_switch_cnt;
 
 static volatile uint32_t nx_live_hw_active;
 static volatile uint32_t nx_live_dma_held;
@@ -7146,7 +7148,12 @@ struct nx_ois_fsm {
 	uint32_t wdog_retries;      /* cumulative transient 1-read retries recovered clean (ois_rty=) */
 	uint32_t sessions_probed;   /* cumulative s1 DW9784 power-up probes (0 = on-demand unprobed) */
 	uint32_t vcm_init_sync;     /* last s1 0xD013 hyperfocal init readback exact match (0/1) */
+	uint32_t mode_switches;     /* cumulative runtime STILL<->MOVIE<->ON<->CENTER transitions */
+	uint32_t thermal_defers;    /* cumulative bounded rapid-switch coil settle deferrals */
+	uint64_t last_switch_frame; /* session_frames of most recent runtime mode transition */
 };
+
+#define NX_OIS_SWITCH_MIN_GAP_FRAMES 3u /* >=3-frame coil/DSP settle between rapid STILL<->MOVIE toggles */
 
 static inline uint32_t
 nx_ois_abi_to_stat(uint32_t abi_mode)
@@ -7192,6 +7199,9 @@ nx_ois_fsm_init(struct nx_ois_fsm *f, uint32_t enable)
 	__atomic_store_n(&f->wdog_retries, 0u, __ATOMIC_RELAXED);
 	__atomic_store_n(&f->sessions_probed, 0u, __ATOMIC_RELAXED);
 	__atomic_store_n(&f->vcm_init_sync, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&f->mode_switches, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&f->thermal_defers, 0u, __ATOMIC_RELAXED);
+	f->last_switch_frame = 0ULL;
 }
 
 static inline void
@@ -7212,6 +7222,7 @@ nx_ois_fsm_on_stream_start(struct nx_ois_fsm *f, uint32_t enable)
 	f->wdog_next_frame = NX_OIS_WDOG_PERIOD_FRAMES;
 	f->recov_cooldown_frame = 0u;
 	f->wdog_burst_defer = 0u;
+	f->last_switch_frame = 0ULL;
 }
 
 static inline void
@@ -7263,6 +7274,57 @@ nx_ois_fsm_on_stream_stop(struct nx_ois_fsm *f)
 	f->wdog_next_frame = 0u;
 	f->recov_cooldown_frame = 0u;
 	f->wdog_burst_defer = 0u;
+	f->last_switch_frame = 0ULL;
+}
+
+/* Wave 20: Pure-integer sensor contract helpers & DW9784 rapid-switch / short-VBI guards */
+static inline uint32_t
+nx_cam_sensor_exp_delay_expected(uint32_t sensor)
+{
+	/* Stock sensormodule calibration: OV02F10 (s0) = N+1, OV50E40 (s1)/OV16A1Q (s2)/OV50D40 (s3) = N+2 */
+	return (sensor == 0u) ? 1u : 2u;
+}
+
+static inline bool
+nx_cam_sensor_supports_ois(uint32_t sensor)
+{
+	return sensor == 1u;
+}
+
+/* Prevent rapid back-to-back STILL<->MOVIE I2C/coil thrashing during sustained switching;
+ * safety CENTER / sysctl=0 disable ALWAYS bypasses cooldown immediately. */
+static inline bool
+nx_ois_fsm_should_defer_runtime_switch(struct nx_ois_fsm *f, uint32_t req_abi, uint64_t session_frames)
+{
+	if (f == NULL || req_abi > REDWOOD_CAM_OIS_ON || req_abi == REDWOOD_CAM_OIS_CENTER) {
+		return false;
+	}
+	if (__atomic_load_n(&f->enable, __ATOMIC_RELAXED) == 0u ||
+	    __atomic_load_n(&f->fault_latched, __ATOMIC_RELAXED) != 0u) {
+		return false;
+	}
+	uint32_t cur_stat = __atomic_load_n(&f->live_stat, __ATOMIC_RELAXED);
+	uint32_t want_stat = nx_ois_abi_to_stat(req_abi);
+	if (cur_stat == NX_OIS_STAT_OFF || want_stat == cur_stat) {
+		return false;
+	}
+	if (f->last_switch_frame != 0ULL &&
+	    session_frames < (f->last_switch_frame + NX_OIS_SWITCH_MIN_GAP_FRAMES)) {
+		(void)__atomic_add_fetch(&f->thermal_defers, 1u, __ATOMIC_RELAXED);
+		return true;
+	}
+	return false;
+}
+
+/* Cap VCM focus I2C steps when an OIS mode switch already consumed short HFR VBI (<1200 us,
+ * e.g. OV50E40 4K60 2PD 298 us VBI) so OIS + VCM never combine to overrun next SOF. */
+static inline uint32_t
+nx_ois_fsm_short_vbi_focus_budget(bool ois_applied_in_vbi, uint32_t vbi_us, uint32_t base_budget)
+{
+	if (ois_applied_in_vbi && vbi_us < NX_OIS_WDOG_MIN_VBI_US) {
+		return 0u;
+	}
+	return base_budget;
 }
 
 static inline void
@@ -7433,6 +7495,10 @@ nx_ois_fsm_on_transition_result(struct nx_ois_fsm *f, const struct nx_ois_plan *
 		__atomic_store_n(&f->live_stat, plan->target_stat, __ATOMIC_RELAXED);
 		f->abi_mode = plan->target_abi;
 		f->consec_err = 0u;
+		if (!latch_immediately) {
+			(void)__atomic_add_fetch(&f->mode_switches, 1u, __ATOMIC_RELAXED);
+			f->last_switch_frame = (session_frames > 0ULL) ? session_frames : 1ULL;
+		}
 		if (plan->target_stat != NX_OIS_STAT_OFF) {
 			__atomic_store_n(&f->last_active_stat, plan->target_stat, __ATOMIC_RELAXED);
 			(void)__atomic_add_fetch(&f->ok_checks, 1ULL, __ATOMIC_RELAXED);
@@ -7770,7 +7836,9 @@ nx_live_spec_for(uint32_t sensor)
 static void
 nx_live_reset_sensor_defaults_locked(const struct nx_live_sensor_spec *sp, bool keep_ois_desired)
 {
-	nx_exp_pipe_reset(&nx_live_exp_pipe, sp->exp_frame_delay,
+	uint32_t exp_delay = sp->exp_frame_delay ? sp->exp_frame_delay : nx_cam_sensor_exp_delay_expected(sp->sensor);
+	bool has_ois = nx_cam_sensor_supports_ois(sp->sensor);
+	nx_exp_pipe_reset(&nx_live_exp_pipe, exp_delay,
 	    sp->init_vts, sp->init_exp, sp->init_gain);
 	nx_live_written_vts = sp->init_vts;
 	nx_live_written_exp = sp->init_exp;
@@ -7778,10 +7846,10 @@ nx_live_reset_sensor_defaults_locked(const struct nx_live_sensor_spec *sp, bool 
 	nx_live_vcm_ok = false;
 	nx_live_vcm_pos = NX_DW9784_INIT_CODE;
 	nx_ois_fsm_on_stream_stop(&nx_live_ois_fsm);
-	if (!keep_ois_desired || sp->sensor != 1u || nx_live_ois_fsm.desired_abi > REDWOOD_CAM_OIS_ON) {
+	if (!keep_ois_desired || !has_ois || nx_live_ois_fsm.desired_abi > REDWOOD_CAM_OIS_ON) {
 		nx_live_ois_fsm.desired_abi = REDWOOD_CAM_OIS_STILL;
 	}
-	nx_live_active_focus = (sp->sensor == 1u && nx_live_af_enable != 0u) ?
+	nx_live_active_focus = (has_ois && nx_live_af_enable != 0u) ?
 	    NX_DW9784_INIT_CODE : REDWOOD_CAMERA_NO_FOCUS;
 	nx_live_staged_focus = nx_live_active_focus;
 	nx_live_staged_focus_valid = false;
@@ -7792,7 +7860,7 @@ nx_live_reset_sensor_defaults_locked(const struct nx_live_sensor_spec *sp, bool 
 	nx_live_req_pending = false;
 	nx_live_req_focus = NX_DW9784_INIT_CODE;
 	nx_live_req_focus_pending = false;
-	if (!keep_ois_desired || sp->sensor != 1u) {
+	if (!keep_ois_desired || !has_ois) {
 		nx_live_req_ois_mode = REDWOOD_CAM_OIS_STILL;
 		nx_live_req_ois_pending = false;
 	}
@@ -8587,6 +8655,13 @@ nx_live_vcm_init_locked(void)
 				__atomic_store_n(&nx_live_ois_fsm.last_rb, 0xffffu, __ATOMIC_RELAXED);
 				us(10000);
 				say("live: DW9784 OIS pre-center NACK; degraded to ois_mode=0 (VCM AF preserved)\n");
+			} else if (resolved_init_abi == REDWOOD_CAM_OIS_CENTER) {
+				/* Already placed in CenteringOn (0x7012=1, 0x7011=1) above; settle 10 ms + readback */
+				us(10000);
+				uint16_t ois_rb = 0xffffu;
+				if (s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_OIS_CENTER, 2u, &ois_rb, 2u)) {
+					__atomic_store_n(&nx_live_ois_fsm.last_rb, (uint32_t)ois_rb, __ATOMIC_RELAXED);
+				}
 			} else {
 				us(1000);
 				struct nx_ois_plan init_plan;
@@ -9330,7 +9405,9 @@ static void
 nx_live_stop_locked(const char *reason)
 {
 	uint32_t sid = nx_live_started_valid ? nx_live_started_sensor : nx_live_active_sensor;
-	const struct nx_live_sensor_spec *sp = nx_live_spec_for(sid);
+	const struct nx_live_sensor_spec *sp = nx_live_started_valid
+	    ? nx_live_spec_for_mode(nx_live_started_sensor, nx_live_started_mode)
+	    : nx_live_spec_for(nx_live_active_sensor);
 	bool had_hw = nx_live_streaming || nx_live_clks_ready || nx_live_smmu_ready ||
 	    nx_live_vana_on || nx_live_vio_on || nx_live_vdig_on || nx_live_vaf_on ||
 	    nx_live_oisvdd_on || nx_live_mclk_on || nx_live_bus.taken ||
@@ -9541,6 +9618,7 @@ nx_live_stop_locked(const char *reason)
 		nx_live_clks_ready = false;
 	}
 	nx_live_started_sensor = 0u;
+	nx_live_started_mode = 0u;
 	nx_live_started_valid = false;
 	__atomic_store_n(&s3b2_hw_active, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&nx_live_hw_active, 0u, __ATOMIC_RELEASE);
@@ -9823,6 +9901,7 @@ nx_live_start_locked(void)
 	nx_live_err = 0u;
 	nx_live_session_frames = 0u;
 	nx_live_started_sensor = sp->sensor;
+	nx_live_started_mode = nx_live_active_mode;
 	nx_live_started_valid = true;
 	nx_live_slot_stride = (sp->frame_bytes + 4095u) & ~4095u;
 	vm_size_t slot_alloc = round_page((vm_size_t)nx_live_slot_stride);
@@ -10574,30 +10653,50 @@ nx_live_capture_one_locked(void)
 				lck_mtx_unlock(&nx_live_exp_lock);
 			}
 		}
+		uint32_t cur_vts_vbi = nx_live_exp_pipe.active.vts ? nx_live_exp_pipe.active.vts : sp->init_vts;
+		uint32_t active_h_vbi = sp->sensor_height ? sp->sensor_height : sp->height;
+		uint32_t vbi_us_cur = 0u;
+		uint32_t vbi_budget = sp->vbi_vcm_steps ? sp->vbi_vcm_steps : NX_DW9784_MAX_VBI_STEPS;
+		nx_live_compute_vbi_timing(cur_vts_vbi, active_h_vbi, sp->line_ns, sp->fps_milli,
+		    sp->vbi_vcm_steps, &vbi_us_cur, NULL, NULL, NULL, NULL, &vbi_budget);
+
+		bool ois_applied_vbi = false;
 		if (have_ois_sys && sp->sensor == 1u) {
 			nx_ois_fsm_set_enable(&nx_live_ois_fsm, sys_ois);
 			(void)nx_live_vcm_apply_ois_mode_locked(
 			    sys_ois ? nx_live_ois_fsm.desired_abi : REDWOOD_CAM_OIS_CENTER);
+			ois_applied_vbi = true;
 		}
 		if (have_ois && sp->sensor == 1u) {
-			(void)nx_live_vcm_apply_ois_mode_locked(req_ois);
+			if (nx_ois_fsm_should_defer_runtime_switch(&nx_live_ois_fsm, req_ois, nx_live_session_frames)) {
+				/* Re-queue deferred STILL<->MOVIE transition for next settled VBI frame */
+				lck_mtx_lock(&nx_live_exp_lock);
+				if (!nx_live_req_ois_pending) {
+					nx_live_req_ois_mode = req_ois;
+					nx_live_req_ois_pending = true;
+				}
+				lck_mtx_unlock(&nx_live_exp_lock);
+			} else {
+				(void)nx_live_vcm_apply_ois_mode_locked(req_ois);
+				ois_applied_vbi = true;
+			}
 		}
-		if (sp->sensor == 1u && nx_live_vcm_ok && !have_ois && !have_ois_sys) {
-			uint32_t cur_vts_ois = nx_live_exp_pipe.active.vts ? nx_live_exp_pipe.active.vts : sp->init_vts;
-			uint32_t active_h_ois = sp->sensor_height ? sp->sensor_height : sp->height;
-			uint32_t vbi_us_ois = 0u;
-			nx_live_compute_vbi_timing(cur_vts_ois, active_h_ois, sp->line_ns, sp->fps_milli,
-			    sp->vbi_vcm_steps, &vbi_us_ois, NULL, NULL, NULL, NULL, NULL);
+		if (sp->sensor == 1u && nx_live_vcm_ok && !ois_applied_vbi && !have_ois && !have_ois_sys) {
 			const bool burst_i2c_busy = exp_written_vbi || (have_focus && req_focus != nx_live_vcm_pos);
-			nx_live_ois_wdog_service_locked(vbi_us_ois, burst_i2c_busy);
+			nx_live_ois_wdog_service_locked(vbi_us_cur, burst_i2c_busy);
 		}
 		if (have_focus && nx_live_vcm_ok && req_focus != nx_live_vcm_pos) {
-			uint32_t cur_vts_vcm = nx_live_exp_pipe.active.vts ? nx_live_exp_pipe.active.vts : sp->init_vts;
-			uint32_t active_h_vcm = sp->sensor_height ? sp->sensor_height : sp->height;
-			uint32_t vbi_budget = sp->vbi_vcm_steps ? sp->vbi_vcm_steps : NX_DW9784_MAX_VBI_STEPS;
-			nx_live_compute_vbi_timing(cur_vts_vcm, active_h_vcm, sp->line_ns, sp->fps_milli,
-			    sp->vbi_vcm_steps, NULL, NULL, NULL, NULL, NULL, &vbi_budget);
-			if (nx_live_vcm_walk_budget_locked(req_focus, vbi_budget)) {
+			uint32_t eff_vbi_budget = nx_ois_fsm_short_vbi_focus_budget(
+			    ois_applied_vbi, vbi_us_cur, vbi_budget);
+			if (eff_vbi_budget == 0u) {
+				/* Defer VCM walk to next frame when OIS switch already used short HFR VBI */
+				lck_mtx_lock(&nx_live_exp_lock);
+				if (!nx_live_req_focus_pending) {
+					nx_live_req_focus = req_focus;
+					nx_live_req_focus_pending = true;
+				}
+				lck_mtx_unlock(&nx_live_exp_lock);
+			} else if (nx_live_vcm_walk_budget_locked(req_focus, eff_vbi_budget)) {
 				nx_live_staged_focus = nx_live_vcm_pos;
 				nx_live_staged_focus_valid = true;
 				if (nx_live_vcm_pos != req_focus) {
@@ -11171,6 +11270,7 @@ nx_live_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			nx_live_active_mode = want_mode;
 			nx_live_seq = 0u;
 			nx_live_frame_ready = false;
+			(void)__atomic_add_fetch(&nx_live_switch_cnt, 1u, __ATOMIC_RELAXED);
 			nx_live_reset_sensor_defaults_locked(nx_live_spec_for(cmd.a), same_sensor);
 		} else if (!nx_live_streaming) {
 			/* Re-selecting the same sensor/mode while idle MUST flush any stale pending
@@ -11219,7 +11319,7 @@ nx_live_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			return EINVAL;
 		}
 		lck_mtx_lock(&nx_live_lock);
-		if (nx_live_active_sensor != 1u ||
+		if (!nx_cam_sensor_supports_ois(nx_live_active_sensor) ||
 		    __atomic_load_n(&nx_live_ois_enable, __ATOMIC_ACQUIRE) == 0u ||
 		    (nx_live_streaming && !nx_live_vcm_ok)) {
 			lck_mtx_unlock(&nx_live_lock);
@@ -11593,7 +11693,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "vcm_ok=%u vcm_pos=%u vcm_steps=%u ois_mode=%u af_cal=%u/%u/%u pd_en=%u pd_frames=%llu pd_err=%u eep=0x%x/0x%x "
 	    "live_err=%u live_rearm=%u live_ovf=%u live_wdog=%u dma_held=%u "
 	    "active=%u camcc=%u/%u q=%u exp_delay=%u exp_w=%u exp_p=%u "
-	    "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x ois_rec=%u/%u ois_srvoff=%u ois_rty=%u ois_dfr=%u ois_probe=%u ois_st=%s vcm_sync=%u",
+	    "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x ois_rec=%u/%u ois_srvoff=%u ois_rty=%u ois_dfr=%u ois_probe=%u ois_st=%s vcm_sync=%u ois_sw=%u/%u cam_sw=%u",
 	    dev != NULL ? dev : "unknown", cam_probe_mode, st,
 	    s1_cmddb_found, s1_pm8010m_cnt,
 	    s1_smmu_free_smr, s1_smmu_total_smr, s1_smmu_free_cb, s1_smmu_total_cb,
@@ -11639,7 +11739,10 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    __atomic_load_n(&nx_live_ois_fsm.wdog_defer_total, __ATOMIC_RELAXED),
 	    __atomic_load_n(&nx_live_ois_fsm.sessions_probed, __ATOMIC_RELAXED),
 	    nx_ois_fsm_state_label(&nx_live_ois_fsm),
-	    __atomic_load_n(&nx_live_ois_fsm.vcm_init_sync, __ATOMIC_RELAXED));
+	    __atomic_load_n(&nx_live_ois_fsm.vcm_init_sync, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_live_ois_fsm.mode_switches, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_live_ois_fsm.thermal_defers, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_live_switch_cnt, __ATOMIC_RELAXED));
 	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
 	return SYSCTL_OUT(req, buf, len + 1);
 }

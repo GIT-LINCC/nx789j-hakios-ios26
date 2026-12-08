@@ -1233,6 +1233,91 @@ cam_ois_tracker_on_frame(struct cam_ois_tracker *t, uint32_t *live_stat_out, boo
 }
 /* REDWOOD_STREAM_W16_VIDEO_CORE_END */
 
+/* REDWOOD_STREAM_W20_MULTICAM_GUARD_BEGIN */
+/*
+ * Wave 20 pure-C host-testable multi-cam exposure-delay alignment, cross-switch drift reset,
+ * and sustained rapid-switch thermal/I2C cooldown guard.
+ */
+#define CAM_SWITCH_GUARD_WINDOW_NS   (10ULL * 1000000000ULL) /* 10 s sliding window */
+#define CAM_SWITCH_GUARD_WINDOW_MAX  8u                      /* max rapid auto-switches / 10 s */
+#define CAM_SWITCH_GUARD_COOLDOWN_NS (250ULL * 1000000ULL)   /* 250 ms thermal/I2C hysteresis */
+
+static inline uint32_t
+cam_ae_readback_frames_for_sensor(uint32_t sensor)
+{
+	/* Stock sensormodule exposure shadow latency: OV02F10 (s0) = N+1; OV50E40/OV16A1Q/OV50D40 = N+2 */
+	return (sensor == 0u) ? 1u : 2u;
+}
+
+static inline void
+cam_av_drift_guard_on_switch(struct cam_av_drift_guard *g)
+{
+	if (g == NULL) {
+		return;
+	}
+	/* Reset per-segment drift window while preserving cumulative telemetry & global PTS floor */
+	g->max_abs_drift_ns = 0ULL;
+	g->ema_abs_drift_ns = 0ULL;
+}
+
+struct cam_multicam_switch_guard {
+	uint64_t stamp_ns[CAM_SWITCH_GUARD_WINDOW_MAX];
+	uint32_t head;
+	uint32_t count;
+	uint64_t last_switch_ns;
+	uint64_t total_switches;
+	uint64_t thermal_defers;
+};
+
+static inline void
+cam_multicam_switch_guard_init(struct cam_multicam_switch_guard *g)
+{
+	if (g != NULL) {
+		memset(g, 0, sizeof(*g));
+	}
+}
+
+static inline bool
+cam_multicam_switch_guard_allow(struct cam_multicam_switch_guard *g, uint64_t now_ns, bool urgent)
+{
+	if (g == NULL || urgent) {
+		return true;
+	}
+	/* Count recent switches within 10 s sliding window */
+	uint32_t recent = 0u;
+	uint32_t n = (g->count < CAM_SWITCH_GUARD_WINDOW_MAX) ? g->count : CAM_SWITCH_GUARD_WINDOW_MAX;
+	for (uint32_t i = 0u; i < n; i++) {
+		if (now_ns >= g->stamp_ns[i] && (now_ns - g->stamp_ns[i]) <= CAM_SWITCH_GUARD_WINDOW_NS) {
+			recent++;
+		}
+	}
+	if (recent >= CAM_SWITCH_GUARD_WINDOW_MAX &&
+	    g->last_switch_ns != 0ULL && now_ns >= g->last_switch_ns &&
+	    (now_ns - g->last_switch_ns) < CAM_SWITCH_GUARD_COOLDOWN_NS) {
+		/* Sustained rapid thrash (>8 switches/10s): pace at >=250 ms thermal/I2C settle
+		 * without ever starving the user out of switching once 250 ms elapses. */
+		g->thermal_defers++;
+		return false;
+	}
+	return true;
+}
+
+static inline void
+cam_multicam_switch_guard_on_switch(struct cam_multicam_switch_guard *g, uint64_t now_ns)
+{
+	if (g == NULL) {
+		return;
+	}
+	g->stamp_ns[g->head] = now_ns;
+	g->head = (g->head + 1u) % CAM_SWITCH_GUARD_WINDOW_MAX;
+	if (g->count < CAM_SWITCH_GUARD_WINDOW_MAX) {
+		g->count++;
+	}
+	g->last_switch_ns = now_ns;
+	g->total_switches++;
+}
+/* REDWOOD_STREAM_W20_MULTICAM_GUARD_END */
+
 static uint64_t g_last_delivered_pts_ns;
 
 static uint64_t
@@ -4657,7 +4742,7 @@ static void
 cam_warm_save(uint32_t sensor, uint32_t active_mode, const struct redwood_camera_frame *f,
     const struct isp *isp, float lux, float cct, const struct af *af, bool lowlight_30fps)
 {
-	if (sensor < 1u || sensor > 3u || f == NULL || isp == NULL ||
+	if (sensor > 3u || f == NULL || isp == NULL ||
 	    f->exposure_lines == 0u || f->line_ns == 0u || f->gain == 0u || f->gain_unity == 0u) {
 		return;
 	}
@@ -4718,7 +4803,7 @@ cam_warm_load_or_cross_sensor(uint32_t sensor, struct cam_warm_state *out, bool 
 		return false;
 	}
 	memset(out, 0, sizeof(*out));
-	if (sensor < 1u || sensor > 3u) {
+	if (sensor > 3u) {
 		return false;
 	}
 	uint64_t now = stream_now_ns();
@@ -4950,10 +5035,12 @@ worker(void *context)
 	struct cam_ois_tracker ois_trk;
 	struct cam_av_drift_guard drift_guard;
 	struct cam_zoom_smoother zsmooth;
+	struct cam_multicam_switch_guard sw_guard;
 	struct cam_pool_bp_ctrl out_bp[OUTPUTS];
 	cam_ois_tracker_init(&ois_trk);
 	cam_av_drift_guard_init(&drift_guard, CAM_AV_DRIFT_GUARD_MAX_NS);
 	cam_zoom_smoother_init(&zsmooth);
+	cam_multicam_switch_guard_init(&sw_guard);
 	for (int bi = 0; bi < OUTPUTS; bi++) {
 		cam_pool_bp_init(&out_bp[bi]);
 	}
@@ -5168,6 +5255,14 @@ worker(void *context)
 			}
 		}
 		if (want_mode != active_mode) {
+			bool is_isz_auto = ((want_mode == 200u && active_mode == 0u) ||
+			    (want_mode == 0u && active_mode == 200u));
+			if (!cam_multicam_switch_guard_allow(&sw_guard, loop_now_ns, !is_isz_auto)) {
+				want_mode = active_mode;
+			}
+		}
+		if (want_mode != active_mode) {
+			cam_multicam_switch_guard_on_switch(&sw_guard, loop_now_ns);
 			struct redwood_camera_profile next_prof;
 			if (have_last_warm_frame && !s->flash_lit) {
 				cam_warm_save(s->camera->sensor, active_mode, &last_warm_frame, &isp,
@@ -5283,6 +5378,7 @@ worker(void *context)
 			isp_av_sync_reset(&av_sync,
 			    profile.fps_milli > 0u ? (1000000000000ULL / profile.fps_milli) : 33333333ULL,
 			    2000000LL);
+			cam_av_drift_guard_on_switch(&drift_guard);
 			cam_video_hdr_eis_tracker_init(&hdr_eis_trk);
 			if (pacing_mon.delivered_frames > 0ULL) {
 				char pbuf[280];
@@ -5407,6 +5503,7 @@ worker(void *context)
 				isp_av_sync_reset(&av_sync,
 				    profile.fps_milli > 0u ? (1000000000000ULL / profile.fps_milli) : 33333333ULL,
 				    2000000LL);
+				cam_av_drift_guard_on_switch(&drift_guard);
 				af.at = 0;
 				af.settled = false;
 				af.state = AF_WAIT_AE;
@@ -5593,7 +5690,7 @@ worker(void *context)
 				isp.asked_lines = w_lines;
 				isp.asked_gain = w_gain;
 				isp.asked_frame_lines = c.c;
-				isp.ae_wait = ISP_AE_READBACK_FRAMES;
+				isp.ae_wait = cam_ae_readback_frames_for_sensor(f->sensor);
 				isp.ae_settle = 1u;
 				say("stream: warm-start cross-mode s%u mode %u (exp=%u gain=%#x vts=%u)",
 				    f->sensor, active_mode, w_lines, w_gain, w_vts);
@@ -5740,7 +5837,7 @@ worker(void *context)
 							isp.asked_lines = q_lines;
 							isp.asked_gain = q_gain;
 							isp.asked_frame_lines = q_vts;
-							isp.ae_wait = ISP_AE_READBACK_FRAMES;
+							isp.ae_wait = cam_ae_readback_frames_for_sensor(f->sensor);
 							isp.ae_settle = 1u;
 							isp.ae_steps++;
 							memset(&c, 0, sizeof(c));

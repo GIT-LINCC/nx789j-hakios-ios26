@@ -3848,7 +3848,7 @@ hook_cam_capabilities(id cls, SEL selector)
 static void
 camera_ui_image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 {
-	if (!cam_ui_caps_done) {
+	if (!__atomic_load_n(&cam_ui_caps_done, __ATOMIC_ACQUIRE)) {
 		Class cls = objc_getClass("CAMCaptureCapabilities");
 		if (cls != NULL) {
 			SEL sel = sel_registerName("capabilities");
@@ -3856,7 +3856,7 @@ camera_ui_image_added(__unused const struct mach_header *header, __unused intptr
 			if (m != NULL) {
 				original_cam_caps = method_getImplementation(m);
 				method_setImplementation(m, (IMP)hook_cam_capabilities);
-				cam_ui_caps_done = true;
+				__atomic_store_n(&cam_ui_caps_done, true, __ATOMIC_RELEASE);
 				say("redwood: camera-ui: hooked +[CAMCaptureCapabilities capabilities]\n");
 			}
 		}
@@ -4563,10 +4563,136 @@ static struct replacement {
 
 static bool metal_init_hooked;
 
+/* REDWOOD_INJECT_HOOK_SUMMARY_BEGIN */
+/*
+ * Wave 20 pure-C host-testable startup ObjC hook summary & O(1) dyld callback fast-skip.
+ * Converges ~32 per-selector `redwood: media: hooked ...` lines on cameracaptured/mediaserverd
+ * cold boot into 1 concise summary line (preserving full per-selector logging when
+ * REDWOOD_MEDIA_VERBOSE=1 and emitting 1 compact delta line if any lazy framework loads later).
+ */
+struct rw_media_hook_summary {
+	uint32_t total;
+	uint32_t installed;
+	uint32_t metal_needed;
+	uint32_t metal_denied;
+	uint32_t in_init;
+	uint32_t init_emitted;
+	uint32_t late_batches;
+	uint32_t verbose;
+};
+
+static inline void
+rw_media_hook_summary_init(struct rw_media_hook_summary *s, uint32_t total,
+    bool metal_needed, bool verbose)
+{
+	if (s == NULL) {
+		return;
+	}
+	__atomic_store_n(&s->total, total, __ATOMIC_RELAXED);
+	__atomic_store_n(&s->installed, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&s->metal_needed, metal_needed ? 1u : 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&s->metal_denied, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&s->in_init, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&s->init_emitted, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&s->late_batches, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&s->verbose, verbose ? 1u : 0u, __ATOMIC_RELAXED);
+}
+
+static inline bool
+rw_media_hook_summary_all_done(const struct rw_media_hook_summary *s)
+{
+	if (s == NULL) {
+		return false;
+	}
+	uint32_t tot = __atomic_load_n(&s->total, __ATOMIC_RELAXED);
+	uint32_t ins = __atomic_load_n(&s->installed, __ATOMIC_ACQUIRE);
+	uint32_t mneed = __atomic_load_n(&s->metal_needed, __ATOMIC_RELAXED);
+	uint32_t mden = __atomic_load_n(&s->metal_denied, __ATOMIC_ACQUIRE);
+	return (tot > 0u && ins >= tot) && (mneed == 0u || mden != 0u);
+}
+
+static inline bool
+rw_media_hook_summary_on_batch(struct rw_media_hook_summary *s, uint32_t newly_installed,
+    bool newly_metal_denied, uint32_t *total_installed_out, uint32_t *metal_denied_out)
+{
+	if (s == NULL) {
+		return false;
+	}
+	uint32_t ins = (newly_installed > 0u)
+	    ? __atomic_add_fetch(&s->installed, newly_installed, __ATOMIC_ACQ_REL)
+	    : __atomic_load_n(&s->installed, __ATOMIC_ACQUIRE);
+	if (newly_metal_denied) {
+		__atomic_store_n(&s->metal_denied, 1u, __ATOMIC_RELEASE);
+	}
+	uint32_t mden = __atomic_load_n(&s->metal_denied, __ATOMIC_ACQUIRE);
+	if (total_installed_out != NULL) {
+		*total_installed_out = ins;
+	}
+	if (metal_denied_out != NULL) {
+		*metal_denied_out = mden;
+	}
+	if (newly_installed == 0u && !newly_metal_denied) {
+		return false;
+	}
+	if (__atomic_load_n(&s->verbose, __ATOMIC_RELAXED) != 0u) {
+		return false;
+	}
+	if (__atomic_load_n(&s->in_init, __ATOMIC_ACQUIRE) != 0u) {
+		return false;
+	}
+	(void)__atomic_add_fetch(&s->late_batches, 1u, __ATOMIC_RELAXED);
+	return true;
+}
+
+static inline bool
+rw_media_hook_summary_finish_init(struct rw_media_hook_summary *s, uint32_t *installed_out,
+    uint32_t *total_out, uint32_t *metal_denied_out)
+{
+	if (s == NULL) {
+		return false;
+	}
+	__atomic_store_n(&s->in_init, 0u, __ATOMIC_RELEASE);
+	uint32_t ins = __atomic_load_n(&s->installed, __ATOMIC_ACQUIRE);
+	uint32_t tot = __atomic_load_n(&s->total, __ATOMIC_RELAXED);
+	uint32_t mden = __atomic_load_n(&s->metal_denied, __ATOMIC_ACQUIRE);
+	if (installed_out != NULL) {
+		*installed_out = ins;
+	}
+	if (total_out != NULL) {
+		*total_out = tot;
+	}
+	if (metal_denied_out != NULL) {
+		*metal_denied_out = mden;
+	}
+	if (__atomic_load_n(&s->verbose, __ATOMIC_RELAXED) != 0u) {
+		return false;
+	}
+	if (ins == 0u && mden == 0u) {
+		return false;
+	}
+	uint32_t prev = 0u;
+	if (!__atomic_compare_exchange_n(&s->init_emitted, &prev, 1u, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		return false;
+	}
+	return true;
+}
+/* REDWOOD_INJECT_HOOK_SUMMARY_END */
+
+static struct rw_media_hook_summary g_hook_summary;
+
 static void
 image_added(__unused const struct mach_header *header, __unused intptr_t image_slide)
 {
+	if (__atomic_load_n(&cm_slide_known, __ATOMIC_ACQUIRE) &&
+	    rw_media_hook_summary_all_done(&g_hook_summary)) {
+		return;
+	}
 	resolve_cm_slide();
+
+	bool verbose = (__atomic_load_n(&g_hook_summary.verbose, __ATOMIC_RELAXED) != 0u);
+	bool metal_added = false;
+	uint32_t newly_hooked = 0u;
 
 	if (!metal_init_hooked && !metal_left_alone && in_cameracaptured()) {
 		Class mcls = objc_getClass("NativeAdrenoMetalDevice");
@@ -4575,7 +4701,10 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 			if (m != NULL) {
 				method_setImplementation(m, (IMP)deny_metal_device_init);
 				metal_init_hooked = true;
-				say("redwood: media: hooked -[NativeAdrenoMetalDevice initWithAcceleratorPort:] -> nil (Path B1)\n");
+				metal_added = true;
+				if (verbose) {
+					say("redwood: media: hooked -[NativeAdrenoMetalDevice initWithAcceleratorPort:] -> nil (Path B1)\n");
+				}
 			}
 		}
 	}
@@ -4606,7 +4735,16 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 		if (!class_addMethod(target_cls, sel, r->replacement, method_getTypeEncoding(m))) {
 			method_setImplementation(m, r->replacement);
 		}
-		say("redwood: media: hooked %c[%s %s]\n", r->instance ? '-' : '+', r->class_name, r->selector);
+		newly_hooked++;
+		if (verbose) {
+			say("redwood: media: hooked %c[%s %s]\n", r->instance ? '-' : '+', r->class_name, r->selector);
+		}
+	}
+
+	uint32_t total_ins = 0u, mden = 0u;
+	if (rw_media_hook_summary_on_batch(&g_hook_summary, newly_hooked, metal_added, &total_ins, &mden)) {
+		say("redwood: media: hooked +%u late ObjC selectors (total=%u/%u, metal_deny=%u)\n",
+		    newly_hooked, total_ins, (unsigned)(sizeof(replacements) / sizeof(replacements[0])), mden);
 	}
 }
 
@@ -4720,6 +4858,13 @@ redwood_torch26_init(void)
 	 * fallback flashlight_apply() also opens on demand so idle daemons hold zero torch fds. */
 	torch_fd = camera_present ? -1 : open("/dev/redwood-torch", O_WRONLY | O_CLOEXEC);
 	register_flashlight_classes();
+	{
+		const char *mv = getenv("REDWOOD_MEDIA_VERBOSE");
+		bool media_verbose = (mv != NULL && mv[0] != '\0' && strcmp(mv, "0") != 0);
+		rw_media_hook_summary_init(&g_hook_summary,
+		    (uint32_t)(sizeof(replacements) / sizeof(replacements[0])),
+		    (!metal_left_alone && in_cameracaptured()), media_verbose);
+	}
 	_dyld_register_func_for_add_image(image_added);
 
 	if (camera_present) {
@@ -4744,6 +4889,12 @@ redwood_torch26_init(void)
 		    getenv(FRONT_CAM_ROTATION_ENV) != NULL ||
 		    access(FRONT_CAM_ROTATION_PATH, F_OK) == 0) {
 			front_cam_rotation_watch_start();
+		}
+	}
+	{
+		uint32_t ins = 0u, tot = 0u, mden = 0u;
+		if (rw_media_hook_summary_finish_init(&g_hook_summary, &ins, &tot, &mden)) {
+			say("redwood: media: hooked %u/%u ObjC selectors (metal_deny=%u)\n", ins, tot, mden);
 		}
 	}
 	Dl_info dl_self = { 0 };
