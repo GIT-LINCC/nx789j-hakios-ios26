@@ -1507,7 +1507,9 @@ bb_log_qmux_event(const struct hakios_bb_qmux_result &r)
 		}
 	} else if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_CTL ||
 	    r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_WMS_RAW_SEND) {
-		if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_CTL || r.evt_ms_a != 0U) {
+		/* Wave 26: skip routine WMS tlv13=0 and tlv13=255 (omitted->auto-injected 0, counted in wms i13=); log explicit non-zero */
+		if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_CTL ||
+		    (r.evt_ms_a != 0U && r.evt_ms_a != 0xFFU)) {
 			uint64_t ikey = ((uint64_t)r.evt_ms_kind << 32) | ((uint64_t)r.evt_msg_id << 16) |
 			    ((uint64_t)r.evt_ms_a << 8) | (uint64_t)r.evt_ms_b;
 			if (bb_log_dedup_try(g_bb->dedup_qmi_ms, HAKIOS_BB_DEDUP_QMI_MS_CAP, ikey) &&

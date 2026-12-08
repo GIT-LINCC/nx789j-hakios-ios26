@@ -703,7 +703,7 @@ def parse_radio_stats(text: str) -> dict[str, Any]:
             "bars": int(m_sig.group(4)),
         }
     m_wms = re.search(
-        r"wms\(tx=(\d+),i13=(\d+),ok=(\d+),err=(\d+),l=0x([0-9a-fA-F]+)/(\d+)/(\d+)/(\d+)/(\d+)\)",
+        r"wms\(tx=(\d+),i13=(\d+),ok=(\d+),err=(\d+),l=0x([0-9a-fA-F]+)/(\d+)/(\d+)/(\d+)/(\d+)(?:,def=(\d+))?\)",
         text,
     )
     if m_wms:
@@ -717,6 +717,7 @@ def parse_radio_stats(text: str) -> dict[str, Any]:
             "last_fcause": int(m_wms.group(7)),
             "last_rp_cause": int(m_wms.group(8)),
             "last_tp_cause": int(m_wms.group(9)),
+            "defer_cnt": int(m_wms.group(10)) if m_wms.group(10) is not None else 0,
         }
     return out
 
@@ -4578,10 +4579,12 @@ def parse_mpss_efs_safety(
         m_st = re.search(r"state=(\S+)", m1_text)
         if m_st:
             out["m1_state"] = m_st.group(1)
-        m_efs = re.search(r"efs\(rdy=(\d+),vrc=(-?\d+)\)", m1_text)
+        m_efs = re.search(r"efs\(rdy=(\d+),vrc=(-?\d+)(?:,vok=(\d+))?\)", m1_text)
         if m_efs:
             out["efs_rdy"] = int(m_efs.group(1))
             out["efs_vrc"] = int(m_efs.group(2))
+            if m_efs.group(3) is not None:
+                out["efs_vok"] = int(m_efs.group(3))
         m_g = re.search(
             r"guard\(efs_fsg_ro=(\d+),efs_rollbacks=(\d+),efs_rb_err=(\d+)",
             m1_text,

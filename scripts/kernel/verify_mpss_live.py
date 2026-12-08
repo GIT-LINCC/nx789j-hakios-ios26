@@ -113,7 +113,7 @@ VALID_SUB1_SHORT = frozenset(SUB1_LONG_TO_SHORT.values()) | {"na", "unk"}
 RE_M1_HEAD = re.compile(
     r"state=(?P<state>\S+)\s+keep=(?P<keep>\d+)\s+up_s=(?P<up_s>\d+)\s+"
     r"ssr\(c=(?P<ssr_c>\d+),r=(?P<ssr_r>\d+)/(?P<ssr_max>\d+),tot=(?P<ssr_tot>\d+),hr=(?P<ssr_hr>\d+)\)\s+"
-    r"efs\(rdy=(?P<efs_rdy>\d+),vrc=(?P<efs_vrc>-?\d+)\)\s+"
+    r"efs\(rdy=(?P<efs_rdy>\d+),vrc=(?P<efs_vrc>-?\d+)(?:,vok=(?P<efs_vok>\d+))?\)\s+"
     r"proxy\(held=0x(?P<proxy_held>[0-9a-fA-F]+),ho=(?P<proxy_ho>\d+),fb=(?P<proxy_fb>\d+),"
     r"dr=(?P<proxy_dr>\d+),ce0b=(?P<proxy_ce0b>\d+)\)"
 )
@@ -123,7 +123,7 @@ RE_M1_DMS = re.compile(
 )
 RE_M1_TFTP = re.compile(
     r"tftp\(rrq=(?P<rrq>\d+)/(?P<rrq_done>\d+),wrq=(?P<wrq>\d+)/(?P<wrq_done>\d+),"
-    r"err=(?P<err>\d+),rej=(?P<rej>\d+),req=(?P<req>\d+),tx=(?P<tx_b>\d+)B,rx=(?P<rx_b>\d+)B\)"
+    r"err=(?P<err>\d+),rej=(?P<rej>\d+),req=(?P<req>\d+),tx=(?P<tx_b>\d+)B,rx=(?P<rx_b>\d+)B(?:,nf=(?P<nf>\d+))?\)"
 )
 RE_M1_DHMS = re.compile(
     r"dhms\(u=(?P<used_k>\d+)/(?P<arena_k>\d+)K,s=(?P<slabs>\d+),q=(?P<q>\d+),a=(?P<a>\d+),f=(?P<f>\d+)\)"
@@ -377,6 +377,7 @@ def parse_mpss_m1(raw_line: str) -> dict[str, Any]:
         "efs": {
             "ready": int(hm.group("efs_rdy")),
             "verify_rc": int(hm.group("efs_vrc")),
+            "verify_ok": int(hm.group("efs_vok")) if hm.group("efs_vok") is not None else None,
         },
         "proxy": {
             "held_mask": int(hm.group("proxy_held"), 16),
@@ -400,12 +401,16 @@ def parse_mpss_m1(raw_line: str) -> dict[str, Any]:
 
     tm = RE_M1_TFTP.search(s)
     if tm:
+        tftp_err = int(tm.group("err"))
+        tftp_nf = int(tm.group("nf")) if tm.group("nf") is not None else None
         out["tftp"] = {
             "rrq": int(tm.group("rrq")),
             "rrq_done": int(tm.group("rrq_done")),
             "wrq": int(tm.group("wrq")),
             "wrq_done": int(tm.group("wrq_done")),
-            "err_tx": int(tm.group("err")),
+            "err_tx": tftp_err,
+            "not_found": tftp_nf,
+            "real_err": max(0, tftp_err - tftp_nf) if tftp_nf is not None else None,
             "rejected": int(tm.group("rej")),
             "requeue": int(tm.group("req")),
             "tx_bytes": int(tm.group("tx_b")),
@@ -637,6 +642,7 @@ def _finalize_verdict(
             "m1_present": m1 is not None,
             "m2_present": m2 is not None,
             "efs_verify_rc": efs_rc if efs_rc is not None else (m1["efs"]["verify_rc"] if m1 else None),
+            "efs_verify_ok": m1["efs"].get("verify_ok") if m1 else None,
             "chk": m2["chk"] if m2 else None,
             "guard": guard_eff,
             "state": m1["state"] if m1 else None,
@@ -702,12 +708,16 @@ def verify_mpss_snapshot(
     if m1 is not None:
         m1_rdy = m1["efs"]["ready"]
         m1_vrc = m1["efs"]["verify_rc"]
+        m1_vok = m1["efs"].get("verify_ok")
         # Cold-boot first-read guard (#1196): if m1 was captured before verify_efs ran (vrc=-1 sentinel),
         # accept ONLY when rdy==1 AND explicit live verify_efs==0 (never allow real negative error codes like -5).
         cold_first_read_ok = (m1_rdy == 1 and m1_vrc == -1 and efs_rc == 0)
-        efs_ok = (m1_rdy == 1 and (m1_vrc == 0 or cold_first_read_ok))
+        vok_consistent = (m1_vok is None) or (m1_vrc != 0) or (m1_vok >= 1)
+        efs_ok = (m1_rdy == 1 and (m1_vrc == 0 or cold_first_read_ok) and vok_consistent)
         add("m1_efs_shadow_clean", efs_ok,
-            f"rdy={m1_rdy} vrc={m1_vrc}" + (" (cold-boot sentinel accepted via live verify_efs=0)" if cold_first_read_ok else ""))
+            f"rdy={m1_rdy} vrc={m1_vrc}"
+            + (f" vok={m1_vok}" if m1_vok is not None else "")
+            + (" (cold-boot sentinel accepted via live verify_efs=0)" if cold_first_read_ok else ""))
         if efs_rc is not None:
             parity_ok = (efs_rc == m1_vrc) or cold_first_read_ok
             add("efs_rc_parity", parity_ok,

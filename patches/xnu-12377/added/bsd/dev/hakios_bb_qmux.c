@@ -900,6 +900,7 @@ struct qmux_radio_obs {
 	uint32_t wms_tlv13_inj_cnt;
 	uint32_t wms_ok_cnt;
 	uint32_t wms_err_cnt;
+	uint32_t wms_defer_cnt;
 	uint32_t wms_last_err;
 	uint32_t wms_last_ftype;  /* TLV 0x13 u8 failure type, or 0xFF absent */
 	uint32_t wms_last_fcause; /* TLV 0x14 u8 failure cause, or 0xFF absent */
@@ -1071,6 +1072,7 @@ hakios_bb_qmux_reset_radio_stats(void)
 	__atomic_store_n(&g_bb_radio_obs.wms_tlv13_inj_cnt, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_ok_cnt, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_err_cnt, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bb_radio_obs.wms_defer_cnt, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_last_err, 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_last_ftype, 0xFFU, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_last_fcause, 0xFFU, __ATOMIC_RELEASE);
@@ -2066,6 +2068,14 @@ bool hakios_bb_qmux_wms_err_is_pre_ims_defer(uint16_t msg_id, uint16_t qmi_err,
  * failure cause (fcause!=0xFF), network RP/TP cause, non-0x0038 error, or local bridge error returns
  * false so 100% of real SMS failures remain P1-visible.
  */
+static inline bool
+qmux_wms_err_is_pre_ims_defer_fields(uint32_t pdp1_up, uint16_t qmi_err,
+    uint32_t ftype, uint32_t fcause, uint32_t rp, uint32_t tp)
+{
+	return (pdp1_up == 0U && qmi_err == QMUX_QMI_ERR_WMS_DELIVERY_FAIL &&
+	    ftype == 0U && fcause == 0xFFU && rp == 0U && tp == 0U);
+}
+
 bool
 hakios_bb_qmux_wms_err_is_pre_ims_defer(uint16_t msg_id, uint16_t qmi_err,
     uint8_t local_err, uint32_t *out_dom, uint32_t *out_pdp1, uint32_t *out_fmt)
@@ -2082,15 +2092,14 @@ hakios_bb_qmux_wms_err_is_pre_ims_defer(uint16_t msg_id, uint16_t qmi_err,
 	if (out_fmt != NULL) {
 		*out_fmt = fmt;
 	}
-	if (local_err != 0U || msg_id != QMUX_WMS_MSG_RAW_SEND ||
-	    qmi_err != QMUX_QMI_ERR_WMS_DELIVERY_FAIL) {
+	if (local_err != 0U || msg_id != QMUX_WMS_MSG_RAW_SEND) {
 		return false;
 	}
 	uint32_t ftype = __atomic_load_n(&g_bb_radio_obs.wms_last_ftype, __ATOMIC_ACQUIRE);
 	uint32_t fcause = __atomic_load_n(&g_bb_radio_obs.wms_last_fcause, __ATOMIC_ACQUIRE);
 	uint32_t rp = __atomic_load_n(&g_bb_radio_obs.wms_last_rp, __ATOMIC_ACQUIRE);
 	uint32_t tp = __atomic_load_n(&g_bb_radio_obs.wms_last_tp, __ATOMIC_ACQUIRE);
-	return (pdp1 == 0U && ftype == 0U && fcause == 0xFFU && rp == 0U && tp == 0U);
+	return qmux_wms_err_is_pre_ims_defer_fields(pdp1, qmi_err, ftype, fcause, rp, tp);
 }
 
 bool hakios_bb_qmux_qmi_err_is_benign_probe(uint8_t svc, uint16_t msg_id, uint16_t qmi_err);
@@ -2204,7 +2213,12 @@ qmux_radio_observe_wms_rsp(const struct hakios_bb_qmux *q, const uint8_t *tlvs, 
 	__atomic_store_n(&g_bb_radio_obs.wms_last_fcause, fcause, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_last_rp, rp, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bb_radio_obs.wms_last_tp, tp, __ATOMIC_RELEASE);
-	__atomic_fetch_add(&g_bb_radio_obs.wms_err_cnt, 1U, __ATOMIC_RELAXED);
+	/* Wave 26: Stratify pre-IMS/pre-attach transient 0x0038 deferrals (def=N) from real SMS failures (err=N) */
+	if (qmux_wms_err_is_pre_ims_defer_fields(pdp1_up, eff_err, ftype, fcause, rp, tp)) {
+		__atomic_fetch_add(&g_bb_radio_obs.wms_defer_cnt, 1U, __ATOMIC_RELAXED);
+	} else {
+		__atomic_fetch_add(&g_bb_radio_obs.wms_err_cnt, 1U, __ATOMIC_RELAXED);
+	}
 }
 
 static void
@@ -2616,15 +2630,21 @@ hakios_bb_qmux_format_radio_stats(char *buf, size_t cap)
 	uint32_t wi13 = __atomic_load_n(&g_bb_radio_obs.wms_tlv13_inj_cnt, __ATOMIC_ACQUIRE);
 	uint32_t wok = __atomic_load_n(&g_bb_radio_obs.wms_ok_cnt, __ATOMIC_ACQUIRE);
 	uint32_t werr = __atomic_load_n(&g_bb_radio_obs.wms_err_cnt, __ATOMIC_ACQUIRE);
-	char wms_s[72];
-	if (wtx != 0U || wok != 0U || werr != 0U) {
+	uint32_t wdef = __atomic_load_n(&g_bb_radio_obs.wms_defer_cnt, __ATOMIC_ACQUIRE);
+	char wms_s[88];
+	if (wtx != 0U || wok != 0U || werr != 0U || wdef != 0U) {
 		uint32_t wlerr = __atomic_load_n(&g_bb_radio_obs.wms_last_err, __ATOMIC_ACQUIRE);
 		uint32_t wft = __atomic_load_n(&g_bb_radio_obs.wms_last_ftype, __ATOMIC_ACQUIRE);
 		uint32_t wfc = __atomic_load_n(&g_bb_radio_obs.wms_last_fcause, __ATOMIC_ACQUIRE);
 		uint32_t wrp = __atomic_load_n(&g_bb_radio_obs.wms_last_rp, __ATOMIC_ACQUIRE);
 		uint32_t wtp = __atomic_load_n(&g_bb_radio_obs.wms_last_tp, __ATOMIC_ACQUIRE);
-		(void)snprintf(wms_s, sizeof(wms_s), " wms(tx=%u,i13=%u,ok=%u,err=%u,l=0x%x/%u/%u/%u/%u)",
-		    wtx, wi13, wok, werr, wlerr, wft, wfc, wrp, wtp);
+		if (wdef != 0U) {
+			(void)snprintf(wms_s, sizeof(wms_s), " wms(tx=%u,i13=%u,ok=%u,err=%u,l=0x%x/%u/%u/%u/%u,def=%u)",
+			    wtx, wi13, wok, werr, wlerr, wft, wfc, wrp, wtp, wdef);
+		} else {
+			(void)snprintf(wms_s, sizeof(wms_s), " wms(tx=%u,i13=%u,ok=%u,err=%u,l=0x%x/%u/%u/%u/%u)",
+			    wtx, wi13, wok, werr, wlerr, wft, wfc, wrp, wtp);
+		}
 	} else {
 		wms_s[0] = '\0';
 	}

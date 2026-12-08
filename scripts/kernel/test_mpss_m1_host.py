@@ -3705,6 +3705,9 @@ def check_static_invariants() -> None:
     assert nas_end_idx < efs_sched_idx < efs_post_idx < ssreq_idx, (
         "Wave 25 regression: post-online EFS LUN5 verify must execute outside mpss_m2_bb_should_yield_qmi!"
     )
+    assert "efs(rdy=%u,vrc=%d,vok=%llu)" in modem_c_txt
+    assert "tx=%lluB,rx=%lluB,nf=%u)" in modem_c_txt
+    assert "hakios_bb_efs_get_status(&es)" in modem_code
     assert "HAKIOS_RPMH_CLIENT_MODEM" in modem_c_txt
 
     # 3b. v23 IPA RPMh safety invariants: IP0 overflow fix, CN0 BIT(0), dark-idle NEVER drops IP0/CN0

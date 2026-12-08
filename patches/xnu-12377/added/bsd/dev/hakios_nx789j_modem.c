@@ -7249,6 +7249,8 @@ struct mpss_tftp_log_filter {
 	uint32_t err9_logged;
 	uint32_t notfound_logged;
 	uint32_t suppressed;
+	uint32_t notfound_total;
+	uint32_t err9_total;
 };
 
 static inline void
@@ -7261,6 +7263,8 @@ mpss_tftp_log_filter_reset(struct mpss_tftp_log_filter *f)
 	f->err9_logged = 0U;
 	f->notfound_logged = 0U;
 	f->suppressed = 0U;
+	f->notfound_total = 0U;
+	f->err9_total = 0U;
 }
 
 static inline bool
@@ -7303,6 +7307,7 @@ mpss_tftp_log_should_emit(struct mpss_tftp_log_filter *f, const char *line)
 		if (!mpss_str_contains_bounded(line, "client error 9 ")) {
 			return true;
 		}
+		f->err9_total++;
 		if (f->err9_logged < 1U) {
 			f->err9_logged++;
 			return true;
@@ -7312,6 +7317,7 @@ mpss_tftp_log_should_emit(struct mpss_tftp_log_filter *f, const char *line)
 	}
 	/* Benign optional-file probes (rf_static / mcfg.tmp / mbn_hw.dig) */
 	if (mpss_str_contains_bounded(line, "-> not found")) {
+		f->notfound_total++;
 		if (f->notfound_logged < 1U) {
 			f->notfound_logged++;
 			return true;
@@ -10679,6 +10685,8 @@ struct mpss_m1_summary {
 	uint64_t up_ms;
 	bool     efs_ready;
 	int32_t  efs_verify_rc;
+	uint64_t efs_verify_ok;
+	uint32_t tftp_notfound;
 	uint32_t proxy_held_mask;
 	bool     handover_seen;
 	bool     proxy_fallback;
@@ -10760,8 +10768,11 @@ mpss_m1_verify_efs(const char *when)
 		return -ENOENT;
 	}
 	rc = (int32_t)hakios_bb_efs_verify();
+	struct hakios_efs_status es;
+	hakios_bb_efs_get_status(&es);
 	lck_mtx_lock(&modem_l1_lock);
 	m1_stats.efs_verify_rc = rc;
+	m1_stats.efs_verify_ok = es.verify_ok;
 	lck_mtx_unlock(&modem_l1_lock);
 	/* Keep routine clean soak re-verifies silent on COM6; always log post-online/shutdown/sysctl or any mismatch */
 	if (rc != 0 || when == NULL || strcmp(when, "post-write") != 0) {
@@ -10783,6 +10794,13 @@ sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 	s = m1_stats;
 	lck_mtx_unlock(&modem_l1_lock);
 
+	/* Wave 26: refresh live read-only EFS verify_ok count (O(1) status snapshot, zero UFS I/O) */
+	if (s.efs_ready && hakios_bb_efs_ready()) {
+		struct hakios_efs_status es;
+		hakios_bb_efs_get_status(&es);
+		s.efs_verify_ok = es.verify_ok;
+	}
+
 	if (s.boot_ms != 0ULL) {
 		uint64_t end_ms = (s.up_ms != 0ULL) ? s.up_ms : now_ms();
 		if (end_ms >= s.boot_ms) {
@@ -10790,9 +10808,9 @@ sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 		}
 	}
 	snprintf(buf, sizeof(buf),
-	    "state=%s keep=%u up_s=%llu ssr(c=%u,r=%u/%u,tot=%u,hr=%u) efs(rdy=%u,vrc=%d) proxy(held=0x%x,ho=%u,fb=%u,dr=%u,ce0b=%u) "
+	    "state=%s keep=%u up_s=%llu ssr(c=%u,r=%u/%u,tot=%u,hr=%u) efs(rdy=%u,vrc=%d,vok=%llu) proxy(held=0x%x,ho=%u,fb=%u,dr=%u,ce0b=%u) "
 	    "dms(op=%d/%s,tr=%u,p=%u,off=0x%x,hwr=%u) "
-	    "tftp(rrq=%u/%u,wrq=%u/%u,err=%u,rej=%u,req=%u,tx=%lluB,rx=%lluB) "
+	    "tftp(rrq=%u/%u,wrq=%u/%u,err=%u,rej=%u,req=%u,tx=%lluB,rx=%lluB,nf=%u) "
 	    "dhms(u=%llu/%lluK,s=%u,q=%u,a=%u,f=%u) "
 	    "rmtfs(o=%u,a=%u,r=%u/%lluB,w=%u/%lluB,e=%u) "
 	    "ssreq(rx=%u,pr=%u) servreg(reg=%u,i=%u,a=%u,st=0x%x) "
@@ -10802,7 +10820,7 @@ sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 	    "crash=%s",
 	    s.state, s.keep, (unsigned long long)up_s,
 	    s.ssr_crashes, s.ssr_restarts, s.ssr_max, s.ssr_total_restarts, s.ssr_healthy_resets,
-	    s.efs_ready ? 1U : 0U, s.efs_verify_rc,
+	    s.efs_ready ? 1U : 0U, s.efs_verify_rc, (unsigned long long)s.efs_verify_ok,
 	    s.proxy_held_mask, s.handover_seen ? 1U : 0U, s.proxy_fallback ? 1U : 0U,
 	    s.proxy_drop_retries, s.proxy_ce0_brackets,
 	    s.dms_op_mode, mpss_m1_dms_op_name(s.dms_op_mode), s.dms_transitions, s.dms_polls,
@@ -10810,6 +10828,7 @@ sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 	    s.tftp.rrq_cnt, s.tftp.rrq_done, s.tftp.wrq_cnt, s.tftp.wrq_done,
 	    s.tftp.err_tx_cnt, s.tftp.rejected_path_cnt, s.tftp.requeue_cnt,
 	    (unsigned long long)s.tftp.data_tx_bytes, (unsigned long long)s.tftp.data_rx_bytes,
+	    s.tftp_notfound,
 	    (unsigned long long)(s.dhms_used >> 10), (unsigned long long)(s.dhms_arena_sz >> 10),
 	    s.dhms_slabs, s.dhms_queries, s.dhms_allocs, s.dhms_frees,
 	    s.rmtfs_opens, s.rmtfs_allocs,
@@ -11109,6 +11128,7 @@ struct mpss_m1_ctx {
 	struct mpss_ssr_tracker  ssr_tr;
 	struct mpss_tftp_guard   tftp_guard;
 	struct mpss_tftp_log_filter tftp_log_flt;
+	uint32_t                 tftp_nf_prev;
 	uint32_t                 last_wda_qmap_ver;
 	struct mpss_gl_tx_starve_guard gl_starve;
 	struct mpss_efs_verify_sched efs_verify_sched;
@@ -13722,6 +13742,12 @@ mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t ke
 		m1_stats.dms_offline_reason = ctx->dms_offline_reason;
 		m1_stats.dms_hw_restricted = ctx->dms_hw_restricted;
 		m1_stats.tftp = ctx->tftp.stats;
+		m1_stats.tftp_notfound = ctx->tftp_nf_prev + ctx->tftp_log_flt.notfound_total;
+		if (efs_ready && hakios_bb_efs_ready()) {
+			struct hakios_efs_status es;
+			hakios_bb_efs_get_status(&es);
+			m1_stats.efs_verify_ok = es.verify_ok;
+		}
 		m1_stats.dhms_arena_sz = ctx->dhms.arena_sz;
 		m1_stats.dhms_used = ctx->dhms.used_bytes;
 		m1_stats.dhms_slabs = ctx->dhms.active_slabs;
@@ -14278,6 +14304,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs, false);
 		mpss_gl_tx_starve_reset_session(&ctx->gl_starve);
 		hakios_tftp_reset_sessions(&ctx->tftp);
+		ctx->tftp_nf_prev += ctx->tftp_log_flt.notfound_total;
 		mpss_tftp_log_filter_reset(&ctx->tftp_log_flt);
 		ctx->last_wda_qmap_ver = 0U;
 
@@ -15221,6 +15248,7 @@ attempt_teardown:
 		gl_cleanup(&ctx->gl);
 		mpss_gl_tx_starve_reset_session(&ctx->gl_starve);
 		hakios_tftp_reset_sessions(&ctx->tftp);
+		ctx->tftp_nf_prev += ctx->tftp_log_flt.notfound_total;
 		mpss_tftp_log_filter_reset(&ctx->tftp_log_flt);
 		ctx->last_wda_qmap_ver = 0U;
 		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs, crashed || fatal || ssreq_restart);

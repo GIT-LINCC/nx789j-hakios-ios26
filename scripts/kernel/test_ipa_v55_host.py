@@ -6669,7 +6669,25 @@ def run_verify_live_e2e_tests(
         assert rad_w21.get("wms") == {
             "tx_cnt": 3, "tlv13_inj_cnt": 1, "ok_cnt": 1, "err_cnt": 1,
             "last_err": 0x38, "last_ftype": 1, "last_fcause": 7, "last_rp_cause": 41, "last_tp_cause": 255,
+            "defer_cnt": 0,
         }, rad_w21
+        rad_w26 = vmod.parse_radio_stats(
+            "uim(slots=2,pres=0x3,ready=0x3,obs=2) sub0(reg=1,srv=2,rat=LTE,endc=1/0,obs=10) "
+            "sub1(reg=0,srv=0,rat=NONE) sig(obs=5,lte=1:-88/-10/6.2,nr=0:na,bars=3) "
+            "dms(op=0,obs=1) wms(tx=3,i13=3,ok=0,err=0,l=0x38/0/255/0/0,def=3)"
+        )
+        assert rad_w26.get("wms") == {
+            "tx_cnt": 3, "tlv13_inj_cnt": 3, "ok_cnt": 0, "err_cnt": 0,
+            "last_err": 0x38, "last_ftype": 0, "last_fcause": 255, "last_rp_cause": 0, "last_tp_cause": 0,
+            "defer_cnt": 3,
+        }, rad_w26
+        m1_w26_ctx = vmod.parse_mpss_efs_safety(
+            "state=running keep=1 up_s=100 ssr(c=0,r=0/3,tot=0,hr=0) efs(rdy=1,vrc=0,vok=2) "
+            "proxy(held=0x0,ho=1,fb=0,dr=0,ce0b=0) guard(efs_fsg_ro=1,efs_rollbacks=0,efs_rb_err=0,efs_fsg_ro_rejects=0)",
+            None,
+            0,
+        )
+        assert m1_w26_ctx["efs_rdy"] == 1 and m1_w26_ctx["efs_vrc"] == 0 and m1_w26_ctx.get("efs_vok") == 2, m1_w26_ctx
 
         # Fail-closed Wave 19 argv security guards (block arbitrary sh/python3/curl/ssh injection or en0/LAN targeting)
         for bad_w19_argv in (

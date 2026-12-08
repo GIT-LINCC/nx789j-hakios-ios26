@@ -3561,6 +3561,90 @@ test_wave25_benign_probes_and_ctl_sync_cleanup(void)
 	printf("  [PASS] Suite X: Wave 25 benign QMI probes (WDS 0x30/CAT 0x0A/WDA 0x2B) & CommCenter CTL_SYNC UIM/Voice cleanup\n");
 }
 
+static void
+test_wave26_wms_pre_ims_defer_stratification(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_reset_radio_stats();
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WMS, 0x00010001U, 0U, 260U));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WDS, 0x00010002U, 0U, 261U));
+
+	uint8_t wms_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_WMS);
+	uint8_t wds_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_WDS);
+	uint8_t req[256], tlvs[128], sdu[192], h0[256], h1[256], m[256];
+	uint8_t fake_pdu[8] = { 0x06U, 0x05U, 0x00U, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U };
+	uint8_t res_e38[4] = { 1U, 0U, 0x38U, 0U };
+	uint8_t res_e03[4] = { 1U, 0U, 0x03U, 0U };
+	uint8_t res_ok[4] = { 0U, 0U, 0U, 0U };
+	uint8_t ft_temp = 0U, ft_perm = 1U;
+	uint32_t wms_port = 0U;
+	char rbuf[384];
+
+	/* 1. Exact v58-wave24 live replay: 3 boot-time pre-IMS WMS 0x0020 (omitting TLV13, pdp1=0) -> err=0, def=3! */
+	for (uint16_t i = 0U; i < 3U; i++) {
+		uint32_t tl = put_tlv(tlvs, 0x01U, fake_pdu, sizeof(fake_pdu));
+		uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WMS, wms_cid, (uint16_t)(100U + i), 0x0020U, tlvs, (uint16_t)tl);
+		struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+		assert(r.action == HAKIOS_BB_ACT_TO_MODEM && r.evt_ms_a == 0xFFU);
+		wms_port = r.local_port;
+
+		uint32_t rw = put_tlv(tlvs, 0x02U, res_e38, 4U);
+		rw += put_tlv(tlvs + rw, 0x13U, &ft_temp, 1U);
+		uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, (uint16_t)(100U + i), 0x0020U, tlvs, (uint16_t)rw);
+		r = hakios_bb_qmux_from_modem(&q, wms_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+		assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.evt_has_err == 1U && r.evt_qmi_err == 0x0038U);
+	}
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "wms(tx=3,i13=3,ok=0,err=0,l=0x38/0/255/0/0,def=3)") != NULL);
+
+	/* 2. Fail-closed while pdp1=0: PERMANENT (ft=1) or non-0x38 error MUST count as real err, NEVER def */
+	uint32_t rw = put_tlv(tlvs, 0x02U, res_e38, 4U);
+	rw += put_tlv(tlvs + rw, 0x13U, &ft_perm, 1U);
+	uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 105U, 0x0020U, tlvs, (uint16_t)rw);
+	(void)hakios_bb_qmux_from_modem(&q, wms_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "wms(tx=3,i13=3,ok=0,err=1,l=0x38/1/255/0/0,def=3)") != NULL);
+
+	rw = put_tlv(tlvs, 0x02U, res_e03, 4U);
+	rw += put_tlv(tlvs + rw, 0x13U, &ft_temp, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 106U, 0x0020U, tlvs, (uint16_t)rw);
+	(void)hakios_bb_qmux_from_modem(&q, wms_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "wms(tx=3,i13=3,ok=0,err=2,l=0x3/0/255/0/0,def=3)") != NULL);
+
+	/* 3. Bring pdp_ip1 (mux=2 IPv6) UP -> identical 0x0038/ft=0/fcause=255 MUST count as real err (err=3, def=3) */
+	uint8_t mux2 = 2U, fam6 = 6U;
+	uint32_t tl = put_tlv(tlvs, 0x11U, &mux2, 1U);
+	uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_cid, 110U, 0x00A2U, tlvs, (uint16_t)tl);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	uint32_t wds_port = r.local_port;
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 110U, 0x00A2U, tlvs, (uint16_t)put_tlv(tlvs, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, wds_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	tl = put_tlv(tlvs, 0x01U, &fam6, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_cid, 111U, 0x004DU, tlvs, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 111U, 0x004DU, tlvs, (uint16_t)put_tlv(tlvs, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, wds_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_cid, 112U, 0x0020U, NULL, 0U);
+	(void)hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 112U, 0x0020U, tlvs, (uint16_t)put_tlv(tlvs, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, wds_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+
+	rw = put_tlv(tlvs, 0x02U, res_e38, 4U);
+	rw += put_tlv(tlvs + rw, 0x13U, &ft_temp, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 113U, 0x0020U, tlvs, (uint16_t)rw);
+	(void)hakios_bb_qmux_from_modem(&q, wms_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "wms(tx=3,i13=3,ok=0,err=3,l=0x38/0/255/0/0,def=3)") != NULL);
+
+	hakios_bb_qmux_reset_radio_stats();
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "wms(") == NULL);
+
+	printf("  [PASS] Suite Y: Wave 26 WMS 0x0020 pre-IMS 0x0038 defer stratification (def=3, err=0) & post-IMS/permanent fail-closed\n");
+}
+
 int
 main(void)
 {
@@ -3588,6 +3672,7 @@ main(void)
 	test_wave23_dsds_switch_and_5g_weak_signal_handoff();
 	test_wave24_log_diet_pdp1_v6_mtu_and_5g_antijitter();
 	test_wave25_benign_probes_and_ctl_sync_cleanup();
+	test_wave26_wms_pre_ims_defer_stratification();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -3698,6 +3783,8 @@ def check_static_invariants() -> None:
     assert "hakios_bb_qmux_wms_err_is_benign_probe(" in cpp_code
     assert "hakios_bb_qmux_qmi_err_is_benign_probe(" in cpp_code
     assert "r.evt_ms_kind != (uint8_t)HAKIOS_BB_MS_WDS_START_NET" in cpp_code
+    assert "r.evt_ms_a != 0xFFU" in cpp_code
+    assert "wms_defer_cnt" in c_txt and "qmux_wms_err_is_pre_ims_defer_fields(" in c_txt
     assert "bb_log_dedup_try(" in cpp_code and "new_mask == 0U && new_mask != prev_mask" in cpp_code
     assert "HAKIOS_BB_DEDUP_QMI_MS_CAP      24U" in cpp_txt
     for stat_tok in ("&g_bb->stat_qmux1_tx", "&g_bb->stat_qmux1_rx", "&g_bb->stat_qmux2_tx", "&g_bb->stat_qmux2_rx"):

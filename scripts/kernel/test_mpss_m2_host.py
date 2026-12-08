@@ -2514,6 +2514,7 @@ test_w22_tftp_log_filter_compact_and_errors(void)
 		assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: client error 9 on \"/readonly/.../rffe_pid0x1ae.mbn\" (0:49)\n") == false);
 	}
 	assert(flt.routine_logged == 2U && flt.notfound_logged == 1U && flt.err9_logged == 1U);
+	assert(flt.notfound_total == 2U && flt.err9_total == 11U);
 	assert(flt.suppressed == 52U);
 
 	/* 3. ALL real TFTP errors, non-9 client errors, timeouts, rejections & unknown lines MUST emit */
@@ -2531,7 +2532,8 @@ test_w22_tftp_log_filter_compact_and_errors(void)
 
 	/* 4. SSR reset restores clean log budget */
 	mpss_tftp_log_filter_reset(&flt);
-	assert(flt.routine_logged == 0U && flt.err9_logged == 0U && flt.notfound_logged == 0U && flt.suppressed == 0U);
+	assert(flt.routine_logged == 0U && flt.err9_logged == 0U && flt.notfound_logged == 0U &&
+	    flt.suppressed == 0U && flt.notfound_total == 0U && flt.err9_total == 0U);
 	assert(mpss_tftp_log_should_emit(&flt, "mpss-tftp: RRQ \"/readonly/after_ssr.mbn\" (ro, 64 B)\n") == true);
 	printf("  [PASS] Wave 22 mpss-tftp bounded log filter (keeps 100%% real errors + SSR reset, cuts routine/err9 spam)\n");
 }
@@ -3322,6 +3324,29 @@ def run_asan_ubsan_tests() -> None:
             capture_output=True, text=True, check=False,
         )
         assert p_cold_no_efs.returncode == 1 and json.loads(p_cold_no_efs.stdout)["verdict"] == "FAIL"
+
+        # Wave 26: efs(rdy=1,vrc=0,vok=N) & tftp(...,err=3,...,nf=3) live format + fail-closed vok=0 check
+        w26_m1 = dark_m1_line.replace("efs(rdy=1,vrc=0)", "efs(rdy=1,vrc=0,vok=2)").replace(
+            "tftp(rrq=18/18,wrq=2/2,err=0,rej=0,req=0,tx=131072B,rx=4096B)",
+            "tftp(rrq=51/38,wrq=4/4,err=3,rej=0,req=57,tx=482768B,rx=6B,nf=3)",
+        )
+        p_w26_ok = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--efs-rc", "0", "--expect-profile", "dark-soak"],
+            input=f"hw.nx789j_mpss_m1: {w26_m1}\nhw.nx789j_mpss_m2: {dark_m2_line}\n",
+            capture_output=True, text=True, check=False,
+        )
+        assert p_w26_ok.returncode == 0, f"Wave 26 vok/nf parse failed:\n{p_w26_ok.stdout}\n{p_w26_ok.stderr}"
+        w26_doc = json.loads(p_w26_ok.stdout)
+        assert w26_doc["verdict"] == "PASS"
+        assert w26_doc["summary"]["efs_verify_ok"] == 2
+        assert w26_doc["summary"]["tftp"]["not_found"] == 3 and w26_doc["summary"]["tftp"]["real_err"] == 0
+        w26_bad_vok = dark_m1_line.replace("efs(rdy=1,vrc=0)", "efs(rdy=1,vrc=0,vok=0)")
+        p_w26_bad = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--efs-rc", "0", "--expect-profile", "dark-soak"],
+            input=f"hw.nx789j_mpss_m1: {w26_bad_vok}\nhw.nx789j_mpss_m2: {dark_m2_line}\n",
+            capture_output=True, text=True, check=False,
+        )
+        assert p_w26_bad.returncode == 1 and json.loads(p_w26_bad.stdout)["verdict"] == "FAIL"
 
         p_tall = subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "trend-all"],
