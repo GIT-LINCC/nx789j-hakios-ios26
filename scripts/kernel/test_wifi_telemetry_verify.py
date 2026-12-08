@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
-"""Strictly read-only, zero-write offline & COM7 verifier for NX789J WCN7860 Wi-Fi 7 telemetry.
+"""Strictly read-only, zero-write offline, COM6 & COM7 verifier for NX789J WCN7860 Wi-Fi 7 telemetry.
 
-Validates verbatim kernel telemetry from `sysctl -n hw.nx789j_wifi_stats` (or `nx789j_wifi_probe stats`):
+Validates verbatim kernel telemetry from `sysctl -n hw.nx789j_wifi_stats` (or `nx789j_wifi_probe stats`)
+and optional COM6 boot/soak logs (`--com6-log`):
   - Zero PII / Zero secrets guarantee (forbids SSID, BSSID, MAC, PSK, passphrase, PMK, IP leaks)
-  - Required Wave 1/2/3 key schema completeness (all 48 telemetry keys; --compat-wave2 for legacy 35-key)
+  - Required Wave 1/2/3/4/5 key schema completeness (all 48 telemetry keys + optional Wave-5 dark_mcast_drop;
+    --compat-wave2 for legacy 35-key snapshots; --require-wave5 for strict 49-key Wave-5 check)
   - Hardware & DMA heap safety invariants (hp_bad_frees == 0, rddm == 0, hp_oom == 0)
+  - Wave-4 DMA peak regression gate (hp_peak_kib <= 49152 KiB [48 MiB] vs legacy 63785 KiB)
+  - Optional --com6-log Wave-4 regression gate (apple80211: runtime lines <= 60, 0 RDDM crash, 0 WMI stuck)
   - PCIe ASPM/L1SS arming & stage health (aspm_armed == 1, stage >= 6)
   - Backpressure, ctrl-TX, roam/rejoin, disconnect/join root-cause & dark-scan arithmetic invariants
 
 Modes:
-  1. --offline-fixture {all,healthy,bad-free,rddm,pii-leak,aspm-unarmed,hp-oom,tx-bp-corrupt,missing-key,root-cause-corrupt,deauth-sub-corrupt,ctrl-drop-corrupt}
-  2. --stdin / --file <path> [--compat-wave2]
-  3. --com7 <COMx> [--hot-py PATH] [--timeout SEC]  (strictly read-only allowlist; hard write refusal)
+  1. --offline-fixture {all,healthy,healthy-wave5,bad-free,rddm,pii-leak,aspm-unarmed,hp-oom,
+                        hp-peak-regress,tx-bp-corrupt,missing-key,root-cause-corrupt,
+                        deauth-sub-corrupt,ctrl-drop-corrupt}
+  2. --stdin / --file <path> [--compat-wave2] [--max-hp-peak-kib N] [--strict-burst] [--expect-dark-idle]
+  3. --com6-log <path> [--max-apple80211-lines N]  (standalone or combined with telemetry source)
+  4. --com7 <COMx> [--hot-py PATH] [--timeout SEC]  (strictly read-only allowlist; hard write refusal)
 
 Output schema: nx789j.wifi.stats.verify.v1
 Exit code: 0 = PASS, 1 = FAIL.
@@ -27,6 +34,12 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "nx789j.wifi.stats.verify.v1"
+
+# Wave-4 coalesced 64 KiB DMA extent ceiling (post-Wave-4 replay: 41,372 KiB vs legacy 63,785 KiB).
+DEFAULT_MAX_HP_PEAK_KIB = 49152
+# Wave-4/5 Apple80211 runtime console line ceiling (post-Wave-4/5: ~19-21 lines vs legacy 180-190 lines).
+DEFAULT_MAX_APPLE80211_LINES = 60
+DEFAULT_WARN_DMA_LOG_LINES = 16
 
 REQUIRED_KEYS_BASE: tuple[str, ...] = (
     "stage", "state", "freq", "rssi",
@@ -47,6 +60,10 @@ WAVE3_KEYS: tuple[str, ...] = (
     "boot_ms", "ctrl_tx", "ctrl_tx_drop",
     "join_ok", "join_fail", "join_nf", "join_to", "join_key", "join_rej",
     "nf_retry_ok", "disc_to", "deauth_inact", "deauth_auth",
+)
+
+WAVE5_OPTIONAL_KEYS: tuple[str, ...] = (
+    "dark_mcast_drop",
 )
 
 REQUIRED_KEYS: tuple[str, ...] = REQUIRED_KEYS_BASE + WAVE3_KEYS
@@ -71,6 +88,13 @@ FORBIDDEN_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ipv4_literal", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")),
 )
 
+# COM6 real-crash patterns (distinguishes real RDDM/fatal events from benign "BHIe programming for RDDM")
+COM6_RDDM_CRASH_RE = re.compile(
+    r"(?:MHI_CB_EE_RDDM|MHI_CB_SYS_ERROR|MHI_CB_FATAL_ERROR|\bdwifi:\s*rddm:|"
+    r"asking for the RAM dump|mhi_force_rddm_mode|\bee=0x6\b|host SOL \(gpio202\) high)"
+)
+COM6_WMI_STUCK_RE = re.compile(r"\bdwifi(?:/ath12k)?:\s*stuck:")
+
 KV_RE = re.compile(r"^([a-z][a-z0-9_]*)=([-]?[0-9]+)$")
 
 FIXTURES: dict[str, tuple[str, bool, str]] = {
@@ -87,7 +111,22 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         "join_ok=2 join_fail=1 join_nf=1 join_to=0 join_key=0 join_rej=0 "
         "nf_retry_ok=1 disc_to=0 deauth_inact=1 deauth_auth=0",
         True,
-        "Healthy WCN7860 associated 5GHz L1SS + Wave-3 root-cause state",
+        "Healthy WCN7860 associated 5GHz L1SS + Wave-3/4 state",
+    ),
+    "healthy-wave5": (
+        "stage=8 state=6 freq=5180 rssi=-58 aspm_armed=1 l1ss=1 "
+        "hp_live=3572 hp_peak_kib=41372 hp_oom=0 hp_bad_frees=0 "
+        "hot_resets=1 cycles=0 rddm=0 burst_yields=4 dark_wakes=0 hs_caps=3 "
+        "dark_scan_ms=180000 dark_scan_coal=13 scan_coal=14 ctrl_fast_flush=90 "
+        "rx_pkts=31897 tx_pkts=10862 tx_drop=0 tx_ring_full=6 "
+        "tx_bp_retry=6 tx_bp_ok=6 tx_oom=0 "
+        "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=14200 ctrl_tx=24 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0 dark_mcast_drop=47",
+        True,
+        "Healthy Wave-4/5 49-key state (41372 KiB peak, dark_wakes=0, dark_mcast_drop=47, 0 drops)",
     ),
     "bad-free": (
         "stage=8 state=6 freq=5180 rssi=-55 aspm_armed=1 l1ss=1 "
@@ -164,6 +203,21 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         False,
         "Negative tamper: non-zero DMA heap OOM must FAIL",
     ),
+    "hp-peak-regress": (
+        "stage=8 state=6 freq=5180 rssi=-55 aspm_armed=1 l1ss=1 "
+        "hp_live=3572 hp_peak_kib=63785 hp_oom=0 hp_bad_frees=0 "
+        "hot_resets=1 cycles=0 rddm=0 burst_yields=0 dark_wakes=0 hs_caps=3 "
+        "dark_scan_ms=180000 dark_scan_coal=13 scan_coal=14 ctrl_fast_flush=90 "
+        "rx_pkts=31897 tx_pkts=10862 tx_drop=0 tx_ring_full=0 "
+        "tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 "
+        "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=14500 ctrl_tx=20 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0",
+        False,
+        "Negative Wave-4 regression: legacy 63785 KiB DMA peak exceeds 49152 KiB ceiling",
+    ),
     "tx-bp-corrupt": (
         "stage=8 state=6 freq=5180 rssi=-55 aspm_armed=1 l1ss=1 "
         "hp_live=120 hp_peak_kib=8192 hp_oom=0 hp_bad_frees=0 "
@@ -231,6 +285,63 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
     ),
 }
 
+COM6_FIXTURES: dict[str, tuple[str, bool, str]] = {
+    "com6-healthy-wave4": (
+        "\n".join(
+            [
+                "dwifi/ath12k: BHIe programming for RDDM",
+                "dwifi: dma: 7405568 bytes at 0xb9f00000 (0xfffffe0000000000)",
+                "dwifi: dma: 4145152 bytes at 0xba610000 (0xfffffe0000710000)",
+                "dwifi: dma: 2097152 bytes at 0xbaa10000 (0xfffffe0000b10000)",
+                "dwifi: dma: 2097152 bytes at 0xbac10000 (0xfffffe0000d10000)",
+                "dwifi: ath12k: PCIe L1SS armed (en=0xf cm=70us tpo=150us)",
+                "apple80211: the station says: power, 1",
+                "apple80211: the station says: a scan is over, 0",
+                "apple80211: wifid sets 10 (SCAN_REQ), value 0, 5528 bytes: answered",
+                "apple80211: wifid sets 20 (ASSOCIATE), value 0, 908 bytes: answered",
+                "apple80211: the station says: a join is over, 0",
+                "apple80211: post event 9 (460 bytes) -> 0",
+                "apple80211: the station says: the link, 1",
+                *[f"apple80211: in this run: get {i} (?) 1 times, answered 1 times" for i in range(63)],
+            ]
+        ),
+        True,
+        "Healthy Wave-4/5 COM6 log (benign BHIe RDDM setup, 7 runtime apple80211 + 63 shutdown summary, 0 crash)",
+    ),
+    "com6-apple80211-spam": (
+        "\n".join(
+            [
+                "dwifi/ath12k: BHIe programming for RDDM",
+                *[f"apple80211: wifid gets 19 (POWER), value 0, 24 bytes: answered" for _ in range(95)],
+            ]
+        ),
+        False,
+        "Negative Wave-4 COM6 regression: 95 runtime apple80211 lines exceed 60 ceiling",
+    ),
+    "com6-rddm-crash": (
+        "\n".join(
+            [
+                "dwifi/ath12k: BHIe programming for RDDM",
+                "apple80211: the station says: power, 1",
+                "dwifi/ath12k: MHI_CB_EE_RDDM",
+                "dwifi: rddm: Q6-SFR (+0x48): fatal assert",
+            ]
+        ),
+        False,
+        "Negative COM6 crash: MHI_CB_EE_RDDM / Q6-SFR crash must FAIL",
+    ),
+    "com6-wmi-stuck": (
+        "\n".join(
+            [
+                "dwifi/ath12k: BHIe programming for RDDM",
+                "dwifi/ath12k: stuck: wmi credits 0, mhi ee 2 state 2",
+            ]
+        ),
+        False,
+        "Negative COM6 hang: WMI/PCIe stuck must FAIL",
+    ),
+}
+
 
 def validate_com7_command(cmd: str) -> None:
     if cmd not in READONLY_COM7_COMMANDS:
@@ -255,10 +366,82 @@ def extract_stats_line(raw_text: str) -> str:
     return raw_text.strip()
 
 
+def verify_com6_log(
+    raw_log: str,
+    max_apple80211_lines: int = DEFAULT_MAX_APPLE80211_LINES,
+) -> dict[str, Any]:
+    lines = raw_log.splitlines()
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    a8_runtime = 0
+    a8_summary = 0
+    dwifi_dma = 0
+    benign_bhie_rddm = 0
+    rddm_hits = 0
+    stuck_hits = 0
+    rddm_samples: list[str] = []
+    stuck_samples: list[str] = []
+
+    for line in lines:
+        if "apple80211:" in line:
+            if "apple80211: in this run:" in line:
+                a8_summary += 1
+            else:
+                a8_runtime += 1
+        if "dwifi: dma:" in line:
+            dwifi_dma += 1
+        if "BHIe programming for RDDM" in line:
+            benign_bhie_rddm += 1
+        if COM6_RDDM_CRASH_RE.search(line):
+            rddm_hits += 1
+            if len(rddm_samples) < 5:
+                rddm_samples.append(line.strip()[:160])
+        if COM6_WMI_STUCK_RE.search(line):
+            stuck_hits += 1
+            if len(stuck_samples) < 5:
+                stuck_samples.append(line.strip()[:160])
+
+    if rddm_hits > 0:
+        errors.append(f"WCN7860 RDDM/MHI fatal crash detected in COM6 log (hits={rddm_hits})")
+    if stuck_hits > 0:
+        errors.append(f"WCN7860 WMI/PCIe stuck detected in COM6 log (hits={stuck_hits})")
+    if max_apple80211_lines > 0 and a8_runtime > max_apple80211_lines:
+        errors.append(
+            f"Wave-4 apple80211 console spam regression: runtime_lines={a8_runtime} > limit={max_apple80211_lines}"
+        )
+    if dwifi_dma > DEFAULT_WARN_DMA_LOG_LINES:
+        warnings.append(
+            f"dwifi: dma: log lines elevated ({dwifi_dma} > {DEFAULT_WARN_DMA_LOG_LINES}; Wave-4 default is <=4)"
+        )
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "metrics": {
+            "total_lines": len(lines),
+            "apple80211_runtime_lines": a8_runtime,
+            "apple80211_summary_lines": a8_summary,
+            "dwifi_dma_lines": dwifi_dma,
+            "benign_bhie_rddm_lines": benign_bhie_rddm,
+            "rddm_crash_hits": rddm_hits,
+            "wmi_stuck_hits": stuck_hits,
+            "max_apple80211_lines": max_apple80211_lines,
+        },
+        "rddm_samples": rddm_samples,
+        "stuck_samples": stuck_samples,
+    }
+
+
 def verify_wifi_stats(
     raw_text: str,
     require_associated: bool = False,
     compat_wave2: bool = False,
+    max_hp_peak_kib: int | None = None,
+    require_wave5: bool = False,
+    strict_burst: bool = False,
+    expect_dark_idle: bool = False,
 ) -> dict[str, Any]:
     line = extract_stats_line(raw_text)
     errors: list[str] = []
@@ -292,15 +475,21 @@ def verify_wifi_stats(
 
     # 3. Required key completeness (48 keys strict by default; 35 keys only under --compat-wave2 with 0 partial Wave-3 keys)
     wave3_present = [k for k in WAVE3_KEYS if k in parsed]
-    expected_keys = REQUIRED_KEYS_BASE if (compat_wave2 and not wave3_present) else REQUIRED_KEYS
+    legacy_wave2 = compat_wave2 and not wave3_present and not require_wave5
+    expected_keys = REQUIRED_KEYS_BASE if legacy_wave2 else (
+        REQUIRED_KEYS + WAVE5_OPTIONAL_KEYS if require_wave5 else REQUIRED_KEYS
+    )
     missing = [k for k in expected_keys if k not in parsed]
     if missing:
         errors.append(f"missing required keys: {','.join(missing)}")
 
     if not missing:
-        # 4. Range & non-negative bounds
+        # 4. Range & non-negative bounds (including optional Wave-5 keys whenever present)
         signed_keys = {"rssi", "last_reason"}
-        for k in expected_keys:
+        present_checked = list(expected_keys) + [
+            k for k in WAVE5_OPTIONAL_KEYS if k in parsed and k not in expected_keys
+        ]
+        for k in present_checked:
             if k not in signed_keys and parsed[k] < 0:
                 errors.append(f"negative unsigned counter {k}={parsed[k]}")
 
@@ -317,7 +506,7 @@ def verify_wifi_stats(
         if parsed["state"] == 6 and not (-110 <= parsed["rssi"] <= 0):
             errors.append(f"associated rssi out of bounds [-110..0]: {parsed['rssi']}")
 
-        # 5. Hardware & Wave 1/2 safety invariants
+        # 5. Hardware & Wave 1/2/4 safety invariants
         if parsed["hp_bad_frees"] != 0:
             errors.append(f"DMA heap corrupted/double free detected: hp_bad_frees={parsed['hp_bad_frees']}")
         if parsed["hp_oom"] != 0:
@@ -330,6 +519,18 @@ def verify_wifi_stats(
             errors.append(f"PCIe ASPM not armed at stage={parsed['stage']}: aspm_armed={parsed['aspm_armed']}")
         if parsed["l1ss"] == 1 and parsed["aspm_armed"] != 1:
             errors.append("l1ss=1 without aspm_armed=1")
+
+        # Wave-4 DMA heap peak ceiling check (49152 KiB [48 MiB] default; warn-only for legacy --compat-wave2 unless explicit)
+        eff_peak_limit = DEFAULT_MAX_HP_PEAK_KIB if max_hp_peak_kib is None else max_hp_peak_kib
+        if eff_peak_limit > 0 and parsed["hp_peak_kib"] > eff_peak_limit:
+            msg = (
+                f"Wave-4 DMA heap peak regression: hp_peak_kib={parsed['hp_peak_kib']} KiB "
+                f"> ceiling {eff_peak_limit} KiB"
+            )
+            if legacy_wave2 and max_hp_peak_kib is None:
+                warnings.append(msg)
+            else:
+                errors.append(msg)
 
         # 6. Counter monotonicity / arithmetic invariants
         if parsed["dark_scan_coal"] > parsed["scan_coal"]:
@@ -346,7 +547,7 @@ def verify_wifi_stats(
             errors.append(f"ctrl_fast_flush ({parsed['ctrl_fast_flush']}) > rx_pkts ({parsed['rx_pkts']})")
 
         # 7. Wave-3 cold-boot, ctrl-TX & disconnect/join root-cause arithmetic invariants
-        if expected_keys == REQUIRED_KEYS:
+        if not legacy_wave2:
             if parsed["ctrl_tx"] > parsed["tx_pkts"]:
                 errors.append(f"ctrl_tx ({parsed['ctrl_tx']}) > tx_pkts ({parsed['tx_pkts']})")
             if parsed["ctrl_tx_drop"] > parsed["tx_drop"]:
@@ -367,6 +568,17 @@ def verify_wifi_stats(
                 warnings.append(f"ctrl_tx_drop={parsed['ctrl_tx_drop']}")
             if parsed["disc_to"] > 0:
                 warnings.append(f"disc_to={parsed['disc_to']}")
+
+        # 8. Optional Wave-5 burst & idle-dark strict gates
+        if strict_burst:
+            if parsed["tx_drop"] != 0:
+                errors.append(f"strict-burst violation: tx_drop={parsed['tx_drop']}")
+            if parsed["tx_oom"] != 0:
+                errors.append(f"strict-burst violation: tx_oom={parsed['tx_oom']}")
+            if not legacy_wave2 and parsed["ctrl_tx_drop"] != 0:
+                errors.append(f"strict-burst violation: ctrl_tx_drop={parsed['ctrl_tx_drop']}")
+        if expect_dark_idle and parsed["dark_wakes"] != 0:
+            errors.append(f"expect-dark-idle violation: dark_wakes={parsed['dark_wakes']}")
 
         if require_associated and (parsed["stage"] < 8 or parsed["state"] != 6):
             errors.append(f"not associated: stage={parsed['stage']} state={parsed['state']}")
@@ -422,7 +634,13 @@ def run_offline_fixtures(which: str) -> int:
     all_ok = True
     for name in names:
         raw, expect_ok, desc = FIXTURES[name]
-        res = verify_wifi_stats(raw, require_associated=(name == "healthy"))
+        res = verify_wifi_stats(
+            raw,
+            require_associated=(name in ("healthy", "healthy-wave5")),
+            require_wave5=(name == "healthy-wave5"),
+            strict_burst=(name == "healthy-wave5"),
+            expect_dark_idle=(name == "healthy-wave5"),
+        )
         matched = (res["ok"] == expect_ok)
         if not matched:
             all_ok = False
@@ -434,18 +652,36 @@ def run_offline_fixtures(which: str) -> int:
             "errors": res["errors"],
         }
 
+    com6_results: dict[str, Any] = {}
+    if which == "all":
+        for cname, (craw, cexpect_ok, cdesc) in COM6_FIXTURES.items():
+            cres = verify_com6_log(craw)
+            cmatched = (cres["ok"] == cexpect_ok)
+            if not cmatched:
+                all_ok = False
+            com6_results[cname] = {
+                "desc": cdesc,
+                "expect_ok": cexpect_ok,
+                "actual_ok": cres["ok"],
+                "matched": cmatched,
+                "errors": cres["errors"],
+                "metrics": cres["metrics"],
+            }
+
     out = {
         "schema": SCHEMA_VERSION,
         "mode": f"offline-fixture:{which}",
         "ok": all_ok,
         "fixtures": results,
     }
+    if com6_results:
+        out["com6_fixtures"] = com6_results
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0 if all_ok else 1
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="NX789J WCN7860 Wi-Fi 7 read-only telemetry verifier")
+    ap = argparse.ArgumentParser(description="NX789J WCN7860 Wi-Fi 7 read-only telemetry & COM6 verifier")
     ap.add_argument("--offline-fixture", choices=["all", *FIXTURES.keys()], default=None)
     ap.add_argument("--stdin", action="store_true")
     ap.add_argument("--file", type=Path, default=None)
@@ -454,25 +690,67 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=15)
     ap.add_argument("--require-associated", action="store_true")
     ap.add_argument("--compat-wave2", action="store_true", help="Accept legacy 35-key Wave-2 telemetry")
+    ap.add_argument("--require-wave5", action="store_true", help="Require 49-key Wave-5 telemetry (incl. dark_mcast_drop)")
+    ap.add_argument("--strict-burst", action="store_true", help="Enforce zero burst drops (tx_drop=0, tx_oom=0, ctrl_tx_drop=0)")
+    ap.add_argument("--expect-dark-idle", action="store_true", help="Enforce zero dark-screen wake transitions (dark_wakes=0)")
+    ap.add_argument(
+        "--max-hp-peak-kib",
+        type=int,
+        default=None,
+        help=f"Wave-4 DMA heap peak ceiling in KiB (default {DEFAULT_MAX_HP_PEAK_KIB}; 0 disables)",
+    )
+    ap.add_argument(
+        "--com6-log",
+        type=Path,
+        default=None,
+        help="Optional COM6 boot/soak log to verify Wave-4 apple80211 quietness & zero RDDM/stuck",
+    )
+    ap.add_argument(
+        "--max-apple80211-lines",
+        type=int,
+        default=DEFAULT_MAX_APPLE80211_LINES,
+        help=f"Max allowed runtime apple80211: lines in --com6-log (default {DEFAULT_MAX_APPLE80211_LINES}; 0 disables)",
+    )
     args = ap.parse_args()
 
     if args.offline_fixture is not None:
         return run_offline_fixtures(args.offline_fixture)
 
-    if args.stdin:
-        raw = sys.stdin.read()
-    elif args.file is not None:
-        raw = args.file.read_text(encoding="utf-8")
-    elif args.com7 is not None:
-        raw = run_com7_readonly(args.com7, args.hot_py, args.timeout)
-    else:
+    has_stats = args.stdin or (args.file is not None) or (args.com7 is not None)
+    if not has_stats and args.com6_log is None:
         return run_offline_fixtures("all")
 
-    res = verify_wifi_stats(
-        raw,
-        require_associated=args.require_associated,
-        compat_wave2=args.compat_wave2,
-    )
+    res: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "ok": True,
+        "errors": [],
+        "warnings": [],
+    }
+    if has_stats:
+        if args.stdin:
+            raw = sys.stdin.read()
+        elif args.file is not None:
+            raw = args.file.read_text(encoding="utf-8")
+        else:
+            raw = run_com7_readonly(args.com7, args.hot_py, args.timeout)
+        res = verify_wifi_stats(
+            raw,
+            require_associated=args.require_associated,
+            compat_wave2=args.compat_wave2,
+            max_hp_peak_kib=args.max_hp_peak_kib,
+            require_wave5=args.require_wave5,
+            strict_burst=args.strict_burst,
+            expect_dark_idle=args.expect_dark_idle,
+        )
+
+    if args.com6_log is not None:
+        com6_text = args.com6_log.read_text(encoding="utf-8", errors="replace")
+        com6_res = verify_com6_log(com6_text, max_apple80211_lines=args.max_apple80211_lines)
+        res["com6"] = com6_res
+        res["errors"] = list(res["errors"]) + list(com6_res["errors"])
+        res["warnings"] = list(res["warnings"]) + list(com6_res["warnings"])
+        res["ok"] = bool(res["ok"]) and bool(com6_res["ok"])
+
     print(json.dumps(res, indent=2, sort_keys=True))
     return 0 if res["ok"] else 1
 

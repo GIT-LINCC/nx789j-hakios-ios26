@@ -3019,6 +3019,90 @@ hp_alloc_large(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 	return (void *)(hp.base_va + off);
 }
 
+static bool
+hp_carve_from_free_ext(unsigned c, uint64_t block, uint64_t *off_out)
+{
+	int best = -1;
+	uint32_t best_len = 0xffffffffu;
+	uint64_t best_al_off = 0ULL;
+
+	if (hp.n_free_ext == 0u || hp.big == NULL || block < 4096ULL || block > 65536ULL) {
+		return false;
+	}
+	for (uint32_t i = 0u; i < hp.n_free_ext; i++) {
+		uint64_t e_off = (uint64_t)hp.free_ext[i].off;
+		uint64_t e_len = (uint64_t)hp.free_ext[i].bytes;
+		uint64_t start_pa, end_pa, al_pa;
+
+		if (e_len < block) {
+			continue;
+		}
+		start_pa = hp.base_pa + e_off;
+		end_pa = start_pa + e_len;
+		if (end_pa < start_pa || end_pa < block) {
+			continue;
+		}
+		/* Tail-align inside the smallest fitting extent so 64 KiB head alignment stays intact. */
+		al_pa = (end_pa - block) & ~(block - 1ULL);
+		if (al_pa >= start_pa && hp.free_ext[i].bytes < best_len) {
+			best = (int)i;
+			best_len = hp.free_ext[i].bytes;
+			best_al_off = al_pa - hp.base_pa;
+		}
+	}
+	if (best < 0) {
+		return false;
+	}
+	uint32_t bi = (uint32_t)best;
+	uint32_t orig_off = hp.free_ext[bi].off;
+	uint32_t orig_len = hp.free_ext[bi].bytes;
+	uint32_t pre_len = (uint32_t)(best_al_off - (uint64_t)orig_off);
+	uint32_t post_off = (uint32_t)(best_al_off + block);
+	uint32_t post_len = orig_len - pre_len - (uint32_t)block;
+
+	hp.free_ext_bytes -= (uint64_t)orig_len;
+	for (uint32_t k = bi; k + 1u < hp.n_free_ext; k++) {
+		hp.free_ext[k] = hp.free_ext[k + 1u];
+	}
+	hp.n_free_ext--;
+	if (pre_len != 0u) {
+		hp_free_ext_insert(orig_off, pre_len);
+	}
+	if (post_len != 0u) {
+		hp_free_ext_insert(post_off, post_len);
+	}
+	hp.big[best_al_off >> 12] = (uint8_t)c;
+	__atomic_fetch_add(&hp.reclaimed_bytes, block, __ATOMIC_RELAXED);
+	*off_out = best_al_off;
+	return true;
+}
+
+static bool
+hp_reclaim_small_from_free_ext(unsigned c, uint64_t block, uint64_t *off_out)
+{
+	uint64_t pg_off = 0ULL;
+	uint64_t stride, cur;
+	bool first = true;
+
+	if (c >= 12u || block < 64ULL || block > 2048ULL || !hp_carve_from_free_ext(12u, 4096ULL, &pg_off)) {
+		return false;
+	}
+	/* Convert carved 4 KiB page to small-slab storage: clear big[] tag and slice 64 B-aligned blocks with 8 B hdrs. */
+	hp.big[pg_off >> 12] = 0u;
+	stride = block + 64ULL;
+	for (cur = pg_off + 64ULL; cur + block <= pg_off + 4096ULL; cur += stride) {
+		memcpy((void *)(hp.base_va + cur - 8ULL), &block, 8);
+		if (first) {
+			*off_out = cur;
+			first = false;
+		} else {
+			memcpy((void *)(hp.base_va + cur), &hp.free_off[c], 4);
+			hp.free_off[c] = (uint32_t)cur + 1u;
+		}
+	}
+	return !first;
+}
+
 static void *
 hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 {
@@ -3051,32 +3135,9 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 			from_free = true;
 		}
 	}
-	/* Wave-4: lazily tail-carve 4 KiB SKB slabs from smallest freed large extent (preserves 64 KiB base alignment). */
-	if (!from_free && c == 12u && hp.n_free_ext > 0u && hp.big != NULL) {
-		int best = -1;
-		uint32_t best_len = 0xffffffffu;
-
-		for (uint32_t i = 0u; i < hp.n_free_ext; i++) {
-			if (hp.free_ext[i].bytes >= 4096u && hp.free_ext[i].bytes < best_len) {
-				best = (int)i;
-				best_len = hp.free_ext[i].bytes;
-			}
-		}
-		if (best >= 0) {
-			uint32_t bi = (uint32_t)best;
-			hp.free_ext[bi].bytes -= 4096u;
-			off = (uint64_t)hp.free_ext[bi].off + (uint64_t)hp.free_ext[bi].bytes;
-			hp.free_ext_bytes -= 4096ULL;
-			if (hp.free_ext[bi].bytes == 0u) {
-				for (uint32_t k = bi; k + 1u < hp.n_free_ext; k++) {
-					hp.free_ext[k] = hp.free_ext[k + 1u];
-				}
-				hp.n_free_ext--;
-			}
-			hp.big[off >> 12] = 12u;
-			from_free = true;
-			__atomic_fetch_add(&hp.reclaimed_bytes, 4096ULL, __ATOMIC_RELAXED);
-		}
+	/* Wave-4/5: lazily tail-carve naturally aligned 4..64 KiB slabs from smallest freed large extent. */
+	if (!from_free && c >= 12u && c <= 16u && hp_carve_from_free_ext(c, block, &off)) {
+		from_free = true;
 	}
 	if (!from_free) {
 		/* aligned as Linux's dma_alloc_coherent is (pages of the block's own order): a block of 4..64 KB to its
@@ -3099,20 +3160,27 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 		pa_off = (raw_pa + align - 1) & ~(align - 1);   /* aligned in BUS addresses */
 		off = pa_off - hp.base_pa;
 		if (off > hp.size || block > hp.size - off || (block >= 4096 && hp.big == NULL)) {
-			__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
-			return NULL;
-		}
-		if (block >= 4096) {
-			hp.big[off >> 12] = (uint8_t)c;
-		} else {
-			if ((off & 0xfffu) == 0u && hp.big != NULL) {
-				hp.big[off >> 12] = 0u;         /* clear any tail-trimmed extent tombstone */
+			/* Wave-5 OOM-avoidance fallback: slice a freed extent page for <=2 KiB TX/RX burst slabs. */
+			if (c < 12u && hp_reclaim_small_from_free_ext(c, block, &off)) {
+				from_free = true;
+			} else {
+				__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
+				return NULL;
 			}
-			memcpy((void *)(hp.base_va + off - 8), &block, 8);      /* the eight bytes before hold the length */
 		}
-		hp.used = off + block;
-		if (hp.used > __atomic_load_n(&hp.peak, __ATOMIC_RELAXED)) {
-			__atomic_store_n(&hp.peak, hp.used, __ATOMIC_RELAXED);
+		if (!from_free) {
+			if (block >= 4096) {
+				hp.big[off >> 12] = (uint8_t)c;
+			} else {
+				if ((off & 0xfffu) == 0u && hp.big != NULL) {
+					hp.big[off >> 12] = 0u; /* clear any tail-trimmed extent tombstone */
+				}
+				memcpy((void *)(hp.base_va + off - 8), &block, 8); /* the eight bytes before hold the length */
+			}
+			hp.used = off + block;
+			if (hp.used > __atomic_load_n(&hp.peak, __ATOMIC_RELAXED)) {
+				__atomic_store_n(&hp.peak, hp.used, __ATOMIC_RELAXED);
+			}
 		}
 	}
 	__atomic_fetch_add(&hp.live, 1u, __ATOMIC_RELAXED);
@@ -5004,6 +5072,29 @@ wifi_wave3_postjoin_cap_us(uint32_t sleep_us, uint32_t leeway_us, bool poll_cust
 }
 /* ---- End pure Wave-3 cold-boot readiness wait & post-join RA holdover --------------------------- */
 
+/* ---- Pure Wave-5 dark multicast noise quiet-preservation helper (host-testable, FP_ARITH=0) ----- */
+static inline uint32_t
+wifi_wave5_next_quiet_on_moved(uint32_t cur_quiet, bool dark, uint32_t stage,
+    uint64_t prev_delivered, uint64_t cur_delivered,
+    uint64_t prev_dark_drop, uint64_t cur_dark_drop, bool *suppressed_out)
+{
+	/*
+	 * During associated dark standby, if nw_wifi_step() reported moved!=0 solely because
+	 * non-essential LAN multicast/broadcast chatter (mDNS/SSDP/NetBIOS/LLMNR) was dropped
+	 * in ev_rx() with zero delivered unicast/control RX or TX, preserve the steady dark
+	 * quiet count so the next empty poll returns straight to 80 ms + 20 ms leeway & PCIe L1.2
+	 * instead of burning 8 ramp-down wakeups (2ms*4 + 16ms*4).
+	 */
+	bool only_dark_drop = dark && stage >= 8u &&
+	    cur_dark_drop > prev_dark_drop && cur_delivered == prev_delivered;
+
+	if (suppressed_out != NULL) {
+		*suppressed_out = only_dark_drop;
+	}
+	return only_dark_drop ? cur_quiet : 0u;
+}
+/* ---- End pure Wave-5 dark multicast noise quiet-preservation helper ----------------------------- */
+
 static int wifi_poll_event;
 static volatile uint32_t wifi_tx_wake_pending;
 
@@ -5012,7 +5103,7 @@ void hakios_dada_wifi_wake_tx(void);
 void
 hakios_dada_wifi_wake_tx(void)
 {
-	if (__atomic_exchange_n(&wifi_tx_wake_pending, 1u, __ATOMIC_ACQ_REL) == 0u) {
+	if (__atomic_exchange_n(&wifi_tx_wake_pending, 1u, __ATOMIC_SEQ_CST) == 0u) {
 		thread_wakeup((event_t)&wifi_poll_event);
 	}
 }
@@ -5022,7 +5113,7 @@ wifi_poll_wait_us(uint32_t sleep_us, uint32_t leeway_us)
 {
 	uint64_t deadline = 0;
 
-	if (__atomic_exchange_n(&wifi_tx_wake_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+	if (__atomic_exchange_n(&wifi_tx_wake_pending, 0u, __ATOMIC_SEQ_CST) != 0u) {
 		return true;
 	}
 	clock_interval_to_deadline(sleep_us, NSEC_PER_USEC, &deadline);
@@ -5034,12 +5125,12 @@ wifi_poll_wait_us(uint32_t sleep_us, uint32_t leeway_us)
 	} else {
 		assert_wait_deadline((event_t)&wifi_poll_event, THREAD_UNINT, deadline);
 	}
-	if (__atomic_exchange_n(&wifi_tx_wake_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+	if (__atomic_exchange_n(&wifi_tx_wake_pending, 0u, __ATOMIC_SEQ_CST) != 0u) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 		return true;
 	}
 	wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
-	bool woke = (__atomic_exchange_n(&wifi_tx_wake_pending, 0u, __ATOMIC_ACQ_REL) != 0u) || (wr == THREAD_AWAKENED);
+	bool woke = (__atomic_exchange_n(&wifi_tx_wake_pending, 0u, __ATOMIC_SEQ_CST) != 0u) || (wr == THREAD_AWAKENED);
 	return woke;
 }
 static void
@@ -5148,7 +5239,12 @@ driver(void)
 	uint64_t stage8_at_ms = 0ULL;
 	for (uint32_t i = 0, quiet = 0, burst = 0; ; i++) {
 		extern void hakios_dada_wlan_poll(void);
+		extern void hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out) __attribute__((weak));
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+		uint64_t prev_deliv = 0ULL, prev_drop = 0ULL, cur_deliv = 0ULL, cur_drop = 0ULL;
+
+		/* Wave-5 Dekker SEQ_CST clear BEFORE observing panel state & draining TX queue: eliminates stale post-burst false wakeups with zero lost wakes. */
+		__atomic_store_n(&wifi_tx_wake_pending, 0u, __ATOMIC_SEQ_CST);
 		bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 		bool dark_just_woke = was_dark && !dark;
 		was_dark = dark;
@@ -5156,9 +5252,15 @@ driver(void)
 			quiet = 0;
 			__atomic_fetch_add(&wifi_dark_wakes, 1u, __ATOMIC_RELAXED);
 		}
+		if (dark && hakios_dada_wlan_get_activity != NULL) {
+			hakios_dada_wlan_get_activity(&prev_deliv, &prev_drop);
+		}
 		int moved = nw_wifi_step();
 
 		hakios_dada_wlan_poll();       /* the station attached once the driver's interface is up */
+		if (dark && moved && hakios_dada_wlan_get_activity != NULL) {
+			hakios_dada_wlan_get_activity(&cur_deliv, &cur_drop);
+		}
 
 		if (nw_wifi_stats.stage != stage_was &&
 		    (nw_wifi_stats.stage == 7u || nw_wifi_stats.stage == 8u)) {
@@ -5217,7 +5319,8 @@ driver(void)
 				quiet++;
 			}
 		} else {
-			quiet = 0;
+			quiet = wifi_wave5_next_quiet_on_moved(quiet, dark, nw_wifi_stats.stage,
+			    prev_deliv, cur_deliv, prev_drop, cur_drop, NULL);
 			burst++;
 			uint32_t yield_us = wifi_burst_yield_us(burst, dark);
 			if (yield_us != 0u) {

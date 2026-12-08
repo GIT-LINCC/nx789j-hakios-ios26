@@ -36,6 +36,7 @@
 #include <sys/systm.h>
 
 extern int hakios_dada_wifi_verbose(void) __attribute__((weak));
+extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 
 #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
 #define SIOCGA80211             0xc02869c9u     /* _IOWR('i', 201, struct apple80211req) */
@@ -346,16 +347,31 @@ result_reset_all_locked(void)
 
 static void post(uint32_t code, const void *data, uint32_t length);
 
+/* ---- Pure Wave-5 dark-screen LQM broadcast gate (host-testable, FP_ARITH=0) ---------------------- */
+static inline bool
+apple80211_should_post_lqm(bool force, bool dark, uint64_t now_ns, uint64_t last_ns)
+{
+	if (force) {
+		return true;            /* Always post on link-up or explicit event filter registration */
+	}
+	if (dark) {
+		return false;           /* Suppress 1 Hz invisible status-bar KEV broadcasts while panel is off */
+	}
+	return last_ns == 0ULL || (now_ns >= last_ns && now_ns - last_ns >= 1000000000ULL);
+}
+/* ---- End pure Wave-5 dark-screen LQM broadcast gate --------------------------------------------- */
+
 static void
 post_lqm(int32_t rssi, bool force)
 {
 	struct apple80211_lqm_changed *lqm;
 	uint64_t now_ns = 0;
+	bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 	bool should = false;
 
 	absolutetime_to_nanoseconds(mach_continuous_time(), &now_ns);
 	lck_mtx_lock(&apple80211_lock);
-	if (force || last_lqm_ns == 0 || now_ns - last_lqm_ns >= 1000000000ULL) {
+	if (apple80211_should_post_lqm(force, dark, now_ns, last_lqm_ns)) {
 		last_lqm_ns = now_ns;
 		should = true;
 	}
@@ -1535,10 +1551,15 @@ static inline bool
 apple80211_ioctl_is_state_transition(bool is_set, int32_t req_type)
 {
 	if (is_set) {
-		return req_type == 10 || req_type == 19 || req_type == 20 ||
-		    req_type == 21 || req_type == 22 || req_type == 86;
+		return req_type == 19 || req_type == 20 || req_type == 21 || req_type == 22;
 	}
 	return req_type == 29;          /* DEAUTH reason readback */
+}
+
+static inline bool
+apple80211_ioctl_is_scan_set(bool is_set, int32_t req_type)
+{
+	return is_set && (req_type == 10 || req_type == 86);
 }
 
 static inline bool
@@ -1569,15 +1590,16 @@ apple80211_should_log_ioctl(bool is_set, int32_t req_type, int error, bool verbo
     unsigned *refused_cnt)
 {
 	bool transition = apple80211_ioctl_is_state_transition(is_set, req_type);
+	bool scan_set = apple80211_ioctl_is_scan_set(is_set, req_type);
 
-	if (is_set && error == ENETDOWN && (req_type == 10 || req_type == 86)) {
+	if (scan_set && error == ENETDOWN) {
 		if (*down_cnt >= (verbose ? 5u : 2u)) {
 			return false;
 		}
 		(*down_cnt)++;
 		return true;
 	}
-	if (is_set && error == EBUSY && (req_type == 10 || req_type == 86)) {
+	if (scan_set && error == EBUSY) {
 		if (*ebusy_cnt >= (verbose ? 10u : 2u)) {
 			return false;
 		}
@@ -1602,7 +1624,17 @@ apple80211_should_log_ioctl(bool is_set, int32_t req_type, int error, bool verbo
 		return true;            /* Always log every unexpected error */
 	}
 	if (transition) {
-		return true;            /* Always log every state-machine transition */
+		return true;            /* Always log POWER / ASSOCIATE / DISASSOCIATE / DEAUTH transitions */
+	}
+	if (scan_set) {
+		/* Wave-5: cap routine successful SCAN_REQ/SCAN_REQ_MULTIPLE logs under !verbose so 8h soaks stay bounded. */
+		if (!verbose && *said_cnt >= 6u) {
+			return false;
+		}
+		if (!verbose) {
+			(*said_cnt)++;
+		}
+		return true;
 	}
 	if (verbose && *said_cnt < 120u) {
 		(*said_cnt)++;

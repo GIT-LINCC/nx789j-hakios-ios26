@@ -229,6 +229,28 @@ wlan_is_ctrl_l2_frame(const uint8_t *eth, size_t len)
 }
 
 static inline bool
+wlan_dark_should_drop_mcast(bool dark, const uint8_t *eth, size_t len)
+{
+	/*
+	 * Dark-screen (panel off) APF-style L2 multicast/broadcast chatter filter:
+	 *   - Bright screen: 100% pass-through (AirPlay / Bonjour / mDNS / SSDP preserved).
+	 *   - Unicast ((eth[0] & 1) == 0): 100% pass-through (APNs push, SSH, VoIP, TCP/UDP).
+	 *   - Essential L2/L3 control frames (EAPOL, ARP, IGMP, DHCPv4/v6, ICMPv6 NDP/RA/NS/NA/MLD):
+	 *     100% pass-through so IPv4/IPv6 reachability & GTK rekeying never break.
+	 *   - All other multicast/broadcast chatter (mDNS 224.0.0.251/ff02::fb, SSDP 1900,
+	 *     NetBIOS 137/138, LLMNR 5355, WSDD 3702, STP/LLDP, generic LAN broadcast UDP):
+	 *     dropped before mbuf allocation & ifnet_input() to avoid waking DLIL/mDNSResponder/Perf cores.
+	 */
+	if (!dark || eth == NULL || len < 14u) {
+		return false;
+	}
+	if ((eth[0] & 1u) == 0u) {
+		return false;
+	}
+	return !wlan_is_ctrl_l2_frame(eth, len);
+}
+
+static inline bool
 wlan_try_consume_pkt_log(volatile unsigned *budget)
 {
 	unsigned cur = __atomic_load_n(budget, __ATOMIC_RELAXED);
@@ -246,22 +268,31 @@ wlan_try_consume_pkt_log(volatile unsigned *budget)
 static inline uint32_t
 wlan_tx_backpressure_wait_us(int rc, bool is_ctrl, uint32_t attempt)
 {
-	/* Transient DMA/SKB OOM (-3): bulk drops immediately; control frames get 1 bounded 500 us reclaim yield. */
+	/*
+	 * Wave-5 burst TX backpressure & transient-OOM recovery:
+	 *   - Transient plat_alloc OOM (-3): control gets 2 bounded reclaim yields (<=1.5 ms);
+	 *     bulk gets 1 bounded 250 us reclaim yield so transient kalloc pressure never drops bursts.
+	 *   - TX queue-full backpressure (-2; nw_sta g_txq_n >= 128):
+	 *     control frames get 5 progressive yields (total <= 3.95 ms);
+	 *     bulk TCP/UDP frames get 4 progressive yields (total <= 1.95 ms) to absorb a full
+	 *     128-pkt NAPI RX + 128-pkt TX drain cycle on the driver thread with tx_drop=0.
+	 */
 	if (rc == -3) {
-		return (is_ctrl && attempt == 0u) ? 500u : 0u;
+		if (is_ctrl) {
+			static const uint32_t oom_ctrl_us[2] = { 500u, 1000u };
+			return attempt < 2u ? oom_ctrl_us[attempt] : 0u;
+		}
+		return attempt == 0u ? 250u : 0u;
 	}
-	/* Transient TX queue-full backpressure (nw_wifi_tx == -2; g_txq_n >= 128). */
 	if (rc != -2) {
 		return 0u;
 	}
 	if (is_ctrl) {
-		/* Control frames (EAPOL/ARP/DHCP/NDP/MLD/IGMP) get up to 4 bounded yields (total <= 1.95 ms). */
-		static const uint32_t ctrl_us[4] = { 150u, 300u, 500u, 1000u };
-		return attempt < 4u ? ctrl_us[attempt] : 0u;
+		static const uint32_t ctrl_us[5] = { 150u, 300u, 500u, 1000u, 2000u };
+		return attempt < 5u ? ctrl_us[attempt] : 0u;
 	}
-	/* Bulk data frames get up to 2 bounded yields (total <= 450 us) to absorb transient bursts. */
-	static const uint32_t bulk_us[2] = { 150u, 300u };
-	return attempt < 2u ? bulk_us[attempt] : 0u;
+	static const uint32_t bulk_us[4] = { 150u, 300u, 500u, 1000u };
+	return attempt < 4u ? bulk_us[attempt] : 0u;
 }
 
 static inline void
@@ -354,6 +385,8 @@ struct wlan_wifi_stats_snap {
 	uint32_t disc_to;
 	uint32_t deauth_inact;
 	uint32_t deauth_auth;
+	/* Wave-5 dark-screen multicast chatter filter telemetry (strictly zero-PII). */
+	uint64_t dark_mcast_drop;
 };
 
 static inline size_t
@@ -375,7 +408,8 @@ wlan_format_wifi_stats(char *buf, size_t cap, const struct wlan_wifi_stats_snap 
 	    "deauth_cnt=%u bmiss_cnt=%u last_reason=%d vdev_dirty=%u "
 	    "boot_ms=%u ctrl_tx=%llu ctrl_tx_drop=%llu "
 	    "join_ok=%u join_fail=%u join_nf=%u join_to=%u join_key=%u join_rej=%u "
-	    "nf_retry_ok=%u disc_to=%u deauth_inact=%u deauth_auth=%u",
+	    "nf_retry_ok=%u disc_to=%u deauth_inact=%u deauth_auth=%u "
+	    "dark_mcast_drop=%llu",
 	    s->stage, s->state, s->freq_mhz, s->rssi_dbm, s->aspm_armed, s->l1ss_ok,
 	    s->hp_live, s->hp_peak_kib, s->hp_oom, s->hp_bad_frees,
 	    s->hot_resets, s->power_cycles, s->rddm_seen, s->burst_yields, s->dark_wakes, s->hs_caps,
@@ -387,7 +421,8 @@ wlan_format_wifi_stats(char *buf, size_t cap, const struct wlan_wifi_stats_snap 
 	    s->deauth_cnt, s->bmiss_cnt, s->last_reason, s->vdev_dirty,
 	    s->boot_ms, (unsigned long long)s->ctrl_tx, (unsigned long long)s->ctrl_tx_drop,
 	    s->join_ok, s->join_fail, s->join_nf, s->join_to, s->join_key, s->join_rej,
-	    s->nf_retry_ok, s->disc_to, s->deauth_inact, s->deauth_auth);
+	    s->nf_retry_ok, s->disc_to, s->deauth_inact, s->deauth_auth,
+	    (unsigned long long)s->dark_mcast_drop);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;
@@ -403,10 +438,25 @@ wlan_format_wifi_stats(char *buf, size_t cap, const struct wlan_wifi_stats_snap 
 /* ---- the link behind en0 ---- */
 
 static uint8_t tx_frame[REDWOOD_NET_FRAME_MAX];
-static uint64_t tx_frames, tx_dropped, rx_frames;
+static uint64_t tx_frames, tx_dropped, rx_frames, dark_mcast_dropped;
 static uint64_t tx_ring_full, tx_bp_retries, tx_bp_recovered, tx_oom, ctrl_fast_flushes;
 static uint64_t ctrl_tx_frames, ctrl_tx_dropped;
+static volatile uint32_t rx_batch_pending;
 static volatile unsigned pkt_log_left;
+
+void hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out);
+
+void
+hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out)
+{
+	if (delivered_out != NULL) {
+		*delivered_out = __atomic_load_n(&rx_frames, __ATOMIC_RELAXED) +
+		    __atomic_load_n(&tx_frames, __ATOMIC_RELAXED);
+	}
+	if (dark_drop_out != NULL) {
+		*dark_drop_out = __atomic_load_n(&dark_mcast_dropped, __ATOMIC_RELAXED);
+	}
+}
 
 static void
 log_l2_diag(const char *dir, const uint8_t *eth, size_t len)
@@ -645,7 +695,15 @@ ev_lost(int reason)
 static void
 ev_rx(const uint8_t *eth, size_t len)
 {
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+	bool dark;
+
 	if (eth == NULL || len < 14) {
+		return;
+	}
+	dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+	if (wlan_dark_should_drop_mcast(dark, eth, len)) {
+		__atomic_fetch_add(&dark_mcast_dropped, 1ULL, __ATOMIC_RELAXED);
 		return;
 	}
 	__atomic_fetch_add(&rx_frames, 1ULL, __ATOMIC_RELAXED);
@@ -654,7 +712,10 @@ ev_rx(const uint8_t *eth, size_t len)
 	if (wlan_is_ctrl_l2_frame(eth, len)) {
 		/* Flush EAPOL/ARP/DHCPv4/ICMPv6-RA/NDP/DHCPv6 immediately so control plane never waits for batching */
 		__atomic_fetch_add(&ctrl_fast_flushes, 1ULL, __ATOMIC_RELAXED);
+		__atomic_store_n(&rx_batch_pending, 0u, __ATOMIC_RELEASE);
 		redwood_net_input_flush();
+	} else {
+		__atomic_store_n(&rx_batch_pending, 1u, __ATOMIC_RELEASE);
 	}
 }
 
@@ -858,6 +919,7 @@ sysctl_nx789j_wifi_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	snap.disc_to = __atomic_load_n(&disc_to_count, __ATOMIC_RELAXED);
 	snap.deauth_inact = __atomic_load_n(&deauth_inact_count, __ATOMIC_RELAXED);
 	snap.deauth_auth = __atomic_load_n(&deauth_auth_count, __ATOMIC_RELAXED);
+	snap.dark_mcast_drop = __atomic_load_n(&dark_mcast_dropped, __ATOMIC_RELAXED);
 	len = wlan_format_wifi_stats(buf, sizeof(buf), &snap);
 	return SYSCTL_OUT(req, buf, len + 1u);
 }
@@ -886,6 +948,17 @@ wlan_scan_should_coalesce(uint32_t state, int have_bss, bool named, bool assoc_s
 		}
 		return true;
 	}
+	/* Wave-5: while associated in dark standby, never go off-channel unless dadawifi_assocscan allows it past dark_scan_ms. */
+	if (state == NW_STA_UP && dark) {
+		uint32_t win_ms = wlan_unjoined_scan_coalesce_ms(true, dark_override_ms);
+
+		if (!assoc_scan || (last_scan_ms != 0ULL && now_ms >= last_scan_ms && now_ms - last_scan_ms < (uint64_t)win_ms)) {
+			if (sleep_ms_out != NULL) {
+				*sleep_ms_out = 40u;
+			}
+			return true;
+		}
+	}
 	if (have_bss > 0) {
 		if (state >= NW_STA_AUTH && !assoc_scan) {
 			if (sleep_ms_out != NULL) {
@@ -902,12 +975,12 @@ wlan_scan_should_coalesce(uint32_t state, int have_bss, bool named, bool assoc_s
 		}
 	}
 	/*
-	 * Unjoined wildcard scan coalescing:
-	 *   - Bright screen with have_bss > 0: 4.5 s (or 180 s during active scrolling); have_bss == 0 scans immediately.
-	 *   - Dark screen (panel off): ALWAYS honor wlan_dark_scan_ms even when have_bss == 0 so an RF dead zone
-	 *     never triggers continuous 38-ch active RF scan storms during dark standby.
+	 * Unjoined scan coalescing:
+	 *   - Bright screen with have_bss > 0 & !named: 4.5 s (or 180 s during active scrolling); have_bss == 0 or named scans immediately.
+	 *   - Dark screen (panel off): ALWAYS honor wlan_dark_scan_ms (both wildcard and background named AutoJoin probes,
+	 *     and even when have_bss == 0) so an RF dead zone never triggers continuous 38-ch active RF scan storms during dark standby.
 	 */
-	if (state < NW_STA_AUTH && !named && last_scan_ms != 0ULL && (have_bss > 0 || dark)) {
+	if (state < NW_STA_AUTH && last_scan_ms != 0ULL && (dark || (!named && have_bss > 0))) {
 		uint32_t win_ms = wlan_unjoined_scan_coalesce_ms(dark, dark_override_ms);
 
 		if (!dark && passive_or_null) {
@@ -1355,7 +1428,10 @@ hakios_dada_wlan_poll(void)
 	static uint64_t said_at, last_total = ~0ULL;
 	uint64_t now = mach_absolute_time(), ns = 0;
 
-	redwood_net_input_flush();
+	/* Wave-5: only acquire net_rx_batch_lock when non-control RX frames were queued since the last flush. */
+	if (__atomic_exchange_n(&rx_batch_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		redwood_net_input_flush();
+	}
 	if (!wlan_station_up && &nw_wifi_stats != NULL && nw_wifi_stats.stage >= 6) {
 		wlan_station_up = true;
 		__atomic_store_n(&ev_unsolicited_scan, 0, __ATOMIC_RELEASE);

@@ -128,6 +128,13 @@ def gate1_static() -> None:
             "/* ---- End pure Wave-3 cold-boot readiness wait & post-join RA holdover",
         )
     )
+    wifi_w5 = strip_c_comments(
+        between(
+            wifi_s,
+            "/* ---- Pure Wave-5 dark multicast noise quiet-preservation helper",
+            "/* ---- End pure Wave-5 dark multicast noise quiet-preservation helper",
+        )
+    )
     wlan_l2 = strip_c_comments(
         between(
             wlan_s,
@@ -156,14 +163,23 @@ def gate1_static() -> None:
             "/* ---- End pure Wave-4 Apple80211 console noise filter",
         )
     )
+    a8_w5 = strip_c_comments(
+        between(
+            a8_s,
+            "/* ---- Pure Wave-5 dark-screen LQM broadcast gate",
+            "/* ---- End pure Wave-5 dark-screen LQM broadcast gate",
+        )
+    )
     for name, blk in (
         ("wifi_w1", wifi_w1),
         ("wifi_w2", wifi_w2),
         ("wifi_w3", wifi_w3),
+        ("wifi_w5", wifi_w5),
         ("wlan_l2", wlan_l2),
         ("wlan_w2", wlan_w2),
         ("wlan_sc", wlan_sc),
         ("a8_w4", a8_w4),
+        ("a8_w5", a8_w5),
     ):
         assert "float" not in blk and "double" not in blk, f"FP token in {name}"
         assert "__uint128_t" not in blk and "__int128" not in blk, f"128-bit div risk in {name}"
@@ -191,12 +207,19 @@ def gate1_static() -> None:
     assert "wifi_boot_ready_ms" in wifi_s
     assert "hp_alloc_large(" in wifi_s
     assert "hp_free_ext_insert(" in wifi_s
+    assert "hp_carve_from_free_ext(" in wifi_s
+    assert "hp_reclaim_small_from_free_ext(" in wifi_s
+    assert "wifi_wave5_next_quiet_on_moved(" in wifi_s
     assert "HP_TAG_FREED_EXT" in wifi_s
     assert "reclaimed_bytes" in wifi_s
     assert 'strcmp(base, "firmware-2.bin") == 0' in wifi_s
     assert "hakios_dada_wifi_get_diag(" in wifi_s
     assert "wifi_aspm_armed" in wifi_s
     assert "wlan_is_ctrl_l2_frame(" in wlan_s
+    assert "wlan_dark_should_drop_mcast(" in wlan_s
+    assert "hakios_dada_wlan_get_activity(" in wlan_s
+    assert "rx_batch_pending" in wlan_s
+    assert "dark_mcast_drop=" in wlan_s
     assert "wlan_try_consume_pkt_log(" in wlan_s
     assert "wlan_tx_backpressure_wait_us(" in wlan_s
     assert "wlan_classify_join_transition(" in wlan_s
@@ -208,6 +231,7 @@ def gate1_static() -> None:
     assert "memset_s(pass, sizeof(pass), 0, sizeof(pass))" in wlan_s
     assert "apple80211_should_log_ioctl(" in a8_s
     assert "apple80211_ioctl_is_state_transition(" in a8_s
+    assert "apple80211_should_post_lqm(" in a8_s
     assert "static unsigned nxio_said;" in a8_s
     assert "if (!is_set && request->req_type == 11)" in a8_s
 
@@ -215,7 +239,7 @@ def gate1_static() -> None:
     for bad_key in ("ssid=", "bssid=", "psk=", "passphrase=", "pmk=", "mac="):
         assert bad_key not in wlan_w2.lower(), f"PII/secret key {bad_key} found in telemetry formatter!"
 
-    print("[1/6] Static hygiene (LF=clean, zero-float, pmic_wr=0 delta, Wave-1..4 invariants, zero-PII) PASS")
+    print("[1/6] Static hygiene (LF=clean, zero-float, pmic_wr=0 delta, Wave-1..5 invariants, zero-PII) PASS")
 
 
 def build_wifi_heap_pcie_harness(wifi_s: str, a8_s: str) -> str:
@@ -244,6 +268,11 @@ def build_wifi_heap_pcie_harness(wifi_s: str, a8_s: str) -> str:
         "/* ---- Pure Wave-3 cold-boot readiness wait & post-join RA holdover",
         "/* ---- End pure Wave-3 cold-boot readiness wait & post-join RA holdover",
     )
+    w5_block = between(
+        wifi_s,
+        "/* ---- Pure Wave-5 dark multicast noise quiet-preservation helper",
+        "/* ---- End pure Wave-5 dark multicast noise quiet-preservation helper",
+    )
     chatter_block = between(
         wifi_s,
         "/* ---- Pure Wi-Fi log noise filter",
@@ -253,6 +282,11 @@ def build_wifi_heap_pcie_harness(wifi_s: str, a8_s: str) -> str:
         a8_s,
         "/* ---- Pure Wave-4 Apple80211 console noise filter",
         "/* ---- End pure Wave-4 Apple80211 console noise filter",
+    )
+    a8_w5_block = between(
+        a8_s,
+        "/* ---- Pure Wave-5 dark-screen LQM broadcast gate",
+        "/* ---- End pure Wave-5 dark-screen LQM broadcast gate",
     )
     return f"""
 #include <assert.h>
@@ -287,7 +321,11 @@ static bool has(const char *hay, const char *needle) {{
 
 {w3_block}
 
+{w5_block}
+
 {a8_w4_block}
+
+{a8_w5_block}
 
 static uint64_t rng = 0xd1b54a32d192ed03ULL;
 static uint64_t next_u64(void) {{
@@ -437,6 +475,36 @@ static void test_hp_boundaries_and_fuzz(void) {{
 	assert(hp.bad_frees == bf_lg + 2 && hp.live == 1);
 	hp_free(lg1);
 	assert(hp.live == 0);
+
+	/* Wave-5: tight DMA arena saturation -> 8..64 KiB + <=2 KiB slabs reclaim from freed extents with hp_oom=0! */
+	memset(&hp, 0, sizeof(hp));
+	memset(bigmap, 0, arena_sz >> 12);
+	hp.base_va = (vm_offset_t)arena;
+	hp.base_pa = 0x80000000ULL;
+	hp.size = arena_sz;
+	hp.big = bigmap;
+	void *e0 = hp_alloc(524288, &pa); /* 512 KiB */
+	void *e1 = hp_alloc(524288, &pa); /* 512 KiB */
+	void *e2 = hp_alloc(524288, &pa); /* 512 KiB */
+	void *e3 = hp_alloc(524288, &pa); /* fills entire 2 MiB arena: hp.used == hp.size! */
+	assert(e0 && e1 && e2 && e3 && hp.used == hp.size && hp.fails == 0);
+	hp_free(e1); /* trapped middle 512 KiB free extent while hp.used == hp.size */
+	void *k16 = hp_alloc(16384, &pa);
+	assert(k16 != NULL && (pa & 0x3fffULL) == 0);
+	void *k64 = hp_alloc(65536, &pa);
+	assert(k64 != NULL && (pa & 0xffffULL) == 0);
+	void *s128[20];
+	for (int i = 0; i < 20; i++) {{
+		s128[i] = hakios_dada_wifi_skb_dma_alloc(64, 16, &pa); /* c=8 (256 B) -> reclaims page from e1! */
+		assert(s128[i] != NULL && (pa & 63ULL) == 0);
+	}}
+	void *s2k = hakios_dada_wifi_skb_dma_alloc(1400, 16, &pa); /* c=11 (2048 B) -> reclaims page from e1! */
+	assert(s2k != NULL && (pa & 63ULL) == 0);
+	assert(hp.fails == 0 && hp.bad_frees == 0);
+	for (int i = 0; i < 20; i++) hp_free(s128[i]);
+	hp_free(s2k); hp_free(k16); hp_free(k64);
+	hp_free(e0); hp_free(e2); hp_free(e3);
+	assert(hp.live == 0 && hp.bad_frees == 0 && hp.fails == 0);
 
 	free(bigmap);
 	free(arena);
@@ -596,8 +664,20 @@ static void test_wave4_apple80211_console_filter(void) {{
 	}}
 	/* Input: 138 ioctls -> logged must be <= 16 (>88% noise reduction!) */
 	assert(total_in >= 130u);
-	assert(logged <= 18u);
-	assert(nxio == 2u && ebusy == 2u && refused == 4u && said == 0u);
+	assert(logged <= 16u);
+	assert(nxio == 2u && ebusy == 2u && refused == 4u && said == 6u);
+
+	/* Wave-5: 100 more routine SCAN_REQ / SCAN_REQ_MULTIPLE over an 8-hour soak add 0 console lines under !verbose! */
+	unsigned extra_logged = 0;
+	for (int i = 0; i < 100; i++) {{
+		if (apple80211_should_log_ioctl(true, (i & 1) ? 86 : 10, 0, false,
+		    &said, &nxio, &ebusy, &down, &refused)) {{
+			extra_logged++;
+		}}
+	}}
+	assert(extra_logged == 0u);
+	/* Verbose restores scan logging */
+	assert(apple80211_should_log_ioctl(true, 10, 0, true, &said, &nxio, &ebusy, &down, &refused) == true);
 
 	/* State-machine transitions & unexpected errors MUST ALWAYS log even after routine caps! */
 	assert(apple80211_should_log_ioctl(true, 19, 0, false, &said, &nxio, &ebusy, &down, &refused) == true);
@@ -610,6 +690,14 @@ static void test_wave4_apple80211_console_filter(void) {{
 	assert(apple80211_should_log_ioctl(false, 12, 0, false, &said, &nxio, &ebusy, &down, &refused) == false);
 	assert(apple80211_should_log_ioctl(false, 19, 0, false, &said, &nxio, &ebusy, &down, &refused) == false);
 	assert(apple80211_should_log_ioctl(false, 12, 0, true, &said, &nxio, &ebusy, &down, &refused) == true);
+
+	/* Wave-5 dark-screen LQM broadcast gate */
+	assert(apple80211_should_post_lqm(false, true, 5000000000ULL, 0ULL) == false);   /* dark suppresses 1 Hz poll LQM */
+	assert(apple80211_should_post_lqm(true, true, 5000000000ULL, 4900000000ULL) == true); /* force=true always posts */
+	assert(apple80211_should_post_lqm(false, false, 1000000000ULL, 0ULL) == true);  /* bright first post */
+	assert(apple80211_should_post_lqm(false, false, 1500000000ULL, 1000000000ULL) == false); /* <1 s throttled */
+	assert(apple80211_should_post_lqm(false, false, 2000000000ULL, 1000000000ULL) == true);  /* >=1 s allowed */
+	assert(apple80211_should_post_lqm(false, false, 500000000ULL, 1000000000ULL) == false);  /* clock-backwards safe */
 }}
 
 static void test_pcie_dma_burst_helpers(void) {{
@@ -734,7 +822,15 @@ static void test_pcie_dma_burst_helpers(void) {{
 	assert(wifi_log_is_chatter("quiet-diag: mhi ee 2", false) == false);
 	assert(wifi_log_is_chatter("stuck: wmi credits 0", false) == false);
 
-	/* 6. 20,000-iter randomized fuzz over L1SS + cfg + DMA + Wave-2/3 cadence helpers */
+	/* 5c. Wave-5 dark multicast noise quiet-preservation helper */
+	bool sup = false;
+	assert(wifi_wave5_next_quiet_on_moved(42u, true, 8u, 100ULL, 100ULL, 5ULL, 6ULL, &sup) == 42u && sup);
+	assert(wifi_wave5_next_quiet_on_moved(42u, true, 8u, 100ULL, 101ULL, 5ULL, 6ULL, &sup) == 0u && !sup);
+	assert(wifi_wave5_next_quiet_on_moved(42u, false, 8u, 100ULL, 100ULL, 5ULL, 6ULL, &sup) == 0u && !sup);
+	assert(wifi_wave5_next_quiet_on_moved(42u, true, 7u, 100ULL, 100ULL, 5ULL, 6ULL, &sup) == 0u && !sup);
+	assert(wifi_wave5_next_quiet_on_moved(42u, true, 8u, 100ULL, 100ULL, 5ULL, 5ULL, &sup) == 0u && !sup);
+
+	/* 6. 20,000-iter randomized fuzz over L1SS + cfg + DMA + Wave-2/3/5 cadence helpers */
 	for (int i = 0; i < 20000; i++) {{
 		uint32_t raw = (uint32_t)next_u64();
 		int sz = (int)(next_u64() % 10ULL) - 1;
@@ -775,6 +871,16 @@ static void test_pcie_dma_burst_helpers(void) {{
 		assert(pj <= cres && pj_lw <= olw);
 		if (dk || pc) assert(pj == cres && pj_lw == olw && !pj_cap);
 		if (!dk && !pc && stg >= 8u && now >= s8 && (now - s8) < 5000ULL) assert(pj <= 2000u);
+
+		uint32_t cur_q = (uint32_t)(next_u64() % 500ULL);
+		uint64_t pd = next_u64() % 1000ULL;
+		uint64_t cd = pd + (next_u64() % 3ULL);
+		uint64_t pm = next_u64() % 1000ULL;
+		uint64_t cm = pm + (next_u64() % 3ULL);
+		bool w5_sup = false;
+		uint32_t nq = wifi_wave5_next_quiet_on_moved(cur_q, dk, stg, pd, cd, pm, cm, &w5_sup);
+		if (w5_sup) assert(dk && stg >= 8u && cm > pm && cd == pd && nq == cur_q);
+		else assert(nq == 0u);
 	}}
 }}
 
@@ -783,7 +889,7 @@ int main(void) {{
 	test_wave4_v58_wave17b_dma_replay();
 	test_wave4_apple80211_console_filter();
 	test_pcie_dma_burst_helpers();
-	printf("PASS wifi_heap_pcie_hardening (10k DMA fuzz + v58-w17b DMA replay + apple80211 filter + 20k PCIe/Wave2-4 fuzz)\\n");
+	printf("PASS wifi_heap_pcie_hardening (10k DMA fuzz + tight-arena reclaim + v58-w17b replay + apple80211/LQM + 20k PCIe/Wave2-5 fuzz)\\n");
 	return 0;
 }}
 """
@@ -1185,8 +1291,34 @@ void nw_wifi_status_get(struct nw_wifi_status_s *st) {
 extern void hakios_dada_wlan_early(void);
 extern void hakios_dada_wlan_events(void);
 extern void hakios_dada_wlan_poll(void);
+extern void hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out);
 extern int test_invoke_sysctl_nx789j_wifi_dark_scan_ms(struct sysctl_req *req);
 extern int test_invoke_sysctl_nx789j_wifi_stats(struct sysctl_req *req);
+
+static void make_mdns_v4(uint8_t out[96]) {
+	memset(out, 0, 96);
+	out[0] = 0x01; out[1] = 0x00; out[2] = 0x5e; out[3] = 0x00; out[4] = 0x00; out[5] = 0xfb;
+	out[12] = 0x08; out[13] = 0x00;
+	out[14] = 0x45; out[23] = 17; /* UDP 5353 mDNS */
+	out[34] = 5353 >> 8; out[35] = 5353 & 0xff;
+	out[36] = 5353 >> 8; out[37] = 5353 & 0xff;
+}
+static void make_mdns_v6(uint8_t out[110]) {
+	memset(out, 0, 110);
+	out[0] = 0x33; out[1] = 0x33; out[2] = 0x00; out[3] = 0x00; out[4] = 0x00; out[5] = 0xfb;
+	out[12] = 0x86; out[13] = 0xdd;
+	out[14 + 6] = 17; /* UDP 5353 IPv6 mDNS */
+	out[14 + 40] = 5353 >> 8; out[14 + 41] = 5353 & 0xff;
+	out[14 + 42] = 5353 >> 8; out[14 + 43] = 5353 & 0xff;
+}
+static void make_ssdp_bcast(uint8_t out[96]) {
+	memset(out, 0, 96);
+	memset(out, 0xff, 6); /* broadcast dst */
+	out[12] = 0x08; out[13] = 0x00;
+	out[14] = 0x45; out[23] = 17; /* UDP 1900 SSDP/NetBIOS broadcast chatter */
+	out[34] = 1900 >> 8; out[35] = 1900 & 0xff;
+	out[36] = 1900 >> 8; out[37] = 1900 & 0xff;
+}
 
 static void make_arp(uint8_t out[42]) {
 	memset(out, 0, 42);
@@ -1268,27 +1400,38 @@ static void test_dark_deadzone_dhcp_ctrl_flush_and_guards(void) {
 	assert(g_nw_scan_calls == 1);
 	assert(g_wake_calls == wakes_before + 1); /* scan immediately wakes driver thread! */
 
-	/* 10 s later while dark & have_bss==0: MUST coalesce (0 new air scan)! */
+	/* 10 s later while dark & have_bss==0: MUST coalesce BOTH wildcard AND named AutoJoin scans! */
 	stub_delay_ms(10000);
 	assert(g_sta_ops->scan(&sc) == 0);
 	assert(g_nw_scan_calls == 1);
+	struct redwood_sta_scan sc_named;
+	memset(&sc_named, 0, sizeof(sc_named));
+	sc_named.ssid_length = 4;
+	memcpy(sc_named.ssid, "NXAP", 4);
+	assert(g_sta_ops->scan(&sc_named) == 0);
+	assert(g_nw_scan_calls == 1); /* Wave-5: dark named AutoJoin probe coalesced too! */
 
 	/* Bright screen with have_bss==0: MUST scan immediately so empty picker populates! */
 	__atomic_store_n(&g_panel_off, 0, __ATOMIC_RELEASE);
 	assert(g_sta_ops->scan(&sc) == 0);
 	assert(g_nw_scan_calls == 2);
+	/* Bright screen with have_bss>0 & named==true: MUST scan immediately (hidden SSID / explicit probe) */
+	__atomic_store_n(&g_bss_cnt, 4, __ATOMIC_RELEASE);
+	assert(g_sta_ops->scan(&sc_named) == 0);
+	assert(g_nw_scan_calls == 3);
+	__atomic_store_n(&g_bss_cnt, 0, __ATOMIC_RELEASE);
 
 	/* Back to dark, 181 s later: dark throttle window elapsed -> allows 1 scan */
 	__atomic_store_n(&g_panel_off, 1, __ATOMIC_RELEASE);
 	stub_delay_ms(181000);
 	assert(g_sta_ops->scan(&sc) == 0);
-	assert(g_nw_scan_calls == 3);
+	assert(g_nw_scan_calls == 4);
 	__atomic_store_n(&g_panel_off, 0, __ATOMIC_RELEASE);
 
 	/* 2. Active handshake (NW_STA_KEYS=5) & 15s post-join DHCP/IPv6-RA window block off-channel scans even when have_bss==0 */
 	__atomic_store_n(&g_nw_state, 5u, __ATOMIC_RELEASE);
 	assert(g_sta_ops->scan(&sc) == 0);
-	assert(g_nw_scan_calls == 3); /* blocked during 4-way handshake */
+	assert(g_nw_scan_calls == 4); /* blocked during 4-way handshake */
 
 	struct redwood_sta_join jn;
 	memset(&jn, 0, sizeof(jn));
@@ -1297,35 +1440,86 @@ static void test_dark_deadzone_dhcp_ctrl_flush_and_guards(void) {
 	wakes_before = g_wake_calls;
 	assert(g_sta_ops->join(&jn) == 0);
 	/* Draining NW_STA_KEYS dirties vdev -> sta_join cleans it via 1 air scan before connecting! */
-	assert(g_nw_scan_calls == 4);
+	assert(g_nw_scan_calls == 5);
 	assert(g_wake_calls >= wakes_before + 3); /* disconnect + vdev-clean scan + connect woke driver thread */
 
 	/* Within 15s post-join (DHCP/IPv6 RA settlement) with have_bss==0: off-channel scan blocked! */
 	__atomic_store_n(&g_bss_cnt, 0, __ATOMIC_RELEASE);
 	assert(g_sta_ops->scan(&sc) == 0);
-	assert(g_nw_scan_calls == 4);
+	assert(g_nw_scan_calls == 5);
+	/* Wave-5: past 15s post-join while associated & dark (even with have_bss==0): STILL blocked (0 off-channel RF storms)! */
+	stub_delay_ms(20000);
+	__atomic_store_n(&g_panel_off, 1, __ATOMIC_RELEASE);
+	assert(g_sta_ops->scan(&sc) == 0);
+	assert(g_nw_scan_calls == 5);
+	__atomic_store_n(&g_panel_off, 0, __ATOMIC_RELEASE);
 
-	/* 3. Control frames (EAPOL/ARP/DHCPv4/ICMPv6-RA/DHCPv6/MLDv2-HBH/IGMP) flush RX immediately; bulk TCP stays batched */
+	/* 3. Control frames (EAPOL/ARP/DHCPv4/ICMPv6-RA/DHCPv6/MLDv2-HBH/IGMP) flush RX immediately; bulk TCP stays batched;
+	 *    Wave-5: rx_batch_pending avoids redundant empty flushes; dark standby filters mDNS/SSDP/bcast chatter! */
 	g_rx_queue_calls = 0;
 	g_rx_flush_calls = 0;
 	uint8_t bulk[128], arp[42], eapol[64], dhcp4[300], ra[70], dhcp6[70], mld2[96], hbh_bad[66], igmp[46];
+	uint8_t mdns4[96], mdns6[110], ssdp[96];
 	make_tcp_bulk(bulk); make_arp(arp); make_eapol(eapol);
 	make_dhcpv4(dhcp4); make_icmpv6_ra(ra); make_dhcpv6(dhcp6);
 	make_ipv6_hbh_mldv2(mld2); make_ipv6_hbh_trunc(hbh_bad); make_igmp(igmp);
+	make_mdns_v4(mdns4); make_mdns_v6(mdns6); make_ssdp_bcast(ssdp);
+
+	/* Idle poll with 0 queued RX MUST NOT invoke redwood_net_input_flush()! */
+	hakios_dada_wlan_poll();
+	assert(g_rx_flush_calls == 0);
 
 	g_ev->rx(bulk, sizeof(bulk));
 	g_ev->rx(bulk, sizeof(bulk));
 	g_ev->rx(hbh_bad, sizeof(hbh_bad)); /* truncated Hop-by-Hop must not OOB or trigger ctrl flush */
 	assert(g_rx_queue_calls == 3 && g_rx_flush_calls == 0); /* bulk & malformed HBH stay batched */
+	hakios_dada_wlan_poll();
+	assert(g_rx_flush_calls == 1); /* 1 batch flush */
+	hakios_dada_wlan_poll();
+	assert(g_rx_flush_calls == 1); /* 2nd poll with no new RX -> 0 redundant lock/flush! */
 
-	g_ev->rx(eapol, sizeof(eapol)); assert(g_rx_flush_calls == 1);
-	g_ev->rx(arp, sizeof(arp));     assert(g_rx_flush_calls == 2);
-	g_ev->rx(dhcp4, sizeof(dhcp4)); assert(g_rx_flush_calls == 3);
-	g_ev->rx(ra, sizeof(ra));       assert(g_rx_flush_calls == 4);
-	g_ev->rx(dhcp6, sizeof(dhcp6)); assert(g_rx_flush_calls == 5);
-	g_ev->rx(mld2, sizeof(mld2));   assert(g_rx_flush_calls == 6);
-	g_ev->rx(igmp, sizeof(igmp));   assert(g_rx_flush_calls == 7);
+	g_ev->rx(eapol, sizeof(eapol)); assert(g_rx_flush_calls == 2);
+	g_ev->rx(arp, sizeof(arp));     assert(g_rx_flush_calls == 3);
+	g_ev->rx(dhcp4, sizeof(dhcp4)); assert(g_rx_flush_calls == 4);
+	g_ev->rx(ra, sizeof(ra));       assert(g_rx_flush_calls == 5);
+	g_ev->rx(dhcp6, sizeof(dhcp6)); assert(g_rx_flush_calls == 6);
+	g_ev->rx(mld2, sizeof(mld2));   assert(g_rx_flush_calls == 7);
+	g_ev->rx(igmp, sizeof(igmp));   assert(g_rx_flush_calls == 8);
+	hakios_dada_wlan_poll();
+	assert(g_rx_flush_calls == 8); /* ctrl frames already flushed -> 0 extra flush in poll! */
 	assert(g_diag_logs >= 3); /* ARP + DHCPv4 + ICMPv6 RA logged within budget */
+
+	/* Wave-5 dark-screen multicast chatter filter: bright passes mDNS/SSDP; dark drops mDNS/SSDP/bcast while passing unicast & ARP/RA! */
+	unsigned q_pre_bright = g_rx_queue_calls;
+	g_ev->rx(mdns4, sizeof(mdns4));
+	g_ev->rx(mdns6, sizeof(mdns6));
+	g_ev->rx(ssdp, sizeof(ssdp));
+	assert(g_rx_queue_calls == q_pre_bright + 3); /* bright screen: 100% pass-through */
+	hakios_dada_wlan_poll();
+
+	__atomic_store_n(&g_panel_off, 1, __ATOMIC_RELEASE);
+	uint64_t act_deliv0 = 0, act_drop0 = 0, act_deliv1 = 0, act_drop1 = 0;
+	hakios_dada_wlan_get_activity(&act_deliv0, &act_drop0);
+	unsigned q_pre_dark = g_rx_queue_calls;
+	unsigned f_pre_dark = g_rx_flush_calls;
+	g_ev->rx(mdns4, sizeof(mdns4));
+	g_ev->rx(mdns6, sizeof(mdns6));
+	g_ev->rx(ssdp, sizeof(ssdp));
+	hakios_dada_wlan_poll();
+	hakios_dada_wlan_get_activity(&act_deliv1, &act_drop1);
+	assert(g_rx_queue_calls == q_pre_dark && g_rx_flush_calls == f_pre_dark); /* 0 mbuf alloc, 0 DLIL wakeup! */
+	assert(act_deliv1 == act_deliv0 && act_drop1 == act_drop0 + 3ULL);
+	/* Unicast TCP + broadcast ARP + multicast ICMPv6 RA MUST still pass while dark! */
+	uint8_t arp_bcast[42], ra_mcast[70];
+	make_arp(arp_bcast); memset(arp_bcast, 0xff, 6);
+	make_icmpv6_ra(ra_mcast); ra_mcast[0] = 0x33; ra_mcast[1] = 0x33; ra_mcast[5] = 0x01;
+	g_ev->rx(bulk, sizeof(bulk)); /* unicast dst 00:00:... */
+	g_ev->rx(arp_bcast, sizeof(arp_bcast));
+	g_ev->rx(ra_mcast, sizeof(ra_mcast));
+	assert(g_rx_queue_calls == q_pre_dark + 3 && g_rx_flush_calls == f_pre_dark + 2);
+	hakios_dada_wlan_get_activity(&act_deliv1, &act_drop1);
+	assert(act_deliv1 == act_deliv0 + 3ULL && act_drop1 == act_drop0 + 3ULL);
+	__atomic_store_n(&g_panel_off, 0, __ATOMIC_RELEASE);
 
 	/* 4. nw_wifi_scan() failure returns EIO immediately (0 x 15s wait) */
 	assert(g_sta_ops->leave() == 0);
@@ -1348,35 +1542,39 @@ static void test_dark_deadzone_dhcp_ctrl_flush_and_guards(void) {
 	stub_delay_ms(35000); hakios_dada_wlan_poll();
 	assert(g_frames_logs == first_logs); /* unchanged counters -> 0 idle spam! */
 
-	/* 7. Wave-2 TX ring-full backpressure (bulk 2-retry + ctrl 4-retry + OOM no-retry) */
-	__atomic_store_n(&g_tx_full_left, 2, __ATOMIC_RELEASE);
-	assert(g_net_link->transmit((mbuf_t)bulk, sizeof(bulk)) == true); /* recovered on 3rd attempt */
+	/* 7. Wave-5 TX ring-full backpressure (bulk 4-retry <=1.95ms + ctrl 5-retry <=3.95ms + bounded OOM reclaim) */
+	__atomic_store_n(&g_tx_full_left, 4, __ATOMIC_RELEASE);
+	assert(g_net_link->transmit((mbuf_t)bulk, sizeof(bulk)) == true); /* absorbs 4 consecutive -2 burst hits with 0 drop! */
 	assert(__atomic_load_n(&g_tx_full_left, __ATOMIC_ACQUIRE) == 0);
 
-	__atomic_store_n(&g_tx_full_left, 5, __ATOMIC_RELEASE);
-	assert(g_net_link->transmit((mbuf_t)bulk, sizeof(bulk)) == false); /* bulk capped at 2 retries (3 tries total) */
+	__atomic_store_n(&g_tx_full_left, 7, __ATOMIC_RELEASE);
+	assert(g_net_link->transmit((mbuf_t)bulk, sizeof(bulk)) == false); /* bulk capped at 4 retries (5 tries total) */
 	assert(__atomic_load_n(&g_tx_full_left, __ATOMIC_ACQUIRE) == 2);
 
-	/* Critical control frame (ARP) survives 3 consecutive -2 hits via 4-retry ctrl budget */
-	__atomic_store_n(&g_tx_full_left, 3, __ATOMIC_RELEASE);
+	/* Critical control frame (ARP) survives 5 consecutive -2 hits via 5-retry ctrl budget */
+	__atomic_store_n(&g_tx_full_left, 5, __ATOMIC_RELEASE);
 	assert(g_net_link->transmit((mbuf_t)arp, sizeof(arp)) == true);
 	assert(__atomic_load_n(&g_tx_full_left, __ATOMIC_ACQUIRE) == 0);
 
-	/* OOM (-3): bulk drops immediately with 1 wake; Wave-3 control frame (MLDv2) gets 1 bounded 500us retry! */
+	/* OOM (-3): Wave-5 bulk recovers from 1 transient -3 OOM (250 us reclaim); persistent -3 drops boundedly */
+	__atomic_store_n(&g_tx_oom_left, 1, __ATOMIC_RELEASE);
+	assert(g_net_link->transmit((mbuf_t)bulk, sizeof(bulk)) == true);
+	assert(__atomic_load_n(&g_tx_oom_left, __ATOMIC_ACQUIRE) == 0);
+
 	__atomic_store_n(&g_tx_forced_rc, -3, __ATOMIC_RELEASE);
 	wakes_before = g_wake_calls;
 	assert(g_net_link->transmit((mbuf_t)bulk, sizeof(bulk)) == false);
-	assert(g_wake_calls == wakes_before + 1);
+	assert(g_wake_calls == wakes_before + 2); /* 1 initial -3 wake + 1 retry -3 wake */
 	__atomic_store_n(&g_tx_forced_rc, 0, __ATOMIC_RELEASE);
 
-	__atomic_store_n(&g_tx_oom_left, 1, __ATOMIC_RELEASE);
-	wakes_before = g_wake_calls;
-	assert(g_net_link->transmit((mbuf_t)mld2, sizeof(mld2)) == true);
-	assert(__atomic_load_n(&g_tx_oom_left, __ATOMIC_ACQUIRE) == 0);
-	assert(g_wake_calls == wakes_before + 2); /* 1 wake on -3 reclaim + 1 wake on retry success */
-
 	__atomic_store_n(&g_tx_oom_left, 2, __ATOMIC_RELEASE);
-	assert(g_net_link->transmit((mbuf_t)eapol, sizeof(eapol)) == false); /* bounded to 1 OOM retry */
+	wakes_before = g_wake_calls;
+	assert(g_net_link->transmit((mbuf_t)mld2, sizeof(mld2)) == true); /* ctrl recovers from 2 transient -3 hits */
+	assert(__atomic_load_n(&g_tx_oom_left, __ATOMIC_ACQUIRE) == 0);
+	assert(g_wake_calls == wakes_before + 3); /* 2 reclaim wakes + 1 success wake */
+
+	__atomic_store_n(&g_tx_oom_left, 3, __ATOMIC_RELEASE);
+	assert(g_net_link->transmit((mbuf_t)eapol, sizeof(eapol)) == false); /* bounded to 2 ctrl OOM retries (3 tries) */
 	assert(__atomic_load_n(&g_tx_oom_left, __ATOMIC_ACQUIRE) == 0);
 
 	/* 8. Wave-2/3 AP deauth/roam/rejoin + 1-shot NW_RES_NOT_FOUND refresh + join root-cause counters */
@@ -1443,15 +1641,16 @@ static void test_dark_deadzone_dhcp_ctrl_flush_and_guards(void) {
 	assert(test_invoke_sysctl_nx789j_wifi_stats(&rreq) == 0);
 	assert(rreq.out_len > 200 && strstr(sbuf, "aspm_armed=1") != NULL);
 	assert(strstr(sbuf, "hp_bad_frees=0") != NULL);
-	assert(strstr(sbuf, "dark_scan_coal=1") != NULL);
-	assert(strstr(sbuf, "ctrl_fast_flush=7") != NULL);
+	assert(strstr(sbuf, "dark_scan_coal=3") != NULL);
+	assert(strstr(sbuf, "ctrl_fast_flush=9") != NULL);
+	assert(strstr(sbuf, "dark_mcast_drop=3") != NULL);
 	assert(strstr(sbuf, "roam_cnt=2") != NULL);
 	assert(strstr(sbuf, "deauth_cnt=2") != NULL);
 	assert(strstr(sbuf, "deauth_inact=1") != NULL);
 	assert(strstr(sbuf, "deauth_auth=1") != NULL);
 	assert(strstr(sbuf, "bmiss_cnt=1") != NULL);
 	assert(strstr(sbuf, "tx_bp_ok=2") != NULL);
-	assert(strstr(sbuf, "tx_oom=4") != NULL);
+	assert(strstr(sbuf, "tx_oom=8") != NULL);
 	assert(strstr(sbuf, "boot_ms=14820") != NULL);
 	assert(strstr(sbuf, "ctrl_tx=2") != NULL);
 	assert(strstr(sbuf, "ctrl_tx_drop=1") != NULL);
@@ -1500,18 +1699,23 @@ static void *thr_tx_arp_worker(void *arg) {
 
 static void *thr_rx_poll_worker(void *arg) {
 	(void)arg;
-	uint8_t ra[70];
+	uint8_t ra[70], mdns4[96];
 	make_icmpv6_ra(ra);
+	make_mdns_v4(mdns4);
 	for (int i = 0; i < 4000; i++) {
 		if ((i & 255) == 0) {
 			g_ev->connect_done(0); /* resets pkt_log_left = 20 concurrently with TX/RX! */
 			g_ev->scan_done();
 		}
-		g_ev->rx(ra, sizeof(ra));
+		__atomic_store_n(&g_panel_off, (i >> 5) & 1, __ATOMIC_RELEASE);
+		g_ev->rx((i & 1) ? mdns4 : ra, (i & 1) ? sizeof(mdns4) : sizeof(ra));
 		if ((i & 31) == 0) {
+			uint64_t d = 0, m = 0;
+			hakios_dada_wlan_get_activity(&d, &m);
 			hakios_dada_wlan_poll();
 		}
 	}
+	__atomic_store_n(&g_panel_off, 0, __ATOMIC_RELEASE);
 	return NULL;
 }
 
@@ -1746,41 +1950,79 @@ def main() -> int:
             run_probe_tests(b_probe, asan_env, label)
             print(f"[5/6][{label} ASan+UBSan] PASS nx789j_wifi_probe (IPv4+IPv6 http-get/tcping/header-limit/CRLF-guard)")
 
-    # [6/6] Read-only telemetry verifier offline fixtures + Wave-2 compat + real C->Python E2E lockstep
+    # [6/6] Read-only telemetry & COM6 verifier: Wave-4/5 peak+COM6 gates + Wave-2 compat + real C->Python E2E lockstep
     run_checked([sys.executable, str(TELEM_PY), "--offline-fixture", "all"])
     w2_line = (
         "stage=8 state=6 freq=5180 rssi=-52 aspm_armed=1 l1ss=1 "
-        "hp_live=142 hp_peak_kib=9216 hp_oom=0 hp_bad_frees=0 "
-        "hot_resets=2 cycles=0 rddm=0 burst_yields=12 dark_wakes=3 hs_caps=5 "
-        "dark_scan_ms=180000 dark_scan_coal=4 scan_coal=9 ctrl_fast_flush=18 "
-        "rx_pkts=42000 tx_pkts=21000 tx_drop=0 tx_ring_full=4 "
-        "tx_bp_retry=4 tx_bp_ok=2 tx_oom=0 "
-        "roam_cnt=1 rejoin_cnt=1 disc_cnt=1 link_loss=1 "
-        "deauth_cnt=1 bmiss_cnt=0 last_reason=4 vdev_dirty=0\n"
+        "hp_live=3572 hp_peak_kib=63785 hp_oom=0 hp_bad_frees=0 "
+        "hot_resets=1 cycles=0 rddm=0 burst_yields=0 dark_wakes=0 hs_caps=3 "
+        "dark_scan_ms=180000 dark_scan_coal=13 scan_coal=14 ctrl_fast_flush=90 "
+        "rx_pkts=31897 tx_pkts=10862 tx_drop=0 tx_ring_full=0 "
+        "tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 "
+        "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0\n"
     )
-    # Default strict Wave-3 MUST reject legacy 35-key snapshot; --compat-wave2 MUST accept it; partial Wave-3 MUST FAIL!
+    # Default strict Wave-3/4 MUST reject legacy 35-key snapshot; --compat-wave2 MUST accept it (with peak warn); partial MUST FAIL!
     p_strict = subprocess.run([sys.executable, str(TELEM_PY), "--stdin", "--require-associated"],
                               input=w2_line, capture_output=True, text=True, check=False)
-    assert p_strict.returncode == 1, "strict Wave-3 should reject 35-key Wave-2 snapshot"
+    assert p_strict.returncode == 1, "strict Wave-3/4 should reject 35-key Wave-2 snapshot"
     p_compat = subprocess.run([sys.executable, str(TELEM_PY), "--stdin", "--require-associated", "--compat-wave2"],
                               input=w2_line, capture_output=True, text=True, check=False)
-    assert p_compat.returncode == 0, f"--compat-wave2 should accept 35-key snapshot: {p_compat.stdout} {p_compat.stderr}"
+    assert p_compat.returncode == 0, f"--compat-wave2 should accept legacy v58-w17b 35-key snapshot: {p_compat.stdout} {p_compat.stderr}"
+    p_compat_peak = subprocess.run(
+        [sys.executable, str(TELEM_PY), "--stdin", "--require-associated", "--compat-wave2", "--max-hp-peak-kib", "49152"],
+        input=w2_line, capture_output=True, text=True, check=False,
+    )
+    assert p_compat_peak.returncode == 1, "explicit --max-hp-peak-kib 49152 MUST fail legacy 63785 KiB peak"
     p_partial = subprocess.run([sys.executable, str(TELEM_PY), "--stdin", "--require-associated", "--compat-wave2"],
                                input=w2_line.strip() + " boot_ms=14820\n", capture_output=True, text=True, check=False)
     assert p_partial.returncode == 1, "partial Wave-3 truncation MUST FAIL even under --compat-wave2"
-    assert len(captured_telem) == len(compilers), f"missing C telemetry lines: {len(captured_telem)}"
-    for idx, tline in enumerate(captured_telem):
-        pr = subprocess.run(
-            [sys.executable, str(TELEM_PY), "--stdin", "--require-associated"],
-            input=tline + "\n",
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert pr.returncode == 0, f"C->Python telemetry verify failed [{idx}]: {pr.stdout}\n{pr.stderr}"
-    print(f"[6/6] PASS test_wifi_telemetry_verify.py (11 offline fixtures + wave2-compat + {len(captured_telem)}x real C->Python E2E lockstep)")
 
-    print(f"=== ALL WAVE-1+2+3 WCN7860 HARDENING SUITES PASSED ({len(compilers)} compilers x ASan+UBSan+TSan + E2E) ===")
+    # Verify --com6-log standalone and combined modes (clean Wave-4 PASS vs spam/RDDM FAIL)
+    with tempfile.TemporaryDirectory(prefix="wifi_com6_gate_") as c6d:
+        c6_ok = Path(c6d) / "ok.log"
+        c6_spam = Path(c6d) / "spam.log"
+        c6_rddm = Path(c6d) / "rddm.log"
+        c6_ok.write_text(
+            "dwifi/ath12k: BHIe programming for RDDM\n"
+            "dwifi: dma: 7405568 bytes at 0xb9f00000 (0x0)\n"
+            "apple80211: wifid sets 10 (SCAN_REQ), value 0, 5528 bytes: answered\n"
+            "apple80211: wifid sets 20 (ASSOCIATE), value 0, 908 bytes: answered\n"
+            + "".join(f"apple80211: in this run: get {i} (?) 1 times, answered 1 times\n" for i in range(63)),
+            encoding="utf-8",
+            newline="\n",
+        )
+        c6_spam.write_text(
+            "dwifi/ath12k: BHIe programming for RDDM\n"
+            + "".join("apple80211: wifid gets 19 (POWER), value 0, 24 bytes: answered\n" for _ in range(80)),
+            encoding="utf-8",
+            newline="\n",
+        )
+        c6_rddm.write_text(
+            "dwifi/ath12k: BHIe programming for RDDM\n"
+            "dwifi/ath12k: MHI_CB_EE_RDDM\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        run_checked([sys.executable, str(TELEM_PY), "--com6-log", str(c6_ok)])
+        assert subprocess.run([sys.executable, str(TELEM_PY), "--com6-log", str(c6_spam)],
+                              capture_output=True, text=True, check=False).returncode == 1
+        assert subprocess.run([sys.executable, str(TELEM_PY), "--com6-log", str(c6_rddm)],
+                              capture_output=True, text=True, check=False).returncode == 1
+
+        assert len(captured_telem) == len(compilers), f"missing C telemetry lines: {len(captured_telem)}"
+        for idx, tline in enumerate(captured_telem):
+            pr = subprocess.run(
+                [sys.executable, str(TELEM_PY), "--stdin", "--require-associated", "--require-wave5", "--com6-log", str(c6_ok)],
+                input=tline + "\n",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert pr.returncode == 0, f"C->Python telemetry+COM6 verify failed [{idx}]: {pr.stdout}\n{pr.stderr}"
+    print(f"[6/6] PASS test_wifi_telemetry_verify.py (13+4 offline fixtures + Wave-4/5 peak/COM6 gates + {len(captured_telem)}x C->Python E2E)")
+
+    print(f"=== ALL WAVE-1..5 WCN7860 HARDENING SUITES PASSED ({len(compilers)} compilers x ASan+UBSan+TSan + E2E) ===")
     return 0
 
 
