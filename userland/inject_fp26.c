@@ -496,11 +496,14 @@ rw_fp_mi_image_wants_probe(bool in_register, bool all_hooked, uint32_t filetype,
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 static int g_fp_in_add_image_register;
+static int g_fp_big_stack_mode = -1;
+static int g_fp_mi_installd_cached = -1;
 
 static void
 rw_fp_image_inspect(const struct mach_header *mh, uint32_t *filetype_out, const char **base_out)
@@ -770,8 +773,11 @@ rw_fp_fatal_sig(int sig, siginfo_t *info, void *uctx)
 			fd = open("/private/var/tmp/crash.log",
 			    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
 			if (fd >= 0) {
-				ssize_t ignored = write(fd, line, n);
-				(void)ignored;
+				struct stat st;
+				if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+					ssize_t ignored = write(fd, line, n);
+					(void)ignored;
+				}
 				(void)close(fd);
 			}
 		}
@@ -811,11 +817,20 @@ static int
 rw_fp_big_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
     void *(*start)(void *), void *arg)
 {
-	const char *prog = getprogname();
+	int mode = __atomic_load_n(&g_fp_big_stack_mode, __ATOMIC_ACQUIRE);
+	const char *prog = NULL;
 	size_t stack = 0u;
 
-	if (!rw_fp_is_ui_service_prog(prog) && !rw_fp_is_voicememos_prog(prog)) {
+	if (mode < 0) {
+		prog = getprogname();
+		mode = (rw_fp_is_ui_service_prog(prog) || rw_fp_is_voicememos_prog(prog)) ? 1 : 0;
+		__atomic_store_n(&g_fp_big_stack_mode, mode, __ATOMIC_RELEASE);
+	}
+	if (mode == 0) {
 		return pthread_create(thread, attr, start, arg);
+	}
+	if (prog == NULL) {
+		prog = getprogname();
 	}
 	if (attr != NULL) {
 		(void)pthread_attr_getstacksize(attr, &stack);
@@ -1182,8 +1197,13 @@ rw_fp_hook_mi_validate_sinf(id self, SEL _cmd, id *err)
 static bool
 rw_fp_mi_is_installd(void)
 {
-	const char *prog = getprogname();
-	return prog != NULL && strcmp(prog, "installd") == 0;
+	int cached = __atomic_load_n(&g_fp_mi_installd_cached, __ATOMIC_ACQUIRE);
+	if (cached < 0) {
+		const char *prog = getprogname();
+		cached = (prog != NULL && strcmp(prog, "installd") == 0) ? 1 : 0;
+		__atomic_store_n(&g_fp_mi_installd_cached, cached, __ATOMIC_RELEASE);
+	}
+	return cached != 0;
 }
 
 static bool

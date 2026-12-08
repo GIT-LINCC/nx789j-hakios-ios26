@@ -1105,17 +1105,13 @@ rw_dir_size_bounded(const char *path, int depth, int *app_budget, int *total_bud
 		close(dfd);
 		return 0;
 	}
-	while (*app_budget > 0 && *total_budget > 0 && (de = readdir(dir)) != NULL) {
-		int n;
+	int base_fd = dirfd(dir);
+	while (base_fd >= 0 && *app_budget > 0 && *total_budget > 0 && (de = readdir(dir)) != NULL) {
 		if (de->d_name[0] == '.' &&
 		    (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) {
 			continue;
 		}
-		n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
-		if (n <= 0 || n >= (int)sizeof(child)) {
-			continue;
-		}
-		if (lstat(child, &st) != 0) {
+		if (fstatat(base_fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
 			continue;
 		}
 		(*app_budget)--;
@@ -1125,7 +1121,10 @@ rw_dir_size_bounded(const char *path, int depth, int *app_budget, int *total_bud
 				total = rw_sat_add_u64(total, (uint64_t)st.st_size);
 			}
 		} else if (S_ISDIR(st.st_mode) && depth < RW_SIZER_MAX_DEPTH) {
-			total = rw_sat_add_u64(total, rw_dir_size_bounded(child, depth + 1, app_budget, total_budget));
+			int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+			if (n > 0 && n < (int)sizeof(child)) {
+				total = rw_sat_add_u64(total, rw_dir_size_bounded(child, depth + 1, app_budget, total_budget));
+			}
 		}
 	}
 	closedir(dir);
@@ -1684,7 +1683,7 @@ rw_apply_system_device_name(CFStringRef desired_name)
 	typedef CFStringRef (*sc_ds_key_cn_fn)(CFAllocatorRef);
 	typedef Boolean (*sc_ds_set_val_fn)(void *, CFStringRef, CFPropertyListRef);
 
-	void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
+	void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY | RTLD_LOCAL);
 	Boolean sc_commit = false, sc_apply = false, ds_set = false;
 
 	if (sc == NULL || desired_name == NULL) {
@@ -1759,7 +1758,7 @@ static void
 rw_ensure_system_device_name(void)
 {
 	typedef CFStringRef (*sc_ds_copy_cn_fn)(void *, CFStringEncoding *);
-	void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
+	void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY | RTLD_LOCAL);
 	sc_ds_copy_cn_fn fn_copy_cn;
 	CFStringRef cur = NULL;
 	char buf[128];
@@ -2973,6 +2972,7 @@ redwood26_settings_init(void)
 		__atomic_store_n(&g_in_add_image_register, 1, __ATOMIC_RELEASE);
 		_dyld_register_func_for_add_image(rw_on_dyld_image_added);
 		__atomic_store_n(&g_in_add_image_register, 0, __ATOMIC_RELEASE);
+		rw_settings_install_hooks();
 	}
 }
 

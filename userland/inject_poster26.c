@@ -228,13 +228,112 @@ rw_poster_should_log_routine(uint32_t prior_count, bool verbose)
 	return verbose && prior_count == 0u;
 }
 
+/* ---- Wave 20: Mach-O header/LC_ID_DYLIB bounds guards (zero heap, pure C) ---- */
+#define RW_POSTER_MH_MAGIC_64         0xfeedfacfu
+#define RW_POSTER_MAX_NCMDS           4096u
+#define RW_POSTER_MAX_SIZEOFCMDS      (4u * 1024u * 1024u)
+#define RW_POSTER_MIN_DYLIB_NAME_OFF  24u
+
+static inline bool
+rw_poster_macho_header_valid(uint32_t magic, uint32_t ncmds, uint32_t sizeofcmds)
+{
+	if (magic != RW_POSTER_MH_MAGIC_64) {
+		return false;
+	}
+	if (ncmds == 0u || ncmds > RW_POSTER_MAX_NCMDS) {
+		return false;
+	}
+	if (sizeofcmds < 8u || sizeofcmds > RW_POSTER_MAX_SIZEOFCMDS) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+rw_poster_dylib_name_offset_valid(uint32_t name_off, uint32_t cmdsize)
+{
+	return name_off >= RW_POSTER_MIN_DYLIB_NAME_OFF && name_off < cmdsize;
+}
+
+#if !defined(RW_POSTER_HOST_TEST) || defined(RW_POSTER_POSIX_TEST)
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/*
+ * Directory-FD-anchored gallery cache purge (zero raw opendir / path-based TOCTOU).
+ * Returns >= 0 count of removed regular stale .plist files, or -1 if dir cannot be opened
+ * safely (e.g. missing, symlink, or non-directory). Sets *done_out = true once marker exists.
+ */
+static inline int
+rw_poster_purge_cache_dir_fd(const char *dir_buf, bool *done_out)
+{
+	DIR *dir;
+	struct dirent *de;
+	struct stat st;
+	int dfd, base_fd, mfd;
+	int removed = 0;
+
+	if (done_out != NULL) {
+		*done_out = false;
+	}
+	if (dir_buf == NULL || dir_buf[0] != '/') {
+		return -1;
+	}
+	do {
+		dfd = open(dir_buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	} while (dfd < 0 && errno == EINTR);
+	if (dfd < 0) {
+		return -1;
+	}
+	if (faccessat(dfd, RW_POSTER_GALLERY_PURGE_MARKER, F_OK, AT_SYMLINK_NOFOLLOW) == 0) {
+		(void)close(dfd);
+		if (done_out != NULL) {
+			*done_out = true;
+		}
+		return 0;
+	}
+	dir = fdopendir(dfd);
+	if (dir == NULL) {
+		(void)close(dfd);
+		return -1;
+	}
+	base_fd = dirfd(dir);
+	while (base_fd >= 0 && (de = readdir(dir)) != NULL) {
+		if (!rw_poster_is_gallery_cache_plist_name(de->d_name)) {
+			continue;
+		}
+		if (fstatat(base_fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+		    S_ISREG(st.st_mode)) {
+			if (unlinkat(base_fd, de->d_name, 0) == 0) {
+				removed++;
+			}
+		}
+	}
+	if (base_fd >= 0) {
+		do {
+			mfd = openat(base_fd, RW_POSTER_GALLERY_PURGE_MARKER,
+			    O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+		} while (mfd < 0 && errno == EINTR);
+		if (mfd >= 0) {
+			(void)close(mfd);
+			if (done_out != NULL) {
+				*done_out = true;
+			}
+		}
+	}
+	closedir(dir);
+	return removed;
+}
+#endif /* !RW_POSTER_HOST_TEST || RW_POSTER_POSIX_TEST */
+
 #ifndef RW_POSTER_HOST_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
-#include <dirent.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
@@ -245,10 +344,12 @@ rw_poster_should_log_routine(uint32_t prior_count, bool verbose)
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#include <unistd.h>
 
 _Static_assert(RW_POSTER_MH_EXECUTE == MH_EXECUTE && RW_POSTER_MH_BUNDLE == MH_BUNDLE,
     "Mach-O filetype constants mismatch");
+_Static_assert(RW_POSTER_MH_MAGIC_64 == MH_MAGIC_64 &&
+    RW_POSTER_MIN_DYLIB_NAME_OFF == sizeof(struct dylib_command),
+    "Mach-O 64/dylib_command constants mismatch");
 
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
@@ -286,6 +387,7 @@ rw_poster_say(const char *fmt, ...)
 	char line[320];
 	va_list ap;
 	int n, fd;
+	ssize_t wr;
 
 	va_start(ap, fmt);
 	n = vsnprintf(line, sizeof(line), fmt, ap);
@@ -296,10 +398,17 @@ rw_poster_say(const char *fmt, ...)
 	if (n >= (int)sizeof(line)) {
 		n = (int)sizeof(line) - 1;
 	}
-	(void)write(2, line, (size_t)n);
-	fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	do {
+		wr = write(2, line, (size_t)n);
+	} while (wr < 0 && errno == EINTR);
+	do {
+		fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC | O_APPEND);
+	} while (fd < 0 && errno == EINTR);
 	if (fd >= 0) {
-		(void)write(fd, line, (size_t)n);
+		do {
+			wr = write(fd, line, (size_t)n);
+		} while (wr < 0 && errno == EINTR);
+		(void)wr;
 		(void)close(fd);
 	}
 }
@@ -421,12 +530,8 @@ static void
 rw_poster_purge_stale_gallery_cache_once(id cache_url)
 {
 	char dir_buf[384];
-	char marker_path[448];
-	char item_path[512];
-	DIR *dir;
-	struct dirent *de;
-	int removed = 0;
-	int fd;
+	bool done = false;
+	int removed;
 
 	if (__atomic_load_n(&g_gallery_cache_checked, __ATOMIC_ACQUIRE) != 0) {
 		return;
@@ -438,30 +543,8 @@ rw_poster_purge_stale_gallery_cache_once(id cache_url)
 	    dir_buf, sizeof(dir_buf)) || dir_buf[0] != '/') {
 		return;
 	}
-	if (snprintf(marker_path, sizeof(marker_path), "%s/%s", dir_buf, RW_POSTER_GALLERY_PURGE_MARKER) >= (int)sizeof(marker_path)) {
-		return;
-	}
-	if (access(marker_path, F_OK) == 0) {
-		__atomic_store_n(&g_gallery_cache_checked, 1, __ATOMIC_RELEASE);
-		return;
-	}
-	dir = opendir(dir_buf);
-	if (dir != NULL) {
-		while ((de = readdir(dir)) != NULL) {
-			if (!rw_poster_is_gallery_cache_plist_name(de->d_name)) {
-				continue;
-			}
-			if (snprintf(item_path, sizeof(item_path), "%s/%s", dir_buf, de->d_name) < (int)sizeof(item_path)) {
-				if (unlink(item_path) == 0) {
-					removed++;
-				}
-			}
-		}
-		closedir(dir);
-	}
-	fd = open(marker_path, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
-	if (fd >= 0) {
-		(void)close(fd);
+	removed = rw_poster_purge_cache_dir_fd(dir_buf, &done);
+	if (done) {
 		__atomic_store_n(&g_gallery_cache_checked, 1, __ATOMIC_RELEASE);
 	}
 	if (removed > 0) {
@@ -778,27 +861,29 @@ rw_pbf_switcher_cfg(id self, SEL _cmd)
 			__atomic_store_n(&g_persisted_checked, 1, __ATOMIC_RELEASE);
 		} else if (__sync_bool_compare_and_swap(&g_persisted_checked, 0, 1)) {
 			id ds_ref = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("retain"));
-			dispatch_after(
-			    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3ULL * NSEC_PER_SEC)),
-			    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-				void *pool = objc_autoreleasePoolPush();
-				id cur_sw = ((fn_t)orig_fn)(ds_ref, sel_registerName("switcherConfiguration"));
-				if (rw_poster_switcher_is_single_7565(cur_sw)) {
-					bool ready =
-					    (rw_poster_lookup_template_path(ds_ref, CFSTR(RW_POSTER_DEFAULT_PROVIDER_1), CFSTR(RW_POSTER_DEFAULT_DESC_1)) != nil) ||
-					    (rw_poster_lookup_template_path(ds_ref, CFSTR(RW_POSTER_DEFAULT_PROVIDER_2), CFSTR(RW_POSTER_DEFAULT_DESC_2)) != nil);
-					if (ready && rw_poster_responds(ds_ref, sel_registerName("resetRole:error:"))) {
-						id err = nil;
-						BOOL ok = ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(
-						    ds_ref, sel_registerName("resetRole:error:"),
-						    (id)CFSTR(RW_POSTER_ROLE_LOCKSCREEN), &err);
-						rw_poster_say("[redwood-poster26] 3A-2: upgraded persisted CollectionsPoster:7565 via resetRole ok=%d\n",
-						    ok ? 1 : 0);
+			if (ds_ref != nil && orig_fn != NULL) {
+				dispatch_after(
+				    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3ULL * NSEC_PER_SEC)),
+				    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+					void *pool = objc_autoreleasePoolPush();
+					id cur_sw = ((fn_t)orig_fn)(ds_ref, sel_registerName("switcherConfiguration"));
+					if (rw_poster_switcher_is_single_7565(cur_sw)) {
+						bool ready =
+						    (rw_poster_lookup_template_path(ds_ref, CFSTR(RW_POSTER_DEFAULT_PROVIDER_1), CFSTR(RW_POSTER_DEFAULT_DESC_1)) != nil) ||
+						    (rw_poster_lookup_template_path(ds_ref, CFSTR(RW_POSTER_DEFAULT_PROVIDER_2), CFSTR(RW_POSTER_DEFAULT_DESC_2)) != nil);
+						if (ready && rw_poster_responds(ds_ref, sel_registerName("resetRole:error:"))) {
+							id err = nil;
+							BOOL ok = ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(
+							    ds_ref, sel_registerName("resetRole:error:"),
+							    (id)CFSTR(RW_POSTER_ROLE_LOCKSCREEN), &err);
+							rw_poster_say("[redwood-poster26] 3A-2: upgraded persisted CollectionsPoster:7565 via resetRole ok=%d\n",
+							    ok ? 1 : 0);
+						}
 					}
-				}
-				((void (*)(id, SEL))objc_msgSend)(ds_ref, sel_registerName("release"));
-				objc_autoreleasePoolPop(pool);
-			});
+					((void (*)(id, SEL))objc_msgSend)(ds_ref, sel_registerName("release"));
+					objc_autoreleasePoolPop(pool);
+				});
+			}
 		}
 	}
 	return sw;
@@ -937,6 +1022,9 @@ rw_poster_add_image_cb(const struct mach_header *header, intptr_t slide)
 		return;
 	}
 	hdr64 = (const struct mach_header_64 *)header;
+	if (!rw_poster_macho_header_valid(hdr64->magic, hdr64->ncmds, hdr64->sizeofcmds)) {
+		return;
+	}
 	cmds_base = (const uint8_t *)(hdr64 + 1);
 	cmds_size = hdr64->sizeofcmds;
 	for (i = 0u; i < hdr64->ncmds && off <= cmds_size; i++) {
@@ -950,7 +1038,7 @@ rw_poster_add_image_cb(const struct mach_header *header, intptr_t slide)
 		}
 		if (cmd->cmd == LC_ID_DYLIB && cmd->cmdsize >= sizeof(struct dylib_command)) {
 			uint32_t noff = ((const struct dylib_command *)cmd)->dylib.name.offset;
-			if (noff < cmd->cmdsize) {
+			if (rw_poster_dylib_name_offset_valid(noff, cmd->cmdsize)) {
 				const char *cand = (const char *)cmd + noff;
 				size_t avail = (size_t)(cmd->cmdsize - noff);
 				if (memchr(cand, '\0', avail) != NULL) {
@@ -983,6 +1071,9 @@ rw_poster26_init(void)
 		__atomic_store_n(&g_in_add_image_register, 1, __ATOMIC_RELEASE);
 		_dyld_register_func_for_add_image(rw_poster_add_image_cb);
 		__atomic_store_n(&g_in_add_image_register, 0, __ATOMIC_RELEASE);
+		if (__atomic_load_n(&g_all_hooks_done, __ATOMIC_ACQUIRE) == 0) {
+			rw_try_patch_all();
+		}
 	}
 }
 
