@@ -112,8 +112,14 @@ iris_dec_sys_ioctl(int fd, unsigned long cmd, void *arg)
 #define IRIS_DEC_PENDING_MAX                32u
 #define IRIS_DEC_PARAM_CAP                  16384u
 #define IRIS_DEC_BITSTREAM_CAP              (4u * 1024u * 1024u)
+#define IRIS_DEC_MAX_PLANE_STRIDE           65536u
 #define IRIS_DEC_DEVICE_PATH                "/dev/redwood-iris"
 #define IRIS_DEC_CODEC_HEV1                 ((CMVideoCodecType)0x68657631u) /* 'hev1' */
+#ifdef IRIS_VT_HOST_TEST
+#define IRIS_DEC_PB_ALIGN_KEY               CFSTR("BytesPerRowAlignment")
+#else
+#define IRIS_DEC_PB_ALIGN_KEY               kCVPixelBufferBytesPerRowAlignmentKey
+#endif
 
 /* 23G90 CMBaseClass (v1, 0x60 bytes = 12 pointers) — PAC discriminators verified in 23G90 DSC */
 struct iris_dec_cm_base_class {
@@ -1263,7 +1269,8 @@ iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionR
 	}
 
 	if (dec->annexb_buf == NULL) {
-		dec->annexb_cap = 512u * 1024u;
+		bool is_4k_frame = ((uint64_t)dims.width * (uint64_t)dims.height) >= (3840ULL * 2160ULL);
+		dec->annexb_cap = is_4k_frame ? (1024u * 1024u) : (512u * 1024u);
 		dec->annexb_buf = (uint8_t *)malloc(dec->annexb_cap);
 		if (dec->annexb_buf == NULL) {
 			dec->annexb_cap = 0;
@@ -1317,22 +1324,30 @@ iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionR
 	}
 	int32_t w_val = dims.width;
 	int32_t h_val = dims.height;
+	int32_t align_val = (bit_depth == 10u) ? 256 : 128;
 	CFNumberRef cf_fmt = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmt_val);
 	CFNumberRef cf_w = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w_val);
 	CFNumberRef cf_h = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &h_val);
+	CFNumberRef cf_align = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &align_val);
 	CFDictionaryRef iosurf_props = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	OSStatus attr_err = memFullErr;
 	if (cf_fmt != NULL && cf_w != NULL && cf_h != NULL) {
-		const void *pkeys[4] = {
-			kCVPixelBufferPixelFormatTypeKey,
-			kCVPixelBufferWidthKey,
-			kCVPixelBufferHeightKey,
-			kCVPixelBufferIOSurfacePropertiesKey,
-		};
-		const void *pvals[4] = { cf_fmt, cf_w, cf_h, iosurf_props };
-		CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals,
-		    iosurf_props != NULL ? 4 : 3,
+		const void *pkeys[5];
+		const void *pvals[5];
+		CFIndex nkeys = 0;
+		pkeys[nkeys] = kCVPixelBufferPixelFormatTypeKey; pvals[nkeys++] = cf_fmt;
+		pkeys[nkeys] = kCVPixelBufferWidthKey;           pvals[nkeys++] = cf_w;
+		pkeys[nkeys] = kCVPixelBufferHeightKey;          pvals[nkeys++] = cf_h;
+		if (cf_align != NULL) {
+			pkeys[nkeys] = IRIS_DEC_PB_ALIGN_KEY;
+			pvals[nkeys++] = cf_align;
+		}
+		if (iosurf_props != NULL) {
+			pkeys[nkeys] = kCVPixelBufferIOSurfacePropertiesKey;
+			pvals[nkeys++] = iosurf_props;
+		}
+		CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals, nkeys,
 		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 		if (pb_attrs != NULL) {
 			attr_err = VTDecoderSessionSetPixelBufferAttributes(session, pb_attrs);
@@ -1340,6 +1355,7 @@ iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionR
 		}
 	}
 	if (iosurf_props != NULL) CFRelease(iosurf_props);
+	if (cf_align != NULL) CFRelease(cf_align);
 	if (cf_h != NULL) CFRelease(cf_h);
 	if (cf_w != NULL) CFRelease(cf_w);
 	if (cf_fmt != NULL) CFRelease(cf_fmt);
@@ -1470,8 +1486,19 @@ iris_dec_run_step_locked(struct iris_vt_decoder *dec, VTDecodeFrameRef alloc_fra
 	uint32_t row_bytes = dec->width * (dec->bit_depth == 10u ? 2u : 1u);
 	uint32_t uv_rows = (dec->height + 1u) / 2u;
 
-	if (y_base == NULL || uv_base == NULL || y_stride < row_bytes || uv_stride < row_bytes ||
-	    y_stride > UINT32_MAX) {
+	bool planes_ok = true;
+#ifndef IRIS_VT_HOST_TEST
+	if (CVPixelBufferGetPlaneCount(pixbuf) < 2u ||
+	    CVPixelBufferGetHeightOfPlane(pixbuf, 0) < (size_t)dec->height ||
+	    CVPixelBufferGetHeightOfPlane(pixbuf, 1) < (size_t)uv_rows) {
+		planes_ok = false;
+	}
+#endif
+	if (!planes_ok || y_base == NULL || uv_base == NULL || y_base == uv_base ||
+	    y_stride < row_bytes || uv_stride < row_bytes ||
+	    y_stride > IRIS_DEC_MAX_PLANE_STRIDE || uv_stride > IRIS_DEC_MAX_PLANE_STRIDE ||
+	    (dec->bit_depth == 10u && ((y_stride & 1u) != 0u || (uv_stride & 1u) != 0u)) ||
+	    uv_rows == 0u || y_stride > SIZE_MAX / (size_t)uv_rows) {
 		CVPixelBufferUnlockBaseAddress(pixbuf, 0);
 		CFRelease(pixbuf);
 		return kVTVideoDecoderMalfunctionErr;

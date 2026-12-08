@@ -439,18 +439,30 @@ iris_smmu_map_page(uint32_t iova, uint64_t pa, uint64_t attrs)
 static bool
 iris_smmu_unmap_range(uint32_t iova, uint32_t size)
 {
-	for (uint32_t off = 0; off < size; off += 4096u) {
+	uint32_t off = 0u;
+
+	while (off < size) {
 		uint32_t va = iova + off;
 		uint32_t key2 = (((va >> 30) & 0x1ffu) << 9) | ((va >> 21) & 0x1ffu);
-		uint32_t idx3 = (va >> 12) & 0x1ffu;
+		uint32_t idx3_start = (va >> 12) & 0x1ffu;
+		uint32_t max_in_l3 = 512u - idx3_start;
+		uint32_t rem_pages = (size - off) >> 12;
+		uint32_t n = rem_pages < max_in_l3 ? rem_pages : max_in_l3;
+
+		if (n == 0u) {
+			break;
+		}
 		for (uint32_t i = 0; i < g_iris.table_count; i++) {
 			if (g_iris.tables[i].level == 2 && g_iris.tables[i].key == key2) {
 				uint64_t *p3 = (uint64_t *)g_iris.tables[i].kva;
-				p3[idx3] = 0;
-				iris_cache_clean_inval(&p3[idx3], sizeof(uint64_t));
+				for (uint32_t j = 0; j < n; j++) {
+					p3[idx3_start + j] = 0;
+				}
+				iris_cache_clean_inval(&p3[idx3_start], (size_t)n * sizeof(uint64_t));
 				break;
 			}
 		}
+		off += n << 12;
 	}
 	return iris_smmu_tlb_sync();
 }
@@ -458,11 +470,15 @@ iris_smmu_unmap_range(uint32_t iova, uint32_t size)
 bool
 iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, bool cached)
 {
-	uint32_t aligned = (size + (uint32_t)PAGE_MASK) & ~(uint32_t)PAGE_MASK;
 	vm_offset_t kva = 0;
 
 	memset(buf, 0, sizeof(*buf));
-	if (aligned == 0 || kmem_alloc(kernel_map, &kva, aligned, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	if (size == 0 || size > UINT32_MAX - (uint32_t)PAGE_MASK) {
+		return false;
+	}
+	uint32_t aligned = (size + (uint32_t)PAGE_MASK) & ~(uint32_t)PAGE_MASK;
+	if (aligned == 0 || (iova & 0xfffu) != 0 || aligned > UINT32_MAX - iova ||
+	    kmem_alloc(kernel_map, &kva, aligned, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
 		return false;
 	}
@@ -472,17 +488,65 @@ iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, bool 
 	buf->size = aligned;
 
 	uint64_t attrs = cached ? IRIS_PTE_NORMAL_WB : IRIS_PTE_NORMAL_NC;
-	for (uint32_t off = 0; off < aligned; off += 4096u) {
-		uint64_t pa = kvtophys(kva + off);
-		if (!iris_smmu_map_page(iova + off, pa, attrs)) {
-			if (iris_smmu_unmap_range(iova, off)) {
-				kmem_free(kernel_map, kva, aligned);
-				memset(buf, 0, sizeof(*buf));
-			}
-			return false;
-		}
+	uint64_t root_pa = 0;
+	vm_offset_t l1 = iris_smmu_get_table(0, 0, &root_pa);
+	if (l1 == 0) {
+		kmem_free(kernel_map, kva, aligned);
+		memset(buf, 0, sizeof(*buf));
+		return false;
 	}
-	return iris_smmu_tlb_sync();
+	uint64_t *p1 = (uint64_t *)l1;
+	uint32_t off = 0u;
+	while (off < aligned) {
+		uint32_t va = iova + off;
+		uint32_t idx1 = (va >> 30) & 0x1ffu;
+		uint32_t idx2 = (va >> 21) & 0x1ffu;
+		uint32_t idx3_start = (va >> 12) & 0x1ffu;
+		uint32_t max_in_l3 = 512u - idx3_start;
+		uint32_t rem_pages = (aligned - off) >> 12;
+		uint32_t n = rem_pages < max_in_l3 ? rem_pages : max_in_l3;
+
+		uint64_t l2_pa = 0, l3_pa = 0;
+		vm_offset_t l2 = iris_smmu_get_table(1, idx1, &l2_pa);
+		vm_offset_t l3 = iris_smmu_get_table(2, (idx1 << 9) | idx2, &l3_pa);
+		if (l2 == 0 || l3 == 0) {
+			goto fail_unmap;
+		}
+		uint64_t *p2 = (uint64_t *)l2;
+		uint64_t *p3 = (uint64_t *)l3;
+		if (p1[idx1] == 0) {
+			p1[idx1] = (l2_pa & IRIS_PTE_ADDR_MASK) | IRIS_PTE_TABLE;
+			iris_cache_clean_inval(&p1[idx1], sizeof(uint64_t));
+		}
+		if (p2[idx2] == 0) {
+			p2[idx2] = (l3_pa & IRIS_PTE_ADDR_MASK) | IRIS_PTE_TABLE;
+			iris_cache_clean_inval(&p2[idx2], sizeof(uint64_t));
+		}
+		for (uint32_t j = 0; j < n; j++) {
+			uint64_t pa = kvtophys(kva + off + (j << 12));
+			if (pa == 0 || (pa & 0xfffULL) != 0 || (pa & ~IRIS_PTE_ADDR_MASK) != 0) {
+				if (j > 0u) {
+					iris_cache_clean_inval(&p3[idx3_start], (size_t)j * sizeof(uint64_t));
+				}
+				off += j << 12;
+				goto fail_unmap;
+			}
+			p3[idx3_start + j] = (pa & IRIS_PTE_ADDR_MASK) | attrs;
+		}
+		iris_cache_clean_inval(&p3[idx3_start], (size_t)n * sizeof(uint64_t));
+		off += n << 12;
+	}
+	if (!iris_smmu_tlb_sync()) {
+		goto fail_unmap;
+	}
+	return true;
+
+fail_unmap:
+	if (off == 0u || iris_smmu_unmap_range(iova, off)) {
+		kmem_free(kernel_map, kva, aligned);
+		memset(buf, 0, sizeof(*buf));
+	}
+	return false;
 }
 
 bool

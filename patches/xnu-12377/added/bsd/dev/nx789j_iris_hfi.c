@@ -804,7 +804,7 @@ iris_dec_start_output(struct iris_session *s)
 	iris_say("dec psc ok sid=%u codec=%u coded=%ux%u disp=%ux%u 10bit=%u min=%u y=%ux%u\n",
 	    s->wire_session_id, s->codec_type, coded_w, coded_h, s->width, s->height,
 	    s->is_10bit ? 1u : 0u, count, s->y_stride, s->y_scanlines);
-	if (s->is_10bit && s->width >= 3840u &&
+	if (iris_is_4k_p010(s->width, s->height, s->is_10bit) &&
 	    g_iris.target_mc0_bw_kbps < (uint32_t)IRIS_BCM_MC0_BW_HIGH_KBPS) {
 		g_iris.target_mc0_bw_kbps = (uint32_t)IRIS_BCM_MC0_BW_HIGH_KBPS;
 		iris_hw_set_rpmh_active(true);
@@ -892,7 +892,9 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 		if (hb->type == HFI_BUFFER_BITSTREAM) {
 			if (pkt->port != HFI_PORT_BITSTREAM || hb->index >= s->bs_count ||
 			    s->enc_bs_state[hb->index] != IRIS_BUF_QUEUED ||
-			    hb->base_address != s->enc_bs[hb->index].iova) {
+			    hb->base_address != s->enc_bs[hb->index].iova ||
+			    hb->data_offset > s->enc_bs[hb->index].size ||
+			    hb->data_size > s->enc_bs[hb->index].size - hb->data_offset) {
 				return EIO;
 			}
 			struct hfi_buffer ret_hb = *hb;
@@ -950,7 +952,8 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 		uint32_t row_bytes = s->width * (s->is_10bit ? 2u : 1u);
 		uint32_t needed = s->y_stride * s->y_scanlines +
 		    s->uv_stride * (s->height / 2u - 1u) + row_bytes;
-		if (!data_corrupt && returned.data_size != 0 && returned.data_size < needed) {
+		if (!data_corrupt && returned.data_size != 0 &&
+		    (returned.data_size < needed || returned.data_size > s->raw[hb->index].size)) {
 			return EIO;
 		}
 		if ((returned.flags & HFI_BUF_FW_FLAG_PSC_LAST) != 0) return EOPNOTSUPP;
@@ -1239,7 +1242,7 @@ iris_copy_decoded_nv12(struct iris_session *s, uint32_t raw_idx, struct iris_dec
 	iris_cache_clean_inval((const void *)rb->kva, rb->size);
 	uint32_t copy_w = s->width * (s->is_10bit ? 2u : 1u);
 	uint32_t dst_stride = req->out_stride ? req->out_stride : s->y_stride;
-	if (dst_stride < copy_w) return EINVAL;
+	if (!iris_stride_valid(dst_stride, s->width, s->is_10bit)) return EINVAL;
 	const uint8_t *src_y = (const uint8_t *)rb->kva;
 	const uint8_t *src_uv = src_y + (size_t)s->y_stride * s->y_scanlines;
 	uint32_t uv_rows = (s->height + 1u) / 2u;
@@ -1377,19 +1380,23 @@ iris_dec_finish_drain(struct iris_session *s)
 static int
 iris_dec_collect_output(struct iris_session *s, struct iris_decode_frame *req, bool drain, bool poll)
 {
-	uint32_t loops = poll ? 4u : 1200u;
+	uint32_t loops = poll ? 4u : iris_4k_p010_timeout_loops(1200u, s->width, s->height, s->is_10bit);
+	uint64_t t0 = iris_now_us();
 	for (uint32_t i = 0; i < loops; i++) {
 		int received = iris_receive(s, NULL);
 		if (received < 0) return -received;
 		int out = (drain || poll || !s->input_queued) ? iris_dec_take_output(s, req) : 0;
 		if (out < 0) return -out;
 		if (out > 0 && req != NULL) return 0;
-		if (drain && s->drain_ack && s->drain_last && !s->input_queued) {
+		if (drain && !iris_dec_has_ready_output(s) &&
+		    s->drain_ack && s->drain_last && !s->input_queued) {
 			int err = iris_dec_finish_drain(s);
 			if (err != 0) s->error = err;
 			return err;
 		}
-		if (!drain && !poll && !s->input_queued && i > 24u && received == 0) {
+		uint64_t now = iris_now_us();
+		uint64_t elapsed_us = (now >= t0) ? (now - t0) : 0ULL;
+		if (!drain && !poll && !s->input_queued && elapsed_us >= 6000ULL && received == 0) {
 			if (req != NULL) req->flags = IRIS_FRAME_NEED_MORE;
 			return 0;
 		}
@@ -1411,6 +1418,13 @@ iris_hfi_decode_frame(struct iris_session *s, struct iris_decode_frame *req)
 	if (s->error != 0) return s->error;
 	if (s->closing || s->domain != IRIS_DOMAIN_DECODER ||
 	    (s->started_ports & (1u << HFI_PORT_BITSTREAM)) == 0) return EINVAL;
+	if (req->out_stride != 0u) {
+		if (req->out_stride > IRIS_MAX_USER_STRIDE ||
+		    ((s->started_ports & (1u << HFI_PORT_RAW)) != 0 &&
+		     !iris_stride_valid(req->out_stride, s->width, s->is_10bit))) {
+			return EINVAL;
+		}
+	}
 	uint64_t t0 = iris_now_us();
 	if (drain) {
 		int err = iris_dec_begin_drain(s);

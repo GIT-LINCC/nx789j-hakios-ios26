@@ -317,7 +317,7 @@ iris_annexb_is_keyframe(uint32_t codec_type, const uint8_t *data, uint32_t len)
 	return false;
 }
 
-#ifndef NX789J_IRIS_HOST_TEST
+#if !defined(NX789J_IRIS_HOST_TEST) || defined(NX789J_IRIS_HOST_TEST_ENC)
 
 static int
 iris_enc_alloc_buffers(struct iris_session *s)
@@ -662,7 +662,8 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 		}
 		uint32_t row_bytes = s->is_10bit ? (s->width * 2u) : s->width;
 		if (req->in_user_y == 0 || req->in_user_uv == 0 ||
-		    req->in_y_stride < row_bytes || req->in_uv_stride < row_bytes) {
+		    !iris_stride_valid(req->in_y_stride, s->width, s->is_10bit) ||
+		    !iris_stride_valid(req->in_uv_stride, s->width, s->is_10bit)) {
 			return EINVAL;
 		}
 
@@ -759,8 +760,8 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 		s->enc_submitted++;
 	}
 
-	/* Collect encoded bitstream output. */
-	uint32_t max_loops = poll ? 8u : 2000u; /* up to 400 ms */
+	/* Collect encoded bitstream output (extended budget for 4K 10-bit P010 ~25 MB frames). */
+	uint32_t max_loops = poll ? 8u : iris_4k_p010_timeout_loops(2000u, s->width, s->height, s->is_10bit);
 	for (uint32_t i = 0; i < max_loops; i++) {
 		int received = iris_receive(s, NULL);
 		if (received < 0) {
@@ -875,4 +876,4 @@ iris_hfi_enc_set_runtime_params(struct iris_session *s, const struct iris_enc_ru
 	return 0;
 }
 
-#endif /* !NX789J_IRIS_HOST_TEST */
+#endif /* !NX789J_IRIS_HOST_TEST || NX789J_IRIS_HOST_TEST_ENC */

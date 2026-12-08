@@ -64,8 +64,14 @@
 
 #define IRIS_VT_ENC_PENDING_MAX         16u
 #define IRIS_VT_ENC_BITSTREAM_CAP       (4u * 1024u * 1024u)
+#define IRIS_VT_ENC_MAX_PLANE_STRIDE    65536u
 #define IRIS_VT_ENC_PS_MAX              8u
 #define IRIS_VT_ENC_PS_BUF_CAP          4096u
+#ifdef IRIS_VT_HOST_TEST
+#define IRIS_ENC_PB_ALIGN_KEY           CFSTR("BytesPerRowAlignment")
+#else
+#define IRIS_ENC_PB_ALIGN_KEY           kCVPixelBufferBytesPerRowAlignmentKey
+#endif
 
 #ifndef IRIS_VT_HOST_TEST
 typedef struct OpaqueVTEncoderSession *VTEncoderSessionRef;
@@ -1781,21 +1787,29 @@ iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
 
 	int32_t w = dimensions.width;
 	int32_t h = dimensions.height;
+	int32_t align_val = 128; /* Exact Iris row-stride match for 720p/1080p/4K/portrait NV12 & P010 */
 	CFNumberRef cf_w = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w);
 	CFNumberRef cf_h = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &h);
+	CFNumberRef cf_align = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &align_val);
 	CFDictionaryRef iosurf_props = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	OSStatus st = memFullErr;
 	if (fmt_arr != NULL && cf_w != NULL && cf_h != NULL) {
-		const void *pkeys[4] = {
-			kCVPixelBufferPixelFormatTypeKey,
-			kCVPixelBufferWidthKey,
-			kCVPixelBufferHeightKey,
-			kCVPixelBufferIOSurfacePropertiesKey,
-		};
-		const void *pvals[4] = { fmt_arr, cf_w, cf_h, iosurf_props };
-		CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals,
-		    iosurf_props != NULL ? 4 : 3,
+		const void *pkeys[5];
+		const void *pvals[5];
+		CFIndex nkeys = 0;
+		pkeys[nkeys] = kCVPixelBufferPixelFormatTypeKey; pvals[nkeys++] = fmt_arr;
+		pkeys[nkeys] = kCVPixelBufferWidthKey;           pvals[nkeys++] = cf_w;
+		pkeys[nkeys] = kCVPixelBufferHeightKey;          pvals[nkeys++] = cf_h;
+		if (cf_align != NULL) {
+			pkeys[nkeys] = IRIS_ENC_PB_ALIGN_KEY;
+			pvals[nkeys++] = cf_align;
+		}
+		if (iosurf_props != NULL) {
+			pkeys[nkeys] = kCVPixelBufferIOSurfacePropertiesKey;
+			pvals[nkeys++] = iosurf_props;
+		}
+		CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals, nkeys,
 		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 		if (pb_attrs != NULL) {
 			st = VTEncoderSessionSetPixelBufferAttributes(session, pb_attrs);
@@ -1803,6 +1817,7 @@ iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
 		}
 	}
 	if (iosurf_props) CFRelease(iosurf_props);
+	if (cf_align) CFRelease(cf_align);
 	if (cf_w) CFRelease(cf_w);
 	if (cf_h) CFRelease(cf_h);
 	if (fmt_arr) CFRelease(fmt_arr);
@@ -2079,7 +2094,18 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 	size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0);
 	size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 1);
 	size_t min_stride = is_p010_10 ? (size_t)enc->width * 2u : (size_t)enc->width;
-	if (y_ptr == NULL || uv_ptr == NULL || y_stride < min_stride || uv_stride < min_stride) {
+	bool planes_ok = true;
+#ifndef IRIS_VT_HOST_TEST
+	if (CVPixelBufferGetPlaneCount(image_buffer) < 2u ||
+	    CVPixelBufferGetHeightOfPlane(image_buffer, 0) < (size_t)enc->height ||
+	    CVPixelBufferGetHeightOfPlane(image_buffer, 1) < (size_t)((enc->height + 1u) / 2u)) {
+		planes_ok = false;
+	}
+#endif
+	if (!planes_ok || y_ptr == NULL || uv_ptr == NULL || y_ptr == uv_ptr ||
+	    y_stride < min_stride || uv_stride < min_stride ||
+	    y_stride > IRIS_VT_ENC_MAX_PLANE_STRIDE || uv_stride > IRIS_VT_ENC_MAX_PLANE_STRIDE ||
+	    (is_p010_10 && ((y_stride & 1u) != 0u || (uv_stride & 1u) != 0u))) {
 		CVPixelBufferUnlockBaseAddress(image_buffer, kCVPixelBufferLock_ReadOnly);
 		status = paramErr;
 		goto failed_emit;
@@ -2145,8 +2171,8 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 	} else if (info_flags_out != NULL) {
 		*info_flags_out |= kVTEncodeInfo_Asynchronous;
 	}
-	/* Poll any extra ready bitstream packet (e.g. if HW flushed multiple) */
-	for (uint32_t p = 0; p < 4u && status == noErr && !enc->invalidated &&
+	/* Poll any extra ready bitstream packets (e.g. 4K60 P010 bursts when HW flushed multiple) */
+	for (uint32_t p = 0; p < 8u && status == noErr && !enc->invalidated &&
 	    enc->hw_opened && enc->fd >= 0 && enc->session_id != 0 && iris_enc_pending_any(enc); p++) {
 		struct iris_encode_frame pf_req;
 		memset(&pf_req, 0, sizeof(pf_req));
@@ -2155,6 +2181,12 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 		pf_req.out_user_addr = (uint64_t)(uintptr_t)enc->annexb_buf;
 		pf_req.out_capacity = (uint32_t)enc->buf_cap;
 		if (iris_enc_sys_ioctl(enc->fd, IRIS_IOC_ENCODE_FRAME, &pf_req) != 0) {
+			int poll_err = errno;
+			if (iris_enc_errno_is_terminal(poll_err)) {
+				status = kVTVideoEncoderMalfunctionErr;
+				iris_enc_pending_abort_all(enc, status);
+				iris_enc_close_hw_locked(enc);
+			}
 			break;
 		}
 		if ((pf_req.flags & IRIS_ENC_OUT_ENCODED) != 0 && pf_req.out_len > 0) {

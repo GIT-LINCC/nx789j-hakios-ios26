@@ -197,10 +197,13 @@ def parse_run_log(text: str, com6_text: str = "") -> Dict[str, Any]:
         if im:
             body = im.group(3)
             kv = parse_kv_ints(body)
+            dim_m = re.search(r"\b(\d+)x(\d+)\b", body)
             avg_m = re.search(r"avg=([0-9.]+)\s*ms/f", body)
             ioctl_cases.append({
                 "status": im.group(1),
                 "label": im.group(2),
+                "width": int(dim_m.group(1)) if dim_m else 0,
+                "height": int(dim_m.group(2)) if dim_m else 0,
                 "enc": kv.get("enc", 0),
                 "dec": kv.get("dec", 0),
                 "avg_ms": float(avg_m.group(1)) if avg_m else 0.0,
@@ -212,6 +215,7 @@ def parse_run_log(text: str, com6_text: str = "") -> Dict[str, Any]:
         if vm:
             body = vm.group(3)
             kv = parse_kv_ints(body)
+            dim_m = re.search(r"\b(\d+)x(\d+)\b", body)
             fmt_m = re.search(r"fmt=0x([0-9a-fA-F]+)", body)
             id_m = re.search(r"id=([^\s]+)", body)
             avg_m = re.search(r"avg=([0-9.]+)\s*ms/f", body)
@@ -219,6 +223,8 @@ def parse_run_log(text: str, com6_text: str = "") -> Dict[str, Any]:
             vt_cases.append({
                 "status": vm.group(1),
                 "label": vm.group(2),
+                "width": int(dim_m.group(1)) if dim_m else 0,
+                "height": int(dim_m.group(2)) if dim_m else 0,
                 "fmt_hex": fmt_m.group(1).lower() if fmt_m else "",
                 "hw": kv.get("hw", -1),
                 "hdr_ok": kv.get("hdr_ok", 1),
@@ -292,6 +298,7 @@ def evaluate_parsed(
     name: str = "run",
     require_vt: bool = False,
     require_hdr: bool = False,
+    require_p010_4k: bool = False,
     require_reclaim: bool = False,
     allow_idle_only: bool = False,
 ) -> Dict[str, Any]:
@@ -387,8 +394,25 @@ def evaluate_parsed(
         add_check("vt_cases_all_pass", len(status_fail) == 0, f"failed={status_fail}")
         if require_hdr:
             add_check("vt_hdr_coverage_present", len(p010_cases) > 0, f"hdr_cases={len(p010_cases)}")
-    elif require_vt:
+        if require_p010_4k:
+            p010_4k_ok = [
+                c for c in vt_cases
+                if c["status"] == "PASS"
+                and (c["width"] * c["height"]) >= (3840 * 2160)
+                and c["fmt_hex"] in ("78343230", "78663230")
+                and c["hw"] == 1 and c["hdr_ok"] == 1
+                and c["pts_err"] == 0 and c["dts_err"] == 0 and c["flat"] == 0
+                and c["out_frames"] > 0
+            ]
+            add_check(
+                "vt_p010_4k_coverage_present",
+                len(p010_4k_ok) > 0,
+                f"p010_4k_cases={[c['label'] for c in p010_4k_ok]}",
+            )
+    elif require_vt or require_p010_4k:
         add_check("vt_cases_all_pass", False, "no [vt ...] results recorded")
+        if require_p010_4k:
+            add_check("vt_p010_4k_coverage_present", False, "no 4K 10-bit P010 [vt ...] cases recorded")
 
     # 7. Abnormal exit crash-reclaim check
     rc_cases = parsed["reclaim_cases"]
@@ -467,12 +491,13 @@ PASS [reclaim crash-exit]: child_rc=0 active=0 rpmh_active=0 dma_live=0 last_err
         "expect_pass": True,
         "require_vt": True,
         "require_hdr": True,
+        "require_p010_4k": True,
         "require_reclaim": False,
         "log": """=== SM8750 Iris VPU v3.5 System-Wide Hardware Video Decoder Verification ===
-  [before] hw.nx789j_iris_diag: fw=1 hw=0 active=0 enc_sess=0 enc_frames=100 enc_avg_us=1800 enc_max_us=4200 dec_sess=0 dec_frames=100 last_err=0 dec_avg_us=1600 dec_max_us=3900 rpmh_active=0 dma_live=0
+  [before] hw.nx789j_iris_diag: fw=1 hw=0 active=0 enc_sess=0 enc_frames=100 enc_avg_us=1800 enc_max_us=4200 dec_sess=0 dec_frames=100 last_err=0 dec_avg_us=1600 dec_max_us=3900 rpmh_active=0 dma_live=0 mc0_kbps=0 bringup_us=115012 rpmh_drops=2 reaped=0 cmdq_bp=0
 PASS [autoload]: VTIsHardwareDecodeSupported(avc1=1 hvc1=1) union(H8=1 AV1SW_stat=1/128400B AV1SW_dir=1)
 PASS [vt HEVC-4K-P010-HLG]: 3840x2160 fmt=0x78343230 hw=1 hdr_ok=1 pts_err=0 dts_err=0 id=com.redwood.videotoolbox.videodecoder.iris.hevc in=60 out=60 err=0 drop=0 flat=0 avg=6.10 ms/f (163.9 fps) hash=9988776655443322
-  [after] hw.nx789j_iris_diag: fw=1 hw=0 active=0 enc_sess=0 enc_frames=160 enc_avg_us=2510 enc_max_us=6800 dec_sess=0 dec_frames=160 last_err=0 dec_avg_us=2210 dec_max_us=6100 rpmh_active=0 dma_live=0
+  [after] hw.nx789j_iris_diag: fw=1 hw=0 active=0 enc_sess=0 enc_frames=160 enc_avg_us=2510 enc_max_us=6800 dec_sess=0 dec_frames=160 last_err=0 dec_avg_us=2210 dec_max_us=6100 rpmh_active=0 dma_live=0 mc0_kbps=0 bringup_us=115012 rpmh_drops=3 reaped=0 cmdq_bp=0
 === RESULT: ALL_PASS (fails=0) ===
 """,
     },
@@ -779,6 +804,7 @@ def run_offline_fixtures(choice: str) -> Tuple[int, Dict[str, Any]]:
             name=name,
             require_vt=bool(fx.get("require_vt", False)),
             require_hdr=bool(fx.get("require_hdr", False)),
+            require_p010_4k=bool(fx.get("require_p010_4k", False)),
             require_reclaim=bool(fx.get("require_reclaim", False)),
         )
         expect_pass = bool(fx["expect_pass"])
@@ -861,6 +887,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--com6-log", metavar="PATH", help="Optional COM6 kernel serial log to scan for Iris faults")
     ap.add_argument("--require-vt", action="store_true", help="Require [vt ...] codec results")
     ap.add_argument("--require-hdr", action="store_true", help="Require HDR10/HLG P010 coverage")
+    ap.add_argument("--require-p010-4k", action="store_true", help="Require 4K 10-bit P010 HDR10/HLG coverage")
     ap.add_argument("--require-reclaim", action="store_true", help="Require abnormal-exit reclaim check")
     ap.add_argument("--json", nargs="?", const="-", metavar="PATH", help="Emit JSON summary to stdout or PATH")
     ap.add_argument("--report-md", metavar="PATH", help="Write pure-LF Markdown report")
@@ -889,6 +916,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     name=rname,
                     require_vt=args.require_vt,
                     require_hdr=args.require_hdr,
+                    require_p010_4k=args.require_p010_4k,
                     require_reclaim=args.require_reclaim,
                 )
             )
@@ -905,10 +933,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif args.live or args.com7 is not None:
         port_arg = None if args.com7 in (None, "", "AUTO") else args.com7
         if args.run_selftest:
+            cmd = "/redwood/bin/iris_dec_test --p010-4k" if args.require_p010_4k else "/redwood/bin/iris_dec_test"
             rc, out = run_com7_readonly_cmd(
-                "/redwood/bin/iris_dec_test",
+                cmd,
                 retries=args.com7_retries,
-                timeout_s=90,
+                timeout_s=120 if args.require_p010_4k else 90,
                 port=port_arg,
                 hot_py=args.hot_py,
             )
@@ -925,7 +954,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             name="live-com7",
             require_vt=args.require_vt or args.run_selftest,
             require_hdr=args.require_hdr or args.run_selftest,
-            require_reclaim=args.require_reclaim or args.run_selftest,
+            require_p010_4k=args.require_p010_4k,
+            require_reclaim=args.require_reclaim or (args.run_selftest and not args.require_p010_4k),
             allow_idle_only=not args.run_selftest,
         )
         if rc != 0:
@@ -957,8 +987,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             name=rname,
             require_vt=args.require_vt,
             require_hdr=args.require_hdr,
+            require_p010_4k=args.require_p010_4k,
             require_reclaim=args.require_reclaim,
-            allow_idle_only=not (args.require_vt or args.require_hdr or args.require_reclaim),
+            allow_idle_only=not (args.require_vt or args.require_hdr or args.require_p010_4k or args.require_reclaim),
         )
         report = {
             "schema_version": SCHEMA_VERSION,

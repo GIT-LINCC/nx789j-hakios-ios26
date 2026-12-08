@@ -375,7 +375,7 @@ typedef uintptr_t vm_offset_t;
 #define IRIS_MAX_WIDTH                   4096u
 #define IRIS_MAX_HEIGHT                  4096u
 #define IRIS_MIN_DIM                     64u
-#define IRIS_SMMU_MAX_TABLES             1024u
+#define IRIS_SMMU_MAX_TABLES             2048u
 
 struct hfi_queue_table_header {
 	uint32_t version;
@@ -531,6 +531,39 @@ struct iris_session {
 #define IRIS_BCM_MC0_BW_HIGH_KBPS       3200000ULL
 #define IRIS_CMDQ_BP_MAX_RETRIES        40u
 #define IRIS_SESSION_CLOSE_MAX_RETRIES  2u
+#define IRIS_MAX_USER_STRIDE            65536u
+
+static inline bool
+iris_is_4k_p010(uint32_t width, uint32_t height, bool is_10bit)
+{
+	return is_10bit && ((uint64_t)width * (uint64_t)height >= 3840ULL * 2160ULL);
+}
+
+static inline bool
+iris_stride_valid(uint32_t stride, uint32_t width, bool is_10bit)
+{
+	if (width == 0u || width > IRIS_MAX_WIDTH) {
+		return false;
+	}
+	uint32_t min_bytes = is_10bit ? (width * 2u) : width;
+	if (stride < min_bytes || stride > IRIS_MAX_USER_STRIDE) {
+		return false;
+	}
+	if (is_10bit && (stride & 1u) != 0u) {
+		return false;
+	}
+	return true;
+}
+
+static inline uint32_t
+iris_4k_p010_timeout_loops(uint32_t base_loops, uint32_t width, uint32_t height, bool is_10bit)
+{
+	if (iris_is_4k_p010(width, height, is_10bit)) {
+		uint64_t scaled = ((uint64_t)base_loops * 3ULL) / 2ULL;
+		return scaled > UINT32_MAX ? UINT32_MAX : (uint32_t)scaled;
+	}
+	return base_loops;
+}
 
 static inline uint64_t
 iris_session_eff_px_per_sec(uint32_t width, uint32_t height, uint32_t fps, bool is_10bit)

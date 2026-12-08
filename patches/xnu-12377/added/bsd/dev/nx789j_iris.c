@@ -122,7 +122,7 @@ iris_calc_active_mc0_bw_kbps_locked(void)
 		}
 		uint32_t fps = (s->domain == IRIS_DOMAIN_ENCODER) ?
 		    (s->enc_fps ? s->enc_fps : 30u) :
-		    ((s->width >= 3840u && s->is_10bit) ? 60u : 30u);
+		    (iris_is_4k_p010(s->width, s->height, s->is_10bit) ? 60u : 30u);
 		total_eff_px += iris_session_eff_px_per_sec(s->width, s->height, fps, s->is_10bit);
 		active++;
 	}

@@ -16,7 +16,8 @@
  *   /redwood/bin/iris_dec_test --p010        # 1080p 10-bit P010 HDR10 PQ ioctl + VT only
  *   /redwood/bin/iris_dec_test --hlg         # 1080p 10-bit P010 BT.2020 HLG ioctl + VT only
  *   /redwood/bin/iris_dec_test --4k          # 4K (3840x2160) HEVC ioctl + VT only
- *   /redwood/bin/iris_dec_test --p010-4k     # 4K 10-bit P010 HDR10 PQ stress test
+ *   /redwood/bin/iris_dec_test --p010-4k     # 4K 10-bit P010 HDR10 PQ + BT.2020 HLG stress test
+ *   /redwood/bin/iris_dec_test --hlg-4k      # 4K 10-bit P010 BT.2020 HLG ioctl + VT only
  *   /redwood/bin/iris_dec_test --reclaim     # abnormal exit (fork + _exit) dma_live=0/rpmh_active=0 reclaim check
  *   /redwood/bin/iris_dec_test --software    # force software VT decoder baseline comparison
  *   /redwood/bin/iris_dec_test --direct      # allow fallback dlopen(/redwood/lib/libredwood-vt.dylib)
@@ -89,6 +90,8 @@ struct iris_diag_snap {
 	int32_t  last_err;
 	uint32_t rpmh_active;
 	uint32_t dma_live;
+	uint32_t mc0_kbps;
+	bool     has_mc0_kbps;
 	char     raw[384];
 };
 
@@ -145,6 +148,10 @@ read_iris_diag(struct iris_diag_snap *snap)
 	(void)parse_diag_i32(snap->raw, "last_err=", &snap->last_err);
 	if (parse_diag_u64(snap->raw, "rpmh_active=", &v)) snap->rpmh_active = (uint32_t)v;
 	if (parse_diag_u64(snap->raw, "dma_live=", &v)) snap->dma_live = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "mc0_kbps=", &v)) {
+		snap->mc0_kbps = (uint32_t)v;
+		snap->has_mc0_kbps = true;
+	}
 	snap->valid = true;
 	return true;
 }
@@ -347,7 +354,8 @@ run_ioctl_roundtrip(int fd, const char *label, uint32_t codec, uint32_t w, uint3
 	esp.height = h;
 	esp.domain = IRIS_DOMAIN_ENCODER;
 	esp.fps = 30u;
-	esp.bitrate_bps = (w >= 3840u) ? 28000000u : (w >= 1920u ? 10000000u : 4000000u);
+	esp.bitrate_bps = (w >= 3840u) ? (is_10bit ? 40000000u : 28000000u) :
+	    (w >= 1920u ? (is_10bit ? 17500000u : 10000000u) : 4000000u);
 	esp.gop_frames = 30u;
 	esp.rc_mode = IRIS_RC_MODE_VBR;
 	if (is_10bit) {
@@ -564,8 +572,8 @@ run_ioctl_roundtrip(int fd, const char *label, uint32_t codec, uint32_t w, uint3
 	(void)ioctl(fd, IRIS_IOC_CLOSE_SESSION, &esid);
 	free(in_y); free(in_uv); free(out_y); free(out_uv); free(bs);
 
-	if (!ok || encoded == 0 || decoded == 0) {
-		printf("FAIL [ioctl %s]: enc=%u dec=%u\n", label, encoded, decoded);
+	if (!ok || encoded != nframes || decoded != nframes) {
+		printf("FAIL [ioctl %s]: enc=%u/%u dec=%u/%u\n", label, encoded, nframes, decoded, nframes);
 		return 1;
 	}
 	printf("PASS [ioctl %s]: %ux%u %s enc=%u dec=%u avg=%.2f ms/f hash=%016" PRIx64 "\n",
@@ -760,7 +768,10 @@ vt_dec_cb(void *refcon, void *src_refcon, OSStatus status, VTDecodeInfoFlags fla
 			const uint8_t *uv = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
 			size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
 			size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-			if (y != NULL && uv != NULL && c->last_w > 0 && c->last_h > 0) {
+			size_t min_row = p010 ? (c->last_w * 2u) : c->last_w;
+			bool stride_ok = (ys >= min_row && uvs >= min_row &&
+			    (!p010 || ((ys & 1u) == 0u && (uvs & 1u) == 0u)));
+			if (y != NULL && uv != NULL && y != uv && c->last_w > 0 && c->last_h > 0 && stride_ok) {
 				if (p010) {
 					uint16_t lo = 0xffffu, hi = 0u;
 					c->last_hash = hash_p010_planes((const uint16_t *)y, ys,
@@ -817,6 +828,20 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 		VTSessionSetProperty(enc, kVTCompressionPropertyKey_ProfileLevel, CFSTR("HEVC_Main10_AutoLevel"));
 		VTSessionSetProperty(enc, kVTCompressionPropertyKey_ColorPrimaries, CFSTR("ITU_R_2020"));
 		VTSessionSetProperty(enc, kVTCompressionPropertyKey_YCbCrMatrix, CFSTR("ITU_R_2020"));
+		if ((uint64_t)w * (uint64_t)h >= (3840ULL * 2160ULL)) {
+			int32_t br4k10 = 40000000;
+			int32_t fps30 = 30;
+			CFNumberRef cf_br = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &br4k10);
+			CFNumberRef cf_fps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps30);
+			if (cf_br != NULL) {
+				VTSessionSetProperty(enc, kVTCompressionPropertyKey_AverageBitRate, cf_br);
+				CFRelease(cf_br);
+			}
+			if (cf_fps != NULL) {
+				VTSessionSetProperty(enc, kVTCompressionPropertyKey_ExpectedFrameRate, cf_fps);
+				CFRelease(cf_fps);
+			}
+		}
 		if (hdr_mode == IRIS_TEST_BT2020_HLG) {
 			VTSessionSetProperty(enc, kVTCompressionPropertyKey_TransferFunction, CFSTR("ITU_R_2100_HLG"));
 		} else {
@@ -840,12 +865,23 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 	 * kVTParameterErr (-12902) before invoking the codec plugin if IOSurface or
 	 * CVImageBufferTransferFunction is absent on the input CVPixelBuffer.
 	 */
+	int32_t align_bytes = is_10bit ? 256 : 128;
+	CFNumberRef cf_align = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &align_bytes);
 	CFDictionaryRef iosurf_empty = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	const void *pb_k[1] = { kCVPixelBufferIOSurfacePropertiesKey };
-	const void *pb_v[1] = { iosurf_empty };
-	CFDictionaryRef pb_attrs = (iosurf_empty != NULL) ?
-	    CFDictionaryCreate(kCFAllocatorDefault, pb_k, pb_v, 1,
+	const void *pb_k[2];
+	const void *pb_v[2];
+	CFIndex pb_cnt = 0;
+	if (iosurf_empty != NULL) {
+		pb_k[pb_cnt] = kCVPixelBufferIOSurfacePropertiesKey;
+		pb_v[pb_cnt++] = iosurf_empty;
+	}
+	if (cf_align != NULL) {
+		pb_k[pb_cnt] = kCVPixelBufferBytesPerRowAlignmentKey;
+		pb_v[pb_cnt++] = cf_align;
+	}
+	CFDictionaryRef pb_attrs = (pb_cnt > 0) ?
+	    CFDictionaryCreate(kCFAllocatorDefault, pb_k, pb_v, pb_cnt,
 	        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
 
 	OSType in_fmt = is_10bit ? PIXFMT_P010_VIDEO : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
@@ -856,6 +892,7 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 			printf("FAIL [vt %s]: CVPixelBufferCreate(0x%08x) err=%d\n", label, (unsigned)in_fmt, (int)cvr);
 			if (pb_attrs != NULL) CFRelease(pb_attrs);
 			if (iosurf_empty != NULL) CFRelease(iosurf_empty);
+			if (cf_align != NULL) CFRelease(cf_align);
 			if (d_mdcv != NULL) CFRelease(d_mdcv);
 			if (d_clli != NULL) CFRelease(d_clli);
 			VTCompressionSessionInvalidate(enc);
@@ -920,6 +957,7 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 	}
 	if (pb_attrs != NULL) CFRelease(pb_attrs);
 	if (iosurf_empty != NULL) CFRelease(iosurf_empty);
+	if (cf_align != NULL) CFRelease(cf_align);
 	if (d_mdcv != NULL) CFRelease(d_mdcv);
 	if (d_clli != NULL) CFRelease(d_clli);
 	VTCompressionSessionCompleteFrames(enc, kCMTimeInvalid);
@@ -1068,11 +1106,11 @@ run_abnormal_reclaim_check(void)
 	struct iris_diag_snap snap;
 	bool diag_ok = read_iris_diag(&snap);
 	bool clean = child_ok && diag_ok && snap.active == 0u && snap.rpmh_active == 0u &&
-	    snap.dma_live == 0u && snap.last_err == 0;
-	printf("%s [reclaim crash-exit]: child_rc=%d active=%u rpmh_active=%u dma_live=%u last_err=%d\n",
+	    snap.dma_live == 0u && (!snap.has_mc0_kbps || snap.mc0_kbps == 0u) && snap.last_err == 0;
+	printf("%s [reclaim crash-exit]: child_rc=%d active=%u rpmh_active=%u dma_live=%u mc0_kbps=%u last_err=%d\n",
 	    clean ? "PASS" : "FAIL",
 	    WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1,
-	    snap.active, snap.rpmh_active, snap.dma_live, snap.last_err);
+	    snap.active, snap.rpmh_active, snap.dma_live, snap.mc0_kbps, snap.last_err);
 	return clean ? 0 : 1;
 }
 
@@ -1080,7 +1118,7 @@ int
 main(int argc, char **argv)
 {
 	bool do_autoload = true, do_ioctl = true, do_vt = true, do_reclaim = true;
-	bool do_720 = true, do_p010 = true, do_hlg = true, do_4k = true, do_p010_4k = false;
+	bool do_720 = true, do_p010 = true, do_hlg = true, do_4k = true, do_p010_4k = false, do_hlg_4k = false;
 	bool use_sw = false, allow_direct = false;
 
 	for (int i = 1; i < argc; i++) {
@@ -1097,7 +1135,11 @@ main(int argc, char **argv)
 		} else if (strcmp(argv[i], "--4k") == 0) {
 			do_720 = false; do_p010 = false; do_hlg = false; do_reclaim = false; do_4k = true;
 		} else if (strcmp(argv[i], "--p010-4k") == 0) {
-			do_720 = false; do_p010 = false; do_hlg = false; do_4k = false; do_reclaim = false; do_p010_4k = true;
+			do_720 = false; do_p010 = false; do_hlg = false; do_4k = false; do_reclaim = false;
+			do_p010_4k = true; do_hlg_4k = true;
+		} else if (strcmp(argv[i], "--hlg-4k") == 0) {
+			do_720 = false; do_p010 = false; do_hlg = false; do_4k = false; do_reclaim = false;
+			do_hlg_4k = true;
 		} else if (strcmp(argv[i], "--reclaim") == 0) {
 			do_autoload = false; do_ioctl = false; do_vt = false; do_reclaim = true;
 		} else if (strcmp(argv[i], "--software") == 0) {
@@ -1106,7 +1148,7 @@ main(int argc, char **argv)
 			allow_direct = true;
 		} else {
 			fprintf(stderr,
-			    "Usage: %s [--autoload | --ioctl | --vt | --p010 | --hlg | --4k | --p010-4k | --reclaim | --software | --direct]\n",
+			    "Usage: %s [--autoload | --ioctl | --vt | --p010 | --hlg | --4k | --p010-4k | --hlg-4k | --reclaim | --software | --direct]\n",
 			    argv[0]);
 			return 2;
 		}
@@ -1158,6 +1200,9 @@ main(int argc, char **argv)
 		if (do_p010_4k) {
 			fails += run_ioctl_roundtrip(fd, "HEVC-4K-P010", IRIS_CODEC_HEVC, 3840u, 2160u, 8u, IRIS_TEST_HDR10_PQ);
 		}
+		if (do_hlg_4k) {
+			fails += run_ioctl_roundtrip(fd, "HEVC-4K-HLG", IRIS_CODEC_HEVC, 3840u, 2160u, 8u, IRIS_TEST_BT2020_HLG);
+		}
 	}
 	close(fd);
 
@@ -1178,6 +1223,9 @@ main(int argc, char **argv)
 		if (do_p010_4k) {
 			fails += run_vt_roundtrip("HEVC-4K-P010", kCMVideoCodecType_HEVC, 3840u, 2160u, 8u, IRIS_TEST_HDR10_PQ, use_sw);
 		}
+		if (do_hlg_4k) {
+			fails += run_vt_roundtrip("HEVC-4K-HLG", kCMVideoCodecType_HEVC, 3840u, 2160u, 8u, IRIS_TEST_BT2020_HLG, use_sw);
+		}
 	}
 	if (do_reclaim) {
 		fails += run_abnormal_reclaim_check();
@@ -1186,9 +1234,11 @@ main(int argc, char **argv)
 	print_iris_diag("after", &diag_after);
 	if (diag_after.valid &&
 	    (diag_after.active != 0u || diag_after.rpmh_active != 0u ||
-	     diag_after.dma_live != 0u || diag_after.last_err != 0)) {
-		printf("FAIL [post-diag]: active=%u rpmh_active=%u dma_live=%u last_err=%d\n",
-		    diag_after.active, diag_after.rpmh_active, diag_after.dma_live, diag_after.last_err);
+	     diag_after.dma_live != 0u || (diag_after.has_mc0_kbps && diag_after.mc0_kbps != 0u) ||
+	     diag_after.last_err != 0)) {
+		printf("FAIL [post-diag]: active=%u rpmh_active=%u dma_live=%u mc0_kbps=%u last_err=%d\n",
+		    diag_after.active, diag_after.rpmh_active, diag_after.dma_live,
+		    diag_after.mc0_kbps, diag_after.last_err);
 		fails++;
 	}
 	printf("=== RESULT: %s (fails=%d) ===\n", fails == 0 ? "ALL_PASS" : "FAILED", fails);
