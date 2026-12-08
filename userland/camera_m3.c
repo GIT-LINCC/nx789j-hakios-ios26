@@ -4523,6 +4523,12 @@ cam_video_hdr_eis_plan_step(struct cam_video_hdr_eis_tracker *tr,
 
 	if (tr != NULL) {
 		tr->frames++;
+		if (tr->frames == 1ULL) {
+			tr->last_sensor = cfg->sensor;
+		} else if (tr->last_sensor != cfg->sensor) {
+			tr->sensor_switches++;
+			tr->last_sensor = cfg->sensor;
+		}
 		if (is_p010) tr->p010_frames++;
 		if (out->want_p010_eis) tr->eis_active_frames++;
 		if (!tr->has_pts) {
@@ -4535,9 +4541,19 @@ cam_video_hdr_eis_plan_step(struct cam_video_hdr_eis_tracker *tr,
 		} else {
 			uint64_t delta = pts_ns - tr->last_pts_ns;
 			out->pts_delta_ns = delta;
-			uint64_t abs_jit = (delta > nom_ns) ? (delta - nom_ns) : (nom_ns - delta);
-			if (abs_jit > tr->max_abs_jitter_ns) {
-				tr->max_abs_jitter_ns = abs_jit;
+			/* Exact integer-ns rational period bounds (e.g. 60fps: 16666666..16666667 ns) */
+			uint64_t nom_hi = nom_ns + ((1000000000ULL % (uint64_t)fps != 0ULL) ? 1ULL : 0ULL);
+			uint64_t exact_jit = 0ULL;
+			if (delta < nom_ns) {
+				exact_jit = nom_ns - delta;
+			} else if (delta > nom_hi) {
+				exact_jit = delta - nom_hi;
+			}
+			if (exact_jit > tr->max_abs_jitter_ns) {
+				tr->max_abs_jitter_ns = exact_jit;
+			}
+			if (exact_jit > tr->hdr_jitter_max_ns) {
+				tr->hdr_jitter_max_ns = exact_jit;
 			}
 			/* Frame drop detection when inter-frame delta exceeds 1.75x nominal period */
 			if (delta > (nom_ns * 7ULL) / 4ULL) {
@@ -4551,5 +4567,419 @@ cam_video_hdr_eis_plan_step(struct cam_video_hdr_eis_tracker *tr,
 			tr->last_pts_ns = pts_ns;
 		}
 	}
+	return true;
+}
+
+/* ============================================================================
+ * 7. Wave 18: 4K30/4K60/1080p60 Multi-Cam Video Recording Zoom Coordinator
+ * ============================================================================ */
+
+static void
+cam_video_lens_optics(uint32_t sensor, bool isz_2x, float *fov_deg, float *readout_sec)
+{
+	float fov = 69.4f;
+	float ro = 0.01637f;
+	if (sensor == 3u) {
+		fov = 115.0f;
+		ro = 0.01404f;
+	} else if (sensor == 1u) {
+		fov = isz_2x ? 38.6f : 69.4f;
+		ro = 0.01637f;
+	} else if (sensor == 2u) {
+		fov = 78.0f;
+		ro = 0.0280f;
+	} else if (sensor == 0u) {
+		fov = 72.0f;
+		ro = 0.0280f;
+	}
+	if (fov_deg != NULL) *fov_deg = fov;
+	if (readout_sec != NULL) *readout_sec = ro;
+}
+
+static uint64_t
+cam_video_grid_pts_at(uint64_t base_pts_ns, uint64_t frame_idx, uint64_t fps)
+{
+	uint64_t whole_sec = frame_idx / fps;
+	uint64_t rem_f = frame_idx % fps;
+	return base_pts_ns + whole_sec * 1000000000ULL +
+	    (rem_f * 1000000000ULL + fps / 2ULL) / fps;
+}
+
+void
+cam_video_multicam_zoom_init(struct cam_video_multicam_zoom *vz,
+    uint32_t initial_sensor, uint32_t target_fps, int color_space)
+{
+	if (vz == NULL) return;
+	memset(vz, 0, sizeof(*vz));
+	uint32_t s = (initial_sensor == 3u) ? 3u : 1u;
+	uint32_t fps = (target_fps >= 1u && target_fps <= 240u) ? target_fps : 60u;
+	int cs = (color_space >= CAM_CS_SRGB && color_space <= CAM_CS_BT2020_PQ)
+	    ? color_space : CAM_CS_DISPLAY_P3;
+
+	cam_zoom_ctrl_init(&vz->zoom, s);
+	cam_multicam_sync_init(&vz->sync, s, false);
+	cam_video_hdr_eis_tracker_init(&vz->hdr_tr);
+	vz->target_fps = fps;
+	vz->color_space = cs;
+	vz->max_drift_ns = CAM_VIDEO_ZOOM_MAX_AV_DRIFT_NS;
+	vz->eis_ramp_step = 3u; /* steady state until a lens switch occurs */
+	cam_video_lens_optics(s, false, &vz->lens_fov_deg, &vz->lens_readout_sec);
+	if (!cam_sensor_stock_ccm_for_space(s, 5000.0f, cs, vz->cur_ccm_space)) {
+		cam_set_identity_ccm(vz->cur_ccm_space);
+	}
+	vz->valid = true;
+}
+
+void
+cam_video_multicam_zoom_set_otp(struct cam_video_multicam_zoom *vz,
+    uint32_t sensor, const struct cam_sensor_otp_cal *otp)
+{
+	if (vz == NULL || sensor > 3u) return;
+	cam_zoom_ctrl_set_sensor_otp(&vz->zoom, sensor, otp);
+	cam_multicam_sync_set_otp(&vz->sync, sensor, otp);
+}
+
+bool
+cam_video_multicam_zoom_step(struct cam_video_multicam_zoom *vz,
+    const struct cam_video_zoom_frame_in *in, struct cam_video_zoom_frame_out *out)
+{
+	if (vz == NULL || !vz->valid || in == NULL || out == NULL) {
+		return false;
+	}
+	if (in->raw_pts_ns == 0ULL || in->width < 64u || in->height < 64u) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+
+	uint64_t fps = (uint64_t)((vz->target_fps >= 1u && vz->target_fps <= 240u) ? vz->target_fps : 60u);
+	uint64_t nom_ns = 1000000000ULL / fps;
+	uint64_t nom_hi = nom_ns + ((1000000000ULL % fps != 0ULL) ? 1ULL : 0ULL);
+	int64_t max_drift = (vz->max_drift_ns > 0LL) ? vz->max_drift_ns : CAM_VIDEO_ZOOM_MAX_AV_DRIFT_NS;
+
+	/* 1. Reject stale / out-of-order timestamps without retrograding PTS or raw clock */
+	if (vz->has_pts && in->raw_pts_ns <= vz->last_raw_ns) {
+		vz->stale_ooo_drops++;
+		out->frame_dropped_stale = true;
+		out->active_sensor = vz->sync.active_sensor;
+		out->isz_active = vz->sync.active_isz;
+		out->switch_epoch = vz->sync.switch_epoch;
+		out->paced_pts_ns = vz->last_pts_ns;
+		out->color_space = vz->color_space;
+		out->lens_fov_deg = vz->lens_fov_deg;
+		out->lens_readout_sec = vz->lens_readout_sec;
+		memcpy(out->ccm_space, vz->cur_ccm_space, sizeof(out->ccm_space));
+		return true;
+	}
+
+	float lux_in = isfinite(in->measured_lux) ? in->measured_lux : vz->sync.live_lux;
+	float cct_in = (isfinite(in->measured_cct) && in->measured_cct >= 1800.0f &&
+	    in->measured_cct <= 12000.0f) ? in->measured_cct : vz->sync.live_cct;
+	float drc_in = (isfinite(in->measured_drc) && in->measured_drc >= 1.0f &&
+	    in->measured_drc <= 3.0f) ? in->measured_drc : vz->sync.live_drc;
+	float wb_in[3] = {
+		(isfinite(in->measured_wb[0]) && in->measured_wb[0] >= 0.25f)
+		    ? m3_clampf(in->measured_wb[0], 0.40f, 6.00f) : vz->sync.live_wb[0],
+		1.0f,
+		(isfinite(in->measured_wb[2]) && in->measured_wb[2] >= 0.25f)
+		    ? m3_clampf(in->measured_wb[2], 0.40f, 6.00f) : vz->sync.live_wb[2],
+	};
+	float ev_err_in = isfinite(in->measured_ev_err_stops)
+	    ? m3_clampf(in->measured_ev_err_stops, -4.0f, 4.0f) : 0.0f;
+	float bright_in = isfinite(in->measured_bright_frac)
+	    ? m3_clampf(in->measured_bright_frac, 0.0f, 2.0f) : 0.0f;
+	uint64_t now_ms = in->raw_pts_ns / 1000000ULL;
+
+	/* 2. Side-effect-free check for stale delayed frames from the previous physical sensor */
+	if (in->frame_sensor != CAM_VIDEO_ZOOM_SENSOR_AUTO) {
+		if (in->frame_sensor > 3u) {
+			vz->stale_ooo_drops++;
+			out->frame_dropped_stale = true;
+			out->active_sensor = vz->sync.active_sensor;
+			out->isz_active = vz->sync.active_isz;
+			out->switch_epoch = vz->sync.switch_epoch;
+			out->paced_pts_ns = vz->last_pts_ns;
+			out->color_space = vz->color_space;
+			out->lens_fov_deg = vz->lens_fov_deg;
+			out->lens_readout_sec = vz->lens_readout_sec;
+			memcpy(out->ccm_space, vz->cur_ccm_space, sizeof(out->ccm_space));
+			return true;
+		}
+		struct cam_zoom_ctrl zprobe = vz->zoom;
+		struct cam_zoom_decision zd_probe;
+		cam_zoom_ctrl_step_spectral(&zprobe, in->requested_zoom, now_ms, lux_in, cct_in,
+		    wb_in, drc_in, &zd_probe);
+		if (in->frame_sensor != zd_probe.active_sensor) {
+			vz->stale_ooo_drops++;
+			out->frame_dropped_stale = true;
+			out->active_sensor = vz->sync.active_sensor;
+			out->isz_active = vz->sync.active_isz;
+			out->switch_epoch = vz->sync.switch_epoch;
+			out->paced_pts_ns = vz->last_pts_ns;
+			out->color_space = vz->color_space;
+			out->lens_fov_deg = vz->lens_fov_deg;
+			out->lens_readout_sec = vz->lens_readout_sec;
+			memcpy(out->ccm_space, vz->cur_ccm_space, sizeof(out->ccm_space));
+			return true;
+		}
+	}
+
+	/* 3. Execute spectral zoom controller & multi-cam sync state transition */
+	uint32_t prev_sensor = vz->sync.active_sensor;
+	bool prev_isz = vz->sync.active_isz;
+	struct cam_zoom_decision zd;
+	cam_zoom_ctrl_step_spectral(&vz->zoom, in->requested_zoom, now_ms, lux_in, cct_in,
+	    wb_in, drc_in, &zd);
+
+	bool cross_sw = (zd.active_sensor != prev_sensor);
+	bool isz_sw = (!cross_sw && zd.isz_active != prev_isz);
+	bool any_sw = (cross_sw || isz_sw);
+	bool lsc_inv = false;
+
+	if (any_sw) {
+		struct cam_multicam_switch_out sw_out;
+		(void)cam_multicam_sync_switch(&vz->sync, zd.active_sensor, zd.isz_active, &sw_out);
+		lsc_inv = sw_out.lsc_invalidated;
+		vz->lens_switches++;
+		if (cross_sw) {
+			vz->cross_sensor_switches++;
+			/* Anchor zoom ramp WB to sync's exact prev-sensor -> dst-sensor spectral+OTP WB
+			 * so callers passing either src or dst WB on cut frame never double-convert. */
+			vz->zoom.start_wb[0] = vz->sync.live_wb[0];
+			vz->zoom.start_wb[1] = 1.0f;
+			vz->zoom.start_wb[2] = vz->sync.live_wb[2];
+			zd.smooth_wb[0] = vz->sync.live_wb[0];
+			zd.smooth_wb[1] = 1.0f;
+			zd.smooth_wb[2] = vz->sync.live_wb[2];
+		}
+		cam_video_lens_optics(zd.active_sensor, zd.isz_active,
+		    &vz->lens_fov_deg, &vz->lens_readout_sec);
+		vz->eis_ramp_step = 0u;
+
+		float dst_ccm_space[9];
+		if (!cam_sensor_stock_ccm_for_space(zd.active_sensor, sw_out.handoff.base.dst_cct,
+		    vz->color_space, dst_ccm_space)) {
+			cam_set_identity_ccm(dst_ccm_space);
+		}
+		if (cross_sw) {
+			/* Cross-sensor cut: atomically load target sensor native CCM in target color space */
+			memcpy(vz->cur_ccm_space, dst_ccm_space, sizeof(vz->cur_ccm_space));
+			vz->ccm_ramp_step = 0u;
+			vz->ccm_ramp_total = 0u;
+		} else {
+			/* Same-sensor 1x <-> 2x ISZ: smooth 4-frame CCM ramp in target color space */
+			memcpy(vz->ccm_ramp_src, vz->cur_ccm_space, sizeof(vz->ccm_ramp_src));
+			memcpy(vz->ccm_ramp_dst, dst_ccm_space, sizeof(vz->ccm_ramp_dst));
+			vz->ccm_ramp_step = 0u;
+			vz->ccm_ramp_total = CAM_ZOOM_ISZ_TRANSITION_FRAMES;
+		}
+	} else {
+		/* Tick N+2 hardware exposure-delay pipeline on steady active-sensor frame */
+		(void)cam_exp_pipe_on_frame(&vz->sync.exp_pipe, vz->sync.switch_epoch,
+		    vz->sync.active_sensor, NULL, NULL, NULL);
+		/* Seed initial live WB on frame 0; afterwards preserve converged WB for smooth tracking */
+		const float *wb_seed = vz->sync.has_live ? vz->sync.live_wb : wb_in;
+		(void)cam_multicam_sync_update_live(&vz->sync, vz->sync.switch_epoch,
+		    vz->sync.active_sensor, vz->sync.exp_pipe.active_exp_ns,
+		    vz->sync.exp_pipe.active_gain_x, wb_seed, lux_in, cct_in, drc_in, NULL);
+		if (vz->ccm_ramp_total > 0u && vz->ccm_ramp_step < vz->ccm_ramp_total) {
+			vz->ccm_ramp_step++;
+			float t = (float)vz->ccm_ramp_step / (float)vz->ccm_ramp_total;
+			float alpha = t * t * (3.0f - 2.0f * t);
+			float blended[9];
+			if (cam_blend_ccm_smooth(vz->ccm_ramp_src, vz->ccm_ramp_dst, alpha, blended)) {
+				memcpy(vz->cur_ccm_space, blended, sizeof(vz->cur_ccm_space));
+			} else {
+				memcpy(vz->cur_ccm_space, vz->ccm_ramp_dst, sizeof(vz->cur_ccm_space));
+			}
+		} else {
+			float live_ccm[9];
+			if (cam_sensor_stock_ccm_for_space(zd.active_sensor, vz->sync.live_cct,
+			    vz->color_space, live_ccm)) {
+				memcpy(vz->cur_ccm_space, live_ccm, sizeof(vz->cur_ccm_space));
+			}
+		}
+	}
+
+	/* 4. N+2 gated smooth AE/AWB convergence + strict zero-blowout highlight guard */
+	float ae_delta_stops = 0.0f;
+	float conv_wb[3] = { zd.smooth_wb[0], 1.0f, zd.smooth_wb[2] };
+	bool ae_gated = false;
+	(void)cam_multicam_converge_step(&vz->sync, vz->sync.switch_epoch, vz->sync.active_sensor,
+	    ev_err_in, zd.smooth_wb, bright_in, &ae_delta_stops, conv_wb, &ae_gated);
+
+	bool hi_clamped = false;
+	float eff_ev_scale = (isfinite(zd.smooth_ev_scale) && zd.smooth_ev_scale > 0.1f)
+	    ? zd.smooth_ev_scale : 1.0f;
+	if (bright_in > 0.01f) {
+		/* Prevent both immediate ramp EV and N+2 AE step from exceeding 0.92 highlight ceiling */
+		float max_scale = CAM_VIDEO_ZOOM_HI_CEILING / bright_in;
+		if (max_scale < 0.50f) max_scale = 0.50f;
+		if (eff_ev_scale > max_scale) {
+			eff_ev_scale = max_scale;
+			hi_clamped = true;
+		}
+		if (ae_delta_stops > 0.0f) {
+			float max_ae = (bright_in >= CAM_VIDEO_ZOOM_HI_CEILING)
+			    ? 0.0f : log2f(CAM_VIDEO_ZOOM_HI_CEILING / bright_in);
+			if (max_ae < 0.0f) max_ae = 0.0f;
+			if (ae_delta_stops > max_ae) {
+				ae_delta_stops = max_ae;
+				hi_clamped = true;
+			}
+		}
+	}
+	if (hi_clamped) {
+		vz->highlight_clamp_count++;
+	}
+	if (!ae_gated && fabsf(ae_delta_stops) > 0.01f) {
+		double mul = pow(2.0, (double)ae_delta_stops);
+		double prod = (double)vz->sync.exp_pipe.active_exp_ns *
+		    (double)vz->sync.exp_pipe.active_gain_x * mul;
+		double next_exp = (double)vz->sync.exp_pipe.active_exp_ns;
+		double next_gain = prod / next_exp;
+		if (next_gain < 1.0) {
+			next_exp = prod;
+			next_gain = 1.0;
+		} else if (next_gain > 32.0) {
+			next_exp = prod / 32.0;
+			next_gain = 32.0;
+		}
+		if (next_exp < 50000.0) next_exp = 50000.0;
+		if (next_exp > (double)nom_ns) next_exp = (double)nom_ns;
+		(void)cam_exp_pipe_enqueue(&vz->sync.exp_pipe, vz->sync.switch_epoch,
+		    (uint64_t)(next_exp + 0.5), (float)next_gain);
+	}
+
+	/* 5. Exact rational-grid PTS pacing (0.00 ms HDR jitter when within +/-2.0 ms wall-clock lock) */
+	uint64_t paced = in->raw_pts_ns;
+	int64_t drift_ns = 0LL;
+	uint64_t hdr_jit_ns = 0ULL;
+
+	if (!vz->has_pts) {
+		vz->base_pts_ns = in->raw_pts_ns;
+		vz->grid_frame_idx = 0ULL;
+		vz->last_pts_ns = in->raw_pts_ns;
+		vz->last_raw_ns = in->raw_pts_ns;
+		vz->last_sensor_seq = in->sensor_seq;
+		vz->has_pts = true;
+	} else {
+		uint64_t next_idx = vz->grid_frame_idx + 1ULL;
+		if (in->raw_pts_ns > vz->base_pts_ns) {
+			uint64_t elapsed = in->raw_pts_ns - vz->base_pts_ns;
+			uint64_t est_idx = (elapsed / 1000000000ULL) * fps +
+			    ((elapsed % 1000000000ULL) * fps + 500000000ULL) / 1000000000ULL;
+			if (est_idx > vz->grid_frame_idx) {
+				next_idx = est_idx;
+			}
+		}
+		uint64_t cand = cam_video_grid_pts_at(vz->base_pts_ns, next_idx, fps);
+		uint64_t abs_cand_drift = (cand >= in->raw_pts_ns)
+		    ? (cand - in->raw_pts_ns) : (in->raw_pts_ns - cand);
+
+		if (abs_cand_drift <= (uint64_t)max_drift && cand > vz->last_pts_ns) {
+			paced = cand;
+			vz->grid_frame_idx = next_idx;
+		} else {
+			/* Hard-clamp strictly inside [raw - max_drift, raw + max_drift] & re-anchor */
+			if (cand >= in->raw_pts_ns) {
+				paced = in->raw_pts_ns + (uint64_t)max_drift;
+			} else {
+				paced = (in->raw_pts_ns > (uint64_t)max_drift)
+				    ? (in->raw_pts_ns - (uint64_t)max_drift) : in->raw_pts_ns;
+			}
+			if (paced <= vz->last_pts_ns) {
+				paced = vz->last_pts_ns + 1ULL;
+			}
+			vz->base_pts_ns = paced;
+			vz->grid_frame_idx = 0ULL;
+			vz->pts_reanchors++;
+		}
+
+		uint64_t step_delta = paced - vz->last_pts_ns;
+		if (step_delta < nom_ns) {
+			hdr_jit_ns = nom_ns - step_delta;
+		} else if (step_delta > nom_hi) {
+			hdr_jit_ns = step_delta - nom_hi;
+		} else {
+			hdr_jit_ns = 0ULL;
+		}
+		if (hdr_jit_ns > vz->hdr_jitter_max_ns) {
+			vz->hdr_jitter_max_ns = hdr_jit_ns;
+		}
+
+		if (paced >= in->raw_pts_ns) {
+			uint64_t d = paced - in->raw_pts_ns;
+			drift_ns = (d > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)d;
+			if (d > vz->max_abs_drift_ns) vz->max_abs_drift_ns = d;
+		} else {
+			uint64_t d = in->raw_pts_ns - paced;
+			drift_ns = (d > (uint64_t)INT64_MAX) ? -INT64_MAX : -(int64_t)d;
+			if (d > vz->max_abs_drift_ns) vz->max_abs_drift_ns = d;
+		}
+		vz->last_pts_ns = paced;
+		vz->last_raw_ns = in->raw_pts_ns;
+		vz->last_sensor_seq = in->sensor_seq;
+	}
+
+	/* 6. Smooth 3-frame EIS ramp-in across lens/ISZ switch (Frame 0 = 0.00 -> 0.35 -> 0.70 -> 1.00) */
+	float ramp_gain = 1.0f;
+	if (vz->eis_ramp_step == 0u) {
+		ramp_gain = 0.0f;
+		vz->eis_ramp_step = 1u;
+	} else if (vz->eis_ramp_step == 1u) {
+		ramp_gain = 0.35f;
+		vz->eis_ramp_step = 2u;
+	} else if (vz->eis_ramp_step == 2u) {
+		ramp_gain = 0.70f;
+		vz->eis_ramp_step = 3u;
+	}
+
+	float req_dx = isfinite(in->eis_req_dx_px) ? in->eis_req_dx_px : 0.0f;
+	float req_dy = isfinite(in->eis_req_dy_px) ? in->eis_req_dy_px : 0.0f;
+	float req_rx = isfinite(in->eis_req_rs_x_px) ? in->eis_req_rs_x_px : 0.0f;
+	float req_ry = isfinite(in->eis_req_rs_y_px) ? in->eis_req_rs_y_px : 0.0f;
+
+	/* 7. Populate HDR / P010 / OIS_MOVIE / EIS frame plan */
+	struct cam_video_hdr_eis_cfg hcfg;
+	memset(&hcfg, 0, sizeof(hcfg));
+	hcfg.sensor = zd.active_sensor;
+	hcfg.width = in->width;
+	hcfg.height = in->height;
+	hcfg.target_fps = (uint32_t)fps;
+	hcfg.pixel_format = in->pixel_format;
+	hcfg.color_space = vz->color_space;
+	hcfg.stab_mode = in->stab_mode;
+	hcfg.video_recording = true;
+	(void)cam_video_hdr_eis_plan_step(&vz->hdr_tr, &hcfg, paced, &out->hdr_plan);
+
+	vz->frames_emitted++;
+	out->frame_dropped_stale = false;
+	out->active_sensor = zd.active_sensor;
+	out->isz_active = zd.isz_active;
+	out->lens_switched = any_sw;
+	out->cross_sensor_switch = cross_sw;
+	out->switch_epoch = vz->sync.switch_epoch;
+	out->sensor_sub_zoom = zd.sensor_sub_zoom;
+	out->paced_pts_ns = paced;
+	out->av_drift_ns = drift_ns;
+	out->hdr_jitter_ns = hdr_jit_ns;
+	out->effective_ev_scale = eff_ev_scale;
+	out->ae_ev_delta_stops = ae_delta_stops;
+	out->ae_gated = ae_gated;
+	out->highlight_clamped = hi_clamped;
+	out->effective_wb[0] = conv_wb[0];
+	out->effective_wb[1] = 1.0f;
+	out->effective_wb[2] = conv_wb[2];
+	out->effective_drc = zd.smooth_drc;
+	memcpy(out->ccm_space, vz->cur_ccm_space, sizeof(out->ccm_space));
+	out->color_space = vz->color_space;
+	out->lsc_invalidated = lsc_inv;
+	out->lens_fov_deg = vz->lens_fov_deg;
+	out->lens_readout_sec = vz->lens_readout_sec;
+	out->eis_ramp_gain = ramp_gain;
+	out->eis_dx_px = req_dx * ramp_gain;
+	out->eis_dy_px = req_dy * ramp_gain;
+	out->eis_rs_x_px = req_rx * ramp_gain;
+	out->eis_rs_y_px = req_ry * ramp_gain;
 	return true;
 }

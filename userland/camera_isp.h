@@ -283,6 +283,25 @@ void isp_render_p010(const struct isp *isp, const struct redwood_camera_frame *f
     uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row,
     bool video_range, enum isp_hdr_mode hdr_mode);
 
+/* Wave 18: Canonical ColorSpace (0=sRGB, 1=P3_D65, 2=HLG_BT2020, 3=PQ_BT2020) -> ISP HDR/gamut pairing
+ * & zero-malloc 10-bit P010 highlight zero-blowout / neutral-chroma fidelity audit. */
+enum isp_hdr_mode isp_hdr_mode_for_color_space(int color_space, bool is_p010,
+    enum isp_color_gamut *gamut_out);
+
+struct isp_p010_highlight_metrics {
+	float    dead_white_pct;      /* % of 10-bit luma pixels clipped >= ymax10 - 1 */
+	float    contrast;            /* (p98_y10 - p10_y10) / (ymax10 - ymin10) in [0..1] */
+	uint16_t max_y10;             /* peak 10-bit luma code observed [0..1023] */
+	uint16_t p10_y10;
+	uint16_t p98_y10;
+	float    max_hi_chroma_err10; /* max |Cb10/Cr10 - 512| on interior bright 2x2 quads */
+	uint32_t clipped_pixels;
+};
+
+bool isp_eval_p010_highlight_fidelity(const uint16_t *y, size_t y_stride_bytes,
+    const uint16_t *uv, size_t uv_stride_bytes, uint32_t width, uint32_t height,
+    bool video_range, struct isp_p010_highlight_metrics *out);
+
 /* Multi-threaded slice P010 -> P010 downscaler (strides in BYTES, preserves << 6 MSB alignment). */
 void isp_downscale_p010_slice(const uint16_t *src_y, size_t src_y_stride_bytes,
     const uint16_t *src_uv, size_t src_uv_stride_bytes, uint32_t src_w, uint32_t src_h,
@@ -337,9 +356,15 @@ struct isp_action_eis {
 	bool            gyro_active;
 	bool            valid;
 	uint32_t        last_sensor;        /* Wave 16: flush HPF/visual state on cross-sensor switch */
+	bool            last_isz;           /* Wave 18: track OV50E40 1x <-> 2x ISZ optical FOV */
+	uint32_t        switch_ramp_step;   /* Wave 18: 0=steady, 1..2 smooth post-switch ramp-in */
+	uint32_t        lens_reconfig_count;/* Wave 18: count of cross-lens FOV/readout reconfigs */
 };
 
+void isp_lens_calibrated_optics(uint32_t sensor, bool isz_2x,
+    float *fov_deg_out, float *readout_sec_out);
 void isp_action_eis_reset(struct isp_action_eis *ae, float fov_deg, float readout_sec);
+void isp_action_eis_reconfigure_lens(struct isp_action_eis *ae, uint32_t sensor, bool isz_2x);
 void isp_action_eis_push_gyro(struct isp_action_eis *ae, uint64_t t_ns, float wx, float wy, float wz);
 bool isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camera_frame *f,
     const uint8_t *raw, uint64_t frame_ns, float zoom, float max_shift_x, float max_shift_y,
@@ -376,9 +401,17 @@ struct isp_av_sync {
 	uint64_t        max_abs_drift_ns;   /* peak |drift| observed since reset */
 	uint64_t        resync_count;       /* count of large-gap snaps */
 	uint64_t        drop_count;         /* cumulative sensor frame drops absorbed */
+	/* Wave 18: Cross-sensor video zoom PTS continuity & out-of-order stale frame guards */
+	bool            seq_reanchor;       /* next frame starts a new sensor sequence domain */
+	uint32_t        active_sensor;      /* current sensor ID (0..3) */
+	uint64_t        switch_count;       /* seamless cross-sensor PTS handoffs */
+	uint64_t        stale_ooo_drops;    /* non-monotonic / stale old-sensor timestamp guards */
+	uint64_t        last_step_delta_ns; /* emitted PTS step (pts - prev_pts) */
 };
 
 void isp_av_sync_reset(struct isp_av_sync *av, uint64_t nominal_period_ns, int64_t max_drift_ns);
+void isp_av_sync_on_sensor_switch(struct isp_av_sync *av, uint32_t new_sensor,
+    uint64_t nominal_period_ns);
 uint64_t isp_av_sync_step(struct isp_av_sync *av, uint64_t raw_ns, uint64_t seq, uint64_t nominal_period_ns);
 
 void isp_render_full_nv12(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,

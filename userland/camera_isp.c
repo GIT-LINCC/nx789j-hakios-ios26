@@ -8017,9 +8017,142 @@ curve10(const uint16_t lut[4096], float v)
 static inline void
 pixel10(const uint16_t lut[4096], const struct pipe *p, float r, float g, float b, uint16_t *rgb10)
 {
-	rgb10[0] = curve10(lut, p->m[0][0] * r + p->m[0][1] * g + p->m[0][2] * b);
-	rgb10[1] = curve10(lut, p->m[1][0] * r + p->m[1][1] * g + p->m[1][2] * b);
-	rgb10[2] = curve10(lut, p->m[2][0] * r + p->m[2][1] * g + p->m[2][2] * b);
+	float o0 = p->m[0][0] * r + p->m[0][1] * g + p->m[0][2] * b;
+	float o1 = p->m[1][0] * r + p->m[1][1] * g + p->m[1][2] * b;
+	float o2 = p->m[2][0] * r + p->m[2][1] * g + p->m[2][2] * b;
+	if (o0 < 0.0f) o0 = 0.0f;
+	if (o1 < 0.0f) o1 = 0.0f;
+	if (o2 < 0.0f) o2 = 0.0f;
+	/* Wave 18: Chromaticity-preserving proportional roll-in above LUT_WHITE prevents
+	 * per-channel yellow/magenta highlight blowout during 10-bit HDR/P3 lens switches. */
+	float mx = (o0 > o1) ? o0 : o1;
+	if (o2 > mx) mx = o2;
+	if (mx > (float)LUT_WHITE) {
+		float sc = (float)LUT_WHITE / mx;
+		o0 *= sc;
+		o1 *= sc;
+		o2 *= sc;
+	}
+	rgb10[0] = curve10(lut, o0);
+	rgb10[1] = curve10(lut, o1);
+	rgb10[2] = curve10(lut, o2);
+}
+
+enum isp_hdr_mode
+isp_hdr_mode_for_color_space(int color_space, bool is_p010, enum isp_color_gamut *gamut_out)
+{
+	if (is_p010 && color_space == 2) {
+		if (gamut_out != NULL) *gamut_out = ISP_GAMUT_BT2020;
+		return ISP_HDR_BT2020_HLG;
+	}
+	if (is_p010 && color_space == 3) {
+		if (gamut_out != NULL) *gamut_out = ISP_GAMUT_BT2020;
+		return ISP_HDR_BT2020_PQ;
+	}
+	if (color_space == 1) {
+		if (gamut_out != NULL) *gamut_out = ISP_GAMUT_DISPLAY_P3;
+		return ISP_HDR_SDR_709;
+	}
+	if (gamut_out != NULL) *gamut_out = ISP_GAMUT_SRGB;
+	return ISP_HDR_SDR_709;
+}
+
+bool
+isp_eval_p010_highlight_fidelity(const uint16_t *y, size_t y_stride_bytes,
+    const uint16_t *uv, size_t uv_stride_bytes, uint32_t width, uint32_t height,
+    bool video_range, struct isp_p010_highlight_metrics *out)
+{
+	if (y == NULL || uv == NULL || out == NULL || width < 4u || height < 4u ||
+	    width > 16384u || height > 16384u || (width & 1u) != 0u || (height & 1u) != 0u ||
+	    (y_stride_bytes & 1u) != 0u || (uv_stride_bytes & 1u) != 0u ||
+	    y_stride_bytes < (size_t)width * 2u || uv_stride_bytes < (size_t)width * 2u) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	const uint32_t ymin = video_range ? 64u : 0u;
+	const uint32_t ymax = video_range ? 940u : 1023u;
+	const uint32_t clip_thr = ymax - 1u;
+	const uint32_t bright_thr = video_range ? 680u : 720u;
+	const size_t ys = y_stride_bytes >> 1;
+	const size_t uvs = uv_stride_bytes >> 1;
+
+	uint32_t hist[1024];
+	memset(hist, 0, sizeof(hist));
+	uint32_t clipped = 0u;
+	uint16_t max_y10 = 0u;
+
+	for (uint32_t r = 0u; r < height; r++) {
+		const uint16_t *yr = y + (size_t)r * ys;
+		for (uint32_t c = 0u; c < width; c++) {
+			uint16_t v10 = (uint16_t)(yr[c] >> 6);
+			hist[v10]++;
+			if (v10 > max_y10) max_y10 = v10;
+			if (v10 >= clip_thr) clipped++;
+		}
+	}
+
+	uint32_t max_cerr = 0u;
+	/* Require full 6x6 luma (2-px / 1 full 4:2:0 chroma sample on every side + corners) bright
+	 * neighborhood so neither Bayer 3x3 demosaic edges nor 4:2:0 bilinear EIS warp footprints
+	 * contaminate interior highlight chroma audit. */
+	if (width >= 8u && height >= 8u) {
+		for (uint32_t r = 2u; r + 4u <= height; r += 2u) {
+			const uint16_t *uvr = uv + (size_t)(r >> 1) * uvs;
+			for (uint32_t c = 2u; c + 4u <= width; c += 2u) {
+				bool interior = true;
+				for (uint32_t rr = r - 2u; rr < r + 4u && interior; rr++) {
+					const uint16_t *yr = y + (size_t)rr * ys;
+					for (uint32_t cc = c - 2u; cc < c + 4u; cc++) {
+						if ((yr[cc] >> 6) < bright_thr) {
+							interior = false;
+							break;
+						}
+					}
+				}
+				if (interior) {
+					int dcb = (int)(uvr[c] >> 6) - 512;
+					int dcr = (int)(uvr[c + 1u] >> 6) - 512;
+					uint32_t ecb = (uint32_t)(dcb < 0 ? -dcb : dcb);
+					uint32_t ecr = (uint32_t)(dcr < 0 ? -dcr : dcr);
+					if (ecb > max_cerr) max_cerr = ecb;
+					if (ecr > max_cerr) max_cerr = ecr;
+				}
+			}
+		}
+	}
+
+	uint64_t total = (uint64_t)width * (uint64_t)height;
+	uint64_t t10 = (total * 10ULL + 50ULL) / 100ULL;
+	uint64_t t98 = (total * 98ULL + 50ULL) / 100ULL;
+	if (t10 == 0ULL) t10 = 1ULL;
+	if (t98 == 0ULL) t98 = 1ULL;
+	uint64_t acc = 0ULL;
+	uint32_t p10 = ymin, p98 = ymin;
+	bool got10 = false, got98 = false;
+	for (uint32_t i = 0u; i < 1024u; i++) {
+		acc += hist[i];
+		if (!got10 && acc >= t10) {
+			p10 = i;
+			got10 = true;
+		}
+		if (!got98 && acc >= t98) {
+			p98 = i;
+			got98 = true;
+			break;
+		}
+	}
+	float span = (float)(ymax - ymin);
+	float contrast = (p98 > p10 && span > 1.0f) ? ((float)(p98 - p10) / span) : 0.0f;
+	if (contrast > 1.0f) contrast = 1.0f;
+
+	out->dead_white_pct = (total > 0ULL) ? (100.0f * (float)clipped / (float)total) : 0.0f;
+	out->contrast = contrast;
+	out->max_y10 = max_y10;
+	out->p10_y10 = (uint16_t)p10;
+	out->p98_y10 = (uint16_t)p98;
+	out->max_hi_chroma_err10 = (float)max_cerr;
+	out->clipped_pixels = clipped;
+	return true;
 }
 
 /*
@@ -8830,6 +8963,35 @@ isp_timelapse_step(struct isp_timelapse *tl, uint64_t raw_pts_ns,
 /* ---- Phase V3 Pillar 3: Action Mode Gyro 2nd-Order HPF EIS + Rolling-Shutter Skew ------------------ */
 
 void
+isp_lens_calibrated_optics(uint32_t sensor, bool isz_2x,
+    float *fov_deg_out, float *readout_sec_out)
+{
+	/* Calibrated NX789J Stock lens horizontal FOVs & rolling-shutter readout durations:
+	 *   s3 (0.5x OV50D40 UW)     : 115.0 deg, 14.04 ms
+	 *   s1 (1x   OV50E40 Wide)   :  69.4 deg, 16.37 ms
+	 *   s1 (2x   OV50E40 ISZ)    :  38.6 deg (2*atan(tan(34.7 deg)/2)), 16.37 ms
+	 *   s2 (Front OV16A1Q UDC)   :  78.0 deg, 28.00 ms
+	 *   s0 (Macro OV02F10)       :  72.0 deg, 28.00 ms */
+	float fov = 69.4f;
+	float ro = 0.01637f;
+	if (sensor == 3u) {
+		fov = 115.0f;
+		ro = 0.01404f;
+	} else if (sensor == 1u) {
+		fov = isz_2x ? 38.6f : 69.4f;
+		ro = 0.01637f;
+	} else if (sensor == 2u) {
+		fov = 78.0f;
+		ro = 0.0280f;
+	} else if (sensor == 0u) {
+		fov = 72.0f;
+		ro = 0.0280f;
+	}
+	if (fov_deg_out != NULL) *fov_deg_out = fov;
+	if (readout_sec_out != NULL) *readout_sec_out = ro;
+}
+
+void
 isp_action_eis_reset(struct isp_action_eis *ae, float fov_deg, float readout_sec)
 {
 	if (ae == NULL) {
@@ -8838,6 +9000,42 @@ isp_action_eis_reset(struct isp_action_eis *ae, float fov_deg, float readout_sec
 	memset(ae, 0, sizeof(*ae));
 	ae->fov_deg = (fov_deg >= 20.0f && fov_deg <= 140.0f) ? fov_deg : 69.4f;
 	ae->readout_sec = (readout_sec >= 0.001f && readout_sec <= 0.050f) ? readout_sec : 0.01637f;
+}
+
+void
+isp_action_eis_reconfigure_lens(struct isp_action_eis *ae, uint32_t sensor, bool isz_2x)
+{
+	if (ae == NULL || sensor > 3u) {
+		return;
+	}
+	bool norm_isz = (sensor == 1u) && isz_2x;
+	float new_fov = 69.4f, new_ro = 0.01637f;
+	isp_lens_calibrated_optics(sensor, norm_isz, &new_fov, &new_ro);
+	bool cross = ae->valid && (ae->last_sensor != sensor);
+	bool mode_changed = !ae->valid || cross || (ae->last_isz != norm_isz);
+	ae->fov_deg = new_fov;
+	ae->readout_sec = new_ro;
+	if (cross) {
+		/* Flush prior-lens HPF angular integral & visual fallback while retaining gyro DC bias */
+		ae->angle_x = 0.0f;
+		ae->angle_y = 0.0f;
+		ae->hpf1_x = 0.0f;
+		ae->hpf1_y = 0.0f;
+		ae->hpf2_x = 0.0f;
+		ae->hpf2_y = 0.0f;
+		ae->prev_in_x = 0.0f;
+		ae->prev_in_y = 0.0f;
+		ae->prev_hpf1_x = 0.0f;
+		ae->prev_hpf1_y = 0.0f;
+		ae->gyro_active = false;
+		isp_eis_reset(&ae->visual_fallback);
+	}
+	if (mode_changed) {
+		ae->last_sensor = sensor;
+		ae->last_isz = norm_isz;
+		ae->switch_ramp_step = 1u; /* smooth 3-frame ramp-in (0.35 -> 0.70 -> 1.00) */
+		ae->lens_reconfig_count++;
+	}
 }
 
 void
@@ -8883,8 +9081,8 @@ isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camera_fra
 		return false;
 	}
 
-	/* Wave 16: Flush angular HPF & visual fallback on cross-sensor switch (e.g. Rear +Z <-> Front -Z
-	 * or 115 deg UW <-> 69 deg Wide) so prior-lens shift/axis never glitches frame 0. */
+	/* Wave 16/18: Flush angular HPF, reconfigure target lens FOV/readout & arm smooth ramp-in
+	 * on cross-sensor switch (e.g. 115 deg UW <-> 69.4 deg Wide <-> Front -Z) so frame 0 is clean (0,0,0,0). */
 	if (ae->valid && ae->last_sensor != f->sensor) {
 		ae->angle_x = 0.0f;
 		ae->angle_y = 0.0f;
@@ -8898,6 +9096,10 @@ isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camera_fra
 		ae->prev_hpf1_y = 0.0f;
 		ae->gyro_active = false;
 		ae->last_sensor = f->sensor;
+		ae->last_isz = false;
+		isp_lens_calibrated_optics(f->sensor, false, &ae->fov_deg, &ae->readout_sec);
+		ae->switch_ramp_step = 1u;
+		ae->lens_reconfig_count++;
 		ae->last_frame_ns = frame_ns;
 		isp_eis_reset(&ae->visual_fallback);
 		return true;
@@ -9036,6 +9238,21 @@ isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camera_fra
 	if (dy > rem_y) dy = rem_y;
 	if (dy < -rem_y) dy = -rem_y;
 
+	/* Wave 18: Smooth 3-frame EIS ramp-in (0.35 -> 0.70 -> 1.00) right after a lens switch */
+	if (ae->switch_ramp_step > 0u) {
+		float rg = (ae->switch_ramp_step == 1u) ? 0.35f :
+		           (ae->switch_ramp_step == 2u ? 0.70f : 1.0f);
+		dx *= rg;
+		dy *= rg;
+		rs_x *= rg;
+		rs_y *= rg;
+		if (ae->switch_ramp_step < 3u) {
+			ae->switch_ramp_step++;
+		} else {
+			ae->switch_ramp_step = 0u;
+		}
+	}
+
 	if (!isfinite(dx)) dx = 0.0f;
 	if (!isfinite(dy)) dy = 0.0f;
 	if (!isfinite(rs_x)) rs_x = 0.0f;
@@ -9057,7 +9274,7 @@ isp_eis_policy_for_sensor(uint32_t sensor, uint32_t width, uint32_t height,
 	}
 	memset(out, 0, sizeof(*out));
 	out->min_zoom = 1.0f;
-	out->default_readout_sec = (sensor == 1u) ? 0.01637f : 0.0280f;
+	out->default_readout_sec = (sensor == 1u) ? 0.01637f : (sensor == 3u ? 0.01404f : 0.0280f);
 
 	if (!video_rec_allowed || turned || fps_milli >= 100000u ||
 	    width < 1920u || height < 1080u) {
@@ -9119,6 +9336,25 @@ isp_av_sync_reset(struct isp_av_sync *av, uint64_t nominal_period_ns, int64_t ma
 	    max_drift_ns : 2000000LL;
 }
 
+void
+isp_av_sync_on_sensor_switch(struct isp_av_sync *av, uint32_t new_sensor,
+    uint64_t nominal_period_ns)
+{
+	if (av == NULL) {
+		return;
+	}
+	if (nominal_period_ns >= 2000000ULL && nominal_period_ns <= 200000000ULL) {
+		av->nominal_period_ns = nominal_period_ns;
+		av->pll_period_ns = (double)nominal_period_ns;
+	}
+	av->active_sensor = (new_sensor <= 3u) ? new_sensor : 1u;
+	av->switch_count++;
+	if (av->valid) {
+		/* Preserve monotonic last_pts_ns & max_abs_drift_ns while re-anchoring new sensor seq domain */
+		av->seq_reanchor = true;
+	}
+}
+
 uint64_t
 isp_av_sync_step(struct isp_av_sync *av, uint64_t raw_ns, uint64_t seq, uint64_t nominal_period_ns)
 {
@@ -9137,6 +9373,8 @@ isp_av_sync_step(struct isp_av_sync *av, uint64_t raw_ns, uint64_t seq, uint64_t
 		av->last_raw_ns = raw_ns;
 		av->last_seq = seq;
 		av->last_drift_ns = 0;
+		av->last_step_delta_ns = 0ULL;
+		av->seq_reanchor = false;
 		av->valid = true;
 		return raw_ns;
 	}
@@ -9147,14 +9385,84 @@ isp_av_sync_step(struct isp_av_sync *av, uint64_t raw_ns, uint64_t seq, uint64_t
 		av->pll_period_ns = (double)nom;
 	}
 
+	/* Wave 18: Seamless cross-sensor PTS grid re-anchor (new sensor seq starts at 0/1;
+	 * keeps strict monotonicity, <= 2 ms wall-clock lock, and 0 fake frame drops). */
+	if (av->seq_reanchor) {
+		if (raw_ns <= av->last_raw_ns) {
+			/* Reject stale out-of-order timestamp from old sensor without retrograding last_raw_ns */
+			uint64_t pts = av->last_pts_ns + 1000ULL;
+			av->stale_ooo_drops++;
+			av->last_step_delta_ns = 1000ULL;
+			av->last_pts_ns = pts;
+			return pts;
+		}
+		uint64_t pts;
+		if (raw_ns > av->last_pts_ns) {
+			uint64_t diff_ns = raw_ns - av->last_pts_ns;
+			uint64_t k = (diff_ns + nom / 2ULL) / nom;
+			if (k < 1ULL) k = 1ULL;
+			uint64_t grid_pts = (k <= (UINT64_MAX - av->last_pts_ns) / nom)
+			    ? (av->last_pts_ns + k * nom) : raw_ns;
+			int64_t drift = (grid_pts >= raw_ns) ?
+			    ((grid_pts - raw_ns <= (uint64_t)INT64_MAX) ? (int64_t)(grid_pts - raw_ns) : INT64_MAX) :
+			    ((raw_ns - grid_pts <= (uint64_t)INT64_MAX) ? -(int64_t)(raw_ns - grid_pts) : INT64_MIN);
+			if (drift > av->max_drift_ns) {
+				pts = (raw_ns <= UINT64_MAX - (uint64_t)av->max_drift_ns)
+				    ? (raw_ns + (uint64_t)av->max_drift_ns) : UINT64_MAX;
+			} else if (drift < -av->max_drift_ns) {
+				pts = (raw_ns > (uint64_t)av->max_drift_ns)
+				    ? (raw_ns - (uint64_t)av->max_drift_ns) : 0ULL;
+			} else {
+				pts = grid_pts;
+			}
+			if (pts <= av->last_pts_ns) {
+				pts = av->last_pts_ns + 1000ULL;
+			}
+		} else {
+			pts = av->last_pts_ns + 1000ULL;
+		}
+		int64_t final_drift = (pts >= raw_ns) ?
+		    ((pts - raw_ns <= (uint64_t)INT64_MAX) ? (int64_t)(pts - raw_ns) : INT64_MAX) :
+		    ((raw_ns - pts <= (uint64_t)INT64_MAX) ? -(int64_t)(raw_ns - pts) : INT64_MIN);
+		uint64_t abs_d = final_drift < 0 ? (uint64_t)(-(final_drift + 1LL)) + 1ULL : (uint64_t)final_drift;
+		if (abs_d > av->max_abs_drift_ns) {
+			av->max_abs_drift_ns = abs_d;
+		}
+		av->last_step_delta_ns = pts - av->last_pts_ns;
+		av->last_drift_ns = final_drift;
+		av->last_pts_ns = pts;
+		av->last_raw_ns = raw_ns;
+		av->last_seq = seq;
+		av->pll_period_ns = (double)nom;
+		av->seq_reanchor = false;
+		return pts;
+	}
+
+	/* Wave 18: Guard stale out-of-order timestamps without retrograding last_raw_ns / last_seq / PLL */
+	if (raw_ns <= av->last_raw_ns) {
+		uint64_t pts = av->last_pts_ns + 1000ULL;
+		av->stale_ooo_drops++;
+		av->last_step_delta_ns = 1000ULL;
+		av->last_pts_ns = pts;
+		if (pts >= raw_ns) {
+			uint64_t diff = pts - raw_ns;
+			av->last_drift_ns = (diff <= (uint64_t)INT64_MAX) ? (int64_t)diff : INT64_MAX;
+		} else {
+			uint64_t diff = raw_ns - pts;
+			av->last_drift_ns = (diff <= (uint64_t)INT64_MAX) ? -(int64_t)diff : INT64_MIN;
+		}
+		return pts;
+	}
+
 	uint64_t seq_delta = (seq > av->last_seq) ? (seq - av->last_seq) : 1ULL;
 	if (seq_delta > 1ULL && seq_delta <= 60ULL) {
 		av->drop_count += (seq_delta - 1ULL);
 	}
-	if (seq_delta > 60ULL || raw_ns <= av->last_raw_ns) {
+	if (seq_delta > 60ULL) {
 		uint64_t pts = raw_ns > av->last_pts_ns ? raw_ns : (av->last_pts_ns + 1000ULL);
 		av->resync_count++;
 		av->pll_period_ns = (double)nom;
+		av->last_step_delta_ns = pts - av->last_pts_ns;
 		av->last_pts_ns = pts;
 		av->last_raw_ns = raw_ns;
 		av->last_seq = seq;
@@ -9175,6 +9483,7 @@ isp_av_sync_step(struct isp_av_sync *av, uint64_t raw_ns, uint64_t seq, uint64_t
 		uint64_t pts = raw_ns > av->last_pts_ns ? raw_ns : (av->last_pts_ns + 1000ULL);
 		av->resync_count++;
 		av->pll_period_ns = (double)nom;
+		av->last_step_delta_ns = pts - av->last_pts_ns;
 		av->last_pts_ns = pts;
 		av->last_raw_ns = raw_ns;
 		av->last_seq = seq;
@@ -9218,6 +9527,7 @@ isp_av_sync_step(struct isp_av_sync *av, uint64_t raw_ns, uint64_t seq, uint64_t
 	if (abs_d > av->max_abs_drift_ns) {
 		av->max_abs_drift_ns = abs_d;
 	}
+	av->last_step_delta_ns = pts - av->last_pts_ns;
 	av->last_drift_ns = final_drift;
 	av->last_pts_ns = pts;
 	av->last_raw_ns = raw_ns;

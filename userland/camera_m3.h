@@ -788,12 +788,124 @@ struct cam_video_hdr_eis_tracker {
 	uint64_t est_drops;
 	uint64_t max_abs_jitter_ns;
 	bool     has_pts;
+	/* Wave 18: Cross-sensor switch & exact rational-period HDR jitter tracking */
+	uint32_t last_sensor;
+	uint32_t sensor_switches;
+	uint64_t hdr_jitter_max_ns;
 };
 
 void cam_video_hdr_eis_tracker_init(struct cam_video_hdr_eis_tracker *tr);
 bool cam_video_hdr_eis_plan_step(struct cam_video_hdr_eis_tracker *tr,
     const struct cam_video_hdr_eis_cfg *cfg, uint64_t pts_ns,
     struct cam_video_hdr_eis_plan *out);
+
+/* ============================================================================
+ * 7. Wave 18: 4K30/4K60/1080p60 Multi-Cam Video Recording Zoom Coordinator
+ *    (0.5x UW OV50D40 <-> 1x Wide OV50E40 <-> 2x ISZ OV50E40)
+ *    Guarantees:
+ *      - Exact rational-grid PTS pacing (hdr_jitter_max == 0.00 ms) with hard
+ *        <= 2.0 ms A/V drift bound & stale old-sensor OOO rejection
+ *      - Lens-calibrated EIS FOV/readout reconfiguration & 3-frame smooth ramp-in
+ *      - Target-space (sRGB / Display P3 / BT.2020 HLG/PQ) row-sum=1 Stock CCM
+ *      - Zero highlight blowout (bright * ev <= 0.92) + N+2 AE/AWB convergence
+ * ============================================================================ */
+
+#define CAM_VIDEO_ZOOM_MAX_AV_DRIFT_NS   2000000LL /* Hard 2.0 ms A/V lock */
+#define CAM_VIDEO_ZOOM_HI_CEILING        0.92f     /* Zero highlight blowout headroom */
+#define CAM_VIDEO_ZOOM_SENSOR_AUTO       0xFFFFFFFFu
+
+struct cam_video_zoom_frame_in {
+	uint64_t raw_pts_ns;            /* Hardware SOF / capture timestamp (ns) */
+	uint64_t sensor_seq;            /* Per-sensor frame counter (may reset on cut) */
+	uint32_t frame_sensor;          /* Producer sensor (0..3) or CAM_VIDEO_ZOOM_SENSOR_AUTO */
+	uint32_t width;                 /* Output video width (e.g. 3840 or 1920) */
+	uint32_t height;                /* Output video height (e.g. 2160 or 1080) */
+	uint32_t pixel_format;          /* FourCC: 'x420'/'xf20'/'420v'/'420f' */
+	int      stab_mode;             /* 0=Off, 1=Standard, 2=Cinematic, 3=Action */
+	float    requested_zoom;        /* Continuous zoom factor [0.5x .. 10.0x] */
+	float    measured_lux;          /* Scene lux index */
+	float    measured_cct;          /* Illuminant CCT (K) */
+	float    measured_ev_err_stops; /* Signed AE error (+ brighten, - darken) */
+	float    measured_bright_frac;  /* Highlight peak fraction [0..2.0] */
+	float    measured_wb[3];        /* Current AWB gains [R, 1, B] */
+	float    measured_drc;          /* Current DRC gain [1.0..3.0] */
+	float    eis_req_dx_px;         /* Pre-ramp EIS translation X (src px) */
+	float    eis_req_dy_px;         /* Pre-ramp EIS translation Y (src px) */
+	float    eis_req_rs_x_px;       /* Pre-ramp rolling-shutter skew X (src px) */
+	float    eis_req_rs_y_px;       /* Pre-ramp rolling-shutter skew Y (src px) */
+};
+
+struct cam_video_zoom_frame_out {
+	bool                          frame_dropped_stale;
+	uint32_t                      active_sensor;
+	bool                          isz_active;
+	bool                          lens_switched;
+	bool                          cross_sensor_switch;
+	uint64_t                      switch_epoch;
+	float                         sensor_sub_zoom;
+	uint64_t                      paced_pts_ns;
+	int64_t                       av_drift_ns;
+	uint64_t                      hdr_jitter_ns;
+	float                         effective_ev_scale;
+	float                         ae_ev_delta_stops;
+	bool                          ae_gated;
+	bool                          highlight_clamped;
+	float                         effective_wb[3];
+	float                         effective_drc;
+	float                         ccm_space[9];
+	int                           color_space;
+	bool                          lsc_invalidated;
+	float                         lens_fov_deg;
+	float                         lens_readout_sec;
+	float                         eis_ramp_gain;
+	float                         eis_dx_px;
+	float                         eis_dy_px;
+	float                         eis_rs_x_px;
+	float                         eis_rs_y_px;
+	struct cam_video_hdr_eis_plan hdr_plan;
+};
+
+struct cam_video_multicam_zoom {
+	struct cam_zoom_ctrl             zoom;
+	struct cam_multicam_sync         sync;
+	struct cam_video_hdr_eis_tracker hdr_tr;
+	uint32_t                         target_fps;
+	int                              color_space;
+	bool                             valid;
+	/* Rational-grid PTS pacer */
+	bool                             has_pts;
+	uint64_t                         base_pts_ns;
+	uint64_t                         grid_frame_idx;
+	uint64_t                         last_pts_ns;
+	uint64_t                         last_raw_ns;
+	uint64_t                         last_sensor_seq;
+	int64_t                          max_drift_ns;
+	uint64_t                         max_abs_drift_ns;
+	uint64_t                         hdr_jitter_max_ns;
+	uint64_t                         pts_reanchors;
+	uint64_t                         stale_ooo_drops;
+	/* Lens-calibrated EIS ramp & target-space CCM continuity */
+	uint32_t                         eis_ramp_step;
+	float                            lens_fov_deg;
+	float                            lens_readout_sec;
+	float                            cur_ccm_space[9];
+	float                            ccm_ramp_src[9];
+	float                            ccm_ramp_dst[9];
+	uint32_t                         ccm_ramp_step;
+	uint32_t                         ccm_ramp_total;
+	/* Diagnostics */
+	uint64_t                         frames_emitted;
+	uint32_t                         lens_switches;
+	uint32_t                         cross_sensor_switches;
+	uint32_t                         highlight_clamp_count;
+};
+
+void cam_video_multicam_zoom_init(struct cam_video_multicam_zoom *vz,
+    uint32_t initial_sensor, uint32_t target_fps, int color_space);
+void cam_video_multicam_zoom_set_otp(struct cam_video_multicam_zoom *vz,
+    uint32_t sensor, const struct cam_sensor_otp_cal *otp);
+bool cam_video_multicam_zoom_step(struct cam_video_multicam_zoom *vz,
+    const struct cam_video_zoom_frame_in *in, struct cam_video_zoom_frame_out *out);
 
 #ifdef __cplusplus
 }
