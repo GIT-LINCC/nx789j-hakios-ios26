@@ -2756,6 +2756,82 @@ dada_ddr_step_down_ib_w26(int eff_mode, bool panel_dark, uint32_t dark_ticks,
 }
 /* ---- End pure v58-w26 smooth light-load & dark-screen DDR IB tiering helpers ---- */
 
+/* ---- Pure v58-w28 camera/wake responsiveness & smart governor log cadence helpers (host-testable, FP_ARITH=0) ---- */
+#define DADA_GOV_W28_WAKE_GRACE_TICKS       25u     /* 500 ms bright wake animation grace (25 * 20 ms) */
+#define DADA_GOV_W28_LOG_VERBOSE_MS         2000u   /* dadacpu_log=1: exact 2 s verbose cadence */
+#define DADA_GOV_W28_LOG_BRIGHT_EVT_MS      10000u  /* bright cold-boot/thermal/state-change: exact 10 s */
+#define DADA_GOV_W28_LOG_BRIGHT_STEADY_MS   30000u  /* bright calm steady: 30 s (-66.7% console spam) */
+#define DADA_GOV_W28_LOG_DARK_EVT_MS        24000u  /* dark cold-boot/thermal/state-change: exact 24 s */
+#define DADA_GOV_W28_LOG_DARK_STEADY_MS     120000u /* dark deep standby steady: 120 s (-80% console spam) */
+#define DADA_GOV_W28_LOG_TEMP_ALERT_DC      700     /* >=70.0 C always logs at full cadence */
+#define DADA_GOV_W28_LOG_TEMP_DELTA_DC      30      /* >=3.0 C shift since last log triggers full cadence */
+
+static inline uint32_t
+dada_gov_sleep_ms_w28(uint32_t sleep_ms, bool dark_sleep, bool cam_live, bool wake_grace)
+{
+	if (!dark_sleep && (cam_live || wake_grace) && sleep_ms > WINDOW_MS) {
+		return WINDOW_MS;
+	}
+	return sleep_ms;
+}
+
+static inline bool
+dada_quiet_light_guard_w28(bool quiet_light, bool panel_dark, bool cam_live, bool wake_grace)
+{
+	if (!panel_dark && (cam_live || wake_grace)) {
+		return false;
+	}
+	return quiet_light;
+}
+
+static inline bool
+dada_gov_log_has_event_w28(int32_t temp, int32_t last_temp, int32_t gpu_temp, int32_t last_gpu_temp,
+    int tpress, uint32_t batt_lvl, bool throttled, bool panel_dark, bool last_dark,
+    bool acv_dropped, bool last_acv, uint32_t ddr_ib, uint32_t last_ddr_ib,
+    uint64_t perr, uint64_t c0_err, uint64_t c0_stray, uint64_t cl5_storm)
+{
+	if (tpress > 0 || batt_lvl > 0u || throttled) {
+		return true;
+	}
+	if (temp >= DADA_GOV_W28_LOG_TEMP_ALERT_DC || gpu_temp >= DADA_GOV_W28_LOG_TEMP_ALERT_DC) {
+		return true;
+	}
+	if (perr != 0ull || c0_err != 0ull || c0_stray != 0ull || cl5_storm != 0ull) {
+		return true;
+	}
+	if (panel_dark != last_dark || acv_dropped != last_acv || ddr_ib != last_ddr_ib) {
+		return true;
+	}
+	if (last_temp != INT32_MIN && temp != INT32_MIN) {
+		int64_t dt = (int64_t)temp - (int64_t)last_temp;
+		if (dt < 0) dt = -dt;
+		if (dt >= DADA_GOV_W28_LOG_TEMP_DELTA_DC) {
+			return true;
+		}
+	}
+	if (last_gpu_temp != INT32_MIN && gpu_temp != INT32_MIN) {
+		int64_t dg = (int64_t)gpu_temp - (int64_t)last_gpu_temp;
+		if (dg < 0) dg = -dg;
+		if (dg >= DADA_GOV_W28_LOG_TEMP_DELTA_DC) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline uint32_t
+dada_gov_log_span_ms_w28(bool gov_log, bool panel_dark, uint32_t emits, bool has_event)
+{
+	if (gov_log) {
+		return DADA_GOV_W28_LOG_VERBOSE_MS;
+	}
+	if (emits < 2u || has_event) {
+		return panel_dark ? DADA_GOV_W28_LOG_DARK_EVT_MS : DADA_GOV_W28_LOG_BRIGHT_EVT_MS;
+	}
+	return panel_dark ? DADA_GOV_W28_LOG_DARK_STEADY_MS : DADA_GOV_W28_LOG_BRIGHT_STEADY_MS;
+}
+/* ---- End pure v58-w28 camera/wake responsiveness & smart governor log cadence helpers ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -2811,7 +2887,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t ddr_dark_ib = nx789j ? NX789J_DDR_DEF_DARK_IB : 0x400u;
 	uint32_t ddr_acv_dark = 1, ddr_quiet = 0, gov_log = 0;
 	uint32_t dark_ticks = 0, bright_gpu_idle_ticks = 0, cur_ddr_ib = 0, batt_therm_lvl = 0;
+	uint32_t wake_grace_ticks = 0u, gov_log_emits = 0u;
+	int32_t last_log_temp = INT32_MIN, last_log_gpu_temp = INT32_MIN;
+	bool last_log_dark = false, last_log_acv = false;
+	uint32_t last_log_ddr_ib = 0u;
 	int32_t batt_dc = -2730;
+	extern bool hakios_dada_camera_streaming(void) __attribute__((weak));
 	uint64_t gpu_submits_was = (hakios_dada_gpu_total_submits != NULL) ? hakios_dada_gpu_total_submits() : 0ull;
 	bool gpu_dark_idle = false, gpu_bright_idle = false, acv_dropped = false, quiet_light = false;
 	struct dada_cl5_backoff_w22 cl5_bo = { 0 };
@@ -2972,7 +3053,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			sleep_ms = dada_gov_bright_sleep_ms_w17(sleep_ms, dark_sleep, g_gov_eff, g_cpu_profile,
 			    quiet_light, domains > 0 ? cpu_demand_khz[0] : 0u, domains > 1 ? cpu_demand_khz[1] : 0u,
 			    last_gpu_busy, gpu_ema, w10_touch);
-			if (leeway_ms == 0u) {
+			bool cam_live_sleep = (!dark_sleep && hakios_dada_camera_streaming != NULL &&
+			    hakios_dada_camera_streaming());
+			sleep_ms = dada_gov_sleep_ms_w28(sleep_ms, dark_sleep, cam_live_sleep, wake_grace_ticks > 0u);
+			if (sleep_ms <= WINDOW_MS) {
+				leeway_ms = 0u;
+			} else if (leeway_ms == 0u) {
 				leeway_ms = dada_gov_bright_leeway_ms_w10(sleep_ms, dark_sleep, coalesce);
 				leeway_ms = dada_gov_bright_leeway_ms_w17(leeway_ms, sleep_ms, dark_sleep, coalesce);
 			}
@@ -3161,9 +3247,16 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 
 		/* touch boost (dadaboost); suppressed when display is off & shortened when chassis is warm */
 		bool panel_dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+		bool cam_live = (!panel_dark && hakios_dada_camera_streaming != NULL && hakios_dada_camera_streaming());
 		if (panel_dark) {
 			if (dark_ticks < 1000) dark_ticks++;
+			wake_grace_ticks = 0u;
 		} else {
+			if (dark_ticks > 0u || panel_woken) {
+				wake_grace_ticks = DADA_GOV_W28_WAKE_GRACE_TICKS;
+			} else if (!short_sample && wake_grace_ticks > 0u) {
+				wake_grace_ticks--;
+			}
 			dark_ticks = 0;
 		}
 		int eff_mode = g_gov_eff;
@@ -3335,6 +3428,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			          touch_stage, p0_dem, p1_dem, gpu_ema, &quiet_light_ticks)
 			    : dada_quiet_light_update_w22(eff_mode, g_cpu_profile, panel_dark,
 			          touch_stage, p0_dem, p1_dem, gpu_ema, window_ms, &quiet_light_ticks);
+			quiet_light = dada_quiet_light_guard_w28(quiet_light, panel_dark, cam_live, wake_grace_ticks > 0u);
 			if (hakios_cpu_idle_set_quiet_light != NULL) {
 				hakios_cpu_idle_set_quiet_light(quiet_light);
 			}
@@ -3461,8 +3555,6 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 
 		/* dynamic RPMh DDR/LLCC floor when memlat is off: active -> mid -> idle -> dark */
 		if (ddr_dynamic) {
-			extern bool hakios_dada_camera_streaming(void) __attribute__((weak));
-			bool cam_live = (hakios_dada_camera_streaming != NULL && hakios_dada_camera_streaming());
 			uint32_t p0_khz = domains > 0 ? dom[0].khz[level[0]] : 0u;
 			uint32_t p0_dem = domains > 0 ? cpu_demand_khz[0] : 0u;
 			uint32_t p1_lvl = domains > 1 ? level[1] : 0u;
@@ -3542,75 +3634,100 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		}
 		{
 			uint64_t stat_ns = 0;
-			uint64_t log_span_ns = (uint64_t)(gov_log ? 2000u : (panel_dark ? 24000u : 10000u)) * NSEC_PER_MSEC;
+			uint64_t base_span_ns = (uint64_t)(gov_log ? DADA_GOV_W28_LOG_VERBOSE_MS :
+			    (panel_dark ? DADA_GOV_W28_LOG_DARK_EVT_MS : DADA_GOV_W28_LOG_BRIGHT_EVT_MS)) * NSEC_PER_MSEC;
 
 			absolutetime_to_nanoseconds(now - stat_t0, &stat_ns);
-			if (stat_ns >= log_span_ns && stat_samples > 0u) {
-				uint32_t span_s = (uint32_t)((stat_ns + (NSEC_PER_SEC / 2u)) / NSEC_PER_SEC);
-				uint32_t gpu_avg_pct = gpu_busy_sum / stat_samples / 10u;
-				if (span_s == 0u) {
-					span_s = 1u;
+			if (stat_ns >= base_span_ns && stat_samples > 0u) {
+				extern void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
+				extern void psci_smp_cl5_detail_stats(uint64_t *c0_cl5, uint64_t *c1_cl5, uint64_t *denied, uint32_t *osi_active) __attribute__((weak));
+				extern void psci_smp_cl5_guard_stats(uint64_t *trips, uint32_t *bright) __attribute__((weak));
+				extern void redwood_ufs_core0_stats(uint32_t *mode, uint32_t *fb, uint64_t *c4, uint64_t *cl5,
+				    uint64_t *sgi, uint64_t *tmr, uint64_t *err, uint64_t *stray, int64_t *last_err) __attribute__((weak));
+				uint64_t c4 = 0, cl5 = 0, perr = 0; int64_t lerr = 0;
+				uint64_t cl5_c0 = 0, cl5_c1 = 0, cl5_den = 0, cl5_st_now = 0; uint32_t osi_on = 0, cl5_br_now = 0;
+				uint32_t c0_m = 0, c0_fb = 0;
+				uint64_t c0_c4 = 0, c0_cl5 = 0, c0_sgi = 0, c0_tmr = 0, c0_err = 0, c0_st = 0;
+				int64_t c0_lerr = 0;
+				if (psci_smp_idle_stats != NULL) {
+					psci_smp_idle_stats(&c4, &cl5, &perr, &lerr);
+					if (psci_smp_cl5_detail_stats != NULL) {
+						psci_smp_cl5_detail_stats(&cl5_c0, &cl5_c1, &cl5_den, &osi_on);
+					}
+					if (psci_smp_cl5_guard_stats != NULL) {
+						psci_smp_cl5_guard_stats(&cl5_st_now, &cl5_br_now);
+					}
+					if (redwood_ufs_core0_stats != NULL) {
+						redwood_ufs_core0_stats(&c0_m, &c0_fb, &c0_c4, &c0_cl5, &c0_sgi, &c0_tmr, &c0_err, &c0_st, &c0_lerr);
+					}
 				}
-				if (gpu_avg_pct > 100u) {
-					gpu_avg_pct = 100u;
-				}
-				g_stat_gpu_avg_busy = gpu_avg_pct;
-				say("governor: cpu %u kHz (level %u/%u, busiest %u%%) prime %u kHz (level %u/%u, busiest %u%%); GPU %u MHz "
-				    "(cap %u MHz, busiest %u%%); hottest %d.%d C (sensor %u), the GPU's %d C (gavg %u%% eff=%d ddr=%#x)\n",
-				    dom[0].khz[level[0]], level[0], cap[0],
-				    busy_shown[0] / 10, domains > 1 ? dom[1].khz[level[1]] : 0, domains > 1 ? level[1] : 0,
-				    domains > 1 ? cap[1] : 0, busy_shown[1] / 10, gpu_mhz[gpu], gpu_mhz[gpu_cap], gpu_busy_shown / 10,
-				    temp / 10, (temp < 0 ? -temp : temp) % 10, hot_where, gpu_temp / 10,
-				    gpu_avg_pct, eff_mode, cur_ddr_ib);
-				{
-					char each[96];
-					int at = 0;
+				bool throttled_now = (domains > 0u && cap[0] < dom[0].top_sustained) ||
+				    (domains > 1u && cap[1] < dom[1].top_sustained) || (gpu_cap < gpu_high);
+				bool has_evt = dada_gov_log_has_event_w28(temp, last_log_temp, gpu_temp, last_log_gpu_temp,
+				    g_thermal_pressure, batt_therm_lvl, throttled_now, panel_dark, last_log_dark,
+				    acv_dropped, last_log_acv, cur_ddr_ib, last_log_ddr_ib,
+				    perr, c0_err, c0_st, cl5_st_now);
+				uint64_t eff_span_ns = (uint64_t)dada_gov_log_span_ms_w28(gov_log != 0u, panel_dark,
+				    gov_log_emits, has_evt) * NSEC_PER_MSEC;
+				if (stat_ns >= eff_span_ns) {
+					uint32_t span_s = (uint32_t)((stat_ns + (NSEC_PER_SEC / 2u)) / NSEC_PER_SEC);
+					uint32_t gpu_avg_pct = gpu_busy_sum / stat_samples / 10u;
+					if (span_s == 0u) {
+						span_s = 1u;
+					}
+					if (gpu_avg_pct > 100u) {
+						gpu_avg_pct = 100u;
+					}
+					g_stat_gpu_avg_busy = gpu_avg_pct;
+					say("governor: cpu %u kHz (level %u/%u, busiest %u%%) prime %u kHz (level %u/%u, busiest %u%%); GPU %u MHz "
+					    "(cap %u MHz, busiest %u%%); hottest %d.%d C (sensor %u), the GPU's %d C (gavg %u%% eff=%d ddr=%#x)\n",
+					    dom[0].khz[level[0]], level[0], cap[0],
+					    busy_shown[0] / 10, domains > 1 ? dom[1].khz[level[1]] : 0, domains > 1 ? level[1] : 0,
+					    domains > 1 ? cap[1] : 0, busy_shown[1] / 10, gpu_mhz[gpu], gpu_mhz[gpu_cap], gpu_busy_shown / 10,
+					    temp / 10, (temp < 0 ? -temp : temp) % 10, hot_where, gpu_temp / 10,
+					    gpu_avg_pct, eff_mode, cur_ddr_ib);
+					{
+						char each[96];
+						int at = 0;
 
-					for (uint32_t c = 0; c < cpus; c++) {
-						uint32_t pct = cpu_busy_sum[c] / stat_samples / 10u;
-						if (pct > 100u) {
-							pct = 100u;
+						for (uint32_t c = 0; c < cpus; c++) {
+							uint32_t pct = cpu_busy_sum[c] / stat_samples / 10u;
+							if (pct > 100u) {
+								pct = 100u;
+							}
+							at += snprintf(each + at, sizeof(each) - (size_t)at, " %u", pct);
+							cpu_busy_sum[c] = 0;
 						}
-						at += snprintf(each + at, sizeof(each) - (size_t)at, " %u", pct);
-						cpu_busy_sum[c] = 0;
-					}
-					extern void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
-					extern void psci_smp_cl5_detail_stats(uint64_t *c0_cl5, uint64_t *c1_cl5, uint64_t *denied, uint32_t *osi_active) __attribute__((weak));
-					extern void redwood_ufs_core0_stats(uint32_t *mode, uint32_t *fb, uint64_t *c4, uint64_t *cl5,
-					    uint64_t *sgi, uint64_t *tmr, uint64_t *err, uint64_t *stray, int64_t *last_err) __attribute__((weak));
-					if (psci_smp_idle_stats != NULL) {
-						uint64_t c4 = 0, cl5 = 0, perr = 0; int64_t lerr = 0;
-						uint64_t cl5_c0 = 0, cl5_c1 = 0, cl5_den = 0; uint32_t osi_on = 0;
-						uint32_t c0_m = 0, c0_fb = 0;
-						uint64_t c0_c4 = 0, c0_cl5 = 0, c0_sgi = 0, c0_tmr = 0, c0_err = 0, c0_st = 0;
-						int64_t c0_lerr = 0;
-						psci_smp_idle_stats(&c4, &cl5, &perr, &lerr);
-						if (psci_smp_cl5_detail_stats != NULL) {
-							psci_smp_cl5_detail_stats(&cl5_c0, &cl5_c1, &cl5_den, &osi_on);
-						}
-						if (redwood_ufs_core0_stats != NULL) {
-							redwood_ufs_core0_stats(&c0_m, &c0_fb, &c0_c4, &c0_cl5, &c0_sgi, &c0_tmr, &c0_err, &c0_st, &c0_lerr);
-						}
-						if (c0_m != 0u) {
-							say("governor: each CPU busy %% over %u s:%s | psci c4=%llu cl5=%llu(%llu/%llu,d=%llu,osi=%u) err=%llu(%lld) acv=%d c0(m=%u,fb=%u,c4=%llu,cl5=%llu,sgi=%llu,tmr=%llu,st=%llu)\n",
-							    span_s, each, c4, cl5, cl5_c0, cl5_c1, cl5_den, osi_on, perr, lerr, acv_dropped ? 0 : 1,
-							    c0_m, c0_fb, c0_c4, c0_cl5, c0_sgi, c0_tmr, c0_st);
+						if (psci_smp_idle_stats != NULL) {
+							if (c0_m != 0u) {
+								say("governor: each CPU busy %% over %u s:%s | psci c4=%llu cl5=%llu(%llu/%llu,d=%llu,osi=%u) err=%llu(%lld) acv=%d c0(m=%u,fb=%u,c4=%llu,cl5=%llu,sgi=%llu,tmr=%llu,st=%llu)\n",
+								    span_s, each, c4, cl5, cl5_c0, cl5_c1, cl5_den, osi_on, perr, lerr, acv_dropped ? 0 : 1,
+								    c0_m, c0_fb, c0_c4, c0_cl5, c0_sgi, c0_tmr, c0_st);
+							} else {
+								say("governor: each CPU busy %% over %u s:%s | psci c4=%llu cl5=%llu err=%llu(%lld) acv=%d\n",
+								    span_s, each, c4, cl5, perr, lerr, acv_dropped ? 0 : 1);
+							}
 						} else {
-							say("governor: each CPU busy %% over %u s:%s | psci c4=%llu cl5=%llu err=%llu(%lld) acv=%d\n",
-							    span_s, each, c4, cl5, perr, lerr, acv_dropped ? 0 : 1);
+							say("governor: each CPU busy %% over %u s:%s\n", span_s, each);
 						}
-					} else {
-						say("governor: each CPU busy %% over %u s:%s\n", span_s, each);
 					}
+					if (memlat_running && memlat_readback) {
+						memlat_votes("now");
+					}
+					if (gov_log_emits < UINT32_MAX) {
+						gov_log_emits++;
+					}
+					last_log_temp = temp;
+					last_log_gpu_temp = gpu_temp;
+					last_log_dark = panel_dark;
+					last_log_acv = acv_dropped;
+					last_log_ddr_ib = cur_ddr_ib;
+					busy_shown[0] = busy_shown[1] = busy_shown[2] = busy_shown[3] = 0;
+					gpu_busy_shown = 0;
+					gpu_busy_sum = 0;
+					stat_samples = 0;
+					stat_t0 = now;
 				}
-				if (memlat_running && memlat_readback) {
-					memlat_votes("now");
-				}
-				busy_shown[0] = busy_shown[1] = busy_shown[2] = busy_shown[3] = 0;
-				gpu_busy_shown = 0;
-				gpu_busy_sum = 0;
-				stat_samples = 0;
-				stat_t0 = now;
 			}
 		}
 	}

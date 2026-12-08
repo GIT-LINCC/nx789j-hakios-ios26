@@ -183,6 +183,7 @@ static uint64_t hc_switch_in_count, hc_switch_out_count;
 static uint32_t hc_in_flight;
 /* where the time goes: doorbell reads while waiting, waits for a free slot, taking hc_lock, how many in flight */
 static uint64_t hc_polls, hc_slot_waits, hc_slot_wait_ticks, hc_lock_ticks, hc_flight_hist[6];
+static uint32_t hc_slot_waiters;                /* threads currently sleeping on &hc_free (hc_lock) */
 
 static LCK_GRP_DECLARE(hc_lck_grp, "redwood-ufshc");
 static LCK_MTX_DECLARE(hc_lock, &hc_lck_grp);
@@ -806,9 +807,24 @@ hc_poller(__unused void *arg, __unused wait_result_t wr)
 	}
 }
 
+/* Lazy error-path formatter so successful reads/writes pay 0 snprintf overhead. */
+static const char *
+hc_format_io_what(char *buf, size_t cap, const char *what, bool is_write, uint8_t lun, uint32_t lba, uint32_t blocks)
+{
+	if (what != NULL) {
+		return what;
+	}
+	if (is_write) {
+		snprintf(buf, cap, "LUN %u WRITE blocks %u..%u", lun, lba, lba + blocks - 1u);
+	} else {
+		snprintf(buf, cap, "LUN %u, blocks %u..%u", lun, lba, lba + blocks - 1u);
+	}
+	return buf;
+}
+
 /* Until the controller is done with the slot's command; then whether it went well. */
 static int
-hc_complete(struct hc_slot *s, const char *what, bool tur)
+hc_complete_ex(struct hc_slot *s, const char *what, bool tur, bool is_write, uint8_t lun, uint32_t lba, uint32_t blocks)
 {
 	uint64_t started = mach_absolute_time(), us;
 	volatile const uint8_t *r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
@@ -824,25 +840,30 @@ hc_complete(struct hc_slot *s, const char *what, bool tur)
 		struct timespec second = { 1, 0 };
 
 		lck_mtx_lock(&hc_lock);
-		hc_sleeps++;
-		hc_waiting |= bit;
-		if (hc_poller_asleep) {
-			wakeup((void *)&hc_waiting);
-		}
-		while ((hc_done & bit) == 0) {
-			(void)msleep(s, &hc_lock, PRIBIO, "ufshc-io", &second);
-			us = hc_us_since(started);
-			if ((hc_done & bit) == 0 && us > TIMEOUT_MS * 1000ULL) {
-				hc_waiting &= ~bit;
-				lck_mtx_unlock(&hc_lock);
-				hc_say("ufs: native: slot %u (%s) not done in %u s (doorbell %08x, IS %08x, HCS %08x): "
-				    "this path is off from now on\n", s->number, what, TIMEOUT_MS / 1000, hc_read(UFSHC_UTRLDBR),
-				    hc_read(UFSHC_IS), hc_read(UFSHC_HCS));
-				hc_off();
-				return ETIMEDOUT;
+		/* v58-w28: recheck doorbell under hc_lock before waking poller/sleeping. */
+		if ((hc_read(UFSHC_UTRLDBR) & bit) != 0u) {
+			hc_sleeps++;
+			hc_waiting |= bit;
+			if (hc_poller_asleep) {
+				wakeup((void *)&hc_waiting);
 			}
+			while ((hc_done & bit) == 0) {
+				(void)msleep(s, &hc_lock, PRIBIO, "ufshc-io", &second);
+				us = hc_us_since(started);
+				if ((hc_done & bit) == 0 && us > TIMEOUT_MS * 1000ULL) {
+					char wbuf[64];
+					const char *wstr = hc_format_io_what(wbuf, sizeof(wbuf), what, is_write, lun, lba, blocks);
+					hc_waiting &= ~bit;
+					lck_mtx_unlock(&hc_lock);
+					hc_say("ufs: native: slot %u (%s) not done in %u s (doorbell %08x, IS %08x, HCS %08x): "
+					    "this path is off from now on\n", s->number, wstr, TIMEOUT_MS / 1000, hc_read(UFSHC_UTRLDBR),
+					    hc_read(UFSHC_IS), hc_read(UFSHC_HCS));
+					hc_off();
+					return ETIMEDOUT;
+				}
+			}
+			hc_done &= ~bit;
 		}
-		hc_done &= ~bit;
 		lck_mtx_unlock(&hc_lock);
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
@@ -853,9 +874,11 @@ hc_complete(struct hc_slot *s, const char *what, bool tur)
 	ocs = s->utrd[2] & 0xff;
 	if (ocs != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[3] != s->number || r[6] != 0 ||
 	    (r[7] != 0 && !(tur && r[7] == 0x02))) {
+		char wbuf[64];
+		const char *wstr = hc_format_io_what(wbuf, sizeof(wbuf), what, is_write, lun, lba, blocks);
 		/* sense data follows the 32 bytes of the header: its length (2), then the fixed format */
 		hc_say("ufs: native: slot %u (%s): OCS %x, response %02x tag %02x, response %02x status %02x, "
-		    "sense key %x asc %02x ascq %02x\n", s->number, what, ocs, r[0], r[3], r[6], r[7],
+		    "sense key %x asc %02x ascq %02x\n", s->number, wstr, ocs, r[0], r[3], r[6], r[7],
 		    r[34 + 2] & 0x0f, r[34 + 12], r[34 + 13]);
 		if (!tur) {
 			os_atomic_inc(&hc_errors, relaxed);
@@ -863,6 +886,12 @@ hc_complete(struct hc_slot *s, const char *what, bool tur)
 		return EIO;
 	}
 	return 0;
+}
+
+static int
+hc_complete(struct hc_slot *s, const char *what, bool tur)
+{
+	return hc_complete_ex(s, what, tur, false, 0u, 0u, 0u);
 }
 
 /*
@@ -936,6 +965,10 @@ extern bool ufshc_v24_quiesce_can_cancel_call(void) __attribute__((weak));
 extern void ufshc_v24_on_quiesce(void) __attribute__((weak));
 extern uint32_t ufshc_v26_bw_gating_delay_ms(void) __attribute__((weak));
 extern void ufshc_v26_on_bw_on_locked(void) __attribute__((weak));
+extern bool ufshc_v28_idle_call_try_skip_arm(uint32_t gate_ms) __attribute__((weak));
+extern void ufshc_v28_idle_call_note_armed(void) __attribute__((weak));
+extern void ufshc_v28_idle_call_note_disarmed(void) __attribute__((weak));
+extern uint64_t ufshc_v28_idle_rearm_us(uint64_t elapsed_us, uint32_t gate_ms) __attribute__((weak));
 
 static uint32_t
 ufs_rcg_hz(vm_offset_t page, uint32_t rcg)
@@ -989,12 +1022,16 @@ ufshc_power_idle_cb(__unused thread_call_param_t p0, __unused thread_call_param_
 		return;
 	}
 	lck_mtx_lock(&ufs_power_lock);
+	if (ufshc_v28_idle_call_note_disarmed != NULL) {
+		ufshc_v28_idle_call_note_disarmed();
+	}
 	if (ufs_bw_on && !hc_dead && !hc_closed && !ufs_power_quiesced &&
 	    os_atomic_load(&hc_in_flight, relaxed) == 0 &&
 	    os_atomic_load(&ufs_io_in_flight, relaxed) == 0) {
 		uint32_t gate_ms = (ufshc_v26_bw_gating_delay_ms != NULL)
 		    ? ufshc_v26_bw_gating_delay_ms() : UFS_GATING_DELAY_MS;
-		if (hc_us_since(os_atomic_load(&ufs_bw_last, relaxed)) >= (uint64_t)gate_ms * 1000ULL) {
+		uint64_t elapsed_us = hc_us_since(os_atomic_load(&ufs_bw_last, acquire));
+		if (elapsed_us >= (uint64_t)gate_ms * 1000ULL) {
 			bool ok = ufshc_power_bandwidth(false);
 			os_atomic_store(&ufs_bw_on, false, release);
 			uint64_t offs = ++ufs_bw_offs;
@@ -1009,7 +1046,16 @@ ufshc_power_idle_cb(__unused thread_call_param_t p0, __unused thread_call_param_
 			}
 		} else if (ufs_idle_call != NULL) {
 			uint64_t deadline = 0;
-			clock_interval_to_deadline(gate_ms, NSEC_PER_MSEC, &deadline);
+			if (ufshc_v28_idle_rearm_us != NULL) {
+				uint64_t rem_us = ufshc_v28_idle_rearm_us(elapsed_us, gate_ms);
+				uint32_t rem_ms = (uint32_t)((rem_us + 999ULL) / 1000ULL);
+				clock_interval_to_deadline(rem_ms > 0u ? rem_ms : 1u, NSEC_PER_MSEC, &deadline);
+			} else {
+				clock_interval_to_deadline(gate_ms, NSEC_PER_MSEC, &deadline);
+			}
+			if (ufshc_v28_idle_call_note_armed != NULL) {
+				ufshc_v28_idle_call_note_armed();
+			}
 			(void)thread_call_enter_delayed(ufs_idle_call, deadline);
 		}
 	} else if (!ufs_bw_on && !hc_dead && !hc_closed && !ufs_power_quiesced &&
@@ -1082,6 +1128,9 @@ ufshc_power_busy(void)
 			if (!ufs_bw_on) {
 				bool ok = ufshc_power_bandwidth(true);
 				os_atomic_store(&ufs_bw_on, true, release);
+				if (ufshc_v28_idle_call_note_disarmed != NULL) {
+					ufshc_v28_idle_call_note_disarmed();
+				}
 				if (ufshc_v26_on_bw_on_locked != NULL) {
 					ufshc_v26_on_bw_on_locked();
 				}
@@ -1106,8 +1155,14 @@ ufshc_power_maybe_schedule_idle(void)
 		uint64_t deadline = 0;
 		uint32_t gate_ms = (ufshc_v26_bw_gating_delay_ms != NULL)
 		    ? ufshc_v26_bw_gating_delay_ms() : UFS_GATING_DELAY_MS;
-		os_atomic_store(&ufs_bw_last, mach_absolute_time(), relaxed);
+		__atomic_store_n(&ufs_bw_last, mach_absolute_time(), __ATOMIC_SEQ_CST);
+		if (ufshc_v28_idle_call_try_skip_arm != NULL && ufshc_v28_idle_call_try_skip_arm(gate_ms)) {
+			return;
+		}
 		clock_interval_to_deadline(gate_ms, NSEC_PER_MSEC, &deadline);
+		if (ufshc_v28_idle_call_note_armed != NULL) {
+			ufshc_v28_idle_call_note_armed();
+		}
 		(void)thread_call_enter_delayed(ufs_idle_call, deadline);
 	}
 }
@@ -1529,6 +1584,43 @@ ufs_v26_on_dark_hold_cancel(bool was_pending, bool panel_dark, uint64_t now_us,
 }
 /* ---- End pure v58-w26 UFS adaptive BW gating, sustained dark-hold & SM8750 AH8/HWCG safety helpers ---- */
 
+/* ---- Pure v58-w28 UFS idle-timer coalescing & exact re-arm helpers (host-testable, FP_ARITH=0) ---- */
+#define UFS_W28_REARM_MIN_US            5000ULL /* 5 ms floor on remaining-time re-arm */
+
+/*
+ * Skip redundant thread_call_enter_delayed() spinlock re-arms under high-IOPS QD=1 bursts:
+ *   When ufs_idle_call is already armed and less than half of gate_ms has elapsed since arming,
+ *   stamping ufs_bw_last (SEQ_CST) is sufficient because the pending callback will inspect
+ *   ufs_bw_last and either retire or re-arm cleanly for the exact remaining interval.
+ */
+static inline bool
+ufs_v28_should_skip_idle_arm(bool armed, uint64_t armed_at_us, uint64_t now_us, uint32_t gate_ms)
+{
+	if (!armed || gate_ms == 0u || now_us < armed_at_us) {
+		return false;
+	}
+	uint64_t half_gate_us = (uint64_t)gate_ms * 500ULL;
+	return (now_us - armed_at_us) < half_gate_us;
+}
+
+static inline uint64_t
+ufs_v28_rearm_delay_us(uint64_t elapsed_us, uint32_t gate_ms)
+{
+	uint64_t gate_us = (uint64_t)(gate_ms == 0u ? UFS_GATING_DELAY_MS : gate_ms) * 1000ULL;
+	if (elapsed_us >= gate_us) {
+		return UFS_W28_REARM_MIN_US;
+	}
+	uint64_t rem = gate_us - elapsed_us;
+	if (rem < UFS_W28_REARM_MIN_US) {
+		return UFS_W28_REARM_MIN_US;
+	}
+	if (rem > gate_us) {
+		return gate_us;
+	}
+	return rem;
+}
+/* ---- End pure v58-w28 UFS idle-timer coalescing & exact re-arm helpers ---- */
+
 extern int get_preemption_level(void);
 
 extern const char *hakios_soc_device(void) __attribute__((weak));
@@ -1569,6 +1661,9 @@ static uint64_t ufs_v26_last_bw_on_us;
 static uint32_t ufs_v26_bw_burst_streak;
 static uint32_t ufs_v26_last_gate_ms = UFS_GATING_DELAY_MS;
 static uint32_t ufs_v26_ah8_refused;
+static volatile uint32_t ufs_v28_idle_armed;
+static volatile uint64_t ufs_v28_idle_armed_at_us;
+static volatile uint64_t ufs_v28_idle_arm_skips;
 
 static bool ufs_v24_ah8_en;
 static bool ufs_v24_cap_ah8;
@@ -2028,14 +2123,15 @@ ufshc_v24_sysctl_append(char *buf, size_t cap)
 
 	return snprintf(buf, cap,
 	    " scaled=%u scale_dn=%llu scale_up=%llu scale_err=%u io_err_latch=%u cap_ah8=%u ah8_en=%u ahit=0x%x ah8_cfg=0x%x hwcg=0x%x"
-	    " dark_hold_ms=%u hold_defer=%llu eff_hold_ms=%u thrash_ext=%llu bw_ms=%u ah8_ref=%u",
+	    " dark_hold_ms=%u hold_defer=%llu eff_hold_ms=%u thrash_ext=%llu bw_ms=%u ah8_ref=%u arm_sk=%llu",
 	    os_atomic_load(&ufs_v24_scaled_down, relaxed) ? 1u : 0u,
 	    (unsigned long long)ufs_v24_scale_dn, (unsigned long long)ufs_v24_scale_up,
 	    ufs_v24_scale_err, ufs_v24_io_err_latch, ufs_v24_cap_ah8 ? 1u : 0u,
 	    ufs_v24_ah8_active ? 1u : 0u, cur_ahit, cur_cfg, ufs_v24_hwcg_mask,
 	    ufs_v24_dark_hold_ms, (unsigned long long)ufs_v24_hold_defer,
 	    ufs_v24_eff_hold_ms, (unsigned long long)ufs_v24_thrash_ext,
-	    ufs_v26_last_gate_ms, ufs_v26_ah8_refused);
+	    ufs_v26_last_gate_ms, ufs_v26_ah8_refused,
+	    (unsigned long long)__atomic_load_n(&ufs_v28_idle_arm_skips, __ATOMIC_RELAXED));
 }
 
 bool
@@ -2095,6 +2191,42 @@ ufshc_v26_bw_gating_delay_ms(void)
 	return ms;
 }
 
+bool
+ufshc_v28_idle_call_try_skip_arm(uint32_t gate_ms)
+{
+	uint32_t armed = __atomic_load_n(&ufs_v28_idle_armed, __ATOMIC_SEQ_CST);
+	if (armed == 0u) {
+		return false;
+	}
+	uint64_t armed_at = __atomic_load_n(&ufs_v28_idle_armed_at_us, __ATOMIC_ACQUIRE);
+	uint64_t now_us = (ufs_v24_init_time != 0ull) ? hc_us_since(ufs_v24_init_time) : 0ull;
+	if (ufs_v28_should_skip_idle_arm(true, armed_at, now_us, gate_ms)) {
+		(void)__atomic_add_fetch(&ufs_v28_idle_arm_skips, 1ull, __ATOMIC_RELAXED);
+		return true;
+	}
+	return false;
+}
+
+void
+ufshc_v28_idle_call_note_armed(void)
+{
+	uint64_t now_us = (ufs_v24_init_time != 0ull) ? hc_us_since(ufs_v24_init_time) : 0ull;
+	__atomic_store_n(&ufs_v28_idle_armed_at_us, now_us, __ATOMIC_RELEASE);
+	__atomic_store_n(&ufs_v28_idle_armed, 1u, __ATOMIC_SEQ_CST);
+}
+
+void
+ufshc_v28_idle_call_note_disarmed(void)
+{
+	__atomic_store_n(&ufs_v28_idle_armed, 0u, __ATOMIC_SEQ_CST);
+}
+
+uint64_t
+ufshc_v28_idle_rearm_us(uint64_t elapsed_us, uint32_t gate_ms)
+{
+	return ufs_v28_rearm_delay_us(elapsed_us, gate_ms);
+}
+
 static struct hc_slot *
 hc_take(bool wait)
 {
@@ -2107,9 +2239,11 @@ hc_take(bool wait)
 		uint64_t w0 = mach_absolute_time();
 
 		hc_slot_waits++;
+		hc_slot_waiters++;
 		while (hc_free == 0 && wait && !hc_dead && hc_in) {
 			msleep(&hc_free, &hc_lock, PRIBIO, "ufshc", NULL);
 		}
+		hc_slot_waiters--;
 		hc_slot_wait_ticks += mach_absolute_time() - w0;
 	}
 	if (hc_free != 0 && hc_in && !hc_dead) {
@@ -2135,7 +2269,9 @@ hc_give(struct hc_slot *s)
 	lck_mtx_lock(&hc_lock);
 	hc_free |= 1u << (s - hc_slots);
 	rem = --hc_in_flight;
-	wakeup(&hc_free);
+	if (hc_slot_waiters != 0u) {
+		wakeup(&hc_free);
+	}
 	lck_mtx_unlock(&hc_lock);
 	if (rem == 0) {
 		ufshc_power_maybe_schedule_idle();
@@ -2218,11 +2354,9 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 		/* the oldest one done, copied out, its slot free again */
 		if (head != tail) {
 			typeof(q[0]) *e = &q[head % SLOTS];
-			char what[48];
 			int r;
 
-			snprintf(what, sizeof(what), "LUN %u, blocks %u..%u", lun, e->lba, e->lba + e->blocks - 1);
-			r = hc_complete(e->slot, what, false);
+			r = hc_complete_ex(e->slot, NULL, false, false, lun, e->lba, e->blocks);
 			if (r == 0) {
 				FlushPoC_DcacheRegion((vm_offset_t)e->slot->data, (size_t)e->blocks * BLOCK);
 				os_atomic_inc(&hc_requests, relaxed);
@@ -2322,11 +2456,9 @@ ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
 		}
 		if (head != tail) {
 			typeof(q[0]) *e = &q[head % SLOTS];
-			char what[56];
 			int r;
 
-			snprintf(what, sizeof(what), "LUN 0 WRITE blocks %u..%u", e->lba, e->lba + e->blocks - 1);
-			r = hc_complete(e->slot, what, false);
+			r = hc_complete_ex(e->slot, NULL, false, true, 0u, e->lba, e->blocks);
 			if (r == 0) {
 				os_atomic_inc(&hc_writes, relaxed);
 				os_atomic_add(&hc_write_bytes, (uint64_t)e->blocks * BLOCK, relaxed);
