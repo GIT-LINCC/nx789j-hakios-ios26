@@ -72,11 +72,13 @@ static bool g_is_appleaccountd = false;
 static bool g_is_preferences = false;
 static bool g_is_passd = false;
 static bool g_is_itunescloudd = false;
+static bool g_is_fp_guard_only = false;
 static bool g_is_akd = false;
 static bool g_is_mad = false;
 static bool g_needs_kc_compat = false;
 static bool g_fp_force_probe = false;
 static volatile int g_itunescloudd_all_done = 0;
+static volatile int g_fp_guard_only_all_done = 0;
 
 /* BEGIN RW_V54_AUTH_LOGIC */
 typedef enum {
@@ -1775,6 +1777,90 @@ rw_store_should_register_late_hooks_w21(
 	    is_passd, is_preferences, is_akd,
 	    passd_all_done, pref_all_done, akd_all_done);
 }
+
+/*
+ * v58-wave22: LaunchDaemon-plist-only presence gate (stock APFS still retains
+ * /usr/sbin/fairplayd* binaries even when LaunchDaemon plists are absent) +
+ * C-level libxpc FairPlay IPC interception (bootstrap_look_up / bootstrap_look_up2 /
+ * xpc_connection_create_mach_service) + expanded fp_guard_only process roster.
+ */
+#define RW_FP_BOOTSTRAP_UNKNOWN_SERVICE 1102
+
+static inline __attribute__((unused)) bool
+rw_proc_is_fp_guard_only(const char *proc)
+{
+	static const char *const k_procs[] = {
+		"itunescloudd",
+		"amsondevicestoraged",
+		"adprivacyd",
+		"promotedcontentd",
+		"absd",
+	};
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	for (size_t i = 0u; i < sizeof(k_procs) / sizeof(k_procs[0]); i++) {
+		if (strcmp(proc, k_procs[i]) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline __attribute__((unused)) bool
+rw_store_proc_wants_fp_guard_w22(bool is_store_proc, bool is_passd, bool is_fp_guard_only)
+{
+	return rw_store_proc_wants_fp_guard(is_store_proc, is_passd, is_fp_guard_only);
+}
+
+static inline __attribute__((unused)) bool
+rw_store_should_install_fp_ipc_hooks(
+    bool is_store_proc,
+    bool is_passd,
+    bool is_fp_guard_only,
+    bool fp_plist_present,
+    bool force_probe)
+{
+	if (!rw_store_proc_wants_fp_guard_w22(is_store_proc, is_passd, is_fp_guard_only)) {
+		return false;
+	}
+	return !fp_plist_present && !force_probe;
+}
+
+static inline __attribute__((unused)) bool
+rw_store_should_short_circuit_bootstrap(bool fp_unavailable, const char *service_name)
+{
+	if (!fp_unavailable || service_name == NULL || service_name[0] != 'c') {
+		return false;
+	}
+	return rw_store_is_blocked_fairplay_xpc(true, service_name);
+}
+
+static inline __attribute__((unused)) bool
+rw_store_image_wants_rehook_w22(
+    bool is_passd,
+    bool is_preferences,
+    bool is_fp_guard_only,
+    const char *base)
+{
+	return rw_store_image_wants_rehook_w21(is_passd, is_preferences, is_fp_guard_only, base);
+}
+
+static inline __attribute__((unused)) bool
+rw_store_should_register_late_hooks_w22(
+    bool is_passd,
+    bool is_preferences,
+    bool is_akd,
+    bool is_fp_guard_only,
+    bool passd_all_done,
+    bool pref_all_done,
+    bool akd_all_done,
+    bool fp_guard_only_all_done)
+{
+	return rw_store_should_register_late_hooks_w21(
+	    is_passd, is_preferences, is_akd, is_fp_guard_only,
+	    passd_all_done, pref_all_done, akd_all_done, fp_guard_only_all_done);
+}
 /* END RW_V54_AUTH_LOGIC */
 
 #define RW_STORE_CONSOLE_LOG_PRIMARY "/private/var/tmp/store_console.log"
@@ -2114,6 +2200,33 @@ rw_cb_ok(pthread_mutex_t *mu, rw_backoff_state_t *cb)
 static uint32_t g_fp_backoff_log_cnt = 0u;
 static volatile int g_fp_disk_cache = 0; /* 0=unprobed, 1=present, -1=absent */
 
+typedef void (*rw_mshook_fn_t)(void *sym, void *rep, void **orig);
+static pthread_mutex_t g_mshook_mu = PTHREAD_MUTEX_INITIALIZER;
+static rw_mshook_fn_t g_mshook_fn = NULL;
+static int g_mshook_tried = 0;
+
+static rw_mshook_fn_t
+rw_resolve_mshook(void)
+{
+	if (__atomic_load_n(&g_mshook_tried, __ATOMIC_ACQUIRE) != 0) {
+		return __atomic_load_n(&g_mshook_fn, __ATOMIC_ACQUIRE);
+	}
+	pthread_mutex_lock(&g_mshook_mu);
+	if (__atomic_load_n(&g_mshook_tried, __ATOMIC_RELAXED) == 0) {
+		void *h = dlopen("/var/jb/usr/lib/libsubstrate.dylib", RTLD_NOW | RTLD_LOCAL);
+		if (h == NULL) {
+			h = dlopen("/var/jb/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate",
+			    RTLD_NOW | RTLD_LOCAL);
+		}
+		rw_mshook_fn_t fn = (h != NULL) ? (rw_mshook_fn_t)dlsym(h, "MSHookFunction") : NULL;
+		__atomic_store_n(&g_mshook_fn, fn, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_mshook_tried, 1, __ATOMIC_RELEASE);
+	}
+	rw_mshook_fn_t res = __atomic_load_n(&g_mshook_fn, __ATOMIC_ACQUIRE);
+	pthread_mutex_unlock(&g_mshook_mu);
+	return res;
+}
+
 static bool
 rw_fp_daemon_files_present(void)
 {
@@ -2121,12 +2234,15 @@ rw_fp_daemon_files_present(void)
 	if (cached != 0) {
 		return cached > 0;
 	}
+	/*
+	 * Check ONLY LaunchDaemon plists: stock read-only APFS still contains
+	 * /usr/sbin/fairplayd.H2 even when launchd has no LaunchDaemon plist to
+	 * register com.apple.fairplayd{,.versioned,.xpc}.
+	 */
 	static const char *const k_paths[] = {
 		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
 		"/System/Library/LaunchDaemons/com.apple.fairplayd.plist",
-		"/usr/sbin/fairplayd.H2",
-		"/usr/sbin/fairplayd",
-		"/usr/libexec/fairplayd",
+		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.dev.plist",
 	};
 	bool found = false;
 	for (size_t i = 0u; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
@@ -2868,6 +2984,223 @@ hook_fp_devtype_nil_only(id self, SEL _cmd)
 	return nil;
 }
 
+/*
+ * v58-wave22: C-level libxpc FairPlay IPC short-circuit.
+ * Obfuscated CoreADI/FairPlay C helpers (_XtCqEf5X, _CjHbHx, MusicLibrary/HomeSharing)
+ * call bootstrap_look_up / bootstrap_look_up2 / xpc_connection_create_mach_service
+ * directly in libxpc.dylib, bypassing ObjC hooks. All 3 23G90 prologues are verified
+ * PAC-clean (pacibsp + sub/stp/add, 0 PC-relative instructions in first 4 insns).
+ * For xpc_connection_create_mach_service, we synthesize a genuine cancelled client
+ * connection via anonymous listener -> xpc_endpoint_create ->
+ * xpc_connection_create_from_endpoint (never returning a raw listener, which would
+ * SIGABRT on send) with +1 raw ownership matching C/ARC callers and zero launchd IPC.
+ */
+typedef int (*rw_bs_lookup_fn_t)(uint32_t bp, const char *service_name, uint32_t *sp);
+typedef int (*rw_bs_lookup2_fn_t)(uint32_t bp, const char *service_name, uint32_t *sp,
+    pid_t target_pid, uint64_t flags);
+typedef void *(*rw_xpc_create_mach_fn_t)(const char *name, void *targetq, uint64_t flags);
+typedef void *(*rw_xpc_create_anon_fn_t)(const char *name, void *targetq);
+typedef void *(*rw_xpc_ep_create_fn_t)(void *listener);
+typedef void *(*rw_xpc_create_from_ep_fn_t)(void *endpoint);
+typedef void (*rw_xpc_set_tq_fn_t)(void *conn, void *targetq);
+typedef void (*rw_xpc_set_ev_fn_t)(void *conn, void *handler_block);
+typedef void (*rw_xpc_void_fn_t)(void *obj);
+
+static rw_bs_lookup_fn_t orig_fp_bootstrap_look_up = NULL;
+static rw_bs_lookup2_fn_t orig_fp_bootstrap_look_up2 = NULL;
+static rw_xpc_create_mach_fn_t orig_fp_xpc_create_mach = NULL;
+static rw_xpc_create_anon_fn_t g_fn_xpc_create = NULL;
+static rw_xpc_ep_create_fn_t g_fn_xpc_ep_create = NULL;
+static rw_xpc_create_from_ep_fn_t g_fn_xpc_create_from_ep = NULL;
+static rw_xpc_set_tq_fn_t g_fn_xpc_set_tq = NULL;
+static rw_xpc_set_ev_fn_t g_fn_xpc_set_ev = NULL;
+static rw_xpc_void_fn_t g_fn_xpc_cancel = NULL;
+static rw_xpc_void_fn_t g_fn_xpc_resume = NULL;
+static rw_xpc_void_fn_t g_fn_xpc_release = NULL;
+static pthread_mutex_t g_fp_ipc_mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile uint32_t g_fp_c_ipc_blocked = 0u;
+static _Thread_local int t_in_fp_xpc_hook = 0;
+
+static int
+hook_fp_bootstrap_look_up(uint32_t bp, const char *service_name, uint32_t *sp)
+{
+	if (rw_store_should_short_circuit_bootstrap(!rw_fp_can_probe_native(), service_name)) {
+		if (sp != NULL) {
+			*sp = 0u;
+		}
+		uint32_t prior = __atomic_fetch_add(&g_fp_c_ipc_blocked, 1u, __ATOMIC_RELAXED);
+		if (prior == 0u && g_store_verbose) {
+			rw_log("redwood_store[%s]: short-circuited bootstrap_look_up(%s)\n",
+			    g_proc, service_name);
+		}
+		return RW_FP_BOOTSTRAP_UNKNOWN_SERVICE;
+	}
+	rw_bs_lookup_fn_t orig_fn = __atomic_load_n(&orig_fp_bootstrap_look_up, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		return orig_fn(bp, service_name, sp);
+	}
+	if (sp != NULL) {
+		*sp = 0u;
+	}
+	return RW_FP_BOOTSTRAP_UNKNOWN_SERVICE;
+}
+
+static int
+hook_fp_bootstrap_look_up2(uint32_t bp, const char *service_name, uint32_t *sp,
+    pid_t target_pid, uint64_t flags)
+{
+	if (rw_store_should_short_circuit_bootstrap(!rw_fp_can_probe_native(), service_name)) {
+		if (sp != NULL) {
+			*sp = 0u;
+		}
+		uint32_t prior = __atomic_fetch_add(&g_fp_c_ipc_blocked, 1u, __ATOMIC_RELAXED);
+		if (prior == 0u && g_store_verbose) {
+			rw_log("redwood_store[%s]: short-circuited bootstrap_look_up2(%s)\n",
+			    g_proc, service_name);
+		}
+		return RW_FP_BOOTSTRAP_UNKNOWN_SERVICE;
+	}
+	rw_bs_lookup2_fn_t orig_fn = __atomic_load_n(&orig_fp_bootstrap_look_up2, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		return orig_fn(bp, service_name, sp, target_pid, flags);
+	}
+	if (sp != NULL) {
+		*sp = 0u;
+	}
+	return RW_FP_BOOTSTRAP_UNKNOWN_SERVICE;
+}
+
+static void *
+hook_fp_xpc_create_mach(const char *name, void *targetq, uint64_t flags)
+{
+	if (t_in_fp_xpc_hook == 0 &&
+	    rw_store_should_short_circuit_bootstrap(!rw_fp_can_probe_native(), name)) {
+		rw_xpc_create_anon_fn_t fn_create = __atomic_load_n(&g_fn_xpc_create, __ATOMIC_ACQUIRE);
+		rw_xpc_ep_create_fn_t fn_ep = __atomic_load_n(&g_fn_xpc_ep_create, __ATOMIC_ACQUIRE);
+		rw_xpc_create_from_ep_fn_t fn_from_ep = __atomic_load_n(&g_fn_xpc_create_from_ep, __ATOMIC_ACQUIRE);
+		rw_xpc_set_tq_fn_t fn_set_tq = __atomic_load_n(&g_fn_xpc_set_tq, __ATOMIC_ACQUIRE);
+		rw_xpc_set_ev_fn_t fn_set_ev = __atomic_load_n(&g_fn_xpc_set_ev, __ATOMIC_ACQUIRE);
+		rw_xpc_void_fn_t fn_cancel = __atomic_load_n(&g_fn_xpc_cancel, __ATOMIC_ACQUIRE);
+		rw_xpc_void_fn_t fn_resume = __atomic_load_n(&g_fn_xpc_resume, __ATOMIC_ACQUIRE);
+		rw_xpc_void_fn_t fn_release = __atomic_load_n(&g_fn_xpc_release, __ATOMIC_ACQUIRE);
+		if (fn_create != NULL && fn_ep != NULL && fn_from_ep != NULL &&
+		    fn_set_ev != NULL && fn_cancel != NULL && fn_resume != NULL && fn_release != NULL) {
+			static void (^const k_noop_ev)(void *) = ^(void *ev) {
+				(void)ev;
+			};
+			t_in_fp_xpc_hook++;
+			void *client = NULL;
+			void *listener = fn_create(NULL, NULL);
+			if (listener != NULL) {
+				void *ep = fn_ep(listener);
+				if (ep != NULL) {
+					client = fn_from_ep(ep);
+					if (client != NULL && targetq != NULL && fn_set_tq != NULL) {
+						fn_set_tq(client, targetq);
+					}
+					fn_release(ep);
+				}
+				/*
+				 * 23G90 __xpc_connection_dispose (0x197f88eec) enforces BOTH
+				 * state==0x8 (cancelled+finalized) AND suspend_count==0 before
+				 * final release; set a global no-op event handler, cancel, and
+				 * resume listener so its receive right tears down cleanly with
+				 * zero _xpc_api_misuse while client stays fresh and immediately
+				 * observes XPC_ERROR_CONNECTION_INVALID upon caller resume.
+				 */
+				fn_set_ev(listener, (__bridge void *)k_noop_ev);
+				fn_cancel(listener);
+				fn_resume(listener);
+				fn_release(listener);
+			}
+			t_in_fp_xpc_hook--;
+			if (client != NULL) {
+				uint32_t prior = __atomic_fetch_add(&g_fp_c_ipc_blocked, 1u, __ATOMIC_RELAXED);
+				if (prior == 0u && g_store_verbose) {
+					rw_log("redwood_store[%s]: short-circuited xpc_connection_create_mach_service(%s)\n",
+					    g_proc, name);
+				}
+				return client;
+			}
+		}
+	}
+	rw_xpc_create_mach_fn_t orig_fn = __atomic_load_n(&orig_fp_xpc_create_mach, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(name, targetq, flags) : NULL;
+}
+
+static void
+install_fp_ipc_hooks(void)
+{
+	static bool fp_ipc_done = false;
+	if (!rw_store_should_install_fp_ipc_hooks(g_is_store_proc, g_is_passd, g_is_fp_guard_only,
+	        rw_fp_daemon_files_present(), g_fp_force_probe)) {
+		return;
+	}
+	pthread_mutex_lock(&g_fp_ipc_mu);
+	if (fp_ipc_done) {
+		pthread_mutex_unlock(&g_fp_ipc_mu);
+		return;
+	}
+	fp_ipc_done = true;
+	rw_mshook_fn_t mshook = rw_resolve_mshook();
+	if (mshook == NULL) {
+		pthread_mutex_unlock(&g_fp_ipc_mu);
+		return;
+	}
+	int cnt = 0;
+	void *sym_bs1 = dlsym(RTLD_DEFAULT, "bootstrap_look_up");
+	void *sym_bs2 = dlsym(RTLD_DEFAULT, "bootstrap_look_up2");
+	void *sym_xpc = dlsym(RTLD_DEFAULT, "xpc_connection_create_mach_service");
+	if (sym_bs1 != NULL) {
+		mshook(sym_bs1, (void *)hook_fp_bootstrap_look_up, (void **)&orig_fp_bootstrap_look_up);
+		cnt++;
+	}
+	if (sym_bs2 != NULL && sym_bs2 != sym_bs1) {
+		mshook(sym_bs2, (void *)hook_fp_bootstrap_look_up2, (void **)&orig_fp_bootstrap_look_up2);
+		cnt++;
+	}
+	if (sym_xpc != NULL) {
+		rw_xpc_create_anon_fn_t fn_create =
+		    (rw_xpc_create_anon_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_create");
+		rw_xpc_ep_create_fn_t fn_ep =
+		    (rw_xpc_ep_create_fn_t)dlsym(RTLD_DEFAULT, "xpc_endpoint_create");
+		rw_xpc_create_from_ep_fn_t fn_from_ep =
+		    (rw_xpc_create_from_ep_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_create_from_endpoint");
+		rw_xpc_set_tq_fn_t fn_set_tq =
+		    (rw_xpc_set_tq_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_set_target_queue");
+		rw_xpc_set_ev_fn_t fn_set_ev =
+		    (rw_xpc_set_ev_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_set_event_handler");
+		rw_xpc_void_fn_t fn_cancel =
+		    (rw_xpc_void_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_cancel");
+		rw_xpc_void_fn_t fn_resume =
+		    (rw_xpc_void_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_resume");
+		rw_xpc_void_fn_t fn_release =
+		    (rw_xpc_void_fn_t)dlsym(RTLD_DEFAULT, "xpc_release");
+		if (fn_create != NULL && fn_ep != NULL && fn_from_ep != NULL &&
+		    fn_set_ev != NULL && fn_cancel != NULL && fn_resume != NULL && fn_release != NULL) {
+			__atomic_store_n(&g_fn_xpc_create, fn_create, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_fn_xpc_ep_create, fn_ep, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_fn_xpc_create_from_ep, fn_from_ep, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_fn_xpc_set_tq, fn_set_tq, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_fn_xpc_set_ev, fn_set_ev, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_fn_xpc_cancel, fn_cancel, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_fn_xpc_resume, fn_resume, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_fn_xpc_release, fn_release, __ATOMIC_RELEASE);
+			mshook(sym_xpc, (void *)hook_fp_xpc_create_mach, (void **)&orig_fp_xpc_create_mach);
+			cnt++;
+		}
+	}
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	pthread_mutex_unlock(&g_fp_ipc_mu);
+	if (cnt > 0) {
+		rw_record_boot_hooks(RW_GRP_FP, cnt);
+		if (g_store_verbose) {
+			rw_log("redwood_store[%s]: installed FairPlay C-IPC short-circuit hooks (%d)\n",
+			    g_proc, cnt);
+		}
+	}
+}
+
 static void
 install_fp_guard_hooks(void)
 {
@@ -2878,7 +3211,7 @@ install_fp_guard_hooks(void)
 	static int done_fp_xpc = 0;
 	static int done_ua_nil = 0;
 
-	if (!rw_store_proc_wants_fp_guard(g_is_store_proc, g_is_passd, g_is_itunescloudd)) {
+	if (!rw_store_proc_wants_fp_guard_w22(g_is_store_proc, g_is_passd, g_is_fp_guard_only)) {
 		return;
 	}
 	if (!done_fp_ctx && objc_getClass("AMSFairPlayContext") != Nil) {
@@ -2938,15 +3271,18 @@ install_fp_guard_hooks(void)
 			rw_record_boot_hooks(RW_GRP_FP, 1);
 		}
 	}
-	if (!done_ua_nil && (g_is_passd || g_is_itunescloudd) && objc_getClass("AMSUserAgent") != Nil) {
+	if (!done_ua_nil && (g_is_passd || g_is_fp_guard_only) && objc_getClass("AMSUserAgent") != Nil) {
 		if (rw_hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false,
 		        (IMP)hook_fp_devtype_nil_only, NULL)) {
 			done_ua_nil = 1;
 			rw_record_boot_hooks(RW_GRP_FP, 1);
 		}
 	}
-	if (g_is_itunescloudd && done_fp_ctx && done_kb_fp && done_ss_fp && done_sap_ctx && done_fp_xpc && done_ua_nil) {
-		__atomic_store_n(&g_itunescloudd_all_done, 1, __ATOMIC_RELEASE);
+	if (g_is_fp_guard_only && done_fp_ctx && done_kb_fp && done_ss_fp && done_sap_ctx && done_fp_xpc && done_ua_nil) {
+		__atomic_store_n(&g_fp_guard_only_all_done, 1, __ATOMIC_RELEASE);
+		if (g_is_itunescloudd) {
+			__atomic_store_n(&g_itunescloudd_all_done, 1, __ATOMIC_RELEASE);
+		}
 	}
 }
 
@@ -4063,7 +4399,6 @@ install_store_hooks(void)
  * PART 3: akd protection-class compatibility (akpu/SecAccessControl -> cku)
  * ============================================================================ */
 
-typedef void (*rw_mshook_fn_t)(void *sym, void *rep, void **orig);
 static OSStatus (*orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *);
 static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
 static pthread_mutex_t g_kc_hook_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -4155,18 +4490,10 @@ install_akd_kc_hooks(void)
 		return;
 	}
 	kc_done = true;
-	void *h = dlopen("/var/jb/usr/lib/libsubstrate.dylib", RTLD_NOW | RTLD_LOCAL);
-	if (h == NULL) {
-		h = dlopen("/var/jb/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate", RTLD_NOW | RTLD_LOCAL);
-	}
-	if (h == NULL) {
-		pthread_mutex_unlock(&g_kc_hook_mu);
-		rw_log("redwood_store[%s]: libsubstrate not present, skipping inline SecItem hook\n", g_proc);
-		return;
-	}
-	rw_mshook_fn_t mshook = (rw_mshook_fn_t)dlsym(h, "MSHookFunction");
+	rw_mshook_fn_t mshook = rw_resolve_mshook();
 	if (mshook == NULL) {
 		pthread_mutex_unlock(&g_kc_hook_mu);
+		rw_log("redwood_store[%s]: libsubstrate not present, skipping inline SecItem hook\n", g_proc);
 		return;
 	}
 	mshook((void *)SecItemAdd, (void *)hook_SecItemAdd, (void **)&orig_SecItemAdd);
@@ -8509,7 +8836,7 @@ rw_install_all_objc_hooks(void)
 		pthread_mutex_unlock(&g_store_hook_lock);
 		return;
 	}
-	if (g_is_itunescloudd) {
+	if (g_is_fp_guard_only) {
 		install_fp_guard_hooks();
 		pthread_mutex_unlock(&g_store_hook_lock);
 		return;
@@ -8611,12 +8938,12 @@ _Static_assert(RW_STORE_MH_MAGIC_64 == MH_MAGIC_64 &&
 static bool
 rw_store_hooks_complete_for_proc(void)
 {
-	return !rw_store_should_register_late_hooks_w21(
-	    g_is_passd, g_is_preferences, g_is_akd, g_is_itunescloudd,
+	return !rw_store_should_register_late_hooks_w22(
+	    g_is_passd, g_is_preferences, g_is_akd, g_is_fp_guard_only,
 	    __atomic_load_n(&g_passd_all_done, __ATOMIC_ACQUIRE) != 0,
 	    __atomic_load_n(&g_pref_all_done, __ATOMIC_ACQUIRE) != 0,
 	    __atomic_load_n(&g_akd_all_done, __ATOMIC_ACQUIRE) != 0,
-	    __atomic_load_n(&g_itunescloudd_all_done, __ATOMIC_ACQUIRE) != 0);
+	    __atomic_load_n(&g_fp_guard_only_all_done, __ATOMIC_ACQUIRE) != 0);
 }
 
 static volatile int g_in_add_image_register = 0;
@@ -8671,7 +8998,7 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	    __atomic_load_n(&g_metal_vfx_hooked, __ATOMIC_ACQUIRE) != 0,
 	    complete, hdr64->filetype, base != NULL, base);
 	if (!complete && (act & RW_STORE_IMG_ACT_REHOOK) == 0u && base != NULL &&
-	    rw_store_image_wants_rehook_w21(g_is_passd, g_is_preferences, g_is_itunescloudd, base)) {
+	    rw_store_image_wants_rehook_w22(g_is_passd, g_is_preferences, g_is_fp_guard_only, base)) {
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if ((act & RW_STORE_IMG_ACT_PROBE_VFX) != 0u) {
@@ -8766,6 +9093,7 @@ redwood_store26_init(void)
 	g_is_preferences = rw_proc_is_preferences_only(g_proc);
 	g_is_passd = rw_proc_is_passd_only(g_proc);
 	g_is_itunescloudd = rw_proc_is_itunescloudd_only(g_proc);
+	g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc);
 	g_is_akd = (strcmp(g_proc, "akd") == 0);
 	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
@@ -8775,6 +9103,7 @@ redwood_store26_init(void)
 	}
 	if (g_is_passd) {
 		rw_install_all_objc_hooks();
+		install_fp_ipc_hooks();
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("redwood_store[passd]: loaded (passd_finance_cloud_guard=1 hooks=%s)\n", hooks_buf);
@@ -8785,11 +9114,12 @@ redwood_store26_init(void)
 		}
 		return;
 	}
-	if (g_is_itunescloudd) {
+	if (g_is_fp_guard_only) {
 		rw_install_all_objc_hooks();
+		install_fp_ipc_hooks();
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-			rw_log("redwood_store[itunescloudd]: loaded (fp_guard_only=1 hooks=%s)\n", hooks_buf);
+			rw_log("redwood_store[%s]: loaded (fp_guard_only=1 hooks=%s)\n", g_proc, hooks_buf);
 		}
 		if (!rw_store_hooks_complete_for_proc()) {
 			install_bundle_rehook();
@@ -8832,6 +9162,7 @@ redwood_store26_init(void)
 		try_hook_metal_vfx();
 	}
 	install_akd_kc_hooks();
+	install_fp_ipc_hooks();
 	if (rw_store_should_log_boot_banner(g_is_appstored, g_is_appstore, g_store_verbose)) {
 		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 		rw_log("redwood_store[%s]: loaded (store=%d appstore=%d akd=%d kc=%d sf=%s hooks=%s)\n",

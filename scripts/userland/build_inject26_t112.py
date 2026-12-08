@@ -1162,12 +1162,14 @@ rw_hm_resolve_bs_lookup(void *ctx)
 static bool
 rw_hm_daemon_files_present(void)
 {
+	/*
+	 * Check LaunchDaemon plists ONLY (stock read-only APFS still carries /usr/libexec
+	 * binaries even when their LaunchDaemon plists are pruned and unlaunchable).
+	 */
 	static const char *const k_paths[] = {
 		"/System/Library/LaunchDaemons/com.apple.audioaccessoryd.plist",
 		"/System/Library/LaunchDaemons/com.apple.cloudpaird.plist",
 		"/System/Library/LaunchDaemons/com.apple.HearingModeService.plist",
-		"/usr/libexec/audioaccessoryd",
-		"/usr/libexec/cloudpaird",
 	};
 	for (size_t i = 0u; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
 		if (access(k_paths[i], F_OK) == 0) {

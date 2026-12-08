@@ -515,11 +515,15 @@ rw_poster_monotonic_ms(void)
 static bool
 rw_poster_face_daemon_files_present(void)
 {
+	/*
+	 * Check LaunchDaemon plists ONLY (never /usr/libexec/duetexpertd, which still
+	 * sits on the stock read-only APFS system volume even when pruned from LaunchDaemons
+	 * and cannot register com.apple.proactive.FaceSuggestions.xpc without a plist).
+	 */
 	static const char *const k_paths[] = {
 		"/System/Library/LaunchDaemons/com.apple.duetexpertd.plist",
 		"/System/Library/LaunchDaemons/com.apple.proactive.FaceSuggestions.plist",
 		"/System/Library/LaunchDaemons/com.apple.proactived.plist",
-		"/usr/libexec/duetexpertd",
 	};
 	for (size_t i = 0u; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
 		if (access(k_paths[i], F_OK) == 0) {
