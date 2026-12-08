@@ -214,6 +214,9 @@ rwdrd_apply_qmp_orientation(struct rwdrd_ctx *ctx, enum rwdrd_orient orient)
 	if (ctx == NULL || ctx->ops.qmp_rd32 == NULL || ctx->ops.qmp_wr32 == NULL) {
 		return 0;
 	}
+	if (orient != RWDRD_ORIENT_CC1 && orient != RWDRD_ORIENT_CC2) {
+		return 0;
+	}
 	uint32_t reverse = (orient == RWDRD_ORIENT_CC2) ? 1u : 0u;
 	uint32_t v = ctx->ops.qmp_rd32(ctx->ops.cookie, RWDRD_QMP_TYPEC_CTRL);
 	v = (v & ~RWDRD_QMP_SW_PORTSELECT) | reverse;
@@ -324,10 +327,17 @@ rwdrd_pmic_glink_rx(struct rwdrd_ctx *ctx, const uint8_t *data, uint32_t len)
 			ctx->altmode.port_idx = p[0];
 			ctx->altmode.orientation = p[1];
 			ctx->altmode.mux_ctrl = p[2];
-			ctx->altmode.dp_pin_assign = p[3];
-			ctx->altmode.svid = rd_le16(p + 4);
-			ctx->altmode.hpd_state = (p[6] & 1u) != 0u ? 1u : 0u;
-			ctx->altmode.hpd_irq = (p[6] & 2u) != 0u ? 1u : 0u;
+			if (ctx->altmode.orientation == 0u && ctx->altmode.mux_ctrl == 0u) {
+				ctx->altmode.dp_pin_assign = 0u;
+				ctx->altmode.svid = 0u;
+				ctx->altmode.hpd_state = 0u;
+				ctx->altmode.hpd_irq = 0u;
+			} else {
+				ctx->altmode.dp_pin_assign = p[3];
+				ctx->altmode.svid = rd_le16(p + 4);
+				ctx->altmode.hpd_state = (p[6] & 1u) != 0u ? 1u : 0u;
+				ctx->altmode.hpd_irq = (p[6] & 2u) != 0u ? 1u : 0u;
+			}
 			ctx->altmode.notify_count++;
 			if (ctx->current_role == RWDRD_ROLE_HOST &&
 			    (ctx->altmode.orientation == 1u || ctx->altmode.orientation == 2u)) {
@@ -337,6 +347,12 @@ rwdrd_pmic_glink_rx(struct rwdrd_ctx *ctx, const uint8_t *data, uint32_t len)
 			uint32_t word = rd_le32(data + 12u);
 			ctx->altmode.orientation = (uint8_t)(word & 0xffu);
 			ctx->altmode.mux_ctrl = (uint8_t)((word >> 8) & 0xffu);
+			if (ctx->altmode.orientation == 0u && ctx->altmode.mux_ctrl == 0u) {
+				ctx->altmode.dp_pin_assign = 0u;
+				ctx->altmode.svid = 0u;
+				ctx->altmode.hpd_state = 0u;
+				ctx->altmode.hpd_irq = 0u;
+			}
 			ctx->altmode.notify_count++;
 			if (ctx->current_role == RWDRD_ROLE_HOST &&
 			    (ctx->altmode.orientation == 1u || ctx->altmode.orientation == 2u)) {
@@ -369,11 +385,36 @@ dwc3_ensure_no_usb2_lpm(struct rwdrd_ctx *ctx)
 	}
 }
 
+static bool
+resume_device_with_retry(struct rwdrd_ctx *ctx)
+{
+	if (!ctx->device_suspended || ctx->ops.resume_device == NULL) {
+		return true;
+	}
+	if (ctx->ops.resume_device(ctx->ops.cookie) != 0) {
+		ctx->device_suspended = false;
+		return true;
+	}
+	/* ESD / DWC3 transient busy retry: re-assert zero USB2 LPM + DEVICE PRTCAP and retry once. */
+	if (ctx->ops.dwc3_rd32 != NULL && ctx->ops.dwc3_wr32 != NULL) {
+		dwc3_ensure_no_usb2_lpm(ctx);
+		dwc3_set_prtcap(ctx, RWDRD_GCTL_PRTCAP_DEVICE);
+	}
+	if (ctx->ops.delay_us != NULL) {
+		ctx->ops.delay_us(ctx->ops.cookie, 2000u);
+	}
+	if (ctx->ops.resume_device(ctx->ops.cookie) != 0) {
+		ctx->device_suspended = false;
+		return true;
+	}
+	return false;
+}
+
 static void
-rollback_to_device(struct rwdrd_ctx *ctx)
+rollback_to_device(struct rwdrd_ctx *ctx, bool call_stop_host)
 {
 	ctx->rollbacks++;
-	if (ctx->host_active && ctx->ops.stop_host != NULL) {
+	if ((ctx->host_active || call_stop_host) && ctx->ops.stop_host != NULL) {
 		(void)ctx->ops.stop_host(ctx->ops.cookie);
 		ctx->host_active = false;
 	}
@@ -392,11 +433,7 @@ rollback_to_device(struct rwdrd_ctx *ctx)
 		ctx->ops.qscratch_wr32(ctx->ops.cookie, RWDRD_QSCRATCH_HS_PHY_CTRL, restored);
 		ctx->qscratch_vbus_saved = false;
 	}
-	if (ctx->device_suspended && ctx->ops.resume_device != NULL) {
-		if (ctx->ops.resume_device(ctx->ops.cookie) != 0) {
-			ctx->device_suspended = false;
-		}
-	}
+	(void)resume_device_with_retry(ctx);
 	ctx->drp_host_streak = 0u;
 	ctx->current_role = RWDRD_ROLE_DEVICE;
 }
@@ -407,7 +444,8 @@ rwdrd_switch_role(struct rwdrd_ctx *ctx, enum rwdrd_role target)
 	if (ctx == NULL || (target != RWDRD_ROLE_DEVICE && target != RWDRD_ROLE_HOST)) {
 		return -EINVAL;
 	}
-	if (ctx->current_role == target) {
+	if (ctx->current_role == target &&
+	    !(target == RWDRD_ROLE_DEVICE && ctx->device_suspended)) {
 		return 0;
 	}
 	if (ctx->ops.dwc3_rd32 == NULL || ctx->ops.dwc3_wr32 == NULL) {
@@ -424,7 +462,7 @@ rwdrd_switch_role(struct rwdrd_ctx *ctx, enum rwdrd_role target)
 		}
 
 		/* Step 1: Pause COM6/COM7 DWC3 device core while keeping SMMU SID 0x40 bypass */
-		if (ctx->ops.suspend_device != NULL) {
+		if (!ctx->device_suspended && ctx->ops.suspend_device != NULL) {
 			if (ctx->ops.suspend_device(ctx->ops.cookie) == 0) {
 				ctx->last_err = -EBUSY;
 				return -EBUSY;
@@ -445,7 +483,7 @@ rwdrd_switch_role(struct rwdrd_ctx *ctx, enum rwdrd_role target)
 		int rc = rwdrd_set_eusb2_repeater_mode(ctx, true);
 		if (rc != 0) {
 			ctx->last_err = rc;
-			rollback_to_device(ctx);
+			rollback_to_device(ctx, false);
 			return rc;
 		}
 
@@ -469,7 +507,7 @@ rwdrd_switch_role(struct rwdrd_ctx *ctx, enum rwdrd_role target)
 			rc = ctx->ops.start_host(ctx->ops.cookie);
 			if (rc != 0) {
 				ctx->last_err = rc;
-				rollback_to_device(ctx);
+				rollback_to_device(ctx, true);
 				return rc;
 			}
 			ctx->host_active = true;
@@ -504,14 +542,12 @@ rwdrd_switch_role(struct rwdrd_ctx *ctx, enum rwdrd_role target)
 		ctx->ops.qscratch_wr32(ctx->ops.cookie, RWDRD_QSCRATCH_HS_PHY_CTRL, restored);
 		ctx->qscratch_vbus_saved = false;
 	}
-	if (ctx->device_suspended && ctx->ops.resume_device != NULL) {
-		if (ctx->ops.resume_device(ctx->ops.cookie) == 0) {
-			ctx->last_err = -EIO;
-			return -EIO;
-		}
-		ctx->device_suspended = false;
-	}
 	ctx->current_role = RWDRD_ROLE_DEVICE;
+	if (!resume_device_with_retry(ctx)) {
+		/* Keep device_suspended=true so subsequent ROLE_DEVICE recovery retries COM6/COM7. */
+		ctx->last_err = -EIO;
+		return -EIO;
+	}
 	ctx->switches_to_dev++;
 	ctx->last_err = 0;
 	return 0;
@@ -565,7 +601,7 @@ rwdrd_eval_auto_role(struct rwdrd_ctx *ctx)
 	}
 	/* Disconnected or Sink/PC attached: immediately fail-safe back to DEVICE (COM6/COM7/en1/MTP) */
 	ctx->drp_host_streak = 0u;
-	if (ctx->current_role == RWDRD_ROLE_HOST) {
+	if (ctx->current_role == RWDRD_ROLE_HOST || ctx->device_suspended) {
 		int rc = rwdrd_switch_role(ctx, RWDRD_ROLE_DEVICE);
 		if (rc == 0) {
 			ctx->drp_auto_dev_switches++;
@@ -617,6 +653,7 @@ rwdrd_quiesce_ctx(struct rwdrd_ctx *ctx)
 			dwc3_ensure_no_usb2_lpm(ctx);
 			dwc3_set_prtcap(ctx, RWDRD_GCTL_PRTCAP_DEVICE);
 		}
+		(void)rwdrd_set_eusb2_repeater_mode(ctx, false);
 		if (ctx->qscratch_vbus_saved &&
 		    ctx->ops.qscratch_rd32 != NULL && ctx->ops.qscratch_wr32 != NULL) {
 			uint32_t cur = ctx->ops.qscratch_rd32(ctx->ops.cookie, RWDRD_QSCRATCH_HS_PHY_CTRL);
@@ -897,20 +934,26 @@ rwpd_ingest_ucsi_con_status(struct rwdrd_ctx *ctx, const uint8_t *msg_in, uint32
 	ctx->drp_reserved[0] = 1u; /* mark live UCSI GET_CONNECTOR_STATUS observed */
 
 	ctx->pd.pwr_op_mode = opmode;
-	if (opmode == RWPD_UCSI_OPMODE_PD_EPR) {
-		ctx->pd.epr_active = 1u;
-	}
-	uint32_t raw_rdo = rd_le32(msg_in + 4u);
-	if (raw_rdo != 0u && (opmode == RWPD_UCSI_OPMODE_PD || opmode == RWPD_UCSI_OPMODE_PD_EPR)) {
-		if (rwpd_decode_rdo(raw_rdo, ctx->pd.src_pdos, ctx->pd.src_pdo_count, &ctx->pd.rdo)) {
-			if (ctx->pd.rdo.is_pps) {
-				ctx->pd.pps_active = 1u;
-			}
-		}
-	} else if (ctx->ucsi.connected == 0u) {
+	if (ctx->ucsi.connected == 0u) {
 		memset(&ctx->pd.rdo, 0, sizeof(ctx->pd.rdo));
+		memset(ctx->pd.src_pdos, 0, sizeof(ctx->pd.src_pdos));
+		ctx->pd.src_pdo_count = 0u;
+		ctx->pd.pps_pdo_count = 0u;
 		ctx->pd.pps_active = 0u;
 		ctx->pd.epr_active = 0u;
+		ctx->ucsi_pending_cmd = 0u;
+	} else {
+		if (opmode == RWPD_UCSI_OPMODE_PD_EPR) {
+			ctx->pd.epr_active = 1u;
+		}
+		uint32_t raw_rdo = rd_le32(msg_in + 4u);
+		if (raw_rdo != 0u && (opmode == RWPD_UCSI_OPMODE_PD || opmode == RWPD_UCSI_OPMODE_PD_EPR)) {
+			if (rwpd_decode_rdo(raw_rdo, ctx->pd.src_pdos, ctx->pd.src_pdo_count, &ctx->pd.rdo)) {
+				if (ctx->pd.rdo.is_pps) {
+					ctx->pd.pps_active = 1u;
+				}
+			}
+		}
 	}
 	ctx->pd.ucsi_pd_updates++;
 }

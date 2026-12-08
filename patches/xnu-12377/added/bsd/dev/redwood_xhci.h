@@ -291,6 +291,7 @@ int  rxhci_noop_selftest(struct rxhci_state *hc);
 int  rxhci_scan_ports(struct rxhci_state *hc, uint32_t *connected_mask_out);
 int  rxhci_port_reset(struct rxhci_state *hc, uint8_t port1, uint8_t *speed_out);
 int  rxhci_enumerate_port(struct rxhci_state *hc, uint8_t port1, uint8_t *slot_out);
+int  rxhci_release_slot(struct rxhci_state *hc, uint8_t slot);
 int  rxhci_control_xfer(struct rxhci_state *hc, uint8_t slot,
                         uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
                         uint16_t wIndex, uint16_t wLength,

@@ -135,8 +135,15 @@ def test_static_invariants() -> None:
     assert "usb_ncm_on_event_cb" in res_fn and "usb_mtp_on_io_cb" in res_fn and "usb_data_on_io_cb" in res_fn
     assert "QcomSm8750UsbSsReady(" in PHY_H.read_text(encoding="utf-8")
     assert "QcomSm8750UsbSsReady(" in PHY_C.read_text(encoding="utf-8")
+    # Wave 26: QMP hot re-init COM/PCS soft-reset, DWC3 ESD zero-poison recovery & suspend rollback unmask
+    phy_c_s = PHY_C.read_text(encoding="utf-8")
+    assert "QMP_OFF_COM_SW_RESET, 1u" in phy_c_s and "QMP_OFF_PCS_SW_RESET, 1u" in phy_c_s
+    assert "dwc3_irq_set_mask(native.core, 0);" in susp_fn, "suspend_for_host rollback MUST unmask DWC3 IRQ"
+    assert "usb_data_wake_worker_cb" in susp_fn, "suspend_for_host rollback MUST wake poll worker"
 
     dwc3_nc = strip_c_comments(DWC3_C.read_text(encoding="utf-8"))
+    assert "DWC3_DEVT_ERRTICERR" in dwc3_nc and "DWC3_DEVT_EVNTOVERFLOW" in dwc3_nc
+    assert "if (event == DWC3_DEVT_EVNTOVERFLOW || event == DWC3_DEVT_ERRTICERR) return -7;" not in dwc3_nc
     assert "| DWC3_GUSB2PHYCFG_SUSPHY" not in dwc3_nc, "FORBIDDEN: USB2 SUSPHY enabled"
     assert "ENBLSLPM" not in dwc3_nc, "FORBIDDEN: USB2 ENBLSLPM enabled"
     assert "| DWC3_DCFG_LPM_CAP" not in dwc3_nc, "FORBIDDEN: USB2 DCFG LPM_CAP enabled"
@@ -1964,6 +1971,161 @@ static void test_wave25_pcpu_no_false_drop_and_dwc3_fault_cleanup(void) {{
     assert(dwc3_stop(d) == 0);
 }}
 
+/* Wave 26: DWC3 ESD ERRTICERR/EVNTOVERFLOW zero-poison hot recovery + QcomSm8750Phy QMP re-init reset */
+struct w26_phy_mock {{
+    uint8_t  cmd_db[1024];
+    uint32_t rsc_regs[0x2000 / 4];
+    uint32_t gusb2;
+    uint32_t gusb3;
+    uint32_t com_sw_reset_ones;
+    uint32_t pcs_sw_reset_ones;
+    uint32_t com_sw_reset_zeros;
+    uint32_t pcs_sw_reset_zeros;
+    uint32_t pcs_start_writes;
+    uint32_t table_writes_before_reset;
+    int      in_reset;
+}};
+
+static void w26_phy_init_mock(struct w26_phy_mock *m) {{
+    static const char *names[5] = {{ "ldod2", "ldog3", "ldof1", "ldob5", "ldob15" }};
+    memset(m, 0, sizeof(*m));
+    /* Build minimal valid SM8750 cmd-db with 5 VRM entries (type=4, base=144, count=5) */
+    uint32_t *db32 = (uint32_t *)(void *)m->cmd_db;
+    db32[1] = 0x0c0330dbu;           /* magic */
+    db32[2] = 4u;                    /* slot 0: type=4 (VRM), offset=0 (starts at 144) */
+    db32[3] = (5u << 16);            /* count=5 */
+    for (unsigned i = 0; i < 5u; i++) {{
+        uint8_t *ent = m->cmd_db + 144u + 24u * i;
+        memcpy(ent, names[i], strlen(names[i]));
+        uint32_t vrm_addr = 0x00040100u + (i * 0x10u);
+        memcpy(ent + 16u, &vrm_addr, 4u);
+    }}
+    /* RSC DRV2 v3: major=3, ntcs=4, ncmd=4, slot 0 status=1 (idle/done) */
+    m->rsc_regs[0x00u / 4u] = (3u << 16);
+    m->rsc_regs[0x0cu / 4u] = (4u << 12) | (4u << 27);
+    m->rsc_regs[(0xd00u + 0x28u) / 4u] = 1u; /* slot 0 status=1 */
+    for (unsigned i = 0; i < 3u; i++) {{
+        m->rsc_regs[(0xd00u + 0x34u + 12u + i * 24u) / 4u] = 0x10100u; /* resp done */
+    }}
+}}
+
+static int w26_phy_rd32(void *cookie, uint64_t addr, uint32_t *val) {{
+    struct w26_phy_mock *m = (struct w26_phy_mock *)cookie;
+    if (addr >= QUD_SM8750_CMD_DB_BASE && addr + 4u <= QUD_SM8750_CMD_DB_BASE + sizeof(m->cmd_db)) {{
+        uint32_t v = 0u;
+        memcpy(&v, m->cmd_db + (size_t)(addr - QUD_SM8750_CMD_DB_BASE), 4u);
+        *val = v;
+        return 1;
+    }}
+    if (addr >= QUD_SM8750_RSC_DRV2_BASE && addr + 4u <= QUD_SM8750_RSC_DRV2_BASE + sizeof(m->rsc_regs)) {{
+        *val = m->rsc_regs[(size_t)(addr - QUD_SM8750_RSC_DRV2_BASE) / 4u];
+        return 1;
+    }}
+    if (addr == QUD_SM8750_DWC3_BASE + 0xc704u) {{ *val = 0u; return 1; }}          /* DCTL: halted */
+    if (addr == QUD_SM8750_DWC3_BASE + 0xc70cu) {{ *val = (1u << 22); return 1; }}  /* DSTS: DEVCTRLHLT */
+    if (addr == QUD_SM8750_DWC3_BASE + 0xc200u) {{ *val = m->gusb2; return 1; }}
+    if (addr == QUD_SM8750_DWC3_BASE + 0xc2c0u) {{ *val = m->gusb3; return 1; }}
+    if (addr == QUD_SM8750_GCC_BASE + 0x39008u || addr == QUD_SM8750_GCC_BASE + 0x5001cu) {{
+        *val = (1u << 16); return 1; /* GDSC CFG PWR_ON */
+    }}
+    if (addr == QUD_SM8750_GCC_BASE + 0x3906cu) {{ *val = 0u; return 1; }}          /* PIPE_CBCR: CLK_OFF=0 */
+    if (addr == QUD_SM8750_SS_PHY_BASE + 0x1e14u) {{ *val = 0u; return 1; }}        /* PCS_STATUS: PHYSTATUS=0 */
+    *val = 0u;
+    return 1;
+}}
+
+static int w26_phy_wr32(void *cookie, uint64_t addr, uint32_t val) {{
+    struct w26_phy_mock *m = (struct w26_phy_mock *)cookie;
+    if (addr >= QUD_SM8750_RSC_DRV2_BASE && addr + 4u <= QUD_SM8750_RSC_DRV2_BASE + sizeof(m->rsc_regs)) {{
+        m->rsc_regs[(size_t)(addr - QUD_SM8750_RSC_DRV2_BASE) / 4u] = val;
+        return 1;
+    }}
+    if (addr == QUD_SM8750_DWC3_BASE + 0xc200u) {{ m->gusb2 = val; return 1; }}
+    if (addr == QUD_SM8750_DWC3_BASE + 0xc2c0u) {{ m->gusb3 = val; return 1; }}
+    if (addr == QUD_SM8750_SS_PHY_BASE + 0x0004u) {{ /* QMP_OFF_COM_SW_RESET */
+        if (val == 1u) {{ m->com_sw_reset_ones++; m->in_reset = 1; }}
+        else if (val == 0u) {{ m->com_sw_reset_zeros++; m->in_reset = 0; }}
+        return 1;
+    }}
+    if (addr == QUD_SM8750_SS_PHY_BASE + 0x1e00u) {{ /* QMP_OFF_PCS_SW_RESET */
+        if (val == 1u) m->pcs_sw_reset_ones++;
+        else if (val == 0u) m->pcs_sw_reset_zeros++;
+        return 1;
+    }}
+    if (addr == QUD_SM8750_SS_PHY_BASE + 0x1e44u && val == 3u) {{ /* QMP_OFF_PCS_START */
+        m->pcs_start_writes++;
+        return 1;
+    }}
+    if (addr >= QUD_SM8750_SS_PHY_BASE + 0x0100u && addr <= QUD_SM8750_SS_PHY_BASE + 0x2200u) {{
+        if (!m->in_reset) m->table_writes_before_reset++;
+    }}
+    return 1;
+}}
+
+static void w26_phy_delay(void *cookie, uint32_t us) {{ (void)cookie; (void)us; }}
+
+static void test_wave26_dwc3_esd_errticerr_overflow_and_phy_reinit(void) {{
+    /* 1. DWC3 ERRTICERR + EVNTOVERFLOW MUST NOT poison d->failed; COM6/COM7 + NCM recover cleanly! */
+    static uint8_t ctx[DWC3_CONTEXT_BYTES] __attribute__((aligned(64)));
+    static uint8_t dma[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+    struct mock_hw hw;
+    struct dwc3_platform plat = {{
+        .cookie = &hw, .read32 = hw_rd, .write32 = hw_wr,
+        .delay_us = hw_delay, .dma_sync = hw_sync, .barrier = hw_barrier,
+    }};
+    struct dwc3_identity id = {{ 0x1209u, 0x316eu, "UniXNU", "Qualcomm XNU Debug", "QcomXnuUsbDebug" }};
+    init_mock_hw(&hw, dma, 32u, 16u, 136u, 4096u);
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    struct dwc3 *d = (struct dwc3 *)(void *)ctx;
+    assert(dwc3_start(d) == 0);
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) == 1);
+    host_ctrl_out(&hw, d, 0x00, 5, 22, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x00, 9, 1, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 2, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x01, 11, 1, 5, NULL, 0, 0);
+    assert(dwc3_ready(d) == 1 && dwc3_data_ready(d) == 1 && dwc3_ncm_link_up(d) == 1);
+
+    /* Inject ESD pollution (USB2 SUSPHY|ENBLSLPM + DCFG LPM_CAP) + ERRTICERR + EVNTOVERFLOW */
+    hw.regs[DWC3_GUSB2PHYCFG(0) / 4u] |= (1u << 6) | (1u << 8);
+    hw.regs[DWC3_DCFG / 4u] |= DWC3_DCFG_LPM_CAP;
+    push_devt(&hw, DWC3_DEVT_ERRTICERR);
+    push_devt(&hw, DWC3_DEVT_EVNTOVERFLOW);
+    assert(dwc3_poll(d, 16) >= 2);
+    assert((hw.regs[DWC3_GUSB2PHYCFG(0) / 4u] & ((1u << 6) | (1u << 8))) == 0u);
+    assert((hw.regs[DWC3_DCFG / 4u] & DWC3_DCFG_LPM_CAP) == 0u);
+
+    /* Host issues USB Reset + re-enumerates COM6/COM7 + NCM cleanly (zero reboot required!) */
+    push_devt(&hw, DWC3_DEVT_USBRST);
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) >= 2);
+    host_ctrl_out(&hw, d, 0x00, 5, 23, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x00, 9, 1, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 2, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x01, 11, 1, 5, NULL, 0, 0);
+    assert(dwc3_ready(d) == 1 && dwc3_data_ready(d) == 1 && dwc3_ncm_link_up(d) == 1);
+    assert(dwc3_stop(d) == 0);
+
+    /* 2. QcomSm8750UsbPhyWake() 2x consecutive ESD/hot re-init MUST assert COM/PCS SW_RESET before tables */
+    struct w26_phy_mock pm;
+    w26_phy_init_mock(&pm);
+    QCOM_SM8750_PHY_PLATFORM pplat = {{
+        .cookie = &pm, .read32 = w26_phy_rd32, .write32 = w26_phy_wr32, .delay_us = w26_phy_delay,
+    }};
+    QCOM_SM8750_PHY_DIAG pdiag;
+    for (int r = 0; r < 2; r++) {{
+        pm.gusb2 = (1u << 6) | (1u << 8);
+        assert(QcomSm8750UsbPhyWake(&pplat, &pdiag) == QSM8750_PHY_OK);
+        assert(QcomSm8750UsbSsReady(&pdiag) == 1);
+        assert((pm.gusb2 & ((1u << 6) | (1u << 8))) == 0u);
+    }}
+    assert(pm.com_sw_reset_ones == 2u && pm.pcs_sw_reset_ones == 2u);
+    assert(pm.com_sw_reset_zeros == 2u && pm.pcs_sw_reset_zeros == 2u);
+    assert(pm.pcs_start_writes == 2u && pm.table_writes_before_reset == 0u);
+}}
+
 int main(void) {{
     test_descriptors_and_fifo_budget();
     test_ep0_protocol_ntb16_hotplug_and_com7_64mb();
@@ -1975,7 +2137,8 @@ int main(void) {{
     test_wave22_dwc3_fast_tx_and_pcpu_log();
     test_wave23_ncm_zcopy_and_burst_zero_drop();
     test_wave25_pcpu_no_false_drop_and_dwc3_fault_cleanup();
-    printf("    [PASS] Wave 25 Zero-False-Drop PCPU/DWC3 Fault + Wave 23 NCM ZC + Wave 22 8B TX + Wave 21 SS PASS\\n");
+    test_wave26_dwc3_esd_errticerr_overflow_and_phy_reinit();
+    printf("    [PASS] Wave 26 ESD/QMP Recovery + Wave 25 PCPU/DWC3 + Wave 23 NCM ZC + Wave 22 8B TX + Wave 21 SS PASS\\n");
     return 0;
 }}
 """

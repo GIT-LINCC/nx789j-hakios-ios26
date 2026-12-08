@@ -3121,11 +3121,22 @@ int qcom_usb_debug_suspend_for_host(void)
     }
     /* Stop DWC3 device core cleanly while RETAINING SMMU SID 0x40 bypass lease. */
     if (dwc3_stop(native.core) || !halt_inherited()) {
+        /* Roll back INTMASK + GIC SPI 165 and wake poll workers so COM6/COM7 stay live. */
+        dwc3_irq_set_mask(native.core, 0);
+        __atomic_store_n(&usb_irq_armed, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&usb_host_suspended, 0u, __ATOMIC_RELEASE);
         release(flags);
         {
             qcom_usb_irq_quiesce_cb qcb = __atomic_load_n(&usb_irq_quiesce_cb, __ATOMIC_ACQUIRE);
             if (qcb) qcb(0);
+        }
+        {
+            qcom_usb_data_callback w1 = __atomic_load_n(&usb_data_wake_worker_cb, __ATOMIC_ACQUIRE);
+            qcom_usb_ncm_event_cb  w2 = __atomic_load_n(&usb_ncm_wake_worker_cb, __ATOMIC_ACQUIRE);
+            qcom_usb_mtp_callback  w3 = __atomic_load_n(&usb_mtp_wake_worker_cb, __ATOMIC_ACQUIRE);
+            if (w1) w1();
+            if (w2 && w2 != w1) w2();
+            if (w3 && w3 != w1 && w3 != w2) w3();
         }
         return 0;
     }

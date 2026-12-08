@@ -278,6 +278,13 @@ wait_event(struct rxhci_state *hc, uint32_t want_type, uint64_t match_trb_dma,
 			}
 			return 0;
 		}
+		/* Fail fast on Host System Error (ESD / DMA fault) or unexpected controller halt. */
+		uint32_t sts = op_rd32(hc, RXHCI_OP_USBSTS);
+		if ((sts & (RXHCI_STS_HSE | RXHCI_STS_HCH)) != 0u) {
+			hc->running = false;
+			hc->last_err = -EIO;
+			return -EIO;
+		}
 		hc_delay(hc, 50u);
 	}
 	hc->last_err = -ETIMEDOUT;
@@ -302,6 +309,40 @@ submit_cmd(struct rxhci_state *hc, uint64_t param, uint32_t status, uint32_t con
 	return 0;
 }
 
+static void
+rxhci_quiesce_hw_state(struct rxhci_state *hc)
+{
+	/* Disable Interrupter 0 (IE=0) and W1C-clear IP so zero zombie IRQs leak into DEVICE mode. */
+	if (hc->rtsoff >= hc->cap_length && hc->rtsoff < RXHCI_MMIO_SIZE - 0x40u) {
+		rt_wr32(hc, RXHCI_RT_IMAN(0), RXHCI_IMAN_IP);
+		rxhci_write64_hilo(hc, hc->rtsoff + RXHCI_RT_ERDP(0),
+		    hc->evt_ring.dma | RXHCI_ERDP_EHB);
+		rt_wr32(hc, RXHCI_RT_ERSTSZ(0), 0u);
+	}
+	/* W1C-clear operational status bits (EINT/PCD/HSE) and disable device slots. */
+	op_wr32(hc, RXHCI_OP_USBSTS, RXHCI_STS_EINT | RXHCI_STS_PCD | RXHCI_STS_HSE);
+	op_wr32(hc, RXHCI_OP_CONFIG, 0u);
+	/* W1C-clear any pending root-hub PORTSC change bits without touching PED/PR/WPR. */
+	for (uint8_t p = 1u; p <= hc->max_ports && p <= 32u; p++) {
+		uint32_t sc = op_rd32(hc, RXHCI_OP_PORTSC(p));
+		uint32_t chg = sc & RXHCI_PORTSC_W1C_MASK;
+		if (chg != 0u) {
+			uint32_t preserve = sc & ~(RXHCI_PORTSC_PED | RXHCI_PORTSC_PR |
+			    RXHCI_PORTSC_WPR | RXHCI_PORTSC_W1C_MASK);
+			op_wr32(hc, RXHCI_OP_PORTSC(p), preserve | chg);
+		}
+	}
+	/* Clear slot DCBAA entries and software device table to prevent ghost slots after stop. */
+	if (hc->dma_cpu != NULL && hc->dma_bytes >= RXHCI_DMA_BYTES) {
+		uint64_t *dcbaa = (uint64_t *)(void *)(hc->dma_cpu + DMA_OFF_DCBAA);
+		for (uint8_t s = 1u; s <= RXHCI_MAX_DEV_SLOTS; s++) {
+			dcbaa[s] = 0ULL;
+		}
+		hc_sync(hc, &dcbaa[1], (size_t)RXHCI_MAX_DEV_SLOTS * sizeof(uint64_t), RXHCI_SYNC_TO_DEV);
+	}
+	memset(hc->devs, 0, sizeof(hc->devs));
+}
+
 int
 rxhci_halt(struct rxhci_state *hc)
 {
@@ -316,11 +357,14 @@ rxhci_halt(struct rxhci_state *hc)
 	for (uint32_t i = 0u; i < 2000u; i++) {
 		if ((op_rd32(hc, RXHCI_OP_USBSTS) & RXHCI_STS_HCH) != 0u) {
 			hc->running = false;
+			rxhci_quiesce_hw_state(hc);
 			hc->halted_clean = true;
 			return 0;
 		}
 		hc_delay(hc, 50u);
 	}
+	hc->running = false;
+	rxhci_quiesce_hw_state(hc);
 	hc->halted_clean = false;
 	hc->last_err = -ETIMEDOUT;
 	return -ETIMEDOUT;
@@ -462,6 +506,9 @@ rxhci_init(struct rxhci_state *hc, const struct rxhci_ops *ops,
 		}
 		hc_delay(hc, 50u);
 	}
+	op_wr32(hc, RXHCI_OP_USBCMD, 0u);
+	rt_wr32(hc, RXHCI_RT_IMAN(0), RXHCI_IMAN_IP);
+	hc->running = false;
 	hc->last_err = -ETIMEDOUT;
 	return -ETIMEDOUT;
 }
@@ -896,6 +943,43 @@ configure_bulk_intr_eps(struct rxhci_state *hc, struct rxhci_usb_dev_info *dev)
 }
 
 int
+rxhci_release_slot(struct rxhci_state *hc, uint8_t slot)
+{
+	if (hc == NULL || slot == 0u || slot > RXHCI_MAX_DEV_SLOTS) {
+		return -EINVAL;
+	}
+	int rc = 0;
+	if (hc->running) {
+		rc = submit_cmd(hc, 0ULL, 0u,
+		    RXHCI_TRB_TYPE(RXHCI_TRB_DISABLE_SLOT) | RXHCI_TRB_SLOT(slot), NULL);
+	}
+	uint32_t s = (uint32_t)(slot - 1u);
+	if (hc->dma_cpu != NULL && hc->dma_bytes >= RXHCI_DMA_BYTES) {
+		uint64_t *dcbaa = (uint64_t *)(void *)(hc->dma_cpu + DMA_OFF_DCBAA);
+		dcbaa[slot] = 0ULL;
+		hc_sync(hc, &dcbaa[slot], sizeof(uint64_t), RXHCI_SYNC_TO_DEV);
+
+		memset(hc->dma_cpu + DMA_OFF_DEV_CTX_BASE + (size_t)s * 4096u, 0, 4096u);
+		hc_sync(hc, hc->dma_cpu + DMA_OFF_DEV_CTX_BASE + (size_t)s * 4096u, 4096u, RXHCI_SYNC_TO_DEV);
+
+		memset(hc->dma_cpu + DMA_OFF_EP0_RING_BASE + (size_t)s * 4096u, 0, 4096u);
+		memset(hc->dma_cpu + DMA_OFF_BIN_RING_BASE + (size_t)s * 4096u, 0, 4096u);
+		memset(hc->dma_cpu + DMA_OFF_BOUT_RING_BASE + (size_t)s * 4096u, 0, 4096u);
+		memset(hc->dma_cpu + DMA_OFF_INTR_RING_BASE + (size_t)s * 4096u, 0, 4096u);
+		ring_init(&hc->ep0_ring[s], hc->dma_cpu, hc->dma_addr, DMA_OFF_EP0_RING_BASE + s * 4096u);
+		ring_init(&hc->bulk_in_ring[s], hc->dma_cpu, hc->dma_addr, DMA_OFF_BIN_RING_BASE + s * 4096u);
+		ring_init(&hc->bulk_out_ring[s], hc->dma_cpu, hc->dma_addr, DMA_OFF_BOUT_RING_BASE + s * 4096u);
+		ring_init(&hc->intr_in_ring[s], hc->dma_cpu, hc->dma_addr, DMA_OFF_INTR_RING_BASE + s * 4096u);
+		hc_sync(hc, hc->dma_cpu + DMA_OFF_EP0_RING_BASE + (size_t)s * 4096u, 4096u, RXHCI_SYNC_TO_DEV);
+		hc_sync(hc, hc->dma_cpu + DMA_OFF_BIN_RING_BASE + (size_t)s * 4096u, 4096u, RXHCI_SYNC_TO_DEV);
+		hc_sync(hc, hc->dma_cpu + DMA_OFF_BOUT_RING_BASE + (size_t)s * 4096u, 4096u, RXHCI_SYNC_TO_DEV);
+		hc_sync(hc, hc->dma_cpu + DMA_OFF_INTR_RING_BASE + (size_t)s * 4096u, 4096u, RXHCI_SYNC_TO_DEV);
+	}
+	memset(&hc->devs[s], 0, sizeof(hc->devs[s]));
+	return rc;
+}
+
+int
 rxhci_enumerate_port(struct rxhci_state *hc, uint8_t port1, uint8_t *slot_out)
 {
 	if (hc == NULL || !hc->running || port1 == 0u || port1 > hc->max_ports) {
@@ -945,6 +1029,7 @@ rxhci_enumerate_port(struct rxhci_state *hc, uint8_t port1, uint8_t *slot_out)
 	rc = submit_cmd(hc, hc->dma_addr + DMA_OFF_INPUT_CTX, 0u,
 	    RXHCI_TRB_TYPE(RXHCI_TRB_ADDRESS_DEV) | RXHCI_TRB_SLOT(slot), NULL);
 	if (rc != 0) {
+		(void)rxhci_release_slot(hc, slot);
 		return rc;
 	}
 
@@ -963,7 +1048,9 @@ rxhci_enumerate_port(struct rxhci_state *hc, uint8_t port1, uint8_t *slot_out)
 	rc = rxhci_control_xfer(hc, slot, 0x80u, USB_REQ_GET_DESCRIPTOR,
 	    (uint16_t)(USB_DESC_DEVICE << 8), 0u, sizeof(dev_desc), dev_desc, &got);
 	if (rc != 0 || got < 18u) {
-		return rc != 0 ? rc : -EIO;
+		int err = (rc != 0) ? rc : -EIO;
+		(void)rxhci_release_slot(hc, slot);
+		return err;
 	}
 	dev->dev_class = dev_desc[4];
 	dev->dev_subclass = dev_desc[5];
@@ -1749,6 +1836,11 @@ redwood_xhci_kernel_start(void *mmio_va)
 	int rc = rxhci_init(&rxhci_kern, &ops, rxhci_kern_dma, dma_pa, sizeof(rxhci_kern_dma));
 	if (rc == 0) {
 		rc = rxhci_noop_selftest(&rxhci_kern);
+		if (rc != 0) {
+			/* Never leave a live xHCI controller running if self-test fails. */
+			rxhci_msc_slot = 0u;
+			(void)rxhci_halt(&rxhci_kern);
+		}
 	}
 	if (rc == 0) {
 		uint32_t conn = 0u;

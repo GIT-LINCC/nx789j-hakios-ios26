@@ -1278,7 +1278,8 @@ static int device_event(struct dwc3 *d, unsigned event)
 {
     unsigned i, speed;
     trace(d, DWC3_TRACE_DEVICE_EVENT, event, rd(d, DWC3_DSTS));
-    if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN) {
+    if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN ||
+        event == DWC3_DEVT_ERRTICERR || event == DWC3_DEVT_EVNTOVERFLOW) {
         uint8_t was_configured = d->configured;
         d->configured = d->dtr = d->data_dtr = d->zlp_pending = d->data_zlp_pending = 0;
         d->super_speed = 0u;
@@ -1289,14 +1290,15 @@ static int device_event(struct dwc3 *d, unsigned event)
         ncm_state_reset(d);
         if (d->mtp_enabled) {
             mtp_state_reset(d);
-            /* Only count bus reset/disconnect after host configured the device (ignore
+            /* Only count bus reset/disconnect/ESD glitch after host configured the device (ignore
              * pre-enumeration USB reset chatter during initial host attach). */
             if (was_configured) {
                 d->mtp_resets++;
             }
         }
         /* End ALL active endpoints (including EP0 CTRL_SETUP / CTRL_STATUS) best-effort without
-         * poisoning d->failed so USB hotplug replug and Windows xHCI bus resets re-enumerate cleanly. */
+         * poisoning d->failed so USB hotplug replug, ESD glitches, and Windows xHCI bus resets
+         * re-enumerate cleanly (aligned with upstream Linux dwc3 gadget.c). */
         for (i = 0; i < EP_COUNT; i++) {
             if (ep_unused(d, i)) continue;
             if (d->active[i]) {
@@ -1305,7 +1307,14 @@ static int device_event(struct dwc3 *d, unsigned event)
             }
         }
         wr(d, DWC3_DALEPENA, 3);
-        wr(d, DWC3_DCFG, rd(d, DWC3_DCFG) & ~DWC3_DCFG_DEVADDR_MASK);
+        wr(d, DWC3_DCFG, rd(d, DWC3_DCFG) & ~(DWC3_DCFG_LPM_CAP | DWC3_DCFG_DEVADDR_MASK));
+        {
+            uint32_t g2 = rd(d, DWC3_GUSB2PHYCFG(0));
+            uint32_t bad_u2 = DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8);
+            if ((g2 & bad_u2) != 0u) {
+                wr(d, DWC3_GUSB2PHYCFG(0), g2 & ~bad_u2);
+            }
+        }
         if (d->ss_capable) {
             /* Keep QMP PIPE3 awake across bus resets/replugs so next attach can train SuperSpeed. */
             wr(d, DWC3_GUSB3PIPECTL(0),
@@ -1387,7 +1396,6 @@ static int device_event(struct dwc3 *d, unsigned event)
         }
         return setup_phase(d);
     }
-    if (event == DWC3_DEVT_EVNTOVERFLOW || event == DWC3_DEVT_ERRTICERR) return -7;
     return 0;
 }
 static int handle_event(struct dwc3 *d, uint32_t event)

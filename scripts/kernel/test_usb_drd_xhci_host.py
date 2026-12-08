@@ -129,7 +129,29 @@ def test_static_redlines():
     assert m_pd_sys.group(1).index("lck_mtx_unlock(&rwdrd_lock)") < m_pd_sys.group(1).index("rwpd_fill_missing_temp_ro(&snap)"), (
         "rwpd_fill_missing_temp_ro() MUST run after releasing rwdrd_lock"
     )
-    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee/GSNPSID/LPM/acyclic-lock/Wave23-PD-temp guards, 8x RO sysctls")
+    # Wave 26: ESD / cable detach-attach recovery & xHCI/DRD boundary hardening invariants
+    assert "rxhci_quiesce_hw_state(" in xhci_txt, "Missing rxhci_quiesce_hw_state() zombie-IRQ cleanup in redwood_xhci.c"
+    assert "rxhci_release_slot(" in XHCI_H.read_text(encoding="utf-8") and "rxhci_release_slot(" in xhci_txt
+    assert "RXHCI_TRB_DISABLE_SLOT" in xhci_txt, "Missing DISABLE_SLOT cleanup in redwood_xhci.c"
+    assert "RXHCI_STS_HSE | RXHCI_STS_HCH" in xhci_txt, "Missing wait_event() HSE/HCH fail-fast guard"
+    m_kstart = re.search(r"redwood_xhci_kernel_start\([^)]*\)\s*\{(.+?)\n\}", xhci_txt, flags=re.S)
+    assert m_kstart is not None and "rxhci_halt(&rxhci_kern)" in m_kstart.group(1), (
+        "redwood_xhci_kernel_start() MUST halt xHCI if noop selftest fails"
+    )
+    assert "resume_device_with_retry(" in drd_txt, "Missing resume_device_with_retry() in redwood_usb_drd.c"
+    assert "!(target == RWDRD_ROLE_DEVICE && ctx->device_suspended)" in drd_txt, (
+        "rwdrd_switch_role() MUST allow retrying COM6/COM7 recovery when device_suspended=true"
+    )
+    assert "ctx->current_role == RWDRD_ROLE_HOST || ctx->device_suspended" in drd_txt, (
+        "rwdrd_eval_auto_role() MUST retry COM6/COM7 recovery when device_suspended=true"
+    )
+    assert "orient != RWDRD_ORIENT_CC1 && orient != RWDRD_ORIENT_CC2" in drd_txt, (
+        "rwdrd_apply_qmp_orientation() MUST ignore RWDRD_ORIENT_OPEN"
+    )
+    assert "memset(ctx->pd.src_pdos, 0, sizeof(ctx->pd.src_pdos));" in drd_txt, (
+        "UCSI cable detach MUST clear stale src_pdos[]"
+    )
+    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee/GSNPSID/LPM/acyclic-lock/Wave23-PD-temp/Wave26-ESD guards, 8x RO sysctls")
 
 
 HARNESS_C = r"""
@@ -200,6 +222,14 @@ struct mock_xhci {
 	uint64_t msc_last_read16_lba;
 
 	bool     fail_halt;
+	/* Wave 26 ESD / detach fault injection & resource audit */
+	bool     slot_used[RXHCI_MAX_DEV_SLOTS];
+	uint32_t disable_slot_count;
+	uint32_t delay_calls;
+	bool     fail_addr_dev;
+	bool     fail_get_dev_desc;
+	bool     inject_hse_on_cmd;
+	bool     fail_start_rs;
 };
 
 static uint8_t *
@@ -257,15 +287,45 @@ mock_process_cmd_ring(struct mock_xhci *m)
 		}
 		m->cmd_deq++;
 		uint8_t slot_out = RXHCI_TRB_GET_SLOT(t->control);
+		uint32_t cc = RXHCI_CC_SUCCESS;
+		if (m->inject_hse_on_cmd) {
+			uint32_t cap = m->regs[0] & 0xffu;
+			m->regs[(cap + RXHCI_OP_USBSTS) / 4u] |= RXHCI_STS_HSE;
+			/* Hardware halts / stops producing command completions on Host System Error */
+			return;
+		}
 		if (type == RXHCI_TRB_ENABLE_SLOT) {
-			slot_out = 1u;
+			slot_out = 0u;
+			for (uint8_t s = 0u; s < RXHCI_MAX_DEV_SLOTS; s++) {
+				if (!m->slot_used[s]) {
+					m->slot_used[s] = true;
+					slot_out = (uint8_t)(s + 1u);
+					break;
+				}
+			}
+			if (slot_out == 0u) {
+				cc = 9u; /* No Slots Available Error */
+			}
+		} else if (type == RXHCI_TRB_DISABLE_SLOT) {
+			m->disable_slot_count++;
+			if (slot_out >= 1u && slot_out <= RXHCI_MAX_DEV_SLOTS) {
+				m->slot_used[slot_out - 1u] = false;
+				m->ep0_deq[slot_out - 1u] = 0u;
+				m->ep0_ccs[slot_out - 1u] = 1u;
+				m->bin_deq[slot_out - 1u] = 0u;
+				m->bin_ccs[slot_out - 1u] = 1u;
+				m->bout_deq[slot_out - 1u] = 0u;
+				m->bout_ccs[slot_out - 1u] = 1u;
+			}
+		} else if (type == RXHCI_TRB_ADDRESS_DEV && m->fail_addr_dev) {
+			cc = 4u; /* xHCI Table 6-90: USB Transaction Error */
 		} else if (type == RXHCI_TRB_EVAL_CTX) {
 			m->eval_ctx_count++;
 		} else if (type == RXHCI_TRB_CONFIG_EP && t->param != 0ULL) {
 			const uint32_t *icc = (const uint32_t *)(const void *)dma_ptr(m, t->param);
 			m->config_ep_add_flags = icc[1];
 		}
-		mock_push_evt(m, tdma, (RXHCI_CC_SUCCESS << 24),
+		mock_push_evt(m, tdma, (cc << 24),
 		    RXHCI_TRB_TYPE(RXHCI_TRB_CMD_COMP_EVT) | RXHCI_TRB_SLOT(slot_out));
 	}
 }
@@ -308,6 +368,11 @@ mock_process_ep0(struct mock_xhci *m, uint8_t slot)
 			uint8_t req = (uint8_t)((setup >> 8) & 0xffu);
 			uint16_t val = (uint16_t)((setup >> 16) & 0xffffu);
 			uint32_t resid = 0u;
+			if (req == 0x06u && (val >> 8) == 1u && m->fail_get_dev_desc) {
+				mock_push_evt(m, tdma, (4u << 24) | data_len,
+				    RXHCI_TRB_TYPE(RXHCI_TRB_TRANSFER_EVT) | RXHCI_TRB_SLOT(slot) | (1u << 16));
+				continue;
+			}
 			if (req == 0x06u && data_dma != 0ULL) {
 				const uint8_t *src = NULL;
 				uint32_t slen = 0u;
@@ -475,6 +540,17 @@ mx_wr32(void *c, uint32_t off, uint32_t val)
 		}
 	}
 	m->last_wr_off = off;
+	uint32_t prev = m->regs[off / 4u];
+	if (off == cap + RXHCI_OP_USBSTS) {
+		uint32_t ro = prev & (RXHCI_STS_HCH | RXHCI_STS_CNR);
+		m->regs[off / 4u] = ro | ((prev & ~(RXHCI_STS_HCH | RXHCI_STS_CNR)) & ~val);
+		return;
+	}
+	if (off == rt + RXHCI_RT_IMAN(0)) {
+		uint32_t ip = (prev & RXHCI_IMAN_IP) & ~(val & RXHCI_IMAN_IP);
+		m->regs[off / 4u] = (val & ~RXHCI_IMAN_IP) | ip;
+		return;
+	}
 	m->regs[off / 4u] = val;
 
 	if (off == cap + RXHCI_OP_USBCMD) {
@@ -486,12 +562,15 @@ mx_wr32(void *c, uint32_t off, uint32_t val)
 			m->evt_enq = 0u;
 			m->evt_pcs = 1u;
 			for (unsigned s = 0u; s < RXHCI_MAX_DEV_SLOTS; s++) {
+				m->slot_used[s] = false;
 				m->ep0_deq[s] = 0u; m->ep0_ccs[s] = 1u;
 				m->bin_deq[s] = 0u; m->bin_ccs[s] = 1u;
 				m->bout_deq[s] = 0u; m->bout_ccs[s] = 1u;
 			}
 		} else if ((val & RXHCI_CMD_RS) != 0u) {
-			m->regs[(cap + RXHCI_OP_USBSTS) / 4u] &= ~RXHCI_STS_HCH;
+			if (!m->fail_start_rs) {
+				m->regs[(cap + RXHCI_OP_USBSTS) / 4u] &= ~RXHCI_STS_HCH;
+			}
 		} else if (!m->fail_halt) {
 			m->regs[(cap + RXHCI_OP_USBSTS) / 4u] |= RXHCI_STS_HCH;
 		}
@@ -503,7 +582,8 @@ mx_wr32(void *c, uint32_t off, uint32_t val)
 		m->erstba = ((uint64_t)m->regs[(off + 4u) / 4u] << 32) | val;
 	} else if (off == rt + RXHCI_RT_ERDP(0)) {
 		m->erdp = ((uint64_t)m->regs[(off + 4u) / 4u] << 32) | val;
-	} else if (off == cap + RXHCI_OP_PORTSC(1)) {
+	} else if (off >= cap + RXHCI_OP_PORTSC(1) && off <= cap + RXHCI_OP_PORTSC(4) &&
+	           ((off - (cap + RXHCI_OP_PORTSC(1))) % 0x10u) == 0u) {
 		uint8_t spd = m->port1_reset_speed ? m->port1_reset_speed : RXHCI_SPEED_HIGH;
 		if ((val & RXHCI_PORTSC_WPR) != 0u) {
 			m->wpr_count++;
@@ -515,6 +595,13 @@ mx_wr32(void *c, uint32_t off, uint32_t val)
 			m->regs[off / 4u] = (val & ~(RXHCI_PORTSC_PR | RXHCI_PORTSC_PLS_MASK | RXHCI_PORTSC_W1C_MASK)) |
 			    RXHCI_PORTSC_CCS | RXHCI_PORTSC_PED | RXHCI_PORTSC_PP |
 			    ((uint32_t)spd << RXHCI_PORTSC_SPEED_SHIFT) | RXHCI_PORTSC_PRC;
+		} else {
+			/* Accurate xHCI 5.4.8 W1C semantics: preserve RO CCS/speed, clear W1C bits written as 1 */
+			uint32_t next_w1c = (prev & RXHCI_PORTSC_W1C_MASK) & ~(val & RXHCI_PORTSC_W1C_MASK);
+			uint32_t keep_ro = prev & (RXHCI_PORTSC_CCS | RXHCI_PORTSC_SPEED_MASK);
+			uint32_t next_ped = (prev & RXHCI_PORTSC_PED) & ~(val & RXHCI_PORTSC_PED);
+			m->regs[off / 4u] = (val & ~(RXHCI_PORTSC_CCS | RXHCI_PORTSC_SPEED_MASK |
+			    RXHCI_PORTSC_PED | RXHCI_PORTSC_W1C_MASK)) | keep_ro | next_ped | next_w1c;
 		}
 	} else if (off >= db && off < db + 0x40u) {
 		uint8_t slot = (uint8_t)((off - db) / 4u);
@@ -528,7 +615,7 @@ mx_wr32(void *c, uint32_t off, uint32_t val)
 	}
 }
 
-static void mx_delay(void *c, uint32_t us) { (void)c; (void)us; }
+static void mx_delay(void *c, uint32_t us) { (void)us; struct mock_xhci *m = (struct mock_xhci *)c; if (m != NULL) m->delay_calls++; }
 static void mx_barrier(void *c) { (void)c; }
 static void mx_sync(void *c, void *cpu, size_t b, enum rxhci_sync_dir d) { (void)c; (void)cpu; (void)b; (void)d; }
 
@@ -680,6 +767,9 @@ struct mock_drd {
 	bool     fail_start_host;
 	int      suspend_calls;
 	int      resume_calls;
+	int      stop_calls;
+	int      resume_fail_budget;
+	bool     corrupt_u2_lpm_on_resume_fail;
 	uint32_t dwc3_wr_cnt;
 	uint32_t qs_wr_cnt;
 	uint32_t qmp_wr_cnt;
@@ -733,9 +823,21 @@ static int md_spmi_wr(void *c, uint16_t ppid, uint8_t reg, uint8_t val) {
 	return 0;
 }
 static int md_susp(void *c) { struct mock_drd *d = (struct mock_drd *)c; d->dev_suspended = true; d->suspend_calls++; return 1; }
-static int md_res(void *c)  { struct mock_drd *d = (struct mock_drd *)c; d->dev_suspended = false; d->resume_calls++; return 1; }
+static int md_res(void *c)  {
+	struct mock_drd *d = (struct mock_drd *)c;
+	d->resume_calls++;
+	if (d->resume_fail_budget > 0) {
+		d->resume_fail_budget--;
+		if (d->corrupt_u2_lpm_on_resume_fail) {
+			d->dwc3_gusb2 |= RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
+		}
+		return 0;
+	}
+	d->dev_suspended = false;
+	return 1;
+}
 static int md_sh(void *c)   { struct mock_drd *d = (struct mock_drd *)c; if (d->fail_start_host) return -ETIMEDOUT; d->host_running = true; return 0; }
-static int md_th(void *c)   { struct mock_drd *d = (struct mock_drd *)c; d->host_running = false; return 0; }
+static int md_th(void *c)   { struct mock_drd *d = (struct mock_drd *)c; d->stop_calls++; d->host_running = false; return 0; }
 
 static void
 test_drd_glink_and_rollback(void)
@@ -2830,10 +2932,375 @@ test_wave23_usb_pd_temp_readonly_fusion(void)
 	printf("[PASS] Wave-23 USB-PD read-only temperature fusion (-2730 -> 340, pmic_wr=0) verified\n");
 }
 
+static void
+init_wave26_mock_xhci(struct mock_xhci *m, uint8_t *arena, uint64_t dma_addr)
+{
+	memset(m, 0, sizeof(*m));
+	m->regs[RXHCI_CAP_CAPLENGTH / 4u] = (0x0110u << 16) | 0x20u;
+	m->regs[RXHCI_CAP_HCSPARAMS1 / 4u] = (2u << 24) | (3u << 8) | 32u;
+	m->regs[RXHCI_CAP_HCSPARAMS2 / 4u] = (4u << 27);
+	m->regs[RXHCI_CAP_HCCPARAMS1 / 4u] = (1u << 0) | (1u << 2);
+	m->regs[RXHCI_CAP_DBOFF / 4u] = 0x0480u;
+	m->regs[RXHCI_CAP_RTSOFF / 4u] = 0x0440u;
+	m->regs[(0x20u + RXHCI_OP_USBSTS) / 4u] = RXHCI_STS_HCH;
+	m->regs[(0x20u + RXHCI_OP_PAGESIZE) / 4u] = 1u;
+	m->regs[(0x20u + RXHCI_OP_PORTSC(1)) / 4u] = RXHCI_PORTSC_CCS | RXHCI_PORTSC_PP;
+	m->dma_cpu = arena;
+	m->dma_addr = dma_addr;
+}
+
+static void
+test_wave26_xhci_zombie_irq_slot_leak_and_esd_hse(void)
+{
+	uint8_t *arena = NULL;
+	assert(posix_memalign((void **)&arena, 4096u, RXHCI_DMA_BYTES) == 0);
+	struct mock_xhci m;
+	init_wave26_mock_xhci(&m, arena, 0x92000000ULL);
+	struct rxhci_ops ops = {
+		.cookie = &m, .read32 = mx_rd32, .write32 = mx_wr32,
+		.delay_us = mx_delay, .barrier = mx_barrier, .dma_sync = mx_sync,
+	};
+	struct rxhci_state hc;
+	assert(rxhci_init(&hc, &ops, arena, m.dma_addr, RXHCI_DMA_BYTES) == 0);
+
+	/* 1. 10 consecutive mid-enumeration detach/ESD faults MUST release every slot (0 leak!) */
+	for (int i = 0; i < 10; i++) {
+		uint8_t slot = 0u;
+		m.fail_addr_dev = (i < 5);
+		m.fail_get_dev_desc = (i >= 5);
+		assert(rxhci_enumerate_port(&hc, 1u, &slot) == -EIO);
+		uint64_t *dcbaa = (uint64_t *)(void *)(arena + 0x0000u);
+		for (uint8_t s = 1u; s <= RXHCI_MAX_DEV_SLOTS; s++) {
+			assert(dcbaa[s] == 0ULL);
+			assert(!hc.devs[s - 1u].present);
+			assert(!m.slot_used[s - 1u]);
+		}
+	}
+	assert(m.disable_slot_count == 10u);
+
+	/* 11th attach after 10 faults enumerates slot 1 cleanly with zero stale EP0 ring state! */
+	m.fail_addr_dev = false;
+	m.fail_get_dev_desc = false;
+	uint8_t slot = 0u;
+	assert(rxhci_enumerate_port(&hc, 1u, &slot) == 0 && slot == 1u);
+	assert(hc.devs[0].present && hc.devs[0].vid == 0x0781u && hc.devs[0].has_msc);
+
+	/* 2. rxhci_halt() MUST wipe IMAN.IE/IP, USBSTS W1C, PORTSC W1C, ERSTSZ=0, CONFIG=0, DCBAA, devs[] */
+	m.regs[(0x0440u + RXHCI_RT_IMAN(0)) / 4u] |= RXHCI_IMAN_IE | RXHCI_IMAN_IP;
+	m.regs[(0x20u + RXHCI_OP_USBSTS) / 4u] |= RXHCI_STS_EINT | RXHCI_STS_PCD | RXHCI_STS_HSE;
+	m.regs[(0x20u + RXHCI_OP_PORTSC(1)) / 4u] |= RXHCI_PORTSC_CSC | RXHCI_PORTSC_PRC;
+	assert(rxhci_halt(&hc) == 0);
+	assert(hc.halted_clean && !hc.running);
+	assert((m.regs[(0x0440u + RXHCI_RT_IMAN(0)) / 4u] & (RXHCI_IMAN_IE | RXHCI_IMAN_IP)) == 0u);
+	assert((m.regs[(0x20u + RXHCI_OP_USBSTS) / 4u] & (RXHCI_STS_EINT | RXHCI_STS_PCD | RXHCI_STS_HSE)) == 0u);
+	assert((m.regs[(0x20u + RXHCI_OP_USBSTS) / 4u] & RXHCI_STS_HCH) != 0u);
+	assert(m.regs[(0x0440u + RXHCI_RT_ERSTSZ(0)) / 4u] == 0u);
+	assert(m.regs[(0x20u + RXHCI_OP_CONFIG) / 4u] == 0u);
+	assert((m.regs[(0x20u + RXHCI_OP_PORTSC(1)) / 4u] & RXHCI_PORTSC_W1C_MASK) == 0u);
+	assert(!hc.devs[0].present && !hc.devs[0].has_msc);
+	assert(((uint64_t *)(void *)arena)[1] == 0ULL);
+	assert(m.hilo_violations == 0u);
+
+	/* 3. ESD Host System Error (USBSTS.HSE) during command wait MUST fail fast (< 4 polls) with -EIO */
+	init_wave26_mock_xhci(&m, arena, 0x92000000ULL);
+	assert(rxhci_init(&hc, &ops, arena, m.dma_addr, RXHCI_DMA_BYTES) == 0);
+	m.inject_hse_on_cmd = true;
+	m.delay_calls = 0u;
+	assert(rxhci_noop_selftest(&hc) == -EIO);
+	assert(!hc.running && m.delay_calls < 4u);
+	assert(rxhci_halt(&hc) == 0);
+	assert((m.regs[(0x20u + RXHCI_OP_USBSTS) / 4u] & RXHCI_STS_HSE) == 0u);
+	assert((m.regs[(0x0440u + RXHCI_RT_IMAN(0)) / 4u] & (RXHCI_IMAN_IE | RXHCI_IMAN_IP)) == 0u);
+
+	/* 4. rxhci_init() start timeout (HCH stays 1) MUST clear USBCMD & IMAN.IE (0 zombie IRQ) */
+	init_wave26_mock_xhci(&m, arena, 0x92000000ULL);
+	m.fail_start_rs = true;
+	assert(rxhci_init(&hc, &ops, arena, m.dma_addr, RXHCI_DMA_BYTES) == -ETIMEDOUT);
+	assert(!hc.running);
+	assert(m.regs[(0x20u + RXHCI_OP_USBCMD) / 4u] == 0u);
+	assert((m.regs[(0x0440u + RXHCI_RT_IMAN(0)) / 4u] & (RXHCI_IMAN_IE | RXHCI_IMAN_IP)) == 0u);
+	assert(m.hilo_violations == 0u);
+
+	free(arena);
+	printf("[PASS] Wave-26 xHCI zero zombie-IRQ, 10x mid-enum DISABLE_SLOT zero-leak & ESD HSE fail-fast verified\n");
+}
+
+static void
+test_wave26_drd_esd_detach_resume_retry_and_role_churn(void)
+{
+	struct mock_drd md;
+	memset(&md, 0, sizeof(md));
+	md.dwc3_gsnpsid = 0x3332020au;
+	md.dwc3_gctl = RWDRD_GCTL_PRTCAP_DEVICE;
+	md.dwc3_gusb2 = 0u;
+	md.qscratch_hs = RWDRD_QSCRATCH_VBUS_VALID | 0x0010u;
+	md.gpio61 = 0u;
+
+	struct rwdrd_ops ops = {
+		.cookie = &md,
+		.dwc3_rd32 = md_dwc3_rd, .dwc3_wr32 = md_dwc3_wr,
+		.qscratch_rd32 = md_qs_rd, .qscratch_wr32 = md_qs_wr,
+		.qmp_rd32 = md_qmp_rd, .qmp_wr32 = md_qmp_wr,
+		.gpio61_rd = md_g61,
+		.spmi_rptr_rd = md_spmi_rd, .spmi_rptr_wr = md_spmi_wr,
+		.glink_send = md_glink_send,
+		.suspend_device = md_susp, .resume_device = md_res,
+		.start_host = md_sh, .stop_host = md_th,
+	};
+	struct rwdrd_ctx ctx;
+	rwdrd_ctx_init(&ctx, &ops);
+
+	/* 1. RWDRD_ORIENT_OPEN MUST NOT touch QMP_TYPEC_CTRL */
+	uint32_t qmp_before = md.qmp_wr_cnt;
+	assert(rwdrd_apply_qmp_orientation(&ctx, RWDRD_ORIENT_OPEN) == 0);
+	assert(md.qmp_wr_cnt == qmp_before);
+
+	/* 2. Start-host failure rollback MUST invoke stop_host() (guards partial xHCI init) & recover COM6/COM7 */
+	md.fail_start_host = true;
+	int stops_before = md.stop_calls;
+	assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_HOST) == -ETIMEDOUT);
+	assert(md.stop_calls == stops_before + 1);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && !ctx.device_suspended && !md.dev_suspended);
+	md.fail_start_host = false;
+
+	/* 3. Transient 1st resume_device() failure + ESD USB2 LPM glitch -> 2nd retry recovers COM6/COM7 + wipes LPM */
+	assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_HOST) == 0);
+	md.resume_fail_budget = 1;
+	md.corrupt_u2_lpm_on_resume_fail = true;
+	assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_DEVICE) == 0);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && !ctx.device_suspended && !md.dev_suspended);
+	assert((md.dwc3_gusb2 & (RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM)) == 0u);
+
+	/* 4. Double resume_device() failure returns -EIO with device_suspended=true, and next ROLE_DEVICE retries & heals! */
+	assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_HOST) == 0);
+	md.resume_fail_budget = 2;
+	assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_DEVICE) == -EIO);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && ctx.device_suspended && md.dev_suspended);
+	assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_DEVICE) == 0);
+	assert(!ctx.device_suspended && !md.dev_suspended);
+
+	/* 5. Same self-healing inside ROLE_AUTO when rollback leaves device_suspended=true */
+	assert(rwdrd_set_policy(&ctx, RWDRD_ROLE_AUTO) == 0);
+	uint8_t uresp[12u + 48u + 4u];
+	build_ucsi_constat_resp(uresp, 1u, 1u, 2u); /* UFP */
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	md.fail_start_host = true;
+	md.resume_fail_budget = 2;
+	assert(rwdrd_eval_auto_role(&ctx) == 0);
+	assert(rwdrd_eval_auto_role(&ctx) == -ETIMEDOUT);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && ctx.device_suspended);
+	/* Cable detach arrives -> rwdrd_eval_auto_role() MUST retry COM6/COM7 recovery automatically! */
+	md.fail_start_host = false;
+	build_ucsi_constat_resp(uresp, 0u, 0u, 0u);
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	assert(rwdrd_eval_auto_role(&ctx) == 0);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && !ctx.device_suspended && !md.dev_suspended);
+
+	/* 6. UCSI cable detach clears stale PDOs/PPS/RDO/pending_cmd; AltMode detach clears stale SVID/DP/HPD */
+	uint32_t pdos[2] = { 0x0801912cu, 0xc8dc3264u }; /* 5V/3A Fixed + 3.3-11V PPS */
+	rwpd_ingest_ucsi_pdos(&ctx, pdos, 2u, true);
+	ctx.pd.epr_active = 1u;
+	ctx.pd.pps_active = 1u;
+	ctx.ucsi_pending_cmd = RWPD_UCSI_CMD_GET_PDOS;
+	assert(ctx.pd.src_pdo_count == 2u && ctx.pd.pps_pdo_count == 1u);
+	build_ucsi_constat_resp(uresp, 0u, 0u, 0u);
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	assert(ctx.pd.src_pdo_count == 0u && ctx.pd.pps_pdo_count == 0u);
+	assert(ctx.pd.src_pdos[0].raw == 0u && ctx.pd.pps_active == 0u && ctx.pd.epr_active == 0u);
+	assert(ctx.ucsi_pending_cmd == 0u);
+
+	uint8_t alt_ntf[24];
+	memset(alt_ntf, 0, sizeof(alt_ntf));
+	alt_ntf[0] = (uint8_t)(32780u & 0xffu); alt_ntf[1] = (uint8_t)(32780u >> 8);
+	alt_ntf[4] = 2u; alt_ntf[8] = RWDRD_ALTMODE_NOTIFY_IND;
+	alt_ntf[13] = 2u; alt_ntf[14] = 3u; alt_ntf[15] = 0x08u; alt_ntf[16] = 0x01u; alt_ntf[17] = 0xffu; alt_ntf[18] = 0x03u;
+	rwdrd_pmic_glink_rx(&ctx, alt_ntf, sizeof(alt_ntf));
+	assert(ctx.altmode.svid == 0xff01u && ctx.altmode.dp_pin_assign == 0x08u && ctx.altmode.hpd_state == 1u);
+	/* Detach notification via ALTMODE_NOTIFY_IND (orient=0, mux=0) */
+	alt_ntf[13] = 0u; alt_ntf[14] = 0u;
+	rwdrd_pmic_glink_rx(&ctx, alt_ntf, sizeof(alt_ntf));
+	assert(ctx.altmode.svid == 0u && ctx.altmode.dp_pin_assign == 0u &&
+	       ctx.altmode.hpd_state == 0u && ctx.altmode.hpd_irq == 0u);
+	/* Re-populate and detach via SC8180X_IND (word=0) */
+	alt_ntf[13] = 1u; alt_ntf[14] = 3u;
+	rwdrd_pmic_glink_rx(&ctx, alt_ntf, sizeof(alt_ntf));
+	assert(ctx.altmode.svid == 0xff01u);
+	uint8_t sc_detach[16];
+	memset(sc_detach, 0, sizeof(sc_detach));
+	sc_detach[0] = (uint8_t)(32780u & 0xffu); sc_detach[1] = (uint8_t)(32780u >> 8);
+	sc_detach[4] = 2u; sc_detach[8] = RWDRD_ALTMODE_SC8180X_IND;
+	rwdrd_pmic_glink_rx(&ctx, sc_detach, sizeof(sc_detach));
+	assert(ctx.altmode.svid == 0u && ctx.altmode.dp_pin_assign == 0u &&
+	       ctx.altmode.hpd_state == 0u && ctx.altmode.hpd_irq == 0u);
+
+	/* 7. 100 rapid cable detach/attach + CC flip + DEVICE<->HOST churn cycles + HOST quiesce repeater cleanup */
+	assert(rwdrd_set_policy(&ctx, RWDRD_ROLE_DEVICE) == 0);
+	for (int i = 0; i < 100; i++) {
+		md.gpio61 = (uint32_t)(i & 1);
+		if ((i % 10) == 0) {
+			md.resume_fail_budget = 1;
+		}
+		assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_HOST) == 0);
+		assert(ctx.current_role == RWDRD_ROLE_HOST && md.host_running && md.dev_suspended);
+		assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_DEVICE) == 0);
+		assert(ctx.current_role == RWDRD_ROLE_DEVICE && !md.host_running && !md.dev_suspended);
+		assert((md.dwc3_gusb2 & (RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM)) == 0u);
+		assert((md.qscratch_hs & RWDRD_QSCRATCH_VBUS_VALID) == RWDRD_QSCRATCH_VBUS_VALID);
+	}
+	assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_HOST) == 0);
+	assert(md.rptr_regs[RWDRD_EUSB2_FORCE_EN_5] == RWDRD_EUSB2_CLK_19P2M_EN);
+	rwdrd_quiesce_ctx(&ctx);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && !ctx.host_active);
+	assert(md.rptr_regs[RWDRD_EUSB2_FORCE_EN_5] == 0u && md.rptr_regs[RWDRD_EUSB2_FORCE_VAL_5] == 0u);
+	assert(ctx.pd.pmic_writes == 0u);
+	printf("[PASS] Wave-26 DRD 100x detach/attach churn, COM6/COM7 resume retry/self-heal & UCSI/AltMode cleanup verified\n");
+}
+
+struct w26_tsan_env {
+	pthread_mutex_t drd_mtx;
+	pthread_mutex_t xhci_mtx;
+	struct mock_drd md;
+	struct rwdrd_ctx drd;
+	struct mock_xhci mx;
+	struct rxhci_state hc;
+	uint8_t *arena;
+	volatile int stop;
+};
+
+static void *w26_tsan_role_churn(void *arg)
+{
+	struct w26_tsan_env *e = (struct w26_tsan_env *)arg;
+	for (int i = 0; i < 400; i++) {
+		pthread_mutex_lock(&e->drd_mtx);
+		e->md.gpio61 = (uint32_t)(i & 1);
+		if ((i % 7) == 0) {
+			e->md.resume_fail_budget = 1;
+		}
+		(void)rwdrd_switch_role(&e->drd, RWDRD_ROLE_HOST);
+		pthread_mutex_lock(&e->xhci_mtx);
+		uint8_t slot = 0u;
+		e->mx.fail_get_dev_desc = ((i & 3) == 0);
+		(void)rxhci_enumerate_port(&e->hc, 1u, &slot);
+		if (slot != 0u) {
+			(void)rxhci_release_slot(&e->hc, slot);
+		}
+		(void)rxhci_halt(&e->hc);
+		struct rxhci_ops xops = {
+			.cookie = &e->mx, .read32 = mx_rd32, .write32 = mx_wr32,
+			.delay_us = mx_delay, .barrier = mx_barrier, .dma_sync = mx_sync,
+		};
+		(void)rxhci_init(&e->hc, &xops, e->arena, e->mx.dma_addr, RXHCI_DMA_BYTES);
+		pthread_mutex_unlock(&e->xhci_mtx);
+		(void)rwdrd_switch_role(&e->drd, RWDRD_ROLE_DEVICE);
+		pthread_mutex_unlock(&e->drd_mtx);
+	}
+	__atomic_store_n(&e->stop, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void *w26_tsan_ucsi_altmode_injector(void *arg)
+{
+	struct w26_tsan_env *e = (struct w26_tsan_env *)arg;
+	uint8_t uresp[12u + 48u + 4u];
+	uint8_t alt[24];
+	memset(alt, 0, sizeof(alt));
+	alt[0] = (uint8_t)(32780u & 0xffu); alt[1] = (uint8_t)(32780u >> 8);
+	alt[4] = 2u; alt[8] = RWDRD_ALTMODE_NOTIFY_IND;
+	int iter = 0;
+	while (!__atomic_load_n(&e->stop, __ATOMIC_ACQUIRE)) {
+		bool conn = ((iter & 1) == 0);
+		build_ucsi_constat_resp(uresp, conn ? 1u : 0u, conn ? 1u : 0u, conn ? 2u : 0u);
+		alt[13] = conn ? (uint8_t)(1u + (iter & 1)) : 0u;
+		alt[14] = conn ? 3u : 0u;
+		alt[16] = conn ? 0x01u : 0u;
+		alt[17] = conn ? 0xffu : 0u;
+		pthread_mutex_lock(&e->drd_mtx);
+		rwdrd_pmic_glink_rx(&e->drd, uresp, sizeof(uresp));
+		rwdrd_pmic_glink_rx(&e->drd, alt, sizeof(alt));
+		pthread_mutex_unlock(&e->drd_mtx);
+		iter++;
+	}
+	return NULL;
+}
+
+static void *w26_tsan_sysctl_reader(void *arg)
+{
+	struct w26_tsan_env *e = (struct w26_tsan_env *)arg;
+	char buf[256];
+	while (!__atomic_load_n(&e->stop, __ATOMIC_ACQUIRE)) {
+		/* Strictly follow acyclic lock order rwdrd_lock -> rxhci_lock */
+		pthread_mutex_lock(&e->drd_mtx);
+		struct rwdrd_status st;
+		rwdrd_snapshot_status(&e->drd, &st);
+		(void)rwpd_format_stats(&e->drd.pd, buf, sizeof(buf));
+		pthread_mutex_lock(&e->xhci_mtx);
+		uint32_t active_slots = 0u;
+		for (uint8_t s = 0u; s < RXHCI_MAX_DEV_SLOTS; s++) {
+			if (e->hc.devs[s].present) active_slots++;
+		}
+		assert(active_slots <= RXHCI_MAX_DEV_SLOTS);
+		pthread_mutex_unlock(&e->xhci_mtx);
+		pthread_mutex_unlock(&e->drd_mtx);
+	}
+	return NULL;
+}
+
+static void
+test_wave26_tsan_concurrent_esd_role_churn(void)
+{
+	struct w26_tsan_env *e = (struct w26_tsan_env *)calloc(1u, sizeof(*e));
+	assert(e != NULL);
+	assert(posix_memalign((void **)&e->arena, 4096u, RXHCI_DMA_BYTES) == 0);
+	pthread_mutex_init(&e->drd_mtx, NULL);
+	pthread_mutex_init(&e->xhci_mtx, NULL);
+
+	e->md.dwc3_gsnpsid = 0x3332020au;
+	e->md.dwc3_gctl = RWDRD_GCTL_PRTCAP_DEVICE;
+	e->md.qscratch_hs = RWDRD_QSCRATCH_VBUS_VALID;
+	e->md.corrupt_u2_lpm_on_resume_fail = true;
+	struct rwdrd_ops dops = {
+		.cookie = &e->md,
+		.dwc3_rd32 = md_dwc3_rd, .dwc3_wr32 = md_dwc3_wr,
+		.qscratch_rd32 = md_qs_rd, .qscratch_wr32 = md_qs_wr,
+		.qmp_rd32 = md_qmp_rd, .qmp_wr32 = md_qmp_wr,
+		.gpio61_rd = md_g61,
+		.spmi_rptr_rd = md_spmi_rd, .spmi_rptr_wr = md_spmi_wr,
+		.glink_send = md_glink_send,
+		.suspend_device = md_susp, .resume_device = md_res,
+		.start_host = md_sh, .stop_host = md_th,
+	};
+	rwdrd_ctx_init(&e->drd, &dops);
+	init_wave26_mock_xhci(&e->mx, e->arena, 0x93000000ULL);
+	struct rxhci_ops xops = {
+		.cookie = &e->mx, .read32 = mx_rd32, .write32 = mx_wr32,
+		.delay_us = mx_delay, .barrier = mx_barrier, .dma_sync = mx_sync,
+	};
+	assert(rxhci_init(&e->hc, &xops, e->arena, e->mx.dma_addr, RXHCI_DMA_BYTES) == 0);
+
+	pthread_t t[4];
+	assert(pthread_create(&t[0], NULL, w26_tsan_role_churn, e) == 0);
+	assert(pthread_create(&t[1], NULL, w26_tsan_ucsi_altmode_injector, e) == 0);
+	assert(pthread_create(&t[2], NULL, w26_tsan_sysctl_reader, e) == 0);
+	assert(pthread_create(&t[3], NULL, w26_tsan_sysctl_reader, e) == 0);
+	for (int i = 0; i < 4; i++) {
+		assert(pthread_join(t[i], NULL) == 0);
+	}
+	assert(e->drd.current_role == RWDRD_ROLE_DEVICE && !e->drd.device_suspended && !e->md.dev_suspended);
+	assert(e->mx.hilo_violations == 0u && e->drd.pd.pmic_writes == 0u);
+	assert((e->md.dwc3_gusb2 & (RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM)) == 0u);
+	assert(rxhci_halt(&e->hc) == 0);
+	pthread_mutex_destroy(&e->xhci_mtx);
+	pthread_mutex_destroy(&e->drd_mtx);
+	free(e->arena);
+	free(e);
+	printf("[PASS] Wave-26 4-thread concurrent DRD/xHCI ESD churn + detach/attach TSan stress verified\n");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
 		test_wave15_50k_4thread_concurrent_sysctl_hotplug_stress();
+		test_wave26_tsan_concurrent_esd_role_churn();
 		printf("ALL_USB_DRD_XHCI_TSAN_TESTS_PASSED\n");
 		return 0;
 	}
@@ -2855,6 +3322,9 @@ int main(int argc, char **argv)
 	test_wave21_drd_role_auto_ucsi_and_unplug_recovery();
 	test_wave22_fast_reboot_quiesce_and_hotplug_ucsi();
 	test_wave23_usb_pd_temp_readonly_fusion();
+	test_wave26_xhci_zombie_irq_slot_leak_and_esd_hse();
+	test_wave26_drd_esd_detach_resume_retry_and_role_churn();
+	test_wave26_tsan_concurrent_esd_role_churn();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }

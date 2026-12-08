@@ -511,6 +511,13 @@ static int init_qmp_ss_phy(struct phy_ctx *c)
         c->diag->stage = QSM8750_PHY_ERR_IO;
         return 0;
     }
+    /* Assert QMP COM + PCS software reset before programming tables (safe on ESD / hot re-init). */
+    if (!wr32(c, QUD_SM8750_SS_PHY_BASE + QMP_OFF_COM_SW_RESET, 1u) ||
+        !wr32(c, QUD_SM8750_SS_PHY_BASE + QMP_OFF_PCS_SW_RESET, 1u)) {
+        c->diag->stage = QSM8750_PHY_ERR_IO;
+        return 0;
+    }
+    c->p->delay_us(c->p->cookie, 10u);
     for (unsigned i = 0; i < sizeof(qmp_seq) / sizeof(qmp_seq[0]); ++i) {
         if (!wr32(c, QUD_SM8750_SS_PHY_BASE + qmp_seq[i].offset, qmp_seq[i].value)) {
             c->diag->stage = QSM8750_PHY_ERR_IO;
