@@ -84,4 +84,8 @@ void        bionic_shim_hashmap_destroy(void *vhm);
 const char *bionic_shim_resolve_vendor_path_in_dir(const char *path, const char *search_dir,
     char *out_buf, size_t out_sz);
 
+/* Virtual read-only Linux procfs/sysfs responder for Android cpuinfo/XNNPACK (exported for host unit tests) */
+int         bionic_format_virtual_cpu_file(const char *path, char *buf, size_t cap);
+int         bionic_try_open_virtual_cpu_fd(const char *path, int bflags);
+
 #endif /* CAM3AD_BIONIC_SHIMS_H */

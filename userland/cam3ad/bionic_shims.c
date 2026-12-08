@@ -654,22 +654,19 @@ bionic_remap_path_for_fopen(const char *path, const char *mode, char *remapped, 
 	return path;
 }
 
-static int bionic_try_open_virtual_cpu_fd(const char *path, int bflags);
-
 static FILE *
 bionic_fopen(const char *path, const char *mode)
 {
 	if (path == NULL || mode == NULL) return NULL;
-	if (mode[0] == 'r' && strchr(mode, '+') == NULL) {
-		int vfd = bionic_try_open_virtual_cpu_fd(path, 0);
-		if (vfd >= 0) {
-			FILE *vf = fdopen(vfd, "r");
-			if (vf != NULL) return vf;
-			close(vfd);
-			return NULL;
-		}
-		if (vfd == -1) return NULL;
+	const int vflags = (mode[0] == 'r' && strchr(mode, '+') == NULL) ? 0 : 2;
+	int vfd = bionic_try_open_virtual_cpu_fd(path, vflags);
+	if (vfd >= 0) {
+		FILE *vf = fdopen(vfd, "r");
+		if (vf != NULL) return vf;
+		close(vfd);
+		return NULL;
 	}
+	if (vfd == -1) return NULL;
 	char remapped[512];
 	const char *p = bionic_remap_path_for_fopen(path, mode, remapped, sizeof(remapped));
 	return fopen(p, mode);
@@ -715,7 +712,7 @@ bionic_rename(const char *oldpath, const char *newpath)
 
 /* Virtual read-only Linux procfs/sysfs responder for Android cpuinfo/XNNPACK inside libtensorflowlite_jni.so.
  * Strictly matches SM8750 NX789J (8 cores: 0-5 Perf + 6-7 Prime) and AT_HWCAP=0x3 (fp asimd, zero unsupported ISA). */
-static int
+int
 bionic_format_virtual_cpu_file(const char *path, char *buf, size_t cap)
 {
 	if (path == NULL || buf == NULL || cap < 32u) return -1;
@@ -767,14 +764,22 @@ bionic_format_virtual_cpu_file(const char *path, char *buf, size_t cap)
 	return -1;
 }
 
-static int
+int
 bionic_try_open_virtual_cpu_fd(const char *path, int bflags)
 {
-	/* Read-only only (Linux O_ACCMODE == 3, O_RDONLY == 0) */
-	if (path == NULL || (bflags & 3) != 0) return -2;
+	if (path == NULL) return -2;
+	if (strcmp(path, "/proc/cpuinfo") != 0 &&
+	    strncmp(path, "/sys/devices/system/cpu/", 24u) != 0) {
+		return -2;
+	}
 	char payload[2048];
 	int len = bionic_format_virtual_cpu_file(path, payload, sizeof(payload));
 	if (len <= 0 || (size_t)len >= sizeof(payload)) return -2;
+	/* Fail-closed O_RDONLY guard: refuse O_WRONLY/O_RDWR/O_CREAT/O_TRUNC/O_APPEND with EROFS */
+	if ((bflags & (3 | 0100 | 01000 | 02000)) != 0) {
+		errno = EROFS;
+		return -1;
+	}
 	int fds[2] = { -1, -1 };
 	if (pipe(fds) != 0) return -1;
 	(void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);

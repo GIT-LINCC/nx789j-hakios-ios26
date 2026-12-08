@@ -20,6 +20,7 @@
 #ifndef CAM3AD_STOCK_OPENCL_SHIM_H
 #define CAM3AD_STOCK_OPENCL_SHIM_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "bionic_elf.h"
@@ -56,6 +57,9 @@ _Static_assert(sizeof(cam3ad_tflite_gpu_options_v2_t) == 56u,
 #define CAM3AD_TFLITE_XNNPACK_FLAG_QS8                 0x00000001u
 #define CAM3AD_TFLITE_XNNPACK_FLAG_QU8                 0x00000002u
 #define CAM3AD_TFLITE_XNNPACK_FLAG_FORCE_FP16          0x00000004u
+/* Binary-verified in stock libtensorflowlite_jni.so @ 0xbaa20 & 0x26af40: sets XNN_FLAG_TRANSIENT_INDIRECTION_BUFFER
+ * on conv2d/dwconv2d/deconv2d, cutting persistent indirection tables (~170-240 MiB on 528/608 U-Nets) with bit-exact FP32! */
+#define CAM3AD_TFLITE_XNNPACK_FLAG_TRANSIENT_INDIRECTION_BUFFER 0x00000020u
 #define CAM3AD_TFLITE_XNNPACK_DEFAULT_THREADS          4
 
 typedef struct {
@@ -145,16 +149,32 @@ typedef int (*cam3ad_tflite_modify_graph_fn)(void *interpreter, void *delegate);
 typedef cam3ad_tflite_xnnpack_options_t (*cam3ad_tflite_xnn_default_fn)(void);
 typedef void *(*cam3ad_tflite_xnn_create_fn)(const cam3ad_tflite_xnnpack_options_t *options);
 typedef void  (*cam3ad_tflite_xnn_delete_fn)(void *delegate);
+typedef void *(*cam3ad_tflite_get_in_tensor_fn)(const void *interpreter, int32_t idx);
+typedef const void *(*cam3ad_tflite_get_out_tensor_fn)(const void *interpreter, int32_t idx);
+typedef int   (*cam3ad_tflite_invoke_fn)(void *interpreter);
+typedef void  (*cam3ad_tflite_interp_delete_fn)(void *interpreter);
 
 cam3ad_tflite_gpu_options_v2_t cam3ad_tflite_gpu_delegate_options_v2_default(void);
 void *cam3ad_tflite_gpu_delegate_v2_create(const cam3ad_tflite_gpu_options_v2_t *options);
 void  cam3ad_tflite_gpu_delegate_v2_delete(void *delegate);
 int   cam3ad_tflite_interpreter_modify_graph_with_delegate(void *interpreter, void *delegate);
+void *cam3ad_tflite_interpreter_get_input_tensor(const void *interpreter, int32_t idx);
+const void *cam3ad_tflite_interpreter_get_output_tensor(const void *interpreter, int32_t idx);
+int   cam3ad_tflite_interpreter_invoke(void *interpreter);
+void  cam3ad_tflite_interpreter_delete(void *interpreter);
+void  cam3ad_tflite_set_defer_xnnpack(bool defer);
+bool  cam3ad_tflite_get_defer_xnnpack(void);
+uint32_t cam3ad_tflite_pending_xnnpack_count(void);
+bool  cam3ad_tflite_xnnpack_uses_transient_indirection(void);
 void  cam3ad_tflite_set_test_hooks(cam3ad_tflite_allocate_tensors_fn alloc_fn,
                                    cam3ad_tflite_modify_graph_fn real_modify_fn);
 void  cam3ad_tflite_set_xnnpack_test_hooks(cam3ad_tflite_xnn_default_fn default_fn,
                                            cam3ad_tflite_xnn_create_fn create_fn,
                                            cam3ad_tflite_xnn_delete_fn delete_fn);
+void  cam3ad_tflite_set_interp_test_hooks(cam3ad_tflite_get_in_tensor_fn get_in_fn,
+                                          cam3ad_tflite_get_out_tensor_fn get_out_fn,
+                                          cam3ad_tflite_invoke_fn invoke_fn,
+                                          cam3ad_tflite_interp_delete_fn delete_fn);
 
 /* Runtime dispatch telemetry (for diagnostics & unit tests) */
 typedef struct {

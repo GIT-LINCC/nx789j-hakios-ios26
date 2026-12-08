@@ -46,6 +46,15 @@ extern "C" {
 /* v58-wave17b silicon-calibrated Stock libmfnr_network.so single-mode TFLite/XNNPACK + Halide
  * extra runtime footprint above the 85 MiB pure-OCL internal estimate (total ~205 MiB/mode). */
 #define CAM3AD_M3_STOCK_SO_EXTRA_MB     120u
+/* v58-wave22 silicon-verified Stock XNNPACK 113/113 delegate footprint:
+ *   - without TRANSIENT_INDIRECTION_BUFFER (0x20): 71 -> 308 MiB (+232 MiB)
+ *   - with TRANSIENT_INDIRECTION_BUFFER (0x20): ~60-95 MiB + 25.5 MiB run_network tiles -> 128 MiB conservative cap */
+#define CAM3AD_M3_XNNPACK_FOOTPRINT_MB  232u
+#define CAM3AD_M3_XNNPACK_TRANSIENT_MB  128u
+
+/* Wave 21 planner mode flags (strictly additive; 0 preserves exact legacy single-phase contract) */
+#define CAM3AD_M3_PLAN_F_DEFERRED_XNNPACK (1u << 0) /* Stage 2 two-phase: Phase 5a OCL & Phase 5c XNNPACK disjoint */
+#define CAM3AD_M3_PLAN_F_XNNPACK_RESIDENT (1u << 1) /* XNNPACK already materialized in cur_rss (0 double-count) */
 
 /* ---- M3 Multi-Frame Computational Routes ---- */
 typedef enum {
@@ -292,6 +301,8 @@ typedef struct cam3ad_m3_m4_fusion_ops {
 	/* Additional un-faulted Stock libmfnr_network.so XNNPACK/Halide runtime overhead (MiB) for
 	 * accurate Jetsam pred calibration (0 = pure 32-kernel OCL / already-measured RSS). */
 	uint32_t stock_so_extra_mb;
+	/* Wave 21 planner flags: CAM3AD_M3_PLAN_F_{DEFERRED_XNNPACK,XNNPACK_RESIDENT} (0 = legacy single-phase) */
+	uint32_t plan_flags;
 } cam3ad_m3_m4_fusion_ops_t;
 
 /* ---- Quality Telemetry from Stock-OpenCL End-to-End Raw Engines ---- */
@@ -331,6 +342,17 @@ int cam3ad_m3_plan_jetsam_budget_ex(
     uint32_t cur_rss_kb, bool m4_warm_active,
     uint32_t soft_limit_mb, uint32_t hard_limit_mb,
     uint32_t stock_so_extra_mb,
+    cam3ad_m3_jetsam_plan_t *out_plan);
+
+/* Wave 21 two-phase & resident-XNNPACK aware Jetsam planner (prevents false downgrade to route=5 BYPASS_1F) */
+int cam3ad_m3_plan_jetsam_budget_v2(
+    uint32_t width, uint32_t height,
+    uint32_t req_normal, uint32_t req_short,
+    cam3ad_m3_route_t route,
+    uint32_t cur_rss_kb, bool m4_warm_active,
+    uint32_t soft_limit_mb, uint32_t hard_limit_mb,
+    uint32_t stock_so_extra_mb,
+    uint32_t plan_flags,
     cam3ad_m3_jetsam_plan_t *out_plan);
 
 /* Immediately return freed heap dirty pages to XNU via malloc_zone_pressure_relief(NULL, 0) on iOS */

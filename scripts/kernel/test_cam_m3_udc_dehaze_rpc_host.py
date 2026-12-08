@@ -116,6 +116,10 @@ def gate1_static_and_stock_elf() -> None:
     print("=== Gate 1: Static LF/UTF-8 Hygiene & Stock libdehaze_nvx.so ELF Symbol Closure ===")
     forbidden = "anni" + "bale"
     rel_files = [
+        "userland/cam3ad/bionic_shims.h",
+        "userland/cam3ad/bionic_shims.c",
+        "userland/cam3ad/cam3ad_stock_opencl_shim.h",
+        "userland/cam3ad/cam3ad_stock_opencl_shim.c",
         "userland/cam3ad/cam3ad_udc_dehaze.h",
         "userland/cam3ad/cam3ad_udc_dehaze.c",
         "userland/cam3ad/cam3ad_main.c",
@@ -140,8 +144,25 @@ def gate1_static_and_stock_elf() -> None:
         "cam3ad_udc_dehaze_process_planes(",
         "stock_so_init_rc=",
         "CAM3AD_M3_JETSAM_SAFE_TARGET_MB",
+        "TfLiteXNNPackDelegateOptionsDefault",
+        "TfLiteXNNPackDelegateCreate",
+        "TfLiteXNNPackDelegateDelete",
+        "TfLiteInterpreterModifyGraphWithDelegate",
+        "cam3ad_udc_stageb: WARN TfLiteXNNPackDelegateCreate returned NULL",
     ):
         assert tok in udc_c, f"Missing token in cam3ad_udc_dehaze.c: {tok}"
+
+    bsh_c = (ROOT / "userland/cam3ad/bionic_shims.c").read_text("utf-8")
+    for tok in (
+        "bionic_format_virtual_cpu_file(",
+        "bionic_try_open_virtual_cpu_fd(",
+        "/sys/devices/system/cpu/kernel_max",
+        "Features\\t: fp asimd",
+    ):
+        assert tok in bsh_c, f"Missing token in bionic_shims.c: {tok}"
+
+    ocl_c = (ROOT / "userland/cam3ad/cam3ad_stock_opencl_shim.c").read_text("utf-8")
+    assert "cam3ad_tflite: WARN TfLiteXNNPackDelegateCreate returned NULL" in ocl_c
 
     main_c = (ROOT / "userland/cam3ad/cam3ad_main.c").read_text("utf-8")
     for tok in (
@@ -1978,16 +1999,22 @@ def gate2c_w18_burst_svm_4sensor_audit() -> None:
 GATE2D_W19_XNNPACK_TWOPHASE_C = r"""
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include "bionic_elf.h"
+#include "bionic_shims.h"
 #include "cam3ad_mfnr_network.h"
 #include "cam3ad_stock_opencl_shim.h"
 #include "cam3ad_m3_m4_fusion.h"
+#include "cam3ad_udc_dehaze.h"
 
 typedef void *(*w19_clSVMAlloc_fn)(void *, uint64_t, size_t, uint32_t);
 typedef void  (*w19_clSVMFree_fn)(void *, void *);
@@ -1996,10 +2023,16 @@ static uint32_t g_xnn_def_calls = 0u;
 static uint32_t g_xnn_cre_calls = 0u;
 static uint32_t g_xnn_del_calls = 0u;
 static uint32_t g_xnn_mod_calls = 0u;
+static uint32_t g_xnn_seq = 0u;
+static uint32_t g_xnn_last_mod_seq = 0u;
+static uint32_t g_xnn_last_alloc_seq = 0u;
+static uint32_t g_xnn_get_in_calls = 0u;
+static uint32_t g_xnn_interp_del_calls = 0u;
 static uint32_t g_xnn_alloc_calls = 0u;
 static int32_t  g_xnn_last_threads = 0;
 static uint32_t g_xnn_last_flags = 0u;
 static int      g_xnn_force_mod_fail = 0;
+static int      g_xnn_force_create_null = 0;
 
 static cam3ad_tflite_xnnpack_options_t
 w19_mock_xnn_default(void)
@@ -2018,10 +2051,183 @@ w19_mock_xnn_create(const cam3ad_tflite_xnnpack_options_t *opts)
 	__atomic_add_fetch(&g_xnn_cre_calls, 1u, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_xnn_last_threads, opts->num_threads, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_xnn_last_flags, opts->flags, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&g_xnn_force_create_null, __ATOMIC_RELAXED)) {
+		return NULL;
+	}
 	int *p = (int *)calloc(1u, sizeof(int));
 	assert(p != NULL);
 	*p = 0x584e4e;
 	return p;
+}
+
+/* Single-threaded stderr capture helper (0 FD leak) for non-silent WARN assertions */
+struct w21_stderr_cap {
+	int saved_fd;
+	int pipe_r;
+};
+
+static void
+w21_stderr_cap_begin(struct w21_stderr_cap *c)
+{
+	fflush(stderr);
+	int pfd[2] = { -1, -1 };
+	assert(pipe(pfd) == 0);
+	c->saved_fd = dup(STDERR_FILENO);
+	assert(c->saved_fd >= 0);
+	assert(dup2(pfd[1], STDERR_FILENO) >= 0);
+	close(pfd[1]);
+	c->pipe_r = pfd[0];
+}
+
+static size_t
+w21_stderr_cap_end(struct w21_stderr_cap *c, char *buf, size_t cap)
+{
+	fflush(stderr);
+	assert(dup2(c->saved_fd, STDERR_FILENO) >= 0);
+	close(c->saved_fd);
+	size_t total = 0u;
+	while (total + 1u < cap) {
+		ssize_t r = read(c->pipe_r, buf + total, cap - 1u - total);
+		if (r <= 0) break;
+		total += (size_t)r;
+	}
+	close(c->pipe_r);
+	buf[total] = '\0';
+	return total;
+}
+
+static size_t
+w21_read_all_fd(int fd, char *buf, size_t cap)
+{
+	size_t off = 0u;
+	while (off + 1u < cap) {
+		ssize_t r = read(fd, buf + off, cap - 1u - off);
+		if (r <= 0) break;
+		off += (size_t)r;
+	}
+	buf[off] = '\0';
+	return off;
+}
+
+static size_t
+w21_count_substr(const char *hay, const char *needle)
+{
+	size_t cnt = 0u;
+	size_t nlen = strlen(needle);
+	const char *p = hay;
+	while ((p = strstr(p, needle)) != NULL) {
+		cnt++;
+		p += nlen;
+	}
+	return cnt;
+}
+
+/* Mock Stock TFLite + XNNPACK C API for UDC Stage B lifecycle verification */
+struct w21_udc_tfl_state {
+	uint32_t seq;
+	uint32_t seq_mod;
+	uint32_t seq_alloc;
+	uint32_t seq_interp_del;
+	uint32_t seq_xnn_del;
+	uint32_t interp_create_calls;
+	uint32_t interp_delete_calls;
+	uint32_t alloc_calls;
+	uint32_t invoke_calls;
+	uint32_t xnn_create_calls;
+	uint32_t xnn_delete_calls;
+	uint32_t mod_calls;
+	int32_t  last_opts_threads;
+	int32_t  last_xnn_threads;
+	uint32_t last_xnn_flags;
+	int      force_xnn_null;
+	int      force_mod_fail;
+	int      force_first_alloc_fail;
+	size_t   tensor_bytes;
+	float   *tensor_buf;
+};
+static struct w21_udc_tfl_state g_sb_tfl;
+
+static void  *sb_model_create(const void *d, size_t n) { (void)d; (void)n; return calloc(1u, 16u); }
+static void   sb_model_delete(void *m) { free(m); }
+static void  *sb_opts_create(void) { return calloc(1u, 16u); }
+static void   sb_opts_set_threads(void *o, int32_t t) { assert(o != NULL); g_sb_tfl.last_opts_threads = t; }
+static void   sb_opts_delete(void *o) { free(o); }
+static void  *sb_interp_create(const void *m, const void *o)
+{
+	assert(m != NULL && o != NULL);
+	g_sb_tfl.interp_create_calls++;
+	return calloc(1u, 16u);
+}
+static void   sb_interp_delete(void *i)
+{
+	assert(i != NULL);
+	g_sb_tfl.interp_delete_calls++;
+	if (g_sb_tfl.seq_interp_del == 0u) g_sb_tfl.seq_interp_del = ++g_sb_tfl.seq;
+	free(i);
+}
+static int32_t sb_interp_alloc(void *i)
+{
+	assert(i != NULL);
+	g_sb_tfl.alloc_calls++;
+	g_sb_tfl.seq_alloc = ++g_sb_tfl.seq;
+	if (g_sb_tfl.force_first_alloc_fail && g_sb_tfl.alloc_calls == 1u) return 1;
+	return 0;
+}
+static void  *sb_interp_get_in(const void *i, int32_t idx) { assert(i != NULL && idx == 0); return (void *)g_sb_tfl.tensor_buf; }
+static const void *sb_interp_get_out(const void *i, int32_t idx) { assert(i != NULL && idx == 0); return (const void *)g_sb_tfl.tensor_buf; }
+static int32_t sb_interp_invoke(void *i)
+{
+	assert(i != NULL);
+	g_sb_tfl.invoke_calls++;
+	size_t n = g_sb_tfl.tensor_bytes / sizeof(float);
+	for (size_t k = 0u; k < n; k++) g_sb_tfl.tensor_buf[k] = -0.05f * g_sb_tfl.tensor_buf[k];
+	return 0;
+}
+static size_t  sb_tensor_bytes(const void *t) { assert(t != NULL); return g_sb_tfl.tensor_bytes; }
+static int32_t sb_tensor_copy_from(void *t, const void *src, size_t n)
+{
+	assert(t != NULL && src != NULL && n == g_sb_tfl.tensor_bytes);
+	memcpy(t, src, n);
+	return 0;
+}
+static int32_t sb_tensor_copy_to(const void *t, void *dst, size_t n)
+{
+	assert(t != NULL && dst != NULL && n == g_sb_tfl.tensor_bytes);
+	memcpy(dst, t, n);
+	return 0;
+}
+static cam3ad_tflite_xnnpack_options_t sb_xnn_default(void)
+{
+	cam3ad_tflite_xnnpack_options_t o;
+	memset(&o, 0, sizeof(o));
+	o.flags = CAM3AD_TFLITE_XNNPACK_FLAG_QS8 | CAM3AD_TFLITE_XNNPACK_FLAG_QU8;
+	return o;
+}
+static void *sb_xnn_create(const cam3ad_tflite_xnnpack_options_t *o)
+{
+	assert(o != NULL);
+	g_sb_tfl.xnn_create_calls++;
+	g_sb_tfl.last_xnn_threads = o->num_threads;
+	g_sb_tfl.last_xnn_flags = o->flags;
+	if (g_sb_tfl.force_xnn_null) return NULL;
+	int *p = (int *)calloc(1u, sizeof(int));
+	assert(p != NULL);
+	*p = 0x554443;
+	return p;
+}
+static void sb_xnn_delete(void *d)
+{
+	assert(d != NULL && *(int *)d == 0x554443);
+	g_sb_tfl.xnn_delete_calls++;
+	if (g_sb_tfl.seq_xnn_del == 0u) g_sb_tfl.seq_xnn_del = ++g_sb_tfl.seq;
+	free(d);
+}
+static int32_t sb_interp_modify_graph(void *i, void *d)
+{
+	assert(i != NULL && d != NULL);
+	g_sb_tfl.mod_calls++;
+	g_sb_tfl.seq_mod = ++g_sb_tfl.seq;
+	return g_sb_tfl.force_mod_fail ? 1 : 0;
 }
 
 static void
@@ -2038,6 +2244,7 @@ w19_mock_modify_graph(void *interp, void *del)
 {
 	assert(interp != NULL && del != NULL);
 	__atomic_add_fetch(&g_xnn_mod_calls, 1u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_xnn_last_mod_seq, __atomic_add_fetch(&g_xnn_seq, 1u, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
 	return __atomic_load_n(&g_xnn_force_mod_fail, __ATOMIC_RELAXED) ? 1 : 0;
 }
 
@@ -2046,7 +2253,23 @@ w19_mock_alloc_tensors(void *interp)
 {
 	assert(interp != NULL);
 	__atomic_add_fetch(&g_xnn_alloc_calls, 1u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_xnn_last_alloc_seq, __atomic_add_fetch(&g_xnn_seq, 1u, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
 	return 0;
+}
+
+static void *
+w21_mock_get_in_tensor(const void *interp, int32_t idx)
+{
+	assert(interp != NULL && idx == 0);
+	__atomic_add_fetch(&g_xnn_get_in_calls, 1u, __ATOMIC_RELAXED);
+	return (void *)(uintptr_t)0xfeedfaceu;
+}
+
+static void
+w21_mock_interp_delete(void *interp)
+{
+	assert(interp != NULL);
+	__atomic_add_fetch(&g_xnn_interp_del_calls, 1u, __ATOMIC_RELAXED);
 }
 
 /* Two-phase Stock MFNR spy verifying norm_u16[1..N-1] + SVM slabs freed BEFORE network_denoise_in_raw! */
@@ -2132,6 +2355,16 @@ w19_tsan_xnn_worker(void *arg)
 			assert(cam3ad_m3_format_diag_json(NULL, jbuf, sizeof(jbuf)) > 0);
 			assert(strstr(jbuf, "\"tflite_xnnpack_applied\"") != NULL);
 		}
+		if ((i & 15) == 0) {
+			char vpath[96];
+			snprintf(vpath, sizeof(vpath), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", tid & 7);
+			int vfd = bionic_try_open_virtual_cpu_fd((i & 32) ? "/proc/cpuinfo" : vpath, 0);
+			assert(vfd >= 0);
+			char rbuf[2048];
+			size_t rn = w21_read_all_fd(vfd, rbuf, sizeof(rbuf));
+			close(vfd);
+			assert(rn > 0u);
+		}
 	}
 	return NULL;
 }
@@ -2154,7 +2387,8 @@ main(void)
 	assert(del != NULL && del != CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL);
 	assert(g_xnn_def_calls == 1u && g_xnn_cre_calls == 1u);
 	assert(g_xnn_last_threads == CAM3AD_TFLITE_XNNPACK_DEFAULT_THREADS);
-	assert(g_xnn_last_flags == (CAM3AD_TFLITE_XNNPACK_FLAG_QS8 | CAM3AD_TFLITE_XNNPACK_FLAG_QU8));
+	assert(g_xnn_last_flags == (CAM3AD_TFLITE_XNNPACK_FLAG_QS8 | CAM3AD_TFLITE_XNNPACK_FLAG_QU8 | CAM3AD_TFLITE_XNNPACK_FLAG_TRANSIENT_INDIRECTION_BUFFER));
+	assert(cam3ad_tflite_xnnpack_uses_transient_indirection());
 
 	assert(cam3ad_tflite_interpreter_modify_graph_with_delegate(&fake_interp, del) == 0);
 	cam3ad_stock_opencl_stats_t st;
@@ -2196,6 +2430,23 @@ main(void)
 	cam3ad_tflite_gpu_delegate_v2_delete(del4);
 	unsetenv("CAM3AD_TFLITE_XNNPACK_FP16");
 	unsetenv("CAM3AD_TFLITE_XNNPACK_THREADS");
+
+	/* 1e. Wave 21: TfLiteXNNPackDelegateCreate == NULL MUST emit non-silent WARN & bump fallbacks */
+	{
+		cam3ad_stock_opencl_get_stats(&st);
+		uint64_t fb_before = st.tflite_xnnpack_fallbacks;
+		struct w21_stderr_cap cap;
+		char errbuf[1024];
+		g_xnn_force_create_null = 1;
+		w21_stderr_cap_begin(&cap);
+		void *del_null = cam3ad_tflite_gpu_delegate_v2_create(&gopt);
+		w21_stderr_cap_end(&cap, errbuf, sizeof(errbuf));
+		g_xnn_force_create_null = 0;
+		assert(del_null == CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL);
+		cam3ad_stock_opencl_get_stats(&st);
+		assert(st.tflite_xnnpack_fallbacks == fb_before + 1u);
+		assert(strstr(errbuf, "WARN TfLiteXNNPackDelegateCreate returned NULL") != NULL);
+	}
 
 	/* 2. Two-phase Stock Stage 2 MFNR: frees norm_u16[1..N-1] & purges SVM cache BEFORE network_denoise_in_raw! */
 	cam3ad_mfnr_ops_t mops;
@@ -2266,11 +2517,326 @@ main(void)
 	free(out_raw10);
 	cam3ad_mfnr_destroy(&mctx);
 
-	/* 3. 4T TSan stress on XNNPACK delegate slot table + stats + diag-json */
+	/* 4. Wave 21: Virtual RO /proc/cpuinfo & /sys/devices/system/cpu/ + PLT open/__open_2/openat/fopen + O_RDONLY + 0 FD leak */
+	{
+		int base_fd = dup(0);
+		assert(base_fd >= 0);
+		close(base_fd);
+
+		char vbuf[2048];
+		assert(bionic_format_virtual_cpu_file("/sys/devices/system/cpu/kernel_max", vbuf, sizeof(vbuf)) == 2);
+		assert(strcmp(vbuf, "7\n") == 0);
+		assert(bionic_format_virtual_cpu_file("/sys/devices/system/cpu/possible", vbuf, sizeof(vbuf)) == 4);
+		assert(strcmp(vbuf, "0-7\n") == 0);
+		assert(bionic_format_virtual_cpu_file("/sys/devices/system/cpu/present", vbuf, sizeof(vbuf)) == 4);
+		assert(strcmp(vbuf, "0-7\n") == 0);
+		assert(bionic_format_virtual_cpu_file("/sys/devices/system/cpu/online", vbuf, sizeof(vbuf)) == 4);
+		assert(strcmp(vbuf, "0-7\n") == 0);
+
+		int cilen = bionic_format_virtual_cpu_file("/proc/cpuinfo", vbuf, sizeof(vbuf));
+		assert(cilen > 800 && cilen < (int)sizeof(vbuf));
+		assert(w21_count_substr(vbuf, "processor\t: ") == 8u);
+		assert(w21_count_substr(vbuf, "Features\t: fp asimd\n") == 8u);
+		assert(w21_count_substr(vbuf, "CPU implementer\t: 0x51\n") == 8u);
+		assert(w21_count_substr(vbuf, "CPU part\t: 0x001\n") == 6u);
+		assert(w21_count_substr(vbuf, "CPU part\t: 0x002\n") == 2u);
+		assert(strstr(vbuf, "fp16") == NULL && strstr(vbuf, "asimdhp") == NULL);
+		assert(strstr(vbuf, "i8mm") == NULL && strstr(vbuf, "sve") == NULL && strstr(vbuf, "bf16") == NULL);
+
+		for (unsigned cpu = 0u; cpu < 8u; cpu++) {
+			char pth[128];
+			snprintf(pth, sizeof(pth), "/sys/devices/system/cpu/cpu%u/topology/physical_package_id", cpu);
+			assert(bionic_format_virtual_cpu_file(pth, vbuf, sizeof(vbuf)) == 2 && strcmp(vbuf, "0\n") == 0);
+			snprintf(pth, sizeof(pth), "/sys/devices/system/cpu/cpu%u/topology/core_siblings_list", cpu);
+			assert(bionic_format_virtual_cpu_file(pth, vbuf, sizeof(vbuf)) == 4);
+			assert(strcmp(vbuf, (cpu < 6u) ? "0-5\n" : "6-7\n") == 0);
+			snprintf(pth, sizeof(pth), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_min_freq", cpu);
+			assert(bionic_format_virtual_cpu_file(pth, vbuf, sizeof(vbuf)) > 0);
+			assert(strcmp(vbuf, (cpu < 6u) ? "384000\n" : "1017600\n") == 0);
+			snprintf(pth, sizeof(pth), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", cpu);
+			assert(bionic_format_virtual_cpu_file(pth, vbuf, sizeof(vbuf)) > 0);
+			assert(strcmp(vbuf, (cpu < 6u) ? "3072000\n" : "3513600\n") == 0);
+		}
+
+		assert(bionic_format_virtual_cpu_file(NULL, vbuf, sizeof(vbuf)) == -1);
+		assert(bionic_format_virtual_cpu_file("/proc/cpuinfo", vbuf, 16u) == -1);
+		assert(bionic_format_virtual_cpu_file("/proc/cpuinfo", vbuf, 512u) == -1);
+		assert(bionic_format_virtual_cpu_file("/sys/devices/system/cpu/cpu8/topology/physical_package_id", vbuf, sizeof(vbuf)) == -1);
+		assert(bionic_format_virtual_cpu_file("/sys/devices/system/cpu/cpu0/nonexistent", vbuf, sizeof(vbuf)) == -1);
+		assert(bionic_format_virtual_cpu_file("/sys/devices/system/cpu/cpu", vbuf, sizeof(vbuf)) == -1);
+		assert(bionic_format_virtual_cpu_file("/etc/hosts", vbuf, sizeof(vbuf)) == -1);
+
+		/* Fail-closed O_RDONLY guard: refuse O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND with EROFS (-1) */
+		errno = 0; assert(bionic_try_open_virtual_cpu_fd("/proc/cpuinfo", 1) == -1 && errno == EROFS);
+		errno = 0; assert(bionic_try_open_virtual_cpu_fd("/proc/cpuinfo", 2) == -1 && errno == EROFS);
+		errno = 0; assert(bionic_try_open_virtual_cpu_fd("/proc/cpuinfo", 0100) == -1 && errno == EROFS);
+		errno = 0; assert(bionic_try_open_virtual_cpu_fd("/proc/cpuinfo", 01000) == -1 && errno == EROFS);
+		errno = 0; assert(bionic_try_open_virtual_cpu_fd("/proc/cpuinfo", 02000) == -1 && errno == EROFS);
+		assert(bionic_try_open_virtual_cpu_fd("/etc/hosts", 0) == -2);
+
+		int rfd = bionic_try_open_virtual_cpu_fd("/sys/devices/system/cpu/kernel_max", 02000000);
+		assert(rfd >= 0);
+		assert((fcntl(rfd, F_GETFD) & FD_CLOEXEC) != 0);
+		assert(w21_read_all_fd(rfd, vbuf, sizeof(vbuf)) == 2u && strcmp(vbuf, "7\n") == 0);
+		close(rfd);
+
+		/* End-to-end Bionic PLT dispatch through open / __open_2 / openat / fopen */
+		bionic_elf_ctx_t elf;
+		assert(bionic_elf_ctx_init(&elf, "/nonexistent") == 0);
+		assert(bionic_shims_register(&elf) == 0);
+		typedef int (*b_open_fn)(const char *, int, int);
+		typedef int (*b_open2_fn)(const char *, int);
+		typedef int (*b_openat_fn)(int, const char *, int, int);
+		typedef FILE *(*b_fopen_fn)(const char *, const char *);
+		b_open_fn   fn_open   = (b_open_fn)(uintptr_t)bionic_elf_lookup_global(&elf, "open", NULL);
+		b_open2_fn  fn_open2  = (b_open2_fn)(uintptr_t)bionic_elf_lookup_global(&elf, "__open_2", NULL);
+		b_openat_fn fn_openat = (b_openat_fn)(uintptr_t)bionic_elf_lookup_global(&elf, "openat", NULL);
+		b_fopen_fn  fn_fopen  = (b_fopen_fn)(uintptr_t)bionic_elf_lookup_global(&elf, "fopen", NULL);
+		assert(fn_open && fn_open2 && fn_openat && fn_fopen);
+
+		for (int iter = 0; iter < 32; iter++) {
+			int f0 = fn_open("/proc/cpuinfo", 0, 0);
+			assert(f0 >= 0 && w21_read_all_fd(f0, vbuf, sizeof(vbuf)) == (size_t)cilen);
+			close(f0);
+			int f1 = fn_open2("/sys/devices/system/cpu/possible", 0);
+			assert(f1 >= 0 && w21_read_all_fd(f1, vbuf, sizeof(vbuf)) == 4u && strcmp(vbuf, "0-7\n") == 0);
+			close(f1);
+			int f2 = fn_openat(AT_FDCWD, "/sys/devices/system/cpu/cpu7/cpufreq/cpuinfo_max_freq", 0, 0);
+			assert(f2 >= 0 && w21_read_all_fd(f2, vbuf, sizeof(vbuf)) == 8u && strcmp(vbuf, "3513600\n") == 0);
+			close(f2);
+			FILE *fp = fn_fopen("/sys/devices/system/cpu/cpu2/topology/core_siblings_list", (iter & 1) ? "rb" : "r");
+			assert(fp != NULL);
+			size_t nr = fread(vbuf, 1u, sizeof(vbuf) - 1u, fp);
+			vbuf[nr] = '\0';
+			assert(fclose(fp) == 0);
+			assert(strcmp(vbuf, "0-5\n") == 0);
+		}
+		/* Write/read-write fopen on virtual RO cpuinfo MUST NOT return virtual pipe */
+		assert(fn_fopen("/proc/cpuinfo", "r+") == NULL);
+		assert(fn_fopen("/sys/devices/system/cpu/kernel_max", "w") == NULL);
+
+		bionic_elf_ctx_destroy(&elf);
+		int after_fd = dup(0);
+		assert(after_fd == base_fd);
+		close(after_fd);
+	}
+
+	/* 5. Wave 21: Front UDC_STAGEB Stock TfLiteXNNPackDelegate lifecycle, AllocateTensors order & non-silent fallbacks */
+	{
+		const uint32_t UW = 64u, UH = 64u, UST = 80u, UT = 32u;
+		uint8_t *uraw = (uint8_t *)calloc(1u, UST * UH);
+		uint16_t *utmp = (uint16_t *)calloc(UW * UH, sizeof(uint16_t));
+		assert(uraw && utmp);
+		for (uint32_t i = 0u; i < UW * UH; i++) utmp[i] = (uint16_t)(256u + (i & 63u));
+		assert(cam3ad_m3_pack_mipi_raw10(utmp, UW, UH, UST, uraw) == 0);
+		free(utmp);
+
+		cam3ad_udc_tflite_api_t tapi;
+		memset(&tapi, 0, sizeof(tapi));
+		tapi.model_create = sb_model_create;
+		tapi.model_delete = sb_model_delete;
+		tapi.opts_create = sb_opts_create;
+		tapi.opts_set_threads = sb_opts_set_threads;
+		tapi.opts_delete = sb_opts_delete;
+		tapi.interp_create = sb_interp_create;
+		tapi.interp_delete = sb_interp_delete;
+		tapi.interp_alloc = sb_interp_alloc;
+		tapi.interp_get_in = sb_interp_get_in;
+		tapi.interp_get_out = sb_interp_get_out;
+		tapi.interp_invoke = sb_interp_invoke;
+		tapi.tensor_bytes = sb_tensor_bytes;
+		tapi.tensor_copy_from = sb_tensor_copy_from;
+		tapi.tensor_copy_to = sb_tensor_copy_to;
+		tapi.xnn_opts_default = sb_xnn_default;
+		tapi.xnn_create = sb_xnn_create;
+		tapi.xnn_delete = sb_xnn_delete;
+		tapi.interp_modify_graph = sb_interp_modify_graph;
+
+		static const uint8_t k_fake_fb[16] = { 0, 0, 0, 0, 'T', 'F', 'L', '3' };
+		cam3ad_udc_stageb_ctx_t sb_ctx;
+		assert(cam3ad_udc_stageb_init_with_tflite_api(&sb_ctx, UT, &tapi, k_fake_fb, sizeof(k_fake_fb)) == 0);
+		const size_t tb = (size_t)UT * UT * 4u * sizeof(float);
+		float *tbuf = (float *)calloc(1u, tb);
+		assert(tbuf != NULL);
+
+		/* 5a. Happy path: ModifyGraph -> AllocateTensors -> Invoke -> InterpreterDelete BEFORE XNNPackDelete */
+		memset(&g_sb_tfl, 0, sizeof(g_sb_tfl));
+		g_sb_tfl.tensor_bytes = tb;
+		g_sb_tfl.tensor_buf = tbuf;
+		cam3ad_udc_stageb_stats_t sbs;
+		assert(cam3ad_udc_stageb_process_raw10(&sb_ctx, uraw, UW, UH, UST, 3u, 64u, 1023u, 800, 0.90f, &sbs) == 0);
+		assert(sbs.used_xnnpack && !sbs.used_stock_tflite && sbs.tiles_run == 1u);
+		assert(sb_ctx.xnnpack_applied == 1u && sb_ctx.xnnpack_fallbacks == 0u);
+		assert(g_sb_tfl.last_opts_threads == CAM3AD_UDC_STAGEB_NUM_THREADS);
+		assert(g_sb_tfl.last_xnn_threads == CAM3AD_UDC_STAGEB_NUM_THREADS);
+		assert(g_sb_tfl.last_xnn_flags == (CAM3AD_TFLITE_XNNPACK_FLAG_QS8 | CAM3AD_TFLITE_XNNPACK_FLAG_QU8 | CAM3AD_TFLITE_XNNPACK_FLAG_TRANSIENT_INDIRECTION_BUFFER));
+		assert(g_sb_tfl.seq_mod > 0u && g_sb_tfl.seq_alloc > g_sb_tfl.seq_mod);
+		assert(g_sb_tfl.seq_interp_del > g_sb_tfl.seq_alloc && g_sb_tfl.seq_xnn_del > g_sb_tfl.seq_interp_del);
+		assert(g_sb_tfl.interp_create_calls == 1u && g_sb_tfl.interp_delete_calls == 1u);
+		assert(g_sb_tfl.xnn_create_calls == 1u && g_sb_tfl.xnn_delete_calls == 1u && g_sb_tfl.invoke_calls == 1u);
+
+		/* 5b. xnn_create == NULL -> non-silent WARN + clean Stock TFLite CPU fallback */
+		memset(&g_sb_tfl, 0, sizeof(g_sb_tfl));
+		g_sb_tfl.tensor_bytes = tb;
+		g_sb_tfl.tensor_buf = tbuf;
+		g_sb_tfl.force_xnn_null = 1;
+		struct w21_stderr_cap cap;
+		char errbuf[1024];
+		w21_stderr_cap_begin(&cap);
+		assert(cam3ad_udc_stageb_process_raw10(&sb_ctx, uraw, UW, UH, UST, 3u, 64u, 1023u, 800, 0.90f, &sbs) == 0);
+		w21_stderr_cap_end(&cap, errbuf, sizeof(errbuf));
+		assert(!sbs.used_xnnpack && sb_ctx.xnnpack_fallbacks == 1u);
+		assert(strstr(errbuf, "cam3ad_udc_stageb: WARN TfLiteXNNPackDelegateCreate returned NULL") != NULL);
+
+		/* 5c. ModifyGraphWithDelegate fails -> non-silent WARN + interp_delete BEFORE xnn_delete + clean CPU recreation */
+		memset(&g_sb_tfl, 0, sizeof(g_sb_tfl));
+		g_sb_tfl.tensor_bytes = tb;
+		g_sb_tfl.tensor_buf = tbuf;
+		g_sb_tfl.force_mod_fail = 1;
+		w21_stderr_cap_begin(&cap);
+		assert(cam3ad_udc_stageb_process_raw10(&sb_ctx, uraw, UW, UH, UST, 3u, 64u, 1023u, 800, 0.90f, &sbs) == 0);
+		w21_stderr_cap_end(&cap, errbuf, sizeof(errbuf));
+		assert(!sbs.used_xnnpack && sb_ctx.xnnpack_fallbacks == 2u);
+		assert(g_sb_tfl.seq_interp_del > 0u && g_sb_tfl.seq_xnn_del > g_sb_tfl.seq_interp_del);
+		assert(g_sb_tfl.interp_create_calls == 2u && g_sb_tfl.interp_delete_calls == 2u && g_sb_tfl.xnn_delete_calls == 1u);
+		assert(strstr(errbuf, "WARN TfLiteInterpreterModifyGraphWithDelegate failed") != NULL);
+
+		/* 5d. AllocateTensors fails right after ModifyGraph -> non-silent WARN + clean CPU recreation */
+		memset(&g_sb_tfl, 0, sizeof(g_sb_tfl));
+		g_sb_tfl.tensor_bytes = tb;
+		g_sb_tfl.tensor_buf = tbuf;
+		g_sb_tfl.force_first_alloc_fail = 1;
+		w21_stderr_cap_begin(&cap);
+		assert(cam3ad_udc_stageb_process_raw10(&sb_ctx, uraw, UW, UH, UST, 3u, 64u, 1023u, 800, 0.90f, &sbs) == 0);
+		w21_stderr_cap_end(&cap, errbuf, sizeof(errbuf));
+		assert(!sbs.used_xnnpack && sb_ctx.xnnpack_fallbacks == 3u);
+		assert(g_sb_tfl.seq_interp_del > 0u && g_sb_tfl.seq_xnn_del > g_sb_tfl.seq_interp_del);
+		assert(g_sb_tfl.interp_create_calls == 2u && g_sb_tfl.alloc_calls == 2u && g_sb_tfl.xnn_delete_calls == 1u);
+		assert(strstr(errbuf, "WARN TfLiteInterpreterAllocateTensors failed") != NULL);
+
+		/* 5e. Kill-switch CAM3AD_TFLITE_XNNPACK_OFF=1 & thread/FP16 overrides */
+		setenv("CAM3AD_TFLITE_XNNPACK_OFF", "1", 1);
+		memset(&g_sb_tfl, 0, sizeof(g_sb_tfl));
+		g_sb_tfl.tensor_bytes = tb;
+		g_sb_tfl.tensor_buf = tbuf;
+		assert(cam3ad_udc_stageb_process_raw10(&sb_ctx, uraw, UW, UH, UST, 3u, 64u, 1023u, 800, 0.90f, &sbs) == 0);
+		assert(!sbs.used_xnnpack && g_sb_tfl.xnn_create_calls == 0u && sb_ctx.xnnpack_fallbacks == 3u);
+		unsetenv("CAM3AD_TFLITE_XNNPACK_OFF");
+
+		setenv("CAM3AD_TFLITE_XNNPACK_THREADS", "2", 1);
+		setenv("CAM3AD_TFLITE_XNNPACK_FP16", "1", 1);
+		memset(&g_sb_tfl, 0, sizeof(g_sb_tfl));
+		g_sb_tfl.tensor_bytes = tb;
+		g_sb_tfl.tensor_buf = tbuf;
+		assert(cam3ad_udc_stageb_process_raw10(&sb_ctx, uraw, UW, UH, UST, 3u, 64u, 1023u, 800, 0.90f, &sbs) == 0);
+		assert(sbs.used_xnnpack && g_sb_tfl.last_xnn_threads == 2);
+		assert((g_sb_tfl.last_xnn_flags & CAM3AD_TFLITE_XNNPACK_FLAG_FORCE_FP16) != 0u);
+		unsetenv("CAM3AD_TFLITE_XNNPACK_THREADS");
+		unsetenv("CAM3AD_TFLITE_XNNPACK_FP16");
+
+		free(tbuf);
+		free(uraw);
+		cam3ad_udc_stageb_destroy(&sb_ctx);
+	}
+
+	/* 6. Wave 21 (#209): Deferred XNNPACK materialization + two-phase Jetsam planner anti-route=5 regression */
+	{
+		cam3ad_tflite_set_interp_test_hooks(w21_mock_get_in_tensor, NULL, NULL, w21_mock_interp_delete);
+		unsetenv("CAM3AD_TFLITE_XNNPACK_EAGER");
+		cam3ad_tflite_set_defer_xnnpack(true);
+		assert(cam3ad_tflite_get_defer_xnnpack());
+
+		uint32_t mod_b = g_xnn_mod_calls, alloc_b = g_xnn_alloc_calls;
+		cam3ad_stock_opencl_get_stats(&st);
+		uint64_t app_b = st.tflite_xnnpack_delegates_applied;
+
+		int d_interp = 0x201;
+		void *d_del = cam3ad_tflite_gpu_delegate_v2_create(&gopt);
+		assert(d_del != NULL && d_del != CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL);
+		assert(cam3ad_tflite_interpreter_modify_graph_with_delegate(&d_interp, d_del) == 0);
+		assert(cam3ad_tflite_pending_xnnpack_count() == 1u);
+		assert(g_xnn_mod_calls == mod_b && g_xnn_alloc_calls == alloc_b);
+
+		void *tin = cam3ad_tflite_interpreter_get_input_tensor(&d_interp, 0);
+		assert(tin == (void *)(uintptr_t)0xfeedfaceu);
+		assert(cam3ad_tflite_pending_xnnpack_count() == 0u);
+		assert(g_xnn_mod_calls == mod_b + 1u && g_xnn_alloc_calls == alloc_b + 1u);
+		assert(g_xnn_last_alloc_seq > g_xnn_last_mod_seq);
+		cam3ad_stock_opencl_get_stats(&st);
+		assert(st.tflite_xnnpack_delegates_applied == app_b + 1u);
+
+		assert(cam3ad_tflite_interpreter_get_input_tensor(&d_interp, 0) == (void *)(uintptr_t)0xfeedfaceu);
+		assert(g_xnn_mod_calls == mod_b + 1u && g_xnn_alloc_calls == alloc_b + 1u);
+
+		cam3ad_tflite_interpreter_delete(&d_interp);
+		cam3ad_tflite_gpu_delegate_v2_delete(d_del);
+
+		int d_interp2 = 0x202;
+		void *d_del2 = cam3ad_tflite_gpu_delegate_v2_create(&gopt);
+		assert(cam3ad_tflite_interpreter_modify_graph_with_delegate(&d_interp2, d_del2) == 0);
+		assert(cam3ad_tflite_pending_xnnpack_count() == 1u);
+		cam3ad_tflite_interpreter_delete(&d_interp2);
+		assert(cam3ad_tflite_pending_xnnpack_count() == 0u);
+		assert(g_xnn_mod_calls == mod_b + 1u && g_xnn_alloc_calls == alloc_b + 1u);
+		cam3ad_tflite_gpu_delegate_v2_delete(d_del2);
+
+		cam3ad_tflite_set_defer_xnnpack(false);
+		cam3ad_tflite_set_interp_test_hooks(NULL, NULL, NULL, NULL);
+
+		/* v58-wave22 & back-to-back silicon regression fixtures for cam3ad_m3_plan_jetsam_budget_v2(): */
+		cam3ad_m3_jetsam_plan_t p_s1_8f, p_s2_8f, p_def, p_def_warm, p_res;
+		/* (a) Shot #1 Night N=8+0 with 0x20 transient indirection + deferred XNNPACK (80 MiB, unfaulted=118) */
+		assert(cam3ad_m3_plan_jetsam_budget_v2(4096u, 3072u, 8u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR,
+		    80u * 1024u, false, 384u, 512u, 118u, CAM3AD_M3_PLAN_F_DEFERRED_XNNPACK, &p_s1_8f) == 0);
+		assert(p_s1_8f.route == CAM3AD_M3_ROUTE_STAGE2_MFNR && p_s1_8f.eff_normal_frames == 7u);
+		assert(p_s1_8f.predicted_peak_mb == 338u && p_s1_8f.predicted_peak_mb < CAM3AD_M3_JETSAM_SAFE_TARGET_MB);
+
+		/* (b) Shot #2 back-to-back N=8+0 after OFE/IPE mapped (114 MiB, unfaulted=118) -> still route=2 N=6+0! */
+		assert(cam3ad_m3_plan_jetsam_budget_v2(4096u, 3072u, 8u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR,
+		    114u * 1024u, false, 384u, 512u, 118u, CAM3AD_M3_PLAN_F_DEFERRED_XNNPACK, &p_s2_8f) == 0);
+		assert(p_s2_8f.route == CAM3AD_M3_ROUTE_STAGE2_MFNR && p_s2_8f.eff_normal_frames == 6u);
+		assert(p_s2_8f.predicted_peak_mb == 342u && p_s2_8f.predicted_peak_mb < CAM3AD_M3_JETSAM_SAFE_TARGET_MB);
+
+		/* (c) Worst-case KEEP_INDIRECTION=1 (unfaulted=222) -> route=2 N=3+0 pred=350 < 368 */
+		assert(cam3ad_m3_plan_jetsam_budget_v2(4096u, 3072u, 3u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR,
+		    80u * 1024u, false, 384u, 512u, 222u, CAM3AD_M3_PLAN_F_DEFERRED_XNNPACK, &p_def) == 0);
+		assert(p_def.route == CAM3AD_M3_ROUTE_STAGE2_MFNR);
+		assert(p_def.eff_normal_frames == 3u && !p_def.frames_capped);
+		assert(p_def.predicted_peak_mb == 350u && p_def.predicted_peak_mb < CAM3AD_M3_JETSAM_SAFE_TARGET_MB);
+
+		/* (d) Warm M4 active (205 MiB) -> Layer 1 parks M4 (-125 MiB -> 80 MiB) -> route=2 N=3+0 pred=350 */
+		assert(cam3ad_m3_plan_jetsam_budget_v2(4096u, 3072u, 3u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR,
+		    205u * 1024u, true, 384u, 512u, 222u, CAM3AD_M3_PLAN_F_DEFERRED_XNNPACK, &p_def_warm) == 0);
+		assert(p_def_warm.need_park_m4_warm && p_def_warm.route == CAM3AD_M3_ROUTE_STAGE2_MFNR);
+		assert(p_def_warm.eff_normal_frames == 3u && p_def_warm.predicted_peak_mb == 350u);
+
+		/* (e) Eager resident XNNPACK (302 MiB, unfaulted=0) -> route=1 STAGE1_AI_1F (NEVER route=5 BYPASS_1F!) */
+		assert(cam3ad_m3_plan_jetsam_budget_v2(4096u, 3072u, 3u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR,
+		    302u * 1024u, false, 384u, 512u, 0u, CAM3AD_M3_PLAN_F_XNNPACK_RESIDENT, &p_res) == 0);
+		assert(p_res.route == CAM3AD_M3_ROUTE_STAGE1_AI_1F && p_res.route != CAM3AD_M3_ROUTE_BYPASS_1F);
+		assert(p_res.predicted_peak_mb == 363u && p_res.predicted_peak_mb < CAM3AD_M3_JETSAM_SAFE_TARGET_MB);
+
+		/* (f) KEEP_INDIRECTION=1 env opt-out clears 0x20 flag cleanly */
+		setenv("CAM3AD_TFLITE_XNNPACK_KEEP_INDIRECTION", "1", 1);
+		assert(!cam3ad_tflite_xnnpack_uses_transient_indirection());
+		void *d_keep = cam3ad_tflite_gpu_delegate_v2_create(&gopt);
+		assert(d_keep != NULL && (g_xnn_last_flags & CAM3AD_TFLITE_XNNPACK_FLAG_TRANSIENT_INDIRECTION_BUFFER) == 0u);
+		cam3ad_tflite_gpu_delegate_v2_delete(d_keep);
+		unsetenv("CAM3AD_TFLITE_XNNPACK_KEEP_INDIRECTION");
+		assert(cam3ad_tflite_xnnpack_uses_transient_indirection());
+	}
+
+	/* 3. 4T TSan stress on XNNPACK delegate slot table + virtual cpuinfo pipes + stats + diag-json */
+	int tsan_base_fd = dup(0);
+	assert(tsan_base_fd >= 0);
+	close(tsan_base_fd);
 	pthread_t th[4];
 	int tids[4] = { 0, 1, 2, 3 };
 	for (int t = 0; t < 4; t++) assert(pthread_create(&th[t], NULL, w19_tsan_xnn_worker, &tids[t]) == 0);
 	for (int t = 0; t < 4; t++) assert(pthread_join(th[t], NULL) == 0);
+	int tsan_after_fd = dup(0);
+	assert(tsan_after_fd == tsan_base_fd);
+	close(tsan_after_fd);
 	cam3ad_stock_opencl_get_stats(&st);
 	assert(st.tflite_xnnpack_delegates_active == 0u);
 	assert(st.tflite_xnnpack_delegates_applied >= 800u);
@@ -2297,6 +2863,7 @@ def gate2d_w19_xnnpack_and_twophase_mfnr() -> None:
             str(cam3ad / "cam3ad_mfnr_network.c"),
             str(cam3ad / "cam3ad_stock_opencl_shim.c"),
             str(cam3ad / "cam3ad_m3_m4_fusion.c"),
+            str(cam3ad / "cam3ad_udc_dehaze.c"),
             str(cam3ad / "bionic_elf.c"),
             str(cam3ad / "bionic_shims.c"),
         ]
@@ -2321,7 +2888,7 @@ def gate2d_w19_xnnpack_and_twophase_mfnr() -> None:
                 cc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                 "-fno-omit-frame-pointer",
-                *inc, str(src_c), *srcs, "-lm", "-lz", "-lpthread", "-o", str(bin_a),
+                *inc, str(src_c), *srcs, "-lm", "-lz", "-ldl", "-lpthread", "-o", str(bin_a),
             ])
             out_a = run([str(bin_a)], env=asan_env).stdout
             assert "GATE2D_W19_XNNPACK_TWOPHASE_PASS" in out_a
@@ -2331,7 +2898,7 @@ def gate2d_w19_xnnpack_and_twophase_mfnr() -> None:
             run([
                 cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=thread", "-fno-omit-frame-pointer",
-                *inc, str(src_c), *srcs, "-lm", "-lz", "-lpthread", "-o", str(bin_t),
+                *inc, str(src_c), *srcs, "-lm", "-lz", "-ldl", "-lpthread", "-o", str(bin_t),
             ])
             cmd_t = [str(bin_t)]
             if shutil.which("setarch"):
@@ -2470,7 +3037,9 @@ def gate4_ios_dual_arch_cross_compile() -> None:
                   b"RECLAIM (", b"M3_SESSION_RELEASE", b"lazy-single-mode",
                   b"jetsam_safe_mb", b"daemon_within_safe_jetsam",
                   b"svm_cache_hits", b"svm_phys_live_bytes", b"svm_ev=",
-                  b"com.zte.tuned.zte_ov02f10_aston.bin", b"com.zte.tuned.zte_ov50d40_aston.bin"):
+                  b"com.zte.tuned.zte_ov02f10_aston.bin", b"com.zte.tuned.zte_ov50d40_aston.bin",
+                  b"TfLiteXNNPackDelegateCreate", b"/sys/devices/system/cpu/kernel_max",
+                  b"cam3ad_udc_stageb: WARN TfLiteXNNPackDelegateCreate returned NULL"):
             assert m in c3a_bytes, f"Missing runtime marker {m!r} in cam3ad"
         c3a_undef = run([str(nm), "-u", str(cam3ad_out)]).stdout
         assert "_malloc_zone_pressure_relief" in c3a_undef, "Missing Darwin _malloc_zone_pressure_relief in cam3ad"

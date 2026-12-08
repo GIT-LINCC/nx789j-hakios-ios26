@@ -2620,12 +2620,15 @@ cam3ad_handle_udc_stageb_raw(cam3ad_state_t *st, const cam3ad_udc_stageb_req_t *
 	resp->frames_processed = st->frames_udc_stageb;
 	fprintf(stderr,
 	    "cam3ad: UDC_STAGEB %ux%u iso=%d haze=%.2f glare=%.2f status=%d stock_so=%u "
-	    "stock_so_init_rc=%d tile=%u(%ut) noise=%.2f->%.2f(+%.2fdB) %.1fms rss=%uKB\n",
+	    "stock_so_init_rc=%d tile=%u(%ut) noise=%.2f->%.2f(+%.2fdB) %.1fms rss=%uKB xnn=%u(%llu/%llu)\n",
 	    req->width, req->height, req->iso, req->haze_index, req->glare_score,
 	    resp->status, resp->used_stock_tflite, st->udc_stageb_init_rc,
 	    resp->tile_size, resp->tiles_run,
 	    resp->noise_before_dn, resp->noise_after_dn, resp->snr_gain_db,
-	    (double)resp->proc_us / 1000.0, resp->rss_kb);
+	    (double)resp->proc_us / 1000.0, resp->rss_kb,
+	    sb_st.used_xnnpack ? 1u : 0u,
+	    (unsigned long long)st->udc_stageb.xnnpack_applied,
+	    (unsigned long long)st->udc_stageb.xnnpack_fallbacks);
 	if (resp->status != 0 || resp->used_stock_tflite != 1u) {
 		fprintf(stderr,
 		    "cam3ad: WARN UDC_STAGEB anomaly (status=%d stock_so=%u stock_so_init_rc=%d rss=%uKB)\n",
@@ -2911,7 +2914,11 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	cam3ad_reclaim_cross_camera(st, need_stock_mfnr ? "pre-m3-mf-park" : "pre-m3-mf",
 	    need_stock_mfnr, false, true, false);
 	uint32_t stock_unfaulted_mb = 0u;
+	uint32_t plan_flags = 0u;
 	if (st->mfnr_ctx.initialized && need_stock_mfnr) {
+		/* Wave 21: defer +222 MiB XNNPACK materialization until Phase 5c (GetInputTensor),
+		 * strictly AFTER Phase 5a OpenCL align+merge frees norm_u16[1..N-1] & 40 MiB SVM! */
+		cam3ad_tflite_set_defer_xnnpack(true);
 		const bool want_night = ((req->flags & CAM3AD_M3_MF_F_NIGHT_MODE) != 0u) &&
 		    (req->camera_id != 30u) && !st->mfnr_night_missing;
 		const int32_t want_mode = want_night ? NX_MFNR_MODE_NIGHT : NX_MFNR_MODE_NORMAL;
@@ -2940,19 +2947,32 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 		const uint32_t post_model_rss = cam3ad_m4_get_rss_kb();
 		const uint32_t loaded_mb = (post_model_rss > pre_model_rss)
 		    ? ((post_model_rss - pre_model_rss + 1023u) / 1024u) : 0u;
-		stock_unfaulted_mb = (CAM3AD_M3_STOCK_SO_EXTRA_MB > loaded_mb)
-		    ? (CAM3AD_M3_STOCK_SO_EXTRA_MB - loaded_mb) : 0u;
+		const uint32_t xnn_pending = cam3ad_tflite_pending_xnnpack_count();
 		cam3ad_stock_opencl_stats_t xnn_st;
 		cam3ad_stock_opencl_get_stats(&xnn_st);
+		if (xnn_pending > 0u) {
+			plan_flags = CAM3AD_M3_PLAN_F_DEFERRED_XNNPACK;
+			const uint32_t target_xnn_mb = cam3ad_tflite_xnnpack_uses_transient_indirection()
+			    ? CAM3AD_M3_XNNPACK_TRANSIENT_MB : CAM3AD_M3_XNNPACK_FOOTPRINT_MB;
+			stock_unfaulted_mb = (target_xnn_mb > loaded_mb)
+			    ? (target_xnn_mb - loaded_mb) : 0u;
+		} else if (xnn_st.tflite_xnnpack_delegates_active > 0u) {
+			plan_flags = CAM3AD_M3_PLAN_F_XNNPACK_RESIDENT;
+			stock_unfaulted_mb = 0u;
+		} else {
+			stock_unfaulted_mb = (CAM3AD_M3_STOCK_SO_EXTRA_MB > loaded_mb)
+			    ? (CAM3AD_M3_STOCK_SO_EXTRA_MB - loaded_mb) : 0u;
+		}
 		fprintf(stderr,
-		    "cam3ad: Stock libmfnr_network.so single-mode=%d %s rc=%d mask=%#x rss=%uKB->%uKB(+%uMB unfaulted=%uMB) init=%.1fms inits=%llu sw=%llu xnn=%llu/%llu\n",
+		    "cam3ad: Stock libmfnr_network.so single-mode=%d %s rc=%d mask=%#x rss=%uKB->%uKB(+%uMB unfaulted=%uMB) init=%.1fms inits=%llu sw=%llu xnn=%llu/%llu defer=%u\n",
 		    st->mfnr_ctx.mode_id, (mrc == 0) ? "OK" : "FAILED", mrc,
 		    st->mfnr_ctx.loaded_modes_mask, pre_model_rss, post_model_rss, loaded_mb, stock_unfaulted_mb,
 		    (double)st->mfnr_ctx.last_init_us / 1000.0,
 		    (unsigned long long)st->mfnr_ctx.model_inits,
 		    (unsigned long long)st->mfnr_ctx.mode_switches,
 		    (unsigned long long)xnn_st.tflite_xnnpack_delegates_applied,
-		    (unsigned long long)xnn_st.tflite_xnnpack_fallbacks);
+		    (unsigned long long)xnn_st.tflite_xnnpack_fallbacks,
+		    xnn_pending);
 		fflush(stderr);
 	}
 	if (map_m3_mf_shm(st, req->total_shm_bytes) != 0) {
@@ -2974,6 +2994,7 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	ops.stock_so_init_rc = eff_stock_init_rc;
 	ops.release_m3_session = m3_m4_cb_release_m3_session;
 	ops.stock_so_extra_mb = stock_unfaulted_mb;
+	ops.plan_flags = plan_flags;
 
 	/* When !skip_m4, pass NULL out_dst so m3_m4_cb_render_still maps st->m4_shm lazily AFTER M3
 	 * frees all RAW16 frames (zero dangling pointer after park_m4_warm & saves 20 MiB at M3 peak). */
@@ -3020,7 +3041,7 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	    "cam3ad: M3_MF_STILL sid=%u cam_id=%u route=%u N=%u+%u status=%d stock_so=%u ocl=%u "
 	    "mfnr_init_rc=%d stock_so_init_rc=%d flags=%#x ocl_disp=%u m3=%.1fms(u=%.1f/a=%.1f/p=%.1f) "
 	    "m4=%.1fms tot=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB rss=%uKB pred=%uMB "
-	    "init=%.1fms rel=%.1fms svm_hits=%llu svm_miss=%llu svm_ev=%llu\n",
+	    "init=%.1fms rel=%.1fms svm_hits=%llu svm_miss=%llu svm_ev=%llu xnn=%llu/%llu\n",
 	    req_sid, req->camera_id, resp->route_used, resp->normal_used, resp->short_used, resp->status,
 	    used_stock_so, used_ocl_fb, eff_stock_init_rc, eff_stock_init_rc, resp->resp_flags, resp->ocl_dispatches,
 	    (double)(resp->m3_unpack_us + resp->m3_algo_us + resp->m3_pack_us) / 1000.0,
@@ -3031,7 +3052,9 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	    (double)st->mfnr_ctx.last_init_us / 1000.0, (double)st->mfnr_ctx.last_release_us / 1000.0,
 	    (unsigned long long)ocl_post.svm_cache_hits,
 	    (unsigned long long)ocl_post.svm_cache_misses,
-	    (unsigned long long)ocl_post.svm_cache_evictions);
+	    (unsigned long long)ocl_post.svm_cache_evictions,
+	    (unsigned long long)ocl_post.tflite_xnnpack_delegates_applied,
+	    (unsigned long long)ocl_post.tflite_xnnpack_fallbacks);
 	if ((req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u && used_stock_so == 0u &&
 	    resp->route_used != (uint32_t)CAM3AD_M3_ROUTE_BYPASS_1F) {
 		fprintf(stderr,

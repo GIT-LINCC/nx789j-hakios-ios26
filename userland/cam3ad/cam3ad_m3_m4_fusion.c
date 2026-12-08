@@ -368,14 +368,78 @@ m3_estimate_raw16_mb(cam3ad_m3_route_t route, uint32_t n_norm, uint32_t n_short,
 	return (uint32_t)((bytes + (1024ULL * 1024ULL - 1ULL)) / (1024ULL * 1024ULL));
 }
 
+static uint32_t
+m3_estimate_ocl_only_mb(cam3ad_m3_route_t route, uint32_t n_norm, uint64_t npix)
+{
+	double scale = (double)npix / (4096.0 * 3072.0);
+	if (scale < 0.0625) scale = 0.0625;
+	if (scale > 2.0) scale = 2.0;
+	switch (route) {
+	case CAM3AD_M3_ROUTE_STAGE1_AI_1F:  return (uint32_t)ceil(13.0 * scale);
+	case CAM3AD_M3_ROUTE_STAGE2_MFNR: {
+		double base = 48.0 + ((n_norm > 4u) ? (double)(n_norm - 4u) * 6.0 : 0.0);
+		return (uint32_t)ceil(base * scale);
+	}
+	case CAM3AD_M3_ROUTE_STAGE3_HDR:    return (uint32_t)ceil(86.0 * scale);
+	case CAM3AD_M3_ROUTE_STAGE3_DGHDR:  return (uint32_t)ceil(96.0 * scale);
+	default:                            return 0u;
+	}
+}
+
+static uint32_t
+m3_plan_route_peak_delta_mb(
+    cam3ad_m3_route_t route, uint32_t n_norm, uint32_t n_short,
+    uint64_t npix, uint32_t stock_so_extra_mb, uint32_t plan_flags,
+    uint32_t *out_raw16_mb, uint32_t *out_internal_mb)
+{
+	if (route == CAM3AD_M3_ROUTE_BYPASS_1F) {
+		*out_raw16_mb = 0u;
+		*out_internal_mb = 0u;
+		return 0u;
+	}
+	const uint32_t raw16_mb = m3_estimate_raw16_mb(route, n_norm, n_short, npix);
+	if ((plan_flags & CAM3AD_M3_PLAN_F_DEFERRED_XNNPACK) != 0u) {
+		/* Wave 21 two-phase disjoint peak:
+		 *   Phase 5a (OpenCL align+merge): raw16_mb + ocl_only_mb (XNNPACK still deferred!)
+		 *   Phase 5c (XNNPACK neural): for Stage 2 MFNR, norm_u16[1..N-1] + SVM are freed first ->
+		 *     only 2 RAW16 buffers + unfaulted stock_so_extra_mb coexist! */
+		const uint32_t ocl_mb = m3_estimate_ocl_only_mb(route, n_norm, npix);
+		const uint32_t p1_delta = raw16_mb + ocl_mb;
+		uint32_t p2_raw_mb = (route == CAM3AD_M3_ROUTE_STAGE2_MFNR)
+		    ? m3_estimate_raw16_mb(CAM3AD_M3_ROUTE_STAGE1_AI_1F, 1u, 0u, npix)
+		    : raw16_mb;
+		uint32_t p2_delta = p2_raw_mb + stock_so_extra_mb;
+		if (route == CAM3AD_M3_ROUTE_STAGE1_AI_1F) {
+			p2_delta += ocl_mb;
+		}
+		const uint32_t max_delta = (p1_delta >= p2_delta) ? p1_delta : p2_delta;
+		*out_raw16_mb = raw16_mb;
+		*out_internal_mb = (max_delta > raw16_mb) ? (max_delta - raw16_mb) : ocl_mb;
+		return max_delta;
+	}
+	if ((plan_flags & CAM3AD_M3_PLAN_F_XNNPACK_RESIDENT) != 0u) {
+		/* Wave 21: XNNPACK is ALREADY resident in cur_rss_kb (unfaulted == 0).
+		 * Do NOT double-count +37/+120 MiB TFLite on top of cur_rss_kb! */
+		const uint32_t ocl_mb = m3_estimate_ocl_only_mb(route, n_norm, npix);
+		*out_raw16_mb = raw16_mb;
+		*out_internal_mb = ocl_mb;
+		return raw16_mb + ocl_mb;
+	}
+	const uint32_t internal_mb = m3_estimate_internal_mb(route, npix) + stock_so_extra_mb;
+	*out_raw16_mb = raw16_mb;
+	*out_internal_mb = internal_mb;
+	return raw16_mb + internal_mb;
+}
+
 int
-cam3ad_m3_plan_jetsam_budget_ex(
+cam3ad_m3_plan_jetsam_budget_v2(
     uint32_t width, uint32_t height,
     uint32_t req_normal, uint32_t req_short,
     cam3ad_m3_route_t route,
     uint32_t cur_rss_kb, bool m4_warm_active,
     uint32_t soft_limit_mb, uint32_t hard_limit_mb,
     uint32_t stock_so_extra_mb,
+    uint32_t plan_flags,
     cam3ad_m3_jetsam_plan_t *out_plan)
 {
 	if (out_plan == NULL || width < 64u || height < 64u || (width & 7u) != 0u || (height & 7u) != 0u) {
@@ -419,14 +483,14 @@ cam3ad_m3_plan_jetsam_budget_ex(
 	uint32_t base_mb = cur_mb;
 	bool park_m4 = false;
 
-	uint32_t raw16_mb = m3_estimate_raw16_mb(route, n_norm, n_short, npix);
-	uint32_t extra_mb = (route != CAM3AD_M3_ROUTE_BYPASS_1F) ? stock_so_extra_mb : 0u;
-	uint32_t internal_mb = m3_estimate_internal_mb(route, npix) + extra_mb;
+	uint32_t raw16_mb = 0u, internal_mb = 0u;
+	uint32_t delta_mb = m3_plan_route_peak_delta_mb(route, n_norm, n_short, npix,
+	    stock_so_extra_mb, plan_flags, &raw16_mb, &internal_mb);
 
 	/* Layer 1 Guard: Park M4 warm dual-ICP (~125 MiB) BEFORE multi-frame RAW16 allocations
 	 * whenever keeping M4 warm would push predicted peak past safe_target_mb (368 MiB). */
 	if (m4_warm_active && route != CAM3AD_M3_ROUTE_BYPASS_1F &&
-	    (base_mb + raw16_mb + internal_mb) > safe_strict_max) {
+	    (base_mb + delta_mb) > safe_strict_max) {
 		park_m4 = true;
 		uint32_t release_mb = CAM3AD_M3_M4_WARM_RSS_EST_MB;
 		if (base_mb <= 64u) {
@@ -441,7 +505,7 @@ cam3ad_m3_plan_jetsam_budget_ex(
 	const bool purge_shm_early = (route != CAM3AD_M3_ROUTE_BYPASS_1F) && ((n_norm + n_short) >= 2u);
 
 	/* Layer 3 Guard: Dynamic burst-depth capping until predicted peak < safe_target_mb (< 368 MiB) */
-	while (route != CAM3AD_M3_ROUTE_BYPASS_1F && (base_mb + raw16_mb + internal_mb) > safe_strict_max) {
+	while (route != CAM3AD_M3_ROUTE_BYPASS_1F && (base_mb + delta_mb) > safe_strict_max) {
 		capped = true;
 		if (route == CAM3AD_M3_ROUTE_STAGE3_DGHDR && n_short >= 2u) {
 			n_short = 1u;
@@ -463,12 +527,11 @@ cam3ad_m3_plan_jetsam_budget_ex(
 		} else {
 			break;
 		}
-		raw16_mb = m3_estimate_raw16_mb(route, n_norm, n_short, npix);
-		extra_mb = (route != CAM3AD_M3_ROUTE_BYPASS_1F) ? stock_so_extra_mb : 0u;
-		internal_mb = m3_estimate_internal_mb(route, npix) + extra_mb;
+		delta_mb = m3_plan_route_peak_delta_mb(route, n_norm, n_short, npix,
+		    stock_so_extra_mb, plan_flags, &raw16_mb, &internal_mb);
 	}
 
-	const uint32_t peak_mb = base_mb + raw16_mb + internal_mb;
+	const uint32_t peak_mb = base_mb + delta_mb;
 	uint32_t ocl_cap_mb = 16u;
 	if (safe_strict_max > base_mb + raw16_mb) {
 		ocl_cap_mb = safe_strict_max - (base_mb + raw16_mb);
@@ -491,6 +554,20 @@ cam3ad_m3_plan_jetsam_budget_ex(
 	out_plan->within_soft_limit = (peak_mb <= soft_limit_mb);
 	out_plan->within_hard_limit = (peak_mb <= hard_limit_mb);
 	return 0;
+}
+
+int
+cam3ad_m3_plan_jetsam_budget_ex(
+    uint32_t width, uint32_t height,
+    uint32_t req_normal, uint32_t req_short,
+    cam3ad_m3_route_t route,
+    uint32_t cur_rss_kb, bool m4_warm_active,
+    uint32_t soft_limit_mb, uint32_t hard_limit_mb,
+    uint32_t stock_so_extra_mb,
+    cam3ad_m3_jetsam_plan_t *out_plan)
+{
+	return cam3ad_m3_plan_jetsam_budget_v2(width, height, req_normal, req_short, route,
+	    cur_rss_kb, m4_warm_active, soft_limit_mb, hard_limit_mb, stock_so_extra_mb, 0u, out_plan);
 }
 
 int
@@ -4579,11 +4656,13 @@ cam3ad_m3_m4_execute_multiframe(
 
 	const uint32_t stock_extra_mb = (ops != NULL &&
 	    (req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u) ? ops->stock_so_extra_mb : 0u;
+	const uint32_t plan_flags = (ops != NULL &&
+	    (req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u) ? ops->plan_flags : 0u;
 	cam3ad_m3_jetsam_plan_t plan;
-	if (cam3ad_m3_plan_jetsam_budget_ex(width, height, n_norm_found, n_short_found, sel_route,
+	if (cam3ad_m3_plan_jetsam_budget_v2(width, height, n_norm_found, n_short_found, sel_route,
 	                                    rss_start_kb, m4_warm,
 	                                    CAM3AD_M3_JETSAM_SOFT_MB, CAM3AD_M3_JETSAM_HARD_MB,
-	                                    stock_extra_mb, &plan) != 0) {
+	                                    stock_extra_mb, plan_flags, &plan) != 0) {
 		resp_out->status = -5;
 		return -5;
 	}
@@ -4624,6 +4703,10 @@ cam3ad_m3_m4_execute_multiframe(
 			resp_out->out_format = 1u;
 		} else {
 			if (ops == NULL || ops->render_m4_still == NULL) { resp_out->status = -7; return -7; }
+			/* Ensure any pre-loaded M3 session is released before M4 Dual-ICP opens on BYPASS_1F */
+			if (ops->release_m3_session != NULL) {
+				ops->release_m3_session(ops->user_ctx);
+			}
 			uint64_t t_m4 = m3_mono_us();
 			uint32_t ob = 0u, os = 0u, ofmt = 3u;
 			int r4 = ops->render_m4_still(ops->user_ctx, req, &hoff, raw0, raw10_bytes,

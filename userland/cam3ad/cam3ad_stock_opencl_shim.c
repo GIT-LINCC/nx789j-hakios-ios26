@@ -3479,14 +3479,26 @@ cam3ad_stock_opencl_symbol_name(size_t index)
 
 #define CAM3AD_TFLITE_XNN_MAX_SLOTS 16
 
+typedef struct {
+	void *delegate;
+	void *pending_interp; /* Non-NULL => ModifyGraph + AllocateTensors deferred until first Phase 5c inference */
+} cam3ad_tflite_xnn_slot_t;
+
 static pthread_mutex_t g_tflite_mtx = PTHREAD_MUTEX_INITIALIZER;
-static void *g_tflite_xnn_slots[CAM3AD_TFLITE_XNN_MAX_SLOTS];
+static pthread_mutex_t g_tflite_mat_mtx = PTHREAD_MUTEX_INITIALIZER;
+static cam3ad_tflite_xnn_slot_t g_tflite_xnn_slots[CAM3AD_TFLITE_XNN_MAX_SLOTS];
+static uint32_t g_tflite_pending_count = 0u;
+static int      g_tflite_defer_xnnpack = 0;
 static bionic_elf_ctx_t *g_tflite_elf_ctx = NULL;
 static cam3ad_tflite_allocate_tensors_fn g_tflite_test_alloc_fn = NULL;
 static cam3ad_tflite_modify_graph_fn     g_tflite_test_modify_fn = NULL;
 static cam3ad_tflite_xnn_default_fn      g_tflite_test_xnn_default_fn = NULL;
 static cam3ad_tflite_xnn_create_fn       g_tflite_test_xnn_create_fn = NULL;
 static cam3ad_tflite_xnn_delete_fn       g_tflite_test_xnn_delete_fn = NULL;
+static cam3ad_tflite_get_in_tensor_fn    g_tflite_test_get_in_fn = NULL;
+static cam3ad_tflite_get_out_tensor_fn   g_tflite_test_get_out_fn = NULL;
+static cam3ad_tflite_invoke_fn           g_tflite_test_invoke_fn = NULL;
+static cam3ad_tflite_interp_delete_fn    g_tflite_test_interp_del_fn = NULL;
 
 static bool
 tflite_xnn_track_add(void *del)
@@ -3495,8 +3507,9 @@ tflite_xnn_track_add(void *del)
 	bool ok = false;
 	pthread_mutex_lock(&g_tflite_mtx);
 	for (int i = 0; i < CAM3AD_TFLITE_XNN_MAX_SLOTS; i++) {
-		if (g_tflite_xnn_slots[i] == NULL) {
-			g_tflite_xnn_slots[i] = del;
+		if (g_tflite_xnn_slots[i].delegate == NULL) {
+			g_tflite_xnn_slots[i].delegate = del;
+			g_tflite_xnn_slots[i].pending_interp = NULL;
 			ok = true;
 			break;
 		}
@@ -3515,10 +3528,48 @@ tflite_xnn_track_contains(const void *del)
 	bool found = false;
 	pthread_mutex_lock(&g_tflite_mtx);
 	for (int i = 0; i < CAM3AD_TFLITE_XNN_MAX_SLOTS; i++) {
-		if (g_tflite_xnn_slots[i] == del) { found = true; break; }
+		if (g_tflite_xnn_slots[i].delegate == del) { found = true; break; }
 	}
 	pthread_mutex_unlock(&g_tflite_mtx);
 	return found;
+}
+
+static bool
+tflite_xnn_track_set_pending(void *del, void *interp)
+{
+	if (del == NULL || interp == NULL) return false;
+	bool ok = false;
+	pthread_mutex_lock(&g_tflite_mtx);
+	for (int i = 0; i < CAM3AD_TFLITE_XNN_MAX_SLOTS; i++) {
+		if (g_tflite_xnn_slots[i].delegate == del) {
+			if (g_tflite_xnn_slots[i].pending_interp == NULL) {
+				__atomic_add_fetch(&g_tflite_pending_count, 1u, __ATOMIC_RELEASE);
+			}
+			g_tflite_xnn_slots[i].pending_interp = interp;
+			ok = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_tflite_mtx);
+	return ok;
+}
+
+static void *
+tflite_xnn_track_take_pending(const void *interp)
+{
+	if (interp == NULL) return NULL;
+	void *del = NULL;
+	pthread_mutex_lock(&g_tflite_mtx);
+	for (int i = 0; i < CAM3AD_TFLITE_XNN_MAX_SLOTS; i++) {
+		if (g_tflite_xnn_slots[i].pending_interp == interp) {
+			del = g_tflite_xnn_slots[i].delegate;
+			g_tflite_xnn_slots[i].pending_interp = NULL;
+			__atomic_sub_fetch(&g_tflite_pending_count, 1u, __ATOMIC_RELEASE);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_tflite_mtx);
+	return del;
 }
 
 static bool
@@ -3528,8 +3579,12 @@ tflite_xnn_track_remove(const void *del)
 	bool removed = false;
 	pthread_mutex_lock(&g_tflite_mtx);
 	for (int i = 0; i < CAM3AD_TFLITE_XNN_MAX_SLOTS; i++) {
-		if (g_tflite_xnn_slots[i] == del) {
-			g_tflite_xnn_slots[i] = NULL;
+		if (g_tflite_xnn_slots[i].delegate == del) {
+			if (g_tflite_xnn_slots[i].pending_interp != NULL) {
+				g_tflite_xnn_slots[i].pending_interp = NULL;
+				__atomic_sub_fetch(&g_tflite_pending_count, 1u, __ATOMIC_RELEASE);
+			}
+			g_tflite_xnn_slots[i].delegate = NULL;
 			removed = true;
 			break;
 		}
@@ -3614,6 +3669,9 @@ cam3ad_tflite_gpu_delegate_v2_create(const cam3ad_tflite_gpu_options_v2_t *optio
 			if (tv >= 1 && tv <= 8) threads = tv;
 		}
 		xnn_opts.num_threads = (int32_t)threads;
+		if (cam3ad_tflite_xnnpack_uses_transient_indirection()) {
+			xnn_opts.flags |= CAM3AD_TFLITE_XNNPACK_FLAG_TRANSIENT_INDIRECTION_BUFFER;
+		}
 		if (options != NULL && options->is_precision_loss_allowed != 0) {
 			const char *fp16_env = getenv("CAM3AD_TFLITE_XNNPACK_FP16");
 			if (fp16_env != NULL && fp16_env[0] != '\0' && strcmp(fp16_env, "0") != 0) {
@@ -3626,12 +3684,18 @@ cam3ad_tflite_gpu_delegate_v2_create(const cam3ad_tflite_gpu_options_v2_t *optio
 				return xnn_del;
 			}
 			if (fn_del != NULL) fn_del(xnn_del);
+			__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_fallbacks, 1u, __ATOMIC_RELAXED);
+			fprintf(stderr,
+			    "cam3ad_tflite: WARN XNNPACK delegate tracking table full (threads=%d flags=0x%x); falling back to sentinel\n",
+			    (int)xnn_opts.num_threads, (unsigned)xnn_opts.flags);
+			fflush(stderr);
+		} else {
+			__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_fallbacks, 1u, __ATOMIC_RELAXED);
+			fprintf(stderr,
+			    "cam3ad_tflite: WARN TfLiteXNNPackDelegateCreate returned NULL (threads=%d flags=0x%x); falling back to sentinel\n",
+			    (int)xnn_opts.num_threads, (unsigned)xnn_opts.flags);
+			fflush(stderr);
 		}
-		__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_fallbacks, 1u, __ATOMIC_RELAXED);
-		fprintf(stderr,
-		    "cam3ad_tflite: WARN TfLiteXNNPackDelegateCreate returned NULL (threads=%d flags=0x%x); falling back to sentinel\n",
-		    (int)xnn_opts.num_threads, (unsigned)xnn_opts.flags);
-		fflush(stderr);
 	}
 	return CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL;
 }
@@ -3656,6 +3720,76 @@ cam3ad_tflite_gpu_delegate_v2_delete(void *delegate)
 	}
 }
 
+static int
+tflite_apply_xnnpack_now(void *interpreter, void *delegate)
+{
+	cam3ad_tflite_modify_graph_fn real_fn = g_tflite_test_modify_fn;
+	if (real_fn == NULL && g_tflite_elf_ctx != NULL) {
+		bionic_elf_module_t *tfl = bionic_elf_find_mod(g_tflite_elf_ctx, "libtensorflowlite_jni.so");
+		if (tfl != NULL) {
+			real_fn = (cam3ad_tflite_modify_graph_fn)(uintptr_t)
+			    bionic_elf_sym(tfl, "TfLiteInterpreterModifyGraphWithDelegate");
+		}
+	}
+	if (real_fn != NULL) {
+		int rc = real_fn(interpreter, delegate);
+		if (rc == 0) {
+			/* XNNPACK ModifyGraphWithDelegate replaces nodes but leaves I/O tensor
+			 * buffers unallocated until AllocateTensors() runs (unlike GPU delegate). */
+			int arc = tflite_invoke_allocate_tensors(interpreter);
+			if (arc == 0) {
+				__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_delegates_applied, 1u, __ATOMIC_RELAXED);
+				return 0;
+			}
+			rc = arc;
+		}
+		__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_fallbacks, 1u, __ATOMIC_RELAXED);
+		fprintf(stderr,
+		    "cam3ad_tflite: WARN Stock XNNPACK delegate failed rc=%d; falling back to AllocateTensors\n",
+		    rc);
+		fflush(stderr);
+	}
+	return tflite_invoke_allocate_tensors(interpreter);
+}
+
+static void
+tflite_materialize_if_pending(void *interpreter)
+{
+	if (interpreter == NULL) return;
+	if (__atomic_load_n(&g_tflite_pending_count, __ATOMIC_ACQUIRE) == 0u) return;
+	pthread_mutex_lock(&g_tflite_mat_mtx);
+	void *del = tflite_xnn_track_take_pending(interpreter);
+	if (del != NULL) {
+		(void)tflite_apply_xnnpack_now(interpreter, del);
+	}
+	pthread_mutex_unlock(&g_tflite_mat_mtx);
+}
+
+void
+cam3ad_tflite_set_defer_xnnpack(bool defer)
+{
+	__atomic_store_n(&g_tflite_defer_xnnpack, defer ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+bool
+cam3ad_tflite_get_defer_xnnpack(void)
+{
+	return __atomic_load_n(&g_tflite_defer_xnnpack, __ATOMIC_ACQUIRE) != 0;
+}
+
+uint32_t
+cam3ad_tflite_pending_xnnpack_count(void)
+{
+	return __atomic_load_n(&g_tflite_pending_count, __ATOMIC_ACQUIRE);
+}
+
+bool
+cam3ad_tflite_xnnpack_uses_transient_indirection(void)
+{
+	const char *keep_env = getenv("CAM3AD_TFLITE_XNNPACK_KEEP_INDIRECTION");
+	return (keep_env == NULL || keep_env[0] == '\0' || strcmp(keep_env, "0") == 0);
+}
+
 int
 cam3ad_tflite_interpreter_modify_graph_with_delegate(void *interpreter, void *delegate)
 {
@@ -3668,33 +3802,17 @@ cam3ad_tflite_interpreter_modify_graph_with_delegate(void *interpreter, void *de
 
 	if (tflite_xnn_track_contains(delegate)) {
 		__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_redirects, 1u, __ATOMIC_RELAXED);
-		cam3ad_tflite_modify_graph_fn real_fn = g_tflite_test_modify_fn;
-		if (real_fn == NULL && g_tflite_elf_ctx != NULL) {
-			bionic_elf_module_t *tfl = bionic_elf_find_mod(g_tflite_elf_ctx, "libtensorflowlite_jni.so");
-			if (tfl != NULL) {
-				real_fn = (cam3ad_tflite_modify_graph_fn)(uintptr_t)
-				    bionic_elf_sym(tfl, "TfLiteInterpreterModifyGraphWithDelegate");
+		const char *eager_env = getenv("CAM3AD_TFLITE_XNNPACK_EAGER");
+		const bool force_eager = (eager_env != NULL && eager_env[0] != '\0' && strcmp(eager_env, "0") != 0);
+		if (!force_eager && __atomic_load_n(&g_tflite_defer_xnnpack, __ATOMIC_ACQUIRE) != 0) {
+			/* Wave 21: defer +222 MiB XNNPACK graph+tensor materialization until first
+			 * Phase 5c TfLiteInterpreterGetInputTensor/Invoke (strictly AFTER Phase 5a
+			 * OpenCL align+merge frees norm_u16[1..N-1] and purges 40 MiB SVM)! */
+			if (tflite_xnn_track_set_pending(delegate, interpreter)) {
+				return 0;
 			}
 		}
-		if (real_fn != NULL) {
-			int rc = real_fn(interpreter, delegate);
-			if (rc == 0) {
-				/* XNNPACK ModifyGraphWithDelegate replaces nodes but leaves I/O tensor
-				 * buffers unallocated until AllocateTensors() runs (unlike GPU delegate). */
-				int arc = tflite_invoke_allocate_tensors(interpreter);
-				if (arc == 0) {
-					__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_delegates_applied, 1u, __ATOMIC_RELAXED);
-					return 0;
-				}
-				rc = arc;
-			}
-			__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_fallbacks, 1u, __ATOMIC_RELAXED);
-			fprintf(stderr,
-			    "cam3ad_tflite: WARN Stock XNNPACK delegate failed rc=%d; falling back to AllocateTensors\n",
-			    rc);
-			fflush(stderr);
-		}
-		return tflite_invoke_allocate_tensors(interpreter);
+		return tflite_apply_xnnpack_now(interpreter, delegate);
 	}
 
 	__atomic_add_fetch(&g_ocl_stats.tflite_passthrough_calls, 1u, __ATOMIC_RELAXED);
@@ -3723,6 +3841,86 @@ cam3ad_tflite_set_test_hooks(cam3ad_tflite_allocate_tensors_fn alloc_fn,
 	g_tflite_test_modify_fn = real_modify_fn;
 }
 
+void *
+cam3ad_tflite_interpreter_get_input_tensor(const void *interpreter, int32_t idx)
+{
+	tflite_materialize_if_pending((void *)(uintptr_t)interpreter);
+	if (g_tflite_test_get_in_fn != NULL) {
+		return g_tflite_test_get_in_fn(interpreter, idx);
+	}
+	if (g_tflite_elf_ctx != NULL) {
+		bionic_elf_module_t *tfl = bionic_elf_find_mod(g_tflite_elf_ctx, "libtensorflowlite_jni.so");
+		if (tfl != NULL) {
+			cam3ad_tflite_get_in_tensor_fn fn =
+			    (cam3ad_tflite_get_in_tensor_fn)(uintptr_t)
+			    bionic_elf_sym(tfl, "TfLiteInterpreterGetInputTensor");
+			if (fn != NULL) return fn(interpreter, idx);
+		}
+	}
+	return NULL;
+}
+
+const void *
+cam3ad_tflite_interpreter_get_output_tensor(const void *interpreter, int32_t idx)
+{
+	tflite_materialize_if_pending((void *)(uintptr_t)interpreter);
+	if (g_tflite_test_get_out_fn != NULL) {
+		return g_tflite_test_get_out_fn(interpreter, idx);
+	}
+	if (g_tflite_elf_ctx != NULL) {
+		bionic_elf_module_t *tfl = bionic_elf_find_mod(g_tflite_elf_ctx, "libtensorflowlite_jni.so");
+		if (tfl != NULL) {
+			cam3ad_tflite_get_out_tensor_fn fn =
+			    (cam3ad_tflite_get_out_tensor_fn)(uintptr_t)
+			    bionic_elf_sym(tfl, "TfLiteInterpreterGetOutputTensor");
+			if (fn != NULL) return fn(interpreter, idx);
+		}
+	}
+	return NULL;
+}
+
+int
+cam3ad_tflite_interpreter_invoke(void *interpreter)
+{
+	tflite_materialize_if_pending(interpreter);
+	if (g_tflite_test_invoke_fn != NULL) {
+		return g_tflite_test_invoke_fn(interpreter);
+	}
+	if (g_tflite_elf_ctx != NULL) {
+		bionic_elf_module_t *tfl = bionic_elf_find_mod(g_tflite_elf_ctx, "libtensorflowlite_jni.so");
+		if (tfl != NULL) {
+			cam3ad_tflite_invoke_fn fn =
+			    (cam3ad_tflite_invoke_fn)(uintptr_t)
+			    bionic_elf_sym(tfl, "TfLiteInterpreterInvoke");
+			if (fn != NULL) return fn(interpreter);
+		}
+	}
+	return 1;
+}
+
+void
+cam3ad_tflite_interpreter_delete(void *interpreter)
+{
+	if (interpreter != NULL && __atomic_load_n(&g_tflite_pending_count, __ATOMIC_ACQUIRE) != 0u) {
+		pthread_mutex_lock(&g_tflite_mat_mtx);
+		(void)tflite_xnn_track_take_pending(interpreter);
+		pthread_mutex_unlock(&g_tflite_mat_mtx);
+	}
+	if (g_tflite_test_interp_del_fn != NULL) {
+		g_tflite_test_interp_del_fn(interpreter);
+		return;
+	}
+	if (g_tflite_elf_ctx != NULL) {
+		bionic_elf_module_t *tfl = bionic_elf_find_mod(g_tflite_elf_ctx, "libtensorflowlite_jni.so");
+		if (tfl != NULL) {
+			cam3ad_tflite_interp_delete_fn fn =
+			    (cam3ad_tflite_interp_delete_fn)(uintptr_t)
+			    bionic_elf_sym(tfl, "TfLiteInterpreterDelete");
+			if (fn != NULL) fn(interpreter);
+		}
+	}
+}
+
 void
 cam3ad_tflite_set_xnnpack_test_hooks(cam3ad_tflite_xnn_default_fn default_fn,
                                      cam3ad_tflite_xnn_create_fn create_fn,
@@ -3731,6 +3929,18 @@ cam3ad_tflite_set_xnnpack_test_hooks(cam3ad_tflite_xnn_default_fn default_fn,
 	g_tflite_test_xnn_default_fn = default_fn;
 	g_tflite_test_xnn_create_fn = create_fn;
 	g_tflite_test_xnn_delete_fn = delete_fn;
+}
+
+void
+cam3ad_tflite_set_interp_test_hooks(cam3ad_tflite_get_in_tensor_fn get_in_fn,
+                                    cam3ad_tflite_get_out_tensor_fn get_out_fn,
+                                    cam3ad_tflite_invoke_fn invoke_fn,
+                                    cam3ad_tflite_interp_delete_fn delete_fn)
+{
+	g_tflite_test_get_in_fn = get_in_fn;
+	g_tflite_test_get_out_fn = get_out_fn;
+	g_tflite_test_invoke_fn = invoke_fn;
+	g_tflite_test_interp_del_fn = delete_fn;
 }
 
 static int
@@ -3773,9 +3983,25 @@ cam3ad_stock_tflite_register_shims(bionic_elf_ctx_t *ctx)
 	        (void *)(uintptr_t)cam3ad_tflite_gpu_delegate_v2_delete, BIONIC_SHIM_CORE) != 0) {
 		return -1;
 	}
-	/* Core override intercepts sentinel delegate -> TfLiteInterpreterAllocateTensors (XNNPACK CPU) */
+	/* Core override intercepts sentinel/XNNPACK delegate & lazily materializes deferred XNNPACK in Phase 5c */
 	if (bionic_elf_add_shim(ctx, "TfLiteInterpreterModifyGraphWithDelegate",
 	        (void *)(uintptr_t)cam3ad_tflite_interpreter_modify_graph_with_delegate, BIONIC_SHIM_CORE) != 0) {
+		return -1;
+	}
+	if (bionic_elf_add_shim(ctx, "TfLiteInterpreterGetInputTensor",
+	        (void *)(uintptr_t)cam3ad_tflite_interpreter_get_input_tensor, BIONIC_SHIM_CORE) != 0) {
+		return -1;
+	}
+	if (bionic_elf_add_shim(ctx, "TfLiteInterpreterGetOutputTensor",
+	        (void *)(uintptr_t)cam3ad_tflite_interpreter_get_output_tensor, BIONIC_SHIM_CORE) != 0) {
+		return -1;
+	}
+	if (bionic_elf_add_shim(ctx, "TfLiteInterpreterInvoke",
+	        (void *)(uintptr_t)cam3ad_tflite_interpreter_invoke, BIONIC_SHIM_CORE) != 0) {
+		return -1;
+	}
+	if (bionic_elf_add_shim(ctx, "TfLiteInterpreterDelete",
+	        (void *)(uintptr_t)cam3ad_tflite_interpreter_delete, BIONIC_SHIM_CORE) != 0) {
 		return -1;
 	}
 	return 0;

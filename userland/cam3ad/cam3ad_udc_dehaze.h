@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include "bionic_elf.h"
 #include "cam3ad_m3_m4_fusion.h"
+#include "cam3ad_stock_opencl_shim.h"
 #include "nx789j_stock_algo_c_abi.h"
 
 #define CAM3AD_UDC_DEHAZE_MAX_DIM 8192
@@ -112,6 +113,7 @@ typedef struct {
 	float    noise_after_dn;
 	float    snr_gain_db;
 	bool     used_stock_tflite;
+	bool     used_xnnpack;
 } cam3ad_udc_stageb_stats_t;
 
 typedef struct {
@@ -129,11 +131,17 @@ typedef struct {
 	size_t (*tensor_bytes)(const void *tensor);
 	int32_t (*tensor_copy_from)(void *tensor, const void *src, size_t bytes);
 	int32_t (*tensor_copy_to)(const void *tensor, void *dst, size_t bytes);
+	/* Wave 21: genuine Stock TfLiteXNNPackDelegate C API (eliminates CPU ref im2col & ~4-5x faster NEON) */
+	cam3ad_tflite_xnnpack_options_t (*xnn_opts_default)(void);
+	void *(*xnn_create)(const cam3ad_tflite_xnnpack_options_t *options);
+	void  (*xnn_delete)(void *delegate);
+	int32_t (*interp_modify_graph)(void *interp, void *delegate);
 } cam3ad_udc_tflite_api_t;
 
 typedef struct {
 	bool                      initialized;
 	bool                      using_mock;
+	bool                      using_mock_tflite;
 	uint32_t                  tile_size;     /* 608 (preferred 2x2=4 tiles) or 528 (3x2=6 tiles) */
 	bionic_elf_module_t      *mod_tflite;
 	bionic_elf_module_t      *mod_model;
@@ -143,6 +151,8 @@ typedef struct {
 	cam3ad_udc_stageb_tile_fn mock_tile_fn;
 	void                     *mock_user_ctx;
 	uint64_t                  frames_processed;
+	uint64_t                  xnnpack_applied;
+	uint64_t                  xnnpack_fallbacks;
 } cam3ad_udc_stageb_ctx_t;
 
 /* Stock OV16A1Q underdisplay XML noise model (camera_id=1, max_analog_iso=1550 with digital scaling) */
@@ -164,6 +174,11 @@ int cam3ad_udc_stageb_init(cam3ad_udc_stageb_ctx_t *ctx, bionic_elf_ctx_t *elf, 
 /* Initialize with host-testable tile inference callback (ASan+LSan+UBSan safe on x86_64) */
 int cam3ad_udc_stageb_init_with_ops(cam3ad_udc_stageb_ctx_t *ctx, uint32_t tile_size,
                                     cam3ad_udc_stageb_tile_fn tile_fn, void *user_ctx);
+
+/* Initialize with host-testable Stock TFLite + XNNPACK C API ops (exercises real delegate lifecycle on x86_64) */
+int cam3ad_udc_stageb_init_with_tflite_api(cam3ad_udc_stageb_ctx_t *ctx, uint32_t tile_size,
+                                           const cam3ad_udc_tflite_api_t *tfl_api,
+                                           const uint8_t *model_data, size_t model_size);
 
 /* Run Stage B RAW neural denoise in-place on packed MIPI RAW10 (e.g. OV16A1Q 2304x1728 BGGR) */
 int cam3ad_udc_stageb_process_raw10(cam3ad_udc_stageb_ctx_t *ctx,

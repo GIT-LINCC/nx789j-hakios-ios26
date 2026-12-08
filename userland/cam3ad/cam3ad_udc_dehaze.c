@@ -504,6 +504,15 @@ cam3ad_udc_stageb_init(cam3ad_udc_stageb_ctx_t *ctx, bionic_elf_ctx_t *elf, bool
 	    bionic_elf_sym(ctx->mod_tflite, "TfLiteTensorCopyFromBuffer");
 	ctx->tfl.tensor_copy_to = (int32_t (*)(const void *, void *, size_t))(uintptr_t)
 	    bionic_elf_sym(ctx->mod_tflite, "TfLiteTensorCopyToBuffer");
+	/* Wave 21: resolve Stock TfLiteXNNPackDelegate C API (optional only for legacy mock .so) */
+	ctx->tfl.xnn_opts_default = (cam3ad_tflite_xnnpack_options_t (*)(void))(uintptr_t)
+	    bionic_elf_sym(ctx->mod_tflite, "TfLiteXNNPackDelegateOptionsDefault");
+	ctx->tfl.xnn_create = (void *(*)(const cam3ad_tflite_xnnpack_options_t *))(uintptr_t)
+	    bionic_elf_sym(ctx->mod_tflite, "TfLiteXNNPackDelegateCreate");
+	ctx->tfl.xnn_delete = (void (*)(void *))(uintptr_t)
+	    bionic_elf_sym(ctx->mod_tflite, "TfLiteXNNPackDelegateDelete");
+	ctx->tfl.interp_modify_graph = (int32_t (*)(void *, void *))(uintptr_t)
+	    bionic_elf_sym(ctx->mod_tflite, "TfLiteInterpreterModifyGraphWithDelegate");
 
 	if (!ctx->tfl.model_create || !ctx->tfl.model_delete ||
 	    !ctx->tfl.opts_create || !ctx->tfl.opts_set_threads || !ctx->tfl.opts_delete ||
@@ -512,8 +521,17 @@ cam3ad_udc_stageb_init(cam3ad_udc_stageb_ctx_t *ctx, bionic_elf_ctx_t *elf, bool
 	    !ctx->tfl.tensor_bytes || !ctx->tfl.tensor_copy_from || !ctx->tfl.tensor_copy_to) {
 		return -4;
 	}
+	if (!ctx->tfl.xnn_create || !ctx->tfl.xnn_delete || !ctx->tfl.interp_modify_graph) {
+		fprintf(stderr,
+		    "cam3ad_udc_stageb: WARN Stock XNNPACK symbols incomplete (create=%p del=%p mod=%p); will run Stock TFLite CPU\n",
+		    (void *)(uintptr_t)ctx->tfl.xnn_create,
+		    (void *)(uintptr_t)ctx->tfl.xnn_delete,
+		    (void *)(uintptr_t)ctx->tfl.interp_modify_graph);
+		fflush(stderr);
+	}
 	ctx->initialized = true;
 	ctx->using_mock = false;
+	ctx->using_mock_tflite = false;
 	return 0;
 }
 
@@ -529,6 +547,33 @@ cam3ad_udc_stageb_init_with_ops(cam3ad_udc_stageb_ctx_t *ctx, uint32_t tile_size
 	ctx->mock_tile_fn = tile_fn;
 	ctx->mock_user_ctx = user_ctx;
 	ctx->using_mock = true;
+	ctx->using_mock_tflite = false;
+	ctx->initialized = true;
+	return 0;
+}
+
+int
+cam3ad_udc_stageb_init_with_tflite_api(cam3ad_udc_stageb_ctx_t *ctx, uint32_t tile_size,
+                                       const cam3ad_udc_tflite_api_t *tfl_api,
+                                       const uint8_t *model_data, size_t model_size)
+{
+	if (ctx == NULL || tfl_api == NULL || tile_size < 32u || tile_size > 1024u) {
+		return -1;
+	}
+	if (!tfl_api->model_create || !tfl_api->model_delete ||
+	    !tfl_api->opts_create || !tfl_api->opts_set_threads || !tfl_api->opts_delete ||
+	    !tfl_api->interp_create || !tfl_api->interp_delete || !tfl_api->interp_alloc ||
+	    !tfl_api->interp_get_in || !tfl_api->interp_get_out || !tfl_api->interp_invoke ||
+	    !tfl_api->tensor_bytes || !tfl_api->tensor_copy_from || !tfl_api->tensor_copy_to) {
+		return -2;
+	}
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->tile_size = tile_size;
+	ctx->tfl = *tfl_api;
+	ctx->model_data = model_data;
+	ctx->model_size = model_size;
+	ctx->using_mock = false;
+	ctx->using_mock_tflite = true;
 	ctx->initialized = true;
 	return 0;
 }
@@ -676,27 +721,107 @@ cam3ad_udc_stageb_process_raw10(cam3ad_udc_stageb_ctx_t *ctx,
 	void *tfl_model = NULL;
 	void *tfl_opts = NULL;
 	void *tfl_interp = NULL;
+	void *tfl_xnn_del = NULL;
 	void *tfl_in_tensor = NULL;
 	const void *tfl_out_tensor = NULL;
 	const size_t tile_bytes = tile_elems * sizeof(float);
+	bool used_xnnpack = false;
 	int rc = 0;
 
 	if (!ctx->using_mock) {
+		int xnn_threads = CAM3AD_UDC_STAGEB_NUM_THREADS;
+		const char *thr_env = getenv("CAM3AD_TFLITE_XNNPACK_THREADS");
+		if (thr_env != NULL && thr_env[0] != '\0') {
+			int tv = atoi(thr_env);
+			if (tv >= 1 && tv <= 8) xnn_threads = tv;
+		}
+		const char *xnn_off = getenv("CAM3AD_TFLITE_XNNPACK_OFF");
+		const bool xnn_disabled = (xnn_off != NULL && xnn_off[0] != '\0' && strcmp(xnn_off, "0") != 0);
+		const char *fp16_env = getenv("CAM3AD_TFLITE_XNNPACK_FP16");
+		const bool xnn_fp16 = (fp16_env != NULL && fp16_env[0] != '\0' && strcmp(fp16_env, "0") != 0);
+
 		tfl_model = ctx->tfl.model_create(ctx->model_data, ctx->model_size);
 		tfl_opts = (tfl_model != NULL) ? ctx->tfl.opts_create() : NULL;
 		if (tfl_opts != NULL) {
-			ctx->tfl.opts_set_threads(tfl_opts, CAM3AD_UDC_STAGEB_NUM_THREADS);
+			ctx->tfl.opts_set_threads(tfl_opts, (int32_t)xnn_threads);
 			tfl_interp = ctx->tfl.interp_create(tfl_model, tfl_opts);
 		}
-		if (tfl_interp == NULL || ctx->tfl.interp_alloc(tfl_interp) != 0) {
+		if (tfl_interp == NULL) {
 			rc = -5;
 		} else {
-			tfl_in_tensor = ctx->tfl.interp_get_in(tfl_interp, 0);
-			tfl_out_tensor = ctx->tfl.interp_get_out(tfl_interp, 0);
-			if (tfl_in_tensor == NULL || tfl_out_tensor == NULL ||
-			    ctx->tfl.tensor_bytes(tfl_in_tensor) != tile_bytes ||
-			    ctx->tfl.tensor_bytes(tfl_out_tensor) != tile_bytes) {
-				rc = -6;
+			/* Wave 21: attach Stock TfLiteXNNPackDelegate BEFORE AllocateTensors so
+			 * un-delegated CPU im2col buffers (~254 MiB on 608x608) are NEVER allocated! */
+			if (!xnn_disabled && ctx->tfl.xnn_create != NULL &&
+			    ctx->tfl.xnn_delete != NULL && ctx->tfl.interp_modify_graph != NULL) {
+				cam3ad_tflite_xnnpack_options_t xopt;
+				if (ctx->tfl.xnn_opts_default != NULL) {
+					xopt = ctx->tfl.xnn_opts_default();
+				} else {
+					memset(&xopt, 0, sizeof(xopt));
+					xopt.flags = CAM3AD_TFLITE_XNNPACK_FLAG_QS8 | CAM3AD_TFLITE_XNNPACK_FLAG_QU8;
+				}
+				xopt.num_threads = (int32_t)xnn_threads;
+				const char *keep_ind_env = getenv("CAM3AD_TFLITE_XNNPACK_KEEP_INDIRECTION");
+				if (keep_ind_env == NULL || keep_ind_env[0] == '\0' || strcmp(keep_ind_env, "0") == 0) {
+					xopt.flags |= CAM3AD_TFLITE_XNNPACK_FLAG_TRANSIENT_INDIRECTION_BUFFER;
+				}
+				if (xnn_fp16) {
+					xopt.flags |= CAM3AD_TFLITE_XNNPACK_FLAG_FORCE_FP16;
+				}
+				tfl_xnn_del = ctx->tfl.xnn_create(&xopt);
+				if (tfl_xnn_del == NULL) {
+					ctx->xnnpack_fallbacks++;
+					fprintf(stderr,
+					    "cam3ad_udc_stageb: WARN TfLiteXNNPackDelegateCreate returned NULL (threads=%d flags=0x%x); falling back to Stock TFLite CPU\n",
+					    (int)xopt.num_threads, (unsigned)xopt.flags);
+					fflush(stderr);
+				} else {
+					int32_t mrc = ctx->tfl.interp_modify_graph(tfl_interp, tfl_xnn_del);
+					if (mrc == 0) {
+						used_xnnpack = true;
+					} else {
+						ctx->xnnpack_fallbacks++;
+						fprintf(stderr,
+						    "cam3ad_udc_stageb: WARN TfLiteInterpreterModifyGraphWithDelegate failed rc=%d (threads=%d flags=0x%x); recreating Stock TFLite CPU interpreter\n",
+						    (int)mrc, (int)xopt.num_threads, (unsigned)xopt.flags);
+						fflush(stderr);
+						ctx->tfl.interp_delete(tfl_interp);
+						tfl_interp = NULL;
+						ctx->tfl.xnn_delete(tfl_xnn_del);
+						tfl_xnn_del = NULL;
+						tfl_interp = ctx->tfl.interp_create(tfl_model, tfl_opts);
+					}
+				}
+			}
+			/* ALWAYS run AllocateTensors() AFTER ModifyGraphWithDelegate (I/O tensors stay NULL until allocated). */
+			int32_t arc = (tfl_interp != NULL) ? ctx->tfl.interp_alloc(tfl_interp) : -1;
+			if (arc != 0 && used_xnnpack) {
+				used_xnnpack = false;
+				ctx->xnnpack_fallbacks++;
+				fprintf(stderr,
+				    "cam3ad_udc_stageb: WARN TfLiteInterpreterAllocateTensors failed rc=%d after XNNPACK delegate; recreating Stock TFLite CPU interpreter\n",
+				    (int)arc);
+				fflush(stderr);
+				ctx->tfl.interp_delete(tfl_interp);
+				tfl_interp = NULL;
+				if (tfl_xnn_del != NULL) {
+					ctx->tfl.xnn_delete(tfl_xnn_del);
+					tfl_xnn_del = NULL;
+				}
+				tfl_interp = ctx->tfl.interp_create(tfl_model, tfl_opts);
+				arc = (tfl_interp != NULL) ? ctx->tfl.interp_alloc(tfl_interp) : -1;
+			}
+			if (tfl_interp == NULL || arc != 0) {
+				rc = -5;
+			} else {
+				if (used_xnnpack) ctx->xnnpack_applied++;
+				tfl_in_tensor = ctx->tfl.interp_get_in(tfl_interp, 0);
+				tfl_out_tensor = ctx->tfl.interp_get_out(tfl_interp, 0);
+				if (tfl_in_tensor == NULL || tfl_out_tensor == NULL ||
+				    ctx->tfl.tensor_bytes(tfl_in_tensor) != tile_bytes ||
+				    ctx->tfl.tensor_bytes(tfl_out_tensor) != tile_bytes) {
+					rc = -6;
+				}
 			}
 		}
 	}
@@ -794,10 +919,11 @@ cam3ad_udc_stageb_process_raw10(cam3ad_udc_stageb_ctx_t *ctx,
 		}
 	}
 
-	/* Immediately destroy TFLite interpreter & arena so post-shot idle RSS returns to ~0 MiB! */
-	if (tfl_interp != NULL) ctx->tfl.interp_delete(tfl_interp);
-	if (tfl_opts   != NULL) ctx->tfl.opts_delete(tfl_opts);
-	if (tfl_model  != NULL) ctx->tfl.model_delete(tfl_model);
+	/* Immediately destroy TFLite interpreter strictly BEFORE XNNPACK delegate so post-shot idle RSS returns to ~0 MiB! */
+	if (tfl_interp  != NULL) ctx->tfl.interp_delete(tfl_interp);
+	if (tfl_xnn_del != NULL && ctx->tfl.xnn_delete != NULL) ctx->tfl.xnn_delete(tfl_xnn_del);
+	if (tfl_opts    != NULL) ctx->tfl.opts_delete(tfl_opts);
+	if (tfl_model   != NULL) ctx->tfl.model_delete(tfl_model);
 
 	if (rc == 0) {
 		for (uint32_t qy = 0u; qy < qh; qy++) {
@@ -831,7 +957,8 @@ cam3ad_udc_stageb_process_raw10(cam3ad_udc_stageb_ctx_t *ctx,
 			stats_out->noise_after_dn = noise_after;
 			stats_out->snr_gain_db = (noise_before > 1e-4f && noise_after > 1e-4f)
 			    ? 20.0f * log10f(noise_before / noise_after) : 0.0f;
-			stats_out->used_stock_tflite = !ctx->using_mock;
+			stats_out->used_stock_tflite = (!ctx->using_mock && !ctx->using_mock_tflite);
+			stats_out->used_xnnpack = used_xnnpack;
 		}
 	}
 
