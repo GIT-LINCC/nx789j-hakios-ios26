@@ -179,6 +179,57 @@ RE_CMDLINE_TRUNC = re.compile(r"cmdline:\s+WARNING\s+truncated\s+at\s+(\d+)\s+B"
 RE_LOADER_EFS_DENY = re.compile(r"bb_efs:\s+loader\s+DENY\[")
 RE_IOS_RETURN_INTENT = re.compile(r"iOS\s+asked\s+to\s+(power\s+off|restart|return)\s+\(intent=(\d+)\)")
 
+# ---- Cold-boot / PID-1 init / UMD_INIT / launchd lifecycle regexes (Wave 26) ----
+RE_STAGE0_DSU = re.compile(r"===\s+stage0dsu:.*===")
+RE_INIT_START = re.compile(r"===\s+init:\s+process\s+1,\s+started\s+as\s+(?P<argv0>\S+)\s+===")
+RE_VAR_HFS_MOUNTED = re.compile(
+    r"\[\s*ok\s*\]\s+mount\s+native\s+HFSX\+Journal\s+/dev/ufs_var\s+on\s+/private/var"
+)
+RE_VAR_HFS_FALLBACK = re.compile(
+    r"var_fs=hfs:.*?(?:fallback\s+to\s+ramfs|falling\s+back\s+cleanly\s+to\s+ramfs)"
+)
+RE_VAR_RAMFS_MOUNTED = re.compile(
+    r"\[\s*ok\s*\]\s+mount\s+a\s+memory\s+filesystem\s+on\s+/private/var"
+)
+RE_VAR_SKEL_OK = re.compile(
+    r"\[\s*ok\s*\]\s+(?:verify\s+persistent\s+data\s+volume\s+skeleton|create\s+the\s+directories\s+of\s+the\s+data\s+volume)"
+)
+RE_INIT_MG_CLEAR = re.compile(
+    r"init:\s+cleared\s+MobileGestalt\s+cache\s+\((?P<cnt>\d+)\s+removed\)"
+)
+RE_INIT_FAST_BOOT = re.compile(r"init:\s+fast\s+boot\b")
+RE_INIT_CHECKS_SUMMARY = re.compile(
+    r"===\s+(?P<checks>\d+)\s+checks,\s+(?P<failed>\d+)\s+failed\s+==="
+)
+RE_INIT_INJECT_OK = re.compile(r"init:\s+library\s+insertion:")
+RE_INIT_INJECT_ERR = re.compile(r"init:\s+kern\.exec_inject:\s+error\s+(?P<err>\d+)")
+RE_INIT_INJECT_NEAR_CAP = re.compile(r"init:\s+WARNING\s+inject\.conf\s+near")
+RE_INIT_VNODES = re.compile(r"init:\s+up\s+to\s+(?P<vnodes>\d+)\s+vnodes")
+RE_INIT_TRUNCATION = re.compile(
+    r"init:\s+(?P<path>\S+)\s+does\s+not\s+fit\s+in\s+(?P<cap>\d+)\s+bytes"
+)
+RE_INIT_PERSONA_ERR = re.compile(r"init:\s+persona\s+(?:dir|path|stub\s+unlink)\s+.*")
+RE_INIT_CARRIER_ERR = re.compile(r"init:\s+carrier\s+bundle\s+(?:dir|path)\s+.*")
+RE_INIT_SKEL_ERR = re.compile(r"var\.skel(?:\s+persistent|\s+symlink|\s+marker|:)\s+.*")
+RE_INIT_PHASE_MS = re.compile(
+    r"init:\s+phase_ms\s+total=(?P<total>\d+)\s+mount=(?P<mount>\d+)\s+clean=(?P<clean>\d+)\s+"
+    r"skel=(?P<skel>\d+)\s+persona=(?P<persona>\d+)\s+binds=(?P<binds>\d+)\s+"
+    r"\(clean_rm=(?P<clean_rm>\d+)\s+clean_err=(?P<clean_err>\d+)\s+skel_err=(?P<skel_err>\d+)\s+"
+    r"persona_err=(?P<persona_err>\d+)\s+cb_err=(?P<cb_err>\d+)\)"
+)
+RE_INIT_HANDOFF = re.compile(
+    r"init:\s+handoff\s+rc_cmds=(?P<cmds>\d+)\s+rc_fail=(?P<fail>\d+)\s+rc_ms=(?P<ms>\d+)\s+->\s+(?P<target>\S+)"
+)
+RE_INIT_RC_BANNER = re.compile(r"===\s+(?:/redwood)?/etc/rc\s+===")
+RE_INIT_RC_FAIL = re.compile(
+    r"^\[(?:exit\s+status\s+(?P<rc>\d+)|killed\s+by\s+signal\s+(?P<sig>\d+)|could\s+not\s+run:\s*(?P<err>[^\]]+))\]$"
+)
+RE_INIT_EXEC_LAUNCHD = re.compile(r"^\$\s+exec\s+/sbin/launchd(?:\.ios)?\b")
+RE_UMD_INIT_DONE = re.compile(r"UMD_INIT:\s+DONE\s+EARLYBOOT\s+SETUP")
+RE_UMD_PERSONA_SETUP = re.compile(r"UMD_INIT:\s+setup\s+kernel\s+personas")
+RE_LAUNCHD_NOTICE = re.compile(r"com\.apple\.xpc\.launchd\|")
+RE_VAR_STORE_HFS_STANDBY = re.compile(r"var_store\[hfs-standby\]:")
+
 
 def scrub_pii(text: str) -> str:
     """Scrub device ECID / BLE numeric adv names / cellular subscriber IDs from diagnostic excerpts."""
@@ -374,11 +425,337 @@ def analyze_live_ufs_readiness(snapshot_text: str) -> dict[str, Any]:
     }
 
 
+def analyze_boot_lifecycle_com6(
+    raw_text: str,
+    *,
+    require_init: bool = False,
+) -> dict[str, Any]:
+    """Audit cold-boot PID-1 `init`, `/private/var` mount, persona/rc setup, and `launchd` handoff from COM6."""
+    clean = strip_ansi(raw_text)
+    lines = clean.splitlines()
+
+    stage0_dsu_seen = False
+    init_started = False
+    init_argv0 = ""
+    var_hfs_mounted = False
+    var_hfs_fallback_lines: list[int] = []
+    var_ramfs_mounted = False
+    var_skel_ok = False
+    mg_cache_cleared = False
+    mg_cache_removed: int | None = None
+    fast_boot_seen = False
+    init_checks: int | None = None
+    init_failures: int | None = None
+    inject_ok = False
+    inject_errors: list[dict[str, Any]] = []
+    inject_near_cap_lines: list[int] = []
+    vnodes: int | None = None
+    truncation_events: list[dict[str, Any]] = []
+    persona_dir_errors: list[dict[str, Any]] = []
+    carrier_dir_errors: list[dict[str, Any]] = []
+    skel_errors: list[dict[str, Any]] = []
+    phase_ms: dict[str, int] | None = None
+    handoff: dict[str, Any] | None = None
+    rc_banner_seen = False
+    rc_failures: list[dict[str, Any]] = []
+    exec_launchd_seen = False
+    umd_persona_setup_seen = False
+    umd_init_done_seen = False
+    launchd_seen = False
+    var_store_hfs_standby_seen = False
+
+    in_rc_section = False
+
+    for idx, raw_line in enumerate(lines, start=1):
+        s = raw_line.strip()
+        if not s:
+            continue
+
+        if RE_STAGE0_DSU.search(s):
+            stage0_dsu_seen = True
+
+        m = RE_INIT_START.search(s)
+        if m:
+            init_started = True
+            init_argv0 = m.group("argv0")
+
+        if RE_VAR_HFS_MOUNTED.search(s):
+            var_hfs_mounted = True
+        if RE_VAR_HFS_FALLBACK.search(s):
+            var_hfs_fallback_lines.append(idx)
+        if RE_VAR_RAMFS_MOUNTED.search(s):
+            var_ramfs_mounted = True
+        if RE_VAR_SKEL_OK.search(s):
+            var_skel_ok = True
+
+        m = RE_INIT_MG_CLEAR.search(s)
+        if m:
+            mg_cache_cleared = True
+            mg_cache_removed = int(m.group("cnt"))
+
+        if RE_INIT_FAST_BOOT.search(s):
+            fast_boot_seen = True
+
+        m = RE_INIT_CHECKS_SUMMARY.search(s)
+        if m:
+            init_checks = int(m.group("checks"))
+            init_failures = int(m.group("failed"))
+
+        if RE_INIT_INJECT_OK.search(s):
+            inject_ok = True
+        m = RE_INIT_INJECT_ERR.search(s)
+        if m:
+            inject_errors.append({"line": idx, "errno": int(m.group("err"))})
+        if RE_INIT_INJECT_NEAR_CAP.search(s):
+            inject_near_cap_lines.append(idx)
+
+        m = RE_INIT_VNODES.search(s)
+        if m:
+            vnodes = int(m.group("vnodes"))
+
+        m = RE_INIT_TRUNCATION.search(s)
+        if m:
+            truncation_events.append({
+                "line": idx,
+                "path": scrub_pii(m.group("path")),
+                "cap": int(m.group("cap")),
+            })
+
+        if RE_INIT_PERSONA_ERR.search(s):
+            persona_dir_errors.append({"line": idx, "text": scrub_pii(s)[:160]})
+        if RE_INIT_CARRIER_ERR.search(s):
+            carrier_dir_errors.append({"line": idx, "text": scrub_pii(s)[:160]})
+        if RE_INIT_SKEL_ERR.search(s):
+            skel_errors.append({"line": idx, "text": scrub_pii(s)[:160]})
+
+        m = RE_INIT_PHASE_MS.search(s)
+        if m:
+            phase_ms = {k: int(v) for k, v in m.groupdict().items()}
+
+        m = RE_INIT_HANDOFF.search(s)
+        if m:
+            handoff = {
+                "rc_cmds": int(m.group("cmds")),
+                "rc_fail": int(m.group("fail")),
+                "rc_ms": int(m.group("ms")),
+                "target": m.group("target"),
+            }
+
+        if RE_INIT_RC_BANNER.search(s):
+            rc_banner_seen = True
+            in_rc_section = True
+        if RE_INIT_EXEC_LAUNCHD.search(s):
+            exec_launchd_seen = True
+            in_rc_section = False
+        if in_rc_section and RE_INIT_RC_FAIL.search(s):
+            rc_failures.append({"line": idx, "text": scrub_pii(s)[:120]})
+
+        if RE_UMD_PERSONA_SETUP.search(s):
+            umd_persona_setup_seen = True
+        if RE_UMD_INIT_DONE.search(s):
+            umd_init_done_seen = True
+        if RE_LAUNCHD_NOTICE.search(s):
+            launchd_seen = True
+            in_rc_section = False
+        if RE_VAR_STORE_HFS_STANDBY.search(s):
+            var_store_hfs_standby_seen = True
+
+    if var_hfs_mounted:
+        var_fs_mode = "hfs"
+    elif var_hfs_fallback_lines:
+        var_fs_mode = "ramfs_fallback"
+    elif var_ramfs_mounted:
+        var_fs_mode = "ramfs"
+    else:
+        var_fs_mode = "unknown"
+
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+    safety_breaches: list[str] = []
+
+    def rec(name: str, ok: bool, detail: str, code: str, safety: bool = False) -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail})
+        if not ok:
+            failures.append(f"{code}: {detail}")
+            if safety:
+                safety_breaches.append(code)
+
+    if require_init:
+        rec(
+            "init_pid1_started",
+            init_started,
+            f"argv0={init_argv0 or 'missing'} stage0_dsu={stage0_dsu_seen}",
+            code="INIT_PID1_NOT_OBSERVED",
+        )
+        rec(
+            "init_var_fs_mounted",
+            var_fs_mode in ("hfs", "ramfs"),
+            f"var_fs_mode={var_fs_mode} skel_ok={var_skel_ok}",
+            code="INIT_VAR_MOUNT_MISSING",
+        )
+        rec(
+            "init_launchd_handoff_reached",
+            exec_launchd_seen or launchd_seen,
+            f"exec_launchd={exec_launchd_seen} launchd_notice={launchd_seen} umd_done={umd_init_done_seen}",
+            code="INIT_LAUNCHD_HANDOFF_MISSING",
+        )
+
+    rec(
+        "init_zero_check_failures",
+        (init_failures is None) or (init_failures == 0),
+        f"checks={init_checks} failed={init_failures}",
+        code="INIT_CHECK_FAILED",
+        safety=(init_failures is not None and init_failures > 0),
+    )
+    rec(
+        "init_zero_config_truncation",
+        len(truncation_events) == 0,
+        f"truncations={len(truncation_events)}",
+        code="INIT_CONFIG_TRUNCATED",
+        safety=bool(truncation_events),
+    )
+    rec(
+        "init_zero_exec_inject_errors",
+        len(inject_errors) == 0,
+        f"inject_ok={inject_ok} errors={len(inject_errors)}",
+        code="INIT_EXEC_INJECT_ERROR",
+    )
+    rec(
+        "init_zero_persona_dir_errors",
+        len(persona_dir_errors) == 0,
+        f"persona_errors={len(persona_dir_errors)}",
+        code="INIT_PERSONA_DIR_ERROR",
+        safety=bool(persona_dir_errors),
+    )
+    rec(
+        "init_zero_carrier_dir_errors",
+        len(carrier_dir_errors) == 0,
+        f"carrier_errors={len(carrier_dir_errors)}",
+        code="INIT_CARRIER_DIR_ERROR",
+    )
+    rec(
+        "init_zero_skel_errors",
+        len(skel_errors) == 0,
+        f"skel_errors={len(skel_errors)}",
+        code="INIT_SKEL_ERROR",
+    )
+    rec(
+        "init_zero_rc_failures",
+        len(rc_failures) == 0,
+        f"rc_banner={rc_banner_seen} rc_failures={len(rc_failures)}",
+        code="INIT_RC_COMMAND_FAILED",
+    )
+    rec(
+        "init_no_hfs_fallback_degradation",
+        len(var_hfs_fallback_lines) == 0,
+        f"var_fs_mode={var_fs_mode} fallback_lines={len(var_hfs_fallback_lines)}",
+        code="INIT_HFS_FALLBACK_TO_RAMFS",
+    )
+    if phase_ms is not None:
+        dir_err_sum = (
+            phase_ms["clean_err"]
+            + phase_ms["skel_err"]
+            + phase_ms["persona_err"]
+            + phase_ms["cb_err"]
+        )
+        rec(
+            "init_phase_zero_dir_errors",
+            dir_err_sum == 0,
+            f"clean_err={phase_ms['clean_err']} skel_err={phase_ms['skel_err']} "
+            f"persona_err={phase_ms['persona_err']} cb_err={phase_ms['cb_err']}",
+            code="INIT_PHASE_DIR_ERROR",
+        )
+        rec(
+            "init_phase_latency_within_budget",
+            phase_ms["total"] <= 15000,
+            f"total_ms={phase_ms['total']} mount={phase_ms['mount']} clean={phase_ms['clean']} "
+            f"skel={phase_ms['skel']} persona={phase_ms['persona']} binds={phase_ms['binds']}",
+            code="INIT_PHASE_LATENCY_BUDGET_EXCEEDED",
+        )
+    if handoff is not None:
+        rec(
+            "init_handoff_zero_rc_fail",
+            handoff["rc_fail"] == 0,
+            f"rc_cmds={handoff['rc_cmds']} rc_fail={handoff['rc_fail']} rc_ms={handoff['rc_ms']} target={handoff['target']}",
+            code="INIT_HANDOFF_RC_FAILED",
+        )
+
+    if init_failures is not None and init_failures > 0:
+        boot_stage = "failed_init_checks"
+    elif truncation_events:
+        boot_stage = "failed_init_config_truncation"
+    elif persona_dir_errors:
+        boot_stage = "failed_init_persona_dir"
+    elif var_hfs_fallback_lines:
+        boot_stage = "degraded_var_hfs_fallback"
+    elif rc_failures or (handoff is not None and handoff["rc_fail"] > 0):
+        boot_stage = "failed_init_rc"
+    elif exec_launchd_seen or launchd_seen:
+        boot_stage = "launchd_running_clean"
+    elif init_started:
+        boot_stage = "init_started_before_launchd"
+    else:
+        boot_stage = "no_init_markers_observed"
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    ok_all = failed == 0
+
+    return {
+        "schema": SERIAL_SCHEMA,
+        "readonly": True,
+        "mode": "boot-init-lifecycle",
+        "require_init": require_init,
+        "ok": ok_all,
+        "verdict": "PASS" if ok_all else "FAIL",
+        "boot_b_intact": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "boot_stage": boot_stage,
+        "init_started": init_started,
+        "init_argv0": init_argv0,
+        "stage0_dsu_seen": stage0_dsu_seen,
+        "var_fs_mode": var_fs_mode,
+        "var_skel_ok": var_skel_ok,
+        "mg_cache_cleared": mg_cache_cleared,
+        "mg_cache_removed": mg_cache_removed,
+        "fast_boot_seen": fast_boot_seen,
+        "init_checks": init_checks,
+        "init_failures": init_failures,
+        "inject_ok": inject_ok,
+        "inject_near_cap_count": len(inject_near_cap_lines),
+        "vnodes": vnodes,
+        "phase_ms": phase_ms,
+        "handoff": handoff,
+        "rc_banner_seen": rc_banner_seen,
+        "exec_launchd_seen": exec_launchd_seen,
+        "umd_persona_setup_seen": umd_persona_setup_seen,
+        "umd_init_done_seen": umd_init_done_seen,
+        "launchd_seen": launchd_seen,
+        "var_store_hfs_standby_seen": var_store_hfs_standby_seen,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "failures": failures,
+        "safety_breaches": safety_breaches,
+        "errors": {
+            "truncation": truncation_events,
+            "inject": inject_errors,
+            "persona_dir": persona_dir_errors,
+            "carrier_dir": carrier_dir_errors,
+            "skel": skel_errors,
+            "rc": rc_failures,
+            "hfs_fallback_lines": var_hfs_fallback_lines,
+        },
+    }
+
+
 def analyze_shutdown_com6_log(
     raw_text: str,
     *,
     profile: str = "any",
     require_shutdown: bool = False,
+    require_init: bool = False,
 ) -> dict[str, Any]:
     """Analyze a COM6 serial log for `launchctl reboot -> _loader_return -> ufshc_v24_on_quiesce` zero-panic compliance."""
     if profile not in VALID_PROFILES:
@@ -767,6 +1144,16 @@ def analyze_shutdown_com6_log(
             code="SHUTDOWN_MODE_MISMATCH",
         )
 
+    boot_lifecycle = analyze_boot_lifecycle_com6(raw_text, require_init=require_init)
+    if require_init or not boot_lifecycle["ok"]:
+        for bc in boot_lifecycle["checks"]:
+            if not bc["ok"] or require_init:
+                checks.append({"name": f"boot:{bc['name']}", "ok": bc["ok"], "detail": bc["detail"]})
+        failures.extend(boot_lifecycle["failures"])
+        for sb in boot_lifecycle["safety_breaches"]:
+            if sb not in safety_breaches:
+                safety_breaches.append(sb)
+
     passed = sum(1 for c in checks if c["ok"])
     failed = len(checks) - passed
     ok_all = failed == 0
@@ -777,12 +1164,15 @@ def analyze_shutdown_com6_log(
         "mode": "serial-shutdown-quiesce",
         "profile": profile,
         "require_shutdown": must_have_shutdown,
+        "require_init": require_init,
         "ok": ok_all,
         "verdict": "PASS" if ok_all else "FAIL",
         "boot_b_intact": True,
         "lun5_touched": False,
         "zero_pii_ok": True,
         "shutdown_phase": shutdown_phase,
+        "boot_stage": boot_lifecycle["boot_stage"],
+        "boot_lifecycle": boot_lifecycle,
         "shutdown_observed": shutdown_observed,
         "quiesce_entered": quiesce_entered,
         "quiesce_done": quiesce_done,
@@ -1317,6 +1707,170 @@ def classify_ramoops_fault(raw_data: bytes | str) -> dict[str, Any]:
     }
 
 
+def analyze_joint_lifecycle_and_ramoops(
+    com6_text: str,
+    ramoops_raw: bytes | str,
+    *,
+    profile: str = "any",
+    require_shutdown: bool = False,
+    require_init: bool = False,
+) -> dict[str, Any]:
+    """Jointly cross-validate COM6 cold-boot/init/shutdown log AND binary/text RAMOOPS log."""
+    com6_res = analyze_shutdown_com6_log(
+        com6_text,
+        profile=profile,
+        require_shutdown=require_shutdown,
+        require_init=require_init,
+    )
+    boot_res = com6_res["boot_lifecycle"]
+    ram_res = classify_ramoops_fault(ramoops_raw)
+
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+    safety_breaches: list[str] = []
+
+    def rec(name: str, ok: bool, detail: str, code: str, safety: bool = False) -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail})
+        if not ok:
+            failures.append(f"{code}: {detail}")
+            if safety and code not in safety_breaches:
+                safety_breaches.append(code)
+
+    rec(
+        "com6_shutdown_quiesce_clean",
+        com6_res["ok"],
+        f"shutdown_phase={com6_res['shutdown_phase']} boot_stage={boot_res['boot_stage']} "
+        f"panics={com6_res['panics_count']}",
+        code="JOINT_COM6_FAIL",
+        safety=bool(com6_res["safety_breaches"]),
+    )
+    rec(
+        "com6_init_lifecycle_clean",
+        boot_res["ok"],
+        f"boot_stage={boot_res['boot_stage']} var_fs={boot_res['var_fs_mode']} "
+        f"init_fail={boot_res['init_failures']} launchd={boot_res['exec_launchd_seen'] or boot_res['launchd_seen']}",
+        code="JOINT_INIT_LIFECYCLE_FAIL",
+        safety=bool(boot_res["safety_breaches"]),
+    )
+    rec(
+        "ramoops_handoff_and_faults_clean",
+        ram_res["ok"],
+        f"fault_class={ram_res['fault_class']} dbgc={ram_res['dbgc_meta'].get('is_binary_dbgc')} "
+        f"wrapped={ram_res['dbgc_meta'].get('wrapped')}",
+        code="JOINT_RAMOOPS_FAIL",
+        safety=bool(ram_res["safety_breaches"]),
+    )
+
+    intent_mismatch = False
+    com6_qdone = com6_res["events"]["quiesce_done"]
+    ram_intent = int(ram_res.get("ios_return_intent", 0) or 0)
+    if com6_qdone and ram_intent in (1, 2):
+        com6_po = int(com6_qdone[-1]["poweroff"])
+        expected_intent = 1 if com6_po == 1 else 2
+        intent_mismatch = (ram_intent != expected_intent)
+        rec(
+            "cross_source_shutdown_intent_consistent",
+            not intent_mismatch,
+            f"com6_poweroff={com6_po} ramoops_intent={ram_intent} (expected={expected_intent})",
+            code="CROSS_SOURCE_INTENT_MISMATCH",
+            safety=True,
+        )
+
+    for sb in list(com6_res["safety_breaches"]) + list(ram_res["safety_breaches"]):
+        if sb not in safety_breaches:
+            safety_breaches.append(sb)
+    for f in com6_res["failures"]:
+        if f not in failures:
+            failures.append(f"COM6:{f}")
+    for f in ram_res["failures"]:
+        if f not in failures:
+            failures.append(f"RAMOOPS:{f}")
+
+    if intent_mismatch:
+        correlation_verdict = "intent_mismatch"
+    elif not com6_res["ok"] and not ram_res["ok"]:
+        correlation_verdict = "both_fault_correlated"
+    elif com6_res["ok"] and not ram_res["ok"]:
+        correlation_verdict = "ramoops_only_fault"
+    elif not com6_res["ok"] and ram_res["ok"]:
+        correlation_verdict = "com6_only_fault"
+    else:
+        correlation_verdict = "both_clean"
+
+    if com6_res["ufshc_quiesce_preempt_mutex_panic"] or ram_res["fault_class"] == "ufshc_quiesce_preempt_mutex_panic":
+        lifecycle_stage = "ufshc_quiesce_preempt_mutex_panic"
+    elif not ram_res["ok"]:
+        lifecycle_stage = f"ramoops_fault:{ram_res['fault_class']}"
+    elif not boot_res["ok"]:
+        lifecycle_stage = boot_res["boot_stage"]
+    elif not com6_res["ok"]:
+        lifecycle_stage = com6_res["shutdown_phase"]
+    elif intent_mismatch:
+        lifecycle_stage = "cross_source_intent_mismatch"
+    elif com6_res["shutdown_phase"] == "orderly_reboot_clean":
+        lifecycle_stage = "full_lifecycle_orderly_reboot_clean"
+    elif com6_res["shutdown_phase"] == "orderly_poweroff_clean":
+        lifecycle_stage = "full_lifecycle_orderly_poweroff_clean"
+    elif com6_res["shutdown_phase"] == "usb_or_host_return_clean":
+        lifecycle_stage = "full_lifecycle_usb_return_clean"
+    elif boot_res["boot_stage"] == "launchd_running_clean":
+        lifecycle_stage = "boot_to_launchd_running_clean"
+    else:
+        lifecycle_stage = com6_res["shutdown_phase"]
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    ok_all = failed == 0
+
+    return {
+        "schema": SERIAL_SCHEMA,
+        "readonly": True,
+        "mode": "joint-com6-ramoops-lifecycle",
+        "profile": profile,
+        "require_shutdown": require_shutdown,
+        "require_init": require_init,
+        "ok": ok_all,
+        "verdict": "PASS" if ok_all else "FAIL",
+        "boot_b_intact": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "correlation_verdict": correlation_verdict,
+        "lifecycle_stage": lifecycle_stage,
+        "shutdown_phase": com6_res["shutdown_phase"],
+        "boot_stage": boot_res["boot_stage"],
+        "ramoops_fault_class": ram_res["fault_class"],
+        "ufshc_quiesce_panic_detected": bool(
+            com6_res["ufshc_quiesce_panic_detected"]
+            or ram_res["fault_class"] in ("ufshc_quiesce_preempt_mutex_panic", "quiesce_panic_regression")
+        ),
+        "ufshc_quiesce_preempt_mutex_panic": bool(
+            com6_res["ufshc_quiesce_preempt_mutex_panic"]
+            or ram_res["fault_class"] == "ufshc_quiesce_preempt_mutex_panic"
+        ),
+        "first_panic": com6_res["first_panic"] or ram_res.get("first_panic"),
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "failures": failures,
+        "safety_breaches": safety_breaches,
+        "com6_boot": boot_res,
+        "com6_shutdown": {
+            "ok": com6_res["ok"],
+            "shutdown_phase": com6_res["shutdown_phase"],
+            "panics_count": com6_res["panics_count"],
+            "quiesce_done": com6_res["quiesce_done"],
+            "first_panic": com6_res["first_panic"],
+        },
+        "ramoops": {
+            "ok": ram_res["ok"],
+            "fault_class": ram_res["fault_class"],
+            "ios_return_intent": ram_intent,
+            "dbgc_meta": ram_res["dbgc_meta"],
+            "checkpoints_seen": ram_res["checkpoints_seen"],
+        },
+    }
+
+
 def run_offline_verify_all() -> dict[str, Any]:
     """Run complete self-contained offline CI suite (live readiness + shutdown COM6 + synthetic BOOT_B_SHA audit)."""
     profiles: dict[str, Any] = {}
@@ -1465,6 +2019,148 @@ def run_offline_verify_all() -> dict[str, Any]:
             checks_failed += 1
             failures.append(f"ramoops_negative_missed:{rname}:{rr['fault_class']}")
 
+    # 6. Wave 26 full cold-boot -> init -> UMD_INIT -> launchd -> shutdown & joint COM6+RAMOOPS fixtures
+    fixture_w17b_boot_com6 = (
+        "Darwin Kernel Version 12377.121.6: Mon Dec  7 00:22:59 CST 2026\n"
+        "=== stage0dsu: the system volume from the phone's storage (/dev/ufs_dsu) ===\n"
+        "=== init: process 1, started as /redwood/sbin/init ===\n"
+        "  var_fs=hfs: opt-in native HFSX+Journal /private/var requested\n"
+        "  var_fs=hfs: existing HFSX+Journal volume verified on /dev/rufs_var\n"
+        "[ ok ] mount native HFSX+Journal /dev/ufs_var on /private/var (var_fs=hfs)\n"
+        "[ ok ] verify persistent data volume skeleton\n"
+        "init: cleared MobileGestalt cache (1 removed)\n"
+        "init: fast boot (skipping bring-up self-tests; pass init_selftest=1 to run)\n"
+        "=== 11 checks, 0 failed ===\n"
+        "init: library insertion: /redwood/lib/libredwood26.dylib backboardd SpringBoard\n"
+        "init: up to 32768 vnodes\n"
+        "init: phase_ms total=142 mount=38 clean=24 skel=45 persona=12 binds=23 (clean_rm=8 clean_err=0 skel_err=0 persona_err=0 cb_err=0)\n"
+        "=== /redwood/etc/rc ===\n"
+        "$ /usr/libexec/usermanagerd --init\n"
+        "UMD_INIT: setup kernel personas\n"
+        "UMD_INIT: DONE EARLYBOOT SETUP\n"
+        "init: handoff rc_cmds=6 rc_fail=0 rc_ms=410 -> /sbin/launchd.ios\n"
+        "$ exec /sbin/launchd.ios\n"
+        "com.apple.xpc.launchd|2026-12-08 07:23:28.083612 <Notice>: boot-args = rd=md0 ufs=2\n"
+        "var_store[hfs-standby]: /private/var is native hfs; [6, 14 GiB) archive read-only & untouched\n"
+    )
+    joint_boot_ok = analyze_joint_lifecycle_and_ramoops(
+        fixture_w17b_boot_com6,
+        clean_ram_txt,
+        profile="any",
+        require_init=True,
+    )
+    profiles["joint-v58w17b-clean-boot-ramoops"] = {
+        "ok": joint_boot_ok["ok"],
+        "verdict": joint_boot_ok["verdict"],
+        "lifecycle_stage": joint_boot_ok["lifecycle_stage"],
+        "correlation_verdict": joint_boot_ok["correlation_verdict"],
+    }
+    if joint_boot_ok["ok"] and joint_boot_ok["correlation_verdict"] == "both_clean":
+        checks_passed += 1
+    else:
+        checks_failed += 1
+        failures.append(f"joint_boot_clean_failed:{joint_boot_ok['failures']}")
+
+    fixture_full_lifecycle_reboot = fixture_w17b_boot_com6 + (
+        "GenericARMPE: haltRestart(type=2, restart) at 42150 ms\n"
+        "nx789j: loader_return_for(poweroff=0, psci_po=1) entering quiesce\n"
+        "--- orderly restart requested by iOS ---\n"
+        "nx789j: loader_return_for: quiesce done, jumping to loader (poweroff=0)\n"
+    )
+    joint_full_ok = analyze_joint_lifecycle_and_ramoops(
+        fixture_full_lifecycle_reboot,
+        wrapped_ring,
+        profile="reboot-clean",
+        require_shutdown=True,
+        require_init=True,
+    )
+    profiles["joint-full-lifecycle-reboot-wrapped-dbgc"] = {
+        "ok": joint_full_ok["ok"],
+        "verdict": joint_full_ok["verdict"],
+        "lifecycle_stage": joint_full_ok["lifecycle_stage"],
+        "correlation_verdict": joint_full_ok["correlation_verdict"],
+    }
+    if (
+        joint_full_ok["ok"]
+        and joint_full_ok["lifecycle_stage"] == "full_lifecycle_orderly_reboot_clean"
+        and joint_full_ok["correlation_verdict"] == "both_clean"
+    ):
+        checks_passed += 1
+    else:
+        checks_failed += 1
+        failures.append(f"joint_full_lifecycle_failed:{joint_full_ok['failures']}")
+
+    for jname, jcom6, jram, jprof, jreq_sh, jreq_in, check_fn in (
+        (
+            "fault-init-check-failure",
+            fixture_w17b_boot_com6.replace("=== 11 checks, 0 failed ===", "=== 11 checks, 1 failed ==="),
+            clean_ram_txt,
+            "any",
+            False,
+            True,
+            lambda r: (not r["ok"]) and r["boot_stage"] == "failed_init_checks",
+        ),
+        (
+            "fault-init-persona-dir-error",
+            fixture_w17b_boot_com6 + "init: persona path /private/var/keybags exists but is not a directory\n",
+            clean_ram_txt,
+            "any",
+            False,
+            True,
+            lambda r: (not r["ok"]) and r["boot_stage"] == "failed_init_persona_dir",
+        ),
+        (
+            "fault-init-config-truncation",
+            fixture_w17b_boot_com6 + "init: /redwood/etc/inject.conf does not fit in 4095 bytes: the rest of it is not used\n",
+            clean_ram_txt,
+            "any",
+            False,
+            True,
+            lambda r: (not r["ok"]) and r["boot_stage"] == "failed_init_config_truncation",
+        ),
+        (
+            "fault-joint-v58w17-quiesce-panic",
+            fixture_w17b_boot_com6 + FIXTURE_FAULT_UFSHC_QUIESCE_PANIC_COM6,
+            clean_ram_txt,
+            "any",
+            False,
+            True,
+            lambda r: (not r["ok"]) and r["ufshc_quiesce_preempt_mutex_panic"] and r["correlation_verdict"] == "com6_only_fault",
+        ),
+        (
+            "fault-joint-ramoops-only-panic",
+            fixture_w17b_boot_com6,
+            b"UEFI EXCEPTION type=0 elr=a1001234 esr=96000004 far=0\n",
+            "any",
+            False,
+            True,
+            lambda r: (not r["ok"]) and r["correlation_verdict"] == "ramoops_only_fault",
+        ),
+        (
+            "fault-joint-intent-mismatch",
+            fixture_w17b_boot_com6 + FIXTURE_CLEAN_POWEROFF_COM6,
+            wrapped_ring,
+            "poweroff-clean",
+            True,
+            True,
+            lambda r: (not r["ok"]) and r["correlation_verdict"] == "intent_mismatch",
+        ),
+    ):
+        jr = analyze_joint_lifecycle_and_ramoops(
+            jcom6,
+            jram,
+            profile=jprof,
+            require_shutdown=jreq_sh,
+            require_init=jreq_in,
+        )
+        caught = bool(check_fn(jr))
+        negative_guards[jname] = "CAUGHT" if caught else f"MISSED({jr['correlation_verdict']}/{jr['lifecycle_stage']})"
+        if caught:
+            checks_passed += 1
+        else:
+            checks_failed += 1
+            failures.append(f"joint_negative_missed:{jname}:{jr['correlation_verdict']}")
+
     ok_all = checks_failed == 0
     return {
         "schema": VERIFY_SCHEMA,
@@ -1502,6 +2198,12 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"(preempt_mutex={report.get('ufshc_quiesce_preempt_mutex_panic')}, panics={report.get('panics_count')}, "
             f"nested={report.get('nested_panics_count')})",
             f"- **First Root-Cause Panic**: `{report.get('first_panic') or 'none'}`",
+        ])
+    if "correlation_verdict" in report:
+        lines.extend([
+            f"- **Joint Correlation**: `{report.get('correlation_verdict')}` "
+            f"(lifecycle=`{report.get('lifecycle_stage')}`, boot=`{report.get('boot_stage')}`, "
+            f"ramoops=`{report.get('ramoops_fault_class')}`)",
         ])
     if report.get("failures"):
         lines.extend(["", "## Failures"])
@@ -1541,10 +2243,16 @@ def render_html_report(report: dict[str, Any]) -> str:
 
     phase_html = ""
     if "shutdown_phase" in report:
+        extra_joint = ""
+        if "correlation_verdict" in report:
+            extra_joint = (
+                f" | <strong>Correlation:</strong> <code>{esc(str(report.get('correlation_verdict')))}</code>"
+                f" | <strong>Lifecycle:</strong> <code>{esc(str(report.get('lifecycle_stage')))}</code>"
+            )
         phase_html = (
             f"<p><strong>Shutdown Phase:</strong> <code>{esc(str(report.get('shutdown_phase')))}</code> | "
             f"<strong>ufshc_v24_on_quiesce Panic:</strong> <code>{esc(str(report.get('ufshc_quiesce_panic_detected')))}</code> | "
-            f"<strong>First Panic:</strong> <code>{esc(str(report.get('first_panic') or 'none'))}</code></p>"
+            f"<strong>First Panic:</strong> <code>{esc(str(report.get('first_panic') or 'none'))}</code>{extra_joint}</p>"
         )
 
     return (
@@ -1601,6 +2309,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--require-shutdown",
         action="store_true",
         help="Require orderly shutdown/reboot & quiesce_done markers to be present in COM6 log",
+    )
+    ap.add_argument(
+        "--require-init",
+        action="store_true",
+        help="Require PID-1 init -> /private/var mount -> launchd handoff markers in COM6 / joint mode",
     )
     ap.add_argument("--com7", metavar="PORT", help="Strictly read-only live COM7 UFS/quiesce readiness probe")
     ap.add_argument(
@@ -1659,6 +2372,23 @@ def main(argv: list[str] | None = None) -> int:
             )
     elif args.audit_repo_boot_b:
         report = audit_repo_boot_b_baseline(args.repo_root.resolve())
+    elif (args.serial_log is not None or args.serial_log_stdin) and args.ramoops_log is not None:
+        com6_txt = (
+            args.serial_log.read_text(encoding="utf-8", errors="replace")
+            if args.serial_log is not None
+            else sys.stdin.read()
+        )
+        ram_bytes = args.ramoops_log.read_bytes()
+        report = analyze_joint_lifecycle_and_ramoops(
+            com6_txt,
+            ram_bytes,
+            profile=args.profile,
+            require_shutdown=args.require_shutdown,
+            require_init=args.require_init,
+        )
+        if args.serial_log is not None:
+            report["serial_log"] = str(args.serial_log)
+        report["ramoops_log"] = str(args.ramoops_log)
     elif args.ramoops_log is not None:
         report = classify_ramoops_fault(args.ramoops_log.read_bytes())
         report["ramoops_log"] = str(args.ramoops_log)
@@ -1668,6 +2398,7 @@ def main(argv: list[str] | None = None) -> int:
             txt,
             profile=args.profile,
             require_shutdown=args.require_shutdown,
+            require_init=args.require_init,
         )
         report["serial_log"] = str(args.serial_log)
     elif args.serial_log_stdin:
@@ -1675,6 +2406,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdin.read(),
             profile=args.profile,
             require_shutdown=args.require_shutdown,
+            require_init=args.require_init,
         )
     elif args.com7:
         snap = query_com7_readonly(args.com7, hot_py=args.hot_py.resolve(), timeout_s=args.timeout)

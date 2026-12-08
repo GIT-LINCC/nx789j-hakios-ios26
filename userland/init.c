@@ -181,6 +181,234 @@ is_var_store_argv0(const char *arg0)
 }
 /* HFS_INIT_LOGIC_END */
 
+/* INIT_EARLY_LOGIC_START */
+#define INIT_TIMEVAL_DELTA_MAX_MS 600000L
+
+static int
+init_path_join(char *dst, size_t dst_sz, const char *a, const char *b, const char *c)
+{
+	size_t la, lb, lc;
+
+	if (dst == NULL || dst_sz == 0) {
+		return 0;
+	}
+	if (a == NULL || b == NULL || c == NULL) {
+		dst[0] = 0;
+		return 0;
+	}
+	la = strlen(a);
+	lb = strlen(b);
+	lc = strlen(c);
+	if (la >= dst_sz || lb >= dst_sz - la || lc >= dst_sz - la - lb) {
+		dst[0] = 0;
+		return 0;
+	}
+	if (la > 0) {
+		memcpy(dst, a, la);
+	}
+	if (lb > 0) {
+		memcpy(dst + la, b, lb);
+	}
+	memcpy(dst + la + lb, c, lc + 1);
+	return 1;
+}
+
+static uint64_t
+init_parse_u64_clamped(const char *text, int radix, uint64_t max_val, int *ok_out)
+{
+	uint64_t val = 0;
+	int any = 0;
+	int overflow = 0;
+
+	if (ok_out != NULL) {
+		*ok_out = 0;
+	}
+	if (text == NULL || (radix != 8 && radix != 10)) {
+		return 0;
+	}
+	for (const char *p = text; *p >= '0' && *p < '0' + radix; p++) {
+		uint64_t d = (uint64_t)(*p - '0');
+
+		any = 1;
+		if (!overflow) {
+			if (val > (UINT64_MAX - d) / (uint64_t)radix) {
+				overflow = 1;
+				val = max_val;
+			} else {
+				val = val * (uint64_t)radix + d;
+				if (val > max_val) {
+					overflow = 1;
+					val = max_val;
+				}
+			}
+		}
+	}
+	if (ok_out != NULL) {
+		*ok_out = (any && !overflow) ? 1 : 0;
+	}
+	return any ? val : 0;
+}
+
+static long
+init_timeval_delta_ms(int64_t start_sec, int32_t start_usec, int64_t end_sec, int32_t end_usec)
+{
+	uint64_t ds_u;
+	int64_t du, total_us;
+
+	if (start_usec < 0 || start_usec >= 1000000 || end_usec < 0 || end_usec >= 1000000) {
+		return 0;
+	}
+	if (end_sec < start_sec) {
+		return 0;
+	}
+	ds_u = (uint64_t)end_sec - (uint64_t)start_sec;
+	if (ds_u > (uint64_t)(INIT_TIMEVAL_DELTA_MAX_MS / 1000L) + 1ULL) {
+		return 0;
+	}
+	du = (int64_t)end_usec - (int64_t)start_usec;
+	total_us = (int64_t)ds_u * 1000000LL + du;
+	if (total_us <= 0) {
+		return 0;
+	}
+	if (total_us > (int64_t)INIT_TIMEVAL_DELTA_MAX_MS * 1000LL) {
+		return 0;
+	}
+	return (long)(total_us / 1000LL);
+}
+
+static int
+init_validate_var_pack_relpath(const char *path, size_t expected_len)
+{
+	size_t i;
+
+	if (path == NULL || expected_len == 0) {
+		return 0;
+	}
+	if (strlen(path) != expected_len) {
+		return 0;
+	}
+	if (path[0] == '/' || path[expected_len - 1] == '/') {
+		return 0;
+	}
+	for (i = 0; i < expected_len; i++) {
+		if (path[i] == '.' && i + 1 < expected_len && path[i + 1] == '.') {
+			return 0;
+		}
+		if (path[i] == '/' && i + 1 < expected_len && path[i + 1] == '/') {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int
+init_normalize_inject_conf(char *buf, size_t len, size_t *out_len)
+{
+	size_t r = 0, w = 0;
+
+	if (out_len != NULL) {
+		*out_len = 0;
+	}
+	if (buf == NULL) {
+		return 0;
+	}
+	while (r < len) {
+		size_t ls, le, end;
+
+		while (r < len && (buf[r] == '\n' || buf[r] == '\r')) {
+			r++;
+		}
+		if (r >= len) {
+			break;
+		}
+		ls = r;
+		while (r < len && buf[r] != '\n') {
+			r++;
+		}
+		le = r;
+		while (ls < le && (buf[ls] == ' ' || buf[ls] == '\t' || buf[ls] == '\r')) {
+			ls++;
+		}
+		end = le;
+		while (end > ls && (buf[end - 1] == ' ' || buf[end - 1] == '\t' || buf[end - 1] == '\r')) {
+			end--;
+		}
+		if (ls >= end || buf[ls] == '#') {
+			continue;
+		}
+		if (w > 0) {
+			buf[w++] = ';';
+		}
+		for (size_t i = ls; i < end; i++) {
+			if (buf[i] != '\r') {
+				buf[w++] = buf[i];
+			}
+		}
+	}
+	buf[w] = 0;
+	if (out_len != NULL) {
+		*out_len = w;
+	}
+	return w > 0 ? 1 : 0;
+}
+/* INIT_EARLY_LOGIC_END */
+
+struct init_boot_metrics {
+	long mount_ms;
+	long clean_ms;
+	long skel_ms;
+	long persona_ms;
+	long binds_ms;
+	long rc_ms;
+	int  clean_rm;
+	int  clean_err;
+	int  skel_err;
+	int  persona_err;
+	int  cb_err;
+	int  rc_cmds;
+	int  rc_fail;
+	int  in_rc;
+	struct timeval rc_t0;
+};
+
+static struct init_boot_metrics boot_metrics;
+
+static long
+elapsed_ms_since(const struct timeval *t0)
+{
+	struct timeval now = { 0, 0 };
+
+	if (t0 == NULL || gettimeofday(&now, NULL) != 0) {
+		return 0;
+	}
+	return init_timeval_delta_ms((int64_t)t0->tv_sec, (int32_t)t0->tv_usec,
+	    (int64_t)now.tv_sec, (int32_t)now.tv_usec);
+}
+
+static int
+write_all(int fd, const void *buf, size_t len)
+{
+	const char *p = (const char *)buf;
+	size_t done = 0;
+
+	if (fd < 0 || (len > 0 && buf == NULL)) {
+		return 0;
+	}
+	while (done < len) {
+		ssize_t n = write(fd, p + done, len - done);
+
+		if (n > 0) {
+			done += (size_t)n;
+			continue;
+		}
+		if (n < 0 && errno == 4 /* EINTR */) {
+			continue;
+		}
+		return 0;
+	}
+	return 1;
+}
+
 static int checks, failures;
 static int var_hfs_active;
 
@@ -193,8 +421,10 @@ in_image(const char *path)
 {
 	static char buf[256];
 
-	strcpy(buf, base);
-	strcpy(buf + strlen(buf), path);
+	if (!init_path_join(buf, sizeof(buf), base, path, "")) {
+		printf("init: WARNING in_image path overflow (%s + %s)\n",
+		    base ? base : "", path ? path : "");
+	}
 	return buf;
 }
 
@@ -322,15 +552,17 @@ hot_link_dir_entries(const char *src_dir, const char *dst_dir, const char *skip_
 		ssize_t off = 0;
 		while (off < n) {
 			struct dirent *de = (struct dirent *)(void *)(dbuf + off);
-			if (de->d_reclen == 0) break;
+			if (de->d_reclen == 0 || off + de->d_reclen > n) break;
 			off += de->d_reclen;
 			if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
 				continue;
 			if (skip_name && strcmp(de->d_name, skip_name) == 0)
 				continue;
 			char s_path[512], d_path[512];
-			strcpy(s_path, join(src_dir, "/", de->d_name));
-			strcpy(d_path, join(dst_dir, "/", de->d_name));
+			if (!init_path_join(s_path, sizeof(s_path), src_dir, "/", de->d_name) ||
+			    !init_path_join(d_path, sizeof(d_path), dst_dir, "/", de->d_name)) {
+				continue;
+			}
 			(void)symlink(s_path, d_path);
 		}
 	}
@@ -346,8 +578,15 @@ hot_copy_small(const char *src_path, const char *dst_path, int mode)
 	int wfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC, mode);
 	if (wfd >= 0) {
 		ssize_t n;
+		int ok = 1;
 		while ((n = read(rfd, buf, sizeof(buf))) > 0) {
-			(void)write(wfd, buf, (size_t)n);
+			if (!write_all(wfd, buf, (size_t)n)) {
+				ok = 0;
+				break;
+			}
+		}
+		if (!ok || n < 0) {
+			printf("init: hot_copy_small %s -> %s failed: %s\n", src_path, dst_path, strerror(errno));
 		}
 		(void)chmod(dst_path, mode);
 		close(wfd);
@@ -355,14 +594,21 @@ hot_copy_small(const char *src_path, const char *dst_path, int mode)
 	close(rfd);
 }
 
-static void
-rw_rm_rf(const char *path, int depth)
+static int
+rw_rm_rf_counted(const char *path, int depth, int *removed_out)
 {
 	struct stat st;
-	if (depth > 6 || lstat(path, &st) != 0)
-		return;
+	int errs = 0;
+
+	if (depth > 10) {
+		printf("init: rw_rm_rf depth limit exceeded at %s\n", path);
+		return 1;
+	}
+	if (lstat(path, &st) != 0) {
+		return (errno == 2 /* ENOENT */) ? 0 : 1;
+	}
 	if ((st.st_mode & S_IFMT) == S_IFDIR) {
-		char dbuf[4096];
+		char dbuf[2048];
 		off_t pos = 0;
 		int dfd = open(path, O_RDONLY | O_DIRECTORY, 0);
 		ssize_t n;
@@ -371,27 +617,46 @@ rw_rm_rf(const char *path, int depth)
 				ssize_t off = 0;
 				while (off < n) {
 					struct dirent *de = (struct dirent *)(void *)(dbuf + off);
-					if (de->d_reclen == 0) break;
+					char child[512];
+
+					if (de->d_reclen == 0 || off + de->d_reclen > n) break;
 					off += de->d_reclen;
 					if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
 						continue;
-					size_t plen = strlen(path);
-					size_t nlen = strlen(de->d_name);
-					char child[512];
-					if (plen + 1 + nlen >= sizeof(child))
+					if (!init_path_join(child, sizeof(child), path, "/", de->d_name)) {
+						errs++;
 						continue;
-					memcpy(child, path, plen);
-					child[plen] = '/';
-					memcpy(child + plen + 1, de->d_name, nlen + 1);
-					rw_rm_rf(child, depth + 1);
+					}
+					errs += rw_rm_rf_counted(child, depth + 1, removed_out);
 				}
 			}
 			close(dfd);
+		} else if (errno != 2 /* ENOENT */) {
+			errs++;
 		}
-		(void)rmdir(path);
+		if (rmdir(path) == 0) {
+			if (removed_out != NULL) {
+				(*removed_out)++;
+			}
+		} else if (errno != 2 /* ENOENT */) {
+			errs++;
+		}
 	} else {
-		(void)unlink(path);
+		if (unlink(path) == 0) {
+			if (removed_out != NULL) {
+				(*removed_out)++;
+			}
+		} else if (errno != 2 /* ENOENT */) {
+			errs++;
+		}
 	}
+	return errs;
+}
+
+static void
+rw_rm_rf(const char *path, int depth)
+{
+	(void)rw_rm_rf_counted(path, depth, NULL);
 }
 
 static void
@@ -448,7 +713,9 @@ sync_gpu_build_icon_cache(void)
 	(void)mkdir("/private/var/db", 0755);
 	int wfd = open("/private/var/db/redwood-gpu-build.id", O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (wfd >= 0) {
-		(void)write(wfd, cur_id, (size_t)clen);
+		if (!write_all(wfd, cur_id, (size_t)clen)) {
+			printf("init: failed to persist redwood-gpu-build.id: %s\n", strerror(errno));
+		}
 		(void)chmod("/private/var/db/redwood-gpu-build.id", 0644);
 		close(wfd);
 	}
@@ -470,15 +737,17 @@ mount_redwood_hot_overlay(void)
 				ssize_t off = 0;
 				while (off < n) {
 					struct dirent *de = (struct dirent *)(void *)(dbuf + off);
-					if (de->d_reclen == 0) break;
+					if (de->d_reclen == 0 || off + de->d_reclen > n) break;
 					off += de->d_reclen;
 					if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
 						continue;
 					if (strcmp(de->d_name, "lib") == 0 || strcmp(de->d_name, "bin") == 0)
 						continue;
 					char s_path[512], d_path[512];
-					strcpy(s_path, join("/private/preboot/redwood/", de->d_name, ""));
-					strcpy(d_path, join("/redwood/", de->d_name, ""));
+					if (!init_path_join(s_path, sizeof(s_path), "/private/preboot/redwood/", de->d_name, "") ||
+					    !init_path_join(d_path, sizeof(d_path), "/redwood/", de->d_name, "")) {
+						continue;
+					}
 					(void)symlink(s_path, d_path);
 				}
 			}
@@ -499,28 +768,40 @@ mount_redwood_hot_overlay(void)
 static void
 mount_cryptex(const char *name, const char *container, const char *flashdev)
 {
-	char at[64], spec[128], what[200];
+	char at[64], spec[128], what[200], tmp[200];
 	int err;
 
-	strcpy(at, join("/private/preboot/Cryptexes/", name, ""));
-	strcpy(spec, join("/dev/md0", container, ""));
+	if (!init_path_join(at, sizeof(at), "/private/preboot/Cryptexes/", name, "") ||
+	    !init_path_join(spec, sizeof(spec), "/dev/md0", container, "")) {
+		check(0, "cryptex path overflow");
+		return;
+	}
 	if (mount("apfs", at, MNT_RDONLY, (void *)spec) != 0) {
 		err = errno;
 		if (err != EINVAL) {
 			printf("  the %s cryptex from %s: %s\n", name, spec, strerror(err));
 		}
-		strcpy(spec, join(flashdev, container, ""));
+		if (!init_path_join(spec, sizeof(spec), flashdev, container, "")) {
+			check(0, "cryptex flashdev path overflow");
+			return;
+		}
 		if (mount("apfs", at, MNT_RDONLY, (void *)spec) != 0) {
 			printf("  the %s cryptex from %s: %s\n", name, spec, strerror(errno));
-			strcpy(what, join("the ", name, " cryptex: in neither md0 nor the flash"));
+			if (!init_path_join(what, sizeof(what), "the ", name, " cryptex: in neither md0 nor the flash")) {
+				check(0, "cryptex missing");
+				return;
+			}
 			check(0, what);
 			return;
 		}
 	}
-	strcpy(what, join("the ", name, " cryptex ("));
-	strcpy(what, join(what, spec, ") on "));
-	strcpy(what, join(what, at, ""));
-	check(1, what);
+	if (init_path_join(tmp, sizeof(tmp), "the ", name, " cryptex (") &&
+	    init_path_join(what, sizeof(what), tmp, spec, ") on ") &&
+	    init_path_join(tmp, sizeof(tmp), what, at, "")) {
+		check(1, tmp);
+	} else {
+		check(1, "cryptex mounted");
+	}
 }
 
 static void
@@ -534,7 +815,10 @@ flash_root(const char *dev)
 	int fd, ok, apps = 0, bound = 0;
 
 	printf("\n-- the iOS root volume on /dev/%s as the root --\n", dev);
-	strcpy(devpath, join("/dev/", dev, ""));
+	if (!init_path_join(devpath, sizeof(devpath), "/dev/", dev, "")) {
+		check(0, "root_apfs device name too long");
+		return;
+	}
 	ok = mount("apfs", "/flash", MNT_RDONLY, devpath) == 0;
 	if (!ok) {
 		printf("  mount %s: %s\n", devpath, strerror(errno));
@@ -580,7 +864,7 @@ flash_root(const char *dev)
 			struct dirent *de = (struct dirent *)(void *)p;
 			size_t len = de->d_namlen;
 
-			if (de->d_reclen == 0) {
+			if (de->d_reclen == 0 || p + de->d_reclen > buf + n) {
 				break;
 			}
 			p += de->d_reclen;
@@ -591,9 +875,9 @@ flash_root(const char *dev)
 			name[len] = 0;
 			apps++;
 			/* another name for it in /Applications, on the same volume: no mount point to skip */
-			strcpy(to, join("/flash/Applications/", name, "="));
-			strcpy(from, join(to, "/flash/private/var/staged_system_apps/", name));
-			if (synthetic_dir(from)) {
+			if (init_path_join(to, sizeof(to), "/flash/Applications/", name, "=") &&
+			    init_path_join(from, sizeof(from), to, "/flash/private/var/staged_system_apps/", name) &&
+			    synthetic_dir(from)) {
 				bound++;
 			}
 		}
@@ -698,16 +982,19 @@ list_tree(const char *path, int depth)
 			struct dirent *de = (struct dirent *)(buf + at);
 			char full[256], mode[12], target[128];
 			struct stat st;
+			size_t plen = strlen(path);
+			const char *sep = (plen > 0 && path[plen - 1] == '/') ? "" : "/";
 
+			if (de->d_reclen == 0 || at + de->d_reclen > n) {
+				break;
+			}
 			at += de->d_reclen;
 			if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
 				continue;
 			}
-			strcpy(full, path);
-			if (full[strlen(full) - 1] != '/') {
-				strcpy(full + strlen(full), "/");
+			if (!init_path_join(full, sizeof(full), path, sep, de->d_name)) {
+				continue;
 			}
-			strcpy(full + strlen(full), de->d_name);
 			if (lstat(full, &st) != 0) {
 				printf("  %s: %s\n", full, strerror(errno));
 				close(fd);
@@ -914,12 +1201,7 @@ split_tabs(char *line, char **fields, int max)
 static long
 parse_number(const char *text, int radix)
 {
-	long value = 0;
-
-	for (; *text >= '0' && *text < '0' + radix; text++) {
-		value = value * radix + (*text - '0');
-	}
-	return value;
+	return (long)init_parse_u64_clamped(text, radix, 0x7fffffffULL, NULL);
 }
 
 /*
@@ -941,7 +1223,10 @@ copy_file(const char *from, const char *to, int mode, int uid, int gid)
 	if (out >= 0) {
 		ok = 1;
 		while ((n = read(in, buf, sizeof(buf))) > 0) {
-			ok = ok && write(out, buf, (size_t)n) == n;
+			if (!write_all(out, buf, (size_t)n)) {
+				ok = 0;
+				break;
+			}
 		}
 		close(out);
 		ok = ok && n == 0 && chmod(to, mode) == 0 && chown(to, uid, gid) == 0;
@@ -1004,21 +1289,12 @@ var_pack(void)
 			break;
 		}
 		path[head[0]] = 0;
-		if (path[0] == '/' || strlen(path) != head[0]) {
+		if (!init_validate_var_pack_relpath(path, (size_t)head[0])) {
 			break;
 		}
-		{
-			char *d = path;
-
-			while ((d = strchr(d, '.')) != NULL && d[1] != '.') {
-				d++;
-			}
-			if (d != NULL) {
-				break;          /* ".." anywhere */
-			}
+		if (!init_path_join(full, sizeof(full), "/private/var/", path, "")) {
+			break;
 		}
-		strcpy(full, "/private/var/");
-		strcpy(full + strlen(full), path);
 		for (char *slash = full + 13; (slash = strchr(slash, '/')) != NULL; slash++) {
 			*slash = 0;
 			if (mkdir(full, 0755) == 0) {
@@ -1035,7 +1311,7 @@ var_pack(void)
 				ok = -1;
 				break;
 			}
-			if (out >= 0 && write(out, buf, want) != (ssize_t)want) {
+			if (out >= 0 && ok > 0 && !write_all(out, buf, want)) {
 				ok = 0;
 			}
 			left -= want;
@@ -1048,8 +1324,10 @@ var_pack(void)
 		if (ok < 0) {
 			break;
 		}
-		files += ok;
-		bytes += size;
+		if (ok > 0) {
+			files++;
+			bytes += size;
+		}
 	}
 	close(fd);
 	printf("  var.pack: %u of %u files, %llu KB\n", files, count, bytes / 1024);
@@ -1083,18 +1361,20 @@ own_tree(const char *path, int uid)
 		return ok;
 	}
 	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
-		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
-			const char *name = ((struct dirent *)(buf + at))->d_name;
+		for (ssize_t at = 0; at < n;) {
+			struct dirent *de = (struct dirent *)(void *)(buf + at);
+			const char *name = de->d_name;
 
+			if (de->d_reclen == 0 || at + de->d_reclen > n) {
+				break;
+			}
+			at += de->d_reclen;
 			if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
 				continue;
 			}
-			if (strlen(path) + strlen(name) + 2 > sizeof(child)) {
+			if (!init_path_join(child, sizeof(child), path, "/", name)) {
 				continue;
 			}
-			strcpy(child, path);
-			strcpy(child + strlen(child), "/");
-			strcpy(child + strlen(child), name);
 			ok = own_tree(child, uid) && ok;
 		}
 	}
@@ -1137,23 +1417,23 @@ copy_tree(const char *from, const char *to, int *files)
 		return 0;
 	}
 	while (ok && (n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
-		for (ssize_t at = 0; ok && at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
-			const char *name = ((struct dirent *)(buf + at))->d_name;
+		for (ssize_t at = 0; ok && at < n;) {
+			struct dirent *de = (struct dirent *)(void *)(buf + at);
+			const char *name = de->d_name;
 
+			if (de->d_reclen == 0 || at + de->d_reclen > n) {
+				break;
+			}
+			at += de->d_reclen;
 			if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
 				continue;
 			}
-			if (strlen(from) + strlen(name) + 2 > sizeof(f) || strlen(to) + strlen(name) + 2 > sizeof(t)) {
+			if (!init_path_join(f, sizeof(f), from, "/", name) ||
+			    !init_path_join(t, sizeof(t), to, "/", name)) {
 				printf("  %s/%s: the path is too long\n", from, name);
 				ok = 0;
 				break;
 			}
-			strcpy(f, from);
-			strcpy(f + strlen(f), "/");
-			strcpy(f + strlen(f), name);
-			strcpy(t, to);
-			strcpy(t + strlen(t), "/");
-			strcpy(t + strlen(t), name);
 			if (lstat(f, &st) != 0) {
 				ok = 0;
 			} else if ((st.st_mode & S_IFMT) == S_IFDIR) {
@@ -1202,24 +1482,24 @@ graft_tree(const char *from, const char *to, int top, int *made, int *linked)
 		return 0;
 	}
 	while (ok && (n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
-		for (ssize_t at = 0; ok && at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
-			const char *name = ((struct dirent *)(buf + at))->d_name;
+		for (ssize_t at = 0; ok && at < n;) {
+			struct dirent *de = (struct dirent *)(void *)(buf + at);
+			const char *name = de->d_name;
 			int copy_it = 0;
 
+			if (de->d_reclen == 0 || at + de->d_reclen > n) {
+				break;
+			}
+			at += de->d_reclen;
 			if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
 				continue;
 			}
-			if (strlen(from) + strlen(name) + 2 > sizeof(f) || strlen(to) + strlen(name) + 2 > sizeof(t)) {
+			if (!init_path_join(f, sizeof(f), from, "/", name) ||
+			    !init_path_join(t, sizeof(t), to, "/", name)) {
 				printf("  %s/%s: the path is too long\n", from, name);
 				ok = 0;
 				break;
 			}
-			strcpy(f, from);
-			strcpy(f + strlen(f), "/");
-			strcpy(f + strlen(f), name);
-			strcpy(t, to);
-			strcpy(t + strlen(t), "/");
-			strcpy(t + strlen(t), name);
 			for (unsigned i = 0; top && i < sizeof(graft_copy) / sizeof(graft_copy[0]); i++) {
 				copy_it = copy_it || strcmp(name, graft_copy[i]) == 0;
 			}
@@ -1263,16 +1543,35 @@ graft_tree(const char *from, const char *to, int top, int *made, int *linked)
 static ssize_t
 read_whole(const char *path, char *buf, size_t size)
 {
-	int fd = open(path, O_RDONLY, 0);
+	int fd;
 	size_t got = 0;
-	ssize_t n;
+	ssize_t n = 0;
 	char over;
 
+	if (path == NULL || buf == NULL || size == 0) {
+		return -1;
+	}
+	buf[0] = 0;
+	fd = open(path, O_RDONLY, 0);
 	if (fd < 0) {
 		return -1;
 	}
-	while (got < size - 1 && (n = read(fd, buf + got, size - 1 - got)) > 0) {
-		got += (size_t)n;
+	while (got < size - 1) {
+		n = read(fd, buf + got, size - 1 - got);
+		if (n > 0) {
+			got += (size_t)n;
+			continue;
+		}
+		if (n < 0 && errno == 4 /* EINTR */) {
+			continue;
+		}
+		break;
+	}
+	if (n < 0) {
+		printf("init: read %s failed: %s\n", path, strerror(errno));
+		close(fd);
+		buf[got] = 0;
+		return -1;
 	}
 	/* one byte left to read means the buffer ended, not the file */
 	if (got == size - 1 && read(fd, &over, 1) > 0) {
@@ -1317,7 +1616,7 @@ run_tool(char *const argv[])
 }
 
 static void
-clean_dir_contents(const char *dir)
+clean_dir_contents_counted(const char *dir, int *removed_out, int *err_out)
 {
 	char dbuf[4096];
 	off_t pos = 0;
@@ -1325,16 +1624,19 @@ clean_dir_contents(const char *dir)
 	ssize_t n;
 
 	if (dfd < 0) {
+		if (errno != 2 /* ENOENT */ && err_out != NULL) {
+			(*err_out)++;
+		}
 		return;
 	}
 	while ((n = getdirentries(dfd, dbuf, sizeof(dbuf), &pos)) > 0) {
 		ssize_t off = 0;
 		while (off < n) {
 			struct dirent *de = (struct dirent *)(void *)(dbuf + off);
-			size_t dlen, nlen;
 			char child[512];
+			int rerrs;
 
-			if (de->d_reclen == 0) {
+			if (de->d_reclen == 0 || off + de->d_reclen > n) {
 				break;
 			}
 			off += de->d_reclen;
@@ -1342,18 +1644,25 @@ clean_dir_contents(const char *dir)
 			    (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) {
 				continue;
 			}
-			dlen = strlen(dir);
-			nlen = strlen(de->d_name);
-			if (dlen + 1 + nlen >= sizeof(child)) {
+			if (!init_path_join(child, sizeof(child), dir, "/", de->d_name)) {
+				if (err_out != NULL) {
+					(*err_out)++;
+				}
 				continue;
 			}
-			memcpy(child, dir, dlen);
-			child[dlen] = '/';
-			memcpy(child + dlen + 1, de->d_name, nlen + 1);
-			rw_rm_rf(child, 0);
+			rerrs = rw_rm_rf_counted(child, 0, removed_out);
+			if (rerrs > 0 && err_out != NULL) {
+				*err_out += rerrs;
+			}
 		}
 	}
 	close(dfd);
+}
+
+static void
+clean_dir_contents(const char *dir)
+{
+	clean_dir_contents_counted(dir, NULL, NULL);
 }
 
 static int
@@ -1558,8 +1867,10 @@ mount_writable(void)
 	int hfs_fresh = 0, hfs_first_boot = 0;
 	const char *jb;
 	struct stat st;
+	struct timeval t_phase = { 0, 0 };
 
 	printf("\n-- writable filesystem --\n");
+	(void)gettimeofday(&t_phase, NULL);
 	var_hfs_active = var_fs_hfs_try_mount(&hfs_fresh);
 	if (var_hfs_active) {
 		ok = 1;
@@ -1572,14 +1883,26 @@ mount_writable(void)
 		}
 		check(ok, "mount a memory filesystem on /private/var");
 	}
+	boot_metrics.mount_ms = elapsed_ms_since(&t_phase);
 
 	if (var_hfs_active && !hfs_first_boot) {
+		ssize_t skel_len;
+
 		printf("  var_fs=hfs: persistent volume already migrated; cleaning transient dirs and verifying base dirs\n");
+		(void)gettimeofday(&t_phase, NULL);
 		for (unsigned i = 0; i < sizeof(hfs_transient_dirs) / sizeof(hfs_transient_dirs[0]); i++) {
-			clean_dir_contents(hfs_transient_dirs[i]);
+			clean_dir_contents_counted(hfs_transient_dirs[i], &boot_metrics.clean_rm, &boot_metrics.clean_err);
 		}
+		boot_metrics.clean_ms = elapsed_ms_since(&t_phase);
+
 		/* Ensure required base skeleton directories exist without clobbering user data */
-		read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
+		(void)gettimeofday(&t_phase, NULL);
+		skel_len = read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
+		if (skel_len < 0) {
+			printf("  var.skel: missing or unreadable: %s\n", strerror(errno));
+			boot_metrics.skel_err++;
+			ok = 0;
+		}
 		for (char *line = skeleton; ok && *line;) {
 			char *end = strchr(line, '\n'), *f[6];
 			int count;
@@ -1594,11 +1917,19 @@ mount_writable(void)
 				if (mkdir(f[4], mode) == 0) {
 					(void)chmod(f[4], mode);
 					(void)chown(f[4], (int)parse_number(f[2], 10), (int)parse_number(f[3], 10));
+					made++;
+				} else if (errno == EEXIST) {
+					made++;
+				} else {
+					printf("  var.skel persistent %s: %s\n", f[4], strerror(errno));
+					boot_metrics.skel_err++;
 				}
-				made++;
 			} else if (count == 3 && f[0][0] == 'l') {
 				if (lstat(f[2], &st) != 0) {
-					(void)symlink(f[1], f[2]);
+					if (symlink(f[1], f[2]) != 0 && errno != EEXIST) {
+						printf("  var.skel symlink %s: %s\n", f[2], strerror(errno));
+						boot_metrics.skel_err++;
+					}
 				}
 			}
 			if (!end) {
@@ -1612,13 +1943,25 @@ mount_writable(void)
 				if (fd >= 0) {
 					(void)chown(markers[i], 272, 272);
 					close(fd);
+				} else {
+					printf("  var.skel marker %s: %s\n", markers[i], strerror(errno));
+					boot_metrics.skel_err++;
 				}
 			}
 		}
-		check(ok && made > 50, "verify persistent data volume skeleton");
+		boot_metrics.skel_ms = elapsed_ms_since(&t_phase);
+		check(ok && made > 50 && boot_metrics.skel_err == 0, "verify persistent data volume skeleton");
 	} else {
+		ssize_t skel_len;
+
+		(void)gettimeofday(&t_phase, NULL);
 		/* the directories of the data volume, as listed in the template that ships with iOS (ios165/mkvarskel.py) */
-		read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
+		skel_len = read_whole(in_image("/etc/var.skel"), skeleton, sizeof(skeleton));
+		if (skel_len < 0) {
+			printf("  var.skel: missing or unreadable: %s\n", strerror(errno));
+			boot_metrics.skel_err++;
+			ok = 0;
+		}
 		for (char *line = skeleton; ok && *line;) {
 			char *end = strchr(line, '\n'), *f[6];
 			int count;
@@ -1636,15 +1979,17 @@ mount_writable(void)
 				    chown(f[4], (int)parse_number(f[2], 10), (int)parse_number(f[3], 10)) == 0;
 				if (!ok) {
 					printf("  %s: %s\n", f[4], strerror(errno));
+					boot_metrics.skel_err++;
 				}
 				made++;
 			} else if (count == 3 && f[0][0] == 'l') {
-				symlink(f[1], f[2]);
+				(void)symlink(f[1], f[2]);
 			} else if (count == 6 && f[0][0] == 'f') {
 				/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image */
 				if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
 				    (int)parse_number(f[3], 10))) {
 					printf("  %s: %s\n", f[4], strerror(errno));
+					boot_metrics.skel_err++;
 				}
 				files++;
 			}
@@ -1660,19 +2005,27 @@ mount_writable(void)
 		for (unsigned i = 0; ok && i < sizeof(markers) / sizeof(markers[0]); i++) {
 			fd = open(markers[i], O_WRONLY | O_CREAT, 0644);
 			ok = fd >= 0 && chown(markers[i], 272, 272) == 0;
-			close(fd);
+			if (!ok) {
+				printf("  marker %s: %s\n", markers[i], strerror(errno));
+				boot_metrics.skel_err++;
+			}
+			if (fd >= 0) {
+				close(fd);
+			}
 		}
 		printf("  %d directories, %d files\n", made, files);
 		check(ok && made > 50, "create the directories of the data volume");
 		if (ok) {
 			var_pack();
 		}
+		boot_metrics.skel_ms = elapsed_ms_since(&t_phase);
 	}
 
 	/*
 	 * Ensure CommCenterMobileHelper BundleSymlink target directories exist with mobile:mobile
 	 * (501:501) ownership on both fresh and persistent HFS /private/var boots; BundleSymlink
-	 * invokes remove()+symlink() without mkdir().
+	 * invokes remove()+symlink() without mkdir(). Avoid redundant chmod/chown metadata journal
+	 * writes when directories already exist with expected mode and ownership.
 	 */
 	{
 		static const char *const cb_dirs[] = {
@@ -1685,9 +2038,26 @@ mount_writable(void)
 			"/private/var/mobile/Library/CountryBundles/BundleLinks",
 		};
 		for (unsigned i = 0; i < sizeof(cb_dirs) / sizeof(cb_dirs[0]); i++) {
-			if (mkdir(cb_dirs[i], 0755) == 0 || errno == EEXIST) {
-				(void)chmod(cb_dirs[i], 0755);
-				(void)chown(cb_dirs[i], 501, 501);
+			if (mkdir(cb_dirs[i], 0755) == 0) {
+				if (chmod(cb_dirs[i], 0755) != 0 || chown(cb_dirs[i], 501, 501) != 0) {
+					printf("  init: carrier bundle dir setup %s: %s\n", cb_dirs[i], strerror(errno));
+					boot_metrics.cb_err++;
+				}
+			} else if (errno == EEXIST) {
+				if (stat(cb_dirs[i], &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
+					printf("  init: carrier bundle path %s is not a directory\n", cb_dirs[i]);
+					boot_metrics.cb_err++;
+				} else {
+					if ((st.st_mode & 07777) != 0755 && chmod(cb_dirs[i], 0755) != 0) {
+						boot_metrics.cb_err++;
+					}
+					if ((st.st_uid != 501 || st.st_gid != 501) && chown(cb_dirs[i], 501, 501) != 0) {
+						boot_metrics.cb_err++;
+					}
+				}
+			} else {
+				printf("  init: carrier bundle dir %s: %s\n", cb_dirs[i], strerror(errno));
+				boot_metrics.cb_err++;
 			}
 		}
 	}
@@ -1707,7 +2077,7 @@ mount_writable(void)
 			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
 			    "<plist version=\"1.0\">\n<dict>\n\t<key>UserInterfaceStyleMode</key>\n\t<integer>2</integer>\n</dict>\n</plist>\n";
 			int pfd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-			int good = pfd >= 0 && write(pfd, plist, sizeof(plist) - 1) == (long)(sizeof(plist) - 1) && chown(path, 501, 501) == 0;
+			int good = pfd >= 0 && write_all(pfd, plist, sizeof(plist) - 1) && chown(path, 501, 501) == 0;
 
 			if (pfd >= 0) {
 				close(pfd);
@@ -1735,7 +2105,7 @@ mount_writable(void)
 			    "\t<key>EnableScanCore</key>\n\t<false/>\n"
 			    "</dict>\n</plist>\n";
 			int pfd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-			int good = pfd >= 0 && write(pfd, plist, sizeof(plist) - 1) == (long)(sizeof(plist) - 1) && chown(path, 501, 501) == 0;
+			int good = pfd >= 0 && write_all(pfd, plist, sizeof(plist) - 1) && chown(path, 501, 501) == 0;
 
 			if (pfd >= 0) {
 				close(pfd);
@@ -1752,12 +2122,11 @@ mount_writable(void)
 	{
 		const char *e = boot_arg("epoch");
 		struct timeval tv = { 0, 0 };
+		int epoch_ok = 0;
+		uint64_t parsed = init_parse_u64_clamped(e, 10, 4102444800ULL, &epoch_ok);
 
-		for (; e && *e >= '0' && *e <= '9'; e++) {
-			tv.tv_sec = tv.tv_sec * 10 + (*e - '0');
-		}
-
-		if (tv.tv_sec > 1600000000) {
+		if (epoch_ok && parsed > 1600000000ULL) {
+			tv.tv_sec = (long)parsed;
 			printf("  wall clock set to %ld: %s\n", (long)tv.tv_sec, settimeofday(&tv, NULL) == 0 ? "ok" : strerror(errno));
 		}
 	}
@@ -1885,6 +2254,9 @@ mount_writable(void)
 					    vs_path);
 					rc = run_tool(load_argv);
 					printf("  var_fs=hfs: var_store load exited %d\n", rc);
+					if (rc != 0) {
+						printf("  var_fs=hfs: WARNING: var_store load failed (rc=%d)\n", rc);
+					}
 				} else {
 					printf("  var_fs=hfs: WARNING: var_store binary not found (%s); skipping migration\n",
 					    cand);
@@ -1894,9 +2266,14 @@ mount_writable(void)
 			fd = open(hfs_migrated_marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 			if (fd >= 0) {
 				static const char stamp[] = "hfsx-s2-t118\n";
-				(void)write(fd, stamp, sizeof(stamp) - 1);
-				(void)fsync(fd);
+				if (!write_all(fd, stamp, sizeof(stamp) - 1) || fsync(fd) != 0) {
+					printf("  var_fs=hfs: WARNING: failed to persist %s: %s\n",
+					    hfs_migrated_marker, strerror(errno));
+				}
 				close(fd);
+			} else {
+				printf("  var_fs=hfs: WARNING: open(%s) failed: %s\n",
+				    hfs_migrated_marker, strerror(errno));
 			}
 			mini_sync();
 		}
@@ -2001,25 +2378,38 @@ persona_should_unlink_stub_kb(int persona_exists, int persona_is_reg, int64_t pe
 	return (persona_size > 0 && persona_size <= PERSONA_STUB_KB_MAX_BYTES) ? 1 : 0;
 }
 
-static void
+static int
 persona_mkdir_p(const char *prefix, const char *rel)
 {
 	char path[256];
+	struct stat st;
 	size_t lp = prefix != NULL ? strlen(prefix) : 0;
 	size_t lr = strlen(rel);
 
 	if (lp + lr >= sizeof(path)) {
-		return;
+		printf("init: persona dir path overflow (%s)\n", rel);
+		return -1;
 	}
 	if (lp > 0) {
 		memcpy(path, prefix, lp);
 	}
 	memcpy(path + lp, rel, lr + 1);
-	(void)mkdir(path, 0755);
+	if (mkdir(path, 0755) == 0) {
+		return 0;
+	}
+	if (errno == EEXIST) {
+		if (stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR) {
+			return 0;
+		}
+		printf("init: persona path %s exists but is not a directory\n", path);
+		return -1;
+	}
+	printf("init: persona dir %s: %s\n", path, strerror(errno));
+	return -1;
 }
 
 static int
-ensure_persona_dirs_at(const char *prefix)
+ensure_persona_dirs_checked(const char *prefix, int *dir_errors_out)
 {
 	static const char *const dirs[] = {
 		"/private/var/keybags",
@@ -2043,13 +2433,20 @@ ensure_persona_dirs_at(const char *prefix)
 	int p_ok;
 	int u_ok;
 	int unlinked = 0;
+	int dir_errs = 0;
 
 	if (lp > 0) {
-		persona_mkdir_p(prefix, "/private");
-		persona_mkdir_p(prefix, "/private/var");
+		if (persona_mkdir_p(prefix, "/private") != 0) {
+			dir_errs++;
+		}
+		if (persona_mkdir_p(prefix, "/private/var") != 0) {
+			dir_errs++;
+		}
 	}
 	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
-		persona_mkdir_p(prefix, dirs[i]);
+		if (persona_mkdir_p(prefix, dirs[i]) != 0) {
+			dir_errs++;
+		}
 	}
 	if (lp + strlen(p_rel) < sizeof(p_kb) && lp + strlen(u_rel) < sizeof(u_kb)) {
 		if (lp > 0) {
@@ -2067,18 +2464,32 @@ ensure_persona_dirs_at(const char *prefix)
 				unlinked = 1;
 				printf("init: removed stub persona.kb (%lld B, no usersession.kb)\n",
 				    (long long)st_p.st_size);
+			} else {
+				printf("init: persona stub unlink %s: %s\n", p_kb, strerror(errno));
+				dir_errs++;
 			}
 		}
+	} else {
+		dir_errs++;
+	}
+	if (dir_errors_out != NULL) {
+		*dir_errors_out = dir_errs;
 	}
 	return unlinked;
 }
 
+static int
+ensure_persona_dirs_at(const char *prefix)
+{
+	return ensure_persona_dirs_checked(prefix, NULL);
+}
+/* PERSONA_INIT_LOGIC_END */
+
 static void
 ensure_persona_dirs(void)
 {
-	(void)ensure_persona_dirs_at("");
+	(void)ensure_persona_dirs_checked("", &boot_metrics.persona_err);
 }
-/* PERSONA_INIT_LOGIC_END */
 
 static int
 count_entries(const char *path)
@@ -2092,9 +2503,14 @@ count_entries(const char *path)
 		return -1;
 	}
 	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
-		for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
-			const char *name = ((struct dirent *)(buf + at))->d_name;
+		for (ssize_t at = 0; at < n;) {
+			struct dirent *de = (struct dirent *)(void *)(buf + at);
+			const char *name = de->d_name;
 
+			if (de->d_reclen == 0 || at + de->d_reclen > n) {
+				break;
+			}
+			at += de->d_reclen;
 			count += strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
 		}
 	}
@@ -2273,12 +2689,9 @@ run_command(char *line)
 
 	/* "sleep seconds": nothing for that long, without starting a program (a list's pause during a boot) */
 	if (strcmp(argv[0], "sleep") == 0 && argc > 1) {
-		int seconds = 0;
+		uint64_t seconds = init_parse_u64_clamped(argv[1], 10, 3600ULL, NULL);
 
-		for (const char *d = argv[1]; *d >= '0' && *d <= '9'; d++) {
-			seconds = seconds * 10 + (*d - '0');
-		}
-		for (int left = seconds * 5; left > 0; left--) {
+		for (uint64_t left = seconds * 5ULL; left > 0; left--) {
 			usleep(200000);
 		}
 		return;
@@ -2304,11 +2717,22 @@ run_command(char *line)
 		if (flash_root_mode && strcmp(argv[1], "/sbin/launchd.ios") == 0) {
 			argv[1] = "/sbin/launchd";      /* the root is iOS's own volume: its launchd is that */
 		}
+		if (boot_metrics.in_rc) {
+			boot_metrics.rc_ms = elapsed_ms_since(&boot_metrics.rc_t0);
+			printf("init: handoff rc_cmds=%d rc_fail=%d rc_ms=%ld -> %s\n",
+			    boot_metrics.rc_cmds, boot_metrics.rc_fail, boot_metrics.rc_ms, argv[1]);
+		}
 		execve(argv[1], argv + 1, envp);
 		printf("%s: %s\n", argv[1], strerror(errno));
+		if (boot_metrics.in_rc) {
+			boot_metrics.rc_fail++;
+		}
 		return;
 	}
 
+	if (boot_metrics.in_rc) {
+		boot_metrics.rc_cmds++;
+	}
 	pid = fork();
 	if (pid == 0) {
 		if (append_to != NULL) {
@@ -2329,10 +2753,19 @@ run_command(char *line)
 	}
 	if (pid < 0 || wait4(pid, &status, 0, NULL) != pid) {
 		printf("[could not run: %s]\n", strerror(errno));
+		if (boot_metrics.in_rc) {
+			boot_metrics.rc_fail++;
+		}
 	} else if (!WIFEXITED(status)) {
 		printf("[killed by signal %d]\n", WTERMSIG(status));
+		if (boot_metrics.in_rc) {
+			boot_metrics.rc_fail++;
+		}
 	} else if (WEXITSTATUS(status) != 0) {
 		printf("[exit status %d]\n", WEXITSTATUS(status));
+		if (boot_metrics.in_rc) {
+			boot_metrics.rc_fail++;
+		}
 	}
 }
 
@@ -2352,6 +2785,8 @@ run_rc(const char *path)
 	}
 
 	printf("\n=== %s ===\n", path);
+	boot_metrics.in_rc = 1;
+	(void)gettimeofday(&boot_metrics.rc_t0, NULL);
 	for (char *line = script; *line;) {
 		char *end = strchr(line, '\n');
 
@@ -2366,6 +2801,7 @@ run_rc(const char *path)
 		}
 		line = end + 1;
 	}
+	boot_metrics.in_rc = 0;
 }
 
 static void
@@ -2435,24 +2871,18 @@ configure_inject(void)
 	 */
 	char conf[4096];
 	long n = (long)read_whole(in_image("/etc/inject.conf"), conf, sizeof(conf));
+	size_t norm_len = 0;
 
 	if (n < 0) {
 		return;
 	}
-	while (n > 0 && (conf[n - 1] == '\n' || conf[n - 1] == ' ')) {
-		n--;
+	if (n >= (long)(sizeof(conf) - 256)) {
+		printf("init: WARNING inject.conf near %zu B cap (%ld B)\n", sizeof(conf) - 1, n);
 	}
-	if (n <= 0) {
+	if (!init_normalize_inject_conf(conf, (size_t)n, &norm_len)) {
 		return;
 	}
-	conf[n] = 0;
-	/* one "LIBRARY NAME..." per line in the file; the kernel wants them separated by ";" */
-	for (long i = 0; i < n; i++) {
-		if (conf[i] == '\n') {
-			conf[i] = ';';
-		}
-	}
-	if (sysctlbyname("kern.exec_inject", NULL, NULL, conf, (size_t)n + 1) == 0) {
+	if (sysctlbyname("kern.exec_inject", NULL, NULL, conf, norm_len + 1) == 0) {
 		printf("init: library insertion: %s\n", conf);
 	} else {
 		printf("init: kern.exec_inject: error %d\n", errno);
@@ -2495,13 +2925,16 @@ init_selftest_enabled(const char *arg)
 int
 main(int argc, char **argv, char **envp)
 {
+	struct timeval t_phase = { 0, 0 };
 	int fd = open("/dev/console", O_RDWR, 0);
 
-	dup2(fd, 0);
-	dup2(fd, 1);
-	dup2(fd, 2);
-	if (fd > 2) {
-		close(fd);
+	if (fd >= 0) {
+		dup2(fd, 0);
+		dup2(fd, 1);
+		dup2(fd, 2);
+		if (fd > 2) {
+			close(fd);
+		}
 	}
 
 	(void)envp;
@@ -2541,9 +2974,11 @@ main(int argc, char **argv, char **envp)
 	show_system();
 	mount_writable();
 	restore_var();
+	(void)gettimeofday(&t_phase, NULL);
 	ensure_persona_dirs();
 	clear_mobilegestalt_cache();
 	sync_gpu_build_icon_cache();
+	boot_metrics.persona_ms = elapsed_ms_since(&t_phase);
 	if (init_selftest_enabled(boot_arg("init_selftest"))) {
 		test_files();
 		test_writable();
@@ -2607,6 +3042,7 @@ main(int argc, char **argv, char **envp)
 		struct stat fw_st;
 		size_t i;
 
+		(void)gettimeofday(&t_phase, NULL);
 		for (i = 0; i < sizeof(fw_binds) / sizeof(fw_binds[0]); i++) {
 			const char *from = in_image(fw_binds[i].rel);
 			if (stat(from, &fw_st) == 0) {
@@ -2653,6 +3089,7 @@ main(int argc, char **argv, char **envp)
 			}
 			check(ok, vt_union_binds[i].rel);
 		}
+		boot_metrics.binds_ms = elapsed_ms_since(&t_phase);
 	}
 
 	printf("\n=== %d checks, %d failed ===\n", checks, failures);
@@ -2660,6 +3097,17 @@ main(int argc, char **argv, char **envp)
 	chmod("/dev/console", 0666);
 	configure_inject();
 	configure_vnodes();
+	{
+		long total_ms = boot_metrics.mount_ms + boot_metrics.clean_ms +
+		    boot_metrics.skel_ms + boot_metrics.persona_ms + boot_metrics.binds_ms;
+
+		printf("init: phase_ms total=%ld mount=%ld clean=%ld skel=%ld persona=%ld binds=%ld "
+		    "(clean_rm=%d clean_err=%d skel_err=%d persona_err=%d cb_err=%d)\n",
+		    total_ms, boot_metrics.mount_ms, boot_metrics.clean_ms,
+		    boot_metrics.skel_ms, boot_metrics.persona_ms, boot_metrics.binds_ms,
+		    boot_metrics.clean_rm, boot_metrics.clean_err, boot_metrics.skel_err,
+		    boot_metrics.persona_err, boot_metrics.cb_err);
+	}
 	run_rc(in_image("/etc/rc"));
 	printf("\n=== init: done ===\n");
 	reboot(RB_HALT);
