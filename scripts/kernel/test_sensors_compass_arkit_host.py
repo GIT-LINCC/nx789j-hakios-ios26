@@ -191,6 +191,7 @@ def gate1_static_and_lf() -> None:
         "rw_sensors_prox_to_hid_mask",
         "rw_sensors_slot_desired_hz",
         "rw_sensors_mono_ts",
+        "rw_sensors_fusion_dt_s",
         "rw_sensors_burst_should_catchup",
         "rw_sensors_normalize_interval_us",
         "g_imu_rearm_hint",
@@ -381,6 +382,32 @@ int main(void) {
         assert(st == 5000ULL && nx == 5006ULL && drop == 0u);
         assert(rw_sensors_batch_window_fresh(5006ULL, 5046ULL, 5000ULL, 128u, 32u, &drop, &st, &nx) == 32u);
         assert(st == 5006ULL && nx == 5038ULL && drop == 0u);
+
+        /* Wave 15: Continuous-clock sleep bridging + online mag hard/soft-iron calibrator dual-compiler check */
+        struct rw_qtimer_sync qsc;
+        uint64_t cg_last = 0ULL;
+        const uint64_t sleep_ticks = 600ULL * 19200000ULL;
+        rw_qtimer_sync_init(&qsc);
+        uint64_t t_pre = rw_qtimer_sync_map_cont(&qsc, q0, q0 + off + 9600ULL, q0 + off + 9600ULL, &cg_last);
+        uint64_t q_after = q0 + sleep_ticks + dt_208;
+        uint64_t c_after = q_after + off + 9600ULL;
+        uint64_t t_post = rw_qtimer_sync_map_cont(&qsc, q_after, c_after, c_after - sleep_ticks, &cg_last);
+        assert(t_post > t_pre && qsc.resync_count == 0u && qsc.sleep_bridge_count == 1u);
+
+        struct rw_mag_cal mcal;
+        int32_t mox = 0, moy = 0, moz = 0, macc = 0;
+        static const int32_t kC8[8] = { 45000, 31820, 0, -31820, -45000, -31820, 0, 31820 };
+        static const int32_t kS8[8] = { 0, 31820, 45000, 31820, 0, -31820, -45000, -31820 };
+        rw_mag_cal_init(&mcal);
+        for (int r = 0; r < 4; r++) {
+            for (int i = 0; i < 8; i++) {
+                assert(rw_mag_cal_update(&mcal, -20500 + (kC8[i] * 130) / 100,
+                    32900 + (kS8[i] * 80) / 100, 168700, &mox, &moy, &moz, &macc));
+            }
+        }
+        assert(mcal.level == 2u && moz >= -5000 && moz <= 5000);
+        assert(!rw_mag_cal_update(&mcal, 480000, 0, 168700, &mox, &moy, &moz, &macc));
+        assert(mcal.spike_rejects == 1u && mcal.env_resets == 0u);
     }
 
     /* 5. 50,000-step deterministic xorshift64 strict ASan+UBSan Fuzz on kernel rate/escalation/dark/mount/orient/PB */
@@ -853,16 +880,20 @@ int main(void) {
             b_rot.has_accel = false;
             for (uint32_t s = 0u; s < 208u; s++) {
                 uint64_t ts = rw_sensors_mono_ts(qbase + (uint64_t)s * dt_208, 0ULL, &slot_ts);
-                float dt_s = 1.0f / 208.0f;
-                if (b_rot.last_ts_abs != 0ULL && ts > b_rot.last_ts_abs) {
-                    uint64_t dns = ((ts - b_rot.last_ts_abs) * 625ULL) / 12ULL;
-                    dt_s = (float)dns * 1e-9f;
-                }
+                float dt_s = rw_sensors_fusion_dt_s(b_rot.last_ts_abs, ts, 208u, 625u, 12u);
                 b_rot.last_ts_abs = ts;
                 rw_fusion6_step_gyro(&b_rot, 1571, 0, 0, dt_s, &b_rep);
             }
             rw_fusion6_gravity(b_rep.qx, b_rep.qy, b_rep.qz, b_rep.qw, &bgx, &bgy, &bgz);
             assert(fabsf(bgx) < 0.02f && fabsf(bgy - (-1.0f)) < 0.02f && fabsf(bgz) < 0.02f);
+
+            /* Wave 15: Sleep/resume >100 ms gap falls back to nominal 1/hz instead of integrating 50 ms jump */
+            float dt_gap = rw_sensors_fusion_dt_s(1000000000ULL, 1000000000ULL + 5ULL * 19200000ULL, 200u, 625u, 12u);
+            assert(fabsf(dt_gap - 0.005f) < 1e-6f);
+            float dt_ok = rw_sensors_fusion_dt_s(1000000000ULL, 1000000000ULL + 92308ULL, 208u, 625u, 12u);
+            assert(fabsf(dt_ok - 0.0048077f) < 1e-5f);
+            assert(fabsf(rw_sensors_fusion_dt_s(1000ULL, 1000ULL, 100u, 625u, 12u) - 0.01f) < 1e-6f);
+            assert(fabsf(rw_sensors_fusion_dt_s(1000ULL, 2000ULL, 100u, 625u, 0u) - 0.01f) < 1e-6f);
         }
     }
 

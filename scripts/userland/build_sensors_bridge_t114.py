@@ -623,6 +623,26 @@ rw_sensors_mono_ts(uint64_t sample_ts, uint64_t fallback_ts, uint64_t *last_ts)
 	return ts;
 }
 
+/*
+ * Wave 15: Sleep/gap-safe 6-DoF fusion dt_s calculator.
+ * For normal 50..200 Hz IMU spacing (0 < dns <= 100 ms), uses exact mach_timebase_info delta;
+ * across panel-off / deep-sleep resume gaps (> 100 ms) or non-monotonic jumps, falls back to
+ * nominal 1/hz step so the first post-wake quaternion frame never integrates a stale 50 ms jump.
+ */
+static inline float
+rw_sensors_fusion_dt_s(uint64_t prev_ts, uint64_t ts, uint32_t hz, uint32_t numer, uint32_t denom)
+{
+	float nom = (hz > 0u) ? (1.0f / (float)hz) : 0.01f;
+	if (prev_ts == 0ULL || ts <= prev_ts || denom == 0u || (ts - prev_ts) >= (1ULL << 40)) {
+		return nom;
+	}
+	uint64_t dns = ((ts - prev_ts) * (uint64_t)numer) / (uint64_t)denom;
+	if (dns == 0ULL || dns > 100000000ULL) {
+		return nom;
+	}
+	return (float)dns * 1e-9f;
+}
+
 static inline bool
 rw_sensors_burst_should_catchup(bool any_full, uint32_t *catchup_cnt)
 {
@@ -1454,12 +1474,8 @@ rw_imu_pump_thread(void *arg)
 				if (i == RW_VHID_SLOT_GYRO && want_hz[RW_VHID_SLOT_FUSION] != 0u &&
 				    svcs[RW_VHID_SLOT_FUSION] != NULL && g_hid_api.ev_vendor != NULL) {
 					struct rw_spu_fusion_report_v3 rep;
-					float dt_s = 1.0f / (float)active_hz[RW_VHID_SLOT_GYRO];
-					if (fusion.last_ts_abs != 0ULL && ts > fusion.last_ts_abs &&
-					    (ts - fusion.last_ts_abs) < (1ULL << 40)) {
-						uint64_t dns = ((ts - fusion.last_ts_abs) * tb.numer) / tb.denom;
-						dt_s = (float)dns * 1e-9f;
-					}
+					float dt_s = rw_sensors_fusion_dt_s(fusion.last_ts_abs, ts,
+					    active_hz[RW_VHID_SLOT_GYRO], tb.numer, tb.denom);
 					fusion.last_ts_abs = ts;
 					rw_fusion6_step_gyro(&fusion, s->v0, s->v1, s->v2, dt_s, &rep);
 					rw_dispatch_hid(svcs[RW_VHID_SLOT_FUSION],

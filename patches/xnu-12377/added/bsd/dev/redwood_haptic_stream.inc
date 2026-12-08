@@ -32,6 +32,7 @@
 
 #define HAPTIC_STREAM_CYCLE_US          5333u           /* iOS CoreAudio actuator I/O cycle (~256 frames @ 48 kHz) */
 #define HAPTIC_STREAM_IDLE_US           (3u * HAPTIC_STREAM_CYCLE_US)
+#define HAPTIC_STREAM_TAP_GAP_SAMPLES   216u            /* 4.5 ms @ 48 kHz quiet gap splits rapid taps (>> 44 Hz zero-crossing) */
 
 struct haptic_period_item {
 	uint32_t burst_id;                              /* monotonically increasing per burst */
@@ -70,6 +71,7 @@ struct haptic_stream {
 	uint32_t win_first_cross, win_last_cross;       /* Wave-13 sliding 6-period carrier window */
 	uint32_t win_crosses;
 	uint32_t drive_us;                              /* burst's drive period (updated every 6 periods) */
+	uint16_t quiet_samples;                         /* consecutive <=thresh samples inside active transient */
 	int8_t   sign;                                  /* last voiced sample sign (-1, 0, +1) */
 
 	/* Cumulative telemetry */
@@ -79,6 +81,7 @@ struct haptic_stream {
 	uint32_t last_carrier_hz;
 	uint32_t periods_emitted;
 	uint32_t periods_dropped;
+	uint32_t stale_tails_skipped;                   /* Wave-15 superseded TAP decay tails fast-forwarded for fresh tap */
 	uint32_t off_res_periods;
 	uint32_t low_noise_drops;
 	uint32_t bursts_seen;
@@ -107,6 +110,7 @@ haptic_stream_flush(struct haptic_stream *s)
 	s->peak = 0;
 	s->step = 0;
 	s->step_before = 0;
+	s->quiet_samples = 0;
 	s->last = 0;
 }
 
@@ -170,6 +174,71 @@ haptic_stream_tap_waveform(uint32_t strength, bool is_sm8750, unsigned loaded_wa
 	return 1u;
 }
 
+/*
+ * Wave-15 exact AW86927 RAM tap completion horizon (waveform duration + ~0.7 ms brake margin).
+ * Enables single-shot standby wakeup instead of 4 ms I2C polling during rapid typing bursts.
+ */
+static inline uint32_t
+haptic_stream_tap_duration_us(unsigned wav, bool is_sm8750)
+{
+	if (!is_sm8750) {
+		return 16000u;
+	}
+	if (wav == 3u) {
+		return 11000u;                          /* wav 3 = 10.3 ms micro-tick */
+	}
+	if (wav == 2u) {
+		return 12000u;                          /* wav 2 = 11.4 ms crisp click */
+	}
+	return 16000u;                                  /* wav 1 = 15.3 ms resonant tap */
+}
+
+/*
+ * Wave-15 O(1) bounded lookahead for rapid typing (15..25+ taps/s):
+ * Returns true if a newer burst_id is already queued behind any trailing transient periods
+ * of active_burst_id. Never scans beyond HAPTIC_STREAM_TRANSIENT + 1 slots.
+ */
+static inline bool
+haptic_stream_has_newer_burst(const struct haptic_stream *s, uint32_t active_burst_id)
+{
+	uint32_t q = haptic_stream_queued(s);
+	uint32_t lim = q < (HAPTIC_STREAM_TRANSIENT + 1u) ? q : (HAPTIC_STREAM_TRANSIENT + 1u);
+
+	for (uint32_t i = 0; i < lim; i++) {
+		if (s->ring[(s->tail + i) % HAPTIC_STREAM_RING].burst_id != active_burst_id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Wave-15 zero-tap-drop stale tail fast-forward:
+ * While in TAP state, if a fresher tap (burst_id != active_burst_id) is already queued behind
+ * trailing transient decay periods (age < HAPTIC_STREAM_TRANSIENT) of the already-fired tap,
+ * skip only those superseded trailing periods so the next keystroke fires with zero tail lag
+ * and zero ring backlog (never skips any new burst_id and never skips LOOP age >= 6).
+ */
+static inline uint32_t
+haptic_stream_skip_stale_tap_tail(struct haptic_stream *s, uint32_t active_burst_id)
+{
+	uint32_t skipped = 0;
+
+	if (s == NULL || !haptic_stream_has_newer_burst(s, active_burst_id)) {
+		return 0u;
+	}
+	while (haptic_stream_queued(s) > 0u) {
+		const struct haptic_period_item *it = &s->ring[s->tail % HAPTIC_STREAM_RING];
+		if (it->burst_id != active_burst_id || it->age >= HAPTIC_STREAM_TRANSIENT) {
+			break;
+		}
+		s->tail++;
+		skipped++;
+	}
+	s->stale_tails_skipped += skipped;
+	return skipped;
+}
+
 static void
 haptic_stream_begin(struct haptic_stream *s, char src)
 {
@@ -191,6 +260,7 @@ haptic_stream_begin(struct haptic_stream *s, char src)
 	s->win_last_cross = 0;
 	s->win_crosses = 0;
 	s->drive_us = s->lra_period_us;
+	s->quiet_samples = 0;
 	s->sign = 0;
 	s->bursts_seen++;
 }
@@ -329,6 +399,7 @@ haptic_stream_end(struct haptic_stream *s, uint32_t thresh)
 	s->peak = 0;
 	s->step = 0;
 	s->step_before = 0;
+	s->quiet_samples = 0;
 	s->last = 0;
 }
 
@@ -357,6 +428,26 @@ haptic_stream_push_pcm(struct haptic_stream *s, const int16_t *pcm, uint32_t cou
 				continue;
 			}
 			haptic_stream_begin(s, 'I');
+		}
+		if (mag <= thresh) {
+			if (s->quiet_samples < 0xffffu) {
+				s->quiet_samples++;
+			}
+			if (s->age < HAPTIC_STREAM_TRANSIENT &&
+			    s->quiet_samples >= HAPTIC_STREAM_TAP_GAP_SAMPLES) {
+				if (s->peak > thresh) {
+					haptic_stream_emit_period(s);
+				}
+				s->burst = false;
+				s->elapsed = 0;
+				s->peak = 0;
+				s->step = 0;
+				s->step_before = 0;
+				s->quiet_samples = 0;
+				continue;
+			}
+		} else {
+			s->quiet_samples = 0;
 		}
 		if (mag > cross_thresh) {
 			int8_t sign = x < 0 ? -1 : 1;
@@ -401,7 +492,7 @@ haptic_stream_push_pcm(struct haptic_stream *s, const int16_t *pcm, uint32_t cou
 		}
 	}
 	s->last_chunk_peak = chunk_peak;
-	if (chunk_peak > 0 && chunk_peak <= thresh) {
+	if (chunk_peak > 0 && chunk_peak <= thresh && s->head == start_head && !s->burst) {
 		s->low_noise_drops++;
 	}
 	return s->head != start_head;

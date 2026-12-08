@@ -158,6 +158,7 @@ def parse_sensor_stats(raw_text: str) -> Dict[str, Any]:
         "mag_norm_ut": None,
         "mag_xy_ut": None,
         "mag_horiz_ut": None,
+        "mag_cal": None,
         "gyro_mrad": None,
         "gyro_acc": None,
         "gyro_refs": 0,
@@ -166,6 +167,7 @@ def parse_sensor_stats(raw_text: str) -> Dict[str, Any]:
         "prox_refs": 0,
         "prox_wake_dark": 0,
         "qtsync": None,
+        "qtsync_sleep_bridges": 0,
         "rpc": {},
     }
     if not out["raw_present"]:
@@ -276,6 +278,18 @@ def parse_sensor_stats(raw_text: str) -> Dict[str, Any]:
             "resync": int(mqt.group(2)),
             "clamp": int(mqt.group(3)),
             "fallback": int(mqt.group(4)),
+        }
+    mqtsb = re.search(r"\bqtsb=(\d+)\b", clean)
+    if mqtsb:
+        out["qtsync_sleep_bridges"] = int(mqtsb.group(1))
+
+    mmcal = re.search(r"mcal=\(lv=(\d+),sp=(\d+),rst=(\d+),sc=(-?\d+)/(-?\d+)/(-?\d+)\)", clean)
+    if mmcal:
+        out["mag_cal"] = {
+            "level": int(mmcal.group(1)),
+            "spike_rejects": int(mmcal.group(2)),
+            "env_resets": int(mmcal.group(3)),
+            "scale_q12": [int(mmcal.group(4)), int(mmcal.group(5)), int(mmcal.group(6))],
         }
 
     mrpc = re.search(
@@ -417,6 +431,21 @@ def verify_sensor_snapshot(
         bxy = parsed["mag_xy_ut"] if parsed["mag_xy_ut"] is not None else 0.0
         mag_ok = (5.0 <= bn <= 350.0) and (bxy <= 180.0)
         add_check("mag_field_envelope", mag_ok, f"|B|={bn} uT, |B_xy|={bxy} uT (NX789J Z-offset posture-invariant)")
+
+    # Wave 15 online magnetometer hard/soft-iron calibrator stability guard (when reported)
+    if parsed["mag_cal"] is not None:
+        mc = parsed["mag_cal"]
+        scales = mc["scale_q12"]
+        mcal_ok = (
+            0 <= mc["level"] <= 3
+            and all(2662 <= s <= 6349 for s in scales)
+            and mc["env_resets"] <= 50
+        )
+        add_check(
+            "mag_cal_stability",
+            mcal_ok,
+            f"lv={mc['level']} sp={mc['spike_rejects']} rst={mc['env_resets']} sc={scales}",
+        )
 
     # Profile-specific assertions
     prof = profile.lower()
@@ -986,10 +1015,12 @@ def _mk_stats(
     accel_mg: str = "(12,-998,45,a=3)",
     orient: str = "portrait(1,chg=1,tst=0)",
     mag_ut: Optional[str] = "(-20.5,32.9,168.7,a=3)",
+    mcal: Optional[str] = None,
     gyro_mrad: Optional[str] = None,
     imu_refs: Optional[str] = None,
     prox_refs: Optional[str] = None,
     qt: Optional[str] = None,
+    qtsb: Optional[int] = None,
     rpc_ovf: int = 0,
     rpc_rerr: int = 0,
     rpc_pst: str = "1/155",
@@ -1010,6 +1041,8 @@ def _mk_stats(
     ]
     if mag_ut is not None:
         parts.append(f"mag_ut={mag_ut}")
+    if mcal is not None:
+        parts.append(f"mcal={mcal}")
     if gyro_mrad is not None:
         parts.append(f"gyro_mrad={gyro_mrad}")
     if imu_refs is not None:
@@ -1018,6 +1051,8 @@ def _mk_stats(
         parts.append(f"prox_refs={prox_refs}")
     if qt is not None:
         parts.append(f"qt={qt}")
+    if qtsb is not None:
+        parts.append(f"qtsb={qtsb}")
     parts.append(
         f"rpc=running(dom=1,lr=1,lrc=0/0x0,ovf={rpc_ovf},att=0x0,reg=0x0,rev=412,std=390,"
         f"rerr={rpc_rerr}(0:0x0:0x0),pst={rpc_pst},uc=1,j=5,op=160/0,st=160/0,rd=400,wr=0,dr=2,"
@@ -1118,7 +1153,27 @@ def get_single_fixtures() -> Dict[str, Tuple[str, str, str, bool]]:
             "any",
             True,
         ),
+        "live-v58-wave19-compass-mcal-qtsb": (
+            _mk_stats(
+                sub="0x13", svc="400@5:18", ind=12400, accel_c=6000, gyro_c=0, als_c=240, mag_c=960,
+                mag_ut="(-20.5,32.9,168.7,a=3)", mcal="(lv=3,sp=3,rst=0,sc=3680/4510/4096)",
+                imu_refs="(a=0@20,m=1@50)", qt="(ok=1,rs=0,cl=0,fb=0)", qtsb=2,
+                rpc_rerr=0, rpc_pst="1/321",
+            ),
+            all4 + " CoreMotion fallback armed",
+            "compass",
+            True,
+        ),
         "fault-bright-suspended": (_mk_stats(state="suspended", dark=0, sub="0x3"), "", "any", False),
+        "fault-mag-cal-scale-corrupt": (
+            _mk_stats(
+                sub="0x13", mag_c=200, mag_ut="(-20.5,32.9,168.7,a=3)",
+                mcal="(lv=3,sp=0,rst=0,sc=9999/4096/4096)", imu_refs="(a=0@20,m=1@50)",
+            ),
+            all4,
+            "compass",
+            False,
+        ),
         "fault-qtimer-fallback-active": (
             _mk_stats(sub="0x3", ind=4000, accel_c=2000, gyro_c=1200, qt="(ok=0,rs=0,cl=0,fb=12)"),
             "",

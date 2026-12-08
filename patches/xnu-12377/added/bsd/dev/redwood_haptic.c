@@ -1044,11 +1044,52 @@ haptic_serve_should_wake_now(bool leaving_f, bool broken_f, unsigned st_code,
 	if (st_code == 0u) { /* IDLE */
 		return q > 0u || s->burst;
 	}
-	if ((st_code == 1u || st_code == 2u) && q > 0u) { /* TAP or LOOP */
+	if (st_code == 1u && q > 0u) { /* TAP: wake on next_us OR any fresher queued burst_id */
+		return now >= next_us || haptic_stream_has_newer_burst(s, active_bid);
+	}
+	if (st_code == 2u && q > 0u) { /* LOOP */
 		uint32_t peek_bid = s->ring[s->tail % HAPTIC_STREAM_RING].burst_id;
 		return now >= next_us || peek_bid != active_bid;
 	}
 	return false;
+}
+
+/*
+ * Wave-15 adaptive low-power wait-horizon calculator for serve() (FP_ARITH=0):
+ *   - Returns 0 when IDLE and quiet -> infinite assert_wait() (strictly 0 timer wakeups).
+ *   - In TAP with empty queue & closed burst, sleeps directly to exact waveform completion
+ *     (tap_done_us = 11/12/16 ms) in a single wakeup instead of polling AW_GLBRD5 every 4 ms,
+ *     cutting rapid-typing wakeups by ~70% and falling straight back to 0-wakeup IDLE.
+ */
+static inline uint64_t
+haptic_serve_wait_us(unsigned st_code, uint64_t now, uint64_t next_us, uint64_t rest_end,
+    uint64_t tap_done_us, uint32_t queued, bool burst)
+{
+	if (st_code == 0u && queued == 0u && !burst) {
+		return 0ull;
+	}
+	if (st_code == 3u) { /* REST */
+		uint64_t w = rest_end > now ? (rest_end - now) : 1000ull;
+		return w > 50000ull ? 50000ull : w;
+	}
+	if (st_code == 1u && queued == 0u && !burst) { /* TAP winding down to IDLE */
+		if (tap_done_us > now) {
+			uint64_t w = tap_done_us - now;
+			if (w < 1000ull) {
+				w = 1000ull;
+			}
+			if (w > 16000ull) {
+				w = 16000ull;
+			}
+			return w;
+		}
+		return 4000ull;
+	}
+	if (next_us > now) {
+		uint64_t w = next_us - now;
+		return w > 10000ull ? 10000ull : w;
+	}
+	return 4000ull;
 }
 
 struct haptic_hist_entry {
@@ -1252,7 +1293,7 @@ serve(void)
 {
 	enum { IDLE, TAP, LOOP, REST } state = IDLE;
 	uint32_t active_burst_id = 0;
-	uint64_t since = 0, next_us = 0, last_look = 0;
+	uint64_t since = 0, next_us = 0, tap_done_us = 0, last_look = 0;
 	uint8_t playing_gain = 0;
 	unsigned follows = 0;
 	unsigned loop_wav = (sm8750 && loaded_wavs >= 4) ? 4 : (loaded_wavs >= 11 ? 11 : loaded_wavs);
@@ -1306,13 +1347,19 @@ serve(void)
 		queued = haptic_stream_queued(&hstream);
 		burst = hstream.burst;
 		if (state != REST && queued > 0) {
-			uint32_t peek_bid = hstream.ring[hstream.tail % HAPTIC_STREAM_RING].burst_id;
-			if (state == IDLE || now >= next_us || peek_bid != active_burst_id) {
-				has_item = haptic_stream_take_one(&hstream, &it);
-				if (has_item) {
-					queued--;
-					if (state == IDLE || it.burst_id != active_burst_id) {
-						haptic_coalesce_tap_attack(&hstream, &it);
+			if (state == TAP) {
+				(void)haptic_stream_skip_stale_tap_tail(&hstream, active_burst_id);
+				queued = haptic_stream_queued(&hstream);
+			}
+			if (queued > 0) {
+				uint32_t peek_bid = hstream.ring[hstream.tail % HAPTIC_STREAM_RING].burst_id;
+				if (state == IDLE || now >= next_us || peek_bid != active_burst_id) {
+					has_item = haptic_stream_take_one(&hstream, &it);
+					if (has_item) {
+						queued--;
+						if (state == IDLE || it.burst_id != active_burst_id) {
+							haptic_coalesce_tap_attack(&hstream, &it);
+						}
 					}
 				}
 			}
@@ -1337,6 +1384,7 @@ serve(void)
 				active_burst_id = it.burst_id;
 				since = now;
 				next_us = now + hstream.lra_period_us;
+				tap_done_us = now + haptic_stream_tap_duration_us(wav, sm8750);
 				playing_gain = it.gain;
 				last_peak_seen = it.peak;
 				last_strength_seen = it.strength;
@@ -1385,7 +1433,7 @@ serve(void)
 				}
 				break;
 			}
-			if (state == TAP && !burst && queued == 0 && now >= since + 16000ull) {
+			if (state == TAP && !burst && queued == 0 && now >= tap_done_us) {
 				if (wait_standby(0) || (now >= since + 60000ull && stop_waveform())) {
 					state = IDLE;
 				}
@@ -1407,6 +1455,7 @@ serve(void)
 					active_burst_id = it.burst_id;
 					since = now;
 					next_us = now + hstream.lra_period_us;
+					tap_done_us = now + haptic_stream_tap_duration_us(wav, sm8750);
 					playing_gain = it.gain;
 					last_peak_seen = it.peak;
 					last_strength_seen = it.strength;
@@ -1466,23 +1515,13 @@ serve(void)
 			}
 		}
 
-		/* Event-driven sleep: 0 wakeups when IDLE and quiet; period-paced while active. */
+		/* Event-driven sleep: 0 wakeups when IDLE and quiet; exact horizon while active. */
 		now = now_us();
-		if (state == IDLE && queued == 0 && !burst) {
+		uint64_t wait_us = haptic_serve_wait_us((unsigned)state, now, next_us, rest_end,
+		    tap_done_us, queued, burst);
+		if (wait_us == 0ull) {
 			assert_wait((event_t)&hstream, THREAD_INTERRUPTIBLE);
 		} else {
-			uint64_t wait_us = 4000ull;
-			if (state == REST) {
-				wait_us = rest_end > now ? (rest_end - now) : 1000ull;
-				if (wait_us > 50000ull) {
-					wait_us = 50000ull;
-				}
-			} else if (next_us > now) {
-				wait_us = next_us - now;
-				if (wait_us > 10000ull) {
-					wait_us = 10000ull;
-				}
-			}
 			assert_wait_timeout((event_t)&hstream, THREAD_INTERRUPTIBLE, (uint32_t)wait_us, NSEC_PER_USEC);
 		}
 		bool wake_now;

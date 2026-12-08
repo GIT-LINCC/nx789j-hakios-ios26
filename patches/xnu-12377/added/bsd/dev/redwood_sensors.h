@@ -14,6 +14,10 @@
  *       QMI SNS_CLIENT_REQ (0x0020) SUID_LOOKUP (msg_id=512) + GET_ATTRIBUTES (msg_id=1)
  *       and reports all discovered SUIDs, metadata, sample counts and latest readings through
  *       sysctl hw.nx789j_sensor_stats.
+ *       Hardware inventory (NX789J / RedMagic 10 Pro SM8750): 5 physical SSC sensors
+ *       (bmi26x accel+gyro, stk_stk3a7x als+prox, ak0991x mag); no discrete hardware
+ *       barometer IC on board, and optional SSC software "pedometer" is intentionally left
+ *       unsubscribed so dark-screen standby stays strictly 0-wakeup (RW_SENSOR_COUNT == 5).
  *   - Stage 2 (auto-enabled on adsp=1 with 0 B cmdline, auto-unsubscribes on panel-off
  *       and shutdown for zero idle power draw; configurable via RW sysctl hw.nx789j_sensor_enable):
  *       bit 0 (0x01): Subscribe "accel" (10..25 Hz, hw.nx789j_sensor_accel_hz) + gravity
@@ -413,22 +417,69 @@ struct rw_als_filter {
 };
 
 /*
- * SM8750 QTimer <-> mach_absolute_time() 1:1 clock offset synchronizer (19.2 MHz, FP_ARITH=0).
+ * SM8750 QTimer <-> mach_continuous_time() / mach_absolute_time() 1:1 clock synchronizer
+ * (19.2 MHz, FP_ARITH=0, 0 ___udivti3).
  * Both CNTVCT_EL0 (dts/nx789j.dts timebase-frequency = 19200000) and ADSP SSC
- * sns_client_event.timestamp tick on the identical 19.2 MHz SoC QTimer oscillator.
+ * sns_client_event.timestamp tick on the identical continuous 19.2 MHz SoC QTimer oscillator.
+ * Locking offset_cont in the mach_continuous_time() domain keeps QTimer synchronized across
+ * system sleep (mach_absolutetime_asleep jumps) with zero spurious resyncs while projecting
+ * strictly monotonic timestamps back into the mach_absolute_time() domain for ARKit/CoreMotion.
  */
 #define RW_QT_TICKS_PER_MS              19200ULL
-#define RW_QT_STEP_RESYNC_TICKS         9600000ULL      /* 500 ms: step resync (ADSP SSR / sleep) */
+#define RW_QT_STEP_RESYNC_TICKS         9600000ULL      /* 500 ms: step resync (ADSP SSR) */
 #define RW_QT_MAX_LAG_TICKS             4800000ULL      /* 250 ms: max allowed lag behind now_abs */
 #define RW_QT_DRIFT_CAP_TICKS           19ULL           /* ~1 us/sample: slow upward drift floor */
 
 struct rw_qtimer_sync {
 	bool     initialized;
-	uint64_t offset_abs;                    /* modular (mach_absolute_time - qtimer_ts) */
+	uint64_t offset_abs;                    /* latest projected (now_abs - qtimer_ts) */
+	uint64_t offset_cont;                   /* continuous-domain (mach_continuous_time - qtimer_ts) */
+	uint64_t last_sleep_delta;              /* last observed (mach_continuous_time - mach_absolute_time) */
 	uint32_t mapped_count;                  /* samples mapped via hardware QTimer timestamp */
-	uint32_t resync_count;                  /* step resyncs (> 500 ms jump / SSR / sleep) */
+	uint32_t resync_count;                  /* step resyncs (> 500 ms hardware jump / ADSP SSR) */
 	uint32_t clamp_count;                   /* strict monotonicity or lag bound clamps */
 	uint32_t fallback_count;                /* qtimer_ts == 0 fallbacks to now_abs */
+	uint32_t sleep_bridge_count;            /* sleep transitions bridged cleanly with 0 resyncs */
+};
+
+/*
+ * Pure-integer online Magnetometer (ak0991x) hard-iron & diagonal soft-iron calibrator
+ * with transient magnetic spike immunity & slow self-healing envelope recovery (FP_ARITH=0).
+ * Tolerates NX789J's ~169 uT chassis Z hard-iron offset while rejecting transient >350 uT
+ * saturation spikes and 1..3 sample magnetic interference jumps (>80 uT) without poisoning
+ * calibration state.
+ */
+#define RW_MAG_CAL_MAX_UT               350             /* max valid raw |B| envelope in uT (NX789J Z-offset safe) */
+#define RW_MAG_CAL_MAX_MUT              350000          /* 350 uT in milli-uT */
+#define RW_MAG_CAL_MIN_NORM_UT2         25LL            /* < 5 uT stuck-zero floor */
+#define RW_MAG_CAL_JUMP_AXIS_MUT        80000           /* 80 uT single-axis transient spike gate */
+#define RW_MAG_CAL_JUMP_L1_MUT          135000          /* 135 uT L1 transient spike gate (450 deg/s @ 10 Hz safe) */
+#define RW_MAG_CAL_JUMP_CLUSTER_MUT     35000           /* 35 uT cluster radius for genuine env shift */
+#define RW_MAG_CAL_JUMP_CONFIRM         4u              /* 4 consecutive shifted samples -> env reset */
+#define RW_MAG_CAL_MIN_SAMPLES          24u             /* min accepted samples before applying cal */
+#define RW_MAG_CAL_MIN_SPAN_MUT         20000           /* 20 uT min axis excursion span */
+#define RW_MAG_CAL_MAX_SPAN_MUT         220000          /* 220 uT max axis span for soft-iron scaling */
+#define RW_MAG_CAL_Z_STATIC_BIAS_MUT    65000           /* >65 uT static unrotated axis bias (NX789J +169 uT Z) */
+#define RW_MAG_CAL_DECAY_STRIDE         128u            /* samples between gentle inward envelope relax */
+#define RW_MAG_CAL_SCALE_ONE            4096            /* Q12 1.000 */
+#define RW_MAG_CAL_SCALE_MIN            2662            /* Q12 0.650 lower safety clamp */
+#define RW_MAG_CAL_SCALE_MAX            6349            /* Q12 1.550 upper safety clamp */
+
+struct rw_mag_cal {
+	bool     initialized;
+	bool     has_clean;
+	uint8_t  level;                         /* 0=uncal, 1=1-axis, 2=2D hard+soft, 3=3D hard+soft */
+	uint8_t  jump_streak;                   /* consecutive shifted-environment samples */
+	uint32_t accepted_samples;
+	uint32_t spike_rejects;                 /* transient spikes rejected without poisoning */
+	uint32_t env_resets;                    /* confirmed magnetic environment shift resets */
+	int32_t  ema_mut[3];                    /* fast baseline tracker for spike innovation gate */
+	int32_t  jump_anchor_mut[3];            /* candidate new-environment anchor */
+	int32_t  min_mut[3];                    /* tracked lower envelope (milli-uT) */
+	int32_t  max_mut[3];                    /* tracked upper envelope (milli-uT) */
+	int32_t  bias_mut[3];                   /* smoothed hard-iron offset (milli-uT) */
+	int32_t  scale_q12[3];                  /* smoothed diagonal soft-iron gain (Q12, 4096=1.0) */
+	int32_t  last_clean_mut[3];             /* last clean calibrated output (for spike hold) */
 };
 
 /* ---- Pure-C protocol, math & state-machine API (tested on host & linked in kernel) ---- */
@@ -482,8 +533,14 @@ bool     rw_sensors_prox_should_emit(bool prev_valid, int32_t prev_near, int32_t
 
 void     rw_qtimer_sync_init(struct rw_qtimer_sync *sync);
 void     rw_qtimer_sync_reset_offset(struct rw_qtimer_sync *sync);
+uint64_t rw_qtimer_sync_map_cont(struct rw_qtimer_sync *sync, uint64_t qtimer_ts,
+             uint64_t now_cont, uint64_t now_abs, uint64_t *stream_last_ts);
 uint64_t rw_qtimer_sync_map(struct rw_qtimer_sync *sync, uint64_t qtimer_ts, uint64_t now_abs,
              uint64_t *stream_last_ts);
+void     rw_mag_cal_init(struct rw_mag_cal *cal);
+void     rw_mag_cal_reset(struct rw_mag_cal *cal);
+bool     rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t raw_z,
+             int32_t *out_x, int32_t *out_y, int32_t *out_z, int32_t *out_acc);
 uint32_t rw_sensors_batch_window(uint64_t since, uint64_t head, uint32_t ring_sz,
              uint32_t batch_max, uint32_t *dropped_total, uint64_t *start_out,
              uint64_t *next_since_out);

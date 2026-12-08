@@ -1788,15 +1788,28 @@ rw_qtimer_sync_reset_offset(struct rw_qtimer_sync *sync)
 	if (sync != NULL) {
 		sync->initialized = false;
 		sync->offset_abs = 0ULL;
+		sync->offset_cont = 0ULL;
 	}
 }
 
+/*
+ * Wave 15 continuous-clock QTimer synchronizer (FP_ARITH=0, 0 ___udivti3):
+ *   - Hardware ADSP QTimer (19.2 MHz) and ARM64 CNTVCT_EL0 / mach_continuous_time() tick
+ *     on the identical continuous oscillator (never paused during system sleep).
+ *   - Locking offset_cont in the mach_continuous_time() domain eliminates sleep-induced
+ *     offset discontinuities and spurious resyncs (sleep_bridge_count++, resync_count == 0),
+ *     while projecting strictly monotonic timestamps back to mach_absolute_time() for
+ *     IOHIDEvent / CoreMotion / ARKit 6-DoF VIO consumers.
+ */
 uint64_t
-rw_qtimer_sync_map(struct rw_qtimer_sync *sync, uint64_t qtimer_ts, uint64_t now_abs,
-    uint64_t *stream_last_ts)
+rw_qtimer_sync_map_cont(struct rw_qtimer_sync *sync, uint64_t qtimer_ts,
+    uint64_t now_cont, uint64_t now_abs, uint64_t *stream_last_ts)
 {
 	uint64_t mapped;
 
+	if (now_cont < now_abs) {
+		now_cont = now_abs;
+	}
 	if (sync == NULL) {
 		mapped = now_abs ? now_abs : 1ULL;
 		if (stream_last_ts != NULL) {
@@ -1808,35 +1821,46 @@ rw_qtimer_sync_map(struct rw_qtimer_sync *sync, uint64_t qtimer_ts, uint64_t now
 		return mapped;
 	}
 
+	uint64_t sleep_delta = now_cont - now_abs;
+	if (sync->initialized && sleep_delta > sync->last_sleep_delta) {
+		if (sleep_delta - sync->last_sleep_delta >= RW_QT_TICKS_PER_MS) {
+			sync->sleep_bridge_count++;
+		}
+		sync->last_sleep_delta = sleep_delta;
+	}
+
 	if (qtimer_ts == 0ULL) {
 		sync->fallback_count++;
 		mapped = now_abs ? now_abs : 1ULL;
 	} else {
-		uint64_t obs_off = now_abs - qtimer_ts;
+		uint64_t obs_cont = now_cont - qtimer_ts;
 		uint64_t lag = 0ULL;
 
 		if (!sync->initialized) {
-			sync->offset_abs = obs_off;
+			sync->offset_cont = obs_cont;
+			sync->offset_abs = now_abs - qtimer_ts;
+			sync->last_sleep_delta = sleep_delta;
 			sync->initialized = true;
 		} else {
-			uint64_t delta_u = obs_off - sync->offset_abs;
+			uint64_t delta_u = obs_cont - sync->offset_cont;
 			if (delta_u <= RW_QT_STEP_RESYNC_TICKS) {
 				uint64_t step = delta_u >> 10;
 				if (step > RW_QT_DRIFT_CAP_TICKS) {
 					step = RW_QT_DRIFT_CAP_TICKS;
 				}
-				sync->offset_abs += step;
+				sync->offset_cont += step;
 				lag = delta_u - step;
 			} else if (delta_u >= (0ULL - RW_QT_STEP_RESYNC_TICKS)) {
 				/* Lower transport delay -> snap down to true hardware floor */
-				sync->offset_abs = obs_off;
+				sync->offset_cont = obs_cont;
 				lag = 0ULL;
 			} else {
-				/* > 500 ms discontinuity (ADSP SSR / sleep jump) -> step resync */
-				sync->offset_abs = obs_off;
+				/* > 500 ms hardware discontinuity (ADSP SSR) -> step resync */
+				sync->offset_cont = obs_cont;
 				sync->resync_count++;
 				lag = 0ULL;
 			}
+			sync->offset_abs = sync->offset_cont - sleep_delta;
 		}
 
 		if (lag > RW_QT_MAX_LAG_TICKS) {
@@ -1862,6 +1886,310 @@ rw_qtimer_sync_map(struct rw_qtimer_sync *sync, uint64_t qtimer_ts, uint64_t now
 		*stream_last_ts = mapped;
 	}
 	return mapped;
+}
+
+uint64_t
+rw_qtimer_sync_map(struct rw_qtimer_sync *sync, uint64_t qtimer_ts, uint64_t now_abs,
+    uint64_t *stream_last_ts)
+{
+	return rw_qtimer_sync_map_cont(sync, qtimer_ts, now_abs, now_abs, stream_last_ts);
+}
+
+static inline int64_t
+rw_mag_abs64(int32_t v)
+{
+	int64_t x = (int64_t)v;
+	return (x < 0) ? -x : x;
+}
+
+void
+rw_mag_cal_init(struct rw_mag_cal *cal)
+{
+	if (cal == NULL) {
+		return;
+	}
+	memset(cal, 0, sizeof(*cal));
+	for (unsigned i = 0u; i < 3u; i++) {
+		cal->scale_q12[i] = RW_MAG_CAL_SCALE_ONE;
+	}
+}
+
+void
+rw_mag_cal_reset(struct rw_mag_cal *cal)
+{
+	if (cal == NULL) {
+		return;
+	}
+	uint32_t sp = cal->spike_rejects;
+	uint32_t rst = cal->env_resets;
+	rw_mag_cal_init(cal);
+	cal->spike_rejects = sp;
+	cal->env_resets = rst;
+}
+
+/*
+ * Wave 15 pure-integer online Magnetometer (ak0991x) hard-iron & diagonal soft-iron calibrator
+ * (FP_ARITH=0, 0 ___udivti3):
+ *   1. Saturation & stuck-zero guard: rejects |B| > 350 uT or single-axis > 350 uT without
+ *      polluting min/max envelopes; leaves NX789J's ~169 uT Z-axis hard-iron offset intact.
+ *   2. Transient spike innovation gate: rejects 1..3 sample magnetic pulses (>80 uT axis or
+ *      >110 uT L1 from tracked EMA) while holding last clean output; only 4 consecutive
+ *      clustered samples confirm a genuine environment shift and trigger controlled reset.
+ *   3. Self-healing slow inward relaxation: every 128 valid samples gently pulls envelope
+ *      bounds inward (min 20 uT floor) so minor temporary ferrous disturbances self-heal.
+ *   4. Joint hard-iron bias + diagonal soft-iron Q12 scale [0.65, 1.55] with smooth stepping.
+ */
+bool
+rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t raw_z,
+    int32_t *out_x, int32_t *out_y, int32_t *out_z, int32_t *out_acc)
+{
+	int32_t raw[3] = { raw_x, raw_y, raw_z };
+	int32_t out[3] = { raw_x, raw_y, raw_z };
+	int32_t acc = 0;
+
+	if (cal == NULL) {
+		if (out_x != NULL) *out_x = raw_x;
+		if (out_y != NULL) *out_y = raw_y;
+		if (out_z != NULL) *out_z = raw_z;
+		if (out_acc != NULL) *out_acc = 0;
+		return true;
+	}
+
+	int64_t ax = rw_mag_abs64(raw_x);
+	int64_t ay = rw_mag_abs64(raw_y);
+	int64_t az = rw_mag_abs64(raw_z);
+	if (ax > (int64_t)RW_MAG_CAL_MAX_MUT || ay > (int64_t)RW_MAG_CAL_MAX_MUT ||
+	    az > (int64_t)RW_MAG_CAL_MAX_MUT) {
+		cal->spike_rejects++;
+		if (cal->has_clean) {
+			out[0] = cal->last_clean_mut[0];
+			out[1] = cal->last_clean_mut[1];
+			out[2] = cal->last_clean_mut[2];
+		}
+		if (out_x != NULL) *out_x = out[0];
+		if (out_y != NULL) *out_y = out[1];
+		if (out_z != NULL) *out_z = out[2];
+		if (out_acc != NULL) *out_acc = (int32_t)cal->level;
+		return false;
+	}
+
+	int64_t ux = ax / 1000LL;
+	int64_t uy = ay / 1000LL;
+	int64_t uz = az / 1000LL;
+	int64_t n2 = ux * ux + uy * uy + uz * uz;
+	if (n2 > (int64_t)RW_MAG_CAL_MAX_UT * (int64_t)RW_MAG_CAL_MAX_UT) {
+		cal->spike_rejects++;
+		if (cal->has_clean) {
+			out[0] = cal->last_clean_mut[0];
+			out[1] = cal->last_clean_mut[1];
+			out[2] = cal->last_clean_mut[2];
+		}
+		if (out_x != NULL) *out_x = out[0];
+		if (out_y != NULL) *out_y = out[1];
+		if (out_z != NULL) *out_z = out[2];
+		if (out_acc != NULL) *out_acc = (int32_t)cal->level;
+		return false;
+	}
+	if (n2 < RW_MAG_CAL_MIN_NORM_UT2) {
+		if (cal->has_clean) {
+			out[0] = cal->last_clean_mut[0];
+			out[1] = cal->last_clean_mut[1];
+			out[2] = cal->last_clean_mut[2];
+		}
+		if (out_x != NULL) *out_x = out[0];
+		if (out_y != NULL) *out_y = out[1];
+		if (out_z != NULL) *out_z = out[2];
+		if (out_acc != NULL) *out_acc = (int32_t)cal->level;
+		return false;
+	}
+
+	if (!cal->initialized) {
+		for (unsigned i = 0u; i < 3u; i++) {
+			cal->ema_mut[i] = raw[i];
+			cal->min_mut[i] = raw[i];
+			cal->max_mut[i] = raw[i];
+			cal->scale_q12[i] = RW_MAG_CAL_SCALE_ONE;
+			cal->last_clean_mut[i] = raw[i];
+		}
+		cal->initialized = true;
+		cal->has_clean = true;
+		cal->accepted_samples = 1u;
+		if (out_x != NULL) *out_x = raw[0];
+		if (out_y != NULL) *out_y = raw[1];
+		if (out_z != NULL) *out_z = raw[2];
+		if (out_acc != NULL) *out_acc = 0;
+		return true;
+	}
+
+	/* Innovation jump gate: distinguish transient spikes from real environment shifts */
+	int64_t max_d = 0, sum_d = 0;
+	for (unsigned i = 0u; i < 3u; i++) {
+		int64_t d = (int64_t)raw[i] - (int64_t)cal->ema_mut[i];
+		if (d < 0) {
+			d = -d;
+		}
+		if (d > max_d) {
+			max_d = d;
+		}
+		sum_d += d;
+	}
+	if (max_d > (int64_t)RW_MAG_CAL_JUMP_AXIS_MUT || sum_d > (int64_t)RW_MAG_CAL_JUMP_L1_MUT) {
+		bool near_anchor = (cal->jump_streak > 0u);
+		if (near_anchor) {
+			for (unsigned i = 0u; i < 3u; i++) {
+				int64_t da = (int64_t)raw[i] - (int64_t)cal->jump_anchor_mut[i];
+				if (da < 0) {
+					da = -da;
+				}
+				if (da > (int64_t)RW_MAG_CAL_JUMP_CLUSTER_MUT) {
+					near_anchor = false;
+					break;
+				}
+			}
+		}
+		if (near_anchor) {
+			cal->jump_streak++;
+		} else {
+			for (unsigned i = 0u; i < 3u; i++) {
+				cal->jump_anchor_mut[i] = raw[i];
+			}
+			cal->jump_streak = 1u;
+		}
+		if (cal->jump_streak >= RW_MAG_CAL_JUMP_CONFIRM) {
+			cal->env_resets++;
+			rw_mag_cal_reset(cal);
+			for (unsigned i = 0u; i < 3u; i++) {
+				cal->ema_mut[i] = raw[i];
+				cal->min_mut[i] = raw[i];
+				cal->max_mut[i] = raw[i];
+				cal->last_clean_mut[i] = raw[i];
+			}
+			cal->initialized = true;
+			cal->has_clean = true;
+			cal->accepted_samples = 1u;
+			if (out_x != NULL) *out_x = raw[0];
+			if (out_y != NULL) *out_y = raw[1];
+			if (out_z != NULL) *out_z = raw[2];
+			if (out_acc != NULL) *out_acc = 0;
+			return true;
+		}
+		cal->spike_rejects++;
+		if (cal->has_clean) {
+			out[0] = cal->last_clean_mut[0];
+			out[1] = cal->last_clean_mut[1];
+			out[2] = cal->last_clean_mut[2];
+		}
+		if (out_x != NULL) *out_x = out[0];
+		if (out_y != NULL) *out_y = out[1];
+		if (out_z != NULL) *out_z = out[2];
+		if (out_acc != NULL) *out_acc = (int32_t)cal->level;
+		return false;
+	}
+
+	cal->jump_streak = 0u;
+	cal->accepted_samples++;
+	for (unsigned i = 0u; i < 3u; i++) {
+		cal->ema_mut[i] += (int32_t)(((int64_t)raw[i] - (int64_t)cal->ema_mut[i]) / 2LL);
+		if (raw[i] < cal->min_mut[i]) {
+			cal->min_mut[i] = raw[i];
+		}
+		if (raw[i] > cal->max_mut[i]) {
+			cal->max_mut[i] = raw[i];
+		}
+	}
+
+	/* Self-healing gentle inward relaxation prevents permanent box widening from minor disturbances */
+	if ((cal->accepted_samples % RW_MAG_CAL_DECAY_STRIDE) == 0u) {
+		for (unsigned i = 0u; i < 3u; i++) {
+			int64_t span = (int64_t)cal->max_mut[i] - (int64_t)cal->min_mut[i];
+			if (span > (int64_t)RW_MAG_CAL_MIN_SPAN_MUT) {
+				int64_t shrink = span / 128LL;
+				int64_t max_sh = (span - (int64_t)RW_MAG_CAL_MIN_SPAN_MUT) / 2LL;
+				if (shrink < 50LL) {
+					shrink = 50LL;
+				}
+				if (shrink > 250LL) {
+					shrink = 250LL;
+				}
+				if (shrink > max_sh) {
+					shrink = max_sh;
+				}
+				cal->min_mut[i] += (int32_t)shrink;
+				cal->max_mut[i] -= (int32_t)shrink;
+			}
+		}
+	}
+
+	int64_t span[3], mid[3];
+	bool axis_ok[3];
+	int valid_axes = 0;
+	int64_t span_sum = 0;
+	for (unsigned i = 0u; i < 3u; i++) {
+		span[i] = (int64_t)cal->max_mut[i] - (int64_t)cal->min_mut[i];
+		mid[i] = (int64_t)cal->min_mut[i] + span[i] / 2LL;
+		axis_ok[i] = (span[i] >= (int64_t)RW_MAG_CAL_MIN_SPAN_MUT &&
+		    span[i] <= (int64_t)RW_MAG_CAL_MAX_SPAN_MUT);
+		if (axis_ok[i]) {
+			valid_axes++;
+			span_sum += span[i];
+		}
+	}
+
+	if (cal->accepted_samples >= RW_MAG_CAL_MIN_SAMPLES && valid_axes >= 2) {
+		bool first_lock = (cal->level < 2u);
+		int64_t mean_span = span_sum / (int64_t)valid_axes;
+		for (unsigned i = 0u; i < 3u; i++) {
+			if (axis_ok[i]) {
+				int32_t tb = clamp_i32(mid[i], -RW_MAG_CAL_MAX_MUT, RW_MAG_CAL_MAX_MUT);
+				if (first_lock) {
+					cal->bias_mut[i] = tb;
+				} else {
+					cal->bias_mut[i] += (int32_t)(((int64_t)tb - (int64_t)cal->bias_mut[i]) / 4LL);
+				}
+				int64_t ts = (mean_span * (int64_t)RW_MAG_CAL_SCALE_ONE + span[i] / 2LL) / span[i];
+				int32_t ts32 = clamp_i32(ts, RW_MAG_CAL_SCALE_MIN, RW_MAG_CAL_SCALE_MAX);
+				if (first_lock) {
+					cal->scale_q12[i] = ts32;
+				} else {
+					cal->scale_q12[i] += (int32_t)(((int64_t)ts32 - (int64_t)cal->scale_q12[i]) / 8LL);
+				}
+			} else {
+				/* Unrotated axis with large static chassis hard-iron (e.g. NX789J +169 uT Z) */
+				if (mid[i] > (int64_t)RW_MAG_CAL_Z_STATIC_BIAS_MUT ||
+				    mid[i] < -(int64_t)RW_MAG_CAL_Z_STATIC_BIAS_MUT) {
+					int32_t tb = clamp_i32(mid[i], -RW_MAG_CAL_MAX_MUT, RW_MAG_CAL_MAX_MUT);
+					if (first_lock) {
+						cal->bias_mut[i] = tb;
+					} else {
+						cal->bias_mut[i] += (int32_t)(((int64_t)tb - (int64_t)cal->bias_mut[i]) / 4LL);
+					}
+				}
+				cal->scale_q12[i] = RW_MAG_CAL_SCALE_ONE;
+			}
+		}
+		cal->level = (valid_axes >= 3) ? 3u : 2u;
+	} else if (cal->accepted_samples >= RW_MAG_CAL_MIN_SAMPLES && valid_axes == 1 && cal->level == 0u) {
+		cal->level = 1u;
+	}
+
+	if (cal->level >= 2u) {
+		for (unsigned i = 0u; i < 3u; i++) {
+			int64_t centered = (int64_t)raw[i] - (int64_t)cal->bias_mut[i];
+			int64_t scaled = (centered * (int64_t)cal->scale_q12[i]) / (int64_t)RW_MAG_CAL_SCALE_ONE;
+			out[i] = clamp_i32(scaled, -5000000, 5000000);
+		}
+	}
+	for (unsigned i = 0u; i < 3u; i++) {
+		cal->last_clean_mut[i] = out[i];
+	}
+	cal->has_clean = true;
+	acc = (int32_t)cal->level;
+
+	if (out_x != NULL) *out_x = out[0];
+	if (out_y != NULL) *out_y = out[1];
+	if (out_z != NULL) *out_z = out[2];
+	if (out_acc != NULL) *out_acc = acc;
+	return true;
 }
 
 /*
@@ -5633,8 +5961,9 @@ static struct {
 	uint64_t                prox_last_poll_ms;
 
 	bool                    mag_valid;
-	int32_t                 mag_mut[3];             /* mx/my/mz in milli-uT (ak0991x) */
+	int32_t                 mag_mut[3];             /* raw mx/my/mz in milli-uT (ak0991x) */
 	int32_t                 mag_acc;
+	struct rw_mag_cal       mag_cal;                /* online hard-iron + diagonal soft-iron + spike guard */
 	uint32_t                mag_client_refs;
 	uint32_t                mag_target_hz;
 	uint32_t                mag_applied_hz;
@@ -5666,11 +5995,12 @@ static struct {
 	uint32_t                gyro_dropped;
 	uint32_t                ctl_seq;                /* bumped under sensors_lock to prevent worker lost-wakeup */
 
-	/* Hardware QTimer (19.2 MHz SSC) -> mach_absolute_time() synchronizer + monotonic floors */
+	/* Hardware QTimer (19.2 MHz SSC) -> mach_continuous_time / mach_absolute_time sync + monotonic floors */
 	struct rw_qtimer_sync   qtsync;
 	uint64_t                accel_last_ts;
 	uint64_t                gyro_last_ts;
 	uint64_t                mag_last_ts;
+	uint64_t                evt_last_ts;
 
 	/* Fixed 64-entry /dev/redwood-sensors ring */
 	struct redwood_sensor_event evt_ring[SENSOR_RING_SIZE];
@@ -5742,7 +6072,12 @@ sensors_ring_push_ts_locked(uint64_t ts_abs, uint32_t type, uint32_t flags,
 		g_sns.evt_dropped++;
 	}
 	ev = &g_sns.evt_ring[g_sns.evt_tail++ & (SENSOR_RING_SIZE - 1u)];
-	ev->timestamp_abs = ts_abs ? ts_abs : mach_absolute_time();
+	uint64_t ts = ts_abs ? ts_abs : mach_absolute_time();
+	if (g_sns.evt_last_ts != 0ULL && ts <= g_sns.evt_last_ts) {
+		ts = (g_sns.evt_last_ts < ~0ULL) ? (g_sns.evt_last_ts + 1ULL) : ~0ULL;
+	}
+	g_sns.evt_last_ts = ts;
+	ev->timestamp_abs = ts;
 	ev->type = type;
 	ev->flags = flags;
 	ev->v0 = v0;
@@ -5882,7 +6217,7 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 	/* 4. Standard float-vector sensor measurement (msg_id == 1025) */
 	if (msg_id == RW_SSC_MSG_STD_EVENT && payload != NULL && payload_len != 0u) {
 		struct rw_ssc_std_event ev;
-		uint64_t now_abs, now_ns = 0ULL, now_ms;
+		uint64_t now_abs, now_cont, now_ns = 0ULL, now_ms;
 
 		if (!rw_ssc_pb_decode_std_sensor_event(payload, payload_len, &ev)) {
 			lck_mtx_lock(&sensors_lock);
@@ -5891,6 +6226,7 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			return;
 		}
 		now_abs = mach_absolute_time();
+		now_cont = mach_continuous_time();
 		absolutetime_to_nanoseconds(now_abs, &now_ns);
 		now_ms = now_ns / NSEC_PER_MSEC;
 		lck_mtx_lock(&sensors_lock);
@@ -5905,8 +6241,8 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			int32_t rz = clamp_i32(ev.val_milli[2], -200000, 200000);
 			int32_t ax_mg = 0, ay_mg = 0, az_mg = 0;
 			uint32_t new_orient = RW_ORIENT_UNKNOWN;
-			uint64_t ts_abs = rw_qtimer_sync_map(&g_sns.qtsync, timestamp, now_abs,
-			    &g_sns.accel_last_ts);
+			uint64_t ts_abs = rw_qtimer_sync_map_cont(&g_sns.qtsync, timestamp,
+			    now_cont, now_abs, &g_sns.accel_last_ts);
 
 			g_sns.accel_raw_mps2_milli[0] = rx;
 			g_sns.accel_raw_mps2_milli[1] = ry;
@@ -5965,27 +6301,31 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			int32_t mx = clamp_i32(ev.val_milli[0], -5000000, 5000000);
 			int32_t my = clamp_i32(ev.val_milli[1], -5000000, 5000000);
 			int32_t mz = clamp_i32(ev.val_milli[2], -5000000, 5000000);
-			uint64_t ts_abs = rw_qtimer_sync_map(&g_sns.qtsync, timestamp, now_abs,
-			    &g_sns.mag_last_ts);
+			int32_t cx = mx, cy = my, cz = mz, cal_acc = 0;
+			uint64_t ts_abs = rw_qtimer_sync_map_cont(&g_sns.qtsync, timestamp,
+			    now_cont, now_abs, &g_sns.mag_last_ts);
 
 			g_sns.mag_mut[0] = mx;
 			g_sns.mag_mut[1] = my;
 			g_sns.mag_mut[2] = mz;
 			g_sns.mag_acc = ev.has_accuracy ? ev.accuracy : 0;
 			g_sns.mag_valid = true;
+			(void)rw_mag_cal_update(&g_sns.mag_cal, mx, my, mz, &cx, &cy, &cz, &cal_acc);
+			int32_t ring_acc = (g_sns.mag_cal.level >= 2u && cal_acc > g_sns.mag_acc) ?
+			    cal_acc : g_sns.mag_acc;
 			{
 				struct rw_mag_sample *ms =
 				    &g_sns.mag_ring[g_sns.mag_seq & (RW_MAG_RING_SIZE - 1u)];
 				ms->timestamp_abs = ts_abs;
-				ms->mx_mut = mx;
-				ms->my_mut = my;
-				ms->mz_mut = mz;
-				ms->accuracy = g_sns.mag_acc;
+				ms->mx_mut = cx;
+				ms->my_mut = cy;
+				ms->mz_mut = cz;
+				ms->accuracy = ring_acc;
 				g_sns.mag_seq++;
 			}
 			if ((g_sns.enable_mask & RW_SENSOR_EN_MAG) != 0u) {
 				sensors_ring_push_ts_locked(ts_abs, REDWOOD_SENSOR_EVT_MAG,
-				    (uint32_t)(g_sns.mag_acc & 0xFF), mx, my, mz);
+				    (uint32_t)(ring_acc & 0xFF), cx, cy, cz);
 			}
 		} else if (idx == RW_SENSOR_GYRO && ev.count >= 3u &&
 		    ev.val_valid[0] && ev.val_valid[1] && ev.val_valid[2]) {
@@ -5993,8 +6333,8 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			int32_t ry = clamp_i32(ev.val_milli[1], -35000, 35000);
 			int32_t rz = clamp_i32(ev.val_milli[2], -35000, 35000);
 			int32_t gx = 0, gy = 0, gz = 0;
-			uint64_t ts_abs = rw_qtimer_sync_map(&g_sns.qtsync, timestamp, now_abs,
-			    &g_sns.gyro_last_ts);
+			uint64_t ts_abs = rw_qtimer_sync_map_cont(&g_sns.qtsync, timestamp,
+			    now_cont, now_abs, &g_sns.gyro_last_ts);
 
 			rw_ssc_apply_mount_matrix_mrad(g_sns.slots[RW_SENSOR_GYRO].attr.mount_q16,
 			    rx, ry, rz, &gx, &gy, &gz);
@@ -7532,7 +7872,6 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		g_sns.cur_panel_dbv = live_dbv;
 		if (dark && !g_sns.panel_dark) {
 			rw_als_filter_init(&g_sns.als_filter);
-			rw_qtimer_sync_reset_offset(&g_sns.qtsync);
 			g_sns.pending_bl_update = false;
 			g_sns.als_ramp_active = false;
 			g_sns.bl_manual_seq_valid = false;
@@ -7541,7 +7880,6 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 				g_sns.prox_client_refs = 0u;
 			}
 		} else if (!dark && g_sns.panel_dark) {
-			rw_qtimer_sync_reset_offset(&g_sns.qtsync);
 			if ((g_sns.enable_mask & RW_SENSOR_EN_AUTO_BL) != 0u) {
 				g_sns.bl_sync_manual_seq = true;
 			}
@@ -7886,6 +8224,10 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 		    g_sns.mag_mut[1] < 0 ? "-" : "", ay / 1000, (ay % 1000) / 100,
 		    g_sns.mag_mut[2] < 0 ? "-" : "", az / 1000, (az % 1000) / 100,
 		    g_sns.mag_acc);
+		pos = buf_append(buf, sizeof(buf), pos, "mcal=(lv=%u,sp=%u,rst=%u,sc=%d/%d/%d) ",
+		    (unsigned)g_sns.mag_cal.level, g_sns.mag_cal.spike_rejects,
+		    g_sns.mag_cal.env_resets,
+		    g_sns.mag_cal.scale_q12[0], g_sns.mag_cal.scale_q12[1], g_sns.mag_cal.scale_q12[2]);
 	}
 	if (g_sns.gyro_valid || g_sns.gyro_client_refs > 0u) {
 		pos = buf_append(buf, sizeof(buf), pos, "gyro_mrad=(%d,%d,%d,a=%d,refs=%u,seq=%llu) ",
@@ -7905,6 +8247,10 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 		pos = buf_append(buf, sizeof(buf), pos, "qt=(ok=%u,rs=%u,cl=%u,fb=%u) ",
 		    g_sns.qtsync.initialized ? 1u : 0u, g_sns.qtsync.resync_count,
 		    g_sns.qtsync.clamp_count, g_sns.qtsync.fallback_count);
+		if (g_sns.qtsync.sleep_bridge_count > 0u) {
+			pos = buf_append(buf, sizeof(buf), pos, "qtsb=%u ",
+			    g_sns.qtsync.sleep_bridge_count);
+		}
 	}
 	lck_mtx_unlock(&sensors_lock);
 
@@ -8126,9 +8472,11 @@ redwood_sensors_adsp_up(void)
 	rw_orient_fsm_init(&g_sns.orient_fsm);
 	rw_als_filter_init(&g_sns.als_filter);
 	rw_qtimer_sync_init(&g_sns.qtsync);
+	rw_mag_cal_init(&g_sns.mag_cal);
 	g_sns.accel_last_ts = 0ULL;
 	g_sns.gyro_last_ts = 0ULL;
 	g_sns.mag_last_ts = 0ULL;
+	g_sns.evt_last_ts = 0ULL;
 	for (unsigned i = 0; i < RW_SENSOR_COUNT; i++) {
 		g_sns.slots[i].attr_tries = 0u;
 		rw_ssc_mount_matrix_identity(g_sns.slots[i].attr.mount_q16);

@@ -888,7 +888,195 @@ test_qtimer_sync_and_batch_window(void)
 		CHECK(rw_sensors_batch_window_fresh(0ULL, 5000ULL, 0ULL, 0u, 32u, &drop, &start, &next) == 0u);
 	}
 
+	/* Wave 15: mach_continuous_time() sleep bridging — 3x 10-minute sleeps with ZERO resyncs */
+	{
+		struct rw_qtimer_sync qsc;
+		uint64_t g_last = 0ULL, a_last = 0ULL;
+		const uint64_t q0 = 0x0000050000000000ULL;
+		const uint64_t cont_off = 800000000ULL;
+		const uint64_t sleep_10m = 600ULL * 19200000ULL; /* 10 min @ 19.2 MHz */
+		uint64_t asleep = 0ULL;
+		uint64_t cur_q = q0;
+
+		rw_qtimer_sync_init(&qsc);
+		/* Pre-sleep 208 Hz lock */
+		for (uint64_t s = 0; s < 8ULL; s++) {
+			cur_q = q0 + s * dt_208;
+			uint64_t now_cont = cur_q + cont_off + 9600ULL;
+			uint64_t now_abs = now_cont - asleep;
+			uint64_t tg = rw_qtimer_sync_map_cont(&qsc, cur_q, now_cont, now_abs, &g_last);
+			uint64_t ta = rw_qtimer_sync_map_cont(&qsc, cur_q + 10ULL, now_cont + 4000ULL, now_abs + 4000ULL, &a_last);
+			CHECK(tg <= now_abs && ta > tg && (ta - tg) <= 40ULL);
+		}
+		CHECK(qsc.initialized && qsc.resync_count == 0u && qsc.sleep_bridge_count == 0u);
+
+		/* 3 consecutive 10-minute deep sleeps: QTimer & mach_continuous_time advance together,
+		 * mach_absolute_time pauses -> ZERO resyncs, sleep_bridge_count == 3, strict monotonic! */
+		for (uint32_t slp = 1u; slp <= 3u; slp++) {
+			uint64_t pre_g = g_last;
+			asleep += sleep_10m;
+			cur_q += sleep_10m + 96000ULL; /* 10 min sleep + 5 ms awake */
+			for (uint64_t s = 0; s < 4ULL; s++) {
+				uint64_t qsamp = cur_q + s * dt_208;
+				uint64_t now_cont = qsamp + cont_off + 9600ULL + (3ULL - s) * dt_208;
+				uint64_t now_abs = now_cont - asleep;
+				uint64_t tg = rw_qtimer_sync_map_cont(&qsc, qsamp, now_cont, now_abs, &g_last);
+				CHECK(tg > pre_g && tg <= now_abs);
+				pre_g = tg;
+			}
+			CHECK(qsc.resync_count == 0u && qsc.fallback_count == 0u && qsc.sleep_bridge_count == slp);
+		}
+		/* Genuine ADSP SSR hardware jump (>500 ms shift in cont domain) STILL triggers step resync */
+		cur_q += dt_208;
+		uint64_t ssr_cont = cur_q + cont_off + 38400000ULL;
+		uint64_t ssr_abs = ssr_cont - asleep;
+		uint64_t m_ssr = rw_qtimer_sync_map_cont(&qsc, cur_q, ssr_cont, ssr_abs, &g_last);
+		CHECK(m_ssr == ssr_abs && qsc.resync_count == 1u);
+		/* Defensive now_cont < now_abs clamp */
+		uint64_t m_def = rw_qtimer_sync_map_cont(&qsc, cur_q + dt_208, ssr_abs - 100ULL, ssr_abs + dt_208, &g_last);
+		CHECK(m_def > m_ssr);
+	}
+
 	printf("PASS test_qtimer_sync_and_batch_window\n");
+}
+
+static void
+test_wave15_mag_cal_hard_soft_iron_and_spikes(void)
+{
+	/* 16-point unit circle in milli-units (R = 45000 mUT = 45 uT) — zero libm dependency */
+	static const int32_t kCos16[16] = {
+		 45000,  41575,  31820,  17221,      0, -17221, -31820, -41575,
+		-45000, -41575, -31820, -17221,      0,  17221,  31820,  41575
+	};
+	static const int32_t kSin16[16] = {
+		     0,  17221,  31820,  41575,  45000,  41575,  31820,  17221,
+		     0, -17221, -31820, -41575, -45000, -41575, -31820, -17221
+	};
+
+	struct rw_mag_cal cal;
+	int32_t ox = 0, oy = 0, oz = 0, acc = 0;
+
+	/* 1. 3D rotation with NX789J hard-iron (-20.5, +32.9, +168.7 uT) + diagonal soft-iron (1.35x, 0.80x, 1.00x) */
+	rw_mag_cal_init(&cal);
+	const int32_t bx = -20500, by = 32900, bz = 168700;
+	for (int rep = 0; rep < 3; rep++) {
+		for (int i = 0; i < 16; i++) {
+			/* XY plane */
+			int32_t rx = bx + (kCos16[i] * 135) / 100;
+			int32_t ry = by + (kSin16[i] * 80) / 100;
+			int32_t rz = bz;
+			CHECK(rw_mag_cal_update(&cal, rx, ry, rz, &ox, &oy, &oz, &acc));
+		}
+		for (int i = 0; i < 16; i++) {
+			/* XZ plane */
+			int32_t rx = bx + (kCos16[i] * 135) / 100;
+			int32_t ry = by;
+			int32_t rz = bz + kSin16[i];
+			CHECK(rw_mag_cal_update(&cal, rx, ry, rz, &ox, &oy, &oz, &acc));
+		}
+		for (int i = 0; i < 16; i++) {
+			/* YZ plane */
+			int32_t rx = bx;
+			int32_t ry = by + (kCos16[i] * 80) / 100;
+			int32_t rz = bz + kSin16[i];
+			CHECK(rw_mag_cal_update(&cal, rx, ry, rz, &ox, &oy, &oz, &acc));
+		}
+	}
+	CHECK(cal.level == 3u && acc == 3);
+	CHECK(cal.spike_rejects == 0u && cal.env_resets == 0u);
+	/* Hard-iron convergence within 2.5 uT on all 3 axes (including +168.7 uT Z!) */
+	CHECK(cal.bias_mut[0] >= bx - 2500 && cal.bias_mut[0] <= bx + 2500);
+	CHECK(cal.bias_mut[1] >= by - 2500 && cal.bias_mut[1] <= by + 2500);
+	CHECK(cal.bias_mut[2] >= bz - 2500 && cal.bias_mut[2] <= bz + 2500);
+	/* Diagonal soft-iron scales invert the 1.35 / 0.80 ellipsoid distortion */
+	CHECK(cal.scale_q12[0] < 3600 && cal.scale_q12[0] >= RW_MAG_CAL_SCALE_MIN);
+	CHECK(cal.scale_q12[1] > 4800 && cal.scale_q12[1] <= RW_MAG_CAL_SCALE_MAX);
+	/* Cardinal points after compensation have near-isotropic radii (within 10% of each other) */
+	CHECK(rw_mag_cal_update(&cal, bx + (45000 * 135) / 100, by, bz, &ox, &oy, &oz, &acc));
+	int32_t rad_x = ox;
+	CHECK(rw_mag_cal_update(&cal, bx, by + (45000 * 80) / 100, bz, &ox, &oy, &oz, &acc));
+	int32_t rad_y = oy;
+	CHECK(rad_x > 35000 && rad_y > 35000);
+	int32_t diff_xy = rad_x > rad_y ? (rad_x - rad_y) : (rad_y - rad_x);
+	CHECK(diff_xy * 10 <= rad_x);
+
+	/* 2. Transient spike immunity: 500 uT saturation + 3x 120 uT fan/speaker jumps MUST NOT poison bias/scale */
+	int32_t saved_bias[3] = { cal.bias_mut[0], cal.bias_mut[1], cal.bias_mut[2] };
+	int32_t saved_scale[3] = { cal.scale_q12[0], cal.scale_q12[1], cal.scale_q12[2] };
+	int32_t hold_x = ox, hold_y = oy, hold_z = oz;
+	CHECK(!rw_mag_cal_update(&cal, 500000, -10000, 168700, &ox, &oy, &oz, &acc));
+	CHECK(ox == hold_x && oy == hold_y && oz == hold_z); /* holds clean output, zero needle whip! */
+	for (int sp = 0; sp < 3; sp++) {
+		CHECK(!rw_mag_cal_update(&cal, bx + 115000, by + 20000, bz, &ox, &oy, &oz, &acc));
+		CHECK(ox == hold_x && oy == hold_y && oz == hold_z);
+	}
+	CHECK(cal.spike_rejects == 4u && cal.env_resets == 0u);
+	for (unsigned a = 0u; a < 3u; a++) {
+		CHECK(cal.bias_mut[a] == saved_bias[a] && cal.scale_q12[a] == saved_scale[a]);
+	}
+	/* Normal sample resumes after transient burst -> clears jump_streak cleanly */
+	CHECK(rw_mag_cal_update(&cal, bx, by + (45000 * 80) / 100, bz, &ox, &oy, &oz, &acc));
+	CHECK(cal.jump_streak == 0u && cal.env_resets == 0u);
+
+	/* 3. Genuine magnetic environment shift (4 consecutive clustered samples) triggers controlled reset */
+	for (int s = 0; s < 3; s++) {
+		CHECK(!rw_mag_cal_update(&cal, bx + 110000, by, bz, &ox, &oy, &oz, &acc));
+	}
+	CHECK(rw_mag_cal_update(&cal, bx + 110000, by, bz, &ox, &oy, &oz, &acc));
+	CHECK(cal.env_resets == 1u && cal.level == 0u);
+
+	/* 4. 2D flat rotation automatically cancels NX789J's static +168.7 uT chassis Z bias */
+	rw_mag_cal_init(&cal);
+	for (int rep = 0; rep < 3; rep++) {
+		for (int i = 0; i < 16; i++) {
+			int32_t rx = bx + (kCos16[i] * 125) / 100;
+			int32_t ry = by + (kSin16[i] * 85) / 100;
+			CHECK(rw_mag_cal_update(&cal, rx, ry, bz, &ox, &oy, &oz, &acc));
+		}
+	}
+	CHECK(cal.level == 2u && acc == 2);
+	CHECK(oz >= -5000 && oz <= 5000); /* +168.7 uT static chassis Z offset cleanly cancelled */
+
+	/* 5. Self-healing slow envelope decay recovers from a minor 20 uT temporary bump */
+	CHECK(rw_mag_cal_update(&cal, bx + (45000 * 125) / 100 + 20000, by, bz, &ox, &oy, &oz, &acc));
+	int32_t bumped_max_x = cal.max_mut[0];
+	for (int rep = 0; rep < 18; rep++) {
+		for (int i = 0; i < 16; i++) {
+			int32_t rx = bx + (kCos16[i] * 125) / 100;
+			int32_t ry = by + (kSin16[i] * 85) / 100;
+			(void)rw_mag_cal_update(&cal, rx, ry, bz, &ox, &oy, &oz, &acc);
+		}
+	}
+	CHECK(cal.max_mut[0] < bumped_max_x - 300);
+
+	/* 6. 10,000-step extreme INT32 boundary Fuzz (INT32_MIN/MAX/0/random, 0 UB) */
+	rw_mag_cal_init(&cal);
+	CHECK(rw_mag_cal_update(NULL, 1000, 2000, 3000, &ox, &oy, &oz, &acc));
+	CHECK(ox == 1000 && oy == 2000 && oz == 3000);
+	uint64_t rng = 0x517CC1B727220A95ULL;
+	for (unsigned step = 0u; step < 10000u; step++) {
+		rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+		int32_t rx, ry, rz;
+		if (step == 0u) {
+			rx = INT32_MIN; ry = INT32_MAX; rz = 0;
+		} else if (step % 53u == 0u) {
+			rx = 0; ry = 0; rz = 0;
+		} else if (step % 17u == 0u) {
+			rx = (int32_t)(rng & 0xFFFFFFFFu);
+			ry = (int32_t)((rng >> 16) & 0xFFFFFFFFu);
+			rz = (int32_t)((rng >> 32) & 0xFFFFFFFFu);
+		} else {
+			rx = (int32_t)(rng % 400000ULL) - 200000;
+			ry = (int32_t)((rng >> 11) % 400000ULL) - 200000;
+			rz = (int32_t)((rng >> 22) % 400000ULL) - 200000;
+		}
+		(void)rw_mag_cal_update(&cal, rx, ry, rz, &ox, &oy, &oz, &acc);
+		CHECK(cal.level <= 3u);
+		for (unsigned a = 0u; a < 3u; a++) {
+			CHECK(cal.scale_q12[a] >= RW_MAG_CAL_SCALE_MIN && cal.scale_q12[a] <= RW_MAG_CAL_SCALE_MAX);
+		}
+	}
+	printf("PASS test_wave15_mag_cal_hard_soft_iron_and_spikes (3D/2D hard+soft, +169uT Z, spike immunity, self-heal, 10k fuzz)\n");
 }
 
 static void
@@ -1821,6 +2009,7 @@ main(int argc, char **argv)
 	test_orient_fsm();
 	test_als_filter();
 	test_qtimer_sync_and_batch_window();
+	test_wave15_mag_cal_hard_soft_iron_and_spikes();
 	test_wave14_als_ramp_and_prox_fsm();
 	test_wire_cases_from_args(argc, argv);
 	test_fuzz_boundaries();
@@ -2648,6 +2837,9 @@ with tempfile.TemporaryDirectory(prefix="nx789j_t117_als_bl_") as td:
         "_rw_sensors_prox_ctl_apply",
         "_rw_sensors_prox_should_emit",
         "_rw_qtimer_sync_map",
+        "_rw_qtimer_sync_map_cont",
+        "_rw_mag_cal_init",
+        "_rw_mag_cal_update",
         "_rw_sensors_batch_window",
         "_rw_sensors_batch_window_fresh",
         "_rw_sensors_missing_attr_mask",
