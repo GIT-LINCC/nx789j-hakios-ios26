@@ -16,6 +16,13 @@ Compares two real-silicon trial waves (accept JSON + COM6 serial log, e.g. `v58-
      `QCOM USB LOSS contention` (`52 -> 0`), `HakiosBaseband` `wms err`,
      `cam3ad` post-capture RSS (`555 MiB -> <368 MiB`), `USED_STOCK_SO (0x08)==1` (M3+UDC fail-closed),
      UDC `-6` Jetsam rejects (`== 0`), `hw.nx789j_cam_ois` integer (incl. raw binary `"\\u0001"`), `.ips` crashes (`== 0`).
+  5. Wave 18/19 Platform Power, Peripheral & Targeted COM6 Noise Gates:
+     `hw.nx789j_gpu_stats` (`slumber_bus_kbps` `2136718 -> 0 KB/s`, fail-closed `GPU_SLUMBER_DDR_BW_LEAK`),
+     `hw.nx789j_usb_pd_stats` (`temp_dc` `-2730` sentinel -> `[-200..850] dC`, `pmic_wr == 0`),
+     `hw.nx789j_usb_ncm_stats` (`tx_zc`/`rx_zc` Wave 23 zero-copy counters, `rx_drop`/`rx_err == 0`),
+     `hw.nx789j_haptic_stats` (`dropped` `5 -> 0`, `broken == 0`),
+     `hw.nx789j_effaceable` (`state: unloaded -> ok`, `crypto == ok`, `werr == 0`),
+     plus 5-subsystem targeted COM6 noise reduction (`adsp`, `dgpu`, `MiniIOSurface`, `apple80211`, `periph-bt`).
 
 Modes:
   --base-accept PATH --base-com6 PATH --cand-accept PATH --cand-com6 PATH [--base-label L1] [--cand-label L2] [...]
@@ -44,6 +51,9 @@ import verify_cam_m3_udc_live as m3u  # noqa: E402
 WAVE_COMPARE_SCHEMA = "nx789j.wave.compare.v1"
 JETSAM_CEILING_MB = 368.0
 JETSAM_CEILING_KB = 368 * 1024
+USB_PD_TEMP_DC_MIN = -200
+USB_PD_TEMP_DC_MAX = 850
+_TARGETED_NOISE_PREFIXES = ("adsp", "dgpu", "MiniIOSurface", "apple80211", "periph-bt")
 
 _PREFIX_RE = re.compile(r"^\s*(?:\[([A-Za-z0-9_.\-]+)\]|([A-Za-z0-9_.\-]+)\s*:)")
 _HOTTEST_RE = re.compile(r"hottest\s+(\d+(?:\.\d+)?)\s*C(?:\s*\(sensor\s+(\d+)\))?", re.IGNORECASE)
@@ -144,6 +154,109 @@ def parse_cpu_stats_full(raw: str) -> Dict[str, Any]:
         a, b = f["prime_khz"].split("/", 1)
         out["prime_cur_khz"] = _try_int(a)
         out["prime_max_khz"] = _try_int(b)
+    return out
+
+
+def parse_gpu_stats_full(raw: str) -> Dict[str, Any]:
+    """Parse `hw.nx789j_gpu_stats` incl. Wave 20 slumber DDR BW leak (`slumber_bus_kbps` / `bus_kbps` fallback)."""
+    kv = _parse_kv_sysctl(raw)
+    f = kv["fields"]
+    int_keys = (
+        "slumber", "idle_bw", "bus", "bus_kbps", "slumber_bus_kbps",
+        "sl_bw_blk", "scratch_nc", "splash_zc", "gpu_mhz", "gbusy",
+        "faults", "hangs",
+    )
+    out: Dict[str, Any] = {"present": kv["present"], "field_count": kv["field_count"]}
+    for k in int_keys:
+        if k in f:
+            iv = _try_int(f[k])
+            if iv is not None:
+                out[k] = iv
+    # Pre-W20 silicon reports `slumber=1 idle_bw=1 bus_kbps=2136718` without `slumber_bus_kbps`;
+    # normalize so Wave 17b -> Wave 20 tracks `2136718 -> 0 KB/s` accurately.
+    eff_sl_kbps: Optional[int] = None
+    if "slumber_bus_kbps" in out:
+        eff_sl_kbps = int(out["slumber_bus_kbps"])
+    elif "bus_kbps" in out and (out.get("slumber") == 1 or out.get("idle_bw") == 1):
+        eff_sl_kbps = int(out["bus_kbps"])
+    elif out.get("slumber") == 1 and out.get("bus") == 0:
+        eff_sl_kbps = 0
+    out["effective_slumber_bus_kbps"] = eff_sl_kbps
+    return out
+
+
+def parse_usb_pd_stats_full(raw: str) -> Dict[str, Any]:
+    """Parse `hw.nx789j_usb_pd_stats` (`temp_dc` sentinel vs [-200..850] dC window, `pmic_wr == 0`)."""
+    kv = _parse_kv_sysctl(raw)
+    f = kv["fields"]
+    int_keys = ("online", "temp_dc", "pmic_wr", "vbus_mv", "ibus_ma", "batt_deci_c", "soc", "chg_state", "pd_rev")
+    out: Dict[str, Any] = {"present": kv["present"], "field_count": kv["field_count"]}
+    for k in int_keys:
+        if k in f:
+            iv = _try_int(f[k])
+            if iv is not None:
+                out[k] = iv
+    tdc = out.get("temp_dc")
+    if tdc is not None:
+        valid = bool(USB_PD_TEMP_DC_MIN <= int(tdc) <= USB_PD_TEMP_DC_MAX)
+        out["temp_valid"] = valid
+        out["temp_c"] = round(int(tdc) / 10.0, 1) if valid else None
+    else:
+        out["temp_valid"] = None
+        out["temp_c"] = None
+    return out
+
+
+def parse_usb_ncm_stats_full(raw: str) -> Dict[str, Any]:
+    """Parse `hw.nx789j_usb_ncm_stats` incl. Wave 23 zero-copy `tx_zc`/`rx_zc`, `rx_drop`, `rx_err`."""
+    kv = _parse_kv_sysctl(raw)
+    f = kv["fields"]
+    int_keys = ("rx_pkt", "tx_pkt", "rx_drop", "rx_err", "tx_drop", "tx_err", "tx_zc", "rx_zc", "link_up")
+    out: Dict[str, Any] = {"present": kv["present"], "field_count": kv["field_count"]}
+    for k in int_keys:
+        if k in f:
+            iv = _try_int(f[k])
+            if iv is not None:
+                out[k] = iv
+    if "tx_zc" in out or "rx_zc" in out:
+        out["zc_total"] = int(out.get("tx_zc") or 0) + int(out.get("rx_zc") or 0)
+    else:
+        out["zc_total"] = None
+    return out
+
+
+def parse_haptic_stats_full(raw: str) -> Dict[str, Any]:
+    """Parse `hw.nx789j_haptic_stats` (`dropped` 5->0, `broken == 0`, `off_res`, `tail`, `periods`)."""
+    kv = _parse_kv_sysctl(raw)
+    f = kv["fields"]
+    int_keys = ("dropped", "broken", "off_res", "periods", "tail", "plays", "err", "fifo_ovf")
+    out: Dict[str, Any] = {"present": kv["present"], "field_count": kv["field_count"]}
+    for k in int_keys:
+        if k in f:
+            iv = _try_int(f[k])
+            if iv is not None:
+                out[k] = iv
+    return out
+
+
+def parse_effaceable_full(raw: str) -> Dict[str, Any]:
+    """Parse `hw.nx789j_effaceable` (`state=unloaded->ok`, `crypto=ok`, `werr == 0`, `lockers`)."""
+    kv = _parse_kv_sysctl(raw)
+    f = kv["fields"]
+    out: Dict[str, Any] = {"present": kv["present"], "field_count": kv["field_count"]}
+    if "state" in f:
+        st = str(f["state"]).strip().lower()
+        out["state"] = st
+        out["state_ok"] = (st == "ok")
+    if "crypto" in f:
+        cr = str(f["crypto"]).strip().lower()
+        out["crypto"] = cr
+        out["crypto_ok"] = (cr == "ok")
+    for k in ("lockers", "werr", "rerr", "writes", "reads"):
+        if k in f:
+            iv = _try_int(f[k])
+            if iv is not None:
+                out[k] = iv
     return out
 
 
@@ -269,6 +382,13 @@ def extract_wave_metrics(
     cpu_raw = _find_sysctl_str(acc, "hw.nx789j_cpu_stats", fallback_check_substr="dark")
     cpu_p = parse_cpu_stats_full(cpu_raw)
 
+    # Wave 18/19 platform power & peripheral sysctls (GPU slumber BW, USB PD/NCM, Haptic, Effaceable)
+    gpu_p = parse_gpu_stats_full(_find_sysctl_str(acc, "hw.nx789j_gpu_stats", fallback_check_substr="gpu"))
+    usb_pd_p = parse_usb_pd_stats_full(_find_sysctl_str(acc, "hw.nx789j_usb_pd_stats", fallback_check_substr="usb_pd"))
+    usb_ncm_p = parse_usb_ncm_stats_full(_find_sysctl_str(acc, "hw.nx789j_usb_ncm_stats", fallback_check_substr="usb_ncm"))
+    haptic_p = parse_haptic_stats_full(_find_sysctl_str(acc, "hw.nx789j_haptic_stats", fallback_check_substr="haptic"))
+    eff_p = parse_effaceable_full(_find_sysctl_str(acc, "hw.nx789j_effaceable", fallback_check_substr="effaceable"))
+
     # Camera stats + combined M3/UDC logs from COM6 & accept JSON
     cam_stats_raw = str(cam_blk.get("cam_stats_after") or sysctls.get("hw.nx789j_cam_stats") or "")
     cam_stats_p = m3u.parse_cam_stats_extended(cam_stats_raw)
@@ -373,6 +493,35 @@ def extract_wave_metrics(
         "cam3ad_peak_rss_kb": cam3ad_rss_kb,
         "cam3ad_peak_rss_mb": cam3ad_rss_mb,
         "ips_crashes": ips_crashes,
+        "gpu": gpu_p,
+        "gpu_slumber_bus_kbps": gpu_p.get("effective_slumber_bus_kbps"),
+        "gpu_sl_bw_blk": gpu_p.get("sl_bw_blk"),
+        "gpu_scratch_nc": gpu_p.get("scratch_nc"),
+        "gpu_splash_zc": gpu_p.get("splash_zc"),
+        "usb_pd": usb_pd_p,
+        "usb_pd_temp_dc": usb_pd_p.get("temp_dc"),
+        "usb_pd_temp_c": usb_pd_p.get("temp_c"),
+        "usb_pd_temp_valid": usb_pd_p.get("temp_valid"),
+        "usb_pd_pmic_wr": usb_pd_p.get("pmic_wr"),
+        "usb_ncm": usb_ncm_p,
+        "usb_ncm_tx_zc": usb_ncm_p.get("tx_zc"),
+        "usb_ncm_rx_zc": usb_ncm_p.get("rx_zc"),
+        "usb_ncm_zc_total": usb_ncm_p.get("zc_total"),
+        "usb_ncm_rx_drop": usb_ncm_p.get("rx_drop"),
+        "usb_ncm_rx_err": usb_ncm_p.get("rx_err"),
+        "haptic": haptic_p,
+        "haptic_dropped": haptic_p.get("dropped"),
+        "haptic_broken": haptic_p.get("broken"),
+        "haptic_off_res": haptic_p.get("off_res"),
+        "haptic_tail": haptic_p.get("tail"),
+        "haptic_periods": haptic_p.get("periods"),
+        "effaceable": eff_p,
+        "eff_state": eff_p.get("state"),
+        "eff_state_ok": eff_p.get("state_ok"),
+        "eff_crypto": eff_p.get("crypto"),
+        "eff_crypto_ok": eff_p.get("crypto_ok"),
+        "eff_werr": eff_p.get("werr"),
+        "eff_lockers": eff_p.get("lockers"),
     }
 
 
@@ -565,6 +714,146 @@ def compare_waves(
         "status": ois_status,
     })
 
+    # 6. Wave 18/19 GPU Slumber DDR BW, USB PD/NCM, Haptic & Effaceable Gates
+    _add_num(
+        "gpu_slumber_bus_kbps",
+        "GPU Slumber DDR Bus BW",
+        "gpu",
+        base.get("gpu_slumber_bus_kbps"),
+        cand.get("gpu_slumber_bus_kbps"),
+        unit=" KB/s",
+        lower_is_better=True,
+        target="2136718 -> 0 KB/s",
+        hard_max=0,
+        hard_breach_code="GPU_SLUMBER_DDR_BW_LEAK",
+    )
+    _add_num(
+        "usb_pd_pmic_wr",
+        "USB PD PMIC Writes (RO Gate)",
+        "usb_pd",
+        base.get("usb_pd_pmic_wr"),
+        cand.get("usb_pd_pmic_wr"),
+        lower_is_better=True,
+        target="0 (strictly read-only)",
+        hard_max=0,
+        hard_breach_code="PMIC_WRITE_VIOLATION",
+    )
+
+    pd_tb, pd_tc = base.get("usb_pd_temp_dc"), cand.get("usb_pd_temp_dc")
+    pd_vb, pd_vc = base.get("usb_pd_temp_valid"), cand.get("usb_pd_temp_valid")
+    pd_status = "N/A"
+    if pd_tc is not None:
+        if pd_vc is False:
+            pd_status = "BREACH"
+            if "USB_PD_TEMP_SENTINEL_INVALID" not in safety_breaches:
+                safety_breaches.append("USB_PD_TEMP_SENTINEL_INVALID")
+            blocking_reasons.append(
+                f"USB_PD_TEMP_SENTINEL_INVALID:usb_pd_temp_dc={pd_tc}(outside [{USB_PD_TEMP_DC_MIN}..{USB_PD_TEMP_DC_MAX}] dC)"
+            )
+            regressed_metrics.append("usb_pd_temp_dc")
+        elif pd_vb is False and pd_vc is True:
+            pd_status = "IMPROVED"
+            improvements.append(f"usb_pd_temp_dc({pd_tb}->{pd_tc} dC valid)")
+        else:
+            pd_status = "UNCHANGED"
+    elif pd_tb is not None:
+        pd_status = "N/A"
+    rows.append({
+        "key": "usb_pd_temp_dc",
+        "label": "USB PD Die/Batt Temp (temp_dc)",
+        "category": "usb_pd",
+        "base": pd_tb,
+        "cand": pd_tc,
+        "delta": (int(pd_tc) - int(pd_tb)) if (pd_tb is not None and pd_tc is not None and pd_vb is True and pd_vc is True) else None,
+        "delta_pct": None,
+        "unit": " dC",
+        "target": f"[{USB_PD_TEMP_DC_MIN}..{USB_PD_TEMP_DC_MAX}] dC (no -2730)",
+        "status": pd_status,
+    })
+
+    ncm_zb, ncm_zc = base.get("usb_ncm_zc_total"), cand.get("usb_ncm_zc_total")
+    ncm_z_status = "N/A"
+    if ncm_zc is not None:
+        if (ncm_zb is None or ncm_zb == 0) and ncm_zc > 0:
+            ncm_z_status = "IMPROVED"
+            improvements.append(f"usb_ncm_zc_total({ncm_zb}->{ncm_zc})")
+        elif ncm_zb is not None and ncm_zb > 0 and ncm_zc == 0:
+            ncm_z_status = "REGRESSED"
+            blocking_reasons.append(f"REGRESSED_USB_NCM_ZC_TOTAL:{ncm_zb}->0")
+            regressed_metrics.append("usb_ncm_zc_total")
+        else:
+            ncm_z_status = "UNCHANGED"
+    rows.append({
+        "key": "usb_ncm_zc_total",
+        "label": "USB NCM Zero-Copy (tx_zc+rx_zc)",
+        "category": "usb_ncm",
+        "base": ncm_zb,
+        "cand": ncm_zc,
+        "delta": (int(ncm_zc) - int(ncm_zb)) if (ncm_zb is not None and ncm_zc is not None) else None,
+        "delta_pct": _pct_delta(float(ncm_zb), float(ncm_zc)) if (ncm_zb is not None and ncm_zc is not None) else None,
+        "unit": " pkts",
+        "target": ">0 (Wave 23 ZC)",
+        "status": ncm_z_status,
+    })
+    _add_num("usb_ncm_rx_drop", "USB NCM RX Drops", "usb_ncm", base.get("usb_ncm_rx_drop"), cand.get("usb_ncm_rx_drop"), lower_is_better=True, target="0", hard_max=0, hard_breach_code="USB_NCM_RX_DROP")
+    _add_num("usb_ncm_rx_err", "USB NCM RX Errors", "usb_ncm", base.get("usb_ncm_rx_err"), cand.get("usb_ncm_rx_err"), lower_is_better=True, target="0", hard_max=0, hard_breach_code="USB_NCM_RX_ERR")
+
+    _add_num("haptic_dropped", "Haptic Dropped Effects", "haptic", base.get("haptic_dropped"), cand.get("haptic_dropped"), lower_is_better=True, target="5 -> 0")
+    _add_num("haptic_broken", "Haptic Broken Faults", "haptic", base.get("haptic_broken"), cand.get("haptic_broken"), lower_is_better=True, target="0", hard_max=0, hard_breach_code="HAPTIC_BROKEN_FAULT")
+
+    eff_sb, eff_sc = base.get("eff_state"), cand.get("eff_state")
+    eff_s_status = "N/A"
+    if eff_sc is not None:
+        if eff_sc == "ok" and eff_sb is not None and eff_sb != "ok":
+            eff_s_status = "IMPROVED"
+            improvements.append(f"eff_state({eff_sb}->ok)")
+        elif eff_sb == "ok" and eff_sc != "ok":
+            eff_s_status = "REGRESSED"
+            blocking_reasons.append(f"REGRESSED_EFFACEABLE_STATE:ok->{eff_sc}")
+            regressed_metrics.append("eff_state")
+        else:
+            eff_s_status = "UNCHANGED"
+    rows.append({
+        "key": "eff_state",
+        "label": "Effaceable Storage State",
+        "category": "effaceable",
+        "base": eff_sb,
+        "cand": eff_sc,
+        "delta": None,
+        "delta_pct": None,
+        "unit": "",
+        "target": "unloaded -> ok",
+        "status": eff_s_status,
+    })
+
+    eff_cb, eff_cc = base.get("eff_crypto_ok"), cand.get("eff_crypto_ok")
+    eff_c_status = "N/A"
+    if eff_cc is not None:
+        if eff_cc is False:
+            eff_c_status = "BREACH"
+            if "EFFACEABLE_CRYPTO_FAIL" not in safety_breaches:
+                safety_breaches.append("EFFACEABLE_CRYPTO_FAIL")
+            blocking_reasons.append(f"EFFACEABLE_CRYPTO_FAIL:crypto={cand.get('eff_crypto')!r}")
+            regressed_metrics.append("eff_crypto_ok")
+        elif eff_cb is False and eff_cc is True:
+            eff_c_status = "IMPROVED"
+            improvements.append("eff_crypto_ok(False->True)")
+        else:
+            eff_c_status = "UNCHANGED"
+    rows.append({
+        "key": "eff_crypto_ok",
+        "label": "Effaceable Crypto Health",
+        "category": "effaceable",
+        "base": base.get("eff_crypto"),
+        "cand": cand.get("eff_crypto"),
+        "delta": None,
+        "delta_pct": None,
+        "unit": "",
+        "target": "ok",
+        "status": eff_c_status,
+    })
+    _add_num("eff_werr", "Effaceable Write Errors (werr)", "effaceable", base.get("eff_werr"), cand.get("eff_werr"), lower_is_better=True, target="0", hard_max=0, hard_breach_code="EFFACEABLE_WERR_BREACH")
+
     # Top COM6 Noise Source Deltas
     b_pref = base.get("com6_prefix_counts") or {}
     c_pref = cand.get("com6_prefix_counts") or {}
@@ -581,6 +870,39 @@ def compare_waves(
             "delta": cv - bv,
             "delta_pct": _pct_delta(float(bv), float(cv)) if bv > 0 else (None if cv == 0 else 100.0),
         })
+
+    # Targeted 5-subsystem COM6 noise reduction summary (adsp, dgpu, MiniIOSurface, apple80211, periph-bt)
+    tn_rows: List[Dict[str, Any]] = []
+    tn_base_tot = 0
+    tn_cand_tot = 0
+    for tp_k in _TARGETED_NOISE_PREFIXES:
+        bv = int(b_pref.get(tp_k, 0))
+        cv = int(c_pref.get(tp_k, 0))
+        tn_base_tot += bv
+        tn_cand_tot += cv
+        red_pct: Optional[float]
+        if bv > 0:
+            red_pct = round(100.0 * (bv - cv) / float(bv), 1)
+        elif cv == 0:
+            red_pct = 0.0
+        else:
+            red_pct = -100.0
+        tn_rows.append({
+            "prefix": tp_k,
+            "base_lines": bv,
+            "cand_lines": cv,
+            "delta": cv - bv,
+            "reduction_pct": red_pct,
+        })
+    tn_tot_red = round(100.0 * (tn_base_tot - tn_cand_tot) / float(tn_base_tot), 1) if tn_base_tot > 0 else (0.0 if tn_cand_tot == 0 else -100.0)
+    targeted_noise_reduction = {
+        "prefixes": list(_TARGETED_NOISE_PREFIXES),
+        "rows": tn_rows,
+        "total_base_lines": tn_base_tot,
+        "total_cand_lines": tn_cand_tot,
+        "total_delta": tn_cand_tot - tn_base_tot,
+        "total_reduction_pct": tn_tot_red,
+    }
 
     # strict_p1_blockers diff
     b_blk = set(base.get("strict_p1_blockers") or [])
@@ -634,8 +956,9 @@ def compare_waves(
         "strict_p1_blockers_diff": strict_p1_diff,
         "metrics_table": rows,
         "noise_source_deltas": noise_deltas,
-        "base_summary": {k: v for k, v in base.items() if k not in ("com6_prefix_counts", "wifi", "cpu", "cam_stats")},
-        "cand_summary": {k: v for k, v in cand.items() if k not in ("com6_prefix_counts", "wifi", "cpu", "cam_stats")},
+        "targeted_noise_reduction": targeted_noise_reduction,
+        "base_summary": {k: v for k, v in base.items() if k not in ("com6_prefix_counts", "wifi", "cpu", "cam_stats", "gpu", "usb_pd", "usb_ncm", "haptic", "effaceable")},
+        "cand_summary": {k: v for k, v in cand.items() if k not in ("com6_prefix_counts", "wifi", "cpu", "cam_stats", "gpu", "usb_pd", "usb_ncm", "haptic", "effaceable")},
     }
 
 
@@ -694,6 +1017,22 @@ def render_wave_compare_markdown(
             ps = f" ({r['delta_pct']:+.1f}%)" if r.get("delta_pct") is not None else ""
             dv = f"{ds}{u}{ps}"
         lines.append(f"| {r['label']} | `{bv}` | `{cv}` | `{dv}` | {r.get('target') or '-'} | **{r['status']}** |")
+
+    tnr = diff.get("targeted_noise_reduction") or {}
+    if tnr.get("rows"):
+        lines.extend([
+            "",
+            f"## Targeted 5-Subsystem COM6 Noise Reduction (`{tnr.get('total_base_lines', 0)} -> {tnr.get('total_cand_lines', 0)}` lines, `{tnr.get('total_reduction_pct', 0.0):+.1f}%` reduction)",
+            f"| Target Prefix | {b_lbl} Lines | {c_lbl} Lines | Delta | Reduction |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ])
+        for row in tnr["rows"]:
+            rp = f"{row['reduction_pct']:+.1f}%" if row.get("reduction_pct") is not None else "-"
+            lines.append(f"| `{row['prefix']}` | {row['base_lines']} | {row['cand_lines']} | {row['delta']:+d} | {rp} |")
+        lines.append(
+            f"| **TOTAL (5 targets)** | **{tnr.get('total_base_lines', 0)}** | **{tnr.get('total_cand_lines', 0)}** "
+            f"| **{int(tnr.get('total_delta', 0)):+d}** | **{float(tnr.get('total_reduction_pct', 0.0)):+.1f}%** |"
+        )
 
     nd = diff.get("noise_source_deltas") or []
     if nd:
@@ -785,6 +1124,22 @@ def render_wave_compare_html(
             f"<td><span class='pill {pcls}'>{esc(st)}</span></td></tr>"
         )
 
+    tnr = diff.get("targeted_noise_reduction") or {}
+    tn_html_rows: List[str] = []
+    for row in tnr.get("rows") or []:
+        rp = f"{row['reduction_pct']:+.1f}%" if row.get("reduction_pct") is not None else "-"
+        tn_html_rows.append(
+            f"<tr><td><code>{esc(row['prefix'])}</code></td><td>{int(row['base_lines'])}</td>"
+            f"<td>{int(row['cand_lines'])}</td><td>{int(row['delta']):+d}</td><td>{esc(rp)}</td></tr>"
+        )
+    if tn_html_rows:
+        tn_html_rows.append(
+            f"<tr><td><b>TOTAL (5 targets)</b></td><td><b>{int(tnr.get('total_base_lines', 0))}</b></td>"
+            f"<td><b>{int(tnr.get('total_cand_lines', 0))}</b></td>"
+            f"<td><b>{int(tnr.get('total_delta', 0)):+d}</b></td>"
+            f"<td><b>{float(tnr.get('total_reduction_pct', 0.0)):+.1f}%</b></td></tr>"
+        )
+
     n_rows: List[str] = []
     for row in (diff.get("noise_source_deltas") or [])[:12]:
         ps = f"{row['delta_pct']:+.1f}%" if row.get("delta_pct") is not None else "-"
@@ -818,6 +1173,8 @@ def render_wave_compare_html(
         f"<section class=\"card\"><h2>Key KPI Visual Delta</h2>{_render_compare_svg(diff)}</section>\n"
         f"<section class=\"card\"><h2>Core Real-Silicon Metrics</h2><table><thead><tr><th>Metric</th><th>{esc(b_lbl)}</th><th>{esc(c_lbl)}</th><th>Delta</th><th>Target</th><th>Status</th></tr></thead>"
         "<tbody>" + "\n".join(m_rows) + "</tbody></table></section>\n"
+        f"<section class=\"card\"><h2>Targeted 5-Subsystem COM6 Noise Reduction</h2><table><thead><tr><th>Target Prefix</th><th>{esc(b_lbl)}</th><th>{esc(c_lbl)}</th><th>Delta</th><th>Reduction</th></tr></thead>"
+        "<tbody>" + ("\n".join(tn_html_rows) or "<tr><td colspan='5'>No targeted prefixes observed.</td></tr>") + "</tbody></table></section>\n"
         f"<section class=\"card\"><h2>Top COM6 Serial Noise Sources Delta</h2><table><thead><tr><th>Prefix</th><th>{esc(b_lbl)}</th><th>{esc(c_lbl)}</th><th>Delta</th><th>Change</th></tr></thead>"
         "<tbody>" + ("\n".join(n_rows) or "<tr><td colspan='5'>No serial prefixes observed.</td></tr>") + "</tbody></table></section>\n"
         "<footer>Generated offline by scripts/cam_eval/wave_compare_live.py (zero external assets).</footer>\n"
@@ -847,6 +1204,11 @@ def _make_offline_w17b_vs_w18_fixtures() -> Tuple[Dict[str, Any], str, Dict[str,
                 "c0_sgi=683 c0_tmr=34 c0_err=0(0) c0_stray=0 cl5_storm=0 cl5_bright=2 gavg=0% gema=0% "
                 "gov_eff=1 batt_dc=330 btherm=0/1 bslumb=2/4 cema=1/0 qlt=0 dem=4/0 gslp=2000 cl5_bo=0/3 td_ign=0"
             ),
+            "hw.nx789j_gpu_stats": "slumber=1 idle_bw=1 bus=2 bus_kbps=2136718 scratch_nc=0 splash_zc=0",
+            "hw.nx789j_usb_pd_stats": "online=1 temp_dc=-2730 pmic_wr=0 vbus_mv=5020 ibus_ma=1180",
+            "hw.nx789j_usb_ncm_stats": "rx_pkt=225 tx_pkt=23 rx_drop=0 rx_err=0",
+            "hw.nx789j_haptic_stats": "dropped=5 broken=0 off_res=49 periods=55 tail=8",
+            "hw.nx789j_effaceable": "state=unloaded crypto=ok lockers=0 werr=0",
             "hw.nx789j_cam_ois": "\u0001",
         },
         "checks": {
@@ -876,6 +1238,8 @@ def _make_offline_w17b_vs_w18_fixtures() -> Tuple[Dict[str, Any], str, Dict[str,
         + "HakiosBaseband: wms err cid=1 msg=0x0020 err=0x0038 local=0\n"
         + "HakiosBaseband: wms err cid=1 msg=0x0020 err=0x0038 local=0\n"
         + ("adsp: ping\n" * 60)
+        + ("dgpu: power state tick\n" * 40)
+        + ("MiniIOSurface: stats\n" * 50)
         + ("apple80211: configd gets 12/1\n" * 40)
         + ("periph-bt: file entry\n" * 30)
     )
@@ -897,6 +1261,11 @@ def _make_offline_w17b_vs_w18_fixtures() -> Tuple[Dict[str, Any], str, Dict[str,
                 .replace("cl5_den=1096", "cl5_den=195")
                 + " dcl5_inh=12/180 tpress=0 bcap=0"
             ),
+            "hw.nx789j_gpu_stats": "slumber=1 idle_bw=1 bus=0 bus_kbps=0 slumber_bus_kbps=0 sl_bw_blk=1 scratch_nc=1 splash_zc=1",
+            "hw.nx789j_usb_pd_stats": "online=1 temp_dc=340 pmic_wr=0 vbus_mv=5015 ibus_ma=1150",
+            "hw.nx789j_usb_ncm_stats": "rx_pkt=410 tx_pkt=128 rx_drop=0 rx_err=0 tx_zc=124 rx_zc=398",
+            "hw.nx789j_haptic_stats": "dropped=0 broken=0 off_res=4 periods=55 tail=2",
+            "hw.nx789j_effaceable": "state=ok crypto=ok lockers=8 werr=0",
             "hw.nx789j_cam_ois": "\u0001",
         },
         "checks": {
@@ -916,6 +1285,8 @@ def _make_offline_w17b_vs_w18_fixtures() -> Tuple[Dict[str, Any], str, Dict[str,
         c6f._make_offline_healthy_com6_log()
         + "dcpu: governor: cpu 2400000 kHz (level 10/13, busiest 92%) prime 2476800 kHz (level 8/11, busiest 88%); GPU 342 MHz; hottest 74.1 C (sensor 104), the GPU's 49 C\n"
         + ("adsp: summary\n" * 10)
+        + ("dgpu: slumber ok\n" * 4)
+        + ("MiniIOSurface: ready\n" * 5)
         + ("apple80211: state change\n" * 5)
         + ("periph-bt: compact summary\n" * 1)
     )
@@ -923,14 +1294,15 @@ def _make_offline_w17b_vs_w18_fixtures() -> Tuple[Dict[str, Any], str, Dict[str,
 
 
 def run_offline_wave_compare_suite() -> Dict[str, Any]:
-    """Deterministic CI suite: 1 full v58-wave17b -> v58-wave18 convergence PASS + 7 fail-closed negative guards."""
+    """Deterministic CI suite: 1 full v58-wave17b -> v58-wave18/19 convergence PASS + 9 fail-closed negative guards."""
     b_acc, b_c6, c_acc, c_c6 = _make_offline_w17b_vs_w18_fixtures()
     m_base = extract_wave_metrics(b_acc, b_c6, label="v58-wave17b", source="v58_wave17b.log")
     m_cand = extract_wave_metrics(c_acc, c_c6, label="v58-wave18", source="v58_wave18.log")
     d_ok = compare_waves(m_base, m_cand)
-    ht_ok = render_wave_compare_html(d_ok, title="Wave 44 <script>wc()</script>")
+    ht_ok = render_wave_compare_html(d_ok, title="Wave 45 <script>wc()</script>")
     md_ok = render_wave_compare_markdown(d_ok)
 
+    tnr = d_ok.get("targeted_noise_reduction") or {}
     sc_checks = {
         "verdict_pass_improved": d_ok["verdict"] == "PASS" and d_ok["trend_outcome"] == "IMPROVED" and d_ok["overall_pass"] is True,
         "strict_p1_blockers_all_resolved": len(d_ok["strict_p1_blockers_diff"]["base_blockers"]) == 4 and len(d_ok["strict_p1_blockers_diff"]["cand_blockers"]) == 0,
@@ -939,6 +1311,11 @@ def run_offline_wave_compare_suite() -> Dict[str, Any]:
         "cam3ad_rss_under_368mb": m_base["cam3ad_peak_rss_mb"] == 555.0 and m_cand["cam3ad_peak_rss_mb"] < 368.0,
         "bt_acm_usb_zero": m_cand["bluetoothd_exits"] == 0 and m_cand["acm_aks_unique"] == 0 and m_cand["usb_loss_max_contention"] == 0,
         "ois_raw_byte_parsed": m_base["cam_ois_value"] == 1 and m_cand["cam_ois_value"] == 1,
+        "gpu_slumber_bw_zeroed": m_base["gpu_slumber_bus_kbps"] == 2136718 and m_cand["gpu_slumber_bus_kbps"] == 0,
+        "usb_pd_temp_valid_and_ro": m_base["usb_pd_temp_dc"] == -2730 and m_base["usb_pd_temp_valid"] is False and m_cand["usb_pd_temp_dc"] == 340 and m_cand["usb_pd_temp_valid"] is True and m_cand["usb_pd_pmic_wr"] == 0,
+        "usb_ncm_zcopy_active": m_base["usb_ncm_zc_total"] is None and m_cand["usb_ncm_zc_total"] == 522,
+        "haptic_and_effaceable_converged": m_base["haptic_dropped"] == 5 and m_cand["haptic_dropped"] == 0 and m_base["eff_state"] == "unloaded" and m_cand["eff_state"] == "ok" and m_cand["eff_werr"] == 0,
+        "targeted_5_noise_reduction_present": len(tnr.get("rows") or []) == 5 and tnr.get("total_base_lines", 0) > tnr.get("total_cand_lines", 0) and tnr.get("total_reduction_pct", 0.0) >= 80.0 and "Targeted 5-Subsystem COM6 Noise Reduction" in md_ok and "Targeted 5-Subsystem COM6 Noise Reduction" in ht_ok,
         "html_xss_zero_cdn_zero_pii_lf": (
             ht_ok.startswith("<!DOCTYPE html>")
             and "\r" not in ht_ok and "\r" not in md_ok
@@ -1002,6 +1379,34 @@ def run_offline_wave_compare_suite() -> Dict[str, Any]:
             c_acc,
             c_c6 + "QCOM USB LOSS overflow=0 contention=120 transport=0\n",
         ),
+        (
+            "neg_cand_gpu_slumber_bw_leak_and_pd_sentinel",
+            dict(
+                c_acc,
+                sysctls=dict(
+                    c_acc["sysctls"],
+                    **{
+                        "hw.nx789j_gpu_stats": "slumber=1 idle_bw=1 bus=2 bus_kbps=2136718 slumber_bus_kbps=2136718",
+                        "hw.nx789j_usb_pd_stats": "online=1 temp_dc=-2730 pmic_wr=1 vbus_mv=5015 ibus_ma=1150",
+                    },
+                ),
+            ),
+            c_c6,
+        ),
+        (
+            "neg_cand_haptic_dropped_and_effaceable_werr",
+            dict(
+                c_acc,
+                sysctls=dict(
+                    c_acc["sysctls"],
+                    **{
+                        "hw.nx789j_haptic_stats": "dropped=5 broken=1 off_res=49 periods=55 tail=8",
+                        "hw.nx789j_effaceable": "state=unloaded crypto=fail lockers=0 werr=2",
+                    },
+                ),
+            ),
+            c_c6,
+        ),
     ]
 
     tp = sp
@@ -1010,7 +1415,11 @@ def run_offline_wave_compare_suite() -> Dict[str, Any]:
     # Compare against clean m_cand as baseline for pure P1 regressions where base had P1>0
     for gname, g_acc, g_c6 in neg_cases:
         mg = extract_wave_metrics(g_acc, g_c6, label=gname, source=gname)
-        ref_base = m_cand if gname in ("neg_cand_bluetoothd_and_acm_aks_p1_regression", "neg_cand_usb_loss_contention_regression") else m_base
+        ref_base = m_cand if gname in (
+            "neg_cand_bluetoothd_and_acm_aks_p1_regression",
+            "neg_cand_usb_loss_contention_regression",
+            "neg_cand_haptic_dropped_and_effaceable_werr",
+        ) else m_base
         dg = compare_waves(ref_base, mg)
         caught = (not dg["overall_pass"]) and dg["has_regression"] is True
         neg_guards[gname] = "CAUGHT" if caught else "MISSED"

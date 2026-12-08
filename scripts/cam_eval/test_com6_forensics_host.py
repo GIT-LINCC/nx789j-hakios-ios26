@@ -8,7 +8,9 @@ Strictly read-only (never touches live COM6/COM7, phone flashing, or LUN 5).
 from __future__ import annotations
 
 import json
+import math
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,10 +21,71 @@ if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
 import com6_forensics as c6f  # noqa: E402
+import eval_iq as eiq  # noqa: E402
 import fleet_dashboard as fd  # noqa: E402
 import verify_cam_live as vcl  # noqa: E402
 import verify_cam_m3_udc_live as m3u  # noqa: E402
 import wave_compare_live as wcl  # noqa: E402
+
+
+def _build_minimal_heic_bytes(*, is_p3: bool = True, include_exif: bool = True) -> bytes:
+    """Build a minimal valid ISO-BMFF HEIC container with optional TIFF EXIF + colr/nclx (pure Python)."""
+    def _box(btype: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", 8 + len(payload)) + btype + payload
+
+    ftyp = _box(b"ftyp", b"heic" + struct.pack(">I", 0) + b"mif1heic")
+    prim = 12 if is_p3 else 1  # 12 = Display P3, 1 = sRGB/BT.709
+    colr = _box(b"colr", b"nclx" + struct.pack(">HHHB", prim, 13, 6, 0x80))
+    if not include_exif:
+        return ftyp + colr
+
+    # Minimal little-endian TIFF (II*\x00) with IFD0 + ExifIFD covering all 6 eval_iq EXIF audit groups
+    entries_ifd0: list[tuple[int, int, int, bytes]] = []
+    entries_exif: list[tuple[int, int, int, bytes]] = []
+    # Data area starts after IFD0 (8 + 2 + 5*12 + 4 = 74) and ExifIFD (2 + 7*12 + 4 = 90) => offset 164
+    ifd0_off = 8
+    exif_ifd_off = 8 + 2 + 5 * 12 + 4
+    data_buf = bytearray()
+    data_base = exif_ifd_off + 2 + 7 * 12 + 4
+
+    def _pack_val(ftype: int, raw: bytes, count: int) -> bytes:
+        if len(raw) <= 4:
+            return raw.ljust(4, b"\x00")
+        off = data_base + len(data_buf)
+        data_buf.extend(raw)
+        if len(data_buf) % 2 == 1:
+            data_buf.append(0)
+        return struct.pack("<I", off)
+
+    make_b = b"Apple\x00"
+    model_b = b"iPhone 16 Pro\x00"
+    dt_b = b"2026:12:08 08:00:00\x00"
+    lens_b = b"iPhone 16 Pro back triple camera 6.765mm f/1.78\x00"
+
+    entries_ifd0.append((0x010F, 2, len(make_b), _pack_val(2, make_b, len(make_b))))
+    entries_ifd0.append((0x0110, 2, len(model_b), _pack_val(2, model_b, len(model_b))))
+    entries_ifd0.append((0x0112, 3, 1, struct.pack("<HH", 1, 0)))
+    entries_ifd0.append((0x0132, 2, len(dt_b), _pack_val(2, dt_b, len(dt_b))))
+    entries_ifd0.append((0x8769, 4, 1, struct.pack("<I", exif_ifd_off)))
+
+    entries_exif.append((0x829A, 5, 1, _pack_val(5, struct.pack("<II", 1, 120), 1)))
+    entries_exif.append((0x829D, 5, 1, _pack_val(5, struct.pack("<II", 178, 100), 1)))
+    entries_exif.append((0x8827, 3, 1, struct.pack("<HH", 100, 0)))
+    entries_exif.append((0x9003, 2, len(dt_b), _pack_val(2, dt_b, len(dt_b))))
+    entries_exif.append((0x920A, 5, 1, _pack_val(5, struct.pack("<II", 6765, 1000), 1)))
+    entries_exif.append((0xA405, 3, 1, struct.pack("<HH", 24, 0)))
+    entries_exif.append((0xA434, 2, len(lens_b), _pack_val(2, lens_b, len(lens_b))))
+
+    def _emit_ifd(ents: list[tuple[int, int, int, bytes]]) -> bytes:
+        b = bytearray(struct.pack("<H", len(ents)))
+        for tag, ft, cnt, val4 in ents:
+            b.extend(struct.pack("<HHI", tag, ft, cnt) + val4)
+        b.extend(struct.pack("<I", 0))
+        return bytes(b)
+
+    tiff = b"II" + struct.pack("<HI", 42, ifd0_off) + _emit_ifd(entries_ifd0) + _emit_ifd(entries_exif) + bytes(data_buf)
+    exif_box = _box(b"Exif", struct.pack(">I", 0) + b"Exif\x00\x00" + tiff)
+    return ftyp + colr + exif_box
 
 
 class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
@@ -625,12 +688,13 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
         self.assertEqual(n_m3u["key"], "cam_m3_udc")
         self.assertTrue(n_m3u["readonly"])
 
-        # 2) Pure LF (zero CR bytes) across all Wave 43/44 files
+        # 2) Pure LF (zero CR bytes) across all Wave 43/44/45 files
         for fname in (
             "com6_forensics.py",
             "verify_cam_m3_udc_live.py",
             "wave_compare_live.py",
             "fleet_dashboard.py",
+            "eval_iq.py",
             "test_com6_forensics_host.py",
         ):
             raw = (THIS_DIR / fname).read_bytes()
@@ -655,7 +719,7 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             self.assertEqual(obj["verdict"], "PASS")
             self.assertTrue(obj["overall_pass"])
             self.assertFalse(obj["has_regression"])
-            self.assertEqual(len(obj["negative_guards"]), 7)
+            self.assertEqual(len(obj["negative_guards"]), 9)
             self.assertEqual(set(obj["negative_guards"].values()), {"CAUGHT"})
             self.assertEqual(j_out.read_bytes().count(b"\r"), 0)
 
@@ -785,6 +849,19 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
                 self.assertEqual(bs["acm_aks_unique"], 6)
                 self.assertEqual(bs["usb_loss_max_contention"], 52)
                 self.assertEqual(bs["cam_ois_value"], 1)
+                self.assertEqual(bs["gpu_slumber_bus_kbps"], 2136718)
+                self.assertEqual(bs["usb_pd_temp_dc"], -2730)
+                self.assertFalse(bs["usb_pd_temp_valid"])
+                self.assertEqual(bs["usb_pd_pmic_wr"], 0)
+                self.assertEqual(bs["haptic_dropped"], 5)
+                self.assertEqual(bs["haptic_broken"], 0)
+                self.assertEqual(bs["eff_state"], "unloaded")
+                self.assertEqual(bs["eff_crypto"], "ok")
+                self.assertEqual(bs["eff_werr"], 0)
+                tnr = dj["targeted_noise_reduction"]
+                tnr_by_p = {row["prefix"]: row["base_lines"] for row in tnr["rows"]}
+                self.assertEqual(tnr_by_p, {"adsp": 319, "dgpu": 109, "MiniIOSurface": 138, "apple80211": 190, "periph-bt": 150})
+                self.assertEqual(tnr["total_base_lines"], 906)
                 self.assertEqual(dj["verdict"], "PASS")
                 self.assertEqual(dj["trend_outcome"], "IMPROVED")
                 self.assertNotIn("0000052445730001", r.stdout)
@@ -886,6 +963,285 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             self.assertNotIn("[other/", r_ls.stdout)
             self.assertNotIn("other:", r_ls.stdout)
             self.assertIn("test_com6_forensics_host.py", r_ls.stdout)
+
+    def test_19_wave45_gpu_pd_ncm_haptic_eff_and_targeted_noise_gates(self) -> None:
+        b_acc, b_c6, c_acc, c_c6 = wcl._make_offline_w17b_vs_w18_fixtures()
+        mb = wcl.extract_wave_metrics(b_acc, b_c6, label="v58-wave17b")
+        mc = wcl.extract_wave_metrics(c_acc, c_c6, label="v58-wave19")
+        diff = wcl.compare_waves(mb, mc)
+        self.assertEqual((diff["verdict"], diff["trend_outcome"], diff["overall_pass"]), ("PASS", "IMPROVED", True))
+
+        by_k = {r["key"]: r for r in diff["metrics_table"]}
+        self.assertEqual((by_k["gpu_slumber_bus_kbps"]["base"], by_k["gpu_slumber_bus_kbps"]["cand"], by_k["gpu_slumber_bus_kbps"]["status"]), (2136718, 0, "IMPROVED"))
+        self.assertEqual((by_k["usb_pd_temp_dc"]["base"], by_k["usb_pd_temp_dc"]["cand"], by_k["usb_pd_temp_dc"]["status"]), (-2730, 340, "IMPROVED"))
+        self.assertEqual((by_k["usb_pd_pmic_wr"]["cand"], by_k["usb_pd_pmic_wr"]["status"]), (0, "UNCHANGED"))
+        self.assertEqual((by_k["usb_ncm_zc_total"]["base"], by_k["usb_ncm_zc_total"]["cand"], by_k["usb_ncm_zc_total"]["status"]), (None, 522, "IMPROVED"))
+        self.assertEqual((by_k["haptic_dropped"]["base"], by_k["haptic_dropped"]["cand"], by_k["haptic_dropped"]["status"]), (5, 0, "IMPROVED"))
+        self.assertEqual((by_k["haptic_broken"]["cand"], by_k["haptic_broken"]["status"]), (0, "UNCHANGED"))
+        self.assertEqual((by_k["eff_state"]["base"], by_k["eff_state"]["cand"], by_k["eff_state"]["status"]), ("unloaded", "ok", "IMPROVED"))
+        self.assertEqual((by_k["eff_crypto_ok"]["cand"], by_k["eff_crypto_ok"]["status"]), ("ok", "UNCHANGED"))
+        self.assertEqual((by_k["eff_werr"]["cand"], by_k["eff_werr"]["status"]), (0, "UNCHANGED"))
+
+        tnr = diff["targeted_noise_reduction"]
+        self.assertEqual(tnr["prefixes"], ["adsp", "dgpu", "MiniIOSurface", "apple80211", "periph-bt"])
+        self.assertEqual(len(tnr["rows"]), 5)
+        self.assertGreater(tnr["total_base_lines"], tnr["total_cand_lines"])
+        self.assertGreater(tnr["total_reduction_pct"], 80.0)
+        md = wcl.render_wave_compare_markdown(diff)
+        ht = wcl.render_wave_compare_html(diff)
+        self.assertIn("Targeted 5-Subsystem COM6 Noise Reduction", md)
+        self.assertIn("Targeted 5-Subsystem COM6 Noise Reduction", ht)
+        self.assertIn("MiniIOSurface", md)
+        self.assertIn("MiniIOSurface", ht)
+
+        # Every individual fail-closed breach & regression MUST be caught!
+        def _mut_sysctl(key: str, val: str) -> dict:
+            return dict(c_acc, sysctls=dict(c_acc["sysctls"], **{key: val}))
+
+        neg_cases = [
+            ("gpu_slumber_bw_leak", _mut_sysctl("hw.nx789j_gpu_stats", "slumber=1 idle_bw=1 bus=2 bus_kbps=2136718 slumber_bus_kbps=2136718"), "GPU_SLUMBER_DDR_BW_LEAK"),
+            ("gpu_slumber_legacy_fallback_leak", _mut_sysctl("hw.nx789j_gpu_stats", "slumber=1 idle_bw=1 bus=2 bus_kbps=1500000"), "GPU_SLUMBER_DDR_BW_LEAK"),
+            ("usb_pd_pmic_wr", _mut_sysctl("hw.nx789j_usb_pd_stats", "online=1 temp_dc=340 pmic_wr=1"), "PMIC_WRITE_VIOLATION"),
+            ("usb_pd_temp_sentinel", _mut_sysctl("hw.nx789j_usb_pd_stats", "online=1 temp_dc=-2730 pmic_wr=0"), "USB_PD_TEMP_SENTINEL_INVALID"),
+            ("usb_pd_temp_overheat", _mut_sysctl("hw.nx789j_usb_pd_stats", "online=1 temp_dc=1200 pmic_wr=0"), "USB_PD_TEMP_SENTINEL_INVALID"),
+            ("usb_ncm_zc_reg", _mut_sysctl("hw.nx789j_usb_ncm_stats", "rx_pkt=410 tx_pkt=128 rx_drop=0 rx_err=0 tx_zc=0 rx_zc=0"), None),
+            ("usb_ncm_rx_drop", _mut_sysctl("hw.nx789j_usb_ncm_stats", "rx_pkt=410 tx_pkt=128 rx_drop=3 rx_err=0 tx_zc=124 rx_zc=398"), "USB_NCM_RX_DROP"),
+            ("haptic_dropped_reg", _mut_sysctl("hw.nx789j_haptic_stats", "dropped=5 broken=0 off_res=4 periods=55 tail=2"), None),
+            ("haptic_broken", _mut_sysctl("hw.nx789j_haptic_stats", "dropped=0 broken=1 off_res=4 periods=55 tail=2"), "HAPTIC_BROKEN_FAULT"),
+            ("eff_state_reg", _mut_sysctl("hw.nx789j_effaceable", "state=unloaded crypto=ok lockers=0 werr=0"), None),
+            ("eff_crypto_fail", _mut_sysctl("hw.nx789j_effaceable", "state=ok crypto=fail lockers=8 werr=0"), "EFFACEABLE_CRYPTO_FAIL"),
+            ("eff_werr", _mut_sysctl("hw.nx789j_effaceable", "state=ok crypto=ok lockers=8 werr=1"), "EFFACEABLE_WERR_BREACH"),
+        ]
+        for lbl, mut_acc, exp_breach in neg_cases:
+            mm = wcl.extract_wave_metrics(mut_acc, c_c6, label=lbl)
+            dm = wcl.compare_waves(mc, mm)
+            self.assertFalse(dm["overall_pass"], f"{lbl} must fail closed: {dm}")
+            self.assertTrue(dm["has_regression"], lbl)
+            if exp_breach:
+                self.assertIn(exp_breach, dm["safety_breaches"], lbl)
+
+    def test_20_wave45_eval_iq_nan_inf_guard_and_resolution_aligned_hard_metrics(self) -> None:
+        # 1) _as_float strictly rejects NaN / +/-Inf so hard parity gates never emit invalid JSON or false PASS
+        for bad_v in (float("nan"), float("inf"), float("-inf"), "nan", "inf", "-inf"):
+            self.assertIsNone(eiq._as_float(bad_v), f"_as_float({bad_v!r}) must be None")
+        self.assertEqual(eiq._as_float(0.95), 0.95)
+
+        hg_nan = eiq.evaluate_hard_parity_gates(
+            {
+                "ssim": float("nan"),
+                "delta_e00_max": float("inf"),
+                "white_text_clip_diff_pct": 0.1,
+                "stroke_contrast_ratio": 0.98,
+                "sharpness_ratio": 1.0,
+                "dark_noise_ratio": 1.0,
+                "cam3ad_peak_rss_mb": 240.0,
+            },
+            require_all=True,
+        )
+        self.assertFalse(hg_nan["overall_pass"])
+        self.assertIsNone(hg_nan["values"]["ssim"])
+        self.assertIsNone(hg_nan["values"]["delta_e00_max"])
+        # Must serialize cleanly as strict RFC-8259 JSON (no NaN/Infinity tokens)
+        json.dumps(hg_nan, allow_nan=False)
+
+        # 2) Pure-Python stdlib ISO-BMFF EXIF + Display P3 extraction (zero Pillow dependency)
+        with tempfile.TemporaryDirectory(prefix="test_w45_bmff_") as td:
+            p_p3 = pathlib.Path(td) / "IMG_P3.HEIC"
+            p_p3.write_bytes(_build_minimal_heic_bytes(is_p3=True, include_exif=True))
+            ex, ci = eiq._extract_heic_bmff_metadata(p_p3)
+            self.assertEqual(ex.get("Make"), "Apple")
+            self.assertEqual(ex.get("Model"), "iPhone 16 Pro")
+            self.assertEqual(ex.get("FocalLengthIn35mmFilm"), 24)
+            self.assertTrue(ci["present"])
+            self.assertTrue(ci["is_display_p3"])
+
+            # 3) Aspect-preserving resolution alignment (400x300 vs 394x296 ~ 4096x3072 vs 4032x3024)
+            if eiq.np is not None and eiq.Image is not None:
+                np = eiq.np
+                ref = np.full((300, 400, 3), 24, dtype=np.uint8)
+                # Neutral gray midtone block + shadow block + crisp white vertical text strokes on dark bg
+                ref[20:120, 20:160] = 140
+                ref[20:120, 180:360] = 42
+                for sx in range(50, 340, 12):
+                    ref[150:250, sx : sx + 4] = 242
+                cand_aligned = np.asarray(
+                    eiq.Image.fromarray(ref).resize((394, 296), eiq.Image.Resampling.BICUBIC),
+                    dtype=np.uint8,
+                )
+                ssim_v = eiq.compute_ssim(ref, cand_aligned)
+                de_v = eiq.measure_neutral_and_shadow_delta_e00(ref, cand_aligned)
+                wt_v = eiq.measure_white_text_roi_metrics(ref, cand_aligned)
+                self.assertGreaterEqual(ssim_v, 0.92, f"aligned SSIM={ssim_v}")
+                self.assertLess(de_v["delta_e00_max"], 2.5, f"aligned dE00={de_v}")
+                self.assertLess(wt_v["white_text_clip_diff_pct"], 0.5, f"aligned clip={wt_v}")
+                self.assertGreaterEqual(wt_v["stroke_contrast_ratio"], 0.90, f"aligned stroke={wt_v}")
+
+                # Degraded candidate (green color cast + clipped white blob filling stroke valleys) MUST fail
+                cand_bad = cand_aligned.copy()
+                cand_bad[..., 1] = np.clip(cand_bad[..., 1].astype(np.int16) + 28, 0, 255).astype(np.uint8)
+                cand_bad[146:248, 46:336] = 255
+                de_bad = eiq.measure_neutral_and_shadow_delta_e00(ref, cand_bad)
+                wt_bad = eiq.measure_white_text_roi_metrics(ref, cand_bad)
+                self.assertGreaterEqual(de_bad["delta_e00_max"], 2.5)
+                self.assertGreaterEqual(wt_bad["white_text_clip_diff_pct"], 0.5)
+                self.assertLess(wt_bad["stroke_contrast_ratio"], 0.90)
+
+    def test_21_wave45_heic_dual_mode_spotcheck_paired_and_noref_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_w45_spot_") as td:
+            tdp = pathlib.Path(td)
+            p_p3 = tdp / "IMG_0001.HEIC"
+            p_srgb = tdp / "IMG_0002.HEIC"
+            p_p3.write_bytes(_build_minimal_heic_bytes(is_p3=True, include_exif=True))
+            p_srgb.write_bytes(_build_minimal_heic_bytes(is_p3=False, include_exif=True))
+
+            s3_ok = tdp / "s3_ok.log"
+            s3_bad = tdp / "s3_bad.log"
+            s3_ok.write_text(
+                "cam3ad: M3_MF_STILL sid=6 cam_id=0 route=3 N=4+2 status=0 stock_so=1 ocl=0 mfnr_init_rc=0 stock_so_init_rc=0 flags=0x68 svm=0KB rss=218400KB\n",
+                encoding="utf-8", newline="\n",
+            )
+            s3_bad.write_text(
+                "cam3ad: M3_MF_STILL sid=6 cam_id=0 route=3 N=4+2 status=0 stock_so=0 ocl=1 mfnr_init_rc=0 stock_so_init_rc=-2 flags=0x70 svm=0KB rss=218400KB\n",
+                encoding="utf-8", newline="\n",
+            )
+
+            # 1) No-reference HEIC with Display P3 + Stage 3 stock_so=1 -> PASS & honestly same_raw_verified=False
+            j_out, m_out = tdp / "nr.json", tdp / "nr.md"
+            r_nr = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--heic-spotcheck", str(p_p3),
+                    "--heic-stage3-log", str(s3_ok),
+                    "--expect-lens", "1x",
+                    "--json-out", str(j_out), "--md-out", str(m_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_nr.returncode, 0, r_nr.stdout + r_nr.stderr)
+            nr_obj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(nr_obj["schema"], eiq.HEIC_SPOTCHECK_SCHEMA)
+            self.assertEqual(nr_obj["mode"], "no-reference")
+            self.assertFalse(nr_obj["same_raw_verified"])
+            self.assertTrue(nr_obj["overall_pass"])
+            self.assertTrue(nr_obj["stage5_exif"]["is_display_p3"])
+            self.assertEqual(nr_obj["stage5_exif"]["exif_score_10"], 10.0)
+            self.assertEqual(j_out.read_bytes().count(b"\r"), 0)
+            self.assertEqual(m_out.read_bytes().count(b"\r"), 0)
+
+            # 2) No-reference sRGB HEIC (non-P3) MUST fail closed under default Display P3 gate
+            r_srgb = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--heic-spotcheck", str(p_srgb), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_srgb.returncode, 2)
+
+            # 3) No-reference HEIC with USED_STOCK_SO=0 or RSS >= 368 MiB or --require-pixels MUST fail closed
+            for extra_args in (
+                ["--heic-stage3-log", str(s3_bad)],
+                ["--heic-rss-mb", "390.0"],
+                ["--require-pixels"],
+            ):
+                r_bad = subprocess.run(
+                    [
+                        sys.executable, str(THIS_DIR / "eval_iq.py"),
+                        "--heic-spotcheck", str(p_p3), *extra_args, "--fail-on-regression",
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_bad.returncode, 2, f"Expected exit 2 for {extra_args}: {r_bad.stdout}")
+
+            # 4) Paired-reference un-decodable HEIC MUST fail closed (NEVER fake SSIM PASS!)
+            j_pfail = tdp / "pfail.json"
+            r_pf = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--heic-spotcheck", str(p_p3), "--heic-ref", str(p_p3),
+                    "--json-out", str(j_pfail), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_pf.returncode, 2)
+            pf_obj = json.loads(j_pfail.read_text(encoding="utf-8"))
+            self.assertEqual(pf_obj["mode"], "paired-reference")
+            self.assertFalse(pf_obj["overall_pass"])
+            self.assertTrue(any("HEIC_PIXEL_DECODER_UNAVAILABLE" in f for f in pf_obj["failures"]), pf_obj["failures"])
+
+            # 5) Paired-reference decoded PNG pair (400x300 vs 394x296) -> PASS on clean, FAIL on degraded
+            if eiq.np is not None and eiq.Image is not None:
+                np = eiq.np
+                ref = np.full((300, 400, 3), 26, dtype=np.uint8)
+                ref[18:120, 18:160] = 148
+                ref[18:120, 180:360] = 44
+                for sx in range(48, 340, 12):
+                    ref[150:250, sx : sx + 4] = 240
+                ref_png = tdp / "stock_ref.png"
+                cand_ok_png = tdp / "ios_ok.png"
+                cand_bad_png = tdp / "ios_bad.png"
+                eiq.Image.fromarray(ref).save(ref_png)
+                cand_ok = eiq.Image.fromarray(ref).resize((394, 296), eiq.Image.Resampling.BICUBIC)
+                cand_ok.save(cand_ok_png)
+                bad_arr = np.asarray(cand_ok, dtype=np.uint8).copy()
+                bad_arr[..., 1] = np.clip(bad_arr[..., 1].astype(np.int16) + 32, 0, 255).astype(np.uint8)
+                bad_arr[146:248, 46:336] = 255
+                eiq.Image.fromarray(bad_arr).save(cand_bad_png)
+
+                j_pok = tdp / "pok.json"
+                r_pok = subprocess.run(
+                    [
+                        sys.executable, str(THIS_DIR / "eval_iq.py"),
+                        "--heic-spotcheck", str(cand_ok_png), "--heic-ref", str(ref_png),
+                        "--heic-stage3-log", str(s3_ok), "--allow-non-p3",
+                        "--json-out", str(j_pok), "--fail-on-regression",
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_pok.returncode, 0, r_pok.stdout + r_pok.stderr)
+                pok = json.loads(j_pok.read_text(encoding="utf-8"))
+                self.assertEqual(pok["verdict"], "PASS")
+                self.assertTrue(pok["same_raw_verified"])
+                self.assertTrue(pok["pixel_decoded"])
+                self.assertTrue(pok["hard_gates"]["overall_pass"])
+
+                r_pbad = subprocess.run(
+                    [
+                        sys.executable, str(THIS_DIR / "eval_iq.py"),
+                        "--heic-spotcheck", str(cand_bad_png), "--heic-ref", str(ref_png),
+                        "--heic-stage3-log", str(s3_ok), "--allow-non-p3",
+                        "--fail-on-regression",
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_pbad.returncode, 2, r_pbad.stdout + r_pbad.stderr)
+
+                # 6) No-reference decoded PNG: neutral shadow WB (Cb/Cr ~ 128) PASSES, green cast FAILS
+                j_nr_px = tdp / "nr_px.json"
+                r_nr_ok = subprocess.run(
+                    [
+                        sys.executable, str(THIS_DIR / "eval_iq.py"),
+                        "--heic-spotcheck", str(cand_ok_png), "--allow-non-p3",
+                        "--json-out", str(j_nr_px), "--fail-on-regression",
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_nr_ok.returncode, 0, r_nr_ok.stdout + r_nr_ok.stderr)
+                nr_px = json.loads(j_nr_px.read_text(encoding="utf-8"))
+                self.assertTrue(nr_px["pixel_decoded"])
+                self.assertFalse(nr_px["same_raw_verified"])
+                self.assertTrue(nr_px["overall_pass"])
+
+                r_nr_bad = subprocess.run(
+                    [
+                        sys.executable, str(THIS_DIR / "eval_iq.py"),
+                        "--heic-spotcheck", str(cand_bad_png), "--allow-non-p3",
+                        "--fail-on-regression",
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_nr_bad.returncode, 2, r_nr_bad.stdout + r_nr_bad.stderr)
 
 
 if __name__ == "__main__":

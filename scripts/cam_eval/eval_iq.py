@@ -35,6 +35,7 @@ import pathlib
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -171,6 +172,88 @@ def _parse_icc_profile_name(icc_bytes: Optional[bytes]) -> Dict[str, Any]:
     }
 
 
+def _parse_tiff_exif_stdlib(tiff_bytes: bytes) -> Dict[str, Any]:
+    """Pure-Python minimal TIFF/EXIF IFD0 + ExifIFD parser (zero Pillow dependency for headless HEIC audits)."""
+    if len(tiff_bytes) < 8:
+        return {}
+    hdr = tiff_bytes[:2]
+    if hdr == b"II":
+        bo = "<"
+    elif hdr == b"MM":
+        bo = ">"
+    else:
+        return {}
+    magic = struct.unpack(bo + "H", tiff_bytes[2:4])[0]
+    if magic != 42:
+        return {}
+    ifd0_off = struct.unpack(bo + "I", tiff_bytes[4:8])[0]
+
+    tag_names = {
+        0x010F: "Make",
+        0x0110: "Model",
+        0x0112: "Orientation",
+        0x0132: "DateTime",
+        0x829A: "ExposureTime",
+        0x829D: "FNumber",
+        0x8827: "ISOSpeedRatings",
+        0x9003: "DateTimeOriginal",
+        0x920A: "FocalLength",
+        0xA001: "ColorSpace",
+        0xA405: "FocalLengthIn35mmFilm",
+        0xA434: "LensModel",
+    }
+    type_sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}
+    out: Dict[str, Any] = {}
+
+    def _read_ifd(off: int) -> Optional[int]:
+        exif_sub_off: Optional[int] = None
+        if off <= 0 or off + 2 > len(tiff_bytes):
+            return None
+        cnt = struct.unpack(bo + "H", tiff_bytes[off : off + 2])[0]
+        pos = off + 2
+        for _ in range(min(cnt, 256)):
+            if pos + 12 > len(tiff_bytes):
+                break
+            tag, ftype, count, val_raw = struct.unpack(bo + "HHII", tiff_bytes[pos : pos + 12])
+            val_field = tiff_bytes[pos + 8 : pos + 12]
+            pos += 12
+            if tag == 0x8769:
+                exif_sub_off = val_raw
+                continue
+            name = tag_names.get(tag)
+            if not name or ftype not in type_sizes or count == 0 or count > 4096:
+                continue
+            nbytes = type_sizes[ftype] * count
+            if nbytes <= 4:
+                raw_slice = val_field[:nbytes]
+            else:
+                if val_raw + nbytes > len(tiff_bytes):
+                    continue
+                raw_slice = tiff_bytes[val_raw : val_raw + nbytes]
+            if ftype == 2:
+                txt = raw_slice.split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+                if txt:
+                    out[name] = txt
+            elif ftype == 3 and len(raw_slice) >= 2:
+                out[name] = struct.unpack(bo + "H", raw_slice[:2])[0]
+            elif ftype == 4 and len(raw_slice) >= 4:
+                out[name] = struct.unpack(bo + "I", raw_slice[:4])[0]
+            elif ftype == 5 and len(raw_slice) >= 8:
+                num, den = struct.unpack(bo + "II", raw_slice[:8])
+                if den != 0:
+                    out[name] = round(float(num) / float(den), 6)
+            elif ftype == 10 and len(raw_slice) >= 8:
+                num, den = struct.unpack(bo + "ii", raw_slice[:8])
+                if den != 0:
+                    out[name] = round(float(num) / float(den), 6)
+        return exif_sub_off
+
+    sub = _read_ifd(ifd0_off)
+    if sub is not None:
+        _read_ifd(sub)
+    return out
+
+
 def _extract_heic_bmff_metadata(path: pathlib.Path) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Pure-Python ISO-BMFF EXIF + `colr` (ICC/nclx Display P3) extractor for HEIC/HEIF."""
     data = path.read_bytes()
@@ -185,15 +268,20 @@ def _extract_heic_bmff_metadata(path: pathlib.Path) -> Tuple[Dict[str, Any], Dic
             break
         if hit + 10 <= len(data) and data[hit + 6 : hit + 10] in (b"II*\x00", b"MM\x00*"):
             chunk = data[hit : min(len(data), hit + 131072)]
-            try:
-                ex = Image.Exif()
-                ex.load(chunk)
-                parsed = _extract_exif_from_obj(ex)
-                if parsed:
-                    exif_dict = parsed
-                    break
-            except Exception:
-                pass
+            if Image is not None:
+                try:
+                    ex = Image.Exif()
+                    ex.load(chunk)
+                    parsed = _extract_exif_from_obj(ex)
+                    if parsed:
+                        exif_dict = parsed
+                        break
+                except Exception:
+                    pass
+            parsed_std = _parse_tiff_exif_stdlib(chunk[6:])
+            if parsed_std:
+                exif_dict = parsed_std
+                break
         idx = hit + 6
 
     # 2. Scan ISO-BMFF `colr` boxes (prof / rICC / nclx)
@@ -246,14 +334,22 @@ def _decode_heic_via_cli(src: pathlib.Path, dst_png: pathlib.Path) -> bool:
 
 
 def load_image_rgb(path: pathlib.Path) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Load image (PNG/JPG/HEIC/TIFF) as upright uint8 RGB (H, W, 3) + EXIF dict."""
+    """Load image (PNG/JPG/HEIC/TIFF) as upright uint8 RGB (H, W, 3) + EXIF dict (preserving HEIC BMFF EXIF/P3)."""
+    if np is None or Image is None:
+        raise RuntimeError(f"Cannot decode pixels for '{path}': numpy and Pillow are required")
     suffix = path.suffix.lower()
     if suffix in (".heic", ".heif"):
+        bmff_exif, bmff_color = _extract_heic_bmff_metadata(path)
         try:
             import pillow_heif  # type: ignore
             pillow_heif.register_heif_opener()
             with Image.open(path) as im:
                 exif = _extract_exif(im)
+                for k, v in bmff_exif.items():
+                    exif.setdefault(k, v)
+                if bmff_color.get("present"):
+                    exif.setdefault("ColorProfile", bmff_color.get("name"))
+                    exif.setdefault("IsDisplayP3", bool(bmff_color.get("is_display_p3")))
                 im = ImageOps.exif_transpose(im).convert("RGB")
                 return np.asarray(im, dtype=np.uint8), exif
         except ImportError:
@@ -266,6 +362,12 @@ def load_image_rgb(path: pathlib.Path) -> Tuple[np.ndarray, Dict[str, Any]]:
                 )
             with Image.open(tmp_png) as im:
                 exif = _extract_exif(im)
+                # CLI decoders (ffmpeg/heif-convert) frequently strip EXIF & ICC from PNG; backfill from BMFF.
+                for k, v in bmff_exif.items():
+                    exif.setdefault(k, v)
+                if bmff_color.get("present"):
+                    exif.setdefault("ColorProfile", bmff_color.get("name"))
+                    exif.setdefault("IsDisplayP3", bool(bmff_color.get("is_display_p3")))
                 im = ImageOps.exif_transpose(im).convert("RGB")
                 return np.asarray(im, dtype=np.uint8), exif
 
@@ -763,16 +865,12 @@ def _extract_registered_overlap(
         rh, rw = ref_rgb.shape[:2]
         ch, cw = cand_rgb.shape[:2]
         if (ch, cw) != (rh, rw):
-            if Image is not None and cand_rgb.ndim == 3:
-                cand_rgb = np.asarray(
-                    Image.fromarray(cand_rgb.astype(np.uint8)).resize((rw, rh), Image.Resampling.BILINEAR),
-                    dtype=ref_rgb.dtype,
-                )
-            else:
-                mh, mw = min(rh, ch), min(rw, cw)
-                ref_rgb = ref_rgb[:mh, :mw]
-                cand_rgb = cand_rgb[:mh, :mw]
-                rh, rw = mh, mw
+            orig_rh, orig_rw = rh, rw
+            ref_rgb, cand_rgb = _align_pair_for_hard_metrics(ref_rgb, cand_rgb)
+            rh, rw = ref_rgb.shape[:2]
+            if orig_rh > 0 and orig_rw > 0:
+                shift_y = int(round(float(shift_y) * float(rh) / float(orig_rh)))
+                shift_x = int(round(float(shift_x) * float(rw) / float(orig_rw)))
         max_dy = int(0.15 * rh)
         max_dx = int(0.15 * rw)
         dy = shift_y if abs(shift_y) <= max_dy else 0
@@ -792,6 +890,56 @@ def _extract_registered_overlap(
     rh = min(len(ref_rgb), len(cand_rgb))
     rw = min(len(ref_rgb[0]), len(cand_rgb[0])) if rh > 0 else 0
     return [row[:rw] for row in ref_rgb[:rh]], [row[:rw] for row in cand_rgb[:rh]]
+
+
+def _align_pair_for_hard_metrics(ref_arr: Any, cand_arr: Any) -> Tuple[Any, Any]:
+    """Align mismatched same-scene resolutions (e.g. 4096x3072 Stock vs 4032x3024 iOS) without top-left crop drift.
+
+    O(1) zero-copy passthrough when shapes already match. When shapes differ, aspect-matches via centered crop
+    if aspect ratio differs by >2%, then resizes the larger array down to the common (min_h, min_w) via BICUBIC.
+    """
+    if np is None or not isinstance(ref_arr, np.ndarray) or not isinstance(cand_arr, np.ndarray):
+        return ref_arr, cand_arr
+    rh, rw = ref_arr.shape[:2]
+    ch, cw = cand_arr.shape[:2]
+    if (rh, rw) == (ch, cw) or rh == 0 or rw == 0 or ch == 0 or cw == 0:
+        return ref_arr, cand_arr
+
+    a = ref_arr
+    b = cand_arr
+    r_ar = float(rw) / float(rh)
+    c_ar = float(cw) / float(ch)
+    if abs(r_ar - c_ar) / max(r_ar, c_ar) > 0.02:
+        if r_ar > c_ar:
+            new_rw = max(1, int(round(rh * c_ar)))
+            x0 = max(0, (rw - new_rw) // 2)
+            a = a[:, x0 : x0 + new_rw]
+        else:
+            new_cw = max(1, int(round(ch * r_ar)))
+            x0 = max(0, (cw - new_cw) // 2)
+            b = b[:, x0 : x0 + new_cw]
+        rh, rw = a.shape[:2]
+        ch, cw = b.shape[:2]
+
+    th = min(rh, ch)
+    tw = min(rw, cw)
+
+    def _resize_to(arr: np.ndarray, h_dst: int, w_dst: int) -> np.ndarray:
+        if arr.shape[0] == h_dst and arr.shape[1] == w_dst:
+            return arr
+        if Image is not None:
+            if arr.ndim == 3 and arr.shape[2] == 3:
+                im = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
+                return np.asarray(im.resize((w_dst, h_dst), Image.Resampling.BICUBIC), dtype=arr.dtype)
+            if arr.ndim == 2:
+                im = Image.fromarray(arr.astype(np.float32), mode="F")
+                return np.asarray(im.resize((w_dst, h_dst), Image.Resampling.BICUBIC), dtype=arr.dtype)
+        # Pure-NumPy fallback resampling
+        ys = np.linspace(0, arr.shape[0] - 1, h_dst).round().astype(np.intp)
+        xs = np.linspace(0, arr.shape[1] - 1, w_dst).round().astype(np.intp)
+        return arr[np.ix_(ys, xs)] if arr.ndim == 2 else arr[ys[:, None], xs[None, :], :]
+
+    return _resize_to(a, th, tw), _resize_to(b, th, tw)
 
 
 def _gaussian_kernel_1d_py(size: int, sigma: float) -> List[float]:
@@ -821,10 +969,8 @@ def compute_ssim(
         if b.ndim == 3:
             b, _, _ = rgb_to_ycbcr_bt601(b)
             b = b.astype(np.float64, copy=False)
-        mh = min(a.shape[0], b.shape[0])
-        mw = min(a.shape[1], b.shape[1])
-        a = a[:mh, :mw]
-        b = b[:mh, :mw]
+        a, b = _align_pair_for_hard_metrics(a, b)
+        mh, mw = a.shape[0], a.shape[1]
         if max_dim is not None and max(mh, mw) > max_dim:
             step = max(1, int(math.ceil(max(mh, mw) / float(max_dim))))
             a = a[::step, ::step]
@@ -1114,10 +1260,8 @@ def measure_neutral_and_shadow_delta_e00(
 ) -> Dict[str, Any]:
     """Compute CIEDE2000 (dE00) across neutral-gray/white-wall and shadow [6..64] bands (NumPy + stdlib fallback)."""
     if np is not None and isinstance(ref_rgb, np.ndarray) and isinstance(cand_rgb, np.ndarray):
-        mh = min(ref_rgb.shape[0], cand_rgb.shape[0])
-        mw = min(ref_rgb.shape[1], cand_rgb.shape[1])
-        r_arr = ref_rgb[:mh, :mw]
-        c_arr = cand_rgb[:mh, :mw]
+        r_arr, c_arr = _align_pair_for_hard_metrics(ref_rgb, cand_rgb)
+        mh, mw = r_arr.shape[0], r_arr.shape[1]
         if max_dim is not None and max(mh, mw) > max_dim:
             step = max(1, int(math.ceil(max(mh, mw) / float(max_dim))))
             r_arr = r_arr[::step, ::step]
@@ -1316,10 +1460,8 @@ def measure_white_text_roi_metrics(
 ) -> Dict[str, Any]:
     """Measure bright-text-on-dark-screen ROI >=253 clip diff (%) and stroke peak-valley contrast ratio vs Stock."""
     if np is not None and isinstance(ref_rgb, np.ndarray) and isinstance(cand_rgb, np.ndarray):
-        mh = min(ref_rgb.shape[0], cand_rgb.shape[0])
-        mw = min(ref_rgb.shape[1], cand_rgb.shape[1])
-        r_sub = ref_rgb[:mh, :mw]
-        c_sub = cand_rgb[:mh, :mw]
+        r_sub, c_sub = _align_pair_for_hard_metrics(ref_rgb, cand_rgb)
+        mh, mw = r_sub.shape[0], r_sub.shape[1]
         ry = rgb_to_ycbcr_bt601(r_sub)[0].astype(np.float64, copy=False) if r_sub.ndim == 3 else r_sub.astype(np.float64, copy=False)
         cy = rgb_to_ycbcr_bt601(c_sub)[0].astype(np.float64, copy=False) if c_sub.ndim == 3 else c_sub.astype(np.float64, copy=False)
         if roi is not None:
@@ -6518,7 +6660,10 @@ def _as_float(v: Any) -> Optional[float]:
     if isinstance(v, (list, tuple)) and v:
         v = v[0]
     try:
-        return float(v) if v is not None else None
+        if v is None:
+            return None
+        out = float(v)
+        return out if math.isfinite(out) else None
     except (TypeError, ValueError):
         return None
 
@@ -6530,24 +6675,25 @@ def inspect_photo_metadata(path: pathlib.Path) -> Tuple[Dict[str, Any], Dict[str
     color_info: Dict[str, Any] = {"present": False, "name": None, "is_display_p3": False, "size_bytes": 0, "source": None}
 
     if suffix in (".heic", ".heif"):
-        try:
-            import pillow_heif  # type: ignore
-            pillow_heif.register_heif_opener()
-            with Image.open(path) as im:
-                exif = _extract_exif(im)
-                ic = _parse_icc_profile_name(im.info.get("icc_profile"))
-                if ic["present"]:
-                    color_info = dict(ic)
-                    color_info["source"] = "pillow_heif:icc"
-        except Exception:
-            pass
+        if Image is not None:
+            try:
+                import pillow_heif  # type: ignore
+                pillow_heif.register_heif_opener()
+                with Image.open(path) as im:
+                    exif = _extract_exif(im)
+                    ic = _parse_icc_profile_name(im.info.get("icc_profile"))
+                    if ic["present"]:
+                        color_info = dict(ic)
+                        color_info["source"] = "pillow_heif:icc"
+            except Exception:
+                pass
         if not exif or not color_info["present"]:
             bmff_exif, bmff_color = _extract_heic_bmff_metadata(path)
             if not exif:
                 exif = bmff_exif
             if not color_info["present"] and bmff_color["present"]:
                 color_info = bmff_color
-    else:
+    elif Image is not None:
         with Image.open(path) as im:
             exif = _extract_exif(im)
             ic = _parse_icc_profile_name(im.info.get("icc_profile"))
@@ -6720,7 +6866,7 @@ def evaluate_exif_audit(
         elif t.is_file():
             files.append(t)
     items = [evaluate_single_exif(fp, require_p3=require_p3, expect_lens=expect_lens) for fp in files]
-    mean_score = round(float(np.mean([it["exif_score_10"] for it in items])), 2) if items else 0.0
+    mean_score = round(sum(it["exif_score_10"] for it in items) / float(len(items)), 2) if items else 0.0
     passed = sum(1 for it in items if it["overall_pass"])
     return {
         "mode": "exif_audit",
@@ -6755,6 +6901,234 @@ def format_exif_audit_markdown(rep: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Dual-Mode (Paired-Reference & No-Reference) Real-Silicon IMG_*.HEIC Spot-Check
+# ---------------------------------------------------------------------------
+
+HEIC_SPOTCHECK_SCHEMA = "nx789j.cam.heic_spotcheck.v1"
+
+
+def audit_heic_parity_spotcheck(
+    cand_path: pathlib.Path,
+    ref_path: Optional[pathlib.Path] = None,
+    *,
+    stage3_log: str = "",
+    cam3ad_peak_rss_mb: Optional[float] = None,
+    require_p3: bool = True,
+    require_pixels: bool = False,
+    expect_lens: Optional[str] = None,
+    thresholds: Optional[StockParity5Thresholds] = None,
+) -> Dict[str, Any]:
+    """Dual-mode real-silicon IMG_*.HEIC / photo spot-check auditor (`CAMERA_STOCK_PARITY_RULES.md`).
+
+    - Paired-reference mode (`ref_path` provided): enforces full Iron Law 4 pixel hard gates
+      (SSIM >= 0.92, dE00 < 2.5, white-text >=253 clip diff < 0.5%, stroke peak-valley contrast >= 90%,
+      sharpness 0.90x..1.10x, dark noise <= 1.15x) with aspect-preserving resolution alignment
+      (e.g. 4096x3072 Stock Android vs 4032x3024 iOS). Fails closed if HEIC pixel decoder is unavailable.
+    - No-reference mode (`ref_path is None`): honestly records `same_raw_verified=False`, audits Stage 5
+      ISO-BMFF EXIF + Display P3 (works even headless without Pillow/ffmpeg) and, when pixels decode,
+      standalone exposure/DR/clip/shadow-WB/ghosting sanity bounds.
+    - Always enforces Stage 3 `USED_STOCK_SO (0x08)==1` and `cam3ad` Jetsam `< 368 MiB` when log/RSS supplied.
+    """
+    thr = thresholds or StockParity5Thresholds()
+    cp = pathlib.Path(cand_path)
+    rp = pathlib.Path(ref_path) if ref_path is not None else None
+    mode = "paired-reference" if rp is not None else "no-reference"
+    same_raw_verified = bool(rp is not None)
+
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+    warnings: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    # 1. Stage 5: Pure-Python ISO-BMFF EXIF & Display P3 Color-Profile Audit
+    exif_rep = evaluate_single_exif(cp, require_p3=require_p3, expect_lens=expect_lens)
+    if require_p3:
+        _chk(
+            "stage5_display_p3_profile",
+            bool(exif_rep["is_display_p3"]),
+            f"profile={exif_rep.get('color_profile')!r} source={exif_rep.get('color_profile_source')!r}",
+        )
+    elif exif_rep.get("color_profile"):
+        _chk(
+            "stage5_color_profile_present",
+            True,
+            f"profile={exif_rep.get('color_profile')!r} source={exif_rep.get('color_profile_source')!r}",
+        )
+    else:
+        warnings.append("stage5_color_profile_missing (allowed because require_p3=False)")
+    non_p3_exif_fails = [f for f in (exif_rep.get("failures") or []) if not f.startswith("MISSING_DISPLAY_P3") and f != "MISSING_COLOR_PROFILE"]
+    if non_p3_exif_fails:
+        warnings.append("stage5_exif_incomplete: " + ", ".join(non_p3_exif_fails))
+
+    # 2. Optional Stage 3: Mandatory USED_STOCK_SO (0x08) == 1 & cam3ad Jetsam RSS < 368 MiB
+    stage3_rep: Optional[Dict[str, Any]] = None
+    eff_rss_mb = _as_float(cam3ad_peak_rss_mb)
+    if stage3_log and stage3_log.strip():
+        stage3_rep = parse_m3_stock_so_log(stage3_log)
+        _chk(
+            "stage3_used_stock_so_enforced",
+            bool(stage3_rep["used_stock_so_enforced"]),
+            f"m3_events={stage3_rep['m3_mf_events']} ok={stage3_rep['used_stock_so_ok_events']} bypass={stage3_rep['used_stock_so_bypass_events']}",
+        )
+        if eff_rss_mb is None and stage3_rep.get("peak_rss_mb") is not None:
+            eff_rss_mb = _as_float(stage3_rep["peak_rss_mb"])
+    if eff_rss_mb is not None:
+        _chk(
+            "hard_cam3ad_jetsam_rss",
+            0.0 <= eff_rss_mb < thr.max_jetsam_rss_mb,
+            f"cam3ad_peak_rss={eff_rss_mb:.2f}MiB (need < {thr.max_jetsam_rss_mb:.1f}MiB)",
+        )
+
+    # 3. Pixel Decode & Dual-Mode Quality Audit
+    pixel_decoded = False
+    pixel_decode_note: Optional[str] = None
+    hard_gates_rep: Optional[Dict[str, Any]] = None
+    standalone_metrics: Optional[Dict[str, Any]] = None
+
+    if rp is not None:
+        # Paired-Reference mode MUST decode pixels (fail-closed if HEIC decoder unavailable!)
+        try:
+            ref_rgb, ref_exif = load_image_rgb(rp)
+            cand_rgb, cand_exif = load_image_rgb(cp)
+            pixel_decoded = True
+        except Exception as exc:
+            pixel_decode_note = str(exc)
+            _chk("paired_heic_pixel_decode", False, f"HEIC_PIXEL_DECODER_UNAVAILABLE: {exc}")
+        if pixel_decoded:
+            ref_m = analyze_photo(ref_rgb, "StockRef", str(rp), exif=ref_exif)
+            cand_m = analyze_photo(cand_rgb, cp.stem, str(cp), exif=cand_exif)
+            score_against_reference(cand_m, ref_m, cand_rgb, ref_rgb, is_self=False)
+            hard_gates_rep = evaluate_hard_parity_gates(
+                asdict(cand_m),
+                asdict(ref_m),
+                cam3ad_peak_rss_mb=eff_rss_mb,
+                thresholds=thr,
+                require_all=False,
+            )
+            for hc in hard_gates_rep["checks"]:
+                if hc["name"] == "hard_cam3ad_jetsam_rss" and any(c["name"] == "hard_cam3ad_jetsam_rss" for c in checks):
+                    continue
+                _chk(hc["name"], hc["pass"], hc["detail"])
+            standalone_metrics = {
+                "width": cand_m.width,
+                "height": cand_m.height,
+                "ref_width": ref_m.width,
+                "ref_height": ref_m.height,
+                "mean_y": cand_m.mean_y,
+                "dr_stops": cand_m.dr_stops,
+                "hl_clip_any_ch_pct": cand_m.hl_clip_any_ch_pct,
+                "shadow_cb": cand_m.shadow_cb,
+                "shadow_cr": cand_m.shadow_cr,
+                "double_edge_ratio": cand_m.double_edge_ratio,
+                "parity_score_10": cand_m.parity_score_10,
+            }
+    else:
+        warnings.append("NO_REFERENCE_MODE: same_raw_verified=False (Stage 5 P3/EXIF + standalone sanity only; provide --heic-ref for Iron Law 4 paired SSIM/dE00/stroke verification)")
+        try:
+            cand_rgb, cand_exif = load_image_rgb(cp)
+            pixel_decoded = True
+        except Exception as exc:
+            pixel_decode_note = str(exc)
+            if require_pixels:
+                _chk("noref_heic_pixel_decode", False, f"HEIC_PIXEL_DECODER_UNAVAILABLE: {exc}")
+            else:
+                warnings.append(f"pixel_decode_skipped: {exc}")
+        if pixel_decoded:
+            cand_m = analyze_photo(cand_rgb, cp.stem, str(cp), exif=cand_exif)
+            wt_self = measure_white_text_roi_metrics(cand_rgb, cand_rgb)
+            standalone_metrics = {
+                "width": cand_m.width,
+                "height": cand_m.height,
+                "mean_y": cand_m.mean_y,
+                "p5": cand_m.p5,
+                "p95": cand_m.p95,
+                "dr_stops": cand_m.dr_stops,
+                "hl_clip_any_ch_pct": cand_m.hl_clip_any_ch_pct,
+                "shadow_cb": cand_m.shadow_cb,
+                "shadow_cr": cand_m.shadow_cr,
+                "double_edge_ratio": cand_m.double_edge_ratio,
+                "mtf50_center": cand_m.mtf50_center,
+                "noise_sigma_y_dark": cand_m.noise_sigma_y_dark,
+                "white_text_clip_253_pct": wt_self["clip_253_cand_pct"],
+                "stroke_contrast_standalone": wt_self["stroke_contrast_cand"],
+            }
+            _chk(
+                "noref_dynamic_range_non_blank",
+                cand_m.dr_stops >= 1.5 and (cand_m.p95 - cand_m.p5) >= 20.0,
+                f"dr_stops={cand_m.dr_stops:.2f} p95-p5={cand_m.p95 - cand_m.p5:.1f}",
+            )
+            _chk(
+                "noref_highlight_clip_sanity",
+                cand_m.hl_clip_any_ch_pct < 15.0,
+                f"hl_clip_any_ch={cand_m.hl_clip_any_ch_pct:.2f}% (need < 15.0%)",
+            )
+            sh_dcb = cand_m.shadow_cb - 128.0
+            sh_dcr = cand_m.shadow_cr - 128.0
+            _chk(
+                "noref_shadow_wb_neutral",
+                abs(sh_dcb) < 8.0 and abs(sh_dcr) < 8.0,
+                f"shadow_dCb={sh_dcb:+.2f} shadow_dCr={sh_dcr:+.2f} (cb={cand_m.shadow_cb:.2f} cr={cand_m.shadow_cr:.2f}, need |dCb,dCr| < 8.0)",
+            )
+            _chk(
+                "noref_double_edge_ghost_sanity",
+                cand_m.double_edge_ratio < 0.18,
+                f"double_edge_ratio={cand_m.double_edge_ratio:.4f} (need < 0.18)",
+            )
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    return {
+        "schema": HEIC_SPOTCHECK_SCHEMA,
+        "readonly": True,
+        "mode": mode,
+        "same_raw_verified": same_raw_verified,
+        "cand_path": str(cp),
+        "ref_path": str(rp) if rp is not None else None,
+        "pixel_decoded": pixel_decoded,
+        "pixel_decode_note": pixel_decode_note,
+        "verdict": "PASS" if (failed == 0 and len(checks) > 0) else "FAIL",
+        "overall_pass": failed == 0 and len(checks) > 0,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "failures": failures,
+        "warnings": warnings,
+        "stage5_exif": exif_rep,
+        "stage3_stock_so": stage3_rep,
+        "hard_gates": hard_gates_rep,
+        "standalone_metrics": standalone_metrics,
+    }
+
+
+def format_heic_spotcheck_markdown(rep: Dict[str, Any]) -> str:
+    """Format dual-mode real-silicon HEIC spot-check report as pure-LF GFM Markdown."""
+    lines = [
+        f"### NX789J Real-Silicon HEIC Parity Spot-Check — **{rep['verdict']}** (`mode={rep['mode']}`, `same_raw_verified={rep['same_raw_verified']}`)",
+        (
+            f"- **Schema**: `{rep.get('schema', HEIC_SPOTCHECK_SCHEMA)}` | "
+            f"**Candidate**: `{pathlib.Path(rep['cand_path']).name}` | "
+            f"**Reference**: `{pathlib.Path(rep['ref_path']).name if rep.get('ref_path') else 'NONE (no-reference)'}` | "
+            f"**Pixels Decoded**: `{rep.get('pixel_decoded')}` | "
+            f"**Checks**: `{rep.get('checks_passed', 0)} passed / {rep.get('checks_failed', 0)} failed`"
+        ),
+        "| Check | Verdict | Detail |",
+        "| --- | :---: | --- |",
+    ]
+    for c in rep.get("checks") or []:
+        lines.append(f"| `{c['name']}` | **{'PASS' if c['pass'] else 'FAIL'}** | {c['detail']} |")
+    if rep.get("warnings"):
+        lines.append("")
+        lines.append("#### Notes / Warnings")
+        for w in rep["warnings"]:
+            lines.append(f"- {w}")
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="Automated multi-scene Camera IQ evaluation, MultiCam, Video, Portrait, RAW Calibration, Triage, Dashboard, Trend Ledger & blind-audit suite"
@@ -6768,6 +7142,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--require-ois-closed-loop", action="store_true", help="Treat main-sensor ois_mode=0 as hard FAIL in --parity-5stage (default: flagged warning)")
     ap.add_argument("--require-hard-metrics", action="store_true", help="Require all 7 objective hard metrics (SSIM/dE00/white-text/stroke/sharpness/noise/Jetsam) in --parity-5stage")
     ap.add_argument("--stock-parity-gates", action="store_true", help="Enforce Stock-Parity hard metric gates in --compare")
+    ap.add_argument(
+        "--heic-spotcheck",
+        type=pathlib.Path,
+        metavar="CAND_PHOTO",
+        help="Run dual-mode real-silicon IMG_*.HEIC spot-check (Stage 5 Display P3/EXIF + optional --heic-ref Iron Law 4 paired gates)",
+    )
+    ap.add_argument("--heic-ref", type=pathlib.Path, default=None, help="Optional Stock Android reference photo for paired --heic-spotcheck")
+    ap.add_argument("--heic-stage3-log", type=pathlib.Path, default=None, help="Optional cam3ad Stage 3 log for mandatory USED_STOCK_SO (0x08)==1 & RSS check")
+    ap.add_argument("--heic-rss-mb", type=float, default=None, help="Optional explicit cam3ad peak RSS (MiB) for --heic-spotcheck (< 368 MiB)")
+    ap.add_argument("--allow-non-p3", action="store_true", help="Do not fail --heic-spotcheck when Display P3 ICC/nclx profile is absent")
+    ap.add_argument("--require-pixels", action="store_true", help="Fail no-reference --heic-spotcheck if HEIC pixel decoder is unavailable")
     ap.add_argument(
         "--exif-audit",
         nargs="*",
@@ -6953,6 +7338,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_text(json.dumps(p5_rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
         if args.fail_on_regression and not p5_rep["overall_pass"]:
+            return 2
+        return 0
+
+    if args.heic_spotcheck:
+        s3_txt = args.heic_stage3_log.read_text(encoding="utf-8", errors="replace") if (args.heic_stage3_log and args.heic_stage3_log.exists()) else ""
+        hrep = audit_heic_parity_spotcheck(
+            args.heic_spotcheck,
+            args.heic_ref,
+            stage3_log=s3_txt,
+            cam3ad_peak_rss_mb=args.heic_rss_mb,
+            require_p3=(not args.allow_non_p3),
+            require_pixels=args.require_pixels,
+            expect_lens=args.expect_lens,
+        )
+        md = format_heic_spotcheck_markdown(hrep)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md + "\n", encoding="utf-8", newline="\n")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(hrep, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8", newline="\n")
+        if args.fail_on_regression and not hrep["overall_pass"]:
             return 2
         return 0
 
@@ -7289,7 +7697,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if not args.ref:
-        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, --video, --portrait, --raw-audit, --triage, --dashboard, --exif-audit, --trend, or --trend-dir is required")
+        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, --video, --portrait, --raw-audit, --triage, --dashboard, --exif-audit, --heic-spotcheck, --trend, or --trend-dir is required")
 
     ref_label, ref_path = _parse_labeled_arg(args.ref)
     cand_entries = [{"label": l, "path": str(p)} for l, p in (_parse_labeled_arg(c) for c in args.cand)]
