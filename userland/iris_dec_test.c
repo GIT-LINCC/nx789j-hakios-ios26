@@ -445,6 +445,11 @@ run_ioctl_roundtrip(int fd, const char *label, uint32_t codec, uint32_t w, uint3
 	dsp.width = w;
 	dsp.height = h;
 	dsp.domain = IRIS_DOMAIN_DECODER;
+	dsp.fps = 30u;
+	if (is_10bit) {
+		dsp.color_full_range = esp.color_full_range;
+		dsp.profile = IRIS_HEVC_PROFILE_MAIN10;
+	}
 	if (ioctl(fd, IRIS_IOC_OPEN_SESSION, &dsp) != 0) {
 		printf("FAIL [ioctl %s]: dec OPEN_SESSION errno=%d\n", label, errno);
 		uint32_t esid = esp.session_id;

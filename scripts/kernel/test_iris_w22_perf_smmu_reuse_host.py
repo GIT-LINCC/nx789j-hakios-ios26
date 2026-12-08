@@ -521,6 +521,13 @@ static void test_w22_helpers(void) {
 	assert(iris_dec_choose_aligned_stride(3840u, 4480u, 128u) == 3840u); /* > min + 512 */
 	assert(iris_dec_choose_aligned_stride(3840u, 0u, 128u) == 3840u);
 	assert(iris_dec_choose_aligned_stride(3840u, 3712u, 128u) == 3840u);
+
+	/* Wave 23: bit-depth-aware OPEN pre-allocation policy */
+	assert(iris_dec_should_prealloc_open(IRIS_CODEC_H264, false, 0u));
+	assert(!iris_dec_should_prealloc_open(IRIS_CODEC_HEVC, false, 0u));
+	assert(iris_dec_should_prealloc_open(IRIS_CODEC_HEVC, false, 30u));
+	assert(iris_dec_should_prealloc_open(IRIS_CODEC_HEVC, true, 0u));
+	assert(iris_dec_should_prealloc_open(IRIS_CODEC_HEVC, true, 30u));
 }
 
 static void run_enc_dec_pair(struct proc *p, uint32_t codec, uint32_t w, uint32_t h, bool is_10bit, uint32_t pref_stride) {
@@ -816,6 +823,123 @@ static void test_w22_kernel_smmu_pool_and_11_sessions(void) {
 	    g_iris.smmu_l3_batches, g_iris.smmu_tlb_syncs,
 	    (unsigned long long)g_iris.dma_pool_hits, g_iris.table_count,
 	    (unsigned long long)g_kvtophys_calls, (unsigned long long)g_iris.smmu_pages_mapped);
+
+	/* Wave 23: hinted VT/ioctl OPEN pre-allocation -> 0 Frame-0 PSC alloc/SMMU/TLB spike + OPEN MC0=HIGH */
+	reset_hw_env();
+	static const uint8_t k_w23_bs[12] = { 0,0,0,1, 0x26,0x01, 0xaa,0xbb,0xcc,0xdd,0xee,0xff };
+	const struct { uint32_t w, h; bool is10; } w23_cases[3] = {
+		{ 3840u, 2160u, false }, /* 4K HEVC 8-bit (v58-wave26a dec_max_us=87ms regression target) */
+		{ 1920u, 1080u, true  }, /* 1080p HEVC 10-bit HLG */
+		{ 3840u, 2160u, true  }, /* 4K HEVC 10-bit P010 */
+	};
+	for (uint32_t c = 0; c < 3u; c++) {
+		uint32_t cw = w23_cases[c].w, ch = w23_cases[c].h;
+		bool c10 = w23_cases[c].is10;
+		uint32_t stride = c10 ? ((cw * 2u + 255u) & ~255u) : ((cw + 127u) & ~127u);
+		uint8_t *oy = calloc((size_t)stride * ch, 1u);
+		uint8_t *ouv = calloc((size_t)stride * (ch / 2u), 1u);
+		assert(oy != NULL && ouv != NULL);
+
+		struct iris_session_params dsp;
+		memset(&dsp, 0, sizeof(dsp));
+		dsp.domain = IRIS_DOMAIN_DECODER;
+		dsp.codec_type = IRIS_CODEC_HEVC;
+		dsp.width = cw;
+		dsp.height = ch;
+		dsp.fps = 30u;
+		if (c10) {
+			dsp.color_full_range = IRIS_COLOR_PACK(0u, IRIS_COLOR_SPACE_BT2020_HLG, 1u);
+			dsp.profile = IRIS_HEVC_PROFILE_MAIN10;
+		}
+		uint32_t tlb_pre = g_iris.smmu_tlb_syncs;
+		assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&dsp, 0, &p1) == 0);
+		struct iris_session *ds = &g_iris.sessions[dsp.session_id - 1u];
+		/* Pre-allocated exact geometry in 1 OPEN TLB sync + MC0 already HIGH (3.2 GB/s)! */
+		assert(ds->dec_prealloc_hint == true && ds->is_10bit == c10);
+		assert(ds->intern_slab.kva != 0 && ds->intern_dpb.kva != 0 && ds->raw_count == IRIS_RAW_POOL_COUNT);
+		assert(ds->y_stride == stride);
+		assert(g_iris.mc0_bw_kbps == IRIS_BCM_MC0_BW_HIGH_KBPS);
+		assert(g_iris.smmu_tlb_syncs <= tlb_pre + 1u);
+
+		/* Frame 0 PSC MUST perform ZERO allocations, ZERO SMMU L3 batches, ZERO TLB syncs! */
+		uint32_t l3_pre_f0 = g_iris.smmu_l3_batches;
+		uint32_t tlb_pre_f0 = g_iris.smmu_tlb_syncs;
+		uint32_t kmem_pre_f0 = g_kmem_live;
+		g_mock_psc_depth = c10 ? 0x000a000au : 0x00080008u;
+		g_mock_psc_min_cnt = 4u;
+		struct iris_decode_frame df;
+		memset(&df, 0, sizeof(df));
+		df.session_id = dsp.session_id;
+		df.input_user_addr = (uint64_t)(uintptr_t)k_w23_bs;
+		df.input_len = sizeof(k_w23_bs);
+		df.in_tag = 100ULL + c;
+		df.out_user_y = (uint64_t)(uintptr_t)oy;
+		df.out_user_uv = (uint64_t)(uintptr_t)ouv;
+		df.out_stride = stride;
+		assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&df, 0, &p1) == 0);
+		assert(g_iris.smmu_l3_batches == l3_pre_f0);
+		assert(g_iris.smmu_tlb_syncs == tlb_pre_f0);
+		assert(g_kmem_live == kmem_pre_f0);
+		assert(ds->is_10bit == c10 && ds->raw_count == 4u);
+
+		uint32_t sid = dsp.session_id;
+		assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid, 0, &p1) == 0);
+
+		/* Same-PID repeat 4K 8-bit & 1080p HLG MUST hit 100% dma_pool (0 L3 batches, 0 TLB syncs)! */
+		if (c < 2u) {
+			uint32_t l3_rep = g_iris.smmu_l3_batches;
+			uint32_t tlb_rep = g_iris.smmu_tlb_syncs;
+			uint64_t hits_rep = g_iris.dma_pool_hits;
+			assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&dsp, 0, &p1) == 0);
+			df.session_id = dsp.session_id;
+			df.in_tag = 200ULL + c;
+			assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&df, 0, &p1) == 0);
+			assert(g_iris.dma_pool_hits >= hits_rep + 7ULL);
+			assert(g_iris.smmu_l3_batches == l3_rep);
+			assert(g_iris.smmu_tlb_syncs == tlb_rep);
+			sid = dsp.session_id;
+			assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid, 0, &p1) == 0);
+		}
+		free(oy);
+		free(ouv);
+	}
+
+	/* Mismatched hint safety: caller hints 8-bit (fps=30) but PSC reports 10-bit -> clean reconfig! */
+	{
+		struct iris_session_params dsp;
+		memset(&dsp, 0, sizeof(dsp));
+		dsp.domain = IRIS_DOMAIN_DECODER;
+		dsp.codec_type = IRIS_CODEC_HEVC;
+		dsp.width = 1280u;
+		dsp.height = 720u;
+		dsp.fps = 30u;
+		assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&dsp, 0, &p1) == 0);
+		struct iris_session *ds = &g_iris.sessions[dsp.session_id - 1u];
+		assert(ds->is_10bit == false && ds->intern_dpb.kva != 0 && ds->raw_count == 4u);
+		g_mock_psc_depth = 0x000a000au;
+		g_mock_psc_min_cnt = 4u;
+		uint8_t *oy = calloc(2560u * 720u, 1u);
+		uint8_t *ouv = calloc(2560u * 360u, 1u);
+		struct iris_decode_frame df;
+		memset(&df, 0, sizeof(df));
+		df.session_id = dsp.session_id;
+		df.input_user_addr = (uint64_t)(uintptr_t)k_w23_bs;
+		df.input_len = sizeof(k_w23_bs);
+		df.in_tag = 301ULL;
+		df.out_user_y = (uint64_t)(uintptr_t)oy;
+		df.out_user_uv = (uint64_t)(uintptr_t)ouv;
+		df.out_stride = 2560u;
+		assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&df, 0, &p1) == 0);
+		assert(ds->is_10bit == true && ds->y_stride == 2560u);
+		uint32_t sid = dsp.session_id;
+		assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid, 0, &p1) == 0);
+		free(oy);
+		free(ouv);
+	}
+	assert(iris_dev_close(0, 0, 0, &p1) == 0);
+	assert(iris_count_session_dma_live_locked() == 0u);
+	assert(g_kmem_live == g_mock_table_kmem_count());
+	printf("  [PASS] W23-K1: 4K 8b + 1080p HLG + 4K P010 OPEN prealloc (0 Frame-0 PSC alloc/SMMU/TLB, MC0=HIGH, 100%% pool hit, mismatch safe)\n");
 }
 
 #ifdef W22_TSAN_STRESS
@@ -1184,6 +1308,7 @@ static OSStatus VTDecoderSessionEmitDecodedFrame(VTDecoderSessionRef s, VTDecode
 }
 
 static uint32_t g_open_calls = 0, g_close_calls = 0;
+static struct iris_session_params g_last_open_sp;
 static int32_t g_fd_live = 0;
 static uint32_t g_need_more_countdown = 0;
 static uint64_t g_queued_tags[16];
@@ -1207,6 +1332,7 @@ static int iris_dec_sys_ioctl(int fd, unsigned long cmd, void *arg) {
 	pthread_mutex_lock(&g_dec_mock_mtx);
 	if (cmd == IRIS_IOC_OPEN_SESSION) {
 		struct iris_session_params *sp = arg;
+		g_last_open_sp = *sp;
 		sp->session_id = 1u;
 		g_q_head = g_q_tail = 0;
 		pthread_mutex_unlock(&g_dec_mock_mtx);
@@ -1306,8 +1432,26 @@ static void test_w22_cached_pixbuf_batch_attach_and_fd_reuse(void) {
 	};
 	const void *ev[5] = { CFSTR("ITU_R_2020"), CFSTR("SMPTE_ST_2084_PQ"), CFSTR("ITU_R_2020"), d_mdcv, d_clli };
 	CFDictionaryRef ext_pq = CFDictionaryCreate(kCFAllocatorDefault, ek, ev, 5, NULL, NULL);
-	const void *ev_hlg[3] = { CFSTR("ITU_R_2020"), CFSTR("ITU_R_2100_HLG"), CFSTR("ITU_R_2020") };
-	CFDictionaryRef ext_hlg = CFDictionaryCreate(kCFAllocatorDefault, ek, ev_hlg, 3, NULL, NULL);
+	uint8_t hvcc10[23];
+	memset(hvcc10, 0, sizeof(hvcc10));
+	hvcc10[0] = 1u; hvcc10[1] = 2u; /* Main10 */
+	hvcc10[16] = 0xfdu; /* 4:2:0 */
+	hvcc10[17] = 0xfau; /* luma 10-bit */
+	hvcc10[18] = 0xfau; /* chroma 10-bit */
+	hvcc10[21] = 0xffu; /* nal_len_size=4 */
+	hvcc10[22] = 0u;
+	CFDataRef d_hvcc10 = CFDataCreate(kCFAllocatorDefault, hvcc10, sizeof(hvcc10));
+	const void *ak[1] = { CFSTR("hvcC") };
+	const void *av[1] = { d_hvcc10 };
+	CFDictionaryRef atoms_hlg = CFDictionaryCreate(kCFAllocatorDefault, ak, av, 1, NULL, NULL);
+	const void *ek_hlg[4] = {
+		CFSTR("CVImageBufferColorPrimaries"),
+		CFSTR("CVImageBufferTransferFunction"),
+		CFSTR("CVImageBufferYCbCrMatrix"),
+		kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
+	};
+	const void *ev_hlg[4] = { CFSTR("ITU_R_2020"), CFSTR("ITU_R_2100_HLG"), CFSTR("ITU_R_2020"), atoms_hlg };
+	CFDictionaryRef ext_hlg = CFDictionaryCreate(kCFAllocatorDefault, ek_hlg, ev_hlg, 4, NULL, NULL);
 
 	struct mk_obj fmt_pq = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 64 }, .ext_dict = (struct mk_obj *)ext_pq };
 	struct mk_obj fmt_hlg = { .kind = MK_FMT, .rc = 100000, .codec = kCMVideoCodecType_HEVC, .dims = { 128, 64 }, .ext_dict = (struct mk_obj *)ext_hlg };
@@ -1320,6 +1464,8 @@ static void test_w22_cached_pixbuf_batch_attach_and_fd_reuse(void) {
 	assert(iris_dec_create_instance(kCMVideoCodecType_HEVC, kCFAllocatorDefault, &obj) == noErr);
 	assert(iris_dec_vt_start_session(obj, (VTDecoderSessionRef)0x1234, &fmt_pq) == noErr);
 	assert(g_open_calls == 1u && g_close_calls == 0u);
+	assert(g_last_open_sp.fps == 30u && g_last_open_sp.domain == IRIS_DOMAIN_DECODER);
+	assert(((g_last_open_sp.color_full_range & IRIS_COLOR_SPACE_MASK) >> IRIS_COLOR_SPACE_SHIFT) == IRIS_COLOR_SPACE_BT2020_PQ);
 
 	/* 3 consecutive NEED_MORE steps + 1 decoded frame MUST reuse 1 cached_pixbuf! */
 	g_need_more_countdown = 3u;
@@ -1343,6 +1489,9 @@ static void test_w22_cached_pixbuf_batch_attach_and_fd_reuse(void) {
 	assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)0x99, &smp, 0, &ifl) == noErr);
 	assert(iris_dec_vt_reset_format(obj, (VTDecoderSessionRef)0x1234, &fmt_hlg) == noErr);
 	assert(g_open_calls == 1u && g_close_calls == 0u); /* fd reused across reset_format! */
+	assert(g_last_open_sp.fps == 30u && g_last_open_sp.profile == IRIS_HEVC_PROFILE_MAIN10);
+	assert((g_last_open_sp.color_full_range & IRIS_COLOR_FLAG_10BIT_P010) != 0u);
+	assert(((g_last_open_sp.color_full_range & IRIS_COLOR_SPACE_MASK) >> IRIS_COLOR_SPACE_SHIFT) == IRIS_COLOR_SPACE_BT2020_HLG);
 
 	smp.pts.value = 11; smp.dts.value = 11;
 	assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)0xaa, &smp, 0, &ifl) == noErr);
@@ -1354,6 +1503,8 @@ static void test_w22_cached_pixbuf_batch_attach_and_fd_reuse(void) {
 	if (g_last_emitted_pb) { CFRelease(g_last_emitted_pb); g_last_emitted_pb = NULL; }
 	CFRelease(ext_pq);
 	CFRelease(ext_hlg);
+	CFRelease(atoms_hlg);
+	CFRelease(d_hvcc10);
 	CFRelease(d_mdcv);
 	CFRelease(d_clli);
 	assert(g_open_calls == 1u && g_close_calls == 1u && g_fd_live == 0 && g_cf_live == 0);

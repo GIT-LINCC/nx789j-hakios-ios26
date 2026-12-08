@@ -127,7 +127,7 @@ iris_calc_active_mc0_bw_kbps_locked(void)
 			continue;
 		}
 		if (s->domain == IRIS_DOMAIN_DECODER &&
-		    (s->started_ports & (1u << HFI_PORT_RAW)) != 0u &&
+		    ((s->started_ports & (1u << HFI_PORT_RAW)) != 0u || s->dec_prealloc_hint) &&
 		    iris_dec_post_psc_needs_high_bw(s->width, s->height, s->is_10bit)) {
 			need_high = true;
 		}
@@ -352,6 +352,13 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid)
 			slot->enc_profile = IRIS_HEVC_PROFILE_MAIN10;
 			slot->enc_color_flags |= IRIS_COLOR_FLAG_10BIT_P010;
 		}
+	} else {
+		bool dec_10bit = (slot->codec_type == IRIS_CODEC_HEVC) &&
+		    (((params->color_full_range & IRIS_COLOR_FLAG_10BIT_P010) != 0u) ||
+		     (params->profile == IRIS_HEVC_PROFILE_MAIN10));
+		slot->is_10bit = dec_10bit;
+		slot->dec_prealloc_hint = iris_dec_should_prealloc_open(slot->codec_type,
+		    dec_10bit, params->fps);
 	}
 
 	g_iris.target_mc0_bw_kbps = iris_calc_active_mc0_bw_kbps_locked();

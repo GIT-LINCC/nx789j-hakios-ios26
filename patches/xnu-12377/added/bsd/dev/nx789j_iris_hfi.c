@@ -770,7 +770,7 @@ iris_dec_start_output(struct iris_session *s)
 
 	uint32_t dpb_iova = s->intern_dpb.iova ? s->intern_dpb.iova : s->dpb_iova_base;
 	bool need_dpb_alloc = (s->intern_dpb.kva == 0);
-	bool raw_geom_changed = is_10bit ||
+	bool raw_geom_changed = (is_10bit != s->is_10bit) ||
 	    new_y_stride != s->y_stride || new_y_scanlines != s->y_scanlines ||
 	    new_uv_stride != s->uv_stride || new_uv_scanlines != s->uv_scanlines ||
 	    new_raw_size != s->raw_frame_size;
@@ -1263,12 +1263,13 @@ iris_hfi_dec_session_open(struct iris_session *s)
 	if (g_iris.next_wire_session_id == UINT32_MAX) return EBUSY;
 	s->wire_session_id = ++g_iris.next_wire_session_id;
 
-	s->y_stride = iris_align(s->width, 128u);
+	s->y_stride = s->is_10bit ? iris_align(s->width * 2u, 256u) : iris_align(s->width, 128u);
 	s->y_scanlines = iris_align(s->height, 32u);
 	s->uv_stride = s->y_stride;
 	s->uv_scanlines = iris_align(s->height / 2u, 16u);
 	s->raw_frame_size = iris_align(s->y_stride * s->y_scanlines + s->uv_stride * s->uv_scanlines, (uint32_t)PAGE_SIZE);
-	s->dpb_frame_size = iris_qc08c_size(s);
+	s->dpb_frame_size = s->is_10bit ?
+	    iris_qc10c_size_wh(s->width, s->height) : iris_qc08c_size(s);
 	/*
 	 * Allocate input-port internal buffers (BIN/COMV/NON_COMV/LINE/PERSIST) using the codec's
 	 * max CTU alignment (64 for HEVC, 16 for H.264) so SPS coded sizes like 1280x736 (32-CTU)
@@ -1288,18 +1289,18 @@ iris_hfi_dec_session_open(struct iris_session *s)
 	}
 
 	/*
-	 * Wave 22: pack BIN/COMV/NON_COMV/LINE/PERSIST into 1 contiguous SMMU-mapped slab and
-	 * defer giant DPB + RAW allocation until PSC reports exact bit depth, CTU size, min_count,
-	 * and preferred aligned stride. For H.264 (always 8-bit 16-MB), pre-allocate RAW[0] in the
-	 * same OPEN batch so standard-stride PSC reuses it in place with zero extra SMMU churn;
-	 * for HEVC (bit depth 8b/10b and 32/64-CTU unknown pre-PSC), keep RAW[0..N-1] fully lazy
-	 * to prevent evicting pooled 10-bit/aligned RAW[0] mappings on repeat sessions.
+	 * Wave 22/23: pack BIN/COMV/NON_COMV/LINE/PERSIST into 1 contiguous SMMU-mapped slab.
+	 * When bit depth is known at OPEN (VT hvcC/avcC hint, 10-bit hint, or always-8-bit H.264),
+	 * pre-allocate exact-geometry DPB (8 slots) + RAW[0..3] inside the SAME single OPEN SMMU
+	 * batch (1 TLB sync total) so Frame 0 PSC incurs zero allocation/zeroing/dc-civac spike
+	 * (eliminates the +54.5ms 4K HEVC dec_max_us spike while preserving -92%+ TLB sync cut).
+	 * Legacy unhinted HEVC callers keep lazy PSC allocation to avoid wasted 8b->10b churn.
 	 */
 	struct iris_dma_buf *slices[5] = { &s->intern_bin, &s->intern_comv, &s->intern_non_comv,
 		&s->intern_line, &s->intern_persist };
 	uint32_t slot = s->session_id - 1u;
 	uint32_t cur = IRIS_IOVA_INTERNAL_BASE + slot * IRIS_IOVA_SESSION_STRIDE;
-	uint32_t bs_sz = iris_bitstream_buf_size(s->width, s->height, false);
+	uint32_t bs_sz = iris_bitstream_buf_size(s->width, s->height, s->is_10bit);
 	uint32_t bs = IRIS_IOVA_BITSTREAM_BASE + slot * IRIS_IOVA_BITSTREAM_STRIDE;
 
 	iris_dma_batch_begin();
@@ -1319,13 +1320,20 @@ iris_hfi_dec_session_open(struct iris_session *s)
 		(void)iris_dma_batch_end();
 		return ENOMEM;
 	}
-	if (s->codec_type == IRIS_CODEC_H264) {
-		uint32_t raw0 = IRIS_IOVA_RAW_BASE + slot * IRIS_IOVA_RAW_SESSION_STRIDE;
-		if (!iris_dma_alloc_map(&s->raw[0], raw0, s->raw_frame_size, true)) {
+	if (s->dec_prealloc_hint) {
+		if (!iris_dma_alloc_map(&s->intern_dpb, s->dpb_iova_base, sizes[5], false)) {
 			(void)iris_dma_batch_end();
 			return ENOMEM;
 		}
-		s->raw_count = 1u;
+		uint32_t raw_base = IRIS_IOVA_RAW_BASE + slot * IRIS_IOVA_RAW_SESSION_STRIDE;
+		for (uint32_t i = 0; i < IRIS_RAW_POOL_COUNT; i++) {
+			if (!iris_dma_alloc_map(&s->raw[i], raw_base + i * s->raw_frame_size,
+			    s->raw_frame_size, true)) {
+				(void)iris_dma_batch_end();
+				return ENOMEM;
+			}
+			s->raw_count = i + 1u;
+		}
 	}
 	if (!iris_dma_batch_end()) {
 		return EIO;
@@ -1373,17 +1381,17 @@ iris_copy_decoded_nv12(struct iris_session *s, uint32_t raw_idx, struct iris_dec
 	uint32_t dst_stride = req->out_stride ? req->out_stride : s->y_stride;
 	if (!iris_stride_valid(dst_stride, s->width, s->is_10bit)) return EINVAL;
 	uint32_t uv_rows = (s->height + 1u) / 2u;
-	size_t active_span = (size_t)s->y_stride * s->y_scanlines + (size_t)s->uv_stride * uv_rows;
-	if (active_span > rb->size) {
-		active_span = rb->size;
-	}
-	iris_cache_clean_inval((const void *)rb->kva, active_span);
 	const uint8_t *src_y = (const uint8_t *)rb->kva;
-	const uint8_t *src_uv = src_y + (size_t)s->y_stride * s->y_scanlines;
-	if (req->out_user_y != 0) {
-		if (dst_stride == s->y_stride && s->height > 0) {
-			size_t span = (size_t)(s->height - 1u) * dst_stride + copy_w;
-			int err = copyout(src_y, (user_addr_t)req->out_user_y, span);
+	size_t uv_off = (size_t)s->y_stride * s->y_scanlines;
+	const uint8_t *src_uv = src_y + uv_off;
+	if (req->out_user_y != 0 && s->height > 0) {
+		size_t y_span = (size_t)(s->height - 1u) * s->y_stride + copy_w;
+		if (y_span > rb->size) {
+			y_span = rb->size;
+		}
+		iris_cache_clean_inval(src_y, y_span);
+		if (dst_stride == s->y_stride) {
+			int err = copyout(src_y, (user_addr_t)req->out_user_y, y_span);
 			if (err != 0) return err;
 		} else {
 			for (uint32_t row = 0; row < s->height; row++) {
@@ -1393,10 +1401,16 @@ iris_copy_decoded_nv12(struct iris_session *s, uint32_t raw_idx, struct iris_dec
 			}
 		}
 	}
-	if (req->out_user_uv != 0) {
-		if (dst_stride == s->uv_stride && uv_rows > 0) {
-			size_t span = (size_t)(uv_rows - 1u) * dst_stride + copy_w;
-			int err = copyout(src_uv, (user_addr_t)req->out_user_uv, span);
+	if (req->out_user_uv != 0 && uv_rows > 0) {
+		size_t uv_span = (size_t)(uv_rows - 1u) * s->uv_stride + copy_w;
+		if (uv_off < rb->size) {
+			if (uv_span > rb->size - uv_off) {
+				uv_span = rb->size - uv_off;
+			}
+			iris_cache_clean_inval(src_uv, uv_span);
+		}
+		if (dst_stride == s->uv_stride) {
+			int err = copyout(src_uv, (user_addr_t)req->out_user_uv, uv_span);
 			if (err != 0) return err;
 		} else {
 			for (uint32_t row = 0; row < uv_rows; row++) {

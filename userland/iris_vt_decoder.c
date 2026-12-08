@@ -1437,12 +1437,22 @@ iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionR
 		}
 	}
 
+	bool full_range = iris_dec_format_full_range(format_desc);
+	uint32_t color_sig = iris_dec_format_color_sig(format_desc);
+	uint32_t cs = iris_dec_classify_color_space(color_sig, bit_depth);
+	bool open_10bit = (dec->iris_codec == IRIS_CODEC_HEVC && bit_depth == 10u);
+
 	struct iris_session_params sp;
 	memset(&sp, 0, sizeof(sp));
 	sp.codec_type = dec->iris_codec;
 	sp.width = (uint32_t)dims.width;
 	sp.height = (uint32_t)dims.height;
 	sp.domain = IRIS_DOMAIN_DECODER;
+	sp.fps = 30u;
+	sp.color_full_range = IRIS_COLOR_PACK(full_range ? 1u : 0u, cs, open_10bit ? 1u : 0u);
+	if (open_10bit) {
+		sp.profile = IRIS_HEVC_PROFILE_MAIN10;
+	}
 	if (iris_dec_sys_ioctl(dec->fd, IRIS_IOC_OPEN_SESSION, &sp) != 0 || sp.session_id == 0) {
 		int err = errno;
 		iris_dec_close_hw_session(dec);
@@ -1458,8 +1468,6 @@ iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionR
 		return kVTVideoDecoderMalfunctionErr;
 	}
 
-	bool full_range = iris_dec_format_full_range(format_desc);
-	uint32_t color_sig = iris_dec_format_color_sig(format_desc);
 	dec->session_id = sp.session_id;
 	dec->width = (uint32_t)dims.width;
 	dec->height = (uint32_t)dims.height;

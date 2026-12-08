@@ -474,6 +474,7 @@ struct iris_session {
 	bool                drain_last;
 	bool                psc_rejected;
 	bool                is_10bit;
+	bool                dec_prealloc_hint;  /* Decoder: bit-depth known at OPEN -> prealloc DPB+RAW in OPEN */
 	uint32_t            domain;             /* IRIS_DOMAIN_DECODER / IRIS_DOMAIN_ENCODER */
 	uint32_t            started_ports;
 	uint32_t            drain_packet_id;
@@ -684,6 +685,11 @@ iris_dec_choose_aligned_stride(uint32_t min_stride, uint32_t pref_stride, uint32
 		return min_stride;
 	}
 	return pref_stride;
+}
+static inline bool
+iris_dec_should_prealloc_open(uint32_t codec_type, bool is_10bit, uint32_t hint_fps)
+{
+	return codec_type == IRIS_CODEC_H264 || is_10bit || hint_fps != 0u;
 }
 /* REDWOOD_IRIS_W22_PERF_CORE_END */
 
