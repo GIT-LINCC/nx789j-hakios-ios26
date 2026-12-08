@@ -294,7 +294,7 @@ say(const char *fmt, ...)
 }
 
 static bool g_mock_pdaf_off = false;
-static bool
+static bool __attribute__((unused))
 rigging_switch_on(const char *env_name, const char *path)
 {
 	(void)env_name;
