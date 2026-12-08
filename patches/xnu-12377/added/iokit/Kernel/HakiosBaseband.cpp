@@ -1471,7 +1471,9 @@ bb_log_qmux_event(const struct hakios_bb_qmux_result &r)
 					    (unsigned)r.evt_local_err);
 				}
 			}
-		} else if (!hakios_bb_qmux_qmi_err_is_benign_probe(r.service, r.evt_msg_id, r.evt_qmi_err)) {
+		} else if (!hakios_bb_qmux_qmi_err_is_benign_probe(r.service, r.evt_msg_id, r.evt_qmi_err) &&
+		    r.evt_ms_kind != (uint8_t)HAKIOS_BB_MS_WDS_START_NET &&
+		    r.evt_ms_kind != (uint8_t)HAKIOS_BB_MS_WDS_BIND_MUX) {
 			uint64_t ekey = ((uint64_t)r.service << 32) | ((uint64_t)r.evt_msg_id << 16) |
 			    (uint64_t)r.evt_qmi_err;
 			if (bb_log_dedup_try(g_bb->dedup_qmi_err, HAKIOS_BB_DEDUP_QMI_ERR_CAP, ekey) &&
@@ -1492,36 +1494,45 @@ bb_log_qmux_event(const struct hakios_bb_qmux_result &r)
 			    (unsigned)r.evt_qmi_err, (unsigned)r.evt_ms_a);
 		}
 	} else if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_PREF) {
-		uint64_t pkey = ((uint64_t)r.evt_ms_kind << 32) | ((uint64_t)r.evt_msg_id << 16) |
-		    ((uint64_t)r.evt_ms_a << 8) | (uint64_t)r.evt_ms_b;
-		if (bb_log_dedup_try(g_bb->dedup_qmi_ms, HAKIOS_BB_DEDUP_QMI_MS_CAP, pkey) &&
-		    __atomic_fetch_add(&g_bb->log_nas_ims_pref, 1U, __ATOMIC_RELAXED) < 8U) {
-			IOLog("HakiosBaseband: nas-ims-pref msg=0x%04x sys=0x%02x mask=0x%02x synth=%u\n",
-			    (unsigned)r.evt_msg_id, (unsigned)r.evt_ms_a,
-			    (unsigned)(r.evt_ms_b & 0x7FU), (unsigned)((r.evt_ms_b >> 7) & 1U));
+		/* Wave 25: routine passthrough (synth=0) is tracked in hw.nx789j_bb_qmi_stats; log only synthetic overrides */
+		if (((r.evt_ms_b >> 7) & 1U) != 0U) {
+			uint64_t pkey = ((uint64_t)r.evt_ms_kind << 32) | ((uint64_t)r.evt_msg_id << 16) |
+			    ((uint64_t)r.evt_ms_a << 8) | (uint64_t)r.evt_ms_b;
+			if (bb_log_dedup_try(g_bb->dedup_qmi_ms, HAKIOS_BB_DEDUP_QMI_MS_CAP, pkey) &&
+			    __atomic_fetch_add(&g_bb->log_nas_ims_pref, 1U, __ATOMIC_RELAXED) < 8U) {
+				IOLog("HakiosBaseband: nas-ims-pref msg=0x%04x sys=0x%02x mask=0x%02x synth=%u\n",
+				    (unsigned)r.evt_msg_id, (unsigned)r.evt_ms_a,
+				    (unsigned)(r.evt_ms_b & 0x7FU), (unsigned)((r.evt_ms_b >> 7) & 1U));
+			}
 		}
 	} else if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_CTL ||
 	    r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_WMS_RAW_SEND) {
-		uint64_t ikey = ((uint64_t)r.evt_ms_kind << 32) | ((uint64_t)r.evt_msg_id << 16) |
-		    ((uint64_t)r.evt_ms_a << 8) | (uint64_t)r.evt_ms_b;
-		if (bb_log_dedup_try(g_bb->dedup_qmi_ms, HAKIOS_BB_DEDUP_QMI_MS_CAP, ikey) &&
-		    __atomic_fetch_add(&g_bb->log_ims_wms_ms, 1U, __ATOMIC_RELAXED) < 8U) {
-			if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_CTL) {
-				IOLog("HakiosBaseband: ms nas_ims msg=0x%04x cid=%u act=%u\n",
-				    (unsigned)r.evt_msg_id, (unsigned)r.evt_ms_b, (unsigned)r.evt_ms_a);
-			} else {
-				IOLog("HakiosBaseband: ms wms_send cid=%u tlv13=%u\n",
-				    (unsigned)r.evt_ms_b, (unsigned)r.evt_ms_a);
+		if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_CTL || r.evt_ms_a != 0U) {
+			uint64_t ikey = ((uint64_t)r.evt_ms_kind << 32) | ((uint64_t)r.evt_msg_id << 16) |
+			    ((uint64_t)r.evt_ms_a << 8) | (uint64_t)r.evt_ms_b;
+			if (bb_log_dedup_try(g_bb->dedup_qmi_ms, HAKIOS_BB_DEDUP_QMI_MS_CAP, ikey) &&
+			    __atomic_fetch_add(&g_bb->log_ims_wms_ms, 1U, __ATOMIC_RELAXED) < 8U) {
+				if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_NAS_IMS_CTL) {
+					IOLog("HakiosBaseband: ms nas_ims msg=0x%04x cid=%u act=%u\n",
+					    (unsigned)r.evt_msg_id, (unsigned)r.evt_ms_b, (unsigned)r.evt_ms_a);
+				} else {
+					IOLog("HakiosBaseband: ms wms_send cid=%u tlv13=%u\n",
+					    (unsigned)r.evt_ms_b, (unsigned)r.evt_ms_a);
+				}
 			}
 		}
 	} else if (r.evt_ms_kind != (uint8_t)HAKIOS_BB_MS_NONE) {
 		bool emit_ms = true;
 		if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_BSP_ACT_IND) {
-			/* Log only final dual-slot identity capture (skip transient id=0x0/0x0 pre-capture) */
-			emit_ms = (r.evt_ms_a == 0x3U && r.evt_ms_b == 0x3U);
-		} else if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_WDS_BIND_MUX) {
-			/* Routine wds_a2 err=0x0 is tracked in hw.nx789j_bb_qmi_stats; only log bind failures */
+			/* Routine dual-slot id=0x3/0x3 is tracked in hw.nx789j_bb_qmi_stats; keep COM6 silent */
+			emit_ms = false;
+		} else if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_WDS_BIND_MUX ||
+		    r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_WDS_START_NET) {
+			/* Routine wds_a2/wds_20 err=0x0 is already reported by mpss-ipa pdp_ipN -> UP; only log failures */
 			emit_ms = (r.evt_qmi_err != 0U);
+		} else if (r.evt_ms_kind == (uint8_t)HAKIOS_BB_MS_DMS_SET_OP_MODE) {
+			/* mode=0 ONLINE is already logged by mpss-m1 passive DMS op_mode; log non-ONLINE transitions */
+			emit_ms = (r.evt_ms_a != 0U);
 		}
 		if (emit_ms) {
 			uint64_t mkey = ((uint64_t)r.evt_ms_kind << 32) | ((uint64_t)r.evt_ms_a << 24) |
@@ -1567,7 +1578,6 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 		}
 		uint32_t qch = (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX2) ? 1U : 0U;
 		bool host_ctl_sync = bb_is_host_ctl_sync(data, len);
-		uint32_t prev_blk_mask = 0U;
 
 		IOLockLock(g_bb->lock);
 		g_bb->ch[ch_idx].frames_in++;
@@ -1576,7 +1586,6 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 		    stage->host[0], stage->host[1], HAKIOS_BB_FRAME_MAX,
 		    stage->modem, HAKIOS_BB_FRAME_MAX);
 		if (host_ctl_sync && r.action == HAKIOS_BB_ACT_TO_HOST) {
-			prev_blk_mask = g_bb->appender.pdp_blocked_mask;
 			g_bb->appender.pdp_blocked_mask = 0U;
 		}
 		if ((r.action == HAKIOS_BB_ACT_TO_MODEM || r.action == HAKIOS_BB_ACT_TO_HOST) &&
@@ -1603,13 +1612,6 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 		bool dsds_4b_wake = bb_dsds_sync_qmux(&g_bb->dsds, &g_bb->qmux) ||
 		    hakios_bb_qmux_has_pending_active_subs(&g_bb->qmux);
 		IOLockUnlock(g_bb->lock);
-
-		if (host_ctl_sync && r.action == HAKIOS_BB_ACT_TO_HOST &&
-		    prev_blk_mask != 0U &&
-		    __atomic_fetch_add(&g_bb->log_ctl_sync, 1U, __ATOMIC_RELAXED) < 2U) {
-			IOLog("HakiosBaseband: host CTL_SYNC ch=%u cleared pdp_blocked_mask (was 0x%x)\n",
-			    (unsigned)qch, (unsigned)prev_blk_mask);
-		}
 
 		uint8_t *hbufs[2] = { nullptr, nullptr };
 		uint32_t hlens[2] = { 0U, 0U };

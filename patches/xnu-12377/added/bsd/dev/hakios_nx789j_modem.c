@@ -1816,8 +1816,10 @@ mpss_assign_mem_ex(uint64_t stage_base, uint64_t phys_addr, uint64_t size,
 	rc = scm_raw(SCM_ASSIGN_MEM, SCM_ASSIGN_ARGS, stage_pa + 64ULL, 16ULL, stage_pa, stage_pa + 192ULL, &ans);
 	mpss_iomap_close(&map);
 	eff = (rc == 0 && ans == 0) ? 0 : (rc != 0 ? rc : (int32_t)ans);
-	say("mpss-l2:   assign_mem[%s] 0x%llx (+0x%llx): rc=%d ans=0x%llx\n",
-	    label, (unsigned long long)phys_addr, (unsigned long long)size, rc, (unsigned long long)ans);
+	if (eff != 0) {
+		say("mpss-l2:   assign_mem[%s] 0x%llx (+0x%llx): rc=%d ans=0x%llx\n",
+		    label, (unsigned long long)phys_addr, (unsigned long long)size, rc, (unsigned long long)ans);
+	}
 	return eff;
 }
 
@@ -1996,9 +1998,9 @@ mpss_pas_load_stream_ex(const char *base_name, uint32_t pas_id, uint32_t active_
 	rc = scm_raw(SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_id, hdr_phys, 0, 0, &ans);
 	mpss_iomap_close(&hdr_map);
 	*init_rc_out = (rc == 0 && ans == 0) ? 0 : (rc != 0 ? rc : (int32_t)ans);
-	say("mpss-l2:   %s (PAS 0x%x): PAS_INIT_IMAGE(hdr=0x%llx) rc=%d ans=0x%llx\n",
-	    base_name, pas_id, (unsigned long long)hdr_phys, rc, (unsigned long long)ans);
 	if (rc != 0 || ans != 0) {
+		say("mpss-l2:   %s (PAS 0x%x): PAS_INIT_IMAGE(hdr=0x%llx) rc=%d ans=0x%llx\n",
+		    base_name, pas_id, (unsigned long long)hdr_phys, rc, (unsigned long long)ans);
 		kfree_data(mdt, (vm_size_t)fsize);
 		return false;
 	}
@@ -2008,10 +2010,10 @@ mpss_pas_load_stream_ex(const char *base_name, uint32_t pas_id, uint32_t active_
 	ans = ~0ULL;
 	rc = scm_raw(SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_id, region_base, setup, 0, &ans);
 	*setup_rc_out = (rc == 0 && ans == 0) ? 0 : (rc != 0 ? rc : (int32_t)ans);
-	say("mpss-l2:   %s (PAS 0x%x): PAS_MEM_SETUP(0x%llx, 0x%llx) rc=%d ans=0x%llx\n",
-	    base_name, pas_id, (unsigned long long)region_base, (unsigned long long)setup,
-	    rc, (unsigned long long)ans);
 	if (rc != 0 || ans != 0) {
+		say("mpss-l2:   %s (PAS 0x%x): PAS_MEM_SETUP(0x%llx, 0x%llx) rc=%d ans=0x%llx\n",
+		    base_name, pas_id, (unsigned long long)region_base, (unsigned long long)setup,
+		    rc, (unsigned long long)ans);
 		kfree_data(mdt, (vm_size_t)fsize);
 		return false;
 	}
@@ -2078,9 +2080,8 @@ mpss_pas_load_stream_ex(const char *base_name, uint32_t pas_id, uint32_t active_
 	dsb_sy();
 	mpss_iomap_close(&mem_map);
 	kfree_data(mdt, (vm_size_t)fsize);
-	say("mpss-l2:   %s (PAS 0x%x): streamed %u segments (%llu B into 0x%llx, span=0x%llx, heap retained=0 B)\n",
-	    base_name, pas_id, segs_written, (unsigned long long)bytes_written,
-	    (unsigned long long)region_base, (unsigned long long)setup);
+	(void)segs_written;
+	(void)bytes_written;
 	if (setup_sz_out != NULL) {
 		*setup_sz_out = setup;
 	}
@@ -2323,8 +2324,6 @@ mpss_smp2p_setup_out_ex(volatile uint8_t *smem_va, uint32_t smem_sz, vm_offset_t
 	wr32(ipcc_va + IPCC_REG_ENABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
 	wr32(ipcc_va + IPCC_REG_ENABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_GLINK);
 	wr32(ipcc_va + IPCC_REG_SEND, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
-	say("mpss-l2:   SMP2P out(428) ready @ +0x%x (valid=%u%s); IPCC client 2 (SMP2P/GLINK) enabled\n",
-	    off, with_ipa ? 2U : 1U, with_ipa ? ", +ipa" : "");
 	return off;
 }
 
@@ -5890,10 +5889,6 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 				r->errs++;
 			} else {
 				r->allocs++;
-				snprintf(lbuf, sizeof(lbuf),
-				    "mpss-m1:   rmtfs ALLOC_BUFF caller=%u sz=%u -> pa=0x%llx\n",
-				    cid, bsz, (unsigned long long)r->rmtfs_pa);
-				m1_log_line(r->ops.log, r->ops.ctx, lbuf);
 			}
 		}
 		(void)m1_tlv_put_result(out, sizeof(out), &pos, res[0], res[1]);
@@ -6047,8 +6042,7 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 				}
 			}
 			if (res[0] != 0U ||
-			    (direction != 0U && r->iovec_logged < 4U) ||
-			    (direction == 0U && r->iovec_logged < 1U)) {
+			    (direction != 0U && r->iovec_logged < 2U)) {
 				r->iovec_logged++;
 				snprintf(lbuf, sizeof(lbuf),
 				    "mpss-m1:   rmtfs[%s]: %s \"%s\" (ents=%u sec=%u phys=0x%x bytes=%llu rc=%u)\n",
@@ -6261,13 +6255,11 @@ mpss_m1_servreg_handle_rx(struct mpss_m1_servreg *sr, uint32_t src_node, uint32_
 			if (m1_tlv_find(tlvs, tlv_len, 0x10U, &v, &vl) && vl >= 4U) {
 				memcpy(&sr->pd_state, v, 4U);
 			}
-			snprintf(lbuf, sizeof(lbuf),
-			    "mpss-m1:   servreg_notif registered (pd_state=0x%x)\n", sr->pd_state);
 		} else {
 			snprintf(lbuf, sizeof(lbuf),
 			    "mpss-m1:   servreg_notif REGISTER error res=%u err=%u\n", res, err);
+			m1_log_line(sr->log, sr->ctx, lbuf);
 		}
-		m1_log_line(sr->log, sr->ctx, lbuf);
 		return;
 	}
 
@@ -6459,6 +6451,100 @@ mpss_m1_idle_wait_with_irq(uint32_t base_wait_ms, bool dark_backoff, bool gsi_ir
 		return MPSS_M1_SLEEP_DARK_IRQ_MS;
 	}
 	return base_wait_ms;
+}
+
+/* ---- Wave 25: Automatic bb=0/bb=1 EFS LUN 5 read-only SHA-256 verification scheduler (pure-logic) ---- */
+
+#define MPSS_EFS_VERIFY_BB_POST_WRITE_MS    2000ULL
+#define MPSS_EFS_VERIFY_BB_FALLBACK_MS      8000ULL
+#define MPSS_EFS_VERIFY_SOAK_COOLDOWN_MS    300000ULL
+
+enum mpss_efs_verify_reason {
+	MPSS_EFS_VERIFY_NONE            = 0,
+	MPSS_EFS_VERIFY_POST_ONLINE     = 1,
+	MPSS_EFS_VERIFY_POST_WRITE_SOAK = 2,
+};
+
+struct mpss_efs_verify_sched {
+	bool     online_seen;
+	bool     post_online_done;
+	uint64_t online_seen_ms;
+	uint64_t last_verify_ms;
+	uint32_t last_verified_wr_ops;
+	uint32_t last_verified_dirty_mask;
+	uint32_t runs_ok;
+	uint32_t runs_err;
+};
+
+static inline void
+mpss_efs_verify_sched_reset(struct mpss_efs_verify_sched *s)
+{
+	if (s != NULL) {
+		memset(s, 0, sizeof(*s));
+	}
+}
+
+/*
+ * Decide when to run read-only physical LUN 5 SHA-256 verification (ZERO LUN 5 writes):
+ *   - Runs for BOTH bb=0 (M2 standalone) and bb=1 (CommCenter virtual baseband bridge),
+ *     fixing the live bug where bb=1 yielded QMI before post-online verify and left
+ *     kern.hakios_bb_efs verify_ok=0 / hw.nx789j_mpss_m1 efs(rdy=1,vrc=-1).
+ *   - Never triggers while panel_dark is true or smoke test is active (zero dark wakeups).
+ *   - In bb=1 mode, defers post-online verify by 2 s once rmtfs writes / dirty_mask appear
+ *     (or 8 s fallback) so the +4.8 s boot critical path stays untouched.
+ *   - After post-online verify, re-verifies on new RAM shadow writes with a 5-min cooldown.
+ */
+static inline enum mpss_efs_verify_reason
+mpss_efs_verify_should_run(struct mpss_efs_verify_sched *s, bool efs_ready,
+    bool bb_bridge_active, bool dms_online, bool panel_dark, bool smoke_idle,
+    uint32_t rmtfs_wr_ops, uint32_t efs_dirty_mask, uint64_t cur_ms)
+{
+	if (s == NULL || !efs_ready || !dms_online || panel_dark || !smoke_idle) {
+		return MPSS_EFS_VERIFY_NONE;
+	}
+	if (!s->online_seen) {
+		s->online_seen = true;
+		s->online_seen_ms = cur_ms;
+	}
+	if (!s->post_online_done) {
+		if (!bb_bridge_active) {
+			return MPSS_EFS_VERIFY_POST_ONLINE;
+		}
+		uint64_t el = (cur_ms >= s->online_seen_ms) ? (cur_ms - s->online_seen_ms) : 0ULL;
+		if (((rmtfs_wr_ops > 0U || efs_dirty_mask != 0U) &&
+		     el >= MPSS_EFS_VERIFY_BB_POST_WRITE_MS) ||
+		    el >= MPSS_EFS_VERIFY_BB_FALLBACK_MS) {
+			return MPSS_EFS_VERIFY_POST_ONLINE;
+		}
+		return MPSS_EFS_VERIFY_NONE;
+	}
+	bool dirty_delta = (rmtfs_wr_ops != s->last_verified_wr_ops) ||
+	    (efs_dirty_mask != s->last_verified_dirty_mask);
+	if (dirty_delta && cur_ms >= s->last_verify_ms &&
+	    (cur_ms - s->last_verify_ms) >= MPSS_EFS_VERIFY_SOAK_COOLDOWN_MS) {
+		return MPSS_EFS_VERIFY_POST_WRITE_SOAK;
+	}
+	return MPSS_EFS_VERIFY_NONE;
+}
+
+static inline void
+mpss_efs_verify_record(struct mpss_efs_verify_sched *s, enum mpss_efs_verify_reason reason,
+    int32_t rc, uint32_t rmtfs_wr_ops, uint32_t efs_dirty_mask, uint64_t cur_ms)
+{
+	if (s == NULL) {
+		return;
+	}
+	if (reason == MPSS_EFS_VERIFY_POST_ONLINE) {
+		s->post_online_done = true;
+	}
+	s->last_verify_ms = cur_ms;
+	s->last_verified_wr_ops = rmtfs_wr_ops;
+	s->last_verified_dirty_mask = efs_dirty_mask;
+	if (rc == 0) {
+		s->runs_ok++;
+	} else {
+		s->runs_err++;
+	}
 }
 
 /* ---- v23 IPA RPMh Clock Vote Fix (IP0/CN0) & Screen-Off Idle BCM Downscaling (pure-logic) ---- */
@@ -10677,8 +10763,11 @@ mpss_m1_verify_efs(const char *when)
 	lck_mtx_lock(&modem_l1_lock);
 	m1_stats.efs_verify_rc = rc;
 	lck_mtx_unlock(&modem_l1_lock);
-	say("mpss-m1:   EFS LUN5 verify (%s): %s (rc=%d)\n",
-	    when != NULL ? when : "check", rc == 0 ? "CLEAN (0 disk bytes modified)" : "MISMATCH!", rc);
+	/* Keep routine clean soak re-verifies silent on COM6; always log post-online/shutdown/sysctl or any mismatch */
+	if (rc != 0 || when == NULL || strcmp(when, "post-write") != 0) {
+		say("mpss-m1:   EFS LUN5 verify (%s): %s (rc=%d)\n",
+		    when != NULL ? when : "check", rc == 0 ? "CLEAN (0 disk bytes modified)" : "MISMATCH!", rc);
+	}
 	return rc;
 }
 
@@ -11022,6 +11111,7 @@ struct mpss_m1_ctx {
 	struct mpss_tftp_log_filter tftp_log_flt;
 	uint32_t                 last_wda_qmap_ver;
 	struct mpss_gl_tx_starve_guard gl_starve;
+	struct mpss_efs_verify_sched efs_verify_sched;
 	bool                     efs_fsg_ro_locked;
 	bool                     last_dark_backoff;
 	uint32_t                 gl_partial_active;
@@ -11745,10 +11835,9 @@ m1_ipa_sync_pdp_state(struct mpss_m1_ctx *ctx)
 	uint32_t want_qmap = __atomic_exchange_n(&mpss_ipa_want_qmap_ver, 0U, __ATOMIC_ACQ_REL);
 	if (want_qmap == 1U || want_qmap == 4U || want_qmap == 5U) {
 		int qrc = hakios_ipa_set_qmap_mode((enum hakios_qmap_mode)want_qmap, false, false);
-		if (qrc != 0 || want_qmap != ctx->last_wda_qmap_ver) {
-			if (qrc == 0) {
-				ctx->last_wda_qmap_ver = want_qmap;
-			}
+		if (qrc == 0) {
+			ctx->last_wda_qmap_ver = want_qmap;
+		} else {
 			say("mpss-ipa:  WDA QMAP sync -> v%u (rc=%d)\n", want_qmap, qrc);
 		}
 	}
@@ -11924,11 +12013,13 @@ m1_ipa_rpmh_vote(void *opaque, bool enable)
 	bool ok_sn0 = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "SN0", sn_x, sn_y, false);
 	bool ok_sh0 = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "SH0", sh_x, sh_y, false);
 	bool ok_mc0 = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "MC0", mc_x, mc_y, false);
-	say("mpss-ipa:  RPMh BCM voted (slot=%u): IP0=%u(0/%u) CN0=%u(0/%u) SN0=%u(%u/%u) SH0=%u(%u/%u) MC0=%u(%u/%u)\n",
-	    HAKIOS_RPMH_CLIENT_IPA,
-	    ok_ip0 ? 1U : 0U, ip0, ok_cn0 ? 1U : 0U, cn0,
-	    ok_sn0 ? 1U : 0U, sn_x, sn_y, ok_sh0 ? 1U : 0U, sh_x, sh_y,
-	    ok_mc0 ? 1U : 0U, mc_x, mc_y);
+	if (!ok_ip0 || !ok_cn0 || !ok_sn0 || !ok_sh0 || !ok_mc0) {
+		say("mpss-ipa:  RPMh BCM voted (slot=%u): IP0=%u(0/%u) CN0=%u(0/%u) SN0=%u(%u/%u) SH0=%u(%u/%u) MC0=%u(%u/%u)\n",
+		    HAKIOS_RPMH_CLIENT_IPA,
+		    ok_ip0 ? 1U : 0U, ip0, ok_cn0 ? 1U : 0U, cn0,
+		    ok_sn0 ? 1U : 0U, sn_x, sn_y, ok_sh0 ? 1U : 0U, sh_x, sh_y,
+		    ok_mc0 ? 1U : 0U, mc_x, mc_y);
+	}
 	if (!ok_ip0 || !ok_cn0) {
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "MC0", 0U, 0U, false);
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IPA, "SH0", 0U, 0U, false);
@@ -12482,10 +12573,12 @@ mpss_m4_dpm_step(struct mpss_m1_ctx *ctx, uint64_t now)
 	    QMI_FLAG_REQ, txn, QMI_DPM_OPEN_PORT, pkt, plen);
 	ctx->dpm_open_sent = true;
 	ctx->dpm_open_sent_ms = now;
-	say("mpss-ipa:  TX DPM_OPEN_PORT (ep=%u:%u rx_ep=%u tx_ep=%u) -> %u:%u (rc=%d)\n",
-	    QMI_IPA_EP_EMBEDDED_M4, QMI_IPA_IFACE_DEFAULT_M4,
-	    (unsigned)HAKIOS_IPA_EP_AP_MODEM_TX, (unsigned)HAKIOS_IPA_EP_AP_MODEM_RX,
-	    ctx->dpm_node, ctx->dpm_port, rc);
+	if (rc != 0) {
+		say("mpss-ipa:  TX DPM_OPEN_PORT (ep=%u:%u rx_ep=%u tx_ep=%u) -> %u:%u (rc=%d)\n",
+		    QMI_IPA_EP_EMBEDDED_M4, QMI_IPA_IFACE_DEFAULT_M4,
+		    (unsigned)HAKIOS_IPA_EP_AP_MODEM_TX, (unsigned)HAKIOS_IPA_EP_AP_MODEM_RX,
+		    ctx->dpm_node, ctx->dpm_port, rc);
+	}
 }
 
 static void
@@ -12502,8 +12595,10 @@ mpss_m4_dpm_handle_rx(struct mpss_m1_ctx *ctx, uint8_t flags,
 			ctx->dpm_opened = true;
 			ctx->dpm_open_sent = false;
 		}
-		say("mpss-ipa:  RX DPM_OPEN_PORT rsp: ok=%u res=%u err=%u (dpm_opened=%u)\n",
-		    ok ? 1U : 0U, (unsigned)res, (unsigned)err, ctx->dpm_opened ? 1U : 0U);
+		if (!ok || res != 0U || err != 0U) {
+			say("mpss-ipa:  RX DPM_OPEN_PORT rsp: ok=%u res=%u err=%u (dpm_opened=%u)\n",
+			    ok ? 1U : 0U, (unsigned)res, (unsigned)err, ctx->dpm_opened ? 1U : 0U);
+		}
 		mpss_m4_smoke_sync_stats(ctx);
 	}
 }
@@ -13311,23 +13406,19 @@ mpss_m1_bb_passive_tap_rx(struct mpss_m1_ctx *ctx, uint32_t src_node, uint32_t s
 		redwood_gps_on_dms_op_mode(q->dms_op_mode);
 		if (prev_op != q->dms_op_mode) {
 			ctx->dms_transitions++;
-			say("mpss-m1:   passive DMS op_mode %d(%s) -> %d(%s) (+%llu ms)\n",
-			    prev_op, mpss_m1_dms_op_name(prev_op),
-			    q->dms_op_mode, mpss_m1_dms_op_name(q->dms_op_mode),
-			    (unsigned long long)(now_ms() - t_boot));
+			if (q->dms_op_mode == 0 || prev_op == 0) {
+				say("mpss-m1:   passive DMS op_mode %d(%s) -> %d(%s) (+%llu ms)\n",
+				    prev_op, mpss_m1_dms_op_name(prev_op),
+				    q->dms_op_mode, mpss_m1_dms_op_name(q->dms_op_mode),
+				    (unsigned long long)(now_ms() - t_boot));
+			}
 		}
 	}
 	if ((chg & MPSS_BB_PASSIVE_CHG_UIM_SLOTS) != 0U) {
-		uint32_t prev_mask = q->uim_ok_mask;
 		q->uim_ok_mask |= (1U << 0);
 		strlcpy(q->uim_slots, obs->uim_slots, sizeof(q->uim_slots));
-		if ((prev_mask & (1U << 0)) == 0U) {
-			say("mpss-m1:   passive UIM slots observed: %s\n",
-			    q->uim_slots[0] ? q->uim_slots : "empty");
-		}
 	}
 	if ((chg & MPSS_BB_PASSIVE_CHG_UIM_CARDS) != 0U) {
-		uint32_t prev_mask = q->uim_ok_mask;
 		q->uim_ok_mask |= (1U << 1);
 		if (obs->uim_cards[0] != '\0') {
 			strlcpy(q->uim_cards, obs->uim_cards, sizeof(q->uim_cards));
@@ -13338,11 +13429,6 @@ mpss_m1_bb_passive_tap_rx(struct mpss_m1_ctx *ctx, uint32_t src_node, uint32_t s
 			if (len >= 1U && body[0] == QMI_FLAG_IND) {
 				ctx->m2.uim.ind_rx_cnt++;
 			}
-		}
-		if ((prev_mask & (1U << 1)) == 0U) {
-			say("mpss-m1:   passive UIM cards observed (%s): %s\n",
-			    obs->uim_card.is_extended ? "ext" : "leg",
-			    q->uim_cards[0] ? q->uim_cards : "empty");
 		}
 	}
 }
@@ -13447,7 +13533,6 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 	memcpy(&ctrl, body, m1_min_u32(h.size, (uint32_t)sizeof(ctrl)));
 	switch (ctrl.cmd) {
 	case QRTR_PKT_HELLO:
-		say("mpss-m1:   QRTR HELLO from node %u\n", h.src_node);
 		if (q->hellos++ == 0U) {
 			struct mpss_qrtr_ctrl hi = { .cmd = QRTR_PKT_HELLO };
 			if (qrtr_send(g, QRTR_PKT_HELLO, QRTR_PORT_CTRL, h.src_node, QRTR_PORT_CTRL,
@@ -13792,8 +13877,10 @@ mpss_m1_notify_adsp_ssr(uint32_t event, bool forced, uint32_t wait_ms, bool *use
 	if (used_out != NULL) {
 		*used_out = true;
 	}
-	say("mpss-m1:   ADSP SSCTL notify modem %s (driven=%s -> %u:%u len=%u rc=%d)\n",
-	    k_evt_names[event], forced ? "FORCED" : "GRACEFUL", node, port, len, rc);
+	if (rc != 0) {
+		say("mpss-m1:   ADSP SSCTL notify modem %s (driven=%s -> %u:%u len=%u rc=%d)\n",
+		    k_evt_names[event], forced ? "FORCED" : "GRACEFUL", node, port, len, rc);
+	}
 	if (rc == 0 && wait_ms > 0U) {
 		sleep_ms(wait_ms);
 	}
@@ -13981,11 +14068,6 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		    (unsigned long long)(efs_ready ? hakios_bb_efs_size(HAKIOS_EFS_FSC) : 0ULL));
 	}
 
-	say("mpss-m1:   prechecks OK: lowdma=0x%llx(%uM,wifi=%u) stage=0x%llx memshare=0x%llx(%lluM) rmtfs=0x%llx(4M) fw=/dev/rufs_%s(ro)\n",
-	    (unsigned long long)lowdma, lowdma_mb, dadawifi, (unsigned long long)stage_base,
-	    (unsigned long long)memshare_pa, (unsigned long long)(memshare_sz >> 20),
-	    (unsigned long long)rmtfs_pa, part);
-
 	if (!mpss_iomap_open(&smem_map, smem_pa, smem_sz, VM_WIMG_WCOMB) ||
 	    !mpss_iomap_open(&tcsr_map, NX_TCSR_SMEM_LOCK_PHYS, NX_TCSR_LOCK_SIZE, VM_WIMG_IO) ||
 	    !mpss_iomap_open(&ipcc_map, ipcc_pa, NX_IPCC_SIZE, VM_WIMG_IO)) {
@@ -14078,8 +14160,6 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			hakios_bb_qmux_set_default_qmap_cb(m1_ipa_qmap_cb, NULL);
 			hakios_ipa_set_ipv6_dad_cb(m1_ipa_ipv6_dad_cb, NULL);
 		}
-		say("mpss-m1:   M3 virtual baseband bridge bound (bb=1, bb_ipa=%u; yielding DMS/NAS/WDS to CommCenter)\n",
-		    ipa_en ? 1U : 0U);
 	}
 	if (ipa_en) {
 		hakios_ipa_set_tx_wake_cb(m1_wake_cb, NULL);
@@ -14102,8 +14182,10 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					ok_rails++;
 				}
 			}
-			say("mpss-m1:   shared RF/clock rails voted: %u/%lu (kept across lifecycle)\n",
-			    ok_rails, (unsigned long)(sizeof(rf_rails) / sizeof(rf_rails[0])));
+			if (ok_rails != (uint32_t)(sizeof(rf_rails) / sizeof(rf_rails[0]))) {
+				say("mpss-m1:   shared RF/clock rails voted: %u/%lu (kept across lifecycle)\n",
+				    ok_rails, (unsigned long)(sizeof(rf_rails) / sizeof(rf_rails[0])));
+			}
 		}
 		rails_voted = true;
 	}
@@ -14134,6 +14216,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		memset(&ctx->qmi, 0, sizeof(ctx->qmi));
 		ctx->qmi.dms_op_mode = -1;
 		mpss_m2_bb_passive_init(&ctx->bb_passive);
+		mpss_efs_verify_sched_reset(&ctx->efs_verify_sched);
 		ctx->dms_last_poll_ms = 0ULL;
 		ctx->uim_post_online_sent = false;
 		ctx->uim_ready_nas_refreshed = false;
@@ -14221,7 +14304,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		/* Vote MPSS's own per-client RPMh proxy votes + AOP load_state=on (OR preserves any prior residual bit) */
 		ctx->proxy_tr.held_mask |= mpss_m1_vote_proxy();
 		aop_on = hakios_aop_send("{class: image, res: load_state, name: modem, val: on}");
-		say("mpss-m1:   boot #%u: AOP load_state=on=%s\n", attempt, aop_on ? "OK" : "FAIL");
+		if (!aop_on || attempt > 0U) {
+			say("mpss-m1:   boot #%u: AOP load_state=on=%s\n", attempt, aop_on ? "OK" : "FAIL");
+		}
 
 		/* Stock qcom_q6v5_pas.ko adsp_start(): assign exclusive DSM1/DSM2 (HLOS -> MSS_MSA) on EVERY boot */
 		if (assign_en != 0U && !dsm_assigned) {
@@ -14288,10 +14373,12 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					int src = hakios_ipa_set_q6_smem(
 					    (void *)((uintptr_t)smem_va + (uintptr_t)q6_smem_off),
 					    smem_pa + (uint64_t)q6_smem_off, q6_smem_sz);
-					say("mpss-ipa:  Q6 SMEM item %u ready (off=0x%x pa=0x%llx sz=0x%x rc=%d)\n",
-					    HAKIOS_IPA_Q6_SMEM_ITEM, q6_smem_off,
-					    (unsigned long long)(smem_pa + (uint64_t)q6_smem_off),
-					    q6_smem_sz, src);
+					if (src != 0) {
+						say("mpss-ipa:  Q6 SMEM item %u ready (off=0x%x pa=0x%llx sz=0x%x rc=%d)\n",
+						    HAKIOS_IPA_Q6_SMEM_ITEM, q6_smem_off,
+						    (unsigned long long)(smem_pa + (uint64_t)q6_smem_off),
+						    q6_smem_sz, src);
+					}
 				} else {
 					say("mpss-ipa:  Q6 SMEM item %u alloc/lookup unavailable (off=0x%x sz=0x%x)\n",
 					    HAKIOS_IPA_Q6_SMEM_ITEM, q6_smem_off, q6_smem_sz);
@@ -14300,7 +14387,6 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			}
 			if (irc == 0) {
 				ctx->ipa_hw_started = true;
-				say("mpss-ipa:  IPA v5.5 BEFORE_POWERUP ready (PAS 15 + SMMU + GSI + SMP2P clk=1)\n");
 			} else {
 				say("mpss-ipa:  IPA v5.5 HW start failed rc=%d (continuing MPSS boot without IPA)\n", irc);
 			}
@@ -14411,11 +14497,13 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				cur_state = (e >= 0) ? in_w.entry[e].value : 0U;
 			}
 			if (cur_state != last_state) {
-				say("mpss-m1:   +%llu ms SMP2P slave-kernel=0x%x%s%s%s\n",
-				    (unsigned long long)(now_ms() - t_boot), cur_state,
-				    (cur_state & SMP2P_BIT_READY) ? " READY" : "",
-				    (cur_state & SMP2P_BIT_HANDOVER) ? " HANDOVER" : "",
-				    (cur_state & SMP2P_BIT_FATAL) ? " FATAL" : "");
+				if ((cur_state & SMP2P_BIT_FATAL) != 0U || attempt > 0U) {
+					say("mpss-m1:   +%llu ms SMP2P slave-kernel=0x%x%s%s%s\n",
+					    (unsigned long long)(now_ms() - t_boot), cur_state,
+					    (cur_state & SMP2P_BIT_READY) ? " READY" : "",
+					    (cur_state & SMP2P_BIT_HANDOVER) ? " HANDOVER" : "",
+					    (cur_state & SMP2P_BIT_FATAL) ? " FATAL" : "");
+				}
 				last_state = cur_state;
 			}
 			if ((cur_state & SMP2P_BIT_FATAL) != 0U) {
@@ -14778,9 +14866,6 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 						ctx->uim_post_online_sent = true;
 						qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 14U, QMI_UIM_GET_SLOTS_STATUS);
 						qmi_send_empty_req(glp, QRTR_LOCAL_PORT_UIM, qmip->uim_node, qmip->uim_port, 15U, QMI_UIM_GET_CARD_STATUS);
-						if (efs_ready) {
-							(void)mpss_m1_verify_efs("post-online");
-						}
 						if (ctx->m2_enabled && ctx->m2.nas.found) {
 							ctx->nas_last_poll_ms = now;
 							mpss_m2_nas_send_queries(ctx);
@@ -14816,6 +14901,22 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 								mpss_m2_nas_send_queries(ctx);
 							}
 						}
+					}
+				}
+
+				/* Wave 25: Automatic read-only LUN 5 SHA-256 verification for BOTH bb=0 and bb=1 (ZERO LUN 5 writes) */
+				if (efs_ready && !did_work && !tftp_pending && gl_rx_waiting(glp) == 0U) {
+					uint32_t dirty_m = hakios_bb_efs_dirty_mask();
+					enum mpss_efs_verify_reason ev_r = mpss_efs_verify_should_run(
+					    &ctx->efs_verify_sched, efs_ready, ctx->bb_bridge_active,
+					    qmip->dms_op_mode == 0, panel_dark, ctx->smoke.state == MPSS_SMOKE_IDLE,
+					    ctx->rmtfs.wr_ops, dirty_m, now);
+					if (ev_r != MPSS_EFS_VERIFY_NONE) {
+						int32_t ev_rc = (ev_r == MPSS_EFS_VERIFY_POST_ONLINE) ?
+						    mpss_m1_verify_efs("post-online") :
+						    mpss_m1_verify_efs("post-write");
+						mpss_efs_verify_record(&ctx->efs_verify_sched, ev_r, ev_rc,
+						    ctx->rmtfs.wr_ops, dirty_m, now);
 					}
 				}
 
@@ -14883,7 +14984,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					}
 				}
 
-				/* Sync live sysctl every 1 s (+ reap abandoned GLINK fragments); print concise heartbeat every 30 s */
+				/* Sync live sysctl every 1 s (+ reap abandoned GLINK fragments); print concise heartbeat every 300 s */
 				if (now - t_last_sync >= 1000ULL) {
 					t_last_sync = now;
 					gl_reap_stale_intents(glp, &ctx->gl_starve, now, &ctx->gl_partial_active, &ctx->gl_stale_tx_active);
@@ -14892,7 +14993,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					    ctx->ssr_tr.window_restarts, t_m1_start, 0ULL, efs_ready,
 					    ctx->proxy_tr.held_mask, ctx->proxy_tr.handover_seen, ready_ms, fatal, crash_buf);
 				}
-				if (now - t_last_hb >= 30000ULL) {
+				if (now - t_last_hb >= 300000ULL) {
 					t_last_hb = now;
 					say("mpss-m1:   heartbeat +%llus: op_mode=%d(%s) tftp(rrq=%u/%u wrq=%u/%u req=%u) dhms(slabs=%u used=%lluK) rmtfs(r=%u w=%u) servreg(st=0x%x ack=%u)\n",
 					    (unsigned long long)((now - t_m1_start) / 1000ULL),

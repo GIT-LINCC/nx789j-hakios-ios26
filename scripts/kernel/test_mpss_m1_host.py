@@ -3561,6 +3561,57 @@ test_w17_4thread_tsan_concurrent_m1_ro(void)
 	printf("  [PASS] Wave 17 4-thread x 7,500 = 30,000 concurrent M1 TSan/UBSan zero-race stress (0 races, 0 leaks)\n");
 }
 
+static void
+test_w25_efs_verify_sched(void)
+{
+	struct mpss_efs_verify_sched s;
+	mpss_efs_verify_sched_reset(&s);
+
+	/* 1. bb=0 (M2 standalone): fires POST_ONLINE immediately once efs_ready && dms_online && awake */
+	assert(mpss_efs_verify_should_run(&s, false, false, true, false, true, 0U, 0U, 1000ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(mpss_efs_verify_should_run(&s, true, false, false, false, true, 0U, 0U, 1000ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(mpss_efs_verify_should_run(&s, true, false, true, true, true, 0U, 0U, 1000ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(mpss_efs_verify_should_run(&s, true, false, true, false, false, 0U, 0U, 1000ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(!s.online_seen);
+	assert(mpss_efs_verify_should_run(&s, true, false, true, false, true, 0U, 0U, 5000ULL) == MPSS_EFS_VERIFY_POST_ONLINE);
+	mpss_efs_verify_record(&s, MPSS_EFS_VERIFY_POST_ONLINE, 0, 0U, 0U, 5000ULL);
+	assert(s.post_online_done && s.runs_ok == 1U && s.runs_err == 0U);
+	assert(mpss_efs_verify_should_run(&s, true, false, true, false, true, 0U, 0U, 600000ULL) == MPSS_EFS_VERIFY_NONE);
+
+	/* 2. bb=1 (CommCenter virtual baseband): defers 2s after rmtfs write/dirty_mask, 8s fallback if clean */
+	mpss_efs_verify_sched_reset(&s);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, false, true, 1U, 0x3U, 10000ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(s.online_seen && s.online_seen_ms == 10000ULL);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, false, true, 1U, 0x3U, 11999ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, true, true, 1U, 0x3U, 12500ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, false, true, 1U, 0x3U, 12000ULL) == MPSS_EFS_VERIFY_POST_ONLINE);
+	mpss_efs_verify_record(&s, MPSS_EFS_VERIFY_POST_ONLINE, 0, 1U, 0x3U, 12000ULL);
+	assert(s.post_online_done && s.runs_ok == 1U);
+
+	/* 3. bb=1 zero-write fallback at +8000ms */
+	mpss_efs_verify_sched_reset(&s);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, false, true, 0U, 0U, 20000ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, false, true, 0U, 0U, 27999ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, false, true, 0U, 0U, 28000ULL) == MPSS_EFS_VERIFY_POST_ONLINE);
+	mpss_efs_verify_record(&s, MPSS_EFS_VERIFY_POST_ONLINE, 0, 0U, 0U, 28000ULL);
+
+	/* 4. Long-uptime POST_WRITE_SOAK: requires new write/dirty_mask + 300s cooldown + awake */
+	assert(mpss_efs_verify_should_run(&s, true, true, true, false, true, 2U, 0x3U, 327999ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, true, true, 2U, 0x3U, 328000ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, false, true, 0U, 0U, 328000ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, false, true, 2U, 0x3U, 328000ULL) == MPSS_EFS_VERIFY_POST_WRITE_SOAK);
+	mpss_efs_verify_record(&s, MPSS_EFS_VERIFY_POST_WRITE_SOAK, -EIO, 2U, 0x3U, 328000ULL);
+	assert(s.runs_ok == 1U && s.runs_err == 1U);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, false, true, 2U, 0x3U, 900000ULL) == MPSS_EFS_VERIFY_NONE);
+
+	/* 5. SSR reset re-arms POST_ONLINE cleanly */
+	mpss_efs_verify_sched_reset(&s);
+	assert(!s.online_seen && !s.post_online_done && s.runs_ok == 0U && s.runs_err == 0U);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, false, true, 1U, 0x1U, 500000ULL) == MPSS_EFS_VERIFY_NONE);
+	assert(mpss_efs_verify_should_run(&s, true, true, true, false, true, 1U, 0x1U, 502000ULL) == MPSS_EFS_VERIFY_POST_ONLINE);
+	printf("  [PASS] Wave 25 automatic bb=0/bb=1 EFS LUN5 SHA-256 verification scheduler (post-online + 5m post-write soak + dark-guard + SSR reset)\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3585,6 +3636,7 @@ main(int argc, char **argv)
 	test_w15_v58w7_4mb_rmtfs_and_ssr16_exhaustion();
 	test_w16_30k_strict_ubsan_soak_chaos();
 	test_w17_4thread_tsan_concurrent_m1_ro();
+	test_w25_efs_verify_sched();
 	free(g_fat_img);
 	printf("ALL_MPSS_M1_HOST_TESTS_PASS\n");
 	return 0;
@@ -3642,6 +3694,17 @@ def check_static_invariants() -> None:
     assert 'mpss_m1_verify_efs("post-online")' in modem_c_txt
     assert 'mpss_m1_verify_efs("shutdown")' in modem_c_txt
     assert 'mpss_m1_verify_efs("sysctl")' in modem_c_txt
+    assert "mpss_efs_verify_should_run(" in modem_code
+    assert "mpss_efs_verify_sched_reset(" in modem_code
+    # Wave 25 anti-regression: post-online EFS verify MUST run outside mpss_m2_bb_should_yield_qmi so bb=1 verifies LUN5!
+    yield_idx = modem_code.index("if (!mpss_m2_bb_should_yield_qmi(ctx->bb_bridge_active))")
+    ssreq_idx = modem_code.index("if (ctx->ssreq.periph_restart_req)", yield_idx)
+    nas_end_idx = modem_code.rindex("mpss_m2_nas_send_queries(ctx);", yield_idx, ssreq_idx)
+    efs_sched_idx = modem_code.index("mpss_efs_verify_should_run(", yield_idx, ssreq_idx)
+    efs_post_idx = modem_code.index('mpss_m1_verify_efs("post-online")', yield_idx, ssreq_idx)
+    assert nas_end_idx < efs_sched_idx < efs_post_idx < ssreq_idx, (
+        "Wave 25 regression: post-online EFS LUN5 verify must execute outside mpss_m2_bb_should_yield_qmi!"
+    )
     assert "HAKIOS_RPMH_CLIENT_MODEM" in modem_c_txt
 
     # 3b. v23 IPA RPMh safety invariants: IP0 overflow fix, CN0 BIT(0), dark-idle NEVER drops IP0/CN0

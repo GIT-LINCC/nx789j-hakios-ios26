@@ -2119,9 +2119,17 @@ hakios_bb_qmux_qmi_err_is_benign_probe(uint8_t svc, uint16_t msg_id, uint16_t qm
 		    (msg_id == 0x003BU && qmi_err == 0x0050U);
 	}
 	if (svc == HAKIOS_BB_SVC_WDS) {
-		/* Optional profile/attach capability probes (never suppresses START_NET 0x0020 / BIND_MUX 0x00A2) */
-		return (msg_id == 0x003EU && qmi_err == QMUX_QMI_ERR_DEVICE_UNSUPPORTED) ||
+		/* Optional profile/dormancy/attach capability probes (never suppresses START_NET 0x0020 / BIND_MUX 0x00A2) */
+		return (msg_id == 0x0030U && qmi_err == 0x000FU) ||
+		    (msg_id == 0x003EU && qmi_err == QMUX_QMI_ERR_DEVICE_UNSUPPORTED) ||
 		    (msg_id == 0x0085U && qmi_err == 0x004AU);
+	}
+	if (svc == 0x0AU) { /* QMI CAT optional SIM toolkit event report probe */
+		return (msg_id == 0x0001U && qmi_err == 0x0046U);
+	}
+	if (svc == HAKIOS_BB_SVC_WDA) {
+		/* Optional WDA loopback/admin probe (never suppresses SET_DATA_FORMAT 0x0020) */
+		return (msg_id == 0x002BU && qmi_err == 0x0003U);
 	}
 	return false;
 }
@@ -2846,6 +2854,9 @@ qmux_client_free(struct hakios_bb_qmux *q, uint32_t slot)
 	}
 	bool is_wds = (c->service == HAKIOS_BB_SVC_WDS);
 	bool is_nas = (c->service == HAKIOS_BB_SVC_NAS);
+	bool is_uim = (c->service == HAKIOS_BB_SVC_UIM);
+	bool is_voice = (c->service == HAKIOS_BB_SVC_VOICE);
+	uint8_t freed_cid = c->cid;
 	if (q->act_registered != 0U && c->service == HAKIOS_BB_SVC_BSP &&
 	    c->channel == q->act_channel && c->cid == q->act_cid) {
 		q->act_registered = 0U;
@@ -2853,6 +2864,28 @@ qmux_client_free(struct hakios_bb_qmux *q, uint32_t slot)
 	/* Host NAS slots multiplex over shared pool ports (0x41BE/0x41BF) and never own a per-slot MPSS port */
 	c->release_pending = (c->local_only == 0U && !is_nas) ? 1U : 0U;
 	c->used = 0U;
+	if (is_uim) {
+		/* Wave 25: purge pending UIM EF tracking on CID release/CTL_SYNC (CommCenter restart safety) */
+		for (uint32_t k = 0U; k < 8U; k++) {
+			if (q->uim_pending_cid[k] == freed_cid) {
+				q->uim_pending_txn[k] = 0U;
+				q->uim_pending_ef[k] = 0U;
+				q->uim_pending_cid[k] = 0U;
+				q->uim_pending_slot[k] = 0U;
+			}
+		}
+	} else if (is_voice) {
+		bool any_voice = false;
+		for (uint32_t k = 0U; k < HAKIOS_BB_MAX_CLIENTS; k++) {
+			if (q->clients[k].used != 0U && q->clients[k].service == HAKIOS_BB_SVC_VOICE) {
+				any_voice = true;
+				break;
+			}
+		}
+		if (!any_voice) {
+			q->active_call_depth = 0U;
+		}
+	}
 	if (is_wds) {
 		struct qmux_wds_state *st = qmux_wds_state_of(q, false, false);
 		if (st != NULL) {

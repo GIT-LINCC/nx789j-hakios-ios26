@@ -2354,17 +2354,19 @@ test_ipv6_dad_ns_interception(void)
 	char sbuf[384];
 	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u && strstr(sbuf, "dad=1") != NULL);
 
-	/* Link-local DAD NS must NOT trigger Proxy-DAD callback */
+	/* Link-local DAD NS (ICMPv6 nh=58) must NOT trigger Proxy-DAD callback AND must NOT burn a pdp1 TX log slot (Wave 25) */
+	e->last_log[0] = '\0';
 	build_ipv6_dad_ns(bad, sizeof(bad), tgt_ll);
 	assert(hakios_ipa_data_send(2u, bad, sizeof(bad)) == 0);
 	assert(dc.count == 1u && e->tx_wire_count == wire0 + 1u);
+	assert(e->last_log[0] == '\0');
 
 	/* When pdp_ip1 IPv6 is DOWN, DAD NS must NOT trigger callback and must return ENETDOWN */
 	assert(hakios_ipa_set_pdp_family_state(2u, 6u, false, 0u) == 0);
 	assert(hakios_ipa_data_send(2u, ns64, sizeof(ns64)) == ENETDOWN);
 	assert(dc.count == 1u);
 
-	/* Verify per-PDP pdp_ip1 (mux=2) independent TX/RX stats & zero-PII protocol metadata log */
+	/* Verify per-PDP pdp_ip1 (mux=2) independent TX/RX stats & zero-PII protocol metadata log (SIP/ESP logged, ICMPv6 filtered) */
 	assert(hakios_ipa_set_pdp_family_state(1u, 6u, true, 1500u) == 0);
 	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1500u) == 0);
 	uint8_t sip_v6[64];
@@ -2385,16 +2387,21 @@ test_ipv6_dad_ns_interception(void)
 	struct hakios_ipa_stats st_before;
 	hakios_ipa_get_stats(&st_before);
 	assert(hakios_ipa_data_send(1u, sip_v6, sizeof(sip_v6)) == 0);
-	assert(hakios_ipa_data_send(2u, sip_v6, sizeof(sip_v6)) == 0);
-	assert(strstr(e->last_log, "pdp1 TX #") != NULL && strstr(e->last_log, "nh=17 sp=5060 dp=5060 len=64") != NULL);
-	assert(hakios_ipa_data_send(2u, esp_v6, sizeof(esp_v6)) == 0); /* TX #3 (after L2359 #1 and L2388 #2) */
+	assert(hakios_ipa_data_send(2u, sip_v6, sizeof(sip_v6)) == 0); /* TX #1 */
+	assert(strstr(e->last_log, "pdp1 TX #1") != NULL && strstr(e->last_log, "nh=17 sp=5060 dp=5060 len=64") != NULL);
+	assert(hakios_ipa_data_send(2u, esp_v6, sizeof(esp_v6)) == 0); /* TX #2 */
+	assert(strstr(e->last_log, "pdp1 TX #2") != NULL && strstr(e->last_log, "nh=50 len=80") != NULL);
+	assert(hakios_ipa_data_send(2u, esp_v6, sizeof(esp_v6)) == 0); /* TX #3 */
 	assert(strstr(e->last_log, "pdp1 TX #3") != NULL && strstr(e->last_log, "nh=50 len=80") != NULL);
 
-	/* Inject RX on mux=2 (ESP) and mux=1 (UDP) */
+	/* Inject ICMPv6 RX on mux=2: MUST NOT log or consume pdp1 RX log slot; then ESP RX logs #1..#3 */
+	e->last_log[0] = '\0';
+	ipa_dispatch_rx_packet(NULL, 2u, 6u, bad, sizeof(bad), true);
+	assert(e->last_log[0] == '\0');
 	ipa_dispatch_rx_packet(NULL, 2u, 6u, esp_v6, sizeof(esp_v6), true);
 	assert(strstr(e->last_log, "pdp1 RX #1") != NULL && strstr(e->last_log, "nh=50 len=80") != NULL);
 	ipa_dispatch_rx_packet(NULL, 1u, 6u, sip_v6, sizeof(sip_v6), true);
-	/* Wave 22: Verify compact pdp1 TX/RX log cap (3u) stops spam on 4th+ packet */
+	/* Wave 22+25: Verify compact pdp1 TX/RX log cap (3u) stops spam on 4th+ SIP/ESP packet */
 	e->last_log[0] = '\0';
 	assert(hakios_ipa_data_send(2u, esp_v6, sizeof(esp_v6)) == 0); /* TX #4: suppressed */
 	assert(e->last_log[0] == '\0');
@@ -2408,14 +2415,14 @@ test_ipv6_dad_ns_interception(void)
 	hakios_ipa_get_stats(&st);
 	assert(st.pdp_tx_pkts[0] == st_before.pdp_tx_pkts[0] + 1u);
 	assert(st.pdp_tx_bytes[0] == st_before.pdp_tx_bytes[0] + 64u);
-	assert(st.pdp_tx_pkts[1] == st_before.pdp_tx_pkts[1] + 3u);
-	assert(st.pdp_tx_bytes[1] == st_before.pdp_tx_bytes[1] + 224u);
+	assert(st.pdp_tx_pkts[1] == st_before.pdp_tx_pkts[1] + 4u);
+	assert(st.pdp_tx_bytes[1] == st_before.pdp_tx_bytes[1] + 304u);
 	assert(st.pdp_rx_pkts[0] == st_before.pdp_rx_pkts[0] + 1u);
-	assert(st.pdp_rx_pkts[1] == st_before.pdp_rx_pkts[1] + 4u);
-	assert(st.pdp_rx_bytes[1] == st_before.pdp_rx_bytes[1] + 320u);
+	assert(st.pdp_rx_pkts[1] == st_before.pdp_rx_pkts[1] + 5u);
+	assert(st.pdp_rx_bytes[1] == st_before.pdp_rx_bytes[1] + 384u);
 	char sbuf2[512];
 	assert(hakios_ipa_format_stats(sbuf2, sizeof(sbuf2)) > 0u);
-	assert(strstr(sbuf2, "pdp1(tx=") != NULL && strstr(sbuf2, ",rx=4/320B)") != NULL);
+	assert(strstr(sbuf2, "pdp1(tx=") != NULL && strstr(sbuf2, ",rx=5/384B)") != NULL);
 
 	hakios_ipa_set_ipv6_dad_cb(NULL, NULL);
 	assert(hakios_ipa_quiesce(true) == 0);
@@ -5176,6 +5183,7 @@ def check_static_invariants() -> None:
     assert "ipa_pdp1_classify_pkt(" in src, "missing Wave 18 zero-PII L3/L4 pdp_ip1 RTP vs IMS signaling classifier"
     assert "IPA_IPV6_MIN_MTU                1280u" in src, "missing Wave 24 RFC 8200 IPv6 1280B minimum MTU constant"
     assert "ipa_ipv6_walk_ext_hdrs(" in src, "missing Wave 24 bounded RFC 8200 IPv6 extension-header/fragment walker"
+    assert "ipa_pdp1_pkt_is_icmpv6(" in src, "missing Wave 25 pdp_ip1 ICMPv6 COM6 boot-log filter"
     if BB_QMUX_C.is_file():
         qmux_src = BB_QMUX_C.read_text(encoding="utf-8")
         assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_bb_radio_stats," in qmux_src, "missing Wave 18 read-only hw.nx789j_bb_radio_stats sysctl"

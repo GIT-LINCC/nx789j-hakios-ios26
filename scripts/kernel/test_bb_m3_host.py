@@ -3520,6 +3520,47 @@ test_wave24_log_diet_pdp1_v6_mtu_and_5g_antijitter(void)
 	printf("  [PASS] Suite W: Wave 24 QMI benign-probe log diet, RFC 8200 pdp1 IPv6 1280B MTU floor & 5G NR SA/NSA anti-jitter (2dBm hyst + 0x0024 guard + EN-DC debounce)\n");
 }
 
+static void
+test_wave25_benign_probes_and_ctl_sync_cleanup(void)
+{
+	/* 1. Wave 25 new v58-wave23e cold-boot benign probes + fail-closed negatives */
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_WDS, 0x0030U, 0x000FU));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(0x0AU, 0x0001U, 0x0046U));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_WDA, 0x002BU, 0x0003U));
+	assert(!hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_WDS, 0x0030U, 0x0003U));
+	assert(!hakios_bb_qmux_qmi_err_is_benign_probe(0x0AU, 0x0001U, 0x0003U));
+	assert(!hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_WDA, 0x0020U, 0x0003U));
+	assert(!hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_WDA, 0x002BU, 0x0019U));
+
+	/* 2. CommCenter restart / CTL_SYNC cleanup: UIM pending EF slots & VOICE active_call_depth reset cleanly */
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_UIM, 0x00010001U, 0U, 250U));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_VOICE, 0x00010002U, 0U, 251U));
+	uint8_t uim_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_UIM);
+	uint8_t voi_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_VOICE);
+	assert(uim_cid != 0U && voi_cid != 0U);
+	q.uim_pending_cid[0] = uim_cid;
+	q.uim_pending_txn[0] = 0x1234U;
+	q.uim_pending_ef[0] = 0x2FE2U;
+	q.active_call_depth = 2U;
+
+	uint8_t sync_req[16] = {
+		0x01U, 0x0BU, 0x00U, 0x00U, HAKIOS_BB_SVC_CTL, 0x00U,
+		HAKIOS_BB_CTL_FLAG_REQ, 0x55U,
+		(uint8_t)(HAKIOS_BB_CTL_SYNC & 0xFFU), (uint8_t)(HAKIOS_BB_CTL_SYNC >> 8),
+		0x00U, 0x00U,
+	};
+	uint8_t h0[128], h1[128], m[128];
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(&q, 0U, sync_req, 12U,
+	    h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && r.host_count == 1U);
+	assert(q.uim_pending_cid[0] == 0U && q.uim_pending_txn[0] == 0U && q.uim_pending_ef[0] == 0U);
+	assert(q.active_call_depth == 0U);
+
+	printf("  [PASS] Suite X: Wave 25 benign QMI probes (WDS 0x30/CAT 0x0A/WDA 0x2B) & CommCenter CTL_SYNC UIM/Voice cleanup\n");
+}
+
 int
 main(void)
 {
@@ -3546,6 +3587,7 @@ main(void)
 	test_wave22_wms_probe_stratification_and_dedup();
 	test_wave23_dsds_switch_and_5g_weak_signal_handoff();
 	test_wave24_log_diet_pdp1_v6_mtu_and_5g_antijitter();
+	test_wave25_benign_probes_and_ctl_sync_cleanup();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -3655,6 +3697,7 @@ def check_static_invariants() -> None:
     assert "log_qmi_ms" in cpp_code and "< 12U" in cpp_code
     assert "hakios_bb_qmux_wms_err_is_benign_probe(" in cpp_code
     assert "hakios_bb_qmux_qmi_err_is_benign_probe(" in cpp_code
+    assert "r.evt_ms_kind != (uint8_t)HAKIOS_BB_MS_WDS_START_NET" in cpp_code
     assert "bb_log_dedup_try(" in cpp_code and "new_mask == 0U && new_mask != prev_mask" in cpp_code
     assert "HAKIOS_BB_DEDUP_QMI_MS_CAP      24U" in cpp_txt
     for stat_tok in ("&g_bb->stat_qmux1_tx", "&g_bb->stat_qmux1_rx", "&g_bb->stat_qmux2_tx", "&g_bb->stat_qmux2_rx"):
