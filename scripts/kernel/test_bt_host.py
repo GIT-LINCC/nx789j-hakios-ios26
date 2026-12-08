@@ -393,8 +393,12 @@ def test_static_redlines():
         "bluetool_ready_wait_step_us(",
         "bluetool_route_poll_interval_ms_w20(",
         "bt_route_notify_xpc_event(",
+        "bluetool_should_sync_cfprefsd(",
+        "com.redwood.bluetool.xpc",
+        "XPC_TYPE_ERROR",
+        "xpc_connection_cancel(",
     ):
-        assert tok in bt_tool_code, f"Wave-20 missing {tok} in bluetool_nx789j.c"
+        assert tok in bt_tool_code, f"Wave-20/22 missing {tok} in bluetool_nx789j.c"
     w20_pure_bt = strip_c_comments(
         BT_C[BT_C.index("#define REDWOOD_BT_ADV_CACHE_SLOTS"):BT_C.index("static bool\nredwood_bt_inspect_acl_audio(")]
         + "\n" + extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w20(")
@@ -459,6 +463,7 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w20("),
         BT_C[BT_C.index("struct redwood_bt_disc_log_filter {"):BT_C.index("/*\n * Wave-20 LE Advertising Report")],
         extract_func(BLUETOOL_C, "static bool\nbluetool_plist_needs_upgrade("),
+        extract_func(BLUETOOL_C, "static inline bool\nbluetool_should_sync_cfprefsd("),
         BLUETOOL_C[BLUETOOL_C.index("enum bt_wait_action {"):BLUETOOL_C.index("static bool\nensure_kernel_bt_ready(")],
         BLUETOOL_C[BLUETOOL_C.index("#define BT_ROUTE_POLL_ACTIVE_MS"):BLUETOOL_C.index("static void\nwrite_bt_audio_state_file(")],
         extract_func(BLUETOOL_C, "static void\nbluetool_bt_audio_route_commit("),
@@ -1843,19 +1848,25 @@ int main(void) {
             assert(!redwood_bt_disc_log_would_emit(NULL, p1, 4u));
             assert(!redwood_bt_disc_log_record(&dflt, NULL, 4u));
 
-            /* Stage 2 high-baud TX wait: 15 us spin for iter 0..15, then 50 us sleep; Stage 3 & 115200 NEVER spin */
+            /* Wave-22 Stage 2 high-baud TX wait: 15 us spin for iter 0..47 (720 us covers 192 B FIFO @ 3.2 Mbps),
+             * then 50 us sleep; Stage 3 & 115200 NEVER spin */
             bool spin = false;
             assert(redwood_bt_tx_wait_us(3200000u, 0u,  false, &spin) == 15u && spin == true);
-            assert(redwood_bt_tx_wait_us(3200000u, 15u, false, &spin) == 15u && spin == true);
-            assert(redwood_bt_tx_wait_us(3200000u, 16u, false, &spin) == 50u && spin == false);
+            assert(redwood_bt_tx_wait_us(3200000u, 47u, false, &spin) == 15u && spin == true);
+            assert(redwood_bt_tx_wait_us(3200000u, 48u, false, &spin) == 50u && spin == false);
             assert(redwood_bt_tx_wait_us(115200u,  0u,  false, &spin) == 50u && spin == false);
             assert(redwood_bt_tx_wait_us(3200000u, 0u,  true,  &spin) == 50u && spin == false);
 
-            /* Stage 2 high-baud RX event poll: 25 us spin for iter 0..7, then 100 us sleep; 115200 NEVER spins */
-            assert(redwood_bt_rx_event_poll_us(3200000u, 0u, &spin) == 25u  && spin == true);
-            assert(redwood_bt_rx_event_poll_us(3200000u, 7u, &spin) == 25u  && spin == true);
-            assert(redwood_bt_rx_event_poll_us(3200000u, 8u, &spin) == 100u && spin == false);
-            assert(redwood_bt_rx_event_poll_us(115200u,  0u, &spin) == 100u && spin == false);
+            /* Wave-22 Stage 2 high-baud RX event poll: 25 us spin for iter 0..15 (400 us ACK window),
+             * then 100 us sleep; 115200 NEVER spins */
+            assert(redwood_bt_rx_event_poll_us(3200000u, 0u,  &spin) == 25u  && spin == true);
+            assert(redwood_bt_rx_event_poll_us(3200000u, 15u, &spin) == 25u  && spin == true);
+            assert(redwood_bt_rx_event_poll_us(3200000u, 16u, &spin) == 100u && spin == false);
+            assert(redwood_bt_rx_event_poll_us(115200u,  0u,  &spin) == 100u && spin == false);
+
+            /* Wave-22 BlueTool cfprefsd fork gate: sync only when plist was missing/upgraded */
+            assert(bluetool_should_sync_cfprefsd(true) == true);
+            assert(bluetool_should_sync_cfprefsd(false) == false);
 
             /* Handshake settle + multi-probe coverage window >= 560 ms on attempt 0 */
             assert(redwood_bt_handshake_settle_ms(0u) == 60u);
@@ -1866,7 +1877,7 @@ int main(void) {
                             redwood_bt_handshake_probe_timeout_ms(0u, 2u);
             assert(win0 == 560u);
             assert(redwood_bt_handshake_probe_timeout_ms(1u, 0u) == 300u);
-            printf("[PASS] Wave-21 discovery log dedup (16->3, cap=4) & Stage 2 high-baud/handshake timing verified\n");
+            printf("[PASS] Wave-21/22 discovery dedup (16->3, cap=4), Stage 2 720us/400us FIFO spin, handshake & cfprefsd gate verified\n");
         }
     }
 

@@ -95,6 +95,9 @@ extern uint32_t redwood_adsp_link_wait_us(unsigned idle_loops, bool dark, uint32
 extern uint32_t redwood_adsp_link_wait_us_w21(uint32_t v26_us, unsigned idle_loops, bool dark,
     uint32_t sync_waiters, bool only_play_done);
 extern bool redwood_adsp_rpmh_should_log_w21(bool done, uint32_t mode, const char *name, uint32_t *arc_logged);
+extern bool redwood_adsp_console_should_log_w22(bool quiet_mode, bool aloud, const char *line);
+extern bool redwood_adsp_battmgr_should_log_w22(unsigned round, bool good, bool state_changed, bool quiet_mode);
+extern bool hakios_dada_should_log_runtime_event_w22(uint32_t count, bool is_error);
 
 static void
 test_volte_ring_simulation(void)
@@ -442,6 +445,118 @@ test_wave21_audio_adsp_and_rpmh(void)
 	printf("[PASS] Wave-21 ADSP 4ms bright-play, RPMh quiet (60 ARC->2, BCM/reg->0, fail->100%%), underrun conceal/retry & bright-park/mic-5s verified\n");
 }
 
+static void
+test_wave22_adsp_daudio_quiet_replay(void)
+{
+	/*
+	 * 1. Replay representative routine lines from real v58-wave23e COM6 boot log
+	 *    (94 adsp: lines total) through redwood_adsp_console_should_log_w22():
+	 *    - quiet=true suppresses all routine narration while keeping milestones & every fault.
+	 *    - quiet=false (adsp_step=N) passes 100% verbatim.
+	 */
+	static const char *const routine_adsp_lines[] = {
+		"adsp: 1. the shared memory at 0x81d00000: version 0x000b0004 (11.4)\n",
+		"adsp: 2. the command database at 0x81c60000: version 1, 219 entries\n",
+		"adsp: 3. the audio DSP's memory: 0x9ee00000, 73506816 bytes\n",
+		"adsp: 4. reading adsp.mdt and adsp.b00..b23 from the firmware partition\n",
+		"adsp: 4. ELF check: 0 words of eight bytes differ\n",
+		"adsp: 5. the power rails: voting cx.lvl, mx.lvl, lcx.lvl, lmx.lvl\n",
+		"adsp: 6. the audio DSP's clocks are on\n",
+		"adsp: 7. SCM PAS init_image(4): 0\n",
+		"adsp: 8. SCM PAS mem_setup(4): 0\n",
+		"adsp: 9. SCM PAS auth_and_reset(4): 0\n",
+		"adsp: 10. waiting for the audio DSP's ready signal\n",
+		"adsp: 11. the GLINK FIFO is mapped: tx 0x10000 rx 0x10000\n",
+		"adsp: 11. opening channel pmic_glink_apps (id=1)\n",
+		"adsp: 11. opening channel adsp_apps (id=2)\n",
+		"adsp: 11. channel pmic_glink_apps open (remote=1)\n",
+		"adsp: 11. channel adsp_apps open (remote=2)\n",
+		"adsp: battmgr: notices asked for (opcode 4): 0\n",
+		"adsp: battmgr: found PMIH010X CHGR at channel 12 (ppid 0x0126, read-only observer)\n",
+		"adsp: battmgr: < a notice, opcode 0x80, 28 bytes (0x1 0x0 0x0)\n",
+		"adsp: battmgr: < answer: type 1 opcode 0x30, 56 bytes: 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0\n",
+		"adsp: battmgr: DSP notice op=0x80 id=0x0 (notices=1 wakes=1), sampling now\n",
+	};
+	for (size_t i = 0; i < sizeof(routine_adsp_lines) / sizeof(routine_adsp_lines[0]); i++) {
+		assert(!redwood_adsp_console_should_log_w22(true, false, routine_adsp_lines[i]));
+		assert( redwood_adsp_console_should_log_w22(false, false, routine_adsp_lines[i]));
+		assert( redwood_adsp_console_should_log_w22(true, true, routine_adsp_lines[i]));
+	}
+
+	/* Critical milestones & non-adsp prefixes ALWAYS pass even under quiet=true */
+	assert(redwood_adsp_console_should_log_w22(true, false,
+	    "adsp: THE AUDIO DSP SAYS IT IS UP (after 8 ms; status 0x20000100)\n"));
+	assert(redwood_adsp_console_should_log_w22(true, true,
+	    "adsp: THE AUDIO DSP IS UP AND LINKED (142 ms)\n"));
+	assert(redwood_adsp_console_should_log_w22(true, true,
+	    "adsp: the audio DSP is off: SCM PAS shutdown(4) = 0\n"));
+	assert(redwood_adsp_console_should_log_w22(true, false,
+	    "rpmh: cx.lvl (0x30000) -> 0x100: DONE\n"));
+	assert(redwood_adsp_console_should_log_w22(true, false,
+	    "mpss: crash reason (item 421): test\n"));
+	assert(!redwood_adsp_console_should_log_w22(true, false, NULL));
+	assert(!redwood_adsp_console_should_log_w22(true, false, ""));
+
+	/* Strict fail-open: EVERY fault/error/timeout/crash/mismatch alert passes under quiet=true */
+	static const char *const fault_adsp_lines[] = {
+		"adsp: THE AUDIO DSP'S LAST WORDS: fatal err\n",
+		"adsp: GIVEN UP waiting for ADSP\n",
+		"adsp: NO ROOM IN OUR QUEUE for tx\n",
+		"adsp: battmgr: NO ANSWER to all of capacity 0\n",
+		"adsp: the DSP DOES NOT answer\n",
+		"adsp: SCM PAS DID NOT accept metadata\n",
+		"adsp: NOT A WORD from the audio DSP\n",
+		"adsp: the audio DSP HAS NOT SAID ready\n",
+		"adsp: the audio DSP is NOT STARTED\n",
+		"adsp: adsp.mdt NOT FOUND\n",
+		"adsp: channel pmic_glink_apps NOT OPEN\n",
+		"adsp: no thread: the audio DSP is not brought up\n",
+		"adsp: no partition for firmware\n",
+		"adsp: SCM PAS auth_and_reset FAILED: -1\n",
+		"adsp: GLINK ERROR status=0xdead\n",
+		"adsp: IPCC handshake TIMEOUT after 2000 ms\n",
+		"adsp: GPR wait TIMED OUT\n",
+		"adsp: FIFO STUCK at head=0x100\n",
+		"adsp: WRONG magic in header\n",
+		"adsp: request REFUSED by DSP\n",
+		"adsp: ABORT boot sequence\n",
+		"adsp: CRASH detected in ADSP\n",
+		"adsp: CORRUPT segment table\n",
+		"adsp: WARN unexpected state\n",
+		"adsp: SHUT DOWN failed\n",
+		"adsp: cannot map shared memory\n",
+		"adsp: unable to vote power rail\n",
+		"adsp: hash mismatch on segment 4\n",
+		"adsp: ELF check: 3 words of eight bytes differ\n",
+	};
+	for (size_t i = 0; i < sizeof(fault_adsp_lines) / sizeof(fault_adsp_lines[0]); i++) {
+		assert(redwood_adsp_console_should_log_w22(true, false, fault_adsp_lines[i]));
+	}
+
+	/* 2. battmgr quiet summary gate: quiet=true prints round 0 once + ALL failures; verbose keeps old cadence */
+	assert( redwood_adsp_battmgr_should_log_w22(0u,  true,  false, true));
+	assert(!redwood_adsp_battmgr_should_log_w22(1u,  true,  false, true));
+	assert(!redwood_adsp_battmgr_should_log_w22(2u,  true,  true,  true));
+	assert(!redwood_adsp_battmgr_should_log_w22(12u, true,  false, true));
+	assert( redwood_adsp_battmgr_should_log_w22(1u,  false, false, true));  /* failure ALWAYS logs */
+	assert( redwood_adsp_battmgr_should_log_w22(50u, false, false, true));
+	assert( redwood_adsp_battmgr_should_log_w22(0u,  true,  false, false)); /* verbose legacy cadence */
+	assert( redwood_adsp_battmgr_should_log_w22(2u,  true,  false, false));
+	assert(!redwood_adsp_battmgr_should_log_w22(3u,  true,  false, false));
+	assert( redwood_adsp_battmgr_should_log_w22(3u,  true,  true,  false));
+	assert( redwood_adsp_battmgr_should_log_w22(12u, true,  false, false));
+
+	/* 3. daudio runtime event rate-limiter: routine once, errors always */
+	assert( hakios_dada_should_log_runtime_event_w22(0u, false));
+	assert(!hakios_dada_should_log_runtime_event_w22(1u, false));
+	assert(!hakios_dada_should_log_runtime_event_w22(99u, false));
+	assert( hakios_dada_should_log_runtime_event_w22(0u, true));
+	assert( hakios_dada_should_log_runtime_event_w22(1u, true));
+	assert( hakios_dada_should_log_runtime_event_w22(99u, true));
+
+	printf("[PASS] Wave-22 ADSP/daudio COM6 quiet replay (21 routine->0, 29 faults+milestones->100%%, battmgr/daudio caps) verified\n");
+}
+
 int
 main(void)
 {
@@ -449,6 +564,7 @@ main(void)
 	test_feeder_and_amp_watcher_policies();
 	test_adsp_link_wait_policy();
 	test_wave21_audio_adsp_and_rpmh();
+	test_wave22_adsp_daudio_quiet_replay();
 	printf("ALL_DAUDIO_ADSP_IDLE_TESTS_PASS\n");
 	return 0;
 }
@@ -951,6 +1067,9 @@ def check_pure_lf_and_invariants() -> None:
         "hakios_dada_underrun_conceal(",
         "hakios_dada_underrun_recover_fadein(",
         "hakios_dada_mic_idle_wait_ms(",
+        "hakios_dada_should_log_runtime_event_w22(",
+        "ADSP audio graphs ready (48 kHz stereo;",
+        "AW88261 amplifiers ON",
     ):
         assert tok in dau, f"missing {tok} in hakios_dada_audio.c"
 
@@ -998,6 +1117,10 @@ def check_pure_lf_and_invariants() -> None:
         "apr_answer_seq",
         "apr_wait_for_answer(",
         "thread_wakeup((event_t)&apr_answer);",
+        "redwood_adsp_console_should_log_w22(",
+        "redwood_adsp_battmgr_should_log_w22(",
+        "quiet = true;",
+        "adsp: battmgr: ready (",
     ):
         assert tok in adsp, f"missing {tok} in redwood_adsp.c"
     assert "glink.trace = 60;" not in adsp, "ADSP glink.trace=60 spam must stay suppressed"
@@ -1017,6 +1140,8 @@ def check_pure_lf_and_invariants() -> None:
         "usbc_audio_present_cached = usbc_audio_present();",
         "sync_voice_mode_locked(false);",
         "sync_voice_mode_locked(true);",
+        "redwood_audio_ref_should_read_w22(",
+        "redwood_audio_ts_catchup_w22(",
     ):
         assert tok in plg, f"missing {tok} in audio_plugin.c"
 

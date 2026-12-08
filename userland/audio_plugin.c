@@ -1948,6 +1948,18 @@ codec_read(int16_t *samples, UInt32 frames)
 }
 
 /*
+ * Wave-22 RT lock-free speaker-ref gate (host-testable):
+ * When routed to an external sink (BT A2DP / BT HFP / USB-C) and local de-pop
+ * fade-out has completed (want_open == 0 && ramp_gain_q15 == 0), return pure
+ * silence with zero ioctl so stale local speaker audio never leaks into VPIO.
+ */
+static inline bool
+redwood_audio_ref_should_read_w22(int sink_fd, uint32_t want_open, uint32_t ramp_gain_q15)
+{
+	return sink_fd >= 0 && (want_open != 0u || ramp_gain_q15 != 0u);
+}
+
+/*
  * Speaker reference loopback input (OBJECT_SPEAKER_INPUT, stereo 16-bit PCM):
  * pulls aligned post-guard playback reference frames from /dev/redwood-audio (REDWOOD_AUDIO_READ_REF)
  * so CoreAudio VPIO / software AEC receives real far-end reference instead of constant silence.
@@ -1957,10 +1969,13 @@ speaker_ref_read(int16_t *samples, UInt32 frames)
 {
 	UInt32 done = 0;
 
-	if (sink < 0 || frames == 0) {
-		if (frames > 0) {
-			memset(samples, 0, (size_t)frames * 2 * sizeof(int16_t));
-		}
+	if (frames == 0) {
+		return;
+	}
+	if (!redwood_audio_ref_should_read_w22(sink,
+	    __atomic_load_n(&spk_ramp_want_open, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&spk_ramp_gain_q15, __ATOMIC_ACQUIRE))) {
+		memset(samples, 0, (size_t)frames * 2 * sizeof(int16_t));
 		return;
 	}
 	while (done < frames) {
@@ -2139,6 +2154,44 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 	return 0;
 }
 
+/*
+ * Wave-22 CoreAudio ZeroTimeStamp catch-up clamp (host-testable):
+ * Guarantees host_time <= mach_absolute_time() (adv_i <= dt) and fractional carry
+ * strictly within [0.0, 1.0) even after multi-hour sleep/wake jumps where IEEE-754
+ * rounding on (steps * eff_period + frac) could otherwise overshoot dt by 1 tick.
+ */
+static void
+redwood_audio_ts_catchup_w22(UInt64 dt, UInt64 steps, Float64 eff_period,
+    Float64 *frac_io, UInt64 *adv_i_out)
+{
+	Float64 frac = (frac_io != NULL && *frac_io >= 0.0 && *frac_io < 1.0) ? *frac_io : 0.0;
+	Float64 adv = (Float64)steps * eff_period + frac;
+	UInt64 adv_i;
+	Float64 next_frac;
+
+	if (!(adv >= 0.0) || adv >= (Float64)dt) {
+		adv_i = dt;
+		next_frac = 0.0;
+	} else {
+		adv_i = (UInt64)adv;
+		if (adv_i > dt) {
+			adv_i = dt;
+			next_frac = 0.0;
+		} else {
+			next_frac = adv - (Float64)adv_i;
+			if (!(next_frac >= 0.0) || next_frac >= 1.0) {
+				next_frac = 0.0;
+			}
+		}
+	}
+	if (frac_io != NULL) {
+		*frac_io = next_frac;
+	}
+	if (adv_i_out != NULL) {
+		*adv_i_out = adv_i;
+	}
+}
+
 /* Where the device's clock was last at a multiple of TIMESTAMP_PERIOD frames, and when. */
 static OSStatus
 get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client,
@@ -2171,10 +2224,9 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID ob
 		if ((Float64)dt >= eff_period) {
 			UInt64 steps = (UInt64)((Float64)dt / eff_period);
 			if (steps > 8) {
-				/* Large wall-clock jump (e.g. wake/resume): catch up cleanly in one step */
-				Float64 adv = (Float64)steps * eff_period + d->period_ticks_frac;
-				UInt64 adv_i = (UInt64)adv;
-				d->period_ticks_frac = adv - (Float64)adv_i;
+				/* Large wall-clock jump (e.g. wake/resume): catch up cleanly without exceeding now */
+				UInt64 adv_i = 0;
+				redwood_audio_ts_catchup_w22(dt, steps, eff_period, &d->period_ticks_frac, &adv_i);
 				d->last_host += adv_i;
 				d->periods += steps;
 				if (d->object == OBJECT_CODEC) {
@@ -2184,7 +2236,14 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID ob
 				for (UInt64 k = 0; k < steps; k++) {
 					Float64 adv = eff_period + d->period_ticks_frac;
 					UInt64 adv_i = (UInt64)adv;
-					d->period_ticks_frac = adv - (Float64)adv_i;
+					UInt64 rem = (now > d->last_host) ? (now - d->last_host) : 0u;
+					if (adv_i > rem) {
+						adv_i = rem;
+						d->period_ticks_frac = 0.0;
+					} else {
+						Float64 nf = adv - (Float64)adv_i;
+						d->period_ticks_frac = (nf >= 0.0 && nf < 1.0) ? nf : 0.0;
+					}
 					d->last_host += adv_i;
 					d->periods++;
 					if (d->object == OBJECT_CODEC) {
@@ -2441,11 +2500,25 @@ uint32_t redwood_audio_test_get_route(void);
 uint32_t redwood_audio_test_ramp_gain(void);
 uint32_t redwood_audio_test_bt_poll_frames(bool acl_connected, bool bt_audio_active, bool debouncing);
 double redwood_audio_test_pll_step(double *int_ppm, int64_t fill_frames, int64_t target_keep);
+bool redwood_audio_test_ref_should_read_w22(int sink_fd, uint32_t want_open, uint32_t ramp_gain_q15);
+void redwood_audio_test_ts_catchup_w22(UInt64 dt, UInt64 steps, Float64 eff_period, Float64 *frac_io, UInt64 *adv_i_out);
 
 AudioServerPlugInDriverRef
 redwood_audio_test_driver(void)
 {
 	return &driver;
+}
+
+bool
+redwood_audio_test_ref_should_read_w22(int sink_fd, uint32_t want_open, uint32_t ramp_gain_q15)
+{
+	return redwood_audio_ref_should_read_w22(sink_fd, want_open, ramp_gain_q15);
+}
+
+void
+redwood_audio_test_ts_catchup_w22(UInt64 dt, UInt64 steps, Float64 eff_period, Float64 *frac_io, UInt64 *adv_i_out)
+{
+	redwood_audio_ts_catchup_w22(dt, steps, eff_period, frac_io, adv_i_out);
 }
 
 uint32_t

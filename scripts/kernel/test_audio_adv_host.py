@@ -1759,6 +1759,8 @@ extern uint32_t redwood_audio_test_get_route(void);
 extern uint32_t redwood_audio_test_ramp_gain(void);
 extern uint32_t redwood_audio_test_bt_poll_frames(bool acl_connected, bool bt_audio_active, bool debouncing);
 extern double redwood_audio_test_pll_step(double *int_ppm, int64_t fill_frames, int64_t target_keep);
+extern bool redwood_audio_test_ref_should_read_w22(int sink_fd, uint32_t want_open, uint32_t ramp_gain_q15);
+extern void redwood_audio_test_ts_catchup_w22(UInt64 dt, UInt64 steps, Float64 eff_period, Float64 *frac_io, UInt64 *adv_i_out);
 extern uint32_t redwood_audio_resolve_route(bool bt_hfp_active, bool bt_a2dp_active, bool usbc_connected, UInt32 spk_src);
 
 struct redwood_mic_config {
@@ -1806,6 +1808,7 @@ static uint32_t g_kernel_vol_muted = 0;
 static uint32_t g_kernel_vol_calls = 0;
 static struct redwood_mic_config g_kernel_mic_cfg = { 0, 1, 1, 3, 0, 0 };
 static uint32_t g_kernel_mic_cfg_calls = 0;
+static uint32_t g_ref_ioctl_calls = 0;
 static uint32_t g_mic_open_seen_ch = 0;
 static uint32_t g_mic_open_seen_cfg_calls = 0;
 static bool g_fail_mic_cfg_ioctl = false;
@@ -1964,6 +1967,7 @@ int host_ioctl(int fd, unsigned long req, ...) {
 		return 0;
 	}
 	if (req == REDWOOD_AUDIO_READ_REF) {
+		__atomic_fetch_add(&g_ref_ioctl_calls, 1u, __ATOMIC_RELAXED);
 		struct redwood_audio_ref_chunk *c = (struct redwood_audio_ref_chunk *)arg;
 		uint32_t req_f = c->frames_req > REDWOOD_AUDIO_REF_MAX_FRAMES ? REDWOOD_AUDIO_REF_MAX_FRAMES : c->frames_req;
 		for (uint32_t i = 0; i < req_f; i++) {
@@ -2622,6 +2626,91 @@ main(void)
 		Float64 bad_sr = 16000.0;
 		assert((*drv)->SetPropertyData(drv, OBJ_SPEAKER, 0, &sr_addr, 0, NULL, sizeof(bad_sr), &bad_sr) == '!dat');
 		printf("  [PASS] A/V sync 480u (50ms) lock, +-100ppm PI PLL, Plan C opt-in AEC gate & rate rejection verified\n");
+	}
+
+	/* 7b. Wave-22: External-route 0-ioctl speaker_ref_read() silence gate & ZeroTimeStamp sleep/wake clamp */
+	{
+		/* Pure speaker-ref gate matrix */
+		assert(!redwood_audio_test_ref_should_read_w22(-1, 1u, 32768u)); /* no sink */
+		assert( redwood_audio_test_ref_should_read_w22(5,  1u, 32768u)); /* local open */
+		assert( redwood_audio_test_ref_should_read_w22(5,  0u, 16384u)); /* fading out to BT: still audible */
+		assert(!redwood_audio_test_ref_should_read_w22(5,  0u, 0u));     /* external route silent: 0-ioctl! */
+
+		/* End-to-end: BT_HFP fade-out -> DoIOOperation(OBJ_SPEAKER_IN) does ZERO ioctls & returns pure silence */
+		assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
+		int16_t ref_buf[64 * 2];
+		memset(ref_buf, 0x7f, sizeof(ref_buf));
+		uint32_t ref_before = __atomic_load_n(&g_ref_ioctl_calls, __ATOMIC_RELAXED);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_IN, 1, 'read', 64, NULL, ref_buf, NULL) == 0);
+		assert(__atomic_load_n(&g_ref_ioctl_calls, __ATOMIC_RELAXED) == ref_before + 1u);
+		assert(ref_buf[0] == 3333 && ref_buf[1] == 3333);
+
+		/* Switch to BT_HFP and pump 512 frames so local de-pop ramp reaches 0 */
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=1 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=2 hint=3 acl_tx=9 sco_tx=9 a2dp_tx=0");
+		redwood_audio_test_poll_bt();
+		assert(redwood_audio_test_get_route() == 3u);
+		int16_t spk_pcm[512 * 2];
+		for (int i = 0; i < 512 * 2; i++) spk_pcm[i] = 10000;
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 512, NULL, spk_pcm, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 0u);
+
+		/* Now speaker_ref_read() MUST zero buffer with ZERO REDWOOD_AUDIO_READ_REF ioctls! */
+		memset(ref_buf, 0x55, sizeof(ref_buf));
+		ref_before = __atomic_load_n(&g_ref_ioctl_calls, __ATOMIC_RELAXED);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_IN, 1, 'read', 64, NULL, ref_buf, NULL) == 0);
+		assert(__atomic_load_n(&g_ref_ioctl_calls, __ATOMIC_RELAXED) == ref_before);
+		for (int i = 0; i < 64 * 2; i++) assert(ref_buf[i] == 0);
+
+		/* Clear BT link -> back to local SPEAKER -> ref ioctl resumes */
+		g_mock_bt_audio_link[0] = '\0';
+		redwood_audio_test_poll_bt();
+		assert(redwood_audio_test_get_route() == 0u);
+		ref_before = __atomic_load_n(&g_ref_ioctl_calls, __ATOMIC_RELAXED);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_IN, 1, 'read', 64, NULL, ref_buf, NULL) == 0);
+		assert(__atomic_load_n(&g_ref_ioctl_calls, __ATOMIC_RELAXED) == ref_before + 1u);
+		assert(ref_buf[0] == 3333);
+
+		/* Pure ZeroTimeStamp large-jump catch-up clamp: host_time <= now & frac in [0, 1) */
+		{
+			Float64 frac = 0.999999;
+			UInt64 adv_i = 0;
+			/* Exact boundary where (steps * eff_period + frac) > dt by 0.999999 ticks */
+			redwood_audio_test_ts_catchup_w22(1000000ULL, 1000ULL, 1000.0, &frac, &adv_i);
+			assert(adv_i == 1000000ULL && frac == 0.0);
+
+			/* Multi-hour (4 h) sleep jump with fractional period */
+			frac = 0.75;
+			UInt64 dt4h = 4ULL * 3600ULL * 24000000ULL;
+			Float64 eff = 960000.125;
+			UInt64 steps4h = (UInt64)((Float64)dt4h / eff);
+			redwood_audio_test_ts_catchup_w22(dt4h, steps4h, eff, &frac, &adv_i);
+			assert(adv_i <= dt4h && frac >= 0.0 && frac < 1.0);
+
+			/* Corrupted frac (< 0, >= 1, NaN) heals cleanly */
+			frac = -0.5;
+			redwood_audio_test_ts_catchup_w22(500000ULL, 10ULL, 40000.25, &frac, &adv_i);
+			assert(adv_i == 400002ULL && frac >= 0.0 && frac < 1.0);
+			frac = 1.75;
+			redwood_audio_test_ts_catchup_w22(500000ULL, 10ULL, 40000.25, &frac, &adv_i);
+			assert(adv_i == 400002ULL && frac >= 0.0 && frac < 1.0);
+			frac = 0.0 / 0.0;
+			redwood_audio_test_ts_catchup_w22(500000ULL, 10ULL, 40000.25, &frac, &adv_i);
+			assert(adv_i == 400002ULL && frac >= 0.0 && frac < 1.0);
+		}
+
+		/* End-to-end 2-hour sleep/wake wall-clock jump via GetZeroTimeStamp: host_time <= now */
+		{
+			Float64 z_st0 = 0.0, z_st1 = 0.0;
+			UInt64 z_ht0 = 0, z_ht1 = 0, z_sd0 = 0, z_sd1 = 0;
+			assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st0, &z_ht0, &z_sd0) == 0);
+			__atomic_fetch_add(&g_clock, 7200ULL * 24000000ULL, __ATOMIC_RELAXED);
+			assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st1, &z_ht1, &z_sd1) == 0);
+			UInt64 cur_now = __atomic_load_n(&g_clock, __ATOMIC_RELAXED);
+			assert(z_ht1 >= z_ht0 && z_ht1 <= cur_now && z_st1 > z_st0);
+		}
+		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+		printf("  [PASS] Wave-22 external-route 0-ioctl speaker_ref silence gate & 2h/4h ZeroTimeStamp clamp verified\n");
 	}
 
 	/* 8. Plan B (P0-2): Dedicated VirtualAudio "Receiver" HAL device (Built-In Receiver safety,

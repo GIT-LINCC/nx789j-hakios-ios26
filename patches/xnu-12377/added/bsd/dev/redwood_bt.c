@@ -1443,9 +1443,10 @@ redwood_bt_se14_s_irq_plan(uint32_t s_irq, bool rx_stalled, uint32_t rx_words_af
  *   - redwood_bt_disc_log_should_emit(): bounds routine LE ADV console samples to <= 4 unique
  *     peer addresses (eliminating 6-8x same-peer serial spam while keeping full zero-PII coverage).
  *   - redwood_bt_tx_wait_us() / redwood_bt_rx_event_poll_us(): during high-baud (>= 921600 bps)
- *     Stage 2 rampatch/NVM download, uses bounded short spin-yield before falling back to scheduler
- *     sleep so 767 TLV segments are not serialized by 150-400 us XNU timer-wake jitter; never spins
- *     during Stage 3 runtime or 115200 bps mode.
+ *     Stage 2 rampatch/NVM download, uses bounded short spin-yield covering a full 192 B TX FIFO
+ *     drain at 3.2 Mbps (48 * 15 us = 720 us vs 600 us wire time) and TLV ACK window (16 * 25 us
+ *     = 400 us) before falling back to scheduler sleep so ~800 TLV segments are never serialized
+ *     by ~1 ms XNU timer-wake jitter; never spins during Stage 3 runtime or 115200 bps mode.
  *   - redwood_bt_handshake_probe_ms(): polls ROM EDL_PATCH_VER_REQ starting at 60 ms post BT_EN
  *     HIGH across bounded probes (total window >= 560 ms) instead of blindly sleeping 200 ms.
  */
@@ -1488,7 +1489,8 @@ redwood_bt_disc_log_record(struct redwood_bt_disc_log_filter *f,
 static inline uint32_t
 redwood_bt_tx_wait_us(uint32_t baud, uint32_t iter, bool stage3_serving, bool *use_spin_out)
 {
-	bool fast_spin = (!stage3_serving && baud >= 921600u && iter < 16u);
+	/* Wave-22: 48 * 15 us = 720 us covers full 48-word (192 B) TX FIFO drain @ 3.2 Mbps (600 us) */
+	bool fast_spin = (!stage3_serving && baud >= 921600u && iter < 48u);
 	if (use_spin_out != NULL) {
 		*use_spin_out = fast_spin;
 	}
@@ -1498,7 +1500,8 @@ redwood_bt_tx_wait_us(uint32_t baud, uint32_t iter, bool stage3_serving, bool *u
 static inline uint32_t
 redwood_bt_rx_event_poll_us(uint32_t baud, uint32_t iter, bool *use_spin_out)
 {
-	bool fast_spin = (baud >= 921600u && iter < 8u);
+	/* Wave-22: 16 * 25 us = 400 us covers QCC2072 TLV ACK event turnaround @ 3.2 Mbps */
+	bool fast_spin = (baud >= 921600u && iter < 16u);
 	if (use_spin_out != NULL) {
 		*use_spin_out = fast_spin;
 	}

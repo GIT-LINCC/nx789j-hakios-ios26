@@ -200,6 +200,88 @@ redwood_adsp_rpmh_should_log_w21(bool done, uint32_t mode, const char *name, uin
 	return true;
 }
 
+/*
+ * Wave-22 ADSP COM6 serial console quiet filter (FP_ARITH=0, host-testable):
+ *   - Non-quiet mode (e.g. adsp_step=N single-step bringup): 100% passthrough.
+ *   - aloud (tell()) lines and non-"adsp: " prefixes (rpmh:/mpss:): 100% passthrough.
+ *   - Routine "adsp: " step-by-step narration is suppressed under quiet=true (adsp=1) while
+ *     unconditionally preserving "THE AUDIO DSP SAYS IT IS UP" and EVERY fault/error/timeout/
+ *     crash/mismatch/shutdown-failure alert (strict fail-open on diagnostics).
+ */
+bool redwood_adsp_console_should_log_w22(bool quiet_mode, bool aloud, const char *line);
+bool redwood_adsp_battmgr_should_log_w22(unsigned round, bool good, bool state_changed, bool quiet_mode);
+
+static bool
+adsp_str_contains_w22(const char *hay, const char *ndl)
+{
+	size_t nlen;
+
+	if (hay == NULL || ndl == NULL) {
+		return false;
+	}
+	nlen = strlen(ndl);
+	if (nlen == 0u) {
+		return true;
+	}
+	for (const char *p = hay; *p != '\0'; p++) {
+		if (*p == ndl[0] && strncmp(p, ndl, nlen) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+redwood_adsp_console_should_log_w22(bool quiet_mode, bool aloud, const char *line)
+{
+	if (!quiet_mode) {
+		return true;
+	}
+	if (line == NULL || line[0] == '\0') {
+		return false;
+	}
+	if (aloud) {
+		return true;
+	}
+	if (strncmp(line, "adsp: ", 6u) != 0) {
+		return true;
+	}
+	if (adsp_str_contains_w22(line, "THE AUDIO DSP SAYS IT IS UP")) {
+		return true;
+	}
+	static const char *const fault_tokens[] = {
+		"LAST WORDS", "GIVEN UP", "NO ROOM", "NO ANSWER",
+		"DOES NOT", "DID NOT", "NOT A WORD", "HAS NOT SAID",
+		"NOT STARTED", "NOT FOUND", "NOT OPEN", "not open",
+		"no thread", "no partition", "FAILED", "FAIL",
+		"ERROR", "TIMEOUT", "TIMED OUT", "STUCK",
+		"WRONG", "REFUSED", "ABORT", "CRASH",
+		"CORRUPT", "PANIC", "WARN", "SHUT DOWN",
+		"cannot", "unable", "mismatch",
+	};
+	for (size_t i = 0; i < sizeof(fault_tokens) / sizeof(fault_tokens[0]); i++) {
+		if (adsp_str_contains_w22(line, fault_tokens[i])) {
+			return true;
+		}
+	}
+	if (adsp_str_contains_w22(line, "differ") && !adsp_str_contains_w22(line, "0 words of eight bytes differ")) {
+		return true;
+	}
+	return false;
+}
+
+bool
+redwood_adsp_battmgr_should_log_w22(unsigned round, bool good, bool state_changed, bool quiet_mode)
+{
+	if (!good) {
+		return true;
+	}
+	if (!quiet_mode) {
+		return round < 3u || (round % 12u) == 0u || state_changed;
+	}
+	return round == 0u;
+}
+
 #ifndef HAKIOS_ADSP_LINK_HOST_TEST
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -251,7 +333,9 @@ say_line(const char *line, bool aloud)
 			loader_log_putc(*c);
 		}
 	}
-	printf("%s", line);
+	if (redwood_adsp_console_should_log_w22(quiet, aloud, line)) {
+		printf("%s", line);
+	}
 	lck_mtx_unlock(&say_lock);
 }
 
@@ -4141,7 +4225,7 @@ battmgr_chgr_probe_ro(void)
 		}
 	}
 	if (battmgr.chgr_found) {
-		tell("adsp: battmgr: found PMIH010X CHGR at channel %u (ppid %#05x, read-only observer)\n",
+		say("adsp: battmgr: found PMIH010X CHGR at channel %u (ppid %#05x, read-only observer)\n",
 		    battmgr.chgr_apid, BATTMGR_SPMI_CHGR_PPID);
 	}
 }
@@ -4247,7 +4331,7 @@ battmgr_wait(uint32_t interval_ms)
 				}
 			}
 			if (wakes <= 1u || (wakes % 60u) == 0u) {
-				tell("adsp: battmgr: DSP notice op=%#x id=%#x (notices=%u wakes=%u), sampling now\n",
+				say("adsp: battmgr: DSP notice op=%#x id=%#x (notices=%u wakes=%u), sampling now\n",
 				    nop, nid, notices, wakes);
 			}
 			return true;
@@ -4262,7 +4346,7 @@ battmgr_wait(uint32_t interval_ms)
 			uint32_t cw = (prev >= 0 && cur != prev) ? ++battmgr.chgr_wakes : battmgr.chgr_wakes;
 			lck_mtx_unlock(&battmgr_lock);
 			if (prev >= 0 && cur != prev) {
-				tell("adsp: battmgr: PMIH010X CHGR state %d -> %d (chgr_wakes=%u), sampling now\n",
+				say("adsp: battmgr: PMIH010X CHGR state %d -> %d (chgr_wakes=%u), sampling now\n",
 				    prev, cur, cw);
 				return true;
 			}
@@ -4316,22 +4400,31 @@ battmgr_input(const uint8_t *data, uint32_t length)
 		}
 		sup = battmgr.vendor_suppressed;
 		lck_mtx_unlock(&battmgr_lock);
-		if (n < 2u || (!do_wake && (sup == 1u || sup == 20u || (sup % 200u) == 0u))) {
-			tell("adsp: battmgr: < a notice, opcode %#x, %u bytes (%#x %#x %#x)%s\n",
-			    m.opcode, length, m.words[0], m.words[1], m.words[2],
-			    do_wake ? "" : " [vendor throttled]");
+		if (!do_wake && (sup == 1u || sup == 20u || (sup % 200u) == 0u)) {
+			tell("adsp: battmgr: < a notice, opcode %#x, %u bytes (%#x %#x %#x) [vendor throttled]\n",
+			    m.opcode, length, m.words[0], m.words[1], m.words[2]);
+		} else if (n < 2u) {
+			say("adsp: battmgr: < a notice, opcode %#x, %u bytes (%#x %#x %#x)\n",
+			    m.opcode, length, m.words[0], m.words[1], m.words[2]);
 		}
 		return;
 	}
 	{
 		static unsigned said;
 
-		if (said < 2u || m.words[2] != 0u) {
+		if (m.words[2] != 0u) {
 			uint32_t w[10] = { 0 };
 
 			said++;
 			memcpy(w, data + 12, MIN(length - 12, sizeof(w)));
 			tell("adsp: battmgr: < answer: type %u opcode %#x, %u bytes: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n", m.type,
+			    m.opcode, length, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
+		} else if (said < 2u) {
+			uint32_t w[10] = { 0 };
+
+			said++;
+			memcpy(w, data + 12, MIN(length - 12, sizeof(w)));
+			say("adsp: battmgr: < answer: type %u opcode %#x, %u bytes: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n", m.type,
 			    m.opcode, length, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
 		}
 	}
@@ -4569,7 +4662,11 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		} enable = { BATTMGR_OWNER, BATTMGR_NOTICE, 0x4, 0, 0, 0, 0 };
 		int sent = glink_send(&glink, &glink.channel[CHANNEL_PMIC], &enable, sizeof(enable));
 
-		tell("adsp: battmgr: notices asked for (opcode 4): %d\n", sent);
+		if (sent != 0) {
+			tell("adsp: battmgr: notices asked for (opcode 4) failed: %d\n", sent);
+		} else {
+			say("adsp: battmgr: notices asked for (opcode 4): %d\n", sent);
+		}
 		sleep_ms(200);
 	}
 	{
@@ -4862,14 +4959,22 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		} else {
 			battmgr_soon = false;
 		}
-		if (round < 3 || round % 12 == 0 || !good || battmgr_soon) {
-			tell("adsp: battmgr: %s capacity %u (hundredths of a percent), status %u, present %u, %d uV, %d uA, temperature %d "
-			    "(hundredths of a degree), charge %u uAh, USB online %u (type %u adap %u real %u, %u/%u uV, %u/%u uA, limit %u uA, cc %d)\n",
-			    good ? "the DSP says:" : "NO ANSWER to all of", capacity, status, present, (int)volt, (int)curr, (int)temp,
-			    charge, (unsigned)b.external, usb_type, usb_adap_type, usb_real_type, usb_volt, usb_volt_max, usb_curr, usb_curr_max, usb_icl,
-			    typec_cc_orient);
-			if (round % 30 == 0 && good) {
-				tell("adsp: battmgr: full charge %u uAh, as designed %u uAh, %u cycles\n", full, design, cycles);
+		if (redwood_adsp_battmgr_should_log_w22(round, good, battmgr_soon, quiet)) {
+			if (quiet && good) {
+				tell("adsp: battmgr: ready (cap=%u.%02u%% st=%u %dmV %dmA %d.%dC usb=%u adap=%u/%u full=%u/%u uAh cyc=%u chgr=%u)\n",
+				    capacity / 100u, capacity % 100u, status, (int)volt / 1000, (int)curr / 1000,
+				    (int)temp / 100, ((int)temp < 0 ? -(int)temp : (int)temp) % 100 / 10,
+				    (unsigned)b.external, usb_adap_type, usb_real_type, full, design, cycles,
+				    battmgr.chgr_found ? (unsigned)battmgr.chgr_apid : 0u);
+			} else {
+				tell("adsp: battmgr: %s capacity %u (hundredths of a percent), status %u, present %u, %d uV, %d uA, temperature %d "
+				    "(hundredths of a degree), charge %u uAh, USB online %u (type %u adap %u real %u, %u/%u uV, %u/%u uA, limit %u uA, cc %d)\n",
+				    good ? "the DSP says:" : "NO ANSWER to all of", capacity, status, present, (int)volt, (int)curr, (int)temp,
+				    charge, (unsigned)b.external, usb_type, usb_adap_type, usb_real_type, usb_volt, usb_volt_max, usb_curr, usb_curr_max, usb_icl,
+				    typec_cc_orient);
+				if (round % 30 == 0 && good) {
+					tell("adsp: battmgr: full charge %u uAh, as designed %u uAh, %u cycles\n", full, design, cycles);
+				}
 			}
 		}
 		panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
@@ -6133,7 +6238,7 @@ redwood_adsp_init(void)
 		 * GPR's, not APR's, and the battery manager needs only the link) */
 		last_step = STEPS;
 		keep = true;
-		quiet = !dada;           /* (dada: every step said, while it is new) */
+		quiet = true;            /* Wave-22: quiet step narration on SM8750 too (use adsp_step=N for verbose) */
 		pause_ms = 0;
 		listen_seconds = 1;
 		new_from = STEPS + 1;

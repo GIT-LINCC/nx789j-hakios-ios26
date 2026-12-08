@@ -1275,6 +1275,18 @@ hakios_dada_effective_below(uint32_t base_below, uint32_t spk_hw_route,
 	return route_base + ios_extra;
 }
 
+/*
+ * Wave-22 runtime console rate-limiter for repetitive routine daudio messages
+ * (e.g. iOS volume sync & idle AW88261 OFF): always logs errors, logs routine events once.
+ */
+bool hakios_dada_should_log_runtime_event_w22(uint32_t count, bool is_error);
+
+bool
+hakios_dada_should_log_runtime_event_w22(uint32_t count, bool is_error)
+{
+	return is_error || count < 1u;
+}
+
 #ifndef HAKIOS_DAUDIO_HOST_TEST
 
 /* ---- Pure v58-w7 NX789J audio cmdline-diet default helpers (host-testable, FP_ARITH=0) ------- */
@@ -1593,7 +1605,6 @@ smmu_bypass(uint16_t stream)
 	if (rd(smmu + SMMU_SMR(slot)) != (SMMU_SMR_VALID | stream) || rd(smmu + SMMU_S2CR(slot)) != bank) {
 		return "the stream's match did not take";
 	}
-	say("stream %#x passes through: stream match %u, context bank %u%s\n", stream, slot, bank, have ? " (as it was)" : "");
 	return NULL;
 }
 
@@ -1835,7 +1846,6 @@ command(struct pkt *p, const char *what)
 		return false;
 	}
 	if (opcode == OP_MEM_MAP_DONE) {
-		say("%s: handle %#x\n", what, words[0]);
 		return true;
 	}
 	if (opcode != GPR_BASIC_RSP_RESULT || words[0] != sent || words[1] != 0) {
@@ -2292,6 +2302,7 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 	uint32_t extra = 0, vol_gen = 0, monitor = 0, mon_looks = 0, depop_wait_ticks = 0;
 	uint32_t cur_route = VOICE_SPK_ROUTE_SPEAKER, failed_route_key = 0xffffffffu;
 	uint32_t applied_below = 0xffffffffu;
+	uint32_t vol_log_cnt = 0u, off_log_cnt = 0u;
 	uint64_t last_health = 0, last_mon = 0;
 	uint64_t start_window, quiet_window, health_int, mon_int;
 
@@ -2328,9 +2339,12 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 			muted = mut_now;
 			vol_updated = true;
 			eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
-			say("sound: iOS volume update: %s%u.%03u dB below cap (eff %u.%03u dB under Android route=%u vmode=%u)\n",
-			    muted ? "muted; " : "", extra / 8, extra % 8 * 125, eff_below / 8,
-			    eff_below % 8 * 125, cur_route, vmode);
+			if (hakios_dada_should_log_runtime_event_w22(vol_log_cnt, false)) {
+				say("sound: iOS volume update: %s%u.%03u dB below cap (eff %u.%03u dB under Android route=%u vmode=%u)\n",
+				    muted ? "muted; " : "", extra / 8, extra % 8 * 125, eff_below / 8,
+				    eff_below % 8 * 125, cur_route, vmode);
+			}
+			vol_log_cnt++;
 		}
 		if (route_key != failed_route_key && rp.speaker_hw_route != cur_route && !given_up) {
 			/* Wait up to 40 ms for fill_period() 10 ms de-pop fade-out to reach zero before switching amps */
@@ -2459,7 +2473,10 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 			amps_on = false;
 			applied_below = 0xffffffffu;
 			dtx_hold_counted = false;
-			say("silence: dual AW88261 amplifiers OFF\n");
+			if (hakios_dada_should_log_runtime_event_w22(off_log_cnt, false)) {
+				say("silence: dual AW88261 amplifiers OFF\n");
+			}
+			off_log_cnt++;
 		} else if (amps_on && now - last_health >= health_int) {
 			if (vp.hold_amps_on_dtx) {
 				if (sounded == 0 || (now >= sounded && now - sounded >= quiet_window)) {
@@ -2645,9 +2662,11 @@ pins(void)
 
 		/* function 1 (i2s0_* on NX789J / i2s1_* on dada), 8 mA, no pull; preserve eGPIO bit if set */
 		wr(cfg, (old & (1u << 11)) | ((old & (1u << 11)) ? 1u << 12 : 0) | 1u << 2 | 3u << 6);
-		say("gpio%u: %#x -> %#x\n", i2s[i], old, rd(cfg));
+		(void)rd(cfg);
 	}
 }
+
+static uint32_t dsp_ready_tries;
 
 static bool
 dsp_ready(void)
@@ -2657,7 +2676,7 @@ dsp_ready(void)
 
 		if (hakios_adsp_gpr(APM_IID, APM_CMD_GET_SPF_STATE, NULL, 0, true, 500, &opcode, words, 2) &&
 		    opcode == APM_CMD_RSP_GET_SPF_STATE && words[0] == 1) {
-			say("the DSP's audio framework is ready (after %u tries)\n", tries);
+			dsp_ready_tries = tries;
 			return true;
 		}
 		delay_for_interval(1000, NSEC_PER_MSEC);
@@ -5112,7 +5131,6 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 	    !graph_command(OP_GRAPH_START, SG_PLAY, "the stream graph started")) {
 		return;
 	}
-	say("the graphs run\n");
 	bool test_amps_ok = false;
 	if (nx_aw88261) {
 		delay_for_interval(10, NSEC_PER_MSEC);
@@ -5161,10 +5179,14 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 		}
 		end = mach_absolute_time();
 		absolutetime_to_nanoseconds(end - start, &ns);
-		say("the test tone: %u periods sent, %u done (%u refused, status %#x) in %llu ms (%llu ms of sound)\n",
-		    __atomic_load_n(&sent_count, __ATOMIC_ACQUIRE), __atomic_load_n(&done_count, __ATOMIC_ACQUIRE),
-		    __atomic_load_n(&done_bad, __ATOMIC_RELAXED), last_bad_status, ns / NSEC_PER_MSEC,
-		    (uint64_t)__atomic_load_n(&done_count, __ATOMIC_ACQUIRE) * PERIOD_FRAMES * 1000 / RATE);
+		{
+			uint32_t s_cnt = __atomic_load_n(&sent_count, __ATOMIC_ACQUIRE);
+			uint32_t d_cnt = __atomic_load_n(&done_count, __ATOMIC_ACQUIRE);
+			uint32_t d_bad = __atomic_load_n(&done_bad, __ATOMIC_RELAXED);
+
+			say("ADSP audio graphs ready (48 kHz stereo; dma=%#llx, fw_tries=%u, tone=%u/%u %llu ms, refused=%u, status=%#x)\n",
+			    buffer_pa, dsp_ready_tries, d_cnt, s_cnt, ns / NSEC_PER_MSEC, d_bad, last_bad_status);
+		}
 	}
 	if (nx_aw88261) {
 		if (test_amps_ok) {
@@ -5269,8 +5291,8 @@ hakios_dada_audio_init(void)
 		return;
 	}
 	smmu = ml_io_map(APPS_SMMU_PHYS, APPS_SMMU_SIZE);
-	smmu_look();
 	if (on < 2) {
+		smmu_look();
 		return;
 	}
 	if (!PE_parse_boot_argn("lowdma", &low, sizeof(low)) || low == 0 || (low & 0xfff) || low + BUFFER_BYTES > 0x100000000ULL) {
@@ -5283,7 +5305,6 @@ hakios_dada_audio_init(void)
 	for (uint32_t i = 0; i < BUFFER_BYTES; i += 4) {
 		*(volatile uint32_t *)(buffer + i) = 0;
 	}
-	say("our memory for the DSP: %#llx (the DSP's %#llx)\n", buffer_pa, dsp_address);
 	if (kernel_thread_start(audio_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

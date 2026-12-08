@@ -49,6 +49,8 @@
 /* Present in iOS libxpc, marked unavailable in public SDK headers */
 extern xpc_connection_t bt_listen_on(const char *name, dispatch_queue_t queue, uint64_t flags)
     __asm__("_xpc_connection_create_mach_service");
+extern void bt_set_target_queue(xpc_connection_t connection, dispatch_queue_t targetq)
+    __asm__("_xpc_connection_set_target_queue");
 
 static const char kMobileBtDebugDomain[] = "com.apple.MobileBluetooth.debug";
 static const char kMobileBtDebugPlistPath[] =
@@ -177,6 +179,19 @@ bluetool_plist_needs_upgrade(const char *xml)
 		return true;
 	}
 	return false;
+}
+
+/*
+ * Wave-22 pure policy helper (host-testable, FP_ARITH=0):
+ * Only fork + setuid(501) + dlopen(CoreFoundation) to flush cfprefsd when the
+ * on-disk MobileBluetooth.debug.plist actually required creation or upgrade.
+ * On clean subsequent boots where the 7-dict plist is already intact on disk,
+ * fresh cfprefsd loads it directly without extra fork/IPC churn.
+ */
+static inline bool
+bluetool_should_sync_cfprefsd(bool plist_was_upgraded)
+{
+	return plist_was_upgraded;
 }
 
 /*
@@ -385,9 +400,11 @@ ensure_bt_scan_debug_prefs(void)
 		}
 	}
 
-	bool cf_ok = sync_bt_debug_prefs_via_cfprefsd();
-	fprintf(stderr, "bluetool: cfprefsd sync (uid=501, nested scan overrides) -> %s\n",
-	    cf_ok ? "ok" : "fallback-disk");
+	if (bluetool_should_sync_cfprefsd(need_write)) {
+		bool cf_ok = sync_bt_debug_prefs_via_cfprefsd();
+		fprintf(stderr, "bluetool: cfprefsd sync (uid=501, nested scan overrides) -> %s\n",
+		    cf_ok ? "ok" : "fallback-disk");
+	}
 }
 
 /*
@@ -1045,7 +1062,8 @@ main(void)
 	setvbuf(stderr, NULL, _IOLBF, 0);
 	ensure_bt_scan_debug_prefs();
 
-	xpc_connection_t listener = bt_listen_on("com.apple.BlueTool", NULL,
+	dispatch_queue_t xpc_q = dispatch_queue_create("com.redwood.bluetool.xpc", DISPATCH_QUEUE_SERIAL);
+	xpc_connection_t listener = bt_listen_on("com.apple.BlueTool", xpc_q,
 	    XPC_CONNECTION_MACH_SERVICE_LISTENER);
 	if (listener == NULL) {
 		fprintf(stderr, "bluetool: failed to bind mach service com.apple.BlueTool\n");
@@ -1053,15 +1071,27 @@ main(void)
 	}
 
 	xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
-		if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) {
+		xpc_type_t ptype = xpc_get_type(peer);
+		if (ptype == XPC_TYPE_ERROR) {
+			fprintf(stderr, "bluetool: listener xpc error\n");
 			return;
 		}
-		xpc_connection_set_event_handler((xpc_connection_t)peer, ^(xpc_object_t message) {
-			if (xpc_get_type(message) == XPC_TYPE_DICTIONARY) {
+		if (ptype != XPC_TYPE_CONNECTION) {
+			return;
+		}
+		xpc_connection_t conn = (xpc_connection_t)peer;
+		if (xpc_q != NULL) {
+			bt_set_target_queue(conn, xpc_q);
+		}
+		xpc_connection_set_event_handler(conn, ^(xpc_object_t message) {
+			xpc_type_t mtype = xpc_get_type(message);
+			if (mtype == XPC_TYPE_DICTIONARY) {
 				answer_message(message);
+			} else if (mtype == XPC_TYPE_ERROR) {
+				xpc_connection_cancel(conn);
 			}
 		});
-		xpc_connection_resume((xpc_connection_t)peer);
+		xpc_connection_resume(conn);
 	});
 	xpc_connection_resume(listener);
 
