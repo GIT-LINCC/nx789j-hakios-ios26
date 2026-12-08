@@ -27,7 +27,8 @@ Compares two real-silicon trial waves (accept JSON + COM6 serial log, e.g. `v58-
 Modes:
   --base-accept PATH --base-com6 PATH --cand-accept PATH --cand-com6 PATH [--base-label L1] [--cand-label L2] [...]
   --base-dir DIR --cand-dir DIR [--base-label L1] [--cand-label L2] [...]
-  --offline-fixture all [--json-out PATH] [--md-out PATH] [--html-out PATH] [--json]
+  --wave-dirs [LABEL=]DIR1 [LABEL=]DIR2 [[LABEL=]DIR3 ...] [--json-out PATH] [--md-out PATH] [--html-out PATH]
+  --offline-fixture {all,trend-all} [--json-out PATH] [--md-out PATH] [--html-out PATH] [--json]
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ import com6_forensics as c6f  # noqa: E402
 import verify_cam_m3_udc_live as m3u  # noqa: E402
 
 WAVE_COMPARE_SCHEMA = "nx789j.wave.compare.v1"
+WAVE_TREND_SCHEMA = "nx789j.wave.trend.v1"
 JETSAM_CEILING_MB = 368.0
 JETSAM_CEILING_KB = 368 * 1024
 USB_PD_TEMP_DC_MIN = -200
@@ -440,6 +442,8 @@ def extract_wave_metrics(
 
     p1 = c6_strict["p1"]
     acm_list = p1["acm_aks_unsupported"]
+    tn_breakdown = {tp_k: int(noise["prefix_counts"].get(tp_k, 0)) for tp_k in _TARGETED_NOISE_PREFIXES}
+    tn_total = sum(tn_breakdown.values())
 
     return {
         "label": str(label),
@@ -447,6 +451,8 @@ def extract_wave_metrics(
         "git_commit": str(acc.get("git_commit") or "")[:7] or None,
         "boot_to_com7_s": boot_s,
         "com6_total_lines": noise["total_lines"],
+        "targeted_5_noise_lines": tn_total,
+        "targeted_5_noise_breakdown": tn_breakdown,
         "com6_top_prefixes": noise["top_prefixes"],
         "com6_prefix_counts": noise["prefix_counts"],
         "com6_p0_count": int(c6_strict["p0_count"]),
@@ -963,15 +969,31 @@ def compare_waves(
 
 
 def _discover_wave_files(wave_dir: pathlib.Path) -> Tuple[Optional[pathlib.Path], Optional[pathlib.Path], str]:
-    """Find latest `*accept*.json` and `com6_*.log` inside a trial directory (strictly read-only)."""
+    """Find latest `*accept*.json` and boot `com6_*.log` inside a trial directory (strictly read-only)."""
     d = pathlib.Path(wave_dir)
     if not d.is_dir():
         raise FileNotFoundError(f"Wave directory not found: {d}")
-    acc_list = sorted(p for p in d.glob("*accept*.json") if p.is_file())
-    com6_list = sorted(p for p in d.glob("com6_*.log") if p.is_file() and p.stat().st_size > 0)
     m_lbl = re.search(r"(v\d+[-_]wave\d+[a-z0-9]*)", d.name, re.I)
     lbl = m_lbl.group(1) if m_lbl else d.name
-    return (acc_list[-1] if acc_list else None), (com6_list[-1] if com6_list else None), lbl
+    acc_list = sorted(p for p in d.glob("*accept*.json") if p.is_file() and p.stat().st_size > 0)
+    all_com6 = sorted(p for p in d.glob("com6_*.log") if p.is_file() and p.stat().st_size > 0)
+    # Exclude shutdown-only logs from earlier waves when non-shutdown boot COM6 logs exist
+    non_shut = [p for p in all_com6 if "shutdown" not in p.name.lower()]
+    pool = non_shut if non_shut else all_com6
+    lbl_tok = lbl.lower().replace("-", "_")
+    matched = [p for p in pool if (lbl_tok in p.name.lower() or lbl.lower() in p.name.lower())]
+    chosen_com6 = matched[-1] if matched else (pool[-1] if pool else None)
+    return (acc_list[-1] if acc_list else None), chosen_com6, lbl
+
+
+def _parse_labeled_wave_dir(spec: str) -> Tuple[Optional[str], pathlib.Path]:
+    """Parse optional `LABEL=DIR` syntax while preserving Windows drive letters (`C:\\...`, `L:\\...`)."""
+    s = str(spec).strip()
+    if "=" in s:
+        lhs, rhs = s.split("=", 1)
+        if lhs.strip() and rhs.strip() and not (len(lhs.strip()) == 1 and lhs.strip().isalpha()):
+            return lhs.strip(), pathlib.Path(rhs.strip())
+    return None, pathlib.Path(s)
 
 
 def render_wave_compare_markdown(
@@ -1446,11 +1468,696 @@ def run_offline_wave_compare_suite() -> Dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Multi-Wave Chronological Evolution Trend Engine (`nx789j.wave.trend.v1`)
+# ---------------------------------------------------------------------------
+
+_TREND_SERIES_SPECS: Tuple[Tuple[str, str, str, str, bool, Optional[float], str], ...] = (
+    # (key, label, unit, target, lower_is_better, threshold_val, stroke_color)
+    ("wifi_hp_peak_kib", "Wi-Fi DMA Heap Peak", " KiB", "<=49152 KiB", True, 49152.0, "#38bdf8"),
+    ("cold_boot_max_temp_c", "Cold-Boot Peak Temp", "°C", "<78°C", True, 78.0, "#fb923c"),
+    ("cl5_den", "PSCI CL5 DENIED", "", "lower", True, None, "#a78bfa"),
+    ("targeted_5_noise_lines", "COM6 Targeted 5-Sub Noise", " lines", "lower", True, None, "#22c55e"),
+    ("gpu_slumber_bus_kbps", "GPU Slumber DDR Bus BW", " KB/s", "0 KB/s", True, 0.0, "#f43f5e"),
+    ("cam3ad_peak_rss_mb", "cam3ad Post-Capture RSS", " MiB", "<368 MiB", True, 368.0, "#facc15"),
+)
+
+_TREND_TABLE_METRICS: Tuple[Tuple[str, str, str, str], ...] = (
+    ("boot_to_com7_s", "Cold Boot to COM7", "s", "<60s"),
+    ("com6_total_lines", "COM6 Serial Total Lines", "", "lower"),
+    ("targeted_5_noise_lines", "Targeted 5-Sub COM6 Noise", "", "lower"),
+    ("com6_p0_count", "COM6 P0 Hard Fails", "", "0"),
+    ("com6_p1_count", "COM6 P1 Alerts", "", "0"),
+    ("strict_p1_blockers_count", "Strict-P1 Blockers", "", "0"),
+    ("bluetoothd_exits", "bluetoothd Exits", "", "0"),
+    ("acm_aks_unique", "ACM/AKS Unsupported", "", "0"),
+    ("usb_loss_max_contention", "USB LOSS Contention", "", "0"),
+    ("bb_wms_total", "Baseband wms err", "", "0"),
+    ("wifi_hp_peak_kib", "Wi-Fi hp_peak_kib", " KiB", "<=49152"),
+    ("cold_boot_max_temp_c", "Cold-Boot Peak Temp", "°C", "<78°C"),
+    ("cl5_den", "PSCI cl5_den", "", "lower"),
+    ("cam3ad_peak_rss_mb", "cam3ad Peak RSS", " MiB", "<368"),
+    ("cam_used_stock_so_enforced", "USED_STOCK_SO (0x08)", "", "True"),
+    ("cam_ois_value", "hw.nx789j_cam_ois", "", "1"),
+    ("gpu_slumber_bus_kbps", "GPU Slumber DDR BW", " KB/s", "0"),
+    ("usb_pd_temp_dc", "USB PD temp_dc", " dC", "[-200..850]"),
+    ("usb_pd_pmic_wr", "USB PD pmic_wr", "", "0"),
+    ("usb_ncm_zc_total", "USB NCM ZC (tx+rx)", "", ">0"),
+    ("haptic_dropped", "Haptic Dropped", "", "0"),
+    ("eff_state", "Effaceable State", "", "ok"),
+    ("eff_werr", "Effaceable werr", "", "0"),
+)
+
+
+def _wave_trend_row(w: Dict[str, Any]) -> Dict[str, Any]:
+    """Distill one extracted wave snapshot into a strictly zero-PII chronological ledger row."""
+    return {
+        "label": str(w.get("label") or "wave"),
+        "commit": w.get("git_commit"),
+        "boot_to_com7_s": w.get("boot_to_com7_s"),
+        "com6_total_lines": w.get("com6_total_lines"),
+        "targeted_5_noise_lines": w.get("targeted_5_noise_lines"),
+        "targeted_5_noise_breakdown": dict(w.get("targeted_5_noise_breakdown") or {}),
+        "com6_p0_count": w.get("com6_p0_count"),
+        "com6_p1_count": w.get("com6_p1_count"),
+        "strict_p1_blockers_count": len(w.get("strict_p1_blockers") or []),
+        "strict_p1_blockers": list(w.get("strict_p1_blockers") or []),
+        "bluetoothd_exits": w.get("bluetoothd_exits"),
+        "acm_aks_unique": w.get("acm_aks_unique"),
+        "usb_loss_max_contention": w.get("usb_loss_max_contention"),
+        "bb_wms_total": w.get("bb_wms_total"),
+        "wifi_hp_peak_kib": w.get("wifi_hp_peak_kib"),
+        "wifi_hp_bad_frees": w.get("wifi_hp_bad_frees"),
+        "wifi_rddm": w.get("wifi_rddm"),
+        "cold_boot_max_temp_c": w.get("cold_boot_max_temp_c"),
+        "cl5_den": w.get("cl5_den"),
+        "cam3ad_peak_rss_mb": w.get("cam3ad_peak_rss_mb"),
+        "cam_used_stock_so_enforced": bool(w.get("cam_used_stock_so_enforced", True)),
+        "cam_udc_jetsam_neg6": w.get("cam_udc_jetsam_neg6"),
+        "cam_ois_value": w.get("cam_ois_value"),
+        "ips_crashes": w.get("ips_crashes"),
+        "gpu_slumber_bus_kbps": w.get("gpu_slumber_bus_kbps"),
+        "usb_pd_temp_dc": w.get("usb_pd_temp_dc"),
+        "usb_pd_temp_valid": w.get("usb_pd_temp_valid"),
+        "usb_pd_pmic_wr": w.get("usb_pd_pmic_wr"),
+        "usb_ncm_zc_total": w.get("usb_ncm_zc_total"),
+        "haptic_dropped": w.get("haptic_dropped"),
+        "haptic_broken": w.get("haptic_broken"),
+        "eff_state": w.get("eff_state"),
+        "eff_crypto": w.get("eff_crypto"),
+        "eff_crypto_ok": w.get("eff_crypto_ok"),
+        "eff_werr": w.get("eff_werr"),
+    }
+
+
+def build_wave_trend(
+    waves: Sequence[Dict[str, Any]],
+    *,
+    max_boot_regress_s: float = 3.0,
+    max_temp_regress_c: float = 2.0,
+    max_wifi_peak_regress_pct: float = 5.0,
+    max_com6_lines_regress_pct: float = 15.0,
+) -> Dict[str, Any]:
+    """Build a fail-closed multi-wave chronological evolution ledger (`nx789j.wave.trend.v1`)."""
+    if len(waves) < 2:
+        raise ValueError("build_wave_trend requires at least 2 chronological wave snapshots")
+
+    rows = [_wave_trend_row(w) for w in waves]
+    labels = [r["label"] for r in rows]
+
+    steps: List[Dict[str, Any]] = []
+    for i in range(len(waves) - 1):
+        sd = compare_waves(
+            waves[i],
+            waves[i + 1],
+            max_boot_regress_s=max_boot_regress_s,
+            max_temp_regress_c=max_temp_regress_c,
+            max_wifi_peak_regress_pct=max_wifi_peak_regress_pct,
+            max_com6_lines_regress_pct=max_com6_lines_regress_pct,
+        )
+        steps.append({
+            "step_index": i + 1,
+            "base_label": sd["base_label"],
+            "cand_label": sd["cand_label"],
+            "verdict": sd["verdict"],
+            "trend_outcome": sd["trend_outcome"],
+            "overall_pass": sd["overall_pass"],
+            "checks_passed": sd["checks_passed"],
+            "checks_failed": sd["checks_failed"],
+            "safety_breaches": list(sd["safety_breaches"]),
+            "blocking_reasons": list(sd["blocking_reasons"]),
+            "improvements": list(sd["improvements"]),
+            "strict_p1_resolved": list((sd.get("strict_p1_blockers_diff") or {}).get("resolved") or []),
+            "strict_p1_introduced": list((sd.get("strict_p1_blockers_diff") or {}).get("introduced") or []),
+            "targeted_noise_reduction": dict(sd.get("targeted_noise_reduction") or {}),
+        })
+
+    net_diff = compare_waves(
+        waves[0],
+        waves[-1],
+        max_boot_regress_s=max_boot_regress_s,
+        max_temp_regress_c=max_temp_regress_c,
+        max_wifi_peak_regress_pct=max_wifi_peak_regress_pct,
+        max_com6_lines_regress_pct=max_com6_lines_regress_pct,
+    )
+
+    series: Dict[str, Dict[str, Any]] = {}
+    for key, lbl, unit, target, lower_better, thr_v, color in _TREND_SERIES_SPECS:
+        vals = [r.get(key) for r in rows]
+        non_null = [v for v in vals if v is not None]
+        first_v = non_null[0] if non_null else None
+        last_v = non_null[-1] if non_null else None
+        net_d: Optional[float] = None
+        net_p: Optional[float] = None
+        if first_v is not None and last_v is not None and len(non_null) >= 2:
+            net_d = int(last_v - first_v) if (isinstance(first_v, int) and isinstance(last_v, int)) else round(float(last_v) - float(first_v), 2)
+            net_p = _pct_delta(float(first_v), float(last_v))
+        series[key] = {
+            "key": key,
+            "label": lbl,
+            "unit": unit,
+            "target": target,
+            "lower_is_better": lower_better,
+            "threshold": thr_v,
+            "color": color,
+            "values": vals,
+            "first": first_v,
+            "latest": last_v,
+            "net_delta": net_d,
+            "net_delta_pct": net_p,
+        }
+
+    # 5-subsystem targeted noise chronological matrix
+    noise_matrix: Dict[str, List[int]] = {
+        tp_k: [int((r.get("targeted_5_noise_breakdown") or {}).get(tp_k, 0)) for r in rows]
+        for tp_k in _TARGETED_NOISE_PREFIXES
+    }
+    noise_totals = [int(r.get("targeted_5_noise_lines") or 0) for r in rows]
+    noise_first = noise_totals[0] if noise_totals else 0
+    noise_last = noise_totals[-1] if noise_totals else 0
+    noise_red_pct = round(100.0 * (noise_first - noise_last) / float(noise_first), 1) if noise_first > 0 else (0.0 if noise_last == 0 else -100.0)
+
+    # Latest-step fail-closed gate (historical fixes in earlier steps are recorded without blocking if resolved in latest)
+    latest_step = steps[-1]
+    safety_breaches = list(latest_step["safety_breaches"])
+    regressions = list(latest_step["blocking_reasons"])
+    overall_pass = bool(latest_step["overall_pass"]) and len(safety_breaches) == 0 and len(regressions) == 0
+    verdict = "PASS" if overall_pass else ("FAIL" if safety_breaches else "REGRESSED")
+    trend_outcome = latest_step["trend_outcome"] if overall_pass else ("BREACH" if safety_breaches else "REGRESSED")
+
+    return {
+        "schema": WAVE_TREND_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "wave_count": len(rows),
+        "wave_labels": labels,
+        "first_wave": labels[0],
+        "latest_wave": labels[-1],
+        "verdict": verdict,
+        "trend_outcome": trend_outcome,
+        "overall_pass": overall_pass,
+        "has_regression": not overall_pass,
+        "regression_count": len(regressions),
+        "stock_so_enforced": bool(rows[-1]["cam_used_stock_so_enforced"]),
+        "checks_passed": int(latest_step["checks_passed"]),
+        "checks_failed": int(latest_step["checks_failed"]),
+        "safety_breaches": safety_breaches,
+        "regressions": regressions,
+        "blocking_reasons": regressions,
+        "improvements": list(net_diff["improvements"]),
+        "rows": rows,
+        "steps": steps,
+        "series": series,
+        "targeted_noise_trend": {
+            "prefixes": list(_TARGETED_NOISE_PREFIXES),
+            "by_prefix": noise_matrix,
+            "totals": noise_totals,
+            "first_total": noise_first,
+            "latest_total": noise_last,
+            "total_delta": noise_last - noise_first,
+            "total_reduction_pct": noise_red_pct,
+        },
+        "net_diff_summary": {
+            "base_label": net_diff["base_label"],
+            "cand_label": net_diff["cand_label"],
+            "verdict": net_diff["verdict"],
+            "trend_outcome": net_diff["trend_outcome"],
+            "strict_p1_blockers_diff": net_diff["strict_p1_blockers_diff"],
+            "improvements": net_diff["improvements"],
+        },
+    }
+
+
+def _fmt_trend_val(val: Any, unit: str = "") -> str:
+    if val is None:
+        return "-"
+    if isinstance(val, bool):
+        return "True" if val else "False"
+    if isinstance(val, float):
+        return f"{val:.1f}{unit}"
+    return f"{val}{unit}"
+
+
+def render_wave_trend_markdown(
+    trend: Dict[str, Any],
+    title: Optional[str] = None,
+) -> str:
+    """Render concise pure-LF GFM Markdown multi-wave chronological evolution report."""
+    labels = list(trend.get("wave_labels") or [])
+    chain = " -> ".join(labels)
+    hdr = title or f"NX789J Multi-Wave Real-Silicon Evolution Trend ({chain})"
+    rows = list(trend.get("rows") or [])
+
+    lines = [
+        f"# {hdr}",
+        (
+            f"- **Verdict**: **{trend.get('verdict')}** (`{trend.get('trend_outcome')}`) | "
+            f"**Schema**: `{trend.get('schema', WAVE_TREND_SCHEMA)}` | "
+            f"**Waves**: `{trend.get('wave_count', len(rows))}` (`{chain}`) | "
+            f"**Read-Only**: `{trend.get('readonly', True)}` | **Zero-PII**: `{trend.get('zero_pii_ok', True)}` | "
+            f"**USED_STOCK_SO**: `{trend.get('stock_so_enforced')}`"
+        ),
+    ]
+    if trend.get("safety_breaches"):
+        lines.append(f"- **Latest Safety Breaches**: `{', '.join(trend['safety_breaches'])}`")
+    if trend.get("regressions"):
+        lines.append(f"- **Latest Blocking Regressions**: `{', '.join(trend['regressions'])}`")
+
+    # 1. Chronological KPI Overview Matrix
+    lines.extend([
+        "",
+        "## Multi-Wave Real-Silicon KPI Overview",
+        "| Metric | " + " | ".join(labels) + " | Net Delta | Target |",
+        "| --- | " + " | ".join("---:" for _ in labels) + " | ---: | --- |",
+    ])
+    for key, lbl, unit, target in _TREND_TABLE_METRICS:
+        vals = [r.get(key) for r in rows]
+        if all(v is None for v in vals):
+            continue
+        cells = [f"`{_fmt_trend_val(v, unit)}`" for v in vals]
+        non_null_num = [v for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if len(non_null_num) >= 2:
+            d = non_null_num[-1] - non_null_num[0]
+            ds = f"{d:+.1f}{unit}" if isinstance(d, float) else f"{d:+d}{unit}"
+            p = _pct_delta(float(non_null_num[0]), float(non_null_num[-1]))
+            net_s = f"`{ds} ({p:+.1f}%)`" if p is not None else f"`{ds}`"
+        elif len([v for v in vals if v is not None]) >= 2 and vals[0] != vals[-1]:
+            net_s = f"`{vals[0]} -> {vals[-1]}`"
+        else:
+            net_s = "`-`"
+        lines.append(f"| {lbl} | " + " | ".join(cells) + f" | {net_s} | {target} |")
+
+    # 2. Targeted 5-Subsystem COM6 Noise Evolution
+    tnt = trend.get("targeted_noise_trend") or {}
+    by_p = tnt.get("by_prefix") or {}
+    if by_p:
+        lines.extend([
+            "",
+            f"## Targeted 5-Subsystem COM6 Noise Evolution (`{tnt.get('first_total', 0)} -> {tnt.get('latest_total', 0)}` lines, `{float(tnt.get('total_reduction_pct', 0.0)):+.1f}%` reduction)",
+            "| Target Prefix | " + " | ".join(labels) + " | Net Delta | Reduction |",
+            "| --- | " + " | ".join("---:" for _ in labels) + " | ---: | ---: |",
+        ])
+        for pfx in tnt.get("prefixes") or _TARGETED_NOISE_PREFIXES:
+            pvals = list(by_p.get(pfx) or [])
+            if not pvals:
+                continue
+            b0, bl = pvals[0], pvals[-1]
+            red = round(100.0 * (b0 - bl) / float(b0), 1) if b0 > 0 else (0.0 if bl == 0 else -100.0)
+            lines.append(f"| `{pfx}` | " + " | ".join(str(v) for v in pvals) + f" | {bl - b0:+d} | {red:+.1f}% |")
+        tots = list(tnt.get("totals") or [])
+        if tots:
+            lines.append(
+                "| **TOTAL (5 targets)** | "
+                + " | ".join(f"**{v}**" for v in tots)
+                + f" | **{int(tnt.get('total_delta', 0)):+d}** | **{float(tnt.get('total_reduction_pct', 0.0)):+.1f}%** |"
+            )
+
+    # 3. Consecutive Wave-to-Wave Transition Audit
+    steps = list(trend.get("steps") or [])
+    if steps:
+        lines.extend([
+            "",
+            "## Step-by-Step Transition Audit",
+            "| Step | Transition | Verdict | Checks (P/F) | Strict-P1 Resolved | Key Notes |",
+            "| ---: | --- | :---: | :---: | --- | --- |",
+        ])
+        for st in steps:
+            res_s = ", ".join(st.get("strict_p1_resolved") or []) or "none"
+            notes = st.get("blocking_reasons")[:2] if st.get("blocking_reasons") else (st.get("improvements")[:3] or ["unchanged"])
+            lines.append(
+                f"| {st['step_index']} | `{st['base_label']} -> {st['cand_label']}` | **{st['verdict']}** "
+                f"| {st['checks_passed']}/{st['checks_failed']} | `{res_s}` | {'; '.join(notes)} |"
+            )
+
+    return "\n".join(lines) + "\n"
+
+
+def _render_single_trend_panel_svg(
+    labels: Sequence[str],
+    spec: Dict[str, Any],
+) -> str:
+    """Render one zero-dependency pure inline SVG line/dot trend chart panel."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    w, h = 540, 196
+    pl, pr, pt, pb = 58, 24, 34, 34
+    cw = w - pl - pr
+    ch = h - pt - pb
+
+    vals = list(spec.get("values") or [])
+    unit = str(spec.get("unit") or "")
+    thr = spec.get("threshold")
+    stroke = str(spec.get("color") or "#38bdf8")
+
+    num_pts = [(i, float(v)) for i, v in enumerate(vals) if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    n = max(len(labels), 2)
+
+    all_y = [p[1] for p in num_pts]
+    if thr is not None and isinstance(thr, (int, float)):
+        all_y.append(float(thr))
+    ymin = 0.0
+    ymax = max(all_y) * 1.15 if all_y and max(all_y) > 0 else 10.0
+
+    def _x(idx: int) -> float:
+        return pl + (cw * 0.5 if len(labels) <= 1 else cw * float(idx) / float(n - 1))
+
+    def _y(val: float) -> float:
+        frac = max(0.0, min(1.0, (val - ymin) / max(ymax - ymin, 1e-6)))
+        return pt + ch * (1.0 - frac)
+
+    parts: List[str] = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" role="img" aria-label="{esc(spec.get("label", "Trend"))}">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" rx="8" fill="#0f172a" stroke="#1e293b"/>',
+        f'<text x="14" y="20" fill="#f8fafc" font-size="12" font-weight="700">{esc(spec.get("label", ""))}</text>',
+        f'<text x="{w - 14}" y="20" text-anchor="end" fill="#94a3b8" font-size="10.5">Target: {esc(spec.get("target", "-"))}</text>',
+    ]
+
+    # Horizontal gridlines (0%, 50%, 100%)
+    for gfrac in (0.0, 0.5, 1.0):
+        gv = ymin + (ymax - ymin) * gfrac
+        gy = _y(gv)
+        parts.append(f'<line x1="{pl}" y1="{gy:.1f}" x2="{w - pr}" y2="{gy:.1f}" stroke="#1e293b" stroke-width="1"/>')
+        lbl_g = f"{gv:.0f}" if ymax >= 20 else f"{gv:.1f}"
+        parts.append(f'<text x="{pl - 6}" y="{gy + 3.5:.1f}" text-anchor="end" fill="#64748b" font-size="9.5">{esc(lbl_g)}</text>')
+
+    # Optional target threshold dashed line
+    if thr is not None and isinstance(thr, (int, float)) and float(thr) > 0.0:
+        ty = _y(float(thr))
+        parts.append(f'<line x1="{pl}" y1="{ty:.1f}" x2="{w - pr}" y2="{ty:.1f}" stroke="#ef4444" stroke-width="1.2" stroke-dasharray="4 3"/>')
+        parts.append(f'<text x="{w - pr - 2}" y="{ty - 3.5:.1f}" text-anchor="end" fill="#fca5a5" font-size="9">limit {thr:g}{esc(unit)}</text>')
+
+    # X-axis wave labels
+    for i, lb in enumerate(labels):
+        xx = _x(i)
+        parts.append(f'<text x="{xx:.1f}" y="{h - 11}" text-anchor="middle" fill="#94a3b8" font-size="10">{esc(lb)}</text>')
+
+    if len(num_pts) >= 2:
+        pts_str = " ".join(f"{_x(i):.1f},{_y(v):.1f}" for i, v in num_pts)
+        poly_str = f"{_x(num_pts[0][0]):.1f},{_y(ymin):.1f} " + pts_str + f" {_x(num_pts[-1][0]):.1f},{_y(ymin):.1f}"
+        parts.append(f'<polygon points="{poly_str}" fill="{stroke}" fill-opacity="0.12"/>')
+        parts.append(f'<polyline points="{pts_str}" fill="none" stroke="{stroke}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>')
+
+    for i, v in num_pts:
+        cx, cy = _x(i), _y(v)
+        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="4.2" fill="{stroke}" stroke="#0f172a" stroke-width="1.6"/>')
+        vtxt = f"{v:g}{unit}"
+        parts.append(f'<text x="{cx:.1f}" y="{max(pt + 10, cy - 8):.1f}" text-anchor="middle" fill="#f8fafc" font-size="10" font-weight="600">{esc(vtxt)}</text>')
+
+    if not num_pts:
+        parts.append(f'<text x="{w / 2:.1f}" y="{h / 2:.1f}" text-anchor="middle" fill="#64748b" font-size="11">No data recorded across waves</text>')
+
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _render_trend_noise_bars_svg(trend: Dict[str, Any]) -> str:
+    """Render zero-CDN pure inline SVG grouped bar chart for the 5 targeted COM6 noise prefixes."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    tnt = trend.get("targeted_noise_trend") or {}
+    by_p = tnt.get("by_prefix") or {}
+    pfxs = list(tnt.get("prefixes") or _TARGETED_NOISE_PREFIXES)
+    labels = list(trend.get("wave_labels") or [])
+    if not pfxs or not labels:
+        return ""
+
+    palette = ("#64748b", "#38bdf8", "#a78bfa", "#22c55e", "#f59e0b", "#ec4899")
+    nw = len(labels)
+    max_v = max([1] + [int(v) for p in pfxs for v in (by_p.get(p) or [])])
+
+    w = 1100
+    bar_h = 10
+    row_gap = 12
+    row_h = nw * (bar_h + 2) + row_gap
+    top_pad = 36
+    h = top_pad + len(pfxs) * row_h + 18
+    x0 = 148
+    bar_max_w = 840
+
+    parts: List[str] = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" role="img" aria-label="Targeted 5-Subsystem COM6 Noise Bars">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" rx="8" fill="#0f172a" stroke="#1e293b"/>',
+        '<text x="14" y="22" fill="#f8fafc" font-size="12" font-weight="700">Targeted 5-Subsystem COM6 Noise Bars (lines per wave)</text>',
+    ]
+    # Legend
+    lx = 390
+    for wi, wl in enumerate(labels):
+        col = palette[wi % len(palette)]
+        parts.append(f'<rect x="{lx}" y="12" width="10" height="10" rx="2" fill="{col}"/>')
+        parts.append(f'<text x="{lx + 14}" y="21" fill="#cbd5e1" font-size="10.5">{esc(wl)}</text>')
+        lx += max(96, len(wl) * 7 + 28)
+
+    y = top_pad
+    for pfx in pfxs:
+        pvals = list(by_p.get(pfx) or [0] * nw)
+        mid_y = y + (nw * (bar_h + 2)) * 0.5 + 3
+        parts.append(f'<text x="14" y="{mid_y:.1f}" fill="#e2e8f0" font-size="11.5" font-weight="600">{esc(pfx)}</text>')
+        for wi, pv in enumerate(pvals):
+            col = palette[wi % len(palette)]
+            bw = int(round(bar_max_w * float(pv) / float(max_v))) if pv > 0 else 2
+            by = y + wi * (bar_h + 2)
+            parts.append(f'<rect x="{x0}" y="{by}" width="{bw}" height="{bar_h}" rx="2" fill="{col}"/>')
+            parts.append(f'<text x="{x0 + bw + 6}" y="{by + 8.5:.1f}" fill="#cbd5e1" font-size="9.5">{int(pv)}</text>')
+        y += row_h
+
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def render_wave_trend_html(
+    trend: Dict[str, Any],
+    title: Optional[str] = None,
+) -> str:
+    """Render self-contained zero-CDN XSS-safe HTML5 multi-wave evolution report (pure LF, inline SVG)."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    labels = list(trend.get("wave_labels") or [])
+    chain = " -> ".join(labels)
+    hdr = title or f"NX789J Multi-Wave Real-Silicon Evolution Trend ({chain})"
+    ok = bool(trend.get("overall_pass"))
+    ver = str(trend.get("verdict") or "FAIL")
+    rows = list(trend.get("rows") or [])
+    series = trend.get("series") or {}
+    tnt = trend.get("targeted_noise_trend") or {}
+
+    svg_panels = [
+        f"<div class='svg-cell'>{_render_single_trend_panel_svg(labels, series[k])}</div>"
+        for k, *_ in _TREND_SERIES_SPECS
+        if k in series
+    ]
+    noise_bars_svg = _render_trend_noise_bars_svg(trend)
+
+    # Overview matrix HTML rows
+    hdr_cols = "".join(f"<th>{esc(lb)}</th>" for lb in labels)
+    m_rows: List[str] = []
+    for key, lbl, unit, target in _TREND_TABLE_METRICS:
+        vals = [r.get(key) for r in rows]
+        if all(v is None for v in vals):
+            continue
+        cells = "".join(f"<td><code>{esc(_fmt_trend_val(v, unit))}</code></td>" for v in vals)
+        non_null_num = [v for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if len(non_null_num) >= 2:
+            d = non_null_num[-1] - non_null_num[0]
+            ds = f"{d:+.1f}{unit}" if isinstance(d, float) else f"{d:+d}{unit}"
+            p = _pct_delta(float(non_null_num[0]), float(non_null_num[-1]))
+            net_s = f"{ds} ({p:+.1f}%)" if p is not None else ds
+        elif len([v for v in vals if v is not None]) >= 2 and vals[0] != vals[-1]:
+            net_s = f"{vals[0]} -> {vals[-1]}"
+        else:
+            net_s = "-"
+        m_rows.append(f"<tr><td><b>{esc(lbl)}</b></td>{cells}<td><code>{esc(net_s)}</code></td><td>{esc(target)}</td></tr>")
+
+    # Step audit rows
+    st_rows: List[str] = []
+    for st in trend.get("steps") or []:
+        pcls = "pill-ok" if st.get("overall_pass") else "pill-fail"
+        notes = st.get("blocking_reasons")[:2] if st.get("blocking_reasons") else (st.get("improvements")[:3] or ["unchanged"])
+        st_rows.append(
+            f"<tr><td>{int(st['step_index'])}</td><td><code>{esc(st['base_label'])} &rarr; {esc(st['cand_label'])}</code></td>"
+            f"<td><span class='pill {pcls}'>{esc(st['verdict'])}</span></td>"
+            f"<td>{int(st['checks_passed'])} / {int(st['checks_failed'])}</td>"
+            f"<td>{esc('; '.join(notes))}</td></tr>"
+        )
+
+    css = (
+        "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.45;}"
+        ".wrap{max-width:1200px;margin:0 auto;}header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px;}"
+        "h1{margin:0;font-size:1.45rem;color:#f8fafc;}h2{margin:0 0 10px 0;font-size:1.02rem;color:#38bdf8;}"
+        ".badge-pass{background:#14532d;color:#86efac;border:1px solid #22c55e;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".badge-fail{background:#7f1d1d;color:#fecaca;border:1px solid #ef4444;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;margin-bottom:14px;}"
+        ".svg-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(440px,1fr));gap:12px;}"
+        ".svg-cell{min-width:0;}"
+        "table{width:100%;border-collapse:collapse;font-size:0.84rem;}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #334155;}"
+        "th{color:#94a3b8;background:#162033;}code{background:#0f172a;padding:1px 5px;border-radius:4px;font-family:ui-monospace,Consolas,monospace;font-size:0.82em;color:#cbd5e1;}"
+        ".pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:0.74rem;font-weight:700;}"
+        ".pill-ok{background:#14532d;color:#86efac;}.pill-fail{background:#7f1d1d;color:#fecaca;}"
+        "footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:18px;}"
+    )
+    return (
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
+        f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(hdr)}</title>\n"
+        f"<style>{css}</style>\n</head>\n<body><div class=\"wrap\">\n"
+        f"<header><div><h1>{esc(hdr)}</h1><div>Schema: <code>{WAVE_TREND_SCHEMA}</code> | "
+        f"Waves: <code>{int(trend.get('wave_count', len(rows)))}</code> | "
+        f"Targeted 5-Sub Noise: <code>{int(tnt.get('first_total', 0))} &rarr; {int(tnt.get('latest_total', 0))}</code> "
+        f"(<code>{float(tnt.get('total_reduction_pct', 0.0)):+.1f}%</code>)</div></div>"
+        f"<div class=\"{'badge-pass' if ok else 'badge-fail'}\">{esc(ver)} ({esc(trend.get('trend_outcome', '-'))})</div></header>\n"
+        f"<section class=\"card\"><h2>Multi-Wave KPI Trend Curves (Pure Inline SVG)</h2><div class=\"svg-grid\">{''.join(svg_panels)}</div></section>\n"
+        f"<section class=\"card\"><h2>Targeted 5-Subsystem COM6 Noise Bar Comparison</h2>{noise_bars_svg}</section>\n"
+        f"<section class=\"card\"><h2>Multi-Wave Real-Silicon KPI Overview</h2><table><thead><tr><th>Metric</th>{hdr_cols}<th>Net Delta</th><th>Target</th></tr></thead>"
+        "<tbody>" + "\n".join(m_rows) + "</tbody></table></section>\n"
+        f"<section class=\"card\"><h2>Step-by-Step Transition Audit</h2><table><thead><tr><th>#</th><th>Transition</th><th>Verdict</th><th>Checks (P/F)</th><th>Key Notes</th></tr></thead>"
+        "<tbody>" + "\n".join(st_rows) + "</tbody></table></section>\n"
+        "<footer>Generated offline by scripts/cam_eval/wave_compare_live.py --wave-dirs (zero external assets).</footer>\n"
+        "</div></body>\n</html>\n"
+    )
+
+
+def _make_offline_4wave_trend_fixtures() -> List[Tuple[str, Dict[str, Any], str]]:
+    """Sanitized 4-wave real-silicon progression: v58-wave17 -> v58-wave17b -> v58-wave18 -> v58-wave19."""
+    w17b_acc, w17b_c6, w18_acc, w18_c6 = _make_offline_w17b_vs_w18_fixtures()
+
+    # Wave 17: slightly noisier & higher thermal/RSS baseline before wave17b
+    w17_acc = dict(
+        w17b_acc,
+        trial="t155-full-platform-v58-wave17",
+        git_commit="a1111112222333344445555",
+        boot_to_com7_s=64.0,
+        sysctls=dict(
+            w17b_acc["sysctls"],
+            **{
+                "hw.nx789j_wifi_stats": w17b_acc["sysctls"]["hw.nx789j_wifi_stats"].replace("hp_peak_kib=63785", "hp_peak_kib=65100"),
+                "hw.nx789j_cpu_stats": w17b_acc["sysctls"]["hw.nx789j_cpu_stats"].replace("cl5_den=1096", "cl5_den=1420"),
+            },
+        ),
+    )
+    w17_c6 = w17b_c6.replace("hottest 85.3 C", "hottest 86.4 C") + ("adsp: ping\n" * 20) + ("apple80211: configd gets 12/1\n" * 15)
+
+    # Wave 19: further converged target (cl5_den -> 40, temp -> 71.2 C, haptic_dropped -> 0, noise further cut)
+    w19_acc = dict(
+        w18_acc,
+        trial="t155-full-platform-v58-wave19",
+        git_commit="60d9862abcdef1234567890",
+        boot_to_com7_s=51.8,
+        sysctls=dict(
+            w18_acc["sysctls"],
+            **{
+                "hw.nx789j_wifi_stats": w18_acc["sysctls"]["hw.nx789j_wifi_stats"].replace("hp_peak_kib=41372", "hp_peak_kib=39800"),
+                "hw.nx789j_cpu_stats": w18_acc["sysctls"]["hw.nx789j_cpu_stats"].replace("cl5_den=195", "cl5_den=40"),
+                "hw.nx789j_usb_ncm_stats": "rx_pkt=620 tx_pkt=210 rx_drop=0 rx_err=0 tx_zc=208 rx_zc=612",
+            },
+        ),
+    )
+    w19_c6 = (
+        c6f._make_offline_healthy_com6_log()
+        + "dcpu: governor: cpu 2400000 kHz (level 10/13, busiest 90%) prime 2476800 kHz (level 8/11, busiest 85%); GPU 342 MHz; hottest 71.2 C (sensor 104), the GPU's 47 C\n"
+        + ("adsp: summary\n" * 5)
+        + ("dgpu: slumber ok\n" * 2)
+        + ("MiniIOSurface: ready\n" * 2)
+        + ("apple80211: state change\n" * 2)
+        + ("periph-bt: compact summary\n" * 1)
+    )
+    return [
+        ("v58-wave17", w17_acc, w17_c6),
+        ("v58-wave17b", w17b_acc, w17b_c6),
+        ("v58-wave18", w18_acc, w18_c6),
+        ("v58-wave19", w19_acc, w19_c6),
+    ]
+
+
+def run_offline_wave_trend_suite() -> Dict[str, Any]:
+    """Deterministic CI suite for multi-wave trend engine (`nx789j.wave.trend.v1`): 4-wave PASS + 6 fail-closed guards."""
+    raw_waves = _make_offline_4wave_trend_fixtures()
+    ms = [extract_wave_metrics(acc, c6, label=lbl, source=f"{lbl}.log") for lbl, acc, c6 in raw_waves]
+    tr = build_wave_trend(ms)
+    md = render_wave_trend_markdown(tr)
+    ht = render_wave_trend_html(tr, title="Wave 46 Trend <script>tr()</script>")
+
+    sc_checks = {
+        "verdict_pass_4waves": tr["verdict"] == "PASS" and tr["overall_pass"] is True and tr["wave_count"] == 4,
+        "labels_ordered": tr["wave_labels"] == ["v58-wave17", "v58-wave17b", "v58-wave18", "v58-wave19"],
+        "steps_count_3": len(tr["steps"]) == 3 and tr["steps"][-1]["overall_pass"] is True,
+        "wifi_thermal_cl5_monotonic_drop": (
+            tr["series"]["wifi_hp_peak_kib"]["first"] == 65100
+            and tr["series"]["wifi_hp_peak_kib"]["latest"] == 39800
+            and tr["series"]["cold_boot_max_temp_c"]["latest"] == 71.2
+            and tr["series"]["cl5_den"]["latest"] == 40
+        ),
+        "gpu_bw_pd_haptic_eff_converged": (
+            tr["rows"][-1]["gpu_slumber_bus_kbps"] == 0
+            and tr["rows"][-1]["usb_pd_temp_valid"] is True
+            and tr["rows"][-1]["haptic_dropped"] == 0
+            and tr["rows"][-1]["eff_state"] == "ok"
+        ),
+        "targeted_noise_cut_over_90pct": tr["targeted_noise_trend"]["total_reduction_pct"] >= 90.0,
+        "svg_and_html_xss_zero_cdn_zero_pii_lf": (
+            ht.startswith("<!DOCTYPE html>")
+            and "<svg " in ht and "<polyline " in ht and "<rect " in ht
+            and "\r" not in ht and "\r" not in md
+            and "<script>tr()</script>" not in ht
+            and "&lt;script&gt;tr()&lt;/script&gt;" in ht
+            and "http://" not in ht.lower() and "https://" not in ht.lower()
+            and "0000052445730001" not in json.dumps(tr)
+            and "Multi-Wave Real-Silicon KPI Overview" in md
+        ),
+    }
+    sp = sum(1 for v in sc_checks.values() if v)
+    sf = len(sc_checks) - sp
+    scenarios = {
+        "4wave-v58-wave17-to-wave19-evolution": {"verdict": "PASS" if sf == 0 else "FAIL", "checks_passed": sp, "checks_failed": sf},
+    }
+
+    w19_lbl, w19_acc, w19_c6 = raw_waves[-1]
+    neg_defs: List[Tuple[str, Dict[str, Any], str]] = [
+        ("neg_trend_latest_panic_p0", w19_acc, w19_c6 + "panic(cpu 0 caller 0xfffffff007001122): test @mtx.c:184\n"),
+        ("neg_trend_latest_stock_so_zero", w19_acc, w19_c6.replace("stock_so=1 ocl=0", "stock_so=0 ocl=1").replace("flags=0x68", "flags=0x70")),
+        ("neg_trend_latest_rss_over_368mb", dict(w19_acc, checks=dict(w19_acc["checks"], camera_stock_so_ois=dict(w19_acc["checks"]["camera_stock_so_ois"], cam3ad_peak_rss_mb=405.0))), w19_c6),
+        ("neg_trend_latest_gpu_slumber_bw_leak", dict(w19_acc, sysctls=dict(w19_acc["sysctls"], **{"hw.nx789j_gpu_stats": "slumber=1 idle_bw=1 bus=2 bus_kbps=2136718 slumber_bus_kbps=2136718"})), w19_c6),
+        ("neg_trend_latest_pd_sentinel_and_pmic_wr", dict(w19_acc, sysctls=dict(w19_acc["sysctls"], **{"hw.nx789j_usb_pd_stats": "online=1 temp_dc=-2730 pmic_wr=1"})), w19_c6),
+        (
+            "neg_trend_latest_wifi_peak_and_temp_regression",
+            dict(w19_acc, sysctls=dict(w19_acc["sysctls"], **{"hw.nx789j_wifi_stats": w19_acc["sysctls"]["hw.nx789j_wifi_stats"].replace("hp_peak_kib=39800", "hp_peak_kib=72000")})),
+            w19_c6.replace("hottest 71.2 C", "hottest 89.5 C"),
+        ),
+    ]
+    neg_guards: Dict[str, str] = {}
+    tp, tf = sp, sf
+    all_ok = (sf == 0)
+    for gname, g_acc, g_c6 in neg_defs:
+        mg = extract_wave_metrics(g_acc, g_c6, label=gname, source=gname)
+        tg = build_wave_trend(ms[:-1] + [mg])
+        caught = (not tg["overall_pass"]) and tg["has_regression"] is True
+        neg_guards[gname] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            tp += 1
+        else:
+            tf += 1
+            all_ok = False
+
+    return {
+        "schema": WAVE_TREND_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "mode": "offline-fixture-wave-trend-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "has_regression": not all_ok,
+        "wave_count": 4,
+        "regression_count": 0 if all_ok else 1,
+        "stock_so_enforced": True,
+        "checks_passed": tp,
+        "checks_failed": tf,
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="NX789J read-only cross-wave real-silicon regression & serial noise comparator"
     )
-    ap.add_argument("--offline-fixture", choices=("all",), help="Run deterministic offline cross-wave comparison CI suite")
+    ap.add_argument("--offline-fixture", choices=("all", "trend-all"), help="Run deterministic offline cross-wave comparison (all) or multi-wave trend (trend-all) CI suite")
+    ap.add_argument("--wave-dirs", nargs="+", metavar="[LABEL=]DIR", help="Chronological real-silicon wave directories (>=2) for multi-wave trend & pure inline SVG charts")
     ap.add_argument("--base-dir", type=pathlib.Path, help="Baseline real-silicon trial directory (auto-discovers *accept*.json & com6_*.log)")
     ap.add_argument("--cand-dir", type=pathlib.Path, help="Candidate real-silicon trial directory")
     ap.add_argument("--base-accept", type=pathlib.Path, help="Baseline accept JSON path")
@@ -1467,14 +2174,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 on FAIL / REGRESSED")
     args = ap.parse_args(argv)
 
-    if args.offline_fixture == "all":
-        rep = run_offline_wave_compare_suite()
+    if args.offline_fixture in ("all", "trend-all"):
+        rep = run_offline_wave_trend_suite() if args.offline_fixture == "trend-all" else run_offline_wave_compare_suite()
         jtxt = json.dumps(rep, indent=2, ensure_ascii=False) + "\n"
         if args.json_out:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_text(jtxt, encoding="utf-8", newline="\n")
         print(jtxt.rstrip())
         return 0 if rep["overall_pass"] else 2
+
+    if args.wave_dirs:
+        if len(args.wave_dirs) < 2:
+            ap.error("--wave-dirs requires at least 2 chronological trial directories")
+        wave_ms: List[Dict[str, Any]] = []
+        for spec in args.wave_dirs:
+            ov_lbl, wdir = _parse_labeled_wave_dir(spec)
+            acc_p, c6_p, auto_lbl = _discover_wave_files(wdir)
+            if not (acc_p or c6_p):
+                ap.error(f"No *accept*.json or com6_*.log found in wave directory: {wdir}")
+            acc_o = json.loads(acc_p.read_text(encoding="utf-8", errors="replace")) if (acc_p and acc_p.is_file()) else None
+            c6_t = c6_p.read_text(encoding="utf-8", errors="replace") if (c6_p and c6_p.is_file()) else ""
+            wave_ms.append(extract_wave_metrics(acc_o, c6_t, label=ov_lbl or auto_lbl, source=(c6_p.name if c6_p else auto_lbl)))
+        trend = build_wave_trend(wave_ms)
+        jtxt = json.dumps(trend, indent=2, ensure_ascii=False) + "\n"
+        mtxt = render_wave_trend_markdown(trend, title=args.title)
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(jtxt, encoding="utf-8", newline="\n")
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(mtxt, encoding="utf-8", newline="\n")
+        if args.html_out:
+            args.html_out.parent.mkdir(parents=True, exist_ok=True)
+            args.html_out.write_text(render_wave_trend_html(trend, title=args.title), encoding="utf-8", newline="\n")
+        print(jtxt.rstrip() if args.json else mtxt.rstrip())
+        if args.fail_on_regression and not trend["overall_pass"]:
+            return 2
+        return 0
 
     b_acc_p, b_c6_p, b_lbl = args.base_accept, args.base_com6, args.base_label
     c_acc_p, c_c6_p, c_lbl = args.cand_accept, args.cand_com6, args.cand_label
@@ -1490,7 +2226,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         c_lbl = c_lbl or dl
 
     if not (b_acc_p or b_c6_p) or not (c_acc_p or c_c6_p):
-        ap.error("Specify --offline-fixture all, or --base-dir/--cand-dir, or --base-accept/--base-com6 and --cand-accept/--cand-com6")
+        ap.error("Specify --offline-fixture {all,trend-all}, --wave-dirs DIR1 DIR2 ..., --base-dir/--cand-dir, or --base-accept/--base-com6 and --cand-accept/--cand-com6")
 
     b_acc = json.loads(b_acc_p.read_text(encoding="utf-8", errors="replace")) if (b_acc_p and b_acc_p.is_file()) else None
     c_acc = json.loads(c_acc_p.read_text(encoding="utf-8", errors="replace")) if (c_acc_p and c_acc_p.is_file()) else None

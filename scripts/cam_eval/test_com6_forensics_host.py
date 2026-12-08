@@ -1243,6 +1243,253 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
                 )
                 self.assertEqual(r_nr_bad.returncode, 2, r_nr_bad.stdout + r_nr_bad.stderr)
 
+    def test_22_wave46_fleet_dashboard_new_verifiers_iris_effaceable_quiesce(self) -> None:
+        repo_root = THIS_DIR.parents[1]
+
+        # 1) Offline CI discovery MUST include iris_video_e2e, effaceable, dualboot_quiesce & wave_compare:trend-all
+        ci_jobs = fd.discover_offline_ci_jobs(repo_root, include_diffs=True, include_bundles=True, include_trends=True)
+        ci_tags = {j["tag"]: j["args"] for j in ci_jobs}
+        if (repo_root / "scripts/kernel/verify_iris_video_e2e.py").is_file():
+            self.assertIn("scripts/kernel/verify_iris_video_e2e.py:all", ci_tags)
+            self.assertIn("--json", ci_tags["scripts/kernel/verify_iris_video_e2e.py:all"])
+        if (repo_root / "scripts/kernel/verify_passcode_effaceable_live.py").is_file():
+            self.assertIn("scripts/kernel/verify_passcode_effaceable_live.py:all", ci_tags)
+            self.assertIn("scripts/kernel/verify_passcode_effaceable_live.py:serial-all", ci_tags)
+        if (repo_root / "scripts/kernel/verify_dualboot_quiesce_live.py").is_file():
+            self.assertIn("scripts/kernel/verify_dualboot_quiesce_live.py:all", ci_tags)
+            self.assertIn("scripts/kernel/verify_dualboot_quiesce_live.py:serial-all", ci_tags)
+        self.assertIn("scripts/cam_eval/wave_compare_live.py:trend-all", ci_tags)
+
+        # 2) Live COM7 discovery MUST include verify_iris_video_e2e.py (strictly RO --live --com7 --json, zero --run-selftest)
+        live_jobs = {j["tag"]: j["args"] for j in fd.discover_live_com7_jobs(repo_root, "COM7")}
+        if (repo_root / "scripts/kernel/verify_iris_video_e2e.py").is_file():
+            self.assertIn("scripts/kernel/verify_iris_video_e2e.py:com7", live_jobs)
+            iris_args = live_jobs["scripts/kernel/verify_iris_video_e2e.py:com7"]
+            self.assertEqual(iris_args, ["--live", "--com7", "--json"])
+            with self.assertRaises(RuntimeError):
+                fd.assert_live_com7_args_readonly(
+                    repo_root / "scripts/kernel/verify_iris_video_e2e.py",
+                    ["--live", "--com7", "--run-selftest", "--json"],
+                )
+        if (repo_root / "scripts/kernel/verify_passcode_effaceable_live.py").is_file():
+            self.assertIn("scripts/kernel/verify_passcode_effaceable_live.py:com7", live_jobs)
+        if (repo_root / "scripts/kernel/verify_dualboot_quiesce_live.py").is_file():
+            self.assertIn("scripts/kernel/verify_dualboot_quiesce_live.py:com7", live_jobs)
+
+        # 3) normalize_subsystem_verdict ingests schema_version nx789j.iris.video_e2e.v1, dualboot_quiesce & effaceable cleanly
+        if (repo_root / "scripts/kernel/verify_iris_video_e2e.py").is_file():
+            ri = subprocess.run(
+                [sys.executable, str(repo_root / "scripts/kernel/verify_iris_video_e2e.py"), "--offline-fixture", "all", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(ri.returncode, 0, ri.stdout + ri.stderr)
+            ni = fd.normalize_subsystem_verdict(json.loads(ri.stdout), "iris_e2e.json")
+            self.assertIsNotNone(ni)
+            self.assertEqual(ni["key"], "iris_video_e2e")
+            self.assertEqual(ni["name"], "Iris VPU v3.5 Hardware Video E2E (HDR10/HLG/VT)")
+            self.assertEqual(ni["status"], "PASS")
+            self.assertEqual((ni["checks_passed"], ni["checks_failed"]), (9, 0))
+            self.assertIn("fixtures=9/9", ni["highlight"])
+
+        # Live Iris DMA leak / RPMh stuck MUST trigger fail-closed safety breaches in normalize_subsystem_verdict
+        iris_leak = {
+            "schema_version": "nx789j.iris.video_e2e.v1",
+            "mode": "live-com7",
+            "verdict": "PASS",
+            "passed": True,
+            "runs": [{
+                "name": "live-com7",
+                "passed": True,
+                "checks_passed": 4,
+                "checks_total": 4,
+                "diag_after": {"fw": 1, "active": 0, "dma_live": 2, "rpmh_active": 1},
+            }],
+        }
+        ni_bad = fd.normalize_subsystem_verdict(iris_leak, "iris_leak.json")
+        self.assertIsNotNone(ni_bad)
+        self.assertEqual(ni_bad["status"], "FAIL")
+        self.assertIn("IRIS_DMA_BUFFER_LEAK", ni_bad["safety_breaches"])
+        self.assertIn("IRIS_RPMH_VOTE_STUCK", ni_bad["safety_breaches"])
+
+        if (repo_root / "scripts/kernel/verify_dualboot_quiesce_live.py").is_file():
+            rq = subprocess.run(
+                [sys.executable, str(repo_root / "scripts/kernel/verify_dualboot_quiesce_live.py"), "--offline-fixture", "all", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rq.returncode, 0, rq.stdout + rq.stderr)
+            nq = fd.normalize_subsystem_verdict(json.loads(rq.stdout), "quiesce.json")
+            self.assertIsNotNone(nq)
+            self.assertEqual(nq["key"], "dualboot_quiesce")
+            self.assertEqual(nq["name"], "DualBoot Quiesce & Slot-B Integrity")
+            self.assertEqual(nq["criticality"], 0)
+            self.assertEqual(nq["status"], "PASS")
+            self.assertIn("boot_b_intact=True", nq["highlight"])
+
+        if (repo_root / "scripts/kernel/verify_passcode_effaceable_live.py").is_file():
+            re_p = subprocess.run(
+                [sys.executable, str(repo_root / "scripts/kernel/verify_passcode_effaceable_live.py"), "--offline-fixture", "all", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(re_p.returncode, 0, re_p.stdout + re_p.stderr)
+            ne = fd.normalize_subsystem_verdict(json.loads(re_p.stdout), "eff.json")
+            self.assertIsNotNone(ne)
+            self.assertEqual(ne["key"], "effaceable")
+            self.assertEqual(ne["status"], "PASS")
+            self.assertIn("neg_caught=", ne["highlight"])
+            self.assertIn("lun5=False", ne["highlight"])
+
+        # 4) fleet_dashboard --offline-fixture wave-trend-all & normalize_subsystem_trend interop
+        rt = subprocess.run(
+            [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--offline-fixture", "wave-trend-all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(rt.returncode, 0, rt.stdout + rt.stderr)
+        tr_fx = json.loads(rt.stdout)
+        nt = fd.normalize_subsystem_trend(tr_fx, "wave_trend.json")
+        self.assertIsNotNone(nt)
+        self.assertEqual(nt["verdict"], "PASS")
+        self.assertEqual(nt["wave_count"], 4)
+        self.assertEqual((nt["neg_guards_caught"], nt["neg_guards_total"]), (6, 6))
+
+    def test_23_wave46_wave_compare_multiwave_trend_cli_svg_and_fail_closed(self) -> None:
+        # 1) --offline-fixture trend-all PASS + 6/6 fail-closed negative guards
+        with tempfile.TemporaryDirectory(prefix="test_w46_tr_") as td:
+            tdp = pathlib.Path(td)
+            fx_j = tdp / "trend_fx.json"
+            r_fx = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_compare_live.py"),
+                    "--offline-fixture", "trend-all", "--json-out", str(fx_j),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_fx.returncode, 0, r_fx.stdout + r_fx.stderr)
+            fx_o = json.loads(r_fx.stdout)
+            self.assertEqual(fx_o["schema"], wcl.WAVE_TREND_SCHEMA)
+            self.assertEqual((fx_o["verdict"], fx_o["overall_pass"], fx_o["wave_count"]), ("PASS", True, 4))
+            self.assertEqual(len(fx_o["negative_guards"]), 6)
+            self.assertEqual(set(fx_o["negative_guards"].values()), {"CAUGHT"})
+            self.assertEqual(fx_j.read_bytes().count(b"\r"), 0)
+
+            # 2) --wave-dirs CLI with 4 chronological wave dirs (plus decoy shutdown & 0B log in wave18)
+            raw_waves = wcl._make_offline_4wave_trend_fixtures()
+            wdirs: list[pathlib.Path] = []
+            for lbl, acc, c6 in raw_waves:
+                wd = tdp / f"t155-full-platform-{lbl}"
+                wd.mkdir()
+                (wd / f"{lbl.replace('-', '_')}_accept.json").write_text(json.dumps(acc) + "\n", encoding="utf-8", newline="\n")
+                (wd / f"com6_{lbl.replace('-', '_')}_20261208.log").write_text(c6, encoding="utf-8", newline="\n")
+                if lbl == "v58-wave18":
+                    # Decoy shutdown log & 0-byte log must NEVER shadow the real boot COM6 log!
+                    (wd / "com6_v58_wave17b_shutdown_20261208.log").write_text("panic(cpu 0): decoy\n", encoding="utf-8", newline="\n")
+                    (wd / "com6_v58_wave18_empty.log").write_bytes(b"")
+                wdirs.append(wd)
+
+            j_out, m_out, h_out = tdp / "tr.json", tdp / "tr.md", tdp / "tr.html"
+            r_cli = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_compare_live.py"),
+                    "--wave-dirs", *(str(d) for d in wdirs),
+                    "--title", "Wave 46 <script>tr()</script>",
+                    "--json-out", str(j_out), "--md-out", str(m_out), "--html-out", str(h_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_cli.returncode, 0, r_cli.stdout + r_cli.stderr)
+            tr = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(tr["schema"], wcl.WAVE_TREND_SCHEMA)
+            self.assertEqual(tr["verdict"], "PASS")
+            self.assertEqual(tr["wave_labels"], ["v58-wave17", "v58-wave17b", "v58-wave18", "v58-wave19"])
+            self.assertEqual(len(tr["steps"]), 3)
+            self.assertGreaterEqual(tr["targeted_noise_trend"]["total_reduction_pct"], 90.0)
+
+            for fp in (j_out, m_out, h_out):
+                raw = fp.read_bytes()
+                self.assertEqual(raw.count(b"\r"), 0, f"CR found in {fp.name}")
+                self.assertNotIn(b"0000052445730001", raw)
+            md = m_out.read_text(encoding="utf-8")
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertIn("Multi-Wave Real-Silicon KPI Overview", md)
+            self.assertIn("Targeted 5-Subsystem COM6 Noise Evolution", md)
+            self.assertIn("Step-by-Step Transition Audit", md)
+            self.assertNotIn("<script", ht.lower())
+            self.assertIn("&lt;script&gt;tr()&lt;/script&gt;", ht)
+            self.assertNotIn("http://", ht.lower())
+            self.assertNotIn("https://", ht.lower())
+            self.assertIn("<svg ", ht)
+            self.assertIn("<polyline ", ht)
+            self.assertIn("<circle ", ht)
+            self.assertIn("<rect ", ht)
+
+            # 3) Fail-closed regression in latest wave dir MUST exit 2 under --fail-on-regression
+            bad_w19_dir = tdp / "t155-full-platform-v58-wave19bad"
+            bad_w19_dir.mkdir()
+            _, w19_acc, w19_c6 = raw_waves[-1]
+            bad_acc = dict(
+                w19_acc,
+                sysctls=dict(w19_acc["sysctls"], **{"hw.nx789j_gpu_stats": "slumber=1 idle_bw=1 bus=2 bus_kbps=2136718 slumber_bus_kbps=2136718"}),
+            )
+            (bad_w19_dir / "v58_wave19bad_accept.json").write_text(json.dumps(bad_acc) + "\n", encoding="utf-8", newline="\n")
+            (bad_w19_dir / "com6_v58_wave19bad.log").write_text(w19_c6, encoding="utf-8", newline="\n")
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_compare_live.py"),
+                    "--wave-dirs", str(wdirs[0]), str(wdirs[1]), str(wdirs[2]), str(bad_w19_dir),
+                    "--json", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+            tb = json.loads(r_bad.stdout)
+            self.assertFalse(tb["overall_pass"])
+            self.assertIn("GPU_SLUMBER_DDR_BW_LEAK", tb["safety_breaches"])
+
+    def test_24_wave46_real_silicon_3wave_trend_v58w17_w17b_w18_and_pure_lf(self) -> None:
+        perf_root = pathlib.Path(r"L:\hakios-artifacts\nx789j\perf")
+        real_dirs = [
+            perf_root / "t155-full-platform-v58-wave17",
+            perf_root / "t155-full-platform-v58-wave17b",
+            perf_root / "t155-full-platform-v58-wave18",
+        ]
+        if all(d.is_dir() for d in real_dirs):
+            with tempfile.TemporaryDirectory(prefix="test_w46_real3_") as td:
+                tdp = pathlib.Path(td)
+                j_out, m_out, h_out = tdp / "r3.json", tdp / "r3.md", tdp / "r3.html"
+                r = subprocess.run(
+                    [
+                        sys.executable, str(THIS_DIR / "wave_compare_live.py"),
+                        "--wave-dirs", *(str(d) for d in real_dirs),
+                        "--json-out", str(j_out), "--md-out", str(m_out), "--html-out", str(h_out),
+                        "--fail-on-regression",
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                tr = json.loads(j_out.read_text(encoding="utf-8"))
+                self.assertEqual(tr["verdict"], "PASS")
+                self.assertEqual(tr["wave_labels"], ["v58-wave17", "v58-wave17b", "v58-wave18"])
+                r17b, r18 = tr["rows"][1], tr["rows"][2]
+                self.assertEqual((r17b["cold_boot_max_temp_c"], r18["cold_boot_max_temp_c"]), (85.3, 72.6))
+                self.assertEqual((r17b["wifi_hp_peak_kib"], r18["wifi_hp_peak_kib"]), (63785, 46245))
+                self.assertEqual((r17b["cl5_den"], r18["cl5_den"]), (1096, 51))
+                self.assertEqual((r17b["gpu_slumber_bus_kbps"], r18["gpu_slumber_bus_kbps"]), (2136718, 0))
+                self.assertEqual((r17b["usb_pd_temp_dc"], r18["usb_pd_temp_dc"]), (-2730, 340))
+                self.assertEqual((r17b["eff_state"], r18["eff_state"]), ("unloaded", "ok"))
+                self.assertEqual((r17b["targeted_5_noise_lines"], r18["targeted_5_noise_lines"]), (906, 171))
+                for fp in (j_out, m_out, h_out):
+                    raw = fp.read_bytes()
+                    self.assertEqual(raw.count(b"\r"), 0, f"CR in {fp.name}")
+                    self.assertNotIn(b"0000052445730001", raw)
+                self.assertIn("<svg ", h_out.read_text(encoding="utf-8"))
+        else:
+            # Portable headless Linux/xiaoxin fallback (0 skips)
+            raw_waves = wcl._make_offline_4wave_trend_fixtures()
+            ms = [wcl.extract_wave_metrics(a, c, label=l) for l, a, c in raw_waves]
+            tr = wcl.build_wave_trend(ms)
+            self.assertEqual((tr["verdict"], tr["wave_count"]), ("PASS", 4))
+            self.assertIn("<svg ", wcl.render_wave_trend_html(tr))
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestCom6ForensicsAndM3UdcHost)

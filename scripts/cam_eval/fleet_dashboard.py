@@ -113,6 +113,7 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.btaudio_iris.verify.v1": ("btaudio_iris", "Bluetooth / Audio AEC / Iris VT", 0),
     "nx789j.btaudio_iris.series.v1": ("btaudio_iris_series", "BT / Audio / Iris Time-Series", 0),
     "nx789j.btaudio_iris.serial.v1": ("btaudio_iris_serial", "BT / Audio / Iris Serial Log", 0),
+    "nx789j.iris.video_e2e.v1": ("iris_video_e2e", "Iris VPU v3.5 Hardware Video E2E (HDR10/HLG/VT)", 1),
     "nx789j.usbnfc.verify.v1": ("usbnfc", "USB-C DRP / xHCI / NFC / Thermal Chg", 1),
     "nx789j.usbnfc.series.v1": ("usbnfc_series", "USB-C / NFC Time-Series", 1),
     "nx789j.usbnfc.serial.v1": ("usbnfc_serial", "USB-C / NFC COM6 Boot & Serial Log", 1),
@@ -124,6 +125,8 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.store.serial.v1": ("store_serial", "App Store COM6 & Install Serial Log", 1),
     "nx789j.dualboot.verify.v1": ("dualboot", "DualBoot v10 Slot-A Preflight", 0),
     "nx789j.dualboot.serial.v1": ("dualboot_serial", "DualBoot v10 COM6 Boot & Serial Log", 0),
+    "nx789j.dualboot_quiesce.verify.v1": ("dualboot_quiesce", "DualBoot Quiesce & Slot-B Integrity", 0),
+    "nx789j.dualboot_quiesce.serial.v1": ("dualboot_quiesce_serial", "DualBoot Quiesce COM6 Shutdown Log", 0),
 }
 
 SUBSYSTEM_DIFF_META: Dict[str, Tuple[str, str, int]] = {
@@ -242,7 +245,40 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
                 f"slot={ef.get('slot', '-')}, torn={ef.get('torn', 0)}, "
                 f"fb={ef.get('fb', 0)}, werr={ef.get('werr', 0)}"
             )
-        return f"mode={obj.get('mode', obj.get('profile', '-'))}"
+        ng = obj.get("negative_guards") if isinstance(obj.get("negative_guards"), dict) else {}
+        if ng:
+            nc = sum(1 for v in ng.values() if str(v).upper() == "CAUGHT")
+            return f"mode={obj.get('mode', obj.get('profile', 'all'))}, neg_caught={nc}/{len(ng)}, zero_pii={obj.get('zero_pii_ok', True)}, lun5={obj.get('lun5_touched', False)}"
+        return f"mode={obj.get('mode', obj.get('profile', '-'))}, zero_pii={obj.get('zero_pii_ok', True)}, lun5={obj.get('lun5_touched', False)}"
+    if schema == "nx789j.iris.video_e2e.v1":
+        if "fixtures_total" in obj and "fixtures_matched" in obj:
+            return (
+                f"mode={obj.get('mode', 'offline-fixture:all')}, "
+                f"fixtures={obj.get('fixtures_matched')}/{obj.get('fixtures_total')}, "
+                f"runs={len(obj.get('runs') or [])}"
+            )
+        runs = obj.get("runs") if isinstance(obj.get("runs"), list) and obj.get("runs") else [obj]
+        r0 = runs[0] if isinstance(runs[0], dict) else {}
+        da = r0.get("diag_after") or r0.get("diag_before") or {}
+        dlt = r0.get("deltas") or {}
+        return (
+            f"mode={obj.get('mode', 'single')}, fw={da.get('fw', '-')}, active={da.get('active', '-')}, "
+            f"dma_live={da.get('dma_live', '-')}, rpmh={da.get('rpmh_active', '-')}, "
+            f"enc/dec={dlt.get('enc_frames', 0)}/{dlt.get('dec_frames', 0)}"
+        )
+    if schema in ("nx789j.dualboot_quiesce.verify.v1", "nx789j.dualboot_quiesce.serial.v1"):
+        parts = [
+            f"mode={obj.get('mode', obj.get('profile', '-'))}",
+            f"boot_b_intact={obj.get('boot_b_intact', True)}",
+            f"lun5={obj.get('lun5_touched', False)}",
+        ]
+        if isinstance(obj.get("profiles"), dict):
+            parts.append(f"profiles={len(obj['profiles'])}")
+        if obj.get("quiesce_done") is not None:
+            parts.append(f"quiesce_done={obj.get('quiesce_done')}")
+        if obj.get("panic_count") is not None:
+            parts.append(f"panics={obj.get('panic_count')}")
+        return ", ".join(parts)
     if schema in ("nx789j.wifi.verify.v1", "nx789j.wifi.stats.verify.v1", "nx789j.wifi.series.v1", "nx789j.wifi.serial.v1"):
         if isinstance(obj.get("fixtures"), dict):
             fx_d = obj["fixtures"]
@@ -334,8 +370,8 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
 
 
 def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Optional[Dict[str, Any]]:
-    """Normalize any `nx789j.*.{verify,series}.v*` or DualBoot v10 offline JSON into a common row."""
-    schema = str(obj.get("schema") or "")
+    """Normalize any `nx789j.*.{verify,series,serial,video_e2e}.v*` or DualBoot v10 offline JSON into a common row."""
+    schema = str(obj.get("schema") or obj.get("schema_version") or "")
     # Adapt pre-v1 DualBoot v10 verify_v10_slot_a.py offline JSON seamlessly
     if not schema and isinstance(obj.get("safety_audit"), dict) and "ok" in obj:
         sa = obj["safety_audit"]
@@ -356,6 +392,7 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
             ".verify." in schema
             or ".series." in schema
             or ".serial." in schema
+            or ".video_e2e." in schema
             or ".parity5." in schema
             or ".golden_raw." in schema
             or ".forensics." in schema
@@ -390,6 +427,8 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
         raw_status = "PASS" if obj["overall_pass"] else "FAIL"
     elif not raw_status and "ok" in obj:
         raw_status = "PASS" if obj["ok"] else "FAIL"
+    elif not raw_status and "passed" in obj:
+        raw_status = "PASS" if obj["passed"] else "FAIL"
     if raw_status in ("OK", "PASS", "CLEAN"):
         status = "PASS"
     elif raw_status in ("WARN", "WARNING", "DEGRADED"):
@@ -398,7 +437,7 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
         status = "FAIL"
 
     failures: List[str] = []
-    for k in ("failures", "errors"):
+    for k in ("failures", "errors", "failure_reasons"):
         vals = obj.get(k)
         if isinstance(vals, list):
             failures.extend(str(x) for x in vals if x)
@@ -409,7 +448,16 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
                 continue
             ok = c.get("pass") if "pass" in c else c.get("ok", True)
             if not ok:
-                failures.append(f"{c.get('name', 'check')}: {c.get('detail', '')}")
+                failures.append(f"{c.get('name', c.get('id', 'check'))}: {c.get('detail', '')}")
+    # Unwrap live/single iris_video_e2e `runs[]` (not offline-fixture:all whose fault-* fixtures expect FAIL)
+    if schema == "nx789j.iris.video_e2e.v1" and not obj.get("fixtures_total") and isinstance(obj.get("runs"), list):
+        for r in obj["runs"]:
+            if not isinstance(r, dict):
+                continue
+            if not r.get("passed", True):
+                for fr in (r.get("failure_reasons") or []):
+                    if fr and str(fr) not in failures:
+                        failures.append(str(fr))
 
     warnings: List[str] = []
     if isinstance(obj.get("warnings"), list):
@@ -422,7 +470,17 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
     c_pass = obj.get("checks_passed")
     c_fail = obj.get("checks_failed")
     if c_pass is None or c_fail is None:
-        if isinstance(obj.get("checks"), list):
+        if "checks_passed" in obj and "checks_total" in obj:
+            c_pass = int(obj.get("checks_passed") or 0)
+            c_fail = max(0, int(obj.get("checks_total") or 0) - c_pass)
+        elif "fixtures_matched" in obj and "fixtures_total" in obj:
+            c_pass = int(obj.get("fixtures_matched") or 0)
+            c_fail = max(0, int(obj.get("fixtures_total") or 0) - c_pass)
+        elif schema == "nx789j.iris.video_e2e.v1" and isinstance(obj.get("runs"), list) and obj["runs"]:
+            c_pass = sum(int(r.get("checks_passed") or 0) for r in obj["runs"] if isinstance(r, dict))
+            c_tot = sum(int(r.get("checks_total") or 0) for r in obj["runs"] if isinstance(r, dict))
+            c_fail = max(0, c_tot - c_pass)
+        elif isinstance(obj.get("checks"), list):
             c_pass = sum(1 for c in obj["checks"] if (c.get("pass") if "pass" in c else c.get("ok", False)))
             c_fail = len(obj["checks"]) - c_pass
         elif isinstance(obj.get("results"), list) and "matched" in obj:
@@ -485,6 +543,17 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
             safety_breaches.append("WIFI_DMA_HEAP_OOM")
         if isinstance(wifi_blk.get("rddm"), int) and wifi_blk["rddm"] > 0:
             safety_breaches.append("WIFI_RDDM_CRASH")
+    if schema == "nx789j.iris.video_e2e.v1" and not obj.get("fixtures_total"):
+        iris_runs = obj.get("runs") if isinstance(obj.get("runs"), list) and obj.get("runs") else [obj]
+        for ir in iris_runs:
+            if not isinstance(ir, dict):
+                continue
+            da = ir.get("diag_after") or ir.get("diag_before") or {}
+            if isinstance(da, dict):
+                if isinstance(da.get("dma_live"), int) and da["dma_live"] > 0 and "IRIS_DMA_BUFFER_LEAK" not in safety_breaches:
+                    safety_breaches.append("IRIS_DMA_BUFFER_LEAK")
+                if isinstance(da.get("rpmh_active"), int) and da["rpmh_active"] > 0 and "IRIS_RPMH_VOTE_STUCK" not in safety_breaches:
+                    safety_breaches.append("IRIS_RPMH_VOTE_STUCK")
     inv_err = obj.get("prime_inventory_failed", obj.get("inventory_failed", 0))
     if isinstance(inv_err, int) and inv_err > 0:
         status = "FAIL"
@@ -1889,7 +1958,7 @@ def discover_offline_ci_jobs(
         rel_parts = set(p.relative_to(repo_root).parts[:-1])
         if rel_parts & skip_dirs or any(part.startswith("tmp_") for part in rel_parts):
             continue
-        if p.name.endswith("_live.py") or p.name == "verify_v10_slot_a.py":
+        if p.name.endswith("_live.py") or p.name.endswith("_e2e.py") or p.name == "verify_v10_slot_a.py":
             candidates.append(p)
     for extra_rel in ("scripts/cam_eval/com6_forensics.py", "scripts/cam_eval/wave_compare_live.py"):
         ep = repo_root / extra_rel
@@ -2119,7 +2188,7 @@ def run_all_offline_ci(
             results.append((tag, payload))
             meta.append({
                 "tag": tag,
-                "schema": payload.get("schema") or ("nx789j.dualboot.verify.v1" if "safety_audit" in payload else "unknown"),
+                "schema": payload.get("schema") or payload.get("schema_version") or ("nx789j.dualboot.verify.v1" if "safety_audit" in payload else "unknown"),
                 "elapsed_ms": payload.get("_ci_elapsed_ms", 0),
             })
     return results, meta
@@ -2133,6 +2202,7 @@ FORBIDDEN_LIVE_ARG_TOKENS = (
     "--reboot",
     "--reset",
     "--selftest",
+    "--run-selftest",
     "--set",
     "--kill",
     "--allow-host",
@@ -2156,8 +2226,8 @@ def assert_valid_serial_port(port: str) -> None:
 
 
 def assert_live_com7_args_readonly(script: pathlib.Path, args: Sequence[str]) -> None:
-    """Strict read-only guard: only allow `verify*_live.py` with zero write/mutation args."""
-    if not (script.name.startswith("verify") and script.name.endswith("_live.py")):
+    """Strict read-only guard: only allow `verify*_live.py` / `verify_iris_video_e2e.py` with zero write/mutation args."""
+    if not (script.name.startswith("verify") and (script.name.endswith("_live.py") or script.name == "verify_iris_video_e2e.py")):
         raise RuntimeError(f"Refusing non-verifier script in live COM7 mode: {script}")
     joined = " ".join(str(a) for a in args).lower()
     for bad in FORBIDDEN_LIVE_ARG_TOKENS:
@@ -2186,13 +2256,15 @@ def discover_live_com7_jobs(
         return jobs
 
     scripts: List[pathlib.Path] = []
-    for p in sorted(repo_root.rglob("verify*_live.py")):
+    for p in sorted(repo_root.rglob("verify*.py")):
         if not p.is_file():
+            continue
+        if not (p.name.endswith("_live.py") or p.name == "verify_iris_video_e2e.py"):
             continue
         rel_parts = set(p.relative_to(repo_root).parts[:-1])
         if rel_parts & skip_dirs or any(part.startswith("tmp_") for part in rel_parts):
             continue
-        dom = re.sub(r"^verify_|_live\.py$", "", p.name).lower()
+        dom = re.sub(r"^verify_|_live\.py$|\.py$", "", p.name).lower()
         # Active post-burst workflow verifiers (e.g. verify_cam_m3_udc_live.py) require an explicit
         # `--only cam_m3_udc` opt-in rather than cold-boot idle COM7 auto-discovery.
         if not only_set and p.name == "verify_cam_m3_udc_live.py":
@@ -2208,6 +2280,19 @@ def discover_live_com7_jobs(
         except Exception:
             continue
         if "--com7" not in htxt:
+            continue
+
+        # Boolean `--live --com7` transport (e.g. verify_iris_video_e2e.py; strictly RO sysctl, zero --run-selftest)
+        if script.name == "verify_iris_video_e2e.py":
+            iris_args = ["--live", "--com7", "--json"]
+            assert_live_com7_args_readonly(script, iris_args)
+            jobs.append({
+                "tag": f"{rel}:com7",
+                "script": script,
+                "args": iris_args,
+                "is_series": False,
+                "export_bundle_dir": None,
+            })
             continue
 
         has_json_flag = bool(re.search(r"(?:^|[\s,\[])--json(?=$|[\s,\]])", htxt, re.M))
@@ -2515,9 +2600,12 @@ def run_live_com7_fleet(
                 if runner_fn is not None:
                     rc, stdout, stderr = runner_fn(script, args, wall_timeout)
                 else:
+                    sub_env = dict(os.environ)
+                    if resolved_hot is not None:
+                        sub_env["HOT_PY"] = str(resolved_hot)
                     proc = subprocess.run(
                         [sys.executable, str(script)] + args,
-                        capture_output=True, text=True, timeout=wall_timeout,
+                        capture_output=True, text=True, timeout=wall_timeout, env=sub_env,
                     )
                     rc, stdout, stderr = proc.returncode, proc.stdout or "", proc.stderr or ""
                 last_rc = int(rc)
@@ -2527,7 +2615,7 @@ def run_live_com7_fleet(
                         parsed["verdict"] = "FAIL"
                         parsed.setdefault("failures", []).append(f"live_nonzero_rc={rc}")
                     payload = parsed
-                    f_list = payload.get("failures") or payload.get("errors") or []
+                    f_list = payload.get("failures") or payload.get("errors") or payload.get("failure_reasons") or []
                     err_summary = "; ".join(str(x) for x in f_list[:2]) if isinstance(f_list, list) and f_list else ""
                     break
                 diag = (stderr or stdout).strip()[:180]
@@ -2579,7 +2667,7 @@ def run_live_com7_fleet(
         results.append((tag, payload))
         meta.append({
             "tag": tag,
-            "schema": payload.get("schema") or fallback_schema,
+            "schema": payload.get("schema") or payload.get("schema_version") or fallback_schema,
             "verdict": verdict_val,
             "rc": last_rc,
             "attempts": attempts,
@@ -2624,7 +2712,7 @@ def discover_serial_log_jobs(repo_root: pathlib.Path, serial_log: pathlib.Path) 
         rel_parts = set(p.relative_to(repo_root).parts[:-1])
         if rel_parts & skip_dirs or any(part.startswith("tmp_") for part in rel_parts):
             continue
-        if p.name.endswith("_live.py") or p.name == "verify_v10_slot_a.py":
+        if p.name.endswith("_live.py") or p.name.endswith("_e2e.py") or p.name == "verify_v10_slot_a.py":
             candidates.append(p)
     for extra_rel in ("scripts/cam_eval/com6_forensics.py", "scripts/cam_eval/wave_compare_live.py"):
         ep = repo_root / extra_rel
@@ -6748,8 +6836,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-parity-drop", type=float, default=0.25, help="Max allowed Camera ObjParity/10 drop in --compare-fleet / --fleet-trend (default: 0.25)")
     ap.add_argument(
         "--offline-fixture",
-        choices=("all", "bundle-all", "trend-all", "parity5-all", "golden-raw-all", "com6-forensics-all", "m3-udc-all", "wave-compare-all"),
-        help="Run deterministic offline fleet CI fixture suite (all / bundle-all / trend-all / parity5-all / golden-raw-all / com6-forensics-all / m3-udc-all / wave-compare-all)",
+        choices=("all", "bundle-all", "trend-all", "parity5-all", "golden-raw-all", "com6-forensics-all", "m3-udc-all", "wave-compare-all", "wave-trend-all"),
+        help="Run deterministic offline fleet CI fixture suite (all / bundle-all / trend-all / parity5-all / golden-raw-all / com6-forensics-all / m3-udc-all / wave-compare-all / wave-trend-all)",
     )
     ap.add_argument(
         "--run-all-offline-ci",
@@ -6969,10 +7057,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             res = m3u.run_offline_m3_udc_suite()
         elif args.offline_fixture == "wave-compare-all":
             res = wcl.run_offline_wave_compare_suite()
+        elif args.offline_fixture == "wave-trend-all":
+            res = wcl.run_offline_wave_trend_suite()
         else:
             res = run_offline_fleet_suite()
         print(json.dumps(res, indent=2, ensure_ascii=False))
-        return 0 if res["verdict"] == "PASS" else (2 if args.offline_fixture in ("bundle-all", "trend-all", "parity5-all", "golden-raw-all", "com6-forensics-all", "m3-udc-all", "wave-compare-all") else 1)
+        return 0 if res["verdict"] == "PASS" else (2 if args.offline_fixture in ("bundle-all", "trend-all", "parity5-all", "golden-raw-all", "com6-forensics-all", "m3-udc-all", "wave-compare-all", "wave-trend-all") else 1)
 
     if (
         args.com6_forensics
