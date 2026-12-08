@@ -21,6 +21,8 @@ SERVICE = 'android.hardware.boot.IBootControl/default'
 DEFAULT_BACKUP = Path('./work/backup')
 SLOT_A_PARTITION_BYTES = 96 * 1024 * 1024
 ALLOWED_SLOT_A_PARTITIONS = frozenset({'boot_a', 'vendor_boot_a'})
+REBOOT_FALLBACK_QUERY = 'sync; svc power reboot || reboot'
+DEFAULT_REBOOT_DISCONNECT_TIMEOUT_S = 15.0
 VERIFIED_DUALBOOT_V9_BOOT_B_SHA = 'fcee9ee8f30056aa2b8543819a6ae7b482f6a5feac5a49c2be5ded30218ad866'
 RETIRED_STALE_BOOT_B_SHA = 'eb3f58e1cef43ced6b940b7d205f6d05a2d80eb0338c4317ac15af1f5a768639'
 EXPECTED_B = {
@@ -422,6 +424,138 @@ def resolve_serial(explicit: str | None, *, retries: int = 3, retry_delay_s: flo
     raise last_err
 
 
+def probe_adb_boot_id(serial: str, *, timeout: float = 5.0) -> str | None:
+    """Return current Android boot_id if ADB device is still online, or None once disconnected."""
+    try:
+        res = subprocess.run(
+            ['adb', '-s', serial, 'shell', 'cat', '/proc/sys/kernel/random/boot_id'],
+            capture_output=True,
+            timeout=timeout,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if res.returncode != 0:
+        return None
+    val = res.stdout.decode('utf-8', errors='replace').strip()
+    return val or None
+
+
+def wait_for_adb_disconnect(
+    probe_fn,
+    *,
+    boot_before: str | None = None,
+    timeout_s: float = DEFAULT_REBOOT_DISCONNECT_TIMEOUT_S,
+    poll_interval_s: float = 1.0,
+    sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
+) -> tuple[bool, str, int]:
+    """Poll probe_fn up to timeout_s until ADB disconnects or boot_id changes."""
+    deadline = monotonic_fn() + max(0.0, float(timeout_s))
+    polls = 0
+    while True:
+        polls += 1
+        cur = probe_fn()
+        if not cur:
+            return True, 'adb_disconnected', polls
+        if boot_before and cur != boot_before:
+            return True, 'boot_id_changed', polls
+        rem = deadline - monotonic_fn()
+        if rem <= 0.0:
+            return False, 'still_online_same_boot_id', polls
+        sleep_fn(min(max(0.05, float(poll_interval_s)), rem))
+
+
+def issue_verified_reboot(
+    command_fn,
+    root_fn,
+    *,
+    boot_before: str | None,
+    probe_fn,
+    last_cmd_getter=None,
+    err_bytes_getter=None,
+    disconnect_timeout_s: float = DEFAULT_REBOOT_DISCONNECT_TIMEOUT_S,
+    fallback_timeout_s: float = DEFAULT_REBOOT_DISCONNECT_TIMEOUT_S,
+    poll_interval_s: float = 1.0,
+    sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
+) -> dict[str, object]:
+    """Issue `adb reboot`, verify ADB disconnect within 15s, and auto-fallback to `su -c "sync; svc power reboot || reboot"`."""
+    reb_out = command_fn('reboot-to-xnu-trial', ['reboot'], timeout=20, required=False, retry_transient=False)
+    if reb_out is None and last_cmd_getter is not None:
+        reb_item = last_cmd_getter()
+        reb_err = err_bytes_getter('reboot-to-xnu-trial') if err_bytes_getter is not None else b''
+        if reb_item.get('state') != 'timeout' and not is_transient_adb_error(reb_err, int(reb_item.get('exit_status', 1))):
+            raise RuntimeError(
+                f'reboot-to-xnu-trial failed: rc={reb_item.get("exit_status")} '
+                f'err={reb_err.decode(errors="replace").strip()}'
+            )
+
+    if disconnect_timeout_s <= 0.0:
+        return {
+            'method': 'adb_reboot',
+            'disconnected': reb_out is None,
+            'fallback_used': False,
+            'reason': 'disconnect_wait_skipped',
+            'primary_polls': 0,
+            'fallback_polls': 0,
+        }
+
+    ok, reason, polls = wait_for_adb_disconnect(
+        probe_fn,
+        boot_before=boot_before,
+        timeout_s=disconnect_timeout_s,
+        poll_interval_s=poll_interval_s,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    )
+    if ok:
+        return {
+            'method': 'adb_reboot',
+            'disconnected': True,
+            'fallback_used': False,
+            'reason': reason,
+            'primary_polls': polls,
+            'fallback_polls': 0,
+        }
+
+    print(
+        f'WARNING: adb reboot did not disconnect device within {disconnect_timeout_s:.1f}s '
+        f'(boot_id unchanged); falling back to su -c "{REBOOT_FALLBACK_QUERY}"',
+        file=sys.stderr,
+        flush=True,
+    )
+    assert_safe_adb_query(REBOOT_FALLBACK_QUERY, has_write_data=False)
+    root_fn(
+        'reboot-to-xnu-trial-su-fallback',
+        REBOOT_FALLBACK_QUERY,
+        timeout=20,
+        required=False,
+        retry_transient=False,
+    )
+    fb_ok, fb_reason, fb_polls = wait_for_adb_disconnect(
+        probe_fn,
+        boot_before=boot_before,
+        timeout_s=fallback_timeout_s,
+        poll_interval_s=poll_interval_s,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    )
+    if fb_ok:
+        return {
+            'method': 'su_svc_power_reboot_fallback',
+            'disconnected': True,
+            'fallback_used': True,
+            'reason': fb_reason,
+            'primary_polls': polls,
+            'fallback_polls': fb_polls,
+        }
+    raise RuntimeError(
+        f'REBOOT FAILED: device remained online with unchanged boot_id ({boot_before or "unknown"}) '
+        f'after adb reboot ({disconnect_timeout_s:.1f}s) and su fallback ({fallback_timeout_s:.1f}s); '
+        'Slot A retry=1 was NOT consumed'
+    )
+
+
 def load_expected_b(backup_dir: Path) -> dict[str, str]:
     manifest = backup_dir / 'sha256sums.json'
     if manifest.is_file():
@@ -477,11 +611,15 @@ def main() -> int:
                         help='Expected SHA-256 for boot_b when DualBoot is installed on boot_b (vendor_boot_b still strictly matches stock backup)')
     parser.add_argument('--adb-retries', type=int, default=2,
                         help='Bounded retries for transient ADB transport errors (0..5, default: 2)')
+    parser.add_argument('--reboot-disconnect-timeout', type=float, default=DEFAULT_REBOOT_DISCONNECT_TIMEOUT_S,
+                        help='Seconds to wait for ADB disconnect after adb reboot before su reboot fallback (0..60, default: 15.0)')
     parser.add_argument('--dry-run', action='store_true',
                         help='100% offline pre-flight check of trial-dir images, SHA-256, payload.json & Slot-B guards (ZERO ADB/device access)')
     args = parser.parse_args()
     if args.adb_retries < 0 or args.adb_retries > 5:
         parser.error(f'--adb-retries must be in [0, 5], got {args.adb_retries}')
+    if args.reboot_disconnect_timeout < 0.0 or args.reboot_disconnect_timeout > 60.0:
+        parser.error(f'--reboot-disconnect-timeout must be in [0, 60], got {args.reboot_disconnect_timeout}')
 
     images = args.trial_dir.resolve()
     backup_dir = args.backup_dir.resolve()
@@ -799,19 +937,23 @@ def main() -> int:
     save()
 
     print(f'ONE_XNU_A_TRIAL_START expected_id={expected_log_id} out={out}', flush=True)
-    reb_out = command('reboot-to-xnu-trial', ['reboot'], timeout=20, required=False, retry_transient=False)
-    if reb_out is None:
-        reb_item = report['commands'][-1]
-        reb_err_path = out / 'reboot-to-xnu-trial.err'
-        reb_err = reb_err_path.read_bytes() if reb_err_path.is_file() else b''
-        if reb_item.get('state') != 'timeout' and not is_transient_adb_error(reb_err, int(reb_item.get('exit_status', 1))):
-            raise RuntimeError(
-                f'reboot-to-xnu-trial failed: rc={reb_item.get("exit_status")} '
-                f'err={reb_err.decode(errors="replace").strip()}'
-            )
-        print('REBOOT_ISSUED_TO_SLOT_A (USB disconnected during reboot as expected)', flush=True)
-    else:
-        print('REBOOT_ISSUED_TO_SLOT_A', flush=True)
+    reb_info = issue_verified_reboot(
+        command,
+        root,
+        boot_before=boot_before,
+        probe_fn=lambda: probe_adb_boot_id(serial, timeout=5.0),
+        last_cmd_getter=lambda: report['commands'][-1],
+        err_bytes_getter=lambda lbl: (out / f'{lbl}.err').read_bytes() if (out / f'{lbl}.err').is_file() else b'',
+        disconnect_timeout_s=args.reboot_disconnect_timeout,
+        fallback_timeout_s=max(args.reboot_disconnect_timeout, DEFAULT_REBOOT_DISCONNECT_TIMEOUT_S),
+    )
+    report['reboot_verification'] = reb_info
+    save()
+    print(
+        f'REBOOT_ISSUED_TO_SLOT_A method={reb_info["method"]} '
+        f'fallback={reb_info["fallback_used"]} reason={reb_info["reason"]}',
+        flush=True,
+    )
     return 0
 
 

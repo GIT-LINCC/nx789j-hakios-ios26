@@ -619,7 +619,102 @@ def gate5_joint_com6_ramoops_e2e(ver: Any) -> None:
         assert (not d5["ok"]) and d5["correlation_verdict"] == "intent_mismatch"
         assert "CROSS_SOURCE_INTENT_MISMATCH" in d5["safety_breaches"]
 
-    print("  [5/6] Joint COM6 + binary DBGC RAMOOPS CLI E2E, correlation, XSS & zero-PII PASS")
+        # 6. Wave 27 real-silicon #171 repro: USB-CDC COM6 stops right after `apple80211: in this run:`
+        #    while `--ramoops-log` proves `quiesce done, jumping to loader (poweroff=0)` & 0 panics -> clean_shutdown=True!
+        f_com6_usb_cutoff = tdp / "com6_usb_cdc_cutoff.log"
+        f_ram_quiesce = tdp / "ram_quiesce_done.log"
+        f_ram_quiesce_panic = tdp / "ram_quiesce_panic.log"
+        com6_usb_cutoff_txt = (
+            "Darwin Kernel Version 12377.121.6\n"
+            "=== init: process 1, started as /redwood/sbin/init ===\n"
+            "[ ok ] mount native HFSX+Journal /dev/ufs_var on /private/var (var_fs=hfs)\n"
+            "[ ok ] verify persistent data volume skeleton\n"
+            "init: cleared MobileGestalt cache (1 removed)\n"
+            "=== 11 checks, 0 failed ===\n"
+            "=== /redwood/etc/rc ===\n"
+            "UMD_INIT: DONE EARLYBOOT SETUP\n"
+            "$ exec /sbin/launchd.ios\n"
+            "com.apple.xpc.launchd|2026-12-08 07:23:28.000000 <Notice>: running\n"
+            "GenericARMPE: haltRestart(type=2, restart) at 88420 ms\n"
+            "nx789j: loader_return_for(poweroff=0, psci_po=1) entering quiesce\n"
+            "--- orderly restart requested by iOS ---\n"
+            "adsp: the audio DSP is off: it had been up and linked\n"
+            "dgpu: stop: the GPU block given back (cx fa22f801)\n"
+            "apple80211: in this run: 190 ioctls, 0 errors\n"
+        )
+        ram_quiesce_txt = (
+            "== XNULOADER v3 ==\n"
+            "[XNULOADER] jumping_kernel\n"
+            "apple80211: in this run: 190 ioctls, 0 errors\n"
+            "nx789j: loader_return_for: quiesce done, jumping to loader (poweroff=0)\n"
+            "iOS asked to restart (intent=2)\n"
+        )
+        f_com6_usb_cutoff.write_text(com6_usb_cutoff_txt, encoding="utf-8", newline="\n")
+        f_ram_quiesce.write_text(ram_quiesce_txt, encoding="utf-8", newline="\n")
+        f_ram_quiesce_panic.write_text(
+            ram_quiesce_txt + "\n== PANIC: Attempt to take mutex 0xfffffff00841d170 with preemption disabled (2) @lock_mtx.c:184 ==\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        p6 = subprocess.run(
+            [
+                sys.executable, str(VERIFY_PY),
+                "--serial-log", str(f_com6_usb_cutoff),
+                "--ramoops-log", str(f_ram_quiesce),
+                "--profile", "reboot-clean", "--require-shutdown", "--require-init",
+                "--json", "--fail-on-regression",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert p6.returncode == 0, f"USB-CDC + RAMOOPS bridged clean shutdown failed: {p6.stdout}\n{p6.stderr}"
+        d6 = json.loads(p6.stdout)
+        assert d6["ok"] and d6["clean_shutdown"] is True and d6["quiesce_done"] is True
+        assert d6["quiesce_done_source"] == "ramoops_bridged_usb_cdc_cutoff"
+        assert d6["correlation_verdict"] == "both_clean_ramoops_quiesce_bridged"
+        assert d6["lifecycle_stage"] == "full_lifecycle_orderly_reboot_clean"
+
+        # Negative 6b: USB-CDC cutoff + RAMOOPS missing quiesce done -> MUST FAIL
+        p6b = subprocess.run(
+            [
+                sys.executable, str(VERIFY_PY),
+                "--serial-log", str(f_com6_usb_cutoff),
+                "--ramoops-log", str(f_ram_ok),
+                "--profile", "reboot-clean", "--require-shutdown", "--require-init",
+                "--json", "--fail-on-regression",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert p6b.returncode == 2
+        d6b = json.loads(p6b.stdout)
+        assert (not d6b["ok"]) and d6b["clean_shutdown"] is False
+
+        # Negative 6c: USB-CDC cutoff + RAMOOPS panic after quiesce -> MUST FAIL
+        p6c = subprocess.run(
+            [
+                sys.executable, str(VERIFY_PY),
+                "--serial-log", str(f_com6_usb_cutoff),
+                "--ramoops-log", str(f_ram_quiesce_panic),
+                "--profile", "reboot-clean", "--require-shutdown", "--require-init",
+                "--json", "--fail-on-regression",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert p6c.returncode == 2
+        d6c = json.loads(p6c.stdout)
+        assert (not d6c["ok"]) and d6c["clean_shutdown"] is False and d6c["ufshc_quiesce_preempt_mutex_panic"] is True
+
+        # Negative 6d: COM6 quiesce_enter(poweroff=1) vs RAMOOPS quiesce_done(poweroff=0) -> intent mismatch
+        d6d = ver.analyze_joint_lifecycle_and_ramoops(
+            com6_usb_cutoff_txt.replace("poweroff=0", "poweroff=1"),
+            ram_quiesce_txt,
+            profile="reboot-clean",
+            require_shutdown=True,
+            require_init=True,
+        )
+        assert (not d6d["ok"]) and d6d["clean_shutdown"] is False and "CROSS_SOURCE_INTENT_MISMATCH" in d6d["safety_breaches"]
+
+    print("  [5/6] Joint COM6 + binary DBGC RAMOOPS CLI E2E, USB-CDC cutoff bridge, XSS & zero-PII PASS")
 
 
 def gate6_runner_and_offline_all() -> None:
@@ -634,7 +729,7 @@ def gate6_runner_and_offline_all() -> None:
     v_out = run_cmd([sys.executable, str(VERIFY_PY), "--offline-fixture", "all", "--json", "--fail-on-regression"]).stdout
     vd = json.loads(v_out)
     assert vd["ok"] and vd["verdict"] == "PASS" and vd["checks_failed"] == 0, vd
-    assert len(vd["negative_guards"]) >= 26, f"Expected >=26 negative guards, got {len(vd['negative_guards'])}"
+    assert len(vd["negative_guards"]) >= 29, f"Expected >=29 negative guards, got {len(vd['negative_guards'])}"
     assert all(v == "CAUGHT" for v in vd["negative_guards"].values()), vd["negative_guards"]
 
     print(f"  [6/6] Runner (other==0) & verify_dualboot_quiesce_live all ({len(vd['negative_guards'])} negative guards) PASS")

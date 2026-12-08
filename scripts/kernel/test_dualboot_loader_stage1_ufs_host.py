@@ -544,8 +544,95 @@ def gate4_run_stage1_trial_safety_and_retry() -> None:
             capture_output=True, text=True, timeout=15,
         )
         assert r_bad_ret.returncode != 0, "--adb-retries 9 must fail!"
+        r_bad_to = subprocess.run(
+            [sys.executable, str(STAGE1_PY), "--trial-dir", str(tdp), "--reboot-disconnect-timeout", "99", "--dry-run"],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert r_bad_to.returncode != 0, "--reboot-disconnect-timeout 99 must fail!"
 
-    print("  [4/6] run_stage1_trial.py Slot B / LUN 5 firewall, fastboot guard, retry & GPT readback PASS")
+    # 4g. Wave 27 post-adb-reboot 15s disconnect check & su fallback (`sync; svc power reboot || reboot`)
+    st1.assert_safe_adb_query(st1.REBOOT_FALLBACK_QUERY, has_write_data=False)
+
+    # Case 1: Normal adb reboot disconnects cleanly on poll 2 -> no su fallback
+    clock = {"t": 0.0}
+    def fake_mono() -> float:
+        return clock["t"]
+    def fake_sleep(dt: float) -> None:
+        clock["t"] += dt
+    fb_calls: list[str] = []
+    probe_seq = iter(["boot-uuid-1", None])
+    res1 = st1.issue_verified_reboot(
+        lambda lbl, tail, **_kw: b"",
+        lambda lbl, q, **_kw: fb_calls.append(q),
+        boot_before="boot-uuid-1",
+        probe_fn=lambda: next(probe_seq, None),
+        disconnect_timeout_s=15.0,
+        fallback_timeout_s=15.0,
+        poll_interval_s=1.0,
+        sleep_fn=fake_sleep,
+        monotonic_fn=fake_mono,
+    )
+    assert res1["method"] == "adb_reboot" and res1["disconnected"] is True
+    assert res1["fallback_used"] is False and res1["reason"] == "adb_disconnected"
+    assert not fb_calls, f"Unexpected su fallback: {fb_calls}"
+
+    # Case 2: #171 repro — adb reboot returns rc=0 yet Android stays online for 15s -> su fallback triggers & disconnects
+    clock["t"] = 0.0
+    fb_calls.clear()
+    fb_triggered = {"v": False}
+    def fake_root_fb(lbl: str, q: str, **_kw: Any) -> bytes:
+        fb_calls.append(q)
+        fb_triggered["v"] = True
+        return b""
+    res2 = st1.issue_verified_reboot(
+        lambda lbl, tail, **_kw: b"",
+        fake_root_fb,
+        boot_before="boot-uuid-1",
+        probe_fn=lambda: None if fb_triggered["v"] else "boot-uuid-1",
+        disconnect_timeout_s=15.0,
+        fallback_timeout_s=15.0,
+        poll_interval_s=1.0,
+        sleep_fn=fake_sleep,
+        monotonic_fn=fake_mono,
+    )
+    assert res2["method"] == "su_svc_power_reboot_fallback" and res2["fallback_used"] is True
+    assert res2["disconnected"] is True and res2["reason"] == "adb_disconnected"
+    assert fb_calls == [st1.REBOOT_FALLBACK_QUERY] and clock["t"] >= 15.0
+
+    # Case 3: boot_id changes to a new UUID -> reboot confirmed
+    clock["t"] = 0.0
+    res3 = st1.issue_verified_reboot(
+        lambda lbl, tail, **_kw: b"",
+        lambda lbl, q, **_kw: None,
+        boot_before="boot-uuid-1",
+        probe_fn=lambda: "boot-uuid-2",
+        disconnect_timeout_s=15.0,
+        fallback_timeout_s=15.0,
+        poll_interval_s=1.0,
+        sleep_fn=fake_sleep,
+        monotonic_fn=fake_mono,
+    )
+    assert res3["disconnected"] is True and res3["reason"] == "boot_id_changed" and res3["fallback_used"] is False
+
+    # Case 4: Both adb reboot AND su fallback fail to disconnect -> MUST raise RuntimeError
+    clock["t"] = 0.0
+    try:
+        st1.issue_verified_reboot(
+            lambda lbl, tail, **_kw: b"",
+            lambda lbl, q, **_kw: b"",
+            boot_before="boot-uuid-1",
+            probe_fn=lambda: "boot-uuid-1",
+            disconnect_timeout_s=5.0,
+            fallback_timeout_s=5.0,
+            poll_interval_s=1.0,
+            sleep_fn=fake_sleep,
+            monotonic_fn=fake_mono,
+        )
+        raise AssertionError("Should fail loudly when device never disconnects after adb reboot + su fallback!")
+    except RuntimeError as exc:
+        assert "Slot A retry=1 was NOT consumed" in str(exc)
+
+    print("  [4/6] run_stage1_trial.py Slot B / LUN 5 firewall, fastboot guard, retry, reboot fallback & GPT readback PASS")
 
 
 def gate5_ramoops_dbgc_fault_classification() -> None:

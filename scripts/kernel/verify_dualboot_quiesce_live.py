@@ -104,6 +104,7 @@ RE_QUIESCE_DONE = re.compile(
 )
 RE_ADSP_OFF = re.compile(r"adsp:\s+the\s+audio\s+DSP\s+is\s+off:")
 RE_DGPU_OFF = re.compile(r"dgpu:\s+stop:\s+the\s+GPU\s+block\s+given\s+back")
+RE_APPLE80211_IN_THIS_RUN = re.compile(r"apple80211:\s+in\s+this\s+run:")
 RE_EFS_SHUTDOWN_CLEAN = re.compile(r"EFS\s+LUN5\s+verify\s*\((?:shutdown|exit)\):\s*CLEAN", re.IGNORECASE)
 RE_DIRECT_PSCI_FALLBACK = re.compile(
     r"hakios:\s+direct\s+PSCI_SYSTEM_OFF\s+returned,\s+falling\s+back\s+to\s+loader\s+poweroff\s+intent"
@@ -775,6 +776,7 @@ def analyze_shutdown_com6_log(
     poweroff_downgrade_lines: list[int] = []
     adsp_off_lines: list[int] = []
     dgpu_off_lines: list[int] = []
+    apple80211_summary_lines: list[int] = []
     efs_shutdown_clean_lines: list[int] = []
     direct_psci_fallback_lines: list[int] = []
     critical_process_reboots: list[dict[str, Any]] = []
@@ -861,6 +863,8 @@ def analyze_shutdown_com6_log(
             adsp_off_lines.append(idx)
         if RE_DGPU_OFF.search(s):
             dgpu_off_lines.append(idx)
+        if RE_APPLE80211_IN_THIS_RUN.search(s):
+            apple80211_summary_lines.append(idx)
         if RE_EFS_SHUTDOWN_CLEAN.search(s):
             efs_shutdown_clean_lines.append(idx)
         if RE_DIRECT_PSCI_FALLBACK.search(s):
@@ -1157,6 +1161,8 @@ def analyze_shutdown_com6_log(
     passed = sum(1 for c in checks if c["ok"])
     failed = len(checks) - passed
     ok_all = failed == 0
+    usb_cdc_early_cutoff = bool((not has_any_panic) and (not quiesce_done) and bool(apple80211_summary_lines))
+    clean_shutdown = bool(ok_all and shutdown_observed and (quiesce_done or usb_or_host_return))
 
     return {
         "schema": SERIAL_SCHEMA,
@@ -1170,6 +1176,8 @@ def analyze_shutdown_com6_log(
         "boot_b_intact": True,
         "lun5_touched": False,
         "zero_pii_ok": True,
+        "clean_shutdown": clean_shutdown,
+        "usb_cdc_early_cutoff": usb_cdc_early_cutoff,
         "shutdown_phase": shutdown_phase,
         "boot_stage": boot_lifecycle["boot_stage"],
         "boot_lifecycle": boot_lifecycle,
@@ -1208,6 +1216,7 @@ def analyze_shutdown_com6_log(
             "poweroff_downgrade_lines": poweroff_downgrade_lines,
             "adsp_off_lines": adsp_off_lines,
             "dgpu_off_lines": dgpu_off_lines,
+            "apple80211_summary_lines": apple80211_summary_lines,
             "efs_shutdown_clean_lines": efs_shutdown_clean_lines,
             "direct_psci_fallback_lines": direct_psci_fallback_lines,
             "critical_process_reboots": critical_process_reboots,
@@ -1674,6 +1683,8 @@ def classify_ramoops_fault(raw_data: bytes | str) -> dict[str, Any]:
         fault_class = com6_res["shutdown_phase"]
     elif ios_intent_m:
         fault_class = "orderly_ios_return_clean"
+    elif com6_res["quiesce_done"]:
+        fault_class = "orderly_quiesce_done_clean"
     elif "jumping_kernel" in checkpoints:
         fault_class = "handoff_clean"
     else:
@@ -1698,6 +1709,11 @@ def classify_ramoops_fault(raw_data: bytes | str) -> dict[str, Any]:
         "ios_return_intent": int(ios_intent_m.group(2)) if ios_intent_m else 0,
         "dbgc_meta": dbgc_meta,
         "shutdown_phase": com6_res["shutdown_phase"],
+        "shutdown_observed": com6_res["shutdown_observed"],
+        "quiesce_done": com6_res["quiesce_done"],
+        "quiesce_done_events": com6_res["events"]["quiesce_done"],
+        "panics_count": com6_res["panics_count"],
+        "clean_shutdown": bool(ok_all and com6_res["quiesce_done"]),
         "first_panic": com6_res["first_panic"],
         "checks_passed": passed,
         "checks_failed": failed,
@@ -1715,7 +1731,13 @@ def analyze_joint_lifecycle_and_ramoops(
     require_shutdown: bool = False,
     require_init: bool = False,
 ) -> dict[str, Any]:
-    """Jointly cross-validate COM6 cold-boot/init/shutdown log AND binary/text RAMOOPS log."""
+    """Jointly cross-validate COM6 cold-boot/init/shutdown log AND binary/text RAMOOPS log.
+
+    Supports real-silicon USB-CDC early powerdown bridging: when COM6 terminates right after
+    `apple80211: in this run:` (or mid-quiesce with 0 panics) before the final USB-CDC lines
+    can flush, a clean `--ramoops-log` recording `quiesce done, jumping to loader` with 0 panics
+    and matching shutdown intent yields `clean_shutdown=True`.
+    """
     com6_res = analyze_shutdown_com6_log(
         com6_text,
         profile=profile,
@@ -1736,11 +1758,60 @@ def analyze_joint_lifecycle_and_ramoops(
             if safety and code not in safety_breaches:
                 safety_breaches.append(code)
 
+    com6_qdone = com6_res["events"]["quiesce_done"]
+    ram_qdone = ram_res.get("quiesce_done_events") or []
+    com6_apple_lines = com6_res["events"].get("apple80211_summary_lines") or []
+    usb_cdc_early_cutoff = bool(com6_res.get("usb_cdc_early_cutoff", False))
+
+    # Determine whether COM6 only lacked the final USB-CDC quiesce tail while RAMOOPS proved quiesce_done cleanly.
+    com6_non_tail_failures = [
+        f for f in com6_res["failures"]
+        if not (f.startswith("QUIESCE_DONE_MISSING:") or f.startswith("SHUTDOWN_NOT_OBSERVED:"))
+    ]
+    can_bridge_usb_cdc_quiesce = bool(
+        (not com6_res["quiesce_done"])
+        and com6_res["panics_count"] == 0
+        and (not com6_res["ufshc_quiesce_panic_detected"])
+        and (not com6_res["safety_breaches"])
+        and boot_res["ok"]
+        and (len(com6_non_tail_failures) == 0)
+        and (usb_cdc_early_cutoff or com6_res["shutdown_observed"])
+        and ram_res["ok"]
+        and bool(ram_qdone)
+    )
+
+    quiesce_bridged = False
+    bridged_mode_mismatch = False
+    bridged_po: int | None = None
+    if can_bridge_usb_cdc_quiesce:
+        bridged_po = int(ram_qdone[-1]["poweroff"])
+        if profile == "reboot-clean" and bridged_po != 0:
+            bridged_mode_mismatch = True
+        elif profile == "poweroff-clean" and bridged_po != 1:
+            bridged_mode_mismatch = True
+        quiesce_bridged = True
+
+    com6_effective_ok = com6_res["ok"] or (quiesce_bridged and not bridged_mode_mismatch)
+    effective_quiesce_done = bool(com6_res["quiesce_done"] or (quiesce_bridged and not bridged_mode_mismatch))
+    if com6_res["quiesce_done"] and bool(ram_qdone):
+        quiesce_done_source = "both"
+    elif com6_res["quiesce_done"]:
+        quiesce_done_source = "com6"
+    elif quiesce_bridged and not bridged_mode_mismatch:
+        quiesce_done_source = "ramoops_bridged_usb_cdc_cutoff" if usb_cdc_early_cutoff else "ramoops_bridged"
+    else:
+        quiesce_done_source = "none"
+
+    if quiesce_bridged:
+        effective_shutdown_phase = "orderly_poweroff_clean" if bridged_po == 1 else "orderly_reboot_clean"
+    else:
+        effective_shutdown_phase = com6_res["shutdown_phase"]
+
     rec(
         "com6_shutdown_quiesce_clean",
-        com6_res["ok"],
-        f"shutdown_phase={com6_res['shutdown_phase']} boot_stage={boot_res['boot_stage']} "
-        f"panics={com6_res['panics_count']}",
+        com6_effective_ok,
+        f"shutdown_phase={effective_shutdown_phase} boot_stage={boot_res['boot_stage']} "
+        f"panics={com6_res['panics_count']} quiesce_source={quiesce_done_source}",
         code="JOINT_COM6_FAIL",
         safety=bool(com6_res["safety_breaches"]),
     )
@@ -1756,22 +1827,48 @@ def analyze_joint_lifecycle_and_ramoops(
         "ramoops_handoff_and_faults_clean",
         ram_res["ok"],
         f"fault_class={ram_res['fault_class']} dbgc={ram_res['dbgc_meta'].get('is_binary_dbgc')} "
-        f"wrapped={ram_res['dbgc_meta'].get('wrapped')}",
+        f"wrapped={ram_res['dbgc_meta'].get('wrapped')} ramoops_quiesce_done={bool(ram_qdone)}",
         code="JOINT_RAMOOPS_FAIL",
         safety=bool(ram_res["safety_breaches"]),
     )
+    if quiesce_bridged:
+        rec(
+            "usb_cdc_tail_bridged_by_ramoops_quiesce",
+            not bridged_mode_mismatch,
+            f"apple80211_lines={len(com6_apple_lines)} ramoops_quiesce_poweroff={bridged_po} profile={profile}",
+            code="SHUTDOWN_MODE_MISMATCH",
+        )
 
     intent_mismatch = False
-    com6_qdone = com6_res["events"]["quiesce_done"]
     ram_intent = int(ram_res.get("ios_return_intent", 0) or 0)
-    if com6_qdone and ram_intent in (1, 2):
-        com6_po = int(com6_qdone[-1]["poweroff"])
-        expected_intent = 1 if com6_po == 1 else 2
-        intent_mismatch = (ram_intent != expected_intent)
+    effective_qdone_po: int | None = None
+    if com6_qdone:
+        effective_qdone_po = int(com6_qdone[-1]["poweroff"])
+    elif bridged_po is not None:
+        effective_qdone_po = bridged_po
+
+    # Cross-check COM6 quiesce_enter / haltRestart poweroff intent against RAMOOPS quiesce_done poweroff
+    com6_qenter = com6_res["events"].get("quiesce_enter") or []
+    if quiesce_bridged and com6_qenter and bridged_po is not None:
+        com6_enter_po = int(com6_qenter[-1]["poweroff"])
+        if com6_enter_po != bridged_po and not com6_res["events"].get("poweroff_downgrade_lines"):
+            intent_mismatch = True
+            rec(
+                "cross_source_quiesce_poweroff_consistent",
+                False,
+                f"com6_quiesce_enter_poweroff={com6_enter_po} ramoops_quiesce_done_poweroff={bridged_po}",
+                code="CROSS_SOURCE_INTENT_MISMATCH",
+                safety=True,
+            )
+
+    if effective_qdone_po is not None and ram_intent in (1, 2):
+        expected_intent = 1 if effective_qdone_po == 1 else 2
+        if ram_intent != expected_intent:
+            intent_mismatch = True
         rec(
             "cross_source_shutdown_intent_consistent",
-            not intent_mismatch,
-            f"com6_poweroff={com6_po} ramoops_intent={ram_intent} (expected={expected_intent})",
+            ram_intent == expected_intent,
+            f"quiesce_poweroff={effective_qdone_po} ramoops_intent={ram_intent} (expected={expected_intent})",
             code="CROSS_SOURCE_INTENT_MISMATCH",
             safety=True,
         )
@@ -1779,7 +1876,8 @@ def analyze_joint_lifecycle_and_ramoops(
     for sb in list(com6_res["safety_breaches"]) + list(ram_res["safety_breaches"]):
         if sb not in safety_breaches:
             safety_breaches.append(sb)
-    for f in com6_res["failures"]:
+    com6_report_failures = com6_non_tail_failures if quiesce_bridged else com6_res["failures"]
+    for f in com6_report_failures:
         if f not in failures:
             failures.append(f"COM6:{f}")
     for f in ram_res["failures"]:
@@ -1788,12 +1886,16 @@ def analyze_joint_lifecycle_and_ramoops(
 
     if intent_mismatch:
         correlation_verdict = "intent_mismatch"
-    elif not com6_res["ok"] and not ram_res["ok"]:
+    elif bridged_mode_mismatch:
+        correlation_verdict = "mode_mismatch"
+    elif not com6_effective_ok and not ram_res["ok"]:
         correlation_verdict = "both_fault_correlated"
-    elif com6_res["ok"] and not ram_res["ok"]:
+    elif com6_effective_ok and not ram_res["ok"]:
         correlation_verdict = "ramoops_only_fault"
-    elif not com6_res["ok"] and ram_res["ok"]:
+    elif not com6_effective_ok and ram_res["ok"]:
         correlation_verdict = "com6_only_fault"
+    elif quiesce_bridged:
+        correlation_verdict = "both_clean_ramoops_quiesce_bridged"
     else:
         correlation_verdict = "both_clean"
 
@@ -1803,24 +1905,33 @@ def analyze_joint_lifecycle_and_ramoops(
         lifecycle_stage = f"ramoops_fault:{ram_res['fault_class']}"
     elif not boot_res["ok"]:
         lifecycle_stage = boot_res["boot_stage"]
-    elif not com6_res["ok"]:
-        lifecycle_stage = com6_res["shutdown_phase"]
+    elif bridged_mode_mismatch:
+        lifecycle_stage = "shutdown_mode_mismatch"
+    elif not com6_effective_ok:
+        lifecycle_stage = effective_shutdown_phase
     elif intent_mismatch:
         lifecycle_stage = "cross_source_intent_mismatch"
-    elif com6_res["shutdown_phase"] == "orderly_reboot_clean":
+    elif effective_shutdown_phase == "orderly_reboot_clean":
         lifecycle_stage = "full_lifecycle_orderly_reboot_clean"
-    elif com6_res["shutdown_phase"] == "orderly_poweroff_clean":
+    elif effective_shutdown_phase == "orderly_poweroff_clean":
         lifecycle_stage = "full_lifecycle_orderly_poweroff_clean"
-    elif com6_res["shutdown_phase"] == "usb_or_host_return_clean":
+    elif effective_shutdown_phase == "usb_or_host_return_clean":
         lifecycle_stage = "full_lifecycle_usb_return_clean"
     elif boot_res["boot_stage"] == "launchd_running_clean":
         lifecycle_stage = "boot_to_launchd_running_clean"
     else:
-        lifecycle_stage = com6_res["shutdown_phase"]
+        lifecycle_stage = effective_shutdown_phase
 
     passed = sum(1 for c in checks if c["ok"])
     failed = len(checks) - passed
     ok_all = failed == 0
+    clean_shutdown = bool(
+        ok_all
+        and (
+            effective_quiesce_done
+            or effective_shutdown_phase == "usb_or_host_return_clean"
+        )
+    )
 
     return {
         "schema": SERIAL_SCHEMA,
@@ -1834,9 +1945,13 @@ def analyze_joint_lifecycle_and_ramoops(
         "boot_b_intact": True,
         "lun5_touched": False,
         "zero_pii_ok": True,
+        "clean_shutdown": clean_shutdown,
+        "quiesce_done": effective_quiesce_done,
+        "quiesce_done_source": quiesce_done_source,
+        "usb_cdc_early_cutoff": usb_cdc_early_cutoff,
         "correlation_verdict": correlation_verdict,
         "lifecycle_stage": lifecycle_stage,
-        "shutdown_phase": com6_res["shutdown_phase"],
+        "shutdown_phase": effective_shutdown_phase,
         "boot_stage": boot_res["boot_stage"],
         "ramoops_fault_class": ram_res["fault_class"],
         "ufshc_quiesce_panic_detected": bool(
@@ -1855,16 +1970,20 @@ def analyze_joint_lifecycle_and_ramoops(
         "safety_breaches": safety_breaches,
         "com6_boot": boot_res,
         "com6_shutdown": {
-            "ok": com6_res["ok"],
-            "shutdown_phase": com6_res["shutdown_phase"],
+            "ok": com6_effective_ok,
+            "raw_com6_ok": com6_res["ok"],
+            "shutdown_phase": effective_shutdown_phase,
             "panics_count": com6_res["panics_count"],
-            "quiesce_done": com6_res["quiesce_done"],
+            "quiesce_done": effective_quiesce_done,
+            "quiesce_done_source": quiesce_done_source,
+            "usb_cdc_early_cutoff": usb_cdc_early_cutoff,
             "first_panic": com6_res["first_panic"],
         },
         "ramoops": {
             "ok": ram_res["ok"],
             "fault_class": ram_res["fault_class"],
             "ios_return_intent": ram_intent,
+            "quiesce_done": bool(ram_qdone),
             "dbgc_meta": ram_res["dbgc_meta"],
             "checkpoints_seen": ram_res["checkpoints_seen"],
         },
@@ -2161,6 +2280,85 @@ def run_offline_verify_all() -> dict[str, Any]:
             checks_failed += 1
             failures.append(f"joint_negative_missed:{jname}:{jr['correlation_verdict']}")
 
+    # 7. Wave 27 USB-CDC COM6 early cutoff (`apple80211: in this run:`) + RAMOOPS `quiesce done` bridging
+    fixture_usb_cdc_cutoff_com6 = fixture_w17b_boot_com6 + (
+        "GenericARMPE: haltRestart(type=2, restart) at 88420 ms\n"
+        "nx789j: loader_return_for(poweroff=0, psci_po=1) entering quiesce\n"
+        "--- orderly restart requested by iOS ---\n"
+        "adsp: the audio DSP is off: it had been up and linked\n"
+        "dgpu: stop: the GPU block given back (cx fa22f801)\n"
+        "apple80211: in this run: 190 ioctls, 0 errors\n"
+    )
+    fixture_ramoops_quiesce_done_clean = (
+        "== XNULOADER v3 ==\n"
+        "[XNULOADER] jumping_kernel\n"
+        "apple80211: in this run: 190 ioctls, 0 errors\n"
+        "nx789j: loader_return_for: quiesce done, jumping to loader (poweroff=0)\n"
+        "iOS asked to restart (intent=2)\n"
+    ).encode("utf-8")
+    joint_usb_bridge_ok = analyze_joint_lifecycle_and_ramoops(
+        fixture_usb_cdc_cutoff_com6,
+        fixture_ramoops_quiesce_done_clean,
+        profile="reboot-clean",
+        require_shutdown=True,
+        require_init=True,
+    )
+    profiles["joint-v58w17b-usb-cdc-cutoff-ramoops-clean"] = {
+        "ok": joint_usb_bridge_ok["ok"],
+        "verdict": joint_usb_bridge_ok["verdict"],
+        "clean_shutdown": joint_usb_bridge_ok["clean_shutdown"],
+        "quiesce_done_source": joint_usb_bridge_ok["quiesce_done_source"],
+        "correlation_verdict": joint_usb_bridge_ok["correlation_verdict"],
+    }
+    if (
+        joint_usb_bridge_ok["ok"]
+        and joint_usb_bridge_ok["clean_shutdown"] is True
+        and joint_usb_bridge_ok["quiesce_done_source"] == "ramoops_bridged_usb_cdc_cutoff"
+        and joint_usb_bridge_ok["correlation_verdict"] == "both_clean_ramoops_quiesce_bridged"
+    ):
+        checks_passed += 1
+    else:
+        checks_failed += 1
+        failures.append(f"joint_usb_cdc_bridge_failed:{joint_usb_bridge_ok['failures']}")
+
+    for uname, ucom6, uram, uprof, ucheck in (
+        (
+            "fault-usb-cdc-cutoff-ramoops-no-quiesce",
+            fixture_usb_cdc_cutoff_com6,
+            clean_ram_txt,
+            "reboot-clean",
+            lambda r: (not r["ok"]) and (not r["clean_shutdown"]) and r["quiesce_done_source"] == "none",
+        ),
+        (
+            "fault-usb-cdc-cutoff-ramoops-panic-after-quiesce",
+            fixture_usb_cdc_cutoff_com6,
+            fixture_ramoops_quiesce_done_clean + b"\n== PANIC: Attempt to take mutex 0xfffffff00841d170 with preemption disabled (2) @lock_mtx.c:184 ==\n",
+            "reboot-clean",
+            lambda r: (not r["ok"]) and (not r["clean_shutdown"]) and r["ufshc_quiesce_preempt_mutex_panic"],
+        ),
+        (
+            "fault-usb-cdc-cutoff-ramoops-mode-mismatch",
+            fixture_usb_cdc_cutoff_com6,
+            fixture_ramoops_quiesce_done_clean,
+            "poweroff-clean",
+            lambda r: (not r["ok"]) and (not r["clean_shutdown"]) and any("SHUTDOWN_MODE_MISMATCH" in f for f in r["failures"]),
+        ),
+    ):
+        ur = analyze_joint_lifecycle_and_ramoops(
+            ucom6,
+            uram,
+            profile=uprof,
+            require_shutdown=True,
+            require_init=True,
+        )
+        caught = bool(ucheck(ur))
+        negative_guards[uname] = "CAUGHT" if caught else f"MISSED({ur['correlation_verdict']}/{ur['clean_shutdown']})"
+        if caught:
+            checks_passed += 1
+        else:
+            checks_failed += 1
+            failures.append(f"usb_cdc_negative_missed:{uname}:{ur['correlation_verdict']}")
+
     ok_all = checks_failed == 0
     return {
         "schema": VERIFY_SCHEMA,
@@ -2202,7 +2400,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     if "correlation_verdict" in report:
         lines.extend([
             f"- **Joint Correlation**: `{report.get('correlation_verdict')}` "
-            f"(lifecycle=`{report.get('lifecycle_stage')}`, boot=`{report.get('boot_stage')}`, "
+            f"(clean_shutdown=`{report.get('clean_shutdown')}`, quiesce_source=`{report.get('quiesce_done_source')}`, "
+            f"lifecycle=`{report.get('lifecycle_stage')}`, boot=`{report.get('boot_stage')}`, "
             f"ramoops=`{report.get('ramoops_fault_class')}`)",
         ])
     if report.get("failures"):
@@ -2246,6 +2445,8 @@ def render_html_report(report: dict[str, Any]) -> str:
         extra_joint = ""
         if "correlation_verdict" in report:
             extra_joint = (
+                f" | <strong>Clean Shutdown:</strong> <code>{esc(str(report.get('clean_shutdown')))}</code>"
+                f" (<code>{esc(str(report.get('quiesce_done_source')))}</code>)"
                 f" | <strong>Correlation:</strong> <code>{esc(str(report.get('correlation_verdict')))}</code>"
                 f" | <strong>Lifecycle:</strong> <code>{esc(str(report.get('lifecycle_stage')))}</code>"
             )
