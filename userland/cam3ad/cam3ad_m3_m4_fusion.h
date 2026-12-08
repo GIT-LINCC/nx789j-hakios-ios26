@@ -43,6 +43,9 @@ extern "C" {
 #define CAM3AD_M3_JETSAM_SAFE_TARGET_MB 368u /* 16 MiB cushion under ActiveSoft, 144 MiB under Hard */
 #define CAM3AD_M3_M4_WARM_RSS_EST_MB    125u /* Measured M4 warm OFE+IPE680 + 6 SMMU DMA buffers */
 #define CAM3AD_M3_STATIC_LIBS_MB        22u  /* Binary-verified PT_LOAD: 12.35+3.43+4.00+1.72 = 21.5 MiB */
+/* v58-wave17b silicon-calibrated Stock libmfnr_network.so single-mode TFLite/XNNPACK + Halide
+ * extra runtime footprint above the 85 MiB pure-OCL internal estimate (total ~205 MiB/mode). */
+#define CAM3AD_M3_STOCK_SO_EXTRA_MB     120u
 
 /* ---- M3 Multi-Frame Computational Routes ---- */
 typedef enum {
@@ -283,6 +286,12 @@ typedef struct cam3ad_m3_m4_fusion_ops {
 	    uint32_t *out_bytes, uint32_t *out_stride, uint32_t *out_fmt);
 	/* Last Stock libmfnr_network.so init error code for explicit non-silent diagnostics (0 if not attempted/ok) */
 	int32_t stock_so_init_rc;
+	/* Optional post-M3 / pre-M4 cleanup callback: releases Stock libmfnr_network.so TFLite/OpenCL
+	 * session + SVM + Darwin heap pressure relief BEFORE M4 Dual-ICP (+125 MiB) opens! */
+	void (*release_m3_session)(void *user_ctx);
+	/* Additional un-faulted Stock libmfnr_network.so XNNPACK/Halide runtime overhead (MiB) for
+	 * accurate Jetsam pred calibration (0 = pure 32-kernel OCL / already-measured RSS). */
+	uint32_t stock_so_extra_mb;
 } cam3ad_m3_m4_fusion_ops_t;
 
 /* ---- Quality Telemetry from Stock-OpenCL End-to-End Raw Engines ---- */
@@ -312,6 +321,20 @@ int cam3ad_m3_plan_jetsam_budget(
     uint32_t cur_rss_kb, bool m4_warm_active,
     uint32_t soft_limit_mb, uint32_t hard_limit_mb,
     cam3ad_m3_jetsam_plan_t *out_plan);
+
+/* Silicon-calibrated planner accepting additional un-faulted Stock libmfnr_network.so TFLite/Halide
+ * runtime overhead (stock_so_extra_mb) so pred accurately tracks real phys_footprint (< 368 MiB). */
+int cam3ad_m3_plan_jetsam_budget_ex(
+    uint32_t width, uint32_t height,
+    uint32_t req_normal, uint32_t req_short,
+    cam3ad_m3_route_t route,
+    uint32_t cur_rss_kb, bool m4_warm_active,
+    uint32_t soft_limit_mb, uint32_t hard_limit_mb,
+    uint32_t stock_so_extra_mb,
+    cam3ad_m3_jetsam_plan_t *out_plan);
+
+/* Immediately return freed heap dirty pages to XNU via malloc_zone_pressure_relief(NULL, 0) on iOS */
+void cam3ad_m3_trim_heap(void);
 
 /* Compute post-M3 -> M4 OFE+IPE680 effective gain & ADRC handoff (prevents double-NR / double-LTM) */
 void cam3ad_m3_compute_m4_handoff(

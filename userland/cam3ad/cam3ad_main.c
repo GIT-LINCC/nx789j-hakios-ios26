@@ -370,6 +370,7 @@ typedef struct {
 	int32_t              udc_dehaze_init_rc;
 	cam3ad_udc_stageb_ctx_t udc_stageb;
 	bool                 udc_stageb_tried;
+	int32_t              udc_stageb_init_rc;
 	uint64_t             frames_udc_stageb;
 	uint8_t             *udc_shm;
 	size_t               udc_shm_len;
@@ -378,19 +379,23 @@ typedef struct {
 	/* Step 2 M3+M4 Multi-Frame MFNR / RawHDR / DeghostHDR lazy runtime */
 	cam3ad_mfnr_ctx_t    mfnr_ctx;
 	bool                 mfnr_tried;
-	bool                 mfnr_night_tried;
+	bool                 mfnr_night_missing;
 	int32_t              mfnr_init_rc;
 	bool                 m3_shims_registered;
 	uint8_t             *m3_mf_shm;
 	size_t               m3_mf_shm_len;
 	int                  m3_mf_shm_fd;
 	uint64_t             frames_m3_mf;
+	uint64_t             m3_last_activity_us;
 	char                 lib_dir[256];
 	bool                 enable_ofehwl;
 	bool                 enable_ipehwl;
 	bool                 enable_m2_cdm;
 	bool                 verbose;
 } cam3ad_state_t;
+
+static void cam3ad_reclaim_cross_camera(cam3ad_state_t *st, const char *reason,
+    bool park_m4, bool drop_mfnr_models, bool drop_udc_shm, bool drop_m3_shm);
 
 static int
 write_all(int fd, const void *buf, size_t len)
@@ -1014,12 +1019,10 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 
 	uint32_t sid = (req->sensor_id <= 3u) ? req->sensor_id : 1u;
 	st->has_last_bg_grid = false;
-	if (sid != 1u && sid != 3u && (st->m4_rt.active || st->m4_shm != NULL)) {
-		uint32_t m4_shots = 0u, m4_bufs = 0u;
-		cam3ad_m4_teardown_all(st, &m4_shots, &m4_bufs);
-		fprintf(stderr, "cam3ad: M4 auto-teardown on switch to non-M4 sensor=%u (shots=%u hw_bufs=%u rss=%uKB)\n",
-		    sid, m4_shots, m4_bufs, cam3ad_m4_get_rss_kb());
-		fflush(stderr);
+	if (sid != 1u && sid != 3u) {
+		cam3ad_reclaim_cross_camera(st, "reset-non-rear", true, true, false, true);
+	} else {
+		cam3ad_reclaim_cross_camera(st, "reset-rear", false, false, true, false);
 	}
 	if (!cam3ad_ensure_sensor_tuning(st, sid)) {
 		resp->status = -3;
@@ -2211,6 +2214,12 @@ cam3ad_handle_render_still(cam3ad_state_t *st, const cam3ad_render_still_req_t *
 		resp->status = -6;
 		return;
 	}
+	/* Cross-camera Jetsam guard (<368 MiB): release idle UDC/M3 SHM & evict heavy MFNR models
+	 * if current RSS + ~125 MiB M4 warm dual-ICP would approach the 368 MiB safe ceiling. */
+	const bool m4_high_rss = (cam3ad_m4_get_rss_kb() > 220u * 1024u) &&
+	    st->mfnr_ctx.initialized && (st->mfnr_ctx.loaded_modes_mask != 0u);
+	cam3ad_reclaim_cross_camera(st, m4_high_rss ? "pre-m4-high-rss" : "pre-m4",
+	    false, m4_high_rss, true, true);
 	if (ensure_m4_shm(st) != 0) {
 		resp->status = -3;
 		return;
@@ -2334,6 +2343,16 @@ cam3ad_handle_render_still(cam3ad_state_t *st, const cam3ad_render_still_req_t *
 	    (double)resp->total_us / 1000.0,
 	    resp->used_lux, resp->used_cct, resp->used_gain, resp->used_drc,
 	    resp->used_wb_r, resp->used_wb_b, resp->live_hw_bufs, resp->rss_kb);
+	{
+		cam3ad_stock_opencl_stats_t ocl_m4;
+		cam3ad_stock_opencl_get_stats(&ocl_m4);
+		if (resp->rss_kb > CAM3AD_M3_JETSAM_SAFE_TARGET_MB * 1024u || ocl_m4.svm_live_bytes != 0ULL) {
+			fprintf(stderr,
+			    "cam3ad: WARN M4_RENDER_STILL memory anomaly (rss=%uKB safe=%uKB svm_live=%lluB sid=%u)\n",
+			    resp->rss_kb, CAM3AD_M3_JETSAM_SAFE_TARGET_MB * 1024u,
+			    (unsigned long long)ocl_m4.svm_live_bytes, sid);
+		}
+	}
 	fflush(stderr);
 }
 
@@ -2343,6 +2362,9 @@ cam3ad_handle_still_shutdown(cam3ad_state_t *st, cam3ad_still_shutdown_resp_t *r
 	memset(resp, 0, sizeof(*resp));
 	uint32_t served = 0u, hw_bufs = 0u;
 	cam3ad_m4_teardown_all(st, &served, &hw_bufs);
+	(void)cam3ad_mfnr_release_models(&st->mfnr_ctx);
+	(void)cam3ad_ocl_svm_cache_purge();
+	cam3ad_m3_trim_heap();
 	resp->status = 0;
 	resp->shots_served = served;
 	resp->live_hw_bufs = hw_bufs;
@@ -2442,10 +2464,9 @@ cam3ad_handle_udc_dehaze(cam3ad_state_t *st, const cam3ad_udc_dehaze_req_t *req,
 		fflush(stderr);
 		return;
 	}
-	/* Park inactive rear M4 warm dual-ICP (~125 MiB) so Front UDC stays well below 368 MiB Jetsam cap! */
-	if (st->m4_rt.active || st->m4_shm != NULL) {
-		cam3ad_m4_teardown_all(st, NULL, NULL);
-	}
+	/* Cross-camera Jetsam guard: park rear M4 (~125 MiB), release heavy MFNR models (~60-110 MiB)
+	 * & M3 SHM, and purge idle OpenCL SVM cache so Front UDC stays well below 368 MiB! */
+	cam3ad_reclaim_cross_camera(st, "pre-udc-dehaze", true, true, false, true);
 	if (!st->udc_dehaze.initialized && !st->udc_dehaze_tried) {
 		st->udc_dehaze_tried = true;
 		st->udc_dehaze_init_rc = cam3ad_udc_dehaze_init(&st->udc_dehaze, &st->elf);
@@ -2533,24 +2554,46 @@ cam3ad_handle_udc_stageb_raw(cam3ad_state_t *st, const cam3ad_udc_stageb_req_t *
 		resp->status = -2;
 		return;
 	}
-	/* Park rear M4 warm dual-ICP (~125 MiB) if active so Front UDC Stage B stays << 240 MiB RSS! */
-	if (st->m4_rt.active || st->m4_shm != NULL) {
-		cam3ad_m4_teardown_all(st, NULL, NULL);
-	}
+	/* Cross-camera Jetsam guard: park rear M4 + release MFNR models + M3 SHM before UDC Stage B */
+	cam3ad_reclaim_cross_camera(st, "pre-udc-stageb", true, true, false, true);
 	if (!st->m3_shims_registered && cam3ad_mfnr_register_shims(&st->elf) == 0) {
 		st->m3_shims_registered = true;
 	}
 	if (!st->udc_stageb.initialized && !st->udc_stageb_tried) {
 		st->udc_stageb_tried = true;
 		const bool prefer_528 = (req->flags & CAM3AD_UDC_SB_F_PREFER_528) != 0u;
-		(void)cam3ad_udc_stageb_init(&st->udc_stageb, &st->elf, prefer_528);
+		st->udc_stageb_init_rc = cam3ad_udc_stageb_init(&st->udc_stageb, &st->elf, prefer_528);
 	}
 	if (!st->udc_stageb.initialized) {
 		resp->status = -3;
+		resp->used_stock_tflite = 0u;
+		resp->rss_kb = cam3ad_m4_get_rss_kb();
+		fprintf(stderr,
+		    "cam3ad: WARN UDC_STAGEB Stock libtensorflowlite_jni.so unavailable "
+		    "(status=-3 stock_so=0 stock_so_init_rc=%d rss=%uKB)\n",
+		    st->udc_stageb_init_rc, resp->rss_kb);
+		fflush(stderr);
+		return;
+	}
+	uint32_t pre_rss_kb = cam3ad_m4_get_rss_kb();
+	if (pre_rss_kb > CAM3AD_M3_JETSAM_SAFE_TARGET_MB * 1024u) {
+		resp->status = -6;
+		resp->used_stock_tflite = 0u;
+		resp->rss_kb = pre_rss_kb;
+		fprintf(stderr,
+		    "cam3ad: WARN UDC_STAGEB Jetsam safe ceiling exceeded pre_rss=%uKB > %uKB "
+		    "(status=-6 stock_so=0 stock_so_init_rc=%d)\n",
+		    pre_rss_kb, CAM3AD_M3_JETSAM_SAFE_TARGET_MB * 1024u, st->udc_stageb_init_rc);
+		fflush(stderr);
 		return;
 	}
 	if (map_udc_shm(st, req->total_bytes) != 0) {
 		resp->status = -4;
+		resp->rss_kb = pre_rss_kb;
+		fprintf(stderr,
+		    "cam3ad: WARN UDC_STAGEB map_udc_shm(%u) failed (status=-4 stock_so=0 rss=%uKB)\n",
+		    req->total_bytes, pre_rss_kb);
+		fflush(stderr);
 		return;
 	}
 	cam3ad_udc_stageb_stats_t sb_st;
@@ -2561,6 +2604,7 @@ cam3ad_handle_udc_stageb_raw(cam3ad_state_t *st, const cam3ad_udc_stageb_req_t *
 	    req->width, req->height, req->stride, req->bayer & 3u, bl, wl,
 	    (req->iso > 0) ? req->iso : 800, req->min_net_ratio, &sb_st);
 	unmap_udc_shm_keep_file(st);
+	cam3ad_m3_trim_heap();
 	resp->status = rc;
 	resp->proc_us = (uint32_t)(mono_us() - t0);
 	resp->used_stock_tflite = (rc == 0 && sb_st.used_stock_tflite) ? 1u : 0u;
@@ -2573,12 +2617,18 @@ cam3ad_handle_udc_stageb_raw(cam3ad_state_t *st, const cam3ad_udc_stageb_req_t *
 	if (rc == 0) st->frames_udc_stageb++;
 	resp->frames_processed = st->frames_udc_stageb;
 	fprintf(stderr,
-	    "cam3ad: UDC_STAGEB %ux%u iso=%d haze=%.2f glare=%.2f status=%d tile=%u(%ut) "
-	    "noise=%.2f->%.2f(+%.2fdB) %.1fms rss=%uKB\n",
+	    "cam3ad: UDC_STAGEB %ux%u iso=%d haze=%.2f glare=%.2f status=%d stock_so=%u "
+	    "stock_so_init_rc=%d tile=%u(%ut) noise=%.2f->%.2f(+%.2fdB) %.1fms rss=%uKB\n",
 	    req->width, req->height, req->iso, req->haze_index, req->glare_score,
-	    resp->status, resp->tile_size, resp->tiles_run,
+	    resp->status, resp->used_stock_tflite, st->udc_stageb_init_rc,
+	    resp->tile_size, resp->tiles_run,
 	    resp->noise_before_dn, resp->noise_after_dn, resp->snr_gain_db,
 	    (double)resp->proc_us / 1000.0, resp->rss_kb);
+	if (resp->status != 0 || resp->used_stock_tflite != 1u) {
+		fprintf(stderr,
+		    "cam3ad: WARN UDC_STAGEB anomaly (status=%d stock_so=%u stock_so_init_rc=%d rss=%uKB)\n",
+		    resp->status, resp->used_stock_tflite, st->udc_stageb_init_rc, resp->rss_kb);
+	}
 	fflush(stderr);
 }
 
@@ -2595,6 +2645,46 @@ release_m3_mf_shm(cam3ad_state_t *st)
 		(void)ftruncate(st->m3_mf_shm_fd, 0);
 		close(st->m3_mf_shm_fd);
 		st->m3_mf_shm_fd = -1;
+	}
+}
+
+static void
+cam3ad_reclaim_cross_camera(cam3ad_state_t *st, const char *reason,
+    bool park_m4, bool drop_mfnr_models, bool drop_udc_shm, bool drop_m3_shm)
+{
+	if (st == NULL) return;
+	const uint32_t pre_rss_kb = cam3ad_m4_get_rss_kb();
+	bool m4_parked = false;
+	uint32_t m4_shots = 0u, m4_bufs = 0u;
+	if (park_m4 && (st->m4_rt.active || st->m4_shm != NULL)) {
+		cam3ad_m4_teardown_all(st, &m4_shots, &m4_bufs);
+		m4_parked = true;
+	}
+	bool m3_shm_dropped = false;
+	if (drop_m3_shm && (st->m3_mf_shm != NULL || st->m3_mf_shm_fd >= 0)) {
+		release_m3_mf_shm(st);
+		m3_shm_dropped = true;
+	}
+	bool udc_shm_dropped = false;
+	if (drop_udc_shm && (st->udc_shm != NULL || st->udc_shm_fd >= 0)) {
+		release_udc_shm(st);
+		udc_shm_dropped = true;
+	}
+	uint32_t rel_modes = 0u;
+	if (drop_mfnr_models && st->mfnr_ctx.initialized &&
+	    (st->mfnr_ctx.loaded_modes_mask != 0u || st->mfnr_ctx.model_loaded)) {
+		rel_modes = cam3ad_mfnr_release_models(&st->mfnr_ctx);
+	}
+	const uint64_t purged_svm = cam3ad_ocl_svm_cache_purge();
+	if (m4_parked || rel_modes > 0u || purged_svm > 0ULL || m3_shm_dropped || udc_shm_dropped) {
+		cam3ad_m3_trim_heap();
+		fprintf(stderr,
+		    "cam3ad: RECLAIM (%s) m4_parked=%u(shots=%u bufs=%u) mfnr_rel=%u "
+		    "shm_drop=%u/%u svm_purged=%lluB rss=%uKB->%uKB\n",
+		    reason ? reason : "cross", m4_parked ? 1u : 0u, m4_shots, m4_bufs,
+		    rel_modes, m3_shm_dropped ? 1u : 0u, udc_shm_dropped ? 1u : 0u,
+		    (unsigned long long)purged_svm, pre_rss_kb, cam3ad_m4_get_rss_kb());
+		fflush(stderr);
 	}
 }
 
@@ -2631,6 +2721,23 @@ static int      m3_m4_cb_park_warm(void *u)
 	return 0;
 }
 static void     m3_m4_cb_release_shm(void *u) { release_m3_mf_shm((cam3ad_state_t *)u); }
+static void
+m3_m4_cb_release_m3_session(void *u)
+{
+	cam3ad_state_t *st = (cam3ad_state_t *)u;
+	if (st == NULL) return;
+	const uint32_t pre_rss = cam3ad_m4_get_rss_kb();
+	const uint32_t rel = cam3ad_mfnr_release_models(&st->mfnr_ctx);
+	const uint64_t svm_p = cam3ad_ocl_svm_cache_purge();
+	cam3ad_m3_trim_heap();
+	const uint32_t post_rss = cam3ad_m4_get_rss_kb();
+	if (rel > 0u || svm_p > 0ULL) {
+		fprintf(stderr,
+		    "cam3ad: M3_SESSION_RELEASE mfnr_rel=%u svm_purged=%lluB rss=%uKB->%uKB\n",
+		    rel, (unsigned long long)svm_p, pre_rss, post_rss);
+		fflush(stderr);
+	}
+}
 
 static int
 m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
@@ -2750,20 +2857,23 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 			fflush(stderr);
 		}
 	}
-	if (!st->mfnr_ctx.initialized && !st->mfnr_tried && st->m3_shims_registered &&
-	    (req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u) {
+	const cam3ad_m3_route_t pre_route = cam3ad_m3_select_route(req);
+	const bool need_stock_mfnr = (pre_route != CAM3AD_M3_ROUTE_BYPASS_1F) &&
+	    ((req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u);
+	if (!st->mfnr_ctx.initialized && !st->mfnr_tried && st->m3_shims_registered && need_stock_mfnr) {
 		st->mfnr_tried = true;
 		char xml_path[512] = { 0 }, etc_dir[512] = { 0 };
 		snprintf(etc_dir, sizeof(etc_dir), "%s/etc_camera", st->lib_dir);
 		if (cam3ad_mfnr_resolve_xml_path(etc_dir, NX_MFNR_MODE_NORMAL, false, xml_path, sizeof(xml_path)) != 0) {
 			(void)cam3ad_mfnr_resolve_xml_path(st->lib_dir, NX_MFNR_MODE_NORMAL, false, xml_path, sizeof(xml_path));
 		}
+		/* Load Stock ELFs ONLY (call_model_init=false): never eagerly pin Day mode=1 alongside Night mode=2! */
 		st->mfnr_init_rc = cam3ad_mfnr_init(&st->mfnr_ctx, &st->elf, xml_path[0] ? xml_path : NULL,
-		    NX_MFNR_MODE_NORMAL, true);
+		    NX_MFNR_MODE_NORMAL, false);
 		if (st->mfnr_init_rc == 0) {
 			fprintf(stderr,
-			    "cam3ad: Stock libmfnr_network.so init OK (mode=%d hdr_ready=%u xml=%s)\n",
-			    st->mfnr_ctx.mode_id, st->mfnr_ctx.hdr_ready ? 1u : 0u,
+			    "cam3ad: Stock libmfnr_network.so ELF ready (lazy-single-mode hdr_ready=%u xml=%s)\n",
+			    st->mfnr_ctx.hdr_ready ? 1u : 0u,
 			    st->mfnr_ctx.xml_path[0] ? st->mfnr_ctx.xml_path : "(none)");
 		} else {
 			fprintf(stderr,
@@ -2774,24 +2884,9 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 		}
 		fflush(stderr);
 	}
-	if (st->mfnr_ctx.initialized && !st->mfnr_night_tried &&
-	    (req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u &&
-	    (req->flags & CAM3AD_M3_MF_F_NIGHT_MODE) != 0u &&
-	    req->camera_id != 30u) {
-		st->mfnr_night_tried = true;
-		char night_xml[512] = { 0 }, etc_dir[512] = { 0 };
-		snprintf(etc_dir, sizeof(etc_dir), "%s/etc_camera", st->lib_dir);
-		if (cam3ad_mfnr_resolve_xml_path(etc_dir, NX_MFNR_MODE_NIGHT, false, night_xml, sizeof(night_xml)) != 0) {
-			(void)cam3ad_mfnr_resolve_xml_path(st->lib_dir, NX_MFNR_MODE_NIGHT, false, night_xml, sizeof(night_xml));
-		}
-		int nrc = cam3ad_mfnr_ensure_mode(&st->mfnr_ctx, night_xml[0] ? night_xml : NULL, NX_MFNR_MODE_NIGHT);
-		fprintf(stderr, "cam3ad: Stock libmfnr_network.so Night XML (mode=%d) %s rc=%d xml=%s\n",
-		    NX_MFNR_MODE_NIGHT, (nrc == 0) ? "OK" : "FAILED", nrc, night_xml[0] ? night_xml : "(missing)");
-		fflush(stderr);
-	}
 	const bool skip_m4 = (req->flags & CAM3AD_M3_MF_F_SKIP_M4_ISP) != 0u;
 	const uint32_t req_sid = (req->camera_id == 2u) ? 3u : 1u;
-	/* Fast-fail BEFORE unpacking 5-8 frames if target sensor tuning (e.g. OV50D40 UW) is absent. */
+	/* Fast-fail BEFORE parking M4 / loading TFLite / unpacking frames if target tuning is absent. */
 	if (!skip_m4) {
 		void *chk_tdm = (req_sid == 1u)
 		    ? st->tdm
@@ -2801,7 +2896,51 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 			return;
 		}
 	}
-	if (map_m3_mf_shm(st, req->total_shm_bytes) != 0) { resp->status = -2; return; }
+	/* Park inactive M4 warm (~125 MiB) & drop UDC SHM BEFORE loading Stock libmfnr_network.so
+	 * so M4 and M3 TFLite NEVER coexist in RAM! */
+	cam3ad_reclaim_cross_camera(st, need_stock_mfnr ? "pre-m3-mf-park" : "pre-m3-mf",
+	    need_stock_mfnr, false, true, false);
+	uint32_t stock_unfaulted_mb = 0u;
+	if (st->mfnr_ctx.initialized && need_stock_mfnr) {
+		const bool want_night = ((req->flags & CAM3AD_M3_MF_F_NIGHT_MODE) != 0u) &&
+		    (req->camera_id != 30u) && !st->mfnr_night_missing;
+		const int32_t want_mode = want_night ? NX_MFNR_MODE_NIGHT : NX_MFNR_MODE_NORMAL;
+		const uint32_t pre_model_rss = cam3ad_m4_get_rss_kb();
+		char mode_xml[512] = { 0 }, etc_dir[512] = { 0 };
+		snprintf(etc_dir, sizeof(etc_dir), "%s/etc_camera", st->lib_dir);
+		if (cam3ad_mfnr_resolve_xml_path(etc_dir, want_mode, false, mode_xml, sizeof(mode_xml)) != 0) {
+			(void)cam3ad_mfnr_resolve_xml_path(st->lib_dir, want_mode, false, mode_xml, sizeof(mode_xml));
+		}
+		const uint32_t want_bit = (want_mode >= 0 && want_mode < 31) ? (1u << (uint32_t)want_mode) : 0u;
+		int mrc = ((st->mfnr_ctx.loaded_modes_mask & ~want_bit) != 0u)
+		    ? cam3ad_mfnr_switch_single_mode(&st->mfnr_ctx, mode_xml[0] ? mode_xml : NULL, want_mode)
+		    : cam3ad_mfnr_ensure_mode(&st->mfnr_ctx, mode_xml[0] ? mode_xml : NULL, want_mode);
+		if (mrc != 0 && want_night) {
+			st->mfnr_night_missing = true;
+			char norm_xml[512] = { 0 };
+			if (cam3ad_mfnr_resolve_xml_path(etc_dir, NX_MFNR_MODE_NORMAL, false, norm_xml, sizeof(norm_xml)) != 0) {
+				(void)cam3ad_mfnr_resolve_xml_path(st->lib_dir, NX_MFNR_MODE_NORMAL, false, norm_xml, sizeof(norm_xml));
+			}
+			mrc = cam3ad_mfnr_switch_single_mode(&st->mfnr_ctx,
+			    norm_xml[0] ? norm_xml : (st->mfnr_ctx.xml_path[0] ? st->mfnr_ctx.xml_path : NULL),
+			    NX_MFNR_MODE_NORMAL);
+		}
+		const uint32_t post_model_rss = cam3ad_m4_get_rss_kb();
+		const uint32_t loaded_mb = (post_model_rss > pre_model_rss)
+		    ? ((post_model_rss - pre_model_rss + 1023u) / 1024u) : 0u;
+		stock_unfaulted_mb = (CAM3AD_M3_STOCK_SO_EXTRA_MB > loaded_mb)
+		    ? (CAM3AD_M3_STOCK_SO_EXTRA_MB - loaded_mb) : 0u;
+		fprintf(stderr,
+		    "cam3ad: Stock libmfnr_network.so single-mode=%d %s rc=%d mask=%#x rss=%uKB->%uKB(+%uMB unfaulted=%uMB)\n",
+		    st->mfnr_ctx.mode_id, (mrc == 0) ? "OK" : "FAILED", mrc,
+		    st->mfnr_ctx.loaded_modes_mask, pre_model_rss, post_model_rss, loaded_mb, stock_unfaulted_mb);
+		fflush(stderr);
+	}
+	if (map_m3_mf_shm(st, req->total_shm_bytes) != 0) {
+		m3_m4_cb_release_m3_session(st);
+		resp->status = -2;
+		return;
+	}
 
 	cam3ad_m3_m4_fusion_ops_t ops;
 	memset(&ops, 0, sizeof(ops));
@@ -2813,6 +2952,8 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	ops.stock_mfnr_ctx = st->mfnr_ctx.initialized ? (void *)&st->mfnr_ctx : NULL;
 	ops.render_m4_still = m3_m4_cb_render_still;
 	ops.stock_so_init_rc = st->mfnr_init_rc;
+	ops.release_m3_session = m3_m4_cb_release_m3_session;
+	ops.stock_so_extra_mb = stock_unfaulted_mb;
 
 	/* When !skip_m4, pass NULL out_dst so m3_m4_cb_render_still maps st->m4_shm lazily AFTER M3
 	 * frees all RAW16 frames (zero dangling pointer after park_m4_warm & saves 20 MiB at M3 peak). */
@@ -2843,6 +2984,9 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 		free(raw_tmp);
 	}
 	if (resp->status == 0) st->frames_m3_mf++;
+	st->m3_last_activity_us = mono_us();
+	/* Defense-in-depth: ensure 0 Stock MFNR TFLite models remain pinned after any M3 path */
+	m3_m4_cb_release_m3_session(st);
 	const uint32_t used_stock_so = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0u) ? 1u : 0u;
 	const uint32_t used_ocl_fb   = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_OCL) != 0u) ? 1u : 0u;
 	fprintf(stderr,
@@ -2874,7 +3018,7 @@ cam3ad_handle_m3_status(cam3ad_state_t *st, cam3ad_m3_status_resp_t *resp)
 	cam3ad_stock_opencl_get_stats(&ocl);
 	resp->status = 0;
 	resp->udc_ready = (st->udc_dehaze.initialized && !st->udc_dehaze.using_mock) ? 1u : 0u;
-	resp->mfnr_ready = (st->mfnr_ctx.initialized && st->mfnr_ctx.model_loaded) ? 1u : 0u;
+	resp->mfnr_ready = (st->mfnr_ctx.initialized && !st->mfnr_ctx.using_mock) ? 1u : 0u;
 	resp->hdr_ready = st->mfnr_ctx.hdr_ready ? 1u : 0u;
 	resp->ocl_kernels = (uint32_t)cam3ad_stock_opencl_kernel_count();
 	resp->cur_rss_kb = cam3ad_m3_get_rss_kb();
@@ -4357,6 +4501,16 @@ main(int argc, char **argv)
 				    "cam3ad: M4 idle auto-shutdown after %.1fs (shots=%u live_hw_bufs=%u rss=%uKB)\n",
 				    idle_s, served, hw_bufs, cam3ad_m4_get_rss_kb());
 				fflush(stderr);
+			}
+		}
+		if (st->m4_idle_timeout_sec > 0u && st->m3_last_activity_us > 0ULL &&
+		    st->mfnr_ctx.initialized &&
+		    (st->mfnr_ctx.loaded_modes_mask != 0u || st->mfnr_ctx.model_loaded)) {
+			uint64_t now_us = mono_us();
+			if (now_us >= st->m3_last_activity_us &&
+			    (now_us - st->m3_last_activity_us) >= (uint64_t)st->m4_idle_timeout_sec * 1000000ULL) {
+				cam3ad_reclaim_cross_camera(st, "m3-idle-timeout", false, true, true, true);
+				st->m3_last_activity_us = 0ULL;
 			}
 		}
 		if (pr == 0) continue;

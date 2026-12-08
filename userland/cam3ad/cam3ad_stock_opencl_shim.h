@@ -166,6 +166,7 @@ void     cam3ad_ocl_parallel_for_tid(int count, int min_per_worker,
 int      cam3ad_ocl_get_max_workers(void);
 uint32_t cam3ad_ocl_job_pool_active_workers(void);
 uint64_t cam3ad_ocl_svm_cache_bytes(void);
+uint64_t cam3ad_ocl_svm_cache_purge(void);
 
 /* Direct C-callable entrypoints for all 32 OpenCL kernels (5 Low-Light MFNR + 27 RawHDR/Deghost) */
 void cam3ad_ocl_kernel_cal_mean_down(

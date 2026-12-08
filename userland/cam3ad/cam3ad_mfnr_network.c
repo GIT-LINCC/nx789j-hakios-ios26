@@ -9,6 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#endif
 
 /* Verified Stock NX789J XML camera noise profiles from /vendor/etc/camera/mfnr_network_denoise_config*.xml */
 static const cam3ad_mfnr_stock_noise_profile_t k_stock_profiles[] = {
@@ -325,13 +328,64 @@ cam3ad_mfnr_ensure_mode(cam3ad_mfnr_ctx_t *ctx, const char *xml_path, int32_t mo
 	return 0;
 }
 
+uint32_t
+cam3ad_mfnr_release_models(cam3ad_mfnr_ctx_t *ctx)
+{
+	if (ctx == NULL || !ctx->initialized || ctx->ops.model_release == NULL) {
+		return 0u;
+	}
+	uint32_t released = 0u;
+	if (ctx->loaded_modes_mask != 0u) {
+		for (int32_t m = 1; m < 31; m++) {
+			if ((ctx->loaded_modes_mask & (1u << (uint32_t)m)) != 0u) {
+				ctx->ops.model_release(m);
+				released++;
+			}
+		}
+	} else if (ctx->model_loaded) {
+		ctx->ops.model_release(ctx->mode_id);
+		released = 1u;
+	}
+	ctx->loaded_modes_mask = 0u;
+	ctx->model_loaded = false;
+	if (released > 0u) {
+		ctx->model_releases += (uint64_t)released;
+	}
+	return released;
+}
+
+int
+cam3ad_mfnr_switch_single_mode(cam3ad_mfnr_ctx_t *ctx, const char *xml_path, int32_t target_mode)
+{
+	if (ctx == NULL || !ctx->initialized) return -1;
+	if (target_mode < 1 || target_mode >= 31) return -2;
+	const uint32_t target_bit = (1u << (uint32_t)target_mode);
+	if (ctx->loaded_modes_mask == target_bit && ctx->model_loaded) {
+		ctx->mode_id = target_mode;
+		return 0;
+	}
+	/* Enforce strict single-mode residency: release ALL currently loaded modes first */
+	if (ctx->loaded_modes_mask != 0u || ctx->model_loaded) {
+		(void)cam3ad_mfnr_release_models(ctx);
+#ifdef __APPLE__
+		malloc_zone_pressure_relief(NULL, 0);
+#endif
+	}
+	int rc = cam3ad_mfnr_ensure_mode(ctx, xml_path, target_mode);
+	if (rc == 0) {
+		ctx->mode_id = target_mode;
+	}
+	return rc;
+}
+
 static nx_mfnr_denoising_resource_t *
 create_res_for_desc(cam3ad_mfnr_ctx_t *ctx, const cam3ad_mfnr_frame_desc_t *desc)
 {
 	int32_t iso_local[CAM3AD_MFNR_MAX_FRAMES];
 	memcpy(iso_local, desc->iso, sizeof(iso_local));
 	const int32_t mode_id = (desc->mode_id > 0) ? desc->mode_id : ctx->mode_id;
-	if (ctx->loaded_modes_mask != 0u && !cam3ad_mfnr_mode_is_loaded(ctx, mode_id)) {
+	const bool requires_xml_mode = (ctx->ops.model_init_with_xml != NULL && ctx->xml_path[0] != '\0');
+	if ((ctx->loaded_modes_mask != 0u || requires_xml_mode) && !cam3ad_mfnr_mode_is_loaded(ctx, mode_id)) {
 		fprintf(stderr, "cam3ad_mfnr: refusing unloaded mode_id=%d (loaded_mask=%#x cam_id=%d)\n",
 		    mode_id, ctx->loaded_modes_mask, desc->camera_id);
 		return NULL;

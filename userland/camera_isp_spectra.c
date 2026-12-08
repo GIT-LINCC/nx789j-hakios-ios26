@@ -4783,9 +4783,11 @@ static bool g_udc_bridge_cli_inited = false;
 static uint64_t g_udc_bridge_seq = 0ULL;
 static bool g_m4_still_active = false;
 static uint32_t g_m4_consec_fails = 0u;
+static uint32_t g_m4_last_sensor_id = 0u;
 static bool g_m4_breaker_tripped = false;
 static bool g_m4_uw_tuning_missing = false;
 static uint32_t g_m3_mf_consec_fails = 0u;
+static uint32_t g_m3_mf_last_sensor_id = 0u;
 static bool g_m3_mf_breaker_tripped = false;
 static uint64_t g_swreg_seq = 0ULL;
 
@@ -5049,6 +5051,10 @@ sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera
 		g_m4_uw_tuning_missing = true;
 		uw_miss_now = true;
 	} else {
+		if (!g_m4_breaker_tripped && g_m4_last_sensor_id != 0u && g_m4_last_sensor_id != f->sensor) {
+			g_m4_consec_fails = 0u;
+		}
+		g_m4_last_sensor_id = f->sensor;
 		newly_tripped = sp_m4_breaker_record(&g_m4_consec_fails, &g_m4_breaker_tripped,
 		    REDWOOD_M4_DEFAULT_FAIL_THRESHOLD, false);
 		fails_after = g_m4_consec_fails;
@@ -5275,6 +5281,10 @@ isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwo
 		g_m4_uw_tuning_missing = true;
 		uw_miss_now = true;
 	} else {
+		if (!g_m3_mf_breaker_tripped && g_m3_mf_last_sensor_id != 0u && g_m3_mf_last_sensor_id != f->sensor) {
+			g_m3_mf_consec_fails = 0u;
+		}
+		g_m3_mf_last_sensor_id = f->sensor;
 		newly_tripped = sp_m4_breaker_record(&g_m3_mf_consec_fails, &g_m3_mf_breaker_tripped,
 		    REDWOOD_M3_MF_DEFAULT_FAIL_THRESH, false);
 		fails_after = g_m3_mf_consec_fails;
@@ -6137,6 +6147,15 @@ sp_udc_stock_rpc_bridge_cb(void *ctx,
 	const bool repacked = (y_stride != (size_t)width || uv_stride != (size_t)width ||
 	    uv != y + (size_t)width * (size_t)height);
 
+	/* Release stale 20 MiB Rear M4 SHM from cameracaptured on Rear -> Front UDC switch
+	 * (acquire & release g_swreg_lock strictly BEFORE g_udc_bridge_lock: 0 lock nesting). */
+	pthread_mutex_lock(&g_swreg_lock);
+	if (g_swreg_cli_inited && (g_swreg_cli.m4_shm != NULL || g_m4_still_active)) {
+		cam3ad_client_release_m4_shm(&g_swreg_cli);
+		g_m4_still_active = false;
+	}
+	pthread_mutex_unlock(&g_swreg_lock);
+
 	cam3ad_udc_dehaze_resp_t resp;
 	memset(&resp, 0, sizeof(resp));
 
@@ -6205,9 +6224,11 @@ isp_spectra_shutdown(void)
 
 	pthread_mutex_lock(&g_swreg_lock);
 	g_m4_consec_fails = 0u;
+	g_m4_last_sensor_id = 0u;
 	g_m4_breaker_tripped = false;
 	g_m4_uw_tuning_missing = false;
 	g_m3_mf_consec_fails = 0u;
+	g_m3_mf_last_sensor_id = 0u;
 	g_m3_mf_breaker_tripped = false;
 	if (g_swreg_cli_inited) {
 		cam3ad_client_close(&g_swreg_cli);

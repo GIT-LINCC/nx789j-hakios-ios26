@@ -7094,10 +7094,16 @@ nx_exp_pipe_max_vts(const struct nx_live_exp_pipe *p, uint32_t written_vts, uint
 #define NX_OIS_STAT_MOVIE           2u
 #define NX_OIS_STAT_ON              3u
 
-#define NX_OIS_FAULT_THRESH         3u     /* consecutive faults before safe center-hold degrade */
-#define NX_OIS_WDOG_PERIOD_FRAMES   30u    /* periodic 0x7011 readback interval (~1s @ 30fps) */
-#define NX_OIS_WDOG_MIN_VBI_US      1200u  /* skip periodic probe during short HFR VBI (<1.2ms) */
-#define NX_OIS_MAX_PLAN_OPS         4u
+#define NX_OIS_FAULT_THRESH          3u     /* consecutive faults before safe center-hold degrade */
+#define NX_OIS_WDOG_PERIOD_FRAMES    30u    /* periodic 0x7011 readback interval (~1s @ 30fps) */
+#define NX_OIS_WDOG_MIN_VBI_US       1200u  /* skip periodic probe during short HFR VBI (<1.2ms) */
+#define NX_OIS_MAX_PLAN_OPS          4u
+#define NX_OIS_MAX_RECOV_PER_SESSION 3u     /* max watchdog smooth re-lock attempts per session */
+#define NX_OIS_RECOV_COOLDOWN_FRAMES 60u    /* ~2s anti-oscillation cooldown between recoveries */
+
+#define NX_OIS_WDOG_ACT_NONE         0u     /* healthy or strike-1 fast re-probe next frame */
+#define NX_OIS_WDOG_ACT_RECOVER      1u     /* strike-2 within budget: bounded smooth EnableOIS re-lock */
+#define NX_OIS_WDOG_ACT_DEGRADE      2u     /* strike-3 or budget exhausted: safe center-hold degrade */
 
 struct nx_ois_reg_op {
 	uint16_t reg;
@@ -7126,8 +7132,14 @@ struct nx_ois_fsm {
 	uint32_t fault_latched;     /* 1 = watchdog tripped -> center-hold until re-init/sysctl=1 */
 	uint32_t cal_applied;       /* 1 = OTP 0x108A..0x1090 written */
 	uint32_t last_rb;           /* last 0x7011 readback value (0xffff on NACK) */
+	uint32_t submode_rb;        /* last observational 0x7013 readback (0xffff if unread/NACK) */
+	uint32_t session_recov;     /* smooth watchdog recoveries used in current stream session */
+	uint32_t recov_attempts;    /* cumulative watchdog smooth recovery attempts */
+	uint32_t recov_ok;          /* cumulative successful watchdog smooth recoveries */
+	uint32_t servo_off_cnt;     /* cumulative clean factory ServoOff+Standby exits (0mA coil) */
 	uint64_t ok_checks;         /* cumulative verified enable/switch/watchdog checks (ois_ok=) */
 	uint64_t wdog_next_frame;   /* next session_frames tick for periodic watchdog readback */
+	uint64_t recov_cooldown_frame; /* earliest session_frames eligible for next recovery */
 };
 
 static inline uint32_t
@@ -7161,8 +7173,14 @@ nx_ois_fsm_init(struct nx_ois_fsm *f, uint32_t enable)
 	__atomic_store_n(&f->fault_latched, 0u, __ATOMIC_RELAXED);
 	__atomic_store_n(&f->cal_applied, 0u, __ATOMIC_RELAXED);
 	__atomic_store_n(&f->last_rb, 0xffffu, __ATOMIC_RELAXED);
+	__atomic_store_n(&f->submode_rb, 0xffffu, __ATOMIC_RELAXED);
+	f->session_recov = 0u;
+	__atomic_store_n(&f->recov_attempts, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&f->recov_ok, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&f->servo_off_cnt, 0u, __ATOMIC_RELAXED);
 	__atomic_store_n(&f->ok_checks, 0ULL, __ATOMIC_RELAXED);
 	f->wdog_next_frame = 0u;
+	f->recov_cooldown_frame = 0u;
 }
 
 static inline void
@@ -7175,10 +7193,13 @@ nx_ois_fsm_on_stream_start(struct nx_ois_fsm *f, uint32_t enable)
 	__atomic_store_n(&f->live_stat, NX_OIS_STAT_OFF, __ATOMIC_RELAXED);
 	f->abi_mode = REDWOOD_CAM_OIS_CENTER;
 	f->consec_err = 0u;
+	f->session_recov = 0u;
 	__atomic_store_n(&f->fault_latched, 0u, __ATOMIC_RELAXED);
 	__atomic_store_n(&f->cal_applied, 0u, __ATOMIC_RELAXED);
 	__atomic_store_n(&f->last_rb, 0xffffu, __ATOMIC_RELAXED);
+	__atomic_store_n(&f->submode_rb, 0xffffu, __ATOMIC_RELAXED);
 	f->wdog_next_frame = NX_OIS_WDOG_PERIOD_FRAMES;
+	f->recov_cooldown_frame = 0u;
 }
 
 static inline void
@@ -7191,6 +7212,7 @@ nx_ois_fsm_on_stream_stop(struct nx_ois_fsm *f)
 	f->abi_mode = REDWOOD_CAM_OIS_CENTER;
 	f->consec_err = 0u;
 	f->wdog_next_frame = 0u;
+	f->recov_cooldown_frame = 0u;
 }
 
 static inline void
@@ -7202,9 +7224,11 @@ nx_ois_fsm_set_enable(struct nx_ois_fsm *f, uint32_t enable)
 	uint32_t en = (enable != 0u) ? 1u : 0u;
 	f->enable = en;
 	if (en != 0u) {
-		/* Runtime re-enable clears latched watchdog fault for clean recovery */
+		/* Runtime re-enable clears latched watchdog fault & recovery budget for clean recovery */
 		__atomic_store_n(&f->fault_latched, 0u, __ATOMIC_RELAXED);
 		f->consec_err = 0u;
+		f->session_recov = 0u;
+		f->recov_cooldown_frame = 0u;
 	}
 }
 
@@ -7328,18 +7352,22 @@ nx_ois_fsm_wdog_due(const struct nx_ois_fsm *f, uint64_t session_frames, uint32_
 	    vbi_us >= NX_OIS_WDOG_MIN_VBI_US && session_frames >= f->wdog_next_frame);
 }
 
-static inline bool
-nx_ois_fsm_on_wdog_sample(struct nx_ois_fsm *f, bool rb_ok, uint16_t rb_val, uint64_t session_frames)
+static inline uint32_t
+nx_ois_fsm_on_wdog_sample_ex(struct nx_ois_fsm *f, bool rb_ok, uint16_t rb_val,
+    bool sub_ok, uint16_t sub_val, uint64_t session_frames)
 {
 	if (f == NULL) {
-		return false;
+		return NX_OIS_WDOG_ACT_NONE;
 	}
 	__atomic_store_n(&f->last_rb, rb_ok ? (uint32_t)rb_val : 0xffffu, __ATOMIC_RELAXED);
+	if (sub_ok) {
+		__atomic_store_n(&f->submode_rb, (uint32_t)sub_val, __ATOMIC_RELAXED);
+	}
 	if (rb_ok && rb_val == NX_DW9784_OIS_ON) {
 		f->consec_err = 0u;
 		(void)__atomic_add_fetch(&f->ok_checks, 1ULL, __ATOMIC_RELAXED);
 		f->wdog_next_frame = session_frames + NX_OIS_WDOG_PERIOD_FRAMES;
-		return false;
+		return NX_OIS_WDOG_ACT_NONE;
 	}
 	(void)__atomic_add_fetch(&f->total_err, 1u, __ATOMIC_RELAXED);
 	f->consec_err++;
@@ -7347,10 +7375,92 @@ nx_ois_fsm_on_wdog_sample(struct nx_ois_fsm *f, bool rb_ok, uint16_t rb_val, uin
 		__atomic_store_n(&f->fault_latched, 1u, __ATOMIC_RELAXED);
 		__atomic_store_n(&f->live_stat, NX_OIS_STAT_OFF, __ATOMIC_RELAXED);
 		f->abi_mode = REDWOOD_CAM_OIS_CENTER;
-		return true;
+		return NX_OIS_WDOG_ACT_DEGRADE;
 	}
 	f->wdog_next_frame = session_frames + 1u;
-	return false;
+	if (f->consec_err == 2u &&
+	    f->session_recov < NX_OIS_MAX_RECOV_PER_SESSION &&
+	    session_frames >= f->recov_cooldown_frame) {
+		return NX_OIS_WDOG_ACT_RECOVER;
+	}
+	return NX_OIS_WDOG_ACT_NONE;
+}
+
+static inline __attribute__((unused)) bool
+nx_ois_fsm_on_wdog_sample(struct nx_ois_fsm *f, bool rb_ok, uint16_t rb_val, uint64_t session_frames)
+{
+	return nx_ois_fsm_on_wdog_sample_ex(f, rb_ok, rb_val, false, 0xffffu, session_frames) ==
+	    NX_OIS_WDOG_ACT_DEGRADE;
+}
+
+/* Record bounded smooth re-lock outcome triggered by NX_OIS_WDOG_ACT_RECOVER.
+ * Returns true if recovery failed and caller MUST issue safe center-hold degrade. */
+static inline bool
+nx_ois_fsm_on_recovery_result(struct nx_ois_fsm *f, const struct nx_ois_plan *plan,
+    bool writes_ok, bool rb_ok, uint16_t rb_val, uint64_t session_frames)
+{
+	if (f == NULL || plan == NULL) {
+		return false;
+	}
+	f->session_recov++;
+	(void)__atomic_add_fetch(&f->recov_attempts, 1u, __ATOMIC_RELAXED);
+	__atomic_store_n(&f->last_rb, rb_ok ? (uint32_t)rb_val : 0xffffu, __ATOMIC_RELAXED);
+	bool ok = writes_ok && (plan->verify_reg0 == 0u || (rb_ok && rb_val == plan->verify_exp0));
+	if (ok && plan->target_stat != NX_OIS_STAT_OFF) {
+		__atomic_store_n(&f->live_stat, plan->target_stat, __ATOMIC_RELAXED);
+		f->abi_mode = plan->target_abi;
+		f->consec_err = 0u;
+		__atomic_store_n(&f->last_active_stat, plan->target_stat, __ATOMIC_RELAXED);
+		(void)__atomic_add_fetch(&f->recov_ok, 1u, __ATOMIC_RELAXED);
+		(void)__atomic_add_fetch(&f->ok_checks, 1ULL, __ATOMIC_RELAXED);
+		f->recov_cooldown_frame = session_frames + NX_OIS_RECOV_COOLDOWN_FRAMES;
+		f->wdog_next_frame = session_frames + NX_OIS_WDOG_PERIOD_FRAMES;
+		return false;
+	}
+	(void)__atomic_add_fetch(&f->total_err, 1u, __ATOMIC_RELAXED);
+	__atomic_store_n(&f->fault_latched, 1u, __ATOMIC_RELAXED);
+	__atomic_store_n(&f->live_stat, NX_OIS_STAT_OFF, __ATOMIC_RELAXED);
+	f->abi_mode = REDWOOD_CAM_OIS_CENTER;
+	return true;
+}
+
+/* Plan factory post-VCM-park DisableOIS/ServoOff (0x7012=1, 0x7011=0x0002, verified in
+ * com.zte.sensormodule.zte_ov50e40_aston.bin OISDriver) + DSP standby (0xD002=0x0000)
+ * for 0 mA residual coil current before cutting ldom7 / GPIO111. */
+static inline bool
+nx_ois_fsm_plan_servo_off(struct nx_ois_plan *plan)
+{
+	if (plan == NULL) {
+		return false;
+	}
+	plan->ops[0].reg = NX_DW9784_REG_OIS_MODE;
+	plan->ops[0].val = 0x0001u;
+	plan->ops[0].delay_us = 1000u;
+	plan->ops[1].reg = NX_DW9784_REG_OIS_CENTER;
+	plan->ops[1].val = NX_DW9784_OIS_SERVO_OFF;
+	plan->ops[1].delay_us = 1000u;
+	plan->ops[2].reg = NX_DW9784_REG_PWR_DN;
+	plan->ops[2].val = 0x0000u;
+	plan->ops[2].delay_us = 1000u;
+	plan->nops = 3u;
+	plan->verify_reg0 = 0u;
+	plan->verify_exp0 = 0u;
+	plan->target_stat = NX_OIS_STAT_OFF;
+	plan->target_abi = REDWOOD_CAM_OIS_CENTER;
+	plan->is_noop = false;
+	return true;
+}
+
+static inline void
+nx_ois_fsm_on_servo_off(struct nx_ois_fsm *f, bool ok)
+{
+	if (f == NULL) {
+		return;
+	}
+	if (ok) {
+		(void)__atomic_add_fetch(&f->servo_off_cnt, 1u, __ATOMIC_RELAXED);
+	}
+	nx_ois_fsm_on_stream_stop(f);
 }
 /* REDWOOD_OIS_FSM_END */
 
@@ -7360,6 +7470,7 @@ static struct nx_ois_fsm nx_live_ois_fsm = {
 	.abi_mode = REDWOOD_CAM_OIS_CENTER,
 	.desired_abi = REDWOOD_CAM_OIS_STILL,
 	.last_rb = 0xffffu,
+	.submode_rb = 0xffffu,
 };
 
 static struct nx_live_exp_pipe nx_live_exp_pipe = {
@@ -7517,7 +7628,7 @@ nx_live_spec_for(uint32_t sensor)
 }
 
 static void
-nx_live_reset_sensor_defaults_locked(const struct nx_live_sensor_spec *sp)
+nx_live_reset_sensor_defaults_locked(const struct nx_live_sensor_spec *sp, bool keep_ois_desired)
 {
 	nx_exp_pipe_reset(&nx_live_exp_pipe, sp->exp_frame_delay,
 	    sp->init_vts, sp->init_exp, sp->init_gain);
@@ -7527,7 +7638,9 @@ nx_live_reset_sensor_defaults_locked(const struct nx_live_sensor_spec *sp)
 	nx_live_vcm_ok = false;
 	nx_live_vcm_pos = NX_DW9784_INIT_CODE;
 	nx_ois_fsm_on_stream_stop(&nx_live_ois_fsm);
-	nx_live_ois_fsm.desired_abi = REDWOOD_CAM_OIS_STILL;
+	if (!keep_ois_desired || sp->sensor != 1u || nx_live_ois_fsm.desired_abi > REDWOOD_CAM_OIS_ON) {
+		nx_live_ois_fsm.desired_abi = REDWOOD_CAM_OIS_STILL;
+	}
 	nx_live_active_focus = (sp->sensor == 1u && nx_live_af_enable != 0u) ?
 	    NX_DW9784_INIT_CODE : REDWOOD_CAMERA_NO_FOCUS;
 	nx_live_staged_focus = nx_live_active_focus;
@@ -7539,8 +7652,10 @@ nx_live_reset_sensor_defaults_locked(const struct nx_live_sensor_spec *sp)
 	nx_live_req_pending = false;
 	nx_live_req_focus = NX_DW9784_INIT_CODE;
 	nx_live_req_focus_pending = false;
-	nx_live_req_ois_mode = REDWOOD_CAM_OIS_STILL;
-	nx_live_req_ois_pending = false;
+	if (!keep_ois_desired || sp->sensor != 1u) {
+		nx_live_req_ois_mode = REDWOOD_CAM_OIS_STILL;
+		nx_live_req_ois_pending = false;
+	}
 	lck_mtx_unlock(&nx_live_exp_lock);
 }
 
@@ -8260,20 +8375,28 @@ nx_live_vcm_init_locked(void)
 				NX_DW9784_OIS_CAL_REG2,
 				NX_DW9784_OIS_CAL_REG3,
 			};
-			bool cal_wr = true;
-			for (unsigned k = 0u; k < 4u; k++) {
-				if (!s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7,
-				    cal_regs[k], nx_live_ois_cal[k])) {
-					cal_wr = false;
+			bool cal_wr = false;
+			for (unsigned attempt = 0u; attempt < 2u; attempt++) {
+				bool pass_ok = true;
+				for (unsigned k = 0u; k < 4u; k++) {
+					if (!s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7,
+					    cal_regs[k], nx_live_ois_cal[k])) {
+						pass_ok = false;
+						break;
+					}
+				}
+				if (pass_ok) {
+					cal_wr = true;
 					break;
 				}
+				us(1000);
 			}
 			if (cal_wr) {
 				ois_cal_ok = true;
 				__atomic_store_n(&nx_live_ois_fsm.cal_applied, 1u, __ATOMIC_RELAXED);
 				us(1000);
 			} else {
-				say("live: DW9784 OIS OTP cal write (0x108A..0x1090) NACK; continuing\n");
+				say("live: DW9784 OIS OTP cal write (0x108A..0x1090) NACK after retry; continuing\n");
 			}
 		}
 
@@ -8410,7 +8533,9 @@ nx_live_vcm_apply_ois_mode_locked(uint32_t mode)
 	return ok;
 }
 
-/* Periodic VBI safety watchdog: single 0x7011 readback; degrades to center-hold after 3 faults */
+/* Periodic VBI safety watchdog: verifies 0x7011==0x0000 (plus observational 0x7013 readback).
+ * Strike 1 filters 1-frame I2C noise; Strike 2 executes bounded smooth EnableOIS re-lock
+ * (max 3/session, 60-frame cooldown); Strike 3 or failed recovery degrades safely to center-hold. */
 static void
 nx_live_ois_wdog_service_locked(uint32_t vbi_us)
 {
@@ -8421,10 +8546,64 @@ nx_live_ois_wdog_service_locked(uint32_t vbi_us)
 	uint16_t rb_val = 0xffffu;
 	bool rb_ok = s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7,
 	    NX_DW9784_REG_OIS_CENTER, 2u, &rb_val, 2u);
-	if (nx_ois_fsm_on_wdog_sample(&nx_live_ois_fsm, rb_ok, rb_val, nx_live_session_frames)) {
-			nx_live_ois_center_safe_locked();
-		say("live: DW9784 OIS watchdog tripped (rb_ok=%u rb=%#06x err=%u); safely degraded to center-hold (ois_mode=0, VCM AF preserved)\n",
-		    rb_ok ? 1u : 0u, rb_val, nx_live_ois_fsm.total_err);
+	uint16_t sub_val = 0xffffu;
+	bool sub_ok = false;
+	uint32_t cur_stat = __atomic_load_n(&nx_live_ois_fsm.live_stat, __ATOMIC_RELAXED);
+	if (rb_ok && rb_val == NX_DW9784_OIS_ON &&
+	    (cur_stat == NX_OIS_STAT_STILL || cur_stat == NX_OIS_STAT_MOVIE)) {
+		sub_ok = s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7,
+		    NX_DW9784_REG_OIS_SUBMODE, 2u, &sub_val, 2u);
+	}
+	uint32_t act = nx_ois_fsm_on_wdog_sample_ex(&nx_live_ois_fsm,
+	    rb_ok, rb_val, sub_ok, sub_val, nx_live_session_frames);
+	if (act == NX_OIS_WDOG_ACT_RECOVER) {
+		uint32_t rec_abi = nx_live_ois_fsm.desired_abi;
+		if (rec_abi > REDWOOD_CAM_OIS_ON || rec_abi == REDWOOD_CAM_OIS_CENTER) {
+			rec_abi = REDWOOD_CAM_OIS_STILL;
+		}
+		struct nx_ois_plan rec_plan;
+		if (nx_ois_fsm_plan_transition(&nx_live_ois_fsm, rec_abi, true, &rec_plan)) {
+			bool wr_ok = true;
+			for (uint32_t i = 0u; i < rec_plan.nops; i++) {
+				if (!s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7,
+				    rec_plan.ops[i].reg, rec_plan.ops[i].val)) {
+					wr_ok = false;
+					break;
+				}
+				if (rec_plan.ops[i].delay_us > 0u) {
+					us(rec_plan.ops[i].delay_us);
+				}
+			}
+			uint16_t rrb = 0xffffu;
+			bool rrb_ok = false;
+			if (wr_ok && rec_plan.verify_reg0 != 0u) {
+				us(2000);
+				rrb_ok = s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7,
+				    rec_plan.verify_reg0, 2u, &rrb, 2u);
+			}
+			bool need_degrade = nx_ois_fsm_on_recovery_result(&nx_live_ois_fsm, &rec_plan,
+			    wr_ok, rrb_ok, rrb, nx_live_session_frames);
+			if (need_degrade) {
+				nx_live_ois_center_safe_locked();
+				say("live: DW9784 OIS watchdog self-recovery FAILED (wr=%u rb_ok=%u rb=%#06x rec=%u/%u err=%u); safely degraded to center-hold (ois_mode=0, VCM AF preserved)\n",
+				    wr_ok ? 1u : 0u, rrb_ok ? 1u : 0u, rrb,
+				    __atomic_load_n(&nx_live_ois_fsm.recov_ok, __ATOMIC_RELAXED),
+				    __atomic_load_n(&nx_live_ois_fsm.recov_attempts, __ATOMIC_RELAXED),
+				    __atomic_load_n(&nx_live_ois_fsm.total_err, __ATOMIC_RELAXED));
+			} else {
+				say("live: DW9784 OIS watchdog self-recovery OK -> %s (rb=%#06x rec=%u/%u)\n",
+				    nx_ois_stat_name(rec_plan.target_stat), rrb,
+				    __atomic_load_n(&nx_live_ois_fsm.recov_ok, __ATOMIC_RELAXED),
+				    __atomic_load_n(&nx_live_ois_fsm.recov_attempts, __ATOMIC_RELAXED));
+			}
+		}
+	} else if (act == NX_OIS_WDOG_ACT_DEGRADE) {
+		nx_live_ois_center_safe_locked();
+		say("live: DW9784 OIS watchdog tripped (rb_ok=%u rb=%#06x rec=%u/%u err=%u); safely degraded to center-hold (ois_mode=0, VCM AF preserved)\n",
+		    rb_ok ? 1u : 0u, rb_val,
+		    __atomic_load_n(&nx_live_ois_fsm.recov_ok, __ATOMIC_RELAXED),
+		    __atomic_load_n(&nx_live_ois_fsm.recov_attempts, __ATOMIC_RELAXED),
+		    __atomic_load_n(&nx_live_ois_fsm.total_err, __ATOMIC_RELAXED));
 	}
 }
 
@@ -8990,7 +9169,8 @@ nx_live_stop_locked(const char *reason)
 		}
 		us(drain_us);
 	}
-	/* 2) DisableOIS (0x7012=1 -> 0x7011=1) & soft-park VCM to stock rest DAC 133 BEFORE cutting ldom7 */
+	/* 2) CenteringOn -> soft-park VCM to stock rest DAC 133 -> factory ServoOff (0x7011=0x0002) +
+	 *    Standby (0xD002=0x0000) BEFORE cutting ldom7 / GPIO111 (0 mA residual coil current). */
 	if (nx_live_vcm_ok && nx_live_bus.taken) {
 		(void)s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_OIS_MODE, 0x0001u);
 		us(1000);
@@ -8999,9 +9179,25 @@ nx_live_stop_locked(const char *reason)
 		us(1000);
 		(void)nx_live_vcm_walk_locked(NX_DW9784_PARK_CODE);
 		us(2000);
+		struct nx_ois_plan so_plan;
+		bool so_ok = nx_ois_fsm_plan_servo_off(&so_plan);
+		if (so_ok) {
+			for (uint32_t i = 0u; i < so_plan.nops; i++) {
+				if (!s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7,
+				    so_plan.ops[i].reg, so_plan.ops[i].val)) {
+					so_ok = false;
+					break;
+				}
+				if (so_plan.ops[i].delay_us > 0u) {
+					us(so_plan.ops[i].delay_us);
+				}
+			}
+		}
+		nx_ois_fsm_on_servo_off(&nx_live_ois_fsm, so_ok);
+	} else {
+		nx_ois_fsm_on_stream_stop(&nx_live_ois_fsm);
 	}
 	nx_live_vcm_ok = false;
-	nx_ois_fsm_on_stream_stop(&nx_live_ois_fsm);
 
 	/* 3) Stop ISP pipeline, CSIPHY, and SMMU SMR (clear VALID=0 ONLY; zero S2CR writes) */
 	if (__atomic_load_n(&s3_streaming, __ATOMIC_ACQUIRE) != 0u) {
@@ -10506,7 +10702,7 @@ nx_live_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unu
 	nx_live_opened = true;
 	nx_live_active_sensor = 1u;
 	nx_live_active_mode = 0u;
-	nx_live_reset_sensor_defaults_locked(nx_live_spec_for(1u));
+	nx_live_reset_sensor_defaults_locked(nx_live_spec_for(1u), false);
 	__atomic_store_n(&nx_live_stop_req, 0u, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&nx_live_lock);
 	/* Lightweight open: ZERO hardware power-up, ZERO DMA allocation */
@@ -10523,7 +10719,7 @@ nx_live_close(__unused dev_t dev, __unused int flags, __unused int devtype, __un
 	nx_live_seq = 0u;
 	nx_live_active_sensor = 1u;
 	nx_live_active_mode = 0u;
-	nx_live_reset_sensor_defaults_locked(nx_live_spec_for(1u));
+	nx_live_reset_sensor_defaults_locked(nx_live_spec_for(1u), false);
 	memset(&nx_live_cap, 0, sizeof(nx_live_cap));
 	__atomic_store_n(&nx_live_stop_req, 0u, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&nx_live_lock);
@@ -10764,14 +10960,15 @@ nx_live_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		uint32_t want_mode = nx_live_norm_mode(cmd.a, cmd.b);
 		lck_mtx_lock(&nx_live_lock);
 		if (nx_live_active_sensor != cmd.a || nx_live_active_mode != want_mode) {
+			bool same_sensor = (nx_live_active_sensor == cmd.a);
 			if (nx_live_streaming) {
-				nx_live_stop_locked("sensor-switch");
+				nx_live_stop_locked(same_sensor ? "mode-switch" : "sensor-switch");
 			}
 			nx_live_active_sensor = cmd.a;
 			nx_live_active_mode = want_mode;
 			nx_live_seq = 0u;
 			nx_live_frame_ready = false;
-			nx_live_reset_sensor_defaults_locked(nx_live_spec_for(cmd.a));
+			nx_live_reset_sensor_defaults_locked(nx_live_spec_for(cmd.a), same_sensor);
 		}
 		lck_mtx_unlock(&nx_live_lock);
 		return 0;
@@ -10819,6 +11016,9 @@ nx_live_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			lck_mtx_unlock(&nx_live_lock);
 			return ENOTSUP;
 		}
+		if (cmd.a != REDWOOD_CAM_OIS_CENTER) {
+			nx_live_ois_fsm.desired_abi = cmd.a;
+		}
 		lck_mtx_lock(&nx_live_exp_lock);
 		nx_live_req_ois_mode = cmd.a;
 		nx_live_req_ois_pending = true;
@@ -10862,7 +11062,7 @@ nx_live_register(void)
 	nx_live_ois_sysctl_val = nx_live_ois_enable;
 	(void)PE_parse_boot_argn("cam_pdaf", &nx_live_pdaf_enable, sizeof(nx_live_pdaf_enable));
 	(void)PE_parse_boot_argn("cam_skew_uw", &nx_live_skew_uw, sizeof(nx_live_skew_uw));
-	nx_live_reset_sensor_defaults_locked(nx_live_spec_for(1u));
+	nx_live_reset_sensor_defaults_locked(nx_live_spec_for(1u), false);
 	nx_live_wdog = thread_call_allocate(nx_live_watchdog_cb, NULL);
 	int major = cdevsw_add(-1, &nx_live_cdevsw);
 	if (major < 0 ||
@@ -11184,7 +11384,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "vcm_ok=%u vcm_pos=%u vcm_steps=%u ois_mode=%u af_cal=%u/%u/%u pd_en=%u pd_frames=%llu pd_err=%u eep=0x%x/0x%x "
 	    "live_err=%u live_rearm=%u live_ovf=%u live_wdog=%u dma_held=%u "
 	    "active=%u camcc=%u/%u q=%u exp_delay=%u exp_w=%u exp_p=%u "
-	    "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x",
+	    "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x ois_rec=%u/%u ois_srvoff=%u",
 	    dev != NULL ? dev : "unknown", cam_probe_mode, st,
 	    s1_cmddb_found, s1_pm8010m_cnt,
 	    s1_smmu_free_smr, s1_smmu_total_smr, s1_smmu_free_cb, s1_smmu_total_cb,
@@ -11222,7 +11422,10 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned long long)__atomic_load_n(&nx_live_ois_fsm.ok_checks, __ATOMIC_RELAXED),
 	    __atomic_load_n(&nx_live_ois_fsm.cal_applied, __ATOMIC_RELAXED),
 	    __atomic_load_n(&nx_live_ois_fsm.last_active_stat, __ATOMIC_RELAXED),
-	    __atomic_load_n(&nx_live_ois_fsm.last_rb, __ATOMIC_RELAXED));
+	    __atomic_load_n(&nx_live_ois_fsm.last_rb, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_live_ois_fsm.recov_ok, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_live_ois_fsm.recov_attempts, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_live_ois_fsm.servo_off_cnt, __ATOMIC_RELAXED));
 	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
 	return SYSCTL_OUT(req, buf, len + 1);
 }

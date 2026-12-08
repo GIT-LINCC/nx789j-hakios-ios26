@@ -150,6 +150,14 @@ def gate1_static_and_stock_elf() -> None:
         "cam3ad_m4_teardown_all(",
         "plane_abi=1",
         "stock_so_init_rc=",
+        "cam3ad_reclaim_cross_camera(",
+        "cam3ad_mfnr_release_models(",
+        "cam3ad_mfnr_switch_single_mode(",
+        "cam3ad_m3_trim_heap(",
+        "m3_m4_cb_release_m3_session",
+        "cam3ad_ocl_svm_cache_purge(",
+        "WARN UDC_STAGEB Stock libtensorflowlite_jni.so unavailable",
+        "m3-idle-timeout",
     ):
         assert tok in main_c, f"Missing token in cam3ad_main.c: {tok}"
 
@@ -168,6 +176,7 @@ def gate1_static_and_stock_elf() -> None:
         "isp_udc_stock_bridge_bind_rpc(",
         "isp_udc_stock_bridge_map_cam3ad_reply(",
         "cam3ad_client_udc_dehaze_nv12_roi(",
+        "cam3ad_client_release_m4_shm(",
     ):
         assert tok in sp_c, f"Missing token in camera_isp_spectra.c: {tok}"
 
@@ -1093,6 +1102,339 @@ def gate2_and_gate3_sanitizers() -> None:
             print(f"  [PASS] Gate 3 TSan 4T x 60 live AF_UNIX RPCs ({tag})")
 
 
+GATE2B_W17_RECLAIM_C = r"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "cam3ad_mfnr_network.h"
+#include "cam3ad_stock_opencl_shim.h"
+#include "cam3ad_m3_m4_fusion.h"
+#include "cam3ad_client.h"
+
+static uint32_t g_init_calls = 0u;
+static uint32_t g_rel_calls = 0u;
+static uint32_t g_rel_mask = 0u;
+static uint32_t g_s1_calls = 0u;
+static int      g_dummy_res = 0x57;
+
+static void mock_model_init(const char *xml, int32_t mode_id)
+{
+	(void)xml; (void)mode_id;
+	g_init_calls++;
+}
+static void mock_model_release(int32_t mode_id)
+{
+	g_rel_calls++;
+	if (mode_id >= 1 && mode_id < 31) g_rel_mask |= (1u << (uint32_t)mode_id);
+}
+static nx_mfnr_denoising_resource_t *mock_create_dn(
+    int32_t mode, int32_t cam, int32_t w, int32_t h, int32_t nf, int32_t *iso,
+    float bl, float wl, int32_t cfa, float ndg, float dg)
+{
+	(void)mode; (void)cam; (void)w; (void)h; (void)nf; (void)iso;
+	(void)bl; (void)wl; (void)cfa; (void)ndg; (void)dg;
+	return (nx_mfnr_denoising_resource_t *)&g_dummy_res;
+}
+static void mock_release_dn(nx_mfnr_denoising_resource_t *r) { (void)r; }
+static void mock_denoise_s1(uint16_t *in_raw, nx_mfnr_denoising_resource_t *r, uint16_t *out_raw)
+{
+	(void)r;
+	memcpy(out_raw, in_raw, 64u * 64u * sizeof(uint16_t));
+	g_s1_calls++;
+}
+static void mock_denoise_s2(uint16_t **in_raws, nx_mfnr_denoising_resource_t *r, uint16_t *out_raw)
+{
+	(void)r;
+	if (in_raws != NULL && in_raws[0] != NULL && out_raw != NULL) {
+		memcpy(out_raw, in_raws[0], 64u * 64u * sizeof(uint16_t));
+	}
+	g_s1_calls++;
+}
+
+typedef struct {
+	cam3ad_mfnr_ctx_t *mctx;
+	uint32_t           cur_rss_kb;
+	int                seq_step;
+	int                rel_order;
+	int                m4_order;
+	uint32_t           m4_rss_kb_seen;
+	uint32_t           m4_mask_seen;
+} w17b_order_ctx_t;
+
+static uint32_t w17b_cb_rss(void *u) { return ((w17b_order_ctx_t *)u)->cur_rss_kb; }
+static bool     w17b_cb_warm(void *u) { (void)u; return false; }
+static void     w17b_cb_release_m3(void *u)
+{
+	w17b_order_ctx_t *c = (w17b_order_ctx_t *)u;
+	c->rel_order = ++c->seq_step;
+	(void)cam3ad_mfnr_release_models(c->mctx);
+	(void)cam3ad_ocl_svm_cache_purge();
+	cam3ad_m3_trim_heap();
+	c->cur_rss_kb = 80u * 1024u; /* simulate 240 MiB TFLite release + pressure relief */
+}
+static int w17b_cb_render_m4(void *u, const cam3ad_m3_mf_req_t *req,
+    const cam3ad_m3_m4_handoff_t *hoff, const uint8_t *raw10, uint32_t raw10_bytes,
+    uint8_t *nv12_out, uint32_t nv12_cap, uint32_t *out_bytes, uint32_t *out_stride, uint32_t *out_fmt)
+{
+	(void)hoff; (void)raw10; (void)raw10_bytes;
+	w17b_order_ctx_t *c = (w17b_order_ctx_t *)u;
+	c->m4_order = ++c->seq_step;
+	c->m4_rss_kb_seen = c->cur_rss_kb;
+	c->m4_mask_seen = c->mctx->loaded_modes_mask;
+	c->cur_rss_kb += 125u * 1024u; /* M4 opens AFTER M3 released -> 80+125=205 MiB << 368 MiB! */
+	uint32_t need = req->width * req->height * 3u / 2u;
+	if (nv12_cap < need) return -1;
+	memset(nv12_out, 0x80, need);
+	*out_bytes = need; *out_stride = req->width; *out_fmt = 3u;
+	return 0;
+}
+
+int
+main(void)
+{
+	/* 1. MFNR cross-camera model release -> unloaded guard -> seamless lazy reload */
+	cam3ad_mfnr_ops_t ops;
+	memset(&ops, 0, sizeof(ops));
+	ops.model_init_with_xml = mock_model_init;
+	ops.model_release = mock_model_release;
+	ops.create_dn_res = mock_create_dn;
+	ops.release_dn_res = mock_release_dn;
+	ops.network_denoise_in_raw = mock_denoise_s1;
+	ops.mfnr_network_denoise_in_raw = mock_denoise_s2;
+
+	cam3ad_mfnr_ctx_t mctx;
+	assert(cam3ad_mfnr_init_with_ops(&mctx, &ops, "/fake/mfnr.xml", NX_MFNR_MODE_NORMAL) == 0);
+	assert(cam3ad_mfnr_ensure_mode(&mctx, "/fake/mfnr_night.xml", NX_MFNR_MODE_NIGHT) == 0);
+	assert(g_init_calls == 2u);
+	assert(cam3ad_mfnr_mode_is_loaded(&mctx, NX_MFNR_MODE_NORMAL));
+	assert(cam3ad_mfnr_mode_is_loaded(&mctx, NX_MFNR_MODE_NIGHT));
+
+	/* Cross-camera switch Rear -> Front UDC releases both models while keeping ELF loaded */
+	assert(cam3ad_mfnr_release_models(&mctx) == 2u);
+	assert(g_rel_calls == 2u && g_rel_mask == ((1u << NX_MFNR_MODE_NORMAL) | (1u << NX_MFNR_MODE_NIGHT)));
+	assert(mctx.initialized && !mctx.model_loaded && mctx.loaded_modes_mask == 0u && mctx.model_releases == 2u);
+	assert(cam3ad_mfnr_release_models(&mctx) == 0u); /* idempotent */
+
+	/* Calling Stage 1 while unloaded MUST fail-closed (-3) instead of invoking Stock .so with released model! */
+	uint16_t *raw_in  = (uint16_t *)calloc(64u * 64u, sizeof(uint16_t));
+	uint16_t *raw_out = (uint16_t *)calloc(64u * 64u, sizeof(uint16_t));
+	assert(raw_in && raw_out);
+	cam3ad_mfnr_frame_desc_t desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.camera_id = 0; desc.mode_id = NX_MFNR_MODE_NIGHT;
+	desc.width = 64; desc.height = 64; desc.num_frames = 1; desc.iso[0] = 800;
+	desc.black_level = 64.0f; desc.white_level = 1023.0f; desc.cfa = 0;
+	desc.network_input_depth_gain = 1.0f; desc.depth_gain = 1.0f;
+	assert(cam3ad_mfnr_run_stage1_single(&mctx, &desc, raw_in, raw_out) == -3);
+	assert(g_s1_calls == 0u);
+
+	/* Seamless reload on return to Rear Night -> executes cleanly! */
+	assert(cam3ad_mfnr_ensure_mode(&mctx, "/fake/mfnr_night.xml", NX_MFNR_MODE_NIGHT) == 0);
+	assert(g_init_calls == 3u && cam3ad_mfnr_mode_is_loaded(&mctx, NX_MFNR_MODE_NIGHT));
+	assert(cam3ad_mfnr_run_stage1_single(&mctx, &desc, raw_in, raw_out) == 0);
+	assert(g_s1_calls == 1u);
+	free(raw_in);
+	free(raw_out);
+	cam3ad_mfnr_destroy(&mctx);
+
+	/* 2. OpenCL SVM cache purge safety (0 bytes left idle, does not disturb active job scope) */
+	cam3ad_ocl_job_scope_begin();
+	assert(cam3ad_ocl_svm_cache_purge() == 0ULL);
+	cam3ad_ocl_job_scope_end();
+	assert(cam3ad_ocl_svm_cache_purge() == 0ULL);
+	assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+	cam3ad_stock_opencl_stats_t ocl_st;
+	cam3ad_stock_opencl_get_stats(&ocl_st);
+	assert(ocl_st.svm_live_bytes == 0ULL);
+
+	/* 3. cam3ad_client_release_m4_shm unmaps M4 SHM without dropping socket fd */
+	struct cam3ad_client cli;
+	cam3ad_client_init(&cli);
+	cli.fd = 42; /* synthetic sentinel: must NOT be closed or overwritten */
+	char tmp_shm[96];
+	snprintf(tmp_shm, sizeof(tmp_shm), "/tmp/w17_m4rel_%d.shm", (int)getpid());
+	int fd = open(tmp_shm, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	assert(fd >= 0 && ftruncate(fd, 4096) == 0);
+	void *mp = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	assert(mp != MAP_FAILED);
+	cli.m4_shm = (uint8_t *)mp;
+	cli.m4_shm_len = 4096u;
+	cli.m4_shm_fd = fd;
+	cam3ad_client_release_m4_shm(&cli);
+	assert(cli.m4_shm == NULL && cli.m4_shm_len == 0u && cli.m4_shm_fd == -1);
+	assert(cli.fd == 42);
+	cli.fd = -1;
+	cam3ad_client_release_m4_shm(&cli); /* idempotent */
+	cam3ad_client_release_m4_shm(NULL);
+	(void)unlink(tmp_shm);
+
+	/* 4. cam3ad_m3_format_diag_json Wave 17 Stock-SO & Jetsam <368 MiB audit keys */
+	cam3ad_m3_diag_snapshot_t snap;
+	memset(&snap, 0, sizeof(snap));
+	snap.m3_ready = true; snap.m4_ready = true;
+	snap.daemon_ping_ok = true; snap.daemon_m3_status_ok = true;
+	snap.daemon_m3.mfnr_ready = 1u; snap.daemon_m3.udc_ready = 1u;
+	snap.daemon_m3.cur_rss_kb = 280u * 1024u;
+	snap.daemon_m3.svm_live_kb = 0u;
+	snap.daemon_m3.svm_peak_kb = 4096u;
+	snap.daemon_m3.udc_frames_served = 7u;
+	char jbuf[4096];
+	assert(cam3ad_m3_format_diag_json(&snap, jbuf, sizeof(jbuf)) > 0);
+	assert(strstr(jbuf, "\"jetsam_safe_mb\": 368") != NULL);
+	assert(strstr(jbuf, "\"stock_so_default\": true") != NULL);
+	assert(strstr(jbuf, "\"daemon_udc_frames\": 7") != NULL);
+	assert(strstr(jbuf, "\"daemon_svm_peak_kb\": 4096") != NULL);
+	assert(strstr(jbuf, "\"daemon_within_safe_jetsam\": true") != NULL);
+
+	/* Exceeding 368 MiB OR non-zero svm_live_kb flips daemon_within_safe_jetsam -> false */
+	snap.daemon_m3.cur_rss_kb = 370u * 1024u;
+	assert(cam3ad_m3_format_diag_json(&snap, jbuf, sizeof(jbuf)) > 0);
+	assert(strstr(jbuf, "\"daemon_within_safe_jetsam\": false") != NULL);
+	snap.daemon_m3.cur_rss_kb = 200u * 1024u;
+	snap.daemon_m3.svm_live_kb = 512u;
+	assert(cam3ad_m3_format_diag_json(&snap, jbuf, sizeof(jbuf)) > 0);
+	assert(strstr(jbuf, "\"daemon_within_safe_jetsam\": false") != NULL);
+
+	/* 5. Wave 17b (#117): Strict single-mode switch (NEVER Day mode=1 + Night mode=2 together!) */
+	g_init_calls = 0u; g_rel_calls = 0u; g_rel_mask = 0u; g_s1_calls = 0u;
+	cam3ad_mfnr_ctx_t sctx;
+	assert(cam3ad_mfnr_init_with_ops(&sctx, &ops, "/fake/mfnr.xml", NX_MFNR_MODE_NORMAL) == 0);
+	assert(sctx.loaded_modes_mask == (1u << NX_MFNR_MODE_NORMAL));
+	/* Switching NORMAL -> NIGHT MUST release NORMAL before loading NIGHT (0 dual-mode overlap!) */
+	assert(cam3ad_mfnr_switch_single_mode(&sctx, "/fake/mfnr_night.xml", NX_MFNR_MODE_NIGHT) == 0);
+	assert(g_rel_calls == 1u && g_rel_mask == (1u << NX_MFNR_MODE_NORMAL));
+	assert(sctx.loaded_modes_mask == (1u << NX_MFNR_MODE_NIGHT) && sctx.mode_id == NX_MFNR_MODE_NIGHT);
+	/* Idempotent re-switch to NIGHT does 0 extra release/init */
+	assert(cam3ad_mfnr_switch_single_mode(&sctx, "/fake/mfnr_night.xml", NX_MFNR_MODE_NIGHT) == 0);
+	assert(g_rel_calls == 1u && g_init_calls == 2u);
+	/* Switching NIGHT -> NORMAL releases NIGHT first */
+	assert(cam3ad_mfnr_switch_single_mode(&sctx, "/fake/mfnr.xml", NX_MFNR_MODE_NORMAL) == 0);
+	assert(g_rel_calls == 2u && sctx.loaded_modes_mask == (1u << NX_MFNR_MODE_NORMAL));
+
+	/* 6. Wave 17b (#117): Calibrated Stock-SO Jetsam pred planner (< 368 MiB & keeps multi-frame active) */
+	cam3ad_m3_jetsam_plan_t p_stock, p_faulted, p_ocl;
+	assert(cam3ad_m3_plan_jetsam_budget_ex(4096u, 3072u, 5u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR,
+	    62u * 1024u, false, 384u, 512u, CAM3AD_M3_STOCK_SO_EXTRA_MB, &p_stock) == 0);
+	assert(p_stock.route == CAM3AD_M3_ROUTE_STAGE2_MFNR);
+	assert(p_stock.eff_normal_frames == 3u && p_stock.frames_capped);
+	assert(p_stock.predicted_peak_mb == 363u && p_stock.predicted_peak_mb < CAM3AD_M3_JETSAM_SAFE_TARGET_MB);
+	/* Already faulted 120 MiB into cur_rss (62+120=182 MiB, extra=0) yields identical pred=363 MiB */
+	assert(cam3ad_m3_plan_jetsam_budget_ex(4096u, 3072u, 5u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR,
+	    182u * 1024u, false, 384u, 512u, 0u, &p_faulted) == 0);
+	assert(p_faulted.eff_normal_frames == 3u && p_faulted.predicted_peak_mb == 363u);
+	/* Pure-OCL wrapper preserves exact Wave 1..16 contract (190 MiB warm M4, 8F -> 366 MiB) */
+	assert(cam3ad_m3_plan_jetsam_budget(4096u, 3072u, 8u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR,
+	    190u * 1024u, true, 384u, 512u, &p_ocl) == 0);
+	assert(p_ocl.need_park_m4_warm && p_ocl.eff_normal_frames == 8u && p_ocl.predicted_peak_mb == 366u);
+
+	/* 7. Wave 17b (#117): End-to-end M3 -> release_m3_session -> M4 strict non-overlapping ordering */
+	{
+		w17b_order_ctx_t octx;
+		memset(&octx, 0, sizeof(octx));
+		octx.mctx = &sctx;
+		octx.cur_rss_kb = 62u * 1024u;
+		cam3ad_m3_m4_fusion_ops_t fops;
+		memset(&fops, 0, sizeof(fops));
+		fops.user_ctx = &octx;
+		fops.get_rss_kb = w17b_cb_rss;
+		fops.is_m4_warm_active = w17b_cb_warm;
+		fops.stock_mfnr_ctx = &sctx;
+		fops.render_m4_still = w17b_cb_render_m4;
+		fops.release_m3_session = w17b_cb_release_m3;
+		fops.stock_so_extra_mb = CAM3AD_M3_STOCK_SO_EXTRA_MB;
+
+		const uint32_t W = 64u, H = 64u, ST = 80u, SLOTB = ST * H;
+		uint8_t *shm = (uint8_t *)calloc(3u, SLOTB);
+		uint8_t *nv12 = (uint8_t *)calloc(1u, W * H * 3u / 2u);
+		assert(shm && nv12);
+		cam3ad_m3_mf_req_t mreq;
+		memset(&mreq, 0, sizeof(mreq));
+		mreq.width = W; mreq.height = H; mreq.stride = ST;
+		mreq.black_level = 64u; mreq.white_level = 1023u;
+		mreq.num_normal = 3u; mreq.total_shm_bytes = 3u * SLOTB;
+		mreq.adrc_gain = 1.0f; mreq.hdr_gain = 1.0f;
+		for (uint32_t i = 0u; i < 3u; i++) {
+			mreq.slots[i].shm_offset = i * SLOTB;
+			mreq.slots[i].byte_length = SLOTB;
+			mreq.slots[i].sensor_gain = 4.0f;
+			mreq.slots[i].digital_gain = 1.0f;
+			mreq.slots[i].iso = 800;
+		}
+		cam3ad_m3_mf_resp_t mresp;
+		assert(cam3ad_m3_m4_execute_multiframe(&fops, &mreq, shm, 3u * SLOTB, nv12, W * H * 3u / 2u, &mresp) == 0);
+		assert(mresp.status == 0);
+		assert((mresp.resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0u);
+		assert((mresp.resp_flags & CAM3AD_M3_RESP_F_USED_M4_ICP) != 0u);
+		assert((mresp.resp_flags & CAM3AD_M3_RESP_F_ZERO_SVM_LEAK) != 0u);
+		/* Strict ordering proof: release_m3_session MUST run BEFORE M4 opens! */
+		assert(octx.rel_order == 1 && octx.m4_order == 2);
+		assert(octx.m4_mask_seen == 0u); /* 0 M3 models resident when M4 opens! */
+		assert(octx.m4_rss_kb_seen == 80u * 1024u);
+		assert(mresp.peak_rss_kb <= 205u * 1024u); /* << 368 MiB! */
+		assert(sctx.loaded_modes_mask == 0u && !sctx.model_loaded);
+		free(shm);
+		free(nv12);
+	}
+	cam3ad_mfnr_destroy(&sctx);
+
+	printf("GATE2B_W17_CROSS_CAM_RECLAIM_AUDIT_PASS\n");
+	return 0;
+}
+"""
+
+
+def gate2b_w17_cross_camera_reclaim() -> None:
+    compilers = find_host_compilers()
+    print(f"=== Gate 2B (Wave 17): Cross-Camera Jetsam Reclamation & Stock-SO Lifecycle ({[Path(c).name for c in compilers]}) ===")
+    with tempfile.TemporaryDirectory(prefix="w17_reclaim_") as td:
+        tdp = Path(td)
+        host_inc = make_host_stub_inc(tdp)
+        src_c = tdp / "gate2b_w17.c"
+        src_c.write_text(GATE2B_W17_RECLAIM_C, encoding="utf-8")
+
+        cam3ad = ROOT / "userland/cam3ad"
+        srcs = [
+            str(cam3ad / "cam3ad_mfnr_network.c"),
+            str(cam3ad / "cam3ad_stock_opencl_shim.c"),
+            str(cam3ad / "cam3ad_m3_m4_fusion.c"),
+            str(cam3ad / "bionic_elf.c"),
+            str(cam3ad / "bionic_shims.c"),
+            str(ROOT / "userland/cam3ad_client.c"),
+        ]
+        inc = [
+            "-I", str(host_inc),
+            "-I", str(ROOT / "patches/xnu-12377/added/bsd/sys"),
+            "-I", str(ROOT / "patches/xnu-12377/added/bsd/dev"),
+            "-I", str(ROOT / "patches/xnu-12377/added/bsd"),
+            "-I", str(ROOT / "userland"),
+            "-I", str(cam3ad),
+        ]
+        asan_env = os.environ.copy()
+        asan_env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
+        asan_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+
+        for cc in compilers:
+            tag = Path(cc).name.replace("+", "p")
+            exe = tdp / f"g2b_{tag}"
+            run([
+                cc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+                *inc, str(src_c), *srcs, "-lm", "-lz", "-lpthread", "-o", str(exe),
+            ])
+            out = run([str(exe)], env=asan_env).stdout
+            assert "GATE2B_W17_CROSS_CAM_RECLAIM_AUDIT_PASS" in out
+            print(f"  [PASS] Gate 2B ASan+LSan+UBSan ({tag}): MFNR release/reload + SVM purge + M4 SHM release + diag-json")
+
+
 def gate4_ios_dual_arch_cross_compile() -> None:
     print("=== Gate 4: Real iOS Dual-Arch Cross-Compile (15-TU arm64 cam3ad + 10-TU arm64e torch26) ===")
     xnu_clang = Path("/root/hakios-nx789j/host-bin/xnu-clang")
@@ -1218,8 +1560,12 @@ def gate4_ios_dual_arch_cross_compile() -> None:
             ot_c3a = run([str(otool), "-L", str(cam3ad_out)]).stdout
             assert "PrivateFrameworks" not in ot_c3a, f"PrivateFrameworks leaked into cam3ad:\n{ot_c3a}"
         c3a_bytes = cam3ad_out.read_bytes()
-        for m in (b"dehaze_for_nvx_plane_with_roi", b"plane_abi=1", b"stock_so_init_rc="):
+        for m in (b"dehaze_for_nvx_plane_with_roi", b"plane_abi=1", b"stock_so_init_rc=",
+                  b"RECLAIM (", b"M3_SESSION_RELEASE", b"lazy-single-mode",
+                  b"jetsam_safe_mb", b"daemon_within_safe_jetsam"):
             assert m in c3a_bytes, f"Missing runtime marker {m!r} in cam3ad"
+        c3a_undef = run([str(nm), "-u", str(cam3ad_out)]).stdout
+        assert "_malloc_zone_pressure_relief" in c3a_undef, "Missing Darwin _malloc_zone_pressure_relief in cam3ad"
 
         # Link & audit 10-TU arm64e PAC00 libredwood-torch26.dylib
         vt_dylib = tdp / "libredwood-vt.dylib"
@@ -1254,6 +1600,7 @@ def gate4_ios_dual_arch_cross_compile() -> None:
         syms = run([str(nm), "-gU", str(dylib_out)]).stdout
         for need in (
             "_cam3ad_client_udc_dehaze_nv12_roi",
+            "_cam3ad_client_release_m4_shm",
             "_cam3ad_client_udc_stock_rpc_nv12",
             "_isp_spectra_bind_udc_stock_rpc",
             "_isp_udc_stock_bridge_bind_rpc",
@@ -1275,6 +1622,7 @@ def main() -> None:
     t0 = time.monotonic()
     gate1_static_and_stock_elf()
     gate2_and_gate3_sanitizers()
+    gate2b_w17_cross_camera_reclaim()
     gate4_ios_dual_arch_cross_compile()
     print(f"TEST_CAM_M3_UDC_DEHAZE_RPC_HOST_ALL_PASS (total={time.monotonic() - t0:.2f}s)")
 

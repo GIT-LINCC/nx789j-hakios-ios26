@@ -30,6 +30,7 @@
 
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <mach/task.h>
 #endif
 
@@ -136,6 +137,14 @@ m3_parallel_for(int count, int min_per_worker, m3_par_range_fn fn, void *ctx)
 }
 
 /* ---- OS Resident Footprint Probe (iOS Jetsam phys_footprint / Linux statm) ---- */
+void
+cam3ad_m3_trim_heap(void)
+{
+#ifdef __APPLE__
+	malloc_zone_pressure_relief(NULL, 0);
+#endif
+}
+
 uint32_t
 cam3ad_m3_get_rss_kb(void)
 {
@@ -360,12 +369,13 @@ m3_estimate_raw16_mb(cam3ad_m3_route_t route, uint32_t n_norm, uint32_t n_short,
 }
 
 int
-cam3ad_m3_plan_jetsam_budget(
+cam3ad_m3_plan_jetsam_budget_ex(
     uint32_t width, uint32_t height,
     uint32_t req_normal, uint32_t req_short,
     cam3ad_m3_route_t route,
     uint32_t cur_rss_kb, bool m4_warm_active,
     uint32_t soft_limit_mb, uint32_t hard_limit_mb,
+    uint32_t stock_so_extra_mb,
     cam3ad_m3_jetsam_plan_t *out_plan)
 {
 	if (out_plan == NULL || width < 64u || height < 64u || (width & 7u) != 0u || (height & 7u) != 0u) {
@@ -410,7 +420,8 @@ cam3ad_m3_plan_jetsam_budget(
 	bool park_m4 = false;
 
 	uint32_t raw16_mb = m3_estimate_raw16_mb(route, n_norm, n_short, npix);
-	uint32_t internal_mb = m3_estimate_internal_mb(route, npix);
+	uint32_t extra_mb = (route != CAM3AD_M3_ROUTE_BYPASS_1F) ? stock_so_extra_mb : 0u;
+	uint32_t internal_mb = m3_estimate_internal_mb(route, npix) + extra_mb;
 
 	/* Layer 1 Guard: Park M4 warm dual-ICP (~125 MiB) BEFORE multi-frame RAW16 allocations
 	 * whenever keeping M4 warm would push predicted peak past safe_target_mb (368 MiB). */
@@ -453,7 +464,8 @@ cam3ad_m3_plan_jetsam_budget(
 			break;
 		}
 		raw16_mb = m3_estimate_raw16_mb(route, n_norm, n_short, npix);
-		internal_mb = m3_estimate_internal_mb(route, npix);
+		extra_mb = (route != CAM3AD_M3_ROUTE_BYPASS_1F) ? stock_so_extra_mb : 0u;
+		internal_mb = m3_estimate_internal_mb(route, npix) + extra_mb;
 	}
 
 	const uint32_t peak_mb = base_mb + raw16_mb + internal_mb;
@@ -479,6 +491,19 @@ cam3ad_m3_plan_jetsam_budget(
 	out_plan->within_soft_limit = (peak_mb <= soft_limit_mb);
 	out_plan->within_hard_limit = (peak_mb <= hard_limit_mb);
 	return 0;
+}
+
+int
+cam3ad_m3_plan_jetsam_budget(
+    uint32_t width, uint32_t height,
+    uint32_t req_normal, uint32_t req_short,
+    cam3ad_m3_route_t route,
+    uint32_t cur_rss_kb, bool m4_warm_active,
+    uint32_t soft_limit_mb, uint32_t hard_limit_mb,
+    cam3ad_m3_jetsam_plan_t *out_plan)
+{
+	return cam3ad_m3_plan_jetsam_budget_ex(width, height, req_normal, req_short, route,
+	    cur_rss_kb, m4_warm_active, soft_limit_mb, hard_limit_mb, 0u, out_plan);
 }
 
 /* ---- 3. Post-M3 -> M4 OFE+IPE680 Scene Handoff ---- */
@@ -4552,11 +4577,13 @@ cam3ad_m3_m4_execute_multiframe(
 	const bool m4_warm = (ops != NULL && ops->is_m4_warm_active != NULL)
 	    ? ops->is_m4_warm_active(ops->user_ctx) : false;
 
+	const uint32_t stock_extra_mb = (ops != NULL &&
+	    (req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u) ? ops->stock_so_extra_mb : 0u;
 	cam3ad_m3_jetsam_plan_t plan;
-	if (cam3ad_m3_plan_jetsam_budget(width, height, n_norm_found, n_short_found, sel_route,
-	                                 rss_start_kb, m4_warm,
-	                                 CAM3AD_M3_JETSAM_SOFT_MB, CAM3AD_M3_JETSAM_HARD_MB,
-	                                 &plan) != 0) {
+	if (cam3ad_m3_plan_jetsam_budget_ex(width, height, n_norm_found, n_short_found, sel_route,
+	                                    rss_start_kb, m4_warm,
+	                                    CAM3AD_M3_JETSAM_SOFT_MB, CAM3AD_M3_JETSAM_HARD_MB,
+	                                    stock_extra_mb, &plan) != 0) {
 		resp_out->status = -5;
 		return -5;
 	}
@@ -4914,6 +4941,9 @@ cam3ad_m3_m4_execute_multiframe(
 	if (rc != 0) {
 		free(fused_u16);
 		cam3ad_ocl_job_scope_end();
+		if (ops != NULL && ops->release_m3_session != NULL) {
+			ops->release_m3_session(ops->user_ctx);
+		}
 		resp_out->peak_rss_kb = peak_rss_kb;
 		resp_out->total_us = (uint32_t)(m3_mono_us() - t_start);
 		resp_out->status = rc;
@@ -4926,6 +4956,9 @@ cam3ad_m3_m4_execute_multiframe(
 		if (out_cap < raw10_bytes) {
 			free(fused_u16);
 			cam3ad_ocl_job_scope_end();
+			if (ops != NULL && ops->release_m3_session != NULL) {
+				ops->release_m3_session(ops->user_ctx);
+			}
 			resp_out->status = -20;
 			return -20;
 		}
@@ -4935,6 +4968,9 @@ cam3ad_m3_m4_execute_multiframe(
 		if (fused_raw10 == NULL) {
 			free(fused_u16);
 			cam3ad_ocl_job_scope_end();
+			if (ops != NULL && ops->release_m3_session != NULL) {
+				ops->release_m3_session(ops->user_ctx);
+			}
 			resp_out->status = -21;
 			return -21;
 		}
@@ -4945,8 +4981,13 @@ cam3ad_m3_m4_execute_multiframe(
 	resp_out->m3_pack_us = (uint32_t)(m3_mono_us() - t_pk0);
 	free(fused_u16);
 	fused_u16 = NULL;
-	/* Tear down job-scoped workers & recycled SVM slabs immediately before M4 Dual-ICP handoff */
+	/* Tear down job-scoped workers, recycled SVM slabs & Stock libmfnr_network.so TFLite/OpenCL
+	 * session + Darwin heap relief STRICTLY BEFORE Step 7 opens M4 Dual-ICP (+125 MiB):
+	 * guarantees 0 M3+M4 memory overlap (< 368 MiB peak & << 250 MiB pre-UDC RSS)! */
 	cam3ad_ocl_job_scope_end();
+	if (ops != NULL && ops->release_m3_session != NULL) {
+		ops->release_m3_session(ops->user_ctx);
+	}
 
 	if (rc != 0) {
 		if (!skip_m4) free(fused_raw10);
@@ -5131,7 +5172,12 @@ cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf,
 	    "  \"daemon_udc_ready\": %u,\n"
 	    "  \"daemon_cur_rss_kb\": %u,\n"
 	    "  \"daemon_svm_live_kb\": %u,\n"
-	    "  \"daemon_mf_shots\": %llu\n"
+	    "  \"daemon_mf_shots\": %llu,\n"
+	    "  \"jetsam_safe_mb\": %u,\n"
+	    "  \"stock_so_default\": true,\n"
+	    "  \"daemon_udc_frames\": %llu,\n"
+	    "  \"daemon_svm_peak_kb\": %u,\n"
+	    "  \"daemon_within_safe_jetsam\": %s\n"
 	    "}\n",
 	    arch_str,
 	    neon_enabled ? "true" : "false",
@@ -5163,7 +5209,13 @@ cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf,
 	    snap->daemon_m3_status_ok ? snap->daemon_m3.udc_ready : 0u,
 	    snap->daemon_m3_status_ok ? snap->daemon_m3.cur_rss_kb : 0u,
 	    snap->daemon_m3_status_ok ? snap->daemon_m3.svm_live_kb : 0u,
-	    (unsigned long long)(snap->daemon_m3_status_ok ? snap->daemon_m3.mf_shots_served : 0ULL));
+	    (unsigned long long)(snap->daemon_m3_status_ok ? snap->daemon_m3.mf_shots_served : 0ULL),
+	    CAM3AD_M3_JETSAM_SAFE_TARGET_MB,
+	    (unsigned long long)(snap->daemon_m3_status_ok ? snap->daemon_m3.udc_frames_served : 0ULL),
+	    snap->daemon_m3_status_ok ? snap->daemon_m3.svm_peak_kb : 0u,
+	    (snap->daemon_m3_status_ok &&
+	     snap->daemon_m3.cur_rss_kb <= CAM3AD_M3_JETSAM_SAFE_TARGET_MB * 1024u &&
+	     snap->daemon_m3.svm_live_kb == 0u) ? "true" : "false");
 	if (n < 0 || (size_t)n >= out_cap) return -2;
 	return n;
 }

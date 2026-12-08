@@ -232,6 +232,8 @@ bool cam3ad_client_eval_isp(struct cam3ad_client *c, const cam3ad_eval_isp_req_t
 
 /* Override M4 still SHM path (NULL or "" keeps default CAM3AD_M4_SHM_PATH). */
 void cam3ad_client_set_m4_shm_path(struct cam3ad_client *c, const char *m4_shm_path);
+/* Unmap lazy 20 MiB M4 SHM on cross-camera handoff without closing IPC socket. */
+void cam3ad_client_release_m4_shm(struct cam3ad_client *c);
 
 /*
  * M4 Phase 2 real-shot Dynamic Stock Titan 980 OFE + IPE680 still render via CAM3AD_OP_RENDER_STILL.

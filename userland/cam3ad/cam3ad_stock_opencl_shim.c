@@ -1608,6 +1608,25 @@ cam3ad_ocl_svm_cache_bytes(void)
 	return v;
 }
 
+uint64_t
+cam3ad_ocl_svm_cache_purge(void)
+{
+	void *evict_ptrs[OCL_SVM_CACHE_MAX];
+	int n_evict = 0;
+	uint64_t purged = 0ULL;
+	pthread_mutex_lock(&g_ocl_mtx);
+	if (g_ocl_svm_cache_depth == 0 && g_ocl_svm_cache_bytes > 0ULL) {
+		uint64_t before = g_ocl_svm_cache_bytes;
+		n_evict = ocl_svm_cache_collect_evict_locked(0ULL, evict_ptrs);
+		purged = (before >= g_ocl_svm_cache_bytes) ? (before - g_ocl_svm_cache_bytes) : before;
+	}
+	pthread_mutex_unlock(&g_ocl_mtx);
+	for (int i = 0; i < n_evict; i++) {
+		free(evict_ptrs[i]);
+	}
+	return purged;
+}
+
 static bool
 ocl_mem_budget_try_reserve_locked(size_t add_bytes, bool is_svm)
 {

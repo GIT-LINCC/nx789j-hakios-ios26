@@ -136,6 +136,7 @@ typedef struct {
 	uint64_t           stage2_runs;
 	uint64_t           stage3_hdr_runs;
 	uint64_t           stage3_deghost_runs;
+	uint64_t           model_releases;    /* cross-camera / idle TFLite model release count */
 } cam3ad_mfnr_ctx_t;
 
 /* Register OpenCL + TFLite + zlib shims required to close libmfnr_network.so with 0 UNDEFs */
@@ -158,8 +159,13 @@ int  cam3ad_mfnr_init_with_ops(cam3ad_mfnr_ctx_t *ctx, const cam3ad_mfnr_ops_t *
                                const char *xml_path, int32_t mode_id);
 
 /* Multi-mode XML registration (e.g., lazy NX_MFNR_MODE_NIGHT alongside NX_MFNR_MODE_NORMAL) */
-bool cam3ad_mfnr_mode_is_loaded(const cam3ad_mfnr_ctx_t *ctx, int32_t mode_id);
-int  cam3ad_mfnr_ensure_mode(cam3ad_mfnr_ctx_t *ctx, const char *xml_path, int32_t mode_id);
+bool     cam3ad_mfnr_mode_is_loaded(const cam3ad_mfnr_ctx_t *ctx, int32_t mode_id);
+int      cam3ad_mfnr_ensure_mode(cam3ad_mfnr_ctx_t *ctx, const char *xml_path, int32_t mode_id);
+/* Release loaded TFLite model tensors (~60-110 MiB) while keeping Stock ELF loaded for lazy reload */
+uint32_t cam3ad_mfnr_release_models(cam3ad_mfnr_ctx_t *ctx);
+/* Strict single-mode residency: releases any other loaded mode BEFORE loading target_mode
+ * so Day (mode=1) and Night (mode=2) TFLite interpreters NEVER coexist (~240 MiB saved!). */
+int      cam3ad_mfnr_switch_single_mode(cam3ad_mfnr_ctx_t *ctx, const char *xml_path, int32_t target_mode);
 
 /* Stage 1 (0-OpenCL): Single-frame RAW neural denoise via network_denoising_in_raw() */
 int  cam3ad_mfnr_run_stage1_single(cam3ad_mfnr_ctx_t *ctx,

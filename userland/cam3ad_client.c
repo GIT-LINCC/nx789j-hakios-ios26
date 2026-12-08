@@ -1137,6 +1137,13 @@ cam3ad_client_close(struct cam3ad_client *c)
 		close(c->swreg_shm_fd);
 		c->swreg_shm_fd = -1;
 	}
+	cam3ad_client_release_m4_shm(c);
+}
+
+void
+cam3ad_client_release_m4_shm(struct cam3ad_client *c)
+{
+	if (c == NULL) return;
 	if (c->m4_shm != NULL) {
 		(void)munmap(c->m4_shm, c->m4_shm_len);
 		c->m4_shm = NULL;

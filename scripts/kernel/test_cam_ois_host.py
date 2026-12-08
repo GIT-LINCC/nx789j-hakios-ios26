@@ -86,9 +86,14 @@ def gate1_static_and_hygiene() -> str:
         "SYSCTL_PROC(_hw, OID_AUTO, nx789j_cam_ois",
         "sysctl_nx789j_cam_ois",
         "char buf[1280];",
-        "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x",
+        "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x ois_rec=%u/%u ois_srvoff=%u",
         "nx_live_ois_wdog_service_locked",
         "nx_live_ois_center_safe_locked",
+        "nx_ois_fsm_on_wdog_sample_ex",
+        "nx_ois_fsm_on_recovery_result",
+        "nx_ois_fsm_plan_servo_off",
+        "nx_ois_fsm_on_servo_off",
+        "NX_DW9784_OIS_SERVO_OFF",
     ):
         assert tok in cam_txt, f"Missing Wave 15 OIS symbol/token: {tok}"
 
@@ -112,7 +117,7 @@ def gate1_static_and_hygiene() -> str:
             "pd_en=1 pd_frames=250 pd_err=0 eep=0xf/0xf "
             f"live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held={3 if live_on else 0} "
             f"active={live_on} camcc={live_on}/{live_on} q=0 exp_delay=2 exp_w=42 exp_p=41 "
-            f"ois_en=1 ois_err=0 ois_fault=0 ois_ok=11 ois_cal=1 ois_last=1 ois_rb={ois_rb}"
+            f"ois_en=1 ois_err=0 ois_fault=0 ois_ok=11 ois_cal=1 ois_last=1 ois_rb={ois_rb} ois_rec=1/1 ois_srvoff=1"
         )
         parsed = vmod.parse_cam_stats(sample)
         assert parsed["present"] is True
@@ -484,7 +489,7 @@ tsan_stats_reader(void *arg)
 {
 	(void)arg;
 	uint64_t reads = 0u;
-	while (__atomic_load_n(&g_stop_threads, __ATOMIC_ACQUIRE) == 0) {
+	do {
 		uint32_t mode = __atomic_load_n(&g_fsm.live_stat, __ATOMIC_RELAXED);
 		uint32_t en   = __atomic_load_n(&g_ois_enable, __ATOMIC_RELAXED);
 		uint32_t err  = __atomic_load_n(&g_fsm.total_err, __ATOMIC_RELAXED);
@@ -492,10 +497,15 @@ tsan_stats_reader(void *arg)
 		uint64_t okc  = __atomic_load_n(&g_fsm.ok_checks, __ATOMIC_RELAXED);
 		uint32_t last = __atomic_load_n(&g_fsm.last_active_stat, __ATOMIC_RELAXED);
 		uint32_t rb   = __atomic_load_n(&g_fsm.last_rb, __ATOMIC_RELAXED);
+		uint32_t rok  = __atomic_load_n(&g_fsm.recov_ok, __ATOMIC_RELAXED);
+		uint32_t ratt = __atomic_load_n(&g_fsm.recov_attempts, __ATOMIC_RELAXED);
+		uint32_t soff = __atomic_load_n(&g_fsm.servo_off_cnt, __ATOMIC_RELAXED);
+		uint32_t srb  = __atomic_load_n(&g_fsm.submode_rb, __ATOMIC_RELAXED);
 		assert(mode <= NX_OIS_STAT_ON && en <= 1u && flt <= 1u && last <= NX_OIS_STAT_ON);
-		(void)err; (void)okc; (void)rb;
+		assert(rok <= ratt);
+		(void)err; (void)okc; (void)rb; (void)soff; (void)srb;
 		reads++;
-	}
+	} while (__atomic_load_n(&g_stop_threads, __ATOMIC_ACQUIRE) == 0);
 	assert(reads > 0u);
 	return NULL;
 }
@@ -560,6 +570,111 @@ test_2g_tsan_concurrent_stats_and_sysctl(void)
 	printf("  [C-PASS] 2G: Multi-threaded stats reader + sysctl/VBI writer (0 data races)\n");
 }
 
+static void
+test_2h_wdog_self_recovery_cooldown_and_budget(void)
+{
+	struct sim_dw9784 hw;
+	struct nx_ois_fsm fsm;
+	struct nx_ois_plan plan;
+
+	sim_hw_init(&hw);
+	nx_ois_fsm_init(&fsm, 1u);
+	nx_ois_fsm_on_stream_start(&fsm, 1u);
+	assert(nx_ois_fsm_plan_transition(&fsm, REDWOOD_CAM_OIS_STILL, true, &plan));
+	assert(sim_hw_exec_plan(&hw, &fsm, &plan, true, 0u));
+	assert(fsm.live_stat == NX_OIS_STAT_STILL);
+
+	/* Healthy sample with observational 0x7013 readback (bit15 cleared to 0x0000 must NOT false-trip!) */
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_ON, true, 0x0000u, 30u) == NX_OIS_WDOG_ACT_NONE);
+	assert(fsm.submode_rb == 0x0000u && fsm.consec_err == 0u && fsm.fault_latched == 0u);
+
+	/* Bounded smooth self-recovery: 3 recoveries spaced >= 60 frames apart succeed */
+	uint64_t f = 60u;
+	for (uint32_t k = 1u; k <= NX_OIS_MAX_RECOV_PER_SESSION; k++) {
+		/* Strike 1: transient noise filter (re-probe at f+1, 0 writes) */
+		assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_CENTER_HOLD, false, 0xffffu, f) ==
+		    NX_OIS_WDOG_ACT_NONE);
+		assert(fsm.consec_err == 1u && fsm.wdog_next_frame == f + 1u);
+		/* Strike 2: triggers NX_OIS_WDOG_ACT_RECOVER -> smooth 4-op EnableOIS re-lock */
+		assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_CENTER_HOLD, false, 0xffffu, f + 1u) ==
+		    NX_OIS_WDOG_ACT_RECOVER);
+		assert(nx_ois_fsm_plan_transition(&fsm, fsm.desired_abi, true, &plan));
+		assert(plan.nops == 4u && plan.ops[1].val == NX_DW9784_OIS_ON);
+		assert(!nx_ois_fsm_on_recovery_result(&fsm, &plan, true, true, NX_DW9784_OIS_ON, f + 1u));
+		assert(fsm.live_stat == NX_OIS_STAT_STILL && fsm.consec_err == 0u && fsm.fault_latched == 0u);
+		assert(fsm.recov_ok == k && fsm.recov_attempts == k && fsm.session_recov == k);
+		assert(fsm.recov_cooldown_frame == f + 1u + NX_OIS_RECOV_COOLDOWN_FRAMES);
+		f += 1u + NX_OIS_RECOV_COOLDOWN_FRAMES;
+	}
+
+	/* 4th fault in same session exhausts budget -> Strike 2 does NOT recover, Strike 3 safely degrades */
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_CENTER_HOLD, false, 0xffffu, f) ==
+	    NX_OIS_WDOG_ACT_NONE);
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_CENTER_HOLD, false, 0xffffu, f + 1u) ==
+	    NX_OIS_WDOG_ACT_NONE);
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_CENTER_HOLD, false, 0xffffu, f + 2u) ==
+	    NX_OIS_WDOG_ACT_DEGRADE);
+	assert(fsm.fault_latched == 1u && fsm.live_stat == NX_OIS_STAT_OFF && hw.vcm_ok);
+
+	/* Cooldown test + failed recovery -> immediate safe center-hold degrade */
+	nx_ois_fsm_set_enable(&fsm, 1u);
+	assert(fsm.session_recov == 0u && fsm.fault_latched == 0u);
+	assert(nx_ois_fsm_plan_transition(&fsm, REDWOOD_CAM_OIS_MOVIE, true, &plan));
+	assert(sim_hw_exec_plan(&hw, &fsm, &plan, false, 400u));
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, false, 0xffffu, false, 0xffffu, 430u) == NX_OIS_WDOG_ACT_NONE);
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, false, 0xffffu, false, 0xffffu, 431u) == NX_OIS_WDOG_ACT_RECOVER);
+	assert(nx_ois_fsm_plan_transition(&fsm, REDWOOD_CAM_OIS_MOVIE, true, &plan));
+	assert(!nx_ois_fsm_on_recovery_result(&fsm, &plan, true, true, NX_DW9784_OIS_ON, 431u));
+	/* Fault inside 60-frame cooldown (frame 461 < 491) -> no recovery thrashing, degrades on strike 3 */
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_CENTER_HOLD, false, 0xffffu, 461u) ==
+	    NX_OIS_WDOG_ACT_NONE);
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_CENTER_HOLD, false, 0xffffu, 462u) ==
+	    NX_OIS_WDOG_ACT_NONE);
+	assert(nx_ois_fsm_on_wdog_sample_ex(&fsm, true, NX_DW9784_OIS_CENTER_HOLD, false, 0xffffu, 463u) ==
+	    NX_OIS_WDOG_ACT_DEGRADE);
+	assert(fsm.fault_latched == 1u && fsm.live_stat == NX_OIS_STAT_OFF);
+
+	/* Recovery write failure latches fault & requests center-hold immediately */
+	nx_ois_fsm_set_enable(&fsm, 1u);
+	assert(nx_ois_fsm_plan_transition(&fsm, REDWOOD_CAM_OIS_STILL, true, &plan));
+	assert(nx_ois_fsm_on_recovery_result(&fsm, &plan, false, false, 0xffffu, 600u));
+	assert(fsm.fault_latched == 1u && fsm.live_stat == NX_OIS_STAT_OFF && hw.vcm_ok);
+	printf("  [C-PASS] 2H: Watchdog bounded self-recovery (max=3, 60f cooldown, fail-degrade, 0x7013 safe telemetry)\n");
+}
+
+static void
+test_2i_factory_servo_off_standby_zero_residual(void)
+{
+	struct sim_dw9784 hw;
+	struct nx_ois_fsm fsm;
+	struct nx_ois_plan plan, so_plan;
+
+	sim_hw_init(&hw);
+	nx_ois_fsm_init(&fsm, 1u);
+	nx_ois_fsm_on_stream_start(&fsm, 1u);
+	assert(nx_ois_fsm_plan_transition(&fsm, REDWOOD_CAM_OIS_STILL, true, &plan));
+	assert(sim_hw_exec_plan(&hw, &fsm, &plan, true, 0u));
+	assert(fsm.live_stat == NX_OIS_STAT_STILL && fsm.last_rb == NX_DW9784_OIS_ON);
+
+	/* Verify exact factory ServoOff (0x7012=1, 0x7011=0x0002) + Standby (0xD002=0x0000) sequence */
+	assert(!nx_ois_fsm_plan_servo_off(NULL));
+	assert(nx_ois_fsm_plan_servo_off(&so_plan));
+	assert(so_plan.nops == 3u && !so_plan.is_noop);
+	assert(so_plan.ops[0].reg == NX_DW9784_REG_OIS_MODE   && so_plan.ops[0].val == 0x0001u);
+	assert(so_plan.ops[1].reg == NX_DW9784_REG_OIS_CENTER && so_plan.ops[1].val == NX_DW9784_OIS_SERVO_OFF);
+	assert(so_plan.ops[2].reg == NX_DW9784_REG_PWR_DN     && so_plan.ops[2].val == 0x0000u);
+
+	nx_ois_fsm_on_servo_off(NULL, true);
+	nx_ois_fsm_on_servo_off(&fsm, true);
+	assert(fsm.servo_off_cnt == 1u);
+	assert(fsm.live_stat == NX_OIS_STAT_OFF);
+	assert(fsm.wdog_next_frame == 0u);
+	assert(!nx_ois_fsm_wdog_due(&fsm, 1000u, 5000u)); /* 0 idle probes / 0 background wakeups */
+	/* Telemetry proof of previous closed-loop run is retained across ServoOff exit */
+	assert(fsm.last_active_stat == NX_OIS_STAT_STILL && fsm.last_rb == NX_DW9784_OIS_ON);
+	printf("  [C-PASS] 2I: Factory ServoOff (0x7011=0x0002) + Standby (0xD002=0x0000) zero-residual exit verified\n");
+}
+
 int
 main(void)
 {
@@ -570,6 +685,8 @@ main(void)
 	test_2e_periodic_vbi_watchdog_and_degrade();
 	test_2f_stop_retention_and_50k_fuzz();
 	test_2g_tsan_concurrent_stats_and_sysctl();
+	test_2h_wdog_self_recovery_cooldown_and_budget();
+	test_2i_factory_servo_off_standby_zero_residual();
 	printf("GATE2_CAM_OIS_ALL_PASS\n");
 	return 0;
 }
