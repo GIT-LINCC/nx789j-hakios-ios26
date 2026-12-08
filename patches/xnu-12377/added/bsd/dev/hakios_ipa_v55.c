@@ -2619,6 +2619,56 @@ qmap_ip_version(const uint8_t *pkt, size_t len)
 	return 0u;
 }
 
+#define IPA_IPV6_MIN_MTU                1280u /* RFC 8200 mandatory minimum IPv6 link MTU */
+
+/*
+ * Bounded RFC 8200 IPv6 extension-header walker (max 4 headers: HBH=0, Routing=43, DestOpts=60).
+ * Stops on Fragment Header (NH=44), validates 8-byte fragment header bounds, and reports *is_frag_out=true.
+ */
+static bool
+ipa_ipv6_walk_ext_hdrs(const uint8_t *pkt, size_t len, uint8_t *proto_out,
+    size_t *l4_off_out, bool *is_frag_out)
+{
+	if (pkt == NULL || len < 40u || (pkt[0] >> 4) != 6u) {
+		return false;
+	}
+	uint8_t nh = pkt[6];
+	size_t off = 40u;
+	bool is_frag = false;
+	for (uint32_t depth = 0u; depth < 4u; depth++) {
+		if (nh == 44u) {
+			if (off + 8u > len) {
+				return false;
+			}
+			is_frag = true;
+			break;
+		}
+		if (nh == 0u || nh == 43u || nh == 60u) {
+			if (off + 2u > len) {
+				return false;
+			}
+			size_t ext_len = ((size_t)pkt[off + 1u] + 1u) * 8u;
+			if (ext_len > len - off) {
+				return false;
+			}
+			nh = pkt[off];
+			off += ext_len;
+			continue;
+		}
+		break;
+	}
+	if (proto_out != NULL) {
+		*proto_out = nh;
+	}
+	if (l4_off_out != NULL) {
+		*l4_off_out = off;
+	}
+	if (is_frag_out != NULL) {
+		*is_frag_out = is_frag;
+	}
+	return true;
+}
+
 /*
  * Shared pure-C QMAP v1/v4/v5 UL header writer:
  *   Used by both hakios_qmap_encap() (raw-buffer API) and single-copy XNU ipa_pdp_output()
@@ -2661,27 +2711,37 @@ ipa_qmap_write_ul_hdr(enum hakios_qmap_mode mode, bool ul_csum, uint8_t mux_id,
 	out[1] = mux_id;
 	wr_be16(out + 2u, (uint16_t)(ip_len + pad));
 
+	/* Detect fragmented IPv4/IPv6 (and chained IPv6 ext headers): never enable HW UL csum offload on fragments */
+	bool is_frag = false;
+	uint8_t l4_proto = 0u;
+	size_t l4_off = 0u;
+	if (ul_csum) {
+		if (ip_ver == 4u) {
+			l4_off = (size_t)(ip_pkt[0] & 0x0Fu) * 4u;
+			l4_proto = ip_pkt[9];
+			is_frag = ((rd_be16(ip_pkt + 6u) & 0x3FFFu) != 0u);
+		} else {
+			if (!ipa_ipv6_walk_ext_hdrs(ip_pkt, ip_len, &l4_proto, &l4_off, &is_frag)) {
+				is_frag = true;
+			}
+		}
+	}
+
 	/* Optional 4-byte checksum offload header (v4 UL or v5 extension) */
 	if (mode == HAKIOS_QMAP_MODE_V5) {
 		out[4] = (uint8_t)(HAKIOS_QMAP_V5_TYPE_CSUM_OFFLOAD << 1);
-		out[5] = ul_csum ? HAKIOS_QMAP_V5_CSUM_VALID : 0u;
+		out[5] = (ul_csum && !is_frag) ? HAKIOS_QMAP_V5_CSUM_VALID : 0u;
 		out[6] = 0u;
 		out[7] = 0u;
 	} else if (mode == HAKIOS_QMAP_MODE_V4 && ul_csum) {
-		uint16_t start_off = 0u;
+		uint16_t start_off = (l4_off <= 0xFFFFu) ? (uint16_t)l4_off : 0u;
 		uint16_t csum_info = 0u;
-		uint8_t l4_proto = 0u;
-		if (ip_ver == 4u) {
-			start_off = (uint16_t)((ip_pkt[0] & 0x0Fu) * 4u);
-			l4_proto = ip_pkt[9];
-		} else {
-			start_off = 40u;
-			l4_proto = ip_pkt[6];
-		}
-		if (l4_proto == 6u && (size_t)start_off + 20u <= ip_len) {
-			csum_info = HAKIOS_QMAP_V4_UL_ENABLED | 16u;
-		} else if (l4_proto == 17u && (size_t)start_off + 8u <= ip_len) {
-			csum_info = HAKIOS_QMAP_V4_UL_ENABLED | HAKIOS_QMAP_V4_UL_UDP | 6u;
+		if (!is_frag) {
+			if (l4_proto == 6u && l4_off + 20u <= ip_len) {
+				csum_info = HAKIOS_QMAP_V4_UL_ENABLED | 16u;
+			} else if (l4_proto == 17u && l4_off + 8u <= ip_len) {
+				csum_info = HAKIOS_QMAP_V4_UL_ENABLED | HAKIOS_QMAP_V4_UL_UDP | 6u;
+			}
 		}
 		wr_be16(out + 4u, start_off);
 		wr_be16(out + 6u, csum_info);
@@ -4198,11 +4258,14 @@ ipa_pdp_ioctl(ifnet_t ifp, u_long command, void *data)
 			return EINVAL;
 		}
 		ifr->ifr_devmtu.ifdm_current = ifnet_mtu(ifp);
-		ifr->ifr_devmtu.ifdm_min = HAKIOS_IPA_MIN_MTU;
+		ifr->ifr_devmtu.ifdm_min = __atomic_load_n(&pdp->v6_up, __ATOMIC_ACQUIRE)
+		    ? IPA_IPV6_MIN_MTU : HAKIOS_IPA_MIN_MTU;
 		ifr->ifr_devmtu.ifdm_max = HAKIOS_IPA_MAX_MTU;
 		return 0;
-	case SIOCSIFMTU:
-		if (ifr == NULL || ifr->ifr_mtu < (int)HAKIOS_IPA_MIN_MTU ||
+	case SIOCSIFMTU: {
+		uint32_t min_mtu = __atomic_load_n(&pdp->v6_up, __ATOMIC_ACQUIRE)
+		    ? IPA_IPV6_MIN_MTU : HAKIOS_IPA_MIN_MTU;
+		if (ifr == NULL || ifr->ifr_mtu < (int)min_mtu ||
 		    ifr->ifr_mtu > (int)HAKIOS_IPA_MAX_MTU) {
 			return EINVAL;
 		}
@@ -4210,6 +4273,7 @@ ipa_pdp_ioctl(ifnet_t ifp, u_long command, void *data)
 		pdp->mtu = (uint32_t)ifr->ifr_mtu;
 		ipa_tx_unlock();
 		return ifnet_set_mtu(ifp, (uint32_t)ifr->ifr_mtu);
+	}
 	case SIOCADDMULTI:
 	case SIOCDELMULTI:
 		return 0;
@@ -4765,8 +4829,13 @@ ipa_pdp1_classify_pkt(const uint8_t *pkt, size_t len)
 	uint8_t proto = 0u;
 	size_t l4_off = 0u;
 	if (ver == 6u && len >= 40u) {
-		proto = pkt[6];
-		l4_off = 40u;
+		bool is_frag = false;
+		if (!ipa_ipv6_walk_ext_hdrs(pkt, len, &proto, &l4_off, &is_frag)) {
+			return IPA_PDP1_PKT_OTHER;
+		}
+		if (is_frag) {
+			return IPA_PDP1_PKT_SIGNALING;
+		}
 	} else if (ver == 4u) {
 		size_t ihl = (size_t)(pkt[0] & 0x0Fu) * 4u;
 		if (ihl < 20u || ihl > len) {
@@ -6831,16 +6900,23 @@ hakios_ipa_set_pdp_family_state(uint8_t mux_id, uint8_t ip_ver, bool up, uint32_
 		return EINVAL;
 	}
 	struct ipa_pdp_ctx *pdp = &g_ipa.pdp[mux_id - 1u];
+	uint32_t eff_mtu = 0u;
 	ipa_tx_lock();
 	if (ip_ver == 4u) {
 		__atomic_store_n(&pdp->v4_up, up, __ATOMIC_RELEASE);
 	} else {
 		__atomic_store_n(&pdp->v6_up, up, __ATOMIC_RELEASE);
 	}
+	bool v6_active = __atomic_load_n(&pdp->v6_up, __ATOMIC_ACQUIRE);
 	if (mtu != 0u) {
-		pdp->mtu = mtu;
+		uint32_t adj = (v6_active && mtu < IPA_IPV6_MIN_MTU) ? IPA_IPV6_MIN_MTU : mtu;
+		pdp->mtu = adj;
+		eff_mtu = adj;
+	} else if (v6_active && pdp->mtu < IPA_IPV6_MIN_MTU) {
+		pdp->mtu = IPA_IPV6_MIN_MTU;
+		eff_mtu = IPA_IPV6_MIN_MTU;
 	}
-	bool any_up = pdp->v4_up || pdp->v6_up;
+	bool any_up = pdp->v4_up || v6_active;
 	if (mux_id == 2u && !any_up) {
 		__atomic_store_n(&g_ipa.pdp1_rx_last_ms, 0ULL, __ATOMIC_RELAXED);
 		__atomic_store_n(&g_ipa.pdp1_rtp_last_ms, 0ULL, __ATOMIC_RELAXED);
@@ -6851,12 +6927,13 @@ hakios_ipa_set_pdp_family_state(uint8_t mux_id, uint8_t ip_ver, bool up, uint32_
 	ipa_tx_unlock();
 #ifndef HAKIOS_IPA_HOST_TEST
 	if (pdp->ifp != NULL) {
-		if (mtu != 0u) {
-			(void)ifnet_set_mtu(pdp->ifp, mtu);
+		if (eff_mtu != 0u) {
+			(void)ifnet_set_mtu(pdp->ifp, eff_mtu);
 		}
 		ifnet_set_flags(pdp->ifp, any_up ? (IFF_UP | IFF_RUNNING) : 0, IFF_UP | IFF_RUNNING);
 	}
 #else
+	(void)eff_mtu;
 	(void)any_up;
 #endif
 	return 0;

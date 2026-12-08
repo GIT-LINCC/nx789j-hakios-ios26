@@ -70,6 +70,7 @@ extern void hakios_bb_qmux_set_pdp_block_mask(struct hakios_bb_qmux *q, uint32_t
 extern void hakios_bb_qmux_set_voice_dial_tlv_strip(struct hakios_bb_qmux *q, bool enable);
 extern bool hakios_bb_qmux_get_voice_dial_tlv_strip(const struct hakios_bb_qmux *q);
 extern bool hakios_bb_qmux_wms_err_is_benign_probe(uint16_t msg_id, uint16_t qmi_err, uint8_t local_err);
+extern bool hakios_bb_qmux_qmi_err_is_benign_probe(uint8_t svc, uint16_t msg_id, uint16_t qmi_err);
 extern bool hakios_bb_host_dedup_try(uint64_t *slots, uint32_t cap, uint64_t raw_key);
 extern void hakios_bb_host_dedup_reset(uint64_t *slots, uint32_t cap);
 
@@ -3282,6 +3283,243 @@ test_wave23_dsds_switch_and_5g_weak_signal_handoff(void)
 	printf("  [PASS] Suite V: Wave 23 DSDS sub0/sub1 signal isolation, 5G SA/NSA weak-signal fallback, stale-NR/OOS clear, WDS live mux rebind & pre-IMS WMS 0x0020/0x0038 deferral guard\n");
 }
 
+static void
+test_wave24_log_diet_pdp1_v6_mtu_and_5g_antijitter(void)
+{
+	/* 1. Benign cold-boot QMI probe classifier (positive & fail-closed negative matrix) */
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_UIM, 0x0020U, 0x0010U));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_UIM, 0x0020U, 0x0050U));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_UIM, 0x0024U, 0x0010U));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_UIM, 0x0024U, 0x0050U));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_DMS, 0x0053U, 0x0019U));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_DMS, 0x0024U, 0x0010U));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_DMS, 0x555CU, 0x0039U));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_NAS, 0x004FU, 0x004AU));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_NAS, 0x0073U, 0x0003U));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_NAS, 0x003BU, 0x0050U));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_WDS, 0x003EU, 0x0019U));
+	assert(hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_WDS, 0x0085U, 0x004AU));
+	/* Fail-closed: NEVER silence WMS, VOICE, WDS START_NET/BIND_MUX, or unexpected error codes */
+	assert(!hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_WMS, 0x0020U, 0x0038U));
+	assert(!hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_WMS, 0x003CU, 0x0019U));
+	assert(!hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_VOICE, 0x0020U, 0x0019U));
+	assert(!hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_WDS, 0x0020U, 0x000EU));
+	assert(!hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_WDS, 0x00A2U, 0x0019U));
+	assert(!hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_UIM, 0x0020U, 0x0003U));
+	assert(!hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_NAS, 0x004BU, 0x0003U));
+	assert(!hakios_bb_qmux_qmi_err_is_benign_probe(HAKIOS_BB_SVC_DMS, 0x002DU, 0x0019U));
+
+	/* 2. RFC 8200 pdp_ip1 IPv6 minimum MTU (1280B) floor & dual-stack safe min reconcile */
+	struct hakios_bb_qmux q;
+	struct pdp_event_log ev;
+	memset(&ev, 0, sizeof(ev));
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_reset_radio_stats();
+	hakios_bb_qmux_set_pdp_cb(&q, pdp_cb_record, &ev);
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_WDS, 0x00010001U, 0U, 240U));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 0x00010001U, 0U, 241U));
+
+	uint8_t wds_v6 = alloc_cid(&q, 0U, HAKIOS_BB_SVC_WDS);
+	uint8_t wds_ds4 = alloc_cid(&q, 0U, HAKIOS_BB_SVC_WDS);
+	uint8_t wds_ds6 = alloc_cid(&q, 0U, HAKIOS_BB_SVC_WDS);
+	uint8_t nas0 = alloc_cid(&q, 0U, HAKIOS_BB_SVC_NAS);
+	uint8_t req[256], tlv[128], sdu[192], h0[256], h1[256], m[256];
+	uint8_t res_ok[4] = { 0U, 0U, 0U, 0U };
+	uint8_t mux1 = 1U, mux2 = 2U, fam4 = 4U, fam6 = 6U;
+	uint8_t mtu_le[4];
+	uint32_t tl, fl, sl;
+	struct hakios_bb_qmux_result r;
+
+	/* pdp_ip1 (mux=2) IPv6 carrier reports bogus MTU=1000 -> clamped up to RFC 8200 1280 */
+	tl = put_tlv(tlv, 0x11U, &mux2, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_v6, 1U, 0x00A2U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	uint32_t p_v6 = r.local_port;
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 1U, 0x00A2U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, p_v6, 0U, sdu, sl, h0, h1, sizeof(h0));
+
+	tl = put_tlv(tlv, 0x01U, &fam6, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_v6, 2U, 0x004DU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 2U, 0x004DU, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, p_v6, 0U, sdu, sl, h0, h1, sizeof(h0));
+
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_v6, 3U, 0x0020U, NULL, 0U);
+	(void)hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 3U, 0x0020U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, p_v6, 0U, sdu, sl, h0, h1, sizeof(h0));
+
+	wr32(mtu_le, 1000U);
+	tl = put_tlv(tlv, 0x02U, res_ok, 4U);
+	tl += put_tlv(tlv + tl, 0x2BU, &fam6, 1U);
+	tl += put_tlv(tlv + tl, 0x29U, mtu_le, 4U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 4U, 0x002DU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, p_v6, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(ev.cnt >= 2U && ev.mux[ev.cnt - 1U] == 2U && ev.ver[ev.cnt - 1U] == 6U);
+	assert(ev.mtu[ev.cnt - 1U] == 1280U);
+
+	/* Dual-stack mux=1: IPv4 up with mtu=1000 -> IPv6 comes up -> auto-lifts to 1280; then 1360 vs 1400 -> min=1360 */
+	tl = put_tlv(tlv, 0x11U, &mux1, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_ds4, 10U, 0x00A2U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	uint32_t p_ds4 = r.local_port;
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 10U, 0x00A2U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, p_ds4, 0U, sdu, sl, h0, h1, sizeof(h0));
+	tl = put_tlv(tlv, 0x01U, &fam4, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_ds4, 11U, 0x004DU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 11U, 0x004DU, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, p_ds4, 0U, sdu, sl, h0, h1, sizeof(h0));
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_ds4, 12U, 0x0020U, NULL, 0U);
+	(void)hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 12U, 0x0020U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, p_ds4, 0U, sdu, sl, h0, h1, sizeof(h0));
+	wr32(mtu_le, 1000U);
+	tl = put_tlv(tlv, 0x02U, res_ok, 4U);
+	tl += put_tlv(tlv + tl, 0x2BU, &fam4, 1U);
+	tl += put_tlv(tlv + tl, 0x29U, mtu_le, 4U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 13U, 0x002DU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, p_ds4, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(ev.mtu[ev.cnt - 1U] == 1000U);
+
+	tl = put_tlv(tlv, 0x11U, &mux1, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_ds6, 14U, 0x00A2U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	uint32_t p_ds6 = r.local_port;
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 14U, 0x00A2U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, p_ds6, 0U, sdu, sl, h0, h1, sizeof(h0));
+	tl = put_tlv(tlv, 0x01U, &fam6, 1U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_ds6, 15U, 0x004DU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 15U, 0x004DU, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, p_ds6, 0U, sdu, sl, h0, h1, sizeof(h0));
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_WDS, wds_ds6, 16U, 0x0020U, NULL, 0U);
+	(void)hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 16U, 0x0020U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, p_ds6, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(ev.mux[ev.cnt - 1U] == 1U && ev.ver[ev.cnt - 1U] == 6U && ev.mtu[ev.cnt - 1U] == 1280U);
+
+	wr32(mtu_le, 1360U);
+	tl = put_tlv(tlv, 0x02U, res_ok, 4U);
+	tl += put_tlv(tlv + tl, 0x2BU, &fam4, 1U);
+	tl += put_tlv(tlv + tl, 0x29U, mtu_le, 4U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 17U, 0x002DU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, p_ds4, 0U, sdu, sl, h0, h1, sizeof(h0));
+	wr32(mtu_le, 1400U);
+	tl = put_tlv(tlv, 0x02U, res_ok, 4U);
+	tl += put_tlv(tlv + tl, 0x2BU, &fam6, 1U);
+	tl += put_tlv(tlv + tl, 0x29U, mtu_le, 4U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 18U, 0x002DU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, p_ds6, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(ev.mtu[ev.cnt - 1U] == 1360U);
+
+	/* 3. 5G NR SA/NSA anti-jitter: 2 dBm bar hysteresis, legacy 0x0024 SA guard & 1-sample EN-DC debounce */
+	uint8_t sub0_v[4] = { 0U, 0U, 0U, 0U };
+	tl = put_tlv(tlv, 0x01U, sub0_v, 4U);
+	fl = mk_qmi_frame(req, HAKIOS_BB_SVC_NAS, nas0, 20U, 0x0045U, tlv, (uint16_t)tl);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, rd16(m + 1U), 0x0045U, tlv, (uint16_t)put_tlv(tlv, 0x02U, res_ok, 4U));
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+
+	uint8_t v2 = 2U, v1 = 1U, v0 = 0U;
+	char rbuf[384];
+	/* Enter NR5G_SA with -85 dBm (4 bars); -86/-87 hold 4 bars, -88 drops to 3, -85 upgrades immediately */
+	tl = put_tlv(tlv, 0x4CU, &v2, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 21U, 0x004EU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+
+	const int16_t rsrp_seq[6] = { -85, -86, -87, -88, -85, -100 };
+	const char *exp_bars[6] = { "bars=4)", "bars=4)", "bars=4)", "bars=3)", "bars=4)", "bars=2)" };
+	for (uint32_t i = 0U; i < 6U; i++) {
+		uint8_t nr_s[6];
+		wr16(nr_s + 0U, (uint16_t)rsrp_seq[i]);
+		wr16(nr_s + 2U, (uint16_t)(int16_t)150);
+		wr16(nr_s + 4U, (uint16_t)(int16_t)-9);
+		tl = put_tlv(tlv, 0x17U, nr_s, 6U);
+		sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, (uint16_t)(22U + i), 0x0051U, tlv, (uint16_t)tl);
+		(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+		assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+		assert(strstr(rbuf, exp_bars[i]) != NULL);
+	}
+
+	/* Legacy NAS 0x0024 listing only LTE (0x08) MUST NOT clobber active NR5G_SA */
+	uint8_t srv_lte[6] = { 1U, 2U, 1U, 2U, 1U, 0x08U };
+	tl = put_tlv(tlv, 0x01U, srv_lte, sizeof(srv_lte));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 30U, 0x0024U, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "rat=NR5G_SA,") != NULL && strstr(rbuf, "jit=1") != NULL);
+
+	/* Enter NR5G_NSA with healthy NR (-92 dBm) + LTE (-88 dBm) */
+	tl = put_tlv(tlv, 0x14U, &v2, 1U);
+	tl += put_tlv(tlv + tl, 0x50U, &v1, 1U);
+	tl += put_tlv(tlv + tl, 0x51U, &v0, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 31U, 0x004EU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	uint8_t lte_ok[6] = { (uint8_t)(int8_t)-62, (uint8_t)(int8_t)-9, 0U, 0U, 0U, 0U };
+	wr16(lte_ok + 2U, (uint16_t)(int16_t)-88);
+	wr16(lte_ok + 4U, (uint16_t)(int16_t)120);
+	uint8_t nr_ok[6];
+	wr16(nr_ok + 0U, (uint16_t)(int16_t)-92);
+	wr16(nr_ok + 2U, (uint16_t)(int16_t)160);
+	wr16(nr_ok + 4U, (uint16_t)(int16_t)-9);
+	tl = put_tlv(tlv, 0x14U, lte_ok, 6U);
+	tl += put_tlv(tlv + tl, 0x17U, nr_ok, 6U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 32U, 0x0051U, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "rat=NR5G_NSA,endc=1/0,") != NULL);
+
+	/* 1st transient SCG-release IND (endc=0, dcnr=0) holds NR5G_NSA; recovery IND resets streak */
+	tl = put_tlv(tlv, 0x14U, &v2, 1U);
+	tl += put_tlv(tlv + tl, 0x50U, &v0, 1U);
+	tl += put_tlv(tlv + tl, 0x51U, &v0, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 33U, 0x004EU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "rat=NR5G_NSA,endc=1/0,") != NULL && strstr(rbuf, "jit=2") != NULL);
+
+	tl = put_tlv(tlv, 0x14U, &v2, 1U);
+	tl += put_tlv(tlv + tl, 0x50U, &v1, 1U);
+	tl += put_tlv(tlv + tl, 0x51U, &v0, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 34U, 0x004EU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+
+	/* 2 consecutive SCG-release INDs: 1st holds (jit=3), 2nd cleanly transitions to LTE & clears NR */
+	tl = put_tlv(tlv, 0x14U, &v2, 1U);
+	tl += put_tlv(tlv + tl, 0x50U, &v0, 1U);
+	tl += put_tlv(tlv + tl, 0x51U, &v0, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 35U, 0x004EU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "rat=NR5G_NSA,endc=1/0,") != NULL && strstr(rbuf, "jit=3") != NULL);
+
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 36U, 0x004EU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "rat=LTE,endc=0/0,") != NULL && strstr(rbuf, "nr=0:na,") != NULL);
+
+	/* Re-enter NR5G_NSA with weak NR (-114 dBm < -110): drops IMMEDIATELY on 1st endc=0 IND */
+	tl = put_tlv(tlv, 0x14U, &v2, 1U);
+	tl += put_tlv(tlv + tl, 0x50U, &v1, 1U);
+	tl += put_tlv(tlv + tl, 0x51U, &v0, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 37U, 0x004EU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	wr16(nr_ok + 0U, (uint16_t)(int16_t)-114);
+	tl = put_tlv(tlv, 0x17U, nr_ok, 6U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 38U, 0x0051U, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	tl = put_tlv(tlv, 0x14U, &v2, 1U);
+	tl += put_tlv(tlv + tl, 0x50U, &v0, 1U);
+	tl += put_tlv(tlv + tl, 0x51U, &v0, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 39U, 0x004EU, tlv, (uint16_t)tl);
+	(void)hakios_bb_qmux_from_modem(&q, HAKIOS_BB_NAS_POOL_PORT(0U), 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "rat=LTE,endc=0/0,") != NULL);
+
+	printf("  [PASS] Suite W: Wave 24 QMI benign-probe log diet, RFC 8200 pdp1 IPv6 1280B MTU floor & 5G NR SA/NSA anti-jitter (2dBm hyst + 0x0024 guard + EN-DC debounce)\n");
+}
+
 int
 main(void)
 {
@@ -3307,6 +3545,7 @@ main(void)
 	test_wave21_wms_tlv13_nas_injection_and_cause_obs();
 	test_wave22_wms_probe_stratification_and_dedup();
 	test_wave23_dsds_switch_and_5g_weak_signal_handoff();
+	test_wave24_log_diet_pdp1_v6_mtu_and_5g_antijitter();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -3409,13 +3648,17 @@ def check_static_invariants() -> None:
         for pii_tok in ("imei", "imsi", "iccid", "msisdn", "apn"):
             assert pii_tok not in lit.lower(), f"Privacy violation in hw.nx789j_bb_qmi_stats literal: {lit}"
     assert "bb_log_qmux_event(" in cpp_code
-    assert "log_qmi_err" in cpp_code and "< 12U" in cpp_code
-    assert "log_qmi_unsupp" in cpp_code and "< 12U" in cpp_code
+    assert "log_qmi_err" in cpp_code and "< 4U" in cpp_code
+    assert "log_qmi_unsupp" in cpp_code and "r.evt_local_err == 0U" in cpp_code
     assert "log_wms_err" in cpp_code and "log_wms_probe" in cpp_code
     assert "log_ims_wms_ms" in cpp_code and "log_nas_ims_pref" in cpp_code
     assert "log_qmi_ms" in cpp_code and "< 12U" in cpp_code
     assert "hakios_bb_qmux_wms_err_is_benign_probe(" in cpp_code
-    assert "bb_log_dedup_try(" in cpp_code and "new_mask != prev_mask" in cpp_code
+    assert "hakios_bb_qmux_qmi_err_is_benign_probe(" in cpp_code
+    assert "bb_log_dedup_try(" in cpp_code and "new_mask == 0U && new_mask != prev_mask" in cpp_code
+    assert "HAKIOS_BB_DEDUP_QMI_MS_CAP      24U" in cpp_txt
+    for stat_tok in ("&g_bb->stat_qmux1_tx", "&g_bb->stat_qmux1_rx", "&g_bb->stat_qmux2_tx", "&g_bb->stat_qmux2_rx"):
+        assert stat_tok in cpp_code, f"missing atomic qmux counter increment after log diet: {stat_tok}"
     assert "HAKIOS_BB_CH_QUEUE_CAP          1024U" in cpp_txt
     # Verify all 21 AppleIPAppender selectors 0..20 exist
     for sel in range(21):
@@ -3692,6 +3935,7 @@ def check_xnu_shadow_compile() -> None:
             "_hakios_bb_qmux_has_pending_active_subs",
             "_hakios_bb_qmux_poll_active_subs_req",
             "_hakios_bb_qmux_retry_active_subs",
+            "_hakios_bb_qmux_qmi_err_is_benign_probe",
         ):
             assert req_qsym in qmux_defs, f"missing exported symbol {req_qsym} in hakios_bb_qmux.o!"
 

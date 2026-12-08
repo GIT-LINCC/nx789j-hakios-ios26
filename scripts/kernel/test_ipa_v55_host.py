@@ -4331,6 +4331,177 @@ test_wave23_high_bw_5g_zero_drop_and_dark_volte_wake(void)
 	printf("  [PASS] Suite AA: Wave 23 5G UL 128-pkt inline TX reclaim (0 drop), mixed 5G DL VoLTE preemption & dark-screen coalesce clear (<3ms wake)\n");
 }
 
+static void
+test_wave24_pdp1_ipv6_mtu_and_frag_hardening(void)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	struct hakios_ipa_stats st;
+	static uint8_t pkt_sip_plain[1280];
+	static uint8_t pkt_frag1[1280];
+	static uint8_t pkt_frag2[512];
+	static uint8_t pkt_hbh_frag[160];
+	static uint8_t pkt_hbh_udp[120];
+	static uint8_t pkt_dst_esp[120];
+	static uint8_t pkt_dst_rtp[120];
+	static uint8_t pkt_v4_frag[120];
+	static uint8_t qout[1400];
+	static uint8_t qrx1[256], qrx2[256];
+	size_t olen = 0u, q1l = 0u, q2l = 0u;
+
+	bring_up_data_ready(e, &ops);
+	e->now_ms_val = 120000ULL;
+	e->auto_complete_tx = true;
+
+	/* 1. RFC 8200 IPv6 minimum MTU (1280B) floor on pdp_ip1 & dual-stack pdp_ip0 */
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1000u) == 0);
+	hakios_ipa_get_stats(&st);
+	assert(st.pdp_mtu[1] == 1280u);
+
+	assert(hakios_ipa_set_pdp_family_state(1u, 4u, true, 1000u) == 0);
+	hakios_ipa_get_stats(&st);
+	assert(st.pdp_mtu[0] == 1000u);
+	assert(hakios_ipa_set_pdp_family_state(1u, 6u, true, 0u) == 0);
+	hakios_ipa_get_stats(&st);
+	assert(st.pdp_mtu[0] == 1280u);
+
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1400u) == 0);
+	hakios_ipa_get_stats(&st);
+	assert(st.pdp_mtu[1] == 1400u);
+
+	/* 2. Build IPv6 plain UDP SIP, direct NH=44 fragments, HBH->Frag, HBH->UDP, DestOpts->ESP, DestOpts->RTP, IPv4 Frag */
+	make_ipv6_udp_ports(pkt_sip_plain, sizeof(pkt_sip_plain), 5060u, 5060u, 0x21u);
+
+	memset(pkt_frag1, 0x31, sizeof(pkt_frag1));
+	pkt_frag1[0] = 0x60u;
+	wr_be16(pkt_frag1 + 4u, (uint16_t)(sizeof(pkt_frag1) - 40u));
+	pkt_frag1[6] = 44u; /* IPv6 Fragment Header */
+	pkt_frag1[7] = 64u;
+	pkt_frag1[40] = 17u; /* Next Header = UDP */
+	pkt_frag1[41] = 0u;
+	wr_be16(pkt_frag1 + 42u, 0x0001u); /* offset=0, M=1 (first fragment) */
+
+	memset(pkt_frag2, 0x32, sizeof(pkt_frag2));
+	pkt_frag2[0] = 0x60u;
+	wr_be16(pkt_frag2 + 4u, (uint16_t)(sizeof(pkt_frag2) - 40u));
+	pkt_frag2[6] = 44u;
+	pkt_frag2[7] = 64u;
+	pkt_frag2[40] = 17u;
+	pkt_frag2[41] = 0u;
+	wr_be16(pkt_frag2 + 42u, 0x04D0u); /* offset=154*8=1232, M=0 (last fragment) */
+
+	memset(pkt_hbh_frag, 0x41, sizeof(pkt_hbh_frag));
+	pkt_hbh_frag[0] = 0x60u;
+	wr_be16(pkt_hbh_frag + 4u, (uint16_t)(sizeof(pkt_hbh_frag) - 40u));
+	pkt_hbh_frag[6] = 0u;   /* HBH */
+	pkt_hbh_frag[7] = 64u;
+	pkt_hbh_frag[40] = 60u; /* Next = DestOpts */
+	pkt_hbh_frag[41] = 0u;  /* 8 bytes */
+	pkt_hbh_frag[48] = 44u; /* Next = Fragment */
+	pkt_hbh_frag[49] = 0u;  /* 8 bytes */
+	pkt_hbh_frag[56] = 17u; /* Fragmented UDP */
+	pkt_hbh_frag[57] = 0u;
+	wr_be16(pkt_hbh_frag + 58u, 0x0001u);
+
+	memset(pkt_hbh_udp, 0x42, sizeof(pkt_hbh_udp));
+	pkt_hbh_udp[0] = 0x60u;
+	wr_be16(pkt_hbh_udp + 4u, (uint16_t)(sizeof(pkt_hbh_udp) - 40u));
+	pkt_hbh_udp[6] = 0u;    /* HBH */
+	pkt_hbh_udp[7] = 64u;
+	pkt_hbh_udp[40] = 17u;  /* Next = UDP at offset 48 */
+	pkt_hbh_udp[41] = 0u;   /* 8 bytes */
+	wr_be16(pkt_hbh_udp + 48u, 5060u);
+	wr_be16(pkt_hbh_udp + 50u, 5060u);
+	wr_be16(pkt_hbh_udp + 52u, (uint16_t)(sizeof(pkt_hbh_udp) - 48u));
+
+	memset(pkt_dst_esp, 0x43, sizeof(pkt_dst_esp));
+	pkt_dst_esp[0] = 0x60u;
+	wr_be16(pkt_dst_esp + 4u, (uint16_t)(sizeof(pkt_dst_esp) - 40u));
+	pkt_dst_esp[6] = 60u;   /* DestOpts */
+	pkt_dst_esp[7] = 64u;
+	pkt_dst_esp[40] = 50u;  /* Next = ESP (IPsec IMS SA) */
+	pkt_dst_esp[41] = 0u;
+
+	memset(pkt_dst_rtp, 0x44, sizeof(pkt_dst_rtp));
+	pkt_dst_rtp[0] = 0x60u;
+	wr_be16(pkt_dst_rtp + 4u, (uint16_t)(sizeof(pkt_dst_rtp) - 40u));
+	pkt_dst_rtp[6] = 60u;   /* DestOpts */
+	pkt_dst_rtp[7] = 64u;
+	pkt_dst_rtp[40] = 17u;  /* Next = UDP at offset 48 */
+	pkt_dst_rtp[41] = 0u;
+	wr_be16(pkt_dst_rtp + 48u, 20000u);
+	wr_be16(pkt_dst_rtp + 50u, 20002u);
+	wr_be16(pkt_dst_rtp + 52u, (uint16_t)(sizeof(pkt_dst_rtp) - 48u));
+	pkt_dst_rtp[56] = 0x80u;
+	pkt_dst_rtp[57] = 96u;  /* RTP payload type 96 (AMR-WB/EVS) */
+
+	make_ipv4_udp(pkt_v4_frag, sizeof(pkt_v4_frag), 0x45u);
+	wr_be16(pkt_v4_frag + 6u, 0x2000u); /* IPv4 MF=1 fragment */
+
+	/* 3. Verify QMAPv5 & QMAPv4 UL checksum offload: enabled on plain/ext-hdr UDP, bypassed on ALL fragments */
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 2u, pkt_sip_plain, sizeof(pkt_sip_plain), qout, sizeof(qout), &olen) == 0);
+	assert(qout[5] == HAKIOS_QMAP_V5_CSUM_VALID);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V4, true, 2u, pkt_hbh_udp, sizeof(pkt_hbh_udp), qout, sizeof(qout), &olen) == 0);
+	assert(rd_be16(qout + 4u) == 48u && rd_be16(qout + 6u) == (HAKIOS_QMAP_V4_UL_ENABLED | HAKIOS_QMAP_V4_UL_UDP | 6u));
+
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 2u, pkt_frag1, sizeof(pkt_frag1), qout, sizeof(qout), &olen) == 0);
+	assert(qout[5] == 0u);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V4, true, 2u, pkt_frag1, sizeof(pkt_frag1), qout, sizeof(qout), &olen) == 0);
+	assert(rd_be16(qout + 6u) == 0u);
+
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 2u, pkt_hbh_frag, sizeof(pkt_hbh_frag), qout, sizeof(qout), &olen) == 0);
+	assert(qout[5] == 0u);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V4, true, 2u, pkt_hbh_frag, sizeof(pkt_hbh_frag), qout, sizeof(qout), &olen) == 0);
+	assert(rd_be16(qout + 6u) == 0u);
+
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 1u, pkt_v4_frag, sizeof(pkt_v4_frag), qout, sizeof(qout), &olen) == 0);
+	assert(qout[5] == 0u);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V4, true, 1u, pkt_v4_frag, sizeof(pkt_v4_frag), qout, sizeof(qout), &olen) == 0);
+	assert(rd_be16(qout + 6u) == 0u);
+
+	/* Truncated malformed IPv6 Fragment Header (44B < 48B): fails safe with csum disabled & 0 ASan OOB */
+	uint8_t trunc_v6[44];
+	memset(trunc_v6, 0, sizeof(trunc_v6));
+	trunc_v6[0] = 0x60u;
+	trunc_v6[6] = 44u;
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 2u, trunc_v6, sizeof(trunc_v6), qout, sizeof(qout), &olen) == 0);
+	assert(qout[5] == 0u);
+
+	/* 4. pdp_ip1 L3/L4 classifier with RFC 8200 extension headers */
+	assert(ipa_pdp1_classify_pkt(pkt_frag1, sizeof(pkt_frag1)) == IPA_PDP1_PKT_SIGNALING);
+	assert(ipa_pdp1_classify_pkt(pkt_hbh_frag, sizeof(pkt_hbh_frag)) == IPA_PDP1_PKT_SIGNALING);
+	assert(ipa_pdp1_classify_pkt(pkt_hbh_udp, sizeof(pkt_hbh_udp)) == IPA_PDP1_PKT_SIGNALING);
+	assert(ipa_pdp1_classify_pkt(pkt_dst_esp, sizeof(pkt_dst_esp)) == IPA_PDP1_PKT_SIGNALING);
+	assert(ipa_pdp1_classify_pkt(pkt_dst_rtp, sizeof(pkt_dst_rtp)) == IPA_PDP1_PKT_RTP_MEDIA);
+	assert(ipa_pdp1_classify_pkt(trunc_v6, sizeof(trunc_v6)) == IPA_PDP1_PKT_OTHER);
+
+	/* 5. E2E UL/DL fragmented IPv6 SIP on pdp_ip1 (QMAPv5 ul_csum=true): 0 drops, 0 false RTP g60 jitter */
+	assert(hakios_ipa_set_qmap_mode(HAKIOS_QMAP_MODE_V5, true, false) == 0);
+	assert(hakios_ipa_data_send(2u, pkt_frag1, sizeof(pkt_frag1)) == 0);
+	assert(hakios_ipa_data_send(2u, pkt_frag2, sizeof(pkt_frag2)) == 0);
+	while (hakios_ipa_poll() > 0u) {
+	}
+	hakios_ipa_get_stats(&st);
+	assert(st.tx_pkts == 2u && st.tx_drops == 0u);
+	assert(__atomic_load_n(&g_ipa.tx_ul_volte_imm, __ATOMIC_ACQUIRE) == 2u);
+
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, pkt_hbh_frag, sizeof(pkt_hbh_frag), qrx1, sizeof(qrx1), &q1l) == 0);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, pkt_dst_esp, sizeof(pkt_dst_esp), qrx2, sizeof(qrx2), &q2l) == 0);
+	emu_inject_modem_rx(e, qrx1, q1l);
+	assert(hakios_ipa_poll() == 1u);
+	e->now_ms_val += 350ULL;
+	emu_inject_modem_rx(e, qrx2, q2l);
+	assert(hakios_ipa_poll() == 1u);
+	hakios_ipa_get_stats(&st);
+	assert(st.rx_pkts == 2u && st.rx_drops == 0u && st.pdp1_rx_gaps_gt60ms == 0u);
+	assert(__atomic_load_n(&g_ipa.pdp1_sig_rx_pkts, __ATOMIC_ACQUIRE) == 2u);
+	assert(__atomic_load_n(&g_ipa.pdp1_rtp_rx_pkts, __ATOMIC_ACQUIRE) == 0u);
+
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(e->dma_allocs > 0u && e->dma_allocs == e->dma_frees);
+	printf("  [PASS] Suite AB: Wave 24 pdp_ip1 RFC 8200 IPv6 1280B MTU floor, ext-hdr/fragment QMAP UL csum bypass & zero-jitter SIP/ESP E2E\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4366,6 +4537,7 @@ main(int argc, char **argv)
 	test_v58_wave18_pdp1_rtp_vs_sip_and_priority_flush();
 	test_wave20_gsi_redrain_arm_disarm_smp_and_rx_drop_diag(false);
 	test_wave23_high_bw_5g_zero_drop_and_dark_volte_wake();
+	test_wave24_pdp1_ipv6_mtu_and_frag_hardening();
 	test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(50000u);
 
 	free(emu);
@@ -5002,6 +5174,8 @@ def check_static_invariants() -> None:
     assert "w9(rtp=%u,sig=%u,sgap=%u,p1imm=%u)" in src, "missing Wave 18 w9 RTP/SIP & pdp1 priority-flush telemetry format"
     assert "w10(rd=%u,drp=%u/%u/%u/%u)" in src, "missing Wave 20 w10 late-IEOB re-drain & per-cause rx_drop telemetry format"
     assert "ipa_pdp1_classify_pkt(" in src, "missing Wave 18 zero-PII L3/L4 pdp_ip1 RTP vs IMS signaling classifier"
+    assert "IPA_IPV6_MIN_MTU                1280u" in src, "missing Wave 24 RFC 8200 IPv6 1280B minimum MTU constant"
+    assert "ipa_ipv6_walk_ext_hdrs(" in src, "missing Wave 24 bounded RFC 8200 IPv6 extension-header/fragment walker"
     if BB_QMUX_C.is_file():
         qmux_src = BB_QMUX_C.read_text(encoding="utf-8")
         assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_bb_radio_stats," in qmux_src, "missing Wave 18 read-only hw.nx789j_bb_radio_stats sysctl"
