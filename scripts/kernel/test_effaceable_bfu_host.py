@@ -625,6 +625,79 @@ main(int argc, char **argv)
 		CHECK(disk.allocs == disk.frees, "B4.4 zero heap leaks");
 	}
 
+	/* B5: Real-POSIX-file full-capacity multi-locker ('BAG1'+'LWVM'+'DKEY'+1956B=3072B) +
+	 *     atomic overflow rejection + torn-write rollback on large-locker update */
+	{
+		PosixDisk disk;
+		disk.path = dir + "/b5_full_cap_effaceable";
+		auto bag1 = make_bag1(0x55u);
+		std::vector<uint8_t> lwvm(1024u, 0x4Cu);
+		std::vector<uint8_t> dkey(40u, 0x44u);
+		std::vector<uint8_t> bigV1(1956u, 0x11u);
+		std::vector<uint8_t> bigV2(1956u, 0x22u);
+		for (size_t i = 0; i < bigV1.size(); i++) {
+			bigV1[i] = (uint8_t)((i * 29u + 5u) & 0xffu);
+			bigV2[i] = (uint8_t)((i * 43u + 9u) & 0xffu);
+		}
+
+		std::vector<uint8_t> imgBeforeOverflow;
+		{
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk);
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, bag1.data(), bag1.size(), true, false) == RW_EFF_RET_SUCCESS, "B5.1 BAG1 (52B)");
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_LWVM_UPPER, lwvm.data(), lwvm.size(), true, false) == RW_EFF_RET_SUCCESS, "B5.2 LWVM (1024B)");
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_DKEY, dkey.data(), dkey.size(), true, false) == RW_EFF_RET_SUCCESS, "B5.3 DKEY (40B)");
+			CHECK(rw_eff_set_locker(&eng, 0x42494731u, bigV1.data(), bigV1.size(), true, false) == RW_EFF_RET_SUCCESS, "B5.4 BIG1 (1956B -> 3072B exact)");
+			imgBeforeOverflow = read_all_file(disk.path);
+			CHECK(imgBeforeOverflow.size() == 8192u && eng.newestSlot == 1 && eng.record.generation == 4u,
+			    "B5.5 exact 8192B dual-slot image at gen=4 slot=1");
+
+			/* Full-quota overflow & destructive wipe must NOT mutate POSIX file */
+			uint8_t one = 0xAAu;
+			std::vector<uint8_t> bigOver(1957u, 0x77u);
+			CHECK(rw_eff_set_locker(&eng, 0x4e455731u, &one, 1u, true, false) == RW_EFF_RET_NO_SPACE,
+			    "B5.6 +1B new locker returns NO_SPACE");
+			CHECK(rw_eff_set_locker(&eng, 0x42494731u, bigOver.data(), bigOver.size(), true, false) == RW_EFF_RET_NO_SPACE,
+			    "B5.7 +1B grow BIG1 returns NO_SPACE");
+			struct RwEffExternalCall wc = {};
+			CHECK(rw_eff_external_method(&eng, RW_EFF_SEL_WIPE, &wc) == RW_EFF_RET_NOT_PERMITTED &&
+			      rw_eff_external_method(&eng, RW_EFF_SEL_FORMAT, &wc) == RW_EFF_RET_NOT_PERMITTED,
+			    "B5.8 wipe/format refused at full quota");
+			auto imgAfterReject = read_all_file(disk.path);
+			CHECK(imgAfterReject == imgBeforeOverflow,
+			    "B5.9 POSIX backing file bit-identical after overflow/wipe rejections");
+
+			/* Rotate BIG1 to v2 -> lands in slot 0 at gen=5 */
+			CHECK(rw_eff_set_locker(&eng, 0x42494731u, bigV2.data(), bigV2.size(), true, false) == RW_EFF_RET_SUCCESS &&
+			      eng.newestSlot == 0 && eng.record.generation == 5u,
+			    "B5.10 rotate BIG1 v2 at 100% cap -> slot 0 gen=5");
+		}
+
+		/* Simulate power-cut tear halfway through slot 0 (gen=5) -> cold reboot must recover slot 1 (gen=4, BAG1+LWVM+DKEY+bigV1) */
+		auto imgGen5 = read_all_file(disk.path);
+		std::vector<uint8_t> torn = imgBeforeOverflow;
+		std::memcpy(torn.data(), imgGen5.data(), 1536u); /* first 3 LBA sectors of slot 0 overwritten */
+		write_all_file(disk.path, torn);
+		CHECK(file_size_or_neg(disk.path) == 8192, "B5.11 write 1536B torn slot 0");
+
+		struct RwEffEngine engBoot;
+		init_posix_engine(&engBoot, &disk);
+		rw_eff_engine_autoload_ro(&engBoot);
+		std::vector<uint8_t> rbBag(64u, 0u), rbBig(RW_EFF_CAPACITY, 0u);
+		size_t lenBag = 0u, lenBig = 0u;
+		CHECK(engBoot.loaded && !engBoot.corruptFallback &&
+		      engBoot.newestSlot == 1 && engBoot.record.generation == 4u &&
+		      engBoot.record.lockerCount == 4u && engBoot.record.usedPayload == RW_EFF_CAPACITY &&
+		      engBoot.stats.tornRecoveries == 1u,
+		    "B5.12 cold-boot autoload_ro recovers full 3072B slot 1 (gen=4) after torn large-locker write");
+		CHECK(rw_eff_get_locker(&engBoot, RW_EFF_TAG_BAG1, rbBag.data(), rbBag.size(), &lenBag, true, false) == RW_EFF_RET_SUCCESS &&
+		      lenBag == bag1.size() && std::memcmp(rbBag.data(), bag1.data(), bag1.size()) == 0 &&
+		      rw_eff_get_locker(&engBoot, 0x42494731u, rbBig.data(), rbBig.size(), &lenBig, true, false) == RW_EFF_RET_SUCCESS &&
+		      lenBig == bigV1.size() && std::memcmp(rbBig.data(), bigV1.data(), bigV1.size()) == 0,
+		    "B5.13 BAG1 (52B) and BIG1 v1 (1956B) byte-exact after torn-write rollback");
+		CHECK(disk.allocs == disk.frees, "B5.14 zero heap leaks");
+	}
+
 	std::printf("EFFACEABLE_BFU_HOST_SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
 	if (g_fail != 0) {
 		return 1;

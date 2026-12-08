@@ -416,12 +416,15 @@ AppleEffaceableStorage::callPlatformFunction(const OSSymbol *functionName,
 			return kIOReturnBadArgument;
 		}
 		uint32_t space = 0u;
+		struct EffSyncSnap snap;
 		IOLockLock(gEffLock);
 		int32_t rc = rw_eff_locker_space(&gEff, typeId, &space);
+		effSnapshotSyncLocked(&snap);
 		IOLockUnlock(gEffLock);
 		if (rc == RW_EFF_RET_SUCCESS) {
 			*spacePtr = (size_t)space;
 		}
+		effSyncRegistry(&snap);
 		return (IOReturn)rc;
 	}
 
@@ -442,9 +445,12 @@ AppleEffaceableStorage::callPlatformFunction(const OSSymbol *functionName,
 		if (outNonce == NULL) {
 			return kIOReturnBadArgument;
 		}
+		struct EffSyncSnap snap;
 		IOLockLock(gEffLock);
 		int32_t rc = rw_eff_generate_nonce(&gEff, outNonce);
+		effSnapshotSyncLocked(&snap);
 		IOLockUnlock(gEffLock);
+		effSyncRegistry(&snap);
 		return (IOReturn)rc;
 	}
 
@@ -461,6 +467,7 @@ class AppleEffaceableStorageUserClient : public IOUserClient
 
 	static size_t   queryInputSize(const IOExternalMethodArguments *args);
 	static size_t   queryOutputCap(const IOExternalMethodArguments *args);
+	static void     zeroOutputSize(IOExternalMethodArguments *args);
 	static IOReturn readInput(IOExternalMethodArguments *args, uint8_t *buf, size_t maxLen, size_t *outLen);
 	static IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *buf, size_t copyLen, size_t actualLen);
 
@@ -503,6 +510,16 @@ AppleEffaceableStorageUserClient::queryOutputCap(const IOExternalMethodArguments
 		return (size_t)args->structureOutputSize;
 	}
 	return 0u;
+}
+
+void
+AppleEffaceableStorageUserClient::zeroOutputSize(IOExternalMethodArguments *args)
+{
+	if (args->structureOutputDescriptor != NULL) {
+		args->structureOutputDescriptorSize = 0u;
+	} else {
+		args->structureOutputSize = 0u;
+	}
 }
 
 IOReturn
@@ -583,220 +600,151 @@ AppleEffaceableStorageUserClient::externalMethod(uint32_t selector, IOExternalMe
 	if (args == NULL) {
 		return kIOReturnBadArgument;
 	}
-	/* Match stock AppleEffaceableStorageUserClient::externalMethod administrator ("root") gate */
+	/* Match stock 23G90 AppleEffaceableStorageUserClient::externalMethod administrator ("root") gate */
 	if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
 		return kIOReturnNotPrivileged;
 	}
 
-	switch (selector) {
-	case RW_EFF_SEL_GET_CAPACITY:
-		if (args->scalarOutputCount != 1u || args->scalarOutput == NULL) {
-			return kIOReturnBadArgument;
-		}
-		args->scalarOutput[0] = (uint64_t)rw_eff_get_capacity(&gEff);
-		args->scalarOutputCount = 1u;
-		return kIOReturnSuccess;
+	uint32_t origScalarIn = args->scalarInputCount;
+	uint32_t origScalarOut = args->scalarOutputCount;
+	uint32_t origStructIn = args->structureInputSize;
+	uint32_t origStructOut = args->structureOutputSize;
 
-	case RW_EFF_SEL_IS_FORMATTED: {
-		if (args->scalarOutputCount != 1u || args->scalarOutput == NULL) {
-			return kIOReturnBadArgument;
-		}
-		struct EffSyncSnap snap;
-		IOLockLock(gEffLock);
-		uint32_t formatted = rw_eff_is_formatted(&gEff);
-		effSnapshotSyncLocked(&snap);
-		IOLockUnlock(gEffLock);
-		effSyncRegistry(&snap);
-		args->scalarOutput[0] = (uint64_t)formatted;
-		args->scalarOutputCount = 1u;
-		return kIOReturnSuccess;
+	if ((origScalarIn > 0u && args->scalarInput == NULL) ||
+	    ((selector == RW_EFF_SEL_GET_CAPACITY || selector == RW_EFF_SEL_IS_FORMATTED ||
+	      selector == RW_EFF_SEL_GET_LOCKER || selector == RW_EFF_SEL_LOCKER_SPACE) &&
+	     (origScalarOut != 1u || args->scalarOutput == NULL))) {
+		zeroOutputSize(args);
+		args->scalarOutputCount = 0u;
+		return kIOReturnBadArgument;
 	}
 
-	case RW_EFF_SEL_GET_LOCKER: {
-		if (args->scalarInputCount != 1u || args->scalarInput == NULL ||
-		    args->scalarOutputCount != 1u || args->scalarOutput == NULL) {
-			return kIOReturnBadArgument;
-		}
-		uint32_t typeId = (uint32_t)args->scalarInput[0];
-		size_t callerCap = queryOutputCap(args);
-		size_t copyCap = (callerCap < RW_EFF_MAX_LOCKER_DATA) ? callerCap : RW_EFF_MAX_LOCKER_DATA;
+	size_t rawInLen = queryInputSize(args);
+	size_t callerOutCap = queryOutputCap(args);
 
-		uint8_t *tmpBuf = NULL;
-		if (copyCap > 0u) {
-			tmpBuf = (uint8_t *)IOMallocData(copyCap);
-			if (tmpBuf == NULL) {
-				return kIOReturnNoMemory;
-			}
+	struct RwEffExternalCall call;
+	memset(&call, 0, sizeof(call));
+	call.scalarInCount = origScalarIn;
+	call.scalarOutCount = origScalarOut;
+	if (args->scalarInput != NULL) {
+		if (origScalarIn >= 1u) {
+			call.scalarIn[0] = args->scalarInput[0];
 		}
-
-		size_t actualLen = 0u;
-		struct EffSyncSnap snap;
-		IOLockLock(gEffLock);
-		int32_t rc = rw_eff_get_locker(&gEff, typeId, tmpBuf, copyCap, &actualLen, true, false);
-		effSnapshotSyncLocked(&snap);
-		IOLockUnlock(gEffLock);
-		effSyncRegistry(&snap);
-
-		IOReturn ret = (IOReturn)rc;
-		if (rc == RW_EFF_RET_SUCCESS) {
-			size_t copyLen = (copyCap < actualLen) ? copyCap : actualLen;
-			args->scalarOutput[0] = (uint64_t)actualLen;
-			args->scalarOutputCount = 1u;
-			if (copyLen > 0u || actualLen < callerCap) {
-				IOReturn wr = writeOutput(args, tmpBuf, copyLen, actualLen);
-				if (wr != kIOReturnSuccess) {
-					ret = wr;
-				}
-			}
-		} else {
-			args->scalarOutput[0] = 0u;
-			args->scalarOutputCount = 1u;
+		if (origScalarIn >= 2u) {
+			call.scalarIn[1] = args->scalarInput[1];
 		}
-
-		if (tmpBuf != NULL) {
-			rw_eff_wipe(tmpBuf, copyCap);
-			IOFreeData(tmpBuf, copyCap);
-		}
-		return ret;
 	}
+	call.structInSize = rawInLen;
+	call.callerOutCap = callerOutCap;
+	call.isUntrusted = false;
 
-	case RW_EFF_SEL_SET_LOCKER: {
-		if (args->scalarInputCount != 1u || args->scalarInput == NULL) {
-			return kIOReturnBadArgument;
-		}
-		size_t rawLen = queryInputSize(args);
-		if (rawLen == 0u || rawLen > RW_EFF_MAX_LOCKER_DATA) {
-			return kIOReturnBadArgument;
-		}
-		uint8_t *inBuf = (uint8_t *)IOMallocData(rawLen);
+	/* Stage IOMemoryDescriptor / heap buffers strictly OUTSIDE gEffLock */
+	uint8_t *inBuf = NULL;
+	size_t inAllocLen = 0u;
+	uint8_t *outBuf = NULL;
+	size_t outAllocLen = 0u;
+	uint8_t nonceBuf[RW_EFF_NONCE_SIZE];
+	memset(nonceBuf, 0, sizeof(nonceBuf));
+
+	if (selector == RW_EFF_SEL_SET_LOCKER && origScalarIn == 1u &&
+	    rawInLen > 0u && rawInLen <= RW_EFF_MAX_LOCKER_DATA) {
+		inBuf = (uint8_t *)IOMallocData(rawInLen);
 		if (inBuf == NULL) {
+			zeroOutputSize(args);
+			args->scalarOutputCount = 0u;
 			return kIOReturnNoMemory;
 		}
+		inAllocLen = rawInLen;
 		size_t inLen = 0u;
-		IOReturn rd = readInput(args, inBuf, rawLen, &inLen);
+		IOReturn rd = readInput(args, inBuf, rawInLen, &inLen);
 		if (rd != kIOReturnSuccess) {
-			rw_eff_wipe(inBuf, rawLen);
-			IOFreeData(inBuf, rawLen);
+			rw_eff_wipe(inBuf, inAllocLen);
+			IOFreeData(inBuf, inAllocLen);
+			zeroOutputSize(args);
+			args->scalarOutputCount = 0u;
 			return rd;
 		}
-
-		uint32_t typeId = (uint32_t)args->scalarInput[0];
-		struct EffSyncSnap snap;
-		IOLockLock(gEffLock);
-		int32_t rc = rw_eff_set_locker(&gEff, typeId, inBuf, inLen, true, false);
-		effSnapshotSyncLocked(&snap);
-		IOLockUnlock(gEffLock);
-
-		rw_eff_wipe(inBuf, rawLen);
-		IOFreeData(inBuf, rawLen);
-		args->scalarOutputCount = 0u;
-		effSyncRegistry(&snap);
-		return (IOReturn)rc;
+		call.structIn = inBuf;
+		call.structInSize = inLen;
+	} else if (selector == RW_EFF_SEL_GET_LOCKER && origScalarIn == 1u &&
+	    origScalarOut == 1u && callerOutCap > 0u) {
+		size_t copyCap = (callerOutCap < RW_EFF_MAX_LOCKER_DATA) ? callerOutCap : RW_EFF_MAX_LOCKER_DATA;
+		outBuf = (uint8_t *)IOMallocData(copyCap);
+		if (outBuf == NULL) {
+			zeroOutputSize(args);
+			args->scalarOutputCount = 0u;
+			return kIOReturnNoMemory;
+		}
+		outAllocLen = copyCap;
+		call.structOut = outBuf;
+		call.structOutCap = copyCap;
+	} else if (selector == RW_EFF_SEL_GENERATE_NONCE && callerOutCap == RW_EFF_NONCE_SIZE) {
+		call.structOut = nonceBuf;
+		call.structOutCap = RW_EFF_NONCE_SIZE;
 	}
 
-	case RW_EFF_SEL_EFFACE_LOCKER: {
-		/*
-		 * Note: 23G90 keybagd::effaceBlastableBytes reuses scalarOutCount=1 from its
-		 * preceding getLocker call; only validate scalarInputCount == 1 here and set
-		 * scalarOutputCount = 0 on return.
-		 */
-		if (args->scalarInputCount != 1u || args->scalarInput == NULL) {
-			return kIOReturnBadArgument;
+	struct EffSyncSnap snap;
+	bool shouldLog = false;
+	IOLockLock(gEffLock);
+	int32_t rc = rw_eff_external_method(&gEff, selector, &call);
+	effSnapshotSyncLocked(&snap);
+	if ((call.unknownSelector || call.refusedDestructive) && selector < 256u) {
+		uint64_t bit = 1ULL << (selector % 64u);
+		if ((gEffLogged[selector / 64u] & bit) == 0u) {
+			gEffLogged[selector / 64u] |= bit;
+			shouldLog = true;
 		}
-		uint32_t typeId = (uint32_t)args->scalarInput[0];
-		struct EffSyncSnap snap;
-		IOLockLock(gEffLock);
-		int32_t rc = rw_eff_efface_locker(&gEff, typeId, true, false);
-		effSnapshotSyncLocked(&snap);
-		IOLockUnlock(gEffLock);
+	}
+	IOLockUnlock(gEffLock);
 
+	if (call.scalarOutProduced > 0u && args->scalarOutput != NULL &&
+	    origScalarOut >= call.scalarOutProduced) {
+		args->scalarOutput[0] = call.scalarOut[0];
+		args->scalarOutputCount = call.scalarOutProduced;
+	} else {
 		args->scalarOutputCount = 0u;
-		effSyncRegistry(&snap);
-		return (IOReturn)rc;
 	}
 
-	case RW_EFF_SEL_LOCKER_SPACE: {
-		if (args->scalarInputCount != 1u || args->scalarInput == NULL ||
-		    args->scalarOutputCount != 1u || args->scalarOutput == NULL) {
-			return kIOReturnBadArgument;
+	IOReturn ret = (IOReturn)rc;
+	if (rc == RW_EFF_RET_SUCCESS && call.hasStructOut) {
+		size_t actualOut = (selector == RW_EFF_SEL_GET_LOCKER) ?
+		    (size_t)call.scalarOut[0] : call.structOutCopyLen;
+		IOReturn wr = writeOutput(args, call.structOut, call.structOutCopyLen, actualOut);
+		if (wr != kIOReturnSuccess) {
+			ret = wr;
+			zeroOutputSize(args);
 		}
-		uint32_t typeId = (uint32_t)args->scalarInput[0];
-		uint32_t space = 0u;
-		IOLockLock(gEffLock);
-		int32_t rc = rw_eff_locker_space(&gEff, typeId, &space);
-		IOLockUnlock(gEffLock);
-		args->scalarOutput[0] = (rc == RW_EFF_RET_SUCCESS) ? (uint64_t)space : 0u;
-		args->scalarOutputCount = 1u;
-		return (IOReturn)rc;
+	} else if (rc != RW_EFF_RET_SUCCESS ||
+	    (selector != RW_EFF_SEL_GET_LOCKER && selector != RW_EFF_SEL_GENERATE_NONCE)) {
+		zeroOutputSize(args);
 	}
 
-	case RW_EFF_SEL_GENERATE_NONCE: {
-		size_t callerCap = queryOutputCap(args);
-		if (callerCap != RW_EFF_NONCE_SIZE) {
-			return kIOReturnBadArgument;
-		}
-		uint8_t nonceBuf[RW_EFF_NONCE_SIZE];
-		IOLockLock(gEffLock);
-		int32_t rc = rw_eff_generate_nonce(&gEff, nonceBuf);
-		IOLockUnlock(gEffLock);
-
-		IOReturn ret = (IOReturn)rc;
-		if (rc == RW_EFF_RET_SUCCESS) {
-			ret = writeOutput(args, nonceBuf, RW_EFF_NONCE_SIZE, RW_EFF_NONCE_SIZE);
-		}
-		if (ret != kIOReturnSuccess) {
-			if (args->structureOutputDescriptor != NULL) {
-				args->structureOutputDescriptorSize = 0u;
-			} else {
-				args->structureOutputSize = 0u;
-			}
-		}
-		rw_eff_wipe(nonceBuf, sizeof(nonceBuf));
-		args->scalarOutputCount = 0u;
-		return ret;
+	if (inBuf != NULL) {
+		rw_eff_wipe(inBuf, inAllocLen);
+		IOFreeData(inBuf, inAllocLen);
 	}
-
-	case RW_EFF_SEL_FORMAT:
-	case RW_EFF_SEL_WIPE:
-		/* Hard safety invariant: never allow bulk format/wipe from userland */
-		args->scalarOutputCount = 0u;
-		return kIOReturnNotPermitted;
-
-	case RW_EFF_SEL_GET_BYTES:
-		if (args->scalarInputCount != 1u || queryOutputCap(args) == 0u) {
-			return kIOReturnBadArgument;
-		}
-		args->scalarOutputCount = 0u;
-		return kIOReturnUnsupported;
-
-	case RW_EFF_SEL_SET_BYTES:
-		if (args->scalarInputCount != 1u || queryInputSize(args) == 0u) {
-			return kIOReturnBadArgument;
-		}
-		args->scalarOutputCount = 0u;
-		return kIOReturnUnsupported;
-
-	case RW_EFF_SEL_SET_LOCKER_WITH_ID:
-		if (args->scalarInputCount != 2u || queryInputSize(args) == 0u) {
-			return kIOReturnBadArgument;
-		}
-		args->scalarOutputCount = 0u;
-		return kIOReturnUnsupported;
-
-	default:
-		break;
+	if (outBuf != NULL) {
+		rw_eff_wipe(outBuf, outAllocLen);
+		IOFreeData(outBuf, outAllocLen);
 	}
+	rw_eff_wipe(nonceBuf, sizeof(nonceBuf));
 
-	if (selector < 256u && !(gEffLogged[selector / 64u] & (1ULL << (selector % 64u)))) {
+	effSyncRegistry(&snap);
+
+	if (shouldLog) {
 		char procname[32] = "?";
-		gEffLogged[selector / 64u] |= 1ULL << (selector % 64u);
 		proc_selfname(procname, sizeof(procname));
-		IOLog("MiniAppleEffaceableStorage: %s[%d] selector 0x%x unsupported (scalars %u in, %u out; struct %u in, %u out)\n",
-		    procname, proc_selfpid(), selector, args->scalarInputCount, args->scalarOutputCount,
-		    args->structureInputSize, args->structureOutputSize);
+		if (selector == RW_EFF_SEL_FORMAT || selector == RW_EFF_SEL_WIPE) {
+			/* Hard safety invariant: bulk format/wipe always refused (zero-wipe policy) */
+			IOLog("MiniAppleEffaceableStorage: %s[%d] selector 0x%x refused (zero-wipe policy)\n",
+			    procname, proc_selfpid(), selector);
+		} else {
+			IOLog("MiniAppleEffaceableStorage: %s[%d] selector 0x%x unsupported (scalars %u in, %u out; struct %u in, %u out)\n",
+			    procname, proc_selfpid(), selector, origScalarIn, origScalarOut,
+			    origStructIn, origStructOut);
+		}
 	}
-	args->scalarOutputCount = 0u;
-	return kIOReturnUnsupported;
+	return ret;
 }
 
 /* =========================================================================

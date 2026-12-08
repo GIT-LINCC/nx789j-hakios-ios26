@@ -93,12 +93,18 @@ enum {
 #define RW_EFF_VERSION              1u
 #define RW_EFF_MAX_LOCKERS          32u
 #define RW_EFF_CAPACITY             3072u       /* total packed payload bytes */
-#define RW_EFF_MAX_LOCKER_DATA      1024u       /* per-locker cap (matches keybagd 0x400 buf) */
+#define RW_EFF_MAX_LOCKER_DATA      RW_EFF_CAPACITY /* matches 23G90 full-capacity single-locker ceiling */
+#define RW_EFF_MAX_WIRE_LOCKER_DATA 0xffffu     /* matches 23G90 uint16_t locker_t length ceiling */
 #define RW_EFF_NONCE_SIZE           20u         /* 0x14 bytes (generateNonce contract) */
 
-/* Locker 4CC tags & flag bits (matching stock AppleEffaceableStorage) */
+/* Locker 4CC tags & flag bits (matching stock 23G90 AppleEffaceableStorage) */
 #define RW_EFF_TAG_BAG1             0x42414731u /* 'BAG1' */
 #define RW_EFF_TAG_LWVM             0x4c77564du /* 'LwVM' */
+#define RW_EFF_TAG_LWVM_UPPER       0x4c57564du /* 'LWVM' */
+#define RW_EFF_TAG_DKEY             0x444b4559u /* 'DKEY' */
+#define RW_EFF_TAG_DKEY_MIXED       0x446b6579u /* 'Dkey' */
+#define RW_EFF_TAG_EMF              0x454d4621u /* 'EMF!' */
+#define RW_EFF_TAG_NONC             0x4e6f6e63u /* 'Nonc' */
 #define RW_EFF_TAG_DONE             0x444f4e45u /* 'DONE' sentinel (never created/effaced) */
 #define RW_EFF_TAG_WILDCARD         0x2a2a2a2au /* '****' wildcard (always refused) */
 #define RW_EFF_TAG_PROTECTED_BIT    0x80000000u /* bit 31: protected locker */
@@ -862,8 +868,60 @@ rw_eff_get_locker(struct RwEffEngine *eng, uint32_t typeId,
 }
 
 /*
+ * Validate an oversized setLocker request (dataLen > RW_EFF_CAPACITY) without
+ * requiring the caller to allocate >RW_EFF_CAPACITY bytes on kernel heap.
+ * Preserves exact 23G90 privilege / sentinel / writable / NO_SPACE error priority
+ * and never mutates eng->record or disk.
+ */
+static RW_EFF_NOINLINE int32_t
+rw_eff_set_locker_oversize_check(struct RwEffEngine *eng, uint32_t typeId,
+    size_t dataLen, bool isExternal, bool isUntrusted)
+{
+	if (!eng->initialized || !eng->cryptoGood) {
+		return RW_EFF_RET_NOT_READY;
+	}
+	if (dataLen == 0u || dataLen > RW_EFF_MAX_WIRE_LOCKER_DATA) {
+		return RW_EFF_RET_BAD_ARGUMENT;
+	}
+	if (isUntrusted && rw_eff_tag_is_protected(typeId)) {
+		eng->stats.deniedCalls++;
+		return RW_EFF_RET_NOT_PRIVILEGED;
+	}
+	if (isExternal && rw_eff_tag_is_private(typeId)) {
+		eng->stats.deniedCalls++;
+		return RW_EFF_RET_NOT_PRIVILEGED;
+	}
+	if (rw_eff_tag_is_sentinel_or_wildcard(typeId)) {
+		eng->stats.deniedCalls++;
+		return RW_EFF_RET_BAD_ARGUMENT;
+	}
+
+	rw_eff_engine_load(eng);
+	if (!eng->loaded) {
+		return RW_EFF_RET_NOT_WRITABLE;
+	}
+
+	int32_t existingIdx = rw_eff_find_locker_idx(&eng->record, typeId);
+	if (existingIdx >= 0) {
+		uint32_t storedId = eng->record.meta[(uint32_t)existingIdx].typeId;
+		if (isUntrusted && rw_eff_tag_is_protected(storedId)) {
+			eng->stats.deniedCalls++;
+			return RW_EFF_RET_NOT_PRIVILEGED;
+		}
+		if (isExternal && rw_eff_tag_is_private(storedId)) {
+			eng->stats.deniedCalls++;
+			return RW_EFF_RET_NOT_PRIVILEGED;
+		}
+	}
+	return RW_EFF_RET_NO_SPACE;
+}
+
+/*
  * Selector 6 (setLocker):
  *   - Atomically creates or replaces a single locker in the alternate dual-slot.
+ *   - Enforces full-capacity quota (up to RW_EFF_CAPACITY = 3072 B, matching 23G90)
+ *     and rejects overflow atomically with RW_EFF_RET_NO_SPACE without touching disk
+ *     or existing lockers ('BAG1', etc.).
  *   - Never mutates eng->record if disk persistence fails (strict RAM/disk consistency).
  */
 static RW_EFF_NOINLINE int32_t
@@ -874,7 +932,7 @@ rw_eff_set_locker(struct RwEffEngine *eng, uint32_t typeId,
 	if (!eng->initialized || !eng->cryptoGood) {
 		return RW_EFF_RET_NOT_READY;
 	}
-	if (data == NULL || dataLen == 0u || dataLen > RW_EFF_MAX_LOCKER_DATA) {
+	if (data == NULL || dataLen == 0u || dataLen > RW_EFF_MAX_WIRE_LOCKER_DATA) {
 		return RW_EFF_RET_BAD_ARGUMENT;
 	}
 	if (isUntrusted && rw_eff_tag_is_protected(typeId)) {
@@ -913,9 +971,15 @@ rw_eff_set_locker(struct RwEffEngine *eng, uint32_t typeId,
 		return RW_EFF_RET_NO_SPACE;
 	}
 
+	if (dataLen > RW_EFF_CAPACITY) {
+		return RW_EFF_RET_NO_SPACE;
+	}
 	uint32_t usedWithout = eng->record.usedPayload - existingLen;
 	if ((size_t)usedWithout + dataLen > RW_EFF_CAPACITY) {
 		return RW_EFF_RET_NO_SPACE;
+	}
+	if (eng->record.generation >= (~((uint64_t)0u) - 1u)) {
+		return RW_EFF_RET_INTERNAL_ERROR;
 	}
 
 	if (eng->ops.allocBuf == NULL || eng->ops.freeBuf == NULL) {
@@ -939,9 +1003,6 @@ rw_eff_set_locker(struct RwEffEngine *eng, uint32_t typeId,
 	nextRec->usedPayload = newOff + (uint32_t)dataLen;
 	nextRec->lockerCount = slotPos + 1u;
 	nextRec->generation++;
-	if (nextRec->generation == 0u) {
-		nextRec->generation = 1u;
-	}
 
 	uint32_t targetSlot = (eng->newestSlot == 0) ? 1u : 0u;
 	int wrc = rw_eff_write_record_slot(eng, targetSlot, nextRec);
@@ -1003,6 +1064,10 @@ rw_eff_efface_locker(struct RwEffEngine *eng, uint32_t typeId,
 		return RW_EFF_RET_NOT_PRIVILEGED;
 	}
 
+	if (eng->record.generation >= (~((uint64_t)0u) - 1u)) {
+		return RW_EFF_RET_INTERNAL_ERROR;
+	}
+
 	if (eng->ops.allocBuf == NULL || eng->ops.freeBuf == NULL) {
 		return RW_EFF_RET_NO_MEMORY;
 	}
@@ -1014,9 +1079,6 @@ rw_eff_efface_locker(struct RwEffEngine *eng, uint32_t typeId,
 	memcpy(nextRec, &eng->record, sizeof(*nextRec));
 	rw_eff_remove_locker_at(nextRec, (uint32_t)idx);
 	nextRec->generation++;
-	if (nextRec->generation == 0u) {
-		nextRec->generation = 1u;
-	}
 
 	uint32_t targetSlot = (eng->newestSlot == 0) ? 1u : 0u;
 	int wrc = rw_eff_write_record_slot(eng, targetSlot, nextRec);
@@ -1038,7 +1100,10 @@ rw_eff_efface_locker(struct RwEffEngine *eng, uint32_t typeId,
 
 /*
  * Selector 8 (lockerSpace):
- *   - Returns exact payload bytes guaranteed to fit for setLocker(typeId, ...).
+ *   - Returns exact payload bytes guaranteed to fit for setLocker(typeId, ...),
+ *     up to full RW_EFF_CAPACITY (3072 B, matching 23G90 AppleEffaceableStorage 0x6584).
+ *   - Non-destructive read query: accepts any typeId (including 0 / generic probe,
+ *     which never matches a stored locker and returns total remaining free payload).
  */
 static RW_EFF_NOINLINE int32_t
 rw_eff_locker_space(struct RwEffEngine *eng, uint32_t typeId, uint32_t *spaceOut)
@@ -1049,9 +1114,6 @@ rw_eff_locker_space(struct RwEffEngine *eng, uint32_t typeId, uint32_t *spaceOut
 	*spaceOut = 0u;
 	if (!eng->initialized || !eng->cryptoGood) {
 		return RW_EFF_RET_NOT_READY;
-	}
-	if (rw_eff_tag_is_sentinel_or_wildcard(typeId)) {
-		return RW_EFF_RET_BAD_ARGUMENT;
 	}
 	rw_eff_engine_load(eng);
 
@@ -1116,6 +1178,168 @@ rw_eff_generate_nonce(struct RwEffEngine *eng, uint8_t outNonce[RW_EFF_NONCE_SIZ
 	memcpy(outNonce, eng->nonce, RW_EFF_NONCE_SIZE);
 	eng->stats.nonceCalls++;
 	return RW_EFF_RET_SUCCESS;
+}
+
+/* =========================================================================
+ * Single-Source-of-Truth 23G90 UserClient Selector Dispatcher (Selectors 0..11)
+ *
+ * Verified instruction-for-instruction against 23G90 kc.macho
+ * com.apple.driver.AppleEffaceableStorageUserClient::externalMethod
+ * (12-entry jump table 0..11; >11 -> kIOReturnUnsupported).
+ * Executed under gEffLock in kernel after IOMemoryDescriptor readInput() and
+ * before writeOutput()/IOLog()/setProperty(), and tested directly on host.
+ * ========================================================================= */
+
+struct RwEffExternalCall {
+	/* Inputs */
+	uint32_t       scalarInCount;
+	uint32_t       scalarOutCount;
+	uint64_t       scalarIn[2];
+	const uint8_t *structIn;
+	size_t         structInSize;
+	uint8_t       *structOut;
+	size_t         structOutCap;
+	size_t         callerOutCap;
+	bool           isUntrusted;
+	/* Outputs */
+	uint64_t       scalarOut[1];
+	uint32_t       scalarOutProduced;
+	size_t         structOutCopyLen;
+	bool           hasStructOut;
+	bool           refusedDestructive;
+	bool           unknownSelector;
+};
+
+static RW_EFF_NOINLINE int32_t
+rw_eff_external_method(struct RwEffEngine *eng, uint32_t selector, struct RwEffExternalCall *c)
+{
+	if (eng == NULL || c == NULL) {
+		return RW_EFF_RET_BAD_ARGUMENT;
+	}
+	c->scalarOut[0] = 0u;
+	c->scalarOutProduced = 0u;
+	c->structOutCopyLen = 0u;
+	c->hasStructOut = false;
+	c->refusedDestructive = false;
+	c->unknownSelector = false;
+
+	switch (selector) {
+	case RW_EFF_SEL_GET_CAPACITY:
+		if (c->scalarOutCount != 1u) {
+			return RW_EFF_RET_BAD_ARGUMENT;
+		}
+		c->scalarOut[0] = (uint64_t)rw_eff_get_capacity(eng);
+		c->scalarOutProduced = 1u;
+		return RW_EFF_RET_SUCCESS;
+
+	case RW_EFF_SEL_IS_FORMATTED:
+		if (c->scalarOutCount != 1u) {
+			return RW_EFF_RET_BAD_ARGUMENT;
+		}
+		c->scalarOut[0] = (uint64_t)rw_eff_is_formatted(eng);
+		c->scalarOutProduced = 1u;
+		return RW_EFF_RET_SUCCESS;
+
+	case RW_EFF_SEL_GET_LOCKER: {
+		if (c->scalarInCount != 1u || c->scalarOutCount != 1u) {
+			return RW_EFF_RET_BAD_ARGUMENT;
+		}
+		uint32_t typeId = (uint32_t)c->scalarIn[0];
+		size_t actualLen = 0u;
+		int32_t rc = rw_eff_get_locker(eng, typeId, c->structOut, c->structOutCap,
+		    &actualLen, /*isExternal=*/true, c->isUntrusted);
+		c->scalarOutProduced = 1u;
+		if (rc == RW_EFF_RET_SUCCESS) {
+			size_t copyLen = (c->structOutCap < actualLen) ? c->structOutCap : actualLen;
+			c->scalarOut[0] = (uint64_t)actualLen;
+			c->structOutCopyLen = copyLen;
+			c->hasStructOut = (copyLen > 0u || actualLen < c->callerOutCap);
+		} else {
+			c->scalarOut[0] = 0u;
+		}
+		return rc;
+	}
+
+	case RW_EFF_SEL_SET_LOCKER: {
+		if (c->scalarInCount != 1u || c->structInSize == 0u) {
+			return RW_EFF_RET_BAD_ARGUMENT;
+		}
+		uint32_t typeId = (uint32_t)c->scalarIn[0];
+		if (c->structInSize > RW_EFF_MAX_LOCKER_DATA) {
+			return rw_eff_set_locker_oversize_check(eng, typeId, c->structInSize,
+			    /*isExternal=*/true, c->isUntrusted);
+		}
+		return rw_eff_set_locker(eng, typeId, c->structIn, c->structInSize,
+		    /*isExternal=*/true, c->isUntrusted);
+	}
+
+	case RW_EFF_SEL_EFFACE_LOCKER: {
+		/*
+		 * 23G90 keybagd::effaceBlastableBytes reuses scalarOutCount=1 from its
+		 * preceding getLocker call; only validate scalarInCount == 1 (matching
+		 * 23G90 kc.macho 0xfffffe0008849904) and emit scalarOutProduced = 0.
+		 */
+		if (c->scalarInCount != 1u) {
+			return RW_EFF_RET_BAD_ARGUMENT;
+		}
+		uint32_t typeId = (uint32_t)c->scalarIn[0];
+		return rw_eff_efface_locker(eng, typeId, /*isExternal=*/true, c->isUntrusted);
+	}
+
+	case RW_EFF_SEL_LOCKER_SPACE: {
+		if (c->scalarInCount != 1u || c->scalarOutCount != 1u) {
+			return RW_EFF_RET_BAD_ARGUMENT;
+		}
+		uint32_t typeId = (uint32_t)c->scalarIn[0];
+		uint32_t space = 0u;
+		int32_t rc = rw_eff_locker_space(eng, typeId, &space);
+		c->scalarOut[0] = (rc == RW_EFF_RET_SUCCESS) ? (uint64_t)space : 0u;
+		c->scalarOutProduced = 1u;
+		return rc;
+	}
+
+	case RW_EFF_SEL_GENERATE_NONCE: {
+		if (c->callerOutCap != RW_EFF_NONCE_SIZE || c->structOut == NULL ||
+		    c->structOutCap < RW_EFF_NONCE_SIZE) {
+			return RW_EFF_RET_BAD_ARGUMENT;
+		}
+		int32_t rc = rw_eff_generate_nonce(eng, c->structOut);
+		if (rc == RW_EFF_RET_SUCCESS) {
+			c->structOutCopyLen = RW_EFF_NONCE_SIZE;
+			c->hasStructOut = true;
+		}
+		return rc;
+	}
+
+	case RW_EFF_SEL_FORMAT:
+	case RW_EFF_SEL_WIPE:
+		/* Hard zero-wipe safety invariant (also matches 23G90 default without effaceable-enable-wipe=1) */
+		eng->stats.deniedCalls++;
+		c->refusedDestructive = true;
+		return RW_EFF_RET_NOT_PERMITTED;
+
+	case RW_EFF_SEL_GET_BYTES:
+		if (c->scalarInCount != 1u || c->callerOutCap == 0u) {
+			return RW_EFF_RET_BAD_ARGUMENT;
+		}
+		return RW_EFF_RET_UNSUPPORTED;
+
+	case RW_EFF_SEL_SET_BYTES:
+		if (c->scalarInCount != 1u || c->structInSize == 0u) {
+			return RW_EFF_RET_BAD_ARGUMENT;
+		}
+		return RW_EFF_RET_UNSUPPORTED;
+
+	case RW_EFF_SEL_SET_LOCKER_WITH_ID:
+		if (c->scalarInCount != 2u || c->structInSize == 0u) {
+			return RW_EFF_RET_BAD_ARGUMENT;
+		}
+		return RW_EFF_RET_UNSUPPORTED;
+
+	default:
+		c->unknownSelector = true;
+		return RW_EFF_RET_UNSUPPORTED;
+	}
 }
 
 #endif /* _IOKIT_MINIAPPLEEFFACEABLESTORAGECORE_H */

@@ -196,7 +196,7 @@ main(void)
 
 		uint32_t sp = 0u;
 		CHECK(rw_eff_locker_space(&eng, RW_EFF_TAG_BAG1, &sp) == RW_EFF_RET_SUCCESS &&
-		      sp == RW_EFF_MAX_LOCKER_DATA, "T1.5 lockerSpace == 1024 on empty store");
+		      sp == RW_EFF_CAPACITY, "T1.5 lockerSpace == 3072 on empty store (23G90 parity)");
 		CHECK(disk.slotState[0] == 1 && disk.slotState[1] == 1, "T1.6 read-only queries do not create disk file");
 		CHECK(disk.allocs == disk.frees, "T1.7 zero heap leaks");
 	}
@@ -589,25 +589,28 @@ main(void)
 		CHECK(rw_eff_efface_locker(&eng, RW_EFF_TAG_BAG1, true, /*isUntrusted=*/false) == RW_EFF_RET_SUCCESS,
 		    "T9.18 trusted efface of protected locker allowed");
 
-		/* Boundary sizes & 3072B capacity ceiling */
-		std::vector<uint8_t> big(RW_EFF_MAX_LOCKER_DATA, 0x5Au);
-		std::vector<uint8_t> tooBig(RW_EFF_MAX_LOCKER_DATA + 1u, 0x5Au);
+		/* Boundary sizes & 3072B capacity ceiling (23G90 allows single locker up to 3072B) */
+		std::vector<uint8_t> chunk1k(1024u, 0x5Au);
+		std::vector<uint8_t> overCap(RW_EFF_CAPACITY + 1u, 0x5Au);
+		std::vector<uint8_t> overWire(RW_EFF_MAX_WIRE_LOCKER_DATA + 1u, 0x5Au);
 		CHECK(rw_eff_set_locker(&eng, 0x54303031u, dummy, 0u, true, false) == RW_EFF_RET_BAD_ARGUMENT,
 		    "T9.19 zero-length set rejected");
-		CHECK(rw_eff_set_locker(&eng, 0x54303031u, tooBig.data(), tooBig.size(), true, false) == RW_EFF_RET_BAD_ARGUMENT,
-		    "T9.20 >1024B set rejected");
-		CHECK(rw_eff_set_locker(&eng, 0x54303031u, big.data(), big.size(), true, false) == RW_EFF_RET_SUCCESS, "T9.21 fill 1/3 (1024B)");
-		CHECK(rw_eff_set_locker(&eng, 0x54303032u, big.data(), big.size(), true, false) == RW_EFF_RET_SUCCESS, "T9.22 fill 2/3 (2048B)");
-		CHECK(rw_eff_set_locker(&eng, 0x54303033u, big.data(), big.size(), true, false) == RW_EFF_RET_SUCCESS, "T9.23 fill 3/3 (3072B)");
+		CHECK(rw_eff_set_locker(&eng, 0x54303031u, overCap.data(), overCap.size(), true, false) == RW_EFF_RET_NO_SPACE,
+		    "T9.20a >3072B set atomically rejected with NO_SPACE");
+		CHECK(rw_eff_set_locker(&eng, 0x54303031u, overWire.data(), overWire.size(), true, false) == RW_EFF_RET_BAD_ARGUMENT,
+		    "T9.20b >65535B wire length rejected with BAD_ARGUMENT");
+		CHECK(rw_eff_set_locker(&eng, 0x54303031u, chunk1k.data(), chunk1k.size(), true, false) == RW_EFF_RET_SUCCESS, "T9.21 fill 1/3 (1024B)");
+		CHECK(rw_eff_set_locker(&eng, 0x54303032u, chunk1k.data(), chunk1k.size(), true, false) == RW_EFF_RET_SUCCESS, "T9.22 fill 2/3 (2048B)");
+		CHECK(rw_eff_set_locker(&eng, 0x54303033u, chunk1k.data(), chunk1k.size(), true, false) == RW_EFF_RET_SUCCESS, "T9.23 fill 3/3 (3072B)");
 		CHECK(rw_eff_set_locker(&eng, 0x54303034u, dummy, 1u, true, false) == RW_EFF_RET_NO_SPACE,
 		    "T9.24 4th locker returns NO_SPACE when 3072B full");
 		uint32_t spNew = 99u, spExist = 0u;
 		CHECK(rw_eff_locker_space(&eng, 0x54303034u, &spNew) == RW_EFF_RET_SUCCESS && spNew == 0u,
 		    "T9.25 lockerSpace(newTag) == 0 when full");
-		CHECK(rw_eff_locker_space(&eng, 0x54303031u, &spExist) == RW_EFF_RET_SUCCESS && spExist == RW_EFF_MAX_LOCKER_DATA,
+		CHECK(rw_eff_locker_space(&eng, 0x54303031u, &spExist) == RW_EFF_RET_SUCCESS && spExist == 1024u,
 		    "T9.26 lockerSpace(existing 1024B tag) == 1024");
 		/* Replacing existing tag succeeds even at 100% capacity */
-		CHECK(rw_eff_set_locker(&eng, 0x54303031u, big.data(), big.size(), true, false) == RW_EFF_RET_SUCCESS,
+		CHECK(rw_eff_set_locker(&eng, 0x54303031u, chunk1k.data(), chunk1k.size(), true, false) == RW_EFF_RET_SUCCESS,
 		    "T9.27 replacing existing locker succeeds at 100% capacity");
 
 		/* Fill all 32 locker slots -> 33rd unique tag fails with NO_SPACE */
@@ -700,6 +703,379 @@ main(void)
 		CHECK(disk.allocs == disk.frees, "T10.4 zero heap leaks after re-open");
 	}
 
+	/* T11: Multi-locker coexistence ('BAG1' + 'LWVM' + 'DKEY' + large >1024B locker at cap=3072),
+	 *      fragmentation/compaction churn, atomic overflow rejection, and generation ceiling guard */
+	{
+		MockDisk disk;
+		struct RwEffEngine eng;
+		init_engine(&eng, &disk);
+
+		auto bag1 = make_bag1_wipe_record(RW_EFF_TAG_BAG1, 0xA1u);
+		std::vector<uint8_t> lwvm(1024u, 0x4Cu);
+		std::vector<uint8_t> dkey(40u, 0x44u);
+		std::vector<uint8_t> largeLkr(1956u, 0xB7u); /* 52 + 1024 + 40 + 1956 == 3072 exact! */
+		for (size_t i = 0; i < largeLkr.size(); i++) {
+			largeLkr[i] = (uint8_t)((i * 37u + 13u) & 0xffu);
+		}
+
+		CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, bag1.data(), bag1.size(), true, false) == RW_EFF_RET_SUCCESS,
+		    "T11.1 store BAG1 (52B)");
+		CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_LWVM_UPPER, lwvm.data(), lwvm.size(), true, false) == RW_EFF_RET_SUCCESS,
+		    "T11.2 store LWVM (1024B)");
+		CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_DKEY, dkey.data(), dkey.size(), true, false) == RW_EFF_RET_SUCCESS,
+		    "T11.3 store DKEY (40B)");
+		uint32_t spLarge = 0u;
+		CHECK(rw_eff_locker_space(&eng, 0x42494731u, &spLarge) == RW_EFF_RET_SUCCESS && spLarge == 1956u,
+		    "T11.4 lockerSpace reports exact remaining 1956B (>1024B) for large locker");
+		CHECK(rw_eff_set_locker(&eng, 0x42494731u, largeLkr.data(), largeLkr.size(), true, false) == RW_EFF_RET_SUCCESS,
+		    "T11.5 store 1956B large locker reaching exact cap=3072B");
+		CHECK(eng.record.lockerCount == 4u && eng.record.usedPayload == RW_EFF_CAPACITY,
+		    "T11.6 exact 4 lockers / 3072B used");
+
+		/* Atomic full-quota rejections must NEVER touch generation, disk, or existing 'BAG1' */
+		uint64_t genFull = eng.record.generation;
+		uint8_t snapSlot0[RW_EFF_SLOT_SIZE], snapSlot1[RW_EFF_SLOT_SIZE];
+		std::memcpy(snapSlot0, disk.slots[0], RW_EFF_SLOT_SIZE);
+		std::memcpy(snapSlot1, disk.slots[1], RW_EFF_SLOT_SIZE);
+
+		uint8_t oneByte = 0xEEu;
+		std::vector<uint8_t> dkeyGrow(41u, 0x99u);
+		std::vector<uint8_t> largeGrow(1957u, 0x88u);
+		CHECK(rw_eff_set_locker(&eng, 0x4e455731u, &oneByte, 1u, true, false) == RW_EFF_RET_NO_SPACE,
+		    "T11.7 +1B new locker at 3072B atomically returns NO_SPACE");
+		CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_DKEY, dkeyGrow.data(), dkeyGrow.size(), true, false) == RW_EFF_RET_NO_SPACE,
+		    "T11.8 +1B grow existing DKEY at 3072B atomically returns NO_SPACE");
+		CHECK(rw_eff_set_locker(&eng, 0x42494731u, largeGrow.data(), largeGrow.size(), true, false) == RW_EFF_RET_NO_SPACE,
+		    "T11.9 +1B grow existing 1956B locker at 3072B atomically returns NO_SPACE");
+		CHECK(eng.record.generation == genFull &&
+		      std::memcmp(disk.slots[0], snapSlot0, RW_EFF_SLOT_SIZE) == 0 &&
+		      std::memcmp(disk.slots[1], snapSlot1, RW_EFF_SLOT_SIZE) == 0,
+		    "T11.10 zero disk/generation mutation on full-quota atomic rejections");
+
+		uint32_t spZero = 99u, spBag = 0u, spBig = 0u;
+		CHECK(rw_eff_locker_space(&eng, 0u, &spZero) == RW_EFF_RET_SUCCESS && spZero == 0u &&
+		      rw_eff_locker_space(&eng, RW_EFF_TAG_BAG1, &spBag) == RW_EFF_RET_SUCCESS && spBag == 52u &&
+		      rw_eff_locker_space(&eng, 0x42494731u, &spBig) == RW_EFF_RET_SUCCESS && spBig == 1956u,
+		    "T11.11 lockerSpace(0)==0, lockerSpace('BAG1')==52, lockerSpace('BIG1')==1956 at 100% cap");
+
+		/* 200-iteration compaction/fragmentation/overwrite/efface churn with pinned 'BAG1' */
+		bool churnOk = true;
+		uint32_t churnTags[6] = {
+			RW_EFF_TAG_LWVM_UPPER, RW_EFF_TAG_LWVM, RW_EFF_TAG_DKEY,
+			RW_EFF_TAG_EMF, 0x42494731u, 0x42494732u
+		};
+		uint64_t rng = 0x123456789abcdef1ull;
+		for (uint32_t step = 0u; step < 200u; step++) {
+			rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+			uint32_t tag = churnTags[rng % 6u];
+			uint32_t op = (uint32_t)((rng >> 8) % 4u);
+			if (op == 0u) {
+				int32_t rc = rw_eff_efface_locker(&eng, tag, true, false);
+				if (rc != RW_EFF_RET_SUCCESS && rc != RW_EFF_RET_NOT_FOUND) {
+					churnOk = false;
+				}
+			} else {
+				uint32_t sz = (uint32_t)(16u + ((rng >> 16) % 1600u));
+				std::vector<uint8_t> payload(sz, (uint8_t)(step & 0xffu));
+				uint32_t sp = 0u;
+				if (rw_eff_locker_space(&eng, tag, &sp) != RW_EFF_RET_SUCCESS) {
+					churnOk = false;
+				}
+				int32_t rc = rw_eff_set_locker(&eng, tag, payload.data(), payload.size(), true, false);
+				if (sz <= sp) {
+					if (rc != RW_EFF_RET_SUCCESS) { churnOk = false; }
+				} else {
+					if (rc != RW_EFF_RET_NO_SPACE) { churnOk = false; }
+				}
+			}
+			/* Verify pinned BAG1 byte-exact & full record structural validity on every step */
+			uint8_t bagOut[64];
+			size_t bagLen = 0u;
+			if (rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, bagOut, sizeof(bagOut), &bagLen, true, false) != RW_EFF_RET_SUCCESS ||
+			    bagLen != bag1.size() || std::memcmp(bagOut, bag1.data(), bag1.size()) != 0) {
+				churnOk = false;
+			}
+			if (!rw_eff_record_validate(&eng.record)) {
+				churnOk = false;
+			}
+		}
+		CHECK(churnOk, "T11.12 200-iter multi-locker compaction/overflow churn keeps BAG1 & layout 100% intact");
+
+		/* Verify full single 3072B locker fits once store is cleared and recovers on cold reboot */
+		for (uint32_t i = 0u; i < 6u; i++) {
+			(void)rw_eff_efface_locker(&eng, churnTags[i], true, false);
+		}
+		CHECK(rw_eff_efface_locker(&eng, RW_EFF_TAG_BAG1, true, false) == RW_EFF_RET_SUCCESS,
+		    "T11.13 efface BAG1 before 3072B single-locker test");
+		std::vector<uint8_t> fullSingle(RW_EFF_CAPACITY, 0xC5u);
+		for (size_t i = 0; i < fullSingle.size(); i++) {
+			fullSingle[i] = (uint8_t)((i * 53u + 7u) & 0xffu);
+		}
+		CHECK(rw_eff_set_locker(&eng, 0x46554c4cu, fullSingle.data(), fullSingle.size(), true, false) == RW_EFF_RET_SUCCESS,
+		    "T11.14 single 3072B locker fills 100% of capacity");
+		struct RwEffEngine engReboot;
+		init_engine(&engReboot, &disk);
+		std::vector<uint8_t> readBack(RW_EFF_CAPACITY, 0u);
+		size_t rbLen = 0u;
+		CHECK(rw_eff_get_locker(&engReboot, 0x46554c4cu, readBack.data(), readBack.size(), &rbLen, true, false) == RW_EFF_RET_SUCCESS &&
+		      rbLen == RW_EFF_CAPACITY && std::memcmp(readBack.data(), fullSingle.data(), RW_EFF_CAPACITY) == 0,
+		    "T11.15 cold reboot recovers 3072B single locker byte-exact");
+
+		/* Generation ceiling guard (never wrap backwards to 1) */
+		engReboot.record.generation = (~((uint64_t)0u) - 1u);
+		CHECK(rw_eff_set_locker(&engReboot, 0x46554c4cu, &oneByte, 1u, true, false) == RW_EFF_RET_INTERNAL_ERROR &&
+		      rw_eff_efface_locker(&engReboot, 0x46554c4cu, true, false) == RW_EFF_RET_INTERNAL_ERROR,
+		    "T11.16 generation saturation fails closed without backwards wraparound");
+		CHECK(disk.allocs == disk.frees, "T11.17 zero heap leaks");
+	}
+
+	/* T12: Complete 23G90 UserClient Selector Matrix (0..11 + >=12) via rw_eff_external_method */
+	{
+		MockDisk disk;
+		struct RwEffEngine eng;
+		init_engine(&eng, &disk);
+
+		auto bag1 = make_bag1_wipe_record(RW_EFF_TAG_BAG1, 0xD3u);
+		auto runSel = [&](uint32_t sel, struct RwEffExternalCall &c) -> int32_t {
+			return rw_eff_external_method(&eng, sel, &c);
+		};
+
+		/* Sel 0 (getCapacity): tolerates sIn=0 or sIn=1, requires sOut=1 */
+		struct RwEffExternalCall c = {};
+		c.scalarOutCount = 1u;
+		CHECK(runSel(RW_EFF_SEL_GET_CAPACITY, c) == RW_EFF_RET_SUCCESS &&
+		      c.scalarOutProduced == 1u && c.scalarOut[0] == RW_EFF_CAPACITY,
+		    "T12.1 sel 0 getCapacity == 3072");
+		c = {};
+		c.scalarOutCount = 0u;
+		CHECK(runSel(RW_EFF_SEL_GET_CAPACITY, c) == RW_EFF_RET_BAD_ARGUMENT,
+		    "T12.2 sel 0 missing sOut -> BAD_ARGUMENT");
+
+		/* Sel 3 (isFormatted) */
+		c = {};
+		c.scalarOutCount = 1u;
+		CHECK(runSel(RW_EFF_SEL_IS_FORMATTED, c) == RW_EFF_RET_SUCCESS &&
+		      c.scalarOutProduced == 1u && c.scalarOut[0] == 1u,
+		    "T12.3 sel 3 isFormatted == 1");
+		c = {};
+		CHECK(runSel(RW_EFF_SEL_IS_FORMATTED, c) == RW_EFF_RET_BAD_ARGUMENT,
+		    "T12.4 sel 3 missing sOut -> BAD_ARGUMENT");
+
+		/* Sel 8 (lockerSpace): typeId=0 generic probe & named tag on empty store == 3072 */
+		c = {};
+		c.scalarInCount = 1u; c.scalarOutCount = 1u; c.scalarIn[0] = 0u;
+		CHECK(runSel(RW_EFF_SEL_LOCKER_SPACE, c) == RW_EFF_RET_SUCCESS &&
+		      c.scalarOut[0] == RW_EFF_CAPACITY,
+		    "T12.5 sel 8 lockerSpace(0) non-destructive free-space probe == 3072");
+		c = {};
+		c.scalarInCount = 1u; c.scalarOutCount = 1u; c.scalarIn[0] = RW_EFF_TAG_LWVM_UPPER;
+		CHECK(runSel(RW_EFF_SEL_LOCKER_SPACE, c) == RW_EFF_RET_SUCCESS &&
+		      c.scalarOut[0] == RW_EFF_CAPACITY,
+		    "T12.6 sel 8 lockerSpace('LWVM') == 3072");
+		CHECK(disk.slotState[0] == 1 && disk.slotState[1] == 1,
+		    "T12.7 read-only selectors 0/3/8 never create disk file");
+
+		/* Sel 10 (generateNonce): exact 20B AP boot-cached nonce (zero disk write, zero SEP forgery) */
+		uint8_t n1[RW_EFF_NONCE_SIZE], n2[RW_EFF_NONCE_SIZE];
+		c = {};
+		c.structOut = n1; c.structOutCap = 16u; c.callerOutCap = 16u;
+		CHECK(runSel(RW_EFF_SEL_GENERATE_NONCE, c) == RW_EFF_RET_BAD_ARGUMENT && !c.hasStructOut,
+		    "T12.8 sel 10 generateNonce cap!=20 -> BAD_ARGUMENT");
+		c = {};
+		c.structOut = n1; c.structOutCap = RW_EFF_NONCE_SIZE; c.callerOutCap = RW_EFF_NONCE_SIZE;
+		CHECK(runSel(RW_EFF_SEL_GENERATE_NONCE, c) == RW_EFF_RET_SUCCESS &&
+		      c.hasStructOut && c.structOutCopyLen == RW_EFF_NONCE_SIZE &&
+		      !rw_eff_is_all_zero(n1, sizeof(n1)),
+		    "T12.9 sel 10 generateNonce returns 20B non-zero AP nonce");
+		c = {};
+		c.structOut = n2; c.structOutCap = RW_EFF_NONCE_SIZE; c.callerOutCap = RW_EFF_NONCE_SIZE;
+		CHECK(runSel(RW_EFF_SEL_GENERATE_NONCE, c) == RW_EFF_RET_SUCCESS &&
+		      std::memcmp(n1, n2, RW_EFF_NONCE_SIZE) == 0 &&
+		      disk.slotState[0] == 1 && disk.slotState[1] == 1,
+		    "T12.10 sel 10 generateNonce boot-cached & zero disk mutation");
+
+		/* Sel 6 (setLocker) + Sel 5 (getLocker) + oversize zero-alloc guards */
+		c = {};
+		c.scalarInCount = 1u; c.scalarIn[0] = RW_EFF_TAG_BAG1;
+		c.structIn = bag1.data(); c.structInSize = bag1.size();
+		CHECK(runSel(RW_EFF_SEL_SET_LOCKER, c) == RW_EFF_RET_SUCCESS,
+		    "T12.11 sel 6 setLocker('BAG1', 52B) succeeds");
+		c = {};
+		c.scalarInCount = 1u; c.scalarIn[0] = RW_EFF_TAG_BAG1; c.structInSize = 3073u;
+		CHECK(runSel(RW_EFF_SEL_SET_LOCKER, c) == RW_EFF_RET_NO_SPACE,
+		    "T12.12 sel 6 oversize 3073B (structIn=NULL) -> NO_SPACE without alloc");
+		c = {};
+		c.scalarInCount = 1u; c.scalarIn[0] = RW_EFF_TAG_DONE; c.structInSize = 3073u;
+		CHECK(runSel(RW_EFF_SEL_SET_LOCKER, c) == RW_EFF_RET_BAD_ARGUMENT,
+		    "T12.13 sel 6 oversize sentinel 'DONE' -> BAD_ARGUMENT");
+		c = {};
+		c.scalarInCount = 1u; c.scalarIn[0] = 0x41804243u; c.structInSize = 3073u;
+		CHECK(runSel(RW_EFF_SEL_SET_LOCKER, c) == RW_EFF_RET_NOT_PRIVILEGED,
+		    "T12.14 sel 6 oversize private tag -> NOT_PRIVILEGED");
+		c = {};
+		c.scalarInCount = 1u; c.scalarIn[0] = RW_EFF_TAG_BAG1; c.structInSize = 70000u;
+		CHECK(runSel(RW_EFF_SEL_SET_LOCKER, c) == RW_EFF_RET_BAD_ARGUMENT,
+		    "T12.15 sel 6 >65535B wire length -> BAD_ARGUMENT");
+
+		uint8_t gbuf[1024];
+		c = {};
+		c.scalarInCount = 1u; c.scalarOutCount = 1u; c.scalarIn[0] = RW_EFF_TAG_BAG1;
+		c.structOut = gbuf; c.structOutCap = sizeof(gbuf); c.callerOutCap = sizeof(gbuf);
+		CHECK(runSel(RW_EFF_SEL_GET_LOCKER, c) == RW_EFF_RET_SUCCESS &&
+		      c.scalarOut[0] == bag1.size() && c.hasStructOut && c.structOutCopyLen == bag1.size() &&
+		      std::memcmp(gbuf, bag1.data(), bag1.size()) == 0,
+		    "T12.16 sel 5 getLocker('BAG1') exact 52B + trimmed structOutCopyLen");
+		c = {};
+		c.scalarInCount = 1u; c.scalarOutCount = 1u; c.scalarIn[0] = 0x4d495353u;
+		c.structOut = gbuf; c.structOutCap = sizeof(gbuf); c.callerOutCap = sizeof(gbuf);
+		CHECK(runSel(RW_EFF_SEL_GET_LOCKER, c) == RW_EFF_RET_NOT_FOUND &&
+		      c.scalarOut[0] == 0u && !c.hasStructOut,
+		    "T12.17 sel 5 missing locker -> NOT_FOUND & hasStructOut=false");
+
+		/* Sel 4 (format) & Sel 9 (wipe): ALWAYS refused with NOT_PERMITTED, BAG1 intact */
+		uint64_t deniedBefore = eng.stats.deniedCalls;
+		uint64_t genBeforeWipe = eng.record.generation;
+		c = {};
+		CHECK(runSel(RW_EFF_SEL_FORMAT, c) == RW_EFF_RET_NOT_PERMITTED && c.refusedDestructive,
+		    "T12.18 sel 4 format ALWAYS refused (NOT_PERMITTED)");
+		c = {};
+		CHECK(runSel(RW_EFF_SEL_WIPE, c) == RW_EFF_RET_NOT_PERMITTED && c.refusedDestructive,
+		    "T12.19 sel 9 wipe ALWAYS refused (NOT_PERMITTED)");
+		CHECK(eng.stats.deniedCalls == deniedBefore + 2u && eng.record.generation == genBeforeWipe,
+		    "T12.20 format/wipe counted in deniedCalls with zero disk mutation");
+
+		/* Sel 1/2/11 (debug-only) & unknown selectors >= 12 */
+		c = {};
+		CHECK(runSel(RW_EFF_SEL_GET_BYTES, c) == RW_EFF_RET_BAD_ARGUMENT, "T12.21 sel 1 missing args -> BAD_ARGUMENT");
+		c = {}; c.scalarInCount = 1u; c.callerOutCap = 64u;
+		CHECK(runSel(RW_EFF_SEL_GET_BYTES, c) == RW_EFF_RET_UNSUPPORTED && !c.unknownSelector,
+		    "T12.22 sel 1 getBytes -> UNSUPPORTED");
+		c = {};
+		CHECK(runSel(RW_EFF_SEL_SET_BYTES, c) == RW_EFF_RET_BAD_ARGUMENT, "T12.23 sel 2 missing args -> BAD_ARGUMENT");
+		c = {}; c.scalarInCount = 1u; c.structInSize = 64u;
+		CHECK(runSel(RW_EFF_SEL_SET_BYTES, c) == RW_EFF_RET_UNSUPPORTED && !c.unknownSelector,
+		    "T12.24 sel 2 setBytes -> UNSUPPORTED");
+		c = {}; c.scalarInCount = 1u; c.structInSize = 64u;
+		CHECK(runSel(RW_EFF_SEL_SET_LOCKER_WITH_ID, c) == RW_EFF_RET_BAD_ARGUMENT,
+		    "T12.25 sel 11 wrong scalarInCount -> BAD_ARGUMENT");
+		c = {}; c.scalarInCount = 2u; c.structInSize = 64u;
+		CHECK(runSel(RW_EFF_SEL_SET_LOCKER_WITH_ID, c) == RW_EFF_RET_UNSUPPORTED && !c.unknownSelector,
+		    "T12.26 sel 11 setLockerWithID -> UNSUPPORTED");
+		c = {};
+		CHECK(runSel(12u, c) == RW_EFF_RET_UNSUPPORTED && c.unknownSelector,
+		    "T12.27 selector 12 -> UNSUPPORTED + unknownSelector");
+		c = {};
+		CHECK(runSel(0xffu, c) == RW_EFF_RET_UNSUPPORTED && c.unknownSelector,
+		    "T12.28 selector 0xff -> UNSUPPORTED + unknownSelector");
+
+		/* Sel 7 (effaceLocker): keybagd scalarOutCount=1 quirk & wildcard refusal */
+		c = {}; c.scalarInCount = 1u; c.scalarOutCount = 1u; c.scalarIn[0] = RW_EFF_TAG_WILDCARD;
+		CHECK(runSel(RW_EFF_SEL_EFFACE_LOCKER, c) == RW_EFF_RET_NOT_PERMITTED,
+		    "T12.29 sel 7 wildcard '****' -> NOT_PERMITTED");
+		c = {}; c.scalarInCount = 1u; c.scalarOutCount = 1u; c.scalarIn[0] = RW_EFF_TAG_BAG1;
+		CHECK(runSel(RW_EFF_SEL_EFFACE_LOCKER, c) == RW_EFF_RET_SUCCESS && c.scalarOutProduced == 0u,
+		    "T12.30 sel 7 keybagd effaceBlastableBytes(sOut=1) succeeds with scalarOutProduced=0");
+		CHECK(disk.allocs == disk.frees, "T12.31 zero heap leaks");
+	}
+
+	/* T13: 6-Thread Concurrent Multi-Locker Quota Pressure + Selector Mix (TSan-clean) */
+	{
+		MockDisk disk;
+		struct RwEffEngine eng;
+		init_engine(&eng, &disk);
+		auto bag1 = make_bag1_wipe_record(RW_EFF_TAG_BAG1, 0xE7u);
+		CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, bag1.data(), bag1.size(), true, false) == RW_EFF_RET_SUCCESS,
+		    "T13.1 pin BAG1 before 6-thread quota stress");
+
+		std::mutex mu;
+		std::atomic<int> errs{0};
+
+		auto bagReader = [&]() {
+			uint8_t out[64];
+			for (uint32_t i = 0u; i < 200u; i++) {
+				struct RwEffExternalCall c = {};
+				c.scalarInCount = 1u; c.scalarOutCount = 1u; c.scalarIn[0] = RW_EFF_TAG_BAG1;
+				c.structOut = out; c.structOutCap = sizeof(out); c.callerOutCap = sizeof(out);
+				std::lock_guard<std::mutex> lk(mu);
+				if (rw_eff_external_method(&eng, RW_EFF_SEL_GET_LOCKER, &c) != RW_EFF_RET_SUCCESS ||
+				    c.scalarOut[0] != bag1.size() || std::memcmp(out, bag1.data(), bag1.size()) != 0) {
+					errs.fetch_add(1);
+				}
+			}
+		};
+
+		auto quotaChurner = [&](uint32_t tag, uint32_t szA, uint32_t szB) {
+			std::vector<uint8_t> a(szA, (uint8_t)(tag & 0xffu));
+			std::vector<uint8_t> b(szB, (uint8_t)((tag >> 8) & 0xffu));
+			for (uint32_t i = 0u; i < 120u; i++) {
+				const auto &v = (i & 1u) ? b : a;
+				struct RwEffExternalCall c = {};
+				c.scalarInCount = 1u; c.scalarIn[0] = tag;
+				c.structIn = v.data(); c.structInSize = v.size();
+				std::lock_guard<std::mutex> lk(mu);
+				int32_t rc = rw_eff_external_method(&eng, RW_EFF_SEL_SET_LOCKER, &c);
+				if (rc != RW_EFF_RET_SUCCESS && rc != RW_EFF_RET_NO_SPACE) {
+					errs.fetch_add(1);
+				}
+				if ((i % 7u) == 6u) {
+					struct RwEffExternalCall ec = {};
+					ec.scalarInCount = 1u; ec.scalarIn[0] = tag;
+					int32_t erc = rw_eff_external_method(&eng, RW_EFF_SEL_EFFACE_LOCKER, &ec);
+					if (erc != RW_EFF_RET_SUCCESS && erc != RW_EFF_RET_NOT_FOUND) {
+						errs.fetch_add(1);
+					}
+				}
+			}
+		};
+
+		auto probeAndWipeGuard = [&]() {
+			uint8_t n[RW_EFF_NONCE_SIZE];
+			for (uint32_t i = 0u; i < 160u; i++) {
+				std::lock_guard<std::mutex> lk(mu);
+				struct RwEffExternalCall c = {};
+				c.scalarOutCount = 1u;
+				if (rw_eff_external_method(&eng, RW_EFF_SEL_GET_CAPACITY, &c) != RW_EFF_RET_SUCCESS ||
+				    c.scalarOut[0] != RW_EFF_CAPACITY) {
+					errs.fetch_add(1);
+				}
+				c = {}; c.scalarInCount = 1u; c.scalarOutCount = 1u; c.scalarIn[0] = 0u;
+				if (rw_eff_external_method(&eng, RW_EFF_SEL_LOCKER_SPACE, &c) != RW_EFF_RET_SUCCESS ||
+				    c.scalarOut[0] > RW_EFF_CAPACITY) {
+					errs.fetch_add(1);
+				}
+				c = {}; c.structOut = n; c.structOutCap = sizeof(n); c.callerOutCap = sizeof(n);
+				if (rw_eff_external_method(&eng, RW_EFF_SEL_GENERATE_NONCE, &c) != RW_EFF_RET_SUCCESS) {
+					errs.fetch_add(1);
+				}
+				c = {};
+				if (rw_eff_external_method(&eng, (i & 1u) ? RW_EFF_SEL_WIPE : RW_EFF_SEL_FORMAT, &c) != RW_EFF_RET_NOT_PERMITTED) {
+					errs.fetch_add(1);
+				}
+			}
+		};
+
+		std::thread t0(bagReader);
+		std::thread t1(quotaChurner, RW_EFF_TAG_LWVM_UPPER, 1200u, 1800u);
+		std::thread t2(quotaChurner, RW_EFF_TAG_DKEY, 40u, 1400u);
+		std::thread t3(quotaChurner, 0x42494731u, 1600u, 2200u);
+		std::thread t4(quotaChurner, RW_EFF_TAG_EMF, 64u, 900u);
+		std::thread t5(probeAndWipeGuard);
+		t0.join(); t1.join(); t2.join(); t3.join(); t4.join(); t5.join();
+
+		CHECK(errs.load() == 0, "T13.2 6-thread concurrent quota overflow + selector mix zero errors");
+		CHECK(eng.stats.deniedCalls >= 160u, "T13.3 all 160 concurrent wipe/format calls refused & counted");
+
+		struct RwEffEngine engPost;
+		init_engine(&engPost, &disk);
+		uint8_t out[64];
+		size_t actual = 0u;
+		CHECK(rw_eff_get_locker(&engPost, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false) == RW_EFF_RET_SUCCESS &&
+		      actual == bag1.size() && std::memcmp(out, bag1.data(), bag1.size()) == 0 &&
+		      !engPost.corruptFallback && engPost.stats.tornRecoveries == 0u,
+		    "T13.4 cold reboot after 6-thread quota stress recovers intact BAG1");
+		CHECK(disk.allocs == disk.frees, "T13.5 zero heap leaks");
+	}
+
 	std::printf("EFFACEABLE_STORAGE_HOST_SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
 	if (g_fail != 0) {
 		return 1;
@@ -746,10 +1122,21 @@ def static_audit() -> None:
     assert "in->prepare()" in eff_cpp and "out->prepare()" in eff_cpp
     assert "VNOP_FSYNC" in eff_cpp and "IO_SYNC" in eff_cpp
 
-    # Bulk format/wipe & wildcard efface hard safety gates
+    # Bulk format/wipe & wildcard efface hard safety gates + single-source selector dispatch
     assert "RW_EFF_SEL_FORMAT" in eff_cpp and "RW_EFF_SEL_WIPE" in eff_cpp
     assert "RW_EFF_TAG_WILDCARD" in eff_h and "RW_EFF_RET_NOT_PERMITTED" in eff_h
     assert "RW_EFF_TAG_DONE" in eff_h
+    assert "rw_eff_external_method(&gEff, selector, &call)" in eff_cpp
+    assert "zeroOutputSize(args)" in eff_cpp
+    assert "#define RW_EFF_MAX_LOCKER_DATA      RW_EFF_CAPACITY" in eff_h
+
+    # Ensure gEffLogged updates happen INSIDE gEffLock (zero data race)
+    glog_idx = eff_cpp.find("gEffLogged[selector / 64u]")
+    assert glog_idx != -1, "gEffLogged bitmap update not found"
+    before_glog = eff_cpp[:glog_idx]
+    assert before_glog.rfind("IOLockLock(gEffLock)") > before_glog.rfind("IOLockUnlock(gEffLock)"), (
+        "gEffLogged updated outside gEffLock!"
+    )
 
     # Ensure IOMemoryDescriptor readInput/writeOutput execute OUTSIDE gEffLock
     for fn_call in ("readInput(args", "writeOutput(args"):
