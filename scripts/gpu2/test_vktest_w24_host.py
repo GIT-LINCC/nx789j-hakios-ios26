@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 VKTEST_C = ROOT / "userland/vktest.c"
 VKTEST_SPV_H = ROOT / "userland/vktest_spv.h"
 BUILDER = ROOT / "scripts/gpu2/build_vktest_w24.py"
+BUILDER_W25 = ROOT / "scripts/gpu2/build_vktest_w25.py"
 
 HARNESS_C = r"""
 #define VKTEST_HOST_TEST 1
@@ -214,10 +215,11 @@ int main(void) {
 
 
 def test_static_and_spv() -> None:
-    for p in (VKTEST_C, VKTEST_SPV_H, BUILDER):
+    for p in (VKTEST_C, VKTEST_SPV_H, BUILDER, BUILDER_W25):
         assert p.is_file(), f"Missing {p}"
         assert b"\r" not in p.read_bytes(), f"CR found in {p}"
     py_compile.compile(str(BUILDER), doraise=True)
+    py_compile.compile(str(BUILDER_W25), doraise=True)
 
     c_txt = VKTEST_C.read_text(encoding="utf-8")
     # Strip C comments before scanning for forbidden blind sleep() calls
@@ -229,6 +231,19 @@ def test_static_and_spv() -> None:
     assert 'say_always("VKTEST: %s (%u failures, %s, parts 1..5 %s, wait=%ums, run=%ums)"' in c_txt
     # Routine per-part messages must go through say_detail(), NOT say_always()
     assert c_txt.count('say_always("VKTEST: part ') == 0
+    # Wave 25 Part 5 regression guard: explicit 0 -> VK_SUBPASS_EXTERNAL CCU color-cache flush dependency
+    for tok in (
+        "VkSubpassDependency dep;",
+        "dep.srcSubpass = 0u;",
+        "dep.dstSubpass = VK_SUBPASS_EXTERNAL;",
+        "dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;",
+        "dep.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;",
+        "dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;",
+        "dep.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;",
+        "rpci.dependencyCount = 1u;",
+        "rpci.pDependencies = &dep;",
+    ):
+        assert tok in c_txt, f"Missing Wave 25 Part 5 subpass dependency token: {tok}"
 
     spv_txt = VKTEST_SPV_H.read_text(encoding="utf-8")
     spirv_val = shutil.which("spirv-val")

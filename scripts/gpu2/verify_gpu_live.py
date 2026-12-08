@@ -834,7 +834,8 @@ def scan_gpu_faults(log_text: str, crash_text: str) -> Dict[str, Any]:
     )
     plugin_fatal_re = re.compile(
         r"(?:gpu2-metal\[[^\]]+\]:\s*(?:no-turnip|no-device|no-cachedir)\b|"
-        r"gpu2-metal\[[^\]]+\]:\s*problem:\s*native-metal:\s*newLibraryWithSource:[^\n]*(?:fatal error:|CIKernelMetalLib\.h))",
+        r"gpu2-metal\[[^\]]+\]:\s*problem:\s*native-metal:\s*newLibraryWithSource:[^\n]*(?:fatal error:|CIKernelMetalLib\.h)|"
+        r"gpu2-metal\[[^\]]+\]:\s*problem:\s*missing NBFunction\s+(?:returnType|arguments)\b)",
         re.IGNORECASE,
     )
     panic_re = re.compile(

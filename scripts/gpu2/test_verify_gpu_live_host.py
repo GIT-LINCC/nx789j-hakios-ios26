@@ -1323,8 +1323,44 @@ def test_wave24_g31_banner_sanitization_and_cikernel_gate() -> None:
     print("  [PASS] 19. Wave 24 G31-v58 banner + `g28-v58invalid` sanitization + CIKernelMetalLib.h FAIL gate PASS")
 
 
+def test_wave25_g32_banner_and_nbfunction_reflection_gate() -> None:
+    """Wave 25: validate `G32-v58` / `g32-v58` banner preference and fail closed on
+    `missing NBFunction returnType` / `missing NBFunction arguments` (SBRendererService SIGSEGV guard)."""
+    b_g32 = vgl.parse_metal_banner(
+        "[installed-bundle] G11-v24+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58\n"
+        "[installed-bundle] adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g28-v58\n"
+        "[installed-bundle] adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g32-v58\n"
+        f"[installed-bundle] {vgl.DEFAULT_EXPECTED_RUNTIME_ID}\n"
+    )
+    assert b_g32["adrenometal_rev"] == "adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g32-v58", b_g32
+    assert "G32-v58" in b_g32["wave_tags"]
+
+    # 20b. Exact live v58-wave25 SBRendererService[267] missing NBFunction reflection lines MUST FAIL
+    snap_nb_fail = vgl._make_snapshot_bundle(wave_tag="G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58")
+    snap_nb_fail["log"] += (
+        "\ngpu2-metal[SBRendererService 267]: problem: missing NBFunction returnType (answered nil)\n"
+        "gpu2-metal[SBRendererService 267]: problem: missing NBFunction arguments (answered nil)\n"
+    )
+    r_nb = vgl.verify_gpu_live(
+        stats_text=snap_nb_fail["stats"], prime_text=snap_nb_fail["prime"],
+        log_text=snap_nb_fail["log"], ps_text=snap_nb_fail["ps"],
+    )
+    assert r_nb["verdict"] == "FAIL", f"Expected FAIL on missing NBFunction returnType/arguments: {r_nb}"
+    assert r_nb["parsed"]["faults"]["plugin_fatal_count"] >= 2, r_nb["parsed"]["faults"]
+
+    # 20c. Clean G32-v58 snapshot -> 0-warn PASS
+    snap_ok = vgl._make_snapshot_bundle(wave_tag="G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58")
+    r_ok = vgl.verify_gpu_live(
+        stats_text=snap_ok["stats"], prime_text=snap_ok["prime"],
+        log_text=snap_ok["log"], ps_text=snap_ok["ps"],
+    )
+    assert r_ok["verdict"] == "PASS" and r_ok["warnings"] == [], r_ok
+    assert "G32-v58" in r_ok["parsed"]["banner"]["wave_tags"]
+    print("  [PASS] 20. Wave 25 G32-v58 banner + missing NBFunction returnType/arguments FAIL gate PASS")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-24) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-25) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -1344,6 +1380,7 @@ def main() -> int:
     test_wave22_live_com7_zero_warn_and_v58_w21_replay()
     test_wave23_prewakes_elevated_warn_and_g30_banner()
     test_wave24_g31_banner_sanitization_and_cikernel_gate()
+    test_wave25_g32_banner_and_nbfunction_reflection_gate()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 

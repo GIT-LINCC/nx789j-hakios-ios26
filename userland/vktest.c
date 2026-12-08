@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* NX789J / SM8750 / Adreno 830 Vulkan/Turnip early-boot smoke verifier (Wave 24).
+/* NX789J / SM8750 / Adreno 830 Vulkan/Turnip early-boot smoke verifier (Wave 24 + Wave 25).
  *
  * Replaces the legacy prebuilt `vktest` (which unconditionally called `sleep(5)` at `_main+0x80`
  * and spammed 55 lines including 8 ASCII triangle rows on COM6) with:
@@ -14,7 +14,9 @@
  *      automatically dumping full per-part diagnostics on ANY failure or `-v`/`VKTEST_VERBOSE=1`.
  *   3. Full 5-part hardware verification parity (Part 1 instance/device/queue, Part 2 buffer
  *      fill+update, Part 3 64x64 RGBA8 clear+copy, Part 4 compute shader, Part 5 graphics render
- *      pass triangle + optional `/usr/libexec/mtltest` handoff).
+ *      pass triangle with explicit `0 -> VK_SUBPASS_EXTERNAL` COLOR_ATTACHMENT_WRITE -> TRANSFER_READ
+ *      `VkSubpassDependency` so Adreno 830 Turnip sysmem flushes CCU color cache before
+ *      `vkCmdCopyImageToBuffer`, plus optional `/usr/libexec/mtltest` handoff).
  */
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE 1
@@ -971,6 +973,16 @@ int main(int argc, char **argv) {
         subp.colorAttachmentCount = 1u;
         subp.pColorAttachments = &aref;
 
+        VkSubpassDependency dep;
+        memset(&dep, 0, sizeof(dep));
+        dep.srcSubpass = 0u;
+        dep.dstSubpass = VK_SUBPASS_EXTERNAL;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        dep.dependencyFlags = 0u;
+
         VkRenderPassCreateInfo rpci;
         memset(&rpci, 0, sizeof(rpci));
         rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -978,6 +990,8 @@ int main(int argc, char **argv) {
         rpci.pAttachments = &att;
         rpci.subpassCount = 1u;
         rpci.pSubpasses = &subp;
+        rpci.dependencyCount = 1u;
+        rpci.pDependencies = &dep;
         if (!check_vk("part 5: vkCreateRenderPass", vkCreateRenderPass(dev, &rpci, NULL, &rp))) goto cleanup;
 
         VkFramebufferCreateInfo fbci;
