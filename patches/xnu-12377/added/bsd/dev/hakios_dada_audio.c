@@ -941,6 +941,21 @@ hakios_dada_amp_watcher_should_wait_depop(bool amps_on, bool feeder_up,
 	return amps_on && feeder_up && !depop_silent && depop_wait_ticks < 8u;
 }
 
+/*
+ * Wave-18 parked feeder wake cadence (FP_ARITH=0):
+ *   - Bright screen on local Speaker/Receiver: 1000 ms (1 Hz).
+ *   - Screen OFF or external BT/USB-C audio route (local AW88261 idle): 5000 ms (0.2 Hz,
+ *     -80% idle wakes); any playback write, mic open, or route change calls feeder_kick()
+ *     for immediate <1 ms event-driven wakeup.
+ */
+uint32_t hakios_dada_feeder_park_wait_ms(bool panel_off, bool local_amp_allowed);
+
+uint32_t
+hakios_dada_feeder_park_wait_ms(bool panel_off, bool local_amp_allowed)
+{
+	return (panel_off || !local_amp_allowed) ? 5000u : 1000u;
+}
+
 struct hakios_dada_adv_snapshot {
 	uint32_t route;
 	uint32_t rchg;
@@ -2108,18 +2123,7 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 			extra = ex_now;
 			muted = mut_now;
 			vol_updated = true;
-			/* Wave-15 zero-pop external-route handoff: wait for 10 ms de-pop fade-out before cutting AW88261 */
-		if (!rp.local_amp_allowed && hakios_dada_amp_watcher_should_wait_depop(amps_on,
-		    __atomic_load_n(&feeder_running, __ATOMIC_ACQUIRE) != 0u,
-		    __atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE) != 0u,
-		    depop_wait_ticks)) {
-			depop_wait_ticks++;
-			delay_for_interval(AMP_WATCH_ACTIVE_MS, NSEC_PER_MSEC);
-			continue;
-		}
-		depop_wait_ticks = 0;
-
-		eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
+			eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
 			say("sound: iOS volume update: %s%u.%03u dB below cap (eff %u.%03u dB under Android route=%u vmode=%u)\n",
 			    muted ? "muted; " : "", extra / 8, extra % 8 * 125, eff_below / 8,
 			    eff_below % 8 * 125, cur_route, vmode);
@@ -2153,18 +2157,7 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 				feeder_kick();
 				failed_route_key = 0xffffffffu;
 				applied_below = 0xffffffffu;
-				/* Wave-15 zero-pop external-route handoff: wait for 10 ms de-pop fade-out before cutting AW88261 */
-		if (!rp.local_amp_allowed && hakios_dada_amp_watcher_should_wait_depop(amps_on,
-		    __atomic_load_n(&feeder_running, __ATOMIC_ACQUIRE) != 0u,
-		    __atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE) != 0u,
-		    depop_wait_ticks)) {
-			depop_wait_ticks++;
-			delay_for_interval(AMP_WATCH_ACTIVE_MS, NSEC_PER_MSEC);
-			continue;
-		}
-		depop_wait_ticks = 0;
-
-		eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
+				eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
 				if (!rp.local_amp_allowed || muted) {
 					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
 				} else {
@@ -2349,8 +2342,13 @@ feeder(void)
 				while (feeder_can_park_now(silent_periods, mach_absolute_time(), park_quiet_ticks)) {
 					uint32_t pk = __atomic_load_n(&feeder_kick_gen, __ATOMIC_ACQUIRE);
 					uint32_t pd = __atomic_load_n(&done_count, __ATOMIC_ACQUIRE);
+					bool p_off = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+					struct hakios_dada_route_plan park_rp;
 
-					wait_done_or_kick(pd, pk, 1000u);
+					hakios_dada_audio_plan_route(__atomic_load_n(&audio_route, __ATOMIC_ACQUIRE),
+					    __atomic_load_n(&voice_mode, __ATOMIC_ACQUIRE), &park_rp);
+					wait_done_or_kick(pd, pk,
+					    hakios_dada_feeder_park_wait_ms(p_off, park_rp.local_amp_allowed));
 				}
 				__atomic_store_n(&feeder_parked, 0u, __ATOMIC_RELEASE);
 				silent_periods = 0u;

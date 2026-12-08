@@ -222,6 +222,19 @@ def test_static_redlines():
     assert "hakios_btsk_rx_slot_cap(" in btsk_code
     assert "__atomic_load_n(&btsk_rx_pp" in btsk_code
     assert "__atomic_load_n(&btsk_rxring" in btsk_code
+    assert "btsk_kick_inflight" in btsk_code and "btsk_drain_kicks_bounded" in btsk_code
+    assert "btsk_conn_gen" in btsk_code
+
+    # Wave 18: BT console quiet + atomic kctl_up inside g_h4_lock + detached standby backoff
+    assert "if (logged++ < 4u)" in code_only, "bt: s3 local CC log must be capped at 4 lines"
+    kconn_fn = strip_c_comments(extract_func(BT_C, "static errno_t\nbt_kctl_connect("))
+    idx_h4_lock = kconn_fn.index("lck_mtx_lock(&g_h4_lock);")
+    idx_kctl_up = kconn_fn.index("__atomic_store_n(&g_bt_kctl_up, 1u")
+    idx_h4_unlock = kconn_fn.index("lck_mtx_unlock(&g_h4_lock);")
+    assert idx_h4_lock < idx_kctl_up < idx_h4_unlock, "g_bt_kctl_up=1 must be updated inside g_h4_lock!"
+    kdisc_fn = strip_c_comments(extract_func(BT_C, "static errno_t\nbt_kctl_disconnect("))
+    assert "__atomic_store_n(&g_bt_last_io_at, 0ULL" in kdisc_fn
+    assert "bt_pump_sleep_us_w18(" in code_only
 
     # 13. BlueTool userland shim enforces Broadcom manufacturer=15, nested-dict scan overrides
     #     (verified against iOS 26 23G90 bluetoothd DebugPrefs::getBool @ 0x10005ee00), cfprefsd
@@ -393,6 +406,7 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static inline uint32_t\nbt_pump_dark_leeway_us("),
         extract_func(BT_C, "static inline uint32_t\nbt_pump_voice_cap_us("),
         extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w14("),
+        extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w18("),
         extract_func(BLUETOOL_C, "static bool\nbluetool_plist_needs_upgrade("),
         BLUETOOL_C[BLUETOOL_C.index("enum bt_wait_action {"):BLUETOOL_C.index("static bool\nensure_kernel_bt_ready(")],
         extract_func(BLUETOOL_C, "static void\nbluetool_bt_audio_route_commit("),
@@ -1476,6 +1490,18 @@ int main(void) {
         assert(bt_pump_sleep_us_w14(25000u, 0u, false, false, false, false, false, false) == 100000u);
         assert(bt_pump_sleep_us_w14(100000u, 0u, false, false, true, false, false, false) == 250000u);
         printf("[PASS] Wave-14 bt_pump_sleep_us_w14 bright-idle 50ms / detached 100-250ms / HFP<=4ms verified\n");
+
+        /* 11b. Wave-18 H4BC detached standby backoff: 500 ms bright (2 Hz) / 2000 ms dark (0.5 Hz) */
+        assert(bt_pump_sleep_us_w18(100000u, 0u, false, false, false, false, false, false) == 500000u);
+        assert(bt_pump_sleep_us_w18(250000u, 0u, false, false, true,  false, false, false) == 2000000u);
+        /* Attached / active-link / scan / recent-IO / pulled-bytes stay unchanged; HFP voice <= 4 ms */
+        assert(bt_pump_sleep_us_w18(50000u,  0u, false, true,  false, false, false, false) == 50000u);
+        assert(bt_pump_sleep_us_w18(100000u, 4u, false, false, true,  false, false, false) == 100000u);
+        assert(bt_pump_sleep_us_w18(100000u, 0u, true,  false, true,  false, false, false) == 100000u);
+        assert(bt_pump_sleep_us_w18(100000u, 0u, false, false, true,  true,  false, false) == 100000u);
+        assert(bt_pump_sleep_us_w18(100000u, 0u, false, false, true,  false, true,  false) == 100000u);
+        assert(bt_pump_sleep_us_w18(200000u, 0u, false, false, true,  true,  false, true)  == 4000u);
+        printf("[PASS] Wave-18 bt_pump_sleep_us_w18 H4BC detached 500ms/2000ms standby & active invariants verified\n");
     }
 
     /* 17. Wave-16: BT 5.4 LE Enh Conn v2 (0x29), dual-SCO codec isolation, Legacy SCO CVSD clear,
@@ -3077,6 +3103,7 @@ extern errno_t kern_channel_reclaim(kern_channel_ring_t);
 extern errno_t kern_pbufpool_alloc_nosleep(kern_pbufpool_t, uint32_t, kern_packet_t *);
 extern void kern_pbufpool_free(kern_pbufpool_t, kern_packet_t);
 extern void kern_channel_notify(kern_channel_ring_t, uint32_t);
+extern void *kern_channel_get_context(const kern_channel_t);
 extern errno_t kern_nexus_register_domain_provider(uint32_t, const uint8_t *, struct kern_nexus_domain_provider_init *, size_t, uuid_t *);
 extern errno_t kern_nexus_controller_create(nexus_controller_t *);
 extern errno_t kern_nexus_attr_create(nexus_attr_t *);
@@ -3160,6 +3187,10 @@ void kern_pbufpool_free(kern_pbufpool_t pp, kern_packet_t ph) {
     (void)pp; ((struct mock_pkt *)(uintptr_t)ph)->in_use = false;
 }
 void kern_channel_notify(kern_channel_ring_t r, uint32_t f) { (void)r; (void)f; g_notify_cnt++; }
+struct mock_chan { void *ctx; };
+void *kern_channel_get_context(const kern_channel_t ch) {
+    return ch != NULL ? ((const struct mock_chan *)ch)->ctx : NULL;
+}
 errno_t kern_nexus_register_domain_provider(uint32_t t, const uint8_t *n, struct kern_nexus_domain_provider_init *i, size_t sz, uuid_t *u) {
     (void)t; (void)n; (void)i; (void)sz; memset(*u, 0x11, 16); return 0;
 }
@@ -3215,7 +3246,32 @@ int main(void) {
     assert(g_prov.nxpi_sync_rx(NULL, NULL, &g_dummy_ring, 0) == 0);
     assert(g_attached_cnt == 0u && g_rx_src_pos == 0u);
 
-    printf("[PASS] Suite 4 hakios_dada_btsk.c Skywalk 2060B full-frame + atomic disconnect safety (ASan+UBSan clean)\n");
+    /* 6. Wave 18 H4BC rapid OFF<->ON overlap guard: stale ch1 disconnect must NOT tear down live ch2 */
+    struct mock_chan ch1 = {0}, ch2 = {0};
+    void *rctx = NULL;
+    assert(g_prov.nxpi_pre_connect(NULL, NULL, NULL, 0, &ch1, &ch1.ctx) == 0);
+    assert(g_prov.nxpi_ring_init(NULL, NULL, &ch1, &g_dummy_ring, 0, &rctx) == 0);
+    assert(g_prov.nxpi_connected(NULL, NULL, &ch1) == 0);
+    /* New channel ch2 connects before stale ch1 finishes disconnecting */
+    assert(g_prov.nxpi_pre_connect(NULL, NULL, NULL, 0, &ch2, &ch2.ctx) == 0);
+    assert(g_prov.nxpi_connected(NULL, NULL, &ch2) == 0);
+    g_prov.nxpi_pre_disconnect(NULL, NULL, &ch1);
+    g_prov.nxpi_disconnected(NULL, NULL, &ch1);
+    /* Live ch2 MUST remain up & deliver kicks and RX frames cleanly */
+    uint32_t before_k = g_notify_cnt;
+    hakios_btsk_kick();
+    assert(g_notify_cnt == before_k + 1u);
+    g_rx_src_len = 64u; g_rx_src_pos = 0; g_attached_cnt = 0;
+    assert(g_prov.nxpi_sync_rx(NULL, NULL, &g_dummy_ring, 0) == 0);
+    assert(g_attached_cnt == 1u && g_attached[0]->len == 64u);
+    g_attached[0]->in_use = false;
+    g_prov.nxpi_pre_disconnect(NULL, NULL, &ch2);
+    g_prov.nxpi_ring_fini(NULL, NULL, &g_dummy_ring);
+    g_prov.nxpi_disconnected(NULL, NULL, &ch2);
+    hakios_btsk_kick();
+    assert(g_notify_cnt == before_k + 1u);
+
+    printf("[PASS] Suite 4 hakios_dada_btsk.c Skywalk 2060B full-frame + atomic disconnect + Wave-18 overlap safety (ASan+UBSan clean)\n");
     return 0;
 }
 '''

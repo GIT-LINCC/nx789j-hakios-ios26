@@ -2355,9 +2355,21 @@ main(void)
 		assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st, &z_ht, &z_sd) == 0);
 		assert(redwood_audio_test_get_route() == 0u);
 
+		/* Wave-18 H4BC BT switch OFF (srv=1 but acl=0 sco=0 a2dp=0): exits BT_A2DP IMMEDIATELY (0-tick) */
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=0 iso=0 a2dp=1 a2dp_codec=2 hfp_codec=0 hint=2 acl_tx=4 sco_tx=3 a2dp_tx=2");
+		__atomic_add_fetch(&g_clock, 3000000ULL, __ATOMIC_RELAXED);
+		assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st, &z_ht, &z_sd) == 0);
+		assert(redwood_audio_test_get_route() == 2u);
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=0 sco=0 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=0 hint=0 acl_tx=4 sco_tx=3 a2dp_tx=2");
+		__atomic_add_fetch(&g_clock, 3000000ULL, __ATOMIC_RELAXED);
+		assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st, &z_ht, &z_sd) == 0);
+		assert(redwood_audio_test_get_route() == 0u);
+
 		g_mock_bt_audio_link[0] = '\0';
 		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
-		printf("  [PASS] Wave-6 HAL background BT 3-tick exit debounce & srv=0 immediate recovery verified\n");
+		printf("  [PASS] Wave-6/18 HAL background BT 3-tick exit debounce, srv=0 & H4BC acl=0 immediate recovery verified\n");
 	}
 
 	/* 7. Audit regression lock: LATENCY_MIC_STR_NORMAL == 480u (50 ms normal A/V sync),
@@ -2862,6 +2874,7 @@ extern errno_t kern_channel_reclaim(kern_channel_ring_t);
 extern errno_t kern_pbufpool_alloc_nosleep(kern_pbufpool_t, uint32_t, kern_packet_t *);
 extern void kern_pbufpool_free(kern_pbufpool_t, kern_packet_t);
 extern void kern_channel_notify(kern_channel_ring_t, uint32_t);
+extern void *kern_channel_get_context(const kern_channel_t);
 extern errno_t kern_nexus_register_domain_provider(uint32_t, const uint8_t *, struct kern_nexus_domain_provider_init *, size_t, uuid_t *);
 extern errno_t kern_nexus_controller_create(nexus_controller_t *);
 extern errno_t kern_nexus_attr_create(nexus_attr_t *);
@@ -2888,6 +2901,8 @@ extern uint32_t hakios_btsk_rx_slot_cap(uint64_t bufsz);
 struct mock_pkt { uint8_t data[2064]; uint16_t off, len; bool in_use; };
 static struct kern_nexus_provider_init g_prov;
 static int g_pool_obj = 1, g_tx_ring_obj = 2, g_rx_ring_obj = 3;
+static volatile uint32_t g_rx_ring_live = 0u;
+struct mock_chan { void *ctx; };
 static pthread_mutex_t g_pool_mtx = PTHREAD_MUTEX_INITIALIZER;
 static struct mock_pkt g_rx_pool[8];
 static struct mock_pkt g_tx_pkts[4];
@@ -2970,7 +2985,11 @@ void kern_pbufpool_free(kern_pbufpool_t pp, kern_packet_t ph) {
 void kern_channel_notify(kern_channel_ring_t r, uint32_t fl) {
 	(void)fl;
 	assert(r == &g_rx_ring_obj);
+	assert(__atomic_load_n(&g_rx_ring_live, __ATOMIC_ACQUIRE) == 1u);
 	__atomic_fetch_add(&g_kicks, 1u, __ATOMIC_RELAXED);
+}
+void *kern_channel_get_context(const kern_channel_t ch) {
+	return ch != NULL ? ((const struct mock_chan *)ch)->ctx : NULL;
 }
 errno_t kern_nexus_register_domain_provider(uint32_t t, const uint8_t *n, struct kern_nexus_domain_provider_init *i, size_t s, uuid_t *u) {
 	(void)t; (void)n; (void)i; (void)s; memset(*u, 0x11, 16); return 0;
@@ -2990,16 +3009,19 @@ void kern_nexus_attr_destroy(nexus_attr_t a) { (void)a; }
 
 static void *btsk_t0_lifecycle(void *arg) {
 	(void)arg;
-	void *ctx = NULL, *rctx = NULL;
+	void *rctx = NULL;
 	for (uint32_t i = 0; i < 5000u; i++) {
-		assert(g_prov.nxpi_pre_connect(NULL, NULL, &g_pool_obj, 0, NULL, &ctx) == 0);
-		assert(g_prov.nxpi_ring_init(NULL, &g_pool_obj, NULL, &g_tx_ring_obj, 1, &rctx) == 0);
-		assert(g_prov.nxpi_ring_init(NULL, &g_pool_obj, NULL, &g_rx_ring_obj, 0, &rctx) == 0);
-		assert(g_prov.nxpi_connected(NULL, &g_pool_obj, NULL) == 0);
+		struct mock_chan ch = {0};
+		assert(g_prov.nxpi_pre_connect(NULL, NULL, &g_pool_obj, 0, &ch, &ch.ctx) == 0);
+		assert(g_prov.nxpi_ring_init(NULL, &g_pool_obj, &ch, &g_tx_ring_obj, 1, &rctx) == 0);
+		__atomic_store_n(&g_rx_ring_live, 1u, __ATOMIC_RELEASE);
+		assert(g_prov.nxpi_ring_init(NULL, &g_pool_obj, &ch, &g_rx_ring_obj, 0, &rctx) == 0);
+		assert(g_prov.nxpi_connected(NULL, &g_pool_obj, &ch) == 0);
 		if ((i & 7u) == 0u) sched_yield();
-		g_prov.nxpi_pre_disconnect(NULL, &g_pool_obj, NULL);
-		g_prov.nxpi_disconnected(NULL, &g_pool_obj, NULL);
+		g_prov.nxpi_pre_disconnect(NULL, &g_pool_obj, &ch);
+		g_prov.nxpi_disconnected(NULL, &g_pool_obj, &ch);
 		g_prov.nxpi_ring_fini(NULL, &g_pool_obj, &g_rx_ring_obj);
+		__atomic_store_n(&g_rx_ring_live, 0u, __ATOMIC_RELEASE);
 		g_prov.nxpi_ring_fini(NULL, &g_pool_obj, &g_tx_ring_obj);
 		__atomic_fetch_add(&g_lifecycle, 1u, __ATOMIC_RELAXED);
 	}

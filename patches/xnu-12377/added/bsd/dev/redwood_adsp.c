@@ -315,7 +315,6 @@ static void
 put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 {
 	need(b);
-	printf("adsp: %u: about to write %s %s at %#x: %#x\n", step, b->name, name, b->phys + offset, value);
 	snprintf(last_write, sizeof(last_write), "step %u wrote %#x to %s %s at %#x", step, value, b->name, name, b->phys + offset);
 	wr(b->base + offset, value);
 }
@@ -720,7 +719,7 @@ doorbells(void)
 		wr(ipcc.base + IPCC_CLEAR, who);
 		doorbell.glink += (who & 0xffff) == IPCC_GLINK;
 		doorbell.smp2p += (who & 0xffff) == IPCC_SMP2P;
-		if (doorbell.said < 24) {
+		if (doorbell.said < 2) {
 			uint64_t now = now_us() - doorbell.since;
 
 			doorbell.said++;
@@ -824,7 +823,6 @@ mailbox_send(const char *text)
 		goto out;
 	}
 	strlcpy((char *)words, text, sizeof(words));
-	printf("adsp: %u: about to tell the always-on processor \"%s\"\n", step, text);
 	snprintf(last_write, sizeof(last_write), "step %u sent the always-on processor a message", step);
 	if (rd(aoss.base + our_box) != 0) {
 		printf("adsp: %u: our mailbox still holds a message of %u bytes: not sent\n", step, rd(aoss.base + our_box));
@@ -841,7 +839,6 @@ mailbox_send(const char *text)
 		wr(aoss.base + our_box, 0);
 		goto out;
 	}
-	printf("adsp: %u: the always-on processor has taken it\n", step);
 	sent = true;
 out:
 	if (!leaving) {
@@ -969,13 +966,13 @@ rail_position(const char *name, uint32_t level, uint32_t *address)
 				}
 				at += snprintf(levels + at, sizeof(levels) - (size_t)at, " %u", value);
 			}
-			printf("adsp: %u: RPMh has %s\n", step, levels);
 			for (unsigned l = 0; l < entry[i].length / 2u && l < 16; l++) {
 				if ((uint32_t)(data[2 * l] | data[2 * l + 1] << 8) >= level) {
 					*address = entry[i].address;
 					return (int)l;
 				}
 			}
+			printf("adsp: %u: RPMh has %s (no match for %u)\n", step, levels, level);
 			return -1;
 		}
 	}
@@ -1013,8 +1010,6 @@ rails(uint32_t level)
 		    rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS), rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL));
 		return false;
 	}
-	printf("adsp: %u: about to ask RPMh, through TCS %u, for lcx.lvl (%#x) = %u and lmx.lvl (%#x) = %u (level %u%s)\n", step,
-	    RPMH_TCS, addresses[0], values[0], addresses[1], values[1], level, level == 0 ? ": given back" : "");
 	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for the audio DSP's rails at level %u", step, level);
 	hold();
 	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
@@ -1037,9 +1032,11 @@ rails(uint32_t level)
 		}
 		sleep_us(50);
 	}
-	printf("adsp: %u: RPMh %s after %llu us; the commands' status %#x %#x, the TCS's %#x\n", step, done ? "HAS DONE IT" :
-	    "HAS NOT SAID DONE", now_us() - began, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(0) + 12),
-	    rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(1) + 12), rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS));
+	if (!done) {
+		printf("adsp: %u: RPMh HAS NOT SAID DONE after %llu us; the commands' status %#x %#x, the TCS's %#x\n", step,
+		    now_us() - began, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(0) + 12),
+		    rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(1) + 12), rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS));
+	}
 	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
 	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 0);
@@ -1728,7 +1725,9 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 		    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 		session = x6;
 		if (x0 != SCM_INTERRUPTED) {
-			printf("adsp: %u: TrustZone returns %d (x0 %#llx), answer %#llx\n", step, (int32_t)x0, x0, x1);
+			if ((int32_t)x0 != 0) {
+				printf("adsp: %u: TrustZone returns %d (x0 %#llx), answer %#llx\n", step, (int32_t)x0, x0, x1);
+			}
 			*answer = x1;
 			return (int32_t)x0;
 		}
@@ -2441,12 +2440,12 @@ step_start(void)
 	}
 	printf("adsp: %u: the watch is over after %llu ms; its doorbells heard: GLINK %u, SMP2P %u\n", step,
 	    (now_us() - started) / 1000, doorbell.glink, doorbell.smp2p);
-	show_partition();
-	if (our_item != 0 && smem_peek(our_item, &words, sizeof(words))) {
-		show_words("our item (429) now", &words);
-	}
-	{
-		/* (what is at the bottom of our partition, entry by entry, as it is now) */
+	if (ready_at == 0 || (state & DSP_FATAL)) {
+		show_partition();
+		if (our_item != 0 && smem_peek(our_item, &words, sizeof(words))) {
+			show_words("our item (429) now", &words);
+		}
+		/* (what is at the bottom of our partition, entry by entry, on bring-up failure) */
 		uint32_t cacheline = 0, size = 0, partition = smem_partition(SMEM_US, SMEM_ADSP, &cacheline, &size);
 		struct smem_partition header;
 		struct smem_entry entry;
@@ -3288,8 +3287,6 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			qrtr_servers[found].port = control->words[3];
 		}
 		lck_mtx_unlock(&qrtr_srv_lock);
-		printf("adsp: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
-		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
 		if (control->words[0] == 400u && redwood_sensors_service_event != NULL) {
 			redwood_sensors_service_event(true, control->words[2], control->words[3]);
 		}
@@ -3401,8 +3398,13 @@ qrtr_input(const uint8_t *data, uint32_t length)
 			return;
 		}
 	}
-	printf("adsp: qrtr: a datagram of %u bytes from node %u port %u to our port %u: nobody here listens there\n", header.size,
-	    header.from_node, header.from_port, header.to_port);
+	{
+		static uint32_t qrtr_unheard_said;
+		if (qrtr_unheard_said++ < 2u) {
+			printf("adsp: qrtr: a datagram of %u bytes from node %u port %u to our port %u: nobody here listens there\n", header.size,
+			    header.from_node, header.from_port, header.to_port);
+		}
+	}
 }
 
 /* ---- APR: the audio services' protocol, on the channel apr_audio_svc ------------------------------------- */
@@ -3483,7 +3485,7 @@ apr_input(const uint8_t *data, uint32_t length)
 			return;
 		}
 	}
-	if (apr_in <= 40) {
+	if (apr_in <= 2) {
 		uint32_t w[4] = { 0, 0, 0, 0 };
 
 		memcpy(w, data + header_length, payload < sizeof(w) ? payload : sizeof(w));
@@ -3536,7 +3538,7 @@ gpr_input(const uint8_t *data, uint32_t length)
 	}
 	payload = MIN(h[0] >> 8, length) - header_length;
 	gpr_in++;
-	if (gpr_in <= 40) {
+	if (gpr_in <= 2) {
 		uint32_t w[4] = { 0, 0, 0, 0 };
 
 		memcpy(w, data + header_length, MIN(payload, sizeof(w)));
@@ -4142,7 +4144,7 @@ battmgr_wait(uint32_t interval_ms)
 					sleep_ms(rem_ms);
 				}
 			}
-			if (wakes <= 12u || (wakes % 20u) == 0u) {
+			if (wakes <= 1u || (wakes % 60u) == 0u) {
 				tell("adsp: battmgr: DSP notice op=%#x id=%#x (notices=%u wakes=%u), sampling now\n",
 				    nop, nid, notices, wakes);
 			}
@@ -4212,7 +4214,7 @@ battmgr_input(const uint8_t *data, uint32_t length)
 		}
 		sup = battmgr.vendor_suppressed;
 		lck_mtx_unlock(&battmgr_lock);
-		if (n < 8u || (!do_wake && (sup == 1u || sup == 20u || (sup % 200u) == 0u))) {
+		if (n < 2u || (!do_wake && (sup == 1u || sup == 20u || (sup % 200u) == 0u))) {
 			tell("adsp: battmgr: < a notice, opcode %#x, %u bytes (%#x %#x %#x)%s\n",
 			    m.opcode, length, m.words[0], m.words[1], m.words[2],
 			    do_wake ? "" : " [vendor throttled]");
@@ -4222,9 +4224,10 @@ battmgr_input(const uint8_t *data, uint32_t length)
 	{
 		static unsigned said;
 
-		if (said++ < 40) {
+		if (said < 2u || m.words[2] != 0u) {
 			uint32_t w[10] = { 0 };
 
+			said++;
 			memcpy(w, data + 12, MIN(length - 12, sizeof(w)));
 			tell("adsp: battmgr: < answer: type %u opcode %#x, %u bytes: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n", m.type,
 			    m.opcode, length, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
@@ -5037,7 +5040,7 @@ step_link(void)
 	apr_in = apr_out = 0;
 	audio_up = false;
 	bzero(glink.others, sizeof(glink.others));
-	glink.trace = 60;
+	glink.trace = 0; /* Wave 18: suppress routine GLINK handshake/intent chatter; errors always print */
 	glink.up = true;
 	qrtr_hellos = qrtr_in = qrtr_out = qrtr_lookups = 0;
 	doorbell.since = began = now_us();
@@ -5235,7 +5238,9 @@ run_steps(void)
 			printf("adsp: step %u: FAILED; the steps after it are not attempted\n", step);
 			break;
 		}
-		printf("adsp: step %u: done\n", step);
+		if (step >= new_from) {
+			printf("adsp: step %u: done\n", step);
+		}
 		done = step;
 	}
 	step = done;

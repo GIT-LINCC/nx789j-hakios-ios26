@@ -2181,6 +2181,8 @@ def verify_serial_log(
     bt_daemon_crash_cnt = 0
     bt_daemon_pac_0x105_cnt = 0
     periph_bt_file_spam_lines = 0
+    adsp_lines = 0
+    bt_local_cc_lines = 0
 
     spk_configured = False
     spk_chip_id_seen = False
@@ -2272,6 +2274,11 @@ def verify_serial_log(
             if periph_bt_file_spam_lines <= 3:
                 timeline.append({"line": lineno, "track": "bt", "severity": "FAIL", "summary": _redact_mac(ln[:140])})
 
+        if low.startswith("adsp:"):
+            adsp_lines += 1
+        if "bt: s3 local cc for " in low:
+            bt_local_cc_lines += 1
+
         if "speaker:" in low:
             if "chip id 0x2013" in low or "aw88261" in low:
                 spk_chip_id_seen = True
@@ -2332,6 +2339,11 @@ def verify_serial_log(
         f"periph_bt_file_spam_lines={periph_bt_file_spam_lines}",
     )
     rec(
+        "serial_adsp_bt_compact_log",
+        adsp_lines <= 120 and bt_local_cc_lines <= 8,
+        f"adsp_lines={adsp_lines} (<=120) bt_local_cc_lines={bt_local_cc_lines} (<=8)",
+    )
+    rec(
         "serial_speaker_zero_hw_faults",
         spk_i2c_nack_cnt == 0 and spk_emergency_pd_cnt == 0 and spk_bus_busy_cnt == 0 and spk_rcv_reject_cnt == 0,
         f"i2c_nack={spk_i2c_nack_cnt} emerg_pd={spk_emergency_pd_cnt} bus_busy={spk_bus_busy_cnt} rcv_rej={spk_rcv_reject_cnt}",
@@ -2387,6 +2399,8 @@ def verify_serial_log(
             "bt_daemon_crashes": bt_daemon_crash_cnt,
             "bt_daemon_pac_0x105": bt_daemon_pac_0x105_cnt,
             "periph_bt_file_spam_lines": periph_bt_file_spam_lines,
+            "adsp_lines": adsp_lines,
+            "bt_local_cc_lines": bt_local_cc_lines,
             "spk_configured": spk_configured,
             "spk_rcv_prof": spk_rcv_prof_seen,
             "audio_ready_lines": audio_ready_lines,
@@ -2494,6 +2508,16 @@ def build_negative_serial_fixtures() -> dict[str, tuple[str, str, str]]:
             "clean-boot",
             base + "\nperiph-bt:   [ 1] image/gngbtfw20.mbn (163840 B)",
             "serial_periph_bt_compact_log",
+        ),
+        "neg_serial_adsp_console_spam": (
+            "clean-boot",
+            base + ("\nadsp: glink: > intent 1 0x1" * 130),
+            "serial_adsp_bt_compact_log",
+        ),
+        "neg_serial_bt_local_cc_spam": (
+            "clean-boot",
+            base + ("\nbt: s3 local CC for 0x2031 (plen=3 -> 7 B)" * 12),
+            "serial_adsp_bt_compact_log",
         ),
     }
 

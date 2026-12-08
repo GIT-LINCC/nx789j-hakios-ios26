@@ -4210,7 +4210,7 @@ bt_vsc_try_answer(const uint8_t *pkt, uint32_t len)
 		__atomic_add_fetch(&g_bt.s3_lpcore_vsc, 1u, __ATOMIC_RELAXED);
 	}
 	bt_h4_push_synthetic(ev, ev_len);
-	if (logged++ < 64u) {
+	if (logged++ < 4u) {
 		say("bt: s3 local CC for %#06x (plen=%u -> %u B)\n",
 		    (unsigned)op, (unsigned)pkt[3], ev_len);
 	}
@@ -5144,6 +5144,28 @@ bt_pump_sleep_us_w14(uint32_t v26_us, uint32_t pulled, bool recent_io, bool clie
 	return out;
 }
 
+/*
+ * Wave-18 H4BC detached standby backoff (layered atop Wave-14 without altering v26/w14 invariants):
+ *   - When bluetoothd is detached (BT switch OFF / H4BC stopStack completed) with ZERO active links,
+ *     ZERO scanning, ZERO recent I/O and ZERO pulled UART bytes, back off to 500 ms bright (2 Hz) /
+ *     2000 ms dark (0.5 Hz); bt_kctl_connect() / bt_dev_open() / TX still calls bt_pump_wake() for
+ *     <0.1 ms instant wakeup on BT toggle ON.
+ *   - Never alters attached, active-link, voice (HFP/ISO <= 4 ms), scan, or recent-I/O latency.
+ */
+static inline uint32_t
+bt_pump_sleep_us_w18(uint32_t w14_us, uint32_t pulled, bool recent_io, bool client_attached,
+    bool dark, bool has_active_link, bool scan_active, bool has_voice_link)
+{
+	if (has_voice_link) {
+		return bt_pump_voice_cap_us(w14_us, true);
+	}
+	if (client_attached || pulled != 0u || recent_io || has_active_link || scan_active) {
+		return w14_us;
+	}
+	uint32_t standby = dark ? 2000000u : 500000u;
+	return (w14_us < standby) ? standby : w14_us;
+}
+
 static volatile uint32_t g_bt_cdev_active;
 
 static void
@@ -5189,7 +5211,8 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 		if (pulled != 0) {
 			__atomic_store_n(&g_bt_last_io_at, mach_absolute_time(), __ATOMIC_RELEASE);
 		}
-		if (has_data) {
+		if (has_data && (__atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE) != 0 ||
+		    __atomic_load_n(&g_bt_cdev_active, __ATOMIC_ACQUIRE) != 0)) {
 			bt_stage3_notify_rx();
 		}
 
@@ -5205,6 +5228,8 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 		uint32_t sleep_us = bt_pump_sleep_us_v26(base_us, pulled, recent_io, client_attached,
 		    dark, has_active_link, dark_idle_ms);
 		sleep_us = bt_pump_sleep_us_w14(sleep_us, pulled, recent_io, client_attached,
+		    dark, has_active_link, scan_active, has_voice_link);
+		sleep_us = bt_pump_sleep_us_w18(sleep_us, pulled, recent_io, client_attached,
 		    dark, has_active_link, scan_active, has_voice_link);
 		if (sleep_us <= 1000u) {
 			bt_sleep_us(sleep_us);
@@ -5257,25 +5282,28 @@ bt_kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unit
 	lck_mtx_lock(&g_h4_lock);
 	g_bt_kctl_unit = sac->sc_unit;
 	bt_h4_ring_reset_locked();
-	lck_mtx_unlock(&g_h4_lock);
-	lck_mtx_unlock(&g_bt_lock);
-
-	*unitinfo = NULL;
 	__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bt.s3_scan_enabled, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bt.s3_scan_en_mode, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bt_kctl_up, 1u, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&g_h4_lock);
+	lck_mtx_unlock(&g_bt_lock);
+
+	*unitinfo = NULL;
 	__atomic_store_n(&g_bt_last_io_at, mach_absolute_time(), __ATOMIC_RELEASE);
 	bt_pump_wake();
 	uint32_t conns = __atomic_add_fetch(&g_bt.s3_kctl_conns, 1u, __ATOMIC_RELAXED);
-	say("bt: s3 bluetoothd connected to com.apple.uart.sk.bluetooth (unit %u, conn #%u)\n",
-	    sac->sc_unit, conns);
+	if (conns <= 8u) {
+		say("bt: s3 bluetoothd connected to com.apple.uart.sk.bluetooth (unit %u, conn #%u)\n",
+		    sac->sc_unit, conns);
+	}
 	return 0;
 }
 
 static errno_t
 bt_kctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo)
 {
+	static uint32_t disc_logged;
 	bool cleared = false;
 
 	lck_mtx_lock(&g_h4_lock);
@@ -5288,10 +5316,13 @@ bt_kctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *uni
 	lck_mtx_unlock(&g_h4_lock);
 	if (cleared) {
 		__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bt_last_io_at, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bt.s3_scan_enabled, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bt.s3_scan_en_mode, 0u, __ATOMIC_RELEASE);
 	}
-	say("bt: s3 bluetoothd disconnected from com.apple.uart.sk.bluetooth (unit %u)\n", unit);
+	if (disc_logged++ < 8u) {
+		say("bt: s3 bluetoothd disconnected from com.apple.uart.sk.bluetooth (unit %u)\n", unit);
+	}
 	return 0;
 }
 
@@ -5330,7 +5361,7 @@ bt_kctl_setopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void
 		memcpy(&g_bt_termios, data, sizeof(g_bt_termios));
 		g_bt_termios_set = true;
 	}
-	if (said++ < 16u) {
+	if (said++ < 2u) {
 		say("bt: s3 kctl setopt %#x (%zu B): ok\n", opt, len);
 	}
 	return 0;
@@ -5353,7 +5384,7 @@ bt_kctl_getopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void
 			memcpy(data, &t, sizeof(t));
 		}
 	}
-	if (said++ < 16u) {
+	if (said++ < 2u) {
 		say("bt: s3 kctl getopt %#x (%zu B)%s\n", opt, len != NULL ? *len : 0u,
 		    (opt & 0xffff) == 0x5412 ? " -> Skywalk nexus UUID" :
 		    (uopt == (uint32_t)BT_TIOCGETA ? " -> termios" : ""));
@@ -6002,10 +6033,16 @@ redwood_bt_get_audio_link(struct redwood_bt_audio_link *out)
 	now = mach_absolute_time();
 
 	lck_mtx_lock(&g_h4_lock);
-	out->acl_active_cnt = g_h4_rx_filter.acl_handle_cnt;
-	out->sco_active_cnt = g_h4_rx_filter.sco_handle_cnt;
-	out->iso_active_cnt = g_h4_rx_filter.iso_handle_cnt;
-	if (g_h4_rx_filter.sco_handle_cnt > 0) {
+#ifdef KERNEL
+	bool client_up = (__atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE) != 0 ||
+	    __atomic_load_n(&g_bt_cdev_active, __ATOMIC_ACQUIRE) != 0);
+#else
+	bool client_up = true;
+#endif
+	out->acl_active_cnt = client_up ? g_h4_rx_filter.acl_handle_cnt : 0u;
+	out->sco_active_cnt = client_up ? g_h4_rx_filter.sco_handle_cnt : 0u;
+	out->iso_active_cnt = client_up ? g_h4_rx_filter.iso_handle_cnt : 0u;
+	if (out->sco_active_cnt > 0) {
 		out->sco_handle = g_h4_rx_filter.sco_handles[0];
 		out->sco_air_mode = g_h4_rx_filter.sco_air_mode;
 		out->sco_link_type = g_h4_rx_filter.sco_link_type;
@@ -6014,7 +6051,7 @@ redwood_bt_get_audio_link(struct redwood_bt_audio_link *out)
 	    bt_handle_list_contains(g_h4_rx_filter.acl_handles,
 	        g_h4_rx_filter.acl_handle_cnt, REDWOOD_BT_MAX_ACL_HANDLES,
 	        g_h4_tx_state.a2dp_acl_handle);
-	a2dp_live = (out->serving != 0 && out->acl_active_cnt > 0 && a2dp_handle_alive &&
+	a2dp_live = (client_up && out->serving != 0 && out->acl_active_cnt > 0 && a2dp_handle_alive &&
 	    last_a2dp != 0 && now >= last_a2dp && (now - last_a2dp) <= a2dp_win_ticks);
 	out->a2dp_active = a2dp_live ? 1u : 0u;
 	out->a2dp_codec = a2dp_live ? g_h4_tx_state.a2dp_codec : REDWOOD_BT_A2DP_CODEC_NONE;

@@ -535,11 +535,19 @@ poll_bt_audio_link_locked(bool force)
 	}
 	buf[len < sizeof(buf) ? len : sizeof(buf) - 1u] = '\0';
 	uint32_t srv = parse_kv_u32_local(buf, "srv=");
+	uint32_t acl = parse_kv_u32_local(buf, "acl=");
 	uint32_t sco = parse_kv_u32_local(buf, "sco=");
 	uint32_t a2dp = parse_kv_u32_local(buf, "a2dp=");
 	bool raw_hfp = (srv != 0u && sco > 0u);
 	bool raw_a2dp = (srv != 0u && a2dp != 0u);
-	if (force || srv == 0u) {
+	/*
+	 * Wave 18: When H4BC bluetoothd stops stack (BT OFF) or all BT ACL/SCO/A2DP links drop
+	 * to 0, recover local speaker/receiver immediately (0-tick) without 300 ms debounce lag.
+	 * Keep the 3-tick (~300 ms) anti-pop debounce when ACL remains connected (acl > 0) during
+	 * brief track-change / codec-reconfig A2DP/SCO silences.
+	 */
+	bool link_gone = (srv == 0u) || (acl == 0u && sco == 0u && a2dp == 0u);
+	if (force || link_gone) {
 		bt_hfp_active_cached = raw_hfp;
 		bt_a2dp_active_cached = raw_a2dp;
 		bt_hfp_drop_cnt = 0u;

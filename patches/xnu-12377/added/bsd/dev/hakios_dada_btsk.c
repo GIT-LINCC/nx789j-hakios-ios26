@@ -34,9 +34,40 @@ static kern_pbufpool_t btsk_rx_pp;
 static kern_channel_ring_t btsk_txring, btsk_rxring;
 static uint64_t btsk_bufsz;
 static volatile int btsk_up;
+static volatile uint32_t btsk_kick_inflight;
+static volatile uint64_t btsk_conn_gen;
 static uint32_t btsk_said;
 
-#define SAY(...) do { if (btsk_said++ < 40) printf("btsk: " __VA_ARGS__); } while (0)
+#define SAY(...) do { if (btsk_said++ < 12) printf("btsk: " __VA_ARGS__); } while (0)
+
+static inline void
+btsk_cpu_relax(void)
+{
+#if defined(__aarch64__) || defined(__arm64__)
+	__asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+	__asm__ volatile("pause" ::: "memory");
+#else
+	__asm__ volatile("" ::: "memory");
+#endif
+}
+
+/*
+ * Wave 18: Dekker-ordered drain barrier between hakios_btsk_kick() and
+ * btsk_pre_disconnect() / btsk_ring_fini(), eliminating UAF on rapid H4BC OFF<->ON
+ * toggles where a concurrent RX thread could call kern_channel_notify() on a ring
+ * being torn down by Skywalk.
+ */
+static void
+btsk_drain_kicks_bounded(void)
+{
+	for (uint32_t spin = 0; spin < 100000u; spin++) {
+		if (__atomic_load_n(&btsk_kick_inflight, __ATOMIC_ACQUIRE) == 0u) {
+			break;
+		}
+		btsk_cpu_relax();
+	}
+}
 
 uint32_t
 hakios_btsk_rx_slot_cap(uint64_t bufsz)
@@ -66,9 +97,12 @@ btsk_pre_connect(kern_nexus_provider_t nxprov __unused, proc_t p __unused, kern_
 	errno_t error = kern_nexus_get_pbufpool(nexus, &tx_pp, &rx_pp);
 
 	if (error == 0) {
+		uint64_t gen = __atomic_add_fetch(&btsk_conn_gen, 1u, __ATOMIC_ACQ_REL);
 		__atomic_store_n(&btsk_rx_pp, rx_pp, __ATOMIC_RELEASE);
+		*ch_ctx = (void *)(uintptr_t)gen;
+	} else {
+		*ch_ctx = NULL;
 	}
-	*ch_ctx = NULL;
 	SAY("bluetoothd opens a channel (port %u): pools %d\n", port, error);
 	return error;
 }
@@ -76,22 +110,32 @@ btsk_pre_connect(kern_nexus_provider_t nxprov __unused, proc_t p __unused, kern_
 static errno_t
 btsk_connected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused)
 {
-	__atomic_store_n(&btsk_up, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&btsk_up, 1, __ATOMIC_SEQ_CST);
 	SAY("the channel is connected: the H4 stream runs through it\n");
 	return 0;
 }
 
 static void
-btsk_pre_disconnect(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused)
+btsk_pre_disconnect(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel)
 {
-	__atomic_store_n(&btsk_up, 0, __ATOMIC_RELEASE);
+	uint64_t gen = channel != NULL ? (uint64_t)(uintptr_t)kern_channel_get_context(channel) : 0u;
+
+	if (gen == 0u || gen == __atomic_load_n(&btsk_conn_gen, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&btsk_up, 0, __ATOMIC_SEQ_CST);
+		btsk_drain_kicks_bounded();
+	}
 }
 
 static void
-btsk_disconnected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused)
+btsk_disconnected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel)
 {
-	__atomic_store_n(&btsk_up, 0, __ATOMIC_RELEASE);
-	__atomic_store_n(&btsk_rx_pp, NULL, __ATOMIC_RELEASE);
+	uint64_t gen = channel != NULL ? (uint64_t)(uintptr_t)kern_channel_get_context(channel) : 0u;
+
+	if (gen == 0u || gen == __atomic_load_n(&btsk_conn_gen, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&btsk_up, 0, __ATOMIC_SEQ_CST);
+		btsk_drain_kicks_bounded();
+		__atomic_store_n(&btsk_rx_pp, NULL, __ATOMIC_RELEASE);
+	}
 	SAY("the channel is closed\n");
 }
 
@@ -114,7 +158,8 @@ btsk_ring_fini(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unuse
 	if (ring == __atomic_load_n(&btsk_txring, __ATOMIC_ACQUIRE)) {
 		__atomic_store_n(&btsk_txring, NULL, __ATOMIC_RELEASE);
 	} else if (ring == __atomic_load_n(&btsk_rxring, __ATOMIC_ACQUIRE)) {
-		__atomic_store_n(&btsk_rxring, NULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&btsk_rxring, NULL, __ATOMIC_SEQ_CST);
+		btsk_drain_kicks_bounded();
 	}
 }
 
@@ -148,8 +193,9 @@ btsk_sync_tx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 		if (buf != NULL) {
 			uint8_t *base = kern_buflet_get_data_address(buf);
 			uint32_t len = kern_buflet_get_data_length(buf), off = kern_buflet_get_data_offset(buf);
+			uint64_t bufsz = btsk_bufsz;
 
-			if (base != NULL && len != 0) {
+			if (base != NULL && len != 0 && (bufsz == 0 || ((uint64_t)off + (uint64_t)len) <= bufsz)) {
 				if (use_redwood) {
 					redwood_bt_sk_put(base + off, len);
 				} else {
@@ -218,11 +264,18 @@ btsk_sync_rx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 void
 hakios_btsk_kick(void)
 {
-	kern_channel_ring_t ring = __atomic_load_n(&btsk_rxring, __ATOMIC_ACQUIRE);
-
-	if (__atomic_load_n(&btsk_up, __ATOMIC_ACQUIRE) && ring != NULL) {
-		kern_channel_notify(ring, 0);
+	if (!__atomic_load_n(&btsk_up, __ATOMIC_ACQUIRE)) {
+		return;
 	}
+	__atomic_add_fetch(&btsk_kick_inflight, 1u, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&btsk_up, __ATOMIC_SEQ_CST)) {
+		kern_channel_ring_t ring = __atomic_load_n(&btsk_rxring, __ATOMIC_ACQUIRE);
+
+		if (ring != NULL) {
+			kern_channel_notify(ring, 0);
+		}
+	}
+	__atomic_sub_fetch(&btsk_kick_inflight, 1u, __ATOMIC_RELEASE);
 }
 
 bool

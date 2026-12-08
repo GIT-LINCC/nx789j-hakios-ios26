@@ -80,6 +80,7 @@ extern bool hakios_dada_feeder_can_park(bool idle_en, bool panel_off, bool amps_
     uint64_t now_ticks, uint64_t last_activity_ticks, uint64_t min_quiet_ticks);
 extern uint32_t hakios_dada_amp_watcher_sleep_ms(bool amps_on, uint32_t vmode,
     bool route_pending, uint32_t depop_wait_ticks);
+extern uint32_t hakios_dada_feeder_park_wait_ms(bool panel_off, bool local_amp_allowed);
 extern uint32_t redwood_adsp_link_wait_us(unsigned idle_loops, bool dark, uint32_t sync_waiters, bool only_play_done);
 
 static void
@@ -266,7 +267,13 @@ test_feeder_and_amp_watcher_policies(void)
 	assert(hakios_dada_amp_watcher_sleep_ms(false, 0u, true,  0u) == 5u);
 	assert(hakios_dada_amp_watcher_sleep_ms(false, 0u, false, 1u) == 5u);
 
-	printf("[PASS] Feeder screen-off park 11-guard matrix & AW88261 watcher 200ms/5ms matrix verified\n");
+	/* Wave-18 parked feeder wake cadence: 1000 ms bright local vs 5000 ms dark or external BT/USB-C */
+	assert(hakios_dada_feeder_park_wait_ms(false, true)  == 1000u);
+	assert(hakios_dada_feeder_park_wait_ms(true,  true)  == 5000u);
+	assert(hakios_dada_feeder_park_wait_ms(false, false) == 5000u);
+	assert(hakios_dada_feeder_park_wait_ms(true,  false) == 5000u);
+
+	printf("[PASS] Feeder screen-off park 11-guard matrix, Wave-18 5s park cadence & AW88261 watcher 200ms/5ms verified\n");
 }
 
 static void
@@ -807,6 +814,14 @@ def check_pure_lf_and_invariants() -> None:
     park_fn_m = re.search(r"static void\nfeeder\(void\)\s*\{.*?\n\}", dau, flags=re.S)
     assert park_fn_m is not None, "feeder() not found"
     assert "OP_GRAPH_STOP" not in park_fn_m.group(0), "feeder() park MUST NOT send OP_GRAPH_STOP!"
+    assert "hakios_dada_feeder_park_wait_ms(" in park_fn_m.group(0)
+
+    # Wave-18: nx_amp_watcher_thread() must contain exactly ONE external-route depop gate (no volume swallow)
+    watch_m = re.search(r"static void\nnx_amp_watcher_thread\(.*?\n\}", dau, flags=re.S)
+    assert watch_m is not None, "nx_amp_watcher_thread() not found"
+    assert watch_m.group(0).count("!rp.local_amp_allowed && hakios_dada_amp_watcher_should_wait_depop(") == 1, (
+        "nx_amp_watcher_thread must have exactly one external-route depop wait gate"
+    )
 
     # Verify uiomove() is strictly OUTSIDE mring_lock in mic_dev_read()
     mread_m = re.search(r"mic_dev_read\(.*?\n\}", dau, flags=re.S)
@@ -816,7 +831,7 @@ def check_pure_lf_and_invariants() -> None:
     idx_uio = mread_body.index("uiomove(")
     assert idx_unlock < idx_uio, "uiomove() must occur strictly AFTER lck_spin_unlock(&mring_lock)!"
 
-    # 3. redwood_adsp.c: adaptive link_thread sleep, race-free wake, sync RPC waiters, only_play_done
+    # 3. redwood_adsp.c: adaptive link_thread sleep, race-free wake, sync RPC waiters, only_play_done, Wave-18 log quiet
     for tok in (
         "redwood_adsp_link_wait_us(",
         "adsp_link_sleep_us(",
@@ -825,8 +840,17 @@ def check_pure_lf_and_invariants() -> None:
         "0x05001004u",
         "0x0400100au",
         "idle_loops = 0;",
+        "glink.trace = 0;",
+        "if (doorbell.said < 2)",
+        "if (gpr_in <= 2)",
+        "if (apr_in <= 2)",
+        "THE AUDIO DSP SAYS IT IS UP",
+        "NO ROOM IN OUR QUEUE",
+        "NO ANSWER to all of",
+        "THE AUDIO DSP'S LAST WORDS",
     ):
         assert tok in adsp, f"missing {tok} in redwood_adsp.c"
+    assert "glink.trace = 60;" not in adsp, "ADSP glink.trace=60 spam must stay suppressed"
 
     # 4. redwood_audio.c: weak hook notify_volume called after unlocking audio_lock
     assert "hakios_dada_audio_notify_volume(" in aud
