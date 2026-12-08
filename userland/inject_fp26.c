@@ -431,11 +431,65 @@ rw_fp_mi_should_ignore_sinf_error(const char *progname, const char *domain, long
 	return code == RW_FP_MI_ERR_SINF_NOT_VALID || code == RW_FP_MI_ERR_SINF_MISSING;
 }
 
+#define RW_FP_MH_BUNDLE 8u
+
+static inline bool
+rw_fp_verbose_enabled(const char *env_val)
+{
+	if (env_val == NULL || env_val[0] == '\0') {
+		return false;
+	}
+	return strcmp(env_val, "1") == 0 ||
+	    strcmp(env_val, "on") == 0 ||
+	    strcmp(env_val, "ON") == 0 ||
+	    strcmp(env_val, "true") == 0 ||
+	    strcmp(env_val, "TRUE") == 0 ||
+	    strcmp(env_val, "yes") == 0 ||
+	    strcmp(env_val, "YES") == 0;
+}
+
+static inline bool
+rw_fp_vm_image_wants_probe(bool in_register, bool all_hooked, uint32_t filetype,
+    bool has_dylib_id, const char *base_name)
+{
+	if (in_register || all_hooked) {
+		return false;
+	}
+	if (filetype == RW_FP_MH_BUNDLE) {
+		return true;
+	}
+	if (!has_dylib_id || base_name == NULL || base_name[0] == '\0') {
+		return false;
+	}
+	return strstr(base_name, "VoiceMemos") != NULL ||
+	    strstr(base_name, "Recording") != NULL;
+}
+
+static inline bool
+rw_fp_mi_image_wants_probe(bool in_register, bool all_hooked, uint32_t filetype,
+    bool has_dylib_id, const char *base_name)
+{
+	if (in_register || all_hooked) {
+		return false;
+	}
+	if (filetype == RW_FP_MH_BUNDLE) {
+		return true;
+	}
+	if (!has_dylib_id || base_name == NULL || base_name[0] == '\0') {
+		return false;
+	}
+	return strstr(base_name, "InstalledContent") != NULL ||
+	    strstr(base_name, "MobileInstallation") != NULL ||
+	    strcmp(base_name, "AppInstallCoordinator") == 0;
+}
+
 #ifndef RW_FP26_HOST_TEST
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -445,6 +499,50 @@ rw_fp_mi_should_ignore_sinf_error(const char *progname, const char *domain, long
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+static int g_fp_in_add_image_register;
+
+static void
+rw_fp_image_inspect(const struct mach_header *mh, uint32_t *filetype_out, const char **base_out)
+{
+	*filetype_out = 0u;
+	*base_out = NULL;
+	if (mh == NULL || mh->magic != MH_MAGIC_64) {
+		return;
+	}
+	const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+	*filetype_out = mh64->filetype;
+	if (mh64->ncmds == 0u || mh64->ncmds > 4096u || mh64->sizeofcmds > (4u * 1024u * 1024u)) {
+		return;
+	}
+	const uint8_t *cmd_base = (const uint8_t *)(mh64 + 1);
+	const uint8_t *cmd_end = cmd_base + mh64->sizeofcmds;
+	const uint8_t *cur = cmd_base;
+	for (uint32_t i = 0u; i < mh64->ncmds; i++) {
+		if ((size_t)(cmd_end - cur) < sizeof(struct load_command)) {
+			return;
+		}
+		const struct load_command *lc = (const struct load_command *)cur;
+		if (lc->cmdsize < sizeof(struct load_command) ||
+		    (size_t)(cmd_end - cur) < (size_t)lc->cmdsize) {
+			return;
+		}
+		if (lc->cmd == LC_ID_DYLIB && lc->cmdsize >= sizeof(struct dylib_command)) {
+			const struct dylib_command *dc = (const struct dylib_command *)cur;
+			uint32_t off = dc->dylib.name.offset;
+			if (off >= sizeof(struct dylib_command) && off < lc->cmdsize) {
+				const char *name = (const char *)(cur + off);
+				size_t max_len = (size_t)(lc->cmdsize - off);
+				if (memchr(name, '\0', max_len) != NULL) {
+					const char *slash = strrchr(name, '/');
+					*base_out = (slash != NULL && slash[1] != '\0') ? (slash + 1) : name;
+				}
+			}
+			return;
+		}
+		cur += lc->cmdsize;
+	}
+}
 
 _Static_assert(sizeof(struct statfs) == 2168u, "iOS arm64e struct statfs ABI must be 2168 bytes");
 _Static_assert(sizeof(uid_t) == sizeof(uint32_t), "iOS arm64e uid_t must be 32-bit");
@@ -506,14 +604,18 @@ rw_fp_install_fileproviderd_hooks(void)
 	m_init = class_getInstanceMethod(cls, sel_registerName("initWithStatFS:knownRole:volumeManager:"));
 	if (m_init != NULL) {
 		IMP prev = method_getImplementation(m_init);
-		__atomic_store_n(&g_orig_init_with_statfs, (rw_fp_init_statfs_fn)prev, __ATOMIC_RELEASE);
-		(void)method_setImplementation(m_init, (IMP)rw_fp_hook_init_with_statfs);
+		if (prev != NULL && prev != (IMP)rw_fp_hook_init_with_statfs) {
+			__atomic_store_n(&g_orig_init_with_statfs, (rw_fp_init_statfs_fn)prev, __ATOMIC_RELEASE);
+			(void)method_setImplementation(m_init, (IMP)rw_fp_hook_init_with_statfs);
+		}
 	}
 	m_role = class_getClassMethod(cls, sel_registerName("volumeRoleForStatFS:"));
 	if (m_role != NULL) {
 		IMP prev = method_getImplementation(m_role);
-		__atomic_store_n(&g_orig_volume_role_for_statfs, (rw_fp_vol_role_fn)prev, __ATOMIC_RELEASE);
-		(void)method_setImplementation(m_role, (IMP)rw_fp_hook_volume_role_for_statfs);
+		if (prev != NULL && prev != (IMP)rw_fp_hook_volume_role_for_statfs) {
+			__atomic_store_n(&g_orig_volume_role_for_statfs, (rw_fp_vol_role_fn)prev, __ATOMIC_RELEASE);
+			(void)method_setImplementation(m_role, (IMP)rw_fp_hook_volume_role_for_statfs);
+		}
 	}
 }
 
@@ -603,7 +705,7 @@ rw_fp_install_runningboardd_hooks(void)
 
 	cls = objc_getClass("RBPersonaManager");
 	if (cls == Nil) {
-		(void)dlopen("/System/Library/PrivateFrameworks/RunningBoard.framework/RunningBoard", RTLD_LAZY);
+		(void)dlopen("/System/Library/PrivateFrameworks/RunningBoard.framework/RunningBoard", RTLD_LAZY | RTLD_LOCAL);
 		cls = objc_getClass("RBPersonaManager");
 	}
 	if (cls == Nil) {
@@ -613,8 +715,10 @@ rw_fp_install_runningboardd_hooks(void)
 	    sel_registerName("personaForIdentity:context:personaUID:personaUniqueString:"));
 	if (m_persona != NULL) {
 		IMP prev = method_getImplementation(m_persona);
-		__atomic_store_n(&g_orig_rb_persona, (rw_fp_rb_persona_fn)prev, __ATOMIC_RELEASE);
-		(void)method_setImplementation(m_persona, (IMP)rw_fp_hook_rb_persona);
+		if (prev != NULL && prev != (IMP)rw_fp_hook_rb_persona) {
+			__atomic_store_n(&g_orig_rb_persona, (rw_fp_rb_persona_fn)prev, __ATOMIC_RELEASE);
+			(void)method_setImplementation(m_persona, (IMP)rw_fp_hook_rb_persona);
+		}
 	}
 }
 
@@ -664,7 +768,7 @@ rw_fp_fatal_sig(int sig, siginfo_t *info, void *uctx)
 		    (int)getpid(), sig, addr);
 		if (n > 0u) {
 			fd = open("/private/var/tmp/crash.log",
-			    O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+			    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
 			if (fd >= 0) {
 				ssize_t ignored = write(fd, line, n);
 				(void)ignored;
@@ -834,10 +938,17 @@ rw_fp_vm_try_install(void)
 static void
 rw_fp_vm_add_image(const struct mach_header *mh, intptr_t slide)
 {
-	(void)mh;
 	(void)slide;
-	if (__atomic_load_n(&g_vm_svc_hooked, __ATOMIC_ACQUIRE) != 0 &&
-	    __atomic_load_n(&g_vm_cfg_hooked, __ATOMIC_ACQUIRE) != 0) {
+	bool in_reg = __atomic_load_n(&g_fp_in_add_image_register, __ATOMIC_ACQUIRE) != 0;
+	bool done = __atomic_load_n(&g_vm_svc_hooked, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_vm_cfg_hooked, __ATOMIC_ACQUIRE) != 0;
+	if (in_reg || done) {
+		return;
+	}
+	uint32_t ftype = 0u;
+	const char *base = NULL;
+	rw_fp_image_inspect(mh, &ftype, &base);
+	if (!rw_fp_vm_image_wants_probe(false, false, ftype, base != NULL, base)) {
 		return;
 	}
 	if (rw_fp_vm_try_install()) {
@@ -856,8 +967,14 @@ rw_fp_install_voicememos_hooks(void)
 		rw_fp_vm_note("spatial-bypass");
 		return;
 	}
-	rw_fp_vm_note("spatial-bypass pending");
+	__atomic_store_n(&g_fp_in_add_image_register, 1, __ATOMIC_RELEASE);
 	_dyld_register_func_for_add_image(rw_fp_vm_add_image);
+	__atomic_store_n(&g_fp_in_add_image_register, 0, __ATOMIC_RELEASE);
+	if (rw_fp_vm_try_install()) {
+		rw_fp_vm_note("spatial-bypass late");
+	} else if (rw_fp_verbose_enabled(getenv("RW_FP_VERBOSE"))) {
+		rw_fp_vm_note("spatial-bypass pending");
+	}
 }
 
 /* ---- Role 5: MobileInstallation (HFSX /private/var APFS & clonefile compat) ---- */
@@ -1190,9 +1307,16 @@ rw_fp_mi_try_install(void)
 static void
 rw_fp_mi_add_image(const struct mach_header *mh, intptr_t slide)
 {
-	(void)mh;
 	(void)slide;
-	if (rw_fp_mi_all_hooked()) {
+	bool in_reg = __atomic_load_n(&g_fp_in_add_image_register, __ATOMIC_ACQUIRE) != 0;
+	bool done = rw_fp_mi_all_hooked();
+	if (in_reg || done) {
+		return;
+	}
+	uint32_t ftype = 0u;
+	const char *base = NULL;
+	rw_fp_image_inspect(mh, &ftype, &base);
+	if (!rw_fp_mi_image_wants_probe(false, false, ftype, base != NULL, base)) {
 		return;
 	}
 	(void)rw_fp_mi_try_install();
@@ -1204,7 +1328,10 @@ rw_fp_install_mi_hooks(void)
 	if (rw_fp_mi_try_install()) {
 		return;
 	}
+	__atomic_store_n(&g_fp_in_add_image_register, 1, __ATOMIC_RELEASE);
 	_dyld_register_func_for_add_image(rw_fp_mi_add_image);
+	__atomic_store_n(&g_fp_in_add_image_register, 0, __ATOMIC_RELEASE);
+	(void)rw_fp_mi_try_install();
 }
 
 __attribute__((constructor))

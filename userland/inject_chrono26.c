@@ -146,6 +146,56 @@ static inline __attribute__((unused)) bool rw_chrono_should_block_widget_bundle_
     return rw_chrono_match_blocked_widget_bundle_id_v57(bundle_id, allow_override, allow_override) != NULL;
 }
 
+#define RW_CHRONO_IMG_NONE    0u
+#define RW_CHRONO_IMG_HOOK_CS 1u
+#define RW_CHRONO_IMG_HOOK_EX 2u
+
+static inline __attribute__((unused)) bool rw_chrono_verbose_enabled(const char *env_val)
+{
+    if (!env_val || env_val[0] == '\0') {
+        return false;
+    }
+    return strcmp(env_val, "1") == 0 ||
+           strcmp(env_val, "on") == 0 ||
+           strcmp(env_val, "ON") == 0 ||
+           strcmp(env_val, "true") == 0 ||
+           strcmp(env_val, "TRUE") == 0 ||
+           strcmp(env_val, "yes") == 0 ||
+           strcmp(env_val, "YES") == 0;
+}
+
+static inline __attribute__((unused)) bool rw_chrono_should_log_widget_block(uint32_t count, bool verbose)
+{
+    if (count == 0u) {
+        return false;
+    }
+    if (verbose) {
+        return count <= 12u || (count % 25u) == 0u;
+    }
+    return count <= 2u || count == 100u;
+}
+
+static inline __attribute__((unused)) unsigned rw_chrono_image_action(
+    bool in_register,
+    bool cs_done,
+    bool ex_done,
+    bool has_dylib_id,
+    const char *base_name)
+{
+    unsigned act = RW_CHRONO_IMG_NONE;
+
+    if (in_register || (cs_done && ex_done) || !has_dylib_id || !base_name || base_name[0] == '\0') {
+        return RW_CHRONO_IMG_NONE;
+    }
+    if (!cs_done && strcmp(base_name, "ChronoServices") == 0) {
+        act |= RW_CHRONO_IMG_HOOK_CS;
+    }
+    if (!ex_done && strcmp(base_name, "ExtensionFoundation") == 0) {
+        act |= RW_CHRONO_IMG_HOOK_EX;
+    }
+    return act;
+}
+
 #ifndef CHRONO26_HOST_TEST
 
 static void klog(const char *fmt, ...)
@@ -157,9 +207,16 @@ static void klog(const char *fmt, ...)
     va_end(ap);
     if (n <= 0) return;
     if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1);
-    int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+    int fd;
+    do {
+        fd = open("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
-        (void)write(fd, buf, (size_t)n);
+        ssize_t wr;
+        do {
+            wr = write(fd, buf, (size_t)n);
+        } while (wr < 0 && errno == EINTR);
+        (void)wr;
         close(fd);
     }
 }
@@ -169,15 +226,18 @@ static rw_swift_bridge_fn g_swift_str_bridge = NULL;
 static _Atomic uint32_t g_heic_rewrites = 0;
 static _Atomic bool g_hook_installed = false;
 static _Atomic bool g_ex_hooks_installed = false;
+static _Atomic bool g_in_add_image_register = false;
 static _Atomic uint32_t g_home_widget_blocked = 0;
 static bool g_allow_home_lockscreen = false;
 static bool g_allow_watchdog_widgets = false;
+static bool g_chrono_verbose = false;
 static pthread_mutex_t g_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 
 __attribute__((used))
 void rw_chrono_rewrite_heic_type(uint64_t *pw0, uint64_t *pw1)
 {
-    if (rw_rewrite_heic_swift_string_core(pw0, pw1, g_swift_str_bridge)) {
+    rw_swift_bridge_fn br = __atomic_load_n(&g_swift_str_bridge, __ATOMIC_ACQUIRE);
+    if (rw_rewrite_heic_swift_string_core(pw0, pw1, br)) {
         uint32_t n = atomic_fetch_add_explicit(&g_heic_rewrites, 1u, memory_order_relaxed) + 1u;
         if (n == 1u || (n % 100u) == 0u) {
             klog("[redwood26-chrono] redirected public.heic -> public.png (count=%u)\n", n);
@@ -310,18 +370,25 @@ static bool find_asia_blended_disc(const uint64_t *slot, uintptr_t stripped, uin
 static void cleanup_zero_byte_heic_temps(void)
 {
     const char *dir = "/var/mobile/Library/chronod/icons";
-    DIR *d = opendir(dir);
-    if (!d) return;
+    int dfd;
+    do {
+        dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (dfd < 0 && errno == EINTR);
+    if (dfd < 0) return;
+    DIR *d = fdopendir(dfd);
+    if (!d) {
+        close(dfd);
+        return;
+    }
     unsigned removed = 0;
     struct dirent *ent;
+    int base_fd = dirfd(d);
     while ((ent = readdir(d)) != NULL) {
         if (!strstr(ent->d_name, ".heic-")) continue;
-        char path[512];
-        int n = snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
-        if (n <= 0 || (size_t)n >= sizeof(path)) continue;
         struct stat st;
-        if (lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0) {
-            if (unlink(path) == 0) removed++;
+        if (fstatat(base_fd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISREG(st.st_mode) && st.st_size == 0) {
+            if (unlinkat(base_fd, ent->d_name, 0) == 0) removed++;
         }
     }
     closedir(d);
@@ -330,7 +397,43 @@ static void cleanup_zero_byte_heic_temps(void)
     }
 }
 
-static void try_hook_chronoservices(const struct mach_header *mh_raw, intptr_t slide)
+static const char *rw_chrono_image_dylib_base(const struct mach_header *mh_raw)
+{
+    if (!mh_raw || mh_raw->magic != MH_MAGIC_64) {
+        return NULL;
+    }
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)mh_raw;
+    if (mh->ncmds == 0u || mh->ncmds > 4096u || mh->sizeofcmds > (4u * 1024u * 1024u)) {
+        return NULL;
+    }
+    const uint8_t *p = (const uint8_t *)(mh + 1);
+    const uint8_t *end = p + mh->sizeofcmds;
+    for (uint32_t c = 0; c < mh->ncmds; c++) {
+        if ((size_t)(end - p) < sizeof(struct load_command)) {
+            return NULL;
+        }
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmdsize < sizeof(struct load_command) || (size_t)(end - p) < (size_t)lc->cmdsize) {
+            return NULL;
+        }
+        if (lc->cmd == LC_ID_DYLIB && lc->cmdsize >= sizeof(struct dylib_command)) {
+            const struct dylib_command *dc = (const struct dylib_command *)p;
+            uint32_t off = dc->dylib.name.offset;
+            if (off >= sizeof(struct dylib_command) && off < lc->cmdsize) {
+                const char *nm = (const char *)(p + off);
+                if (memchr(nm, '\0', (size_t)(lc->cmdsize - off)) != NULL) {
+                    const char *slash = strrchr(nm, '/');
+                    return (slash && slash[1] != '\0') ? (slash + 1) : nm;
+                }
+            }
+            return NULL;
+        }
+        p += lc->cmdsize;
+    }
+    return NULL;
+}
+
+static void try_hook_chronoservices_mh(const struct mach_header *mh_raw, intptr_t slide)
 {
     if (atomic_load_explicit(&g_hook_installed, memory_order_acquire)) {
         return;
@@ -339,20 +442,7 @@ static void try_hook_chronoservices(const struct mach_header *mh_raw, intptr_t s
         return;
     }
     const struct mach_header_64 *mh = (const struct mach_header_64 *)mh_raw;
-
-    /* Quickly confirm this image is ChronoServices by checking dyld image name */
-    bool is_cs = false;
-    uint32_t cnt = _dyld_image_count();
-    for (uint32_t i = 0; i < cnt; i++) {
-        if (_dyld_get_image_header(i) == mh_raw) {
-            const char *nm = _dyld_get_image_name(i);
-            if (nm && strstr(nm, "/ChronoServices")) {
-                is_cs = true;
-            }
-            break;
-        }
-    }
-    if (!is_cs) {
+    if (mh->ncmds == 0u || mh->ncmds > 4096u || mh->sizeofcmds > (4u * 1024u * 1024u)) {
         return;
     }
 
@@ -374,21 +464,28 @@ static void try_hook_chronoservices(const struct mach_header *mh_raw, intptr_t s
         pthread_mutex_unlock(&g_hook_lock);
         return;
     }
-    g_swift_str_bridge = (rw_swift_bridge_fn)br;
+    __atomic_store_n(&g_swift_str_bridge, (rw_swift_bridge_fn)br, __ATOMIC_RELEASE);
     uintptr_t target_url = (uintptr_t)ptrauth_strip((void *)CGImageDestinationCreateWithURL, ptrauth_key_asia);
     uintptr_t target_br = (uintptr_t)ptrauth_strip(br, ptrauth_key_asia);
 
     uintptr_t text_lo = 0, text_hi = 0;
     uintptr_t auth_lo = 0, auth_hi = 0;
     const uint8_t *p = (const uint8_t *)(mh + 1);
+    const uint8_t *end = p + mh->sizeofcmds;
     for (uint32_t c = 0; c < mh->ncmds; c++) {
+        if ((size_t)(end - p) < sizeof(struct load_command)) {
+            break;
+        }
         const struct load_command *lc = (const struct load_command *)p;
-        if (lc->cmd == LC_SEGMENT_64) {
+        if (lc->cmdsize < sizeof(struct load_command) || (size_t)(end - p) < (size_t)lc->cmdsize) {
+            break;
+        }
+        if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
             const struct segment_command_64 *s = (const struct segment_command_64 *)lc;
-            if (strcmp(s->segname, "__TEXT") == 0) {
+            if (strncmp(s->segname, "__TEXT", 16) == 0 && s->vmsize >= 48u * 4u) {
                 text_lo = (uintptr_t)s->vmaddr + (uintptr_t)slide;
                 text_hi = text_lo + (uintptr_t)s->vmsize;
-            } else if (strcmp(s->segname, "__AUTH") == 0) {
+            } else if (strncmp(s->segname, "__AUTH", 16) == 0 && s->vmsize >= sizeof(uint64_t)) {
                 auth_lo = (uintptr_t)s->vmaddr + (uintptr_t)slide;
                 auth_hi = auth_lo + (uintptr_t)s->vmsize;
             }
@@ -428,6 +525,21 @@ static void try_hook_chronoservices(const struct mach_header *mh_raw, intptr_t s
     }
 
     pthread_mutex_unlock(&g_hook_lock);
+}
+
+static void scan_loaded_chronoservices_once(void)
+{
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm) continue;
+        const char *slash = strrchr(nm, '/');
+        const char *base = (slash && slash[1] != '\0') ? (slash + 1) : nm;
+        if (strcmp(base, "ChronoServices") == 0) {
+            try_hook_chronoservices_mh(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
+            break;
+        }
+    }
 }
 
 /* ---- v20 P0-3b: ExtensionFoundation ObjC filter & launch guard for HomeWidgetLockScreen ---- */
@@ -498,7 +610,7 @@ static const char *rw_chrono_match_blocked_obj(id obj, int depth)
 static void rw_chrono_note_widget_blocked(const char *site, const char *bid)
 {
     uint32_t n = atomic_fetch_add_explicit(&g_home_widget_blocked, 1u, memory_order_relaxed) + 1u;
-    if (n <= 12u || (n % 25u) == 0u) {
+    if (rw_chrono_should_log_widget_block(n, g_chrono_verbose)) {
         klog("[redwood26-chrono] suppressed %s at %s (count=%u)\n",
              bid ? bid : RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID, site ? site : "?", n);
     }
@@ -685,10 +797,8 @@ static bool rw_swizzle_class_direct(const char *cls_name, const char *sel_name, 
     return true;
 }
 
-static void try_hook_extensionfoundation(const struct mach_header *mh_raw, intptr_t slide)
+static void try_hook_extensionfoundation_now(void)
 {
-    (void)mh_raw;
-    (void)slide;
     if ((g_allow_home_lockscreen && g_allow_watchdog_widgets) ||
         atomic_load_explicit(&g_ex_hooks_installed, memory_order_acquire)) {
         return;
@@ -745,6 +855,25 @@ static void try_hook_extensionfoundation(const struct mach_header *mh_raw, intpt
     pthread_mutex_unlock(&g_hook_lock);
 }
 
+static void rw_chrono_on_image_added(const struct mach_header *mh_raw, intptr_t slide)
+{
+    bool in_reg = atomic_load_explicit(&g_in_add_image_register, memory_order_acquire);
+    bool cs_done = atomic_load_explicit(&g_hook_installed, memory_order_acquire);
+    bool ex_done = (g_allow_home_lockscreen && g_allow_watchdog_widgets) ||
+                   atomic_load_explicit(&g_ex_hooks_installed, memory_order_acquire);
+    if (in_reg || (cs_done && ex_done)) {
+        return;
+    }
+    const char *base = rw_chrono_image_dylib_base(mh_raw);
+    unsigned act = rw_chrono_image_action(false, cs_done, ex_done, base != NULL, base);
+    if ((act & RW_CHRONO_IMG_HOOK_CS) != 0u) {
+        try_hook_chronoservices_mh(mh_raw, slide);
+    }
+    if ((act & RW_CHRONO_IMG_HOOK_EX) != 0u) {
+        try_hook_extensionfoundation_now();
+    }
+}
+
 __attribute__((constructor))
 static void redwood26_chrono_init(void)
 {
@@ -756,12 +885,30 @@ static void redwood26_chrono_init(void)
     g_allow_home_lockscreen = (allow_env != NULL && strcmp(allow_env, "1") == 0);
     const char *allow_wd_env = getenv("REDWOOD_CHRONO_ALLOW_WATCHDOG_WIDGETS");
     g_allow_watchdog_widgets = (allow_wd_env != NULL && strcmp(allow_wd_env, "1") == 0);
+    g_chrono_verbose = rw_chrono_verbose_enabled(getenv("RW_CHRONO_VERBOSE"));
     cleanup_zero_byte_heic_temps();
-    _dyld_register_func_for_add_image(try_hook_chronoservices);
+
+    /* Direct O(N) initial pass avoids dual 500x synchronous dyld replay & O(N^2) table scans. */
+    scan_loaded_chronoservices_once();
     if (!g_allow_home_lockscreen || !g_allow_watchdog_widgets) {
-        _dyld_register_func_for_add_image(try_hook_extensionfoundation);
+        try_hook_extensionfoundation_now();
     } else {
         klog("[redwood26-chrono] both REDWOOD_CHRONO_ALLOW_HOME_LOCKSCREEN=1 and REDWOOD_CHRONO_ALLOW_WATCHDOG_WIDGETS=1; widget guards disabled\n");
+    }
+
+    bool cs_done = atomic_load_explicit(&g_hook_installed, memory_order_acquire);
+    bool ex_done = (g_allow_home_lockscreen && g_allow_watchdog_widgets) ||
+                   atomic_load_explicit(&g_ex_hooks_installed, memory_order_acquire);
+    if (!cs_done || !ex_done) {
+        atomic_store_explicit(&g_in_add_image_register, true, memory_order_release);
+        _dyld_register_func_for_add_image(rw_chrono_on_image_added);
+        atomic_store_explicit(&g_in_add_image_register, false, memory_order_release);
+        if (!atomic_load_explicit(&g_hook_installed, memory_order_acquire)) {
+            scan_loaded_chronoservices_once();
+        }
+        if (!ex_done && !atomic_load_explicit(&g_ex_hooks_installed, memory_order_acquire)) {
+            try_hook_extensionfoundation_now();
+        }
     }
 }
 

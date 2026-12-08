@@ -365,6 +365,39 @@ test_v29_settings_and_passwords_guards(void)
 	assert(rw_settings_search_count_matches("zzz_no_such_setting_xyz") == 0u);
 }
 
+static void
+test_wave19_add_image_and_quiet_logs(void)
+{
+	/* Verbosity parser */
+	assert(!rw_settings_verbose_enabled(NULL));
+	assert(!rw_settings_verbose_enabled(""));
+	assert(!rw_settings_verbose_enabled("0"));
+	assert(!rw_settings_verbose_enabled("off"));
+	assert(rw_settings_verbose_enabled("1"));
+	assert(rw_settings_verbose_enabled("true"));
+	assert(rw_settings_verbose_enabled("YES"));
+	assert(!rw_settings_should_emit_hook_log(false));
+	assert(rw_settings_should_emit_hook_log(true));
+
+	/* 100% replay suppression while registering add_image */
+	assert(rw_settings_image_action(true, true, false, false, false, false, RW_SETTINGS_MH_BUNDLE, true, "CoreData") == RW_SET_IMG_NONE);
+	assert(rw_settings_image_action(true, false, false, true, true, true, 6u, true, "OctagonTrust") == RW_SET_IMG_NONE);
+
+	/* Passwords-only scoping */
+	assert(rw_settings_image_action(false, false, false, true, true, true, 6u, true, "UIKitCore") == RW_SET_IMG_NONE);
+	assert(rw_settings_image_action(false, false, false, true, true, true, 6u, true, "LocalAuthentication") == RW_SET_IMG_WIFI);
+	assert(rw_settings_image_action(false, false, true, true, true, true, 6u, true, "LocalAuthentication") == RW_SET_IMG_NONE);
+
+	/* Preferences targeted framework matching + MH_BUNDLE plugin probing */
+	assert(rw_settings_image_action(false, true, false, false, false, false, 6u, true, "UIKitCore") == RW_SET_IMG_NONE);
+	assert(rw_settings_image_action(false, true, false, false, false, false, 6u, true, "WiFiKitUI") == RW_SET_IMG_WIFI);
+	assert(rw_settings_image_action(false, true, false, false, false, false, 6u, true, "HearingModeService") == RW_SET_IMG_HM);
+	assert(rw_settings_image_action(false, true, false, false, false, false, 6u, true, "BatteryUsageUI") == RW_SET_IMG_V29);
+	assert(rw_settings_image_action(false, true, false, false, false, false, 6u, true, "SpaceAttribution") == RW_SET_IMG_CORE);
+	assert(rw_settings_image_action(false, true, true, false, false, true, RW_SETTINGS_MH_BUNDLE, false, NULL) == (RW_SET_IMG_HM | RW_SET_IMG_V29));
+	assert(rw_settings_image_action(false, true, true, true, true, true, RW_SETTINGS_MH_BUNDLE, true, "CoreData") == RW_SET_IMG_NONE);
+}
+
 int
 main(void)
 {
@@ -379,7 +412,8 @@ main(void)
 	test_bundle_key_validator();
 	test_wifi_settings_v28_guards();
 	test_v29_settings_and_passwords_guards();
-	printf("HOST_SETTINGS_T114_UNIT_TESTS_PASS (11 suites, ASan+UBSan clean)\n");
+	test_wave19_add_image_and_quiet_logs();
+	printf("HOST_SETTINGS_T114_UNIT_TESTS_PASS (12 suites, ASan+UBSan clean)\n");
 	return 0;
 }
 '''

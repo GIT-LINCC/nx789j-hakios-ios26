@@ -613,6 +613,119 @@ rw_settings_search_count_matches(const char *query)
 	return cnt;
 }
 
+#define RW_SETTINGS_MH_BUNDLE 8u
+#define RW_SET_IMG_NONE       0u
+#define RW_SET_IMG_WIFI       1u
+#define RW_SET_IMG_HM         2u
+#define RW_SET_IMG_V29        4u
+#define RW_SET_IMG_CORE       8u
+
+static inline bool
+rw_settings_verbose_enabled(const char *env_val)
+{
+	if (env_val == NULL || env_val[0] == '\0') {
+		return false;
+	}
+	return strcmp(env_val, "1") == 0 ||
+	       strcmp(env_val, "on") == 0 ||
+	       strcmp(env_val, "ON") == 0 ||
+	       strcmp(env_val, "true") == 0 ||
+	       strcmp(env_val, "TRUE") == 0 ||
+	       strcmp(env_val, "yes") == 0 ||
+	       strcmp(env_val, "YES") == 0;
+}
+
+static inline bool
+rw_settings_should_emit_hook_log(bool verbose)
+{
+	return verbose;
+}
+
+static inline unsigned
+rw_settings_image_action(
+    bool in_register,
+    bool is_prefs,
+    bool wifi_done,
+    bool hm_done,
+    bool v29_done,
+    bool core_done,
+    uint32_t filetype,
+    bool has_dylib_id,
+    const char *base_name)
+{
+	unsigned act = RW_SET_IMG_NONE;
+
+	if (in_register) {
+		return RW_SET_IMG_NONE;
+	}
+	if (!is_prefs) {
+		if (wifi_done) {
+			return RW_SET_IMG_NONE;
+		}
+		if (filetype == RW_SETTINGS_MH_BUNDLE) {
+			return RW_SET_IMG_WIFI;
+		}
+		if (has_dylib_id && base_name != NULL &&
+		    (strcmp(base_name, "OctagonTrust") == 0 ||
+		     strcmp(base_name, "Security") == 0 ||
+		     strcmp(base_name, "LocalAuthentication") == 0)) {
+			return RW_SET_IMG_WIFI;
+		}
+		return RW_SET_IMG_NONE;
+	}
+	if (wifi_done && hm_done && v29_done && core_done) {
+		return RW_SET_IMG_NONE;
+	}
+	if (filetype == RW_SETTINGS_MH_BUNDLE) {
+		if (!wifi_done) act |= RW_SET_IMG_WIFI;
+		if (!hm_done) act |= RW_SET_IMG_HM;
+		if (!v29_done) act |= RW_SET_IMG_V29;
+		if (!core_done) act |= RW_SET_IMG_CORE;
+		return act;
+	}
+	if (!has_dylib_id || base_name == NULL || base_name[0] == '\0') {
+		return RW_SET_IMG_NONE;
+	}
+	if (!wifi_done &&
+	    (strcmp(base_name, "OctagonTrust") == 0 ||
+	     strcmp(base_name, "Security") == 0 ||
+	     strcmp(base_name, "LocalAuthentication") == 0 ||
+	     strcmp(base_name, "WiFiKit") == 0 ||
+	     strcmp(base_name, "WiFiKitUI") == 0)) {
+		act |= RW_SET_IMG_WIFI;
+	}
+	if (!hm_done &&
+	    (strcmp(base_name, "HearingModeService") == 0 ||
+	     strcmp(base_name, "PersonalAudio") == 0 ||
+	     strcmp(base_name, "HearingCore") == 0 ||
+	     strcmp(base_name, "HearingUtilities") == 0)) {
+		act |= RW_SET_IMG_HM;
+	}
+	if (!v29_done &&
+	    (strcmp(base_name, "BatteryUsageUI") == 0 ||
+	     strcmp(base_name, "PowerUI") == 0 ||
+	     strcmp(base_name, "BatteryCenterUI") == 0 ||
+	     strcmp(base_name, "SpotlightSettings") == 0 ||
+	     strcmp(base_name, "OnBoardingKit") == 0 ||
+	     strcmp(base_name, "CoreSpotlight") == 0 ||
+	     strcmp(base_name, "SearchSettings") == 0)) {
+		act |= RW_SET_IMG_V29;
+	}
+	if (!core_done &&
+	    (strcmp(base_name, "CarKit") == 0 ||
+	     strcmp(base_name, "CoreData") == 0 ||
+	     strcmp(base_name, "CoreBluetooth") == 0 ||
+	     strcmp(base_name, "SpaceAttribution") == 0 ||
+	     strcmp(base_name, "StorageData") == 0 ||
+	     strcmp(base_name, "StorageSettings") == 0 ||
+	     strcmp(base_name, "StorageSettingsUI") == 0 ||
+	     strcmp(base_name, "GeneralSettingsUI") == 0 ||
+	     strcmp(base_name, "Preferences") == 0)) {
+		act |= RW_SET_IMG_CORE;
+	}
+	return act;
+}
+
 #ifndef RW_SETTINGS_HOST_TEST
 
 #include <Block.h>
@@ -623,6 +736,7 @@ rw_settings_search_count_matches(const char *query)
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -673,8 +787,12 @@ static bool g_hm_guard_enabled = true;
 static bool g_wifi_settings_fix_enabled = true;
 static bool g_v29_fix_enabled = true;
 static pthread_mutex_t g_hm_retry_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_resolve_lock = PTHREAD_MUTEX_INITIALIZER;
 static rw_settings_hm_retry_t g_hm_retry_state;
 static volatile int g_dyld_async_pending;
+static volatile int g_in_add_image_register;
+static volatile int g_hooks_installed_total;
+static bool g_settings_verbose;
 
 static volatile int g_log_nsurl_cnt;
 static volatile int g_log_carkit_cnt;
@@ -720,29 +838,63 @@ static IMP g_orig_cs_start;
 static char k_rw_cs_qstr_key;
 
 static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void say_v(const char *format, va_list ap);
+static void say_hook(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 static void
-say(const char *format, ...)
+say_v(const char *format, va_list ap)
 {
 	char line[384];
-	va_list ap;
 	int n, console;
 
-	va_start(ap, format);
 	n = vsnprintf(line, sizeof(line), format, ap);
-	va_end(ap);
 	if (n <= 0) {
 		return;
 	}
 	if (n >= (int)sizeof(line)) {
 		n = (int)sizeof(line) - 1;
 	}
-	(void)write(2, line, (size_t)n);
-	console = open("/dev/console", O_WRONLY | O_NOCTTY);
+	{
+		ssize_t wr;
+		do {
+			wr = write(2, line, (size_t)n);
+		} while (wr < 0 && errno == EINTR);
+		(void)wr;
+	}
+	do {
+		console = open("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	} while (console < 0 && errno == EINTR);
 	if (console >= 0) {
-		(void)write(console, line, (size_t)n);
+		ssize_t wr;
+		do {
+			wr = write(console, line, (size_t)n);
+		} while (wr < 0 && errno == EINTR);
+		(void)wr;
 		(void)close(console);
 	}
+}
+
+static void
+say(const char *format, ...)
+{
+	va_list ap;
+
+	va_start(ap, format);
+	say_v(format, ap);
+	va_end(ap);
+}
+
+static void
+say_hook(const char *format, ...)
+{
+	va_list ap;
+
+	if (!rw_settings_should_emit_hook_log(g_settings_verbose)) {
+		return;
+	}
+	va_start(ap, format);
+	say_v(format, ap);
+	va_end(ap);
 }
 
 static int
@@ -866,18 +1018,23 @@ rw_mach_service_available(const char *svc_name)
 		return false;
 	}
 	if (!__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
-		rw_bootstrap_lookup_fn p = (rw_bootstrap_lookup_fn)dlsym(RTLD_DEFAULT, "bootstrap_look_up");
-		__atomic_store_n(&fn_lookup, p, __ATOMIC_RELEASE);
-		__atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+		pthread_mutex_lock(&g_resolve_lock);
+		if (!__atomic_load_n(&resolved, __ATOMIC_RELAXED)) {
+			rw_bootstrap_lookup_fn p = (rw_bootstrap_lookup_fn)dlsym(RTLD_DEFAULT, "bootstrap_look_up");
+			__atomic_store_n(&fn_lookup, p, __ATOMIC_RELEASE);
+			__atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+		}
+		pthread_mutex_unlock(&g_resolve_lock);
 	}
-	if (fn_lookup == NULL) {
+	rw_bootstrap_lookup_fn lookup_fn = __atomic_load_n(&fn_lookup, __ATOMIC_ACQUIRE);
+	if (lookup_fn == NULL) {
 		return false;
 	}
 	kr = task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &bp);
 	if (kr != KERN_SUCCESS || bp == MACH_PORT_NULL) {
 		return false;
 	}
-	kr = fn_lookup(bp, svc_name, &sp);
+	kr = lookup_fn(bp, svc_name, &sp);
 	if (kr == KERN_SUCCESS && sp != MACH_PORT_NULL) {
 		ok = true;
 		(void)mach_port_deallocate(mach_task_self(), sp);
@@ -936,8 +1093,16 @@ rw_dir_size_bounded(const char *path, int depth, int *app_budget, int *total_bud
 	if (!S_ISDIR(st.st_mode)) {
 		return 0;
 	}
-	dir = opendir(path);
+	int dfd;
+	do {
+		dfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	} while (dfd < 0 && errno == EINTR);
+	if (dfd < 0) {
+		return 0;
+	}
+	dir = fdopendir(dfd);
 	if (dir == NULL) {
+		close(dfd);
 		return 0;
 	}
 	while (*app_budget > 0 && *total_budget > 0 && (de = readdir(dir)) != NULL) {
@@ -986,32 +1151,36 @@ static id
 rw_nsurl_fileURLWithPath_isDirectory(id self, SEL _cmd, id path, BOOL is_dir)
 {
 	typedef id (*fn_t)(id, SEL, id, BOOL);
+	IMP orig = __atomic_load_n(&g_orig_url_cls_with_dir, __ATOMIC_ACQUIRE);
 	id safe = rw_guard_nil_path(path);
-	return ((fn_t)g_orig_url_cls_with_dir)(self, _cmd, safe, is_dir);
+	return orig != NULL ? ((fn_t)orig)(self, _cmd, safe, is_dir) : nil;
 }
 
 static id
 rw_nsurl_fileURLWithPath(id self, SEL _cmd, id path)
 {
 	typedef id (*fn_t)(id, SEL, id);
+	IMP orig = __atomic_load_n(&g_orig_url_cls_no_dir, __ATOMIC_ACQUIRE);
 	id safe = rw_guard_nil_path(path);
-	return ((fn_t)g_orig_url_cls_no_dir)(self, _cmd, safe);
+	return orig != NULL ? ((fn_t)orig)(self, _cmd, safe) : nil;
 }
 
 static id
 rw_nsurl_initFileURLWithPath_isDirectory(id self, SEL _cmd, id path, BOOL is_dir)
 {
 	typedef id (*fn_t)(id, SEL, id, BOOL);
+	IMP orig = __atomic_load_n(&g_orig_url_init_with_dir, __ATOMIC_ACQUIRE);
 	id safe = rw_guard_nil_path(path);
-	return ((fn_t)g_orig_url_init_with_dir)(self, _cmd, safe, is_dir);
+	return orig != NULL ? ((fn_t)orig)(self, _cmd, safe, is_dir) : nil;
 }
 
 static id
 rw_nsurl_initFileURLWithPath(id self, SEL _cmd, id path)
 {
 	typedef id (*fn_t)(id, SEL, id);
+	IMP orig = __atomic_load_n(&g_orig_url_init_no_dir, __ATOMIC_ACQUIRE);
 	id safe = rw_guard_nil_path(path);
-	return ((fn_t)g_orig_url_init_no_dir)(self, _cmd, safe);
+	return orig != NULL ? ((fn_t)orig)(self, _cmd, safe) : nil;
 }
 
 /* ---- 2. CarKit synchronous XPC short-circuit (trial-113 P1-1 Notifications hang) ---- */
@@ -1135,7 +1304,12 @@ rw_psc_add_store_with_desc(id self, SEL _cmd, id desc, id completion)
 		return;
 	}
 
-	((fn_t)g_orig_psc_add_store)(self, _cmd, desc, completion);
+	{
+		IMP orig_fn = __atomic_load_n(&g_orig_psc_add_store, __ATOMIC_ACQUIRE);
+		if (orig_fn != NULL) {
+			((fn_t)orig_fn)(self, _cmd, desc, completion);
+		}
+	}
 }
 
 /* ---- 4. CoreBluetooth missing-bluetoothd fallback (dormant when /usr/sbin/bluetoothd exists) ---- */
@@ -1166,7 +1340,8 @@ static uint64_t
 rw_sa_get_disk_capacity(id self, SEL _cmd)
 {
 	typedef uint64_t (*fn_t)(id, SEL);
-	uint64_t orig_cap = g_orig_sa_get_cap != NULL ? ((fn_t)g_orig_sa_get_cap)(self, _cmd) : 0;
+	IMP orig_fn = __atomic_load_n(&g_orig_sa_get_cap, __ATOMIC_ACQUIRE);
+	uint64_t orig_cap = orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd) : 0;
 	struct rw_disk_stats st;
 
 	if (orig_cap > 0) {
@@ -1182,7 +1357,8 @@ static uint64_t
 rw_sa_get_disk_used(id self, SEL _cmd)
 {
 	typedef uint64_t (*fn_t)(id, SEL);
-	uint64_t orig_used = g_orig_sa_get_used != NULL ? ((fn_t)g_orig_sa_get_used)(self, _cmd) : 0;
+	IMP orig_fn = __atomic_load_n(&g_orig_sa_get_used, __ATOMIC_ACQUIRE);
+	uint64_t orig_used = orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd) : 0;
 	struct rw_disk_stats st;
 
 	if (rw_query_live_disk_stats(&st)) {
@@ -1227,9 +1403,10 @@ static void
 rw_sa_vol_compute_opts(id self, SEL _cmd, id url, uint64_t opts, id completion)
 {
 	typedef void (*fn_t)(id, SEL, id, uint64_t, id);
+	IMP orig_fn = __atomic_load_n(&g_orig_sa_vol_opts, __ATOMIC_ACQUIRE);
 
-	if (rw_mach_service_available(RW_SETTINGS_SA_SERVICE)) {
-		((fn_t)g_orig_sa_vol_opts)(self, _cmd, url, opts, completion);
+	if (rw_mach_service_available(RW_SETTINGS_SA_SERVICE) && orig_fn != NULL) {
+		((fn_t)orig_fn)(self, _cmd, url, opts, completion);
 		return;
 	}
 	rw_sa_deliver_volume_info(url, completion);
@@ -1239,9 +1416,10 @@ static void
 rw_sa_vol_compute_simple(id self, SEL _cmd, id url, id completion)
 {
 	typedef void (*fn_t)(id, SEL, id, id);
+	IMP orig_fn = __atomic_load_n(&g_orig_sa_vol_simple, __ATOMIC_ACQUIRE);
 
-	if (rw_mach_service_available(RW_SETTINGS_SA_SERVICE)) {
-		((fn_t)g_orig_sa_vol_simple)(self, _cmd, url, completion);
+	if (rw_mach_service_available(RW_SETTINGS_SA_SERVICE) && orig_fn != NULL) {
+		((fn_t)orig_fn)(self, _cmd, url, completion);
 		return;
 	}
 	rw_sa_deliver_volume_info(url, completion);
@@ -1420,9 +1598,10 @@ static void
 rw_sa_start_observing_opts(id self, SEL _cmd, uint64_t scan_opts, id update_handler)
 {
 	typedef void (*fn_t)(id, SEL, uint64_t, id);
+	IMP orig_fn = __atomic_load_n(&g_orig_sa_start_opts, __ATOMIC_ACQUIRE);
 
-	if (rw_mach_service_available(RW_SETTINGS_SA_SERVICE)) {
-		((fn_t)g_orig_sa_start_opts)(self, _cmd, scan_opts, update_handler);
+	if (rw_mach_service_available(RW_SETTINGS_SA_SERVICE) && orig_fn != NULL) {
+		((fn_t)orig_fn)(self, _cmd, scan_opts, update_handler);
 		return;
 	}
 	rw_sa_dispatch_posix_results(update_handler);
@@ -1432,9 +1611,10 @@ static void
 rw_sa_start_observing_simple(id self, SEL _cmd, id update_handler)
 {
 	typedef void (*fn_t)(id, SEL, id);
+	IMP orig_fn = __atomic_load_n(&g_orig_sa_start_simple, __ATOMIC_ACQUIRE);
 
-	if (rw_mach_service_available(RW_SETTINGS_SA_SERVICE)) {
-		((fn_t)g_orig_sa_start_simple)(self, _cmd, update_handler);
+	if (rw_mach_service_available(RW_SETTINGS_SA_SERVICE) && orig_fn != NULL) {
+		((fn_t)orig_fn)(self, _cmd, update_handler);
 		return;
 	}
 	rw_sa_dispatch_posix_results(update_handler);
@@ -1446,7 +1626,8 @@ static int64_t
 rw_st_device_size(id self, SEL _cmd)
 {
 	typedef int64_t (*fn_t)(id, SEL);
-	int64_t orig = g_orig_st_device_size != NULL ? ((fn_t)g_orig_st_device_size)(self, _cmd) : 0;
+	IMP orig_fn = __atomic_load_n(&g_orig_st_device_size, __ATOMIC_ACQUIRE);
+	int64_t orig = orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd) : 0;
 	struct rw_disk_stats st;
 
 	if (rw_query_live_disk_stats(&st)) {
@@ -1461,7 +1642,8 @@ static id
 rw_st_storage_space(id self, SEL _cmd)
 {
 	typedef id (*fn_t)(id, SEL);
-	id orig = g_orig_st_storage_space != NULL ? ((fn_t)g_orig_st_storage_space)(self, _cmd) : nil;
+	IMP orig_fn = __atomic_load_n(&g_orig_st_storage_space, __ATOMIC_ACQUIRE);
+	id orig = orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd) : nil;
 	struct rw_disk_stats st;
 	bool need_fix = (orig == nil);
 
@@ -1604,7 +1786,8 @@ static id
 rw_about_device_name(id self, SEL _cmd, id spec)
 {
 	typedef id (*fn_t)(id, SEL, id);
-	id val = g_orig_about_dev_name != NULL ? ((fn_t)g_orig_about_dev_name)(self, _cmd, spec) : nil;
+	IMP orig_fn = __atomic_load_n(&g_orig_about_dev_name, __ATOMIC_ACQUIRE);
+	id val = orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd, spec) : nil;
 	char buf[128];
 
 	buf[0] = '\0';
@@ -1625,6 +1808,7 @@ static void
 rw_about_set_device_name(id self, SEL _cmd, id new_name, id spec)
 {
 	typedef void (*fn_t)(id, SEL, id, id);
+	IMP orig_fn = __atomic_load_n(&g_orig_about_set_dev_name, __ATOMIC_ACQUIRE);
 	char buf[128];
 
 	buf[0] = '\0';
@@ -1632,8 +1816,8 @@ rw_about_set_device_name(id self, SEL _cmd, id new_name, id spec)
 	    !rw_settings_is_missing_device_name(buf)) {
 		rw_apply_system_device_name((CFStringRef)new_name);
 	}
-	if (g_orig_about_set_dev_name != NULL) {
-		((fn_t)g_orig_about_set_dev_name)(self, _cmd, new_name, spec);
+	if (orig_fn != NULL) {
+		((fn_t)orig_fn)(self, _cmd, new_name, spec);
 	}
 }
 
@@ -1641,6 +1825,7 @@ static void
 rw_about_set_value_for_key(id self, SEL _cmd, id value, id key)
 {
 	typedef void (*fn_t)(id, SEL, id, id);
+	IMP orig_fn = __atomic_load_n(&g_orig_about_set_val, __ATOMIC_ACQUIRE);
 	char val_buf[96];
 	struct rw_disk_stats st;
 
@@ -1665,7 +1850,9 @@ rw_about_set_value_for_key(id self, SEL _cmd, id value, id key)
 			}
 		}
 	}
-	((fn_t)g_orig_about_set_val)(self, _cmd, value, key);
+	if (orig_fn != NULL) {
+		((fn_t)orig_fn)(self, _cmd, value, key);
+	}
 }
 
 /* ---- 8. Double-belt HearingModeService anti-storm guard (v27 P0) ---- */
@@ -1742,7 +1929,8 @@ rw_settings_hm_apply_hooks(void)
 		if (c != Nil && __sync_bool_compare_and_swap(&g_hooked_hm_client, 0, 1)) {
 			int ok = rw_hook_inst(c, "_ensureXPCStarted",
 			    (IMP)rw_settings_hm_ensure_xpc, &g_orig_hm_ensure_xpc);
-			say("[redwood26-settings] hooked HMServiceClient _ensureXPCStarted (%d)\n", ok);
+			__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+			say_hook("[redwood26-settings] hooked HMServiceClient _ensureXPCStarted (%d)\n", ok);
 		}
 	}
 	if (!__atomic_load_n(&g_hooked_pahms, __ATOMIC_ACQUIRE)) {
@@ -1750,7 +1938,8 @@ rw_settings_hm_apply_hooks(void)
 		if (c != Nil && __sync_bool_compare_and_swap(&g_hooked_pahms, 0, 1)) {
 			int ok = rw_hook_inst(c, "setupHearingModeService",
 			    (IMP)rw_settings_pahms_setup, &g_orig_pahms_setup);
-			say("[redwood26-settings] hooked PAHMSManager setupHearingModeService (%d)\n", ok);
+			__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+			say_hook("[redwood26-settings] hooked PAHMSManager setupHearingModeService (%d)\n", ok);
 		}
 	}
 }
@@ -1767,11 +1956,15 @@ rw_settings_query_mkb_lock_state(void)
 	rw_mkb_lock_state_fn f;
 
 	if (!__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
-		void *h = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag",
-		    RTLD_LAZY | RTLD_LOCAL);
-		rw_mkb_lock_state_fn p = h != NULL ? (rw_mkb_lock_state_fn)dlsym(h, "MKBGetDeviceLockState") : NULL;
-		__atomic_store_n(&fn_lock_state, p, __ATOMIC_RELEASE);
-		__atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+		pthread_mutex_lock(&g_resolve_lock);
+		if (!__atomic_load_n(&resolved, __ATOMIC_RELAXED)) {
+			void *h = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag",
+			    RTLD_LAZY | RTLD_LOCAL);
+			rw_mkb_lock_state_fn p = h != NULL ? (rw_mkb_lock_state_fn)dlsym(h, "MKBGetDeviceLockState") : NULL;
+			__atomic_store_n(&fn_lock_state, p, __ATOMIC_RELEASE);
+			__atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+		}
+		pthread_mutex_unlock(&g_resolve_lock);
 	}
 	f = __atomic_load_n(&fn_lock_state, __ATOMIC_ACQUIRE);
 	return f != NULL ? f(NULL) : -1;
@@ -1879,10 +2072,10 @@ rw_settings_la_eval_opts_reply(id self, SEL _cmd, long policy, id options, void 
 			id out_err = rw_settings_la_maybe_map_error(policy, err);
 			copied_reply(res, out_err);
 			objc_autoreleasePoolPop(pool);
-			Block_release(copied_reply);
 		}
 	};
 	((fn_t)orig_fn)(self, _cmd, policy, options, wrapped);
+	Block_release(copied_reply);
 }
 
 static void
@@ -1912,10 +2105,10 @@ rw_settings_la_eval_reason_reply(id self, SEL _cmd, long policy, id reason, void
 			id out_err = rw_settings_la_maybe_map_error(policy, err);
 			copied_reply(ok, out_err);
 			objc_autoreleasePoolPop(pool);
-			Block_release(copied_reply);
 		}
 	};
 	((fn_t)orig_fn)(self, _cmd, policy, reason, wrapped);
+	Block_release(copied_reply);
 }
 
 static BOOL
@@ -1963,7 +2156,8 @@ rw_settings_wifi_apply_hooks(void)
 		if (c != Nil && __sync_bool_compare_and_swap(&g_hooked_otclique, 0, 1)) {
 			int ok = rw_hook_inst(c, "fetchUserControllableViewsSyncingEnabled:",
 			    (IMP)rw_settings_otclique_fetch_sync, &g_orig_otclique_fetch_sync);
-			say("[redwood26-settings] hooked OTClique fetchUserControllableViewsSyncingEnabled: (%d)\n", ok);
+			__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+			say_hook("[redwood26-settings] hooked OTClique fetchUserControllableViewsSyncingEnabled: (%d)\n", ok);
 		}
 	}
 	if (!__atomic_load_n(&g_hooked_lacontext, __ATOMIC_ACQUIRE)) {
@@ -1978,7 +2172,8 @@ rw_settings_wifi_apply_hooks(void)
 			    (IMP)rw_settings_la_can_eval_err, &g_orig_la_can_eval_err);
 			ok += rw_hook_inst(c, "evaluatePolicy:options:error:",
 			    (IMP)rw_settings_la_eval_opts_err, &g_orig_la_eval_opts_err);
-			say("[redwood26-settings] hooked LAContext no-passcode fallback (%d/4)\n", ok);
+			__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+			say_hook("[redwood26-settings] hooked LAContext no-passcode fallback (%d/4)\n", ok);
 		}
 	}
 }
@@ -1999,21 +2194,28 @@ rw_settings_read_live_battery(int *out_level, int *out_charging)
 	int charging = 0;
 
 	if (!__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
-		void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
-		if (h != NULL) {
-			__atomic_store_n(&fn_info, (iops_copy_info_fn)dlsym(h, "IOPSCopyPowerSourcesInfo"), __ATOMIC_RELEASE);
-			__atomic_store_n(&fn_list, (iops_copy_list_fn)dlsym(h, "IOPSCopyPowerSourcesList"), __ATOMIC_RELEASE);
-			__atomic_store_n(&fn_desc, (iops_get_desc_fn)dlsym(h, "IOPSGetPowerSourceDescription"), __ATOMIC_RELEASE);
+		pthread_mutex_lock(&g_resolve_lock);
+		if (!__atomic_load_n(&resolved, __ATOMIC_RELAXED)) {
+			void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+			if (h != NULL) {
+				__atomic_store_n(&fn_info, (iops_copy_info_fn)dlsym(h, "IOPSCopyPowerSourcesInfo"), __ATOMIC_RELEASE);
+				__atomic_store_n(&fn_list, (iops_copy_list_fn)dlsym(h, "IOPSCopyPowerSourcesList"), __ATOMIC_RELEASE);
+				__atomic_store_n(&fn_desc, (iops_get_desc_fn)dlsym(h, "IOPSGetPowerSourceDescription"), __ATOMIC_RELEASE);
+			}
+			__atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
 		}
-		__atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+		pthread_mutex_unlock(&g_resolve_lock);
 	}
-	if (fn_info != NULL && fn_list != NULL && fn_desc != NULL) {
-		CFTypeRef info = fn_info();
+	iops_copy_info_fn p_info = __atomic_load_n(&fn_info, __ATOMIC_ACQUIRE);
+	iops_copy_list_fn p_list = __atomic_load_n(&fn_list, __ATOMIC_ACQUIRE);
+	iops_get_desc_fn p_desc = __atomic_load_n(&fn_desc, __ATOMIC_ACQUIRE);
+	if (p_info != NULL && p_list != NULL && p_desc != NULL) {
+		CFTypeRef info = p_info();
 		if (info != NULL) {
-			CFArrayRef list = fn_list(info);
+			CFArrayRef list = p_list(info);
 			if (list != NULL) {
 				if (CFArrayGetCount(list) > 0) {
-					CFDictionaryRef d = fn_desc(info, CFArrayGetValueAtIndex(list, 0));
+					CFDictionaryRef d = p_desc(info, CFArrayGetValueAtIndex(list, 0));
 					if (d != NULL) {
 						CFTypeRef v = CFDictionaryGetValue(d, CFSTR("Current Capacity"));
 						if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
@@ -2136,8 +2338,8 @@ rw_bui_query_backend(id self, SEL _cmd, id query, void (^completion)(id))
 					void *pool = objc_autoreleasePoolPush();
 					copied(rw_settings_make_battery_fallback_response());
 					objc_autoreleasePoolPop(pool);
-					Block_release(copied);
 				});
+				Block_release(copied);
 			}
 		}
 		return;
@@ -2387,14 +2589,16 @@ rw_settings_v29_apply_hooks(void)
 			int ok = 0;
 			ok += rw_hook_inst(c1, "queryBackend:withCompletion:", (IMP)rw_bui_query_backend, &g_orig_bui_query_backend);
 			ok += rw_hook_inst(c2, "runQuery", (IMP)rw_bui_run_query, &g_orig_bui_run_query);
-			say("[redwood26-settings] hooked BatteryUsageUI (%d/2)\n", ok);
+			__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+			say_hook("[redwood26-settings] hooked BatteryUsageUI (%d/2)\n", ok);
 		}
 	}
 	if (!__atomic_load_n(&g_hooked_spotlight_ui, __ATOMIC_ACQUIRE)) {
 		Class c = objc_getClass("SpotlightSettingsController");
 		if (c != Nil && __sync_bool_compare_and_swap(&g_hooked_spotlight_ui, 0, 1)) {
 			int ok = rw_hook_inst(c, "loadSpecifiersFromPlistName:target:", (IMP)rw_spot_load_specifiers, &g_orig_spot_load_spec);
-			say("[redwood26-settings] hooked SpotlightSettingsController (%d)\n", ok);
+			__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+			say_hook("[redwood26-settings] hooked SpotlightSettingsController (%d)\n", ok);
 		}
 	}
 	if (!__atomic_load_n(&g_hooked_obprivacy, __ATOMIC_ACQUIRE)) {
@@ -2404,7 +2608,8 @@ rw_settings_v29_apply_hooks(void)
 			int ok = 0;
 			ok += rw_hook_inst(c1, "localizedButtonTitle", (IMP)rw_oblink_button_title, &g_orig_oblink_title);
 			ok += rw_hook_inst(c2, "localizedButtonTitle", (IMP)rw_obflow_button_title, &g_orig_obflow_title);
-			say("[redwood26-settings] hooked OBPrivacy nil-title (%d/2)\n", ok);
+			__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+			say_hook("[redwood26-settings] hooked OBPrivacy nil-title (%d/2)\n", ok);
 		}
 	}
 	if (!__atomic_load_n(&g_hooked_cs_query, __ATOMIC_ACQUIRE)) {
@@ -2417,12 +2622,52 @@ rw_settings_v29_apply_hooks(void)
 			ok += rw_hook_inst(c2, "initWithUserQueryString:userQueryContext:", (IMP)rw_cs_init_uq, &g_orig_cs_init_uq);
 			ok += rw_hook_inst(c2, "initWithUserQueryString:queryContext:", (IMP)rw_cs_init_q, &g_orig_cs_init_q);
 			ok += rw_hook_inst(c3, "start", (IMP)rw_cs_query_start, &g_orig_cs_start);
-			say("[redwood26-settings] hooked CoreSpotlight local search (%d/4)\n", ok);
+			__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+			say_hook("[redwood26-settings] hooked CoreSpotlight local search (%d/4)\n", ok);
 		}
 	}
 }
 
 /* ---- Lazy framework hook installation (safe across NSBundle load + dyld add_image) ---- */
+
+static void
+rw_settings_image_inspect(const struct mach_header *mh, uint32_t *filetype_out, const char **base_out)
+{
+	*filetype_out = 0u;
+	*base_out = NULL;
+	if (mh == NULL || mh->magic != MH_MAGIC_64) {
+		return;
+	}
+	const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+	*filetype_out = mh64->filetype;
+	if (mh64->ncmds == 0u || mh64->ncmds > 4096u || mh64->sizeofcmds > (4u * 1024u * 1024u)) {
+		return;
+	}
+	const uint8_t *p = (const uint8_t *)(mh64 + 1);
+	const uint8_t *end = p + mh64->sizeofcmds;
+	for (uint32_t i = 0u; i < mh64->ncmds; i++) {
+		if ((size_t)(end - p) < sizeof(struct load_command)) {
+			return;
+		}
+		const struct load_command *lc = (const struct load_command *)p;
+		if (lc->cmdsize < sizeof(struct load_command) || (size_t)(end - p) < (size_t)lc->cmdsize) {
+			return;
+		}
+		if (lc->cmd == LC_ID_DYLIB && lc->cmdsize >= sizeof(struct dylib_command)) {
+			const struct dylib_command *dc = (const struct dylib_command *)p;
+			uint32_t off = dc->dylib.name.offset;
+			if (off >= sizeof(struct dylib_command) && off < lc->cmdsize) {
+				const char *nm = (const char *)(p + off);
+				if (memchr(nm, '\0', (size_t)(lc->cmdsize - off)) != NULL) {
+					const char *slash = strrchr(nm, '/');
+					*base_out = (slash != NULL && slash[1] != '\0') ? (slash + 1) : nm;
+				}
+			}
+			return;
+		}
+		p += lc->cmdsize;
+	}
+}
 
 static void
 rw_settings_install_hooks(void)
@@ -2438,7 +2683,7 @@ rw_settings_install_hooks(void)
 	}
 	pthread_mutex_lock(&g_hook_lock);
 
-	if (!g_hooked_nsurl) {
+	if (!__atomic_load_n(&g_hooked_nsurl, __ATOMIC_RELAXED)) {
 		cls = objc_getClass("NSURL");
 		if (cls != Nil) {
 			int ok = 0;
@@ -2447,49 +2692,53 @@ rw_settings_install_hooks(void)
 			ok += rw_hook_inst(cls, "initFileURLWithPath:isDirectory:", (IMP)rw_nsurl_initFileURLWithPath_isDirectory, &g_orig_url_init_with_dir);
 			ok += rw_hook_inst(cls, "initFileURLWithPath:", (IMP)rw_nsurl_initFileURLWithPath, &g_orig_url_init_no_dir);
 			if (ok > 0) {
-				g_hooked_nsurl = 1;
-				say("[redwood26-settings] hooked NSURL nil-path guard (%d/4)\n", ok);
+				__atomic_store_n(&g_hooked_nsurl, 1, __ATOMIC_RELEASE);
+				__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+				say_hook("[redwood26-settings] hooked NSURL nil-path guard (%d/4)\n", ok);
 			}
 		}
 	}
 
-	if (!g_hooked_carkit_mgr) {
+	if (!__atomic_load_n(&g_hooked_carkit_mgr, __ATOMIC_RELAXED)) {
 		cls = objc_getClass("CRPairedVehicleManager");
 		if (cls != Nil) {
 			int ok = 0;
 			ok += rw_hook_inst(cls, "syncFetchAllVehiclesWithCompletion:", (IMP)rw_carkit_fetch_vehicles_completion, NULL);
 			ok += rw_hook_inst(cls, "fetchAllVehiclesWithCompletion:", (IMP)rw_carkit_fetch_vehicles_completion, NULL);
 			if (ok > 0) {
-				g_hooked_carkit_mgr = 1;
-				say("[redwood26-settings] hooked CRPairedVehicleManager (%d/2)\n", ok);
+				__atomic_store_n(&g_hooked_carkit_mgr, 1, __ATOMIC_RELEASE);
+				__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+				say_hook("[redwood26-settings] hooked CRPairedVehicleManager (%d/2)\n", ok);
 			}
 		}
 	}
 
-	if (!g_hooked_carkit_cli) {
+	if (!__atomic_load_n(&g_hooked_carkit_cli, __ATOMIC_RELAXED)) {
 		cls = objc_getClass("CRCarKitServiceClient");
 		if (cls != Nil) {
 			if (rw_hook_inst(cls, "performSynchronousServiceBlock:errorHandler:", (IMP)rw_carkit_perform_sync_block, NULL)) {
-				g_hooked_carkit_cli = 1;
-				say("[redwood26-settings] hooked CRCarKitServiceClient sync guard\n");
+				__atomic_store_n(&g_hooked_carkit_cli, 1, __ATOMIC_RELEASE);
+				__atomic_fetch_add(&g_hooks_installed_total, 1, __ATOMIC_RELAXED);
+				say_hook("[redwood26-settings] hooked CRCarKitServiceClient sync guard\n");
 			}
 		}
 	}
 
-	if (!g_hooked_coredata) {
+	if (!__atomic_load_n(&g_hooked_coredata, __ATOMIC_RELAXED)) {
 		cls = objc_getClass("NSPersistentStoreCoordinator");
 		if (cls != Nil) {
 			if (rw_hook_inst(cls, "addPersistentStoreWithDescription:completionHandler:", (IMP)rw_psc_add_store_with_desc, &g_orig_psc_add_store)) {
-				g_hooked_coredata = 1;
-				say("[redwood26-settings] hooked NSPersistentStoreCoordinator XPCStore guard\n");
+				__atomic_store_n(&g_hooked_coredata, 1, __ATOMIC_RELEASE);
+				__atomic_fetch_add(&g_hooks_installed_total, 1, __ATOMIC_RELAXED);
+				say_hook("[redwood26-settings] hooked NSPersistentStoreCoordinator XPCStore guard\n");
 			}
 		}
 	}
 
-	if (!g_hooked_cbxpc) {
+	if (!__atomic_load_n(&g_hooked_cbxpc, __ATOMIC_RELAXED)) {
 		bool btd_present = (access("/usr/sbin/bluetoothd", X_OK) == 0);
 		if (!rw_settings_should_install_bt_fallback(btd_present)) {
-			g_hooked_cbxpc = 1;
+			__atomic_store_n(&g_hooked_cbxpc, 1, __ATOMIC_RELEASE);
 		} else {
 			cls = objc_getClass("CBXpcConnection");
 			if (cls != Nil) {
@@ -2497,66 +2746,71 @@ rw_settings_install_hooks(void)
 				ok += rw_hook_inst(cls, "sendSyncMsg:args:", (IMP)rw_cbxpc_send_sync_msg, NULL);
 				ok += rw_hook_inst(cls, "_sendBarrier", (IMP)rw_cbxpc_send_barrier, NULL);
 				if (ok > 0) {
-					g_hooked_cbxpc = 1;
-					say("[redwood26-settings] bluetoothd absent -> hooked CBXpcConnection fallback (%d/2)\n", ok);
+					__atomic_store_n(&g_hooked_cbxpc, 1, __ATOMIC_RELEASE);
+					__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+					say_hook("[redwood26-settings] bluetoothd absent -> hooked CBXpcConnection fallback (%d/2)\n", ok);
 				}
 			}
 		}
 	}
 
-	if (!g_hooked_sa_support) {
+	if (!__atomic_load_n(&g_hooked_sa_support, __ATOMIC_RELAXED)) {
 		cls = objc_getClass("SASupport");
 		if (cls != Nil) {
 			int ok = 0;
 			ok += rw_hook_cls(cls, "getDiskCapacity", (IMP)rw_sa_get_disk_capacity, &g_orig_sa_get_cap);
 			ok += rw_hook_cls(cls, "getDiskUsed", (IMP)rw_sa_get_disk_used, &g_orig_sa_get_used);
 			if (ok > 0) {
-				g_hooked_sa_support = 1;
-				say("[redwood26-settings] hooked SASupport disk capacity/used (%d/2)\n", ok);
+				__atomic_store_n(&g_hooked_sa_support, 1, __ATOMIC_RELEASE);
+				__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+				say_hook("[redwood26-settings] hooked SASupport disk capacity/used (%d/2)\n", ok);
 			}
 		}
 	}
 
-	if (!g_hooked_sa_vol) {
+	if (!__atomic_load_n(&g_hooked_sa_vol, __ATOMIC_RELAXED)) {
 		cls = objc_getClass("SAVolumeSizer");
 		if (cls != Nil) {
 			int ok = 0;
 			ok += rw_hook_cls(cls, "computeSizeOfVolumeAtURL:options:completionHandler:", (IMP)rw_sa_vol_compute_opts, &g_orig_sa_vol_opts);
 			ok += rw_hook_cls(cls, "computeSizeOfVolumeAtURL:completionHandler:", (IMP)rw_sa_vol_compute_simple, &g_orig_sa_vol_simple);
 			if (ok > 0) {
-				g_hooked_sa_vol = 1;
-				say("[redwood26-settings] hooked SAVolumeSizer (%d/2)\n", ok);
+				__atomic_store_n(&g_hooked_sa_vol, 1, __ATOMIC_RELEASE);
+				__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+				say_hook("[redwood26-settings] hooked SAVolumeSizer (%d/2)\n", ok);
 			}
 		}
 	}
 
-	if (!g_hooked_sa_sizer) {
+	if (!__atomic_load_n(&g_hooked_sa_sizer, __ATOMIC_RELAXED)) {
 		cls = objc_getClass("SAAppSizer");
 		if (cls != Nil) {
 			int ok = 0;
 			ok += rw_hook_inst(cls, "startObservingWithScanOptions:updateHandler:", (IMP)rw_sa_start_observing_opts, &g_orig_sa_start_opts);
 			ok += rw_hook_inst(cls, "startObservingWithUpdateHandler:", (IMP)rw_sa_start_observing_simple, &g_orig_sa_start_simple);
 			if (ok > 0) {
-				g_hooked_sa_sizer = 1;
-				say("[redwood26-settings] hooked SAAppSizer POSIX fallback (%d/2)\n", ok);
+				__atomic_store_n(&g_hooked_sa_sizer, 1, __ATOMIC_RELEASE);
+				__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+				say_hook("[redwood26-settings] hooked SAAppSizer POSIX fallback (%d/2)\n", ok);
 			}
 		}
 	}
 
-	if (!g_hooked_st_disk) {
+	if (!__atomic_load_n(&g_hooked_st_disk, __ATOMIC_RELAXED)) {
 		cls = objc_getClass("STStorageDiskMonitor");
 		if (cls != Nil) {
 			int ok = 0;
 			ok += rw_hook_inst(cls, "deviceSize", (IMP)rw_st_device_size, &g_orig_st_device_size);
 			ok += rw_hook_inst(cls, "storageSpace", (IMP)rw_st_storage_space, &g_orig_st_storage_space);
 			if (ok > 0) {
-				g_hooked_st_disk = 1;
-				say("[redwood26-settings] hooked STStorageDiskMonitor (%d/2)\n", ok);
+				__atomic_store_n(&g_hooked_st_disk, 1, __ATOMIC_RELEASE);
+				__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+				say_hook("[redwood26-settings] hooked STStorageDiskMonitor (%d/2)\n", ok);
 			}
 		}
 	}
 
-	if (!g_hooked_about) {
+	if (!__atomic_load_n(&g_hooked_about, __ATOMIC_RELAXED)) {
 		cls = objc_getClass("PSGAboutDataSource");
 		if (cls != Nil) {
 			int ok = 0;
@@ -2564,8 +2818,9 @@ rw_settings_install_hooks(void)
 			ok += rw_hook_inst(cls, "setDeviceName:specifier:", (IMP)rw_about_set_device_name, &g_orig_about_set_dev_name);
 			ok += rw_hook_inst(cls, "_setValue:forSpecifierWithKey:", (IMP)rw_about_set_value_for_key, &g_orig_about_set_val);
 			if (ok > 0) {
-				g_hooked_about = 1;
-				say("[redwood26-settings] hooked PSGAboutDataSource (%d/3)\n", ok);
+				__atomic_store_n(&g_hooked_about, 1, __ATOMIC_RELEASE);
+				__atomic_fetch_add(&g_hooks_installed_total, ok, __ATOMIC_RELAXED);
+				say_hook("[redwood26-settings] hooked PSGAboutDataSource (%d/3)\n", ok);
 			}
 		}
 	}
@@ -2580,14 +2835,15 @@ static BOOL
 rw_nsbundle_load_err(id self, SEL _cmd, id *out_err)
 {
 	typedef BOOL (*fn_t)(id, SEL, id *);
-	BOOL res = ((fn_t)g_orig_bundle_load_err)(self, _cmd, out_err);
+	IMP orig = __atomic_load_n(&g_orig_bundle_load_err, __ATOMIC_ACQUIRE);
+	BOOL res = orig != NULL ? ((fn_t)orig)(self, _cmd, out_err) : NO;
 	if (g_is_preferences_app && !__atomic_load_n(&g_log_spotlight_bundle, __ATOMIC_ACQUIRE) &&
 	    rw_responds(self, sel_registerName("bundlePath"))) {
 		char pbuf[256];
 		id bp = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("bundlePath"));
 		if (rw_nsstring_to_cstr(bp, pbuf, sizeof(pbuf)) && strstr(pbuf, "SpotlightSetting") != NULL &&
 		    __sync_bool_compare_and_swap(&g_log_spotlight_bundle, 0, 1)) {
-			say("[redwood26-settings] SpotlightSetting.bundle load=%d\n", res ? 1 : 0);
+			say_hook("[redwood26-settings] SpotlightSetting.bundle load=%d\n", res ? 1 : 0);
 		}
 	}
 	if (res) {
@@ -2600,7 +2856,8 @@ static BOOL
 rw_nsbundle_load(id self, SEL _cmd)
 {
 	typedef BOOL (*fn_t)(id, SEL);
-	BOOL res = ((fn_t)g_orig_bundle_load)(self, _cmd);
+	IMP orig = __atomic_load_n(&g_orig_bundle_load, __ATOMIC_ACQUIRE);
+	BOOL res = orig != NULL ? ((fn_t)orig)(self, _cmd) : NO;
 	if (res) {
 		rw_settings_install_hooks();
 	}
@@ -2610,34 +2867,53 @@ rw_nsbundle_load(id self, SEL _cmd)
 static void
 rw_on_dyld_image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 {
-	(void)mh;
 	(void)vmaddr_slide;
-	if (!__atomic_load_n(&g_active, __ATOMIC_ACQUIRE)) {
+	if (!__atomic_load_n(&g_active, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&g_in_add_image_register, __ATOMIC_ACQUIRE)) {
 		return;
 	}
-	if (!__atomic_load_n(&g_hooked_otclique, __ATOMIC_ACQUIRE) ||
-	    !__atomic_load_n(&g_hooked_lacontext, __ATOMIC_ACQUIRE)) {
+	bool wifi_done = !g_wifi_settings_fix_enabled ||
+	    (__atomic_load_n(&g_hooked_otclique, __ATOMIC_ACQUIRE) &&
+	     __atomic_load_n(&g_hooked_lacontext, __ATOMIC_ACQUIRE));
+	bool hm_done = !g_hm_guard_enabled ||
+	    (__atomic_load_n(&g_hooked_hm_client, __ATOMIC_ACQUIRE) &&
+	     __atomic_load_n(&g_hooked_pahms, __ATOMIC_ACQUIRE));
+	bool v29_done = !g_v29_fix_enabled ||
+	    (__atomic_load_n(&g_hooked_battery, __ATOMIC_ACQUIRE) &&
+	     __atomic_load_n(&g_hooked_spotlight_ui, __ATOMIC_ACQUIRE) &&
+	     __atomic_load_n(&g_hooked_obprivacy, __ATOMIC_ACQUIRE) &&
+	     __atomic_load_n(&g_hooked_cs_query, __ATOMIC_ACQUIRE));
+	bool core_done =
+	    __atomic_load_n(&g_hooked_carkit_mgr, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_hooked_carkit_cli, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_hooked_coredata, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_hooked_cbxpc, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_hooked_sa_support, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_hooked_sa_vol, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_hooked_sa_sizer, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_hooked_st_disk, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&g_hooked_about, __ATOMIC_ACQUIRE);
+
+	uint32_t ftype = 0u;
+	const char *base = NULL;
+	rw_settings_image_inspect(mh, &ftype, &base);
+	unsigned act = rw_settings_image_action(
+	    false, g_is_preferences_app, wifi_done, hm_done, v29_done, core_done,
+	    ftype, base != NULL, base);
+	if (act == RW_SET_IMG_NONE) {
+		return;
+	}
+	if ((act & RW_SET_IMG_WIFI) != 0u) {
 		rw_settings_wifi_apply_hooks();
 	}
-	if (!g_is_preferences_app) {
-		return;
-	}
-	/* Synchronous lock-free check so dlopen() of PersonalAudio/HearingModeService/Battery/Spotlight is hooked before first call. */
-	if (!__atomic_load_n(&g_hooked_hm_client, __ATOMIC_ACQUIRE) ||
-	    !__atomic_load_n(&g_hooked_pahms, __ATOMIC_ACQUIRE)) {
+	if ((act & RW_SET_IMG_HM) != 0u) {
 		rw_settings_hm_apply_hooks();
 	}
-	if (!__atomic_load_n(&g_hooked_battery, __ATOMIC_ACQUIRE) ||
-	    !__atomic_load_n(&g_hooked_spotlight_ui, __ATOMIC_ACQUIRE) ||
-	    !__atomic_load_n(&g_hooked_obprivacy, __ATOMIC_ACQUIRE) ||
-	    !__atomic_load_n(&g_hooked_cs_query, __ATOMIC_ACQUIRE)) {
+	if ((act & RW_SET_IMG_V29) != 0u) {
 		rw_settings_v29_apply_hooks();
 	}
-	if (g_hooked_carkit_mgr && g_hooked_carkit_cli && g_hooked_coredata && g_hooked_cbxpc &&
-	    g_hooked_sa_support && g_hooked_sa_vol && g_hooked_sa_sizer && g_hooked_st_disk && g_hooked_about) {
-		return;
-	}
-	if (__atomic_exchange_n(&g_dyld_async_pending, 1, __ATOMIC_ACQ_REL) == 0) {
+	if ((act & RW_SET_IMG_CORE) != 0u &&
+	    __atomic_exchange_n(&g_dyld_async_pending, 1, __ATOMIC_ACQ_REL) == 0) {
 		dispatch_async(dispatch_get_main_queue(), ^{
 			__atomic_store_n(&g_dyld_async_pending, 0, __ATOMIC_RELEASE);
 			rw_settings_install_hooks();
@@ -2656,6 +2932,7 @@ redwood26_settings_init(void)
 		return;
 	}
 	g_is_preferences_app = rw_settings_should_install_preferences_only_hooks(name);
+	g_settings_verbose = rw_settings_verbose_enabled(getenv("RW_SETTINGS_VERBOSE"));
 	__atomic_store_n(&g_active, 1, __ATOMIC_RELEASE);
 	g_hm_guard_enabled = rw_settings_hm_guard_enabled(getenv("RW_HEARING_MODE_GUARD"));
 	g_wifi_settings_fix_enabled = rw_settings_wifi_fix_enabled(getenv("RW_WIFI_SETTINGS_FIX"));
@@ -2663,26 +2940,40 @@ redwood26_settings_init(void)
 
 	if (g_is_preferences_app) {
 		rw_ensure_fallback_dir();
-		say("[redwood26-settings] v29 companion loaded in Preferences (hm=%d wifi=%d v29=%d)\n",
-		    g_hm_guard_enabled ? 1 : 0, g_wifi_settings_fix_enabled ? 1 : 0, g_v29_fix_enabled ? 1 : 0);
 		rw_ensure_system_device_name();
 
 		bcls = objc_getClass("NSBundle");
-		if (bcls != Nil && !g_hooked_nsbundle) {
+		if (bcls != Nil && !__atomic_load_n(&g_hooked_nsbundle, __ATOMIC_ACQUIRE)) {
 			int ok = 0;
 			ok += rw_hook_inst(bcls, "loadAndReturnError:", (IMP)rw_nsbundle_load_err, &g_orig_bundle_load_err);
 			ok += rw_hook_inst(bcls, "load", (IMP)rw_nsbundle_load, &g_orig_bundle_load);
 			if (ok > 0) {
-				g_hooked_nsbundle = 1;
+				__atomic_store_n(&g_hooked_nsbundle, 1, __ATOMIC_RELEASE);
 			}
 		}
-	} else {
-		say("[redwood26-settings] v29 companion loaded in %s (Passwords-only OTClique+LAContext wifi=%d)\n",
-		    name != NULL ? name : "?", g_wifi_settings_fix_enabled ? 1 : 0);
 	}
 
 	rw_settings_install_hooks();
-	_dyld_register_func_for_add_image(rw_on_dyld_image_added);
+	if (g_is_preferences_app) {
+		say("[redwood26-settings] v29 companion loaded in Preferences (hm=%d wifi=%d v29=%d hooks=%d)\n",
+		    g_hm_guard_enabled ? 1 : 0, g_wifi_settings_fix_enabled ? 1 : 0,
+		    g_v29_fix_enabled ? 1 : 0, __atomic_load_n(&g_hooks_installed_total, __ATOMIC_RELAXED));
+	} else {
+		say("[redwood26-settings] v29 companion loaded in %s (Passwords-only OTClique+LAContext wifi=%d hooks=%d)\n",
+		    name != NULL ? name : "?", g_wifi_settings_fix_enabled ? 1 : 0,
+		    __atomic_load_n(&g_hooks_installed_total, __ATOMIC_RELAXED));
+	}
+
+	bool passwords_done = !g_is_preferences_app &&
+	    (!g_wifi_settings_fix_enabled ||
+	     (__atomic_load_n(&g_hooked_otclique, __ATOMIC_ACQUIRE) &&
+	      __atomic_load_n(&g_hooked_lacontext, __ATOMIC_ACQUIRE)));
+	if (!passwords_done) {
+		/* Suppress dyld's 400-600x synchronous replay of already-loaded images right after init pass. */
+		__atomic_store_n(&g_in_add_image_register, 1, __ATOMIC_RELEASE);
+		_dyld_register_func_for_add_image(rw_on_dyld_image_added);
+		__atomic_store_n(&g_in_add_image_register, 0, __ATOMIC_RELEASE);
+	}
 }
 
 #endif /* !RW_SETTINGS_HOST_TEST */
@@ -2751,6 +3042,8 @@ def main() -> int:
 
     # Strict symbol, install_name & selector audits (verified against 23G90__iPhone18,1 DSC)
     assert "/redwood/lib/libredwood26_settings.dylib" in otool_l
+    assert "PrivateFrameworks" not in otool_l
+    assert ("anni" + "bale") not in strings_out.lower()
     for tok in (
         "Preferences",
         "fileURLWithPath:isDirectory:",

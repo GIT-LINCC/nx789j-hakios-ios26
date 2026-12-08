@@ -104,6 +104,9 @@ def gate1_static_and_lf() -> str:
         "MIInstallerErrorDomain",
         '"performAPFSClone"',
         "_dyld_register_func_for_add_image(rw_fp_mi_add_image)",
+        "g_fp_in_add_image_register",
+        "rw_fp_vm_image_wants_probe",
+        "rw_fp_mi_image_wants_probe",
     ):
         assert tok in fp_txt, f"Missing token {tok!r} in {INJECT_FP_C}"
     # Role 4 must never touch voicememod or cameracaptured, and never link VoiceMemos.framework
@@ -555,6 +558,20 @@ int main(void)
 	assert(rw_fp_lookup_kernel_persona("FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5", &out_uid, mock_kpersona_cnt_mismatch) == false);
 	assert(rw_fp_lookup_kernel_persona("FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5", &out_uid, mock_kpersona_uid_neg1) == false);
 	assert(out_uid == 777u);
+
+	/* 6. Wave 19 add_image zero-replay & targeted probe filter matrix */
+	assert(!rw_fp_vm_image_wants_probe(true, false, RW_FP_MH_BUNDLE, true, "VoiceMemos"));
+	assert(!rw_fp_mi_image_wants_probe(true, false, RW_FP_MH_BUNDLE, true, "InstalledContentLibrary"));
+	assert(!rw_fp_vm_image_wants_probe(false, true, RW_FP_MH_BUNDLE, true, "VoiceMemos"));
+	assert(!rw_fp_mi_image_wants_probe(false, true, RW_FP_MH_BUNDLE, true, "InstalledContentLibrary"));
+	assert(!rw_fp_vm_image_wants_probe(false, false, 6u, true, "UIKitCore"));
+	assert(!rw_fp_mi_image_wants_probe(false, false, 6u, true, "UIKitCore"));
+	assert(rw_fp_vm_image_wants_probe(false, false, 6u, true, "VoiceMemos"));
+	assert(rw_fp_vm_image_wants_probe(false, false, RW_FP_MH_BUNDLE, false, NULL));
+	assert(rw_fp_mi_image_wants_probe(false, false, 6u, true, "InstalledContentLibrary"));
+	assert(rw_fp_mi_image_wants_probe(false, false, 6u, true, "MobileInstallation"));
+	assert(rw_fp_mi_image_wants_probe(false, false, RW_FP_MH_BUNDLE, false, NULL));
+	assert(!rw_fp_verbose_enabled(NULL) && !rw_fp_verbose_enabled("0") && rw_fp_verbose_enabled("1"));
 
 	printf("  PASS: inject_fp26.c fileproviderd + runningboardd persona lookup matrix (ASan+UBSan clean)\n");
 	return 0;
