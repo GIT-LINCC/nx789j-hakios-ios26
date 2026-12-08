@@ -309,27 +309,33 @@ _Static_assert(offsetof(cam3ad_ofe_geolib_in_port_t, pImageFormat) == 0x08u, "pI
 _Static_assert(offsetof(cam3ad_ofe_geolib_in_port_t, pImageBuffer) == 0x20u, "pImageBuffer @+0x20");
 _Static_assert(offsetof(cam3ad_ofe_geolib_in_port_t, isEnabled)    == 0x28u, "isEnabled @+0x28");
 
-/* Binary-verified LSC502 Tintless232 64x48 Bayer Grid stats payload (0x54020 B = 344,096 B).
+/* Binary-verified LSC502 Tintless232 Bayer Grid stats payload (0x54020 B = 344,096 B).
  * Verified across:
- *   - libcamxofehwl.so:0x9eb80..0x9ebe0 (OFEHWLLSC502 reads OFEExecuteIn+0x8f0 pTintlessStats)
- *   - libhwliqinterface2.so:0x23d908..0x23d930 (satLimit @+0x0c..+0x18) & 0x23e1b4 (memcpy 0x54020 B)
- *   - libcamxtintlessalgo.so:0xab98..0xadc4 (flags bit 1 @+0x00, 3072 cells x 2 banks x 56 B @+0x20) */
+ *   - libcamxofehwl.so:0x9eb6c..0x9ebe0 (OFEHWLLSC502 forces w24=0 -> 32x24=768 cells, copies
+ *     OFEExecuteIn +0x370/+0x374/+0x398/+0x3b0/+0x3b4 & +0x8f0 pTintlessStats)
+ *   - libhwliqinterface2.so:0x23d908..0x23d9d0 (satLimit @+0x0c..+0x18, uqsub #1 -> 16382) & 0x23e1b4 (memcpy 0x54020 B)
+ *   - libcamxtintlessalgo.so:0xca58..0xca6c (TintlessWrapper), 0xe24c..0xe344 (TintlessCoreInit 32x24),
+ *     0xcd94 & 0xf69c..0xf840 (TintlessCoreProcess: flags@+0x00, numCells==768@+0x04, bank rSum@+0x00..rCount@+0x28) */
 #define CAM3AD_OFE_TINTLESS_GRID_COLS      64u
 #define CAM3AD_OFE_TINTLESS_GRID_ROWS      48u
 #define CAM3AD_OFE_TINTLESS_GRID_CELLS     (CAM3AD_OFE_TINTLESS_GRID_COLS * CAM3AD_OFE_TINTLESS_GRID_ROWS)
+#define CAM3AD_OFE_TINTLESS_32X24_COLS     32u
+#define CAM3AD_OFE_TINTLESS_32X24_ROWS     24u
+#define CAM3AD_OFE_TINTLESS_32X24_CELLS    (CAM3AD_OFE_TINTLESS_32X24_COLS * CAM3AD_OFE_TINTLESS_32X24_ROWS)
+#define CAM3AD_OFE_TINTLESS_SAT_LIMIT_14B  16383u
 #define CAM3AD_OFE_TINTLESS_FLAG_BG_VALID  0x02u
 
 typedef struct cam3ad_ofe_tintless_bg_bank {
-	uint64_t reserved00; /* +0x00 (x9 = cell_base + 0x28 -> rSum @ bank+0x08) */
-	uint64_t rSum;       /* +0x08 */
-	uint64_t bSum;       /* +0x10 */
-	uint64_t grSum;      /* +0x18 */
-	uint64_t gbSum;      /* +0x20 */
-	uint64_t reserved28; /* +0x28 */
-	uint16_t rCount;     /* +0x30 */
-	uint16_t bCount;     /* +0x32 */
-	uint16_t grCount;    /* +0x34 */
-	uint16_t gbCount;    /* +0x36 */
+	uint64_t rSum;       /* +0x00 (verified @ libcamxtintlessalgo.so:0xf720) */
+	uint64_t bSum;       /* +0x08 (verified @ 0xf7c0) */
+	uint64_t grSum;      /* +0x10 (verified @ 0xf750, 0xfb80) */
+	uint64_t gbSum;      /* +0x18 (verified @ 0xf788, 0xfb44) */
+	uint64_t reserved20; /* +0x20 */
+	uint16_t rCount;     /* +0x28 (verified @ 0xf72c; <= (subgridW/2)*(subgridH/2)) */
+	uint16_t bCount;     /* +0x2a (verified @ 0xf7d4) */
+	uint16_t grCount;    /* +0x2c (verified @ 0xf764, 0xfb8c) */
+	uint16_t gbCount;    /* +0x2e (verified @ 0xf79c, 0xfb50) */
+	uint64_t reserved30; /* +0x30 */
 } cam3ad_ofe_tintless_bg_bank_t;
 
 typedef struct cam3ad_ofe_tintless_bg_cell {
@@ -338,9 +344,11 @@ typedef struct cam3ad_ofe_tintless_bg_cell {
 } cam3ad_ofe_tintless_bg_cell_t;
 
 typedef struct cam3ad_ofe_tintless_stats {
-	uint8_t                       flags;      /* +0x00: bit 1 (0x02) = valid BG stats */
-	uint8_t                       pad01[11];  /* +0x01..+0x0b */
-	uint32_t                      satLimitR;  /* +0x0c: e.g. 16384u (uqsub 1 -> 16383) */
+	uint8_t                       flags;      /* +0x00: bit 1 (0x02) = valid BG stats (0x70 stride) */
+	uint8_t                       pad01[3];   /* +0x01..+0x03 */
+	uint32_t                      numCells;   /* +0x04: 768u for OFEHWLLSC502 32x24 (0xcd94 & 0xf6a0) */
+	uint32_t                      pad08;      /* +0x08..+0x0b */
+	uint32_t                      satLimitR;  /* +0x0c: 16383u (uqsub #1 -> 16382 @ Slot B L155607) */
 	uint32_t                      satLimitB;  /* +0x10 */
 	uint32_t                      satLimitGr; /* +0x14 */
 	uint32_t                      satLimitGb; /* +0x18 */
@@ -351,9 +359,16 @@ typedef struct cam3ad_ofe_tintless_stats {
 _Static_assert(sizeof(cam3ad_ofe_tintless_bg_bank_t) == 0x38u,    "Tintless BG bank must be 56 B (0x38)");
 _Static_assert(sizeof(cam3ad_ofe_tintless_bg_cell_t) == 0x70u,    "Tintless BG cell must be 112 B (0x70)");
 _Static_assert(sizeof(cam3ad_ofe_tintless_stats_t)   == 0x54020u, "Tintless stats must be 344,096 B (0x54020)");
-_Static_assert(offsetof(cam3ad_ofe_tintless_bg_bank_t, rSum)   == 0x08u, "rSum @+0x08");
-_Static_assert(offsetof(cam3ad_ofe_tintless_bg_bank_t, rCount) == 0x30u, "rCount @+0x30");
+_Static_assert(offsetof(cam3ad_ofe_tintless_bg_bank_t, rSum)    == 0x00u, "rSum @+0x00");
+_Static_assert(offsetof(cam3ad_ofe_tintless_bg_bank_t, bSum)    == 0x08u, "bSum @+0x08");
+_Static_assert(offsetof(cam3ad_ofe_tintless_bg_bank_t, grSum)   == 0x10u, "grSum @+0x10");
+_Static_assert(offsetof(cam3ad_ofe_tintless_bg_bank_t, gbSum)   == 0x18u, "gbSum @+0x18");
+_Static_assert(offsetof(cam3ad_ofe_tintless_bg_bank_t, rCount)  == 0x28u, "rCount @+0x28");
+_Static_assert(offsetof(cam3ad_ofe_tintless_bg_bank_t, bCount)  == 0x2au, "bCount @+0x2a");
+_Static_assert(offsetof(cam3ad_ofe_tintless_bg_bank_t, grCount) == 0x2cu, "grCount @+0x2c");
+_Static_assert(offsetof(cam3ad_ofe_tintless_bg_bank_t, gbCount) == 0x2eu, "gbCount @+0x2e");
 _Static_assert(offsetof(cam3ad_ofe_tintless_stats_t, flags)     == 0x00u, "flags @+0x00");
+_Static_assert(offsetof(cam3ad_ofe_tintless_stats_t, numCells)  == 0x04u, "numCells @+0x04");
 _Static_assert(offsetof(cam3ad_ofe_tintless_stats_t, satLimitR) == 0x0cu, "satLimitR @+0x0c");
 _Static_assert(offsetof(cam3ad_ofe_tintless_stats_t, cells)     == 0x20u, "cells @+0x20");
 
@@ -470,7 +485,18 @@ typedef struct cam3ad_ofe_hwl_execute_in {
 	float                                 wbManualGainG;        /* +0x02b8 (manual fallback @ 0xa7f88) */
 	uint32_t                              reserved02bc;         /* +0x02bc */
 	float                                 wbManualGainB;        /* +0x02c0 (manual fallback @ 0xa7f90) */
-	uint8_t                               reserved02c4[0x61c];  /* +0x02c4..+0x08df */
+	uint8_t                               reserved02c4[0xac];   /* +0x02c4..+0x036f */
+	/* Binary-verified @ libcamxofehwl.so:0x9eb6c..0x9eb90 & libcamxtintlessalgo.so:0xca58..0xca6c, 0xe26c..0xe344:
+	 * OFEHWLLSC502 copies these 5 BG-grid geometry fields into pTintlessConfig (+0x24..+0x48); leaving any 0
+	 * causes TintlessCoreInit to fail with -7 on every shot! */
+	uint32_t                              tintlessBgNumCols;    /* +0x0370 (32u -> x1_core+0x1c checked ==0x20) */
+	uint32_t                              tintlessBgNumRows;    /* +0x0374 (24u -> x1_core+0x18 checked ==0x18) */
+	uint8_t                               reserved0378[0x20];   /* +0x0378..+0x0397 */
+	uint32_t                              tintlessBgBitDepth;   /* +0x0398 (14u -> 1<<14 >= satLimit @ 0xe318) */
+	uint8_t                               reserved039c[0x14];   /* +0x039c..+0x03af */
+	uint32_t                              tintlessBgSubgridHeight; /* +0x03b0 (128u -> rev64 -> x1_core+0x14) */
+	uint32_t                              tintlessBgSubgridWidth;  /* +0x03b4 (128u -> rev64 -> x1_core+0x10) */
+	uint8_t                               reserved03b8[0x528];  /* +0x03b8..+0x08df */
 	uint64_t                              satTransformPtr;      /* +0x08e0 (written @ 0xac1130) */
 	uint32_t                              lscSensorCropValid;   /* +0x08e8 (1u @ 0xacaba0; enters lsc502 @ 0x9f10c) */
 	uint32_t                              pad08ec;              /* +0x08ec..+0x08ef */
@@ -581,6 +607,11 @@ _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, wbManualMode)              
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, wbManualGainR)              == 0x02b4u, "wbManualGainR @+0x2b4");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, wbManualGainG)              == 0x02b8u, "wbManualGainG @+0x2b8");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, wbManualGainB)              == 0x02c0u, "wbManualGainB @+0x2c0");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, tintlessBgNumCols)          == 0x0370u, "tintlessBgNumCols @+0x370");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, tintlessBgNumRows)          == 0x0374u, "tintlessBgNumRows @+0x374");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, tintlessBgBitDepth)         == 0x0398u, "tintlessBgBitDepth @+0x398");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, tintlessBgSubgridHeight)    == 0x03b0u, "tintlessBgSubgridHeight @+0x3b0");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, tintlessBgSubgridWidth)     == 0x03b4u, "tintlessBgSubgridWidth @+0x3b4");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, lscSensorCropValid)         == 0x08e8u, "lscSensorCropValid @+0x8e8");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pTintlessStats)             == 0x08f0u, "pTintlessStats @+0x8f0");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pTintlessStatsExp1)         == 0x08f8u, "pTintlessStatsExp1 @+0x8f8");

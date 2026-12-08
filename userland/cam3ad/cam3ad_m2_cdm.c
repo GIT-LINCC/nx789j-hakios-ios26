@@ -113,7 +113,7 @@ cam3ad_m2_scene_slotb_seq69(cam3ad_m2_scene_cfg_t *cfg)
 	cfg->gain              = 17.724224f;
 	cfg->drc_gain          = 1.014889f;
 	cfg->drc_gain_dark     = 1.000000f; /* Slot B IPE IQSetupTriggerData L156289 */
-	cfg->ofe_drc_gain_dark = 1.217867f; /* Slot B OFE SWTMC L156208 */
+	cfg->ofe_drc_gain_dark = 1.000000f; /* Slot B AEC DBGain input (tmc20_sw_v2 internally adds +0.20 -> 1.217867 out!) */
 	cfg->digital_gain      = 1.0f;
 	/* Exact Slot B seq=69 CG142 analog-gain quantization residual (libcamxofehwl.so:0x8ee98 +
 	 * libhwliqinterface2.so:0x1f60c4 -> round(1024 * 16383/(16383-1024) * 1.00616) = 1099),
@@ -359,6 +359,7 @@ cam3ad_m2_pack_tintless_stats_from_bg(const cam3ad_m2_bg_cell_in_t *cells_3072,
 	uint64_t total_cnt = 0ULL;
 
 	out->flags      = CAM3AD_OFE_TINTLESS_FLAG_BG_VALID;
+	out->numCells   = CAM3AD_OFE_TINTLESS_GRID_CELLS;
 	out->satLimitR  = slim;
 	out->satLimitB  = slim;
 	out->satLimitGr = slim;
@@ -396,8 +397,177 @@ cam3ad_m2_pack_tintless_stats_from_bg(const cam3ad_m2_bg_cell_in_t *cells_3072,
 	}
 	if (total_cnt == 0ULL) {
 		out->flags = 0u;
+		out->numCells = 0u;
 		return 0ULL;
 	}
+	return (h != 0ULL) ? h : 1ULL;
+}
+
+static inline uint16_t
+m2_read_mipi_raw10_px(const uint8_t *row, uint32_t x)
+{
+	const uint8_t *g = row + (size_t)(x >> 2) * 5u;
+	const uint32_t lane = x & 3u;
+	return (uint16_t)(((uint16_t)g[lane] << 2) | ((g[4] >> (lane * 2u)) & 0x03u));
+}
+
+static inline void
+m2_accum_tintless_quad(uint16_t p00, uint16_t p01, uint16_t p10, uint16_t p11,
+    uint32_t bayer_ord, const uint16_t lut14[1024], uint32_t sat_lim,
+    uint64_t *r_sum, uint64_t *b_sum, uint64_t *gr_sum, uint64_t *gb_sum,
+    uint32_t *r_cnt, uint32_t *b_cnt, uint32_t *gr_cnt, uint32_t *gb_cnt)
+{
+	uint16_t r10, gr10, gb10, b10;
+	switch (bayer_ord & 3u) {
+	case 0u:  /* RGGB */ r10 = p00; gr10 = p01; gb10 = p10; b10  = p11; break;
+	case 1u:  /* GRBG */ gr10 = p00; r10 = p01; b10  = p10; gb10 = p11; break;
+	case 2u:  /* GBRG */ gb10 = p00; b10 = p01; r10  = p10; gr10 = p11; break;
+	default:  /* BGGR */ b10  = p00; gb10 = p01; gr10 = p10; r10 = p11; break;
+	}
+	const uint16_t r14  = lut14[r10  & 1023u];
+	const uint16_t b14  = lut14[b10  & 1023u];
+	const uint16_t gr14 = lut14[gr10 & 1023u];
+	const uint16_t gb14 = lut14[gb10 & 1023u];
+	if (r14  < sat_lim) { *r_sum  += r14;  (*r_cnt)++;  }
+	if (b14  < sat_lim) { *b_sum  += b14;  (*b_cnt)++;  }
+	if (gr14 < sat_lim) { *gr_sum += gr14; (*gr_cnt)++; }
+	if (gb14 < sat_lim) { *gb_sum += gb14; (*gb_cnt)++; }
+}
+
+uint64_t
+cam3ad_m2_extract_tintless_stats_from_raw10(const uint8_t *raw10,
+    uint32_t width, uint32_t height, uint32_t stride, uint32_t bayer,
+    uint32_t black_level_10b, uint32_t sat_limit_14b,
+    cam3ad_ofe_tintless_stats_t *out)
+{
+	if (out == NULL) {
+		return 0ULL;
+	}
+	memset(out, 0, sizeof(*out));
+	if (raw10 == NULL || width < 64u || height < 48u ||
+	    (width & 1u) != 0u || (height & 1u) != 0u ||
+	    stride < ((width * 5u + 3u) / 4u)) {
+		return 0ULL;
+	}
+	const uint32_t cols = CAM3AD_OFE_TINTLESS_32X24_COLS;
+	const uint32_t rows = CAM3AD_OFE_TINTLESS_32X24_ROWS;
+	const uint32_t subgrid_w = (width / cols) & ~1u;
+	const uint32_t subgrid_h = (height / rows) & ~1u;
+	if (subgrid_w < 2u || subgrid_h < 2u ||
+	    (width - subgrid_w * cols) > (cols * 2u) ||
+	    (height - subgrid_h * rows) > (rows * 2u)) {
+		return 0ULL;
+	}
+	const uint32_t max_quads = (subgrid_w >> 1) * (subgrid_h >> 1);
+	if (max_quads == 0u || max_quads > 65535u) {
+		return 0ULL;
+	}
+
+	const uint32_t slim = (sat_limit_14b >= 256u && sat_limit_14b <= 16384u)
+	    ? sat_limit_14b : CAM3AD_OFE_TINTLESS_SAT_LIMIT_14B;
+	const uint32_t bl = (black_level_10b <= 255u) ? black_level_10b : 64u;
+	const uint32_t denom = 1023u - bl;
+	const uint32_t scale_max = slim - 1u;
+	uint16_t lut14[1024];
+	for (uint32_t v = 0u; v < 1024u; v++) {
+		if (v >= 1023u) {
+			lut14[v] = 0xffffu; /* ADC clip -> saturated */
+		} else if (v <= bl) {
+			lut14[v] = 0u;
+		} else {
+			uint32_t mapped = ((v - bl) * scale_max + (denom >> 1)) / denom;
+			lut14[v] = (mapped >= slim) ? 0xffffu : (uint16_t)mapped;
+		}
+	}
+
+	const uint32_t x_off = ((width - subgrid_w * cols) >> 1) & ~1u;
+	const uint32_t y_off = ((height - subgrid_h * rows) >> 1) & ~1u;
+	const uint32_t bayer_ord = bayer & 3u;
+	const bool fast_aligned = (((x_off | subgrid_w) & 3u) == 0u);
+
+	for (uint32_t cy = 0u; cy < rows; cy++) {
+		cam3ad_ofe_tintless_bg_cell_t *row_cells = &out->cells[cy * cols];
+		const uint32_t y_base = y_off + cy * subgrid_h;
+		for (uint32_t ry = 0u; ry < subgrid_h; ry += 2u) {
+			const uint8_t *r0 = raw10 + (size_t)(y_base + ry) * stride;
+			const uint8_t *r1 = raw10 + (size_t)(y_base + ry + 1u) * stride;
+			for (uint32_t cx = 0u; cx < cols; cx++) {
+				const uint32_t x_base = x_off + cx * subgrid_w;
+				uint64_t rs = 0ULL, bs = 0ULL, grs = 0ULL, gbs = 0ULL;
+				uint32_t rc = 0u, bc = 0u, grc = 0u, gbc = 0u;
+				if (fast_aligned) {
+					const uint8_t *s0 = r0 + (size_t)(x_base >> 2) * 5u;
+					const uint8_t *s1 = r1 + (size_t)(x_base >> 2) * 5u;
+					const uint32_t groups = subgrid_w >> 2;
+					for (uint32_t g = 0u; g < groups; g++) {
+						const uint8_t l0 = s0[4], l1 = s1[4];
+						const uint16_t a0 = (uint16_t)(((uint16_t)s0[0] << 2) | (l0 & 3u));
+						const uint16_t a1 = (uint16_t)(((uint16_t)s0[1] << 2) | ((l0 >> 2) & 3u));
+						const uint16_t a2 = (uint16_t)(((uint16_t)s0[2] << 2) | ((l0 >> 4) & 3u));
+						const uint16_t a3 = (uint16_t)(((uint16_t)s0[3] << 2) | ((l0 >> 6) & 3u));
+						const uint16_t b0 = (uint16_t)(((uint16_t)s1[0] << 2) | (l1 & 3u));
+						const uint16_t b1 = (uint16_t)(((uint16_t)s1[1] << 2) | ((l1 >> 2) & 3u));
+						const uint16_t b2 = (uint16_t)(((uint16_t)s1[2] << 2) | ((l1 >> 4) & 3u));
+						const uint16_t b3 = (uint16_t)(((uint16_t)s1[3] << 2) | ((l1 >> 6) & 3u));
+						m2_accum_tintless_quad(a0, a1, b0, b1, bayer_ord, lut14, slim,
+						    &rs, &bs, &grs, &gbs, &rc, &bc, &grc, &gbc);
+						m2_accum_tintless_quad(a2, a3, b2, b3, bayer_ord, lut14, slim,
+						    &rs, &bs, &grs, &gbs, &rc, &bc, &grc, &gbc);
+						s0 += 5;
+						s1 += 5;
+					}
+				} else {
+					for (uint32_t rx = 0u; rx < subgrid_w; rx += 2u) {
+						const uint16_t a0 = m2_read_mipi_raw10_px(r0, x_base + rx);
+						const uint16_t a1 = m2_read_mipi_raw10_px(r0, x_base + rx + 1u);
+						const uint16_t b0 = m2_read_mipi_raw10_px(r1, x_base + rx);
+						const uint16_t b1 = m2_read_mipi_raw10_px(r1, x_base + rx + 1u);
+						m2_accum_tintless_quad(a0, a1, b0, b1, bayer_ord, lut14, slim,
+						    &rs, &bs, &grs, &gbs, &rc, &bc, &grc, &gbc);
+					}
+				}
+				cam3ad_ofe_tintless_bg_bank_t *ns = &row_cells[cx].nonSat;
+				ns->rSum    += rs;
+				ns->bSum    += bs;
+				ns->grSum   += grs;
+				ns->gbSum   += gbs;
+				ns->rCount   = (uint16_t)(ns->rCount  + rc);
+				ns->bCount   = (uint16_t)(ns->bCount  + bc);
+				ns->grCount  = (uint16_t)(ns->grCount + grc);
+				ns->gbCount  = (uint16_t)(ns->gbCount + gbc);
+			}
+		}
+	}
+
+	const uint64_t sat_val = (uint64_t)(slim - 1u);
+	for (uint32_t i = 0u; i < CAM3AD_OFE_TINTLESS_32X24_CELLS; i++) {
+		cam3ad_ofe_tintless_bg_bank_t *ns = &out->cells[i].nonSat;
+		cam3ad_ofe_tintless_bg_bank_t *st = &out->cells[i].sat;
+		if (ns->rCount  > max_quads) ns->rCount  = (uint16_t)max_quads;
+		if (ns->bCount  > max_quads) ns->bCount  = (uint16_t)max_quads;
+		if (ns->grCount > max_quads) ns->grCount = (uint16_t)max_quads;
+		if (ns->gbCount > max_quads) ns->gbCount = (uint16_t)max_quads;
+		st->rCount  = (uint16_t)(max_quads - ns->rCount);
+		st->bCount  = (uint16_t)(max_quads - ns->bCount);
+		st->grCount = (uint16_t)(max_quads - ns->grCount);
+		st->gbCount = (uint16_t)(max_quads - ns->gbCount);
+		st->rSum    = (uint64_t)st->rCount  * sat_val;
+		st->bSum    = (uint64_t)st->bCount  * sat_val;
+		st->grSum   = (uint64_t)st->grCount * sat_val;
+		st->gbSum   = (uint64_t)st->gbCount * sat_val;
+	}
+
+	out->flags      = CAM3AD_OFE_TINTLESS_FLAG_BG_VALID;
+	out->numCells   = CAM3AD_OFE_TINTLESS_32X24_CELLS;
+	out->satLimitR  = slim;
+	out->satLimitB  = slim;
+	out->satLimitGr = slim;
+	out->satLimitGb = slim;
+
+	uint64_t h = 14695981039346656037ULL;
+	h = m2_fnv1a64_bytes(h, out, offsetof(cam3ad_ofe_tintless_stats_t, cells));
+	h = m2_fnv1a64_bytes(h, out->cells,
+	    CAM3AD_OFE_TINTLESS_32X24_CELLS * sizeof(cam3ad_ofe_tintless_bg_cell_t));
 	return (h != 0ULL) ? h : 1ULL;
 }
 
@@ -704,15 +874,29 @@ cam3ad_m2_build_ofe_execute_in(const cam3ad_m2_scene_cfg_t *scene,
 	out->lscSensorCropValid         = 1u;
 	if (scene->p_tintless_stats != NULL &&
 	    (scene->p_tintless_stats->flags & CAM3AD_OFE_TINTLESS_FLAG_BG_VALID) != 0u) {
-		out->tintlessAwbGains[0] = awb_r;
-		out->tintlessAwbGains[1] = awb_g;
-		out->tintlessAwbGains[2] = awb_b;
-		out->tintlessAwbScale[0] = 1.0f;
-		out->tintlessAwbScale[1] = 1.0f;
-		out->tintlessAwbScale[2] = 1.0f;
-		out->pTintlessStats      = scene->p_tintless_stats;
+		const bool is_64x48 = (scene->p_tintless_stats->numCells == CAM3AD_OFE_TINTLESS_GRID_CELLS);
+		const uint32_t tl_cols = is_64x48
+		    ? CAM3AD_OFE_TINTLESS_GRID_COLS : CAM3AD_OFE_TINTLESS_32X24_COLS;
+		const uint32_t tl_rows = is_64x48
+		    ? CAM3AD_OFE_TINTLESS_GRID_ROWS : CAM3AD_OFE_TINTLESS_32X24_ROWS;
+		uint32_t tl_subw = (w / tl_cols) & ~1u;
+		uint32_t tl_subh = (h / tl_rows) & ~1u;
+		if (tl_subw < 2u) tl_subw = 2u;
+		if (tl_subh < 2u) tl_subh = 2u;
+		out->tintlessAwbGains[0]     = awb_r;
+		out->tintlessAwbGains[1]     = awb_g;
+		out->tintlessAwbGains[2]     = awb_b;
+		out->tintlessAwbScale[0]     = 1.0f;
+		out->tintlessAwbScale[1]     = 1.0f;
+		out->tintlessAwbScale[2]     = 1.0f;
+		out->tintlessBgNumCols       = tl_cols;
+		out->tintlessBgNumRows       = tl_rows;
+		out->tintlessBgBitDepth      = 14u;
+		out->tintlessBgSubgridHeight = tl_subh;
+		out->tintlessBgSubgridWidth  = tl_subw;
+		out->pTintlessStats          = scene->p_tintless_stats;
 	} else {
-		out->pTintlessStats      = NULL;
+		out->pTintlessStats          = NULL;
 	}
 	out->pLTMStats                  = NULL;
 	/* Binary-verified @ 0x8de98, 0x8f224, 0x8f6b4, 0x92e74, 0x9f1bc, 0xa5cb4 & 0x9de2c (k=20):
@@ -2638,6 +2822,7 @@ cam3ad_m4_hw_run_with_ops(cam3ad_csl_shim_ctx_t *csl, const cam3ad_m2_hwl_ops_t 
 	cam3ad_ipe_hw_execute_out_t    *ipe_exec_out = NULL;
 	cam3ad_m2_ipe_substructs_t     *ipe_arena    = NULL;
 	cam3ad_m2_ofe_to_ipe_handoff_t *handoff      = NULL;
+	cam3ad_ofe_tintless_stats_t    *auto_tl      = NULL;
 
 	int rc = 0;
 	bool all_cfi_ok = true;
@@ -2682,7 +2867,9 @@ cam3ad_m4_hw_run_with_ops(cam3ad_csl_shim_ctx_t *csl, const cam3ad_m2_hwl_ops_t 
 		rc = -7;
 		goto cleanup;
 	}
-	if (cfg->raw10_path != NULL && cfg->raw10_path[0] != '\0') {
+	if (cfg->raw10_mem != NULL && cfg->raw10_mem_bytes >= raw_bytes) {
+		memcpy(csl_bufs[0].pVirtualAddr, cfg->raw10_mem, raw_bytes);
+	} else if (cfg->raw10_path != NULL && cfg->raw10_path[0] != '\0') {
 		FILE *rf = fopen(cfg->raw10_path, "rb");
 		if (rf == NULL) {
 			fprintf(stderr, "[cam3ad_m4] ERROR: cannot open --m4-raw10 '%s' (errno=%d)\n",
@@ -2705,6 +2892,22 @@ cam3ad_m4_hw_run_with_ops(cam3ad_csl_shim_ctx_t *csl, const cam3ad_m2_hwl_ops_t 
 		    w, h, raw_stride) != 0) {
 			rc = -10;
 			goto cleanup;
+		}
+	}
+	if (scene.p_tintless_stats == NULL && !scene.is_isz_2x) {
+		const char *tl_env = getenv("CAM3AD_M4_TINTLESS");
+		if (tl_env == NULL || tl_env[0] != '0') {
+			auto_tl = (cam3ad_ofe_tintless_stats_t *)calloc(1u, sizeof(*auto_tl));
+			if (auto_tl != NULL) {
+				uint64_t tl_h = cam3ad_m2_extract_tintless_stats_from_raw10(
+				    (const uint8_t *)csl_bufs[0].pVirtualAddr,
+				    w, h, raw_stride, scene.bayer_order, 64u,
+				    CAM3AD_OFE_TINTLESS_SAT_LIMIT_14B, auto_tl);
+				if (tl_h != 0ULL) {
+					scene.p_tintless_stats = auto_tl;
+					scene.tintless_hash    = tl_h;
+				}
+			}
 		}
 	}
 	if (cam3ad_csl_shim_sync_buf_to_hw(csl, csl_bufs[0].hBuffer, 0u, (uint32_t)raw_bytes) != CAM3AD_CSL_SUCCESS) {
@@ -2737,7 +2940,7 @@ cam3ad_m4_hw_run_with_ops(cam3ad_csl_shim_ctx_t *csl, const cam3ad_m2_hwl_ops_t 
 	}
 
 	cam3ad_chi_tuning_mode_param_t tmode;
-	cam3ad_m2_init_tuning_mode_default(&tmode);
+	cam3ad_m2_init_tuning_mode_for_sensor(scene.sensor_id, &tmode);
 
 	/* 4. PHASE 1 — OFE (icp1) on Real Hardware: RAW10 -> 4-level UBWC_TP10/PD10 Pyramid */
 	cam3ad_csl_shim_set_default_core(csl, CAM3AD_CSL_CORE_ICP1_OFE);
@@ -2749,7 +2952,7 @@ cam3ad_m4_hw_run_with_ops(cam3ad_csl_shim_ctx_t *csl, const cam3ad_m2_hwl_ops_t 
 		memset(ofe_in_ports, 0, sizeof(ofe_in_ports));
 		memset(ofe_out_ports, 0, sizeof(ofe_out_ports));
 		memset(&ofe_sensor_mode, 0, sizeof(ofe_sensor_mode));
-		ofe_sensor_mode.sensorPixelFormat = 3u; /* BGGR */
+		ofe_sensor_mode.sensorPixelFormat = cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer(scene.bayer_order);
 		ofe_sensor_mode.width = w;
 		ofe_sensor_mode.height = h;
 		ofe_sensor_mode.cropLeft = 0u;
@@ -3028,6 +3231,7 @@ dump_and_cleanup:
 	    res->m2_sum.cdm_audit_pass && res->nv12.valid);
 
 cleanup:
+	free(auto_tl);
 	free(handoff);
 	free(ipe_arena);
 	free(ipe_exec_out);
@@ -3143,7 +3347,8 @@ cam3ad_m4_parse_scene_arg(const char *arg, cam3ad_m2_scene_cfg_t *out_scene)
 	if (n >= 7 && m4_finite_in(ofe_dark, 1.0f, 4.0f)) {
 		out_scene->ofe_drc_gain_dark = ofe_dark;
 	} else {
-		out_scene->ofe_drc_gain_dark = (drc > 1.05f) ? (1.0f + (drc - 1.0f) * 0.6f) : 1.0f;
+		/* True AEC DBGain input defaults to 1.0f (SWTMC internally applies Chromatix dark offset). */
+		out_scene->ofe_drc_gain_dark = 1.0f;
 	}
 	out_scene->digital_gain = 1.0f;
 	out_scene->cct = cct;
@@ -5477,9 +5682,13 @@ cam3ad_m4_hw_exec(bionic_elf_ctx_t *elf, cam3ad_csl_shim_ctx_t *csl,
 		sp.height = h;
 		sp.stride = raw_stride;
 		sp.out_format = scene.ipe_out_format;
+		sp.sensor_id = scene.sensor_id;
+		sp.bayer_order = scene.bayer_order;
+		sp.is_isz_2x = scene.is_isz_2x;
 		sp.exp_time_ns = scene.exp_time_ns;
 		sp.sensor_gain = scene.gain;
 		sp.digital_gain = scene.digital_gain;
+		sp.bls_digital_gain = scene.bls_digital_gain;
 		sp.drc_gain = scene.drc_gain;
 		sp.wb_r = scene.awb_gain_r;
 		sp.wb_g = scene.awb_gain_g;
@@ -5489,6 +5698,23 @@ cam3ad_m4_hw_exec(bionic_elf_ctx_t *elf, cam3ad_csl_shim_ctx_t *csl,
 		sp.flash_on = scene.flash_on;
 		sp.led_sensitivity = scene.led_sensitivity;
 		sp.led_idx = scene.led_idx;
+
+		cam3ad_ofe_tintless_stats_t *repeat_tl = NULL;
+		if (!sp.is_isz_2x) {
+			const char *tl_env = getenv("CAM3AD_M4_TINTLESS");
+			if (tl_env == NULL || tl_env[0] != '0') {
+				repeat_tl = (cam3ad_ofe_tintless_stats_t *)calloc(1u, sizeof(*repeat_tl));
+				if (repeat_tl != NULL) {
+					uint64_t tl_h = cam3ad_m2_extract_tintless_stats_from_raw10(
+					    raw_buf, w, h, raw_stride, sp.bayer_order, 64u,
+					    CAM3AD_OFE_TINTLESS_SAT_LIMIT_14B, repeat_tl);
+					if (tl_h != 0ULL) {
+						sp.p_tintless_stats = repeat_tl;
+						sp.tintless_hash    = tl_h;
+					}
+				}
+			}
+		}
 
 		cam3ad_m4_live_3a_t l3a;
 		memset(&l3a, 0, sizeof(l3a));
@@ -5582,6 +5808,7 @@ cam3ad_m4_hw_exec(bionic_elf_ctx_t *elf, cam3ad_csl_shim_ctx_t *csl,
 				}
 			}
 		}
+		free(repeat_tl);
 		free(nv12_buf);
 		free(raw_buf);
 

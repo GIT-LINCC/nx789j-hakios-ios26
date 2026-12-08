@@ -465,6 +465,44 @@ int cam3ad_m3_format_ping_line(int32_t status, uint32_t libs, uint32_t awb, uint
                                uint32_t pdlib, uint32_t sessions, uint64_t f3a, uint64_t fpd,
                                char *out_buf, size_t out_cap);
 
+/* ---- 5. Wave 24: 5-Frame MFSR Golden-RAW Offline E2E Replay (`--m3-m4-replay`) ---- */
+#define CAM3AD_M3_REPLAY_MAX_PATH 512u
+
+typedef struct cam3ad_m3_replay_cfg {
+	uint32_t    num_frames;
+	char        frame_paths[CAM3AD_M3_MAX_TOTAL_FRAMES][CAM3AD_M3_REPLAY_MAX_PATH];
+	uint32_t    max_frames;       /* default 5u when scanning --m3-raw10-dir (clamped 1..8) */
+	uint32_t    width;            /* default 4096u */
+	uint32_t    height;           /* default 3072u */
+	uint32_t    stride;           /* default 5120u */
+	uint32_t    bayer;            /* default 0u (RGGB) */
+	uint32_t    black_level;      /* default 64u */
+	uint32_t    white_level;      /* default 1023u */
+	uint32_t    camera_id;        /* default 0u (OV50E40 Wide) */
+	uint32_t    out_format;       /* 4u=NV21 (default), 3u=NV12 */
+	bool        night_mode;       /* --m3-night */
+	bool        require_stock_so; /* default true: fail-closed if Stock libmfnr_network.so unavailable (N>=2) */
+	bool        skip_m4_isp;      /* --m3-skip-m4: raw-only output */
+	const char *out_path;         /* --m3-out-nv12 / --m4-out-nv12 */
+	const char *dump_dir;         /* optional --m2-cdm-dump */
+} cam3ad_m3_replay_cfg_t;
+
+void cam3ad_m3_replay_cfg_default(cam3ad_m3_replay_cfg_t *cfg);
+int  cam3ad_m3_replay_parse_raw10_list(const char *csv_list, cam3ad_m3_replay_cfg_t *cfg);
+int  cam3ad_m3_replay_discover_raw10_dir(const char *dir_path, uint32_t max_frames,
+                                         cam3ad_m3_replay_cfg_t *cfg);
+int  cam3ad_m3_replay_build_req(const cam3ad_m3_replay_cfg_t *cfg,
+                                uint64_t exp_time_ns, float sensor_gain, float digital_gain,
+                                float lux_index, float cct, float wb_r, float wb_g, float wb_b,
+                                float adrc_gain, cam3ad_m3_mf_req_t *out_req);
+bool cam3ad_m3_replay_verify_stock_so_gate(const cam3ad_m3_replay_cfg_t *cfg,
+                                           const cam3ad_m3_mf_resp_t *resp,
+                                           uint32_t svm_live_kb);
+int  cam3ad_m3_replay_format_summary(bool pass, const cam3ad_m3_replay_cfg_t *cfg,
+                                     const cam3ad_m3_mf_resp_t *resp, int32_t stock_so_init_rc,
+                                     uint32_t svm_live_kb, uint32_t rss_kb, bool out_written,
+                                     char *out_buf, size_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

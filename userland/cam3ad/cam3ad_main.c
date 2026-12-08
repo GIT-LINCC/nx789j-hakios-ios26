@@ -2301,17 +2301,24 @@ cam3ad_handle_render_still(cam3ad_state_t *st, const cam3ad_render_still_req_t *
 		sp.sensor_gain = fminf(sp.sensor_gain * 1.35f, 64.0f);
 	}
 
-	/* Guard Tintless232 off on 2x ISZ: st->last_bg_grid can carry a stale 1x full-FOV BG grid
-	 * (same sid==1) whose wide-angle corner shading mismatches the center-50% cropped LSC mesh. */
-	if (!sp.is_isz_2x && cam3ad_m4_tintless_available(st) && st->has_last_bg_grid &&
-	    st->last_bg_sensor_id == sid && st->last_bg_grid != NULL) {
+	/* Guard Tintless232 off on 2x ISZ: wide-angle corner shading mismatches center-50% LSC mesh.
+	 * Wave 24: extract same-frame pre-LSC 32x24 BG stats directly from shutter RAW10 (matches
+	 * OFEHWLLSC502 TintlessCoreInit w24=0 768-cell ABI); fall back to cached BG grid only if empty. */
+	if (!sp.is_isz_2x && cam3ad_m4_tintless_available(st)) {
 		if (st->m4_tintless_buf == NULL) {
 			st->m4_tintless_buf = (cam3ad_ofe_tintless_stats_t *)calloc(1u, sizeof(*st->m4_tintless_buf));
 		}
 		if (st->m4_tintless_buf != NULL) {
-			uint64_t tl_hash = cam3ad_m2_pack_tintless_stats_from_bg(
-			    (const cam3ad_m2_bg_cell_in_t *)(const void *)st->last_bg_grid,
-			    16384u, st->m4_tintless_buf);
+			uint64_t tl_hash = cam3ad_m2_extract_tintless_stats_from_raw10(
+			    st->m4_shm, req->width, req->height, req->stride,
+			    sp.bayer_order, 64u, CAM3AD_OFE_TINTLESS_SAT_LIMIT_14B,
+			    st->m4_tintless_buf);
+			if (tl_hash == 0ULL && st->has_last_bg_grid &&
+			    st->last_bg_sensor_id == sid && st->last_bg_grid != NULL) {
+				tl_hash = cam3ad_m2_pack_tintless_stats_from_bg(
+				    (const cam3ad_m2_bg_cell_in_t *)(const void *)st->last_bg_grid,
+				    CAM3AD_OFE_TINTLESS_SAT_LIMIT_14B, st->m4_tintless_buf);
+			}
 			if (tl_hash != 0ULL) {
 				sp.p_tintless_stats = st->m4_tintless_buf;
 				sp.tintless_hash    = tl_hash;
@@ -2852,16 +2859,22 @@ m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
 	sp.led_idx         = sp.flash_on ? 1u : 0u;
 	sp.is_isz_2x       = is_isz_2x;
 
-	/* Guard Tintless232 off on 2x ISZ (same sid==1 prevents stale 1x BG grid from tinting center-50% LSC). */
-	if (!sp.is_isz_2x && cam3ad_m4_tintless_available(st) && st->has_last_bg_grid &&
-	    st->last_bg_sensor_id == sid && st->last_bg_grid != NULL) {
+	/* Guard Tintless232 off on 2x ISZ; extract pre-LSC 32x24 BG directly from fused RAW10. */
+	if (!sp.is_isz_2x && cam3ad_m4_tintless_available(st)) {
 		if (st->m4_tintless_buf == NULL) {
 			st->m4_tintless_buf = (cam3ad_ofe_tintless_stats_t *)calloc(1u, sizeof(*st->m4_tintless_buf));
 		}
 		if (st->m4_tintless_buf != NULL) {
-			uint64_t tl_hash = cam3ad_m2_pack_tintless_stats_from_bg(
-			    (const cam3ad_m2_bg_cell_in_t *)(const void *)st->last_bg_grid,
-			    16384u, st->m4_tintless_buf);
+			uint64_t tl_hash = cam3ad_m2_extract_tintless_stats_from_raw10(
+			    fused_raw10, orig_req->width, orig_req->height, orig_req->stride,
+			    sp.bayer_order, orig_req->black_level, CAM3AD_OFE_TINTLESS_SAT_LIMIT_14B,
+			    st->m4_tintless_buf);
+			if (tl_hash == 0ULL && st->has_last_bg_grid &&
+			    st->last_bg_sensor_id == sid && st->last_bg_grid != NULL) {
+				tl_hash = cam3ad_m2_pack_tintless_stats_from_bg(
+				    (const cam3ad_m2_bg_cell_in_t *)(const void *)st->last_bg_grid,
+				    CAM3AD_OFE_TINTLESS_SAT_LIMIT_14B, st->m4_tintless_buf);
+			}
 			if (tl_hash != 0ULL) {
 				sp.p_tintless_stats = st->m4_tintless_buf;
 				sp.tintless_hash    = tl_hash;
@@ -3095,10 +3108,11 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	cam3ad_stock_opencl_get_stats(&ocl_post);
 	const uint32_t used_stock_so = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0u) ? 1u : 0u;
 	const uint32_t used_ocl_fb   = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_OCL) != 0u) ? 1u : 0u;
+	const uint32_t svm_live_kb   = (uint32_t)(ocl_post.svm_live_bytes / 1024ULL);
 	fprintf(stderr,
 	    "cam3ad: M3_MF_STILL sid=%u cam_id=%u route=%u N=%u+%u status=%d stock_so=%u ocl=%u "
 	    "mfnr_init_rc=%d stock_so_init_rc=%d flags=%#x ocl_disp=%u m3=%.1fms(u=%.1f/a=%.1f/p=%.1f) "
-	    "m4=%.1fms tot=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB rss=%uKB pred=%uMB "
+	    "m4=%.1fms tot=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB svm_peak=%uKB rss=%uKB pred=%uMB "
 	    "init=%.1fms rel=%.1fms svm_hits=%llu svm_miss=%llu svm_ev=%llu xnn=%llu/%llu\n",
 	    req_sid, req->camera_id, resp->route_used, resp->normal_used, resp->short_used, resp->status,
 	    used_stock_so, used_ocl_fb, eff_stock_init_rc, eff_stock_init_rc, resp->resp_flags, resp->ocl_dispatches,
@@ -3106,7 +3120,7 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	    (double)resp->m3_unpack_us / 1000.0, (double)resp->m3_algo_us / 1000.0,
 	    (double)resp->m3_pack_us / 1000.0, (double)resp->m4_isp_us / 1000.0,
 	    (double)resp->total_us / 1000.0, resp->m3_snr_gain_db, resp->m3_hl_recovery_pct,
-	    resp->m3_ghost_reject_pct, resp->m3_svm_peak_kb, resp->peak_rss_kb, resp->predicted_peak_mb,
+	    resp->m3_ghost_reject_pct, svm_live_kb, resp->m3_svm_peak_kb, resp->peak_rss_kb, resp->predicted_peak_mb,
 	    (double)st->mfnr_ctx.last_init_us / 1000.0, (double)st->mfnr_ctx.last_release_us / 1000.0,
 	    (unsigned long long)ocl_post.svm_cache_hits,
 	    (unsigned long long)ocl_post.svm_cache_misses,
@@ -4253,6 +4267,308 @@ run_m0_closure_selftest(cam3ad_state_t *st, const char *lib_dir)
 	return pass ? 0 : 7;
 }
 
+/* ---- Wave 24: 5-Frame MFSR Golden-RAW Offline E2E Replay (`--m3-m4-replay`) ---- */
+typedef struct {
+	cam3ad_state_t               *st;
+	const char                   *lib_dir;
+	const cam3ad_m3_replay_cfg_t *rcfg;
+	cam3ad_m2_scene_cfg_t         base_scene;
+	void                         *use_tdm;
+	uint8_t                      *mf_buf;
+	size_t                        mf_bytes;
+	bool                          m4_out_written;
+} m3_replay_exec_ctx_t;
+
+static uint32_t m3_replay_cb_rss(void *ctx) { (void)ctx; return cam3ad_m3_get_rss_kb(); }
+static bool     m3_replay_cb_is_warm(void *ctx) { (void)ctx; return false; }
+static int      m3_replay_cb_park_warm(void *ctx) { (void)ctx; return 0; }
+
+static void
+m3_replay_cb_release_shm(void *ctx)
+{
+	m3_replay_exec_ctx_t *rc = (m3_replay_exec_ctx_t *)ctx;
+	if (rc == NULL) return;
+	if (rc->mf_buf != NULL) {
+		free(rc->mf_buf);
+		rc->mf_buf = NULL;
+		rc->mf_bytes = 0u;
+		cam3ad_m3_trim_heap();
+	}
+}
+
+static void
+m3_replay_cb_release_m3(void *ctx)
+{
+	m3_replay_exec_ctx_t *rc = (m3_replay_exec_ctx_t *)ctx;
+	if (rc != NULL && rc->st != NULL) {
+		m3_m4_cb_release_m3_session(rc->st);
+	}
+}
+
+static int
+m3_replay_cb_render_m4(void *ctx, const cam3ad_m3_mf_req_t *orig_req,
+    const cam3ad_m3_m4_handoff_t *hoff,
+    const uint8_t *fused_raw10, uint32_t fused_raw10_bytes,
+    uint8_t *nv12_out, uint32_t nv12_cap,
+    uint32_t *out_bytes, uint32_t *out_stride, uint32_t *out_fmt)
+{
+	(void)nv12_out;
+	(void)nv12_cap;
+	m3_replay_exec_ctx_t *rc = (m3_replay_exec_ctx_t *)ctx;
+	if (rc == NULL || rc->st == NULL || rc->rcfg == NULL || orig_req == NULL ||
+	    hoff == NULL || fused_raw10 == NULL || fused_raw10_bytes == 0u ||
+	    out_bytes == NULL || out_stride == NULL || out_fmt == NULL) {
+		return -1;
+	}
+	cam3ad_m4_hw_cfg_t sub_cfg;
+	memset(&sub_cfg, 0, sizeof(sub_cfg));
+	sub_cfg.raw10_mem       = fused_raw10;
+	sub_cfg.raw10_mem_bytes = fused_raw10_bytes;
+	sub_cfg.out_nv12_path   = rc->rcfg->out_path;
+	sub_cfg.dump_dir        = rc->rcfg->dump_dir;
+	sub_cfg.warmup_frames   = 1u;
+	sub_cfg.out_format      = (rc->rcfg->out_format == CAM3AD_CAMX_FMT_NV12)
+	    ? CAM3AD_CAMX_FMT_NV12 : CAM3AD_CAMX_FMT_NV21;
+	sub_cfg.has_custom_scene = true;
+	sub_cfg.custom_scene    = rc->base_scene;
+	sub_cfg.custom_scene.width          = orig_req->width;
+	sub_cfg.custom_scene.height         = orig_req->height;
+	sub_cfg.custom_scene.camera_id      = orig_req->camera_id;
+	sub_cfg.custom_scene.sensor_id      = cam3ad_mfnr_camera_id_to_sensor_id(orig_req->camera_id);
+	sub_cfg.custom_scene.bayer_order    = orig_req->bayer & 3u;
+	sub_cfg.custom_scene.is_isz_2x      = (orig_req->flags & CAM3AD_M3_MF_F_ISZ_2X) != 0u;
+	sub_cfg.custom_scene.ipe_out_format = sub_cfg.out_format;
+	sub_cfg.custom_scene.gain           = hoff->eff_sensor_gain;
+	sub_cfg.custom_scene.digital_gain   = hoff->eff_digital_gain;
+	sub_cfg.custom_scene.drc_gain       = hoff->eff_drc_gain;
+	sub_cfg.custom_scene.sensitivity    = (float)((double)sub_cfg.custom_scene.exp_time_ns *
+	    (double)hoff->eff_sensor_gain * (double)hoff->eff_digital_gain);
+
+	cam3ad_m4_hw_result_t m4_res;
+	int m4_rc = cam3ad_m4_hw_exec(&rc->st->elf, rc->st->csl_shim,
+	    &rc->st->ofehwl, &rc->st->ipehwl, &rc->st->hwliq,
+	    rc->use_tdm, rc->lib_dir, &sub_cfg, &m4_res);
+	rc->m4_out_written = m4_res.out_written;
+	*out_bytes  = m4_res.out_bytes;
+	*out_stride = m4_res.nv12.stride ? m4_res.nv12.stride : orig_req->width;
+	*out_fmt    = m4_res.out_format ? m4_res.out_format : sub_cfg.out_format;
+	return (m4_rc == 0 && m4_res.ok) ? 0 : (m4_rc != 0 ? m4_rc : -31);
+}
+
+static int
+run_m3_m4_replay(cam3ad_state_t *st, const char *lib_dir,
+    const cam3ad_m3_replay_cfg_t *rcfg, const cam3ad_m4_hw_cfg_t *m4_cfg,
+    bool has_m3_scene, const cam3ad_m2_scene_cfg_t *m3_scene)
+{
+	if (st == NULL || lib_dir == NULL || rcfg == NULL || rcfg->num_frames == 0u ||
+	    rcfg->num_frames > CAM3AD_M3_MAX_TOTAL_FRAMES) {
+		fprintf(stderr, "CAM3AD_M3_M4_REPLAY_FAIL invalid_args num_frames=%u\n",
+		    rcfg ? rcfg->num_frames : 0u);
+		return 1;
+	}
+
+	const uint32_t sid = cam3ad_mfnr_camera_id_to_sensor_id(rcfg->camera_id);
+	void *use_tdm = NULL;
+	if (!rcfg->skip_m4_isp) {
+		if (sid != 1u && sid != 3u) {
+			fprintf(stderr, "CAM3AD_M3_M4_REPLAY_FAIL unsupported_camera_id=%u sid=%u\n",
+			    rcfg->camera_id, sid);
+			return 2;
+		}
+		use_tdm = (sid == 1u)
+		    ? st->tdm
+		    : (cam3ad_ensure_sensor_tuning(st, sid) ? st->sensor_tuning[sid].tdm : NULL);
+		if (use_tdm == NULL) {
+			fprintf(stderr, "CAM3AD_M3_M4_REPLAY_FAIL missing_tdm sid=%u\n", sid);
+			return 2;
+		}
+	}
+
+	cam3ad_m2_scene_cfg_t base_scene;
+	if (has_m3_scene && m3_scene != NULL) {
+		base_scene = *m3_scene;
+	} else if (m4_cfg != NULL && m4_cfg->has_custom_scene) {
+		base_scene = m4_cfg->custom_scene;
+	} else if (cam3ad_m2_ref_3a_enabled()) {
+		cam3ad_m2_scene_slotb_seq69(&base_scene);
+	} else {
+		cam3ad_m2_scene_default(&base_scene);
+	}
+
+	cam3ad_m3_mf_req_t req;
+	if (cam3ad_m3_replay_build_req(rcfg, base_scene.exp_time_ns, base_scene.gain,
+	    base_scene.digital_gain, base_scene.lux_index, base_scene.cct,
+	    base_scene.awb_gain_r, base_scene.awb_gain_g, base_scene.awb_gain_b,
+	    base_scene.drc_gain, &req) != 0) {
+		fprintf(stderr, "CAM3AD_M3_M4_REPLAY_FAIL build_req_failed\n");
+		return 2;
+	}
+
+	/* 1. Load all N golden MIPI RAW10 frames into contiguous buffer (freed right after unpack!). */
+	uint8_t *mf_buf = (uint8_t *)malloc(req.total_shm_bytes);
+	if (mf_buf == NULL) {
+		fprintf(stderr, "CAM3AD_M3_M4_REPLAY_FAIL oom bytes=%u\n", req.total_shm_bytes);
+		return 3;
+	}
+	for (uint32_t i = 0u; i < rcfg->num_frames; i++) {
+		FILE *rf = fopen(rcfg->frame_paths[i], "rb");
+		if (rf == NULL) {
+			fprintf(stderr, "CAM3AD_M3_M4_REPLAY_FAIL open_raw idx=%u path='%s' errno=%d\n",
+			    i, rcfg->frame_paths[i], errno);
+			free(mf_buf);
+			return 3;
+		}
+		size_t need = req.slots[i].byte_length;
+		size_t got  = fread(mf_buf + req.slots[i].shm_offset, 1u, need, rf);
+		fclose(rf);
+		if (got != need) {
+			fprintf(stderr, "CAM3AD_M3_M4_REPLAY_FAIL short_raw idx=%u got=%zu need=%zu path='%s'\n",
+			    i, got, need, rcfg->frame_paths[i]);
+			free(mf_buf);
+			return 3;
+		}
+	}
+
+	/* 2. Stock-First Iron Rule: initialize genuine Stock libmfnr_network.so (fail-closed if N>=2!). */
+	uint32_t stock_unfaulted_mb = 0u;
+	uint32_t plan_flags = 0u;
+	int32_t stock_init_rc = 0;
+	if (rcfg->num_frames >= 2u) {
+		if (!st->m3_shims_registered) {
+			if (cam3ad_mfnr_register_shims(&st->elf) == 0) {
+				st->m3_shims_registered = true;
+			} else {
+				stock_init_rc = -2;
+			}
+		}
+		const int32_t want_mode = rcfg->night_mode ? NX_MFNR_MODE_NIGHT : NX_MFNR_MODE_NORMAL;
+		char xml_path[512] = { 0 }, etc_dir[512] = { 0 };
+		snprintf(etc_dir, sizeof(etc_dir), "%s/etc_camera", lib_dir);
+		if (cam3ad_mfnr_resolve_xml_path(etc_dir, want_mode, false, xml_path, sizeof(xml_path)) != 0) {
+			(void)cam3ad_mfnr_resolve_xml_path(lib_dir, want_mode, false, xml_path, sizeof(xml_path));
+		}
+		if (stock_init_rc == 0) {
+			stock_init_rc = cam3ad_mfnr_init(&st->mfnr_ctx, &st->elf,
+			    xml_path[0] ? xml_path : NULL, want_mode, false);
+		}
+		if (stock_init_rc == 0) {
+			cam3ad_tflite_set_defer_xnnpack(true);
+			const uint32_t pre_rss = cam3ad_m4_get_rss_kb();
+			stock_init_rc = cam3ad_mfnr_ensure_mode(&st->mfnr_ctx,
+			    xml_path[0] ? xml_path : NULL, want_mode);
+			const uint32_t post_rss = cam3ad_m4_get_rss_kb();
+			const uint32_t loaded_mb = (post_rss > pre_rss)
+			    ? ((post_rss - pre_rss + 1023u) / 1024u) : 0u;
+			const uint32_t xnn_pending = cam3ad_tflite_pending_xnnpack_count();
+			cam3ad_stock_opencl_stats_t xnn_st;
+			cam3ad_stock_opencl_get_stats(&xnn_st);
+			if (xnn_pending > 0u) {
+				plan_flags = CAM3AD_M3_PLAN_F_DEFERRED_XNNPACK;
+				const uint32_t target_xnn_mb = cam3ad_tflite_xnnpack_uses_transient_indirection()
+				    ? CAM3AD_M3_XNNPACK_TRANSIENT_MB : CAM3AD_M3_XNNPACK_FOOTPRINT_MB;
+				stock_unfaulted_mb = (target_xnn_mb > loaded_mb)
+				    ? (target_xnn_mb - loaded_mb) : 0u;
+			} else if (xnn_st.tflite_xnnpack_delegates_active > 0u) {
+				plan_flags = CAM3AD_M3_PLAN_F_XNNPACK_RESIDENT;
+				stock_unfaulted_mb = 0u;
+			} else {
+				stock_unfaulted_mb = (CAM3AD_M3_STOCK_SO_EXTRA_MB > loaded_mb)
+				    ? (CAM3AD_M3_STOCK_SO_EXTRA_MB - loaded_mb) : 0u;
+			}
+		}
+		if (stock_init_rc != 0 || !st->mfnr_ctx.initialized) {
+			fprintf(stderr,
+			    "CAM3AD_M3_M4_REPLAY_FAIL stock_so_unavailable stock_so_init_rc=%d "
+			    "unres=(%u,%u,%u) xml=%s\n",
+			    stock_init_rc, st->mfnr_ctx.unres_tflite, st->mfnr_ctx.unres_model,
+			    st->mfnr_ctx.unres_mfnr, xml_path[0] ? xml_path : "(missing)");
+			free(mf_buf);
+			cam3ad_mfnr_destroy(&st->mfnr_ctx);
+			(void)cam3ad_ocl_svm_cache_purge();
+			return 4;
+		}
+	}
+
+	/* 3. Execute M3 (Stock libmfnr_network.so) -> unload M3 -> M4 Dual-ICP (OFE+IPE680). */
+	m3_replay_exec_ctx_t rctx;
+	memset(&rctx, 0, sizeof(rctx));
+	rctx.st         = st;
+	rctx.lib_dir    = lib_dir;
+	rctx.rcfg       = rcfg;
+	rctx.base_scene = base_scene;
+	rctx.use_tdm    = use_tdm;
+	rctx.mf_buf     = mf_buf;
+	rctx.mf_bytes   = req.total_shm_bytes;
+
+	cam3ad_m3_m4_fusion_ops_t ops;
+	memset(&ops, 0, sizeof(ops));
+	ops.user_ctx           = &rctx;
+	ops.get_rss_kb         = m3_replay_cb_rss;
+	ops.is_m4_warm_active  = m3_replay_cb_is_warm;
+	ops.park_m4_warm       = m3_replay_cb_park_warm;
+	ops.release_mf_shm     = m3_replay_cb_release_shm;
+	ops.stock_mfnr_ctx     = st->mfnr_ctx.initialized ? (void *)&st->mfnr_ctx : NULL;
+	ops.render_m4_still    = m3_replay_cb_render_m4;
+	ops.stock_so_init_rc   = stock_init_rc;
+	ops.release_m3_session = m3_replay_cb_release_m3;
+	ops.stock_so_extra_mb  = stock_unfaulted_mb;
+	ops.plan_flags         = plan_flags;
+
+	uint8_t *raw_tmp = NULL;
+	uint8_t *out_dst = NULL;
+	uint32_t out_cap = CAM3AD_M4_SHM_BYTES;
+	if (rcfg->skip_m4_isp) {
+		out_cap = req.stride * req.height;
+		raw_tmp = (uint8_t *)malloc(out_cap);
+		if (raw_tmp == NULL) {
+			m3_replay_cb_release_shm(&rctx);
+			cam3ad_mfnr_destroy(&st->mfnr_ctx);
+			(void)cam3ad_ocl_svm_cache_purge();
+			fprintf(stderr, "CAM3AD_M3_M4_REPLAY_FAIL raw_tmp_oom\n");
+			return 3;
+		}
+		out_dst = raw_tmp;
+	}
+
+	cam3ad_m3_mf_resp_t resp;
+	memset(&resp, 0, sizeof(resp));
+	int exec_rc = cam3ad_m3_m4_execute_multiframe(&ops, &req, rctx.mf_buf, rctx.mf_bytes,
+	    out_dst, out_cap, &resp);
+	m3_replay_cb_release_shm(&rctx);
+
+	bool out_written = rctx.m4_out_written;
+	if (rcfg->skip_m4_isp) {
+		if (exec_rc == 0 && resp.out_bytes > 0u && rcfg->out_path != NULL && rcfg->out_path[0] != '\0') {
+			FILE *of = fopen(rcfg->out_path, "wb");
+			if (of != NULL) {
+				size_t wn = fwrite(raw_tmp, 1u, resp.out_bytes, of);
+				out_written = (wn == resp.out_bytes && fclose(of) == 0);
+			}
+		}
+		free(raw_tmp);
+	}
+
+	m3_m4_cb_release_m3_session(st);
+	cam3ad_mfnr_destroy(&st->mfnr_ctx);
+	(void)cam3ad_ocl_svm_cache_purge();
+
+	cam3ad_stock_opencl_stats_t ocl_post;
+	cam3ad_stock_opencl_get_stats(&ocl_post);
+	const uint32_t svm_live_kb = (uint32_t)(ocl_post.svm_live_bytes / 1024ULL);
+	const uint32_t rss_kb = resp.peak_rss_kb ? resp.peak_rss_kb : cam3ad_m3_get_rss_kb();
+	const bool out_ok = (rcfg->out_path == NULL || rcfg->out_path[0] == '\0' || out_written);
+	const bool pass = (exec_rc == 0) && out_ok &&
+	    cam3ad_m3_replay_verify_stock_so_gate(rcfg, &resp, svm_live_kb);
+
+	char summary[512];
+	if (cam3ad_m3_replay_format_summary(pass, rcfg, &resp, stock_init_rc,
+	    svm_live_kb, rss_kb, out_written, summary, sizeof(summary)) > 0) {
+		fputs(summary, stdout);
+		fflush(stdout);
+	}
+	return pass ? 0 : 5;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4264,10 +4580,18 @@ main(int argc, char **argv)
 	bool do_ofehwl_selftest = false, do_ipehwl_selftest = false;
 	bool do_swreg_selftest = false, do_native_isp_selftest = false;
 	bool do_m0_closure_selftest = false, do_m2_cdm_selftest = false;
-	bool do_m4_hw_exec = false, verbose = false;
+	bool do_m4_hw_exec = false, do_m3_m4_replay = false, verbose = false;
 	cam3ad_m4_hw_cfg_t m4_cfg;
 	memset(&m4_cfg, 0, sizeof(m4_cfg));
 	m4_cfg.warmup_frames = 1u;
+	cam3ad_m3_replay_cfg_t m3_rcfg;
+	cam3ad_m3_replay_cfg_default(&m3_rcfg);
+	const char *m3_raw10_list = NULL;
+	const char *m3_raw10_dir  = NULL;
+	bool has_m3_scene = false;
+	bool has_m3_fmt   = false;
+	cam3ad_m2_scene_cfg_t m3_scene;
+	memset(&m3_scene, 0, sizeof(m3_scene));
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--ping") == 0) do_ping = true;
 		else if (strcmp(argv[i], "--diag-json") == 0) do_diag_json = true;
@@ -4366,6 +4690,83 @@ main(int argc, char **argv)
 		else if (strcmp(argv[i], "--m4-sequential") == 0) {
 			m4_cfg.force_sequential = true;
 		}
+		else if (strcmp(argv[i], "--m3-m4-replay") == 0) {
+			do_m3_m4_replay = true;
+		}
+		else if ((strcmp(argv[i], "--m3-raw10-list") == 0 && i + 1 < argc) ||
+		         strncmp(argv[i], "--m3-raw10-list=", 16) == 0) {
+			m3_raw10_list = (argv[i][15] == '=') ? (argv[i] + 16) : argv[++i];
+		}
+		else if ((strcmp(argv[i], "--m3-raw10-dir") == 0 && i + 1 < argc) ||
+		         strncmp(argv[i], "--m3-raw10-dir=", 15) == 0) {
+			m3_raw10_dir = (argv[i][14] == '=') ? (argv[i] + 15) : argv[++i];
+		}
+		else if ((strcmp(argv[i], "--m3-max-frames") == 0 && i + 1 < argc) ||
+		         strncmp(argv[i], "--m3-max-frames=", 16) == 0) {
+			const char *mv = (argv[i][15] == '=') ? (argv[i] + 16) : argv[++i];
+			long v = strtol(mv, NULL, 10);
+			if (v < 1L || v > (long)CAM3AD_M3_MAX_TOTAL_FRAMES) {
+				fprintf(stderr, "cam3ad: invalid --m3-max-frames=%ld (expected 1..%u)\n",
+				    v, CAM3AD_M3_MAX_TOTAL_FRAMES);
+				return 1;
+			}
+			m3_rcfg.max_frames = (uint32_t)v;
+		}
+		else if ((strcmp(argv[i], "--m3-out-nv12") == 0 && i + 1 < argc) ||
+		         strncmp(argv[i], "--m3-out-nv12=", 14) == 0) {
+			m3_rcfg.out_path = (argv[i][13] == '=') ? (argv[i] + 14) : argv[++i];
+		}
+		else if ((strcmp(argv[i], "--m3-fmt") == 0 && i + 1 < argc) ||
+		         strncmp(argv[i], "--m3-fmt=", 9) == 0) {
+			const char *fv = (argv[i][8] == '=') ? (argv[i] + 9) : argv[++i];
+			if (strcmp(fv, "nv12") == 0 || strcmp(fv, "NV12") == 0) {
+				m3_rcfg.out_format = CAM3AD_CAMX_FMT_NV12;
+				has_m3_fmt = true;
+			} else if (strcmp(fv, "nv21") == 0 || strcmp(fv, "NV21") == 0) {
+				m3_rcfg.out_format = CAM3AD_CAMX_FMT_NV21;
+				has_m3_fmt = true;
+			} else {
+				fprintf(stderr, "cam3ad: invalid --m3-fmt='%s' (expected nv12|nv21)\n", fv);
+				return 1;
+			}
+		}
+		else if ((strcmp(argv[i], "--m3-scene") == 0 && i + 1 < argc) ||
+		         strncmp(argv[i], "--m3-scene=", 11) == 0) {
+			const char *scv = (argv[i][10] == '=') ? (argv[i] + 11) : argv[++i];
+			if (!cam3ad_m4_parse_scene_arg(scv, &m3_scene)) {
+				fprintf(stderr,
+				    "cam3ad: invalid --m3-scene='%s' (expected lux,gain,drc,cct,wb_r,wb_b[,ofe_dark[,exp_ms]])\n",
+				    scv);
+				return 1;
+			}
+			has_m3_scene = true;
+		}
+		else if ((strcmp(argv[i], "--m3-camera-id") == 0 && i + 1 < argc) ||
+		         strncmp(argv[i], "--m3-camera-id=", 15) == 0) {
+			const char *cv = (argv[i][14] == '=') ? (argv[i] + 15) : argv[++i];
+			long v = strtol(cv, NULL, 10);
+			if (v != 0L && v != 2L && v != 30L) {
+				fprintf(stderr, "cam3ad: invalid --m3-camera-id=%ld (expected 0|2|30)\n", v);
+				return 1;
+			}
+			m3_rcfg.camera_id = (uint32_t)v;
+		}
+		else if ((strcmp(argv[i], "--m3-bayer") == 0 && i + 1 < argc) ||
+		         strncmp(argv[i], "--m3-bayer=", 11) == 0) {
+			const char *bv = (argv[i][10] == '=') ? (argv[i] + 11) : argv[++i];
+			long v = strtol(bv, NULL, 10);
+			if (v < 0L || v > 3L) {
+				fprintf(stderr, "cam3ad: invalid --m3-bayer=%ld (expected 0..3)\n", v);
+				return 1;
+			}
+			m3_rcfg.bayer = (uint32_t)v;
+		}
+		else if (strcmp(argv[i], "--m3-night") == 0) {
+			m3_rcfg.night_mode = true;
+		}
+		else if (strcmp(argv[i], "--m3-skip-m4") == 0) {
+			m3_rcfg.skip_m4_isp = true;
+		}
 		else if (strncmp(argv[i], "--m2-phase=", 11) == 0) {
 			uint32_t pf = cam3ad_m2_parse_phase_arg(argv[i] + 11);
 			if (pf == 0u) {
@@ -4443,9 +4844,9 @@ main(int argc, char **argv)
 	}
 	st->udc_shm_fd = -1;
 	st->m3_mf_shm_fd = -1;
-	st->enable_ofehwl = do_ofehwl_selftest || do_native_isp_selftest || do_m2_cdm_selftest || do_m4_hw_exec;
-	st->enable_ipehwl = do_ipehwl_selftest || do_native_isp_selftest || do_m2_cdm_selftest || do_m4_hw_exec;
-	st->enable_m2_cdm = do_m2_cdm_selftest || do_m4_hw_exec || cam3ad_m2_cdm_feature_enabled();
+	st->enable_ofehwl = do_ofehwl_selftest || do_native_isp_selftest || do_m2_cdm_selftest || do_m4_hw_exec || do_m3_m4_replay;
+	st->enable_ipehwl = do_ipehwl_selftest || do_native_isp_selftest || do_m2_cdm_selftest || do_m4_hw_exec || do_m3_m4_replay;
+	st->enable_m2_cdm = do_m2_cdm_selftest || do_m4_hw_exec || do_m3_m4_replay || cam3ad_m2_cdm_feature_enabled();
 	st->verbose = verbose || (getenv("CAM3AD_VERBOSE") != NULL);
 
 	const char *lib_dir = resolve_lib_dir(arg_dir);
@@ -4454,8 +4855,41 @@ main(int argc, char **argv)
 		fflush(stderr);
 		if (!do_selftest && !do_hwliq_selftest && !do_ofehwl_selftest &&
 		    !do_ipehwl_selftest && !do_swreg_selftest && !do_native_isp_selftest &&
-		    !do_m0_closure_selftest && !do_m2_cdm_selftest && !do_m4_hw_exec) sleep(30);
+		    !do_m0_closure_selftest && !do_m2_cdm_selftest && !do_m4_hw_exec &&
+		    !do_m3_m4_replay) sleep(30);
 		return 2;
+	}
+
+	if (do_m3_m4_replay) {
+		if (m3_rcfg.out_path == NULL) m3_rcfg.out_path = m4_cfg.out_nv12_path;
+		if (!has_m3_fmt && m4_cfg.out_format != 0u) m3_rcfg.out_format = m4_cfg.out_format;
+		m3_rcfg.dump_dir = m2_dump_dir;
+		int n_found = 0;
+		if (m3_raw10_list != NULL) {
+			n_found = cam3ad_m3_replay_parse_raw10_list(m3_raw10_list, &m3_rcfg);
+			if (n_found <= 0) {
+				fprintf(stderr, "CAM3AD_M3_M4_REPLAY_FAIL invalid_raw10_list rc=%d list='%s'\n",
+				    n_found, m3_raw10_list);
+			}
+		} else if (m3_raw10_dir != NULL) {
+			n_found = cam3ad_m3_replay_discover_raw10_dir(m3_raw10_dir, m3_rcfg.max_frames, &m3_rcfg);
+			if (n_found <= 0) {
+				fprintf(stderr, "CAM3AD_M3_M4_REPLAY_FAIL invalid_raw10_dir rc=%d dir='%s'\n",
+				    n_found, m3_raw10_dir);
+			}
+		} else {
+			fprintf(stderr, "CAM3AD_M3_M4_REPLAY_FAIL missing_raw10_input (specify --m3-raw10-list or --m3-raw10-dir)\n");
+			n_found = -1;
+		}
+		int rc = (n_found > 0)
+		    ? run_m3_m4_replay(st, lib_dir, &m3_rcfg, &m4_cfg, has_m3_scene, &m3_scene)
+		    : 1;
+		cam3ad_ipehwl_destroy(&st->ipehwl);
+		cam3ad_ofehwl_destroy(&st->ofehwl);
+		cam3ad_csl_shim_destroy(st->csl_shim);
+		st->csl_shim = NULL;
+		cam3ad_hwliq_destroy(&st->hwliq);
+		return rc;
 	}
 
 	if (do_m4_hw_exec) {

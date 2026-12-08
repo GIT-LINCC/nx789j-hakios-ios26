@@ -327,7 +327,7 @@ typedef struct cam3ad_m2_scene_cfg {
 	float    gain;
 	float    drc_gain;
 	float    drc_gain_dark;    /* IPE AEC +0xd8 DRCGainDark (Slot B seq=71: 1.000000f) */
-	float    ofe_drc_gain_dark;/* OFE SWTMC +0x0cc DRCGainDark (Slot B seq=69: 1.217867f) */
+	float    ofe_drc_gain_dark;/* OFE SWTMC +0x0cc AEC input DRCGainDark (Slot B seq=69: 1.000000f; SWTMC outputs 1.217867) */
 	float    digital_gain;     /* default 1.0f (decoupled from drc_gain; OFE +0x100/+0x1bc) */
 	float    bls_digital_gain; /* optional CG142 +0x178 residual digital gain (<=0 => inherit digital_gain) */
 	uint32_t post_raw_boost_mode;           /* CG142 +0x22c (3 => use post_raw_digital_gain) */
@@ -478,6 +478,8 @@ typedef struct cam3ad_m4_hw_cfg {
 	bool        has_custom_scene;    /* Override scene 3A with custom_scene (--m4-scene) */
 	bool        force_sequential;    /* Force per-shot OFE->teardown->IPE phase switch instead of warm session */
 	cam3ad_m2_scene_cfg_t custom_scene;
+	const uint8_t *raw10_mem;        /* Optional in-memory MIPI_RAW10 buffer (used by --m3-m4-replay) */
+	uint32_t       raw10_mem_bytes;  /* Byte length of raw10_mem */
 } cam3ad_m4_hw_cfg_t;
 
 typedef struct cam3ad_m4_nv12_stats {
@@ -590,6 +592,15 @@ _Static_assert(sizeof(cam3ad_m2_bg_cell_in_t) == 20u, "cam3ad_m2_bg_cell_in_t mu
  * a deterministic non-zero FNV-1a 64-bit digest (0 if inputs are NULL or all cells empty). */
 uint64_t cam3ad_m2_pack_tintless_stats_from_bg(const cam3ad_m2_bg_cell_in_t *cells_3072,
     uint32_t sat_limit, cam3ad_ofe_tintless_stats_t *out);
+
+/* Extract pre-LSC, black-level-subtracted 32x24 (768-cell) 14-bit Bayer Grid stats directly from a
+ * packed MIPI RAW10 frame into Stock 0x54020-byte LSC502 Tintless232 payload (matches OFEHWLLSC502
+ * TintlessCoreInit w24=0 & TintlessCoreProcess 0xf69c..0xf840 ABI bit-for-bit).
+ * Returns deterministic non-zero FNV-1a 64-bit digest, or 0 on invalid arguments/geometry. */
+uint64_t cam3ad_m2_extract_tintless_stats_from_raw10(const uint8_t *raw10,
+    uint32_t width, uint32_t height, uint32_t stride, uint32_t bayer,
+    uint32_t black_level_10b, uint32_t sat_limit_14b,
+    cam3ad_ofe_tintless_stats_t *out);
 
 /* Extract live TMC/Gamma/UVGamma/GTM handoff blobs from OFEExecuteOut (+0x3b8/+0x3c0/+0x23d0/+0x25d8). */
 void cam3ad_m2_extract_ofe_handoff(const cam3ad_ofe_hwl_execute_out_t *ofe_out,

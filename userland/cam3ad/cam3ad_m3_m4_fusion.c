@@ -16,6 +16,7 @@
 #include "cam3ad_mfnr_network.h"
 #include "cam3ad_stock_opencl_shim.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
@@ -23,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
@@ -5607,6 +5609,284 @@ cam3ad_m3_format_ping_line(int32_t status, uint32_t libs, uint32_t awb, uint32_t
 	    status, libs, awb, aec, pdlib, sessions,
 	    (unsigned long long)f3a, (unsigned long long)fpd,
 	    neon_flag, cam3ad_ocl_get_max_workers(), cam3ad_ocl_job_pool_active_workers());
+	if (n < 0 || (size_t)n >= out_cap) return -2;
+	return n;
+}
+
+/* ---- 5. Wave 24: 5-Frame MFSR Golden-RAW Offline E2E Replay Helpers ---- */
+
+void
+cam3ad_m3_replay_cfg_default(cam3ad_m3_replay_cfg_t *cfg)
+{
+	if (cfg == NULL) return;
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->max_frames       = 5u;
+	cfg->width            = 4096u;
+	cfg->height           = 3072u;
+	cfg->stride           = 5120u;
+	cfg->bayer            = 0u; /* RGGB (OV50E40 Wide) */
+	cfg->black_level      = 64u;
+	cfg->white_level      = 1023u;
+	cfg->camera_id        = 0u;
+	cfg->out_format       = 4u; /* NV21 matching Stock io_ipe_p185 / --m4-hw-exec */
+	cfg->night_mode       = false;
+	cfg->require_stock_so = true;
+	cfg->skip_m4_isp      = false;
+}
+
+int
+cam3ad_m3_replay_parse_raw10_list(const char *csv_list, cam3ad_m3_replay_cfg_t *cfg)
+{
+	if (csv_list == NULL || csv_list[0] == '\0' || cfg == NULL) {
+		return -1;
+	}
+	cfg->num_frames = 0u;
+	const char *p = csv_list;
+	while (*p != '\0') {
+		while (*p == ' ' || *p == '\t' || *p == ',') {
+			if (*p == ',') return -2; /* reject empty comma segment */
+			p++;
+		}
+		if (*p == '\0') break;
+		const char *start = p;
+		while (*p != '\0' && *p != ',') p++;
+		const char *end = p;
+		while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+		size_t len = (size_t)(end - start);
+		if (len == 0u || len >= CAM3AD_M3_REPLAY_MAX_PATH) {
+			cfg->num_frames = 0u;
+			return -2;
+		}
+		if (cfg->num_frames >= CAM3AD_M3_MAX_TOTAL_FRAMES) {
+			cfg->num_frames = 0u;
+			return -3;
+		}
+		memcpy(cfg->frame_paths[cfg->num_frames], start, len);
+		cfg->frame_paths[cfg->num_frames][len] = '\0';
+		cfg->num_frames++;
+		if (*p == ',') {
+			p++;
+			if (*p == '\0') {
+				cfg->num_frames = 0u;
+				return -2; /* trailing empty comma */
+			}
+		}
+	}
+	return (cfg->num_frames > 0u) ? (int)cfg->num_frames : -1;
+}
+
+static int
+m3_replay_cmp_path(const void *a, const void *b)
+{
+	return strcmp((const char *)a, (const char *)b);
+}
+
+static bool
+m3_replay_has_raw_suffix(const char *name)
+{
+	size_t n = strlen(name);
+	if (n >= 4u && strcmp(name + n - 4u, ".bin") == 0) return true;
+	if (n >= 6u && strcmp(name + n - 6u, ".raw10") == 0) return true;
+	if (n >= 4u && strcmp(name + n - 4u, ".raw") == 0) return true;
+	return false;
+}
+
+int
+cam3ad_m3_replay_discover_raw10_dir(const char *dir_path, uint32_t max_frames,
+                                    cam3ad_m3_replay_cfg_t *cfg)
+{
+	if (dir_path == NULL || dir_path[0] == '\0' || cfg == NULL) {
+		return -1;
+	}
+	uint32_t cap = max_frames;
+	if (cap == 0u) cap = cfg->max_frames ? cfg->max_frames : 5u;
+	if (cap > CAM3AD_M3_MAX_TOTAL_FRAMES) cap = CAM3AD_M3_MAX_TOTAL_FRAMES;
+
+	const uint32_t w = cfg->width ? cfg->width : 4096u;
+	const uint32_t h = cfg->height ? cfg->height : 3072u;
+	const uint32_t stride = cfg->stride ? cfg->stride : (((w * 5u / 4u) + 15u) & ~15u);
+	const uint64_t expected_bytes = (uint64_t)stride * (uint64_t)h;
+	if (expected_bytes == 0ULL) return -2;
+
+	DIR *dp = opendir(dir_path);
+	if (dp == NULL) return -3;
+
+	enum { M3_DIR_SCAN_CAP = 64 };
+	char (*cands)[CAM3AD_M3_REPLAY_MAX_PATH] =
+	    (char (*)[CAM3AD_M3_REPLAY_MAX_PATH])calloc(M3_DIR_SCAN_CAP, sizeof(*cands));
+	if (cands == NULL) {
+		closedir(dp);
+		return -4;
+	}
+
+	uint32_t found = 0u;
+	struct dirent *de = NULL;
+	while ((de = readdir(dp)) != NULL) {
+		const char *nm = de->d_name;
+		if (nm[0] == '.') continue;
+		if (strncmp(nm, "io_ipe_", 7) == 0) continue; /* never mis-pick IPE NV21 outputs */
+		if (!m3_replay_has_raw_suffix(nm)) continue;
+
+		char full[CAM3AD_M3_REPLAY_MAX_PATH];
+		int pn = snprintf(full, sizeof(full), "%s/%s", dir_path, nm);
+		if (pn <= 0 || (size_t)pn >= sizeof(full)) continue;
+
+		struct stat sb;
+		if (stat(full, &sb) != 0 || !S_ISREG(sb.st_mode)) continue;
+		if ((uint64_t)sb.st_size != expected_bytes) continue;
+
+		if (found < M3_DIR_SCAN_CAP) {
+			memcpy(cands[found], full, (size_t)pn + 1u);
+			found++;
+		}
+	}
+	closedir(dp);
+
+	if (found == 0u) {
+		free(cands);
+		cfg->num_frames = 0u;
+		return -5;
+	}
+
+	qsort(cands, found, sizeof(cands[0]), m3_replay_cmp_path);
+	uint32_t take = (found < cap) ? found : cap;
+	for (uint32_t i = 0u; i < take; i++) {
+		memcpy(cfg->frame_paths[i], cands[i], CAM3AD_M3_REPLAY_MAX_PATH);
+	}
+	cfg->num_frames = take;
+	free(cands);
+	return (int)take;
+}
+
+int
+cam3ad_m3_replay_build_req(const cam3ad_m3_replay_cfg_t *cfg,
+                           uint64_t exp_time_ns, float sensor_gain, float digital_gain,
+                           float lux_index, float cct, float wb_r, float wb_g, float wb_b,
+                           float adrc_gain, cam3ad_m3_mf_req_t *out_req)
+{
+	if (cfg == NULL || out_req == NULL || cfg->num_frames == 0u ||
+	    cfg->num_frames > CAM3AD_M3_MAX_TOTAL_FRAMES) {
+		return -1;
+	}
+	const uint32_t w = cfg->width ? cfg->width : 4096u;
+	const uint32_t h = cfg->height ? cfg->height : 3072u;
+	const uint32_t stride = cfg->stride ? cfg->stride : (((w * 5u / 4u) + 15u) & ~15u);
+	if (w < 64u || h < 64u || (w & 7u) != 0u || (h & 7u) != 0u ||
+	    stride < ((w * 5u + 3u) / 4u)) {
+		return -2;
+	}
+	const uint64_t slot_bytes64 = (uint64_t)stride * (uint64_t)h;
+	const uint64_t total64 = slot_bytes64 * (uint64_t)cfg->num_frames;
+	if (slot_bytes64 == 0ULL || total64 > (uint64_t)UINT32_MAX) {
+		return -3;
+	}
+
+	const uint64_t exp_ns = (exp_time_ns >= 10000ULL) ? exp_time_ns : 50000000ULL;
+	const float gain = (isfinite(sensor_gain) && sensor_gain >= 1.0f && sensor_gain <= 128.0f)
+	    ? sensor_gain : 15.747744f;
+	const float dgain = (isfinite(digital_gain) && digital_gain >= 1.0f && digital_gain <= 16.0f)
+	    ? digital_gain : 1.0f;
+	const float lux = (isfinite(lux_index) && lux_index >= 1.0f && lux_index <= 800.0f)
+	    ? lux_index : 347.241913f;
+	const float cct_v = (isfinite(cct) && cct >= 1500.0f && cct <= 15000.0f) ? cct : 4385.0f;
+	const float wr = (isfinite(wb_r) && wb_r >= 0.5f && wb_r <= 8.0f) ? wb_r : 2.090427f;
+	const float wg = (isfinite(wb_g) && wb_g >= 0.5f && wb_g <= 4.0f) ? wb_g : 1.0f;
+	const float wb = (isfinite(wb_b) && wb_b >= 0.5f && wb_b <= 8.0f) ? wb_b : 2.122002f;
+	const float adrc = (isfinite(adrc_gain) && adrc_gain >= 1.0f && adrc_gain <= 8.0f)
+	    ? adrc_gain : 1.014889f;
+	const int32_t iso = (int32_t)lroundf(gain * 100.0f);
+
+	memset(out_req, 0, sizeof(*out_req));
+	out_req->frame_id        = 1ULL;
+	out_req->camera_id       = cfg->camera_id;
+	out_req->route           = (cfg->num_frames >= 2u)
+	    ? (uint32_t)CAM3AD_M3_ROUTE_STAGE2_MFNR
+	    : (uint32_t)CAM3AD_M3_ROUTE_BYPASS_1F;
+	out_req->width           = w;
+	out_req->height          = h;
+	out_req->stride          = stride;
+	out_req->bayer           = cfg->bayer & 3u;
+	out_req->black_level     = (cfg->black_level <= 255u) ? cfg->black_level : 64u;
+	out_req->white_level     = (cfg->white_level >= 256u && cfg->white_level <= 65535u)
+	    ? cfg->white_level : 1023u;
+	out_req->num_normal      = cfg->num_frames;
+	out_req->num_short       = 0u;
+	out_req->total_shm_bytes = (uint32_t)total64;
+	out_req->flags           = 0u;
+	if (cfg->out_format == 4u) out_req->flags |= CAM3AD_M3_MF_F_NV21_OUT;
+	if (cfg->night_mode)       out_req->flags |= CAM3AD_M3_MF_F_NIGHT_MODE;
+	if (cfg->skip_m4_isp)      out_req->flags |= CAM3AD_M3_MF_F_SKIP_M4_ISP;
+	if (cfg->camera_id == 30u) out_req->flags |= CAM3AD_M3_MF_F_ISZ_2X;
+	out_req->lux_index       = lux;
+	out_req->cct             = cct_v;
+	out_req->wb_r            = wr;
+	out_req->wb_g            = wg;
+	out_req->wb_b            = wb;
+	out_req->adrc_gain       = adrc;
+	out_req->hdr_gain        = 1.0f;
+	out_req->zoom_ratio      = (cfg->camera_id == 30u) ? 2.0f : 1.0f;
+
+	for (uint32_t i = 0u; i < cfg->num_frames; i++) {
+		out_req->slots[i].shm_offset   = (uint32_t)((uint64_t)i * slot_bytes64);
+		out_req->slots[i].byte_length  = (uint32_t)slot_bytes64;
+		out_req->slots[i].exp_time_ns  = exp_ns;
+		out_req->slots[i].sensor_gain  = gain;
+		out_req->slots[i].digital_gain = dgain;
+		out_req->slots[i].iso          = (iso >= 50) ? iso : 100;
+		out_req->slots[i].is_short     = 0u;
+	}
+	return 0;
+}
+
+bool
+cam3ad_m3_replay_verify_stock_so_gate(const cam3ad_m3_replay_cfg_t *cfg,
+                                      const cam3ad_m3_mf_resp_t *resp,
+                                      uint32_t svm_live_kb)
+{
+	if (cfg == NULL || resp == NULL || resp->status != 0) {
+		return false;
+	}
+	if (svm_live_kb != 0u) {
+		return false;
+	}
+	if (cfg->num_frames >= 2u) {
+		if ((resp->resp_flags & CAM3AD_M3_RESP_F_ZERO_SVM_LEAK) == 0u) {
+			return false;
+		}
+		if (cfg->require_stock_so) {
+			if ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_SO) == 0u ||
+			    (resp->resp_flags & CAM3AD_M3_RESP_F_STOCK_SO_FAILED) != 0u) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+int
+cam3ad_m3_replay_format_summary(bool pass, const cam3ad_m3_replay_cfg_t *cfg,
+                                const cam3ad_m3_mf_resp_t *resp, int32_t stock_so_init_rc,
+                                uint32_t svm_live_kb, uint32_t rss_kb, bool out_written,
+                                char *out_buf, size_t out_cap)
+{
+	if (cfg == NULL || resp == NULL || out_buf == NULL || out_cap < 160u) {
+		return -1;
+	}
+	const uint32_t used_so  = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0u) ? 1u : 0u;
+	const uint32_t used_ocl = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_OCL) != 0u) ? 1u : 0u;
+	const char *fmt_str = cfg->skip_m4_isp ? "raw10" : ((resp->out_format == 3u) ? "nv12" : "nv21");
+	const double m3_ms = (double)(resp->m3_unpack_us + resp->m3_algo_us + resp->m3_pack_us) / 1000.0;
+	const double m4_ms = (double)resp->m4_isp_us / 1000.0;
+	const double tot_ms = (double)resp->total_us / 1000.0;
+	int n = snprintf(out_buf, out_cap,
+	    "%s N=%u+%u route=%u status=%d stock_so=%u ocl=%u stock_so_init_rc=%d "
+	    "flags=%#x fmt=%s out=%uB svm_live=%uKB svm_peak=%uKB rss=%uKB "
+	    "snr=+%.2fdB m3_ms=%.1f m4_ms=%.1f tot_ms=%.1f out_written=%d\n",
+	    pass ? "CAM3AD_M3_M4_REPLAY_PASS" : "CAM3AD_M3_M4_REPLAY_FAIL",
+	    resp->normal_used, resp->short_used, resp->route_used, resp->status,
+	    used_so, used_ocl, stock_so_init_rc, resp->resp_flags, fmt_str, resp->out_bytes,
+	    svm_live_kb, resp->m3_svm_peak_kb, rss_kb,
+	    resp->m3_snr_gain_db, m3_ms, m4_ms, tot_ms, out_written ? 1 : 0);
 	if (n < 0 || (size_t)n >= out_cap) return -2;
 	return n;
 }

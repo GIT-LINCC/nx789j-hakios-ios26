@@ -95,7 +95,7 @@ test_abi_and_feature_flag(void)
 	assert(ref69.gain > 17.72f && ref69.gain < 17.73f);
 	assert(ref69.drc_gain > 1.014f && ref69.drc_gain < 1.016f);
 	assert(ref69.drc_gain_dark == 1.0f);
-	assert(ref69.ofe_drc_gain_dark > 1.217f && ref69.ofe_drc_gain_dark < 1.218f);
+	assert(ref69.ofe_drc_gain_dark == 1.0f);
 	assert(ref69.digital_gain == 1.0f && ref69.cct == 4385.0f);
 	assert(ref69.awb_gain_r > 2.090f && ref69.awb_gain_r < 2.091f);
 	assert(ref69.awb_gain_g == 1.0f);
