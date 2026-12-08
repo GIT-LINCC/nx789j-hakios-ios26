@@ -17,8 +17,19 @@
  * invokes H8Register()/HEVCH9EncoderRegister() after finishing its registry dispatch_once.
  */
 
+/*
+ * Wave 17 audit: strictly 2 exported symbols (H8Register, HEVCH9EncoderRegister),
+ * both thread-safe and idempotent via pthread_once() inside iris_vt_{decoder,encoder}.c,
+ * zero __attribute__((constructor)), zero private-framework linkage, and lazy /dev/redwood-iris
+ * power-up (dma_live=0, rpmh_active=0 until first active OPEN_SESSION).
+ */
 extern void nx789j_vt_register_decoders(void);
 extern void nx789j_vt_register_encoders(void);
+
+__attribute__((visibility("default")))
+void H8Register(void);
+__attribute__((visibility("default")))
+void HEVCH9EncoderRegister(void);
 
 __attribute__((visibility("default")))
 void

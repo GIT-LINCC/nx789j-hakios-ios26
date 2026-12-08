@@ -159,10 +159,208 @@ struct iris_dec_cm_vtable {
 	const struct iris_dec_vt_class * IRIS_DEC_PAC_DA(0x2356) derived_class;
 };
 
+/* REDWOOD_IRIS_W17_DEC_CORE_BEGIN */
+/*
+ * Wave 17 Iris VPU Decoder Hardening Core (portable C11, zero heap allocations):
+ *   - Colorimetry signature & BT.2020 / HLG / PQ / P3 / HDR10 (mdcv=24B, clli=4B) classifier
+ *   - Terminal kernel transport errno classifier (EBADF/ENODEV/ENXIO/EPIPE/ESHUTDOWN force
+ *     immediate session close so dma_live=0 & rpmh_active=0; transient EIO stays recoverable)
+ *   - B-frame input DTS & decoded display-order PTS monotonicity / reorder guard
+ */
+#define IRIS_DEC_HDR_MDCV_BYTES     24u
+#define IRIS_DEC_HDR_CLLI_BYTES     4u
+
+#define IRIS_DEC_CSIG_PRIM_MASK     0x000fu
+#define IRIS_DEC_CSIG_PRIM_2020     0x0001u
+#define IRIS_DEC_CSIG_PRIM_P3       0x0002u
+#define IRIS_DEC_CSIG_PRIM_709      0x0003u
+
+#define IRIS_DEC_CSIG_TF_MASK       0x00f0u
+#define IRIS_DEC_CSIG_TF_HLG        0x0010u
+#define IRIS_DEC_CSIG_TF_PQ         0x0020u
+#define IRIS_DEC_CSIG_TF_709        0x0030u
+
+#define IRIS_DEC_CSIG_MAT_MASK      0x0f00u
+#define IRIS_DEC_CSIG_MAT_2020      0x0100u
+#define IRIS_DEC_CSIG_MAT_709       0x0200u
+#define IRIS_DEC_CSIG_MAT_601       0x0300u
+
+#define IRIS_DEC_CSIG_HAS_MDCV      0x1000u
+#define IRIS_DEC_CSIG_HAS_CLLI      0x2000u
+
+static inline bool
+iris_dec_hdr_mdcv_len_valid(size_t len)
+{
+	return len == IRIS_DEC_HDR_MDCV_BYTES;
+}
+
+static inline bool
+iris_dec_hdr_clli_len_valid(size_t len)
+{
+	return len == IRIS_DEC_HDR_CLLI_BYTES;
+}
+
+static inline uint32_t
+iris_dec_classify_color_space(uint32_t color_sig, uint8_t bit_depth)
+{
+	uint32_t tf = color_sig & IRIS_DEC_CSIG_TF_MASK;
+	uint32_t prim = color_sig & IRIS_DEC_CSIG_PRIM_MASK;
+	uint32_t mat = color_sig & IRIS_DEC_CSIG_MAT_MASK;
+	bool has_hdr10 = (color_sig & (IRIS_DEC_CSIG_HAS_MDCV | IRIS_DEC_CSIG_HAS_CLLI)) != 0u;
+
+	if (tf == IRIS_DEC_CSIG_TF_PQ) {
+		return IRIS_COLOR_SPACE_BT2020_PQ;
+	}
+	if (tf == IRIS_DEC_CSIG_TF_HLG) {
+		return IRIS_COLOR_SPACE_BT2020_HLG;
+	}
+	if (prim == IRIS_DEC_CSIG_PRIM_2020 || mat == IRIS_DEC_CSIG_MAT_2020) {
+		return has_hdr10 ? IRIS_COLOR_SPACE_BT2020_PQ : IRIS_COLOR_SPACE_BT2020_HLG;
+	}
+	if (prim == IRIS_DEC_CSIG_PRIM_P3) {
+		return IRIS_COLOR_SPACE_P3_D65;
+	}
+	if (bit_depth == 10u && has_hdr10) {
+		return IRIS_COLOR_SPACE_BT2020_PQ;
+	}
+	return IRIS_COLOR_SPACE_BT709;
+}
+
+static inline bool
+iris_dec_errno_is_terminal(int err)
+{
+	return err == EBADF || err == ENODEV || err == ENXIO || err == EPIPE || err == ESHUTDOWN;
+}
+
+static inline bool
+iris_dec_time_to_ns_i64(int64_t val, int32_t scale, int64_t *out_ns)
+{
+	if (out_ns == NULL || scale <= 0) {
+		return false;
+	}
+	int64_t s = (int64_t)scale;
+	int64_t q = val / s;
+	int64_t r = val % s;
+	const int64_t k_ns = 1000000000LL;
+	if (q > INT64_MAX / k_ns || q < INT64_MIN / k_ns) {
+		return false;
+	}
+	int64_t base = q * k_ns;
+	int64_t frac = (r * k_ns) / s;
+	if ((frac > 0 && base > INT64_MAX - frac) || (frac < 0 && base < INT64_MIN - frac)) {
+		return false;
+	}
+	*out_ns = base + frac;
+	return true;
+}
+
+struct iris_dec_bframe_guard {
+	bool     have_in_dts;
+	bool     have_in_pts;
+	bool     have_out_pts;
+	int64_t  last_in_dts_ns;
+	int64_t  last_in_pts_ns;
+	int64_t  last_out_pts_ns;
+	uint32_t pending_depth;
+	uint32_t max_pending_depth;
+	uint64_t submitted;
+	uint64_t emitted;
+	uint64_t bframe_inputs;
+	uint64_t dts_regressions;
+	uint64_t out_pts_regressions;
+	uint64_t corrupt_frames;
+	uint64_t unmatched_tags;
+};
+
+static inline void
+iris_dec_bframe_guard_init(struct iris_dec_bframe_guard *g)
+{
+	if (g != NULL) {
+		memset(g, 0, sizeof(*g));
+	}
+}
+
+static inline void
+iris_dec_bframe_guard_on_submit(struct iris_dec_bframe_guard *g,
+    bool pts_valid, int64_t pts_ns, bool dts_valid, int64_t dts_ns)
+{
+	if (g == NULL) {
+		return;
+	}
+	g->submitted++;
+	g->pending_depth++;
+	if (g->pending_depth > g->max_pending_depth) {
+		g->max_pending_depth = g->pending_depth;
+	}
+	if (dts_valid) {
+		if ((pts_valid && dts_ns > pts_ns) ||
+		    (g->have_in_dts && dts_ns < g->last_in_dts_ns)) {
+			g->dts_regressions++;
+		}
+		g->last_in_dts_ns = dts_ns;
+		g->have_in_dts = true;
+	}
+	if (pts_valid) {
+		if (g->have_in_pts && pts_ns < g->last_in_pts_ns) {
+			g->bframe_inputs++;
+		}
+		g->last_in_pts_ns = pts_ns;
+		g->have_in_pts = true;
+	}
+}
+
+static inline void
+iris_dec_bframe_guard_on_emit(struct iris_dec_bframe_guard *g,
+    bool pts_valid, int64_t pts_ns, bool corrupt)
+{
+	if (g == NULL) {
+		return;
+	}
+	if (g->pending_depth > 0u) {
+		g->pending_depth--;
+	}
+	if (corrupt) {
+		g->corrupt_frames++;
+		return;
+	}
+	g->emitted++;
+	if (pts_valid) {
+		if (g->have_out_pts && pts_ns < g->last_out_pts_ns) {
+			g->out_pts_regressions++;
+		}
+		g->last_out_pts_ns = pts_ns;
+		g->have_out_pts = true;
+	}
+}
+
+static inline void
+iris_dec_bframe_guard_on_abort(struct iris_dec_bframe_guard *g, uint32_t dropped)
+{
+	if (g == NULL) {
+		return;
+	}
+	if (dropped >= g->pending_depth) {
+		g->pending_depth = 0u;
+	} else {
+		g->pending_depth -= dropped;
+	}
+}
+
+static inline void
+iris_dec_bframe_guard_on_unmatched(struct iris_dec_bframe_guard *g)
+{
+	if (g != NULL) {
+		g->unmatched_tags++;
+	}
+}
+/* REDWOOD_IRIS_W17_DEC_CORE_END */
+
 struct iris_dec_pending_frame {
 	bool in_use;
 	uint64_t tag;
 	VTDecodeFrameRef frame_ref;
+	bool pts_valid;
+	int64_t pts_ns;
 };
 
 struct iris_vt_decoder {
@@ -193,6 +391,14 @@ struct iris_vt_decoder {
 	size_t uv_bounce_cap;
 	uint64_t next_tag;
 	uint64_t frames_decoded;
+	struct iris_dec_bframe_guard bframe_guard;
+#if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_DEC_W17_HOST_TEST)
+	CFStringRef color_primaries;
+	CFStringRef transfer_function;
+	CFStringRef ycbcr_matrix;
+	CFDataRef mastering_display;
+	CFDataRef content_light_level;
+#endif
 	struct iris_dec_pending_frame pending[IRIS_DEC_PENDING_MAX];
 };
 
@@ -529,13 +735,16 @@ iris_dec_convert_sample_to_annexb(const uint8_t *src, size_t src_len, uint8_t na
 /* ---- Pending Frame Token Table & Session Lifecycle ------------------------------------------- */
 
 static bool
-iris_dec_pending_push(struct iris_vt_decoder *dec, uint64_t tag, VTDecodeFrameRef frame_ref)
+iris_dec_pending_push_ex(struct iris_vt_decoder *dec, uint64_t tag, VTDecodeFrameRef frame_ref,
+    bool pts_valid, int64_t pts_ns)
 {
 	for (uint32_t i = 0; i < IRIS_DEC_PENDING_MAX; i++) {
 		if (!dec->pending[i].in_use) {
 			dec->pending[i].in_use = true;
 			dec->pending[i].tag = tag;
 			dec->pending[i].frame_ref = frame_ref;
+			dec->pending[i].pts_valid = pts_valid;
+			dec->pending[i].pts_ns = pts_ns;
 			return true;
 		}
 	}
@@ -543,19 +752,30 @@ iris_dec_pending_push(struct iris_vt_decoder *dec, uint64_t tag, VTDecodeFrameRe
 }
 
 static VTDecodeFrameRef
-iris_dec_pending_pop(struct iris_vt_decoder *dec, uint64_t tag)
+iris_dec_pending_pop_ex(struct iris_vt_decoder *dec, uint64_t tag,
+    bool *out_pts_valid, int64_t *out_pts_ns)
 {
+	if (out_pts_valid != NULL) *out_pts_valid = false;
+	if (out_pts_ns != NULL) *out_pts_ns = 0;
 	if (tag == 0) {
 		return NULL;
 	}
 	for (uint32_t i = 0; i < IRIS_DEC_PENDING_MAX; i++) {
 		if (dec->pending[i].in_use && dec->pending[i].tag == tag) {
 			VTDecodeFrameRef ref = dec->pending[i].frame_ref;
+			if (out_pts_valid != NULL) *out_pts_valid = dec->pending[i].pts_valid;
+			if (out_pts_ns != NULL) *out_pts_ns = dec->pending[i].pts_ns;
 			memset(&dec->pending[i], 0, sizeof(dec->pending[i]));
 			return ref;
 		}
 	}
 	return NULL;
+}
+
+static VTDecodeFrameRef
+iris_dec_pending_pop(struct iris_vt_decoder *dec, uint64_t tag)
+{
+	return iris_dec_pending_pop_ex(dec, tag, NULL, NULL);
 }
 
 static bool
@@ -584,6 +804,7 @@ iris_dec_pending_take_all_locked(struct iris_vt_decoder *dec,
 			}
 		}
 	}
+	iris_dec_bframe_guard_on_abort(&dec->bframe_guard, count);
 	return count;
 }
 
@@ -684,6 +905,115 @@ iris_dec_vt_invalidate(CFTypeRef obj)
 	return noErr;
 }
 
+#if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_DEC_W17_HOST_TEST)
+static void
+iris_dec_release_color_meta_locked(struct iris_vt_decoder *dec)
+{
+	if (dec->color_primaries != NULL) {
+		CFRelease(dec->color_primaries);
+		dec->color_primaries = NULL;
+	}
+	if (dec->transfer_function != NULL) {
+		CFRelease(dec->transfer_function);
+		dec->transfer_function = NULL;
+	}
+	if (dec->ycbcr_matrix != NULL) {
+		CFRelease(dec->ycbcr_matrix);
+		dec->ycbcr_matrix = NULL;
+	}
+	if (dec->mastering_display != NULL) {
+		CFRelease(dec->mastering_display);
+		dec->mastering_display = NULL;
+	}
+	if (dec->content_light_level != NULL) {
+		CFRelease(dec->content_light_level);
+		dec->content_light_level = NULL;
+	}
+}
+
+static void
+iris_dec_capture_color_meta_locked(struct iris_vt_decoder *dec,
+    CMFormatDescriptionRef format_desc)
+{
+	iris_dec_release_color_meta_locked(dec);
+	if (format_desc == NULL) {
+		return;
+	}
+	CFTypeRef cp = CMFormatDescriptionGetExtension(format_desc, CFSTR("CVImageBufferColorPrimaries"));
+	if (cp != NULL && CFGetTypeID(cp) == CFStringGetTypeID()) {
+		dec->color_primaries = (CFStringRef)CFRetain(cp);
+	}
+	CFTypeRef tf = CMFormatDescriptionGetExtension(format_desc, CFSTR("CVImageBufferTransferFunction"));
+	if (tf != NULL && CFGetTypeID(tf) == CFStringGetTypeID()) {
+		dec->transfer_function = (CFStringRef)CFRetain(tf);
+	}
+	CFTypeRef ym = CMFormatDescriptionGetExtension(format_desc, CFSTR("CVImageBufferYCbCrMatrix"));
+	if (ym != NULL && CFGetTypeID(ym) == CFStringGetTypeID()) {
+		dec->ycbcr_matrix = (CFStringRef)CFRetain(ym);
+	}
+	CFTypeRef mdcv = CMFormatDescriptionGetExtension(format_desc, CFSTR("MasteringDisplayColorVolume"));
+	if (mdcv != NULL && CFGetTypeID(mdcv) == CFDataGetTypeID() &&
+	    iris_dec_hdr_mdcv_len_valid((size_t)CFDataGetLength((CFDataRef)mdcv))) {
+		dec->mastering_display = (CFDataRef)CFRetain(mdcv);
+	}
+	CFTypeRef clli = CMFormatDescriptionGetExtension(format_desc, CFSTR("ContentLightLevelInfo"));
+	if (clli != NULL && CFGetTypeID(clli) == CFDataGetTypeID() &&
+	    iris_dec_hdr_clli_len_valid((size_t)CFDataGetLength((CFDataRef)clli))) {
+		dec->content_light_level = (CFDataRef)CFRetain(clli);
+	}
+}
+
+static void
+iris_dec_attach_color_meta_locked(const struct iris_vt_decoder *dec, CVPixelBufferRef pixbuf)
+{
+	if (dec == NULL || pixbuf == NULL) {
+		return;
+	}
+	uint32_t cs = iris_dec_classify_color_space(dec->color_sig, dec->bit_depth);
+	CFStringRef cp = dec->color_primaries;
+	CFStringRef tf = dec->transfer_function;
+	CFStringRef ym = dec->ycbcr_matrix;
+
+	if (cp == NULL && (cs == IRIS_COLOR_SPACE_BT2020_PQ || cs == IRIS_COLOR_SPACE_BT2020_HLG)) {
+		cp = CFSTR("ITU_R_2020");
+	}
+	if (tf == NULL) {
+		if (cs == IRIS_COLOR_SPACE_BT2020_PQ) {
+			tf = CFSTR("SMPTE_ST_2084_PQ");
+		} else if (cs == IRIS_COLOR_SPACE_BT2020_HLG) {
+			tf = CFSTR("ITU_R_2100_HLG");
+		}
+	}
+	if (ym == NULL && (cs == IRIS_COLOR_SPACE_BT2020_PQ || cs == IRIS_COLOR_SPACE_BT2020_HLG)) {
+		ym = CFSTR("ITU_R_2020");
+	}
+	if (cp != NULL) {
+		CVBufferSetAttachment(pixbuf, CFSTR("CVImageBufferColorPrimaries"), cp,
+		    kCVAttachmentMode_ShouldPropagate);
+	}
+	if (tf != NULL) {
+		CVBufferSetAttachment(pixbuf, CFSTR("CVImageBufferTransferFunction"), tf,
+		    kCVAttachmentMode_ShouldPropagate);
+	}
+	if (ym != NULL) {
+		CVBufferSetAttachment(pixbuf, CFSTR("CVImageBufferYCbCrMatrix"), ym,
+		    kCVAttachmentMode_ShouldPropagate);
+	}
+	if (dec->mastering_display != NULL) {
+		CVBufferSetAttachment(pixbuf, CFSTR("MasteringDisplayColorVolume"),
+		    dec->mastering_display, kCVAttachmentMode_ShouldPropagate);
+	}
+	if (dec->content_light_level != NULL) {
+		CVBufferSetAttachment(pixbuf, CFSTR("ContentLightLevelInfo"),
+		    dec->content_light_level, kCVAttachmentMode_ShouldPropagate);
+	}
+	CVBufferSetAttachment(pixbuf, CFSTR("CVImageBufferChromaLocationTopField"),
+	    CFSTR("Left"), kCVAttachmentMode_ShouldPropagate);
+	CVBufferSetAttachment(pixbuf, CFSTR("CVImageBufferChromaLocationBottomField"),
+	    CFSTR("Left"), kCVAttachmentMode_ShouldPropagate);
+}
+#endif /* !IRIS_VT_HOST_TEST || IRIS_VT_DEC_W17_HOST_TEST */
+
 static void
 iris_dec_vt_finalize(CFTypeRef obj)
 {
@@ -698,6 +1028,9 @@ iris_dec_vt_finalize(CFTypeRef obj)
 			pthread_cond_wait(&dec->emit_done_cond, &dec->lock);
 		}
 		iris_dec_close_hw_only_locked(dec);
+#if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_DEC_W17_HOST_TEST)
+		iris_dec_release_color_meta_locked(dec);
+#endif
 		free(dec->param_annexb);
 		dec->param_annexb = NULL;
 		dec->param_annexb_len = 0;
@@ -825,9 +1158,9 @@ iris_dec_format_full_range(CMFormatDescriptionRef format)
 }
 
 /*
- * Compact colorimetry signature (SDR BT.709 vs HDR BT.2020 HLG/PQ vs P3) so
- * can_accept_format() rejects same-resolution SDR <-> HLG/HDR10 ABR transitions
- * and forces a clean reset_format().
+ * Compact colorimetry signature (SDR BT.709 vs HDR BT.2020 HLG/PQ vs P3, YCbCr matrix,
+ * and HDR10 mdcv/clli presence) so can_accept_format() rejects same-resolution
+ * SDR <-> HLG/HDR10/P3 ABR transitions and forces a clean reset_format().
  */
 static uint32_t
 iris_dec_format_color_sig(CMFormatDescriptionRef format)
@@ -835,16 +1168,42 @@ iris_dec_format_color_sig(CMFormatDescriptionRef format)
 	uint32_t sig = 0u;
 	CFTypeRef cp = CMFormatDescriptionGetExtension(format, CFSTR("CVImageBufferColorPrimaries"));
 	CFTypeRef tf = CMFormatDescriptionGetExtension(format, CFSTR("CVImageBufferTransferFunction"));
+	CFTypeRef ym = CMFormatDescriptionGetExtension(format, CFSTR("CVImageBufferYCbCrMatrix"));
+	CFTypeRef mdcv = CMFormatDescriptionGetExtension(format, CFSTR("MasteringDisplayColorVolume"));
+	CFTypeRef clli = CMFormatDescriptionGetExtension(format, CFSTR("ContentLightLevelInfo"));
 
 	if (cp != NULL) {
-		if (CFEqual(cp, CFSTR("ITU_R_2020"))) sig |= 0x01u;
-		else if (CFEqual(cp, CFSTR("P3_D65"))) sig |= 0x02u;
-		else if (CFEqual(cp, CFSTR("ITU_R_709_2"))) sig |= 0x03u;
+		if (CFEqual(cp, CFSTR("ITU_R_2020"))) sig |= IRIS_DEC_CSIG_PRIM_2020;
+		else if (CFEqual(cp, CFSTR("P3_D65"))) sig |= IRIS_DEC_CSIG_PRIM_P3;
+		else if (CFEqual(cp, CFSTR("ITU_R_709_2"))) sig |= IRIS_DEC_CSIG_PRIM_709;
 	}
 	if (tf != NULL) {
-		if (CFEqual(tf, CFSTR("ITU_R_2100_HLG"))) sig |= 0x10u;
-		else if (CFEqual(tf, CFSTR("SMPTE_ST_2084_PQ"))) sig |= 0x20u;
-		else if (CFEqual(tf, CFSTR("ITU_R_709_2"))) sig |= 0x30u;
+		if (CFEqual(tf, CFSTR("ITU_R_2100_HLG")) || CFEqual(tf, CFSTR("ARIB_STD_B67"))) {
+			sig |= IRIS_DEC_CSIG_TF_HLG;
+		} else if (CFEqual(tf, CFSTR("SMPTE_ST_2084_PQ"))) {
+			sig |= IRIS_DEC_CSIG_TF_PQ;
+		} else if (CFEqual(tf, CFSTR("ITU_R_709_2"))) {
+			sig |= IRIS_DEC_CSIG_TF_709;
+		}
+	}
+	if (ym != NULL) {
+		if (CFEqual(ym, CFSTR("ITU_R_2020"))) sig |= IRIS_DEC_CSIG_MAT_2020;
+		else if (CFEqual(ym, CFSTR("ITU_R_709_2"))) sig |= IRIS_DEC_CSIG_MAT_709;
+		else if (CFEqual(ym, CFSTR("ITU_R_601_4"))) sig |= IRIS_DEC_CSIG_MAT_601;
+	}
+	if (mdcv != NULL &&
+#if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_DEC_W17_HOST_TEST)
+	    CFGetTypeID(mdcv) == CFDataGetTypeID() &&
+#endif
+	    iris_dec_hdr_mdcv_len_valid((size_t)CFDataGetLength((CFDataRef)mdcv))) {
+		sig |= IRIS_DEC_CSIG_HAS_MDCV;
+	}
+	if (clli != NULL &&
+#if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_DEC_W17_HOST_TEST)
+	    CFGetTypeID(clli) == CFDataGetTypeID() &&
+#endif
+	    iris_dec_hdr_clli_len_valid((size_t)CFDataGetLength((CFDataRef)clli))) {
+		sig |= IRIS_DEC_CSIG_HAS_CLLI;
 	}
 	return sig;
 }
@@ -941,6 +1300,10 @@ iris_dec_configure_session_locked(struct iris_vt_decoder *dec, VTDecoderSessionR
 	dec->sent_params = false;
 	dec->session = session;
 	dec->ioctl_error_reported = false;
+	iris_dec_bframe_guard_init(&dec->bframe_guard);
+#if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_DEC_W17_HOST_TEST)
+	iris_dec_capture_color_meta_locked(dec, format_desc);
+#endif
 
 	int32_t fmt_val;
 	if (bit_depth == 10u) {
@@ -1162,6 +1525,11 @@ iris_dec_run_step_locked(struct iris_vt_decoder *dec, VTDecodeFrameRef alloc_fra
 			    annexb_len, ioctl_error);
 		}
 		CFRelease(pixbuf);
+		if (iris_dec_errno_is_terminal(ioctl_error)) {
+			/* Immediately tear down HW session & close fd so dma_live=0 & rpmh_active=0. */
+			iris_dec_close_hw_session(dec);
+			return kVTVideoDecoderMalfunctionErr;
+		}
 		return ioctl_error == EOPNOTSUPP ?
 		    kVTVideoDecoderUnsupportedDataFormatErr : kVTVideoDecoderBadDataErr;
 	}
@@ -1177,15 +1545,23 @@ iris_dec_run_step_locked(struct iris_vt_decoder *dec, VTDecodeFrameRef alloc_fra
 			CFRelease(pixbuf);
 			return kVTVideoDecoderMalfunctionErr;
 		}
-		VTDecodeFrameRef target_ref = iris_dec_pending_pop(dec, req.out_tag);
+		bool out_pts_valid = false;
+		int64_t out_pts_ns = 0;
+		VTDecodeFrameRef target_ref = iris_dec_pending_pop_ex(dec, req.out_tag,
+		    &out_pts_valid, &out_pts_ns);
 		if (target_ref == NULL) {
+			iris_dec_bframe_guard_on_unmatched(&dec->bframe_guard);
 			iris_dec_log("iris_vt_dec[%d]: unmatched out_tag=%llu sid=%u flags=0x%x\n",
 			    getpid(), (unsigned long long)req.out_tag, dec->session_id, req.flags);
 			CFRelease(pixbuf);
 			return kVTVideoDecoderMalfunctionErr;
 		}
+		iris_dec_bframe_guard_on_emit(&dec->bframe_guard, out_pts_valid, out_pts_ns, corrupt);
 		if (decoded) {
 			dec->frames_decoded++;
+#if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_DEC_W17_HOST_TEST)
+			iris_dec_attach_color_meta_locked(dec, pixbuf);
+#endif
 		}
 		status = iris_dec_emit_unlocked(dec, target_ref,
 		    corrupt ? kVTVideoDecoderBadDataErr : noErr,
@@ -1308,14 +1684,30 @@ iris_dec_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref,
 		goto failed;
 	}
 
+	bool pts_valid = false;
+	int64_t pts_ns = 0;
+	bool dts_valid = false;
+	int64_t dts_ns = 0;
+#if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_DEC_W17_HOST_TEST)
+	CMTime cm_pts = CMSampleBufferGetPresentationTimeStamp(sample_buf);
+	if (CMTIME_IS_NUMERIC(cm_pts)) {
+		pts_valid = iris_dec_time_to_ns_i64(cm_pts.value, cm_pts.timescale, &pts_ns);
+	}
+	CMTime cm_dts = CMSampleBufferGetDecodeTimeStamp(sample_buf);
+	if (CMTIME_IS_NUMERIC(cm_dts)) {
+		dts_valid = iris_dec_time_to_ns_i64(cm_dts.value, cm_dts.timescale, &dts_ns);
+	}
+#endif
+
 	uint64_t tag = ++dec->next_tag;
 	if (tag == 0) {
 		tag = ++dec->next_tag;
 	}
-	if (!iris_dec_pending_push(dec, tag, frame_ref)) {
+	if (!iris_dec_pending_push_ex(dec, tag, frame_ref, pts_valid, pts_ns)) {
 		status = kVTVideoDecoderMalfunctionErr;
 		goto failed;
 	}
+	iris_dec_bframe_guard_on_submit(&dec->bframe_guard, pts_valid, pts_ns, dts_valid, dts_ns);
 
 	bool emitted = false;
 	bool more_ready = false;
@@ -1323,6 +1715,7 @@ iris_dec_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref,
 	    tag, 0u, &emitted, &more_ready);
 	if (status != noErr) {
 		if (iris_dec_pending_pop(dec, tag) != NULL) {
+			iris_dec_bframe_guard_on_abort(&dec->bframe_guard, 1u);
 			goto failed;
 		}
 		pthread_mutex_unlock(&dec->lock);
@@ -1394,8 +1787,14 @@ iris_dec_vt_finish_delayed_frames(CFTypeRef decoder)
 		}
 		if (!drain_completed && !dec->invalidated && dec->fd >= 0 && dec->session_id != 0) {
 			uint32_t sid = dec->session_id;
-			if (iris_dec_sys_ioctl(dec->fd, IRIS_IOC_FLUSH_SESSION, &sid) != 0 && status == noErr) {
-				status = kVTVideoDecoderMalfunctionErr;
+			if (iris_dec_sys_ioctl(dec->fd, IRIS_IOC_FLUSH_SESSION, &sid) != 0) {
+				int ferr = errno;
+				if (status == noErr) {
+					status = kVTVideoDecoderMalfunctionErr;
+				}
+				if (iris_dec_errno_is_terminal(ferr)) {
+					iris_dec_close_hw_session(dec);
+				}
 			}
 		}
 		if (!dec->invalidated && iris_dec_pending_any(dec) && status == noErr) {

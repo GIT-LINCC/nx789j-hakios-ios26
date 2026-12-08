@@ -106,15 +106,27 @@ iris_enc_sys_ioctl(int fd, unsigned long cmd, void *arg)
 	return ioctl(fd, cmd, arg);
 }
 
+static inline uint64_t iris_enc_ticks_to_us_safe(uint64_t ticks, uint32_t numer, uint32_t denom);
+
+static mach_timebase_info_data_t g_iris_enc_tb;
+static pthread_once_t g_iris_enc_tb_once = PTHREAD_ONCE_INIT;
+
+static void
+iris_enc_init_tb(void)
+{
+	mach_timebase_info(&g_iris_enc_tb);
+	if (g_iris_enc_tb.denom == 0u) {
+		g_iris_enc_tb.numer = 1u;
+		g_iris_enc_tb.denom = 1u;
+	}
+}
+
 static uint64_t
 iris_enc_now_us(void)
 {
-	static mach_timebase_info_data_t tb;
-	if (tb.denom == 0) {
-		mach_timebase_info(&tb);
-	}
-	uint64_t t = mach_absolute_time();
-	return (t * tb.numer) / (tb.denom * 1000ULL);
+	(void)pthread_once(&g_iris_enc_tb_once, iris_enc_init_tb);
+	return iris_enc_ticks_to_us_safe(mach_absolute_time(),
+	    g_iris_enc_tb.numer, g_iris_enc_tb.denom);
 }
 #endif /* !IRIS_VT_HOST_TEST */
 
@@ -352,7 +364,8 @@ iris_enc_color_space_from_names(const char *primaries, const char *transfer, con
 		if (strstr(transfer, "2084") != NULL || strstr(transfer, "PQ") != NULL) {
 			return IRIS_COLOR_SPACE_BT2020_PQ;
 		}
-		if (strstr(transfer, "HLG") != NULL || strstr(transfer, "2100") != NULL) {
+		if (strstr(transfer, "HLG") != NULL || strstr(transfer, "2100") != NULL ||
+		    strstr(transfer, "STD_B67") != NULL || strstr(transfer, "B67") != NULL) {
 			return IRIS_COLOR_SPACE_BT2020_HLG;
 		}
 	}
@@ -365,6 +378,191 @@ iris_enc_color_space_from_names(const char *primaries, const char *transfer, con
 	}
 	return IRIS_COLOR_SPACE_BT709;
 }
+
+/* REDWOOD_IRIS_W17_ENC_CORE_BEGIN */
+/*
+ * Wave 17 Iris VPU Encoder Hardening Core (portable C11, zero heap allocations):
+ *   - Overflow-safe mach timebase ticks -> microseconds conversion
+ *   - SMPTE ST 2086 (mdcv=24B) & CTA 861.3 (clli=4B) HDR10 payload validators
+ *   - Terminal kernel transport errno classifier (forces immediate CLOSE_SESSION + close(fd)
+ *     so dma_live=0 and rpmh_active=0 on fatal fault / broken device)
+ *   - Strict output PTS/DTS monotonicity & B-frame order guard (DTS <= PTS; prevents
+ *     duplicate or backwards PTS from aborting AVAssetWriter or corrupting MP4 stts/ctts)
+ */
+#define IRIS_W17_HDR_MDCV_BYTES  24u
+#define IRIS_W17_HDR_CLLI_BYTES  4u
+
+static inline uint64_t
+iris_enc_ticks_to_us_safe(uint64_t ticks, uint32_t numer, uint32_t denom)
+{
+	uint64_t n = numer != 0u ? (uint64_t)numer : 1ULL;
+	uint64_t d = denom != 0u ? (uint64_t)denom : 1ULL;
+	uint64_t q = ticks / d;
+	uint64_t r = ticks % d;
+	uint64_t ns = (q > UINT64_MAX / n) ? UINT64_MAX : (q * n);
+	uint64_t rem_ns = (r > UINT64_MAX / n) ? (UINT64_MAX / d) : ((r * n) / d);
+	if (ns <= UINT64_MAX - rem_ns) {
+		ns += rem_ns;
+	} else {
+		ns = UINT64_MAX;
+	}
+	return ns / 1000ULL;
+}
+
+static inline bool
+iris_enc_hdr_mdcv_len_valid(size_t len)
+{
+	return len == IRIS_W17_HDR_MDCV_BYTES;
+}
+
+static inline bool
+iris_enc_hdr_clli_len_valid(size_t len)
+{
+	return len == IRIS_W17_HDR_CLLI_BYTES;
+}
+
+static inline bool
+iris_enc_errno_is_terminal(int err)
+{
+	return err == EBADF || err == ENODEV || err == ENXIO || err == EPIPE || err == ESHUTDOWN;
+}
+
+struct iris_enc_pts_guard {
+	bool     have_last;
+	bool     have_last_dts;
+	int64_t  last_pts_ns;
+	int64_t  last_dts_ns;
+	int64_t  last_pts_val;
+	int32_t  last_pts_scale;
+	uint64_t frames_checked;
+	uint64_t pts_clamps;
+	uint64_t dts_violations;
+};
+
+static inline void
+iris_enc_pts_guard_init(struct iris_enc_pts_guard *g)
+{
+	if (g != NULL) {
+		memset(g, 0, sizeof(*g));
+	}
+}
+
+static inline bool
+iris_enc_time_to_ns_i64(int64_t val, int32_t scale, int64_t *out_ns)
+{
+	if (out_ns == NULL || scale <= 0) {
+		return false;
+	}
+	int64_t s = (int64_t)scale;
+	int64_t q = val / s;
+	int64_t r = val % s;
+	const int64_t k_ns = 1000000000LL;
+	if (q > INT64_MAX / k_ns || q < INT64_MIN / k_ns) {
+		return false;
+	}
+	int64_t base = q * k_ns;
+	int64_t frac = (r * k_ns) / s;
+	if ((frac > 0 && base > INT64_MAX - frac) || (frac < 0 && base < INT64_MIN - frac)) {
+		return false;
+	}
+	*out_ns = base + frac;
+	return true;
+}
+
+/*
+ * Validate & guard output PTS/DTS monotonicity.
+ * When !allow_reordering (Iris low-latency IPPP, DTS == PTS): clamps duplicate or backwards
+ * PTS forward by >= 1 timescale tick (in the caller's timescale) so AVAssetWriter never aborts.
+ * When allow_reordering (B-frame streams): enforces strictly monotonic DTS and DTS <= PTS.
+ */
+static inline bool
+iris_enc_pts_guard_step(struct iris_enc_pts_guard *g, bool allow_reordering,
+    bool pts_valid, int64_t *pts_val_io, int32_t *pts_scale_io,
+    bool dts_valid, int64_t dts_val, int32_t dts_scale,
+    bool *clamped_out, bool *dts_bad_out)
+{
+	if (clamped_out != NULL) *clamped_out = false;
+	if (dts_bad_out != NULL) *dts_bad_out = false;
+	if (g == NULL || !pts_valid || pts_val_io == NULL || pts_scale_io == NULL || *pts_scale_io <= 0) {
+		return false;
+	}
+	int64_t pts_ns = 0;
+	if (!iris_enc_time_to_ns_i64(*pts_val_io, *pts_scale_io, &pts_ns)) {
+		return false;
+	}
+	bool clamped = false;
+	bool dts_bad = false;
+
+	if (dts_valid) {
+		int64_t dts_ns = 0;
+		if (!iris_enc_time_to_ns_i64(dts_val, dts_scale, &dts_ns) || dts_ns > pts_ns) {
+			dts_bad = true;
+			g->dts_violations++;
+		} else if (g->have_last_dts && dts_ns <= g->last_dts_ns) {
+			dts_bad = true;
+			g->dts_violations++;
+		} else {
+			g->last_dts_ns = dts_ns;
+			g->have_last_dts = true;
+		}
+	}
+
+	if (!allow_reordering) {
+		if (g->have_last && pts_ns <= g->last_pts_ns) {
+			clamped = true;
+			g->pts_clamps++;
+			if (*pts_scale_io == g->last_pts_scale && g->last_pts_val < INT64_MAX) {
+				*pts_val_io = g->last_pts_val + 1LL;
+				(void)iris_enc_time_to_ns_i64(*pts_val_io, *pts_scale_io, &pts_ns);
+			} else {
+				/* Advance by at least 1 tick in caller timescale past last_pts_ns */
+				int64_t target_ns = (g->last_pts_ns < INT64_MAX - 1000LL)
+				    ? (g->last_pts_ns + 1000LL) : INT64_MAX;
+				int64_t sec = target_ns / 1000000000LL;
+				int64_t rem = target_ns % 1000000000LL;
+				int64_t s = (int64_t)(*pts_scale_io);
+				int64_t nv;
+				if (sec > INT64_MAX / s || sec < INT64_MIN / s) {
+					nv = (sec > 0) ? INT64_MAX : INT64_MIN;
+				} else {
+					int64_t base_v = sec * s;
+					int64_t frac_v = (s <= 1000000000LL)
+					    ? ((rem >= 0) ? ((rem * s + 999999999LL) / 1000000000LL)
+					                  : ((rem * s) / 1000000000LL))
+					    : (int64_t)(((double)rem * (double)s) / 1e9);
+					if (frac_v > 0 && base_v > INT64_MAX - frac_v) {
+						nv = INT64_MAX;
+					} else if (frac_v < 0 && base_v < INT64_MIN - frac_v) {
+						nv = INT64_MIN;
+					} else {
+						nv = base_v + frac_v;
+					}
+				}
+				int64_t check_ns = 0;
+				while (iris_enc_time_to_ns_i64(nv, *pts_scale_io, &check_ns) &&
+				    check_ns <= g->last_pts_ns && nv < INT64_MAX) {
+					nv++;
+				}
+				*pts_val_io = nv;
+				(void)iris_enc_time_to_ns_i64(*pts_val_io, *pts_scale_io, &pts_ns);
+			}
+		}
+		if (!dts_valid) {
+			g->last_dts_ns = pts_ns;
+			g->have_last_dts = true;
+		}
+	}
+
+	g->last_pts_ns = pts_ns;
+	g->last_pts_val = *pts_val_io;
+	g->last_pts_scale = *pts_scale_io;
+	g->have_last = true;
+	g->frames_checked++;
+	if (clamped_out != NULL) *clamped_out = clamped;
+	if (dts_bad_out != NULL) *dts_bad_out = dts_bad;
+	return true;
+}
+/* REDWOOD_IRIS_W17_ENC_CORE_END */
 
 /* Convert CoreMedia/VT DataRateLimits pair (bytes, duration_sec) into clamped bps (0 if invalid). */
 static uint32_t
@@ -516,6 +714,7 @@ struct iris_vt_encoder {
 	size_t           buf_cap;
 	uint64_t         next_tag;
 	struct iris_enc_pending_frame pending[IRIS_VT_ENC_PENDING_MAX];
+	struct iris_enc_pts_guard pts_guard;
 	/* Telemetry */
 	uint64_t         frames_in;
 	uint64_t         frames_out;
@@ -801,6 +1000,20 @@ iris_enc_ensure_hw_open_locked(struct iris_vt_encoder *enc)
 	return noErr;
 }
 
+static bool
+iris_enc_cfdata_exact_len(CFDataRef d, size_t expected)
+{
+	if (d == NULL) {
+		return false;
+	}
+#if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_ENC_W17_HOST_TEST)
+	return (size_t)CFDataGetLength(d) == expected;
+#else
+	(void)expected;
+	return true;
+#endif
+}
+
 static OSStatus
 iris_enc_update_format_desc_locked(struct iris_vt_encoder *enc,
     const struct iris_nal_parse_result *res)
@@ -832,7 +1045,7 @@ iris_enc_update_format_desc_locked(struct iris_vt_encoder *enc,
 		return st != noErr ? st : kVTVideoEncoderMalfunctionErr;
 	}
 
-	/* Merge hvcC/avcC atom + color extensions via VTEncoderSessionCreateVideoFormatDescription */
+	/* Merge hvcC/avcC atom + color/HDR10/HLG extensions via VTEncoderSessionCreateVideoFormatDescription */
 	CMFormatDescriptionRef vt_desc = NULL;
 	CFDictionaryRef base_ext = CMFormatDescriptionGetExtensions(base_desc);
 	CFMutableDictionaryRef ext = base_ext != NULL ?
@@ -861,21 +1074,33 @@ iris_enc_update_format_desc_locked(struct iris_vt_encoder *enc,
 		if (ym != NULL) {
 			CFDictionarySetValue(ext, kCMFormatDescriptionExtension_YCbCrMatrix, ym);
 		}
-		if (enc->mastering_display != NULL) {
+		CFDictionarySetValue(ext, CFSTR("CVImageBufferChromaLocationTopField"), CFSTR("Left"));
+		CFDictionarySetValue(ext, CFSTR("CVImageBufferChromaLocationBottomField"), CFSTR("Left"));
+		if (enc->mastering_display != NULL &&
+		    iris_enc_cfdata_exact_len(enc->mastering_display, IRIS_W17_HDR_MDCV_BYTES)) {
 			CFDictionarySetValue(ext, CFSTR("MasteringDisplayColorVolume"), enc->mastering_display);
 		}
-		if (enc->content_light_level != NULL) {
+		if (enc->content_light_level != NULL &&
+		    iris_enc_cfdata_exact_len(enc->content_light_level, IRIS_W17_HDR_CLLI_BYTES)) {
 			CFDictionarySetValue(ext, CFSTR("ContentLightLevelInfo"), enc->content_light_level);
 		}
-		if (enc->color_full_range != 0) {
-			CFDictionarySetValue(ext, kCMFormatDescriptionExtension_FullRangeVideo,
-			    kCFBooleanTrue);
-		}
+		CFDictionarySetValue(ext, kCMFormatDescriptionExtension_FullRangeVideo,
+		    enc->color_full_range != 0 ? kCFBooleanTrue : kCFBooleanFalse);
 		if (enc->session != NULL) {
 			OSStatus vst = VTEncoderSessionCreateVideoFormatDescription(enc->session,
 			    enc->codec, (int32_t)enc->width, (int32_t)enc->height, ext, &vt_desc);
 			if (vst != noErr) {
 				vt_desc = NULL;
+			}
+		}
+		/* Fallback: if VTEncoderSessionCreateVideoFormatDescription failed on HEVC, rebuild
+		 * base_desc WITH ext so BT.2020/HLG/PQ/mdcv/clli extensions are never silently lost. */
+		if (vt_desc == NULL && enc->iris_codec == IRIS_CODEC_HEVC) {
+			CMFormatDescriptionRef fb_desc = NULL;
+			if (CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault,
+			    res->ps_count, res->ps_ptrs, res->ps_lens, 4, ext, &fb_desc) == noErr &&
+			    fb_desc != NULL) {
+				vt_desc = fb_desc;
 			}
 		}
 		CFRelease(ext);
@@ -941,6 +1166,19 @@ iris_enc_emit_output_locked(struct iris_vt_encoder *enc, const struct iris_encod
 	timing.duration = pf.duration;
 	timing.presentationTimeStamp = pf.pts;
 	timing.decodeTimeStamp = kCMTimeInvalid; /* No B-frame reordering: DTS == PTS */
+	if ((timing.presentationTimeStamp.flags & 1u) != 0u &&
+	    timing.presentationTimeStamp.timescale > 0) {
+		bool pts_clamped = false;
+		(void)iris_enc_pts_guard_step(&enc->pts_guard, false, true,
+		    &timing.presentationTimeStamp.value, &timing.presentationTimeStamp.timescale,
+		    false, 0, 0, &pts_clamped, NULL);
+		if (pts_clamped && (enc->pts_guard.pts_clamps == 1ULL || (enc->pts_guard.pts_clamps % 100ULL) == 0ULL)) {
+			iris_enc_log("iris_vt_enc[%d]: clamped non-monotonic PTS sid=%u clamps=%llu val=%lld/%d\n",
+			    getpid(), enc->session_id, (unsigned long long)enc->pts_guard.pts_clamps,
+			    (long long)timing.presentationTimeStamp.value,
+			    (int)timing.presentationTimeStamp.timescale);
+		}
+	}
 
 	size_t sample_size = parsed.payload_len;
 	CMSampleBufferRef sbuf = NULL;
@@ -1267,21 +1505,31 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 		return noErr;
 	}
 	if (CFEqual(key, CFSTR("MasteringDisplayColorVolume"))) {
+		if (val != NULL &&
+		    (CFGetTypeID(val) != CFDataGetTypeID() ||
+		     !iris_enc_cfdata_exact_len((CFDataRef)val, IRIS_W17_HDR_MDCV_BYTES))) {
+			return paramErr;
+		}
 		if (enc->mastering_display != NULL) {
 			CFRelease(enc->mastering_display);
 			enc->mastering_display = NULL;
 		}
-		if (val != NULL && CFGetTypeID(val) == CFDataGetTypeID()) {
+		if (val != NULL) {
 			enc->mastering_display = (CFDataRef)CFRetain(val);
 		}
 		return noErr;
 	}
 	if (CFEqual(key, CFSTR("ContentLightLevelInfo"))) {
+		if (val != NULL &&
+		    (CFGetTypeID(val) != CFDataGetTypeID() ||
+		     !iris_enc_cfdata_exact_len((CFDataRef)val, IRIS_W17_HDR_CLLI_BYTES))) {
+			return paramErr;
+		}
 		if (enc->content_light_level != NULL) {
 			CFRelease(enc->content_light_level);
 			enc->content_light_level = NULL;
 		}
-		if (val != NULL && CFGetTypeID(val) == CFDataGetTypeID()) {
+		if (val != NULL) {
 			enc->content_light_level = (CFDataRef)CFRetain(val);
 		}
 		return noErr;
@@ -1418,6 +1666,46 @@ iris_vt_enc_copy_property(CFTypeRef obj, CFStringRef key, CFAllocatorRef allocat
 		*(CFTypeRef *)out_val = CFNumberCreate(allocator, kCFNumberSInt32Type, &n);
 		return noErr;
 	}
+	if (CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries)) {
+		pthread_mutex_lock(&enc->lock);
+		CFTypeRef v = enc->color_primaries != NULL ? CFRetain(enc->color_primaries) : NULL;
+		pthread_mutex_unlock(&enc->lock);
+		if (v == NULL) return IRIS_CM_PROP_NOT_FOUND;
+		*(CFTypeRef *)out_val = v;
+		return noErr;
+	}
+	if (CFEqual(key, kVTCompressionPropertyKey_TransferFunction)) {
+		pthread_mutex_lock(&enc->lock);
+		CFTypeRef v = enc->transfer_function != NULL ? CFRetain(enc->transfer_function) : NULL;
+		pthread_mutex_unlock(&enc->lock);
+		if (v == NULL) return IRIS_CM_PROP_NOT_FOUND;
+		*(CFTypeRef *)out_val = v;
+		return noErr;
+	}
+	if (CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix)) {
+		pthread_mutex_lock(&enc->lock);
+		CFTypeRef v = enc->ycbcr_matrix != NULL ? CFRetain(enc->ycbcr_matrix) : NULL;
+		pthread_mutex_unlock(&enc->lock);
+		if (v == NULL) return IRIS_CM_PROP_NOT_FOUND;
+		*(CFTypeRef *)out_val = v;
+		return noErr;
+	}
+	if (CFEqual(key, CFSTR("MasteringDisplayColorVolume"))) {
+		pthread_mutex_lock(&enc->lock);
+		CFTypeRef v = enc->mastering_display != NULL ? CFRetain(enc->mastering_display) : NULL;
+		pthread_mutex_unlock(&enc->lock);
+		if (v == NULL) return IRIS_CM_PROP_NOT_FOUND;
+		*(CFTypeRef *)out_val = v;
+		return noErr;
+	}
+	if (CFEqual(key, CFSTR("ContentLightLevelInfo"))) {
+		pthread_mutex_lock(&enc->lock);
+		CFTypeRef v = enc->content_light_level != NULL ? CFRetain(enc->content_light_level) : NULL;
+		pthread_mutex_unlock(&enc->lock);
+		if (v == NULL) return IRIS_CM_PROP_NOT_FOUND;
+		*(CFTypeRef *)out_val = v;
+		return noErr;
+	}
 	return IRIS_CM_PROP_NOT_FOUND;
 }
 
@@ -1467,6 +1755,7 @@ iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
 	enc->max_hw_us = 0;
 	enc->first_frame_us = 0;
 	enc->last_frame_us = 0;
+	iris_enc_pts_guard_init(&enc->pts_guard);
 	pthread_mutex_unlock(&enc->lock);
 
 	/* Advertise preferred NV12 8-bit ('420v'/'420f') + P010 10-bit ('x420'/'xf20' for HEVC Main10) */
@@ -1519,6 +1808,11 @@ iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
 	if (fmt_arr) CFRelease(fmt_arr);
 	for (CFIndex fi = 0; fi < nfmts; fi++) {
 		if (fn[fi]) CFRelease(fn[fi]);
+	}
+	if (st != noErr) {
+		pthread_mutex_lock(&enc->lock);
+		enc->session = NULL;
+		pthread_mutex_unlock(&enc->lock);
 	}
 	return st;
 }
@@ -1675,7 +1969,8 @@ iris_vt_adopt_pixel_buffer_attachments_locked(struct iris_vt_encoder *enc,
 	if (enc->mastering_display == NULL) {
 		CFTypeRef v = CVBufferCopyAttachment(image_buffer, CFSTR("MasteringDisplayColorVolume"), NULL);
 		if (v != NULL) {
-			if (CFGetTypeID(v) == CFDataGetTypeID()) {
+			if (CFGetTypeID(v) == CFDataGetTypeID() &&
+			    iris_enc_cfdata_exact_len((CFDataRef)v, IRIS_W17_HDR_MDCV_BYTES)) {
 				enc->mastering_display = (CFDataRef)v;
 			} else {
 				CFRelease(v);
@@ -1685,7 +1980,8 @@ iris_vt_adopt_pixel_buffer_attachments_locked(struct iris_vt_encoder *enc,
 	if (enc->content_light_level == NULL) {
 		CFTypeRef v = CVBufferCopyAttachment(image_buffer, CFSTR("ContentLightLevelInfo"), NULL);
 		if (v != NULL) {
-			if (CFGetTypeID(v) == CFDataGetTypeID()) {
+			if (CFGetTypeID(v) == CFDataGetTypeID() &&
+			    iris_enc_cfdata_exact_len((CFDataRef)v, IRIS_W17_HDR_CLLI_BYTES)) {
 				enc->content_light_level = (CFDataRef)v;
 			} else {
 				CFRelease(v);
@@ -1816,13 +2112,24 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 	ef.out_capacity = (uint32_t)enc->buf_cap;
 
 	int rc = iris_enc_sys_ioctl(enc->fd, IRIS_IOC_ENCODE_FRAME, &ef);
+	int io_err = rc != 0 ? errno : 0;
 	CVPixelBufferUnlockBaseAddress(image_buffer, kCVPixelBufferLock_ReadOnly);
 
 	if (rc != 0) {
 		if (!enc->ioctl_err_logged) {
 			enc->ioctl_err_logged = true;
 			iris_enc_log("iris_vt_enc[%d]: ENCODE_FRAME failed rc=%d errno=%d sid=%u\n",
-			    getpid(), rc, errno, enc->session_id);
+			    getpid(), rc, io_err, enc->session_id);
+		}
+		if (iris_enc_errno_is_terminal(io_err)) {
+			/* Terminal device/fd fault: release kernel DMA + RPMh vote immediately. */
+			iris_enc_pending_abort_all(enc, kVTVideoEncoderMalfunctionErr);
+			iris_enc_close_hw_locked(enc);
+			if (info_flags_out != NULL) {
+				*info_flags_out |= kVTEncodeInfo_FrameDropped;
+			}
+			pthread_mutex_unlock(&enc->lock);
+			return kVTVideoEncoderMalfunctionErr;
 		}
 		struct iris_enc_pending_frame dropped;
 		if (iris_enc_pending_pop(enc, tag, &dropped)) {
@@ -1899,7 +2206,12 @@ iris_vt_enc_complete_frames(CFTypeRef encoder, const CMTime *until_pts)
 
 			int rc = iris_enc_sys_ioctl(enc->fd, IRIS_IOC_ENCODE_FRAME, &ef);
 			if (rc != 0) {
+				int drain_err = errno;
 				status = kVTVideoEncoderMalfunctionErr;
+				if (iris_enc_errno_is_terminal(drain_err)) {
+					iris_enc_pending_abort_all(enc, status);
+					iris_enc_close_hw_locked(enc);
+				}
 				break;
 			}
 			if ((ef.flags & IRIS_ENC_OUT_ENCODED) != 0 && ef.out_len > 0) {

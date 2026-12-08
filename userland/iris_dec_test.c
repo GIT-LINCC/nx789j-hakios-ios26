@@ -9,13 +9,15 @@
  * mediaplaybackd, com.apple.WebKit.GPU, Photos, Safari, and third-party App Store apps.
  *
  * Usage:
- *   /redwood/bin/iris_dec_test               # full suite: autoload + ioctl + VT (720p/1080p-P010/4K)
+ *   /redwood/bin/iris_dec_test               # full suite: autoload + ioctl + VT (720p/1080p-P010-PQ/HLG/4K) + reclaim
  *   /redwood/bin/iris_dec_test --autoload    # native VTIsHardwareDecodeSupported auto-load check only
  *   /redwood/bin/iris_dec_test --ioctl       # direct /dev/redwood-iris ioctl tests only
  *   /redwood/bin/iris_dec_test --vt          # VideoToolbox encode->decode HW tests only
  *   /redwood/bin/iris_dec_test --p010        # 1080p 10-bit P010 HDR10 PQ ioctl + VT only
+ *   /redwood/bin/iris_dec_test --hlg         # 1080p 10-bit P010 BT.2020 HLG ioctl + VT only
  *   /redwood/bin/iris_dec_test --4k          # 4K (3840x2160) HEVC ioctl + VT only
  *   /redwood/bin/iris_dec_test --p010-4k     # 4K 10-bit P010 HDR10 PQ stress test
+ *   /redwood/bin/iris_dec_test --reclaim     # abnormal exit (fork + _exit) dma_live=0/rpmh_active=0 reclaim check
  *   /redwood/bin/iris_dec_test --software    # force software VT decoder baseline comparison
  *   /redwood/bin/iris_dec_test --direct      # allow fallback dlopen(/redwood/lib/libredwood-vt.dylib)
  */
@@ -33,6 +35,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <mach/mach_time.h>
 
@@ -46,26 +49,117 @@
 #define PIXFMT_P010_VIDEO ((OSType)0x78343230u) /* 'x420' */
 #define PIXFMT_P010_FULL  ((OSType)0x78663230u) /* 'xf20' */
 
+static mach_timebase_info_data_t g_test_tb;
+static pthread_once_t g_test_tb_once = PTHREAD_ONCE_INIT;
+
+static void
+init_test_timebase(void)
+{
+	mach_timebase_info(&g_test_tb);
+	if (g_test_tb.numer == 0 || g_test_tb.denom == 0) {
+		g_test_tb.numer = 1;
+		g_test_tb.denom = 1;
+	}
+}
+
 static uint64_t
 now_us(void)
 {
-	static mach_timebase_info_data_t tb;
-	if (tb.denom == 0) {
-		mach_timebase_info(&tb);
+	pthread_once(&g_test_tb_once, init_test_timebase);
+	uint64_t ticks = mach_absolute_time();
+	uint64_t n = (uint64_t)g_test_tb.numer;
+	uint64_t d = (uint64_t)g_test_tb.denom;
+	uint64_t q = ticks / d;
+	uint64_t r = ticks % d;
+	uint64_t ns = (q > UINT64_MAX / n) ? UINT64_MAX : (q * n);
+	uint64_t rem = (r > UINT64_MAX / n) ? (UINT64_MAX / d) : ((r * n) / d);
+	ns = (ns <= UINT64_MAX - rem) ? (ns + rem) : UINT64_MAX;
+	return ns / 1000ULL;
+}
+
+struct iris_diag_snap {
+	bool     valid;
+	uint32_t fw;
+	uint32_t hw;
+	uint32_t active;
+	uint32_t enc_sess;
+	uint64_t enc_frames;
+	uint32_t dec_sess;
+	uint64_t dec_frames;
+	int32_t  last_err;
+	uint32_t rpmh_active;
+	uint32_t dma_live;
+	char     raw[384];
+};
+
+static bool
+parse_diag_u64(const char *s, const char *key, uint64_t *out)
+{
+	const char *p = strstr(s, key);
+	if (p == NULL) {
+		return false;
 	}
-	return (mach_absolute_time() * tb.numer) / (tb.denom * 1000ULL);
+	p += strlen(key);
+	char *end = NULL;
+	unsigned long long v = strtoull(p, &end, 10);
+	if (end == p) {
+		return false;
+	}
+	*out = (uint64_t)v;
+	return true;
+}
+
+static bool
+parse_diag_i32(const char *s, const char *key, int32_t *out)
+{
+	const char *p = strstr(s, key);
+	if (p == NULL) {
+		return false;
+	}
+	p += strlen(key);
+	char *end = NULL;
+	long v = strtol(p, &end, 10);
+	if (end == p) {
+		return false;
+	}
+	*out = (int32_t)v;
+	return true;
+}
+
+static bool
+read_iris_diag(struct iris_diag_snap *snap)
+{
+	memset(snap, 0, sizeof(*snap));
+	size_t sz = sizeof(snap->raw) - 1u;
+	if (sysctlbyname("hw.nx789j_iris_diag", snap->raw, &sz, NULL, 0) != 0) {
+		return false;
+	}
+	uint64_t v = 0;
+	if (parse_diag_u64(snap->raw, "fw=", &v)) snap->fw = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "hw=", &v)) snap->hw = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "active=", &v)) snap->active = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "enc_sess=", &v)) snap->enc_sess = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "enc_frames=", &v)) snap->enc_frames = v;
+	if (parse_diag_u64(snap->raw, "dec_sess=", &v)) snap->dec_sess = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "dec_frames=", &v)) snap->dec_frames = v;
+	(void)parse_diag_i32(snap->raw, "last_err=", &snap->last_err);
+	if (parse_diag_u64(snap->raw, "rpmh_active=", &v)) snap->rpmh_active = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "dma_live=", &v)) snap->dma_live = (uint32_t)v;
+	snap->valid = true;
+	return true;
 }
 
 static void
-print_iris_diag(const char *tag)
+print_iris_diag(const char *tag, struct iris_diag_snap *out_snap)
 {
-	char buf[384];
-	size_t sz = sizeof(buf) - 1u;
-	memset(buf, 0, sizeof(buf));
-	if (sysctlbyname("hw.nx789j_iris_diag", buf, &sz, NULL, 0) == 0) {
-		printf("  [%s] hw.nx789j_iris_diag: %s\n", tag, buf);
+	struct iris_diag_snap snap;
+	if (read_iris_diag(&snap)) {
+		printf("  [%s] hw.nx789j_iris_diag: %s\n", tag, snap.raw);
 	} else {
 		printf("  [%s] hw.nx789j_iris_diag: unavailable (errno=%d)\n", tag, errno);
+	}
+	if (out_snap != NULL) {
+		*out_snap = snap;
 	}
 }
 
@@ -235,10 +329,17 @@ run_autoload_check(bool allow_direct_fallback)
 
 /* ---- Phase 1: Direct /dev/redwood-iris Encode -> Decode Round-Trip --------------------------- */
 
+enum iris_test_hdr_mode {
+	IRIS_TEST_SDR_709 = 0,
+	IRIS_TEST_HDR10_PQ = 1,
+	IRIS_TEST_BT2020_HLG = 2,
+};
+
 static int
 run_ioctl_roundtrip(int fd, const char *label, uint32_t codec, uint32_t w, uint32_t h,
-    uint32_t nframes, bool is_10bit)
+    uint32_t nframes, enum iris_test_hdr_mode hdr_mode)
 {
+	bool is_10bit = (hdr_mode != IRIS_TEST_SDR_709);
 	struct iris_session_params esp, dsp;
 	memset(&esp, 0, sizeof(esp));
 	esp.codec_type = codec;
@@ -250,7 +351,9 @@ run_ioctl_roundtrip(int fd, const char *label, uint32_t codec, uint32_t w, uint3
 	esp.gop_frames = 30u;
 	esp.rc_mode = IRIS_RC_MODE_VBR;
 	if (is_10bit) {
-		esp.color_full_range = IRIS_COLOR_PACK(0u, IRIS_COLOR_SPACE_BT2020_PQ, 1u);
+		uint32_t cs = (hdr_mode == IRIS_TEST_BT2020_HLG) ?
+		    IRIS_COLOR_SPACE_BT2020_HLG : IRIS_COLOR_SPACE_BT2020_PQ;
+		esp.color_full_range = IRIS_COLOR_PACK(0u, cs, 1u);
 		esp.profile = IRIS_HEVC_PROFILE_MAIN10;
 	}
 
@@ -422,6 +525,10 @@ struct vt_enc_collector {
 	CMSampleBufferRef samples[VT_TEST_MAX_SAMPLES];
 	uint32_t count;
 	uint32_t errors;
+	uint32_t pts_errors;
+	uint32_t dts_errors;
+	bool     have_pts;
+	CMTime   last_pts;
 };
 
 static void
@@ -434,6 +541,18 @@ vt_enc_cb(void *refcon, void *src_refcon, OSStatus status, VTEncodeInfoFlags fla
 	if (status != noErr || sample_buf == NULL) {
 		c->errors++;
 		return;
+	}
+	CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample_buf);
+	CMTime dts = CMSampleBufferGetDecodeTimeStamp(sample_buf);
+	if (CMTIME_IS_NUMERIC(pts)) {
+		if (c->have_pts && CMTimeCompare(pts, c->last_pts) <= 0) {
+			c->pts_errors++;
+		}
+		c->last_pts = pts;
+		c->have_pts = true;
+		if (CMTIME_IS_NUMERIC(dts) && CMTimeCompare(dts, pts) > 0) {
+			c->dts_errors++;
+		}
 	}
 	if (c->count < VT_TEST_MAX_SAMPLES) {
 		CFRetain(sample_buf);
@@ -448,29 +567,128 @@ struct vt_dec_collector {
 	uint32_t errors;
 	uint32_t dropped;
 	uint32_t flat_frames;
+	uint32_t pts_errors;
+	bool     have_pts;
+	CMTime   last_pts;
+	enum iris_test_hdr_mode hdr_mode;
+	bool     pixbuf_hdr_ok;
+	uint32_t hdr_checked;
 	uint64_t last_hash;
 	OSType last_fmt;
 	size_t last_w;
 	size_t last_h;
 };
 
+static bool
+cf_val_eq_str(CFTypeRef val, CFStringRef expected)
+{
+	return val != NULL && CFGetTypeID(val) == CFStringGetTypeID() && CFEqual(val, expected);
+}
+
+static bool
+check_pixbuf_hdr_attachments(CVPixelBufferRef pb, enum iris_test_hdr_mode hdr_mode)
+{
+	if (hdr_mode == IRIS_TEST_SDR_709) {
+		return true;
+	}
+	bool ok = false;
+	CFTypeRef cp = CVBufferCopyAttachment(pb, CFSTR("CVImageBufferColorPrimaries"), NULL);
+	CFTypeRef tf = CVBufferCopyAttachment(pb, CFSTR("CVImageBufferTransferFunction"), NULL);
+	CFTypeRef ym = CVBufferCopyAttachment(pb, CFSTR("CVImageBufferYCbCrMatrix"), NULL);
+	CFTypeRef mdcv = NULL;
+	CFTypeRef clli = NULL;
+
+	if (!cf_val_eq_str(cp, CFSTR("ITU_R_2020")) || !cf_val_eq_str(ym, CFSTR("ITU_R_2020"))) {
+		goto out;
+	}
+	if (hdr_mode == IRIS_TEST_HDR10_PQ) {
+		if (!cf_val_eq_str(tf, CFSTR("SMPTE_ST_2084_PQ"))) {
+			goto out;
+		}
+		mdcv = CVBufferCopyAttachment(pb, CFSTR("MasteringDisplayColorVolume"), NULL);
+		clli = CVBufferCopyAttachment(pb, CFSTR("ContentLightLevelInfo"), NULL);
+		if (mdcv == NULL || CFGetTypeID(mdcv) != CFDataGetTypeID() ||
+		    CFDataGetLength((CFDataRef)mdcv) != 24) {
+			goto out;
+		}
+		if (clli == NULL || CFGetTypeID(clli) != CFDataGetTypeID() ||
+		    CFDataGetLength((CFDataRef)clli) != 4) {
+			goto out;
+		}
+		ok = true;
+	} else {
+		ok = cf_val_eq_str(tf, CFSTR("ITU_R_2100_HLG"));
+	}
+out:
+	if (clli != NULL) CFRelease(clli);
+	if (mdcv != NULL) CFRelease(mdcv);
+	if (ym != NULL) CFRelease(ym);
+	if (tf != NULL) CFRelease(tf);
+	if (cp != NULL) CFRelease(cp);
+	return ok;
+}
+
+static bool
+check_format_hdr_extensions(CMVideoFormatDescriptionRef fmt, enum iris_test_hdr_mode hdr_mode)
+{
+	if (hdr_mode == IRIS_TEST_SDR_709) {
+		return true;
+	}
+	if (fmt == NULL) {
+		return false;
+	}
+	CFTypeRef cp = CMFormatDescriptionGetExtension(fmt, CFSTR("CVImageBufferColorPrimaries"));
+	CFTypeRef tf = CMFormatDescriptionGetExtension(fmt, CFSTR("CVImageBufferTransferFunction"));
+	CFTypeRef ym = CMFormatDescriptionGetExtension(fmt, CFSTR("CVImageBufferYCbCrMatrix"));
+	if (!cf_val_eq_str(cp, CFSTR("ITU_R_2020")) || !cf_val_eq_str(ym, CFSTR("ITU_R_2020"))) {
+		return false;
+	}
+	if (hdr_mode == IRIS_TEST_HDR10_PQ) {
+		if (!cf_val_eq_str(tf, CFSTR("SMPTE_ST_2084_PQ"))) {
+			return false;
+		}
+		CFTypeRef mdcv = CMFormatDescriptionGetExtension(fmt, CFSTR("MasteringDisplayColorVolume"));
+		CFTypeRef clli = CMFormatDescriptionGetExtension(fmt, CFSTR("ContentLightLevelInfo"));
+		if (mdcv == NULL || CFGetTypeID(mdcv) != CFDataGetTypeID() ||
+		    CFDataGetLength((CFDataRef)mdcv) != 24) {
+			return false;
+		}
+		if (clli == NULL || CFGetTypeID(clli) != CFDataGetTypeID() ||
+		    CFDataGetLength((CFDataRef)clli) != 4) {
+			return false;
+		}
+		return true;
+	}
+	return cf_val_eq_str(tf, CFSTR("ITU_R_2100_HLG"));
+}
+
 static void
 vt_dec_cb(void *refcon, void *src_refcon, OSStatus status, VTDecodeInfoFlags flags,
     CVImageBufferRef image, CMTime pts, CMTime duration)
 {
 	(void)src_refcon;
-	(void)pts;
 	(void)duration;
 	struct vt_dec_collector *c = (struct vt_dec_collector *)refcon;
 	pthread_mutex_lock(&c->lock);
 	c->callbacks++;
 	if (status != noErr) c->errors++;
 	if ((flags & kVTDecodeInfo_FrameDropped) != 0) c->dropped++;
+	if (status == noErr && CMTIME_IS_NUMERIC(pts)) {
+		if (c->have_pts && CMTimeCompare(pts, c->last_pts) <= 0) {
+			c->pts_errors++;
+		}
+		c->last_pts = pts;
+		c->have_pts = true;
+	}
 	if (status == noErr && image != NULL) {
 		CVPixelBufferRef pb = (CVPixelBufferRef)image;
 		c->last_fmt = CVPixelBufferGetPixelFormatType(pb);
 		c->last_w = CVPixelBufferGetWidth(pb);
 		c->last_h = CVPixelBufferGetHeight(pb);
+		c->hdr_checked++;
+		if (!check_pixbuf_hdr_attachments(pb, c->hdr_mode)) {
+			c->pixbuf_hdr_ok = false;
+		}
 		bool p010 = (c->last_fmt == PIXFMT_P010_VIDEO || c->last_fmt == PIXFMT_P010_FULL);
 		if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
 			const uint8_t *y = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
@@ -505,8 +723,9 @@ vt_dec_cb(void *refcon, void *src_refcon, OSStatus status, VTDecodeInfoFlags fla
 
 static int
 run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t h,
-    uint32_t nframes, bool is_10bit, bool use_software)
+    uint32_t nframes, enum iris_test_hdr_mode hdr_mode, bool use_software)
 {
+	bool is_10bit = (hdr_mode != IRIS_TEST_SDR_709);
 	struct vt_enc_collector ec;
 	memset(&ec, 0, sizeof(ec));
 
@@ -523,7 +742,28 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 		VTSessionSetProperty(enc, kVTCompressionPropertyKey_ProfileLevel, CFSTR("HEVC_Main10_AutoLevel"));
 		VTSessionSetProperty(enc, kVTCompressionPropertyKey_ColorPrimaries, CFSTR("ITU_R_2020"));
 		VTSessionSetProperty(enc, kVTCompressionPropertyKey_YCbCrMatrix, CFSTR("ITU_R_2020"));
-		VTSessionSetProperty(enc, kVTCompressionPropertyKey_TransferFunction, CFSTR("SMPTE_ST_2084_PQ"));
+		if (hdr_mode == IRIS_TEST_BT2020_HLG) {
+			VTSessionSetProperty(enc, kVTCompressionPropertyKey_TransferFunction, CFSTR("ITU_R_2100_HLG"));
+		} else {
+			/* SMPTE ST 2086 Display P3 D65 1000-nit mastering display (24B) + CTA 861.3 CLLI (4B) */
+			static const uint8_t k_mdcv_24[24] = {
+				0x33, 0xC2, 0x86, 0xC4, 0x1D, 0x4C, 0x0B, 0xB8,
+				0x84, 0xD0, 0x3E, 0x80, 0x3D, 0x13, 0x40, 0x42,
+				0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x00, 0x32
+			};
+			static const uint8_t k_clli_4[4] = { 0x03, 0xE8, 0x01, 0x90 };
+			CFDataRef d_mdcv = CFDataCreate(kCFAllocatorDefault, k_mdcv_24, sizeof(k_mdcv_24));
+			CFDataRef d_clli = CFDataCreate(kCFAllocatorDefault, k_clli_4, sizeof(k_clli_4));
+			VTSessionSetProperty(enc, kVTCompressionPropertyKey_TransferFunction, CFSTR("SMPTE_ST_2084_PQ"));
+			if (d_mdcv != NULL) {
+				VTSessionSetProperty(enc, CFSTR("MasteringDisplayColorVolume"), d_mdcv);
+				CFRelease(d_mdcv);
+			}
+			if (d_clli != NULL) {
+				VTSessionSetProperty(enc, CFSTR("ContentLightLevelInfo"), d_clli);
+				CFRelease(d_clli);
+			}
+		}
 	}
 	VTCompressionSessionPrepareToEncodeFrames(enc);
 
@@ -574,6 +814,7 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 	}
 
 	CMVideoFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(ec.samples[0]);
+	bool fmt_hdr_ok = check_format_hdr_extensions(fmt, hdr_mode);
 	const void *skeys[2] = {
 		CFSTR("EnableHardwareAcceleratedVideoDecoder"),
 		CFSTR("RequireHardwareAcceleratedVideoDecoder"),
@@ -587,6 +828,8 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 
 	struct vt_dec_collector dc;
 	memset(&dc, 0, sizeof(dc));
+	dc.hdr_mode = hdr_mode;
+	dc.pixbuf_hdr_ok = true;
 	pthread_mutex_init(&dc.lock, NULL);
 
 	VTDecompressionOutputCallbackRecord cbrec = { vt_dec_cb, &dc };
@@ -642,51 +885,115 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 	bool fmt_ok = is_10bit ?
 	    (dc.last_fmt == PIXFMT_P010_VIDEO || dc.last_fmt == PIXFMT_P010_FULL) :
 	    (dc.last_fmt != 0);
+	bool hdr_ok = fmt_hdr_ok && (use_software ? true : (dc.hdr_checked == dc.decoded && dc.decoded > 0u && dc.pixbuf_hdr_ok));
+	uint32_t pts_err = ec.pts_errors + dc.pts_errors;
 	bool pass = (wait_st == noErr) && (dc.errors == 0) && (dc.dropped == 0) &&
-	    (dc.flat_frames == 0) && (dc.decoded == ec.count) && fmt_ok &&
+	    (dc.flat_frames == 0) && (dc.decoded == ec.count) && fmt_ok && hdr_ok &&
+	    (pts_err == 0) && (ec.dts_errors == 0) &&
 	    (use_software ? (hw_used != 1) : (hw_used == 1));
 	double ms_per_frame = dc.decoded > 0 ? ((double)elapsed_us / (double)dc.decoded / 1000.0) : 0.0;
-	printf("%s [vt %s]: %zux%zu fmt=0x%08x hw=%d id=%s in=%u out=%u err=%u drop=%u flat=%u avg=%.2f ms/f (%.1f fps) hash=%016" PRIx64 "\n",
-	    pass ? "PASS" : "FAIL", label, dc.last_w, dc.last_h, (unsigned)dc.last_fmt, hw_used, did_buf,
+	printf("%s [vt %s]: %zux%zu fmt=0x%08x hw=%d hdr_ok=%d pts_err=%u dts_err=%u id=%s in=%u out=%u err=%u drop=%u flat=%u avg=%.2f ms/f (%.1f fps) hash=%016" PRIx64 "\n",
+	    pass ? "PASS" : "FAIL", label, dc.last_w, dc.last_h, (unsigned)dc.last_fmt, hw_used,
+	    hdr_ok ? 1 : 0, pts_err, ec.dts_errors, did_buf,
 	    ec.count, dc.decoded, dc.errors, dc.dropped, dc.flat_frames,
 	    ms_per_frame, ms_per_frame > 0.0 ? (1000.0 / ms_per_frame) : 0.0, dc.last_hash);
 	return pass ? 0 : 1;
 }
 
+/* ---- Phase 3: Abnormal Exit Reclaim Check (fork + _exit -> dma_live=0 & rpmh_active=0) ------- */
+
+static int
+run_abnormal_reclaim_check(void)
+{
+	pid_t pid = fork();
+	if (pid < 0) {
+		printf("FAIL [reclaim crash-exit]: fork failed errno=%d\n", errno);
+		return 1;
+	}
+	if (pid == 0) {
+		int cfd = open("/dev/redwood-iris", O_RDWR | O_CLOEXEC);
+		if (cfd < 0) {
+			_exit(11);
+		}
+		struct iris_session_params sp;
+		memset(&sp, 0, sizeof(sp));
+		sp.codec_type = IRIS_CODEC_HEVC;
+		sp.width = 1280u;
+		sp.height = 720u;
+		sp.domain = IRIS_DOMAIN_ENCODER;
+		sp.fps = 30u;
+		sp.bitrate_bps = 4000000u;
+		sp.gop_frames = 30u;
+		sp.rc_mode = IRIS_RC_MODE_VBR;
+		if (ioctl(cfd, IRIS_IOC_OPEN_SESSION, &sp) != 0) {
+			_exit(12);
+		}
+		struct iris_session_params dsp;
+		memset(&dsp, 0, sizeof(dsp));
+		dsp.codec_type = IRIS_CODEC_HEVC;
+		dsp.width = 1280u;
+		dsp.height = 720u;
+		dsp.domain = IRIS_DOMAIN_DECODER;
+		if (ioctl(cfd, IRIS_IOC_OPEN_SESSION, &dsp) != 0) {
+			_exit(13);
+		}
+		/* Intentionally skip CLOSE_SESSION and close(fd): kernel iris_dev_close() must reclaim. */
+		_exit(0);
+	}
+	int wstatus = 0;
+	while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
+	}
+	bool child_ok = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
+	struct iris_diag_snap snap;
+	bool diag_ok = read_iris_diag(&snap);
+	bool clean = child_ok && diag_ok && snap.active == 0u && snap.rpmh_active == 0u &&
+	    snap.dma_live == 0u && snap.last_err == 0;
+	printf("%s [reclaim crash-exit]: child_rc=%d active=%u rpmh_active=%u dma_live=%u last_err=%d\n",
+	    clean ? "PASS" : "FAIL",
+	    WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1,
+	    snap.active, snap.rpmh_active, snap.dma_live, snap.last_err);
+	return clean ? 0 : 1;
+}
+
 int
 main(int argc, char **argv)
 {
-	bool do_autoload = true, do_ioctl = true, do_vt = true;
-	bool do_720 = true, do_p010 = true, do_4k = true, do_p010_4k = false;
+	bool do_autoload = true, do_ioctl = true, do_vt = true, do_reclaim = true;
+	bool do_720 = true, do_p010 = true, do_hlg = true, do_4k = true, do_p010_4k = false;
 	bool use_sw = false, allow_direct = false;
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--autoload") == 0) {
-			do_ioctl = false; do_vt = false;
+			do_ioctl = false; do_vt = false; do_reclaim = false;
 		} else if (strcmp(argv[i], "--ioctl") == 0) {
-			do_autoload = false; do_vt = false;
+			do_autoload = false; do_vt = false; do_reclaim = false;
 		} else if (strcmp(argv[i], "--vt") == 0) {
-			do_ioctl = false;
+			do_ioctl = false; do_reclaim = false;
 		} else if (strcmp(argv[i], "--p010") == 0) {
-			do_720 = false; do_4k = false; do_p010 = true;
+			do_720 = false; do_hlg = false; do_4k = false; do_reclaim = false; do_p010 = true;
+		} else if (strcmp(argv[i], "--hlg") == 0) {
+			do_720 = false; do_p010 = false; do_4k = false; do_reclaim = false; do_hlg = true;
 		} else if (strcmp(argv[i], "--4k") == 0) {
-			do_720 = false; do_p010 = false; do_4k = true;
+			do_720 = false; do_p010 = false; do_hlg = false; do_reclaim = false; do_4k = true;
 		} else if (strcmp(argv[i], "--p010-4k") == 0) {
-			do_720 = false; do_p010 = false; do_4k = false; do_p010_4k = true;
+			do_720 = false; do_p010 = false; do_hlg = false; do_4k = false; do_reclaim = false; do_p010_4k = true;
+		} else if (strcmp(argv[i], "--reclaim") == 0) {
+			do_autoload = false; do_ioctl = false; do_vt = false; do_reclaim = true;
 		} else if (strcmp(argv[i], "--software") == 0) {
-			do_autoload = false; do_ioctl = false; use_sw = true;
+			do_autoload = false; do_ioctl = false; do_reclaim = false; use_sw = true;
 		} else if (strcmp(argv[i], "--direct") == 0) {
 			allow_direct = true;
 		} else {
 			fprintf(stderr,
-			    "Usage: %s [--autoload | --ioctl | --vt | --p010 | --4k | --p010-4k | --software | --direct]\n",
+			    "Usage: %s [--autoload | --ioctl | --vt | --p010 | --hlg | --4k | --p010-4k | --reclaim | --software | --direct]\n",
 			    argv[0]);
 			return 2;
 		}
 	}
 
 	printf("=== SM8750 Iris VPU v3.5 System-Wide Hardware Video Decoder Verification ===\n");
-	print_iris_diag("before");
+	struct iris_diag_snap diag_before, diag_after;
+	print_iris_diag("before", &diag_before);
 
 	int fd = open("/dev/redwood-iris", O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
@@ -715,38 +1022,54 @@ main(int argc, char **argv)
 	}
 	if (do_ioctl) {
 		if (do_720) {
-			fails += run_ioctl_roundtrip(fd, "H264-720p", IRIS_CODEC_H264, 1280u, 720u, 15u, false);
-			fails += run_ioctl_roundtrip(fd, "HEVC-720p", IRIS_CODEC_HEVC, 1280u, 720u, 15u, false);
+			fails += run_ioctl_roundtrip(fd, "H264-720p", IRIS_CODEC_H264, 1280u, 720u, 15u, IRIS_TEST_SDR_709);
+			fails += run_ioctl_roundtrip(fd, "HEVC-720p", IRIS_CODEC_HEVC, 1280u, 720u, 15u, IRIS_TEST_SDR_709);
 		}
 		if (do_p010) {
-			fails += run_ioctl_roundtrip(fd, "HEVC-1080p-P010", IRIS_CODEC_HEVC, 1920u, 1080u, 10u, true);
+			fails += run_ioctl_roundtrip(fd, "HEVC-1080p-P010", IRIS_CODEC_HEVC, 1920u, 1080u, 10u, IRIS_TEST_HDR10_PQ);
+		}
+		if (do_hlg) {
+			fails += run_ioctl_roundtrip(fd, "HEVC-1080p-HLG", IRIS_CODEC_HEVC, 1920u, 1080u, 10u, IRIS_TEST_BT2020_HLG);
 		}
 		if (do_4k) {
-			fails += run_ioctl_roundtrip(fd, "HEVC-4K", IRIS_CODEC_HEVC, 3840u, 2160u, 8u, false);
+			fails += run_ioctl_roundtrip(fd, "HEVC-4K", IRIS_CODEC_HEVC, 3840u, 2160u, 8u, IRIS_TEST_SDR_709);
 		}
 		if (do_p010_4k) {
-			fails += run_ioctl_roundtrip(fd, "HEVC-4K-P010", IRIS_CODEC_HEVC, 3840u, 2160u, 8u, true);
+			fails += run_ioctl_roundtrip(fd, "HEVC-4K-P010", IRIS_CODEC_HEVC, 3840u, 2160u, 8u, IRIS_TEST_HDR10_PQ);
 		}
 	}
 	close(fd);
 
 	if (do_vt) {
 		if (do_720) {
-			fails += run_vt_roundtrip("H264-720p", kCMVideoCodecType_H264, 1280u, 720u, 30u, false, use_sw);
-			fails += run_vt_roundtrip("HEVC-720p", kCMVideoCodecType_HEVC, 1280u, 720u, 30u, false, use_sw);
+			fails += run_vt_roundtrip("H264-720p", kCMVideoCodecType_H264, 1280u, 720u, 30u, IRIS_TEST_SDR_709, use_sw);
+			fails += run_vt_roundtrip("HEVC-720p", kCMVideoCodecType_HEVC, 1280u, 720u, 30u, IRIS_TEST_SDR_709, use_sw);
 		}
 		if (do_p010) {
-			fails += run_vt_roundtrip("HEVC-1080p-P010", kCMVideoCodecType_HEVC, 1920u, 1080u, 12u, true, use_sw);
+			fails += run_vt_roundtrip("HEVC-1080p-P010", kCMVideoCodecType_HEVC, 1920u, 1080u, 12u, IRIS_TEST_HDR10_PQ, use_sw);
+		}
+		if (do_hlg) {
+			fails += run_vt_roundtrip("HEVC-1080p-HLG", kCMVideoCodecType_HEVC, 1920u, 1080u, 12u, IRIS_TEST_BT2020_HLG, use_sw);
 		}
 		if (do_4k) {
-			fails += run_vt_roundtrip("HEVC-4K", kCMVideoCodecType_HEVC, 3840u, 2160u, 10u, false, use_sw);
+			fails += run_vt_roundtrip("HEVC-4K", kCMVideoCodecType_HEVC, 3840u, 2160u, 10u, IRIS_TEST_SDR_709, use_sw);
 		}
 		if (do_p010_4k) {
-			fails += run_vt_roundtrip("HEVC-4K-P010", kCMVideoCodecType_HEVC, 3840u, 2160u, 8u, true, use_sw);
+			fails += run_vt_roundtrip("HEVC-4K-P010", kCMVideoCodecType_HEVC, 3840u, 2160u, 8u, IRIS_TEST_HDR10_PQ, use_sw);
 		}
 	}
+	if (do_reclaim) {
+		fails += run_abnormal_reclaim_check();
+	}
 
-	print_iris_diag("after");
+	print_iris_diag("after", &diag_after);
+	if (diag_after.valid &&
+	    (diag_after.active != 0u || diag_after.rpmh_active != 0u ||
+	     diag_after.dma_live != 0u || diag_after.last_err != 0)) {
+		printf("FAIL [post-diag]: active=%u rpmh_active=%u dma_live=%u last_err=%d\n",
+		    diag_after.active, diag_after.rpmh_active, diag_after.dma_live, diag_after.last_err);
+		fails++;
+	}
 	printf("=== RESULT: %s (fails=%d) ===\n", fails == 0 ? "ALL_PASS" : "FAILED", fails);
 	return fails == 0 ? 0 : 1;
 }
