@@ -14,7 +14,7 @@
 2. **`etc/inject.conf` Budget**: Must stay strictly `< 4000 B` (kernel hard limit `4096 B`; enforced by `pack_t155_full_platform.py`).
 3. **Kernel Float/SIMD Redline**: Kernel C/C++ objects (`-mgeneral-regs-only -Wall -Wextra -Werror`) MUST pass **`FP_ARITH=0`** and **`udiv=0`** across all mandatory objects (`hakios_dada_wifi.c`, `hakios_dada_cpu.c`, `MiniIOSurface.cpp`, `MiniIOMobileFramebuffer.cpp`, `MiniAppleKeyStore.cpo`, `MiniAppleCredentialManager.cpo`, `redwood_rm_fan.c`, `_apfs_fletcher64`, etc.).
 4. **Device Flashing & Hardware Redlines**:
-   - Always flash iOS via **Slot A single-trial (`retry=1`)**: `scripts/host/run_stage1_trial.py --boot-b-sha eb3f58e1cef43ced6b940b7d205f6d05a2d80eb0338c4317ac15af1f5a768639`
+   - Always flash iOS via **Slot A single-trial (`retry=1`)**: `scripts/host/run_stage1_trial.py --boot-b-sha fcee9ee8f30056aa2b8543819a6ae7b482f6a5feac5a49c2be5ded30218ad866`
    - Always test DualBoot changes first via **`dualboot/scripts/deploy_dualboot.py --mode slot-a`** (zero writes to `boot_b`).
    - **FORBIDDEN**: Slot B (`boot_b`/`vendor_boot_b`), LUN 5 (`sdf`), PMIC `0x1EE`/`s7i`, USB2 LPM, Android `/data/vendor/goodix/`, local Windows WSL, and unauthorized `git push`.
 

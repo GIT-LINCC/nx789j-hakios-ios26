@@ -4,7 +4,7 @@
 Combines Wave-1 + Wave-2 system optimizations + GPU Phase G1 (K1-K5 + Turnip/AdrenoMetal PAC00).
 
 Hard Hardware Safety Redlines:
-  - NEVER touches Slot B (enforces --boot-b-sha eb3f58e1cef43ced6b940b7d205f6d05a2d80eb0338c4317ac15af1f5a768639).
+  - NEVER touches Slot B (enforces --boot-b-sha fcee9ee8f30056aa2b8543819a6ae7b482f6a5feac5a49c2be5ded30218ad866).
   - NEVER touches LUN 5 (sdf) or writes to system partitions; uses run_stage1_trial.py single-trial retry=1 ONLY.
   - --dry-run runs complete offline artifact + 4-entry XNUP + cmdline + parser verification with ZERO COM6/COM7/ADB access.
   - Live mode requires explicit coordinator device lock before execution; ALWAYS restores
@@ -32,7 +32,7 @@ UNIXNU_SCRIPTS = Path(r"H:\UniXNU\scripts")
 
 DEFAULT_TRIAL_DIR = Path(r"L:\hakios-artifacts\nx789j\perf\perf-trial1")
 DEFAULT_BASELINE_LOG = Path(r"L:\hakios-artifacts\nx789j\baseband\bb-m1\run-20261204-025248\com6_live.log")
-DEFAULT_BOOT_B_SHA = "eb3f58e1cef43ced6b940b7d205f6d05a2d80eb0338c4317ac15af1f5a768639"
+DEFAULT_BOOT_B_SHA = "fcee9ee8f30056aa2b8543819a6ae7b482f6a5feac5a49c2be5ded30218ad866"
 GOLDEN_BOOT_A_SHA = "8cef96720c98a24ca4793a82536fd818033ebb7799c5707269b3fbbfb3bf2038"
 VENDOR_BOOT_BYTES = 100_663_296
 LOADER_CMDLINE_MARGIN = 84
