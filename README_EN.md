@@ -1,4 +1,4 @@
-# NX789J iOS 26 (`hakios` / `arm64e`) Dual-Boot Port — `v58-wave27b` Zero-P0/P1 Milestone (`strict-p1: PASS`)
+# NX789J iOS 26 (`hakios` / `arm64e`) Dual-Boot Port — `v58-wave30-fpinstall` Full-Platform Milestone (Native App Store Auto-Decrypt + `strict-p1: PASS`)
 
 > **[English](README_EN.md) | [简体中文](README.md)** · **[GitHub Releases Boot & Font Images](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 
@@ -8,30 +8,35 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, build recipes, and cross-p
 
 ---
 
-## 1. Current Verified Milestone: `v58-wave27b` (Zero-P0/P1 `strict-p1 PASS` + `RedwoodMetal_gpu33` + Iris VPU 4K/10-bit + Stock Titan 980 Camera)
+## 1. Current Verified Milestone: `v58-wave30-fpinstall` (Native Apple ID & App Store Sync Auto-Decrypt + `strict-p1 PASS` + `RedwoodMetal_gpu34` + Multi-Layer Display Fix + Iris VPU 4K/10-bit + Stock Titan 980 Camera)
 
-- **Latest Source-Tree Verified Milestone**: **`v58-wave27b`** (`2026-12-08`, **476+ engineering commits** ahead of [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta); pre-built boot images remain available on [Releases](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases), or build directly from `main` per Section 6)
-- **Key Architectural Breakthroughs (`v24-all-r5-beta → v58-wave27b`)**:
-  1. **First Full-System `com6_forensics --strict-p1 PASS (P0=0 / P1=0)` & Cold-Boot Hardening**:
+- **Latest Source-Tree Verified Milestone**: **`v58-wave30-fpinstall`** (`2026-12-09`, **480+ engineering commits** ahead of [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta); pre-built boot images remain available on [Releases](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases), or build directly from `main` per Section 6)
+- **Key Architectural Breakthroughs (`v24-all-r5-beta → v58-wave30-fpinstall`)**:
+  1. **Native Apple ID Sign-In + Synchronous On-Device App Store FairPlay Decryption (No Apple Silicon Mac or Jailbroken iPhone Needed)**:
+     - Built-in pure-software loopback `redwood_anisetted` (`127.0.0.1:6969`) handles local Anisette provisioning and Apple ID sign-in; ships a sanitized, parameterized one-time personal `credential.bin` extraction kit ([scripts/fairplay/](scripts/fairplay/README.md)) using an Intel macOS VM `Music.app` pure 4-HWBP relay + `DrWhax/unfairplay` (once extracted, the VM can be shut down permanently);
+     - `libredwood26_store.dylib` ([userland/inject_store26.m](userland/inject_store26.m)) rewrites downloads to Variant B and propagates the matching `.sinf` via bounded in-memory LRU + `0600` temp cache into `AppInstallInstallTask`, eliminating Variant A/B SINF mismatch;
+     - `libredwood26_fp.dylib` ([userland/inject_fp26.c](userland/inject_fp26.c)) hooks `installd` `-[MIInstallableBundle finalizeInstallationWithError:]` (at 80% install progress, after signature verification and before `LaunchServices` registration) to synchronously invoke `/redwood/bin/redwood_fpdec` + `ldid` via loopback `/v1/fairplay/decrypt` and a 0 ms `kqueue` `.rw_fpdec_req_*` fallback—**decrypted and re-signed before the install spinner finishes so apps launch immediately with zero crash** (verified live on `TestFlight` 3 binaries / `1,608` pages `trigger=installd_http rc=0 errors=0` and `Google One` `21,772` pages). See the full guide in **[docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md)**.
+  2. **Full-System `com6_forensics --strict-p1 PASS (P0=0 / P1=0)` & Cold-Boot Hardening**:
      - `15/15` subsystems online on cold boot with **`0` kernel panics, `0` crashes, `0` fatal `SIGSEGV`/`SIGABRT` exits**, and **`9/9` runtime anomaly/noise CI gates PASS**;
-     - `vktest_w25` removes the unconditional `5.0 s` boot `sleep(5)` (`wait=0ms`, Parts 1–5 `0` failures, `56→2` lines); `MiniMAC` eliminates `mobileassetd: AppleImage4` (`332→0` lines) at the root via `mpo_system_check_sysctlbyname`; `UMD_INIT` `50→0`; `xpc-sink` cuts `launchd failed lookup` by `-69.7%`; `jb-boot` runs on a `2.2 ms` persistent-stamp fastpath.
-  2. **Adreno 830 Full `1100 MHz` + `RedwoodMetal_gpu33` + `Turnip gpu23` + Full CoreImage Reflection**:
-     - Keeps full `1100 MHz` OPP & 3-slot zero-copy 120 Hz scanout while slashing GPU `pre_wakes` from `23.97%` to **`2.05%` (`-91.4%`)** with `0` GPU faults;
-     - Fixes `SBRendererService` CoreImage `'CIKernelMetalLib.h'` compilation and the `PhotoImaging` 7-kernel CIKL reflection NULL-write `SIGSEGV` via 4-tier `NBFunction` reflection + fail-closed Tier-4 (preserving frozen `NMB_RUNTIME_ID` for zero cold `gpu-prime`); `verify_gpu_live` passes `17/17` assertions.
-  3. **SM8750 Iris VPU v3.5 Native VideoToolbox 4K / 10-bit P010 / HLG Hardware Codec**:
+     - `vktest_w25` removes the unconditional `5.0 s` boot `sleep(5)` (`wait=0ms`, Parts 1–5 `0` failures, `56→2` lines); `MiniMAC` eliminates `mobileassetd: AppleImage4` (`332→0` lines) at the root via `mpo_system_check_sysctlbyname`; `UMD_INIT` `50→0`; `xpc-sink` cuts `launchd failed lookup` by `-69.7%`; double-barrier disable of redundant `appleidsetupd` wakeups while protecting `followupd`; `jb-boot` runs on a `2.2 ms` persistent-stamp fastpath.
+  3. **Adreno 830 Full `1100 MHz` + `RedwoodMetal_gpu34` + `Turnip gpu23` + Multi-Layer Display Retention Fix**:
+     - Keeps full `1100 MHz` OPP & 3-slot zero-copy 120 Hz scanout while slashing GPU `pre_wakes` from `23.97%` to **`2.05%` (`-91.4%`)** with `0` GPU faults; adds lockless 250 ms non-touch GPU-burst Prime lease & `short_sample` thermal cap guard;
+     - **`RedwoodMetal_gpu34`**: builds on `gpu33` 4-tier `NBFunction`/CIKL CoreImage reflection (eliminating `SBRendererService` `SIGSEGV` while keeping frozen `NMB_RUNTIME_ID` for zero cold `gpu-prime`) with `kernelStartTime`/`kernelEndTime`, thread-safe `NBParallelRenderEncoder`, foreground-app MSAA (daemons/UI remain single-sample for zero idle regression), non-fatal alignment skip, and SPI parity (`ios-system-check` verified live: **`Effects 17/17` all locked at `120.0 fps / 0% late / worst 8 ms`** incl. `metal-glass` `64.2 → 120.0 fps` & live camera tiles, and **`Metal 90/98 PASS` (`+5`, `0` crashes, `12.7 s`, `1216×2688` 4x MSAA HDR on-screen engine `39.4 fps`)**);
+     - **`MiniIOMobileFramebuffer` Persistent Incremental Multi-Layer Swap Retention & 4-Thread Fast Composite**: implements the iOS 26 `SWAP_LAYERS_SET`/`SWAP_LAYERS_CLEARED` retention contract (eliminating embedded `MKMapView` black-flicker in Location permission alerts and multi-layer frame drops; live `Maps.app` multi-layer driver composite `845 µs` with zero flicker), adds a 1:1 unscaled zero-division fast path with 4-thread stripe compositing, and generalizes zero-copy DPU scanout to any single active layer (`0..3`).
+  4. **SM8750 Iris VPU v3.5 Native VideoToolbox 4K / 10-bit P010 / HLG Hardware Codec**:
      - Ships system-wide native `libredwood-vt.dylib` (`H8.videodecoder` / `HEVCH9.videoencoder`, zero `PrivateFrameworks` / zero `Metal`) for H.264 & HEVC 4K / 10-bit P010 / HLG hardware encode/decode;
      - Same-PID SMMU/DMA reuse pool + bit-depth-aware `OPEN` batch prealloc + 2-call 4K `copyout` slashes `smmu_tlb_syncs` by **`-94.1%` (`593 → 35`)**; verified live at **`ioctl HEVC-4K = 19.54 ms/f`**, **`vt 1080p-P010/HLG = 151–153 fps`**, **`vt 720p = 313–351 fps`**, `0` faults/hangs/leaks.
-  4. **Stock-First 4-Sensor Camera Pipeline (`USED_STOCK_SO=1`) & Full Qualcomm Titan 980 (`0x00090800`) Stack**:
+  5. **Stock-First 4-Sensor Camera Pipeline (`USED_STOCK_SO=1`) & Full Qualcomm Titan 980 (`0x00090800`) Stack**:
      - Activates all **7/7 Titan 980 HW blocks** (`ready_mask=0x7f`: `cc141/cc131/swtmc201/ltm203/gtm133/anr142/asf352`), cutting rear `M4_RENDER_STILL` end-to-end latency to **`~77–88 ms`** (`ofe cpu 1.1–2.0 ms`, `3×` faster), zero `StripingDump` leaks, and `0660 root:mobile` SHM hardening;
      - Enables **closed-loop OIS** on the `OV50E40` main camera (`ois_st=active→standby`, `vcm_sync=1`, `ois_err=0`), exact stock `N+2`/`N+1` exposure shadow delays, stock `libmfnr_network.so`, and under-display `OV16A1Q` stock TFLite XNNPACK (`113/113` nodes, `+10.0 dB`) + `libdehaze_nvx.so` (`~40 ms`), backed by an automated 5-stage Android Slot B vs iOS Slot A stock-parity evaluator (`scripts/cam_eval/run_stock_parity_5stage.py`).
-  5. **5G/LTE Baseband, Wi-Fi 7 (`WCN7860`), Bluetooth 5.4, Audio (`AMIC3`), USB-C & Power/Security Hardening**:
+  6. **5G/LTE Baseband, Wi-Fi 7 (`WCN7860`), Bluetooth 5.4, Audio (`AMIC3`), USB-C & Power/Security Hardening**:
      - **Baseband**: `MPSS 587 ms` bringup, 5G ENDC/LTE/VoLTE/SMS, **`HakiosBaseband wms err = 0`**, `tftp real_err = 0`, `0` SSR, **`LUN 5 (sdf)` permanently read-only**;
-     - **Wi-Fi (`WCN7860`)**: Fixed `ath12k dp.h` ring-size shadowing, lowering `hp_peak_kib` to **`39.1 MiB`**, `net:` log lines `83→3` (`-96.4%`), `L1SS=1`, `tx_drop=0`;
+     - **Wi-Fi (`WCN7860`)**: Fixed `ath12k dp.h` ring-size shadowing (`hp_peak_kib = 39.1 MiB`, `net:` `83→3` lines, `L1SS=1`, `tx_drop=0`) plus RSN 4-way M1 retransmit SNonce/PTK preservation & idempotent `install_key()` short-circuit;
      - **Bluetooth & Audio**: Quiet-line drain + Stage-2 HCI header resync stabilizes QCC2072 bringup at **`~1.05 s` (`0` `HCI_RESET` retries, `rx_lost=0`)**, `bluetool` switched to `posix_spawn` (`0` crashes); default voice mic upgraded to **`AMIC3` (`+20.8 dB`)** + 15-guard idle DSP bypass;
      - **CPU / UFS / Sensors / USB-C / Security**: `core0_idle=2` + Prime CL5 gate (`-89.3%` denials), `batt_dc` `0.0°C` delta, `~1.36 W` dark standby; stationary accel wakeups `-98%`, boot `orient=portrait`, FastRPC `rerr=0`; Dual-CDC USB-C 256 KB pulls 100% POSIX `cksum` bit-exact (`tx_err=0/rx_err=0`); `MiniAppleKeyStore` (`Argon2id` + `ACM`) clean.
 - **Active Follow-Up Tracks**:
-  - 📊 **Paired-Scene 5-Stage Android Slot B vs iOS Slot A Camera Parity** (`SSIM >= 0.92`, `ΔE00 < 2.5`) & low-light `M3_MF_STILL` tuning;
-  - 🧪 **84-Item Automated GPU/System Diagnostics** (`ios-system-check`), WCN7860 2×2 MIMO throughput comparison, and further idle Apple daemon trimming.
+  - 📊 **Same-RAW & Paired-Scene 5-Stage Android Slot B vs iOS Slot A Camera Stock-Parity Closure** (`SSIM >= 0.92`, `ΔE00 < 2.5`) across all cameras;
+  - 📦 **Publish refreshed `v58-wave30+` pre-built boot images on GitHub Releases**.
 
 ---
 
@@ -39,20 +44,21 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, build recipes, and cross-p
 
 | Subsystem | Status | Implementation & Verified Metrics |
 | :--- | :---: | :--- |
-| **Display & Animations** | ✅ Working | `1216×2688 @ 120 Hz` 3-slot zero-copy DPU scanout (`FB driver_us = 377 µs`), true 0-nit OLED sleep/wake (`~181 ms`), VBlank-synced AR-preserving backlight, B1-v2 `6.0 pt` full-screen corners |
-| **GPU (Adreno 830)** | ✅ Working | Full **`1100 MHz`** + `RedwoodMetal_gpu33` (4-tier `NBFunction`/CIKL CoreImage reflection + frozen `NMB_RUNTIME_ID`) + `Turnip gpu23` + `vktest_w25` (`0` failures/`wait=0ms`); `pre_wakes=2.05%`, `0 faults`, `verify_gpu_live 17/17 PASS` |
+| **Display & Animations** | ✅ Working | `1216×2688 @ 120 Hz` 3-slot zero-copy DPU scanout (`FB driver_us = 377 µs`), `MiniIOMobileFramebuffer` persistent incremental multi-layer swap retention + 1:1/4-thread fast composite (fixes `MKMapView` popup flicker), true 0-nit OLED sleep/wake (`~181 ms`), B1-v2 `6.0 pt` full-screen corners |
+| **GPU (Adreno 830)** | ✅ Working | Full **`1100 MHz`** + `RedwoodMetal_gpu34` (4-tier `NBFunction`/CIKL reflection + `kernelStartTime/EndTime` + `NBParallelRenderEncoder` + foreground MSAA + frozen `NMB_RUNTIME_ID`) + `Turnip gpu23` + `vktest_w25` (`0` failures/`wait=0ms`); `SystemCheck` **`Effects 17/17 = 120.0 fps (0% late)`**, **`Metal 90/98 PASS` (`0` crashes)**, `pre_wakes=2.05%`, `0 faults`, `verify_gpu_live 13/13 PASS` |
 | **Hardware Video Codec (Iris VPU v3.5)** | ✅ Working | System-wide native `libredwood-vt.dylib` (H.264/HEVC 4K + 10-bit P010/HLG); same-PID SMMU/DMA reuse pool (`tlb_syncs 593→35, -94.1%`); `ioctl 4K = 19.54 ms/f`, `vt 1080p-P010/HLG = 151–153 fps`, `0 faults/hangs` |
 | **5G/LTE Baseband & Calls** | ✅ Stable | `MPSS 587 ms` bringup, 5G ENDC/LTE dual-stack data, VoLTE/IMS, SMS MO/MT, dedicated earpiece `Receiver`, `AMIC3` voice mic (`+20.8 dB`), `wms err=0`, `0 SSR`; **`LUN 5` permanently read-only** |
 | **Storage & Persistence** | ✅ Working | `7.720 GiB` 4-layer HW-RO APFS `/` + `5.5 GiB` native RW HFSX+Journal `/private/var` (with Files.app read-only APFS syncroot/purgeable compat) + `20 GiB` `HKFONT01` CJK fonts; UFS 4.0 `403↔201.5 MHz` + CX/MX SVS zero-EIO scaling & dark-idle leak guard |
 | **Touch, Haptics & Fan** | ✅ Working | Goodix GT9916 dark power-off + parallel pre-wake (`touch_sleep=2`, `240 Hz`); AW86927 per-period first-difference linear haptics; physical mute slider HUD; active cooling fan PWM curve (`hw.nx789j_fan_auto=0/1/2`) |
-| **Wi-Fi (WCN7860)** | ✅ Working | `ath12k` 80 MHz 2SS + RX A-MPDU, `dp.h` ring-size shadowing fixed (`hp_peak_kib=39.1 MiB`, `net: 3 lines`), instant Settings scans, WPA2 persistence, PCIe ASPM `L1SS=1`, `tx_drop=0` |
+| **Wi-Fi (WCN7860)** | ✅ Working | `ath12k` 80 MHz 2SS + RX A-MPDU, `dp.h` ring-size shadowing fixed (`hp_peak_kib=39.1 MiB`, `net: 3 lines`), RSN M1 retransmit & idempotent `install_key()` hardening, instant Settings scans, WPA2 persistence, PCIe ASPM `L1SS=1`, `tx_drop=0` |
 | **Bluetooth 5.4 & Audio** | ✅ Working | QCC2072 `3.2 Mbps` batched rampatch + quiet-line drain & Stage-2 HCI resync (**`~1.05 s` bringup, `0` retries, `rx_lost=0`**), `bluetool` `posix_spawn` (`0` crashes); dual `AW88261` speakers + earpiece + `AMIC3` mic + 15-guard idle DSP bypass |
 | **Multi-Camera & Video** | ✅ Working | Stock-First 4-sensor stack (`USED_STOCK_SO=1`): Wide `OV50E40` **Titan 980 (`0x00090800`) 7/7 HW blocks (`ready_mask=0x7f` incl. `GTM133`) + closed-loop OIS (`vcm_sync=1`) + `M4_RENDER_STILL ~77–88 ms`**; under-display `OV16A1Q` stock TFLite XNNPACK (`+10.0 dB`) + `libdehaze_nvx.so`; Ultra Wide `OV50D40`; `StripingDump=0`, SHM `0660` |
 | **Sensors, GNSS & NFC** | ✅ Working | SM8750 ADSP SSC 5/5 sensors (`-98%` stationary wakeups, boot `orient=portrait`, FastRPC `rerr=0`); L1+L5 GNSS+EKF (`ro_diag` recovery); ST21NFC ISO-DEP/FeliCa bridge; `batt_dc` `0.0°C` delta |
 | **Standby, Security & Gates** | ✅ Working | `core0_idle=2` + Prime CL5 gate (`-89.3%` denials) + `~1.36 W` dark draw; `MiniAppleKeyStore` (`Argon2id`+`ACM`) + `MiniMAC` zero `AppleImage4`; **`com6_forensics --strict-p1 PASS (P0=0 / P1=0)`** |
+| **Apple ID & App Store (FairPlay Auto-Decrypt)** | ✅ Working | Pure-software loopback `redwood_anisetted` (`127.0.0.1:6969`) for Apple ID sign-in; after one-time personal `credential.bin` (`0600`) extraction via [scripts/fairplay/](scripts/fairplay/README.md), `inject_store26` Variant B SINF propagation + `inject_fp26` synchronous `installd` 80% hook (`redwood_fpdec` + `ldid`) decrypts & re-signs before install finishes—**zero-crash instant launch** (verified on `TestFlight` / `Google One`; see [docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md)) |
 | **Apps & Rootless Jailbreak** | ✅ Working | Native Simplified Chinese + Pinyin; Files.app & third-party ShareSheet working; `/var/jb` rootless jailbreak (Procursus/Sileo/ElleKit/OpenSSH/TrollStore Lite, `2.2 ms` `jb-boot` fastpath) |
 | **USB Debug & High-Speed Link** | ✅ Working | Dual-CDC: console (`SXNU1`) + `hotd` high-speed link (256 KB pulls 100% `cksum` match, `tx_err=0/rx_err=0/rx_ovf=0`, `0.2 s` screenshots, 16-stream TCP/SSH tunnel) + USB Host & read-only USB-PD telemetry |
-| **Hardware / Platform Limits** | ⚠️ Limited | Apple ID / iCloud / App Store / Biometrics (Apple SEP required), Apple Intelligence / ANE `.hwx` (no H18 ANE), RedMagic shoulder triggers/RGB (deferred to avoid blind writes) |
+| **Hardware / Platform Limits** | ⚠️ Limited | iCloud E2EE sync & Biometrics (Face ID / Touch ID require Apple SEP), Apple Intelligence / ANE `.hwx` (no H18 ANE), RedMagic shoulder triggers/RGB (deferred to avoid blind writes) |
 
 ---
 
@@ -279,7 +285,8 @@ Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
 
 | Path | Description |
 | :--- | :--- |
-| [docs/issue_tracker.md](docs/issue_tracker.md) | Complete engineering log (`trial-41` → `trial-129`), upstream absorption matrix, and closed milestones |
+| [docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md) & [scripts/fairplay/](scripts/fairplay/README.md) | **Complete Native Apple ID & App Store Auto-Decrypt Guide** and sanitized one-time personal `credential.bin` cross-machine extraction toolkit (`prepare_arm64e_relay.py`, `vm_catch_swap.py`, `probe_export.go`, `probe_arm64e_main.go`) |
+| [docs/issue_tracker.md](docs/issue_tracker.md) | Complete engineering log (`trial-41` → `v58`), upstream absorption matrix, and closed milestones |
 | [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md) | `trial-121` scanout sync hardening, `MiniIOSurfaceSetKernelUse`, and B1-v2 full-screen corner fix |
 | [docs/gpu_g2_t120.md](docs/gpu_g2_t120.md) | `trial-120` GPU G2 3-layer selective `RW_HOST` flush architecture & live 120 Hz benchmarks |
 | [docs/gpu_g1_t117.md](docs/gpu_g1_t117.md) | Runtime v2 (`AdrenoMetal + metal2vulkan`) P1–P6 & 5-scene verification |
@@ -292,7 +299,7 @@ Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
 | `loader/` & `patches/uefi-nx789j/` | NX789J UEFI Loader (14 GiB hardware write lock, `PSCI_SYSTEM_OFF`, ZTE Memorydump clear) |
 | `patches/xnu-12377/` & `usbcdc/` | XNU `12377.121.6` patches, added drivers (`hakios_*`, `redwood_*`, `hfs`, `apfs`, `RedwoodGPU`), and Dual-CDC USB stack |
 | `patches/gpu2/` | Reproducible pure-LF patches for `AdrenoMetal`, `metal2vulkan`, and `Mesa Turnip` + plugin source |
-| `userland/` | `init.c`, `var_store.c`, `hotd.c`, `font_load.c`, `pandora_sink.c`, `camera_isp.c`, `inject_tweaks_nx789j.c`, etc. |
+| `userland/` | `init.c`, `var_store.c`, `hotd.c`, `font_load.c`, `pandora_sink.c`, `camera_isp.c`, `redwood_anisetted.mm`, `redwood_fpdec.c`, `inject_store26.m`, `inject_fp26.c`, `inject_tweaks_nx789j.c`, etc. |
 | `scripts/host/` | Cross-platform backup & flashing tools: `backup_stock_slots.py`, `flash_hkfont01.py`, `flash_system_full_t119.py`, `run_stage1_trial.py`, `slot_retry.py`, `hot.py` |
 
 ---
@@ -303,4 +310,5 @@ This project builds directly upon the open-source Apple-on-Snapdragon ecosystem:
 - [UniXNU](https://github.com/UniXNU/UniXNU) / [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) / [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) / [metal2vulkan](https://github.com/UniXNU/metal2vulkan)
 - [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) (SM8750 sibling baseline) and [iola1999/hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel) / [hackios-xnu-userland](https://github.com/iola1999/hackios-xnu-userland) (SM8750 power/UFS/haptics/GPU reclaim upstream references)
 - [IO-ZetZor/Visor-BootManager](https://github.com/IO-ZetZor/Visor-BootManager) (`BSD-2-Clause`, sub-pixel font primitives & JetBrains Mono glyphs used in the optional dual-boot menu)
+- [DrWhax/unfairplay](https://github.com/DrWhax/unfairplay) (offline FairPlay `SC Info.sidb` personal credential recovery reference paired with `scripts/fairplay/`)
 - `Mesa Turnip (Freedreno Gen8)`, `apple-oss-distributions/hfs`, `Procursus`, `ElleKit`, `Sileo`, and community contributors.
