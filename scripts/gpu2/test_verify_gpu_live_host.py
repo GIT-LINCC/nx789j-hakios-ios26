@@ -1275,8 +1275,56 @@ def test_wave23_prewakes_elevated_warn_and_g30_banner() -> None:
     print("  [PASS] 18. Wave 23 pre_wakes >20% proactive WARN (23.97%) vs clean <10% + G30-v58 banner PASS")
 
 
+def test_wave24_g31_banner_sanitization_and_cikernel_gate() -> None:
+    """Wave 24: strip Rust non-NUL `g28-v58invalid` bleed, prefer clean NUL-terminated `g31-v58`,
+    validate `G31-v58` live banner, and fail closed on `CIKernelMetalLib.h` fatal compile errors."""
+    # 19a. Sanitize legacy `g28-v58invalid` bleed from live COM7 `[installed-bundle]` stream
+    b_bleed = vgl.parse_metal_banner(
+        "[installed-bundle] G11-v24+G28-v58+G29-v58+G30-v58\n"
+        "[installed-bundle] adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g28-v58invalid\n"
+        f"[installed-bundle] {vgl.DEFAULT_EXPECTED_RUNTIME_ID}\n"
+    )
+    assert b_bleed["present"] is True
+    assert b_bleed["adrenometal_rev"] == "adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g28-v58", b_bleed
+    assert b_bleed["runtime_id_inline"] == vgl.DEFAULT_EXPECTED_RUNTIME_ID
+
+    # 19b. Prefer highest `-gNN` component rev (`g31-v58` over `g28-v58`) when both appear in bundle
+    b_g31 = vgl.parse_metal_banner(
+        "[installed-bundle] G11-v24+G28-v58+G29-v58+G30-v58+G31-v58\n"
+        "[installed-bundle] adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g28-v58\n"
+        "[installed-bundle] adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g31-v58\n"
+        f"[installed-bundle] {vgl.DEFAULT_EXPECTED_RUNTIME_ID}\n"
+    )
+    assert b_g31["adrenometal_rev"] == "adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g31-v58", b_g31
+    assert "G31-v58" in b_g31["wave_tags"]
+    assert "adrenometal-[a-z0-9-]+-v[0-9]+(r[0-9]+)?" in vgl.READONLY_LOG_CMD
+
+    # 19c. Live `SBRendererService` `'CIKernelMetalLib.h' file not found` MUST be caught as FAIL
+    snap_ci_fail = vgl._make_snapshot_bundle(wave_tag="G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58")
+    snap_ci_fail["log"] += (
+        "\ngpu2-metal[SBRendererService 220]: problem: native-metal: newLibraryWithSource: "
+        "program_source:420:10: fatal error: 'CIKernelMetalLib.h' file not found\n"
+    )
+    r_ci = vgl.verify_gpu_live(
+        stats_text=snap_ci_fail["stats"], prime_text=snap_ci_fail["prime"],
+        log_text=snap_ci_fail["log"], ps_text=snap_ci_fail["ps"],
+    )
+    assert r_ci["verdict"] == "FAIL", f"Expected FAIL on CIKernelMetalLib.h fatal error: {r_ci}"
+    assert r_ci["parsed"]["faults"]["plugin_fatal_count"] >= 1
+
+    # 19d. Clean G31-v58 snapshot with 0 CoreImage compile errors -> 0-warn PASS
+    snap_ok = vgl._make_snapshot_bundle(wave_tag="G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58")
+    r_ok = vgl.verify_gpu_live(
+        stats_text=snap_ok["stats"], prime_text=snap_ok["prime"],
+        log_text=snap_ok["log"], ps_text=snap_ok["ps"],
+    )
+    assert r_ok["verdict"] == "PASS" and r_ok["warnings"] == [], r_ok
+    assert "G31-v58" in r_ok["parsed"]["banner"]["wave_tags"]
+    print("  [PASS] 19. Wave 24 G31-v58 banner + `g28-v58invalid` sanitization + CIKernelMetalLib.h FAIL gate PASS")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-23) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-24) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -1295,6 +1343,7 @@ def main() -> int:
     test_wave21_inline_preempt_smooth_ramp_and_redwoodgpu_compact_com6()
     test_wave22_live_com7_zero_warn_and_v58_w21_replay()
     test_wave23_prewakes_elevated_warn_and_g30_banner()
+    test_wave24_g31_banner_sanitization_and_cikernel_gate()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 

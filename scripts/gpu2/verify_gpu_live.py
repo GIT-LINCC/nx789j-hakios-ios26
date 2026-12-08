@@ -122,8 +122,8 @@ READONLY_LOG_CMD = (
     "tail -n 400 /private/var/log/redwood-metal.log /private/var/log/system.log "
     "/tmp/redwood-metal.log 2>/dev/null; "
     "dmesg 2>/dev/null | grep -E \"(redwood-metal|RedwoodGPU|dgpu:|gpu2-metal)\" | tail -n 200; "
-    "grep -aoE \"(G11-v24[A-Za-z0-9.+_-]+|adrenometal-[a-z0-9-]+|f8fcb6abbe64cdd789acdc1de82d16fb)\" "
-    "/redwood/lib/RedwoodMetal.bundle/RedwoodMetal 2>/dev/null | head -n 6 | "
+    "grep -aoE \"(G11-v24[A-Za-z0-9.+_-]+|adrenometal-[a-z0-9-]+-v[0-9]+(r[0-9]+)?|f8fcb6abbe64cdd789acdc1de82d16fb)\" "
+    "/redwood/lib/RedwoodMetal.bundle/RedwoodMetal 2>/dev/null | sort -u | head -n 8 | "
     "sed \"s/^/[installed-bundle] /\"' || true"
 )
 READONLY_PS_CMD = (
@@ -453,10 +453,22 @@ def parse_metal_banner(text: str) -> Dict[str, Any]:
     # /dev/console banner has already scrolled off COM6 and is not duplicated to /var/log.
     if not out["present"]:
         m_tags = re.search(r"\[installed-bundle\]\s+(G11-v24[A-Za-z0-9.+_-]+)", text)
-        m_comp = re.search(r"\[installed-bundle\]\s+(adrenometal-[a-z0-9-]+)", text)
-        if m_tags or m_comp:
+        comp_candidates: List[str] = []
+        for m_c in re.finditer(r"\[installed-bundle\]\s+(adrenometal-[a-z0-9-]+)", text):
+            raw_c = m_c.group(1)
+            # Wave 24: strip non-NUL Rust &str adjacency bleed after `-v<N>[r<M>]` (e.g. `g28-v58invalid` -> `g28-v58`).
+            m_clean = re.match(r"^(adrenometal-[a-z0-9-]+-v\d+(?:r\d+)?)", raw_c)
+            comp_candidates.append(m_clean.group(1) if m_clean else raw_c)
+        best_comp: Optional[str] = None
+        if comp_candidates:
+            def _comp_rank(s: str) -> Tuple[int, int, str]:
+                mg = re.search(r"-g(\d+)", s)
+                mv = re.search(r"-v(\d+)", s)
+                return (int(mg.group(1)) if mg else -1, int(mv.group(1)) if mv else -1, s)
+            best_comp = max(comp_candidates, key=_comp_rank)
+        if m_tags or best_comp:
             out["present"] = True
-            out["adrenometal_rev"] = m_comp.group(1) if m_comp else "installed-bundle"
+            out["adrenometal_rev"] = best_comp if best_comp else "installed-bundle"
             if m_tags:
                 out["wave_tags"] = [t for t in m_tags.group(1).strip().split("+") if t]
     if not out["runtime_id_inline"]:
@@ -821,7 +833,8 @@ def scan_gpu_faults(log_text: str, crash_text: str) -> Dict[str, Any]:
         re.IGNORECASE,
     )
     plugin_fatal_re = re.compile(
-        r"gpu2-metal\[[^\]]+\]:\s*(?:no-turnip|no-device|no-cachedir)\b",
+        r"(?:gpu2-metal\[[^\]]+\]:\s*(?:no-turnip|no-device|no-cachedir)\b|"
+        r"gpu2-metal\[[^\]]+\]:\s*problem:\s*native-metal:\s*newLibraryWithSource:[^\n]*(?:fatal error:|CIKernelMetalLib\.h))",
         re.IGNORECASE,
     )
     panic_re = re.compile(

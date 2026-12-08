@@ -1,0 +1,129 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1068,7 +1068,66 @@
+  NSString *escaped=[[text stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"] stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+  return [NSString stringWithFormat:@"\"%@\"",escaped];
+ }
+-static NSString *compileArguments(MTLCompileOptions *options) {
++static std::string m31SanitizeAdditionalCompilerArgs(const char *raw) {
++ if(!raw || !*raw)return {};
++ static constexpr size_t kMaxExtraLen=4096;
++ std::string out;
++ out.reserve(std::min<size_t>(strlen(raw),kMaxExtraLen));
++ char quote=0;
++ bool escaped=false,pendingSpace=false;
++ size_t quoteTokenStart=std::string::npos;
++ for(const unsigned char *p=(const unsigned char *)raw;*p && out.size()<kMaxExtraLen;++p) {
++  const unsigned char ch=*p;
++  if(ch=='\t' || ch=='\n' || ch=='\r') {
++   if(!quote){if(!out.empty())pendingSpace=true;}
++   else out.push_back(' ');
++   continue;
++  }
++  if(ch<0x20 || ch>=0x7f)continue;
++  if(!quote && ch==' ') {
++   if(!out.empty())pendingSpace=true;
++   continue;
++  }
++  if(pendingSpace) {
++   if(out.size()+1>=kMaxExtraLen)break;
++   out.push_back(' ');
++   pendingSpace=false;
++  }
++  if(escaped) {
++   out.push_back((char)ch);
++   escaped=false;
++   continue;
++  }
++  if(ch=='\\' && quote=='"') {
++   out.push_back((char)ch);
++   escaped=true;
++   continue;
++  }
++  if(ch=='"' || ch=='\'') {
++   if(!quote){quote=(char)ch;quoteTokenStart=out.find_last_of(' ');}
++   else if(quote==(char)ch){quote=0;quoteTokenStart=std::string::npos;}
++  }
++  out.push_back((char)ch);
++ }
++ // Drop an unmatched trailing quote/backslash if truncation cut inside a quoted token.
++ if(escaped && !out.empty())out.pop_back();
++ if(quote) {
++  if(quoteTokenStart==std::string::npos)out.clear();
++  else out.resize(quoteTokenStart);
++ }
++ while(!out.empty() && out.back()==' ')out.pop_back();
++ return out;
++}
++static bool m31NeedsCoreImageRuntimeHeaderDefines(const char *source,const char *args) {
++ if(!source || !*source)return false;
++ if(args && strstr(args,"__BUILDING_RUNTIME_COMPILE_HEADER__")!=nullptr)return false;
++ // CoreImage prepends CIKernelMetalLib.h + CIKernelMetalLibPrivate.h + runtime stdlib
++ // into program_source and guards lines 251 & 420-421 with __BUILDING_RUNTIME_COMPILE_HEADER__.
++ return strstr(source,"#define CIKERNELMETALLIB_H")!=nullptr &&
++        strstr(source,"#define CIKERNELMETALLIBPRIVATE_H")!=nullptr &&
++        strstr(source,"#ifndef __BUILDING_RUNTIME_COMPILE_HEADER__")!=nullptr;
++}
++static NSString *compileArguments(MTLCompileOptions *options,NSString *source=nil) {
+  NSMutableArray<NSString *> *arguments=[NSMutableArray arrayWithObjects:@"--driver-mode=metal",@"-x",@"metal",nil];
+  const NSUInteger version=options && options.languageVersion?(NSUInteger)options.languageVersion:(NSUInteger)MTLLanguageVersion3_1;
+  const unsigned major=(unsigned)(version>>16),minor=(unsigned)(version&0xffff);
+@@ -1095,9 +1154,48 @@
+  }
+  if(options.preserveInvariance)[arguments addObject:@"-fpreserve-invariance"];
+  if(options.optimizationLevel==MTLLibraryOptimizationLevelSize)[arguments addObject:@"-Os"];
++ if(options) {
++  const SEL visSel=sel_registerName("compileSymbolVisibility");
++  if([options respondsToSelector:visSel] && ((NSInteger (*)(id,SEL))objc_msgSend)(options,visSel)==1)
++   [arguments addObject:@"-fvisibility hidden"];
++  const SEL undefSel=sel_registerName("allowReferencingUndefinedSymbols");
++  if([options respondsToSelector:undefSel] && ((BOOL (*)(id,SEL))objc_msgSend)(options,undefSel))
++   [arguments addObject:@"-Wl,-undefined,suppress"];
++  const SEL maxTgSel=sel_registerName("maxTotalThreadsPerThreadgroup");
++  if([options respondsToSelector:maxTgSel]) {
++   const NSUInteger maxTg=((NSUInteger (*)(id,SEL))objc_msgSend)(options,maxTgSel);
++   if(maxTg>0)[arguments addObject:[NSString stringWithFormat:@"-fmax-total-threads-per-threadgroup=%lu",(unsigned long)maxTg]];
++  }
++ }
+  [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name,NSObject *value,BOOL *) {
+-  [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
++  if(!name.length)return;
++  if(!value || [value isKindOfClass:[NSNull class]])
++   [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@",name])];
++  else
++   [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
+  }];
++ // M31-1: Forward CoreImage/Metal private additionalCompilerArguments (e.g.
++ // "-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__").
++ const SEL extraSel=sel_registerName("additionalCompilerArguments");
++ if(options && [options respondsToSelector:extraSel]) {
++  id extra=((id (*)(id,SEL))objc_msgSend)(options,extraSel);
++  if([extra isKindOfClass:[NSString class]]) {
++   const std::string clean=m31SanitizeAdditionalCompilerArgs([(NSString *)extra UTF8String]);
++   if(!clean.empty())[arguments addObject:[NSString stringWithUTF8String:clean.c_str()]];
++  } else if([extra isKindOfClass:[NSArray class]]) {
++   for(id item in (NSArray *)extra) {
++    if([item isKindOfClass:[NSString class]]) {
++     const std::string clean=m31SanitizeAdditionalCompilerArgs([(NSString *)item UTF8String]);
++     if(!clean.empty())[arguments addObject:[NSString stringWithUTF8String:clean.c_str()]];
++    }
++   }
++  }
++ }
++ if(source.length) {
++  NSString *soFar=[arguments componentsJoinedByString:@" "];
++  if(m31NeedsCoreImageRuntimeHeaderDefines(source.UTF8String,soFar.UTF8String))
++   [arguments addObject:@"-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__"];
++ }
+  [arguments addObject:compileArgument([@"-fmodules-cache-path=" stringByAppendingString:[NSTemporaryDirectory() stringByAppendingPathComponent:@"m2v-msl"]])];
+  return [arguments componentsJoinedByString:@" "];
+ }
+@@ -7122,7 +7220,7 @@
+   return nil;
+  }
+  NSString *warnings=nil,*failure=nil;
+- NSData *metallib=compileMetalSource(source,compileArguments(options),&warnings,&failure);
++ NSData *metallib=compileMetalSource(source,compileArguments(options,source),&warnings,&failure);
+  if(!metallib) {
+   NBLOG(@"native-metal: newLibraryWithSource: %@ | compiler %s",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)],gCompilerLoaded);
+   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:failure}];
