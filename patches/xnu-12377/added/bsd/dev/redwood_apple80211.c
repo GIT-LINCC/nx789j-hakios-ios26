@@ -1675,7 +1675,7 @@ apple80211_should_log_ioctl(bool is_set, int32_t req_type, int error, bool verbo
 		return true;
 	}
 	if (error == EOPNOTSUPP) {
-		if (!verbose && *refused_cnt >= 16u) {
+		if (!verbose && *refused_cnt >= 2u) {
 			return false;
 		}
 		(*refused_cnt)++;
@@ -1688,8 +1688,8 @@ apple80211_should_log_ioctl(bool is_set, int32_t req_type, int error, bool verbo
 		return true;            /* Always log POWER / ASSOCIATE / DISASSOCIATE / DEAUTH transitions */
 	}
 	if (scan_set) {
-		/* Wave-5: cap routine successful SCAN_REQ/SCAN_REQ_MULTIPLE logs under !verbose so 8h soaks stay bounded. */
-		if (!verbose && *said_cnt >= 6u) {
+		/* Wave-5/9: cap routine successful SCAN_REQ/SCAN_REQ_MULTIPLE logs under !verbose so boot & soaks stay lean. */
+		if (!verbose && *said_cnt >= 2u) {
 			return false;
 		}
 		if (!verbose) {

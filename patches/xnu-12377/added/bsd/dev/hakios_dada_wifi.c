@@ -3837,11 +3837,50 @@ wifi_log_is_chatter(const char *line, bool verbose)
 		"qmi mem seg ", "qmi bdf_type ", "qmi BDF download",
 		"mlo hw_link_id", "WMI no.of chan =", "WMI vdev 0 peer ",
 		"mac handle link ", "mac ht peer ", "mac vht peer ", "mac peer ",
-		"vdev install key ev "
+		"vdev install key ev ",
+		/* Wave-9: suppress routine PCIe/MHI/QMI/WMI/reg/assoc cold-boot echoes (~105 lines) under !verbose. */
+		"cookie:0x", "WLAON_WARM_SW_ENTRY", "soc reset cause:",
+		"pci link_ctl ", "MHISTATUS ", "pci: device control ",
+		"boot pci_mem ", "pci probe ", "PCI device family id:",
+		"MSI vectors:", "msi base data ", "failed to load firmware-2.bin",
+		"using fw api ", "Number of assigned MSI", "pci after request_irq",
+		"unable to get wsi info", "wsi group-id ", "num devices ",
+		"qrtr: node ", "pci ltssm ", "pci pcie_hot_rst ",
+		"setting mhi state:", "Address: 0x", "Requested to power ON",
+		"Attempting power on with EE:", "Power on setup success",
+		"Initializing MHI registers", "mhi: boot ",
+		"Starting image download via BHI", "Device in READY State",
+		"Wait for device to enter", "State change event to state:",
+		"Received EE event:", "Processing Mission Mode",
+		"mhi notify status reason MHI_CB_IDLE",
+		"qmi wifi fw qmi service", "qmi firmware memory ready",
+		"phy capability resp", "trigger host cap", "mlo capability advertisement",
+		"mlo device id ", "qmi firmware request memory",
+		"chip_id ", "SMBIOS bdf variant", "fetched regdb", "using board api ",
+		"qmi qdss:", "board data: board id", "WMI pdev set mac config",
+		"wmi_ext_service_bitmap", "num hw modes ", "sbs_lower_band_end_freq",
+		"updated HW mode list:", "CC: ", "WMI dfs phy err",
+		"interface added to change reg", "group 255 started",
+		"WMI lro cfg cmd", "dp_htt event ", "core attached to group",
+		"wifi: address from", "wifi: hardware registered",
+		"wmi 11d new cc", "update 11d new cc", "set current country",
+		"Failed to set the requested Country",
+		"mac vdev ", "vdev start ", "vdev setup timeout", "mac chanctx ",
+		"WMI peer create", "htt peer map", "Added peer:", "vdev 0x",
+		"mac vdev_id ", "Beacon interval:", "Set slottime:",
+		"ath12k_peer_assoc_h_crypto:", "peer assoc conf ev",
+		"WMI mgmt vdev up", "WMI vdev install key", "wmi peer assoc ",
+		"vdev 0 pairwise key done", "mac stop soc 11d scan",
+		"wifi: associated, waiting", "wifi: handshake message ",
+		"connection done, update reg", "wifi: STA power save enabled"
 	};
 
 	if (!verbose) {
-		if (line[0] == '\0' || (strncmp(line, "irq:", 4) == 0 && has(line, " group:"))) {
+		const char *p = line;
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+			p++;
+		}
+		if (*p == '\0' || (strncmp(line, "irq:", 4) == 0 && has(line, " group:"))) {
 			return true;
 		}
 		/* Suppress WMI/HTC hex-dump lines ("0000: ...", "0010: ...", etc.) under !verbose. */
@@ -3901,9 +3940,12 @@ plat_log(int level __unused, const char *line)
 		}
 		return;
 	}
-	redwood_tl("dwifi/ath12k: %s\n", line);
-	trail_keep(line);
+	/* Run OL CPR voltage-vote parsing unconditionally; suppress raw 10-line echo under !verbose (raises still log via say()). */
 	ol_cpr(line);
+	if (verbose || !has(line, "ol cpr: ")) {
+		redwood_tl("dwifi/ath12k: %s\n", line);
+	}
+	trail_keep(line);
 	if (__atomic_load_n(&rddm_at, __ATOMIC_ACQUIRE) == 0 && has(line, "MHI_CB_EE_RDDM")) {
 		__atomic_store_n(&rddm_at, now_ms(), __ATOMIC_RELEASE);
 	}
@@ -5393,7 +5435,7 @@ wifi_wave2_sleep_cap_us(uint32_t sleep_us, uint32_t leeway_us, bool poll_custom,
 #define WIFI_COLDBOOT_NX_MPSS_FLOOR_MS   6000u  /* ADSP up in ~5.2s on NX789J; poll MPSS immediately after */
 #define WIFI_COLDBOOT_NX_NOMPSS_FLOOR_MS 12000u /* NX789J without MPSS boot-arg: clears ADSP + early launchd */
 #define WIFI_COLDBOOT_LEGACY_FLOOR_MS    20000u /* Non-NX789J (dada) preserves exact legacy 20 s delay */
-#define WIFI_COLDBOOT_MPSS_SETTLE_MS     1500u  /* Clears MPSS RPMh handover (+2ms), TFTP RFFE/IPA (+337ms) & DPM (+1382ms) */
+#define WIFI_COLDBOOT_MPSS_SETTLE_MS     700u   /* Wave-9: >2x past MPSS RPMh (+2ms) & TFTP RFFE/IPA DATA_READY (+330ms); -800ms cold boot */
 #define WIFI_POSTJOIN_HOLD_MS            5000u  /* Bright-only 5 s DHCPv4 + IPv6 RS/RA/DAD settlement window */
 #define WIFI_POSTJOIN_CAP_US             2000u
 
@@ -5499,6 +5541,29 @@ wifi_wave6_wake_and_weak_cap_us(uint32_t sleep_us, uint32_t leeway_us, bool poll
 	return out_us;
 }
 /* ---- End pure Wave-6 dark-wake first-pkt, ARP/NDP & weak-signal anti-jitter cap ----------------- */
+
+/* ---- Pure Wave-9 weak-hold rising-edge counter & dark-wake release helper (host-testable, FP_ARITH=0) */
+static inline bool
+wifi_wave9_should_count_weak_hold(bool w6_capped, bool weak_sig, bool prev_active, bool *next_active_out)
+{
+	bool active = w6_capped && weak_sig;
+	bool count = active && !prev_active;
+
+	if (next_active_out != NULL) {
+		*next_active_out = active;
+	}
+	return count;
+}
+
+static inline uint64_t
+wifi_wave9_dark_wake_after_moved(uint64_t dark_wake_at_ms, bool dark, int moved)
+{
+	if (dark || moved != 0) {
+		return 0ULL;
+	}
+	return dark_wake_at_ms;
+}
+/* ---- End pure Wave-9 weak-hold rising-edge counter & dark-wake release helper ------------------- */
 
 static int wifi_poll_event;
 static volatile uint32_t wifi_tx_wake_pending;
@@ -5645,6 +5710,7 @@ driver(void)
 	uint64_t dark_wake_at_ms = 0ULL;
 	uint32_t eff_stage_was = 0u;
 	uint32_t last_assoc_epoch = 0u;
+	bool weak_hold_active = false;
 	for (uint32_t i = 0, quiet = 0, burst = 0; ; i++) {
 		struct hakios_dada_wlan_link_hint {
 			uint64_t delivered;
@@ -5744,7 +5810,8 @@ driver(void)
 			sleep_us_now = wifi_wave6_wake_and_weak_cap_us(sleep_us_now, lw_us, poll_custom,
 			    eff_stage, dark, quiet, now_snap, dark_wake_at_ms,
 			    hint.ctrl_tx_recent != 0u, hint.weak_sig != 0u, &lw_us, &w6_capped);
-			if (w6_capped) {
+			if (wifi_wave9_should_count_weak_hold(w6_capped, hint.weak_sig != 0u,
+			    weak_hold_active, &weak_hold_active)) {
 				__atomic_fetch_add(&wifi_wake_hold_caps, 1u, __ATOMIC_RELAXED);
 			}
 			sleep_us_now = wifi_wave8_coldboot_cap_us(sleep_us_now, lw_us, poll_custom,
@@ -5755,6 +5822,8 @@ driver(void)
 				quiet++;
 			}
 		} else {
+			weak_hold_active = false;
+			dark_wake_at_ms = wifi_wave9_dark_wake_after_moved(dark_wake_at_ms, dark, moved);
 			quiet = wifi_wave5_next_quiet_on_moved(quiet, dark, eff_stage,
 			    prev_deliv, cur_deliv, prev_drop, cur_drop, NULL);
 			burst++;

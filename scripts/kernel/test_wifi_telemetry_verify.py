@@ -177,6 +177,22 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         True,
         "Healthy Wave-7 53-key hotspot-switch + single-hot-reset + zero-RDDM state",
     ),
+    "healthy-wave9": (
+        "stage=8 state=6 freq=5180 rssi=-66 aspm_armed=1 l1ss=1 "
+        "hp_live=2042 hp_peak_kib=38558 hp_oom=0 hp_bad_frees=0 "
+        "hot_resets=1 cycles=0 rddm=0 burst_yields=4 dark_wakes=0 hs_caps=3 "
+        "dark_scan_ms=180000 dark_scan_coal=13 scan_coal=15 ctrl_fast_flush=90 "
+        "rx_pkts=45000 tx_pkts=15000 tx_drop=0 tx_ring_full=2 "
+        "tx_bp_retry=2 tx_bp_ok=2 tx_oom=0 "
+        "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=13600 ctrl_tx=24 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0 "
+        "dark_mcast_drop=45 weak_sig=0 weak_holds=0 arp_ndp_rx=32 net_switch=0",
+        True,
+        "Healthy Wave-9 53-key GTK-rekey-clean, weak_holds=0@rssi=-66, 38.6MiB DMA, 13.6s cold boot state",
+    ),
     "net-switch-corrupt": (
         "stage=8 state=6 freq=5180 rssi=-54 aspm_armed=1 l1ss=1 "
         "hp_live=120 hp_peak_kib=9216 hp_oom=0 hp_bad_frees=0 "
@@ -597,6 +613,7 @@ def verify_com6_log(
     raw_log: str,
     max_apple80211_lines: int = DEFAULT_MAX_APPLE80211_LINES,
     max_dwifi_lines: int = 0,
+    max_ath12k_lines: int = 0,
 ) -> dict[str, Any]:
     lines = raw_log.splitlines()
     errors: list[str] = []
@@ -606,6 +623,7 @@ def verify_com6_log(
     a8_summary = 0
     dwifi_lines = 0
     dwifi_ath12k_lines = 0
+    dwlan_lines = 0
     dwifi_dma = 0
     benign_bhie_rddm = 0
     rddm_hits = 0
@@ -623,6 +641,8 @@ def verify_com6_log(
             dwifi_lines += 1
         if "dwifi/ath12k:" in line:
             dwifi_ath12k_lines += 1
+        if "dwlan:" in line:
+            dwlan_lines += 1
         if "dwifi: dma:" in line:
             dwifi_dma += 1
         if "BHIe programming for RDDM" in line:
@@ -648,6 +668,10 @@ def verify_com6_log(
         errors.append(
             f"Wave-8 dwifi console noise regression: dwifi_lines={dwifi_lines} > limit={max_dwifi_lines}"
         )
+    if max_ath12k_lines > 0 and dwifi_ath12k_lines > max_ath12k_lines:
+        errors.append(
+            f"Wave-9 dwifi/ath12k console noise regression: dwifi_ath12k_lines={dwifi_ath12k_lines} > limit={max_ath12k_lines}"
+        )
     if dwifi_dma > DEFAULT_WARN_DMA_LOG_LINES:
         warnings.append(
             f"dwifi: dma: log lines elevated ({dwifi_dma} > {DEFAULT_WARN_DMA_LOG_LINES}; Wave-4 default is <=4)"
@@ -663,12 +687,14 @@ def verify_com6_log(
             "apple80211_summary_lines": a8_summary,
             "dwifi_lines": dwifi_lines,
             "dwifi_ath12k_lines": dwifi_ath12k_lines,
+            "dwlan_lines": dwlan_lines,
             "dwifi_dma_lines": dwifi_dma,
             "benign_bhie_rddm_lines": benign_bhie_rddm,
             "rddm_crash_hits": rddm_hits,
             "wmi_stuck_hits": stuck_hits,
             "max_apple80211_lines": max_apple80211_lines,
             "max_dwifi_lines": max_dwifi_lines,
+            "max_ath12k_lines": max_ath12k_lines,
         },
         "rddm_samples": rddm_samples,
         "stuck_samples": stuck_samples,
@@ -1102,12 +1128,12 @@ def run_offline_fixtures(which: str) -> int:
         raw, expect_ok, desc = FIXTURES[name]
         res = verify_wifi_stats(
             raw,
-            require_associated=(name in ("healthy", "healthy-wave5", "healthy-wave6-weak", "healthy-wave7-switch")),
+            require_associated=(name in ("healthy", "healthy-wave5", "healthy-wave6-weak", "healthy-wave7-switch", "healthy-wave9")),
             require_wave5=(name == "healthy-wave5"),
             require_wave6=(name == "healthy-wave6-weak"),
-            require_wave7=(name == "healthy-wave7-switch"),
-            strict_burst=(name in ("healthy-wave5", "healthy-wave6-weak", "healthy-wave7-switch")),
-            expect_dark_idle=(name in ("healthy-wave5", "healthy-wave6-weak", "healthy-wave7-switch")),
+            require_wave7=(name in ("healthy-wave7-switch", "healthy-wave9")),
+            strict_burst=(name in ("healthy-wave5", "healthy-wave6-weak", "healthy-wave7-switch", "healthy-wave9")),
+            expect_dark_idle=(name in ("healthy-wave5", "healthy-wave6-weak", "healthy-wave7-switch", "healthy-wave9")),
         )
         matched = (res["ok"] == expect_ok)
         if not matched:
@@ -1213,6 +1239,12 @@ def main() -> int:
         default=0,
         help="Optional Wave-8 max allowed dwifi: lines in --com6-log (target <=35; 0 disables)",
     )
+    ap.add_argument(
+        "--max-ath12k-lines",
+        type=int,
+        default=0,
+        help="Optional Wave-9 max allowed dwifi/ath12k: lines in --com6-log (target <=30; 0 disables)",
+    )
     args = ap.parse_args()
 
     if args.offline_fixture is not None:
@@ -1279,6 +1311,7 @@ def main() -> int:
             com6_text,
             max_apple80211_lines=args.max_apple80211_lines,
             max_dwifi_lines=args.max_dwifi_lines,
+            max_ath12k_lines=args.max_ath12k_lines,
         )
         res["com6"] = com6_res
         res["errors"] = list(res["errors"]) + list(com6_res["errors"])

@@ -158,6 +158,13 @@ def gate1_static() -> None:
             "/* ---- End pure Wave-8 cold-boot fast poll, link delays & stage-log filter",
         )
     )
+    wifi_w9 = strip_c_comments(
+        between(
+            wifi_s,
+            "/* ---- Pure Wave-9 weak-hold rising-edge counter & dark-wake release helper",
+            "/* ---- End pure Wave-9 weak-hold rising-edge counter & dark-wake release helper",
+        )
+    )
     wlan_l2 = strip_c_comments(
         between(
             wlan_s,
@@ -215,6 +222,7 @@ def gate1_static() -> None:
         ("wifi_w6", wifi_w6),
         ("wifi_w7", wifi_w7),
         ("wifi_w8", wifi_w8),
+        ("wifi_w9", wifi_w9),
         ("wlan_l2", wlan_l2),
         ("wlan_w2", wlan_w2),
         ("wlan_sc", wlan_sc),
@@ -264,6 +272,10 @@ def gate1_static() -> None:
     assert "wifi_coldboot_link_delays_ms(" in wifi_s
     assert "wifi_wave8_coldboot_cap_us(" in wifi_s
     assert "wifi_should_log_stage(" in wifi_s
+    assert "wifi_wave9_should_count_weak_hold(" in wifi_s
+    assert "wifi_wave9_dark_wake_after_moved(" in wifi_s
+    assert "wlan_ctrl_tx_clear_mask_on_rx(" in wlan_s
+    assert "arp_log_left" in wlan_s
     assert "WIFI_COLDBOOT_MPSS_POLL_MS" in wifi_s
     assert "say_v(" in wifi_s
     assert "wifi_link_ready" in wifi_s
@@ -312,7 +324,7 @@ def gate1_static() -> None:
     for bad_key in ("ssid=", "bssid=", "psk=", "passphrase=", "pmk=", "mac="):
         assert bad_key not in wlan_w2.lower(), f"PII/secret key {bad_key} found in telemetry formatter!"
 
-    print("[1/6] Static hygiene (LF=clean, zero-float, pmic_wr=0 delta, Wave-1..8 invariants, zero-PII) PASS")
+    print("[1/6] Static hygiene (LF=clean, zero-float, pmic_wr=0 delta, Wave-1..9 invariants, zero-PII) PASS")
 
 
 def build_wifi_heap_pcie_harness(wifi_s: str, wlan_s: str, a8_s: str) -> str:
@@ -360,6 +372,11 @@ def build_wifi_heap_pcie_harness(wifi_s: str, wlan_s: str, a8_s: str) -> str:
         wifi_s,
         "/* ---- Pure Wave-8 cold-boot fast poll, link delays & stage-log filter",
         "/* ---- End pure Wave-8 cold-boot fast poll, link delays & stage-log filter",
+    )
+    w9_block = between(
+        wifi_s,
+        "/* ---- Pure Wave-9 weak-hold rising-edge counter & dark-wake release helper",
+        "/* ---- End pure Wave-9 weak-hold rising-edge counter & dark-wake release helper",
     )
     chatter_block = between(
         wifi_s,
@@ -441,6 +458,8 @@ static bool has(const char *hay, const char *needle) {{
 {w7_block}
 
 {w8_block}
+
+{w9_block}
 
 {a8_w4_block}
 
@@ -814,10 +833,10 @@ static void test_wave4_apple80211_console_filter(void) {{
 			}}
 		}}
 	}}
-	/* Input: 138 ioctls -> logged must be <= 16 (>88% noise reduction!) */
+	/* Input: 138 ioctls -> Wave-9 logged must be <= 10 (>92% noise reduction!) */
 	assert(total_in >= 130u);
-	assert(logged <= 16u);
-	assert(nxio == 2u && ebusy == 2u && refused == 4u && said == 6u);
+	assert(logged <= 10u);
+	assert(nxio == 2u && ebusy == 2u && refused == 2u && said == 2u);
 
 	/* Wave-5: 100 more routine SCAN_REQ / SCAN_REQ_MULTIPLE over an 8-hour soak add 0 console lines under !verbose! */
 	unsigned extra_logged = 0;
@@ -944,7 +963,7 @@ static void test_pcie_dma_burst_helpers(void) {{
 	assert(wifi_coldboot_floor_ms(true, false) == 12000u);
 	assert(wifi_coldboot_floor_ms(false, true) == 20000u);
 	assert(wifi_coldboot_floor_ms(false, false) == 20000u);
-	assert(wifi_coldboot_mpss_settle_ms(true, 1) == 1500u);
+	assert(wifi_coldboot_mpss_settle_ms(true, 1) == 700u);
 	assert(wifi_coldboot_mpss_settle_ms(true, 0) == 0u);
 	assert(wifi_coldboot_mpss_settle_ms(true, -1) == 0u);
 	assert(wifi_coldboot_mpss_settle_ms(false, 1) == 0u);
@@ -1082,6 +1101,52 @@ static void test_pcie_dma_burst_helpers(void) {{
 	assert(wifi_log_is_chatter("mac ht peer 0", false) == true);
 	assert(wifi_log_is_chatter("vdev install key ev 0", false) == true);
 	assert(wifi_log_is_chatter("BHIe programming for RDDM", false) == false);
+
+	/* 5g. Wave-9 weak_holds rising-edge (weak_sig=0 -> 0 holds!), dark_wake clear on moved, & COM6 ath12k noise filter */
+	bool wh_active = false;
+	unsigned wh_cnt = 0u;
+	for (int tick = 0; tick < 10000; tick++) {{
+		/* 10,000 ticks of bright DNS/ARP/dark-wake cap with weak_sig=false (rssi=-66) MUST yield weak_holds == 0! */
+		if (wifi_wave9_should_count_weak_hold(true, false, wh_active, &wh_active)) {{
+			wh_cnt++;
+		}}
+	}}
+	assert(wh_cnt == 0u && wh_active == false);
+	/* Genuine weak_sig=true burst held for 50 consecutive 2ms ticks -> counts EXACTLY 1 rising-edge episode! */
+	for (int tick = 0; tick < 50; tick++) {{
+		if (wifi_wave9_should_count_weak_hold(true, true, wh_active, &wh_active)) {{
+			wh_cnt++;
+		}}
+	}}
+	assert(wh_cnt == 1u && wh_active == true);
+	/* Traffic arrives / cap ends -> resets active, next weak episode counts +1 */
+	assert(wifi_wave9_should_count_weak_hold(false, true, wh_active, &wh_active) == false && wh_active == false);
+	assert(wifi_wave9_should_count_weak_hold(true, true, wh_active, &wh_active) == true && wh_active == true);
+	wh_cnt++;
+	assert(wh_cnt == 2u);
+
+	assert(wifi_wave9_dark_wake_after_moved(10000ULL, false, 0) == 10000ULL);
+	assert(wifi_wave9_dark_wake_after_moved(10000ULL, false, 1) == 0ULL);
+	assert(wifi_wave9_dark_wake_after_moved(10000ULL, true,  0) == 0ULL);
+
+	/* Wave-9 whitespace-only blank lines & routine cold-boot/assoc echoes suppressed under !verbose, restored under verbose=1 */
+	assert(wifi_log_is_chatter("   \t ", false) == true);
+	assert(wifi_log_is_chatter("cookie:0x0", false) == true);
+	assert(wifi_log_is_chatter("WLAON_WARM_SW_ENTRY 0x0", false) == true);
+	assert(wifi_log_is_chatter("mhi: boot 1 contexts programmed before the image: 0", false) == true);
+	assert(wifi_log_is_chatter("CC: US 5 GHz reg rules number 6 from fw", false) == true);
+	assert(wifi_log_is_chatter("mac vdev 0 start center_freq 5180", false) == true);
+	assert(wifi_log_is_chatter("wifi: handshake message 2 sent", false) == true);
+	assert(wifi_log_is_chatter("wifi: STA power save enabled (timeout 200 ms)", false) == true);
+	assert(wifi_log_is_chatter("cookie:0x0", true) == false);
+	assert(wifi_log_is_chatter("wifi: handshake message 2 sent", true) == false);
+	/* Critical Wave-9 milestones & GTK/PTK rekey logs MUST NEVER be filtered */
+	assert(wifi_log_is_chatter("Wi-Fi 7 Hardware name: qcc2072 hw1.0", false) == false);
+	assert(wifi_log_is_chatter("mhi notify status reason MHI_CB_EE_MISSION_MODE", false) == false);
+	assert(wifi_log_is_chatter("qmi firmware ready", false) == false);
+	assert(wifi_log_is_chatter("wifi: group key updated (idx=2)", false) == false);
+	assert(wifi_log_is_chatter("wifi: pairwise key updated", false) == false);
+	assert(wifi_log_is_chatter("wifi: access point ended the connection: reason 16", false) == false);
 
 	/* 6. 20,000-iter randomized fuzz over L1SS + cfg + DMA + Wave-2/3/5/6/7/8 cadence & stage helpers */
 	for (int i = 0; i < 20000; i++) {{
@@ -2060,12 +2125,47 @@ static void test_dark_deadzone_dhcp_ctrl_flush_and_guards(void) {
 	hakios_dada_wlan_get_link_hint(&lh);
 	assert(lh.ctrl_tx_recent == 0u);
 
+	/* Wave-9: receiving matching ARP / DNS RX reply IMMEDIATELY clears ctrl_tx_recent (0 ms wasted 500 Hz hold)! */
+	assert(g_net_link->transmit((mbuf_t)arp, sizeof(arp)) == true);
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(lh.ctrl_tx_recent == 1u);
+	g_ev->rx(arp, sizeof(arp));
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(lh.ctrl_tx_recent == 0u); /* cleared on ARP RX reply! */
+
+	uint8_t dns4_resp[96], dns6_resp[110];
+	make_dns_v4(dns4_resp); dns4_resp[34] = 0; dns4_resp[35] = 53; dns4_resp[36] = 0xc0; dns4_resp[37] = 0x01;
+	make_dns_v6(dns6_resp); dns6_resp[14 + 40] = 0; dns6_resp[14 + 41] = 53; dns6_resp[14 + 42] = 0xc0; dns6_resp[14 + 43] = 0x02;
+	assert(g_net_link->transmit((mbuf_t)dns4, sizeof(dns4)) == true);
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(lh.ctrl_tx_recent == 1u);
+	g_ev->rx(dns4_resp, sizeof(dns4_resp));
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(lh.ctrl_tx_recent == 0u); /* cleared on IPv4 UDP-53 DNS reply! */
+
+	assert(g_net_link->transmit((mbuf_t)dns6, sizeof(dns6)) == true);
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(lh.ctrl_tx_recent == 1u);
+	g_ev->rx(dns6_resp, sizeof(dns6_resp));
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(lh.ctrl_tx_recent == 0u); /* cleared on IPv6 UDP-53 DNS reply! */
+
+	/* Entering dark screen on RX immediately clears any active bright holdover */
+	assert(g_net_link->transmit((mbuf_t)dns4, sizeof(dns4)) == true);
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(lh.ctrl_tx_recent == 1u);
+	__atomic_store_n(&g_panel_off, 1, __ATOMIC_RELEASE);
+	g_ev->rx(mdns4, sizeof(mdns4));
+	__atomic_store_n(&g_panel_off, 0, __ATOMIC_RELEASE);
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(lh.ctrl_tx_recent == 0u);
+
 	/* Read-only sysctl while weak (-82 dBm) MUST report weak_sig=1 without altering EWMA */
 	char wbuf[1024];
 	memset(wbuf, 0, sizeof(wbuf));
 	struct sysctl_req wweak = { .newptr = USER_ADDR_NULL, .new_val = 0, .out_buf = wbuf, .out_cap = sizeof(wbuf), .out_len = 0 };
 	assert(test_invoke_sysctl_nx789j_wifi_stats(&wweak) == 0);
-	assert(strstr(wbuf, "weak_sig=1") != NULL && strstr(wbuf, "weak_holds=7") != NULL && strstr(wbuf, "arp_ndp_rx=6") != NULL);
+	assert(strstr(wbuf, "weak_sig=1") != NULL && strstr(wbuf, "weak_holds=7") != NULL && strstr(wbuf, "arp_ndp_rx=7") != NULL);
 
 	/* Instant 5 -> 6 GHz band roam re-seed (0 ms elapsed) to strong -48 dBm */
 	__atomic_store_n(&g_nw_bssid_tail, 0x33u, __ATOMIC_RELEASE);
@@ -2108,11 +2208,11 @@ static void test_dark_deadzone_dhcp_ctrl_flush_and_guards(void) {
 	assert(rreq.out_len > 200 && strstr(sbuf, "aspm_armed=1") != NULL);
 	assert(strstr(sbuf, "hp_bad_frees=0") != NULL);
 	assert(strstr(sbuf, "dark_scan_coal=3") != NULL);
-	assert(strstr(sbuf, "ctrl_fast_flush=9") != NULL);
-	assert(strstr(sbuf, "dark_mcast_drop=3") != NULL);
+	assert(strstr(sbuf, "ctrl_fast_flush=10") != NULL);
+	assert(strstr(sbuf, "dark_mcast_drop=4") != NULL);
 	assert(strstr(sbuf, "weak_sig=0") != NULL);
 	assert(strstr(sbuf, "weak_holds=7") != NULL);
-	assert(strstr(sbuf, "arp_ndp_rx=6") != NULL);
+	assert(strstr(sbuf, "arp_ndp_rx=7") != NULL);
 	assert(strstr(sbuf, "net_switch=1") != NULL);
 	assert(strstr(sbuf, "roam_cnt=2") != NULL);
 	assert(strstr(sbuf, "rejoin_cnt=3") != NULL);
@@ -2123,7 +2223,7 @@ static void test_dark_deadzone_dhcp_ctrl_flush_and_guards(void) {
 	assert(strstr(sbuf, "tx_bp_ok=3") != NULL);
 	assert(strstr(sbuf, "tx_oom=8") != NULL);
 	assert(strstr(sbuf, "boot_ms=14820") != NULL);
-	assert(strstr(sbuf, "ctrl_tx=3") != NULL);
+	assert(strstr(sbuf, "ctrl_tx=4") != NULL);
 	assert(strstr(sbuf, "ctrl_tx_drop=1") != NULL);
 	assert(strstr(sbuf, "join_nf=1") != NULL);
 	assert(strstr(sbuf, "join_to=1") != NULL);
@@ -2236,7 +2336,7 @@ static void test_mt_tsan_concurrency(void) {
 int main(void) {
 	test_dark_deadzone_dhcp_ctrl_flush_and_guards();
 	test_mt_tsan_concurrency();
-	printf("PASS wlan_hardening_mt (Wave1..7 dark-deadzone + MLD/IGMP/DHCP/RA/DNS + hotspot-switch + stage-norm + 5-thread TSan)\n");
+	printf("PASS wlan_hardening_mt (Wave1..9 dark-deadzone + MLD/IGMP/DHCP/RA/DNS-RX-clear + ARP-cap + hotspot-switch + stage-norm + 5-thread TSan)\n");
 	return 0;
 }
 """
@@ -2585,7 +2685,7 @@ def main() -> int:
         ])
     print(f"[6/6] PASS test_wifi_telemetry_verify.py (18+4+9 offline fixtures + Wave-4..8 peak/COM6/dwifi/compare/COM7-sysctl gates + {len(captured_telem)}x C->Python E2E)")
 
-    print(f"=== ALL WAVE-1..8 WCN7860 HARDENING SUITES PASSED ({len(compilers)} compilers x ASan+UBSan+TSan + E2E) ===")
+    print(f"=== ALL WAVE-1..9 WCN7860 HARDENING SUITES PASSED ({len(compilers)} compilers x ASan+UBSan+TSan + E2E) ===")
     return 0
 
 

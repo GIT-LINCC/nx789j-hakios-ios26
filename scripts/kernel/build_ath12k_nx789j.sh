@@ -33,6 +33,15 @@
 #        diagnostics never emit "stuck:" lines or trip trail_keep().
 #      - dp.h + pci.c + nw_mac80211.c + nw_net.c: DP_RXDMA_BUF_RING_SIZE 512->1024, NAPI weight
 #        64->128, RXQ_MAX 512->1024, and alloc_skb() wired to hakios_dada_wifi_skb_dma_alloc().
+#   8. Wave-9 GTK/PTK rekey & STA low-mem DP tuning:
+#      - nw_sta.c: dispatch RX_FLAG_8023 0x888E EAPOL frames from AP BSSID into handle_eapol(),
+#        encrypt post-PTK Group Key M2 / PTK rekey frames via IEEE80211_TX_CTL_HW_80211_ENCAP
+#        (preventing ath12k_wifi7_dp_tx HAL_ENCRYPT_TYPE_OPEN unencrypted fallback), disable/free
+#        previous key BEFORE SET_KEY in install_key() (0 leak + avoids mac.c mcast_keyidx=0 clobber),
+#        complete PTK rekey in NW_STA_UP timer_fn(), and guard nw_sta_eapol_status() on hs_stage==3.
+#      - dp.h + core.c: DP_RXDMA_MON_STATUS_RING_SIZE 1024->256 (-3.12 MiB idle monitor status SKBs)
+#        and upstream LOW_512_M DP ring/pool counts (tx_comp 16384, tx_desc 16384, rx_desc 6144;
+#        -2.05 MiB DMA, keeping QMI/WMI MEMORY_MODE_DEFAULT num_vdevs/max_client unchanged).
 set -euo pipefail
 
 ORIG="${ATH12K_ORIG:-/root/hakios-nx789j/repo/base/xnu-deps/build/ath12k}"
@@ -364,6 +373,23 @@ patch_file("gen/ath12k-src/wmi.c", [
 
 patch_file("gen/ath12k-src/core.c", [
     (
+        "\t\t.dp_params = {\n"
+        "\t\t\t.tx_comp_ring_size = 32768,\n"
+        "\t\t\t.rxdma_monitor_buf_ring_size = 4096,\n"
+        "\t\t\t.rxdma_monitor_dst_ring_size = 8092,\n"
+        "\t\t\t.num_pool_tx_desc = 32768,\n"
+        "\t\t\t.rx_desc_count = 12288,\n"
+        "\t\t},",
+        "\t\t.dp_params = {\n"
+        "\t\t\t/* Wave-9: adopt upstream LOW_512_M host DP pool/ring counts while preserving QMI/WMI MEMORY_MODE_DEFAULT. */\n"
+        "\t\t\t.tx_comp_ring_size = 16384,\n"
+        "\t\t\t.rxdma_monitor_buf_ring_size = 256,\n"
+        "\t\t\t.rxdma_monitor_dst_ring_size = 512,\n"
+        "\t\t\t.num_pool_tx_desc = 16384,\n"
+        "\t\t\t.rx_desc_count = 6144,\n"
+        "\t\t},",
+    ),
+    (
         "\tret = ath12k_dp_tx_htt_h2t_ver_req_msg(ab);",
         "\t{ extern int hakios_dada_wifi_no_async_sbs(void);\n"
         "\t  extern int nw_ath12k_wmi_disable_async_sbs(struct ath12k_base *);\n"
@@ -503,6 +529,10 @@ patch_file("gen/ath12k-src/dp.h", [
     (
         "#define DP_RXDMA_BUF_RING_SIZE\t\t512",
         "#define DP_RXDMA_BUF_RING_SIZE\t\t1024",
+    ),
+    (
+        "#define DP_RXDMA_MON_STATUS_RING_SIZE\t1024",
+        "#define DP_RXDMA_MON_STATUS_RING_SIZE\t256",
     ),
 ])
 
@@ -805,6 +835,103 @@ patch_file("gen/src/nw_sta.c", [
         "    if (g_vif->cfg.assoc) { g_vif->cfg.assoc = false; g_vif->cfg.aid = 0; g_ops->vif_cfg_changed(g_hw, g_vif, BSS_CHANGED_ASSOC); }",
         "    if (g_vif->cfg.ps) { g_vif->cfg.ps = false; g_ops->link_info_changed(g_hw, g_vif, &g_vif->bss_conf, BSS_CHANGED_PS); }\n"
         "    if (g_vif->cfg.assoc) { g_vif->cfg.assoc = false; g_vif->cfg.aid = 0; g_ops->vif_cfg_changed(g_hw, g_vif, BSS_CHANGED_ASSOC); }",
+    ),
+    (
+        "static void send_eapol(const struct eapol_key *k, unsigned total) {\n"
+        "  struct sk_buff *skb = new_frame(total + 64); if (!skb) return;",
+        "static void send_eapol(const struct eapol_key *k, unsigned total) {\n"
+        "  if (C.ptk_key && C.sta) {\n"
+        "    /* Wave-9 (IEEE 802.11i 12.7.7.3): post-PTK Group/PTK rekey MUST be PTK-encrypted via HW encap\n"
+        "     * so ath12k_wifi7_dp_tx does not force HAL_ENCRYPT_TYPE_OPEN on native-802.11 ETH_P_PAE. */\n"
+        "    struct sk_buff *skb = new_frame(14 + total + 32); if (!skb) return;\n"
+        "    u8 *eth = skb_put(skb, 14);\n"
+        "    memcpy(eth, C.ap.bssid, 6); memcpy(eth + 6, g_vif->addr, 6); eth[12] = 0x88; eth[13] = 0x8e;\n"
+        "    skb_put_data(skb, k, total);\n"
+        "    skb->priority = 7; skb->protocol = cpu_to_be16(ETH_P_PAE);\n"
+        "    struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb); memset(info, 0, sizeof *info);\n"
+        "    info->control.vif = g_vif; info->flags = IEEE80211_TX_CTL_HW_80211_ENCAP; info->control.hw_key = C.ptk_key;\n"
+        "    struct ieee80211_tx_control ctl = { .sta = C.sta };\n"
+        "    C.last_tx = lx_now_ms(); g_ops->tx(g_hw, &ctl, skb); return; }\n"
+        "  struct sk_buff *skb = new_frame(total + 64); if (!skb) return;",
+    ),
+    (
+        "static int install_key(int pairwise, int idx, const u8 *key, int len) {\n"
+        "  struct ieee80211_key_conf *kc = lx_alloc(sizeof *kc + 32, 1); if (!kc) return -ENOMEM;\n"
+        "  kc->cipher = WLAN_CIPHER_SUITE_CCMP; kc->keyidx = idx; kc->keylen = len; kc->icv_len = 8; kc->iv_len = 8; kc->hw_key_idx = 0xff; kc->link_id = -1;\n"
+        "  kc->flags = pairwise ? IEEE80211_KEY_FLAG_PAIRWISE : 0; memcpy(kc->key, key, len);\n"
+        "  int r = g_ops->set_key(g_hw, SET_KEY, g_vif, pairwise ? C.sta : 0, kc);\n"
+        "  if (r) { lx_log(3, \"wifi: installing the %s key failed: %d\", pairwise ? \"pairwise\" : \"group\", r); lx_free(kc); return r; }\n"
+        "  if (pairwise) { C.ptk_key = kc; } else { C.gtk_key = kc; }\n"
+        "  return 0; }",
+        "static int install_key(int pairwise, int idx, const u8 *key, int len) {\n"
+        "  struct ieee80211_key_conf **slot = pairwise ? &C.ptk_key : &C.gtk_key;\n"
+        "  struct ieee80211_key_conf *kc = lx_alloc(sizeof *kc + 32, 1); if (!kc) return -ENOMEM;\n"
+        "  kc->cipher = WLAN_CIPHER_SUITE_CCMP; kc->keyidx = idx; kc->keylen = len; kc->icv_len = 8; kc->iv_len = 8; kc->hw_key_idx = 0xff; kc->link_id = -1;\n"
+        "  kc->flags = pairwise ? IEEE80211_KEY_FLAG_PAIRWISE : 0; memcpy(kc->key, key, len);\n"
+        "  /* Wave-9: DISABLE_KEY before SET_KEY avoids key leak and mac.c:6087 mcast_keyidx=0 clobber on GTK rotation. */\n"
+        "  if (*slot) {\n"
+        "    (void)g_ops->set_key(g_hw, DISABLE_KEY, g_vif, pairwise ? C.sta : 0, *slot);\n"
+        "    lx_free(*slot); *slot = 0;\n"
+        "  }\n"
+        "  int r = g_ops->set_key(g_hw, SET_KEY, g_vif, pairwise ? C.sta : 0, kc);\n"
+        "  if (r) { lx_log(3, \"wifi: installing the %s key failed: %d\", pairwise ? \"pairwise\" : \"group\", r); lx_free(kc); return r; }\n"
+        "  *slot = kc;\n"
+        "  return 0; }",
+    ),
+    (
+        "void nw_sta_eapol_status(bool acked) {\n"
+        "  if (C.hs_stage < 3) return;\n"
+        "  lx_log(6, \"wifi: handshake message 4 %s\", acked ? \"acknowledged\" : \"not acknowledged\"); if (C.hs_stage == 3) C.m4_done = 1; }",
+        "void nw_sta_eapol_status(bool acked) {\n"
+        "  if (C.hs_stage != 3) return;\n"
+        "  lx_log(6, \"wifi: handshake message 4 %s\", acked ? \"acknowledged\" : \"not acknowledged\"); C.m4_done = 1; }",
+    ),
+    (
+        "  if (pairwise && ack && !mic) {   /* message 1: the access point's nonce */\n"
+        "    memcpy(C.anonce, k->nonce, 32); make_nonce(C.snonce); derive_ptk(); C.replay = be64(k->replay); C.have_replay = 1; C.hs_stage = 1;",
+        "  if (pairwise && ack && !mic) {   /* message 1: the access point's nonce */\n"
+        "    if (C.state == NW_STA_UP && C.have_replay && be64(k->replay) <= C.replay) return;\n"
+        "    memcpy(C.anonce, k->nonce, 32); make_nonce(C.snonce); derive_ptk(); C.replay = be64(k->replay); C.have_replay = 1; C.hs_stage = 1;",
+    ),
+    (
+        "  if (!pairwise && ack) {   /* group key update */\n"
+        "    if (gtk && gtklen >= 16) install_key(0, gtkid, gtk, 16);\n"
+        "    struct eapol_key *o = (void *)buf; memset(o, 0, sizeof *o); o->ver = 2; o->type = 3; o->desc = 2; unsigned body = sizeof *o - 4; o->len[0] = body >> 8; o->len[1] = body;\n"
+        "    o->info[0] = 0x03; o->info[1] = 0x02; memcpy(o->replay, k->replay, 8); sign(o, sizeof *o); send_eapol(o, sizeof *o); } }",
+        "  if (!pairwise && ack) {   /* group key update (IEEE 802.11i 12.7.7) */\n"
+        "    if (!gtk || gtklen < 16) { lx_log(4, \"wifi: group key update missing GTK\"); return; }\n"
+        "    if (install_key(0, gtkid, gtk, 16)) return;\n"
+        "    C.gtk_len = 16; C.gtk_idx = gtkid; memcpy(C.gtk, gtk, 16);\n"
+        "    struct eapol_key *o = (void *)buf; memset(o, 0, sizeof *o); o->ver = 2; o->type = 3; o->desc = 2; unsigned body = sizeof *o - 4; o->len[0] = body >> 8; o->len[1] = body;\n"
+        "    o->info[0] = 0x03; o->info[1] = 0x02; memcpy(o->replay, k->replay, 8); sign(o, sizeof *o); send_eapol(o, sizeof *o);\n"
+        "    lx_log(6, \"wifi: group key updated (idx=%d)\", gtkid); } }",
+    ),
+    (
+        "    if (rs->flag & RX_FLAG_8023) {   /* the hardware already made an Ethernet frame of it */\n"
+        "      nw_wifi_stats.frames++;\n"
+        "      if (skb->len >= 14 && !(skb->data[12] == 0x88 && skb->data[13] == 0x8e) && C.state >= NW_STA_KEYS && g_ev.rx) g_ev.rx(skb->data, skb->len);\n"
+        "      return; } }",
+        "    if (rs->flag & RX_FLAG_8023) {   /* the hardware already made an Ethernet frame of it */\n"
+        "      nw_wifi_stats.frames++;\n"
+        "      if (skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {\n"
+        "        /* Wave-9: HW-decrypted/decapped post-PTK GTK/PTK rekey EAPOL frames arrive as 802.3! */\n"
+        "        if (C.secure && C.state >= NW_STA_KEYS && !memcmp(skb->data + 6, C.ap.bssid, 6))\n"
+        "          handle_eapol(skb->data + 14, skb->len - 14);\n"
+        "      } else if (skb->len >= 14 && C.state >= NW_STA_KEYS && g_ev.rx) {\n"
+        "        g_ev.rx(skb->data, skb->len);\n"
+        "      }\n"
+        "      return; } }",
+    ),
+    (
+        "  case NW_STA_UP: heartbeat(now); beacon_miss_check(now); break;",
+        "  case NW_STA_UP:\n"
+        "    if (C.hs_stage == 3 && (C.m4_done || now - C.m4_at >= 300)) {\n"
+        "      if (install_key(1, 0, C.ptk + 32, 16) == 0) {\n"
+        "        if (C.gtk_len) (void)install_key(0, C.gtk_idx, C.gtk, 16);\n"
+        "        C.hs_stage = 4; lx_log(6, \"wifi: pairwise key updated\");\n"
+        "      } else { teardown(1, 0); break; }\n"
+        "    }\n"
+        "    heartbeat(now); beacon_miss_check(now); break;",
     ),
 ])
 print("ATH12K_PATCHES_APPLIED_OK")

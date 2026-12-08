@@ -86,6 +86,7 @@ struct hakios_dada_wifi_diag {
 	uint32_t wake_hold_caps;
 };
 extern void hakios_dada_wifi_get_diag(struct hakios_dada_wifi_diag *out) __attribute__((weak));
+extern int hakios_dada_wifi_verbose(void) __attribute__((weak));
 
 static uint8_t wlan_address[6];
 static bool wlan_have_address, wlan_early_done, wlan_station_up;
@@ -321,6 +322,30 @@ wlan_is_dns_udp_frame(const uint8_t *eth, size_t len)
 		return sp == 53u || dp == 53u;
 	}
 	return false;
+}
+
+/*
+ * Pure Wave-9 RX reply release for bright 2 ms control/DNS holdover (host-testable, FP_ARITH=0):
+ *   - bit 0 (0x1u): clear last_ctrl_tx_ms (matching ARP/NDP/DHCP/EAPOL/MLD/IGMP RX arrived, or panel entered dark)
+ *   - bit 1 (0x2u): clear last_dns_tx_ms (matching unicast IPv4/IPv6 UDP-53 DNS RX arrived, or panel entered dark)
+ * Eliminates 145..595 ms of wasted 500 Hz bright-screen wakeups after a 1..5 ms reply.
+ */
+static inline uint32_t
+wlan_ctrl_tx_clear_mask_on_rx(bool dark, const uint8_t *eth, size_t len)
+{
+	if (dark) {
+		return 3u;
+	}
+	if (eth == NULL || len < 14u) {
+		return 0u;
+	}
+	if (wlan_is_ctrl_l2_frame(eth, len)) {
+		return 1u;
+	}
+	if (wlan_is_dns_udp_frame(eth, len)) {
+		return 2u;
+	}
+	return 0u;
 }
 
 static inline bool
@@ -677,7 +702,7 @@ static uint64_t tx_ring_full, tx_bp_retries, tx_bp_recovered, tx_oom, ctrl_fast_
 static uint64_t ctrl_tx_frames, ctrl_tx_dropped;
 static volatile uint64_t last_ctrl_tx_ms, last_dns_tx_ms, last_traffic_ms, wlan_rssi_ema_state, wlan_rssi_sample_ms;
 static volatile uint32_t rx_batch_pending, wlan_assoc_epoch, wlan_sta_state_cached;
-static volatile unsigned pkt_log_left;
+static volatile unsigned pkt_log_left, arp_log_left;
 
 static uint64_t cont_ms(void);
 
@@ -821,7 +846,7 @@ log_l2_diag(const char *dir, const uint8_t *eth, size_t len)
 	if (etype == 0x0806 && len >= 42) {
 		uint16_t op = (uint16_t)((uint16_t)eth[20] << 8 | eth[21]);
 
-		if (wlan_try_consume_pkt_log(&pkt_log_left)) {
+		if (wlan_try_consume_pkt_log(&arp_log_left) && wlan_try_consume_pkt_log(&pkt_log_left)) {
 			say("%s arp op=%u %u.%u.%u.%u -> %u.%u.%u.%u\n", dir, op,
 			    eth[28], eth[29], eth[30], eth[31], eth[38], eth[39], eth[40], eth[41]);
 		}
@@ -1005,15 +1030,19 @@ ev_join(int result)
 {
 	__atomic_store_n(&ev_join_result, result, __ATOMIC_RELEASE);
 	if (result == NW_RES_OK) {
+		bool verbose = hakios_dada_wifi_verbose != NULL && hakios_dada_wifi_verbose() != 0;
+
 		__atomic_store_n(&link_up_ms, cont_ms(), __ATOMIC_RELEASE);
 		__atomic_store_n(&wlan_sta_state_cached, NW_STA_UP, __ATOMIC_RELEASE);
-		__atomic_store_n(&pkt_log_left, 20u, __ATOMIC_RELEASE);
+		__atomic_store_n(&pkt_log_left, verbose ? 20u : 8u, __ATOMIC_RELEASE);
+		__atomic_store_n(&arp_log_left, verbose ? 20u : 2u, __ATOMIC_RELEASE);
 		if (!redwood_sta_busy()) {
 			redwood_net_link_state(true);
 		}
 	} else {
 		__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&last_ctrl_tx_ms, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&wlan_rssi_sample_ms, 0ULL, __ATOMIC_RELEASE);
@@ -1029,6 +1058,7 @@ ev_lost(int reason)
 {
 	__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);   /* force fresh air scan on immediate reconnect after drop */
+	__atomic_store_n(&last_ctrl_tx_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&wlan_rssi_sample_ms, 0ULL, __ATOMIC_RELEASE);
@@ -1071,6 +1101,16 @@ ev_rx(const uint8_t *eth, size_t len)
 		return;
 	}
 	dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+	{
+		uint32_t clr = wlan_ctrl_tx_clear_mask_on_rx(dark, eth, len);
+
+		if ((clr & 1u) != 0u && __atomic_load_n(&last_ctrl_tx_ms, __ATOMIC_RELAXED) != 0ULL) {
+			__atomic_store_n(&last_ctrl_tx_ms, 0ULL, __ATOMIC_RELEASE);
+		}
+		if ((clr & 2u) != 0u && __atomic_load_n(&last_dns_tx_ms, __ATOMIC_RELAXED) != 0ULL) {
+			__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
+		}
+	}
 	if (wlan_dark_should_drop_mcast(dark, eth, len)) {
 		__atomic_fetch_add(&dark_mcast_dropped, 1ULL, __ATOMIC_RELAXED);
 		return;
