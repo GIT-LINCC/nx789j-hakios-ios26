@@ -189,9 +189,10 @@ dpu(uint32_t off)
 #define CBCR_OFF                (1u << 31)
 
 static bool
-branch_on(vm_offset_t cbcr, const char *name)
+branch_on(vm_offset_t cbcr, const char *name, bool verbose)
 {
-	uint32_t was = rd(cbcr);
+	uint32_t was = rd(cbcr), now;
+	bool ok;
 
 	if (!(was & 1)) {
 		wr(cbcr, was | 1);
@@ -199,13 +200,17 @@ branch_on(vm_offset_t cbcr, const char *name)
 	for (int i = 0; i < 200 && (rd(cbcr) & CBCR_OFF); i++) {
 		delay(5);
 	}
-	say("%s %08x -> %08x\n", name, was, rd(cbcr));
+	now = rd(cbcr);
 	/* (under hardware control, bit 1, a branch reads off while nothing asks for it: it is on when something does) */
-	return !(rd(cbcr) & CBCR_OFF) || (rd(cbcr) & 2);
+	ok = !(now & CBCR_OFF) || (now & 2);
+	if (verbose || !ok) {
+		say("%s %08x -> %08x\n", name, was, now);
+	}
+	return ok;
 }
 
 static bool
-clocks(void)
+clocks(bool verbose)
 {
 	static const struct {
 		uint32_t off;
@@ -219,7 +224,7 @@ clocks(void)
 	vm_offset_t gcc = ml_io_map(GCC_DISP_AHB_CBCR & ~0xfffUL, 0x1000), dispcc;
 	uint32_t gdsc;
 
-	if (gcc == 0 || !branch_on(gcc + (GCC_DISP_AHB_CBCR & 0xfff), "gcc_disp_ahb_clk")) {
+	if (gcc == 0 || !branch_on(gcc + (GCC_DISP_AHB_CBCR & 0xfff), "gcc_disp_ahb_clk", verbose)) {
 		return false;
 	}
 	dispcc = ml_io_map(DISPCC_PHYS, DISPCC_SIZE);
@@ -227,12 +232,14 @@ clocks(void)
 		return false;
 	}
 	gdsc = rd(dispcc + MDSS_GDSCR);
-	say("mdss_gdsc %08x (%s)\n", gdsc, (gdsc >> 31) ? "on" : "off");
+	if (verbose || !(gdsc >> 31)) {
+		say("mdss_gdsc %08x (%s)\n", gdsc, (gdsc >> 31) ? "on" : "off");
+	}
 	if (!(gdsc >> 31)) {
 		return false;
 	}
 	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
-		if (!branch_on(dispcc + branches[i].off, branches[i].name) && branches[i].needed) {
+		if (!branch_on(dispcc + branches[i].off, branches[i].name, verbose) && branches[i].needed) {
 			return false;
 		}
 	}
@@ -542,33 +549,20 @@ static void
 nx789j_configure_refresh(void)
 {
 	uint32_t i = INTF(1);
-	uint32_t te_en = dpu(i + INTF_TEAR_TEAR_CHECK_EN);
 	uint32_t vs = dpu(i + INTF_TEAR_SYNC_CONFIG_VSYNC);
-	uint32_t ht = dpu(i + INTF_TEAR_SYNC_CONFIG_HEIGHT);
-	uint32_t wr_cnt = dpu(i + INTF_TEAR_SYNC_WRCOUNT);
-	uint32_t init_val = dpu(i + INTF_TEAR_VSYNC_INIT_VAL);
-	uint32_t thresh = dpu(i + INTF_TEAR_SYNC_THRESH);
-	uint32_t start_pos = dpu(i + INTF_TEAR_START_POS);
-	uint32_t line_cnt = dpu(i + INTF_TEAR_LINE_COUNT);
 	uint32_t ar = dpu(i + INTF_TEAR_AUTOREFRESH_CONFIG);
 	uint32_t ar_1x = ar;
 	uint32_t panel_hz = 0;
 	uint32_t d0;
 
-	say("intf1 tear: en=%08x vsync=%08x height=%08x wrcnt=%08x init=%08x thresh=%08x start=%08x line=%08x ar=%08x\n",
-	    te_en, vs, ht, wr_cnt, init_val, thresh, start_pos, line_cnt, ar);
 	d0 = intf1_measure_100ms();
-	say("intf1 rate before: +%u frames in 100 ms (~%u Hz)\n", d0, d0 * 10u);
 	sc.saved_vsync = vs;
 	sc.saved_ar = ar;
 	if ((ar & 0x80000000u) && (ar & 0xffffu) > 1u) {
-		uint32_t d1;
-
 		ar_1x = (ar & ~0xffffu) | 1u;
 		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, ar_1x);
 		sc.tear_modified = true;
-		d1 = intf1_measure_100ms();
-		say("intf1 rate ar_div=1: +%u frames in 100 ms (~%u Hz) (ar %08x -> %08x)\n", d1, d1 * 10u, ar, ar_1x);
+		(void)intf1_measure_100ms();
 	}
 	{
 		bool has_hz = PE_parse_boot_argn("nx789j_panel_hz", &panel_hz, sizeof(panel_hz));
@@ -582,9 +576,6 @@ nx789j_configure_refresh(void)
 			say("dsi0 map failed\n");
 			return;
 		}
-		say("dsi0 ver=%08x ctrl=%08x stat=%08x dma=%08x len=%08x trig=%08x intr=%08x tpg=%08x dma2=%08x\n",
-		    rd(dsi + 0x00), rd(dsi + 0x04), rd(dsi + 0x08), rd(dsi + 0x3c),
-		    rd(dsi + 0x4c), rd(dsi + 0x84), rd(dsi + 0x110), rd(dsi + 0x15c), rd(dsi + 0x390));
 		if ((rd(dsi + 0x04) & 1u) == 0 || rd(dsi + 0x15c) != 0) {
 			say("dsi0 not ready for DCS switch (ctrl=%08x tpg=%08x)\n", rd(dsi + 0x04), rd(dsi + 0x15c));
 			return;
@@ -615,8 +606,8 @@ nx789j_configure_refresh(void)
 		}
 		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, ar_1x);
 		d2 = intf1_measure_100ms();
-		say("intf1 rate after 120Hz switch: +%u frames in 100 ms (~%u Hz) (vsync %08x -> %08x, ar %08x)\n",
-		    d2, d2 * 10u, vs_cur, vs_new, ar_1x);
+		say("intf1 rate after 120Hz switch: +%u frames in 100 ms (~%u Hz, before ~%u Hz, vsync %08x -> %08x, ar %08x)\n",
+		    d2, d2 * 10u, d0 * 10u, vs_cur, vs_new, ar_1x);
 		if (d2 == 0) {
 			uint32_t d3;
 
@@ -1506,7 +1497,7 @@ hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32
 	if (mode == 0) {
 		return -1;
 	}
-	if (!clocks()) {
+	if (!clocks(mode == 3u)) {
 		say("the display controller's clocks are not on: it is left alone, the CPU copies frames\n");
 		return -1;
 	}
@@ -1518,10 +1509,11 @@ hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32
 		say("the display controller not mapped\n");
 		return -1;
 	}
-	look(fb);
 	if (mode == 2) {
+		look(fb);
 		return -1;
 	}
+	say("MDSS %08x, DPU %08x; fb=%#llx (clks ok)\n", dpu(0), dpu(MDP), fb);
 	nx789j_configure_refresh();
 	/* the pipes that read the boot framebuffer, and the CTL that drives the panel's interface */
 	for (unsigned p = 0; p < PIPES; p++) {

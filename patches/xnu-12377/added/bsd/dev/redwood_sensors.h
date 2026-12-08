@@ -83,6 +83,9 @@
 #define RW_SSC_MSG_ATTR_REQ             1u              /* SNS_STD_MSGID_SNS_STD_ATTR_REQ */
 #define RW_SSC_MSG_DISABLE_REQ          10u             /* SNS_CLIENT_MSGID_SNS_CLIENT_DISABLE_REQ */
 #define RW_SSC_MSG_ATTR_EVENT           128u            /* SNS_STD_MSGID_SNS_STD_ATTR_EVENT */
+#define RW_SSC_MSG_FLUSH_EVENT          129u            /* SNS_STD_MSGID_SNS_STD_FLUSH_EVENT */
+#define RW_SSC_MSG_ERROR_EVENT          130u            /* SNS_STD_MSGID_SNS_STD_ERROR_EVENT */
+#define RW_SSC_MSG_RESAMPLER_CFG_EVENT  133u            /* SNS_STD_MSGID_SNS_STD_RESAMPLER_CONFIG_EVENT */
 #define RW_SSC_MSG_SUID_REQ             512u            /* SNS_SUID_MSGID_SNS_SUID_REQ */
 #define RW_SSC_MSG_ENABLE_CONT          513u            /* SNS_STD_SENSOR_MSGID_SNS_STD_SENSOR_CONFIG */
 #define RW_SSC_MSG_ENABLE_ONCHANGE      514u            /* SNS_STD_SENSOR_MSGID_SNS_STD_ON_CHANGE_CONFIG */
@@ -90,6 +93,10 @@
 #define RW_SSC_MSG_PHYS_CONFIG_EVENT    768u            /* SNS_STD_SENSOR_MSGID_SNS_STD_SENSOR_PHYSICAL_CONFIG_EVENT */
 #define RW_SSC_MSG_PROX_EVENT           769u            /* SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT */
 #define RW_SSC_MSG_STD_EVENT            1025u           /* SNS_STD_SENSOR_MSGID_SNS_STD_SENSOR_EVENT */
+#define RW_SSC_MSG_PROX_EVENT_REC       1031u           /* SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT_RECURRENT */
+
+#define RW_SSC_RESAMPLER_RATE_FIXED     0u              /* SNS_RESAMPLER_RATE_FIXED */
+#define RW_SSC_RESAMPLER_RATE_MINIMUM   1u              /* SNS_RESAMPLER_RATE_MINIMUM */
 
 #define RW_SSC_ATTR_NAME                0u
 #define RW_SSC_ATTR_VENDOR              1u
@@ -126,6 +133,9 @@
 #define RW_SENSOR_ACCEL_HZ_MAX          25u
 #define RW_SENSOR_ACCEL_HZ_DEFAULT      20u
 #define RW_SENSOR_ATTR_MAX_TRIES        3u
+#define RW_SENSOR_ACCEL_IDLE_BATCH_US   250000u         /* 250 ms QSH batching when bright-idle (4 Hz AP wakeups) */
+#define RW_SENSOR_ALS_IDLE_BATCH_US     1000000u        /* 1000 ms QSH batching for ON_CHANGE ALS (<=1 Hz AP wakeups) */
+#define RW_SENSOR_RESAMPLER_MIN_GAP_MHZ 5000u           /* enable inline QSH resampler when min HW ODR > rate + 5 Hz */
 
 /* ---- Sensor kinds ---- */
 
@@ -513,7 +523,12 @@ int  rw_ssc_pb_encode_suid_req(const char *data_type, bool register_updates, boo
 int  rw_ssc_pb_encode_attr_req(struct rw_ssc_suid suid, uint8_t *out, size_t cap);
 int  rw_ssc_pb_encode_enable_continuous(struct rw_ssc_suid suid, uint32_t rate_milli_hz,
          uint8_t *out, size_t cap);
+int  rw_ssc_pb_encode_enable_continuous_ex(struct rw_ssc_suid suid, uint32_t rate_milli_hz,
+         uint32_t batch_period_us, uint32_t flush_period_us, bool enable_resampler,
+         uint32_t resampler_rate_type, bool resampler_filter, uint8_t *out, size_t cap);
 int  rw_ssc_pb_encode_enable_onchange(struct rw_ssc_suid suid, uint8_t *out, size_t cap);
+int  rw_ssc_pb_encode_enable_onchange_ex(struct rw_ssc_suid suid, uint32_t batch_period_us,
+         uint32_t flush_period_us, uint8_t *out, size_t cap);
 int  rw_ssc_pb_encode_disable(struct rw_ssc_suid suid, uint8_t *out, size_t cap);
 
 int  rw_ssc_pb_decode_event_msg(const uint8_t *pb, size_t pb_len, rw_ssc_event_cb_t cb, void *ctx);
@@ -521,6 +536,7 @@ bool rw_ssc_pb_decode_suid_event(const uint8_t *payload, size_t len, struct rw_s
 bool rw_ssc_pb_decode_attr_event(const uint8_t *payload, size_t len, struct rw_ssc_attr_info *out);
 bool rw_ssc_pb_decode_std_sensor_event(const uint8_t *payload, size_t len, struct rw_ssc_std_event *out);
 bool rw_ssc_pb_decode_prox_event(const uint8_t *payload, size_t len, struct rw_ssc_prox_event *out);
+bool rw_ssc_pb_decode_resampler_cfg_event(const uint8_t *payload, size_t len, uint32_t *rate_mhz_out);
 
 void rw_ssc_mount_matrix_identity(int32_t mat_q16[9]);
 bool rw_ssc_mount_matrix_is_valid(const int32_t mat_q16[9]);
@@ -536,6 +552,9 @@ uint32_t rw_ssc_pick_gyro_rate_milli_hz(const struct rw_ssc_attr_info *attr, uin
 uint32_t rw_ssc_pick_mag_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz);
 uint32_t rw_ssc_pick_low_power_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t max_mhz,
              uint32_t fallback_mhz);
+bool     rw_ssc_accel_needs_resampler(const struct rw_ssc_attr_info *attr, uint32_t rate_mhz);
+uint32_t rw_sensors_pick_batch_period_us(enum rw_sensor_kind kind, uint32_t target_hz,
+             uint32_t enable_mask, uint32_t client_refs);
 uint32_t rw_sensors_worker_sleep_ms_w16(bool panel_dark, uint32_t active_sub_mask, uint32_t enable_mask,
              uint32_t any_client_refs, bool gyro_subscribed, bool als_ramp_active,
              bool als_dwell_active, bool need_attr_or_reprobe, bool coalesce);
@@ -902,6 +921,7 @@ struct rw_frpc_rev_stats {
 	uint32_t adspmsgd_calls;
 	uint32_t unknown_calls;
 	uint32_t rev_err_cnt;
+	uint32_t fd_fallback_cnt;       /* expected apps_std fopen_fd/fopen_with_env_fd -> fopen/fread fallbacks */
 	uint32_t last_err_handle;
 	uint32_t last_err_mid;
 	int32_t  last_err_rc;

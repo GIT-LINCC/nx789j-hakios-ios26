@@ -277,6 +277,8 @@ spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t coun
  * Which channel is that peripheral's. Several can be: one per system that may write to it. As
  * Linux chooses: the first, unless a later one is ours to write through.
  */
+static bool buttons_verbose;
+
 static void
 find_channel(struct peripheral *p, uint32_t channels)
 {
@@ -287,8 +289,10 @@ find_channel(struct peripheral *p, uint32_t channels)
 			continue;
 		}
 		owner = rd(arb_cnfg + ARB_OWNER(n)) & 7;
-		printf("buttons: channel %u is %s (%#x); written by system %u%s\n", n, p->name, map, owner,
-		    (map & ARB_CHANNEL_INTERRUPTS) ? ", which also gets its interrupts" : "");
+		if (buttons_verbose) {
+			printf("buttons: channel %u is %s (%#x); written by system %u%s\n", n, p->name, map, owner,
+			    (map & ARB_CHANNEL_INTERRUPTS) ? ", which also gets its interrupts" : "");
+		}
 		if (!p->found || owner == ARB_SYSTEM) {
 			p->found = true;
 			p->channel = (uint16_t)n;
@@ -729,16 +733,20 @@ identify(const struct peripheral *p, uint8_t type, uint8_t subtype_from, uint8_t
 	if (!p->found) {
 		return false;
 	}
-	printf("buttons: next: read the type of %s through channel %u (2 registers, 0x%02x04)\n", p->name, p->channel, p->id & 0xff);
+	if (buttons_verbose) {
+		printf("buttons: next: read the type of %s through channel %u (2 registers, 0x%02x04)\n", p->name, p->channel, p->id & 0xff);
+	}
 	problem = spmi_read(p, REG_TYPE, is, 2);
 	if (problem != NULL) {
 		printf("buttons: %s: %s\n", p->name, problem);
 		return false;
 	}
-	printf("buttons: %s says type %#x, subtype %#x (the read took %llu us)\n", p->name, is[0], is[1], bus.last_ns / 1000);
+	if (buttons_verbose) {
+		printf("buttons: %s says type %#x, subtype %#x (the read took %llu us)\n", p->name, is[0], is[1], bus.last_ns / 1000);
+	}
 	if (is[0] != type || is[1] < subtype_from || is[1] > subtype_to) {
-		printf("buttons: ... which is not what this driver knows (type %#x, subtype %#x to %#x): left alone\n", type,
-		    subtype_from, subtype_to);
+		printf("buttons: %s type %#x subtype %#x unknown (want %#x, %#x..%#x): left alone\n",
+		    p->name, is[0], is[1], type, subtype_from, subtype_to);
 		return false;
 	}
 	return true;
@@ -751,7 +759,9 @@ pon_inputs(void)
 	const char *problem;
 	uint8_t r[8], more[2];
 
-	printf("buttons: next: read the status and the interrupt setup of %s (registers 0x1310 to 0x1319)\n", pon.name);
+	if (buttons_verbose) {
+		printf("buttons: next: read the status and the interrupt setup of %s (registers 0x1310 to 0x1319)\n", pon.name);
+	}
 	problem = spmi_read(&pon, REG_RT_STATUS, r, 8);
 	if (problem == NULL) {
 		problem = spmi_read(&pon, REG_INT_LATCHED, more, 2);
@@ -760,10 +770,12 @@ pon_inputs(void)
 		printf("buttons: %s: %s\n", pon.name, problem);
 		return;
 	}
-	printf("buttons: power-on block: status %#x (power %s, volume down %s); interrupts: edge %#x, high %#x, low %#x, "
-	    "enabled %#x, latched %#x, pending %#x\n", r[0], (r[0] & PON_KPDPWR) ? "HELD" : "released",
-	    (r[0] & PON_RESIN) ? "HELD" : "released", r[REG_INT_SET_TYPE - REG_RT_STATUS], r[REG_INT_POLARITY_HIGH - REG_RT_STATUS],
-	    r[REG_INT_POLARITY_LOW - REG_RT_STATUS], r[REG_INT_ENABLED - REG_RT_STATUS], more[0], more[1]);
+	if (buttons_verbose) {
+		printf("buttons: power-on block: status %#x (power %s, volume down %s); interrupts: edge %#x, high %#x, low %#x, "
+		    "enabled %#x, latched %#x, pending %#x\n", r[0], (r[0] & PON_KPDPWR) ? "HELD" : "released",
+		    (r[0] & PON_RESIN) ? "HELD" : "released", r[REG_INT_SET_TYPE - REG_RT_STATUS], r[REG_INT_POLARITY_HIGH - REG_RT_STATUS],
+		    r[REG_INT_POLARITY_LOW - REG_RT_STATUS], r[REG_INT_ENABLED - REG_RT_STATUS], more[0], more[1]);
+	}
 	power.usable = volume_down.usable = true;
 	power.last = r[0] & PON_KPDPWR;
 	volume_down.last = r[0] & PON_RESIN;
@@ -777,7 +789,9 @@ pin_input(void)
 	uint8_t c[8], status = 0;
 	unsigned mode, pull;
 
-	printf("buttons: next: read the setup and the level of %s (registers 0x8d40 to 0x8d47, 0x8d10)\n", pin.name);
+	if (buttons_verbose) {
+		printf("buttons: next: read the setup and the level of %s (registers 0x8d40 to 0x8d47, 0x8d10)\n", pin.name);
+	}
 	problem = spmi_read(&pin, GPIO_REG_MODE, c, 8);
 	if (problem == NULL) {
 		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
@@ -788,11 +802,13 @@ pin_input(void)
 	}
 	mode = c[0] & 3;
 	pull = c[GPIO_REG_PULL - GPIO_REG_MODE] & 7;
-	printf("buttons: volume up's pin: mode %u (%s), supply %u, pull %u (%s), %s; registers 0x40.. = %02x %02x %02x %02x %02x %02x "
-	    "%02x %02x; level %s\n", mode, mode == 0 ? "input" : mode == 1 ? "output" : mode == 2 ? "input and output" : "analog",
-	    c[GPIO_REG_SUPPLY - GPIO_REG_MODE] & 7, pull, pull < 4 ? "up" : pull == 4 ? "down" : "none",
-	    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
-	    (status & GPIO_LEVEL) ? "high (released)" : "LOW (held)");
+	if (buttons_verbose) {
+		printf("buttons: volume up's pin: mode %u (%s), supply %u, pull %u (%s), %s; registers 0x40.. = %02x %02x %02x %02x %02x %02x "
+		    "%02x %02x; level %s\n", mode, mode == 0 ? "input" : mode == 1 ? "output" : mode == 2 ? "input and output" : "analog",
+		    c[GPIO_REG_SUPPLY - GPIO_REG_MODE] & 7, pull, pull < 4 ? "up" : pull == 4 ? "down" : "none",
+		    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+		    (status & GPIO_LEVEL) ? "high (released)" : "LOW (held)");
+	}
 	if (mode != 0 || pull >= 4 || !(c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80)) {
 		printf("buttons: volume up's pin is not an enabled input with a pull-up. Making it one is a write to the PMIC, "
 		    "which this driver does not do: volume up is left alone\n");
@@ -805,6 +821,16 @@ pin_input(void)
 static void
 say_summary(void)
 {
+	static uint64_t last_press_total;
+	static uint64_t last_failed;
+	uint64_t press_total = (uint64_t)power.presses + (uint64_t)volume_up.presses + (uint64_t)volume_down.presses;
+
+	/* Suppress repetitive idle 0-press / 0-error COM6 lines; always log on activity or SPMI errors */
+	if (press_total == last_press_total && bus.failed == last_failed) {
+		return;
+	}
+	last_press_total = press_total;
+	last_failed = bus.failed;
 	printf("buttons: so far %u presses of power, %u of volume up, %u of volume down; now%s%s%s%s; %llu reads of the bus, "
 	    "%llu us each (the longest %llu), %llu failed\n", power.presses, volume_up.presses, volume_down.presses,
 	    power.down ? " power" : "", volume_up.down ? " volume-up" : "", volume_down.down ? " volume-down" : "",
@@ -930,18 +956,23 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	uint32_t steps = (uint32_t)(uintptr_t)parameter, version, channels;
 	bool pon_known, pin_known;
 
+	buttons_verbose = (steps < 5u);
 	if (dada) {
 		pon.name = "the PMK8550's power-on block";
 		pin.name = "GPIO6 of the PM8550";
 	}
-	printf("buttons: step 1: map the PMIC arbiter (%#lx, %#lx, %#lx) and read its version\n", ARB_CORE_PHYS, ARB_CNFG_PHYS,
-	    ARB_OBSERVER_PHYS);
+	if (buttons_verbose) {
+		printf("buttons: step 1: map the PMIC arbiter (%#lx, %#lx, %#lx) and read its version\n", ARB_CORE_PHYS, ARB_CNFG_PHYS,
+		    ARB_OBSERVER_PHYS);
+	}
 	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
 	arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
 	arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
 	version = rd(arb_core + ARB_VERSION);
 	channels = rd(arb_core + ARB_FEATURES) & 0x7ff;
-	printf("buttons: PMIC arbiter version %#x, %u channels\n", version, channels);
+	if (buttons_verbose) {
+		printf("buttons: PMIC arbiter version %#x, %u channels\n", version, channels);
+	}
 	if (version < ARB_VERSION_5 || (version >= ARB_VERSION_7 && !dada) || (dada && version < ARB_VERSION_7)) {
 		printf("buttons: this driver knows version 5 of the arbiter only: no buttons\n");
 		goto out;
@@ -953,21 +984,27 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 
-	printf("buttons: step 2: look through the arbiter's table for the channels of the two peripherals\n");
+	if (buttons_verbose) {
+		printf("buttons: step 2: look through the arbiter's table for the channels of the two peripherals\n");
+	}
 	find_channel(&pon, channels);
 	find_channel(&pin, channels);
 	if (steps < 3) {
 		goto out;
 	}
 
-	printf("buttons: step 3: the first transfers on the SPMI bus\n");
+	if (buttons_verbose) {
+		printf("buttons: step 3: the first transfers on the SPMI bus\n");
+	}
 	pon_known = identify(&pon, PON_TYPE, PON_SUBTYPE_HLOS, PON_SUBTYPE_HLOS);
 	pin_known = identify(&pin, GPIO_TYPE, GPIO_SUBTYPE_LV, GPIO_SUBTYPE_MV_VIN3);
 	if (steps < 4) {
 		goto out;
 	}
 
-	printf("buttons: step 4: how the keys' inputs are set up\n");
+	if (buttons_verbose) {
+		printf("buttons: step 4: how the keys' inputs are set up\n");
+	}
 	if (pon_known) {
 		pon_inputs();
 	}
@@ -991,8 +1028,10 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 
-	printf("buttons: step 5: watching%s%s%s, every %u ms: power is the side button\n", power.usable ? " power" : "",
-	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS);
+	printf("buttons: ready (arb %#x %uch, pon ch%u, vol_up ch%u, watching%s%s%s)\n",
+	    version, channels, pon.channel, pin.channel,
+	    power.usable ? " power" : "", volume_up.usable ? " volume-up" : "",
+	    volume_down.usable ? " volume-down" : "");
 	rm_slider_init();
 	for (unsigned tick = 1;; tick++) {
 		buttons_poll();

@@ -318,9 +318,20 @@ emit_encoded_vectors_for_python(void)
 	CHECK(n > 0);
 	hex_print("PB_ENABLE_CONT_20HZ", pb, (size_t)n);
 
+	n = rw_ssc_pb_encode_enable_continuous_ex(uid, 20000u,
+	    RW_SENSOR_ACCEL_IDLE_BATCH_US, RW_SENSOR_ACCEL_IDLE_BATCH_US * 2u,
+	    true, RW_SSC_RESAMPLER_RATE_FIXED, true, pb, sizeof(pb));
+	CHECK(n > 0);
+	hex_print("PB_ENABLE_ACCEL_RSMP_BATCH", pb, (size_t)n);
+
 	n = rw_ssc_pb_encode_enable_onchange(uid, pb, sizeof(pb));
 	CHECK(n > 0);
 	hex_print("PB_ENABLE_ONCHANGE", pb, (size_t)n);
+
+	n = rw_ssc_pb_encode_enable_onchange_ex(uid,
+	    RW_SENSOR_ALS_IDLE_BATCH_US, RW_SENSOR_ALS_IDLE_BATCH_US * 2u, pb, sizeof(pb));
+	CHECK(n > 0);
+	hex_print("PB_ENABLE_ALS_BATCH", pb, (size_t)n);
 
 	n = rw_ssc_pb_encode_disable(uid, pb, sizeof(pb));
 	CHECK(n > 0);
@@ -2030,6 +2041,78 @@ test_ext4_and_regfs_and_fastrpc(const char *ext4_img_path, const char *ext4_lega
 		    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == RW_LIN_ENOENT);
 		CHECK(rstats.rev_err_cnt == 0u);
 
+		/* Wave-17: apps_std ext_mid 34/35/36 (0x24 fopen_with_env_fd):
+		 *   - Missing RO .so -> ENOENT immediately (0 rerr, 0 stat_err/open_err inflation)
+		 *   - Existing file  -> AEE_EUNSUPPORTED fallback to fopen/fread (0 rerr, fd_fallback_cnt++)
+		 *   - Malformed / unknown ext_mid 37 -> fail-closed rev_err_cnt++ */
+		{
+			uint32_t st_err_before = vfs->stat_err;
+			uint32_t op_err_before = vfs->open_err;
+			uint32_t fb_before = rstats.fd_fallback_cnt;
+			uint32_t olens_fd[1] = { 8u };
+			const char *s_env = "ADSP_LIBRARY_PATH";
+			const char *s_del = ";";
+			const char *s_rmode = "r";
+			const char *s_miss = "sns_tppe.so";
+			const char *s_hit = "pakala_bmi26x_0.json.bmi26x_0";
+
+			/* 1. ext_mid=36 (0x24) missing RO .so -> ENOENT, rerr=0 */
+			uint32_t pin_e36[5] = {
+				36u, (uint32_t)strlen(s_env) + 1u, (uint32_t)strlen(s_del) + 1u,
+				(uint32_t)strlen(s_miss) + 1u, (uint32_t)strlen(s_rmode) + 1u
+			};
+			const void *ip_e36[5] = { pin_e36, s_env, s_del, s_miss, s_rmode };
+			uint32_t il_e36[5] = { 20u, pin_e36[1], pin_e36[2], pin_e36[3], pin_e36[4] };
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), ip_e36, il_e36, 5u, olens_fd, 1u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(31u, 5u, 1u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == RW_LIN_ENOENT);
+			CHECK(rstats.rev_err_cnt == 0u && vfs->stat_err == st_err_before && vfs->open_err == op_err_before);
+
+			/* 2. ext_mid=36 (0x24) existing persist node -> AEE_EUNSUPPORTED fallback, rerr=0, fd_fallback++ */
+			pin_e36[3] = (uint32_t)strlen(s_hit) + 1u;
+			ip_e36[3] = s_hit; il_e36[3] = pin_e36[3];
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), ip_e36, il_e36, 5u, olens_fd, 1u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(31u, 5u, 1u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == RW_AEE_EUNSUPPORTED);
+			CHECK(rstats.rev_err_cnt == 0u && rstats.fd_fallback_cnt == fb_before + 1u);
+
+			/* 3. ext_mid=34 (fopen_fd) missing vs existing -> ENOENT vs AEE_EUNSUPPORTED, rerr=0 */
+			uint32_t pin_e34[3] = { 34u, (uint32_t)strlen(s_miss) + 1u, (uint32_t)strlen(s_rmode) + 1u };
+			const void *ip_e34[3] = { pin_e34, s_miss, s_rmode };
+			uint32_t il_e34[3] = { 12u, pin_e34[1], pin_e34[2] };
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), ip_e34, il_e34, 3u, olens_fd, 1u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(31u, 3u, 1u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == RW_LIN_ENOENT);
+			CHECK(rstats.rev_err_cnt == 0u);
+
+			const char *s_abs = "/mnt/vendor/persist/sensors/registry/registry/pakala_bmi26x_0.json.bmi26x_0";
+			pin_e34[1] = (uint32_t)strlen(s_abs) + 1u;
+			ip_e34[1] = s_abs; il_e34[1] = pin_e34[1];
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), ip_e34, il_e34, 3u, olens_fd, 1u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(31u, 3u, 1u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == RW_AEE_EUNSUPPORTED);
+			CHECK(rstats.rev_err_cnt == 0u && rstats.fd_fallback_cnt == fb_before + 2u);
+
+			/* 4. Malformed ext_mid=36 (short primIn) & unknown ext_mid=37 -> fail-closed rerr++ */
+			uint32_t pin_bad36[2] = { 36u, 0u };
+			const void *ip_b36[5] = { pin_bad36, s_env, s_del, s_hit, s_rmode };
+			uint32_t il_b36[5] = { 8u, pin_e36[1], pin_e36[2], pin_e36[3], pin_e36[4] };
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), ip_b36, il_b36, 5u, olens_fd, 1u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(31u, 5u, 1u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == RW_AEE_EBADPARM);
+			CHECK(rstats.rev_err_cnt == 1u && rstats.last_err_mid == 36u && rstats.last_err_rc == RW_AEE_EBADPARM);
+
+			uint32_t pin_e37[1] = { 37u };
+			const void *ip_e37[1] = { pin_e37 };
+			uint32_t il_e37[1] = { 4u };
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), ip_e37, il_e37, 1u, NULL, 0u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(31u, 1u, 0u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == RW_AEE_EUNSUPPORTED);
+			CHECK(rstats.rev_err_cnt == 2u && rstats.last_err_mid == 37u);
+			/* Reset rev_err_cnt back to 0 for existing apps_mem check below */
+			rstats.rev_err_cnt = 0u;
+		}
+
 		CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_MEM, 0u,
 		    sbuf_in, 0u, sbuf_out, sizeof(sbuf_out), &out_len) == RW_AEE_EUNSUPPORTED);
 		CHECK(rstats.rev_err_cnt == 1u && rstats.last_err_handle == RW_FRPC_H_APPS_MEM &&
@@ -2166,6 +2249,86 @@ test_wave14_als_ramp_and_prox_fsm(void)
 	printf("PASS test_wave14_als_ramp_and_prox_fsm (DBV bijection, smooth ALS ramp, atomic prox FSM, dedup)\n");
 }
 
+static void
+test_wave17_qsh_resampler_and_batching(void)
+{
+	/* 1. NX789J bmi26x (3 high ODRs: 100/200/400 Hz) triggers inline QSH resampler for 20..25 Hz,
+	 *    and bypasses resampler for native 100..200 Hz ARKit/Camera VIO streams */
+	struct rw_ssc_attr_info bmi_nx;
+	memset(&bmi_nx, 0, sizeof(bmi_nx));
+	bmi_nx.rate_count = 3u;
+	bmi_nx.rates_milli_hz[0] = 100000u;
+	bmi_nx.rates_milli_hz[1] = 200000u;
+	bmi_nx.rates_milli_hz[2] = 400000u;
+	CHECK(rw_ssc_pick_accel_high_rate_milli_hz(&bmi_nx, 20u) == 20000u);
+	CHECK(rw_ssc_accel_needs_resampler(&bmi_nx, 20000u) == true);
+	CHECK(rw_ssc_accel_needs_resampler(&bmi_nx, 25000u) == true);
+	CHECK(rw_ssc_accel_needs_resampler(&bmi_nx, 94999u) == true);
+	CHECK(rw_ssc_accel_needs_resampler(&bmi_nx, 95000u) == false);
+	CHECK(rw_ssc_accel_needs_resampler(&bmi_nx, 100000u) == false);
+	CHECK(rw_ssc_accel_needs_resampler(&bmi_nx, 200000u) == false);
+
+	/* Multi-ODR IMU (13/26/52/104/208 Hz) runs natively without resampler */
+	struct rw_ssc_attr_info imu_low;
+	memset(&imu_low, 0, sizeof(imu_low));
+	imu_low.rate_count = 5u;
+	imu_low.rates_milli_hz[0] = 13000u;
+	imu_low.rates_milli_hz[1] = 26000u;
+	imu_low.rates_milli_hz[2] = 52000u;
+	imu_low.rates_milli_hz[3] = 104000u;
+	imu_low.rates_milli_hz[4] = 208000u;
+	CHECK(rw_ssc_accel_needs_resampler(&imu_low, 26000u) == false);
+	CHECK(rw_ssc_accel_needs_resampler(&imu_low, 20000u) == false);
+	CHECK(rw_ssc_accel_needs_resampler(NULL, 20000u) == false);
+	struct rw_ssc_attr_info empty_attr;
+	memset(&empty_attr, 0, sizeof(empty_attr));
+	CHECK(rw_ssc_accel_needs_resampler(&empty_attr, 20000u) == false);
+
+	/* 2. Batching policy: 250 ms bright-idle accel (4 Hz AP wakeups), 0 us with any IMU client / raw_dev / >25 Hz;
+	 *    1000 ms ON_CHANGE ALS (<=1 Hz AP wakeups); 0 us for real-time gyro/mag/prox */
+	CHECK(rw_sensors_pick_batch_period_us(RW_SENSOR_ACCEL, 20u, RW_SENSOR_EN_DEFAULT_STAGE2, 0u) == 250000u);
+	CHECK(rw_sensors_pick_batch_period_us(RW_SENSOR_ACCEL, 25u, RW_SENSOR_EN_DEFAULT_STAGE2, 0u) == 250000u);
+	CHECK(rw_sensors_pick_batch_period_us(RW_SENSOR_ACCEL, 20u, RW_SENSOR_EN_DEFAULT_STAGE2, 1u) == 0u);
+	CHECK(rw_sensors_pick_batch_period_us(RW_SENSOR_ACCEL, 100u, RW_SENSOR_EN_DEFAULT_STAGE2, 1u) == 0u);
+	CHECK(rw_sensors_pick_batch_period_us(RW_SENSOR_ACCEL, 200u, RW_SENSOR_EN_DEFAULT_STAGE2, 0u) == 0u);
+	CHECK(rw_sensors_pick_batch_period_us(RW_SENSOR_ACCEL, 20u,
+	    RW_SENSOR_EN_DEFAULT_STAGE2 | RW_SENSOR_EN_RAW_ACCEL_DEV, 0u) == 0u);
+	CHECK(rw_sensors_pick_batch_period_us(RW_SENSOR_ALS, 0u, RW_SENSOR_EN_DEFAULT_STAGE2, 0u) == 1000000u);
+	CHECK(rw_sensors_pick_batch_period_us(RW_SENSOR_ALS, 0u, RW_SENSOR_EN_AUTO_BL_OPTIN, 0u) == 1000000u);
+	CHECK(rw_sensors_pick_batch_period_us(RW_SENSOR_GYRO, 200u, RW_SENSOR_EN_DEFAULT_STAGE2, 1u) == 0u);
+	CHECK(rw_sensors_pick_batch_period_us(RW_SENSOR_MAG, 50u, RW_SENSOR_EN_DEFAULT_STAGE2, 1u) == 0u);
+	CHECK(rw_sensors_pick_batch_period_us(RW_SENSOR_PROX, 0u, RW_SENSOR_EN_DEFAULT_STAGE2, 1u) == 0u);
+
+	/* 3. SNS_STD_MSGID_SNS_STD_RESAMPLER_CONFIG_EVENT (133) decoder + boundary fuzz */
+	uint8_t cfg_ok[5] = { 0x0du, 0x00u, 0x00u, 0xa0u, 0x41u }; /* field 1 fixed32 = 20.0f */
+	uint32_t rmhz = 0u;
+	CHECK(rw_ssc_pb_decode_resampler_cfg_event(cfg_ok, sizeof(cfg_ok), &rmhz) && rmhz == 20000u);
+	uint8_t cfg_nan[5] = { 0x0du, 0x00u, 0x00u, 0xc0u, 0x7fu }; /* NaN */
+	CHECK(!rw_ssc_pb_decode_resampler_cfg_event(cfg_nan, sizeof(cfg_nan), &rmhz));
+	uint8_t cfg_trunc[3] = { 0x0du, 0x00u, 0x00u };
+	CHECK(!rw_ssc_pb_decode_resampler_cfg_event(cfg_trunc, sizeof(cfg_trunc), &rmhz));
+	CHECK(!rw_ssc_pb_decode_resampler_cfg_event(NULL, 5u, &rmhz));
+	CHECK(!rw_ssc_pb_decode_resampler_cfg_event(cfg_ok, 0u, &rmhz));
+	uint64_t rng = 0x1717A5A5F00DBABEuLL;
+	uint8_t fz[48];
+	for (unsigned i = 0u; i < 5000u; i++) {
+		rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+		size_t flen = (size_t)(rng % sizeof(fz));
+		for (size_t k = 0u; k < flen; k++) {
+			rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+			fz[k] = (uint8_t)rng;
+		}
+		(void)rw_ssc_pb_decode_resampler_cfg_event(fz, flen, &rmhz);
+	}
+
+	/* 4. Buffer overflow boundary checks on _ex encoders */
+	struct rw_ssc_suid uid = { 0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL };
+	uint8_t tiny[16];
+	CHECK(rw_ssc_pb_encode_enable_continuous_ex(uid, 20000u, 250000u, 500000u, true, 0u, true, tiny, sizeof(tiny)) < 0);
+	CHECK(rw_ssc_pb_encode_enable_onchange_ex(uid, 1000000u, 2000000u, tiny, sizeof(tiny)) < 0);
+	printf("PASS test_wave17_qsh_resampler_and_batching (bmi26x 100->20Hz resampler, 250ms/1000ms batching, 5k cfg fuzz)\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2181,6 +2344,7 @@ main(int argc, char **argv)
 	test_wave15_mag_cal_hard_soft_iron_and_spikes();
 	test_wave16_coldboot_als_idle_power_and_mag_spins();
 	test_wave14_als_ramp_and_prox_fsm();
+	test_wave17_qsh_resampler_and_batching();
 	test_wire_cases_from_args(argc, argv);
 	test_fuzz_boundaries();
 	CHECK(ext4_img != NULL && ext4_img[0] != '\0');
@@ -2376,7 +2540,28 @@ def verify_c_encoded_vectors(hex_map: dict[str, bytes]) -> None:
         assert top[1] == (2, 5, expected_mid), f"{key} msg_id mismatch: {top}"
         assert top[3] == (4, 2, b""), f"{key} must emit empty SscRequest field 4: {top}"
 
-    print("PASS verify_c_encoded_vectors (independent Python Protobuf2 + QMI cross-check)")
+    # 7. Wave-17: Verify PB_ENABLE_ACCEL_RSMP_BATCH (batch_spec=250ms/500ms + resampler_config=FIXED/filter=true)
+    rsmp_top = pb_parse_fields(hex_map["PB_ENABLE_ACCEL_RSMP_BATCH"])
+    assert [f[0] for f in rsmp_top] == [1, 2, 3, 4, 5], f"unexpected resampler top fields: {rsmp_top}"
+    assert rsmp_top[1] == (2, 5, 513)
+    rsmp_body = pb_parse_fields(rsmp_top[3][2])  # type: ignore[arg-type]
+    assert [f[0] for f in rsmp_body] == [1, 2], f"expected batching(1)+payload(2): {rsmp_body}"
+    bspec = pb_parse_fields(rsmp_body[0][2])  # type: ignore[arg-type]
+    assert bspec == [(1, 0, 250000), (2, 0, 500000)], f"bad accel batch_spec: {bspec}"
+    rpayload = pb_parse_fields(rsmp_body[1][2])  # type: ignore[arg-type]
+    assert rpayload == [(1, 5, struct.unpack("<I", struct.pack("<f", 20.0))[0])]
+    rcfg = pb_parse_fields(rsmp_top[4][2])  # type: ignore[arg-type]
+    assert rcfg == [(1, 0, 0), (2, 0, 1)], f"bad resampler_config (want FIXED=0, filter=1): {rcfg}"
+
+    # 8. Wave-17: Verify PB_ENABLE_ALS_BATCH (msg_id=514, batch_spec=1000ms/2000ms, no payload, no resampler)
+    alsb_top = pb_parse_fields(hex_map["PB_ENABLE_ALS_BATCH"])
+    assert [f[0] for f in alsb_top] == [1, 2, 3, 4], f"unexpected ALS batch top fields: {alsb_top}"
+    assert alsb_top[1] == (2, 5, 514)
+    alsb_body = pb_parse_fields(alsb_top[3][2])  # type: ignore[arg-type]
+    assert len(alsb_body) == 1 and alsb_body[0][0] == 1 and alsb_body[0][1] == 2
+    assert pb_parse_fields(alsb_body[0][2]) == [(1, 0, 1000000), (2, 0, 2000000)]  # type: ignore[arg-type]
+
+    print("PASS verify_c_encoded_vectors (independent Python Protobuf2 + QMI + Wave-17 resampler/batching cross-check)")
 
 
 def win_to_wsl(p: Path) -> str:
@@ -2767,7 +2952,9 @@ def run_t117_static_patch_and_xnu_gates() -> None:
     this_py = Path(__file__).resolve()
 
     # 1. Pure LF (CR=0) across all owned files
-    for fp in (SENSORS_H, SENSORS_C, bl_cpp, this_py):
+    btn_c = REPO_ROOT / "patches" / "xnu-12377" / "added" / "bsd" / "dev" / "redwood_buttons.c"
+    dpu_c = REPO_ROOT / "patches" / "xnu-12377" / "added" / "bsd" / "dev" / "hakios_dada_dpu.c"
+    for fp in (SENSORS_H, SENSORS_C, bl_cpp, btn_c, dpu_c, this_py):
         raw = fp.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {fp}"
 
@@ -2798,9 +2985,20 @@ def run_t117_static_patch_and_xnu_gates() -> None:
         "rw_sensors_worker_sleep_ms_w16(",
         "rw_sensors_als_should_push_dev(",
         "rw_ssc_pick_low_power_rate_milli_hz(",
+        "rw_ssc_pb_encode_enable_continuous_ex(",
+        "rw_ssc_pb_encode_enable_onchange_ex(",
+        "rw_ssc_pb_decode_resampler_cfg_event(",
+        "rw_ssc_accel_needs_resampler(",
+        "rw_sensors_pick_batch_period_us(",
+        "fd_fallback_cnt",
+        "stage1_summary_logged",
     ):
         assert sym in sns_c_txt, f"missing {sym} in redwood_sensors.c"
     assert "bl_auto_clamp_step_mn_w16(" in bl_txt, "missing Wave-16 auto_bl slew clamp in MiniAppleARMBacklight.cpp"
+    btn_txt = btn_c.read_text(encoding="utf-8")
+    assert "buttons_verbose" in btn_txt and "buttons: ready (arb" in btn_txt, "missing Wave-17 concise buttons boot summary"
+    dpu_txt = dpu_c.read_text(encoding="utf-8")
+    assert "(clks ok)" in dpu_txt, "missing Wave-17 concise ddpu boot summary"
 
     # 2b. Exhaustive 3500-step DBV <-> millinits bijection & 16.16 rounding test extracted from MiniAppleARMBacklight.cpp
     def _extract_fn(txt: str, sig: str) -> str:
@@ -3030,6 +3228,11 @@ with tempfile.TemporaryDirectory(prefix="nx789j_t117_als_bl_") as td:
         "_rw_sensors_worker_sleep_ms_w16",
         "_rw_sensors_als_should_push_dev",
         "_rw_ssc_pick_low_power_rate_milli_hz",
+        "_rw_ssc_pb_encode_enable_continuous_ex",
+        "_rw_ssc_pb_encode_enable_onchange_ex",
+        "_rw_ssc_pb_decode_resampler_cfg_event",
+        "_rw_ssc_accel_needs_resampler",
+        "_rw_sensors_pick_batch_period_us",
         "_rw_sensors_batch_window",
         "_rw_sensors_batch_window_fresh",
         "_rw_sensors_missing_attr_mask",

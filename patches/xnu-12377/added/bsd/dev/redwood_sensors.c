@@ -520,15 +520,19 @@ pb_skip_field(const uint8_t **p, const uint8_t *end, uint32_t wt)
 }
 
 /*
- * Wrap an optional inner payload inside SscClientRequest (ssc-common.proto):
- *   field 1: SscUid uid         = { fixed64 low=1, fixed64 high=2 } (always 18 B)
+ * Wrap an optional inner payload inside sns_client_request_msg (qualcomm/sensinghub sns_client.proto):
+ *   field 1: sns_std_suid suid               = { fixed64 low=1, fixed64 high=2 } (always 18 B)
  *   field 2: fixed32 msg_id
- *   field 3: SscClientConfig    = { int32 processor=1 (APSS=1), int32 suspend_mode=2 (0) } (4 B)
- *   field 4: SscClientRequestBody = { optional bytes msg=2 }
+ *   field 3: suspend_config susp_config      = { int32 client_proc_type=1 (APSS=1), int32 delivery_type=2 } (4 B)
+ *   field 4: sns_std_request request         = { optional batch_spec batching=1, optional bytes payload=2 }
+ *   field 5: optional sns_resampler_client_config resampler_config = { rate_type=1, filter=2 }
  */
 static int
-pb_encode_client_req(struct rw_ssc_suid suid, uint32_t msg_id,
-    const uint8_t *inner, size_t inner_len, uint8_t *out, size_t cap)
+pb_encode_client_req_ex(struct rw_ssc_suid suid, uint32_t msg_id,
+    const uint8_t *inner, size_t inner_len,
+    uint32_t batch_period_us, uint32_t flush_period_us,
+    bool enable_resampler, uint32_t resampler_rate_type, bool resampler_filter,
+    uint8_t *out, size_t cap)
 {
 	uint8_t suid_buf[18];
 	uint8_t body_buf[RW_SSC_MAX_REQ_PB];
@@ -547,13 +551,31 @@ pb_encode_client_req(struct rw_ssc_suid suid, uint32_t msg_id,
 	pb_put_fixed64(&sw, suid.high);
 	suid_len = (size_t)(sw.at - suid_buf);
 
+	/* sns_std_request field 1: optional batch_spec batching (batch_period=1, flush_period=2) */
+	if (batch_period_us > 0u) {
+		uint8_t bspec[24];
+		struct pb_writer bsw = { .at = bspec, .end = bspec + sizeof(bspec) };
+		uint32_t flush_us = (flush_period_us >= batch_period_us) ? flush_period_us : batch_period_us;
+
+		pb_put_tag(&bsw, 1u, PB_WT_VARINT);
+		pb_put_varint(&bsw, batch_period_us);
+		pb_put_tag(&bsw, 2u, PB_WT_VARINT);
+		pb_put_varint(&bsw, flush_us);
+		if (bsw.overflow) {
+			return -1;
+		}
+		pb_put_tag(&bw, 1u, PB_WT_BYTES);
+		pb_put_varint(&bw, (size_t)(bsw.at - bspec));
+		pb_put_bytes(&bw, bspec, (size_t)(bsw.at - bspec));
+	}
+
 	if (inner_len != 0u) {
 		pb_put_tag(&bw, 2u, PB_WT_BYTES);
 		pb_put_varint(&bw, inner_len);
 		pb_put_bytes(&bw, inner, inner_len);
-		if (bw.overflow) {
-			return -1;
-		}
+	}
+	if (bw.overflow) {
+		return -1;
 	}
 	body_len = (size_t)(bw.at - body_buf);
 
@@ -572,10 +594,37 @@ pb_encode_client_req(struct rw_ssc_suid suid, uint32_t msg_id,
 	pb_put_varint(&w, body_len);
 	pb_put_bytes(&w, body_buf, body_len);
 
+	/* sns_client_request_msg field 5: optional sns_resampler_client_config { rate_type=1, filter=2 } */
+	if (enable_resampler) {
+		uint8_t rcfg[12];
+		struct pb_writer rw = { .at = rcfg, .end = rcfg + sizeof(rcfg) };
+		uint32_t rt = (resampler_rate_type == RW_SSC_RESAMPLER_RATE_MINIMUM) ?
+		    RW_SSC_RESAMPLER_RATE_MINIMUM : RW_SSC_RESAMPLER_RATE_FIXED;
+
+		pb_put_tag(&rw, 1u, PB_WT_VARINT);
+		pb_put_varint(&rw, rt);
+		pb_put_tag(&rw, 2u, PB_WT_VARINT);
+		pb_put_byte(&rw, resampler_filter ? 1u : 0u);
+		if (rw.overflow) {
+			return -1;
+		}
+		pb_put_tag(&w, 5u, PB_WT_BYTES);
+		pb_put_varint(&w, (size_t)(rw.at - rcfg));
+		pb_put_bytes(&w, rcfg, (size_t)(rw.at - rcfg));
+	}
+
 	if (w.overflow) {
 		return -1;
 	}
 	return (int)(w.at - out);
+}
+
+static int
+pb_encode_client_req(struct rw_ssc_suid suid, uint32_t msg_id,
+    const uint8_t *inner, size_t inner_len, uint8_t *out, size_t cap)
+{
+	return pb_encode_client_req_ex(suid, msg_id, inner, inner_len,
+	    0u, 0u, false, RW_SSC_RESAMPLER_RATE_FIXED, false, out, cap);
 }
 
 int
@@ -621,8 +670,9 @@ rw_ssc_pb_encode_attr_req(struct rw_ssc_suid suid, uint8_t *out, size_t cap)
 }
 
 int
-rw_ssc_pb_encode_enable_continuous(struct rw_ssc_suid suid, uint32_t rate_milli_hz,
-    uint8_t *out, size_t cap)
+rw_ssc_pb_encode_enable_continuous_ex(struct rw_ssc_suid suid, uint32_t rate_milli_hz,
+    uint32_t batch_period_us, uint32_t flush_period_us, bool enable_resampler,
+    uint32_t resampler_rate_type, bool resampler_filter, uint8_t *out, size_t cap)
 {
 	uint8_t inner[8];
 	struct pb_writer iw = { .at = inner, .end = inner + sizeof(inner) };
@@ -638,13 +688,31 @@ rw_ssc_pb_encode_enable_continuous(struct rw_ssc_suid suid, uint32_t rate_milli_
 	if (iw.overflow) {
 		return -1;
 	}
-	return pb_encode_client_req(suid, RW_SSC_MSG_ENABLE_CONT, inner, (size_t)(iw.at - inner), out, cap);
+	return pb_encode_client_req_ex(suid, RW_SSC_MSG_ENABLE_CONT, inner, (size_t)(iw.at - inner),
+	    batch_period_us, flush_period_us, enable_resampler, resampler_rate_type, resampler_filter,
+	    out, cap);
+}
+
+int
+rw_ssc_pb_encode_enable_continuous(struct rw_ssc_suid suid, uint32_t rate_milli_hz,
+    uint8_t *out, size_t cap)
+{
+	return rw_ssc_pb_encode_enable_continuous_ex(suid, rate_milli_hz,
+	    0u, 0u, false, RW_SSC_RESAMPLER_RATE_FIXED, false, out, cap);
+}
+
+int
+rw_ssc_pb_encode_enable_onchange_ex(struct rw_ssc_suid suid, uint32_t batch_period_us,
+    uint32_t flush_period_us, uint8_t *out, size_t cap)
+{
+	return pb_encode_client_req_ex(suid, RW_SSC_MSG_ENABLE_ONCHANGE, NULL, 0u,
+	    batch_period_us, flush_period_us, false, RW_SSC_RESAMPLER_RATE_FIXED, false, out, cap);
 }
 
 int
 rw_ssc_pb_encode_enable_onchange(struct rw_ssc_suid suid, uint8_t *out, size_t cap)
 {
-	return pb_encode_client_req(suid, RW_SSC_MSG_ENABLE_ONCHANGE, NULL, 0u, out, cap);
+	return rw_ssc_pb_encode_enable_onchange_ex(suid, 0u, 0u, out, cap);
 }
 
 int
@@ -1229,6 +1297,46 @@ rw_ssc_pb_decode_prox_event(const uint8_t *payload, size_t len, struct rw_ssc_pr
 	return out->has_near;
 }
 
+bool
+rw_ssc_pb_decode_resampler_cfg_event(const uint8_t *payload, size_t len, uint32_t *rate_mhz_out)
+{
+	const uint8_t *p, *end;
+	bool got_rate = false;
+
+	if (payload == NULL || len == 0u || rate_mhz_out == NULL) {
+		return false;
+	}
+	*rate_mhz_out = 0u;
+	p = payload;
+	end = payload + len;
+	while (p < end) {
+		uint64_t tag = 0ULL;
+		uint32_t field, wt;
+
+		if (!pb_read_varint(&p, end, &tag)) {
+			return false;
+		}
+		field = (uint32_t)(tag >> 3);
+		wt = (uint32_t)(tag & 7u);
+		if (field == 1u && wt == PB_WT_FIXED32) {
+			uint32_t bits = 0u;
+			int64_t mhz = 0;
+			if (!pb_read_fixed32(&p, end, &bits)) {
+				return false;
+			}
+			if (rw_f32_bits_to_milli(bits, &mhz) && mhz > 0 && mhz <= 10000000) {
+				*rate_mhz_out = (uint32_t)mhz;
+				got_rate = true;
+			}
+		} else {
+			if (!pb_skip_field(&p, end, wt)) {
+				return false;
+			}
+		}
+	}
+	return got_rate;
+}
+
 /* ========================================================================== *
  * Section 4: Mount matrix, accel mg conversion, orientation hysteresis FSM,  *
  *            and ALS EMA/hysteresis -> millinits perceptual curve            *
@@ -1453,6 +1561,55 @@ rw_ssc_pick_low_power_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_
 		}
 	}
 	return (best != 0u) ? best : fallback_mhz;
+}
+
+/*
+ * Wave-17 Qualcomm QSH inline resampler & batching policy (verified against qualcomm/sensinghub
+ * sns_client.proto / sns_std.proto; pure integer, FP_ARITH=0):
+ *   - On NX789J (SM8750), bmi26x advertises only 3 high hardware ODRs (>= 100 Hz). Subscribing
+ *     directly at 20 Hz without resampler_config makes bmi26x ceil to ~102 Hz (195k indications /
+ *     32 min). Enabling QSH inline resampler_config (FIXED, filter=true) whenever the sensor's
+ *     lowest advertised ODR exceeds target_rate + 5 Hz decimates on ADSP to exact 20.0 Hz while
+ *     automatically disabling resampling for 100..200 Hz ARKit/Camera VIO streams.
+ *   - Batching (sns_std_request.batching.batch_period) coalesces bright-idle AP QMI wakeups to
+ *     4 Hz (250 ms) for idle accel and <=1 Hz (1000 ms) for ON_CHANGE ALS, while dropping to 0 us
+ *     immediately whenever any userland IMU client (Compass/Measure/ARKit/EIS) or raw_dev is active.
+ */
+bool
+rw_ssc_accel_needs_resampler(const struct rw_ssc_attr_info *attr, uint32_t rate_mhz)
+{
+	uint32_t min_hw_mhz = 0u;
+
+	if (attr == NULL || attr->rate_count == 0u || rate_mhz == 0u) {
+		return false;
+	}
+	for (unsigned i = 0u; i < attr->rate_count && i < RW_SSC_MAX_ATTR_RATES; i++) {
+		uint32_t r = attr->rates_milli_hz[i];
+		if (r > 0u && (min_hw_mhz == 0u || r < min_hw_mhz)) {
+			min_hw_mhz = r;
+		}
+	}
+	if (min_hw_mhz == 0u) {
+		return false;
+	}
+	return (min_hw_mhz > rate_mhz) && ((min_hw_mhz - rate_mhz) > RW_SENSOR_RESAMPLER_MIN_GAP_MHZ);
+}
+
+uint32_t
+rw_sensors_pick_batch_period_us(enum rw_sensor_kind kind, uint32_t target_hz,
+    uint32_t enable_mask, uint32_t client_refs)
+{
+	if (kind == RW_SENSOR_ACCEL) {
+		if (client_refs > 0u || (enable_mask & RW_SENSOR_EN_RAW_ACCEL_DEV) != 0u ||
+		    target_hz > RW_SENSOR_ACCEL_HZ_MAX) {
+			return 0u;
+		}
+		return RW_SENSOR_ACCEL_IDLE_BATCH_US;
+	}
+	if (kind == RW_SENSOR_ALS) {
+		return RW_SENSOR_ALS_IDLE_BATCH_US;
+	}
+	return 0u;
 }
 
 /*
@@ -5495,6 +5652,62 @@ frpc_pack_stat(uint8_t *dst, const struct rw_apps_std_stat *st)
 	wr_le64(dst + 88u, (uint64_t)st->ctimensec);
 }
 
+static bool
+frpc_mode_is_write(const char *mode)
+{
+	if (mode == NULL) {
+		return false;
+	}
+	for (size_t i = 0u; mode[i] != '\0'; i++) {
+		if (mode[i] == 'w' || mode[i] == 'a' || mode[i] == '+') {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Read-only existence probe matching apps_std search order without bumping stat_err/open_err */
+static bool
+frpc_apps_std_exists_probe(struct rw_regfs *vfs, const char *name, bool with_env)
+{
+	char req_norm[192];
+	char full[224];
+	struct rw_apps_std_stat st;
+	bool is_so;
+
+	if (vfs == NULL || name == NULL) {
+		return false;
+	}
+	regfs_normalize_path(name, req_norm, sizeof(req_norm));
+	if (req_norm[0] == '\0') {
+		return false;
+	}
+	if (regfs_stat_inner(vfs, req_norm, &st, false) == 0) {
+		return true;
+	}
+	if (!with_env || req_norm[0] == '/') {
+		return false;
+	}
+	is_so = regfs_ends_with(req_norm, ".so");
+	for (unsigned i = 0u; i < 4u; i++) {
+		size_t dl, nl;
+		if (is_so && i == 3u) {
+			continue;
+		}
+		dl = strlen(kRegSearchDirs[i]);
+		nl = strlen(req_norm);
+		if (dl + 1u + nl + 1u <= sizeof(full)) {
+			memcpy(full, kRegSearchDirs[i], dl);
+			full[dl] = '/';
+			memcpy(full + dl + 1u, req_norm, nl + 1u);
+			if (regfs_stat_inner(vfs, full, &st, false) == 0) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static int
 frpc_dispatch_apps_std(struct rw_regfs *vfs, struct rw_frpc_rev_stats *stats,
     uint32_t sc, struct rw_frpc_arg *args)
@@ -5557,7 +5770,57 @@ frpc_dispatch_apps_std(struct rw_regfs *vfs, struct rw_frpc_rev_stats *stats,
 			}
 			return rw_regfs_rename(vfs, oldp, newp);
 		}
-		/* 34=fopen_fd, 35=fclose_fd, 36=fopen_with_env_fd -> fallback to standard fopen/fread */
+		if (ext_mid == 34u) {
+			/*
+			 * apps_std_fopen_fd(name, mode, &fd, &len) (qualcomm/fastrpc apps_std_skel.c:530):
+			 *   in=3, out=1, primIn[0]=34, primIn[1]=nameLen, primIn[2]=modeLen, primROut={fd,len}
+			 * Missing RO files return ENOENT directly (matching apps_std_imp.c); existing files
+			 * return AEE_EUNSUPPORTED so DSP cleanly uses fopen/fread instead of FASTRPC_MAP_FD.
+			 */
+			const char *name = NULL, *mode = NULL;
+			if (inb != 3u || outb != 1u || args[0].len < 12u || args[3].len < 8u || pout == NULL) {
+				return RW_AEE_EBADPARM;
+			}
+			if (!frpc_arg_cstr(&args[1], rd_le32(pin + 4u), &name) ||
+			    !frpc_arg_cstr(&args[2], rd_le32(pin + 8u), &mode)) {
+				return RW_AEE_EBADPARM;
+			}
+			if (!frpc_mode_is_write(mode) && !frpc_apps_std_exists_probe(vfs, name, false)) {
+				return RW_LIN_ENOENT;
+			}
+			return RW_AEE_EUNSUPPORTED;
+		}
+		if (ext_mid == 35u) {
+			/* apps_std_fclose_fd(fd) (apps_std_skel.c:510): in=1, out=0, primIn={35, fd} */
+			if (inb != 1u || outb != 0u || args[0].len < 8u) {
+				return RW_AEE_EBADPARM;
+			}
+			return RW_AEE_EUNSUPPORTED;
+		}
+		if (ext_mid == 36u) {
+			/*
+			 * apps_std_fopen_with_env_fd(env, delim, name, mode, &fd, &len) (apps_std_skel.c:471):
+			 *   in=5, out=1, primIn[0]=36, primIn[1..4]=str lens, primROut={fd,len}
+			 * Missing RO files (e.g. optional DSP .so) return ENOENT immediately; existing files
+			 * return AEE_EUNSUPPORTED so DSP falls back cleanly to fopen_with_env + fread.
+			 */
+			const char *env = NULL, *delim = NULL, *name = NULL, *mode = NULL;
+			if (inb != 5u || outb != 1u || args[0].len < 20u || args[5].len < 8u || pout == NULL) {
+				return RW_AEE_EBADPARM;
+			}
+			if (!frpc_arg_cstr(&args[1], rd_le32(pin + 4u), &env) ||
+			    !frpc_arg_cstr(&args[2], rd_le32(pin + 8u), &delim) ||
+			    !frpc_arg_cstr(&args[3], rd_le32(pin + 12u), &name) ||
+			    !frpc_arg_cstr(&args[4], rd_le32(pin + 16u), &mode)) {
+				return RW_AEE_EBADPARM;
+			}
+			(void)env;
+			(void)delim;
+			if (!frpc_mode_is_write(mode) && !frpc_apps_std_exists_probe(vfs, name, true)) {
+				return RW_LIN_ENOENT;
+			}
+			return RW_AEE_EUNSUPPORTED;
+		}
 		return RW_AEE_EUNSUPPORTED;
 	}
 
@@ -5984,10 +6247,15 @@ rw_frpc_dispatch_rev(struct rw_regfs *vfs, struct rw_frpc_rev_stats *stats,
 		if (handle == RW_FRPC_H_APPS_STD && mid == 31u && args[0].ptr != NULL && args[0].len >= 4u) {
 			mid = rd_le32((const uint8_t *)args[0].ptr);
 		}
-		stats->rev_err_cnt++;
-		stats->last_err_handle = handle;
-		stats->last_err_mid = mid;
-		stats->last_err_rc = rc;
+		if (handle == RW_FRPC_H_APPS_STD && (mid == 34u || mid == 36u) && rc == RW_AEE_EUNSUPPORTED) {
+			/* Expected DMA-BUF fd-map capability probe -> DSP falls back to fopen/fread */
+			stats->fd_fallback_cnt++;
+		} else {
+			stats->rev_err_cnt++;
+			stats->last_err_handle = handle;
+			stats->last_err_mid = mid;
+			stats->last_err_rc = rc;
+		}
 	}
 	return rc;
 }
@@ -6052,6 +6320,8 @@ struct rw_sensor_slot {
 	uint32_t                samples;
 	uint32_t                cfg_events;
 	uint32_t                active_rate_mhz;
+	uint32_t                resampled_rate_mhz;
+	uint32_t                active_batch_us;
 };
 
 struct sensors_frpc_slot {
@@ -6124,6 +6394,13 @@ static struct {
 	uint32_t                active_sub_mask;/* currently active SSC subscriptions */
 	uint32_t                accel_hz;       /* hw.nx789j_sensor_accel_hz (10..25) */
 	uint32_t                applied_accel_hz;
+	uint32_t                applied_accel_batch_us;
+	bool                    applied_accel_rsmp;
+	bool                    accel_resampler_unsupported;
+	uint32_t                accel_rsmp_fallback_cnt;
+	uint16_t                accel_rsmp_pending_txn;
+	uint64_t                accel_rsmp_sub_ms;
+	uint32_t                accel_rsmp_sub_samples;
 	bool                    panel_dark;
 	uint32_t                orient_test_override; /* hw.nx789j_sensor_orient_test (0=live, 1..4=test) */
 
@@ -6131,6 +6408,8 @@ static struct {
 	uint64_t                client_id;
 	bool                    registry_found;
 	bool                    need_attr_probe;
+	bool                    stage1_summary_logged;
+	uint8_t                 subscribed_logged_mask; /* suppress repetitive bright/dark subscribe log spam */
 	uint8_t                 logged_suid_mask;       /* bitmask of SUIDs already printed in Stage 1 COM6 log */
 	uint8_t                 logged_attr_mask;       /* bitmask of SUIDs already printed with complete attrs */
 	uint32_t                tx_req;
@@ -6389,8 +6668,8 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 		return;
 	}
 	if (suid.low == RW_SSC_SUID_LOOKUP_LOW && suid.high == RW_SSC_SUID_LOOKUP_HIGH &&
-	    msg_id == 129u) {
-		/* SNS_STD_MSGID_SNS_STD_ERROR_EVENT on SUID_LOOKUP */
+	    (msg_id == RW_SSC_MSG_FLUSH_EVENT || msg_id == RW_SSC_MSG_ERROR_EVENT)) {
+		/* SNS_STD_MSGID_SNS_STD_ERROR_EVENT (130) on SUID_LOOKUP */
 		lck_mtx_lock(&sensors_lock);
 		g_sns.qmi_err_cnt++;
 		g_sns.last_sns_err = msg_id;
@@ -6419,13 +6698,49 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			    attr.rate_count > 0u) {
 				uint32_t want_mhz = rw_ssc_pick_accel_high_rate_milli_hz(&attr,
 				    g_sns.applied_accel_hz ? g_sns.applied_accel_hz : g_sns.accel_hz);
-				if (want_mhz != g_sns.slots[idx].active_rate_mhz) {
+				bool want_rsmp = !g_sns.accel_resampler_unsupported &&
+				    rw_ssc_accel_needs_resampler(&attr, want_mhz);
+				if (want_mhz != g_sns.slots[idx].active_rate_mhz ||
+				    want_rsmp != g_sns.applied_accel_rsmp) {
 					g_sns.applied_accel_hz = 0u;
 				}
 			}
 		}
 		g_sns.attr_reply_seq++;
 		wakeup(&g_sns);
+		lck_mtx_unlock(&sensors_lock);
+		return;
+	}
+
+	/* 2b. Resampler config event (msg_id == 133, qualcomm/sensinghub sns_std.proto) */
+	if (msg_id == RW_SSC_MSG_RESAMPLER_CFG_EVENT) {
+		uint32_t rmhz = 0u;
+		if (payload != NULL && payload_len != 0u &&
+		    rw_ssc_pb_decode_resampler_cfg_event(payload, payload_len, &rmhz)) {
+			lck_mtx_lock(&sensors_lock);
+			int idx = sensors_find_slot_by_suid_locked(suid);
+			if (idx >= 0) {
+				g_sns.slots[idx].resampled_rate_mhz = rmhz;
+			}
+			lck_mtx_unlock(&sensors_lock);
+		}
+		return;
+	}
+
+	/* 2c. Sensor flush / error events (msg_id == 129 / 130): auto-fallback if resampler rejected */
+	if (msg_id == RW_SSC_MSG_FLUSH_EVENT) {
+		return;
+	}
+	if (msg_id == RW_SSC_MSG_ERROR_EVENT) {
+		lck_mtx_lock(&sensors_lock);
+		int idx = sensors_find_slot_by_suid_locked(suid);
+		if (idx == RW_SENSOR_ACCEL && g_sns.applied_accel_rsmp && !g_sns.accel_resampler_unsupported) {
+			g_sns.accel_resampler_unsupported = true;
+			g_sns.accel_rsmp_fallback_cnt++;
+			g_sns.applied_accel_hz = 0u;
+			g_sns.ctl_seq++;
+			wakeup(&g_sns);
+		}
 		lck_mtx_unlock(&sensors_lock);
 		return;
 	}
@@ -6592,8 +6907,9 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 		return;
 	}
 
-	/* 5. Proximity measurement (msg_id == 769) */
-	if (msg_id == RW_SSC_MSG_PROX_EVENT && payload != NULL && payload_len != 0u) {
+	/* 5. Proximity measurement (msg_id == 769 ON_CHANGE or 1031 RECURRENT) */
+	if ((msg_id == RW_SSC_MSG_PROX_EVENT || msg_id == RW_SSC_MSG_PROX_EVENT_REC) &&
+	    payload != NULL && payload_len != 0u) {
 		struct rw_ssc_prox_event pev;
 
 		if (!rw_ssc_pb_decode_prox_event(payload, payload_len, &pev)) {
@@ -6643,11 +6959,23 @@ sensors_qrtr_rx(__unused uint32_t from_node, __unused uint32_t from_port, __unus
 			g_sns.client_id = resp.client_id;
 		}
 		if (resp.result != 0u || (resp.has_sns_result && resp.sns_result != 0u)) {
-			g_sns.qmi_err_cnt++;
-			g_sns.last_qmi_err = resp.error;
-			if (resp.has_sns_result) {
-				g_sns.last_sns_err = resp.sns_result;
+			if (g_sns.accel_rsmp_pending_txn != 0u && resp.txn_id == g_sns.accel_rsmp_pending_txn) {
+				/* Inline resampler rejected by firmware: clean fallback to direct + batching */
+				g_sns.accel_rsmp_pending_txn = 0u;
+				g_sns.accel_resampler_unsupported = true;
+				g_sns.accel_rsmp_fallback_cnt++;
+				g_sns.applied_accel_hz = 0u;
+				g_sns.ctl_seq++;
+				wakeup(&g_sns);
+			} else {
+				g_sns.qmi_err_cnt++;
+				g_sns.last_qmi_err = resp.error;
+				if (resp.has_sns_result) {
+					g_sns.last_sns_err = resp.sns_result;
+				}
 			}
+		} else if (g_sns.accel_rsmp_pending_txn != 0u && resp.txn_id == g_sns.accel_rsmp_pending_txn) {
+			g_sns.accel_rsmp_pending_txn = 0u;
 		}
 		lck_mtx_unlock(&sensors_lock);
 	} else if (data[0] == RW_SSC_QMI_TYPE_IND) {
@@ -6680,7 +7008,7 @@ sensors_qrtr_rx(__unused uint32_t from_node, __unused uint32_t from_port, __unus
 /* ---- QRTR TX helper (never called with sensors_lock held) ---- */
 
 static bool
-sensors_send_pb(const uint8_t *pb, int pb_len)
+sensors_send_pb_ex(const uint8_t *pb, int pb_len, bool track_accel_rsmp)
 {
 	uint8_t qmi_buf[RW_SSC_MAX_QMI_REQ];
 	uint32_t node, port;
@@ -6701,11 +7029,22 @@ sensors_send_pb(const uint8_t *pb, int pb_len)
 	if (txn == 0u) {
 		txn = ++g_sns.next_txn;
 	}
+	if (track_accel_rsmp) {
+		/* Latch pending resampler txn BEFORE TX so a fast ADSP RESP cannot race ahead */
+		g_sns.accel_rsmp_pending_txn = txn;
+	}
 	lck_mtx_unlock(&sensors_lock);
 
 	qlen = rw_ssc_qmi_encode_req(txn, pb, (uint16_t)pb_len, RW_SSC_QMI_REPORT_TYPE_LARGE,
 	    qmi_buf, sizeof(qmi_buf));
 	if (qlen <= 0) {
+		if (track_accel_rsmp) {
+			lck_mtx_lock(&sensors_lock);
+			if (g_sns.accel_rsmp_pending_txn == txn) {
+				g_sns.accel_rsmp_pending_txn = 0u;
+			}
+			lck_mtx_unlock(&sensors_lock);
+		}
 		return false;
 	}
 	err = redwood_adsp_qrtr_send(RW_SSC_QRTR_LOCAL_PORT, node, port, qmi_buf, (uint32_t)qlen);
@@ -6714,9 +7053,18 @@ sensors_send_pb(const uint8_t *pb, int pb_len)
 		g_sns.tx_req++;
 	} else {
 		g_sns.tx_err++;
+		if (track_accel_rsmp && g_sns.accel_rsmp_pending_txn == txn) {
+			g_sns.accel_rsmp_pending_txn = 0u;
+		}
 	}
 	lck_mtx_unlock(&sensors_lock);
 	return err == 0;
+}
+
+static bool
+sensors_send_pb(const uint8_t *pb, int pb_len)
+{
+	return sensors_send_pb_ex(pb, pb_len, false);
 }
 
 static void
@@ -6827,10 +7175,11 @@ sensors_fetch_missing_attrs(void)
 }
 
 static void
-sensors_log_stage1_summary(unsigned found_total)
+sensors_log_stage1_summary(unsigned found_total, bool is_final)
 {
 	uint32_t snode, sport, stx, sresp, sind, sqerr;
-	bool sreg;
+	bool sreg, log_hdr = false;
+	unsigned attrs_ready = 0u;
 
 	lck_mtx_lock(&sensors_lock);
 	snode = g_sns.svc_node;
@@ -6840,9 +7189,21 @@ sensors_log_stage1_summary(unsigned found_total)
 	sresp = g_sns.rx_resp;
 	sind = g_sns.rx_ind;
 	sqerr = g_sns.qmi_err_cnt;
+	for (unsigned i = 0u; i < RW_SENSOR_COUNT; i++) {
+		if (g_sns.slots[i].discovered && g_sns.slots[i].attr_done) {
+			attrs_ready++;
+		}
+	}
+	if (!g_sns.stage1_summary_logged &&
+	    ((found_total >= RW_SENSOR_COUNT && attrs_ready >= RW_SENSOR_COUNT) || is_final)) {
+		g_sns.stage1_summary_logged = true;
+		log_hdr = true;
+	}
 	lck_mtx_unlock(&sensors_lock);
-	sensors_say("sensors: Stage 1 RO discovery done (svc 400@%u:%u, registry=%u, found=%u/5, tx=%u resp=%u ind=%u err=%u)\n",
-	    snode, sport, sreg ? 1u : 0u, found_total, stx, sresp, sind, sqerr);
+	if (log_hdr) {
+		sensors_say("sensors: Stage 1 RO discovery done (svc 400@%u:%u, registry=%u, found=%u/5, tx=%u resp=%u ind=%u err=%u)\n",
+		    snode, sport, sreg ? 1u : 0u, found_total, stx, sresp, sind, sqerr);
+	}
 	for (unsigned i = 0; i < RW_SENSOR_COUNT; i++) {
 		struct rw_sensor_slot sl;
 		uint8_t bit = (uint8_t)(1u << i);
@@ -6850,9 +7211,9 @@ sensors_log_stage1_summary(unsigned found_total)
 
 		lck_mtx_lock(&sensors_lock);
 		sl = g_sns.slots[i];
-		if (sl.discovered &&
-		    ((g_sns.logged_suid_mask & bit) == 0u ||
-		     (sl.attr_done && (g_sns.logged_attr_mask & bit) == 0u))) {
+		if (sl.discovered && (sl.attr_done || is_final) &&
+		    (g_sns.logged_attr_mask & bit) == 0u &&
+		    ((g_sns.logged_suid_mask & bit) == 0u || sl.attr_done)) {
 			g_sns.logged_suid_mask |= bit;
 			if (sl.attr_done) {
 				g_sns.logged_attr_mask |= bit;
@@ -6928,26 +7289,29 @@ sensors_run_stage1(bool reg_updates, bool force_log)
 	reg_after = g_sns.registry_found;
 	lck_mtx_unlock(&sensors_lock);
 	if (force_log || reg_after != reg_before || found_total != found_before) {
-		sensors_log_stage1_summary(found_total);
+		sensors_log_stage1_summary(found_total, false);
 	}
 }
 
 /* ---- Stage 2 subscription control (subscribe / unsubscribe) ---- */
 
 static void
-sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz)
+sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz, uint32_t batch_period_us)
 {
 	uint8_t pb[RW_SSC_MAX_REQ_PB];
 	struct rw_ssc_suid uid;
 	struct rw_ssc_attr_info attr;
-	bool disc;
+	bool disc, rsmp_unsup;
+	bool use_rsmp = false;
 	int len = -1;
 	uint32_t rate_mhz = 0u;
+	uint32_t flush_us = (batch_period_us > 0u) ? (batch_period_us * 2u) : 0u;
 
 	lck_mtx_lock(&sensors_lock);
 	disc = g_sns.slots[kind].discovered;
 	uid = g_sns.slots[kind].suid;
 	attr = g_sns.slots[kind].attr;
+	rsmp_unsup = g_sns.accel_resampler_unsupported;
 	lck_mtx_unlock(&sensors_lock);
 
 	if (!disc) {
@@ -6955,14 +7319,20 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz)
 	}
 	if (kind == RW_SENSOR_ACCEL) {
 		rate_mhz = rw_ssc_pick_accel_high_rate_milli_hz(&attr, target_hz);
-		len = rw_ssc_pb_encode_enable_continuous(uid, rate_mhz, pb, sizeof(pb));
+		use_rsmp = !rsmp_unsup && rw_ssc_accel_needs_resampler(&attr, rate_mhz);
+		len = rw_ssc_pb_encode_enable_continuous_ex(uid, rate_mhz,
+		    batch_period_us, flush_us, use_rsmp, RW_SSC_RESAMPLER_RATE_FIXED, true,
+		    pb, sizeof(pb));
 	} else if (kind == RW_SENSOR_ALS) {
 		if (!attr.has_stream_type || attr.stream_type == RW_SSC_STREAM_ON_CHANGE) {
-			len = rw_ssc_pb_encode_enable_onchange(uid, pb, sizeof(pb));
+			len = rw_ssc_pb_encode_enable_onchange_ex(uid, batch_period_us, flush_us,
+			    pb, sizeof(pb));
 		} else {
 			/* Continuous ALS fallback: strictly lowest rate <= 1 Hz (zero idle QMI spam) */
 			rate_mhz = rw_ssc_pick_low_power_rate_milli_hz(&attr, 1000u, 1000u);
-			len = rw_ssc_pb_encode_enable_continuous(uid, rate_mhz, pb, sizeof(pb));
+			len = rw_ssc_pb_encode_enable_continuous_ex(uid, rate_mhz,
+			    batch_period_us, flush_us, false, RW_SSC_RESAMPLER_RATE_FIXED, false,
+			    pb, sizeof(pb));
 		}
 	} else if (kind == RW_SENSOR_MAG) {
 		rate_mhz = rw_ssc_pick_mag_rate_milli_hz(&attr, target_hz ? target_hz : 10u);
@@ -6978,18 +7348,39 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz)
 			len = rw_ssc_pb_encode_enable_continuous(uid, rate_mhz, pb, sizeof(pb));
 		}
 	}
-	if (len > 0 && sensors_send_pb(pb, len)) {
+	if (len > 0 && sensors_send_pb_ex(pb, len, (kind == RW_SENSOR_ACCEL && use_rsmp))) {
 		uint32_t sub_bit = (kind == RW_SENSOR_ACCEL) ? RW_SENSOR_EN_ACCEL :
 		    (kind == RW_SENSOR_MAG) ? RW_SENSOR_EN_MAG :
 		    (kind == RW_SENSOR_ALS) ? RW_SENSOR_EN_ALS :
 		    (kind == RW_SENSOR_PROX) ? RW_SENSOR_EN_PROX : 0u;
+		bool first_accel_log = false;
 		lck_mtx_lock(&sensors_lock);
 		bool was_sub = g_sns.slots[kind].subscribed;
 		g_sns.slots[kind].subscribed = true;
 		g_sns.slots[kind].active_rate_mhz = rate_mhz;
+		g_sns.slots[kind].active_batch_us = batch_period_us;
 		g_sns.active_sub_mask |= sub_bit;
 		if (kind == RW_SENSOR_ACCEL) {
-			g_sns.applied_accel_hz = target_hz;
+			if (use_rsmp && g_sns.accel_resampler_unsupported) {
+				/* Fast ADSP RESP already rejected resampler during TX; trigger immediate fallback */
+				g_sns.applied_accel_hz = 0u;
+				g_sns.applied_accel_rsmp = false;
+			} else {
+				g_sns.applied_accel_hz = target_hz;
+				g_sns.applied_accel_batch_us = batch_period_us;
+				g_sns.applied_accel_rsmp = use_rsmp;
+			}
+			if (use_rsmp && !g_sns.accel_resampler_unsupported) {
+				g_sns.accel_rsmp_sub_ms = sensors_now_ms();
+				g_sns.accel_rsmp_sub_samples = g_sns.slots[RW_SENSOR_ACCEL].samples;
+			} else {
+				g_sns.accel_rsmp_pending_txn = 0u;
+				g_sns.slots[RW_SENSOR_ACCEL].resampled_rate_mhz = 0u;
+			}
+			if ((g_sns.subscribed_logged_mask & 1u) == 0u) {
+				g_sns.subscribed_logged_mask |= 1u;
+				first_accel_log = true;
+			}
 		} else if (kind == RW_SENSOR_MAG) {
 			if (!was_sub) {
 				g_sns.mag_fresh_seq = g_sns.mag_seq;
@@ -7002,8 +7393,10 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz)
 			g_sns.gyro_applied_hz = target_hz ? target_hz : RW_SENSOR_GYRO_HZ_DEFAULT;
 		}
 		lck_mtx_unlock(&sensors_lock);
-		sensors_say("sensors: subscribed %s (%s, %u mHz)\n", kSensorTypes[kind],
-		    rate_mhz ? "continuous" : "on-change", rate_mhz);
+		if (first_accel_log) {
+			sensors_say("sensors: subscribed accel (continuous, %u mHz, rsmp=%u, bp=%ums)\n",
+			    rate_mhz, use_rsmp ? 1u : 0u, batch_period_us / 1000u);
+		}
 	}
 }
 
@@ -7033,9 +7426,13 @@ sensors_unsubscribe_slot(enum rw_sensor_kind kind, const char *reason)
 	lck_mtx_lock(&sensors_lock);
 	g_sns.slots[kind].subscribed = false;
 	g_sns.slots[kind].active_rate_mhz = 0u;
+	g_sns.slots[kind].active_batch_us = 0u;
 	g_sns.active_sub_mask &= ~sub_bit;
 	if (kind == RW_SENSOR_ACCEL) {
 		g_sns.applied_accel_hz = 0u;
+		g_sns.applied_accel_batch_us = 0u;
+		g_sns.applied_accel_rsmp = false;
+		g_sns.accel_rsmp_pending_txn = 0u;
 	} else if (kind == RW_SENSOR_MAG) {
 		g_sns.mag_applied_hz = 0u;
 	} else if (kind == RW_SENSOR_GYRO) {
@@ -7048,7 +7445,9 @@ sensors_unsubscribe_slot(enum rw_sensor_kind kind, const char *reason)
 		g_sns.prox_acc = 0;
 	}
 	lck_mtx_unlock(&sensors_lock);
-	sensors_say("sensors: unsubscribed %s (%s)\n", kSensorTypes[kind], reason);
+	if (reason != NULL && (strcmp(reason, "shutdown") == 0 || strcmp(reason, "stale-watchdog") == 0)) {
+		sensors_say("sensors: unsubscribed %s (%s)\n", kSensorTypes[kind], reason);
+	}
 }
 
 /* ---- /dev/redwood-sensors character device ---- */
@@ -8073,6 +8472,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 	}
 
 	uint64_t probe_deadline = sensors_now_ms() + 60000ULL;
+	uint64_t summary_fallback_deadline = sensors_now_ms() + 10000ULL;
 	uint64_t last_probe_ms = sensors_now_ms();
 	sensors_run_stage1(true, true);
 
@@ -8081,8 +8481,10 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		bool dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
 		uint32_t live_dbv = 0u;
 		uint32_t en, active, want, target_hz, applied_hz;
+		uint32_t want_accel_batch_us = 0u, applied_accel_batch_us = 0u, want_als_batch_us = 0u;
 		uint32_t mag_hz = 0u, mag_applied_hz = 0u;
 		bool gyro_sub = false, want_gyro = false, gyro_stale = false, mag_stale = false, prox_stale = false;
+		bool stage1_summary_due = false;
 		uint32_t gyro_hz = RW_SENSOR_GYRO_HZ_DEFAULT, gyro_applied_hz = 0u;
 		bool do_bl = false, need_attr = false, reg_ok = false, need_mseq_sync = false;
 		uint32_t bl_mn = 0u, bl_mseq = 0u;
@@ -8159,9 +8561,13 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		en = g_sns.enable_mask;
 		active = g_sns.active_sub_mask;
 		applied_hz = g_sns.applied_accel_hz;
+		applied_accel_batch_us = g_sns.applied_accel_batch_us;
 		svc_ok = g_sns.svc_online;
 		reg_ok = g_sns.registry_found;
 		need_attr = !dark && (g_sns.need_attr_probe || sensors_missing_attr_mask_locked() != 0u);
+		if (!g_sns.stage1_summary_logged && sensors_now_ms() >= summary_fallback_deadline) {
+			stage1_summary_due = true;
+		}
 		if (!dark && (en & RW_SENSOR_EN_AUTO_BL) != 0u &&
 		    (g_sns.bl_sync_manual_seq || !g_sns.bl_manual_seq_valid)) {
 			need_mseq_sync = true;
@@ -8188,9 +8594,22 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 				g_sns.prox_wake_dark = false;
 				prox_stale = true;
 			}
+			/* Fail-safe watchdog: if inline resampler delivers 0 samples within 2.5 s, fall back cleanly */
+			if (!dark && g_sns.applied_accel_rsmp && !g_sns.accel_resampler_unsupported &&
+			    (active & RW_SENSOR_EN_ACCEL) != 0u &&
+			    now_ms_w > g_sns.accel_rsmp_sub_ms + 2500ULL &&
+			    g_sns.slots[RW_SENSOR_ACCEL].samples == g_sns.accel_rsmp_sub_samples) {
+				g_sns.accel_resampler_unsupported = true;
+				g_sns.accel_rsmp_fallback_cnt++;
+				g_sns.applied_accel_hz = 0u;
+				applied_hz = 0u;
+			}
 		}
 		target_hz = rw_sensors_effective_accel_hz(g_sns.accel_hz, g_sns.accel_client_refs,
 		    g_sns.accel_target_hz);
+		want_accel_batch_us = rw_sensors_pick_batch_period_us(RW_SENSOR_ACCEL, target_hz,
+		    en, g_sns.accel_client_refs);
+		want_als_batch_us = rw_sensors_pick_batch_period_us(RW_SENSOR_ALS, 0u, en, 0u);
 		mag_hz = rw_sensors_effective_mag_hz((en & RW_SENSOR_EN_MAG) != 0u, g_sns.mag_client_refs,
 		    g_sns.mag_target_hz);
 		mag_applied_hz = g_sns.mag_applied_hz;
@@ -8286,7 +8705,9 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		/* Async SUID_EVENT arrived via register_updates=true -> fetch attributes now */
 		if (need_attr && svc_ok) {
 			found = sensors_fetch_missing_attrs();
-			sensors_log_stage1_summary(found);
+			sensors_log_stage1_summary(found, false);
+		} else if (stage1_summary_due) {
+			sensors_log_stage1_summary(found, true);
 		}
 
 		/* Gentle background re-probe (2 s cadence up to 60 s, or on-demand when en!=0 & found<3) */
@@ -8320,23 +8741,24 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			    dark ? "panel-off" : (gyro_stale ? "stale-watchdog" : "idle"));
 		}
 
-		/* Subscribe newly requested sensors (or reconfigure accel/mag/gyro rate) */
+		/* Subscribe newly requested sensors (or reconfigure accel/mag/gyro rate & batching) */
 		if ((want & RW_SENSOR_EN_ACCEL) != 0u &&
-		    ((active & RW_SENSOR_EN_ACCEL) == 0u || target_hz != applied_hz)) {
-			sensors_subscribe_slot(RW_SENSOR_ACCEL, target_hz);
+		    ((active & RW_SENSOR_EN_ACCEL) == 0u || target_hz != applied_hz ||
+		     want_accel_batch_us != applied_accel_batch_us)) {
+			sensors_subscribe_slot(RW_SENSOR_ACCEL, target_hz, want_accel_batch_us);
 		}
 		if ((want & RW_SENSOR_EN_ALS) != 0u && (active & RW_SENSOR_EN_ALS) == 0u) {
-			sensors_subscribe_slot(RW_SENSOR_ALS, 0u);
+			sensors_subscribe_slot(RW_SENSOR_ALS, 0u, want_als_batch_us);
 		}
 		if ((want & RW_SENSOR_EN_MAG) != 0u &&
 		    ((active & RW_SENSOR_EN_MAG) == 0u || mag_hz != mag_applied_hz)) {
-			sensors_subscribe_slot(RW_SENSOR_MAG, mag_hz ? mag_hz : 10u);
+			sensors_subscribe_slot(RW_SENSOR_MAG, mag_hz ? mag_hz : 10u, 0u);
 		}
 		if ((want & RW_SENSOR_EN_PROX) != 0u && (active & RW_SENSOR_EN_PROX) == 0u) {
-			sensors_subscribe_slot(RW_SENSOR_PROX, 0u);
+			sensors_subscribe_slot(RW_SENSOR_PROX, 0u, 0u);
 		}
 		if (want_gyro && (!gyro_sub || gyro_hz != gyro_applied_hz)) {
-			sensors_subscribe_slot(RW_SENSOR_GYRO, gyro_hz);
+			sensors_subscribe_slot(RW_SENSOR_GYRO, gyro_hz, 0u);
 		}
 
 		/* Opt-in ALS -> MiniAppleARMBacklight update (strictly yields full wake cycle on manual/CB write) */
@@ -8518,6 +8940,17 @@ sysctl_nx789j_sensor_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 			pos = buf_append(buf, sizeof(buf), pos, "qtsb=%u ",
 			    g_sns.qtsync.sleep_bridge_count);
 		}
+	}
+	if (g_sns.applied_accel_rsmp || g_sns.applied_accel_batch_us > 0u ||
+	    g_sns.slots[RW_SENSOR_ALS].active_batch_us > 0u || g_sns.accel_rsmp_fallback_cnt > 0u) {
+		uint32_t rmhz = g_sns.slots[RW_SENSOR_ACCEL].resampled_rate_mhz ?
+		    g_sns.slots[RW_SENSOR_ACCEL].resampled_rate_mhz :
+		    (g_sns.applied_accel_rsmp ? g_sns.slots[RW_SENSOR_ACCEL].active_rate_mhz : 0u);
+		pos = buf_append(buf, sizeof(buf), pos, "rsmp=(en=%u,mhz=%u,bp=%u/%u,fb=%u) ",
+		    g_sns.applied_accel_rsmp ? 1u : 0u, rmhz,
+		    g_sns.applied_accel_batch_us / 1000u,
+		    g_sns.slots[RW_SENSOR_ALS].active_batch_us / 1000u,
+		    g_sns.accel_rsmp_fallback_cnt);
 	}
 	lck_mtx_unlock(&sensors_lock);
 
