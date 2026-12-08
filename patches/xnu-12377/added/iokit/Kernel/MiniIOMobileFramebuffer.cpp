@@ -126,6 +126,8 @@ enum {
 
 static uint64_t gFBLogged[2];           /* selectors already reported */
 static uint8_t  gFBCalls[128];          /* how many calls of each selector were traced */
+static volatile uint32_t gFBOpenedCount;/* v58-w29: total UserClient opens (log 1st by default) */
+static volatile uint32_t gFBUnimplCount;/* v58-w29: total unimplemented selector calls */
 
 /*
  * The display user space is told about. The system carries the identity of the iPhone X
@@ -150,8 +152,8 @@ static TUNABLE(uint32_t, gFBHeight, "fbheight", kFBDefaultHeight);
 #define kFBPointsHigh           812
 #define kFBDefaultScale         3
 static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
-/* Boot-arg fbtrace=N: log the first N calls of every selector (default 3). */
-static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
+/* Boot-arg fbtrace=N: log the first N calls of every selector & verbose diagnostics (v58-w29 default 0). */
+static TUNABLE(uint32_t, gFBTrace, "fbtrace", 0);
 
 /*
  * A recording of the screen, for a machine one cannot look at while it runs (the phone is
@@ -290,6 +292,65 @@ fb_resolve_refresh_hz(bool has_arg, uint32_t arg_val, uint32_t default_hz, bool 
 	return is_nx789j ? 120u : default_hz;
 }
 /* ---- End pure v58-w7 NX789J FB cmdline-diet default helpers ---------------------------------- */
+
+/* ---- Pure v58-w29 FB serial noise budget helpers (host-testable, FP_ARITH=0) ----------------- */
+/*
+ * Wave-29 COM6 serial noise compression for MiniIOMobileFramebuffer (104 -> ~10 lines on cold boot):
+ *   - Default gFBTrace=0 silences per-selector call traces (47 lines), benign unimplemented iOS 26
+ *     selector probes (16 lines), repeat client open / notification port lines (11 lines), redundant
+ *     first-8 swap / CPU-copy / layer-change traces (13 lines), and verbose 5 s raw swap-header dumps
+ *     (6 lines), while 100% preserving display geometry, scanout confirmation, zero-copy flip stats,
+ *     5 s FPS/latency/jitter/active-touch/gesture-active histograms, and every error/warning print.
+ *   - Passing existing boot-arg fbtrace=3 restores full legacy bring-up verbosity (0 new boot-args).
+ */
+static inline bool
+fb_log_selector_call_w29(uint32_t selector, uint8_t calls_so_far, uint32_t fbtrace)
+{
+	return selector < 128u && calls_so_far < fbtrace;
+}
+
+static inline bool
+fb_log_unimpl_selector_w29(uint32_t selector, bool already_logged, uint32_t fbtrace)
+{
+	return fbtrace != 0u && selector < 128u && !already_logged;
+}
+
+static inline bool
+fb_log_client_open_w29(uint32_t open_idx, uint32_t fbtrace)
+{
+	return fbtrace != 0u || open_idx == 0u;
+}
+
+static inline bool
+fb_log_notify_port_w29(uint32_t fbtrace)
+{
+	return fbtrace != 0u;
+}
+
+static inline bool
+fb_log_swap_detail_w29(uint32_t swaps_shown, uint32_t fbtrace)
+{
+	return swaps_shown < (fbtrace != 0u ? 8u : 1u);
+}
+
+static inline bool
+fb_log_cpu_copy_w29(uint32_t copy_idx, uint32_t fbtrace)
+{
+	return copy_idx < (fbtrace != 0u ? 4u : 1u);
+}
+
+static inline bool
+fb_log_layer_change_w29(uint32_t prev_layers, uint32_t new_layers, uint32_t fbtrace)
+{
+	return prev_layers != new_layers && (fbtrace != 0u || prev_layers == 0u);
+}
+
+static inline bool
+fb_log_verbose_5s_detail_w29(uint32_t fbtrace)
+{
+	return fbtrace != 0u;
+}
+/* ---- End pure v58-w29 FB serial noise budget helpers ----------------------------------------- */
 
 static uint32_t gResolvedRefreshHz = 0;
 
@@ -2021,7 +2082,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	fLastFrame = began;
 	uint32_t swapID = swapWord(swap, SWAP_ID);
-	report = fSwapsShown < 8;
+	report = fb_log_swap_detail_w29(fSwapsShown, gFBTrace);
 	if (report) {
 		IOLog("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
 		    swapID, fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
@@ -2070,7 +2131,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		scanned = (scanRes > 0);
 	}
 	if (fScan && !scanned) {
-		if (fScanCopied++ < 4) {
+		if (fb_log_cpu_copy_w29(fScanCopied++, gFBTrace)) {
 			IOLog("MiniIOMobileFramebuffer: swap %u is copied by the CPU (surfaces %u %u %u %u)\n", swapID,
 			    swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
 			    swapWord(swap, SWAP_SURFACE(3)));
@@ -2099,9 +2160,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    micros(drawn));
 	}
 	if (layers != fLayersShown) {
-		IOLog("MiniIOMobileFramebuffer: swap #%u: surfaces in layers 0x%x now (0x%x before): %u %u %u %u\n", fSwapsShown, layers,
-		    fLayersShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
-		    swapWord(swap, SWAP_SURFACE(3)));
+		if (fb_log_layer_change_w29(fLayersShown, layers, gFBTrace)) {
+			IOLog("MiniIOMobileFramebuffer: swap #%u: surfaces in layers 0x%x now (0x%x before): %u %u %u %u\n", fSwapsShown, layers,
+			    fLayersShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
+			    swapWord(swap, SWAP_SURFACE(3)));
+		}
 		fLayersShown = layers;
 	}
 
@@ -2125,21 +2188,20 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate);
-		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
-		    fStatStale, fStatStaleShown);
-		if (surfaces[0] != NULL) {
-			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
-			    surfaces[0]->sid, surfaces[0]->drawn);
+		if (fb_log_verbose_5s_detail_w29(gFBTrace)) {
+			IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
+			    fStatStale, fStatStaleShown);
+			if (surfaces[0] != NULL) {
+				IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
+				    surfaces[0]->sid, surfaces[0]->drawn);
+			}
 		}
 		fStatSwapsLate = fStatStale = fStatStaleShown = 0;
 		/*
-		 * The last swap as it came, every five seconds rather than for the first eight: the
-		 * first ones are lost from a long run's log, and with CoreAnimation's GPU renderer the
-		 * panel stayed on the loader's picture through hundreds of swaps that each cost 0 us
-		 * here -- swaps with no surface in them, or with one not found. The words of the header
-		 * that are not zero, offset:value, for what the window server put where.
+		 * The last swap as it came, every five seconds rather than for the first eight: gated behind
+		 * fbtrace=1+ in v58-w29 so routine COM6 logs keep only FPS/latency/jitter histograms.
 		 */
-		{
+		if (fb_log_verbose_5s_detail_w29(gFBTrace)) {
 			char words[400];
 			unsigned at = 0;
 
@@ -2500,9 +2562,12 @@ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void * securityID
 	}
 	fTask = owningTask;
 	{
-		char procname[32] = "?";
-		proc_selfname(procname, sizeof(procname));
-		IOLog("MiniIOMobileFramebuffer: opened by %s[%d], type %u\n", procname, proc_selfpid(), (unsigned) type);
+		uint32_t open_idx = __atomic_fetch_add(&gFBOpenedCount, 1u, __ATOMIC_RELAXED);
+		if (fb_log_client_open_w29(open_idx, gFBTrace)) {
+			char procname[32] = "?";
+			proc_selfname(procname, sizeof(procname));
+			IOLog("MiniIOMobileFramebuffer: opened by %s[%d], type %u\n", procname, proc_selfpid(), (unsigned) type);
+		}
 	}
 	return true;
 }
@@ -2568,7 +2633,9 @@ IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32
 {
 	mach_port_t old;
 
-	IOLog("MiniIOMobileFramebuffer: notification port for type %u\n", (unsigned) type);
+	if (fb_log_notify_port_w29(gFBTrace)) {
+		IOLog("MiniIOMobileFramebuffer: notification port for type %u\n", (unsigned) type);
+	}
 	if (type >= kFBNotifyTypes) {
 		return kIOReturnBadArgument;
 	}
@@ -2690,7 +2757,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	uint64_t * out = args->scalarOutput;
 	MiniIOSurface * s;
 
-	if (selector < 128 && gFBCalls[selector] < gFBTrace) {
+	if (fb_log_selector_call_w29(selector, selector < 128u ? gFBCalls[selector] : 255u, gFBTrace)) {
 		char procname[32] = "?";
 
 		gFBCalls[selector]++;
@@ -2856,12 +2923,16 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		break;
 	}
 
-	if (selector < 128 && !(gFBLogged[selector / 64] & (1ULL << (selector % 64)))) {
+	(void) __atomic_add_fetch(&gFBUnimplCount, 1u, __ATOMIC_RELAXED);
+	if (selector < 128) {
+		bool already = (gFBLogged[selector / 64] & (1ULL << (selector % 64))) != 0ULL;
 		gFBLogged[selector / 64] |= 1ULL << (selector % 64);
-		IOLog("MiniIOMobileFramebuffer: selector %u not implemented (scalars %u in [0x%llx 0x%llx 0x%llx], %u out; "
-		    "structure %u in, %u out)\n", selector, args->scalarInputCount, args->scalarInputCount > 0 ? in[0] : 0,
-		    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, args->scalarOutputCount,
-		    args->structureInputSize, args->structureOutputSize);
+		if (fb_log_unimpl_selector_w29(selector, already, gFBTrace)) {
+			IOLog("MiniIOMobileFramebuffer: selector %u not implemented (scalars %u in [0x%llx 0x%llx 0x%llx], %u out; "
+			    "structure %u in, %u out)\n", selector, args->scalarInputCount, args->scalarInputCount > 0 ? in[0] : 0,
+			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, args->scalarOutputCount,
+			    args->structureInputSize, args->structureOutputSize);
+		}
 	}
 	/* a request that only sets something is accepted; one that wants an answer gets zeros */
 	if (args->scalarOutputCount != 0) {

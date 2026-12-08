@@ -328,12 +328,59 @@ hakios_w23_should_guard_prime_lowpri_hint(int hint_cpu, uint64_t idle_map, uint6
 }
 /* W23_PRIME_GUARD_PURE_END */
 
+/* W29_BOOT_BOOST_PURE_START */
+/*
+ * Wave-29 unattended cold-boot Prime scheduler boost (host-testable, lock-free, FP_ARITH=0):
+ *   - Real v58-wave18..21 silicon showed unattended cold boot (redwood_touch_last == 0) triggering
+ *     hakios_quiet_bright_pure() == true during T+0..10 s, starving Oryon Prime CPUs 5/6 at 31-34%
+ *     while Perf CPUs 0..2 ran 55-62% busy launching init/rc/launchd/SpringBoard/backboardd/hotd.
+ *   - While boot_boost is armed (!panel_dark, cleared by dcpu governor once boot settles or <=30 s,
+ *     with an autonomous 35 s monotonic self-expiry fallback if dadacpu=0), high-priority boot
+ *     threads (pri >= 37) get immediate Wave-3/5/6 Prime placement; panel_dark==true and post-boot
+ *     quiet bright reading stay 100% untouched.
+ */
+#define HAKIOS_BOOT_BOOST_FALLBACK_NS_W29   35000000000ULL  /* 35 s autonomous safety self-expiry */
+
+static inline bool
+hakios_boot_boost_active_pure_w29(uint32_t boost_flag, uint64_t now, uint64_t deadline)
+{
+	if (boost_flag == 0u) {
+		return false;
+	}
+	return (deadline == 0ULL) || (now < deadline);
+}
+/* W29_BOOT_BOOST_PURE_END */
+
 extern uint64_t redwood_touch_last;     /* bsd/dev/redwood_input.c: mach time of the latest touch report */
 static uint64_t hakios_touch_window_ticks;
 static uint64_t hakios_sched_quiet_keep;        /* v54: Perf->Prime overrides declined on a quiet lit screen */
 static uint64_t hakios_sched_quiet_perf;        /* v54: idle searches answered Perf-first on a quiet lit screen */
 static uint32_t hakios_sched_quiet_light;       /* v56: governor-confirmed sustained quiet bright light load */
 static uint64_t hakios_sched_prime_guard;       /* v58-w23: low-pri Prime hints blocked while dark/quiet_light */
+static uint32_t hakios_sched_boot_boost = 1u;   /* v58-w29: active during cold boot until settled/dark/35s */
+static uint64_t hakios_boot_boost_deadline;
+
+static inline bool
+hakios_boot_boost_active_now_w29(void)
+{
+	if (os_atomic_load(&hakios_sched_boot_boost, relaxed) == 0u) {
+		return false;
+	}
+	uint64_t now = mach_absolute_time();
+	uint64_t dl = os_atomic_load(&hakios_boot_boost_deadline, acquire);
+	if (dl == 0ULL) {
+		uint64_t span = 0ULL;
+		nanoseconds_to_absolutetime(HAKIOS_BOOT_BOOST_FALLBACK_NS_W29, &span);
+		uint64_t cand = (now > UINT64_MAX - span) ? UINT64_MAX : (now + span);
+		(void)os_atomic_cmpxchg(&hakios_boot_boost_deadline, 0ULL, cand, acq_rel);
+		dl = os_atomic_load(&hakios_boot_boost_deadline, acquire);
+	}
+	if (!hakios_boot_boost_active_pure_w29(1u, now, dl)) {
+		os_atomic_store(&hakios_sched_boot_boost, 0u, release);
+		return false;
+	}
+	return true;
+}
 
 static inline bool
 hakios_touch_active_now(void)
@@ -424,6 +471,9 @@ hakios_cpu_idle_set_panel_dark(bool dark)
 	if (os_atomic_load(&hakios_sched_panel_dark, relaxed) != val) {
 		os_atomic_store(&hakios_sched_panel_dark, val, release);
 	}
+	if (dark && os_atomic_load(&hakios_sched_boot_boost, relaxed) != 0u) {
+		os_atomic_store(&hakios_sched_boot_boost, 0u, release);
+	}
 }
 
 bool hakios_cpu_idle_panel_dark_get(void);
@@ -450,6 +500,23 @@ hakios_cpu_idle_quiet_light_get(void)
 	return os_atomic_load(&hakios_sched_quiet_light, relaxed) != 0u;
 }
 
+void hakios_cpu_idle_set_boot_boost(bool active);
+void
+hakios_cpu_idle_set_boot_boost(bool active)
+{
+	uint32_t val = active ? 1u : 0u;
+	if (os_atomic_load(&hakios_sched_boot_boost, relaxed) != val) {
+		os_atomic_store(&hakios_sched_boot_boost, val, release);
+	}
+}
+
+bool hakios_cpu_idle_boot_boost_get(void);
+bool
+hakios_cpu_idle_boot_boost_get(void)
+{
+	return os_atomic_load(&hakios_sched_boot_boost, relaxed) != 0u;
+}
+
 bool hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri);
 bool
 hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri)
@@ -458,6 +525,9 @@ hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri)
 	bool dark = os_atomic_load(&hakios_sched_panel_dark, relaxed) != 0u;
 	uint64_t pmask = hakios_prime_cpu_mask();
 	bool touch = (mode == 1 && !dark) ? hakios_touch_active_now() : false;
+	if (mode == 1 && !dark && !touch && hakios_boot_boost_active_now_w29()) {
+		touch = true;
+	}
 	bool qlight = (mode == 1 && !dark && !touch) &&
 	    (os_atomic_load(&hakios_sched_quiet_light, relaxed) != 0u);
 	bool ov = hakios_should_override_idle_hint_v54(hint_cpu, idle_map, pmask, pri, mode, dark, touch);
@@ -486,6 +556,9 @@ hakios_pick_idle_cpu(uint64_t idle_map, int pri, int *rr_cursor)
 	bool dark = os_atomic_load(&hakios_sched_panel_dark, relaxed) != 0u;
 	uint64_t pmask = hakios_prime_cpu_mask();
 	bool touch = (mode == 1 && !dark) ? hakios_touch_active_now() : false;
+	if (mode == 1 && !dark && !touch && hakios_boot_boost_active_now_w29()) {
+		touch = true;
+	}
 	bool qlight = (mode == 1 && !dark && !touch) &&
 	    (os_atomic_load(&hakios_sched_quiet_light, relaxed) != 0u);
 	int chosen = hakios_pick_idle_cpu_v54(idle_map, pmask, pri, mode, rr_cursor, dark, touch);

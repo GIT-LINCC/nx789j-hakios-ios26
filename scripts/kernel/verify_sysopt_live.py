@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from datetime import datetime
 import hashlib
 import html
 import io
@@ -1306,6 +1307,42 @@ def verify_serial_log(
         "(<=1 cold-boot ENOENT(2) under NO_SWAP allowed; 0 runtime retries)",
     )
 
+    # Wave 29: cold-boot thermal envelope, MiniIOMobileFramebuffer serial noise & launchd->hotd timeline audit
+    iomfb_lines = sum(1 for ln in lines if "MiniIOMobileFramebuffer:" in ln)
+    iomfb_selector_spam = sum(
+        1 for ln in lines if re.search(r"MiniIOMobileFramebuffer:.*selector\s+\d+", ln)
+    )
+    dcpu_temp_re = re.compile(r"dcpu:\s*governor:.*hottest\s+(-?\d+(?:\.\d+)?)\s*C")
+    dcpu_temps = [float(m.group(1)) for ln in lines if (m := dcpu_temp_re.search(ln)) is not None]
+    dcpu_peak_temp_c = max(dcpu_temps) if dcpu_temps else None
+    if dcpu_peak_temp_c is not None:
+        add_check(
+            "serial_cold_boot_peak_temp",
+            dcpu_peak_temp_c < 85.0,
+            f"dcpu_peak_temp_c={dcpu_peak_temp_c:.1f} C (must be <85.0 C; W25/W29 target <78.0 C)",
+        )
+    ts_re = re.compile(r"com\.apple\.xpc\.launchd\|(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{1,6})")
+    launchd_t0 = None
+    hotd_attached_t = None
+    last_ts = None
+    for ln in lines:
+        tm = ts_re.search(ln)
+        if tm is not None:
+            try:
+                cur_dt = datetime.strptime(tm.group(1), "%Y-%m-%d %H:%M:%S.%f")
+                last_ts = cur_dt
+                if launchd_t0 is None and "hello, launchd" in ln:
+                    launchd_t0 = cur_dt
+            except ValueError:
+                pass
+        if hotd_attached_t is None and "hotd: attached /dev/redwood-usb" in ln and last_ts is not None:
+            hotd_attached_t = last_ts
+    launchd_to_hotd_s = (
+        round((hotd_attached_t - launchd_t0).total_seconds(), 2)
+        if (launchd_t0 is not None and hotd_attached_t is not None and hotd_attached_t >= launchd_t0)
+        else None
+    )
+
     failed = [c for c in checks if not c["ok"]]
     passed_cnt = len(checks) - len(failed)
     out_serial: dict[str, Any] = {
@@ -1330,6 +1367,12 @@ def verify_serial_log(
             "open_fails": len(swap_open_errnos),
             "errnos": swap_open_errnos,
             "low_swap_lines": len(swap_low_hits),
+        },
+        "cold_boot_audit": {
+            "iomfb_lines": iomfb_lines,
+            "iomfb_selector_spam": iomfb_selector_spam,
+            "dcpu_peak_temp_c": dcpu_peak_temp_c,
+            "launchd_to_hotd_s": launchd_to_hotd_s,
         },
     }
     if ufs_var_info:
@@ -2187,6 +2230,21 @@ def build_serial_offline_fixtures() -> dict[str, tuple[str, bool, str | None]]:
         + "Failed to open swap file 5\nlow swap: failed to create swapfile\n",
         False,
         "serial_swap_init_no_retry_storm",
+    )
+    out["serial_v58w29_quiet_fb_boot"] = (
+        HEALTHY_SERIAL_V58W14_LIVE
+        + "com.apple.xpc.launchd|2026-12-08 10:26:00.483076 <Notice>: hello, launchd UUID: test\n"
+        + "dcpu: governor: cpu 2745600 kHz (level 12/13, busiest 100%) prime 2841600 kHz (level 8/11, busiest 100%); GPU 342 MHz (cap 1100 MHz, busiest 10%); hottest 68.4 C (sensor 6), the GPU's 51 C (gavg 4% eff=1 ddr=0x2000)\n"
+        + "com.apple.xpc.launchd|2026-12-08 10:26:16.983076 <Notice>: steady\n"
+        + "hotd: attached /dev/redwood-usb\n",
+        True,
+        None,
+    )
+    out["serial_neg_w29_boot_overheat_85c"] = (
+        HEALTHY_SERIAL_V58W14_LIVE
+        + "dcpu: governor: cpu 3072000 kHz (level 13/13, busiest 100%) prime 3513600 kHz (level 11/11, busiest 100%); GPU 342 MHz (cap 1100 MHz, busiest 12%); hottest 85.3 C (sensor 104), the GPU's 58 C (gavg 6% eff=1 ddr=0x2000)\n",
+        False,
+        "serial_cold_boot_peak_temp",
     )
     return out
 

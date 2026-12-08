@@ -1004,16 +1004,20 @@ clocks(const char *when)
 extern uint32_t hakios_dada_gpu_speeds(uint32_t *mhz, uint32_t max);
 static void governor_thread(void *arg, wait_result_t w);
 
+static inline uint32_t dada_cpu_boot_delay_ms_w29(bool has_arg, uint32_t arg_ms, bool nx789j);
+static inline uint32_t dada_cpu_boot_init_max_khz_w29(bool has_arg, uint32_t arg_khz, uint32_t domain, bool nx789j);
+
 static void
 cpu_thread(void *arg, wait_result_t w __unused)
 {
 	uint32_t stage = (uint32_t)(uintptr_t)arg, out[64], n = 0, in[3], version;
-	uint32_t boot_delay_ms = 3000u, boot_log = 0u;
+	uint32_t boot_delay_arg = 3000u, boot_delay_ms = 3000u, boot_log = 0u;
+	bool nx789j = is_nx789j_board();
 	int r;
 
-	(void)PE_parse_boot_argn("dadacpu_delay", &boot_delay_ms, sizeof(boot_delay_ms));
-	if (boot_delay_ms > 30000u) {
-		boot_delay_ms = 30000u;
+	{
+		bool has_delay = PE_parse_boot_argn("dadacpu_delay", &boot_delay_arg, sizeof(boot_delay_arg));
+		boot_delay_ms = dada_cpu_boot_delay_ms_w29(has_delay, boot_delay_arg, nx789j);
 	}
 	(void)PE_parse_boot_argn("dadacpu_log", &boot_log, sizeof(boot_log));
 	if (boot_delay_ms > 0u) {
@@ -1088,12 +1092,15 @@ cpu_thread(void *arg, wait_result_t w __unused)
 		return;
 	}
 	{
-		uint32_t boot_max_khz = 2400000;
+		uint32_t boot_max_khz = 2400000u;
+		bool has_khz = PE_parse_boot_argn("dadacpu_khz", &boot_max_khz, sizeof(boot_max_khz));
 
-		PE_parse_boot_argn("dadacpu_khz", &boot_max_khz, sizeof(boot_max_khz));
-		for (uint32_t d = 0; boot_max_khz != 0 && d < domains; d++) {
-			while (dom[d].top_sustained > 0 && dom[d].khz[dom[d].top_sustained] > boot_max_khz) {
-				dom[d].top_sustained--;
+		for (uint32_t d = 0; d < domains; d++) {
+			uint32_t lim = dada_cpu_boot_init_max_khz_w29(has_khz, boot_max_khz, d, nx789j);
+			if (lim != 0u) {
+				while (dom[d].top_sustained > 0 && dom[d].khz[dom[d].top_sustained] > lim) {
+					dom[d].top_sustained--;
+				}
 			}
 		}
 	}
@@ -1138,10 +1145,10 @@ cpu_thread(void *arg, wait_result_t w __unused)
 		}
 	}
 	if (stage >= 3) {
-		/* Ensure GPU speed table is published before entering governor (when waking early at 3s). */
+		/* Ensure GPU speed table is published before entering governor (fast 50 ms poll, same 12 s cap). */
 		uint32_t probe_mhz[16];
-		for (unsigned wait_i = 0; wait_i < 60u && hakios_dada_gpu_speeds(probe_mhz, 16) == 0u; wait_i++) {
-			delay_for_interval(200, NSEC_PER_MSEC);
+		for (unsigned wait_i = 0; wait_i < 240u && hakios_dada_gpu_speeds(probe_mhz, 16) == 0u; wait_i++) {
+			delay_for_interval(50, NSEC_PER_MSEC);
 		}
 		governor_thread(NULL, THREAD_AWAKENED);         /* (this thread becomes the governor) */
 	}
@@ -2832,6 +2839,169 @@ dada_gov_log_span_ms_w28(bool gov_log, bool panel_dark, uint32_t emits, bool has
 }
 /* ---- End pure v58-w28 camera/wake responsiveness & smart governor log cadence helpers ---- */
 
+/* ---- Pure v58-w29 cold-boot headroom envelope, Prime boost & dark ACV hysteresis helpers (host-testable, FP_ARITH=0) ---- */
+#define DADA_BOOT_DELAY_NX789J_MS_W29       500u    /* NX789J early SCMI CPU/DDR bring-up (saves 2.5 s cold boot) */
+#define DADA_BOOT_DELAY_LEGACY_MS_W29       3000u   /* non-NX789J fallback delay */
+#define DADA_BOOT_COOL_DC_W29               660     /* <66.0 C cool cold boot -> headroom unlock (L12 / L8) */
+#define DADA_BOOT_WARM_DC_W29               710     /* 66.0..70.9 C warming -> mid step (L11 / L7) */
+#define DADA_BOOT_HOT_DC_W29                745     /* >=74.5 C approaching ceiling -> tight guard (L8 / L4) */
+#define DADA_BOOT_PERF_COOL_KHZ_W29         2745600u/* L12 Perf (+14.4% vs W25 flat 2.40 GHz while cool) */
+#define DADA_BOOT_PERF_MID_KHZ_W29          2572800u/* L11 Perf (+7.2% while warming) */
+#define DADA_BOOT_PRIME_COOL_KHZ_W29        2880000u/* L8 Prime (+16.5% vs W25 flat 2.48 GHz while cool) */
+#define DADA_BOOT_PRIME_MID_KHZ_W29         2688000u/* L7 Prime (+8.7% while warming) */
+#define DADA_STEADY_SOFT_L1_DC_W29          730     /* 73.0 C passive steady-state pre-throttle L1 (keeps <78 C) */
+#define DADA_STEADY_SOFT_L2_DC_W29          755     /* 75.5 C passive steady-state pre-throttle L2 */
+#define DADA_STEADY_SOFT_L3_DC_W29          780     /* 78.0 C passive steady-state pre-throttle L3 */
+#define DADA_BOOT_BOOST_MAX_S_W29           30u     /* max cold-boot scheduler Prime boost window (s) */
+#define DADA_BOOT_BOOST_MIN_SETTLE_S_W29    12u     /* earliest idle-settle cutoff (s) */
+#define DADA_BOOT_BOOST_QUIET_MS_W29        2000u   /* continuous low EMA to mark boot settled */
+#define DADA_BOOT_BOOST_MAX_TEMP_DC_W29     740     /* pause cold-boot boost above 74.0 C */
+#define DADA_DARK_GPU_SLUMBER_TICKS_W29     15u     /* 300 ms continuous dark gpu_busy==0 before ACV/SN4 drop */
+
+struct dada_cold_boot_boost_w29 {
+	uint32_t quiet_ms;
+	uint8_t  settled;
+};
+
+static inline uint32_t
+dada_cpu_boot_delay_ms_w29(bool has_arg, uint32_t arg_ms, bool nx789j)
+{
+	if (has_arg) {
+		return arg_ms > 30000u ? 30000u : arg_ms;
+	}
+	return nx789j ? DADA_BOOT_DELAY_NX789J_MS_W29 : DADA_BOOT_DELAY_LEGACY_MS_W29;
+}
+
+static inline uint32_t
+dada_cpu_boot_init_max_khz_w29(bool has_arg, uint32_t arg_khz, uint32_t domain, bool nx789j)
+{
+	if (has_arg) {
+		return arg_khz;
+	}
+	if (!nx789j) {
+		return 2400000u;
+	}
+	return (domain == 1u) ? DADA_BOOT_PRIME_COOL_KHZ_W29 : DADA_BOOT_PERF_COOL_KHZ_W29;
+}
+
+/*
+ * Wave-29 thermal-headroom-aware cold-boot & steady-state passive non-touch soft-cap:
+ *   - Real v58-wave20/21 silicon ran all 7 CPUs 75-86% saturated during cold boot at only 58-70 C
+ *     while Wave-25 unconditionally held Perf/Prime at 2.40/2.44 GHz for 45 s; unlocking 2.75/2.88 GHz
+ *     below 66 C and 2.57/2.69 GHz in 66..71 C recovers +14..17% boot throughput while stepping down
+ *     strictly above 71 C / 74.5 C to hold peak junction temperature well under 78 C.
+ *   - Steady-state (>=45 s) stays 100% transparent below 73 C and tightens passive non-touch caps at
+ *     73/75.5/78 C so post-boot spikes (v58-wave19 80.6 C at T+100s) stay cleanly below 78 C.
+ */
+static inline uint32_t
+dada_cpu_thermal_soft_cap_lvl_w29(int eff_mode, int profile, uint32_t domain, bool panel_dark,
+    uint32_t touch_stage, uint32_t uptime_s, int32_t soc_temp_dc, int32_t dom_temp_dc,
+    int fan_duty, uint32_t want_lvl, uint32_t knee_lvl, uint32_t max_lvl, const uint32_t *khz)
+{
+	if (eff_mode <= 0 || profile == 2 || panel_dark || touch_stage != 0u ||
+	    fan_duty >= 40 || khz == NULL || max_lvl == 0u || domain > 1u) {
+		return want_lvl;
+	}
+	if (want_lvl > max_lvl) {
+		want_lvl = max_lvl;
+	}
+	int32_t eff_dc = -2730;
+	if (soc_temp_dc > -2000 && soc_temp_dc < 1500) {
+		eff_dc = soc_temp_dc;
+	}
+	if (dom_temp_dc > -2000 && dom_temp_dc < 1500 && dom_temp_dc > eff_dc) {
+		eff_dc = dom_temp_dc;
+	}
+	bool valid_temp = (eff_dc > -2000 && eff_dc < 1500);
+	uint32_t soft_khz = 0u;
+	uint32_t floor_lvl = knee_lvl;
+
+	if (uptime_s < DADA_BOOT_THERM_WINDOW_S_W25) {
+		if (!valid_temp || eff_dc < DADA_BOOT_COOL_DC_W29) {
+			soft_khz = (domain == 0u) ? DADA_BOOT_PERF_COOL_KHZ_W29 : DADA_BOOT_PRIME_COOL_KHZ_W29;
+		} else if (eff_dc < DADA_BOOT_WARM_DC_W29) {
+			soft_khz = (domain == 0u) ? DADA_BOOT_PERF_MID_KHZ_W29 : DADA_BOOT_PRIME_MID_KHZ_W29;
+		} else if (eff_dc < DADA_BOOT_HOT_DC_W29) {
+			soft_khz = (domain == 0u) ? DADA_BOOT_PERF_WARM_KHZ_W25 : DADA_BOOT_PRIME_WARM_KHZ_W25;
+		} else {
+			soft_khz = (domain == 0u) ? DADA_BOOT_PERF_HOT_KHZ_W25 : DADA_BOOT_PRIME_HOT_KHZ_W25;
+			if (domain == 1u && floor_lvl > 4u) {
+				floor_lvl = 4u;
+			}
+		}
+	} else if (valid_temp && eff_dc >= DADA_STEADY_SOFT_L1_DC_W29) {
+		if (eff_dc >= DADA_STEADY_SOFT_L3_DC_W29) {
+			return dada_cpu_thermal_soft_cap_lvl_w25(eff_mode, profile, domain, panel_dark,
+			    touch_stage, uptime_s, DADA_STEADY_SOFT_L3_DC_W25, DADA_STEADY_SOFT_L3_DC_W25,
+			    fan_duty, want_lvl, knee_lvl, max_lvl, khz);
+		}
+		if (eff_dc >= DADA_STEADY_SOFT_L2_DC_W29) {
+			soft_khz = (domain == 0u) ? DADA_BOOT_PERF_BASE_KHZ_W25 : DADA_BOOT_PRIME_BASE_KHZ_W25;
+		} else {
+			soft_khz = (domain == 0u) ? DADA_BOOT_PERF_COOL_KHZ_W29 : DADA_BOOT_PRIME_COOL_KHZ_W29;
+		}
+	}
+	if (soft_khz == 0u || want_lvl <= floor_lvl) {
+		return want_lvl;
+	}
+	while (want_lvl > floor_lvl && khz[want_lvl] > soft_khz) {
+		want_lvl--;
+	}
+	return want_lvl;
+}
+
+static inline bool
+dada_cold_boot_boost_update_w29(struct dada_cold_boot_boost_w29 *st, int eff_mode, bool panel_dark,
+    uint32_t uptime_s, int32_t soc_temp_dc, uint32_t perf_ema, uint32_t prime_ema, uint32_t window_ms)
+{
+	if (st == NULL || st->settled != 0u || eff_mode <= 0) {
+		return false;
+	}
+	if (panel_dark || uptime_s >= DADA_BOOT_BOOST_MAX_S_W29) {
+		st->settled = 1u;
+		st->quiet_ms = 0u;
+		return false;
+	}
+	if (soc_temp_dc > -2000 && soc_temp_dc < 1500 && soc_temp_dc >= DADA_BOOT_BOOST_MAX_TEMP_DC_W29) {
+		return false;
+	}
+	uint32_t dt = (window_ms < WINDOW_MS) ? WINDOW_MS : (window_ms > 60000u ? 60000u : window_ms);
+	if (uptime_s >= DADA_BOOT_BOOST_MIN_SETTLE_S_W29 && perf_ema < 200u && prime_ema < 150u) {
+		st->quiet_ms = (st->quiet_ms > 60000u - dt) ? 60000u : (st->quiet_ms + dt);
+		if (st->quiet_ms >= DADA_BOOT_BOOST_QUIET_MS_W29) {
+			st->settled = 1u;
+			return false;
+		}
+	} else {
+		st->quiet_ms = 0u;
+	}
+	return true;
+}
+
+/*
+ * Wave-29 dark GPU slumber / ACV+SN4 drop hysteresis:
+ *   Requires 15 continuous ticks (300 ms) of panel_dark && gpu_busy == 0 before re-entering
+ *   gpu_dark_idle + dropping ACV/SN4 via RPMh. Eliminates back-to-back 20 ms dark GPU blip
+ *   flap storms (v58-wave20 L7628-L7642) without delaying true screen-off standby entry.
+ */
+static inline bool
+dada_dark_gpu_slumber_ready_w29(bool panel_dark, uint32_t gpu_busy, bool short_sample,
+    uint32_t *dark_gpu_idle_ticks)
+{
+	if (dark_gpu_idle_ticks == NULL) {
+		return false;
+	}
+	if (!panel_dark || gpu_busy != 0u) {
+		*dark_gpu_idle_ticks = 0u;
+		return false;
+	}
+	if (!short_sample && *dark_gpu_idle_ticks < 1000u) {
+		(*dark_gpu_idle_ticks)++;
+	}
+	return *dark_gpu_idle_ticks >= DADA_DARK_GPU_SLUMBER_TICKS_W29;
+}
+/* ---- End pure v58-w29 cold-boot headroom envelope, Prime boost & dark ACV hysteresis helpers ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -2886,7 +3056,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t ddr_idle_ib = nx789j ? NX789J_DDR_DEF_IDLE_IB : 0x200u;
 	uint32_t ddr_dark_ib = nx789j ? NX789J_DDR_DEF_DARK_IB : 0x400u;
 	uint32_t ddr_acv_dark = 1, ddr_quiet = 0, gov_log = 0;
-	uint32_t dark_ticks = 0, bright_gpu_idle_ticks = 0, cur_ddr_ib = 0, batt_therm_lvl = 0;
+	uint32_t dark_ticks = 0, dark_gpu_idle_ticks = 0, bright_gpu_idle_ticks = 0, cur_ddr_ib = 0, batt_therm_lvl = 0;
 	uint32_t wake_grace_ticks = 0u, gov_log_emits = 0u;
 	int32_t last_log_temp = INT32_MIN, last_log_gpu_temp = INT32_MIN;
 	bool last_log_dark = false, last_log_acv = false;
@@ -2895,9 +3065,11 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	extern bool hakios_dada_camera_streaming(void) __attribute__((weak));
 	uint64_t gpu_submits_was = (hakios_dada_gpu_total_submits != NULL) ? hakios_dada_gpu_total_submits() : 0ull;
 	bool gpu_dark_idle = false, gpu_bright_idle = false, acv_dropped = false, quiet_light = false;
+	bool cold_boot_boost = true;
 	struct dada_cl5_backoff_w22 cl5_bo = { 0 };
 	struct dada_bright_cl5_inhibit_w24 cl5_inh = { 0 };
 	struct dada_dark_cl5_inhibit_w25 dark_cl5_bo = { 0 };
+	struct dada_cold_boot_boost_w29 boot_boost_st = { 0 };
 	uint32_t ddr_dark_arg = ddr_dark_ib;
 	bool ddr_dark_explicit = false;
 	(void)PE_parse_boot_argn("dadacpu_log", &gov_log, sizeof(gov_log));
@@ -3055,7 +3227,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			    last_gpu_busy, gpu_ema, w10_touch);
 			bool cam_live_sleep = (!dark_sleep && hakios_dada_camera_streaming != NULL &&
 			    hakios_dada_camera_streaming());
-			sleep_ms = dada_gov_sleep_ms_w28(sleep_ms, dark_sleep, cam_live_sleep, wake_grace_ticks > 0u);
+			sleep_ms = dada_gov_sleep_ms_w28(sleep_ms, dark_sleep, cam_live_sleep || cold_boot_boost, wake_grace_ticks > 0u);
 			if (sleep_ms <= WINDOW_MS) {
 				leeway_ms = 0u;
 			} else if (leeway_ms == 0u) {
@@ -3390,7 +3562,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			if (d <= 1u) {
 				uint32_t knee_lvl = dada_cpu_level_for_max_khz(dom[d].khz, dom[d].levels,
 				    dom[d].top_sustained, knee_khz);
-				uint32_t capped = dada_cpu_thermal_soft_cap_lvl_w25(eff_mode, g_cpu_profile, d,
+				uint32_t capped = dada_cpu_thermal_soft_cap_lvl_w29(eff_mode, g_cpu_profile, d,
 				    panel_dark, touch_stage, gov_uptime_s, temp, dom_temp[d], fan_duty_now,
 				    want, knee_lvl, eff_cap[d], dom[d].khz);
 				if (capped < want) {
@@ -3421,14 +3593,23 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		}
 		if (!short_sample || panel_dark || boosted || touch_woken) {
 			extern void hakios_cpu_idle_set_quiet_light(bool quiet_light) __attribute__((weak));
+			extern void hakios_cpu_idle_set_boot_boost(bool active) __attribute__((weak));
 			uint32_t p0_dem = domains > 0 ? cpu_demand_khz[0] : 0u;
 			uint32_t p1_dem = domains > 1 ? cpu_demand_khz[1] : 0u;
+			uint32_t p0_ema_bb = domains > 0 ? cpu_ema[0] : 0u;
+			uint32_t p1_ema_bb = domains > 1 ? cpu_ema[1] : 0u;
+			cold_boot_boost = dada_cold_boot_boost_update_w29(&boot_boost_st, eff_mode, panel_dark,
+			    gov_uptime_s, temp, p0_ema_bb, p1_ema_bb, short_sample ? 0u : window_ms);
+			if (hakios_cpu_idle_set_boot_boost != NULL) {
+				hakios_cpu_idle_set_boot_boost(cold_boot_boost);
+			}
 			quiet_light = (window_ms <= WINDOW_MS)
 			    ? dada_quiet_light_update_v56(eff_mode, g_cpu_profile, panel_dark,
 			          touch_stage, p0_dem, p1_dem, gpu_ema, &quiet_light_ticks)
 			    : dada_quiet_light_update_w22(eff_mode, g_cpu_profile, panel_dark,
 			          touch_stage, p0_dem, p1_dem, gpu_ema, window_ms, &quiet_light_ticks);
-			quiet_light = dada_quiet_light_guard_w28(quiet_light, panel_dark, cam_live, wake_grace_ticks > 0u);
+			quiet_light = dada_quiet_light_guard_w28(quiet_light, panel_dark, cam_live || cold_boot_boost,
+			    wake_grace_ticks > 0u);
 			if (hakios_cpu_idle_set_quiet_light != NULL) {
 				hakios_cpu_idle_set_quiet_light(quiet_light);
 			}
@@ -3482,7 +3663,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			uint32_t bright_action = dada_gpu_bright_idle_action_v54(g_gpu_bright_slumber,
 			    panel_dark, boosted, gpu_busy, gpu_ema, bright_gpu_idle_ticks);
 
-			if (panel_dark && dark_ticks >= 15 && gpu_busy == 0) {
+			bool dark_gpu_ready = dada_dark_gpu_slumber_ready_w29(panel_dark, gpu_busy, short_sample,
+			    &dark_gpu_idle_ticks);
+			if (dark_gpu_ready && dark_ticks >= 15) {
 				gpu_bright_idle = false;
 				if (!gpu_dark_idle) {
 					if (hakios_dada_gpu_set_idle_bw != NULL) {

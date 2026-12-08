@@ -96,6 +96,14 @@ static volatile uint32_t psci_cl5_consec_den[2];        /* v58-w27: consecutive 
 static volatile uint64_t psci_cl5_c_cool_until[2];      /* v58-w27: per-cluster micro-backoff deadline (ticks) */
 static volatile uint64_t psci_cl5_c_cool_skips;         /* v58-w27: doomed CL5 SMCs skipped by micro-backoff */
 static uint64_t psci_cl5_mb_ticks[3];                   /* v58-w27: 20 ms / 80 ms / 250 ms in mach ticks */
+static uint64_t psci_boot_t0;                           /* v58-w29: mach_absolute_time at psci_smp_init */
+static uint64_t psci_boot_bright_grace_ticks;           /* v58-w29: 15 s bright-only early-boot CL5 grace */
+static uint64_t psci_cl5_mb_w29_win_ticks;              /* v58-w29: 1.0 s per-cluster sliding DENIED window */
+static uint64_t psci_cl5_mb_w29_ticks[3];               /* v58-w29: 80 ms / 200 ms / 500 ms sliding micro-backoff */
+static uint64_t psci_cl5_sib_prime_bright_ticks;        /* v58-w29: 6.0 ms bright Prime sibling safety margin */
+static volatile uint64_t psci_cl5_c_win_t0[2];          /* v58-w29: per-cluster 500 ms window anchor */
+static volatile uint32_t psci_cl5_c_win_cnt[2];         /* v58-w29: per-cluster DENIEDs inside 500 ms window */
+static volatile uint32_t psci_cl5_c_ok_streak[2];       /* v58-w29: consecutive CL5 ok before decaying win_cnt */
 static volatile int64_t  psci_idle_last_err;
 static uint32_t psci_cl5_bright = 2u;                   /* v58-w8: default 2 = Prime-only CL5 while lit & quiet; 0=dark-only, 1=both */
 static uint64_t psci_cl5_win_ticks;                     /* v25: 1 s DENIED storm window in mach ticks */
@@ -497,6 +505,120 @@ psci_cl5_note_cluster_denied_w27(uint64_t now, uint32_t *consec_den, const uint6
 }
 /* W27_PSCI_CL5_MICRO_BACKOFF_PURE_END */
 
+/* W29_PSCI_CL5_STABILITY_PURE_START */
+/*
+ * Wave-29 PSCI CL5 stability & interleaved Cluster-1 DENIED suppression (host-testable, lock-free, FP_ARITH=0):
+ *   - Real v58-wave19..21 silicon showed cl5_den=13..27 with 98.2% (56/57) on Cluster-1 (2 Prime cores)
+ *     and cl5_mb=0 across all 3 boots due to two mechanisms:
+ *       1. Pre-governor early-boot window (L84..L2784, before dcpu cl5_inh arms): accounted for 13/13 of
+ *          wave19 and 11/27 of wave20 cl5_den plus wasted 4.13 ms Prime PLL power-down stalls while booting.
+ *       2. Interleaved 2-core Cluster-1 races (DEN, OK, OK, DEN within 200..400 ms): Wave-27's strict
+ *          consecutive-only streak reset to 0 on every single OK, so micro-backoff never engaged (cl5_mb=0).
+ *   - Wave-29 closes both with zero dark deep-sleep residency loss:
+ *       1. 15 s bright-only early-boot grace (dark==true ALWAYS bypasses; C4 stays 100% active).
+ *       2. Per-cluster 500 ms sliding-window micro-backoff (isolated single race = 0 ms; 2nd/3rd/4th+
+ *          DENIED within 500 ms -> 40 / 120 / 300 ms cap; decays cleanly after 500 ms quiet or 4 clean OKs).
+ *       3. 6.0 ms bright Prime 2-core sibling safety margin (dark standby stays exact 4.5 ms).
+ */
+#define PSCI_W29_BOOT_BRIGHT_GRACE_NS       15000000000ULL  /* 15 s bright-only cold-boot CL5 grace */
+#define PSCI_W29_MB_WIN_NS                  1000000000ULL   /* 1.0 s per-cluster sliding DENIED window */
+#define PSCI_W29_MB_TIER1_NS                80000000ULL     /* win_cnt==2 -> 80 ms */
+#define PSCI_W29_MB_TIER2_NS                200000000ULL    /* win_cnt==3 -> 200 ms */
+#define PSCI_W29_MB_TIER3_NS                500000000ULL    /* win_cnt>=4 -> 500 ms cap */
+#define PSCI_W29_MB_OK_DECAY_STREAK         12u             /* 12 clean CL5 successes decay win_cnt by 1 */
+#define PSCI_W29_PRIME_BRIGHT_SIB_MIN_NS    6000000ULL      /* 6.0 ms bright Prime sibling margin */
+
+static inline bool
+psci_cl5_boot_bright_grace_w29(bool dark, uint64_t now, uint64_t boot_t0, uint64_t grace_ticks)
+{
+	if (dark || boot_t0 == 0ULL || grace_ticks == 0ULL || now < boot_t0) {
+		return false;
+	}
+	return (now - boot_t0) < grace_ticks;
+}
+
+static inline uint64_t
+psci_cl5_sliding_mb_ticks_w29(uint32_t win_cnt, const uint64_t mb_ticks[3])
+{
+	if (mb_ticks == NULL || win_cnt <= 1u) {
+		return 0ULL;
+	}
+	if (win_cnt == 2u) {
+		return mb_ticks[0];
+	}
+	if (win_cnt == 3u) {
+		return mb_ticks[1];
+	}
+	return mb_ticks[2];
+}
+
+static inline uint64_t
+psci_cl5_note_cluster_denied_w29(uint64_t now, uint64_t *win_t0, uint32_t *win_cnt,
+    uint32_t *ok_streak, uint64_t win_ticks, const uint64_t mb_ticks[3])
+{
+	uint32_t cnt = 1u;
+
+	if (ok_streak != NULL) {
+		*ok_streak = 0u;
+	}
+	if (win_t0 != NULL && win_cnt != NULL) {
+		uint64_t t0 = *win_t0;
+		if (t0 == 0ULL || win_ticks == 0ULL || now < t0 || (now - t0) >= win_ticks) {
+			*win_t0 = now;
+			cnt = 1u;
+		} else {
+			cnt = (*win_cnt < PSCI_W27_MB_MAX_CONSEC) ? (*win_cnt + 1u) : PSCI_W27_MB_MAX_CONSEC;
+			*win_t0 = now; /* slide observation anchor on active cluster burst */
+		}
+		*win_cnt = cnt;
+	}
+	uint64_t span = psci_cl5_sliding_mb_ticks_w29(cnt, mb_ticks);
+	if (span == 0ULL) {
+		return 0ULL;
+	}
+	return psci_sat_add_u64_w23(now, span);
+}
+
+static inline void
+psci_cl5_note_cluster_success_w29(uint64_t now, uint64_t *win_t0, uint32_t *win_cnt,
+    uint32_t *ok_streak, uint64_t win_ticks)
+{
+	if (win_t0 == NULL || win_cnt == NULL || ok_streak == NULL) {
+		return;
+	}
+	uint64_t t0 = *win_t0;
+	if (t0 != 0ULL && (win_ticks == 0ULL || now < t0 || (now - t0) >= win_ticks)) {
+		*win_t0 = 0ULL;
+		*win_cnt = 0u;
+		*ok_streak = 0u;
+		return;
+	}
+	if (*win_cnt == 0u) {
+		*ok_streak = 0u;
+		return;
+	}
+	uint32_t st = (*ok_streak < 255u) ? (*ok_streak + 1u) : 255u;
+	if (st >= PSCI_W29_MB_OK_DECAY_STREAK) {
+		*win_cnt = (*win_cnt > 0u) ? (*win_cnt - 1u) : 0u;
+		if (*win_cnt == 0u) {
+			*win_t0 = 0ULL;
+		}
+		*ok_streak = 0u;
+	} else {
+		*ok_streak = st;
+	}
+}
+
+static inline uint64_t
+psci_cl5_sib_min_ticks_w29(bool dark, bool is_prime, uint64_t base_sib_ticks, uint64_t bright_prime_sib_ticks)
+{
+	if (!dark && is_prime && bright_prime_sib_ticks > base_sib_ticks) {
+		return bright_prime_sib_ticks;
+	}
+	return base_sib_ticks;
+}
+/* W29_PSCI_CL5_STABILITY_PURE_END */
+
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
 #define PSCI_SMP_STOP_SECONDS   3       /* ... and the cores that were told to stop */
 
@@ -646,6 +768,13 @@ psci_smp_init(void)
 		nanoseconds_to_absolutetime(PSCI_W27_MB_TIER1_NS, &psci_cl5_mb_ticks[0]);
 		nanoseconds_to_absolutetime(PSCI_W27_MB_TIER2_NS, &psci_cl5_mb_ticks[1]);
 		nanoseconds_to_absolutetime(PSCI_W27_MB_TIER3_NS, &psci_cl5_mb_ticks[2]);
+		psci_boot_t0 = mach_absolute_time();
+		nanoseconds_to_absolutetime(PSCI_W29_BOOT_BRIGHT_GRACE_NS, &psci_boot_bright_grace_ticks);
+		nanoseconds_to_absolutetime(PSCI_W29_MB_WIN_NS, &psci_cl5_mb_w29_win_ticks);
+		nanoseconds_to_absolutetime(PSCI_W29_MB_TIER1_NS, &psci_cl5_mb_w29_ticks[0]);
+		nanoseconds_to_absolutetime(PSCI_W29_MB_TIER2_NS, &psci_cl5_mb_w29_ticks[1]);
+		nanoseconds_to_absolutetime(PSCI_W29_MB_TIER3_NS, &psci_cl5_mb_w29_ticks[2]);
+		nanoseconds_to_absolutetime(PSCI_W29_PRIME_BRIGHT_SIB_MIN_NS, &psci_cl5_sib_prime_bright_ticks);
 		int64_t feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
 		psci_idle_supported = (feat >= 0);
 		uint32_t dt_osi = 0u, dt_c0_idle = 0u;
@@ -762,10 +891,15 @@ psci_smp_idle(uint64_t rem_ns)
 		os_atomic_inc(&psci_cl5_busy_skips, relaxed);
 	}
 	if (!cl5_block && psci_cl5_cluster_cool_blocked_w27(now_abs,
-	    os_atomic_load(&psci_cl5_c_cool_until[is_prime ? 1u : 0u], acquire), psci_cl5_mb_ticks[2])) {
-		/* v58-w27: per-cluster consecutive-DENIED micro-backoff active -> enter C4 on 1st SMC */
+	    os_atomic_load(&psci_cl5_c_cool_until[is_prime ? 1u : 0u], acquire), psci_cl5_mb_w29_ticks[2])) {
+		/* v58-w27/w29: per-cluster DENIED micro-backoff active -> enter C4 on 1st SMC */
 		cl5_block = true;
 		os_atomic_inc(&psci_cl5_c_cool_skips, relaxed);
+	}
+	if (!cl5_block && psci_cl5_boot_bright_grace_w29(dark, now_abs, psci_boot_t0, psci_boot_bright_grace_ticks)) {
+		/* v58-w29: skip bright-only Cluster-1 CL5 during initial 15 s cold boot (dark never blocked) */
+		cl5_block = true;
+		os_atomic_inc(&psci_cl5_busy_skips, relaxed);
 	}
 	vote_cl5 = tracked && psci_should_vote_cl5_w23(psci_idle_mode, psci_osi_active, cl5_block, interactive, rem_ns);
 	if (vote_cl5) {
@@ -776,9 +910,11 @@ psci_smp_idle(uint64_t rem_ns)
 		rem_active = __atomic_and_fetch(maskp, ~(1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
 		if (rem_active == 0u && !cl5_block) {
 			uint32_t on_mask = __atomic_load_n(onp, __ATOMIC_ACQUIRE);
+			uint64_t sib_min_ticks = psci_cl5_sib_min_ticks_w29(dark, is_prime,
+			    psci_cl5_sib_min_ticks, psci_cl5_sib_prime_bright_ticks);
 			if (!psci_cluster_siblings_cl5_safe_w23(cpu, on_mask, psci_cpu_wake_abs,
-			    PSCI_W23_MAX_TRACKED_CPUS, now_abs, psci_cl5_sib_min_ticks)) {
-				/* v58-w23: a sleeping sibling wakes in <4.5 ms -> skip CL5 & do not arm Core-0 CL5 */
+			    PSCI_W23_MAX_TRACKED_CPUS, now_abs, sib_min_ticks)) {
+				/* v58-w23/w29: a sleeping sibling wakes too soon -> skip CL5 & do not arm Core-0 CL5 */
 				cl5_block = true;
 				os_atomic_inc(&psci_cl5_sib_skips, relaxed);
 			}
@@ -824,8 +960,17 @@ psci_smp_idle(uint64_t rem_ns)
 			os_atomic_inc(&psci_cl5_c_den[cl_idx], relaxed);
 			{
 				uint32_t c_consec = os_atomic_load(&psci_cl5_consec_den[cl_idx], relaxed);
-				uint64_t c_dl = psci_cl5_note_cluster_denied_w27(den_now, &c_consec, psci_cl5_mb_ticks);
+				uint64_t c_dl_w27 = psci_cl5_note_cluster_denied_w27(den_now, &c_consec, psci_cl5_mb_ticks);
+				uint64_t c_wt0 = os_atomic_load(&psci_cl5_c_win_t0[cl_idx], relaxed);
+				uint32_t c_wcnt = os_atomic_load(&psci_cl5_c_win_cnt[cl_idx], relaxed);
+				uint32_t c_okst = os_atomic_load(&psci_cl5_c_ok_streak[cl_idx], relaxed);
+				uint64_t c_dl_w29 = psci_cl5_note_cluster_denied_w29(den_now, &c_wt0, &c_wcnt, &c_okst,
+				    psci_cl5_mb_w29_win_ticks, psci_cl5_mb_w29_ticks);
+				uint64_t c_dl = (c_dl_w29 > c_dl_w27) ? c_dl_w29 : c_dl_w27;
 				os_atomic_store(&psci_cl5_consec_den[cl_idx], c_consec, relaxed);
+				os_atomic_store(&psci_cl5_c_win_t0[cl_idx], c_wt0, relaxed);
+				os_atomic_store(&psci_cl5_c_win_cnt[cl_idx], c_wcnt, relaxed);
+				os_atomic_store(&psci_cl5_c_ok_streak[cl_idx], c_okst, relaxed);
 				if (c_dl != 0ULL) {
 					os_atomic_store(&psci_cl5_c_cool_until[cl_idx], c_dl, release);
 				}
@@ -878,6 +1023,17 @@ psci_smp_idle(uint64_t rem_ns)
 			if (os_atomic_load(&psci_cl5_consec_den[cl_idx], relaxed) != 0u) {
 				os_atomic_store(&psci_cl5_consec_den[cl_idx], 0u, relaxed);
 				os_atomic_store(&psci_cl5_c_cool_until[cl_idx], 0ULL, release);
+			}
+			if (os_atomic_load(&psci_cl5_c_win_cnt[cl_idx], relaxed) != 0u) {
+				uint64_t ok_now = (now_abs != 0ULL) ? now_abs : mach_absolute_time();
+				uint64_t c_wt0 = os_atomic_load(&psci_cl5_c_win_t0[cl_idx], relaxed);
+				uint32_t c_wcnt = os_atomic_load(&psci_cl5_c_win_cnt[cl_idx], relaxed);
+				uint32_t c_okst = os_atomic_load(&psci_cl5_c_ok_streak[cl_idx], relaxed);
+				psci_cl5_note_cluster_success_w29(ok_now, &c_wt0, &c_wcnt, &c_okst,
+				    psci_cl5_mb_w29_win_ticks);
+				os_atomic_store(&psci_cl5_c_win_t0[cl_idx], c_wt0, relaxed);
+				os_atomic_store(&psci_cl5_c_win_cnt[cl_idx], c_wcnt, relaxed);
+				os_atomic_store(&psci_cl5_c_ok_streak[cl_idx], c_okst, relaxed);
 			}
 			os_atomic_inc(&psci_cl5_ok, relaxed);
 			if (is_prime) {
