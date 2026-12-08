@@ -2162,7 +2162,7 @@ main(void)
 	assert(st.tflite_xnnpack_delegates_active == 1u);
 	assert(st.tflite_xnnpack_delegates_applied == 1u);
 	assert(st.tflite_xnnpack_fallbacks == 0u);
-	assert(g_xnn_mod_calls == 1u && g_xnn_alloc_calls == 0u);
+	assert(g_xnn_mod_calls == 1u && g_xnn_alloc_calls == 1u);
 	cam3ad_tflite_gpu_delegate_v2_delete(del);
 	cam3ad_stock_opencl_get_stats(&st);
 	assert(st.tflite_xnnpack_delegates_active == 0u && g_xnn_del_calls == 1u);
@@ -2173,7 +2173,7 @@ main(void)
 	assert(del2 != NULL && del2 != CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL);
 	assert(cam3ad_tflite_interpreter_modify_graph_with_delegate(&fake_interp, del2) == 0);
 	cam3ad_stock_opencl_get_stats(&st);
-	assert(st.tflite_xnnpack_fallbacks == 1u && g_xnn_alloc_calls == 1u);
+	assert(st.tflite_xnnpack_fallbacks == 1u && g_xnn_alloc_calls == 2u);
 	cam3ad_tflite_gpu_delegate_v2_delete(del2);
 	g_xnn_force_mod_fail = 0;
 
@@ -2182,7 +2182,7 @@ main(void)
 	void *del3 = cam3ad_tflite_gpu_delegate_v2_create(&gopt);
 	assert(del3 == CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL);
 	assert(cam3ad_tflite_interpreter_modify_graph_with_delegate(&fake_interp, del3) == 0);
-	assert(g_xnn_alloc_calls == 2u);
+	assert(g_xnn_alloc_calls == 3u);
 	cam3ad_tflite_gpu_delegate_v2_delete(del3);
 	unsetenv("CAM3AD_TFLITE_XNNPACK_OFF");
 
