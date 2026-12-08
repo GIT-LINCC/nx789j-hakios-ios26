@@ -13,7 +13,8 @@
  *      (LowPowerCoreScan 0xFDD7, VSCScanParams, ScanCore, ScanEnhancements 0xFF3E/0xFF42,
  *      AE Extended Scans) so bluetoothd scans via standard HCI LE 0x200B/0x200C +
  *      0x3E/0x02 LE Advertising Reports. Also synchronizes mobile's cfprefsd cache
- *      (via fork + setuid(501) + dlopen CoreFoundation) before answering bluetoothd,
+ *      (via posix_spawn self-reexec --sync-cfprefsd + setuid(501) + dlopen CoreFoundation,
+ *      zero fork() for ObjC fork-safety) before answering bluetoothd,
  *      upgrading any legacy flat plist restored from var_store.
  *   2. Listen on Mach service "com.apple.BlueTool" and reply to RunBuiltinScript /
  *      RunExternalScript / RunCommand with result=0, manufacturer=15 (Broadcom, so
@@ -34,6 +35,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -46,11 +48,18 @@
 #include <unistd.h>
 #include <xpc/xpc.h>
 
-/* Present in iOS libxpc, marked unavailable in public SDK headers */
+/* Present in iOS libSystem/libxpc, marked unavailable in public SDK headers */
 extern xpc_connection_t bt_listen_on(const char *name, dispatch_queue_t queue, uint64_t flags)
     __asm__("_xpc_connection_create_mach_service");
 extern void bt_set_target_queue(xpc_connection_t connection, dispatch_queue_t targetq)
     __asm__("_xpc_connection_set_target_queue");
+extern int bt_posix_spawn(pid_t *pid, const char *path, const void *file_actions,
+    const void *attrp, char *const argv[], char *const envp[])
+    __asm__("_posix_spawn");
+
+static const char kBluetoolDefaultExecPath[] = "/redwood/bin/bluetool";
+static const char kBluetoolSyncCfprefsdArg[] = "--sync-cfprefsd";
+static const char *g_self_argv0 = NULL;
 
 static const char kMobileBtDebugDomain[] = "com.apple.MobileBluetooth.debug";
 static const char kMobileBtDebugPlistPath[] =
@@ -183,15 +192,42 @@ bluetool_plist_needs_upgrade(const char *xml)
 
 /*
  * Wave-22 pure policy helper (host-testable, FP_ARITH=0):
- * Only fork + setuid(501) + dlopen(CoreFoundation) to flush cfprefsd when the
+ * Only spawn the uid-501 CoreFoundation helper to flush cfprefsd when the
  * on-disk MobileBluetooth.debug.plist actually required creation or upgrade.
  * On clean subsequent boots where the 7-dict plist is already intact on disk,
- * fresh cfprefsd loads it directly without extra fork/IPC churn.
+ * fresh cfprefsd loads it directly without extra spawn/IPC churn.
  */
 static inline bool
 bluetool_should_sync_cfprefsd(bool plist_was_upgraded)
 {
 	return plist_was_upgraded;
+}
+
+/*
+ * Wave-25 pure policy helpers (host-testable, FP_ARITH=0):
+ * Eliminate fork() completely so libobjc never aborts with +[NSString initialize]
+ * fork-safety failure (namespace 8 code 0x1). Instead, sync_bt_debug_prefs_via_cfprefsd()
+ * launches a fresh single-threaded child via posix_spawn(self, "--sync-cfprefsd").
+ */
+static inline bool
+bluetool_is_cfprefsd_helper_argv_w25(int argc, const char *const *argv)
+{
+	return argc >= 2 && argv != NULL && argv[1] != NULL &&
+	    strcmp(argv[1], "--sync-cfprefsd") == 0;
+}
+
+static inline const char *
+bluetool_select_self_exec_path_w25(const char *ns_path, const char *argv0)
+{
+	if (ns_path != NULL && ns_path[0] == '/' && ns_path[1] != '\0' &&
+	    strcmp(ns_path, "/usr/sbin/BlueTool") != 0) {
+		return ns_path;
+	}
+	if (argv0 != NULL && argv0[0] == '/' && argv0[1] != '\0' &&
+	    strcmp(argv0, "/usr/sbin/BlueTool") != 0) {
+		return argv0;
+	}
+	return "/redwood/bin/bluetool";
 }
 
 /*
@@ -335,33 +371,71 @@ bt_cf_sync_as_mobile_child(void)
 	return synced;
 }
 
+static int
+run_cfprefsd_helper_mode(void)
+{
+	if (setgid(501) != 0 || setuid(501) != 0) {
+		return 2;
+	}
+	(void)setenv("HOME", "/private/var/mobile", 1);
+	return bt_cf_sync_as_mobile_child() ? 0 : 1;
+}
+
 static bool
 sync_bt_debug_prefs_via_cfprefsd(void)
 {
-	pid_t pid = fork();
-	if (pid < 0) {
+	char ns_buf[512];
+	uint32_t ns_sz = (uint32_t)sizeof(ns_buf);
+	const char *ns_path = NULL;
+	if (_NSGetExecutablePath(ns_buf, &ns_sz) == 0) {
+		ns_buf[sizeof(ns_buf) - 1u] = '\0';
+		ns_path = ns_buf;
+	}
+
+	const char *exec_path = bluetool_select_self_exec_path_w25(ns_path, g_self_argv0);
+	char arg0[512];
+	char arg1[32];
+	char env_home[] = "HOME=/private/var/mobile";
+	char env_user[] = "USER=mobile";
+	char env_path[] = "PATH=/usr/bin:/bin";
+	if (strlen(exec_path) >= sizeof(arg0)) {
+		exec_path = kBluetoolDefaultExecPath;
+	}
+	snprintf(arg0, sizeof(arg0), "%s", exec_path);
+	snprintf(arg1, sizeof(arg1), "%s", kBluetoolSyncCfprefsdArg);
+	char *spawn_argv[3] = { arg0, arg1, NULL };
+	char *spawn_envp[4] = { env_home, env_user, env_path, NULL };
+
+	pid_t pid = -1;
+	int sp_rc = bt_posix_spawn(&pid, exec_path, NULL, NULL, spawn_argv, spawn_envp);
+	if (sp_rc == ENOENT && strcmp(exec_path, kBluetoolDefaultExecPath) != 0) {
+		exec_path = kBluetoolDefaultExecPath;
+		snprintf(arg0, sizeof(arg0), "%s", exec_path);
+		sp_rc = bt_posix_spawn(&pid, exec_path, NULL, NULL, spawn_argv, spawn_envp);
+	}
+	if (sp_rc != 0 || pid <= 0) {
+		fprintf(stderr, "bluetool: posix_spawn(%s %s) failed: %s (%d)\n",
+		    exec_path, kBluetoolSyncCfprefsdArg, strerror(sp_rc), sp_rc);
 		return false;
 	}
-	if (pid == 0) {
-		if (setgid(501) != 0 || setuid(501) != 0) {
-			_exit(2);
-		}
-		(void)setenv("HOME", "/private/var/mobile", 1);
-		_exit(bt_cf_sync_as_mobile_child() ? 0 : 1);
-	}
+
 	int status = 0;
-	for (unsigned i = 0; i < 50u; i++) {
+	for (unsigned i = 0; i < 100u && !g_stopping; i++) {
 		pid_t r = waitpid(pid, &status, WNOHANG);
 		if (r == pid) {
 			return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 		}
 		if (r < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
 			return false;
 		}
 		usleep(10000);
 	}
 	(void)kill(pid, SIGKILL);
-	(void)waitpid(pid, &status, 0);
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+	}
 	return false;
 }
 
@@ -371,7 +445,7 @@ ensure_bt_scan_debug_prefs(void)
 	char cur[2048];
 	bool need_write = true;
 
-	int rfd = open(kMobileBtDebugPlistPath, O_RDONLY);
+	int rfd = open(kMobileBtDebugPlistPath, O_RDONLY | O_CLOEXEC);
 	if (rfd >= 0) {
 		ssize_t got = read(rfd, cur, sizeof(cur) - 1u);
 		close(rfd);
@@ -382,7 +456,7 @@ ensure_bt_scan_debug_prefs(void)
 	}
 
 	if (need_write) {
-		int fd = open(kMobileBtDebugPlistTmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		int fd = open(kMobileBtDebugPlistTmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 		if (fd < 0) {
 			fprintf(stderr, "bluetool: open(%s) failed: %s\n",
 			    kMobileBtDebugPlistTmpPath, strerror(errno));
@@ -402,21 +476,21 @@ ensure_bt_scan_debug_prefs(void)
 
 	if (bluetool_should_sync_cfprefsd(need_write)) {
 		bool cf_ok = sync_bt_debug_prefs_via_cfprefsd();
-		fprintf(stderr, "bluetool: cfprefsd sync (uid=501, nested scan overrides) -> %s\n",
+		fprintf(stderr, "bluetool: cfprefsd sync (uid=501, posix_spawn nested scan overrides) -> %s\n",
 		    cf_ok ? "ok" : "fallback-disk");
 	}
 }
 
 /*
  * Wave-20 fast read-only plist integrity check on BT toggle ON / reset:
- * Zero disk writes and zero fork/cfprefsd cost when the nested-dict schema is intact;
+ * Zero disk writes and zero spawn/cfprefsd cost when the nested-dict schema is intact;
  * self-heals automatically if iOS restored or truncated MobileBluetooth.debug.plist.
  */
 static void
 ensure_bt_scan_debug_prefs_if_needed(void)
 {
 	char cur[2048];
-	int rfd = open(kMobileBtDebugPlistPath, O_RDONLY);
+	int rfd = open(kMobileBtDebugPlistPath, O_RDONLY | O_CLOEXEC);
 	if (rfd >= 0) {
 		ssize_t got = read(rfd, cur, sizeof(cur) - 1u);
 		close(rfd);
@@ -1050,7 +1124,7 @@ bt_route_notify_xpc_event(bool power_down)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
 	struct sigaction sa;
 	memset(&sa, 0, sizeof(sa));
@@ -1058,6 +1132,13 @@ main(void)
 	sigemptyset(&sa.sa_mask);
 	(void)sigaction(SIGTERM, &sa, NULL);
 	(void)sigaction(SIGINT, &sa, NULL);
+
+	if (bluetool_is_cfprefsd_helper_argv_w25(argc, (const char *const *)argv)) {
+		_exit(run_cfprefsd_helper_mode());
+	}
+	if (argc > 0 && argv != NULL && argv[0] != NULL) {
+		g_self_argv0 = argv[0];
+	}
 
 	setvbuf(stderr, NULL, _IOLBF, 0);
 	ensure_bt_scan_debug_prefs();

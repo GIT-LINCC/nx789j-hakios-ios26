@@ -416,6 +416,20 @@ def test_static_redlines():
         "xpc_connection_cancel(",
     ):
         assert tok in bt_tool_code, f"Wave-20/22 missing {tok} in bluetool_nx789j.c"
+    # Wave-25: strict zero fork()/vfork() in bluetool_nx789j.c (fixes ObjC +[NSString initialize]
+    # fork-safety SIGABRT namespace=8 code=0x1 via posix_spawn self-reexec --sync-cfprefsd)
+    assert "fork(" not in bt_tool_code, "Wave-25 forbids fork() in bluetool_nx789j.c (must use posix_spawn self-reexec)"
+    assert "vfork(" not in bt_tool_code, "Wave-25 forbids vfork() in bluetool_nx789j.c"
+    for tok in (
+        '__asm__("_posix_spawn")',
+        "bt_posix_spawn(",
+        "_NSGetExecutablePath(",
+        '"--sync-cfprefsd"',
+        "bluetool_is_cfprefsd_helper_argv_w25(",
+        "bluetool_select_self_exec_path_w25(",
+        "run_cfprefsd_helper_mode(",
+    ):
+        assert tok in bt_tool_code, f"Wave-25 missing {tok} in bluetool_nx789j.c"
     w20_pure_bt = strip_c_comments(
         BT_C[BT_C.index("#define REDWOOD_BT_ADV_CACHE_SLOTS"):BT_C.index("static bool\nredwood_bt_inspect_acl_audio(")]
         + "\n" + extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w20(")
@@ -481,6 +495,8 @@ def test_suite_protocol_and_policy():
         BT_C[BT_C.index("struct redwood_bt_disc_log_filter {"):BT_C.index("/*\n * Wave-20 LE Advertising Report")],
         extract_func(BLUETOOL_C, "static bool\nbluetool_plist_needs_upgrade("),
         extract_func(BLUETOOL_C, "static inline bool\nbluetool_should_sync_cfprefsd("),
+        extract_func(BLUETOOL_C, "static inline bool\nbluetool_is_cfprefsd_helper_argv_w25("),
+        extract_func(BLUETOOL_C, "static inline const char *\nbluetool_select_self_exec_path_w25("),
         BLUETOOL_C[BLUETOOL_C.index("enum bt_wait_action {"):BLUETOOL_C.index("static bool\nensure_kernel_bt_ready(")],
         BLUETOOL_C[BLUETOOL_C.index("#define BT_ROUTE_POLL_ACTIVE_MS"):BLUETOOL_C.index("static void\nwrite_bt_audio_state_file(")],
         extract_func(BLUETOOL_C, "static void\nbluetool_bt_audio_route_commit("),
@@ -1940,7 +1956,39 @@ int main(void) {
             assert(redwood_bt_hci_reset_timeout_ms_w24(0u) == 400u);
             assert(redwood_bt_hci_reset_timeout_ms_w24(1u) == 1000u);
             assert(redwood_bt_hci_reset_backoff_ms_w24()   == 50u);
-            printf("[PASS] Wave-21..24 dedup, spin, 40ms+4probe(560ms), 16-seg batch, Stage-2 hdr resync & deadline verified\n");
+
+            /* Wave-25 BlueTool posix_spawn self-reexec helpers (ObjC fork-safety, zero fork()) */
+            const char *const argv_help[]  = { "/redwood/bin/bluetool", "--sync-cfprefsd", NULL };
+            const char *const argv_help3[] = { "/usr/sbin/BlueTool", "--sync-cfprefsd", "--extra", NULL };
+            const char *const argv_main[]  = { "/redwood/bin/bluetool", NULL };
+            const char *const argv_other[] = { "/redwood/bin/bluetool", "--sync-cfprefsd-bad", NULL };
+            const char *const argv_null1[] = { "/redwood/bin/bluetool", NULL, NULL };
+            assert( bluetool_is_cfprefsd_helper_argv_w25(2, argv_help));
+            assert( bluetool_is_cfprefsd_helper_argv_w25(3, argv_help3));
+            assert(!bluetool_is_cfprefsd_helper_argv_w25(0, NULL));
+            assert(!bluetool_is_cfprefsd_helper_argv_w25(1, argv_main));
+            assert(!bluetool_is_cfprefsd_helper_argv_w25(2, NULL));
+            assert(!bluetool_is_cfprefsd_helper_argv_w25(2, argv_null1));
+            assert(!bluetool_is_cfprefsd_helper_argv_w25(2, argv_other));
+            assert(strcmp(bluetool_select_self_exec_path_w25("/redwood/bin/bluetool", "/usr/sbin/BlueTool"),
+                "/redwood/bin/bluetool") == 0);
+            assert(strcmp(bluetool_select_self_exec_path_w25("/tmp/test_bt", "/redwood/bin/bluetool"),
+                "/tmp/test_bt") == 0);
+            assert(strcmp(bluetool_select_self_exec_path_w25("/usr/sbin/BlueTool", "/redwood/bin/bluetool"),
+                "/redwood/bin/bluetool") == 0);
+            assert(strcmp(bluetool_select_self_exec_path_w25("/usr/sbin/BlueTool", "/usr/sbin/BlueTool"),
+                "/redwood/bin/bluetool") == 0);
+            assert(strcmp(bluetool_select_self_exec_path_w25(NULL, "/opt/bt_custom"),
+                "/opt/bt_custom") == 0);
+            assert(strcmp(bluetool_select_self_exec_path_w25("", "/opt/bt_custom"),
+                "/opt/bt_custom") == 0);
+            assert(strcmp(bluetool_select_self_exec_path_w25("rel/bt", "rel/bt2"),
+                "/redwood/bin/bluetool") == 0);
+            assert(strcmp(bluetool_select_self_exec_path_w25("/", "/"),
+                "/redwood/bin/bluetool") == 0);
+            assert(strcmp(bluetool_select_self_exec_path_w25(NULL, NULL),
+                "/redwood/bin/bluetool") == 0);
+            printf("[PASS] Wave-21..25 dedup, spin, 40ms+4probe(560ms), 16-seg batch, Stage-2 resync & BlueTool posix_spawn verified\n");
         }
     }
 
@@ -4083,10 +4131,128 @@ int main(void) {
         print(res.stdout.strip())
 
 
+def test_suite_bluetool_posix_spawn_reexec():
+    """Wave-25 POSIX host end-to-end verification of multi-threaded posix_spawn self-reexec
+    (--sync-cfprefsd) + bounded waitpid(WNOHANG) reap using the real extracted BlueTool helpers."""
+    if sys.platform == "win32":
+        return
+    funcs = "\n".join([
+        extract_func(BLUETOOL_C, "static inline bool\nbluetool_is_cfprefsd_helper_argv_w25("),
+        extract_func(BLUETOOL_C, "static inline const char *\nbluetool_select_self_exec_path_w25("),
+    ])
+    code = r'''
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+''' + funcs + r'''
+
+static volatile int g_bg_stop = 0;
+static void *bg_spinner(void *arg) {
+    (void)arg;
+    struct timespec ts = { 0, 1000000 };
+    while (!__atomic_load_n(&g_bg_stop, __ATOMIC_ACQUIRE)) {
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+static bool spawn_self_and_reap(const char *self_path, const char *mode_env) {
+    char arg0[512];
+    char arg1[] = "--sync-cfprefsd";
+    char env_home[] = "HOME=/private/var/mobile";
+    char env_mode[64];
+    snprintf(arg0, sizeof(arg0), "%s", self_path);
+    snprintf(env_mode, sizeof(env_mode), "BT_W25_TEST_MODE=%s", mode_env);
+    char *argv[3] = { arg0, arg1, NULL };
+    char *envp[3] = { env_home, env_mode, NULL };
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, self_path, NULL, NULL, argv, envp);
+    if (rc != 0 || pid <= 0) {
+        return false;
+    }
+    int status = 0;
+    for (unsigned i = 0; i < 200u; i++) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        struct timespec ts = { 0, 5000000 };
+        nanosleep(&ts, NULL);
+    }
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return false;
+}
+
+int main(int argc, char **argv) {
+    if (bluetool_is_cfprefsd_helper_argv_w25(argc, (const char *const *)argv)) {
+        const char *home = getenv("HOME");
+        const char *mode = getenv("BT_W25_TEST_MODE");
+        if (home == NULL || strcmp(home, "/private/var/mobile") != 0) {
+            _exit(3);
+        }
+        if (mode != NULL && strcmp(mode, "fail") == 0) {
+            _exit(1);
+        }
+        _exit(0);
+    }
+    const char *exec_path = bluetool_select_self_exec_path_w25(argv[0], NULL);
+    assert(exec_path != NULL && exec_path[0] == '/');
+    pthread_t th;
+    assert(pthread_create(&th, NULL, bg_spinner, NULL) == 0);
+    for (int i = 0; i < 4; i++) {
+        assert(spawn_self_and_reap(exec_path, "ok") == true);
+    }
+    assert(spawn_self_and_reap(exec_path, "fail") == false);
+    __atomic_store_n(&g_bg_stop, 1, __ATOMIC_RELEASE);
+    assert(pthread_join(th, NULL) == 0);
+    printf("[PASS] Suite 6 Wave-25 multi-threaded posix_spawn self-reexec (--sync-cfprefsd) round-trip (4x ok + 1x fail, 0 fork)\n");
+    return 0;
+}
+'''
+    compilers = find_host_compilers()
+    with tempfile.TemporaryDirectory(prefix="t111-bt-w25-spawn-") as td:
+        src = Path(td) / "bt_w25_spawn.c"
+        src.write_text(code, encoding="utf-8")
+        for idx, cc in enumerate(compilers):
+            exe = Path(td) / f"bt_w25_spawn_{idx}"
+            extra = ["-Wno-sign-compare"] if "gcc" in Path(cc).name.lower() else []
+            cmd = [
+                cc, "-std=c11", "-O1", "-pthread", "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-function", *extra,
+                str(src), "-o", str(exe),
+            ]
+            if not cc.lower().endswith(".exe"):
+                cmd.insert(-2, "-fsanitize=address,undefined")
+            subprocess.run(cmd, check=True, timeout=60)
+            res = subprocess.run([str(exe.resolve())], capture_output=True, text=True, timeout=60)
+            if res.returncode != 0:
+                raise RuntimeError(f"bt_w25_spawn ({Path(cc).name}) failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            if idx == 0:
+                print(res.stdout.strip())
+
+
 if __name__ == "__main__":
     test_static_redlines()
     test_suite_protocol_and_policy()
     test_suite_fat_and_stage2_mock()
     test_suite_btsk_host()
     test_suite_bt_tsan()
+    test_suite_bluetool_posix_spawn_reexec()
     print("ALL_BT_STAGE2_STAGE3_HOST_TESTS_PASS")
