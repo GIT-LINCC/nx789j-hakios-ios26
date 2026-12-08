@@ -128,6 +128,59 @@ PASSD_FORBIDDEN_MACH_TOKENS = (
 )
 PASSD_THROTTLE_INTERVAL_SECS = 60
 PASSD_EXIT_TIMEOUT_SECS = 5
+HOTD_EXIT_TIMEOUT_SECS = 3
+
+
+def patch_hotd_plist(raw_bytes: bytes) -> tuple[bytes, dict]:
+    """Harden com.redwood.hotd.plist with ProcessType=Interactive + LegacyTimers=True + ExitTimeOut=3.
+
+    Prevents XNU 100 ms background timer coalescing on hotd and all OP_RUN child processes
+    spawned via posix_spawn, while preserving KeepAlive, RunAtLoad, UserName=root, and
+    128 MiB / Pri 140 JetsamProperties.
+    """
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or orig.get("Label") != "com.redwood.hotd":
+        raise ValueError("input plist is not com.redwood.hotd")
+
+    patched = copy.deepcopy(orig)
+    patched["ProcessType"] = "Interactive"
+    patched["LegacyTimers"] = True
+    patched["ExitTimeOut"] = HOTD_EXIT_TIMEOUT_SECS
+    patched["EnablePressuredExit"] = False
+    patched["KeepAlive"] = True
+    patched["RunAtLoad"] = True
+    patched["UserName"] = "root"
+    if not patched.get("ProgramArguments"):
+        patched["ProgramArguments"] = ["/redwood/bin/hotd"]
+    jp = dict(patched.get("JetsamProperties") or {})
+    jp.setdefault("ActiveSoftMemoryLimit", 128)
+    jp.setdefault("InactiveHardMemoryLimit", 128)
+    jp.setdefault("JetsamMemoryLimit", 128)
+    jp.setdefault("JetsamPriority", 140)
+    patched["JetsamProperties"] = jp
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == "com.redwood.hotd"
+    assert check["ProcessType"] == "Interactive"
+    assert check["LegacyTimers"] is True
+    assert check["ExitTimeOut"] == HOTD_EXIT_TIMEOUT_SECS
+    assert check["EnablePressuredExit"] is False
+    assert check["KeepAlive"] is True
+    assert check["RunAtLoad"] is True
+    assert check["UserName"] == "root"
+    assert check["ProgramArguments"] == ["/redwood/bin/hotd"]
+    assert check["JetsamProperties"]["JetsamPriority"] == 140
+
+    report = {
+        "label": check["Label"],
+        "changed": out != raw_bytes,
+        "process_type": check["ProcessType"],
+        "legacy_timers": check["LegacyTimers"],
+        "exit_timeout": check["ExitTimeOut"],
+        "enable_pressured_exit": check["EnablePressuredExit"],
+    }
+    return out, report
 
 
 def sanitize_passd_plist(raw_bytes: bytes) -> tuple[bytes, dict]:
@@ -1124,6 +1177,17 @@ grep -qa "PersonaVolumes" "$STAGE/sbin/init"
 install -m 0755 "$BIN_OUT/hotd" "$STAGE/bin/hotd"
 "$CODESIGN" -v "$STAGE/bin/hotd"
 grep -qaF "libEmbeddedSystemAUs.dylib" "$STAGE/bin/hotd"
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE/LaunchDaemons/com.redwood.hotd.plist" "$SYNC/scripts/pack" <<'PYHOTD'
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+from pack_t155_full_platform import patch_hotd_plist
+p = Path(sys.argv[1])
+out, rep = patch_hotd_plist(p.read_bytes())
+p.write_bytes(out)
+os.chmod(p, 0o644)
+print(f"  com.redwood.hotd.plist patched OK (ProcessType={rep['process_type']}, LegacyTimers={rep['legacy_timers']}, ExitTimeOut={rep['exit_timeout']})")
+PYHOTD
 install -m 0755 "$BIN_OUT/cam3ad" "$STAGE/bin/cam3ad"
 install -m 0644 "$USR/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist"
 install -m 0755 "$BIN_OUT/libredwood-torch26.dylib" "$STAGE/lib/libredwood-torch26.dylib"
@@ -1144,6 +1208,9 @@ install -m 0755 "$BIN_OUT/iris_dec_test" "$STAGE/bin/iris_dec_test"
 install -m 0755 "$BIN_OUT/RedwoodAudio" "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
 install -m 0755 "$BIN_OUT/bluetool" "$STAGE/bin/bluetool"
 install -m 0755 "$BIN_OUT/redwood_gnssd" "$STAGE/bin/redwood_gnssd"
+if [ -f "$USR/com.redwood.gnssd.plist" ]; then
+  install -m 0644 "$USR/com.redwood.gnssd.plist" "$STAGE/LaunchDaemons/com.redwood.gnssd.plist"
+fi
 install -m 0755 "$BIN_OUT/libredwood26_location.dylib" "$STAGE/lib/libredwood26_location.dylib"
 install -m 0755 "$BIN_OUT/libredwood26_sensors.dylib" "$STAGE/lib/libredwood26_sensors.dylib"
 install -m 0755 "$BIN_OUT/redwood_nfcd_bridge" "$STAGE/bin/redwood_nfcd_bridge"
@@ -1540,18 +1607,21 @@ old_store_entry_v1 = (
 )
 old_store_entry_v2 = old_store_entry_v1 + " Preferences"
 store_entry = old_store_entry_v2 + " passd"
+store_entry_w21 = store_entry + " itunescloudd"
 bio_entry = (
     "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences "
     "appstored amsaccountsd amsengagementd storekitd itunesstored"
 )
 ne_entry = "/redwood/lib/libredwood26_ne.dylib nehelper"
-if store_entry not in ic_txt:
-    if old_store_entry_v2 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry, 1)
+if store_entry_w21 not in ic_txt:
+    if store_entry in ic_txt:
+        ic_txt = ic_txt.replace(store_entry, store_entry_w21, 1)
+    elif old_store_entry_v2 in ic_txt:
+        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w21, 1)
     elif old_store_entry_v1 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w21, 1)
     else:
-        ic_txt = ic_txt + " ; " + store_entry
+        ic_txt = ic_txt + " ; " + store_entry_w21
 if bio_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + bio_entry
 if ne_entry not in ic_txt:
@@ -1561,6 +1631,7 @@ assert ic_txt.count("/redwood/lib/libredwood26_settings.dylib") == 1
 assert fp_entry in ic_txt
 assert bb_entry in ic_txt
 assert store_entry in ic_txt
+assert store_entry_w21 in ic_txt
 assert bio_entry in ic_txt
 assert ne_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
@@ -1597,6 +1668,22 @@ python3 "$SYNC/scripts/pack/sysopt_rootfs_patch.py" \
 python3 "$SYNC/scripts/pack/sysopt_rootfs_patch.py" \
   --launch-daemons-dir "$STAGE/LaunchDaemons" \
   --verify-only > /dev/null
+
+# 3b-2. Wave-6 non-iOS variant LaunchDaemons pruning & security boundaries audit (when present)
+if [ -f "$SYNC/scripts/pack/sanitize_security_daemons.py" ]; then
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$SYNC" "$STAGE/LaunchDaemons" <<'PYSEC'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.pack.sanitize_security_daemons import (
+    sanitize_launch_daemons_dir,
+    assert_security_daemons_audit_ok,
+)
+sec_ld_report = sanitize_launch_daemons_dir(Path(sys.argv[2]), apply=True)
+assert_security_daemons_audit_ok(sec_ld_report)
+print("  sanitize_security_daemons OK:", sec_ld_report.get("pruned"), sec_ld_report.get("boundaries_ok"))
+PYSEC
+fi
 
 # 3c. GPU Phase G5..G9 ({gpu_tier} PAC00) read-only copy from /root/hakios-nx789j-gpu/out
 TURNIP_SRC="{turnip_remote_path}"
@@ -1647,7 +1734,7 @@ test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
 test -s "$STAGE/bin/rwtouch"
 "$CODESIGN" -v "$STAGE/bin/rwtouch"
-python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.apple.passd.plist" <<'PYCHK'
+python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.apple.passd.plist" "$STAGE/LaunchDaemons/com.redwood.hotd.plist" <<'PYCHK'
 import plistlib, sys
 from pathlib import Path
 v53 = plistlib.loads(Path(sys.argv[1]).read_bytes())["Version4"]
@@ -1721,7 +1808,13 @@ assert passd_pl["Label"] == "com.apple.passd"
 assert passd_pl["RunAtLoad"] is False and passd_pl["KeepAlive"] is False and passd_pl["EnablePressuredExit"] is True
 assert "LaunchEvents" not in passd_pl and "PublishesEvents" not in passd_pl and "Disabled" not in passd_pl
 assert set(passd_pl["MachServices"].keys()) == {{"com.apple.passd.in-app-payment", "com.apple.passd.payment", "com.apple.passd.library", "com.apple.passd.assertions"}}
-print("  POST-OVERLAY ALL t155-full-platform v29 + BB + Cam M0 (384/512M) + Files/ShareSheet/sharingd/corespotlightservice/passd + Wave-2/3/4 Jetsam/bluetoothd/rwtouch ASSERTIONS PASS!")
+hotd_pl = plistlib.loads(Path(sys.argv[10]).read_bytes())
+assert hotd_pl["Label"] == "com.redwood.hotd"
+assert hotd_pl["ProcessType"] == "Interactive"
+assert hotd_pl["LegacyTimers"] is True
+assert hotd_pl["ExitTimeOut"] == 3
+assert hotd_pl["KeepAlive"] is True and hotd_pl["RunAtLoad"] is True and hotd_pl["EnablePressuredExit"] is False
+print("  POST-OVERLAY ALL t155-full-platform v29 + BB + Cam M0 (384/512M) + Files/ShareSheet/sharingd/corespotlightservice/passd/hotd-Interactive + Wave-2/3/4 Jetsam/bluetoothd/rwtouch ASSERTIONS PASS!")
 PYCHK
 
 echo "=== [4/7] Packing root-t155-fp.apfs + apfsck -cw + isolated apfs-tool census (Wave-2 0-udiv apfs_lib.c) ==="

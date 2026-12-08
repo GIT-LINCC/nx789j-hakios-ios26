@@ -22,17 +22,24 @@ set -euo pipefail
 RO_BASE="/root/hakios-nx789j"
 PERF_ROOT="/root/hakios-nx789j-sysopt/build"
 SYNC="/root/hakios-nx789j-sysopt/sync"
+SOURCE_REPO=""
 OUT_DIR="$PERF_ROOT/out"
 CLEAN=0
 SKIP_TESTS=0
+SYNC_CHECK_ONLY=0
+NO_AUTO_BACKFILL="${PERF1_NO_AUTO_BACKFILL:-0}"
 JOBS="${PERF_JOBS:-$(nproc)}"
+SCRIPT_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --clean) CLEAN=1; shift ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
+    --sync-check-only) SYNC_CHECK_ONLY=1; shift ;;
+    --no-auto-backfill) NO_AUTO_BACKFILL=1; shift ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --sync-dir) SYNC="$2"; shift 2 ;;
+    --source-repo) SOURCE_REPO="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --perf-root) PERF_ROOT="$2"; shift 2 ;;
     *) echo "ERROR: Unknown argument: $1" >&2; exit 2 ;;
@@ -48,6 +55,241 @@ for p in "$PERF_ROOT" "$SYNC" "$OUT_DIR"; do
       ;;
   esac
 done
+
+# Single source of truth for directories, key files, and host ASan+UBSan suites
+# required inside $SYNC before step [6/7] (prevents partial sync false failures such
+# as missing userland/cam3ad/* in test_cam_native_n1b_n2_host.py).
+REQUIRED_SYNC_SUBDIRS=(
+  "patches/xnu-12377"
+  "usbcdc"
+  "userland"
+  "userland/cam3ad"
+  "scripts/kernel"
+  "scripts/gpu2"
+  "scripts/pack"
+  "scripts/host"
+)
+
+REQUIRED_SYNC_FILES=(
+  "patches/apple-auth-store-v1-md.patch"
+  "userland/cam3ad/cam3ad_csl_shim.h"
+  "userland/cam3ad/cam3ad_csl_shim.c"
+  "userland/cam3ad/cam3ad_swreg.h"
+  "userland/cam3ad/cam3ad_swreg.c"
+  "userland/cam3ad/cam3ad_ipc.h"
+  "userland/cam3ad/cam3ad_hwliq.h"
+  "userland/cam3ad/cam3ad_hwliq.c"
+  "userland/cam3ad/cam3ad_ofehwl.h"
+  "userland/cam3ad/cam3ad_ofehwl.c"
+  "userland/cam3ad/cam3ad_ipehwl.h"
+  "userland/cam3ad/cam3ad_ipehwl.c"
+  "userland/cam3ad/cam3ad_m2_cdm.c"
+  "userland/cam3ad/cam3ad_main.c"
+  "userland/cam3ad/bionic_elf.c"
+  "userland/cam3ad/bionic_shims.c"
+  "userland/cam3ad_client.h"
+  "userland/cam3ad_client.c"
+  "userland/camera_isp_spectra.h"
+  "userland/camera_isp_spectra.c"
+  "userland/hotd.c"
+  "userland/init.c"
+  "scripts/host/hot.py"
+  "scripts/pack/pack_t155_full_platform.py"
+)
+
+HOST_SUITES=(
+  scripts/kernel/test_sysopt_host.py
+  scripts/kernel/test_sysopt_wave2_host.py
+  scripts/kernel/test_sysopt_wave3_host.py
+  scripts/kernel/test_sysopt_wave4_host.py
+  scripts/kernel/test_sysopt_wave5_host.py
+  scripts/kernel/test_sysopt_wave6_host.py
+  scripts/kernel/test_sysopt_wave7_host.py
+  scripts/kernel/test_sysopt_wave8_host.py
+  scripts/kernel/test_sysopt_wave9_host.py
+  scripts/kernel/test_audio_adsp_idle_host.py
+  scripts/kernel/test_v22_usb_torch_idle_host.py
+  scripts/kernel/test_v23_usb_battmgr_qmp_host.py
+  scripts/kernel/test_p1_t124_host.py
+  scripts/kernel/test_gpu_g9_host.py
+  scripts/kernel/test_gpu_g11_host.py
+  scripts/kernel/test_gpu_opt_g1_host.py
+  scripts/kernel/test_gpu_boost_t130_host.py
+  scripts/kernel/test_fb_m2_t132v5_host.py
+  scripts/kernel/test_fan_t129_host.py
+  scripts/gpu2/test_turnip_redwood_g1_host.py
+  scripts/gpu2/test_metal_plugin_g1_host.py
+  scripts/gpu2/test_gpu_g4_host.py
+  scripts/kernel/test_cam_gdsc_host.py
+  scripts/kernel/test_spectra_t141_host.py
+  scripts/kernel/test_cam_t126_host.py
+  scripts/kernel/test_cam3ad_t151_host.py
+  scripts/kernel/test_cam_native_n1b_n2_host.py
+  scripts/kernel/test_af_t153_host.py
+  scripts/kernel/test_cam_ofehwl_host.py
+  scripts/kernel/test_cam_ipehwl_host.py
+  scripts/kernel/test_cam_spectra_exec_host.py
+  scripts/kernel/test_iris_t135_host.py
+  scripts/kernel/test_cam_video_slomo_host.py
+  scripts/kernel/test_cam_multicam_modes_host.py
+  scripts/kernel/test_bt_host.py
+  scripts/kernel/test_audio_adv_host.py
+  scripts/kernel/test_audiomxd_stub_host.py
+  scripts/kernel/test_usb_drd_xhci_host.py
+  scripts/kernel/test_nfc_nci_host.py
+  scripts/kernel/test_gps_host.py
+  scripts/kernel/test_fingerprint_host.py
+  scripts/kernel/test_fp_persona_host.py
+  scripts/kernel/test_bb_efs_host.py
+  scripts/kernel/test_mpss_m1_host.py
+  scripts/kernel/test_mpss_m2_host.py
+  scripts/kernel/test_bb_m3_host.py
+  scripts/kernel/test_ipa_v55_host.py
+  scripts/kernel/test_ipsec_3des_host.py
+  scripts/kernel/test_voice_audio_m7_host.py
+  scripts/kernel/test_iris_venc_host.py
+  scripts/kernel/test_cam_m2_dynamic_cdm_host.py
+  scripts/kernel/test_keystore_passcode_host.py
+  scripts/kernel/test_acm_passcode_host.py
+  scripts/kernel/test_effaceable_storage_host.py
+  scripts/kernel/test_bio_face_host.py
+  scripts/kernel/test_store26_host.py
+  scripts/kernel/test_ne26_host.py
+  scripts/kernel/test_dualboot_hotd_pull_sync_ufs_host.py
+)
+
+copy_missing_tree() {
+  local src_tree="${1%/}"
+  local dst_tree="${2%/}"
+  local copied=0
+  mkdir -p "$dst_tree"
+  while IFS= read -r -d '' src_item; do
+    local rel="${src_item#"$src_tree"/}"
+    [ -n "$rel" ] || continue
+    local dst_item="$dst_tree/$rel"
+    if [ -d "$src_item" ] && [ ! -L "$src_item" ]; then
+      mkdir -p "$dst_item"
+    elif [ ! -e "$dst_item" ] && [ ! -L "$dst_item" ]; then
+      mkdir -p "$(dirname "$dst_item")"
+      cp -a "$src_item" "$dst_item"
+      copied=$((copied + 1))
+    fi
+  done < <(find "$src_tree" -mindepth 1 -print0)
+  printf '%d' "$copied"
+}
+
+sync_required_host_test_trees() {
+  mkdir -p "$SYNC"
+  local sync_real
+  sync_real="$(realpath -m "$SYNC")"
+
+  if [ -n "$SOURCE_REPO" ]; then
+    if [ ! -d "$SOURCE_REPO" ]; then
+      echo "ERROR: --source-repo does not exist: $SOURCE_REPO" >&2
+      exit 2
+    fi
+    local src_real
+    src_real="$(realpath -m "$SOURCE_REPO")"
+    if [ "$src_real" != "$sync_real" ]; then
+      local rel
+      for rel in patches usbcdc userland scripts/kernel scripts/gpu2 scripts/pack scripts/host; do
+        if [ -d "$SOURCE_REPO/$rel" ]; then
+          mkdir -p "$SYNC/$rel"
+          cp -a "$SOURCE_REPO/$rel/." "$SYNC/$rel/"
+        fi
+      done
+      echo "  SYNC_SOURCE_REPO: synchronized required subtrees from $SOURCE_REPO -> $SYNC"
+    fi
+    return 0
+  fi
+
+  if [ "$NO_AUTO_BACKFILL" -eq 1 ]; then
+    return 0
+  fi
+
+  # Auto-backfill missing subtrees/files from script checkout or default sync tree
+  # without clobbering any file already staged inside $SYNC.
+  local -a candidates=()
+  local cand cand_real
+  for cand in "$SCRIPT_REPO_ROOT" "/root/hakios-nx789j-sysopt/sync"; do
+    [ -d "$cand" ] || continue
+    cand_real="$(realpath -m "$cand")"
+    [ "$cand_real" = "$sync_real" ] && continue
+    candidates+=("$cand")
+  done
+  [ "${#candidates[@]}" -gt 0 ] || return 0
+
+  local backfilled=0
+  local rel n
+  for rel in "${REQUIRED_SYNC_SUBDIRS[@]}" "patches/gpu" "patches/gpu2"; do
+    for cand in "${candidates[@]}"; do
+      if [ -d "$cand/$rel" ]; then
+        if [ ! -d "$SYNC/$rel" ]; then
+          mkdir -p "$SYNC/$rel"
+          cp -a "$cand/$rel/." "$SYNC/$rel/"
+          backfilled=$((backfilled + 1))
+          echo "  SYNC_BACKFILL_DIR: $rel <- $cand/$rel"
+        elif [ "$rel" = "userland/cam3ad" ] || [ "$rel" = "userland" ] || [ "$rel" = "scripts/kernel" ] || [ "$rel" = "scripts/gpu2" ]; then
+          n="$(copy_missing_tree "$cand/$rel" "$SYNC/$rel")"
+          if [ "$n" -gt 0 ]; then
+            backfilled=$((backfilled + n))
+            echo "  SYNC_BACKFILL_FILES: $rel (+$n missing entries) <- $cand/$rel"
+          fi
+        fi
+        break
+      fi
+    done
+  done
+
+  for rel in "${REQUIRED_SYNC_FILES[@]}" "${HOST_SUITES[@]}"; do
+    [ -e "$SYNC/$rel" ] && continue
+    for cand in "${candidates[@]}"; do
+      if [ -e "$cand/$rel" ]; then
+        mkdir -p "$(dirname "$SYNC/$rel")"
+        cp -a "$cand/$rel" "$SYNC/$rel"
+        backfilled=$((backfilled + 1))
+        echo "  SYNC_BACKFILL_FILE: $rel <- $cand/$rel"
+        break
+      fi
+    done
+  done
+  if [ "$backfilled" -gt 0 ]; then
+    echo "  SYNC_BACKFILL_DONE: filled $backfilled missing item(s) in $SYNC"
+  fi
+}
+
+verify_host_test_sync_preflight() {
+  local -a missing=()
+  local rel
+  for rel in "${REQUIRED_SYNC_SUBDIRS[@]}"; do
+    [ -d "$SYNC/$rel" ] || missing+=("$rel/")
+  done
+  for rel in "${REQUIRED_SYNC_FILES[@]}"; do
+    [ -f "$SYNC/$rel" ] || missing+=("$rel")
+  done
+  for rel in "${HOST_SUITES[@]}"; do
+    [ -f "$SYNC/$rel" ] || missing+=("$rel")
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "ERROR: Incomplete \$SYNC tree for [6/7] host tests ($SYNC): ${#missing[@]} missing item(s):" >&2
+    for rel in "${missing[@]}"; do
+      echo "  MISSING: $rel" >&2
+    done
+    echo "HINT: Re-run with --source-repo <full-repo-dir> or sync userland/cam3ad and scripts/* into $SYNC" >&2
+    exit 1
+  fi
+  echo "  SYNC_PREFLIGHT_OK: subdirs=${#REQUIRED_SYNC_SUBDIRS[@]} key_files=${#REQUIRED_SYNC_FILES[@]} suites=${#HOST_SUITES[@]}"
+}
+
+sync_required_host_test_trees
+if [ "$SYNC_CHECK_ONLY" -eq 1 ]; then
+  verify_host_test_sync_preflight
+  echo "PERF1_SYNC_PREFLIGHT_OK sync=$SYNC subdirs=${#REQUIRED_SYNC_SUBDIRS[@]} files=${#REQUIRED_SYNC_FILES[@]} suites=${#HOST_SUITES[@]}"
+  exit 0
+fi
+if [ "$SKIP_TESTS" -eq 0 ]; then
+  verify_host_test_sync_preflight
+fi
 
 XNU="$PERF_ROOT/xnu-12377"
 STAGE="$PERF_ROOT/stage"
@@ -1087,7 +1329,8 @@ PY
 
 TEST_FAIL=0
 if [ "$SKIP_TESTS" -eq 0 ]; then
-  echo "=== [6/7] Running ALL 28 Host ASan+UBSan Suites (7 Sysopt + 3 GPU + 12 Camera/N3b/Iris + 2 BT/Audio + 2 USB/NFC + 2 Bio/GNSS) ==="
+  echo "=== [6/7] Running ALL ${#HOST_SUITES[@]} Host ASan+UBSan Suites ==="
+  verify_host_test_sync_preflight
   HOST_TEST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   export SPECTRA_SPG3_BIN="$RO_BASE/tmp_test/stage2_trial154_root/fw/spectra_golden_p3.bin"
   export HAKIOS_XNU_BASE="$RO_BASE"
@@ -1096,72 +1339,18 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
   export IRIS_STOCK_MBN="$RO_BASE/tmp_test/stage2_trial154_root/fw/vpu35_4v.mbn"
   export CAM3AD_TUNED_BIN="$RO_BASE/stock_re_full/com.zte.tuned.zte_ov50e40_aston.bin"
   mkdir -p "$CAM_N1B_N2_WORK" "$SPECTRA_EXEC_WORK"
-  for suite_rel in \
-    scripts/kernel/test_sysopt_host.py \
-    scripts/kernel/test_sysopt_wave2_host.py \
-    scripts/kernel/test_sysopt_wave3_host.py \
-    scripts/kernel/test_sysopt_wave4_host.py \
-    scripts/kernel/test_sysopt_wave5_host.py \
-    scripts/kernel/test_sysopt_wave6_host.py \
-    scripts/kernel/test_sysopt_wave7_host.py \
-    scripts/kernel/test_sysopt_wave8_host.py \
-    scripts/kernel/test_sysopt_wave9_host.py \
-    scripts/kernel/test_audio_adsp_idle_host.py \
-    scripts/kernel/test_v22_usb_torch_idle_host.py \
-    scripts/kernel/test_v23_usb_battmgr_qmp_host.py \
-    scripts/kernel/test_p1_t124_host.py \
-    scripts/kernel/test_gpu_g9_host.py \
-    scripts/kernel/test_gpu_g11_host.py \
-    scripts/kernel/test_gpu_opt_g1_host.py \
-    scripts/kernel/test_gpu_boost_t130_host.py \
-    scripts/kernel/test_fb_m2_t132v5_host.py \
-    scripts/kernel/test_fan_t129_host.py \
-    scripts/gpu2/test_turnip_redwood_g1_host.py \
-    scripts/gpu2/test_metal_plugin_g1_host.py \
-    scripts/gpu2/test_gpu_g4_host.py \
-    scripts/kernel/test_cam_gdsc_host.py \
-    scripts/kernel/test_spectra_t141_host.py \
-    scripts/kernel/test_cam_t126_host.py \
-    scripts/kernel/test_cam3ad_t151_host.py \
-    scripts/kernel/test_cam_native_n1b_n2_host.py \
-    scripts/kernel/test_af_t153_host.py \
-    scripts/kernel/test_cam_ofehwl_host.py \
-    scripts/kernel/test_cam_ipehwl_host.py \
-    scripts/kernel/test_cam_spectra_exec_host.py \
-    scripts/kernel/test_iris_t135_host.py \
-    scripts/kernel/test_cam_video_slomo_host.py \
-    scripts/kernel/test_cam_multicam_modes_host.py \
-    scripts/kernel/test_bt_host.py \
-    scripts/kernel/test_audio_adv_host.py \
-    scripts/kernel/test_audiomxd_stub_host.py \
-    scripts/kernel/test_usb_drd_xhci_host.py \
-    scripts/kernel/test_nfc_nci_host.py \
-    scripts/kernel/test_gps_host.py \
-    scripts/kernel/test_fingerprint_host.py \
-    scripts/kernel/test_fp_persona_host.py \
-    scripts/kernel/test_bb_efs_host.py \
-    scripts/kernel/test_mpss_m1_host.py \
-    scripts/kernel/test_mpss_m2_host.py \
-    scripts/kernel/test_bb_m3_host.py \
-    scripts/kernel/test_ipa_v55_host.py \
-    scripts/kernel/test_ipsec_3des_host.py \
-    scripts/kernel/test_voice_audio_m7_host.py \
-    scripts/kernel/test_iris_venc_host.py \
-    scripts/kernel/test_cam_m2_dynamic_cdm_host.py \
-    scripts/kernel/test_keystore_passcode_host.py \
-    scripts/kernel/test_acm_passcode_host.py \
-    scripts/kernel/test_effaceable_storage_host.py \
-    scripts/kernel/test_bio_face_host.py \
-    scripts/kernel/test_store26_host.py \
-    scripts/kernel/test_ne26_host.py; do
+  for suite_rel in "${HOST_SUITES[@]}"; do
     suite="$(basename "$suite_rel")"
     echo "--- Running $suite ---"
     suite_args=()
-    if [ "$suite" = "test_cam_t126_host.py" ] || \
+    if [ "$suite" = "test_spectra_t141_host.py" ] || \
+       [ "$suite" = "test_cam_t126_host.py" ] || \
        [ "$suite" = "test_cam3ad_t151_host.py" ] || \
        [ "$suite" = "test_cam_native_n1b_n2_host.py" ] || \
        [ "$suite" = "test_af_t153_host.py" ] || \
-       [ "$suite" = "test_cam_spectra_exec_host.py" ]; then
+       [ "$suite" = "test_cam_spectra_exec_host.py" ] || \
+       [ "$suite" = "test_cam_m2_dynamic_cdm_host.py" ] || \
+       [ "$suite" = "test_dualboot_hotd_pull_sync_ufs_host.py" ]; then
       suite_args=("$SYNC")
     fi
     if ! env -u HOST_CC -u CC OUT_DIR="$SPECTRA_EXEC_WORK" PATH="$HOST_TEST_PATH" python3 "$SYNC/$suite_rel" "${suite_args[@]}"; then

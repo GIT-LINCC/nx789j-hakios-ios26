@@ -19,19 +19,24 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #ifndef HOTD_HOST_TEST
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/task_policy.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <pthread/qos.h>
 #include <sys/mount.h>
 #include <sys/sysctl.h>
 #endif
@@ -44,6 +49,12 @@ extern char **environ;
 #define HOT_TUN_TX_CAP  65536u
 #define HOT_TUN_TX_FLAG_EOF    (1u << 0)
 #define HOT_TUN_CLOSE_SHUT_WR  (1u << 0)
+#define HOTD_RX_BUF_CAP         65536u
+#define HOTD_BACKOFF_MIN_US     1000u
+#define HOTD_BACKOFF_MAX_US     50000u
+#define HOTD_READ_EOF_MAX_RETRY 10u
+#define HOTD_WRITE_ZERO_MAX_RETRY 16u
+#define HOTD_TUN_WAIT_MAX_MS    250u
 
 #define OP_PING        1u
 #define OP_PUT_BEGIN   2u
@@ -84,6 +95,197 @@ static uint8_t req_buf[HOT_MAX_PAYLOAD + 16];
 static uint8_t rep_buf[HOT_MAX_PAYLOAD + 16];
 static time_t start_time;
 static volatile sig_atomic_t g_stop;
+static bool g_redwood_lib_needs_overlay;
+
+static uint32_t hotd_backoff_next_us(uint32_t cur_us, uint32_t max_us)
+{
+    if (max_us < HOTD_BACKOFF_MIN_US) max_us = HOTD_BACKOFF_MIN_US;
+    if (cur_us < HOTD_BACKOFF_MIN_US) return HOTD_BACKOFF_MIN_US;
+    if (cur_us >= max_us) return max_us;
+    uint32_t nxt = (cur_us > (max_us / 2u)) ? max_us : (cur_us * 2u);
+    return (nxt > max_us) ? max_us : nxt;
+}
+
+static void hotd_sleep_us(uint32_t us)
+{
+    if (us == 0u || g_stop) return;
+    struct timespec ts;
+    ts.tv_sec = (time_t)(us / 1000000u);
+    ts.tv_nsec = (long)((us % 1000000u) * 1000u);
+    (void)nanosleep(&ts, NULL);
+}
+
+static uint64_t hotd_monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) == 0) {
+        return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000L);
+    }
+    return 0ULL;
+}
+
+static uint32_t hotd_clamp_tun_wait_ms(uint32_t wait_ms)
+{
+    return (wait_ms > HOTD_TUN_WAIT_MAX_MS) ? HOTD_TUN_WAIT_MAX_MS : wait_ms;
+}
+
+#ifndef HOTD_HOST_TEST
+static void hotd_configure_interactive_policy(void)
+{
+    /* Opt out of XNU background/daemon 100 ms timer coalescing so both hotd and
+     * every OP_RUN child spawned via posix_spawn get precise Interactive timers. */
+    (void)setpriority(PRIO_DARWIN_PROCESS, 0, 0);
+    (void)setpriority(PRIO_DARWIN_THREAD, 0, 0);
+    struct task_qos_policy qos;
+    qos.task_latency_qos_tier = LATENCY_QOS_TIER_0;
+    qos.task_throughput_qos_tier = THROUGHPUT_QOS_TIER_0;
+    (void)task_policy_set(mach_task_self(), TASK_BASE_QOS_POLICY,
+                          (task_policy_t)&qos, TASK_QOS_POLICY_COUNT);
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+#endif
+
+struct hotd_rx_buf {
+    uint8_t  data[HOTD_RX_BUF_CAP];
+    size_t   pos;
+    size_t   len;
+    uint64_t read_syscalls;
+    uint64_t backoff_sleeps;
+};
+
+static void hotd_rx_reset(struct hotd_rx_buf *rx)
+{
+    rx->pos = 0u;
+    rx->len = 0u;
+    rx->read_syscalls = 0ULL;
+    rx->backoff_sleeps = 0ULL;
+}
+
+static int hotd_rx_fill(int fd, struct hotd_rx_buf *rx)
+{
+    uint32_t backoff_us = 0u;
+#ifndef HOTD_HOST_TEST
+    uint32_t eof_retries = 0u;
+#endif
+    rx->pos = 0u;
+    rx->len = 0u;
+    for (;;) {
+        if (g_stop) return -1;
+        rx->read_syscalls++;
+        ssize_t r = read(fd, rx->data, sizeof(rx->data));
+        if (r > 0) {
+            rx->len = (size_t)r;
+            return 0;
+        }
+        if (r == 0) {
+#ifdef HOTD_HOST_TEST
+            return -1;
+#else
+            if (g_stop) return -1;
+            if (++eof_retries >= HOTD_READ_EOF_MAX_RETRY) return -1;
+            backoff_us = hotd_backoff_next_us(backoff_us, HOTD_BACKOFF_MAX_US);
+            rx->backoff_sleeps++;
+            hotd_sleep_us(backoff_us);
+#endif
+        } else {
+            if (errno == EINTR) {
+                if (g_stop) return -1;
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (g_stop) return -1;
+                backoff_us = hotd_backoff_next_us(backoff_us, HOTD_BACKOFF_MAX_US);
+                rx->backoff_sleeps++;
+                hotd_sleep_us(backoff_us);
+                continue;
+            }
+            return -1;
+        }
+    }
+}
+
+static int hotd_rx_read_exact(int fd, struct hotd_rx_buf *rx, uint8_t *buf, size_t n)
+{
+    size_t off = 0u;
+    uint32_t backoff_us = 0u;
+#ifndef HOTD_HOST_TEST
+    uint32_t eof_retries = 0u;
+#endif
+    while (off < n) {
+        if (g_stop) return -1;
+        if (rx->pos < rx->len) {
+            size_t avail = rx->len - rx->pos;
+            size_t take = (n - off < avail) ? (n - off) : avail;
+            memcpy(buf + off, rx->data + rx->pos, take);
+            rx->pos += take;
+            off += take;
+            continue;
+        }
+        size_t rem = n - off;
+        if (rem >= sizeof(rx->data)) {
+            /* Direct read into destination buffer for large payloads (0 extra copy) */
+            rx->read_syscalls++;
+            ssize_t r = read(fd, buf + off, rem);
+            if (r > 0) {
+                off += (size_t)r;
+                backoff_us = 0u;
+#ifndef HOTD_HOST_TEST
+                eof_retries = 0u;
+#endif
+            } else if (r == 0) {
+#ifdef HOTD_HOST_TEST
+                return -1;
+#else
+                if (g_stop) return -1;
+                if (++eof_retries >= HOTD_READ_EOF_MAX_RETRY) return -1;
+                backoff_us = hotd_backoff_next_us(backoff_us, HOTD_BACKOFF_MAX_US);
+                rx->backoff_sleeps++;
+                hotd_sleep_us(backoff_us);
+#endif
+            } else {
+                if (errno == EINTR) {
+                    if (g_stop) return -1;
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    if (g_stop) return -1;
+                    backoff_us = hotd_backoff_next_us(backoff_us, HOTD_BACKOFF_MAX_US);
+                    rx->backoff_sleeps++;
+                    hotd_sleep_us(backoff_us);
+                    continue;
+                }
+                return -1;
+            }
+        } else {
+            if (hotd_rx_fill(fd, rx) < 0) return -1;
+        }
+    }
+    return 0;
+}
+
+static int hotd_rx_read_frame_magic(int fd, struct hotd_rx_buf *rx)
+{
+    static const uint8_t want[4] = {'H', 'O', 'T', '1'};
+    size_t matched = 0u;
+    while (matched < 4u) {
+        if (rx->pos >= rx->len) {
+            if (hotd_rx_fill(fd, rx) < 0) return -1;
+        }
+        while (rx->pos < rx->len && matched < 4u) {
+            uint8_t b = rx->data[rx->pos++];
+            if (b == want[matched]) {
+                matched++;
+            } else {
+                matched = (b == want[0]) ? 1u : 0u;
+            }
+        }
+    }
+    return 0;
+}
 
 static void on_term_signal(int sig)
 {
@@ -131,64 +333,125 @@ static void klog(const char *fmt, ...)
 #endif
 }
 
+#ifdef HOTD_HOST_TEST
 static int read_exact(int fd, uint8_t *buf, size_t n)
 {
-    size_t off = 0;
+    size_t off = 0u;
+    uint32_t backoff_us = 0u;
     while (off < n) {
         if (g_stop) return -1;
         ssize_t r = read(fd, buf + off, n - off);
         if (r > 0) {
             off += (size_t)r;
+            backoff_us = 0u;
         } else if (r == 0) {
-#ifdef HOTD_HOST_TEST
             return -1;
-#else
-            if (g_stop) return -1;
-            usleep(1000);
-#endif
         } else {
             if (errno == EINTR) {
                 if (g_stop) return -1;
                 continue;
             }
-            if (errno == EAGAIN) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (g_stop) return -1;
+                backoff_us = hotd_backoff_next_us(backoff_us, HOTD_BACKOFF_MAX_US);
+                hotd_sleep_us(backoff_us);
+                continue;
+            }
             return -1;
         }
     }
     return 0;
 }
+#endif
 
 static int write_exact(int fd, const uint8_t *buf, size_t n)
 {
-    size_t off = 0;
+    size_t off = 0u;
+    uint32_t backoff_us = 0u;
+    uint32_t zero_retries = 0u;
     while (off < n) {
         if (g_stop) return -1;
         ssize_t w = write(fd, buf + off, n - off);
         if (w > 0) {
             off += (size_t)w;
-        } else if (w < 0) {
+            backoff_us = 0u;
+            zero_retries = 0u;
+        } else if (w == 0) {
+            if (g_stop || ++zero_retries >= HOTD_WRITE_ZERO_MAX_RETRY) return -1;
+            backoff_us = hotd_backoff_next_us(backoff_us, HOTD_BACKOFF_MAX_US);
+            hotd_sleep_us(backoff_us);
+        } else {
             if (errno == EINTR) {
                 if (g_stop) return -1;
                 continue;
             }
-            if (errno == EAGAIN) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (g_stop) return -1;
+                backoff_us = hotd_backoff_next_us(backoff_us, HOTD_BACKOFF_MAX_US);
+                hotd_sleep_us(backoff_us);
+                continue;
+            }
             return -1;
         }
     }
     return 0;
 }
 
-static int read_frame_magic(int fd)
+static int writev_exact(int fd, const void *p0, size_t n0, const void *p1, size_t n1)
 {
-    static const uint8_t want[4] = {'H', 'O', 'T', '1'};
-    size_t matched = 0;
-    uint8_t b;
-    while (matched < 4u) {
-        if (read_exact(fd, &b, 1u) < 0) return -1;
-        if (b == want[matched]) {
-            matched++;
+    if (n1 == 0u) return write_exact(fd, (const uint8_t *)p0, n0);
+    if (n0 == 0u) return write_exact(fd, (const uint8_t *)p1, n1);
+    const uint8_t *b0 = (const uint8_t *)p0;
+    const uint8_t *b1 = (const uint8_t *)p1;
+    size_t o0 = 0u, o1 = 0u;
+    uint32_t backoff_us = 0u;
+    uint32_t zero_retries = 0u;
+    while (o0 < n0 || o1 < n1) {
+        if (g_stop) return -1;
+        struct iovec iov[2];
+        int iovcnt = 0;
+        if (o0 < n0) {
+            iov[iovcnt].iov_base = (void *)(uintptr_t)(b0 + o0);
+            iov[iovcnt].iov_len = n0 - o0;
+            iovcnt++;
+        }
+        if (o1 < n1) {
+            iov[iovcnt].iov_base = (void *)(uintptr_t)(b1 + o1);
+            iov[iovcnt].iov_len = n1 - o1;
+            iovcnt++;
+        }
+        ssize_t w = writev(fd, iov, iovcnt);
+        if (w > 0) {
+            size_t rem = (size_t)w;
+            if (o0 < n0) {
+                size_t a0 = n0 - o0;
+                size_t take0 = (rem < a0) ? rem : a0;
+                o0 += take0;
+                rem -= take0;
+            }
+            if (rem > 0u && o1 < n1) {
+                size_t a1 = n1 - o1;
+                size_t take1 = (rem < a1) ? rem : a1;
+                o1 += take1;
+            }
+            backoff_us = 0u;
+            zero_retries = 0u;
+        } else if (w == 0) {
+            if (g_stop || ++zero_retries >= HOTD_WRITE_ZERO_MAX_RETRY) return -1;
+            backoff_us = hotd_backoff_next_us(backoff_us, HOTD_BACKOFF_MAX_US);
+            hotd_sleep_us(backoff_us);
         } else {
-            matched = (b == want[0]) ? 1u : 0u;
+            if (errno == EINTR) {
+                if (g_stop) return -1;
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (g_stop) return -1;
+                backoff_us = hotd_backoff_next_us(backoff_us, HOTD_BACKOFF_MAX_US);
+                hotd_sleep_us(backoff_us);
+                continue;
+            }
+            return -1;
         }
     }
     return 0;
@@ -202,9 +465,7 @@ static int send_reply(int fd, uint32_t seq, uint32_t status, const void *payload
     hdr.seq = seq;
     hdr.payload_len = len;
     hdr.payload_crc32 = crc32_calc(payload, len);
-    if (write_exact(fd, (const uint8_t *)&hdr, sizeof(hdr)) < 0) return -1;
-    if (len > 0 && write_exact(fd, (const uint8_t *)payload, len) < 0) return -1;
-    return 0;
+    return writev_exact(fd, &hdr, sizeof(hdr), payload, len);
 }
 
 static int send_text(int fd, uint32_t seq, uint32_t status, const char *fmt, ...)
@@ -244,6 +505,10 @@ static void upload_abort(void)
     up.expected = up.received = 0;
 }
 
+#ifndef HOTD_HOST_TEST
+static bool ensure_writable_redwood_lib_materialize(void);
+#endif
+
 static void handle_put_begin(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
 {
     if (len < 13u) {
@@ -266,6 +531,13 @@ static void handle_put_begin(int fd, uint32_t seq, const uint8_t *p, uint32_t le
     up.target[strnlen(up.target, sizeof(up.target) - 1)] = '\0';
     snprintf(up.tmp, sizeof(up.tmp), "%s.hot.tmp", up.target);
     int ufd = open(up.tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+#ifndef HOTD_HOST_TEST
+    if (ufd < 0 && errno == EROFS && strncmp(up.target, "/redwood/lib/", 13) == 0) {
+        if (ensure_writable_redwood_lib_materialize()) {
+            ufd = open(up.tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        }
+    }
+#endif
     if (ufd < 0) {
         int e = errno;
         send_text(fd, seq, (uint32_t)e, "open %s failed: %s", up.tmp, strerror(e));
@@ -383,20 +655,31 @@ static void handle_get_file(int fd, uint32_t seq, const uint8_t *p, uint32_t len
         send_text(fd, seq, (uint32_t)e, "fstat: %s", strerror(e));
         return;
     }
-    uint64_t fsz = (uint64_t)st.st_size;
+    uint64_t fsz = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
     memcpy(rep_buf, &fsz, 8);
-    ssize_t got = 0;
-    if (max_len > 0 && off < fsz) {
-        got = pread(rfd, rep_buf + 8, max_len, (off_t)off);
-        if (got < 0) {
-            int e = errno;
-            close(rfd);
-            send_text(fd, seq, (uint32_t)e, "pread: %s", strerror(e));
-            return;
+    size_t got = 0u;
+    if (max_len > 0u && off < fsz) {
+        uint64_t rem64 = fsz - off;
+        size_t want = (rem64 < (uint64_t)max_len) ? (size_t)rem64 : (size_t)max_len;
+        while (got < want) {
+            ssize_t r = pread(rfd, rep_buf + 8u + got, want - got, (off_t)(off + (uint64_t)got));
+            if (r > 0) {
+                got += (size_t)r;
+            } else if (r == 0) {
+                break;
+            } else if (errno == EINTR) {
+                if (g_stop) break;
+                continue;
+            } else {
+                int e = errno;
+                close(rfd);
+                send_text(fd, seq, (uint32_t)e, "pread: %s", strerror(e));
+                return;
+            }
         }
     }
     close(rfd);
-    send_reply(fd, seq, 0, rep_buf, (uint32_t)(8 + got));
+    send_reply(fd, seq, 0, rep_buf, (uint32_t)(8u + got));
 }
 
 static void handle_stat(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
@@ -440,12 +723,19 @@ static void handle_revert(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
         send_text(fd, seq, EINVAL, "revert only supports /redwood/ paths");
         return;
     }
+    if (g_redwood_lib_needs_overlay && strncmp(path, "/redwood/lib/", 13) == 0) {
+        struct stat cur_st;
+        if (lstat(path, &cur_st) == 0) {
+            send_text(fd, seq, 0, "already pristine baseline %s (read-only)", path);
+            return;
+        }
+    }
     char base[600];
-    snprintf(base, sizeof(base), "/private/var/redwood-lib-orig/%s",
-             strncmp(path, "/redwood/lib/", 13) == 0 ? path + 13 : path + 9);
     struct stat st;
+    snprintf(base, sizeof(base), "/private/preboot/redwood/%s", path + 9);
     if (lstat(base, &st) < 0) {
-        snprintf(base, sizeof(base), "/private/preboot/redwood/%s", path + 9);
+        snprintf(base, sizeof(base), "/private/var/redwood-lib-orig/%s",
+                 strncmp(path, "/redwood/lib/", 13) == 0 ? path + 13 : path + 9);
     }
     if (lstat(base, &st) < 0) {
         int e = errno;
@@ -637,20 +927,22 @@ static void handle_run(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
         send_text(fd, seq, (uint32_t)rc, "posix_spawn %s failed: %s", argv[0], strerror(rc));
         return;
     }
+#ifndef HOTD_HOST_TEST
+    /* Ensure spawned child does not inherit PRIO_DARWIN_BG timer coalescing */
+    (void)setpriority(PRIO_DARWIN_PROCESS, (id_t)pid, 0);
+#endif
 
-    /* Collect up to 256 KiB output with 20s timeout */
-    size_t used = 4;
+    /* Collect up to 256 KiB output with 20s monotonic timeout */
+    size_t used = 4u;
     size_t cap = 256u * 1024u;
-    struct timeval tv0, tv1;
-    gettimeofday(&tv0, NULL);
+    uint64_t t0_ms = hotd_monotonic_ms();
     for (;;) {
         if (g_stop) {
             kill(pid, SIGKILL);
             break;
         }
-        gettimeofday(&tv1, NULL);
-        long elapsed_ms = (tv1.tv_sec - tv0.tv_sec) * 1000L + (tv1.tv_usec - tv0.tv_usec) / 1000L;
-        if (elapsed_ms >= 20000L) {
+        uint64_t now_ms = hotd_monotonic_ms();
+        if (now_ms >= t0_ms && (now_ms - t0_ms) >= 20000ULL) {
             kill(pid, SIGKILL);
             break;
         }
@@ -664,11 +956,14 @@ static void handle_run(int fd, uint32_t seq, const uint8_t *p, uint32_t len)
             continue;
         }
         if (pr > 0) {
-            ssize_t r = read(pfd[0], rep_buf + used, (cap - used > 4096) ? 4096 : (cap - used));
+            size_t chunk = (cap - used > 16384u) ? 16384u : (cap - used);
+            ssize_t r = read(pfd[0], rep_buf + used, chunk);
             if (r > 0) {
                 used += (size_t)r;
                 if (used >= cap) break;
             } else if (r == 0) {
+                break;
+            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
                 break;
             }
         }
@@ -970,7 +1265,7 @@ static void handle_tun_xfer(int fd, uint32_t seq, const uint8_t *p, uint32_t len
     memcpy(&wait_ms, p, 4);
     memcpy(&max_rx, p + 4, 4);
     memcpy(&tx_count, p + 8, 4);
-    if (wait_ms > 50u) wait_ms = 50u;
+    wait_ms = hotd_clamp_tun_wait_ms(wait_ms);
     uint32_t max_payload_rx = HOT_MAX_PAYLOAD - (uint32_t)sizeof(struct hot_tun_xfer_rep_hdr) - 256u;
     if (max_rx > max_payload_rx) max_rx = max_payload_rx;
 
@@ -1026,6 +1321,8 @@ static void handle_tun_xfer(int fd, uint32_t seq, const uint8_t *p, uint32_t len
         if (pr == 0 && wait_ms > 0 && !g_stop && eof_mask == 0) {
             pr = poll(pfds, nfds, (int)wait_ms);
         }
+    } else if (wait_ms > 0 && !g_stop && eof_mask == 0) {
+        (void)poll(NULL, 0, (int)wait_ms);
     }
 
     size_t out_pos = sizeof(struct hot_tun_xfer_rep_hdr);
@@ -1093,8 +1390,14 @@ static void handle_tun_reset(int fd, uint32_t seq)
     send_text(fd, seq, 0, "reset closed=%u", closed);
 }
 
-#ifndef HOTD_HOST_TEST
-static int copy_tree_hot(const char *src_dir, const char *dst_dir)
+struct hotd_copy_stats {
+    uint32_t copied_files;
+    uint32_t skipped_files;
+    uint64_t copied_bytes;
+};
+
+static int copy_tree_hot_incremental(const char *src_dir, const char *dst_dir,
+                                     struct hotd_copy_stats *stats_out)
 {
     mkdir(dst_dir, 0755);
     DIR *d = opendir(src_dir);
@@ -1105,17 +1408,29 @@ static int copy_tree_hot(const char *src_dir, const char *dst_dir)
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         char sp[512], dp[512];
-        snprintf(sp, sizeof(sp), "%s/%s", src_dir, de->d_name);
-        snprintf(dp, sizeof(dp), "%s/%s", dst_dir, de->d_name);
+        int sn = snprintf(sp, sizeof(sp), "%s/%s", src_dir, de->d_name);
+        int dn = snprintf(dp, sizeof(dp), "%s/%s", dst_dir, de->d_name);
+        if (sn <= 0 || (size_t)sn >= sizeof(sp) || dn <= 0 || (size_t)dn >= sizeof(dp)) continue;
         struct stat st;
         if (lstat(sp, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            if (copy_tree_hot(sp, dp) != 0) { free(buf); closedir(d); return -1; }
+            if (copy_tree_hot_incremental(sp, dp, stats_out) != 0) { free(buf); closedir(d); return -1; }
         } else if (S_ISLNK(st.st_mode)) {
             char lnk[512] = {0};
             ssize_t n = readlink(sp, lnk, sizeof(lnk) - 1);
-            if (n > 0) { unlink(dp); symlink(lnk, dp); }
+            if (n > 0) {
+                unlink(dp);
+                if (symlink(lnk, dp) < 0) { /* best-effort symlink mirror */ }
+            }
         } else if (S_ISREG(st.st_mode)) {
+            struct stat dst_st;
+            if (lstat(dp, &dst_st) == 0 && S_ISREG(dst_st.st_mode) &&
+                dst_st.st_size == st.st_size &&
+                dst_st.st_mtime == st.st_mtime &&
+                (dst_st.st_mode & 0777) == (st.st_mode & 0777)) {
+                if (stats_out) stats_out->skipped_files++;
+                continue;
+            }
             int rfd = open(sp, O_RDONLY);
             int wfd = open(dp, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
             if (rfd < 0 || wfd < 0) {
@@ -1124,17 +1439,37 @@ static int copy_tree_hot(const char *src_dir, const char *dst_dir)
                 free(buf); closedir(d); return -1;
             }
             ssize_t r;
+            bool ok = true;
+            uint64_t written_total = 0ULL;
             while ((r = read(rfd, buf, 262144)) > 0) {
                 ssize_t off = 0;
                 while (off < r) {
                     ssize_t w = write(wfd, buf + off, (size_t)(r - off));
-                    if (w <= 0) break;
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) { ok = false; break; }
                     off += w;
+                    written_total += (uint64_t)w;
                 }
+                if (!ok) break;
             }
-            fchmod(wfd, st.st_mode & 0777);
+            if (r < 0) ok = false;
+            (void)fchmod(wfd, st.st_mode & 0777);
             close(rfd);
             close(wfd);
+            if (!ok) {
+                (void)unlink(dp);
+                free(buf); closedir(d); return -1;
+            }
+            struct timespec ts[2];
+            ts[0].tv_sec = st.st_mtime;
+            ts[0].tv_nsec = 0;
+            ts[1].tv_sec = st.st_mtime;
+            ts[1].tv_nsec = 0;
+            (void)utimensat(AT_FDCWD, dp, ts, 0);
+            if (stats_out) {
+                stats_out->copied_files++;
+                stats_out->copied_bytes += written_total;
+            }
         }
     }
     free(buf);
@@ -1142,6 +1477,7 @@ static int copy_tree_hot(const char *src_dir, const char *dst_dir)
     return 0;
 }
 
+#ifndef HOTD_HOST_TEST
 static void mirror_symlinks_hot(const char *src_dir, const char *dst_dir)
 {
     mkdir(dst_dir, 0755);
@@ -1164,19 +1500,50 @@ static void mirror_symlinks_hot(const char *src_dir, const char *dst_dir)
     closedir(d);
 }
 
-static void ensure_writable_redwood_lib(void)
+static bool ensure_writable_redwood_lib_materialize(void)
 {
     int tfd = open("/redwood/lib/.hot_probe", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (tfd >= 0) {
         close(tfd);
         unlink("/redwood/lib/.hot_probe");
+        g_redwood_lib_needs_overlay = false;
+        return true;
+    }
+    if (errno != EROFS) return false;
+    struct stat pre_st;
+    const char *backing = "/private/var/redwood-lib-orig";
+    struct hotd_copy_stats cstats;
+    memset(&cstats, 0, sizeof(cstats));
+    if (lstat("/private/preboot/redwood/lib", &pre_st) == 0 && S_ISDIR(pre_st.st_mode)) {
+        backing = "/private/preboot/redwood/lib";
+    } else {
+        if (copy_tree_hot_incremental("/redwood/lib", backing, &cstats) != 0) return false;
+    }
+    if (mount("ramfs", "/redwood/lib", 0, NULL) != 0) return false;
+    mirror_symlinks_hot(backing, "/redwood/lib");
+    g_redwood_lib_needs_overlay = false;
+    klog("hotd: mounted writable ramfs overlay on /redwood/lib (src=%s copied=%u skipped=%u bytes=%llu)\n",
+         backing, cstats.copied_files, cstats.skipped_files,
+         (unsigned long long)cstats.copied_bytes);
+    return true;
+}
+
+static void ensure_writable_redwood_lib(void)
+{
+    /* Wave 29: Do NOT copy 38 MiB /redwood/lib to HFS+ on every cold boot (~20.1s stall &
+     * heavy boot CPU/UFS contention). Arm lazy on-demand ramfs overlay materialized on the
+     * first OP_PUT_BEGIN write targeting /redwood/lib/. */
+    int tfd = open("/redwood/lib/.hot_probe", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (tfd >= 0) {
+        close(tfd);
+        unlink("/redwood/lib/.hot_probe");
+        g_redwood_lib_needs_overlay = false;
         return;
     }
-    if (errno != EROFS) return;
-    if (copy_tree_hot("/redwood/lib", "/private/var/redwood-lib-orig") != 0) return;
-    if (mount("ramfs", "/redwood/lib", 0, NULL) != 0) return;
-    mirror_symlinks_hot("/private/var/redwood-lib-orig", "/redwood/lib");
-    klog("hotd: mounted writable ramfs overlay on /redwood/lib\n");
+    if (errno == EROFS) {
+        g_redwood_lib_needs_overlay = true;
+        klog("hotd: /redwood/lib read-only -> lazy ramfs overlay armed (0B boot copy)\n");
+    }
 }
 
 struct redwood_swift_clock_patch {
@@ -1609,17 +1976,19 @@ static bool patch_audio_haptic_timebase(const char *phase)
 
 static void hotd_serve_fd(int fd)
 {
+    static struct hotd_rx_buf rx;
+    hotd_rx_reset(&rx);
     while (!g_stop) {
-        if (read_frame_magic(fd) < 0) break;
+        if (hotd_rx_read_frame_magic(fd, &rx) < 0) break;
         struct hot_req_hdr hdr;
         memcpy(hdr.magic, "HOT1", 4);
-        if (read_exact(fd, ((uint8_t *)&hdr) + 4, sizeof(hdr) - 4) < 0) break;
+        if (hotd_rx_read_exact(fd, &rx, ((uint8_t *)&hdr) + 4, sizeof(hdr) - 4) < 0) break;
         if (hdr.payload_len > HOT_MAX_PAYLOAD) {
             send_text(fd, hdr.seq, EMSGSIZE, "payload_len %u > max", hdr.payload_len);
             continue;
         }
         if (hdr.payload_len > 0) {
-            if (read_exact(fd, req_buf, hdr.payload_len) < 0) break;
+            if (hotd_rx_read_exact(fd, &rx, req_buf, hdr.payload_len) < 0) break;
         }
         uint32_t calc = crc32_calc(req_buf, hdr.payload_len);
         if (calc != hdr.payload_crc32) {
@@ -3316,6 +3685,7 @@ int main(int argc, char **argv)
         (void)sigaction(SIGTERM, &sa, NULL);
         (void)sigaction(SIGINT, &sa, NULL);
     }
+    hotd_configure_interactive_policy();
     crc32_init();
     for (uint32_t i = 0; i < HOT_MAX_TUNNELS; i++) g_tunnels[i].fd = -1;
     start_time = time(NULL);
@@ -3338,7 +3708,7 @@ int main(int argc, char **argv)
         }
     }
     ensure_writable_redwood_lib();
-    klog("hotd: starting (pid=%d, dev=%s)\n", (int)getpid(), HOT_DEV_PATH);
+    klog("hotd: starting (pid=%d, dev=%s, qos=interactive)\n", (int)getpid(), HOT_DEV_PATH);
 
     while (!g_stop) {
         int fd = open(HOT_DEV_PATH, O_RDWR);

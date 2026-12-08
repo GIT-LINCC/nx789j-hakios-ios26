@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """High-speed USB hot-update, remote exec, file transfer & respring client for NX789J iOS 26 (hotd)."""
+from __future__ import annotations
+
 import argparse
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import selectors
 import socket
@@ -37,7 +40,27 @@ TUN_CLOSE_SHUT_WR = 1
 TUN_XFER_REP_HDR_FMT = '<4I16I'
 TUN_XFER_REP_HDR_SIZE = struct.calcsize(TUN_XFER_REP_HDR_FMT)  # 80 B
 
-CHUNK_SIZE = 262144  # 256 KiB per CRC32-verified chunk
+CHUNK_SIZE = 262144  # 256 KiB per CRC32-verified chunk (push/bench/tunnel)
+# Wave 29: Default OP_GET_FILE pull chunk size = 32,736 B so full reply wire frame
+# (20 B HOTR hdr + 8 B fsz + 32,736 B data = 32,764 B) fits inside ONE single DWC3
+# EP_DATA_IN 32 KiB TRB (DATA_EP_BYTES=32768) and ends on a non-512B-aligned short
+# packet (508 B tail), preventing >100 KB tail stalls while staying 100% wire-compatible
+# with both old and new hotd.
+PULL_CHUNK_SIZE = 32736
+PULL_MIN_CHUNK_SIZE = 4096
+PULL_MAX_CHUNK_SIZE = 262144
+PULL_DEFAULT_RETRIES = 4
+PULL_DEFAULT_TIMEOUT_S = 15.0
+HOT_MAX_REPLY_LEN = 1048576  # Sanity cap (2x HOT_MAX_PAYLOAD) against corrupt headers
+
+
+def _choose_safe_pull_chunk(size: int) -> int:
+    """Clamp pull chunk size to [PULL_MIN_CHUNK_SIZE, PULL_MAX_CHUNK_SIZE] and avoid 512B-aligned reply frames."""
+    n = max(PULL_MIN_CHUNK_SIZE, min(PULL_MAX_CHUNK_SIZE, int(size)))
+    # 20 B HOTR header + 8 B fsz = 28 B wire prefix; avoid exact 512 B USB HS packet multiples
+    if (28 + n) % 512 == 0:
+        n = max(PULL_MIN_CHUNK_SIZE, n - 4)
+    return n
 
 
 def crc32_ieee(data: bytes) -> int:
@@ -75,9 +98,12 @@ class HotClient:
         while len(self._buf) < n:
             if time.monotonic() > deadline:
                 raise TimeoutError(f'Timed out reading {n} bytes (got {len(self._buf)})')
+            t_req = time.monotonic()
             chunk = self.ser.read(max(65536, n - len(self._buf)))
             if chunk:
                 self._buf.extend(chunk)
+            elif time.monotonic() - t_req < 0.0005:
+                time.sleep(0.001)
         out = bytes(self._buf[:n])
         del self._buf[:n]
         return out
@@ -93,9 +119,33 @@ class HotClient:
                 del self._buf[:-3]
             if time.monotonic() > deadline:
                 raise TimeoutError('Timed out waiting for HOTR reply magic')
+            t_req = time.monotonic()
             chunk = self.ser.read(65536)
             if chunk:
                 self._buf.extend(chunk)
+            elif time.monotonic() - t_req < 0.0005:
+                time.sleep(0.001)
+
+    def drain_rx(self, max_wait_s: float = 0.15) -> int:
+        """Discard stale buffered/in-flight RX bytes after a timeout or CRC error before retrying."""
+        discarded = len(self._buf)
+        self._buf.clear()
+        deadline = time.monotonic() + max_wait_s
+        idle_reads = 0
+        while time.monotonic() < deadline and idle_reads < 2:
+            t_req = time.monotonic()
+            try:
+                chunk = self.ser.read(65536)
+            except Exception:
+                break
+            if chunk:
+                discarded += len(chunk)
+                idle_reads = 0
+            else:
+                idle_reads += 1
+                if time.monotonic() - t_req < 0.0005:
+                    time.sleep(0.002)
+        return discarded
 
     def call(self, op: int, payload: bytes = b'', timeout_s: float = 15.0) -> tuple[int, bytes]:
         seq = self.seq
@@ -107,15 +157,123 @@ class HotClient:
             frame += b'\x00'
         self.ser.write(frame)
 
+        deadline = time.monotonic() + timeout_s
         while True:
-            self._read_magic(timeout_s=timeout_s)
-            rest = self._read_exact(16, timeout_s=timeout_s)
+            rem = max(0.05, deadline - time.monotonic())
+            self._read_magic(timeout_s=rem)
+            rem = max(0.05, deadline - time.monotonic())
+            rest = self._read_exact(16, timeout_s=rem)
             status, rseq, rlen, rcrc = struct.unpack('<IIII', rest)
-            rpayload = self._read_exact(rlen, timeout_s=timeout_s) if rlen else b''
+            if rlen > HOT_MAX_REPLY_LEN:
+                raise IOError(f'Reply payload_len {rlen} exceeds sanity cap {HOT_MAX_REPLY_LEN}')
+            rem = max(0.05, deadline - time.monotonic())
+            rpayload = self._read_exact(rlen, timeout_s=rem) if rlen else b''
             if crc32_ieee(rpayload) != rcrc:
                 raise IOError(f'Reply CRC mismatch for seq={rseq}')
             if rseq == seq:
                 return status, rpayload
+
+    def pull_bytes(
+        self,
+        remote: str,
+        chunk_size: int = PULL_CHUNK_SIZE,
+        retries: int = PULL_DEFAULT_RETRIES,
+        timeout_s: float = PULL_DEFAULT_TIMEOUT_S,
+        progress_cb=None,
+    ) -> tuple[bytes, dict]:
+        """Pull a remote file via chunked OP_GET_FILE with adaptive shrink, retry & integrity checks.
+
+        100% wire-compatible with both legacy and Wave-29 hotd (unchanged HOT1/HOTR OP_GET_FILE).
+        """
+        remote_b = remote.encode('utf-8') + b'\x00'
+        cur_chunk = _choose_safe_pull_chunk(chunk_size)
+        max_retries = max(0, int(retries))
+        out = bytearray()
+        off = 0
+        expected_size: int | None = None
+        chunks_ok = 0
+        retries_used = 0
+        t0 = time.monotonic()
+
+        while True:
+            req_len = cur_chunk
+            if expected_size is not None:
+                remaining = expected_size - off
+                if remaining <= 0:
+                    break
+                if remaining < req_len:
+                    req_len = remaining
+
+            attempt = 0
+            while True:
+                req = struct.pack('<QI', off, req_len) + remote_b
+                try:
+                    st, data = self.call(OP_GET_FILE, req, timeout_s=timeout_s)
+                    if st != 0:
+                        msg = data.decode('utf-8', errors='replace')
+                        raise RuntimeError(f'GET_FILE error {st} at off={off}: {msg}')
+                    if len(data) < 8:
+                        raise IOError(f'GET_FILE reply too short ({len(data)} B) at off={off}')
+                    fsz = struct.unpack_from('<Q', data, 0)[0]
+                    chunk = data[8:]
+                    if len(chunk) > req_len:
+                        raise IOError(f'GET_FILE reply overlong ({len(chunk)} > {req_len}) at off={off}')
+                    break
+                except (TimeoutError, IOError) as exc:
+                    if attempt >= max_retries:
+                        raise IOError(
+                            f'GET_FILE failed at off={off}/{expected_size if expected_size is not None else "?"} '
+                            f'after {attempt + 1} attempts (chunk={req_len} B): {exc}'
+                        ) from exc
+                    attempt += 1
+                    retries_used += 1
+                    self.drain_rx(max_wait_s=0.15)
+                    # Adaptive chunk shrink to clear USB IN TRB/ZLP edge stalls
+                    cur_chunk = _choose_safe_pull_chunk(max(PULL_MIN_CHUNK_SIZE, req_len // 2))
+                    req_len = cur_chunk
+                    if expected_size is not None:
+                        remaining = expected_size - off
+                        if remaining < req_len:
+                            req_len = remaining
+
+            if expected_size is None:
+                expected_size = fsz
+            elif fsz != expected_size and off + len(chunk) > fsz:
+                # File shrank concurrently; clamp expected_size only if hotd reports exact new EOF
+                expected_size = fsz
+
+            if expected_size == 0:
+                break
+
+            if not chunk:
+                raise IOError(
+                    f'GET_FILE unexpected empty chunk at off={off} before expected_size={expected_size}'
+                )
+
+            out.extend(chunk)
+            off += len(chunk)
+            chunks_ok += 1
+            if progress_cb is not None:
+                progress_cb(off, expected_size, req_len, retries_used)
+            if off >= expected_size:
+                break
+
+        if expected_size is None or len(out) != expected_size:
+            raise IOError(
+                f'GET_FILE incomplete transfer for {remote}: got {len(out)} B, expected {expected_size} B'
+            )
+
+        dt = time.monotonic() - t0
+        stats = {
+            'bytes': len(out),
+            'expected_bytes': expected_size,
+            'chunks': chunks_ok,
+            'retries': retries_used,
+            'final_chunk_size': cur_chunk,
+            'elapsed_s': dt,
+            'crc32': crc32_ieee(out),
+        }
+        return bytes(out), stats
 
 
 def cmd_ping(c: HotClient, args) -> int:
@@ -188,25 +346,35 @@ def cmd_push(c: HotClient, args) -> int:
 
 
 def cmd_pull(c: HotClient, args) -> int:
-    remote = args.remote.encode('utf-8') + b'\x00'
-    out = bytearray()
-    off = 0
-    t0 = time.monotonic()
-    while True:
-        req = struct.pack('<QI', off, CHUNK_SIZE) + remote
-        st, data = c.call(OP_GET_FILE, req)
-        if st != 0:
-            print(f'GET_FILE error {st}: {data.decode("utf-8", errors="replace")}')
-            return 1
-        fsz = struct.unpack_from('<Q', data, 0)[0]
-        chunk = data[8:]
-        out.extend(chunk)
-        off += len(chunk)
-        if off >= fsz or not chunk:
-            break
-    Path(args.local).write_bytes(bytes(out))
-    dt = time.monotonic() - t0
-    print(f'pulled {len(out)} B -> {args.local} ({dt:.3f}s, {(len(out)/(1024*1024))/max(dt,1e-6):.2f} MiB/s)')
+    chunk_size = getattr(args, 'chunk_size', PULL_CHUNK_SIZE)
+    retries = getattr(args, 'retries', PULL_DEFAULT_RETRIES)
+    timeout_s = getattr(args, 'timeout', PULL_DEFAULT_TIMEOUT_S)
+    try:
+        data, stats = c.pull_bytes(
+            args.remote,
+            chunk_size=chunk_size,
+            retries=retries,
+            timeout_s=timeout_s,
+        )
+    except Exception as exc:
+        print(f'PULL error: {exc}')
+        return 1
+    dst = Path(args.local)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f'.{dst.name}.hotpull.tmp')
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    dt = stats['elapsed_s']
+    mbps = (len(data) / (1024 * 1024)) / max(dt, 1e-6)
+    retry_note = f', retries={stats["retries"]}, chunk={stats["final_chunk_size"]}B' if stats['retries'] else ''
+    print(f'pulled {len(data)} B -> {args.local} ({dt:.3f}s, {mbps:.2f} MiB/s, chunks={stats["chunks"]}{retry_note}, crc={stats["crc32"]:08x})')
     return 0
 
 
@@ -589,6 +757,9 @@ def main() -> int:
     pl = sub.add_parser('pull')
     pl.add_argument('remote')
     pl.add_argument('local')
+    pl.add_argument('--chunk-size', type=int, default=PULL_CHUNK_SIZE, help=f'Initial OP_GET_FILE chunk bytes (default {PULL_CHUNK_SIZE})')
+    pl.add_argument('--retries', type=int, default=PULL_DEFAULT_RETRIES, help=f'Per-chunk retry attempts with adaptive shrink (default {PULL_DEFAULT_RETRIES})')
+    pl.add_argument('--timeout', type=float, default=PULL_DEFAULT_TIMEOUT_S, help=f'Per-chunk timeout seconds (default {PULL_DEFAULT_TIMEOUT_S})')
 
     pr = sub.add_parser('respring')
     pr.add_argument('procs', nargs='*')
