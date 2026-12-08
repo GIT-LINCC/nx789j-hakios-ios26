@@ -143,6 +143,8 @@ def test_static_invariants() -> None:
     slumber_fn = extract_function(gpu_s, "\nbool\nhakios_dada_gpu_set_slumber(bool sleep)")
     assert "__atomic_store_n(&gpu_last_mid_ns, 0ull, __ATOMIC_RELEASE);" in slumber_fn
     assert "__atomic_store_n(&gpu_last_heavy_ns, 0ull, __ATOMIC_RELEASE);" in slumber_fn
+    assert "__atomic_store_n(&gpu_last_burst_ns, 0ull, __ATOMIC_RELEASE);" in slumber_fn
+    assert "__atomic_store_n(&gpu_r1_active_since_ns, 0ull, __ATOMIC_RELEASE);" in slumber_fn
 
     # W18-K3: busy_us & times_add_rings both use dada_gpu_classify_submit_ticks
     busy_fn = extract_function(gpu_s, "\nuint64_t\nhakios_dada_gpu_busy_us(void)")
@@ -155,6 +157,9 @@ def test_static_invariants() -> None:
     for marker in (
         "\nstatic inline uint32_t\ndada_gpu_classify_submit_ticks(",
         "\nstatic inline uint32_t\ndada_gpu_r1_preempt_floor_tier(",
+        "\nstatic inline uint32_t\ndada_gpu_compute_burst_floor_tier(",
+        "\nstatic inline bool\ndada_gpu_r1_inflight_burst_active(",
+        "\nstatic inline uint32_t\ndada_gpu_active_floor_index_burst(",
         "\nstatic inline uint32_t\ndada_gpu_preempt_idle_wait_ms(",
         "\nstatic inline uint32_t\ndada_gpu_idle_bw_wake_speed(",
     ):
@@ -171,6 +176,10 @@ def test_verbatim_c_helpers(single_compiler: bool) -> None:
     gpu_s = GPU_C.read_text(encoding="utf-8")
     fn_cls = extract_function(gpu_s, "\nstatic inline uint32_t\ndada_gpu_classify_submit_ticks(")
     fn_r1 = extract_function(gpu_s, "\nstatic inline uint32_t\ndada_gpu_r1_preempt_floor_tier(")
+    fn_burst_tier = extract_function(gpu_s, "\nstatic inline uint32_t\ndada_gpu_compute_burst_floor_tier(")
+    fn_r1_inflight = extract_function(gpu_s, "\nstatic inline bool\ndada_gpu_r1_inflight_burst_active(")
+    fn_hot = extract_function(gpu_s, "\nstatic inline uint32_t\ndada_gpu_active_floor_index_hot(")
+    fn_burst_floor = extract_function(gpu_s, "\nstatic inline uint32_t\ndada_gpu_active_floor_index_burst(")
     fn_wait = extract_function(gpu_s, "\nstatic inline uint32_t\ndada_gpu_preempt_idle_wait_ms(")
     fn_wake_sp = extract_function(gpu_s, "\nstatic inline uint32_t\ndada_gpu_idle_bw_wake_speed(")
     fn_need_wake = extract_function(gpu_s, "\nstatic inline bool\ndada_gpu_need_preempt_wake(")
@@ -186,6 +195,10 @@ enum {{ PREEMPT_NONE = 0, PREEMPT_TRIGGERED = 3 }};
 
 {fn_cls}
 {fn_r1}
+{fn_burst_tier}
+{fn_r1_inflight}
+{fn_hot}
+{fn_burst_floor}
 {fn_wait}
 {fn_wake_sp}
 {fn_need_wake}
@@ -293,6 +306,25 @@ static void test_classify_submit_ticks_50k(void) {{
     assert(dada_gpu_r1_preempt_floor_tier(2200000ull, 1u, true, true) == 0u);
     assert(dada_gpu_r1_preempt_floor_tier(2200000ull, 0u, true, false) == 0u);
     assert(dada_gpu_r1_preempt_floor_tier(2200000ull, 1u, false, false) == 0u);
+    /* Wave 23c: bright-screen heavy compute/render burst tier (>=15ms done or >=12ms Ring-1 in-flight -> top OPP 14 / 1100 MHz) */
+    assert(dada_gpu_compute_burst_floor_tier(287999ull, false) == 0u);  /* < 15 ms UI/blur never triggers */
+    assert(dada_gpu_compute_burst_floor_tier(288000ull, false) == 3u);  /* 15.0 ms triggers burst tier */
+    assert(dada_gpu_compute_burst_floor_tier(864000ull, false) == 3u);  /* 45.0 ms convert_gainmap triggers */
+    assert(dada_gpu_compute_burst_floor_tier(9600001ull, false) == 0u); /* > 500 ms spike rejected */
+    assert(dada_gpu_compute_burst_floor_tier(864000ull, true) == 0u);   /* dark screen ALWAYS 0 */
+    assert(!dada_gpu_r1_inflight_burst_active(1000000000ull, 0ull, false));
+    assert(!dada_gpu_r1_inflight_burst_active(1011999999ull, 1000000000ull, false)); /* 11.99 ms */
+    assert(dada_gpu_r1_inflight_burst_active(1012000000ull, 1000000000ull, false));  /* 12.0 ms -> active */
+    assert(!dada_gpu_r1_inflight_burst_active(1500000001ull, 1000000000ull, false)); /* > 500 ms capped */
+    assert(!dada_gpu_r1_inflight_burst_active(1020000000ull, 1000000000ull, true));  /* dark screen off */
+    /* Active floor with burst tier: 1100 MHz (idx 14) on bright cool burst, thermal cutoff >= 81.0 C, dark=0, normal heavy stays idx 9 */
+    assert(dada_gpu_active_floor_index_burst(7u, false, 550, 810, 2000000000ull, 1900000000ull, 1900000000ull, 1900000000ull, 0ull, 400u, 0u, 15u) == 14u);
+    assert(dada_gpu_active_floor_index_burst(7u, false, 550, 810, 2000000000ull, 0ull, 0ull, 0ull, 1980000000ull, 400u, 0u, 15u) == 14u); /* in-flight 20ms */
+    assert(dada_gpu_active_floor_index_burst(7u, false, 550, 810, 2000000000ull, 1900000000ull, 1900000000ull, 1900000000ull, 0ull, 400u, 12u, 15u) == 12u); /* respects boot_cap */
+    assert(dada_gpu_active_floor_index_burst(7u, false, 810, 810, 2000000000ull, 1900000000ull, 1900000000ull, 1900000000ull, 0ull, 400u, 0u, 15u) == 0u);  /* thermal cutoff */
+    assert(dada_gpu_active_floor_index_burst(7u, true, 550, 810, 2000000000ull, 1900000000ull, 1900000000ull, 1900000000ull, 1980000000ull, 400u, 0u, 15u) == 0u); /* dark=0 */
+    assert(dada_gpu_active_floor_index_burst(7u, false, 550, 810, 2000000000ull, 1900000000ull, 1900000000ull, 1000000000ull, 0ull, 400u, 0u, 15u) == 9u); /* burst expired -> heavy idx 9 */
+    assert(dada_gpu_active_floor_index_burst(7u, false, 550, 810, 2000000000ull, 1900000000ull, 0ull, 0ull, 0ull, 400u, 0u, 15u) == 7u); /* mid only -> idx 7 */
     printf("W18_C_HELPERS_PASS r1_flt=%llu dark_sup=%llu r0_boost=%llu\\n",
            (unsigned long long)r1_filtered, (unsigned long long)dark_sup, (unsigned long long)r0_boosted);
 }}

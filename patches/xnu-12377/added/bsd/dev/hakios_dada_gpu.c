@@ -1097,7 +1097,7 @@ static uint64_t gpu_slumber_bw_blocked;         /* slumber entries aborted becau
 static uint64_t gpu_preempt_log_windows;        /* active 10 s preemption windows (COM6 log rate-limit) */
 static uint32_t gpu_min_idx, gpu_max_idx, gpu_lock_idx, gpu_boot_cap_idx;
 static uint32_t gpu_last_requested_speed = 9;
-static uint64_t gpu_last_mid_ns, gpu_last_heavy_ns;
+static uint64_t gpu_last_mid_ns, gpu_last_heavy_ns, gpu_last_burst_ns, gpu_r1_active_since_ns;
 static lck_grp_t *gpu_speed_grp;
 static lck_mtx_t *gpu_speed_lock;
 
@@ -2654,6 +2654,35 @@ dada_gpu_r1_preempt_floor_tier(uint64_t ticks, uint32_t ring_idx, bool preempted
 	}
 	return 1u;
 }
+
+/* Pure-integer bright-screen heavy compute/render burst floor helper (host-testable, FP_ARITH=0):
+ * - Normal 120 Hz UI frames (0.5..3.5 ms) and SpringBoard blurs (3..8 ms) stay below 15 ms and NEVER
+ *   trigger this tier (zero everyday UI power tax).
+ * - Genuine long synchronous bright-screen bursts (>= 15 ms = 288,000 ticks @ 19.2 MHz, <= 500 ms
+ *   spike guard, e.g. ImageIO HDR GainMap convert_gainmap 30..70 ms) unlock full top OPP (1100 MHz /
+ *   bus 11, thermal-gated < 81.0 C) instead of stalling at 734 MHz because CPU/GPU alternation holds
+ *   EMA busy around 30%. Dark screen ALWAYS returns 0 (zero standby impact). */
+static inline uint32_t
+dada_gpu_compute_burst_floor_tier(uint64_t ticks, bool panel_dark)
+{
+	if (panel_dark || ticks < 288000ull || ticks > 9600000ull) {
+		return 0u;
+	}
+	return 3u;
+}
+
+/* Pure-integer mid-flight Ring-1 burst detector (host-testable, FP_ARITH=0):
+ * escalates the very first heavy bright-screen Ring-1 compute submission to top OPP after >= 12 ms
+ * in-flight (<= 500 ms cap) rather than waiting for a 60..90 ms low-clock Pass #1 to finish first. */
+static inline bool
+dada_gpu_r1_inflight_burst_active(uint64_t now_ns, uint64_t r1_since_ns, bool panel_dark)
+{
+	if (panel_dark || r1_since_ns == 0ull || now_ns < r1_since_ns) {
+		return false;
+	}
+	uint64_t elapsed = now_ns - r1_since_ns;
+	return elapsed >= 12000000ull && elapsed <= 500000000ull;
+}
 static struct {
 	int32_t pid;
 	uint32_t count;
@@ -2707,8 +2736,12 @@ time_taken(uint64_t ticks, uint32_t which, int32_t pid, uint32_t ring_idx, bool 
 	bool panel_dark = gpu_panel_is_dark();
 	uint32_t floor_tier = dada_gpu_classify_submit_ticks(ticks, ring_idx, preempted, panel_dark, &eff_ticks);
 	uint32_t r1_floor = dada_gpu_r1_preempt_floor_tier(ticks, ring_idx, preempted, panel_dark);
+	uint32_t burst_floor = dada_gpu_compute_burst_floor_tier(ticks, panel_dark);
 	if (r1_floor > floor_tier) {
 		floor_tier = r1_floor;
+	}
+	if (burst_floor > floor_tier) {
+		floor_tier = burst_floor;
 	}
 
 	if (gpu_log) {
@@ -2735,6 +2768,9 @@ time_taken(uint64_t ticks, uint32_t which, int32_t pid, uint32_t ring_idx, bool 
 		__atomic_store_n(&gpu_last_mid_ns, now_ns, __ATOMIC_RELEASE);
 		if (floor_tier >= 2u) {
 			__atomic_store_n(&gpu_last_heavy_ns, now_ns, __ATOMIC_RELEASE);
+		}
+		if (floor_tier >= 3u) {
+			__atomic_store_n(&gpu_last_burst_ns, now_ns, __ATOMIC_RELEASE);
 		}
 	}
 }
@@ -3701,6 +3737,9 @@ preempt_poll(bool *completed_out)
 	if (preempt_state == PREEMPT_TRIGGERED) {
 		return true;
 	}
+	if (ring_idle(1u)) {
+		__atomic_store_n(&gpu_r1_active_since_ns, 0ull, __ATOMIC_RELEASE);
+	}
 	for (uint32_t r = 0; r < RINGS; r++) {
 		if (r != cur_ring && !ring_idle(r)) {
 			return true;
@@ -4223,12 +4262,15 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	}
 	uint64_t prev_mid_ns = __atomic_load_n(&gpu_last_mid_ns, __ATOMIC_RELAXED);
 	uint64_t prev_heavy_ns = __atomic_load_n(&gpu_last_heavy_ns, __ATOMIC_RELAXED);
+	uint64_t prev_burst_ns = __atomic_load_n(&gpu_last_burst_ns, __ATOMIC_RELAXED);
 	times_add();
 	uint64_t cur_mid_ns = __atomic_load_n(&gpu_last_mid_ns, __ATOMIC_RELAXED);
 	uint64_t cur_heavy_ns = __atomic_load_n(&gpu_last_heavy_ns, __ATOMIC_RELAXED);
+	uint64_t cur_burst_ns = __atomic_load_n(&gpu_last_burst_ns, __ATOMIC_RELAXED);
 	bool mid_hit = (cur_mid_ns != prev_mid_ns);
 	bool heavy_hit = (cur_heavy_ns != prev_heavy_ns);
-	bool slow_seen = mid_hit || heavy_hit;
+	bool burst_hit = (cur_burst_ns != prev_burst_ns);
+	bool slow_seen = mid_hit || heavy_hit || burst_hit;
 	ticket = fence + 1;
 	if ((ticket & 1) != r) {
 		ticket++;
@@ -4315,8 +4357,13 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 		__atomic_store_n(&gpu_last_submit_ns, sub_ns, __ATOMIC_RELEASE);
 		if (r == 0u) {
 			__atomic_store_n(&gpu_last_r0_submit_ns, sub_ns, __ATOMIC_RELEASE);
-		} else if (cur_ring == 0u && gpu_r1_wait_start_ns == 0ull) {
-			gpu_r1_wait_start_ns = sub_ns;
+		} else {
+			if (cur_ring == 0u && gpu_r1_wait_start_ns == 0ull) {
+				gpu_r1_wait_start_ns = sub_ns;
+			}
+			if (__atomic_load_n(&gpu_r1_active_since_ns, __ATOMIC_RELAXED) == 0ull) {
+				__atomic_store_n(&gpu_r1_active_since_ns, sub_ns, __ATOMIC_RELEASE);
+			}
 		}
 		gpu_reclaim_update_locked(sub_ns, panel_dark, false, true);
 	}
@@ -4356,6 +4403,16 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	    mid_hit, heavy_hit, panel_dark, cur_sp, req_sp, gpu_active_floor_cfg, gpu_boot_cap_idx,
 	    min_sp, lock_sp, sub_ns, cur_mid_ns, cur_heavy_ns, gpu_active_hold_ms,
 	    gpu_last_preempt_wake_ns, gpu_last_floor_wake_ns);
+	if (!emit_wake && !panel_dark && burst_hit && gpu_active_floor_cfg != 0u && lock_sp == 0u) {
+		uint32_t btop = GPU_SPEEDS > 1u ? GPU_SPEEDS - 1u : 1u;
+		if (gpu_boot_cap_idx >= 1u && gpu_boot_cap_idx < btop) {
+			btop = gpu_boot_cap_idx;
+		}
+		if (cur_sp < btop && (gpu_last_floor_wake_ns == 0ull || sub_ns < gpu_last_floor_wake_ns ||
+		    (sub_ns - gpu_last_floor_wake_ns) >= DADA_WAKE_FLOOR_UP_COALESCE_NS)) {
+			emit_wake = true;
+		}
+	}
 	if (emit_wake) {
 		gpu_last_preempt_wake_ns = sub_ns;
 		if (preempt_state != PREEMPT_TRIGGERED && !other_busy) {
@@ -4979,6 +5036,36 @@ hakios_dada_gpu_splash_zc_ready(void)
 	return kept && gpu_splash_zc_ok;
 }
 
+/* Pure-integer dynamic active-render GPU floor with burst tier (host-testable, FP_ARITH=0):
+ * extends dada_gpu_active_floor_index_hot with a bright-screen thermal-safe top-OPP burst tier
+ * (1100 MHz / bus 11, clamped by boot_cap_idx and disabled at soc_temp_dc >= cutoff or panel_dark). */
+static inline uint32_t
+dada_gpu_active_floor_index_burst(uint32_t active_floor_cfg, bool panel_dark_or_idle, int32_t soc_temp_dc,
+    int32_t hot_dc, uint64_t now_ns, uint64_t last_mid_ns, uint64_t last_heavy_ns, uint64_t last_burst_ns,
+    uint64_t r1_since_ns, uint32_t hold_ms, uint32_t boot_cap_idx, uint32_t speed_count)
+{
+	if (active_floor_cfg == 0u || panel_dark_or_idle || speed_count <= 1u) {
+		return 0u;
+	}
+	int32_t cutoff = hot_dc < 600 ? 600 : (hot_dc > 840 ? 840 : hot_dc);
+	if (soc_temp_dc >= cutoff) {
+		return 0u;
+	}
+	uint32_t clamped_hold = hold_ms < 50u ? 50u : (hold_ms > 2000u ? 2000u : hold_ms);
+	uint64_t hold_ns = (uint64_t)clamped_hold * 1000000ull;
+	uint32_t top = speed_count - 1u;
+	if (boot_cap_idx >= 1u && boot_cap_idx < top) {
+		top = boot_cap_idx;
+	}
+	bool burst_held = (last_burst_ns != 0ull && now_ns >= last_burst_ns && (now_ns - last_burst_ns) < hold_ns);
+	bool burst_inflight = dada_gpu_r1_inflight_burst_active(now_ns, r1_since_ns, panel_dark_or_idle);
+	if (burst_held || burst_inflight) {
+		return top;
+	}
+	return dada_gpu_active_floor_index_hot(active_floor_cfg, panel_dark_or_idle, soc_temp_dc, hot_dc,
+	    now_ns, last_mid_ns, last_heavy_ns, hold_ms, boot_cap_idx, speed_count);
+}
+
 static uint32_t
 gpu_current_active_floor(void)
 {
@@ -4990,10 +5077,12 @@ gpu_current_active_floor(void)
 	uint64_t now_ns = 0;
 
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-	return dada_gpu_active_floor_index_hot(gpu_active_floor_cfg, dark_or_idle, temp_dc,
+	return dada_gpu_active_floor_index_burst(gpu_active_floor_cfg, dark_or_idle, temp_dc,
 	    (int32_t)gpu_active_hot_dc, now_ns,
 	    __atomic_load_n(&gpu_last_mid_ns, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&gpu_last_heavy_ns, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&gpu_last_burst_ns, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&gpu_r1_active_since_ns, __ATOMIC_ACQUIRE),
 	    gpu_active_hold_ms, gpu_boot_cap_idx, GPU_SPEEDS);
 }
 
@@ -5426,6 +5515,8 @@ hakios_dada_gpu_set_slumber(bool sleep)
 		Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 31);   /* OOB GPU clear -> GMU collapses GX via IFPC */
 		__atomic_store_n(&gpu_last_mid_ns, 0ull, __ATOMIC_RELEASE);
 		__atomic_store_n(&gpu_last_heavy_ns, 0ull, __ATOMIC_RELEASE);
+		__atomic_store_n(&gpu_last_burst_ns, 0ull, __ATOMIC_RELEASE);
+		__atomic_store_n(&gpu_r1_active_since_ns, 0ull, __ATOMIC_RELEASE);
 		uint64_t entries = __atomic_add_fetch(&gpu_slumber_entries, 1ull, __ATOMIC_RELAXED);
 		gpu_reclaim_update_locked(now_ns, dark, true, false);
 		lck_mtx_unlock(preempt_lock);
