@@ -61,15 +61,20 @@ EFFACEABLE_MAX_LOCKERS = 32
 EFFACEABLE_SLOT_SIZE = 4096
 BAG1_RECORD_BYTES = 52
 ACM_MAX_CONTEXTS = 64
+MAX_FSYNC_LATENCY_US = 5_000_000  # 5s upper bound for a single 4 KiB F_FULLFSYNC slot write
 
 _ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
-# Exact MiniAppleEffaceableStorage.cpp:231 & fleet_dashboard.py:2900 format
+# Exact MiniAppleEffaceableStorage.cpp & fleet_dashboard.py:2929 format (15 core fields)
 EFFACEABLE_SYSCTL_RE = re.compile(
     r"\bstate=([A-Za-z0-9_-]+)\s+crypto=([A-Za-z0-9_-]+)\s+"
     r"lockers=(\d+)\s+used=(\d+)\s+cap=(\d+)\s+gen=(\d+)\s+"
     r"slot=(-?\d+)\s+reset=(\d+)\s+gets=(\d+)/(\d+)\s+"
     r"sets=(\d+)\s+eff=(\d+)\s+torn=(\d+)\s+fb=(\d+)\s+werr=(\d+)\b"
+)
+# Optional Wave 4 trailing durability/latency/permission telemetry (100% backward compatible)
+EFFACEABLE_W4_EXT_RE = re.compile(
+    r"\bfsync=(\d+)/(\d+)\s+wr_us=(\d+)/(\d+)\s+perm=(\d+)\b"
 )
 
 # Exact MiniAppleKeyStore.cpp:364,373 format
@@ -150,6 +155,7 @@ REDLINE_FAIL_CODES = frozenset({
     "EFFACEABLE_CRYPTO_REGRESSION",
     "EFFACEABLE_WRITE_ERROR_REGRESSION",
     "EFFACEABLE_FALLBACK_REGRESSION",
+    "FILE_PERMISSION_OR_OWNER_VIOLATION",
 })
 
 
@@ -204,7 +210,7 @@ def parse_effaceable_sysctl(text: str) -> dict[str, Any]:
     fb = int(m.group(14))
     werr = int(m.group(15))
     healthy = bool(crypto_ok and state in ("ok", "ephemeral") and werr == 0 and fb == 0)
-    return {
+    out: dict[str, Any] = {
         "state": state,
         "crypto": crypto,
         "crypto_ok": crypto_ok,
@@ -223,6 +229,14 @@ def parse_effaceable_sysctl(text: str) -> dict[str, Any]:
         "werr": werr,
         "healthy": healthy,
     }
+    m4 = EFFACEABLE_W4_EXT_RE.search(text)
+    if m4:
+        out["fsync_full"] = int(m4.group(1))
+        out["fsync_fallback"] = int(m4.group(2))
+        out["wr_us_last"] = int(m4.group(3))
+        out["wr_us_max"] = int(m4.group(4))
+        out["perm_repairs"] = int(m4.group(5))
+    return out
 
 
 def parse_keystore_sysctl(text: str) -> dict[str, Any] | None:
@@ -340,21 +354,36 @@ def parse_file_metadata(text: str) -> dict[str, dict[str, Any]]:
             continue
         msz = re.search(r"\bsize=(\d+)\b", ln)
         mmd = re.search(r"\bmode=(0?[0-7]{3,4})\b", ln)
+        muid = re.search(r"\buid=(\d+|[A-Za-z0-9_-]+)\b", ln)
+        mgid = re.search(r"\bgid=(\d+|[A-Za-z0-9_-]+)\b", ln)
+        mtyp = re.search(r"\btype=(reg|regular|file|symlink|link|dir|fifo|chr|blk)\b", ln, re.IGNORECASE)
+        if mtyp:
+            tval = mtyp.group(1).lower()
+            entry["is_regular"] = tval in ("reg", "regular", "file")
+            entry["is_symlink"] = tval in ("symlink", "link")
         if msz:
             entry["size"] = int(msz.group(1))
         else:
             # ls -la format: -rw------- 1 root wheel 8192 Dec 8 07:25 /private/var/hakios-effaceable
-            mls = re.match(r"^([-rwxstST]{10})\s+\d+\s+\S+\s+\S+\s+(\d+)\s+", ln)
+            mls = re.match(r"^([-dlcbps])([-rwxstST]{9})\s+\d+\s+(\S+)\s+(\S+)\s+(\d+)\s+", ln)
             if mls:
-                entry["size"] = int(mls.group(2))
-                perm = mls.group(1)[1:]
+                ftype, perm, owner, group, fsz = mls.groups()
+                entry["is_regular"] = (ftype == "-")
+                entry["is_symlink"] = (ftype == "l")
+                entry["uid"] = owner
+                entry["gid"] = group
+                entry["size"] = int(fsz)
                 mode_val = 0
                 for idx, ch in enumerate(perm):
                     if ch != "-":
                         mode_val |= 1 << (8 - idx)
                 entry["mode"] = f"0{mode_val:03o}"
         if mmd:
-            entry["mode"] = f"0{int(mmd.group(1), 8) & 0o777:03o}"
+            entry["mode"] = f"0{int(mmd.group(1), 8) & 0o7777:04o}" if (int(mmd.group(1), 8) & 0o7000) else f"0{int(mmd.group(1), 8) & 0o777:03o}"
+        if muid:
+            entry["uid"] = muid.group(1)
+        if mgid:
+            entry["gid"] = mgid.group(1)
         meta[matched_key] = entry
     return meta
 
@@ -591,27 +620,63 @@ def evaluate_snapshot(
             f"active={acm['active']}/{ACM_MAX_CONTEXTS} created={acm['created']} aks_ok={acm['aks_ok']} aks_miss={acm['aks_miss']}",
         )
 
-    # 10. File metadata-only invariants (size in {4096, 8192}, mode 0600, never truncated)
+    # 10. Wave 4 F_FULLFSYNC durability & write latency bounds (when trailing telemetry present)
+    if "wr_us_max" in eff:
+        lat_ok = 0 <= int(eff["wr_us_max"]) <= MAX_FSYNC_LATENCY_US and int(eff["wr_us_last"]) <= int(eff["wr_us_max"])
+        add_check(
+            "effaceable_fullfsync_latency_sane",
+            lat_ok,
+            f"fsync={eff['fsync_full']}/{eff['fsync_fallback']} wr_us={eff['wr_us_last']}/{eff['wr_us_max']} (<= {MAX_FSYNC_LATENCY_US}us) perm_repairs={eff['perm_repairs']}",
+        )
+
+    # 11. File metadata-only invariants (regular file, 0600 root:wheel, size in {4096, 8192})
+    def _owner_ok(val: Any, allowed: tuple[str, ...]) -> bool:
+        return val is None or str(val).lower() in allowed
+
     if files:
         ef_meta = files.get("hakios_effaceable")
         if ef_meta is not None:
             if not ef_meta.get("present"):
                 f_ok = eff["gen"] == 0 and eff["lockers"] == 0
                 f_det = "absent (expected only when gen=0)"
+                rl = None
             else:
                 sz = ef_meta.get("size")
                 md = ef_meta.get("mode")
+                uid = ef_meta.get("uid")
+                gid = ef_meta.get("gid")
+                is_reg = ef_meta.get("is_regular", True)
+                is_sym = ef_meta.get("is_symlink", False)
                 sz_ok = sz in (EFFACEABLE_SLOT_SIZE, EFFACEABLE_SLOT_SIZE * 2) or (sz == 0 and eff["gen"] == 0)
                 md_ok = (md is None) or (md == "0600")
-                f_ok = bool(sz_ok and md_ok)
-                f_det = f"size={sz}B mode={md or 'n/a'} (expect 4096|8192B, 0600)"
-            add_check("effaceable_file_metadata_sane", f_ok, f_det)
+                own_ok = _owner_ok(uid, ("0", "root")) and _owner_ok(gid, ("0", "wheel", "root"))
+                type_ok = bool(is_reg and not is_sym)
+                f_ok = bool(sz_ok and md_ok and own_ok and type_ok)
+                f_det = (
+                    f"size={sz}B mode={md or 'n/a'} owner={uid or 'n/a'}:{gid or 'n/a'} "
+                    f"regular={type_ok} (expect 4096|8192B, 0600 root:wheel, regular)"
+                )
+                rl = None if (md_ok and own_ok and type_ok) else "FILE_PERMISSION_OR_OWNER_VIOLATION"
+            add_check("effaceable_file_metadata_sane", f_ok, f_det, rl)
         kb_meta = files.get("hakios_keybag")
         if kb_meta is not None and kb_meta.get("present"):
             sz = kb_meta.get("size")
             md = kb_meta.get("mode")
-            f_ok = (sz in (EFFACEABLE_SLOT_SIZE, EFFACEABLE_SLOT_SIZE * 2)) and (md is None or md == "0600")
-            add_check("keystore_file_metadata_sane", f_ok, f"size={sz}B mode={md or 'n/a'}")
+            uid = kb_meta.get("uid")
+            gid = kb_meta.get("gid")
+            is_reg = kb_meta.get("is_regular", True)
+            is_sym = kb_meta.get("is_symlink", False)
+            md_ok = (md is None) or (md == "0600")
+            own_ok = _owner_ok(uid, ("0", "root")) and _owner_ok(gid, ("0", "wheel", "root"))
+            type_ok = bool(is_reg and not is_sym)
+            f_ok = bool((sz in (EFFACEABLE_SLOT_SIZE, EFFACEABLE_SLOT_SIZE * 2)) and md_ok and own_ok and type_ok)
+            rl = None if (md_ok and own_ok and type_ok) else "FILE_PERMISSION_OR_OWNER_VIOLATION"
+            add_check(
+                "keystore_file_metadata_sane",
+                f_ok,
+                f"size={sz}B mode={md or 'n/a'} owner={uid or 'n/a'}:{gid or 'n/a'} regular={type_ok}",
+                rl,
+            )
 
     return _finalize_verdict(
         schema=SCHEMA_VERSION,
@@ -1079,11 +1144,22 @@ def compare_verdicts(base: dict[str, Any], cur: dict[str, Any], *, base_label: s
         regressions.append("OVERALL_VERDICT_REGRESSION: PASS -> FAIL")
     if int(c_eff.get("gen", 0)) < int(b_eff.get("gen", 0)) and int(c_eff.get("reset", 0)) == 0:
         regressions.append(f"EFFACEABLE_GENERATION_REGRESSION: gen {b_eff.get('gen', 0)} -> {c_eff.get('gen', 0)}")
+    if b_eff.get("state") == "ok" and c_eff.get("state") == "unloaded":
+        regressions.append("EFFACEABLE_AUTOLOAD_REGRESSION: state ok -> unloaded")
+    if "FILE_PERMISSION_OR_OWNER_VIOLATION" in (cur.get("redline_breaches") or []):
+        safety_breaches.append("FILE_PERMISSION_OR_OWNER_VIOLATION")
+        regressions.append("FILE_PERMISSION_OR_OWNER_VIOLATION: mode/owner/symlink violation")
+    if "wr_us_max" in c_eff and int(c_eff["wr_us_max"]) > MAX_FSYNC_LATENCY_US:
+        regressions.append(f"EFFACEABLE_FSYNC_LATENCY_REGRESSION: wr_us_max={c_eff['wr_us_max']} > {MAX_FSYNC_LATENCY_US}")
 
     if base.get("overall_pass") is False and cur.get("overall_pass") is True and not regressions:
         improvements.append("OVERALL_VERDICT_IMPROVED: FAIL -> PASS")
+    if b_eff.get("state") == "unloaded" and c_eff.get("state") == "ok" and not regressions:
+        improvements.append("COLD_BOOT_AUTOLOAD_ACTIVE: state unloaded -> ok")
     if int(c_eff.get("gen", 0)) > int(b_eff.get("gen", 0)) and not regressions:
         improvements.append(f"GENERATION_ADVANCED: {b_eff.get('gen', 0)} -> {c_eff.get('gen', 0)}")
+    if "fsync_full" in c_eff and int(c_eff["fsync_full"]) > 0 and "fsync_full" not in b_eff and not regressions:
+        improvements.append(f"FULLFSYNC_DURABILITY_ACTIVE: fsync_full={c_eff['fsync_full']} wr_us_max={c_eff.get('wr_us_max', 0)}")
 
     overall_pass = (len(regressions) == 0 and len(safety_breaches) == 0)
     status = "REGRESSED" if not overall_pass else ("IMPROVED" if improvements else "NO_REGRESSION")
@@ -1113,6 +1189,132 @@ def compare_verdicts(base: dict[str, Any], cur: dict[str, Any], *, base_label: s
             "torn": int(c_eff.get("torn", 0)) - int(b_eff.get("torn", 0)),
         },
     }
+
+
+def _extract_verdict_from_accept_obj(
+    obj: dict[str, Any],
+    *,
+    source: str,
+    expect_bag1: bool = False,
+    allow_torn_recovered: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Convert either a nx789j.effaceable.verify.v1 verdict OR a real v58_wave*_accept_*.json into a verdict."""
+    if obj.get("schema") == SCHEMA_VERSION and "effaceable" in obj:
+        return str(obj.get("source") or source), obj
+
+    sysctls = obj.get("sysctls") if isinstance(obj.get("sysctls"), dict) else {}
+    checks_obj = obj.get("checks") if isinstance(obj.get("checks"), dict) else {}
+    p_ui = checks_obj.get("passcode_ui_and_logs") if isinstance(checks_obj.get("passcode_ui_and_logs"), dict) else {}
+
+    eff_s = str(sysctls.get("hw.nx789j_effaceable") or p_ui.get("effaceable") or "")
+    ks_s = str(sysctls.get("hw.nx789j_keystore") or p_ui.get("keystore") or "")
+    acm_s = str(sysctls.get("hw.nx789j_acm") or p_ui.get("acm") or "")
+    stat_s = str(obj.get("stat") or p_ui.get("stat") or "")
+
+    label = str(obj.get("trial") or source)
+    ver = evaluate_snapshot(
+        eff_s,
+        ks_s,
+        acm_s,
+        stat_s,
+        expect_bag1=expect_bag1,
+        allow_torn_recovered=allow_torn_recovered,
+        source=label,
+        mode="accept-json",
+    )
+    if obj.get("git_commit"):
+        ver["git_commit"] = str(obj["git_commit"])[:16]
+    return label, ver
+
+
+def load_wave_baseline_artifact(
+    path: Path,
+    *,
+    expect_bag1: bool = False,
+    allow_torn_recovered: bool = False,
+) -> dict[str, Any]:
+    """Read-only loader for a v58-wave17b/v58-wave18 accept JSON, verdict JSON, or wave artifact directory."""
+    com6_path: Path | None = None
+    json_path = path
+    if path.is_dir():
+        accepts = sorted(path.glob("*accept*.json"))
+        if not accepts:
+            accepts = sorted(p for p in path.glob("*.json") if "forensics" not in p.name and "manifest" not in p.name and "payload" not in p.name and "vendor_boot" not in p.name)
+        if not accepts:
+            raise FileNotFoundError(f"No accept or verdict JSON found in wave directory: {path}")
+        json_path = accepts[-1]
+        com6s = sorted(p for p in path.glob("com6_*.log") if p.stat().st_size > 0 and "shutdown" not in p.name)
+        if com6s:
+            com6_path = com6s[-1]
+
+    raw_obj = json.loads(json_path.read_text(encoding="utf-8", errors="replace"))
+    label, verdict = _extract_verdict_from_accept_obj(
+        raw_obj,
+        source=json_path.stem,
+        expect_bag1=expect_bag1,
+        allow_torn_recovered=allow_torn_recovered,
+    )
+    serial_verdict: dict[str, Any] | None = None
+    if com6_path is not None and com6_path.is_file():
+        serial_verdict = evaluate_serial_log(
+            com6_path.read_text(encoding="utf-8", errors="replace"),
+            allow_torn_recovered=allow_torn_recovered,
+            source=com6_path.name,
+            mode="wave-com6",
+        )
+    return {
+        "label": label,
+        "json_path": json_path.name,
+        "verdict": verdict,
+        "serial_verdict": serial_verdict,
+    }
+
+
+def compare_wave_baseline(
+    base_art: dict[str, Any],
+    cur_art: dict[str, Any],
+) -> dict[str, Any]:
+    """Strictly read-only cross-wave baseline comparison (e.g. v58-wave17b vs v58-wave18 or v58-wave18 vs live)."""
+    diff = compare_verdicts(
+        base_art["verdict"],
+        cur_art["verdict"],
+        base_label=str(base_art["label"]),
+        cur_label=str(cur_art["label"]),
+    )
+    diff["mode"] = "wave-baseline-diff"
+    diff["base_effaceable"] = base_art["verdict"].get("effaceable") or {}
+    diff["cur_effaceable"] = cur_art["verdict"].get("effaceable") or {}
+    diff["base_keystore"] = base_art["verdict"].get("keystore")
+    diff["cur_keystore"] = cur_art["verdict"].get("keystore")
+
+    b_ks = base_art["verdict"].get("keystore") or {}
+    c_ks = cur_art["verdict"].get("keystore") or {}
+    if b_ks.get("bag") == "ok" and c_ks and c_ks.get("bag") not in (None, "ok", "unloaded"):
+        diff["safety_breaches"].append("KEYSTORE_BAG_DAMAGED")
+        diff["regressions"].append(f"KEYSTORE_BAG_REGRESSION: bag {b_ks.get('bag')} -> {c_ks.get('bag')}")
+
+    c_ser = cur_art.get("serial_verdict")
+    b_ser = base_art.get("serial_verdict")
+    if c_ser is not None:
+        diff["cur_serial_verdict"] = c_ser.get("verdict")
+        if b_ser is not None:
+            diff["base_serial_verdict"] = b_ser.get("verdict")
+        if not c_ser.get("overall_pass"):
+            for rb in c_ser.get("redline_breaches") or []:
+                if rb not in diff["safety_breaches"]:
+                    diff["safety_breaches"].append(rb)
+            diff["regressions"].append(f"COM6_SERIAL_REGRESSION: {c_ser.get('failures', ['FAIL'])[:3]}")
+
+    overall_pass = (len(diff["regressions"]) == 0 and len(diff["safety_breaches"]) == 0)
+    diff["overall_pass"] = overall_pass
+    diff["verdict"] = "PASS" if overall_pass else "REGRESSED"
+    diff["status"] = "REGRESSED" if not overall_pass else ("IMPROVED" if diff["improvements"] else "NO_REGRESSION")
+    diff["blocking_reasons"] = list(diff["safety_breaches"]) + [
+        r for r in diff["regressions"] if r not in diff["safety_breaches"]
+    ]
+    diff["zero_secret_leak"] = "SECRET_OR_PLAINTEXT_LEAK_DETECTED" not in diff["safety_breaches"]
+    diff["zero_pii_ok"] = diff["zero_secret_leak"]
+    return diff
 
 
 def compute_trend(waves: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
@@ -1560,6 +1762,31 @@ OFFLINE_SINGLE_FIXTURES: dict[str, dict[str, Any]] = {
         "expect_pass": False,
         "eff": "state=ok crypto=ok lockers=1 used=52 cap=3072 gen=1 slot=0 reset=0 gets=1/0 sets=1 eff=0 torn=0 fb=0 werr=0 4241473100112233445566778899aabbccddeeff0011223344556677",
     },
+    "healthy_v58w18_autoload_fullfsync": {
+        "expect_pass": True,
+        "expect_bag1": True,
+        "eff": "state=ok crypto=ok lockers=1 used=52 cap=3072 gen=3 slot=0 reset=0 gets=4/0 sets=3 eff=0 torn=0 fb=0 werr=0 fsync=3/0 wr_us=420/680 perm=0",
+        "ks": "bag=ok passcode=set sls=0 ss=0x4 failed=0 blocked=0 grace=0 gen=3 kdf=argon2id(16384KiB,2) last_ms=44 pending=0",
+        "acm": "active=1 created=4 deleted=3 expired=0 pass_creds=1 pol_ok=2 pol_fail=0 bio_rej=0 sep_rej=0 aks_ok=2 aks_miss=0",
+        "stat": (
+            "-rw------- 1 root wheel 8192 Dec 8 08:45 /private/var/hakios-effaceable\n"
+            "-rw------- 1 root wheel 8192 Dec 8 08:45 /private/var/hakios-keybag"
+        ),
+    },
+    "fault_non_root_owner": {
+        "expect_pass": False,
+        "eff": "state=ok crypto=ok lockers=1 used=52 cap=3072 gen=2 slot=1 reset=0 gets=1/0 sets=2 eff=0 torn=0 fb=0 werr=0",
+        "stat": "/private/var/hakios-effaceable: status=0: size=8192 mode=0600 uid=501 gid=501",
+    },
+    "fault_symlink_store": {
+        "expect_pass": False,
+        "eff": "state=ok crypto=ok lockers=1 used=52 cap=3072 gen=2 slot=1 reset=0 gets=1/0 sets=2 eff=0 torn=0 fb=0 werr=0",
+        "stat": "lrwxrwxrwx 1 root wheel 8192 Dec 8 08:45 /private/var/hakios-effaceable",
+    },
+    "fault_write_latency_stall": {
+        "expect_pass": False,
+        "eff": "state=ok crypto=ok lockers=1 used=52 cap=3072 gen=2 slot=1 reset=0 gets=1/0 sets=2 eff=0 torn=0 fb=0 werr=0 fsync=2/0 wr_us=6200000/6200000 perm=0",
+    },
 }
 
 
@@ -1759,8 +1986,56 @@ def run_offline_fixture(name: str) -> dict[str, Any]:
         vbad = evaluate_snapshot(OFFLINE_SINGLE_FIXTURES["fault_write_error"]["eff"])
         d_ok = compare_verdicts(v1, v2, base_label="w17b-bfu", cur_label="w17b-roll")
         d_bad = compare_verdicts(v1, vbad, base_label="w17b-bfu", cur_label="fault-werr")
-        neg_guards = {"diff_write_error_regression": "CAUGHT" if not d_bad["overall_pass"] else "MISSED"}
-        ok = bool(d_ok["overall_pass"] and not d_bad["overall_pass"])
+
+        # Real-format v58-wave17b -> v58-wave18 accept-JSON upgrade comparison + regression guard
+        acc_w17b = {
+            "trial": "t155-full-platform-v58-wave17b",
+            "git_commit": "dcfbc0fb",
+            "sysctls": {
+                "hw.nx789j_effaceable": "state=unloaded crypto=ok lockers=0 used=0 cap=3072 gen=0 slot=-1 reset=0 gets=0/0 sets=0 eff=0 torn=0 fb=0 werr=0",
+                "hw.nx789j_keystore": "bag=ok passcode=none sls=3 ss=0x6 failed=0 blocked=0 grace=0 gen=1 kdf=none(0KiB,0) last_ms=0 pending=0",
+                "hw.nx789j_acm": "active=1 created=3 deleted=2 expired=0 pass_creds=0 pol_ok=0 pol_fail=0 bio_rej=0 sep_rej=6 aks_ok=0 aks_miss=0",
+            },
+        }
+        acc_w18 = {
+            "trial": "t155-full-platform-v58-wave18",
+            "git_commit": "0508559",
+            "sysctls": {
+                "hw.nx789j_effaceable": OFFLINE_SINGLE_FIXTURES["healthy_v58w18_autoload_fullfsync"]["eff"],
+                "hw.nx789j_keystore": OFFLINE_SINGLE_FIXTURES["healthy_v58w18_autoload_fullfsync"]["ks"],
+                "hw.nx789j_acm": OFFLINE_SINGLE_FIXTURES["healthy_v58w18_autoload_fullfsync"]["acm"],
+            },
+            "stat": OFFLINE_SINGLE_FIXTURES["healthy_v58w18_autoload_fullfsync"]["stat"],
+        }
+        acc_reg = {
+            "trial": "t155-full-platform-v58-wave19-reg",
+            "sysctls": {
+                "hw.nx789j_effaceable": "state=unloaded crypto=ok lockers=0 used=0 cap=3072 gen=0 slot=-1 reset=0 gets=0/0 sets=0 eff=0 torn=0 fb=0 werr=0",
+            },
+        }
+        l17b, vw17b = _extract_verdict_from_accept_obj(acc_w17b, source="w17b")
+        l18, vw18 = _extract_verdict_from_accept_obj(acc_w18, source="w18")
+        lreg, vwreg = _extract_verdict_from_accept_obj(acc_reg, source="w19-reg")
+        d_w18_upg = compare_wave_baseline(
+            {"label": l17b, "verdict": vw17b, "serial_verdict": None},
+            {"label": l18, "verdict": vw18, "serial_verdict": None},
+        )
+        d_w18_reg = compare_wave_baseline(
+            {"label": l18, "verdict": vw18, "serial_verdict": None},
+            {"label": lreg, "verdict": vwreg, "serial_verdict": None},
+        )
+        upg_ok = bool(
+            d_w18_upg["overall_pass"]
+            and d_w18_upg["status"] == "IMPROVED"
+            and any("COLD_BOOT_AUTOLOAD_ACTIVE" in imp for imp in d_w18_upg["improvements"])
+            and any("FULLFSYNC_DURABILITY_ACTIVE" in imp for imp in d_w18_upg["improvements"])
+        )
+        neg_guards = {
+            "diff_write_error_regression": "CAUGHT" if not d_bad["overall_pass"] else "MISSED",
+            "diff_w18_autoload_regression": "CAUGHT" if not d_w18_reg["overall_pass"] else "MISSED",
+        }
+        ok = bool(d_ok["overall_pass"] and not d_bad["overall_pass"] and upg_ok and not d_w18_reg["overall_pass"])
+        passed_cnt = int(d_ok["overall_pass"]) + int(not d_bad["overall_pass"]) + int(upg_ok) + int(not d_w18_reg["overall_pass"])
         return {
             "schema": DIFF_SCHEMA_VERSION,
             "readonly": True,
@@ -1773,8 +2048,8 @@ def run_offline_fixture(name: str) -> dict[str, Any]:
             "verdict": "PASS" if ok else "FAIL",
             "overall_pass": ok,
             "status": "NO_REGRESSION" if ok else "REGRESSED",
-            "checks_passed": int(d_ok["overall_pass"]) + int(not d_bad["overall_pass"]),
-            "checks_failed": int(not d_ok["overall_pass"]) + int(d_bad["overall_pass"]),
+            "checks_passed": passed_cnt,
+            "checks_failed": 4 - passed_cnt,
             "negative_guards": neg_guards,
             "regressions": [] if ok else ["diff_self_test_failed"],
             "blocking_reasons": [] if ok else ["diff_self_test_failed"],
@@ -1876,6 +2151,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--series-file", help="Read multi-sample NDJSON or '--- SAMPLE ---' capture file")
     ap.add_argument("--serial-log", help="Read-only COM6 boot-log file to audit EffaceableStorage/KeyStore/keybagd")
     ap.add_argument("--compare", nargs=2, metavar=("BASE", "CUR"), help="Compare two read-only verdict JSONs for regressions")
+    ap.add_argument("--compare-accept", nargs=2, metavar=("BASE", "CUR"), help="Compare two v58 accept JSONs or wave artifact dirs (e.g. v58-wave17b vs v58-wave18)")
+    ap.add_argument("--baseline-v58-wave18", metavar="BASE", help="Compare live --com7 or --effaceable/--bundle-file against a v58-wave18 accept JSON or wave dir")
     ap.add_argument("--trend", nargs="+", metavar="JSON", help="Compute multi-wave trend across >=2 verdict JSONs")
     ap.add_argument("--trend-dir", metavar="DIR", help="Auto-discover >=2 verdict JSONs in DIR and compute trend")
     ap.add_argument("--com7", help="Live COM7 port (strictly read-only sysctl & stat metadata only)")
@@ -1903,6 +2180,17 @@ def main(argv: list[str] | None = None) -> int:
         verdict = verify_signed_bundle(Path(args.verify_bundle), require_pass=args.require_pass)
     elif args.offline_fixture:
         verdict = run_offline_fixture(args.offline_fixture)
+    elif args.compare_accept:
+        b_art = load_wave_baseline_artifact(
+            Path(args.compare_accept[0]),
+            allow_torn_recovered=args.allow_torn_recovered,
+        )
+        c_art = load_wave_baseline_artifact(
+            Path(args.compare_accept[1]),
+            expect_bag1=args.expect_bag1,
+            allow_torn_recovered=args.allow_torn_recovered,
+        )
+        verdict = compare_wave_baseline(b_art, c_art)
     elif args.compare:
         b_p, c_p = Path(args.compare[0]), Path(args.compare[1])
         verdict = compare_verdicts(
@@ -2002,6 +2290,20 @@ def main(argv: list[str] | None = None) -> int:
     else:
         ap.error("Specify --offline-fixture, --com7, --serial-log, --series-file, --stdin, --bundle-file, --effaceable, --compare, --trend, or --verify-bundle")
         return 2
+
+    if args.baseline_v58_wave18:
+        b_art = load_wave_baseline_artifact(
+            Path(args.baseline_v58_wave18),
+            allow_torn_recovered=args.allow_torn_recovered,
+        )
+        verdict = compare_wave_baseline(
+            b_art,
+            {
+                "label": str(verdict.get("source") or args.wave_name or "candidate"),
+                "verdict": verdict,
+                "serial_verdict": None,
+            },
+        )
 
     if args.export_bundle:
         export_signed_bundle(verdict, Path(args.export_bundle), wave_name=args.wave_name)

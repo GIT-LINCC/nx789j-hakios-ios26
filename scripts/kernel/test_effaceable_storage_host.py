@@ -1076,6 +1076,150 @@ main(void)
 		CHECK(disk.allocs == disk.frees, "T13.5 zero heap leaks");
 	}
 
+	/* T14: 100x Passcode Set -> Change -> Off -> Cold-Reboot Persistence Loop +
+	 *      0600 root:wheel permission policy + F_FULLFSYNC fallback policy + pure-int latency */
+	{
+		struct TimedDisk {
+			MockDisk base;
+			uint64_t fakeClockNs = 1000000000ull;
+		} td;
+
+		auto timedWrite = [](void *ctx, uint32_t slotIdx, const uint8_t buf[RW_EFF_SLOT_SIZE]) -> int {
+			TimedDisk *t = (TimedDisk *)ctx;
+			t->fakeClockNs += 350000ull + (uint64_t)(slotIdx * 100000u); /* 350..450 us simulated F_FULLFSYNC */
+			return cb_write_slot(&t->base, slotIdx, buf);
+		};
+		auto timedRead = [](void *ctx, uint32_t slotIdx, uint8_t buf[RW_EFF_SLOT_SIZE]) -> int {
+			return cb_read_slot(&((TimedDisk *)ctx)->base, slotIdx, buf);
+		};
+		auto timedRand = [](void *ctx, uint8_t *buf, size_t len) {
+			cb_rand(&((TimedDisk *)ctx)->base, buf, len);
+		};
+		auto timedAlloc = [](void *ctx, size_t len) -> void * {
+			return cb_alloc(&((TimedDisk *)ctx)->base, len);
+		};
+		auto timedFree = [](void *ctx, void *ptr, size_t len) {
+			cb_free(&((TimedDisk *)ctx)->base, ptr, len);
+		};
+		auto timedWritable = [](void *ctx) -> bool {
+			return cb_writable(&((TimedDisk *)ctx)->base);
+		};
+		auto timedUptime = [](void *ctx) -> uint64_t {
+			return ((TimedDisk *)ctx)->fakeClockNs;
+		};
+
+		auto initTimed = [&](struct RwEffEngine *e) {
+			struct RwEffPlatformOps ops = {};
+			ops.ctx = &td;
+			ops.readSlot = timedRead;
+			ops.writeSlot = timedWrite;
+			ops.randomBytes = timedRand;
+			ops.allocBuf = timedAlloc;
+			ops.freeBuf = timedFree;
+			ops.isStorageWritable = timedWritable;
+			ops.uptimeNs = timedUptime;
+			rw_eff_engine_init(e, &ops);
+		};
+
+		/* Seed coexisting 'LWVM' + 'DKEY' that must survive all 100 passcode on/change/off cycles */
+		std::vector<uint8_t> lwvm(512u, 0x4Cu);
+		std::vector<uint8_t> dkey(40u, 0x44u);
+		{
+			struct RwEffEngine seed;
+			initTimed(&seed);
+			CHECK(rw_eff_set_locker(&seed, RW_EFF_TAG_LWVM_UPPER, lwvm.data(), lwvm.size(), true, false) == RW_EFF_RET_SUCCESS &&
+			      rw_eff_set_locker(&seed, RW_EFF_TAG_DKEY, dkey.data(), dkey.size(), true, false) == RW_EFF_RET_SUCCESS,
+			    "T14.1 seed coexisting LWVM(512B) + DKEY(40B)");
+			CHECK(seed.stats.writeOps == 2u && seed.stats.lastWriteUs == 450u && seed.stats.maxWriteUs == 450u &&
+			      seed.stats.totalWriteUs == 800u,
+			    "T14.2 pure-integer write latency accounting exact (350us + 450us = 800us)");
+		}
+
+		bool loop100Ok = true;
+		uint64_t totalOps = 0u;
+		uint64_t peakUs = 0u;
+		for (uint32_t cyc = 0u; cyc < 100u; cyc++) {
+			auto bagV1 = make_bag1_wipe_record(RW_EFF_TAG_BAG1, (uint8_t)((cyc * 3u + 1u) & 0xffu));
+			auto bagV2 = make_bag1_wipe_record(RW_EFF_TAG_BAG1, (uint8_t)((cyc * 3u + 2u) & 0xffu));
+			uint8_t rb[600];
+			size_t rbl = 0u;
+
+			/* 1. Set passcode + Change passcode */
+			{
+				struct RwEffEngine e;
+				initTimed(&e);
+				if (rw_eff_set_locker(&e, RW_EFF_TAG_BAG1, bagV1.data(), bagV1.size(), true, false) != RW_EFF_RET_SUCCESS ||
+				    rw_eff_set_locker(&e, RW_EFF_TAG_BAG1, bagV2.data(), bagV2.size(), true, false) != RW_EFF_RET_SUCCESS) {
+					loop100Ok = false;
+					break;
+				}
+				totalOps += e.stats.writeOps;
+				if (e.stats.maxWriteUs > peakUs) { peakUs = e.stats.maxWriteUs; }
+			}
+			/* 2. Cold reboot -> verify BAG1 v2 + LWVM + DKEY byte-exact, then turn passcode Off */
+			{
+				struct RwEffEngine e;
+				initTimed(&e);
+				rw_eff_engine_autoload_ro(&e);
+				if (!e.loaded || e.corruptFallback || e.stats.tornRecoveries != 0u ||
+				    rw_eff_get_locker(&e, RW_EFF_TAG_BAG1, rb, sizeof(rb), &rbl, true, false) != RW_EFF_RET_SUCCESS ||
+				    rbl != bagV2.size() || std::memcmp(rb, bagV2.data(), bagV2.size()) != 0 ||
+				    rw_eff_get_locker(&e, RW_EFF_TAG_LWVM_UPPER, rb, sizeof(rb), &rbl, true, false) != RW_EFF_RET_SUCCESS ||
+				    rbl != lwvm.size() || std::memcmp(rb, lwvm.data(), lwvm.size()) != 0 ||
+				    rw_eff_get_locker(&e, RW_EFF_TAG_DKEY, rb, sizeof(rb), &rbl, true, false) != RW_EFF_RET_SUCCESS ||
+				    rbl != dkey.size() || std::memcmp(rb, dkey.data(), dkey.size()) != 0) {
+					loop100Ok = false;
+					break;
+				}
+				if (rw_eff_efface_locker(&e, RW_EFF_TAG_BAG1, true, false) != RW_EFF_RET_SUCCESS) {
+					loop100Ok = false;
+					break;
+				}
+				totalOps += e.stats.writeOps;
+				if (e.stats.maxWriteUs > peakUs) { peakUs = e.stats.maxWriteUs; }
+			}
+			/* 3. Cold reboot after Off -> BAG1 absent, LWVM + DKEY still intact */
+			{
+				struct RwEffEngine e;
+				initTimed(&e);
+				rw_eff_engine_autoload_ro(&e);
+				if (!e.loaded || e.record.lockerCount != 2u ||
+				    e.record.generation != (uint64_t)(2u + (cyc + 1u) * 3u) ||
+				    rw_eff_get_locker(&e, RW_EFF_TAG_BAG1, rb, sizeof(rb), &rbl, true, false) != RW_EFF_RET_NOT_FOUND ||
+				    rw_eff_get_locker(&e, RW_EFF_TAG_LWVM_UPPER, rb, sizeof(rb), &rbl, true, false) != RW_EFF_RET_SUCCESS ||
+				    rbl != lwvm.size() ||
+				    rw_eff_get_locker(&e, RW_EFF_TAG_DKEY, rb, sizeof(rb), &rbl, true, false) != RW_EFF_RET_SUCCESS ||
+				    rbl != dkey.size()) {
+					loop100Ok = false;
+					break;
+				}
+			}
+		}
+		CHECK(loop100Ok && totalOps == 300u && peakUs == 450u,
+		    "T14.3 100x Set/Change/Off/Reboot cycles (300 writes + 200 cold reboots) 100% consistent");
+
+		/* Permission & ownership policy (0600 root:wheel) */
+		CHECK(!rw_eff_perm_needs_repair(0600u, 0u, 0u) &&
+		      !rw_eff_perm_needs_repair(0100600u, 0u, 0u) &&
+		      rw_eff_perm_needs_repair(0644u, 0u, 0u) &&
+		      rw_eff_perm_needs_repair(0660u, 0u, 0u) &&
+		      rw_eff_perm_needs_repair(0700u, 0u, 0u) &&
+		      rw_eff_perm_needs_repair(04600u, 0u, 0u) &&
+		      rw_eff_perm_needs_repair(0600u, 501u, 0u) &&
+		      rw_eff_perm_needs_repair(0600u, 0u, 20u),
+		    "T14.4 rw_eff_perm_needs_repair enforces strict 0600 root:wheel");
+
+		/* F_FULLFSYNC fallback policy */
+		CHECK(rw_eff_select_sync_policy(0) == RW_EFF_SYNC_FULL_OK &&
+		      rw_eff_select_sync_policy(RW_EFF_ERRNO_ENOTSUP) == RW_EFF_SYNC_FALLBACK_FSYNC &&
+		      rw_eff_select_sync_policy(RW_EFF_ERRNO_ENOTTY) == RW_EFF_SYNC_FALLBACK_FSYNC &&
+		      rw_eff_select_sync_policy(RW_EFF_ERRNO_EINVAL) == RW_EFF_SYNC_FALLBACK_FSYNC &&
+		      rw_eff_select_sync_policy(5) == RW_EFF_SYNC_ERR &&
+		      rw_eff_select_sync_policy(28) == RW_EFF_SYNC_ERR,
+		    "T14.5 rw_eff_select_sync_policy handles F_FULLFSYNC ok / fallback / real IO error");
+		CHECK(td.base.allocs == td.base.frees, "T14.6 zero heap leaks across 100x persistence loop");
+	}
+
 	std::printf("EFFACEABLE_STORAGE_HOST_SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
 	if (g_fail != 0) {
 		return 1;
@@ -1121,6 +1265,12 @@ def static_audit() -> None:
     assert "hw" in eff_cpp and "nx789j_effaceable" in eff_cpp and "CTLFLAG_RD" in eff_cpp
     assert "in->prepare()" in eff_cpp and "out->prepare()" in eff_cpp
     assert "VNOP_FSYNC" in eff_cpp and "IO_SYNC" in eff_cpp
+    assert "F_FULLFSYNC" in eff_cpp and "VNOP_IOCTL" in eff_cpp
+    assert "VNODE_LOOKUP_NOFOLLOW" in eff_cpp and "vnode_isreg" in eff_cpp
+    assert "vnode_getattr" in eff_cpp and "vnode_setattr" in eff_cpp
+    assert "rw_eff_perm_needs_repair" in eff_h and "rw_eff_perm_needs_repair" in eff_cpp
+    assert "rw_eff_select_sync_policy" in eff_h and "rw_eff_select_sync_policy" in eff_cpp
+    assert "xnuEffUptimeNs" in eff_cpp and "gEffFullSyncOk" in eff_cpp and "gEffPermRepairs" in eff_cpp
 
     # Bulk format/wipe & wildcard efface hard safety gates + single-source selector dispatch
     assert "RW_EFF_SEL_FORMAT" in eff_cpp and "RW_EFF_SEL_WIPE" in eff_cpp

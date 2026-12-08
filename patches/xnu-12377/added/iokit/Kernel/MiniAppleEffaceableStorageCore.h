@@ -71,6 +71,21 @@
 #define RW_EFF_RET_NOT_PERMITTED    ((int32_t)0xe00002e2) /* kIOReturnNotPermitted */
 #define RW_EFF_RET_NOT_FOUND        ((int32_t)0xe00002f0) /* kIOReturnNotFound */
 
+/* POSIX errno subsets used by sync policy selector (avoiding host/XNU header coupling) */
+#define RW_EFF_ERRNO_EINVAL         22
+#define RW_EFF_ERRNO_ENOTTY         25
+#define RW_EFF_ERRNO_ENOTSUP        45
+
+enum {
+	RW_EFF_SYNC_FULL_OK         = 0,
+	RW_EFF_SYNC_FALLBACK_FSYNC  = 1,
+	RW_EFF_SYNC_ERR             = -1,
+};
+
+#define RW_EFF_EXPECTED_MODE        0600u
+#define RW_EFF_EXPECTED_UID         0u /* root */
+#define RW_EFF_EXPECTED_GID         0u /* wheel */
+
 /* UserClient selectors (verified against com.apple.driver.AppleEffaceableStorage) */
 enum {
 	RW_EFF_SEL_GET_CAPACITY       = 0u,
@@ -426,6 +441,38 @@ rw_eff_tag_matches(uint32_t a, uint32_t b)
 	return ((a ^ b) & RW_EFF_TAG_ID_MASK) == 0u;
 }
 
+/*
+ * Single-source-of-truth file permission & ownership policy for /private/var/hakios-effaceable
+ * across v58 image upgrades: must strictly be 0600 root:wheel (uid=0, gid=0, no setuid/group/other bits).
+ */
+static inline bool
+rw_eff_perm_needs_repair(uint16_t mode, uint32_t uid, uint32_t gid)
+{
+	return (((uint32_t)mode & 07777u) != RW_EFF_EXPECTED_MODE) ||
+	    (uid != RW_EFF_EXPECTED_UID) ||
+	    (gid != RW_EFF_EXPECTED_GID);
+}
+
+/*
+ * Decide post-write durability sync action from VNOP_IOCTL(vp, F_FULLFSYNC, ...) return code:
+ *   0                          -> media barrier flush succeeded (RW_EFF_SYNC_FULL_OK)
+ *   ENOTSUP / ENOTTY / EINVAL  -> underlying FS lacks F_FULLFSYNC; fall back to VNOP_FSYNC (RW_EFF_SYNC_FALLBACK_FSYNC)
+ *   any other non-zero errno   -> real I/O / media error (RW_EFF_SYNC_ERR); attempt VNOP_FSYNC and propagate failure
+ */
+static inline int
+rw_eff_select_sync_policy(int fullSyncErr)
+{
+	if (fullSyncErr == 0) {
+		return RW_EFF_SYNC_FULL_OK;
+	}
+	if (fullSyncErr == RW_EFF_ERRNO_ENOTSUP ||
+	    fullSyncErr == RW_EFF_ERRNO_ENOTTY ||
+	    fullSyncErr == RW_EFF_ERRNO_EINVAL) {
+		return RW_EFF_SYNC_FALLBACK_FSYNC;
+	}
+	return RW_EFF_SYNC_ERR;
+}
+
 static inline void
 rw_eff_record_compute_digest(const struct RwEffRecord *rec, uint8_t out[32])
 {
@@ -514,6 +561,7 @@ struct RwEffPlatformOps {
 	void    *(*allocBuf)(void *ctx, size_t len);
 	void     (*freeBuf)(void *ctx, void *ptr, size_t len);
 	bool     (*isStorageWritable)(void *ctx); /* optional; NULL means always writable */
+	uint64_t (*uptimeNs)(void *ctx);          /* optional monotonic clock for pure-int write latency */
 };
 
 struct RwEffStats {
@@ -528,6 +576,10 @@ struct RwEffStats {
 	uint64_t corruptFallbacks;
 	uint64_t resets;
 	uint64_t writeErrors;
+	uint64_t writeOps;
+	uint64_t lastWriteUs;
+	uint64_t maxWriteUs;
+	uint64_t totalWriteUs;
 };
 
 struct RwEffEngine {
@@ -566,7 +618,7 @@ rw_eff_engine_init(struct RwEffEngine *eng, const struct RwEffPlatformOps *ops)
 }
 
 static inline int
-rw_eff_write_record_slot(const struct RwEffEngine *eng, uint32_t slotIdx, struct RwEffRecord *rec)
+rw_eff_write_record_slot(struct RwEffEngine *eng, uint32_t slotIdx, struct RwEffRecord *rec)
 {
 	if (eng->ops.allocBuf == NULL || eng->ops.freeBuf == NULL || eng->ops.writeSlot == NULL) {
 		return -1;
@@ -580,7 +632,22 @@ rw_eff_write_record_slot(const struct RwEffEngine *eng, uint32_t slotIdx, struct
 	rec->version = RW_EFF_VERSION;
 	rw_eff_record_compute_digest(rec, rec->digest);
 	memcpy(slotBuf, rec, sizeof(*rec));
+	uint64_t t0 = (eng->ops.uptimeNs != NULL) ? eng->ops.uptimeNs(eng->ops.ctx) : 0u;
 	int rc = eng->ops.writeSlot(eng->ops.ctx, slotIdx, slotBuf);
+	if (rc == 0) {
+		eng->stats.writeOps++;
+		if (eng->ops.uptimeNs != NULL) {
+			uint64_t t1 = eng->ops.uptimeNs(eng->ops.ctx);
+			uint64_t elapsedUs = (t1 >= t0) ? ((t1 - t0) / 1000u) : 0u;
+			eng->stats.lastWriteUs = elapsedUs;
+			if (elapsedUs > eng->stats.maxWriteUs) {
+				eng->stats.maxWriteUs = elapsedUs;
+			}
+			if (eng->stats.totalWriteUs <= (~((uint64_t)0u) - elapsedUs)) {
+				eng->stats.totalWriteUs += elapsedUs;
+			}
+		}
+	}
 	rw_eff_wipe(slotBuf, RW_EFF_SLOT_SIZE);
 	eng->ops.freeBuf(eng->ops.ctx, slotBuf, RW_EFF_SLOT_SIZE);
 	return rc;

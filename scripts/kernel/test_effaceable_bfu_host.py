@@ -50,6 +50,7 @@ CPP_BFU_TEST = r'''
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -70,8 +71,13 @@ static int g_fail = 0;
 struct PosixDisk {
 	std::string path;
 	bool        writable = true;
+	bool        enforceNoFollow = false;
+	bool        enforcePermRepair = false;
 	int         failWriteAfter = -1; /* >=0: fail when writeCalls >= failWriteAfter */
 	int         writeCalls = 0;
+	uint64_t    fsyncCalls = 0;
+	uint64_t    permRepairs = 0;
+	uint64_t    symlinkRefusals = 0;
 	uint64_t    rngState = 0x9182736455aabbccull;
 	size_t      allocs = 0;
 	size_t      frees = 0;
@@ -93,9 +99,29 @@ static int
 posix_read_slot(void *ctx, uint32_t slotIdx, uint8_t buf[RW_EFF_SLOT_SIZE])
 {
 	PosixDisk *d = (PosixDisk *)ctx;
-	int fd = ::open(d->path.c_str(), O_RDONLY);
+	int flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+	if (d->enforceNoFollow) {
+		flags |= O_NOFOLLOW;
+	}
+#endif
+	int fd = ::open(d->path.c_str(), flags);
 	if (fd < 0) {
-		return (errno == ENOENT) ? 1 : -1;
+		if (errno == ENOENT) {
+			return 1;
+		}
+		if (d->enforceNoFollow && errno == ELOOP) {
+			d->symlinkRefusals++;
+		}
+		return -1;
+	}
+	if (d->enforceNoFollow) {
+		struct stat st;
+		if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+			::close(fd);
+			d->symlinkRefusals++;
+			return -1;
+		}
 	}
 	ssize_t n = ::pread(fd, buf, RW_EFF_SLOT_SIZE, (off_t)slotIdx * (off_t)RW_EFF_SLOT_SIZE);
 	::close(fd);
@@ -122,14 +148,52 @@ posix_write_slot(void *ctx, uint32_t slotIdx, const uint8_t buf[RW_EFF_SLOT_SIZE
 		return -1;
 	}
 	d->writeCalls++;
-	int fd = ::open(d->path.c_str(), O_CREAT | O_RDWR, 0600);
+	int flags = O_CREAT | O_RDWR;
+#ifdef O_NOFOLLOW
+	if (d->enforceNoFollow) {
+		flags |= O_NOFOLLOW;
+	}
+#endif
+	int fd = ::open(d->path.c_str(), flags, 0600);
 	if (fd < 0) {
+		if (d->enforceNoFollow && errno == ELOOP) {
+			d->symlinkRefusals++;
+		}
 		return -1;
+	}
+	struct stat st;
+	if (d->enforceNoFollow) {
+		if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+			::close(fd);
+			d->symlinkRefusals++;
+			return -1;
+		}
+	}
+	if (d->enforcePermRepair && ::fstat(fd, &st) == 0) {
+		if (rw_eff_perm_needs_repair((uint32_t)(st.st_mode & 07777u), 0u, 0u)) {
+			if (::fchmod(fd, 0600) == 0) {
+				d->permRepairs++;
+			}
+		}
 	}
 	ssize_t n = ::pwrite(fd, buf, RW_EFF_SLOT_SIZE, (off_t)slotIdx * (off_t)RW_EFF_SLOT_SIZE);
 	int fs_rc = (n == (ssize_t)RW_EFF_SLOT_SIZE) ? ::fsync(fd) : -1;
+	if (fs_rc == 0) {
+		d->fsyncCalls++;
+	}
 	::close(fd);
 	return (n == (ssize_t)RW_EFF_SLOT_SIZE && fs_rc == 0) ? 0 : -1;
+}
+
+static uint64_t
+posix_uptime_ns(void *ctx)
+{
+	(void)ctx;
+	struct timespec ts = {};
+	if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0u;
+	}
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
 static void
@@ -177,6 +241,7 @@ init_posix_engine(struct RwEffEngine *eng, PosixDisk *d, bool resetReq = false)
 	ops.allocBuf = posix_alloc;
 	ops.freeBuf = posix_free;
 	ops.isStorageWritable = posix_writable;
+	ops.uptimeNs = posix_uptime_ns;
 	rw_eff_engine_init(eng, &ops);
 	eng->resetRequested = resetReq;
 }
@@ -698,6 +763,133 @@ main(int argc, char **argv)
 		CHECK(disk.allocs == disk.frees, "B5.14 zero heap leaks");
 	}
 
+	/* B6: Wave 4 real-POSIX-file 100x Set/Change/Off/Reboot cycles +
+	 *     pre-existing 0644 upgrade-drift auto-repair + O_NOFOLLOW symlink refusal */
+	{
+		PosixDisk disk;
+		disk.path = dir + "/b6_w4_100x_effaceable";
+		disk.enforceNoFollow = true;
+		disk.enforcePermRepair = true;
+
+		/* Pre-seed an existing drifted 0644 empty file (simulating cross-v58 upgrade drift) */
+		{
+			int fd = ::open(disk.path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+			CHECK(fd >= 0, "B6.0 create drifted 0644 file");
+			if (fd >= 0) {
+				(void)::fchmod(fd, 0644);
+				::close(fd);
+			}
+			struct stat st0 = {};
+			CHECK(::stat(disk.path.c_str(), &st0) == 0 && (st0.st_mode & 07777u) == 0644u,
+			    "B6.1 confirm initial drifted mode=0644");
+		}
+
+		std::vector<uint8_t> lwvm(128u, 0x4Cu);
+		std::vector<uint8_t> dkey(40u, 0x44u);
+		{
+			struct RwEffEngine seed;
+			init_posix_engine(&seed, &disk);
+			CHECK(rw_eff_set_locker(&seed, RW_EFF_TAG_LWVM_UPPER, lwvm.data(), lwvm.size(), true, false) == RW_EFF_RET_SUCCESS &&
+			      rw_eff_set_locker(&seed, RW_EFF_TAG_DKEY, dkey.data(), dkey.size(), true, false) == RW_EFF_RET_SUCCESS,
+			    "B6.2 seed LWVM+DKEY and repair 0644->0600 on first write");
+			CHECK(disk.permRepairs == 1u, "B6.3 single fchmod repair on drifted file (no redundant repair on 2nd write)");
+		}
+
+		uint64_t expectedGen = 2u;
+		uint64_t maxObservedWriteUs = 0u;
+		bool allCyclesOk = true;
+		for (uint32_t c = 0u; c < 100u; c++) {
+			auto bSet = make_bag1((uint8_t)((c * 3u + 1u) & 0xffu));
+			auto bChg = make_bag1((uint8_t)((c * 3u + 2u) & 0xffu));
+
+			/* Set + Change */
+			{
+				struct RwEffEngine eng;
+				init_posix_engine(&eng, &disk);
+				if (rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, bSet.data(), bSet.size(), true, false) != RW_EFF_RET_SUCCESS ||
+				    rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, bChg.data(), bChg.size(), true, false) != RW_EFF_RET_SUCCESS) {
+					allCyclesOk = false;
+					break;
+				}
+				expectedGen += 2u;
+				if (eng.stats.maxWriteUs > maxObservedWriteUs) {
+					maxObservedWriteUs = eng.stats.maxWriteUs;
+				}
+			}
+
+			/* Cold reboot #1: BFU autoload_ro must recover bChg + LWVM + DKEY */
+			{
+				struct RwEffEngine eng;
+				init_posix_engine(&eng, &disk);
+				rw_eff_engine_autoload_ro(&eng);
+				uint8_t rb[64];
+				uint8_t rbLwvm[128];
+				size_t lenB = 0u, lenL = 0u;
+				if (!eng.loaded || eng.corruptFallback || eng.record.generation != expectedGen ||
+				    rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, rb, sizeof(rb), &lenB, true, false) != RW_EFF_RET_SUCCESS ||
+				    lenB != bChg.size() || std::memcmp(rb, bChg.data(), bChg.size()) != 0 ||
+				    rw_eff_get_locker(&eng, RW_EFF_TAG_LWVM_UPPER, rbLwvm, sizeof(rbLwvm), &lenL, true, false) != RW_EFF_RET_SUCCESS ||
+				    lenL != lwvm.size() || std::memcmp(rbLwvm, lwvm.data(), lwvm.size()) != 0) {
+					allCyclesOk = false;
+					break;
+				}
+
+				/* Passcode Off: efface BAG1 while keeping LWVM + DKEY */
+				if (rw_eff_efface_locker(&eng, RW_EFF_TAG_BAG1, true, false) != RW_EFF_RET_SUCCESS) {
+					allCyclesOk = false;
+					break;
+				}
+				expectedGen += 1u;
+				if (eng.stats.maxWriteUs > maxObservedWriteUs) {
+					maxObservedWriteUs = eng.stats.maxWriteUs;
+				}
+			}
+
+			/* Cold reboot #2: BAG1 absent, LWVM + DKEY intact */
+			{
+				struct RwEffEngine eng;
+				init_posix_engine(&eng, &disk);
+				rw_eff_engine_autoload_ro(&eng);
+				uint8_t rb[64];
+				size_t lenB = 0u, lenD = 0u;
+				if (!eng.loaded || eng.corruptFallback || eng.record.generation != expectedGen ||
+				    rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, rb, sizeof(rb), &lenB, true, false) != RW_EFF_RET_NOT_FOUND ||
+				    rw_eff_get_locker(&eng, RW_EFF_TAG_DKEY, rb, sizeof(rb), &lenD, true, false) != RW_EFF_RET_SUCCESS ||
+				    lenD != dkey.size() || std::memcmp(rb, dkey.data(), dkey.size()) != 0) {
+					allCyclesOk = false;
+					break;
+				}
+			}
+		}
+		CHECK(allCyclesOk && expectedGen == 302u, "B6.4 100x real POSIX Set/Change/Off/Reboot cycles (302 writes, 200 cold reboots)");
+		CHECK(disk.permRepairs == 1u && disk.fsyncCalls == 302u,
+		    "B6.5 permRepairs remained 1 (0 redundant fchmod) & 302/302 fsync barriers succeeded");
+		CHECK(maxObservedWriteUs < 5000000ull, "B6.6 real POSIX write+fsync latency strictly sane (<5s)");
+		struct stat stEnd = {};
+		CHECK(::lstat(disk.path.c_str(), &stEnd) == 0 && S_ISREG(stEnd.st_mode) &&
+		      (stEnd.st_mode & 07777u) == 0600u && stEnd.st_size == 8192,
+		    "B6.7 final backing file is regular, mode=0600, exact 8192B");
+
+		/* Anti-symlink refusal: swap backing path with a symlink to a decoy file */
+		std::string decoy = dir + "/b6_decoy_target";
+		std::vector<uint8_t> decoyData(64u, 0x5Au);
+		write_all_file(decoy, decoyData);
+		::unlink(disk.path.c_str());
+		CHECK(::symlink(decoy.c_str(), disk.path.c_str()) == 0, "B6.8 create symlink at backing path");
+		{
+			struct RwEffEngine engSym;
+			init_posix_engine(&engSym, &disk);
+			uint8_t slotBuf[RW_EFF_SLOT_SIZE];
+			CHECK(posix_read_slot(&disk, 0u, slotBuf) < 0, "B6.9 read refuses symlink via O_NOFOLLOW");
+			auto bSym = make_bag1(0xEEu);
+			CHECK(rw_eff_set_locker(&engSym, RW_EFF_TAG_BAG1, bSym.data(), bSym.size(), true, false) != RW_EFF_RET_SUCCESS,
+			    "B6.10 write refuses symlink via O_NOFOLLOW");
+			CHECK(disk.symlinkRefusals >= 2u, "B6.11 symlink refusals accounted");
+			CHECK(read_all_file(decoy) == decoyData, "B6.12 decoy target untouched by refused symlink write");
+		}
+		CHECK(disk.allocs == disk.frees, "B6.13 zero heap leaks across B6");
+	}
+
 	std::printf("EFFACEABLE_BFU_HOST_SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
 	if (g_fail != 0) {
 		return 1;
@@ -719,9 +911,22 @@ def static_audit() -> None:
     eff_cpp = EFF_CPP.read_text(encoding="utf-8")
 
     assert "rw_eff_engine_autoload_ro" in eff_h
+    assert "rw_eff_perm_needs_repair" in eff_h
+    assert "rw_eff_select_sync_policy" in eff_h
+    assert "uptimeNs" in eff_h
     assert "rw_eff_engine_autoload_ro(&gEff);" in eff_cpp
+    assert "VNODE_LOOKUP_NOFOLLOW" in eff_cpp
+    assert "vnode_isreg" in eff_cpp
+    assert "F_FULLFSYNC" in eff_cpp
+    assert "VNOP_IOCTL" in eff_cpp
+    assert "xnuEffEnforcePermissions" in eff_cpp
+    assert "xnuEffUptimeNs" in eff_cpp
     assert "torn-write recovered slot" in eff_cpp
     assert "loaded store (gen=%llu" in eff_cpp
+    ver_src = VERIFIER_PY.read_text(encoding="utf-8")
+    assert "--compare-accept" in ver_src
+    assert "--baseline-v58-wave18" in ver_src
+    assert "FILE_PERMISSION_OR_OWNER_VIOLATION" in ver_src
 
     # Ensure effSyncRegistry is NEVER called while gEffLock is held
     idx = eff_cpp.find("effSyncRegistry(&snap)")
@@ -875,6 +1080,101 @@ def test_live_verifier_and_fleet_integration(td: Path) -> None:
     assert r_ver.returncode == 0, f"verify-bundle failed: {r_ver.stdout}"
     assert json.loads(r_ver.stdout)["overall_pass"] is True
 
+    # 3b. Wave 4 CLI --compare-accept (wave dirs w/ COM6) & --baseline-v58-wave18 regression guards
+    w17b_dir = td / "t155-full-platform-v58-wave17b"
+    w18_dir = td / "t155-full-platform-v58-wave18"
+    w17b_dir.mkdir(parents=True, exist_ok=True)
+    w18_dir.mkdir(parents=True, exist_ok=True)
+    (w17b_dir / "v58_wave17b_accept_test.json").write_text(json.dumps({
+        "trial": "t155-full-platform-v58-wave17b",
+        "git_commit": "dcfbc0fb",
+        "sysctls": {
+            "hw.nx789j_effaceable": "state=unloaded crypto=ok lockers=0 used=0 cap=3072 gen=0 slot=-1 reset=0 gets=0/0 sets=0 eff=0 torn=0 fb=0 werr=0",
+            "hw.nx789j_keystore": "bag=ok passcode=none sls=3 ss=0x6 failed=0 blocked=0 grace=0 gen=1 kdf=none(0KiB,0) last_ms=0 pending=0",
+            "hw.nx789j_acm": "active=1 created=3 deleted=2 expired=0 pass_creds=0 pol_ok=0 pol_fail=0 bio_rej=0 sep_rej=6 aks_ok=0 aks_miss=0",
+        },
+    }) + "\n", encoding="utf-8")
+    (w18_dir / "v58_wave18_accept_test.json").write_text(json.dumps({
+        "trial": "t155-full-platform-v58-wave18",
+        "git_commit": "0508559",
+        "sysctls": {
+            "hw.nx789j_effaceable": "state=ok crypto=ok lockers=1 used=52 cap=3072 gen=3 slot=0 reset=0 gets=4/0 sets=3 eff=0 torn=0 fb=0 werr=0 fsync=3/0 wr_us=420/680 perm=0",
+            "hw.nx789j_keystore": "bag=ok passcode=set sls=0 ss=0x4 failed=0 blocked=0 grace=0 gen=3 kdf=argon2id(16384KiB,2) last_ms=44 pending=0",
+            "hw.nx789j_acm": "active=1 created=4 deleted=3 expired=0 pass_creds=1 pol_ok=2 pol_fail=0 bio_rej=0 sep_rej=0 aks_ok=2 aks_miss=0",
+        },
+        "stat": (
+            "-rw------- 1 root wheel 8192 Dec 8 08:45 /private/var/hakios-effaceable\n"
+            "-rw------- 1 root wheel 8192 Dec 8 08:45 /private/var/hakios-keybag"
+        ),
+    }) + "\n", encoding="utf-8")
+    com6_clean = "\n".join([
+        "L188: MiniAppleKeyStore: started (crypto_selftest=PASS, kdf=argon2id 16384KiB x2, path=/private/var/hakios-keybag)",
+        "L189: MiniAppleCredentialManager: started (DRCS v2 passcode-only, max_ctx=64)",
+        "L190: MiniAppleEffaceableStorage: started (crypto_selftest=PASS, cap=3072B, max_lockers=32, path=/private/var/hakios-effaceable)",
+        "L410: [ ok ] mount native HFSX+Journal /dev/ufs_var on /private/var (var_fs=hfs)",
+        "L1275: com.apple.xpc.launchd (com.apple.mobile.keybagd) <Notice>: started",
+        "L1310: MiniAppleEffaceableStorage: loaded store (gen=3, slot=0, lockers=1, used=52B, torn=0)",
+    ]) + "\n"
+    (w17b_dir / "com6_w17b.log").write_text(com6_clean, encoding="utf-8")
+    (w18_dir / "com6_w18.log").write_text(com6_clean, encoding="utf-8")
+
+    r_ca = subprocess.run(
+        [sys.executable, str(VERIFIER_PY), "--compare-accept", str(w17b_dir), str(w18_dir), "--expect-bag1", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_ca.returncode == 0, f"--compare-accept failed: rc={r_ca.returncode} {r_ca.stderr} {r_ca.stdout}"
+    ca_obj = json.loads(r_ca.stdout)
+    assert ca_obj["verdict"] == "PASS" and ca_obj["status"] == "IMPROVED"
+    assert any("COLD_BOOT_AUTOLOAD_ACTIVE" in x for x in ca_obj["improvements"])
+    assert any("FULLFSYNC_DURABILITY_ACTIVE" in x for x in ca_obj["improvements"])
+    assert ca_obj.get("cur_serial_verdict") == "PASS" and ca_obj.get("base_serial_verdict") == "PASS"
+
+    # --baseline-v58-wave18 positive & 4 negative guards (0644 / non-root / symlink / wr_us stall)
+    cand_ok = td / "cand_w4_ok.txt"
+    cand_ok.write_text(
+        "state=ok crypto=ok lockers=1 used=52 cap=3072 gen=4 slot=1 reset=0 gets=5/0 sets=4 eff=0 torn=0 fb=0 werr=0 fsync=4/0 wr_us=380/680 perm=0\n"
+        "bag=ok passcode=set sls=0 ss=0x4 failed=0 blocked=0 grace=0 gen=4 kdf=argon2id(16384KiB,2) last_ms=45 pending=0\n"
+        "-rw------- 1 root wheel 8192 Dec 8 08:50 /private/var/hakios-effaceable\n"
+        "-rw------- 1 root wheel 8192 Dec 8 08:50 /private/var/hakios-keybag\n",
+        encoding="utf-8",
+    )
+    r_b_ok = subprocess.run(
+        [sys.executable, str(VERIFIER_PY), "--bundle-file", str(cand_ok), "--expect-bag1", "--baseline-v58-wave18", str(w18_dir), "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_b_ok.returncode == 0, f"--baseline-v58-wave18 good candidate failed: {r_b_ok.stdout}"
+    assert json.loads(r_b_ok.stdout)["verdict"] == "PASS"
+
+    neg_cands = {
+        "mode_0644": (
+            "state=ok crypto=ok lockers=1 used=52 cap=3072 gen=4 slot=1 reset=0 gets=5/0 sets=4 eff=0 torn=0 fb=0 werr=0 fsync=4/0 wr_us=380/680 perm=0\n"
+            "/private/var/hakios-effaceable: status=0: size=8192 mode=0644 uid=0 gid=0\n"
+        ),
+        "non_root_uid501": (
+            "state=ok crypto=ok lockers=1 used=52 cap=3072 gen=4 slot=1 reset=0 gets=5/0 sets=4 eff=0 torn=0 fb=0 werr=0 fsync=4/0 wr_us=380/680 perm=0\n"
+            "/private/var/hakios-effaceable: status=0: size=8192 mode=0600 uid=501 gid=501\n"
+        ),
+        "symlink_store": (
+            "state=ok crypto=ok lockers=1 used=52 cap=3072 gen=4 slot=1 reset=0 gets=5/0 sets=4 eff=0 torn=0 fb=0 werr=0 fsync=4/0 wr_us=380/680 perm=0\n"
+            "lrwxrwxrwx 1 root wheel 8192 Dec 8 08:50 /private/var/hakios-effaceable\n"
+        ),
+        "wr_us_stall": (
+            "state=ok crypto=ok lockers=1 used=52 cap=3072 gen=4 slot=1 reset=0 gets=5/0 sets=4 eff=0 torn=0 fb=0 werr=0 fsync=4/0 wr_us=6200000/6200000 perm=0\n"
+            "-rw------- 1 root wheel 8192 Dec 8 08:50 /private/var/hakios-effaceable\n"
+        ),
+    }
+    for nname, ntxt in neg_cands.items():
+        np = td / f"cand_neg_{nname}.txt"
+        np.write_text(ntxt, encoding="utf-8")
+        r_neg = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--bundle-file", str(np), "--expect-bag1", "--baseline-v58-wave18", str(w18_dir), "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_neg.returncode != 0 and json.loads(r_neg.stdout)["overall_pass"] is False, (
+            f"--baseline-v58-wave18 missed negative {nname}: rc={r_neg.returncode} out={r_neg.stdout}"
+        )
+    print("[verifier/v58-wave18-baseline] PASS (--compare-accept + --baseline-v58-wave18 + 4/4 neg guards)")
+
     # 4. Direct fleet_dashboard.py contract compatibility check (when present in repo)
     fd_path = ROOT / "scripts/cam_eval/fleet_dashboard.py"
     if fd_path.is_file():
@@ -898,6 +1198,7 @@ def test_live_verifier_and_fleet_integration(td: Path) -> None:
             ("eff_diff", outputs["diff-all"]),
             ("eff_trend", outputs["trend-all"]),
             ("eff_bundle", outputs["bundle-all"]),
+            ("eff_w18_baseline", ca_obj),
         ])
         assert f_ok["verdict"] == "PASS" and f_ok["safety_invariants_ok"] is True, f"fleet PASS failed: {f_ok}"
 

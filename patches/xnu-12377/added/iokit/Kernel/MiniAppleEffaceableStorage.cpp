@@ -35,6 +35,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
+#include <kern/clock.h>
 #include <kern/task.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -68,10 +69,41 @@ static bool                gEffWriteErrLogged;
 static bool                gEffCorruptLogged;
 static bool                gEffLoadLogged;
 static bool                gEffTornLogged;
+static uint64_t            gEffFullSyncOk;
+static uint64_t            gEffFullSyncFb;
+static uint64_t            gEffPermRepairs;
 
 /* =========================================================================
  * XNU Platform Callbacks for RwEffEngine
  * ========================================================================= */
+
+static void
+xnuEffEnforcePermissions(vnode_t vp, vfs_context_t vctx)
+{
+	struct vnode_attr va;
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_mode);
+	VATTR_WANTED(&va, va_uid);
+	VATTR_WANTED(&va, va_gid);
+	if (vnode_getattr(vp, &va, vctx) != 0) {
+		return;
+	}
+	uint16_t curMode = VATTR_IS_SUPPORTED(&va, va_mode) ? (uint16_t)va.va_mode : (uint16_t)RW_EFF_EXPECTED_MODE;
+	uint32_t curUid = VATTR_IS_SUPPORTED(&va, va_uid) ? (uint32_t)va.va_uid : RW_EFF_EXPECTED_UID;
+	uint32_t curGid = VATTR_IS_SUPPORTED(&va, va_gid) ? (uint32_t)va.va_gid : RW_EFF_EXPECTED_GID;
+	if (!rw_eff_perm_needs_repair(curMode, curUid, curGid)) {
+		return;
+	}
+
+	struct vnode_attr setva;
+	VATTR_INIT(&setva);
+	VATTR_SET(&setva, va_mode, (mode_t)RW_EFF_EXPECTED_MODE);
+	VATTR_SET(&setva, va_uid, (uid_t)RW_EFF_EXPECTED_UID);
+	VATTR_SET(&setva, va_gid, (gid_t)RW_EFF_EXPECTED_GID);
+	if (vnode_setattr(vp, &setva, vctx) == 0) {
+		gEffPermRepairs++;
+	}
+}
 
 static int
 xnuEffReadSlot(__unused void *ctx, uint32_t slotIdx, uint8_t buf[RW_EFF_SLOT_SIZE])
@@ -80,11 +112,16 @@ xnuEffReadSlot(__unused void *ctx, uint32_t slotIdx, uint8_t buf[RW_EFF_SLOT_SIZ
 	vnode_t vp = NULL;
 	int resid = 0;
 
-	int err = vnode_open(RW_EFF_STORE_PATH, FREAD, 0, 0, &vp, vctx);
+	/* Never follow symlinks; require a regular file */
+	int err = vnode_open(RW_EFF_STORE_PATH, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, vctx);
 	if (err == ENOENT) {
 		return 1;
 	}
 	if (err != 0 || vp == NULL) {
+		return -1;
+	}
+	if (!vnode_isreg(vp)) {
+		vnode_close(vp, FREAD, vctx);
 		return -1;
 	}
 	err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)RW_EFF_SLOT_SIZE,
@@ -108,7 +145,9 @@ xnuEffWriteSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[RW_EFF_S
 	vnode_t vp = NULL;
 	int resid = 0;
 
-	int err = vnode_open(RW_EFF_STORE_PATH, O_CREAT | FREAD | FWRITE, 0600, 0, &vp, vctx);
+	/* Never follow symlinks; enforce 0600 root:wheel on creation & pre-existing upgrade files */
+	int err = vnode_open(RW_EFF_STORE_PATH, O_CREAT | FREAD | FWRITE,
+	    (int)RW_EFF_EXPECTED_MODE, VNODE_LOOKUP_NOFOLLOW, &vp, vctx);
 	if (err != 0 || vp == NULL) {
 		if (!gEffWriteErrLogged) {
 			gEffWriteErrLogged = true;
@@ -117,11 +156,36 @@ xnuEffWriteSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[RW_EFF_S
 		}
 		return -1;
 	}
+	if (!vnode_isreg(vp)) {
+		vnode_close(vp, FREAD | FWRITE, vctx);
+		if (!gEffWriteErrLogged) {
+			gEffWriteErrLogged = true;
+			IOLog("MiniAppleEffaceableStorage: refusing non-regular store %s\n",
+			    RW_EFF_STORE_PATH);
+		}
+		return -1;
+	}
+	xnuEffEnforcePermissions(vp, vctx);
+
 	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)buf, (int)RW_EFF_SLOT_SIZE,
 	    (off_t)slotIdx * (off_t)RW_EFF_SLOT_SIZE, UIO_SYSSPACE, IO_SYNC,
 	    vfs_context_ucred(vctx), &resid, vfs_context_proc(vctx));
 	if (err == 0 && resid == 0) {
-		(void)VNOP_FSYNC(vp, MNT_WAIT, vctx);
+		/* Issue APFS/UFS media cache flush barrier (F_FULLFSYNC), falling back to VNOP_FSYNC if unsupported */
+		int fullErr = VNOP_IOCTL(vp, F_FULLFSYNC, (caddr_t)NULL, 0, vctx);
+		int policy = rw_eff_select_sync_policy(fullErr);
+		if (policy == RW_EFF_SYNC_FULL_OK) {
+			gEffFullSyncOk++;
+		} else {
+			int fsErr = VNOP_FSYNC(vp, MNT_WAIT, vctx);
+			if (policy == RW_EFF_SYNC_FALLBACK_FSYNC && fsErr == 0) {
+				gEffFullSyncFb++;
+			} else if (fsErr != 0) {
+				err = fsErr;
+			} else if (policy == RW_EFF_SYNC_ERR) {
+				err = fullErr;
+			}
+		}
 	}
 	vnode_close(vp, FREAD | FWRITE, vctx);
 	if (err != 0 || resid != 0) {
@@ -134,6 +198,15 @@ xnuEffWriteSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[RW_EFF_S
 	}
 	gEffWriteErrLogged = false;
 	return 0;
+}
+
+static uint64_t
+xnuEffUptimeNs(__unused void *ctx)
+{
+	uint64_t abstime = 0u, ns = 0u;
+	clock_get_uptime(&abstime);
+	absolutetime_to_nanoseconds(abstime, &ns);
+	return ns;
 }
 
 static void
@@ -259,7 +332,7 @@ nx789jEffaceableSysctl SYSCTL_HANDLER_ARGS
 	(void)oidp;
 	(void)arg1;
 	(void)arg2;
-	char line[256];
+	char line[320];
 
 	if (gEffLock == NULL) {
 		return ENOENT;
@@ -271,7 +344,7 @@ nx789jEffaceableSysctl SYSCTL_HANDLER_ARGS
 	const char *state = !gEff.loaded ? (gEff.ephemeralReady ? "ephemeral" : "unloaded") :
 	    (gEff.corruptFallback ? "fallback" : "ok");
 	snprintf(line, sizeof(line),
-	    "state=%s crypto=%s lockers=%u used=%u cap=%u gen=%llu slot=%d reset=%u gets=%llu/%llu sets=%llu eff=%llu torn=%llu fb=%llu werr=%llu",
+	    "state=%s crypto=%s lockers=%u used=%u cap=%u gen=%llu slot=%d reset=%u gets=%llu/%llu sets=%llu eff=%llu torn=%llu fb=%llu werr=%llu fsync=%llu/%llu wr_us=%llu/%llu perm=%llu",
 	    state,
 	    gEff.cryptoGood ? "ok" : "FAIL",
 	    gEff.record.lockerCount,
@@ -286,7 +359,12 @@ nx789jEffaceableSysctl SYSCTL_HANDLER_ARGS
 	    (unsigned long long)gEff.stats.effaceCalls,
 	    (unsigned long long)gEff.stats.tornRecoveries,
 	    (unsigned long long)gEff.stats.corruptFallbacks,
-	    (unsigned long long)gEff.stats.writeErrors);
+	    (unsigned long long)gEff.stats.writeErrors,
+	    (unsigned long long)gEffFullSyncOk,
+	    (unsigned long long)gEffFullSyncFb,
+	    (unsigned long long)gEff.stats.lastWriteUs,
+	    (unsigned long long)gEff.stats.maxWriteUs,
+	    (unsigned long long)gEffPermRepairs);
 	IOLockUnlock(gEffLock);
 	effSyncRegistry(&snap);
 	return SYSCTL_OUT(req, line, strlen(line) + 1u);
@@ -777,6 +855,7 @@ MiniAppleEffaceableStorageStart(void)
 		.allocBuf          = xnuEffAllocBuf,
 		.freeBuf           = xnuEffFreeBuf,
 		.isStorageWritable = xnuEffIsStorageWritable,
+		.uptimeNs          = xnuEffUptimeNs,
 	};
 	rw_eff_engine_init(&gEff, &ops);
 
