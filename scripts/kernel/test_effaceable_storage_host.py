@@ -447,8 +447,8 @@ main(void)
 			uint8_t out[64];
 			size_t actual = 0u;
 			CHECK(rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false) == RW_EFF_RET_NOT_FOUND &&
-			      eng.stats.resets == 1u && eng.record.lockerCount == 0u && eng.newestSlot == 1 && eng.record.generation == 2u,
-			    "T6.3 passcode_reset=1 clears both slots synchronously");
+			      eng.stats.resets == 1u && eng.record.lockerCount == 0u && eng.newestSlot == 1 && eng.record.generation == 4u,
+			    "T6.3 passcode_reset=1 clears both slots synchronously with monotonic generation > prevMaxGen");
 			/* Verify old wipe bytes are completely gone from BOTH raw 4 KiB disk slots */
 			bool foundOld = false;
 			for (int s = 0; s < 2; s++) {
@@ -467,7 +467,7 @@ main(void)
 			uint8_t out[64];
 			size_t actual = 0u;
 			CHECK(rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false) == RW_EFF_RET_NOT_FOUND &&
-			      !eng.corruptFallback && eng.stats.tornRecoveries == 0u && eng.record.generation == 2u,
+			      !eng.corruptFallback && eng.stats.tornRecoveries == 0u && eng.record.generation == 4u,
 			    "T6.5 post-reset normal boot loads valid empty dual-slot store");
 		}
 		CHECK(disk.allocs == disk.frees, "T6.6 zero heap leaks");

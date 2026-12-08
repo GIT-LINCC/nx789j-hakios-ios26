@@ -66,6 +66,8 @@ static uint64_t            gEffSyncedGen;
 static int                 gEffSyncedSlot = -2;
 static bool                gEffWriteErrLogged;
 static bool                gEffCorruptLogged;
+static bool                gEffLoadLogged;
+static bool                gEffTornLogged;
 
 /* =========================================================================
  * XNU Platform Callbacks for RwEffEngine
@@ -171,21 +173,42 @@ xnuEffIsStorageWritable(__unused void *ctx)
 	return writable;
 }
 
+struct EffSyncSnap {
+	bool     needSync;
+	bool     logCorrupt;
+	bool     logLoad;
+	bool     logTorn;
+	uint64_t generation;
+	int      newestSlot;
+	uint32_t lockers;
+	uint32_t usedPayload;
+	uint64_t tornRecoveries;
+};
+
 static void
-effSyncRegistry(bool needSync, uint64_t generation, int newestSlot, bool logCorrupt)
+effSyncRegistry(const struct EffSyncSnap *snap)
 {
 	IOService *svc = gEffService;
-	if (svc != NULL && needSync) {
-		svc->setProperty("Generation", (unsigned long long)generation, 64u);
-		svc->setProperty("GroupIndex", (unsigned long long)(newestSlot >= 0 ? newestSlot : 0), 32u);
+	if (svc != NULL && snap->needSync) {
+		svc->setProperty("Generation", (unsigned long long)snap->generation, 64u);
+		svc->setProperty("GroupIndex", (unsigned long long)(snap->newestSlot >= 0 ? snap->newestSlot : 0), 32u);
 	}
-	if (logCorrupt) {
+	if (snap->logTorn) {
+		IOLog("MiniAppleEffaceableStorage: torn-write recovered slot %d (gen=%llu, lockers=%u, used=%uB, torn=%llu)\n",
+		    snap->newestSlot, (unsigned long long)snap->generation,
+		    snap->lockers, snap->usedPayload, (unsigned long long)snap->tornRecoveries);
+	} else if (snap->logLoad) {
+		IOLog("MiniAppleEffaceableStorage: loaded store (gen=%llu, slot=%d, lockers=%u, used=%uB, torn=%llu)\n",
+		    (unsigned long long)snap->generation, snap->newestSlot,
+		    snap->lockers, snap->usedPayload, (unsigned long long)snap->tornRecoveries);
+	}
+	if (snap->logCorrupt) {
 		IOLog("MiniAppleEffaceableStorage: dual-slot corrupt fallback active (serving empty store until next write)\n");
 	}
 }
 
 static inline void
-effSnapshotSyncLocked(bool *needSyncOut, uint64_t *genOut, int *slotOut, bool *logCorruptOut)
+effSnapshotSyncLocked(struct EffSyncSnap *snap)
 {
 	uint64_t gen = gEff.record.generation;
 	int slot = gEff.newestSlot;
@@ -203,10 +226,27 @@ effSnapshotSyncLocked(bool *needSyncOut, uint64_t *genOut, int *slotOut, bool *l
 	} else {
 		gEffCorruptLogged = false;
 	}
-	*needSyncOut = needSync;
-	*genOut = gen;
-	*slotOut = slot;
-	*logCorruptOut = logCorrupt;
+	bool logTorn = false;
+	if (gEff.stats.tornRecoveries > 0u && !gEffTornLogged) {
+		gEffTornLogged = true;
+		gEffLoadLogged = true;
+		logTorn = true;
+	}
+	bool logLoad = false;
+	if (gEff.loaded && !gEffLoadLogged &&
+	    (gEff.record.generation > 0u || gEff.record.lockerCount > 0u)) {
+		gEffLoadLogged = true;
+		logLoad = true;
+	}
+	snap->needSync = needSync;
+	snap->logCorrupt = logCorrupt;
+	snap->logLoad = logLoad;
+	snap->logTorn = logTorn;
+	snap->generation = gen;
+	snap->newestSlot = slot;
+	snap->lockers = gEff.record.lockerCount;
+	snap->usedPayload = gEff.record.usedPayload;
+	snap->tornRecoveries = gEff.stats.tornRecoveries;
 }
 
 /* =========================================================================
@@ -224,7 +264,10 @@ nx789jEffaceableSysctl SYSCTL_HANDLER_ARGS
 	if (gEffLock == NULL) {
 		return ENOENT;
 	}
+	struct EffSyncSnap snap;
 	IOLockLock(gEffLock);
+	rw_eff_engine_autoload_ro(&gEff);
+	effSnapshotSyncLocked(&snap);
 	const char *state = !gEff.loaded ? (gEff.ephemeralReady ? "ephemeral" : "unloaded") :
 	    (gEff.corruptFallback ? "fallback" : "ok");
 	snprintf(line, sizeof(line),
@@ -245,6 +288,7 @@ nx789jEffaceableSysctl SYSCTL_HANDLER_ARGS
 	    (unsigned long long)gEff.stats.corruptFallbacks,
 	    (unsigned long long)gEff.stats.writeErrors);
 	IOLockUnlock(gEffLock);
+	effSyncRegistry(&snap);
 	return SYSCTL_OUT(req, line, strlen(line) + 1u);
 }
 
@@ -339,17 +383,15 @@ AppleEffaceableStorage::callPlatformFunction(const OSSymbol *functionName,
 		}
 		size_t cap = *sizePtr;
 		size_t actual = 0u;
-		bool needSync = false, logCorrupt = false;
-		uint64_t gen = 0u;
-		int slot = -1;
+		struct EffSyncSnap snap;
 		IOLockLock(gEffLock);
 		int32_t rc = rw_eff_get_locker(&gEff, typeId, buf, cap, &actual, false, untrusted);
-		effSnapshotSyncLocked(&needSync, &gen, &slot, &logCorrupt);
+		effSnapshotSyncLocked(&snap);
 		IOLockUnlock(gEffLock);
 		if (rc == RW_EFF_RET_SUCCESS) {
 			*sizePtr = actual;
 		}
-		effSyncRegistry(needSync, gen, slot, logCorrupt);
+		effSyncRegistry(&snap);
 		return (IOReturn)rc;
 	}
 
@@ -358,14 +400,12 @@ AppleEffaceableStorage::callPlatformFunction(const OSSymbol *functionName,
 		const uint8_t *buf = (const uint8_t *)param2;
 		size_t len = (size_t)(uintptr_t)param3;
 		bool untrusted = (param4 != NULL);
-		bool needSync = false, logCorrupt = false;
-		uint64_t gen = 0u;
-		int slot = -1;
+		struct EffSyncSnap snap;
 		IOLockLock(gEffLock);
 		int32_t rc = rw_eff_set_locker(&gEff, typeId, buf, len, false, untrusted);
-		effSnapshotSyncLocked(&needSync, &gen, &slot, &logCorrupt);
+		effSnapshotSyncLocked(&snap);
 		IOLockUnlock(gEffLock);
-		effSyncRegistry(needSync, gen, slot, logCorrupt);
+		effSyncRegistry(&snap);
 		return (IOReturn)rc;
 	}
 
@@ -388,14 +428,12 @@ AppleEffaceableStorage::callPlatformFunction(const OSSymbol *functionName,
 	if (functionName == symEffaceLocker) {
 		uint32_t typeId = (uint32_t)(uintptr_t)param1;
 		bool untrusted = (param2 != NULL);
-		bool needSync = false, logCorrupt = false;
-		uint64_t gen = 0u;
-		int slot = -1;
+		struct EffSyncSnap snap;
 		IOLockLock(gEffLock);
 		int32_t rc = rw_eff_efface_locker(&gEff, typeId, false, untrusted);
-		effSnapshotSyncLocked(&needSync, &gen, &slot, &logCorrupt);
+		effSnapshotSyncLocked(&snap);
 		IOLockUnlock(gEffLock);
-		effSyncRegistry(needSync, gen, slot, logCorrupt);
+		effSyncRegistry(&snap);
 		return (IOReturn)rc;
 	}
 
@@ -563,14 +601,12 @@ AppleEffaceableStorageUserClient::externalMethod(uint32_t selector, IOExternalMe
 		if (args->scalarOutputCount != 1u || args->scalarOutput == NULL) {
 			return kIOReturnBadArgument;
 		}
-		bool needSync = false, logCorrupt = false;
-		uint64_t gen = 0u;
-		int slot = -1;
+		struct EffSyncSnap snap;
 		IOLockLock(gEffLock);
 		uint32_t formatted = rw_eff_is_formatted(&gEff);
-		effSnapshotSyncLocked(&needSync, &gen, &slot, &logCorrupt);
+		effSnapshotSyncLocked(&snap);
 		IOLockUnlock(gEffLock);
-		effSyncRegistry(needSync, gen, slot, logCorrupt);
+		effSyncRegistry(&snap);
 		args->scalarOutput[0] = (uint64_t)formatted;
 		args->scalarOutputCount = 1u;
 		return kIOReturnSuccess;
@@ -594,14 +630,12 @@ AppleEffaceableStorageUserClient::externalMethod(uint32_t selector, IOExternalMe
 		}
 
 		size_t actualLen = 0u;
-		bool needSync = false, logCorrupt = false;
-		uint64_t gen = 0u;
-		int slot = -1;
+		struct EffSyncSnap snap;
 		IOLockLock(gEffLock);
 		int32_t rc = rw_eff_get_locker(&gEff, typeId, tmpBuf, copyCap, &actualLen, true, false);
-		effSnapshotSyncLocked(&needSync, &gen, &slot, &logCorrupt);
+		effSnapshotSyncLocked(&snap);
 		IOLockUnlock(gEffLock);
-		effSyncRegistry(needSync, gen, slot, logCorrupt);
+		effSyncRegistry(&snap);
 
 		IOReturn ret = (IOReturn)rc;
 		if (rc == RW_EFF_RET_SUCCESS) {
@@ -647,18 +681,16 @@ AppleEffaceableStorageUserClient::externalMethod(uint32_t selector, IOExternalMe
 		}
 
 		uint32_t typeId = (uint32_t)args->scalarInput[0];
-		bool needSync = false, logCorrupt = false;
-		uint64_t gen = 0u;
-		int slot = -1;
+		struct EffSyncSnap snap;
 		IOLockLock(gEffLock);
 		int32_t rc = rw_eff_set_locker(&gEff, typeId, inBuf, inLen, true, false);
-		effSnapshotSyncLocked(&needSync, &gen, &slot, &logCorrupt);
+		effSnapshotSyncLocked(&snap);
 		IOLockUnlock(gEffLock);
 
 		rw_eff_wipe(inBuf, rawLen);
 		IOFreeData(inBuf, rawLen);
 		args->scalarOutputCount = 0u;
-		effSyncRegistry(needSync, gen, slot, logCorrupt);
+		effSyncRegistry(&snap);
 		return (IOReturn)rc;
 	}
 
@@ -672,16 +704,14 @@ AppleEffaceableStorageUserClient::externalMethod(uint32_t selector, IOExternalMe
 			return kIOReturnBadArgument;
 		}
 		uint32_t typeId = (uint32_t)args->scalarInput[0];
-		bool needSync = false, logCorrupt = false;
-		uint64_t gen = 0u;
-		int slot = -1;
+		struct EffSyncSnap snap;
 		IOLockLock(gEffLock);
 		int32_t rc = rw_eff_efface_locker(&gEff, typeId, true, false);
-		effSnapshotSyncLocked(&needSync, &gen, &slot, &logCorrupt);
+		effSnapshotSyncLocked(&snap);
 		IOLockUnlock(gEffLock);
 
 		args->scalarOutputCount = 0u;
-		effSyncRegistry(needSync, gen, slot, logCorrupt);
+		effSyncRegistry(&snap);
 		return (IOReturn)rc;
 	}
 

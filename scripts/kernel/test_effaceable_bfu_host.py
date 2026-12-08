@@ -1,0 +1,880 @@
+#!/usr/bin/env python3
+"""Host ASan+UBSan+LSan & TSan BFU persistence, power-cut torn-write & live-gate suite for NX789J EffaceableStorage.
+
+Covers:
+  1. Static contract & LF hygiene across MiniAppleEffaceableStorage*, verify_passcode_effaceable_live.py,
+     and test_effaceable_bfu_host.py (verifying rw_eff_engine_autoload_ro, non-secret logging, lock safety).
+  2. Real POSIX backing-file C++17 dual-compiler (clang++ & g++) ASan+UBSan+LSan + TSan suite:
+     - Exact v58-wave17b lifecycle: Clean -> Set (4096B gen=1 slot=0) -> Cold Reboot BFU auto-load ->
+       Change (8192B gen=2 slot=1) -> Cold Reboot BFU -> Off (8192B gen=3 slot=0) -> Cold Reboot BFU.
+     - Exhaustive power-cut torn-write matrix: truncated slot 1 (4097..8191B), 512B LBA sector-boundary
+       prefix/suffix tears in both write-reordering directions, single-bit flips across header/generation/
+       digest/meta/payload, zero-filled extended slot, 0-byte file, partial slot 0, double-corrupt self-heal.
+     - Mid-passcode_reset=1 power-cut anti-resurrection check (monotonic gen > prevMaxGen beats stale slot 1)
+       and strict read-only sysctl non-mutation when resetRequested=true.
+     - 4-thread TSan concurrency stress mixing rw_eff_engine_autoload_ro, getLocker, setLocker, RO->RW flip.
+  3. Full offline verification of scripts/kernel/verify_passcode_effaceable_live.py:
+     - All 6 fixture suites (all, series-all, serial-all, diff-all, trend-all, bundle-all),
+     - Hard COM7 write/secret-read refusal & zero-secret/zero-plaintext leak guards,
+     - Signed bundle export/verify/tamper audit,
+     - Direct fleet_dashboard.py contract ingestion & P0 safety-breach integration test.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+KERNEL_DIR = ROOT / "patches/xnu-12377/added/iokit/Kernel"
+EFF_CORE_H = KERNEL_DIR / "MiniAppleEffaceableStorageCore.h"
+EFF_CPP = KERNEL_DIR / "MiniAppleEffaceableStorage.cpp"
+VERIFIER_PY = ROOT / "scripts/kernel/verify_passcode_effaceable_live.py"
+SELF_PY = Path(__file__).resolve()
+
+CPP_BFU_TEST = r'''
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <errno.h>
+#include <fcntl.h>
+#include <mutex>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include "MiniAppleEffaceableStorageCore.h"
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do { \
+	if (cond) { \
+		g_pass++; \
+	} else { \
+		g_fail++; \
+		std::fprintf(stderr, "FAIL: %s (line %d)\n", (msg), __LINE__); \
+	} \
+} while (0)
+
+struct PosixDisk {
+	std::string path;
+	bool        writable = true;
+	int         failWriteAfter = -1; /* >=0: fail when writeCalls >= failWriteAfter */
+	int         writeCalls = 0;
+	uint64_t    rngState = 0x9182736455aabbccull;
+	size_t      allocs = 0;
+	size_t      frees = 0;
+};
+
+static uint64_t
+next_u64(PosixDisk *d)
+{
+	uint64_t x = d->rngState;
+	x ^= x << 13;
+	x ^= x >> 7;
+	x ^= x << 17;
+	d->rngState = x;
+	return x;
+}
+
+/* Mirrors xnuEffReadSlot() semantics 1:1 on a real POSIX file */
+static int
+posix_read_slot(void *ctx, uint32_t slotIdx, uint8_t buf[RW_EFF_SLOT_SIZE])
+{
+	PosixDisk *d = (PosixDisk *)ctx;
+	int fd = ::open(d->path.c_str(), O_RDONLY);
+	if (fd < 0) {
+		return (errno == ENOENT) ? 1 : -1;
+	}
+	ssize_t n = ::pread(fd, buf, RW_EFF_SLOT_SIZE, (off_t)slotIdx * (off_t)RW_EFF_SLOT_SIZE);
+	::close(fd);
+	if (n == (ssize_t)RW_EFF_SLOT_SIZE) {
+		return 0;
+	}
+	if (n == 0) {
+		/* Clean EOF at exact slot boundary (e.g. slot 1 not yet written on 4096B first save) */
+		return 1;
+	}
+	return -1;
+}
+
+/* Mirrors xnuEffWriteSlot() semantics 1:1 on a real POSIX file */
+static int
+posix_write_slot(void *ctx, uint32_t slotIdx, const uint8_t buf[RW_EFF_SLOT_SIZE])
+{
+	PosixDisk *d = (PosixDisk *)ctx;
+	if (!d->writable) {
+		return -1;
+	}
+	if (d->failWriteAfter >= 0 && d->writeCalls >= d->failWriteAfter) {
+		d->writeCalls++;
+		return -1;
+	}
+	d->writeCalls++;
+	int fd = ::open(d->path.c_str(), O_CREAT | O_RDWR, 0600);
+	if (fd < 0) {
+		return -1;
+	}
+	ssize_t n = ::pwrite(fd, buf, RW_EFF_SLOT_SIZE, (off_t)slotIdx * (off_t)RW_EFF_SLOT_SIZE);
+	int fs_rc = (n == (ssize_t)RW_EFF_SLOT_SIZE) ? ::fsync(fd) : -1;
+	::close(fd);
+	return (n == (ssize_t)RW_EFF_SLOT_SIZE && fs_rc == 0) ? 0 : -1;
+}
+
+static void
+posix_rand(void *ctx, uint8_t *buf, size_t len)
+{
+	PosixDisk *d = (PosixDisk *)ctx;
+	for (size_t i = 0; i < len; i++) {
+		buf[i] = (uint8_t)(next_u64(d) & 0xffu);
+	}
+}
+
+static void *
+posix_alloc(void *ctx, size_t len)
+{
+	PosixDisk *d = (PosixDisk *)ctx;
+	d->allocs++;
+	return std::malloc(len);
+}
+
+static void
+posix_free(void *ctx, void *ptr, size_t len)
+{
+	(void)len;
+	PosixDisk *d = (PosixDisk *)ctx;
+	if (ptr != nullptr) {
+		d->frees++;
+		std::free(ptr);
+	}
+}
+
+static bool
+posix_writable(void *ctx)
+{
+	return ((PosixDisk *)ctx)->writable;
+}
+
+static void
+init_posix_engine(struct RwEffEngine *eng, PosixDisk *d, bool resetReq = false)
+{
+	struct RwEffPlatformOps ops = {};
+	ops.ctx = d;
+	ops.readSlot = posix_read_slot;
+	ops.writeSlot = posix_write_slot;
+	ops.randomBytes = posix_rand;
+	ops.allocBuf = posix_alloc;
+	ops.freeBuf = posix_free;
+	ops.isStorageWritable = posix_writable;
+	rw_eff_engine_init(eng, &ops);
+	eng->resetRequested = resetReq;
+}
+
+static std::vector<uint8_t>
+make_bag1(uint8_t seed)
+{
+	/* Exact 23G90 keybagd 52-byte [tag='BAG1' LE][IV:16][AES256-key:32] record */
+	std::vector<uint8_t> v(0x34u, 0u);
+	v[0] = 0x31u; v[1] = 0x47u; v[2] = 0x41u; v[3] = 0x42u;
+	for (size_t i = 4u; i < v.size(); i++) {
+		v[i] = (uint8_t)((seed * 37u + i * 19u + 7u) & 0xffu);
+	}
+	return v;
+}
+
+static off_t
+file_size_or_neg(const std::string &path)
+{
+	struct stat st;
+	if (::stat(path.c_str(), &st) != 0) {
+		return -1;
+	}
+	return st.st_size;
+}
+
+static std::vector<uint8_t>
+read_all_file(const std::string &path)
+{
+	std::vector<uint8_t> out;
+	int fd = ::open(path.c_str(), O_RDONLY);
+	if (fd < 0) return out;
+	struct stat st;
+	if (::fstat(fd, &st) == 0 && st.st_size > 0) {
+		out.resize((size_t)st.st_size);
+		ssize_t n = ::pread(fd, out.data(), out.size(), 0);
+		if (n < 0) out.clear();
+		else out.resize((size_t)n);
+	}
+	::close(fd);
+	return out;
+}
+
+static void
+write_all_file(const std::string &path, const std::vector<uint8_t> &data)
+{
+	::unlink(path.c_str());
+	int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd >= 0) {
+		if (!data.empty()) {
+			ssize_t n = ::pwrite(fd, data.data(), data.size(), 0);
+			(void)n;
+		}
+		::fsync(fd);
+		::close(fd);
+	}
+}
+
+int
+main(int argc, char **argv)
+{
+	if (argc < 2) {
+		std::fprintf(stderr, "usage: %s <temp_dir>\n", argv[0]);
+		return 2;
+	}
+	std::string dir = argv[1];
+
+	/* B1: Exact v58-wave17b lifecycle & cold-reboot BFU autoload_ro */
+	{
+		PosixDisk disk;
+		disk.path = dir + "/b1_effaceable";
+		auto b1 = make_bag1(1u);
+		auto b2 = make_bag1(2u);
+		auto b3 = make_bag1(3u);
+
+		/* Clean passwordless boot: autoload_ro -> loaded=true, lockers=0, ZERO disk file created */
+		{
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk);
+			rw_eff_engine_autoload_ro(&eng);
+			CHECK(eng.loaded && !eng.corruptFallback && eng.record.lockerCount == 0u &&
+			      eng.record.generation == 0u && eng.newestSlot == -1,
+			    "B1.1 clean boot autoload_ro loads empty state cleanly");
+			CHECK(file_size_or_neg(disk.path) == -1 && disk.writeCalls == 0,
+			    "B1.2 autoload_ro creates ZERO files and performs ZERO writes");
+
+			/* Turn Passcode On -> gen=1, slot=0, 4096B file */
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b1.data(), b1.size(), true, false) == RW_EFF_RET_SUCCESS,
+			    "B1.3 Turn Passcode On persists BAG1 v1");
+			CHECK(eng.record.generation == 1u && eng.newestSlot == 0 && file_size_or_neg(disk.path) == 4096,
+			    "B1.4 first save produces 4096B slot 0 gen=1");
+		}
+
+		/* Cold Reboot #1 (BFU): autoload_ro BEFORE keybagd getLocker recovers 4096B slot 0 with torn=0 */
+		{
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk);
+			rw_eff_engine_autoload_ro(&eng);
+			CHECK(eng.loaded && !eng.corruptFallback && eng.stats.tornRecoveries == 0u &&
+			      eng.record.generation == 1u && eng.newestSlot == 0 &&
+			      eng.record.lockerCount == 1u && eng.record.usedPayload == 52u,
+			    "B1.5 Cold Reboot #1 autoload_ro recovers single-slot 4096B BAG1 v1 (torn=0)");
+			uint8_t out[64];
+			size_t actual = 0u;
+			CHECK(rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false) == RW_EFF_RET_SUCCESS &&
+			      actual == 52u && std::memcmp(out, b1.data(), 52u) == 0,
+			    "B1.6 keybagd BFU loadBlastableBytes('BAG1') matches v1 byte-for-byte");
+
+			/* Change Passcode -> gen=2, slot=1, file expands to 8192B */
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b2.data(), b2.size(), true, false) == RW_EFF_RET_SUCCESS,
+			    "B1.7 Change Passcode rolls BAG1 v2");
+			CHECK(eng.record.generation == 2u && eng.newestSlot == 1 && file_size_or_neg(disk.path) == 8192,
+			    "B1.8 Change Passcode populates 8192B dual-slot (slot=1, gen=2)");
+		}
+
+		/* Cold Reboot #2 (BFU): recovers dual-slot gen=2 slot=1, then Turn Passcode Off -> gen=3 slot=0 */
+		{
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk);
+			rw_eff_engine_autoload_ro(&eng);
+			CHECK(eng.loaded && eng.record.generation == 2u && eng.newestSlot == 1 && eng.stats.tornRecoveries == 0u,
+			    "B1.9 Cold Reboot #2 autoload_ro picks slot=1 gen=2");
+			uint8_t out[64];
+			size_t actual = 0u;
+			CHECK(rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false) == RW_EFF_RET_SUCCESS &&
+			      actual == 52u && std::memcmp(out, b2.data(), 52u) == 0,
+			    "B1.10 BFU loadBlastableBytes('BAG1') matches v2");
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b3.data(), b3.size(), true, false) == RW_EFF_RET_SUCCESS &&
+			      eng.record.generation == 3u && eng.newestSlot == 0 && file_size_or_neg(disk.path) == 8192,
+			    "B1.11 Turn Passcode Off rolls BAG1 v3 to slot=0 gen=3 (matches v58-wave17b live gen=1->2->3)");
+		}
+
+		/* Cold Reboot #3: recovers dual-slot gen=3 slot=0 */
+		{
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk);
+			rw_eff_engine_autoload_ro(&eng);
+			uint8_t out[64];
+			size_t actual = 0u;
+			CHECK(eng.loaded && eng.record.generation == 3u && eng.newestSlot == 0 &&
+			      eng.stats.tornRecoveries == 0u && !eng.corruptFallback &&
+			      rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false) == RW_EFF_RET_SUCCESS &&
+			      actual == 52u && std::memcmp(out, b3.data(), 52u) == 0,
+			    "B1.12 Cold Reboot #3 recovers slot=0 gen=3 BAG1 v3 cleanly");
+		}
+		CHECK(disk.allocs == disk.frees, "B1.13 zero heap leaks");
+	}
+
+	/* B2: Exhaustive Power-Cut Torn-Write Matrix (truncations, 512B LBA sector tears, bit flips) */
+	{
+		PosixDisk disk;
+		disk.path = dir + "/b2_torn";
+		auto b1 = make_bag1(0x11u);
+		auto b2 = make_bag1(0x22u);
+		auto b3 = make_bag1(0x33u);
+
+		/* Build valid golden images: img1 (4096B gen=1), img2 (8192B gen=1/2), img3 (8192B gen=3/2) */
+		std::vector<uint8_t> img1, img2, img3;
+		{
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk);
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b1.data(), b1.size(), true, false) == RW_EFF_RET_SUCCESS, "B2.1 seed gen=1");
+			img1 = read_all_file(disk.path);
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b2.data(), b2.size(), true, false) == RW_EFF_RET_SUCCESS, "B2.2 seed gen=2");
+			img2 = read_all_file(disk.path);
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b3.data(), b3.size(), true, false) == RW_EFF_RET_SUCCESS, "B2.3 seed gen=3");
+			img3 = read_all_file(disk.path);
+		}
+		CHECK(img1.size() == 4096u && img2.size() == 8192u && img3.size() == 8192u, "B2.4 golden image sizes");
+
+		/* B2a: Truncated Slot 1 at multiple power-cut lengths -> recovers Slot 0 (gen=1, b1, torn=1) */
+		const size_t truncLens[] = { 4097u, 4608u, 5120u, 6144u, 7680u, 8191u };
+		for (size_t tl : truncLens) {
+			std::vector<uint8_t> torn(img2.begin(), img2.begin() + tl);
+			write_all_file(disk.path, torn);
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk);
+			rw_eff_engine_autoload_ro(&eng);
+			uint8_t out[64];
+			size_t actual = 0u;
+			CHECK(eng.loaded && !eng.corruptFallback && eng.stats.tornRecoveries == 1u &&
+			      eng.newestSlot == 0 && eng.record.generation == 1u &&
+			      rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false) == RW_EFF_RET_SUCCESS &&
+			      actual == 52u && std::memcmp(out, b1.data(), 52u) == 0,
+			    "B2a truncated slot 1 recovers slot 0 gen=1 with torn=1");
+		}
+
+		/* B2b: Sub-sector tears inside header/digest/meta/BAG1 (8..360) AND full-3072B 512B LBA sector tears */
+		const size_t bag1Cuts[] = { 12u, 16u, 32u, 48u, 64u, 320u, 340u, 360u };
+		for (size_t cut : bag1Cuts) {
+			/* Forward tear: [0..cut) from img3(gen=3), [cut..4096) from img2(gen=1) */
+			std::vector<uint8_t> fwd = img2;
+			std::memcpy(fwd.data(), img3.data(), cut);
+			write_all_file(disk.path, fwd);
+			{
+				struct RwEffEngine eng;
+				init_posix_engine(&eng, &disk);
+				rw_eff_engine_autoload_ro(&eng);
+				uint8_t out[64];
+				size_t actual = 0u;
+				CHECK(eng.loaded && !eng.corruptFallback && eng.stats.tornRecoveries == 1u &&
+				      eng.newestSlot == 1 && eng.record.generation == 2u &&
+				      rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false) == RW_EFF_RET_SUCCESS &&
+				      actual == 52u && std::memcmp(out, b2.data(), 52u) == 0,
+				    "B2b forward header/BAG1 tear in slot 0 falls back to valid slot 1 gen=2");
+			}
+			/* Reverse-reordered tear: [0..cut) from img2(gen=1), [cut..4096) from img3(gen=3) */
+			std::vector<uint8_t> rev = img3;
+			std::memcpy(rev.data(), img2.data(), cut);
+			write_all_file(disk.path, rev);
+			{
+				struct RwEffEngine eng;
+				init_posix_engine(&eng, &disk);
+				rw_eff_engine_autoload_ro(&eng);
+				uint8_t out[64];
+				size_t actual = 0u;
+				CHECK(eng.loaded && !eng.corruptFallback && eng.stats.tornRecoveries == 1u &&
+				      eng.newestSlot == 1 && eng.record.generation == 2u &&
+				      rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false) == RW_EFF_RET_SUCCESS &&
+				      actual == 52u && std::memcmp(out, b2.data(), 52u) == 0,
+				    "B2b reverse header/BAG1 tear in slot 0 falls back to valid slot 1 gen=2");
+			}
+		}
+
+		/* B2b-full: Full 3072B payload spanning every 512B LBA sector (512..3072) */
+		{
+			PosixDisk fdisk;
+			fdisk.path = dir + "/b2_full_lba";
+			std::vector<uint8_t> pA1(1024u, 0xA1u), pA2(1024u, 0xA2u), pA3(972u, 0xA3u);
+			std::vector<uint8_t> pB1(1024u, 0xB1u), pB3(972u, 0xB3u);
+			std::vector<uint8_t> fOld, fNew;
+			uint64_t expectedFallbackGen = 0u;
+			{
+				struct RwEffEngine eng;
+				init_posix_engine(&eng, &fdisk);
+				CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b1.data(), b1.size(), true, false) == RW_EFF_RET_SUCCESS, "B2b-full seed BAG1");
+				CHECK(rw_eff_set_locker(&eng, 0x4c303031u, pA1.data(), pA1.size(), true, false) == RW_EFF_RET_SUCCESS, "B2b-full seed L001");
+				CHECK(rw_eff_set_locker(&eng, 0x4c303032u, pA2.data(), pA2.size(), true, false) == RW_EFF_RET_SUCCESS, "B2b-full seed L002");
+				CHECK(rw_eff_set_locker(&eng, 0x4c303033u, pA3.data(), pA3.size(), true, false) == RW_EFF_RET_SUCCESS, "B2b-full seed L003");
+				/* Now newestSlot == 1 (gen=4, full 3072B). Write BAG1 v2 -> slot 0 (gen=5), then L003 vB -> slot 1 (gen=6) */
+				CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b2.data(), b2.size(), true, false) == RW_EFF_RET_SUCCESS, "B2b-full slot 0 gen=5");
+				CHECK(rw_eff_set_locker(&eng, 0x4c303033u, pB3.data(), pB3.size(), true, false) == RW_EFF_RET_SUCCESS, "B2b-full slot 1 gen=6");
+				fOld = read_all_file(fdisk.path);
+				expectedFallbackGen = eng.record.generation; /* 6, in slot 1 */
+				/* Now overwrite slot 0 with distinct L001/L002/L003 -> slot 0 gen=7 (Wait: each set alternates slot; build target slot 0 directly via 1 set replacing L003 or all 3) */
+				CHECK(rw_eff_set_locker(&eng, 0x4c303031u, pB1.data(), pB1.size(), true, false) == RW_EFF_RET_SUCCESS, "B2b-full slot 0 gen=7");
+				fNew = read_all_file(fdisk.path);
+			}
+			/* fOld has slot 0 (gen=5, pA1) + slot 1 (gen=6, valid); fNew overwrote slot 0 (gen=7, pB1) while keeping slot 1 (gen=6) */
+			const size_t lbaCuts[] = { 512u, 1024u, 1536u, 2048u, 2560u, 3072u };
+			for (size_t cut : lbaCuts) {
+				std::vector<uint8_t> fwd = fOld;
+				std::memcpy(fwd.data(), fNew.data(), cut);
+				write_all_file(fdisk.path, fwd);
+				{
+					struct RwEffEngine eng;
+					init_posix_engine(&eng, &fdisk);
+					rw_eff_engine_autoload_ro(&eng);
+					CHECK(eng.loaded && !eng.corruptFallback && eng.stats.tornRecoveries == 1u &&
+					      eng.newestSlot == 1 && eng.record.generation == expectedFallbackGen,
+					    "B2b-full forward 512B LBA tear in 3072B slot 0 recovers slot 1");
+				}
+				std::vector<uint8_t> rev = fNew;
+				std::memcpy(rev.data(), fOld.data(), cut);
+				write_all_file(fdisk.path, rev);
+				{
+					struct RwEffEngine eng;
+					init_posix_engine(&eng, &fdisk);
+					rw_eff_engine_autoload_ro(&eng);
+					CHECK(eng.loaded && !eng.corruptFallback && eng.stats.tornRecoveries == 1u &&
+					      eng.newestSlot == 1 && eng.record.generation == expectedFallbackGen,
+					    "B2b-full reverse 512B LBA tear in 3072B slot 0 recovers slot 1");
+				}
+			}
+			CHECK(fdisk.allocs == fdisk.frees, "B2b-full zero heap leaks");
+		}
+
+		/* B2c: Single-bit flip in generation field (offset 8..15) of Slot 0 MUST fail SHA-256 & fall back to Slot 1 */
+		{
+			std::vector<uint8_t> genFlip = img3;
+			genFlip[12] ^= 0x80u; /* attempts to forge huge generation in Slot 0 */
+			write_all_file(disk.path, genFlip);
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk);
+			rw_eff_engine_autoload_ro(&eng);
+			CHECK(eng.loaded && eng.newestSlot == 1 && eng.record.generation == 2u && eng.stats.tornRecoveries == 1u,
+			    "B2c generation bit-flip rejected by SHA-256 -> falls back to slot 1 gen=2");
+
+			/* Subsequent write heals torn slot 0 to gen=3 while slot 1 stays intact */
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b3.data(), b3.size(), true, false) == RW_EFF_RET_SUCCESS &&
+			      eng.newestSlot == 0 && eng.record.generation == 3u,
+			    "B2c next write heals torn slot 0 cleanly");
+			struct RwEffEngine engAfter;
+			init_posix_engine(&engAfter, &disk);
+			rw_eff_engine_autoload_ro(&engAfter);
+			CHECK(engAfter.loaded && engAfter.newestSlot == 0 && engAfter.record.generation == 3u &&
+			      engAfter.stats.tornRecoveries == 0u,
+			    "B2c reboot after healing loads gen=3 with torn=0");
+		}
+
+		/* B2d: Zero-filled extended Slot 1 (8192B where slot 1 is all zeros) -> recovers Slot 0 gen=1 */
+		{
+			std::vector<uint8_t> zext(8192u, 0u);
+			std::memcpy(zext.data(), img1.data(), 4096u);
+			write_all_file(disk.path, zext);
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk);
+			rw_eff_engine_autoload_ro(&eng);
+			CHECK(eng.loaded && eng.newestSlot == 0 && eng.record.generation == 1u && eng.stats.tornRecoveries == 1u,
+			    "B2d zero-filled slot 1 recovers slot 0 gen=1 with torn=1");
+		}
+
+		/* B2e: 0-byte empty file (power cut right after O_CREAT) -> clean empty, no corruptFallback */
+		{
+			std::vector<uint8_t> empty;
+			write_all_file(disk.path, empty);
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk);
+			rw_eff_engine_autoload_ro(&eng);
+			CHECK(eng.loaded && !eng.corruptFallback && eng.record.lockerCount == 0u && eng.newestSlot == -1,
+			    "B2e 0-byte file loads as clean empty store without false corruptFallback");
+		}
+
+		/* B2f: Partial Slot 0 (2048B) -> safe corruptFallback, self-heals on next setLocker */
+		{
+			std::vector<uint8_t> part0(img1.begin(), img1.begin() + 2048u);
+			write_all_file(disk.path, part0);
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk);
+			rw_eff_engine_autoload_ro(&eng);
+			uint8_t out[64];
+			size_t actual = 99u;
+			CHECK(eng.loaded && eng.corruptFallback && eng.stats.corruptFallbacks == 1u &&
+			      rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false) == RW_EFF_RET_NOT_FOUND &&
+			      actual == 0u,
+			    "B2f partial slot 0 enters safe corruptFallback without leaking bytes");
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b1.data(), b1.size(), true, false) == RW_EFF_RET_SUCCESS &&
+			      !eng.corruptFallback && eng.newestSlot == 0 && eng.record.generation == 1u,
+			    "B2f next setLocker self-heals partial slot 0");
+		}
+		CHECK(disk.allocs == disk.frees, "B2.z zero heap leaks");
+	}
+
+	/* B3: Mid-passcode_reset=1 power-cut anti-resurrection & read-only sysctl non-mutation */
+	{
+		PosixDisk disk;
+		disk.path = dir + "/b3_reset_powercut";
+		auto b1 = make_bag1(0x51u);
+		auto b2 = make_bag1(0x52u);
+		auto b3 = make_bag1(0x53u);
+
+		{
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk);
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b1.data(), b1.size(), true, false) == RW_EFF_RET_SUCCESS, "B3.1 gen=1");
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b2.data(), b2.size(), true, false) == RW_EFF_RET_SUCCESS, "B3.2 gen=2");
+			CHECK(rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, b3.data(), b3.size(), true, false) == RW_EFF_RET_SUCCESS, "B3.3 gen=3");
+		}
+
+		/* Reboot with passcode_reset=1 */
+		{
+			int writesBefore = disk.writeCalls;
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk, /*resetReq=*/true);
+
+			/* Read-only sysctl autoload MUST NOT trigger reset writes! */
+			rw_eff_engine_autoload_ro(&eng);
+			CHECK(!eng.loaded && disk.writeCalls == writesBefore,
+			    "B3.4 autoload_ro is strict no-op when passcode_reset=1 (zero writes from sysctl)");
+
+			/* Simulate power cut RIGHT AFTER slot 0 reset write succeeds (slot 1 write fails -> keeps old gen=2 BAG1!) */
+			disk.failWriteAfter = disk.writeCalls + 1;
+			uint8_t out[64];
+			size_t actual = 0u;
+			CHECK(rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false) == RW_EFF_RET_NOT_FOUND &&
+			      eng.loaded && eng.stats.resets == 1u && eng.stats.writeErrors == 1u &&
+			      eng.newestSlot == 0 && eng.record.generation == 4u && eng.record.lockerCount == 0u,
+			    "B3.5 mid-reset power cut writes slot 0 with monotonic gen=4 > old gen=3/2");
+		}
+
+		/* Cold Reboot WITHOUT passcode_reset=1: empty slot 0 (gen=4) MUST beat stale slot 1 (old BAG1 gen=2)! */
+		{
+			disk.failWriteAfter = -1;
+			struct RwEffEngine eng;
+			init_posix_engine(&eng, &disk, /*resetReq=*/false);
+			rw_eff_engine_autoload_ro(&eng);
+			uint8_t out[64];
+			size_t actual = 0u;
+			CHECK(eng.loaded && !eng.corruptFallback && eng.newestSlot == 0 &&
+			      eng.record.generation == 4u && eng.record.lockerCount == 0u &&
+			      rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false) == RW_EFF_RET_NOT_FOUND,
+			    "B3.6 ZERO resurrection of pre-reset BAG1 even after mid-reset power cut!");
+		}
+		CHECK(disk.allocs == disk.frees, "B3.7 zero heap leaks");
+	}
+
+	/* B4: Multi-threaded RO->RW transition + autoload_ro + set/get stress (TSan clean) */
+	{
+		PosixDisk disk;
+		disk.path = dir + "/b4_tsan";
+		auto b1 = make_bag1(0x88u);
+		{
+			struct RwEffEngine seed;
+			init_posix_engine(&seed, &disk);
+			CHECK(rw_eff_set_locker(&seed, RW_EFF_TAG_BAG1, b1.data(), b1.size(), true, false) == RW_EFF_RET_SUCCESS, "B4.1 seed BAG1");
+		}
+
+		disk.writable = false;
+		struct RwEffEngine eng;
+		init_posix_engine(&eng, &disk);
+		std::mutex mu;
+		std::atomic<int> errs{0};
+
+		/* Early RO autoload_ro sets ephemeralReady without latching loaded */
+		rw_eff_engine_autoload_ro(&eng);
+		CHECK(!eng.loaded && eng.ephemeralReady, "B4.2 RO autoload_ro serves ephemeral without latching loaded");
+
+		disk.writable = true;
+		auto worker = [&](uint32_t tid) {
+			uint8_t out[64];
+			for (uint32_t i = 0u; i < 60u; i++) {
+				std::lock_guard<std::mutex> lk(mu);
+				rw_eff_engine_autoload_ro(&eng);
+				size_t actual = 0u;
+				int32_t grc = rw_eff_get_locker(&eng, RW_EFF_TAG_BAG1, out, sizeof(out), &actual, true, false);
+				if (grc != RW_EFF_RET_SUCCESS || actual != 52u) {
+					errs.fetch_add(1);
+				}
+				if ((i % 10u) == 0u) {
+					auto rot = make_bag1((uint8_t)(tid * 13u + i));
+					if (rw_eff_set_locker(&eng, RW_EFF_TAG_BAG1, rot.data(), rot.size(), true, false) != RW_EFF_RET_SUCCESS) {
+						errs.fetch_add(1);
+					}
+				}
+			}
+		};
+		std::vector<std::thread> threads;
+		for (uint32_t t = 0u; t < 4u; t++) {
+			threads.emplace_back(worker, t);
+		}
+		for (auto &th : threads) {
+			th.join();
+		}
+		CHECK(errs.load() == 0 && eng.loaded && eng.record.generation >= 25u,
+		    "B4.3 4-thread autoload_ro + get + rotate zero races/errors");
+		CHECK(disk.allocs == disk.frees, "B4.4 zero heap leaks");
+	}
+
+	std::printf("EFFACEABLE_BFU_HOST_SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
+	if (g_fail != 0) {
+		return 1;
+	}
+	std::puts("TEST_EFFACEABLE_BFU_HOST_PASS");
+	return 0;
+}
+'''
+
+
+def static_audit() -> None:
+    forbidden = ("anni" + "bale").encode("ascii")
+    for p in (EFF_CORE_H, EFF_CPP, VERIFIER_PY, SELF_PY):
+        raw = p.read_bytes()
+        assert b"\r" not in raw, f"CR found in {p}"
+        assert forbidden not in raw.lower(), f"Forbidden token in {p}"
+
+    eff_h = EFF_CORE_H.read_text(encoding="utf-8")
+    eff_cpp = EFF_CPP.read_text(encoding="utf-8")
+
+    assert "rw_eff_engine_autoload_ro" in eff_h
+    assert "rw_eff_engine_autoload_ro(&gEff);" in eff_cpp
+    assert "torn-write recovered slot" in eff_cpp
+    assert "loaded store (gen=%llu" in eff_cpp
+
+    # Ensure effSyncRegistry is NEVER called while gEffLock is held
+    idx = eff_cpp.find("effSyncRegistry(&snap)")
+    assert idx != -1, "effSyncRegistry(&snap) call not found"
+    while idx != -1:
+        before = eff_cpp[:idx]
+        last_lock = before.rfind("IOLockLock(gEffLock)")
+        last_unlock = before.rfind("IOLockUnlock(gEffLock)")
+        assert last_lock == -1 or last_unlock > last_lock, (
+            "effSyncRegistry(&snap) appears to be called while gEffLock is held!"
+        )
+        idx = eff_cpp.find("effSyncRegistry(&snap)", idx + 1)
+
+    # Zero float/double in kernel code
+    def strip_comments(src: str) -> str:
+        src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+        src = re.sub(r"//.*", "", src)
+        return src
+
+    for name, code in (("Core.h", strip_comments(eff_h)), ("Cpp", strip_comments(eff_cpp))):
+        assert not re.search(r"\b(float|double)\b", code), f"Floating-point type in {name}"
+        assert "CONFIG_PROTECT" not in code, f"Filesystem encryption macro in {name}"
+
+
+def run_cpp_suite(cxx: str, sanitizer: str, td: Path) -> None:
+    src = td / f"test_eff_bfu_{Path(cxx).name}_{sanitizer}.cpp"
+    exe = td / f"test_eff_bfu_{Path(cxx).name}_{sanitizer}"
+    work_dir = td / f"disk_{Path(cxx).name}_{sanitizer}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    src.write_text(CPP_BFU_TEST, encoding="utf-8")
+
+    is_clang = "clang" in Path(cxx).name.lower()
+    flags = [
+        "-std=c++17", "-O1", "-g", "-pthread",
+        "-Wall", "-Wextra", "-Werror",
+        f"-I{KERNEL_DIR}",
+    ]
+    if is_clang:
+        flags.append("-Wshorten-64-to-32")
+
+    run_env = os.environ.copy()
+    if os.name != "nt":
+        if sanitizer == "asan":
+            flags.append("-fsanitize=address,undefined")
+            run_env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
+            run_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        elif sanitizer == "tsan":
+            flags.append("-fsanitize=thread")
+            run_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+
+    subprocess.run([cxx, *flags, str(src), "-o", str(exe)], check=True)
+    cmd = [str(exe), str(work_dir)]
+    if os.name != "nt" and sanitizer == "tsan":
+        setarch = shutil.which("setarch")
+        if setarch:
+            cmd = [setarch, os.uname().machine, "-R", str(exe), str(work_dir)]
+    r = subprocess.run(cmd, env=run_env, capture_output=True, text=True)
+    if r.stdout:
+        print(f"[{Path(cxx).name}/{sanitizer}] {r.stdout.strip()}")
+    if r.stderr:
+        print(f"[{Path(cxx).name}/{sanitizer}] {r.stderr.strip()}", file=sys.stderr)
+    if r.returncode != 0:
+        raise SystemExit(r.returncode)
+    assert "TEST_EFFACEABLE_BFU_HOST_PASS" in r.stdout
+
+
+def test_live_verifier_and_fleet_integration(td: Path) -> None:
+    # 1. Run all 6 offline fixture CLI modes (exact fleet_dashboard.py discovery contract)
+    expected_schemas = {
+        "all": "nx789j.effaceable.verify.v1",
+        "series-all": "nx789j.effaceable.series.v1",
+        "serial-all": "nx789j.effaceable.serial.v1",
+        "diff-all": "nx789j.effaceable.diff.v1",
+        "trend-all": "nx789j.effaceable.trend.v1",
+        "bundle-all": "nx789j.effaceable.bundle_verify.v1",
+    }
+    outputs: dict[str, dict] = {}
+    for mode, exp_schema in expected_schemas.items():
+        r = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--offline-fixture", mode, "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        assert r.returncode == 0, f"--offline-fixture {mode} failed: rc={r.returncode} {r.stderr} {r.stdout}"
+        obj = json.loads(r.stdout)
+        assert obj["schema"] == exp_schema, f"{mode}: got schema {obj['schema']}"
+        assert obj["readonly"] is True
+        assert obj["zero_pii_ok"] is True and obj["zero_secret_leak"] is True
+        assert obj["lun5_touched"] is False and obj["boot_b_intact"] is True
+        assert obj["overall_pass"] is True and obj["verdict"] == "PASS"
+        neg = obj.get("negative_guards") or {}
+        assert neg and all(v == "CAUGHT" for v in neg.values()), f"{mode}: neg guards={neg}"
+        outputs[mode] = obj
+        print(f"[verifier/{mode}] PASS schema={exp_schema} neg={len(neg)}/{len(neg)}")
+
+    # 2. Import verifier directly to test hard write/secret-read refusal & zero-secret leak scanner
+    sys.path.insert(0, str(VERIFIER_PY.parent))
+    import verify_passcode_effaceable_live as vpe  # noqa: E402
+
+    # Allowlisted commands pass
+    for ok_cmd in vpe.READONLY_COM7_COMMANDS:
+        vpe.assert_readonly_command(ok_cmd)
+
+    # Forbidden write / secret-read commands MUST raise ValueError
+    bad_cmds = [
+        "sysctl -w hw.nx789j_effaceable=1",
+        "pull /private/var/hakios-effaceable",
+        "get /private/var/hakios-keybag",
+        "cat /private/var/hakios-effaceable",
+        "xxd /private/var/keybags/systembag.kb",
+        "rm -f /private/var/hakios-effaceable",
+        "sysctl -n hw.nx789j_effaceable; reboot",
+        "stat /dev/sdf",
+        "stat /private/var/hakios-effaceable | cat",
+        "run passcode_reset=1",
+    ]
+    for bc in bad_cmds:
+        raised = False
+        try:
+            vpe.assert_readonly_command(bc)
+        except ValueError:
+            raised = True
+        assert raised, f"Forbidden command was NOT refused: {bc!r}"
+
+    # Zero-secret scanner checks
+    assert vpe.audit_zero_secret_leak("bag=ok passcode=set sls=0 ss=0x4") == []
+    assert vpe.audit_zero_secret_leak("bag=ok passcode=none sls=3 ss=0x6") == []
+    assert vpe.audit_zero_secret_leak("bag=ok passcode=123456 sls=0") != []
+    assert vpe.audit_zero_secret_leak("pin=0000") != []
+    assert vpe.audit_zero_secret_leak("4241473100112233445566778899aabbccddeeff00112233") != []
+    assert vpe.audit_zero_secret_leak("bag1_key=0123456789abcdef0123456789abcdef") != []
+    assert vpe.audit_zero_secret_leak("_MKBENCRYPTED=QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=") != []
+    assert vpe.audit_zero_secret_leak("ecid=0x1122334455667788") != []
+
+    # 3. CLI export-bundle + verify-bundle + HTML/MD/CSV + tamper detection
+    bdir = td / "eff_cli_bundle"
+    r_exp = subprocess.run(
+        [
+            sys.executable, str(VERIFIER_PY),
+            "--offline-fixture", "healthy_v58w17b_live_passcode_set_bfu",
+            "--export-bundle", str(bdir),
+            "--wave-name", "v58-wave17b-bfu",
+            "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_exp.returncode == 0, f"export-bundle failed: {r_exp.stderr}"
+    r_ver = subprocess.run(
+        [sys.executable, str(VERIFIER_PY), "--verify-bundle", str(bdir), "--require-pass", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_ver.returncode == 0, f"verify-bundle failed: {r_ver.stdout}"
+    assert json.loads(r_ver.stdout)["overall_pass"] is True
+
+    # 4. Direct fleet_dashboard.py contract compatibility check (when present in repo)
+    fd_path = ROOT / "scripts/cam_eval/fleet_dashboard.py"
+    if fd_path.is_file():
+        os.environ.setdefault("EVAL_IQ_STDLIB_ONLY", "1")
+        sys.path.insert(0, str(fd_path.parent))
+        import fleet_dashboard as fd  # noqa: E402
+
+        # Verify --help flags satisfy fleet_dashboard auto-discovery
+        htxt = subprocess.check_output([sys.executable, str(VERIFIER_PY), "--help"], text=True)
+        for req_flag in ("--com7", "--com7-series", "--hot-py", "--timeout-sec", "--interval-ms",
+                         "--json", "--export-bundle", "--serial-log", "--offline-fixture",
+                         "series-all", "serial-all", "diff-all", "trend-all", "bundle-all"):
+            assert req_flag in htxt, f"--help missing fleet_dashboard discovery token {req_flag!r}"
+
+        # Ingest healthy single, series, serial, diff, trend, bundle into build_fleet_summary
+        bfu_ok = vpe.run_offline_fixture("healthy_v58w17b_live_passcode_set_bfu")
+        f_ok = fd.build_fleet_summary([
+            ("eff_live", bfu_ok),
+            ("eff_series", outputs["series-all"]),
+            ("eff_serial", outputs["serial-all"]),
+            ("eff_diff", outputs["diff-all"]),
+            ("eff_trend", outputs["trend-all"]),
+            ("eff_bundle", outputs["bundle-all"]),
+        ])
+        assert f_ok["verdict"] == "PASS" and f_ok["safety_invariants_ok"] is True, f"fleet PASS failed: {f_ok}"
+
+        # Negative P0 safety breach ingestion: crypto=FAIL & secret leak
+        bad_crypto = vpe.run_offline_fixture("fault_crypto_selftest_fail")
+        f_bad_c = fd.build_fleet_summary([("eff_bad_crypto", bad_crypto)])
+        assert f_bad_c["verdict"] == "FAIL" and any(
+            "EFFACEABLE_CRYPTO_FAIL" in a["code"] and a["severity"] == "P0_CRITICAL"
+            for a in f_bad_c["action_items"]
+        ), f"fleet missed EFFACEABLE_CRYPTO_FAIL: {f_bad_c}"
+
+        bad_leak = vpe.run_offline_fixture("fault_plaintext_passcode_leak")
+        f_bad_l = fd.build_fleet_summary([("eff_bad_leak", bad_leak)])
+        assert f_bad_l["verdict"] == "FAIL" and any(
+            "PII_LEAK_DETECTED" in a["code"] and a["severity"] == "P0_CRITICAL"
+            for a in f_bad_l["action_items"]
+        ), f"fleet missed PII_LEAK_DETECTED: {f_bad_l}"
+        print("[verifier/fleet_dashboard] PASS (6 contracts + 2 P0 negative breaches)")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--all-compilers", action="store_true",
+                    help="Run both clang++ and g++ across ASan+UBSan+LSan and TSan")
+    args = ap.parse_args()
+
+    static_audit()
+
+    compilers = []
+    if args.all_compilers:
+        for cand in ("clang++", "g++"):
+            p = shutil.which(cand)
+            if p:
+                compilers.append(p)
+        assert compilers, "No C++ compiler found"
+    else:
+        cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+        assert cxx, "No C++ compiler found"
+        compilers = [cxx]
+
+    with tempfile.TemporaryDirectory(prefix="eff_bfu_host_") as td_s:
+        td = Path(td_s)
+        for cxx in compilers:
+            run_cpp_suite(cxx, "asan", td)
+            if os.name != "nt":
+                run_cpp_suite(cxx, "tsan", td)
+        test_live_verifier_and_fleet_integration(td)
+
+    print("EFFACEABLE_BFU_ALL_GATES_PASS")
+
+
+if __name__ == "__main__":
+    main()

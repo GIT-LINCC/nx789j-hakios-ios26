@@ -589,7 +589,7 @@ rw_eff_write_record_slot(const struct RwEffEngine *eng, uint32_t slotIdx, struct
 static RW_EFF_NOINLINE void
 rw_eff_engine_load(struct RwEffEngine *eng)
 {
-	if (!eng->initialized || eng->loaded) {
+	if (!eng->initialized || !eng->cryptoGood || eng->loaded) {
 		return;
 	}
 	if (eng->ops.isStorageWritable != NULL && !eng->ops.isStorageWritable(eng->ops.ctx)) {
@@ -604,22 +604,45 @@ rw_eff_engine_load(struct RwEffEngine *eng)
 	eng->loaded = true;
 	eng->ephemeralReady = false;
 
-	/* Escape hatch: passcode_reset=1 clears BOTH slots to valid empty sealed records */
+	/*
+	 * Escape hatch: passcode_reset=1 clears BOTH slots to valid empty sealed records.
+	 * Use monotonic generation > any existing valid on-disk slot so even a mid-reset
+	 * power cut between slot 0 and slot 1 can NEVER resurrect a pre-reset 'BAG1' locker.
+	 */
 	if (eng->resetRequested) {
+		uint64_t prevMaxGen = 0u;
+		if (eng->ops.allocBuf != NULL && eng->ops.freeBuf != NULL && eng->ops.readSlot != NULL) {
+			uint8_t *rbuf = (uint8_t *)eng->ops.allocBuf(eng->ops.ctx, RW_EFF_SLOT_SIZE);
+			struct RwEffRecord *rrec = (struct RwEffRecord *)eng->ops.allocBuf(eng->ops.ctx, sizeof(struct RwEffRecord));
+			if (rbuf != NULL && rrec != NULL) {
+				for (uint32_t s = 0u; s < 2u; s++) {
+					if (eng->ops.readSlot(eng->ops.ctx, s, rbuf) == 0) {
+						memcpy(rrec, rbuf, sizeof(*rrec));
+						if (rw_eff_record_validate(rrec) && rrec->generation > prevMaxGen) {
+							prevMaxGen = rrec->generation;
+						}
+					}
+				}
+			}
+			if (rbuf != NULL) { rw_eff_wipe(rbuf, RW_EFF_SLOT_SIZE); eng->ops.freeBuf(eng->ops.ctx, rbuf, RW_EFF_SLOT_SIZE); }
+			if (rrec != NULL) { rw_eff_wipe(rrec, sizeof(*rrec)); eng->ops.freeBuf(eng->ops.ctx, rrec, sizeof(*rrec)); }
+		}
+		uint64_t baseGen = (prevMaxGen < (~((uint64_t)0u) - 2u)) ? (prevMaxGen + 1u) : 1u;
+
 		rw_eff_clear_record(&eng->record);
 		rw_eff_wipe(eng->nonce, sizeof(eng->nonce));
 		eng->nonceReady = false;
 		eng->corruptFallback = false;
 		eng->newestSlot = -1;
-		eng->record.generation = 1u;
+		eng->record.generation = baseGen;
 		int w0 = rw_eff_write_record_slot(eng, 0u, &eng->record);
 		if (w0 == 0) {
 			eng->newestSlot = 0;
-			eng->record.generation = 2u;
+			eng->record.generation = baseGen + 1u;
 			if (rw_eff_write_record_slot(eng, 1u, &eng->record) == 0) {
 				eng->newestSlot = 1;
 			} else {
-				eng->record.generation = 1u;
+				eng->record.generation = baseGen;
 				eng->stats.writeErrors++;
 			}
 		} else {
@@ -709,7 +732,7 @@ rw_eff_engine_load(struct RwEffEngine *eng)
 		memcpy(&eng->record, rec1, sizeof(eng->record));
 		eng->newestSlot = 1;
 		eng->corruptFallback = false;
-		if (!v0 && r0 != 1) {
+		if (!v0) {
 			eng->stats.tornRecoveries++;
 		}
 	}
@@ -718,6 +741,21 @@ rw_eff_engine_load(struct RwEffEngine *eng)
 	rw_eff_wipe(rec1, sizeof(*rec1));
 	eng->ops.freeBuf(eng->ops.ctx, rec0, sizeof(*rec0));
 	eng->ops.freeBuf(eng->ops.ctx, rec1, sizeof(*rec1));
+}
+
+/*
+ * Strictly read-only cold-boot auto-load (invoked by hw.nx789j_effaceable sysctl):
+ *   - Loads and validates an existing /private/var/hakios-effaceable dual-slot
+ *     store (including torn-write fallback) once /private/var is mounted writable.
+ *   - NEVER triggers passcode_reset=1 writes or any disk mutation.
+ */
+static inline void
+rw_eff_engine_autoload_ro(struct RwEffEngine *eng)
+{
+	if (!eng->initialized || !eng->cryptoGood || eng->loaded || eng->resetRequested) {
+		return;
+	}
+	rw_eff_engine_load(eng);
 }
 
 /* Find locker index matching (typeId & 0x7fffffffu); returns -1 if absent */
