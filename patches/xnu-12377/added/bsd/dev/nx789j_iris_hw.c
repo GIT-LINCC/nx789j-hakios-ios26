@@ -391,10 +391,13 @@ iris_smmu_tlb_sync(void)
 	mmio_w32(g_iris.smmu, cb_off + IRIS_CB_TLBSYNC, 0);
 	for (uint32_t i = 0; i < 2000u; i++) {
 		if ((mmio_r32(g_iris.smmu, cb_off + IRIS_CB_TLBSTATUS) & 1u) == 0) {
+			g_iris.smmu_tlb_syncs++;
 			return true;
 		}
 		iris_sleep_us(2);
 	}
+	g_iris.smmu_tlb_fails++;
+	g_iris.fault_count++;
 	return false;
 }
 
@@ -459,6 +462,7 @@ iris_smmu_unmap_range(uint32_t iova, uint32_t size)
 					p3[idx3_start + j] = 0;
 				}
 				iris_cache_clean_inval(&p3[idx3_start], (size_t)n * sizeof(uint64_t));
+				g_iris.smmu_l3_batches++;
 				break;
 			}
 		}
@@ -534,6 +538,8 @@ iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, bool 
 			p3[idx3_start + j] = (pa & IRIS_PTE_ADDR_MASK) | attrs;
 		}
 		iris_cache_clean_inval(&p3[idx3_start], (size_t)n * sizeof(uint64_t));
+		g_iris.smmu_l3_batches++;
+		g_iris.smmu_pages_mapped += n;
 		off += n << 12;
 	}
 	if (!iris_smmu_tlb_sync()) {
@@ -1330,6 +1336,9 @@ nx789j_iris_quiesce(void)
 				iris_say("quiesce confirmed PAS 9 + 4 pipes + NoC + MVS0/MVS0C off\n");
 			}
 		}
+		if (g_iris.dma_shutdown_unconfirmed) {
+			g_iris.hang_count++;
+		}
 		g_iris.hw_ready = false;
 	}
 	(void)iris_smmu_return_quiesce();
@@ -1417,6 +1426,7 @@ iris_boot_controller(void)
 	for (uint32_t i = 0; i < 2000u; i++) {
 		uint32_t st = mmio_r32(g_iris.mmio, VPU_CPU_CS_SCIACMDARG0);
 		if ((st & 0xeu) != 0) {
+			g_iris.fault_count++;
 			iris_say("CTRL_STATUS error %#x\n", st);
 			return false;
 		}
@@ -1427,6 +1437,8 @@ iris_boot_controller(void)
 		}
 		iris_sleep_us(iris_poll_sleep_us(i, 250u));
 	}
+	g_iris.timeout_count++;
+	g_iris.hang_count++;
 	iris_say("CTRL_STATUS ready timeout (%#x)\n", mmio_r32(g_iris.mmio, VPU_CPU_CS_SCIACMDARG0));
 	return false;
 }

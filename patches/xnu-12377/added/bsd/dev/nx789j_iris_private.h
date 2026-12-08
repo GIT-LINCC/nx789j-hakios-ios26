@@ -673,6 +673,19 @@ struct iris_controller {
 	uint32_t                reap_count;
 	uint32_t                cmdq_backpressure;
 	uint32_t                msgq_drops;
+	/* Wave 21 P010, fault/hang/timeout/OOB & SMMU L3 batch telemetry */
+	uint32_t                p010_sessions_opened;
+	uint64_t                p010_enc_frames_total;
+	uint64_t                p010_dec_frames_total;
+	uint32_t                fault_count;
+	uint32_t                hang_count;
+	uint32_t                timeout_count;
+	uint32_t                oob_drop_count;
+	uint32_t                corrupt_frame_count;
+	uint32_t                smmu_l3_batches;
+	uint64_t                smmu_pages_mapped;
+	uint32_t                smmu_tlb_syncs;
+	uint32_t                smmu_tlb_fails;
 	uint8_t                 hfi_rx_buf[2048];
 
 	struct iris_session     sessions[IRIS_MAX_SESSIONS];
@@ -697,5 +710,6 @@ int  iris_hfi_enc_set_runtime_params(struct iris_session *s, const struct iris_e
 int  iris_hfi_session_flush(struct iris_session *s);
 int  iris_hfi_session_close(struct iris_session *s);
 size_t iris_format_diag(char *buf, size_t cap);
+size_t iris_format_stats(char *buf, size_t cap);
 
 #endif /* _BSD_DEV_NX789J_IRIS_PRIVATE_H_ */

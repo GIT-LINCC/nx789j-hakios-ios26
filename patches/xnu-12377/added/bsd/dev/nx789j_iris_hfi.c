@@ -360,6 +360,7 @@ iris_hfi_sys_init(void)
 				if ((pkt->flags & (HFI_FW_FLAGS_SYSTEM_ERROR | HFI_FW_FLAGS_SESSION_ERROR)) != 0 ||
 				    (pkt->type > HFI_SYSTEM_ERROR_BEGIN && pkt->type < HFI_SYSTEM_ERROR_END) ||
 				    (pkt->type > HFI_SESSION_ERROR_BEGIN && pkt->type < HFI_SESSION_ERROR_END)) {
+					g_iris.fault_count++;
 					iris_say("HFI INIT error type=0x%08x flags=0x%08x\n", pkt->type, pkt->flags);
 					iris_drain_dbgq();
 					return false;
@@ -377,6 +378,8 @@ iris_hfi_sys_init(void)
 		}
 		iris_sleep_us(iris_poll_sleep_us(i, 250u));
 	}
+	g_iris.timeout_count++;
+	g_iris.hang_count++;
 	iris_drain_dbgq();
 	iris_say("HFI INIT timeout id=%u\n", init_packet_id);
 	return false;
@@ -832,6 +835,9 @@ iris_dec_start_output(struct iris_session *s)
 		    s->raw[i].iova, s->raw[i].size, 0u, 0u)) return EIO;
 		s->raw_state[i] = IRIS_BUF_QUEUED;
 	}
+	if (s->is_10bit) {
+		g_iris.p010_sessions_opened++;
+	}
 	return 0;
 }
 
@@ -852,6 +858,8 @@ iris_wire_session(uint32_t session_id)
 static void
 iris_protocol_fault(void)
 {
+	g_iris.fault_count++;
+	g_iris.hang_count++;
 	g_iris.hw_ready = false;
 	g_iris.target_mc0_bw_kbps = 0u;
 	iris_hw_set_rpmh_active(false);
@@ -871,11 +879,13 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 	}
 	if (pkt->payload_info != HFI_PAYLOAD_STRUCTURE ||
 	    pkt->size - sizeof(*pkt) < sizeof(struct hfi_buffer)) {
+		g_iris.oob_drop_count++;
 		return EIO;
 	}
 	const struct hfi_buffer *hb = (const struct hfi_buffer *)((const uint8_t *)pkt + sizeof(*pkt));
 	if (hb->addr_offset != 0 || hb->data_offset > hb->buffer_size ||
 	    hb->data_size > hb->buffer_size - hb->data_offset) {
+		g_iris.oob_drop_count++;
 		return EIO;
 	}
 
@@ -884,6 +894,7 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 			if (pkt->port != HFI_PORT_RAW || hb->index >= s->raw_count ||
 			    s->raw_state[hb->index] != IRIS_BUF_QUEUED ||
 			    hb->base_address != s->raw[hb->index].iova) {
+				g_iris.oob_drop_count++;
 				return EIO;
 			}
 			s->raw_state[hb->index] = IRIS_BUF_HOST;
@@ -895,6 +906,7 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 			    hb->base_address != s->enc_bs[hb->index].iova ||
 			    hb->data_offset > s->enc_bs[hb->index].size ||
 			    hb->data_size > s->enc_bs[hb->index].size - hb->data_offset) {
+				g_iris.oob_drop_count++;
 				return EIO;
 			}
 			struct hfi_buffer ret_hb = *hb;
@@ -906,6 +918,9 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 			s->enc_bs_done[hb->index] = ret_hb;
 			s->enc_bs_pic_type[hb->index] = pic_type;
 			s->enc_bs_state[hb->index] = data_corrupt ? IRIS_BUF_RETURNED_CORRUPT : IRIS_BUF_RETURNED;
+			if (data_corrupt) {
+				g_iris.corrupt_frame_count++;
+			}
 			if (s->enc_out_tail - s->enc_out_head < IRIS_ENC_BS_POOL_COUNT) {
 				s->enc_out_fifo[s->enc_out_tail % IRIS_ENC_BS_POOL_COUNT] = (uint8_t)hb->index;
 				s->enc_out_tail++;
@@ -922,9 +937,13 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 		case HFI_BUFFER_LINE: buf = &s->intern_line; break;
 		case HFI_BUFFER_DPB: buf = &s->intern_dpb; break;
 		case HFI_BUFFER_ARP: buf = &s->intern_persist; port = HFI_PORT_NONE; break;
-		default: return EIO;
+		default: g_iris.oob_drop_count++; return EIO;
 		}
-		return (pkt->port == port && hb->index == 0 && hb->base_address == buf->iova) ? 0 : EIO;
+		if (pkt->port == port && hb->index == 0 && hb->base_address == buf->iova) {
+			return 0;
+		}
+		g_iris.oob_drop_count++;
+		return EIO;
 	}
 
 	/* Decoder buffer returns */
@@ -932,6 +951,7 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 		if (pkt->port != HFI_PORT_BITSTREAM || !s->input_queued ||
 		    hb->index != s->next_input_idx - 1u || hb->base_address != s->bitstream.iova ||
 		    hb->data_offset != 0 || hb->buffer_size != s->bitstream.size) {
+			g_iris.oob_drop_count++;
 			return EIO;
 		}
 		s->input_queued = false;
@@ -941,6 +961,7 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 		if (pkt->port != HFI_PORT_RAW || hb->index >= s->raw_count ||
 		    s->raw_state[hb->index] != IRIS_BUF_QUEUED || hb->data_offset != 0 ||
 		    hb->base_address != s->raw[hb->index].iova || hb->buffer_size != s->raw[hb->index].size) {
+			g_iris.oob_drop_count++;
 			return EIO;
 		}
 		struct hfi_buffer returned = *hb;
@@ -948,17 +969,24 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 			returned.data_size = 0;
 			returned.flags &= ~HFI_BUF_FW_FLAG_READONLY;
 		}
-		if ((returned.flags & HFI_BUF_FW_FLAG_READONLY) != 0) return EIO;
+		if ((returned.flags & HFI_BUF_FW_FLAG_READONLY) != 0) {
+			g_iris.oob_drop_count++;
+			return EIO;
+		}
 		uint32_t row_bytes = s->width * (s->is_10bit ? 2u : 1u);
 		uint32_t needed = s->y_stride * s->y_scanlines +
 		    s->uv_stride * (s->height / 2u - 1u) + row_bytes;
 		if (!data_corrupt && returned.data_size != 0 &&
 		    (returned.data_size < needed || returned.data_size > s->raw[hb->index].size)) {
+			g_iris.oob_drop_count++;
 			return EIO;
 		}
 		if ((returned.flags & HFI_BUF_FW_FLAG_PSC_LAST) != 0) return EOPNOTSUPP;
 		s->raw_done[hb->index] = returned;
 		s->raw_state[hb->index] = data_corrupt ? IRIS_BUF_RETURNED_CORRUPT : IRIS_BUF_RETURNED;
+		if (data_corrupt) {
+			g_iris.corrupt_frame_count++;
+		}
 		if (s->dec_out_tail - s->dec_out_head < IRIS_RAW_POOL_MAX) {
 			s->dec_out_fifo[s->dec_out_tail % IRIS_RAW_POOL_MAX] = (uint8_t)hb->index;
 			s->dec_out_tail++;
@@ -975,13 +1003,21 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 	case HFI_BUFFER_LINE: buf = &s->intern_line; break;
 	case HFI_BUFFER_PERSIST: buf = &s->intern_persist; port = HFI_PORT_NONE; break;
 	case HFI_BUFFER_DPB:
-		return (pkt->port == HFI_PORT_RAW && hb->index < s->dpb_count &&
+		if (pkt->port == HFI_PORT_RAW && hb->index < s->dpb_count &&
 		    hb->base_address == (uint64_t)s->intern_dpb.iova + (uint64_t)hb->index * s->dpb_frame_size &&
-		    hb->buffer_size == s->dpb_frame_size) ? 0 : EIO;
-	default: return EIO;
+		    hb->buffer_size == s->dpb_frame_size) {
+			return 0;
+		}
+		g_iris.oob_drop_count++;
+		return EIO;
+	default: g_iris.oob_drop_count++; return EIO;
 	}
-	return (pkt->port == port && hb->index == 0 && hb->base_address == buf->iova &&
-	    hb->buffer_size == buf->size) ? 0 : EIO;
+	if (pkt->port == port && hb->index == 0 && hb->base_address == buf->iova &&
+	    hb->buffer_size == buf->size) {
+		return 0;
+	}
+	g_iris.oob_drop_count++;
+	return EIO;
 }
 
 static int
@@ -1006,6 +1042,7 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 		}
 		if ((pkt->flags & HFI_FW_FLAGS_SESSION_ERROR) != 0 ||
 		    (pkt->type > HFI_SESSION_ERROR_BEGIN && pkt->type < HFI_SESSION_ERROR_END)) {
+			g_iris.fault_count++;
 			iris_say("session error sid=%u type=0x%x flags=0x%x\n", hdr->session_id, pkt->type, pkt->flags);
 			iris_drain_dbgq();
 			if (s != NULL) s->error = EIO;
@@ -1066,6 +1103,7 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 			}
 		}
 		if (pkt->type == HFI_INFO_BUFFER_OVERFLOW) {
+			g_iris.fault_count++;
 			s->error = EIO;
 		}
 		if (pkt->type == HFI_INFO_HFI_FLAG_DRAIN_LAST && s->draining) {
@@ -1142,6 +1180,7 @@ iris_wait_reply(struct iris_session *s, uint32_t type, uint32_t id, uint32_t por
 		if (wait.done) return 0;
 		iris_sleep_us(iris_poll_sleep_us(i, 250u));
 	}
+	g_iris.timeout_count++;
 	iris_say("wait timeout sid=%u type=0x%x id=%u port=%u\n", s->wire_session_id, type, id, port);
 	return ETIMEDOUT;
 }
@@ -1275,6 +1314,9 @@ iris_copy_decoded_nv12(struct iris_session *s, uint32_t raw_idx, struct iris_dec
 	req->out_stride = dst_stride;
 	req->flags = IRIS_FRAME_DECODED;
 	g_iris.dec_frames_total++;
+	if (s->is_10bit) {
+		g_iris.p010_dec_frames_total++;
+	}
 	return 0;
 }
 
@@ -1404,6 +1446,7 @@ iris_dec_collect_output(struct iris_session *s, struct iris_decode_frame *req, b
 		iris_sleep_us(iris_poll_sleep_us(i, 250u));
 	}
 	if (poll && !drain) return 0;
+	g_iris.timeout_count++;
 	iris_drain_dbgq();
 	return ETIMEDOUT;
 }
@@ -1480,6 +1523,7 @@ iris_hfi_session_flush(struct iris_session *s)
 			}
 			iris_sleep_us(iris_poll_sleep_us(i, 250u));
 		}
+		g_iris.timeout_count++;
 		return ETIMEDOUT;
 	}
 	if ((s->started_ports & (1u << HFI_PORT_BITSTREAM)) == 0 || s->next_input_idx == 0) return 0;

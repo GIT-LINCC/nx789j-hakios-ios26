@@ -156,6 +156,74 @@ read_iris_diag(struct iris_diag_snap *snap)
 	return true;
 }
 
+struct iris_stats_snap {
+	bool     valid;
+	uint32_t fw;
+	uint32_t hw;
+	uint32_t active;
+	uint32_t p010_sess;
+	uint64_t p010_enc;
+	uint64_t p010_dec;
+	uint32_t faults;
+	uint32_t hangs;
+	uint32_t timeouts;
+	uint32_t oob_drops;
+	uint32_t corrupt_frames;
+	uint32_t smmu_tables;
+	uint32_t smmu_l3_batches;
+	uint32_t smmu_tlb_syncs;
+	uint32_t smmu_tlb_fails;
+	uint32_t dma_live;
+	uint32_t rpmh_active;
+	uint32_t mc0_kbps;
+	int32_t  last_err;
+	char     raw[512];
+};
+
+static bool
+read_iris_stats(struct iris_stats_snap *snap)
+{
+	memset(snap, 0, sizeof(*snap));
+	size_t sz = sizeof(snap->raw) - 1u;
+	if (sysctlbyname("hw.nx789j_iris_stats", snap->raw, &sz, NULL, 0) != 0) {
+		return false;
+	}
+	uint64_t v = 0;
+	if (parse_diag_u64(snap->raw, "fw=", &v)) snap->fw = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "hw=", &v)) snap->hw = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "active=", &v)) snap->active = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "p010_sess=", &v)) snap->p010_sess = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "p010_enc=", &v)) snap->p010_enc = v;
+	if (parse_diag_u64(snap->raw, "p010_dec=", &v)) snap->p010_dec = v;
+	if (parse_diag_u64(snap->raw, "faults=", &v)) snap->faults = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "hangs=", &v)) snap->hangs = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "timeouts=", &v)) snap->timeouts = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "oob_drops=", &v)) snap->oob_drops = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "corrupt_frames=", &v)) snap->corrupt_frames = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "smmu_tables=", &v)) snap->smmu_tables = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "smmu_l3_batches=", &v)) snap->smmu_l3_batches = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "smmu_tlb_syncs=", &v)) snap->smmu_tlb_syncs = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "smmu_tlb_fails=", &v)) snap->smmu_tlb_fails = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "dma_live=", &v)) snap->dma_live = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "rpmh_active=", &v)) snap->rpmh_active = (uint32_t)v;
+	if (parse_diag_u64(snap->raw, "mc0_kbps=", &v)) snap->mc0_kbps = (uint32_t)v;
+	(void)parse_diag_i32(snap->raw, "last_err=", &snap->last_err);
+	snap->valid = true;
+	return true;
+}
+
+static void
+print_iris_stats(const char *tag, struct iris_stats_snap *out_snap)
+{
+	struct iris_stats_snap snap;
+	if (read_iris_stats(&snap)) {
+		printf("  [%s] hw.nx789j_iris_stats: %s\n", tag, snap.raw);
+	}
+	if (out_snap != NULL) {
+		*out_snap = snap;
+	}
+}
+
 static void
 print_iris_diag(const char *tag, struct iris_diag_snap *out_snap)
 {
@@ -812,6 +880,28 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 		printf("FAIL [vt %s]: VTCompressionSessionCreate err=%d\n", label, (int)st);
 		return 1;
 	}
+	int enc_hw_used = 0;
+	CFTypeRef enc_hw_val = NULL;
+	if (VTSessionCopyProperty(enc, CFSTR("UsingHardwareAcceleratedVideoEncoder"),
+	    kCFAllocatorDefault, &enc_hw_val) == noErr && enc_hw_val != NULL) {
+		if (CFGetTypeID(enc_hw_val) == CFBooleanGetTypeID() &&
+		    CFBooleanGetValue((CFBooleanRef)enc_hw_val)) {
+			enc_hw_used = 1;
+		}
+		CFRelease(enc_hw_val);
+	}
+	CFTypeRef enc_id_val = NULL;
+	if (enc_hw_used == 0 &&
+	    VTSessionCopyProperty(enc, CFSTR("EncoderID"), kCFAllocatorDefault, &enc_id_val) == noErr &&
+	    enc_id_val != NULL) {
+		char eid_tmp[96] = "";
+		if (CFGetTypeID(enc_id_val) == CFStringGetTypeID() &&
+		    CFStringGetCString((CFStringRef)enc_id_val, eid_tmp, sizeof(eid_tmp), kCFStringEncodingUTF8) &&
+		    strstr(eid_tmp, "iris") != NULL) {
+			enc_hw_used = 1;
+		}
+		CFRelease(enc_id_val);
+	}
 	/* SMPTE ST 2086 Display P3 D65 1000-nit mastering display (24B) + CTA 861.3 CLLI (4B) */
 	static const uint8_t k_mdcv_24[24] = {
 		0x33, 0xC2, 0x86, 0xC4, 0x1D, 0x4C, 0x0B, 0xB8,
@@ -1049,10 +1139,10 @@ run_vt_roundtrip(const char *label, CMVideoCodecType codec, uint32_t w, uint32_t
 	bool pass = (wait_st == noErr) && (dc.errors == 0) && (dc.dropped == 0) &&
 	    (dc.flat_frames == 0) && (dc.decoded == ec.count) && fmt_ok && hdr_ok &&
 	    (pts_err == 0) && (ec.dts_errors == 0) &&
-	    (use_software ? (hw_used != 1) : (hw_used == 1));
+	    (use_software ? (hw_used != 1) : (hw_used == 1 && enc_hw_used == 1));
 	double ms_per_frame = dc.decoded > 0 ? ((double)elapsed_us / (double)dc.decoded / 1000.0) : 0.0;
-	printf("%s [vt %s]: %zux%zu fmt=0x%08x hw=%d hdr_ok=%d pts_err=%u dts_err=%u id=%s in=%u out=%u err=%u drop=%u flat=%u avg=%.2f ms/f (%.1f fps) hash=%016" PRIx64 "\n",
-	    pass ? "PASS" : "FAIL", label, dc.last_w, dc.last_h, (unsigned)dc.last_fmt, hw_used,
+	printf("%s [vt %s]: %zux%zu fmt=0x%08x hw=%d enc_hw=%d hdr_ok=%d pts_err=%u dts_err=%u id=%s in=%u out=%u err=%u drop=%u flat=%u avg=%.2f ms/f (%.1f fps) hash=%016" PRIx64 "\n",
+	    pass ? "PASS" : "FAIL", label, dc.last_w, dc.last_h, (unsigned)dc.last_fmt, hw_used, enc_hw_used,
 	    hdr_ok ? 1 : 0, pts_err, ec.dts_errors, did_buf,
 	    ec.count, dc.decoded, dc.errors, dc.dropped, dc.flat_frames,
 	    ms_per_frame, ms_per_frame > 0.0 ? (1000.0 / ms_per_frame) : 0.0, dc.last_hash);
@@ -1156,7 +1246,9 @@ main(int argc, char **argv)
 
 	printf("=== SM8750 Iris VPU v3.5 System-Wide Hardware Video Decoder Verification ===\n");
 	struct iris_diag_snap diag_before, diag_after;
+	struct iris_stats_snap stats_after;
 	print_iris_diag("before", &diag_before);
+	print_iris_stats("before", NULL);
 
 	int fd = open("/dev/redwood-iris", O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
@@ -1232,6 +1324,7 @@ main(int argc, char **argv)
 	}
 
 	print_iris_diag("after", &diag_after);
+	print_iris_stats("after", &stats_after);
 	if (diag_after.valid &&
 	    (diag_after.active != 0u || diag_after.rpmh_active != 0u ||
 	     diag_after.dma_live != 0u || (diag_after.has_mc0_kbps && diag_after.mc0_kbps != 0u) ||
@@ -1239,6 +1332,15 @@ main(int argc, char **argv)
 		printf("FAIL [post-diag]: active=%u rpmh_active=%u dma_live=%u mc0_kbps=%u last_err=%d\n",
 		    diag_after.active, diag_after.rpmh_active, diag_after.dma_live,
 		    diag_after.mc0_kbps, diag_after.last_err);
+		fails++;
+	}
+	if (stats_after.valid &&
+	    (stats_after.faults != 0u || stats_after.hangs != 0u ||
+	     stats_after.timeouts != 0u || stats_after.oob_drops != 0u ||
+	     stats_after.smmu_tlb_fails != 0u)) {
+		printf("FAIL [post-stats]: faults=%u hangs=%u timeouts=%u oob_drops=%u smmu_tlb_fails=%u\n",
+		    stats_after.faults, stats_after.hangs, stats_after.timeouts,
+		    stats_after.oob_drops, stats_after.smmu_tlb_fails);
 		fails++;
 	}
 	printf("=== RESULT: %s (fails=%d) ===\n", fails == 0 ? "ALL_PASS" : "FAILED", fails);

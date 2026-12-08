@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 SCHEMA_VERSION = "nx789j.iris.video_e2e.v1"
 DEVICE_SAFE_PATH = "/redwood/bin:/var/jb/usr/sbin:/var/jb/usr/bin:/usr/sbin:/sbin:/usr/bin:/bin"
-READONLY_SYSCTL_ALLOWLIST = frozenset({"hw.nx789j_iris_diag"})
+READONLY_SYSCTL_ALLOWLIST = frozenset({"hw.nx789j_iris_diag", "hw.nx789j_iris_stats"})
 LIVE_PORT_RE = re.compile(
     r"^(?:COM\d{1,3}|/dev/(?:tty(?:USB|ACM|S)\d+|(?:tty|cu)\.[A-Za-z0-9._-]+))$",
     re.I,
@@ -37,6 +37,7 @@ HOT_STATUS_RE = re.compile(r"^status\s*=\s*(-?\d+)\s*:\s*(.*)$")
 
 DIAG_KV_RE = re.compile(r"\b([a-zA-Z0-9_]+)=(-?\d+)\b")
 DIAG_LINE_RE = re.compile(r"(?:\[(before|after)\]\s*)?hw\.nx789j_iris_diag:\s*(.+)$")
+STATS_LINE_RE = re.compile(r"(?:\[(before|after)\]\s*)?hw\.nx789j_iris_stats:\s*(.+)$")
 GET_INFO_RE = re.compile(
     r"GET_INFO:\s*abi=(\d+)\s+flags=0x([0-9a-fA-F]+)\s+codecs=0x([0-9a-fA-F]+)\s+max=(\d+)x(\d+)\s+fw=(\d+)\s*B"
 )
@@ -55,6 +56,9 @@ RECLAIM_RE = re.compile(
 )
 POST_DIAG_RE = re.compile(
     r"^(PASS|FAIL)\s+\[post-diag\]:\s*(.*)$"
+)
+POST_STATS_RE = re.compile(
+    r"^(PASS|FAIL)\s+\[post-stats\]:\s*(.*)$"
 )
 RESULT_RE = re.compile(r"===\s*RESULT:\s*(ALL_PASS|FAILED)\s*\(fails=(\d+)\)\s*===")
 
@@ -105,6 +109,48 @@ def parse_diag_snapshot(raw: str) -> Dict[str, Any]:
     }
 
 
+def parse_stats_snapshot(raw: str) -> Dict[str, Any]:
+    kv = parse_kv_ints(raw)
+    required = (
+        "fw", "hw", "active", "enc_frames", "dec_frames",
+        "faults", "hangs", "timeouts", "oob_drops", "smmu_tlb_fails",
+        "dma_live", "rpmh_active", "last_err",
+    )
+    present = all(k in kv for k in required)
+    return {
+        "valid": present,
+        "raw": raw.strip(),
+        "fw": kv.get("fw", -1),
+        "hw": kv.get("hw", -1),
+        "active": kv.get("active", -1),
+        "enc_sess": kv.get("enc_sess", 0),
+        "dec_sess": kv.get("dec_sess", 0),
+        "p010_sess": kv.get("p010_sess", 0),
+        "enc_frames": kv.get("enc_frames", 0),
+        "dec_frames": kv.get("dec_frames", 0),
+        "p010_enc": kv.get("p010_enc", 0),
+        "p010_dec": kv.get("p010_dec", 0),
+        "faults": kv.get("faults", -1),
+        "hangs": kv.get("hangs", -1),
+        "timeouts": kv.get("timeouts", -1),
+        "oob_drops": kv.get("oob_drops", -1),
+        "corrupt_frames": kv.get("corrupt_frames", 0),
+        "smmu_tables": kv.get("smmu_tables", 0),
+        "smmu_l3_batches": kv.get("smmu_l3_batches", 0),
+        "smmu_pages_mapped": kv.get("smmu_pages_mapped", 0),
+        "smmu_tlb_syncs": kv.get("smmu_tlb_syncs", 0),
+        "smmu_tlb_fails": kv.get("smmu_tlb_fails", -1),
+        "dma_live": kv.get("dma_live", -1),
+        "rpmh_active": kv.get("rpmh_active", -1),
+        "mc0_kbps": kv.get("mc0_kbps", 0),
+        "has_mc0_kbps": "mc0_kbps" in kv,
+        "cmdq_bp": kv.get("cmdq_bp", 0),
+        "msgq_drops": kv.get("msgq_drops", 0),
+        "reaped": kv.get("reaped", 0),
+        "last_err": kv.get("last_err", -1),
+    }
+
+
 def parse_com6_faults(com6_text: str) -> List[str]:
     hits: List[str] = []
     if not com6_text:
@@ -124,12 +170,16 @@ def parse_run_log(text: str, com6_text: str = "") -> Dict[str, Any]:
     diag_before: Optional[Dict[str, Any]] = None
     diag_after: Optional[Dict[str, Any]] = None
     diag_all: List[Dict[str, Any]] = []
+    stats_before: Optional[Dict[str, Any]] = None
+    stats_after: Optional[Dict[str, Any]] = None
+    stats_all: List[Dict[str, Any]] = []
     get_info: Optional[Dict[str, Any]] = None
     autoload: Optional[Dict[str, Any]] = None
     ioctl_cases: List[Dict[str, Any]] = []
     vt_cases: List[Dict[str, Any]] = []
     reclaim_cases: List[Dict[str, Any]] = []
     post_diag_line: Optional[Dict[str, Any]] = None
+    post_stats_line: Optional[Dict[str, Any]] = None
     summary_result: Optional[Dict[str, Any]] = None
 
     for raw_line in text.splitlines():
@@ -158,7 +208,29 @@ def parse_run_log(text: str, com6_text: str = "") -> Dict[str, Any]:
                 diag_after = snap
             continue
 
+        sm = STATS_LINE_RE.search(line)
+        if sm:
+            tag = (sm.group(1) or "").lower()
+            snap = parse_stats_snapshot(sm.group(2))
+            stats_all.append(snap)
+            if tag == "before" or (tag == "" and stats_before is None):
+                stats_before = snap
+            elif tag == "after":
+                stats_after = snap
+            else:
+                stats_after = snap
+            continue
+
         # Also support raw standalone `fw=1 hw=1 ...` lines (e.g. direct sysctl output)
+        if line.startswith("fw=") and "faults=" in line and "smmu_tlb_fails=" in line:
+            snap = parse_stats_snapshot(line)
+            stats_all.append(snap)
+            if stats_before is None:
+                stats_before = snap
+            else:
+                stats_after = snap
+            continue
+
         if line.startswith("fw=") and "dma_live=" in line and "rpmh_active=" in line:
             snap = parse_diag_snapshot(line)
             diag_all.append(snap)
@@ -267,6 +339,15 @@ def parse_run_log(text: str, com6_text: str = "") -> Dict[str, Any]:
             }
             continue
 
+        psm = POST_STATS_RE.match(line)
+        if psm:
+            post_stats_line = {
+                "status": psm.group(1),
+                "kv": parse_kv_ints(psm.group(2)),
+                "raw": psm.group(2),
+            }
+            continue
+
         resm = RESULT_RE.search(line)
         if resm:
             summary_result = {
@@ -276,17 +357,22 @@ def parse_run_log(text: str, com6_text: str = "") -> Dict[str, Any]:
 
     if diag_after is None and diag_before is not None and len(diag_all) == 1:
         diag_after = diag_before
+    if stats_after is None and stats_before is not None and len(stats_all) == 1:
+        stats_after = stats_before
 
     com6_faults = parse_com6_faults(com6_text)
     return {
         "diag_before": diag_before,
         "diag_after": diag_after,
+        "stats_before": stats_before,
+        "stats_after": stats_after,
         "get_info": get_info,
         "autoload": autoload,
         "ioctl_cases": ioctl_cases,
         "vt_cases": vt_cases,
         "reclaim_cases": reclaim_cases,
         "post_diag_line": post_diag_line,
+        "post_stats_line": post_stats_line,
         "summary_result": summary_result,
         "com6_faults": com6_faults,
     }
@@ -300,6 +386,7 @@ def evaluate_parsed(
     require_hdr: bool = False,
     require_p010_4k: bool = False,
     require_reclaim: bool = False,
+    require_stats: bool = False,
     allow_idle_only: bool = False,
 ) -> Dict[str, Any]:
     checks: List[Dict[str, Any]] = []
@@ -312,37 +399,55 @@ def evaluate_parsed(
 
     db = parsed["diag_before"]
     da = parsed["diag_after"]
+    sb = parsed.get("stats_before")
+    sa = parsed.get("stats_after")
+    eff_after = da if (da is not None and da["valid"]) else sa
+    eff_before = db if (db is not None and db["valid"]) else sb
 
-    # 1. Kernel diag presence & firmware present
-    if da is not None and da["valid"]:
-        add_check("iris_fw_present", da["fw"] == 1, f"fw={da['fw']} hw={da['hw']}")
+    # 1. Kernel diag/stats presence & firmware present
+    if eff_after is not None and eff_after["valid"]:
+        add_check("iris_fw_present", eff_after["fw"] == 1, f"fw={eff_after['fw']} hw={eff_after['hw']}")
     else:
-        add_check("iris_fw_present", False, "hw.nx789j_iris_diag missing or unparseable")
+        add_check("iris_fw_present", False, "hw.nx789j_iris_diag / hw.nx789j_iris_stats missing or unparseable")
 
     # 2. Idle resource reclaim (active=0, rpmh_active=0, dma_live=0, mc0_kbps=0, last_err=0)
-    if da is not None and da["valid"]:
-        mc0_idle_ok = (not da["has_mc0_kbps"]) or (da["mc0_kbps"] == 0)
-        idle_ok = (da["active"] == 0 and da["rpmh_active"] == 0 and da["dma_live"] == 0 and
-                   da["last_err"] == 0 and mc0_idle_ok)
+    if eff_after is not None and eff_after["valid"]:
+        mc0_idle_ok = (not eff_after["has_mc0_kbps"]) or (eff_after["mc0_kbps"] == 0)
+        idle_ok = (eff_after["active"] == 0 and eff_after["rpmh_active"] == 0 and eff_after["dma_live"] == 0 and
+                   eff_after["last_err"] == 0 and mc0_idle_ok)
         add_check(
             "idle_resource_clean",
             idle_ok,
-            f"active={da['active']} rpmh_active={da['rpmh_active']} dma_live={da['dma_live']} mc0_kbps={da['mc0_kbps']} last_err={da['last_err']}",
+            f"active={eff_after['active']} rpmh_active={eff_after['rpmh_active']} dma_live={eff_after['dma_live']} mc0_kbps={eff_after['mc0_kbps']} last_err={eff_after['last_err']}",
         )
-        add_check("dma_live_zero", da["dma_live"] == 0, f"dma_live={da['dma_live']}")
-        add_check("rpmh_active_zero", da["rpmh_active"] == 0 and mc0_idle_ok,
-                  f"rpmh_active={da['rpmh_active']} mc0_kbps={da['mc0_kbps']}")
+        add_check("dma_live_zero", eff_after["dma_live"] == 0, f"dma_live={eff_after['dma_live']}")
+        add_check("rpmh_active_zero", eff_after["rpmh_active"] == 0 and mc0_idle_ok,
+                  f"rpmh_active={eff_after['rpmh_active']} mc0_kbps={eff_after['mc0_kbps']}")
     else:
         add_check("idle_resource_clean", False, "missing post-run diag")
         add_check("dma_live_zero", False, "missing post-run diag")
         add_check("rpmh_active_zero", False, "missing post-run diag")
 
+    # 2b. Wave 21 hw.nx789j_iris_stats zero-faults / zero-hangs / zero-timeouts / zero-OOB / zero-TLB-fail gate
+    if sa is not None and sa["valid"]:
+        stats_zero_faults = (
+            sa["faults"] == 0 and sa["hangs"] == 0 and sa["timeouts"] == 0 and
+            sa["oob_drops"] == 0 and sa["smmu_tlb_fails"] == 0
+        )
+        add_check(
+            "iris_stats_zero_faults",
+            stats_zero_faults,
+            f"faults={sa['faults']} hangs={sa['hangs']} timeouts={sa['timeouts']} oob_drops={sa['oob_drops']} smmu_tlb_fails={sa['smmu_tlb_fails']} corrupt={sa['corrupt_frames']}",
+        )
+    elif require_stats:
+        add_check("iris_stats_zero_faults", False, "hw.nx789j_iris_stats missing or unparseable")
+
     # 3. Frame counter delta when both before/after snapshots exist and codec tests ran
     enc_delta = 0
     dec_delta = 0
-    if db is not None and da is not None and db["valid"] and da["valid"]:
-        enc_delta = da["enc_frames"] - db["enc_frames"]
-        dec_delta = da["dec_frames"] - db["dec_frames"]
+    if eff_before is not None and eff_after is not None and eff_before["valid"] and eff_after["valid"]:
+        enc_delta = eff_after["enc_frames"] - eff_before["enc_frames"]
+        dec_delta = eff_after["dec_frames"] - eff_before["dec_frames"]
         if parsed["ioctl_cases"] or parsed["vt_cases"]:
             add_check(
                 "hw_frame_counters_advanced",
@@ -426,9 +531,11 @@ def evaluate_parsed(
     elif require_reclaim:
         add_check("abnormal_exit_reclaim", False, "reclaim check missing")
 
-    # 8. Post-diag explicit failure line & RESULT footer
+    # 8. Post-diag / post-stats explicit failure line & RESULT footer
     if parsed["post_diag_line"] is not None:
         add_check("post_diag_gate", parsed["post_diag_line"]["status"] == "PASS", parsed["post_diag_line"]["raw"])
+    if parsed.get("post_stats_line") is not None:
+        add_check("post_stats_gate", parsed["post_stats_line"]["status"] == "PASS", parsed["post_stats_line"]["raw"])
     if parsed["summary_result"] is not None:
         sr = parsed["summary_result"]
         add_check("device_tool_result", sr["verdict"] == "ALL_PASS" and sr["fails"] == 0,
@@ -451,6 +558,8 @@ def evaluate_parsed(
         "deltas": {"enc_frames": enc_delta, "dec_frames": dec_delta},
         "diag_before": db,
         "diag_after": da,
+        "stats_before": sb,
+        "stats_after": sa,
         "autoload": al,
         "ioctl_count": len(parsed["ioctl_cases"]),
         "vt_count": len(vt_cases),
@@ -889,6 +998,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--require-hdr", action="store_true", help="Require HDR10/HLG P010 coverage")
     ap.add_argument("--require-p010-4k", action="store_true", help="Require 4K 10-bit P010 HDR10/HLG coverage")
     ap.add_argument("--require-reclaim", action="store_true", help="Require abnormal-exit reclaim check")
+    ap.add_argument("--require-stats", action="store_true", help="Require hw.nx789j_iris_stats zero-fault telemetry")
     ap.add_argument("--json", nargs="?", const="-", metavar="PATH", help="Emit JSON summary to stdout or PATH")
     ap.add_argument("--report-md", metavar="PATH", help="Write pure-LF Markdown report")
     ap.add_argument("--report-html", metavar="PATH", help="Write static pure-LF HTML report (no JS/external URLs)")
@@ -918,6 +1028,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     require_hdr=args.require_hdr,
                     require_p010_4k=args.require_p010_4k,
                     require_reclaim=args.require_reclaim,
+                    require_stats=args.require_stats,
                 )
             )
         all_ok = bool(runs) and all(r["passed"] for r in runs)
@@ -948,6 +1059,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 port=port_arg,
                 hot_py=args.hot_py,
             )
+            if rc == 0 and args.require_stats:
+                rc_s, out_s = run_com7_readonly_sysctl(
+                    "hw.nx789j_iris_stats",
+                    retries=args.com7_retries,
+                    port=port_arg,
+                    hot_py=args.hot_py,
+                )
+                if rc_s == 0:
+                    out = out + out_s
+                else:
+                    rc = rc_s
         parsed = parse_run_log(out, com6_text=com6_text)
         ev = evaluate_parsed(
             parsed,
@@ -956,6 +1078,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             require_hdr=args.require_hdr or args.run_selftest,
             require_p010_4k=args.require_p010_4k,
             require_reclaim=args.require_reclaim or (args.run_selftest and not args.require_p010_4k),
+            require_stats=args.require_stats,
             allow_idle_only=not args.run_selftest,
         )
         if rc != 0:
@@ -989,6 +1112,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             require_hdr=args.require_hdr,
             require_p010_4k=args.require_p010_4k,
             require_reclaim=args.require_reclaim,
+            require_stats=args.require_stats,
             allow_idle_only=not (args.require_vt or args.require_hdr or args.require_p010_4k or args.require_reclaim),
         )
         report = {

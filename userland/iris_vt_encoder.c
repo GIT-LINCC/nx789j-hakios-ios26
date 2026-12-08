@@ -988,11 +988,21 @@ iris_enc_ensure_hw_open_locked(struct iris_vt_encoder *enc)
 
 	int rc = iris_enc_sys_ioctl(enc->fd, IRIS_IOC_OPEN_SESSION, &sp);
 	if (rc != 0 || sp.session_id == 0) {
+		int open_err = rc != 0 ? errno : 0;
 		iris_enc_log("iris_vt_enc[%d]: OPEN_SESSION failed rc=%d errno=%d %s %ux%u@%u br=%u 10b=%u cs=%u\n",
-		    getpid(), rc, errno,
+		    getpid(), rc, open_err,
 		    enc->iris_codec == IRIS_CODEC_HEVC ? "hevc" : "h264",
 		    enc->width, enc->height, fps, bitrate, enc->is_10bit ? 1u : 0u, eff_cs);
 		iris_enc_close_hw_locked(enc);
+		if (open_err == EBUSY || open_err == EAGAIN) {
+			return kVTVideoEncoderNotAvailableNowErr;
+		}
+		if (open_err == ENOMEM) {
+			return memFullErr;
+		}
+		if (open_err == EOPNOTSUPP) {
+			return kVTCouldNotFindVideoEncoderErr;
+		}
 		return kVTVideoEncoderMalfunctionErr;
 	}
 
@@ -1717,14 +1727,92 @@ iris_vt_enc_copy_property(CFTypeRef obj, CFStringRef key, CFAllocatorRef allocat
 
 /* ---- VTVideoEncoderClass callbacks ---------------------------------------------------------- */
 
+#ifndef IRIS_VT_HOST_TEST
+static CFStringRef g_iris_enc_spec_enable_hw_key = NULL;
+static CFStringRef g_iris_enc_spec_encoder_id_key = NULL;
+static CFStringRef g_iris_enc_spec_tiled_key = NULL;
+static pthread_once_t g_iris_enc_spec_keys_once = PTHREAD_ONCE_INIT;
+
+static void
+iris_enc_init_spec_keys(void)
+{
+	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox",
+	    RTLD_LAZY | RTLD_NOLOAD);
+	if (vt != NULL) {
+		CFStringRef *k_en = (CFStringRef *)dlsym(vt,
+		    "kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder");
+		if (k_en != NULL && *k_en != NULL) {
+			g_iris_enc_spec_enable_hw_key = *k_en;
+		}
+		CFStringRef *k_id = (CFStringRef *)dlsym(vt,
+		    "kVTVideoEncoderSpecification_EncoderID");
+		if (k_id != NULL && *k_id != NULL) {
+			g_iris_enc_spec_encoder_id_key = *k_id;
+		}
+		CFStringRef *k_tiled = (CFStringRef *)dlsym(vt,
+		    "kVTVideoEncoderSpecification_TiledCompression");
+		if (k_tiled != NULL && *k_tiled != NULL) {
+			g_iris_enc_spec_tiled_key = *k_tiled;
+		}
+	}
+}
+#endif
+
+static bool
+iris_enc_spec_allows_hw(CFDictionaryRef spec, uint32_t iris_codec)
+{
+	if (spec == NULL) {
+		return true;
+	}
+#ifndef IRIS_VT_HOST_TEST
+	(void)pthread_once(&g_iris_enc_spec_keys_once, iris_enc_init_spec_keys);
+	CFStringRef k_enable_hw = g_iris_enc_spec_enable_hw_key != NULL ?
+	    g_iris_enc_spec_enable_hw_key : CFSTR("EnableHardwareAcceleratedVideoEncoder");
+	CFStringRef k_encoder_id = g_iris_enc_spec_encoder_id_key != NULL ?
+	    g_iris_enc_spec_encoder_id_key : CFSTR("EncoderID");
+	CFStringRef k_tiled = g_iris_enc_spec_tiled_key != NULL ?
+	    g_iris_enc_spec_tiled_key : CFSTR("TiledCompression");
+#else
+	CFStringRef k_enable_hw = CFSTR("EnableHardwareAcceleratedVideoEncoder");
+	CFStringRef k_encoder_id = CFSTR("EncoderID");
+	CFStringRef k_tiled = CFSTR("TiledCompression");
+#endif
+
+	CFTypeRef en_hw = CFDictionaryGetValue(spec, k_enable_hw);
+	if (en_hw != NULL && CFGetTypeID(en_hw) == CFBooleanGetTypeID() &&
+	    !CFBooleanGetValue((CFBooleanRef)en_hw)) {
+		return false;
+	}
+
+	CFTypeRef tiled = CFDictionaryGetValue(spec, k_tiled);
+	if (tiled != NULL && CFGetTypeID(tiled) == CFBooleanGetTypeID() &&
+	    CFBooleanGetValue((CFBooleanRef)tiled)) {
+		/* Route HEIC grid-tile still compression cleanly to VCPHEVC. */
+		return false;
+	}
+
+	CFTypeRef req_id = CFDictionaryGetValue(spec, k_encoder_id);
+	if (req_id != NULL && CFGetTypeID(req_id) == CFStringGetTypeID()) {
+		CFStringRef self_id = (iris_codec == IRIS_CODEC_HEVC) ?
+		    CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc") :
+		    CFSTR("com.redwood.videotoolbox.videoencoder.iris.avc");
+		if (!CFEqual(req_id, self_id)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static OSStatus
 iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
     CMVideoDimensions dimensions, CFDictionaryRef encoder_specification)
 {
-	(void)encoder_specification;
 	struct iris_vt_encoder *enc = (struct iris_vt_encoder *)CMBaseObjectGetDerivedStorage(encoder);
 	if (enc == NULL || session == NULL) {
 		return paramErr;
+	}
+	if (!iris_enc_spec_allows_hw(encoder_specification, enc->iris_codec)) {
+		return kVTCouldNotFindVideoEncoderErr;
 	}
 	if (!iris_enc_dims_supported(dimensions.width, dimensions.height)) {
 		/* Let VideoToolbox fall back to VCPHEVC for 4032x3024 HEIC stills etc. */
@@ -2342,6 +2430,26 @@ iris_encoder_create_instance(CMVideoCodecType codec_type, CFAllocatorRef allocat
 	return noErr;
 }
 
+static inline bool
+iris_enc_bootarg_has_token(const char *args, const char *tok)
+{
+	if (args == NULL || tok == NULL || tok[0] == '\0') {
+		return false;
+	}
+	size_t tlen = strlen(tok);
+	const char *p = args;
+	while ((p = strstr(p, tok)) != NULL) {
+		bool left_ok = (p == args || p[-1] == ' ' || p[-1] == '\t');
+		char rc = p[tlen];
+		bool right_ok = (rc == '\0' || rc == ' ' || rc == '\t' || rc == '\n' || rc == '\r');
+		if (left_ok && right_ok) {
+			return true;
+		}
+		p += tlen;
+	}
+	return false;
+}
+
 static bool
 iris_enc_boot_arg_disabled(void)
 {
@@ -2350,11 +2458,13 @@ iris_enc_boot_arg_disabled(void)
 		return true;
 	}
 #ifndef IRIS_VT_HOST_TEST
-	char args[512];
+	char args[1024];
 	size_t len = sizeof(args) - 1u;
-	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && len < sizeof(args)) {
-		args[len] = '\0';
-		if (strstr(args, "iris_enc=0") != NULL) {
+	memset(args, 0, sizeof(args));
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && len > 0) {
+		args[len < sizeof(args) ? len : sizeof(args) - 1u] = '\0';
+		if (iris_enc_bootarg_has_token(args, "iris_enc=0") ||
+		    iris_enc_bootarg_has_token(args, "iris_hw=0")) {
 			return true;
 		}
 	}
@@ -2366,7 +2476,8 @@ static void
 iris_register_encoders_once(void)
 {
 	if (iris_enc_boot_arg_disabled()) {
-		iris_enc_log("iris_vt_enc[%d]: disabled by REDWOOD_IRIS_ENC=0 / iris_enc=0\n", getpid());
+		iris_enc_log("iris_vt_enc[%d]: disabled by REDWOOD_IRIS_ENC=0 / iris_enc=0 / iris_hw=0\n",
+		    getpid());
 		return;
 	}
 	int fd = iris_enc_sys_open("/dev/redwood-iris", O_RDWR | O_CLOEXEC);
@@ -2389,14 +2500,24 @@ iris_register_encoders_once(void)
 
 	CFStringRef *k_id = NULL;
 	CFStringRef *k_name = NULL;
+	CFStringRef *k_disp = NULL;
+	CFStringRef *k_cname = NULL;
 	CFStringRef *k_list_hw = NULL;
 	CFStringRef *k_hw = NULL;
 	CFStringRef *k_pv = NULL;
 	CFStringRef *k_sbx = NULL;
 	CFStringRef *k_rating = NULL;
 	CFStringRef *k_qrating = NULL;
+	CFStringRef *k_list_perf = NULL;
+	CFStringRef *k_list_qual = NULL;
+	CFStringRef *k_inst_lim = NULL;
+	CFStringRef *k_list_inst = NULL;
+	CFStringRef *k_list_reord = NULL;
+	CFStringRef *k_mpass = NULL;
+	CFStringRef *k_list_mpass = NULL;
+	CFStringRef *k_tiled = NULL;
 	CFStringRef *k_profs = NULL;
-#ifndef IRIS_VT_HOST_TEST
+#if !defined(IRIS_VT_HOST_TEST)
 	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox",
 	    RTLD_LAZY | RTLD_NOLOAD);
 	if (vt == NULL) {
@@ -2407,45 +2528,82 @@ iris_register_encoders_once(void)
 		iris_enc_log("iris_vt_enc[%d]: VideoToolbox dlopen failed\n", getpid());
 		return;
 	}
-	k_id = dlsym(vt, "kVTVideoEncoderList_EncoderID");
-	k_name = dlsym(vt, "kVTVideoEncoderList_EncoderName");
-	k_list_hw = dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated");
-	k_hw = dlsym(vt, "kVTVideoEncoder_IsHardwareAccelerated");
-	k_pv = dlsym(vt, "kVTVideoEncoder_IsParavirtualizationAware");
-	k_sbx = dlsym(vt, "kVTVideoEncoder_AllowSandboxedEncode");
-	k_rating = dlsym(vt, "kVTVideoEncoder_Rating");
-	k_qrating = dlsym(vt, "kVTVideoEncoder_QualityRating");
-	k_profs = dlsym(vt, "kVTVideoEncoderInfo_SupportedProfileArray");
+#define IRIS_ENC_RESOLVE_SYM(sym) ((CFStringRef *)dlsym(vt, (sym)))
+#elif defined(IRIS_VT_ENC_W21_HOST_TEST)
+#define IRIS_ENC_RESOLVE_SYM(sym) iris_enc_w21_dlsym(sym)
+#endif
+#if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_ENC_W21_HOST_TEST)
+	k_id = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoderList_EncoderID");
+	k_name = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoderList_EncoderName");
+	k_disp = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoderList_DisplayName");
+	k_cname = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoderList_CodecName");
+	k_list_hw = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoderList_IsHardwareAccelerated");
+	k_hw = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoder_IsHardwareAccelerated");
+	k_pv = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoder_IsParavirtualizationAware");
+	k_sbx = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoder_AllowSandboxedEncode");
+	k_rating = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoder_Rating");
+	k_qrating = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoder_QualityRating");
+	k_list_perf = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoderList_PerformanceRating");
+	k_list_qual = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoderList_QualityRating");
+	k_inst_lim = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoder_InstanceLimit");
+	k_list_inst = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoderList_InstanceLimit");
+	k_list_reord = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoderList_SupportsFrameReordering");
+	k_mpass = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoder_SupportsMultiPass");
+	k_list_mpass = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoderList_SupportsMultiPass");
+	k_tiled = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoder_SupportsTiledCompression");
+	k_profs = IRIS_ENC_RESOLVE_SYM("kVTVideoEncoderInfo_SupportedProfileArray");
+#undef IRIS_ENC_RESOLVE_SYM
 #endif
 
 	int32_t rating = 500;
 	int32_t qrating = 100;
+	int32_t inst_limit = 4;
 	int32_t hevc_main_profile = 1;
 	int32_t hevc_main10_profile = 2;
+	int32_t avc_base_profile = 66;
+	int32_t avc_main_profile = 77;
+	int32_t avc_high_profile = 100;
 	CFNumberRef cf_rating = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &rating);
 	CFNumberRef cf_qrating = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &qrating);
+	CFNumberRef cf_inst_limit = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &inst_limit);
 	CFNumberRef cf_hevc_prof = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &hevc_main_profile);
 	CFNumberRef cf_hevc_prof10 = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &hevc_main10_profile);
 	const void *hevc_prof_vals[2] = { cf_hevc_prof, cf_hevc_prof10 };
 	CFIndex hevc_prof_cnt = ((info.flags & IRIS_INFO_HEVC_MAIN10) != 0 && cf_hevc_prof10 != NULL) ? 2 : 1;
 	CFArrayRef cf_hevc_profs = cf_hevc_prof != NULL ?
 	    CFArrayCreate(kCFAllocatorDefault, hevc_prof_vals, hevc_prof_cnt, &kCFTypeArrayCallBacks) : NULL;
+	CFNumberRef cf_avc_b = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &avc_base_profile);
+	CFNumberRef cf_avc_m = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &avc_main_profile);
+	CFNumberRef cf_avc_h = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &avc_high_profile);
+	const void *avc_prof_vals[3] = { cf_avc_b, cf_avc_m, cf_avc_h };
+	CFArrayRef cf_avc_profs = (cf_avc_b != NULL && cf_avc_m != NULL && cf_avc_h != NULL) ?
+	    CFArrayCreate(kCFAllocatorDefault, avc_prof_vals, 3, &kCFTypeArrayCallBacks) : NULL;
 
 	OSStatus s_hevc = noErr, s_avc = noErr;
 	if ((info.codecs_mask & IRIS_CODEC_MASK_HEVC) != 0) {
-		CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 12,
+		CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 24,
 		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 		if (d != NULL) {
 			if (k_id && *k_id) CFDictionarySetValue(d, *k_id, CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc"));
 			CFDictionarySetValue(d, CFSTR("CMClassImplementationID"),
 			    CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc"));
 			if (k_name && *k_name) CFDictionarySetValue(d, *k_name, CFSTR("HEVC (Qualcomm Iris VPU 3.5)"));
+			if (k_disp && *k_disp) CFDictionarySetValue(d, *k_disp, CFSTR("HEVC (Qualcomm Iris VPU 3.5)"));
+			if (k_cname && *k_cname) CFDictionarySetValue(d, *k_cname, CFSTR("HEVC"));
 			if (k_list_hw && *k_list_hw) CFDictionarySetValue(d, *k_list_hw, kCFBooleanTrue);
 			if (k_hw && *k_hw) CFDictionarySetValue(d, *k_hw, kCFBooleanTrue);
 			if (k_pv && *k_pv) CFDictionarySetValue(d, *k_pv, kCFBooleanTrue);
 			if (k_sbx && *k_sbx) CFDictionarySetValue(d, *k_sbx, kCFBooleanTrue);
 			if (k_rating && *k_rating && cf_rating) CFDictionarySetValue(d, *k_rating, cf_rating);
 			if (k_qrating && *k_qrating && cf_qrating) CFDictionarySetValue(d, *k_qrating, cf_qrating);
+			if (k_list_perf && *k_list_perf && cf_rating) CFDictionarySetValue(d, *k_list_perf, cf_rating);
+			if (k_list_qual && *k_list_qual && cf_qrating) CFDictionarySetValue(d, *k_list_qual, cf_qrating);
+			if (k_inst_lim && *k_inst_lim && cf_inst_limit) CFDictionarySetValue(d, *k_inst_lim, cf_inst_limit);
+			if (k_list_inst && *k_list_inst && cf_inst_limit) CFDictionarySetValue(d, *k_list_inst, cf_inst_limit);
+			if (k_list_reord && *k_list_reord) CFDictionarySetValue(d, *k_list_reord, kCFBooleanFalse);
+			if (k_mpass && *k_mpass) CFDictionarySetValue(d, *k_mpass, kCFBooleanFalse);
+			if (k_list_mpass && *k_list_mpass) CFDictionarySetValue(d, *k_list_mpass, kCFBooleanFalse);
+			if (k_tiled && *k_tiled) CFDictionarySetValue(d, *k_tiled, kCFBooleanFalse);
 			if (k_profs && *k_profs && cf_hevc_profs) CFDictionarySetValue(d, *k_profs, cf_hevc_profs);
 			s_hevc = VTRegisterVideoEncoderWithInfo(kCMVideoCodecType_HEVC, d,
 			    iris_encoder_create_instance);
@@ -2453,27 +2611,43 @@ iris_register_encoders_once(void)
 		}
 	}
 	if ((info.codecs_mask & IRIS_CODEC_MASK_H264) != 0) {
-		CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 12,
+		CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 24,
 		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 		if (d != NULL) {
 			if (k_id && *k_id) CFDictionarySetValue(d, *k_id, CFSTR("com.redwood.videotoolbox.videoencoder.iris.avc"));
 			CFDictionarySetValue(d, CFSTR("CMClassImplementationID"),
 			    CFSTR("com.redwood.videotoolbox.videoencoder.iris.avc"));
 			if (k_name && *k_name) CFDictionarySetValue(d, *k_name, CFSTR("H.264 (Qualcomm Iris VPU 3.5)"));
+			if (k_disp && *k_disp) CFDictionarySetValue(d, *k_disp, CFSTR("H.264 (Qualcomm Iris VPU 3.5)"));
+			if (k_cname && *k_cname) CFDictionarySetValue(d, *k_cname, CFSTR("H.264"));
 			if (k_list_hw && *k_list_hw) CFDictionarySetValue(d, *k_list_hw, kCFBooleanTrue);
 			if (k_hw && *k_hw) CFDictionarySetValue(d, *k_hw, kCFBooleanTrue);
 			if (k_pv && *k_pv) CFDictionarySetValue(d, *k_pv, kCFBooleanTrue);
 			if (k_sbx && *k_sbx) CFDictionarySetValue(d, *k_sbx, kCFBooleanTrue);
 			if (k_rating && *k_rating && cf_rating) CFDictionarySetValue(d, *k_rating, cf_rating);
 			if (k_qrating && *k_qrating && cf_qrating) CFDictionarySetValue(d, *k_qrating, cf_qrating);
+			if (k_list_perf && *k_list_perf && cf_rating) CFDictionarySetValue(d, *k_list_perf, cf_rating);
+			if (k_list_qual && *k_list_qual && cf_qrating) CFDictionarySetValue(d, *k_list_qual, cf_qrating);
+			if (k_inst_lim && *k_inst_lim && cf_inst_limit) CFDictionarySetValue(d, *k_inst_lim, cf_inst_limit);
+			if (k_list_inst && *k_list_inst && cf_inst_limit) CFDictionarySetValue(d, *k_list_inst, cf_inst_limit);
+			if (k_list_reord && *k_list_reord) CFDictionarySetValue(d, *k_list_reord, kCFBooleanFalse);
+			if (k_mpass && *k_mpass) CFDictionarySetValue(d, *k_mpass, kCFBooleanFalse);
+			if (k_list_mpass && *k_list_mpass) CFDictionarySetValue(d, *k_list_mpass, kCFBooleanFalse);
+			if (k_tiled && *k_tiled) CFDictionarySetValue(d, *k_tiled, kCFBooleanFalse);
+			if (k_profs && *k_profs && cf_avc_profs) CFDictionarySetValue(d, *k_profs, cf_avc_profs);
 			s_avc = VTRegisterVideoEncoderWithInfo(kCMVideoCodecType_H264, d,
 			    iris_encoder_create_instance);
 			CFRelease(d);
 		}
 	}
+	if (cf_avc_profs) CFRelease(cf_avc_profs);
+	if (cf_avc_h) CFRelease(cf_avc_h);
+	if (cf_avc_m) CFRelease(cf_avc_m);
+	if (cf_avc_b) CFRelease(cf_avc_b);
 	if (cf_hevc_profs) CFRelease(cf_hevc_profs);
 	if (cf_hevc_prof10) CFRelease(cf_hevc_prof10);
 	if (cf_hevc_prof) CFRelease(cf_hevc_prof);
+	if (cf_inst_limit) CFRelease(cf_inst_limit);
 	if (cf_qrating) CFRelease(cf_qrating);
 	if (cf_rating) CFRelease(cf_rating);
 #ifdef IRIS_VT_HOST_TEST
@@ -2481,7 +2655,7 @@ iris_register_encoders_once(void)
 #else
 	const char *pname = getprogname();
 #endif
-	iris_enc_log("iris_vt_enc[%s:%d]: registered SM8750 Iris VPU v3.5 HW encoders (hvc1=%d avc1=%d main10=%u rating=500 fw=%uB)\n",
+	iris_enc_log("iris_vt_enc[%s:%d]: registered SM8750 Iris VPU v3.5 HW encoders (hvc1=%d avc1=%d main10=%u rating=500 perf=500 lim=4 fw=%uB)\n",
 	    (pname != NULL && pname[0] != '\0') ? pname : "?", getpid(),
 	    (int)s_hevc, (int)s_avc, (info.flags & IRIS_INFO_HEVC_MAIN10) != 0 ? 1u : 0u, info.fw_size);
 }

@@ -776,6 +776,9 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 			uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
 			req->encode_us = dt > UINT32_MAX ? UINT32_MAX : (uint32_t)dt;
 			g_iris.enc_frames_total++;
+			if (s->is_10bit) {
+				g_iris.p010_enc_frames_total++;
+			}
 			g_iris.enc_us_total += dt;
 			if (req->encode_us > g_iris.enc_us_max) {
 				g_iris.enc_us_max = req->encode_us;
@@ -813,6 +816,7 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 		req->flags = IRIS_ENC_OUT_NEED_MORE;
 		return 0;
 	}
+	g_iris.timeout_count++;
 	iris_say("enc timeout sid=%u sub=%u emit=%u qraw=%u drain=%u ack=%u last=%u\n",
 	    s->wire_session_id, s->enc_submitted, s->enc_emitted, iris_enc_queued_raw_count(s),
 	    s->draining, s->drain_ack, s->drain_last);

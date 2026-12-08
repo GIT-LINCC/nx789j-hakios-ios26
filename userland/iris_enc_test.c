@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <mach/mach_time.h>
 
@@ -814,6 +815,52 @@ run_gpu_isp_case(const char *label, uint32_t raw_w, uint32_t raw_h,
 	return fail;
 }
 
+static void
+print_iris_stats(const char *tag)
+{
+	char raw[512];
+	size_t sz = sizeof(raw) - 1u;
+	memset(raw, 0, sizeof(raw));
+	if (sysctlbyname("hw.nx789j_iris_stats", raw, &sz, NULL, 0) == 0) {
+		printf("  [%s] hw.nx789j_iris_stats: %s\n", tag, raw);
+	}
+}
+
+static int
+run_vt_spec_coexistence_check(void)
+{
+	/* Verify EnableHardwareAcceleratedVideoEncoder=false routes away from Iris to SW (VCPHEVC). */
+	const void *sw_k[1] = { CFSTR("EnableHardwareAcceleratedVideoEncoder") };
+	const void *sw_v[1] = { kCFBooleanFalse };
+	CFDictionaryRef sw_spec = CFDictionaryCreate(kCFAllocatorDefault, sw_k, sw_v, 1,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	VTCompressionSessionRef sw_sess = NULL;
+	OSStatus sw_st = VTCompressionSessionCreate(kCFAllocatorDefault, 1920, 1080,
+	    kCMVideoCodecType_HEVC, sw_spec, NULL, kCFAllocatorDefault, NULL, NULL, &sw_sess);
+	if (sw_spec != NULL) CFRelease(sw_spec);
+
+	bool sw_ok = true;
+	char sw_eid[96] = "<none>";
+	if (sw_st == noErr && sw_sess != NULL) {
+		CFStringRef cf_eid = NULL;
+		if (VTSessionCopyProperty(sw_sess, CFSTR("EncoderID"), kCFAllocatorDefault, &cf_eid) == noErr &&
+		    cf_eid != NULL) {
+			if (CFGetTypeID(cf_eid) == CFStringGetTypeID()) {
+				(void)CFStringGetCString(cf_eid, sw_eid, sizeof(sw_eid), kCFStringEncodingUTF8);
+			}
+			CFRelease(cf_eid);
+		}
+		if (strstr(sw_eid, "iris") != NULL) {
+			sw_ok = false;
+		}
+		VTCompressionSessionInvalidate(sw_sess);
+		CFRelease(sw_sess);
+	}
+	printf("%s [VT spec-coexist]: sw_opt_out_st=%d sw_eid=%s\n",
+	    sw_ok ? "PASS" : "FAIL", (int)sw_st, sw_eid);
+	return sw_ok ? 0 : 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -827,6 +874,7 @@ main(int argc, char **argv)
 	}
 
 	int failures = 0;
+	print_iris_stats("before");
 
 	if (do_ioctl) {
 		int fd = open("/dev/redwood-iris", O_RDWR);
@@ -879,6 +927,7 @@ main(int argc, char **argv)
 			}
 		}
 		if (!do_p010_only) {
+			failures += run_vt_spec_coexistence_check();
 			failures += run_vt_case("HEVC-1080p60",       kCMVideoCodecType_HEVC, 1920, 1080, 60,  18000000, 30);
 			failures += run_vt_case("HEVC-4K60",          kCMVideoCodecType_HEVC, 3840, 2160, 60,  48000000, 15);
 			failures += run_vt_case("HEVC-1080p240",      kCMVideoCodecType_HEVC, 1920, 1080, 240, 50000000, 24);
@@ -898,6 +947,7 @@ main(int argc, char **argv)
 		isp_gpu_shutdown();
 	}
 
+	print_iris_stats("after");
 	printf("=== iris_enc_test DONE: %s (failures=%d) ===\n",
 	    failures == 0 ? "ALL PASS" : "FAILED", failures);
 	return failures == 0 ? 0 : 1;
