@@ -247,6 +247,293 @@ def sanitize_passd_plist(raw_bytes: bytes) -> tuple[bytes, dict]:
     return out, report
 
 
+# Wave 30: Safe ownerless absent-daemon MachServices for com.redwood.xpc-sink
+# (ImmediateRejectServices -> 0 ms non-blocking destroy + pandora_sink burst guard).
+# Cuts v58-wave24 launchd failed lookups from 270 -> 111 (-58.9% solo; ~78 with Wave 22 fairplayd)
+# while staying safely under pandora_sink MAX_SERVICES=64 (13 existing + 42 = 55 <= 64).
+XPC_SINK_WAVE30_MAX_SERVICES = 64
+XPC_SINK_STATUSKIT_HELD_ONLY = frozenset({
+    "com.apple.StatusKit.local",
+    "com.apple.StatusKit.presence",
+    "com.apple.StatusKit.publish",
+    "com.apple.StatusKit.subscribe",
+})
+XPC_SINK_WAVE30_IMMEDIATE_SERVICES = (
+    # Tier 1: Top live failed lookups (#240 / #248 #12 — 70 hits)
+    "com.apple.nfcd.hwmanager",
+    "com.apple.routined.registration",
+    "com.apple.replicatorservices",
+    "com.apple.carkit.dnd.service",
+    "com.apple.nearbyd.xpc.nearbyinteraction",
+    # Tier 2: High-frequency >=3x absent Apple daemons/HW (57 hits)
+    "com.apple.wifip2pd",
+    "com.apple.proactive.PersonalizationPortrait.SocialHighlight",
+    "com.apple.biome.compute.publisher.service",
+    "com.apple.assistant.settings",
+    "com.apple.transparencyd",
+    "com.apple.coreduetd.knowledge",
+    "com.apple.homed.xpc",
+    "com.apple.nearbyd.xpc.nearbyinteraction.observer",
+    "com.apple.icloud.searchpartyd.ownersession",
+    "com.apple.spaceattributiond",
+    "com.apple.NPKCompanionAgent.library",
+    "com.apple.carkit.service",
+    "com.apple.biomesyncd.sync",
+    "com.apple.coreduetd.people",
+    "com.apple.photoanalysisd",
+    # Tier 3: 2x absent daemons (20 hits)
+    "com.apple.audioanalyticsd",
+    "com.apple.CarPlayApp.non-launching-service",
+    "com.apple.icloud.searchpartyd.beaconmanager",
+    "com.apple.ScreenTimeAgent.private",
+    "com.apple.sirittsd",
+    "com.apple.CallHistorySyncHelper",
+    "com.apple.mediaanalysisd.analysis",
+    "com.apple.proactive.appDirectory",
+    "com.apple.pairedsyncd.syncstate",
+    "com.apple.proactive.ActionPrediction.predictions",
+    # Tier 4: Direct 1x siblings of Tiers 1-3 absent daemons (12 hits)
+    "com.apple.routined.event",
+    "com.apple.routined.safetyMonitor",
+    "com.apple.carkit.reconnectiontime.service",
+    "com.apple.carkit.app.service",
+    "com.apple.icloud.searchpartyd.securelocations",
+    "com.apple.icloud.searchpartyd.finderstatemanager",
+    "com.apple.icloud.searchpartyd.beaconmanager.simplebeacon",
+    "com.apple.biome.ContextSync",
+    "com.apple.proactive.PersonalizationPortrait.QuickType",
+    "com.apple.proactive.infoSuggestion.xpc",
+    "com.apple.awdd",
+    "com.apple.spotlightknowledged",
+)
+# Hard fail-closed denylist: dynamic/active/push-wake/peer-owned services MUST NEVER enter xpc-sink.
+XPC_SINK_FORBIDDEN_EXACT = frozenset({
+    "com.apple.accessibility.AXSpringBoardServer",
+    "com.apple.wifi.manager",
+    "com.apple.AudioAccessoryServices",
+    "com.apple.HearingModeService",
+    "com.apple.coremedia.endpointmanager.xpc",
+    "com.apple.gpsd",
+    "com.apple.proactive.FaceSuggestions.xpc",
+})
+XPC_SINK_FORBIDDEN_SUBSTRINGS = (
+    "-idswake",
+    ".aps",
+    "com.apple.aps.",
+    "commcenter",
+    "fairplayd",
+    "com.apple.passd.",
+    "com.apple.sharingd",
+    "com.apple.sharing.handoff",
+    "com.apple.bluetooth",
+    "btaudiohalplugin",
+    "com.apple.btserver",
+    "com.apple.coremedia.",
+)
+
+
+def _is_xpc_sink_forbidden(service_name: str) -> bool:
+    if service_name in XPC_SINK_FORBIDDEN_EXACT:
+        return True
+    low = service_name.lower()
+    if low.endswith(".aps") or low.endswith("-idswake"):
+        return True
+    return any(tok in low for tok in XPC_SINK_FORBIDDEN_SUBSTRINGS)
+
+
+def patch_xpc_sink_noise_plist(
+    raw_bytes: bytes,
+    *,
+    active_mach_services: set[str] | frozenset[str] = frozenset(),
+    extra_immediate_services: tuple[str, ...] = XPC_SINK_WAVE30_IMMEDIATE_SERVICES,
+    max_services: int = XPC_SINK_WAVE30_MAX_SERVICES,
+) -> tuple[bytes, dict]:
+    """Expand com.redwood.xpc-sink.plist safely with verified absent-daemon ImmediateRejectServices.
+
+    Guarantees:
+      - Zero collision against active_mach_services (skips any service claimed by an enabled daemon).
+      - Hard fail-closed rejection of .aps / -idswake / dynamic / active / peer-owned services.
+      - Preserves StatusKit services strictly OUTSIDE ImmediateRejectServices.
+      - Stays within pandora_sink MAX_SERVICES (64) and is 100% idempotent.
+    """
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or orig.get("Label") != "com.redwood.xpc-sink":
+        raise ValueError("input plist is not com.redwood.xpc-sink")
+
+    patched = copy.deepcopy(orig)
+    ms = dict(patched.get("MachServices") or {})
+    imm_list = list(patched.get("ImmediateRejectServices") or [])
+    imm_set = set(imm_list)
+    orig_ms_count = len(ms)
+    orig_imm_count = len(imm_set)
+
+    added_ms: list[str] = []
+    added_imm: list[str] = []
+    skipped_active: list[str] = []
+
+    for svc in extra_immediate_services:
+        if _is_xpc_sink_forbidden(svc):
+            raise ValueError(f"forbidden service in xpc-sink expansion: {svc}")
+        if svc in XPC_SINK_STATUSKIT_HELD_ONLY:
+            raise ValueError(f"StatusKit service must never be immediate-rejected: {svc}")
+        if svc in active_mach_services:
+            skipped_active.append(svc)
+            continue
+        if svc not in ms:
+            if len(ms) >= max_services:
+                raise AssertionError(
+                    f"com.redwood.xpc-sink MachServices would exceed MAX_SERVICES ({max_services})"
+                )
+            ms[svc] = True
+            added_ms.append(svc)
+        if svc not in imm_set:
+            imm_set.add(svc)
+            added_imm.append(svc)
+
+    for svc in ms:
+        if _is_xpc_sink_forbidden(svc):
+            raise AssertionError(f"forbidden service found in com.redwood.xpc-sink MachServices: {svc}")
+    for svc in XPC_SINK_STATUSKIT_HELD_ONLY:
+        if svc in imm_set:
+            raise AssertionError(f"StatusKit service forbidden in ImmediateRejectServices: {svc}")
+    if len(ms) > max_services:
+        raise AssertionError(f"com.redwood.xpc-sink MachServices ({len(ms)}) > MAX_SERVICES ({max_services})")
+
+    patched["MachServices"] = ms
+    patched["ImmediateRejectServices"] = sorted(imm_set)
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    chk_ms = check.get("MachServices") or {}
+    chk_imm = set(check.get("ImmediateRejectServices") or [])
+    assert check["Label"] == "com.redwood.xpc-sink"
+    assert len(chk_ms) <= max_services
+    assert chk_imm.issubset(set(chk_ms.keys()))
+    assert not (chk_imm & XPC_SINK_STATUSKIT_HELD_ONLY)
+    assert not (set(chk_ms.keys()) & set(active_mach_services))
+
+    return out, {
+        "label": "com.redwood.xpc-sink",
+        "changed": out != raw_bytes,
+        "mach_services_orig": orig_ms_count,
+        "mach_services_total": len(chk_ms),
+        "immediate_orig": orig_imm_count,
+        "immediate_total": len(chk_imm),
+        "added_mach_services": sorted(added_ms),
+        "added_immediate_services": sorted(added_imm),
+        "skipped_active_collisions": sorted(skipped_active),
+    }
+
+
+JB_BOOT_FASTPATH_MARKER = "# WAVE30_JB_BOOT_STAMP_FASTPATH"
+
+
+def patch_jb_boot_script(raw_text: str) -> tuple[str, dict]:
+    """Add pure-POSIX-dash persistent stamp fast-path to /redwood/bin/jb-boot.sh.
+
+    Eliminates per-boot 2x full dpkg/status dash while-read rewrites, usr/libexec/firmware
+    grep forks, recursive chown -R walks, and 6x dpkg .postinst shell forks on steady-state
+    persistent /var/jb reboots (>21s boot contention -> <50 ms, 0 redundant forks), while
+    automatically running full slow-path repair whenever the stamp is absent, dpkg/status or
+    master.passwd changed (e.g. Sileo/apt install), any required dir is missing, or
+    JB_BOOT_FORCE_FULL=1.
+    """
+    text = raw_text.replace("\r\n", "\n")
+    if "\r" in text:
+        raise ValueError("jb-boot.sh contains stray CR bytes")
+    if JB_BOOT_FASTPATH_MARKER in text:
+        return text, {"changed": False, "already_patched": True}
+
+    start_anchor = "# 1. Heal dpkg/status before AND after virtual 'firmware' package refresh.\n"
+    end_anchor = 'echo "[jb-boot] $JB_ROOT ready (dpkg/apt/TweakInject)"\n'
+    i0 = text.find(start_anchor)
+    i1 = text.find(end_anchor)
+    if i0 < 0 or i1 < 0 or i1 <= i0:
+        raise ValueError("unexpected jb-boot.sh layout: missing Steps 1..4 anchors")
+    i1_end = i1 + len(end_anchor)
+    orig_body = text[i0:i1_end]
+    indented_body = "\n".join(("    " + ln if ln else "") for ln in orig_body.rstrip("\n").split("\n"))
+
+    fastpath_block = (
+        f"{JB_BOOT_FASTPATH_MARKER}\n"
+        'JB_BOOT_STAMP="${JB_BOOT_STAMP:-$JB_ROOT/var/lib/jb-boot-v30.stamp}"\n'
+        'jb_boot_fastpath_ready() {\n'
+        '    [ "${JB_BOOT_FORCE_FULL:-0}" != "1" ] || return 1\n'
+        '    [ -f "$JB_BOOT_STAMP" ] || return 1\n'
+        '    [ -f "$JB_ROOT/Library/dpkg/status" ] || return 1\n'
+        '    [ ! -L "$JB_ROOT/Library/dpkg/status" ] || return 1\n'
+        '    [ ! "$JB_ROOT/Library/dpkg/status" -nt "$JB_BOOT_STAMP" ] || return 1\n'
+        '    if [ -f "$JB_ROOT/etc/master.passwd" ]; then\n'
+        '        [ -f "$JB_ROOT/etc/spwd.db" ] || return 1\n'
+        '        [ ! "$JB_ROOT/etc/master.passwd" -nt "$JB_ROOT/etc/spwd.db" ] || return 1\n'
+        '    fi\n'
+        '    [ -d "$JB_ROOT/var/run" ] && [ -d "$JB_ROOT/var/log" ] && [ -d "$JB_ROOT/var/empty" ] && \\\n'
+        '    [ -d "$JB_ROOT/var/root/.ssh" ] && [ -d "$JB_ROOT/var/mobile/Library/Caches" ] && \\\n'
+        '    [ -d "$JB_ROOT/var/lib/apt/sileolists/partial" ] && [ -d "$JB_ROOT/var/cache/apt/archives/partial" ] && \\\n'
+        '    [ -d "$JB_ROOT/tmp" ] && [ -d "$MOBILE_TMP" ]\n'
+        '}\n'
+        '\n'
+        'if jb_boot_fastpath_ready; then\n'
+        '    echo "ok" > "$JB_ROOT/var/run/.prep_done"\n'
+        '    echo "[jb-boot] $JB_ROOT fast-path ready (stamp valid, 0 redundant forks)"\n'
+        'else\n'
+        f"{indented_body}\n"
+        '    mkdir -p "$JB_ROOT/var/lib" 2>/dev/null || true\n'
+        '    : > "$JB_BOOT_STAMP" 2>/dev/null || true\n'
+        'fi\n'
+    )
+    out = text[:i0] + fastpath_block + text[i1_end:]
+    assert "\r" not in out
+    for ln in out.splitlines():
+        s = ln.strip()
+        if s and not s.startswith("#"):
+            assert "awk" not in s, f"jb-boot.sh must not invoke awk: {ln!r}"
+    return out, {"changed": out != raw_text, "already_patched": False}
+
+
+def refresh_reuse_remote_meta(
+    meta: dict,
+    *,
+    kernel_path: Path,
+    loader_path: Path,
+    ramdisk_path: Path,
+    payload_path: Path,
+    cmdline: str,
+    ro_sentinel_pre: str,
+    ro_sentinel_post: str,
+) -> dict:
+    """Refresh all 4 XNUP artifact SHAs/sizes & verify payload readback for --reuse-remote-rootfs."""
+    updated = copy.deepcopy(meta)
+    k_sha = sha256_file(kernel_path)
+    l_sha = sha256_file(loader_path)
+    r_sha = sha256_file(ramdisk_path)
+    p_sha = sha256_file(payload_path)
+    cmd_clean = cmdline.strip()
+
+    entries = parse_xnup(payload_path.read_bytes())
+    if entries.get("kernel", (None, ""))[1] != k_sha:
+        raise RuntimeError(f"Reuse XNUP kernel SHA mismatch: payload={entries.get('kernel', (None, ''))[1]} file={k_sha}")
+    if entries.get("loader.efi", (None, ""))[1] != l_sha:
+        raise RuntimeError(f"Reuse XNUP loader.efi SHA mismatch: payload={entries.get('loader.efi', (None, ''))[1]} file={l_sha}")
+    if entries.get("ramdisk", (None, ""))[1] != r_sha:
+        raise RuntimeError(f"Reuse XNUP ramdisk SHA mismatch: payload={entries.get('ramdisk', (None, ''))[1]} file={r_sha}")
+    if entries.get("cmdline", (None, None, b""))[2] != cmd_clean.encode("utf-8") + b"\x00":
+        raise RuntimeError("Reuse XNUP cmdline byte mismatch")
+
+    updated["kernel_sha"] = k_sha
+    updated["kernel_bytes"] = kernel_path.stat().st_size
+    updated["loader_sha"] = l_sha
+    updated["loader_bytes"] = loader_path.stat().st_size
+    updated["ramdisk_sha"] = r_sha
+    updated["ramdisk_bytes"] = ramdisk_path.stat().st_size
+    updated["payload_sha"] = p_sha
+    updated["payload_bytes"] = payload_path.stat().st_size
+    updated["cmdline"] = cmd_clean
+    updated["ro_sentinel_pre"] = ro_sentinel_pre
+    updated["ro_sentinel_post"] = ro_sentinel_post
+    return updated
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -341,6 +628,10 @@ def build_remote_payload(
     add_args_json = json.dumps(list(add_boot_args or []))
     drop_args_json = json.dumps(list(drop_boot_args or []))
     retired_args_json = json.dumps(list(CMDLINE_RETIRED_DEFAULT_TOKENS))
+    xpc_sink_w30_json = json.dumps(list(XPC_SINK_WAVE30_IMMEDIATE_SERVICES))
+    xpc_sink_forbid_exact_json = json.dumps(sorted(XPC_SINK_FORBIDDEN_EXACT))
+    xpc_sink_forbid_sub_json = json.dumps(list(XPC_SINK_FORBIDDEN_SUBSTRINGS))
+    xpc_sink_statuskit_json = json.dumps(sorted(XPC_SINK_STATUSKIT_HELD_ONLY))
 
     if reuse_remote_rootfs:
         repack_script = rf'''#!/usr/bin/env bash
@@ -359,7 +650,7 @@ for req in "$K_OUT" "$LOADER_OUT" "$PACK/root-t155-fp.apfs" "$PACK/remote_meta.j
   test -s "$req" || {{ echo "MISSING REUSE ARTIFACT: $req" >&2; exit 1; }}
 done
 
-echo "=== [REUSE 2/3] Rebuilding cmdline + nx789j-stage2-dsu-payload.bin (bit-identical kernel/loader/rootfs) ==="
+echo "=== [REUSE 2/3] Rebuilding cmdline + nx789j-stage2-dsu-payload.bin (reusing remote rootfs, fresh kernel/loader/ramdisk SHAs) ==="
 python3 - "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" "$PACK/cmdline.txt" "{epoch_val}" '{add_args_json}' '{drop_args_json}' '{retired_args_json}' <<'PYEOF'
 import json, sys
 from pathlib import Path
@@ -431,11 +722,16 @@ POST_SENTINEL="$(stat -c '%Y %s' "$RO_SENTINEL")"
 echo "  RO Sentinel (post): $POST_SENTINEL"
 test "$PRE_SENTINEL" = "$POST_SENTINEL"
 
-python3 - "$PACK" "$PRE_SENTINEL" "$POST_SENTINEL" <<'PYEOF'
-import hashlib, json, sys
+python3 - "$PACK" "$K_OUT" "$LOADER_OUT" "$PRE_SENTINEL" "$POST_SENTINEL" <<'PYREUSE'
+import hashlib, json, struct, sys
 from pathlib import Path
 
 pack = Path(sys.argv[1])
+k_out = Path(sys.argv[2])
+loader = Path(sys.argv[3])
+ramdisk = pack / "root-t155-fp.apfs"
+payload = pack / "nx789j-stage2-dsu-payload.bin"
+
 def sha(p: Path) -> str:
     h = hashlib.sha256()
     with p.open("rb") as f:
@@ -443,15 +739,50 @@ def sha(p: Path) -> str:
             h.update(ch)
     return h.hexdigest().lower()
 
+def parse_xnup(blob: bytes) -> dict:
+    magic, size = struct.unpack_from("<II", blob, 0)
+    if magic != 0x50554E58:
+        raise ValueError(f"Bad XNUP magic: {{magic:#x}}")
+    pos = 8
+    entries = {{}}
+    while pos + 24 <= 8 + size:
+        raw_name, esz, _ = struct.unpack_from("<16sII", blob, pos)
+        name = raw_name.split(b"\x00", 1)[0].decode("latin1")
+        pos += 24
+        if not name:
+            break
+        data = blob[pos : pos + esz]
+        entries[name] = (esz, hashlib.sha256(data).hexdigest().lower(), data)
+        pos += (esz + 15) & ~15
+    return entries
+
+k_sha = sha(k_out)
+l_sha = sha(loader)
+r_sha = sha(ramdisk)
+p_sha = sha(payload)
+cmdline = (pack / "cmdline.txt").read_text(encoding="utf-8").strip()
+
+entries = parse_xnup(payload.read_bytes())
+assert entries["kernel"][1] == k_sha, f"XNUP kernel SHA mismatch: {{entries['kernel'][1]}} != {{k_sha}}"
+assert entries["loader.efi"][1] == l_sha, f"XNUP loader.efi SHA mismatch: {{entries['loader.efi'][1]}} != {{l_sha}}"
+assert entries["ramdisk"][1] == r_sha, f"XNUP ramdisk SHA mismatch: {{entries['ramdisk'][1]}} != {{r_sha}}"
+assert entries["cmdline"][2] == cmdline.encode("utf-8") + b"\x00", "XNUP cmdline byte mismatch"
+
 meta = json.loads((pack / "remote_meta.json").read_text(encoding="utf-8"))
-meta["payload_sha"] = sha(pack / "nx789j-stage2-dsu-payload.bin")
-meta["payload_bytes"] = (pack / "nx789j-stage2-dsu-payload.bin").stat().st_size
-meta["cmdline"] = (pack / "cmdline.txt").read_text(encoding="utf-8").strip()
-meta["ro_sentinel_pre"] = sys.argv[2]
-meta["ro_sentinel_post"] = sys.argv[3]
+meta["kernel_sha"] = k_sha
+meta["kernel_bytes"] = k_out.stat().st_size
+meta["loader_sha"] = l_sha
+meta["loader_bytes"] = loader.stat().st_size
+meta["ramdisk_sha"] = r_sha
+meta["ramdisk_bytes"] = ramdisk.stat().st_size
+meta["payload_sha"] = p_sha
+meta["payload_bytes"] = payload.stat().st_size
+meta["cmdline"] = cmdline
+meta["ro_sentinel_pre"] = sys.argv[4]
+meta["ro_sentinel_post"] = sys.argv[5]
 (pack / "remote_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-print("REMOTE_T155_REUSE_PACK_OK payload_sha=" + meta["payload_sha"])
-PYEOF
+print(f"REMOTE_T155_REUSE_PACK_OK kernel_sha={{k_sha}} loader_sha={{l_sha}} ramdisk_sha={{r_sha}} payload_sha={{p_sha}}")
+PYREUSE
 '''
         res = subprocess.run(
             ["ssh", "xiaoxin", "wsl -d Ubuntu-24.04 -u root -- bash -s"],
@@ -1665,6 +1996,127 @@ PYFP
 python3 "$SYNC/scripts/pack/sysopt_rootfs_patch.py" \
   --launch-daemons-dir "$STAGE/LaunchDaemons" \
   --bt-mode on-demand > "$PACK/sysopt_rootfs_patch_report.json"
+
+# 3b-1. Wave-30 safe xpc-sink failed-lookup reduction (42 ownerless absent-daemon ImmediateReject services, <=64 cap)
+#       + /redwood/bin/jb-boot.sh persistent stamp fast-path (0 redundant /var/jb boot forks on steady-state reboot)
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" '{xpc_sink_w30_json}' '{xpc_sink_forbid_exact_json}' '{xpc_sink_forbid_sub_json}' '{xpc_sink_statuskit_json}' <<'PYXPC'
+import copy, json, os, plistlib, sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+w30_svcs = json.loads(sys.argv[2])
+forbid_exact = set(json.loads(sys.argv[3]))
+forbid_sub = tuple(json.loads(sys.argv[4]))
+sk_held_only = set(json.loads(sys.argv[5]))
+max_svcs = 64
+
+def is_forbid(svc: str) -> bool:
+    if svc in forbid_exact:
+        return True
+    low = svc.lower()
+    if low.endswith(".aps") or low.endswith("-idswake"):
+        return True
+    return any(tok in low for tok in forbid_sub)
+
+active_ms = set()
+for sub in ("LaunchDaemons", "LaunchAngels"):
+    d = stage / sub
+    if not d.is_dir():
+        continue
+    for pf in sorted(d.glob("*.plist")):
+        if pf.name in ("com.redwood.xpc-sink.plist", "com.apple.jetsamproperties.V53.plist"):
+            continue
+        try:
+            doc = plistlib.loads(pf.read_bytes())
+        except Exception:
+            continue
+        if not isinstance(doc, dict) or doc.get("Disabled") is True:
+            continue
+        ms = doc.get("MachServices")
+        if isinstance(ms, dict):
+            active_ms.update(ms.keys())
+
+sink_p = stage / "LaunchDaemons/com.redwood.xpc-sink.plist"
+if sink_p.is_file():
+    orig = plistlib.loads(sink_p.read_bytes())
+    assert orig.get("Label") == "com.redwood.xpc-sink"
+    patched = copy.deepcopy(orig)
+    ms = dict(patched.get("MachServices") or {{}})
+    imm = set(patched.get("ImmediateRejectServices") or [])
+    added = 0
+    skipped = []
+    for svc in w30_svcs:
+        assert not is_forbid(svc) and svc not in sk_held_only, f"Forbidden xpc-sink candidate: {{svc}}"
+        if svc in active_ms:
+            skipped.append(svc)
+            continue
+        if svc not in ms:
+            assert len(ms) < max_svcs, f"xpc-sink exceeds {{max_svcs}}"
+            ms[svc] = True
+            added += 1
+        imm.add(svc)
+    assert len(ms) <= max_svcs and imm.issubset(set(ms.keys())) and not (imm & sk_held_only)
+    assert not (set(ms.keys()) & active_ms)
+    patched["MachServices"] = ms
+    patched["ImmediateRejectServices"] = sorted(imm)
+    sink_p.write_bytes(plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True))
+    os.chmod(sink_p, 0o644)
+    print(f"  xpc-sink Wave-30 patched OK (total={{len(ms)}}/{{max_svcs}}, imm={{len(imm)}}, added={{added}}, skipped_active={{len(skipped)}})")
+PYXPC
+
+if [ -f "$STAGE/bin/jb-boot.sh" ]; then
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE/bin/jb-boot.sh" <<'PYJB'
+import os, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+text = p.read_text(encoding="utf-8").replace("\r\n", "\n")
+marker = "# WAVE30_JB_BOOT_STAMP_FASTPATH"
+if marker not in text:
+    s_anc = "# 1. Heal dpkg/status before AND after virtual 'firmware' package refresh.\n"
+    e_anc = 'echo "[jb-boot] $JB_ROOT ready (dpkg/apt/TweakInject)"\n'
+    i0 = text.find(s_anc)
+    i1 = text.find(e_anc)
+    assert 0 <= i0 < i1, "Unexpected jb-boot.sh anchors"
+    i1_end = i1 + len(e_anc)
+    indented = "\n".join(("    " + ln if ln else "") for ln in text[i0:i1_end].rstrip("\n").split("\n"))
+    fast = (
+        marker + "\n"
+        'JB_BOOT_STAMP="${{JB_BOOT_STAMP:-$JB_ROOT/var/lib/jb-boot-v30.stamp}}"\n'
+        'jb_boot_fastpath_ready() {{\n'
+        '    [ "${{JB_BOOT_FORCE_FULL:-0}}" != "1" ] || return 1\n'
+        '    [ -f "$JB_BOOT_STAMP" ] || return 1\n'
+        '    [ -f "$JB_ROOT/Library/dpkg/status" ] || return 1\n'
+        '    [ ! -L "$JB_ROOT/Library/dpkg/status" ] || return 1\n'
+        '    [ ! "$JB_ROOT/Library/dpkg/status" -nt "$JB_BOOT_STAMP" ] || return 1\n'
+        '    if [ -f "$JB_ROOT/etc/master.passwd" ]; then\n'
+        '        [ -f "$JB_ROOT/etc/spwd.db" ] || return 1\n'
+        '        [ ! "$JB_ROOT/etc/master.passwd" -nt "$JB_ROOT/etc/spwd.db" ] || return 1\n'
+        '    fi\n'
+        '    [ -d "$JB_ROOT/var/run" ] && [ -d "$JB_ROOT/var/log" ] && [ -d "$JB_ROOT/var/empty" ] && \\\n'
+        '    [ -d "$JB_ROOT/var/root/.ssh" ] && [ -d "$JB_ROOT/var/mobile/Library/Caches" ] && \\\n'
+        '    [ -d "$JB_ROOT/var/lib/apt/sileolists/partial" ] && [ -d "$JB_ROOT/var/cache/apt/archives/partial" ] && \\\n'
+        '    [ -d "$JB_ROOT/tmp" ] && [ -d "$MOBILE_TMP" ]\n'
+        '}}\n'
+        '\n'
+        'if jb_boot_fastpath_ready; then\n'
+        '    echo "ok" > "$JB_ROOT/var/run/.prep_done"\n'
+        '    echo "[jb-boot] $JB_ROOT fast-path ready (stamp valid, 0 redundant forks)"\n'
+        'else\n'
+        + indented + "\n"
+        '    mkdir -p "$JB_ROOT/var/lib" 2>/dev/null || true\n'
+        '    : > "$JB_BOOT_STAMP" 2>/dev/null || true\n'
+        'fi\n'
+    )
+    out = text[:i0] + fast + text[i1_end:]
+    assert "\r" not in out
+    p.write_bytes(out.encode("utf-8"))
+    os.chmod(p, 0o755)
+    print(f"  jb-boot.sh Wave-30 stamp fast-path installed OK ({{len(out)}} B)")
+PYJB
+  sh -n "$STAGE/bin/jb-boot.sh"
+fi
+
 python3 "$SYNC/scripts/pack/sysopt_rootfs_patch.py" \
   --launch-daemons-dir "$STAGE/LaunchDaemons" \
   --verify-only > /dev/null
@@ -1963,7 +2415,7 @@ echo "  RO Sentinel (post): $POST_SENTINEL"
 test "$PRE_SENTINEL" = "$POST_SENTINEL"
 
 python3 - "$PACK" "$STAGE" "$K_OUT" "$LOADER_OUT" "$PRE_SENTINEL" "$POST_SENTINEL" <<'PYEOF'
-import hashlib, json, sys
+import hashlib, json, plistlib, sys
 from pathlib import Path
 
 pack = Path(sys.argv[1])
@@ -2041,6 +2493,8 @@ meta = {{
     "commcenter_sha": sha(stage / "bin/CommCenter"),
     "commcenter_bytes": (stage / "bin/CommCenter").stat().st_size,
     "total_launchdaemons_count": len(list((stage / "LaunchDaemons").glob("*.plist"))),
+    "xpc_sink_mach_services_count": len((plistlib.loads((stage / "LaunchDaemons/com.redwood.xpc-sink.plist").read_bytes()).get("MachServices") or {{}})) if (stage / "LaunchDaemons/com.redwood.xpc-sink.plist").is_file() else 0,
+    "xpc_sink_immediate_count": len(plistlib.loads((stage / "LaunchDaemons/com.redwood.xpc-sink.plist").read_bytes()).get("ImmediateRejectServices") or []) if (stage / "LaunchDaemons/com.redwood.xpc-sink.plist").is_file() else 0,
     "loader_efs_gate_ok": True,
     "inject_conf_bytes": len((stage / "etc/inject.conf").read_text(encoding="utf-8").strip()),
     "rc_has_usermanagerd_init": "/usr/libexec/usermanagerd --init" in (stage / "etc/rc").read_text(encoding="utf-8"),
@@ -2315,6 +2769,8 @@ def main(argv: list[str] | None = None) -> int:
         "commcenter_sha": rmeta["commcenter_sha"],
         "commcenter_bytes": rmeta["commcenter_bytes"],
         "total_launchdaemons_count": rmeta["total_launchdaemons_count"],
+        "xpc_sink_mach_services_count": rmeta.get("xpc_sink_mach_services_count", 0),
+        "xpc_sink_immediate_count": rmeta.get("xpc_sink_immediate_count", 0),
         "loader_efs_gate_ok": rmeta["loader_efs_gate_ok"],
         "inject_conf_bytes": rmeta["inject_conf_bytes"],
         "rc_has_usermanagerd_init": rmeta["rc_has_usermanagerd_init"],

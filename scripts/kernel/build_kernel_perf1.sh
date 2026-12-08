@@ -156,6 +156,7 @@ HOST_SUITES=(
   scripts/kernel/test_store26_host.py
   scripts/kernel/test_ne26_host.py
   scripts/kernel/test_dualboot_hotd_pull_sync_ufs_host.py
+  scripts/kernel/test_dualboot_wave30_pack_xpc_jb_ufs_host.py
 )
 
 copy_missing_tree() {
@@ -1350,7 +1351,8 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
        [ "$suite" = "test_af_t153_host.py" ] || \
        [ "$suite" = "test_cam_spectra_exec_host.py" ] || \
        [ "$suite" = "test_cam_m2_dynamic_cdm_host.py" ] || \
-       [ "$suite" = "test_dualboot_hotd_pull_sync_ufs_host.py" ]; then
+       [ "$suite" = "test_dualboot_hotd_pull_sync_ufs_host.py" ] || \
+       [ "$suite" = "test_dualboot_wave30_pack_xpc_jb_ufs_host.py" ]; then
       suite_args=("$SYNC")
     fi
     if ! env -u HOST_CC -u CC OUT_DIR="$SPECTRA_EXEC_WORK" PATH="$HOST_TEST_PATH" python3 "$SYNC/$suite_rel" "${suite_args[@]}"; then
