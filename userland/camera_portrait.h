@@ -142,6 +142,12 @@ uint32_t camera_portrait_get_sensor_switch_count(void);
 void camera_portrait_set_threads(uint32_t max_threads);
 uint32_t camera_portrait_get_threads(void);
 
+/* Wave 17: Configurable lock-free burst scratch memory budget ceiling (default 64 MiB). */
+#define CAM_PORTRAIT_DEFAULT_MEM_BUDGET_BYTES (64ULL * 1024ULL * 1024ULL)
+
+void     camera_portrait_set_mem_budget(uint64_t max_bytes);
+uint64_t camera_portrait_get_mem_budget(void);
+
 /* Diagnostic stats & memory telemetry helpers (thread-safe). */
 void camera_portrait_get_stats(struct camera_portrait_stats *out);
 void camera_portrait_reset_stats(void);

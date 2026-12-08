@@ -43,9 +43,10 @@ static pthread_mutex_t g_portrait_still_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct camera_portrait_stats g_stats;
 static _Atomic uint32_t g_portrait_threads_override = 0u; /* 0 = auto (4), 1..4 = explicit */
 
-/* Wave 15: Lock-free atomic scratch memory & Jetsam peak telemetry (TSan-clean). */
+/* Wave 15/17: Lock-free atomic scratch memory & Jetsam burst peak budget (TSan-clean). */
 static _Atomic uint64_t g_mem_live_bytes     = 0u;
 static _Atomic uint64_t g_mem_peak_bytes     = 0u;
+static _Atomic uint64_t g_mem_budget_bytes   = CAM_PORTRAIT_DEFAULT_MEM_BUDGET_BYTES;
 static _Atomic uint64_t g_mem_alloc_calls    = 0u;
 static _Atomic uint64_t g_mem_free_calls     = 0u;
 static _Atomic uint32_t g_mem_active_renders = 0u;
@@ -53,19 +54,53 @@ static _Atomic uint32_t g_mem_oom_fallbacks  = 0u;
 static _Atomic uint32_t g_portrait_active_sensor = 0xFFFFFFFFu;
 static _Atomic uint32_t g_portrait_sensor_switches = 0u;
 
+void
+camera_portrait_set_mem_budget(uint64_t max_bytes)
+{
+	uint64_t eff = (max_bytes > 0ULL) ? max_bytes : CAM_PORTRAIT_DEFAULT_MEM_BUDGET_BYTES;
+	atomic_store_explicit(&g_mem_budget_bytes, eff, memory_order_relaxed);
+}
+
+uint64_t
+camera_portrait_get_mem_budget(void)
+{
+	return atomic_load_explicit(&g_mem_budget_bytes, memory_order_relaxed);
+}
+
 static void *
 portrait_alloc_bytes(size_t bytes)
 {
 	if (bytes == 0u) {
 		return NULL;
 	}
+	uint64_t req = (uint64_t)bytes;
+	uint64_t budget = atomic_load_explicit(&g_mem_budget_bytes, memory_order_relaxed);
+	uint64_t prev = atomic_load_explicit(&g_mem_live_bytes, memory_order_relaxed);
+	uint64_t cur = 0ULL;
+	for (;;) {
+		if (prev > UINT64_MAX - req || (budget > 0ULL && prev + req > budget)) {
+			atomic_fetch_add_explicit(&g_mem_oom_fallbacks, 1u, memory_order_relaxed);
+			return NULL;
+		}
+		cur = prev + req;
+		if (atomic_compare_exchange_weak_explicit(&g_mem_live_bytes, &prev, cur,
+		        memory_order_relaxed, memory_order_relaxed)) {
+			break;
+		}
+	}
 	void *p = malloc(bytes);
 	if (p == NULL) {
+		uint64_t rb = atomic_load_explicit(&g_mem_live_bytes, memory_order_relaxed);
+		while (rb > 0ULL) {
+			uint64_t nxt = (rb >= req) ? (rb - req) : 0ULL;
+			if (atomic_compare_exchange_weak_explicit(&g_mem_live_bytes, &rb, nxt,
+			        memory_order_relaxed, memory_order_relaxed)) {
+				break;
+			}
+		}
 		atomic_fetch_add_explicit(&g_mem_oom_fallbacks, 1u, memory_order_relaxed);
 		return NULL;
 	}
-	uint64_t cur = atomic_fetch_add_explicit(&g_mem_live_bytes, (uint64_t)bytes,
-	    memory_order_relaxed) + (uint64_t)bytes;
 	atomic_fetch_add_explicit(&g_mem_alloc_calls, 1u, memory_order_relaxed);
 	uint64_t prev_peak = atomic_load_explicit(&g_mem_peak_bytes, memory_order_relaxed);
 	while (cur > prev_peak &&

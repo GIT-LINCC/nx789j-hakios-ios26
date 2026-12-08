@@ -313,6 +313,46 @@ bool  cam_sensor_eval_linear_srgb(const float raw_rgb[3], const float wb[3],
 float cam_color_delta_e00_srgb(const float rgb_a[3], const float rgb_b[3]);
 
 /*
+ * Wave 17: 4-Sensor Display P3 / sRGB / BT.2020 / DNG Color Space Matrix Consistency &
+ * highlight-chromaticity-preserving evaluation (Stock Chromatix grounded, zero custom tone curves).
+ */
+enum cam_color_space {
+	CAM_CS_SRGB       = 0, /* sRGB / ITU-R BT.709 D65 */
+	CAM_CS_DISPLAY_P3 = 1, /* Apple Display P3 (P3_D65) wide-color HEIF/preview */
+	CAM_CS_BT2020_HLG = 2, /* ITU-R BT.2020 HLG 10-bit HDR */
+	CAM_CS_BT2020_PQ  = 3, /* ITU-R BT.2020 PQ HDR10 */
+};
+
+bool cam_sensor_stock_ccm_for_space(uint32_t sensor, float cct, int color_space, float out_ccm[9]);
+bool cam_color_convert_linear_gamut(const float in_rgb[3], int src_space, int dst_space,
+    float out_rgb[3]);
+bool cam_sensor_eval_linear_gamut_safe(const float raw_rgb[3], const float wb[3],
+    const float ccm_space[9], float out_rgb[3]);
+bool cam_color_eval_dng_cm_to_srgb(const double dng_cm[9], const float raw_rgb[3],
+    const float wb[3], float out_srgb[3]);
+
+/*
+ * Wave 17: Unified Burst Capture Memory Peak Guard (NX789J Jetsam < 368 MiB ceiling,
+ * default 96 MiB userland slice leaving > 270 MiB headroom for Stock cam3ad MFNR/UDC .so).
+ */
+#define CAM_BURST_JETSAM_CEILING_BYTES          (368ULL * 1024ULL * 1024ULL)
+#define CAM_BURST_DEFAULT_USERLAND_BUDGET_BYTES ( 96ULL * 1024ULL * 1024ULL)
+
+struct cam_burst_mem_guard {
+	uint64_t budget_bytes;
+	uint64_t live_bytes;
+	uint64_t peak_bytes;
+	uint32_t acquire_ok;
+	uint32_t budget_rejects;
+};
+
+void     cam_burst_mem_guard_init(struct cam_burst_mem_guard *g, uint64_t budget_bytes);
+bool     cam_burst_mem_guard_try_acquire(struct cam_burst_mem_guard *g, uint64_t bytes);
+void     cam_burst_mem_guard_release(struct cam_burst_mem_guard *g, uint64_t bytes);
+uint64_t cam_burst_mem_guard_total_resident(const struct cam_zsl_ring *zsl, size_t tnr_bytes,
+    uint64_t portrait_live_bytes, const struct cam_burst_mem_guard *g);
+
+/*
  * Wave 16: Per-sensor exposure-delay register pipeline tracker enforcing Stock sensormodule
  * group-launch latency (OV50E40/2x-ISZ/OV50D40/OV16A1Q = N+2, OV02F10 Macro = N+1) with atomic
  * flush on sensor switch and strict monotonic epoch rejection of stale echoes.
@@ -374,32 +414,45 @@ bool cam_warm_handoff_transfer_ex(const struct cam_warm_handoff_ex_in *in,
  * carries OTP-normalized + stale-CCT-guarded AWB/EV, invalidates incompatible cross-sensor CCM/LSC,
  * and smoothly interpolates same-sensor 1x <-> 2x ISZ CCM transitions.
  */
+/* Wave 17: First-3-frame post-switch smooth AE/AWB convergence & pre-delay anti-flash tracker. */
+struct cam_switch_converge {
+	uint32_t settle_frames_done;
+	uint32_t settle_target_frames;   /* default 3 */
+	uint32_t pre_delay_skips;        /* AE steps gated while exp_pipe has pending N+2/N+1 cmd */
+	float    last_ev_step_stops;
+	float    max_abs_ev_step_stops;
+	float    max_wb_step_pct;
+	bool     converged;
+};
+
 struct cam_multicam_sync {
-	uint32_t                  active_sensor;        /* 0..3 */
-	bool                      active_isz;           /* OV50E40 2x ISZ optical crop */
-	uint64_t                  switch_epoch;         /* monotonic counter bumped on every switch */
-	bool                      has_live;
-	uint64_t                  live_exp_ns;
-	float                     live_gain_x;
-	float                     live_wb[3];
-	float                     live_lux;
-	float                     live_cct;
-	float                     live_drc;
-	float                     live_ccm[9];
-	bool                      has_live_ccm;
-	struct cam_sensor_otp_cal sensor_otp[4];
-	float                     sensor_ccm[4][9];
-	bool                      sensor_ccm_valid[4];
+	uint32_t                   active_sensor;        /* 0..3 */
+	bool                       active_isz;           /* OV50E40 2x ISZ optical crop */
+	uint64_t                   switch_epoch;         /* monotonic counter bumped on every switch */
+	bool                       has_live;
+	uint64_t                   live_exp_ns;
+	float                      live_gain_x;
+	float                      live_wb[3];
+	float                      live_lux;
+	float                      live_cct;
+	float                      live_drc;
+	float                      live_ccm[9];
+	bool                       has_live_ccm;
+	struct cam_sensor_otp_cal  sensor_otp[4];
+	float                      sensor_ccm[4][9];
+	bool                       sensor_ccm_valid[4];
 	/* Smooth same-sensor (1x <-> 2x ISZ) CCM transition ramp */
-	uint32_t                  ccm_ramp_step;
-	uint32_t                  ccm_ramp_total;
-	float                     ccm_ramp_src[9];
-	float                     ccm_ramp_dst[9];
+	uint32_t                   ccm_ramp_step;
+	uint32_t                   ccm_ramp_total;
+	float                      ccm_ramp_src[9];
+	float                      ccm_ramp_dst[9];
 	/* Wave 16: Per-sensor N+2 / N+1 exposure-delay pipeline synced with switch_epoch */
-	struct cam_exp_delay_pipe exp_pipe;
+	struct cam_exp_delay_pipe  exp_pipe;
+	/* Wave 17: First-3-frame smooth anti-flash AE/AWB convergence tracker */
+	struct cam_switch_converge converge;
 	/* Diagnostics */
-	uint32_t                  switch_count;
-	uint32_t                  stale_meta_rejected;
+	uint32_t                   switch_count;
+	uint32_t                   stale_meta_rejected;
 };
 
 struct cam_multicam_switch_out {
@@ -429,6 +482,9 @@ bool cam_multicam_sync_update_live(struct cam_multicam_sync *ms, uint64_t epoch,
 bool cam_multicam_sync_switch(struct cam_multicam_sync *ms, uint32_t dst_sensor,
     bool dst_isz, struct cam_multicam_switch_out *out);
 bool cam_multicam_sync_step_ccm(struct cam_multicam_sync *ms, float out_ccm[9]);
+bool cam_multicam_converge_step(struct cam_multicam_sync *ms, uint64_t epoch, uint32_t sensor,
+    float measured_ev_err_stops, const float measured_wb[3], float measured_bright_frac,
+    float *out_ev_delta_stops, float out_wb[3], bool *out_ae_gated);
 
 /* ============================================================================
  * 4. DNG 1.4 / ProRAW Standard Encapsulation
@@ -472,6 +528,8 @@ struct cam_dng_verify_info {
 	uint32_t default_crop_size[2];
 	double   noise_profile[6];
 	char     unique_model[48];
+	double   color_matrix1[9];     /* Wave 17: decoded TIFF tag 50721 (StdA 2856K XYZ_D50->Cam) */
+	double   color_matrix2[9];     /* Wave 17: decoded TIFF tag 50722 (D65 6500K XYZ_D50->Cam) */
 };
 
 /* Extended DNG metadata for 2x ISZ optical crop & explicit even-aligned DefaultCrop. */
@@ -705,6 +763,8 @@ struct cam_video_hdr_eis_cfg {
 struct cam_video_hdr_eis_plan {
 	bool     is_p010;
 	bool     is_hdr_bt2020;       /* BT.2020 HLG or PQ 10-bit HDR */
+	bool     is_display_p3;       /* Wave 17: Apple Display P3 (P3_D65) wide-color output */
+	bool     require_p3_ccm;      /* Wave 17: requires sRGB->Display P3 linear gamut matrix */
 	bool     want_ois_movie;      /* DW9784 REDWOOD_CAM_OIS_MOVIE (0x8001) on Rear Wide */
 	bool     want_p010_eis;       /* native P010 EIS warp active */
 	bool     want_action_rs;      /* per-row rolling-shutter skew compensation active */

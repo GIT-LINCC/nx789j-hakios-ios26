@@ -701,14 +701,34 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 		double min_r = target / mean * floor_frac;
 		ratio = hi_r > min_r ? hi_r : min_r;
 	}
+	bool warm_ae = (isp->warm_ae_frames > 0u);
 	bool cold_ae = isp->ae_steps < 4u;
 	double r_min = cold_ae ? 0.16 : 0.25;
 	double r_max = cold_ae ? 4.5 : 4.0;
+	double warm_damp = 0.7;
+	if (warm_ae) {
+		/* Wave 17: First-3-frame smooth anti-flash AE convergence & high-contrast white-text guard */
+		if (bright > 0.0 && bright * ratio > 0.94 * white) {
+			double hi_safe = (0.94 * white) / bright;
+			if (hi_safe < ratio) {
+				ratio = hi_safe;
+			}
+		}
+		uint32_t wstep = (isp->warm_ae_frames >= 3u) ? 0u : (3u - isp->warm_ae_frames);
+		static const double k_warm_rmin[3] = { 0.68, 0.59, 0.52 }; /* -0.55 / -0.75 / -0.95 EV */
+		static const double k_warm_rmax[3] = { 1.46, 1.68, 1.93 }; /* +0.55 / +0.75 / +0.95 EV */
+		static const double k_warm_damp[3] = { 0.55, 0.62, 0.68 };
+		uint32_t wi = (wstep < 3u) ? wstep : 2u;
+		r_min = k_warm_rmin[wi];
+		r_max = k_warm_rmax[wi];
+		warm_damp = k_warm_damp[wi];
+		isp->warm_ae_frames--;
+	}
 	ratio = ratio < r_min ? r_min : ratio > r_max ? r_max : ratio;
 	if (ratio > 0.94 && ratio < 1.06) {
 		return false;
 	}
-	double damp = cold_ae ? 0.78 : ((ratio < 0.5 || ratio > 2.0) ? 0.82 : 0.7);
+	double damp = warm_ae ? warm_damp : (cold_ae ? 0.78 : ((ratio < 0.5 || ratio > 2.0) ? 0.82 : 0.7));
 	isp->ae_steps++;
 	double max_analog = (double)f->gain_max / (double)f->gain_unity;
 	/* In 30fps Photo/Video mode (max_frame_lines==0, hardware DW9784 OIS active), keep crisp <=33ms
@@ -937,11 +957,33 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 	b = (!isfinite(b) || b < 0.5f) ? 0.5f : (b > 4.0f ? 4.0f : b);
 	float prev_r = (isfinite(isp->wb[0]) && isp->wb[0] >= 0.25f && isp->wb[0] <= 8.0f) ? isp->wb[0] : r;
 	float prev_b = (isfinite(isp->wb[2]) && isp->wb[2] >= 0.25f && isp->wb[2] <= 8.0f) ? isp->wb[2] : b;
-	/* Fast cold-start AWB lock (immediate on frame 0, rapid settle frames 1..4, smooth afterwards) */
-	float alpha = (isp->awb_frames == 0u) ? 1.0f : (isp->awb_frames < 5u ? 0.55f : 0.12f);
-	isp->wb[0] = prev_r * (1.0f - alpha) + r * alpha;
-	isp->wb[1] = 1.0f;
-	isp->wb[2] = prev_b * (1.0f - alpha) + b * alpha;
+	if (isp->warm_awb_frames > 0u) {
+		/* Wave 17: Smooth log-space 3-frame AWB convergence after warm cross-sensor handoff
+		 * (preserves transferred OTP/Stock WB without frame-0 snap flash). */
+		uint32_t wstep = (isp->warm_awb_frames >= 3u) ? 0u : (3u - isp->warm_awb_frames);
+		static const float k_warm_alpha[3]   = { 0.28f, 0.36f, 0.44f };
+		static const float k_warm_max_log[3] = { 0.14f, 0.18f, 0.22f };
+		uint32_t wi = (wstep < 3u) ? wstep : 2u;
+		float dr = k_warm_alpha[wi] * logf(r / prev_r);
+		float db = k_warm_alpha[wi] * logf(b / prev_b);
+		float ml = k_warm_max_log[wi];
+		if (dr > ml) dr = ml;
+		else if (dr < -ml) dr = -ml;
+		if (db > ml) db = ml;
+		else if (db < -ml) db = -ml;
+		float nr = prev_r * expf(dr);
+		float nb = prev_b * expf(db);
+		isp->wb[0] = (nr < 0.40f) ? 0.40f : (nr > 6.00f ? 6.00f : nr);
+		isp->wb[1] = 1.0f;
+		isp->wb[2] = (nb < 0.40f) ? 0.40f : (nb > 6.00f ? 6.00f : nb);
+		isp->warm_awb_frames--;
+	} else {
+		/* Fast cold-start AWB lock (immediate on frame 0, rapid settle frames 1..4, smooth afterwards) */
+		float alpha = (isp->awb_frames == 0u) ? 1.0f : (isp->awb_frames < 5u ? 0.55f : 0.12f);
+		isp->wb[0] = prev_r * (1.0f - alpha) + r * alpha;
+		isp->wb[1] = 1.0f;
+		isp->wb[2] = prev_b * (1.0f - alpha) + b * alpha;
+	}
 	isp->awb_frames++;
 }
 
@@ -996,6 +1038,175 @@ isp_set_ccm(struct isp *isp, const float m[9])
 	for (int i = 0; i < 9; i++) {
 		isp->ccm[i / 3][i % 3] = m[i];
 	}
+}
+
+/* Exact CIE 1931 D65 linear sRGB -> Display P3 (P3_D65) gamut matrix (rows sum to 1.0000000) */
+static const float kSrgbToDisplayP3[3][3] = {
+	{ 0.8224620f, 0.1775380f, 0.0000000f },
+	{ 0.0331942f, 0.9668058f, 0.0000000f },
+	{ 0.0170826f, 0.0723974f, 0.9105200f },
+};
+
+/* ITU-R BT.2087 exact linear sRGB/Rec.709 -> Rec.2020 gamut matrix (rows sum to 1.0000000) */
+static const float kRec709To2020[3][3] = {
+	{ 0.6274039f, 0.3292830f, 0.0433131f },
+	{ 0.0690973f, 0.9195404f, 0.0113623f },
+	{ 0.0163914f, 0.0880133f, 0.8955953f },
+};
+
+void
+isp_set_output_gamut(struct isp *isp, enum isp_color_gamut gamut)
+{
+	if (isp == NULL) {
+		return;
+	}
+	if (gamut == ISP_GAMUT_DISPLAY_P3 || gamut == ISP_GAMUT_BT2020) {
+		isp->output_gamut = gamut;
+	} else {
+		isp->output_gamut = ISP_GAMUT_SRGB;
+	}
+}
+
+enum isp_color_gamut
+isp_get_output_gamut(const struct isp *isp)
+{
+	return (isp != NULL) ? isp->output_gamut : ISP_GAMUT_SRGB;
+}
+
+bool
+isp_compose_gamut_ccm(const float ccm_srgb[9], enum isp_color_gamut gamut, float out_ccm[9])
+{
+	if (ccm_srgb == NULL || out_ccm == NULL) {
+		return false;
+	}
+	for (int i = 0; i < 9; i++) {
+		if (!isfinite(ccm_srgb[i]) || fabsf(ccm_srgb[i]) > 16.0f) {
+			return false;
+		}
+	}
+	if (gamut == ISP_GAMUT_SRGB) {
+		memcpy(out_ccm, ccm_srgb, sizeof(float) * 9u);
+		return true;
+	}
+	const float (*gm)[3] = (gamut == ISP_GAMUT_DISPLAY_P3) ? kSrgbToDisplayP3 :
+	    (gamut == ISP_GAMUT_BT2020 ? kRec709To2020 : NULL);
+	if (gm == NULL) {
+		return false;
+	}
+	float tmp[9];
+	for (int r = 0; r < 3; r++) {
+		for (int c = 0; c < 3; c++) {
+			tmp[r * 3 + c] = gm[r][0] * ccm_srgb[0 * 3 + c] +
+			    gm[r][1] * ccm_srgb[1 * 3 + c] +
+			    gm[r][2] * ccm_srgb[2 * 3 + c];
+		}
+	}
+	memcpy(out_ccm, tmp, sizeof(tmp));
+	return true;
+}
+
+void
+isp_arm_warm_switch_converge(struct isp *isp, uint32_t ae_frames, uint32_t awb_frames)
+{
+	if (isp == NULL) {
+		return;
+	}
+	isp->warm_ae_frames  = (ae_frames > 6u) ? 6u : ae_frames;
+	isp->warm_awb_frames = (awb_frames > 6u) ? 6u : awb_frames;
+}
+
+bool
+isp_eval_white_text_fidelity_nv12(const uint8_t *y, size_t y_stride,
+    const uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height,
+    bool video_range, struct isp_white_text_metrics *out)
+{
+	if (y == NULL || uv == NULL || out == NULL || width < 4u || height < 4u ||
+	    width > 16384u || height > 16384u || (width & 1u) != 0u || (height & 1u) != 0u ||
+	    y_stride < (size_t)width || uv_stride < (size_t)width) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	const uint32_t ymin = video_range ? 16u : 0u;
+	const uint32_t ymax = video_range ? 235u : 255u;
+	const uint32_t clip_thr = ymax - 1u;
+	const uint32_t bright_thr = video_range ? 172u : 180u;
+
+	uint32_t hist[256];
+	memset(hist, 0, sizeof(hist));
+	uint32_t clipped = 0u;
+	uint32_t bright_n = 0u;
+	uint32_t max_cerr = 0u;
+
+	for (uint32_t r = 0u; r < height; r++) {
+		const uint8_t *yr = y + (size_t)r * y_stride;
+		for (uint32_t c = 0u; c < width; c++) {
+			uint8_t lv = yr[c];
+			hist[lv]++;
+			if (lv >= clip_thr) {
+				clipped++;
+			}
+			if (lv >= bright_thr) {
+				bright_n++;
+			}
+		}
+	}
+	/* Evaluate highlight chroma neutrality on interior bright 2x2 NV12 quads (1px margin
+	 * inside bright strokes avoids false-flagging 1px black-to-white Bayer demosaic edges). */
+	for (uint32_t r = 2u; r + 3u < height; r += 2u) {
+		const uint8_t *ym = y + (size_t)(r - 1u) * y_stride;
+		const uint8_t *y0 = y + (size_t)r * y_stride;
+		const uint8_t *y1 = y + (size_t)(r + 1u) * y_stride;
+		const uint8_t *yp = y + (size_t)(r + 2u) * y_stride;
+		const uint8_t *uvr = uv + (size_t)(r >> 1) * uv_stride;
+		for (uint32_t c = 2u; c + 3u < width; c += 2u) {
+			if (y0[c] >= bright_thr && y0[c + 1u] >= bright_thr &&
+			    y1[c] >= bright_thr && y1[c + 1u] >= bright_thr &&
+			    ym[c] >= bright_thr && ym[c + 1u] >= bright_thr &&
+			    yp[c] >= bright_thr && yp[c + 1u] >= bright_thr &&
+			    y0[c - 1u] >= bright_thr && y0[c + 2u] >= bright_thr &&
+			    y1[c - 1u] >= bright_thr && y1[c + 2u] >= bright_thr) {
+				int dcb = (int)uvr[c] - 128;
+				int dcr = (int)uvr[c + 1u] - 128;
+				uint32_t ecb = (uint32_t)(dcb < 0 ? -dcb : dcb);
+				uint32_t ecr = (uint32_t)(dcr < 0 ? -dcr : dcr);
+				if (ecb > max_cerr) max_cerr = ecb;
+				if (ecr > max_cerr) max_cerr = ecr;
+			}
+		}
+	}
+
+	uint64_t total = (uint64_t)width * (uint64_t)height;
+	uint64_t t10 = (total * 10ULL + 50ULL) / 100ULL;
+	uint64_t t98 = (total * 98ULL + 50ULL) / 100ULL;
+	if (t10 == 0ULL) t10 = 1ULL;
+	if (t98 == 0ULL) t98 = 1ULL;
+	uint64_t acc = 0ULL;
+	uint32_t p10 = ymin, p98 = ymin;
+	bool got10 = false, got98 = false;
+	for (uint32_t i = 0u; i < 256u; i++) {
+		acc += hist[i];
+		if (!got10 && acc >= t10) {
+			p10 = i;
+			got10 = true;
+		}
+		if (!got98 && acc >= t98) {
+			p98 = i;
+			got98 = true;
+			break;
+		}
+	}
+	float span = (float)(ymax - ymin);
+	float contrast = (p98 > p10 && span > 1.0f) ? ((float)(p98 - p10) / span) : 0.0f;
+	if (contrast > 1.0f) contrast = 1.0f;
+
+	out->dead_white_pct = (total > 0ULL) ? (100.0f * (float)clipped / (float)total) : 0.0f;
+	out->stroke_contrast = contrast;
+	out->p10_luma = (float)p10;
+	out->p98_luma = (float)p98;
+	out->max_hi_chroma_err = (float)max_cerr;
+	out->bright_pixels = bright_n;
+	out->clipped_pixels = clipped;
+	return true;
 }
 
 bool
@@ -1068,6 +1279,9 @@ isp_reset_cross_sensor_color_state(struct isp *isp, const float dst_wb[3],
 	isp->flash_on = false;
 	isp->flash_lit = false;
 	isp->led_sensitivity = 0.0f;
+	/* Wave 17: Arm 3-frame smooth anti-flash AE/AWB convergence when warm WB handoff was provided */
+	isp->warm_ae_frames  = (dst_wb != NULL) ? 3u : 0u;
+	isp->warm_awb_frames = (dst_wb != NULL) ? 3u : 0u;
 	return true;
 }
 
@@ -1081,13 +1295,33 @@ struct pipe {
 };
 
 static void
-pipe_init(const struct isp *isp, struct pipe *p, uint32_t black)
+pipe_init_srgb(const struct isp *isp, struct pipe *p, uint32_t black)
 {
 	p->identity = true;
 	for (int c = 0; c < 3; c++) {
 		for (int j = 0; j < 3; j++) {
 			p->m[c][j] = isp->ccm[c][j] * isp->wb[j] * isp->digital * (LUT_WHITE / (float)(black < WHITE ? WHITE - black : 1));
 			p->identity = p->identity && (c == j ? isp->ccm[c][j] == 1 : isp->ccm[c][j] == 0);
+		}
+	}
+}
+
+static void
+pipe_init(const struct isp *isp, struct pipe *p, uint32_t black)
+{
+	struct pipe base;
+	pipe_init_srgb(isp, &base, black);
+	if (isp->output_gamut == ISP_GAMUT_SRGB) {
+		*p = base;
+		return;
+	}
+	const float (*gm)[3] = (isp->output_gamut == ISP_GAMUT_DISPLAY_P3) ? kSrgbToDisplayP3 : kRec709To2020;
+	p->identity = false;
+	for (int r = 0; r < 3; r++) {
+		for (int c = 0; c < 3; c++) {
+			p->m[r][c] = gm[r][0] * base.m[0][c] +
+			    gm[r][1] * base.m[1][c] +
+			    gm[r][2] * base.m[2][c];
 		}
 	}
 }
@@ -7711,13 +7945,6 @@ isp_udc_depurple_run_tiled_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t
 
 /* ---- Phase V3 Pillar 1: True 10-bit P010 HDR10/HLG/BT.2020 ISP & P010 Downscaler -------------------- */
 
-/* ITU-R BT.2087 exact linear Rec.709 -> Rec.2020 gamut matrix (rows sum to 1.000000) */
-static const float kRec709To2020[3][3] = {
-	{ 0.627404f, 0.329283f, 0.043313f },
-	{ 0.069097f, 0.919540f, 0.011362f },
-	{ 0.016391f, 0.088013f, 0.895595f },
-};
-
 static void
 build_hdr10_oetf_lut(enum isp_hdr_mode mode, float drc, uint16_t lut[4096])
 {
@@ -7763,12 +7990,13 @@ build_hdr10_oetf_lut(enum isp_hdr_mode mode, float drc, uint16_t lut[4096])
 static void
 pipe_init_hdr(const struct isp *isp, struct pipe *p, uint32_t black, enum isp_hdr_mode mode)
 {
-	struct pipe base;
-	pipe_init(isp, &base, black);
 	if (mode == ISP_HDR_SDR_709) {
-		*p = base;
+		pipe_init(isp, p, black);
 		return;
 	}
+	/* Always compose BT.2020 directly from sRGB base CCM so Display P3 output_gamut never double-converts. */
+	struct pipe base;
+	pipe_init_srgb(isp, &base, black);
 	p->identity = false;
 	for (int r = 0; r < 3; r++) {
 		for (int c = 0; c < 3; c++) {

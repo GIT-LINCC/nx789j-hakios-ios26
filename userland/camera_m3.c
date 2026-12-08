@@ -514,8 +514,18 @@ cam_zsl_ring_push(struct cam_zsl_ring *ring, const struct cam_zsl_meta *meta,
 	bool strict_shrink = (other_res + sl->y_cap + sl->uv_cap > budget);
 
 	if (sl->y_cap < y_need) {
-		uint8_t *ny = (uint8_t *)realloc(sl->y, y_need);
-		if (ny == NULL) return false;
+		/* Wave 17: Release old dead buffer BEFORE allocating a larger frame to avoid
+		 * 2x transient realloc() RSS spike & dead-pixel memcpy under iOS Jetsam bursts. */
+		free(sl->y);
+		sl->y = NULL;
+		sl->y_cap = 0u;
+		sl->valid = false;
+		uint8_t *ny = (uint8_t *)malloc(y_need);
+		if (ny == NULL) {
+			cam_zsl_slot_release_bufs(sl, true);
+			ring->count = cam_zsl_ring_recount_valid(ring);
+			return false;
+		}
 		sl->y = ny;
 		sl->y_cap = y_need;
 	} else if ((sl->y_cap > CAM_ZSL_SHRINK_THRESHOLD && y_need * 2u <= sl->y_cap) ||
@@ -527,7 +537,11 @@ cam_zsl_ring_push(struct cam_zsl_ring *ring, const struct cam_zsl_meta *meta,
 		}
 	}
 	if (sl->uv_cap < uv_need) {
-		uint8_t *nuv = (uint8_t *)realloc(sl->uv, uv_need);
+		free(sl->uv);
+		sl->uv = NULL;
+		sl->uv_cap = 0u;
+		sl->valid = false;
+		uint8_t *nuv = (uint8_t *)malloc(uv_need);
 		if (nuv == NULL) {
 			/* Atomic rollback on UV OOM: never leave valid=true with stale meta & mismatched Y/UV */
 			cam_zsl_slot_release_bufs(sl, true);
@@ -1368,6 +1382,212 @@ cam_color_delta_e00_srgb(const float rgb_a[3], const float rgb_b[3])
 	return (float)sqrt(v);
 }
 
+/* Exact CIE 1931 D65 linear gamut conversion matrices (all rows sum to 1.0000000). */
+static const double k_m3_srgb_to_p3[9] = {
+	 0.8224620,  0.1775380,  0.0000000,
+	 0.0331942,  0.9668058,  0.0000000,
+	 0.0170826,  0.0723974,  0.9105200,
+};
+static const double k_m3_p3_to_srgb[9] = {
+	 1.2249402, -0.2249402,  0.0000000,
+	-0.0420570,  1.0420570,  0.0000000,
+	-0.0196376, -0.0786360,  1.0982736,
+};
+static const double k_m3_srgb_to_2020[9] = {
+	 0.6274039,  0.3292830,  0.0433131,
+	 0.0690973,  0.9195404,  0.0113623,
+	 0.0163914,  0.0880133,  0.8955953,
+};
+static const double k_m3_2020_to_srgb[9] = {
+	 1.6604910, -0.5876411, -0.0728499,
+	-0.1245505,  1.1328999, -0.0083494,
+	-0.0181508, -0.1005789,  1.1187297,
+};
+
+bool
+cam_sensor_stock_ccm_for_space(uint32_t sensor, float cct, int color_space, float out_ccm[9])
+{
+	if (out_ccm == NULL || color_space < CAM_CS_SRGB || color_space > CAM_CS_BT2020_PQ) {
+		return false;
+	}
+	float srgb_ccm[9];
+	if (!cam_sensor_stock_ccm_at_cct(sensor, cct, srgb_ccm)) {
+		return false;
+	}
+	if (color_space == CAM_CS_SRGB) {
+		memcpy(out_ccm, srgb_ccm, sizeof(srgb_ccm));
+		return true;
+	}
+	const double *gm = (color_space == CAM_CS_DISPLAY_P3) ? k_m3_srgb_to_p3 : k_m3_srgb_to_2020;
+	for (int r = 0; r < 3; r++) {
+		double row[3];
+		double rsum = 0.0;
+		for (int c = 0; c < 3; c++) {
+			double s = gm[r * 3 + 0] * (double)srgb_ccm[0 * 3 + c] +
+			    gm[r * 3 + 1] * (double)srgb_ccm[1 * 3 + c] +
+			    gm[r * 3 + 2] * (double)srgb_ccm[2 * 3 + c];
+			row[c] = s;
+			rsum += s;
+		}
+		if (fabs(rsum) > 0.25 && fabs(rsum - 1.0) > 1e-6) {
+			double inv = 1.0 / rsum;
+			row[0] *= inv;
+			row[1] *= inv;
+			row[2] *= inv;
+		}
+		out_ccm[r * 3 + 0] = (float)row[0];
+		out_ccm[r * 3 + 1] = (float)row[1];
+		out_ccm[r * 3 + 2] = (float)row[2];
+	}
+	return true;
+}
+
+bool
+cam_color_convert_linear_gamut(const float in_rgb[3], int src_space, int dst_space,
+    float out_rgb[3])
+{
+	if (in_rgb == NULL || out_rgb == NULL ||
+	    src_space < CAM_CS_SRGB || src_space > CAM_CS_BT2020_PQ ||
+	    dst_space < CAM_CS_SRGB || dst_space > CAM_CS_BT2020_PQ) {
+		return false;
+	}
+	for (int i = 0; i < 3; i++) {
+		if (!isfinite(in_rgb[i])) {
+			return false;
+		}
+	}
+	int src_g = (src_space >= CAM_CS_BT2020_HLG) ? 2 : src_space;
+	int dst_g = (dst_space >= CAM_CS_BT2020_HLG) ? 2 : dst_space;
+	if (src_g == dst_g) {
+		out_rgb[0] = in_rgb[0];
+		out_rgb[1] = in_rgb[1];
+		out_rgb[2] = in_rgb[2];
+		return true;
+	}
+	/* Step 1: src -> linear sRGB D65 hub */
+	double srgb[3] = { (double)in_rgb[0], (double)in_rgb[1], (double)in_rgb[2] };
+	if (src_g != 0) {
+		const double *m = (src_g == 1) ? k_m3_p3_to_srgb : k_m3_2020_to_srgb;
+		double t[3];
+		for (int r = 0; r < 3; r++) {
+			t[r] = m[r * 3 + 0] * srgb[0] + m[r * 3 + 1] * srgb[1] + m[r * 3 + 2] * srgb[2];
+		}
+		srgb[0] = t[0]; srgb[1] = t[1]; srgb[2] = t[2];
+	}
+	/* Step 2: linear sRGB D65 -> dst */
+	double dst[3] = { srgb[0], srgb[1], srgb[2] };
+	if (dst_g != 0) {
+		const double *m = (dst_g == 1) ? k_m3_srgb_to_p3 : k_m3_srgb_to_2020;
+		for (int r = 0; r < 3; r++) {
+			dst[r] = m[r * 3 + 0] * srgb[0] + m[r * 3 + 1] * srgb[1] + m[r * 3 + 2] * srgb[2];
+		}
+	}
+	out_rgb[0] = (float)dst[0];
+	out_rgb[1] = (float)dst[1];
+	out_rgb[2] = (float)dst[2];
+	return true;
+}
+
+bool
+cam_sensor_eval_linear_gamut_safe(const float raw_rgb[3], const float wb[3],
+    const float ccm_space[9], float out_rgb[3])
+{
+	if (raw_rgb == NULL || wb == NULL || ccm_space == NULL || out_rgb == NULL) {
+		return false;
+	}
+	for (int i = 0; i < 3; i++) {
+		if (!isfinite(raw_rgb[i]) || !isfinite(wb[i]) || raw_rgb[i] < 0.0f || wb[i] <= 0.0f) {
+			return false;
+		}
+	}
+	for (int i = 0; i < 9; i++) {
+		if (!isfinite(ccm_space[i])) {
+			return false;
+		}
+	}
+	float c0 = raw_rgb[0] * wb[0];
+	float c1 = raw_rgb[1] * wb[1];
+	float c2 = raw_rgb[2] * wb[2];
+	float v[3];
+	float max_v = 0.0f;
+	for (int r = 0; r < 3; r++) {
+		float val = ccm_space[r * 3 + 0] * c0 +
+		    ccm_space[r * 3 + 1] * c1 +
+		    ccm_space[r * 3 + 2] * c2;
+		if (!isfinite(val) || val < 0.0f) val = 0.0f;
+		v[r] = val;
+		if (val > max_v) max_v = val;
+	}
+	/* Chromaticity-preserving proportional highlight roll-in (prevents yellow/magenta clip hue shift) */
+	if (max_v > 1.0f) {
+		float inv = 1.0f / max_v;
+		v[0] *= inv;
+		v[1] *= inv;
+		v[2] *= inv;
+	}
+	out_rgb[0] = v[0];
+	out_rgb[1] = v[1];
+	out_rgb[2] = v[2];
+	return true;
+}
+
+void
+cam_burst_mem_guard_init(struct cam_burst_mem_guard *g, uint64_t budget_bytes)
+{
+	if (g == NULL) return;
+	memset(g, 0, sizeof(*g));
+	uint64_t b = (budget_bytes > 0ULL) ? budget_bytes : CAM_BURST_DEFAULT_USERLAND_BUDGET_BYTES;
+	if (b > CAM_BURST_JETSAM_CEILING_BYTES) {
+		b = CAM_BURST_JETSAM_CEILING_BYTES;
+	}
+	g->budget_bytes = b;
+}
+
+bool
+cam_burst_mem_guard_try_acquire(struct cam_burst_mem_guard *g, uint64_t bytes)
+{
+	if (g == NULL || bytes == 0ULL) {
+		return false;
+	}
+	uint64_t budget = (g->budget_bytes > 0ULL) ? g->budget_bytes : CAM_BURST_DEFAULT_USERLAND_BUDGET_BYTES;
+	if (g->live_bytes > UINT64_MAX - bytes || g->live_bytes + bytes > budget) {
+		g->budget_rejects++;
+		return false;
+	}
+	g->live_bytes += bytes;
+	if (g->live_bytes > g->peak_bytes) {
+		g->peak_bytes = g->live_bytes;
+	}
+	g->acquire_ok++;
+	return true;
+}
+
+void
+cam_burst_mem_guard_release(struct cam_burst_mem_guard *g, uint64_t bytes)
+{
+	if (g == NULL) return;
+	if (bytes >= g->live_bytes) {
+		g->live_bytes = 0ULL;
+	} else {
+		g->live_bytes -= bytes;
+	}
+}
+
+uint64_t
+cam_burst_mem_guard_total_resident(const struct cam_zsl_ring *zsl, size_t tnr_bytes,
+    uint64_t portrait_live_bytes, const struct cam_burst_mem_guard *g)
+{
+	uint64_t total = (uint64_t)tnr_bytes;
+	if (zsl != NULL) {
+		total += (uint64_t)cam_zsl_ring_resident_bytes(zsl);
+	}
+	total += portrait_live_bytes;
+	if (g != NULL) {
+		total += g->live_bytes;
+	}
+	return total;
+}
+
 void
 cam_exp_pipe_reset(struct cam_exp_delay_pipe *p, uint32_t sensor, uint64_t epoch,
     uint64_t init_exp_ns, float init_gain_x)
@@ -1604,6 +1824,9 @@ cam_multicam_sync_init(struct cam_multicam_sync *ms, uint32_t initial_sensor, bo
 	}
 	cam_exp_pipe_reset(&ms->exp_pipe, ms->active_sensor, ms->switch_epoch,
 	    ms->live_exp_ns, ms->live_gain_x);
+	memset(&ms->converge, 0, sizeof(ms->converge));
+	ms->converge.settle_target_frames = 3u;
+	ms->converge.converged = true;
 }
 
 void
@@ -1776,6 +1999,11 @@ cam_multicam_sync_switch(struct cam_multicam_sync *ms, uint32_t dst_sensor,
 	ms->has_live = true;
 	cam_exp_pipe_reset(&ms->exp_pipe, dst_sensor, ms->switch_epoch,
 	    ho.base.dst_exp_ns, ho.base.dst_gain_x);
+	uint32_t prev_skips = ms->converge.pre_delay_skips;
+	memset(&ms->converge, 0, sizeof(ms->converge));
+	ms->converge.settle_target_frames = 3u;
+	ms->converge.pre_delay_skips = prev_skips;
+	ms->converge.converged = false;
 
 	bool cross = ho.base.cross_sensor;
 	if (cross) {
@@ -1824,6 +2052,97 @@ cam_multicam_sync_step_ccm(struct cam_multicam_sync *ms, float out_ccm[9])
 	}
 	memcpy(out_ccm, ms->live_ccm, sizeof(ms->live_ccm));
 	return false;
+}
+
+bool
+cam_multicam_converge_step(struct cam_multicam_sync *ms, uint64_t epoch, uint32_t sensor,
+    float measured_ev_err_stops, const float measured_wb[3], float measured_bright_frac,
+    float *out_ev_delta_stops, float out_wb[3], bool *out_ae_gated)
+{
+	if (out_ev_delta_stops != NULL) *out_ev_delta_stops = 0.0f;
+	if (out_ae_gated != NULL) *out_ae_gated = false;
+	if (ms == NULL || !isfinite(measured_ev_err_stops) || !isfinite(measured_bright_frac)) {
+		return false;
+	}
+	if (!cam_multicam_sync_meta_matches(ms, epoch, sensor)) {
+		ms->stale_meta_rejected++;
+		return false;
+	}
+	if (ms->converge.settle_target_frames == 0u) {
+		ms->converge.settle_target_frames = 3u;
+	}
+
+	uint32_t step = ms->converge.settle_frames_done;
+	uint32_t idx = (step < 3u) ? step : 2u;
+	bool ae_gated = (ms->exp_pipe.pending_count > 0u);
+	float ev_delta = 0.0f;
+
+	if (ae_gated) {
+		/* Gate AE while prior N+2 (OV50E40/OV50D40/OV16A1Q) or N+1 (OV02F10) command is in-flight */
+		ms->converge.pre_delay_skips++;
+	} else {
+		static const float k_max_ev[3] = { 0.55f, 0.75f, 0.95f };
+		static const float k_damp[3]   = { 0.55f, 0.62f, 0.68f };
+		float err = m3_clampf(measured_ev_err_stops, -4.0f, 4.0f);
+		if (fabsf(err) > 0.08f) {
+			float raw_step = err * k_damp[idx];
+			float cap = k_max_ev[idx];
+			ev_delta = m3_clampf(raw_step, -cap, cap);
+		}
+		/* High-contrast white-text highlight zero-clipping guard (keep bright * 2^ev <= 0.94) */
+		if (ev_delta > 0.0f && measured_bright_frac > 0.01f) {
+			float bf = m3_clampf(measured_bright_frac, 0.01f, 2.0f);
+			if (bf >= 0.94f) {
+				ev_delta = 0.0f;
+			} else {
+				float max_hi_ev = log2f(0.94f / bf);
+				if (ev_delta > max_hi_ev) {
+					ev_delta = (max_hi_ev > 0.0f) ? max_hi_ev : 0.0f;
+				}
+			}
+		}
+		ms->converge.last_ev_step_stops = ev_delta;
+		if (fabsf(ev_delta) > ms->converge.max_abs_ev_step_stops) {
+			ms->converge.max_abs_ev_step_stops = fabsf(ev_delta);
+		}
+		ms->converge.settle_frames_done++;
+		if (ms->converge.settle_frames_done >= ms->converge.settle_target_frames) {
+			ms->converge.converged = true;
+		}
+	}
+
+	/* Log-space monotonic WB smoothing (zero frame-0 snap flash across cross-sensor switches) */
+	if (measured_wb != NULL && isfinite(measured_wb[0]) && isfinite(measured_wb[2]) &&
+	    measured_wb[0] >= 0.25f && measured_wb[2] >= 0.25f) {
+		static const float k_wb_alpha[3]   = { 0.28f, 0.36f, 0.44f };
+		static const float k_wb_max_log[3] = { 0.14f, 0.18f, 0.22f };
+		float tr = m3_clampf(measured_wb[0], 0.40f, 6.00f);
+		float tb = m3_clampf(measured_wb[2], 0.40f, 6.00f);
+		float pr = (isfinite(ms->live_wb[0]) && ms->live_wb[0] >= 0.25f) ? ms->live_wb[0] : tr;
+		float pb = (isfinite(ms->live_wb[2]) && ms->live_wb[2] >= 0.25f) ? ms->live_wb[2] : tb;
+		float dr = m3_clampf(k_wb_alpha[idx] * logf(tr / pr), -k_wb_max_log[idx], k_wb_max_log[idx]);
+		float db = m3_clampf(k_wb_alpha[idx] * logf(tb / pb), -k_wb_max_log[idx], k_wb_max_log[idx]);
+		float nr = m3_clampf(pr * expf(dr), 0.40f, 6.00f);
+		float nb = m3_clampf(pb * expf(db), 0.40f, 6.00f);
+		float pct_r = fabsf(nr - pr) / pr * 100.0f;
+		float pct_b = fabsf(nb - pb) / pb * 100.0f;
+		float pct = (pct_r > pct_b) ? pct_r : pct_b;
+		if (pct > ms->converge.max_wb_step_pct) {
+			ms->converge.max_wb_step_pct = pct;
+		}
+		ms->live_wb[0] = nr;
+		ms->live_wb[1] = 1.0f;
+		ms->live_wb[2] = nb;
+	}
+
+	if (out_ev_delta_stops != NULL) *out_ev_delta_stops = ev_delta;
+	if (out_wb != NULL) {
+		out_wb[0] = ms->live_wb[0];
+		out_wb[1] = ms->live_wb[1];
+		out_wb[2] = ms->live_wb[2];
+	}
+	if (out_ae_gated != NULL) *out_ae_gated = ae_gated;
+	return true;
 }
 
 static void
@@ -2217,6 +2536,50 @@ dng_compute_color_matrix_for_sensor(uint32_t sensor, float cct_k, const float cc
 	memcpy(out_cm, k_fallback_cm, sizeof(k_fallback_cm));
 }
 
+bool
+cam_color_eval_dng_cm_to_srgb(const double dng_cm[9], const float raw_rgb[3],
+    const float wb[3], float out_srgb[3])
+{
+	/* Exact inverse of ICC sRGB -> CIE XYZ (D50 Bradford-adapted) used in dng_compute_color_matrix_for_sensor */
+	static const double k_srgb_to_xyz50[9] = {
+		0.4360747, 0.3850649, 0.1430804,
+		0.2225045, 0.7168786, 0.0606169,
+		0.0139322, 0.0971045, 0.7141733,
+	};
+	if (dng_cm == NULL || raw_rgb == NULL || wb == NULL || out_srgb == NULL) {
+		return false;
+	}
+	for (int i = 0; i < 3; i++) {
+		if (!isfinite(raw_rgb[i]) || !isfinite(wb[i]) || raw_rgb[i] < 0.0f || wb[i] <= 0.0f) {
+			return false;
+		}
+	}
+	double cam_to_xyz50[9], xyz50_to_srgb[9];
+	if (!dng_invert_3x3(dng_cm, cam_to_xyz50) || !dng_invert_3x3(k_srgb_to_xyz50, xyz50_to_srgb)) {
+		return false;
+	}
+	double c[3] = {
+		(double)raw_rgb[0] * (double)wb[0],
+		(double)raw_rgb[1] * (double)wb[1],
+		(double)raw_rgb[2] * (double)wb[2],
+	};
+	double xyz[3];
+	for (int r = 0; r < 3; r++) {
+		xyz[r] = cam_to_xyz50[r * 3 + 0] * c[0] +
+		    cam_to_xyz50[r * 3 + 1] * c[1] +
+		    cam_to_xyz50[r * 3 + 2] * c[2];
+	}
+	for (int r = 0; r < 3; r++) {
+		double s = xyz50_to_srgb[r * 3 + 0] * xyz[0] +
+		    xyz50_to_srgb[r * 3 + 1] * xyz[1] +
+		    xyz50_to_srgb[r * 3 + 2] * xyz[2];
+		if (!isfinite(s) || s < 0.0) s = 0.0;
+		if (s > 1.0) s = 1.0;
+		out_srgb[r] = (float)s;
+	}
+	return true;
+}
+
 static void
 dng_pack_srational9(const double m[9], uint8_t out[72])
 {
@@ -2448,15 +2811,11 @@ cam_dng_encode_raw10_ex(const struct cam_dng_params *p, const struct cam_dng_ext
 	dng_put_u32(active_area + 8,  f->height);
 	dng_put_u32(active_area + 12, f->width);
 
-	/* ColorMatrix2 (D65) & ColorMatrix1 (StdA 2856K): per-sensor Stock Chromatix when has_ccm==false */
+	/* ColorMatrix2 (D65) & ColorMatrix1 (StdA 2856K): use verbatim per-sensor Stock Chromatix 2856K
+	 * for ColorMatrix1 even when caller supplies a live/D65 CCM (eliminates heuristic 1.04x/0.94x drift). */
 	double cm2[9], cm1[9];
 	dng_compute_color_matrix_for_sensor(f->sensor, 6500.0f, p->ccm, p->has_ccm, cm2);
-	if (p->has_ccm) {
-		for (int i = 0; i < 9; i++) cm1[i] = cm2[i];
-		cm1[0] *= 1.04; cm1[8] *= 0.94;
-	} else {
-		dng_compute_color_matrix_for_sensor(f->sensor, 2856.0f, p->ccm, false, cm1);
-	}
+	dng_compute_color_matrix_for_sensor(f->sensor, 2856.0f, p->ccm, false, cm1);
 	uint8_t cm1_raw[72], cm2_raw[72], cal_id_raw[72];
 	dng_pack_srational9(cm1, cm1_raw);
 	dng_pack_srational9(cm2, cm2_raw);
@@ -2743,8 +3102,26 @@ dng_validate_ifd_table(const uint8_t *buf, size_t len, uint32_t ifd_off,
 					info->default_crop_size[1] = dng_rd_u32(valp + 4);
 				}
 				break;
-			case 50721u: info->has_color_matrix1 = (n == 9u && type == TIFF_SRATIONAL); break;
-			case 50722u: info->has_color_matrix2 = (n == 9u && type == TIFF_SRATIONAL); break;
+			case 50721u:
+				info->has_color_matrix1 = (n == 9u && type == TIFF_SRATIONAL);
+				if (info->has_color_matrix1) {
+					for (int k = 0; k < 9; k++) {
+						int32_t num = dng_rd_i32(valp + k * 8);
+						int32_t den = dng_rd_i32(valp + k * 8 + 4);
+						info->color_matrix1[k] = den ? (double)num / (double)den : 0.0;
+					}
+				}
+				break;
+			case 50722u:
+				info->has_color_matrix2 = (n == 9u && type == TIFF_SRATIONAL);
+				if (info->has_color_matrix2) {
+					for (int k = 0; k < 9; k++) {
+						int32_t num = dng_rd_i32(valp + k * 8);
+						int32_t den = dng_rd_i32(valp + k * 8 + 4);
+						info->color_matrix2[k] = den ? (double)num / (double)den : 0.0;
+					}
+				}
+				break;
 			case 50728u:
 				if (n == 3u && type == TIFF_RATIONAL) {
 					for (int k = 0; k < 3; k++) {
@@ -4101,6 +4478,7 @@ cam_video_hdr_eis_plan_step(struct cam_video_hdr_eis_tracker *tr,
 	/* FourCC: 'x420' (0x78343230) video-range P010, 'xf20' (0x78663230) full-range P010 */
 	bool is_p010 = (cfg->pixel_format == 0x78343230u || cfg->pixel_format == 0x78663230u);
 	bool is_hdr_bt2020 = is_p010 && (cfg->color_space == 2 || cfg->color_space == 3);
+	bool is_display_p3 = !is_hdr_bt2020 && (cfg->color_space == 1);
 
 	/* Calibrated NX789J sensor readout durations (OV50E40 4K60 Mode2 = 16.37 ms, OV50D40 UW = 14.04 ms) */
 	float readout_s = (cfg->sensor == 1u) ? 0.01637f :
@@ -4129,6 +4507,8 @@ cam_video_hdr_eis_plan_step(struct cam_video_hdr_eis_tracker *tr,
 
 	out->is_p010 = is_p010;
 	out->is_hdr_bt2020 = is_hdr_bt2020;
+	out->is_display_p3 = is_display_p3;
+	out->require_p3_ccm = is_display_p3;
 	out->want_ois_movie = want_ois_movie;
 	out->want_p010_eis = is_p010 && eis_eligible;
 	out->want_action_rs = want_action_rs;

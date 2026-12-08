@@ -69,6 +69,12 @@ struct isp_tuning {
 	void            *file;
 };
 
+enum isp_color_gamut {
+	ISP_GAMUT_SRGB       = 0, /* sRGB / ITU-R BT.709 D65 primaries (default) */
+	ISP_GAMUT_DISPLAY_P3 = 1, /* Apple Display P3 (P3_D65) wide-color HEIF/preview primaries */
+	ISP_GAMUT_BT2020     = 2, /* ITU-R BT.2020 D65 HDR wide-gamut primaries */
+};
+
 struct isp {
 	float           wb[3];          /* the white balance's gains, green 1 */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
@@ -96,6 +102,10 @@ struct isp {
 	float           focus_cx;       /* normalized AF ROI center X [0..1] for Portrait bokeh */
 	float           focus_cy;       /* normalized AF ROI center Y [0..1] for Portrait bokeh */
 	struct isp_tuning *tuning;      /* isp_load_tuning()'s, or none */
+	/* Wave 17: Wide-gamut output selection & first-3-frame warm cross-sensor AE/AWB anti-flash guards */
+	enum isp_color_gamut output_gamut;
+	uint32_t        warm_ae_frames;
+	uint32_t        warm_awb_frames;
 };
 
 void isp_init(struct isp *isp);
@@ -380,6 +390,28 @@ void isp_render_full_nv12(const struct isp *isp, const struct redwood_camera_fra
  */
 bool isp_lsc_from_flat(struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, float *min_ratio);
 void isp_set_ccm(struct isp *isp, const float m[9]);
+/* Wave 17: Display P3 / sRGB / BT.2020 linear gamut composition & warm switch convergence control. */
+void isp_set_output_gamut(struct isp *isp, enum isp_color_gamut gamut);
+enum isp_color_gamut isp_get_output_gamut(const struct isp *isp);
+bool isp_compose_gamut_ccm(const float ccm_srgb[9], enum isp_color_gamut gamut, float out_ccm[9]);
+void isp_arm_warm_switch_converge(struct isp *isp, uint32_t ae_frames, uint32_t awb_frames);
+
+/* Wave 17: Quantitative high-contrast white-text highlight zero-clipping & stroke-contrast audit
+ * (CAMERA_STOCK_PARITY_RULES.md §4: dead_white_pct < 0.5%, stroke_contrast >= 90%, neutral chroma). */
+struct isp_white_text_metrics {
+	float    dead_white_pct;      /* % of pixels clipped to dead white (Y >= ymax - 1) */
+	float    stroke_contrast;     /* (p98_luma - p10_luma) / (ymax - ymin) in [0..1] */
+	float    p10_luma;            /* 10th percentile background luma */
+	float    p98_luma;            /* 98th percentile bright stroke luma */
+	float    max_hi_chroma_err;   /* max |Cb/Cr - 128| across bright neutral strokes (Y >= 180) */
+	uint32_t bright_pixels;       /* pixels with Y >= 180 */
+	uint32_t clipped_pixels;      /* pixels with Y >= ymax - 1 */
+};
+
+bool isp_eval_white_text_fidelity_nv12(const uint8_t *y, size_t y_stride,
+    const uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height,
+    bool video_range, struct isp_white_text_metrics *out);
+
 /* Atomic cross-sensor ISP color/3A state reset (WB + row-normalized CCM + DRC + LSC invalidation)
  * so rapid multi-cam switches (UW <-> Wide <-> 2x ISZ <-> UDC) never drag stale AWB/AE/LSC/CCM. */
 bool isp_reset_cross_sensor_color_state(struct isp *isp, const float dst_wb[3],
