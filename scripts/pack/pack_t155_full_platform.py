@@ -1939,20 +1939,23 @@ old_store_entry_v1 = (
 old_store_entry_v2 = old_store_entry_v1 + " Preferences"
 store_entry = old_store_entry_v2 + " passd"
 store_entry_w21 = store_entry + " itunescloudd"
+store_entry_w22 = store_entry_w21 + " amsondevicestoraged adprivacyd promotedcontentd absd"
 bio_entry = (
     "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences "
     "appstored amsaccountsd amsengagementd storekitd itunesstored"
 )
 ne_entry = "/redwood/lib/libredwood26_ne.dylib nehelper"
-if store_entry_w21 not in ic_txt:
-    if store_entry in ic_txt:
-        ic_txt = ic_txt.replace(store_entry, store_entry_w21, 1)
+if store_entry_w22 not in ic_txt:
+    if store_entry_w21 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w22, 1)
+    elif store_entry in ic_txt:
+        ic_txt = ic_txt.replace(store_entry, store_entry_w22, 1)
     elif old_store_entry_v2 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w21, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w22, 1)
     elif old_store_entry_v1 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w21, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w22, 1)
     else:
-        ic_txt = ic_txt + " ; " + store_entry_w21
+        ic_txt = ic_txt + " ; " + store_entry_w22
 if bio_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + bio_entry
 if ne_entry not in ic_txt:
@@ -1963,6 +1966,7 @@ assert fp_entry in ic_txt
 assert bb_entry in ic_txt
 assert store_entry in ic_txt
 assert store_entry_w21 in ic_txt
+assert store_entry_w22 in ic_txt
 assert bio_entry in ic_txt
 assert ne_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
@@ -1976,14 +1980,18 @@ print(f"  etc/inject.conf updated OK ({{len(ic_txt)}} B stripped / {{len(ic_txt)
 
 rc_p = Path(sys.argv[2])
 rc_txt = rc_p.read_text(encoding="utf-8")
-um_line = "/usr/libexec/usermanagerd --init"
+um_line_legacy = "/usr/libexec/usermanagerd --init"
+um_line = "/usr/libexec/usermanagerd --init >> /tmp/umd_init.log"
 hot_line = "/redwood/bin/hotd --patch-clocks-only"
 exec_line = "exec /sbin/launchd.ios"
 # Remove legacy pre-launchd sapd line if present (sapd-ios now runs under launchd via com.redwood.sapd.plist)
 rc_txt = rc_txt.replace("/private/var/hakios_sapd/sapd-ios >> /private/var/sapd.log &\n", "")
 if um_line not in rc_txt:
-    assert hot_line in rc_txt and exec_line in rc_txt, f"Unexpected etc/rc layout: {{rc_txt!r}}"
-    rc_txt = rc_txt.replace(hot_line + "\n", hot_line + "\n" + um_line + "\n", 1)
+    if um_line_legacy + "\n" in rc_txt:
+        rc_txt = rc_txt.replace(um_line_legacy + "\n", um_line + "\n", 1)
+    else:
+        assert hot_line in rc_txt and exec_line in rc_txt, f"Unexpected etc/rc layout: {{rc_txt!r}}"
+        rc_txt = rc_txt.replace(hot_line + "\n", hot_line + "\n" + um_line + "\n", 1)
 i_hot = rc_txt.find(hot_line)
 i_um = rc_txt.find(um_line)
 i_exec = rc_txt.find(exec_line)
@@ -2149,6 +2157,15 @@ file "$METAL_SRC" | grep -q "arm64e (caps: PAC00)"
 install -m 0755 "$TURNIP_SRC" "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"
 install -m 0755 "$METAL_SRC" "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal"
 test -L "$STAGE/share/gpu2/libvulkan_freedreno.dylib"
+VKTEST_W24="/root/hakios-nx789j-gpu/out/vktest_w24"
+VKTEST_W24_SHA="b2b60fdb0ffdc5761bb644bc9c22fd6dde1f034d3af6e17bf2935780e089d2ce"
+if [ -f "$VKTEST_W24" ] && [ "$(sha256sum "$VKTEST_W24" | awk '{{print $1}}')" = "$VKTEST_W24_SHA" ]; then
+  file "$VKTEST_W24" | grep -q "arm64e (caps: PAC00)"
+  "$CODESIGN" -v "$VKTEST_W24"
+  install -m 0755 "$VKTEST_W24" "$STAGE/bin/vktest"
+  "$CODESIGN" -v "$STAGE/bin/vktest"
+  echo "  vktest_w24 (0 sleep(5), 2-line COM6) installed OK"
+fi
 
 # 3d. Strict POST-OVERLAY audit of ALL immutable assets + Jetsam + bluetoothd
 test "$(sha256sum "$STAGE/fw/spectra_golden_p3.bin" | awk '{{print $1}}')" = "{EXPECTED_SPG3_SHA}"
