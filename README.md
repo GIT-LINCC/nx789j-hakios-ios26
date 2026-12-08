@@ -1,4 +1,4 @@
-# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `v24-all-r5-beta` 测试版里程碑
+# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `v58-wave27b` 源码全绿里程碑（`strict-p1: P0=0 / P1=0`）
 
 > **[简体中文](README.md) | [English](README_EN.md)** · **[GitHub Releases 刷机启动/字体镜像](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 
@@ -8,25 +8,30 @@
 
 ---
 
-## 一、当前验证里程碑：`v24-all-r5-beta`（5G/VoLTE 基带 + 1100 MHz 满血 GPU/零拷贝 120 Hz + `1.36 W` 深度待机 + Files/共享/Wi-Fi 全链路打通）
+## 一、当前验证里程碑：`v58-wave27b`（全系统 `strict-p1: P0=0 / P1=0` + `RedwoodMetal_gpu33` + Iris VPU 4K/10-bit + 原厂 Titan 980 影像栈）
 
-- **当前测试版发布（Pre-release）**：[`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)（相比 `trial-121` 跨越 204 个核心提交；早期演进见 [docs/issue_tracker.md](docs/issue_tracker.md) 与 [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md)）
-- **核心架构与重大突破（`trial-121 → v24-all-r5-beta`）**：
-  1. **5G / LTE 双卡蜂窝基带、VoLTE/IMS 与短信（`LUN 5` 永久只读零写入）**：内置只读 EFS 门控与虚拟基带桥（`mpss_probe=6`, `bb_efs=1`, `bb=1`, `bb_ipa=1`），实机跑通 5G/LTE 双栈联网、VoLTE/IMS 通话注册与短信收发；新增 SM8750 IPA GSI `INTID 464` 三态防熔断机制（高负载伪中断率由 `8.8%` 降至 `0.08%`，零 SSR），全程严守 **`LUN 5 (sdf)` 零写入红线**。
-  2. **Adreno 830 满血 `1100 MHz` + GPU Wave 1（`RedwoodMetal_gpu11` + `Turnip gpu10`）+ 三槽零拷贝 120 Hz 扫出**：
-     - 解锁 Fuse `0xe8` 全 15 档至 **`1100 MHz`** 与 `18.6 GB/s` DDR 总线；落地 `zpool 2.0 (192 MiB)` 双桶异步清零显存池、无锁 Normal-NC 围栏轮询与三槽异步零拷贝 DPU 扫出（`FB driver_us = 377 µs`）；
-     - 启用后台低优着色器预热（116 项 iOS 26.6.2 规范 metallib）+ 沙盒跨进程只读系统缓存层 + Turnip 栅栏去风暴，日常活跃手势 `>18 ms` 尾帧率降至 `53.08/1k`；6 分钟 3D PBR 主动风扇温控烤机实测均帧 **`180.99 FPS`**、**`P1 Low = 176.00 FPS`**、温度稳控 `76°C`。
-  3. **灭屏深度省电、`1.36 W` 暗屏待机与 UFS 4.0 动态调频降压**：
-     - 落地 **Core 0 PSCI C4 保留态**（`core0_idle=1`，灭屏心跳降至 `0.2 Hz`）、**Goodix GT9916 暗屏真断电与亮屏并行预唤醒**（`touch_sleep=2`，唤醒 `~181 ms`、回退 `0`）、**UFS 4.0 `403 ↔ 201.5 MHz` + CX/MX SVS 动态调频降压**（I/O 前加锁瞬时升频，灭屏冷读 30/30 零 EIO、`scale_err=0`），以及 DWC3 `XFER_NOT_READY` 与 `battmgr` 冗余唤醒过滤；
-     - 灭屏 `psci_c4/s` 暴降 **-70.6%（`1,096.9 → 322.9/s`）**，整机暗屏功耗压低至 **`~1.36 W`**，5V/500 mA PC USB 灭屏净充电功率提升 `2.8×` 至 **`+1,024 mW (+139 mA)`**。
-  4. **原生 iOS 日常应用与全外设打通**：
-     - **「文件（Files）」点开预览与长按共享**：在 HFSX `hfs_vnop_ioctl()` 为 `LocalStorageFileProvider` 的 6 个只读 APFS syncroot/purgeable `ffsctl` 查询返回语义精确零值，彻底解决 `Cocoa 256` 阻断；
-     - **系统分享弹窗、Wi-Fi 设置与语音备忘录**：集成清洗版按需 `sharingd`（11 个本地 MachServices、0 冲突）+ 6 项 Jetsam 提额 + 语音备忘录空间音频拦截，恢复三方 App 分享弹窗与录音；设置页 Wi-Fi 主动扫描绕过 180 秒后台省电合并实现秒扫；
-     - **多摄录像、听筒与外设矩阵**：新增独立听筒 `Receiver` HAL 路由（顶功放 `0x34` 专用通话曲线）、三摄 2PD-PDAF 对焦与 V3 录像/HDR10/HLG/动作模式 EIS、L1+L5 GNSS+IMU/气压计 EKF 定位、ST21NFC ISO-DEP/FeliCa 读写桥接及 USB Host/PD 遥测。
-- **当前测试版已知待完善项（Beta 持续优化中）**：
-  - 🎙️ **人声录音/通话麦克风选麦调优**：已实机定位默认 `AMIC1` 人声偏细微、切至 `AMIC3` 人声可提升 `+20.8 dB`，修复补丁已在合并验证中；
-  - 🎮 **GPU Wave 2（GMEM 命中率）与 `core0_idle=2` 双集群 `CL5` 深度休眠**：当前仍在推进 `fb_dyn` 解除 SYSMEM 回退（解锁 12 MiB 片上 GMEM）与冲刺 `< 1.0 W` 灭屏待机；
-  - 📷 **相机原厂安卓逐像素对齐（M2 → M4）**：OFE 硬件管线已达 `699/701 (99.72%)` 对齐，后端 IPE680 对齐完成后将替换过渡 ISP 管线。
+- **当前源码主干实测里程碑**：**`v58-wave27b`**（`2026-12-08`，较 [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta) 新增 **476+ 个工程提交**；公开预编译启动镜像仍以 [Releases](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases) 最新包为准，或可按第六节从当前 `main` 源码直接编译打包）
+- **核心架构与重大突破（`v24-all-r5-beta → v58-wave27b`）**：
+  1. **全系统首次 `com6_forensics --strict-p1 PASS (P0=0 / P1=0)` 与冷启全面提速降噪**：
+     - 真机冷启 `15/15` 子系统就绪、**`0` 内核 panic、`0` 进程崩溃、`0` `SIGSEGV`/`SIGABRT`**、`9/9` 运行期 CI 门禁全绿；
+     - `vktest_w25` 消除开机 `5.0 s` 无条件盲等（`wait=0ms`，Part 1–5 0 失败，日志 `56→2` 行）；`MiniMAC` 通过 `mpo_system_check_sysctlbyname` 从源头清零 `mobileassetd: AppleImage4` `332→0` 行；`UMD_INIT` `50→0` 行；`xpc-sink` 扩展使 `launchd failed lookup` 骤降 `-69.7%`；`jb-boot` 2.2 ms 持久戳快路径零冗余 fork。
+  2. **Adreno 830 满血 `1100 MHz` + `RedwoodMetal_gpu33` + `Turnip gpu23` + CoreImage 完整反射**：
+     - 保持 `1100 MHz` 满血与三槽零拷贝 120 Hz 扫出，`GPU pre_wakes` 抢占唤醒率由 `23.97%` 压降至 **`2.05%`（`-91.4%`）**，`0` GPU 故障；
+     - 根治 `SBRendererService` CoreImage `'CIKernelMetalLib.h'` 编译失败与 `PhotoImaging` 7 核 CIKL 反射空指针 `SIGSEGV`（4 级 `NBFunction` 反射 + Fail-Closed 兜底，冻结 `NMB_RUNTIME_ID` 零冷启 `gpu-prime`），`verify_gpu_live` 17/17 断言全绿。
+  3. **SM8750 Iris VPU v3.5 原生 VideoToolbox 4K / 10-bit P010 / HLG 硬件编解码**：
+     - 落地系统级原生 `libredwood-vt.dylib`（`H8.videodecoder` / `HEVCH9.videoencoder`，零 `PrivateFrameworks`/零 `Metal`），支持 H.264 / HEVC 4K 与 10-bit P010/HLG 硬解硬编；
+     - 同 PID SMMU/DMA 复用池 + 位深感知 `OPEN` 批预分配 + 2-call 4K 大块 `copyout` 使 `smmu_tlb_syncs` 骤降 **`-94.1%`（`593 → 35`）**；实测 **`ioctl HEVC-4K = 19.54 ms/f`**、**`vt 1080p-P010/HLG = 151–153 fps`**、**`vt 720p = 313–351 fps`**、`0` 故障 `0` 泄漏。
+  4. **4 摄原厂二进制优先（Stock-First `USED_STOCK_SO=1`）+ 高通 Titan 980 全管线打通**：
+     - M4 后端完整激活 **Titan 980 (`0x00090800`) 7/7 硬件模块**（`ready_mask=0x7f`: `cc141/cc131/swtmc201/ltm203/gtm133/anr142/asf352`），后摄 `M4_RENDER_STILL` 耗时压降至 **`~77–88 ms`**（`ofe cpu 1.1–2.0 ms`，较早期提速 `3×`），`StripingDump` 磁盘泄漏彻底清零，SHM 全量加固为 `0660 root:mobile`；
+     - 主摄 `OV50E40` 实现 **OIS 光学防抖闭环**（`ois_st=active→standby`, `vcm_sync=1`, `ois_err=0`），四摄严格对齐原厂曝光延迟（`N+2`/`N+1`）；多帧融合默认直跑原厂 `libmfnr_network.so`，屏下前摄 `OV16A1Q` 直跑原厂 TFLite XNNPACK（`113/113` 节点，`+10.0 dB`）+ `libdehaze_nvx.so`（`~40 ms`）；新增安卓 Slot B vs iOS Slot A 5 级原厂画质定量对账脚本（`scripts/cam_eval/run_stock_parity_5stage.py`）。
+  5. **5G/LTE 基带、Wi-Fi 7 (`WCN7860`)、蓝牙 5.4、音频 (`AMIC3`)、USB-C 与深度省电全面硬化**：
+     - **基带**：`MPSS 587 ms` 就绪、5G ENDC/LTE/VoLTE/SMS 全通、**`HakiosBaseband wms err = 0`**、`tftp real_err = 0`、`0` SSR，严守 **`LUN 5 (sdf)` 永久只读零写入**；
+     - **Wi-Fi (`WCN7860`)**：修复 `ath12k dp.h` 环形缓冲遮蔽，峰值内存 `hp_peak_kib` 压降至 **`39.1 MiB`**、`net:` 日志 `83→3` 行（`-96.4%`）、`L1SS=1`、`tx_drop=0`；
+     - **蓝牙 & 音频**：静默线排空 + Stage-2 HCI 帧头重同步将 QCC2072 拉起稳控 **`~1.05 s`（`0` `HCI_RESET` 重试、`rx_lost=0`）**，`bluetool` 改 `posix_spawn` 零崩溃；默认主麦切换至 **`AMIC3`（人声 `+20.8 dB`）** + 15 重静默 DSP 旁路省电；
+     - **CPU / UFS / 传感器 / USB-C / 安全**：`core0_idle=2` + Prime CL5 门控拒绝率降 **`-89.3%`**、`batt_dc` 温差 `0.0°C`、`~1.36 W` 深度待机；传感器静止唤醒降 `-98%`、开机 `orient=portrait`、FastRPC `rerr=0`；Dual-CDC USB-C 256 KB 大包回传 POSIX `cksum` 100% 匹配零丢包；`MiniAppleKeyStore`（`Argon2id` + `ACM`）无报错。
+- **持续推进中的后续方向**：
+  - 📊 **安卓 Slot B vs iOS Slot A 同景 5 级原厂相机画质定量对账**（`SSIM >= 0.92`, `ΔE00 < 2.5`）与低光 `M3_MF_STILL` 持续精校；
+  - 🧪 **84 项 GPU/系统全自动体检**（集成 `ios-system-check` 扫查渲染/纹理/CoreImage 边角）、`WCN7860` 同芯片驱动双天线吞吐对照与未激活后台守护进程进一步省电裁剪。
 
 ---
 
@@ -35,17 +40,18 @@
 | 子系统 | 状态 | 实现要点与实测指标 |
 | :--- | :---: | :--- |
 | **显示与动效** | ✅ 完整 | `1216×2688 @ 120 Hz` 三槽零拷贝硬件 DPU 直扫（`FB driver_us = 377 µs`）、真 0-nit OLED 息屏与 `<181 ms` 零残影唤醒、VBlank 同步保 AR 动态亮度、B1-v2 精准 `6.0 pt` 全屏圆角 |
-| **GPU（Adreno 830）** | ✅ 完整 | 满血 **`1100 MHz`** + `RedwoodMetal_gpu11`（着色器后台预热 + 跨进程只读共享缓存 + Reserve 防抖）+ `Turnip gpu10`（同步去风暴）+ `zpool 2.0 (192 MiB)`；3D PBR 持续烤机 `180.99 FPS`（`P1 Low 176 FPS`） |
-| **5G/LTE 基带与通话** | 🧪 测试可用 | 5G/LTE 双栈数据、VoLTE/IMS 注册、SMS 收发、独立听筒 `Receiver` 路由、IPA GSI `INTID 464` 三态防熔断（`0.08%` 伪中断、0 SSR）；**`LUN 5` 永久只读零写入**（人声麦位 `AMIC3` 调优中） |
-| **存储与持久化** | ✅ 完整 | `7.720 GiB` 四层硬件只读 APFS `/` + `5.5 GiB` 原生可写 HFSX+Journal `/private/var`（含 `Files.app` 只读 APFS syncroot/purgeable 兼容）+ `20 GiB` `HKFONT01` CJK 字体；UFS 4.0 `403↔201.5 MHz` + CX/MX SVS 动态调频零 EIO |
-| **触控、触感与温控风扇** | ✅ 完整 | Goodix GT9916 暗屏真断电 + 亮屏并行预唤醒（`touch_sleep=2`, `240 Hz`）；AW86927 每周期一阶差分线性振感；物理静音滑块原生 HUD；红魔主动风扇 PWM 迟滞温控（`hw.nx789j_fan_auto=0/1/2`，实测烤机 `20,500 RPM` 控温 `76°C`） |
-| **Wi-Fi（WCN7851 / QCC2072）** | ✅ 完整 | `ath12k` 80 MHz 2SS VHT + RX A-MPDU 聚合、Settings 主动扫描秒刷、WPA2 钥匙串持久化、802.11 STA PS + PCIe ASPM L1SS 深度节能 |
-| **蓝牙 5.4 与音频** | 🧪 持续调优 | QCC2072 `3.2 Mbps` UART + 射频 NVM `gngbtnv20.b24` + 原厂 `BTAudioHALPlugin`；双扬声器 `AW88261` + 独立听筒路由 + `19.2 MHz` 精确时基；语音备忘录已可正常录音（主麦 `AMIC1→AMIC3` 切麦优化中） |
-| **多摄相机与录像** | ✅ 完整 | 主摄 `OV50E40`（2PD-PDAF + 60 fps + HDR10/HLG + 动作模式 EIS）、屏下前摄 `OV16A1Q`（`1.0×` FOV）、超广角 `OV50D40`（4K）；原厂安卓 OFE/IPE680 全栈逐像素对齐持续推进中 |
-| **传感器、GNSS 与 NFC** | ✅ 完整 | SM8750 ADSP SSC 5/5 传感器 + 1 s 暗屏休眠；L1+L5 GNSS + IMU/气压计 EKF 定位；ST21NFC ISO-DEP/FeliCa 读写桥接；事件驱动 `pmic_glink` + 只读 `PMIH010X` 充电监测 |
-| **待机功耗与充电** | ✅ 大幅优化 | Core 0 PSCI C4 保留态 + 触控断电 + UFS 动态降频 + DWC3/battmgr 唤醒过滤；灭屏唤醒降至 `322.9/s`、暗屏整机 `~1.36 W`、5V/500 mA USB 净充 **`+1,024 mW (+139 mA)`**（支持 `<50 ms` 真黑屏与 `PSCI_SYSTEM_OFF` 硬件关机） |
-| **本地化、应用与越狱生态** | ✅ 完整 | 原生简体中文 + 拼音输入法；「文件」打开/共享、三方 App 分享弹窗（`sharingd` 按需服务）正常；`/var/jb` 无根越狱（Procursus / Sileo / ElleKit / OpenSSH / TrollStore Lite） |
-| **USB 调试与高速通道** | ✅ 完整 | Dual-CDC：控制台串口（`SXNU1`）+ `hotd` `22 MiB/s` 高速通道（文件收发、热更新、0.2 秒抓屏、16 路并发 TCP/SSH 隧道）+ USB Host 类驱动与只读 USB-PD 遥测 |
+| **GPU（Adreno 830）** | ✅ 完整 | 满血 **`1100 MHz`** + `RedwoodMetal_gpu33`（4 级 `NBFunction`/CIKL CoreImage 反射 + 冻结 `NMB_RUNTIME_ID` 零冷启 prime）+ `Turnip gpu23` + `vktest_w25`（0 失败/`wait=0ms`）；`pre_wakes=2.05%`、`0 faults`、`verify_gpu_live 17/17 PASS` |
+| **硬件视频编解码（Iris VPU v3.5）** | ✅ 完整 | 原生系统级 `libredwood-vt.dylib`（H.264/HEVC 4K + 10-bit P010/HLG）；同 PID SMMU/DMA 复用池（`tlb_syncs 593→35, -94.1%`）；`ioctl 4K = 19.54 ms/f`、`vt 1080p-P010/HLG = 151–153 fps`、`0 faults/hangs` |
+| **5G/LTE 基带与通话** | ✅ 稳健 | `MPSS 587 ms` 就绪、5G ENDC/LTE 双栈数据、VoLTE/IMS、SMS 收发、独立听筒 `Receiver`、`AMIC3` 人声主麦（`+20.8 dB`）、`wms err=0`、`0 SSR`；**`LUN 5` 永久只读零写入** |
+| **存储与持久化** | ✅ 完整 | `7.720 GiB` 四层硬件只读 APFS `/` + `5.5 GiB` 原生可写 HFSX+Journal `/private/var`（含 `Files.app` 只读 APFS syncroot/purgeable 兼容）+ `20 GiB` `HKFONT01` CJK 字体；UFS 4.0 `403↔201.5 MHz` + CX/MX SVS 动态调频与暗屏防泄漏零 EIO |
+| **触控、触感与温控风扇** | ✅ 完整 | Goodix GT9916 暗屏真断电 + 亮屏并行预唤醒（`touch_sleep=2`, `240 Hz`）；AW86927 每周期一阶差分线性振感；物理静音滑块原生 HUD；红魔主动风扇 PWM 迟滞温控（`hw.nx789j_fan_auto=0/1/2`） |
+| **Wi-Fi（WCN7860）** | ✅ 完整 | `ath12k` 80 MHz 2SS + RX A-MPDU、修复 `dp.h` 环形缓冲遮蔽（`hp_peak_kib=39.1 MiB`, `net: 3 行`）、Settings 秒扫、WPA2 持久化、PCIe ASPM `L1SS=1`、`tx_drop=0` |
+| **蓝牙 5.4 与音频** | ✅ 完整 | QCC2072 `3.2 Mbps` 批量 rampatch + 静默线排空与 Stage-2 HCI 重同步（**`~1.05 s` 拉起、`0` 重试、`rx_lost=0`**）、`bluetool` `posix_spawn` 零崩溃；双扬声器 `AW88261` + 听筒 + `AMIC3` 主麦 + 15 重静默 DSP 旁路 |
+| **多摄相机与录像** | ✅ 完整 | 4 摄原厂二进制优先（`USED_STOCK_SO=1`）：主摄 `OV50E40` **Titan 980 (`0x00090800`) 7/7 模块全亮（`ready_mask=0x7f` 含 `GTM133`）+ OIS 闭环（`vcm_sync=1`）+ `M4_RENDER_STILL ~77–88 ms`**；屏下前摄 `OV16A1Q` 原厂 TFLite XNNPACK（`+10.0 dB`）+ `libdehaze_nvx.so`；超广角 `OV50D40`；`StripingDump=0`、SHM `0660` |
+| **传感器、GNSS 与 NFC** | ✅ 完整 | SM8750 ADSP SSC 5/5 传感器（静止唤醒降 `-98%`、开机 `orient=portrait`、FastRPC `rerr=0`）；L1+L5 GNSS+EKF（`ro_diag` 自愈）；ST21NFC ISO-DEP/FeliCa 桥接；`batt_dc` 温差 `0.0°C` |
+| **待机功耗、安全与门禁** | ✅ 完整 | `core0_idle=2` + Prime CL5 门控（拒绝率 `-89.3%`）+ 暗屏 `~1.36 W`；`MiniAppleKeyStore`（`Argon2id`+`ACM`）+ `MiniMAC` 源头清零 `AppleImage4`；**`com6_forensics --strict-p1` 全绿（`P0=0 / P1=0`）** |
+| **本地化、应用与越狱生态** | ✅ 完整 | 原生简体中文 + 拼音；「文件」/系统分享弹窗正常；`/var/jb` 无根越狱（Procursus/Sileo/ElleKit/OpenSSH/TrollStore Lite，`jb-boot` 2.2 ms 快路径） |
+| **USB 调试与高速通道** | ✅ 完整 | Dual-CDC：控制台串口（`SXNU1`）+ `hotd` 高速通道（256 KB 大包 `cksum` 100% 匹配、`tx_err=0/rx_err=0/rx_ovf=0`、0.2 秒抓屏、16 路并发 TCP/SSH 隧道）+ USB Host 与只读 USB-PD 遥测 |
 | **硬件/平台受限项** | ⚠️ 受限 | Apple ID / iCloud / App Store / 生物识别（依赖 Apple SEP）、Apple Intelligence / ANE `.hwx`（无 H18 协处理器）、红魔电容肩键/RGB（遵循零盲写原则暂缓） |
 
 ---
