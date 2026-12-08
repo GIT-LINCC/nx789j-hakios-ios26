@@ -10166,3 +10166,199 @@ isp_udc_stock_dehaze_nv12(const struct isp_udc_stock_bridge_ops *ops,
 	if (res_out != NULL) *res_out = res;
 	return false;
 }
+
+/* ---- Wave 21: Exact CIE 1931 D65 Colorimetric NV12 sRGB/BT.709 -> Display P3 (P3_D65) ---- */
+
+static _Atomic int g_isp_p3_lut_state = 0; /* 0=uninit, 1=initializing, 2=ready */
+static float g_isp_srgb255_to_lin[257];
+static float g_isp_lin4096_to_srgb255[4097];
+
+static void
+isp_p3_ensure_luts(void)
+{
+	if (atomic_load_explicit(&g_isp_p3_lut_state, memory_order_acquire) == 2) {
+		return;
+	}
+	int expected = 0;
+	if (atomic_compare_exchange_strong_explicit(&g_isp_p3_lut_state, &expected, 1,
+	    memory_order_acq_rel, memory_order_acquire)) {
+		for (int i = 0; i <= 255; i++) {
+			double v = (double)i / 255.0;
+			double lin = (v <= 0.04045) ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4);
+			g_isp_srgb255_to_lin[i] = (float)lin;
+		}
+		g_isp_srgb255_to_lin[256] = 1.0f;
+		for (int i = 0; i <= 4096; i++) {
+			double v = (double)i / 4096.0;
+			double enc = (v <= 0.0031308) ? (12.92 * v) : (1.055 * pow(v, 1.0 / 2.4) - 0.055);
+			if (enc < 0.0) enc = 0.0;
+			else if (enc > 1.0) enc = 1.0;
+			g_isp_lin4096_to_srgb255[i] = (float)(enc * 255.0);
+		}
+		atomic_store_explicit(&g_isp_p3_lut_state, 2, memory_order_release);
+		return;
+	}
+	while (atomic_load_explicit(&g_isp_p3_lut_state, memory_order_acquire) != 2) {
+		/* Brief spin (~20 us once per process) while peer thread finishes LUT init */
+	}
+}
+
+static inline float
+isp_p3_eotf_srgb255(float v)
+{
+	if (v <= 0.0f) return 0.0f;
+	if (v >= 255.0f) return 1.0f;
+	int i = (int)v;
+	float f = v - (float)i;
+	return g_isp_srgb255_to_lin[i] + f * (g_isp_srgb255_to_lin[i + 1] - g_isp_srgb255_to_lin[i]);
+}
+
+static inline float
+isp_p3_oetf_to255(float lin)
+{
+	if (lin <= 0.0f) return 0.0f;
+	if (lin >= 1.0f) return 255.0f;
+	float x = lin * 4096.0f;
+	int i = (int)x;
+	if (i >= 4096) return 255.0f;
+	float f = x - (float)i;
+	return g_isp_lin4096_to_srgb255[i] + f * (g_isp_lin4096_to_srgb255[i + 1] - g_isp_lin4096_to_srgb255[i]);
+}
+
+static inline uint8_t
+isp_p3_clamp_u8(float v, float lo, float hi)
+{
+	if (v < lo) v = lo;
+	else if (v > hi) v = hi;
+	return (uint8_t)(v + 0.5f);
+}
+
+bool
+isp_convert_nv12_srgb_to_p3_slice(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+{
+	if (y == NULL || uv == NULL || width < 2u || height < 2u ||
+	    width > 16384u || height > 16384u || (width & 1u) != 0u || (height & 1u) != 0u ||
+	    y_stride < (size_t)width || uv_stride < (size_t)width ||
+	    first_row >= end_row || end_row > height ||
+	    (first_row & 1u) != 0u || (end_row & 1u) != 0u) {
+		return false;
+	}
+	isp_p3_ensure_luts();
+
+	/* Exact CIE 1931 D65 sRGB -> Display P3 matrix coefficients (rows sum to 1.0000000) */
+	const float m00 = kSrgbToDisplayP3[0][0], m01 = kSrgbToDisplayP3[0][1];
+	const float m10 = kSrgbToDisplayP3[1][0], m11 = kSrgbToDisplayP3[1][1];
+	const float m20 = kSrgbToDisplayP3[2][0], m21 = kSrgbToDisplayP3[2][1], m22 = kSrgbToDisplayP3[2][2];
+
+	if (!video_range) {
+		/* Full-range ITU-R BT.601 ('420f' stills matching JPEG/HEIC nclx matrix=6, full_range=1) */
+		for (uint32_t r = first_row; r < end_row; r += 2u) {
+			uint8_t *y0 = y + (size_t)r * y_stride;
+			uint8_t *y1 = y0 + y_stride;
+			uint8_t *uvr = uv + (size_t)(r >> 1) * uv_stride;
+			for (uint32_t c = 0u; c < width; c += 2u) {
+				uint8_t cb_u = uvr[c];
+				uint8_t cr_u = uvr[c + 1u];
+				if (cb_u == 128u && cr_u == 128u) {
+					continue; /* neutral grays are bit-exact identity under kSrgbToDisplayP3 */
+				}
+				float cb_f = (float)((int)cb_u - 128);
+				float cr_f = (float)((int)cr_u - 128);
+				float dr =  1.402000f * cr_f;
+				float dg = -0.344136f * cb_f - 0.714136f * cr_f;
+				float db =  1.772000f * cb_f;
+
+				float ys[4] = {
+					(float)y0[c], (float)y0[c + 1u],
+					(float)y1[c], (float)y1[c + 1u],
+				};
+				float rsum = 0.0f, gsum = 0.0f, bsum = 0.0f;
+				uint8_t yo[4];
+				for (int k = 0; k < 4; k++) {
+					float lr = isp_p3_eotf_srgb255(ys[k] + dr);
+					float lg = isp_p3_eotf_srgb255(ys[k] + dg);
+					float lb = isp_p3_eotf_srgb255(ys[k] + db);
+					float pr = isp_p3_oetf_to255(m00 * lr + m01 * lg);
+					float pg = isp_p3_oetf_to255(m10 * lr + m11 * lg);
+					float pb = isp_p3_oetf_to255(m20 * lr + m21 * lg + m22 * lb);
+					yo[k] = isp_p3_clamp_u8(0.299000f * pr + 0.587000f * pg + 0.114000f * pb,
+					    0.0f, 255.0f);
+					rsum += pr;
+					gsum += pg;
+					bsum += pb;
+				}
+				y0[c] = yo[0];
+				y0[c + 1u] = yo[1];
+				y1[c] = yo[2];
+				y1[c + 1u] = yo[3];
+				float rm = 0.25f * rsum, gm = 0.25f * gsum, bm = 0.25f * bsum;
+				uvr[c] = isp_p3_clamp_u8(128.0f - 0.168736f * rm - 0.331264f * gm + 0.500000f * bm,
+				    0.0f, 255.0f);
+				uvr[c + 1u] = isp_p3_clamp_u8(128.0f + 0.500000f * rm - 0.418688f * gm - 0.081312f * bm,
+				    0.0f, 255.0f);
+			}
+		}
+	} else {
+		/* Video-range ITU-R BT.709 ('420v' preview/video matching CoreVideo ITU_R_709_2 matrix) */
+		const float y_dec_scale = 255.0f / 219.0f;
+		const float y_enc_scale = 219.0f / 255.0f;
+		const float c_enc_scale = 224.0f / 255.0f;
+		for (uint32_t r = first_row; r < end_row; r += 2u) {
+			uint8_t *y0 = y + (size_t)r * y_stride;
+			uint8_t *y1 = y0 + y_stride;
+			uint8_t *uvr = uv + (size_t)(r >> 1) * uv_stride;
+			for (uint32_t c = 0u; c < width; c += 2u) {
+				uint8_t cb_u = uvr[c];
+				uint8_t cr_u = uvr[c + 1u];
+				if (cb_u == 128u && cr_u == 128u) {
+					continue;
+				}
+				float cb_f = (float)((int)cb_u - 128);
+				float cr_f = (float)((int)cr_u - 128);
+				float dr =  1.79274107f * cr_f;
+				float dg = -0.21324861f * cb_f - 0.53290933f * cr_f;
+				float db =  2.11240179f * cb_f;
+
+				float ys[4] = {
+					((float)((int)y0[c] - 16)) * y_dec_scale,
+					((float)((int)y0[c + 1u] - 16)) * y_dec_scale,
+					((float)((int)y1[c] - 16)) * y_dec_scale,
+					((float)((int)y1[c + 1u] - 16)) * y_dec_scale,
+				};
+				float rsum = 0.0f, gsum = 0.0f, bsum = 0.0f;
+				uint8_t yo[4];
+				for (int k = 0; k < 4; k++) {
+					float lr = isp_p3_eotf_srgb255(ys[k] + dr);
+					float lg = isp_p3_eotf_srgb255(ys[k] + dg);
+					float lb = isp_p3_eotf_srgb255(ys[k] + db);
+					float pr = isp_p3_oetf_to255(m00 * lr + m01 * lg);
+					float pg = isp_p3_oetf_to255(m10 * lr + m11 * lg);
+					float pb = isp_p3_oetf_to255(m20 * lr + m21 * lg + m22 * lb);
+					yo[k] = isp_p3_clamp_u8(16.0f + y_enc_scale *
+					    (0.212600f * pr + 0.715200f * pg + 0.072200f * pb), 16.0f, 235.0f);
+					rsum += pr;
+					gsum += pg;
+					bsum += pb;
+				}
+				y0[c] = yo[0];
+				y0[c + 1u] = yo[1];
+				y1[c] = yo[2];
+				y1[c + 1u] = yo[3];
+				float rm = 0.25f * rsum, gm = 0.25f * gsum, bm = 0.25f * bsum;
+				uvr[c] = isp_p3_clamp_u8(128.0f + c_enc_scale *
+				    (-0.114572f * rm - 0.385428f * gm + 0.500000f * bm), 16.0f, 240.0f);
+				uvr[c + 1u] = isp_p3_clamp_u8(128.0f + c_enc_scale *
+				    ( 0.500000f * rm - 0.454153f * gm - 0.045847f * bm), 16.0f, 240.0f);
+			}
+		}
+	}
+	return true;
+}
+
+bool
+isp_convert_nv12_srgb_to_p3(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range)
+{
+	return isp_convert_nv12_srgb_to_p3_slice(y, y_stride, uv, uv_stride, width, height, 0u, height, video_range);
+}

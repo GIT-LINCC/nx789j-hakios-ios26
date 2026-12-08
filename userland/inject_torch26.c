@@ -3342,6 +3342,32 @@ coerce_source_format_to_8bit(id fmt)
 	return fmt8;
 }
 
+/* REDWOOD_TORCH_W21_CS_BEGIN */
+/*
+ * Wave 21 Display P3 (P3_D65) Source ColorSpace Clamp Policy (pure C11, host-testable):
+ *   - ColorSpace 0 = sRGB/BT.709, 1 = Display P3 (P3_D65), 2 = HLG_BT2020, 3 = PQ_BT2020.
+ *   - When 10-bit HDR10/HLG video is enabled, preserve all requested ColorSpaces [0..3].
+ *   - In 8-bit SDR mode, preserve both sRGB (0) AND Display P3 (1) (even when a 10-bit format
+ *     was coerced to 8-bit 420v/420f!), and step down 10-bit-only BT.2020 HDR (cs >= 2) to
+ *     Display P3 (1) instead of clipping wide-color captures down to sRGB (0).
+ */
+static inline int
+rw_clamp_source_color_space(int cs, bool hdr10_enabled, bool coerced_10bit_to_8bit)
+{
+	(void)coerced_10bit_to_8bit;
+	if (cs < 0) {
+		return 0;
+	}
+	if (hdr10_enabled) {
+		return cs <= 3 ? cs : 2;
+	}
+	if (cs >= 2) {
+		return 1; /* 8-bit wide-color Display P3 (P3_D65) */
+	}
+	return cs; /* preserve explicit 0 (sRGB) and 1 (P3_D65) */
+}
+/* REDWOOD_TORCH_W21_CS_END */
+
 static id
 src_cfg_init_xpc(id self, SEL selector, id xpc)
 {
@@ -3360,16 +3386,18 @@ src_cfg_init_xpc(id self, SEL selector, id xpc)
 		CFRelease((CFTypeRef)fmt8);
 	}
 	int cs = ((int (*)(id, SEL))objc_msgSend)(obj, sel_registerName("colorSpace"));
-	if (!hdr10_video_enabled() && (cs >= 2 || (fmt8 != nil && cs != 0))) {
+	int clamped_cs = rw_clamp_source_color_space(cs, hdr10_video_enabled(), fmt8 != nil);
+	if (clamped_cs != cs) {
 		static unsigned cs_log;
 		if (cs_log < 16) {
 			cs_log++;
-			say("redwood: media: clamped source colorSpace %d -> 0 (sRGB)\n", cs);
+			say("redwood: media: clamped source colorSpace %d -> %d (%s)\n", cs, clamped_cs,
+			    clamped_cs == 1 ? "P3_D65" : "sRGB");
 		}
 		if (original_src_cfg_set_cs != NULL) {
-			((void (*)(id, SEL, int))original_src_cfg_set_cs)(obj, sel_registerName("setColorSpace:"), 0);
+			((void (*)(id, SEL, int))original_src_cfg_set_cs)(obj, sel_registerName("setColorSpace:"), clamped_cs);
 		} else {
-			((void (*)(id, SEL, int))objc_msgSend)(obj, sel_registerName("setColorSpace:"), 0);
+			((void (*)(id, SEL, int))objc_msgSend)(obj, sel_registerName("setColorSpace:"), clamped_cs);
 		}
 	}
 	return obj;
@@ -3390,9 +3418,7 @@ src_cfg_set_req_fmt(id self, SEL selector, id fmt)
 static void
 src_cfg_set_cs(id self, SEL selector, int cs)
 {
-	if (!hdr10_video_enabled() && cs >= 2) {
-		cs = 0;
-	}
+	cs = rw_clamp_source_color_space(cs, hdr10_video_enabled(), false);
 	((void (*)(id, SEL, int))original_src_cfg_set_cs)(self, selector, cs);
 }
 

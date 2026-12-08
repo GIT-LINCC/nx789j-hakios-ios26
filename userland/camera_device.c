@@ -132,10 +132,28 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_AFStable", "kFigCaptureStreamMetadata_FocusPeakSumArray",
 };
 static CFStringRef md_key[MD_KEYS];
-enum { MD_OPT_OIS_MODE = 0, MD_OPT_OIS_ACTIVE, MD_OPT_KEYS };
+enum {
+	MD_OPT_OIS_MODE = 0,
+	MD_OPT_OIS_ACTIVE,
+	MD_OPT_FOCAL_LENGTH,
+	MD_OPT_FOCAL_LEN_35MM,
+	MD_OPT_FNUMBER,
+	MD_OPT_ISO_SPEED,
+	MD_OPT_ISO_BASE,
+	MD_OPT_BRIGHTNESS,
+	MD_OPT_DIGITAL_ZOOM,
+	MD_OPT_KEYS
+};
 static const char *const md_opt_names[MD_OPT_KEYS] = {
 	"kFigCaptureStreamMetadata_OISMode",
 	"kFigCaptureStreamMetadata_OpticalImageStabilizationActive",
+	"kFigCaptureStreamMetadata_FocalLength",
+	"kFigCaptureStreamMetadata_FocalLenIn35mmFilm",
+	"kFigCaptureStreamMetadata_Fnumber",
+	"kFigCaptureStreamMetadata_ISOSpeedRating",
+	"kFigCaptureStreamMetadata_ISOBase",
+	"kFigCaptureStreamMetadata_BrightnessValue",
+	"kFigCaptureStreamMetadata_DigitalZoomRatio",
 };
 static CFStringRef md_opt_key[MD_OPT_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
@@ -378,7 +396,8 @@ static const struct prop stream_props[] = {
 	{ "SupportedFormatsArray", "Collection", "ReadOnly" },
 	{ "MaxZoomFactor", "Number", "ReadOnly" }, { "SupportedColorSpaces", "Collection", "ReadOnly" },
 	{ "HasAutoFocusPositionSensor", "Boolean", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" },
-	{ "PixelSize", "Number", "ReadOnly" }, { "FormatIndex", "Number", "ReadWrite" }, { "MinimumFrameRate", "Number", "ReadWrite" }, { "MaximumFrameRate", "Number", "ReadWrite" },
+	{ "PixelSize", "Number", "ReadOnly" }, { "FocalLength", "Number", "ReadOnly" },
+	{ "LensFNumber", "Number", "ReadOnly" }, { "FormatIndex", "Number", "ReadWrite" }, { "MinimumFrameRate", "Number", "ReadWrite" }, { "MaximumFrameRate", "Number", "ReadWrite" },
 	{ "MaximumAllowedFrameRate", "Number", "ReadWrite" }, { "VideoOutputConfigurations", "Collection", "ReadWrite" },
 	{ "VideoOutputsEnabled", "Collection", "ReadWrite" }, { "VideoOutputHandlers", "Collection", "WriteOnly" },
 	{ "DeferAdditionOfAttachments", "Boolean", "ReadWrite" },
@@ -565,6 +584,93 @@ colour_attachments_video(void)
 	return attachments;
 }
 
+/* VideoOutputsColorInfo 3-key dict for sRGB '420v' matching +[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:2] */
+static CFDictionaryRef
+colour_attachments_video_info(void)
+{
+	static CFDictionaryRef attachments;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
+		    kCVImageBufferTransferFunctionKey };
+		const void *values[] = { kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+		    kCVImageBufferTransferFunction_ITU_R_709_2 };
+
+		attachments = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+	});
+	return attachments;
+}
+
+/* Display P3 full-range stills ('420f'): P3_D65 primaries, BT.601 full-range matrix, ITU_R_709_2 transfer
+ * (matches iOS 26 +[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:3] exact 3-key dictionary) */
+static CFDictionaryRef
+colour_attachments_p3(void)
+{
+	static CFDictionaryRef attachments;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
+		    kCVImageBufferTransferFunctionKey };
+		const void *values[] = { kCVImageBufferColorPrimaries_P3_D65, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+		    kCVImageBufferTransferFunction_ITU_R_709_2 };
+
+		attachments = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+	});
+	return attachments;
+}
+
+/* VideoOutputsColorInfo 3-key dict for Display P3 '420v' matching +[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:4] */
+static CFDictionaryRef
+colour_attachments_p3_video_info(void)
+{
+	static CFDictionaryRef attachments;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
+		    kCVImageBufferTransferFunctionKey };
+		const void *values[] = { kCVImageBufferColorPrimaries_P3_D65, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+		    kCVImageBufferTransferFunction_ITU_R_709_2 };
+
+		attachments = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+	});
+	return attachments;
+}
+
+/* Display P3 video/preview ('420v' TV-range): P3_D65 primaries, BT.709 matrix & transfer + Left chroma siting */
+static CFDictionaryRef
+colour_attachments_p3_video(void)
+{
+	static CFDictionaryRef attachments;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const void *keys[] = {
+			kCVImageBufferColorPrimariesKey,
+			kCVImageBufferYCbCrMatrixKey,
+			kCVImageBufferTransferFunctionKey,
+			kCVImageBufferChromaLocationTopFieldKey,
+			kCVImageBufferChromaLocationBottomFieldKey,
+		};
+		const void *values[] = {
+			kCVImageBufferColorPrimaries_P3_D65,
+			kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+			kCVImageBufferTransferFunction_ITU_R_709_2,
+			kCVImageBufferChromaLocation_Left,
+			kCVImageBufferChromaLocation_Left,
+		};
+
+		attachments = CFDictionaryCreate(NULL, keys, values, 5, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+	});
+	return attachments;
+}
+
 /* 10-bit HDR HLG ('x420'/'xf20' / ColorSpace=2): canonical ITU-R BT.2020 primaries & matrix, ITU-R BT.2100 HLG transfer + Left chroma siting */
 static CFDictionaryRef
 colour_attachments_hlg(void)
@@ -721,6 +827,7 @@ struct stream {
 	double          min_fps, max_fps, max_allowed_fps;
 	bool            video_recording;
 	int             color_space;    /* 0=sRGB/BT709, 1=P3_D65, 2=HLG_BT2020, 3=PQ_BT2020 */
+	bool            color_space_explicit; /* true after explicit ColorSpace property write */
 	bool            ae_locked;      /* LockAENow / UnlockAENow */
 	bool            awb_locked;     /* LockAWBNow / UnlockAWBNow */
 	bool            timelapse_capture; /* TimeLapseCapture property */
@@ -834,6 +941,7 @@ static uint64_t cam_ticks_to_ns_safe(uint64_t ticks, uint32_t numer, uint32_t de
 static bool stream_torch_backoff_allow(bool want_on);
 static void stream_torch_backoff_record_ok(bool was_on);
 static uint64_t stream_torch_backoff_record_fault(void);
+static void cam_stream_lens_specs(uint32_t sensor, double *focal_mm_out, double *f_number_out);
 
 static OSStatus
 stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
@@ -868,6 +976,14 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = CFRetain(s->formats);
 	} else if (key_is(key, "PixelSize")) {
 		value = number_f(s->camera->pixel_size);
+	} else if (key_is(key, "FocalLength")) {
+		double fl_mm = 5.43, f_num = 1.88;
+		cam_stream_lens_specs(s->camera != NULL ? s->camera->sensor : 1u, &fl_mm, &f_num);
+		value = number_f(fl_mm);
+	} else if (key_is(key, "LensFNumber")) {
+		double fl_mm = 5.43, f_num = 1.88;
+		cam_stream_lens_specs(s->camera != NULL ? s->camera->sensor : 1u, &fl_mm, &f_num);
+		value = number_f(f_num);
 	} else if (key_is(key, "FormatIndex")) {
 		pthread_mutex_lock(&s->lock);
 		int fi = s->format_index;
@@ -984,13 +1100,37 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = d;
 	} else if (key_is(key, "VideoOutputsColorInfo")) {
 		CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
+		uint32_t out_pf[PICTURE_OUTPUTS] = { 0u, 0u, 0u, 0u };
 		pthread_mutex_lock(&s->lock);
 		int cs = s->color_space;
+		for (int i = 0; i < PICTURE_OUTPUTS; i++) {
+			CFDictionaryRef oc = s->out[i].config;
+			if (oc != NULL) {
+				CFTypeRef pf_v = CFDictionaryGetValue(oc, CFSTR("PixelFormat"));
+				if (pf_v == NULL) {
+					pf_v = CFDictionaryGetValue(oc, CFSTR("PixelFormatType"));
+				}
+				int64_t pf_i = 0;
+				if (pf_v != NULL && CFGetTypeID(pf_v) == CFNumberGetTypeID() &&
+				    CFNumberGetValue((CFNumberRef)pf_v, kCFNumberSInt64Type, &pf_i)) {
+					out_pf[i] = (uint32_t)pf_i;
+				}
+			}
+		}
 		pthread_mutex_unlock(&s->lock);
-		CFDictionaryRef ca = (cs == 2) ? colour_attachments_hlg() :
-		    (cs == 3 ? colour_attachments_pq() : colour_attachments());
 
 		for (int i = 0; i < PICTURE_OUTPUTS; i++) {
+			bool vr = (out_pf[i] == PF_420V || out_pf[i] == PF_X420 || out_pf[i] == PF_X422);
+			CFDictionaryRef ca;
+			if (cs == 2) {
+				ca = colour_attachments_hlg();
+			} else if (cs == 3) {
+				ca = colour_attachments_pq();
+			} else if (cs == 1) {
+				ca = vr ? colour_attachments_p3_video_info() : colour_attachments_p3();
+			} else {
+				ca = vr ? colour_attachments_video_info() : colour_attachments();
+			}
 			put(d, output_names[i], CFRetain(ca));
 		}
 		value = d;
@@ -1015,7 +1155,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		dispatch_once(&cs_once, ^{
 			CFNumberRef cs_arr[3] = { number_i(0), number_i(1), number_i(2) };
 			cs_hdr_cached = CFArrayCreate(NULL, (const void **)cs_arr, 3, &kCFTypeArrayCallBacks);
-			cs_sdr_cached = CFArrayCreate(NULL, (const void **)&cs_arr[0], 1, &kCFTypeArrayCallBacks);
+			cs_sdr_cached = CFArrayCreate(NULL, (const void **)cs_arr, 2, &kCFTypeArrayCallBacks);
 			CFRelease(cs_arr[0]);
 			CFRelease(cs_arr[1]);
 			CFRelease(cs_arr[2]);
@@ -1415,6 +1555,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		pthread_mutex_lock(&s->lock);
 		int prev = s->color_space;
 		s->color_space = (int)cs;
+		s->color_space_explicit = true;
 		pthread_mutex_unlock(&s->lock);
 		if (prev != (int)cs) {
 			say("stream: ColorSpace %d -> %d", prev, (int)cs);

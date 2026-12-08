@@ -308,6 +308,16 @@ void isp_downscale_p010_slice(const uint16_t *src_y, size_t src_y_stride_bytes,
     uint16_t *dst_y, size_t dst_y_stride_bytes, uint16_t *dst_uv, size_t dst_uv_stride_bytes,
     uint32_t dst_w, uint32_t dst_h, uint32_t first_row, uint32_t end_row);
 
+/*
+ * Wave 21: Exact CIE 1931 D65 colorimetric NV12 sRGB/BT.709 -> Display P3 (P3_D65) gamut transform
+ * (IEC 61966-2-1 EOTF -> exact kSrgbToDisplayP3 3x3 matrix -> IEC 61966-2-1 OETF; zero tone-curve
+ * modification; Cb=Cr=128 neutrals are bit-exact identity; thread-safe lock-free slice execution).
+ */
+bool isp_convert_nv12_srgb_to_p3_slice(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range);
+bool isp_convert_nv12_srgb_to_p3(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range);
+
 /* ---- Phase V3 Pillar 2: Adaptive Time-Lapse Capture Engine ----------------------------------------- */
 
 struct isp_timelapse {

@@ -111,11 +111,37 @@ isp_gpu_fill_params(struct isp_gpu_params *p, const struct isp *isp,
 
 	float inv_white = 1.0f / (float)(f->black < 1023u ? (1023u - f->black) : 1u);
 	float dig = isp->digital > 0.0f ? isp->digital : 1.0f;
+	float base_m[3][3];
 	for (int j = 0; j < 3; j++) {
 		float scale = isp->wb[j] * dig * inv_white;
-		p->m0[j] = isp->ccm[0][j] * scale;
-		p->m1[j] = isp->ccm[1][j] * scale;
-		p->m2[j] = isp->ccm[2][j] * scale;
+		base_m[0][j] = isp->ccm[0][j] * scale;
+		base_m[1][j] = isp->ccm[1][j] * scale;
+		base_m[2][j] = isp->ccm[2][j] * scale;
+	}
+	/* Wave 21: Honor Display P3 (CIE 1931 D65) / BT.2020 linear output gamut identically to CPU pipe_init(). */
+	if (isp->output_gamut == ISP_GAMUT_DISPLAY_P3 || isp->output_gamut == ISP_GAMUT_BT2020) {
+		static const float k_srgb_to_p3[3][3] = {
+			{ 0.8224620f, 0.1775380f, 0.0000000f },
+			{ 0.0331942f, 0.9668058f, 0.0000000f },
+			{ 0.0170826f, 0.0723974f, 0.9105200f },
+		};
+		static const float k_709_to_2020[3][3] = {
+			{ 0.6274039f, 0.3292830f, 0.0433131f },
+			{ 0.0690973f, 0.9195404f, 0.0113623f },
+			{ 0.0163914f, 0.0880133f, 0.8955953f },
+		};
+		const float (*gm)[3] = (isp->output_gamut == ISP_GAMUT_DISPLAY_P3) ? k_srgb_to_p3 : k_709_to_2020;
+		for (int j = 0; j < 3; j++) {
+			p->m0[j] = gm[0][0] * base_m[0][j] + gm[0][1] * base_m[1][j] + gm[0][2] * base_m[2][j];
+			p->m1[j] = gm[1][0] * base_m[0][j] + gm[1][1] * base_m[1][j] + gm[1][2] * base_m[2][j];
+			p->m2[j] = gm[2][0] * base_m[0][j] + gm[2][1] * base_m[1][j] + gm[2][2] * base_m[2][j];
+		}
+	} else {
+		for (int j = 0; j < 3; j++) {
+			p->m0[j] = base_m[0][j];
+			p->m1[j] = base_m[1][j];
+			p->m2[j] = base_m[2][j];
+		}
 	}
 	p->m0[3] = isp->drc >= 1.0f ? isp->drc : 1.0f;
 
