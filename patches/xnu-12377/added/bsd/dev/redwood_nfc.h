@@ -2,14 +2,17 @@
 /*
  * redwood_nfc.h -- SM8750 (NX789J) NXP SN300 & ST ST21NFC Dual-Chip Auto-Probe NCI 2.0 Driver.
  *
- * Exact hardware wiring verified against H:\unixnu-refs\device-dump\nx789j-stock.dts
- * and L:\hakios-artifacts\nx789j\vendor-periph-dump\periph_probe.txt:
+ * Exact hardware wiring verified against H:\unixnu-refs\device-dump\nx789j-stock.dts,
+ * L:\hakios-artifacts\nx789j\vendor-periph-dump\periph_probe.txt, and regulator_summary_all.txt:
  *   - QUP1 SE0 I2C : /soc/qcom,qupv3_1_geni_se@ac0000/i2c@a80000 (Linux i2c-5, 1 MHz, SPI 353)
- *   - I2C Pins     : TLMM GPIO 32 (SDA, qup1_se0_l0) / GPIO 33 (SCL, qup1_se0_l1), qcom,i2c_pull
- *   - Control Pins : VEN/RESET = TLMM GPIO 34 (0x22), CLK_REQ = TLMM GPIO 35 (0x23),
- *                    IRQ = TLMM GPIO 75 (0x4b, bias-pull-down)
- *   - Dual DT Nodes: nq@28 (qcom,sn-nci, NXP SN300, addr 0x28) +
- *                    st21nfc@08 (st,st21nfc, ST ST21NFC/ST54, addr 0x08) on identical pins!
+ *   - I2C Pins     : TLMM GPIO 32 (SDA, qup1_se0_l0, eGPIO bit11) / GPIO 33 (SCL, qup1_se0_l1, eGPIO bit11), qcom,i2c_pull
+ *   - Control Pins : VEN/RESET = TLMM GPIO 34 (0x22, eGPIO), CLK_REQ = TLMM GPIO 35 (0x23, eGPIO),
+ *                    IRQ = TLMM GPIO 75 (0x4b, APSS bias-pull-down), eSE nRESET = GPIO 46 (0x2e, st54spi@0)
+ *   - TZ Boundary  : qcom,gpios-reserved = {40,41,42,43,74}; NONE of NFC GPIO 32/33/34/35/46/75 are TZ-reserved.
+ *   - Power Rails  : Zero dedicated PMIC LDO node in stock DT (VBAT + always-on 1.8V IO rail, pmic_wr=0).
+ *   - Dual DT Nodes: Nubia board overlay adds st21nfc@08 (st,st21nfc, ST54J combo, addr 0x08, phandle 0x87a)
+ *                    + st54spi@0 (st,st54spi, power_mode="ST54J", phandle 0x87b) alongside SM8750 ref
+ *                    nq@28 (qcom,sn-nci, NXP SN300, addr 0x28) on identical pins!
  */
 #ifndef _REDWOOD_NFC_H_
 #define _REDWOOD_NFC_H_
@@ -28,6 +31,7 @@
 #define RWNFC_PIN_SCL               33u     /* qup1_se0_l1, phandle 0x278 */
 #define RWNFC_PIN_VEN               34u     /* 0x22: qcom,sn-ven / reset-gpios */
 #define RWNFC_PIN_CLKREQ            35u     /* 0x23: qcom,sn-clkreq / clkreq-gpios */
+#define RWNFC_PIN_ESE_NRESET        46u     /* 0x2e: st54spi@0 (ST54J) gpio-power_nreset-std */
 #define RWNFC_PIN_IRQ               75u     /* 0x4b: qcom,sn-irq / irq-gpios */
 
 #define RWNFC_I2C_ADDR_SN300        0x28u   /* nq@28: qcom,sn-nci (NXP SN300) */
@@ -170,6 +174,15 @@ struct rwnfc_probe_ro {
 	uint32_t i2c_writes;        /* Invariant: MUST remain 0 for read-only probe! */
 };
 
+/* Wave 24 strictly read-only TLMM pin-ownership & pull-up diagnostic (0 MMIO/I2C/PMIC writes).
+ * Kept separate from struct rwnfc_probe_ro so RWNFC_IOC_PROBE_RO (40B) binary ABI stays frozen. */
+struct rwnfc_bus_diag_ro {
+	uint32_t valid;             /* 1 if TLMM_GPIO_CFG diagnostic fields were sampled read-only */
+	uint32_t egpio_ap_mask;     /* bit0..4: NFC_CFG_EGPIO_ENABLE (bit 12) for GPIO32/33/34/35/75 */
+	uint32_t i2c_pull_mask;     /* bit0=SDA32, bit1=SCL33: pull-up / qcom,i2c_pull enabled */
+	uint32_t ese_nreset_level;  /* GPIO46 (st54spi@0 ST54J nRESET) read-only input level */
+};
+
 /* Platform HAL for clean-room kernel + ASan/UBSan host tests */
 struct rwnfc_ops {
 	void *cookie;
@@ -183,6 +196,8 @@ struct rwnfc_ops {
 	int  (*i2c_probe_ro)(void *cookie, uint8_t addr);
 	bool (*get_ven)(void *cookie);
 	void (*get_bus_lines)(void *cookie, bool *sda_high, bool *scl_high, uint32_t *egpio_mask);
+	/* Optional Wave-24 strictly read-only TLMM CFG diagnostic hook (0 MMIO/I2C/PMIC writes) */
+	void (*get_bus_diag)(void *cookie, struct rwnfc_bus_diag_ro *diag_out);
 };
 
 struct rwnfc_ctx {
@@ -229,7 +244,14 @@ struct rwnfc_ctx {
 void rwnfc_ctx_init(struct rwnfc_ctx *ctx, const struct rwnfc_ops *ops);
 bool rwnfc_validate_frame(const uint8_t *buf, uint32_t len);
 int  rwnfc_probe_ro(struct rwnfc_ctx *ctx, struct rwnfc_probe_ro *out);
+int  rwnfc_probe_ro_diag(struct rwnfc_ctx *ctx, struct rwnfc_probe_ro *pr_out,
+                         struct rwnfc_bus_diag_ro *diag_out);
+const char *rwnfc_probe_ro_state(const struct rwnfc_probe_ro *pr,
+                                 const struct rwnfc_bus_diag_ro *diag);
 int  rwnfc_format_probe_ro(const struct rwnfc_probe_ro *pr, char *dst, size_t cap);
+int  rwnfc_format_probe_ro_diag(const struct rwnfc_probe_ro *pr,
+                                const struct rwnfc_bus_diag_ro *diag,
+                                char *dst, size_t cap);
 int  rwnfc_hw_reset(struct rwnfc_ctx *ctx, enum rwnfc_chip_type chip);
 int  rwnfc_power_down(struct rwnfc_ctx *ctx);
 void rwnfc_release_cleanup(struct rwnfc_ctx *ctx);

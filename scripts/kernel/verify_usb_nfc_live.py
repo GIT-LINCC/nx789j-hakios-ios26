@@ -93,6 +93,17 @@ STOCK_THERMAL_LEVELS: dict[int, tuple[str, int]] = {
 }
 
 ALLOWED_NFC_HINTS = {"none", "nxp-sn300", "st-st21nfc"}
+ALLOWED_NFC_PROBE_STATES = {
+    "active_sn300",
+    "active_st21",
+    "powered_no_ack",
+    "powered_bus_low",
+    "standby_egpio_island",
+    "standby_unpulled",
+    "standby_rail_gated",
+    "standby_idle",
+    "standby_bus_asym",
+}
 
 # Strictly read-only COM7 command allowlist (exact command prefixes)
 READONLY_COM7_COMMANDS = (
@@ -156,7 +167,7 @@ def parse_nfc_probe(line: str) -> dict[str, Any]:
     missing = [k for k in req if k not in kv]
     if missing:
         raise ValueError(f"hw.nx789j_nfc_probe missing keys: {missing}")
-    return {
+    out: dict[str, Any] = {
         "sda": _parse_int(kv["sda"], "sda"),
         "scl": _parse_int(kv["scl"], "scl"),
         "ven": _parse_int(kv["ven"], "ven"),
@@ -168,6 +179,12 @@ def parse_nfc_probe(line: str) -> dict[str, Any]:
         "hint": kv["hint"],
         "i2c_wr": _parse_int(kv["i2c_wr"], "i2c_wr"),
     }
+    for opt_k in ("egpio_ap", "i2c_pull", "ese_rst"):
+        if opt_k in kv:
+            out[opt_k] = _parse_int(kv[opt_k], opt_k)
+    if "state" in kv:
+        out["state"] = kv["state"]
+    return out
 
 
 def parse_nfc_stats(line: str) -> dict[str, Any]:
@@ -423,7 +440,7 @@ def parse_usb_ncm_stats(line: str) -> dict[str, Any]:
         if sk not in kv:
             raise ValueError(f"hw.nx789j_usb_ncm_stats missing key {sk!r}")
         out[sk] = kv[sk]
-    for opt_k in ("rsn", "reqs", "stalls", "notif_tx", "notif_st", "ep11", "rx_err", "tx_err", "ip_st", "dhcp_rx", "dhcp_tx"):
+    for opt_k in ("rsn", "reqs", "stalls", "notif_tx", "notif_st", "ep11", "rx_err", "tx_err", "ip_st", "dhcp_rx", "dhcp_tx", "tx_zc", "rx_zc"):
         if opt_k in kv:
             out[opt_k] = _parse_int(kv[opt_k], opt_k)
     return out
@@ -548,6 +565,20 @@ def verify_snapshot(
             f"sda={nfc['sda']} scl={nfc['scl']} ven={nfc['ven']} (expect 1/1 idle-high, or 0/0 rail-gated when ven=0)")
         rec("NFC_HINT_ENUM", nfc["hint"] in ALLOWED_NFC_HINTS, f"hint={nfc['hint']}")
         rec("NFC_EGPIO_RANGE", 0 <= nfc["egpio"] <= 0x1F, f"egpio={nfc['egpio']:#x}")
+        if "egpio_ap" in nfc:
+            ap_ok = 0 <= nfc["egpio_ap"] <= 0x1F and (nfc["egpio_ap"] & ~nfc["egpio"]) == 0
+            rec("NFC_EGPIO_AP_RANGE", ap_ok, f"egpio_ap={nfc['egpio_ap']:#x} egpio={nfc['egpio']:#x}")
+        if "i2c_pull" in nfc:
+            rec("NFC_I2C_PULL_RANGE", 0 <= nfc["i2c_pull"] <= 0x3, f"i2c_pull={nfc['i2c_pull']:#x}")
+        if "ese_rst" in nfc:
+            rec("NFC_ESE_RST_RANGE", nfc["ese_rst"] in (0, 1), f"ese_rst={nfc['ese_rst']}")
+        if "state" in nfc:
+            st_s = nfc["state"]
+            st_ok = (
+                st_s in ALLOWED_NFC_PROBE_STATES
+                and (st_s.startswith("standby_") if nfc["ven"] == 0 else (st_s.startswith("active_") or st_s.startswith("powered_")))
+            )
+            rec("NFC_PROBE_STATE_VALID", st_ok, f"ven={nfc['ven']} state={st_s}")
         if nfc["ven"] == 0:
             rec("NFC_STANDBY_NO_ACK", nfc["sn300_ack"] == 0 and nfc["st21_ack"] == 0,
                 f"ven=0 requires sn300_ack=0 st21_ack=0, got {nfc['sn300_ack']}/{nfc['st21_ack']}")
@@ -590,6 +621,9 @@ def verify_snapshot(
         expected_mw = (pd["live_mv"] * pd["live_ma"]) // 1000
         rec("PD_POWER_MATH", abs(pd["live_mw"] - expected_mw) <= 5,
             f"live_mw={pd['live_mw']} expected={expected_mw}")
+        tdc = pd["temp_dc"]
+        rec("PD_TEMP_BOUNDS", tdc == -2730 or (-200 <= tdc <= 1000),
+            f"temp_dc={tdc} (expect -200..1000 deci-C or -2730 cold-boot sentinel)")
         if pd["online"] == 0:
             rec("PD_OFFLINE_CLEAR", pd["pps"] == 0 and pd["epr"] == 0,
                 f"online=0 requires pps=0 epr=0, got pps={pd['pps']} epr={pd['epr']}")
@@ -617,6 +651,10 @@ def verify_snapshot(
     if pd is not None and th is not None:
         rec("CROSS_ONLINE_MATCH", pd["online"] == th["chg"],
             f"pd.online={pd['online']} thermal.chg={th['chg']}")
+        if pd["online"] == 1 and th["batt_deci_c"] is not None:
+            tdc_ok = -200 <= pd["temp_dc"] <= 1000
+            rec("PD_TEMP_ONLINE_POPULATED", tdc_ok,
+                f"online=1 batt_deci_c={th['batt_deci_c']} pd.temp_dc={pd['temp_dc']} (must fuse live temp, not -2730)")
 
     # 6. Optional NFC stats check
     nstats = parsed.get("hw.nx789j_nfc_stats")
@@ -673,6 +711,19 @@ def verify_snapshot(
         )
         rec("NCM_COUNTERS_NONNEG", cnt_ok,
             f"rx={ncm['rx_ntb']}/{ncm['rx_pkt']}/{ncm['rx_bytes']}B tx={ncm['tx_ntb']}/{ncm['tx_pkt']}/{ncm['tx_bytes']}B")
+        if "tx_zc" in ncm or "rx_zc" in ncm:
+            tx_zc = ncm.get("tx_zc", 0)
+            rx_zc = ncm.get("rx_zc", 0)
+            dhcp_tx = ncm.get("dhcp_tx", 0)
+            dhcp_rx = ncm.get("dhcp_rx", 0)
+            zc_ok = (
+                0 <= tx_zc <= ncm["tx_pkt"]
+                and 0 <= rx_zc <= ncm["rx_pkt"]
+                and (ncm["tx_pkt"] <= dhcp_tx + 4 or tx_zc > 0)
+                and (ncm["rx_pkt"] <= dhcp_rx + 4 or rx_zc > 0)
+            )
+            rec("NCM_ZCOPY_CONSISTENT", zc_ok,
+                f"tx_zc={tx_zc}/{ncm['tx_pkt']} rx_zc={rx_zc}/{ncm['rx_pkt']}")
 
     # 8. Optional Wave 18 USB MTP 1.1 (/dev/redwood-mtp) telemetry
     if "hw.nx789j_usb_mtp_stats" in raw_lines:
@@ -700,6 +751,7 @@ def verify_snapshot(
         cnt_ok = all(mtp[k] >= 0 for k in ("gen", "cancel", "rx_bytes", "tx_bytes", "resets", "drops"))
         rec("MTP_COUNTERS_NONNEG", cnt_ok,
             f"rx={mtp['rx_bytes']}B tx={mtp['tx_bytes']}B resets={mtp['resets']} drops={mtp['drops']}")
+        rec("MTP_ZERO_DROPS", mtp["drops"] == 0, f"drops={mtp['drops']} (expect 0)")
 
     verdict = "PASS" if not failures else "FAIL"
     return {
@@ -977,6 +1029,84 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
             }),
             False,
             "MTP_ACTIVE_REQUIRES_ENABLED",
+        ),
+        "live-nx789j-w24-zcopy-pd-nfc-ro": (
+            mk(**{
+                "hw.nx789j_nfc_probe": (
+                    "sda=0 scl=0 ven=0 clkreq=0 irq=0 egpio=0xf sn300_ack=0 st21_ack=0 hint=none i2c_wr=0 "
+                    "egpio_ap=0x0 i2c_pull=0x0 ese_rst=0 state=standby_egpio_island"
+                ),
+                "hw.nx789j_usb_drd_stats": base_drd.replace("cc=1 gpio61=0", "cc=2 gpio61=1"),
+                "hw.nx789j_usb_pd_stats": (
+                    "online=1 proto=USB-C pps=0 epr=0 live_mv=4863 live_ma=397 live_mw=1930 "
+                    "neg_mv=0 neg_ma=0 neg_mw=0 max_mv=5000 max_ma=3000 max_w=15 icl_ma=500 "
+                    "pdo_pos=0 src_pdos=0 pps_pdos=0 cc=CC2 temp_dc=340 rdo=0x0 pmic_wr=0"
+                ),
+                "hw.nx789j_chg_thermal": (
+                    "level=0(normal) batt_c=34.0 health=1 dark=0 chg=1 cap_ma=13000 "
+                    "icl_ma=500 live_ma=397 adsp_throt=1 over_ma=0 trans=0 pmic_wr=0"
+                ),
+                "hw.nx789j_usb_ncm_stats": (
+                    "if=en1 en=1 link=1 alt=1 speed_mbps=480 ntb_max=16384 filt=0xc txf=131 gen=4 "
+                    "rx_ntb=210 rx_pkt=256 rx_bytes=362144 rx_drop=0 "
+                    "tx_ntb=96 tx_pkt=128 tx_bytes=184320 tx_drop=0 "
+                    "ip_st=1 dhcp_rx=1 dhcp_tx=1 link_ev=1 mac=02:78:9a:00:00:02 tx_zc=127 rx_zc=255"
+                ),
+                "hw.nx789j_usb_mtp_stats": (
+                    "en=1 open=1 active=1 mps=512 gen=3 cancel=0 fifo=131 "
+                    "rx_bytes=4096 tx_bytes=2097152 resets=0 drops=0"
+                ),
+            }),
+            True,
+            None,
+        ),
+        "fault-pd-temp-unpopulated-online": (
+            mk(**{
+                "hw.nx789j_usb_pd_stats": pd_pps.replace("temp_dc=315", "temp_dc=-2730"),
+                "hw.nx789j_chg_thermal": therm_pps,
+            }),
+            False,
+            "PD_TEMP_ONLINE_POPULATED",
+        ),
+        "fault-pd-temp-out-of-range": (
+            mk(**{
+                "hw.nx789j_usb_pd_stats": pd_pps.replace("temp_dc=315", "temp_dc=2500"),
+                "hw.nx789j_chg_thermal": therm_pps,
+            }),
+            False,
+            "PD_TEMP_BOUNDS",
+        ),
+        "fault-ncm-zcopy-inconsistent": (
+            mk(**{
+                "hw.nx789j_usb_ncm_stats": (
+                    "if=en1 en=1 link=1 alt=1 speed_mbps=480 ntb_max=16384 filt=0xc txf=131 gen=2 "
+                    "rx_ntb=16 rx_pkt=20 rx_bytes=16384 rx_drop=0 "
+                    "tx_ntb=16 tx_pkt=20 tx_bytes=16384 tx_drop=0 "
+                    "link_ev=1 mac=02:78:9a:00:00:02 tx_zc=25 rx_zc=20"
+                ),
+            }),
+            False,
+            "NCM_ZCOPY_CONSISTENT",
+        ),
+        "fault-mtp-drops": (
+            mk(**{
+                "hw.nx789j_usb_mtp_stats": (
+                    "en=1 open=1 active=1 mps=512 gen=2 cancel=0 fifo=131 "
+                    "rx_bytes=1024 tx_bytes=65536 resets=0 drops=3"
+                ),
+            }),
+            False,
+            "MTP_ZERO_DROPS",
+        ),
+        "fault-nfc-egpio-ap-mismatch": (
+            mk(**{
+                "hw.nx789j_nfc_probe": (
+                    "sda=0 scl=0 ven=0 clkreq=0 irq=0 egpio=0xf sn300_ack=0 st21_ack=0 hint=none i2c_wr=0 "
+                    "egpio_ap=0x1f i2c_pull=0x0 ese_rst=0 state=standby_egpio_island"
+                ),
+            }),
+            False,
+            "NFC_EGPIO_AP_RANGE",
         ),
     }
 

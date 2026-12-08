@@ -2870,7 +2870,7 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     )
     j_fix = json.loads(r_fix.stdout)
     assert j_fix["schema"] == "nx789j.usbnfc.verify.v1" and j_fix["readonly"] is True
-    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 24
+    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 30
 
     # 2. Multi-sample series offline fixtures (8/8 + 17 readonly-guard checks)
     r_sfix = subprocess.run(

@@ -89,6 +89,13 @@ def test_static_redlines():
         )
     assert "out->sda_level != 0u && out->scl_level != 0u" in nfc_txt
     assert "rwnfc_format_probe_ro(" in nfc_txt and "rwnfc_serve_housekeep(" in bridge_nc
+    # Wave 24: strictly read-only NFC bus/TLMM diagnostic & frozen RWNFC_IOC_PROBE_RO ABI
+    assert "RWNFC_PIN_ESE_NRESET" in h_txt and "struct rwnfc_bus_diag_ro {" in h_txt
+    assert "rwnfc_probe_ro_diag(" in nfc_txt and "rwnfc_format_probe_ro_diag(" in nfc_txt
+    m_diag = re.search(r"k_nfc_get_bus_diag\([^)]*\)\s*\{(.+?)\n\}", nfc_txt, flags=re.S)
+    assert m_diag is not None and "tlmm_wr(" not in m_diag.group(1), (
+        "k_nfc_get_bus_diag() MUST be 100% read-only (zero tlmm_wr calls)"
+    )
     assert "--idle-timeout" in bridge_nc
     for forbidden_sig in ("alarm(", "SIGALRM", "sigaction(", "signal("):
         assert forbidden_sig not in bridge_nc, f"Forbidden signal API {forbidden_sig} in redwood_nfcd_bridge.c (arm64e PAC safety)"
@@ -2137,6 +2144,106 @@ test_wave20_nfc_ro_probe_unpowered_bus_and_bounds(void)
 	printf("[PASS] Wave-20 NFC RO-probe unpowered-rail guard (0 clock-banging) & mfr_info bounds clamp verified\n");
 }
 
+struct mock_w24_diag {
+	struct mock_ro_bus base;
+	uint32_t egpio_ap_mask;
+	uint32_t i2c_pull_mask;
+	uint32_t ese_nreset_level;
+};
+
+static void
+mw24_get_diag(void *c, struct rwnfc_bus_diag_ro *out)
+{
+	struct mock_w24_diag *d = (struct mock_w24_diag *)c;
+	out->valid = 1u;
+	out->egpio_ap_mask = d->egpio_ap_mask;
+	out->i2c_pull_mask = d->i2c_pull_mask;
+	out->ese_nreset_level = d->ese_nreset_level;
+}
+
+static void
+test_wave24_nfc_ro_bus_diag_and_state_matrix(void)
+{
+	/* Verify RWNFC_IOC_PROBE_RO binary ABI size stays frozen at 40 bytes (10 x uint32_t) */
+	assert(sizeof(struct rwnfc_probe_ro) == 40u);
+
+	struct mock_w24_diag md;
+	memset(&md, 0, sizeof(md));
+	md.base.sda_high = false;
+	md.base.scl_high = false;
+	md.base.ven_high = false;
+	md.base.egpio_mask = 0x0fu; /* Live NX789J: GPIO32..35 eGPIO present, GPIO75 non-eGPIO */
+	md.egpio_ap_mask = 0x1fu;   /* Deliberate bit4 noise: MUST be masked against egpio_mask (0x0f)! */
+	md.i2c_pull_mask = 0x00u;
+	md.ese_nreset_level = 0u;
+
+	struct rwnfc_ops ops = {
+		.cookie = &md, .i2c_write = mro_write, .i2c_read = mro_read,
+		.set_ven = mro_set_ven, .get_irq = mro_get_irq, .get_clkreq = mro_get_clkreq,
+		.i2c_probe_ro = mro_probe_ro, .get_ven = mro_get_ven, .get_bus_lines = mro_get_lines,
+		.get_bus_diag = mw24_get_diag,
+	};
+	struct rwnfc_ctx ctx;
+	rwnfc_ctx_init(&ctx, &ops);
+	struct rwnfc_probe_ro pr;
+	struct rwnfc_bus_diag_ro diag;
+	char buf[256];
+
+	/* 1. Exact v58-wave17b cold-boot Island/eGPIO standby (egpio=0xf, egpio_ap=0x0, i2c_pull=0x0) */
+	md.egpio_ap_mask = 0x00u;
+	assert(rwnfc_probe_ro_diag(&ctx, &pr, &diag) == 0);
+	assert(pr.i2c_writes == 0u && md.base.write_calls == 0 && md.base.ven_toggles == 0 && md.base.probe_calls == 0);
+	assert(diag.valid == 1u && diag.egpio_ap_mask == 0x00u && diag.i2c_pull_mask == 0x00u);
+	assert(strcmp(rwnfc_probe_ro_state(&pr, &diag), "standby_egpio_island") == 0);
+	assert(rwnfc_format_probe_ro_diag(&pr, &diag, buf, sizeof(buf)) > 0);
+	assert(strstr(buf, "egpio=0xf") != NULL && strstr(buf, "egpio_ap=0") != NULL &&
+	       strstr(buf, "i2c_pull=0") != NULL && strstr(buf, "ese_rst=0") != NULL &&
+	       strstr(buf, "state=standby_egpio_island") != NULL && strstr(buf, "i2c_wr=0") != NULL);
+
+	/* 2. APSS-owned but qupv3_se0_i2c_sleep unpulled (egpio_ap=0x1f masked -> 0xf, i2c_pull=0x0) */
+	md.egpio_ap_mask = 0x1fu;
+	md.i2c_pull_mask = 0x00u;
+	assert(rwnfc_probe_ro_diag(&ctx, &pr, &diag) == 0);
+	assert(diag.egpio_ap_mask == 0x0fu); /* bit4 clamped because GPIO75 has no EGPIO_PRESENT */
+	assert(strcmp(rwnfc_probe_ro_state(&pr, &diag), "standby_unpulled") == 0);
+
+	/* 3. APSS-owned with pull-ups enabled yet bus low -> standby_rail_gated */
+	md.i2c_pull_mask = 0x03u;
+	assert(rwnfc_probe_ro_diag(&ctx, &pr, &diag) == 0);
+	assert(strcmp(rwnfc_probe_ro_state(&pr, &diag), "standby_rail_gated") == 0);
+
+	/* 4. Standby idle-high & asymmetric stuck line */
+	md.base.sda_high = true; md.base.scl_high = true;
+	assert(rwnfc_probe_ro_diag(&ctx, &pr, &diag) == 0);
+	assert(strcmp(rwnfc_probe_ro_state(&pr, &diag), "standby_idle") == 0);
+	md.base.sda_high = false; md.base.scl_high = true;
+	assert(rwnfc_probe_ro_diag(&ctx, &pr, &diag) == 0);
+	assert(strcmp(rwnfc_probe_ro_state(&pr, &diag), "standby_bus_asym") == 0);
+	assert(md.base.probe_calls == 0 && md.base.write_calls == 0 && md.base.ven_toggles == 0);
+
+	/* 5. Powered ST21NFC/ST54J (0x08) ACK vs SN300 (0x28) ACK vs no-ACK vs bus-low */
+	md.base.ven_high = true; md.base.sda_high = true; md.base.scl_high = true;
+	md.base.present_addr = RWNFC_I2C_ADDR_ST21NFC;
+	md.ese_nreset_level = 1u;
+	assert(rwnfc_probe_ro_diag(&ctx, &pr, &diag) == 0);
+	assert(pr.st21_ack == 1u && pr.sn300_ack == 0u && pr.chip_hint == RWNFC_CHIP_ST_ST21 && pr.i2c_writes == 0u);
+	assert(diag.ese_nreset_level == 1u && strcmp(rwnfc_probe_ro_state(&pr, &diag), "active_st21") == 0);
+
+	md.base.present_addr = RWNFC_I2C_ADDR_SN300;
+	assert(rwnfc_probe_ro_diag(&ctx, &pr, &diag) == 0);
+	assert(pr.sn300_ack == 1u && strcmp(rwnfc_probe_ro_state(&pr, &diag), "active_sn300") == 0);
+
+	md.base.present_addr = 0u;
+	assert(rwnfc_probe_ro_diag(&ctx, &pr, &diag) == 0);
+	assert(strcmp(rwnfc_probe_ro_state(&pr, &diag), "powered_no_ack") == 0);
+
+	md.base.sda_high = false;
+	assert(rwnfc_probe_ro_diag(&ctx, &pr, &diag) == 0);
+	assert(strcmp(rwnfc_probe_ro_state(&pr, &diag), "powered_bus_low") == 0);
+	assert(md.base.write_calls == 0 && md.base.ven_toggles == 0);
+	printf("[PASS] Wave-24 NFC RO TLMM eGPIO/pull-up/ST54J-eSE diagnostic & 9-state matrix (0 writes) verified\n");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
@@ -2159,6 +2266,7 @@ int main(int argc, char **argv)
 	test_wave13_50k_nfcd_bridge_serve_malformed_aid_fuzz();
 	test_wave16_50k_4thread_concurrent_nfc_serve_and_ro_probe_stress();
 	test_wave20_nfc_ro_probe_unpowered_bus_and_bounds();
+	test_wave24_nfc_ro_bus_diag_and_state_matrix();
 	printf("ALL_NFC_NCI_HOST_TESTS_PASSED\n");
 	return 0;
 }

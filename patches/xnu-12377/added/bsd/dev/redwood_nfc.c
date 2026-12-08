@@ -413,6 +413,42 @@ rwnfc_chip_name_str(uint32_t t)
 	}
 }
 
+const char *
+rwnfc_probe_ro_state(const struct rwnfc_probe_ro *pr, const struct rwnfc_bus_diag_ro *diag)
+{
+	if (pr == NULL) {
+		return "unknown";
+	}
+	if (pr->ven_level != 0u) {
+		if (pr->sn300_ack != 0u) {
+			return "active_sn300";
+		}
+		if (pr->st21_ack != 0u) {
+			return "active_st21";
+		}
+		if (pr->sda_level == 0u || pr->scl_level == 0u) {
+			return "powered_bus_low";
+		}
+		return "powered_no_ack";
+	}
+	if (pr->sda_level != 0u && pr->scl_level != 0u) {
+		return "standby_idle";
+	}
+	if (pr->sda_level != pr->scl_level) {
+		return "standby_bus_asym";
+	}
+	/* Both SDA & SCL low while VEN=0: classify Island eGPIO ownership vs unpulled sleep vs rail-gated. */
+	if (diag != NULL && diag->valid != 0u) {
+		if ((pr->egpio_mask & 0x0fu) != 0u && (diag->egpio_ap_mask & 0x0fu) == 0u) {
+			return "standby_egpio_island";
+		}
+		if ((diag->i2c_pull_mask & 0x03u) == 0u) {
+			return "standby_unpulled";
+		}
+	}
+	return "standby_rail_gated";
+}
+
 int
 rwnfc_format_probe_ro(const struct rwnfc_probe_ro *pr, char *dst, size_t cap)
 {
@@ -424,6 +460,25 @@ rwnfc_format_probe_ro(const struct rwnfc_probe_ro *pr, char *dst, size_t cap)
 	    pr->sda_level, pr->scl_level, pr->ven_level, pr->clkreq_level, pr->irq_level,
 	    pr->egpio_mask, pr->sn300_ack, pr->st21_ack, rwnfc_chip_name_str(pr->chip_hint),
 	    pr->i2c_writes);
+}
+
+int
+rwnfc_format_probe_ro_diag(const struct rwnfc_probe_ro *pr, const struct rwnfc_bus_diag_ro *diag,
+                           char *dst, size_t cap)
+{
+	if (pr == NULL || dst == NULL || cap < 64u) {
+		return -EINVAL;
+	}
+	if (diag == NULL || diag->valid == 0u) {
+		return rwnfc_format_probe_ro(pr, dst, cap);
+	}
+	return snprintf(dst, cap,
+	    "sda=%u scl=%u ven=%u clkreq=%u irq=%u egpio=%#x sn300_ack=%u st21_ack=%u hint=%s i2c_wr=%u "
+	    "egpio_ap=%#x i2c_pull=%#x ese_rst=%u state=%s",
+	    pr->sda_level, pr->scl_level, pr->ven_level, pr->clkreq_level, pr->irq_level,
+	    pr->egpio_mask, pr->sn300_ack, pr->st21_ack, rwnfc_chip_name_str(pr->chip_hint),
+	    pr->i2c_writes, diag->egpio_ap_mask & 0x1fu, diag->i2c_pull_mask & 0x03u,
+	    diag->ese_nreset_level ? 1u : 0u, rwnfc_probe_ro_state(pr, diag));
 }
 
 int
@@ -466,6 +521,27 @@ rwnfc_probe_ro(struct rwnfc_ctx *ctx, struct rwnfc_probe_ro *out)
 			out->chip_hint = (uint32_t)RWNFC_CHIP_NXP_SN300;
 		} else if (out->st21_ack) {
 			out->chip_hint = (uint32_t)RWNFC_CHIP_ST_ST21;
+		}
+	}
+	return 0;
+}
+
+int
+rwnfc_probe_ro_diag(struct rwnfc_ctx *ctx, struct rwnfc_probe_ro *pr_out,
+                    struct rwnfc_bus_diag_ro *diag_out)
+{
+	int rc = rwnfc_probe_ro(ctx, pr_out);
+	if (rc != 0) {
+		return rc;
+	}
+	if (diag_out != NULL) {
+		memset(diag_out, 0, sizeof(*diag_out));
+		if (ctx->ops.get_bus_diag != NULL) {
+			ctx->ops.get_bus_diag(ctx->ops.cookie, diag_out);
+			/* Hardware invariant: EGPIO_ENABLE (bit 12) is only meaningful on EGPIO_PRESENT pads. */
+			diag_out->egpio_ap_mask &= (pr_out->egpio_mask & 0x1fu);
+			diag_out->i2c_pull_mask &= 0x03u;
+			diag_out->ese_nreset_level = diag_out->ese_nreset_level ? 1u : 0u;
 		}
 	}
 	return 0;
@@ -1176,6 +1252,38 @@ k_nfc_get_bus_lines(void *c, bool *sda_high, bool *scl_high, uint32_t *egpio_mas
 	}
 }
 
+/* Strictly read-only TLMM register inspection (0 tlmm_wr, 0 I2C, 0 PMIC writes). */
+static void
+k_nfc_get_bus_diag(void *c, struct rwnfc_bus_diag_ro *diag_out)
+{
+	(void)c;
+	if (diag_out == NULL) {
+		return;
+	}
+	memset(diag_out, 0, sizeof(*diag_out));
+	if (nfc_tlmm == 0) {
+		return;
+	}
+	static const unsigned pins[5] = {
+		RWNFC_PIN_SDA, RWNFC_PIN_SCL, RWNFC_PIN_VEN, RWNFC_PIN_CLKREQ, RWNFC_PIN_IRQ
+	};
+	uint32_t ap_mask = 0u;
+	uint32_t pull_mask = 0u;
+	for (unsigned i = 0u; i < 5u; i++) {
+		uint32_t cfg = tlmm_rd(NFC_GPIO_CFG(pins[i]));
+		if ((cfg & NFC_CFG_EGPIO_PRESENT) != 0u && (cfg & NFC_CFG_EGPIO_ENABLE) != 0u) {
+			ap_mask |= (1u << i);
+		}
+		if (i < 2u && ((cfg & NFC_CFG_I2C_PULL) != 0u || (cfg & 3u) == NFC_CFG_PULL_UP)) {
+			pull_mask |= (1u << i);
+		}
+	}
+	diag_out->valid = 1u;
+	diag_out->egpio_ap_mask = ap_mask;
+	diag_out->i2c_pull_mask = pull_mask;
+	diag_out->ese_nreset_level = (tlmm_rd(NFC_GPIO_IO(RWNFC_PIN_ESE_NRESET)) & 1u) != 0u ? 1u : 0u;
+}
+
 static bool
 k_nfc_get_clkreq(void *c)
 {
@@ -1251,13 +1359,14 @@ sysctl_nx789j_nfc_probe(__unused struct sysctl_oid *oidp, __unused void *arg1, _
                         struct sysctl_req *req)
 {
 	struct rwnfc_probe_ro pr;
+	struct rwnfc_bus_diag_ro diag;
 	char buf[256];
 
 	lck_mtx_lock(&rwnfc_lock);
-	(void)rwnfc_probe_ro(&rwnfc_kern, &pr);
+	(void)rwnfc_probe_ro_diag(&rwnfc_kern, &pr, &diag);
 	lck_mtx_unlock(&rwnfc_lock);
 
-	int len = rwnfc_format_probe_ro(&pr, buf, sizeof(buf));
+	int len = rwnfc_format_probe_ro_diag(&pr, &diag, buf, sizeof(buf));
 	if (len < 0) {
 		return EINVAL;
 	}
@@ -1498,6 +1607,7 @@ redwood_nfc_init(void)
 		.i2c_probe_ro  = k_nfc_i2c_probe_ro,
 		.get_ven       = k_nfc_get_ven,
 		.get_bus_lines = k_nfc_get_bus_lines,
+		.get_bus_diag  = k_nfc_get_bus_diag,
 	};
 	lck_mtx_lock(&rwnfc_lock);
 	rwnfc_ctx_init(&rwnfc_kern, &ops);
