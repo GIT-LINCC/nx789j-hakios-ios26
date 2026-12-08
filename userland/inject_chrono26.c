@@ -164,6 +164,11 @@ static inline __attribute__((unused)) bool rw_chrono_verbose_enabled(const char 
            strcmp(env_val, "YES") == 0;
 }
 
+static inline __attribute__((unused)) bool rw_chrono_should_log_init(bool verbose)
+{
+    return verbose;
+}
+
 static inline __attribute__((unused)) bool rw_chrono_should_log_widget_block(uint32_t count, bool verbose)
 {
     if (count == 0u) {
@@ -453,7 +458,9 @@ static void try_hook_chronoservices_mh(const struct mach_header *mh_raw, intptr_
     }
 
     if (system_has_hevc_encoder()) {
-        klog("[redwood26-chrono] native hvc1 encoder detected; standing down\n");
+        if (rw_chrono_should_log_init(g_chrono_verbose)) {
+            klog("[redwood26-chrono] native hvc1 encoder detected; standing down\n");
+        }
         atomic_store_explicit(&g_hook_installed, true, memory_order_release);
         pthread_mutex_unlock(&g_hook_lock);
         return;
@@ -847,10 +854,12 @@ static void try_hook_extensionfoundation_now(void)
 
     if (hooked > 0u) {
         atomic_store_explicit(&g_ex_hooks_installed, true, memory_order_release);
-        klog("[redwood26-chrono] installed %u ExtensionFoundation guard hooks (home=%s watchdog=%s)\n",
-             hooked,
-             g_allow_home_lockscreen ? "off" : "on",
-             g_allow_watchdog_widgets ? "off" : "on");
+        if (rw_chrono_should_log_init(g_chrono_verbose)) {
+            klog("[redwood26-chrono] installed %u ExtensionFoundation guard hooks (home=%s watchdog=%s)\n",
+                 hooked,
+                 g_allow_home_lockscreen ? "off" : "on",
+                 g_allow_watchdog_widgets ? "off" : "on");
+        }
     }
     pthread_mutex_unlock(&g_hook_lock);
 }

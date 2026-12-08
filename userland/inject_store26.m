@@ -71,9 +71,12 @@ static bool g_is_accountsd = false;
 static bool g_is_appleaccountd = false;
 static bool g_is_preferences = false;
 static bool g_is_passd = false;
+static bool g_is_itunescloudd = false;
 static bool g_is_akd = false;
 static bool g_is_mad = false;
 static bool g_needs_kc_compat = false;
+static bool g_fp_force_probe = false;
+static volatile int g_itunescloudd_all_done = 0;
 
 /* BEGIN RW_V54_AUTH_LOGIC */
 typedef enum {
@@ -154,6 +157,12 @@ static inline bool
 rw_proc_is_passd_only(const char *proc)
 {
 	return proc != NULL && strcmp(proc, "passd") == 0;
+}
+
+static inline __attribute__((unused)) bool
+rw_proc_is_itunescloudd_only(const char *proc)
+{
+	return proc != NULL && strcmp(proc, "itunescloudd") == 0;
 }
 
 static inline rw_ams_ani_mode_t
@@ -1678,6 +1687,94 @@ rw_store_add_image_decide_v20(
 	}
 	return act;
 }
+
+/*
+ * v58-wave21: Zero-IPC fairplayd daemon presence gate, narrow FairPlay XPC lookup
+ * suppression (com.apple.fairplayd.{xpc,versioned,} only; never touches active
+ * com.apple.fairplaydeviceidentityd), passd/itunescloudd FairPlay negative-cache
+ * scoping, and AMSKeybag dsid==0 short-circuit when fairplayd is absent.
+ */
+static inline __attribute__((unused)) bool
+rw_store_force_fp_probe_enabled(const char *env_val)
+{
+	return rw_store_verbose_enabled(env_val);
+}
+
+static inline __attribute__((unused)) bool
+rw_fp_should_probe_native(bool daemon_files_present, bool force_probe, bool cb_open)
+{
+	if (!daemon_files_present && !force_probe) {
+		return false;
+	}
+	return !cb_open;
+}
+
+static inline __attribute__((unused)) bool
+rw_store_is_blocked_fairplay_xpc(bool fp_unavailable, const char *service_name)
+{
+	if (!fp_unavailable || service_name == NULL || service_name[0] == '\0') {
+		return false;
+	}
+	return strcmp(service_name, "com.apple.fairplayd.xpc") == 0 ||
+	       strcmp(service_name, "com.apple.fairplayd.versioned") == 0 ||
+	       strcmp(service_name, "com.apple.fairplayd") == 0;
+}
+
+static inline __attribute__((unused)) bool
+rw_store_proc_wants_fp_guard(bool is_store_proc, bool is_passd, bool is_itunescloudd)
+{
+	return is_store_proc || is_passd || is_itunescloudd;
+}
+
+static inline __attribute__((unused)) bool
+rw_store_kb_should_call_orig(bool fp_can_probe)
+{
+	return fp_can_probe;
+}
+
+static inline __attribute__((unused)) bool
+rw_store_image_wants_rehook_w21(
+    bool is_passd,
+    bool is_preferences,
+    bool is_itunescloudd,
+    const char *base)
+{
+	if (base == NULL || base[0] == '\0') {
+		return false;
+	}
+	if (is_itunescloudd) {
+		return strcmp(base, "AppleMediaServices") == 0 ||
+		       strcmp(base, "StoreServices") == 0 ||
+		       strcmp(base, "iTunesStore") == 0;
+	}
+	if (is_passd) {
+		if (strcmp(base, "AppleMediaServices") == 0 ||
+		    strcmp(base, "StoreServices") == 0 ||
+		    strcmp(base, "PassKitCore") == 0) {
+			return true;
+		}
+	}
+	return rw_image_base_wants_rehook(is_passd, is_preferences, base);
+}
+
+static inline __attribute__((unused)) bool
+rw_store_should_register_late_hooks_w21(
+    bool is_passd,
+    bool is_preferences,
+    bool is_akd,
+    bool is_itunescloudd,
+    bool passd_all_done,
+    bool pref_all_done,
+    bool akd_all_done,
+    bool itunescloudd_all_done)
+{
+	if (is_itunescloudd && itunescloudd_all_done) {
+		return false;
+	}
+	return rw_store_should_register_late_hooks(
+	    is_passd, is_preferences, is_akd,
+	    passd_all_done, pref_all_done, akd_all_done);
+}
 /* END RW_V54_AUTH_LOGIC */
 
 #define RW_STORE_CONSOLE_LOG_PRIMARY "/private/var/tmp/store_console.log"
@@ -2015,6 +2112,43 @@ rw_cb_ok(pthread_mutex_t *mu, rw_backoff_state_t *cb)
 }
 
 static uint32_t g_fp_backoff_log_cnt = 0u;
+static volatile int g_fp_disk_cache = 0; /* 0=unprobed, 1=present, -1=absent */
+
+static bool
+rw_fp_daemon_files_present(void)
+{
+	int cached = __atomic_load_n(&g_fp_disk_cache, __ATOMIC_ACQUIRE);
+	if (cached != 0) {
+		return cached > 0;
+	}
+	static const char *const k_paths[] = {
+		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
+		"/System/Library/LaunchDaemons/com.apple.fairplayd.plist",
+		"/usr/sbin/fairplayd.H2",
+		"/usr/sbin/fairplayd",
+		"/usr/libexec/fairplayd",
+	};
+	bool found = false;
+	for (size_t i = 0u; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
+		if (access(k_paths[i], F_OK) == 0) {
+			found = true;
+			break;
+		}
+	}
+	__atomic_store_n(&g_fp_disk_cache, found ? 1 : -1, __ATOMIC_RELEASE);
+	return found;
+}
+
+static bool
+rw_fp_can_probe_native(void)
+{
+	bool disk_present = rw_fp_daemon_files_present();
+	if (!disk_present && !g_fp_force_probe) {
+		return false;
+	}
+	return rw_fp_should_probe_native(disk_present, g_fp_force_probe,
+	    rw_cb_is_open(&g_fp_cb_mu, &g_fp_native_cb));
+}
 
 static void
 rw_fp_cb_record_fail(void)
@@ -2253,7 +2387,7 @@ static id
 hook_fp_initType(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger type, id logKey,
     NSError *__autoreleasing *error)
 {
-	if (!rw_cb_is_open(&g_fp_cb_mu, &g_fp_native_cb) && orig_fp_initType != NULL) {
+	if (rw_fp_can_probe_native() && orig_fp_initType != NULL) {
 		NSError *e = nil;
 		id res = orig_fp_initType(self, _cmd, type, logKey, &e);
 		if (res != nil) {
@@ -2421,7 +2555,7 @@ static unsigned int (*orig_ams_fp_ctx_id)(id, SEL, NSError *__autoreleasing *);
 static unsigned int
 hook_ams_fp_ctx_id(id self, SEL _cmd, NSError *__autoreleasing *error)
 {
-	if (rw_cb_is_open(&g_fp_cb_mu, &g_fp_native_cb)) {
+	if (!rw_fp_can_probe_native()) {
 		if (error != NULL) {
 			*error = [NSError errorWithDomain:@"AMSErrorDomain"
 			                             code:505
@@ -2441,11 +2575,83 @@ hook_ams_fp_ctx_id(id self, SEL _cmd, NSError *__autoreleasing *error)
 	return ctx;
 }
 
+static unsigned int (*orig_kb_fp_ctx)(id, SEL, NSError *__autoreleasing *);
+static unsigned int
+hook_kb_fp_ctx(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	if (!rw_fp_can_probe_native()) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain"
+			                             code:505
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay context unavailable" }];
+		}
+		return 0u;
+	}
+	if (orig_kb_fp_ctx == NULL) {
+		return 0u;
+	}
+	unsigned int ctx = orig_kb_fp_ctx(self, _cmd, error);
+	if (ctx != 0u) {
+		rw_cb_ok(&g_fp_cb_mu, &g_fp_native_cb);
+	} else {
+		rw_fp_cb_record_fail();
+	}
+	return ctx;
+}
+
+static unsigned int (*orig_kb_fp_ctx_swift)(id, SEL, NSError *__autoreleasing *);
+static unsigned int
+hook_kb_fp_ctx_swift(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	if (!rw_fp_can_probe_native()) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain"
+			                             code:505
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay context unavailable" }];
+		}
+		return 0u;
+	}
+	if (orig_kb_fp_ctx_swift == NULL) {
+		return 0u;
+	}
+	unsigned int ctx = orig_kb_fp_ctx_swift(self, _cmd, error);
+	if (ctx != 0u) {
+		rw_cb_ok(&g_fp_cb_mu, &g_fp_native_cb);
+	} else {
+		rw_fp_cb_record_fail();
+	}
+	return ctx;
+}
+
+static BOOL (*orig_kb_import_div)(id, SEL, id, NSError *__autoreleasing *);
+static BOOL
+hook_kb_import_div(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	if (!rw_fp_can_probe_native()) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain"
+			                             code:505
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay diversity bag unavailable" }];
+		}
+		return NO;
+	}
+	if (orig_kb_import_div == NULL) {
+		return NO;
+	}
+	BOOL ok = orig_kb_import_div(self, _cmd, data, error);
+	if (ok) {
+		rw_cb_ok(&g_fp_cb_mu, &g_fp_native_cb);
+	} else {
+		rw_fp_cb_record_fail();
+	}
+	return ok;
+}
+
 static id (*orig_ss_fp_devtype)(id, SEL);
 static id
 hook_ss_fp_devtype(id self, SEL _cmd)
 {
-	if (rw_cb_is_open(&g_fp_cb_mu, &g_fp_native_cb)) {
+	if (!rw_fp_can_probe_native()) {
 		return nil;
 	}
 	if (orig_ss_fp_devtype == NULL) {
@@ -2464,11 +2670,283 @@ static void (*orig_ssv_sub_enum)(id, SEL, id);
 static void
 hook_ssv_sub_enum(id self, SEL _cmd, id block)
 {
-	if (rw_cb_is_open(&g_fp_cb_mu, &g_fp_native_cb)) {
+	if (!rw_fp_can_probe_native()) {
 		return;
 	}
 	if (orig_ssv_sub_enum != NULL) {
 		orig_ssv_sub_enum(self, _cmd, block);
+	}
+}
+
+static id (*orig_ssv_sub_status)(id, SEL, unsigned long long);
+static id
+hook_ssv_sub_status(id self, SEL _cmd, unsigned long long accountUID)
+{
+	if (!rw_fp_can_probe_native()) {
+		return nil;
+	}
+	if (orig_ssv_sub_status == NULL) {
+		return nil;
+	}
+	id res = orig_ssv_sub_status(self, _cmd, accountUID);
+	if (res == nil) {
+		rw_fp_cb_record_fail();
+	}
+	return res;
+}
+
+static BOOL (*orig_ssv_sub_stop)(id, SEL, NSError *__autoreleasing *);
+static BOOL
+hook_ssv_sub_stop(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	if (!rw_fp_can_probe_native()) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"SSVFairPlayErrorDomain"
+			                             code:-1
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay unavailable" }];
+		}
+		return NO;
+	}
+	if (orig_ssv_sub_stop == NULL) {
+		return NO;
+	}
+	BOOL ok = orig_ssv_sub_stop(self, _cmd, error);
+	if (!ok) {
+		rw_fp_cb_record_fail();
+	}
+	return ok;
+}
+
+static BOOL (*orig_ssv_sub_import1)(id, SEL, id, NSError *__autoreleasing *);
+static BOOL
+hook_ssv_sub_import1(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	if (!rw_fp_can_probe_native()) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"SSVFairPlayErrorDomain"
+			                             code:-1
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay unavailable" }];
+		}
+		return NO;
+	}
+	if (orig_ssv_sub_import1 == NULL) {
+		return NO;
+	}
+	BOOL ok = orig_ssv_sub_import1(self, _cmd, data, error);
+	if (!ok) {
+		rw_fp_cb_record_fail();
+	}
+	return ok;
+}
+
+static BOOL (*orig_ssv_sub_import2)(id, SEL, id, id, NSError *__autoreleasing *);
+static BOOL
+hook_ssv_sub_import2(id self, SEL _cmd, id data, id leaseInfo, NSError *__autoreleasing *error)
+{
+	if (!rw_fp_can_probe_native()) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"SSVFairPlayErrorDomain"
+			                             code:-1
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay unavailable" }];
+		}
+		return NO;
+	}
+	if (orig_ssv_sub_import2 == NULL) {
+		return NO;
+	}
+	BOOL ok = orig_ssv_sub_import2(self, _cmd, data, leaseInfo, error);
+	if (!ok) {
+		rw_fp_cb_record_fail();
+	}
+	return ok;
+}
+
+static BOOL (*orig_ssv_sub_genbag)(id, SEL, unsigned long long, unsigned int, id,
+    NSData *__autoreleasing *, NSError *__autoreleasing *);
+static BOOL
+hook_ssv_sub_genbag(id self, SEL _cmd, unsigned long long accountUID, unsigned int txType,
+    id machineIDData, NSData *__autoreleasing *outBagData, NSError *__autoreleasing *error)
+{
+	if (!rw_fp_can_probe_native()) {
+		if (outBagData != NULL) {
+			*outBagData = nil;
+		}
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"SSVFairPlayErrorDomain"
+			                             code:-1
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay unavailable" }];
+		}
+		return NO;
+	}
+	if (orig_ssv_sub_genbag == NULL) {
+		return NO;
+	}
+	BOOL ok = orig_ssv_sub_genbag(self, _cmd, accountUID, txType, machineIDData, outBagData, error);
+	if (!ok) {
+		rw_fp_cb_record_fail();
+	}
+	return ok;
+}
+
+typedef id (*rw_ssv_sap_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSInteger)
+    __attribute__((ns_returns_retained));
+static rw_ssv_sap_init_fn_t orig_ssv_sap_ctx_init = NULL;
+
+__attribute__((ns_returns_retained))
+static id
+hook_ssv_sap_ctx_init(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger version)
+{
+	if (!rw_fp_can_probe_native()) {
+		return nil;
+	}
+	if (orig_ssv_sap_ctx_init == NULL) {
+		return nil;
+	}
+	id res = orig_ssv_sap_ctx_init(self, _cmd, version);
+	if (res == nil) {
+		rw_fp_cb_record_fail();
+	}
+	return res;
+}
+
+typedef id (*rw_xpc_init_mach_fn_t)(__attribute__((ns_consumed)) id, SEL, id, NSUInteger)
+    __attribute__((ns_returns_retained));
+typedef id (*rw_xpc_init_ep_fn_t)(__attribute__((ns_consumed)) id, SEL, id)
+    __attribute__((ns_returns_retained));
+static rw_xpc_init_mach_fn_t orig_fp_xpc_init_mach = NULL;
+static volatile uint32_t g_fp_xpc_blocked = 0u;
+
+__attribute__((ns_returns_retained))
+static id
+hook_fp_xpc_init_mach(__attribute__((ns_consumed)) id self, SEL _cmd, id serviceName, NSUInteger options)
+{
+	rw_xpc_init_mach_fn_t orig_fn = __atomic_load_n(&orig_fp_xpc_init_mach, __ATOMIC_ACQUIRE);
+	const char *svc_c = [serviceName isKindOfClass:[NSString class]]
+	    ? [(NSString *)serviceName UTF8String]
+	    : NULL;
+	if (rw_store_is_blocked_fairplay_xpc(!rw_fp_can_probe_native(), svc_c)) {
+		Class listenerCls = objc_getClass("NSXPCListener");
+		SEL s_anon = sel_registerName("anonymousListener");
+		SEL s_ep = sel_registerName("endpoint");
+		SEL s_init_ep = sel_registerName("initWithListenerEndpoint:");
+		SEL s_inv = sel_registerName("invalidate");
+		if (listenerCls != Nil &&
+		    [(id)listenerCls respondsToSelector:s_anon] &&
+		    [self respondsToSelector:s_init_ep]) {
+			id listener = ((id (*)(id, SEL))objc_msgSend)((id)listenerCls, s_anon);
+			id ep = (listener != nil && [listener respondsToSelector:s_ep])
+			    ? ((id (*)(id, SEL))objc_msgSend)(listener, s_ep)
+			    : nil;
+			if (ep != nil) {
+				id conn = ((rw_xpc_init_ep_fn_t)objc_msgSend)(self, s_init_ep, ep);
+				if ([listener respondsToSelector:s_inv]) {
+					((void (*)(id, SEL))objc_msgSend)(listener, s_inv);
+				}
+				if (conn != nil && [conn respondsToSelector:s_inv]) {
+					((void (*)(id, SEL))objc_msgSend)(conn, s_inv);
+				}
+				uint32_t prior = __atomic_fetch_add(&g_fp_xpc_blocked, 1u, __ATOMIC_RELAXED);
+				if (prior == 0u && g_store_verbose) {
+					rw_log("redwood_store[%s]: short-circuited %s XPC lookup (fairplayd absent)\n",
+					    g_proc, svc_c);
+				}
+				return conn;
+			}
+			if (listener != nil && [listener respondsToSelector:s_inv]) {
+				((void (*)(id, SEL))objc_msgSend)(listener, s_inv);
+			}
+		}
+	}
+	return orig_fn != NULL ? orig_fn(self, _cmd, serviceName, options) : nil;
+}
+
+static id
+hook_fp_devtype_nil_only(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return nil;
+}
+
+static void
+install_fp_guard_hooks(void)
+{
+	static int done_fp_ctx = 0;
+	static int done_kb_fp = 0;
+	static int done_ss_fp = 0;
+	static int done_sap_ctx = 0;
+	static int done_fp_xpc = 0;
+	static int done_ua_nil = 0;
+
+	if (!rw_store_proc_wants_fp_guard(g_is_store_proc, g_is_passd, g_is_itunescloudd)) {
+		return;
+	}
+	if (!done_fp_ctx && objc_getClass("AMSFairPlayContext") != Nil) {
+		if (rw_hook_method("AMSFairPlayContext", "fairplayContextIDWithError:", false,
+		        (IMP)hook_ams_fp_ctx_id, (IMP *)&orig_ams_fp_ctx_id)) {
+			done_fp_ctx = 1;
+			rw_record_boot_hooks(RW_GRP_FP, 1);
+		}
+	}
+	if (!done_kb_fp && objc_getClass("AMSKeybag") != Nil) {
+		int cnt = 0;
+		cnt += rw_hook_method("AMSKeybag", "fairplayContextWithError:", false,
+		    (IMP)hook_kb_fp_ctx, (IMP *)&orig_kb_fp_ctx) ? 1 : 0;
+		cnt += rw_hook_method("AMSKeybag", "fairplayContextWithErrorForSwift:", false,
+		    (IMP)hook_kb_fp_ctx_swift, (IMP *)&orig_kb_fp_ctx_swift) ? 1 : 0;
+		cnt += rw_hook_method("AMSKeybag", "importDiversityBagWithData:error:", false,
+		    (IMP)hook_kb_import_div, (IMP *)&orig_kb_import_div) ? 1 : 0;
+		if (cnt > 0) {
+			done_kb_fp = 1;
+			rw_record_boot_hooks(RW_GRP_FP, cnt);
+		}
+	}
+	if (!done_ss_fp &&
+	    (objc_getClass("SSDevice") != Nil || objc_getClass("SSVFairPlaySubscriptionController") != Nil)) {
+		int cnt = 0;
+		cnt += rw_hook_method("SSDevice", "_fairPlayDeviceTypeString", false,
+		    (IMP)hook_ss_fp_devtype, (IMP *)&orig_ss_fp_devtype) ? 1 : 0;
+		cnt += rw_hook_method("SSVFairPlaySubscriptionController", "_enumerateSubscriptionInfoUsingBlock:", false,
+		    (IMP)hook_ssv_sub_enum, (IMP *)&orig_ssv_sub_enum) ? 1 : 0;
+		cnt += rw_hook_method("SSVFairPlaySubscriptionController", "subscriptionStatusForAccountUniqueIdentifier:", false,
+		    (IMP)hook_ssv_sub_status, (IMP *)&orig_ssv_sub_status) ? 1 : 0;
+		cnt += rw_hook_method("SSVFairPlaySubscriptionController", "stopSubscriptionLease:", false,
+		    (IMP)hook_ssv_sub_stop, (IMP *)&orig_ssv_sub_stop) ? 1 : 0;
+		cnt += rw_hook_method("SSVFairPlaySubscriptionController", "importSubscriptionKeyBagData:returningError:", false,
+		    (IMP)hook_ssv_sub_import1, (IMP *)&orig_ssv_sub_import1) ? 1 : 0;
+		cnt += rw_hook_method("SSVFairPlaySubscriptionController", "importSubscriptionKeyBagData:leaseInfoData:returningError:", false,
+		    (IMP)hook_ssv_sub_import2, (IMP *)&orig_ssv_sub_import2) ? 1 : 0;
+		cnt += rw_hook_method("SSVFairPlaySubscriptionController",
+		    "generateSubscriptionBagRequestWithAccountUniqueIdentifier:transactionType:machineIDData:returningSubscriptionBagData:error:",
+		    false, (IMP)hook_ssv_sub_genbag, (IMP *)&orig_ssv_sub_genbag) ? 1 : 0;
+		if (cnt > 0) {
+			done_ss_fp = 1;
+			rw_record_boot_hooks(RW_GRP_FP, cnt);
+		}
+	}
+	if (!done_sap_ctx && objc_getClass("SSVFairPlaySAPContext") != Nil) {
+		if (rw_hook_method("SSVFairPlaySAPContext", "initWithSAPVersion:", false,
+		        (IMP)hook_ssv_sap_ctx_init, (IMP *)&orig_ssv_sap_ctx_init)) {
+			done_sap_ctx = 1;
+			rw_record_boot_hooks(RW_GRP_FP, 1);
+		}
+	}
+	if (!done_fp_xpc && objc_getClass("NSXPCConnection") != Nil) {
+		if (rw_hook_method("NSXPCConnection", "initWithMachServiceName:options:", false,
+		        (IMP)hook_fp_xpc_init_mach, (IMP *)&orig_fp_xpc_init_mach)) {
+			done_fp_xpc = 1;
+			rw_record_boot_hooks(RW_GRP_FP, 1);
+		}
+	}
+	if (!done_ua_nil && (g_is_passd || g_is_itunescloudd) && objc_getClass("AMSUserAgent") != Nil) {
+		if (rw_hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false,
+		        (IMP)hook_fp_devtype_nil_only, NULL)) {
+			done_ua_nil = 1;
+			rw_record_boot_hooks(RW_GRP_FP, 1);
+		}
+	}
+	if (g_is_itunescloudd && done_fp_ctx && done_kb_fp && done_ss_fp && done_sap_ctx && done_fp_xpc && done_ua_nil) {
+		__atomic_store_n(&g_itunescloudd_all_done, 1, __ATOMIC_RELEASE);
 	}
 }
 
@@ -2660,8 +3138,6 @@ install_mescal_hooks(void)
 {
 	static int done_ams = 0;
 	static int done_ssv = 0;
-	static int done_fp_ctx = 0;
-	static int done_ss_fp = 0;
 	if (!done_ams &&
 	    (objc_getClass("AMSMescalSession") != Nil ||
 	     objc_getClass("AMSMescal") != Nil ||
@@ -2711,25 +3187,7 @@ install_mescal_hooks(void)
 			}
 		}
 	}
-	if (!done_fp_ctx && g_is_store_proc && objc_getClass("AMSFairPlayContext") != Nil) {
-		if (rw_hook_method("AMSFairPlayContext", "fairplayContextIDWithError:", false,
-		        (IMP)hook_ams_fp_ctx_id, (IMP *)&orig_ams_fp_ctx_id)) {
-			done_fp_ctx = 1;
-			rw_record_boot_hooks(RW_GRP_FP, 1);
-		}
-	}
-	if (!done_ss_fp && g_is_store_proc &&
-	    (objc_getClass("SSDevice") != Nil || objc_getClass("SSVFairPlaySubscriptionController") != Nil)) {
-		int cnt = 0;
-		cnt += rw_hook_method("SSDevice", "_fairPlayDeviceTypeString", false,
-		    (IMP)hook_ss_fp_devtype, (IMP *)&orig_ss_fp_devtype) ? 1 : 0;
-		cnt += rw_hook_method("SSVFairPlaySubscriptionController", "_enumerateSubscriptionInfoUsingBlock:", false,
-		    (IMP)hook_ssv_sub_enum, (IMP *)&orig_ssv_sub_enum) ? 1 : 0;
-		if (cnt > 0) {
-			done_ss_fp = 1;
-			rw_record_boot_hooks(RW_GRP_FP, cnt);
-		}
-	}
+	install_fp_guard_hooks();
 }
 
 /* ============================================================================
@@ -5193,14 +5651,23 @@ rw_kb_sync_common(rw_kb_sync_fn_t orig_fn, id self, SEL _cmd, id accountID,
 	uint64_t dsid = rw_extract_dsid(accountID);
 	NSString *baseStr = rw_anisette_configured_url();
 	bool loopback = (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String));
-	if (loopback && dsid != 0ULL && rw_cb_is_open(&g_fp_cb_mu, &g_fp_native_cb)) {
-		NSData *pkt = rw_fetch_local_kbsync(dsid);
-		if (pkt.length > 0) {
-			rw_log("redwood_store[%s]: AMSKeybag kbsync fallback OK (dsid=%llu tx=%u -> %lu B)\n",
-			    g_proc, (unsigned long long)dsid, txType, (unsigned long)pkt.length);
-			if (error != NULL) *error = nil;
-			return pkt;
+	bool can_probe = rw_fp_can_probe_native();
+	if (!rw_store_kb_should_call_orig(can_probe)) {
+		if (loopback && dsid != 0ULL) {
+			NSData *pkt = rw_fetch_local_kbsync(dsid);
+			if (pkt.length > 0) {
+				rw_log("redwood_store[%s]: AMSKeybag kbsync fallback OK (dsid=%llu tx=%u -> %lu B)\n",
+				    g_proc, (unsigned long long)dsid, txType, (unsigned long)pkt.length);
+				if (error != NULL) *error = nil;
+				return pkt;
+			}
 		}
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain"
+			                             code:505
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay keybag unavailable" }];
+		}
+		return nil;
 	}
 	t_in_kb_sync++;
 	id res = orig_fn(self, _cmd, accountID, txType, &origErr);
@@ -5249,10 +5716,19 @@ rw_kb_import_common(rw_kb_import_fn_t orig_fn, id self, SEL _cmd, id data, NSErr
 	}
 	NSString *baseStr = rw_anisette_configured_url();
 	bool loopback = (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String));
-	if (loopback && rw_cb_is_open(&g_fp_cb_mu, &g_fp_native_cb) &&
-	    [data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0) {
-		if (error != NULL) *error = nil;
-		return YES;
+	bool can_probe = rw_fp_can_probe_native();
+	if (!rw_store_kb_should_call_orig(can_probe)) {
+		if (loopback &&
+		    [data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0) {
+			if (error != NULL) *error = nil;
+			return YES;
+		}
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain"
+			                             code:505
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay keybag unavailable" }];
+		}
+		return NO;
 	}
 	NSError *origErr = nil;
 	t_in_kb_import++;
@@ -8029,6 +8505,12 @@ rw_install_all_objc_hooks(void)
 	pthread_mutex_lock(&g_store_hook_lock);
 	if (g_is_passd) {
 		install_passd_hooks();
+		install_fp_guard_hooks();
+		pthread_mutex_unlock(&g_store_hook_lock);
+		return;
+	}
+	if (g_is_itunescloudd) {
+		install_fp_guard_hooks();
 		pthread_mutex_unlock(&g_store_hook_lock);
 		return;
 	}
@@ -8129,11 +8611,12 @@ _Static_assert(RW_STORE_MH_MAGIC_64 == MH_MAGIC_64 &&
 static bool
 rw_store_hooks_complete_for_proc(void)
 {
-	return !rw_store_should_register_late_hooks(
-	    g_is_passd, g_is_preferences, g_is_akd,
+	return !rw_store_should_register_late_hooks_w21(
+	    g_is_passd, g_is_preferences, g_is_akd, g_is_itunescloudd,
 	    __atomic_load_n(&g_passd_all_done, __ATOMIC_ACQUIRE) != 0,
 	    __atomic_load_n(&g_pref_all_done, __ATOMIC_ACQUIRE) != 0,
-	    __atomic_load_n(&g_akd_all_done, __ATOMIC_ACQUIRE) != 0);
+	    __atomic_load_n(&g_akd_all_done, __ATOMIC_ACQUIRE) != 0,
+	    __atomic_load_n(&g_itunescloudd_all_done, __ATOMIC_ACQUIRE) != 0);
 }
 
 static volatile int g_in_add_image_register = 0;
@@ -8187,6 +8670,10 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	    false, g_is_passd, g_is_preferences, g_wants_vfx,
 	    __atomic_load_n(&g_metal_vfx_hooked, __ATOMIC_ACQUIRE) != 0,
 	    complete, hdr64->filetype, base != NULL, base);
+	if (!complete && (act & RW_STORE_IMG_ACT_REHOOK) == 0u && base != NULL &&
+	    rw_store_image_wants_rehook_w21(g_is_passd, g_is_preferences, g_is_itunescloudd, base)) {
+		act |= RW_STORE_IMG_ACT_REHOOK;
+	}
 	if ((act & RW_STORE_IMG_ACT_PROBE_VFX) != 0u) {
 		/* RedwoodMetal.bundle is MH_BUNDLE (no LC_ID_DYLIB); only UI/VFX processes probe it */
 		try_hook_metal_vfx();
@@ -8265,6 +8752,7 @@ redwood_store26_init(void)
 		strlcpy(g_proc, pn, sizeof(g_proc));
 	}
 	g_store_verbose = rw_store_verbose_enabled(getenv("RW_STORE_VERBOSE"));
+	g_fp_force_probe = rw_store_force_fp_probe_enabled(getenv("RW_FAIRPLAYD_FORCE_PROBE"));
 	rw_store_boot_summary_init(&g_boot_summary);
 	g_storefront = @DEFAULT_STOREFRONT;
 
@@ -8277,6 +8765,7 @@ redwood_store26_init(void)
 	g_is_appleaccountd = (strcmp(g_proc, "appleaccountd") == 0);
 	g_is_preferences = rw_proc_is_preferences_only(g_proc);
 	g_is_passd = rw_proc_is_passd_only(g_proc);
+	g_is_itunescloudd = rw_proc_is_itunescloudd_only(g_proc);
 	g_is_akd = (strcmp(g_proc, "akd") == 0);
 	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
@@ -8289,6 +8778,18 @@ redwood_store26_init(void)
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("redwood_store[passd]: loaded (passd_finance_cloud_guard=1 hooks=%s)\n", hooks_buf);
+		}
+		if (!rw_store_hooks_complete_for_proc()) {
+			install_bundle_rehook();
+			rw_register_add_image_cb();
+		}
+		return;
+	}
+	if (g_is_itunescloudd) {
+		rw_install_all_objc_hooks();
+		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
+			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+			rw_log("redwood_store[itunescloudd]: loaded (fp_guard_only=1 hooks=%s)\n", hooks_buf);
 		}
 		if (!rw_store_hooks_complete_for_proc()) {
 			install_bundle_rehook();

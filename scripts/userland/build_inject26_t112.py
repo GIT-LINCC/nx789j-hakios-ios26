@@ -204,6 +204,152 @@ rw_hm_setup_allow(bool guard_enabled, bool service_available, uint64_t now_ns, r
 }
 /* ---- End pure v27 HearingModeService anti-storm guard helpers ---- */
 
+/* ---- Wave 21: unified dyld add_image filter, Mach-O bounds, console noise & zero-IPC probe gate ---- */
+#define RW_T112_MH_MAGIC_64         0xfeedfacfu
+#define RW_T112_MAX_NCMDS           4096u
+#define RW_T112_MAX_SIZEOFCMDS      (4u * 1024u * 1024u)
+#define RW_T112_MIN_DYLIB_NAME_OFF  24u
+#define RW_T112_MH_EXECUTE          2u
+#define RW_T112_MH_BUNDLE           8u
+
+#define RW_T112_IMG_NONE            0u
+#define RW_T112_IMG_SHUTDOWN        1u
+#define RW_T112_IMG_CORNER          2u
+#define RW_T112_IMG_HEARING         4u
+
+static inline bool
+rw_t112_truthy_env(const char *env_val)
+{
+	if (env_val == NULL || env_val[0] == '\0') {
+		return false;
+	}
+	return strcmp(env_val, "1") == 0 ||
+	       strcmp(env_val, "on") == 0 || strcmp(env_val, "ON") == 0 ||
+	       strcmp(env_val, "true") == 0 || strcmp(env_val, "TRUE") == 0 ||
+	       strcmp(env_val, "yes") == 0 || strcmp(env_val, "YES") == 0;
+}
+
+static inline bool
+rw_t112_verbose_enabled(const char *env_val)
+{
+	return rw_t112_truthy_env(env_val);
+}
+
+static inline bool
+rw_t112_force_probe_enabled(const char *env_val)
+{
+	return rw_t112_truthy_env(env_val);
+}
+
+static inline bool
+rw_t112_should_log_hook_detail(bool verbose)
+{
+	return verbose;
+}
+
+static inline bool
+rw_hm_should_probe_mach(bool daemon_files_present, bool force_probe)
+{
+	return daemon_files_present || force_probe;
+}
+
+static inline bool
+rw_t112_macho_header_valid(uint32_t magic, uint32_t ncmds, uint32_t sizeofcmds)
+{
+	if (magic != RW_T112_MH_MAGIC_64) {
+		return false;
+	}
+	if (ncmds == 0u || ncmds > RW_T112_MAX_NCMDS) {
+		return false;
+	}
+	if (sizeofcmds < 8u || sizeofcmds > RW_T112_MAX_SIZEOFCMDS) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+rw_t112_dylib_name_offset_valid(uint32_t name_off, uint32_t cmdsize)
+{
+	return name_off >= RW_T112_MIN_DYLIB_NAME_OFF && name_off < cmdsize;
+}
+
+static inline bool
+rw_t112_all_hooks_done(
+    bool sd_enabled, bool sd_done,
+    bool corner_enabled, bool corner_done,
+    bool hm_enabled, bool hm_done)
+{
+	if (sd_enabled && !sd_done) {
+		return false;
+	}
+	if (corner_enabled && !corner_done) {
+		return false;
+	}
+	if (hm_enabled && !hm_done) {
+		return false;
+	}
+	return true;
+}
+
+static inline unsigned
+rw_t112_image_action(
+    bool in_register,
+    bool sd_need,
+    bool corner_need,
+    bool hm_need,
+    uint32_t filetype,
+    bool has_dylib_id,
+    const char *base_name)
+{
+	unsigned act = RW_T112_IMG_NONE;
+
+	if (in_register || (!sd_need && !corner_need && !hm_need)) {
+		return RW_T112_IMG_NONE;
+	}
+	if (!has_dylib_id) {
+		if (filetype == RW_T112_MH_EXECUTE || filetype == RW_T112_MH_BUNDLE) {
+			if (sd_need) {
+				act |= RW_T112_IMG_SHUTDOWN;
+			}
+			if (corner_need) {
+				act |= RW_T112_IMG_CORNER;
+			}
+			if (hm_need) {
+				act |= RW_T112_IMG_HEARING;
+			}
+		}
+		return act;
+	}
+	if (base_name == NULL || base_name[0] == '\0') {
+		return RW_T112_IMG_NONE;
+	}
+	if (sd_need && (
+	    strcmp(base_name, "SpringBoard") == 0 ||
+	    strcmp(base_name, "SpringBoardUI") == 0 ||
+	    strcmp(base_name, "SpringBoardUIServices") == 0 ||
+	    strcmp(base_name, "FrontBoard") == 0 ||
+	    strcmp(base_name, "FrontBoardServices") == 0 ||
+	    strcmp(base_name, "CoreBluetooth") == 0)) {
+		act |= RW_T112_IMG_SHUTDOWN;
+	}
+	if (corner_need && (
+	    strcmp(base_name, "SpringBoard") == 0 ||
+	    strcmp(base_name, "SpringBoardHome") == 0 ||
+	    strcmp(base_name, "SpringBoardFoundation") == 0)) {
+		act |= RW_T112_IMG_CORNER;
+	}
+	if (hm_need && (
+	    strcmp(base_name, "HearingModeService") == 0 ||
+	    strcmp(base_name, "PersonalAudio") == 0 ||
+	    strcmp(base_name, "HearingUtilities") == 0 ||
+	    strcmp(base_name, "HearingCore") == 0)) {
+		act |= RW_T112_IMG_HEARING;
+	}
+	return act;
+}
+/* ---- End Wave 21 pure helpers ---- */
+
 #ifndef RW_T112_HOST_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -212,6 +358,7 @@ rw_hm_setup_allow(bool guard_enabled, bool service_available, uint64_t now_ns, r
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -222,8 +369,18 @@ rw_hm_setup_allow(bool guard_enabled, bool service_available, uint64_t now_ns, r
 #include <time.h>
 #include <unistd.h>
 
+_Static_assert(RW_T112_MH_EXECUTE == MH_EXECUTE && RW_T112_MH_BUNDLE == MH_BUNDLE,
+    "Mach-O filetype constants mismatch");
+_Static_assert(RW_T112_MH_MAGIC_64 == MH_MAGIC_64 &&
+    RW_T112_MIN_DYLIB_NAME_OFF == sizeof(struct dylib_command),
+    "Mach-O 64/dylib_command constants mismatch");
+
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
+
+static bool g_rw_t112_verbose = false;
+static bool g_rw_hm_force_probe = false;
+static volatile int g_rw_t112_in_add_image_register = 0;
 
 static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -233,6 +390,7 @@ say(const char *format, ...)
 	char line[768];
 	va_list ap;
 	int n, console;
+	ssize_t wr;
 
 	va_start(ap, format);
 	n = vsnprintf(line, sizeof(line), format, ap);
@@ -243,10 +401,17 @@ say(const char *format, ...)
 	if (n >= (int)sizeof(line)) {
 		n = (int)sizeof(line) - 1;
 	}
-	(void)write(2, line, (size_t)n);
-	console = open("/dev/console", O_WRONLY | O_NOCTTY);
+	do {
+		wr = write(2, line, (size_t)n);
+	} while (wr < 0 && errno == EINTR);
+	do {
+		console = open("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	} while (console < 0 && errno == EINTR);
 	if (console >= 0) {
-		(void)write(console, line, (size_t)n);
+		do {
+			wr = write(console, line, (size_t)n);
+		} while (wr < 0 && errno == EINTR);
+		(void)wr;
 		(void)close(console);
 	}
 }
@@ -309,6 +474,8 @@ rw_trigger_shutdown_blank(const char *tag)
 static void
 rw_sb_slider_complete(id self, SEL sel)
 {
+	void (*orig_fn)(id, SEL) = __atomic_load_n(&orig_sb_slider_complete, __ATOMIC_ACQUIRE);
+
 	rw_trigger_shutdown_blank("slider");
 	/* Panel is already physically dark; skip 0.35s fade animation & notify delegate directly. */
 	SEL s_notify = sel_registerName("_notifyDelegatePowerDown");
@@ -316,23 +483,26 @@ rw_sb_slider_complete(id self, SEL sel)
 		((void (*)(id, SEL))objc_msgSend)(self, s_notify);
 		return;
 	}
-	if (orig_sb_slider_complete != NULL) {
-		orig_sb_slider_complete(self, sel);
+	if (orig_fn != NULL) {
+		orig_fn(self, sel);
 	}
 }
 
 static void
 rw_sb_vc_req_pd(id self, SEL sel, id view)
 {
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_sb_vc_req_pd, __ATOMIC_ACQUIRE);
+
 	rw_trigger_shutdown_blank("vc");
-	if (orig_sb_vc_req_pd != NULL) {
-		orig_sb_vc_req_pd(self, sel, view);
+	if (orig_fn != NULL) {
+		orig_fn(self, sel, view);
 	}
 }
 
 static void
 rw_sb_rm_shutdown(id self, SEL sel, id options)
 {
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_sb_rm_shutdown, __ATOMIC_ACQUIRE);
 	BOOL is_sd = NO, is_rb = NO;
 	SEL s_resp = sel_registerName("respondsToSelector:");
 	SEL s_sd = sel_registerName("isShutdown");
@@ -350,37 +520,46 @@ rw_sb_rm_shutdown(id self, SEL sel, id options)
 		__atomic_store_n(&g_rw_sd_active, 1, __ATOMIC_RELEASE);
 		rw_trigger_shutdown_blank("restart_mgr");
 	}
-	if (orig_sb_rm_shutdown != NULL) {
-		orig_sb_rm_shutdown(self, sel, options);
+	if (orig_fn != NULL) {
+		orig_fn(self, sel, options);
 	}
 }
 
 static void
 rw_sb_rm_kill_apps(id self, SEL sel, long long reason, id desc, double expiration, id completion)
 {
+	void (*orig_fn)(id, SEL, long long, id, double, id) =
+	    __atomic_load_n(&orig_sb_rm_kill_apps, __ATOMIC_ACQUIRE);
+
 	if (__atomic_load_n(&g_rw_sd_active, __ATOMIC_ACQUIRE) && expiration > 0.25) {
 		expiration = 0.25;
 	}
-	if (orig_sb_rm_kill_apps != NULL) {
-		orig_sb_rm_kill_apps(self, sel, reason, desc, expiration, completion);
+	if (orig_fn != NULL) {
+		orig_fn(self, sel, reason, desc, expiration, completion);
 	}
 }
 
 static void
 rw_fb_async_start(id self, SEL sel, id name, double timeout, id workItem)
 {
+	void (*orig_fn)(id, SEL, id, double, id) =
+	    __atomic_load_n(&orig_fb_async_start, __ATOMIC_ACQUIRE);
+
 	if (__atomic_load_n(&g_rw_sd_active, __ATOMIC_ACQUIRE)) {
 		say("[redwood26] shutdown: skip blocking FBAsynchronousShutdownTask (timeout=%.1fs)\n", timeout);
 		return;
 	}
-	if (orig_fb_async_start != NULL) {
-		orig_fb_async_start(self, sel, name, timeout, workItem);
+	if (orig_fn != NULL) {
+		orig_fn(self, sel, name, timeout, workItem);
 	}
 }
 
 static void
 rw_cb_activate(id self, SEL sel, void (^completion)(id))
 {
+	void (*orig_fn)(id, SEL, void (^)(id)) =
+	    __atomic_load_n(&orig_cb_activate, __ATOMIC_ACQUIRE);
+
 	if (__atomic_load_n(&g_rw_sd_active, __ATOMIC_ACQUIRE)) {
 		say("[redwood26] shutdown: bypass CBController LPM activate wait\n");
 		if (completion != NULL) {
@@ -388,34 +567,58 @@ rw_cb_activate(id self, SEL sel, void (^completion)(id))
 		}
 		return;
 	}
-	if (orig_cb_activate != NULL) {
-		orig_cb_activate(self, sel, completion);
+	if (orig_fn != NULL) {
+		orig_fn(self, sel, completion);
 	}
+}
+
+static bool
+rw_sb_fast_shutdown_done(void)
+{
+	return __atomic_load_n(&g_rw_sd_hooked_view, __ATOMIC_ACQUIRE) != 0 &&
+	       __atomic_load_n(&g_rw_sd_hooked_vc, __ATOMIC_ACQUIRE) != 0 &&
+	       __atomic_load_n(&g_rw_sd_hooked_rm, __ATOMIC_ACQUIRE) != 0 &&
+	       __atomic_load_n(&g_rw_sd_hooked_fb, __ATOMIC_ACQUIRE) != 0 &&
+	       __atomic_load_n(&g_rw_sd_hooked_cb, __ATOMIC_ACQUIRE) != 0;
+}
+
+static int
+rw_sb_fast_shutdown_hook_count(void)
+{
+	return (__atomic_load_n(&g_rw_sd_hooked_view, __ATOMIC_ACQUIRE) ? 1 : 0) +
+	       (__atomic_load_n(&g_rw_sd_hooked_vc, __ATOMIC_ACQUIRE) ? 1 : 0) +
+	       (__atomic_load_n(&g_rw_sd_hooked_rm, __ATOMIC_ACQUIRE) ? 1 : 0) +
+	       (__atomic_load_n(&g_rw_sd_hooked_fb, __ATOMIC_ACQUIRE) ? 1 : 0) +
+	       (__atomic_load_n(&g_rw_sd_hooked_cb, __ATOMIC_ACQUIRE) ? 1 : 0);
 }
 
 static void
 rw_sb_fast_shutdown_apply_hooks(void)
 {
-	if (!g_rw_sd_enabled) {
+	if (!g_rw_sd_enabled || rw_sb_fast_shutdown_done()) {
 		return;
 	}
-	if (!g_rw_sd_hooked_view) {
+	if (!__atomic_load_n(&g_rw_sd_hooked_view, __ATOMIC_ACQUIRE)) {
 		Class c = objc_getClass("SBUIPowerDownView");
 		if (c != Nil && __sync_bool_compare_and_swap(&g_rw_sd_hooked_view, 0, 1)) {
 			int ok = rw_hook_class_method_inst(c, "_powerDownSliderDidCompleteSlide",
 			    (IMP)rw_sb_slider_complete, (IMP *)&orig_sb_slider_complete);
-			say("[redwood26] hook SBUIPowerDownView slider -> %d\n", ok);
+			if (rw_t112_should_log_hook_detail(g_rw_t112_verbose)) {
+				say("[redwood26] hook SBUIPowerDownView slider -> %d\n", ok);
+			}
 		}
 	}
-	if (!g_rw_sd_hooked_vc) {
+	if (!__atomic_load_n(&g_rw_sd_hooked_vc, __ATOMIC_ACQUIRE)) {
 		Class c = objc_getClass("SBPowerDownViewController");
 		if (c != Nil && __sync_bool_compare_and_swap(&g_rw_sd_hooked_vc, 0, 1)) {
 			int ok = rw_hook_class_method_inst(c, "powerDownViewRequestPowerDown:",
 			    (IMP)rw_sb_vc_req_pd, (IMP *)&orig_sb_vc_req_pd);
-			say("[redwood26] hook SBPowerDownViewController req -> %d\n", ok);
+			if (rw_t112_should_log_hook_detail(g_rw_t112_verbose)) {
+				say("[redwood26] hook SBPowerDownViewController req -> %d\n", ok);
+			}
 		}
 	}
-	if (!g_rw_sd_hooked_rm) {
+	if (!__atomic_load_n(&g_rw_sd_hooked_rm, __ATOMIC_ACQUIRE)) {
 		Class c = objc_getClass("SBRestartManager");
 		if (c != Nil && __sync_bool_compare_and_swap(&g_rw_sd_hooked_rm, 0, 1)) {
 			int ok1 = rw_hook_class_method_inst(c, "_shutdownUsingOptions:",
@@ -423,34 +626,32 @@ rw_sb_fast_shutdown_apply_hooks(void)
 			int ok2 = rw_hook_class_method_inst(c,
 			    "_killAllAppsForPendingExitWithReason:description:expiration:completion:",
 			    (IMP)rw_sb_rm_kill_apps, (IMP *)&orig_sb_rm_kill_apps);
-			say("[redwood26] hook SBRestartManager shutdown=%d kill=%d\n", ok1, ok2);
+			if (rw_t112_should_log_hook_detail(g_rw_t112_verbose)) {
+				say("[redwood26] hook SBRestartManager shutdown=%d kill=%d\n", ok1, ok2);
+			}
 		}
 	}
-	if (!g_rw_sd_hooked_fb) {
+	if (!__atomic_load_n(&g_rw_sd_hooked_fb, __ATOMIC_ACQUIRE)) {
 		Class c = objc_getClass("FBAsynchronousShutdownTask");
 		if (c != Nil && __sync_bool_compare_and_swap(&g_rw_sd_hooked_fb, 0, 1)) {
 			Class mc = object_getClass((id)c);
 			int ok = mc != Nil ? rw_hook_class_method_inst(mc, "startTaskWithName:timeout:workItem:",
 			    (IMP)rw_fb_async_start, (IMP *)&orig_fb_async_start) : 0;
-			say("[redwood26] hook FBAsynchronousShutdownTask -> %d\n", ok);
+			if (rw_t112_should_log_hook_detail(g_rw_t112_verbose)) {
+				say("[redwood26] hook FBAsynchronousShutdownTask -> %d\n", ok);
+			}
 		}
 	}
-	if (!g_rw_sd_hooked_cb) {
+	if (!__atomic_load_n(&g_rw_sd_hooked_cb, __ATOMIC_ACQUIRE)) {
 		Class c = objc_getClass("CBController");
 		if (c != Nil && __sync_bool_compare_and_swap(&g_rw_sd_hooked_cb, 0, 1)) {
 			int ok = rw_hook_class_method_inst(c, "activateWithCompletion:",
 			    (IMP)rw_cb_activate, (IMP *)&orig_cb_activate);
-			say("[redwood26] hook CBController activate -> %d\n", ok);
+			if (rw_t112_should_log_hook_detail(g_rw_t112_verbose)) {
+				say("[redwood26] hook CBController activate -> %d\n", ok);
+			}
 		}
 	}
-}
-
-static void
-rw_sb_fast_shutdown_image_added(const struct mach_header *mh, intptr_t slide)
-{
-	(void)mh;
-	(void)slide;
-	rw_sb_fast_shutdown_apply_hooks();
 }
 
 static void
@@ -459,7 +660,6 @@ rw_sb_fast_shutdown_fixes(const char *name)
 	if (name != NULL && strcmp(name, "SpringBoard") == 0) {
 		g_rw_sd_enabled = 1;
 		rw_sb_fast_shutdown_apply_hooks();
-		_dyld_register_func_for_add_image(rw_sb_fast_shutdown_image_added);
 	}
 }
 
@@ -662,6 +862,9 @@ rw_sb_apply_slider_main(uint64_t seq, BOOL muted, BOOL ios_feedback, BOOL simula
 	objc_autoreleasePoolPop(pool);
 }
 
+static int rw_sb_corner_hook_done(void);
+static int rw_sb_hearing_mode_hook_count(void);
+
 static void *
 rw_sb_slider_watch_thread(void *arg)
 {
@@ -680,11 +883,14 @@ rw_sb_slider_watch_thread(void *arg)
 				/* Record initial sequence silently on SpringBoard startup (#262 silent boot!). */
 				last_seq = seq;
 				latched = true;
-				say("[redwood26] slider-watch ready (boot seq=%llu state=%s usable=%u init=%u dark_poll=400ms)\n",
+				say("[redwood26] t112 ready (boot seq=%llu state=%s usable=%u init=%u dark_poll=400ms sd=%d/5 cr=%d hm=%d/2)\n",
 				    (unsigned long long)seq,
 				    (ev & RW_SLIDER_FLAG_MUTED) ? "SILENT" : "RING",
 				    (unsigned)((ev & RW_SLIDER_FLAG_USABLE) ? 1u : 0u),
-				    (unsigned)((ev & RW_SLIDER_FLAG_INIT) ? 1u : 0u));
+				    (unsigned)((ev & RW_SLIDER_FLAG_INIT) ? 1u : 0u),
+				    rw_sb_fast_shutdown_hook_count(),
+				    rw_sb_corner_hook_done(),
+				    rw_sb_hearing_mode_hook_count());
 			} else if (seq != last_seq) {
 				BOOL muted = (ev & RW_SLIDER_FLAG_MUTED) ? YES : NO;
 				BOOL simulated = (ev & RW_SLIDER_FLAG_SIMULATED) ? YES : NO;
@@ -746,10 +952,22 @@ rw_sb_call_bool_sel(id obj, const char *sel_name)
 	return ((BOOL (*)(id, SEL))objc_msgSend)(obj, s) ? true : false;
 }
 
+static int
+rw_sb_corner_hook_done(void)
+{
+	return __atomic_load_n(&g_rw_corner_fs_hooked, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
 static rw_corner_radii_t
 rw_sb_fs_floor_corner_radii(id self, SEL sel, unsigned long idx)
 {
-	rw_corner_radii_t r = orig_rw_fs_floor_cr(self, sel, idx);
+	rw_corner_radii_for_index_fn orig_fn = __atomic_load_n(&orig_rw_fs_floor_cr, __ATOMIC_ACQUIRE);
+	rw_corner_radii_t r = { 0.0, 0.0, 0.0, 0.0 };
+
+	if (orig_fn == NULL) {
+		return r;
+	}
+	r = orig_fn(self, sel, idx);
 	if (g_rw_corner_override) {
 		r = rw_sb_fullscreen_corner_radii(r, g_rw_corner_target);
 	}
@@ -759,7 +977,13 @@ rw_sb_fs_floor_corner_radii(id self, SEL sel, unsigned long idx)
 static rw_corner_radii_t
 rw_sb_deck_to_fs_corner_radii(id self, SEL sel, unsigned long idx)
 {
-	rw_corner_radii_t r = orig_rw_deck_to_fs_cr(self, sel, idx);
+	rw_corner_radii_for_index_fn orig_fn = __atomic_load_n(&orig_rw_deck_to_fs_cr, __ATOMIC_ACQUIRE);
+	rw_corner_radii_t r = { 0.0, 0.0, 0.0, 0.0 };
+
+	if (orig_fn == NULL) {
+		return r;
+	}
+	r = orig_fn(self, sel, idx);
 	if (g_rw_corner_override && g_rw_deck_to_fs_dir_off > 0) {
 		long dir = 1;
 		memcpy(&dir, (const char *)self + g_rw_deck_to_fs_dir_off, sizeof(dir));
@@ -773,7 +997,13 @@ rw_sb_deck_to_fs_corner_radii(id self, SEL sel, unsigned long idx)
 static rw_corner_radii_t
 rw_sb_home_center_zoom_corner_radii(id self, SEL sel, unsigned long idx)
 {
-	rw_corner_radii_t r = orig_rw_home_center_zoom_cr(self, sel, idx);
+	rw_corner_radii_for_index_fn orig_fn = __atomic_load_n(&orig_rw_home_center_zoom_cr, __ATOMIC_ACQUIRE);
+	rw_corner_radii_t r = { 0.0, 0.0, 0.0, 0.0 };
+
+	if (orig_fn == NULL) {
+		return r;
+	}
+	r = orig_fn(self, sel, idx);
 	if (g_rw_corner_override && rw_sb_call_bool_sel(self, "isUpdatingLayout")) {
 		r = rw_sb_fullscreen_corner_radii(r, g_rw_corner_target);
 	}
@@ -783,7 +1013,13 @@ rw_sb_home_center_zoom_corner_radii(id self, SEL sel, unsigned long idx)
 static rw_corner_radii_t
 rw_sb_fs_center_down_corner_radii(id self, SEL sel, unsigned long idx)
 {
-	rw_corner_radii_t r = orig_rw_fs_center_down_cr(self, sel, idx);
+	rw_corner_radii_for_index_fn orig_fn = __atomic_load_n(&orig_rw_fs_center_down_cr, __ATOMIC_ACQUIRE);
+	rw_corner_radii_t r = { 0.0, 0.0, 0.0, 0.0 };
+
+	if (orig_fn == NULL) {
+		return r;
+	}
+	r = orig_fn(self, sel, idx);
 	if (g_rw_corner_override && rw_sb_call_bool_sel(self, "isPreparingLayout")) {
 		r = rw_sb_fullscreen_corner_radii(r, g_rw_corner_target);
 	}
@@ -793,7 +1029,13 @@ rw_sb_fs_center_down_corner_radii(id self, SEL sel, unsigned long idx)
 static rw_corner_radii_t
 rw_sb_dosido_corner_radii(id self, SEL sel, unsigned long idx)
 {
-	rw_corner_radii_t r = orig_rw_dosido_cr(self, sel, idx);
+	rw_corner_radii_for_index_fn orig_fn = __atomic_load_n(&orig_rw_dosido_cr, __ATOMIC_ACQUIRE);
+	rw_corner_radii_t r = { 0.0, 0.0, 0.0, 0.0 };
+
+	if (orig_fn == NULL) {
+		return r;
+	}
+	r = orig_fn(self, sel, idx);
 	if (g_rw_corner_override && rw_sb_call_bool_sel(self, "isUpdatingLayout")) {
 		r = rw_sb_fullscreen_corner_radii(r, g_rw_corner_target);
 	}
@@ -803,7 +1045,13 @@ rw_sb_dosido_corner_radii(id self, SEL sel, unsigned long idx)
 static rw_corner_radii_t
 rw_sb_grid_to_active_corner_radii(id self, SEL sel, unsigned long idx)
 {
-	rw_corner_radii_t r = orig_rw_grid_to_active_cr(self, sel, idx);
+	rw_corner_radii_for_index_fn orig_fn = __atomic_load_n(&orig_rw_grid_to_active_cr, __ATOMIC_ACQUIRE);
+	rw_corner_radii_t r = { 0.0, 0.0, 0.0, 0.0 };
+
+	if (orig_fn == NULL) {
+		return r;
+	}
+	r = orig_fn(self, sel, idx);
 	if (g_rw_corner_override && rw_sb_call_bool_sel(self, "_isEffectivelyFullScreen")) {
 		r = rw_sb_fullscreen_corner_radii(r, g_rw_corner_target);
 	}
@@ -813,7 +1061,7 @@ rw_sb_grid_to_active_corner_radii(id self, SEL sel, unsigned long idx)
 static void
 rw_sb_corner_apply_hooks(void)
 {
-	if (!g_rw_corner_override || g_rw_corner_fs_hooked) {
+	if (!g_rw_corner_override || __atomic_load_n(&g_rw_corner_fs_hooked, __ATOMIC_ACQUIRE)) {
 		return;
 	}
 	Class fs_floor = objc_getClass("_SBFullScreenAppFloorSwitcherModifier");
@@ -862,17 +1110,11 @@ rw_sb_corner_apply_hooks(void)
 		    (IMP)rw_sb_grid_to_active_corner_radii, (IMP *)&orig_rw_grid_to_active_cr);
 	}
 
-	say("[redwood26] corner-radius-v2: full-screen endpoints -> %.1fpt "
-	    "(floor=%d deck2fs=%d dirOff=%td hcz=%d fcd=%d dosido=%d grid2fs=%d; UIScreen/Island/Switcher native)\n",
-	    g_rw_corner_target, ok_fs, ok_deck, g_rw_deck_to_fs_dir_off, ok_hcz, ok_fcd, ok_dos, ok_grid);
-}
-
-static void
-rw_sb_corner_image_added(const struct mach_header *mh, intptr_t slide)
-{
-	(void)mh;
-	(void)slide;
-	rw_sb_corner_apply_hooks();
+	if (rw_t112_should_log_hook_detail(g_rw_t112_verbose)) {
+		say("[redwood26] corner-radius-v2: full-screen endpoints -> %.1fpt "
+		    "(floor=%d deck2fs=%d dirOff=%td hcz=%d fcd=%d dosido=%d grid2fs=%d; UIScreen/Island/Switcher native)\n",
+		    g_rw_corner_target, ok_fs, ok_deck, g_rw_deck_to_fs_dir_off, ok_hcz, ok_fcd, ok_dos, ok_grid);
+	}
 }
 
 static void
@@ -888,7 +1130,6 @@ rw_sb_display_corner_fixes(const char *name)
 		return;
 	}
 	rw_sb_corner_apply_hooks();
-	_dyld_register_func_for_add_image(rw_sb_corner_image_added);
 }
 
 /* ---- v27 P0: Double-belt HearingModeService anti-storm guard (PAHMSManager + HMServiceClient) ---- */
@@ -908,11 +1149,38 @@ static void (*orig_rw_pahms_setup)(id, SEL);
 
 static void rw_sb_hearing_mode_apply_hooks(void);
 
+static rw_hm_bootstrap_lookup_fn g_rw_hm_bs_lookup = NULL;
+static dispatch_once_t g_rw_hm_bs_once;
+
+static void
+rw_hm_resolve_bs_lookup(void *ctx)
+{
+	(void)ctx;
+	g_rw_hm_bs_lookup = (rw_hm_bootstrap_lookup_fn)dlsym(RTLD_DEFAULT, "bootstrap_look_up");
+}
+
+static bool
+rw_hm_daemon_files_present(void)
+{
+	static const char *const k_paths[] = {
+		"/System/Library/LaunchDaemons/com.apple.audioaccessoryd.plist",
+		"/System/Library/LaunchDaemons/com.apple.cloudpaird.plist",
+		"/System/Library/LaunchDaemons/com.apple.HearingModeService.plist",
+		"/usr/libexec/audioaccessoryd",
+		"/usr/libexec/cloudpaird",
+	};
+	for (size_t i = 0u; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
+		if (access(k_paths[i], F_OK) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool
 rw_hm_service_available_cached(void)
 {
 	int cached = __atomic_load_n(&g_rw_hm_svc_cache, __ATOMIC_ACQUIRE);
-	rw_hm_bootstrap_lookup_fn fn_lookup;
 	mach_port_t bp = MACH_PORT_NULL;
 	mach_port_t sp = MACH_PORT_NULL;
 	kern_return_t kr;
@@ -921,11 +1189,15 @@ rw_hm_service_available_cached(void)
 	if (cached != 0) {
 		return cached > 0;
 	}
-	fn_lookup = (rw_hm_bootstrap_lookup_fn)dlsym(RTLD_DEFAULT, "bootstrap_look_up");
-	if (fn_lookup != NULL &&
+	if (!rw_hm_should_probe_mach(rw_hm_daemon_files_present(), g_rw_hm_force_probe)) {
+		__atomic_store_n(&g_rw_hm_svc_cache, -1, __ATOMIC_RELEASE);
+		return false;
+	}
+	dispatch_once_f(&g_rw_hm_bs_once, NULL, rw_hm_resolve_bs_lookup);
+	if (g_rw_hm_bs_lookup != NULL &&
 	    task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &bp) == KERN_SUCCESS &&
 	    bp != MACH_PORT_NULL) {
-		kr = fn_lookup(bp, RW_HM_SERVICE_NAME, &sp);
+		kr = g_rw_hm_bs_lookup(bp, RW_HM_SERVICE_NAME, &sp);
 		if (kr == KERN_SUCCESS && sp != MACH_PORT_NULL) {
 			ok = true;
 			(void)mach_port_deallocate(mach_task_self(), sp);
@@ -995,10 +1267,24 @@ rw_pahms_setup_service(id self, SEL _cmd)
 	}
 }
 
+static int
+rw_sb_hearing_mode_hook_count(void)
+{
+	return (__atomic_load_n(&g_rw_hm_hooked_client, __ATOMIC_ACQUIRE) ? 1 : 0) +
+	       (__atomic_load_n(&g_rw_hm_hooked_pahms, __ATOMIC_ACQUIRE) ? 1 : 0);
+}
+
+static bool
+rw_sb_hearing_mode_done(void)
+{
+	return __atomic_load_n(&g_rw_hm_hooked_client, __ATOMIC_ACQUIRE) != 0 &&
+	       __atomic_load_n(&g_rw_hm_hooked_pahms, __ATOMIC_ACQUIRE) != 0;
+}
+
 static void
 rw_sb_hearing_mode_apply_hooks(void)
 {
-	if (!g_rw_hm_guard_enabled) {
+	if (!g_rw_hm_guard_enabled || rw_sb_hearing_mode_done()) {
 		return;
 	}
 	if (!__atomic_load_n(&g_rw_hm_hooked_client, __ATOMIC_ACQUIRE)) {
@@ -1006,7 +1292,9 @@ rw_sb_hearing_mode_apply_hooks(void)
 		if (c != Nil && __sync_bool_compare_and_swap(&g_rw_hm_hooked_client, 0, 1)) {
 			int ok = rw_hook_class_method_inst(c, "_ensureXPCStarted",
 			    (IMP)rw_hm_client_ensure_xpc, (IMP *)&orig_rw_hm_ensure_xpc);
-			say("[redwood26] hook HMServiceClient _ensureXPCStarted -> %d\n", ok);
+			if (rw_t112_should_log_hook_detail(g_rw_t112_verbose)) {
+				say("[redwood26] hook HMServiceClient _ensureXPCStarted -> %d\n", ok);
+			}
 		}
 	}
 	if (!__atomic_load_n(&g_rw_hm_hooked_pahms, __ATOMIC_ACQUIRE)) {
@@ -1014,21 +1302,11 @@ rw_sb_hearing_mode_apply_hooks(void)
 		if (c != Nil && __sync_bool_compare_and_swap(&g_rw_hm_hooked_pahms, 0, 1)) {
 			int ok = rw_hook_class_method_inst(c, "setupHearingModeService",
 			    (IMP)rw_pahms_setup_service, (IMP *)&orig_rw_pahms_setup);
-			say("[redwood26] hook PAHMSManager setupHearingModeService -> %d\n", ok);
+			if (rw_t112_should_log_hook_detail(g_rw_t112_verbose)) {
+				say("[redwood26] hook PAHMSManager setupHearingModeService -> %d\n", ok);
+			}
 		}
 	}
-}
-
-static void
-rw_sb_hearing_mode_image_added(const struct mach_header *mh, intptr_t slide)
-{
-	(void)mh;
-	(void)slide;
-	if (__atomic_load_n(&g_rw_hm_hooked_client, __ATOMIC_ACQUIRE) &&
-	    __atomic_load_n(&g_rw_hm_hooked_pahms, __ATOMIC_ACQUIRE)) {
-		return;
-	}
-	rw_sb_hearing_mode_apply_hooks();
 }
 
 static void
@@ -1038,12 +1316,89 @@ rw_sb_hearing_mode_fixes(const char *name)
 		return;
 	}
 	g_rw_hm_guard_enabled = rw_hm_guard_env_enabled(getenv("RW_HEARING_MODE_GUARD"));
+	g_rw_hm_force_probe = rw_t112_force_probe_enabled(getenv("RW_HEARING_MODE_FORCE_PROBE"));
 	if (!g_rw_hm_guard_enabled) {
 		say("[redwood26] hearing-mode: guard disabled via RW_HEARING_MODE_GUARD\n");
 		return;
 	}
 	rw_sb_hearing_mode_apply_hooks();
-	_dyld_register_func_for_add_image(rw_sb_hearing_mode_image_added);
+}
+
+static bool
+rw_t112_hooks_complete_now(void)
+{
+	return rw_t112_all_hooks_done(
+	    g_rw_sd_enabled != 0, rw_sb_fast_shutdown_done(),
+	    g_rw_corner_override, rw_sb_corner_hook_done() != 0,
+	    g_rw_hm_guard_enabled, rw_sb_hearing_mode_done());
+}
+
+static void
+rw_t112_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	const struct mach_header_64 *hdr64;
+	const uint8_t *cmds_base;
+	uint32_t cmds_size, off = 0u, i;
+	const char *name = NULL;
+	const char *base = NULL;
+	bool sd_need, cr_need, hm_need;
+	unsigned act;
+
+	(void)slide;
+	if (__atomic_load_n(&g_rw_t112_in_add_image_register, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	sd_need = (g_rw_sd_enabled != 0) && !rw_sb_fast_shutdown_done();
+	cr_need = g_rw_corner_override && (rw_sb_corner_hook_done() == 0);
+	hm_need = g_rw_hm_guard_enabled && !rw_sb_hearing_mode_done();
+	if (!sd_need && !cr_need && !hm_need) {
+		return;
+	}
+	if (mh == NULL || mh->magic != MH_MAGIC_64) {
+		return;
+	}
+	hdr64 = (const struct mach_header_64 *)mh;
+	if (!rw_t112_macho_header_valid(hdr64->magic, hdr64->ncmds, hdr64->sizeofcmds)) {
+		return;
+	}
+	cmds_base = (const uint8_t *)(hdr64 + 1);
+	cmds_size = hdr64->sizeofcmds;
+	for (i = 0u; i < hdr64->ncmds && off <= cmds_size; i++) {
+		const struct load_command *cmd;
+		if (cmds_size - off < sizeof(struct load_command)) {
+			break;
+		}
+		cmd = (const struct load_command *)(cmds_base + off);
+		if (cmd->cmdsize < sizeof(struct load_command) || cmd->cmdsize > cmds_size - off) {
+			break;
+		}
+		if (cmd->cmd == LC_ID_DYLIB && cmd->cmdsize >= sizeof(struct dylib_command)) {
+			uint32_t noff = ((const struct dylib_command *)cmd)->dylib.name.offset;
+			if (rw_t112_dylib_name_offset_valid(noff, cmd->cmdsize)) {
+				const char *cand = (const char *)cmd + noff;
+				size_t avail = (size_t)(cmd->cmdsize - noff);
+				if (memchr(cand, '\0', avail) != NULL) {
+					name = cand;
+				}
+			}
+			break;
+		}
+		off += cmd->cmdsize;
+	}
+	if (name != NULL) {
+		base = strrchr(name, '/');
+		base = base != NULL ? base + 1 : name;
+	}
+	act = rw_t112_image_action(false, sd_need, cr_need, hm_need, hdr64->filetype, base != NULL, base);
+	if ((act & RW_T112_IMG_SHUTDOWN) != 0u) {
+		rw_sb_fast_shutdown_apply_hooks();
+	}
+	if ((act & RW_T112_IMG_CORNER) != 0u) {
+		rw_sb_corner_apply_hooks();
+	}
+	if ((act & RW_T112_IMG_HEARING) != 0u) {
+		rw_sb_hearing_mode_apply_hooks();
+	}
 }
 
 __attribute__((constructor))
@@ -1053,11 +1408,24 @@ redwood26_t112_init(void)
 	const char *name = getprogname();
 
 	if (name != NULL && strcmp(name, "SpringBoard") == 0) {
-		say("[redwood26] t112 companion loaded in SpringBoard (Step 27A slider UI + Step 29C-v5 fast shutdown + B1-v2 full-screen 6pt corners + v27 HearingMode guard)\n");
+		g_rw_t112_verbose = rw_t112_verbose_enabled(getenv("RW_T112_VERBOSE"));
+		if (rw_t112_should_log_hook_detail(g_rw_t112_verbose)) {
+			say("[redwood26] t112 companion loaded in SpringBoard (Step 27A slider UI + Step 29C-v5 fast shutdown + B1-v2 full-screen 6pt corners + v27 HearingMode guard)\n");
+		}
 		rw_sb_fast_shutdown_fixes(name);
-		rw_sb_slider_ringer_fixes(name);
 		rw_sb_display_corner_fixes(name);
 		rw_sb_hearing_mode_fixes(name);
+		if (!rw_t112_hooks_complete_now()) {
+			__atomic_store_n(&g_rw_t112_in_add_image_register, 1, __ATOMIC_RELEASE);
+			_dyld_register_func_for_add_image(rw_t112_image_added);
+			__atomic_store_n(&g_rw_t112_in_add_image_register, 0, __ATOMIC_RELEASE);
+			if (!rw_t112_hooks_complete_now()) {
+				rw_sb_fast_shutdown_apply_hooks();
+				rw_sb_corner_apply_hooks();
+				rw_sb_hearing_mode_apply_hooks();
+			}
+		}
+		rw_sb_slider_ringer_fixes(name);
 	}
 }
 

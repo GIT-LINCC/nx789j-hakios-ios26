@@ -139,7 +139,7 @@ rw_poster_is_gallery_cache_plist_name(const char *name)
 /* ---- Wave 17: verbosity, dyld add_image replay/image filter, and Mach service probe cache ---- */
 
 static inline bool
-rw_poster_verbose_enabled(const char *env_val)
+rw_poster_truthy_env(const char *env_val)
 {
 	if (env_val == NULL || env_val[0] == '\0') {
 		return false;
@@ -148,6 +148,37 @@ rw_poster_verbose_enabled(const char *env_val)
 	       strcmp(env_val, "true") == 0 || strcmp(env_val, "TRUE") == 0 ||
 	       strcmp(env_val, "yes") == 0 || strcmp(env_val, "YES") == 0 ||
 	       strcmp(env_val, "on") == 0 || strcmp(env_val, "ON") == 0;
+}
+
+static inline bool
+rw_poster_verbose_enabled(const char *env_val)
+{
+	return rw_poster_truthy_env(env_val);
+}
+
+static inline bool
+rw_poster_face_force_probe_enabled(const char *env_val)
+{
+	return rw_poster_truthy_env(env_val);
+}
+
+static inline bool
+rw_poster_should_probe_face_mach(bool daemon_files_present, bool force_probe)
+{
+	return daemon_files_present || force_probe;
+}
+
+static inline bool
+rw_poster_is_blocked_face_xpc_service(
+    bool fix_enabled,
+    bool is_posterboard,
+    bool face_suggestions_up,
+    const char *service_name)
+{
+	if (!fix_enabled || !is_posterboard || face_suggestions_up || service_name == NULL) {
+		return false;
+	}
+	return strcmp(service_name, RW_POSTER_FACE_SUGGESTIONS_SVC) == 0;
 }
 
 static inline bool
@@ -167,6 +198,27 @@ rw_poster_all_hooks_done(
 		return true;
 	}
 	return gal_patched && basic_patched && init_patched && store_patched;
+}
+
+static inline bool
+rw_poster_all_hooks_done_w21(
+    bool is_posterboard,
+    bool fix_enabled,
+    bool pui_patched,
+    bool gal_patched,
+    bool basic_patched,
+    bool init_patched,
+    bool store_patched,
+    bool xpc_patched)
+{
+	if (!rw_poster_all_hooks_done(is_posterboard, fix_enabled, pui_patched,
+	    gal_patched, basic_patched, init_patched, store_patched)) {
+		return false;
+	}
+	if (!is_posterboard || !fix_enabled) {
+		return true;
+	}
+	return xpc_patched;
 }
 
 static inline bool
@@ -362,22 +414,26 @@ static bool g_pbf_gallery_patched = false;
 static bool g_pbf_basic_patched = false;
 static bool g_pbf_initial_patched = false;
 static bool g_pbf_store_patched = false;
+static bool g_xpc_face_patched = false;
 static volatile int g_all_hooks_done = 0;
 static volatile int g_in_add_image_register = 0;
 static volatile int g_gallery_cache_checked = 0;
 static bool g_is_posterboard = false;
 static bool g_v29_poster_fix = true;
 static bool g_poster_verbose = false;
+static bool g_face_force_probe = false;
 static volatile int g_log_gallery = 0;
 static volatile uint32_t g_log_gallery_filter = 0;
 static volatile int g_log_initial = 0;
 static volatile int g_persisted_checked = 0;
+static volatile uint32_t g_face_xpc_blocked = 0;
 
 static IMP g_orig_gallery_init = NULL;
 static IMP g_orig_basic_handle_desc = NULL;
 static IMP g_orig_basic_set_desc = NULL;
 static IMP g_orig_initial_posters = NULL;
 static IMP g_orig_switcher_cfg = NULL;
+static IMP g_orig_xpc_init_mach = NULL;
 
 static void rw_poster_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -457,6 +513,23 @@ rw_poster_monotonic_ms(void)
 }
 
 static bool
+rw_poster_face_daemon_files_present(void)
+{
+	static const char *const k_paths[] = {
+		"/System/Library/LaunchDaemons/com.apple.duetexpertd.plist",
+		"/System/Library/LaunchDaemons/com.apple.proactive.FaceSuggestions.plist",
+		"/System/Library/LaunchDaemons/com.apple.proactived.plist",
+		"/usr/libexec/duetexpertd",
+	};
+	for (size_t i = 0u; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
+		if (access(k_paths[i], F_OK) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
 rw_poster_mach_service_available(const char *svc_name)
 {
 	mach_port_t bp = MACH_PORT_NULL;
@@ -479,6 +552,13 @@ rw_poster_mach_service_available(const char *svc_name)
 			return ok;
 		}
 		os_unfair_lock_unlock(&g_svc_probe_lock);
+		if (!rw_poster_should_probe_face_mach(
+		    rw_poster_face_daemon_files_present(), g_face_force_probe)) {
+			os_unfair_lock_lock(&g_svc_probe_lock);
+			rw_poster_svc_probe_record(&g_face_svc_cache, false, now_ms, RW_POSTER_SVC_PROBE_TTL_MS);
+			os_unfair_lock_unlock(&g_svc_probe_lock);
+			return false;
+		}
 	}
 	dispatch_once_f(&g_poster_bs_once, NULL, rw_poster_resolve_bs_lookup);
 	if (g_poster_bs_lookup == NULL) {
@@ -889,6 +969,58 @@ rw_pbf_switcher_cfg(id self, SEL _cmd)
 	return sw;
 }
 
+static id
+rw_poster_xpc_init_mach(id self, SEL _cmd, id service_name, unsigned long options)
+{
+	typedef id (*fn_t)(id, SEL, id, unsigned long);
+	IMP orig_fn = __atomic_load_n(&g_orig_xpc_init_mach, __ATOMIC_ACQUIRE);
+	char svc_buf[128];
+
+	if (g_v29_poster_fix && g_is_posterboard &&
+	    rw_poster_nsstr_cstr(service_name, svc_buf, sizeof(svc_buf)) &&
+	    rw_poster_is_blocked_face_xpc_service(
+	        g_v29_poster_fix, g_is_posterboard,
+	        rw_poster_mach_service_available(RW_POSTER_FACE_SUGGESTIONS_SVC),
+	        svc_buf)) {
+		Class listener_cls = objc_getClass("NSXPCListener");
+		SEL s_anon = sel_registerName("anonymousListener");
+		SEL s_ep = sel_registerName("endpoint");
+		SEL s_init_ep = sel_registerName("initWithListenerEndpoint:");
+		SEL s_inv = sel_registerName("invalidate");
+
+		if (listener_cls != Nil &&
+		    rw_poster_responds((id)listener_cls, s_anon) &&
+		    rw_poster_responds(self, s_init_ep)) {
+			void *pool = objc_autoreleasePoolPush();
+			id listener = ((id (*)(id, SEL))objc_msgSend)((id)listener_cls, s_anon);
+			id ep = (listener != nil && rw_poster_responds(listener, s_ep))
+			    ? ((id (*)(id, SEL))objc_msgSend)(listener, s_ep)
+			    : nil;
+			if (ep != nil) {
+				id conn = ((id (*)(id, SEL, id))objc_msgSend)(self, s_init_ep, ep);
+				if (rw_poster_responds(listener, s_inv)) {
+					((void (*)(id, SEL))objc_msgSend)(listener, s_inv);
+				}
+				if (conn != nil && rw_poster_responds(conn, s_inv)) {
+					((void (*)(id, SEL))objc_msgSend)(conn, s_inv);
+				}
+				uint32_t prior = __atomic_fetch_add(&g_face_xpc_blocked, 1u, __ATOMIC_RELAXED);
+				if (rw_poster_should_log_routine(prior, g_poster_verbose)) {
+					rw_poster_say("[redwood-poster26] 3A-1: short-circuited %s XPC lookup (daemon absent)\n",
+					    svc_buf);
+				}
+				objc_autoreleasePoolPop(pool);
+				return conn;
+			}
+			if (listener != nil && rw_poster_responds(listener, s_inv)) {
+				((void (*)(id, SEL))objc_msgSend)(listener, s_inv);
+			}
+			objc_autoreleasePoolPop(pool);
+		}
+	}
+	return orig_fn != NULL ? ((fn_t)orig_fn)(self, _cmd, service_name, options) : nil;
+}
+
 static void
 rw_try_patch_all(void)
 {
@@ -985,10 +1117,22 @@ rw_try_patch_all(void)
 				pbf_hooked++;
 			}
 		}
+		if (!g_xpc_face_patched) {
+			Class c = objc_getClass("NSXPCConnection");
+			Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName("initWithMachServiceName:options:")) : NULL;
+			if (m != NULL) {
+				IMP cur = method_getImplementation(m);
+				if (cur != (IMP)rw_poster_xpc_init_mach) {
+					__atomic_store_n(&g_orig_xpc_init_mach, cur, __ATOMIC_RELEASE);
+					method_setImplementation(m, (IMP)rw_poster_xpc_init_mach);
+				}
+				g_xpc_face_patched = true;
+			}
+		}
 	}
-	if (rw_poster_all_hooks_done(g_is_posterboard, g_v29_poster_fix,
+	if (rw_poster_all_hooks_done_w21(g_is_posterboard, g_v29_poster_fix,
 	    g_pui_patched, g_pbf_gallery_patched, g_pbf_basic_patched,
-	    g_pbf_initial_patched, g_pbf_store_patched)) {
+	    g_pbf_initial_patched, g_pbf_store_patched, g_xpc_face_patched)) {
 		__atomic_store_n(&g_all_hooks_done, 1, __ATOMIC_RELEASE);
 	}
 	os_unfair_lock_unlock(&g_poster_lock);
@@ -1066,6 +1210,7 @@ rw_poster26_init(void)
 	g_is_posterboard = rw_poster_is_posterboard_process(prog);
 	g_v29_poster_fix = rw_poster_fix_enabled(getenv("RW_V29_POSTER_FIX"));
 	g_poster_verbose = rw_poster_verbose_enabled(getenv("RW_POSTER_VERBOSE"));
+	g_face_force_probe = rw_poster_face_force_probe_enabled(getenv("RW_POSTER_FACE_FORCE_PROBE"));
 	rw_try_patch_all();
 	if (__atomic_load_n(&g_all_hooks_done, __ATOMIC_ACQUIRE) == 0) {
 		__atomic_store_n(&g_in_add_image_register, 1, __ATOMIC_RELEASE);
