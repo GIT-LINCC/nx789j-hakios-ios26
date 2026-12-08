@@ -3627,6 +3627,11 @@ cam3ad_tflite_gpu_delegate_v2_create(const cam3ad_tflite_gpu_options_v2_t *optio
 			}
 			if (fn_del != NULL) fn_del(xnn_del);
 		}
+		__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_fallbacks, 1u, __ATOMIC_RELAXED);
+		fprintf(stderr,
+		    "cam3ad_tflite: WARN TfLiteXNNPackDelegateCreate returned NULL (threads=%d flags=0x%x); falling back to sentinel\n",
+		    (int)xnn_opts.num_threads, (unsigned)xnn_opts.flags);
+		fflush(stderr);
 	}
 	return CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL;
 }

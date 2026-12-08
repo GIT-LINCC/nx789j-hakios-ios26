@@ -654,10 +654,22 @@ bionic_remap_path_for_fopen(const char *path, const char *mode, char *remapped, 
 	return path;
 }
 
+static int bionic_try_open_virtual_cpu_fd(const char *path, int bflags);
+
 static FILE *
 bionic_fopen(const char *path, const char *mode)
 {
 	if (path == NULL || mode == NULL) return NULL;
+	if (mode[0] == 'r' && strchr(mode, '+') == NULL) {
+		int vfd = bionic_try_open_virtual_cpu_fd(path, 0);
+		if (vfd >= 0) {
+			FILE *vf = fdopen(vfd, "r");
+			if (vf != NULL) return vf;
+			close(vfd);
+			return NULL;
+		}
+		if (vfd == -1) return NULL;
+	}
 	char remapped[512];
 	const char *p = bionic_remap_path_for_fopen(path, mode, remapped, sizeof(remapped));
 	return fopen(p, mode);
@@ -701,11 +713,96 @@ bionic_rename(const char *oldpath, const char *newpath)
 	return rename(op, np);
 }
 
+/* Virtual read-only Linux procfs/sysfs responder for Android cpuinfo/XNNPACK inside libtensorflowlite_jni.so.
+ * Strictly matches SM8750 NX789J (8 cores: 0-5 Perf + 6-7 Prime) and AT_HWCAP=0x3 (fp asimd, zero unsupported ISA). */
+static int
+bionic_format_virtual_cpu_file(const char *path, char *buf, size_t cap)
+{
+	if (path == NULL || buf == NULL || cap < 32u) return -1;
+	if (strcmp(path, "/sys/devices/system/cpu/kernel_max") == 0) {
+		return snprintf(buf, cap, "7\n");
+	}
+	if (strcmp(path, "/sys/devices/system/cpu/possible") == 0 ||
+	    strcmp(path, "/sys/devices/system/cpu/present") == 0 ||
+	    strcmp(path, "/sys/devices/system/cpu/online") == 0) {
+		return snprintf(buf, cap, "0-7\n");
+	}
+	if (strcmp(path, "/proc/cpuinfo") == 0) {
+		size_t off = 0u;
+		for (unsigned cpu = 0u; cpu < 8u; cpu++) {
+			int n = snprintf(buf + off, cap - off,
+			    "processor\t: %u\n"
+			    "BogoMIPS\t: 38.40\n"
+			    "Features\t: fp asimd\n"
+			    "CPU implementer\t: 0x51\n"
+			    "CPU architecture: 8\n"
+			    "CPU variant\t: 0x0\n"
+			    "CPU part\t: %s\n"
+			    "CPU revision\t: 0\n\n",
+			    cpu, (cpu < 6u) ? "0x001" : "0x002");
+			if (n <= 0 || (size_t)n >= cap - off) return -1;
+			off += (size_t)n;
+		}
+		return (int)off;
+	}
+	static const char kCpuPfx[] = "/sys/devices/system/cpu/cpu";
+	const size_t pfx_len = sizeof(kCpuPfx) - 1u;
+	if (strncmp(path, kCpuPfx, pfx_len) == 0 && path[pfx_len] >= '0' && path[pfx_len] <= '7' &&
+	    path[pfx_len + 1u] == '/') {
+		unsigned cpu = (unsigned)(path[pfx_len] - '0');
+		const char *sub = path + pfx_len + 2u;
+		if (strcmp(sub, "topology/physical_package_id") == 0) {
+			return snprintf(buf, cap, "0\n");
+		}
+		if (strcmp(sub, "topology/core_siblings_list") == 0) {
+			return snprintf(buf, cap, "%s\n", (cpu < 6u) ? "0-5" : "6-7");
+		}
+		if (strcmp(sub, "cpufreq/cpuinfo_min_freq") == 0) {
+			return snprintf(buf, cap, "%s\n", (cpu < 6u) ? "384000" : "1017600");
+		}
+		if (strcmp(sub, "cpufreq/cpuinfo_max_freq") == 0) {
+			return snprintf(buf, cap, "%s\n", (cpu < 6u) ? "3072000" : "3513600");
+		}
+	}
+	return -1;
+}
+
+static int
+bionic_try_open_virtual_cpu_fd(const char *path, int bflags)
+{
+	/* Read-only only (Linux O_ACCMODE == 3, O_RDONLY == 0) */
+	if (path == NULL || (bflags & 3) != 0) return -2;
+	char payload[2048];
+	int len = bionic_format_virtual_cpu_file(path, payload, sizeof(payload));
+	if (len <= 0 || (size_t)len >= sizeof(payload)) return -2;
+	int fds[2] = { -1, -1 };
+	if (pipe(fds) != 0) return -1;
+	(void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+	(void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+	size_t written = 0u;
+	while (written < (size_t)len) {
+		ssize_t w = write(fds[1], payload + written, (size_t)len - written);
+		if (w < 0) {
+			if (errno == EINTR) continue;
+			int saved = errno;
+			close(fds[1]);
+			close(fds[0]);
+			errno = saved;
+			return -1;
+		}
+		written += (size_t)w;
+	}
+	close(fds[1]);
+	return fds[0];
+}
+
 /* Non-variadic register-exact open/openat/fcntl (avoids Darwin ARM64 stack-vararg mismatch!) */
 static int
 bionic_open(const char *path, int bflags, int mode)
 {
 	if (path == NULL) { errno = EINVAL; return -1; }
+	int vfd = bionic_try_open_virtual_cpu_fd(path, bflags);
+	if (vfd != -2) return vfd;
 	char remapped[512];
 	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
 	int df = translate_bionic_oflags(bflags);
@@ -716,6 +813,8 @@ static int
 bionic_open_2(const char *path, int bflags)
 {
 	if (path == NULL) { errno = EINVAL; return -1; }
+	int vfd = bionic_try_open_virtual_cpu_fd(path, bflags);
+	if (vfd != -2) return vfd;
 	char remapped[512];
 	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
 	return open(p, translate_bionic_oflags(bflags), 0);
@@ -725,6 +824,8 @@ static int
 bionic_openat(int dirfd, const char *path, int bflags, int mode)
 {
 	if (path == NULL) { errno = EINVAL; return -1; }
+	int vfd = bionic_try_open_virtual_cpu_fd(path, bflags);
+	if (vfd != -2) return vfd;
 	char remapped[512];
 	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
 	int df = translate_bionic_oflags(bflags);
