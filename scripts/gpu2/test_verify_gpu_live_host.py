@@ -1359,8 +1359,57 @@ def test_wave25_g32_banner_and_nbfunction_reflection_gate() -> None:
     print("  [PASS] 20. Wave 25 G32-v58 banner + missing NBFunction returnType/arguments FAIL gate PASS")
 
 
+def test_wave26_g33_banner_and_sbrendererservice_coreimage_gate() -> None:
+    """Wave 26: validate `G33-v58` / `g33-v58` banner preference and fail closed on
+    `SBRendererService` CoreImage `0x19e01d12c` SIG 11 crash & `unresolved reflection fn=`."""
+    b_g33 = vgl.parse_metal_banner(
+        "[installed-bundle] G11-v24+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58\n"
+        "[installed-bundle] adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g28-v58\n"
+        "[installed-bundle] adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g33-v58\n"
+        f"[installed-bundle] {vgl.DEFAULT_EXPECTED_RUNTIME_ID}\n"
+    )
+    assert b_g33["adrenometal_rev"] == "adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g33-v58", b_g33
+    assert "G33-v58" in b_g33["wave_tags"]
+
+    # 21b. Exact live v58-wave26b SBRendererService[228] CoreImage SIG 11 crash MUST FAIL
+    snap_sb_crash = vgl._make_snapshot_bundle(wave_tag="G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58")
+    snap_sb_crash["log"] += (
+        "\n[redwood26-crash] SBRendererService[228] SIG 11 addr=0x0 slide=0x5d74000\n"
+        "hakios: crash SBRendererServic[228] signal 11 pc 1a3d9112c lr 41a3d910f4 sp 17e921ea0 far 0 esr 92000045 slide 5d74000\n"
+    )
+    r_crash = vgl.verify_gpu_live(
+        stats_text=snap_sb_crash["stats"], prime_text=snap_sb_crash["prime"],
+        log_text=snap_sb_crash["log"], ps_text=snap_sb_crash["ps"],
+    )
+    assert r_crash["verdict"] == "FAIL", f"Expected FAIL on SBRendererService SIG 11 crash: {r_crash}"
+    assert r_crash["parsed"]["faults"]["panic_count"] >= 2, r_crash["parsed"]["faults"]
+
+    # 21c. M33 unresolved reflection diagnostic MUST FAIL closed
+    snap_unres = vgl._make_snapshot_bundle(wave_tag="G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58")
+    snap_unres["log"] += (
+        "\ngpu2-metal[SBRendererService 228]: problem: native-metal: unresolved reflection "
+        "fn=ipt_from_srgb ftype=5 hasSrc=1 srcLen=59120 appleLib=0\n"
+    )
+    r_unres = vgl.verify_gpu_live(
+        stats_text=snap_unres["stats"], prime_text=snap_unres["prime"],
+        log_text=snap_unres["log"], ps_text=snap_unres["ps"],
+    )
+    assert r_unres["verdict"] == "FAIL", f"Expected FAIL on unresolved reflection diagnostic: {r_unres}"
+    assert r_unres["parsed"]["faults"]["plugin_fatal_count"] >= 1, r_unres["parsed"]["faults"]
+
+    # 21d. Clean G33-v58 snapshot -> 0-warn PASS
+    snap_ok = vgl._make_snapshot_bundle(wave_tag="G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58")
+    r_ok = vgl.verify_gpu_live(
+        stats_text=snap_ok["stats"], prime_text=snap_ok["prime"],
+        log_text=snap_ok["log"], ps_text=snap_ok["ps"],
+    )
+    assert r_ok["verdict"] == "PASS" and r_ok["warnings"] == [], r_ok
+    assert "G33-v58" in r_ok["parsed"]["banner"]["wave_tags"]
+    print("  [PASS] 21. Wave 26 G33-v58 banner + SBRendererService CoreImage SIG 11 / unresolved reflection FAIL gates PASS")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-25) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-26) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -1381,6 +1430,7 @@ def main() -> int:
     test_wave23_prewakes_elevated_warn_and_g30_banner()
     test_wave24_g31_banner_sanitization_and_cikernel_gate()
     test_wave25_g32_banner_and_nbfunction_reflection_gate()
+    test_wave26_g33_banner_and_sbrendererservice_coreimage_gate()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 

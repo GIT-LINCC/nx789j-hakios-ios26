@@ -202,7 +202,7 @@ PII_BENIGN_SENTINELS = frozenset({
 PII_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@(?:icloud|me|mac|apple|gmail|qq|163)\.com\b", re.IGNORECASE)
 
 CRASH_PROC_RE = re.compile(
-    r"(?:backboardd|SpringBoard|RedwoodMetal|Redwood3DBench|RedwoodSky3D|redwood_vk_bench)"
+    r"(?:backboardd|SpringBoard|SBRendererService|RedwoodMetal|Redwood3DBench|RedwoodSky3D|redwood_vk_bench)"
     r".*\.(?:ips|crash)(?:\.synced)?$",
     re.IGNORECASE,
 )
@@ -835,11 +835,14 @@ def scan_gpu_faults(log_text: str, crash_text: str) -> Dict[str, Any]:
     plugin_fatal_re = re.compile(
         r"(?:gpu2-metal\[[^\]]+\]:\s*(?:no-turnip|no-device|no-cachedir)\b|"
         r"gpu2-metal\[[^\]]+\]:\s*problem:\s*native-metal:\s*newLibraryWithSource:[^\n]*(?:fatal error:|CIKernelMetalLib\.h)|"
-        r"gpu2-metal\[[^\]]+\]:\s*problem:\s*missing NBFunction\s+(?:returnType|arguments)\b)",
+        r"gpu2-metal\[[^\]]+\]:\s*problem:\s*missing NBFunction\s+(?:returnType|arguments)\b|"
+        r"gpu2-metal\[[^\]]+\]:[^\n]*unresolved reflection fn=)",
         re.IGNORECASE,
     )
     panic_re = re.compile(
-        r"(?:panic\(cpu|kernel\s+panic|SIGSEGV|SIGBUS|SIGABRT|EXC_BAD_ACCESS)",
+        r"(?:panic\(cpu|kernel\s+panic|SIGSEGV|SIGBUS|SIGABRT|EXC_BAD_ACCESS|"
+        r"\[redwood26-crash\]\s+(?:SBRendererService|backboardd|SpringBoard)[^\n]*\bSIG\s+(?:11|10|6|4)\b|"
+        r"hakios:\s+crash\s+SBRendererServic[^\n]*\bsignal\s+(?:11|10|6|4)\b)",
         re.IGNORECASE,
     )
 

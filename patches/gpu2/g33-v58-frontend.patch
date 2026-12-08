@@ -1,0 +1,525 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2091,6 +2091,7 @@
+ @property(nonatomic) const uint8_t *bytes;
+ @property(nonatomic) size_t length;
+ @property(nonatomic,copy) NSString *sourceText;  // M32-1: MSL source retained by newLibraryWithSource: for Tier-3 signature reflection
++@property(nonatomic) BOOL sourceCiHalfColor;     // M33-1: _CI_HALF_COLOR_ active in compile options
+ @property(nonatomic,strong) id appleReflectionLibrary;
+ @property(nonatomic) BOOL appleReflectionLibraryResolved;
+ - (id<MTLFunction>)nb_newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values zeroRest:(BOOL)zeroRest
+@@ -6482,6 +6483,9 @@
+ static constexpr uint32_t kM32ArgTypeTexture  = 2;
+ static constexpr uint32_t kM32ArgTypeSampler  = 3;
+ static constexpr uint32_t kM32ArgTypeValue    = 18; // 0x12: CoreImage/Metal value/struct param
++static constexpr size_t   kM33MaxSourceBytes  = 2u * 1024u * 1024u;
++static constexpr size_t   kM33MaxAliasCount   = 256u;
++static constexpr unsigned kM33MaxAliasHops    = 8u;
+ 
+ struct M32ParsedParam {
+  std::string name;
+@@ -6513,6 +6517,25 @@
+  while(b>a && m32IsSpace((unsigned char)s[b-1]))--b;
+  return s.substr(a,b-a);
+ }
++static bool m33HasCiHalfColorFlag(const char *args) {
++ if(!args || !*args)return false;
++ static constexpr const char kKey[]="-D_CI_HALF_COLOR_";
++ static constexpr size_t kLen=sizeof(kKey)-1u;
++ const char *p=args;
++ while((p=strstr(p,kKey))!=nullptr) {
++  const bool leftOk=(p==args || m32IsSpace((unsigned char)p[-1]) || p[-1]=='"' || p[-1]=='\'');
++  const char *after=p+kLen;
++  p=after;
++  if(!leftOk)continue;
++  if(*after=='\0' || m32IsSpace((unsigned char)*after) || *after=='"' || *after=='\'')return true;
++  if(*after=='=') {
++   ++after;
++   if(*after=='0' && (after[1]=='\0' || m32IsSpace((unsigned char)after[1]) || after[1]=='"' || after[1]=='\''))return false;
++   return *after!='\0';
++  }
++ }
++ return false;
++}
+ static std::string m32StripCommentsAndPreproc(const char *src,size_t maxBytes) {
+  if(!src || !*src)return {};
+  const size_t rawLen=strnlen(src,maxBytes);
+@@ -6570,6 +6593,22 @@
+  }
+  return out;
+ }
++static size_t m33SkipParenKeyword(const std::string &in,size_t pos,const char *kw) {
++ const size_t klen=strlen(kw);
++ if(pos+klen>in.size() || in.compare(pos,klen,kw)!=0)return pos;
++ if(pos>0 && m32IsIdentChar((unsigned char)in[pos-1]))return pos;
++ size_t j=pos+klen;
++ if(j<in.size() && m32IsIdentChar((unsigned char)in[j]))return pos;
++ while(j<in.size() && m32IsSpace((unsigned char)in[j]))++j;
++ if(j>=in.size() || in[j]!='(')return pos;
++ int depth=1;++j;
++ while(j<in.size() && depth>0) {
++  if(in[j]=='(')++depth;
++  else if(in[j]==')')--depth;
++  ++j;
++ }
++ return (depth==0)?j:pos;
++}
+ static std::string m32StripBrackets(const std::string &in,std::string *extractedAttrs) {
+  std::string out;
+  out.reserve(in.size());
+@@ -6587,9 +6626,13 @@
+    }
+    out.push_back(' ');
+    i=j;
+-  } else {
+-   out.push_back(in[i++]);
+-  }
++   continue;
++  }
++  const size_t afterAttr=m33SkipParenKeyword(in,i,"__attribute__");
++  if(afterAttr>i){out.push_back(' ');i=afterAttr;continue;}
++  const size_t afterAlign=m33SkipParenKeyword(in,i,"alignas");
++  if(afterAlign>i){out.push_back(' ');i=afterAlign;continue;}
++  out.push_back(in[i++]);
+  }
+  return out;
+ }
+@@ -6631,52 +6674,92 @@
+  for(const char *b:kBuiltins)if(attrs.find(b)!=std::string::npos)return true;
+  return false;
+ }
+-static uint32_t m32ScalarOrVecDataType(const std::string &t) {
++static std::string m33CanonicalCiPrefix(const std::string &raw) {
++ std::string t=raw;
++ if(t.size()>2 && t[0]==':' && t[1]==':')t=t.substr(2);
++ if(t.rfind("ci::",0)==0)return "coreimage::"+t.substr(4);
++ return t;
++}
++static std::string m33StripKnownNamespace(const std::string &raw) {
++ std::string t=raw;
++ if(t.size()>2 && t[0]==':' && t[1]==':')t=t.substr(2);
++ if(t=="metal::sampler")return t;
++ if(t.rfind("metal::",0)==0)return t.substr(7);
++ if(t.rfind("coreimage::",0)==0)return t.substr(11);
++ if(t.rfind("ci::",0)==0)return t.substr(4);
++ return t;
++}
++static uint32_t m33ScalarOrVecDataType(const std::string &raw,bool ciHalfColor) {
++ if(raw=="metal::sampler")return kM32DataTypeSampler;
++ const std::string t=m33StripKnownNamespace(raw);
++ if(t=="vec2")return ciHalfColor?17u:4u;
++ if(t=="vec3")return ciHalfColor?18u:5u;
++ if(t=="vec4")return ciHalfColor?19u:6u;
++ if(t=="__sample" || t=="__color")return ciHalfColor?19u:6u;
+  struct Entry { const char *name; uint32_t dt; };
+  static const Entry kTable[]={
+   {"void",kM32DataTypeVoid},
+-  {"sample_t",6},{"coreimage::sample_t",6},
+-  {"sample_h",19},{"coreimage::sample_h",19},
++  {"sample_t",6},{"sample_h",19},
+   {"float",3},{"float2",4},{"float3",5},{"float4",6},
+   {"packed_float2",4},{"packed_float3",5},{"packed_float4",6},
+   {"float2x2",7},{"float2x3",8},{"float2x4",9},
+   {"float3x2",10},{"float3x3",11},{"float3x4",12},
+   {"float4x2",13},{"float4x3",14},{"float4x4",15},
++  {"mat2",7},{"mat3",11},{"mat4",15},
+   {"half",16},{"half2",17},{"half3",18},{"half4",19},
++  {"hvec2",17},{"hvec3",18},{"hvec4",19},
+   {"packed_half2",17},{"packed_half3",18},{"packed_half4",19},
+   {"half2x2",20},{"half2x3",21},{"half2x4",22},
+   {"half3x2",23},{"half3x3",24},{"half3x4",25},
+   {"half4x2",26},{"half4x3",27},{"half4x4",28},
++  {"hmat2",20},{"hmat3",24},{"hmat4",28},
+   {"int",29},{"int32_t",29},{"int2",30},{"int3",31},{"int4",32},
++  {"ivec2",30},{"ivec3",31},{"ivec4",32},
+   {"uint",33},{"uint32_t",33},{"uint2",34},{"uint3",35},{"uint4",36},
++  {"uvec2",34},{"uvec3",35},{"uvec4",36},
+   {"short",37},{"int16_t",37},{"short2",38},{"short3",39},{"short4",40},
+   {"ushort",41},{"uint16_t",41},{"ushort2",42},{"ushort3",43},{"ushort4",44},
+   {"char",45},{"int8_t",45},{"char2",46},{"char3",47},{"char4",48},
+   {"uchar",49},{"uint8_t",49},{"uchar2",50},{"uchar3",51},{"uchar4",52},
+   {"bool",53},{"bool2",54},{"bool3",55},{"bool4",56},
+-  {"metal::sampler",kM32DataTypeSampler},
++  {"bvec2",54},{"bvec3",55},{"bvec4",56},
+  };
+  for(const auto &e:kTable)if(t==e.name)return e.dt;
+  return kM32DataTypeNone;
+ }
+-static std::string m32CoreImageStructName(const std::string &t,bool ciContext) {
++static uint32_t m32ScalarOrVecDataType(const std::string &t) {
++ return m33ScalarOrVecDataType(t,false);
++}
++static std::string m33CoreImageStructName(const std::string &raw,bool ciContext,bool ciHalfColor) {
++ const std::string t=m33CanonicalCiPrefix(raw);
++ if(t=="hsampler" || t=="coreimage::hsampler")return "coreimage::sampler_h";
+  if(t=="coreimage::sampler" || t=="coreimage::Sampler" || (ciContext && (t=="sampler" || t=="Sampler")))
+-  return "coreimage::sampler";
++  return ciHalfColor?"coreimage::sampler_h":"coreimage::sampler";
+  if(t=="coreimage::sampler_h" || t=="coreimage::Sampler_h" || (ciContext && (t=="sampler_h" || t=="Sampler_h")))
+   return "coreimage::sampler_h";
+  if(t=="coreimage::destination" || t=="coreimage::Destination" || (ciContext && (t=="destination" || t=="Destination")))
+-  return "coreimage::destination";
++  return ciHalfColor?"coreimage::priv::destination_h":"coreimage::destination";
+  if(t=="coreimage::priv::destination" || t=="coreimage::priv::Destination")
+-  return "coreimage::priv::destination";
++  return ciHalfColor?"coreimage::priv::destination_h":"coreimage::priv::destination";
+  if(t=="coreimage::priv::destination_h" || t=="coreimage::priv::Destination_h" ||
+     t=="coreimage::destination_h" || t=="coreimage::Destination_h" ||
+     (ciContext && (t=="destination_h" || t=="Destination_h")))
+   return "coreimage::priv::destination_h";
+  if(t=="coreimage::group::destination" || t=="coreimage::group::Destination")
+-  return "coreimage::group::destination";
++  return ciHalfColor?"coreimage::group::destination_h":"coreimage::group::destination";
+  if(t=="coreimage::group::destination_h" || t=="coreimage::group::Destination_h")
+   return "coreimage::group::destination_h";
+  return {};
++}
++static std::string m32CoreImageStructName(const std::string &t,bool ciContext) {
++ return m33CoreImageStructName(t,ciContext,false);
++}
++static bool m33IsMetalTextureName(const std::string &raw) {
++ const std::string bare=m33StripKnownNamespace(raw);
++ return bare.rfind("texture1d",0)==0 || bare.rfind("texture2d",0)==0 ||
++        bare.rfind("texture3d",0)==0 || bare.rfind("texturecube",0)==0 ||
++        bare.rfind("depth2d",0)==0 || bare.rfind("depthcube",0)==0 ||
++        bare=="sampler2D" || bare=="hsampler2D";
+ }
+ static std::string m32NormalizeTypeTokens(const std::string &raw,bool &isPtrOrRef,bool &isMetalTexture) {
+  isPtrOrRef=false;
+@@ -6694,7 +6777,7 @@
+   if(c=='*' || c=='&'){isPtrOrRef=true;collapsed.push_back(' ');continue;}
+   collapsed.push_back(c);
+  }
+- // Tokenize and drop storage/cv qualifiers
++ // Tokenize and drop storage/cv/CIKL qualifiers
+  std::vector<std::string> toks;
+  for(size_t i=0;i<collapsed.size();) {
+   while(i<collapsed.size() && m32IsSpace((unsigned char)collapsed[i]))++i;
+@@ -6707,7 +6790,10 @@
+      tok=="thread" || tok=="threadgroup" || tok=="inline" || tok=="static" ||
+      tok=="extern" || tok=="\"C\"" || tok=="kernel" || tok=="vertex" || tok=="fragment" ||
+      tok=="struct" || tok=="class" || tok=="typename" || tok=="constexpr" ||
+-     tok=="FUNCTION_ATTRIBUTES") continue;
++     tok=="FUNCTION_ATTRIBUTES" || tok=="CI_ALWAYS_INLINE" ||
++     tok=="visible" || tok=="stitchable" || tok=="in" || tok=="out" || tok=="inout" ||
++     tok=="uniform" || tok=="lowp" || tok=="mediump" || tok=="highp" || tok=="precision" ||
++     tok=="restrict" || tok=="__restrict" || tok=="__restrict__" || tok=="__table") continue;
+   toks.push_back(tok);
+  }
+  if(toks.empty())return {};
+@@ -6717,32 +6803,106 @@
+   if(toks[1]=="short")return "ushort";
+   if(toks[1]=="char")return "uchar";
+  }
++ if(toks.size()>=2 && toks[0]=="signed") {
++  if(toks[1]=="int")return "int";
++  if(toks[1]=="short")return "short";
++  if(toks[1]=="char")return "char";
++ }
+  if(toks.size()==1 && toks[0]=="unsigned")return "uint";
++ if(toks.size()==1 && toks[0]=="signed")return "int";
+  std::string t=toks.back();
+- // Strip leading "::"
+  if(t.size()>2 && t[0]==':' && t[1]==':')t=t.substr(2);
+- // Check metal::texture* / texture* / depth*
+- std::string bare=t;
+- if(bare.rfind("metal::",0)==0)bare=bare.substr(7);
+- if(bare.rfind("texture1d",0)==0 || bare.rfind("texture2d",0)==0 ||
+-    bare.rfind("texture3d",0)==0 || bare.rfind("texturecube",0)==0 ||
+-    bare.rfind("depth2d",0)==0 || bare.rfind("depthcube",0)==0) {
++ if(m33IsMetalTextureName(t)) {
+   isMetalTexture=true;
+-  return bare;
++  return m33StripKnownNamespace(t);
+  }
+  if(t=="metal::sampler")return t;
+- if(t.rfind("metal::",0)==0)return bare;
++ if(t.rfind("metal::",0)==0)return t.substr(7);
+  return t;
+ }
+-static M32ParsedSignature m32ParseMslFunctionSignature(const char *source,const char *funcName,uint32_t functionType) {
++struct M33TypeAlias {
++ std::string alias;
++ std::string target;
++};
++static bool m33IsProtectedBuiltinType(const std::string &name) {
++ if(m33ScalarOrVecDataType(name,false)!=kM32DataTypeNone)return true;
++ if(!m33CoreImageStructName(name,true,false).empty())return true;
++ if(m33IsMetalTextureName(name))return true;
++ return false;
++}
++static bool m33IsSimpleIdent(const std::string &s) {
++ if(s.empty() || !m32IsIdentStart((unsigned char)s[0]))return false;
++ for(size_t i=1;i<s.size();++i)if(!m32IsIdentChar((unsigned char)s[i]))return false;
++ return true;
++}
++static void m33RecordAlias(std::vector<M33TypeAlias> &aliases,const std::string &alias,const std::string &target) {
++ if(!m33IsSimpleIdent(alias) || target.empty() || alias==target)return;
++ if(m33IsProtectedBuiltinType(alias))return;
++ for(auto &e:aliases) {
++  if(e.alias==alias){e.target=target;return;}
++ }
++ if(aliases.size()<kM33MaxAliasCount)aliases.push_back({alias,target});
++}
++static std::vector<M33TypeAlias> m33CollectTypeAliases(const std::string &clean) {
++ std::vector<M33TypeAlias> aliases;
++ size_t start=0;
++ for(size_t i=0;i<=clean.size();++i) {
++  const char c=(i<clean.size())?clean[i]:';';
++  if(c!=';' && c!='{' && c!='}')continue;
++  if(c==';' && i>start) {
++   const std::string stmt=m32Trim(clean.substr(start,i-start));
++   if(stmt.size()>8 && stmt.size()<256 &&
++      stmt.find('(')==std::string::npos && stmt.find(')')==std::string::npos &&
++      stmt.find(',')==std::string::npos) {
++    if(stmt.compare(0,7,"typedef")==0 && m32IsSpace((unsigned char)stmt[7]) &&
++       stmt.find('=')==std::string::npos) {
++     std::string body=m32Trim(stmt.substr(7));
++     size_t end=body.size();
++     while(end>0 && m32IsIdentChar((unsigned char)body[end-1]))--end;
++     const std::string alias=body.substr(end);
++     const std::string targetRaw=m32Trim(body.substr(0,end));
++     bool p=false,tx=false;
++     const std::string target=m32NormalizeTypeTokens(targetRaw,p,tx);
++     if(!p && !target.empty())m33RecordAlias(aliases,alias,target);
++    } else if(stmt.compare(0,5,"using")==0 && m32IsSpace((unsigned char)stmt[5])) {
++     const size_t eq=stmt.find('=');
++     if(eq!=std::string::npos) {
++      const std::string alias=m32Trim(stmt.substr(5,eq-5));
++      const std::string targetRaw=m32Trim(stmt.substr(eq+1));
++      bool p=false,tx=false;
++      const std::string target=m32NormalizeTypeTokens(targetRaw,p,tx);
++      if(!p && !target.empty())m33RecordAlias(aliases,alias,target);
++     }
++    }
++   }
++  }
++  start=i+1;
++ }
++ return aliases;
++}
++static std::string m33ResolveAlias(const std::string &name,const std::vector<M33TypeAlias> &aliases,bool &isMetalTexture) {
++ if(aliases.empty() || name.empty())return name;
++ std::string cur=name;
++ for(unsigned hop=0;hop<kM33MaxAliasHops;++hop) {
++  if(m33IsMetalTextureName(cur)){isMetalTexture=true;return m33StripKnownNamespace(cur);}
++  if(m33ScalarOrVecDataType(cur,false)!=kM32DataTypeNone || !m33CoreImageStructName(cur,true,false).empty())return cur;
++  const std::string bare=m33StripKnownNamespace(cur);
++  const std::string *next=nullptr;
++  for(const auto &a:aliases) {
++   if(a.alias==cur || a.alias==bare){next=&a.target;break;}
++  }
++  if(!next || *next==cur)break;
++  cur=*next;
++ }
++ if(m33IsMetalTextureName(cur)){isMetalTexture=true;return m33StripKnownNamespace(cur);}
++ return cur;
++}
++static M32ParsedSignature m33ParseMslFunctionSignatureCore(
++    const std::string &clean,const std::vector<M33TypeAlias> &aliases,
++    const std::string &wanted,uint32_t functionType,bool ciContext,bool ciHalfColor) {
+  M32ParsedSignature result;
+- if(!source || !*source || !funcName || !*funcName)return result;
+- const std::string wanted(funcName);
+  const size_t wlen=wanted.size();
+- const std::string clean=m32StripCommentsAndPreproc(source,512u*1024u);
+- if(clean.empty())return result;
+- const bool ciContext=(strstr(source,"coreimage")!=nullptr || strstr(source,"CIKERNELMETALLIB")!=nullptr ||
+-                       functionType==4u || functionType==5u);
++ if(clean.empty() || wlen==0)return result;
+  struct Candidate {
+   std::string retRaw;
+   size_t paramStart=0,paramEnd=0;
+@@ -6775,7 +6935,7 @@
+   }
+   if(pDepth!=0)continue;
+   const size_t paramStart=lp+1,paramEnd=rp-1;
+-  // Check what follows ')': skip whitespace, const, noexcept, [[...]]
++  // Check what follows ')': skip whitespace, const, noexcept, [[...]], __attribute__((...))
+   size_t after=rp;
+   while(after<clean.size()) {
+    while(after<clean.size() && m32IsSpace((unsigned char)clean[after]))++after;
+@@ -6784,6 +6944,8 @@
+     while(after<clean.size() && bd>0){if(clean[after]=='[')++bd;else if(clean[after]==']')--bd;++after;}
+     continue;
+    }
++   const size_t nextAttr=m33SkipParenKeyword(clean,after,"__attribute__");
++   if(nextAttr>after){after=nextAttr;continue;}
+    if(clean.compare(after,5,"const")==0 && (after+5>=clean.size() || !m32IsIdentChar((unsigned char)clean[after+5]))){after+=5;continue;}
+    if(clean.compare(after,8,"noexcept")==0 && (after+8>=clean.size() || !m32IsIdentChar((unsigned char)clean[after+8]))){after+=8;continue;}
+    break;
+@@ -6808,10 +6970,11 @@
+   if(retSpan.empty())continue;
+   // Must classify as a valid return type (rejects statements like `return foo()`)
+   bool rPtr=false,rTex=false;
+-  const std::string normRet=m32NormalizeTypeTokens(retSpan,rPtr,rTex);
++  std::string normRet=m32NormalizeTypeTokens(retSpan,rPtr,rTex);
+   if(normRet.empty() || normRet=="return" || normRet=="else" || normRet=="case")continue;
+-  const uint32_t retDt=m32ScalarOrVecDataType(normRet);
+-  const std::string retCi=m32CoreImageStructName(normRet,ciContext);
++  normRet=m33ResolveAlias(normRet,aliases,rTex);
++  const uint32_t retDt=m33ScalarOrVecDataType(normRet,ciHalfColor);
++  const std::string retCi=m33CoreImageStructName(normRet,ciContext,ciHalfColor);
+   if(retDt==kM32DataTypeNone && retCi.empty() && !rTex && !rPtr)continue;
+   Candidate cand{retSpan,paramStart,paramEnd,isDef};
+   if(isDef){bestDef=cand;hasDef=true;}
+@@ -6821,11 +6984,12 @@
+  const Candidate &chosen=hasDef?bestDef:bestDecl;
+  {
+   bool rPtr=false,rTex=false;
+-  const std::string normRet=m32NormalizeTypeTokens(chosen.retRaw,rPtr,rTex);
+-  const std::string retCi=m32CoreImageStructName(normRet,ciContext);
++  std::string normRet=m32NormalizeTypeTokens(chosen.retRaw,rPtr,rTex);
++  normRet=m33ResolveAlias(normRet,aliases,rTex);
++  const std::string retCi=m33CoreImageStructName(normRet,ciContext,ciHalfColor);
+   if(!retCi.empty()){result.returnDataType=kM32DataTypeStruct;result.returnTypeName=retCi;}
+   else if(rTex){result.returnDataType=kM32DataTypeTexture;}
+-  else {result.returnDataType=m32ScalarOrVecDataType(normRet);}
++  else {result.returnDataType=m33ScalarOrVecDataType(normRet,ciHalfColor);}
+  }
+  result.found=true;
+  // Split parameter list on top-level commas
+@@ -6872,7 +7036,6 @@
+   std::string pName,typePart=noAttr;
+   {
+    size_t end=noAttr.size();
+-   // Strip C array suffix `[N]` if any
+    while(end>0 && noAttr[end-1]==']') {
+     size_t lb=noAttr.rfind('[',end-1);
+     if(lb==std::string::npos)break;
+@@ -6893,13 +7056,14 @@
+    }
+   }
+   bool isPtrOrRef=false,isTex=false;
+-  const std::string normType=m32NormalizeTypeTokens(typePart,isPtrOrRef,isTex);
++  std::string normType=m32NormalizeTypeTokens(typePart,isPtrOrRef,isTex);
+   if(normType.empty())continue;
++  normType=m33ResolveAlias(normType,aliases,isTex);
+   uint32_t explicitIdx=seqIdx;
+   const bool hasBufAttr=m32ParseAttrIndex(attrs,"buffer",explicitIdx);
+   const bool hasTexAttr=!hasBufAttr && m32ParseAttrIndex(attrs,"texture",explicitIdx);
+   const bool hasSmpAttr=!hasBufAttr && !hasTexAttr && m32ParseAttrIndex(attrs,"sampler",explicitIdx);
+-  const std::string ciStruct=m32CoreImageStructName(normType,ciContext);
++  const std::string ciStruct=m33CoreImageStructName(normType,ciContext,ciHalfColor);
+   if(!ciStruct.empty()) {
+    if(functionType!=5u && (ciStruct=="coreimage::sampler" || ciStruct=="coreimage::sampler_h")) {
+     // Legacy -fcikernel (functionType != 5) lowers coreimage::sampler into 4 args:
+@@ -6928,7 +7092,7 @@
+    ++seqIdx;
+    continue;
+   }
+-  const uint32_t dt=m32ScalarOrVecDataType(normType);
++  const uint32_t dt=m33ScalarOrVecDataType(normType,ciHalfColor);
+   if(dt!=kM32DataTypeNone) {
+    const uint32_t effDt=(isPtrOrRef && dt!=kM32DataTypeSampler && (functionType==4u || functionType==5u))?kM32DataTypePointer:dt;
+    result.params.push_back({pName,kM32ArgTypeValue,effDt,seqIdx++,{}});
+@@ -6939,6 +7103,29 @@
+   }
+  }
+  return result;
++}
++static M32ParsedSignature m33ParseMslFunctionSignature(
++    const char *source,const char *funcName,uint32_t functionType,bool ciHalfColor) {
++ M32ParsedSignature empty;
++ if(!source || !*source || !funcName || !*funcName)return empty;
++ const std::string clean=m32StripCommentsAndPreproc(source,kM33MaxSourceBytes);
++ if(clean.empty())return empty;
++ const bool ciContext=(strstr(source,"coreimage")!=nullptr || strstr(source,"CIKERNELMETALLIB")!=nullptr ||
++                       strstr(source,"__ci_client_namespace__")!=nullptr || strstr(source,"__sample")!=nullptr ||
++                       functionType==4u || functionType==5u);
++ const std::vector<M33TypeAlias> aliases=m33CollectTypeAliases(clean);
++ const std::string wanted(funcName);
++ M32ParsedSignature sig=m33ParseMslFunctionSignatureCore(clean,aliases,wanted,functionType,ciContext,ciHalfColor);
++ if(!sig.found) {
++  const size_t sep=wanted.rfind("::");
++  if(sep!=std::string::npos && sep+2<wanted.size()) {
++   sig=m33ParseMslFunctionSignatureCore(clean,aliases,wanted.substr(sep+2),functionType,ciContext,ciHalfColor);
++  }
++ }
++ return sig;
++}
++static M32ParsedSignature m32ParseMslFunctionSignature(const char *source,const char *funcName,uint32_t functionType) {
++ return m33ParseMslFunctionSignature(source,funcName,functionType,false);
+ }
+ 
+ @interface NBDataType : MTLType
+@@ -7166,21 +7353,34 @@
+     if(rt){self.cachedReturnType=rt;return rt;}
+    }
+   }
+-  // Tier 3: Pure-C++17 MSL source signature parser (newLibraryWithSource: CoreImage kernels)
++  // Tier 3: Pure-C++17 MSL/CIKL source signature parser (newLibraryWithSource: CoreImage kernels)
+   if(self.library.sourceText.length) {
+    NSString *lookupName=self.sourceName?:self.name;
+    if(lookupName.length) {
+-    const M32ParsedSignature sig=m32ParseMslFunctionSignature(
+-        self.library.sourceText.UTF8String,lookupName.UTF8String,(uint32_t)self.functionType);
++    const M32ParsedSignature sig=m33ParseMslFunctionSignature(
++        self.library.sourceText.UTF8String,lookupName.UTF8String,
++        (uint32_t)self.functionType,(bool)self.library.sourceCiHalfColor);
+     if(MTLType *parsed=nbMakeReturnTypeFromParsed(sig)) {
+      self.cachedReturnType=parsed;
+      return parsed;
+     }
+    }
+   }
+-  // Tier 4: Safe non-nil fallback (MTLDataTypeNone)
++  // Tier 4: Fail-closed fallback for unresolved Visible/Extern functions (prevents CoreImage
++  // 0x19e01b780 from accepting MTLDataTypeNone(0) with empty arguments and crashing 0x19e01d12c).
+   NBDataType *fallback=[NBDataType new];
+-  fallback.dataTypeValue=MTLDataTypeNone;
++  if(self.functionType==MTLFunctionTypeVisible || self.functionType==(MTLFunctionType)4) {
++   static std::atomic<int> gM33UnresolvedLog{0};
++   if(gM33UnresolvedLog.fetch_add(1)<8) {
++    NBLOG(@"native-metal: unresolved reflection fn=%@ ftype=%lu hasSrc=%d srcLen=%lu appleLib=%d",
++          self.sourceName?:self.name,(unsigned long)self.functionType,
++          self.library.sourceText.length>0?1:0,(unsigned long)self.library.sourceText.length,
++          self.library.appleReflectionLibrary?1:0);
++   }
++   fallback.dataTypeValue=MTLDataTypeStruct;
++  } else {
++   fallback.dataTypeValue=MTLDataTypeNone;
++  }
+   self.cachedReturnType=fallback;
+   return self.cachedReturnType;
+  }
+@@ -7217,12 +7417,13 @@
+     if(args && args.count>0){self.cachedArguments=args;return args;}
+    }
+   }
+-  // Tier 3: Pure-C++17 MSL source signature parser (newLibraryWithSource: CoreImage kernels)
++  // Tier 3: Pure-C++17 MSL/CIKL source signature parser (newLibraryWithSource: CoreImage kernels)
+   if(self.library.sourceText.length) {
+    NSString *lookupName=self.sourceName?:self.name;
+    if(lookupName.length) {
+-    const M32ParsedSignature sig=m32ParseMslFunctionSignature(
+-        self.library.sourceText.UTF8String,lookupName.UTF8String,(uint32_t)self.functionType);
++    const M32ParsedSignature sig=m33ParseMslFunctionSignature(
++        self.library.sourceText.UTF8String,lookupName.UTF8String,
++        (uint32_t)self.functionType,(bool)self.library.sourceCiHalfColor);
+     if(NSArray *parsed=nbMakeArgumentsFromParsed(sig)) {
+      self.cachedArguments=parsed;
+      return parsed;
+@@ -8019,7 +8220,8 @@
+   return nil;
+  }
+  NSString *warnings=nil,*failure=nil;
+- NSData *metallib=compileMetalSource(source,compileArguments(options,source),&warnings,&failure);
++ NSString *compArgs=compileArguments(options,source);
++ NSData *metallib=compileMetalSource(source,compArgs,&warnings,&failure);
+  if(!metallib) {
+   NBLOG(@"native-metal: newLibraryWithSource: %@ | compiler %s",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)],gCompilerLoaded);
+   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:failure}];
+@@ -8027,7 +8229,11 @@
+  }
+  dispatch_data_t data=dispatch_data_create(metallib.bytes,metallib.length,nullptr,^{(void)metallib;});
+  id<MTLLibrary> library=[(id<MTLDevice>)self newLibraryWithData:data error:error];
+- if([library isKindOfClass:[NBLibrary class]])((NBLibrary *)library).sourceText=source;
++ if([library isKindOfClass:[NBLibrary class]]) {
++  NBLibrary *nbLib=(NBLibrary *)library;
++  nbLib.sourceText=source;
++  nbLib.sourceCiHalfColor=m33HasCiHalfColorFlag(compArgs.UTF8String)?YES:NO;
++ }
+  // As Metal does: a library compiled with warnings comes with them as a CompileWarning error.
+  if(library && warnings.length && error)
+   *error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileWarning userInfo:@{NSLocalizedDescriptionKey:warnings}];
