@@ -94,6 +94,7 @@ type_name(int32_t type)
 #define CHANNEL_5GHZ            0x10u
 #define CHANNEL_ACTIVE          0x80u           /* the radio may send there */
 #define CHANNEL_DFS             0x100u
+#define CHANNEL_6GHZ            0x2000u         /* Wi-Fi 6E / 7 6 GHz band (5935..7115 MHz) */
 
 #define SCAN_TYPE_CACHED        3u              /* IO80211 reads held results immediately without waiting for EVENT_SCAN_DONE */
 #define STALE_BSS_MS            60000u          /* omit held scan entries older than 60 s */
@@ -450,16 +451,45 @@ apple80211_link_deauth_reason(int link_status)
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
+/* ---- Pure Wave-6 2.4/5/6 GHz channel & band helper (host-testable, FP_ARITH=0) ------------------ */
+static inline unsigned
+apple80211_channel_number(unsigned frequency)
+{
+	if (frequency == 2484u) {
+		return 14u;
+	}
+	if (frequency == 5935u) {
+		return 2u;              /* IEEE 802.11ax/be 6 GHz PSC ch 2 */
+	}
+	if (frequency >= 5955u && frequency <= 7115u) {
+		return (frequency - 5950u) / 5u;
+	}
+	if (frequency < 4000u) {
+		return frequency >= 2412u ? (frequency - 2407u) / 5u : 0u;
+	}
+	return frequency >= 5005u ? (frequency - 5000u) / 5u : 0u;
+}
+
+static inline uint32_t
+apple80211_channel_band_flag(unsigned frequency)
+{
+	if (frequency >= 5925u) {
+		return CHANNEL_6GHZ;
+	}
+	return frequency < 4000u ? CHANNEL_2GHZ : CHANNEL_5GHZ;
+}
+/* ---- End pure Wave-6 2.4/5/6 GHz channel & band helper ------------------------------------------ */
+
 static unsigned
 channel_number(unsigned frequency)
 {
-	return frequency == 2484 ? 14 : frequency < 4000 ? (frequency - 2407) / 5 : (frequency - 5000) / 5;
+	return apple80211_channel_number(frequency);
 }
 
 static unsigned
 channel_frequency(const struct apple80211_channel *channel)
 {
-	if (channel->flags & 0x2000u) {         /* 6 GHz: outside our 2.4/5 GHz scan list */
+	if (channel->flags & CHANNEL_6GHZ) {    /* 6 GHz: outside our 2.4/5 GHz active scan list */
 		return 0;
 	}
 	if (channel->flags & CHANNEL_2GHZ) {
@@ -479,7 +509,7 @@ channel_fill(struct apple80211_channel *channel, unsigned frequency, unsigned fl
 {
 	channel->version = 1;
 	channel->channel = channel_number(frequency);
-	channel->flags = CHANNEL_20MHZ | (frequency < 4000 ? CHANNEL_2GHZ : CHANNEL_5GHZ) | (flags & REDWOOD_STA_CHANNEL_PASSIVE ?
+	channel->flags = CHANNEL_20MHZ | apple80211_channel_band_flag(frequency) | (flags & REDWOOD_STA_CHANNEL_PASSIVE ?
 	    0 : CHANNEL_ACTIVE) | (flags & REDWOOD_STA_CHANNEL_RADAR ? CHANNEL_DFS : 0);
 }
 

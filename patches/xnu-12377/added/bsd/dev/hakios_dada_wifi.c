@@ -4335,6 +4335,7 @@ static volatile uint32_t wifi_power_cycles;
 static volatile uint32_t wifi_burst_yields;
 static volatile uint32_t wifi_dark_wakes;
 static volatile uint32_t wifi_hs_poll_caps;
+static volatile uint32_t wifi_wake_hold_caps;
 static volatile uint64_t wifi_boot_start_ms;
 static volatile uint32_t wifi_boot_ready_ms;
 
@@ -4637,6 +4638,7 @@ struct hakios_dada_wifi_diag {
 	uint32_t hs_poll_caps;
 	uint32_t rddm_seen;
 	uint32_t boot_ms;
+	uint32_t wake_hold_caps;
 };
 
 void hakios_dada_wifi_get_diag(struct hakios_dada_wifi_diag *out);
@@ -4660,6 +4662,7 @@ hakios_dada_wifi_get_diag(struct hakios_dada_wifi_diag *out)
 	out->hs_poll_caps = __atomic_load_n(&wifi_hs_poll_caps, __ATOMIC_RELAXED);
 	out->rddm_seen = __atomic_load_n(&rddm_at, __ATOMIC_ACQUIRE) != 0ULL ? 1u : 0u;
 	out->boot_ms = __atomic_load_n(&wifi_boot_ready_ms, __ATOMIC_ACQUIRE);
+	out->wake_hold_caps = __atomic_load_n(&wifi_wake_hold_caps, __ATOMIC_RELAXED);
 }
 
 int hakios_dada_wifi_just_cycled(void);
@@ -5095,6 +5098,42 @@ wifi_wave5_next_quiet_on_moved(uint32_t cur_quiet, bool dark, uint32_t stage,
 }
 /* ---- End pure Wave-5 dark multicast noise quiet-preservation helper ----------------------------- */
 
+/* ---- Pure Wave-6 dark-wake first-pkt, ARP/NDP & weak-signal anti-jitter cap (host-testable, FP_ARITH=0) */
+#define WIFI_DARK_WAKE_HOLD_MS          1500u   /* Bright-only 1.5 s SLPOUT first-packet RX holdover */
+#define WIFI_WEAK_SIG_ACTIVE_QUIET_MAX  120u    /* Only cap weak-signal micro-gaps (~0..220 ms); idle stays untouched */
+#define WIFI_WAKE_WEAK_CAP_US           2000u
+
+static inline uint32_t
+wifi_wave6_wake_and_weak_cap_us(uint32_t sleep_us, uint32_t leeway_us, bool poll_custom,
+    uint32_t stage, bool dark, uint32_t quiet, uint64_t now_ms, uint64_t dark_wake_ms,
+    bool ctrl_tx_recent, bool weak_sig, uint32_t *leeway_out, bool *capped_out)
+{
+	uint32_t out_us = sleep_us;
+	uint32_t out_lw = leeway_us;
+	bool capped = false;
+
+	/* Strictly bright-only associated holdovers: 0 dark standby regression, 0 PCIe L1SS regression. */
+	if (!poll_custom && !dark && stage >= 8u && out_us > WIFI_WAKE_WEAK_CAP_US) {
+		bool in_dark_wake = (dark_wake_ms != 0ULL && now_ms >= dark_wake_ms &&
+		    (now_ms - dark_wake_ms) < (uint64_t)WIFI_DARK_WAKE_HOLD_MS);
+		bool in_weak_burst = (weak_sig && quiet < WIFI_WEAK_SIG_ACTIVE_QUIET_MAX);
+
+		if (in_dark_wake || ctrl_tx_recent || in_weak_burst) {
+			out_us = WIFI_WAKE_WEAK_CAP_US;
+			out_lw = 0u;
+			capped = true;
+		}
+	}
+	if (leeway_out != NULL) {
+		*leeway_out = out_lw;
+	}
+	if (capped_out != NULL) {
+		*capped_out = capped;
+	}
+	return out_us;
+}
+/* ---- End pure Wave-6 dark-wake first-pkt, ARP/NDP & weak-signal anti-jitter cap ----------------- */
+
 static int wifi_poll_event;
 static volatile uint32_t wifi_tx_wake_pending;
 
@@ -5237,19 +5276,32 @@ driver(void)
 	int err_was = 0;
 	bool was_dark = false;
 	uint64_t stage8_at_ms = 0ULL;
+	uint64_t dark_wake_at_ms = 0ULL;
 	for (uint32_t i = 0, quiet = 0, burst = 0; ; i++) {
+		struct hakios_dada_wlan_link_hint {
+			uint64_t delivered;
+			uint64_t dark_drop;
+			uint32_t weak_sig;
+			uint32_t ctrl_tx_recent;
+		};
 		extern void hakios_dada_wlan_poll(void);
 		extern void hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out) __attribute__((weak));
+		extern void hakios_dada_wlan_get_link_hint(struct hakios_dada_wlan_link_hint *out) __attribute__((weak));
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 		uint64_t prev_deliv = 0ULL, prev_drop = 0ULL, cur_deliv = 0ULL, cur_drop = 0ULL;
+		struct hakios_dada_wlan_link_hint hint;
 
+		bzero(&hint, sizeof(hint));
 		/* Wave-5 Dekker SEQ_CST clear BEFORE observing panel state & draining TX queue: eliminates stale post-burst false wakeups with zero lost wakes. */
 		__atomic_store_n(&wifi_tx_wake_pending, 0u, __ATOMIC_SEQ_CST);
 		bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 		bool dark_just_woke = was_dark && !dark;
 		was_dark = dark;
-		if (dark_just_woke) {
+		if (dark) {
+			dark_wake_at_ms = 0ULL;
+		} else if (dark_just_woke) {
 			quiet = 0;
+			dark_wake_at_ms = now_ms();
 			__atomic_fetch_add(&wifi_dark_wakes, 1u, __ATOMIC_RELAXED);
 		}
 		if (dark && hakios_dada_wlan_get_activity != NULL) {
@@ -5260,6 +5312,9 @@ driver(void)
 		hakios_dada_wlan_poll();       /* the station attached once the driver's interface is up */
 		if (dark && moved && hakios_dada_wlan_get_activity != NULL) {
 			hakios_dada_wlan_get_activity(&cur_deliv, &cur_drop);
+		}
+		if (!dark && !moved && nw_wifi_stats.stage >= 8u && hakios_dada_wlan_get_link_hint != NULL) {
+			hakios_dada_wlan_get_link_hint(&hint);
 		}
 
 		if (nw_wifi_stats.stage != stage_was &&
@@ -5311,8 +5366,16 @@ driver(void)
 			if (hs_capped && nw_wifi_stats.stage == 7u) {
 				__atomic_fetch_add(&wifi_hs_poll_caps, 1u, __ATOMIC_RELAXED);
 			}
+			uint64_t now_snap = now_ms();
 			sleep_us_now = wifi_wave3_postjoin_cap_us(sleep_us_now, lw_us, poll_custom,
-			    nw_wifi_stats.stage, dark, now_ms(), stage8_at_ms, &lw_us, NULL);
+			    nw_wifi_stats.stage, dark, now_snap, stage8_at_ms, &lw_us, NULL);
+			bool w6_capped = false;
+			sleep_us_now = wifi_wave6_wake_and_weak_cap_us(sleep_us_now, lw_us, poll_custom,
+			    nw_wifi_stats.stage, dark, quiet, now_snap, dark_wake_at_ms,
+			    hint.ctrl_tx_recent != 0u, hint.weak_sig != 0u, &lw_us, &w6_capped);
+			if (w6_capped) {
+				__atomic_fetch_add(&wifi_wake_hold_caps, 1u, __ATOMIC_RELAXED);
+			}
 			if (wifi_poll_wait_us(sleep_us_now, lw_us)) {
 				quiet = 0;
 			} else if (quiet < 0xfffffff0u) {

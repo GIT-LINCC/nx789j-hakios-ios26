@@ -83,6 +83,7 @@ struct hakios_dada_wifi_diag {
 	uint32_t hs_poll_caps;
 	uint32_t rddm_seen;
 	uint32_t boot_ms;
+	uint32_t wake_hold_caps;
 };
 extern void hakios_dada_wifi_get_diag(struct hakios_dada_wifi_diag *out) __attribute__((weak));
 
@@ -251,6 +252,46 @@ wlan_dark_should_drop_mcast(bool dark, const uint8_t *eth, size_t len)
 }
 
 static inline bool
+wlan_is_arp_ndp_dhcp_frame(const uint8_t *eth, size_t len)
+{
+	uint16_t etype;
+
+	if (eth == NULL || len < 14u) {
+		return false;
+	}
+	etype = (uint16_t)((uint16_t)eth[12] << 8 | eth[13]);
+	if (etype == 0x0806u) {
+		return true;    /* ARP */
+	}
+	if (etype == 0x0800u && len >= 14u + 20u) {
+		size_t ihl = (size_t)(eth[14] & 0x0fu) * 4u;
+		if (ihl >= 20u && eth[23] == 17u && len >= 14u + ihl + 8u) {
+			const uint8_t *udp = eth + 14u + ihl;
+			uint16_t sp = (uint16_t)((uint16_t)udp[0] << 8 | udp[1]);
+			uint16_t dp = (uint16_t)((uint16_t)udp[2] << 8 | udp[3]);
+			return (sp == 68u && dp == 67u) || (sp == 67u && dp == 68u);
+		}
+		return false;
+	}
+	if (etype == 0x86ddu && len >= 14u + 40u) {
+		uint8_t nh = eth[14u + 6u];
+		size_t l4_off = 14u + 40u;
+
+		if (nh == 58u && len >= l4_off + 4u) {
+			uint8_t icmp6_type = eth[l4_off];
+			return icmp6_type >= 133u && icmp6_type <= 137u; /* ICMPv6 NDP: RS/RA/NS/NA/Redirect */
+		}
+		if (nh == 17u && len >= l4_off + 8u) {
+			const uint8_t *udp = eth + l4_off;
+			uint16_t sp = (uint16_t)((uint16_t)udp[0] << 8 | udp[1]);
+			uint16_t dp = (uint16_t)((uint16_t)udp[2] << 8 | udp[3]);
+			return (sp == 546u && dp == 547u) || (sp == 547u && dp == 546u);
+		}
+	}
+	return false;
+}
+
+static inline bool
 wlan_try_consume_pkt_log(volatile unsigned *budget)
 {
 	unsigned cur = __atomic_load_n(budget, __ATOMIC_RELAXED);
@@ -266,16 +307,16 @@ wlan_try_consume_pkt_log(volatile unsigned *budget)
 
 /* ---- Pure Wave-2 TX backpressure, roam classifier & telemetry formatter (host-testable, FP_ARITH=0) */
 static inline uint32_t
-wlan_tx_backpressure_wait_us(int rc, bool is_ctrl, uint32_t attempt)
+wlan_tx_backpressure_wait_us_ex(int rc, bool is_ctrl, bool weak_sig, uint32_t attempt)
 {
 	/*
-	 * Wave-5 burst TX backpressure & transient-OOM recovery:
+	 * Wave-5/6 burst TX backpressure & transient-OOM recovery:
 	 *   - Transient plat_alloc OOM (-3): control gets 2 bounded reclaim yields (<=1.5 ms);
 	 *     bulk gets 1 bounded 250 us reclaim yield so transient kalloc pressure never drops bursts.
 	 *   - TX queue-full backpressure (-2; nw_sta g_txq_n >= 128):
 	 *     control frames get 5 progressive yields (total <= 3.95 ms);
-	 *     bulk TCP/UDP frames get 4 progressive yields (total <= 1.95 ms) to absorb a full
-	 *     128-pkt NAPI RX + 128-pkt TX drain cycle on the driver thread with tx_drop=0.
+	 *     bulk TCP/UDP frames get 4 progressive yields (total <= 1.95 ms), or 5 yields (<= 3.45 ms)
+	 *     under weak signal (-75..-88 dBm) where low-MCS MAC retries extend air-time drain.
 	 */
 	if (rc == -3) {
 		if (is_ctrl) {
@@ -291,8 +332,126 @@ wlan_tx_backpressure_wait_us(int rc, bool is_ctrl, uint32_t attempt)
 		static const uint32_t ctrl_us[5] = { 150u, 300u, 500u, 1000u, 2000u };
 		return attempt < 5u ? ctrl_us[attempt] : 0u;
 	}
+	if (weak_sig) {
+		static const uint32_t weak_bulk_us[5] = { 150u, 300u, 500u, 1000u, 1500u };
+		return attempt < 5u ? weak_bulk_us[attempt] : 0u;
+	}
 	static const uint32_t bulk_us[4] = { 150u, 300u, 500u, 1000u };
 	return attempt < 4u ? bulk_us[attempt] : 0u;
+}
+
+static inline uint32_t
+wlan_tx_backpressure_wait_us(int rc, bool is_ctrl, uint32_t attempt)
+{
+	return wlan_tx_backpressure_wait_us_ex(rc, is_ctrl, false, attempt);
+}
+
+/*
+ * Wave-6 pure integer EWMA RSSI smoother & 3 dBm weak-signal hysteresis (FP_ARITH=0, lock-free packed uint64_t):
+ *   - State layout: [15:0]=int16_t ema_q4 (RSSI * 16), [16]=weak_sig, [17]=valid, [63:24]=40-bit BSSID+freq tag.
+ *   - Enters weak-signal anti-jitter zone at smoothed RSSI <= -75 dBm; exits at >= -72 dBm (zero boundary ping-pong).
+ *   - Reseeds immediately on any BSSID or 2.4/5/6 GHz frequency roam so stale RSSI never leaks across bands.
+ */
+#define WLAN_WEAK_RSSI_ENTER_DBM   (-75)
+#define WLAN_WEAK_RSSI_EXIT_DBM    (-72)
+
+static inline uint64_t
+wlan_rssi_make_tag(const uint8_t bssid[6], uint32_t freq_mhz)
+{
+	uint64_t b = 0ULL;
+
+	if (bssid != NULL) {
+		b = ((uint64_t)bssid[3] << 16) | ((uint64_t)bssid[4] << 8) | (uint64_t)bssid[5];
+	}
+	return ((b & 0xffffffULL) << 16) | (uint64_t)(freq_mhz & 0xffffu);
+}
+
+static inline bool
+wlan_rssi_decode_state(uint64_t state, int32_t *smooth_out, bool *weak_out)
+{
+	int32_t ema_q4, smooth;
+
+	if (((state >> 17) & 1ULL) == 0ULL) {
+		return false;
+	}
+	ema_q4 = (int32_t)(int16_t)(state & 0xffffu);
+	smooth = (ema_q4 >= 0) ? ((ema_q4 + 8) / 16) : ((ema_q4 - 8) / 16);
+	if (smooth < -110) {
+		smooth = -110;
+	}
+	if (smooth > -1) {
+		smooth = -1;
+	}
+	if (smooth_out != NULL) {
+		*smooth_out = smooth;
+	}
+	if (weak_out != NULL) {
+		*weak_out = ((state >> 16) & 1ULL) != 0ULL;
+	}
+	return true;
+}
+
+static inline uint64_t
+wlan_rssi_ema_update(uint64_t prev_state, int32_t raw_rssi, uint64_t tag40,
+    int32_t *smooth_out, bool *weak_out)
+{
+	bool prev_valid = ((prev_state >> 17) & 1ULL) != 0ULL;
+	bool prev_weak = ((prev_state >> 16) & 1ULL) != 0ULL;
+	uint64_t prev_tag = prev_state >> 24;
+	int32_t ema_q4;
+	int32_t smooth;
+	bool weak;
+
+	if (raw_rssi >= 0 || raw_rssi < -110) {
+		if (prev_valid) {
+			ema_q4 = (int32_t)(int16_t)(prev_state & 0xffffu);
+			smooth = (ema_q4 - 8) / 16;
+			if (smooth < -110) {
+				smooth = -110;
+			}
+			if (smooth > -1) {
+				smooth = -1;
+			}
+			if (smooth_out != NULL) {
+				*smooth_out = smooth;
+			}
+			if (weak_out != NULL) {
+				*weak_out = prev_weak;
+			}
+			return prev_state;
+		}
+		if (smooth_out != NULL) {
+			*smooth_out = raw_rssi;
+		}
+		if (weak_out != NULL) {
+			*weak_out = false;
+		}
+		return 0ULL;
+	}
+	if (!prev_valid || prev_tag != (tag40 & 0xffffffffffULL)) {
+		ema_q4 = raw_rssi * 16;
+		prev_weak = false;
+	} else {
+		int32_t old_q4 = (int32_t)(int16_t)(prev_state & 0xffffu);
+		int32_t sum = old_q4 * 3 + raw_rssi * 16;
+		ema_q4 = (sum >= 0) ? ((sum + 2) / 4) : ((sum - 2) / 4);
+	}
+	smooth = (ema_q4 >= 0) ? ((ema_q4 + 8) / 16) : ((ema_q4 - 8) / 16);
+	if (smooth < -110) {
+		smooth = -110;
+	}
+	if (smooth > -1) {
+		smooth = -1;
+	}
+	weak = prev_weak ? (smooth < WLAN_WEAK_RSSI_EXIT_DBM) : (smooth <= WLAN_WEAK_RSSI_ENTER_DBM);
+	if (smooth_out != NULL) {
+		*smooth_out = smooth;
+	}
+	if (weak_out != NULL) {
+		*weak_out = weak;
+	}
+	return ((tag40 & 0xffffffffffULL) << 24) | (1ULL << 17) | ((weak ? 1ULL : 0ULL) << 16) |
+	    (uint64_t)(uint16_t)(int16_t)ema_q4;
 }
 
 static inline void
@@ -387,6 +546,10 @@ struct wlan_wifi_stats_snap {
 	uint32_t deauth_auth;
 	/* Wave-5 dark-screen multicast chatter filter telemetry (strictly zero-PII). */
 	uint64_t dark_mcast_drop;
+	/* Wave-6 weak-signal anti-jitter & ARP/NDP recovery telemetry (strictly zero-PII). */
+	uint32_t weak_sig;
+	uint32_t weak_holds;
+	uint64_t arp_ndp_rx;
 };
 
 static inline size_t
@@ -409,7 +572,7 @@ wlan_format_wifi_stats(char *buf, size_t cap, const struct wlan_wifi_stats_snap 
 	    "boot_ms=%u ctrl_tx=%llu ctrl_tx_drop=%llu "
 	    "join_ok=%u join_fail=%u join_nf=%u join_to=%u join_key=%u join_rej=%u "
 	    "nf_retry_ok=%u disc_to=%u deauth_inact=%u deauth_auth=%u "
-	    "dark_mcast_drop=%llu",
+	    "dark_mcast_drop=%llu weak_sig=%u weak_holds=%u arp_ndp_rx=%llu",
 	    s->stage, s->state, s->freq_mhz, s->rssi_dbm, s->aspm_armed, s->l1ss_ok,
 	    s->hp_live, s->hp_peak_kib, s->hp_oom, s->hp_bad_frees,
 	    s->hot_resets, s->power_cycles, s->rddm_seen, s->burst_yields, s->dark_wakes, s->hs_caps,
@@ -422,7 +585,8 @@ wlan_format_wifi_stats(char *buf, size_t cap, const struct wlan_wifi_stats_snap 
 	    s->boot_ms, (unsigned long long)s->ctrl_tx, (unsigned long long)s->ctrl_tx_drop,
 	    s->join_ok, s->join_fail, s->join_nf, s->join_to, s->join_key, s->join_rej,
 	    s->nf_retry_ok, s->disc_to, s->deauth_inact, s->deauth_auth,
-	    (unsigned long long)s->dark_mcast_drop);
+	    (unsigned long long)s->dark_mcast_drop, s->weak_sig, s->weak_holds,
+	    (unsigned long long)s->arp_ndp_rx);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;
@@ -438,13 +602,101 @@ wlan_format_wifi_stats(char *buf, size_t cap, const struct wlan_wifi_stats_snap 
 /* ---- the link behind en0 ---- */
 
 static uint8_t tx_frame[REDWOOD_NET_FRAME_MAX];
-static uint64_t tx_frames, tx_dropped, rx_frames, dark_mcast_dropped;
+static uint64_t tx_frames, tx_dropped, rx_frames, dark_mcast_dropped, arp_ndp_rx_frames;
 static uint64_t tx_ring_full, tx_bp_retries, tx_bp_recovered, tx_oom, ctrl_fast_flushes;
 static uint64_t ctrl_tx_frames, ctrl_tx_dropped;
+static volatile uint64_t last_ctrl_tx_ms, last_traffic_ms, wlan_rssi_ema_state, wlan_rssi_sample_ms;
 static volatile uint32_t rx_batch_pending;
 static volatile unsigned pkt_log_left;
 
+static uint64_t cont_ms(void);
+
+static int32_t
+wlan_rssi_sample(const struct nw_wifi_status *st, bool *weak_out, bool allow_update)
+{
+	if (st == NULL || st->state != NW_STA_UP) {
+		if (allow_update) {
+			__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
+			__atomic_store_n(&wlan_rssi_sample_ms, 0ULL, __ATOMIC_RELEASE);
+		}
+		if (weak_out != NULL) {
+			*weak_out = false;
+		}
+		return st != NULL ? (int32_t)st->signal_dbm : 0;
+	}
+	uint64_t tag = wlan_rssi_make_tag(st->bssid, st->freq_mhz) & 0xffffffffffULL;
+	uint64_t cur = __atomic_load_n(&wlan_rssi_ema_state, __ATOMIC_ACQUIRE);
+	int32_t smooth = (int32_t)st->signal_dbm;
+	bool weak = false;
+	bool same_tag = (((cur >> 17) & 1ULL) != 0ULL) && ((cur >> 24) == tag);
+
+	if (!allow_update) {
+		if (same_tag && wlan_rssi_decode_state(cur, &smooth, &weak)) {
+			if (weak_out != NULL) {
+				*weak_out = weak;
+			}
+			return smooth;
+		}
+		if (weak_out != NULL) {
+			*weak_out = (smooth <= WLAN_WEAK_RSSI_ENTER_DBM && smooth >= -110);
+		}
+		return smooth;
+	}
+	uint64_t now = cont_ms();
+	if (same_tag) {
+		uint64_t last = __atomic_load_n(&wlan_rssi_sample_ms, __ATOMIC_ACQUIRE);
+		if (last != 0ULL && now >= last && (now - last) < 200ULL) {
+			if (wlan_rssi_decode_state(cur, &smooth, &weak)) {
+				if (weak_out != NULL) {
+					*weak_out = weak;
+				}
+				return smooth;
+			}
+		}
+		if (!__atomic_compare_exchange_n(&wlan_rssi_sample_ms, &last, now, false,
+		    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			cur = __atomic_load_n(&wlan_rssi_ema_state, __ATOMIC_ACQUIRE);
+			if ((((cur >> 17) & 1ULL) != 0ULL) && ((cur >> 24) == tag) &&
+			    wlan_rssi_decode_state(cur, &smooth, &weak)) {
+				if (weak_out != NULL) {
+					*weak_out = weak;
+				}
+				return smooth;
+			}
+		}
+	} else {
+		__atomic_store_n(&wlan_rssi_sample_ms, now, __ATOMIC_RELEASE);
+	}
+
+	for (unsigned tries = 0u; tries < 8u; tries++) {
+		uint64_t next = wlan_rssi_ema_update(cur, (int32_t)st->signal_dbm, tag, &smooth, &weak);
+		if (next == cur ||
+		    __atomic_compare_exchange_n(&wlan_rssi_ema_state, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			break;
+		}
+	}
+	if (weak_out != NULL) {
+		*weak_out = weak;
+	}
+	return smooth;
+}
+
+static inline bool
+wlan_rssi_is_weak_cached(void)
+{
+	uint64_t s = __atomic_load_n(&wlan_rssi_ema_state, __ATOMIC_ACQUIRE);
+	return (((s >> 17) & 1ULL) != 0ULL) && (((s >> 16) & 1ULL) != 0ULL);
+}
+
+struct hakios_dada_wlan_link_hint {
+	uint64_t delivered;
+	uint64_t dark_drop;
+	uint32_t weak_sig;
+	uint32_t ctrl_tx_recent;
+};
+
 void hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out);
+void hakios_dada_wlan_get_link_hint(struct hakios_dada_wlan_link_hint *out);
 
 void
 hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out)
@@ -455,6 +707,28 @@ hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out)
 	}
 	if (dark_drop_out != NULL) {
 		*dark_drop_out = __atomic_load_n(&dark_mcast_dropped, __ATOMIC_RELAXED);
+	}
+}
+
+void
+hakios_dada_wlan_get_link_hint(struct hakios_dada_wlan_link_hint *out)
+{
+	uint64_t lctx;
+
+	if (out == NULL) {
+		return;
+	}
+	out->delivered = __atomic_load_n(&rx_frames, __ATOMIC_RELAXED) +
+	    __atomic_load_n(&tx_frames, __ATOMIC_RELAXED);
+	out->dark_drop = __atomic_load_n(&dark_mcast_dropped, __ATOMIC_RELAXED);
+	out->weak_sig = wlan_rssi_is_weak_cached() ? 1u : 0u;
+	out->ctrl_tx_recent = 0u;
+	lctx = __atomic_load_n(&last_ctrl_tx_ms, __ATOMIC_ACQUIRE);
+	if (lctx != 0ULL) {
+		uint64_t now = cont_ms();
+		if (now >= lctx && (now - lctx) < 250ULL) {
+			out->ctrl_tx_recent = 1u;
+		}
 	}
 }
 
@@ -528,7 +802,7 @@ log_l2_diag(const char *dir, const uint8_t *eth, size_t len)
 static bool
 link_transmit(mbuf_t packet, size_t length)
 {
-	bool is_ctrl;
+	bool is_ctrl, weak_sig;
 	bool did_ring_bp = false;
 	uint32_t bp_attempt = 0u, oom_attempt = 0u;
 
@@ -538,15 +812,20 @@ link_transmit(mbuf_t packet, size_t length)
 		return false;
 	}
 	is_ctrl = wlan_is_ctrl_l2_frame(tx_frame, length);
+	weak_sig = wlan_rssi_is_weak_cached();
 	for (;;) {
 		int rc = nw_wifi_tx(tx_frame, length);
 
 		if (rc == 0) {
+			if (is_ctrl) {
+				__atomic_store_n(&last_ctrl_tx_ms, cont_ms(), __ATOMIC_RELEASE);
+			}
 			wlan_wake_driver();
 			if (did_ring_bp) {
 				__atomic_fetch_add(&tx_bp_recovered, 1ULL, __ATOMIC_RELAXED);
 			}
 			__atomic_fetch_add(&tx_frames, 1ULL, __ATOMIC_RELAXED);
+			__atomic_store_n(&last_traffic_ms, cont_ms(), __ATOMIC_RELAXED);
 			if (is_ctrl) {
 				__atomic_fetch_add(&ctrl_tx_frames, 1ULL, __ATOMIC_RELAXED);
 			}
@@ -554,7 +833,7 @@ link_transmit(mbuf_t packet, size_t length)
 			return true;
 		}
 		if (rc == -2) {
-			uint32_t wait_us = wlan_tx_backpressure_wait_us(rc, is_ctrl, bp_attempt);
+			uint32_t wait_us = wlan_tx_backpressure_wait_us_ex(rc, is_ctrl, weak_sig, bp_attempt);
 
 			/* Queue is already full (>=128 frames that each woke driver); avoid spurious wakeups, yield briefly to drain. */
 			__atomic_fetch_add(&tx_ring_full, 1ULL, __ATOMIC_RELAXED);
@@ -566,7 +845,7 @@ link_transmit(mbuf_t packet, size_t length)
 				continue;
 			}
 		} else if (rc == -3) {
-			uint32_t wait_us = wlan_tx_backpressure_wait_us(rc, is_ctrl, oom_attempt);
+			uint32_t wait_us = wlan_tx_backpressure_wait_us_ex(rc, is_ctrl, weak_sig, oom_attempt);
 
 			__atomic_fetch_add(&tx_oom, 1ULL, __ATOMIC_RELAXED);
 			wlan_wake_driver();
@@ -653,6 +932,8 @@ ev_join(int result)
 	} else {
 		__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&wlan_rssi_sample_ms, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&vdev_dirty, true, __ATOMIC_RELEASE);
 		redwood_net_link_state(false);
 	}
@@ -664,6 +945,8 @@ ev_lost(int reason)
 {
 	__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);   /* force fresh air scan on immediate reconnect after drop */
+	__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&wlan_rssi_sample_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&vdev_dirty, true, __ATOMIC_RELEASE);
 	redwood_net_link_state(false);
 	wlan_wake_driver();
@@ -707,11 +990,15 @@ ev_rx(const uint8_t *eth, size_t len)
 		return;
 	}
 	__atomic_fetch_add(&rx_frames, 1ULL, __ATOMIC_RELAXED);
+	__atomic_store_n(&last_traffic_ms, cont_ms(), __ATOMIC_RELAXED);
 	log_l2_diag("rx", eth, len);
 	redwood_net_input_queue(eth, len);
 	if (wlan_is_ctrl_l2_frame(eth, len)) {
 		/* Flush EAPOL/ARP/DHCPv4/ICMPv6-RA/NDP/DHCPv6 immediately so control plane never waits for batching */
 		__atomic_fetch_add(&ctrl_fast_flushes, 1ULL, __ATOMIC_RELAXED);
+		if (wlan_is_arp_ndp_dhcp_frame(eth, len)) {
+			__atomic_fetch_add(&arp_ndp_rx_frames, 1ULL, __ATOMIC_RELAXED);
+		}
 		__atomic_store_n(&rx_batch_pending, 0u, __ATOMIC_RELEASE);
 		redwood_net_input_flush();
 	} else {
@@ -731,25 +1018,36 @@ hakios_dada_wlan_events(void)
 
 /* ---- the station's operations (on redwood_sta.c's thread: they may wait) ---- */
 
-/* wait for a flag an event sets, at most ms milliseconds: true when it was set */
+/* wait for a flag an event sets, at most ms milliseconds: true when it was set (5 ms fast-poll first 200 ms for low-latency roams) */
 static bool
 wait_flag(volatile int *flag, uint32_t most)
 {
-	for (uint32_t waited = 0; __atomic_load_n(flag, __ATOMIC_ACQUIRE) == 0 && waited < most; waited += 20) {
-		ms(20);
+	uint32_t waited = 0u;
+
+	while (__atomic_load_n(flag, __ATOMIC_ACQUIRE) == 0 && waited < most) {
+		uint32_t step = waited < 200u ? 5u : 20u;
+		if (step > most - waited) {
+			step = most - waited;
+		}
+		ms(step);
+		waited += step;
 	}
 	return __atomic_load_n(flag, __ATOMIC_ACQUIRE) != 0;
 }
 
 /* Drain any active/in-progress association cleanly to IDLE so subsequent scans/rejoins never stall. */
 static void
-sta_drain_disconnect(const char *why)
+sta_drain_disconnect(const char *why, bool clear_lost)
 {
 	struct nw_wifi_status cur;
 
 	__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);
-	__atomic_store_n(&last_lost_ms, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&wlan_rssi_sample_ms, 0ULL, __ATOMIC_RELEASE);
+	if (clear_lost) {
+		__atomic_store_n(&last_lost_ms, 0ULL, __ATOMIC_RELEASE);
+	}
 	__atomic_store_n(&vdev_dirty, true, __ATOMIC_RELEASE);
 	redwood_net_link_state(false);
 	if (nw_wifi_disconnect == NULL) {
@@ -760,16 +1058,21 @@ sta_drain_disconnect(const char *why)
 	nw_wifi_disconnect();
 	wlan_wake_driver();
 	if (nw_wifi_status_get != NULL) {
+		unsigned waited = 0u, next_wake = 20u;
+
 		bzero(&cur, sizeof(cur));
-		for (unsigned waited = 0; waited < 1500; waited += 20) {
+		while (waited < 1500u) {
+			uint32_t step = waited < 100u ? 5u : 20u;
 			nw_wifi_status_get(&cur);
 			if (cur.state < NW_STA_AUTH) {
 				break;
 			}
-			if ((waited % 100u) == 80u) {
+			if (waited >= next_wake) {
 				wlan_wake_driver();
+				next_wake = waited + 80u;
 			}
-			ms(20);
+			ms(step);
+			waited += step;
 		}
 		if (cur.state >= NW_STA_AUTH) {
 			__atomic_fetch_add(&disc_to_count, 1u, __ATOMIC_RELAXED);
@@ -783,7 +1086,7 @@ static int
 sta_power(bool on)
 {
 	if (!on) {
-		sta_drain_disconnect("power off");
+		sta_drain_disconnect("power off", true);
 	} else {
 		__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);   /* ensure fresh scan immediately after radio power-on */
 	}
@@ -871,10 +1174,11 @@ sysctl_nx789j_wifi_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	if (nw_wifi_status_get != NULL) {
 		nw_wifi_status_get(&st);
 	}
+	bool weak_sig = false;
 	snap.stage = (&nw_wifi_stats != NULL) ? __atomic_load_n(&nw_wifi_stats.stage, __ATOMIC_RELAXED) : 0u;
 	snap.state = st.state;
 	snap.freq_mhz = st.freq_mhz;
-	snap.rssi_dbm = (int32_t)st.signal_dbm;
+	snap.rssi_dbm = wlan_rssi_sample(&st, &weak_sig, false);
 	snap.aspm_armed = wd.aspm_armed;
 	snap.l1ss_ok = wd.aspm_l1ss_ok;
 	snap.hp_live = wd.hp_live;
@@ -920,6 +1224,9 @@ sysctl_nx789j_wifi_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	snap.deauth_inact = __atomic_load_n(&deauth_inact_count, __ATOMIC_RELAXED);
 	snap.deauth_auth = __atomic_load_n(&deauth_auth_count, __ATOMIC_RELAXED);
 	snap.dark_mcast_drop = __atomic_load_n(&dark_mcast_dropped, __ATOMIC_RELAXED);
+	snap.weak_sig = weak_sig ? 1u : 0u;
+	snap.weak_holds = wd.wake_hold_caps;
+	snap.arp_ndp_rx = __atomic_load_n(&arp_ndp_rx_frames, __ATOMIC_RELAXED);
 	len = wlan_format_wifi_stats(buf, sizeof(buf), &snap);
 	return SYSCTL_OUT(req, buf, len + 1u);
 }
@@ -995,6 +1302,26 @@ wlan_scan_should_coalesce(uint32_t state, int have_bss, bool named, bool assoc_s
 	}
 	return false;
 }
+
+/* Wave-6 extension: during active bright weak-signal (-75..-88 dBm) traffic, extend assoc_scan wildcard cooldown 20 s -> 45 s. */
+static inline bool
+wlan_scan_should_coalesce_ex(uint32_t state, int have_bss, bool named, bool assoc_scan, bool dark,
+    uint32_t dark_override_ms, bool touch_active, bool passive_or_null, bool weak_active_traffic,
+    uint64_t now_ms, uint64_t up_ms, uint64_t last_scan_ms, uint32_t *sleep_ms_out)
+{
+	if (wlan_scan_should_coalesce(state, have_bss, named, assoc_scan, dark, dark_override_ms,
+	    touch_active, passive_or_null, now_ms, up_ms, last_scan_ms, sleep_ms_out)) {
+		return true;
+	}
+	if (state == NW_STA_UP && !dark && !named && weak_active_traffic && have_bss > 0 &&
+	    last_scan_ms != 0ULL && now_ms >= last_scan_ms && (now_ms - last_scan_ms) < 45000ULL) {
+		if (sleep_ms_out != NULL) {
+			*sleep_ms_out = 40u;
+		}
+		return true;
+	}
+	return false;
+}
 /* ---- End pure Wave-1 scan-coalesce & DHCP/RA/handshake guard ------------------------------------ */
 
 static int
@@ -1050,10 +1377,12 @@ sta_scan(const struct redwood_sta_scan *what)
 			}
 		}
 	}
+	uint64_t lt = __atomic_load_n(&last_traffic_ms, __ATOMIC_RELAXED);
+	bool weak_active = wlan_rssi_is_weak_cached() && lt != 0ULL && now >= lt && (now - lt) < 3000ULL;
 	/* Atomic snapshot equivalent to wlan_unjoined_scan_coalesce_ms(dark, wlan_dark_scan_ms) */
-	if (wlan_scan_should_coalesce(s.state, have, named, assoc_scan != 0, dark,
+	if (wlan_scan_should_coalesce_ex(s.state, have, named, assoc_scan != 0, dark,
 	    __atomic_load_n(&wlan_dark_scan_ms, __ATOMIC_ACQUIRE), touch_active,
-	    what == NULL || what->passive, now, up_ms, last_scan, &sleep_ms)) {
+	    what == NULL || what->passive, weak_active, now, up_ms, last_scan, &sleep_ms)) {
 		__atomic_fetch_add(&scan_coalesced, 1u, __ATOMIC_RELAXED);
 		if (dark) {
 			__atomic_fetch_add(&dark_scan_coalesced, 1u, __ATOMIC_RELAXED);
@@ -1176,7 +1505,7 @@ sta_join(const struct redwood_sta_join *what)
 		}
 		if (cur.state >= NW_STA_AUTH) {
 			say("switching network: draining previous state %u\n", cur.state);
-			sta_drain_disconnect("switching network");
+			sta_drain_disconnect("switching network", false);
 		}
 	}
 
@@ -1232,7 +1561,7 @@ sta_join(const struct redwood_sta_join *what)
 			__atomic_fetch_add(&join_fail_count, 1u, __ATOMIC_RELAXED);
 			__atomic_fetch_add(&join_to_count, 1u, __ATOMIC_RELAXED);
 			say("join timed out after 30 s: draining wedged state\n");
-			sta_drain_disconnect("join timeout");
+			sta_drain_disconnect("join timeout", false);
 			return ETIMEDOUT;
 		}
 		res = __atomic_load_n(&ev_join_result, __ATOMIC_ACQUIRE);
@@ -1336,7 +1665,7 @@ sta_join(const struct redwood_sta_join *what)
 static int
 sta_leave(void)
 {
-	sta_drain_disconnect("leave");
+	sta_drain_disconnect("leave", true);
 	return 0;
 }
 
@@ -1371,7 +1700,7 @@ sta_state(struct redwood_sta_state *st)
 	st->bss.ssid_length = s.ssid_len > 32 ? 32 : s.ssid_len;
 	memcpy(st->bss.ssid, s.ssid, st->bss.ssid_length);
 	st->bss.frequency = (uint16_t)s.freq_mhz;
-	st->bss.rssi = s.signal_dbm;
+	st->bss.rssi = (int8_t)wlan_rssi_sample(&s, NULL, true);
 	if (st->phase >= REDWOOD_STA_JOINING && nw_wifi_bss_count != NULL && nw_wifi_bss_get != NULL) {
 		struct nw_bss_info b;
 		int n = nw_wifi_bss_count();
@@ -1425,12 +1754,25 @@ static struct redwood_sta_ops wlan_ops = {
 void
 hakios_dada_wlan_poll(void)
 {
-	static uint64_t said_at, last_total = ~0ULL;
-	uint64_t now = mach_absolute_time(), ns = 0;
+	static uint64_t said_at, rssi_at, last_total = ~0ULL;
+	uint64_t now = mach_absolute_time(), ns = 0, rns = 0;
 
 	/* Wave-5: only acquire net_rx_batch_lock when non-control RX frames were queued since the last flush. */
 	if (__atomic_exchange_n(&rx_batch_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
 		redwood_net_input_flush();
+	}
+	if (wlan_station_up && nw_wifi_status_get != NULL) {
+		if (now >= rssi_at) {
+			absolutetime_to_nanoseconds(now - rssi_at, &rns);
+		}
+		if (rssi_at == 0ULL || rns >= 500ULL * NSEC_PER_MSEC) {
+			struct nw_wifi_status st;
+
+			rssi_at = now;
+			bzero(&st, sizeof(st));
+			nw_wifi_status_get(&st);
+			(void)wlan_rssi_sample(&st, NULL, true);
+		}
 	}
 	if (!wlan_station_up && &nw_wifi_stats != NULL && nw_wifi_stats.stage >= 6) {
 		wlan_station_up = true;

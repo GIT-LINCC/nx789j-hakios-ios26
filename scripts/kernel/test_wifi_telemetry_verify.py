@@ -66,6 +66,12 @@ WAVE5_OPTIONAL_KEYS: tuple[str, ...] = (
     "dark_mcast_drop",
 )
 
+WAVE6_OPTIONAL_KEYS: tuple[str, ...] = (
+    "weak_sig", "weak_holds", "arp_ndp_rx",
+)
+
+ALL_OPTIONAL_KEYS: tuple[str, ...] = WAVE5_OPTIONAL_KEYS + WAVE6_OPTIONAL_KEYS
+
 REQUIRED_KEYS: tuple[str, ...] = REQUIRED_KEYS_BASE + WAVE3_KEYS
 
 # Strictly read-only COM7 allowlist (exact strings; zero writes, zero sysctl -w, zero shell metacharacters)
@@ -127,6 +133,54 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0 dark_mcast_drop=47",
         True,
         "Healthy Wave-4/5 49-key state (41372 KiB peak, dark_wakes=0, dark_mcast_drop=47, 0 drops)",
+    ),
+    "healthy-wave6-weak": (
+        "stage=8 state=6 freq=6175 rssi=-82 aspm_armed=1 l1ss=1 "
+        "hp_live=3572 hp_peak_kib=41372 hp_oom=0 hp_bad_frees=0 "
+        "hot_resets=1 cycles=0 rddm=0 burst_yields=6 dark_wakes=0 hs_caps=3 "
+        "dark_scan_ms=180000 dark_scan_coal=13 scan_coal=15 ctrl_fast_flush=90 "
+        "rx_pkts=31897 tx_pkts=10862 tx_drop=0 tx_ring_full=8 "
+        "tx_bp_retry=8 tx_bp_ok=8 tx_oom=0 "
+        "roam_cnt=2 rejoin_cnt=1 disc_cnt=1 link_loss=1 "
+        "deauth_cnt=1 bmiss_cnt=0 last_reason=4 vdev_dirty=0 "
+        "boot_ms=14200 ctrl_tx=24 ctrl_tx_drop=0 "
+        "join_ok=3 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=1 deauth_auth=0 "
+        "dark_mcast_drop=22 weak_sig=1 weak_holds=18 arp_ndp_rx=14",
+        True,
+        "Healthy Wave-6 52-key 6GHz weak-signal (-82dBm) anti-jitter + roam + ARP/NDP state",
+    ),
+    "weak-sig-corrupt": (
+        "stage=8 state=6 freq=5180 rssi=-82 aspm_armed=1 l1ss=1 "
+        "hp_live=120 hp_peak_kib=9216 hp_oom=0 hp_bad_frees=0 "
+        "hot_resets=1 cycles=0 rddm=0 burst_yields=0 dark_wakes=0 hs_caps=0 "
+        "dark_scan_ms=180000 dark_scan_coal=0 scan_coal=0 ctrl_fast_flush=5 "
+        "rx_pkts=100 tx_pkts=50 tx_drop=0 tx_ring_full=0 "
+        "tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 "
+        "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=14500 ctrl_tx=2 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0 "
+        "dark_mcast_drop=0 weak_sig=2 weak_holds=0 arp_ndp_rx=1",
+        False,
+        "Negative tamper: invalid weak_sig=2 boolean flag must FAIL",
+    ),
+    "arp-ndp-corrupt": (
+        "stage=8 state=6 freq=5180 rssi=-58 aspm_armed=1 l1ss=1 "
+        "hp_live=120 hp_peak_kib=9216 hp_oom=0 hp_bad_frees=0 "
+        "hot_resets=1 cycles=0 rddm=0 burst_yields=0 dark_wakes=0 hs_caps=0 "
+        "dark_scan_ms=180000 dark_scan_coal=0 scan_coal=0 ctrl_fast_flush=5 "
+        "rx_pkts=100 tx_pkts=50 tx_drop=0 tx_ring_full=0 "
+        "tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 "
+        "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=14500 ctrl_tx=2 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0 "
+        "dark_mcast_drop=0 weak_sig=0 weak_holds=0 arp_ndp_rx=9",
+        False,
+        "Negative tamper: arp_ndp_rx > ctrl_fast_flush arithmetic violation must FAIL",
     ),
     "bad-free": (
         "stage=8 state=6 freq=5180 rssi=-55 aspm_armed=1 l1ss=1 "
@@ -440,6 +494,7 @@ def verify_wifi_stats(
     compat_wave2: bool = False,
     max_hp_peak_kib: int | None = None,
     require_wave5: bool = False,
+    require_wave6: bool = False,
     strict_burst: bool = False,
     expect_dark_idle: bool = False,
 ) -> dict[str, Any]:
@@ -475,19 +530,24 @@ def verify_wifi_stats(
 
     # 3. Required key completeness (48 keys strict by default; 35 keys only under --compat-wave2 with 0 partial Wave-3 keys)
     wave3_present = [k for k in WAVE3_KEYS if k in parsed]
-    legacy_wave2 = compat_wave2 and not wave3_present and not require_wave5
-    expected_keys = REQUIRED_KEYS_BASE if legacy_wave2 else (
-        REQUIRED_KEYS + WAVE5_OPTIONAL_KEYS if require_wave5 else REQUIRED_KEYS
-    )
+    legacy_wave2 = compat_wave2 and not wave3_present and not require_wave5 and not require_wave6
+    if legacy_wave2:
+        expected_keys = REQUIRED_KEYS_BASE
+    elif require_wave6:
+        expected_keys = REQUIRED_KEYS + ALL_OPTIONAL_KEYS
+    elif require_wave5:
+        expected_keys = REQUIRED_KEYS + WAVE5_OPTIONAL_KEYS
+    else:
+        expected_keys = REQUIRED_KEYS
     missing = [k for k in expected_keys if k not in parsed]
     if missing:
         errors.append(f"missing required keys: {','.join(missing)}")
 
     if not missing:
-        # 4. Range & non-negative bounds (including optional Wave-5 keys whenever present)
+        # 4. Range & non-negative bounds (including optional Wave-5/6 keys whenever present)
         signed_keys = {"rssi", "last_reason"}
         present_checked = list(expected_keys) + [
-            k for k in WAVE5_OPTIONAL_KEYS if k in parsed and k not in expected_keys
+            k for k in ALL_OPTIONAL_KEYS if k in parsed and k not in expected_keys
         ]
         for k in present_checked:
             if k not in signed_keys and parsed[k] < 0:
@@ -501,6 +561,10 @@ def verify_wifi_stats(
             errors.append(f"invalid rddm={parsed['rddm']}")
         if parsed["vdev_dirty"] not in (0, 1):
             errors.append(f"invalid vdev_dirty={parsed['vdev_dirty']}")
+        if "weak_sig" in parsed and parsed["weak_sig"] not in (0, 1):
+            errors.append(f"invalid weak_sig={parsed['weak_sig']}")
+        if "arp_ndp_rx" in parsed and parsed["arp_ndp_rx"] > parsed["ctrl_fast_flush"]:
+            errors.append(f"arp_ndp_rx ({parsed['arp_ndp_rx']}) > ctrl_fast_flush ({parsed['ctrl_fast_flush']})")
         if not (0 <= parsed["dark_scan_ms"] <= 300000):
             errors.append(f"dark_scan_ms out of range [0..300000]: {parsed['dark_scan_ms']}")
         if parsed["state"] == 6 and not (-110 <= parsed["rssi"] <= 0):
@@ -636,10 +700,11 @@ def run_offline_fixtures(which: str) -> int:
         raw, expect_ok, desc = FIXTURES[name]
         res = verify_wifi_stats(
             raw,
-            require_associated=(name in ("healthy", "healthy-wave5")),
+            require_associated=(name in ("healthy", "healthy-wave5", "healthy-wave6-weak")),
             require_wave5=(name == "healthy-wave5"),
-            strict_burst=(name == "healthy-wave5"),
-            expect_dark_idle=(name == "healthy-wave5"),
+            require_wave6=(name == "healthy-wave6-weak"),
+            strict_burst=(name in ("healthy-wave5", "healthy-wave6-weak")),
+            expect_dark_idle=(name in ("healthy-wave5", "healthy-wave6-weak")),
         )
         matched = (res["ok"] == expect_ok)
         if not matched:
@@ -691,6 +756,7 @@ def main() -> int:
     ap.add_argument("--require-associated", action="store_true")
     ap.add_argument("--compat-wave2", action="store_true", help="Accept legacy 35-key Wave-2 telemetry")
     ap.add_argument("--require-wave5", action="store_true", help="Require 49-key Wave-5 telemetry (incl. dark_mcast_drop)")
+    ap.add_argument("--require-wave6", action="store_true", help="Require 52-key Wave-6 telemetry (incl. weak_sig/weak_holds/arp_ndp_rx)")
     ap.add_argument("--strict-burst", action="store_true", help="Enforce zero burst drops (tx_drop=0, tx_oom=0, ctrl_tx_drop=0)")
     ap.add_argument("--expect-dark-idle", action="store_true", help="Enforce zero dark-screen wake transitions (dark_wakes=0)")
     ap.add_argument(
@@ -739,6 +805,7 @@ def main() -> int:
             compat_wave2=args.compat_wave2,
             max_hp_peak_kib=args.max_hp_peak_kib,
             require_wave5=args.require_wave5,
+            require_wave6=args.require_wave6,
             strict_burst=args.strict_burst,
             expect_dark_idle=args.expect_dark_idle,
         )

@@ -135,6 +135,13 @@ def gate1_static() -> None:
             "/* ---- End pure Wave-5 dark multicast noise quiet-preservation helper",
         )
     )
+    wifi_w6 = strip_c_comments(
+        between(
+            wifi_s,
+            "/* ---- Pure Wave-6 dark-wake first-pkt, ARP/NDP & weak-signal anti-jitter cap",
+            "/* ---- End pure Wave-6 dark-wake first-pkt, ARP/NDP & weak-signal anti-jitter cap",
+        )
+    )
     wlan_l2 = strip_c_comments(
         between(
             wlan_s,
@@ -170,16 +177,25 @@ def gate1_static() -> None:
             "/* ---- End pure Wave-5 dark-screen LQM broadcast gate",
         )
     )
+    a8_w6 = strip_c_comments(
+        between(
+            a8_s,
+            "/* ---- Pure Wave-6 2.4/5/6 GHz channel & band helper",
+            "/* ---- End pure Wave-6 2.4/5/6 GHz channel & band helper",
+        )
+    )
     for name, blk in (
         ("wifi_w1", wifi_w1),
         ("wifi_w2", wifi_w2),
         ("wifi_w3", wifi_w3),
         ("wifi_w5", wifi_w5),
+        ("wifi_w6", wifi_w6),
         ("wlan_l2", wlan_l2),
         ("wlan_w2", wlan_w2),
         ("wlan_sc", wlan_sc),
         ("a8_w4", a8_w4),
         ("a8_w5", a8_w5),
+        ("a8_w6", a8_w6),
     ):
         assert "float" not in blk and "double" not in blk, f"FP token in {name}"
         assert "__uint128_t" not in blk and "__int128" not in blk, f"128-bit div risk in {name}"
@@ -210,28 +226,41 @@ def gate1_static() -> None:
     assert "hp_carve_from_free_ext(" in wifi_s
     assert "hp_reclaim_small_from_free_ext(" in wifi_s
     assert "wifi_wave5_next_quiet_on_moved(" in wifi_s
+    assert "wifi_wave6_wake_and_weak_cap_us(" in wifi_s
+    assert "wifi_wake_hold_caps" in wifi_s
+    assert "hakios_dada_wlan_get_link_hint(" in wifi_s
     assert "HP_TAG_FREED_EXT" in wifi_s
     assert "reclaimed_bytes" in wifi_s
     assert 'strcmp(base, "firmware-2.bin") == 0' in wifi_s
     assert "hakios_dada_wifi_get_diag(" in wifi_s
     assert "wifi_aspm_armed" in wifi_s
     assert "wlan_is_ctrl_l2_frame(" in wlan_s
+    assert "wlan_is_arp_ndp_dhcp_frame(" in wlan_s
     assert "wlan_dark_should_drop_mcast(" in wlan_s
     assert "hakios_dada_wlan_get_activity(" in wlan_s
+    assert "hakios_dada_wlan_get_link_hint(" in wlan_s
     assert "rx_batch_pending" in wlan_s
     assert "dark_mcast_drop=" in wlan_s
+    assert "weak_sig=" in wlan_s and "weak_holds=" in wlan_s and "arp_ndp_rx=" in wlan_s
     assert "wlan_try_consume_pkt_log(" in wlan_s
     assert "wlan_tx_backpressure_wait_us(" in wlan_s
+    assert "wlan_tx_backpressure_wait_us_ex(" in wlan_s
+    assert "wlan_rssi_ema_update(" in wlan_s
+    assert "wlan_rssi_decode_state(" in wlan_s
     assert "wlan_classify_join_transition(" in wlan_s
     assert "wlan_classify_deauth_reason(" in wlan_s
     assert "wlan_format_wifi_stats(" in wlan_s
     assert "wlan_scan_should_coalesce(" in wlan_s
+    assert "wlan_scan_should_coalesce_ex(" in wlan_s
     assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_wifi_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in wlan_s
     assert "struct wlan_heard_scratch" in wlan_s
     assert "memset_s(pass, sizeof(pass), 0, sizeof(pass))" in wlan_s
     assert "apple80211_should_log_ioctl(" in a8_s
     assert "apple80211_ioctl_is_state_transition(" in a8_s
     assert "apple80211_should_post_lqm(" in a8_s
+    assert "apple80211_channel_number(" in a8_s
+    assert "apple80211_channel_band_flag(" in a8_s
+    assert "CHANNEL_6GHZ" in a8_s
     assert "static unsigned nxio_said;" in a8_s
     assert "if (!is_set && request->req_type == 11)" in a8_s
 
@@ -239,10 +268,10 @@ def gate1_static() -> None:
     for bad_key in ("ssid=", "bssid=", "psk=", "passphrase=", "pmk=", "mac="):
         assert bad_key not in wlan_w2.lower(), f"PII/secret key {bad_key} found in telemetry formatter!"
 
-    print("[1/6] Static hygiene (LF=clean, zero-float, pmic_wr=0 delta, Wave-1..5 invariants, zero-PII) PASS")
+    print("[1/6] Static hygiene (LF=clean, zero-float, pmic_wr=0 delta, Wave-1..6 invariants, zero-PII) PASS")
 
 
-def build_wifi_heap_pcie_harness(wifi_s: str, a8_s: str) -> str:
+def build_wifi_heap_pcie_harness(wifi_s: str, wlan_s: str, a8_s: str) -> str:
     hp_block = between(
         wifi_s,
         "static struct {\n\tvm_offset_t base_va;",
@@ -273,6 +302,11 @@ def build_wifi_heap_pcie_harness(wifi_s: str, a8_s: str) -> str:
         "/* ---- Pure Wave-5 dark multicast noise quiet-preservation helper",
         "/* ---- End pure Wave-5 dark multicast noise quiet-preservation helper",
     )
+    w6_block = between(
+        wifi_s,
+        "/* ---- Pure Wave-6 dark-wake first-pkt, ARP/NDP & weak-signal anti-jitter cap",
+        "/* ---- End pure Wave-6 dark-wake first-pkt, ARP/NDP & weak-signal anti-jitter cap",
+    )
     chatter_block = between(
         wifi_s,
         "/* ---- Pure Wi-Fi log noise filter",
@@ -287,6 +321,26 @@ def build_wifi_heap_pcie_harness(wifi_s: str, a8_s: str) -> str:
         a8_s,
         "/* ---- Pure Wave-5 dark-screen LQM broadcast gate",
         "/* ---- End pure Wave-5 dark-screen LQM broadcast gate",
+    )
+    a8_w6_block = between(
+        a8_s,
+        "/* ---- Pure Wave-6 2.4/5/6 GHz channel & band helper",
+        "/* ---- End pure Wave-6 2.4/5/6 GHz channel & band helper",
+    )
+    wlan_unjoined_block = between(
+        wlan_s,
+        "/* ---- Pure Wi-Fi scan coalescing window",
+        "/* ---- End pure Wi-Fi scan coalescing window",
+    )
+    wlan_touch_block = between(
+        wlan_s,
+        "/* ---- Pure Wave-4 active-touch Wi-Fi scan coalescing helper",
+        "/* ---- End pure Wave-4 active-touch Wi-Fi scan coalescing helper",
+    )
+    wlan_sc_block = between(
+        wlan_s,
+        "/* ---- Pure Wave-1 scan-coalesce & DHCP/RA/handshake guard",
+        "/* ---- End pure Wave-1 scan-coalesce & DHCP/RA/handshake guard",
     )
     return f"""
 #include <assert.h>
@@ -323,9 +377,23 @@ static bool has(const char *hay, const char *needle) {{
 
 {w5_block}
 
+{w6_block}
+
 {a8_w4_block}
 
 {a8_w5_block}
+
+#ifndef CHANNEL_2GHZ
+#define CHANNEL_2GHZ 0x0008u
+#define CHANNEL_5GHZ 0x0010u
+#define CHANNEL_6GHZ 0x2000u
+#endif
+{a8_w6_block}
+
+enum {{ NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP }};
+{wlan_unjoined_block}
+{wlan_touch_block}
+{wlan_sc_block}
 
 static uint64_t rng = 0xd1b54a32d192ed03ULL;
 static uint64_t next_u64(void) {{
@@ -698,6 +766,20 @@ static void test_wave4_apple80211_console_filter(void) {{
 	assert(apple80211_should_post_lqm(false, false, 1500000000ULL, 1000000000ULL) == false); /* <1 s throttled */
 	assert(apple80211_should_post_lqm(false, false, 2000000000ULL, 1000000000ULL) == true);  /* >=1 s allowed */
 	assert(apple80211_should_post_lqm(false, false, 500000000ULL, 1000000000ULL) == false);  /* clock-backwards safe */
+
+	/* Wave-6 2.4 / 5 / 6 GHz channel number & band flag helper (fixes 6 GHz bogus ch 227 + CHANNEL_5GHZ) */
+	assert(apple80211_channel_number(2412u) == 1u && apple80211_channel_band_flag(2412u) == CHANNEL_2GHZ);
+	assert(apple80211_channel_number(2437u) == 6u && apple80211_channel_band_flag(2437u) == CHANNEL_2GHZ);
+	assert(apple80211_channel_number(2484u) == 14u && apple80211_channel_band_flag(2484u) == CHANNEL_2GHZ);
+	assert(apple80211_channel_number(5180u) == 36u && apple80211_channel_band_flag(5180u) == CHANNEL_5GHZ);
+	assert(apple80211_channel_number(5745u) == 149u && apple80211_channel_band_flag(5745u) == CHANNEL_5GHZ);
+	assert(apple80211_channel_number(5825u) == 165u && apple80211_channel_band_flag(5825u) == CHANNEL_5GHZ);
+	assert(apple80211_channel_number(5935u) == 2u && apple80211_channel_band_flag(5935u) == CHANNEL_6GHZ);
+	assert(apple80211_channel_number(5955u) == 1u && apple80211_channel_band_flag(5955u) == CHANNEL_6GHZ);
+	assert(apple80211_channel_number(6135u) == 37u && apple80211_channel_band_flag(6135u) == CHANNEL_6GHZ);
+	assert(apple80211_channel_number(6175u) == 45u && apple80211_channel_band_flag(6175u) == CHANNEL_6GHZ);
+	assert(apple80211_channel_number(7115u) == 233u && apple80211_channel_band_flag(7115u) == CHANNEL_6GHZ);
+	assert(apple80211_channel_number(0u) == 0u && apple80211_channel_number(2400u) == 0u && apple80211_channel_number(4900u) == 0u);
 }}
 
 static void test_pcie_dma_burst_helpers(void) {{
@@ -830,7 +912,25 @@ static void test_pcie_dma_burst_helpers(void) {{
 	assert(wifi_wave5_next_quiet_on_moved(42u, true, 7u, 100ULL, 100ULL, 5ULL, 6ULL, &sup) == 0u && !sup);
 	assert(wifi_wave5_next_quiet_on_moved(42u, true, 8u, 100ULL, 100ULL, 5ULL, 5ULL, &sup) == 0u && !sup);
 
-	/* 6. 20,000-iter randomized fuzz over L1SS + cfg + DMA + Wave-2/3/5 cadence helpers */
+	/* 5d. Wave-6 bright-only dark-wake 1.5s first-packet, ARP/NDP 250ms & weak-signal active burst cap */
+	assert(wifi_wave6_wake_and_weak_cap_us(16000u, 4000u, false, 8u, false, 200u, 11499ULL, 10000ULL, false, false, &lw, &capped) == 2000u && lw == 0u && capped);
+	assert(wifi_wave6_wake_and_weak_cap_us(16000u, 4000u, false, 8u, false, 200u, 11500ULL, 10000ULL, false, false, &lw, &capped) == 16000u && lw == 4000u && !capped);
+	assert(wifi_wave6_wake_and_weak_cap_us(16000u, 4000u, false, 8u, false, 200u, 20000ULL, 0ULL, true, false, &lw, &capped) == 2000u && lw == 0u && capped);
+	assert(wifi_wave6_wake_and_weak_cap_us(16000u, 4000u, false, 8u, false, 119u, 20000ULL, 0ULL, false, true, &lw, &capped) == 2000u && lw == 0u && capped);
+	assert(wifi_wave6_wake_and_weak_cap_us(16000u, 4000u, false, 8u, false, 120u, 20000ULL, 0ULL, false, true, &lw, &capped) == 16000u && lw == 4000u && !capped);
+	assert(wifi_wave6_wake_and_weak_cap_us(80000u, 20000u, false, 8u, true, 10u, 10500ULL, 10000ULL, true, true, &lw, &capped) == 80000u && lw == 20000u && !capped);
+	assert(wifi_wave6_wake_and_weak_cap_us(16000u, 4000u, true, 8u, false, 10u, 10500ULL, 10000ULL, true, true, &lw, &capped) == 16000u && lw == 4000u && !capped);
+	assert(wifi_wave6_wake_and_weak_cap_us(16000u, 4000u, false, 7u, false, 10u, 10500ULL, 10000ULL, true, true, &lw, &capped) == 16000u && lw == 4000u && !capped);
+	assert(wifi_wave6_wake_and_weak_cap_us(1000u, 0u, false, 8u, false, 10u, 10500ULL, 10000ULL, true, true, &lw, &capped) == 1000u && lw == 0u && !capped);
+
+	/* Wave-6 weak-signal active-traffic assoc_scan wildcard cooldown (20s -> 45s) */
+	uint32_t sc_ms = 0u;
+	assert(wlan_scan_should_coalesce_ex(NW_STA_UP, 4, false, true, false, 180000u, false, true, false, 60000ULL, 10000ULL, 35000ULL, &sc_ms) == false); /* 25s normal -> allowed */
+	assert(wlan_scan_should_coalesce_ex(NW_STA_UP, 4, false, true, false, 180000u, false, true, true,  60000ULL, 10000ULL, 35000ULL, &sc_ms) == true && sc_ms == 40u); /* 25s weak active -> deferred */
+	assert(wlan_scan_should_coalesce_ex(NW_STA_UP, 4, false, true, false, 180000u, false, true, true,  80000ULL, 10000ULL, 35000ULL, &sc_ms) == false); /* 45s weak active -> allowed */
+	assert(wlan_scan_should_coalesce_ex(NW_STA_UP, 4, true,  true, false, 180000u, false, true, true,  60000ULL, 10000ULL, 35000ULL, &sc_ms) == false); /* named probe -> allowed */
+
+	/* 6. 20,000-iter randomized fuzz over L1SS + cfg + DMA + Wave-2/3/5/6 cadence helpers */
 	for (int i = 0; i < 20000; i++) {{
 		uint32_t raw = (uint32_t)next_u64();
 		int sz = (int)(next_u64() % 10ULL) - 1;
@@ -881,6 +981,18 @@ static void test_pcie_dma_burst_helpers(void) {{
 		uint32_t nq = wifi_wave5_next_quiet_on_moved(cur_q, dk, stg, pd, cd, pm, cm, &w5_sup);
 		if (w5_sup) assert(dk && stg >= 8u && cm > pm && cd == pd && nq == cur_q);
 		else assert(nq == 0u);
+
+		bool ctr_tx = (next_u64() & 3u) == 0u;
+		bool ws = (next_u64() & 1u) != 0u;
+		uint64_t dw_ms = (next_u64() & 1u) ? 10000ULL : 0ULL;
+		uint32_t w6_lw = 0;
+		bool w6_cap = false;
+		uint32_t w6 = wifi_wave6_wake_and_weak_cap_us(pj, pj_lw, pc, stg, dk, cur_q, now, dw_ms, ctr_tx, ws, &w6_lw, &w6_cap);
+		assert(w6 <= pj && w6_lw <= pj_lw);
+		if (dk || pc || stg < 8u) assert(w6 == pj && w6_lw == pj_lw && !w6_cap);
+		if (w6_cap) assert(!dk && !pc && stg >= 8u && w6 == 2000u && w6_lw == 0u);
+		bool in_dw = (dw_ms != 0ULL && now >= dw_ms && (now - dw_ms) < 1500ULL);
+		if (!dk && !pc && stg >= 8u && (in_dw || ctr_tx || (ws && cur_q < 120u))) assert(w6 <= 2000u);
 	}}
 }}
 
@@ -889,7 +1001,7 @@ int main(void) {{
 	test_wave4_v58_wave17b_dma_replay();
 	test_wave4_apple80211_console_filter();
 	test_pcie_dma_burst_helpers();
-	printf("PASS wifi_heap_pcie_hardening (10k DMA fuzz + tight-arena reclaim + v58-w17b replay + apple80211/LQM + 20k PCIe/Wave2-5 fuzz)\\n");
+	printf("PASS wifi_heap_pcie_hardening (10k DMA fuzz + tight-arena reclaim + v58-w17b replay + apple80211/6GHz/LQM + 20k PCIe/Wave2-6 fuzz)\\n");
 	return 0;
 }}
 """
@@ -1099,6 +1211,7 @@ static volatile int g_bss_cnt = 0;
 static volatile uint32_t g_nw_state = 1; /* NW_STA_IDLE */
 static volatile uint32_t g_nw_freq = 5180;
 static volatile uint32_t g_nw_bssid_tail = 0x11;
+static volatile int8_t g_nw_signal = -48;
 static volatile int g_nw_not_found_left = 0;
 static volatile int g_nw_join_forced_res = 0;
 static volatile int g_nw_disconnect_stuck = 0;
@@ -1127,6 +1240,7 @@ struct hakios_dada_wifi_diag {
 	uint32_t hs_poll_caps;
 	uint32_t rddm_seen;
 	uint32_t boot_ms;
+	uint32_t wake_hold_caps;
 };
 
 void hakios_dada_wifi_get_diag(struct hakios_dada_wifi_diag *out) {
@@ -1144,6 +1258,7 @@ void hakios_dada_wifi_get_diag(struct hakios_dada_wifi_diag *out) {
 	out->hs_poll_caps = 5u;
 	out->rddm_seen = 0u;
 	out->boot_ms = 14820u;
+	out->wake_hold_caps = 7u;
 }
 
 static const struct redwood_sta_ops *g_sta_ops = NULL;
@@ -1280,7 +1395,7 @@ void nw_wifi_status_get(struct nw_wifi_status_s *st) {
 	memset(st, 0, sizeof(*st));
 	st->state = __atomic_load_n(&g_nw_state, __ATOMIC_ACQUIRE);
 	st->freq_mhz = __atomic_load_n(&g_nw_freq, __ATOMIC_ACQUIRE);
-	st->signal_dbm = -48;
+	st->signal_dbm = __atomic_load_n(&g_nw_signal, __ATOMIC_ACQUIRE);
 	st->bssid[0] = 0x02; st->bssid[1] = 0x78; st->bssid[5] = (uint8_t)__atomic_load_n(&g_nw_bssid_tail, __ATOMIC_ACQUIRE);
 	pthread_mutex_lock(&g_st_mtx);
 	st->ssid_len = g_cur_ssid_len;
@@ -1288,10 +1403,18 @@ void nw_wifi_status_get(struct nw_wifi_status_s *st) {
 	pthread_mutex_unlock(&g_st_mtx);
 }
 
+struct hakios_dada_wlan_link_hint {
+	uint64_t delivered;
+	uint64_t dark_drop;
+	uint32_t weak_sig;
+	uint32_t ctrl_tx_recent;
+};
+
 extern void hakios_dada_wlan_early(void);
 extern void hakios_dada_wlan_events(void);
 extern void hakios_dada_wlan_poll(void);
 extern void hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out);
+extern void hakios_dada_wlan_get_link_hint(struct hakios_dada_wlan_link_hint *out);
 extern int test_invoke_sysctl_nx789j_wifi_dark_scan_ms(struct sysctl_req *req);
 extern int test_invoke_sysctl_nx789j_wifi_stats(struct sysctl_req *req);
 
@@ -1628,10 +1751,112 @@ static void test_dark_deadzone_dhcp_ctrl_flush_and_guards(void) {
 	__atomic_store_n(&g_nw_join_forced_res, 2, __ATOMIC_RELEASE); /* NW_RES_TIMEOUT */
 	assert(g_sta_ops->join(&jn) == ETIMEDOUT);
 
-	/* Re-join clean for telemetry readout */
+	/* Re-join clean for Wave-6 tests & telemetry readout */
 	assert(g_sta_ops->join(&jn) == 0);
 
-	/* 9. Wave-2/3 read-only sysctl hw.nx789j_wifi_stats (write EPERM + zero-PII + all 48 fields) */
+	/* 8b. Wave-6: post-deauth drain preserves rejoin_cnt; RSSI EWMA dip rejection + 200ms burst gate + 3dBm hysteresis + 5<->6GHz re-seed + weak 5-retry bulk TX + ctrl_tx_recent */
+	__atomic_store_n(&g_nw_state, 1u, __ATOMIC_RELEASE);
+	g_ev->link_lost(4); /* sets last_lost_ms, deauth_cnt 2->3, deauth_inact 1->2 */
+	/* Simulate transient AUTH state requiring sta_drain_disconnect("switching network", clear_lost=false): MUST preserve last_lost_ms -> rejoin_cnt 1->2! */
+	__atomic_store_n(&g_nw_state, 3u, __ATOMIC_RELEASE);
+	assert(g_sta_ops->join(&jn) == 0);
+
+	struct redwood_sta_state sst;
+	struct hakios_dada_wlan_link_hint lh;
+	__atomic_store_n(&g_nw_freq, 5180u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_nw_bssid_tail, 0x44u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_nw_signal, (int8_t)-80, __ATOMIC_RELEASE);
+	g_sta_ops->state(&sst);
+	assert(sst.bss.rssi == -80);
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(lh.weak_sig == 1u);
+
+	/* Single-frame multipath dip (-90 dBm) stays >= -83 (above -85 roam floor), and 5 rapid ioctls within 0ms MUST NOT collapse EWMA! */
+	stub_delay_ms(250);
+	__atomic_store_n(&g_nw_signal, (int8_t)-90, __ATOMIC_RELEASE);
+	g_sta_ops->state(&sst);
+	assert(sst.bss.rssi == -83);
+	for (int k = 0; k < 5; k++) {
+		g_sta_ops->state(&sst);
+		assert(sst.bss.rssi == -83);
+	}
+	/* Real sustained fade (-88 dBm over 4 x 500ms polls) converges below -85 cleanly */
+	__atomic_store_n(&g_nw_signal, (int8_t)-88, __ATOMIC_RELEASE);
+	for (int k = 0; k < 4; k++) {
+		stub_delay_ms(500);
+		hakios_dada_wlan_poll();
+	}
+	g_sta_ops->state(&sst);
+	assert(sst.bss.rssi <= -85 && sst.bss.rssi >= -88);
+
+	/* 3 dBm hysteresis: enter at -75, stay weak at -73, exit at -72, stay normal at -74 */
+	__atomic_store_n(&g_nw_bssid_tail, 0x45u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_nw_signal, (int8_t)-75, __ATOMIC_RELEASE);
+	g_sta_ops->state(&sst);
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(sst.bss.rssi == -75 && lh.weak_sig == 1u);
+	__atomic_store_n(&g_nw_signal, (int8_t)-73, __ATOMIC_RELEASE);
+	for (int k = 0; k < 12; k++) {
+		stub_delay_ms(250);
+		g_sta_ops->state(&sst);
+	}
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(sst.bss.rssi == -73 && lh.weak_sig == 1u);
+	__atomic_store_n(&g_nw_signal, (int8_t)-71, __ATOMIC_RELEASE);
+	for (int k = 0; k < 12; k++) {
+		stub_delay_ms(250);
+		g_sta_ops->state(&sst);
+	}
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(sst.bss.rssi >= -72 && lh.weak_sig == 0u);
+	__atomic_store_n(&g_nw_signal, (int8_t)-74, __ATOMIC_RELEASE);
+	for (int k = 0; k < 12; k++) {
+		stub_delay_ms(250);
+		g_sta_ops->state(&sst);
+	}
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(sst.bss.rssi == -74 && lh.weak_sig == 0u);
+
+	/* Instant 5 GHz (-82 weak) -> 6 GHz (-56 strong) BSSID/freq roam re-seeds in 0 ms! */
+	__atomic_store_n(&g_nw_bssid_tail, 0x46u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_nw_freq, 5180u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_nw_signal, (int8_t)-82, __ATOMIC_RELEASE);
+	g_sta_ops->state(&sst);
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(sst.bss.rssi == -82 && lh.weak_sig == 1u);
+
+	/* Under weak_sig==1, bulk TX absorbs 5 consecutive -2 ring-full hits with 0 drop! */
+	__atomic_store_n(&g_tx_full_left, 5, __ATOMIC_RELEASE);
+	assert(g_net_link->transmit((mbuf_t)bulk, sizeof(bulk)) == true);
+	assert(__atomic_load_n(&g_tx_full_left, __ATOMIC_ACQUIRE) == 0);
+
+	/* ctrl_tx_recent window: 0 after 300ms quiet, 1 immediately after ARP TX, 0 after 260ms */
+	stub_delay_ms(300);
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(lh.ctrl_tx_recent == 0u && lh.weak_sig == 1u);
+	assert(g_net_link->transmit((mbuf_t)arp, sizeof(arp)) == true);
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(lh.ctrl_tx_recent == 1u);
+	stub_delay_ms(260);
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(lh.ctrl_tx_recent == 0u);
+
+	/* Read-only sysctl while weak (-82 dBm) MUST report weak_sig=1 without altering EWMA */
+	char wbuf[1024];
+	memset(wbuf, 0, sizeof(wbuf));
+	struct sysctl_req wweak = { .newptr = USER_ADDR_NULL, .new_val = 0, .out_buf = wbuf, .out_cap = sizeof(wbuf), .out_len = 0 };
+	assert(test_invoke_sysctl_nx789j_wifi_stats(&wweak) == 0);
+	assert(strstr(wbuf, "weak_sig=1") != NULL && strstr(wbuf, "weak_holds=7") != NULL && strstr(wbuf, "arp_ndp_rx=6") != NULL);
+
+	/* Instant 5 -> 6 GHz band roam re-seed (0 ms elapsed) to strong -48 dBm for final healthy telemetry line */
+	__atomic_store_n(&g_nw_bssid_tail, 0x33u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_nw_freq, 6175u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_nw_signal, (int8_t)-48, __ATOMIC_RELEASE);
+	g_sta_ops->state(&sst);
+	hakios_dada_wlan_get_link_hint(&lh);
+	assert(sst.bss.rssi == -48 && lh.weak_sig == 0u);
+
+	/* 9. Wave-2..6 read-only sysctl hw.nx789j_wifi_stats (write EPERM + zero-PII + all 52 fields) */
 	char sbuf[1024];
 	memset(sbuf, 0, sizeof(sbuf));
 	struct sysctl_req wreq = { .newptr = (user_addr_t)1, .new_val = 0, .out_buf = sbuf, .out_cap = sizeof(sbuf), .out_len = 0 };
@@ -1644,15 +1869,19 @@ static void test_dark_deadzone_dhcp_ctrl_flush_and_guards(void) {
 	assert(strstr(sbuf, "dark_scan_coal=3") != NULL);
 	assert(strstr(sbuf, "ctrl_fast_flush=9") != NULL);
 	assert(strstr(sbuf, "dark_mcast_drop=3") != NULL);
+	assert(strstr(sbuf, "weak_sig=0") != NULL);
+	assert(strstr(sbuf, "weak_holds=7") != NULL);
+	assert(strstr(sbuf, "arp_ndp_rx=6") != NULL);
 	assert(strstr(sbuf, "roam_cnt=2") != NULL);
-	assert(strstr(sbuf, "deauth_cnt=2") != NULL);
-	assert(strstr(sbuf, "deauth_inact=1") != NULL);
+	assert(strstr(sbuf, "rejoin_cnt=3") != NULL);
+	assert(strstr(sbuf, "deauth_cnt=3") != NULL);
+	assert(strstr(sbuf, "deauth_inact=2") != NULL);
 	assert(strstr(sbuf, "deauth_auth=1") != NULL);
 	assert(strstr(sbuf, "bmiss_cnt=1") != NULL);
-	assert(strstr(sbuf, "tx_bp_ok=2") != NULL);
+	assert(strstr(sbuf, "tx_bp_ok=3") != NULL);
 	assert(strstr(sbuf, "tx_oom=8") != NULL);
 	assert(strstr(sbuf, "boot_ms=14820") != NULL);
-	assert(strstr(sbuf, "ctrl_tx=2") != NULL);
+	assert(strstr(sbuf, "ctrl_tx=3") != NULL);
 	assert(strstr(sbuf, "ctrl_tx_drop=1") != NULL);
 	assert(strstr(sbuf, "join_nf=1") != NULL);
 	assert(strstr(sbuf, "join_to=1") != NULL);
@@ -1708,14 +1937,20 @@ static void *thr_rx_poll_worker(void *arg) {
 			g_ev->scan_done();
 		}
 		__atomic_store_n(&g_panel_off, (i >> 5) & 1, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_nw_signal, (int8_t)(((i >> 4) & 1) ? -82 : -52), __ATOMIC_RELEASE);
 		g_ev->rx((i & 1) ? mdns4 : ra, (i & 1) ? sizeof(mdns4) : sizeof(ra));
 		if ((i & 31) == 0) {
 			uint64_t d = 0, m = 0;
+			struct hakios_dada_wlan_link_hint lh;
+			struct redwood_sta_state sst;
 			hakios_dada_wlan_get_activity(&d, &m);
+			hakios_dada_wlan_get_link_hint(&lh);
+			g_sta_ops->state(&sst);
 			hakios_dada_wlan_poll();
 		}
 	}
 	__atomic_store_n(&g_panel_off, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_nw_signal, (int8_t)-48, __ATOMIC_RELEASE);
 	return NULL;
 }
 
@@ -1873,6 +2108,7 @@ def main() -> int:
 
     compilers = discover_compilers()
     wifi_s = WIFI_C.read_text(encoding="utf-8")
+    wlan_s = WLAN_C.read_text(encoding="utf-8")
     a8_s = APPLE80211_C.read_text(encoding="utf-8")
 
     asan_env = os.environ.copy()
@@ -1894,7 +2130,7 @@ def main() -> int:
         shutil.copy2(STA_H, inc / "sys/redwood_sta.h")
 
         heap_c = tdir / "wifi_heap_pcie.c"
-        heap_c.write_text(build_wifi_heap_pcie_harness(wifi_s, a8_s).lstrip("\n"), encoding="utf-8", newline="\n")
+        heap_c.write_text(build_wifi_heap_pcie_harness(wifi_s, wlan_s, a8_s).lstrip("\n"), encoding="utf-8", newline="\n")
         wlan_c = tdir / "wlan_harness.c"
         wlan_c.write_text(WLAN_HARNESS_C.lstrip("\n"), encoding="utf-8", newline="\n")
 
@@ -2013,16 +2249,16 @@ def main() -> int:
         assert len(captured_telem) == len(compilers), f"missing C telemetry lines: {len(captured_telem)}"
         for idx, tline in enumerate(captured_telem):
             pr = subprocess.run(
-                [sys.executable, str(TELEM_PY), "--stdin", "--require-associated", "--require-wave5", "--com6-log", str(c6_ok)],
+                [sys.executable, str(TELEM_PY), "--stdin", "--require-associated", "--require-wave5", "--require-wave6", "--com6-log", str(c6_ok)],
                 input=tline + "\n",
                 capture_output=True,
                 text=True,
                 check=False,
             )
             assert pr.returncode == 0, f"C->Python telemetry+COM6 verify failed [{idx}]: {pr.stdout}\n{pr.stderr}"
-    print(f"[6/6] PASS test_wifi_telemetry_verify.py (13+4 offline fixtures + Wave-4/5 peak/COM6 gates + {len(captured_telem)}x C->Python E2E)")
+    print(f"[6/6] PASS test_wifi_telemetry_verify.py (16+4 offline fixtures + Wave-4/5/6 peak/COM6/weak-sig gates + {len(captured_telem)}x C->Python E2E)")
 
-    print(f"=== ALL WAVE-1..5 WCN7860 HARDENING SUITES PASSED ({len(compilers)} compilers x ASan+UBSan+TSan + E2E) ===")
+    print(f"=== ALL WAVE-1..6 WCN7860 HARDENING SUITES PASSED ({len(compilers)} compilers x ASan+UBSan+TSan + E2E) ===")
     return 0
 
 
