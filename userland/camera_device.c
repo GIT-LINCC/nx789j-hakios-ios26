@@ -295,6 +295,77 @@ key_is(CFStringRef key, const char *name)
 	return CFStringGetCString(key, buffer, sizeof(buffer), kCFStringEncodingUTF8) && strcmp(buffer, name) == 0;
 }
 
+/* REDWOOD_CAM_PROP_POLICY_BEGIN */
+/*
+ * Pure-C startup & runtime property classification policy for cameracaptured
+ * (host-testable under ASan+LSan+UBSan+TSan without CoreFoundation dependencies).
+ * Distinguishes advertised standard FigCaptureStream/Device ReadWrite properties
+ * (stored cleanly with 0 "(not used)" log chatter) from genuinely unknown Apple
+ * keys (still reported once via say_once() for future iOS bring-up diagnostics).
+ */
+enum cam_prop_class {
+	CAM_PROP_UNKNOWN = 0,
+	CAM_PROP_STREAM_BOOL_STATE = 1,
+	CAM_PROP_STREAM_NUM_STATE  = 2,
+	CAM_PROP_STREAM_OBJ_STATE  = 3,
+	CAM_PROP_STREAM_TM_CTRL    = 4,
+	CAM_PROP_DEVICE_STATE      = 5,
+};
+
+static inline enum cam_prop_class
+cam_classify_stream_state_prop(const char *name)
+{
+	if (name == NULL || name[0] == '\0') {
+		return CAM_PROP_UNKNOWN;
+	}
+	if (strcmp(name, "MultipleOutputSupportEnabled") == 0 ||
+	    strcmp(name, "DeferAdditionOfAttachments") == 0 ||
+	    strcmp(name, "FaceDetectionEnabled") == 0 ||
+	    strcmp(name, "ChromaNoiseReductionEnabled") == 0 ||
+	    strcmp(name, "TemporalNoiseReductionEnabled") == 0 ||
+	    strcmp(name, "LimitAERange") == 0) {
+		return CAM_PROP_STREAM_BOOL_STATE;
+	}
+	if (strcmp(name, "MemoryPoolID") == 0 ||
+	    strcmp(name, "AEMaxGain") == 0 ||
+	    strcmp(name, "AEMinGain") == 0 ||
+	    strcmp(name, "MaxIntegrationTime") == 0 ||
+	    strcmp(name, "MaxFrameCoalescingDuration") == 0) {
+		return CAM_PROP_STREAM_NUM_STATE;
+	}
+	if (strcmp(name, "RegionOfInterestForCameraControls") == 0 ||
+	    strcmp(name, "AEMeteringMode") == 0) {
+		return CAM_PROP_STREAM_OBJ_STATE;
+	}
+	if (strcmp(name, "TimeMachineSuspendNow") == 0 ||
+	    strcmp(name, "TimeMachineResumeNow") == 0) {
+		return CAM_PROP_STREAM_TM_CTRL;
+	}
+	return CAM_PROP_UNKNOWN;
+}
+
+static inline enum cam_prop_class
+cam_classify_device_state_prop(const char *name)
+{
+	if (name == NULL || name[0] == '\0') {
+		return CAM_PROP_UNKNOWN;
+	}
+	if (strcmp(name, "ClientIsActive") == 0 ||
+	    strcmp(name, "MemoryPoolID") == 0) {
+		return CAM_PROP_DEVICE_STATE;
+	}
+	return CAM_PROP_UNKNOWN;
+}
+
+static inline bool
+cam_should_log_format_change(int stream_state, int prev_fmt, int next_fmt)
+{
+	/* Suppress cold-boot BWFigCaptureDeviceVendor format enumeration spam while stream is stopped;
+	 * still log genuine runtime format changes while streaming (CAM_STREAM_ACTIVE == 2). */
+	return (stream_state == 2) && (prev_fmt != next_fmt);
+}
+/* REDWOOD_CAM_PROP_POLICY_END */
+
 /* ---- what the device and the stream say they have ---------------------------------------------------- */
 
 struct prop {
@@ -654,6 +725,21 @@ struct stream {
 	bool            awb_locked;     /* LockAWBNow / UnlockAWBNow */
 	bool            timelapse_capture; /* TimeLapseCapture property */
 	int             video_stab_mode;   /* 0=Off, 1=Standard, 2=Cinematic, 3=CinematicExt, 4=ActionMode */
+	/* Advertised ReadWrite / WriteOnly FigCaptureStream properties (Wave 19: zero "(not used)" chatter) */
+	bool            multiple_output_support;
+	bool            defer_attachments;
+	bool            face_detection_enabled;
+	bool            chroma_nr_enabled;
+	bool            temporal_nr_enabled;
+	bool            limit_ae_range;
+	bool            time_machine_suspended;
+	int64_t         memory_pool_id;
+	double          ae_max_gain;
+	double          ae_min_gain;
+	double          max_integration_time;
+	double          max_frame_coalescing_dur;
+	CFTypeRef       roi_camera_controls;
+	CFTypeRef       ae_metering_mode;
 	float           zoom;
 	uint32_t        zoom_bits;        /* atomic IEEE-754 float bits for lock-free 60-120Hz zoom slider */
 	uint32_t        zoom_anchor_bits; /* atomic cumulative micro-step anchor for 120Hz smooth drags */
@@ -672,6 +758,7 @@ struct stream {
 	bool            af_lock_after;
 	bool            af_locked;
 	bool            portrait_mode;
+	int64_t         af_mode;
 	int64_t         focus_cmdid;
 	float           af_window[4];
 	struct output   out[OUTPUTS];
@@ -958,8 +1045,112 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		int fm = s->flash_mode;
 		pthread_mutex_unlock(&s->lock);
 		value = CFRetain(fm == 1 ? CFSTR("ForceFlashOn") : (fm == 2 ? CFSTR("Auto") : CFSTR("ForceFlashOff")));
-	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "DeferAdditionOfAttachments")) {
+	} else if (key_is(key, "HasAutoFocusPositionSensor")) {
 		value = CFRetain(kCFBooleanFalse);
+	} else if (key_is(key, "DeferAdditionOfAttachments")) {
+		pthread_mutex_lock(&s->lock);
+		bool da = s->defer_attachments;
+		pthread_mutex_unlock(&s->lock);
+		value = CFRetain(da ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "MultipleOutputSupportEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		bool mo = s->multiple_output_support;
+		pthread_mutex_unlock(&s->lock);
+		value = CFRetain(mo ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "FaceDetectionEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		bool fd_en = s->face_detection_enabled;
+		pthread_mutex_unlock(&s->lock);
+		value = CFRetain(fd_en ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "ChromaNoiseReductionEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		bool cnr = s->chroma_nr_enabled;
+		pthread_mutex_unlock(&s->lock);
+		value = CFRetain(cnr ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "TemporalNoiseReductionEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		bool tnr = s->temporal_nr_enabled;
+		pthread_mutex_unlock(&s->lock);
+		value = CFRetain(tnr ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "LimitAERange")) {
+		pthread_mutex_lock(&s->lock);
+		bool lar = s->limit_ae_range;
+		pthread_mutex_unlock(&s->lock);
+		value = CFRetain(lar ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "MemoryPoolID")) {
+		pthread_mutex_lock(&s->lock);
+		int64_t mpid = s->memory_pool_id;
+		pthread_mutex_unlock(&s->lock);
+		value = number_i(mpid);
+	} else if (key_is(key, "AEMaxGain") || key_is(key, "AEMinGain") ||
+	    key_is(key, "MaxIntegrationTime") || key_is(key, "MaxFrameCoalescingDuration")) {
+		pthread_mutex_lock(&s->lock);
+		double nv = key_is(key, "AEMaxGain") ? s->ae_max_gain :
+		    (key_is(key, "AEMinGain") ? s->ae_min_gain :
+		    (key_is(key, "MaxIntegrationTime") ? s->max_integration_time : s->max_frame_coalescing_dur));
+		pthread_mutex_unlock(&s->lock);
+		value = number_f(nv);
+	} else if (key_is(key, "RegionOfInterestForCameraControls")) {
+		pthread_mutex_lock(&s->lock);
+		value = s->roi_camera_controls != NULL ? CFRetain(s->roi_camera_controls) : new_dict();
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "AEMeteringMode")) {
+		pthread_mutex_lock(&s->lock);
+		value = s->ae_metering_mode != NULL ? CFRetain(s->ae_metering_mode) : number_i(0);
+		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "AutoFocusMode")) {
+		pthread_mutex_lock(&s->lock);
+		int64_t afm = s->af_mode;
+		pthread_mutex_unlock(&s->lock);
+		value = number_i(afm);
+	} else if (key_is(key, "AFPeakPredictionEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		bool pp = s->af_search.peak_prediction;
+		pthread_mutex_unlock(&s->lock);
+		value = CFRetain(pp ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "AFWindowParams")) {
+		float w[4];
+		pthread_mutex_lock(&s->lock);
+		memcpy(w, s->af_window, sizeof(w));
+		pthread_mutex_unlock(&s->lock);
+		CFMutableDictionaryRef wd = (CFMutableDictionaryRef)new_dict();
+		put(wd, "X", number_f((double)w[0]));
+		put(wd, "Y", number_f((double)w[1]));
+		put(wd, "Width", number_f((double)w[2]));
+		put(wd, "Height", number_f((double)w[3]));
+		value = wd;
+	} else if (key_is(key, "AFSearchPositions")) {
+		unsigned cnt = 0u;
+		uint8_t pos[AF_POSITIONS];
+		pthread_mutex_lock(&s->lock);
+		cnt = s->af_search.count <= AF_POSITIONS ? s->af_search.count : AF_POSITIONS;
+		if (cnt > 0u) {
+			memcpy(pos, s->af_search.position, cnt);
+		}
+		pthread_mutex_unlock(&s->lock);
+		CFMutableArrayRef arr = CFArrayCreateMutable(NULL, (CFIndex)cnt, &kCFTypeArrayCallBacks);
+		for (unsigned k = 0u; k < cnt; k++) {
+			CFNumberRef n = number_i((int64_t)pos[k]);
+			CFArrayAppendValue(arr, n);
+			CFRelease(n);
+		}
+		value = arr;
+	} else if (key_is(key, "AFEarlyOutParams")) {
+		bool eo = false, eo_start = false;
+		unsigned eo_cnt = 0u;
+		float eo_drop = 0.0f;
+		pthread_mutex_lock(&s->lock);
+		eo = s->af_search.early_out;
+		eo_cnt = s->af_search.early_out_count;
+		eo_drop = s->af_search.early_out_drop;
+		eo_start = s->af_search.early_out_at_start;
+		pthread_mutex_unlock(&s->lock);
+		CFMutableDictionaryRef ed = (CFMutableDictionaryRef)new_dict();
+		put(ed, "Enabled", CFRetain(eo ? kCFBooleanTrue : kCFBooleanFalse));
+		put(ed, "Count", number_i((int64_t)eo_cnt));
+		put(ed, "Drop", number_f((double)eo_drop));
+		put(ed, "AtStart", CFRetain(eo_start ? kCFBooleanTrue : kCFBooleanFalse));
+		value = ed;
 	} else if (key_is(key, "GeometricDistortionCorrectedRects")) {
 		pthread_mutex_lock(&s->lock);
 		value = stream_gdc_rects(s);
@@ -1066,6 +1257,24 @@ output_config_pool_geom_same(CFDictionaryRef old_cfg, CFDictionaryRef new_cfg)
 	    output_config_key_equal(old_cfg, new_cfg, CFSTR("PixelFormatType"));
 }
 
+static bool
+cf_val_to_bool(CFTypeRef value, bool fallback)
+{
+	if (value == NULL || value == kCFNull) {
+		return fallback;
+	}
+	if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+		return CFBooleanGetValue((CFBooleanRef)value);
+	}
+	if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+		int64_t iv = 0;
+		if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &iv)) {
+			return iv != 0;
+		}
+	}
+	return fallback;
+}
+
 static OSStatus
 stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 {
@@ -1090,8 +1299,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		pthread_mutex_lock(&s->lock);
 		int prev = s->format_index;
 		s->format_index = (int)i;
+		int st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
 		pthread_mutex_unlock(&s->lock);
-		if (prev != (int)i) {
+		if (cam_should_log_format_change(st, prev, (int)i)) {
 			say("stream: format %lld", (long long)i);
 		}
 		return 0;
@@ -1171,7 +1381,6 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			say("stream: %s %.1f -> %.1f",
 			    is_allowed ? "MaximumAllowedFrameRate" : "MaximumFrameRate", prev, fps);
 		}
-		say_once("stream: set", key, value);
 		return 0;
 	}
 	if (key_is(key, "VideoRecordingInProgress")) {
@@ -1274,7 +1483,6 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled") || key_is(key, "VideoOutputHandlers")) {
 		bool configs = key_is(key, "VideoOutputConfigurations"), enabled = key_is(key, "VideoOutputsEnabled");
 
-		say_once("stream: set", key, value);
 		if (value == NULL || CFGetTypeID(value) != CFDictionaryGetTypeID()) {
 			return 0;
 		}
@@ -1497,6 +1705,12 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		pthread_mutex_lock(&s->lock);
 		if (key_is(key, "AFWindowParams")) {
 			af_window(s, value);
+		} else if (key_is(key, "AutoFocusMode")) {
+			int64_t afm = 0;
+			if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID() &&
+			    CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &afm)) {
+				s->af_mode = afm;
+			}
 		} else if (key_is(key, "LockAFNow")) {
 			s->af_locked = true;
 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
@@ -1516,6 +1730,81 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		pthread_mutex_unlock(&s->lock);
 		return 0;
+	}
+	{
+		char prop_buf[128];
+		if (key != NULL && CFStringGetCString(key, prop_buf, sizeof(prop_buf), kCFStringEncodingUTF8)) {
+			enum cam_prop_class pcls = cam_classify_stream_state_prop(prop_buf);
+			if (pcls == CAM_PROP_STREAM_BOOL_STATE) {
+				bool bv = cf_val_to_bool(value, false);
+				pthread_mutex_lock(&s->lock);
+				if (strcmp(prop_buf, "MultipleOutputSupportEnabled") == 0) {
+					s->multiple_output_support = bv;
+				} else if (strcmp(prop_buf, "DeferAdditionOfAttachments") == 0) {
+					s->defer_attachments = bv;
+				} else if (strcmp(prop_buf, "FaceDetectionEnabled") == 0) {
+					s->face_detection_enabled = bv;
+				} else if (strcmp(prop_buf, "ChromaNoiseReductionEnabled") == 0) {
+					s->chroma_nr_enabled = bv;
+				} else if (strcmp(prop_buf, "TemporalNoiseReductionEnabled") == 0) {
+					s->temporal_nr_enabled = bv;
+				} else if (strcmp(prop_buf, "LimitAERange") == 0) {
+					s->limit_ae_range = bv;
+				}
+				pthread_mutex_unlock(&s->lock);
+				return 0;
+			}
+			if (pcls == CAM_PROP_STREAM_NUM_STATE) {
+				int64_t iv = 0;
+				double dv = 0.0;
+				bool has_num = (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID());
+				if (has_num) {
+					(void)CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &iv);
+					(void)CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &dv);
+					if (!isfinite(dv)) {
+						dv = 0.0;
+					}
+				}
+				pthread_mutex_lock(&s->lock);
+				if (strcmp(prop_buf, "MemoryPoolID") == 0) {
+					s->memory_pool_id = iv;
+				} else if (strcmp(prop_buf, "AEMaxGain") == 0) {
+					s->ae_max_gain = dv;
+				} else if (strcmp(prop_buf, "AEMinGain") == 0) {
+					s->ae_min_gain = dv;
+				} else if (strcmp(prop_buf, "MaxIntegrationTime") == 0) {
+					s->max_integration_time = dv;
+				} else if (strcmp(prop_buf, "MaxFrameCoalescingDuration") == 0) {
+					s->max_frame_coalescing_dur = dv;
+				}
+				pthread_mutex_unlock(&s->lock);
+				return 0;
+			}
+			if (pcls == CAM_PROP_STREAM_OBJ_STATE) {
+				CFTypeRef retained = (value != NULL && value != kCFNull) ? CFRetain(value) : NULL;
+				CFTypeRef old_ref = NULL;
+				pthread_mutex_lock(&s->lock);
+				if (strcmp(prop_buf, "RegionOfInterestForCameraControls") == 0) {
+					old_ref = s->roi_camera_controls;
+					s->roi_camera_controls = retained;
+				} else {
+					old_ref = s->ae_metering_mode;
+					s->ae_metering_mode = retained;
+				}
+				pthread_mutex_unlock(&s->lock);
+				if (old_ref != NULL) {
+					CFRelease(old_ref);
+				}
+				return 0;
+			}
+			if (pcls == CAM_PROP_STREAM_TM_CTRL) {
+				bool susp = (strcmp(prop_buf, "TimeMachineSuspendNow") == 0);
+				pthread_mutex_lock(&s->lock);
+				s->time_machine_suspended = susp;
+				pthread_mutex_unlock(&s->lock);
+				return 0;
+			}
+		}
 	}
 	(void)say_once("stream: set (not used)", key, value);
 	return 0;
@@ -1604,6 +1893,8 @@ struct device {
 	CFDictionaryRef supported;
 	pthread_mutex_t lock;
 	CFDictionaryRef multicam_config;
+	bool            client_is_active;
+	int64_t         memory_pool_id;
 };
 
 static OSStatus
@@ -1625,6 +1916,16 @@ device_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		pthread_mutex_lock(&d->lock);
 		value = d->multicam_config != NULL ? CFRetain(d->multicam_config) : new_dict();
 		pthread_mutex_unlock(&d->lock);
+	} else if (key_is(key, "ClientIsActive")) {
+		pthread_mutex_lock(&d->lock);
+		bool act = d->client_is_active;
+		pthread_mutex_unlock(&d->lock);
+		value = CFRetain(act ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "MemoryPoolID")) {
+		pthread_mutex_lock(&d->lock);
+		int64_t mpid = d->memory_pool_id;
+		pthread_mutex_unlock(&d->lock);
+		value = number_i(mpid);
 	} else {
 		say_once("device: no answer for", key, NULL);
 		return ERR_NOT_AVAILABLE;
@@ -1650,6 +1951,27 @@ device_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		pthread_mutex_unlock(&d->lock);
 		say_once("device: MultiCamConfiguration updated", key, value);
 		return 0;
+	}
+	{
+		char prop_buf[128];
+		if (key != NULL && CFStringGetCString(key, prop_buf, sizeof(prop_buf), kCFStringEncodingUTF8) &&
+		    cam_classify_device_state_prop(prop_buf) == CAM_PROP_DEVICE_STATE) {
+			if (strcmp(prop_buf, "ClientIsActive") == 0) {
+				bool act = cf_val_to_bool(value, false);
+				pthread_mutex_lock(&d->lock);
+				d->client_is_active = act;
+				pthread_mutex_unlock(&d->lock);
+			} else {
+				int64_t mpid = 0;
+				if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+					(void)CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &mpid);
+				}
+				pthread_mutex_lock(&d->lock);
+				d->memory_pool_id = mpid;
+				pthread_mutex_unlock(&d->lock);
+			}
+			return 0;
+		}
 	}
 	say_once("device: set (not used)", key, value);
 	return 0;

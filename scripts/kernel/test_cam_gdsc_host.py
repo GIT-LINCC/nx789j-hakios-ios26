@@ -76,6 +76,7 @@ struct sim_hw_state {
 	uint32_t titan_off_count;
 	uint32_t mm1_spectra_votes;
 	uint32_t mm1_spectra_releases;
+	bool     mm1_vote_active;
 	uint32_t cold_camcc_faults;
 	uint32_t pll_kill_under_rcg_faults;
 	bool allow_expected_wedge;  /* set only during negative-proof Suite 0 */
@@ -444,12 +445,22 @@ uint32_t hakios_rpmh_bcm_kbps(const char *name, uint64_t kbps, uint32_t div) {
 	(void)name; (void)kbps; (void)div; return 100u;
 }
 bool hakios_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vx, uint32_t vy, bool ka) {
-	(void)client; (void)vy; (void)ka;
+	(void)client; (void)ka;
 	if (strcmp(name, "MM1") == 0) {
+		/* SM8750 bcm_mm1 uses enable_mask=BIT(0) -> valid votes are (0, 1) on and (0, 0) off;
+		 * passing bandwidth-scaled 0x3fff in vx/vy wedges the RPMh BCM VCD (commit 1776b89). */
+		assert(vx == 0u && vy <= 1u);
 		pthread_mutex_lock(&g_hw_mtx);
-		if (vx != 0) g_hw.mm1_spectra_votes++;
-		else g_hw.mm1_spectra_releases++;
+		if (vx != 0u || vy != 0u) {
+			g_hw.mm1_spectra_votes++;
+			g_hw.mm1_vote_active = true;
+		} else {
+			g_hw.mm1_spectra_releases++;
+			g_hw.mm1_vote_active = false;
+		}
 		pthread_mutex_unlock(&g_hw_mtx);
+	} else if (strcmp(name, "MM0") == 0 || strcmp(name, "MC0") == 0) {
+		assert(vx <= 0x1000u && vy <= 0x1000u);
 	}
 	return true;
 }
@@ -528,6 +539,7 @@ assert_all_hw_100pct_off(const char *ctx)
 {
 	pthread_mutex_lock(&g_hw_mtx);
 	assert(!g_hw.titan_wedged);
+	assert(!g_hw.mm1_vote_active);
 	assert(g_hw.cold_camcc_faults == 0u);
 	assert(g_hw.pll_kill_under_rcg_faults == 0u);
 	/* All 7 shared GCC camera CBCRs OFF */
@@ -914,6 +926,10 @@ test_suite7_lockless_quiesce_matrix(void)
 	assert((g_hw.camcc[0x11350u >> 2] & (1u << 16)) != 0);
 	assert(sim_is_pll_locked(0x0000u) && sim_is_pll_locked(0x1000u) && sim_is_pll_locked(0x2000u));
 	sp_core_clocks_quiesce_lockless();
+	/* 7a..7d: lockless quiesce skips RPMh MM1 release intentionally (IRQ-off spin path) */
+	pthread_mutex_lock(&g_hw_mtx);
+	g_hw.mm1_vote_active = false;
+	pthread_mutex_unlock(&g_hw_mtx);
 	assert_all_hw_100pct_off("suite7c_spectra_only");
 
 	/* 7d: BOTH active -> exact loader_return.c order: camera_quiesce FIRST, spectra_quiesce SECOND */
@@ -927,6 +943,9 @@ test_suite7_lockless_quiesce_matrix(void)
 	assert((g_hw.camcc[0x10060u >> 2] & 1u) == 0);
 	assert((g_hw.camcc[0x11068u >> 2] & 2u) == 0);
 	sp_core_clocks_quiesce_lockless();
+	pthread_mutex_lock(&g_hw_mtx);
+	g_hw.mm1_vote_active = false;
+	pthread_mutex_unlock(&g_hw_mtx);
 	assert_all_hw_100pct_off("suite7d_both_active");
 	printf("  [PASS] Suite 7: Lockless quiesce matrix (idle / cam-only / spectra-only / both)\n");
 }

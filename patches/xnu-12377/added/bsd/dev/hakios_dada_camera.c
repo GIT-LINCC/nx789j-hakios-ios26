@@ -7144,6 +7144,8 @@ struct nx_ois_fsm {
 	uint32_t wdog_burst_defer;  /* consecutive healthy watchdog deferrals during shutter/VCM bursts */
 	uint32_t wdog_defer_total;  /* cumulative burst-busy watchdog deferrals (ois_dfr=) */
 	uint32_t wdog_retries;      /* cumulative transient 1-read retries recovered clean (ois_rty=) */
+	uint32_t sessions_probed;   /* cumulative s1 DW9784 power-up probes (0 = on-demand unprobed) */
+	uint32_t vcm_init_sync;     /* last s1 0xD013 hyperfocal init readback exact match (0/1) */
 };
 
 static inline uint32_t
@@ -7167,7 +7169,7 @@ nx_ois_fsm_init(struct nx_ois_fsm *f, uint32_t enable)
 	if (f == NULL) {
 		return;
 	}
-	f->enable = (enable != 0u) ? 1u : 0u;
+	__atomic_store_n(&f->enable, (enable != 0u) ? 1u : 0u, __ATOMIC_RELAXED);
 	__atomic_store_n(&f->live_stat, NX_OIS_STAT_OFF, __ATOMIC_RELAXED);
 	f->abi_mode = REDWOOD_CAM_OIS_CENTER;
 	f->desired_abi = REDWOOD_CAM_OIS_STILL;
@@ -7188,6 +7190,8 @@ nx_ois_fsm_init(struct nx_ois_fsm *f, uint32_t enable)
 	f->wdog_burst_defer = 0u;
 	__atomic_store_n(&f->wdog_defer_total, 0u, __ATOMIC_RELAXED);
 	__atomic_store_n(&f->wdog_retries, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&f->sessions_probed, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&f->vcm_init_sync, 0u, __ATOMIC_RELAXED);
 }
 
 static inline void
@@ -7196,7 +7200,7 @@ nx_ois_fsm_on_stream_start(struct nx_ois_fsm *f, uint32_t enable)
 	if (f == NULL) {
 		return;
 	}
-	f->enable = (enable != 0u) ? 1u : 0u;
+	__atomic_store_n(&f->enable, (enable != 0u) ? 1u : 0u, __ATOMIC_RELAXED);
 	__atomic_store_n(&f->live_stat, NX_OIS_STAT_OFF, __ATOMIC_RELAXED);
 	f->abi_mode = REDWOOD_CAM_OIS_CENTER;
 	f->consec_err = 0u;
@@ -7208,6 +7212,43 @@ nx_ois_fsm_on_stream_start(struct nx_ois_fsm *f, uint32_t enable)
 	f->wdog_next_frame = NX_OIS_WDOG_PERIOD_FRAMES;
 	f->recov_cooldown_frame = 0u;
 	f->wdog_burst_defer = 0u;
+}
+
+static inline void
+nx_ois_fsm_record_probe(struct nx_ois_fsm *f)
+{
+	if (f != NULL) {
+		(void)__atomic_add_fetch(&f->sessions_probed, 1u, __ATOMIC_RELAXED);
+	}
+}
+
+static inline void
+nx_ois_fsm_set_vcm_init_sync(struct nx_ois_fsm *f, bool synced)
+{
+	if (f != NULL) {
+		__atomic_store_n(&f->vcm_init_sync, synced ? 1u : 0u, __ATOMIC_RELAXED);
+	}
+}
+
+static inline const char *
+nx_ois_fsm_state_label(const struct nx_ois_fsm *f)
+{
+	if (f == NULL) {
+		return "unprobed";
+	}
+	if (__atomic_load_n(&f->live_stat, __ATOMIC_RELAXED) != NX_OIS_STAT_OFF) {
+		return "active";
+	}
+	if (__atomic_load_n(&f->fault_latched, __ATOMIC_RELAXED) != 0u) {
+		return "fault";
+	}
+	if (__atomic_load_n(&f->enable, __ATOMIC_RELAXED) == 0u) {
+		return "disabled";
+	}
+	if (__atomic_load_n(&f->sessions_probed, __ATOMIC_RELAXED) == 0u) {
+		return "unprobed";
+	}
+	return "standby";
 }
 
 static inline void
@@ -7231,7 +7272,7 @@ nx_ois_fsm_set_enable(struct nx_ois_fsm *f, uint32_t enable)
 		return;
 	}
 	uint32_t en = (enable != 0u) ? 1u : 0u;
-	f->enable = en;
+	__atomic_store_n(&f->enable, en, __ATOMIC_RELAXED);
 	if (en != 0u) {
 		/* Runtime re-enable clears latched watchdog fault & recovery budget for clean recovery */
 		__atomic_store_n(&f->fault_latched, 0u, __ATOMIC_RELAXED);
@@ -7239,6 +7280,65 @@ nx_ois_fsm_set_enable(struct nx_ois_fsm *f, uint32_t enable)
 		f->session_recov = 0u;
 		f->recov_cooldown_frame = 0u;
 		f->wdog_burst_defer = 0u;
+	}
+}
+
+/* Absorb pre-queued hw.nx789j_cam_ois / REDWOOD_CAMERA_OIS_MODE requests during s1 cold init
+ * so DW9784 enters target MOVIE/STILL/ON/CENTER directly without a redundant STILL->MOVIE kick. */
+static inline uint32_t
+nx_ois_fsm_resolve_init_abi(struct nx_ois_fsm *f, bool has_sys, uint32_t sys_en,
+    bool has_req, uint32_t req_abi)
+{
+	if (f == NULL) {
+		return REDWOOD_CAM_OIS_STILL;
+	}
+	if (has_sys) {
+		nx_ois_fsm_set_enable(f, sys_en);
+	}
+	if (has_req && req_abi <= REDWOOD_CAM_OIS_ON) {
+		if (req_abi != REDWOOD_CAM_OIS_CENTER) {
+			f->desired_abi = req_abi;
+		}
+		return req_abi;
+	}
+	uint32_t init_abi = f->desired_abi;
+	if (init_abi > REDWOOD_CAM_OIS_ON || init_abi == REDWOOD_CAM_OIS_CENTER) {
+		init_abi = REDWOOD_CAM_OIS_STILL;
+	}
+	return init_abi;
+}
+
+/* Evaluate DW9784 0xD013 post-walk readback without corrupting logical VCM position when
+ * hardware ACKed every soft-step write but 0xD013 readback mirrors power-on park_rb (0x0190). */
+static inline void
+nx_dw9784_eval_init_readback(uint16_t park_rb, uint16_t init_rb, uint32_t init_target,
+    bool walk_ok, bool rb_ok, uint32_t *pos_out, bool *synced_out)
+{
+	uint32_t clamped_target = (init_target <= NX_DW9784_MAX_CODE) ? init_target : NX_DW9784_MAX_CODE;
+	uint32_t actual_dac = ((uint32_t)init_rb >> NX_DW9784_DATA_SHIFT) & NX_DW9784_MAX_CODE;
+	bool synced = false;
+	uint32_t pos = NX_DW9784_INIT_CODE;
+
+	if (rb_ok && actual_dac == clamped_target) {
+		synced = true;
+		pos = actual_dac;
+	} else if (walk_ok && rb_ok && init_rb == park_rb) {
+		/* All 0xD013 writes ACKed, readback statically reflects initial park_rb (0x0190):
+		 * keep logical position at commanded hyperfocal target while honestly reporting sync=0. */
+		synced = false;
+		pos = clamped_target;
+	} else if (rb_ok) {
+		synced = false;
+		pos = actual_dac;
+	} else {
+		synced = false;
+		pos = walk_ok ? clamped_target : NX_DW9784_INIT_CODE;
+	}
+	if (pos_out != NULL) {
+		*pos_out = pos;
+	}
+	if (synced_out != NULL) {
+		*synced_out = synced;
 	}
 }
 
@@ -7258,7 +7358,8 @@ nx_ois_fsm_plan_transition(const struct nx_ois_fsm *f, uint32_t req_abi,
 
 	uint32_t flt = __atomic_load_n(&f->fault_latched, __ATOMIC_RELAXED);
 	uint32_t cur_stat = __atomic_load_n(&f->live_stat, __ATOMIC_RELAXED);
-	uint32_t eff = (f->enable == 0u || flt != 0u) ? REDWOOD_CAM_OIS_CENTER : req_abi;
+	uint32_t en = __atomic_load_n(&f->enable, __ATOMIC_RELAXED);
+	uint32_t eff = (en == 0u || flt != 0u) ? REDWOOD_CAM_OIS_CENTER : req_abi;
 
 	if (eff == REDWOOD_CAM_OIS_CENTER) {
 		plan->ops[0].reg = NX_DW9784_REG_OIS_MODE;
@@ -7356,7 +7457,7 @@ nx_ois_fsm_wdog_due(const struct nx_ois_fsm *f, uint64_t session_frames, uint32_
 	if (f == NULL) {
 		return false;
 	}
-	return (f->enable != 0u &&
+	return (__atomic_load_n(&f->enable, __ATOMIC_RELAXED) != 0u &&
 	    __atomic_load_n(&f->fault_latched, __ATOMIC_RELAXED) == 0u &&
 	    __atomic_load_n(&f->live_stat, __ATOMIC_RELAXED) != NX_OIS_STAT_OFF &&
 	    vbi_us >= NX_OIS_WDOG_MIN_VBI_US && session_frames >= f->wdog_next_frame);
@@ -8064,18 +8165,25 @@ nx_live_eeprom_probe_locked(void)
 	if (nx_live_eeprom_probed) {
 		return;
 	}
-	nx_live_eeprom_probed = true;
 	memset(&nx_live_eeprom, 0, sizeof(nx_live_eeprom));
 	memset(nx_live_ois_cal, 0, sizeof(nx_live_ois_cal));
 	nx_live_ois_cal_valid = false;
 
-	/* 1) Module (0x0000..0x000A), AWB (0x000B..0x0018), AF (0x0019..0x0023) per com.zte.eeprom.ov50e40_aston.so */
+	/* 1) Module (0x0000..0x000A), AWB (0x000B..0x0018), AF (0x0019..0x0023) per com.zte.eeprom.ov50e40_aston.so
+	 * Bounded 1x retry on transient I2C NACK; do NOT latch nx_live_eeprom_probed on failure so a
+	 * subsequent stream open can re-probe cleanly instead of permanently locking eep=0x0/0x0. */
 	uint8_t *head = nx_live_eeprom.raw_head;
-	if (!s2_i2c_read_buf(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7, 0x0000u, head, 40u)) {
-		say("live: OV50E40 EEPROM (0x50) head read NACK; using empirical hyperfocal init=%u\n",
+	bool head_ok = s2_i2c_read_buf(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7, 0x0000u, head, 40u);
+	if (!head_ok) {
+		us(2000);
+		head_ok = s2_i2c_read_buf(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7, 0x0000u, head, 40u);
+	}
+	if (!head_ok) {
+		say("live: OV50E40 EEPROM (0x50) head read NACK after retry; deferring probe (using hyperfocal init=%u)\n",
 		    nx_live_af_init);
 		return;
 	}
+	nx_live_eeprom_probed = true;
 	nx_live_eeprom.probed = 1u;
 
 	if (head[0x00] == 0x01u) {
@@ -8249,7 +8357,6 @@ nx_live_eeprom_probe_secondary_locked(uint32_t sensor)
 	if ((sensor != 2u && sensor != 3u) || nx_live_eeprom_probed_sensor[sensor] || !nx_live_bus.taken) {
 		return;
 	}
-	nx_live_eeprom_probed_sensor[sensor] = true;
 	struct redwood_camera_eeprom *eep = &nx_live_eeprom_by_sensor[sensor];
 	memset(eep, 0, sizeof(*eep));
 
@@ -8260,10 +8367,16 @@ nx_live_eeprom_probe_secondary_locked(uint32_t sensor)
 	const char *tag = (sensor == 2u) ? "OV16A1Q" : "OV50D40";
 
 	uint8_t *head = eep->raw_head;
-	if (!s2_i2c_read_buf(&nx_live_bus, addr7, 0x0000u, head, 40u)) {
-		say("live: %s EEPROM (%#02x) head read NACK\n", tag, addr7);
+	bool head_ok = s2_i2c_read_buf(&nx_live_bus, addr7, 0x0000u, head, 40u);
+	if (!head_ok) {
+		us(2000);
+		head_ok = s2_i2c_read_buf(&nx_live_bus, addr7, 0x0000u, head, 40u);
+	}
+	if (!head_ok) {
+		say("live: %s EEPROM (%#02x) head read NACK after retry; deferring probe\n", tag, addr7);
 		return;
 	}
+	nx_live_eeprom_probed_sensor[sensor] = true;
 	eep->probed = 1u;
 	if (head[mod_flag] == 0x01u) {
 		eep->valid_mask |= REDWOOD_CAM_EEP_MODULE;
@@ -8380,6 +8493,25 @@ nx_live_vcm_init_locked(void)
 	if (nx_live_af_enable == 0u || !nx_live_vaf_on || !nx_live_oisvdd_on || !nx_live_bus.taken) {
 		return;
 	}
+	nx_ois_fsm_record_probe(&nx_live_ois_fsm);
+	/* Consume any pre-queued hw.nx789j_cam_ois / REDWOOD_CAMERA_OIS_MODE before bringing up OIS
+	 * so DW9784 locks directly into MOVIE/STILL/ON/CENTER on Frame 1 without a redundant STILL->MOVIE kick. */
+	bool pre_has_sys = false, pre_has_req = false;
+	uint32_t pre_sys_en = 1u, pre_req_abi = REDWOOD_CAM_OIS_STILL;
+	lck_mtx_lock(&nx_live_exp_lock);
+	if (nx_live_ois_sysctl_pending) {
+		pre_sys_en = nx_live_ois_sysctl_val;
+		nx_live_ois_sysctl_pending = false;
+		pre_has_sys = true;
+	}
+	if (nx_live_req_ois_pending) {
+		pre_req_abi = nx_live_req_ois_mode;
+		nx_live_req_ois_pending = false;
+		pre_has_req = true;
+	}
+	lck_mtx_unlock(&nx_live_exp_lock);
+	uint32_t resolved_init_abi = nx_ois_fsm_resolve_init_abi(&nx_live_ois_fsm,
+	    pre_has_sys, pre_sys_en, pre_has_req, pre_req_abi);
 	/*
 	 * Factory zte_ov50e40_aston.bin actuatorDriver (SID 0x5760) + OISDriver (SID 0x5761) +
 	 * EEPROMDriverData (SID 0x57ac) exact bring-up sequence:
@@ -8446,7 +8578,7 @@ nx_live_vcm_init_locked(void)
 			center_ok = s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_OIS_CENTER,
 			    NX_DW9784_OIS_CENTER_HOLD);
 		}
-		if (nx_live_ois_fsm.enable != 0u) {
+		if (__atomic_load_n(&nx_live_ois_fsm.enable, __ATOMIC_RELAXED) != 0u) {
 			if (!center_ok) {
 				(void)__atomic_add_fetch(&nx_live_ois_fsm.total_err, 1u, __ATOMIC_RELAXED);
 				nx_live_ois_fsm.consec_err++;
@@ -8458,11 +8590,7 @@ nx_live_vcm_init_locked(void)
 			} else {
 				us(1000);
 				struct nx_ois_plan init_plan;
-				uint32_t init_abi = nx_live_ois_fsm.desired_abi;
-				if (init_abi > REDWOOD_CAM_OIS_ON || init_abi == REDWOOD_CAM_OIS_CENTER) {
-					init_abi = REDWOOD_CAM_OIS_STILL;
-				}
-				if (nx_ois_fsm_plan_transition(&nx_live_ois_fsm, init_abi, true, &init_plan)) {
+				if (nx_ois_fsm_plan_transition(&nx_live_ois_fsm, resolved_init_abi, true, &init_plan)) {
 					(void)nx_live_ois_exec_plan_locked(&init_plan, true);
 				} else {
 					us(10000);
@@ -8476,7 +8604,10 @@ nx_live_vcm_init_locked(void)
 			}
 		}
 
-		/* Step 5: VCM DAC init (0xD013 = logical_dac << 1) + readback */
+		/* Step 5: Re-issue stock actuatorDriver unlock (0xEBF1=0x56FA +1ms, SID 0x5761) after
+		 * OIS submode commit (0x7014=0x8000), then initialize VCM DAC (0xD013 = logical_dac << 1). */
+		(void)s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_UNLOCK, 0x56FAu);
+		us(1000);
 		ok = s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC,
 		    nx_dw9784_dac_to_reg(NX_DW9784_INIT_CODE));
 	}
@@ -8486,7 +8617,8 @@ nx_live_vcm_init_locked(void)
 	}
 	if (!ok) {
 		nx_ois_fsm_on_stream_stop(&nx_live_ois_fsm);
-			say("live: DW9784 VCM (0x72) NACK/unavailable; continuing video with fixed focus\n");
+		nx_ois_fsm_set_vcm_init_sync(&nx_live_ois_fsm, false);
+		say("live: DW9784 VCM (0x72) NACK/unavailable; continuing video with fixed focus\n");
 		/* Safely power down unused VCM rails without failing video bring-up */
 		if (nx_live_vaf_on) {
 			(void)hakios_rpmh_regulator("ldom7", 0u, false, 0u);
@@ -8503,27 +8635,30 @@ nx_live_vcm_init_locked(void)
 	}
 	nx_live_vcm_ok = true;
 	nx_live_vcm_pos = nx_dw9784_reg_to_dac(rb);
-	/* Direct closed-loop DSP move to hyperfocal/OTP init DAC with 5 ms settle + mandatory 0xD013 readback */
+	/* Soft-step walk (<=32 logical DAC = 64 hw codes < 400 stepBound) to OTP hyperfocal DAC,
+	 * then verify 0xD013 readback (with 1 bounded unlock+write retry on mismatch). */
 	uint32_t init_target = (nx_live_af_init <= NX_DW9784_MAX_CODE) ? nx_live_af_init : NX_DW9784_HYPERFOCAL_CODE;
 	uint16_t init_rb = rb;
-	bool init_synced = false;
-	for (unsigned attempt = 0u; attempt < 2u; attempt++) {
-		if (!s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC,
-		    nx_dw9784_dac_to_reg(init_target))) {
-			break;
-		}
+	bool walk_ok = nx_live_vcm_walk_locked(init_target);
+	bool init_rb_ok = false;
+	if (walk_ok) {
 		us(5000);
-		if (s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC, 2u, &init_rb, 2u)) {
-			uint32_t actual_dac = nx_dw9784_reg_to_dac(init_rb);
-			nx_live_vcm_pos = actual_dac;
-			if (actual_dac == init_target) {
-				init_synced = true;
-				break;
+		init_rb_ok = s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC, 2u, &init_rb, 2u);
+		if (!init_rb_ok || nx_dw9784_reg_to_dac(init_rb) != init_target) {
+			(void)s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_UNLOCK, 0x56FAu);
+			us(1000);
+			if (s2_i2c_write16(&nx_live_bus, NX_DW9784_ADDR7, NX_DW9784_REG_VCM_DAC,
+			    nx_dw9784_dac_to_reg(init_target))) {
+				us(5000);
+				init_rb_ok = s2_i2c_read(&nx_live_bus, NX_DW9784_ADDR7,
+				    NX_DW9784_REG_VCM_DAC, 2u, &init_rb, 2u);
 			}
-			say("live: DW9784 init readback mismatch attempt=%u got=%u want=%u; retrying\n",
-			    attempt, actual_dac, init_target);
 		}
 	}
+	bool init_synced = false;
+	nx_dw9784_eval_init_readback(rb, init_rb, init_target, walk_ok, init_rb_ok,
+	    &nx_live_vcm_pos, &init_synced);
+	nx_ois_fsm_set_vcm_init_sync(&nx_live_ois_fsm, init_synced);
 	nx_live_active_focus = nx_live_vcm_pos;
 	nx_live_staged_focus = nx_live_vcm_pos;
 	nx_live_staged_focus_valid = false;
@@ -10850,6 +10985,8 @@ nx_live_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, 
 		__atomic_store_n(&nx_live_stop_req, 1u, __ATOMIC_RELEASE);
 		lck_mtx_lock(&nx_live_lock);
 		nx_live_stop_locked("ioctl-stop");
+		nx_live_frame_ready = false;
+		nx_live_reset_sensor_defaults_locked(nx_live_spec_for(nx_live_active_sensor), true);
 		__atomic_store_n(&nx_live_stop_req, 0u, __ATOMIC_RELEASE);
 		lck_mtx_unlock(&nx_live_lock);
 		return 0;
@@ -11035,6 +11172,12 @@ nx_live_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			nx_live_seq = 0u;
 			nx_live_frame_ready = false;
 			nx_live_reset_sensor_defaults_locked(nx_live_spec_for(cmd.a), same_sensor);
+		} else if (!nx_live_streaming) {
+			/* Re-selecting the same sensor/mode while idle MUST flush any stale pending
+			 * exposure/focus/pipe state from an earlier stopped session while keeping desired_abi. */
+			nx_live_seq = 0u;
+			nx_live_frame_ready = false;
+			nx_live_reset_sensor_defaults_locked(nx_live_spec_for(cmd.a), true);
 		}
 		lck_mtx_unlock(&nx_live_lock);
 		return 0;
@@ -11450,7 +11593,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "vcm_ok=%u vcm_pos=%u vcm_steps=%u ois_mode=%u af_cal=%u/%u/%u pd_en=%u pd_frames=%llu pd_err=%u eep=0x%x/0x%x "
 	    "live_err=%u live_rearm=%u live_ovf=%u live_wdog=%u dma_held=%u "
 	    "active=%u camcc=%u/%u q=%u exp_delay=%u exp_w=%u exp_p=%u "
-	    "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x ois_rec=%u/%u ois_srvoff=%u ois_rty=%u ois_dfr=%u",
+	    "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x ois_rec=%u/%u ois_srvoff=%u ois_rty=%u ois_dfr=%u ois_probe=%u ois_st=%s vcm_sync=%u",
 	    dev != NULL ? dev : "unknown", cam_probe_mode, st,
 	    s1_cmddb_found, s1_pm8010m_cnt,
 	    s1_smmu_free_smr, s1_smmu_total_smr, s1_smmu_free_cb, s1_smmu_total_cb,
@@ -11493,7 +11636,10 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    __atomic_load_n(&nx_live_ois_fsm.recov_attempts, __ATOMIC_RELAXED),
 	    __atomic_load_n(&nx_live_ois_fsm.servo_off_cnt, __ATOMIC_RELAXED),
 	    __atomic_load_n(&nx_live_ois_fsm.wdog_retries, __ATOMIC_RELAXED),
-	    __atomic_load_n(&nx_live_ois_fsm.wdog_defer_total, __ATOMIC_RELAXED));
+	    __atomic_load_n(&nx_live_ois_fsm.wdog_defer_total, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_live_ois_fsm.sessions_probed, __ATOMIC_RELAXED),
+	    nx_ois_fsm_state_label(&nx_live_ois_fsm),
+	    __atomic_load_n(&nx_live_ois_fsm.vcm_init_sync, __ATOMIC_RELAXED));
 	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
 	return SYSCTL_OUT(req, buf, len + 1);
 }

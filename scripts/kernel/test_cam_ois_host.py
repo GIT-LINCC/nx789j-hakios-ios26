@@ -87,6 +87,7 @@ def gate1_static_and_hygiene() -> str:
         "sysctl_nx789j_cam_ois",
         "char buf[1280];",
         "ois_en=%u ois_err=%u ois_fault=%u ois_ok=%llu ois_cal=%u ois_last=%u ois_rb=0x%04x ois_rec=%u/%u ois_srvoff=%u ois_rty=%u ois_dfr=%u",
+        "ois_probe=%u ois_st=%s vcm_sync=%u",
         "nx_live_ois_wdog_service_locked",
         "nx_live_ois_center_safe_locked",
         "nx_ois_fsm_wdog_due_burst",
@@ -95,9 +96,14 @@ def gate1_static_and_hygiene() -> str:
         "nx_ois_fsm_on_recovery_result",
         "nx_ois_fsm_plan_servo_off",
         "nx_ois_fsm_on_servo_off",
+        "nx_ois_fsm_record_probe",
+        "nx_ois_fsm_set_vcm_init_sync",
+        "nx_ois_fsm_state_label",
+        "nx_ois_fsm_resolve_init_abi",
+        "nx_dw9784_eval_init_readback",
         "NX_DW9784_OIS_SERVO_OFF",
     ):
-        assert tok in cam_txt, f"Missing Wave 15 OIS symbol/token: {tok}"
+        assert tok in cam_txt, f"Missing Wave 15-19 OIS symbol/token: {tok}"
 
     # Verify backward compatibility with verify_cam_live.py parse_cam_stats()
     assert VERIFY_LIVE_PY.is_file(), f"Missing {VERIFY_LIVE_PY}"
@@ -106,7 +112,12 @@ def gate1_static_and_hygiene() -> str:
     vmod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vmod)
 
-    for live_on, ois_mode, ois_rb in ((1, 1, "0x0000"), (1, 2, "0x0000"), (0, 0, "0x0001")):
+    for live_on, ois_mode, ois_rb, ois_probe, ois_st, vcm_sync in (
+        (1, 1, "0x0000", 1, "active", 1),
+        (1, 2, "0x0000", 1, "active", 0),
+        (0, 0, "0x0001", 1, "standby", 1),
+        (0, 0, "0xffff", 0, "unprobed", 0),
+    ):
         sample = (
             "dev=nx789j mode=4 state=done cmddb=16/16 pm8010m=1 smmu_smr=48/64 smmu_cb=20/32 "
             "gdsc=1 pll0=1 mclk_khz=24000 s3_id=0x56 s3_ok=1 s3_mclk=1 s3_bus=1/1 "
@@ -119,7 +130,8 @@ def gate1_static_and_hygiene() -> str:
             "pd_en=1 pd_frames=250 pd_err=0 eep=0xf/0xf "
             f"live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held={3 if live_on else 0} "
             f"active={live_on} camcc={live_on}/{live_on} q=0 exp_delay=2 exp_w=42 exp_p=41 "
-            f"ois_en=1 ois_err=0 ois_fault=0 ois_ok=11 ois_cal=1 ois_last=1 ois_rb={ois_rb} ois_rec=1/1 ois_srvoff=1 ois_rty=2 ois_dfr=4"
+            f"ois_en=1 ois_err=0 ois_fault=0 ois_ok=11 ois_cal=1 ois_last=1 ois_rb={ois_rb} "
+            f"ois_rec=1/1 ois_srvoff=1 ois_rty=2 ois_dfr=4 ois_probe={ois_probe} ois_st={ois_st} vcm_sync={vcm_sync}"
         )
         parsed = vmod.parse_cam_stats(sample)
         assert parsed["present"] is True
@@ -779,6 +791,129 @@ test_2j_w18_burst_wdog_defer_and_retry(void)
 	    __atomic_load_n(&fsm.wdog_defer_total, __ATOMIC_RELAXED));
 }
 
+static void *
+tsan_w19_label_reader(void *arg)
+{
+	struct nx_ois_fsm *fsm = (struct nx_ois_fsm *)arg;
+	uint64_t ok = 0ULL;
+	for (uint32_t i = 0u; i < 40000u; i++) {
+		const char *lbl = nx_ois_fsm_state_label(fsm);
+		assert(lbl != NULL && lbl[0] != '\0');
+		assert(strcmp(lbl, "unprobed") == 0 || strcmp(lbl, "active") == 0 ||
+		    strcmp(lbl, "standby") == 0 || strcmp(lbl, "disabled") == 0 ||
+		    strcmp(lbl, "fault") == 0);
+		uint32_t probes = __atomic_load_n(&fsm->sessions_probed, __ATOMIC_RELAXED);
+		uint32_t vsync = __atomic_load_n(&fsm->vcm_init_sync, __ATOMIC_RELAXED);
+		assert(vsync <= 1u);
+		ok += (uint64_t)probes + (uint64_t)vsync;
+	}
+	return (void *)(uintptr_t)(ok & 1ULL);
+}
+
+static void
+test_2k_w19_init_prequeue_readback_and_state_labels(void)
+{
+	struct sim_dw9784 hw;
+	struct nx_ois_fsm fsm;
+	struct nx_ois_plan plan;
+
+	/* 1. All 5 unambiguous ois_st state labels (zero-power unprobed -> active -> standby -> disabled -> fault -> active) */
+	assert(strcmp(nx_ois_fsm_state_label(NULL), "unprobed") == 0);
+	nx_ois_fsm_init(&fsm, 1u);
+	assert(strcmp(nx_ois_fsm_state_label(&fsm), "unprobed") == 0);
+	assert(__atomic_load_n(&fsm.sessions_probed, __ATOMIC_RELAXED) == 0u);
+
+	sim_hw_init(&hw);
+	nx_ois_fsm_on_stream_start(&fsm, 1u);
+	nx_ois_fsm_record_probe(&fsm);
+	assert(__atomic_load_n(&fsm.sessions_probed, __ATOMIC_RELAXED) == 1u);
+	assert(strcmp(nx_ois_fsm_state_label(&fsm), "standby") == 0);
+
+	/* 2. Pre-queued OIS mode absorption before Frame 1 (eliminates redundant STILL -> MOVIE kick) */
+	assert(nx_ois_fsm_resolve_init_abi(NULL, false, 0u, false, 0u) == REDWOOD_CAM_OIS_STILL);
+	uint32_t init_abi = nx_ois_fsm_resolve_init_abi(&fsm, false, 0u, true, REDWOOD_CAM_OIS_MOVIE);
+	assert(init_abi == REDWOOD_CAM_OIS_MOVIE && fsm.desired_abi == REDWOOD_CAM_OIS_MOVIE);
+	assert(nx_ois_fsm_plan_transition(&fsm, init_abi, true, &plan));
+	assert(plan.nops == 4u && plan.ops[2].val == NX_DW9784_OIS_MOVIE);
+	assert(sim_hw_exec_plan(&hw, &fsm, &plan, true, 0u));
+	assert(fsm.live_stat == NX_OIS_STAT_MOVIE);
+	assert(strcmp(nx_ois_fsm_state_label(&fsm), "active") == 0);
+
+	/* Subsequent pre-queue of CENTER returns CENTER without clobbering desired_abi (MOVIE) */
+	assert(nx_ois_fsm_resolve_init_abi(&fsm, false, 0u, true, REDWOOD_CAM_OIS_CENTER) == REDWOOD_CAM_OIS_CENTER);
+	assert(fsm.desired_abi == REDWOOD_CAM_OIS_MOVIE);
+	/* Out-of-range req_abi falls back to desired_abi; sysctl disable updates enable atomically */
+	assert(nx_ois_fsm_resolve_init_abi(&fsm, true, 0u, true, 99u) == REDWOOD_CAM_OIS_MOVIE);
+	assert(__atomic_load_n(&fsm.enable, __ATOMIC_RELAXED) == 0u);
+	/* Stop while enable=0 -> "disabled"; re-enable while stopped -> "standby" */
+	nx_ois_fsm_on_stream_stop(&fsm);
+	assert(strcmp(nx_ois_fsm_state_label(&fsm), "disabled") == 0);
+	nx_ois_fsm_set_enable(&fsm, 1u);
+	assert(strcmp(nx_ois_fsm_state_label(&fsm), "standby") == 0);
+
+	/* Fault latched -> "fault" takes precedence over standby/disabled; sysctl=1 recovers */
+	hw.inject_wr_nack = true;
+	nx_ois_fsm_on_stream_start(&fsm, 1u);
+	assert(nx_ois_fsm_plan_transition(&fsm, REDWOOD_CAM_OIS_STILL, true, &plan));
+	assert(!sim_hw_exec_plan(&hw, &fsm, &plan, true, 0u));
+	assert(strcmp(nx_ois_fsm_state_label(&fsm), "fault") == 0);
+	hw.inject_wr_nack = false;
+	uint32_t rec_abi = nx_ois_fsm_resolve_init_abi(&fsm, true, 1u, true, REDWOOD_CAM_OIS_ON);
+	assert(rec_abi == REDWOOD_CAM_OIS_ON && fsm.fault_latched == 0u);
+	assert(nx_ois_fsm_plan_transition(&fsm, rec_abi, true, &plan));
+	assert(sim_hw_exec_plan(&hw, &fsm, &plan, true, 0u));
+	assert(strcmp(nx_ois_fsm_state_label(&fsm), "active") == 0);
+
+	/* 3. DW9784 0xD013 post-walk readback evaluation (all 4 branches + clamp + NULL safety) */
+	uint32_t pos = 0u;
+	bool synced = false;
+	uint16_t park_rb = (uint16_t)(NX_DW9784_INIT_CODE << NX_DW9784_DATA_SHIFT); /* 0x0190 */
+	uint16_t target_rb = (uint16_t)(415u << NX_DW9784_DATA_SHIFT);              /* 0x033E */
+	uint16_t partial_rb = (uint16_t)(312u << NX_DW9784_DATA_SHIFT);
+
+	/* 3a: Exact readback match -> pos=415, synced=true */
+	nx_dw9784_eval_init_readback(park_rb, target_rb, 415u, true, true, &pos, &synced);
+	assert(pos == 415u && synced);
+	/* 3b: Real-silicon static park_rb mirror (0x0190) after ACKed soft-step walk -> keep pos=415, synced=false! */
+	nx_dw9784_eval_init_readback(park_rb, park_rb, 415u, true, true, &pos, &synced);
+	assert(pos == 415u && !synced);
+	/* 3c: Genuine partial readback (312 != park 200 != target 415) -> trust measured 312, synced=false */
+	nx_dw9784_eval_init_readback(park_rb, partial_rb, 415u, true, true, &pos, &synced);
+	assert(pos == 312u && !synced);
+	/* 3d: Walk/read NACK -> safe fallback INIT_CODE (200), synced=false */
+	nx_dw9784_eval_init_readback(park_rb, target_rb, 415u, false, false, &pos, &synced);
+	assert(pos == NX_DW9784_INIT_CODE && !synced);
+	/* 3e: Over-range clamp (2000 -> 1023) & NULL output pointers */
+	nx_dw9784_eval_init_readback(park_rb, park_rb, 2000u, true, true, &pos, &synced);
+	assert(pos == NX_DW9784_MAX_CODE && !synced);
+	nx_dw9784_eval_init_readback(park_rb, target_rb, 415u, true, true, NULL, NULL);
+
+	nx_ois_fsm_set_vcm_init_sync(NULL, true);
+	nx_ois_fsm_set_vcm_init_sync(&fsm, true);
+	assert(__atomic_load_n(&fsm.vcm_init_sync, __ATOMIC_RELAXED) == 1u);
+	nx_ois_fsm_set_vcm_init_sync(&fsm, false);
+	assert(__atomic_load_n(&fsm.vcm_init_sync, __ATOMIC_RELAXED) == 0u);
+
+	/* 4. TSan stress: concurrent nx_ois_fsm_state_label() + probe/vcm_sync/enable/transition mutations */
+	pthread_t lth;
+	assert(pthread_create(&lth, NULL, tsan_w19_label_reader, &fsm) == 0);
+	for (uint32_t i = 0u; i < 3000u; i++) {
+		nx_ois_fsm_record_probe(&fsm);
+		nx_ois_fsm_set_vcm_init_sync(&fsm, (i & 1u) != 0u);
+		nx_ois_fsm_set_enable(&fsm, (i & 3u) != 0u ? 1u : 0u);
+		uint32_t req = (i % 3u == 0u) ? REDWOOD_CAM_OIS_MOVIE : REDWOOD_CAM_OIS_STILL;
+		if (nx_ois_fsm_plan_transition(&fsm, req, (i & 7u) == 0u, &plan) && !plan.is_noop) {
+			(void)sim_hw_exec_plan(&hw, &fsm, &plan, false, (uint64_t)i + 1u);
+		}
+		if ((i & 15u) == 0u) {
+			nx_ois_fsm_on_stream_stop(&fsm);
+		}
+	}
+	void *lret = NULL;
+	assert(pthread_join(lth, &lret) == 0);
+	printf("  [C-PASS] 2K (Wave 19): 5-state ois_st labels + pre-queue MOVIE absorb + 0xD013 readback eval + TSan 0-race\n");
+}
+
 int
 main(void)
 {
@@ -792,6 +927,7 @@ main(void)
 	test_2h_wdog_self_recovery_cooldown_and_budget();
 	test_2i_factory_servo_off_standby_zero_residual();
 	test_2j_w18_burst_wdog_defer_and_retry();
+	test_2k_w19_init_prequeue_readback_and_state_labels();
 	printf("GATE2_CAM_OIS_ALL_PASS\n");
 	return 0;
 }

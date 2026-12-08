@@ -5205,6 +5205,8 @@ worker(void *context)
 			}
 			pthread_mutex_unlock(&s->lock);
 			isp_spectra_shutdown();
+			__atomic_store_n(&s->ois_live_state, CAM_OIS_STAT_OFF, __ATOMIC_RELEASE);
+			__atomic_store_n(&s->ois_settled, false, __ATOMIC_RELEASE);
 			camera_native_stop(device);
 			uint32_t next_mode = want_mode;
 			device = camera_native_open_mode(s->camera->sensor, next_mode, &next_prof);
@@ -5353,6 +5355,8 @@ worker(void *context)
 				}
 				pthread_mutex_unlock(&s->lock);
 				isp_spectra_shutdown();
+				__atomic_store_n(&s->ois_live_state, CAM_OIS_STAT_OFF, __ATOMIC_RELEASE);
+				__atomic_store_n(&s->ois_settled, false, __ATOMIC_RELEASE);
 				camera_native_stop(device);
 				device = camera_native_open_mode(s->camera->sensor, active_mode, &rec_prof);
 				if (device < 0) {
@@ -5374,9 +5378,32 @@ worker(void *context)
 				got = 0ULL;
 				last_sequence = 0u;
 				have_last_warm_frame = false;
+				isp.ae_wait = 0;
+				isp.ae_steps = 0;
+				isp.awb_frames = 0;
 				cam_ois_tracker_init(&ois_trk);
+				{
+					bool rec_vrec = false;
+					pthread_mutex_lock(&s->lock);
+					rec_vrec = s->video_recording;
+					pthread_mutex_unlock(&s->lock);
+					bool need_rec_ois = false;
+					uint32_t cmd_rec_ois = 0u;
+					uint64_t ois_rec_now = stream_now_ns();
+					cam_ois_tracker_plan(&ois_trk, s->camera->sensor, rec_vrec, ois_movie_off,
+					    ois_rec_now, &need_rec_ois, &cmd_rec_ois);
+					if (need_rec_ois) {
+						struct redwood_camera_command oc_rec;
+						memset(&oc_rec, 0, sizeof(oc_rec));
+						oc_rec.command = REDWOOD_CAMERA_OIS_MODE;
+						oc_rec.a = cmd_rec_ois;
+						bool ok_rec = (write(device, &oc_rec, sizeof(oc_rec)) == (ssize_t)sizeof(oc_rec));
+						cam_ois_tracker_on_write_result(&ois_trk, cmd_rec_ois, ok_rec, ois_rec_now);
+					}
+				}
 				isp_eis_reset(&eis);
 				isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, eis_default_ro);
+				cam_video_hdr_eis_tracker_init(&hdr_eis_trk);
 				isp_av_sync_reset(&av_sync,
 				    profile.fps_milli > 0u ? (1000000000000ULL / profile.fps_milli) : 33333333ULL,
 				    2000000LL);
@@ -6753,6 +6780,8 @@ worker(void *context)
 	}
 	isp_destroy(&isp);
 	isp_spectra_shutdown();
+	__atomic_store_n(&s->ois_live_state, CAM_OIS_STAT_OFF, __ATOMIC_RELEASE);
+	__atomic_store_n(&s->ois_settled, false, __ATOMIC_RELEASE);
 	camera_native_stop(device);
 	pthread_mutex_lock(&s->lock);
 	if (s->flash_lit && s->torch >= 0) {
@@ -7163,6 +7192,14 @@ stream_finalize(CMBaseObjectRef o)
 		CFRelease(s->metadata);
 		s->metadata = NULL;
 	}
+	if (s->roi_camera_controls) {
+		CFRelease(s->roi_camera_controls);
+		s->roi_camera_controls = NULL;
+	}
+	if (s->ae_metering_mode) {
+		CFRelease(s->ae_metering_mode);
+		s->ae_metering_mode = NULL;
+	}
 	if (s->still_queue != NULL) {
 		dispatch_release(s->still_queue);
 		s->still_queue = NULL;
@@ -7218,6 +7255,9 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	 * on actual stream_start() / TorchLevel use (0 queues & 0 fds during 5s idle probes). */
 	s->torch = -1;
 	s->torch_capable = torch_capable;
+	s->multiple_output_support = true;
+	s->chroma_nr_enabled = true;
+	s->temporal_nr_enabled = true;
 	s->zoom = 1.0f;
 	s->zoom_bits = 0x3f800000u;        /* IEEE-754 1.0f */
 	s->zoom_anchor_bits = 0x3f800000u; /* IEEE-754 1.0f */
