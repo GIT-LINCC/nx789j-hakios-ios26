@@ -1186,7 +1186,7 @@ p = Path(sys.argv[1])
 out, rep = patch_hotd_plist(p.read_bytes())
 p.write_bytes(out)
 os.chmod(p, 0o644)
-print(f"  com.redwood.hotd.plist patched OK (ProcessType={rep['process_type']}, LegacyTimers={rep['legacy_timers']}, ExitTimeOut={rep['exit_timeout']})")
+print(f"  com.redwood.hotd.plist patched OK (ProcessType={{rep['process_type']}}, LegacyTimers={{rep['legacy_timers']}}, ExitTimeOut={{rep['exit_timeout']}})")
 PYHOTD
 install -m 0755 "$BIN_OUT/cam3ad" "$STAGE/bin/cam3ad"
 install -m 0644 "$USR/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist"
