@@ -193,6 +193,22 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         True,
         "Healthy Wave-9 53-key GTK-rekey-clean, weak_holds=0@rssi=-66, 38.6MiB DMA, 13.6s cold boot state",
     ),
+    "healthy-wave10": (
+        "stage=8 state=6 freq=5180 rssi=-64 aspm_armed=1 l1ss=1 "
+        "hp_live=2158 hp_peak_kib=39100 hp_oom=0 hp_bad_frees=0 "
+        "hot_resets=1 cycles=0 rddm=0 burst_yields=2 dark_wakes=0 hs_caps=3 "
+        "dark_scan_ms=180000 dark_scan_coal=13 scan_coal=15 ctrl_fast_flush=90 "
+        "rx_pkts=50000 tx_pkts=18000 tx_drop=0 tx_ring_full=1 "
+        "tx_bp_retry=1 tx_bp_ok=1 tx_oom=0 "
+        "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=13200 ctrl_tx=24 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0 "
+        "dark_mcast_drop=40 weak_sig=0 weak_holds=0 arp_ndp_rx=32 net_switch=0",
+        True,
+        "Healthy Wave-10 53-key unshadowed dp.h (RXDMA=1024/MON=128) + SKB2K + net-quiet (<39.5MiB DMA, tx_drop=0)",
+    ),
     "net-switch-corrupt": (
         "stage=8 state=6 freq=5180 rssi=-54 aspm_armed=1 l1ss=1 "
         "hp_live=120 hp_peak_kib=9216 hp_oom=0 hp_bad_frees=0 "
@@ -614,6 +630,7 @@ def verify_com6_log(
     max_apple80211_lines: int = DEFAULT_MAX_APPLE80211_LINES,
     max_dwifi_lines: int = 0,
     max_ath12k_lines: int = 0,
+    max_net_lines: int = 0,
 ) -> dict[str, Any]:
     lines = raw_log.splitlines()
     errors: list[str] = []
@@ -624,6 +641,7 @@ def verify_com6_log(
     dwifi_lines = 0
     dwifi_ath12k_lines = 0
     dwlan_lines = 0
+    net_lines = 0
     dwifi_dma = 0
     benign_bhie_rddm = 0
     rddm_hits = 0
@@ -643,6 +661,8 @@ def verify_com6_log(
             dwifi_ath12k_lines += 1
         if "dwlan:" in line:
             dwlan_lines += 1
+        if line.startswith("net:"):
+            net_lines += 1
         if "dwifi: dma:" in line:
             dwifi_dma += 1
         if "BHIe programming for RDDM" in line:
@@ -672,6 +692,10 @@ def verify_com6_log(
         errors.append(
             f"Wave-9 dwifi/ath12k console noise regression: dwifi_ath12k_lines={dwifi_ath12k_lines} > limit={max_ath12k_lines}"
         )
+    if max_net_lines > 0 and net_lines > max_net_lines:
+        errors.append(
+            f"Wave-10 net console noise regression: net_lines={net_lines} > limit={max_net_lines}"
+        )
     if dwifi_dma > DEFAULT_WARN_DMA_LOG_LINES:
         warnings.append(
             f"dwifi: dma: log lines elevated ({dwifi_dma} > {DEFAULT_WARN_DMA_LOG_LINES}; Wave-4 default is <=4)"
@@ -688,6 +712,7 @@ def verify_com6_log(
             "dwifi_lines": dwifi_lines,
             "dwifi_ath12k_lines": dwifi_ath12k_lines,
             "dwlan_lines": dwlan_lines,
+            "net_lines": net_lines,
             "dwifi_dma_lines": dwifi_dma,
             "benign_bhie_rddm_lines": benign_bhie_rddm,
             "rddm_crash_hits": rddm_hits,
@@ -695,6 +720,7 @@ def verify_com6_log(
             "max_apple80211_lines": max_apple80211_lines,
             "max_dwifi_lines": max_dwifi_lines,
             "max_ath12k_lines": max_ath12k_lines,
+            "max_net_lines": max_net_lines,
         },
         "rddm_samples": rddm_samples,
         "stuck_samples": stuck_samples,
@@ -1245,6 +1271,12 @@ def main() -> int:
         default=0,
         help="Optional Wave-9 max allowed dwifi/ath12k: lines in --com6-log (target <=30; 0 disables)",
     )
+    ap.add_argument(
+        "--max-net-lines",
+        type=int,
+        default=0,
+        help="Optional Wave-10 max allowed net: lines in --com6-log (target <=10; 0 disables)",
+    )
     args = ap.parse_args()
 
     if args.offline_fixture is not None:
@@ -1312,6 +1344,7 @@ def main() -> int:
             max_apple80211_lines=args.max_apple80211_lines,
             max_dwifi_lines=args.max_dwifi_lines,
             max_ath12k_lines=args.max_ath12k_lines,
+            max_net_lines=args.max_net_lines,
         )
         res["com6"] = com6_res
         res["errors"] = list(res["errors"]) + list(com6_res["errors"])

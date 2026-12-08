@@ -1565,10 +1565,18 @@ kern_return_t kernel_thread_start(thread_continue_t fn, void *param, thread_t *o
 }
 void RedwoodWLANStart(const char *iface, const uint8_t *addr) { (void)iface; (void)addr; }
 void redwood_sta_if_flags(bool up) { (void)up; }
-errno_t redwood_apple80211_ioctl(unsigned long cmd, void *data) { (void)cmd; (void)data; return EOPNOTSUPP; }
+static unsigned g_a80211_ioctl_calls = 0;
+errno_t redwood_apple80211_ioctl(unsigned long cmd, void *data) {
+	(void)cmd; (void)data;
+	g_a80211_ioctl_calls++;
+	return EOPNOTSUPP;
+}
+static int g_mock_wifi_verbose = 0;
 void redwood_virtio_net_init(void) {}
 
 #include "redwood_net.c"
+
+int hakios_dada_wifi_verbose(void) { return g_mock_wifi_verbose; }
 
 static bool dummy_tx(mbuf_t m, size_t len) { (void)m; (void)len; return true; }
 
@@ -1615,7 +1623,25 @@ int main(void) {
 	assert(g_ifnet_input_total_pkts == 70);
 	assert(g_mbuf_allocs == 70 && g_mbuf_frees == 70);
 
-	printf("[PASS] test_redwood_net_rx_batch_and_baudrate (866 Mbps, batch=5/64+linkdown, 0 leaks)\n");
+	/* 4. Wave-10: net_ioctl wifid noise gate (!verbose -> 0 lines; verbose=1 -> restored & capped at 80) */
+	stub_self_name = "wifid";
+	g_mock_wifi_verbose = 0;
+	for (int i = 0; i < 85; i++) {
+		assert(net_ioctl(&g_dummy_ifp_storage, 0xc02869c9UL, NULL) == EOPNOTSUPP);
+	}
+	assert(g_a80211_ioctl_calls == 85);
+	assert(net_ioctls_said == 0); /* 80 routine wifid ioctl prints eliminated under !verbose! */
+	g_mock_wifi_verbose = 1;
+	for (int i = 0; i < 85; i++) {
+		assert(net_ioctl(&g_dummy_ifp_storage, 0xc02869c9UL, NULL) == EOPNOTSUPP);
+	}
+	assert(g_a80211_ioctl_calls == 170);
+	assert(net_ioctls_said == 80); /* verbose=1 restores exactly 80 ioctl lines and stops! */
+	assert(redwood_net_should_log_periodic_stats(false, 100, 0, 0, 0) == false);
+	assert(redwood_net_should_log_periodic_stats(false, 100, 0, 1, 0) == true);
+	assert(redwood_net_should_log_periodic_stats(true,  100, 0, 0, 0) == true);
+
+	printf("[PASS] test_redwood_net_rx_batch_and_baudrate (866 Mbps, batch=5/64+linkdown, Wave-10 net_ioctl quiet gate, 0 leaks)\n");
 	return 0;
 }
 """

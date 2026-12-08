@@ -33,15 +33,18 @@
 #        diagnostics never emit "stuck:" lines or trip trail_keep().
 #      - dp.h + pci.c + nw_mac80211.c + nw_net.c: DP_RXDMA_BUF_RING_SIZE 512->1024, NAPI weight
 #        64->128, RXQ_MAX 512->1024, and alloc_skb() wired to hakios_dada_wifi_skb_dma_alloc().
-#   8. Wave-9 GTK/PTK rekey & STA low-mem DP tuning:
+#   8. Wave-9/10 GTK/PTK rekey & STA low-mem DP tuning:
 #      - nw_sta.c: dispatch RX_FLAG_8023 0x888E EAPOL frames from AP BSSID into handle_eapol(),
 #        encrypt post-PTK Group Key M2 / PTK rekey frames via IEEE80211_TX_CTL_HW_80211_ENCAP
 #        (preventing ath12k_wifi7_dp_tx HAL_ENCRYPT_TYPE_OPEN unencrypted fallback), disable/free
 #        previous key BEFORE SET_KEY in install_key() (0 leak + avoids mac.c mcast_keyidx=0 clobber),
 #        complete PTK rekey in NW_STA_UP timer_fn(), and guard nw_sta_eapol_status() on hs_stage==3.
-#      - dp.h + core.c: DP_RXDMA_MON_STATUS_RING_SIZE 1024->256 (-3.12 MiB idle monitor status SKBs)
-#        and upstream LOW_512_M DP ring/pool counts (tx_comp 16384, tx_desc 16384, rx_desc 6144;
-#        -2.05 MiB DMA, keeping QMI/WMI MEMORY_MODE_DEFAULT num_vdevs/max_client unchanged).
+#      - dp.h + core.c (Wave-10 header-shadowing fix): copy ALL ath12k-src/*.h + wifi7/*.h into
+#        $WORK so core.h's `#include "dp.h"` resolves to patched $WORK/gen/ath12k-src/dp.h instead
+#        of $ORIG; activate DP_RXDMA_BUF_RING_SIZE 512->1024 and trim DP_RXDMA_MON_STATUS_RING_SIZE
+#        1024->128 (-3.6 MiB idle monitor status SKBs, net -2.4 MiB vs shadowed 512/1024) alongside
+#        upstream LOW_512_M DP ring/pool counts (tx_comp 16384, tx_desc 16384, rx_desc 6144;
+#        keeping QMI/WMI MEMORY_MODE_DEFAULT num_vdevs/max_client unchanged).
 set -euo pipefail
 
 ORIG="${ATH12K_ORIG:-/root/hakios-nx789j/repo/base/xnu-deps/build/ath12k}"
@@ -66,7 +69,9 @@ cp -f "$ORIG/gen/src/nw_sta.c" "$WORK/gen/src/nw_sta.c"
 cp -f "$ORIG/gen/src/nw_mac80211.c" "$WORK/gen/src/nw_mac80211.c"
 cp -f "$W/src/nw_mhi.c" "$WORK/gen/src/nw_mhi.c"
 cp -f "$W/src/nw_net.c" "$WORK/gen/src/nw_net.c"
-cp -f "$ORIG/gen/ath12k-src/dp.h" "$WORK/gen/ath12k-src/dp.h"
+# Wave-10: copy all ath12k headers so `#include "dp.h"` in core.h resolves to $WORK, never shadowed by $ORIG!
+cp -f "$ORIG/gen/ath12k-src/"*.h "$WORK/gen/ath12k-src/"
+cp -f "$ORIG/gen/ath12k-src/wifi7/"*.h "$WORK/gen/ath12k-src/wifi7/"
 for f in pci.c reg.c wmi.c core.c mac.c dp_peer.c dp_rx.c wifi7/dp_rx.c; do
   cp -f "$ORIG/gen/ath12k-src/$f" "$WORK/gen/ath12k-src/$f"
 done
@@ -532,7 +537,7 @@ patch_file("gen/ath12k-src/dp.h", [
     ),
     (
         "#define DP_RXDMA_MON_STATUS_RING_SIZE\t1024",
-        "#define DP_RXDMA_MON_STATUS_RING_SIZE\t256",
+        "#define DP_RXDMA_MON_STATUS_RING_SIZE\t128",
     ),
 ])
 
@@ -954,6 +959,18 @@ for f in pci reg wmi core mac dp_peer dp_rx; do
   $CC $CFLAGS -c "$WORK/gen/ath12k-src/$f.c" -o "$WORK/obj/ath12k_$f.o" &
 done
 wait
+
+# Wave-10 anti-shadowing guard: prove dp_rx.c actually expanded patched $WORK/gen/ath12k-src/dp.h macros!
+$CC $CFLAGS -E -dM "$WORK/gen/ath12k-src/dp_rx.c" > "$WORK/out/dp_rx_macros.txt"
+grep -Eq '^#define DP_RXDMA_BUF_RING_SIZE[[:space:]]+1024$' "$WORK/out/dp_rx_macros.txt" || {
+  echo "build_ath12k_nx789j.sh: DP_RXDMA_BUF_RING_SIZE macro shadowed or wrong!" >&2
+  exit 1
+}
+grep -Eq '^#define DP_RXDMA_MON_STATUS_RING_SIZE[[:space:]]+128$' "$WORK/out/dp_rx_macros.txt" || {
+  echo "build_ath12k_nx789j.sh: DP_RXDMA_MON_STATUS_RING_SIZE macro shadowed or wrong!" >&2
+  exit 1
+}
+rm -f "$WORK/out/dp_rx_macros.txt"
 
 "$LD" -r -arch arm64e "$WORK/obj/"*.o -o "$WORK/out/all.o"
 

@@ -1371,9 +1371,12 @@ int main(void) {{
 
 def verify_static_build_script_clauses(sh_text: str, patches: dict[str, list[tuple[str, str]]]) -> None:
     assert "ATH12K_ORIG" in sh_text and "ATH12K_WORK" in sh_text and "ATH12K_LD" in sh_text
+    assert 'cp -f "$ORIG/gen/ath12k-src/"*.h "$WORK/gen/ath12k-src/"' in sh_text
+    assert 'cp -f "$ORIG/gen/ath12k-src/wifi7/"*.h "$WORK/gen/ath12k-src/wifi7/"' in sh_text
+    assert "DP_RXDMA_MON_STATUS_RING_SIZE[[:space:]]+128$" in sh_text
     assert any("if (peer_id >= ATH12K_DP_PEER_ID_INVALID)" in new for _, new in patches["gen/ath12k-src/dp_peer.c"])
     assert any("DP_RXDMA_BUF_RING_SIZE\t\t1024" in new for _, new in patches["gen/ath12k-src/dp.h"])
-    assert any("DP_RXDMA_MON_STATUS_RING_SIZE\t256" in new for _, new in patches["gen/ath12k-src/dp.h"])
+    assert any("DP_RXDMA_MON_STATUS_RING_SIZE\t128" in new for _, new in patches["gen/ath12k-src/dp.h"])
     assert any(".tx_comp_ring_size = 16384" in new and ".rx_desc_count = 6144" in new for _, new in patches["gen/ath12k-src/core.c"])
     assert any("netif_napi_add_weight(" in new and ", 128);" in new for _, new in patches["gen/ath12k-src/pci.c"])
     assert any("#define RXQ_MAX 1024" in new for _, new in patches["gen/src/nw_mac80211.c"])
@@ -1382,7 +1385,7 @@ def verify_static_build_script_clauses(sh_text: str, patches: dict[str, list[tup
     assert any("IEEE80211_TX_CTL_HW_80211_ENCAP; info->control.hw_key = C.ptk_key;" in new for _, new in patches["gen/src/nw_sta.c"])
     assert any("wifi: group key updated (idx=%d)" in new for _, new in patches["gen/src/nw_sta.c"])
     assert any("handle_eapol(skb->data + 14, skb->len - 14);" in new for _, new in patches["gen/src/nw_sta.c"])
-    print("[PASS] test_wifi_v16_build_script_clauses (12/12 v16+Wave-9 patch assertions)")
+    print("[PASS] test_wifi_v16_build_script_clauses (15/15 v16+Wave-9/10 patch & anti-shadowing assertions)")
 
 
 def main() -> int:

@@ -57,6 +57,7 @@ REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).reso
 WIFI_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wifi.c"
 WLAN_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wlan.c"
 APPLE80211_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_apple80211.c"
+REDWOOD_NET_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_net.c"
 STA_H = REPO / "patches/xnu-12377/added/bsd/sys/redwood_sta.h"
 PROBE_C = REPO / "userland/nx789j_wifi_probe.c"
 TELEM_PY = REPO / "scripts/kernel/test_wifi_telemetry_verify.py"
@@ -94,7 +95,7 @@ def discover_compilers() -> list[tuple[str, str]]:
 
 def gate1_static() -> None:
     forbidden = b"anni" + b"bale"
-    for p in (WIFI_C, WLAN_C, APPLE80211_C, PROBE_C, TELEM_PY, V16_PY, SELF_PY):
+    for p in (WIFI_C, WLAN_C, APPLE80211_C, REDWOOD_NET_C, PROBE_C, TELEM_PY, V16_PY, SELF_PY):
         assert p.is_file(), f"missing {p}"
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
@@ -103,10 +104,12 @@ def gate1_static() -> None:
     wifi_s = WIFI_C.read_text(encoding="utf-8")
     wlan_s = WLAN_C.read_text(encoding="utf-8")
     a8_s = APPLE80211_C.read_text(encoding="utf-8")
+    net_s = REDWOOD_NET_C.read_text(encoding="utf-8")
 
     assert "ml_io_unmap" not in wifi_s, "forbidden ml_io_unmap found in hakios_dada_wifi.c"
     assert "ml_io_unmap" not in wlan_s, "forbidden ml_io_unmap found in hakios_dada_wlan.c"
     assert "ml_io_unmap" not in a8_s, "forbidden ml_io_unmap found in redwood_apple80211.c"
+    assert "ml_io_unmap" not in net_s, "forbidden ml_io_unmap found in redwood_net.c"
 
     # Zero float/double in Wave-1 & Wave-2 pure helpers
     wifi_w1 = strip_c_comments(
@@ -214,6 +217,13 @@ def gate1_static() -> None:
             "/* ---- End pure Wave-7 Apple80211 connection epoch helper",
         )
     )
+    net_w10 = strip_c_comments(
+        between(
+            net_s,
+            "/* ---- Pure redwood_net console noise filter",
+            "/* ---- End redwood_net console noise filter",
+        )
+    )
     for name, blk in (
         ("wifi_w1", wifi_w1),
         ("wifi_w2", wifi_w2),
@@ -230,6 +240,7 @@ def gate1_static() -> None:
         ("a8_w5", a8_w5),
         ("a8_w6", a8_w6),
         ("a8_w7", a8_w7),
+        ("net_w10", net_w10),
     ):
         assert "float" not in blk and "double" not in blk, f"FP token in {name}"
         assert "__uint128_t" not in blk and "__int128" not in blk, f"128-bit div risk in {name}"
@@ -238,8 +249,10 @@ def gate1_static() -> None:
     wifi_code = strip_c_comments(wifi_s)
     wlan_code = strip_c_comments(wlan_s)
     a8_code = strip_c_comments(a8_s)
+    net_code = strip_c_comments(net_s)
     assert wlan_code.count("spmi_write") == 0
     assert a8_code.count("spmi_write") == 0
+    assert net_code.count("spmi_write") == 0
     assert wifi_code.count("spmi_write8(") == 17, (
         f"unexpected spmi_write8 count in hakios_dada_wifi.c: {wifi_code.count('spmi_write8(')}"
     )
@@ -418,6 +431,11 @@ def build_wifi_heap_pcie_harness(wifi_s: str, wlan_s: str, a8_s: str) -> str:
         "/* ---- Pure Wave-1 scan-coalesce & DHCP/RA/handshake guard",
         "/* ---- End pure Wave-1 scan-coalesce & DHCP/RA/handshake guard",
     )
+    net_w10_block = between(
+        REDWOOD_NET_C.read_text(encoding="utf-8"),
+        "/* ---- Pure redwood_net console noise filter",
+        "/* ---- End redwood_net console noise filter",
+    )
     return f"""
 #include <assert.h>
 #include <errno.h>
@@ -478,6 +496,7 @@ enum {{ NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_
 {wlan_unjoined_block}
 {wlan_touch_block}
 {wlan_sc_block}
+{net_w10_block}
 
 static uint64_t rng = 0xd1b54a32d192ed03ULL;
 static uint64_t next_u64(void) {{
@@ -677,6 +696,44 @@ static void test_hp_boundaries_and_fuzz(void) {{
 	hp_free(e0); hp_free(e2); hp_free(e3);
 	assert(hp.live == 0 && hp.bad_frees == bf_2k5 + 1u && hp.fails == 0);
 
+	/* Wave-10: compact 2 KiB SKB slab (HP_CLASS_SKB2K: 1984 B block, 2048 B exact half-page stride -> 2/page 100% pack),
+	 * 1985..2048 B fallback to c=11, non-SKB hp_alloc(1800) pow2 preservation, double-free guard & proactive sub-64K gap reclaim! */
+	memset(&hp, 0, sizeof(hp));
+	memset(bigmap, 0, arena_sz >> 12);
+	hp.base_va = (vm_offset_t)arena;
+	hp.base_pa = 0x80004000ULL; /* non-64K aligned -> creates 60 KiB alignment gap before first 64K large extent! */
+	hp.size = arena_sz;
+	hp.big = bigmap;
+	assert(!hp_is_skb2k_bytes(1024ULL) && hp_is_skb2k_bytes(1025ULL) && hp_is_skb2k_bytes(1888ULL));
+	assert(hp_is_skb2k_bytes(HP_SKB2K_BLOCK) && !hp_is_skb2k_bytes(HP_SKB2K_BLOCK + 1ULL));
+	void *p_gap_anchor = hp_alloc(180288, &pa); /* 184 KiB extent: leaves trapped 12 KiB sub-64K gap before next 64K extent! */
+	void *p512 = hp_alloc(524288, &pa);
+	void *p512_b = hp_alloc(524288, &pa);
+	assert(p_gap_anchor != NULL && p512 != NULL && p512_b != NULL && (pa & 0xffffULL) == 0 && hp.free_ext_bytes >= 4096ULL);
+	hp_free(p512); /* trapped 512 KiB large extent MUST NOT be fragmented by proactive <=2 KiB gap reclaim! */
+	uint64_t peak_before_small = hp.peak;
+	void *sm_gap = hp_alloc(256, &pa); /* reclaims from the trapped sub-64K gap, NOT from 512 KiB p512 and NOT bumping hp.peak! */
+	assert(sm_gap != NULL && hp.peak == peak_before_small);
+	void *p512_reuse = hp_alloc(524288, &pa); /* proves 512 KiB p512 extent stayed 100% intact for fbc[0]! */
+	assert(p512_reuse == p512 && hp.peak == peak_before_small);
+	void *s2k_compact[8];
+	for (int i = 0; i < 8; i++) {{
+		s2k_compact[i] = hakios_dada_wifi_skb_dma_alloc(1776, 16, &pa); /* 1856 B -> HP_CLASS_SKB2K (2 per 4K page!) */
+		assert(s2k_compact[i] != NULL && (pa & 63ULL) == 0);
+	}}
+	assert(hp.peak == peak_before_small); /* 8 x 2048 B = 16 KiB came 100% from 48 KiB + 12 KiB alignment gaps! */
+	hp_free(s2k_compact[0]);
+	uint32_t bf_2k = hp.bad_frees;
+	hp_free(s2k_compact[0]); /* immediate double-free on HP_CLASS_SKB2K MUST be caught! */
+	assert(hp.bad_frees == bf_2k + 1u);
+	s2k_compact[0] = hakios_dada_wifi_skb_dma_alloc(1776, 16, &pa);
+	assert(s2k_compact[0] != NULL);
+	void *s2k_upper = hakios_dada_wifi_skb_dma_alloc(1940, 16, &pa); /* 2020 B > 1984 B -> clean c=11 (2048 B) fallback */
+	assert(s2k_upper != NULL && (pa & 63ULL) == 0);
+	for (int i = 0; i < 8; i++) hp_free(s2k_compact[i]);
+	hp_free(s2k_upper); hp_free(sm_gap); hp_free(p512_reuse); hp_free(p512_b); hp_free(p_gap_anchor);
+	assert(hp.live == 0 && hp.bad_frees == bf_2k + 1u && hp.fails == 0);
+
 	free(bigmap);
 	free(arena);
 }}
@@ -771,6 +828,77 @@ static void test_wave4_v58_wave17b_dma_replay(void) {{
 	hp_free(sink);
 	assert(hp.live == 0 && hp.bad_frees == 0 && hp.fails == 0);
 	printf("REPLAY_DMA peak=%uKiB (live-fbc vs 46567KiB w21 / 63785KiB w17b) reclaimed=%uKiB\\n", peak_kib, recl_kib);
+
+	free(bigmap);
+	free(arena);
+}}
+
+static void test_wave10_v58_wave24_dma_replay(void) {{
+	/* Exact Wave-10 real-silicon replay (v58-wave24 base_pa=0xb9a88000, unshadowed dp.h:
+	 * DP_RXDMA_BUF_RING_SIZE=1024 active data RX SKBs + DP_RXDMA_MON_STATUS_RING_SIZE=128 (256 mon SKBs)
+	 * + Wave-9 LOW_512_M DP rings + Wave-10 HP_CLASS_SKB2K + proactive sub-64K gap reclaim):
+	 * MUST achieve peak_kib < 39500 KiB (vs 41645 KiB v58-wave24 shadowed / 46567 KiB w21 / 63785 KiB w17b)! */
+	const size_t arena_sz = 64u << 20;
+	uint8_t *arena = NULL;
+	assert(posix_memalign((void **)&arena, 16384, arena_sz) == 0);
+	uint8_t *bigmap = calloc(arena_sz >> 12, 1);
+	assert(bigmap != NULL);
+
+	memset(&hp, 0, sizeof(hp));
+	hp.base_va = (vm_offset_t)arena;
+	hp.base_pa = 0xb9a88000ULL;
+	hp.size = arena_sz;
+	hp.big = bigmap;
+
+	uint64_t pa = 0;
+	void *sink = hp_alloc(4096, &pa); assert(sink != NULL);
+	void *rddm[15];
+	for (int i = 0; i < 15; i++) {{ rddm[i] = hp_alloc(524288, &pa); assert(rddm[i] != NULL); }}
+	void *probe = hp_alloc(524288, &pa); assert(probe != NULL);
+	hp_free(probe);
+	void *fbc[14];
+	for (int i = 0; i < 14; i++) {{
+		fbc[i] = hp_alloc((i < 13) ? 524288ULL : 180288ULL, &pa);
+		assert(fbc[i] != NULL);
+	}}
+	void *qmi0 = hp_alloc(7405568, &pa); assert(qmi0 != NULL);
+	void *qmi1 = hp_alloc(4145152, &pa); assert(qmi1 != NULL);
+	void *qmi2 = hp_alloc(4096, &pa);    assert(qmi2 != NULL);
+	/* Wave-9 LOW_512_M DP SRNGs (3x 16384 tx_comp = 512 KiB each vs 1 MiB, plus REO/WBM/TCL) */
+	static const uint64_t srng_w10[] = {{ 290816, 262151, 1572864, 1572864, 524288 }};
+	void *srngs[5], *tinys[5];
+	for (int i = 0; i < 5; i++) {{
+		tinys[i] = hp_alloc(4096, &pa); assert(tinys[i] != NULL);
+		srngs[i] = hp_alloc(srng_w10[i], &pa); assert(srngs[i] != NULL);
+	}}
+	/* Active data RX ring (1024 x 2208 B -> HP_CLASS_SKB2K5) + Monitor status (2x128 = 256 x 1776 B -> HP_CLASS_SKB2K)
+	 * + CE/MHI/WMI small allocs (~600 x 1536 B SKBs + 128 x 256 B rings) */
+	void **rx_skbs = calloc(1024, sizeof(void *));
+	void **mon_skbs = calloc(256, sizeof(void *));
+	void **ce_skbs = calloc(600, sizeof(void *));
+	void **sm_rings = calloc(128, sizeof(void *));
+	assert(rx_skbs && mon_skbs && ce_skbs && sm_rings);
+	for (int i = 0; i < 128; i++) {{ sm_rings[i] = hp_alloc(256, &pa); assert(sm_rings[i] != NULL); }}
+	for (int i = 0; i < 600; i++) {{ ce_skbs[i] = hakios_dada_wifi_skb_dma_alloc(1536, 16, &pa); assert(ce_skbs[i] != NULL); }}
+	for (int i = 0; i < 1024; i++) {{ rx_skbs[i] = hakios_dada_wifi_skb_dma_alloc(2208, 16, &pa); assert(rx_skbs[i] != NULL); }}
+	for (int i = 0; i < 256; i++) {{ mon_skbs[i] = hakios_dada_wifi_skb_dma_alloc(1776, 16, &pa); assert(mon_skbs[i] != NULL); }}
+
+	uint32_t peak_kib = (uint32_t)(hp.peak >> 10);
+	uint32_t recl_kib = (uint32_t)(hp.reclaimed_bytes >> 10);
+	assert(hp.fails == 0 && hp.bad_frees == 0);
+	assert(peak_kib < 39500u); /* Wave-10 hard target: < 39,500 KiB with 1024-entry active RX ring! */
+	for (int i = 0; i < 256; i++) hp_free(mon_skbs[i]);
+	for (int i = 0; i < 1024; i++) hp_free(rx_skbs[i]);
+	for (int i = 0; i < 600; i++) hp_free(ce_skbs[i]);
+	for (int i = 0; i < 128; i++) hp_free(sm_rings[i]);
+	free(mon_skbs); free(rx_skbs); free(ce_skbs); free(sm_rings);
+	for (int i = 0; i < 5; i++) {{ hp_free(srngs[i]); hp_free(tinys[i]); }}
+	hp_free(qmi0); hp_free(qmi1); hp_free(qmi2);
+	for (int i = 0; i < 14; i++) hp_free(fbc[i]);
+	for (int i = 0; i < 15; i++) hp_free(rddm[i]);
+	hp_free(sink);
+	assert(hp.live == 0 && hp.bad_frees == 0 && hp.fails == 0);
+	printf("REPLAY_W10_DMA peak=%uKiB (<39500KiB target; RXDMA=1024 MON=128 SKB2K) reclaimed=%uKiB\\n", peak_kib, recl_kib);
 
 	free(bigmap);
 	free(arena);
@@ -1147,6 +1275,22 @@ static void test_pcie_dma_burst_helpers(void) {{
 	assert(wifi_log_is_chatter("wifi: group key updated (idx=2)", false) == false);
 	assert(wifi_log_is_chatter("wifi: pairwise key updated", false) == false);
 	assert(wifi_log_is_chatter("wifi: access point ended the connection: reason 16", false) == false);
+	/* Wave-10: leading-newline multi-line regulatory header echoes ("\\nCountry US, CFG Regdomain ...") suppressed under !verbose */
+	assert(wifi_log_is_chatter("\\nCountry US, CFG Regdomain FCC FW Regdomain 1, num_reg_rules 7", false) == true);
+	assert(wifi_log_is_chatter("\\nCountry US, CFG Regdomain FCC FW Regdomain 1, num_reg_rules 7", true)  == false);
+
+	/* 5h. Wave-10 redwood_net console noise gate (80x wifid ioctl & minute stats suppressed under !verbose, restored on drops/verbose) */
+	assert(redwood_net_should_log_ioctl(true,  false, 0u)  == false);
+	assert(redwood_net_should_log_ioctl(true,  false, 79u) == false);
+	assert(redwood_net_should_log_ioctl(true,  true,  0u)  == true);
+	assert(redwood_net_should_log_ioctl(true,  true,  79u) == true);
+	assert(redwood_net_should_log_ioctl(true,  true,  80u) == false);
+	assert(redwood_net_should_log_ioctl(false, true,  0u)  == false);
+	assert(redwood_net_should_log_periodic_stats(false, 500ULL, 500ULL, 0ULL, 0ULL) == false);
+	assert(redwood_net_should_log_periodic_stats(false, 600ULL, 500ULL, 0ULL, 0ULL) == false);
+	assert(redwood_net_should_log_periodic_stats(false, 601ULL, 500ULL, 1ULL, 0ULL) == true);
+	assert(redwood_net_should_log_periodic_stats(true,  600ULL, 500ULL, 0ULL, 0ULL) == true);
+	assert(redwood_net_should_log_periodic_stats(true,  500ULL, 500ULL, 0ULL, 0ULL) == false);
 
 	/* 6. 20,000-iter randomized fuzz over L1SS + cfg + DMA + Wave-2/3/5/6/7/8 cadence & stage helpers */
 	for (int i = 0; i < 20000; i++) {{
@@ -1238,9 +1382,10 @@ static void test_pcie_dma_burst_helpers(void) {{
 int main(void) {{
 	test_hp_boundaries_and_fuzz();
 	test_wave4_v58_wave17b_dma_replay();
+	test_wave10_v58_wave24_dma_replay();
 	test_wave4_apple80211_console_filter();
 	test_pcie_dma_burst_helpers();
-	printf("PASS wifi_heap_pcie_hardening (10k DMA fuzz + tight-arena SKB2K5 reclaim + v58-w21 live-fbc replay + apple80211/6GHz/LQM/epoch + 20k PCIe/Wave2-8 fuzz)\\n");
+	printf("PASS wifi_heap_pcie_hardening (10k DMA fuzz + SKB2K/SKB2K5 gap reclaim + w21/w24(<39.5M) replay + redwood_net/apple80211 + 20k PCIe/Wave2-10 fuzz)\\n");
 	return 0;
 }}
 """
@@ -2564,6 +2709,9 @@ def main() -> int:
         c6_ok.write_text(
             "dwifi/ath12k: BHIe programming for RDDM\n"
             "dwifi: dma: 7405568 bytes at 0xb9f00000 (0x0)\n"
+            "net: en0 attached on ath12k (a radio), link down\n"
+            "net: en0 IFF_UP 0 -> 1\n"
+            "net: the link (ath12k) is up\n"
             "apple80211: wifid sets 10 (SCAN_REQ), value 0, 5528 bytes: answered\n"
             "apple80211: wifid sets 20 (ASSOCIATE), value 0, 908 bytes: answered\n"
             + "".join(f"apple80211: in this run: get {i} (?) 1 times, answered 1 times\n" for i in range(63)),
@@ -2572,6 +2720,7 @@ def main() -> int:
         )
         c6_spam.write_text(
             "dwifi/ath12k: BHIe programming for RDDM\n"
+            + "".join("net: en0 is asked 0xc02869c9 by wifid\n" for _ in range(80))
             + "".join("dwifi: rails: ldof3 voted 1800 mV (mode 7)\n" for _ in range(72))
             + "".join("apple80211: wifid gets 19 (POWER), value 0, 24 bytes: answered\n" for _ in range(80)),
             encoding="utf-8",
@@ -2584,16 +2733,25 @@ def main() -> int:
             encoding="utf-8",
             newline="\n",
         )
+        c6_net_spam = Path(c6d) / "net_spam.log"
+        c6_net_spam.write_text(
+            "dwifi/ath12k: BHIe programming for RDDM\n"
+            + "".join("net: en0 is asked 0xc02869c9 by wifid\n" for _ in range(80)),
+            encoding="utf-8",
+            newline="\n",
+        )
         c6_rddm.write_text(
             "dwifi/ath12k: BHIe programming for RDDM\n"
             "dwifi/ath12k: MHI_CB_EE_RDDM\n",
             encoding="utf-8",
             newline="\n",
         )
-        run_checked([sys.executable, str(TELEM_PY), "--com6-log", str(c6_ok), "--max-dwifi-lines", "35"])
+        run_checked([sys.executable, str(TELEM_PY), "--com6-log", str(c6_ok), "--max-dwifi-lines", "35", "--max-net-lines", "10"])
         assert subprocess.run([sys.executable, str(TELEM_PY), "--com6-log", str(c6_spam)],
                               capture_output=True, text=True, check=False).returncode == 1
         assert subprocess.run([sys.executable, str(TELEM_PY), "--com6-log", str(c6_dwifi_spam), "--max-dwifi-lines", "35"],
+                              capture_output=True, text=True, check=False).returncode == 1
+        assert subprocess.run([sys.executable, str(TELEM_PY), "--com6-log", str(c6_net_spam), "--max-net-lines", "10"],
                               capture_output=True, text=True, check=False).returncode == 1
         assert subprocess.run([sys.executable, str(TELEM_PY), "--com6-log", str(c6_rddm)],
                               capture_output=True, text=True, check=False).returncode == 1
@@ -2683,9 +2841,9 @@ def main() -> int:
             "--com7", "COM7", "--hot-py", str(mock_hot),
             "--require-associated", "--require-wave5", "--require-wave6", "--require-wave7",
         ])
-    print(f"[6/6] PASS test_wifi_telemetry_verify.py (18+4+9 offline fixtures + Wave-4..8 peak/COM6/dwifi/compare/COM7-sysctl gates + {len(captured_telem)}x C->Python E2E)")
+    print(f"[6/6] PASS test_wifi_telemetry_verify.py (19+4+9 offline fixtures + Wave-4..10 peak/COM6/dwifi/net/compare/COM7-sysctl gates + {len(captured_telem)}x C->Python E2E)")
 
-    print(f"=== ALL WAVE-1..9 WCN7860 HARDENING SUITES PASSED ({len(compilers)} compilers x ASan+UBSan+TSan + E2E) ===")
+    print(f"=== ALL WAVE-1..10 WCN7860 HARDENING SUITES PASSED ({len(compilers)} compilers x ASan+UBSan+TSan + E2E) ===")
     return 0
 
 

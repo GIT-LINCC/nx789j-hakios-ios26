@@ -34,6 +34,36 @@
 #include <sys/systm.h>
 
 extern void RedwoodWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/RedwoodWLAN.cpp */
+extern int hakios_dada_wifi_verbose(void) __attribute__((weak));              /* bsd/dev/hakios_dada_wifi.c */
+
+static inline bool
+net_wifi_verbose(void)
+{
+	int (*fn)(void) = &hakios_dada_wifi_verbose;
+
+	return fn != NULL && fn() != 0;
+}
+
+/* ---- Pure redwood_net console noise filter (host-testable) ---- */
+static inline bool
+redwood_net_should_log_ioctl(bool wireless, bool verbose, unsigned cur_said)
+{
+	return wireless && verbose && cur_said < 80u;
+}
+
+static inline bool
+redwood_net_should_log_periodic_stats(bool verbose, uint64_t total, uint64_t said,
+    uint64_t dropped, uint64_t dropped_said)
+{
+	if (total == said) {
+		return false;
+	}
+	if (verbose) {
+		return true;
+	}
+	return dropped > dropped_said;
+}
+/* ---- End redwood_net console noise filter ---- */
 
 static LCK_GRP_DECLARE(net_lck_grp, "redwood-net");
 static LCK_MTX_DECLARE(net_tx_lock, &net_lck_grp);
@@ -285,14 +315,17 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 	user_addr_t list;
 	errno_t error = 0;
 
-	if (net_link->wireless && net_ioctls_said < 80) {
+	if (redwood_net_should_log_ioctl(net_link->wireless, net_wifi_verbose(),
+	    __atomic_load_n(&net_ioctls_said, __ATOMIC_RELAXED))) {
 		char who[32] = "?";
 
 		/* (while iOS's Wi-Fi side is being got to talk to this: who asks the interface what) */
 		proc_selfname(who, sizeof(who));
 		if (strcmp(who, "configd") != 0) {
-			net_ioctls_said++;
-			printf("net: en0 is asked %#lx by %s\n", command, who);
+			unsigned prev = __atomic_fetch_add(&net_ioctls_said, 1u, __ATOMIC_RELAXED);
+			if (prev < 80u) {
+				printf("net: en0 is asked %#lx by %s\n", command, who);
+			}
 		}
 	}
 	switch (command) {
@@ -384,29 +417,39 @@ redwood_net_link_state(bool up)
 static void
 net_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	uint64_t said = 0, total;
+	uint64_t said = 0, dropped_said = 0, total, dropped;
 	unsigned quiet = 0;
 
 	for (unsigned tick = 1;; tick++) {
 		if (net_link->poll == NULL) {
 			delay_for_interval(10000, NSEC_PER_MSEC);
-			total = net_count.sent + net_count.received + net_count.dropped_out + net_count.dropped_in;
+			dropped = net_count.dropped_out + net_count.dropped_in;
+			total = net_count.sent + net_count.received + dropped;
 			if (tick % 6 == 0 && total != said) {
-				said = total;
-				printf("net: so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
-				    net_count.sent, net_count.sent_bytes, net_count.received, net_count.received_bytes,
-				    net_count.dropped_out, net_count.dropped_in);
+				if (redwood_net_should_log_periodic_stats(net_wifi_verbose(),
+				    total, said, dropped, dropped_said)) {
+					said = total;
+					dropped_said = dropped;
+					printf("net: so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
+					    net_count.sent, net_count.sent_bytes, net_count.received, net_count.received_bytes,
+					    net_count.dropped_out, net_count.dropped_in);
+				}
 			}
 			continue;
 		}
 		quiet = net_link->poll() ? 0 : quiet + 1;
-		/* about once a minute, if anything has moved since */
-		total = net_count.sent + net_count.received + net_count.dropped_out + net_count.dropped_in;
+		/* about once a minute, if drops increased or verbose is enabled */
+		dropped = net_count.dropped_out + net_count.dropped_in;
+		total = net_count.sent + net_count.received + dropped;
 		if (tick % 8192 == 0 && total != said) {
-			said = total;
-			printf("net: so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
-			    net_count.sent, net_count.sent_bytes, net_count.received, net_count.received_bytes,
-			    net_count.dropped_out, net_count.dropped_in);
+			if (redwood_net_should_log_periodic_stats(net_wifi_verbose(),
+			    total, said, dropped, dropped_said)) {
+				said = total;
+				dropped_said = dropped;
+				printf("net: so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
+				    net_count.sent, net_count.sent_bytes, net_count.received, net_count.received_bytes,
+				    net_count.dropped_out, net_count.dropped_in);
+			}
 		}
 		delay_for_interval(quiet < 100 ? 2 : 10, NSEC_PER_MSEC);
 	}

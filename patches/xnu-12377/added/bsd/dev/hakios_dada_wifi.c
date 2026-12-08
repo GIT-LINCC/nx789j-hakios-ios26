@@ -2977,6 +2977,17 @@ static struct {
 #define HP_SKB2K5_BLOCK   2496ULL
 #define HP_SKB2K5_STRIDE  2560ULL
 #define HP_SKB2K5_CHUNK   20480ULL
+/* Wave-10 compact 2 KiB SKB DMA slab (1984 B usable + 64 B header/align = 2048 B exact half-page stride;
+ * 2 x 2048 B = 4096 B = 1 x 4 KiB page with 0 B waste for 1500 B MTU TX & 1776 B mon-status SKBs!). */
+#define HP_CLASS_SKB2K    18u
+#define HP_SKB2K_BLOCK    1984ULL
+#define HP_SKB2K_STRIDE   2048ULL
+
+static inline bool
+hp_is_skb2k_bytes(uint64_t n)
+{
+	return n > 1024ULL && n <= HP_SKB2K_BLOCK;
+}
 
 static inline bool
 hp_is_skb2k5_bytes(uint64_t n)
@@ -3177,7 +3188,7 @@ hp_alloc_large(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 }
 
 static bool
-hp_carve_from_free_ext(unsigned c, uint64_t block, uint64_t *off_out)
+hp_carve_from_free_ext_bounded(unsigned c, uint64_t block, uint32_t max_ext_bytes, uint64_t *off_out)
 {
 	int best = -1;
 	uint32_t best_len = 0xffffffffu;
@@ -3191,7 +3202,7 @@ hp_carve_from_free_ext(unsigned c, uint64_t block, uint64_t *off_out)
 		uint64_t e_len = (uint64_t)hp.free_ext[i].bytes;
 		uint64_t start_pa, end_pa, al_pa;
 
-		if (e_len < block) {
+		if (e_len < block || (max_ext_bytes != 0u && hp.free_ext[i].bytes >= max_ext_bytes)) {
 			continue;
 		}
 		start_pa = hp.base_pa + e_off;
@@ -3235,13 +3246,21 @@ hp_carve_from_free_ext(unsigned c, uint64_t block, uint64_t *off_out)
 }
 
 static bool
-hp_reclaim_small_from_free_ext(unsigned c, uint64_t block, uint64_t *off_out)
+hp_carve_from_free_ext(unsigned c, uint64_t block, uint64_t *off_out)
+{
+	return hp_carve_from_free_ext_bounded(c, block, 0u, off_out);
+}
+
+static bool
+hp_reclaim_small_from_free_ext(unsigned c, uint64_t block, bool gaps_only, uint64_t *off_out)
 {
 	uint64_t pg_off = 0ULL;
 	uint64_t stride, cur;
 	bool first = true;
+	uint32_t cap = gaps_only ? (uint32_t)HP_LARGE_THRESH : 0u;
 
-	if (c >= 12u || block < 64ULL || block > 2048ULL || !hp_carve_from_free_ext(12u, 4096ULL, &pg_off)) {
+	if (c >= 12u || block < 64ULL || block > 2048ULL ||
+	    !hp_carve_from_free_ext_bounded(12u, 4096ULL, cap, &pg_off)) {
 		return false;
 	}
 	/* Convert carved 4 KiB page to small-slab storage: clear big[] tag and slice 64 B-aligned blocks with 8 B hdrs. */
@@ -3258,6 +3277,30 @@ hp_reclaim_small_from_free_ext(unsigned c, uint64_t block, uint64_t *off_out)
 		}
 	}
 	return !first;
+}
+
+static bool
+hp_reclaim_skb2k_from_free_ext(uint64_t *off_out)
+{
+	uint64_t pg_off = 0ULL;
+	uint64_t blk = HP_SKB2K_BLOCK;
+
+	/* Exact 4 KiB page -> 2 x 2048 B slots (100% packing efficiency, 0 B waste). */
+	if (!hp_carve_from_free_ext(12u, 4096ULL, &pg_off)) {
+		return false;
+	}
+	hp.big[pg_off >> 12] = 0u;
+	for (uint32_t k = 0u; k < 2u; k++) {
+		uint64_t cur = pg_off + 64ULL + (uint64_t)k * HP_SKB2K_STRIDE;
+		memcpy((void *)(hp.base_va + cur - 8ULL), &blk, 8);
+		if (k == 0u) {
+			*off_out = cur;
+		} else {
+			memcpy((void *)(hp.base_va + cur), &hp.free_off[HP_CLASS_SKB2K], 4);
+			hp.free_off[HP_CLASS_SKB2K] = (uint32_t)cur + 1u;
+		}
+	}
+	return true;
 }
 
 static bool
@@ -3326,7 +3369,7 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out, bool allow_skb2k
 {
 	unsigned c;
 	uint64_t block, off = 0ULL;
-	bool is_skb2k5;
+	bool is_skb2k5, is_skb2k, is_compact_skb;
 
 	if (hp.base_va == 0 || hp.size == 0 || bytes > (1ull << 31) || bytes > hp.size) {
 		__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
@@ -3336,9 +3379,14 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out, bool allow_skb2k
 		return hp_alloc_large(bytes, pa, block_out);
 	}
 	is_skb2k5 = allow_skb2k5 && hp_is_skb2k5_bytes(bytes);
+	is_skb2k = allow_skb2k5 && !is_skb2k5 && hp_is_skb2k_bytes(bytes);
+	is_compact_skb = is_skb2k5 || is_skb2k;
 	if (is_skb2k5) {
 		c = HP_CLASS_SKB2K5;
 		block = HP_SKB2K5_BLOCK;
+	} else if (is_skb2k) {
+		c = HP_CLASS_SKB2K;
+		block = HP_SKB2K_BLOCK;
 	} else {
 		c = hp_class(bytes);
 		block = 1ull << c;
@@ -3360,19 +3408,23 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out, bool allow_skb2k
 			from_free = true;
 		}
 	}
-	/* Wave-4/5/8: lazily carve compact 2.5 KiB SKBs or 4..64 KiB slabs from freed large extents / gaps. */
+	/* Wave-4/5/8/10: lazily carve compact 2/2.5 KiB SKBs, 4..64 KiB slabs, or <=2 KiB sub-64K gaps before growing hp.used. */
 	if (!from_free && is_skb2k5 && hp_reclaim_skb2k5_from_free_ext(&off)) {
 		from_free = true;
-	} else if (!from_free && !is_skb2k5 && c >= 12u && c <= 16u && hp_carve_from_free_ext(c, block, &off)) {
+	} else if (!from_free && is_skb2k && hp_reclaim_skb2k_from_free_ext(&off)) {
+		from_free = true;
+	} else if (!from_free && !is_compact_skb && c >= 12u && c <= 16u && hp_carve_from_free_ext(c, block, &off)) {
+		from_free = true;
+	} else if (!from_free && !is_compact_skb && c < 12u && hp_reclaim_small_from_free_ext(c, block, true, &off)) {
 		from_free = true;
 	}
 	if (!from_free) {
 		/* aligned as Linux's dma_alloc_coherent is (pages of the block's own order): a block of 4..64 KB to its
-		 * own size, a smaller one (incl. 2.5 KiB SKB slabs) to 64 bytes. MHI hands the chip these addresses as
+		 * own size, a smaller one (incl. 2/2.5 KiB SKB slabs) to 64 bytes. MHI hands the chip these addresses as
 		 * they are -- the firmware's segments, the BHIe vector table, the rings -- and with 8-byte alignment
 		 * (the length used to sit right before a 64-byte boundary) the chip's first DMA after BHI took the whole
 		 * phone down (runs wifi7..9). */
-		bool is_page_pow2 = !is_skb2k5 && block >= 4096ULL;
+		bool is_page_pow2 = !is_compact_skb && block >= 4096ULL;
 		uint64_t align = is_page_pow2 ? block : 64ULL;
 		uint64_t head = is_page_pow2 ? 0ULL : 8ULL;
 		uint64_t prev_used = hp.used;
@@ -3390,8 +3442,8 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out, bool allow_skb2k
 		pa_off = (raw_pa + align - 1) & ~(align - 1);   /* aligned in BUS addresses */
 		off = pa_off - hp.base_pa;
 		if (off > hp.size || block > hp.size - off || (is_page_pow2 && hp.big == NULL)) {
-			/* Wave-5 OOM-avoidance fallback: slice a freed extent page for <=2 KiB TX/RX burst slabs. */
-			if (!is_skb2k5 && c < 12u && hp_reclaim_small_from_free_ext(c, block, &off)) {
+			/* Wave-5 OOM-avoidance fallback: slice any freed extent page for <=2 KiB TX/RX burst slabs. */
+			if (!is_compact_skb && c < 12u && hp_reclaim_small_from_free_ext(c, block, false, &off)) {
 				from_free = true;
 			} else {
 				__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
@@ -3555,12 +3607,18 @@ hp_free(void *p)
 		}
 		memcpy(&block, (void *)(hp.base_va + off - 8), 8);
 		bool valid_small = (block >= 64u && block <= 2048u && (block & (block - 1u)) == 0) ||
-		    block == HP_SKB2K5_BLOCK;
+		    block == HP_SKB2K_BLOCK || block == HP_SKB2K5_BLOCK;
 		if (!valid_small || block > hp.size - off) {
 			__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
 			return;
 		}
-		c = (block == HP_SKB2K5_BLOCK) ? HP_CLASS_SKB2K5 : hp_class(block);
+		if (block == HP_SKB2K5_BLOCK) {
+			c = HP_CLASS_SKB2K5;
+		} else if (block == HP_SKB2K_BLOCK) {
+			c = HP_CLASS_SKB2K;
+		} else {
+			c = hp_class(block);
+		}
 	}
 	if (hp.free_off[c] == (uint32_t)off + 1u) {
 		__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
@@ -3872,7 +3930,9 @@ wifi_log_is_chatter(const char *line, bool verbose)
 		"WMI mgmt vdev up", "WMI vdev install key", "wmi peer assoc ",
 		"vdev 0 pairwise key done", "mac stop soc 11d scan",
 		"wifi: associated, waiting", "wifi: handshake message ",
-		"connection done, update reg", "wifi: STA power save enabled"
+		"connection done, update reg", "wifi: STA power save enabled",
+		/* Wave-10: suppress leading-newline multi-line regulatory header echoes ("\nCountry US, CFG Regdomain ..."). */
+		", CFG Regdomain "
 	};
 
 	if (!verbose) {
