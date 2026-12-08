@@ -6,17 +6,28 @@
  *   1. XNU-12377 kernel MAC policy stand-in (bsd/kern/kern_minimac.c)
  *   2. Host dual-compiler ASan+UBSan+LSan+TSan suite (test_effaceable_sec_w6_host.py)
  *
- * Wave 6 real-silicon fixes (post v58-wave23e COM6 audit):
- *   1. Eliminate 344 lines/boot of "mobileassetd: AppleImage4 [DEBUG]/[INFO]/[INIT]":
- *      In stock 23G90 libimg4.dylib (__darwin_runtime_init -> 0x2a443e7c0), the
- *      presence of boot-arg rd=md0 (0x0030646d) causes libimg4 to select
- *      _restore_runtime_log (0x2a443eab0) -> fopen("/dev/console", "w") (0x2a443ec50).
- *      Stock libimg4 explicitly handles EPERM (1) / EACCES (13) at 0x2a443ec80 by
- *      permanently caching g_fp = stderr (which com.apple.mobileassetd.plist routes
- *      to /dev/null). Returning EPERM from mpo_vnode_check_open ONLY for write opens
- *      of /dev/console (VCHR, rdev==makedev(0,0)) by mobileassetd cleanly silences
- *      all 344 console lines with ZERO impact on AppleImage4 trust verification,
- *      ZERO crashes, ZERO extra opens, and ZERO impact on any other process.
+ * Wave 6/7 real-silicon fixes (post v58-wave23e & v58-wave24-diag-usb23e COM6 audit):
+ *   1. Eliminate 335-344 lines/boot of "mobileassetd: AppleImage4 [DEBUG]/[INFO]/[INIT]":
+ *      - Root-cause Layer 1 (Wave 7, mpo_system_check_sysctlbyname):
+ *        On live silicon v58-wave24-diag-usb23e, mpo_vnode_check_open stayed at
+ *        img4_cons_deny=0 because com.apple.mobileassetd.plist has no UserName
+ *        (runs as uid=0 root) and label-free MiniSandbox leaves its ucred equal to
+ *        proc_ucred_unsafe(kernproc), causing XNU security/mac_vfs.c:1658
+ *        (mac_cred_check_enforce) to short-circuit mac_vnode_check_open() before
+ *        invoking any policy. By contrast, XNU security/mac_system.c:209
+ *        (mac_system_check_sysctlbyname) has NO mac_cred_check_enforce() gate and
+ *        runs unconditionally for both sysctlbyname("kern.bootargs") and
+ *        sysctlnametomib()+sysctl(mib) (bsd/kern/kern_newsysctl.c:1623-1785).
+ *        In stock 23G90 libimage4.dylib (bootarg_rd_check @ 0x2a443e7c0), the ONLY
+ *        two boot-arg lookups are os_parse_boot_arg_int("restore") and
+ *        os_parse_boot_arg_string("rd"), both strictly NULL-safe on EPERM
+ *        (0x2a52f54bc -> strsep(&NULL) -> free(NULL) -> returns 0 / not found).
+ *        Denying read queries of exact "kern.bootargs" ONLY for exact "mobileassetd"
+ *        prevents RestoreOS ramdisk misdetection at the source so __darwin_runtime_log
+ *        stays on stock os_log and emits 0 lines to /dev/console.
+ *      - Defense-in-depth Layer 2 (Wave 6, mpo_vnode_check_open):
+ *        Kept intact to deflect write opens of /dev/console (VCHR, rdev==0) by
+ *        mobileassetd whenever cred != proc_ucred_unsafe(kernproc).
  *   2. Eliminate 43 lines/boot of routine "minisandbox:" noise while preserving 100%
  *      of errors, unknown syscall numbers, and first-time privilege refusals, and
  *      fixing pre-existing non-atomic counter/bitmap races under SMP concurrency.
@@ -46,6 +57,9 @@ extern "C" {
 /* DevFS /dev/console canonical rdev = makedev(0, 0) = 0 (bsd/dev/arm64/conf.c cdevsw[0]) */
 #define RW_MSBX_CONSOLE_RDEV            0u
 
+/* Sysctl name queried by stock 23G90 libimage4 bootarg_rd_check (os_parse_boot_arg_*) */
+#define RW_MSBX_BOOTARGS_SYSCTL         "kern.bootargs"
+
 /* Max error lines logged by minisandbox_sb_log (prevents serial flood on fault storms) */
 #define RW_MSBX_SB_LOG_MAX              32u
 
@@ -72,6 +86,7 @@ struct RwMiniSandboxState {
 	uint64_t sbConsumeOk;
 	uint64_t sbErrCount;
 	uint64_t img4ConsoleDenied;
+	uint64_t img4BootargsDenied;
 	uint32_t sbErrLogged;
 	uint32_t sbVerboseLogged;
 	uint32_t privSeenCount;
@@ -128,6 +143,34 @@ rw_msbx_should_deny_console_open(struct RwMiniSandboxState *st, bool isChr,
 	}
 	if (st != NULL) {
 		(void)__atomic_add_fetch(&st->img4ConsoleDenied, 1ULL, __ATOMIC_RELAXED);
+	}
+	return true;
+}
+
+/*
+ * Hot-path check for mpo_system_check_sysctlbyname (Wave 7 primary root-cause fix):
+ *   - mac_system_check_sysctlbyname has NO mac_cred_check_enforce() gate, so it
+ *     intercepts uid=0 mobileassetd even when cred == proc_ucred_unsafe(kernproc).
+ *   - Ultra-fast reject on first char ('k'), write attempts, or verboseDebug != 0.
+ *   - Denies ONLY read queries of exact "kern.bootargs" by exact "mobileassetd".
+ *   - Lock-free, allocation-free, FP-free.
+ */
+RW_MSBX_INLINE bool
+rw_msbx_should_deny_bootargs_sysctl(struct RwMiniSandboxState *st,
+    const char *namestring, bool isWrite, const char *p_comm,
+    const char *p_name, uint32_t verboseDebug)
+{
+	if (verboseDebug != 0u || isWrite || namestring == NULL) {
+		return false;
+	}
+	if (namestring[0] != 'k' || strcmp(namestring, RW_MSBX_BOOTARGS_SYSCTL) != 0) {
+		return false;
+	}
+	if (!rw_msbx_is_img4_console_spam_proc(p_comm, p_name)) {
+		return false;
+	}
+	if (st != NULL) {
+		(void)__atomic_add_fetch(&st->img4BootargsDenied, 1ULL, __ATOMIC_RELAXED);
 	}
 	return true;
 }

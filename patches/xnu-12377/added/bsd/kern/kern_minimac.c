@@ -580,11 +580,42 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
 }
 
 /*
- * Wave 6: Deflect mobileassetd's RestoreOS-misdetected libimg4 fopen("/dev/console", "w")
- * flood (344 lines/boot of "mobileassetd: AppleImage4 [DEBUG]/[INFO]/[INIT]").
- * Stock 23G90 libimg4.dylib (_restore_runtime_log_handle @ 0x2a443ec80) treats EPERM
- * by permanently caching g_fp = stderr (/dev/null per com.apple.mobileassetd.plist)
- * with zero impact on AppleImage4 verification and zero impact on any other process.
+ * Wave 7 (primary root-cause fix): Prevent mobileassetd's stock 23G90 libimage4.dylib
+ * from misdetecting RestoreOS ramdisk mode via sysctl("kern.bootargs") ("rd=md0").
+ * Unlike mac_vnode_check_open() (which short-circuits when cred == proc_ucred_unsafe(kernproc)
+ * for uid=0 root daemons under label-free MiniSandbox), mac_system_check_sysctlbyname()
+ * has NO mac_cred_check_enforce() gate and runs unconditionally for both sysctlbyname()
+ * and sysctlnametomib()+sysctl(mib) (bsd/kern/kern_newsysctl.c:1623-1785).
+ * Stock libimage4 os_parse_boot_arg_{int,string} handles EPERM NULL-safely (returns 0 /
+ * not found), keeping __darwin_runtime_log on stock os_log (335 AppleImage4 lines -> 0).
+ */
+static int
+minisandbox_system_check_sysctlbyname(__unused kauth_cred_t cred,
+    const char *namestring, __unused int *name, __unused size_t namelen,
+    __unused user_addr_t oldctl, __unused size_t oldlen,
+    user_addr_t newctl, size_t newlen)
+{
+	if (namestring == NULL || namestring[0] != 'k' ||
+	    newctl != 0 || newlen != 0 || minisandbox_log_verbose != 0u) {
+		return 0;
+	}
+	if (strcmp(namestring, RW_MSBX_BOOTARGS_SYSCTL) != 0) {
+		return 0;
+	}
+	proc_t proc = current_proc();
+	if (proc == PROC_NULL) {
+		return 0;
+	}
+	if (rw_msbx_should_deny_bootargs_sysctl(&minisandbox_state, namestring,
+	    false, proc->p_comm, proc->p_name, minisandbox_log_verbose)) {
+		return EPERM;
+	}
+	return 0;
+}
+
+/*
+ * Wave 6 (defense-in-depth Layer 2): Deflect mobileassetd's RestoreOS-misdetected
+ * libimage4 fopen("/dev/console", "w") flood when cred != proc_ucred_unsafe(kernproc).
  */
 static int
 minisandbox_vnode_check_open(__unused kauth_cred_t cred, struct vnode *vp,
@@ -616,13 +647,14 @@ nx789j_minimac_stats_sysctl SYSCTL_HANDLER_ARGS
 	(void)arg2;
 	char line[192];
 	uint64_t deny = __atomic_load_n(&minisandbox_state.img4ConsoleDenied, __ATOMIC_RELAXED);
+	uint64_t ba_deny = __atomic_load_n(&minisandbox_state.img4BootargsDenied, __ATOMIC_RELAXED);
 	uint64_t iss_ok = __atomic_load_n(&minisandbox_state.sbIssueOk, __ATOMIC_RELAXED);
 	uint64_t con_ok = __atomic_load_n(&minisandbox_state.sbConsumeOk, __ATOMIC_RELAXED);
 	uint64_t sb_err = __atomic_load_n(&minisandbox_state.sbErrCount, __ATOMIC_RELAXED);
 	uint64_t mask = __atomic_load_n(&minisandbox_state.seenSyscallMask, __ATOMIC_RELAXED);
 	uint32_t pdeny = __atomic_load_n(&minisandbox_state.privSeenCount, __ATOMIC_RELAXED);
 	int n = snprintf(line, sizeof(line),
-	    "sb_ext=%u log=%u img4_cons_deny=%llu sb_ok=%llu/%llu sb_err=%llu req_mask=0x%llx priv_deny=%u",
+	    "sb_ext=%u log=%u img4_cons_deny=%llu sb_ok=%llu/%llu sb_err=%llu req_mask=0x%llx priv_deny=%u img4_ba_deny=%llu",
 	    minisandbox_ext_enabled() ? 1u : 0u,
 	    minisandbox_log_verbose != 0u ? 1u : 0u,
 	    (unsigned long long)deny,
@@ -630,7 +662,8 @@ nx789j_minimac_stats_sysctl SYSCTL_HANDLER_ARGS
 	    (unsigned long long)con_ok,
 	    (unsigned long long)sb_err,
 	    (unsigned long long)mask,
-	    (unsigned int)pdeny);
+	    (unsigned int)pdeny,
+	    (unsigned long long)ba_deny);
 	if (n < 0) {
 		return EINVAL;
 	}
@@ -645,6 +678,7 @@ static SYSCTL_PROC(_hw, OID_AUTO, nx789j_minimac_stats,
 
 static const struct mac_policy_ops minisandbox_ops = {
 	.mpo_policy_syscall = minisandbox_policy_syscall,
+	.mpo_system_check_sysctlbyname = minisandbox_system_check_sysctlbyname,
 	.mpo_priv_grant = minisandbox_priv_grant,
 	.mpo_vnode_check_open = minisandbox_vnode_check_open,
 };

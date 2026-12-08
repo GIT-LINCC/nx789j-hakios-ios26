@@ -88,6 +88,14 @@ tsan_worker(void *arg)
 		bool d2 = rw_msbx_should_deny_console_open(st, true, 0u, RW_MSBX_FWRITE, "launchd", "launchd", 0u);
 		assert(!d2);
 
+		/* Wave 7: Concurrent kern.bootargs sysctl checks (mobileassetd vs others / other sysctls) */
+		bool b1 = rw_msbx_should_deny_bootargs_sysctl(st, "kern.bootargs", false, "mobileassetd", "mobileassetd", 0u);
+		assert(b1);
+		bool b2 = rw_msbx_should_deny_bootargs_sysctl(st, "kern.bootargs", false, "init", "init", 0u);
+		assert(!b2);
+		bool b3 = rw_msbx_should_deny_bootargs_sysctl(st, "kern.osrelease", false, "mobileassetd", "mobileassetd", 0u);
+		assert(!b3);
+
 		/* Concurrent routine ok & fault sb ops */
 		bool logOk = rw_msbx_record_sb_op(st, (i & 1u) == 0u, 0, 0u);
 		assert(!logOk);
@@ -246,11 +254,58 @@ main(void)
 			totErrLog += args[t].errLogged;
 		}
 		CHECK(st.img4ConsoleDenied == 60000u, "T4.1 exact 60,000 atomic console denials");
+		CHECK(st.img4BootargsDenied == 60000u, "T4.1b exact 60,000 atomic bootargs sysctl denials");
 		CHECK(st.sbIssueOk + st.sbConsumeOk == 60000u, "T4.2 exact 60,000 atomic sb ok ops");
 		CHECK(st.sbErrCount == 24u && totErrLog == 24u, "T4.3 exact 24 atomic error logs");
 		CHECK(totUnk == 5u, "T4.4 exact 5 distinct unknown syscalls logged once across 6 threads");
 		CHECK(totPriv == RW_MSBX_PRIV_SEEN_MAX && st.privSeenCount == RW_MSBX_PRIV_SEEN_MAX,
 		    "T4.5 exact 32 distinct priv refusals deduplicated across 6 threads");
+	}
+
+	/* T5 (Wave 7): mpo_system_check_sysctlbyname kern.bootargs root-cause interception */
+	{
+		struct RwMiniSandboxState st;
+		rw_msbx_state_init(&st);
+
+		/* Exact hits: mobileassetd reading exact "kern.bootargs" with verbose=0 */
+		CHECK(rw_msbx_should_deny_bootargs_sysctl(&st, "kern.bootargs", false, "mobileassetd", "mobileassetd", 0u),
+		    "T5.1 deny mobileassetd read kern.bootargs");
+		CHECK(rw_msbx_should_deny_bootargs_sysctl(&st, "kern.bootargs", false, "mobileassetd", "", 0u),
+		    "T5.2 deny mobileassetd read kern.bootargs via p_comm");
+		CHECK(rw_msbx_should_deny_bootargs_sysctl(&st, "kern.bootargs", false, "truncated", "mobileassetd", 0u),
+		    "T5.3 deny mobileassetd read kern.bootargs via p_name");
+		CHECK(st.img4BootargsDenied == 3u && st.img4ConsoleDenied == 0u,
+		    "T5.4 img4BootargsDenied == 3 (isolated from img4ConsoleDenied)");
+
+		/* Must NOT deny: verbose=1 debug override, write attempts, NULL, empty, lookalike sysctls */
+		CHECK(!rw_msbx_should_deny_bootargs_sysctl(&st, "kern.bootargs", false, "mobileassetd", "mobileassetd", 1u),
+		    "T5.5 verbose=1 allows mobileassetd kern.bootargs");
+		CHECK(!rw_msbx_should_deny_bootargs_sysctl(&st, "kern.bootargs", true, "mobileassetd", "mobileassetd", 0u),
+		    "T5.6 write request bypassed (handled by CTLFLAG_RD)");
+		CHECK(!rw_msbx_should_deny_bootargs_sysctl(&st, NULL, false, "mobileassetd", "mobileassetd", 0u),
+		    "T5.7 NULL namestring safe");
+		const char *allowedSysctls[] = {
+			"", "k", "kern", "kern.", "kern.bootarg", "kern.bootargs.", "kern.bootargs.extra",
+			"kern.osrelease", "kern.ostype", "kern.version", "hw.nx789j_minimac_stats",
+			"sysctl.name2oid", "security.mac.vnode_enforce", "KERN.BOOTARGS"
+		};
+		for (size_t i = 0; i < sizeof(allowedSysctls) / sizeof(allowedSysctls[0]); i++) {
+			CHECK(!rw_msbx_should_deny_bootargs_sysctl(&st, allowedSysctls[i], false,
+			    "mobileassetd", "mobileassetd", 0u), "T5.8 non-bootargs sysctl allowed for mobileassetd");
+		}
+
+		/* Must NOT deny: any other process reading kern.bootargs */
+		const char *allowedProcs[] = {
+			"init", "launchd", "hotd", "sysctl", "cam3ad", "SpringBoard", "backboardd",
+			"keybagd", "vktest", "passd", "sharingd", "mobileassetd_helper", "amobileassetd", ""
+		};
+		for (size_t i = 0; i < sizeof(allowedProcs) / sizeof(allowedProcs[0]); i++) {
+			CHECK(!rw_msbx_should_deny_bootargs_sysctl(&st, "kern.bootargs", false,
+			    allowedProcs[i], allowedProcs[i], 0u), "T5.9 other daemon allowed to read kern.bootargs");
+		}
+		CHECK(!rw_msbx_should_deny_bootargs_sysctl(&st, "kern.bootargs", false, NULL, NULL, 0u),
+		    "T5.10 NULL proc names safe");
+		CHECK(st.img4BootargsDenied == 3u, "T5.11 deny counter unchanged on all allowed queries");
 	}
 
 	printf("SEC_MINIMAC_W6_HOST_SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
@@ -287,19 +342,23 @@ def gate1_static_audit() -> None:
     assert '#include "MiniSandboxPolicyCore.h"' in mm_s
     assert "_Static_assert(FWRITE == RW_MSBX_FWRITE" in mm_s
     assert "_Static_assert(makedev(0, 0) == RW_MSBX_CONSOLE_RDEV" in mm_s
+    assert ".mpo_system_check_sysctlbyname = minisandbox_system_check_sysctlbyname," in mm_s
     assert ".mpo_vnode_check_open = minisandbox_vnode_check_open," in mm_s
+    assert "rw_msbx_should_deny_bootargs_sysctl(" in mm_s
     assert "rw_msbx_should_deny_console_open(" in mm_s
     assert "rw_msbx_record_sb_op(" in mm_s
     assert "rw_msbx_record_syscall_first_seen(" in mm_s
     assert "rw_msbx_record_priv_refused(" in mm_s
     assert "nx789j_minimac_stats" in mm_s and "CTLFLAG_RD" in mm_s
-    # Hot-path mpo_vnode_check_open must NEVER allocate memory or take locks
-    fn_idx = mm_s.index("minisandbox_vnode_check_open(")
-    fn_end = mm_s.index("\n}\n", fn_idx)
-    fn_body = mm_s[fn_idx:fn_end]
-    for banned in ("kalloc", "malloc", "IOLock", "lck_mtx", "printf", "IOLog", "copyin", "copyout"):
-        assert banned not in fn_body, f"Hot-path minisandbox_vnode_check_open must not call {banned}"
-    print("[gate1/static] PASS (pure LF, FP=0, lock-free hot-path, single-source wired)")
+    assert "img4_ba_deny=%llu" in mm_s
+    # Hot-path MAC hooks must NEVER allocate memory, take locks, or touch userspace/console
+    for fn_name in ("minisandbox_vnode_check_open(", "minisandbox_system_check_sysctlbyname("):
+        fn_idx = mm_s.index(fn_name)
+        fn_end = mm_s.index("\n}\n", fn_idx)
+        fn_body = mm_s[fn_idx:fn_end]
+        for banned in ("kalloc", "malloc", "IOLock", "lck_mtx", "printf", "IOLog", "copyin", "copyout"):
+            assert banned not in fn_body, f"Hot-path {fn_name} must not call {banned}"
+    print("[gate1/static] PASS (pure LF, FP=0, lock-free hot-path, dual-layer wired)")
 
 
 def gate2_run_c_suite(cc: str, sanitizer: str, td: Path) -> None:
