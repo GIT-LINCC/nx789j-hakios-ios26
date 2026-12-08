@@ -694,13 +694,18 @@ sw_ctrl(void)
 static vm_offset_t ep_dbi, ep_conf, ep_mhi; /* root port DBI, endpoint config space and BAR0 (its MHI registers), once up */
 static uint64_t ep_bar_pa, ep_bar_size;
 static uint16_t ep_msi_cap;
+static volatile uint32_t wifi_link_ready;
 
 static void
 link_up(void)
 {
+	static vm_offset_t cached_clkref, cached_parf, cached_dbi, cached_phy, cached_atu, cached_conf, cached_mhi;
+	static uint64_t cached_mhi_pa;
 	vm_offset_t parf, phy, dbi, atu, conf, clkref;
 	uint32_t off, d0 = 0, d1 = 0;
 	unsigned t;
+
+	__atomic_store_n(&wifi_link_ready, 0u, __ATOMIC_RELEASE);
 
 	rails();
 	sleep_clock();
@@ -796,7 +801,13 @@ link_up(void)
 			say("clock gating of aggre_noc_pcie_axi / qmip_pcie_ahb off: %#x %#x\n", rd(gcc + 0x10068), rd(gcc + 0x6b018));
 		}
 	}
-	clkref = ml_io_map(TCSR_CLKREF_PHYS, 0x1000);
+	if (cached_clkref == 0) {
+		cached_clkref = ml_io_map(TCSR_CLKREF_PHYS, 0x1000);
+	}
+	clkref = cached_clkref;
+	if (clkref == 0) {
+		return;
+	}
 	wr(clkref + 8, rd(clkref + 8) | 1);
 	us(200);
 	say("the PCIe 0 reference clock's switch (TCSR): %#x\n", rd(clkref + 8));
@@ -808,8 +819,17 @@ link_up(void)
 	pulse(GCC_PCIE0_BCR);
 	pulse(GCC_PCIE0_PHY_BCR);
 
-	parf = ml_io_map(PARF_PHYS, 0x3000);
-	dbi = ml_io_map(DBI_PHYS, 0x1000);
+	if (cached_parf == 0) {
+		cached_parf = ml_io_map(PARF_PHYS, 0x3000);
+	}
+	if (cached_dbi == 0) {
+		cached_dbi = ml_io_map(DBI_PHYS, 0x1000);
+	}
+	parf = cached_parf;
+	dbi = cached_dbi;
+	if (parf == 0 || dbi == 0) {
+		return;
+	}
 	wr(parf + PARF_DEVICE_TYPE, 4);                         /* root port */
 	wr(parf + PARF_PHY_CTRL, rd(parf + PARF_PHY_CTRL) & ~1u);
 	wr(parf + PARF_DBI_BASE, (uint32_t)DBI_PHYS);
@@ -824,7 +844,13 @@ link_up(void)
 	wr(parf + PARF_AXI_HALT, rd(parf + PARF_AXI_HALT) | 1u << 31);
 
 	/* the PHY: its table (power-down control first, start last), the pipe clock from it, ready when PHYSTATUS drops */
-	phy = ml_io_map(PHY_PHYS, 0x2000);
+	if (cached_phy == 0) {
+		cached_phy = ml_io_map(PHY_PHYS, 0x2000);
+	}
+	phy = cached_phy;
+	if (phy == 0) {
+		return;
+	}
 	{
 		bool nx = is_nx789j_board();
 
@@ -914,8 +940,17 @@ link_up(void)
 	wr(parf + 0x2000 + 4 * 0x15, 0x100u << 16 | 1u << 8);
 	say("BDF-to-SID: config %#x, slot 0x15 %#x\n", rd(parf + 0x2c00), rd(parf + 0x2000 + 4 * 0x15));
 	/* iATU region 0 (unrolled at the ATU base): the config window to type 0 accesses of bus 1 */
-	atu = ml_io_map(ATU_PHYS, 0x1000);
-	conf = ml_io_map(CONF_PHYS, 0x1000);
+	if (cached_atu == 0) {
+		cached_atu = ml_io_map(ATU_PHYS, 0x1000);
+	}
+	if (cached_conf == 0) {
+		cached_conf = ml_io_map(CONF_PHYS, 0x1000);
+	}
+	atu = cached_atu;
+	conf = cached_conf;
+	if (atu == 0 || conf == 0) {
+		return;
+	}
 	wr(atu + 0x08, (uint32_t)CONF_PHYS);
 	wr(atu + 0x0c, 0);
 	wr(atu + 0x10, (uint32_t)(CONF_PHYS + 0xfffff));
@@ -988,12 +1023,20 @@ link_up(void)
 		us(100);
 		wr(conf + 0x04, rd(conf + 0x04) | 6);
 		us(100);
-		mhi = ml_io_map(bar, size > 0x100000 ? 0x100000 : size);
+		if (cached_mhi == 0 || cached_mhi_pa != bar) {
+			cached_mhi = ml_io_map(bar, size > 0x100000 ? 0x100000 : size);
+			cached_mhi_pa = bar;
+		}
+		mhi = cached_mhi;
+		if (mhi == 0) {
+			return;
+		}
 		ep_dbi = dbi;
 		ep_conf = conf;
 		ep_mhi = mhi;
 		ep_bar_pa = bar;
 		ep_bar_size = size > 0x100000 ? 0x100000 : size;
+		__atomic_store_n(&wifi_link_ready, 1u, __ATOMIC_RELEASE);
 		bhi = rd(mhi + 0x28);
 		say("MHI: REGLEN %#x, version %#x, config %#x, BHI at %#x, BHIe at %#x, control %#x, status %#x\n", rd(mhi + 0),
 		    rd(mhi + 8), rd(mhi + 0x10), bhi, rd(mhi + 0x2c), rd(mhi + 0x38), rd(mhi + 0x48));
@@ -3754,6 +3797,64 @@ wifi_status_log_interval(uint32_t stage, int last_err)
 }
 /* ---- End pure Wave-1 WCN7860 DMA/PCIe/burst hardening helpers ----------------------------------- */
 
+/* ---- Pure Wave-7 PCIe hot-reset/suspend guard & effective-stage normalizer (host-testable, FP_ARITH=0) */
+static inline bool
+wifi_pcie_link_up_for_cfg(uint32_t dbg1)
+{
+	/* DBI_PORT_DEBUG1 bit 4 = XMLH_LINK_UP; prevents Synopsys DWC SError on type-0 cfg/BAR0 reads when link is down. */
+	return (dbg1 & (1u << 4)) != 0u;
+}
+
+static inline bool
+wifi_pcie_hot_rst_ready(uint32_t dbg0, uint32_t dbg1, uint32_t ep_id)
+{
+	return (dbg1 & (1u << 4)) != 0u && (dbg0 & 0x3fu) == 0x11u &&
+	    (ep_id & 0xffffu) == 0x17cbu && ep_id != 0xffffffffu;
+}
+
+static inline uint32_t
+wifi_effective_stage(uint32_t raw_stage, uint32_t sta_state)
+{
+	/*
+	 * Reconcile nw_wifi_stats.stage against live NW_STA_* state:
+	 *   - nw_sta.c teardown() leaves raw_stage==8 while IDLE -> drop back to 6 so unjoined dark (400 ms) / bright (40 ms)
+	 *     power-saving cadence activates immediately after disconnect or link loss.
+	 *   - nw_sta_scan_done() overwrites raw_stage=6 during assoc_scan=1 while still UP -> hold 8 so associated traffic
+	 *     keeps burst cadence & DTIM-safe 80 ms dark polling.
+	 */
+	if (raw_stage < 5u || sta_state == 0u) {
+		return raw_stage;
+	}
+	if (sta_state == 6u) {
+		return 8u;      /* NW_STA_UP */
+	}
+	if (sta_state >= 3u && sta_state <= 5u) {
+		return 7u;      /* NW_STA_AUTH / ASSOC / KEYS */
+	}
+	if (sta_state == 2u) {
+		return 5u;      /* NW_STA_SCANNING */
+	}
+	if (sta_state == 1u && raw_stage >= 7u) {
+		return 6u;      /* NW_STA_IDLE post-teardown */
+	}
+	return raw_stage;
+}
+
+static inline uint64_t
+wifi_stage8_hold_start_ms(uint64_t prev_stage8_ms, uint32_t eff_stage, uint32_t prev_eff_stage,
+    uint32_t assoc_epoch, uint32_t prev_assoc_epoch, uint64_t now_ms)
+{
+	if (eff_stage < 8u) {
+		return 0ULL;
+	}
+	if (prev_eff_stage < 8u || prev_stage8_ms == 0ULL ||
+	    (assoc_epoch != 0u && assoc_epoch != prev_assoc_epoch)) {
+		return now_ms;
+	}
+	return prev_stage8_ms;
+}
+/* ---- End pure Wave-7 PCIe hot-reset/suspend guard & effective-stage normalizer ------------------ */
+
 /* kernel memory the driver frees without saying how much: the size goes in the eight bytes before what is returned */
 static void *
 plat_alloc(size_t n)
@@ -3935,6 +4036,9 @@ cfg_read(int off, int size, uint32_t *v)
 	if (ep_conf == 0 || v == NULL || !wifi_cfg_offset_valid((uint32_t)off, size, cfg_pcie, &real)) {
 		return 1;
 	}
+	if (ep_dbi != 0 && !wifi_pcie_link_up_for_cfg(rd(ep_dbi + DBI_PORT_DEBUG1))) {
+		return 1;
+	}
 	word = rd(ep_conf + (real & ~3u));
 	*v = size == 4 ? word : (word >> ((real & 3u) * 8u)) & ((1u << ((uint32_t)size * 8u)) - 1u);
 	return 0;
@@ -3968,6 +4072,9 @@ cfg_write(int off, int size, uint32_t v)
 	}
 
 	if (ep_conf == 0 || !wifi_cfg_offset_valid((uint32_t)off, size, cfg_pcie, &real)) {
+		return 1;
+	}
+	if (ep_dbi != 0 && !wifi_pcie_link_up_for_cfg(rd(ep_dbi + DBI_PORT_DEBUG1))) {
 		return 1;
 	}
 	if (size == 4) {
@@ -4343,12 +4450,16 @@ static volatile uint32_t wifi_boot_ready_ms;
  * Verify and restore endpoint PCIe config registers (BAR0, Command, 128B MaxReadReq, LTR/L1SS, MSI) right after
  * ath12k_pci_sw_reset() pulses GCC_GCC_PCIE_HOT_RST (both before CBC boot 1 and before Mission Mode boot 2).
  */
+static bool wifi_calc_l1ss_regs_avail_helper(uint32_t rp_hdr, uint32_t rp_cap, uint32_t rp_ctl1_cur,
+    uint32_t rp_ctl2_cur, uint32_t ep_hdr, uint32_t ep_cap, uint32_t ep_ctl1_cur, uint32_t ep_ctl2_cur,
+    uint32_t ltr_thresh, bool allow_l12, uint32_t *rp_c1, uint32_t *rp_c2, uint32_t *ep_c1, uint32_t *ep_c2);
+
 void hakios_dada_wifi_post_hot_rst(void);
 
 void
 hakios_dada_wifi_post_hot_rst(void)
 {
-	uint32_t d0 = 0, d1 = 0, cmd_before, bar0_before, devctl = 0, devctl2_before, l1ss_before;
+	uint32_t d0 = 0, d1 = 0, ep_id = 0xffffffffu, cmd_before, bar0_before, devctl = 0, devctl2_before, l1ss_before;
 	uint32_t ltr = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_LTR, 0u);
 	unsigned waited;
 
@@ -4356,16 +4467,21 @@ hakios_dada_wifi_post_hot_rst(void)
 		return;
 	}
 	__atomic_fetch_add(&wifi_hot_resets, 1u, __ATOMIC_RELAXED);
-	for (waited = 0; waited < 50; waited++) {
+	/* Reset ASPM/L1SS telemetry & force clean post-boot re-arm once Mission Mode reaches stage>=6. */
+	__atomic_store_n(&wifi_aspm_armed, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&wifi_aspm_l1ss_ok, 0u, __ATOMIC_RELEASE);
+	for (waited = 0; waited < 200; waited++) {
 		d0 = rd(ep_dbi + DBI_PORT_DEBUG0);
 		d1 = rd(ep_dbi + DBI_PORT_DEBUG1);
-		if ((d1 & (1u << 4)) && (d0 & 0x3f) == 0x11) {
+		ep_id = wifi_pcie_link_up_for_cfg(d1) ? rd(ep_conf) : 0xffffffffu;
+		if (wifi_pcie_hot_rst_ready(d0, d1, ep_id)) {
 			break;
 		}
 		ms(1);
 	}
-	if ((rd(ep_conf) & 0xffff) != 0x17cb) {
-		say("post-hot-rst: endpoint ID %#x not ready (LTSSM %#x debug1 %#x)\n", rd(ep_conf), d0 & 0x3f, d1);
+	if (!wifi_pcie_hot_rst_ready(d0, d1, ep_id)) {
+		say("post-hot-rst: endpoint ID %#x not ready after %ums (LTSSM %#x debug1 %#x)\n",
+		    ep_id, waited, d0 & 0x3f, d1);
 		return;
 	}
 	cmd_before = rd(ep_conf + 0x04);
@@ -4381,6 +4497,8 @@ hakios_dada_wifi_post_hot_rst(void)
 		wr(ep_conf + 0x04, cmd_before | 6u);
 		us(50);
 	}
+	/* Clear stale W1C PCIe Device Status error bits latched during the hot reset. */
+	(void)cfg_write(0x8000000a, 2, 0x000fu);
 	if (cfg_read(0x80000008, 2, &devctl) == 0) {
 		uint32_t m = wifi_mrrs_opt();
 
@@ -4400,21 +4518,37 @@ hakios_dada_wifi_post_hot_rst(void)
 	(void)PE_parse_boot_argn("dadawifi_ltr", &ltr, sizeof(ltr));
 	if (ltr != 0) {
 		uint32_t th = is_nx789j_board() ? 0x40960000u : 0x40df0000u;
-		bool rp_l1ss = (rd(ep_dbi + 0x17c) & 0xffffu) == 0x001eu;
-		bool ep_l1ss = (rd(ep_conf + 0x1fc) & 0xffffu) == 0x001eu;
+		uint32_t rp_hdr = rd(ep_dbi + 0x17c), ep_hdr = rd(ep_conf + 0x1fc);
+		bool rp_l1ss = (rp_hdr & 0xffffu) == 0x001eu;
+		bool ep_l1ss = (ep_hdr & 0xffffu) == 0x001eu;
 
-		if (ltr >= 2) {
-			/* PCIe 5.0 sec. 5.5.4: disable ASPM before updating L1SS control registers */
-			wr(ep_conf + 0x80, rd(ep_conf + 0x80) & ~3u);
-			wr(ep_dbi + DBI_LINK_CONTROL, rd(ep_dbi + DBI_LINK_CONTROL) & ~3u);
-		}
+		/* PCIe 5.0 sec. 5.5.4: ALWAYS disable ASPM (EP then RP) before updating L1SS registers. */
+		wr(ep_conf + 0x80, rd(ep_conf + 0x80) & ~3u);
+		wr(ep_dbi + DBI_LINK_CONTROL, rd(ep_dbi + DBI_LINK_CONTROL) & ~3u);
 		wr(ep_dbi + 0x98, rd(ep_dbi + 0x98) | 1u << 10);
 		wr(ep_conf + 0x98, rd(ep_conf + 0x98) | 1u << 10);
-		if (rp_l1ss) {
-			wr(ep_dbi + 0x184, (rd(ep_dbi + 0x184) & 0x1c00fff0u) | th | (ltr >= 2 ? 0xfu : 0u));
-		}
-		if (ep_l1ss) {
-			wr(ep_conf + 0x204, (rd(ep_conf + 0x204) & 0x1c00fff0u) | th | (ltr >= 2 ? 0xfu : 0u));
+		if (rp_l1ss && ep_l1ss && wifi_l1ss_ltr_valid(th)) {
+			uint32_t rp_c1 = 0u, rp_c2 = 0u, ep_c1 = 0u, ep_c2 = 0u;
+			if (wifi_calc_l1ss_regs_avail_helper(rp_hdr, rd(ep_dbi + 0x180), rd(ep_dbi + 0x184), rd(ep_dbi + 0x188),
+			    ep_hdr, rd(ep_conf + 0x200), rd(ep_conf + 0x204), rd(ep_conf + 0x208),
+			    th, true, &rp_c1, &rp_c2, &ep_c1, &ep_c2)) {
+				/* Keep L1SS enables off during SBL/AMSS boot when ltr==1; driver() re-arms at stage>=6. */
+				if (ltr < 2u) {
+					rp_c1 &= ~0x0fu;
+					ep_c1 &= ~0x0fu;
+				}
+				wr(ep_dbi + 0x188, rp_c2);
+				wr(ep_conf + 0x208, ep_c2);
+				wr(ep_dbi + 0x184, rp_c1);
+				wr(ep_conf + 0x204, ep_c1);
+			}
+		} else {
+			if (rp_l1ss) {
+				wr(ep_dbi + 0x184, (rd(ep_dbi + 0x184) & 0x1c00fff0u) | th | (ltr >= 2 ? 0xfu : 0u));
+			}
+			if (ep_l1ss) {
+				wr(ep_conf + 0x204, (rd(ep_conf + 0x204) & 0x1c00fff0u) | th | (ltr >= 2 ? 0xfu : 0u));
+			}
 		}
 	}
 	if (ep_msi_cap != 0 && msi_sink_pa != 0 && rd(ep_conf + ep_msi_cap + 4) == 0) {
@@ -4450,7 +4584,7 @@ hakios_dada_wifi_quiet_diag(void)
 	uint32_t dev_sol = tlmm != 0 ? (rd(tlmm + 0x1000UL * 203 + 4) & 1u) : 0xffu;
 
 	link_state("quiet-diag");
-	if (ep_mhi != 0) {
+	if (ep_mhi != 0 && (ep_dbi == 0 || wifi_pcie_link_up_for_cfg(rd(ep_dbi + DBI_PORT_DEBUG1)))) {
 		uint32_t mhist = rd(ep_mhi + 0x48), mhictrl = rd(ep_mhi + 0x38);
 		uint32_t bhi = rd(ep_mhi + 0x28);
 		uint32_t ee;
@@ -4487,7 +4621,7 @@ hakios_dada_wifi_sol_crash(void)
 	if (tlmm != 0) {
 		dev_sol = rd(tlmm + 0x1000UL * 203 + 4) & 1;
 	}
-	if (ep_mhi != 0 && ep_dbi != 0) {
+	if (ep_mhi != 0 && ep_dbi != 0 && wifi_pcie_link_up_for_cfg(rd(ep_dbi + DBI_PORT_DEBUG1))) {
 		uint32_t lnk = rd(ep_dbi + DBI_LINK_CONTROL);
 		uint32_t mhist = rd(ep_mhi + 0x48), mhictrl = rd(ep_mhi + 0x38);
 		uint32_t bhi = rd(ep_mhi + 0x28);
@@ -4704,8 +4838,10 @@ hakios_dada_wifi_cycle(void)
 	 */
 	{
 		uint32_t command = 0;
+		bool cfg_ok = ep_conf != 0 && ep_dbi != 0 &&
+		    wifi_pcie_link_up_for_cfg(rd(ep_dbi + DBI_PORT_DEBUG1));
 
-		if (ep_conf != 0 && ep_dbi != 0 && (rd(ep_conf) & 0xffffu) == 0x17cbu) {
+		if (cfg_ok && (rd(ep_conf) & 0xffffu) == 0x17cbu) {
 			wr(ep_conf + 0x80, rd(ep_conf + 0x80) & ~3u);
 			wr(ep_dbi + DBI_LINK_CONTROL, rd(ep_dbi + DBI_LINK_CONTROL) & ~3u);
 			if ((rd(ep_conf + 0x1fc) & 0xffffu) == 0x001eu) {
@@ -4716,7 +4852,7 @@ hakios_dada_wifi_cycle(void)
 			}
 			us(200);
 		}
-		if (ep_conf != 0 && cfg_read(0x04, 2, &command) == 0) {
+		if (cfg_ok && cfg_read(0x04, 2, &command) == 0) {
 			(void)cfg_write(0x04, 2, command & ~4u);
 			ms(10);
 			say("ath12k: the chip's bus mastering off before the cut (command %#x -> %#x)\n", command, command & ~4u);
@@ -4724,7 +4860,7 @@ hakios_dada_wifi_cycle(void)
 	}
 	say("ath12k: the chip is power-cycled (WLAN_EN) and its link trained again\n");
 	link_up();
-	if (ep_mhi == 0 || ep_conf == 0) {
+	if (__atomic_load_n(&wifi_link_ready, __ATOMIC_ACQUIRE) == 0u || ep_mhi == 0 || ep_conf == 0) {
 		say("ath12k: the link did not come back after the power cycle\n");
 		return;
 	}
@@ -4839,6 +4975,24 @@ wifi_calc_l1ss_regs(uint32_t rp_hdr, uint32_t rp_cap, uint32_t rp_ctl1_cur, uint
 	return true;
 }
 /* ---- End pure Wi-Fi PCIe L1SS capability & timing calculator ----------------------------------- */
+
+static bool
+wifi_calc_l1ss_regs_avail_helper(uint32_t rp_hdr, uint32_t rp_cap, uint32_t rp_ctl1_cur,
+    uint32_t rp_ctl2_cur, uint32_t ep_hdr, uint32_t ep_cap, uint32_t ep_ctl1_cur, uint32_t ep_ctl2_cur,
+    uint32_t ltr_thresh, bool allow_l12, uint32_t *rp_c1, uint32_t *rp_c2, uint32_t *ep_c1, uint32_t *ep_c2)
+{
+	struct wifi_l1ss_plan plan;
+
+	if (!wifi_calc_l1ss_regs(rp_hdr, rp_cap, rp_ctl1_cur, rp_ctl2_cur, ep_hdr, ep_cap,
+	    ep_ctl1_cur, ep_ctl2_cur, ltr_thresh, allow_l12, &plan)) {
+		return false;
+	}
+	*rp_c1 = plan.rp_ctl1;
+	*rp_c2 = plan.rp_ctl2;
+	*ep_c1 = plan.ep_ctl1;
+	*ep_c2 = plan.ep_ctl2;
+	return true;
+}
 
 /* ---- Pure Wi-Fi driver idle poll cadence (host-testable, FP_ARITH=0) ---------------------------- */
 static inline uint32_t
@@ -5277,12 +5431,16 @@ driver(void)
 	bool was_dark = false;
 	uint64_t stage8_at_ms = 0ULL;
 	uint64_t dark_wake_at_ms = 0ULL;
+	uint32_t eff_stage_was = 0u;
+	uint32_t last_assoc_epoch = 0u;
 	for (uint32_t i = 0, quiet = 0, burst = 0; ; i++) {
 		struct hakios_dada_wlan_link_hint {
 			uint64_t delivered;
 			uint64_t dark_drop;
 			uint32_t weak_sig;
 			uint32_t ctrl_tx_recent;
+			uint32_t assoc_epoch;
+			uint32_t sta_state;
 		};
 		extern void hakios_dada_wlan_poll(void);
 		extern void hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out) __attribute__((weak));
@@ -5313,22 +5471,20 @@ driver(void)
 		if (dark && moved && hakios_dada_wlan_get_activity != NULL) {
 			hakios_dada_wlan_get_activity(&cur_deliv, &cur_drop);
 		}
-		if (!dark && !moved && nw_wifi_stats.stage >= 8u && hakios_dada_wlan_get_link_hint != NULL) {
+		if (hakios_dada_wlan_get_link_hint != NULL) {
 			hakios_dada_wlan_get_link_hint(&hint);
 		}
+		uint32_t eff_stage = wifi_effective_stage(nw_wifi_stats.stage, hint.sta_state);
 
-		if (nw_wifi_stats.stage != stage_was &&
-		    (nw_wifi_stats.stage == 7u || nw_wifi_stats.stage == 8u)) {
-			/* Entering AUTH/ASSOC/KEYS or just reaching UP (DHCPv4/IPv6-RA): reset quiet for sub-ms response */
+		if ((eff_stage != eff_stage_was && (eff_stage == 7u || eff_stage == 8u)) ||
+		    (hint.assoc_epoch != 0u && hint.assoc_epoch != last_assoc_epoch)) {
+			/* Entering AUTH/ASSOC/KEYS or reaching UP (including hotspot switch/reconnect): reset quiet for sub-ms response */
 			quiet = 0;
 		}
-		if (nw_wifi_stats.stage >= 8u) {
-			if (stage_was < 8u || stage8_at_ms == 0ULL) {
-				stage8_at_ms = now_ms();
-			}
-		} else {
-			stage8_at_ms = 0ULL;
-		}
+		stage8_at_ms = wifi_stage8_hold_start_ms(stage8_at_ms, eff_stage, eff_stage_was,
+		    hint.assoc_epoch, last_assoc_epoch, now_ms());
+		eff_stage_was = eff_stage;
+		last_assoc_epoch = hint.assoc_epoch;
 
 		if (rddm_at != 0 && !rddm_scanned && now_ms() - rddm_at > 3000) {
 			rddm_scanned = true;
@@ -5356,22 +5512,25 @@ driver(void)
 			}
 			bool coalesce = (v26_coal != 0u);
 			uint32_t base_us = wifi_idle_sleep_us(poll_custom, poll_us, nw_wifi_stats.stage, dark, quiet);
-			uint32_t v26_us = wifi_idle_sleep_us_v26(base_us, poll_custom, nw_wifi_stats.stage, dark, quiet, unjoined_dark_ms);
-			sleep_us_now = wifi_idle_sleep_us_w12(v26_us, poll_custom, nw_wifi_stats.stage, dark, quiet);
-			uint32_t dark_lw = wifi_dark_leeway_us(sleep_us_now, nw_wifi_stats.stage, dark, coalesce);
-			uint32_t lw_us = wifi_leeway_us_w12(sleep_us_now, dark_lw, poll_custom, nw_wifi_stats.stage, dark, coalesce, quiet);
+			if (eff_stage != nw_wifi_stats.stage) {
+				base_us = wifi_idle_sleep_us(poll_custom, poll_us, eff_stage, dark, quiet);
+			}
+			uint32_t v26_us = wifi_idle_sleep_us_v26(base_us, poll_custom, eff_stage, dark, quiet, unjoined_dark_ms);
+			sleep_us_now = wifi_idle_sleep_us_w12(v26_us, poll_custom, eff_stage, dark, quiet);
+			uint32_t dark_lw = wifi_dark_leeway_us(sleep_us_now, eff_stage, dark, coalesce);
+			uint32_t lw_us = wifi_leeway_us_w12(sleep_us_now, dark_lw, poll_custom, eff_stage, dark, coalesce, quiet);
 			bool hs_capped = false;
 			sleep_us_now = wifi_wave2_sleep_cap_us(sleep_us_now, lw_us, poll_custom,
-			    nw_wifi_stats.stage, dark_just_woke, &lw_us, &hs_capped);
-			if (hs_capped && nw_wifi_stats.stage == 7u) {
+			    eff_stage, dark_just_woke, &lw_us, &hs_capped);
+			if (hs_capped && eff_stage == 7u) {
 				__atomic_fetch_add(&wifi_hs_poll_caps, 1u, __ATOMIC_RELAXED);
 			}
 			uint64_t now_snap = now_ms();
 			sleep_us_now = wifi_wave3_postjoin_cap_us(sleep_us_now, lw_us, poll_custom,
-			    nw_wifi_stats.stage, dark, now_snap, stage8_at_ms, &lw_us, NULL);
+			    eff_stage, dark, now_snap, stage8_at_ms, &lw_us, NULL);
 			bool w6_capped = false;
 			sleep_us_now = wifi_wave6_wake_and_weak_cap_us(sleep_us_now, lw_us, poll_custom,
-			    nw_wifi_stats.stage, dark, quiet, now_snap, dark_wake_at_ms,
+			    eff_stage, dark, quiet, now_snap, dark_wake_at_ms,
 			    hint.ctrl_tx_recent != 0u, hint.weak_sig != 0u, &lw_us, &w6_capped);
 			if (w6_capped) {
 				__atomic_fetch_add(&wifi_wake_hold_caps, 1u, __ATOMIC_RELAXED);
@@ -5382,7 +5541,7 @@ driver(void)
 				quiet++;
 			}
 		} else {
-			quiet = wifi_wave5_next_quiet_on_moved(quiet, dark, nw_wifi_stats.stage,
+			quiet = wifi_wave5_next_quiet_on_moved(quiet, dark, eff_stage,
 			    prev_deliv, cur_deliv, prev_drop, cur_drop, NULL);
 			burst++;
 			uint32_t yield_us = wifi_burst_yield_us(burst, dark);

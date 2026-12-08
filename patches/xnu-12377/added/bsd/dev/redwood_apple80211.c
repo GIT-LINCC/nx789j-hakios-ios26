@@ -405,6 +405,8 @@ static uint32_t protocol_cleanup_last;
 static uint8_t dhcp_renewal_offload;            /* SET 470 (DHCP_RENEWAL_DATA) 1-byte CFBoolean */
 static uint8_t interface_setting;               /* SET 482 (INTERFACE_SETTING) 1-byte CFBoolean */
 static uint8_t trigger_disconnect_cfg;          /* SET 511 (TRIGGER_DISCONNECT) 1-byte CFBoolean firmware threshold flag */
+static uint32_t connection_id;                  /* Monotonic non-zero L2 connection epoch for GET 563 (CONNECTION_ID) */
+static bool link_is_up;                         /* True while REDWOOD_STA_LINK(1) is active */
 
 /* ---- Pure Apple80211 helpers (host-testable, FP_ARITH=0) --------------------------------------------- */
 
@@ -479,6 +481,18 @@ apple80211_channel_band_flag(unsigned frequency)
 	return frequency < 4000u ? CHANNEL_2GHZ : CHANNEL_5GHZ;
 }
 /* ---- End pure Wave-6 2.4/5/6 GHz channel & band helper ------------------------------------------ */
+
+/* ---- Pure Wave-7 Apple80211 connection epoch helper (host-testable, FP_ARITH=0) ----------------- */
+static inline uint32_t
+apple80211_next_connection_id(uint32_t cur_id, int link_status)
+{
+	if (link_status != 1) {
+		return cur_id;
+	}
+	uint32_t next = cur_id + 1u;
+	return next == 0u ? 1u : next;  /* Never wrap back to 0 (unjoined sentinel) */
+}
+/* ---- End pure Wave-7 Apple80211 connection epoch helper ----------------------------------------- */
 
 static unsigned
 channel_number(unsigned frequency)
@@ -655,8 +669,15 @@ get(struct apple80211req *request)
 	case 397:                               /* RX_RATE (0x18d) */
 	case 423:                               /* COUNTRY_BAND_SUPPORT (0x1a7) */
 	case 552:                               /* DEVICE_TYPE_IN_DHCP_ALLOW (0x228) */
-	case 563:                               /* CONNECTION_ID (0x233, 4-byte configd query) */
 		return answer_value(request, 0);
+	case 563: {                             /* CONNECTION_ID (0x233, 4-byte configd L2 epoch for DHCP/IPv6/DNS flush on hotspot switch) */
+		uint32_t cid;
+
+		lck_mtx_lock(&apple80211_lock);
+		cid = link_is_up ? connection_id : 0u;
+		lck_mtx_unlock(&apple80211_lock);
+		return answer_value(request, cid);
+	}
 	case 97:                                /* VIRTUAL_IF_PARENT: intentionally unsupported on primary en0 */
 		return EOPNOTSUPP;
 	case 115: {                             /* POWER_DEBUG_INFO (2152 B = 0x868 in 23G90) */
@@ -1261,6 +1282,14 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 
 				memcpy(ssid.ssid, state->bss.ssid, ssid.ssid_length);
 				memcpy(bssid.bssid, state->bss.bssid, 6);
+				lck_mtx_lock(&apple80211_lock);
+				if (!link_is_up) {
+					link_is_up = true;
+					if (connection_id == 0u) {
+						connection_id = 1u;
+					}
+				}
+				lck_mtx_unlock(&apple80211_lock);
 				post(EVENT_SSID_CHANGED, &ssid, sizeof(ssid));
 				post(EVENT_BSSID_CHANGED, &bssid, sizeof(bssid));
 				post(EVENT_LINK_CHANGED, &link, sizeof(link));
@@ -1506,6 +1535,8 @@ redwood_apple80211_event(enum redwood_sta_event event, int status)
 		}
 		lck_mtx_lock(&apple80211_lock);
 		last_deauth_reason = apple80211_link_deauth_reason(status);
+		link_is_up = (status == 1);
+		connection_id = apple80211_next_connection_id(connection_id, status);
 		if (status != 1) {
 			last_lqm_ns = 0;
 		}

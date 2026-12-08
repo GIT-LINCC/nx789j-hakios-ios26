@@ -184,11 +184,12 @@ wlan_is_ctrl_l2_frame(const uint8_t *eth, size_t len)
 	}
 	if (etype == 0x0800u && len >= 14u + 20u) {
 		size_t ihl = (size_t)(eth[14] & 0x0fu) * 4u;
+		bool ip4_first_frag = ((eth[20] & 0x1fu) == 0u && eth[21] == 0u);
 		if (ihl >= 20u && len >= 14u + ihl) {
 			if (eth[23] == 2u) {
 				return true;    /* IGMP group membership */
 			}
-			if (eth[23] == 17u && len >= 14u + ihl + 8u) {
+			if (ip4_first_frag && eth[23] == 17u && len >= 14u + ihl + 8u) {
 				const uint8_t *udp = eth + 14u + ihl;
 				uint16_t sp = (uint16_t)((uint16_t)udp[0] << 8 | udp[1]);
 				uint16_t dp = (uint16_t)((uint16_t)udp[2] << 8 | udp[3]);
@@ -265,7 +266,8 @@ wlan_is_arp_ndp_dhcp_frame(const uint8_t *eth, size_t len)
 	}
 	if (etype == 0x0800u && len >= 14u + 20u) {
 		size_t ihl = (size_t)(eth[14] & 0x0fu) * 4u;
-		if (ihl >= 20u && eth[23] == 17u && len >= 14u + ihl + 8u) {
+		bool ip4_first_frag = ((eth[20] & 0x1fu) == 0u && eth[21] == 0u);
+		if (ihl >= 20u && ip4_first_frag && eth[23] == 17u && len >= 14u + ihl + 8u) {
 			const uint8_t *udp = eth + 14u + ihl;
 			uint16_t sp = (uint16_t)((uint16_t)udp[0] << 8 | udp[1]);
 			uint16_t dp = (uint16_t)((uint16_t)udp[2] << 8 | udp[3]);
@@ -287,6 +289,36 @@ wlan_is_arp_ndp_dhcp_frame(const uint8_t *eth, size_t len)
 			uint16_t dp = (uint16_t)((uint16_t)udp[2] << 8 | udp[3]);
 			return (sp == 546u && dp == 547u) || (sp == 547u && dp == 546u);
 		}
+	}
+	return false;
+}
+
+static inline bool
+wlan_is_dns_udp_frame(const uint8_t *eth, size_t len)
+{
+	uint16_t etype;
+
+	/* Unicast IPv4/IPv6 UDP port 53 DNS (excludes multicast/broadcast & port 5353 mDNS). */
+	if (eth == NULL || len < 14u || (eth[0] & 1u) != 0u) {
+		return false;
+	}
+	etype = (uint16_t)((uint16_t)eth[12] << 8 | eth[13]);
+	if (etype == 0x0800u && len >= 14u + 20u) {
+		size_t ihl = (size_t)(eth[14] & 0x0fu) * 4u;
+		bool ip4_first_frag = ((eth[20] & 0x1fu) == 0u && eth[21] == 0u);
+		if (ihl >= 20u && ip4_first_frag && eth[23] == 17u && len >= 14u + ihl + 8u) {
+			const uint8_t *udp = eth + 14u + ihl;
+			uint16_t sp = (uint16_t)((uint16_t)udp[0] << 8 | udp[1]);
+			uint16_t dp = (uint16_t)((uint16_t)udp[2] << 8 | udp[3]);
+			return sp == 53u || dp == 53u;
+		}
+		return false;
+	}
+	if (etype == 0x86ddu && len >= 14u + 40u + 8u && eth[14u + 6u] == 17u) {
+		const uint8_t *udp = eth + 14u + 40u;
+		uint16_t sp = (uint16_t)((uint16_t)udp[0] << 8 | udp[1]);
+		uint16_t dp = (uint16_t)((uint16_t)udp[2] << 8 | udp[3]);
+		return sp == 53u || dp == 53u;
 	}
 	return false;
 }
@@ -468,15 +500,39 @@ wlan_classify_deauth_reason(int reason, bool *is_inact_out, bool *is_auth_out)
 	}
 }
 
+static inline uint32_t
+wlan_effective_stage(uint32_t raw_stage, uint32_t sta_state)
+{
+	if (raw_stage < 5u || sta_state == 0u) {
+		return raw_stage;
+	}
+	if (sta_state == NW_STA_UP) {
+		return 8u;
+	}
+	if (sta_state >= NW_STA_AUTH && sta_state <= NW_STA_KEYS) {
+		return 7u;
+	}
+	if (sta_state == NW_STA_SCANNING) {
+		return 5u;
+	}
+	if (sta_state == NW_STA_IDLE && raw_stage >= 7u) {
+		return 6u;
+	}
+	return raw_stage;
+}
+
 static inline void
-wlan_classify_join_transition(bool was_associated, bool prev_valid, bool same_ssid,
+wlan_classify_join_transition_ex(bool was_associated, bool prev_valid, bool same_ssid,
     bool same_bssid, bool same_freq, uint64_t now_ms, uint64_t lost_ms,
-    bool *is_roam_out, bool *is_rejoin_out)
+    bool *is_roam_out, bool *is_rejoin_out, bool *is_net_switch_out)
 {
 	bool is_roam = false;
 	bool is_rejoin = false;
+	bool is_net_switch = false;
 
-	if (was_associated && same_ssid && (!same_bssid || !same_freq)) {
+	if (was_associated && prev_valid && !same_ssid) {
+		is_net_switch = true;   /* explicit hotspot / SSID switch while associated */
+	} else if (was_associated && same_ssid && (!same_bssid || !same_freq)) {
 		is_roam = true;         /* active BSSID or 2.4/5/6 GHz band roam while associated */
 	} else if (!was_associated && prev_valid && same_ssid &&
 	    lost_ms != 0ULL && now_ms >= lost_ms && (now_ms - lost_ms) <= 60000ULL) {
@@ -491,6 +547,18 @@ wlan_classify_join_transition(bool was_associated, bool prev_valid, bool same_ss
 	if (is_rejoin_out != NULL) {
 		*is_rejoin_out = is_rejoin;
 	}
+	if (is_net_switch_out != NULL) {
+		*is_net_switch_out = is_net_switch;
+	}
+}
+
+static inline void
+wlan_classify_join_transition(bool was_associated, bool prev_valid, bool same_ssid,
+    bool same_bssid, bool same_freq, uint64_t now_ms, uint64_t lost_ms,
+    bool *is_roam_out, bool *is_rejoin_out)
+{
+	wlan_classify_join_transition_ex(was_associated, prev_valid, same_ssid, same_bssid, same_freq,
+	    now_ms, lost_ms, is_roam_out, is_rejoin_out, NULL);
 }
 
 /* Strictly zero-PII read-only snapshot rendered by sysctl hw.nx789j_wifi_stats. */
@@ -550,6 +618,8 @@ struct wlan_wifi_stats_snap {
 	uint32_t weak_sig;
 	uint32_t weak_holds;
 	uint64_t arp_ndp_rx;
+	/* Wave-7 explicit hotspot/SSID switch telemetry (strictly zero-PII). */
+	uint32_t net_switch;
 };
 
 static inline size_t
@@ -572,7 +642,7 @@ wlan_format_wifi_stats(char *buf, size_t cap, const struct wlan_wifi_stats_snap 
 	    "boot_ms=%u ctrl_tx=%llu ctrl_tx_drop=%llu "
 	    "join_ok=%u join_fail=%u join_nf=%u join_to=%u join_key=%u join_rej=%u "
 	    "nf_retry_ok=%u disc_to=%u deauth_inact=%u deauth_auth=%u "
-	    "dark_mcast_drop=%llu weak_sig=%u weak_holds=%u arp_ndp_rx=%llu",
+	    "dark_mcast_drop=%llu weak_sig=%u weak_holds=%u arp_ndp_rx=%llu net_switch=%u",
 	    s->stage, s->state, s->freq_mhz, s->rssi_dbm, s->aspm_armed, s->l1ss_ok,
 	    s->hp_live, s->hp_peak_kib, s->hp_oom, s->hp_bad_frees,
 	    s->hot_resets, s->power_cycles, s->rddm_seen, s->burst_yields, s->dark_wakes, s->hs_caps,
@@ -586,7 +656,7 @@ wlan_format_wifi_stats(char *buf, size_t cap, const struct wlan_wifi_stats_snap 
 	    s->join_ok, s->join_fail, s->join_nf, s->join_to, s->join_key, s->join_rej,
 	    s->nf_retry_ok, s->disc_to, s->deauth_inact, s->deauth_auth,
 	    (unsigned long long)s->dark_mcast_drop, s->weak_sig, s->weak_holds,
-	    (unsigned long long)s->arp_ndp_rx);
+	    (unsigned long long)s->arp_ndp_rx, s->net_switch);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;
@@ -605,8 +675,8 @@ static uint8_t tx_frame[REDWOOD_NET_FRAME_MAX];
 static uint64_t tx_frames, tx_dropped, rx_frames, dark_mcast_dropped, arp_ndp_rx_frames;
 static uint64_t tx_ring_full, tx_bp_retries, tx_bp_recovered, tx_oom, ctrl_fast_flushes;
 static uint64_t ctrl_tx_frames, ctrl_tx_dropped;
-static volatile uint64_t last_ctrl_tx_ms, last_traffic_ms, wlan_rssi_ema_state, wlan_rssi_sample_ms;
-static volatile uint32_t rx_batch_pending;
+static volatile uint64_t last_ctrl_tx_ms, last_dns_tx_ms, last_traffic_ms, wlan_rssi_ema_state, wlan_rssi_sample_ms;
+static volatile uint32_t rx_batch_pending, wlan_assoc_epoch, wlan_sta_state_cached;
 static volatile unsigned pkt_log_left;
 
 static uint64_t cont_ms(void);
@@ -693,6 +763,8 @@ struct hakios_dada_wlan_link_hint {
 	uint64_t dark_drop;
 	uint32_t weak_sig;
 	uint32_t ctrl_tx_recent;
+	uint32_t assoc_epoch;
+	uint32_t sta_state;
 };
 
 void hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out);
@@ -713,7 +785,7 @@ hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out)
 void
 hakios_dada_wlan_get_link_hint(struct hakios_dada_wlan_link_hint *out)
 {
-	uint64_t lctx;
+	uint64_t lctx, ldns;
 
 	if (out == NULL) {
 		return;
@@ -723,10 +795,15 @@ hakios_dada_wlan_get_link_hint(struct hakios_dada_wlan_link_hint *out)
 	out->dark_drop = __atomic_load_n(&dark_mcast_dropped, __ATOMIC_RELAXED);
 	out->weak_sig = wlan_rssi_is_weak_cached() ? 1u : 0u;
 	out->ctrl_tx_recent = 0u;
+	out->assoc_epoch = __atomic_load_n(&wlan_assoc_epoch, __ATOMIC_ACQUIRE);
+	out->sta_state = __atomic_load_n(&wlan_sta_state_cached, __ATOMIC_ACQUIRE);
 	lctx = __atomic_load_n(&last_ctrl_tx_ms, __ATOMIC_ACQUIRE);
-	if (lctx != 0ULL) {
+	ldns = __atomic_load_n(&last_dns_tx_ms, __ATOMIC_ACQUIRE);
+	if (lctx != 0ULL || ldns != 0ULL) {
 		uint64_t now = cont_ms();
-		if (now >= lctx && (now - lctx) < 250ULL) {
+		/* 600 ms covers RFC 4861 MAX_RA_DELAY_TIME (500 ms) + DHCPv4 renew RTT; 150 ms covers bright DNS RTT. */
+		if ((lctx != 0ULL && now >= lctx && (now - lctx) < 600ULL) ||
+		    (ldns != 0ULL && now >= ldns && (now - ldns) < 150ULL)) {
 			out->ctrl_tx_recent = 1u;
 		}
 	}
@@ -812,20 +889,24 @@ link_transmit(mbuf_t packet, size_t length)
 		return false;
 	}
 	is_ctrl = wlan_is_ctrl_l2_frame(tx_frame, length);
+	bool is_dns = !is_ctrl && wlan_is_dns_udp_frame(tx_frame, length);
 	weak_sig = wlan_rssi_is_weak_cached();
 	for (;;) {
 		int rc = nw_wifi_tx(tx_frame, length);
 
 		if (rc == 0) {
+			uint64_t now_tx = cont_ms();
 			if (is_ctrl) {
-				__atomic_store_n(&last_ctrl_tx_ms, cont_ms(), __ATOMIC_RELEASE);
+				__atomic_store_n(&last_ctrl_tx_ms, now_tx, __ATOMIC_RELEASE);
+			} else if (is_dns) {
+				__atomic_store_n(&last_dns_tx_ms, now_tx, __ATOMIC_RELEASE);
 			}
 			wlan_wake_driver();
 			if (did_ring_bp) {
 				__atomic_fetch_add(&tx_bp_recovered, 1ULL, __ATOMIC_RELAXED);
 			}
 			__atomic_fetch_add(&tx_frames, 1ULL, __ATOMIC_RELAXED);
-			__atomic_store_n(&last_traffic_ms, cont_ms(), __ATOMIC_RELAXED);
+			__atomic_store_n(&last_traffic_ms, now_tx, __ATOMIC_RELAXED);
 			if (is_ctrl) {
 				__atomic_fetch_add(&ctrl_tx_frames, 1ULL, __ATOMIC_RELAXED);
 			}
@@ -890,7 +971,7 @@ static volatile uint64_t last_air_scan_ms, link_up_ms, last_lost_ms;
 static volatile bool vdev_dirty;
 static bool disconnecting_expected;
 static volatile uint32_t disconnect_count, link_loss_count, deauth_count, bmiss_loss_count;
-static volatile uint32_t dark_scan_coalesced, scan_coalesced, roam_count, rejoin_count;
+static volatile uint32_t dark_scan_coalesced, scan_coalesced, roam_count, rejoin_count, net_switch_count;
 static volatile uint32_t join_ok_count, join_fail_count, join_nf_count, join_to_count;
 static volatile uint32_t join_key_count, join_rej_count, nf_retry_ok_count, disc_to_count;
 static volatile uint32_t deauth_inact_count, deauth_auth_count;
@@ -925,6 +1006,7 @@ ev_join(int result)
 	__atomic_store_n(&ev_join_result, result, __ATOMIC_RELEASE);
 	if (result == NW_RES_OK) {
 		__atomic_store_n(&link_up_ms, cont_ms(), __ATOMIC_RELEASE);
+		__atomic_store_n(&wlan_sta_state_cached, NW_STA_UP, __ATOMIC_RELEASE);
 		__atomic_store_n(&pkt_log_left, 20u, __ATOMIC_RELEASE);
 		if (!redwood_sta_busy()) {
 			redwood_net_link_state(true);
@@ -932,8 +1014,10 @@ ev_join(int result)
 	} else {
 		__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&wlan_rssi_sample_ms, 0ULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&wlan_sta_state_cached, NW_STA_IDLE, __ATOMIC_RELEASE);
 		__atomic_store_n(&vdev_dirty, true, __ATOMIC_RELEASE);
 		redwood_net_link_state(false);
 	}
@@ -945,8 +1029,10 @@ ev_lost(int reason)
 {
 	__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);   /* force fresh air scan on immediate reconnect after drop */
+	__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&wlan_rssi_sample_ms, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&wlan_sta_state_cached, NW_STA_IDLE, __ATOMIC_RELEASE);
 	__atomic_store_n(&vdev_dirty, true, __ATOMIC_RELEASE);
 	redwood_net_link_state(false);
 	wlan_wake_driver();
@@ -1043,8 +1129,10 @@ sta_drain_disconnect(const char *why, bool clear_lost)
 
 	__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&wlan_rssi_sample_ms, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&wlan_sta_state_cached, NW_STA_IDLE, __ATOMIC_RELEASE);
 	if (clear_lost) {
 		__atomic_store_n(&last_lost_ms, 0ULL, __ATOMIC_RELEASE);
 	}
@@ -1175,7 +1263,8 @@ sysctl_nx789j_wifi_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 		nw_wifi_status_get(&st);
 	}
 	bool weak_sig = false;
-	snap.stage = (&nw_wifi_stats != NULL) ? __atomic_load_n(&nw_wifi_stats.stage, __ATOMIC_RELAXED) : 0u;
+	uint32_t raw_stage = (&nw_wifi_stats != NULL) ? __atomic_load_n(&nw_wifi_stats.stage, __ATOMIC_RELAXED) : 0u;
+	snap.stage = wlan_effective_stage(raw_stage, st.state);
 	snap.state = st.state;
 	snap.freq_mhz = st.freq_mhz;
 	snap.rssi_dbm = wlan_rssi_sample(&st, &weak_sig, false);
@@ -1227,6 +1316,7 @@ sysctl_nx789j_wifi_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	snap.weak_sig = weak_sig ? 1u : 0u;
 	snap.weak_holds = wd.wake_hold_caps;
 	snap.arp_ndp_rx = __atomic_load_n(&arp_ndp_rx_frames, __ATOMIC_RELAXED);
+	snap.net_switch = __atomic_load_n(&net_switch_count, __ATOMIC_RELAXED);
 	len = wlan_format_wifi_stats(buf, sizeof(buf), &snap);
 	return SYSCTL_OUT(req, buf, len + 1u);
 }
@@ -1504,8 +1594,10 @@ sta_join(const struct redwood_sta_join *what)
 			}
 		}
 		if (cur.state >= NW_STA_AUTH) {
+			bool switching_ssid = was_associated && prev_valid &&
+			    !(prev_ssid_len == (uint8_t)slen && (slen == 0 || memcmp(prev_ssid, what->ssid, slen) == 0));
 			say("switching network: draining previous state %u\n", cur.state);
-			sta_drain_disconnect("switching network", false);
+			sta_drain_disconnect("switching network", switching_ssid);
 		}
 	}
 
@@ -1591,7 +1683,7 @@ sta_join(const struct redwood_sta_join *what)
 		uint64_t now = cont_ms();
 		uint8_t new_bssid[6];
 		uint32_t new_freq = 0u;
-		bool is_roam = false, is_rejoin = false;
+		bool is_roam = false, is_rejoin = false, is_net_switch = false;
 
 		bzero(new_bssid, sizeof(new_bssid));
 		if (nw_wifi_status_get != NULL) {
@@ -1611,13 +1703,16 @@ sta_join(const struct redwood_sta_join *what)
 			bool same_bssid = !bssid_known || (memcmp(prev_bssid, new_bssid, 6) == 0);
 			bool same_freq = !(prev_valid && prev_freq != 0u && new_freq != 0u && prev_freq != new_freq);
 
-			wlan_classify_join_transition(was_associated, prev_valid, same_ssid, same_bssid, same_freq,
-			    now, __atomic_load_n(&last_lost_ms, __ATOMIC_ACQUIRE), &is_roam, &is_rejoin);
+			wlan_classify_join_transition_ex(was_associated, prev_valid, same_ssid, same_bssid, same_freq,
+			    now, __atomic_load_n(&last_lost_ms, __ATOMIC_ACQUIRE), &is_roam, &is_rejoin, &is_net_switch);
 			if (is_roam) {
 				__atomic_fetch_add(&roam_count, 1u, __ATOMIC_RELAXED);
 			}
 			if (is_rejoin) {
 				__atomic_fetch_add(&rejoin_count, 1u, __ATOMIC_RELAXED);
+			}
+			if (is_net_switch) {
+				__atomic_fetch_add(&net_switch_count, 1u, __ATOMIC_RELAXED);
 			}
 			__atomic_store_n(&last_lost_ms, 0ULL, __ATOMIC_RELEASE);
 		}
@@ -1630,6 +1725,8 @@ sta_join(const struct redwood_sta_join *what)
 		last_joined_freq = new_freq;
 		last_joined_valid = true;
 		__atomic_store_n(&link_up_ms, now, __ATOMIC_RELEASE);
+		__atomic_store_n(&wlan_sta_state_cached, NW_STA_UP, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&wlan_assoc_epoch, 1u, __ATOMIC_ACQ_REL);
 		__atomic_fetch_add(&join_ok_count, 1u, __ATOMIC_RELAXED);
 		if (used_nf_retry) {
 			__atomic_fetch_add(&nf_retry_ok_count, 1u, __ATOMIC_RELAXED);
@@ -1771,6 +1868,7 @@ hakios_dada_wlan_poll(void)
 			rssi_at = now;
 			bzero(&st, sizeof(st));
 			nw_wifi_status_get(&st);
+			__atomic_store_n(&wlan_sta_state_cached, st.state, __ATOMIC_RELEASE);
 			(void)wlan_rssi_sample(&st, NULL, true);
 		}
 	}
