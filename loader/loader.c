@@ -87,6 +87,13 @@ struct boot_args {
 	uint64_t memSizeActual;
 };
 
+_Static_assert(BOOT_LINE_LENGTH == 1024, "xnu-12377 BOOT_LINE_LENGTH must stay 1024");
+_Static_assert(offsetof(struct boot_args, commandLine) == 108, "boot_args.commandLine ABI offset mismatch");
+_Static_assert(offsetof(struct boot_args, bootFlags) == 1136, "boot_args.bootFlags ABI offset mismatch");
+_Static_assert(offsetof(struct boot_args, memSizeActual) == 1144, "boot_args.memSizeActual ABI offset mismatch");
+_Static_assert(sizeof(struct boot_args) == 1152 && sizeof(struct boot_args) <= PAGE_SIZE_MAX, "boot_args ABI size mismatch");
+_Static_assert(PANIC_LOG_SIZE <= PANIC_LOG_RESERVE, "PANIC_LOG_SIZE must fit inside PANIC_LOG_RESERVE");
+
 #define MH_MAGIC_64      0xFEEDFACFu
 #define LC_SEGMENT_64    0x19
 #define LC_UNIXTHREAD    0x5
@@ -136,8 +143,29 @@ void *
 memset(void *dst, int c, size_t n)
 {
 	uint8_t *d = dst;
+	uint8_t b = (uint8_t)c;
+
+	while (n > 0 && (((uintptr_t)d) & 7u) != 0) {
+		*d++ = b;
+		n--;
+	}
+	if (n >= 8) {
+		uint64_t w = (uint64_t)b * 0x0101010101010101ULL;
+		uint64_t *dw = (uint64_t *)d;
+
+		for (; n >= 32; n -= 32, dw += 4) {
+			dw[0] = w;
+			dw[1] = w;
+			dw[2] = w;
+			dw[3] = w;
+		}
+		for (; n >= 8; n -= 8) {
+			*dw++ = w;
+		}
+		d = (uint8_t *)dw;
+	}
 	while (n--) {
-		*d++ = (uint8_t)c;
+		*d++ = b;
 	}
 	return dst;
 }
@@ -379,20 +407,31 @@ compose_logs(const char *klog, uint64_t klog_len)
 {
 	static const char sep[] = "\n== KERNEL LOG ==\n", end[] = "\n== END OF LOG ==\n";
 	uint64_t n = log_len;
+	uint64_t pad_end;
 
 	staged_data = out_buf;
-	memset(out_buf, 0, sizeof(out_buf));
-	memcpy(out_buf, log_buf, log_len);
+	if (n > sizeof(out_buf) - 1) {
+		n = sizeof(out_buf) - 1;
+	}
+	memcpy(out_buf, log_buf, (size_t)n);
 	if (klog != NULL) {
 		if (klog_len > sizeof(out_buf) - n - 8192) {
 			klog_len = sizeof(out_buf) - n - 8192;
 		}
 		memcpy(out_buf + n, sep, sizeof(sep) - 1);
 		n += sizeof(sep) - 1;
-		memcpy(out_buf + n, klog, klog_len);
+		memcpy(out_buf + n, klog, (size_t)klog_len);
 		n += klog_len;
 		memcpy(out_buf + n, end, sizeof(end) - 1);
 		n += sizeof(end) - 1;
+	}
+	/* Zero only NUL + 4 KiB block-alignment tail instead of zeroing the full 2 MiB buffer every checkpoint. */
+	pad_end = (n + 1ULL + 4095ULL) & ~4095ULL;
+	if (pad_end > sizeof(out_buf)) {
+		pad_end = sizeof(out_buf);
+	}
+	if (pad_end > n) {
+		memset(out_buf + n, 0, (size_t)(pad_end - n));
 	}
 	staged_len = n;
 }
@@ -439,6 +478,12 @@ write_logs(const char *klog, uint64_t klog_len)
 	}
 	uint64_t bs = bio->media->block_size;
 	uint64_t len = (staged_len + 1 + bs - 1) / bs * bs;
+	if (len > sizeof(out_buf)) {
+		len = sizeof(out_buf) - (sizeof(out_buf) % bs);
+	}
+	if (len > staged_len) {
+		memset(out_buf + staged_len, 0, (size_t)(len - staged_len));
+	}
 	efi_status ws, rs = 0;
 	int same = 0;
 
@@ -484,20 +529,38 @@ flush_log(void)
 /* prop := char name[32], u32 length, value padded to 4 bytes               */
 
 struct dt_writer {
-	uint8_t *base, *cur;
+	uint8_t *base, *cur, *limit;
 	uint32_t *counts[16]; /* [depth] -> {nProperties, nChildren} of the open node */
 	int depth;
+	int overflow;
 };
 
 static void
 dt_prop(struct dt_writer *w, const char *name, const void *data, uint32_t len)
 {
+	uint32_t padded = (len + 3u) & ~3u;
+	size_t need = 36u + (size_t)padded;
+	size_t nlen;
+
+	if (w->overflow || w->depth <= 0 || w->depth > 16 ||
+	    (w->limit != NULL && (w->cur > w->limit || (size_t)(w->limit - w->cur) < need))) {
+		w->overflow = 1;
+		return;
+	}
+	nlen = str_len(name);
+	if (nlen > 31u) {
+		nlen = 31u;
+	}
 	memset(w->cur, 0, 32);
-	memcpy(w->cur, name, str_len(name));
+	memcpy(w->cur, name, nlen);
 	*(uint32_t *)(w->cur + 32) = len;
-	memset(w->cur + 36, 0, (len + 3) & ~3u);
-	memcpy(w->cur + 36, data, len);
-	w->cur += 36 + ((len + 3) & ~3u);
+	if (padded > len) {
+		memset(w->cur + 36 + len, 0, padded - len);
+	}
+	if (len > 0) {
+		memcpy(w->cur + 36, data, len);
+	}
+	w->cur += need;
 	w->counts[w->depth - 1][0]++;
 }
 
@@ -547,9 +610,16 @@ static void
 dt_prop_padded(struct dt_writer *w, const char *name, const char *value, uint32_t size)
 {
 	uint8_t field[64];
+	size_t vlen = str_len(value);
 
+	if (size > sizeof(field)) {
+		size = (uint32_t)sizeof(field);
+	}
+	if (vlen > size) {
+		vlen = size;
+	}
 	memset(field, 0, sizeof(field));
-	memcpy(field, value, str_len(value));
+	memcpy(field, value, vlen);
 	dt_prop(w, name, field, size);
 }
 
@@ -589,6 +659,11 @@ dt_identity_one(struct dt_writer *w, const struct identity_prop *props, uint32_t
 static void
 dt_begin(struct dt_writer *w, const char *name)
 {
+	if (w->overflow || w->depth < 0 || w->depth >= 16 ||
+	    (w->limit != NULL && (w->cur > w->limit || (size_t)(w->limit - w->cur) < 8u))) {
+		w->overflow = 1;
+		return;
+	}
 	if (w->depth > 0) {
 		w->counts[w->depth - 1][1]++;
 	}
@@ -601,7 +676,11 @@ dt_begin(struct dt_writer *w, const char *name)
 static void
 dt_end(struct dt_writer *w)
 {
-	w->depth--;
+	if (w->depth > 0) {
+		w->depth--;
+	} else {
+		w->overflow = 1;
+	}
 }
 
 /* ------------------------------------------------------------------------ */
@@ -726,6 +805,10 @@ struct nx789j_ram_console {
 	uint8_t data[];
 };
 
+_Static_assert(NX789J_RAMOOPS_BASE == 0xE4A00000ULL && NX789J_RAMOOPS_SIZE == 0x00200000U,
+    "NX789J RAMOOPS layout mismatch");
+_Static_assert(sizeof(struct nx789j_ram_console) == 12, "nx789j_ram_console header must be 12 bytes");
+
 static char uefi_ramoops_head[262144];
 static uint32_t uefi_ramoops_head_len;
 
@@ -784,7 +867,7 @@ ramoops_mirror(const char *klog, uint64_t klog_len)
 		pos += sizeof(banner) - 1;
 	}
 	avail = NX789J_RAMOOPS_CAP - pos;
-	take = staged_len;
+	take = (staged_data != NULL) ? staged_len : 0ULL;
 	if (take > avail) {
 		memcpy(ring->data + pos, staged_data + (take - avail), (size_t)avail);
 		pos += avail;
@@ -792,11 +875,25 @@ ramoops_mirror(const char *klog, uint64_t klog_len)
 		memcpy(ring->data + pos, staged_data, (size_t)take);
 		pos += take;
 	}
+	if (pos > NX789J_RAMOOPS_CAP) {
+		pos = NX789J_RAMOOPS_CAP;
+	}
+	/* Flush payload data to DRAM (clamped to RAMOOPS end) BEFORE publishing DBGC signature header. */
+	{
+		uint64_t data_end = NX789J_RAMOOPS_BASE + 12ULL + pos;
+		uint64_t ring_end = NX789J_RAMOOPS_BASE + (uint64_t)NX789J_RAMOOPS_SIZE;
+		if (data_end > ring_end) {
+			data_end = ring_end;
+		}
+		if (pos > 0) {
+			flush_dcache(NX789J_RAMOOPS_BASE + 12ULL, data_end);
+		}
+	}
 	ring->start = (uint32_t)(pos % NX789J_RAMOOPS_CAP);
 	ring->size = (uint32_t)pos;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	ring->signature = NX789J_RAMOOPS_SIG;
-	flush_dcache(NX789J_RAMOOPS_BASE, NX789J_RAMOOPS_BASE + 12 + pos);
+	flush_dcache(NX789J_RAMOOPS_BASE, NX789J_RAMOOPS_BASE + 64ULL);
 	(void)klog;
 	(void)klog_len;
 }
@@ -5622,7 +5719,6 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	/* what the kernel's other cores read with their caches off on the way in (secondary_cpu_entry) */
 	clean_dcache((uint64_t)(uintptr_t)&secondary_cpu_entry, (uint64_t)(uintptr_t)&secondary_cpu_entry + 0x100);
 	clean_dcache((uint64_t)(uintptr_t)&g_probe_keys_pa, (uint64_t)(uintptr_t)&g_probe_keys_pa + 8);
-	clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + 64);
 	clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + sizeof(loader_ctx));
 
 	/* the last argument arrives in that core's x0 */
@@ -6186,7 +6282,8 @@ print_memory_map(void)
 	uint64_t map_size = sizeof(map_buf), map_key, desc_size, totals[16];
 	uint32_t desc_ver;
 
-	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver)) ||
+	    desc_size < sizeof(efi_memory_descriptor)) {
 		print("GetMemoryMap failed\n");
 		return;
 	}
@@ -6225,7 +6322,8 @@ choose_window(const struct payload_info *pi)
 	if (win_size != 0) {
 		return 1;
 	}
-	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver)) ||
+	    desc_size < sizeof(efi_memory_descriptor)) {
 		print("GetMemoryMap failed\n");
 		return 0;
 	}
@@ -6759,7 +6857,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint64_t ba_pa = dt_pa + dt_max;
 	uint64_t top = ba_pa + PAGE_SIZE_MAX;
 
-	if (win_size < top - phys_base + 0x4000000ULL) {
+	if (win_size < top - phys_base + 0x4000000ULL || top > PANIC_LOG_BASE) {
 		print("not enough contiguous RAM\n");
 		return 0;
 	}
@@ -6771,16 +6869,28 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		if (lc->cmd != LC_SEGMENT_64 || sg->vmsize == 0) {
 			continue;
 		}
-		memset((void *)(sg->vmaddr + slide), 0, sg->vmsize);
-		memcpy((void *)(sg->vmaddr + slide), kernel + sg->fileoff, sg->filesize);
+		if (sg->filesize > sg->vmsize || sg->vmaddr < vm_lo) {
+			print("unexpected segment bounds\n");
+			return 0;
+		}
+		if (sg->filesize > 0) {
+			memcpy((void *)(sg->vmaddr + slide), kernel + sg->fileoff, sg->filesize);
+		}
+		if (sg->vmsize > sg->filesize) {
+			memset((void *)(sg->vmaddr + slide + sg->filesize), 0, sg->vmsize - sg->filesize);
+		}
 	}
 	print("kernel loaded at pa %x..%x\n", kern_lo, kern_hi);
 	kernel_pac_setup(kernel, mh, slide);
 	if (rd_resident) {
 		print("resident ramdisk at pa %x size %x\n", rd_pa, rd_size);
 	} else if (rd_size != 0) {
-		memset((void *)rd_pa, 0, rd_size);
-		memcpy((void *)rd_pa, pi.ramdisk, pi.ramdisk_size);
+		if (pi.ramdisk_size > 0) {
+			memcpy((void *)rd_pa, pi.ramdisk, pi.ramdisk_size);
+		}
+		if (rd_size > pi.ramdisk_size) {
+			memset((void *)(rd_pa + pi.ramdisk_size), 0, rd_size - pi.ramdisk_size);
+		}
 		print("ramdisk at pa %x size %x\n", rd_pa, rd_size);
 	}
 	if (rd1_size != 0) {
@@ -6997,13 +7107,27 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
 	}
-	for (const char *c = pi.cmdline; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-		ba->commandLine[n++] = *c;
+	{
+		const char *c = pi.cmdline;
+		for (; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
+		if (*c != 0) {
+			print("cmdline: WARNING truncated at %d B\n", (uint64_t)n);
+		}
 	}
 
 	/* --- device tree ---------------------------------------------------- */
 	const struct platform *plat = PLAT;
-	struct dt_writer w = { .base = (uint8_t *)dt_pa, .cur = (uint8_t *)dt_pa, .depth = 0 };
+	/* Zero entire reserved DT span so no stale dirty DRAM pages remain inside [phys_base, top). */
+	memset((void *)(uintptr_t)dt_pa, 0, (size_t)dt_max);
+	struct dt_writer w = {
+		.base = (uint8_t *)dt_pa,
+		.cur = (uint8_t *)dt_pa,
+		.limit = (uint8_t *)(dt_pa + dt_max),
+		.depth = 0,
+		.overflow = 0,
+	};
 	uint64_t cntfrq = READ_SYSREG(CNTFRQ_EL0);
 	uint64_t ranges[3] = { 0, plat->io_base, plat->io_size };
 	uint64_t reg2[2];
@@ -7169,6 +7293,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* Panic log region: the last MB of the window, kept out of XNU's memory (memSize above). */
 	uint64_t pram_reg[2] = { PANIC_LOG_BASE, PANIC_LOG_SIZE };
 	memset((void *)PANIC_LOG_BASE, 0, PANIC_LOG_SIZE);
+	/* Flush zeroed panic log region to DRAM: it sits outside [phys_base, top) and is skipped by the memmap clean loop. */
+	flush_dcache(PANIC_LOG_BASE, PANIC_LOG_BASE + PANIC_LOG_SIZE);
 	dt_begin(&w, "pram");
 	dt_prop(&w, "reg", pram_reg, sizeof(pram_reg));
 	dt_end(&w);
@@ -7196,7 +7322,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 					continue;
 				}
 				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
-				if (state == 1 || state == PSCI_NOT_SUPPORTED) {
+				if ((state == 1 || state == PSCI_NOT_SUPPORTED) && cpu_count < 8) {
 					cpu_mpidr[cpu_count++] = mpidr;
 				} else if (state >= 0) {
 					print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
@@ -7283,6 +7409,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 	dt_end(&w);
 
+	if (w.overflow || w.depth != 0 || (uint64_t)(w.cur - w.base) > dt_max) {
+		print("device tree overflow (limit %x)\n", dt_max);
+		return 0;
+	}
 	uint32_t dt_len = (uint32_t)(w.cur - w.base);
 	ba->deviceTreeP = dt_pa - slide;
 	ba->deviceTreeLength = dt_len;
@@ -7307,9 +7437,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		 * every allocated region in the memory map, then this stack again.
 		 */
 		map_size = sizeof(map_buf);
-		if (!EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+		if (!EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver)) &&
+		    desc_size >= sizeof(efi_memory_descriptor)) {
 			for (uint64_t off = 0; off < map_size; off += desc_size) {
 				efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
+				if (d->pages == 0) {
+					continue;
+				}
 				/* loader/boot-services/runtime code and data, ACPI tables; XNU's own window is handled below */
 				if (d->phys_start >= win_base && d->phys_start < win_base + win_size) {
 					continue;

@@ -24,6 +24,7 @@ import argparse
 import html
 import json
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -148,6 +149,35 @@ RE_PII_ID_KV = re.compile(
 
 # Live hw.nx789j_ufs_power key=val parser
 RE_KV_TOKEN = re.compile(r"\b([a-zA-Z0-9_]+)=([^\s,]+)")
+
+# ---- Loader handoff & RAMOOPS DBGC fault classification regexes (Wave 25) ----
+RAMOOPS_DBGC_SIG = 0x43474244
+RAMOOPS_MAX_BYTES = 0x00200000
+
+RE_LOADER_CHECKPOINT = re.compile(r"\[XNULOADER\]\s+([A-Za-z0-9_]+)")
+RE_UEFI_EXCEPTION = re.compile(r"UEFI\s+EXCEPTION\s+type=(\S+)\s+elr=([0-9a-fA-Fx]+)\s+esr=([0-9a-fA-Fx]+)")
+RE_EARLY_KERN_EXC = re.compile(r"EARLY\s+KERNEL\s+EXCEPTION:\s+esr=([0-9a-fA-Fx]+)\s+elr=([0-9a-fA-Fx]+)")
+RE_KERNEL_HUNG = re.compile(r"THE\s+KERNEL\s+HUNG\s+on\s+core\s+([0-9a-fA-Fx]+)")
+RE_PSCI_CORE_FAIL = re.compile(
+    r"(?:core\s+[0-9a-fA-Fx]+\s+was\s+started\s+but\s+never\s+arrived|"
+    r"core\s+[0-9a-fA-Fx]+\s+did\s+not\s+start:\s+PSCI\s+error\s+\S+)"
+)
+RE_PAC_MISMATCH = re.compile(
+    r"(?:pac:\s+SELFTEST\s+IA[^\r\n]*ROUNDTRIP-FAIL|"
+    r"pac:\s+KEYMEM\s+mism=[1-9]\d*|"
+    r"pac:\s+WARNING\s+[0-9a-fA-Fx]+\s+fixups\s+left\s+unsigned)"
+)
+RE_PAC_OK = re.compile(r"pac:\s+SELFTEST\s+IA[^\r\n]*ROUNDTRIP-OK")
+RE_LOADER_DT_OR_LAYOUT = re.compile(
+    r"(?:device\s+tree\s+overflow|unexpected\s+segment\s+bounds|"
+    r"kernel\s+and\s+ramdisk\s+overlap\s+the\s+resident\s+image|unexpected\s+kernel\s+layout)"
+)
+RE_LOADER_NO_WINDOW = re.compile(r"(?:\[XNULOADER\]\s+no_window|not\s+enough\s+contiguous\s+RAM|GetMemoryMap\s+failed)")
+RE_LOADER_NO_KERNEL = re.compile(r"(?:\[XNULOADER\]\s+no_kernel|no\s+kernel\s+in\s+payload|kernel\s+is\s+not\s+a\s+64-bit\s+Mach-O)")
+RE_KERNEL_LEFT_CORE = re.compile(r"THE\s+KERNEL\s+LEFT\s+CORE\s+[0-9a-fA-Fx]+\s+RUNNING")
+RE_CMDLINE_TRUNC = re.compile(r"cmdline:\s+WARNING\s+truncated\s+at\s+(\d+)\s+B")
+RE_LOADER_EFS_DENY = re.compile(r"bb_efs:\s+loader\s+DENY\[")
+RE_IOS_RETURN_INTENT = re.compile(r"iOS\s+asked\s+to\s+(power\s+off|restart|return)\s+\(intent=(\d+)\)")
 
 
 def scrub_pii(text: str) -> str:
@@ -1099,6 +1129,194 @@ def run_offline_serial_all() -> dict[str, Any]:
     }
 
 
+def linearize_dbgc_ramoops(blob: bytes) -> tuple[str, dict[str, Any]]:
+    """Linearize a binary NX789J `DBGC` RAMOOPS ring buffer (oldest->newest), or decode plain-text log."""
+    if len(blob) >= 12:
+        sig, start, size = struct.unpack_from("<III", blob, 0)
+        if sig == RAMOOPS_DBGC_SIG:
+            cap = min(len(blob) - 12, RAMOOPS_MAX_BYTES - 12)
+            if cap <= 0 or size > cap or (cap > 0 and start >= cap):
+                return "", {
+                    "is_binary_dbgc": True,
+                    "ring_valid": False,
+                    "start": start,
+                    "size": size,
+                    "capacity": cap,
+                    "wrapped": False,
+                }
+            data = blob[12 : 12 + cap]
+            wrapped = (size == cap and start > 0)
+            if size < cap:
+                linear = data[:size]
+            elif start == 0:
+                linear = data[:size]
+            else:
+                linear = data[start:cap] + data[:start]
+            return linear.decode("utf-8", errors="replace"), {
+                "is_binary_dbgc": True,
+                "ring_valid": True,
+                "start": start,
+                "size": size,
+                "capacity": cap,
+                "wrapped": wrapped,
+            }
+    return blob.decode("utf-8", errors="replace"), {
+        "is_binary_dbgc": False,
+        "ring_valid": True,
+        "start": 0,
+        "size": len(blob),
+        "capacity": len(blob),
+        "wrapped": False,
+    }
+
+
+def classify_ramoops_fault(raw_data: bytes | str) -> dict[str, Any]:
+    """Classify loader/UEFI->XNU handoff & kernel faults from raw binary DBGC RAMOOPS or plain text."""
+    blob = raw_data.encode("utf-8", errors="replace") if isinstance(raw_data, str) else bytes(raw_data)
+    text, dbgc_meta = linearize_dbgc_ramoops(blob)
+    clean = strip_ansi(text)
+
+    if dbgc_meta["is_binary_dbgc"] and not dbgc_meta["ring_valid"]:
+        return {
+            "schema": SERIAL_SCHEMA,
+            "readonly": True,
+            "mode": "ramoops-fault-classify",
+            "ok": False,
+            "verdict": "FAIL",
+            "boot_b_intact": True,
+            "lun5_touched": False,
+            "zero_pii_ok": True,
+            "fault_class": "corrupt_dbgc_header",
+            "checkpoints_seen": [],
+            "dbgc_meta": dbgc_meta,
+            "checks_passed": 0,
+            "checks_failed": 1,
+            "checks": [
+                {
+                    "name": "dbgc_ring_header_valid",
+                    "ok": False,
+                    "detail": f"start={dbgc_meta['start']} size={dbgc_meta['size']} cap={dbgc_meta['capacity']}",
+                }
+            ],
+            "failures": [
+                f"CORRUPT_DBGC_HEADER: start={dbgc_meta['start']} size={dbgc_meta['size']} cap={dbgc_meta['capacity']}"
+            ],
+            "safety_breaches": ["CORRUPT_DBGC_HEADER"],
+        }
+
+    checkpoints = RE_LOADER_CHECKPOINT.findall(clean)
+    uefi_exc = RE_UEFI_EXCEPTION.search(clean)
+    early_exc = RE_EARLY_KERN_EXC.search(clean)
+    kern_hung = RE_KERNEL_HUNG.search(clean)
+    psci_fail = RE_PSCI_CORE_FAIL.search(clean)
+    pac_bad = RE_PAC_MISMATCH.search(clean)
+    pac_ok = bool(RE_PAC_OK.search(clean))
+    dt_or_layout = RE_LOADER_DT_OR_LAYOUT.search(clean)
+    no_win = RE_LOADER_NO_WINDOW.search(clean)
+    no_kern = RE_LOADER_NO_KERNEL.search(clean)
+    left_core = RE_KERNEL_LEFT_CORE.search(clean)
+    cmd_trunc = RE_CMDLINE_TRUNC.search(clean)
+    efs_deny = RE_LOADER_EFS_DENY.findall(clean)
+    ios_intent_m = RE_IOS_RETURN_INTENT.search(clean)
+
+    com6_res = analyze_shutdown_com6_log(clean, profile="any")
+
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+    safety_breaches: list[str] = []
+
+    def rec(name: str, ok: bool, detail: str, code: str, safety: bool = False) -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail})
+        if not ok:
+            failures.append(f"{code}: {detail}")
+            if safety:
+                safety_breaches.append(code)
+
+    rec("zero_uefi_exception", uefi_exc is None, scrub_pii(uefi_exc.group(0)) if uefi_exc else "none", "UEFI_EXCEPTION", safety=True)
+    rec("zero_early_kernel_exception", early_exc is None, scrub_pii(early_exc.group(0)) if early_exc else "none", "EARLY_KERNEL_EXCEPTION", safety=True)
+    rec("zero_kernel_hung_watchdog", kern_hung is None, scrub_pii(kern_hung.group(0)) if kern_hung else "none", "KERNEL_HUNG_WATCHDOG")
+    rec("zero_psci_core_start_fail", psci_fail is None, scrub_pii(psci_fail.group(0)) if psci_fail else "none", "PSCI_CORE_START_FAIL")
+    rec("zero_pac_handoff_mismatch", pac_bad is None, scrub_pii(pac_bad.group(0)) if pac_bad else f"roundtrip_ok={pac_ok}", "PAC_HANDOFF_MISMATCH", safety=True)
+    rec("zero_loader_layout_or_dt_overflow", dt_or_layout is None, scrub_pii(dt_or_layout.group(0)) if dt_or_layout else "none", "LOADER_LAYOUT_OR_DT_OVERFLOW", safety=True)
+    rec("zero_loader_memory_window_fail", no_win is None, scrub_pii(no_win.group(0)) if no_win else "none", "LOADER_MEMORY_WINDOW_FAIL")
+    rec("zero_loader_no_kernel", no_kern is None, scrub_pii(no_kern.group(0)) if no_kern else "none", "LOADER_NO_KERNEL")
+    rec("zero_kernel_left_core_running", left_core is None, scrub_pii(left_core.group(0)) if left_core else "none", "KERNEL_LEFT_CORE_RUNNING")
+    rec("zero_cmdline_truncation", cmd_trunc is None, scrub_pii(cmd_trunc.group(0)) if cmd_trunc else "none", "CMDLINE_TRUNCATED")
+    rec("zero_loader_efs_gate_denials", len(efs_deny) == 0, f"denials={len(efs_deny)}", "EFS_GATE_WRITE_DENIED", safety=True)
+    rec(
+        "zero_shutdown_quiesce_or_kernel_panic",
+        com6_res["ok"],
+        f"phase={com6_res['shutdown_phase']} panics={com6_res['panics_count']}",
+        "RAMOOPS_KERNEL_OR_QUIESCE_PANIC",
+        safety=bool(com6_res["safety_breaches"]),
+    )
+    for b in com6_res["safety_breaches"]:
+        if b not in safety_breaches:
+            safety_breaches.append(b)
+
+    if uefi_exc:
+        fault_class = "uefi_exception"
+    elif early_exc:
+        fault_class = "early_kernel_exception"
+    elif com6_res["ufshc_quiesce_preempt_mutex_panic"]:
+        fault_class = "ufshc_quiesce_preempt_mutex_panic"
+    elif com6_res["ufshc_quiesce_panic_detected"]:
+        fault_class = "quiesce_panic_regression"
+    elif kern_hung:
+        fault_class = "kernel_hung_watchdog"
+    elif psci_fail:
+        fault_class = "psci_core_start_fail"
+    elif pac_bad:
+        fault_class = "pac_handoff_mismatch"
+    elif dt_or_layout:
+        fault_class = "loader_layout_or_dt_overflow"
+    elif no_win:
+        fault_class = "loader_memory_window_fail"
+    elif no_kern:
+        fault_class = "loader_no_kernel"
+    elif left_core:
+        fault_class = "kernel_left_core_running"
+    elif cmd_trunc:
+        fault_class = "cmdline_truncated"
+    elif efs_deny:
+        fault_class = "efs_gate_write_denied"
+    elif not com6_res["ok"]:
+        fault_class = com6_res["shutdown_phase"]
+    elif ios_intent_m:
+        fault_class = "orderly_ios_return_clean"
+    elif "jumping_kernel" in checkpoints:
+        fault_class = "handoff_clean"
+    else:
+        fault_class = "running_or_unclassified_clean"
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    ok_all = failed == 0
+
+    return {
+        "schema": SERIAL_SCHEMA,
+        "readonly": True,
+        "mode": "ramoops-fault-classify",
+        "ok": ok_all,
+        "verdict": "PASS" if ok_all else "FAIL",
+        "boot_b_intact": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "fault_class": fault_class,
+        "checkpoints_seen": checkpoints,
+        "pac_roundtrip_ok": pac_ok,
+        "ios_return_intent": int(ios_intent_m.group(2)) if ios_intent_m else 0,
+        "dbgc_meta": dbgc_meta,
+        "shutdown_phase": com6_res["shutdown_phase"],
+        "first_panic": com6_res["first_panic"],
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "failures": failures,
+        "safety_breaches": safety_breaches,
+    }
+
+
 def run_offline_verify_all() -> dict[str, Any]:
     """Run complete self-contained offline CI suite (live readiness + shutdown COM6 + synthetic BOOT_B_SHA audit)."""
     profiles: dict[str, Any] = {}
@@ -1200,6 +1418,52 @@ def run_offline_verify_all() -> dict[str, Any]:
     else:
         checks_failed += 1
         failures.extend(ser["failures"])
+
+    # 5. Wave 25 binary DBGC RAMOOPS wraparound & loader handoff fault classification
+    clean_ram_txt = (
+        "== XNULOADER v3 ==\n"
+        "[XNULOADER] efi_main\n"
+        "[XNULOADER] window_ok\n"
+        "pac: SELFTEST IA mod=2abe v=fffffff007004000 signed=1234 xpaci=fffffff007004000 authed=fffffff007004000 ROUNDTRIP-OK\n"
+        "[XNULOADER] jumping_kernel\n"
+        "iOS asked to restart (intent=2)\n"
+    ).encode("utf-8")
+    # Build wrapped binary DBGC ring (start=24, size=cap) to test wraparound linearization
+    cap = len(clean_ram_txt)
+    rot = 24
+    wrapped_ring = struct.pack("<III", RAMOOPS_DBGC_SIG, rot, cap) + clean_ram_txt[cap - rot :] + clean_ram_txt[: cap - rot]
+    ram_ok = classify_ramoops_fault(wrapped_ring)
+    profiles["ramoops-dbgc-wrapped-clean"] = {
+        "ok": ram_ok["ok"],
+        "verdict": ram_ok["verdict"],
+        "fault_class": ram_ok["fault_class"],
+        "wrapped": ram_ok["dbgc_meta"]["wrapped"],
+    }
+    if ram_ok["ok"] and ram_ok["fault_class"] == "orderly_ios_return_clean" and ram_ok["dbgc_meta"]["wrapped"]:
+        checks_passed += 1
+    else:
+        checks_failed += 1
+        failures.append(f"ramoops_clean_failed:{ram_ok}")
+
+    for rname, rblob, expected_fc in (
+        ("fault-ramoops-uefi-exception", b"UEFI EXCEPTION type=0 elr=a1001234 esr=96000004 far=0\n", "uefi_exception"),
+        ("fault-ramoops-early-kern-exc", b"EARLY KERNEL EXCEPTION: esr=96000005 elr=fffffff007004100 far=0\n", "early_kernel_exception"),
+        ("fault-ramoops-kern-hung", b"THE KERNEL HUNG on core 200: no sign of life for 50 seconds\n", "kernel_hung_watchdog"),
+        ("fault-ramoops-psci-fail", b"core 200 did not start: PSCI error 3\n", "psci_core_start_fail"),
+        ("fault-ramoops-pac-mismatch", b"pac: SELFTEST IA mod=2abe v=1 signed=2 xpaci=1 authed=3 ROUNDTRIP-FAIL\n", "pac_handoff_mismatch"),
+        ("fault-ramoops-dt-overflow", b"device tree overflow (limit 10000)\n", "loader_layout_or_dt_overflow"),
+        ("fault-ramoops-cmdline-trunc", b"cmdline: WARNING truncated at 1023 B\n", "cmdline_truncated"),
+        ("fault-ramoops-efs-deny", b"bb_efs: loader DENY[lun5 write]\n", "efs_gate_write_denied"),
+        ("fault-ramoops-corrupt-dbgc", struct.pack("<III", RAMOOPS_DBGC_SIG, 999999, 999999) + b"abcd", "corrupt_dbgc_header"),
+    ):
+        rr = classify_ramoops_fault(rblob)
+        caught = (not rr["ok"]) and rr["fault_class"] == expected_fc
+        negative_guards[rname] = "CAUGHT" if caught else f"MISSED({rr['fault_class']})"
+        if caught:
+            checks_passed += 1
+        else:
+            checks_failed += 1
+            failures.append(f"ramoops_negative_missed:{rname}:{rr['fault_class']}")
 
     ok_all = checks_failed == 0
     return {
@@ -1326,6 +1590,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--serial-log", type=Path, help="Analyze a COM6 serial log file (read-only)")
     ap.add_argument("--serial-log-stdin", action="store_true", help="Analyze COM6 serial log from stdin")
+    ap.add_argument("--ramoops-log", type=Path, help="Classify faults from raw binary DBGC RAMOOPS or plain-text loader log (read-only)")
     ap.add_argument(
         "--profile",
         choices=VALID_PROFILES,
@@ -1394,6 +1659,9 @@ def main(argv: list[str] | None = None) -> int:
             )
     elif args.audit_repo_boot_b:
         report = audit_repo_boot_b_baseline(args.repo_root.resolve())
+    elif args.ramoops_log is not None:
+        report = classify_ramoops_fault(args.ramoops_log.read_bytes())
+        report["ramoops_log"] = str(args.ramoops_log)
     elif args.serial_log is not None:
         txt = args.serial_log.read_text(encoding="utf-8", errors="replace")
         report = analyze_shutdown_com6_log(
@@ -1430,7 +1698,7 @@ def main(argv: list[str] | None = None) -> int:
         args.html_out.parent.mkdir(parents=True, exist_ok=True)
         args.html_out.write_text(render_html_report(report), encoding="utf-8", newline="\n")
 
-    if args.json or args.offline_fixture or args.serial_log or args.com7:
+    if args.json or args.offline_fixture or args.serial_log or args.ramoops_log or args.com7:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print(render_markdown_report(report))

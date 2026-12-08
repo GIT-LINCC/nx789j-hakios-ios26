@@ -259,4 +259,8 @@ typedef struct {
 #define QCOM_CHARGER_EX_GUID     { 0x6edc8a6d, 0x2663, 0x43cd, { 0x90, 0xff, 0x46, 0x21, 0xff, 0xd1, 0x0d, 0xf5 } }
 #define QCOM_CHARGER_GUID        { 0x21bfb78b, 0x02ea, 0x4ab7, { 0x99, 0x40, 0xb5, 0x8a, 0x2a, 0xd6, 0x58, 0x29 } }
 
+_Static_assert(sizeof(efi_table_header) == 24, "EFI_TABLE_HEADER ABI must be 24 bytes");
+_Static_assert(sizeof(efi_memory_descriptor) == 40, "EFI_MEMORY_DESCRIPTOR ABI must be 40 bytes");
+_Static_assert(sizeof(efi_partition_info) == 144, "EFI_PARTITION_INFO packed ABI must be 144 bytes");
+
 #endif /* XNULOADER_EFI_H */

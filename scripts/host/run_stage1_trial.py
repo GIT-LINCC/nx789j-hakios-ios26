@@ -19,10 +19,46 @@ from slot_retry import SECTOR, single_trial, validate  # noqa: E402
 
 SERVICE = 'android.hardware.boot.IBootControl/default'
 DEFAULT_BACKUP = Path('./work/backup')
+SLOT_A_PARTITION_BYTES = 96 * 1024 * 1024
+ALLOWED_SLOT_A_PARTITIONS = frozenset({'boot_a', 'vendor_boot_a'})
+VERIFIED_DUALBOOT_V9_BOOT_B_SHA = 'fcee9ee8f30056aa2b8543819a6ae7b482f6a5feac5a49c2be5ded30218ad866'
+RETIRED_STALE_BOOT_B_SHA = 'eb3f58e1cef43ced6b940b7d205f6d05a2d80eb0338c4317ac15af1f5a768639'
 EXPECTED_B = {
     'boot_b': '0c17a73b0b4267d326de5123d1be0ed00c874a7c386ae3e9caf36f69d6f493da',
     'vendor_boot_b': '9e0c14b0446db42e7710b93eee881d9e2cc50aaa1a290f39566898ca4b9602b5',
 }
+KNOWN_BOOT_B_SHA_LABELS = {
+    VERIFIED_DUALBOOT_V9_BOOT_B_SHA: 'nx789j-live-dualboot-v9',
+    EXPECTED_B['boot_b']: 'factory-stock-android',
+    RETIRED_STALE_BOOT_B_SHA: 'legacy-t134v4-stale-retired',
+}
+FORBIDDEN_WRITE_TARGETS = (
+    'boot_b',
+    'vendor_boot_b',
+    '/dev/block/sdf',
+    'block/sdf',
+    'modemst1',
+    'modemst2',
+    'fsg',
+    'fsc',
+    'ztecfg',
+    '/dev/block/sda',
+    '/dev/block/sdb',
+    '/dev/block/sdc',
+    '/dev/block/sdd',
+)
+TRANSIENT_ADB_ERROR_MARKERS = (
+    'device offline',
+    'device not found',
+    'protocol fault',
+    'error: closed',
+    'connection reset',
+    'broken pipe',
+    'cannot connect',
+    'daemon not running',
+    'no devices/emulators found',
+    'device still authorizing',
+)
 ALLOWED_PRIOR_A = {
     'boot_a': {
         '675067065b91bac30e625a24593864bfceaf14065b8e6c09fede2ca27f00b3f3',  # stock backup
@@ -233,23 +269,157 @@ def sha_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def resolve_serial(explicit: str | None) -> str:
+def validate_sha256_hex(val: str, label: str = 'sha256') -> str:
+    clean = (val or '').strip().lower()
+    if not re.fullmatch(r'[0-9a-f]{64}', clean):
+        raise ValueError(f'Invalid {label} (expected 64 lowercase hex chars): {val!r}')
+    return clean
+
+
+def describe_boot_b_sha(digest: str) -> str:
+    return KNOWN_BOOT_B_SHA_LABELS.get((digest or '').strip().lower(), 'custom-boot-b')
+
+
+def assert_allowed_slot_a_target(name: str) -> str:
+    if name not in ALLOWED_SLOT_A_PARTITIONS:
+        raise RuntimeError(
+            f'SAFETY BLOCK: refused non-Slot-A partition write target {name!r} '
+            f'(allowed: {sorted(ALLOWED_SLOT_A_PARTITIONS)})'
+        )
+    return name
+
+
+def assert_safe_adb_query(query: str, *, has_write_data: bool = False) -> None:
+    """Unbypassable hardware safety firewall blocking any write to Slot B, LUN 5 (sdf), or non-allowlisted blocks."""
+    q = (query or '').strip()
+    ql = q.lower()
+    if not q:
+        raise RuntimeError('SAFETY BLOCK: empty ADB shell query')
+
+    # Check any dd output target (`of=...`)
+    dd_targets = re.findall(r'\bof=([^\s;|&]+)', ql)
+    # Check any shell redirection targeting /dev/block
+    redir_targets = re.findall(r'>\s*(/dev/block/[^\s;|&]+)', ql)
+    all_targets = dd_targets + redir_targets
+
+    if has_write_data and not dd_targets:
+        raise RuntimeError(f'SAFETY BLOCK: write data passed without explicit dd of= target: {q!r}')
+
+    for tgt in all_targets:
+        for bad in FORBIDDEN_WRITE_TARGETS:
+            if bad in tgt:
+                raise RuntimeError(
+                    f'SAFETY BLOCK: forbidden block write target {tgt!r} (matched {bad!r}) in query: {q!r}'
+                )
+        if tgt in ('/dev/block/by-name/boot_a', '/dev/block/by-name/vendor_boot_a'):
+            continue
+        if tgt == '/dev/block/sde':
+            # Only permit exact single-sector 4096-byte GPT attribute/CRC update on LUN 4 (sde).
+            if not (
+                re.search(r'\bbs=1\b', ql)
+                and re.search(r'\bcount=4096\b', ql)
+                and re.search(r'\bseek=\d+\b', ql)
+                and 'conv=notrunc,fsync' in ql
+            ):
+                raise RuntimeError(
+                    f'SAFETY BLOCK: raw LUN 4 (/dev/block/sde) write must be a bounded 4096-byte GPT sector patch: {q!r}'
+                )
+            continue
+        raise RuntimeError(f'SAFETY BLOCK: block write target {tgt!r} is outside Slot-A/LUN-4-GPT allowlist: {q!r}')
+
+    # Guard against accidental wipe outside tmpfs staging dir
+    if re.search(r'\brm\s+-[rf]*\s+/(?!dev/nxlog-sol3(?:/|\b))', ql):
+        raise RuntimeError(f'SAFETY BLOCK: refused rm outside /dev/nxlog-sol3: {q!r}')
+
+
+def assert_safe_fastboot_argv(argv: list[str]) -> None:
+    """Unbypassable fastboot safety firewall blocking Slot B / LUN 5 flashes or slot-b mutations."""
+    low = [str(a).strip().lower() for a in argv]
+    joined = ' '.join(low)
+    for bad in ('boot_b', 'vendor_boot_b', 'modemst1', 'modemst2', 'fsg', 'fsc', 'ztecfg', 'sdf'):
+        if bad in joined and any(op in low for op in ('flash', 'erase', 'format', 'flash:raw')):
+            raise RuntimeError(f'SAFETY BLOCK: forbidden fastboot mutation touching {bad!r}: {argv!r}')
+    for idx, tok in enumerate(low):
+        if tok in ('flash', 'erase', 'format') and idx + 1 < len(low):
+            part = low[idx + 1]
+            if part not in ALLOWED_SLOT_A_PARTITIONS:
+                raise RuntimeError(
+                    f'SAFETY BLOCK: fastboot {tok} target {part!r} outside Slot-A allowlist: {argv!r}'
+                )
+
+
+def is_transient_adb_error(stderr_bytes: bytes, returncode: int) -> bool:
+    if returncode == 0:
+        return False
+    low = (stderr_bytes or b'').decode('utf-8', errors='replace').lower()
+    if 'more than one' in low:
+        return False
+    return any(m in low for m in TRANSIENT_ADB_ERROR_MARKERS)
+
+
+def verify_single_trial_gpt_readback(
+    before_raw: bytes,
+    after_raw: bytes,
+    first_lba: int,
+    header_lba: int,
+) -> dict[str, int | str | bool]:
+    """Verify readback LUN 4 GPT has boot_a retry==1, boot_b SUCCESSFUL intact, and all non-boot_a entries unchanged."""
+    _, _, _, _, before_entries = validate(before_raw, first_lba, header_lba)
+    _, _, _, _, after_entries = validate(after_raw, first_lba, header_lba)
+    assert set(before_entries.keys()) == set(after_entries.keys()), 'GPT partition set changed unexpectedly'
+
+    a_attr = after_entries['boot_a']['attributes']
+    a_retries = (a_attr >> 51) & 7
+    assert a_retries == 1, f'boot_a readback retry count expected 1, got {a_retries} (attrs={hex(a_attr)})'
+    assert (a_attr & (1 << 50)) != 0, f'boot_a readback missing ACTIVE bit (attrs={hex(a_attr)})'
+    assert (a_attr & ((1 << 54) | (1 << 55))) == 0, f'boot_a readback has unexpected SUCCESSFUL/UNBOOTABLE bit (attrs={hex(a_attr)})'
+
+    b_attr = after_entries['boot_b']['attributes']
+    assert (b_attr & (1 << 54)) != 0 and (b_attr & (1 << 55)) == 0, (
+        f'boot_b readback lost SUCCESSFUL or gained UNBOOTABLE bit (attrs={hex(b_attr)})'
+    )
+    for pname, prev in before_entries.items():
+        cur = after_entries[pname]
+        assert cur['start'] == prev['start'] and cur['end'] == prev['end'] and cur['type_guid'] == prev['type_guid'], (
+            f'Partition geometry/type changed for {pname}'
+        )
+        if pname != 'boot_a':
+            assert cur == prev, f'Non-boot_a GPT entry mutated: {pname}'
+    return {
+        'boot_a_retries': a_retries,
+        'boot_a_attributes': hex(a_attr),
+        'boot_b_attributes': hex(b_attr),
+        'boot_b_intact': True,
+    }
+
+
+def resolve_serial(explicit: str | None, *, retries: int = 3, retry_delay_s: float = 1.0) -> str:
     if explicit:
         return explicit
     env_serial = os.environ.get('ADB_SERIAL', '').strip()
     if env_serial:
         return env_serial
-    out = subprocess.check_output(['adb', 'devices'], text=True, timeout=30)
-    devs = [
-        line.strip().split()[0]
-        for line in out.splitlines()[1:]
-        if len(line.strip().split()) >= 2 and line.strip().split()[1] == 'device'
-    ]
-    if len(devs) == 1:
-        return devs[0]
-    if not devs:
-        raise RuntimeError('No authorized ADB device detected. Connect NX789J in Android _b.')
-    raise RuntimeError(f'Multiple ADB devices connected ({devs}); pass --serial <SERIAL> or set ADB_SERIAL.')
+    attempts = max(1, int(retries) + 1)
+    last_err: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            out = subprocess.check_output(['adb', 'devices'], text=True, timeout=30)
+            devs = [
+                line.strip().split()[0]
+                for line in out.splitlines()[1:]
+                if len(line.strip().split()) >= 2 and line.strip().split()[1] == 'device'
+            ]
+            if len(devs) == 1:
+                return devs[0]
+            if len(devs) > 1:
+                raise RuntimeError(f'Multiple ADB devices connected ({devs}); pass --serial <SERIAL> or set ADB_SERIAL.')
+            last_err = RuntimeError('No authorized ADB device detected. Connect NX789J in Android _b.')
+        except (subprocess.SubprocessError, OSError) as exc:
+            last_err = exc
+        if attempt + 1 < attempts:
+            time.sleep(retry_delay_s)
+    assert last_err is not None
+    raise last_err
 
 
 def load_expected_b(backup_dir: Path) -> dict[str, str]:
@@ -305,30 +475,43 @@ def main() -> int:
                         help='Skip prior boot_a/vendor_boot_a allowlist check (Slot B & GPT guards still enforced)')
     parser.add_argument('--boot-b-sha', default=None,
                         help='Expected SHA-256 for boot_b when DualBoot is installed on boot_b (vendor_boot_b still strictly matches stock backup)')
+    parser.add_argument('--adb-retries', type=int, default=2,
+                        help='Bounded retries for transient ADB transport errors (0..5, default: 2)')
     parser.add_argument('--dry-run', action='store_true',
                         help='100% offline pre-flight check of trial-dir images, SHA-256, payload.json & Slot-B guards (ZERO ADB/device access)')
     args = parser.parse_args()
+    if args.adb_retries < 0 or args.adb_retries > 5:
+        parser.error(f'--adb-retries must be in [0, 5], got {args.adb_retries}')
 
     images = args.trial_dir.resolve()
     backup_dir = args.backup_dir.resolve()
     expected_b = load_expected_b(backup_dir)
+    boot_b_source = 'backup_manifest_or_default'
     if args.boot_b_sha:
-        expected_b['boot_b'] = args.boot_b_sha.strip().lower()
+        expected_b['boot_b'] = validate_sha256_hex(args.boot_b_sha, '--boot-b-sha')
+        boot_b_source = 'cli_explicit_boot_b_sha'
+    expected_b['boot_b'] = validate_sha256_hex(expected_b['boot_b'], 'expected boot_b SHA-256')
+    expected_b['vendor_boot_b'] = validate_sha256_hex(expected_b['vendor_boot_b'], 'expected vendor_boot_b SHA-256')
+    if expected_b['boot_b'] == RETIRED_STALE_BOOT_B_SHA:
+        print(
+            f'WARNING: expected boot_b SHA-256 is retired legacy t134v4 hash ({RETIRED_STALE_BOOT_B_SHA[:12]}...); '
+            f'verified DualBoot v9 Slot B is {VERIFIED_DUALBOOT_V9_BOOT_B_SHA[:12]}...',
+            file=sys.stderr,
+            flush=True,
+        )
     allowed_prior_a = load_allowed_prior_a(backup_dir, images)
     payload_meta = json.loads((images / 'payload.json').read_text(encoding='utf-8'))
     kernel_args = payload_meta['kernel_args']
     expected_log_id = extract_nxlog_id(kernel_args)
 
     if args.dry_run:
-        expected_sz = 96 * 1024 * 1024
+        expected_sz = SLOT_A_PARTITION_BYTES
         boot_img = images / 'boot.img'
         vboot_img = images / 'vendor_boot.img'
         assert boot_img.is_file() and boot_img.stat().st_size == expected_sz, f'Invalid boot.img: {boot_img}'
         assert vboot_img.is_file() and vboot_img.stat().st_size == expected_sz, f'Invalid vendor_boot.img: {vboot_img}'
         boot_sha = sha_file(boot_img)
         vboot_sha = sha_file(vboot_img)
-        assert re.fullmatch(r'[0-9a-f]{64}', expected_b['boot_b']), f'Invalid boot_b SHA-256: {expected_b["boot_b"]}'
-        assert re.fullmatch(r'[0-9a-f]{64}', expected_b['vendor_boot_b']), f'Invalid vendor_boot_b SHA-256: {expected_b["vendor_boot_b"]}'
         assert len(kernel_args) <= 927, f'kernel_args too long ({len(kernel_args)} > 927 B)'
         vsha_file = images / 'vendor_boot.img.sha256'
         if vsha_file.is_file():
@@ -344,14 +527,14 @@ def main() -> int:
         print(f'[DRY-RUN PASS] trial_dir={images}')
         print(f'  boot.img          : {boot_img.stat().st_size} B  sha256={boot_sha}')
         print(f'  vendor_boot.img   : {vboot_img.stat().st_size} B  sha256={vboot_sha}')
-        print(f'  expected boot_b   : {expected_b["boot_b"]}')
+        print(f'  expected boot_b   : {expected_b["boot_b"]} ({describe_boot_b_sha(expected_b["boot_b"])}, source={boot_b_source})')
         print(f'  expected vboot_b  : {expected_b["vendor_boot_b"]}')
         print(f'  nxlog-id / cmdline: {expected_log_id} ({len(kernel_args)} B <= 927 B)')
         print(f'  allowed prior A   : boot_a={len(allowed_prior_a["boot_a"])}, vendor_boot_a={len(allowed_prior_a["vendor_boot_a"])}')
         print('  ZERO ADB / device / Slot B / LUN 5 touches.')
         return 0
 
-    serial = resolve_serial(args.serial)
+    serial = resolve_serial(args.serial, retries=args.adb_retries)
 
     out = args.run_dir.resolve() if args.run_dir else (images / ('run-' + datetime.now().strftime('%Y%m%d-%H%M%S')))
     out.mkdir(parents=True, exist_ok=True)
@@ -375,47 +558,102 @@ def main() -> int:
     def save() -> None:
         report_path.write_text(json.dumps(report, indent=2) + '\n')
 
-    def command(label: str, tail: list[str], *, timeout: int = 60, required: bool = True, data: bytes | None = None):
+    def command(
+        label: str,
+        tail: list[str],
+        *,
+        timeout: int = 60,
+        required: bool = True,
+        data: bytes | None = None,
+        retry_transient: bool = True,
+    ):
         cmd = ['adb', '-s', serial, *tail]
-        item: dict = {'label': label, 'command': cmd, 'state': 'started'}
-        if data is not None:
-            item.update(stdin_bytes=len(data), stdin_sha256=sha(data))
-        report['commands'].append(item)
-        save()
-        try:
-            result = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
-        except subprocess.TimeoutExpired as error:
-            (out / f'{label}.out').write_bytes(error.stdout or b'')
-            (out / f'{label}.err').write_bytes(error.stderr or b'')
-            item['state'] = 'timeout'
+        max_attempts = (args.adb_retries + 1) if retry_transient else 1
+        last_rc = 0
+        for attempt in range(1, max_attempts + 1):
+            item: dict = {'label': label, 'command': cmd, 'state': 'started', 'attempt': attempt}
+            if data is not None:
+                item.update(stdin_bytes=len(data), stdin_sha256=sha(data))
+            report['commands'].append(item)
             save()
-            if required:
-                raise RuntimeError(f'{label}: timeout') from error
-            return None
-        (out / f'{label}.out').write_bytes(result.stdout)
-        (out / f'{label}.err').write_bytes(result.stderr)
-        item.update(state='exited', exit_status=result.returncode)
-        save()
-        if result.returncode and required:
-            raise RuntimeError(f'{label}: ADB exit {result.returncode}')
-        return result.stdout if not result.returncode else None
+            try:
+                result = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
+            except subprocess.TimeoutExpired as error:
+                (out / f'{label}.out').write_bytes(error.stdout or b'')
+                (out / f'{label}.err').write_bytes(error.stderr or b'')
+                item['state'] = 'timeout'
+                save()
+                if attempt < max_attempts:
+                    time.sleep(1.0 * attempt)
+                    continue
+                if required:
+                    raise RuntimeError(f'{label}: timeout') from error
+                return None
+            (out / f'{label}.out').write_bytes(result.stdout)
+            (out / f'{label}.err').write_bytes(result.stderr)
+            item.update(state='exited', exit_status=result.returncode)
+            save()
+            last_rc = result.returncode
+            if result.returncode == 0:
+                return result.stdout
+            if attempt < max_attempts and is_transient_adb_error(result.stderr, result.returncode):
+                item['transient_retry'] = True
+                save()
+                time.sleep(1.0 * attempt)
+                continue
+            break
+        if required:
+            raise RuntimeError(f'{label}: ADB exit {last_rc}')
+        return None
 
     def root(label: str, query: str, **kwargs):
         data = kwargs.pop('data', None)
+        assert_safe_adb_query(query, has_write_data=(data is not None))
         remote = None
         if data is not None:
             assert query.startswith('dd ') and ' if=' not in query
             local = out / f'{label}.stdin.bin'
             local.write_bytes(data)
             remote = f'/dev/nxlog-sol3/{label}.bin'
-            command(f'{label}-push-tmpfs', ['push', str(local), remote], timeout=300)
-            checksum = command(f'{label}-tmpfs-sha', ['exec-out', 'su -c ' + shlex.quote(f'sha256sum {remote}')])
-            assert checksum.split()[0].decode() == sha(data), f'{label}: staged transfer SHA mismatch'
-            query = query.replace('dd ', f'dd if={remote} ', 1)
-        result = command(label, ['exec-out', 'su -c ' + shlex.quote(query)], **kwargs)
-        if remote is not None:
-            command(f'{label}-remove-tmpfs', ['exec-out', 'su -c ' + shlex.quote(f'rm {remote}')])
-        return result
+            try:
+                command(f'{label}-push-tmpfs', ['push', str(local), remote], timeout=300, retry_transient=True)
+                checksum = command(
+                    f'{label}-tmpfs-sha',
+                    ['exec-out', 'su -c ' + shlex.quote(f'sha256sum {remote}')],
+                    retry_transient=True,
+                )
+                assert checksum.split()[0].decode().lower() == sha(data), f'{label}: staged transfer SHA mismatch'
+                write_query = query.replace('dd ', f'dd if={remote} ', 1)
+                assert_safe_adb_query(write_query, has_write_data=True)
+                return command(label, ['exec-out', 'su -c ' + shlex.quote(write_query)], **kwargs)
+            finally:
+                command(
+                    f'{label}-remove-tmpfs',
+                    ['exec-out', 'su -c ' + shlex.quote(f'rm -f {remote}')],
+                    required=False,
+                    retry_transient=False,
+                )
+        return command(label, ['exec-out', 'su -c ' + shlex.quote(query)], **kwargs)
+
+    def verify_slot_b_hashes(label: str) -> None:
+        raw_b = root(label, 'sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b')
+        seen: dict[str, str] = {}
+        for line in raw_b.decode(errors='replace').splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            digest, path = parts[0].lower(), parts[1]
+            pname = path.rsplit('/', 1)[-1]
+            seen[pname] = digest
+        for pname in ('boot_b', 'vendor_boot_b'):
+            if pname not in seen:
+                raise RuntimeError(f'{label}: missing SHA-256 line for {pname}')
+            if expected_b[pname] != seen[pname]:
+                raise RuntimeError(
+                    f'SAFETY BLOCK ({label}): {pname} SHA-256 mismatch! '
+                    f'actual={seen[pname]} ({describe_boot_b_sha(seen[pname])}) != '
+                    f'expected={expected_b[pname]} ({describe_boot_b_sha(expected_b[pname])}, source={boot_b_source})'
+                )
 
     def primary_and_backup(label: str, block: str):
         size = int(root(f'{label}-size', f'blockdev --getsize64 /dev/block/{block}'))
@@ -428,14 +666,16 @@ def main() -> int:
         return primary, backup, sectors
 
     def write_image(name: str, path: Path, label: str) -> None:
-        assert name in ('boot_a', 'vendor_boot_a')
+        assert_allowed_slot_a_target(name)
         data = path.read_bytes()
-        if len(data) == 96 * 1024 * 1024:
+        if not (0 < len(data) <= SLOT_A_PARTITION_BYTES):
+            raise ValueError(f'SAFETY BLOCK: {name} image size {len(data)} B outside (0, {SLOT_A_PARTITION_BYTES}]')
+        if len(data) == SLOT_A_PARTITION_BYTES:
             expected = data
         else:
             original = (backup_dir / f'{name}.img').read_bytes()
             expected = data + original[len(data):]
-        current = root(f'{label}-precheck', f'sha256sum /dev/block/by-name/{name}', timeout=120).split()[0].decode()
+        current = root(f'{label}-precheck', f'sha256sum /dev/block/by-name/{name}', timeout=120).split()[0].decode().lower()
         if current == sha(expected):
             print(f'SKIP_IDENTICAL_A_IMAGE {name} sha256={current}', flush=True)
             report.setdefault('image_readbacks', []).append({
@@ -446,7 +686,7 @@ def main() -> int:
         print(f'WRITING_A_IMAGE {name} ({len(data)} bytes)', flush=True)
         root(f'{label}-write', f'dd of=/dev/block/by-name/{name} bs=1048576 conv=notrunc,fsync status=none',
              timeout=120, data=data)
-        actual_sha = root(f'{label}-readback-sha', f'sha256sum /dev/block/by-name/{name}', timeout=120).split()[0].decode()
+        actual_sha = root(f'{label}-readback-sha', f'sha256sum /dev/block/by-name/{name}', timeout=120).split()[0].decode().lower()
         assert actual_sha == sha(expected), f'{name} readback SHA mismatch: {actual_sha} != {sha(expected)}'
         report.setdefault('image_readbacks', []).append({
             'label': label, 'partition': name, 'bytes': len(expected), 'sha256': actual_sha
@@ -470,10 +710,7 @@ def main() -> int:
             if blob is not None:
                 (pstore_dir / fn).write_bytes(blob)
 
-        root('after-b-hashes', 'sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b')
-        for line in (out / 'after-b-hashes.out').read_text().splitlines():
-            digest, path = line.split()
-            assert expected_b[path.rsplit('/', 1)[-1]] == digest.lower()
+        verify_slot_b_hashes('after-b-hashes')
         report['b_images_full_sha256_unchanged'] = True
         root('select-b-after-trial', f'service call {SERVICE} 9 i32 1')
         root('mark-b-successful-after', f'service call {SERVICE} 8')
@@ -501,10 +738,7 @@ def main() -> int:
         root('mark-b-successful-before', f'service call {SERVICE} 8')
     assert b'00000000 00000001' in root('b-successful-confirm', f'service call {SERVICE} 7 i32 1')
 
-    root('before-b-hashes', 'sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b')
-    for line in (out / 'before-b-hashes.out').read_text().splitlines():
-        digest, path = line.split()
-        assert expected_b[path.rsplit('/', 1)[-1]] == digest.lower()
+    verify_slot_b_hashes('before-b-hashes')
 
     before_gpts = {}
     for lun, block in enumerate(('sda', 'sdb', 'sdc', 'sdd', 'sde', 'sdf')):
@@ -547,18 +781,37 @@ def main() -> int:
         actual = root(f'one-trial-{label}-verify',
                       f'dd if=/dev/block/sde bs=4096 skip={first} count=34 status=none')
         assert actual == modified
+        gpt_check = verify_single_trial_gpt_readback(raw, actual, first, header)
+        report.setdefault('gpt_readback_checks', {})[label] = gpt_check
 
     assert b'00000000 00000001' in root('a-bootable', f'service call {SERVICE} 6 i32 0')
     assert b'00000000 00000001' in root('b-bootable', f'service call {SERVICE} 6 i32 1')
     assert b'00000000 00000001' in root('b-successful-ready', f'service call {SERVICE} 7 i32 1')
-    root('tmpfs-stage-remove', 'rm -rf /dev/nxlog-sol3', required=False)
+    # Hard pre-reboot immutability re-check: prove Slot B images & LUN 5 (sdf) GPT were never touched!
+    verify_slot_b_hashes('pre-reboot-b-hashes')
+    report['b_images_verified_pre_reboot'] = True
+    lun5_after = primary_and_backup('lun5-pre-reboot', 'sdf')
+    assert lun5_after == before_gpts[5], 'SAFETY BLOCK: LUN 5 (sdf) GPT changed unexpectedly before reboot!'
+    report['lun5_gpt_verified_pre_reboot'] = True
+    root('tmpfs-stage-remove', 'rm -rf /dev/nxlog-sol3', required=False, retry_transient=False)
     report['single_a_trial_prepared'] = True
     report['reboot_requested'] = True
     save()
 
     print(f'ONE_XNU_A_TRIAL_START expected_id={expected_log_id} out={out}', flush=True)
-    command('reboot-to-xnu-trial', ['reboot'], timeout=20)
-    print('REBOOT_ISSUED_TO_SLOT_A', flush=True)
+    reb_out = command('reboot-to-xnu-trial', ['reboot'], timeout=20, required=False, retry_transient=False)
+    if reb_out is None:
+        reb_item = report['commands'][-1]
+        reb_err_path = out / 'reboot-to-xnu-trial.err'
+        reb_err = reb_err_path.read_bytes() if reb_err_path.is_file() else b''
+        if reb_item.get('state') != 'timeout' and not is_transient_adb_error(reb_err, int(reb_item.get('exit_status', 1))):
+            raise RuntimeError(
+                f'reboot-to-xnu-trial failed: rc={reb_item.get("exit_status")} '
+                f'err={reb_err.decode(errors="replace").strip()}'
+            )
+        print('REBOOT_ISSUED_TO_SLOT_A (USB disconnected during reboot as expected)', flush=True)
+    else:
+        print('REBOOT_ISSUED_TO_SLOT_A', flush=True)
     return 0
 
 
