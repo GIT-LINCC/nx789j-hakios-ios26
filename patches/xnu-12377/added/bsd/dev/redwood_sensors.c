@@ -1401,6 +1401,93 @@ rw_sensors_worker_sleep_ms_v26(uint32_t base_ms, bool panel_dark, uint32_t activ
 }
 /* ---- End pure v26 sensors dark-suspended sleep cadence ---- */
 
+/*
+ * Wave-16 bright-idle adaptive supervisory sleep cadence (FP_ARITH=0, host-testable):
+ *   - Dark-screen standby: preserves v26 5000 ms (0.2 Hz) unchanged via rw_sensors_worker_sleep_ms_v26().
+ *   - Bright active (any on-demand IMU/prox client refs, gyro active, ALS ramp/dwell active,
+ *     or Stage-1 attr/reprobe window): stays at 250 ms for fast watchdog/ramp reaction.
+ *   - Bright steady-idle (default en=0x3 accel+ALS only, no client refs, no active ALS ramp/dwell,
+ *     Stage-1 settled): widens to 1000 ms (1 Hz, -75% bright-idle wakeups) because panel-off
+ *     (redwood_sensors_panel_wake), ioctl/sysctl (ctl_seq++), and ALS triggers (pending_bl_update)
+ *     all wake the worker immediately via wakeup(&g_sns).
+ */
+uint32_t
+rw_sensors_worker_sleep_ms_w16(bool panel_dark, uint32_t active_sub_mask, uint32_t enable_mask,
+    uint32_t any_client_refs, bool gyro_subscribed, bool als_ramp_active,
+    bool als_dwell_active, bool need_attr_or_reprobe, bool coalesce)
+{
+	uint32_t base_ms = rw_sensors_worker_sleep_ms(panel_dark, active_sub_mask, enable_mask,
+	    any_client_refs, gyro_subscribed);
+	uint32_t v26_ms = rw_sensors_worker_sleep_ms_v26(base_ms, panel_dark, active_sub_mask,
+	    gyro_subscribed, coalesce);
+
+	if (panel_dark || v26_ms >= 1000u) {
+		return v26_ms;
+	}
+	if (any_client_refs == 0u && !gyro_subscribed && !als_ramp_active &&
+	    !als_dwell_active && !need_attr_or_reprobe) {
+		return 1000u;
+	}
+	return v26_ms;
+}
+
+/*
+ * Wave-16 low-power continuous fallback rate picker for ALS (<= 1 Hz) & Proximity (<= 2 Hz):
+ * Prevents misconfigured/continuous SSC attributes from accidentally subscribing at 10 Hz+.
+ */
+uint32_t
+rw_ssc_pick_low_power_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t max_mhz,
+    uint32_t fallback_mhz)
+{
+	uint32_t best = 0u;
+
+	if (max_mhz == 0u) {
+		return fallback_mhz;
+	}
+	if (attr != NULL && attr->rate_count > 0u) {
+		for (unsigned i = 0u; i < attr->rate_count && i < RW_SSC_MAX_ATTR_RATES; i++) {
+			uint32_t r = attr->rates_milli_hz[i];
+			if (r > 0u && r <= max_mhz && (best == 0u || r < best)) {
+				best = r;
+			}
+		}
+	}
+	return (best != 0u) ? best : fallback_mhz;
+}
+
+/*
+ * Wave-16 /dev/redwood-sensors ALS wakeup throttle (FP_ARITH=0):
+ * Kernel telemetry & rw_als_filter_update_ex() still process every ALS sample in real time,
+ * while userland /dev/redwood-sensors push suppresses minor OLED-crosstalk micro-jitter
+ * (< 5 lux and < 10% within 10 s, or < 1 s burst) to eliminate >90% futile backboardd wakeups.
+ */
+bool
+rw_sensors_als_should_push_dev(bool prev_valid, uint32_t prev_lux_milli, uint64_t prev_ms,
+    uint32_t new_lux_milli, uint64_t now_ms)
+{
+	uint32_t diff, thresh;
+
+	if (!prev_valid) {
+		return true;
+	}
+	diff = (new_lux_milli > prev_lux_milli) ?
+	    (new_lux_milli - prev_lux_milli) : (prev_lux_milli - new_lux_milli);
+	if (diff == 0u) {
+		return false;
+	}
+	if (now_ms >= prev_ms && (now_ms - prev_ms) >= RW_ALS_DEV_PUSH_KEEPALIVE_MS && diff >= 1000u) {
+		return true;
+	}
+	if (now_ms < prev_ms || (now_ms - prev_ms) < RW_ALS_DEV_PUSH_MIN_MS) {
+		return false;
+	}
+	thresh = prev_lux_milli / 10u;
+	if (thresh < RW_ALS_DEV_PUSH_DELTA_MLUX) {
+		thresh = RW_ALS_DEV_PUSH_DELTA_MLUX;
+	}
+	return diff >= thresh;
+}
+
 uint32_t
 rw_ssc_pick_accel_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz)
 {
@@ -2021,7 +2108,11 @@ rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t 
 		return true;
 	}
 
-	/* Innovation jump gate: distinguish transient spikes from real environment shifts */
+	/* Innovation jump gate: distinguish transient spikes from real environment shifts.
+	 * Wave-16 shell-radius consistency guard: once calibrated (level >= 2), a rapid 90/180-deg
+	 * phone spin can exceed 80 uT/step in raw space (e.g. 180-deg flip at 10 Hz = 2*R ~= 90..120 uT)
+	 * while staying strictly on the calibrated geomagnetic sphere around bias_mut -> accept
+	 * seamlessly with 0 spike rejects, 0 env resets, and 0 needle whip! */
 	int64_t max_d = 0, sum_d = 0;
 	for (unsigned i = 0u; i < 3u; i++) {
 		int64_t d = (int64_t)raw[i] - (int64_t)cal->ema_mut[i];
@@ -2033,7 +2124,28 @@ rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t 
 		}
 		sum_d += d;
 	}
-	if (max_d > (int64_t)RW_MAG_CAL_JUMP_AXIS_MUT || sum_d > (int64_t)RW_MAG_CAL_JUMP_L1_MUT) {
+	bool on_cal_shell = false;
+	if ((max_d > (int64_t)RW_MAG_CAL_JUMP_AXIS_MUT || sum_d > (int64_t)RW_MAG_CAL_JUMP_L1_MUT) &&
+	    cal->level >= 2u && cal->radius_mut >= 18000) {
+		int64_t rx_u = ((int64_t)raw[0] - (int64_t)cal->bias_mut[0]) / 1000LL;
+		int64_t ry_u = ((int64_t)raw[1] - (int64_t)cal->bias_mut[1]) / 1000LL;
+		int64_t rz_u = ((int64_t)raw[2] - (int64_t)cal->bias_mut[2]) / 1000LL;
+		int64_t r_cur2 = rx_u * rx_u + ry_u * ry_u + rz_u * rz_u;
+		int64_t r_est = (int64_t)cal->radius_mut / 1000LL;
+		int64_t r_lo = (r_est * RW_MAG_CAL_SHELL_LO_PCT) / 100LL;
+		int64_t r_hi = (r_est * RW_MAG_CAL_SHELL_HI_PCT) / 100LL;
+		if (r_lo < 12LL) {
+			r_lo = 12LL;
+		}
+		if (r_hi < RW_MAG_CAL_SHELL_HI_FLOOR_UT) {
+			r_hi = RW_MAG_CAL_SHELL_HI_FLOOR_UT;
+		}
+		if (r_cur2 >= r_lo * r_lo && r_cur2 <= r_hi * r_hi) {
+			on_cal_shell = true;
+		}
+	}
+	if (!on_cal_shell &&
+	    (max_d > (int64_t)RW_MAG_CAL_JUMP_AXIS_MUT || sum_d > (int64_t)RW_MAG_CAL_JUMP_L1_MUT)) {
 		bool near_anchor = (cal->jump_streak > 0u);
 		if (near_anchor) {
 			for (unsigned i = 0u; i < 3u; i++) {
@@ -2089,7 +2201,11 @@ rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t 
 	cal->jump_streak = 0u;
 	cal->accepted_samples++;
 	for (unsigned i = 0u; i < 3u; i++) {
-		cal->ema_mut[i] += (int32_t)(((int64_t)raw[i] - (int64_t)cal->ema_mut[i]) / 2LL);
+		if (on_cal_shell) {
+			cal->ema_mut[i] = raw[i];
+		} else {
+			cal->ema_mut[i] += (int32_t)(((int64_t)raw[i] - (int64_t)cal->ema_mut[i]) / 2LL);
+		}
 		if (raw[i] < cal->min_mut[i]) {
 			cal->min_mut[i] = raw[i];
 		}
@@ -2124,18 +2240,54 @@ rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t 
 	bool axis_ok[3];
 	int valid_axes = 0;
 	int64_t span_sum = 0;
+	int64_t min_valid_span = 0, max_valid_span = 0;
 	for (unsigned i = 0u; i < 3u; i++) {
 		span[i] = (int64_t)cal->max_mut[i] - (int64_t)cal->min_mut[i];
 		mid[i] = (int64_t)cal->min_mut[i] + span[i] / 2LL;
 		axis_ok[i] = (span[i] >= (int64_t)RW_MAG_CAL_MIN_SPAN_MUT &&
 		    span[i] <= (int64_t)RW_MAG_CAL_MAX_SPAN_MUT);
 		if (axis_ok[i]) {
+			if (valid_axes == 0 || span[i] < min_valid_span) {
+				min_valid_span = span[i];
+			}
+			if (valid_axes == 0 || span[i] > max_valid_span) {
+				max_valid_span = span[i];
+			}
 			valid_axes++;
 			span_sum += span[i];
 		}
 	}
 
-	if (cal->accepted_samples >= RW_MAG_CAL_MIN_SAMPLES && valid_axes >= 2) {
+	/* Wave-16 4-quadrant plane coverage tracker (XY=0, XZ=1, YZ=2):
+	 * Prevents premature false lock on 90-deg partial arcs (which cover at most 3 quadrants)
+	 * and pairs with aspect-ratio <= 1.85x to block 180-deg half-arc 2.0x false ellipticity. */
+	static const uint8_t kPlanes[3][2] = { { 0u, 1u }, { 0u, 2u }, { 1u, 2u } };
+	unsigned full_planes = 0u;
+	for (unsigned p = 0u; p < 3u; p++) {
+		unsigned a = kPlanes[p][0], b = kPlanes[p][1];
+		if (axis_ok[a] && axis_ok[b]) {
+			int64_t da = (int64_t)raw[a] - mid[a];
+			int64_t db = (int64_t)raw[b] - mid[b];
+			int64_t dza = span[a] / 8LL;
+			int64_t dzb = span[b] / 8LL;
+			int64_t ada = (da < 0) ? -da : da;
+			int64_t adb = (db < 0) ? -db : db;
+			if (ada >= dza && adb >= dzb) {
+				uint8_t qbit = (uint8_t)(((da >= 0) ? 1u : 0u) | ((db >= 0) ? 2u : 0u));
+				cal->quad_mask[p] |= (uint8_t)(1u << qbit);
+			}
+			if (cal->quad_mask[p] == 0x0Fu) {
+				full_planes++;
+			}
+		}
+	}
+
+	bool aspect_ok = (valid_axes >= 2 && min_valid_span > 0 &&
+	    max_valid_span * 100LL <= min_valid_span * RW_MAG_CAL_MAX_AXIS_RATIO_PCT);
+	bool can_lock = (cal->accepted_samples >= RW_MAG_CAL_MIN_SAMPLES &&
+	    valid_axes >= 2 && full_planes >= 1u && aspect_ok);
+
+	if (can_lock) {
 		bool first_lock = (cal->level < 2u);
 		int64_t mean_span = span_sum / (int64_t)valid_axes;
 		for (unsigned i = 0u; i < 3u; i++) {
@@ -2167,8 +2319,13 @@ rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t 
 				cal->scale_q12[i] = RW_MAG_CAL_SCALE_ONE;
 			}
 		}
-		cal->level = (valid_axes >= 3) ? 3u : 2u;
-	} else if (cal->accepted_samples >= RW_MAG_CAL_MIN_SAMPLES && valid_axes == 1 && cal->level == 0u) {
+		cal->radius_mut = clamp_i32(mean_span / 2LL, 10000, RW_MAG_CAL_MAX_MUT);
+		cal->level = (valid_axes >= 3 && full_planes >= 2u) ? 3u : 2u;
+		if (cal->blend_q8 < RW_MAG_CAL_BLEND_ONE) {
+			uint16_t nb = (uint16_t)(cal->blend_q8 + RW_MAG_CAL_BLEND_STEP);
+			cal->blend_q8 = (nb > RW_MAG_CAL_BLEND_ONE) ? (uint16_t)RW_MAG_CAL_BLEND_ONE : nb;
+		}
+	} else if (cal->accepted_samples >= RW_MAG_CAL_MIN_SAMPLES && valid_axes >= 1 && cal->level == 0u) {
 		cal->level = 1u;
 	}
 
@@ -2176,7 +2333,15 @@ rw_mag_cal_update(struct rw_mag_cal *cal, int32_t raw_x, int32_t raw_y, int32_t 
 		for (unsigned i = 0u; i < 3u; i++) {
 			int64_t centered = (int64_t)raw[i] - (int64_t)cal->bias_mut[i];
 			int64_t scaled = (centered * (int64_t)cal->scale_q12[i]) / (int64_t)RW_MAG_CAL_SCALE_ONE;
-			out[i] = clamp_i32(scaled, -5000000, 5000000);
+			int32_t cal_v = clamp_i32(scaled, -5000000, 5000000);
+			if (cal->blend_q8 < RW_MAG_CAL_BLEND_ONE) {
+				int64_t bl = (int64_t)raw[i] +
+				    (((int64_t)cal_v - (int64_t)raw[i]) * (int64_t)cal->blend_q8) /
+				    (int64_t)RW_MAG_CAL_BLEND_ONE;
+				out[i] = clamp_i32(bl, -5000000, 5000000);
+			} else {
+				out[i] = cal_v;
+			}
 		}
 	}
 	for (unsigned i = 0u; i < 3u; i++) {
@@ -2575,6 +2740,62 @@ rw_als_filter_init(struct rw_als_filter *f)
 	if (f != NULL) {
 		memset(f, 0, sizeof(*f));
 	}
+}
+
+/*
+ * Wave-16 cold-boot & dark->bright ALS first-jump eliminator (FP_ARITH=0):
+ *   1. Refuses auto-BL actuation while panel_dbv == 0 (never falls back to non-UD legacy path
+ *      that immediately slams brightness on the first ALS sample).
+ *   2. Enforces a 3000 ms silent EMA warm-up window after cold boot or panel-on transition.
+ *   3. During the first 12 s of cold boot, waits for CoreBrightness to commit its saved user
+ *      brightness (manual_seq >= 1) instead of tugging brightness before CoreBrightness starts.
+ */
+bool
+rw_als_cold_boot_ready(uint32_t panel_dbv, uint32_t manual_seq, bool manual_seq_valid,
+    uint64_t now_ms, uint64_t bright_since_ms, uint64_t boot_since_ms)
+{
+	if (panel_dbv == 0u || !manual_seq_valid) {
+		return false;
+	}
+	if (now_ms < bright_since_ms || (now_ms - bright_since_ms) < RW_ALS_COLD_SETTLE_MS) {
+		return false;
+	}
+	if (manual_seq == 0u && now_ms >= boot_since_ms &&
+	    (now_ms - boot_since_ms) < RW_ALS_CB_HANDOFF_GRACE_MS) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Wave-16 silent ALS baseline warm-up: tracks live lux EMA & crosstalk guard during cold-boot
+ * settle / CoreBrightness handoff without ever emitting a brightness change or dwell excursion.
+ */
+void
+rw_als_filter_seed_baseline(struct rw_als_filter *f, uint32_t lux_milli, uint32_t panel_dbv,
+    uint64_t now_ms)
+{
+	uint32_t xtalk;
+
+	if (f == NULL) {
+		return;
+	}
+	xtalk = rw_als_white_crosstalk_mlux(panel_dbv);
+	f->last_crosstalk_mlux = xtalk;
+	f->last_raw_lux_milli = lux_milli;
+	f->last_panel_dbv = panel_dbv;
+	f->last_sample_ms = now_ms;
+	if (!f->initialized) {
+		f->initialized = true;
+		f->smooth_lux_milli = lux_milli;
+	} else {
+		f->smooth_lux_milli = (uint32_t)(((uint64_t)f->smooth_lux_milli * 3ULL +
+		    (uint64_t)lux_milli + 2ULL) >> 2);
+	}
+	f->last_applied_lux_milli = f->smooth_lux_milli;
+	f->last_apply_ms = now_ms;
+	f->dwell_dir = 0;
+	f->dwell_since_ms = 0ULL;
 }
 
 /*
@@ -5943,6 +6164,12 @@ static struct {
 	uint32_t                bl_manual_seq;          /* latched CoreBrightness req_count when opt-in AUTO_BL armed */
 	bool                    bl_manual_seq_valid;
 	bool                    bl_sync_manual_seq;
+	bool                    bl_cb_handoff_done;     /* true once CoreBrightness initial boot brightness latched */
+	uint64_t                boot_ms;                /* monotonic ms when sensors subsystem started */
+	uint64_t                bright_since_ms;        /* monotonic ms of boot or latest dark->bright wake */
+	bool                    als_dev_pushed_valid;
+	uint32_t                als_dev_last_lux_milli;
+	uint64_t                als_dev_last_push_ms;
 	bool                    pending_bl_update;
 	uint32_t                pending_bl_millinits;
 	bool                    als_ramp_active;
@@ -6284,17 +6511,27 @@ sensors_dispatch_pb_event(void *ctx, struct rw_ssc_suid suid, uint32_t msg_id,
 			g_sns.als_valid = true;
 			g_sns.als_filter.last_crosstalk_mlux = rw_als_white_crosstalk_mlux(panel_dbv);
 
-			sensors_ring_push_locked(REDWOOD_SENSOR_EVT_ALS,
-			    (uint32_t)(g_sns.als_acc & 0xFF), (int32_t)lux_m, 0, 0);
+			if (rw_sensors_als_should_push_dev(g_sns.als_dev_pushed_valid,
+			    g_sns.als_dev_last_lux_milli, g_sns.als_dev_last_push_ms, lux_m, now_ms)) {
+				g_sns.als_dev_pushed_valid = true;
+				g_sns.als_dev_last_lux_milli = lux_m;
+				g_sns.als_dev_last_push_ms = now_ms;
+				sensors_ring_push_locked(REDWOOD_SENSOR_EVT_ALS,
+				    (uint32_t)(g_sns.als_acc & 0xFF), (int32_t)lux_m, 0, 0);
+			}
 
 			if ((g_sns.enable_mask & (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) ==
 			    (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL) &&
-			    !g_sns.panel_dark &&
-			    g_sns.bl_manual_seq_valid &&
-			    rw_als_filter_update_ex(&g_sns.als_filter, lux_m, panel_dbv, now_ms, &target_mn)) {
-				g_sns.pending_bl_millinits = target_mn;
-				g_sns.pending_bl_update = true;
-				wakeup(&g_sns);
+			    !g_sns.panel_dark) {
+				if (!rw_als_cold_boot_ready(panel_dbv, g_sns.bl_manual_seq,
+				    g_sns.bl_manual_seq_valid, now_ms, g_sns.bright_since_ms, g_sns.boot_ms)) {
+					rw_als_filter_seed_baseline(&g_sns.als_filter, lux_m, panel_dbv, now_ms);
+				} else if (rw_als_filter_update_ex(&g_sns.als_filter, lux_m, panel_dbv, now_ms,
+				    &target_mn)) {
+					g_sns.pending_bl_millinits = target_mn;
+					g_sns.pending_bl_update = true;
+					wakeup(&g_sns);
+				}
 			}
 		} else if (idx == RW_SENSOR_MAG && ev.count >= 3u &&
 		    ev.val_valid[0] && ev.val_valid[1] && ev.val_valid[2]) {
@@ -6723,9 +6960,8 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz)
 		if (!attr.has_stream_type || attr.stream_type == RW_SSC_STREAM_ON_CHANGE) {
 			len = rw_ssc_pb_encode_enable_onchange(uid, pb, sizeof(pb));
 		} else {
-			/* Continuous ALS fallback: lowest advertised rate or 1 Hz */
-			rate_mhz = (attr.rate_count > 0u && attr.rates_milli_hz[0] > 0u &&
-			    attr.rates_milli_hz[0] <= 10000u) ? attr.rates_milli_hz[0] : 1000u;
+			/* Continuous ALS fallback: strictly lowest rate <= 1 Hz (zero idle QMI spam) */
+			rate_mhz = rw_ssc_pick_low_power_rate_milli_hz(&attr, 1000u, 1000u);
 			len = rw_ssc_pb_encode_enable_continuous(uid, rate_mhz, pb, sizeof(pb));
 		}
 	} else if (kind == RW_SENSOR_MAG) {
@@ -6738,8 +6974,7 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz)
 		if (!attr.has_stream_type || attr.stream_type == RW_SSC_STREAM_ON_CHANGE) {
 			len = rw_ssc_pb_encode_enable_onchange(uid, pb, sizeof(pb));
 		} else {
-			rate_mhz = (attr.rate_count > 0u && attr.rates_milli_hz[0] > 0u &&
-			    attr.rates_milli_hz[0] <= 10000u) ? attr.rates_milli_hz[0] : 2000u;
+			rate_mhz = rw_ssc_pick_low_power_rate_milli_hz(&attr, 2000u, 2000u);
 			len = rw_ssc_pb_encode_enable_continuous(uid, rate_mhz, pb, sizeof(pb));
 		}
 	}
@@ -7858,12 +8093,19 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		uint32_t auto_mask = 0u;
 		uint32_t ctl_seq_snap = 0u;
 
-		/* Sample live OLED DBV outside sensors_lock to avoid any cross-subsystem lock order */
+		/* Sample live OLED DBV & optional CoreBrightness initial handoff seq outside sensors_lock */
+		uint32_t live_mseq = 0u;
+		bool sampled_mseq = false;
 		if (!dark) {
 			if (MiniAppleARMBacklightGetCurrentDBV != NULL) {
 				live_dbv = MiniAppleARMBacklightGetCurrentDBV();
 			} else if (hakios_dada_panel_get_brightness != NULL) {
 				live_dbv = hakios_dada_panel_get_brightness();
+			}
+			if (MiniAppleARMBacklightGetManualSeq != NULL && !g_sns.bl_cb_handoff_done &&
+			    (g_sns.enable_mask & RW_SENSOR_EN_AUTO_BL) != 0u) {
+				live_mseq = MiniAppleARMBacklightGetManualSeq();
+				sampled_mseq = true;
 			}
 		}
 
@@ -7872,6 +8114,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		g_sns.cur_panel_dbv = live_dbv;
 		if (dark && !g_sns.panel_dark) {
 			rw_als_filter_init(&g_sns.als_filter);
+			g_sns.als_dev_pushed_valid = false;
 			g_sns.pending_bl_update = false;
 			g_sns.als_ramp_active = false;
 			g_sns.bl_manual_seq_valid = false;
@@ -7880,8 +8123,24 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 				g_sns.prox_client_refs = 0u;
 			}
 		} else if (!dark && g_sns.panel_dark) {
+			g_sns.bright_since_ms = sensors_now_ms();
+			g_sns.als_dev_pushed_valid = false;
 			if ((g_sns.enable_mask & RW_SENSOR_EN_AUTO_BL) != 0u) {
 				g_sns.bl_sync_manual_seq = true;
+			}
+		}
+		if (!dark && sampled_mseq && !g_sns.bl_cb_handoff_done &&
+		    g_sns.bl_manual_seq_valid && g_sns.bl_manual_seq == 0u && live_mseq > 0u) {
+			/* Absorb CoreBrightness's initial cold-boot brightness commit cleanly (0 double-jump). */
+			uint64_t h_ms = sensors_now_ms();
+			g_sns.bl_manual_seq = live_mseq;
+			g_sns.bl_cb_handoff_done = true;
+			g_sns.bright_since_ms = h_ms;
+			g_sns.pending_bl_update = false;
+			g_sns.als_ramp_active = false;
+			rw_als_filter_init(&g_sns.als_filter);
+			if (g_sns.als_valid && live_dbv > 0u) {
+				rw_als_filter_seed_baseline(&g_sns.als_filter, g_sns.als_lux_milli, live_dbv, h_ms);
 			}
 		}
 		g_sns.panel_dark = dark;
@@ -7952,24 +8211,26 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		gyro_hz = g_sns.gyro_target_hz ? g_sns.gyro_target_hz : RW_SENSOR_GYRO_HZ_DEFAULT;
 		gyro_applied_hz = g_sns.gyro_applied_hz;
 		want_gyro = (!dark && svc_ok && g_sns.gyro_client_refs > 0u);
-		if (!dark && !g_sns.pending_bl_update && !need_mseq_sync && g_sns.bl_manual_seq_valid &&
+		if (!dark && !g_sns.pending_bl_update && !need_mseq_sync &&
 		    (en & (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) ==
 		    (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL) &&
 		    g_sns.als_filter.dwell_dir != 0) {
+			uint64_t poll_ms = sensors_now_ms();
 			uint32_t dwell_mn = 0u;
-			if (rw_als_filter_poll_dwell(&g_sns.als_filter, live_dbv, sensors_now_ms(), &dwell_mn)) {
+			if (rw_als_cold_boot_ready(live_dbv, g_sns.bl_manual_seq, g_sns.bl_manual_seq_valid,
+			    poll_ms, g_sns.bright_since_ms, g_sns.boot_ms) &&
+			    rw_als_filter_poll_dwell(&g_sns.als_filter, live_dbv, poll_ms, &dwell_mn)) {
 				g_sns.pending_bl_millinits = dwell_mn;
 				g_sns.pending_bl_update = true;
 			}
 		}
 		if (g_sns.pending_bl_update) {
 			g_sns.pending_bl_update = false;
-			if (!dark && !need_mseq_sync && g_sns.bl_manual_seq_valid &&
+			if (!dark && !need_mseq_sync && g_sns.bl_manual_seq_valid && live_dbv > 0u &&
 			    (en & (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) ==
 			    (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) {
 				if (!g_sns.als_ramp_active) {
-					g_sns.als_ramp_cur_mn = (live_dbv > 0u) ?
-					    rw_als_dbv_to_millinits(live_dbv) : g_sns.last_bl_millinits;
+					g_sns.als_ramp_cur_mn = rw_als_dbv_to_millinits(live_dbv);
 				}
 				g_sns.als_ramp_target_mn = g_sns.pending_bl_millinits;
 				g_sns.als_ramp_active = true;
@@ -8010,6 +8271,9 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			if (!g_sns.panel_dark && (g_sns.enable_mask & RW_SENSOR_EN_AUTO_BL) != 0u) {
 				g_sns.bl_manual_seq = mseq;
 				g_sns.bl_manual_seq_valid = true;
+				if (mseq > 0u) {
+					g_sns.bl_cb_handoff_done = true;
+				}
 			}
 			lck_mtx_unlock(&sensors_lock);
 		}
@@ -8107,7 +8371,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			}
 		}
 
-		/* Sleep: 250 ms while streaming (fast panel-off reaction), 1000 ms idle, 5000 ms dark-suspended */
+		/* Sleep: 250 ms active (refs/gyro/ramp/dwell/reprobe), 1000 ms bright steady-idle, 5000 ms dark */
 		lck_mtx_lock(&sensors_lock);
 		if (!g_sns.stopping && !g_sns.pending_bl_update && g_sns.ctl_seq == ctl_seq_snap) {
 			static bool v26_sns_cfg_done;
@@ -8119,12 +8383,15 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			bool coalesce = (v26_coal != 0u);
 			uint32_t any_refs = g_sns.gyro_client_refs + g_sns.mag_client_refs +
 			    g_sns.accel_client_refs + g_sns.prox_client_refs;
-			uint32_t base_ms = rw_sensors_worker_sleep_ms(
+			bool als_dwell_active = ((g_sns.enable_mask & (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) ==
+			    (RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)) &&
+			    (g_sns.als_filter.dwell_dir != 0 || !g_sns.bl_cb_handoff_done);
+			bool reprobe_active = g_sns.need_attr_probe ||
+			    !(g_sns.registry_found && found >= 3u);
+			uint32_t sleep_ms = rw_sensors_worker_sleep_ms_w16(
 			    g_sns.panel_dark, g_sns.active_sub_mask, g_sns.enable_mask,
-			    any_refs, g_sns.slots[RW_SENSOR_GYRO].subscribed);
-			uint32_t sleep_ms = rw_sensors_worker_sleep_ms_v26(base_ms,
-			    g_sns.panel_dark, g_sns.active_sub_mask,
-			    g_sns.slots[RW_SENSOR_GYRO].subscribed, coalesce);
+			    any_refs, g_sns.slots[RW_SENSOR_GYRO].subscribed,
+			    g_sns.als_ramp_active, als_dwell_active, reprobe_active, coalesce);
 			struct timespec ts = {
 				.tv_sec = (sleep_ms >= 1000u) ? (sleep_ms / 1000u) : 0,
 				.tv_nsec = (sleep_ms % 1000u) * NSEC_PER_MSEC,
@@ -8466,6 +8733,12 @@ redwood_sensors_adsp_up(void)
 	g_sns.bl_manual_seq = 0u;
 	g_sns.bl_manual_seq_valid = false;
 	g_sns.bl_sync_manual_seq = false;
+	g_sns.bl_cb_handoff_done = false;
+	g_sns.boot_ms = sensors_now_ms();
+	g_sns.bright_since_ms = g_sns.boot_ms;
+	g_sns.als_dev_pushed_valid = false;
+	g_sns.als_dev_last_lux_milli = 0u;
+	g_sns.als_dev_last_push_ms = 0ULL;
 	if (g_sns.accel_hz < RW_SENSOR_ACCEL_HZ_MIN || g_sns.accel_hz > RW_SENSOR_ACCEL_HZ_MAX) {
 		g_sns.accel_hz = RW_SENSOR_ACCEL_HZ_DEFAULT;
 	}

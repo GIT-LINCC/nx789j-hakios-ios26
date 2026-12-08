@@ -451,6 +451,7 @@ rw_fusion6_step_gyro(struct rw_fusion6_state *st, int32_t mrad_x, int32_t mrad_y
 #define RW_IMU_POLL_ACTIVE_US           10000u
 #define RW_IMU_POLL_IDLE_MID_US         100000u
 #define RW_IMU_POLL_IDLE_DEEP_US        250000u
+#define RW_IMU_POLL_PROX_ONLY_US        3000000u /* 0.33 Hz prox-only keepalive (well under 10 s watchdog) */
 #define RW_IMU_EMPTY_MID_STREAK         10u
 #define RW_IMU_EMPTY_DEEP_STREAK        25u
 
@@ -480,6 +481,24 @@ rw_sensors_imu_backoff_step(uint32_t *empty_streak, bool got_samples, bool cond_
 		*empty_streak = st;
 	}
 	return rw_sensors_imu_poll_sleep_us(st);
+}
+
+/*
+ * Wave-16 bright-idle prox-only low-power scheduler:
+ * Proximity events arrive asynchronously via /dev/redwood-sensors blocking read();
+ * when only proximity is active (no accel/gyro/mag streams), sleep 3000 ms (0.33 Hz)
+ * on g_imu_cond instead of 10 ms -> 250 ms empty-batch polling (-91.7% wakeups).
+ */
+static inline uint32_t
+rw_sensors_pump_sleep_us(uint32_t *empty_streak, bool any_imu, bool got_samples, bool active_prox)
+{
+	if (!any_imu && active_prox) {
+		if (empty_streak != NULL) {
+			*empty_streak = 0u;
+		}
+		return RW_IMU_POLL_PROX_ONLY_US;
+	}
+	return rw_sensors_imu_backoff_step(empty_streak, got_samples, false);
 }
 
 /*
@@ -1289,6 +1308,7 @@ rw_imu_pump_thread(void *arg)
 		uint32_t want_hz[RW_VHID_SLOT_COUNT];
 		uint32_t eff_hz[RW_VHID_SLOT_HW_COUNT];
 		IOHIDServiceClientRef svcs[RW_VHID_SLOT_COUNT];
+		bool any_imu = false;
 		bool any_active = false;
 		bool wake_rearm = false;
 
@@ -1369,6 +1389,7 @@ rw_imu_pump_thread(void *arg)
 				slot_empty[i] = 0u;
 			}
 			if (active_hz[i] != 0u) {
+				any_imu = true;
 				any_active = true;
 			}
 		}
@@ -1406,7 +1427,8 @@ rw_imu_pump_thread(void *arg)
 				} else {
 					ctl_failed = true;
 				}
-			} else if (active_prox != RW_PROX_WANT_NONE && (wake_rearm || ++prox_keep >= 8u)) {
+			} else if (active_prox != RW_PROX_WANT_NONE &&
+			    (!any_imu || wake_rearm || ++prox_keep >= (empty_streak >= RW_IMU_EMPTY_MID_STREAK ? 8u : 100u))) {
 				struct rw_imu_ctl pctl = {
 					.enable = 2u,
 					.rate_hz = rw_sensors_prox_ctl_wake_dark(active_prox),
@@ -1490,12 +1512,13 @@ rw_imu_pump_thread(void *arg)
 			continue;
 		}
 		{
-			uint32_t sleep_us = rw_sensors_imu_backoff_step(&empty_streak, got_samples, false);
+			uint32_t sleep_us = rw_sensors_pump_sleep_us(&empty_streak, any_imu,
+			    got_samples, active_prox != RW_PROX_WANT_NONE);
 			if (sleep_us <= RW_IMU_POLL_ACTIVE_US) {
 				usleep(sleep_us);
 			} else {
 				pthread_mutex_lock(&g_imu_lock);
-				g_imu_rearm_hint = true;
+				g_imu_rearm_hint = any_imu;
 				if (seen_gen == g_imu_gen) {
 #if defined(__APPLE__)
 					struct timespec rel_ts;

@@ -723,27 +723,70 @@ MiniAppleARMBacklightGetCurrentDBV(void)
 }
 
 /*
+ * Wave-16 pure-integer auto-BL single-step slew clamp (host-testable, FP_ARITH=0):
+ * Defense-in-depth against cold-boot or transient ALS brightness jumps. Limits any
+ * single auto_bl commit to max(35% of cur_mn, 8 nit brighten / 5 nit dim), capped at
+ * 60 nits/call, while preserving exact endpoints and 1.5 nit final snap.
+ */
+static inline uint64_t __attribute__((unused))
+bl_auto_clamp_step_mn_w16(uint64_t cur_mn, uint64_t target_mn)
+{
+	uint64_t diff, step, min_step;
+	bool up;
+
+	if (target_mn < kBLMilliNitsMin) {
+		target_mn = kBLMilliNitsMin;
+	} else if (target_mn > kBLMilliNitsMax) {
+		target_mn = kBLMilliNitsMax;
+	}
+	if (cur_mn < kBLMilliNitsMin || cur_mn > kBLMilliNitsMax || cur_mn == target_mn) {
+		return target_mn;
+	}
+	up = (target_mn > cur_mn);
+	diff = up ? (target_mn - cur_mn) : (cur_mn - target_mn);
+	step = (cur_mn * 35ULL + 50ULL) / 100ULL;
+	min_step = up ? 8000ULL : 5000ULL;
+	if (step < min_step) {
+		step = min_step;
+	}
+	if (step > 60000ULL) {
+		step = 60000ULL;
+	}
+	if (diff <= step || diff <= 1500ULL) {
+		return target_mn;
+	}
+	return up ? (cur_mn + step) : (cur_mn - step);
+}
+
+/*
  * Opt-in ALS auto-brightness writer that strictly refuses to fight CoreBrightness or
- * manual slider writes: if bl.req_count has advanced beyond expected_manual_seq, returns
- * false so the caller latches a full-wake-cycle manual hold instead of overwriting the
- * user's brightness after a fixed timer.
+ * manual slider writes: if bl.req_count has advanced beyond expected_manual_seq, or a
+ * CoreBrightness deferred 16.16 write / panel-off blank is active, returns false so the
+ * caller latches a full-wake-cycle manual hold instead of overwriting user brightness.
+ * Suppresses no-op commits (same DBV) to save DSI DCS 0x51 traffic & COM6 logs, and
+ * enforces a per-call perceptual slew clamp so cold-boot ALS can never cause a jump.
  */
 extern "C" bool
 MiniAppleARMBacklightSetAutoMillinitsEx(uint32_t millinits, uint32_t expected_manual_seq)
 {
-	uint64_t mn, v;
+	uint64_t mn, cur_mn, v;
 
 	if (bl.service == NULL || bl.lock == NULL || hakios_dada_panel_is_off()) {
 		return false;
 	}
 	IOLockLock(bl.lock);
-	if ((bl.applied_v == 0 && !bl.apply_pending) || bl.req_count != expected_manual_seq) {
+	if ((bl.applied_v == 0 && !bl.apply_pending) || bl.service_off || bl.def_pending ||
+	    bl.req_count != expected_manual_seq) {
 		IOLockUnlock(bl.lock);
 		return false;
 	}
-	mn = millinits < kBLMilliNitsMin ? kBLMilliNitsMin :
-	    millinits > kBLMilliNitsMax ? kBLMilliNitsMax : millinits;
+	cur_mn = bl.last_millinits != 0 ? bl.last_millinits : dbv_to_millinits(bl.applied_v);
+	mn = bl_auto_clamp_step_mn_w16(cur_mn, millinits);
 	v = millinits_to_dbv(mn);
+	if ((uint32_t) v == bl.applied_v && !bl.apply_pending && mn == bl.last_millinits) {
+		IOLockUnlock(bl.lock);
+		return true;
+	}
 	bl.last_v = v;
 	bl.last_millinits = mn;
 	bl_schedule_apply_locked((uint32_t) v);

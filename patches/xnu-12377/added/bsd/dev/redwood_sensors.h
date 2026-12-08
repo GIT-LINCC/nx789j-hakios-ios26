@@ -459,6 +459,12 @@ struct rw_qtimer_sync {
 #define RW_MAG_CAL_MIN_SAMPLES          24u             /* min accepted samples before applying cal */
 #define RW_MAG_CAL_MIN_SPAN_MUT         20000           /* 20 uT min axis excursion span */
 #define RW_MAG_CAL_MAX_SPAN_MUT         220000          /* 220 uT max axis span for soft-iron scaling */
+#define RW_MAG_CAL_MAX_AXIS_RATIO_PCT   185LL           /* max span_hi/span_lo (1.85x): allows 1.69x ellipsoid, blocks 2.0x 180-deg half-arc */
+#define RW_MAG_CAL_SHELL_LO_PCT         45LL            /* 0.45x radius lower shell bound for rapid 90/180-deg spin */
+#define RW_MAG_CAL_SHELL_HI_PCT         165LL           /* 1.65x radius upper shell bound for rapid 90/180-deg spin */
+#define RW_MAG_CAL_SHELL_HI_FLOOR_UT    85LL            /* minimum 85 uT shell ceiling around calibrated center */
+#define RW_MAG_CAL_BLEND_ONE            256u            /* Q8 1.0 full calibrated blend */
+#define RW_MAG_CAL_BLEND_STEP           64u             /* 4-sample smooth blend on initial lock (anti-needle-whip) */
 #define RW_MAG_CAL_Z_STATIC_BIAS_MUT    65000           /* >65 uT static unrotated axis bias (NX789J +169 uT Z) */
 #define RW_MAG_CAL_DECAY_STRIDE         128u            /* samples between gentle inward envelope relax */
 #define RW_MAG_CAL_SCALE_ONE            4096            /* Q12 1.000 */
@@ -470,9 +476,12 @@ struct rw_mag_cal {
 	bool     has_clean;
 	uint8_t  level;                         /* 0=uncal, 1=1-axis, 2=2D hard+soft, 3=3D hard+soft */
 	uint8_t  jump_streak;                   /* consecutive shifted-environment samples */
+	uint8_t  quad_mask[3];                  /* 4-quadrant coverage bits for XY/XZ/YZ planes (anti-90-deg false lock) */
+	uint16_t blend_q8;                      /* smooth 0..256 initial-lock blend (anti-step needle whip) */
 	uint32_t accepted_samples;
 	uint32_t spike_rejects;                 /* transient spikes rejected without poisoning */
 	uint32_t env_resets;                    /* confirmed magnetic environment shift resets */
+	int32_t  radius_mut;                    /* calibrated geomagnetic radius estimate (milli-uT) */
 	int32_t  ema_mut[3];                    /* fast baseline tracker for spike innovation gate */
 	int32_t  jump_anchor_mut[3];            /* candidate new-environment anchor */
 	int32_t  min_mut[3];                    /* tracked lower envelope (milli-uT) */
@@ -481,6 +490,13 @@ struct rw_mag_cal {
 	int32_t  scale_q12[3];                  /* smoothed diagonal soft-iron gain (Q12, 4096=1.0) */
 	int32_t  last_clean_mut[3];             /* last clean calibrated output (for spike hold) */
 };
+
+/* Wave-16 ALS cold-boot settle & CoreBrightness handoff guards (0 first-jump) */
+#define RW_ALS_COLD_SETTLE_MS           3000ULL         /* silent EMA warm-up after boot or dark->bright wake */
+#define RW_ALS_CB_HANDOFF_GRACE_MS      12000ULL        /* wait for CoreBrightness initial brightness commit (mseq 0->1+) */
+#define RW_ALS_DEV_PUSH_MIN_MS          1000ULL         /* min ms between routine /dev/redwood-sensors ALS wakeups */
+#define RW_ALS_DEV_PUSH_KEEPALIVE_MS    10000ULL        /* max ms before pushing a minor changed ALS reading */
+#define RW_ALS_DEV_PUSH_DELTA_MLUX      5000u           /* >= 5 lux or >= 10% change wakes /dev/redwood-sensors */
 
 /* ---- Pure-C protocol, math & state-machine API (tested on host & linked in kernel) ---- */
 
@@ -518,6 +534,13 @@ uint32_t rw_ssc_pick_accel_rate_milli_hz(const struct rw_ssc_attr_info *attr, ui
 uint32_t rw_ssc_pick_accel_high_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz);
 uint32_t rw_ssc_pick_gyro_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz);
 uint32_t rw_ssc_pick_mag_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz);
+uint32_t rw_ssc_pick_low_power_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t max_mhz,
+             uint32_t fallback_mhz);
+uint32_t rw_sensors_worker_sleep_ms_w16(bool panel_dark, uint32_t active_sub_mask, uint32_t enable_mask,
+             uint32_t any_client_refs, bool gyro_subscribed, bool als_ramp_active,
+             bool als_dwell_active, bool need_attr_or_reprobe, bool coalesce);
+bool     rw_sensors_als_should_push_dev(bool prev_valid, uint32_t prev_lux_milli, uint64_t prev_ms,
+             uint32_t new_lux_milli, uint64_t now_ms);
 uint32_t rw_sensors_effective_accel_hz(uint32_t base_hz, uint32_t accel_client_refs, uint32_t accel_target_hz);
 uint32_t rw_sensors_effective_mag_hz(bool sysctl_mag_on, uint32_t mag_client_refs, uint32_t mag_target_hz);
 uint32_t rw_sensors_default_enable_mask(uint32_t boot_mode, unsigned discovered_count,
@@ -557,6 +580,10 @@ bool rw_orient_fsm_update(struct rw_orient_fsm *fsm, int32_t ax_mg, int32_t ay_m
 const char *rw_orient_name(uint32_t orient);
 
 void     rw_als_filter_init(struct rw_als_filter *f);
+bool     rw_als_cold_boot_ready(uint32_t panel_dbv, uint32_t manual_seq, bool manual_seq_valid,
+             uint64_t now_ms, uint64_t bright_since_ms, uint64_t boot_since_ms);
+void     rw_als_filter_seed_baseline(struct rw_als_filter *f, uint32_t lux_milli, uint32_t panel_dbv,
+             uint64_t now_ms);
 uint32_t rw_sensors_lux_to_millinits(uint32_t lux_milli);
 uint32_t rw_als_dbv_to_millinits(uint32_t panel_dbv);
 uint32_t rw_als_ramp_step_millinits(uint32_t cur_mn, uint32_t target_mn);

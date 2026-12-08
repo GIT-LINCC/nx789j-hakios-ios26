@@ -1080,6 +1080,175 @@ test_wave15_mag_cal_hard_soft_iron_and_spikes(void)
 }
 
 static void
+test_wave16_coldboot_als_idle_power_and_mag_spins(void)
+{
+	/* 1. Cold-boot & wake ALS auto-BL first-jump eliminator */
+	{
+		struct rw_als_filter f;
+		/* panel_dbv == 0 MUST NEVER arm (prevents legacy first-sample slam!) */
+		CHECK(!rw_als_cold_boot_ready(0u, 1u, true, 20000ULL, 1000ULL, 1000ULL));
+		/* manual_seq invalid -> not ready */
+		CHECK(!rw_als_cold_boot_ready(900u, 1u, false, 20000ULL, 1000ULL, 1000ULL));
+		/* Cold-boot / dark->bright 3000 ms settle window -> not ready */
+		CHECK(!rw_als_cold_boot_ready(900u, 1u, true, 3999ULL, 1000ULL, 1000ULL));
+		CHECK(rw_als_cold_boot_ready(900u, 1u, true, 4000ULL, 1000ULL, 1000ULL));
+		/* Cold-boot CoreBrightness handoff grace: manual_seq==0 waits up to 12 s for CB initial commit */
+		CHECK(!rw_als_cold_boot_ready(900u, 0u, true, 5000ULL, 1000ULL, 1000ULL));
+		CHECK(!rw_als_cold_boot_ready(900u, 0u, true, 12999ULL, 1000ULL, 1000ULL));
+		CHECK(rw_als_cold_boot_ready(900u, 0u, true, 13000ULL, 1000ULL, 1000ULL));
+		/* Silent baseline warm-up: tracks EMA & crosstalk with 0 applies & 0 dwell excursions */
+		rw_als_filter_init(&f);
+		rw_als_filter_seed_baseline(&f, 120000u, 1200u, 1000ULL);
+		rw_als_filter_seed_baseline(&f, 140000u, 1200u, 1500ULL);
+		CHECK(f.initialized && f.apply_count == 0u && f.dwell_dir == 0);
+		CHECK(f.smooth_lux_milli == 125000u && f.last_applied_lux_milli == 125000u);
+		CHECK(f.last_crosstalk_mlux == rw_als_white_crosstalk_mlux(1200u));
+		/* After settle, same-level sample stays inside deadband -> 0 first-jump! */
+		uint32_t mn_out = 0u;
+		CHECK(!rw_als_filter_update_ex(&f, 130000u, 1200u, 4500ULL, &mn_out));
+		CHECK(f.apply_count == 0u);
+	}
+
+	/* 2. Bright-idle worker sleep widening (-75% wakeups), ALS dev push throttle (-97% wakeups), LP rate picker */
+	{
+		/* Default bright steady-idle (en=0x3, sub=0x3, 0 refs, no ramp/dwell/reprobe) -> 1000 ms! */
+		CHECK(rw_sensors_worker_sleep_ms_w16(false, 0x3u, 0x3u, 0u, false, false, false, false, true) == 1000u);
+		/* Any active client/gyro/ramp/dwell/reprobe stays fast 250 ms */
+		CHECK(rw_sensors_worker_sleep_ms_w16(false, 0x3u, 0x3u, 1u, false, false, false, false, true) == 250u);
+		CHECK(rw_sensors_worker_sleep_ms_w16(false, 0x3u, 0x3u, 0u, true,  false, false, false, true) == 250u);
+		CHECK(rw_sensors_worker_sleep_ms_w16(false, 0x3u, 0x3u, 0u, false, true,  false, false, true) == 250u);
+		CHECK(rw_sensors_worker_sleep_ms_w16(false, 0x3u, 0x3u, 0u, false, false, true,  false, true) == 250u);
+		CHECK(rw_sensors_worker_sleep_ms_w16(false, 0x3u, 0x3u, 0u, false, false, false, true,  true) == 250u);
+		/* Dark-screen standby strictly preserves v26 5000 ms (coalesce=1) / 1000 ms (coalesce=0) */
+		CHECK(rw_sensors_worker_sleep_ms_w16(true, 0x0u, 0x3u, 0u, false, false, false, false, true) == 5000u);
+		CHECK(rw_sensors_worker_sleep_ms_w16(true, 0x0u, 0x3u, 0u, false, false, false, false, false) == 1000u);
+
+		/* /dev/redwood-sensors ALS micro-jitter throttle: 60 s OLED scroll (300 samples, +-1..4 lux) <= 7 pushes */
+		bool pv = false;
+		uint32_t plux = 0u, pushes = 0u;
+		uint64_t pms = 0ULL;
+		for (uint32_t i = 0u; i < 300u; i++) {
+			uint64_t t = 1000ULL + (uint64_t)i * 200ULL;
+			uint32_t lux = 50000u + (i % 4u) * 1000u; /* 50..53 lux OLED micro-jitter */
+			if (rw_sensors_als_should_push_dev(pv, plux, pms, lux, t)) {
+				pv = true; plux = lux; pms = t; pushes++;
+			}
+		}
+		CHECK(pushes >= 1u && pushes <= 7u);
+		/* Genuine ambient jump (50 -> 200 lux) pushes immediately once >= 1000 ms elapsed */
+		CHECK(rw_sensors_als_should_push_dev(true, 50000u, 10000ULL, 200000u, 11000ULL));
+		CHECK(!rw_sensors_als_should_push_dev(true, 50000u, 10000ULL, 200000u, 10500ULL));
+		CHECK(!rw_sensors_als_should_push_dev(true, 50000u, 10000ULL, 50000u,  30000ULL));
+
+		/* Low-power continuous fallback rate picker (never picks 10 Hz for ALS/Prox) */
+		struct rw_ssc_attr_info als_attr;
+		memset(&als_attr, 0, sizeof(als_attr));
+		als_attr.rate_count = 4u;
+		als_attr.rates_milli_hz[0] = 10000u;
+		als_attr.rates_milli_hz[1] = 5000u;
+		als_attr.rates_milli_hz[2] = 1000u;
+		als_attr.rates_milli_hz[3] = 500u;
+		CHECK(rw_ssc_pick_low_power_rate_milli_hz(&als_attr, 1000u, 1000u) == 500u);
+		als_attr.rate_count = 2u; /* only 10 Hz & 5 Hz -> clamp to 1000 mHz fallback */
+		CHECK(rw_ssc_pick_low_power_rate_milli_hz(&als_attr, 1000u, 1000u) == 1000u);
+		CHECK(rw_ssc_pick_low_power_rate_milli_hz(&als_attr, 2000u, 2000u) == 2000u);
+		CHECK(rw_ssc_pick_low_power_rate_milli_hz(NULL, 1000u, 1000u) == 1000u);
+	}
+
+	/* 3. mcal rapid 90-deg & 180-deg spin convergence accuracy & anti-needle-whip verification */
+	{
+		static const int32_t kCos16[16] = {
+			 45000,  41575,  31820,  17221,      0, -17221, -31820, -41575,
+			-45000, -41575, -31820, -17221,      0,  17221,  31820,  41575
+		};
+		static const int32_t kSin16[16] = {
+			     0,  17221,  31820,  41575,  45000,  41575,  31820,  17221,
+			     0, -17221, -31820, -41575, -45000, -41575, -31820, -17221
+		};
+		const int32_t bx = -20500, by = 32900, bz = 168700;
+		struct rw_mag_cal cal;
+		int32_t ox = 0, oy = 0, oz = 0, acc = 0;
+
+		/* 3a. Partial 90-deg back-and-forth sway (40 samples) MUST NOT prematurely lock (quad_mask != 0x0F) */
+		rw_mag_cal_init(&cal);
+		for (int rep = 0; rep < 5; rep++) {
+			for (int i = 0; i <= 4; i++) {
+				CHECK(rw_mag_cal_update(&cal, bx + kCos16[i], by + kSin16[i], bz, &ox, &oy, &oz, &acc));
+			}
+			for (int i = 3; i >= 1; i--) {
+				CHECK(rw_mag_cal_update(&cal, bx + kCos16[i], by + kSin16[i], bz, &ox, &oy, &oz, &acc));
+			}
+		}
+		CHECK(cal.accepted_samples == 40u);
+		CHECK(cal.quad_mask[0] != 0x0Fu);
+		CHECK(cal.level < 2u); /* zero 22.5 uT false hard-iron collapse! */
+
+		/* 3b. Partial 180-deg half-arc only (40 samples, span_x=90uT vs span_y=45uT -> 2.0x > 1.85x)
+		 *     MUST NOT lock as a bogus 2:1 soft-iron ellipsoid! */
+		rw_mag_cal_init(&cal);
+		for (int rep = 0; rep < 3; rep++) {
+			for (int i = 0; i <= 8; i++) {
+				CHECK(rw_mag_cal_update(&cal, bx + kCos16[i], by + kSin16[i], bz, &ox, &oy, &oz, &acc));
+			}
+			for (int i = 7; i >= 1; i--) {
+				CHECK(rw_mag_cal_update(&cal, bx + kCos16[i], by + kSin16[i], bz, &ox, &oy, &oz, &acc));
+			}
+		}
+		CHECK(cal.accepted_samples >= 40u && cal.level < 2u);
+
+		/* 3c. Full 360-deg lock engages 4-sample smooth blend_q8 (64->128->192->256, anti-step whip) */
+		rw_mag_cal_init(&cal);
+		uint16_t seen_blends[5] = { 0u, 0u, 0u, 0u, 0u };
+		unsigned bcnt = 0u;
+		for (int rep = 0; rep < 3; rep++) {
+			for (int i = 0; i < 16; i++) {
+				int32_t rx = bx + (kCos16[i] * 135) / 100;
+				int32_t ry = by + (kSin16[i] * 80) / 100;
+				CHECK(rw_mag_cal_update(&cal, rx, ry, bz, &ox, &oy, &oz, &acc));
+				if (cal.level >= 2u && bcnt < 5u) {
+					seen_blends[bcnt++] = cal.blend_q8;
+				}
+			}
+		}
+		CHECK(cal.level == 2u && bcnt == 5u);
+		CHECK(seen_blends[0] == 64u && seen_blends[1] == 128u && seen_blends[2] == 192u &&
+		      seen_blends[3] == 256u && seen_blends[4] == 256u);
+
+		/* 3d. Calibrated rapid 90-deg & 180-deg instant flips (up to 121.5 uT/sample jump!) MUST pass
+		 *     shell-radius consistency with 0 spike_rejects, 0 env_resets & accurate orthogonal/antipodal heading! */
+		const int flip_idx[8] = { 0, 4, 12, 8, 0, 8, 4, 12 }; /* +90, 180, -90, +90, 180, -90, 180 */
+		int32_t px = 0, py = 0;
+		for (int f = 0; f < 8; f++) {
+			int idx = flip_idx[f];
+			int32_t rx = bx + (kCos16[idx] * 135) / 100;
+			int32_t ry = by + (kSin16[idx] * 80) / 100;
+			CHECK(rw_mag_cal_update(&cal, rx, ry, bz, &ox, &oy, &oz, &acc));
+			CHECK(cal.spike_rejects == 0u && cal.env_resets == 0u && cal.level == 2u);
+			CHECK(oz >= -5000 && oz <= 5000);
+			if (f == 1) { /* 0 -> 4: exact 90-deg turn -> dot product near 0 (< 8% of |v1|*|v2|) */
+				int64_t dot = (int64_t)px * ox + (int64_t)py * oy;
+				int64_t ad = dot < 0 ? -dot : dot;
+				int64_t mag2 = ((int64_t)px * px + (int64_t)py * py);
+				CHECK(mag2 > 0 && ad * 12LL <= mag2);
+			} else if (f == 2 || f == 5 || f == 7) { /* 180-deg flip -> strictly antipodal! */
+				int64_t sx = (int64_t)px + ox;
+				int64_t sy = (int64_t)py + oy;
+				int64_t err2 = sx * sx + sy * sy;
+				int64_t mag2 = (int64_t)px * px + (int64_t)py * py;
+				CHECK(mag2 > 0 && err2 * 100LL <= mag2); /* < 10% antipodal residual */
+			}
+			px = ox; py = oy;
+		}
+		/* Genuine off-shell 140 uT external magnetic spike STILL rejected cleanly (holds clean output!) */
+		int32_t hx = ox, hy = oy, hz = oz;
+		CHECK(!rw_mag_cal_update(&cal, bx + 140000, by, bz, &ox, &oy, &oz, &acc));
+		CHECK(cal.spike_rejects == 1u && cal.env_resets == 0u);
+		CHECK(ox == hx && oy == hy && oz == hz);
+	}
+	printf("PASS test_wave16_coldboot_als_idle_power_and_mag_spins (0 first-jump, -75%% bright-idle, -97%% ALS dev wake, 90/180 spin)\n");
+}
+
+static void
 test_wire_cases_from_args(int argc, char **argv)
 {
 	uint8_t buf[8192];
@@ -2010,6 +2179,7 @@ main(int argc, char **argv)
 	test_als_filter();
 	test_qtimer_sync_and_batch_window();
 	test_wave15_mag_cal_hard_soft_iron_and_spikes();
+	test_wave16_coldboot_als_idle_power_and_mag_spins();
 	test_wave14_als_ramp_and_prox_fsm();
 	test_wire_cases_from_args(argc, argv);
 	test_fuzz_boundaries();
@@ -2623,8 +2793,14 @@ def run_t117_static_patch_and_xnu_gates() -> None:
         "rw_sensors_prox_ctl_apply(",
         "rw_sensors_prox_should_emit(",
         "rw_als_ramp_step_millinits(",
+        "rw_als_cold_boot_ready(",
+        "rw_als_filter_seed_baseline(",
+        "rw_sensors_worker_sleep_ms_w16(",
+        "rw_sensors_als_should_push_dev(",
+        "rw_ssc_pick_low_power_rate_milli_hz(",
     ):
         assert sym in sns_c_txt, f"missing {sym} in redwood_sensors.c"
+    assert "bl_auto_clamp_step_mn_w16(" in bl_txt, "missing Wave-16 auto_bl slew clamp in MiniAppleARMBacklight.cpp"
 
     # 2b. Exhaustive 3500-step DBV <-> millinits bijection & 16.16 rounding test extracted from MiniAppleARMBacklight.cpp
     def _extract_fn(txt: str, sig: str) -> str:
@@ -2641,12 +2817,13 @@ def run_t117_static_patch_and_xnu_gates() -> None:
         raise RuntimeError(f"unterminated {sig}")
 
     bl_math_c = (
-        "#include <assert.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+        "#include <assert.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n"
         "#define kBLValueMin 16u\n#define kBLValueMax 0xdbbu\n"
         "#define kBLMilliNitsMin 5000u\n#define kBLMilliNitsMax 400000u\n"
         + _extract_fn(bl_txt, "static inline uint64_t\nfixed_nits(") + "\n"
         + _extract_fn(bl_txt, "static uint64_t\ndbv_to_millinits(") + "\n"
         + _extract_fn(bl_txt, "static uint64_t\nmillinits_to_dbv(") + "\n"
+        + _extract_fn(bl_txt, "static inline uint64_t __attribute__((unused))\nbl_auto_clamp_step_mn_w16(") + "\n"
         + r"""
 int main(void) {
     /* 1. Exact 1-to-1 bijection across ALL 3500 DBV steps 16..3515 (zero low-brightness truncation drift!) */
@@ -2670,7 +2847,15 @@ int main(void) {
         assert(v >= prev_v);
         prev_v = v;
     }
-    printf("PASS gate_bl_dbv_bijection (3500/3500 exact DBV<->mNits<->16.16 bijection + strict monotonicity)\n");
+    /* 3. Wave-16 auto_bl single-step slew clamp prevents cold-boot brightness slams */
+    assert(bl_auto_clamp_step_mn_w16(100000ULL, 400000ULL) == 135000ULL); /* +35% */
+    assert(bl_auto_clamp_step_mn_w16(250000ULL, 400000ULL) == 310000ULL); /* +60 nit cap */
+    assert(bl_auto_clamp_step_mn_w16(250000ULL, 25000ULL)  == 190000ULL); /* -60 nit cap */
+    assert(bl_auto_clamp_step_mn_w16(10000ULL,  400000ULL) == 18000ULL);  /* +8 nit min brighten */
+    assert(bl_auto_clamp_step_mn_w16(10000ULL,  5000ULL)   == 5000ULL);   /* -5 nit min dim snap */
+    assert(bl_auto_clamp_step_mn_w16(100000ULL, 101400ULL) == 101400ULL); /* 1.5 nit exact snap */
+    assert(bl_auto_clamp_step_mn_w16(100000ULL, 0ULL)      == 65000ULL);  /* clamps target to 5 nits & slews */
+    printf("PASS gate_bl_dbv_bijection (3500/3500 exact DBV<->mNits<->16.16 bijection + Wave-16 auto_bl slew clamp)\n");
     return 0;
 }
 """
@@ -2840,6 +3025,11 @@ with tempfile.TemporaryDirectory(prefix="nx789j_t117_als_bl_") as td:
         "_rw_qtimer_sync_map_cont",
         "_rw_mag_cal_init",
         "_rw_mag_cal_update",
+        "_rw_als_cold_boot_ready",
+        "_rw_als_filter_seed_baseline",
+        "_rw_sensors_worker_sleep_ms_w16",
+        "_rw_sensors_als_should_push_dev",
+        "_rw_ssc_pick_low_power_rate_milli_hz",
         "_rw_sensors_batch_window",
         "_rw_sensors_batch_window_fresh",
         "_rw_sensors_missing_attr_mask",

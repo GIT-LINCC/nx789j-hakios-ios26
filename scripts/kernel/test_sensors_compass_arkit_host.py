@@ -187,6 +187,8 @@ def gate1_static_and_lf() -> None:
         "RW_SNSIOC_PROX_CTL",
         "rw_sensors_imu_poll_sleep_us",
         "rw_sensors_imu_backoff_step",
+        "rw_sensors_pump_sleep_us",
+        "RW_IMU_POLL_PROX_ONLY_US",
         "rw_sensors_imu_rearm_step",
         "rw_sensors_prox_to_hid_mask",
         "rw_sensors_slot_desired_hz",
@@ -408,6 +410,14 @@ int main(void) {
         assert(mcal.level == 2u && moz >= -5000 && moz <= 5000);
         assert(!rw_mag_cal_update(&mcal, 480000, 0, 168700, &mox, &moy, &moz, &macc));
         assert(mcal.spike_rejects == 1u && mcal.env_resets == 0u);
+        /* Wave 16: Calibrated rapid 180-deg instant flip passes shell gate with 0 extra rejects/resets */
+        assert(rw_mag_cal_update(&mcal, -20500 + (45000 * 130) / 100, 32900, 168700, &mox, &moy, &moz, &macc));
+        int32_t pre_x = mox;
+        assert(rw_mag_cal_update(&mcal, -20500 - (45000 * 130) / 100, 32900, 168700, &mox, &moy, &moz, &macc));
+        assert(mcal.spike_rejects == 1u && mcal.env_resets == 0u && mox < -30000 && pre_x > 30000);
+        assert(rw_sensors_worker_sleep_ms_w16(false, 0x3u, 0x3u, 0u, false, false, false, false, true) == 1000u);
+        assert(rw_sensors_worker_sleep_ms_w16(true,  0x0u, 0x3u, 0u, false, false, false, false, true) == 5000u);
+        assert(!rw_als_cold_boot_ready(0u, 1u, true, 20000ULL, 1000ULL, 1000ULL));
     }
 
     /* 5. 50,000-step deterministic xorshift64 strict ASan+UBSan Fuzz on kernel rate/escalation/dark/mount/orient/PB */
@@ -894,6 +904,13 @@ int main(void) {
             assert(fabsf(dt_ok - 0.0048077f) < 1e-5f);
             assert(fabsf(rw_sensors_fusion_dt_s(1000ULL, 1000ULL, 100u, 625u, 12u) - 0.01f) < 1e-6f);
             assert(fabsf(rw_sensors_fusion_dt_s(1000ULL, 2000ULL, 100u, 625u, 0u) - 0.01f) < 1e-6f);
+
+            /* Wave 16: Prox-only bright idle sleeps 3000 ms (0.33 Hz) instead of 10..250 ms polling */
+            uint32_t es_p = 7u;
+            assert(rw_sensors_pump_sleep_us(&es_p, false, false, true) == RW_IMU_POLL_PROX_ONLY_US);
+            assert(es_p == 0u);
+            assert(rw_sensors_pump_sleep_us(&es_p, true, true, true) == RW_IMU_POLL_ACTIVE_US);
+            assert(rw_sensors_pump_sleep_us(&es_p, true, false, false) == RW_IMU_POLL_ACTIVE_US && es_p == 1u);
         }
     }
 
