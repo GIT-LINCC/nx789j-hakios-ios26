@@ -276,7 +276,7 @@ effSyncRegistry(const struct EffSyncSnap *snap)
 		    snap->lockers, snap->usedPayload, (unsigned long long)snap->tornRecoveries);
 	}
 	if (snap->logCorrupt) {
-		IOLog("MiniAppleEffaceableStorage: dual-slot corrupt fallback active (serving empty store until next write)\n");
+		IOLog("MiniAppleEffaceableStorage: dual-slot corrupt fallback active (empty)\n");
 	}
 }
 
@@ -817,7 +817,7 @@ AppleEffaceableStorageUserClient::externalMethod(uint32_t selector, IOExternalMe
 			IOLog("MiniAppleEffaceableStorage: %s[%d] selector 0x%x refused (zero-wipe policy)\n",
 			    procname, proc_selfpid(), selector);
 		} else {
-			IOLog("MiniAppleEffaceableStorage: %s[%d] selector 0x%x unsupported (scalars %u in, %u out; struct %u in, %u out)\n",
+			IOLog("MiniAppleEffaceableStorage: %s[%d] selector 0x%x unsupported (sc=%u/%u st=%u/%u)\n",
 			    procname, proc_selfpid(), selector, origScalarIn, origScalarOut,
 			    origStructIn, origStructOut);
 		}
@@ -862,7 +862,7 @@ MiniAppleEffaceableStorageStart(void)
 	uint32_t resetArg = 0u;
 	if (PE_parse_boot_argn("passcode_reset", &resetArg, sizeof(resetArg)) && resetArg != 0u) {
 		gEff.resetRequested = true;
-		IOLog("MiniAppleEffaceableStorage: passcode_reset=1 active (will clear both slots on first load)\n");
+		IOLog("MiniAppleEffaceableStorage: passcode_reset=1 active (clearing on load)\n");
 	}
 
 	if (!svc->start(resources)) {
@@ -873,9 +873,9 @@ MiniAppleEffaceableStorageStart(void)
 		return;
 	}
 	gEffService = svc;
-	IOLog("MiniAppleEffaceableStorage: started (crypto_selftest=%s, cap=%uB, max_lockers=%u, path=%s)\n",
+	/* Single compact IOLog (<= RW_EFF_LOG_MAX_LINE_BYTES) to avoid mid-line SMP USB-CDC interleaving */
+	IOLog("MiniAppleEffaceableStorage: started (crypto_selftest=%s, cap=%uB, max_lockers=%u)\n",
 	    gEff.cryptoGood ? "PASS" : "FAIL",
 	    (unsigned int)RW_EFF_CAPACITY,
-	    (unsigned int)RW_EFF_MAX_LOCKERS,
-	    RW_EFF_STORE_PATH);
+	    (unsigned int)RW_EFF_MAX_LOCKERS);
 }

@@ -1271,6 +1271,16 @@ def static_audit() -> None:
     assert "rw_eff_perm_needs_repair" in eff_h and "rw_eff_perm_needs_repair" in eff_cpp
     assert "rw_eff_select_sync_policy" in eff_h and "rw_eff_select_sync_policy" in eff_cpp
     assert "xnuEffUptimeNs" in eff_cpp and "gEffFullSyncOk" in eff_cpp and "gEffPermRepairs" in eff_cpp
+    assert "RW_EFF_LOG_MAX_LINE_BYTES" in eff_h
+
+    # Wave 5: Compact single-call IOLog formats (<= 96 B to stay below ~101 B SMP USB-CDC split point)
+    assert 'IOLog("MiniAppleEffaceableStorage: started (crypto_selftest=%s, cap=%uB, max_lockers=%u)\\n"' in eff_cpp
+    started_sample = "MiniAppleEffaceableStorage: started (crypto_selftest=PASS, cap=3072B, max_lockers=32)\n"
+    assert len(started_sample.encode("ascii")) <= 96, f"started IOLog too long: {len(started_sample)}"
+    corrupt_sample = "MiniAppleEffaceableStorage: dual-slot corrupt fallback active (empty)\n"
+    assert len(corrupt_sample.encode("ascii")) <= 96
+    reset_sample = "MiniAppleEffaceableStorage: passcode_reset=1 active (clearing on load)\n"
+    assert len(reset_sample.encode("ascii")) <= 96
 
     # Bulk format/wipe & wildcard efface hard safety gates + single-source selector dispatch
     assert "RW_EFF_SEL_FORMAT" in eff_cpp and "RW_EFF_SEL_WIPE" in eff_cpp

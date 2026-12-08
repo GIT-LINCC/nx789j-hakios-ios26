@@ -103,6 +103,8 @@ enum {
 };
 
 #define RW_EFF_STORE_PATH           "/private/var/hakios-effaceable"
+/* Keep single-call startup/runtime IOLog lines <= 96 B (well below ~101 B SMP USB-CDC split point) */
+#define RW_EFF_LOG_MAX_LINE_BYTES   96u
 #define RW_EFF_SLOT_SIZE            4096u
 #define RW_EFF_MAGIC                0x52574546u /* 'RWEF' */
 #define RW_EFF_VERSION              1u

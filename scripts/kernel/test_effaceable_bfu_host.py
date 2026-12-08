@@ -913,6 +913,7 @@ def static_audit() -> None:
     assert "rw_eff_engine_autoload_ro" in eff_h
     assert "rw_eff_perm_needs_repair" in eff_h
     assert "rw_eff_select_sync_policy" in eff_h
+    assert "RW_EFF_LOG_MAX_LINE_BYTES" in eff_h
     assert "uptimeNs" in eff_h
     assert "rw_eff_engine_autoload_ro(&gEff);" in eff_cpp
     assert "VNODE_LOOKUP_NOFOLLOW" in eff_cpp
@@ -923,10 +924,14 @@ def static_audit() -> None:
     assert "xnuEffUptimeNs" in eff_cpp
     assert "torn-write recovered slot" in eff_cpp
     assert "loaded store (gen=%llu" in eff_cpp
+    assert 'IOLog("MiniAppleEffaceableStorage: started (crypto_selftest=%s, cap=%uB, max_lockers=%u)\\n"' in eff_cpp
     ver_src = VERIFIER_PY.read_text(encoding="utf-8")
     assert "--compare-accept" in ver_src
     assert "--baseline-v58-wave18" in ver_src
     assert "FILE_PERMISSION_OR_OWNER_VIOLATION" in ver_src
+    assert "_reconstruct_smp_split_line" in ver_src
+    assert "serial_smp_tail_interleaved_w21" in ver_src
+    assert "serial_fault_smp_interleaved_crypto_fail" in ver_src
 
     # Ensure effSyncRegistry is NEVER called while gEffLock is held
     idx = eff_cpp.find("effSyncRegistry(&snap)")
@@ -1175,6 +1180,38 @@ def test_live_verifier_and_fleet_integration(td: Path) -> None:
         )
     print("[verifier/v58-wave18-baseline] PASS (--compare-accept + --baseline-v58-wave18 + 4/4 neg guards)")
 
+    # 3c. Wave 5 SMP concurrent kprintf/IOLog interleave recovery & fail-closed guards
+    sfix = vpe._make_serial_fixtures()
+    r_w21 = vpe.evaluate_serial_log(sfix["serial_smp_tail_interleaved_w21"]["log"], source="w21-smp")
+    assert r_w21["overall_pass"] is True and r_w21["effaceable_crypto_ok"] is True
+    assert r_w21["milestones"]["effaceable_start_interleaved"] is True
+    assert r_w21["effaceable"]["cap"] == 3072 and r_w21["effaceable"]["gen"] == 12
+    # Also test tail-truncated without orphan continuation line (only intact prefix before dgpu: splice)
+    r_w21_notail = vpe.evaluate_serial_log(
+        sfix["serial_smp_tail_interleaved_w21"]["log"].replace("L188: ar/hakios-effaceable)\n", ""),
+        source="w21-smp-notail",
+    )
+    assert r_w21_notail["overall_pass"] is True and r_w21_notail["effaceable_crypto_ok"] is True
+    assert r_w21_notail["milestones"]["effaceable_start_interleaved"] is True
+
+    r_mid = vpe.evaluate_serial_log(sfix["serial_smp_midline_split_reconstructed"]["log"], source="w21-mid")
+    assert r_mid["overall_pass"] is True and r_mid["milestones"]["effaceable_start_interleaved"] is True
+    assert len(r_mid["milestones"]["loaded_store_events"]) == 1 and r_mid["effaceable"]["gen"] == 12
+
+    r_cmp = vpe.evaluate_serial_log(sfix["serial_compact_w5_banner"]["log"], source="w5-compact")
+    assert r_cmp["overall_pass"] is True and r_cmp["milestones"]["effaceable_start_interleaved"] is False
+
+    for neg_k, exp_rl in (
+        ("serial_fault_smp_interleaved_crypto_fail", "SERIAL_EFFACEABLE_CRYPTO_FAIL"),
+        ("serial_fault_smp_truncated_before_crypto", "SERIAL_EFFACEABLE_CRYPTO_FAIL"),
+        ("serial_fault_smp_interleaved_bad_cap", "SERIAL_EFFACEABLE_MISSING"),
+    ):
+        rn = vpe.evaluate_serial_log(sfix[neg_k]["log"], source=neg_k)
+        assert rn["overall_pass"] is False and exp_rl in rn["redline_breaches"], (
+            f"SMP negative {neg_k} missed {exp_rl}: {rn}"
+        )
+    print("[verifier/w5-smp-interleave] PASS (4 pos + 3/3 fail-closed neg guards)")
+
     # 4. Direct fleet_dashboard.py contract compatibility check (when present in repo)
     fd_path = ROOT / "scripts/cam_eval/fleet_dashboard.py"
     if fd_path.is_file():
@@ -1195,6 +1232,7 @@ def test_live_verifier_and_fleet_integration(td: Path) -> None:
             ("eff_live", bfu_ok),
             ("eff_series", outputs["series-all"]),
             ("eff_serial", outputs["serial-all"]),
+            ("eff_serial_w21_smp", r_w21),
             ("eff_diff", outputs["diff-all"]),
             ("eff_trend", outputs["trend-all"]),
             ("eff_bundle", outputs["bundle-all"]),
@@ -1202,7 +1240,21 @@ def test_live_verifier_and_fleet_integration(td: Path) -> None:
         ])
         assert f_ok["verdict"] == "PASS" and f_ok["safety_invariants_ok"] is True, f"fleet PASS failed: {f_ok}"
 
-        # Negative P0 safety breach ingestion: crypto=FAIL & secret leak
+        # Verify Wave 5 compact 86 B banner matches com6_forensics.EFF_STARTED_RE
+        cf_path = ROOT / "scripts/cam_eval/com6_forensics.py"
+        if cf_path.is_file():
+            import com6_forensics as cf  # noqa: E402
+            w5_line = "MiniAppleEffaceableStorage: started (crypto_selftest=PASS, cap=3072B, max_lockers=32)"
+            m_cf = cf.EFF_STARTED_RE.search(w5_line)
+            assert m_cf is not None and "crypto_selftest=PASS" in m_cf.group(1)
+
+        # Negative P0 safety breach ingestion: crypto=FAIL (incl. SMP-interleaved FAIL) & secret leak
+        bad_smp_fail = vpe.evaluate_serial_log(sfix["serial_fault_smp_interleaved_crypto_fail"]["log"], source="w21-smp-fail")
+        f_bad_smp = fd.build_fleet_summary([("eff_bad_smp", bad_smp_fail)])
+        assert f_bad_smp["verdict"] == "FAIL" and any(
+            "EFFACEABLE_CRYPTO_FAIL" in a["code"] and a["severity"] == "P0_CRITICAL"
+            for a in f_bad_smp["action_items"]
+        ), f"fleet missed SMP-interleaved EFFACEABLE_CRYPTO_FAIL: {f_bad_smp}"
         bad_crypto = vpe.run_offline_fixture("fault_crypto_selftest_fail")
         f_bad_c = fd.build_fleet_summary([("eff_bad_crypto", bad_crypto)])
         assert f_bad_c["verdict"] == "FAIL" and any(

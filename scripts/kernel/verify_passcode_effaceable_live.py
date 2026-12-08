@@ -884,6 +884,89 @@ def evaluate_series(
     }
 
 
+# SMP concurrent kprintf/IOLog interleave markers (e.g. dgpu:/nxtouch: preempting a long line on another core)
+_SMP_INTERLEAVE_PREFIX_RE = re.compile(
+    r"(?:dgpu|ddpu|nxtouch|dwifi|mpss-m1|adsp|bt|usb|ufs|ufshc|rpmh|dcam|dcpu|psci|apfs|hfs|apple80211|periph-bt|haptic|iris|speaker|pmic|cam3ad|com\.apple\.|Mini[A-Z][A-Za-z0-9]+):\s|\[NX789J-"
+)
+_SMP_GENERIC_COLON_PREFIX_RE = re.compile(r"[a-z][a-z0-9_-]{2,20}:\s")
+_SMP_KNOWN_LOG_LINE_RE = re.compile(
+    r"^\s*(?:L\d+:\s+)?(?:(?:[A-Za-z][A-Za-z0-9_.\-]{1,31}):\s|\[NX789J-|\[(?: ok |FAIL|WARN)\]|com\.apple\.|kernel:|xnu:|darwin:)"
+)
+
+
+def _strip_smp_interleaved_tail(fragment: str, prefix_end: int) -> tuple[str, bool]:
+    """Strip a concurrent kernel log line spliced into the tail of `fragment` after `prefix_end`."""
+    tail = fragment[prefix_end:]
+    m = _SMP_INTERLEAVE_PREFIX_RE.search(tail)
+    if m:
+        return fragment[: prefix_end + m.start()], True
+    mg = _SMP_GENERIC_COLON_PREFIX_RE.search(tail)
+    if mg:
+        return fragment[: prefix_end + mg.start()], True
+    return fragment, False
+
+
+def _reconstruct_smp_split_line(
+    lines: list[str],
+    line_idx: int,
+    anchor_prefix_re: re.Pattern[str],
+    full_re: re.Pattern[str],
+    *,
+    max_lookahead: int = 16,
+) -> tuple[re.Match[str] | None, bool]:
+    """Match `full_re` on `lines[line_idx]`, or reconstruct across bounded SMP-interleaved continuation fragments.
+
+    Returns (match_or_None, was_interleaved). Strictly fail-closed: only merges orphan tail fragments
+    that do not start with a known kernel/launchd log prefix, and re-validates with `full_re`.
+    """
+    raw = lines[line_idx]
+    m_direct = full_re.search(raw)
+    if m_direct:
+        return m_direct, False
+
+    m_anc = anchor_prefix_re.search(raw)
+    if not m_anc:
+        return None, False
+
+    head_start = m_anc.start()
+    head_body = raw[head_start:]
+    clean_head, had_splice = _strip_smp_interleaved_tail(head_body, m_anc.end() - head_start)
+
+    # 1. Check if the stripped head itself already satisfies full_re
+    m_head = full_re.search(clean_head)
+    if m_head:
+        return m_head, had_splice
+
+    # 2. Scan bounded lookahead for an orphan continuation tail fragment (e.g. L188: 'ar/hakios-effaceable)')
+    end_idx = min(len(lines), line_idx + 1 + max_lookahead)
+    accum = clean_head
+    for j in range(line_idx + 1, end_idx):
+        cand = lines[j].strip("\r\n")
+        if not cand:
+            continue
+        # Strip optional synthetic 'L123: ' line prefix used in fixture logs
+        cand_body = re.sub(r"^L\d+:\s+", "", cand)
+        if _SMP_KNOWN_LOG_LINE_RE.match(cand_body):
+            continue
+        if "MiniAppleEffaceableStorage:" in cand_body or "MiniAppleKeyStore:" in cand_body:
+            break
+        # Strip any secondary splice on the orphan continuation line itself
+        cand_clean, _ = _strip_smp_interleaved_tail(cand_body, 0)
+        if not cand_clean:
+            continue
+        joined = accum + cand_clean
+        m_join = full_re.search(joined)
+        if m_join:
+            return m_join, True
+        # Only accumulate short non-closing fragments if we have not hit ')' yet
+        if ")" not in cand_clean and len(cand_clean) <= 96 and len(joined) <= 256:
+            accum = joined
+        elif ")" in cand_clean:
+            break
+
+    return None, had_splice
+
+
 def evaluate_serial_log(
     log_text: str,
     *,
@@ -905,6 +988,7 @@ def evaluate_serial_log(
                 redlines.append(redline_code)
 
     eff_start_line: int | None = None
+    eff_start_interleaved = False
     eff_crypto_pass = False
     eff_cap: int | None = None
     eff_max_lockers: int | None = None
@@ -922,18 +1006,31 @@ def evaluate_serial_log(
     reset_active = False
     leak_lines: list[int] = []
 
+    re_eff_start_anchor = re.compile(r"MiniAppleEffaceableStorage:\s+started\s+\(")
     re_eff_start = re.compile(
-        r"MiniAppleEffaceableStorage:\s+started\s+\(crypto_selftest=(PASS|FAIL),\s+cap=(\d+)B,\s+max_lockers=(\d+),\s+path=([^\s\)]+)\)"
+        r"MiniAppleEffaceableStorage:\s+started\s+\(crypto_selftest=(PASS|FAIL),\s*cap=(\d+)B,\s*max_lockers=(\d+)(?:,\s*path=[^\s\)]+)?\)"
     )
-    re_ks_start = re.compile(r"MiniAppleKeyStore:\s+started\s+\(crypto_selftest=(PASS|FAIL)")
+    re_eff_start_tail_trunc = re.compile(
+        r"MiniAppleEffaceableStorage:\s+started\s+\(crypto_selftest=(PASS|FAIL),\s*cap=(\d+)B,\s*max_lockers=(\d+)(?=\s*(?:,|\)|$))"
+    )
+    re_ks_start_anchor = re.compile(r"MiniAppleKeyStore:\s+started\s+\(")
+    re_ks_start = re.compile(r"MiniAppleKeyStore:\s+started\s+\(crypto_selftest=(PASS|FAIL)\b")
     re_acm_start = re.compile(r"MiniAppleCredentialManager:\s+started\b")
     re_var_rw = re.compile(r"(?:mount native HFSX\+Journal /dev/ufs_var on /private/var|hfs: mounted Data on device ufs_var)")
     re_keybagd = re.compile(r"\bcom\.apple\.mobile\.keybagd\b")
+    re_loaded_anchor = re.compile(r"MiniAppleEffaceableStorage:\s+loaded store\s+\(")
     re_loaded = re.compile(
-        r"MiniAppleEffaceableStorage:\s+loaded store\s+\(gen=(\d+),\s+slot=(-?\d+),\s+lockers=(\d+),\s+used=(\d+)B,\s+torn=(\d+)\)"
+        r"MiniAppleEffaceableStorage:\s+loaded store\s+\(gen=(\d+),\s*slot=(-?\d+),\s*lockers=(\d+),\s*used=(\d+)B,\s*torn=(\d+)\)"
     )
+    re_loaded_tail_trunc = re.compile(
+        r"MiniAppleEffaceableStorage:\s+loaded store\s+\(gen=(\d+),\s*slot=(-?\d+),\s*lockers=(\d+),\s*used=(\d+)B,\s*torn=(\d+)(?=\s*(?:\)|$))"
+    )
+    re_torn_anchor = re.compile(r"MiniAppleEffaceableStorage:\s+torn-write recovered slot\s+")
     re_torn = re.compile(
-        r"MiniAppleEffaceableStorage:\s+torn-write recovered slot\s+(-?\d+)\s+\(gen=(\d+),\s+lockers=(\d+),\s+used=(\d+)B,\s+torn=(\d+)\)"
+        r"MiniAppleEffaceableStorage:\s+torn-write recovered slot\s+(-?\d+)\s+\(gen=(\d+),\s*lockers=(\d+),\s*used=(\d+)B,\s*torn=(\d+)\)"
+    )
+    re_torn_tail_trunc = re.compile(
+        r"MiniAppleEffaceableStorage:\s+torn-write recovered slot\s+(-?\d+)\s+\(gen=(\d+),\s*lockers=(\d+),\s*used=(\d+)B,\s*torn=(\d+)(?=\s*(?:\)|$))"
     )
     re_eff_werr = re.compile(r"MiniAppleEffaceableStorage:\s+(?:cannot open .* for write|write slot \d+ failed)")
     re_eff_fb = re.compile(r"MiniAppleEffaceableStorage:\s+dual-slot corrupt fallback active")
@@ -945,43 +1042,70 @@ def evaluate_serial_log(
     re_secret_log = re.compile(r"(?:MiniAppleEffaceableStorage|MiniAppleKeyStore|MiniAppleCredentialManager|keybagd)", re.IGNORECASE)
 
     lines = log_text.splitlines()
-    for lineno, raw_ln in enumerate(lines, start=1):
-        m = re_eff_start.search(raw_ln)
-        if m and eff_start_line is None:
-            eff_start_line = lineno
-            eff_crypto_pass = (m.group(1) == "PASS")
-            eff_cap = int(m.group(2))
-            eff_max_lockers = int(m.group(3))
-        m_ks = re_ks_start.search(raw_ln)
-        if m_ks and ks_start_line is None:
-            ks_start_line = lineno
-            ks_crypto_pass = (m_ks.group(1) == "PASS")
+    for idx0, raw_ln in enumerate(lines):
+        lineno = idx0 + 1
+        if eff_start_line is None and re_eff_start_anchor.search(raw_ln):
+            m, was_interleaved = _reconstruct_smp_split_line(lines, idx0, re_eff_start_anchor, re_eff_start)
+            if m is None:
+                # Tail-truncated fallback: require intact (crypto_selftest, cap, max_lockers) before spliced log
+                m_anc = re_eff_start_anchor.search(raw_ln)
+                if m_anc is not None:
+                    clean_head, had_splice = _strip_smp_interleaved_tail(
+                        raw_ln[m_anc.start():], m_anc.end() - m_anc.start()
+                    )
+                    m_tr = re_eff_start_tail_trunc.search(clean_head)
+                    if m_tr is not None:
+                        m = m_tr
+                        was_interleaved = True if had_splice else True
+            if m is not None:
+                eff_start_line = lineno
+                eff_start_interleaved = was_interleaved
+                eff_crypto_pass = (m.group(1) == "PASS")
+                eff_cap = int(m.group(2))
+                eff_max_lockers = int(m.group(3))
+        if ks_start_line is None and re_ks_start_anchor.search(raw_ln):
+            m_ks, _ = _reconstruct_smp_split_line(lines, idx0, re_ks_start_anchor, re_ks_start)
+            if m_ks is not None:
+                ks_start_line = lineno
+                ks_crypto_pass = (m_ks.group(1) == "PASS")
         if re_acm_start.search(raw_ln) and acm_start_line is None:
             acm_start_line = lineno
         if re_var_rw.search(raw_ln) and var_rw_line is None:
             var_rw_line = lineno
         if re_keybagd.search(raw_ln) and keybagd_line is None:
             keybagd_line = lineno
-        m_ld = re_loaded.search(raw_ln)
-        if m_ld:
-            loaded_store_events.append({
-                "line": lineno,
-                "gen": int(m_ld.group(1)),
-                "slot": int(m_ld.group(2)),
-                "lockers": int(m_ld.group(3)),
-                "used": int(m_ld.group(4)),
-                "torn": int(m_ld.group(5)),
-            })
-        m_tn = re_torn.search(raw_ln)
-        if m_tn:
-            torn_events.append({
-                "line": lineno,
-                "slot": int(m_tn.group(1)),
-                "gen": int(m_tn.group(2)),
-                "lockers": int(m_tn.group(3)),
-                "used": int(m_tn.group(4)),
-                "torn": int(m_tn.group(5)),
-            })
+        if re_loaded_anchor.search(raw_ln):
+            m_ld, _ = _reconstruct_smp_split_line(lines, idx0, re_loaded_anchor, re_loaded)
+            if m_ld is None:
+                m_anc = re_loaded_anchor.search(raw_ln)
+                if m_anc is not None:
+                    clean_head, _ = _strip_smp_interleaved_tail(raw_ln[m_anc.start():], m_anc.end() - m_anc.start())
+                    m_ld = re_loaded_tail_trunc.search(clean_head)
+            if m_ld is not None:
+                loaded_store_events.append({
+                    "line": lineno,
+                    "gen": int(m_ld.group(1)),
+                    "slot": int(m_ld.group(2)),
+                    "lockers": int(m_ld.group(3)),
+                    "used": int(m_ld.group(4)),
+                    "torn": int(m_ld.group(5)),
+                })
+        if re_torn_anchor.search(raw_ln):
+            m_tn, _ = _reconstruct_smp_split_line(lines, idx0, re_torn_anchor, re_torn)
+            if m_tn is None:
+                m_anc = re_torn_anchor.search(raw_ln)
+                if m_anc is not None:
+                    clean_head, _ = _strip_smp_interleaved_tail(raw_ln[m_anc.start():], m_anc.end() - m_anc.start())
+                    m_tn = re_torn_tail_trunc.search(clean_head)
+            if m_tn is not None:
+                torn_events.append({
+                    "line": lineno,
+                    "slot": int(m_tn.group(1)),
+                    "gen": int(m_tn.group(2)),
+                    "lockers": int(m_tn.group(3)),
+                    "used": int(m_tn.group(4)),
+                    "torn": int(m_tn.group(5)),
+                })
         if re_eff_werr.search(raw_ln):
             write_errors.append(lineno)
         if re_eff_fb.search(raw_ln):
@@ -998,7 +1122,10 @@ def evaluate_serial_log(
     add_check(
         "serial_effaceable_started",
         eff_start_line is not None and eff_cap == EFFACEABLE_CAPACITY and eff_max_lockers == EFFACEABLE_MAX_LOCKERS,
-        f"L{eff_start_line} cap={eff_cap}B max_lockers={eff_max_lockers}" if eff_start_line else "MiniAppleEffaceableStorage startup banner missing",
+        (
+            f"L{eff_start_line} cap={eff_cap}B max_lockers={eff_max_lockers}"
+            + (" (smp-interleaved)" if eff_start_interleaved else "")
+        ) if eff_start_line else "MiniAppleEffaceableStorage startup banner missing",
         "SERIAL_EFFACEABLE_MISSING",
     )
     add_check(
@@ -1100,6 +1227,7 @@ def evaluate_serial_log(
         "effaceable": eff_summary,
         "milestones": {
             "effaceable_start_line": eff_start_line,
+            "effaceable_start_interleaved": eff_start_interleaved,
             "keystore_start_line": ks_start_line,
             "acm_start_line": acm_start_line,
             "var_rw_line": var_rw_line,
@@ -1815,17 +1943,69 @@ def _make_serial_fixtures() -> dict[str, dict[str, Any]]:
         "L250: com.apple.xpc.launchd (com.apple.mobile.keybagd) <Notice>: launched early",
         "L410: [ ok ] mount native HFSX+Journal /dev/ufs_var on /private/var (var_fs=hfs)",
     ])
-    fault_corrupt_fb = healthy_cold_bfu + "\nL1315: MiniAppleEffaceableStorage: dual-slot corrupt fallback active (serving empty store until next write)"
+    fault_corrupt_fb = healthy_cold_bfu + "\nL1315: MiniAppleEffaceableStorage: dual-slot corrupt fallback active (empty)"
     fault_write_err = healthy_cold_bfu + "\nL1400: MiniAppleEffaceableStorage: write slot 1 failed (err=28 resid=4096)"
     fault_secret_log = healthy_cold_bfu + "\nL1410: MiniAppleEffaceableStorage: bag1_key=00112233445566778899aabbccddeeff"
+
+    # Wave 5: Real-silicon v58-wave21 SMP kprintf/IOLog tail-interleave & midline-split fixtures (pos + neg)
+    smp_tail_w21 = "\n".join([
+        "L178: MiniAppleKeyStore: started (crypto_selftest=PASS, kdf=argon2id 16384KiB x2, path=/private/var/hakios-keybag)",
+        "L179: MiniAppleCredentialManager: started (DRCS v2 passcode-only, max_ctx=64)",
+        "L180: MiniAppleEffaceableStorage: started (crypto_selftest=PASS, cap=3072B, max_lockers=32, path=/private/vdgpu: 3: THE GMU'S FIRMWARE RUNS (init result 00000100)",
+        'L181: nxtouch: chip "BERLIN" fw "9916" a0.ff.02.1f sensor 255',
+        "L182: nxtouch: ic_info v1: touch 0x10308 frm 0x10400 cmd 0x10174 ic 19456x43008 real 1216x2688 fb 1216x2688",
+        "L183: nxtouch: GT9916 answers on bitbang (MISO gpio48 MOSI gpio49)",
+        "L184: nxtouch: mode: cmd=1/1/1 (80,80,80) sw=1 rw=1/1/1 int=lo",
+        "L185: nxtouch: sram 0x26c04: 0600000054680200 -> 2400000024690200",
+        "L186: nxtouch: int latch pin 162: intr_cfg 0x742 -> 0x75a",
+        "L187: nxtouch: ready (19456x43008 -> fb 1216x2688); poll 2000 us, fb 100/8 ms, latch=1, rate 240 Hz, sw 1",
+        "L188: ar/hakios-effaceable)",
+        "L327: [ ok ] mount native HFSX+Journal /dev/ufs_var on /private/var (var_fs=hfs)",
+        "L898: com.apple.xpc.launchd (com.apple.mobile.keybagd) <Notice>: This key does not do anything: OnDemand",
+        "L7921: MiniAppleEffaceableStorage: loaded store (gen=12, slot=1, lockers=1, used=52B, torn=0)",
+    ])
+    smp_midline_split = "\n".join([
+        "L178: MiniAppleKeyStore: started (crypto_selftest=PASS, kdf=argon2id 16384KiB x2, path=/private/var/hakios-keybag)",
+        "L179: MiniAppleCredentialManager: started (DRCS v2 passcode-only, max_ctx=64)",
+        "L180: MiniAppleEffaceableStorage: started (crypto_selftest=PASS, cap=3072B, max_ldgpu: 3: THE GMU'S FIRMWARE RUNS (init result 00000100)",
+        "L181: nxtouch: ready (19456x43008 -> fb 1216x2688)",
+        "L182: ockers=32)",
+        "L327: [ ok ] mount native HFSX+Journal /dev/ufs_var on /private/var (var_fs=hfs)",
+        "L898: com.apple.xpc.launchd (com.apple.mobile.keybagd) <Notice>: started",
+        "L7921: MiniAppleEffaceableStorage: loaded store (gen=12, slot=1, lockers=1, used=52B, torn=0dgpu: 4: THE GMU HAS ITS TABLES",
+        "L7922: )",
+    ])
+    compact_w5_banner = "\n".join([
+        "L178: MiniAppleKeyStore: started (crypto_selftest=PASS, kdf=argon2id 16384KiB x2, path=/private/var/hakios-keybag)",
+        "L179: MiniAppleCredentialManager: started (DRCS v2 passcode-only, max_ctx=64)",
+        "L180: MiniAppleEffaceableStorage: started (crypto_selftest=PASS, cap=3072B, max_lockers=32)",
+        "L327: [ ok ] mount native HFSX+Journal /dev/ufs_var on /private/var (var_fs=hfs)",
+        "L898: com.apple.xpc.launchd (com.apple.mobile.keybagd) <Notice>: started",
+        "L7921: MiniAppleEffaceableStorage: loaded store (gen=12, slot=1, lockers=1, used=52B, torn=0)",
+    ])
+    fault_smp_crypto_fail = smp_tail_w21.replace("crypto_selftest=PASS, cap=3072B", "crypto_selftest=FAIL, cap=3072B")
+    fault_smp_trunc_before_crypto = "\n".join([
+        "L178: MiniAppleKeyStore: started (crypto_selftest=PASS, kdf=argon2id 16384KiB x2, path=/private/var/hakios-keybag)",
+        "L179: MiniAppleCredentialManager: started (DRCS v2 passcode-only, max_ctx=64)",
+        "L180: MiniAppleEffaceableStorage: started (crypto_selftest=dgpu: 3: THE GMU'S FIRMWARE RUNS (init result 00000100)",
+        "L327: [ ok ] mount native HFSX+Journal /dev/ufs_var on /private/var (var_fs=hfs)",
+        "L898: com.apple.xpc.launchd (com.apple.mobile.keybagd) <Notice>: started",
+    ])
+    fault_smp_bad_cap = smp_tail_w21.replace("cap=3072B", "cap=1024B")
     return {
         "serial_healthy_v58w17b_bfu": {"expect_pass": True, "log": healthy_cold_bfu},
         "serial_torn_recovered_allowed": {"expect_pass": True, "allow_torn_recovered": True, "log": torn_recovered},
+        "serial_smp_tail_interleaved_w21": {"expect_pass": True, "log": smp_tail_w21},
+        "serial_smp_midline_split_reconstructed": {"expect_pass": True, "log": smp_midline_split},
+        "serial_compact_w5_banner": {"expect_pass": True, "log": compact_w5_banner},
         "serial_fault_missing_effaceable": {"expect_pass": False, "log": fault_missing},
         "serial_fault_ro_mount_race": {"expect_pass": False, "log": fault_ro_race},
         "serial_fault_corrupt_fallback": {"expect_pass": False, "log": fault_corrupt_fb},
         "serial_fault_write_error": {"expect_pass": False, "log": fault_write_err},
         "serial_fault_secret_leak": {"expect_pass": False, "log": fault_secret_log},
+        "serial_fault_smp_interleaved_crypto_fail": {"expect_pass": False, "log": fault_smp_crypto_fail},
+        "serial_fault_smp_truncated_before_crypto": {"expect_pass": False, "log": fault_smp_trunc_before_crypto},
+        "serial_fault_smp_interleaved_bad_cap": {"expect_pass": False, "log": fault_smp_bad_cap},
     }
 
 
