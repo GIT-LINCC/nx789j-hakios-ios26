@@ -1,0 +1,66 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -7552,10 +7552,61 @@
+ static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
+ static BOOL signedFlagArgAnswer(id,SEL cmd,NSInteger arg) {return askAnswer(cmd,(NSUInteger)arg)!=0;}
+ static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
++// M29-1 (v58-wave23e): Lock-free direct-mapped caller PC cache + atomic supportsFamily: fast table.
++// QuartzCore / ImageIO / VideoToolbox query [device supportsFamily:1003..1009] thousands of times/s;
++// eliminates ~18 ms main-thread ImageIO + ~22 ms VideoToolbox uncached dladdr + std::mutex stalls.
++#if __has_feature(ptrauth_calls)
++#include <ptrauth.h>
++#endif
++static constexpr size_t kM29FamilyCallerSlots=256;
++static std::atomic<uint64_t> gM29FamilyCallerCache[kM29FamilyCallerSlots];
++static std::atomic<uint8_t> gM29FamilyAnswerFast[128]; // family 1000..1127: 0=miss, 1=NO, 2=YES
++static std::once_flag gM29FamilyCacheInitOnce;
++static void m29FamilyCallerOnRemoveImage(const struct mach_header *,intptr_t) {
++ for(size_t i=0;i<kM29FamilyCallerSlots;++i) {
++  gM29FamilyCallerCache[i].store(0,std::memory_order_relaxed);
++ }
++}
++static inline uint64_t m29StripCallerPC(void *raw_ra) {
++#if __has_feature(ptrauth_calls)
++ return (uint64_t)(uintptr_t)ptrauth_strip(raw_ra,ptrauth_key_return_address)&~3ULL;
++#else
++ return (uint64_t)(uintptr_t)__builtin_extract_return_addr(raw_ra)&~3ULL;
++#endif
++}
++static inline size_t m29CallerSlotIndex(uint64_t pc) {
++ return (size_t)(((pc>>2)*0x9E3779B97F4A7C15ULL)>>56)&(kM29FamilyCallerSlots-1);
++}
++static inline bool m29IsRenderBoxCallerPC(void *raw_ra) {
++ std::call_once(gM29FamilyCacheInitOnce,[]() {
++  _dyld_register_func_for_remove_image(m29FamilyCallerOnRemoveImage);
++ });
++ const uint64_t pc=m29StripCallerPC(raw_ra);
++ if(pc!=0) {
++  const size_t idx=m29CallerSlotIndex(pc);
++  const uint64_t cached=gM29FamilyCallerCache[idx].load(std::memory_order_relaxed);
++  if((cached&~3ULL)==pc && (cached&1ULL)!=0)return (cached&2ULL)!=0;
++  Dl_info caller;
++  const bool is_rb=(dladdr((const void *)(uintptr_t)pc,&caller)!=0 && caller.dli_fname!=nullptr &&
++                    strstr(caller.dli_fname,"/RenderBox.framework/")!=nullptr);
++  gM29FamilyCallerCache[idx].store(pc|1ULL|(is_rb?2ULL:0ULL),std::memory_order_relaxed);
++  return is_rb;
++ }
++ Dl_info caller;
++ return dladdr(raw_ra,&caller)!=0 && caller.dli_fname!=nullptr &&
++        strstr(caller.dli_fname,"/RenderBox.framework/")!=nullptr;
++}
+ static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {
+  if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
+-  Dl_info caller;
+-  if(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/"))return NO;
++  if(m29IsRenderBoxCallerPC(__builtin_return_address(0)))return NO;
++ }
++ if(!gNoAnswerCache && family>=1000 && family<1128) {
++  const size_t fi=(size_t)(family-1000);
++  const uint8_t v=gM29FamilyAnswerFast[fi].load(std::memory_order_relaxed);
++  if(v!=0)return v==2?YES:NO;
++  const BOOL ans=gFamilyAnswer(self,_cmd,family);
++  gM29FamilyAnswerFast[fi].store(ans?2:1,std::memory_order_relaxed);
++  return ans;
+  }
+  return gFamilyAnswer(self,_cmd,family);
+ }

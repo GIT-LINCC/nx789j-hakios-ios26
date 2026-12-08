@@ -553,6 +553,8 @@ static volatile bool     g_gov_running;
 static uint32_t          g_gov_wake_event;
 static volatile uint32_t g_gov_touch_pending;
 static volatile uint32_t g_gov_panel_wake_pending;
+static volatile uint32_t g_gov_gpu_burst_pending;
+static volatile uint64_t g_gov_gpu_burst_last_abs;
 static volatile uint32_t g_gov_boost_armed;
 static volatile uint64_t g_stat_touch_wakes;
 static volatile int      g_cl5_backoff_en = 1;     /* 0=v54 legacy, 1=Wave-22 bright CL5 DENIED-storm backoff */
@@ -613,6 +615,27 @@ hakios_dada_cpu_touch_hint(void)
 		return;
 	}
 	if (__atomic_exchange_n(&g_gov_touch_pending, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		thread_wakeup((event_t)&g_gov_wake_event);
+	}
+}
+
+void hakios_dada_cpu_gpu_burst_hint(void);
+
+void
+hakios_dada_cpu_gpu_burst_hint(void)
+{
+	extern void hakios_cpu_idle_set_quiet_light(bool quiet_light) __attribute__((weak));
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+	bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+
+	if (!dada_cpu_touch_hint_allowed_w22(__atomic_load_n(&g_gov_running, __ATOMIC_ACQUIRE), panel_dark)) {
+		return;
+	}
+	__atomic_store_n(&g_gov_gpu_burst_last_abs, mach_absolute_time(), __ATOMIC_RELEASE);
+	if (hakios_cpu_idle_set_quiet_light != NULL) {
+		hakios_cpu_idle_set_quiet_light(false);
+	}
+	if (__atomic_exchange_n(&g_gov_gpu_burst_pending, 1u, __ATOMIC_ACQ_REL) == 0u) {
 		thread_wakeup((event_t)&g_gov_wake_event);
 	}
 }
@@ -3002,6 +3025,45 @@ dada_dark_gpu_slumber_ready_w29(bool panel_dark, uint32_t gpu_busy, bool short_s
 }
 /* ---- End pure v58-w29 cold-boot headroom envelope, Prime boost & dark ACV hysteresis helpers ---- */
 
+/* ---- Pure v58-w23e post-tap & Ring-1 GPU-burst CPU floor helpers (host-testable, FP_ARITH=0) ---- */
+/*
+ * Prevents foreground synchronous CPU media decode (e.g. ImageIO CMPhoto/AppleJPEG right after
+ * tapping an HDR photo, or feeding a heavy Ring-1 GPU compute burst) from getting trapped in the
+ * v58-w17 quiet-bright 556..960 MHz anti-ratchet step while a core is saturated (eff_busy >= 850):
+ *   - Strictly inactive on dark screen, eco (eff_mode >= 2), or warm thermal L2/L3 (batt_lvl >= 2).
+ *   - Strictly inactive during quiet bright idle / reading (touch_since >= 900 ms AND gburst_since
+ *     >= 350 ms, OR eff_busy < 750) -> 0 MHz impact on quiet-bright idle power & v56 unit tests.
+ *   - Always bounded by eff_cap[d] (thermal + battery safety ceilings stay supreme).
+ */
+#define DADA_POST_TAP_CPU_WIN_NS_W23E       900000000ULL    /* 900 ms post-tap app/photo-open window */
+#define DADA_GPU_BURST_CPU_WIN_NS_W23E      350000000ULL    /* 350 ms active Ring-1 compute burst window */
+
+static inline uint64_t
+dada_cpu_burst_floor_khz_w23e(int eff_mode, int profile, uint32_t domain, uint32_t eff_busy,
+    uint32_t knee_khz, bool panel_dark, uint32_t batt_lvl, uint64_t touch_since_ns,
+    uint64_t gburst_since_ns)
+{
+	if (panel_dark || eff_mode <= 0 || eff_mode >= 2 || profile == 2 || batt_lvl >= 2u) {
+		return 0ull;
+	}
+	bool post_tap = (touch_since_ns < DADA_POST_TAP_CPU_WIN_NS_W23E && eff_busy >= 850u);
+	bool gpu_burst = (gburst_since_ns < DADA_GPU_BURST_CPU_WIN_NS_W23E && eff_busy >= 750u);
+	if (!post_tap && !gpu_burst) {
+		return 0ull;
+	}
+	if (domain == 0u) {
+		if (eff_busy >= 920u) {
+			return (knee_khz > 2227200u) ? (uint64_t)knee_khz : 2227200ull;
+		}
+		return (uint64_t)knee_khz;
+	}
+	if (domain == 1u) {
+		return (uint64_t)knee_khz;
+	}
+	return 0ull;
+}
+/* ---- End pure v58-w23e post-tap & Ring-1 GPU-burst CPU floor helpers ---------------------------- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -3220,6 +3282,18 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 					w10_touch = (t_since < (uint64_t)touch_boost_ms * NSEC_PER_MSEC);
 				}
 			}
+			if (!dark_sleep && !w10_touch) {
+				uint64_t gb_abs = __atomic_load_n(&g_gov_gpu_burst_last_abs, __ATOMIC_ACQUIRE);
+				if (gb_abs != 0ull) {
+					uint64_t t_now = mach_absolute_time(), gb_since = 0;
+					if (t_now >= gb_abs) {
+						absolutetime_to_nanoseconds(t_now - gb_abs, &gb_since);
+						if (gb_since < DADA_GPU_BURST_CPU_WIN_NS_W23E) {
+							w10_touch = true;
+						}
+					}
+				}
+			}
 			sleep_ms = dada_gov_bright_sleep_ms_w10(sleep_ms, dark_sleep, g_gov_eff, g_cpu_profile,
 			    quiet_light, gpu_bright_idle, last_max_cpu_busy, last_gpu_busy, w10_touch);
 			sleep_ms = dada_gov_bright_sleep_ms_w17(sleep_ms, dark_sleep, g_gov_eff, g_cpu_profile,
@@ -3238,7 +3312,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		g_stat_gov_sleep_ms = sleep_ms;
 
 		if (!__atomic_load_n(&g_gov_touch_pending, __ATOMIC_ACQUIRE) &&
-		    !__atomic_load_n(&g_gov_panel_wake_pending, __ATOMIC_ACQUIRE)) {
+		    !__atomic_load_n(&g_gov_panel_wake_pending, __ATOMIC_ACQUIRE) &&
+		    !__atomic_load_n(&g_gov_gpu_burst_pending, __ATOMIC_ACQUIRE)) {
 			if (leeway_ms != 0u) {
 				uint64_t deadline = 0, leeway_abs = 0;
 				clock_interval_to_deadline(sleep_ms, NSEC_PER_MSEC, &deadline);
@@ -3249,7 +3324,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				assert_wait_timeout((event_t)&g_gov_wake_event, THREAD_UNINT, sleep_ms, NSEC_PER_MSEC);
 			}
 			if (__atomic_load_n(&g_gov_touch_pending, __ATOMIC_ACQUIRE) ||
-			    __atomic_load_n(&g_gov_panel_wake_pending, __ATOMIC_ACQUIRE)) {
+			    __atomic_load_n(&g_gov_panel_wake_pending, __ATOMIC_ACQUIRE) ||
+			    __atomic_load_n(&g_gov_gpu_burst_pending, __ATOMIC_ACQUIRE)) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
 				thread_block(THREAD_CONTINUE_NULL);
@@ -3257,13 +3333,14 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		}
 		bool touch_woken = (__atomic_exchange_n(&g_gov_touch_pending, 0u, __ATOMIC_ACQ_REL) != 0u);
 		bool panel_woken = (__atomic_exchange_n(&g_gov_panel_wake_pending, 0u, __ATOMIC_ACQ_REL) != 0u);
+		bool gpu_burst_woken = (__atomic_exchange_n(&g_gov_gpu_burst_pending, 0u, __ATOMIC_ACQ_REL) != 0u);
 		if (touch_woken) {
 			__atomic_add_fetch(&g_stat_touch_wakes, 1ull, __ATOMIC_RELAXED);
 		}
 		now = mach_absolute_time();
 		elapsed = now - at_was;
 		bool short_sample = (elapsed < window / 2);
-		if (short_sample && !touch_woken && !panel_woken) {
+		if (short_sample && !touch_woken && !panel_woken && !gpu_burst_woken) {
 			continue;
 		}
 		uint32_t window_ms = WINDOW_MS;
@@ -3443,12 +3520,21 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		dada_batt_therm_caps_v56(g_batt_therm_en != 0 ? batt_therm_lvl : 0u,
 		    g_cpu_profile, fan_duty_now, &bcaps);
 		uint32_t touch_stage = 0u;
+		uint64_t touch_since_ns = UINT64_MAX;
+		uint64_t gburst_since_ns = UINT64_MAX;
 		if (!panel_dark && touch_boost_ms != 0 && redwood_touch_last != 0) {
 			uint64_t since;
 
 			absolutetime_to_nanoseconds(now - redwood_touch_last, &since);
+			touch_since_ns = since;
 			touch_stage = dada_touch_boost_stage_v28(eff_mode, g_cpu_profile, since, touch_boost_ms);
 			touch_stage = dada_touch_boost_apply_batt_v54(touch_stage, bcaps.touch_cap, since, touch_boost_ms);
+		}
+		if (!panel_dark) {
+			uint64_t gb_abs = __atomic_load_n(&g_gov_gpu_burst_last_abs, __ATOMIC_ACQUIRE);
+			if (gb_abs != 0ull && now >= gb_abs) {
+				absolutetime_to_nanoseconds(now - gb_abs, &gburst_since_ns);
+			}
 		}
 		bool boosted = (touch_stage != 0u);
 
@@ -3526,6 +3612,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			uint64_t want_khz = dada_cpu_target_khz_v56(eff_mode, g_cpu_profile, d,
 			    dom[d].khz[level[d]], eff_busy, cpu_ema[d], cpu_demand_khz[d], busy_sum[d],
 			    panel_dark, touch_stage, batt_dc, fan_duty_now);
+			uint64_t burst_floor_khz = dada_cpu_burst_floor_khz_w23e(eff_mode, g_cpu_profile, d,
+			    eff_busy, knee_khz, panel_dark, g_batt_therm_en != 0 ? batt_therm_lvl : 0u,
+			    touch_since_ns, gburst_since_ns);
+			if (burst_floor_khz > want_khz) {
+				want_khz = burst_floor_khz;
+			}
 			uint32_t want = 0;
 			uint32_t bwant = 0;
 			uint32_t s1_bwant = 0;
@@ -3570,8 +3662,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 					__atomic_add_fetch(&g_stat_boot_therm_caps, 1ull, __ATOMIC_RELAXED);
 				}
 			}
-			if (short_sample && touch_woken && want < level[d]) {
-				/* Early touch wake only boosts upward; never step down on a sub-window wake. */
+			if (short_sample && (touch_woken || gpu_burst_woken) && want < level[d]) {
+				/* Early touch/GPU-burst wake only boosts upward; never step down on a sub-window wake. */
 				want = level[d];
 			}
 			if (want > level[d] || level[d] > eff_cap[d]) {
@@ -3641,7 +3733,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			          gpu_low, eff_gpu_cap, gpu_boost, gpu_speeds, &gpu_down)
 			    : dada_gpu_next_level_v28(eff_mode, panel_dark, touch_stage, gpu, gpu_busy, gpu_ema,
 			          gpu_low, eff_gpu_cap, eff_gpu_boost, eff_gpu_mid, gpu_speeds, &gpu_down);
-			if (short_sample && touch_woken && want < gpu) {
+			if (short_sample && (touch_woken || gpu_burst_woken) && want < gpu) {
 				want = gpu;
 			}
 			uint64_t submits_now = (hakios_dada_gpu_total_submits != NULL) ? hakios_dada_gpu_total_submits() : gpu_submits_was;
