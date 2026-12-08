@@ -431,6 +431,115 @@ rw_fp_mi_should_ignore_sinf_error(const char *progname, const char *domain, long
 	return code == RW_FP_MI_ERR_SINF_NOT_VALID || code == RW_FP_MI_ERR_SINF_MISSING;
 }
 
+/*
+ * FairPlay install-animation sync helpers (strictly inside installd after
+ * -[MIInstallableBundle finalizeInstallationWithError:], before LaunchServices
+ * registration finishes the SpringBoard/AppStore install progress ring).
+ */
+#define RW_FP_APPS_ROOT_PRIV      "/private/var/containers/Bundle/Application"
+#define RW_FP_APPS_ROOT_VAR       "/var/containers/Bundle/Application"
+#define RW_FP_ARMED_MARKER_PATH   "/private/var/containers/Bundle/Application/.rw_fpdec_armed"
+
+static inline bool
+rw_fp_mi_has_app_suffix(const char *s, size_t len)
+{
+	if (s == NULL || len < 5u) {
+		return false;
+	}
+	const char *suf = s + len - 4u;
+	return suf[0] == '.' &&
+	    (suf[1] == 'a' || suf[1] == 'A') &&
+	    (suf[2] == 'p' || suf[2] == 'P') &&
+	    (suf[3] == 'p' || suf[3] == 'P');
+}
+
+static inline bool
+rw_fp_mi_normalize_app_bundle_path(const char *raw, char *out, size_t cap)
+{
+	static const char k_priv[] = RW_FP_APPS_ROOT_PRIV "/";
+	static const char k_var[]  = RW_FP_APPS_ROOT_VAR "/";
+	const char *rel = NULL;
+	size_t rlen, rel_len, pos = 0u;
+
+	if (out != NULL && cap > 0u) {
+		out[0] = '\0';
+	}
+	if (raw == NULL || out == NULL || cap < 64u) {
+		return false;
+	}
+	rlen = strlen(raw);
+	while (rlen > 1u && raw[rlen - 1u] == '/') {
+		rlen--;
+	}
+	if (rlen >= 1024u) {
+		return false;
+	}
+	for (size_t i = 0u; i < rlen; i++) {
+		unsigned char c = (unsigned char)raw[i];
+		if (c < 0x20u || c == 0x7fu || c == '\\') {
+			return false;
+		}
+	}
+	if (rlen > sizeof(k_priv) - 1u && memcmp(raw, k_priv, sizeof(k_priv) - 1u) == 0) {
+		rel = raw + (sizeof(k_priv) - 1u);
+		rel_len = rlen - (sizeof(k_priv) - 1u);
+	} else if (rlen > sizeof(k_var) - 1u && memcmp(raw, k_var, sizeof(k_var) - 1u) == 0) {
+		rel = raw + (sizeof(k_var) - 1u);
+		rel_len = rlen - (sizeof(k_var) - 1u);
+	} else {
+		return false;
+	}
+	if (rel_len < 5u || !rw_fp_mi_has_app_suffix(rel, rel_len)) {
+		return false;
+	}
+	size_t seg_start = 0u;
+	for (size_t i = 0u; i <= rel_len; i++) {
+		if (i == rel_len || rel[i] == '/') {
+			size_t slen = i - seg_start;
+			if (slen == 0u) return false;
+			if (slen == 1u && rel[seg_start] == '.') return false;
+			if (slen == 2u && rel[seg_start] == '.' && rel[seg_start + 1u] == '.') return false;
+			seg_start = i + 1u;
+		}
+	}
+	if ((sizeof(k_priv) - 1u) + rel_len + 1u > cap) {
+		return false;
+	}
+	rw_fp_append_bytes(out, cap, &pos, k_priv, sizeof(k_priv) - 1u);
+	rw_fp_append_bytes(out, cap, &pos, rel, rel_len);
+	return pos == (sizeof(k_priv) - 1u) + rel_len;
+}
+
+static inline bool
+rw_fp_mi_format_req_paths(const char *apps_root, int pid, uint32_t seq,
+    char *tmp_out, size_t tmp_cap, char *req_out, size_t req_cap)
+{
+	size_t p1 = 0u, p2 = 0u;
+	if (tmp_out != NULL && tmp_cap > 0u) tmp_out[0] = '\0';
+	if (req_out != NULL && req_cap > 0u) req_out[0] = '\0';
+	if (apps_root == NULL || apps_root[0] != '/' || pid <= 0 ||
+	    tmp_out == NULL || req_out == NULL || tmp_cap < 48u || req_cap < 48u) {
+		return false;
+	}
+	size_t rlen = strlen(apps_root);
+	while (rlen > 1u && apps_root[rlen - 1u] == '/') rlen--;
+	if (rlen + 36u >= tmp_cap || rlen + 36u >= req_cap) {
+		return false;
+	}
+	rw_fp_append_bytes(tmp_out, tmp_cap, &p1, apps_root, rlen);
+	rw_fp_append_cstr(tmp_out, tmp_cap, &p1, "/.rw_fpdec_tmp_");
+	rw_fp_append_dec(tmp_out, tmp_cap, &p1, pid);
+	rw_fp_append_cstr(tmp_out, tmp_cap, &p1, "_");
+	rw_fp_append_dec(tmp_out, tmp_cap, &p1, (int)(seq & 0x7fffffffu));
+
+	rw_fp_append_bytes(req_out, req_cap, &p2, apps_root, rlen);
+	rw_fp_append_cstr(req_out, req_cap, &p2, "/.rw_fpdec_req_");
+	rw_fp_append_dec(req_out, req_cap, &p2, pid);
+	rw_fp_append_cstr(req_out, req_cap, &p2, "_");
+	rw_fp_append_dec(req_out, req_cap, &p2, (int)(seq & 0x7fffffffu));
+	return p1 > rlen + 16u && p2 > rlen + 16u;
+}
+
 #define RW_FP_MH_BUNDLE 8u
 
 static inline bool
@@ -485,20 +594,28 @@ rw_fp_mi_image_wants_probe(bool in_register, bool all_hooked, uint32_t filetype,
 
 #ifndef RW_FP26_HOST_TEST
 
+#include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_fp_in_add_image_register;
@@ -1004,6 +1121,7 @@ typedef id (*rw_fp_mi_stage_url_fn)(id self, SEL _cmd, id url, id item_name, id 
     int staging_mode, uint32_t uid, uint32_t gid, BOOL *has_symlink, id *err);
 typedef BOOL (*rw_fp_mi_set_dp_fn)(id self, SEL _cmd, id url, long to_class, id predicate, id *err);
 typedef BOOL (*rw_fp_mi_validate_sinf_fn)(id self, SEL _cmd, id *err);
+typedef BOOL (*rw_fp_mi_finalize_fn)(id self, SEL _cmd, id *err);
 
 static rw_fp_mi_volinfo_fn g_orig_mi_volinfo;
 static rw_fp_mi_copy_fn g_orig_mi_copy;
@@ -1011,6 +1129,7 @@ static rw_fp_mi_stage_copy_fn g_orig_mi_stage_copy;
 static rw_fp_mi_stage_url_fn g_orig_mi_stage_url;
 static rw_fp_mi_set_dp_fn g_orig_mi_set_dp;
 static rw_fp_mi_validate_sinf_fn g_orig_mi_validate_sinf;
+static rw_fp_mi_finalize_fn g_orig_mi_finalize;
 
 static int g_mi_volinfo_hooked;
 static int g_mi_copy_hooked;
@@ -1018,7 +1137,9 @@ static int g_mi_stage_copy_hooked;
 static int g_mi_stage_url_hooked;
 static int g_mi_set_dp_hooked;
 static int g_mi_validate_sinf_hooked;
+static int g_mi_finalize_hooked;
 static int g_mi_apfs_opt_hooked;
+static uint32_t g_mi_fpdec_req_seq;
 
 static BOOL
 rw_fp_hook_mi_volinfo(id self, SEL _cmd, rw_mi_volume_info_t *info, id url, id *err)
@@ -1206,6 +1327,267 @@ rw_fp_mi_is_installd(void)
 	return cached != 0;
 }
 
+static const char *
+rw_fp_mi_url_fsrep(id url)
+{
+	if (url == nil) return NULL;
+	SEL sel_fs = sel_registerName("fileSystemRepresentation");
+	if (rw_fp_responds(url, sel_fs)) {
+		return ((const char *(*)(id, SEL))objc_msgSend)(url, sel_fs);
+	}
+	SEL sel_path = sel_registerName("path");
+	SEL sel_utf8 = sel_registerName("UTF8String");
+	if (rw_fp_responds(url, sel_path)) {
+		id p = ((id (*)(id, SEL))objc_msgSend)(url, sel_path);
+		if (p != nil && rw_fp_responds(p, sel_utf8)) {
+			return ((const char *(*)(id, SEL))objc_msgSend)(p, sel_utf8);
+		}
+	}
+	return NULL;
+}
+
+static bool
+rw_fp_mi_find_app_in_container_dir(const char *container_path, char *out, size_t cap)
+{
+	if (container_path == NULL || container_path[0] != '/') return false;
+	int dfd = open(container_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dfd < 0) return false;
+	DIR *d = fdopendir(dfd);
+	if (d == NULL) {
+		close(dfd);
+		return false;
+	}
+	struct dirent *de;
+	bool found = false;
+	while ((de = readdir(d)) != NULL) {
+		size_t nl = strlen(de->d_name);
+		if (de->d_name[0] == '.' || !rw_fp_mi_has_app_suffix(de->d_name, nl)) {
+			continue;
+		}
+		char cand[1024];
+		int n = snprintf(cand, sizeof(cand), "%s/%s", container_path, de->d_name);
+		if (n > 0 && (size_t)n < sizeof(cand) &&
+		    rw_fp_mi_normalize_app_bundle_path(cand, out, cap)) {
+			found = true;
+			break;
+		}
+	}
+	closedir(d);
+	return found;
+}
+
+static bool
+rw_fp_mi_resolve_live_bundle_path(id installable, char *out, size_t cap)
+{
+	SEL sel_bc = sel_registerName("bundleContainer");
+	SEL sel_bun = sel_registerName("bundle");
+	SEL sel_burl = sel_registerName("bundleURL");
+	SEL sel_curl = sel_registerName("containerURL");
+	SEL sel_je = sel_registerName("journalEntry");
+
+	id bc = rw_fp_responds(installable, sel_bc)
+	    ? ((id (*)(id, SEL))objc_msgSend)(installable, sel_bc) : nil;
+	if (bc != nil && rw_fp_responds(bc, sel_bun)) {
+		id b = ((id (*)(id, SEL))objc_msgSend)(bc, sel_bun);
+		if (b != nil && rw_fp_responds(b, sel_burl)) {
+			const char *p = rw_fp_mi_url_fsrep(((id (*)(id, SEL))objc_msgSend)(b, sel_burl));
+			if (p != NULL && rw_fp_mi_normalize_app_bundle_path(p, out, cap)) {
+				return true;
+			}
+		}
+	}
+	if (rw_fp_responds(installable, sel_bun)) {
+		id b = ((id (*)(id, SEL))objc_msgSend)(installable, sel_bun);
+		if (b != nil && rw_fp_responds(b, sel_burl)) {
+			const char *p = rw_fp_mi_url_fsrep(((id (*)(id, SEL))objc_msgSend)(b, sel_burl));
+			if (p != NULL && rw_fp_mi_normalize_app_bundle_path(p, out, cap)) {
+				return true;
+			}
+		}
+	}
+	if (bc != nil && rw_fp_responds(bc, sel_curl)) {
+		const char *cp = rw_fp_mi_url_fsrep(((id (*)(id, SEL))objc_msgSend)(bc, sel_curl));
+		if (rw_fp_mi_find_app_in_container_dir(cp, out, cap)) {
+			return true;
+		}
+	}
+	if (rw_fp_responds(installable, sel_je)) {
+		id je = ((id (*)(id, SEL))objc_msgSend)(installable, sel_je);
+		if (je != nil && rw_fp_responds(je, sel_bc)) {
+			id jbc = ((id (*)(id, SEL))objc_msgSend)(je, sel_bc);
+			if (jbc != nil && rw_fp_responds(jbc, sel_curl)) {
+				const char *cp = rw_fp_mi_url_fsrep(((id (*)(id, SEL))objc_msgSend)(jbc, sel_curl));
+				if (rw_fp_mi_find_app_in_container_dir(cp, out, cap)) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+rw_fp_mi_try_http_decrypt(const char *bundle_path)
+{
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) return false;
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+	int fl = fcntl(fd, F_GETFL, 0);
+	if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(6969);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+	if (rc < 0 && errno != EINPROGRESS) {
+		close(fd);
+		return false;
+	}
+	if (rc < 0) {
+		struct pollfd pfd;
+		pfd.fd = fd;
+		pfd.events = POLLOUT;
+		pfd.revents = 0;
+		int pr = poll(&pfd, 1, 1500);
+		int soerr = 0;
+		socklen_t slen = sizeof(soerr);
+		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
+			close(fd);
+			return false;
+		}
+	}
+	if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+	struct timeval stv = { 5, 0 };
+	struct timeval rtv = { 45, 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+
+	size_t blen = strlen(bundle_path);
+	char req[1408];
+	int rlen = snprintf(req, sizeof(req),
+	    "POST /v1/fairplay/decrypt HTTP/1.1\r\n"
+	    "Host: 127.0.0.1:6969\r\n"
+	    "Content-Type: text/plain\r\n"
+	    "Content-Length: %zu\r\n"
+	    "Connection: close\r\n\r\n%s",
+	    blen, bundle_path);
+	if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
+		close(fd);
+		return false;
+	}
+	size_t off = 0u;
+	while (off < (size_t)rlen) {
+		ssize_t nw = send(fd, req + off, (size_t)rlen - off, 0);
+		if (nw < 0 && errno == EINTR) continue;
+		if (nw <= 0) {
+			close(fd);
+			return false;
+		}
+		off += (size_t)nw;
+	}
+	char resp[512];
+	size_t got = 0u;
+	for (;;) {
+		ssize_t nr = recv(fd, resp + got, sizeof(resp) - 1u - got, 0);
+		if (nr < 0 && errno == EINTR) continue;
+		if (nr <= 0) break;
+		got += (size_t)nr;
+		if (got >= sizeof(resp) - 1u) {
+			/* Drain remainder without buffering */
+			char drain[256];
+			while (recv(fd, drain, sizeof(drain), 0) > 0) {}
+			break;
+		}
+	}
+	close(fd);
+	resp[got] = '\0';
+	return got >= 12u && strncmp(resp, "HTTP/1.", 7u) == 0 && strstr(resp, " 200 ") != NULL;
+}
+
+static void
+rw_fp_mi_sync_decrypt_bundle(const char *bundle_path)
+{
+	if (bundle_path == NULL || bundle_path[0] == '\0') return;
+	if (rw_fp_mi_try_http_decrypt(bundle_path)) {
+		return;
+	}
+	/* Sandbox-proof fallback: atomic req file in apps_root wakes redwood_anisetted kqueue immediately (0 ms debounce). */
+	char tmp_path[192], req_path[192];
+	uint32_t seq = __atomic_fetch_add(&g_mi_fpdec_req_seq, 1u, __ATOMIC_RELAXED) + 1u;
+	if (!rw_fp_mi_format_req_paths(RW_FP_APPS_ROOT_PRIV, (int)getpid(), seq,
+	    tmp_path, sizeof(tmp_path), req_path, sizeof(req_path))) {
+		return;
+	}
+	int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (fd < 0) return;
+	size_t blen = strlen(bundle_path);
+	bool wr_ok = true;
+	size_t off = 0u;
+	while (off < blen) {
+		ssize_t nw = write(fd, bundle_path + off, blen - off);
+		if (nw < 0 && errno == EINTR) continue;
+		if (nw <= 0) { wr_ok = false; break; }
+		off += (size_t)nw;
+	}
+	if (wr_ok) {
+		const char nl = '\n';
+		ssize_t nw = write(fd, &nl, 1u);
+		if (nw != 1) wr_ok = false;
+	}
+	(void)fchmod(fd, 0644);
+	if (close(fd) != 0) wr_ok = false;
+	if (!wr_ok || rename(tmp_path, req_path) != 0) {
+		(void)unlink(tmp_path);
+		return;
+	}
+	/* Wait bounded up to 45s in 50ms steps until redwood_anisetted finishes decryption and unlinks req_path. */
+	for (unsigned step = 0u; step < 900u; step++) {
+		if (access(req_path, F_OK) != 0) {
+			return;
+		}
+		(void)usleep(50000u);
+	}
+	(void)unlink(req_path);
+}
+
+static BOOL
+rw_fp_hook_mi_finalize_install(id self, SEL _cmd, id *err)
+{
+	rw_fp_mi_finalize_fn orig = __atomic_load_n(&g_orig_mi_finalize, __ATOMIC_ACQUIRE);
+	BOOL ok;
+
+	if (orig == NULL) {
+		return NO;
+	}
+	ok = orig(self, _cmd, err);
+	if (ok == NO || self == nil) {
+		return ok;
+	}
+	SEL sel_ph = sel_registerName("isPlaceholderInstall");
+	if (rw_fp_responds(self, sel_ph) && ((BOOL (*)(id, SEL))objc_msgSend)(self, sel_ph) != NO) {
+		return YES;
+	}
+	/* Zero-overhead fast exit when no FairPlay credentials are installed on device. */
+	if (access(RW_FP_ARMED_MARKER_PATH, F_OK) != 0) {
+		return YES;
+	}
+	char bundle_path[1024];
+	if (!rw_fp_mi_resolve_live_bundle_path(self, bundle_path, sizeof(bundle_path))) {
+		return YES;
+	}
+	char sc_dir[1056];
+	int sn = snprintf(sc_dir, sizeof(sc_dir), "%s/SC_Info", bundle_path);
+	struct stat scst;
+	if (sn <= 0 || (size_t)sn >= sizeof(sc_dir) || stat(sc_dir, &scst) != 0 || !S_ISDIR(scst.st_mode)) {
+		return YES;
+	}
+	rw_fp_mi_sync_decrypt_bundle(bundle_path);
+	return YES;
+}
+
 static bool
 rw_fp_mi_all_hooked(void)
 {
@@ -1220,7 +1602,8 @@ rw_fp_mi_all_hooked(void)
 		return false;
 	}
 	if (rw_fp_mi_is_installd()) {
-		return __atomic_load_n(&g_mi_validate_sinf_hooked, __ATOMIC_ACQUIRE) != 0;
+		return __atomic_load_n(&g_mi_validate_sinf_hooked, __ATOMIC_ACQUIRE) != 0 &&
+		    __atomic_load_n(&g_mi_finalize_hooked, __ATOMIC_ACQUIRE) != 0;
 	}
 	return true;
 }
@@ -1318,6 +1701,19 @@ rw_fp_mi_try_install(void)
 				IMP prev = method_getImplementation(m);
 				__atomic_store_n(&g_orig_mi_validate_sinf, (rw_fp_mi_validate_sinf_fn)prev, __ATOMIC_RELEASE);
 				(void)method_setImplementation(m, (IMP)rw_fp_hook_mi_validate_sinf);
+			}
+		}
+	}
+	if (rw_fp_mi_is_installd() && __atomic_load_n(&g_mi_finalize_hooked, __ATOMIC_ACQUIRE) == 0) {
+		Class ib = objc_getClass("MIInstallableBundle");
+		Method m = (ib != Nil) ? class_getInstanceMethod(ib, sel_registerName("finalizeInstallationWithError:")) : NULL;
+		if (m != NULL) {
+			int expect = 0;
+			if (__atomic_compare_exchange_n(&g_mi_finalize_hooked, &expect, 1, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				IMP prev = method_getImplementation(m);
+				__atomic_store_n(&g_orig_mi_finalize, (rw_fp_mi_finalize_fn)prev, __ATOMIC_RELEASE);
+				(void)method_setImplementation(m, (IMP)rw_fp_hook_mi_finalize_install);
 			}
 		}
 	}

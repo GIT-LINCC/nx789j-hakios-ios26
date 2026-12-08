@@ -141,6 +141,9 @@ def gate1_static_and_lf() -> None:
     assert "rw_dd_cookie_domain_matches_host" in mtxt and "rw_dd_redirect_url_allowed" in mtxt
     assert "rw_dd_is_mzat_cookie_name" in mtxt and "rw_dd_is_safe_diag_key" in mtxt and "rw_dd_sanitize_customer_msg" in mtxt
     assert "rw_fetch_local_kbsync_ex" in mtxt and "install_appstored_download_hooks" in mtxt
+    assert "AppInstallInstallTask" in mtxt and "hook_app_install_inst_main" in mtxt
+    assert "rw_dd_sinf_size_valid" in mtxt and "rw_dd_sinf_format_path" in mtxt and "rw_dd_sinf_file_fresh" in mtxt
+    assert "rw_dd_sinf_cache_store" in mtxt and "rw_dd_sinf_cache_load" in mtxt and "rw_dd_sinf_persist_file" in mtxt
     # Wave 11 (#1198): session-bound GUID, winning buyProduct auth/cookie cloning, general ADI fallback, MZFinance buyProduct & ClonedAppStoreBuy
     assert "rw_dd_parse_hw_tail4_hex" in mtxt and "rw_dd_build_serial_bytes_tail4" in mtxt
     assert "rw_dd_is_buy_product_path" in mtxt and "rw_dd_is_cloneable_auth_header" in mtxt and "rw_dd_is_safe_req_body_key" in mtxt
@@ -2810,6 +2813,30 @@ int main(void) {
     size_t tn = rw_store_boot_summary_format(&bsum, tiny, sizeof(tiny));
     assert(tn < sizeof(tiny) && tiny[tn] == '\0' && strcmp(tiny, "pat:1") == 0);
     assert(rw_store_boot_summary_format(&bsum, tiny, 0u) == 0u);
+
+    /* FairPlay Route 3 SINF propagation helpers */
+    assert(!rw_dd_sinf_size_valid(0u));
+    assert(!rw_dd_sinf_size_valid(RW_DD_SINF_MIN_BYTES - 1u));
+    assert(rw_dd_sinf_size_valid(RW_DD_SINF_MIN_BYTES));
+    assert(rw_dd_sinf_size_valid(1072u));
+    assert(rw_dd_sinf_size_valid(RW_DD_SINF_MAX_BYTES));
+    assert(!rw_dd_sinf_size_valid(RW_DD_SINF_MAX_BYTES + 1u));
+
+    char spath[128];
+    assert(rw_dd_sinf_format_path(RW_DD_SINF_DIR_PRIMARY, 899247664ULL, spath, sizeof(spath)));
+    assert(strcmp(spath, "/private/var/tmp/rw_sinf_899247664.bin") == 0);
+    assert(rw_dd_sinf_format_path("/private/var/tmp///", 6477489729ULL, spath, sizeof(spath)));
+    assert(strcmp(spath, "/private/var/tmp/rw_sinf_6477489729.bin") == 0);
+    assert(!rw_dd_sinf_format_path(RW_DD_SINF_DIR_PRIMARY, 0ULL, spath, sizeof(spath)));
+    assert(!rw_dd_sinf_format_path("relative/dir", 899247664ULL, spath, sizeof(spath)));
+    assert(!rw_dd_sinf_format_path(RW_DD_SINF_DIR_PRIMARY, 899247664ULL, spath, 16u));
+
+    assert(rw_dd_sinf_file_fresh(1000LL, 1000LL, RW_DD_SINF_FILE_MAX_AGE_SEC));
+    assert(rw_dd_sinf_file_fresh(1000LL, 4600LL, RW_DD_SINF_FILE_MAX_AGE_SEC));
+    assert(!rw_dd_sinf_file_fresh(1000LL, 4601LL, RW_DD_SINF_FILE_MAX_AGE_SEC));
+    assert(rw_dd_sinf_file_fresh(1100LL, 1000LL, RW_DD_SINF_FILE_MAX_AGE_SEC));
+    assert(!rw_dd_sinf_file_fresh(5000LL, 1000LL, RW_DD_SINF_FILE_MAX_AGE_SEC));
+    assert(rw_dd_sinf_file_fresh(0LL, 1000LL, RW_DD_SINF_FILE_MAX_AGE_SEC));
 
     puts("WAVE15_STORE_ANI_ASAN_PASS");
     return 0;

@@ -450,6 +450,9 @@ rw_ani_backoff_on_success(rw_ani_backoff_t *b)
 #define RW_FPDEC_LOG_TAIL_KEEP_BYTES 32768u
 #define RW_FPDEC_MAX_STDOUT_BYTES    32768u
 #define RW_FPDEC_MODEL_V2_SIZE       4184u
+#define RW_FPDEC_ARMED_MARKER_NAME   ".rw_fpdec_armed"
+#define RW_FPDEC_REQ_PREFIX          ".rw_fpdec_req_"
+#define RW_FPDEC_SYNC_TIMEOUT_MS     45000LL
 
 typedef struct {
 	bool pending;
@@ -670,6 +673,88 @@ rw_fpdec_sanitize_scan_summary(const char *raw, size_t raw_len, char *out, size_
 		out[i] = (char)c;
 	}
 	out[n] = '\0';
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_fpdec_is_req_filename(const char *name)
+{
+	static const size_t k_pfx = sizeof(RW_FPDEC_REQ_PREFIX) - 1u;
+	if (name == NULL) return false;
+	size_t n = strlen(name);
+	if (n <= k_pfx || n > 96u) return false;
+	if (strncmp(name, RW_FPDEC_REQ_PREFIX, k_pfx) != 0) return false;
+	for (size_t i = k_pfx; i < n; i++) {
+		unsigned char c = (unsigned char)name[i];
+		bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+		          (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c == '.';
+		if (!ok) return false;
+	}
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_fpdec_normalize_bundle_path(const char *apps_root, const char *raw, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) out[0] = '\0';
+	if (apps_root == NULL || apps_root[0] != '/' || raw == NULL || out == NULL || cap < 32u) {
+		return false;
+	}
+	size_t rlen = strlen(raw);
+	while (rlen > 0u && (raw[rlen - 1u] == '\n' || raw[rlen - 1u] == '\r' ||
+	                     raw[rlen - 1u] == ' ' || raw[rlen - 1u] == '\t')) {
+		rlen--;
+	}
+	while (rlen > 1u && raw[rlen - 1u] == '/') rlen--;
+	if (rlen < 6u || rlen >= 1024u) return false;
+
+	for (size_t i = 0u; i < rlen; i++) {
+		unsigned char c = (unsigned char)raw[i];
+		if (c < 0x20u || c == 0x7fu || c == '\\') return false;
+	}
+
+	size_t root_len = strlen(apps_root);
+	while (root_len > 1u && apps_root[root_len - 1u] == '/') root_len--;
+
+	static const char k_priv_root[] = "/private/var/containers/Bundle/Application";
+	static const char k_var_pfx[]   = "/var/containers/Bundle/Application/";
+	const char *rel = NULL;
+	size_t rel_len = 0u;
+	if (rlen > root_len + 1u && memcmp(raw, apps_root, root_len) == 0 && raw[root_len] == '/') {
+		rel = raw + root_len + 1u;
+		rel_len = rlen - root_len - 1u;
+	} else if (root_len == sizeof(k_priv_root) - 1u &&
+	           memcmp(apps_root, k_priv_root, sizeof(k_priv_root) - 1u) == 0 &&
+	           rlen > sizeof(k_var_pfx) - 1u &&
+	           memcmp(raw, k_var_pfx, sizeof(k_var_pfx) - 1u) == 0) {
+		rel = raw + (sizeof(k_var_pfx) - 1u);
+		rel_len = rlen - (sizeof(k_var_pfx) - 1u);
+	} else {
+		return false;
+	}
+
+	if (rel_len < 5u) return false;
+	/* Reject empty segments, "." or ".." anywhere in rel */
+	size_t seg_start = 0u;
+	for (size_t i = 0u; i <= rel_len; i++) {
+		if (i == rel_len || rel[i] == '/') {
+			size_t slen = i - seg_start;
+			if (slen == 0u) return false;
+			if (slen == 1u && rel[seg_start] == '.') return false;
+			if (slen == 2u && rel[seg_start] == '.' && rel[seg_start + 1u] == '.') return false;
+			seg_start = i + 1u;
+		}
+	}
+
+	if (root_len + 1u + rel_len + 1u > cap) return false;
+	memcpy(out, apps_root, root_len);
+	out[root_len] = '/';
+	memcpy(out + root_len + 1u, rel, rel_len);
+	out[root_len + 1u + rel_len] = '\0';
+	if (!rw_fpdec_ends_with_ci(out, ".app")) {
+		out[0] = '\0';
+		return false;
+	}
 	return true;
 }
 /* END RW_V58_FPDEC_WATCH_LOGIC */
@@ -2208,11 +2293,31 @@ struct FairPlayAutoDecrypt {
 		pthread_mutex_unlock(&log_mu);
 	}
 
-	std::string run_scan_sync(const char *trigger) {
+	void sync_armed_marker(size_t cred_cnt, bool bin_ok) {
+		std::string marker = apps_root + "/" + RW_FPDEC_ARMED_MARKER_NAME;
+		if (rw_fpdec_should_spawn_scan(cred_cnt, bin_ok)) {
+			int fd = open(marker.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+			if (fd >= 0) {
+				struct stat st;
+				if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+					(void)fchmod(fd, 0644);
+					const char body[] = "1\n";
+					ssize_t ignored = write(fd, body, sizeof(body) - 1u);
+					(void)ignored;
+				}
+				close(fd);
+			}
+		} else {
+			(void)unlink(marker.c_str());
+		}
+	}
+
+	std::string run_fpdec_argv_sync(const char *trigger, char *const argv_cmd[], bool single_bundle) {
 		pthread_mutex_lock(&scan_mu);
 		std::vector<std::string> sels;
 		size_t cred_cnt = list_credentials(sels);
 		bool bin_ok = (access(fpdec_bin.c_str(), X_OK) == 0);
+		sync_armed_marker(cred_cnt, bin_ok);
 
 		if (!rw_fpdec_should_spawn_scan(cred_cnt, bin_ok)) {
 			pthread_mutex_unlock(&scan_mu);
@@ -2247,18 +2352,8 @@ struct FairPlayAutoDecrypt {
 		(void)posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
 		(void)posix_spawn_file_actions_addclose(&fa, pfd[0]);
 
-		char *argv_scan[10] = {
-			(char *)fpdec_bin.c_str(),
-			(char *)"--scan-installed",
-			(char *)"--apps-root", (char *)apps_root.c_str(),
-			(char *)"--cred-dir",  (char *)cred_dir.c_str(),
-			(char *)"--resign",    (char *)ldid_bin.c_str(),
-			(char *)"--json",
-			NULL,
-		};
-
 		pid_t pid = -1;
-		int sp = posix_spawn(&pid, fpdec_bin.c_str(), &fa, NULL, argv_scan, environ);
+		int sp = posix_spawn(&pid, fpdec_bin.c_str(), &fa, NULL, argv_cmd, environ);
 		posix_spawn_file_actions_destroy(&fa);
 		if (devnull >= 0) close(devnull);
 		close(pfd[1]);
@@ -2333,12 +2428,18 @@ struct FairPlayAutoDecrypt {
 		char clean[RW_FPDEC_MAX_STDOUT_BYTES + 64u];
 		(void)rw_fpdec_sanitize_scan_summary(cap_out.data(), cap_out.size(), clean, sizeof(clean));
 
-		uint64_t b_scan = 0ULL, b_dec = 0ULL, bin_dec = 0ULL, pg_dec = 0ULL, errs = 0ULL;
-		(void)rw_fpdec_extract_json_u64_field(clean, "bundles_scanned", &b_scan);
-		(void)rw_fpdec_extract_json_u64_field(clean, "bundles_decrypted", &b_dec);
+		uint64_t b_scan = single_bundle ? 1ULL : 0ULL;
+		uint64_t b_dec = 0ULL, bin_dec = 0ULL, pg_dec = 0ULL, errs = 0ULL;
+		if (!single_bundle) {
+			(void)rw_fpdec_extract_json_u64_field(clean, "bundles_scanned", &b_scan);
+			(void)rw_fpdec_extract_json_u64_field(clean, "bundles_decrypted", &b_dec);
+		}
 		(void)rw_fpdec_extract_json_u64_field(clean, "binaries_decrypted", &bin_dec);
 		(void)rw_fpdec_extract_json_u64_field(clean, "pages_decrypted", &pg_dec);
 		(void)rw_fpdec_extract_json_u64_field(clean, "errors", &errs);
+		if (single_bundle && bin_dec > 0ULL) {
+			b_dec = 1ULL;
+		}
 
 		pthread_mutex_lock(&mu);
 		scans_total++;
@@ -2359,6 +2460,83 @@ struct FairPlayAutoDecrypt {
 
 		pthread_mutex_unlock(&scan_mu);
 		return std::string(clean);
+	}
+
+	std::string run_scan_sync(const char *trigger) {
+		char *argv_scan[10] = {
+			(char *)fpdec_bin.c_str(),
+			(char *)"--scan-installed",
+			(char *)"--apps-root", (char *)apps_root.c_str(),
+			(char *)"--cred-dir",  (char *)cred_dir.c_str(),
+			(char *)"--resign",    (char *)ldid_bin.c_str(),
+			(char *)"--json",
+			NULL,
+		};
+		return run_fpdec_argv_sync(trigger, argv_scan, false);
+	}
+
+	std::string run_bundle_sync(const char *trigger, const std::string &raw_bundle_path) {
+		char norm[1024];
+		if (!rw_fpdec_normalize_bundle_path(apps_root.c_str(), raw_bundle_path.c_str(), norm, sizeof(norm))) {
+			return "{\"status\":\"error\",\"error\":\"invalid_bundle_path\"}";
+		}
+		struct stat bst;
+		if (lstat(norm, &bst) != 0 || S_ISLNK(bst.st_mode) || !S_ISDIR(bst.st_mode)) {
+			return "{\"status\":\"error\",\"error\":\"bundle_not_found\"}";
+		}
+		char root_real[PATH_MAX];
+		char bun_real[PATH_MAX];
+		if (realpath(apps_root.c_str(), root_real) == NULL || realpath(norm, bun_real) == NULL) {
+			return "{\"status\":\"error\",\"error\":\"realpath_failed\"}";
+		}
+		size_t rlen = strlen(root_real);
+		if (strncmp(bun_real, root_real, rlen) != 0 || bun_real[rlen] != '/') {
+			return "{\"status\":\"error\",\"error\":\"bundle_outside_root\"}";
+		}
+		char *argv_bun[10] = {
+			(char *)fpdec_bin.c_str(),
+			(char *)"--bundle",   bun_real,
+			(char *)"--cred-dir", (char *)cred_dir.c_str(),
+			(char *)"--resign",   (char *)ldid_bin.c_str(),
+			(char *)"--json",
+			NULL,
+		};
+		return run_fpdec_argv_sync(trigger, argv_bun, true);
+	}
+
+	bool process_pending_requests(void) {
+		DIR *d = opendir(apps_root.c_str());
+		if (d == NULL) return false;
+		std::vector<std::string> req_files;
+		struct dirent *de;
+		while ((de = readdir(d)) != NULL && req_files.size() < 16u) {
+			if (rw_fpdec_is_req_filename(de->d_name)) {
+				req_files.emplace_back(de->d_name);
+			}
+		}
+		closedir(d);
+		if (req_files.empty()) return false;
+
+		for (const auto &fn : req_files) {
+			std::string full = apps_root + "/" + fn;
+			char buf[1024];
+			size_t got = 0u;
+			int fd = open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+			if (fd >= 0) {
+				struct stat st;
+				if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < (off_t)sizeof(buf)) {
+					ssize_t nr = read(fd, buf, sizeof(buf) - 1u);
+					if (nr > 0) got = (size_t)nr;
+				}
+				close(fd);
+			}
+			if (got > 0u) {
+				buf[got] = '\0';
+				(void)run_bundle_sync("installd_req", std::string(buf));
+			}
+			(void)unlink(full.c_str());
+		}
+		return true;
 	}
 
 	std::string build_status_json(void) {
@@ -2453,10 +2631,14 @@ struct FairPlayAutoDecrypt {
 		rw_fpdec_debounce_t deb;
 		rw_fpdec_debounce_init(&deb);
 
-		/* One-shot startup scan ONLY if credentials are already installed (zero spawn otherwise) */
+		/* One-shot startup marker sync + pending installd reqs + startup scan ONLY if credentials exist */
 		{
 			std::vector<std::string> sels;
-			if (rw_fpdec_should_spawn_scan(list_credentials(sels), access(fpdec_bin.c_str(), X_OK) == 0)) {
+			size_t ccnt = list_credentials(sels);
+			bool bok = (access(fpdec_bin.c_str(), X_OK) == 0);
+			sync_armed_marker(ccnt, bok);
+			(void)process_pending_requests();
+			if (rw_fpdec_should_spawn_scan(ccnt, bok)) {
 				(void)run_scan_sync("boot");
 				rw_fpdec_debounce_on_scan_done(&deb, rw_ani_monotonic_ms());
 			}
@@ -2517,7 +2699,15 @@ struct FairPlayAutoDecrypt {
 							register_vnode_watch(kq, apps_fd, (void *)2);
 						}
 					}
+					if (evs[i].udata == (void *)1) {
+						std::vector<std::string> sels;
+						sync_armed_marker(list_credentials(sels), access(fpdec_bin.c_str(), X_OK) == 0);
+					}
 					if (evs[i].udata == (void *)2) {
+						if (process_pending_requests()) {
+							rw_fpdec_debounce_on_scan_done(&deb, rw_ani_monotonic_ms());
+							continue;
+						}
 						std::vector<std::string> sels;
 						if (list_credentials(sels) == 0u) {
 							continue;
@@ -2824,6 +3014,25 @@ handle_client(int cfd)
 				return;
 			}
 			send_http_json(cfd, 200, "OK", g_fpdec.run_scan_sync("http"));
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/fairplay/decrypt")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			std::string bun_req((const char *)req_body.data(), req_body.size());
+			char norm[1024];
+			if (!rw_fpdec_normalize_bundle_path(g_fpdec.apps_root.c_str(), bun_req.c_str(), norm, sizeof(norm))) {
+				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_bundle_path\"}");
+				close(cfd);
+				return;
+			}
+			struct timeval stv = { 10, 0 };
+			(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+			send_http_json(cfd, 200, "OK", g_fpdec.run_bundle_sync("installd_http", std::string(norm)));
 			close(cfd);
 			return;
 		}

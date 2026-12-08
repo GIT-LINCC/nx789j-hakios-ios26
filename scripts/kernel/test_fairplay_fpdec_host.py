@@ -670,6 +670,37 @@ int main(void) {
     assert(rw_fpdec_sanitize_scan_summary("not json\n", 9u, sum, sizeof(sum)) == false);
     assert(strcmp(sum, "{\"status\":\"unavailable\"}") == 0);
 
+    /* 7. Synchronous installd -> redwood_anisetted decrypt trigger helpers */
+    assert(rw_fpdec_is_req_filename(".rw_fpdec_req_203_1") == true);
+    assert(rw_fpdec_is_req_filename(".rw_fpdec_req_abc-9") == true);
+    assert(rw_fpdec_is_req_filename(".rw_fpdec_req_") == false);
+    assert(rw_fpdec_is_req_filename(".rw_fpdec_tmp_203_1") == false);
+    assert(rw_fpdec_is_req_filename(".rw_fpdec_req_../x") == false);
+
+    char bnorm[256];
+    assert(rw_fpdec_normalize_bundle_path(
+        "/private/var/containers/Bundle/Application",
+        "/var/containers/Bundle/Application/UUID-1/prod.app\n",
+        bnorm, sizeof(bnorm)) == true);
+    assert(strcmp(bnorm, "/private/var/containers/Bundle/Application/UUID-1/prod.app") == 0);
+    assert(rw_fpdec_normalize_bundle_path(
+        "/private/var/containers/Bundle/Application",
+        "/private/var/containers/Bundle/Application/UUID-1/TestFlight.app/",
+        bnorm, sizeof(bnorm)) == true);
+    assert(strcmp(bnorm, "/private/var/containers/Bundle/Application/UUID-1/TestFlight.app") == 0);
+    assert(rw_fpdec_normalize_bundle_path(
+        "/private/var/containers/Bundle/Application",
+        "/private/var/containers/Bundle/Application/../evil.app",
+        bnorm, sizeof(bnorm)) == false);
+    assert(rw_fpdec_normalize_bundle_path(
+        "/private/var/containers/Bundle/Application",
+        "/Applications/AppStore.app",
+        bnorm, sizeof(bnorm)) == false);
+    assert(rw_fpdec_normalize_bundle_path(
+        "/private/var/containers/Bundle/Application",
+        "/private/var/containers/Bundle/Application/UUID-1/notapp",
+        bnorm, sizeof(bnorm)) == false);
+
     puts("FPDEC_UNIT_TESTS_OK");
     return 0;
 }

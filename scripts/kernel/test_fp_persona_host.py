@@ -461,6 +461,31 @@ int main(void)
 	assert(rw_fp_mi_should_ignore_sinf_error(NULL, "MIInstallerErrorDomain", 120L) == false);
 	assert(rw_fp_mi_should_ignore_sinf_error("installd", NULL, 120L) == false);
 
+	/* 1b4. FairPlay install-animation sync helpers (finalizeInstallationWithError: path & req formatting) */
+	char norm_app[256];
+	assert(rw_fp_mi_normalize_app_bundle_path(
+		"/private/var/containers/Bundle/Application/2E991A76-CBFF-4454-BC20-77E085D4DF62/TestFlight.app",
+		norm_app, sizeof(norm_app)) == true);
+	assert(strcmp(norm_app,
+		"/private/var/containers/Bundle/Application/2E991A76-CBFF-4454-BC20-77E085D4DF62/TestFlight.app") == 0);
+	assert(rw_fp_mi_normalize_app_bundle_path(
+		"/var/containers/Bundle/Application/A414904A-D5EC-4DEA-8FF0-F28591A2A14E/prod.app/",
+		norm_app, sizeof(norm_app)) == true);
+	assert(strcmp(norm_app,
+		"/private/var/containers/Bundle/Application/A414904A-D5EC-4DEA-8FF0-F28591A2A14E/prod.app") == 0);
+	assert(rw_fp_mi_normalize_app_bundle_path("/Applications/AppStore.app", norm_app, sizeof(norm_app)) == false);
+	assert(rw_fp_mi_normalize_app_bundle_path("/private/var/containers/Bundle/Application/../tmp/Evil.app", norm_app, sizeof(norm_app)) == false);
+	assert(rw_fp_mi_normalize_app_bundle_path("/private/var/containers/Bundle/Application/UUID/not_an_app", norm_app, sizeof(norm_app)) == false);
+	assert(rw_fp_mi_normalize_app_bundle_path(NULL, norm_app, sizeof(norm_app)) == false);
+
+	char tmp_req[128], final_req[128];
+	assert(rw_fp_mi_format_req_paths("/private/var/containers/Bundle/Application", 203, 7u,
+		tmp_req, sizeof(tmp_req), final_req, sizeof(final_req)) == true);
+	assert(strcmp(tmp_req, "/private/var/containers/Bundle/Application/.rw_fpdec_tmp_203_7") == 0);
+	assert(strcmp(final_req, "/private/var/containers/Bundle/Application/.rw_fpdec_req_203_7") == 0);
+	assert(rw_fp_mi_format_req_paths("relative", 203, 7u, tmp_req, sizeof(tmp_req), final_req, sizeof(final_req)) == false);
+	assert(rw_fp_mi_format_req_paths("/private/var/containers/Bundle/Application", 0, 7u, tmp_req, sizeof(tmp_req), final_req, sizeof(final_req)) == false);
+
 	/* 1c. kern.bootargs caenv=NAME=VALUE parser edge-case matrix */
 	struct mock_env_rec rec;
 	memset(&rec, 0, sizeof(rec));
