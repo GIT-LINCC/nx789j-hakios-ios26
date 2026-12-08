@@ -1052,11 +1052,22 @@ isp_reset_cross_sensor_color_state(struct isp *isp, const float dst_wb[3],
 	if (invalidate_lsc) {
 		isp->lsc.on = false;
 	}
-	/* Clear prior-sensor AE hold & AWB EMA drag so destination sensor locks cleanly on frame 0 */
+	/* Clear prior-sensor AE/AWB/digital-gain/EIS/flash residue so destination sensor starts clean on frame 0 */
+	isp->digital = 1.0f;
+	isp->asked_lines = 0u;
+	isp->asked_gain = 0u;
+	isp->asked_frame_lines = 0u;
 	isp->ae_wait = 0u;
 	isp->ae_settle = 0u;
 	isp->ae_steps = 0u;
 	isp->awb_frames = 0u;
+	isp->eis_dx = 0.0f;
+	isp->eis_dy = 0.0f;
+	isp->rs_skew_x = 0.0f;
+	isp->rs_skew_y = 0.0f;
+	isp->flash_on = false;
+	isp->flash_lit = false;
+	isp->led_sensitivity = 0.0f;
 	return true;
 }
 
@@ -3492,6 +3503,22 @@ isp_tnr_destroy(struct isp_tnr *t)
 	memset(t, 0, sizeof(*t));
 }
 
+size_t
+isp_tnr_resident_bytes(const struct isp_tnr *t)
+{
+	if (t == NULL || t->width < 4u || t->height < 4u) {
+		return 0u;
+	}
+	size_t y_sz = (size_t)t->width * (size_t)t->height;
+	size_t uv_sz = (size_t)t->width * (size_t)(t->height >> 1);
+	size_t total = 0u;
+	if (t->cur_y != NULL) total += y_sz;
+	if (t->cur_uv != NULL) total += uv_sz;
+	if (t->prev_y != NULL) total += y_sz;
+	if (t->prev_uv != NULL) total += uv_sz;
+	return total;
+}
+
 bool
 isp_tnr_prepare(struct isp_tnr *t, const struct isp *isp, const struct redwood_camera_frame *f,
     uint32_t width, uint32_t height)
@@ -3538,8 +3565,13 @@ isp_tnr_prepare(struct isp_tnr *t, const struct isp *isp, const struct redwood_c
 	float eff_gain = isp_eff_gain(isp, f);
 	float cur_ev = (float)(f->exposure_lines > 0 ? f->exposure_lines : 1u) * eff_gain;
 	float cur_zoom = (isp != NULL && isp->zoom >= 1.0f) ? isp->zoom : 1.0f;
-	if (t->valid) {
-		if (f->sensor != t->sensor || fabsf(cur_zoom - t->prev_zoom) > 0.02f ||
+	if (f->sensor != t->sensor) {
+		t->valid = false;
+		t->motion_boost_q8 = 0u;
+		t->af_moving = false;
+		t->sensor = f->sensor;
+	} else if (t->valid) {
+		if (fabsf(cur_zoom - t->prev_zoom) > 0.02f ||
 		    (t->prev_ev > 0.0f && (cur_ev > t->prev_ev * 1.6f || cur_ev < t->prev_ev * 0.625f))) {
 			t->valid = false;
 		}
@@ -8621,6 +8653,29 @@ isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camera_fra
 	if (max_shift_y < 0.0f) max_shift_y = 0.0f;
 	if (max_shift_x < 1.0f && max_shift_y < 1.0f) {
 		return false;
+	}
+
+	/* Wave 16: Flush angular HPF & visual fallback on cross-sensor switch (e.g. Rear +Z <-> Front -Z
+	 * or 115 deg UW <-> 69 deg Wide) so prior-lens shift/axis never glitches frame 0. */
+	if (ae->valid && ae->last_sensor != f->sensor) {
+		ae->angle_x = 0.0f;
+		ae->angle_y = 0.0f;
+		ae->hpf1_x = 0.0f;
+		ae->hpf1_y = 0.0f;
+		ae->hpf2_x = 0.0f;
+		ae->hpf2_y = 0.0f;
+		ae->prev_in_x = 0.0f;
+		ae->prev_in_y = 0.0f;
+		ae->prev_hpf1_x = 0.0f;
+		ae->prev_hpf1_y = 0.0f;
+		ae->gyro_active = false;
+		ae->last_sensor = f->sensor;
+		ae->last_frame_ns = frame_ns;
+		isp_eis_reset(&ae->visual_fallback);
+		return true;
+	}
+	if (!ae->valid) {
+		ae->last_sensor = f->sensor;
 	}
 
 	/* Dynamic readout duration from sensor line_ns * height when available, else OV50E40 16.37 ms */

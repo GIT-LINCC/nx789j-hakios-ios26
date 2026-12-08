@@ -210,6 +210,7 @@ struct isp_tnr {
 
 void isp_tnr_reset(struct isp_tnr *t);
 void isp_tnr_destroy(struct isp_tnr *t);
+size_t isp_tnr_resident_bytes(const struct isp_tnr *t);
 bool isp_tnr_prepare(struct isp_tnr *t, const struct isp *isp, const struct redwood_camera_frame *f,
     uint32_t width, uint32_t height);
 void isp_tnr_estimate_motion(struct isp_tnr *t, const struct isp *isp, const struct redwood_camera_frame *f,
@@ -325,6 +326,7 @@ struct isp_action_eis {
 	struct isp_eis  visual_fallback;    /* seamless fallback when SSC gyro absent */
 	bool            gyro_active;
 	bool            valid;
+	uint32_t        last_sensor;        /* Wave 16: flush HPF/visual state on cross-sensor switch */
 };
 
 void isp_action_eis_reset(struct isp_action_eis *ae, float fov_deg, float readout_sec);

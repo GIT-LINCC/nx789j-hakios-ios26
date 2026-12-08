@@ -302,6 +302,51 @@ bool cam_convert_wb_cross_sensor_otp(uint32_t src_sensor, uint32_t dst_sensor, f
 bool cam_blend_ccm_smooth(const float src_ccm[9], const float dst_ccm[9],
     float alpha, float out_ccm[9]);
 
+/*
+ * Wave 16: Verbatim 4-Sensor Stock Chromatix V5.0.7.3 cc14_ipe_v2 broadband CCM lookup
+ * (A 2856K / D50 5000K / D65 6500K extracted verbatim from com.zte.tuned.zte_*_aston.bin),
+ * linear sRGB pipeline evaluator, and exact CIEDE2000 (Sharma 2005) color difference metric.
+ */
+bool  cam_sensor_stock_ccm_at_cct(uint32_t sensor, float cct, float out_ccm[9]);
+bool  cam_sensor_eval_linear_srgb(const float raw_rgb[3], const float wb[3],
+    const float ccm[9], float out_srgb[3]);
+float cam_color_delta_e00_srgb(const float rgb_a[3], const float rgb_b[3]);
+
+/*
+ * Wave 16: Per-sensor exposure-delay register pipeline tracker enforcing Stock sensormodule
+ * group-launch latency (OV50E40/2x-ISZ/OV50D40/OV16A1Q = N+2, OV02F10 Macro = N+1) with atomic
+ * flush on sensor switch and strict monotonic epoch rejection of stale echoes.
+ */
+#define CAM_EXP_PIPE_MAX_DELAY 4u
+
+struct cam_exp_cmd_slot {
+	bool     valid;
+	uint64_t apply_frame;
+	uint64_t exp_ns;
+	float    gain_x;
+};
+
+struct cam_exp_delay_pipe {
+	uint32_t                sensor;
+	uint32_t                delay_frames; /* 2 for OV50E40/OV50D40/OV16A1Q, 1 for OV02F10 */
+	uint64_t                epoch;
+	uint64_t                frame_idx;
+	uint64_t                active_exp_ns;
+	float                   active_gain_x;
+	struct cam_exp_cmd_slot slots[CAM_EXP_PIPE_MAX_DELAY];
+	uint32_t                pending_count;
+	uint32_t                flushed_on_switch;
+	uint32_t                applied_count;
+	uint32_t                stale_echo_rejected;
+};
+
+void cam_exp_pipe_reset(struct cam_exp_delay_pipe *p, uint32_t sensor, uint64_t epoch,
+    uint64_t init_exp_ns, float init_gain_x);
+bool cam_exp_pipe_enqueue(struct cam_exp_delay_pipe *p, uint64_t epoch,
+    uint64_t exp_ns, float gain_x);
+bool cam_exp_pipe_on_frame(struct cam_exp_delay_pipe *p, uint64_t epoch, uint32_t sensor,
+    uint64_t *expected_exp_ns_out, float *expected_gain_x_out, bool *in_flight_out);
+
 struct cam_warm_handoff_ex_in {
 	struct cam_warm_handoff_in base;
 	bool                       src_isz; /* true if source stream is OV50E40 2x ISZ */
@@ -350,6 +395,8 @@ struct cam_multicam_sync {
 	uint32_t                  ccm_ramp_total;
 	float                     ccm_ramp_src[9];
 	float                     ccm_ramp_dst[9];
+	/* Wave 16: Per-sensor N+2 / N+1 exposure-delay pipeline synced with switch_epoch */
+	struct cam_exp_delay_pipe exp_pipe;
 	/* Diagnostics */
 	uint32_t                  switch_count;
 	uint32_t                  stale_meta_rejected;

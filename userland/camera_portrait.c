@@ -50,6 +50,8 @@ static _Atomic uint64_t g_mem_alloc_calls    = 0u;
 static _Atomic uint64_t g_mem_free_calls     = 0u;
 static _Atomic uint32_t g_mem_active_renders = 0u;
 static _Atomic uint32_t g_mem_oom_fallbacks  = 0u;
+static _Atomic uint32_t g_portrait_active_sensor = 0xFFFFFFFFu;
+static _Atomic uint32_t g_portrait_sensor_switches = 0u;
 
 static void *
 portrait_alloc_bytes(size_t bytes)
@@ -853,6 +855,34 @@ camera_portrait_release_resources(void)
 	g_vision.consec_errors = 0u;
 #endif
 	pthread_mutex_unlock(&g_portrait_lock);
+}
+
+void
+camera_portrait_on_sensor_switch(uint32_t new_sensor)
+{
+	uint32_t prev = atomic_exchange_explicit(&g_portrait_active_sensor, new_sensor,
+	    memory_order_relaxed);
+	if (prev != new_sensor) {
+		atomic_fetch_add_explicit(&g_portrait_sensor_switches, 1u, memory_order_relaxed);
+	}
+	pthread_mutex_lock(&g_portrait_lock);
+#ifdef __APPLE__
+	portrait_free_bytes(g_vision.prev_mask, (size_t)g_vision.prev_w * g_vision.prev_h);
+	g_vision.prev_mask = NULL;
+	g_vision.prev_w = 0u;
+	g_vision.prev_h = 0u;
+	g_vision.prev_frame_w = 0u;
+	g_vision.prev_frame_h = 0u;
+	g_vision.last_run_us = 0ULL;
+	g_vision.consec_errors = 0u;
+#endif
+	pthread_mutex_unlock(&g_portrait_lock);
+}
+
+uint32_t
+camera_portrait_get_sensor_switch_count(void)
+{
+	return atomic_load_explicit(&g_portrait_sensor_switches, memory_order_relaxed);
 }
 
 /* ---- Tier 2: Pure-C Focus-Anchored Geodesic Color/Luma Foreground Segmenter ----------------------- */

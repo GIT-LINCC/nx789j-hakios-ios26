@@ -133,6 +133,11 @@ void camera_portrait_refine_guided_matte_ycbcr(const uint8_t *guide_y, const uin
 /* Releases cached Vision VNSession resources & temporal preview mask buffers. */
 void camera_portrait_release_resources(void);
 
+/* Wave 16: Flush stale temporal preview mask & circuit-breaker state on cross-sensor switch
+ * (e.g. 0.5x UW <-> 1x Wide <-> 2x ISZ <-> Front UDC sharing identical preview dimensions). */
+void camera_portrait_on_sensor_switch(uint32_t new_sensor);
+uint32_t camera_portrait_get_sensor_switch_count(void);
+
 /* Configure bounded worker thread count (0 = auto up to 4 join-before-return threads; 1..4 = explicit). */
 void camera_portrait_set_threads(uint32_t max_threads);
 uint32_t camera_portrait_get_threads(void);
