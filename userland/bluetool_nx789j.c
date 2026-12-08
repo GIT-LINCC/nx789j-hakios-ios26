@@ -390,6 +390,29 @@ ensure_bt_scan_debug_prefs(void)
 	    cf_ok ? "ok" : "fallback-disk");
 }
 
+/*
+ * Wave-20 fast read-only plist integrity check on BT toggle ON / reset:
+ * Zero disk writes and zero fork/cfprefsd cost when the nested-dict schema is intact;
+ * self-heals automatically if iOS restored or truncated MobileBluetooth.debug.plist.
+ */
+static void
+ensure_bt_scan_debug_prefs_if_needed(void)
+{
+	char cur[2048];
+	int rfd = open(kMobileBtDebugPlistPath, O_RDONLY);
+	if (rfd >= 0) {
+		ssize_t got = read(rfd, cur, sizeof(cur) - 1u);
+		close(rfd);
+		if (got > 0) {
+			cur[got] = '\0';
+			if (!bluetool_plist_needs_upgrade(cur)) {
+				return;
+			}
+		}
+	}
+	ensure_bt_scan_debug_prefs();
+}
+
 static bool
 read_bt_stats(char *buf, size_t cap)
 {
@@ -412,12 +435,18 @@ enum bt_wait_action {
 	BT_ACT_TRIGGER_UP = 3,  /* state=off/error with s3(en=1): safe post-boot ctl=1 recovery */
 };
 
+static bool
+bluetool_script_is_power_down(const char *script)
+{
+	return script != NULL &&
+	    (strstr(script, "sleep") != NULL || strstr(script, "off") != NULL ||
+	     strstr(script, "shutdown") != NULL || strstr(script, "powerdown") != NULL);
+}
+
 static enum bt_wait_action
 bluetool_decide_action(const char *script, const char *stats)
 {
-	if (script != NULL &&
-	    (strstr(script, "sleep") != NULL || strstr(script, "off") != NULL ||
-	     strstr(script, "shutdown") != NULL || strstr(script, "powerdown") != NULL)) {
+	if (bluetool_script_is_power_down(script)) {
 		return BT_ACT_READY;
 	}
 	if (stats == NULL || stats[0] == '\0') {
@@ -621,7 +650,12 @@ bluetool_bt_audio_route_step(struct bt_route_fsm *fsm, const struct bt_audio_lin
 		}
 		return;
 	}
-	if (want == BT_AUDIO_ROUTE_BT_A2DP && fsm->active_bt_route == 0u) {
+	if (want == BT_AUDIO_ROUTE_BT_A2DP &&
+	    (fsm->active_bt_route == 0u ||
+	     (fsm->active_bt_route == BT_AUDIO_ROUTE_BT_A2DP && cur_sys_route != BT_AUDIO_ROUTE_BT_A2DP))) {
+		if (cur_sys_route == BT_AUDIO_ROUTE_SPEAKER || cur_sys_route == BT_AUDIO_ROUTE_RECEIVER) {
+			fsm->saved_local_route = cur_sys_route;
+		}
 		fsm->exit_debounce = 0u;
 		fsm->pending_route = want;
 		fsm->active_bt_route = BT_AUDIO_ROUTE_BT_A2DP;
@@ -686,6 +720,20 @@ bluetool_bt_audio_route_step(struct bt_route_fsm *fsm, const struct bt_audio_lin
 	fsm->pending_route = want;
 }
 
+/* ---- Pure Wave-20 bluetool fast-reconnect recovery helpers (host-testable, FP_ARITH=0) ---- */
+static inline bool
+bluetool_ctl_trigger_accepted(int sysctl_rc, bool is_ebusy)
+{
+	return sysctl_rc == 0 || (sysctl_rc != 0 && is_ebusy);
+}
+
+static inline uint32_t
+bluetool_ready_wait_step_us(uint32_t poll_idx, bool triggered)
+{
+	/* First 10 polls after recovery trigger sample at 100 ms (vs 250 ms) for faster BT toggle ON. */
+	return (triggered && poll_idx < 10u) ? 100000u : 250000u;
+}
+
 static bool
 ensure_kernel_bt_ready(const char *script, char *diag_out, size_t diag_cap)
 {
@@ -694,9 +742,7 @@ ensure_kernel_bt_ready(const char *script, char *diag_out, size_t diag_cap)
 	if (diag_out != NULL && diag_cap > 0) {
 		diag_out[0] = '\0';
 	}
-	if (script != NULL &&
-	    (strstr(script, "sleep") != NULL || strstr(script, "off") != NULL ||
-	     strstr(script, "shutdown") != NULL || strstr(script, "powerdown") != NULL)) {
+	if (bluetool_script_is_power_down(script)) {
 		return true;
 	}
 
@@ -720,24 +766,29 @@ ensure_kernel_bt_ready(const char *script, char *diag_out, size_t diag_cap)
 
 	bool triggered = false;
 	unsigned idle_polls = 0;
+	uint32_t waited_ms = 0u;
 	if (act == BT_ACT_TRIGGER_UP) {
 		int mode = 1;
+		errno = 0;
 		int rc = sysctlbyname("hw.nx789j_bt_ctl", NULL, NULL, &mode, sizeof(mode));
-		triggered = (rc == 0);
-		fprintf(stderr, "bluetool: recovery trigger hw.nx789j_bt_ctl=1 (rc=%d, errno=%d)\n",
-		    rc, rc == 0 ? 0 : errno);
+		int saved_err = (rc == 0) ? 0 : errno;
+		triggered = bluetool_ctl_trigger_accepted(rc, saved_err == EBUSY);
+		fprintf(stderr, "bluetool: recovery trigger hw.nx789j_bt_ctl=1 (rc=%d, errno=%d, accepted=%u)\n",
+		    rc, saved_err, triggered ? 1u : 0u);
 	} else {
 		fprintf(stderr, "bluetool: waiting for nx789j-bt-auto post-Wi-Fi bring-up (<=45 s)\n");
 	}
 
 	/*
-	 * Bounded wait <= 45 s (180 * 250 ms, aligned with bt_dev_open / bt_kctl_connect
+	 * Bounded wait <= 45 s (180 * 250 ms budget, aligned with bt_dev_open / bt_kctl_connect
 	 * and bt_auto_bringup_thread 35 s Wi-Fi settle + firmware stream).
-	 * If state remains idle for > 38 s (e.g. Wi-Fi absent or auto hook delayed), issue
-	 * one fallback hw.nx789j_bt_ctl=1 trigger while strictly respecting s3(en=0).
+	 * If state remains idle for > 38 s (152 * 250 ms, e.g. Wi-Fi absent or auto hook delayed),
+	 * issue one fallback hw.nx789j_bt_ctl=1 trigger while strictly respecting s3(en=0).
 	 */
-	for (unsigned i = 0; i < 180u && !g_stopping; i++) {
-		usleep(250000);
+	for (unsigned i = 0; i < 180u && waited_ms < 45000u && !g_stopping; i++) {
+		uint32_t step_us = bluetool_ready_wait_step_us(i, triggered);
+		usleep(step_us);
+		waited_ms += step_us / 1000u;
 		if (!read_bt_stats(stats, sizeof(stats))) {
 			break;
 		}
@@ -748,7 +799,7 @@ ensure_kernel_bt_ready(const char *script, char *diag_out, size_t diag_cap)
 			return false;
 		}
 		if (strstr(stats, "state=ready") != NULL) {
-			fprintf(stderr, "bluetool: kernel QCC2072 ready after %u ms\n", (i + 1u) * 250u);
+			fprintf(stderr, "bluetool: kernel QCC2072 ready after %u ms\n", waited_ms);
 			return true;
 		}
 		if (strstr(stats, "state=idle") != NULL) {
@@ -756,14 +807,15 @@ ensure_kernel_bt_ready(const char *script, char *diag_out, size_t diag_cap)
 			/* Fallback trigger only after 38 s (152 * 250 ms) so Wi-Fi stage 6 always goes first */
 			if (!triggered && idle_polls == 152u) {
 				int mode = 1;
+				errno = 0;
 				int rc = sysctlbyname("hw.nx789j_bt_ctl", NULL, NULL, &mode, sizeof(mode));
-				triggered = (rc == 0);
+				triggered = bluetool_ctl_trigger_accepted(rc, rc != 0 && errno == EBUSY);
 				fprintf(stderr, "bluetool: idle fallback trigger hw.nx789j_bt_ctl=1 (rc=%d)\n", rc);
 			}
 		} else {
 			idle_polls = 0;
 		}
-		if ((!triggered || i >= 4u) &&
+		if ((!triggered || waited_ms >= 1000u) &&
 		    (strstr(stats, "state=error") != NULL || strstr(stats, "state=off") != NULL)) {
 			fprintf(stderr, "bluetool: kernel QCC2072 stopped waiting (%s)\n", stats);
 			if (diag_out != NULL && diag_cap > 0) {
@@ -779,6 +831,8 @@ ensure_kernel_bt_ready(const char *script, char *diag_out, size_t diag_cap)
 	return false;
 }
 
+static void bt_route_notify_xpc_event(bool power_down);
+
 static void
 answer_message(xpc_object_t message)
 {
@@ -789,30 +843,37 @@ answer_message(xpc_object_t message)
 	xpc_object_t reply = xpc_dictionary_create_reply(message);
 	xpc_connection_t peer = xpc_dictionary_get_remote_connection(message);
 	char diag[128];
+	bool power_down = bluetool_script_is_power_down(script);
 
+	if (!power_down) {
+		ensure_bt_scan_debug_prefs_if_needed();
+	}
 	bool ready = ensure_kernel_bt_ready(script, diag, sizeof(diag));
 	int64_t rc = ready ? 0 : -1;
 	fprintf(stderr, "bluetool: %s script=%s ready=%u -> result=%lld manufacturer=15 (%s)\n",
 	    id != NULL ? id : "(none)", script != NULL ? script : "(none)",
 	    ready ? 1u : 0u, (long long)rc, diag[0] ? diag : "ok");
 
-	if (reply == NULL || peer == NULL) {
-		if (reply != NULL) {
-			xpc_release(reply);
-		}
-		return;
+	if (reply != NULL && peer != NULL) {
+		xpc_dictionary_set_int64(reply, "result", rc);
+		xpc_dictionary_set_int64(reply, "manufacturer", 15); /* Broadcom SIG ID expected by iOS bluetoothd */
+		xpc_dictionary_set_string(reply, "firmware", "Qualcomm QCC2072 ganges, managed by redwood_bt");
+		xpc_dictionary_set_string(reply, "output", diag);
+		xpc_connection_send_message(peer, reply);
+		xpc_release(reply);
+	} else if (reply != NULL) {
+		xpc_release(reply);
 	}
-	xpc_dictionary_set_int64(reply, "result", rc);
-	xpc_dictionary_set_int64(reply, "manufacturer", 15); /* Broadcom SIG ID expected by iOS bluetoothd */
-	xpc_dictionary_set_string(reply, "firmware", "Qualcomm QCC2072 ganges, managed by redwood_bt");
-	xpc_dictionary_set_string(reply, "output", diag);
-	xpc_connection_send_message(peer, reply);
-	xpc_release(reply);
+	if (ready) {
+		bt_route_notify_xpc_event(power_down);
+	}
 }
 
 static struct bt_route_fsm g_bt_route_fsm;
+static dispatch_queue_t g_route_q;
 static dispatch_source_t g_route_timer;
 static uint32_t g_route_timer_ms = 250u;
+static uint32_t g_route_reconn_boost = 0u;
 
 /* ---- Pure v26 bluetool adaptive route-poll cadence (host-testable, FP_ARITH=0) ---- */
 #define BT_ROUTE_POLL_ACTIVE_MS     250u
@@ -840,6 +901,21 @@ bluetool_route_poll_leeway_ms(uint32_t interval_ms)
 	return (interval_ms >= BT_ROUTE_POLL_IDLE_MS) ? BT_ROUTE_LEEWAY_IDLE_MS : BT_ROUTE_LEEWAY_ACTIVE_MS;
 }
 /* ---- End pure v26 bluetool adaptive route-poll cadence ---- */
+
+/* Wave-20 fast-reconnect boost window (layered atop v26 without altering v26 invariants):
+ * Keeps route polling at 250 ms for up to 4 s (16 ticks) after BT toggle ON / stack reset
+ * so reconnecting headphones switch audio in <= 250 ms instead of waiting for a 2000 ms idle timer. */
+#define BT_ROUTE_RECONN_BOOST_TICKS 16u
+
+static inline uint32_t
+bluetool_route_poll_interval_ms_w20(const struct bt_audio_link_state *lnk,
+    const struct bt_route_fsm *fsm, uint32_t cur_route, uint32_t reconn_boost_ticks)
+{
+	if (reconn_boost_ticks > 0u) {
+		return BT_ROUTE_POLL_ACTIVE_MS;
+	}
+	return bluetool_route_poll_interval_ms(lnk, fsm, cur_route);
+}
 
 static void
 write_bt_audio_state_file(uint32_t route, const struct bt_audio_link_state *lnk)
@@ -914,8 +990,12 @@ bt_audio_route_poll_tick(void)
 			bluetool_bt_audio_route_commit(&g_bt_route_fsm, &prev_fsm, rc);
 		}
 	}
+	if (g_route_reconn_boost > 0u) {
+		g_route_reconn_boost--;
+	}
 	if (g_route_timer != NULL) {
-		uint32_t want_ms = bluetool_route_poll_interval_ms(&lnk, &g_bt_route_fsm, cur_route);
+		uint32_t want_ms = bluetool_route_poll_interval_ms_w20(&lnk, &g_bt_route_fsm,
+		    cur_route, g_route_reconn_boost);
 		if (want_ms != g_route_timer_ms) {
 			uint32_t lw_ms = bluetool_route_poll_leeway_ms(want_ms);
 			g_route_timer_ms = want_ms;
@@ -924,6 +1004,32 @@ bt_audio_route_poll_tick(void)
 			    (uint64_t)want_ms * 1000000ULL, (uint64_t)lw_ms * 1000000ULL);
 		}
 	}
+}
+
+static void
+bt_route_notify_xpc_event(bool power_down)
+{
+	if (g_route_q == NULL || g_stopping) {
+		return;
+	}
+	dispatch_async(g_route_q, ^{
+		if (g_stopping) {
+			return;
+		}
+		if (power_down) {
+			g_route_reconn_boost = 0u;
+		} else {
+			g_route_reconn_boost = BT_ROUTE_RECONN_BOOST_TICKS;
+			if (g_route_timer != NULL && g_route_timer_ms != BT_ROUTE_POLL_ACTIVE_MS) {
+				g_route_timer_ms = BT_ROUTE_POLL_ACTIVE_MS;
+				dispatch_source_set_timer(g_route_timer,
+				    dispatch_time(DISPATCH_TIME_NOW, (int64_t)BT_ROUTE_POLL_ACTIVE_MS * 1000000LL),
+				    (uint64_t)BT_ROUTE_POLL_ACTIVE_MS * 1000000ULL,
+				    (uint64_t)BT_ROUTE_LEEWAY_ACTIVE_MS * 1000000ULL);
+			}
+		}
+		bt_audio_route_poll_tick();
+	});
 }
 
 int
@@ -960,6 +1066,7 @@ main(void)
 	xpc_connection_resume(listener);
 
 	dispatch_queue_t route_q = dispatch_queue_create("com.redwood.bluetool.route", DISPATCH_QUEUE_SERIAL);
+	g_route_q = route_q;
 	if (route_q != NULL) {
 		dispatch_source_t route_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, route_q);
 		if (route_timer != NULL) {

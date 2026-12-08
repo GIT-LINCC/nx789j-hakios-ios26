@@ -35,7 +35,10 @@ static kern_channel_ring_t btsk_txring, btsk_rxring;
 static uint64_t btsk_bufsz;
 static volatile int btsk_up;
 static volatile uint32_t btsk_kick_inflight;
+static volatile uint32_t btsk_kick_missed;
 static volatile uint64_t btsk_conn_gen;
+static volatile uint32_t btsk_rx_alloc_fail;
+static volatile uint32_t btsk_rx_attach_fail;
 static uint32_t btsk_said;
 
 #define SAY(...) do { if (btsk_said++ < 12) printf("btsk: " __VA_ARGS__); } while (0)
@@ -98,6 +101,7 @@ btsk_pre_connect(kern_nexus_provider_t nxprov __unused, proc_t p __unused, kern_
 
 	if (error == 0) {
 		uint64_t gen = __atomic_add_fetch(&btsk_conn_gen, 1u, __ATOMIC_ACQ_REL);
+		__atomic_store_n(&btsk_kick_missed, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&btsk_rx_pp, rx_pp, __ATOMIC_RELEASE);
 		*ch_ctx = (void *)(uintptr_t)gen;
 	} else {
@@ -111,6 +115,10 @@ static errno_t
 btsk_connected(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused, kern_channel_t channel __unused)
 {
 	__atomic_store_n(&btsk_up, 1, __ATOMIC_SEQ_CST);
+	/* Wave-20: replay any RX kick that arrived during pre_connect -> connected reconnect window */
+	if (__atomic_exchange_n(&btsk_kick_missed, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		hakios_btsk_kick();
+	}
 	SAY("the channel is connected: the H4 stream runs through it\n");
 	return 0;
 }
@@ -232,6 +240,7 @@ btsk_sync_rx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 		uint32_t n;
 
 		if (kern_pbufpool_alloc_nosleep(rx_pp, 1, &ph) != 0 || ph == 0) {
+			__atomic_add_fetch(&btsk_rx_alloc_fail, 1u, __ATOMIC_RELAXED);
 			break;
 		}
 		buf = kern_packet_get_next_buflet(ph, NULL);
@@ -249,6 +258,7 @@ btsk_sync_rx(kern_nexus_provider_t nxprov __unused, kern_nexus_t nexus __unused,
 		(void)kern_buflet_set_data_length(buf, (uint16_t)n);
 		(void)kern_packet_finalize(ph);
 		if (kern_channel_slot_attach_packet(ring, rs, ph) != 0) {
+			__atomic_add_fetch(&btsk_rx_attach_fail, 1u, __ATOMIC_RELAXED);
 			kern_pbufpool_free(rx_pp, ph);
 			break;
 		}
@@ -265,7 +275,11 @@ void
 hakios_btsk_kick(void)
 {
 	if (!__atomic_load_n(&btsk_up, __ATOMIC_ACQUIRE)) {
-		return;
+		__atomic_store_n(&btsk_kick_missed, 1u, __ATOMIC_SEQ_CST);
+		if (!__atomic_load_n(&btsk_up, __ATOMIC_SEQ_CST)) {
+			return;
+		}
+		__atomic_store_n(&btsk_kick_missed, 0u, __ATOMIC_RELEASE);
 	}
 	__atomic_add_fetch(&btsk_kick_inflight, 1u, __ATOMIC_SEQ_CST);
 	if (__atomic_load_n(&btsk_up, __ATOMIC_SEQ_CST)) {

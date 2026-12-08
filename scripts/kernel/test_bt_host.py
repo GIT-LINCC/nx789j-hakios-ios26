@@ -358,7 +358,34 @@ def test_static_redlines():
     assert "bt_h4_ring_reset();" in dev_close_fn
     assert "all_links_gone" in bt_tool_code
 
-    print("[PASS] Static redline, s7i protection, SPMI-lock, 7-dict debug plist & Phase B1/B2/Wave-15/16 checks (19/19 PASS)")
+    # 20. Wave-20 LE scan power/ADV dedup + H4 ring frame alignment + Skywalk lost-wakeup
+    #     guard + BlueTool fast-reconnect invariants (0 new boot-args, FP_ARITH=0).
+    for tok in (
+        "redwood_bt_rx_adv_admit(",
+        "redwood_bt_h4_ring_push(",
+        "redwood_bt_h4_ring_take_aligned(",
+        "bt_pump_sleep_us_w20(",
+        "s3_inq_active",
+        "s3_adv_filtered",
+        "s3_h4_ring_hwm",
+    ):
+        assert tok in code_only, f"Wave-20 missing {tok} in redwood_bt.c"
+    assert "btsk_kick_missed" in btsk_code
+    for tok in (
+        "ensure_bt_scan_debug_prefs_if_needed(",
+        "bluetool_ctl_trigger_accepted(",
+        "bluetool_ready_wait_step_us(",
+        "bluetool_route_poll_interval_ms_w20(",
+        "bt_route_notify_xpc_event(",
+    ):
+        assert tok in bt_tool_code, f"Wave-20 missing {tok} in bluetool_nx789j.c"
+    w20_pure_bt = strip_c_comments(
+        BT_C[BT_C.index("#define REDWOOD_BT_ADV_CACHE_SLOTS"):BT_C.index("static bool\nredwood_bt_inspect_acl_audio(")]
+        + "\n" + extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w20(")
+    )
+    assert not re.search(r"\b(float|double)\b", w20_pure_bt), "FP type found in Wave-20 BT kernel helpers"
+
+    print("[PASS] Static redline, s7i protection, SPMI-lock, 7-dict debug plist & Phase B1/B2/Wave-15/16/20 checks (20/20 PASS)")
 
 
 def test_suite_protocol_and_policy():
@@ -389,6 +416,11 @@ def test_suite_protocol_and_policy():
         BT_C[BT_C.index("struct redwood_bt_h4_cmd_reasm {"):BT_C.index("static bool\nredwood_bt_h4_tx_step_ex(")],
         extract_func(BT_C, "static bool\nredwood_bt_h4_tx_step_ex("),
         extract_func(BT_C, "static inline uint32_t\nredwood_bt_se14_s_irq_plan("),
+        BT_C[BT_C.index("#define REDWOOD_BT_ADV_CACHE_SLOTS"):BT_C.index("static bool\nredwood_bt_rx_adv_admit(")],
+        extract_func(BT_C, "static bool\nredwood_bt_rx_adv_admit("),
+        extract_func(BT_C, "static inline void\nredwood_bt_h4_ring_push("),
+        extract_func(BT_C, "static uint32_t\nredwood_bt_h4_ring_peek_frame_len("),
+        extract_func(BT_C, "static uint32_t\nredwood_bt_h4_ring_take_aligned("),
         extract_func(BT_C, "static bool\nredwood_bt_inspect_acl_audio("),
         extract_func(BT_C, "static uint8_t\nredwood_bt_compute_hfp_codec("),
         extract_func(BT_C, "static uint8_t\nredwood_bt_compute_route_hint("),
@@ -408,8 +440,10 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static inline uint32_t\nbt_pump_voice_cap_us("),
         extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w14("),
         extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w18("),
+        extract_func(BT_C, "static inline uint32_t\nbt_pump_sleep_us_w20("),
         extract_func(BLUETOOL_C, "static bool\nbluetool_plist_needs_upgrade("),
         BLUETOOL_C[BLUETOOL_C.index("enum bt_wait_action {"):BLUETOOL_C.index("static bool\nensure_kernel_bt_ready(")],
+        BLUETOOL_C[BLUETOOL_C.index("#define BT_ROUTE_POLL_ACTIVE_MS"):BLUETOOL_C.index("static void\nwrite_bt_audio_state_file(")],
         extract_func(BLUETOOL_C, "static void\nbluetool_bt_audio_route_commit("),
     ]
 
@@ -1614,6 +1648,153 @@ int main(void) {
         bluetool_bt_audio_route_step(&w19_fsm, &w16_zero_links, BT_AUDIO_ROUTE_RECEIVER, &w16_ap, &w16_tgt);
         assert(!w16_ap && w19_fsm.active_bt_route == 0u && w19_fsm.saved_local_route == BT_AUDIO_ROUTE_RECEIVER);
         printf("[PASS] Wave-19 BlueTool cross-component dangling-BT adoption & VoLTE RECEIVER anti-clobber verified\n");
+
+        /* 18a. Wave-20 LE ADV admission & dark/audio duplicate suppression + ring headroom guard */
+        struct redwood_bt_adv_cache advc;
+        memset(&advc, 0, sizeof(advc));
+        uint8_t adv_a[18] = {
+            0x04, 0x3e, 0x0f, 0x02, 0x01, 0x00, 0x01,
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x03, 0x02, 0x01, 0x06, (uint8_t)(int8_t)-60
+        };
+        uint8_t adv_a_rssi[18];
+        memcpy(adv_a_rssi, adv_a, sizeof(adv_a));
+        adv_a_rssi[17] = (uint8_t)(int8_t)-62; /* +/-2 dBm RSSI jitter only -> same AD payload */
+        uint8_t adv_a_chg[18];
+        memcpy(adv_a_chg, adv_a, sizeof(adv_a));
+        adv_a_chg[16] = 0x1au; /* AD payload changed (e.g. case-open status) -> MUST pass immediately */
+        uint8_t ext_adv[33];
+        memset(ext_adv, 0, sizeof(ext_adv));
+        ext_adv[0] = 0x04; ext_adv[1] = 0x3e; ext_adv[2] = 30u; ext_adv[3] = 0x0d; ext_adv[4] = 0x01;
+        ext_adv[5] = 0x13; ext_adv[7] = 0x01; ext_adv[8] = 0xaa; ext_adv[28] = 4u;
+        ext_adv[29] = 0x03; ext_adv[30] = 0x19; ext_adv[31] = 0x80; ext_adv[32] = 0x01;
+        uint8_t non_adv_cc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00 };
+        uint8_t non_adv_le_conn[22] = { 0x04, 0x3e, 19u, 0x01, 0x00, 0x25, 0x00 };
+        uint8_t sco_f[64] = { 0x03, 0x01, 0x00, 60u };
+
+        /* Bright non-audio discovery: 100% pass-through (0 dedup) */
+        for (int k = 0; k < 5; k++) {
+            assert(redwood_bt_rx_adv_admit(&advc, adv_a, sizeof(adv_a), 0u, 32768u, false, false, false,
+                1000ULL + (uint64_t)k * 10ULL, 1500ULL, 500ULL));
+        }
+        assert(advc.throttled_dedup == 0u && advc.throttled_ring == 0u);
+
+        /* Dark screen: 1st passes, RSSI-only dup within 1500 ms suppressed, AD change passes, >1500 ms passes */
+        assert(redwood_bt_rx_adv_admit(&advc, adv_a, sizeof(adv_a), 0u, 32768u, true, false, false, 10000ULL, 1500ULL, 500ULL));
+        assert(!redwood_bt_rx_adv_admit(&advc, adv_a_rssi, sizeof(adv_a_rssi), 0u, 32768u, true, false, false, 10200ULL, 1500ULL, 500ULL));
+        assert(advc.throttled_dedup == 1u);
+        assert(redwood_bt_rx_adv_admit(&advc, adv_a_chg, sizeof(adv_a_chg), 0u, 32768u, true, false, false, 10300ULL, 1500ULL, 500ULL));
+        assert(!redwood_bt_rx_adv_admit(&advc, adv_a_chg, sizeof(adv_a_chg), 0u, 32768u, true, false, false, 11000ULL, 1500ULL, 500ULL));
+        assert(redwood_bt_rx_adv_admit(&advc, adv_a_chg, sizeof(adv_a_chg), 0u, 32768u, true, false, false, 11800ULL, 1500ULL, 500ULL));
+        /* Ext ADV (0x0d) dedup + cache clear on fresh scan */
+        assert(redwood_bt_rx_adv_admit(&advc, ext_adv, sizeof(ext_adv), 0u, 32768u, true, false, false, 12000ULL, 1500ULL, 500ULL));
+        assert(!redwood_bt_rx_adv_admit(&advc, ext_adv, sizeof(ext_adv), 0u, 32768u, true, false, false, 12500ULL, 1500ULL, 500ULL));
+        redwood_bt_adv_cache_clear_entries(&advc);
+        assert(redwood_bt_rx_adv_admit(&advc, ext_adv, sizeof(ext_adv), 0u, 32768u, true, false, false, 12510ULL, 1500ULL, 500ULL));
+
+        /* Bright active audio (500 ms dedup window) */
+        assert(redwood_bt_rx_adv_admit(&advc, adv_a, sizeof(adv_a), 0u, 32768u, false, true, false, 20000ULL, 1500ULL, 500ULL));
+        assert(!redwood_bt_rx_adv_admit(&advc, adv_a_rssi, sizeof(adv_a_rssi), 0u, 32768u, false, true, false, 20400ULL, 1500ULL, 500ULL));
+        assert(redwood_bt_rx_adv_admit(&advc, adv_a_rssi, sizeof(adv_a_rssi), 0u, 32768u, false, true, false, 20500ULL, 1500ULL, 500ULL));
+
+        /* Ring headroom guard (free < flen + 8192) & voice ring guard (used >= 4096): ADV throttled, control/SCO NEVER dropped */
+        assert(!redwood_bt_rx_adv_admit(&advc, adv_a, sizeof(adv_a), 25000u, 32768u, false, false, false, 30000ULL, 1500ULL, 500ULL));
+        assert(!redwood_bt_rx_adv_admit(&advc, adv_a, sizeof(adv_a), 4096u, 32768u, false, true, true, 30010ULL, 1500ULL, 500ULL));
+        assert(redwood_bt_rx_adv_admit(&advc, non_adv_cc, sizeof(non_adv_cc), 32000u, 32768u, true, true, true, 30020ULL, 1500ULL, 500ULL));
+        assert(redwood_bt_rx_adv_admit(&advc, non_adv_le_conn, sizeof(non_adv_le_conn), 32000u, 32768u, true, true, true, 30020ULL, 1500ULL, 500ULL));
+        assert(redwood_bt_rx_adv_admit(&advc, sco_f, sizeof(sco_f), 32000u, 32768u, true, true, true, 30020ULL, 1500ULL, 500ULL));
+        assert(advc.throttled_ring == 2u);
+
+        /* 16-slot eviction wrap-around safety (24 distinct peers) + multi-report fail-open */
+        for (uint8_t p = 0; p < 24u; p++) {
+            uint8_t peer_adv[18];
+            memcpy(peer_adv, adv_a, sizeof(adv_a));
+            peer_adv[7] = p;
+            assert(redwood_bt_rx_adv_admit(&advc, peer_adv, sizeof(peer_adv), 0u, 32768u, true, false, false, 40000ULL + p, 1500ULL, 500ULL));
+        }
+        uint8_t multi_adv[18];
+        memcpy(multi_adv, adv_a, sizeof(adv_a));
+        multi_adv[4] = 2u; /* num_reports == 2 -> fail-open */
+        assert(redwood_bt_rx_adv_admit(&advc, multi_adv, sizeof(multi_adv), 0u, 32768u, true, false, false, 40100ULL, 1500ULL, 500ULL));
+
+        /* 18b. Wave-20 H4 ring frame-aligned consumer across wrap-around + small-reader in_frame_rem + 5000-step fuzz */
+        {
+            static uint8_t rbuf[4096];
+            uint32_t rin = 3800u, rout = 3800u, rrem = 0u; /* force wrap-around across 4096 */
+            uint8_t f_acl1[1000], f_acl2[1000], f_sco[64], f_cc[7];
+            f_acl1[0] = 0x02; f_acl1[1] = 0x0b; f_acl1[2] = 0x20; f_acl1[3] = (uint8_t)(995u & 0xffu); f_acl1[4] = (uint8_t)(995u >> 8);
+            memset(f_acl1 + 5, 0x04, 995u); /* hostile 0x04 bytes inside ACL payload */
+            memcpy(f_acl2, f_acl1, sizeof(f_acl2));
+            f_sco[0] = 0x03; f_sco[1] = 0x41; f_sco[2] = 0x00; f_sco[3] = 60u; memset(f_sco + 4, 0x5a, 60u);
+            f_cc[0] = 0x04; f_cc[1] = 0x0e; f_cc[2] = 0x04; f_cc[3] = 0x01; f_cc[4] = 0x03; f_cc[5] = 0x0c; f_cc[6] = 0x00;
+
+            redwood_bt_h4_ring_push(rbuf, sizeof(rbuf), &rin, f_acl1, sizeof(f_acl1));
+            redwood_bt_h4_ring_push(rbuf, sizeof(rbuf), &rin, f_acl2, sizeof(f_acl2));
+            redwood_bt_h4_ring_push(rbuf, sizeof(rbuf), &rin, f_sco, sizeof(f_sco));
+            redwood_bt_h4_ring_push(rbuf, sizeof(rbuf), &rin, f_cc, sizeof(f_cc));
+            uint8_t out1[2060], out2[2060];
+            uint32_t n1 = redwood_bt_h4_ring_take_aligned(rbuf, sizeof(rbuf), rin, &rout, &rrem, out1, 2060u);
+            /* Must stop cleanly at 2000 B (2 complete ACL frames) instead of splitting 64 B SCO into 60+4! */
+            assert(n1 == 2000u && rrem == 0u);
+            assert(memcmp(out1, f_acl1, 1000u) == 0 && memcmp(out1 + 1000u, f_acl2, 1000u) == 0);
+            uint32_t n2 = redwood_bt_h4_ring_take_aligned(rbuf, sizeof(rbuf), rin, &rout, &rrem, out2, 2060u);
+            assert(n2 == 71u && rrem == 0u && rin == rout);
+            assert(memcmp(out2, f_sco, 64u) == 0 && memcmp(out2 + 64u, f_cc, 7u) == 0);
+
+            /* Small reader (257 B) on 1000 B ACL filled with 0x04 + 64 B SCO: exact in_frame_rem tracking */
+            redwood_bt_h4_ring_push(rbuf, sizeof(rbuf), &rin, f_acl1, sizeof(f_acl1));
+            redwood_bt_h4_ring_push(rbuf, sizeof(rbuf), &rin, f_sco, sizeof(f_sco));
+            uint8_t sm_acc[1200];
+            uint32_t sm_got = 0u;
+            uint32_t c1 = redwood_bt_h4_ring_take_aligned(rbuf, sizeof(rbuf), rin, &rout, &rrem, sm_acc + sm_got, 257u);
+            assert(c1 == 257u && rrem == 743u); sm_got += c1;
+            uint32_t c2 = redwood_bt_h4_ring_take_aligned(rbuf, sizeof(rbuf), rin, &rout, &rrem, sm_acc + sm_got, 257u);
+            assert(c2 == 257u && rrem == 486u); sm_got += c2;
+            uint32_t c3 = redwood_bt_h4_ring_take_aligned(rbuf, sizeof(rbuf), rin, &rout, &rrem, sm_acc + sm_got, 257u);
+            assert(c3 == 257u && rrem == 229u); sm_got += c3;
+            uint32_t c4 = redwood_bt_h4_ring_take_aligned(rbuf, sizeof(rbuf), rin, &rout, &rrem, sm_acc + sm_got, 257u);
+            assert(c4 == 229u && rrem == 0u); sm_got += c4; /* stops at exact end of ACL; 64 B SCO doesn't fit in 28 B left! */
+            uint32_t c5 = redwood_bt_h4_ring_take_aligned(rbuf, sizeof(rbuf), rin, &rout, &rrem, sm_acc + sm_got, 257u);
+            assert(c5 == 64u && rrem == 0u && rin == rout); sm_got += c5;
+            assert(sm_got == 1064u && memcmp(sm_acc, f_acl1, 1000u) == 0 && memcmp(sm_acc + 1000u, f_sco, 64u) == 0);
+        }
+
+        /* 18c. Wave-20 bt_pump_sleep_us_w20: SCO<=2.5ms, backlog<=2ms, dark A2DP<=8ms, dark scan quiet 16ms */
+        assert(bt_pump_sleep_us_w20(4000u, 0u, false, true, true, true, false, true, false, false) == 2500u);
+        assert(bt_pump_sleep_us_w20(1000u, 0u, true,  true, true, true, false, true, false, false) == 1000u);
+        assert(bt_pump_sleep_us_w20(200000u, 0u, false, true, true, false, false, false, false, true) == 2000u);
+        assert(bt_pump_sleep_us_w20(45000u, 0u, false, true, true, true, false, false, true, false) == 8000u);
+        assert(bt_pump_dark_leeway_us(8000u, true, true) == 0u); /* dark A2DP has strict 0 leeway! */
+        assert(bt_pump_sleep_us_w20(1000u, 0u, true, true, true, false, true, false, false, false) == 16000u);
+        assert(bt_pump_sleep_us_w20(1000u, 0u, true, true, false, false, true, false, false, false) == 1000u); /* bright scan untouched */
+        assert(bt_pump_sleep_us_w20(2000000u, 0u, false, false, true, false, false, false, false, false) == 2000000u); /* detached untouched */
+
+        /* 18d. Wave-20 BlueTool fast-reconnect helpers + cross-component A2DP desync self-heal */
+        assert(bluetool_ctl_trigger_accepted(0, false));
+        assert(bluetool_ctl_trigger_accepted(-1, true));  /* EBUSY = concurrent kernel bring-up -> accepted! */
+        assert(!bluetool_ctl_trigger_accepted(-1, false));
+        assert(bluetool_ready_wait_step_us(0u, true) == 100000u);
+        assert(bluetool_ready_wait_step_us(9u, true) == 100000u);
+        assert(bluetool_ready_wait_step_us(10u, true) == 250000u);
+        assert(bluetool_ready_wait_step_us(0u, false) == 250000u);
+        struct bt_route_fsm w20_fsm;
+        memset(&w20_fsm, 0, sizeof(w20_fsm));
+        assert(bluetool_route_poll_interval_ms_w20(&w16_zero_links, &w20_fsm, BT_AUDIO_ROUTE_SPEAKER, 16u) == 250u);
+        assert(bluetool_route_poll_interval_ms_w20(&w16_zero_links, &w20_fsm, BT_AUDIO_ROUTE_SPEAKER, 0u) == 2000u);
+        /* Cross-component desync self-heal: FSM thinks BT_A2DP active, but kernel was briefly reset to SPEAKER
+         * (or RECEIVER) by audio_plugin.c before rapid reconnect -> MUST immediately re-apply BT_A2DP! */
+        w20_fsm.active_bt_route = BT_AUDIO_ROUTE_BT_A2DP;
+        w20_fsm.saved_local_route = BT_AUDIO_ROUTE_SPEAKER;
+        bluetool_bt_audio_route_step(&w20_fsm, &w16_a2dp, BT_AUDIO_ROUTE_RECEIVER, &w16_ap, &w16_tgt);
+        assert(w16_ap && w16_tgt == BT_AUDIO_ROUTE_BT_A2DP && w20_fsm.saved_local_route == BT_AUDIO_ROUTE_RECEIVER);
+        /* Already synced on BT_A2DP -> no redundant switch */
+        bluetool_bt_audio_route_step(&w20_fsm, &w16_a2dp, BT_AUDIO_ROUTE_BT_A2DP, &w16_ap, &w16_tgt);
+        assert(!w16_ap);
+        /* HFP -> A2DP downgrade still respects 3-tick anti-pop debounce */
+        w20_fsm.active_bt_route = BT_AUDIO_ROUTE_BT_HFP;
+        w20_fsm.exit_debounce = 0u;
+        bluetool_bt_audio_route_step(&w20_fsm, &w16_a2dp, BT_AUDIO_ROUTE_BT_HFP, &w16_ap, &w16_tgt);
+        assert(!w16_ap && w20_fsm.exit_debounce == 1u);
+        printf("[PASS] Wave-20 LE ADV dedup/headroom, H4 aligned ring, pump_w20 & BlueTool fast-reconnect verified\n");
     }
 
     printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, RF-NVM, A2DP/HFP router & Stage 3 VSC/BlueTool (ASan+UBSan clean)\n");
@@ -2934,6 +3115,85 @@ int main(void) {
         printf("[PASS] Wave-16 Case 6e: same-burst multi-disconn A2DP clear + LE v2 + dual-SCO codec survival verified\n");
     }
 
+    /* Case 6f (Wave-20): End-to-end dark-screen LE ADV dedup + ring headroom protection for SCO/CC
+     * + Classic Inquiry & HW_Error scan-state cleanup */
+    {
+        uint8_t dr20[256];
+        uint32_t filt_before = __atomic_load_n(&g_bt.s3_adv_filtered, __ATOMIC_RELAXED);
+        uint32_t drop_before = g_bt.s3_h4_dropped;
+        uint8_t adv_w20[18] = {
+            0x04, 0x3e, 0x0f, 0x02, 0x01, 0x00, 0x01,
+            0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x03, 0x02, 0x01, 0x06, (uint8_t)(int8_t)-58
+        };
+        /* Dark screen: 1st ADV commits, 4 identical repeats (with RSSI jitter) are filtered with 0 committed bytes! */
+        __atomic_store_n(&g_bt_mock_dark, 1u, __ATOMIC_RELEASE);
+        q_push(adv_w20, sizeof(adv_w20));
+        assert(bt_se14_pull() == sizeof(adv_w20) && g_bt.s3_last_pull_committed == sizeof(adv_w20));
+        assert(redwood_bt_sk_take(dr20, sizeof(dr20)) == sizeof(adv_w20));
+        for (int r = 0; r < 4; r++) {
+            adv_w20[17] = (uint8_t)(int8_t)(-58 - r);
+            q_push(adv_w20, sizeof(adv_w20));
+            assert(bt_se14_pull() == sizeof(adv_w20));
+            assert(g_bt.s3_last_pull_committed == 0u); /* dark dup does NOT trigger recent_io spin! */
+        }
+        assert(__atomic_load_n(&g_bt.s3_adv_filtered, __ATOMIC_RELAXED) == filt_before + 4u);
+        assert(redwood_bt_sk_take(dr20, sizeof(dr20)) == 0u);
+
+        /* Fresh LE_Set_Scan_Enable(1) flushes dedup cache so peer reports immediately even while dark */
+        uint8_t scan_on[6] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 };
+        redwood_bt_sk_put(scan_on, sizeof(scan_on));
+        assert(__atomic_load_n(&g_bt.s3_scan_enabled, __ATOMIC_ACQUIRE) == 1u);
+        assert(bt_se14_pull() > 0u);
+        while (redwood_bt_sk_take(dr20, sizeof(dr20)) > 0u) {}
+        q_push(adv_w20, sizeof(adv_w20));
+        assert(bt_se14_pull() == sizeof(adv_w20) && g_bt.s3_last_pull_committed == sizeof(adv_w20));
+        assert(redwood_bt_sk_take(dr20, sizeof(dr20)) == sizeof(adv_w20));
+
+        /* Ring headroom guard: pre-fill 26 KiB in g_h4_ring -> LE ADV throttled (0 h4_dropped), SCO + CC admitted intact! */
+        __atomic_store_n(&g_bt_mock_dark, 0u, __ATOMIC_RELEASE);
+        lck_mtx_lock(&g_h4_lock);
+        uint32_t saved_in = g_h4_in, saved_out = g_h4_out, saved_rem = g_h4_out_in_frame_rem;
+        g_h4_out = 0u;
+        g_h4_in = 26000u; /* only 6768 B free < 8192 B ADV reserve */
+        g_h4_out_in_frame_rem = 0u;
+        lck_mtx_unlock(&g_h4_lock);
+
+        uint8_t sco_hi[64] = { 0x03, 0x41, 0x00, 60u };
+        memset(sco_hi + 4, 0x6b, 60u);
+        uint8_t cc_hi[7] = { 0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00 };
+        q_push(adv_w20, sizeof(adv_w20));
+        q_push(sco_hi, sizeof(sco_hi));
+        q_push(cc_hi, sizeof(cc_hi));
+        assert(bt_se14_pull() == sizeof(adv_w20) + sizeof(sco_hi) + sizeof(cc_hi));
+        assert(g_bt.s3_last_pull_committed == sizeof(sco_hi) + sizeof(cc_hi));
+        assert(g_bt.s3_h4_dropped == drop_before);
+        lck_mtx_lock(&g_h4_lock);
+        g_h4_out = 26000u; /* skip synthetic filler, verify SCO + CC intact at tail */
+        lck_mtx_unlock(&g_h4_lock);
+        assert(redwood_bt_sk_take(dr20, sizeof(dr20)) == sizeof(sco_hi) + sizeof(cc_hi));
+        assert(memcmp(dr20, sco_hi, sizeof(sco_hi)) == 0 && memcmp(dr20 + sizeof(sco_hi), cc_hi, sizeof(cc_hi)) == 0);
+        lck_mtx_lock(&g_h4_lock);
+        g_h4_in = saved_in; g_h4_out = saved_out; g_h4_out_in_frame_rem = saved_rem;
+        lck_mtx_unlock(&g_h4_lock);
+
+        /* Classic Inquiry active tracking + HCI HW Error scan-state purge (no leaked 8 ms poll!) */
+        uint8_t inq_cmd[9] = { 0x01, 0x01, 0x04, 0x05, 0x33, 0x8b, 0x9e, 0x04, 0x00 };
+        redwood_bt_sk_put(inq_cmd, sizeof(inq_cmd));
+        assert(__atomic_load_n(&g_bt.s3_inq_active, __ATOMIC_ACQUIRE) == 1u);
+        assert(bt_se14_pull() > 0u); /* mock_chip emits Inquiry_Complete (0x01) -> clears s3_inq_active! */
+        assert(__atomic_load_n(&g_bt.s3_inq_active, __ATOMIC_ACQUIRE) == 0u);
+        while (redwood_bt_sk_take(dr20, sizeof(dr20)) > 0u) {}
+
+        assert(__atomic_load_n(&g_bt.s3_scan_enabled, __ATOMIC_ACQUIRE) == 1u);
+        uint8_t ev_hwe20[4] = { 0x04, 0x10, 0x01, 0x11 };
+        q_push(ev_hwe20, sizeof(ev_hwe20));
+        assert(bt_se14_pull() == sizeof(ev_hwe20));
+        assert(__atomic_load_n(&g_bt.s3_scan_enabled, __ATOMIC_ACQUIRE) == 0u &&
+               __atomic_load_n(&g_bt.s3_inq_active, __ATOMIC_ACQUIRE) == 0u);
+        while (redwood_bt_sk_take(dr20, sizeof(dr20)) > 0u) {}
+        printf("[PASS] Wave-20 Case 6f: dark ADV dedup + ring headroom SCO/CC guard + Inquiry/HWE scan cleanup verified\n");
+    }
+
     /* Case 7: IRQ-off / panic redwood_bt_quiesce() -> ZERO sleeps, ZERO blocking locks, serving=0, BT_EN=0 */
     int spmi_ops_before = mock_spmi_lock_ops;
     int mtx_ops_before = mock_mtx_lock_ops;
@@ -3300,7 +3560,33 @@ int main(void) {
     hakios_btsk_kick();
     assert(g_notify_cnt == before_k + 1u);
 
-    printf("[PASS] Suite 4 hakios_dada_btsk.c Skywalk 2060B full-frame + atomic disconnect + Wave-18 overlap safety (ASan+UBSan clean)\n");
+    /* 7. Wave-20 reconnect lost-wakeup guard: kick arriving during pre_connect -> connected
+     *    window MUST be replayed immediately in btsk_connected(), while stale kicks before
+     *    pre_connect are NOT spuriously replayed! */
+    struct mock_chan ch3 = {0};
+    uint32_t before_w20 = g_notify_cnt;
+    hakios_btsk_kick(); /* stale kick while completely disconnected */
+    assert(g_notify_cnt == before_w20);
+    assert(g_prov.nxpi_pre_connect(NULL, NULL, NULL, 0, &ch3, &ch3.ctx) == 0);
+    assert(g_prov.nxpi_ring_init(NULL, NULL, &ch3, &g_dummy_ring, 0, &rctx) == 0);
+    assert(g_prov.nxpi_connected(NULL, NULL, &ch3) == 0);
+    assert(g_notify_cnt == before_w20); /* stale pre-connect kick NOT replayed */
+    g_prov.nxpi_pre_disconnect(NULL, NULL, &ch3);
+    g_prov.nxpi_ring_fini(NULL, NULL, &g_dummy_ring);
+    g_prov.nxpi_disconnected(NULL, NULL, &ch3);
+
+    struct mock_chan ch4 = {0};
+    assert(g_prov.nxpi_pre_connect(NULL, NULL, NULL, 0, &ch4, &ch4.ctx) == 0);
+    assert(g_prov.nxpi_ring_init(NULL, NULL, &ch4, &g_dummy_ring, 0, &rctx) == 0);
+    hakios_btsk_kick(); /* RX frame arrives BEFORE btsk_connected() flips btsk_up=1 */
+    assert(g_notify_cnt == before_w20);
+    assert(g_prov.nxpi_connected(NULL, NULL, &ch4) == 0);
+    assert(g_notify_cnt == before_w20 + 1u); /* replayed immediately on connect! */
+    g_prov.nxpi_pre_disconnect(NULL, NULL, &ch4);
+    g_prov.nxpi_ring_fini(NULL, NULL, &g_dummy_ring);
+    g_prov.nxpi_disconnected(NULL, NULL, &ch4);
+
+    printf("[PASS] Suite 4 hakios_dada_btsk.c Skywalk 2060B full-frame + atomic disconnect + Wave-18/20 overlap & lost-wakeup safety (ASan+UBSan clean)\n");
     return 0;
 }
 '''
@@ -3337,6 +3623,11 @@ def test_suite_bt_tsan():
         extract_func(BT_C, "static bool\nredwood_bt_h4_tx_step("),
         BT_C[BT_C.index("struct redwood_bt_h4_cmd_reasm {"):BT_C.index("static bool\nredwood_bt_h4_tx_step_ex(")],
         extract_func(BT_C, "static bool\nredwood_bt_h4_tx_step_ex("),
+        BT_C[BT_C.index("#define REDWOOD_BT_ADV_CACHE_SLOTS"):BT_C.index("static bool\nredwood_bt_rx_adv_admit(")],
+        extract_func(BT_C, "static bool\nredwood_bt_rx_adv_admit("),
+        extract_func(BT_C, "static inline void\nredwood_bt_h4_ring_push("),
+        extract_func(BT_C, "static uint32_t\nredwood_bt_h4_ring_peek_frame_len("),
+        extract_func(BT_C, "static uint32_t\nredwood_bt_h4_ring_take_aligned("),
         extract_func(BT_C, "static bool\nbt_handle_list_contains("),
         extract_func(BT_C, "static void\nbt_handle_list_add("),
         extract_func(BT_C, "static bool\nbt_handle_list_remove("),
@@ -3366,6 +3657,9 @@ static struct redwood_bt_rx_filter_state g_rx;
 static struct redwood_bt_link_tracker g_tr;
 static struct redwood_bt_h4_tx_state g_tx;
 static struct redwood_bt_h4_cmd_reasm g_cmd;
+static struct redwood_bt_adv_cache g_advc;
+static uint8_t g_tsan_ring[4096];
+static uint32_t g_tsan_in = 0u, g_tsan_out = 0u, g_tsan_rem = 0u;
 static uint32_t g_a2dp_active = 0u;
 static uint16_t g_a2dp_handle = 0u;
 static uint32_t g_done_ops[2];
@@ -3376,7 +3670,7 @@ static void *bt_tsan_rx_worker(void *arg) {
         uint16_t h = (uint16_t)(0x0010u + (i & 7u));
         uint8_t pkt[36];
         uint32_t plen = 0u;
-        uint32_t kind = i % 4u;
+        uint32_t kind = i % 5u;
         if (kind == 0u) {
             memset(pkt, 0, 36u);
             pkt[0] = 0x04u; pkt[1] = 0x3eu; pkt[2] = 33u; pkt[3] = 0x29u;
@@ -3388,12 +3682,26 @@ static void *bt_tsan_rx_worker(void *arg) {
         } else if (kind == 2u) {
             uint8_t disc[7] = { 0x04, 0x05, 4u, 0, (uint8_t)h, (uint8_t)(h >> 8), 0x13u };
             memcpy(pkt, disc, 7u); plen = 7u;
-        } else {
+        } else if (kind == 3u) {
             uint8_t lsco[14] = { 0x04, 0x03, 11u, 0, (uint8_t)h, (uint8_t)(h >> 8), 1,2,3,4,5,6, 0u, 0u };
             memcpy(pkt, lsco, 14u); plen = 14u;
+        } else {
+            uint8_t adv[18] = { 0x04, 0x3e, 0x0f, 0x02, 0x01, 0x00, 0x01, (uint8_t)(i & 15u), 2,3,4,5,6, 3u, 2,1,6, 0xc4 };
+            memcpy(pkt, adv, 18u); plen = 18u;
         }
         pthread_mutex_lock(&g_tsan_mtx);
-        redwood_bt_filter_rx_stream_ex(&g_rx, &g_tr, pkt, plen);
+        uint32_t used = g_tsan_in - g_tsan_out;
+        if (redwood_bt_rx_adv_admit(&g_advc, pkt, plen, used, sizeof(g_tsan_ring),
+            (i & 1u) != 0u, g_a2dp_active != 0u, g_rx.sco_handle_cnt != 0u,
+            (uint64_t)i * 100ULL, 1500ULL, 500ULL) && (sizeof(g_tsan_ring) - used) >= plen) {
+            redwood_bt_h4_ring_push(g_tsan_ring, sizeof(g_tsan_ring), &g_tsan_in, pkt, plen);
+        }
+        uint8_t out_b[256];
+        uint32_t got = redwood_bt_h4_ring_take_aligned(g_tsan_ring, sizeof(g_tsan_ring), g_tsan_in,
+            &g_tsan_out, &g_tsan_rem, out_b, sizeof(out_b));
+        if (got > 0u) {
+            redwood_bt_filter_rx_stream_ex(&g_rx, &g_tr, out_b, got);
+        }
         if (g_a2dp_active && redwood_bt_link_tracker_saw_disconn(&g_tr, g_a2dp_handle)) {
             g_a2dp_active = 0u;
             g_a2dp_handle = 0u;

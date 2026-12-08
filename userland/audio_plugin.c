@@ -398,16 +398,32 @@ static volatile uint32_t receiver_io_active = 0u;
  */
 static volatile uint32_t kernel_aec_opt_in = 0u;
 
-/* Live Bluetooth A2DP/HFP & USB-C audio transport state polled (throttled <= 10 Hz) */
+/* Live Bluetooth A2DP/HFP & USB-C audio transport state polled (throttled <= 10 Hz steady, 25 Hz reconnect) */
 static bool bt_hfp_active_cached;
 static bool bt_a2dp_active_cached;
+static bool bt_acl_present_cached;
 static bool usbc_audio_present_cached;
 static uint32_t bt_a2dp_codec_cached;
 static uint32_t bt_hfp_codec_cached;
 static uint32_t bt_hfp_drop_cnt;
 static uint32_t bt_a2dp_drop_cnt;
+static uint32_t bt_last_acl_tx_cached;
+static uint32_t bt_last_a2dp_tx_cached;
+static bool bt_route_resync_needed;
 static UInt64 bt_poll_last_ticks;
 #define BT_LINK_EXIT_DEBOUNCE_TICKS     3u
+
+/*
+ * Wave-20 adaptive BT route poll cadence (frames @ 48 kHz):
+ *   - 1920 frames (40 ms = 1 TIMESTAMP_PERIOD) when a BT headset ACL just connected before A2DP/HFP
+ *     starts or while exit debounce is counting down, cutting reconnect route-switch latency 2.5x.
+ *   - 4800 frames (100 ms) in steady-state local playback or established BT streaming.
+ */
+static inline uint32_t
+redwood_audio_bt_poll_frames(bool acl_connected, bool bt_audio_active, bool debouncing)
+{
+	return ((acl_connected && !bt_audio_active) || debouncing) ? 1920u : 4800u;
+}
 
 /*
  * Lock-free user-space de-pop crossfade ramp (480 samples = 10 ms @ 48 kHz) for OBJECT_SPEAKER_OUTPUT:
@@ -516,7 +532,10 @@ poll_bt_audio_link_locked(bool force)
 	char buf[256];
 	size_t len = sizeof(buf) - 1u;
 	UInt64 now = mach_absolute_time();
-	UInt64 min_interval = (ticks_per_frame > 0.0) ? (UInt64)(ticks_per_frame * 4800.0) : 0ULL;
+	uint32_t poll_frames = redwood_audio_bt_poll_frames(bt_acl_present_cached,
+	    bt_hfp_active_cached || bt_a2dp_active_cached,
+	    bt_hfp_drop_cnt > 0u || bt_a2dp_drop_cnt > 0u);
+	UInt64 min_interval = (ticks_per_frame > 0.0) ? (UInt64)(ticks_per_frame * (Float64)poll_frames) : 0ULL;
 
 	if (!force && bt_poll_last_ticks != 0 && now >= bt_poll_last_ticks &&
 	    (now - bt_poll_last_ticks) < min_interval) {
@@ -527,10 +546,14 @@ poll_bt_audio_link_locked(bool force)
 	if (sysctlbyname("hw.nx789j_bt_audio_link", buf, &len, NULL, 0) != 0) {
 		bt_hfp_active_cached = false;
 		bt_a2dp_active_cached = false;
+		bt_acl_present_cached = false;
 		bt_a2dp_codec_cached = 0u;
 		bt_hfp_codec_cached = 0u;
 		bt_hfp_drop_cnt = 0u;
 		bt_a2dp_drop_cnt = 0u;
+		bt_last_acl_tx_cached = 0u;
+		bt_last_a2dp_tx_cached = 0u;
+		bt_route_resync_needed = false;
 		return;
 	}
 	buf[len < sizeof(buf) ? len : sizeof(buf) - 1u] = '\0';
@@ -538,8 +561,19 @@ poll_bt_audio_link_locked(bool force)
 	uint32_t acl = parse_kv_u32_local(buf, "acl=");
 	uint32_t sco = parse_kv_u32_local(buf, "sco=");
 	uint32_t a2dp = parse_kv_u32_local(buf, "a2dp=");
+	uint32_t acl_tx = parse_kv_u32_local(buf, "acl_tx=");
+	uint32_t a2dp_tx = parse_kv_u32_local(buf, "a2dp_tx=");
+	bool prev_acl = bt_acl_present_cached;
+	bool cur_acl = (srv != 0u && acl > 0u);
 	bool raw_hfp = (srv != 0u && sco > 0u);
 	bool raw_a2dp = (srv != 0u && a2dp != 0u);
+	if (cur_acl && (!prev_acl || acl_tx < bt_last_acl_tx_cached || a2dp_tx < bt_last_a2dp_tx_cached)) {
+		/* Wave-20: BT link reconnected or controller reset; force idempotent route resync */
+		bt_route_resync_needed = true;
+	}
+	bt_acl_present_cached = cur_acl;
+	bt_last_acl_tx_cached = acl_tx;
+	bt_last_a2dp_tx_cached = a2dp_tx;
 	/*
 	 * Wave 18: When H4BC bluetoothd stops stack (BT OFF) or all BT ACL/SCO/A2DP links drop
 	 * to 0, recover local speaker/receiver immediately (0-tick) without 300 ms debounce lag.
@@ -694,20 +728,20 @@ voice_mode_to_kernel(uint32_t mode)
 	say("redwood: audio: voice_mode %u could not be given to the kernel (%s)\n", mode, strerror(errno));
 }
 
-static void
+static bool
 audio_route_to_kernel(uint32_t route)
 {
 	int r = (int)route;
 
 	if (sink >= 0 && ioctl(sink, REDWOOD_AUDIO_SET_ROUTE, &route) == 0) {
 		say("redwood: audio: audio_route -> %u (via %s ioctl)\n", route, REDWOOD_AUDIO_DEVICE);
-		return;
+		return true;
 	}
 	if (sysctlbyname("hw.nx789j_audio_route", NULL, NULL, &r, sizeof(r)) == 0) {
 		say("redwood: audio: audio_route -> %u (via hw.nx789j_audio_route)\n", route);
-		return;
+		return true;
 	}
-	(void)mic_fd_ioctl(REDWOOD_AUDIO_SET_ROUTE, &route);
+	return mic_fd_ioctl(REDWOOD_AUDIO_SET_ROUTE, &route) == 0;
 }
 
 static void
@@ -794,7 +828,8 @@ sync_voice_mode_locked(bool force_poll)
 		bool prev_local_audible = (prev_route == REDWOOD_AUDIO_ROUTE_SPEAKER ||
 		    prev_route == REDWOOD_AUDIO_ROUTE_RECEIVER);
 		kernel_audio_route = next_route;
-		audio_route_to_kernel(next_route);
+		bool pushed = audio_route_to_kernel(next_route);
+		bt_route_resync_needed = !pushed;
 		__atomic_store_n(&spk_ramp_want_open, local_audible ? 1u : 0u, __ATOMIC_RELEASE);
 		if (local_audible) {
 			if (prev_local_audible) {
@@ -809,6 +844,14 @@ sync_voice_mode_locked(bool force_poll)
 		    prev_route, next_route, bt_a2dp_active_cached ? 1u : 0u, bt_a2dp_codec_cached,
 		    bt_hfp_active_cached ? 1u : 0u, bt_hfp_codec_cached, local_audible ? 1u : 0u);
 	} else {
+		if (bt_route_resync_needed && !local_audible) {
+			/* Wave-20: rapid BT drop->reconnect between polls; resync kernel route idempotently */
+			if (audio_route_to_kernel(next_route)) {
+				bt_route_resync_needed = false;
+			}
+		} else if (!bt_acl_present_cached && local_audible) {
+			bt_route_resync_needed = false;
+		}
 		__atomic_store_n(&spk_ramp_want_open, local_audible ? 1u : 0u, __ATOMIC_RELEASE);
 	}
 	if (next != kernel_voice_mode) {
@@ -2396,12 +2439,19 @@ void redwood_audio_test_poll_bt(void);
 void redwood_audio_test_set_kernel_aec(uint32_t enable);
 uint32_t redwood_audio_test_get_route(void);
 uint32_t redwood_audio_test_ramp_gain(void);
+uint32_t redwood_audio_test_bt_poll_frames(bool acl_connected, bool bt_audio_active, bool debouncing);
 double redwood_audio_test_pll_step(double *int_ppm, int64_t fill_frames, int64_t target_keep);
 
 AudioServerPlugInDriverRef
 redwood_audio_test_driver(void)
 {
 	return &driver;
+}
+
+uint32_t
+redwood_audio_test_bt_poll_frames(bool acl_connected, bool bt_audio_active, bool debouncing)
+{
+	return redwood_audio_bt_poll_frames(acl_connected, bt_audio_active, debouncing);
 }
 
 double
@@ -2478,11 +2528,15 @@ redwood_audio_test_reset(void)
 	__atomic_store_n(&kernel_aec_opt_in, 0u, __ATOMIC_RELEASE);
 	bt_hfp_active_cached = false;
 	bt_a2dp_active_cached = false;
+	bt_acl_present_cached = false;
 	usbc_audio_present_cached = false;
 	bt_a2dp_codec_cached = 0u;
 	bt_hfp_codec_cached = 0u;
 	bt_hfp_drop_cnt = 0u;
 	bt_a2dp_drop_cnt = 0u;
+	bt_last_acl_tx_cached = 0u;
+	bt_last_a2dp_tx_cached = 0u;
+	bt_route_resync_needed = false;
 	bt_poll_last_ticks = 0;
 	__atomic_store_n(&spk_ramp_want_open, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&spk_ramp_reset_in, 0u, __ATOMIC_RELEASE);

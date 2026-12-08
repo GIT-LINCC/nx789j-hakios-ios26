@@ -1757,6 +1757,7 @@ extern void redwood_audio_test_poll_bt(void);
 extern void redwood_audio_test_set_kernel_aec(uint32_t enable);
 extern uint32_t redwood_audio_test_get_route(void);
 extern uint32_t redwood_audio_test_ramp_gain(void);
+extern uint32_t redwood_audio_test_bt_poll_frames(bool acl_connected, bool bt_audio_active, bool debouncing);
 extern double redwood_audio_test_pll_step(double *int_ppm, int64_t fill_frames, int64_t target_keep);
 extern uint32_t redwood_audio_resolve_route(bool bt_hfp_active, bool bt_a2dp_active, bool usbc_connected, UInt32 spk_src);
 
@@ -2543,6 +2544,40 @@ main(void)
 		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
 		printf("  [PASS] Wave-19 mid-fade-out SPEAKER<->BT_HFP<->RECEIVER bounce zero-pop: %u frames, max_delta=%d/32768 (<=64)\n",
 		    g_audio_out_frames, w19_bounce_delta);
+
+		/* 6f. Wave-20: Adaptive 40 ms BT reconnect poll cadence + cross-component kernel-route resync */
+		assert(redwood_audio_test_bt_poll_frames(true, false, false) == 1920u);  /* ACL connected, awaiting A2DP/HFP */
+		assert(redwood_audio_test_bt_poll_frames(false, true, true) == 1920u);   /* debouncing exit */
+		assert(redwood_audio_test_bt_poll_frames(false, false, false) == 4800u); /* steady local idle = 100 ms */
+		assert(redwood_audio_test_bt_poll_frames(true, true, false) == 4800u);   /* steady BT streaming = 100 ms */
+
+		assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
+		/* Step 1: Headset ACL connects (a2dp=0) -> triggers 40 ms fast-poll window */
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=0 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=0 hint=0 acl_tx=50 sco_tx=0 a2dp_tx=0");
+		__atomic_add_fetch(&g_clock, 3000000ULL, __ATOMIC_RELAXED); /* > 100 ms */
+		assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st, &z_ht, &z_sd) == 0);
+		assert(redwood_audio_test_get_route() == 0u);
+		/* Step 2: Only 45 ms later (< 100 ms steady poll, > 40 ms fast-reconnect poll), A2DP starts -> caught immediately! */
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=0 iso=0 a2dp=1 a2dp_codec=2 hfp_codec=0 hint=2 acl_tx=55 sco_tx=0 a2dp_tx=5");
+		__atomic_add_fetch(&g_clock, 1100000ULL, __ATOMIC_RELAXED); /* 45.8 ms @ 24 MHz */
+		assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st, &z_ht, &z_sd) == 0);
+		assert(redwood_audio_test_get_route() == 2u && g_kernel_route == 2u);
+		/* Step 3: Simulate external process resetting kernel route to 0 during rapid BT reset (acl_tx drops to 2) ->
+		 * audio_plugin MUST idempotently resync g_kernel_route back to 2 (BT_A2DP) even though cached route==2! */
+		pthread_mutex_lock(&g_fd_mtx);
+		g_kernel_route = 0u;
+		pthread_mutex_unlock(&g_fd_mtx);
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=0 iso=0 a2dp=1 a2dp_codec=2 hfp_codec=0 hint=2 acl_tx=2 sco_tx=0 a2dp_tx=1");
+		__atomic_add_fetch(&g_clock, 3000000ULL, __ATOMIC_RELAXED);
+		assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st, &z_ht, &z_sd) == 0);
+		assert(redwood_audio_test_get_route() == 2u && g_kernel_route == 2u);
+		g_mock_bt_audio_link[0] = '\0';
+		redwood_audio_test_poll_bt();
+		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+		printf("  [PASS] Wave-20 HAL 40 ms fast-reconnect BT poll & rapid-reset kernel-route resync verified\n");
 	}
 
 	/* 7. Audit regression lock: LATENCY_MIC_STR_NORMAL == 480u (50 ms normal A/V sync),
@@ -3334,6 +3369,15 @@ def check_static_invariants() -> None:
     assert "hakios_dada_depop_local_ready_ex(" in dau
     assert "hakios_dada_depop_route_key(" in dau
     assert "hakios_dada_depop_decode_key(" in dau
+
+    # Wave-20 BT scan power/ADV dedup, H4 ring frame alignment, Skywalk lost-wakeup & HAL 40 ms reconnect poll
+    btsk = BTSK_C.read_text(encoding="utf-8")
+    assert "redwood_bt_rx_adv_admit(" in btc
+    assert "redwood_bt_h4_ring_take_aligned(" in btc
+    assert "bt_pump_sleep_us_w20(" in btc
+    assert "btsk_kick_missed" in btsk
+    assert "redwood_audio_bt_poll_frames(" in plg
+    assert "bt_route_resync_needed" in plg
 
     # redwood_audio.c ioctl forwarding for 5..13
     for tok in (

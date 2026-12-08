@@ -1418,6 +1418,313 @@ redwood_bt_se14_s_irq_plan(uint32_t s_irq, bool rx_stalled, uint32_t rx_words_af
 }
 
 /*
+ * Wave-20 LE Advertising Report admission & duplicate suppression (FP_ARITH=0, O(16) bounded):
+ *   - ONLY applies to HCI Event 0x04 -> LE Meta 0x3e -> subevent 0x02 (Adv) or 0x0d (Ext Adv).
+ *   - NEVER touches Command Complete/Status, Connection/Disconnection, Classic Inquiry,
+ *     HW Error, or ACL/SCO/ISO data frames.
+ *   - Level 1 (Ring headroom guard, always active): reserves 8 KiB headroom in g_h4_ring
+ *     (and caps used ring at 4 KiB during active SCO/ISO voice calls) so BLE ADV bursts can
+ *     NEVER evict A2DP/SCO/HCI control frames.
+ *   - Level 2 (Dark-screen / active-audio duplicate window): bright non-audio discovery passes
+ *     100% of ADV reports untouched (dedup_win_ticks == 0 -> zero pairing/discovery impact).
+ *     Dark screen (1500 ms) and active audio (500 ms) suppress identical repeated single-report
+ *     ADV frames from the same peer while immediately passing new peers or any AD payload change
+ *     (e.g. SCAN_RSP or headset case-open status changes).
+ */
+#define REDWOOD_BT_ADV_CACHE_SLOTS      16u
+#define REDWOOD_BT_ADV_RING_RESERVE     8192u
+#define REDWOOD_BT_ADV_VOICE_USED_MAX   4096u
+#define REDWOOD_BT_ADV_DEDUP_DARK_MS    1500u
+#define REDWOOD_BT_ADV_DEDUP_AUDIO_MS   500u
+
+struct redwood_bt_adv_cache_entry {
+	uint8_t  valid;
+	uint8_t  ev_type;
+	uint8_t  addr_type;
+	uint8_t  addr[6];
+	uint32_t hash;
+	uint64_t last_ticks;
+};
+
+struct redwood_bt_adv_cache {
+	struct redwood_bt_adv_cache_entry entries[REDWOOD_BT_ADV_CACHE_SLOTS];
+	uint32_t next_evict;
+	uint32_t throttled_ring;
+	uint32_t throttled_dedup;
+};
+
+static inline void
+redwood_bt_adv_cache_clear_entries(struct redwood_bt_adv_cache *cache)
+{
+	if (cache != NULL) {
+		memset(cache->entries, 0, sizeof(cache->entries));
+		cache->next_evict = 0u;
+	}
+}
+
+static bool
+redwood_bt_rx_adv_admit(struct redwood_bt_adv_cache *cache, const uint8_t *frame, uint32_t flen,
+    uint32_t ring_used, uint32_t ring_cap, bool dark, bool has_audio_active, bool has_voice_link,
+    uint64_t now_ticks, uint64_t dark_win_ticks, uint64_t audio_win_ticks)
+{
+	if (frame == NULL || flen < 5u || frame[0] != QCA_HCI_PKT_EVT ||
+	    frame[1] != QCA_HCI_EVT_LE_META) {
+		return true;
+	}
+	uint8_t sub = frame[3];
+	if (sub != QCA_HCI_LE_SUB_ADV_REPORT && sub != QCA_HCI_LE_SUB_EXT_ADV_REPORT) {
+		return true;
+	}
+
+	uint32_t ring_free = (ring_cap > ring_used) ? (ring_cap - ring_used) : 0u;
+	if (ring_free < flen + REDWOOD_BT_ADV_RING_RESERVE ||
+	    (has_voice_link && ring_used >= REDWOOD_BT_ADV_VOICE_USED_MAX)) {
+		if (cache != NULL) {
+			cache->throttled_ring++;
+		}
+		return false;
+	}
+
+	uint64_t dedup_win = dark ? dark_win_ticks : (has_audio_active ? audio_win_ticks : 0ULL);
+	if (dedup_win == 0ULL || cache == NULL) {
+		return true;
+	}
+
+	/* Parse single-report ADV / Ext-ADV payload; fail-open on multi-report or unknown layout */
+	uint8_t ev_type = 0u;
+	uint8_t addr_type = 0u;
+	const uint8_t *addr = NULL;
+	const uint8_t *pay = NULL;
+	uint32_t plen = 0u;
+	if (sub == QCA_HCI_LE_SUB_ADV_REPORT) {
+		if (flen < 15u || frame[4] != 1u) {
+			return true;
+		}
+		uint32_t dlen = frame[13];
+		if (15u + dlen > flen) {
+			return true;
+		}
+		ev_type = frame[5];
+		addr_type = frame[6];
+		addr = frame + 7u;
+		pay = frame + 14u;
+		plen = dlen;
+	} else {
+		if (flen < 29u || frame[4] != 1u) {
+			return true;
+		}
+		uint32_t dlen = frame[28];
+		if (29u + dlen > flen) {
+			return true;
+		}
+		ev_type = (uint8_t)(frame[5] ^ frame[6]);
+		addr_type = frame[7];
+		addr = frame + 8u;
+		pay = frame + 29u;
+		plen = dlen;
+	}
+
+	/* FNV-1a 32-bit hash over AD payload (excluding RSSI so +/-1 dBm jitter stays deduped) */
+	uint32_t h = 0x811c9dc5u ^ (uint32_t)sub ^ (plen << 8);
+	for (uint32_t i = 0; i < plen; i++) {
+		h ^= (uint32_t)pay[i];
+		h *= 0x01000193u;
+	}
+
+	int free_idx = -1;
+	for (uint32_t i = 0; i < REDWOOD_BT_ADV_CACHE_SLOTS; i++) {
+		struct redwood_bt_adv_cache_entry *e = &cache->entries[i];
+		if (!e->valid) {
+			if (free_idx < 0) {
+				free_idx = (int)i;
+			}
+			continue;
+		}
+		if (e->ev_type == ev_type && e->addr_type == addr_type &&
+		    memcmp(e->addr, addr, 6u) == 0) {
+			if (e->hash == h && now_ticks >= e->last_ticks &&
+			    (now_ticks - e->last_ticks) < dedup_win) {
+				cache->throttled_dedup++;
+				return false;
+			}
+			e->hash = h;
+			e->last_ticks = now_ticks;
+			return true;
+		}
+	}
+
+	uint32_t slot = (free_idx >= 0) ? (uint32_t)free_idx :
+	    (cache->next_evict++ & (REDWOOD_BT_ADV_CACHE_SLOTS - 1u));
+	struct redwood_bt_adv_cache_entry *dst = &cache->entries[slot];
+	dst->valid = 1u;
+	dst->ev_type = ev_type;
+	dst->addr_type = addr_type;
+	memcpy(dst->addr, addr, 6u);
+	dst->hash = h;
+	dst->last_ticks = now_ticks;
+	return true;
+}
+
+/*
+ * Wave-20 H4 ring two-segment memcpy push & frame-aligned consumer (FP_ARITH=0):
+ *   - redwood_bt_h4_ring_push(): writes a complete H4 frame across wrap-around without per-byte loop.
+ *   - redwood_bt_h4_ring_take_aligned(): packs as many COMPLETE H4 frames as fit into `most`
+ *     bytes without splitting a trailing frame across Skywalk RX slots, while tracking any
+ *     in-flight split frame remainder (in_frame_rem_io) when a small reader (< frame_len) reads
+ *     in chunks, guaranteeing strict forward progress and 100% compatibility with small-buffer reads.
+ */
+static inline void
+redwood_bt_h4_ring_push(uint8_t *ring, uint32_t cap, uint32_t *in_idx_io,
+    const uint8_t *src, uint32_t len)
+{
+	if (ring == NULL || in_idx_io == NULL || src == NULL || len == 0u ||
+	    cap == 0u || (cap & (cap - 1u)) != 0u || len > cap) {
+		return;
+	}
+	uint32_t mask = cap - 1u;
+	uint32_t idx = *in_idx_io & mask;
+	uint32_t first = cap - idx;
+	if (first > len) {
+		first = len;
+	}
+	memcpy(ring + idx, src, first);
+	if (len > first) {
+		memcpy(ring, src + first, len - first);
+	}
+	*in_idx_io += len;
+}
+
+static uint32_t
+redwood_bt_h4_ring_peek_frame_len(const uint8_t *ring, uint32_t mask, uint32_t base, uint32_t avail)
+{
+	if (avail == 0u) {
+		return 0u;
+	}
+	uint8_t b0 = ring[base & mask];
+	if (b0 == QCA_HCI_PKT_EVT) {
+		if (avail < 3u) {
+			return 0u;
+		}
+		return 3u + (uint32_t)ring[(base + 2u) & mask];
+	}
+	if (b0 == QCA_HCI_PKT_SCO) {
+		if (avail < 4u) {
+			return 0u;
+		}
+		return 4u + (uint32_t)ring[(base + 3u) & mask];
+	}
+	if (b0 == QCA_HCI_PKT_ACL) {
+		if (avail < 5u) {
+			return 0u;
+		}
+		uint32_t pay = (uint32_t)ring[(base + 3u) & mask] |
+		    ((uint32_t)ring[(base + 4u) & mask] << 8);
+		return 5u + pay;
+	}
+	if (b0 == QCA_HCI_PKT_ISO) {
+		if (avail < 5u) {
+			return 0u;
+		}
+		uint32_t pay = ((uint32_t)ring[(base + 3u) & mask] |
+		    ((uint32_t)ring[(base + 4u) & mask] << 8)) & 0x3fffu;
+		return 5u + pay;
+	}
+	return 0u;
+}
+
+static uint32_t
+redwood_bt_h4_ring_take_aligned(const uint8_t *ring, uint32_t cap, uint32_t in_idx,
+    uint32_t *out_idx_io, uint32_t *in_frame_rem_io, uint8_t *dst, uint32_t most)
+{
+	if (ring == NULL || out_idx_io == NULL || dst == NULL || most == 0u ||
+	    cap == 0u || (cap & (cap - 1u)) != 0u) {
+		return 0u;
+	}
+	uint32_t out = *out_idx_io;
+	uint32_t avail = in_idx - out;
+	if (avail == 0u) {
+		if (in_frame_rem_io != NULL) {
+			*in_frame_rem_io = 0u;
+		}
+		return 0u;
+	}
+	if (avail > cap) {
+		avail = cap;
+	}
+	uint32_t mask = cap - 1u;
+	uint32_t rem = (in_frame_rem_io != NULL) ? *in_frame_rem_io : 0u;
+	uint32_t take = 0u;
+
+	if (rem > avail) {
+		rem = 0u;
+	}
+	if (rem > 0u) {
+		/* Finish an already-split oversized frame before aligning subsequent frames */
+		if (rem >= most) {
+			take = most;
+			rem -= most;
+		} else {
+			uint32_t pos = rem;
+			uint32_t aligned = rem;
+			while (pos < avail) {
+				uint32_t flen = redwood_bt_h4_ring_peek_frame_len(ring, mask,
+				    out + pos, avail - pos);
+				if (flen == 0u || flen > REDWOOD_BT_H4_MAX_FRAME || pos + flen > avail) {
+					break;
+				}
+				if (pos + flen > most) {
+					break;
+				}
+				pos += flen;
+				aligned = pos;
+			}
+			take = aligned;
+			rem = 0u;
+		}
+	} else if (avail <= most) {
+		take = avail;
+	} else {
+		uint32_t pos = 0u;
+		uint32_t aligned = 0u;
+		while (pos < avail) {
+			uint32_t flen = redwood_bt_h4_ring_peek_frame_len(ring, mask,
+			    out + pos, avail - pos);
+			if (flen == 0u || flen > REDWOOD_BT_H4_MAX_FRAME || pos + flen > avail) {
+				break;
+			}
+			if (pos + flen > most) {
+				if (aligned == 0u) {
+					/* First frame exceeds reader buffer: take `most` & track remainder */
+					take = most;
+					rem = flen - most;
+				}
+				break;
+			}
+			pos += flen;
+			aligned = pos;
+		}
+		if (take == 0u) {
+			take = (aligned > 0u) ? aligned : most;
+		}
+	}
+
+	uint32_t idx = out & mask;
+	uint32_t first = cap - idx;
+	if (first > take) {
+		first = take;
+	}
+	memcpy(dst, ring + idx, first);
+	if (take > first) {
+		memcpy(dst + first, ring, take - first);
+	}
+	*out_idx_io = out + take;
+	if (in_frame_rem_io != NULL) {
+		*in_frame_rem_io = rem;
+	}
+	return take;
+}
+
+/*
  * Non-mutating A2DP media frame detector over H4 HCI ACL TX packets:
  *   HCI ACL (5 B) -> L2CAP header (4 B, dynamic CID >= 0x0040) -> RTP v2 (>= 12 B,
  *   dynamic PT 96..127) -> AVDTP SBC (syncword 0x9c) or AAC (LATM/ADTS).
@@ -2696,12 +3003,27 @@ static volatile uint64_t g_bt_a2dp_last_at;
 static uint8_t  g_h4_ring[BT_H4_RING_CAP];
 static uint32_t g_h4_in;
 static uint32_t g_h4_out;
+static uint32_t g_h4_out_in_frame_rem;
 static struct redwood_bt_rx_filter_state g_h4_rx_filter;
 static struct redwood_bt_link_tracker g_h4_link_tracker;
 static struct redwood_bt_h4_rx_asm g_h4_rx_asm;
 static struct redwood_bt_h4_tx_state g_h4_tx_state;
 static struct redwood_bt_h4_cmd_reasm g_h4_tx_cmd_reasm;
+static struct redwood_bt_adv_cache g_h4_adv_cache;
 static volatile uint32_t g_bt_rx_fifo_overruns;
+#ifndef KERNEL
+static volatile uint32_t g_bt_mock_dark;
+#endif
+
+static inline bool
+bt_panel_is_dark(void)
+{
+#ifdef KERNEL
+	return hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+#else
+	return __atomic_load_n(&g_bt_mock_dark, __ATOMIC_ACQUIRE) != 0u;
+#endif
+}
 
 static struct {
 	enum redwood_bt_state          state;
@@ -2788,7 +3110,11 @@ static struct {
 	uint32_t                       s3_scan_cmds;
 	uint8_t                        s3_scan_enabled;
 	uint32_t                       s3_inq_cmds;
+	uint8_t                        s3_inq_active;
 	uint8_t                        s3_scan_en_mode;
+	uint32_t                       s3_adv_filtered;
+	uint32_t                       s3_h4_ring_hwm;
+	uint32_t                       s3_last_pull_committed;
 	uint32_t                       s3_h4_dropped;
 	uint32_t                       s3_hci_resets;
 	uint32_t                       s3_hid_policy_cmds;
@@ -3403,7 +3729,9 @@ bt_se14_pull(void)
 		char     name[24];
 	} dlog;
 	uint32_t got = 0;
+	uint32_t committed = 0;
 
+	g_bt.s3_last_pull_committed = 0u;
 	if (g_se14 == 0) {
 		return 0;
 	}
@@ -3413,8 +3741,22 @@ bt_se14_pull(void)
 	bool last_valid = (st & (1u << 31)) != 0;
 	uint32_t last_bytes = (st >> 28) & 7u;
 	bool to_h4 = __atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) != 0;
+	bool dark_now = false;
+	uint64_t now_ticks = 0ULL;
+	uint64_t a2dp_win_ticks = 0ULL;
+	uint64_t dark_dedup_ticks = 0ULL;
+	uint64_t audio_dedup_ticks = 0ULL;
+	uint64_t last_a2dp = 0ULL;
 
 	if (words != 0 && to_h4) {
+		dark_now = bt_panel_is_dark();
+		now_ticks = mach_absolute_time();
+		last_a2dp = __atomic_load_n(&g_bt_a2dp_last_at, __ATOMIC_ACQUIRE);
+		nanoseconds_to_absolutetime(2000000000ULL, &a2dp_win_ticks);
+		nanoseconds_to_absolutetime((uint64_t)REDWOOD_BT_ADV_DEDUP_DARK_MS * NSEC_PER_MSEC,
+		    &dark_dedup_ticks);
+		nanoseconds_to_absolutetime((uint64_t)REDWOOD_BT_ADV_DEDUP_AUDIO_MS * NSEC_PER_MSEC,
+		    &audio_dedup_ticks);
 		lck_mtx_lock(&g_h4_lock);
 	}
 	for (uint32_t i = 0; i < words; i++) {
@@ -3433,16 +3775,41 @@ bt_se14_pull(void)
 					g_bt.rx_ibs_dropped += (g_h4_rx_asm.ibs_dropped - ibs_before);
 				}
 				if (done) {
-					if ((BT_H4_RING_CAP - (g_h4_in - g_h4_out)) >= flen) {
-						for (uint32_t m = 0; m < flen; m++) {
-							g_h4_ring[g_h4_in++ & (BT_H4_RING_CAP - 1u)] =
-							    g_h4_rx_asm.buf[m];
+					uint32_t ring_used = g_h4_in - g_h4_out;
+					bool has_voice = (g_h4_rx_filter.sco_handle_cnt != 0u ||
+					    g_h4_rx_filter.iso_handle_cnt != 0u);
+					bool has_a2dp = (g_h4_rx_filter.acl_handle_cnt != 0u &&
+					    last_a2dp != 0ULL && now_ticks >= last_a2dp &&
+					    (now_ticks - last_a2dp) <= a2dp_win_ticks);
+					bool admitted = redwood_bt_rx_adv_admit(&g_h4_adv_cache,
+					    g_h4_rx_asm.buf, flen, ring_used, BT_H4_RING_CAP,
+					    dark_now, has_voice || has_a2dp, has_voice,
+					    now_ticks, dark_dedup_ticks, audio_dedup_ticks);
+					if (!admitted) {
+						__atomic_add_fetch(&g_bt.s3_adv_filtered, 1u, __ATOMIC_RELAXED);
+					} else if ((BT_H4_RING_CAP - ring_used) >= flen) {
+						redwood_bt_h4_ring_push(g_h4_ring, BT_H4_RING_CAP,
+						    &g_h4_in, g_h4_rx_asm.buf, flen);
+						committed += flen;
+						uint32_t used_after = g_h4_in - g_h4_out;
+						if (used_after > g_bt.s3_h4_ring_hwm) {
+							g_bt.s3_h4_ring_hwm = used_after;
 						}
 					} else {
 						g_bt.s3_h4_dropped += flen;
 						g_bt.rx_lost += flen;
 					}
-					if (dlog.kind == 0 && g_h4_rx_asm.buf[0] == QCA_HCI_PKT_EVT && flen >= 4u) {
+					if (g_h4_rx_asm.buf[0] == QCA_HCI_PKT_EVT && flen >= 4u) {
+						uint8_t ec_ctl = g_h4_rx_asm.buf[1];
+						if (ec_ctl == QCA_HCI_EVT_INQ_COMPLETE) {
+							__atomic_store_n(&g_bt.s3_inq_active, 0u, __ATOMIC_RELEASE);
+						} else if (ec_ctl == QCA_HCI_EVT_HW_ERROR) {
+							__atomic_store_n(&g_bt.s3_scan_enabled, 0u, __ATOMIC_RELEASE);
+							__atomic_store_n(&g_bt.s3_inq_active, 0u, __ATOMIC_RELEASE);
+						}
+					}
+					if (admitted && dlog.kind == 0 &&
+					    g_h4_rx_asm.buf[0] == QCA_HCI_PKT_EVT && flen >= 4u) {
 						const uint8_t *f = g_h4_rx_asm.buf;
 						uint8_t ec = f[1];
 						if (ec == QCA_HCI_EVT_LE_META && flen >= 15u &&
@@ -3572,6 +3939,7 @@ bt_se14_pull(void)
 	if (rearm_read) {
 		mmio_wr32(g_se14 + SE_GENI_S_CMD0, UART_START_READ_CMD);
 	}
+	g_bt.s3_last_pull_committed = committed;
 	return got;
 }
 
@@ -4148,11 +4516,13 @@ bt_h4_ring_reset_locked(void)
 {
 	g_h4_in = 0;
 	g_h4_out = 0;
+	g_h4_out_in_frame_rem = 0;
 	memset(&g_h4_rx_filter, 0, sizeof(g_h4_rx_filter));
 	memset(&g_h4_link_tracker, 0, sizeof(g_h4_link_tracker));
 	memset(&g_h4_rx_asm, 0, sizeof(g_h4_rx_asm));
 	memset(&g_h4_tx_state, 0, sizeof(g_h4_tx_state));
 	memset(&g_h4_tx_cmd_reasm, 0, sizeof(g_h4_tx_cmd_reasm));
+	redwood_bt_adv_cache_clear_entries(&g_h4_adv_cache);
 }
 
 static void
@@ -4163,6 +4533,7 @@ bt_h4_ring_reset(void)
 	lck_mtx_unlock(&g_h4_lock);
 	__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bt.s3_scan_enabled, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bt.s3_inq_active, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bt.s3_scan_en_mode, 0u, __ATOMIC_RELEASE);
 }
 
@@ -4171,8 +4542,10 @@ bt_h4_push_synthetic(const uint8_t *ev, uint32_t ev_len)
 {
 	lck_mtx_lock(&g_h4_lock);
 	if ((BT_H4_RING_CAP - (g_h4_in - g_h4_out)) >= ev_len) {
-		for (uint32_t i = 0; i < ev_len; i++) {
-			g_h4_ring[g_h4_in++ & (BT_H4_RING_CAP - 1u)] = ev[i];
+		redwood_bt_h4_ring_push(g_h4_ring, BT_H4_RING_CAP, &g_h4_in, ev, ev_len);
+		uint32_t used_after = g_h4_in - g_h4_out;
+		if (used_after > g_bt.s3_h4_ring_hwm) {
+			g_bt.s3_h4_ring_hwm = used_after;
 		}
 	} else {
 		g_bt.s3_h4_dropped += ev_len;
@@ -4240,6 +4613,12 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		if ((op == QCA_HCI_OP_LE_SET_SCAN_ENABLE || op == QCA_HCI_OP_LE_SET_EXT_SCAN_ENA) &&
 		    len >= 5u) {
 			__atomic_store_n(&g_bt.s3_scan_enabled, cmd[4], __ATOMIC_RELEASE);
+			if (cmd[4] != 0u) {
+				/* Fresh LE scan start: flush dedup table so every nearby peer reports immediately */
+				lck_mtx_lock(&g_h4_lock);
+				redwood_bt_adv_cache_clear_entries(&g_h4_adv_cache);
+				lck_mtx_unlock(&g_h4_lock);
+			}
 		}
 		if (scan_logged < 16u) {
 			scan_logged++;
@@ -4250,6 +4629,7 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		}
 	} else if (op == QCA_HCI_OP_INQUIRY || op == QCA_HCI_OP_INQUIRY_CANCEL) {
 		__atomic_add_fetch(&g_bt.s3_inq_cmds, 1u, __ATOMIC_RELAXED);
+		__atomic_store_n(&g_bt.s3_inq_active, (op == QCA_HCI_OP_INQUIRY) ? 1u : 0u, __ATOMIC_RELEASE);
 		if (inq_cmd_logged < 16u) {
 			inq_cmd_logged++;
 			if (op == QCA_HCI_OP_INQUIRY && len >= 9u) {
@@ -4284,9 +4664,11 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		g_h4_tx_state.a2dp_codec = REDWOOD_BT_A2DP_CODEC_NONE;
 		g_h4_tx_state.has_a2dp_handle = 0u;
 		g_h4_tx_state.a2dp_acl_handle = 0u;
+		redwood_bt_adv_cache_clear_entries(&g_h4_adv_cache);
 		lck_mtx_unlock(&g_h4_lock);
 		__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bt.s3_scan_enabled, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bt.s3_inq_active, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bt.s3_scan_en_mode, 0u, __ATOMIC_RELEASE);
 		if (resets <= 8u) {
 			say("bt: s3 host HCI_Reset (0x0c03) #%u (cleared active ACL/SCO/ISO handles)\n",
@@ -4470,9 +4852,8 @@ redwood_bt_sk_take(uint8_t *p, uint32_t most)
 		return 0;
 	}
 	lck_mtx_lock(&g_h4_lock);
-	while (taken < most && g_h4_in != g_h4_out) {
-		p[taken++] = g_h4_ring[g_h4_out++ & (BT_H4_RING_CAP - 1u)];
-	}
+	taken = redwood_bt_h4_ring_take_aligned(g_h4_ring, BT_H4_RING_CAP, g_h4_in,
+	    &g_h4_out, &g_h4_out_in_frame_rem, p, most);
 	ref_before = g_h4_rx_filter.refused_cnt;
 	uint32_t disconn_before = g_h4_rx_filter.disconn_evts;
 	uint32_t hwe_before = g_h4_rx_filter.hw_err_evts;
@@ -5166,24 +5547,64 @@ bt_pump_sleep_us_w18(uint32_t w14_us, uint32_t pulled, bool recent_io, bool clie
 	return (w14_us < standby) ? standby : w14_us;
 }
 
+/*
+ * Wave-20 audio anti-jitter & dark-screen LE scan power policy (layered atop w18 without
+ * altering base / v26 / w14 / w18 invariants):
+ *   1. Active voice (HFP SCO / LE Audio ISO): tighten ceiling to 2500 us (2.5 ms, 0 leeway)
+ *      so both 3.75 ms HV3 SCO and 7.5 ms 2-EV3 eSCO intervals drain >= 1.5x per T_sco.
+ *   2. Pending RX backlog in g_h4_ring while client attached (Skywalk slots temporarily full):
+ *      cap sleep to 2000 us (2 ms, 0 leeway) so buffered H4 frames never stall 45-200 ms.
+ *   3. Active A2DP media streaming (including screen-off playback): cap sleep to 8000 us
+ *      (8 ms, 0 leeway) so Number-Of-Completed-Packets (0x13) credits return promptly instead
+ *      of stalling 45-56 ms under dark-screen backoff.
+ *   4. Dark screen + no active links + scanning + zero newly committed bytes in this burst:
+ *      converge low-rate background scan recent_io from 1 ms spin to 16 ms (-94% wakeups)
+ *      before dropping to v26 200 ms dark idle.
+ */
+static inline uint32_t
+bt_pump_sleep_us_w20(uint32_t w18_us, uint32_t committed_bytes, bool recent_io, bool client_attached,
+    bool dark, bool has_active_link, bool scan_active, bool has_voice_link, bool a2dp_active,
+    bool has_rx_backlog)
+{
+	uint32_t out = w18_us;
+
+	if (has_voice_link) {
+		return (out > 2500u) ? 2500u : out;
+	}
+	if (has_rx_backlog && client_attached) {
+		return (out > 2000u) ? 2000u : out;
+	}
+	if (a2dp_active && has_active_link && client_attached) {
+		return (out > 8000u) ? 8000u : out;
+	}
+	if (dark && client_attached && !has_active_link && scan_active &&
+	    committed_bytes == 0u && recent_io && out < 16000u) {
+		return 16000u;
+	}
+	return out;
+}
+
 static volatile uint32_t g_bt_cdev_active;
 
 static void
 bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 {
 	uint64_t active_window;
+	uint64_t a2dp_window;
 	uint32_t dark_idle_ms = BT_DARK_IDLE_DEFAULT_MS;
 	uint32_t v26_coal = 1u;
 
 	(void)PE_parse_boot_argn("bt_dark_idle_ms", &dark_idle_ms, sizeof(dark_idle_ms));
 	(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
 	nanoseconds_to_absolutetime(250ULL * NSEC_PER_MSEC, &active_window);
+	nanoseconds_to_absolutetime(2000ULL * NSEC_PER_MSEC, &a2dp_window);
 	while (!__atomic_load_n(&g_bt_leaving, __ATOMIC_ACQUIRE)) {
 		if (!__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE)) {
 			bt_pump_wait_us(500000u, 100000u);
 			continue;
 		}
 		uint32_t pulled = 0;
+		uint32_t committed = 0;
 		bool has_data = false;
 		bool has_active_link = false;
 		bool has_voice_link = false;
@@ -5191,12 +5612,13 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 		if (lck_mtx_try_lock(&g_bt_lock)) {
 			if (__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) &&
 			    g_bt.state == REDWOOD_BT_STATE_READY && g_se14 != 0) {
-				for (unsigned burst = 0; burst < 16u; burst++) {
+				for (unsigned burst = 0; burst < 32u && pulled < 8192u; burst++) {
 					uint32_t got = bt_se14_pull();
 					if (got == 0) {
 						break;
 					}
 					pulled += got;
+					committed += g_bt.s3_last_pull_committed;
 				}
 			}
 			lck_mtx_unlock(&g_bt_lock);
@@ -5208,7 +5630,7 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 		has_active_link = (g_h4_rx_filter.acl_handle_cnt != 0u || has_voice_link);
 		lck_mtx_unlock(&g_h4_lock);
 
-		if (pulled != 0) {
+		if (committed != 0u) {
 			__atomic_store_n(&g_bt_last_io_at, mach_absolute_time(), __ATOMIC_RELEASE);
 		}
 		if (has_data && (__atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE) != 0 ||
@@ -5218,19 +5640,25 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 
 		uint64_t now = mach_absolute_time();
 		uint64_t last_io = __atomic_load_n(&g_bt_last_io_at, __ATOMIC_ACQUIRE);
-		bool recent_io = (pulled != 0) || (now >= last_io && (now - last_io) < active_window);
+		uint64_t last_a2dp = __atomic_load_n(&g_bt_a2dp_last_at, __ATOMIC_ACQUIRE);
+		bool recent_io = (committed != 0u) || (now >= last_io && (now - last_io) < active_window);
+		bool a2dp_active = has_active_link && last_a2dp != 0ULL &&
+		    now >= last_a2dp && (now - last_a2dp) <= a2dp_window;
 		bool client_attached = (__atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE) != 0 ||
 		    __atomic_load_n(&g_bt_cdev_active, __ATOMIC_ACQUIRE) != 0);
-		bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
-		bool scan_active = (__atomic_load_n(&g_bt.s3_scan_enabled, __ATOMIC_ACQUIRE) != 0u);
+		bool dark = bt_panel_is_dark();
+		bool scan_active = (__atomic_load_n(&g_bt.s3_scan_enabled, __ATOMIC_ACQUIRE) != 0u ||
+		    __atomic_load_n(&g_bt.s3_inq_active, __ATOMIC_ACQUIRE) != 0u);
 		bool coalesce = (v26_coal != 0u);
-		uint32_t base_us = bt_pump_sleep_us(pulled, recent_io, client_attached, dark);
-		uint32_t sleep_us = bt_pump_sleep_us_v26(base_us, pulled, recent_io, client_attached,
+		uint32_t base_us = bt_pump_sleep_us(committed, recent_io, client_attached, dark);
+		uint32_t sleep_us = bt_pump_sleep_us_v26(base_us, committed, recent_io, client_attached,
 		    dark, has_active_link, dark_idle_ms);
-		sleep_us = bt_pump_sleep_us_w14(sleep_us, pulled, recent_io, client_attached,
+		sleep_us = bt_pump_sleep_us_w14(sleep_us, committed, recent_io, client_attached,
 		    dark, has_active_link, scan_active, has_voice_link);
-		sleep_us = bt_pump_sleep_us_w18(sleep_us, pulled, recent_io, client_attached,
+		sleep_us = bt_pump_sleep_us_w18(sleep_us, committed, recent_io, client_attached,
 		    dark, has_active_link, scan_active, has_voice_link);
+		sleep_us = bt_pump_sleep_us_w20(sleep_us, committed, recent_io, client_attached,
+		    dark, has_active_link, scan_active, has_voice_link, a2dp_active, has_data);
 		if (sleep_us <= 1000u) {
 			bt_sleep_us(sleep_us);
 		} else {
@@ -5284,6 +5712,7 @@ bt_kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unit
 	bt_h4_ring_reset_locked();
 	__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bt.s3_scan_enabled, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bt.s3_inq_active, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bt.s3_scan_en_mode, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_bt_kctl_up, 1u, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&g_h4_lock);
@@ -5318,6 +5747,7 @@ bt_kctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *uni
 		__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bt_last_io_at, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bt.s3_scan_enabled, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_bt.s3_inq_active, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_bt.s3_scan_en_mode, 0u, __ATOMIC_RELEASE);
 	}
 	if (disc_logged++ < 8u) {
@@ -5760,7 +6190,7 @@ redwood_bt_format_stats(char *buf, size_t cap)
 	static const char *const state_names[5] = { "idle", "probing", "ready", "off", "error" };
 	size_t pos = 0;
 	uint32_t supp_p = 0, ref_cnt = 0, adv_cnt = 0, inq_cnt = 0, inq_comp = 0;
-	uint32_t h4_ok = 0, h4_resync = 0;
+	uint32_t h4_ok = 0, h4_resync = 0, h4_hwm = 0;
 	uint32_t acl_tx = 0, acl_rx = 0, sco_tx = 0, sco_rx = 0, iso_tx = 0, iso_rx = 0, hwe_cnt = 0;
 	uint8_t acl_cnt = 0, sco_cnt = 0, iso_cnt = 0, sco_am = 0;
 	uint16_t ref_op = 0;
@@ -5799,6 +6229,7 @@ redwood_bt_format_stats(char *buf, size_t cap)
 	}
 	h4_ok = g_h4_rx_asm.frames_ok;
 	h4_resync = g_h4_rx_asm.resync_drops;
+	h4_hwm = g_bt.s3_h4_ring_hwm;
 	acl_tx = g_h4_tx_state.acl_pkts;
 	sco_tx = g_h4_tx_state.sco_pkts;
 	iso_tx = g_h4_tx_state.iso_pkts;
@@ -5861,10 +6292,11 @@ redwood_bt_format_stats(char *buf, size_t cap)
 	    __atomic_load_n(&g_bt.s3_inq_cmds, __ATOMIC_RELAXED), inq_comp,
 	    (unsigned)__atomic_load_n(&g_bt.s3_scan_en_mode, __ATOMIC_ACQUIRE));
 	pos = buf_append(buf, cap, pos,
-	    "adv=%u,inq=%u,h4=%u/%u,acl=%u/%u,sco=%u/%u,iso=%u/%u,hwe=%u,p18=%u,ref=%u/%#x:%#x) "
+	    "adv=%u,advf=%u,inq=%u,h4=%u/%u,hwm=%u,acl=%u/%u,sco=%u/%u,iso=%u/%u,hwe=%u,p18=%u,ref=%u/%#x:%#x) "
 	    "aud(acl=%u,sco=%u,iso=%u,am=%u,cmd=%u,rst=%u,hid=%u,nrdy=%u,kw=%u) "
 	    "shared_rails_touched=%u",
-	    adv_cnt, inq_cnt, h4_ok, h4_resync,
+	    adv_cnt, __atomic_load_n(&g_bt.s3_adv_filtered, __ATOMIC_RELAXED),
+	    inq_cnt, h4_ok, h4_resync, h4_hwm,
 	    acl_tx, acl_rx, sco_tx, sco_rx, iso_tx, iso_rx, hwe_cnt,
 	    supp_p, ref_cnt, (unsigned)ref_op, (unsigned)ref_st,
 	    (unsigned)acl_cnt, (unsigned)sco_cnt, (unsigned)iso_cnt, (unsigned)sco_am,
