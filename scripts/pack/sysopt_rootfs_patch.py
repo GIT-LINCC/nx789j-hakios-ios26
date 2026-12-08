@@ -286,6 +286,10 @@ PROTECTED_CORE_DAEMON_LABELS = PROTECTED_APS_DAEMON_LABELS | frozenset({
     "com.apple.dasd",
     "com.apple.mobileactivationd",
     "com.apple.donotdisturbd",
+    # Wave 23: com.apple.followupd MUST remain enabled so boot-time CoreFollowUp badge
+    # reconciliation zeroes SpringBoard's Settings icon badge; disabling followupd orphans
+    # badge "1" permanently (Lakr233/vphone-cli post_setup_signin_and_appstore.md).
+    "com.apple.followupd",
 })
 
 SEARCHD_REQUIRED_MACH_SERVICES = (
@@ -308,6 +312,24 @@ DASD_REQUIRED_EVENT_STREAM = "com.apple.bg.system.task"
 
 STORM_DAEMON_THROTTLE_SECS = 60
 STORM_DAEMON_EXIT_TIMEOUT_SECS = 5
+
+# Wave 23: Unactivated push/Alloy/notification wakeup MachServices on com.apple.appleidsetupd.
+# Manual Settings Apple ID sign-in & App Store login rely on akd/appleaccountd/accountsd/
+# amsaccountsd (NOT appleidsetupd, which drives proximity setup and CoreFollowUp nags).
+APPLEIDSETUPD_FORBIDDEN_MACH_TOKENS = (
+    ".aps",
+    "com.apple.aps.",
+    "-idswake",
+    ".alloy.",
+    "usernotifications.delegate",
+)
+
+
+def _is_forbidden_appleidsetupd_service(service_name: str) -> bool:
+    low = service_name.lower()
+    if low.endswith(".aps") or low.endswith("-idswake"):
+        return True
+    return any(tok in low for tok in APPLEIDSETUPD_FORBIDDEN_MACH_TOKENS)
 
 
 def _publishes_event_stream(val: Any, stream: str) -> bool:
@@ -1347,6 +1369,100 @@ def patch_dasd_plist(raw_bytes: bytes, mode: str = "throttle") -> tuple[bytes, d
     }
 
 
+def patch_appleidsetupd_plist(raw_bytes: bytes, mode: str = "disable") -> tuple[bytes, dict[str, Any]]:
+    """Harden com.apple.appleidsetupd.plist (Settings red-badge / proximity-setup follow-up).
+
+    Empirical upstream & NX789J findings:
+      - com.apple.appleidsetupd drives only proximity setup & CoreFollowUp "Finish Setting Up"
+        prompts (0 live spawns across 63 NX789J v58 boot/runtime logs, including signed-in
+        App Store runs). Manual Settings Apple ID sign-in and App Store rely on com.apple.akd,
+        com.apple.appleaccountd, com.apple.accountsd, and com.apple.amsaccountsd.
+      - Disabling com.apple.appleidsetupd while keeping com.apple.followupd enabled prevents
+        re-posting the Settings red badge "1" and strips 7 unused MachServices (incl.
+        com.apple.aps.appleidsetup, com.apple.private.alloy.remoteappleidsetup-idswake, and
+        com.apple.usernotifications.delegate.com.apple.appleidsetup.notifications).
+      - Modes:
+          * "disable" (default): double-barrier disable (Disabled=True, RunAtLoad=False,
+            MachServices & launch triggers stripped).
+          * "prune-only": keeps local setup/repair XPC services on-demand while stripping
+            .aps / -idswake / .alloy. / usernotifications.delegate push/notification wakeups.
+          * "stock": instant 1-flag rollback (returns plist untouched).
+    """
+    if mode not in ("disable", "prune-only", "stock"):
+        raise ValueError(f"unsupported appleidsetupd mode: {mode!r}")
+
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or orig.get("Label") != "com.apple.appleidsetupd":
+        raise ValueError("input plist is not com.apple.appleidsetupd")
+
+    orig_ms = orig.get("MachServices")
+    orig_ms_count = len(orig_ms) if isinstance(orig_ms, dict) else 0
+    if mode == "stock":
+        return raw_bytes, {
+            "label": "com.apple.appleidsetupd",
+            "mode": "stock",
+            "disabled": orig.get("Disabled") is True,
+            "mach_services_kept": orig_ms_count,
+        }
+
+    if mode == "disable":
+        out, rep = patch_disable_cloudkit_storm_plist(raw_bytes)
+        rep["mode"] = "disable"
+        return out, rep
+
+    # mode == "prune-only": preserve local on-demand XPC, strip APS / Alloy-idswake / notification delegate
+    if not isinstance(orig_ms, dict) or not orig_ms:
+        raise ValueError("com.apple.appleidsetupd.plist missing MachServices for prune-only mode")
+
+    patched = copy.deepcopy(orig)
+    removed_keys: list[str] = []
+    for k in ("Disabled", "KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks", "AppIntents"):
+        if k in patched:
+            patched.pop(k, None)
+            removed_keys.append(k)
+
+    kept_ms = {svc: val for svc, val in orig_ms.items() if not _is_forbidden_appleidsetupd_service(svc)}
+    dropped_ms = sorted(svc for svc in orig_ms if _is_forbidden_appleidsetupd_service(svc))
+    if not kept_ms:
+        raise ValueError("com.apple.appleidsetupd.plist has no local MachServices left after prune-only")
+
+    patched["MachServices"] = kept_ms
+    patched["RunAtLoad"] = False
+    patched["EnablePressuredExit"] = True
+    patched["EnableTransactions"] = True
+    patched["ThrottleInterval"] = STORM_DAEMON_THROTTLE_SECS
+    patched["ExitTimeOut"] = STORM_DAEMON_EXIT_TIMEOUT_SECS
+    patched["StandardOutPath"] = "/dev/null"
+    patched["StandardErrorPath"] = "/dev/null"
+    patched["UserName"] = str(patched.get("UserName") or "mobile")
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == "com.apple.appleidsetupd"
+    assert check.get("Disabled") is not True
+    assert check["RunAtLoad"] is False
+    assert check["EnablePressuredExit"] is True
+    assert check["EnableTransactions"] is True
+    assert check["ThrottleInterval"] == STORM_DAEMON_THROTTLE_SECS
+    assert check["ExitTimeOut"] == STORM_DAEMON_EXIT_TIMEOUT_SECS
+    for svc in check["MachServices"]:
+        assert not _is_forbidden_appleidsetupd_service(svc), f"leaked forbidden appleidsetupd service {svc}"
+
+    return out, {
+        "label": check["Label"],
+        "mode": "prune-only",
+        "disabled": False,
+        "run_at_load": False,
+        "throttle_interval": check["ThrottleInterval"],
+        "exit_timeout": check["ExitTimeOut"],
+        "removed_keys": removed_keys,
+        "dropped_services": dropped_ms,
+        "mach_services_orig": orig_ms_count,
+        "mach_services_kept": len(check["MachServices"]),
+        "kept_services": sorted(check["MachServices"].keys()),
+    }
+
+
 def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     """Apply 8 GiB NX789J Jetsam budget tuning to com.apple.jetsamproperties.V53.plist (bplist00)."""
     orig = plistlib.loads(raw_bytes)
@@ -1719,6 +1835,24 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
                     "RunAtLoad": d.get("RunAtLoad"),
                     "KeepAlive": d.get("KeepAlive"),
                 })
+        elif label == "com.apple.appleidsetupd":
+            ms_dict = d.get("MachServices") if isinstance(d.get("MachServices"), dict) else {}
+            bad_svcs = sorted(s for s in ms_dict if _is_forbidden_appleidsetupd_service(s))
+            if (
+                bad_svcs
+                or d.get("RunAtLoad") is True
+                or d.get("KeepAlive")
+                or d.get("LaunchEvents")
+                or d.get("PublishesEvents")
+                or d.get("BackgroundTasks")
+            ):
+                respawn_risks.append({
+                    "label": label,
+                    "reason": "appleidsetupd_wakeup_or_redbadge_risk",
+                    "forbidden_mach_services": bad_svcs,
+                    "RunAtLoad": d.get("RunAtLoad"),
+                    "KeepAlive": d.get("KeepAlive"),
+                })
         elif label in V29_FORBIDDEN_DAEMON_LABELS:
             respawn_risks.append({
                 "label": label,
@@ -1760,6 +1894,15 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
                 "immediate_services": imm_sk,
             })
 
+    # Wave 23: Settings red-badge reconciliation invariant (Lakr233/vphone-cli measured proof):
+    # com.apple.followupd MUST remain enabled so boot-time badge reconciliation clears Settings
+    # badge "1"; disabling followupd leaves SpringBoard's icon badge permanently orphaned.
+    if "com.apple.followupd" in disabled_daemons:
+        respawn_risks.append({
+            "label": "com.apple.followupd",
+            "reason": "followupd_disabled_redbadge_orphan_risk",
+        })
+
     all_overlaps = {svc: owners for svc, owners in mach_owners.items() if len(owners) > 1}
     # Stock iOS plists legitimately share system-app MachServices across boot shells
     # (SpringBoard / ClarityBoard / checkerboard / devicerecoveryassistant).
@@ -1774,6 +1917,7 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
                 "com.apple.akd",
                 "com.apple.searchd",
                 "com.apple.dasd",
+                "com.apple.followupd",
             )
             or label.startswith("com.redwood.")
         )
@@ -1804,12 +1948,15 @@ def apply_to_launch_daemons_dir(
     cloudkit_storm_mode: str = "disable",
     dasd_mode: str = "throttle",
     searchd_mode: str = "on-demand",
+    appleidsetupd_mode: str = "disable",
 ) -> dict[str, Any]:
-    """Apply LaunchDaemons (bluetoothd, sharingd, CloudKit storm v56, dasd, searchd) and Jetsam V53 tuning."""
+    """Apply LaunchDaemons (bluetoothd, sharingd, CloudKit storm v56, dasd, searchd, appleidsetupd) and Jetsam V53 tuning."""
     if cloudkit_storm_mode not in ("disable", "prune-only", "off"):
         raise ValueError(f"unsupported cloudkit_storm_mode: {cloudkit_storm_mode!r}")
     if searchd_mode not in ("on-demand", "off"):
         raise ValueError(f"unsupported searchd_mode: {searchd_mode!r}")
+    if appleidsetupd_mode not in ("disable", "prune-only", "stock"):
+        raise ValueError(f"unsupported appleidsetupd_mode: {appleidsetupd_mode!r}")
 
     btd_path = ld_dir / "com.apple.bluetoothd.plist"
     sharingd_path = ld_dir / "com.apple.sharingd.plist"
@@ -1818,6 +1965,7 @@ def apply_to_launch_daemons_dir(
     homed_path = ld_dir / "com.apple.homed.plist"
     dasd_path = ld_dir / "com.apple.dasd.plist"
     searchd_path = ld_dir / "com.apple.searchd.plist"
+    appleidsetupd_path = ld_dir / "com.apple.appleidsetupd.plist"
     xpc_sink_path = ld_dir / "com.redwood.xpc-sink.plist"
     jetsam_path = ld_dir / "com.apple.jetsamproperties.V53.plist"
     result: dict[str, Any] = {
@@ -1826,6 +1974,7 @@ def apply_to_launch_daemons_dir(
         "cloudkit_storm_mode": cloudkit_storm_mode,
         "dasd_mode": dasd_mode,
         "searchd_mode": searchd_mode,
+        "appleidsetupd_mode": appleidsetupd_mode,
     }
 
     if btd_path.is_file():
@@ -1947,6 +2096,18 @@ def apply_to_launch_daemons_dir(
     else:
         result["searchd"] = {"skipped": "file_not_found"}
 
+    if appleidsetupd_path.is_file():
+        new_aid, aid_rep = patch_appleidsetupd_plist(
+            appleidsetupd_path.read_bytes(),
+            mode=appleidsetupd_mode,
+        )
+        if not dry_run and appleidsetupd_mode != "stock":
+            appleidsetupd_path.write_bytes(new_aid)
+            os.chmod(appleidsetupd_path, 0o644)
+        result["appleidsetupd"] = aid_rep
+    else:
+        result["appleidsetupd"] = {"skipped": "file_not_found"}
+
     if jetsam_path.is_file():
         new_jet, jet_rep = patch_jetsam_v53_plist(jetsam_path.read_bytes())
         if not dry_run:
@@ -1989,6 +2150,12 @@ def main(argv: list[str] | None = None) -> int:
         default="on-demand",
         help="v56 searchd policy (default: on-demand, keeps 7 foreground Spotlight services, strips .background)",
     )
+    ap.add_argument(
+        "--appleidsetupd-mode",
+        choices=("disable", "prune-only", "stock"),
+        default="disable",
+        help="Wave 23 appleidsetupd policy (default: disable while keeping followupd enabled for Settings badge zeroing; prune-only/stock for rollback)",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Validate and print planned diff without modifying files")
     ap.add_argument("--verify-only", action="store_true", help="Audit LaunchDaemons dir for collisions & respawn risks")
     args = ap.parse_args(argv)
@@ -2009,6 +2176,7 @@ def main(argv: list[str] | None = None) -> int:
         cloudkit_storm_mode=args.cloudkit_storm_mode,
         dasd_mode=args.dasd_mode,
         searchd_mode=args.searchd_mode,
+        appleidsetupd_mode=args.appleidsetupd_mode,
     )
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0
