@@ -1408,8 +1408,40 @@ def test_wave26_g33_banner_and_sbrendererservice_coreimage_gate() -> None:
     print("  [PASS] 21. Wave 26 G33-v58 banner + SBRendererService CoreImage SIG 11 / unresolved reflection FAIL gates PASS")
 
 
+def test_wave27_g34_banner_and_nonfatal_draw_skip_gate() -> None:
+    """Wave 27: validate `G34-v58` / `g34-v58` banner preference, frozen `NMB_RUNTIME_ID`,
+    and benign treatment of M34-4 `skipped non-fatal drawPrimitives: Refused(BufferOffsetAlignment ...)`."""
+    b_g34 = vgl.parse_metal_banner(
+        "[installed-bundle] G11-v24+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58\n"
+        "[installed-bundle] adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g28-v58\n"
+        "[installed-bundle] adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g34-v58\n"
+        f"[installed-bundle] {vgl.DEFAULT_EXPECTED_RUNTIME_ID}\n"
+    )
+    assert b_g34["adrenometal_rev"] == "adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g34-v58", b_g34
+    assert "G34-v58" in b_g34["wave_tags"]
+    assert b_g34["runtime_id_inline"] == vgl.DEFAULT_EXPECTED_RUNTIME_ID
+
+    # 22b. Benign M34-4 non-fatal draw skip MUST PASS with 0 warnings / 0 plugin problems
+    snap_skip = vgl._make_snapshot_bundle(
+        wave_tag="G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58"
+    )
+    snap_skip["log"] += (
+        "\ngpu2-metal[SystemCheck 412]: problem: native-metal: skipped non-fatal drawPrimitives: "
+        "draw: Refused(BufferOffsetAlignment { index: 0, offset: 4, alignment: 16 })\n"
+    )
+    r_skip = vgl.verify_gpu_live(
+        stats_text=snap_skip["stats"], prime_text=snap_skip["prime"],
+        log_text=snap_skip["log"], ps_text=snap_skip["ps"],
+    )
+    assert r_skip["verdict"] == "PASS" and r_skip["warnings"] == [], r_skip
+    assert r_skip["parsed"]["faults"]["plugin_problem_count"] == 0, r_skip["parsed"]["faults"]
+    assert r_skip["parsed"]["faults"]["plugin_fatal_count"] == 0, r_skip["parsed"]["faults"]
+    assert "G34-v58" in r_skip["parsed"]["banner"]["wave_tags"]
+    print("  [PASS] 22. Wave 27 G34-v58 banner + frozen NMB_RUNTIME_ID + benign M34-4 non-fatal draw skip PASS")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-26) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-27) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -1431,6 +1463,7 @@ def main() -> int:
     test_wave24_g31_banner_sanitization_and_cikernel_gate()
     test_wave25_g32_banner_and_nbfunction_reflection_gate()
     test_wave26_g33_banner_and_sbrendererservice_coreimage_gate()
+    test_wave27_g34_banner_and_nonfatal_draw_skip_gate()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 

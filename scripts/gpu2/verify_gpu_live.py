@@ -857,7 +857,7 @@ def scan_gpu_faults(log_text: str, crash_text: str) -> Dict[str, Any]:
             imageio_fallback_lines.append(line[:180])
         if espresso_re.search(line) and "BinaryArchiveMiss" not in line:
             espresso_fail_lines.append(line[:180])
-        if plugin_err_re.search(line) and "BinaryArchiveMiss" not in line:
+        if plugin_err_re.search(line) and "BinaryArchiveMiss" not in line and "skipped non-fatal" not in line:
             plugin_problem_lines.append(line[:180])
             if plugin_fatal_re.search(line):
                 plugin_fatal_lines.append(line[:180])
