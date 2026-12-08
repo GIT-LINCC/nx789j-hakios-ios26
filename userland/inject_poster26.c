@@ -29,6 +29,9 @@
 #define RW_POSTER_ROLE_LOCKSCREEN      "PRPosterRoleLockScreen"
 #define RW_POSTER_GALLERY_MAX_ITEMS_PER_EXT 4u
 #define RW_POSTER_GALLERY_PURGE_MARKER ".rw_v30_safe_gallery"
+#define RW_POSTER_MH_EXECUTE           2u
+#define RW_POSTER_MH_BUNDLE            8u
+#define RW_POSTER_SVC_PROBE_TTL_MS     15000LL
 
 /* Verified 23G90 lightweight, fast-rendering, zero-crash gallery poster extensions */
 static const char *const k_rw_safe_gallery_exts[] = {
@@ -133,6 +136,98 @@ rw_poster_is_gallery_cache_plist_name(const char *name)
 	return len > 6u && strcmp(name + len - 6u, ".plist") == 0;
 }
 
+/* ---- Wave 17: verbosity, dyld add_image replay/image filter, and Mach service probe cache ---- */
+
+static inline bool
+rw_poster_verbose_enabled(const char *env_val)
+{
+	if (env_val == NULL || env_val[0] == '\0') {
+		return false;
+	}
+	return strcmp(env_val, "1") == 0 ||
+	       strcmp(env_val, "true") == 0 || strcmp(env_val, "TRUE") == 0 ||
+	       strcmp(env_val, "yes") == 0 || strcmp(env_val, "YES") == 0 ||
+	       strcmp(env_val, "on") == 0 || strcmp(env_val, "ON") == 0;
+}
+
+static inline bool
+rw_poster_all_hooks_done(
+    bool is_posterboard,
+    bool fix_enabled,
+    bool pui_patched,
+    bool gal_patched,
+    bool basic_patched,
+    bool init_patched,
+    bool store_patched)
+{
+	if (!pui_patched) {
+		return false;
+	}
+	if (!is_posterboard || !fix_enabled) {
+		return true;
+	}
+	return gal_patched && basic_patched && init_patched && store_patched;
+}
+
+static inline bool
+rw_poster_image_wants_probe(
+    bool in_register,
+    bool all_done,
+    uint32_t filetype,
+    bool has_dylib_id,
+    const char *base_name)
+{
+	if (in_register || all_done) {
+		return false;
+	}
+	if (!has_dylib_id) {
+		return filetype == RW_POSTER_MH_BUNDLE || filetype == RW_POSTER_MH_EXECUTE;
+	}
+	if (base_name == NULL || base_name[0] == '\0') {
+		return false;
+	}
+	return strstr(base_name, "Poster") != NULL || strstr(base_name, "poster") != NULL;
+}
+
+typedef struct {
+	bool initialized;
+	bool available;
+	int64_t next_probe_ms;
+} rw_poster_svc_probe_cache_t;
+
+static inline bool
+rw_poster_svc_probe_should_query(const rw_poster_svc_probe_cache_t *c, int64_t now_ms)
+{
+	if (c == NULL || !c->initialized) {
+		return true;
+	}
+	return now_ms >= c->next_probe_ms;
+}
+
+static inline void
+rw_poster_svc_probe_record(
+    rw_poster_svc_probe_cache_t *c,
+    bool available,
+    int64_t now_ms,
+    int64_t ttl_ms)
+{
+	if (c == NULL) {
+		return;
+	}
+	if (ttl_ms < 0LL) {
+		ttl_ms = 0LL;
+	}
+	c->initialized = true;
+	c->available = available;
+	c->next_probe_ms = (now_ms <= INT64_MAX - ttl_ms) ? (now_ms + ttl_ms) : INT64_MAX;
+}
+
+static inline bool
+rw_poster_should_log_routine(uint32_t prior_count, bool verbose)
+{
+	return verbose && prior_count == 0u;
+}
+
 #ifndef RW_POSTER_HOST_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -141,6 +236,7 @@ rw_poster_is_gallery_cache_plist_name(const char *name)
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -148,21 +244,31 @@ rw_poster_is_gallery_cache_plist_name(const char *name)
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
+
+_Static_assert(RW_POSTER_MH_EXECUTE == MH_EXECUTE && RW_POSTER_MH_BUNDLE == MH_BUNDLE,
+    "Mach-O filetype constants mismatch");
 
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 
 static os_unfair_lock g_poster_lock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock g_svc_probe_lock = OS_UNFAIR_LOCK_INIT;
+static rw_poster_svc_probe_cache_t g_face_svc_cache = { false, false, 0LL };
 static bool g_pui_patched = false;
 static bool g_pbf_gallery_patched = false;
 static bool g_pbf_basic_patched = false;
 static bool g_pbf_initial_patched = false;
 static bool g_pbf_store_patched = false;
+static volatile int g_all_hooks_done = 0;
+static volatile int g_in_add_image_register = 0;
+static volatile int g_gallery_cache_checked = 0;
 static bool g_is_posterboard = false;
 static bool g_v29_poster_fix = true;
+static bool g_poster_verbose = false;
 static volatile int g_log_gallery = 0;
-static volatile int g_log_gallery_filter = 0;
+static volatile uint32_t g_log_gallery_filter = 0;
 static volatile int g_log_initial = 0;
 static volatile int g_persisted_checked = 0;
 
@@ -191,7 +297,7 @@ rw_poster_say(const char *fmt, ...)
 		n = (int)sizeof(line) - 1;
 	}
 	(void)write(2, line, (size_t)n);
-	fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
 	if (fd >= 0) {
 		(void)write(fd, line, (size_t)n);
 		(void)close(fd);
@@ -219,37 +325,71 @@ rw_poster_nsstr_cstr(id obj, char *buf, size_t sz)
 	return CFStringGetCString((CFStringRef)obj, buf, (CFIndex)sz, kCFStringEncodingUTF8) != false;
 }
 
+typedef kern_return_t (*rw_poster_bs_lookup_fn)(mach_port_t, const char *, mach_port_t *);
+static rw_poster_bs_lookup_fn g_poster_bs_lookup = NULL;
+static dispatch_once_t g_poster_bs_once;
+
+static void
+rw_poster_resolve_bs_lookup(void *ctx)
+{
+	(void)ctx;
+	g_poster_bs_lookup = (rw_poster_bs_lookup_fn)dlsym(RTLD_DEFAULT, "bootstrap_look_up");
+}
+
+static int64_t
+rw_poster_monotonic_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_UPTIME_RAW, &ts) == 0) {
+		return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+	}
+	return 0LL;
+}
+
 static bool
 rw_poster_mach_service_available(const char *svc_name)
 {
-	typedef kern_return_t (*bs_lookup_fn)(mach_port_t, const char *, mach_port_t *);
-	static bs_lookup_fn fn_lookup = NULL;
-	static volatile int resolved = 0;
 	mach_port_t bp = MACH_PORT_NULL;
 	mach_port_t sp = MACH_PORT_NULL;
 	kern_return_t kr;
 	bool ok = false;
+	bool is_face_svc;
+	int64_t now_ms = 0LL;
 
 	if (svc_name == NULL || svc_name[0] == '\0') {
 		return false;
 	}
-	if (!__atomic_load_n(&resolved, __ATOMIC_ACQUIRE)) {
-		__atomic_store_n(&fn_lookup, (bs_lookup_fn)dlsym(RTLD_DEFAULT, "bootstrap_look_up"), __ATOMIC_RELEASE);
-		__atomic_store_n(&resolved, 1, __ATOMIC_RELEASE);
+	is_face_svc = (strcmp(svc_name, RW_POSTER_FACE_SUGGESTIONS_SVC) == 0);
+	if (is_face_svc) {
+		now_ms = rw_poster_monotonic_ms();
+		os_unfair_lock_lock(&g_svc_probe_lock);
+		if (!rw_poster_svc_probe_should_query(&g_face_svc_cache, now_ms)) {
+			ok = g_face_svc_cache.available;
+			os_unfair_lock_unlock(&g_svc_probe_lock);
+			return ok;
+		}
+		os_unfair_lock_unlock(&g_svc_probe_lock);
 	}
-	if (fn_lookup == NULL) {
+	dispatch_once_f(&g_poster_bs_once, NULL, rw_poster_resolve_bs_lookup);
+	if (g_poster_bs_lookup == NULL) {
 		return false;
 	}
 	kr = task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &bp);
 	if (kr != KERN_SUCCESS || bp == MACH_PORT_NULL) {
 		return false;
 	}
-	kr = fn_lookup(bp, svc_name, &sp);
+	kr = g_poster_bs_lookup(bp, svc_name, &sp);
 	if (kr == KERN_SUCCESS && sp != MACH_PORT_NULL) {
 		ok = true;
 		(void)mach_port_deallocate(mach_task_self(), sp);
 	}
 	(void)mach_port_deallocate(mach_task_self(), bp);
+	if (is_face_svc) {
+		os_unfair_lock_lock(&g_svc_probe_lock);
+		rw_poster_svc_probe_record(&g_face_svc_cache, ok, now_ms, RW_POSTER_SVC_PROBE_TTL_MS);
+		os_unfair_lock_unlock(&g_svc_probe_lock);
+	}
 	return ok;
 }
 
@@ -288,6 +428,9 @@ rw_poster_purge_stale_gallery_cache_once(id cache_url)
 	int removed = 0;
 	int fd;
 
+	if (__atomic_load_n(&g_gallery_cache_checked, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
 	if (cache_url == nil || !rw_poster_responds(cache_url, sel_registerName("path"))) {
 		return;
 	}
@@ -299,6 +442,7 @@ rw_poster_purge_stale_gallery_cache_once(id cache_url)
 		return;
 	}
 	if (access(marker_path, F_OK) == 0) {
+		__atomic_store_n(&g_gallery_cache_checked, 1, __ATOMIC_RELEASE);
 		return;
 	}
 	dir = opendir(dir_buf);
@@ -315,9 +459,10 @@ rw_poster_purge_stale_gallery_cache_once(id cache_url)
 		}
 		closedir(dir);
 	}
-	fd = open(marker_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	fd = open(marker_path, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
 	if (fd >= 0) {
 		(void)close(fd);
+		__atomic_store_n(&g_gallery_cache_checked, 1, __ATOMIC_RELEASE);
 	}
 	if (removed > 0) {
 		rw_poster_say("[redwood-poster26] 3A-1: purged %d stale GalleryCache plists for safe whitelist\n", removed);
@@ -338,15 +483,20 @@ rw_poster_filter_descriptors_dict(id desc_dict)
 	if (mdict_cls == Nil) {
 		return desc_dict;
 	}
-	out_dict = ((id (*)(id, SEL))objc_msgSend)((id)mdict_cls, sel_registerName("dictionary"));
+	keys = ((id (*)(id, SEL))objc_msgSend)(desc_dict, sel_registerName("allKeys"));
+	if (keys == nil || !rw_poster_responds(keys, sel_registerName("count"))) {
+		out_dict = ((id (*)(id, SEL))objc_msgSend)((id)mdict_cls, sel_registerName("dictionary"));
+		return out_dict != nil ? out_dict : desc_dict;
+	}
+	total_keys = ((unsigned long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count"));
+	{
+		unsigned long init_cap = total_keys < 8ul ? total_keys : 8ul;
+		out_dict = ((id (*)(id, SEL, unsigned long))objc_msgSend)(
+		    (id)mdict_cls, sel_registerName("dictionaryWithCapacity:"), init_cap);
+	}
 	if (out_dict == nil) {
 		return desc_dict;
 	}
-	keys = ((id (*)(id, SEL))objc_msgSend)(desc_dict, sel_registerName("allKeys"));
-	if (keys == nil || !rw_poster_responds(keys, sel_registerName("count"))) {
-		return out_dict;
-	}
-	total_keys = ((unsigned long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count"));
 	for (i = 0; i < total_keys; i++) {
 		char key_buf[160];
 		id key = ((id (*)(id, SEL, unsigned long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), i);
@@ -377,9 +527,12 @@ rw_poster_filter_descriptors_dict(id desc_dict)
 		((void (*)(id, SEL, id, id))objc_msgSend)(out_dict, sel_registerName("setObject:forKey:"), val, key);
 		kept_keys++;
 	}
-	if (total_keys > 0 && __atomic_fetch_add(&g_log_gallery_filter, 1, __ATOMIC_RELAXED) < 3) {
-		rw_poster_say("[redwood-poster26] 3A-1: gallery whitelist %lu -> %lu safe exts (cap=%u/ext)\n",
-		    total_keys, kept_keys, (unsigned)RW_POSTER_GALLERY_MAX_ITEMS_PER_EXT);
+	if (total_keys > 0) {
+		uint32_t prior = __atomic_fetch_add(&g_log_gallery_filter, 1u, __ATOMIC_RELAXED);
+		if (rw_poster_should_log_routine(prior, g_poster_verbose)) {
+			rw_poster_say("[redwood-poster26] 3A-1: gallery whitelist %lu -> %lu safe exts (cap=%u/ext)\n",
+			    total_keys, kept_keys, (unsigned)RW_POSTER_GALLERY_MAX_ITEMS_PER_EXT);
+		}
 	}
 	return out_dict;
 }
@@ -431,10 +584,12 @@ rw_pbf_gallery_init(id self, SEL _cmd, id cache_url, id layout_provider, id asse
 		rw_poster_purge_stale_gallery_cache_once(cache_url);
 		if (is_proactive && basic_cls != Nil) {
 			id allocd = ((id (*)(id, SEL))objc_msgSend)((id)basic_cls, sel_registerName("alloc"));
-			created_basic = ((id (*)(id, SEL))objc_msgSend)(allocd, sel_registerName("init"));
+			created_basic = allocd != nil
+			    ? ((id (*)(id, SEL))objc_msgSend)(allocd, sel_registerName("init"))
+			    : nil;
 			if (created_basic != nil) {
 				chosen = created_basic;
-				if (__sync_bool_compare_and_swap(&g_log_gallery, 0, 1)) {
+				if (g_poster_verbose && __sync_bool_compare_and_swap(&g_log_gallery, 0, 1)) {
 					rw_poster_say("[redwood-poster26] 3A-1: PBFBasicPosterGalleryLayoutProvider active (%s absent)\n",
 					    RW_POSTER_FACE_SUGGESTIONS_SVC);
 				}
@@ -746,9 +901,14 @@ rw_try_patch_all(void)
 			}
 		}
 	}
+	if (rw_poster_all_hooks_done(g_is_posterboard, g_v29_poster_fix,
+	    g_pui_patched, g_pbf_gallery_patched, g_pbf_basic_patched,
+	    g_pbf_initial_patched, g_pbf_store_patched)) {
+		__atomic_store_n(&g_all_hooks_done, 1, __ATOMIC_RELEASE);
+	}
 	os_unfair_lock_unlock(&g_poster_lock);
 
-	if (pui_hooked > 0) {
+	if (pui_hooked > 0 && g_poster_verbose) {
 		const char *prog = getprogname();
 		fprintf(stderr, "redwood-poster26: %s redirected PUIImageOnDiskFormat ATX -> PNG (%d hooks)\n",
 		    prog ? prog : "?", pui_hooked);
@@ -762,10 +922,50 @@ rw_try_patch_all(void)
 static void
 rw_poster_add_image_cb(const struct mach_header *header, intptr_t slide)
 {
-	(void)header;
+	const struct mach_header_64 *hdr64;
+	const uint8_t *cmds_base;
+	uint32_t cmds_size, off = 0u, i;
+	const char *name = NULL;
+	const char *base = NULL;
+
 	(void)slide;
-	if (!g_pui_patched || (g_is_posterboard && g_v29_poster_fix &&
-	    (!g_pbf_gallery_patched || !g_pbf_basic_patched || !g_pbf_initial_patched || !g_pbf_store_patched))) {
+	if (__atomic_load_n(&g_in_add_image_register, __ATOMIC_ACQUIRE) != 0 ||
+	    __atomic_load_n(&g_all_hooks_done, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	if (header == NULL || header->magic != MH_MAGIC_64) {
+		return;
+	}
+	hdr64 = (const struct mach_header_64 *)header;
+	cmds_base = (const uint8_t *)(hdr64 + 1);
+	cmds_size = hdr64->sizeofcmds;
+	for (i = 0u; i < hdr64->ncmds && off <= cmds_size; i++) {
+		const struct load_command *cmd;
+		if (cmds_size - off < sizeof(struct load_command)) {
+			break;
+		}
+		cmd = (const struct load_command *)(cmds_base + off);
+		if (cmd->cmdsize < sizeof(struct load_command) || cmd->cmdsize > cmds_size - off) {
+			break;
+		}
+		if (cmd->cmd == LC_ID_DYLIB && cmd->cmdsize >= sizeof(struct dylib_command)) {
+			uint32_t noff = ((const struct dylib_command *)cmd)->dylib.name.offset;
+			if (noff < cmd->cmdsize) {
+				const char *cand = (const char *)cmd + noff;
+				size_t avail = (size_t)(cmd->cmdsize - noff);
+				if (memchr(cand, '\0', avail) != NULL) {
+					name = cand;
+				}
+			}
+			break;
+		}
+		off += cmd->cmdsize;
+	}
+	if (name != NULL) {
+		base = strrchr(name, '/');
+		base = base != NULL ? base + 1 : name;
+	}
+	if (rw_poster_image_wants_probe(false, false, hdr64->filetype, base != NULL, base)) {
 		rw_try_patch_all();
 	}
 }
@@ -777,10 +977,12 @@ rw_poster26_init(void)
 
 	g_is_posterboard = rw_poster_is_posterboard_process(prog);
 	g_v29_poster_fix = rw_poster_fix_enabled(getenv("RW_V29_POSTER_FIX"));
+	g_poster_verbose = rw_poster_verbose_enabled(getenv("RW_POSTER_VERBOSE"));
 	rw_try_patch_all();
-	if (!g_pui_patched || (g_is_posterboard && g_v29_poster_fix &&
-	    (!g_pbf_gallery_patched || !g_pbf_basic_patched || !g_pbf_initial_patched || !g_pbf_store_patched))) {
+	if (__atomic_load_n(&g_all_hooks_done, __ATOMIC_ACQUIRE) == 0) {
+		__atomic_store_n(&g_in_add_image_register, 1, __ATOMIC_RELEASE);
 		_dyld_register_func_for_add_image(rw_poster_add_image_cb);
+		__atomic_store_n(&g_in_add_image_register, 0, __ATOMIC_RELEASE);
 	}
 }
 

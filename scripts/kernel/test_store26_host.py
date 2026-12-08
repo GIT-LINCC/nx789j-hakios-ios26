@@ -176,6 +176,13 @@ def gate1_static_and_lf() -> None:
     assert "SSDevice" in mtxt and "_fairPlayDeviceTypeString" in mtxt
     assert "SSVFairPlaySubscriptionController" in mtxt and "_enumerateSubscriptionInfoUsingBlock:" in mtxt
     assert "rw_fp_cb_record_fail" in mtxt and "memmem(" in mtxt and "pthread_cond_timedwait_relative_np" in mtxt
+    # Wave 17: startup console spam coalescing, add_image replay/MH_BUNDLE gate, ARC init ABI & Metal VFX cache
+    assert "rw_store_verbose_enabled" in mtxt and "rw_store_should_emit_routine_console" in mtxt
+    assert "rw_store_add_image_decide" in mtxt and "RW_STORE_MH_BUNDLE" in mtxt
+    assert "rw_store_boot_summary_init" in mtxt and "rw_store_boot_summary_record" in mtxt and "rw_store_boot_summary_format" in mtxt
+    assert "g_in_add_image_register" in mtxt and "rw_register_add_image_cb" in mtxt
+    assert "rw_mreq_init_fn_t" in mtxt and "hook_mreq_initURL(__attribute__((ns_consumed)) id self" in mtxt
+    assert "kRwNbFuncConstsKey" in mtxt
     # Wave 9+11+12 regression guards: no bogus ipatool client header & no raw password fallback for X-Token in PART 4C
     assert "me.majd.ipatool" not in mtxt
     part4c_idx = mtxt.index("PART 4C")
@@ -2690,6 +2697,54 @@ int main(void) {
     rw_ani_backoff_on_success(&ab);
     assert(!rw_ani_backoff_is_open(&ab, 0LL) && ab.fail_streak == 0u);
 
+    /* 7. Wave 17 startup console coalescer, verbosity & add_image replay/MH_BUNDLE gate */
+    assert(!rw_store_verbose_enabled(NULL));
+    assert(!rw_store_verbose_enabled(""));
+    assert(!rw_store_verbose_enabled("0"));
+    assert(!rw_store_verbose_enabled("off"));
+    assert(rw_store_verbose_enabled("1"));
+    assert(rw_store_verbose_enabled("true"));
+    assert(rw_store_verbose_enabled("YES"));
+    assert(!rw_store_should_emit_routine_console(false, false));
+    assert(rw_store_should_emit_routine_console(true, false));
+    assert(rw_store_should_emit_routine_console(false, true));
+    assert(rw_store_should_emit_routine_console(true, true));
+
+    /* Suppress 100% of synchronous constructor replay callbacks */
+    assert(rw_store_add_image_decide(true, false, false, false, RW_STORE_MH_BUNDLE, true, "AppleMediaServices") == RW_STORE_IMG_ACT_NONE);
+    assert(rw_store_add_image_decide(true, true, false, false, 6u, true, "PassKitCore") == RW_STORE_IMG_ACT_NONE);
+    /* Post-register: VFX probed ONLY on MH_BUNDLE when not hooked and not passd/Preferences */
+    assert(rw_store_add_image_decide(false, false, false, false, RW_STORE_MH_BUNDLE, false, NULL) == RW_STORE_IMG_ACT_PROBE_VFX);
+    assert(rw_store_add_image_decide(false, false, false, true, RW_STORE_MH_BUNDLE, false, NULL) == RW_STORE_IMG_ACT_NONE);
+    assert(rw_store_add_image_decide(false, true, false, false, RW_STORE_MH_BUNDLE, false, NULL) == RW_STORE_IMG_ACT_NONE);
+    assert(rw_store_add_image_decide(false, false, true, false, RW_STORE_MH_BUNDLE, false, NULL) == RW_STORE_IMG_ACT_NONE);
+    assert(rw_store_add_image_decide(false, false, false, false, 6u /* MH_DYLIB */, true, "UIKitCore") == RW_STORE_IMG_ACT_NONE);
+    assert(rw_store_add_image_decide(false, false, false, false, 6u /* MH_DYLIB */, true, "AppleMediaServices") == RW_STORE_IMG_ACT_REHOOK);
+    assert(rw_store_add_image_decide(false, true, false, false, 6u /* MH_DYLIB */, true, "FinanceKit") == RW_STORE_IMG_ACT_REHOOK);
+    assert(rw_store_add_image_decide(false, true, false, false, 6u /* MH_DYLIB */, true, "PassKitCore") == RW_STORE_IMG_ACT_NONE);
+    assert(rw_store_add_image_decide(false, false, true, false, 6u /* MH_DYLIB */, true, "AppleAccount") == RW_STORE_IMG_ACT_REHOOK);
+    assert(rw_store_add_image_decide(false, false, false, false, RW_STORE_MH_BUNDLE, true, "AppleMediaServices") ==
+           (RW_STORE_IMG_ACT_PROBE_VFX | RW_STORE_IMG_ACT_REHOOK));
+
+    rw_store_boot_summary_t bsum;
+    char sbuf[128];
+    rw_store_boot_summary_init(&bsum);
+    assert(rw_store_boot_summary_format(&bsum, sbuf, sizeof(sbuf)) == 4u && strcmp(sbuf, "none") == 0);
+    rw_store_boot_summary_record(&bsum, RW_GRP_PAT, 1);
+    rw_store_boot_summary_record(&bsum, RW_GRP_MESCAL, 9);
+    rw_store_boot_summary_record(&bsum, RW_GRP_AMS, 15);
+    rw_store_boot_summary_record(&bsum, RW_GRP_IPA, 1);
+    rw_store_boot_summary_record(&bsum, RW_GRP_COUNT, 5); /* out-of-range ignored */
+    rw_store_boot_summary_record(&bsum, RW_GRP_PAT, -3);  /* negative ignored */
+    assert(bsum.total_hooks == 26u);
+    assert(rw_store_boot_summary_format(&bsum, sbuf, sizeof(sbuf)) > 0u);
+    assert(strcmp(sbuf, "pat:1,mescal:9,ams:15,ipa:1") == 0);
+    /* Tiny buffer truncation safety */
+    char tiny[10];
+    size_t tn = rw_store_boot_summary_format(&bsum, tiny, sizeof(tiny));
+    assert(tn < sizeof(tiny) && tiny[tn] == '\0' && strcmp(tiny, "pat:1") == 0);
+    assert(rw_store_boot_summary_format(&bsum, tiny, 0u) == 0u);
+
     puts("WAVE15_STORE_ANI_ASAN_PASS");
     return 0;
 }
@@ -2701,6 +2756,7 @@ static pthread_mutex_t g_prov_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_cb_mu = PTHREAD_MUTEX_INITIALIZER;
 static rw_backoff_state_t g_tsan_cb = { 0u, 0LL };
 static rw_ani_backoff_t g_tsan_ab = { 0u, 0LL };
+static rw_store_boot_summary_t g_tsan_bsum;
 static rw_prov_slot_meta_t g_slots[RW_ANI_MAX_PROV_SESSIONS];
 static uint32_t g_sid_ctr = 1u;
 static char g_tsan_log[256];
@@ -2776,6 +2832,9 @@ static void *tsan_worker(void *arg) {
             (void)rw_ani_backoff_on_failure(&g_tsan_ab, tms, 2000LL, 30000LL);
         }
         (void)rw_ani_backoff_is_open(&g_tsan_ab, tms + 100LL);
+        rw_store_boot_summary_record(&g_tsan_bsum, (rw_store_hook_group_t)((i + tid) % RW_GRP_COUNT), 1);
+        char fbuf[96];
+        (void)rw_store_boot_summary_format(&g_tsan_bsum, fbuf, sizeof(fbuf));
         pthread_mutex_unlock(&g_cb_mu);
     }
     return NULL;
@@ -2786,6 +2845,7 @@ int main(void) {
     assert(mkdtemp(dir) != NULL);
     snprintf(g_tsan_log, sizeof(g_tsan_log), "%s/store_console.log", dir);
     memset(g_slots, 0, sizeof(g_slots));
+    rw_store_boot_summary_init(&g_tsan_bsum);
 
     pthread_t th[8];
     for (int i = 0; i < 8; i++) {
