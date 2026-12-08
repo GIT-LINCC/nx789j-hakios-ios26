@@ -48,8 +48,28 @@ _Static_assert(sizeof(cam3ad_tflite_gpu_options_v2_t) == 56u,
     "TfLiteGpuDelegateOptionsV2 ABI size must be 56 bytes");
 #endif
 
-/* Sentinel pointer returned by TfLiteGpuDelegateV2Create to trigger CPU/XNNPACK redirect */
+/* Sentinel pointer returned by TfLiteGpuDelegateV2Create when XNNPACK delegate is unavailable/disabled */
 #define CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL ((void *)(uintptr_t)0x1u)
+
+/* Exact 32-byte Stock libtensorflowlite_jni.so TfLiteXNNPackDelegateOptions ABI
+ * (verified @ TfLiteXNNPackDelegateOptionsDefault 0xa3e4c & CreateWithThreadpool 0xa407c..0xa40c0) */
+#define CAM3AD_TFLITE_XNNPACK_FLAG_QS8                 0x00000001u
+#define CAM3AD_TFLITE_XNNPACK_FLAG_QU8                 0x00000002u
+#define CAM3AD_TFLITE_XNNPACK_FLAG_FORCE_FP16          0x00000004u
+#define CAM3AD_TFLITE_XNNPACK_DEFAULT_THREADS          4
+
+typedef struct {
+	int32_t     num_threads;            /* +0x00 */
+	uint32_t    flags;                  /* +0x04 (default 0x3 = QS8|QU8) */
+	void       *weights_cache;          /* +0x08 */
+	const char *weight_cache_file_path; /* +0x10 */
+	size_t      runtime_flags;          /* +0x18 */
+} cam3ad_tflite_xnnpack_options_t;
+
+#if !defined(__cplusplus)
+_Static_assert(sizeof(cam3ad_tflite_xnnpack_options_t) == 32u,
+    "TfLiteXNNPackDelegateOptions ABI size must be 32 bytes");
+#endif
 
 /* OpenCL status & constant definitions matching Khronos OpenCL 2.0 */
 #define CAM3AD_CL_SUCCESS                   0
@@ -122,6 +142,9 @@ const char *cam3ad_stock_opencl_kernel_name(size_t index);
 /* TFLite GPU delegate stub + XNNPACK CPU redirect API (exported for host unit tests) */
 typedef int (*cam3ad_tflite_allocate_tensors_fn)(void *interpreter);
 typedef int (*cam3ad_tflite_modify_graph_fn)(void *interpreter, void *delegate);
+typedef cam3ad_tflite_xnnpack_options_t (*cam3ad_tflite_xnn_default_fn)(void);
+typedef void *(*cam3ad_tflite_xnn_create_fn)(const cam3ad_tflite_xnnpack_options_t *options);
+typedef void  (*cam3ad_tflite_xnn_delete_fn)(void *delegate);
 
 cam3ad_tflite_gpu_options_v2_t cam3ad_tflite_gpu_delegate_options_v2_default(void);
 void *cam3ad_tflite_gpu_delegate_v2_create(const cam3ad_tflite_gpu_options_v2_t *options);
@@ -129,6 +152,9 @@ void  cam3ad_tflite_gpu_delegate_v2_delete(void *delegate);
 int   cam3ad_tflite_interpreter_modify_graph_with_delegate(void *interpreter, void *delegate);
 void  cam3ad_tflite_set_test_hooks(cam3ad_tflite_allocate_tensors_fn alloc_fn,
                                    cam3ad_tflite_modify_graph_fn real_modify_fn);
+void  cam3ad_tflite_set_xnnpack_test_hooks(cam3ad_tflite_xnn_default_fn default_fn,
+                                           cam3ad_tflite_xnn_create_fn create_fn,
+                                           cam3ad_tflite_xnn_delete_fn delete_fn);
 
 /* Runtime dispatch telemetry (for diagnostics & unit tests) */
 typedef struct {
@@ -156,6 +182,10 @@ typedef struct {
 	uint64_t svm_cache_misses;
 	uint64_t svm_cache_evictions;
 	uint64_t svm_cache_peak_bytes;
+	/* Wave 19: genuine Stock TfLiteXNNPackDelegate activation telemetry (strictly additive) */
+	uint64_t tflite_xnnpack_delegates_active;
+	uint64_t tflite_xnnpack_delegates_applied;
+	uint64_t tflite_xnnpack_fallbacks;
 } cam3ad_stock_opencl_stats_t;
 
 void   cam3ad_stock_opencl_get_stats(cam3ad_stock_opencl_stats_t *out_stats);

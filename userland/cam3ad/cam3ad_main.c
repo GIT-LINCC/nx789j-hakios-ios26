@@ -2942,13 +2942,17 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 		    ? ((post_model_rss - pre_model_rss + 1023u) / 1024u) : 0u;
 		stock_unfaulted_mb = (CAM3AD_M3_STOCK_SO_EXTRA_MB > loaded_mb)
 		    ? (CAM3AD_M3_STOCK_SO_EXTRA_MB - loaded_mb) : 0u;
+		cam3ad_stock_opencl_stats_t xnn_st;
+		cam3ad_stock_opencl_get_stats(&xnn_st);
 		fprintf(stderr,
-		    "cam3ad: Stock libmfnr_network.so single-mode=%d %s rc=%d mask=%#x rss=%uKB->%uKB(+%uMB unfaulted=%uMB) init=%.1fms inits=%llu sw=%llu\n",
+		    "cam3ad: Stock libmfnr_network.so single-mode=%d %s rc=%d mask=%#x rss=%uKB->%uKB(+%uMB unfaulted=%uMB) init=%.1fms inits=%llu sw=%llu xnn=%llu/%llu\n",
 		    st->mfnr_ctx.mode_id, (mrc == 0) ? "OK" : "FAILED", mrc,
 		    st->mfnr_ctx.loaded_modes_mask, pre_model_rss, post_model_rss, loaded_mb, stock_unfaulted_mb,
 		    (double)st->mfnr_ctx.last_init_us / 1000.0,
 		    (unsigned long long)st->mfnr_ctx.model_inits,
-		    (unsigned long long)st->mfnr_ctx.mode_switches);
+		    (unsigned long long)st->mfnr_ctx.mode_switches,
+		    (unsigned long long)xnn_st.tflite_xnnpack_delegates_applied,
+		    (unsigned long long)xnn_st.tflite_xnnpack_fallbacks);
 		fflush(stderr);
 	}
 	if (map_m3_mf_shm(st, req->total_shm_bytes) != 0) {

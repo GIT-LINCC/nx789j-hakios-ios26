@@ -1973,6 +1973,374 @@ def gate2c_w18_burst_svm_4sensor_audit() -> None:
             print(f"  [PASS] Gate 2C 4T TSan ({tag}): 0 data races across SVM cache + 4-sensor + diag-json")
 
 
+
+
+GATE2D_W19_XNNPACK_TWOPHASE_C = r"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cam3ad_mfnr_network.h"
+#include "cam3ad_stock_opencl_shim.h"
+#include "cam3ad_m3_m4_fusion.h"
+
+typedef void *(*w19_clSVMAlloc_fn)(void *, uint64_t, size_t, uint32_t);
+typedef void  (*w19_clSVMFree_fn)(void *, void *);
+
+static uint32_t g_xnn_def_calls = 0u;
+static uint32_t g_xnn_cre_calls = 0u;
+static uint32_t g_xnn_del_calls = 0u;
+static uint32_t g_xnn_mod_calls = 0u;
+static uint32_t g_xnn_alloc_calls = 0u;
+static int32_t  g_xnn_last_threads = 0;
+static uint32_t g_xnn_last_flags = 0u;
+static int      g_xnn_force_mod_fail = 0;
+
+static cam3ad_tflite_xnnpack_options_t
+w19_mock_xnn_default(void)
+{
+	__atomic_add_fetch(&g_xnn_def_calls, 1u, __ATOMIC_RELAXED);
+	cam3ad_tflite_xnnpack_options_t o;
+	memset(&o, 0, sizeof(o));
+	o.flags = CAM3AD_TFLITE_XNNPACK_FLAG_QS8 | CAM3AD_TFLITE_XNNPACK_FLAG_QU8;
+	return o;
+}
+
+static void *
+w19_mock_xnn_create(const cam3ad_tflite_xnnpack_options_t *opts)
+{
+	assert(opts != NULL);
+	__atomic_add_fetch(&g_xnn_cre_calls, 1u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_xnn_last_threads, opts->num_threads, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_xnn_last_flags, opts->flags, __ATOMIC_RELAXED);
+	int *p = (int *)calloc(1u, sizeof(int));
+	assert(p != NULL);
+	*p = 0x584e4e;
+	return p;
+}
+
+static void
+w19_mock_xnn_delete(void *del)
+{
+	assert(del != NULL);
+	assert(*(int *)del == 0x584e4e);
+	__atomic_add_fetch(&g_xnn_del_calls, 1u, __ATOMIC_RELAXED);
+	free(del);
+}
+
+static int
+w19_mock_modify_graph(void *interp, void *del)
+{
+	assert(interp != NULL && del != NULL);
+	__atomic_add_fetch(&g_xnn_mod_calls, 1u, __ATOMIC_RELAXED);
+	return __atomic_load_n(&g_xnn_force_mod_fail, __ATOMIC_RELAXED) ? 1 : 0;
+}
+
+static int
+w19_mock_alloc_tensors(void *interp)
+{
+	assert(interp != NULL);
+	__atomic_add_fetch(&g_xnn_alloc_calls, 1u, __ATOMIC_RELAXED);
+	return 0;
+}
+
+/* Two-phase Stock MFNR spy verifying norm_u16[1..N-1] + SVM slabs freed BEFORE network_denoise_in_raw! */
+static uint32_t g_p1_calls = 0u;
+static uint32_t g_p2_calls = 0u;
+static uint32_t g_mono_calls = 0u;
+static int32_t  g_p2_saw_nums = 0;
+static uint64_t g_p2_saw_svm_cache = 999999ULL;
+
+static void w19_m_init(const char *xml, int32_t mode) { (void)xml; (void)mode; }
+static void w19_m_rel(int32_t mode) { (void)mode; }
+
+static nx_mfnr_denoising_resource_t *
+w19_create_dn(int32_t mode, int32_t cam_id, int32_t w, int32_t h, int32_t n,
+              int32_t *iso, float bl, float wl, int32_t cfa, float ndg, float dg)
+{
+	(void)mode; (void)cam_id; (void)iso; (void)bl; (void)wl; (void)cfa; (void)ndg; (void)dg;
+	nx_mfnr_denoising_resource_t *r = (nx_mfnr_denoising_resource_t *)calloc(1u, sizeof(*r));
+	assert(r != NULL);
+	r->width = w; r->height = h; r->nums = n;
+	return r;
+}
+static void w19_rel_dn(nx_mfnr_denoising_resource_t *r) { free(r); }
+
+static void
+w19_mock_p1_align_merge(uint16_t **frames, nx_mfnr_denoising_resource_t *r, uint16_t *out_raw)
+{
+	g_p1_calls++;
+	/* Populate OpenCL SVM slab cache (~256 KiB) to prove Phase 1b purges it before TFLite! */
+	w19_clSVMAlloc_fn fa = (w19_clSVMAlloc_fn)(uintptr_t)cam3ad_stock_opencl_lookup_sym("clSVMAlloc");
+	w19_clSVMFree_fn  ff = (w19_clSVMFree_fn)(uintptr_t)cam3ad_stock_opencl_lookup_sym("clSVMFree");
+	void *s = fa(NULL, 0u, 256u * 1024u, 64u);
+	assert(s != NULL);
+	memset(s, 0x33, 4096u);
+	ff(NULL, s);
+	assert(cam3ad_ocl_svm_cache_bytes() >= 256u * 1024u);
+	const size_t n = (size_t)r->width * (size_t)r->height;
+	for (size_t i = 0u; i < n; i++) {
+		uint32_t sum = 0u;
+		for (int f = 0; f < r->nums; f++) sum += frames[f][i];
+		out_raw[i] = (uint16_t)(sum / (uint32_t)r->nums);
+	}
+}
+
+static void
+w19_mock_p2_net_denoise(uint16_t *in_raw, nx_mfnr_denoising_resource_t *r, uint16_t *out_raw)
+{
+	g_p2_calls++;
+	g_p2_saw_nums = r->nums;
+	g_p2_saw_svm_cache = cam3ad_ocl_svm_cache_bytes();
+	/* Mild smoothing to yield positive snr_gain_db */
+	const size_t n = (size_t)r->width * (size_t)r->height;
+	for (size_t i = 0u; i < n; i++) {
+		uint32_t a = in_raw[i];
+		out_raw[i] = (uint16_t)(200u + ((a > 200u) ? ((a - 200u) / 4u) : 0u));
+	}
+}
+
+static void
+w19_mock_mono_s2(uint16_t **frames, nx_mfnr_denoising_resource_t *r, uint16_t *out_raw)
+{
+	g_mono_calls++;
+	memcpy(out_raw, frames[0], (size_t)r->width * (size_t)r->height * sizeof(uint16_t));
+}
+
+static uint32_t w19_rss_kb(void *u) { (void)u; return 180u * 1024u; }
+
+static void *
+w19_tsan_xnn_worker(void *arg)
+{
+	int tid = *(int *)arg;
+	int fake_interp = 0x100 + tid;
+	cam3ad_tflite_gpu_options_v2_t gopt = cam3ad_tflite_gpu_delegate_options_v2_default();
+	for (int i = 0; i < 200; i++) {
+		void *d = cam3ad_tflite_gpu_delegate_v2_create(&gopt);
+		assert(d != NULL);
+		assert(cam3ad_tflite_interpreter_modify_graph_with_delegate(&fake_interp, d) == 0);
+		cam3ad_tflite_gpu_delegate_v2_delete(d);
+		cam3ad_stock_opencl_stats_t st;
+		cam3ad_stock_opencl_get_stats(&st);
+		if ((i & 63) == 0) {
+			char jbuf[4096];
+			assert(cam3ad_m3_format_diag_json(NULL, jbuf, sizeof(jbuf)) > 0);
+			assert(strstr(jbuf, "\"tflite_xnnpack_applied\"") != NULL);
+		}
+	}
+	return NULL;
+}
+
+int
+main(void)
+{
+	/* 1. Verify Stock XNNPACK delegate creation, 32B options ABI, apply, delete (0 leaks), fallback & kill-switch */
+	assert(sizeof(cam3ad_tflite_xnnpack_options_t) == 32u);
+	cam3ad_stock_opencl_reset_stats();
+	unsetenv("CAM3AD_TFLITE_XNNPACK_OFF");
+	unsetenv("CAM3AD_TFLITE_XNNPACK_FP16");
+	unsetenv("CAM3AD_TFLITE_XNNPACK_THREADS");
+	cam3ad_tflite_set_test_hooks(w19_mock_alloc_tensors, w19_mock_modify_graph);
+	cam3ad_tflite_set_xnnpack_test_hooks(w19_mock_xnn_default, w19_mock_xnn_create, w19_mock_xnn_delete);
+
+	cam3ad_tflite_gpu_options_v2_t gopt = cam3ad_tflite_gpu_delegate_options_v2_default();
+	int fake_interp = 1;
+	void *del = cam3ad_tflite_gpu_delegate_v2_create(&gopt);
+	assert(del != NULL && del != CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL);
+	assert(g_xnn_def_calls == 1u && g_xnn_cre_calls == 1u);
+	assert(g_xnn_last_threads == CAM3AD_TFLITE_XNNPACK_DEFAULT_THREADS);
+	assert(g_xnn_last_flags == (CAM3AD_TFLITE_XNNPACK_FLAG_QS8 | CAM3AD_TFLITE_XNNPACK_FLAG_QU8));
+
+	assert(cam3ad_tflite_interpreter_modify_graph_with_delegate(&fake_interp, del) == 0);
+	cam3ad_stock_opencl_stats_t st;
+	cam3ad_stock_opencl_get_stats(&st);
+	assert(st.tflite_xnnpack_delegates_active == 1u);
+	assert(st.tflite_xnnpack_delegates_applied == 1u);
+	assert(st.tflite_xnnpack_fallbacks == 0u);
+	assert(g_xnn_mod_calls == 1u && g_xnn_alloc_calls == 0u);
+	cam3ad_tflite_gpu_delegate_v2_delete(del);
+	cam3ad_stock_opencl_get_stats(&st);
+	assert(st.tflite_xnnpack_delegates_active == 0u && g_xnn_del_calls == 1u);
+
+	/* 1b. Non-silent fallback to AllocateTensors if ModifyGraphWithDelegate fails */
+	g_xnn_force_mod_fail = 1;
+	void *del2 = cam3ad_tflite_gpu_delegate_v2_create(&gopt);
+	assert(del2 != NULL && del2 != CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL);
+	assert(cam3ad_tflite_interpreter_modify_graph_with_delegate(&fake_interp, del2) == 0);
+	cam3ad_stock_opencl_get_stats(&st);
+	assert(st.tflite_xnnpack_fallbacks == 1u && g_xnn_alloc_calls == 1u);
+	cam3ad_tflite_gpu_delegate_v2_delete(del2);
+	g_xnn_force_mod_fail = 0;
+
+	/* 1c. Kill-switch CAM3AD_TFLITE_XNNPACK_OFF=1 cleanly bypasses XNNPACK */
+	setenv("CAM3AD_TFLITE_XNNPACK_OFF", "1", 1);
+	void *del3 = cam3ad_tflite_gpu_delegate_v2_create(&gopt);
+	assert(del3 == CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL);
+	assert(cam3ad_tflite_interpreter_modify_graph_with_delegate(&fake_interp, del3) == 0);
+	assert(g_xnn_alloc_calls == 2u);
+	cam3ad_tflite_gpu_delegate_v2_delete(del3);
+	unsetenv("CAM3AD_TFLITE_XNNPACK_OFF");
+
+	/* 1d. Optional FP16 opt-in & thread count env override */
+	setenv("CAM3AD_TFLITE_XNNPACK_FP16", "1", 1);
+	setenv("CAM3AD_TFLITE_XNNPACK_THREADS", "2", 1);
+	void *del4 = cam3ad_tflite_gpu_delegate_v2_create(&gopt);
+	assert(del4 != NULL && del4 != CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL);
+	assert(g_xnn_last_threads == 2);
+	assert((g_xnn_last_flags & CAM3AD_TFLITE_XNNPACK_FLAG_FORCE_FP16) != 0u);
+	cam3ad_tflite_gpu_delegate_v2_delete(del4);
+	unsetenv("CAM3AD_TFLITE_XNNPACK_FP16");
+	unsetenv("CAM3AD_TFLITE_XNNPACK_THREADS");
+
+	/* 2. Two-phase Stock Stage 2 MFNR: frees norm_u16[1..N-1] & purges SVM cache BEFORE network_denoise_in_raw! */
+	cam3ad_mfnr_ops_t mops;
+	memset(&mops, 0, sizeof(mops));
+	mops.model_init_with_xml = w19_m_init;
+	mops.model_release = w19_m_rel;
+	mops.create_dn_res = w19_create_dn;
+	mops.release_dn_res = w19_rel_dn;
+	mops.network_denoise_in_raw = w19_mock_p2_net_denoise;
+	mops.mfnr_network_denoise_in_raw = w19_mock_mono_s2;
+	mops.mfnr_denoise_in_raw = w19_mock_p1_align_merge;
+
+	cam3ad_mfnr_ctx_t mctx;
+	/* Unloaded ctx (xml=NULL) -> ensure_mode(NIGHT) MUST update mode_id to NIGHT (fixes single-mode=1 mask=0x4!) */
+	assert(cam3ad_mfnr_init_with_ops(&mctx, &mops, NULL, NX_MFNR_MODE_NORMAL) == 0);
+	assert(cam3ad_mfnr_ensure_mode(&mctx, "/fake/night.xml", NX_MFNR_MODE_NIGHT) == 0);
+	assert(mctx.mode_id == NX_MFNR_MODE_NIGHT && mctx.loaded_modes_mask == (1u << NX_MFNR_MODE_NIGHT));
+	/* Additive ensure_mode(NORMAL) while NIGHT already loaded MUST keep mode_id == NIGHT */
+	assert(cam3ad_mfnr_ensure_mode(&mctx, "/fake/day.xml", NX_MFNR_MODE_NORMAL) == 0);
+	assert(mctx.mode_id == NX_MFNR_MODE_NIGHT);
+	assert(cam3ad_mfnr_switch_single_mode(&mctx, "/fake/day.xml", NX_MFNR_MODE_NORMAL) == 0);
+	assert(mctx.mode_id == NX_MFNR_MODE_NORMAL && mctx.loaded_modes_mask == (1u << NX_MFNR_MODE_NORMAL));
+
+	const uint32_t W = 64u, H = 64u, ST = 80u, SLOTB = ST * H;
+	uint8_t *shm = (uint8_t *)calloc(3u, SLOTB);
+	uint8_t *out_raw10 = (uint8_t *)calloc(1u, SLOTB);
+	uint16_t *tmp = (uint16_t *)calloc(W * H, sizeof(uint16_t));
+	assert(shm && out_raw10 && tmp);
+	for (uint32_t f = 0u; f < 3u; f++) {
+		for (uint32_t i = 0u; i < W * H; i++) {
+			uint32_t hv = (i + 1u) ^ (f * 0x9e3779b9u);
+			hv ^= hv >> 16; hv *= 0x85ebca6bu; hv ^= hv >> 13; hv *= 0xc2b2ae35u; hv ^= hv >> 16;
+			tmp[i] = (uint16_t)(200u + (hv & 127u));
+		}
+		assert(cam3ad_m3_pack_mipi_raw10(tmp, W, H, ST, shm + (size_t)f * SLOTB) == 0);
+	}
+	free(tmp);
+
+	cam3ad_m3_m4_fusion_ops_t fops;
+	memset(&fops, 0, sizeof(fops));
+	fops.get_rss_kb = w19_rss_kb;
+	fops.stock_mfnr_ctx = &mctx;
+	cam3ad_m3_mf_req_t req;
+	memset(&req, 0, sizeof(req));
+	req.frame_id = 19u; req.camera_id = 0u; req.route = CAM3AD_M3_ROUTE_STAGE2_MFNR;
+	req.width = W; req.height = H; req.stride = ST;
+	req.black_level = 64u; req.white_level = 1023u;
+	req.num_normal = 3u; req.total_shm_bytes = 3u * SLOTB;
+	req.flags = CAM3AD_M3_MF_F_SKIP_M4_ISP;
+	req.adrc_gain = 1.0f; req.hdr_gain = 1.0f;
+	for (uint32_t i = 0u; i < 3u; i++) {
+		req.slots[i].shm_offset = i * SLOTB;
+		req.slots[i].byte_length = SLOTB;
+		req.slots[i].sensor_gain = 4.0f; req.slots[i].digital_gain = 1.0f; req.slots[i].iso = 800;
+	}
+	cam3ad_m3_mf_resp_t resp;
+	assert(cam3ad_m3_m4_execute_multiframe(&fops, &req, shm, 3u * SLOTB, out_raw10, SLOTB, &resp) == 0);
+	assert(resp.status == 0);
+	assert((resp.resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0u);
+	assert((resp.resp_flags & CAM3AD_M3_RESP_F_ZERO_SVM_LEAK) != 0u);
+	assert(g_p1_calls == 1u && g_p2_calls == 1u && g_mono_calls == 0u);
+	assert(g_p2_saw_nums == 3);          /* Exact Stock multi-frame DenoisingResource->nums preserved! */
+	assert(g_p2_saw_svm_cache == 0ULL);  /* OpenCL SVM cache purged BEFORE TFLite phase! */
+	assert(resp.m3_snr_gain_db > 0.0f);  /* Pre-free anchor noise preserved! */
+	assert(resp.peak_rss_kb < CAM3AD_M3_JETSAM_SAFE_TARGET_MB * 1024u);
+
+	free(shm);
+	free(out_raw10);
+	cam3ad_mfnr_destroy(&mctx);
+
+	/* 3. 4T TSan stress on XNNPACK delegate slot table + stats + diag-json */
+	pthread_t th[4];
+	int tids[4] = { 0, 1, 2, 3 };
+	for (int t = 0; t < 4; t++) assert(pthread_create(&th[t], NULL, w19_tsan_xnn_worker, &tids[t]) == 0);
+	for (int t = 0; t < 4; t++) assert(pthread_join(th[t], NULL) == 0);
+	cam3ad_stock_opencl_get_stats(&st);
+	assert(st.tflite_xnnpack_delegates_active == 0u);
+	assert(st.tflite_xnnpack_delegates_applied >= 800u);
+
+	cam3ad_tflite_set_xnnpack_test_hooks(NULL, NULL, NULL);
+	cam3ad_tflite_set_test_hooks(NULL, NULL);
+	printf("GATE2D_W19_XNNPACK_TWOPHASE_PASS\n");
+	return 0;
+}
+"""
+
+
+def gate2d_w19_xnnpack_and_twophase_mfnr() -> None:
+    compilers = find_host_compilers()
+    print(f"=== Gate 2D (Wave 19): Stock XNNPACK Delegate + 2-Phase MFNR Early-Free + 4T TSan ({[Path(c).name for c in compilers]}) ===")
+    with tempfile.TemporaryDirectory(prefix="w19_xnn_") as td:
+        tdp = Path(td)
+        host_inc = make_host_stub_inc(tdp)
+        src_c = tdp / "gate2d_w19.c"
+        src_c.write_text(GATE2D_W19_XNNPACK_TWOPHASE_C, encoding="utf-8")
+
+        cam3ad = ROOT / "userland/cam3ad"
+        srcs = [
+            str(cam3ad / "cam3ad_mfnr_network.c"),
+            str(cam3ad / "cam3ad_stock_opencl_shim.c"),
+            str(cam3ad / "cam3ad_m3_m4_fusion.c"),
+            str(cam3ad / "bionic_elf.c"),
+            str(cam3ad / "bionic_shims.c"),
+        ]
+        inc = [
+            "-I", str(host_inc),
+            "-I", str(ROOT / "patches/xnu-12377/added/bsd/sys"),
+            "-I", str(ROOT / "patches/xnu-12377/added/bsd/dev"),
+            "-I", str(ROOT / "patches/xnu-12377/added/bsd"),
+            "-I", str(ROOT / "userland"),
+            "-I", str(cam3ad),
+        ]
+        asan_env = os.environ.copy()
+        asan_env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
+        asan_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        tsan_env = os.environ.copy()
+        tsan_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+
+        for cc in compilers:
+            tag = Path(cc).name
+            bin_a = tdp / f"g2d_asan_{tag}"
+            run([
+                cc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+                *inc, str(src_c), *srcs, "-lm", "-lz", "-lpthread", "-o", str(bin_a),
+            ])
+            out_a = run([str(bin_a)], env=asan_env).stdout
+            assert "GATE2D_W19_XNNPACK_TWOPHASE_PASS" in out_a
+            print(f"  [PASS] Gate 2D ASan+LSan+UBSan ({tag}): XNNPACK delegate 32B ABI + fallback + 2-phase MFNR early-free")
+
+            bin_t = tdp / f"g2d_tsan_{tag}"
+            run([
+                cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=thread", "-fno-omit-frame-pointer",
+                *inc, str(src_c), *srcs, "-lm", "-lz", "-lpthread", "-o", str(bin_t),
+            ])
+            cmd_t = [str(bin_t)]
+            if shutil.which("setarch"):
+                cmd_t = ["setarch", os.uname().machine, "-R", str(bin_t)]
+            out_t = run(cmd_t, env=tsan_env).stdout
+            assert "GATE2D_W19_XNNPACK_TWOPHASE_PASS" in out_t
+            print(f"  [PASS] Gate 2D 4T TSan ({tag}): 0 data races across XNNPACK slot table + diag-json")
+
+
 def gate4_ios_dual_arch_cross_compile() -> None:
     print("=== Gate 4: Real iOS Dual-Arch Cross-Compile (15-TU arm64 cam3ad + 10-TU arm64e torch26) ===")
     xnu_clang = Path("/root/hakios-nx789j/host-bin/xnu-clang")
@@ -2164,6 +2532,7 @@ def main() -> None:
     gate2_and_gate3_sanitizers()
     gate2b_w17_cross_camera_reclaim()
     gate2c_w18_burst_svm_4sensor_audit()
+    gate2d_w19_xnnpack_and_twophase_mfnr()
     gate4_ios_dual_arch_cross_compile()
     print(f"TEST_CAM_M3_UDC_DEHAZE_RPC_HOST_ALL_PASS (total={time.monotonic() - t0:.2f}s)")
 

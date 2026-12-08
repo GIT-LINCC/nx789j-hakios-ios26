@@ -260,6 +260,8 @@ cam3ad_mfnr_init(cam3ad_mfnr_ctx_t *ctx, bionic_elf_ctx_t *elf,
 	    (nx_mfnr_network_denoise_raw_fn)(uintptr_t)bionic_elf_sym(ctx->mod_mfnr, "network_denoising_in_raw");
 	ctx->ops.mfnr_network_denoise_in_raw =
 	    (nx_mfnr_network_mfnr_raw_fn)(uintptr_t)bionic_elf_sym(ctx->mod_mfnr, "mfnr_network_denoising_in_raw");
+	ctx->ops.mfnr_denoise_in_raw =
+	    (nx_mfnr_network_mfnr_raw_fn)(uintptr_t)bionic_elf_sym(ctx->mod_mfnr, "mfnr_denoising_in_raw");
 
 	/* Stage 3 RawHDR & DeghostHDR symbols (note exact Stock spelling createHdrDeghostResource) */
 	ctx->ops.create_hdr_res =
@@ -390,8 +392,9 @@ cam3ad_mfnr_ensure_mode(cam3ad_mfnr_ctx_t *ctx, const char *xml_path, int32_t mo
 	ctx->last_init_us = (dt <= (uint64_t)UINT32_MAX) ? (uint32_t)dt : UINT32_MAX;
 	ctx->total_init_us += dt;
 	ctx->model_inits++;
+	const uint32_t prev_mask = ctx->loaded_modes_mask;
 	ctx->loaded_modes_mask |= (1u << (uint32_t)mode_id);
-	if (ctx->mode_id <= 0) ctx->mode_id = mode_id;
+	if (prev_mask == 0u || ctx->mode_id <= 0) ctx->mode_id = mode_id;
 	ctx->model_loaded = true;
 	ctx->last_init_rc = 0;
 	return 0;
@@ -533,6 +536,61 @@ cam3ad_mfnr_run_stage2_multiframe(cam3ad_mfnr_ctx_t *ctx,
 		return -4;
 	}
 	ctx->ops.mfnr_network_denoise_in_raw(raw_frames, res, out_raw);
+	ctx->ops.release_dn_res(res);
+	ctx->stage2_runs++;
+	ctx->last_run_rc = 0;
+	return 0;
+}
+
+int
+cam3ad_mfnr_run_stage2_align_merge(cam3ad_mfnr_ctx_t *ctx,
+                                   const cam3ad_mfnr_frame_desc_t *desc,
+                                   uint16_t **raw_frames, uint16_t *out_raw)
+{
+	if (ctx == NULL || !ctx->initialized || raw_frames == NULL || out_raw == NULL ||
+	    ctx->ops.mfnr_denoise_in_raw == NULL) {
+		return -1;
+	}
+	if (validate_frame_desc(desc, 2, CAM3AD_MFNR_MAX_FRAMES) != 0) {
+		ctx->last_run_rc = -2;
+		return -2;
+	}
+	for (int i = 0; i < desc->num_frames; i++) {
+		if (raw_frames[i] == NULL) {
+			ctx->last_run_rc = -3;
+			return -3;
+		}
+	}
+	nx_mfnr_denoising_resource_t *res = create_res_for_desc(ctx, desc);
+	if (res == NULL) {
+		ctx->last_run_rc = -4;
+		return -4;
+	}
+	ctx->ops.mfnr_denoise_in_raw(raw_frames, res, out_raw);
+	ctx->ops.release_dn_res(res);
+	ctx->last_run_rc = 0;
+	return 0;
+}
+
+int
+cam3ad_mfnr_run_stage2_net_denoise(cam3ad_mfnr_ctx_t *ctx,
+                                   const cam3ad_mfnr_frame_desc_t *desc,
+                                   uint16_t *merged_raw, uint16_t *out_raw)
+{
+	if (ctx == NULL || !ctx->initialized || merged_raw == NULL || out_raw == NULL ||
+	    ctx->ops.network_denoise_in_raw == NULL) {
+		return -1;
+	}
+	if (validate_frame_desc(desc, 1, CAM3AD_MFNR_MAX_FRAMES) != 0) {
+		ctx->last_run_rc = -2;
+		return -2;
+	}
+	nx_mfnr_denoising_resource_t *res = create_res_for_desc(ctx, desc);
+	if (res == NULL) {
+		ctx->last_run_rc = -4;
+		return -4;
+	}
+	ctx->ops.network_denoise_in_raw(merged_raw, res, out_raw);
 	ctx->ops.release_dn_res(res);
 	ctx->stage2_runs++;
 	ctx->last_run_rc = 0;

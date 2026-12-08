@@ -4648,6 +4648,7 @@ cam3ad_m3_m4_execute_multiframe(
 	const size_t prev_ocl_limit = cam3ad_stock_opencl_get_mem_limit();
 	cam3ad_stock_opencl_set_mem_limit(plan.ocl_mem_limit_bytes);
 	cam3ad_ocl_job_scope_begin();
+	bool ocl_scope_open = true;
 
 	/* Step 4: Unpack selected MIPI RAW10 slots -> uint16_t[W*H] and IMMEDIATELY purge MF SHM */
 	const size_t raw16_bytes = (size_t)width * (size_t)height * sizeof(uint16_t);
@@ -4731,12 +4732,52 @@ cam3ad_m3_m4_execute_multiframe(
 		fdesc.depth_gain = 1.0f;
 
 		int stock_run_rc = -99;
+		float pre_anchor_std = 0.0f;
+		bool  have_pre_anchor_std = false;
 		if (plan.route == CAM3AD_M3_ROUTE_STAGE1_AI_1F) {
 			stock_run_rc = cam3ad_mfnr_run_stage1_single(stock_ctx, &fdesc, norm_u16[0], fused_u16);
 			if (stock_run_rc == 0) ran_stock_so = true;
 		} else if (plan.route == CAM3AD_M3_ROUTE_STAGE2_MFNR) {
-			stock_run_rc = cam3ad_mfnr_run_stage2_multiframe(stock_ctx, &fdesc, norm_u16, fused_u16);
-			if (stock_run_rc == 0) ran_stock_so = true;
+			if (stock_ctx->ops.mfnr_denoise_in_raw != NULL && stock_ctx->ops.network_denoise_in_raw != NULL) {
+				/* Wave 19: Two-phase Stock MFNR — mirrors libmfnr_network.so::mfnr_network_denoising_in_raw
+				 * verbatim (mfnr_denoising_in_raw -> network_denoising_in_raw with identical nums=N),
+				 * freeing norm_u16[1..N-1] (48..168 MiB) + OpenCL SVM cache (~40 MiB) strictly BEFORE TFLite! */
+				pre_anchor_std = m3_estimate_bayer_noise_std(norm_u16[0], width, height);
+				have_pre_anchor_std = true;
+				stock_run_rc = cam3ad_mfnr_run_stage2_align_merge(stock_ctx, &fdesc, norm_u16, fused_u16);
+				if (stock_run_rc == 0) {
+					const uint32_t rss_p1 = (ops != NULL && ops->get_rss_kb != NULL)
+					    ? ops->get_rss_kb(ops->user_ctx) : cam3ad_m3_get_rss_kb();
+					if (rss_p1 > peak_rss_kb) peak_rss_kb = rss_p1;
+					for (uint32_t fi = 1u; fi < CAM3AD_M3_MAX_NORMAL_FRAMES; fi++) {
+						free(norm_u16[fi]);
+						norm_u16[fi] = NULL;
+					}
+					if (ocl_scope_open) {
+						cam3ad_ocl_job_scope_end();
+						ocl_scope_open = false;
+					}
+					(void)cam3ad_ocl_svm_cache_purge();
+					cam3ad_m3_trim_heap();
+					stock_run_rc = cam3ad_mfnr_run_stage2_net_denoise(stock_ctx, &fdesc, fused_u16, norm_u16[0]);
+					if (stock_run_rc == 0) {
+						/* Swap denoised result into fused_u16 & free intermediate immediately (-24 MiB) */
+						uint16_t *tmp_u16 = fused_u16;
+						fused_u16 = norm_u16[0];
+						norm_u16[0] = NULL;
+						free(tmp_u16);
+						ran_stock_so = true;
+					} else {
+						/* Defense-in-depth if Phase 2 ever fails after norm_u16[1..N-1] were freed */
+						memcpy(norm_u16[0], fused_u16, raw16_bytes);
+						plan.eff_normal_frames = 1u;
+						if (!ocl_scope_open) { cam3ad_ocl_job_scope_begin(); ocl_scope_open = true; }
+					}
+				}
+			} else {
+				stock_run_rc = cam3ad_mfnr_run_stage2_multiframe(stock_ctx, &fdesc, norm_u16, fused_u16);
+				if (stock_run_rc == 0) ran_stock_so = true;
+			}
 		} else if ((plan.route == CAM3AD_M3_ROUTE_STAGE3_HDR || plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR) &&
 		           stock_ctx->hdr_ready) {
 			/* Guard OV50E40 1-frame short-exposure lag before passing short frames to Stock HDR/DeghostHDR */
@@ -4832,7 +4873,8 @@ cam3ad_m3_m4_execute_multiframe(
 			    ? (uint32_t)(ocl_after.kernel_dispatches - ocl_before.kernel_dispatches) : 0u;
 			raw_q.ocl_svm_peak_kb = (uint32_t)(ocl_after.svm_peak_bytes / 1024ULL);
 			resp_out->resp_flags |= CAM3AD_M3_RESP_F_USED_STOCK_SO;
-			float a_std = m3_estimate_bayer_noise_std(norm_u16[0], width, height);
+			float a_std = have_pre_anchor_std ? pre_anchor_std
+			    : ((norm_u16[0] != NULL) ? m3_estimate_bayer_noise_std(norm_u16[0], width, height) : 0.0f);
 			float f_std = m3_estimate_bayer_noise_std(fused_u16, width, height);
 			raw_q.anchor_noise_std = a_std;
 			raw_q.fused_noise_std = f_std;
@@ -4940,7 +4982,7 @@ cam3ad_m3_m4_execute_multiframe(
 
 	if (rc != 0) {
 		free(fused_u16);
-		cam3ad_ocl_job_scope_end();
+		if (ocl_scope_open) { cam3ad_ocl_job_scope_end(); ocl_scope_open = false; }
 		if (ops != NULL && ops->release_m3_session != NULL) {
 			ops->release_m3_session(ops->user_ctx);
 		}
@@ -4955,7 +4997,7 @@ cam3ad_m3_m4_execute_multiframe(
 	if (skip_m4) {
 		if (out_cap < raw10_bytes) {
 			free(fused_u16);
-			cam3ad_ocl_job_scope_end();
+			if (ocl_scope_open) { cam3ad_ocl_job_scope_end(); ocl_scope_open = false; }
 			if (ops != NULL && ops->release_m3_session != NULL) {
 				ops->release_m3_session(ops->user_ctx);
 			}
@@ -4967,7 +5009,7 @@ cam3ad_m3_m4_execute_multiframe(
 		fused_raw10 = (uint8_t *)malloc(raw10_bytes);
 		if (fused_raw10 == NULL) {
 			free(fused_u16);
-			cam3ad_ocl_job_scope_end();
+			if (ocl_scope_open) { cam3ad_ocl_job_scope_end(); ocl_scope_open = false; }
 			if (ops != NULL && ops->release_m3_session != NULL) {
 				ops->release_m3_session(ops->user_ctx);
 			}
@@ -4984,7 +5026,7 @@ cam3ad_m3_m4_execute_multiframe(
 	/* Tear down job-scoped workers, recycled SVM slabs & Stock libmfnr_network.so TFLite/OpenCL
 	 * session + Darwin heap relief STRICTLY BEFORE Step 7 opens M4 Dual-ICP (+125 MiB):
 	 * guarantees 0 M3+M4 memory overlap (< 368 MiB peak & << 250 MiB pre-UDC RSS)! */
-	cam3ad_ocl_job_scope_end();
+	if (ocl_scope_open) { cam3ad_ocl_job_scope_end(); ocl_scope_open = false; }
 	if (ops != NULL && ops->release_m3_session != NULL) {
 		ops->release_m3_session(ops->user_ctx);
 	}
@@ -5184,7 +5226,9 @@ cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf,
 	    "  \"svm_cache_hits\": %llu,\n"
 	    "  \"svm_cache_misses\": %llu,\n"
 	    "  \"svm_cache_evictions\": %llu,\n"
-	    "  \"svm_cache_peak_bytes\": %llu\n"
+	    "  \"svm_cache_peak_bytes\": %llu,\n"
+	    "  \"tflite_xnnpack_applied\": %llu,\n"
+	    "  \"tflite_xnnpack_fallbacks\": %llu\n"
 	    "}\n",
 	    arch_str,
 	    neon_enabled ? "true" : "false",
@@ -5227,7 +5271,9 @@ cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf,
 	    (unsigned long long)ocl_st.svm_cache_hits,
 	    (unsigned long long)ocl_st.svm_cache_misses,
 	    (unsigned long long)ocl_st.svm_cache_evictions,
-	    (unsigned long long)ocl_st.svm_cache_peak_bytes);
+	    (unsigned long long)ocl_st.svm_cache_peak_bytes,
+	    (unsigned long long)ocl_st.tflite_xnnpack_delegates_applied,
+	    (unsigned long long)ocl_st.tflite_xnnpack_fallbacks);
 	if (n < 0 || (size_t)n >= out_cap) return -2;
 	return n;
 }

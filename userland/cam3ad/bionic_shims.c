@@ -2234,6 +2234,13 @@ bionic_shim_syscall6(long number, long a1, long a2, long a3, long a4, long a5, l
 		return (long)bionic_clock_gettime((int)a1, (struct timespec *)(uintptr_t)a2);
 	case 178L: /* __NR_gettid */
 		return (long)bionic_shim_gettid();
+	case 168L: { /* __NR_getcpu (used by Android XNNPACK pthreadpool) */
+		unsigned int *cpu_p = (unsigned int *)(uintptr_t)a1;
+		unsigned int *node_p = (unsigned int *)(uintptr_t)a2;
+		if (cpu_p != NULL) *cpu_p = 0u;
+		if (node_p != NULL) *node_p = 0u;
+		return 0L;
+	}
 	case 172L: /* __NR_getpid */
 		return (long)getpid();
 	case 173L: /* __NR_getppid */

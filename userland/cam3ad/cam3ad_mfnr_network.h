@@ -103,6 +103,8 @@ typedef struct {
 	nx_mfnr_release_dn_res_fn             release_dn_res;
 	nx_mfnr_network_denoise_raw_fn        network_denoise_in_raw;
 	nx_mfnr_network_mfnr_raw_fn           mfnr_network_denoise_in_raw;
+	/* Wave 19: Stock mfnr_denoising_in_raw (OpenCL align+merge only) for zero-overlap 2-phase MFNR */
+	nx_mfnr_network_mfnr_raw_fn           mfnr_denoise_in_raw;
 	/* Stage 3: RawHDR & DeghostHDR (bright_hdr / night_hdr) */
 	nx_mfnr_create_hdr_res_fn             create_hdr_res;
 	nx_mfnr_create_hdr_deghost_res_fn     create_hdr_deghost_res;
@@ -191,6 +193,14 @@ int  cam3ad_mfnr_run_stage1_single(cam3ad_mfnr_ctx_t *ctx,
 int  cam3ad_mfnr_run_stage2_multiframe(cam3ad_mfnr_ctx_t *ctx,
                                        const cam3ad_mfnr_frame_desc_t *desc,
                                        uint16_t **raw_frames, uint16_t *out_raw);
+/* Wave 19: Two-phase Stock Stage 2 MFNR (mfnr_denoising_in_raw -> caller frees frames[1..N-1]+SVM ->
+ * network_denoising_in_raw with identical multi-frame DenoisingResource->nums=N, 0-bit diff!) */
+int  cam3ad_mfnr_run_stage2_align_merge(cam3ad_mfnr_ctx_t *ctx,
+                                        const cam3ad_mfnr_frame_desc_t *desc,
+                                        uint16_t **raw_frames, uint16_t *out_raw);
+int  cam3ad_mfnr_run_stage2_net_denoise(cam3ad_mfnr_ctx_t *ctx,
+                                        const cam3ad_mfnr_frame_desc_t *desc,
+                                        uint16_t *merged_raw, uint16_t *out_raw);
 
 /* Stage 3 (Full 32-kernel OpenCL RawHDR / adaptive_shot:bright_hdr & DeghostHDR):
  * Multi-frame RAW HDR via mfnr_network_denoising_hdr_in_raw[_10]() and
