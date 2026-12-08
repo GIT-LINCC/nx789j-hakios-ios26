@@ -831,7 +831,9 @@ play_effect(unsigned effect)
 /* ---- haptic=5: the motor for iOS (per-period linear first-difference mapping) ---------------------- */
 
 #define SILENT_BELOW            640             /* of 32768 (~2%): reject DSP/filter ring-out tails (e.g. peak=258) */
-#define HAPTIC_RINGOUT_GRACE_US 40000ull        /* 40 ms post-burst IIR decay tail classification window */
+#define HAPTIC_RINGOUT_GRACE_US 40000ull        /* 40 ms unconditional post-burst IIR decay window */
+#define HAPTIC_RINGOUT_DECAY_MAX_US 120000ull   /* 120 ms max contiguous monotonically decaying biquad ring-out tail */
+#define HAPTIC_RAMPIN_GRACE_US  20000ull        /* 20 ms pre-burst leading attack ramp-in reclassification window */
 #define HAPTIC_SM8750_MIN_TAP_GAIN 0x08u        /* 6.25% floor clears AW86927 X-axis LRA stiction deadzone */
 #define TOLD_EVENTS             24              /* the first so many taps and vibrations are each said */
 #define HAPTIC_HIST_LEN         8
@@ -855,6 +857,128 @@ haptic_is_ringout_tail_drop(bool uio_had_active, bool was_burst, uint64_t now, u
 		return true;
 	}
 	return false;
+}
+
+/*
+ * Wave-13 envelope ramp-in & contiguous IIR ring-out tail tracker:
+ *   1. Leading attack ramp-in (e.g. 129 Hz charger ramp 0 -> 420 -> 814 -> 6232):
+ *      <= thresh chunks arriving within 20 ms immediately BEFORE a burst crosses thresh
+ *      are reclassified from `dropped` to `tail` once the burst begins.
+ *   2. Trailing CoreAudio actuator EQ biquad decay tail (~70 ms = ~13 x 5.33 ms chunks):
+ *      - [0, 40 ms] after burst end: unconditional ring-out tail (Wave-15 contract).
+ *      - (40 ms, 120 ms] after burst end: classified as ring-out tail ONLY while chunks
+ *        stay contiguous (<= 16 ms gap, zero intervening silence) and monotonically decaying
+ *        (chunk_peak <= last_tail_peak + 32).
+ *   3. Standalone idle hum (after silence, > 120 ms, or non-decaying amplitude jump with no
+ *      imminent burst) remains strictly rejected AND counted in `dropped`.
+ */
+#ifndef HAPTIC_RINGOUT_DECAY_MAX_US
+#define HAPTIC_RINGOUT_DECAY_MAX_US 120000ull
+#endif
+#ifndef HAPTIC_RAMPIN_GRACE_US
+#define HAPTIC_RAMPIN_GRACE_US      20000ull
+#endif
+
+struct haptic_drop_tracker {
+	uint64_t last_tail_us;
+	uint32_t last_tail_peak;
+	uint32_t rampin_pending;
+	uint64_t rampin_last_us;
+};
+
+static inline void
+haptic_drop_tracker_reset(struct haptic_drop_tracker *tr)
+{
+	if (tr != NULL) {
+		memset(tr, 0, sizeof(*tr));
+	}
+}
+
+static inline void
+haptic_drop_tracker_on_burst_end(struct haptic_drop_tracker *tr, uint64_t now, uint32_t thresh)
+{
+	if (tr != NULL) {
+		tr->last_tail_us = now;
+		tr->last_tail_peak = thresh;
+		tr->rampin_pending = 0u;
+		tr->rampin_last_us = 0ull;
+	}
+}
+
+static inline void
+haptic_drop_tracker_step(struct haptic_drop_tracker *tr, struct haptic_stream *s,
+    uint32_t *tail_drops, bool uio_had_active, bool was_burst, bool queued_new,
+    uint32_t drops_before, uint64_t now, uint64_t last_burst_end, uint32_t thresh)
+{
+	uint32_t chunk_peak;
+
+	if (tr == NULL || s == NULL || tail_drops == NULL) {
+		return;
+	}
+	chunk_peak = s->last_chunk_peak;
+
+	if (queued_new || s->burst) {
+		if (tr->rampin_pending > 0u && now >= tr->rampin_last_us &&
+		    (now - tr->rampin_last_us) <= HAPTIC_RAMPIN_GRACE_US) {
+			uint32_t reclass = tr->rampin_pending;
+			if (reclass > s->low_noise_drops) {
+				reclass = s->low_noise_drops;
+			}
+			s->low_noise_drops -= reclass;
+			*tail_drops += reclass;
+		}
+		tr->rampin_pending = 0u;
+		tr->rampin_last_us = 0ull;
+		tr->last_tail_us = now;
+		tr->last_tail_peak = thresh;
+		return;
+	}
+
+	if (was_burst && !s->burst) {
+		tr->last_tail_us = now;
+		tr->last_tail_peak = thresh;
+		tr->rampin_pending = 0u;
+		tr->rampin_last_us = 0ull;
+	}
+
+	if (s->low_noise_drops > drops_before) {
+		uint32_t delta = s->low_noise_drops - drops_before;
+		bool is_tail = haptic_is_ringout_tail_drop(uio_had_active, was_burst, now, last_burst_end);
+
+		if (!is_tail && last_burst_end != 0ull && now >= last_burst_end &&
+		    (now - last_burst_end) <= HAPTIC_RINGOUT_DECAY_MAX_US &&
+		    tr->last_tail_peak > 0u && now >= tr->last_tail_us &&
+		    (now - tr->last_tail_us) <= HAPTIC_STREAM_IDLE_US &&
+		    chunk_peak > 0u && chunk_peak <= tr->last_tail_peak + 32u) {
+			is_tail = true;
+		}
+		if (is_tail) {
+			s->low_noise_drops = drops_before;
+			*tail_drops += delta;
+			tr->last_tail_us = now;
+			tr->last_tail_peak = chunk_peak;
+			tr->rampin_pending = 0u;
+			tr->rampin_last_us = 0ull;
+		} else {
+			if (tr->rampin_pending == 0u || now < tr->rampin_last_us ||
+			    (now - tr->rampin_last_us) > HAPTIC_RAMPIN_GRACE_US) {
+				tr->rampin_pending = delta;
+			} else if (tr->rampin_pending + delta <= 4u) {
+				tr->rampin_pending += delta;
+			} else {
+				tr->rampin_pending = 4u;
+			}
+			tr->rampin_last_us = now;
+			tr->last_tail_peak = 0u;
+		}
+	} else if (chunk_peak == 0u) {
+		/* Pure silence breaks the contiguous decaying ring-out tail chain */
+		tr->last_tail_peak = 0u;
+		if (tr->rampin_pending > 0u && (now < tr->rampin_last_us ||
+		    (now - tr->rampin_last_us) > HAPTIC_RAMPIN_GRACE_US)) {
+			tr->rampin_pending = 0u;
+		}
+	}
 }
 
 /*
@@ -944,6 +1068,7 @@ static uint64_t last_burst_end_us;              /* timestamp when last active bu
 static uint64_t rest_until_us;                  /* cooldown end after HAPTIC_MAX_MS cut (under haptic_stream_lock) */
 static uint64_t written_frames;
 static uint32_t ringout_tail_drops;             /* post-burst <=thresh IIR ring-out tails silently suppressed */
+static struct haptic_drop_tracker drop_tracker; /* protected by haptic_stream_lock */
 static unsigned taps, loops, capped;            /* what has been played, for the run's end */
 static struct haptic_hist_entry haptic_hist[HAPTIC_HIST_LEN];
 static unsigned haptic_hist_count;
@@ -1017,13 +1142,9 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			if (was_burst && !hstream.burst) {
 				last_burst_end_us = now;
 			}
-			if (hstream.low_noise_drops > drops_before && !queued_new && !hstream.burst) {
-				uint32_t delta = hstream.low_noise_drops - drops_before;
-				if (haptic_is_ringout_tail_drop(uio_had_active, was_burst, now, last_burst_end_us)) {
-					hstream.low_noise_drops = drops_before;
-					ringout_tail_drops += delta;
-				}
-			}
+			haptic_drop_tracker_step(&drop_tracker, &hstream, &ringout_tail_drops,
+			    uio_had_active, was_burst, queued_new, drops_before,
+			    now, last_burst_end_us, thresh);
 		}
 		lck_spin_unlock(&haptic_stream_lock);
 	}
@@ -1145,6 +1266,7 @@ serve(void)
 	last_burst_end_us = 0;
 	rest_until_us = 0;
 	ringout_tail_drops = 0;
+	haptic_drop_tracker_reset(&drop_tracker);
 	lck_spin_unlock(&haptic_stream_lock);
 	haptic_cache_invalidate(&reg_cache);
 
@@ -1173,6 +1295,7 @@ serve(void)
 		if (hstream.burst && wrote_us != 0 && now - wrote_us >= HAPTIC_STREAM_IDLE_US) {
 			haptic_stream_end(&hstream, haptic_thresh);
 			last_burst_end_us = now;
+			haptic_drop_tracker_on_burst_end(&drop_tracker, now, haptic_thresh);
 		}
 		rest_end = rest_until_us;
 		queued = haptic_stream_queued(&hstream);

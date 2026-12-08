@@ -408,6 +408,154 @@ static void test_wave15_aw86927_enhancements(void) {
            cache_hits, i2c_puts, tail_suppressed, st.low_noise_drops, light.gain);
 }
 
+static void test_wave13_charger_ramp_ringout_and_carrier(void) {
+    struct haptic_period_item out[HAPTIC_STREAM_RING];
+    struct haptic_drop_tracker tr;
+    uint32_t tail_drops = 0u;
+    uint64_t now = 2000000ull;
+    uint64_t last_end = 0ull;
+
+    /* W13-H1: Exact v58-wave17b 256-frame (5.333 ms) CoreAudio chunked 129 Hz USB charger
+     *         vibration: 2 leading ramp-in chunks (<=640) + 330 ms sustain (~55 periods) +
+     *         14 contiguous decaying biquad ring-out chunks (~75 ms, spanning past 40 ms).
+     *         Must achieve dropped == 0, tail >= 16, accurate 129 Hz off_res, while rejecting
+     *         both post-silence idle hum AND non-decaying spikes into dropped. */
+    haptic_stream_init(&st, true, 0x80u);
+    st.min_tap_gain = HAPTIC_SM8750_MIN_TAP_GAIN;
+    haptic_drop_tracker_reset(&tr);
+
+    int16_t chunk[256];
+    /* 2 leading attack ramp-in chunks (peaks 240, 480 <= 640) */
+    const double ramp_peaks[2] = { 240.0, 480.0 };
+    for (int r = 0; r < 2; r++) {
+        fill_sine(chunk, 256, 129.0, ramp_peaks[r] / 32767.0, (uint32_t)(r * 256));
+        bool wb = st.burst;
+        uint32_t db = st.low_noise_drops;
+        bool qn = haptic_stream_push_pcm(&st, chunk, 256, TEST_THRESH);
+        assert(!qn && !st.burst);
+        haptic_drop_tracker_step(&tr, &st, &tail_drops, false, wb, qn, db, now, last_end, TEST_THRESH);
+        now += HAPTIC_STREAM_CYCLE_US;
+    }
+    assert(st.low_noise_drops == 2u && tail_drops == 0u); /* pending ramp-in before burst crosses thresh */
+
+    /* 62 active chunks (~330 ms @ 129 Hz, peak ramp 850 -> 6232 -> 1200) -> ~55 periods */
+    for (int c = 0; c < 62; c++) {
+        double amp = (c == 0) ? 850.0 : (c < 10 ? 850.0 + (6232.0 - 850.0) * (double)c / 9.0 :
+                     (c < 45 ? 6232.0 : 6232.0 - (6232.0 - 1200.0) * (double)(c - 44) / 17.0));
+        fill_sine(chunk, 256, 129.0, amp / 32767.0, (uint32_t)((c + 2) * 256));
+        bool wb = st.burst;
+        uint32_t db = st.low_noise_drops;
+        bool qn = haptic_stream_push_pcm(&st, chunk, 256, TEST_THRESH);
+        if (wb && !st.burst) last_end = now;
+        haptic_drop_tracker_step(&tr, &st, &tail_drops, qn || st.burst, wb, qn, db, now, last_end, TEST_THRESH);
+        now += HAPTIC_STREAM_CYCLE_US;
+    }
+    /* End burst cleanly (as serve() does after idle gap) */
+    if (st.burst) {
+        haptic_stream_end(&st, TEST_THRESH);
+        last_end = now;
+        haptic_drop_tracker_on_burst_end(&tr, now, TEST_THRESH);
+    }
+    assert(st.low_noise_drops == 0u && tail_drops == 2u); /* leading ramp-in reclassified! */
+    uint32_t n = take_all(out, HAPTIC_STREAM_RING);
+    assert(n >= 52u && n <= 58u && st.off_res_periods == n - HAPTIC_STREAM_TRANSIENT);
+
+    /* 14 contiguous monotonically decaying CoreAudio biquad ring-out chunks (~75 ms > 40 ms!) */
+    const double decay_peaks[14] = { 560, 420, 310, 230, 170, 125, 90, 65, 45, 30, 20, 12, 6, 2 };
+    for (int d = 0; d < 14; d++) {
+        now += HAPTIC_STREAM_CYCLE_US;
+        fill_sine(chunk, 256, 129.0, decay_peaks[d] / 32767.0, (uint32_t)(d * 256));
+        bool wb = st.burst;
+        uint32_t db = st.low_noise_drops;
+        bool qn = haptic_stream_push_pcm(&st, chunk, 256, TEST_THRESH);
+        assert(!qn && !st.burst);
+        haptic_drop_tracker_step(&tr, &st, &tail_drops, false, wb, qn, db, now, last_end, TEST_THRESH);
+    }
+    assert(st.low_noise_drops == 0u && tail_drops == 16u);
+
+    /* Pure silence breaks the contiguous tail chain; subsequent idle hum MUST count in dropped! */
+    now += HAPTIC_STREAM_CYCLE_US;
+    memset(chunk, 0, sizeof(chunk));
+    {
+        uint32_t db = st.low_noise_drops;
+        assert(!haptic_stream_push_pcm(&st, chunk, 256, TEST_THRESH));
+        haptic_drop_tracker_step(&tr, &st, &tail_drops, false, false, false, db, now, last_end, TEST_THRESH);
+    }
+    now += HAPTIC_STREAM_CYCLE_US; /* still < 120 ms from last_end, but AFTER pure silence! */
+    fill_sine(chunk, 256, 167.2, 258.0 / 32767.0, 0);
+    {
+        uint32_t db = st.low_noise_drops;
+        assert(!haptic_stream_push_pcm(&st, chunk, 256, TEST_THRESH));
+        haptic_drop_tracker_step(&tr, &st, &tail_drops, false, false, false, db, now, last_end, TEST_THRESH);
+    }
+    assert(st.low_noise_drops == 1u);
+
+    /* Non-decaying amplitude jump at 55 ms post-burst (after 40 ms grace) MUST also count in dropped! */
+    haptic_drop_tracker_on_burst_end(&tr, now, TEST_THRESH);
+    last_end = now;
+    tr.last_tail_peak = 30u;
+    tr.last_tail_us = now + 50000ull;
+    now += 55000ull;
+    fill_sine(chunk, 256, 167.2, 320.0 / 32767.0, 0);
+    {
+        uint32_t db = st.low_noise_drops;
+        assert(!haptic_stream_push_pcm(&st, chunk, 256, TEST_THRESH));
+        haptic_drop_tracker_step(&tr, &st, &tail_drops, false, false, false, db, now, last_end, TEST_THRESH);
+    }
+    assert(st.low_noise_drops == 2u);
+
+    /* W13-H2: Active-burst zero-crossing hysteresis (thresh/4=160) prevents false off_res on
+     *         on-resonance 167.2 Hz bursts with a soft negative half-cycle dip (-520 <= 640). */
+    haptic_stream_init(&st, true, 0x80u);
+    memset(pcm, 0, 8000 * sizeof(int16_t));
+    fill_sine(pcm + 100, 6000, 167.2, 6000.0 / 32767.0, 0);
+    /* Attenuate negative half-cycles during periods 1..2 down to -520 (below 640, above 160) */
+    for (uint32_t i = 400; i < 1100; i++) {
+        if (pcm[i] < 0) {
+            pcm[i] = (int16_t)((int32_t)pcm[i] * 520 / 6000);
+        }
+    }
+    assert(haptic_stream_push_pcm(&st, pcm, 6500, TEST_THRESH));
+    n = take_all(out, HAPTIC_STREAM_RING);
+    assert(n >= 18u && st.off_res_periods == 0u);
+    for (uint32_t i = 0; i < n; i++) {
+        assert(out[i].off_res == 0u && out[i].drive_us == st.lra_period_us);
+    }
+
+    /* W13-H3: Sliding 6-period carrier re-evaluation tracks CoreHaptics pitch chirps in BOTH directions */
+    haptic_stream_init(&st, true, 0x80u);
+    memset(pcm, 0, sizeof(pcm));
+    /* First 200 ms @ 129 Hz, next 200 ms @ 167.2 Hz */
+    fill_sine(pcm + 100, 9600, 129.0, 0.5, 0);
+    fill_sine(pcm + 100 + 9600, 9600, 167.2, 0.5, 0);
+    assert(haptic_stream_push_pcm(&st, pcm, 100 + 19200 + 1000, TEST_THRESH));
+    n = take_all(out, HAPTIC_STREAM_RING);
+    assert(n >= 62u && n <= 70u);
+    for (uint32_t i = HAPTIC_STREAM_TRANSIENT; i < 28u; i++) {
+        assert(out[i].off_res == 1u);
+    }
+    for (uint32_t i = n - 20u; i < n; i++) {
+        assert(out[i].off_res == 0u && out[i].drive_us == st.lra_period_us);
+    }
+
+    /* Reverse chirp: first 200 ms @ 167.2 Hz, next 200 ms @ 129 Hz */
+    haptic_stream_init(&st, true, 0x80u);
+    memset(pcm, 0, sizeof(pcm));
+    fill_sine(pcm + 100, 9600, 167.2, 0.5, 0);
+    fill_sine(pcm + 100 + 9600, 9600, 129.0, 0.5, 0);
+    assert(haptic_stream_push_pcm(&st, pcm, 100 + 19200 + 1000, TEST_THRESH));
+    n = take_all(out, HAPTIC_STREAM_RING);
+    assert(n >= 62u && n <= 70u);
+    for (uint32_t i = HAPTIC_STREAM_TRANSIENT; i < 28u; i++) {
+        assert(out[i].off_res == 0u);
+    }
+    for (uint32_t i = n - 20u; i < n; i++) {
+        uint32_t hz = 1000000u / out[i].drive_us;
+        assert(out[i].off_res == 1u && hz >= 127u && hz <= 132u);
+    }
+    printf("  Wave-13 AW86927: charger_dropped=0 tail=%u dip_false_offres=0 chirp_129<>167=OK\n", tail_drops);
+}
+
 int main(void) {
     test_silence_and_noise_gate();
     test_s2j_dynamic_range();
@@ -415,6 +563,7 @@ int main(void) {
     test_low_freq_and_charger_curve();
     test_chunks_overflow_end_pretend();
     test_wave15_aw86927_enhancements();
+    test_wave13_charger_ramp_ringout_and_carrier();
     puts("TEST_HAPTIC_T128_HOST_ALL_PASS");
     return 0;
 }
@@ -447,6 +596,7 @@ static struct haptic_stream g_st;
 static volatile bool g_stop;
 static uint64_t g_last_end;
 static uint32_t g_tail_drops;
+static struct haptic_drop_tracker g_drop_tr;
 
 static void *writer_thread(void *arg) {
     (void)arg;
@@ -462,11 +612,8 @@ static void *writer_thread(void *arg) {
         uint32_t db = g_st.low_noise_drops;
         bool qn = haptic_stream_push_pcm(&g_st, (iter & 1) ? tail : tap, 256, 640u);
         if (wb && !g_st.burst) g_last_end = now;
-        if (g_st.low_noise_drops > db && !qn && !g_st.burst &&
-            haptic_is_ringout_tail_drop(false, wb, now, g_last_end)) {
-            g_st.low_noise_drops = db;
-            g_tail_drops++;
-        }
+        haptic_drop_tracker_step(&g_drop_tr, &g_st, &g_tail_drops, qn || g_st.burst,
+            wb, qn, db, now, g_last_end, 640u);
         pthread_mutex_unlock(&g_lock);
         now += 5333ull;
     }
@@ -544,6 +691,9 @@ def main() -> int:
         "haptic_coalesce_tap_attack(",
         "haptic_is_ringout_tail_drop(",
         "haptic_serve_should_wake_now(",
+        "HAPTIC_RINGOUT_DECAY_MAX_US",
+        "HAPTIC_RAMPIN_GRACE_US",
+        "haptic_drop_tracker_step(",
         "tail=%u icache=%u/%u",
     ):
         assert tok in drv, f"missing Wave-15 symbol {tok} in redwood_haptic.c"

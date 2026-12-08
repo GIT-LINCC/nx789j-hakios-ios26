@@ -863,6 +863,31 @@ test_qtimer_sync_and_batch_window(void)
 		CHECK(rw_sensors_missing_attr_mask(disc, done, tries, 0u) == 0u);
 	}
 
+	/* Wave 13: Fresh-subscribe batch window suppresses stale Run-1 gyro/mag replay on since==0 */
+	{
+		uint32_t drop = 0u;
+		uint64_t start = 0ULL, next = 0ULL;
+		/* Session 1 ended at seq=5000; Session 2 freshly subscribed at fresh_seq=5000:
+		 * initial poll (since=0) BEFORE any fresh sample arrives MUST return 0 (zero stale replay!) */
+		CHECK(rw_sensors_batch_window_fresh(0ULL, 5000ULL, 5000ULL, 128u, 32u, &drop, &start, &next) == 0u);
+		CHECK(start == 5000ULL && next == 5000ULL && drop == 0u);
+		/* 5 fresh samples arrive (head=5005): since=0 returns ONLY the 5 fresh samples [5000..5005) */
+		CHECK(rw_sensors_batch_window_fresh(0ULL, 5005ULL, 5000ULL, 128u, 32u, &drop, &start, &next) == 5u);
+		CHECK(start == 5000ULL && next == 5005ULL && drop == 0u);
+		/* 50 fresh samples arrive (head=5050): since=0 returns latest 32 [5018..5050), next=5050 */
+		CHECK(rw_sensors_batch_window_fresh(0ULL, 5050ULL, 5000ULL, 128u, 32u, &drop, &start, &next) == 32u);
+		CHECK(start == 5018ULL && next == 5050ULL && drop == 0u);
+		/* Non-zero since (5005) drains strictly in order with zero drops (same as rw_sensors_batch_window) */
+		CHECK(rw_sensors_batch_window_fresh(5005ULL, 5050ULL, 5000ULL, 128u, 32u, &drop, &start, &next) == 32u);
+		CHECK(start == 5005ULL && next == 5037ULL && drop == 0u);
+		CHECK(rw_sensors_batch_window_fresh(5037ULL, 5050ULL, 5000ULL, 128u, 32u, &drop, &start, &next) == 13u);
+		CHECK(start == 5037ULL && next == 5050ULL && drop == 0u);
+		/* Defensive: fresh_seq > head or ring_sz == 0 -> safe 0 */
+		CHECK(rw_sensors_batch_window_fresh(0ULL, 5000ULL, 6000ULL, 128u, 32u, &drop, &start, &next) == 0u);
+		CHECK(start == 5000ULL && next == 5000ULL);
+		CHECK(rw_sensors_batch_window_fresh(0ULL, 5000ULL, 0ULL, 0u, 32u, &drop, &start, &next) == 0u);
+	}
+
 	printf("PASS test_qtimer_sync_and_batch_window\n");
 }
 
@@ -2440,6 +2465,7 @@ with tempfile.TemporaryDirectory(prefix="nx789j_t117_als_bl_") as td:
         "_rw_als_filter_on_manual_hold",
         "_rw_qtimer_sync_map",
         "_rw_sensors_batch_window",
+        "_rw_sensors_batch_window_fresh",
         "_rw_sensors_missing_attr_mask",
     ):
         assert must in sns_defs, f"missing defined symbol {{must}} in redwood_sensors.o"

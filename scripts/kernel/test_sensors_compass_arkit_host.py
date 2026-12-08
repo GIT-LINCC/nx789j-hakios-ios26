@@ -192,6 +192,8 @@ def gate1_static_and_lf() -> None:
         "rw_sensors_slot_desired_hz",
         "rw_sensors_mono_ts",
         "rw_sensors_burst_should_catchup",
+        "rw_sensors_normalize_interval_us",
+        "g_imu_rearm_hint",
     ):
         assert tok in bridge_txt, f"Missing expected bridge token {tok!r}"
     assert "/System/Library/PrivateFrameworks/" not in bridge_txt, "PrivateFrameworks hard link forbidden"
@@ -371,6 +373,14 @@ int main(void) {
         assert(rw_sensors_missing_attr_mask(disc, done, tries, RW_SENSOR_ATTR_MAX_TRIES) == (1u << RW_SENSOR_ACCEL));
         tries[RW_SENSOR_ACCEL] = RW_SENSOR_ATTR_MAX_TRIES;
         assert(rw_sensors_missing_attr_mask(disc, done, tries, RW_SENSOR_ATTR_MAX_TRIES) == 0u);
+
+        /* Wave 13: Fresh-subscribe gyro/mag batch window suppresses stale Run-1 replay */
+        assert(rw_sensors_batch_window_fresh(0ULL, 5000ULL, 5000ULL, 128u, 32u, &drop, &st, &nx) == 0u);
+        assert(st == 5000ULL && nx == 5000ULL && drop == 0u);
+        assert(rw_sensors_batch_window_fresh(0ULL, 5006ULL, 5000ULL, 128u, 32u, &drop, &st, &nx) == 6u);
+        assert(st == 5000ULL && nx == 5006ULL && drop == 0u);
+        assert(rw_sensors_batch_window_fresh(5006ULL, 5046ULL, 5000ULL, 128u, 32u, &drop, &st, &nx) == 32u);
+        assert(st == 5006ULL && nx == 5038ULL && drop == 0u);
     }
 
     /* 5. 50,000-step deterministic xorshift64 strict ASan+UBSan Fuzz on kernel rate/escalation/dark/mount/orient/PB */
@@ -583,6 +593,17 @@ def gate3_sensors_bridge_helpers(compilers: list[tuple[str, str]]) -> None:
 #include <stdio.h>
 
 int main(void) {
+    /* Wave 13: ReportInterval disable sentinels (0, -1, INT32_MAX, UINT32_MAX, >=60s) -> 0 (zero idle power) */
+    assert(rw_sensors_normalize_interval_us(0LL) == 0u);
+    assert(rw_sensors_normalize_interval_us(-1LL) == 0u);
+    assert(rw_sensors_normalize_interval_us((int64_t)INT32_MAX) == 0u);
+    assert(rw_sensors_normalize_interval_us((int64_t)UINT32_MAX) == 0u);
+    assert(rw_sensors_normalize_interval_us(RW_SENSORS_INTERVAL_DISABLE_US) == 0u);
+    assert(rw_sensors_normalize_interval_us(5000LL) == 5000u);
+    assert(rw_sensors_normalize_interval_us(20000000LL) == 10000000u);
+    assert(rw_sensors_interval_us_to_hz(rw_sensors_normalize_interval_us((int64_t)UINT32_MAX), 50u, 200u) == 0u);
+    assert(rw_sensors_interval_us_to_hz(rw_sensors_normalize_interval_us(5000LL), 50u, 200u) == 200u);
+
     /* ReportInterval (us) -> bounded Hz (0 -> 0 zero-idle!) */
     assert(rw_sensors_interval_us_to_hz(0u, 20u, 200u) == 0u);
     assert(rw_sensors_interval_us_to_hz(5000u, 20u, 200u) == 200u);

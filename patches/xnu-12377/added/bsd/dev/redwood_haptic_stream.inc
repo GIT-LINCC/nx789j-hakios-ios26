@@ -67,11 +67,14 @@ struct haptic_stream {
 	uint32_t age;                                   /* periods emitted in current burst */
 	uint32_t at;                                    /* samples since burst began */
 	uint32_t first_cross, last_cross, crosses;      /* burst voiced sign changes */
-	uint32_t drive_us;                              /* burst's drive period (re-evaluated at period 6) */
+	uint32_t win_first_cross, win_last_cross;       /* Wave-13 sliding 6-period carrier window */
+	uint32_t win_crosses;
+	uint32_t drive_us;                              /* burst's drive period (updated every 6 periods) */
 	int8_t   sign;                                  /* last voiced sample sign (-1, 0, +1) */
 
 	/* Cumulative telemetry */
 	uint32_t peak_in;
+	uint32_t last_chunk_peak;                       /* peak |x| of most recent push_pcm chunk */
 	uint32_t last_strength;
 	uint32_t last_carrier_hz;
 	uint32_t periods_emitted;
@@ -184,22 +187,26 @@ haptic_stream_begin(struct haptic_stream *s, char src)
 	s->first_cross = 0;
 	s->last_cross = 0;
 	s->crosses = 0;
+	s->win_first_cross = 0;
+	s->win_last_cross = 0;
+	s->win_crosses = 0;
 	s->drive_us = s->lra_period_us;
 	s->sign = 0;
 	s->bursts_seen++;
 }
 
 static uint32_t
-haptic_stream_carrier_us(const struct haptic_stream *s)
+haptic_stream_span_to_drive_us(const struct haptic_stream *s, uint32_t first_c,
+    uint32_t last_c, uint32_t count)
 {
 	uint64_t span, denom;
 	uint32_t us;
 
-	if (s->crosses < 3u || s->last_cross <= s->first_cross) {
-		return s->lra_period_us;
+	if (count < 3u || last_c <= first_c) {
+		return 0u;
 	}
-	span = (uint64_t)(s->last_cross - s->first_cross);
-	denom = (uint64_t)HAPTIC_AUDIO_RATE * (uint64_t)(s->crosses - 1u);
+	span = (uint64_t)(last_c - first_c);
+	denom = (uint64_t)HAPTIC_AUDIO_RATE * (uint64_t)(count - 1u);
 	us = (uint32_t)((span * 2000000ULL) / denom);
 	if (us <= 1000000u / HAPTIC_STREAM_F0_MIN_HZ) {
 		return s->lra_period_us;
@@ -208,6 +215,19 @@ haptic_stream_carrier_us(const struct haptic_stream *s)
 		us = s->drive_max_us;
 	}
 	return us;
+}
+
+static uint32_t
+haptic_stream_carrier_us(const struct haptic_stream *s)
+{
+	uint32_t us = haptic_stream_span_to_drive_us(s, s->win_first_cross,
+	    s->win_last_cross, s->win_crosses);
+
+	if (us != 0u) {
+		return us;
+	}
+	us = haptic_stream_span_to_drive_us(s, s->first_cross, s->last_cross, s->crosses);
+	return us != 0u ? us : s->lra_period_us;
 }
 
 static uint32_t
@@ -257,8 +277,18 @@ haptic_stream_emit_period(struct haptic_stream *s)
 	bool off_res;
 	uint8_t gain;
 
-	if (s->age == HAPTIC_STREAM_TRANSIENT) {
-		s->drive_us = haptic_stream_carrier_us(s);
+	if (s->age >= HAPTIC_STREAM_TRANSIENT &&
+	    (s->age % HAPTIC_STREAM_TRANSIENT) == 0u) {
+		uint32_t win_us = haptic_stream_span_to_drive_us(s, s->win_first_cross,
+		    s->win_last_cross, s->win_crosses);
+		if (win_us != 0u) {
+			s->drive_us = win_us;
+		} else if (s->age == HAPTIC_STREAM_TRANSIENT) {
+			s->drive_us = haptic_stream_carrier_us(s);
+		}
+		s->win_first_cross = 0;
+		s->win_last_cross = 0;
+		s->win_crosses = 0;
 	}
 	strength = haptic_stream_strength(s, s->drive_us, &period_peak);
 	is_loop = (s->age >= HAPTIC_STREAM_TRANSIENT);
@@ -308,7 +338,11 @@ haptic_stream_push_pcm(struct haptic_stream *s, const int16_t *pcm, uint32_t cou
 {
 	uint32_t start_head = s->head;
 	uint32_t chunk_peak = 0;
+	uint32_t cross_thresh = (thresh >> 2) > 64u ? (thresh >> 2) : 64u;
 
+	if (cross_thresh > thresh) {
+		cross_thresh = thresh;
+	}
 	for (uint32_t i = 0; i < count; i++) {
 		int32_t x = pcm[i];
 		uint32_t mag = (uint32_t)(x < 0 ? -x : x);
@@ -324,7 +358,7 @@ haptic_stream_push_pcm(struct haptic_stream *s, const int16_t *pcm, uint32_t cou
 			}
 			haptic_stream_begin(s, 'I');
 		}
-		if (mag > thresh) {
+		if (mag > cross_thresh) {
 			int8_t sign = x < 0 ? -1 : 1;
 			bool crossing = (s->sign != 0 && sign != s->sign);
 
@@ -334,6 +368,11 @@ haptic_stream_push_pcm(struct haptic_stream *s, const int16_t *pcm, uint32_t cou
 				}
 				s->last_cross = s->at;
 				s->crosses++;
+				if (s->win_crosses == 0) {
+					s->win_first_cross = s->at;
+				}
+				s->win_last_cross = s->at;
+				s->win_crosses++;
 			}
 			s->crossed |= crossing;
 			s->sign = sign;
@@ -361,6 +400,7 @@ haptic_stream_push_pcm(struct haptic_stream *s, const int16_t *pcm, uint32_t cou
 			}
 		}
 	}
+	s->last_chunk_peak = chunk_peak;
 	if (chunk_peak > 0 && chunk_peak <= thresh) {
 		s->low_noise_drops++;
 	}

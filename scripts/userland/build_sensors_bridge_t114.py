@@ -216,6 +216,25 @@ rw_sensors_mut_to_apple_ut(int32_t mut)
 }
 
 /*
+ * Normalize IOHID ReportInterval (microseconds):
+ *   - <= 0 or >= 60 s (catches Apple IOHIDEventSystem INT32_MAX / UINT32_MAX disable sentinels) -> 0 (stopped)
+ *   - > 10 s -> clamped to 10 s (10000000 us)
+ */
+#define RW_SENSORS_INTERVAL_DISABLE_US  60000000LL
+
+static inline uint32_t
+rw_sensors_normalize_interval_us(int64_t interval_us)
+{
+	if (interval_us <= 0LL || interval_us >= RW_SENSORS_INTERVAL_DISABLE_US) {
+		return 0u;
+	}
+	if (interval_us > 10000000LL) {
+		return 10000000u;
+	}
+	return (uint32_t)interval_us;
+}
+
+/*
  * Convert IOHID ReportInterval (microseconds) to bounded kernel sensor Hz.
  * Returns 0 when interval_us == 0 (client stopped / idle -> zero ADSP power).
  */
@@ -756,6 +775,7 @@ struct rw_vhid_svc_ctx {
 static pthread_mutex_t g_imu_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_imu_cond = PTHREAD_COND_INITIALIZER;
 static uint32_t        g_imu_gen = 0u;
+static bool            g_imu_rearm_hint = false;
 static struct rw_vhid_svc_ctx g_vhid_ctxs[RW_VHID_SLOT_COUNT];
 static struct rw_hid_api g_hid_api;
 
@@ -834,7 +854,16 @@ rw_cf_as_i64(CFTypeRef value, int64_t *out)
 		return false;
 	}
 	if (CFGetTypeID(value) == CFNumberGetTypeID()) {
-		return CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, out);
+		if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, out)) {
+			return true;
+		}
+		double d = 0.0;
+		if (CFNumberGetValue((CFNumberRef)value, kCFNumberFloat64Type, &d) &&
+		    d == d && d >= -1.0e15 && d <= 1.0e15) {
+			*out = (int64_t)d;
+			return true;
+		}
+		return false;
 	}
 	if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
 		*out = CFBooleanGetValue((CFBooleanRef)value) ? 1 : 0;
@@ -848,7 +877,7 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
     CFStringRef key, CFTypeRef value)
 {
 	struct rw_vhid_svc_ctx *ctx = (struct rw_vhid_svc_ctx *)refcon;
-	char kbuf[40];
+	char kbuf[48];
 
 	(void)target;
 	(void)service;
@@ -863,10 +892,23 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 			CFDictionaryRemoveValue(ctx->properties, key);
 		}
 	}
-	if (value != NULL &&
-	    CFStringGetCString(key, kbuf, (CFIndex)sizeof(kbuf), kCFStringEncodingASCII)) {
+	if (CFStringGetCString(key, kbuf, (CFIndex)sizeof(kbuf), kCFStringEncodingASCII)) {
 		int64_t num = 0;
-		if (strcmp(kbuf, "DeviceOpenedByEventSystem") == 0 &&
+		bool is_interval = (strcmp(kbuf, "ReportInterval") == 0 ||
+		    strcmp(kbuf, "ReportIntervalUS") == 0 ||
+		    strcmp(kbuf, "SensorPropertyReportInterval") == 0);
+		if (value == NULL && is_interval) {
+			ctx->report_interval_us = 0u;
+			uint32_t nhz = rw_sensors_slot_desired_hz(
+			    ctx->report_interval_us, ctx->min_hz, ctx->max_hz,
+			    ctx->reporting_enabled, ctx->power_enabled,
+			    ctx->slot == RW_VHID_SLOT_PROX, ctx->prox_mode);
+			if (nhz != ctx->desired_hz) {
+				ctx->desired_hz = nhz;
+				g_imu_gen++;
+				pthread_cond_signal(&g_imu_cond);
+			}
+		} else if (value != NULL && strcmp(kbuf, "DeviceOpenedByEventSystem") == 0 &&
 		    CFGetTypeID(value) == CFBooleanGetTypeID() &&
 		    CFBooleanGetValue((CFBooleanRef)value)) {
 			if (!ctx->opened) {
@@ -874,13 +916,10 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 				g_imu_gen++;
 				pthread_cond_signal(&g_imu_cond);
 			}
-		} else if (rw_cf_as_i64(value, &num)) {
+		} else if (value != NULL && rw_cf_as_i64(value, &num)) {
 			bool upd = false;
-			if (strcmp(kbuf, "ReportInterval") == 0 ||
-			    strcmp(kbuf, "ReportIntervalUS") == 0 ||
-			    strcmp(kbuf, "SensorPropertyReportInterval") == 0) {
-				ctx->report_interval_us = (num <= 0) ? 0u :
-				    (num > 10000000LL ? 10000000u : (uint32_t)num);
+			if (is_interval) {
+				ctx->report_interval_us = rw_sensors_normalize_interval_us(num);
 				upd = true;
 			} else if (strcmp(kbuf, "SensorPropertyReportingState") == 0) {
 				ctx->reporting_enabled = (num != 0);
@@ -1198,8 +1237,10 @@ rw_imu_pump_thread(void *arg)
 		uint32_t eff_hz[RW_VHID_SLOT_HW_COUNT];
 		IOHIDServiceClientRef svcs[RW_VHID_SLOT_COUNT];
 		bool any_active = false;
+		bool wake_rearm = false;
 
 		pthread_mutex_lock(&g_imu_lock);
+		g_imu_rearm_hint = false;
 		for (;;) {
 			bool busy = false;
 			for (unsigned i = 0u; i < RW_VHID_SLOT_COUNT; i++) {
@@ -1220,6 +1261,7 @@ rw_imu_pump_thread(void *arg)
 			if (busy) {
 				if (seen_gen != g_imu_gen) {
 					seen_gen = g_imu_gen;
+					wake_rearm = true;
 					(void)rw_sensors_imu_backoff_step(&empty_streak, false, true);
 				}
 				break;
@@ -1267,6 +1309,11 @@ rw_imu_pump_thread(void *arg)
 					say("[redwood26-sensors] imu slot=%u hz=%u->%u\n",
 					    i, prev_hz, active_hz[i]);
 				}
+			}
+			if (active_hz[i] != 0u && wake_rearm && slot_empty[i] >= 8u) {
+				struct rw_imu_ctl rctl = { .enable = 2u, .rate_hz = active_hz[i] };
+				(void)ioctl(fd, kCtlCmd[i], &rctl);
+				slot_empty[i] = 0u;
 			}
 			if (active_hz[i] != 0u) {
 				any_active = true;
@@ -1403,6 +1450,7 @@ rw_imu_pump_thread(void *arg)
 				usleep(sleep_us);
 			} else {
 				pthread_mutex_lock(&g_imu_lock);
+				g_imu_rearm_hint = true;
 				if (seen_gen == g_imu_gen) {
 #if defined(__APPLE__)
 					struct timespec rel_ts;
@@ -1418,10 +1466,7 @@ rw_imu_pump_thread(void *arg)
 					(void)pthread_cond_timedwait(&g_imu_cond, &g_imu_lock, &abs_ts);
 #endif
 				}
-				if (seen_gen != g_imu_gen) {
-					seen_gen = g_imu_gen;
-					(void)rw_sensors_imu_backoff_step(&empty_streak, false, true);
-				}
+				g_imu_rearm_hint = false;
 				pthread_mutex_unlock(&g_imu_lock);
 			}
 		}
@@ -1528,6 +1573,15 @@ rw_sensors_bridge_thread(void *arg)
 			continue;
 		}
 
+		if (ev.type == RW_SENSOR_EVT_ALS || ev.type == RW_SENSOR_EVT_ORIENTATION) {
+			pthread_mutex_lock(&g_imu_lock);
+			if (g_imu_rearm_hint) {
+				g_imu_rearm_hint = false;
+				g_imu_gen++;
+				pthread_cond_signal(&g_imu_cond);
+			}
+			pthread_mutex_unlock(&g_imu_lock);
+		}
 		if (ev.type == RW_SENSOR_EVT_ORIENTATION) {
 			uint32_t orient = ev.flags & 0xFFu;
 			bool is_test = (ev.flags & RW_SENSOR_FLAG_TEST) != 0u;

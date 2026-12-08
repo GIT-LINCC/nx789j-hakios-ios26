@@ -1835,6 +1835,49 @@ rw_sensors_batch_window(uint64_t since, uint64_t head, uint32_t ring_sz, uint32_
 }
 
 /*
+ * Wave-13 fresh-subscribe batch window (FP_ARITH=0):
+ * Prevents stale pre-subscribe samples from an earlier session from being replayed when a
+ * newly subscribed client issues its initial batch read with since == 0. Once fresh samples
+ * advance past fresh_seq (or when since != 0), behaves identically to rw_sensors_batch_window().
+ */
+uint32_t
+rw_sensors_batch_window_fresh(uint64_t since, uint64_t head, uint64_t fresh_seq,
+    uint32_t ring_sz, uint32_t batch_max, uint32_t *dropped_total,
+    uint64_t *start_out, uint64_t *next_since_out)
+{
+	uint64_t oldest, start, avail;
+	uint32_t cnt;
+
+	if (since != 0ULL && since <= head) {
+		return rw_sensors_batch_window(since, head, ring_sz, batch_max,
+		    dropped_total, start_out, next_since_out);
+	}
+	if (ring_sz == 0u || batch_max == 0u) {
+		if (start_out != NULL) {
+			*start_out = head;
+		}
+		if (next_since_out != NULL) {
+			*next_since_out = head;
+		}
+		return 0u;
+	}
+	oldest = (head > (uint64_t)ring_sz) ? (head - (uint64_t)ring_sz) : 0ULL;
+	if (fresh_seq > oldest) {
+		oldest = (fresh_seq <= head) ? fresh_seq : head;
+	}
+	avail = head - oldest;
+	cnt = (avail > (uint64_t)batch_max) ? batch_max : (uint32_t)avail;
+	start = head - (uint64_t)cnt;
+	if (start_out != NULL) {
+		*start_out = start;
+	}
+	if (next_since_out != NULL) {
+		*next_since_out = head;
+	}
+	return cnt;
+}
+
+/*
  * Pure Stage 1 missing-attribute probe bitmask (FP_ARITH=0):
  * Bit i is set iff slot i is discovered, has not yet received ATTR_EVENT (!attr_done),
  * and has remaining bounded probe attempts (attr_tries[i] < max_tries).
@@ -5441,6 +5484,7 @@ static struct {
 	uint64_t                mag_last_poll_ms;
 	struct rw_mag_sample    mag_ring[RW_MAG_RING_SIZE];
 	uint64_t                mag_seq;
+	uint64_t                mag_fresh_seq;
 	uint32_t                mag_dropped;
 
 	/* On-demand high-rate accelerometer ring (CoreMotion / Compass / ARKit VIO; disjoint from evt_ring) */
@@ -5461,7 +5505,9 @@ static struct {
 	uint64_t                gyro_last_poll_ms;
 	struct rw_gyro_sample   gyro_ring[RW_GYRO_RING_SIZE];
 	uint64_t                gyro_seq;               /* monotonically increasing sample sequence */
+	uint64_t                gyro_fresh_seq;         /* seq floor when freshly subscribed (suppress stale replay) */
 	uint32_t                gyro_dropped;
+	uint32_t                ctl_seq;                /* bumped under sensors_lock to prevent worker lost-wakeup */
 
 	/* Hardware QTimer (19.2 MHz SSC) -> mach_absolute_time() synchronizer + monotonic floors */
 	struct rw_qtimer_sync   qtsync;
@@ -6191,14 +6237,21 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz)
 		    (kind == RW_SENSOR_ALS) ? RW_SENSOR_EN_ALS :
 		    (kind == RW_SENSOR_PROX) ? RW_SENSOR_EN_PROX : 0u;
 		lck_mtx_lock(&sensors_lock);
+		bool was_sub = g_sns.slots[kind].subscribed;
 		g_sns.slots[kind].subscribed = true;
 		g_sns.slots[kind].active_rate_mhz = rate_mhz;
 		g_sns.active_sub_mask |= sub_bit;
 		if (kind == RW_SENSOR_ACCEL) {
 			g_sns.applied_accel_hz = target_hz;
 		} else if (kind == RW_SENSOR_MAG) {
+			if (!was_sub) {
+				g_sns.mag_fresh_seq = g_sns.mag_seq;
+			}
 			g_sns.mag_applied_hz = target_hz ? target_hz : 10u;
 		} else if (kind == RW_SENSOR_GYRO) {
+			if (!was_sub) {
+				g_sns.gyro_fresh_seq = g_sns.gyro_seq;
+			}
 			g_sns.gyro_applied_hz = target_hz ? target_hz : RW_SENSOR_GYRO_HZ_DEFAULT;
 		}
 		lck_mtx_unlock(&sensors_lock);
@@ -6278,6 +6331,7 @@ sensors_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, 
 		g_sns.prox_client_refs = 0u;
 		g_sns.prox_wake_dark = false;
 		if (!g_sns.panel_dark || had_prox) {
+			g_sns.ctl_seq++;
 			wakeup(&g_sns);
 		}
 	}
@@ -6293,17 +6347,24 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 	if (cmd == SNSIOC_GYRO_CTL) {
 		struct rw_gyro_ctl *ctl = (struct rw_gyro_ctl *)data;
 		uint64_t now_ms = sensors_now_ms();
+		uint32_t prev_refs;
 		bool wake;
 
 		lck_mtx_lock(&sensors_lock);
+		prev_refs = g_sns.gyro_client_refs;
 		wake = rw_sensors_ctl_apply_dark_aware(ctl->enable, ctl->rate_hz,
 		    RW_SENSOR_GYRO_HZ_MIN, RW_SENSOR_GYRO_HZ_MAX, RW_SENSOR_GYRO_HZ_DEFAULT,
 		    g_sns.panel_dark, &g_sns.gyro_client_refs, &g_sns.gyro_target_hz,
 		    &g_sns.gyro_last_poll_ms, now_ms);
+		if (prev_refs == 0u && g_sns.gyro_client_refs > 0u &&
+		    !g_sns.slots[RW_SENSOR_GYRO].subscribed) {
+			g_sns.gyro_fresh_seq = g_sns.gyro_seq;
+		}
 		ctl->active_refs = g_sns.gyro_client_refs;
 		ctl->applied_mhz = g_sns.slots[RW_SENSOR_GYRO].active_rate_mhz;
 		if (wake || (!g_sns.panel_dark && g_sns.gyro_client_refs > 0u &&
 		    !g_sns.slots[RW_SENSOR_GYRO].subscribed)) {
+			g_sns.ctl_seq++;
 			wakeup(&g_sns);
 		}
 		lck_mtx_unlock(&sensors_lock);
@@ -6315,13 +6376,13 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 		uint64_t since = batch->since_seq;
 
 		lck_mtx_lock(&sensors_lock);
-		if (g_sns.gyro_client_refs > 0u) {
+		if (!g_sns.panel_dark && g_sns.gyro_client_refs > 0u) {
 			g_sns.gyro_last_poll_ms = now_ms;
 		}
 		uint64_t head = g_sns.gyro_seq;
 		uint64_t start = 0ULL, next_since = head;
-		uint32_t cnt = rw_sensors_batch_window(since, head, RW_GYRO_RING_SIZE,
-		    RW_GYRO_BATCH_MAX, &g_sns.gyro_dropped, &start, &next_since);
+		uint32_t cnt = rw_sensors_batch_window_fresh(since, head, g_sns.gyro_fresh_seq,
+		    RW_GYRO_RING_SIZE, RW_GYRO_BATCH_MAX, &g_sns.gyro_dropped, &start, &next_since);
 		for (uint32_t k = 0u; k < cnt; k++) {
 			batch->samples[k] = g_sns.gyro_ring[(start + (uint64_t)k) & (RW_GYRO_RING_SIZE - 1u)];
 		}
@@ -6334,17 +6395,24 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 	if (cmd == SNSIOC_MAG_CTL) {
 		struct rw_mag_ctl *ctl = (struct rw_mag_ctl *)data;
 		uint64_t now_ms = sensors_now_ms();
+		uint32_t prev_refs;
 		bool wake;
 
 		lck_mtx_lock(&sensors_lock);
+		prev_refs = g_sns.mag_client_refs;
 		wake = rw_sensors_ctl_apply_dark_aware(ctl->enable, ctl->rate_hz,
 		    RW_SENSOR_MAG_HZ_MIN, RW_SENSOR_MAG_HZ_MAX, RW_SENSOR_MAG_HZ_DEFAULT,
 		    g_sns.panel_dark, &g_sns.mag_client_refs, &g_sns.mag_target_hz,
 		    &g_sns.mag_last_poll_ms, now_ms);
+		if (prev_refs == 0u && g_sns.mag_client_refs > 0u &&
+		    !g_sns.slots[RW_SENSOR_MAG].subscribed) {
+			g_sns.mag_fresh_seq = g_sns.mag_seq;
+		}
 		ctl->active_refs = g_sns.mag_client_refs;
 		ctl->applied_mhz = g_sns.slots[RW_SENSOR_MAG].active_rate_mhz;
 		if (wake || (!g_sns.panel_dark && g_sns.mag_client_refs > 0u &&
 		    !g_sns.slots[RW_SENSOR_MAG].subscribed)) {
+			g_sns.ctl_seq++;
 			wakeup(&g_sns);
 		}
 		lck_mtx_unlock(&sensors_lock);
@@ -6356,13 +6424,13 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 		uint64_t since = batch->since_seq;
 
 		lck_mtx_lock(&sensors_lock);
-		if (g_sns.mag_client_refs > 0u) {
+		if (!g_sns.panel_dark && g_sns.mag_client_refs > 0u) {
 			g_sns.mag_last_poll_ms = now_ms;
 		}
 		uint64_t head = g_sns.mag_seq;
 		uint64_t start = 0ULL, next_since = head;
-		uint32_t cnt = rw_sensors_batch_window(since, head, RW_MAG_RING_SIZE,
-		    RW_MAG_BATCH_MAX, &g_sns.mag_dropped, &start, &next_since);
+		uint32_t cnt = rw_sensors_batch_window_fresh(since, head, g_sns.mag_fresh_seq,
+		    RW_MAG_RING_SIZE, RW_MAG_BATCH_MAX, &g_sns.mag_dropped, &start, &next_since);
 		for (uint32_t k = 0u; k < cnt; k++) {
 			batch->samples[k] = g_sns.mag_ring[(start + (uint64_t)k) & (RW_MAG_RING_SIZE - 1u)];
 		}
@@ -6386,6 +6454,7 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 		ctl->applied_mhz = g_sns.slots[RW_SENSOR_ACCEL].active_rate_mhz;
 		if (wake || (!g_sns.panel_dark && g_sns.accel_client_refs > 0u &&
 		    !g_sns.slots[RW_SENSOR_ACCEL].subscribed)) {
+			g_sns.ctl_seq++;
 			wakeup(&g_sns);
 		}
 		lck_mtx_unlock(&sensors_lock);
@@ -6397,7 +6466,7 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 		uint64_t since = batch->since_seq;
 
 		lck_mtx_lock(&sensors_lock);
-		if (g_sns.accel_client_refs > 0u) {
+		if (!g_sns.panel_dark && g_sns.accel_client_refs > 0u) {
 			g_sns.accel_last_poll_ms = now_ms;
 		}
 		uint64_t head = g_sns.accel_seq;
@@ -6455,6 +6524,7 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 		ctl->near_state = (g_sns.prox_valid ? 1u : 0u) | (g_sns.prox_near ? 2u : 0u);
 		if (prev_refs != g_sns.prox_client_refs || prev_wd != g_sns.prox_wake_dark ||
 		    (g_sns.prox_client_refs > 0u && !g_sns.slots[RW_SENSOR_PROX].subscribed)) {
+			g_sns.ctl_seq++;
 			wakeup(&g_sns);
 		}
 		lck_mtx_unlock(&sensors_lock);
@@ -7298,6 +7368,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 
 		bool auto_promoted = false;
 		uint32_t auto_mask = 0u;
+		uint32_t ctl_seq_snap = 0u;
 
 		/* Sample live OLED DBV outside sensors_lock to avoid any cross-subsystem lock order */
 		if (!dark) {
@@ -7309,6 +7380,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		}
 
 		lck_mtx_lock(&sensors_lock);
+		ctl_seq_snap = g_sns.ctl_seq;
 		g_sns.cur_panel_dbv = live_dbv;
 		if (dark && !g_sns.panel_dark) {
 			rw_als_filter_init(&g_sns.als_filter);
@@ -7411,10 +7483,10 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		}
 		if (!svc_ok) {
 			strlcpy(g_sns.state, "svc_down", sizeof(g_sns.state));
-		} else if (dark && active == 0u &&
+		} else if (dark && active == 0u && !gyro_sub &&
 		    (en & (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS | RW_SENSOR_EN_MAG | RW_SENSOR_EN_PROX)) != 0u) {
 			strlcpy(g_sns.state, "suspended", sizeof(g_sns.state));
-		} else if (active != 0u) {
+		} else if (active != 0u || gyro_sub) {
 			strlcpy(g_sns.state, "streaming", sizeof(g_sns.state));
 		} else {
 			strlcpy(g_sns.state, "ready", sizeof(g_sns.state));
@@ -7525,7 +7597,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 
 		/* Sleep: 250 ms while streaming (fast panel-off reaction), 1000 ms idle, 5000 ms dark-suspended */
 		lck_mtx_lock(&sensors_lock);
-		if (!g_sns.stopping && !g_sns.pending_bl_update) {
+		if (!g_sns.stopping && !g_sns.pending_bl_update && g_sns.ctl_seq == ctl_seq_snap) {
 			static bool v26_sns_cfg_done;
 			static uint32_t v26_coal = 1u;
 			if (!v26_sns_cfg_done) {
@@ -7720,6 +7792,7 @@ sysctl_nx789j_sensor_enable(__unused struct sysctl_oid *oidp, __unused void *arg
 			g_sns.bl_manual_seq_valid = false;
 			g_sns.bl_sync_manual_seq = true;
 		}
+		g_sns.ctl_seq++;
 		wakeup(&g_sns);
 		lck_mtx_unlock(&sensors_lock);
 	}
@@ -7747,6 +7820,7 @@ sysctl_nx789j_sensor_accel_hz(__unused struct sysctl_oid *oidp, __unused void *a
 		}
 		lck_mtx_lock(&sensors_lock);
 		g_sns.accel_hz = (uint32_t)val;
+		g_sns.ctl_seq++;
 		wakeup(&g_sns);
 		lck_mtx_unlock(&sensors_lock);
 	}
@@ -7820,6 +7894,7 @@ redwood_sensors_service_event(bool arrived, uint32_t node, uint32_t port)
 			g_sns.slots[i].attr_tries = 0u;
 		}
 	}
+	g_sns.ctl_seq++;
 	wakeup(&g_sns);
 	lck_mtx_unlock(&sensors_lock);
 }
@@ -7938,6 +8013,7 @@ redwood_sensors_panel_wake(void)
 		return;
 	}
 	lck_mtx_lock(&sensors_lock);
+	g_sns.ctl_seq++;
 	wakeup(&g_sns);
 	lck_mtx_unlock(&sensors_lock);
 }
