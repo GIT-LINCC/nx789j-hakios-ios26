@@ -116,6 +116,7 @@ READONLY_COM7_COMMANDS = (
     "sysctl -n hw.nx789j_usb_xhci_stats",
     "sysctl -n hw.nx789j_usb_ncm_stats",
     "sysctl -n hw.nx789j_usb_mtp_stats",
+    "sysctl -n hw.nx789j_usb_stats",
 )
 
 FORBIDDEN_CMD_PATTERNS = (
@@ -196,7 +197,7 @@ def parse_nfc_stats(line: str) -> dict[str, Any]:
     missing = [k for k in req if k not in kv]
     if missing:
         raise ValueError(f"hw.nx789j_nfc_stats missing keys: {missing}")
-    return {
+    out: dict[str, Any] = {
         "chip": kv["chip"],
         "addr": _parse_int(kv["addr"], "addr"),
         "pwr": _parse_int(kv["pwr"], "pwr"),
@@ -208,6 +209,28 @@ def parse_nfc_stats(line: str) -> dict[str, Any]:
         "tags": _parse_int(kv["tags"], "tags"),
         "err": _parse_int(kv["err"], "err"),
     }
+    if "mode" in kv:
+        out["mode"] = kv["mode"]
+    if "probes" in kv:
+        out["probes"] = _parse_int(kv["probes"], "probes")
+    return out
+
+
+def parse_usb_stats(line: str) -> dict[str, Any]:
+    s = line.strip()
+    if "phase=" in s:
+        s = s[s.index("phase="):]
+    kv = _parse_kv_tokens(s)
+    req = (
+        "phase", "speed_mbps", "mps", "trb_max", "com6_tx", "com6_drop", "com6_rx",
+        "com7_rdy", "open", "gen", "rx_bytes", "tx_bytes", "tx_chunks", "tx_zlp",
+        "rx_pend", "tx_pend", "tx_spsc", "tx_free", "ep9_act", "zlp_pend",
+        "tx_err", "rx_err", "rx_ovf", "irq_armed", "susp", "ncm_up", "mtp_act",
+    )
+    missing = [k for k in req if k not in kv]
+    if missing:
+        raise ValueError(f"hw.nx789j_usb_stats missing keys: {missing}")
+    return {k: _parse_int(kv[k], k) for k in req}
 
 
 def parse_usb_drd_stats(line: str) -> dict[str, Any]:
@@ -503,6 +526,8 @@ def extract_bundle_lines(text: str) -> dict[str, str]:
             found["hw.nx789j_usb_ncm_stats"] = ln
         elif "en=" in ln and "open=" in ln and "fifo=" in ln and "resets=" in ln and "drops=" in ln:
             found["hw.nx789j_usb_mtp_stats"] = ln
+        elif "phase=" in ln and "com7_rdy=" in ln and "trb_max=" in ln and "tx_zlp=" in ln:
+            found["hw.nx789j_usb_stats"] = ln
         elif ln.startswith("PDO1:") or ln.startswith("none (src_pdos="):
             found["hw.nx789j_usb_pd_caps"] = ln
     return found
@@ -553,6 +578,7 @@ def verify_snapshot(
         ("hw.nx789j_usb_pd_caps", parse_usb_pd_caps),
         ("hw.nx789j_usb_xhci_stats", parse_usb_xhci_stats),
         ("hw.nx789j_usb_ncm_stats", parse_usb_ncm_stats),
+        ("hw.nx789j_usb_stats", parse_usb_stats),
     ):
         if opt_key in raw_lines:
             try:
@@ -669,6 +695,29 @@ def verify_snapshot(
     nstats = parsed.get("hw.nx789j_nfc_stats")
     if nstats is not None:
         rec("NFC_STATS_NO_I2C_ERR", nstats["i2c_err"] == 0, f"i2c_err={nstats['i2c_err']}")
+        if "mode" in nstats:
+            m_ok = nstats["mode"] in ("standby", "active", "probed_none") and nstats.get("probes", 0) >= 0
+            rec("NFC_STATS_MODE_VALID", m_ok, f"mode={nstats['mode']} probes={nstats.get('probes', 0)}")
+
+    # 6b. Optional Wave 28 USB COM6/COM7 core telemetry check (hw.nx789j_usb_stats)
+    ustats = parsed.get("hw.nx789j_usb_stats")
+    if ustats is not None:
+        trb_ok = (
+            ustats["speed_mbps"] in (0, 12, 480, 5000)
+            and ustats["mps"] in (0, 64, 512, 1024)
+            and ustats["trb_max"] in (0, 4096, 32768)
+            and (ustats["speed_mbps"] != 480 or ustats["trb_max"] == 4096)
+        )
+        rec("USB_COM7_SPEED_TRB_VALID", trb_ok,
+            f"speed_mbps={ustats['speed_mbps']} mps={ustats['mps']} trb_max={ustats['trb_max']}")
+        rec("USB_COM7_ZERO_ERRORS",
+            ustats["tx_err"] == 0 and ustats["rx_err"] == 0 and ustats["rx_ovf"] == 0,
+            f"tx_err={ustats['tx_err']} rx_err={ustats['rx_err']} rx_ovf={ustats['rx_ovf']}")
+        cnt_ok = all(
+            ustats[k] >= 0 for k in ("rx_bytes", "tx_bytes", "tx_chunks", "tx_zlp", "rx_pend", "tx_pend", "tx_spsc", "tx_free")
+        )
+        rec("USB_COUNTERS_NONNEG", cnt_ok,
+            f"com7_rdy={ustats['com7_rdy']} rx_bytes={ustats['rx_bytes']} tx_bytes={ustats['tx_bytes']} tx_zlp={ustats['tx_zlp']}")
 
     # 7. Optional USB-PD PDO/PPS/EPR capabilities audit (hw.nx789j_usb_pd_caps, 0 PMIC writes)
     pdcaps = parsed.get("hw.nx789j_usb_pd_caps")
@@ -1132,6 +1181,34 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
             False,
             "MTP_ZERO_DROPS",
         ),
+        "wave28-usb-stats-and-nfc-standby": (
+            mk(**{
+                "hw.nx789j_usb_stats": (
+                    "phase=3 speed_mbps=480 mps=512 trb_max=4096 com6_tx=831488 com6_drop=0 com6_rx=0 "
+                    "com7_rdy=1 open=1 gen=2 rx_bytes=4096 tx_bytes=203426 tx_chunks=50 tx_zlp=0 "
+                    "rx_pend=0 tx_pend=0 tx_spsc=0 tx_free=524288 ep9_act=0 zlp_pend=0 "
+                    "tx_err=0 rx_err=0 rx_ovf=0 irq_armed=1 susp=0 ncm_up=1 mtp_act=1"
+                ),
+                "hw.nx789j_nfc_stats": (
+                    "chip=none addr=0x0 pwr=0 nci=0 poll=0 ver=0x0 mfr=0x0 max_ctrl=0 "
+                    "irq=0 clkreq=0 feat=0x0 tx=0 rx=0 i2c_err=0 tags=0 err=0 mode=standby probes=0"
+                ),
+            }),
+            True,
+            None,
+        ),
+        "fault-usb-stats-tx-err": (
+            mk(**{
+                "hw.nx789j_usb_stats": (
+                    "phase=3 speed_mbps=480 mps=512 trb_max=4096 com6_tx=4096 com6_drop=0 com6_rx=0 "
+                    "com7_rdy=1 open=1 gen=2 rx_bytes=512 tx_bytes=203426 tx_chunks=50 tx_zlp=0 "
+                    "rx_pend=0 tx_pend=0 tx_spsc=0 tx_free=524288 ep9_act=0 zlp_pend=0 "
+                    "tx_err=2 rx_err=0 rx_ovf=0 irq_armed=1 susp=0 ncm_up=1 mtp_act=1"
+                ),
+            }),
+            False,
+            "USB_COM7_ZERO_ERRORS",
+        ),
         "fault-nfc-egpio-ap-mismatch": (
             mk(**{
                 "hw.nx789j_nfc_probe": (
@@ -1242,6 +1319,7 @@ def run_com7_readonly(
         "hw.nx789j_usb_xhci_stats",
         "hw.nx789j_usb_ncm_stats",
         "hw.nx789j_usb_mtp_stats",
+        "hw.nx789j_usb_stats",
     }
     for cmd in READONLY_COM7_COMMANDS:
         assert_readonly_command(cmd)
@@ -3661,6 +3739,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--usb-pd-caps", help="Optional file containing hw.nx789j_usb_pd_caps")
     ap.add_argument("--usb-xhci", help="Optional file containing hw.nx789j_usb_xhci_stats")
     ap.add_argument("--usb-ncm", help="Optional file containing hw.nx789j_usb_ncm_stats")
+    ap.add_argument("--usb-stats", help="Optional file containing hw.nx789j_usb_stats")
     ap.add_argument("--chg-thermal", help="File containing hw.nx789j_chg_thermal")
     ap.add_argument("--nfc-stats", help="Optional file containing hw.nx789j_nfc_stats")
     ap.add_argument("--com7", help="Live COM7 port (strict read-only sysctl -n queries only)")
@@ -3790,6 +3869,7 @@ def main(argv: list[str] | None = None) -> int:
             ("hw.nx789j_usb_pd_caps", args.usb_pd_caps),
             ("hw.nx789j_usb_xhci_stats", args.usb_xhci),
             ("hw.nx789j_usb_ncm_stats", args.usb_ncm),
+            ("hw.nx789j_usb_stats", args.usb_stats),
             ("hw.nx789j_chg_thermal", args.chg_thermal),
             ("hw.nx789j_nfc_stats", args.nfc_stats),
         )

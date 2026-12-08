@@ -42,9 +42,13 @@
 #define TRB_OFFSET 4096u
 #define BUFFER_OFFSET 8192u
 #define EP_BUFFER_BYTES 4096u
-#define DATA_OUT_OFFSET 0x10000u
-#define DATA_IN_OFFSET  0x18000u
-#define DATA_EP_BYTES   32768u
+#define DATA_OUT_OFFSET  0x10000u
+#define DATA_IN_OFFSET   0x18000u
+#define DATA_EP_BYTES    32768u
+/* High-Speed (480 Mbps) Bulk-IN per-TRB pacing cap (8 x 512 B = 4 KiB, identical to COM6):
+ * prevents Windows 10/11 KMDF usbser.sys ContinuousReader silent 1024 B CE_RXOVER drops while
+ * keeping full 32 KiB Bulk-OUT RX and full 32 KiB SuperSpeed Bulk-IN throughput. */
+#define DATA_IN_HS_BYTES 4096u
 #define NCM_NOTIFY_OFFSET 0x20000u
 #define NCM_OUT_OFFSET    0x24000u
 #define NCM_IN_OFFSET     0x28000u
@@ -86,6 +90,8 @@ struct dwc3 {
     uint64_t rx_overflow;
     uint32_t data_rx_head, data_rx_tail, data_rx_used, data_rx_generation;
     uint32_t data_tx_head, data_tx_tail, data_tx_used, data_in_length;
+    uint64_t data_rx_bytes, data_tx_bytes, data_tx_chunks, data_tx_zlp;
+    uint64_t data_tx_errors, data_rx_errors, data_rx_overflow;
     uint32_t packet_size;
     uint32_t resource[EP_COUNT];
     uint8_t active[EP_COUNT];
@@ -477,6 +483,7 @@ static void data_rx_push(struct dwc3 *d, const uint8_t *bytes, size_t count)
     if (n > first) copy(d->data_rx, bytes + first, n - first);
     d->data_rx_head = (d->data_rx_head + (uint32_t)n) & DATA_RX_MASK;
     d->data_rx_used += (uint32_t)n;
+    d->data_rx_overflow += count - n;
 }
 static int wait_mask_limit(struct dwc3 *d, uint32_t reg, uint32_t mask, uint32_t want,
                            unsigned polls)
@@ -744,6 +751,8 @@ static int set_configuration(struct dwc3 *d, unsigned value)
     d->configured = (uint8_t)value;
     d->dtr = 0;
     d->data_dtr = 0;
+    d->in_length = 0;
+    d->data_in_length = 0;
     data_rings_reset(d);
     ncm_state_reset(d);
     if (value && d->ncm_enabled && !d->active[EP_NCM_NOTIFY]) {
@@ -1057,6 +1066,8 @@ static int setup_request(struct dwc3 *d)
         if (ep == EP_MTP_IN) { d->mtp_in_length = 0u; d->mtp_zlp_pending = 0u; }
         else if (ep == EP_MTP_OUT) { d->mtp_rx_pending = 0u; d->mtp_rx_len = 0u; }
         else if (ep == EP_MTP_INTR) { d->mtp_intr_pending = 0u; d->mtp_intr_len = 0u; }
+        else if (ep == EP_DATA_IN) { d->data_in_length = 0u; d->data_zlp_pending = 0u; }
+        else if (ep == EP_IN) { d->in_length = 0u; d->zlp_pending = 0u; }
         if (ep >= EP_MTP_OUT) {
             if (ep_command(d, ep, DWC3_DEPCMD_CLEARSTALL, 0, 0, 0) != 0) {
                 d->mtp_drops++;
@@ -1204,19 +1215,27 @@ static int pump(struct dwc3 *d)
     }
     /* Port 1 (High-Speed Data): arm 32 KiB bulk-OUT only when >= 32 KiB ring space free (HW NAK flow control!) */
     if (!d->active[EP_DATA_OUT] && (DWC3_DATA_RX_BYTES - d->data_rx_used) >= DATA_EP_BYTES) {
-        if (transfer(d, EP_DATA_OUT, DWC3_TRBCTL_NORMAL, DATA_EP_BYTES)) return -4;
+        if (transfer(d, EP_DATA_OUT, DWC3_TRBCTL_NORMAL, DATA_EP_BYTES)) {
+            d->data_rx_errors++;
+        }
     }
-    /* Port 1 bulk-IN: up to 32 KiB per transfer with fast two-segment linear copy */
+    /* Port 1 bulk-IN: 4 KiB paced chunks in HS (protects Win11 usbser.sys ContinuousReader from
+     * silent 1024 B CE_RXOVER drops), full 32 KiB chunks in SuperSpeed, with fast linear copy. */
     if (d->data_dtr && !d->active[EP_DATA_IN]) {
-        n = d->data_tx_used < DATA_EP_BYTES ? d->data_tx_used : DATA_EP_BYTES;
+        uint32_t max_trb = d->super_speed ? DATA_EP_BYTES : DATA_IN_HS_BYTES;
+        n = d->data_tx_used < max_trb ? d->data_tx_used : max_trb;
         if (n || d->data_zlp_pending) {
             uint8_t *dst = buffer(d, EP_DATA_IN);
             uint32_t first = DWC3_DATA_TX_BYTES - d->data_tx_tail;
             if (first > n) first = n;
             if (first) copy(dst, d->data_tx + d->data_tx_tail, first);
             if (n > first) copy(dst + first, d->data_tx, n - first);
-            if (transfer(d, EP_DATA_IN, DWC3_TRBCTL_NORMAL, n)) return -4;
-            d->data_in_length = n;
+            if (transfer(d, EP_DATA_IN, DWC3_TRBCTL_NORMAL, n)) {
+                d->data_tx_errors++;
+            } else {
+                d->data_in_length = n;
+                d->data_zlp_pending = 0u;
+            }
         }
     }
     /* Port 2 (CDC-NCM 1.0 Ethernet): Interrupt IN notifications + Bulk OUT NTB16 + ZLP.
@@ -1435,6 +1454,8 @@ static int handle_event(struct dwc3 *d, uint32_t event)
             if (ep >= EP_MTP_OUT) { d->mtp_drops++; return 0; }
             if (ep == EP_NCM_IN) { d->ncm_in_length = 0u; d->ncm_tx_errors++; return 0; }
             if (ep >= EP_NCM_NOTIFY) { d->ncm_rx_errors++; return 0; }
+            if (ep == EP_DATA_IN) { d->data_in_length = 0u; d->data_zlp_pending = 0u; d->data_tx_errors++; return 0; }
+            if (ep == EP_DATA_OUT) { d->data_rx_errors++; return 0; }
             return -8;
         }
         if (ep < 2 && DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) == DWC3_TRBSTS_SETUP_PENDING)
@@ -1446,6 +1467,8 @@ static int handle_event(struct dwc3 *d, uint32_t event)
             if (ep >= EP_MTP_OUT) { d->mtp_drops++; return 0; }
             if (ep == EP_NCM_IN) { d->ncm_in_length = 0u; d->ncm_tx_errors++; return 0; }
             if (ep >= EP_NCM_NOTIFY) { d->ncm_rx_errors++; return 0; }
+            if (ep == EP_DATA_IN) { d->data_in_length = 0u; d->data_zlp_pending = 0u; d->data_tx_errors++; return 0; }
+            if (ep == EP_DATA_OUT) { d->data_rx_errors++; return 0; }
             return -8;
         }
         if (ep == EP_OUT) {
@@ -1464,22 +1487,39 @@ static int handle_event(struct dwc3 *d, uint32_t event)
             d->zlp_pending = d->in_length != 0 && residual == 0 &&
                              (d->in_length % d->packet_size) == 0;
         } else if (ep == EP_DATA_OUT) {
-            if (residual > DATA_EP_BYTES) return -8;
+            if (residual > DATA_EP_BYTES) { d->data_rx_errors++; return 0; }
             uint32_t got = DATA_EP_BYTES - residual;
             if (got) {
                 uint32_t sbytes = (got + 63u) & ~63u;
                 if (sbytes > DATA_EP_BYTES) sbytes = DATA_EP_BYTES;
                 sync(d, buffer(d, EP_DATA_OUT), sbytes, DWC3_FROM_DEVICE);
                 data_rx_push(d, buffer(d, EP_DATA_OUT), got);
+                d->data_rx_bytes += got;
             }
         } else if (ep == EP_DATA_IN) {
-            if (residual > d->data_in_length) return -8;
+            if (residual > d->data_in_length) {
+                d->data_tx_errors++;
+                d->data_in_length = 0u;
+                d->data_zlp_pending = 0u;
+                return 0;
+            }
             uint32_t sent = d->data_in_length - residual;
             if (sent > d->data_tx_used) sent = d->data_tx_used;
             d->data_tx_tail = (d->data_tx_tail + sent) & DATA_TX_MASK;
             d->data_tx_used -= sent;
-            d->data_zlp_pending = d->data_in_length != 0 && residual == 0 &&
-                                  (d->data_in_length % d->packet_size) == 0;
+            if (d->data_in_length == 0u) {
+                d->data_tx_zlp++;
+                d->data_zlp_pending = 0u;
+            } else {
+                d->data_tx_bytes += sent;
+                d->data_tx_chunks++;
+                /* Emit terminating ZLP only when stream ends on an exact MPS boundary
+                 * (data_tx_used == 0); never inject spurious mid-stream ZLPs. */
+                d->data_zlp_pending = (residual == 0u &&
+                                       (d->data_in_length % d->packet_size) == 0u &&
+                                       d->data_tx_used == 0u) ? 1u : 0u;
+            }
+            d->data_in_length = 0u;
         } else if (ep == EP_NCM_NOTIFY) {
             d->ncm_notif_tx++;
             if (d->ncm_notify_stage == 1u) d->ncm_notify_stage = 2u;
@@ -2051,6 +2091,34 @@ size_t dwc3_data_rx_pending(const struct dwc3 *d) { return d ? d->data_rx_used :
 size_t dwc3_data_tx_pending(const struct dwc3 *d) { return d ? d->data_tx_used : 0; }
 size_t dwc3_data_tx_free(const struct dwc3 *d) { return d ? (DWC3_DATA_TX_BYTES - d->data_tx_used) : 0; }
 uint32_t dwc3_data_rx_generation(const struct dwc3 *d) { return d ? d->data_rx_generation : 0; }
+int dwc3_data_tx_can_submit(const struct dwc3 *d)
+{
+    return dwc3_data_ready(d) && !d->active[EP_DATA_IN] &&
+           (d->data_tx_used > 0u || d->data_zlp_pending != 0u);
+}
+void dwc3_data_get_stats(const struct dwc3 *d, struct dwc3_data_stats *out)
+{
+    if (!out) return;
+    zero(out, sizeof(*out));
+    if (!d || !d->initialized) return;
+    out->ready = dwc3_data_ready(d) ? 1u : 0u;
+    out->generation = d->data_rx_generation;
+    out->max_packet = d->packet_size ? d->packet_size : 512u;
+    out->tx_trb_max = d->super_speed ? DATA_EP_BYTES : DATA_IN_HS_BYTES;
+    out->ep_in_active = d->active[EP_DATA_IN];
+    out->ep_out_active = d->active[EP_DATA_OUT];
+    out->zlp_pending = d->data_zlp_pending;
+    out->rx_pending = d->data_rx_used;
+    out->tx_pending = d->data_tx_used;
+    out->tx_free = DWC3_DATA_TX_BYTES - d->data_tx_used;
+    out->rx_bytes = d->data_rx_bytes;
+    out->tx_bytes = d->data_tx_bytes;
+    out->tx_chunks = d->data_tx_chunks;
+    out->tx_zlp = d->data_tx_zlp;
+    out->tx_errors = d->data_tx_errors;
+    out->rx_errors = d->data_rx_errors;
+    out->rx_overflow = d->data_rx_overflow;
+}
 
 int dwc3_ncm_enabled(const struct dwc3 *d) { return d && d->initialized && d->ncm_enabled; }
 int dwc3_ncm_configured(const struct dwc3 *d)

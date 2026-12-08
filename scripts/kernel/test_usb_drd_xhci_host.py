@@ -3438,7 +3438,7 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     )
     j_fix = json.loads(r_fix.stdout)
     assert j_fix["schema"] == "nx789j.usbnfc.verify.v1" and j_fix["readonly"] is True
-    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 32
+    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 34
 
     # 2. Multi-sample series offline fixtures (8/8 + 17 readonly-guard checks)
     r_sfix = subprocess.run(
@@ -3534,6 +3534,7 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
         "  'hw.nx789j_usb_xhci_stats': 'running=0 halted=1 dma_contig=1 gsnpsid_ok=1 otg_preflight=ready ports=2 active_slots=0 noop=0 msc=0 msc_ro=1 hid=0 uac2=0 usb2_lpm=0 pmic_wr=0 err=0',\n"
         "  'hw.nx789j_usb_ncm_stats': 'if=en1 en=1 link=1 alt=1 speed_mbps=480 ntb_max=16384 filt=0xc txf=134 gen=1 rx_ntb=4 rx_pkt=16 rx_bytes=24000 rx_drop=0 tx_ntb=4 tx_pkt=16 tx_bytes=24000 tx_drop=0 link_ev=1 mac=02:78:9a:00:00:02',\n"
         "  'hw.nx789j_usb_mtp_stats': 'en=1 open=1 active=1 mps=512 gen=1 cancel=0 fifo=134 rx_bytes=4096 tx_bytes=65536 resets=0 drops=0',\n"
+        "  'hw.nx789j_usb_stats': 'phase=3 speed_mbps=480 mps=512 trb_max=4096 com6_tx=8192 com6_drop=0 com6_rx=0 com7_rdy=1 open=1 gen=1 rx_bytes=4096 tx_bytes=203426 tx_chunks=50 tx_zlp=0 rx_pend=0 tx_pend=0 tx_spsc=0 tx_free=524288 ep9_act=0 zlp_pend=0 tx_err=0 rx_err=0 rx_ovf=0 irq_armed=1 susp=0 ncm_up=1 mtp_act=1',\n"
         "}\n"
         "print('status=0: ' + M[key] + '\\x00')\n",
         encoding="utf-8",
@@ -3546,7 +3547,7 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     j_c7 = json.loads(r_c7.stdout)
     assert j_c7["schema"] == "nx789j.usbnfc.series.v1" and j_c7["verdict"] == "PASS" and j_c7["summary"]["samples"] == 3
     ran_cmds = cmd_log.read_text(encoding="utf-8").splitlines()
-    assert len(ran_cmds) == 27 and all(c.startswith("sysctl hw.nx789j_") and "=" not in c for c in ran_cmds)
+    assert len(ran_cmds) == 30 and all(c.startswith("sysctl hw.nx789j_") and "=" not in c for c in ran_cmds)
     nd_lines = ndjson_out.read_text(encoding="utf-8").splitlines()
     assert len(nd_lines) == 3 and b"\r" not in ndjson_out.read_bytes()
     # Replay archived NDJSON via --series-file
@@ -3788,6 +3789,7 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
         "  'hw.nx789j_usb_xhci_stats': 'running=0 halted=1 dma_contig=1 gsnpsid_ok=1 otg_preflight=ready ports=0 active_slots=0 noop=0 msc=0 msc_ro=1 hid=0 uac2=0 usb2_lpm=0 pmic_wr=0 err=0',\n"
         "  'hw.nx789j_usb_ncm_stats': 'if=en1 en=1 link=0 alt=0 speed_mbps=0 ntb_max=16384 filt=0x0 txf=134 gen=0 rx_ntb=0 rx_pkt=0 rx_bytes=0 rx_drop=0 tx_ntb=0 tx_pkt=0 tx_bytes=0 tx_drop=0 link_ev=0 mac=02:78:9a:00:00:02',\n"
         "  'hw.nx789j_usb_mtp_stats': 'en=1 open=1 active=0 mps=512 gen=0 cancel=0 fifo=134 rx_bytes=0 tx_bytes=0 resets=0 drops=0',\n"
+        "  'hw.nx789j_usb_stats': 'phase=3 speed_mbps=480 mps=512 trb_max=4096 com6_tx=4096 com6_drop=0 com6_rx=0 com7_rdy=1 open=1 gen=1 rx_bytes=0 tx_bytes=0 tx_chunks=0 tx_zlp=0 rx_pend=0 tx_pend=0 tx_spsc=0 tx_free=524288 ep9_act=0 zlp_pend=0 tx_err=0 rx_err=0 rx_ovf=0 irq_armed=1 susp=0 ncm_up=0 mtp_act=0',\n"
         "}\n"
         "print('status=0: ' + M[key] + '\\x00')\n",
         encoding="utf-8",

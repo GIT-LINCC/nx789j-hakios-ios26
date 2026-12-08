@@ -701,6 +701,7 @@ rwnfc_auto_probe_and_init(struct rwnfc_ctx *ctx)
 	if (ctx == NULL) {
 		return -EINVAL;
 	}
+	ctx->probe_attempts++;
 	/* 1. Try NXP SN300 at 0x28 first (nx789j-stock.dts: nq@28) */
 	int rc = try_probe_chip(ctx, RWNFC_CHIP_NXP_SN300, RWNFC_I2C_ADDR_SN300);
 	if (rc == 0) {
@@ -923,6 +924,21 @@ rwnfc_poll_once(struct rwnfc_ctx *ctx, uint32_t timeout_ms)
 		rwnfc_handle_discover_ntf(ctx, frame, flen);
 	}
 	return 0;
+}
+
+const char *
+rwnfc_mode_name(const struct rwnfc_ctx *ctx)
+{
+	if (ctx == NULL) {
+		return "standby";
+	}
+	if (ctx->nci_ready) {
+		return "active";
+	}
+	if (ctx->probe_attempts > 0u) {
+		return "probed_none";
+	}
+	return "standby";
 }
 
 void
@@ -1447,19 +1463,24 @@ sysctl_nx789j_nfc_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
                         struct sysctl_req *req)
 {
 	struct rwnfc_info info;
-	char buf[320];
+	const char *mode;
+	uint32_t probes;
+	char buf[352];
 
 	lck_mtx_lock(&rwnfc_lock);
 	rwnfc_snapshot_info(&rwnfc_kern, &info);
+	mode = rwnfc_mode_name(&rwnfc_kern);
+	probes = rwnfc_kern.probe_attempts;
 	lck_mtx_unlock(&rwnfc_lock);
 
 	int len = snprintf(buf, sizeof(buf),
 	    "chip=%s addr=%#x pwr=%u nci=%u poll=%u ver=%#x mfr=%#x max_ctrl=%u "
-	    "irq=%u clkreq=%u feat=%#x tx=%u rx=%u i2c_err=%u tags=%u err=%d",
+	    "irq=%u clkreq=%u feat=%#x tx=%u rx=%u i2c_err=%u tags=%u err=%d mode=%s probes=%u",
 	    chip_name(info.chip_type), info.i2c_addr, info.powered, info.nci_ready, info.polling,
 	    info.nci_version, info.mfr_id, info.max_ctrl_payload,
 	    info.irq_level, info.clkreq_level, info.nfcc_features,
-	    info.tx_frames, info.rx_frames, info.i2c_errors, info.tags_seen, info.last_err);
+	    info.tx_frames, info.rx_frames, info.i2c_errors, info.tags_seen, info.last_err,
+	    mode, probes);
 	if (len < 0) {
 		return EINVAL;
 	}

@@ -96,6 +96,25 @@ uint32_t dwc3_rx_generation(const struct dwc3 *dev);
 
 /* Second CDC ACM port (Port 1): high-speed 32 KiB bulk binary data pipe with
  * hardware NAK backpressure on OUT and 256 KiB TX/RX staging rings. */
+struct dwc3_data_stats {
+    uint32_t ready;
+    uint32_t generation;
+    uint32_t max_packet;
+    uint32_t tx_trb_max;
+    uint32_t ep_in_active;
+    uint32_t ep_out_active;
+    uint32_t zlp_pending;
+    uint32_t rx_pending;
+    uint32_t tx_pending;
+    uint32_t tx_free;
+    uint64_t rx_bytes;
+    uint64_t tx_bytes;
+    uint64_t tx_chunks;
+    uint64_t tx_zlp;
+    uint64_t tx_errors;
+    uint64_t rx_errors;
+    uint64_t rx_overflow;
+};
 int dwc3_data_ready(const struct dwc3 *dev);
 size_t dwc3_data_write(struct dwc3 *dev, const void *bytes, size_t count);
 size_t dwc3_data_read(struct dwc3 *dev, void *bytes, size_t count);
@@ -103,6 +122,8 @@ size_t dwc3_data_rx_pending(const struct dwc3 *dev);
 size_t dwc3_data_tx_pending(const struct dwc3 *dev);
 size_t dwc3_data_tx_free(const struct dwc3 *dev);
 uint32_t dwc3_data_rx_generation(const struct dwc3 *dev);
+int dwc3_data_tx_can_submit(const struct dwc3 *dev);
+void dwc3_data_get_stats(const struct dwc3 *dev, struct dwc3_data_stats *out);
 
 /* Third IAD function: USB-IF CDC-NCM 1.0 high-speed Ethernet (16 KiB NTB16). */
 struct dwc3_ncm_stats {

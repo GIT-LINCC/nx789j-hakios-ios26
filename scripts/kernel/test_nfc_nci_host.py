@@ -106,6 +106,11 @@ def test_static_redlines():
             f"{i2c_fn}() MUST preserve session-owned APSS I2C pull-ups while rwnfc_bus_claimed"
         )
     assert "--idle-timeout" in bridge_nc
+    # Wave 28: NFC mode/probes telemetry + degraded 0 Hz standby IPC / HWMANAGER contract
+    assert "rwnfc_mode_name(" in h_txt and "probe_attempts" in h_txt
+    assert "mode=%s probes=%u" in nfc_txt
+    assert '"HWMANAGER"' in bridge_nc and "--serve-standby" in bridge_nc and "--allow-standby" in bridge_nc
+    assert "rwnfc_standby_poll_timeout_ms(" in bridge_nc
     for forbidden_sig in ("alarm(", "SIGALRM", "sigaction(", "signal("):
         assert forbidden_sig not in bridge_nc, f"Forbidden signal API {forbidden_sig} in redwood_nfcd_bridge.c (arm64e PAC safety)"
     print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, rwnfc_close cleanup, RO probe, --serve & zero-signal")
@@ -213,6 +218,8 @@ extern int  rwnfc_ipc_handle_line_ex(struct rwnfc_bridge_ctx *b, const struct rw
                                      const struct rwnfc_tag_info_u *last_tag, const struct rwnfc_ndef_parsed *last_ndef,
                                      struct rwnfc_serve_state *sv, uint64_t now_ms,
                                      const char *line, char *resp, size_t resp_cap);
+extern int  rwnfc_standby_poll_timeout_ms(const struct rwnfc_serve_state *sv,
+                                          uint64_t now_ms, uint64_t deadline_ms);
 
 extern bool     rwnfc_aid_is_blocked(const uint8_t *aid, size_t aid_len);
 extern void     rwnfc_bridge_init(struct rwnfc_bridge_ctx *b, const struct rwnfc_bridge_ops *ops, uint8_t max_data_payload);
@@ -2317,6 +2324,63 @@ test_wave25_nfc_egpio_apss_handover_and_st21_quickboot(void)
 	printf("[PASS] Wave-25 SM8750 eGPIO->APSS handover truth table & ST54J Quick-Boot double-pulse wake verified\n");
 }
 
+static void
+test_wave28_nfc_mode_hwmanager_and_standby_zero_hz(void)
+{
+	/* 1. rwnfc_mode_name() & probe_attempts lifecycle (standby -> probed_none -> active) */
+	struct mock_nfc m;
+	memset(&m, 0, sizeof(m));
+	m.active_addr = 0u; /* absent chip first */
+	struct rwnfc_ops ops = {
+		.cookie = &m, .i2c_write = mock_i2c_write, .i2c_read = mock_i2c_read,
+		.set_ven = mock_set_ven, .get_irq = mock_get_irq, .get_clkreq = mock_get_clkreq,
+		.delay_ms = mock_delay_ms,
+	};
+	struct rwnfc_ctx ctx;
+	rwnfc_ctx_init(&ctx, &ops);
+	assert(ctx.probe_attempts == 0u && strcmp(rwnfc_mode_name(&ctx), "standby") == 0);
+	assert(rwnfc_auto_probe_and_init(&ctx) == -ENODEV);
+	assert(ctx.probe_attempts == 1u && strcmp(rwnfc_mode_name(&ctx), "probed_none") == 0);
+	m.active_addr = RWNFC_I2C_ADDR_SN300;
+	m.mfr_id = RWNFC_MFR_NXP;
+	assert(rwnfc_auto_probe_and_init(&ctx) == 0);
+	assert(ctx.probe_attempts == 2u && strcmp(rwnfc_mode_name(&ctx), "active") == 0);
+	assert(rwnfc_power_down(&ctx) == 0 && strcmp(rwnfc_mode_name(&ctx), "probed_none") == 0);
+
+	/* 2. HWMANAGER IPC command contract across standby / absent / active (applePayBlocked=true) */
+	struct rwnfc_info_u info;
+	memset(&info, 0, sizeof(info));
+	char resp[512];
+	int rlen = rwnfc_ipc_handle_line_ex(NULL, &info, NULL, NULL, NULL, 1000ULL, "HWMANAGER\n", resp, sizeof(resp));
+	assert(rlen > 0 && strstr(resp, "\"service\":\"com.apple.nfcd.hwmanager\"") != NULL);
+	assert(strstr(resp, "\"hwPresent\":false") != NULL && strstr(resp, "\"state\":\"standby\"") != NULL);
+	assert(strstr(resp, "\"applePayBlocked\":true") != NULL);
+
+	info.last_err = -ENODEV;
+	rlen = rwnfc_ipc_handle_line_ex(NULL, &info, NULL, NULL, NULL, 1000ULL, "HWMANAGER\n", resp, sizeof(resp));
+	assert(rlen > 0 && strstr(resp, "\"hwPresent\":false") != NULL && strstr(resp, "\"state\":\"absent\"") != NULL);
+
+	info.chip_type = RWNFC_CHIP_NXP_SN300;
+	info.i2c_addr = 0x28u;
+	info.nci_ready = 1u;
+	info.last_err = 0;
+	rlen = rwnfc_ipc_handle_line_ex(NULL, &info, NULL, NULL, NULL, 1000ULL, "HWMANAGER\n", resp, sizeof(resp));
+	assert(rlen > 0 && strstr(resp, "\"hwPresent\":true") != NULL && strstr(resp, "\"state\":\"active\"") != NULL);
+	assert(strstr(resp, "\"readingAvailable\":true") != NULL && strstr(resp, "\"applePayBlocked\":true") != NULL);
+
+	/* 3. --serve-standby 0.00 Hz poll timeout calculator (-1 infinite idle when quiet) */
+	struct rwnfc_serve_state sv;
+	rwnfc_serve_init(&sv, 1000ULL, 4000ULL, 2500ULL, 0ULL);
+	assert(rwnfc_standby_poll_timeout_ms(&sv, 1000ULL, 0ULL) == -1);
+	assert(rwnfc_standby_poll_timeout_ms(&sv, 1000ULL, 5500ULL) == 4500);
+	assert(rwnfc_standby_poll_timeout_ms(&sv, 1000ULL, 900000ULL) == 60000);
+	assert(rwnfc_serve_accept_slot(&sv, 10, 1200ULL) == 0);
+	assert(rwnfc_standby_poll_timeout_ms(&sv, 2000ULL, 0ULL) == 3200);
+	rwnfc_serve_release_slot(&sv, 0u);
+	assert(rwnfc_standby_poll_timeout_ms(&sv, 2000ULL, 0ULL) == -1);
+	printf("[PASS] Wave-28 NFC mode/probes telemetry + HWMANAGER IPC + 0.00 Hz standby poll(-1) verified\n");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
@@ -2341,6 +2405,7 @@ int main(int argc, char **argv)
 	test_wave20_nfc_ro_probe_unpowered_bus_and_bounds();
 	test_wave24_nfc_ro_bus_diag_and_state_matrix();
 	test_wave25_nfc_egpio_apss_handover_and_st21_quickboot();
+	test_wave28_nfc_mode_hwmanager_and_standby_zero_hz();
 	printf("ALL_NFC_NCI_HOST_TESTS_PASSED\n");
 	return 0;
 }

@@ -124,15 +124,32 @@ def test_static_invariants() -> None:
         nc = strip_c_comments(path.read_text(encoding="utf-8"))
         assert not re.search(r"\b(float|double)\b", nc), f"FP type found in {label}"
 
-    # Wave 21 suspend/resume 4-function recovery checks in QcomXnuUsbDebug.c
+    # Wave 21/28 suspend/resume 4-function recovery checks in QcomXnuUsbDebug.c
     dbg_c_s = USB_DBG_C.read_text(encoding="utf-8")
     susp_fn = between(dbg_c_s, "int qcom_usb_debug_suspend_for_host(void)", "int qcom_usb_debug_resume_device(void)")
-    assert "ncm_mark_down_owned();" in susp_fn and "mtp_mark_down_owned();" in susp_fn
-    assert "usb_data_tx_spsc" in susp_fn and "usb_data_on_io_cb" in susp_fn
+    assert "data_mark_down_owned();" in susp_fn and "ncm_mark_down_owned();" in susp_fn and "mtp_mark_down_owned();" in susp_fn
+    assert "usb_data_on_io_cb" in susp_fn
+    dmd_fn = between(dbg_c_s, "static void data_mark_down_owned(void)", "/* Service Port 1 SPSC")
+    assert "usb_data_tx_spsc" in dmd_fn and "usb_data_rx_floor" in dmd_fn
     res_fn = between(dbg_c_s, "int qcom_usb_debug_resume_device(void)", "void qcom_usb_debug_set_irq_quiesce_cb(")
-    assert "ncm_sync_init_owned();" in res_fn and "mtp_sync_init_owned();" in res_fn
+    assert "data_sync_init_owned();" in res_fn and "ncm_sync_init_owned();" in res_fn and "mtp_sync_init_owned();" in res_fn
     assert "usb_data_wake_worker_cb" in res_fn and "usb_ncm_wake_worker_cb" in res_fn and "usb_mtp_wake_worker_cb" in res_fn
     assert "usb_ncm_on_event_cb" in res_fn and "usb_mtp_on_io_cb" in res_fn and "usb_data_on_io_cb" in res_fn
+    # Wave 28: COM7 EP_DATA_IN pacing, pre-poll TX refill order, irq_arm/poll_active parity & hw.nx789j_usb_stats
+    poll_fn = between(dbg_c_s, "void qcom_usb_debug_poll(void)", "int qcom_usb_debug_poll_active(void)")
+    assert poll_fn.index("data_moved = service_data_pipe_owned();") < poll_fn.index("(void)poll_owned_ex(&log_moved);"), (
+        "service_data_pipe_owned() MUST run before poll_owned_ex() to prevent spurious mid-stream ZLPs"
+    )
+    irq_arm_fn = between(dbg_c_s, "int qcom_usb_debug_irq_arm(void)", "void qcom_usb_debug_irq_disarm(void)")
+    assert "dwc3_data_tx_can_submit(native.core)" in irq_arm_fn
+    assert "spsc_free(&usb_data_rx_spsc) != 0u" in irq_arm_fn
+    dbg_h_s = USB_DBG_H.read_text(encoding="utf-8")
+    pexp_h_s = PEXP_USB_H.read_text(encoding="utf-8")
+    assert "struct qcom_usb_data_stats {" in dbg_h_s and "void qcom_usb_data_get_stats(" in dbg_h_s
+    assert "struct qcom_usb_data_stats {" in pexp_h_s and "void qcom_usb_data_get_stats(" in pexp_h_s
+    usb_data_nc = strip_c_comments(USB_DATA_C.read_text(encoding="utf-8"))
+    assert "SYSCTL_PROC(_hw, OID_AUTO, nx789j_usb_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in usb_data_nc
+    assert "ml_io_unmap" not in usb_data_nc
     assert "QcomSm8750UsbSsReady(" in PHY_H.read_text(encoding="utf-8")
     assert "QcomSm8750UsbSsReady(" in PHY_C.read_text(encoding="utf-8")
     # Wave 26: QMP hot re-init COM/PCS soft-reset, DWC3 ESD zero-poison recovery & suspend rollback unmask
@@ -763,19 +780,22 @@ static void test_ep0_protocol_ntb16_hotplug_and_com7_64mb(void) {{
     host_ctrl_out(&hw, d, 0x02, 1, 0, 0x84, NULL, 0, 0);
     assert(hw.endxfer_count[9] == end9_before + 1u && hw.clearstall_count[9] == 1u);
 
-    /* Drain the 32 KiB queued before CLEARSTALL + its terminating 0-byte ZLP before starting 64 MiB stream */
+    /* Drain the 32 KiB queued before CLEARSTALL (HS 4 KiB paced chunks -> 8x4096B + 1 tail ZLP,
+     * 0 mid-stream ZLPs!) before starting 64 MiB stream */
     assert(dwc3_poll(d, 16) == 0);
-    assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 32768u);
-    mock_trb(&hw, 9)->size = 0u;
-    push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
-    assert(dwc3_poll(d, 16) == 1);
-    /* Exact 32 KiB multiple of 512 MUST trigger terminating ZLP (size == 0) */
+    for (unsigned c = 0; c < 8u; c++) {{
+        assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 4096u);
+        mock_trb(&hw, 9)->size = 0u;
+        push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) == 1);
+    }}
+    /* Exact 32 KiB multiple of 512 MUST trigger terminating ZLP (size == 0) only after all 8 chunks */
     assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 0u);
     push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
     assert(dwc3_poll(d, 16) == 1);
     assert(dwc3_data_tx_pending(d) == 0u);
 
-    /* Simulate 64 MiB COM7 streaming (2048 x 32 KiB transfers) + verify 0 underflow / 0 corruption */
+    /* Simulate 64 MiB COM7 HS streaming (2048 x 32 KiB = 16384 x 4 KiB paced TRBs) + verify 0 underflow / 0 corruption */
     uint64_t total_sent = 0;
     uint32_t crc_in = 0, crc_out = 0;
     for (unsigned blk = 0; blk < 2048u; blk++) {{
@@ -785,16 +805,17 @@ static void test_ep0_protocol_ntb16_hotplug_and_com7_64mb(void) {{
         assert(w == 32768u);
         crc_in += (uint32_t)pat * 32768u;
         assert(dwc3_poll(d, 16) == 0);
-        assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 32768u);
-        crc_out += (uint32_t)dma[0x18000u] * 32768u;
-        mock_trb(&hw, 9)->size = 0u;
-        push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
-        assert(dwc3_poll(d, 16) == 1);
-        /* Complete ZLP between isolated 32 KiB blocks (or verify continuous queue when pipelined) */
-        if ((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 0u) {{
+        for (unsigned sub = 0; sub < 8u; sub++) {{
+            assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 4096u);
+            crc_out += (uint32_t)dma[0x18000u] * 4096u;
+            mock_trb(&hw, 9)->size = 0u;
             push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
             assert(dwc3_poll(d, 16) == 1);
         }}
+        /* Terminating ZLP emitted strictly once at end of isolated 32 KiB block */
+        assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 0u);
+        push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) == 1);
         total_sent += 32768u;
     }}
     assert(total_sent == (64ULL * 1024ULL * 1024ULL) && crc_in == crc_out);
@@ -2126,6 +2147,150 @@ static void test_wave26_dwc3_esd_errticerr_overflow_and_phy_reinit(void) {{
     assert(pm.pcs_start_writes == 2u && pm.table_writes_before_reset == 0u);
 }}
 
+/* Wave 28: COM7 EP_DATA_IN 203,406 B (+20 B HOTR hdr = 203,426 B) exact reproducer,
+ * 512/1024/4096/32768/262144/524288 B boundary + ring-wrap + ZLP + non-fatal BUSERR/TRBSTS retry */
+static void test_wave28_com7_203406_tail_boundaries_and_buserr_recovery(void) {{
+    static uint8_t ctx[DWC3_CONTEXT_BYTES] __attribute__((aligned(8)));
+    static uint8_t dma[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+    static uint8_t tx_buf[524288];
+    static uint8_t rx_wire[524288];
+    struct mock_hw hw;
+    init_mock_hw(&hw, dma, 32u, 16u, 136u, 4096u);
+    struct dwc3_platform plat = {{
+        .cookie = &hw, .read32 = hw_rd, .write32 = hw_wr,
+        .delay_us = hw_delay, .dma_sync = hw_sync, .barrier = hw_barrier,
+    }};
+    struct dwc3_identity id = {{ 0x1209, 0x316e, "UniXNU", "NX789J", "W28COM7" }};
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x80000000ULL, sizeof(dma)) == 0);
+    struct dwc3 *d = (struct dwc3 *)ctx;
+    assert(dwc3_start(d) == 0);
+    push_devt(&hw, DWC3_DEVT_USBRST);
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) == 2);
+    host_ctrl_out(&hw, d, 0x00, 9, 1, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 2, NULL, 0, 0);
+    assert(dwc3_ready(d) == 1 && dwc3_data_ready(d) == 1);
+
+    struct dwc3_data_stats dst;
+    dwc3_data_get_stats(d, &dst);
+    assert(dst.ready == 1u && dst.max_packet == 512u && dst.tx_trb_max == 4096u);
+    assert(dwc3_data_tx_can_submit(d) == 0);
+
+    /* 1. Pre-advance data_tx_head/tail by 180,000 B so 203,426 B wraps across 256 KiB ring! */
+    for (size_t i = 0; i < 180000u; i++) tx_buf[i] = (uint8_t)((i * 13u + 7u) & 0xffu);
+    assert(dwc3_data_write(d, tx_buf, 180000u) == 180000u);
+    assert(dwc3_data_tx_can_submit(d) == 1);
+    assert(dwc3_poll(d, 16) == 0);
+    size_t drained = 0u;
+    while (drained < 180000u) {{
+        uint32_t sz = mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK;
+        assert(sz > 0u && sz <= 4096u);
+        assert(memcmp(dma + 0x18000u, tx_buf + drained, sz) == 0);
+        drained += sz;
+        mock_trb(&hw, 9)->size = 0u;
+        push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) == 1);
+    }}
+    assert(drained == 180000u && dwc3_data_tx_pending(d) == 0u && dwc3_data_tx_can_submit(d) == 0);
+
+    /* 2. Exact hot.py pull /tmp/spin_w23e_tap.txt stream (20 B HOTR hdr + 203,406 B = 203,426 B)
+     *    with 2 injected mid-stream faults (BUSERR on chunk #10, TRBSTS=2 on chunk #25) -> 0 bytes lost! */
+    const size_t target_len = 20u + 203406u;
+    for (size_t i = 0; i < target_len; i++) tx_buf[i] = (uint8_t)((i * 31u + 0x5Au) & 0xffu);
+    assert(dwc3_data_write(d, tx_buf, 20u) == 20u);
+    assert(dwc3_data_write(d, tx_buf + 20u, 203406u) == 203406u);
+    dwc3_data_get_stats(d, &dst);
+    uint64_t zlp_before = dst.tx_zlp;
+    uint64_t chunks_before = dst.tx_chunks;
+    assert(dwc3_poll(d, 16) == 0);
+
+    size_t got = 0u;
+    unsigned chunk_idx = 0u;
+    int injected_buserr = 0, injected_trbsts = 0;
+    while (got < target_len) {{
+        uint32_t sz = mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK;
+        assert(sz > 0u && sz <= 4096u); /* Never a spurious mid-stream ZLP! */
+        if (chunk_idx == 10u && !injected_buserr) {{
+            injected_buserr = 1;
+            push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, DEPEVT_STATUS_BUSERR);
+            assert(dwc3_poll(d, 16) == 1); /* Non-fatal: retries exact same 4 KiB chunk! */
+            continue;
+        }}
+        if (chunk_idx == 25u && !injected_trbsts) {{
+            injected_trbsts = 1;
+            mock_trb(&hw, 9)->size = (2u << 28) | sz; /* TRBSTS != OK */
+            push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+            assert(dwc3_poll(d, 16) == 1); /* Non-fatal: retries exact same 4 KiB chunk! */
+            continue;
+        }}
+        memcpy(rx_wire + got, dma + 0x18000u, sz);
+        got += sz;
+        chunk_idx++;
+        mock_trb(&hw, 9)->size = 0u;
+        push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) == 1);
+    }}
+    assert(got == target_len && memcmp(rx_wire, tx_buf, target_len) == 0);
+    assert(chunk_idx == 50u); /* 49 x 4096 + 2722 = 203,426 */
+    dwc3_data_get_stats(d, &dst);
+    assert(dst.tx_chunks == chunks_before + 50u && dst.tx_zlp == zlp_before);
+    assert(dst.tx_errors == 2u && dst.tx_pending == 0u && dst.ep_in_active == 0u && dst.zlp_pending == 0u);
+    assert(dwc3_ready(d) == 1 && dwc3_data_ready(d) == 1);
+
+    /* 3. Exact 512 / 1024 / 4096 / 8192 / 32768 / 262144 / 262145 / 524288 B boundary tests */
+    static const size_t sizes[] = {{ 512u, 1024u, 4096u, 8192u, 32768u, 262144u, 262145u, 524288u }};
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {{
+        size_t len = sizes[si];
+        for (size_t i = 0; i < len; i++) tx_buf[i] = (uint8_t)(((i + si * 19u) * 17u) & 0xffu);
+        dwc3_data_get_stats(d, &dst);
+        uint64_t z0 = dst.tx_zlp;
+        size_t queued = 0u, recvd = 0u;
+        while (recvd < len) {{
+            if (queued < len && dwc3_data_tx_free(d) > 0u) {{
+                size_t put = dwc3_data_write(d, tx_buf + queued, len - queued);
+                queued += put;
+            }}
+            assert(dwc3_poll(d, 16) >= 0);
+            uint32_t sz = mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK;
+            assert(sz > 0u && sz <= 4096u);
+            memcpy(rx_wire + recvd, dma + 0x18000u, sz);
+            recvd += sz;
+            mock_trb(&hw, 9)->size = 0u;
+            push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+            /* Top up before poll when more bytes exist (mirrors QcomXnuUsbDebug.c Wave 28 order!) */
+            if (queued < len && dwc3_data_tx_free(d) > 0u) {{
+                size_t put = dwc3_data_write(d, tx_buf + queued, len - queued);
+                queued += put;
+            }}
+            assert(dwc3_poll(d, 16) == 1);
+        }}
+        assert(queued == len && recvd == len && memcmp(rx_wire, tx_buf, len) == 0);
+        if ((len % 512u) == 0u) {{
+            /* Exact 512 B multiple MUST emit exactly 1 terminating ZLP at end-of-stream */
+            assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 0u);
+            push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+            assert(dwc3_poll(d, 16) == 1);
+            dwc3_data_get_stats(d, &dst);
+            assert(dst.tx_zlp == z0 + 1u && dst.ep_in_active == 0u && dst.zlp_pending == 0u);
+        }} else {{
+            dwc3_data_get_stats(d, &dst);
+            assert(dst.tx_zlp == z0 && dst.ep_in_active == 0u && dst.zlp_pending == 0u);
+        }}
+    }}
+
+    /* 4. Non-fatal EP_DATA_OUT BUSERR recovery (re-arms EP8 without poisoning COM6/COM7) */
+    uint32_t ep8_starts = hw.startxfer_count[8];
+    push_depevt(&hw, 8, DWC3_DEPEVT_XFERCOMPLETE, DEPEVT_STATUS_BUSERR);
+    assert(dwc3_poll(d, 16) == 1);
+    dwc3_data_get_stats(d, &dst);
+    assert(dst.rx_errors == 1u && hw.startxfer_count[8] == ep8_starts + 1u);
+    struct dwc3_snapshot snap;
+    dwc3_snapshot(d, &snap);
+    assert(snap.failed == 0 && dwc3_ready(d) == 1 && dwc3_data_ready(d) == 1);
+    assert(dwc3_stop(d) == 0);
+}}
+
 int main(void) {{
     test_descriptors_and_fifo_budget();
     test_ep0_protocol_ntb16_hotplug_and_com7_64mb();
@@ -2138,7 +2303,8 @@ int main(void) {{
     test_wave23_ncm_zcopy_and_burst_zero_drop();
     test_wave25_pcpu_no_false_drop_and_dwc3_fault_cleanup();
     test_wave26_dwc3_esd_errticerr_overflow_and_phy_reinit();
-    printf("    [PASS] Wave 26 ESD/QMP Recovery + Wave 25 PCPU/DWC3 + Wave 23 NCM ZC + Wave 22 8B TX + Wave 21 SS PASS\\n");
+    test_wave28_com7_203406_tail_boundaries_and_buserr_recovery();
+    printf("    [PASS] Wave 28 COM7 203406B/ZLP/BUSERR + Wave 26 ESD/QMP + Wave 25 PCPU/DWC3 + Wave 23 NCM ZC + Wave 21 SS PASS\\n");
     return 0;
 }}
 """

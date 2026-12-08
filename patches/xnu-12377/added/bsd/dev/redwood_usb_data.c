@@ -14,6 +14,7 @@
 #include <sys/fcntl.h>
 #include <sys/ioccom.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -297,6 +298,51 @@ static const struct cdevsw rwusb_cdevsw = {
 	.d_strategy = eno_strat,
 	.d_type = 0
 };
+
+static int
+sysctl_nx789j_usb_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
+                        __unused int arg2, struct sysctl_req *req)
+{
+	struct qcom_usb_debug_status dbg;
+	struct qcom_usb_data_stats dst;
+	char buf[384];
+
+	bzero(&dbg, sizeof(dbg));
+	qcom_usb_debug_get_status(&dbg);
+	qcom_usb_data_get_stats(&dst);
+
+	int open_cnt = __atomic_load_n(&rwusb_open_count, __ATOMIC_ACQUIRE);
+	int ncm_up = qcom_usb_ncm_link_up();
+	int mtp_act = qcom_usb_mtp_active();
+	uint32_t rx_pend = dst.rx_spsc_used + dst.dwc_rx_pending;
+
+	int len = snprintf(buf, sizeof(buf),
+	    "phase=%u speed_mbps=%u mps=%u trb_max=%u com6_tx=%llu com6_drop=%llu com6_rx=%u "
+	    "com7_rdy=%u open=%d gen=%u rx_bytes=%llu tx_bytes=%llu tx_chunks=%llu tx_zlp=%llu "
+	    "rx_pend=%u tx_pend=%u tx_spsc=%u tx_free=%u ep9_act=%u zlp_pend=%u "
+	    "tx_err=%llu rx_err=%llu rx_ovf=%llu irq_armed=%u susp=%u ncm_up=%d mtp_act=%d",
+	    dbg.phase, dst.speed_mbps, dst.max_packet, dst.tx_trb_max,
+	    (unsigned long long)dbg.buffer_replayed, (unsigned long long)dbg.dropped, dbg.rx_pending,
+	    dst.ready, open_cnt, dst.generation,
+	    (unsigned long long)dst.rx_bytes, (unsigned long long)dst.tx_bytes,
+	    (unsigned long long)dst.tx_chunks, (unsigned long long)dst.tx_zlp,
+	    rx_pend, dst.dwc_tx_pending, dst.tx_spsc_used, dst.tx_spsc_free,
+	    dst.ep_in_active, dst.zlp_pending,
+	    (unsigned long long)dst.tx_errors, (unsigned long long)dst.rx_errors,
+	    (unsigned long long)dst.rx_overflow, dst.irq_armed, dst.suspended,
+	    ncm_up, mtp_act);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_usb_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_usb_stats, "A",
+    "NX789J USB-C DWC3 COM6/COM7/NCM/MTP telemetry (read-only)");
 
 void
 redwood_usb_data_init(void)

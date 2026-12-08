@@ -253,6 +253,7 @@ struct rwnfc_ctx {
 	uint32_t i2c_errors;
 	uint32_t tags_seen;
 	uint32_t deact_count;
+	uint32_t probe_attempts;
 	int32_t  last_err;
 
 	struct rwnfc_tag_info last_tag;
@@ -299,6 +300,7 @@ int  rwnfc_poll_once(struct rwnfc_ctx *ctx, uint32_t timeout_ms);
 bool rwnfc_rxq_push(struct rwnfc_ctx *ctx, const uint8_t *buf, uint32_t len);
 bool rwnfc_rxq_pop(struct rwnfc_ctx *ctx, struct rwnfc_nci_frame *out);
 void rwnfc_snapshot_info(struct rwnfc_ctx *ctx, struct rwnfc_info *out);
+const char *rwnfc_mode_name(const struct rwnfc_ctx *ctx);
 
 #ifdef KERNEL
 #include <sys/ioccom.h>

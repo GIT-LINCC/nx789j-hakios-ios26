@@ -1959,6 +1959,18 @@ rwnfc_ipc_handle_line_ex(struct rwnfc_bridge_ctx *b,
 		return snprintf(resp, resp_cap,
 		    "{\"ok\":true,\"service\":\"com.apple.nfcd.service.corenfc\",\"bridge\":\"redwood-nfcd-bridge\"}\n");
 	}
+	if (strcmp(cmd, "HWMANAGER") == 0) {
+		uint32_t chip = info ? info->chip_type : 0u;
+		uint32_t addr = info ? info->i2c_addr : 0u;
+		bool avail = (info != NULL && info->nci_ready != 0u);
+		const char *state = avail ? "active" :
+		    ((info != NULL && info->last_err != 0) ? "absent" : "standby");
+		return snprintf(resp, resp_cap,
+		    "{\"ok\":true,\"service\":\"com.apple.nfcd.hwmanager\","
+		    "\"hwPresent\":%s,\"state\":\"%s\",\"readingAvailable\":%s,"
+		    "\"chip\":%u,\"addr\":\"%#x\",\"applePayBlocked\":true}\n",
+		    avail ? "true" : "false", state, avail ? "true" : "false", chip, addr);
+	}
 	if (strcmp(cmd, "STATUS") == 0) {
 		uint32_t chip = info ? info->chip_type : 0u;
 		uint32_t addr = info ? info->i2c_addr : 0u;
@@ -2091,6 +2103,51 @@ rwnfc_serve_feed_client(struct rwnfc_serve_state *sv, uint32_t idx,
 	return 0;
 }
 
+/*
+ * Pure 0.00 Hz idle poll() timeout calculator for --serve-standby / degraded IPC mode
+ * (host-testable, FP_ARITH=0): returns -1 (true zero-wake sleep) when no clients,
+ * no overall deadline, and no daemon idle-exit timer are armed.
+ */
+int
+rwnfc_standby_poll_timeout_ms(const struct rwnfc_serve_state *sv,
+                              uint64_t now_ms, uint64_t deadline_ms)
+{
+	uint64_t wait_ms = UINT64_MAX;
+	if (deadline_ms != 0ULL) {
+		uint64_t rem = (deadline_ms > now_ms) ? (deadline_ms - now_ms) : 0ULL;
+		if (rem < wait_ms) {
+			wait_ms = rem;
+		}
+	}
+	if (sv != NULL) {
+		if (sv->active_clients > 0u && sv->client_idle_ms > 0ULL) {
+			for (uint32_t i = 0u; i < RWNFC_IPC_MAX_CLIENTS; i++) {
+				if (!sv->clients[i].active) {
+					continue;
+				}
+				uint64_t exp = sv->clients[i].last_rx_ms + sv->client_idle_ms;
+				uint64_t rem = (exp > now_ms) ? (exp - now_ms) : 0ULL;
+				if (rem < wait_ms) {
+					wait_ms = rem;
+				}
+			}
+		} else if (sv->daemon_idle_ms > 0ULL) {
+			uint64_t exp = sv->last_activity_ms + sv->daemon_idle_ms;
+			uint64_t rem = (exp > now_ms) ? (exp - now_ms) : 0ULL;
+			if (rem < wait_ms) {
+				wait_ms = rem;
+			}
+		}
+	}
+	if (wait_ms == UINT64_MAX) {
+		return -1;
+	}
+	if (wait_ms > 60000ULL) {
+		wait_ms = 60000ULL;
+	}
+	return (int)wait_ms;
+}
+
 /* ========================================================================== */
 /* Production /dev/redwood-nfc CLI & Daemon Entrypoint                        */
 /* ========================================================================== */
@@ -2181,6 +2238,8 @@ main(int argc, char **argv)
 	bool one_shot_probe_ro = false;
 	bool do_ndef_read = false;
 	bool serve_ipc = false;
+	bool serve_standby = false;
+	bool allow_standby = false;
 	unsigned int timeout_sec = 0u;
 	unsigned int idle_timeout_sec = 0u;
 	const char *write_uri = NULL;
@@ -2196,6 +2255,11 @@ main(int argc, char **argv)
 			do_ndef_read = true;
 		} else if (strcmp(argv[i], "--serve") == 0) {
 			serve_ipc = true;
+		} else if (strcmp(argv[i], "--serve-standby") == 0) {
+			serve_ipc = true;
+			serve_standby = true;
+		} else if (strcmp(argv[i], "--allow-standby") == 0) {
+			allow_standby = true;
 		} else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
 			char *endp = NULL;
 			unsigned long v = strtoul(argv[++i], &endp, 10);
@@ -2250,16 +2314,38 @@ main(int argc, char **argv)
 
 	struct rwnfc_info_u info;
 	memset(&info, 0, sizeof(info));
-	if (ioctl(fd, RWNFC_IOC_NCI_INIT, &info) < 0) {
-		fprintf(stderr, "redwood-nfcd-bridge: NCI init failed: %s (chip=%u addr=%#x)\n",
-		    strerror(errno), info.chip_type, info.i2c_addr);
+	bool hw_active = false;
+	if (serve_standby) {
+		/* Strictly zero GPIO/I2C touches: snapshot standby driver state read-only. */
+		(void)ioctl(fd, RWNFC_IOC_GET_INFO, &info);
+		hw_active = (info.nci_ready != 0u);
+		printf("redwood-nfcd-bridge: standby-ipc mode state=%s chip=%u addr=%#x (0 GPIO/I2C writes)\n",
+		    hw_active ? "active" : (info.last_err ? "absent" : "standby"),
+		    info.chip_type, info.i2c_addr);
+	} else if (ioctl(fd, RWNFC_IOC_NCI_INIT, &info) < 0) {
+		int init_err = errno;
 		uint32_t off = 0u;
 		(void)ioctl(fd, RWNFC_IOC_POWER, &off);
-		close(fd);
-		return 2;
+		if (serve_ipc && allow_standby) {
+			info.powered = 0u;
+			info.nci_ready = 0u;
+			info.polling = 0u;
+			info.last_err = -init_err;
+			serve_standby = true;
+			hw_active = false;
+			fprintf(stderr, "redwood-nfcd-bridge: NCI init failed (%s); degrading to 0 Hz standby IPC\n",
+			    strerror(init_err));
+		} else {
+			fprintf(stderr, "redwood-nfcd-bridge: NCI init failed: %s (chip=%u addr=%#x)\n",
+			    strerror(init_err), info.chip_type, info.i2c_addr);
+			close(fd);
+			return 2;
+		}
+	} else {
+		hw_active = true;
+		printf("redwood-nfcd-bridge: online chip=%u addr=%#x nci=%#x mfr=%#x max_ctrl=%u\n",
+		    info.chip_type, info.i2c_addr, info.nci_version, info.mfr_id, info.max_ctrl_payload);
 	}
-	printf("redwood-nfcd-bridge: online chip=%u addr=%#x nci=%#x mfr=%#x max_ctrl=%u\n",
-	    info.chip_type, info.i2c_addr, info.nci_version, info.mfr_id, info.max_ctrl_payload);
 	if (one_shot_probe) {
 		uint32_t off = 0u;
 		(void)ioctl(fd, RWNFC_IOC_POWER, &off);
@@ -2276,15 +2362,22 @@ main(int argc, char **argv)
 	rwnfc_bridge_init(&bctx, &bops, info.max_ctrl_payload ? info.max_ctrl_payload : 255u);
 
 	uint32_t en = 1u;
-	if (ioctl(fd, RWNFC_IOC_DISCOVER, &en) < 0) {
-		fprintf(stderr, "redwood-nfcd-bridge: RF discover failed: %s\n", strerror(errno));
-		uint32_t off = 0u;
-		(void)ioctl(fd, RWNFC_IOC_POWER, &off);
-		close(fd);
-		return 3;
+	if (!serve_standby) {
+		if (ioctl(fd, RWNFC_IOC_DISCOVER, &en) < 0) {
+			fprintf(stderr, "redwood-nfcd-bridge: RF discover failed: %s\n", strerror(errno));
+			uint32_t off = 0u;
+			(void)ioctl(fd, RWNFC_IOC_POWER, &off);
+			close(fd);
+			return 3;
+		}
 	}
 
 	int sfd = serve_ipc ? open_ipc_server(RWNFC_SOCK_PATH) : -1;
+	if (serve_standby && sfd < 0) {
+		fprintf(stderr, "redwood-nfcd-bridge: failed to bind %s: %s\n", RWNFC_SOCK_PATH, strerror(errno));
+		close(fd);
+		return 1;
+	}
 	uint64_t start_ms = mono_now_ms();
 	uint64_t deadline_ms = (timeout_sec > 0u) ?
 	    (start_ms + (uint64_t)timeout_sec * 1000ULL) : 0ULL;
@@ -2345,7 +2438,7 @@ main(int argc, char **argv)
 				if (n > 0) {
 					char resp[768];
 					int rlen = rwnfc_serve_feed_client(&sv, i, chunk, (size_t)n, now_ms,
-					    &bctx, &info, resp, sizeof(resp));
+					    hw_active ? &bctx : NULL, &info, resp, sizeof(resp));
 					if (rlen == -EMSGSIZE) {
 						static const char oob_msg[] = "{\"ok\":false,\"error\":\"line_too_long\"}\n";
 						int cfd = sv.clients[i].fd;
@@ -2360,6 +2453,26 @@ main(int argc, char **argv)
 					}
 				}
 			}
+		}
+		if (serve_standby) {
+			/* Strictly 0.00 Hz event-driven sleep on IPC socket only (never touch RF/I2C). */
+			struct pollfd pfds[1u + RWNFC_IPC_MAX_CLIENTS];
+			nfds_t nf = 0u;
+			pfds[nf].fd = sfd;
+			pfds[nf].events = POLLIN;
+			pfds[nf].revents = 0;
+			nf++;
+			for (uint32_t i = 0u; i < RWNFC_IPC_MAX_CLIENTS; i++) {
+				if (sv.clients[i].active && sv.clients[i].fd >= 0) {
+					pfds[nf].fd = sv.clients[i].fd;
+					pfds[nf].events = POLLIN;
+					pfds[nf].revents = 0;
+					nf++;
+				}
+			}
+			int tmo = rwnfc_standby_poll_timeout_ms(&sv, mono_now_ms(), deadline_ms);
+			(void)poll(pfds, nf, tmo);
+			continue;
 		}
 		uint8_t frame[RWNFC_NCI_MAX_FRAME];
 		ssize_t r = read(fd, frame, sizeof(frame));
@@ -2455,11 +2568,13 @@ main(int argc, char **argv)
 		close(sfd);
 		(void)unlink(RWNFC_SOCK_PATH);
 	}
-	en = 0u;
-	(void)ioctl(fd, RWNFC_IOC_DISCOVER, &en);
-	(void)ioctl(fd, RWNFC_IOC_POWER, &en);
+	if (!serve_standby) {
+		en = 0u;
+		(void)ioctl(fd, RWNFC_IOC_DISCOVER, &en);
+		(void)ioctl(fd, RWNFC_IOC_POWER, &en);
+	}
 	close(fd);
-	if (timed_out && last_seq == 0u) {
+	if (!serve_standby && timed_out && last_seq == 0u) {
 		fprintf(stderr, "redwood-nfcd-bridge: timed out after %u s (no tag detected)\n", timeout_sec);
 		return 4;
 	}
