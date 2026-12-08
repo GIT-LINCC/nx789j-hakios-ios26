@@ -3679,8 +3679,14 @@ cam3ad_tflite_interpreter_modify_graph_with_delegate(void *interpreter, void *de
 		if (real_fn != NULL) {
 			int rc = real_fn(interpreter, delegate);
 			if (rc == 0) {
-				__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_delegates_applied, 1u, __ATOMIC_RELAXED);
-				return 0;
+				/* XNNPACK ModifyGraphWithDelegate replaces nodes but leaves I/O tensor
+				 * buffers unallocated until AllocateTensors() runs (unlike GPU delegate). */
+				int arc = tflite_invoke_allocate_tensors(interpreter);
+				if (arc == 0) {
+					__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_delegates_applied, 1u, __ATOMIC_RELAXED);
+					return 0;
+				}
+				rc = arc;
 			}
 			__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_fallbacks, 1u, __ATOMIC_RELAXED);
 			fprintf(stderr,
