@@ -193,8 +193,24 @@ int  cam3ad_mfnr_run_stage1_single(cam3ad_mfnr_ctx_t *ctx,
 int  cam3ad_mfnr_run_stage2_multiframe(cam3ad_mfnr_ctx_t *ctx,
                                        const cam3ad_mfnr_frame_desc_t *desc,
                                        uint16_t **raw_frames, uint16_t *out_raw);
-/* Wave 19: Two-phase Stock Stage 2 MFNR (mfnr_denoising_in_raw -> caller frees frames[1..N-1]+SVM ->
- * network_denoising_in_raw with identical multi-frame DenoisingResource->nums=N, 0-bit diff!) */
+/* Wave 19/26: Two-phase Stock Stage 2 MFNR with shared DenoisingResource lifecycle:
+ * preserves Phase 1 mfnr_denoising_in_raw() mutated state (res->var_scale +0x50, res->net_ratio +0x68,
+ * res->iso_ref +0x48, res->is_dark +0x3c) verbatim into Phase 2 network_denoising_in_raw(), achieving
+ * 100% bit-exact parity with Stock mfnr_network_denoising_in_raw() while freeing frames[1..N-1]+SVM cache! */
+nx_mfnr_denoising_resource_t *cam3ad_mfnr_create_stage2_res(cam3ad_mfnr_ctx_t *ctx,
+                                                            const cam3ad_mfnr_frame_desc_t *desc);
+int  cam3ad_mfnr_run_stage2_align_merge_with_res(cam3ad_mfnr_ctx_t *ctx,
+                                                 const cam3ad_mfnr_frame_desc_t *desc,
+                                                 nx_mfnr_denoising_resource_t *res,
+                                                 uint16_t **raw_frames, uint16_t *out_raw);
+int  cam3ad_mfnr_run_stage2_net_denoise_with_res(cam3ad_mfnr_ctx_t *ctx,
+                                                 const cam3ad_mfnr_frame_desc_t *desc,
+                                                 nx_mfnr_denoising_resource_t *res,
+                                                 uint16_t *merged_raw, uint16_t *out_raw);
+void cam3ad_mfnr_release_stage2_res(cam3ad_mfnr_ctx_t *ctx,
+                                    nx_mfnr_denoising_resource_t *res);
+
+/* Legacy standalone two-phase wrappers (retained for backward compatibility) */
 int  cam3ad_mfnr_run_stage2_align_merge(cam3ad_mfnr_ctx_t *ctx,
                                         const cam3ad_mfnr_frame_desc_t *desc,
                                         uint16_t **raw_frames, uint16_t *out_raw);

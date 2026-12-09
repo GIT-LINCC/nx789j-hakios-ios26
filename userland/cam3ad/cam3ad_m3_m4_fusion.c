@@ -336,6 +336,56 @@ cam3ad_m3_select_route(const cam3ad_m3_mf_req_t *req)
 	return CAM3AD_M3_ROUTE_BYPASS_1F;
 }
 
+/* ---- 1b. Wave 26 Stock Stage 2 MFNR Mode Parser & Resolver ---- */
+int
+cam3ad_m3_parse_mfnr_mode(const char *s, cam3ad_m3_mfnr_mode_t *out_mode)
+{
+	if (s == NULL || s[0] == '\0' || out_mode == NULL) {
+		return -1;
+	}
+	if (strcmp(s, "auto") == 0 || strcmp(s, "AUTO") == 0) {
+		*out_mode = CAM3AD_M3_MFNR_MODE_AUTO;
+		return 0;
+	}
+	if (strcmp(s, "align") == 0 || strcmp(s, "ALIGN") == 0) {
+		*out_mode = CAM3AD_M3_MFNR_MODE_ALIGN;
+		return 0;
+	}
+	if (strcmp(s, "net") == 0 || strcmp(s, "NET") == 0) {
+		*out_mode = CAM3AD_M3_MFNR_MODE_NET;
+		return 0;
+	}
+	return -1;
+}
+
+const char *
+cam3ad_m3_mfnr_mode_name(cam3ad_m3_mfnr_mode_t mode)
+{
+	switch (mode) {
+	case CAM3AD_M3_MFNR_MODE_ALIGN: return "align";
+	case CAM3AD_M3_MFNR_MODE_NET:   return "net";
+	case CAM3AD_M3_MFNR_MODE_AUTO:
+	default:                        return "auto";
+	}
+}
+
+cam3ad_m3_mfnr_mode_t
+cam3ad_m3_resolve_mfnr_mode(uint32_t requested_mode)
+{
+	if (requested_mode == (uint32_t)CAM3AD_M3_MFNR_MODE_ALIGN) {
+		return CAM3AD_M3_MFNR_MODE_ALIGN;
+	}
+	if (requested_mode == (uint32_t)CAM3AD_M3_MFNR_MODE_NET) {
+		return CAM3AD_M3_MFNR_MODE_NET;
+	}
+	const char *env = getenv(CAM3AD_M3_MFNR_MODE_ENV);
+	cam3ad_m3_mfnr_mode_t parsed = CAM3AD_M3_MFNR_MODE_AUTO;
+	if (env != NULL && cam3ad_m3_parse_mfnr_mode(env, &parsed) == 0) {
+		return parsed;
+	}
+	return CAM3AD_M3_MFNR_MODE_AUTO;
+}
+
 /* ---- 2. Binary-Verified Jetsam Zero-Kill Memory Budget Planner ---- */
 static uint32_t
 m3_estimate_internal_mb(cam3ad_m3_route_t route, uint64_t npix)
@@ -496,8 +546,18 @@ cam3ad_m3_plan_jetsam_budget_v3(
 	if (hard_limit_mb == 0u) hard_limit_mb = CAM3AD_M3_JETSAM_HARD_MB;
 	if (hard_limit_mb < soft_limit_mb) hard_limit_mb = soft_limit_mb;
 	const uint32_t safe_target_mb = (soft_limit_mb > 16u) ? (soft_limit_mb - 16u) : soft_limit_mb;
-	/* Strict < 368 MiB ceiling (<= 367 MiB) for active M3 bursts & OpenCL SVM budget */
-	const uint32_t safe_strict_max = (safe_target_mb > 1u) ? (safe_target_mb - 1u) : safe_target_mb;
+	/* Strict < 368 MiB ceiling (<= 367 MiB) for active M3 bursts & OpenCL SVM budget.
+	 * Wave 26: when CAM3AD_M3_PLAN_F_LIVE_SAFE_CAP is set (live daemon with lazy MAP_SHARED SHM),
+	 * enforce conservative <= 350 MiB ceiling (>= 18 MiB cushion under 368 MiB) and cap 12MP
+	 * Stage 2 MFNR to <= 6 frames while preserving N=5 uncapped! */
+	uint32_t safe_strict_max = (safe_target_mb > 1u) ? (safe_target_mb - 1u) : safe_target_mb;
+	const bool live_safe_cap = (plan_flags & CAM3AD_M3_PLAN_F_LIVE_SAFE_CAP) != 0u;
+	if (live_safe_cap) {
+		const uint32_t live_ceil = (soft_limit_mb > 34u) ? (soft_limit_mb - 34u) : safe_strict_max;
+		if (live_ceil < safe_strict_max) {
+			safe_strict_max = live_ceil;
+		}
+	}
 
 	uint32_t n_norm = req_normal;
 	uint32_t n_short = req_short;
@@ -524,6 +584,12 @@ cam3ad_m3_plan_jetsam_budget_v3(
 	}
 
 	const uint64_t npix = (uint64_t)width * (uint64_t)height;
+	if (live_safe_cap && route == CAM3AD_M3_ROUTE_STAGE2_MFNR &&
+	    npix >= 10000000ULL && soft_limit_mb <= CAM3AD_M3_JETSAM_SOFT_MB &&
+	    n_norm > CAM3AD_M3_LIVE_STAGE2_MAX_FRAMES_12MP) {
+		n_norm = CAM3AD_M3_LIVE_STAGE2_MAX_FRAMES_12MP;
+		capped = true;
+	}
 	const uint32_t cur_mb = (cur_rss_kb + 1023u) / 1024u;
 	uint32_t base_mb = cur_mb;
 	bool park_m4 = false;
@@ -4657,6 +4723,109 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 }
 
 /* ---- 7. Unified M3+M4 Multi-Frame Orchestrator ---- */
+
+/* Wave 26: Shared-DenoisingResource Stock Stage 2 MFNR executor.
+ * Preserves Phase 1 mfnr_denoising_in_raw() mutated DenoisingResource state (res->var_scale +0x50,
+ * res->net_ratio +0x68, res->iso_ref +0x48, res->is_dark +0x3c) across the Jetsam memory barrier
+ * (freeing norm_u16[1..N-1] + cached OpenCL SVM slabs) into Phase 2 network_denoising_in_raw(),
+ * matching Stock libmfnr_network.so::mfnr_network_denoising_in_raw() bit-for-bit!
+ * Also supports CAM3AD_M3_MFNR_MODE_ALIGN (pure Stock mfnr_denoising_in_raw align+merge, USED_STOCK_SO=1). */
+static int
+m3_exec_stock_stage2_mfnr(
+    cam3ad_mfnr_ctx_t *stock_ctx,
+    const cam3ad_mfnr_frame_desc_t *fdesc,
+    cam3ad_m3_mfnr_mode_t eff_mfnr_mode,
+    const cam3ad_m3_m4_fusion_ops_t *ops,
+    uint32_t width, uint32_t height, size_t raw16_bytes,
+    uint16_t **norm_u16, uint16_t **fused_u16_io,
+    uint32_t *eff_normal_frames_io,
+    uint32_t *peak_rss_kb_io,
+    bool *ocl_scope_open_io,
+    float *pre_anchor_std_out, bool *have_pre_anchor_std_out,
+    bool *used_align_only_out)
+{
+	if (used_align_only_out != NULL) *used_align_only_out = false;
+	if (eff_mfnr_mode == CAM3AD_M3_MFNR_MODE_ALIGN) {
+		if (stock_ctx->ops.mfnr_denoise_in_raw == NULL) {
+			return -1;
+		}
+		*pre_anchor_std_out = m3_estimate_bayer_noise_std(norm_u16[0], width, height);
+		*have_pre_anchor_std_out = true;
+		nx_mfnr_denoising_resource_t *dn_res = cam3ad_mfnr_create_stage2_res(stock_ctx, fdesc);
+		if (dn_res == NULL) {
+			return -4;
+		}
+		int rc = cam3ad_mfnr_run_stage2_align_merge_with_res(stock_ctx, fdesc, dn_res, norm_u16, *fused_u16_io);
+		const uint32_t rss_p1 = (ops != NULL && ops->get_rss_kb != NULL)
+		    ? ops->get_rss_kb(ops->user_ctx) : cam3ad_m3_get_rss_kb();
+		if (rss_p1 > *peak_rss_kb_io) *peak_rss_kb_io = rss_p1;
+		cam3ad_mfnr_release_stage2_res(stock_ctx, dn_res);
+		if (rc == 0) {
+			stock_ctx->stage2_runs++;
+			if (used_align_only_out != NULL) *used_align_only_out = true;
+			for (uint32_t fi = 1u; fi < CAM3AD_M3_MAX_NORMAL_FRAMES; fi++) {
+				free(norm_u16[fi]);
+				norm_u16[fi] = NULL;
+			}
+			if (*ocl_scope_open_io) {
+				cam3ad_ocl_job_scope_end();
+				*ocl_scope_open_io = false;
+			}
+			(void)cam3ad_ocl_svm_cache_purge();
+			cam3ad_m3_trim_heap();
+		}
+		return rc;
+	}
+
+	if (stock_ctx->ops.mfnr_denoise_in_raw != NULL && stock_ctx->ops.network_denoise_in_raw != NULL) {
+		*pre_anchor_std_out = m3_estimate_bayer_noise_std(norm_u16[0], width, height);
+		*have_pre_anchor_std_out = true;
+		nx_mfnr_denoising_resource_t *dn_res = cam3ad_mfnr_create_stage2_res(stock_ctx, fdesc);
+		if (dn_res == NULL) {
+			return -4;
+		}
+		int rc = cam3ad_mfnr_run_stage2_align_merge_with_res(stock_ctx, fdesc, dn_res, norm_u16, *fused_u16_io);
+		if (rc != 0) {
+			cam3ad_mfnr_release_stage2_res(stock_ctx, dn_res);
+			return rc;
+		}
+		const uint32_t rss_p1 = (ops != NULL && ops->get_rss_kb != NULL)
+		    ? ops->get_rss_kb(ops->user_ctx) : cam3ad_m3_get_rss_kb();
+		if (rss_p1 > *peak_rss_kb_io) *peak_rss_kb_io = rss_p1;
+		for (uint32_t fi = 1u; fi < CAM3AD_M3_MAX_NORMAL_FRAMES; fi++) {
+			free(norm_u16[fi]);
+			norm_u16[fi] = NULL;
+		}
+		if (*ocl_scope_open_io) {
+			cam3ad_ocl_job_scope_end();
+			*ocl_scope_open_io = false;
+		}
+		(void)cam3ad_ocl_svm_cache_purge();
+		cam3ad_m3_trim_heap();
+		/* Pass the EXACT SAME Phase 1 DenoisingResource* (preserving var_scale & net_ratio!) */
+		rc = cam3ad_mfnr_run_stage2_net_denoise_with_res(stock_ctx, fdesc, dn_res, *fused_u16_io, norm_u16[0]);
+		cam3ad_mfnr_release_stage2_res(stock_ctx, dn_res);
+		if (rc == 0) {
+			/* Swap denoised result into fused_u16 & free intermediate immediately (-24 MiB) */
+			uint16_t *tmp_u16 = *fused_u16_io;
+			*fused_u16_io = norm_u16[0];
+			norm_u16[0] = NULL;
+			free(tmp_u16);
+		} else {
+			/* Defense-in-depth if Phase 2 ever fails after norm_u16[1..N-1] were freed */
+			memcpy(norm_u16[0], *fused_u16_io, raw16_bytes);
+			*eff_normal_frames_io = 1u;
+			if (!*ocl_scope_open_io) {
+				cam3ad_ocl_job_scope_begin();
+				*ocl_scope_open_io = true;
+			}
+		}
+		return rc;
+	}
+
+	return cam3ad_mfnr_run_stage2_multiframe(stock_ctx, fdesc, norm_u16, *fused_u16_io);
+}
+
 int
 cam3ad_m3_m4_execute_multiframe(
     const cam3ad_m3_m4_fusion_ops_t *ops,
@@ -4884,50 +5053,18 @@ cam3ad_m3_m4_execute_multiframe(
 		int stock_run_rc = -99;
 		float pre_anchor_std = 0.0f;
 		bool  have_pre_anchor_std = false;
+		bool  used_mfnr_align_only = false;
+		const cam3ad_m3_mfnr_mode_t eff_mfnr_mode = cam3ad_m3_resolve_mfnr_mode(
+		    (ops != NULL) ? ops->mfnr_mode : (uint32_t)CAM3AD_M3_MFNR_MODE_AUTO);
 		if (plan.route == CAM3AD_M3_ROUTE_STAGE1_AI_1F) {
 			stock_run_rc = cam3ad_mfnr_run_stage1_single(stock_ctx, &fdesc, norm_u16[0], fused_u16);
 			if (stock_run_rc == 0) ran_stock_so = true;
 		} else if (plan.route == CAM3AD_M3_ROUTE_STAGE2_MFNR) {
-			if (stock_ctx->ops.mfnr_denoise_in_raw != NULL && stock_ctx->ops.network_denoise_in_raw != NULL) {
-				/* Wave 19: Two-phase Stock MFNR — mirrors libmfnr_network.so::mfnr_network_denoising_in_raw
-				 * verbatim (mfnr_denoising_in_raw -> network_denoising_in_raw with identical nums=N),
-				 * freeing norm_u16[1..N-1] (48..168 MiB) + OpenCL SVM cache (~40 MiB) strictly BEFORE TFLite! */
-				pre_anchor_std = m3_estimate_bayer_noise_std(norm_u16[0], width, height);
-				have_pre_anchor_std = true;
-				stock_run_rc = cam3ad_mfnr_run_stage2_align_merge(stock_ctx, &fdesc, norm_u16, fused_u16);
-				if (stock_run_rc == 0) {
-					const uint32_t rss_p1 = (ops != NULL && ops->get_rss_kb != NULL)
-					    ? ops->get_rss_kb(ops->user_ctx) : cam3ad_m3_get_rss_kb();
-					if (rss_p1 > peak_rss_kb) peak_rss_kb = rss_p1;
-					for (uint32_t fi = 1u; fi < CAM3AD_M3_MAX_NORMAL_FRAMES; fi++) {
-						free(norm_u16[fi]);
-						norm_u16[fi] = NULL;
-					}
-					if (ocl_scope_open) {
-						cam3ad_ocl_job_scope_end();
-						ocl_scope_open = false;
-					}
-					(void)cam3ad_ocl_svm_cache_purge();
-					cam3ad_m3_trim_heap();
-					stock_run_rc = cam3ad_mfnr_run_stage2_net_denoise(stock_ctx, &fdesc, fused_u16, norm_u16[0]);
-					if (stock_run_rc == 0) {
-						/* Swap denoised result into fused_u16 & free intermediate immediately (-24 MiB) */
-						uint16_t *tmp_u16 = fused_u16;
-						fused_u16 = norm_u16[0];
-						norm_u16[0] = NULL;
-						free(tmp_u16);
-						ran_stock_so = true;
-					} else {
-						/* Defense-in-depth if Phase 2 ever fails after norm_u16[1..N-1] were freed */
-						memcpy(norm_u16[0], fused_u16, raw16_bytes);
-						plan.eff_normal_frames = 1u;
-						if (!ocl_scope_open) { cam3ad_ocl_job_scope_begin(); ocl_scope_open = true; }
-					}
-				}
-			} else {
-				stock_run_rc = cam3ad_mfnr_run_stage2_multiframe(stock_ctx, &fdesc, norm_u16, fused_u16);
-				if (stock_run_rc == 0) ran_stock_so = true;
-			}
+			stock_run_rc = m3_exec_stock_stage2_mfnr(
+			    stock_ctx, &fdesc, eff_mfnr_mode, ops, width, height, raw16_bytes,
+			    norm_u16, &fused_u16, &plan.eff_normal_frames, &peak_rss_kb, &ocl_scope_open,
+			    &pre_anchor_std, &have_pre_anchor_std, &used_mfnr_align_only);
+			if (stock_run_rc == 0) ran_stock_so = true;
 		} else if ((plan.route == CAM3AD_M3_ROUTE_STAGE3_HDR || plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR) &&
 		           stock_ctx->hdr_ready) {
 			/* Guard OV50E40 1-frame short-exposure lag before passing short frames to Stock HDR/DeghostHDR */
@@ -4975,49 +5112,18 @@ cam3ad_m3_m4_execute_multiframe(
 			}
 
 			if (!have_valid_short) {
-				/* Wave 23: Total short-bracket exposure lag -> free unused short_u16 (-24..48 MiB) FIRST,
-				 * then execute Wave 19 two-phase Stock MFNR (mfnr_denoise_in_raw -> free norm_u16[1..N-1]
-				 * + purge SVM -> network_denoise_in_raw) so deferred XNNPACK stays strictly < 368 MiB! */
+				/* Wave 23/26: Total short-bracket exposure lag -> free unused short_u16 (-24..48 MiB) FIRST,
+				 * then execute shared-DenoisingResource two-phase Stock MFNR (preserving var_scale & net_ratio)! */
 				for (uint32_t si = 0u; si < CAM3AD_M3_MAX_SHORT_FRAMES; si++) {
 					free(short_u16[si]);
 					short_u16[si] = NULL;
 				}
 				stock_downgraded_to_mfnr = true;
 				if (plan.eff_normal_frames >= 2u) {
-					if (stock_ctx->ops.mfnr_denoise_in_raw != NULL &&
-					    stock_ctx->ops.network_denoise_in_raw != NULL) {
-						pre_anchor_std = m3_estimate_bayer_noise_std(norm_u16[0], width, height);
-						have_pre_anchor_std = true;
-						stock_run_rc = cam3ad_mfnr_run_stage2_align_merge(stock_ctx, &fdesc, norm_u16, fused_u16);
-						if (stock_run_rc == 0) {
-							const uint32_t rss_p1 = (ops != NULL && ops->get_rss_kb != NULL)
-							    ? ops->get_rss_kb(ops->user_ctx) : cam3ad_m3_get_rss_kb();
-							if (rss_p1 > peak_rss_kb) peak_rss_kb = rss_p1;
-							for (uint32_t fi = 1u; fi < CAM3AD_M3_MAX_NORMAL_FRAMES; fi++) {
-								free(norm_u16[fi]);
-								norm_u16[fi] = NULL;
-							}
-							if (ocl_scope_open) {
-								cam3ad_ocl_job_scope_end();
-								ocl_scope_open = false;
-							}
-							(void)cam3ad_ocl_svm_cache_purge();
-							cam3ad_m3_trim_heap();
-							stock_run_rc = cam3ad_mfnr_run_stage2_net_denoise(stock_ctx, &fdesc, fused_u16, norm_u16[0]);
-							if (stock_run_rc == 0) {
-								uint16_t *tmp_u16 = fused_u16;
-								fused_u16 = norm_u16[0];
-								norm_u16[0] = NULL;
-								free(tmp_u16);
-							} else {
-								memcpy(norm_u16[0], fused_u16, raw16_bytes);
-								plan.eff_normal_frames = 1u;
-								if (!ocl_scope_open) { cam3ad_ocl_job_scope_begin(); ocl_scope_open = true; }
-							}
-						}
-					} else {
-						stock_run_rc = cam3ad_mfnr_run_stage2_multiframe(stock_ctx, &fdesc, norm_u16, fused_u16);
-					}
+					stock_run_rc = m3_exec_stock_stage2_mfnr(
+					    stock_ctx, &fdesc, eff_mfnr_mode, ops, width, height, raw16_bytes,
+					    norm_u16, &fused_u16, &plan.eff_normal_frames, &peak_rss_kb, &ocl_scope_open,
+					    &pre_anchor_std, &have_pre_anchor_std, &used_mfnr_align_only);
 				} else {
 					stock_run_rc = cam3ad_mfnr_run_stage1_single(stock_ctx, &fdesc, norm_u16[0], fused_u16);
 				}
@@ -5073,6 +5179,9 @@ cam3ad_m3_m4_execute_multiframe(
 			    ? (uint32_t)(ocl_after.kernel_dispatches - ocl_before.kernel_dispatches) : 0u;
 			raw_q.ocl_svm_peak_kb = (uint32_t)(ocl_after.svm_peak_bytes / 1024ULL);
 			resp_out->resp_flags |= CAM3AD_M3_RESP_F_USED_STOCK_SO;
+			if (used_mfnr_align_only) {
+				resp_out->resp_flags |= CAM3AD_M3_RESP_F_MFNR_ALIGN_ONLY;
+			}
 			float a_std = have_pre_anchor_std ? pre_anchor_std
 			    : ((norm_u16[0] != NULL) ? m3_estimate_bayer_noise_std(norm_u16[0], width, height) : 0.0f);
 			float f_std = m3_estimate_bayer_noise_std(fused_u16, width, height);
@@ -5689,9 +5798,12 @@ cam3ad_m3_replay_cfg_default(cam3ad_m3_replay_cfg_t *cfg)
 	cfg->white_level      = 1023u;
 	cfg->camera_id        = 0u;
 	cfg->out_format       = 4u; /* NV21 matching Stock io_ipe_p185 / --m4-hw-exec */
-	cfg->night_mode       = false;
-	cfg->require_stock_so = true;
-	cfg->skip_m4_isp      = false;
+	cfg->night_mode          = false;
+	cfg->require_stock_so    = true;
+	cfg->skip_m4_isp         = false;
+	cfg->warmup_frames       = 1u;
+	cfg->ofe_tintless_warmup = 0u;
+	cfg->mfnr_mode           = (uint32_t)CAM3AD_M3_MFNR_MODE_AUTO;
 }
 
 int
@@ -5934,6 +6046,12 @@ cam3ad_m3_replay_format_summary(bool pass, const cam3ad_m3_replay_cfg_t *cfg,
 	}
 	const uint32_t used_so  = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0u) ? 1u : 0u;
 	const uint32_t used_ocl = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_OCL) != 0u) ? 1u : 0u;
+	const char *mfnr_mode_str = ((resp->resp_flags & CAM3AD_M3_RESP_F_MFNR_ALIGN_ONLY) != 0u)
+	    ? "align"
+	    : cam3ad_m3_mfnr_mode_name(cam3ad_m3_resolve_mfnr_mode(cfg->mfnr_mode));
+	const uint32_t eff_warmup = (cfg->ofe_tintless_warmup > 0u)
+	    ? cfg->ofe_tintless_warmup
+	    : ((cfg->warmup_frames > 0u) ? cfg->warmup_frames : 1u);
 	const char *fmt_str = cfg->skip_m4_isp ? "raw10" : ((resp->out_format == 3u) ? "nv12" : "nv21");
 	const double m3_ms = (double)(resp->m3_unpack_us + resp->m3_algo_us + resp->m3_pack_us) / 1000.0;
 	const double m4_ms = (double)resp->m4_isp_us / 1000.0;
@@ -5941,12 +6059,13 @@ cam3ad_m3_replay_format_summary(bool pass, const cam3ad_m3_replay_cfg_t *cfg,
 	int n = snprintf(out_buf, out_cap,
 	    "%s N=%u+%u route=%u status=%d stock_so=%u ocl=%u stock_so_init_rc=%d "
 	    "flags=%#x fmt=%s out=%uB svm_live=%uKB svm_peak=%uKB rss=%uKB "
-	    "snr=+%.2fdB m3_ms=%.1f m4_ms=%.1f tot_ms=%.1f out_written=%d\n",
+	    "snr=+%.2fdB m3_ms=%.1f m4_ms=%.1f tot_ms=%.1f out_written=%d mfnr_mode=%s warmup=%u\n",
 	    pass ? "CAM3AD_M3_M4_REPLAY_PASS" : "CAM3AD_M3_M4_REPLAY_FAIL",
 	    resp->normal_used, resp->short_used, resp->route_used, resp->status,
 	    used_so, used_ocl, stock_so_init_rc, resp->resp_flags, fmt_str, resp->out_bytes,
 	    svm_live_kb, resp->m3_svm_peak_kb, rss_kb,
-	    resp->m3_snr_gain_db, m3_ms, m4_ms, tot_ms, out_written ? 1 : 0);
+	    resp->m3_snr_gain_db, m3_ms, m4_ms, tot_ms, out_written ? 1 : 0,
+	    mfnr_mode_str, eff_warmup);
 	if (n < 0 || (size_t)n >= out_cap) return -2;
 	return n;
 }

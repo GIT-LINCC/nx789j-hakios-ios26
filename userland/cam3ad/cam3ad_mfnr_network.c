@@ -542,6 +542,79 @@ cam3ad_mfnr_run_stage2_multiframe(cam3ad_mfnr_ctx_t *ctx,
 	return 0;
 }
 
+nx_mfnr_denoising_resource_t *
+cam3ad_mfnr_create_stage2_res(cam3ad_mfnr_ctx_t *ctx,
+                              const cam3ad_mfnr_frame_desc_t *desc)
+{
+	if (ctx == NULL || !ctx->initialized) {
+		return NULL;
+	}
+	if (validate_frame_desc(desc, 2, CAM3AD_MFNR_MAX_FRAMES) != 0) {
+		ctx->last_run_rc = -2;
+		return NULL;
+	}
+	nx_mfnr_denoising_resource_t *res = create_res_for_desc(ctx, desc);
+	if (res == NULL) {
+		ctx->last_run_rc = -4;
+		return NULL;
+	}
+	return res;
+}
+
+int
+cam3ad_mfnr_run_stage2_align_merge_with_res(cam3ad_mfnr_ctx_t *ctx,
+                                            const cam3ad_mfnr_frame_desc_t *desc,
+                                            nx_mfnr_denoising_resource_t *res,
+                                            uint16_t **raw_frames, uint16_t *out_raw)
+{
+	if (ctx == NULL || !ctx->initialized || res == NULL || raw_frames == NULL ||
+	    out_raw == NULL || ctx->ops.mfnr_denoise_in_raw == NULL) {
+		return -1;
+	}
+	if (validate_frame_desc(desc, 2, CAM3AD_MFNR_MAX_FRAMES) != 0) {
+		ctx->last_run_rc = -2;
+		return -2;
+	}
+	for (int i = 0; i < desc->num_frames; i++) {
+		if (raw_frames[i] == NULL) {
+			ctx->last_run_rc = -3;
+			return -3;
+		}
+	}
+	ctx->ops.mfnr_denoise_in_raw(raw_frames, res, out_raw);
+	ctx->last_run_rc = 0;
+	return 0;
+}
+
+int
+cam3ad_mfnr_run_stage2_net_denoise_with_res(cam3ad_mfnr_ctx_t *ctx,
+                                            const cam3ad_mfnr_frame_desc_t *desc,
+                                            nx_mfnr_denoising_resource_t *res,
+                                            uint16_t *merged_raw, uint16_t *out_raw)
+{
+	if (ctx == NULL || !ctx->initialized || res == NULL || merged_raw == NULL ||
+	    out_raw == NULL || ctx->ops.network_denoise_in_raw == NULL) {
+		return -1;
+	}
+	if (validate_frame_desc(desc, 1, CAM3AD_MFNR_MAX_FRAMES) != 0) {
+		ctx->last_run_rc = -2;
+		return -2;
+	}
+	ctx->ops.network_denoise_in_raw(merged_raw, res, out_raw);
+	ctx->stage2_runs++;
+	ctx->last_run_rc = 0;
+	return 0;
+}
+
+void
+cam3ad_mfnr_release_stage2_res(cam3ad_mfnr_ctx_t *ctx,
+                               nx_mfnr_denoising_resource_t *res)
+{
+	if (ctx != NULL && res != NULL && ctx->ops.release_dn_res != NULL) {
+		ctx->ops.release_dn_res(res);
+	}
+}
+
 int
 cam3ad_mfnr_run_stage2_align_merge(cam3ad_mfnr_ctx_t *ctx,
                                    const cam3ad_mfnr_frame_desc_t *desc,

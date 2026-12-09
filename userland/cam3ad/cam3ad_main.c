@@ -3121,8 +3121,11 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	ops.stock_so_init_rc = eff_stock_init_rc;
 	ops.release_m3_session = m3_m4_cb_release_m3_session;
 	ops.stock_so_extra_mb = stock_unfaulted_mb;
-	ops.plan_flags = plan_flags;
-	ops.resident_mf_shm_mb = (uint32_t)((st->m3_mf_shm_len + (1024u * 1024u - 1u)) / (1024u * 1024u));
+	ops.plan_flags = plan_flags | CAM3AD_M3_PLAN_F_LIVE_SAFE_CAP;
+	/* Wave 26: st->m3_mf_shm is a file-backed MAP_SHARED mmap (NOT billed to XNU phys_footprint);
+	 * never subtract its size from exec_base_mb, or N=8 under-predicts (339MB vs 379,686KB actual)! */
+	ops.resident_mf_shm_mb = 0u;
+	ops.mfnr_mode = (uint32_t)cam3ad_m3_resolve_mfnr_mode((uint32_t)CAM3AD_M3_MFNR_MODE_AUTO);
 
 	/* When !skip_m4, pass NULL out_dst so m3_m4_cb_render_still maps st->m4_shm lazily AFTER M3
 	 * frees all RAW16 frames (zero dangling pointer after park_m4_warm & saves 20 MiB at M3 peak). */
@@ -3165,11 +3168,13 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	const uint32_t used_stock_so = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0u) ? 1u : 0u;
 	const uint32_t used_ocl_fb   = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_OCL) != 0u) ? 1u : 0u;
 	const uint32_t svm_live_kb   = (uint32_t)(ocl_post.svm_live_bytes / 1024ULL);
+	const char *mfnr_mode_str    = ((resp->resp_flags & CAM3AD_M3_RESP_F_MFNR_ALIGN_ONLY) != 0u)
+	    ? "align" : cam3ad_m3_mfnr_mode_name((cam3ad_m3_mfnr_mode_t)ops.mfnr_mode);
 	fprintf(stderr,
 	    "cam3ad: M3_MF_STILL sid=%u cam_id=%u route=%u N=%u+%u status=%d stock_so=%u ocl=%u "
 	    "mfnr_init_rc=%d stock_so_init_rc=%d flags=%#x ocl_disp=%u m3=%.1fms(u=%.1f/a=%.1f/p=%.1f) "
 	    "m4=%.1fms tot=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB svm_peak=%uKB rss=%uKB pred=%uMB "
-	    "init=%.1fms rel=%.1fms svm_hits=%llu svm_miss=%llu svm_ev=%llu xnn=%llu/%llu\n",
+	    "init=%.1fms rel=%.1fms svm_hits=%llu svm_miss=%llu svm_ev=%llu xnn=%llu/%llu mfnr_mode=%s\n",
 	    req_sid, req->camera_id, resp->route_used, resp->normal_used, resp->short_used, resp->status,
 	    used_stock_so, used_ocl_fb, eff_stock_init_rc, eff_stock_init_rc, resp->resp_flags, resp->ocl_dispatches,
 	    (double)(resp->m3_unpack_us + resp->m3_algo_us + resp->m3_pack_us) / 1000.0,
@@ -3182,7 +3187,8 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	    (unsigned long long)ocl_post.svm_cache_misses,
 	    (unsigned long long)ocl_post.svm_cache_evictions,
 	    (unsigned long long)ocl_post.tflite_xnnpack_delegates_applied,
-	    (unsigned long long)ocl_post.tflite_xnnpack_fallbacks);
+	    (unsigned long long)ocl_post.tflite_xnnpack_fallbacks,
+	    mfnr_mode_str);
 	if ((req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u && used_stock_so == 0u &&
 	    resp->route_used != (uint32_t)CAM3AD_M3_ROUTE_BYPASS_1F) {
 		fprintf(stderr,
@@ -4382,9 +4388,10 @@ m3_replay_cb_render_m4(void *ctx, const cam3ad_m3_mf_req_t *orig_req,
 	sub_cfg.raw10_mem_bytes = fused_raw10_bytes;
 	sub_cfg.out_nv12_path   = rc->rcfg->out_path;
 	sub_cfg.dump_dir        = rc->rcfg->dump_dir;
-	sub_cfg.eeprom_lsc_path = rc->rcfg->eeprom_lsc_path;
-	sub_cfg.warmup_frames   = 1u;
-	sub_cfg.out_format      = (rc->rcfg->out_format == CAM3AD_CAMX_FMT_NV12)
+	sub_cfg.eeprom_lsc_path     = rc->rcfg->eeprom_lsc_path;
+	sub_cfg.warmup_frames       = (rc->rcfg->warmup_frames >= 1u) ? rc->rcfg->warmup_frames : 1u;
+	sub_cfg.ofe_tintless_warmup = rc->rcfg->ofe_tintless_warmup;
+	sub_cfg.out_format          = (rc->rcfg->out_format == CAM3AD_CAMX_FMT_NV12)
 	    ? CAM3AD_CAMX_FMT_NV12 : CAM3AD_CAMX_FMT_NV21;
 	sub_cfg.has_custom_scene = true;
 	sub_cfg.custom_scene    = rc->base_scene;
@@ -4579,6 +4586,7 @@ run_m3_m4_replay(cam3ad_state_t *st, const char *lib_dir,
 	ops.stock_so_extra_mb  = stock_unfaulted_mb;
 	ops.plan_flags         = plan_flags;
 	ops.resident_mf_shm_mb = (uint32_t)((req.total_shm_bytes + (1024u * 1024u - 1u)) / (1024u * 1024u));
+	ops.mfnr_mode          = rcfg->mfnr_mode;
 
 	uint8_t *raw_tmp = NULL;
 	uint8_t *out_dst = NULL;
@@ -4654,8 +4662,9 @@ main(int argc, char **argv)
 	cam3ad_m3_replay_cfg_default(&m3_rcfg);
 	const char *m3_raw10_list = NULL;
 	const char *m3_raw10_dir  = NULL;
-	bool has_m3_scene = false;
-	bool has_m3_fmt   = false;
+	bool has_m3_scene  = false;
+	bool has_m3_fmt    = false;
+	bool has_m4_warmup = false;
 	cam3ad_m2_scene_cfg_t m3_scene;
 	memset(&m3_scene, 0, sizeof(m3_scene));
 	for (int i = 1; i < argc; i++) {
@@ -4707,6 +4716,7 @@ main(int argc, char **argv)
 				m4_cfg.warmup_frames = 1u;
 				m4_cfg.ofe_tintless_warmup = (uint32_t)v;
 			}
+			has_m4_warmup = true;
 		}
 		else if (strncmp(argv[i], "--m4-warmup-frames=", 19) == 0) {
 			long v = strtol(argv[i] + 19, NULL, 10);
@@ -4722,6 +4732,7 @@ main(int argc, char **argv)
 				m4_cfg.warmup_frames = 1u;
 				m4_cfg.ofe_tintless_warmup = (uint32_t)v;
 			}
+			has_m4_warmup = true;
 		}
 		else if ((strcmp(argv[i], "--m4-eeprom-lsc") == 0 && i + 1 < argc) ||
 		         strncmp(argv[i], "--m4-eeprom-lsc=", 16) == 0) {
@@ -4853,6 +4864,16 @@ main(int argc, char **argv)
 		else if (strcmp(argv[i], "--m3-skip-m4") == 0) {
 			m3_rcfg.skip_m4_isp = true;
 		}
+		else if ((strcmp(argv[i], "--m3-mfnr-mode") == 0 && i + 1 < argc) ||
+		         strncmp(argv[i], "--m3-mfnr-mode=", 15) == 0) {
+			const char *mv = (argv[i][14] == '=') ? (argv[i] + 15) : argv[++i];
+			cam3ad_m3_mfnr_mode_t pm = CAM3AD_M3_MFNR_MODE_AUTO;
+			if (cam3ad_m3_parse_mfnr_mode(mv, &pm) != 0) {
+				fprintf(stderr, "cam3ad: invalid --m3-mfnr-mode='%s' (expected auto|align|net)\n", mv);
+				return 1;
+			}
+			m3_rcfg.mfnr_mode = (uint32_t)pm;
+		}
 		else if (strncmp(argv[i], "--m2-phase=", 11) == 0) {
 			uint32_t pf = cam3ad_m2_parse_phase_arg(argv[i] + 11);
 			if (pf == 0u) {
@@ -4952,6 +4973,13 @@ main(int argc, char **argv)
 	if (do_m3_m4_replay) {
 		if (m3_rcfg.out_path == NULL) m3_rcfg.out_path = m4_cfg.out_nv12_path;
 		if (!has_m3_fmt && m4_cfg.out_format != 0u) m3_rcfg.out_format = m4_cfg.out_format;
+		if (has_m4_warmup) {
+			m3_rcfg.warmup_frames       = m4_cfg.warmup_frames;
+			m3_rcfg.ofe_tintless_warmup = m4_cfg.ofe_tintless_warmup;
+		} else if (cam3ad_m2_ref_mfsr_enabled()) {
+			m3_rcfg.warmup_frames       = 1u;
+			m3_rcfg.ofe_tintless_warmup = 12u;
+		}
 		m3_rcfg.dump_dir = m2_dump_dir;
 		int n_found = 0;
 		if (m3_raw10_list != NULL) {

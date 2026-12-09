@@ -52,9 +52,25 @@ extern "C" {
 #define CAM3AD_M3_XNNPACK_FOOTPRINT_MB  232u
 #define CAM3AD_M3_XNNPACK_TRANSIENT_MB  128u
 
-/* Wave 21 planner mode flags (strictly additive; 0 preserves exact legacy single-phase contract) */
+/* Wave 21/26 planner mode flags (strictly additive; 0 preserves exact legacy single-phase contract) */
 #define CAM3AD_M3_PLAN_F_DEFERRED_XNNPACK (1u << 0) /* Stage 2 two-phase: Phase 5a OCL & Phase 5c XNNPACK disjoint */
 #define CAM3AD_M3_PLAN_F_XNNPACK_RESIDENT (1u << 1) /* XNNPACK already materialized in cur_rss (0 double-count) */
+#define CAM3AD_M3_PLAN_F_LIVE_SAFE_CAP    (1u << 2) /* Wave 26: live daemon conservative ceiling (<=350 MiB, 12MP Stage 2 N<=6) */
+
+#define CAM3AD_M3_LIVE_SAFE_CEILING_MB         350u /* >=18 MiB cushion under 368 MiB ceiling, >=34 MiB under 384 MiB ActiveSoft */
+#define CAM3AD_M3_LIVE_STAGE2_MAX_FRAMES_12MP  6u   /* Live 12MP Stage 2 MFNR safe cap (keeps N=5 uncapped, prevents N=8 spike) */
+
+/* Wave 26: Stock libmfnr_network.so Stage 2 MFNR execution mode (100% Stock .so, USED_STOCK_SO=1):
+ *   AUTO  (0): Shared-DenoisingResource 2-phase (mfnr_denoising_in_raw -> network_denoising_in_raw
+ *              preserving res->var_scale & res->net_ratio, bit-exact with mfnr_network_denoising_in_raw)
+ *   ALIGN (1): Pure Stock libmfnr_network.so::mfnr_denoising_in_raw (multi-frame FFT align+merge only)
+ *   NET   (2): Explicit shared-DenoisingResource 2-phase (align+merge -> TFLite neural denoise) */
+typedef enum {
+	CAM3AD_M3_MFNR_MODE_AUTO  = 0,
+	CAM3AD_M3_MFNR_MODE_ALIGN = 1,
+	CAM3AD_M3_MFNR_MODE_NET   = 2,
+} cam3ad_m3_mfnr_mode_t;
+#define CAM3AD_M3_MFNR_MODE_ENV "CAM3AD_M3_MFNR_MODE"
 
 /* Binary-verified Stock RedMagic 10 Pro MfsrPostFilter0_IPE3_cam0 Chromatix feature2 mode
  * (camx_full.log L265764: 0.0|1.1|2.1|3.2|4.13|5.0|6.0, L266166: EdgeMode=2, L265860: full raw AEC gain). */
@@ -96,6 +112,7 @@ typedef enum {
 #define CAM3AD_M3_RESP_F_USED_M4_ICP     (1u << 5) /* Executed M4 Dual-ICP OFE+IPE680 stage */
 #define CAM3AD_M3_RESP_F_ZERO_SVM_LEAK   (1u << 6) /* Confirmed OpenCL svm_live_bytes == 0 && buf_live_bytes == 0 */
 #define CAM3AD_M3_RESP_F_STOCK_SO_FAILED (1u << 7) /* Default Stock .so unavailable/failed -> non-silent fallback */
+#define CAM3AD_M3_RESP_F_MFNR_ALIGN_ONLY (1u << 8) /* Wave 26: Stock mfnr_denoising_in_raw align+merge only (no TFLite net) */
 
 /* ---- 1. Step 1 Wire ABI: CAM3AD_OP_UDC_DEHAZE (op=9) ---- */
 typedef struct cam3ad_udc_dehaze_req {
@@ -311,8 +328,10 @@ typedef struct cam3ad_m3_m4_fusion_ops {
 	/* Wave 21 planner flags: CAM3AD_M3_PLAN_F_{DEFERRED_XNNPACK,XNNPACK_RESIDENT} (0 = legacy single-phase) */
 	uint32_t plan_flags;
 	/* Wave 25: MiB of multi-frame RAW10 SHM/buffer currently resident in get_rss_kb() that will be
-	 * freed immediately after unpack by release_mf_shm() BEFORE OpenCL/XNNPACK run (0 = legacy). */
+	 * freed immediately after unpack by release_mf_shm() BEFORE OpenCL/XNNPACK run (0 = legacy / lazy mmap). */
 	uint32_t resident_mf_shm_mb;
+	/* Wave 26: Stock Stage 2 MFNR mode (cam3ad_m3_mfnr_mode_t: 0=AUTO/env, 1=ALIGN, 2=NET). */
+	uint32_t mfnr_mode;
 } cam3ad_m3_m4_fusion_ops_t;
 
 /* ---- Quality Telemetry from Stock-OpenCL End-to-End Raw Engines ---- */
@@ -333,6 +352,11 @@ typedef struct cam3ad_m3_raw_quality {
 
 /* Route auto-selection aligned with Stock RedMagic 10 Pro adaptive_shutter logic */
 cam3ad_m3_route_t cam3ad_m3_select_route(const cam3ad_m3_mf_req_t *req);
+
+/* Wave 26: Stock Stage 2 MFNR mode parser & env/CLI resolver (auto|align|net) */
+int cam3ad_m3_parse_mfnr_mode(const char *s, cam3ad_m3_mfnr_mode_t *out_mode);
+const char *cam3ad_m3_mfnr_mode_name(cam3ad_m3_mfnr_mode_t mode);
+cam3ad_m3_mfnr_mode_t cam3ad_m3_resolve_mfnr_mode(uint32_t requested_mode);
 
 /* Binary-verified Jetsam zero-kill memory planner (enforces < 384 MiB Soft / << 512 MiB Hard) */
 int cam3ad_m3_plan_jetsam_budget(
@@ -509,6 +533,9 @@ typedef struct cam3ad_m3_replay_cfg {
 	const char *out_path;         /* --m3-out-nv12 / --m4-out-nv12 */
 	const char *dump_dir;         /* optional --m2-cdm-dump */
 	const char *eeprom_lsc_path;  /* optional --m4-eeprom-lsc <path|none> */
+	uint32_t    warmup_frames;       /* Wave 26: M4 warmup frames (1..8, default 1u) */
+	uint32_t    ofe_tintless_warmup; /* Wave 26: OFE-only Tintless232 warmup (0=off, 1..16) */
+	uint32_t    mfnr_mode;           /* Wave 26: cam3ad_m3_mfnr_mode_t (0=auto, 1=align, 2=net) */
 } cam3ad_m3_replay_cfg_t;
 
 void cam3ad_m3_replay_cfg_default(cam3ad_m3_replay_cfg_t *cfg);
