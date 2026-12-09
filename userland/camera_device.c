@@ -142,6 +142,7 @@ enum {
 	MD_OPT_ISO_BASE,
 	MD_OPT_BRIGHTNESS,
 	MD_OPT_DIGITAL_ZOOM,
+	MD_OPT_NDS_ZOOM,
 	MD_OPT_KEYS
 };
 static const char *const md_opt_names[MD_OPT_KEYS] = {
@@ -154,6 +155,7 @@ static const char *const md_opt_names[MD_OPT_KEYS] = {
 	"kFigCaptureStreamMetadata_ISOBase",
 	"kFigCaptureStreamMetadata_BrightnessValue",
 	"kFigCaptureStreamMetadata_DigitalZoomRatio",
+	"kFigCaptureStreamMetadata_NondisruptiveSwitchingFormatZoomFactor",
 };
 static CFStringRef md_opt_key[MD_OPT_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
@@ -193,6 +195,9 @@ find_functions(void)
 	for (int i = 0; i < MD_OPT_KEYS; i++) {
 		port = dlsym(RTLD_DEFAULT, md_opt_names[i]);
 		md_opt_key[i] = port != NULL ? *port : NULL;
+	}
+	if (md_opt_key[MD_OPT_NDS_ZOOM] == NULL) {
+		say("%s is not there: still EXIF falls back to pre-crop compensation", md_opt_names[MD_OPT_NDS_ZOOM]);
 	}
 	if (md_focus_peaks == NULL) {
 		int64_t zero = 0;

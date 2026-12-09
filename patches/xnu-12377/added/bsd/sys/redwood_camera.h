@@ -211,6 +211,26 @@ struct redwood_camera_pd_frame {
 
 #define CAMIOC_G_PD_FRAME               _IOWR('C', 5, struct redwood_camera_pd_frame)
 
+#define REDWOOD_CAM_EEP_LSC_W           17u
+#define REDWOOD_CAM_EEP_LSC_H           13u
+#define REDWOOD_CAM_EEP_LSC_N           (REDWOOD_CAM_EEP_LSC_W * REDWOOD_CAM_EEP_LSC_H) /* 221 */
+#define REDWOOD_CAM_EEP_LSC_RAW_BYTES   (REDWOOD_CAM_EEP_LSC_N * 4u * 2u)               /* 1768 B: 0x0025..0x070C */
+
+struct redwood_camera_eeprom_lsc {
+	uint32_t        sensor_id;      /* in/out: 0 or 1 = OV50E40 Rear Wide */
+	uint32_t        probed;         /* out: 1 once OV50E40 EEPROM (0x50) has been probed */
+	uint32_t        valid;          /* out: 1 if flag(0x0024)==0x01 and payload not all-0x00/all-0xFF */
+	uint32_t        csum_ok;        /* out: 1 if nx_eep_csum_match(raw, 1768, csum_stored) passes */
+	uint8_t         flag;           /* out: verbatim 0x0024 byte */
+	uint8_t         csum_stored;    /* out: verbatim 0x070D byte */
+	uint8_t         csum_calc;      /* out: sum(0x0025..0x070C) & 0xFF */
+	uint8_t         pad0;           /* 0 */
+	uint32_t        reserved;       /* 0 (header = 24 B) */
+	uint8_t         raw[REDWOOD_CAM_EEP_LSC_RAW_BYTES]; /* out: verbatim 0x0025..0x070C (1768 B) */
+};
+
+#define CAMIOC_G_EEPROM_LSC             _IOWR('C', 6, struct redwood_camera_eeprom_lsc)
+
 #if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct redwood_camera_frame) == 120u, "redwood_camera_frame ABI must be 120 bytes");
 _Static_assert(sizeof(struct redwood_camera_command) == 24u, "redwood_camera_command ABI must be 24 bytes");
@@ -218,6 +238,7 @@ _Static_assert(sizeof(struct redwood_camera_info) == 44u, "redwood_camera_info A
 _Static_assert(sizeof(struct redwood_camera_capture) == 88u, "redwood_camera_capture ABI must be 88 bytes");
 _Static_assert(sizeof(struct redwood_camera_eeprom) == 1120u, "redwood_camera_eeprom ABI must be 1120 bytes");
 _Static_assert(sizeof(struct redwood_camera_pd_frame) == 64u, "redwood_camera_pd_frame ABI must be 64 bytes");
+_Static_assert(sizeof(struct redwood_camera_eeprom_lsc) == 1792u, "redwood_camera_eeprom_lsc ABI must be 1792 bytes");
 #endif
 
 #endif /* _SYS_REDWOOD_CAMERA_H_ */

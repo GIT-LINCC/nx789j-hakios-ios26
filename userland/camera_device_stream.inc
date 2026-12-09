@@ -558,6 +558,85 @@ cam_compute_exif_brightness_value(double exposure_time_s, double f_number, int32
 }
 /* REDWOOD_STREAM_W21_EXIF_P3_END */
 
+/* REDWOOD_STREAM_W22_EXIF_CROP_BEGIN */
+/*
+ * Wave 22 23G90 StillImage Zoom/Crop & EXIF Parity (portable C11, host-testable):
+ *   On iOS 26 (23G90) CMCapture:
+ *     1) -[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:]
+ *        reads kFigCaptureStreamMetadata_ZoomFactor ONLY for preview/video/intermediate-tap (outputIndex 0/1/2),
+ *        and for StillImage (outputIndex 5) reads ONLY kFigCaptureStreamMetadata_NondisruptiveSwitchingFormatZoomFactor!
+ *     2) Without NDSZoom on StillImage, BWMultiStreamCameraSourceNode computes remainingZoom = appliedZoomFactor / baseZoomFactor,
+ *        stamps a cropped FinalCropRect, and BWStillImageScalerNode crops our already-rendered still a SECOND time AND calls
+ *        _FigCaptureMetadataUtilitiesUpdateMetadataForStillImageCrop, multiplying FocalLenIn35mmFilm & DigitalZoomRatio twice
+ *        (e.g. Front UDC V53 Center Stage baseline 1.5854922x -> 26*1.5855=41 -> 41*1.5855=65mm & DZR 3.1105; Rear 2x -> 4x & 96mm!).
+ *     3) Stamping NondisruptiveSwitchingFormatZoomFactor ONLY on StillImage metadata (never on Preview/Video where it would
+ *        multiply with MD_ZOOM!) plus normalizing Front UDC V53 1.5854922x baseline back to 1.0x native 26mm eliminates BOTH
+ *        the secondary StillImage double-crop AND EXIF focal/DZR double-multiplication across 0.5x/1x/2x-ISZ/2x-digital/UDC.
+ */
+#define CAM_FRONT_V53_ZOOM_BASE 1.5854922f
+
+struct cam_still_exif_plan {
+	struct cam_exif_optics optics;
+	float                  stream_zoom;             /* exact CMCapture ZoomFactor for StillImage NDSZoom */
+	float                  exif_zoom;               /* optical/EXIF zoom (front V53 1.5855x normalized -> 1.0x) */
+	float                  nds_zoom;                /* >1.001: stamp NDSZoom on StillImage ONLY; 0 = omit */
+	int32_t                emit_focal_len_35mm;     /* FocalLenIn35mmFilm to stamp on StillImage */
+	double                 emit_digital_zoom_ratio; /* >1.01: stamp DigitalZoomRatio; <=1.01: omit/remove */
+};
+
+static inline float
+cam_exif_effective_zoom(uint32_t sensor, float stream_zoom, bool front_raw_zoom, float front_zbase)
+{
+	float z = (isfinite(stream_zoom) && stream_zoom >= 1.0f) ? stream_zoom : 1.0f;
+	if (z > 16.0f) {
+		z = 16.0f;
+	}
+	if (sensor == 2u && !front_raw_zoom) {
+		float base = (isfinite(front_zbase) && front_zbase >= 1.0f && front_zbase <= 4.0f)
+		    ? front_zbase : CAM_FRONT_V53_ZOOM_BASE;
+		if (z <= base * 1.02f) {
+			return 1.0f;
+		}
+		float eff = z / base;
+		return (eff < 1.0f) ? 1.0f : eff;
+	}
+	return z;
+}
+
+static inline void
+cam_compute_still_exif_plan(uint32_t sensor, bool hw_isz_2x, float stream_zoom,
+    bool front_raw_zoom, float front_zbase, bool has_nds_zoom_key, struct cam_still_exif_plan *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	float sz = (isfinite(stream_zoom) && stream_zoom >= 1.0f) ? stream_zoom : 1.0f;
+	if (sz > 16.0f) {
+		sz = 16.0f;
+	}
+	float ez = cam_exif_effective_zoom(sensor, sz, front_raw_zoom, front_zbase);
+	cam_compute_exif_optics(sensor, hw_isz_2x, ez, &out->optics);
+	out->stream_zoom = sz;
+	out->exif_zoom = ez;
+	if (has_nds_zoom_key) {
+		out->nds_zoom = (sz > 1.001f) ? sz : 0.0f;
+		out->emit_focal_len_35mm = out->optics.focal_len_35mm;
+		out->emit_digital_zoom_ratio =
+		    (out->optics.digital_zoom_ratio > 1.01) ? out->optics.digital_zoom_ratio : 0.0;
+	} else {
+		/* Defensive fallback if CMCaptureCore lacks NDSZoom key: BWStillImageScalerNode will
+		 * multiply FocalLenIn35mmFilm by sz and DigitalZoomRatio by out_w/crop_w, so pre-divide
+		 * FocalLenIn35mmFilm by sz and omit DigitalZoomRatio to prevent squaring. */
+		out->nds_zoom = 0.0f;
+		long comp = lround((double)out->optics.focal_len_35mm / (double)sz);
+		if (comp < 10L) comp = 10L;
+		if (comp > 600L) comp = 600L;
+		out->emit_focal_len_35mm = (int32_t)comp;
+		out->emit_digital_zoom_ratio = 0.0;
+	}
+}
+/* REDWOOD_STREAM_W22_EXIF_CROP_END */
+
 /* REDWOOD_STREAM_W21_CAM3AD_POLICY_BEGIN */
 /*
  * Wave 21 cam3ad Multi-Sensor Session Guard (portable C11, zero malloc, host TSan/ASan testable):
@@ -2056,8 +2135,8 @@ md_opt_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 /* the frame's metadata, as H10ISP/H16ISP's stream gives them (see md_names) */
 static CFDictionaryRef
 frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFStringRef port, float reported_zoom,
-    bool hw_isz_2x, uint64_t pts_ticks, int af_status, bool af_locked, bool af_stable, unsigned focus_pos,
-    int64_t focus_cmdid, uint32_t ois_live_stat, bool ois_settled)
+    float exif_zoom, bool hw_isz_2x, uint64_t pts_ticks, int af_status, bool af_locked, bool af_stable,
+    unsigned focus_pos, int64_t focus_cmdid, uint32_t ois_live_stat, bool ois_settled)
 {
 	CFMutableDictionaryRef m;
 	if (md_attachment == NULL) {
@@ -2081,8 +2160,10 @@ frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFSt
 		md_put(m, MD_FRAME_RATE, number_f(1e9 / ((double)f->frame_lines * f->line_ns)));
 	}
 	/* Report the requested/smoothed stream zoom factor so BWVideoPreviewSink never sees a
-	 * zoom shortfall and never applies a secondary GPU crop! */
+	 * zoom shortfall and never applies a secondary GPU crop! NEVER set MD_OPT_NDS_ZOOM here
+	 * because Preview (outputIndex 0) multiplies NDSZoom * MD_ZOOM; NDSZoom is StillImage-only. */
 	float eff_zoom = (isfinite(reported_zoom) && reported_zoom >= 1.0f) ? reported_zoom : isp->zoom;
+	float eff_exif_zoom = (isfinite(exif_zoom) && exif_zoom >= 1.0f) ? exif_zoom : eff_zoom;
 	md_put(m, MD_ZOOM, number_f(eff_zoom));
 	if (af_status >= 0) {
 		md_put(m, MD_AFSTATUS, number_i(af_status));
@@ -2109,11 +2190,11 @@ frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFSt
 		CFDictionarySetValue(m, md_opt_key[MD_OPT_OIS_ACTIVE],
 		    active ? kCFBooleanTrue : kCFBooleanFalse);
 	}
-	/* Wave 21: populate top-level kFigCaptureStreamMetadata_* EXIF keys read by 23G90
+	/* Wave 21/22: populate top-level kFigCaptureStreamMetadata_* EXIF keys read by 23G90
 	 * _FigCaptureMetadataUtilitiesCreateMetadataAttachments() -> BWPhotoEncoderNode -> HEIC EXIF. */
 	{
 		struct cam_exif_optics opt;
-		cam_compute_exif_optics(f->sensor, hw_isz_2x, eff_zoom, &opt);
+		cam_compute_exif_optics(f->sensor, hw_isz_2x, eff_exif_zoom, &opt);
 		int32_t iso = cam_compute_exif_iso(sg, isp->digital, opt.base_iso);
 		md_opt_put(m, MD_OPT_FOCAL_LENGTH, number_f(opt.focal_length_mm));
 		md_opt_put(m, MD_OPT_FOCAL_LEN_35MM, number_i32(opt.focal_len_35mm));
@@ -2135,7 +2216,10 @@ struct shot_env {
 	float           lux, cct;
 	double          exposure_time;
 	int32_t         iso;
-	float           zoom;
+	float           zoom;           /* optical/EXIF zoom (front V53 1.5855x normalized -> 1.0x) */
+	float           stream_zoom;    /* raw CMCapture ZoomFactor for StillImage NDSZoom */
+	float           front_zbase;    /* active V53 front Center Stage baseline (default 1.5854922f) */
+	bool            front_raw_zoom; /* true only when REDWOOD_FRONT_ZOOM_RAW override enabled */
 	bool            hw_isz_2x;
 	bool            redeye, flash_lit, torch;
 	int32_t         exif_orientation;
@@ -2143,7 +2227,7 @@ struct shot_env {
 
 static struct shot_env
 make_shot_env(const struct stream *s, const struct isp *isp, const struct redwood_camera_frame *f,
-    float reported_zoom, bool hw_isz_2x)
+    float stream_zoom, bool front_raw_zoom, float front_zbase, bool hw_isz_2x)
 {
 	double exp_sec = (f != NULL && f->exposure_lines != 0 && f->line_ns != 0)
 	    ? (f->exposure_lines * (double)f->line_ns / 1e9) : 0.0;
@@ -2151,15 +2235,20 @@ make_shot_env(const struct stream *s, const struct isp *isp, const struct redwoo
 	    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
 	float dg = (isp != NULL && isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
 	uint32_t sensor_id = (f != NULL) ? f->sensor : (s->camera != NULL ? s->camera->sensor : 1u);
+	float sz = (isfinite(stream_zoom) && stream_zoom >= 1.0f) ? stream_zoom : 1.0f;
+	float ez = cam_exif_effective_zoom(sensor_id, sz, front_raw_zoom, front_zbase);
 	struct cam_exif_optics opt;
-	cam_compute_exif_optics(sensor_id, hw_isz_2x, reported_zoom, &opt);
+	cam_compute_exif_optics(sensor_id, hw_isz_2x, ez, &opt);
 	int32_t iso = cam_compute_exif_iso(sg, dg, opt.base_iso);
 	return (struct shot_env){
 		.lux              = s->last_lux,
 		.cct              = s->last_cct,
 		.exposure_time    = exp_sec,
 		.iso              = iso,
-		.zoom             = (isfinite(reported_zoom) && reported_zoom >= 1.0f) ? reported_zoom : 1.0f,
+		.zoom             = ez,
+		.stream_zoom      = sz,
+		.front_zbase      = front_zbase,
+		.front_raw_zoom   = front_raw_zoom,
 		.hw_isz_2x        = hw_isz_2x,
 		.redeye           = s->still_redeye_wanted,
 		.flash_lit        = s->flash_lit,
@@ -2856,35 +2945,47 @@ attach_metadata(struct stream *s, struct output *out, CVPixelBufferRef pb, CFDic
 			put(m, "RedEyeAuxiliaryImage", CFRetain(kCFBooleanTrue));
 		}
 		{
-			struct cam_exif_optics opt;
-			cam_compute_exif_optics(s->camera != NULL ? s->camera->sensor : 1u,
-			    env->hw_isz_2x, env->zoom, &opt);
+			struct cam_still_exif_plan plan;
+			cam_compute_still_exif_plan(s->camera != NULL ? s->camera->sensor : 1u,
+			    env->hw_isz_2x, env->stream_zoom, env->front_raw_zoom, env->front_zbase,
+			    md_opt_key[MD_OPT_NDS_ZOOM] != NULL, &plan);
+			/* Wave 22: Stamp NondisruptiveSwitchingFormatZoomFactor on StillImage ONLY so 23G90
+			 * BWMultiStreamCameraSourceNode (outputIndex=5) sees ispAppliedZoom == appliedZoom,
+			 * leaves FinalCropRect=(0,0,1,1), and skips BWStillImageScalerNode double-crop /
+			 * _FigCaptureMetadataUtilitiesUpdateMetadataForStillImageCrop EXIF double-multiply! */
+			if (plan.nds_zoom > 1.001f) {
+				md_opt_put(m, MD_OPT_NDS_ZOOM, number_f(plan.nds_zoom));
+			} else if (md_opt_key[MD_OPT_NDS_ZOOM] != NULL) {
+				CFDictionaryRemoveValue(m, md_opt_key[MD_OPT_NDS_ZOOM]);
+			}
 			/* Stamp top-level kFigCaptureStreamMetadata_* keys read by 23G90
 			 * _FigCaptureMetadataUtilitiesCreateMetadataAttachments() -> BWPhotoEncoderNode. */
-			md_opt_put(m, MD_OPT_FOCAL_LENGTH, number_f(opt.focal_length_mm));
-			md_opt_put(m, MD_OPT_FOCAL_LEN_35MM, number_i32(opt.focal_len_35mm));
-			md_opt_put(m, MD_OPT_FNUMBER, number_f(opt.f_number));
+			md_opt_put(m, MD_OPT_FOCAL_LENGTH, number_f(plan.optics.focal_length_mm));
+			md_opt_put(m, MD_OPT_FOCAL_LEN_35MM, number_i32(plan.emit_focal_len_35mm));
+			md_opt_put(m, MD_OPT_FNUMBER, number_f(plan.optics.f_number));
 			if (env->iso > 0) {
 				md_opt_put(m, MD_OPT_ISO_SPEED, number_i32(env->iso));
 			}
-			md_opt_put(m, MD_OPT_ISO_BASE, number_i32(opt.base_iso));
+			md_opt_put(m, MD_OPT_ISO_BASE, number_i32(plan.optics.base_iso));
 			if (env->exposure_time > 0.0 && isfinite(env->exposure_time) && env->iso > 0) {
 				md_opt_put(m, MD_OPT_BRIGHTNESS,
-				    number_f(cam_compute_exif_brightness_value(env->exposure_time, opt.f_number, env->iso)));
+				    number_f(cam_compute_exif_brightness_value(env->exposure_time, plan.optics.f_number, env->iso)));
 			}
-			if (opt.digital_zoom_ratio > 1.01) {
-				md_opt_put(m, MD_OPT_DIGITAL_ZOOM, number_f(opt.digital_zoom_ratio));
+			if (plan.emit_digital_zoom_ratio > 1.01) {
+				md_opt_put(m, MD_OPT_DIGITAL_ZOOM, number_f(plan.emit_digital_zoom_ratio));
+			} else if (md_opt_key[MD_OPT_DIGITAL_ZOOM] != NULL) {
+				CFDictionaryRemoveValue(m, md_opt_key[MD_OPT_DIGITAL_ZOOM]);
 			}
 
 			CFMutableDictionaryRef exif = (CFMutableDictionaryRef)new_dict();
-			put(exif, "FocalLength", number_f(opt.focal_length_mm));
-			put(exif, "FocalLenIn35mmFilm", number_i32(opt.focal_len_35mm));
-			put(exif, "FNumber", number_f(opt.f_number));
+			put(exif, "FocalLength", number_f(plan.optics.focal_length_mm));
+			put(exif, "FocalLenIn35mmFilm", number_i32(plan.emit_focal_len_35mm));
+			put(exif, "FNumber", number_f(plan.optics.f_number));
 			if (env->exposure_time > 0.0 && isfinite(env->exposure_time)) {
 				put(exif, "ExposureTime", number_f(env->exposure_time));
 				if (env->iso > 0) {
 					put(exif, "BrightnessValue",
-					    number_f(cam_compute_exif_brightness_value(env->exposure_time, opt.f_number, env->iso)));
+					    number_f(cam_compute_exif_brightness_value(env->exposure_time, plan.optics.f_number, env->iso)));
 				}
 			}
 			if (env->iso > 0) {
@@ -3079,7 +3180,9 @@ deliver_ex(struct stream *s, struct output *out, const struct vid_deliver_snap *
 	if (!is_still) {
 		double hfov = (s->camera != NULL && s->camera->field_of_view > 10.0)
 		    ? s->camera->field_of_view : 69.4;
-		attach_camera_intrinsics_pb(pb, width, height, hfov, snap->reported_zoom);
+		float intr_zoom = (s->camera != NULL && s->camera->sensor == 2u)
+		    ? snap->env.zoom : snap->reported_zoom;
+		attach_camera_intrinsics_pb(pb, width, height, hfov, intr_zoom);
 	}
 
 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(pts_ticks != 0 ? pts_ticks : f->time);
@@ -3406,7 +3509,8 @@ still_run(void *context)
 
 static struct still_job *
 still_prepare(struct stream *s, struct output *out, const struct isp *isp, const struct redwood_camera_frame *f,
-    uint32_t frame_bytes, CFDictionaryRef metadata, float reported_zoom, bool hw_isz_2x)
+    uint32_t frame_bytes, CFDictionaryRef metadata, float stream_zoom, bool front_raw_zoom, float front_zbase,
+    bool hw_isz_2x)
 {
 	uint32_t pf, width, height;
 	int slot_idx = -1;
@@ -3448,7 +3552,7 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, const
 	j->metadata = metadata != NULL ? (CFDictionaryRef)CFRetain(metadata) : NULL;
 	j->isp = *isp;
 	j->isp.tuning = NULL;
-	j->env = make_shot_env(s, isp, f, reported_zoom, hw_isz_2x);
+	j->env = make_shot_env(s, isp, f, stream_zoom, front_raw_zoom, front_zbase, hw_isz_2x);
 	j->isp.flash_lit = (j->env.torch && j->env.flash_lit);
 	j->pf = pf;
 	j->width = width;
@@ -6361,17 +6465,18 @@ worker(void *context)
 		cam_zoom_drag_guard_step(&zguard, frame_zoom, frame_now_ns, frame_zupd_ns,
 		    &zoom_hold_isz, &zoom_skip_nr);
 		(void)zoom_hold_isz;
-		{
-			bool front_raw_zoom = (s->camera->sensor == 2u) &&
-			    stream_switch_on_cached(&g_ttl_front_zoom_raw,
-			        "REDWOOD_FRONT_ZOOM_RAW", "/private/var/tmp/redwood_front_zoom_raw");
-			float front_zbase = 1.5854922f;
-			if (s->camera->sensor == 2u && !front_raw_zoom) {
-				front_zbase = stream_switch_zbase_cached(&g_ttl_front_zoom_base,
-				    "REDWOOD_FRONT_ZOOM_BASE", "/private/var/tmp/redwood_front_zoom_base");
-			}
-			isp.zoom = stream_normalize_front_zoom(s->camera->sensor, frame_zoom, front_raw_zoom, front_zbase);
+		bool frame_front_raw_zoom = (s->camera->sensor == 2u) &&
+		    stream_switch_on_cached(&g_ttl_front_zoom_raw,
+		        "REDWOOD_FRONT_ZOOM_RAW", "/private/var/tmp/redwood_front_zoom_raw");
+		float frame_front_zbase = CAM_FRONT_V53_ZOOM_BASE;
+		if (s->camera->sensor == 2u && !frame_front_raw_zoom) {
+			frame_front_zbase = stream_switch_zbase_cached(&g_ttl_front_zoom_base,
+			    "REDWOOD_FRONT_ZOOM_BASE", "/private/var/tmp/redwood_front_zoom_base");
 		}
+		isp.zoom = stream_normalize_front_zoom(s->camera->sensor, frame_zoom, frame_front_raw_zoom,
+		    frame_front_zbase);
+		const float frame_exif_zoom = cam_exif_effective_zoom(s->camera->sensor, frame_zoom,
+		    frame_front_raw_zoom, frame_front_zbase);
 		/* Phase M3 + Multi-Cam Align: Spectrally-aligned seamless zoom handoff (0.5x UW <-> 1x Main <-> 2x ISZ) */
 		float zoom_ev_mult = 1.0f;
 		bool zoom_isz_want = false;
@@ -6623,8 +6728,8 @@ worker(void *context)
 		    af.state == AF_FINE || af.state == AF_SETTLE;
 		int af_status = f->focus == REDWOOD_CAMERA_NO_FOCUS ? -1 : (af_searching ? 2 : 4);
 		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
-		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, frame_zoom, cur_hw_isz_2x, pts_ticks,
-		    af_status, af_locked, af_stable, af.at, focus_cmdid, frame_ois_stat, frame_ois_settled);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, frame_zoom, frame_exif_zoom, cur_hw_isz_2x,
+		    pts_ticks, af_status, af_locked, af_stable, af.at, focus_cmdid, frame_ois_stat, frame_ois_settled);
 
 		if (metadata != NULL) {
 			pthread_mutex_lock(&s->metadata_lock);
@@ -6840,7 +6945,7 @@ worker(void *context)
 			}
 			if (still) {
 				struct still_job *j = still_prepare(s, out, &isp, f, (uint32_t)bytes, metadata,
-				    frame_zoom, cur_hw_isz_2x);
+				    frame_zoom, frame_front_raw_zoom, frame_front_zbase, cur_hw_isz_2x);
 				if (j != NULL) {
 					j->hw_isz_2x = cur_hw_isz_2x;
 					uint32_t rbytes = f->stride * f->height;
@@ -6902,7 +7007,8 @@ worker(void *context)
 				vs->area = (ow > 0 && oh > 0) ? ((uint64_t)ow * (uint64_t)oh) : 0ULL;
 				vs->pool = (CVPixelBufferPoolRef)CFRetain(pool);
 				vs->handler = (void *)CFRetain(out->handler);
-				vs->env = make_shot_env(s, &isp, f, frame_zoom, cur_hw_isz_2x);
+				vs->env = make_shot_env(s, &isp, f, frame_zoom, frame_front_raw_zoom, frame_front_zbase,
+				    cur_hw_isz_2x);
 				vs->want_zsl = s->still_zsl_wanted;
 				vs->want_pano = s->pano_active;
 				vs->last_lux = s->last_lux;

@@ -7702,6 +7702,7 @@ static bool nx_live_ois_sysctl_pending;
 static struct redwood_camera_capture nx_live_cap;
 static struct redwood_camera_frame nx_live_hdr;
 static struct redwood_camera_eeprom nx_live_eeprom;
+static struct redwood_camera_eeprom_lsc nx_live_eeprom_lsc;
 static struct redwood_camera_eeprom nx_live_eeprom_by_sensor[4];
 static bool nx_live_eeprom_probed_sensor[4];
 static uint8_t nx_live_eep_tmp[1024];
@@ -8227,6 +8228,67 @@ nx_eep_csum_match(const uint8_t *data, uint32_t len, uint8_t expected)
 	return ((sum & 0xffu) == expected) || (((sum % 255u) + 1u) == expected);
 }
 
+/* REDWOOD_CAM_W22_EEP_LSC_BEGIN */
+/*
+ * OV50E40 factory 17x13 LSC EEPROM map (binary-verified from com.zte.eeprom.ov50e40_aston.so .data 0xc070
+ * + libeepromutil.so sub_module_checksum_eeprom + camx_full.log L5367):
+ *   0x0024       : valid flag (0x01)
+ *   0x0025..0x070C : 1768 B verbatim 17x13x4 u16 LSC mesh payload
+ *   0x070D       : 8-bit checksum (sum(0x0025..0x070C) & 0xFF)
+ * Strictly pure integer (FP_ARITH=0, 0 ___udivti3); raw 1768 B passed through verbatim to userland OFEHWLLSC502.
+ */
+#define NX_OV50E40_EEPROM_LSC_FLAG      0x0024u
+#define NX_OV50E40_EEPROM_LSC_DATA      0x0025u
+#define NX_OV50E40_EEPROM_LSC_CSUM      0x070Du
+
+static void
+nx_eep_lsc_populate(struct redwood_camera_eeprom_lsc *out, uint32_t sensor_id,
+    uint8_t flag, const uint8_t *raw_1768, uint8_t csum_stored)
+{
+	if (out == NULL) {
+		return;
+	}
+	out->sensor_id   = sensor_id;
+	out->probed      = 1u;
+	out->valid       = 0u;
+	out->csum_ok     = 0u;
+	out->flag        = flag;
+	out->csum_stored = csum_stored;
+	out->csum_calc   = 0u;
+	out->pad0        = 0u;
+	out->reserved    = 0u;
+	if (raw_1768 == NULL) {
+		memset(out->raw, 0, sizeof(out->raw));
+		return;
+	}
+	if (raw_1768 != out->raw) {
+		memcpy(out->raw, raw_1768, REDWOOD_CAM_EEP_LSC_RAW_BYTES);
+	}
+	uint32_t sum = 0u;
+	bool all_zero = true;
+	bool all_ff = true;
+	for (uint32_t i = 0u; i < REDWOOD_CAM_EEP_LSC_RAW_BYTES; i++) {
+		uint8_t b = out->raw[i];
+		sum += b;
+		if (b != 0x00u) {
+			all_zero = false;
+		}
+		if (b != 0xffu) {
+			all_ff = false;
+		}
+	}
+	out->csum_calc = (uint8_t)(sum & 0xffu);
+	if (flag == 0x01u && !all_zero && !all_ff) {
+		out->valid = 1u;
+	}
+	if (out->valid != 0u &&
+	    ((out->csum_calc == csum_stored) ||
+	     ((uint8_t)((sum % 255u) + 1u) == csum_stored))) {
+		out->csum_ok = 1u;
+	}
+}
+/* REDWOOD_CAM_W22_EEP_LSC_END */
+
 static void
 nx_live_eeprom_probe_locked(void)
 {
@@ -8234,6 +8296,7 @@ nx_live_eeprom_probe_locked(void)
 		return;
 	}
 	memset(&nx_live_eeprom, 0, sizeof(nx_live_eeprom));
+	memset(&nx_live_eeprom_lsc, 0, sizeof(nx_live_eeprom_lsc));
 	memset(nx_live_ois_cal, 0, sizeof(nx_live_ois_cal));
 	nx_live_ois_cal_valid = false;
 
@@ -8313,6 +8376,19 @@ nx_live_eeprom_probe_locked(void)
 		}
 		/* Hyperfocal start: ~1/6 travel from infinity toward macro (e.g. 369/649 -> 415) */
 		nx_live_af_init = lo + (hi - lo) / 6u;
+	}
+
+	/* 1b) Factory 17x13 LSC (flag=0x0024 already in head[0x24], data=0x0025..0x070C 1768 B, csum=0x070D).
+	 * Read once inside the existing single power-up window (zero extra PMIC writes, zero FP). */
+	{
+		uint8_t lsc_flag = head[NX_OV50E40_EEPROM_LSC_FLAG];
+		uint8_t lsc_csum = 0u;
+		bool lsc_ok = s2_i2c_read_buf(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7,
+		    NX_OV50E40_EEPROM_LSC_DATA, nx_live_eeprom_lsc.raw, REDWOOD_CAM_EEP_LSC_RAW_BYTES) &&
+		    s2_i2c_read_buf(&nx_live_bus, NX_OV50E40_EEPROM_ADDR7,
+		        NX_OV50E40_EEPROM_LSC_CSUM, &lsc_csum, 1u);
+		nx_eep_lsc_populate(&nx_live_eeprom_lsc, 1u, lsc_flag,
+		    lsc_ok ? nx_live_eeprom_lsc.raw : NULL, lsc_csum);
 	}
 
 	/* 2) PDAF 2D GainMap (17x13 L+R @ 0x0715/0x08CF) + DCC (8x6 @ 0x0A8F) */
@@ -8400,7 +8476,8 @@ nx_live_eeprom_probe_locked(void)
 	nx_live_eeprom_probed_sensor[1] = true;
 
 	say("live: OV50E40 EEPROM (0x50) valid=%#x csum=%#x af=%u/%u(init=%u,raw=%04x/%04x/%04x) "
-	    "awb=%u/%u(g=%u/%u) gm=%ux%u dcc=%ux%u(q=%u,c=%d/%d) ois_cal=%u(%04x/%04x/%04x/%04x)\n",
+	    "awb=%u/%u(g=%u/%u) gm=%ux%u dcc=%ux%u(q=%u,c=%d/%d) ois_cal=%u(%04x/%04x/%04x/%04x) "
+	    "lsc=%u/%u(f=%#x,cs=%#x/%#x)\n",
 	    nx_live_eeprom.valid_mask, nx_live_eeprom.csum_mask,
 	    nx_live_af_inf, nx_live_af_macro, nx_live_af_init,
 	    nx_live_eeprom.af_raw[0], nx_live_eeprom.af_raw[1], nx_live_eeprom.af_raw[2],
@@ -8410,7 +8487,9 @@ nx_live_eeprom_probe_locked(void)
 	    nx_live_eeprom.pd_dcc_w, nx_live_eeprom.pd_dcc_h, nx_live_eeprom.pd_dcc_q,
 	    (int)nx_live_eeprom.pd_dcc[20], (int)nx_live_eeprom.pd_dcc[27],
 	    nx_live_ois_cal_valid ? 1u : 0u,
-	    nx_live_ois_cal[0], nx_live_ois_cal[1], nx_live_ois_cal[2], nx_live_ois_cal[3]);
+	    nx_live_ois_cal[0], nx_live_ois_cal[1], nx_live_ois_cal[2], nx_live_ois_cal[3],
+	    nx_live_eeprom_lsc.valid, nx_live_eeprom_lsc.csum_ok,
+	    nx_live_eeprom_lsc.flag, nx_live_eeprom_lsc.csum_stored, nx_live_eeprom_lsc.csum_calc);
 }
 
 /*
@@ -11102,6 +11181,26 @@ nx_live_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, 
 		}
 		lck_mtx_unlock(&nx_live_lock);
 		return 0;
+	case CAMIOC_G_EEPROM_LSC: {
+		struct redwood_camera_eeprom_lsc *req = (struct redwood_camera_eeprom_lsc *)data;
+		if (req == NULL) {
+			return EINVAL;
+		}
+		uint32_t req_sid = req->sensor_id;
+		if (req_sid > 3u) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&nx_live_lock);
+		if (req_sid == 0u || req_sid == 1u) {
+			memcpy(req, &nx_live_eeprom_lsc, sizeof(*req));
+			req->sensor_id = req_sid;
+		} else {
+			memset(req, 0, sizeof(*req));
+			req->sensor_id = req_sid;
+		}
+		lck_mtx_unlock(&nx_live_lock);
+		return 0;
+	}
 	case CAMIOC_G_PD_FRAME: {
 		struct redwood_camera_pd_frame *req = (struct redwood_camera_pd_frame *)data;
 		if (req == NULL) {
