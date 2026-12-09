@@ -1178,7 +1178,12 @@ def patch_icloud_tier1_daemon_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, 
     }
 
 
-def patch_xpc_sink_plist(raw_bytes: bytes, *, sink_statuskit: bool = True) -> tuple[bytes, dict[str, Any]]:
+def patch_xpc_sink_plist(
+    raw_bytes: bytes,
+    *,
+    sink_statuskit: bool = True,
+    unsink_active: set[str] | frozenset[str] | None = None,
+) -> tuple[bytes, dict[str, Any]]:
     """Patch com.redwood.xpc-sink.plist so disabled StatusKitAgent local XPC endpoints are safely held.
 
     When sink_statuskit=True (default with v56 StatusKitAgent disabled):
@@ -1217,10 +1222,15 @@ def patch_xpc_sink_plist(raw_bytes: bytes, *, sink_statuskit: bool = True) -> tu
 
     # StatusKit services must NEVER appear in ImmediateRejectServices (nor any .aps / -idswake in MachServices)
     sk_set = set(STATUSKIT_SINK_MACH_SERVICES)
+    unsink_set = set(unsink_active) if unsink_active else set()
+    for svc in unsink_set:
+        ms.pop(svc, None)
     new_imm: list[str] = []
     for svc in imm:
         if svc in sk_set:
             removed_sk_imm.append(svc)
+        elif svc in unsink_set:
+            continue
         else:
             new_imm.append(svc)
 
@@ -2133,9 +2143,21 @@ def apply_to_launch_daemons_dir(
                 sk_agent_disabled = plistlib.loads(sk_plist_path.read_bytes()).get("Disabled") is True
             except Exception:
                 sk_agent_disabled = False
+        unsink_active: set[str] = set()
+        cloudd_plist_path = ld_dir / "com.apple.cloudd.plist"
+        if cloudd_plist_path.is_file():
+            try:
+                cd_doc = plistlib.loads(cloudd_plist_path.read_bytes())
+                if isinstance(cd_doc, dict) and cd_doc.get("Disabled") is not True:
+                    cd_ms = cd_doc.get("MachServices")
+                    if isinstance(cd_ms, dict):
+                        unsink_active.update(cd_ms.keys())
+            except Exception:
+                pass
         new_sink, sink_rep = patch_xpc_sink_plist(
             xpc_sink_path.read_bytes(),
             sink_statuskit=sk_agent_disabled,
+            unsink_active=unsink_active,
         )
         if not dry_run:
             xpc_sink_path.write_bytes(new_sink)
