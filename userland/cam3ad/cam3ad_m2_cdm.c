@@ -3920,27 +3920,33 @@ cam3ad_m4_build_live_scene(const cam3ad_m4_shot_params_t *params,
 		out_scene->prev_lux_index = lux;
 	}
 
-	/* Without live hardware IFE LTMDC spatial stats (pLTMStats == NULL), OFEHWLSWTMC +
-	 * IPE680 LTM203 execute in freerun global-boost mode: apply a smooth soft-knee above
-	 * 1.85f (0.50x slope, ceiling 2.40f) for raw live-3A ADRC (and hard-cap caller-supplied
-	 * params->drc_gain <= 2.40f without double-compressing), while strictly clamping
-	 * ofe_drc_gain_dark <= 1.45f (Stock Android camx_r1 1.20..1.49) to block black washout. */
+	/* Wave 38: Live paired verification (Wave 37 IMG_0364 Y_mean=81.3 at drc=1.65 vs Stock
+	 * IMG_20261209_160629 Y_mean=101.1 when AEC requested ADRC=3.00) showed the 1.65f cap
+	 * under-exposed midtones by ~0.35 EV while dark<=5 was already tight (1.30% vs 1.23%).
+	 * Raise the soft-knee ceiling gently to 2.00f (0.40x slope above 1.35f) while keeping
+	 * ofe_drc_gain_dark <= 1.20f so midtones match Stock brightness without lifting blacks. */
 	float drc = 1.25f;
 	if (params != NULL && m4_finite_in(params->drc_gain, 1.0f, 8.0f)) {
-		drc = (params->drc_gain > 2.40f) ? 2.40f : params->drc_gain;
+		drc = params->drc_gain;
+		if (drc > 1.35f) {
+			drc = 1.35f + 0.40f * (drc - 1.35f);
+			if (drc > 2.00f) {
+				drc = 2.00f;
+			}
+		}
 	} else if (has_3a && m4_finite_in(live_3a->adrc_gain, 1.0f, 8.0f)) {
 		drc = live_3a->adrc_gain;
-		if (drc > 1.85f) {
-			drc = 1.85f + 0.50f * (drc - 1.85f);
-			if (drc > 2.40f) {
-				drc = 2.40f;
+		if (drc > 1.35f) {
+			drc = 1.35f + 0.40f * (drc - 1.35f);
+			if (drc > 2.00f) {
+				drc = 2.00f;
 			}
 		}
 	}
 	out_scene->drc_gain = drc;
 	out_scene->drc_gain_dark = 1.0f;
 	if (has_3a && m4_finite_in(live_3a->dark_boost, 1.0f, 4.0f)) {
-		out_scene->ofe_drc_gain_dark = (live_3a->dark_boost > 1.45f) ? 1.45f : live_3a->dark_boost;
+		out_scene->ofe_drc_gain_dark = (live_3a->dark_boost > 1.20f) ? 1.20f : live_3a->dark_boost;
 	} else {
 		out_scene->ofe_drc_gain_dark = 1.0f;
 	}

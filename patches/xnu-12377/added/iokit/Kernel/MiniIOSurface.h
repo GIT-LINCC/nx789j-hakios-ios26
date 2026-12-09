@@ -134,6 +134,7 @@ public:
 	struct minisurf_result          info;           /* addresses not filled in */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
+	uint32_t                        valuesSerializedSize; /* cached serialized byte count of non-bulk `values` */
 	uint32_t                        useCount[2];
 	uint32_t                        purgeable;
 	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */
@@ -147,6 +148,7 @@ public:
 	init(void) APPLE_KEXT_OVERRIDE
 	{
 		splashSlot = -1;
+		valuesSerializedSize = 0;
 		return OSObject::init();
 	}
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
@@ -168,6 +170,7 @@ public:
 		return kpixels + info.offset;
 	}
 	void updateValuesState(void);
+	void syncBulkValuesSize(void);
 };
 
 /*

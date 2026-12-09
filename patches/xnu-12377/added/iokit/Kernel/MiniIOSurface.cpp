@@ -573,6 +573,54 @@ MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t * freed, uint64_t
 	gSurfaceMaking = gSurfaceFreeing = 0;
 }
 
+/* ---- Pure v58-w35 IOSurface bulk-attachment valuesSize sync helpers (host-testable, FP_ARITH=0) ---- */
+/*
+ * iOS 26 (23G90) IOSurface.framework stores standard colorimetry keys (ColorPrimaries,
+ * TransferFunction such as ITU_R_2100_HLG, YCbCrMatrix, etc.) strictly in sh->attachments[0x84]
+ * via selector 27 (kSurfaceMethodSetBulkAttachments) without populating non-bulk `values`.
+ * However, _IOSurfaceClientCopyAllValues() short-circuits to NULL whenever sh->valuesSize == 0,
+ * causing QuartzCore CA::HDRProcessorInternal::tonemap_surface_internal() to dereference NULL in
+ * CFDictionaryGetValue() (SIGSEGV far=0x0 in backboardd). Keep sh->valuesSize non-zero whenever
+ * any bulk attachment byte is set (without bumping valuesSeed on bulk-only updates), and serialize
+ * the empty non-bulk dictionary on CopyAllValues so IOSurface.framework merges all bulk keys and
+ * caches valuesSeed without repeated syscalls.
+ */
+#define MINISURF_BULK_ONLY_VALUES_SIZE  64u
+
+static inline bool
+minisurf_has_bulk_attachments(const uint8_t * attachments, size_t len)
+{
+	if (attachments == NULL) {
+		return false;
+	}
+	for (size_t i = 0; i < len; i++) {
+		if (attachments[i] != 0u) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline uint32_t
+minisurf_effective_values_size(uint32_t non_bulk_size, const uint8_t * attachments, size_t len)
+{
+	if (non_bulk_size != 0u) {
+		return non_bulk_size;
+	}
+	return minisurf_has_bulk_attachments(attachments, len) ? MINISURF_BULK_ONLY_VALUES_SIZE : 0u;
+}
+
+static inline bool
+minisurf_should_serialize_copy_all(bool has_key, uint32_t non_bulk_count,
+    const uint8_t * attachments, size_t len)
+{
+	if (has_key || non_bulk_count != 0u) {
+		return true;
+	}
+	return minisurf_has_bulk_attachments(attachments, len);
+}
+/* ---- End pure v58-w35 IOSurface bulk-attachment valuesSize sync helpers ---------------------------- */
+
 /* The values changed: a new seed, and how much room a client needs to fetch them. */
 void
 MiniIOSurface::updateValuesState(void)
@@ -589,8 +637,19 @@ MiniIOSurface::updateValuesState(void)
 			s->release();
 		}
 	}
+	valuesSerializedSize = size;
 	sh->valuesSeed = (sh->valuesSeed + 2) | 1;
-	sh->valuesSize = size;
+	sh->valuesSize = minisurf_effective_values_size(size, sh->attachments, sizeof(sh->attachments));
+}
+
+/* Bulk attachments changed: keep sh->valuesSize accurate in O(1) without bumping valuesSeed. */
+void
+MiniIOSurface::syncBulkValuesSize(void)
+{
+	struct minisurf_shared * sh = shared();
+
+	sh->valuesSize = minisurf_effective_values_size(valuesSerializedSize,
+	    sh->attachments, sizeof(sh->attachments));
 }
 
 static uint32_t
@@ -1093,6 +1152,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		if (blen > 0 && blen <= sizeof(sh->attachments)) {
 			memcpy(sh->attachments, ba->getBytesNoCopy(), blen);
 		}
+		s->syncBulkValuesSize();
 	}
 
 	IOLockLock(gSurfaceLock);
@@ -2349,7 +2409,9 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 		reply_hdr = (uint32_t) hdr;
 		header[1] = ref->surface->shared()->valuesSeed;
 		ret = kIOReturnSuccess;
-		if (value != NULL && (key[0] != 0 || ref->surface->values->getCount() != 0)) {
+		if (value != NULL && minisurf_should_serialize_copy_all(key[0] != 0,
+		    ref->surface->values->getCount(),
+		    ref->surface->shared()->attachments, sizeof(ref->surface->shared()->attachments))) {
 			s = OSSerialize::binaryWithCapacity(4096);
 			if (s == NULL || !value->serialize(s)) {
 				ret = kIOReturnNoMemory;
@@ -2435,6 +2497,7 @@ IOSurfaceRootUserClient::methodSetBulkAttachments(const uint8_t * in, size_t inS
 				    kBulkAttachmentFields[i].to - kBulkAttachmentFields[i].from);
 			}
 		}
+		ref->surface->syncBulkValuesSize();
 		ret = kIOReturnSuccess;
 	}
 	IOLockUnlock(gSurfaceLock);
@@ -2582,6 +2645,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		if (ref != NULL) {
 			/* iOS 26 _IOSurfaceClientGetYCbCrMatrix reads byte shared+0x6e == attachments[0x3a]. */
 			ref->surface->shared()->attachments[0x3a] = (uint8_t) args->scalarInput[1];
+			ref->surface->syncBulkValuesSize();
 		}
 		IOLockUnlock(gSurfaceLock);
 		return ref ? kIOReturnSuccess : kIOReturnNotFound;
@@ -3202,6 +3266,7 @@ IOSurfaceRootUserClient::trapRemoveBulkAttachments(void * p1, void * p2, void * 
 				}
 			}
 		}
+		ref->surface->syncBulkValuesSize();
 	}
 	IOLockUnlock(gSurfaceLock);
 	return ref ? kIOReturnSuccess : kIOReturnNotFound;

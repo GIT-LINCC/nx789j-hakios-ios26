@@ -1414,6 +1414,21 @@ test_spg4_stock_swreg_integration_and_fallback(void)
 	/* True aligned frame (+12,-8 with 0.875x brightness scaling) MUST PASS cleanly */
 	assert(spg4_verify_ds4_warp_residual(anc_ds4, f0_ds4, ds4_w, ds4_h, rw, rh, f0_hw, 14.4f, &g_err, &w_err));
 	assert(g_err < 1.5f && w_err < 2.2f);
+	/* Wave 40: True aligned frame with ISO-600 sensor shot noise (+-8 counts) MUST PASS (err < 0.8 px) */
+	uint8_t *noisy_f0 = (uint8_t *)malloc(ds4_w * ds4_h);
+	assert(noisy_f0 != NULL);
+	uint32_t rng = 0x13572468u;
+	for (size_t i = 0; i < (size_t)ds4_w * ds4_h; i++) {
+		rng = rng * 1664525u + 1013904223u;
+		int n = (int)((rng >> 24) & 15u) - 7;
+		int v = (int)f0_ds4[i] + n;
+		if (v < 0) v = 0;
+		if (v > 255) v = 255;
+		noisy_f0[i] = (uint8_t)v;
+	}
+	assert(spg4_verify_ds4_warp_residual(anc_ds4, noisy_f0, ds4_w, ds4_h, rw, rh, f0_hw, 14.4f, &g_err, &w_err));
+	assert(g_err < 0.8f && w_err < 1.5f);
+	free(noisy_f0);
 	/* Wrong identity H on (+12,-8) shifted frame MUST REJECT */
 	assert(!spg4_verify_ds4_warp_residual(anc_ds4, f0_ds4, ds4_w, ds4_h, rw, rh, id_hw, 14.4f, &g_err, &w_err));
 	/* Single-quadrant +8px 3D parallax ghost frame MUST REJECT (catches IMG_0226!) */

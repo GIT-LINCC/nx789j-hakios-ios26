@@ -91,9 +91,15 @@ def gate1_static_hygiene() -> None:
     assert "isp_spectra_isz2x_enabled()" in stream_inc, "Missing isp_spectra_isz2x_enabled in stream_desired_hw_mode"
     assert "cam3ad_lsc_crop_center_50_q10(" in stream_inc, "Missing FE LSC center-50% crop"
     assert "cam3ad_lsc_crop_center_50_rgb_f32(" in stream_inc, "Missing viewfinder/ISP LSC center-50% crop"
-    assert "isp_spectra_plan_m3_still_route_ex(" in stream_inc, "Missing M3 route _ex wiring"
+    assert (
+        "isp_spectra_plan_m3_still_route_ex(" in stream_inc
+        or "isp_spectra_plan_m3_still_route_v2(" in stream_inc
+    ), "Missing M3 route _ex/_v2 wiring"
     assert "isp_spectra_should_prefer_m4_still_ex(" in stream_inc, "Missing M4 prefer _ex wiring"
-    assert "isp_spectra_render_still_m3_mf_nv12_ex(" in stream_inc, "Missing M3+M4 render _ex wiring"
+    assert (
+        "isp_spectra_render_still_m3_mf_nv12_ex(" in stream_inc
+        or "isp_spectra_render_still_m3_mf_nv12_v2(" in stream_inc
+    ), "Missing M3+M4 render _ex/_v2 wiring"
     assert "isp_spectra_render_still_nv12_ex(" in stream_inc, "Missing 1F M4 render _ex wiring"
 
     ipc_h = (ROOT / "userland/cam3ad/cam3ad_ipc.h").read_text("utf-8")
@@ -114,11 +120,11 @@ def gate1_static_hygiene() -> None:
     )
 
     spec_c = (ROOT / "userland/camera_isp_spectra.c").read_text("utf-8")
-    assert "float clamp_drc = sp_clamp_freerun_adrc(raw_drc);" in spec_c, (
-        "Missing aligned sp_clamp_freerun_adrc in isp_spectra_plan_m3_still_route_ex"
+    assert spec_c.count("float eff_iso = 100.0f * sensor_gain * dig;") >= 2, (
+        "Missing Wave 36 true Sensor ISO routing in isp_spectra_plan_m3_still_route_v2 & should_prefer_m4_still_ex"
     )
-    assert "want_drc = sp_clamp_freerun_adrc(want_drc);" in spec_c, (
-        "Missing aligned sp_clamp_freerun_adrc in isp_spectra_should_prefer_m4_still_ex"
+    assert "REDWOOD_M4_1F_TO_HW_MFSR_ISO" in spec_c, (
+        "Missing Wave 36 1x Wide 1F-M4 -> Titan 980 HW 5F-MFSR handoff in isp_spectra_should_prefer_m4_still_ex"
     )
 
     print(f"  [PASS] Gate 1: {len(touched)}/13 files pure LF (CR=0), 0 forbidden tokens, all v58 hooks verified")
@@ -516,8 +522,9 @@ static void test_camera_id_30_routing_m3_and_ipc(void) {
     sp_m3_decide_still_route(&in, &dec);
     assert(dec.mode == SP_M3_STILL_MFNR_M4 && dec.target_normal == 5u && dec.target_short == 0u);
 
-    /* 2x ISZ backlit high-contrast (ADRC 1.60, ISO 200) -> triggers 4N+2S DeghostHDR */
-    in.eff_iso = 200.0f; in.adrc_gain = 1.60f; in.hw_isz_2x = true;
+    /* 2x ISZ backlit high-contrast (ADRC 1.60, ISO 200 + dual-end preview) -> triggers 4N+2S DeghostHDR */
+    in.eff_iso = 200.0f; in.adrc_gain = 1.60f; in.hw_isz_2x = true; in.lux_index = 260.0f;
+    in.preview_luma.valid = true; in.preview_luma.dark_pct = 12.0f; in.preview_luma.bright_pct_245 = 1.2f;
     sp_m3_decide_still_route(&in, &dec);
     assert(dec.mode == SP_M3_STILL_HDR_DGHDR_M4 && dec.target_normal == 4u && dec.target_short == 2u);
 

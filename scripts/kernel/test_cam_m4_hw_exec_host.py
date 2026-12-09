@@ -1316,26 +1316,26 @@ test_m4_phase2_live_3a_and_nv12_crop(void)
 	assert(sc.exp_time_ns == 50000000ULL && fabsf(sc.gain - 16.0f) < 0.001f);
 	assert(fabsf(sc.sensitivity - 800000000.0f) < 1000.0f);
 	assert(fabsf(sc.lux_index - 340.0f) < 0.01f && fabsf(sc.prev_lux_index - 335.0f) < 0.01f);
-	assert(fabsf(sc.drc_gain - 1.85f) < 0.01f && fabsf(sc.ofe_drc_gain_dark - 1.42f) < 0.01f);
+	assert(fabsf(sc.drc_gain - 1.50f) < 0.01f && fabsf(sc.ofe_drc_gain_dark - 1.25f) < 0.01f);
 	assert(fabsf(sc.drc_gain_dark - 1.0f) < 0.001f);
 	assert(fabsf(sc.cct - 2700.0f) < 0.5f);
 	assert(fabsf(sc.awb_gain_r - 0.92f) < 0.001f && fabsf(sc.awb_gain_b - 2.75f) < 0.001f);
 	assert(sc.flash_on && fabsf(sc.led_sensitivity - 2.25f) < 0.001f && sc.led_idx == 1u);
 
-	/* Freerun LTM203/SWTMC soft-knee ADRC & black-level safety cap:
-	 * runaway raw ADRC=3.0 / dark_boost=3.0 MUST soft-knee to 2.40f / clamp to 1.45f,
-	 * while caller-shaped params.drc_gain=2.40f MUST pass through without double-compression! */
+	/* Wave 36 Freerun LTM203/SWTMC soft-knee ADRC & black-level safety cap:
+	 * runaway raw ADRC=3.0 / dark_boost=3.0 MUST soft-knee to 1.65f / clamp to 1.25f,
+	 * while caller-shaped params.drc_gain=1.65f passes through and >1.65f caps at 1.65f! */
 	l3a.adrc_gain = 3.00f;
 	l3a.dark_boost = 3.00f;
 	cam3ad_m4_build_live_scene(&sp, &l3a, &sc);
-	assert(sc.drc_gain <= 2.4001f && sc.drc_gain >= 2.39f);
-	assert(sc.ofe_drc_gain_dark <= 1.4501f && sc.ofe_drc_gain_dark >= 1.44f);
-	sp.drc_gain = 2.40f;
+	assert(sc.drc_gain <= 1.6501f && sc.drc_gain >= 1.64f);
+	assert(sc.ofe_drc_gain_dark <= 1.2501f && sc.ofe_drc_gain_dark >= 1.24f);
+	sp.drc_gain = 1.65f;
 	cam3ad_m4_build_live_scene(&sp, &l3a, &sc);
-	assert(fabsf(sc.drc_gain - 2.40f) < 0.005f);
+	assert(fabsf(sc.drc_gain - 1.65f) < 0.005f);
 	sp.drc_gain = 3.00f;
 	cam3ad_m4_build_live_scene(&sp, &l3a, &sc);
-	assert(sc.drc_gain <= 2.4001f && sc.drc_gain >= 2.39f);
+	assert(sc.drc_gain <= 1.6501f && sc.drc_gain >= 1.64f);
 	sp.drc_gain = 0.0f;
 
 	/* Cold / NaN safety: must never propagate NaN/0 into Stock HWL structs */

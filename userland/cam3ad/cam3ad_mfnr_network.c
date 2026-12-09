@@ -847,7 +847,7 @@ cam3ad_mfnr_run_stage3_raw_hdr(cam3ad_mfnr_ctx_t *ctx,
 	if (ctx == NULL || !ctx->initialized || raw_frames == NULL || out_raw == NULL) {
 		return -1;
 	}
-	if (validate_frame_desc(desc, 2, CAM3AD_MFNR_MAX_FRAMES) != 0) {
+	if (validate_frame_desc(desc, 1, CAM3AD_MFNR_MAX_FRAMES) != 0) {
 		ctx->last_run_rc = -2;
 		return -2;
 	}
@@ -903,7 +903,7 @@ cam3ad_mfnr_run_stage3_deghost_hdr(cam3ad_mfnr_ctx_t *ctx,
 	if (ctx == NULL || !ctx->initialized || raw_frames == NULL || out_raw == NULL) {
 		return -1;
 	}
-	if (validate_frame_desc(desc, 2, CAM3AD_MFNR_MAX_FRAMES) != 0) {
+	if (validate_frame_desc(desc, 1, CAM3AD_MFNR_MAX_FRAMES) != 0) {
 		ctx->last_run_rc = -2;
 		return -2;
 	}
@@ -964,6 +964,23 @@ cam3ad_mfnr_run_stage3_single_hdr(cam3ad_mfnr_ctx_t *ctx,
 	if (validate_hdr_desc(hdr_desc, false) != 0) {
 		ctx->last_run_rc = -3;
 		return -3;
+	}
+	/* Wave 37 binary-verified ABI fix:
+	 * Stock libmfnr_network.so::network_denoising_in_hdr_raw (@0x25b72c) is an INTERNAL float32
+	 * stage taking (float *in_hdr_48MiB, res, hdr, float *out_hdr_48MiB) — calling it with 24 MiB
+	 * uint16_t RAW buffers overflows out_raw by 24 MiB -> guaranteed SIGSEGV @ postprocess_hdr+0x3c0
+	 * (0x271974). Meanwhile mfnr_network_denoising_hdr_in_raw_10 / deghost_hdr_10 NATIVELY support
+	 * num_frames == 1 via AlignMergeAlgorithm::single_frame_process (@0x25adf0) + hdr_merge +
+	 * tone_map_raw -> 10-bit uint16_t output! Always route real-ELF 1N HDR through them. */
+	if (!ctx->using_mock || ctx->ops.mfnr_network_denoise_hdr_in_raw_10 != NULL ||
+	    ctx->ops.mfnr_network_denoise_hdr_in_raw != NULL) {
+		uint16_t *single[1] = { in_raw };
+		if (hdr_desc->low_raw2 != NULL &&
+		    (ctx->ops.mfnr_network_denoise_deghost_hdr_10 != NULL ||
+		     ctx->ops.mfnr_network_denoise_deghost_hdr != NULL)) {
+			return cam3ad_mfnr_run_stage3_deghost_hdr(ctx, desc, hdr_desc, single, out_raw);
+		}
+		return cam3ad_mfnr_run_stage3_raw_hdr(ctx, desc, hdr_desc, single, out_raw);
 	}
 	if (ctx->ops.network_denoise_in_hdr_raw == NULL || ctx->ops.release_hdr_res == NULL) {
 		ctx->last_run_rc = -4;

@@ -50,7 +50,10 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/proc_internal.h>
 #include <sys/redwood_input.h>
+#include <sys/signal.h>
+#include <sys/signalvar.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
@@ -362,10 +365,244 @@ now_text(char *text, size_t size, uint64_t now)
 	    (unsigned)(seconds / 3600 % 24), (unsigned)(seconds / 60 % 60), (unsigned)(seconds % 60), (unsigned)(micro / 1000));
 }
 
+/* ---- Pure v58-w35 dark power-wake-stall self-heal watchdog (host-testable, FP_ARITH=0) ------- */
+/*
+ * Defense-in-depth recovery when SpringBoard's UIKit UpdateScheduler wedges after a backboardd
+ * respawn and auto-sleep leaves the OLED dark while physical power presses go completely ignored:
+ *   - Tracks ONLY physical power presses whose press-down began while the OLED was already OFF
+ *     (never triggers on lock presses or bright-screen use, and inhibited during shutdown).
+ *   - A healthy SpringBoard lights the OLED within <250 ms, immediately clearing all counters.
+ *   - If 3 distinct dark power presses within 30 s all fail to wake the panel (each unacked for
+ *     >= 500 ms before the next press, or >= 1500 ms after release), SIGKILL SpringBoard (1st
+ *     recovery) or backboardd + SpringBoard (2nd+ consecutive stall without any panel-on) so
+ *     launchd respawns a clean UI session and wakes the screen without requiring a full reboot.
+ *   - Enforces a 30 s anti-loop cooldown between recoveries.
+ */
+#define REDWOOD_DARK_WD_PRESS_MIN_NS      (20ULL * 1000000ULL)
+#define REDWOOD_DARK_WD_PRESS_MAX_NS    (4500ULL * 1000000ULL)
+#define REDWOOD_DARK_WD_NEXT_UNACK_NS    (500ULL * 1000000ULL)
+#define REDWOOD_DARK_WD_TICK_UNACK_NS   (1500ULL * 1000000ULL)
+#define REDWOOD_DARK_WD_WINDOW_NS      (30000ULL * 1000000ULL)
+#define REDWOOD_DARK_WD_COOLDOWN_NS    (30000ULL * 1000000ULL)
+#define REDWOOD_DARK_WD_THRESHOLD          3u
+
+enum redwood_dark_wd_action {
+	REDWOOD_DARK_WD_NONE = 0,
+	REDWOOD_DARK_WD_RESPRING_SB = 1,
+	REDWOOD_DARK_WD_RESPRING_BB_AND_SB = 2,
+};
+
+struct redwood_dark_wd_state {
+	bool     press_started_dark;
+	bool     pending_unack;
+	uint64_t pending_release_ns;
+	uint64_t window_start_ns;
+	uint64_t last_recovery_ns;
+	uint32_t unhandled_count;
+	uint32_t consecutive_recoveries;
+	uint32_t total_recoveries;
+};
+
+static inline void
+redwood_dark_wd_reset_awake(struct redwood_dark_wd_state *st)
+{
+	st->press_started_dark = false;
+	st->pending_unack = false;
+	st->pending_release_ns = 0ULL;
+	st->window_start_ns = 0ULL;
+	st->unhandled_count = 0u;
+	st->consecutive_recoveries = 0u;
+}
+
+static inline void
+redwood_dark_wd_count_unack(struct redwood_dark_wd_state *st, uint64_t now_ns)
+{
+	if (st->unhandled_count == 0u ||
+	    now_ns < st->window_start_ns ||
+	    (now_ns - st->window_start_ns) > REDWOOD_DARK_WD_WINDOW_NS) {
+		st->window_start_ns = now_ns;
+		st->unhandled_count = 1u;
+	} else if (st->unhandled_count < 255u) {
+		st->unhandled_count++;
+	}
+	st->pending_unack = false;
+	st->pending_release_ns = 0ULL;
+}
+
+static inline enum redwood_dark_wd_action
+redwood_dark_wd_maybe_trigger(struct redwood_dark_wd_state *st, uint64_t now_ns)
+{
+	if (st->unhandled_count < REDWOOD_DARK_WD_THRESHOLD) {
+		return REDWOOD_DARK_WD_NONE;
+	}
+	if (st->last_recovery_ns != 0ULL &&
+	    now_ns >= st->last_recovery_ns &&
+	    (now_ns - st->last_recovery_ns) < REDWOOD_DARK_WD_COOLDOWN_NS) {
+		/* Still inside anti-loop cooldown: hold threshold until cooldown expires. */
+		return REDWOOD_DARK_WD_NONE;
+	}
+	st->unhandled_count = 0u;
+	st->window_start_ns = 0ULL;
+	st->pending_unack = false;
+	st->pending_release_ns = 0ULL;
+	st->press_started_dark = false;
+	st->last_recovery_ns = now_ns;
+	st->consecutive_recoveries++;
+	st->total_recoveries++;
+	return (st->consecutive_recoveries >= 2u)
+	    ? REDWOOD_DARK_WD_RESPRING_BB_AND_SB
+	    : REDWOOD_DARK_WD_RESPRING_SB;
+}
+
+static inline enum redwood_dark_wd_action
+redwood_dark_wd_on_power_down(struct redwood_dark_wd_state *st, bool panel_off,
+    bool shutting_down, uint64_t now_ns)
+{
+	if (!panel_off) {
+		redwood_dark_wd_reset_awake(st);
+		return REDWOOD_DARK_WD_NONE;
+	}
+	if (shutting_down) {
+		st->press_started_dark = false;
+		st->pending_unack = false;
+		st->unhandled_count = 0u;
+		return REDWOOD_DARK_WD_NONE;
+	}
+	if (st->pending_unack && now_ns >= st->pending_release_ns &&
+	    (now_ns - st->pending_release_ns) >= REDWOOD_DARK_WD_NEXT_UNACK_NS) {
+		redwood_dark_wd_count_unack(st, now_ns);
+	}
+	st->press_started_dark = true;
+	return redwood_dark_wd_maybe_trigger(st, now_ns);
+}
+
+static inline void
+redwood_dark_wd_on_power_up(struct redwood_dark_wd_state *st, bool panel_off,
+    bool shutting_down, uint64_t held_ns, uint64_t now_ns)
+{
+	bool started_dark = st->press_started_dark;
+
+	st->press_started_dark = false;
+	if (!panel_off) {
+		redwood_dark_wd_reset_awake(st);
+		return;
+	}
+	if (shutting_down || !started_dark) {
+		return;
+	}
+	if (held_ns >= REDWOOD_DARK_WD_PRESS_MIN_NS && held_ns <= REDWOOD_DARK_WD_PRESS_MAX_NS) {
+		st->pending_unack = true;
+		st->pending_release_ns = now_ns;
+	}
+}
+
+static inline enum redwood_dark_wd_action
+redwood_dark_wd_tick(struct redwood_dark_wd_state *st, bool panel_off,
+    bool shutting_down, uint64_t now_ns)
+{
+	if (!panel_off) {
+		redwood_dark_wd_reset_awake(st);
+		return REDWOOD_DARK_WD_NONE;
+	}
+	if (shutting_down) {
+		st->press_started_dark = false;
+		st->pending_unack = false;
+		st->unhandled_count = 0u;
+		return REDWOOD_DARK_WD_NONE;
+	}
+	if (st->pending_unack && now_ns >= st->pending_release_ns &&
+	    (now_ns - st->pending_release_ns) >= REDWOOD_DARK_WD_TICK_UNACK_NS) {
+		redwood_dark_wd_count_unack(st, now_ns);
+	}
+	return redwood_dark_wd_maybe_trigger(st, now_ns);
+}
+/* ---- End pure v58-w35 dark power-wake-stall self-heal watchdog ------------------------------- */
+
+static struct redwood_dark_wd_state dark_wd;
+
+struct dark_wd_targets {
+	int sb_pid;
+	int bb_pid;
+	bool want_bb;
+};
+
+static int
+dark_wd_find_one(proc_t p, void *arg)
+{
+	struct dark_wd_targets *t = (struct dark_wd_targets *)arg;
+	const char *name = proc_best_name(p);
+
+	if (name == NULL) {
+		return PROC_RETURNED;
+	}
+	if (t->sb_pid == 0 && strcmp(name, "SpringBoard") == 0) {
+		t->sb_pid = proc_pid(p);
+	} else if (t->want_bb && t->bb_pid == 0 && strcmp(name, "backboardd") == 0) {
+		t->bb_pid = proc_pid(p);
+	}
+	return PROC_RETURNED;
+}
+
+static void
+dark_wd_execute_recovery(enum redwood_dark_wd_action act)
+{
+	struct dark_wd_targets t = { .sb_pid = 0, .bb_pid = 0, .want_bb = (act == REDWOOD_DARK_WD_RESPRING_BB_AND_SB) };
+
+	if (act == REDWOOD_DARK_WD_NONE) {
+		return;
+	}
+	proc_iterate(PROC_ALLPROCLIST, dark_wd_find_one, &t, NULL, NULL);
+	printf("buttons: dark wake stall detected (%u unhandled dark power presses, consec=%u total=%u) -> %s (sb=%d bb=%d)\n",
+	    REDWOOD_DARK_WD_THRESHOLD, dark_wd.consecutive_recoveries, dark_wd.total_recoveries,
+	    t.want_bb ? "respringing backboardd+SpringBoard" : "respringing SpringBoard",
+	    t.sb_pid, t.bb_pid);
+	if (t.want_bb && t.bb_pid > 1) {
+		proc_t bp = proc_find(t.bb_pid);
+		if (bp != PROC_NULL) {
+			psignal(bp, SIGKILL);
+			proc_rele(bp);
+		}
+	}
+	if (t.sb_pid > 1) {
+		proc_t sp = proc_find(t.sb_pid);
+		if (sp != PROC_NULL) {
+			psignal(sp, SIGKILL);
+			proc_rele(sp);
+		}
+	}
+}
+
+static int
+sysctl_nx789j_dark_wake_wd(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char buf[160];
+	int len = snprintf(buf, sizeof(buf), "unhandled=%u pend=%u consec=%u recoveries=%u",
+	    __atomic_load_n(&dark_wd.unhandled_count, __ATOMIC_RELAXED),
+	    __atomic_load_n(&dark_wd.pending_unack, __ATOMIC_RELAXED) ? 1u : 0u,
+	    __atomic_load_n(&dark_wd.consecutive_recoveries, __ATOMIC_RELAXED),
+	    __atomic_load_n(&dark_wd.total_recoveries, __ATOMIC_RELAXED));
+
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_dark_wake_wd,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_dark_wake_wd, "A",
+    "NX789J dark power-wake-stall self-heal watchdog state");
+
 static void
 button_look(struct button *b, bool pressed)
 {
-	uint64_t now = mach_absolute_time(), held;
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+	extern bool hakios_dada_panel_is_shutting_down(void) __attribute__((weak));
+	uint64_t now = mach_absolute_time(), now_ns = 0, held = 0;
 	bool steady = pressed == b->last;
 	char when[64];
 
@@ -385,6 +622,7 @@ button_look(struct button *b, bool pressed)
 	}
 	b->down = pressed;
 	now_text(when, sizeof(when), now);
+	absolutetime_to_nanoseconds(now, &now_ns);
 	if (pressed) {
 		b->since = now;
 		b->presses++;
@@ -394,6 +632,20 @@ button_look(struct button *b, bool pressed)
 		printf("buttons: %s released at %s, after %llu ms\n", b->name, when, held / NSEC_PER_MSEC);
 	}
 	redwood_touch_post(pressed ? REDWOOD_BUTTON_DOWN : REDWOOD_BUTTON_UP, b->record, 0, 0);
+	if (b == &power) {
+		bool panel_off = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+		bool shutting_down = hakios_dada_panel_is_shutting_down != NULL && hakios_dada_panel_is_shutting_down();
+
+		if (pressed) {
+			enum redwood_dark_wd_action act = redwood_dark_wd_on_power_down(&dark_wd,
+			    panel_off, shutting_down, now_ns);
+			if (act != REDWOOD_DARK_WD_NONE) {
+				dark_wd_execute_recovery(act);
+			}
+		} else {
+			redwood_dark_wd_on_power_up(&dark_wd, panel_off, shutting_down, held, now_ns);
+		}
+	}
 }
 
 /* One look at both peripherals. */
@@ -1036,6 +1288,19 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	for (unsigned tick = 1;; tick++) {
 		buttons_poll();
 		rm_slider_poll();
+		{
+			extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+			extern bool hakios_dada_panel_is_shutting_down(void) __attribute__((weak));
+			uint64_t wd_now_ns = 0;
+			bool wd_dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+			bool wd_shut = hakios_dada_panel_is_shutting_down != NULL && hakios_dada_panel_is_shutting_down();
+
+			absolutetime_to_nanoseconds(mach_absolute_time(), &wd_now_ns);
+			enum redwood_dark_wd_action wd_act = redwood_dark_wd_tick(&dark_wd, wd_dark, wd_shut, wd_now_ns);
+			if (wd_act != REDWOOD_DARK_WD_NONE) {
+				dark_wd_execute_recovery(wd_act);
+			}
+		}
 		/* once early on as well: a short run is to say what the reads cost too */
 		if (tick % MINUTE_TICKS == 0 || tick == 10 * 1000 / POLL_MS) {
 			say_summary();

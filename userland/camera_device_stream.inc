@@ -2525,6 +2525,9 @@ struct still_m3_mf_desc {
 	uint32_t                  num_normal;
 	uint32_t                  num_short;
 	float                     hdr_gain;
+	float                     preview_brightness;
+	float                     lux_index;
+	float                     cct;
 	bool                      is_night;
 	bool                      hw_isz_2x;
 	const sp_m3_frame_meta_t *metas;
@@ -2575,8 +2578,15 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 	 * until Stock libdehaze_nvx.so finishes, then converts NV12 sRGB -> Display P3 cleanly. */
 	struct isp render_isp = *isp;
 	isp_set_output_gamut(&render_isp, (f->sensor == 2u) ? ISP_GAMUT_SRGB : target_gamut);
+	uint32_t eco_fll = (f->frame_lines > 0u) ? f->frame_lines : f->frame_lines_min;
+	uint64_t eco_frame_ns = (eco_fll > 0u && f->line_ns > 0u)
+	    ? ((uint64_t)eco_fll * (uint64_t)f->line_ns) : 33333333ULL;
+	/* Wave 37 thermal governor: standard <=1440p 30fps viewfinder uses 4 workers on USER_INITIATED
+	 * (staying on E-cores instead of waking all 8 cores + 4.3 GHz Prime cores 90x/sec -> 324% CPU / 75C).
+	 * Keep 8 workers + USER_INTERACTIVE for 4K video (>1920w) and >=55fps HFR/Slo-Mo (<25ms period). */
+	bool preview_eco = (!still && width <= 1920u && height <= 1440u && eco_frame_ns >= 25000000ULL);
 	struct render_job job = {
-		&render_isp, f, raw, pb, pf, width, height, 8, still && pf != PF_BGRA, hdr_mode, NULL, 0, NULL, 0
+		&render_isp, f, raw, pb, pf, width, height, preview_eco ? 4u : 8u, still && pf != PF_BGRA, hdr_mode, NULL, 0, NULL, 0
 	};
 	bool governed = still && !rigging_switch_on("REDWOOD_STILL_SWARM", "/private/var/tmp/redwood_still_swarm");
 	uint64_t began;
@@ -2705,9 +2715,10 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 			if (m3_desc != NULL && m3_desc->mode != SP_M3_STILL_NONE &&
 			    burst_raws != NULL && m3_desc->num_normal >= 1u &&
 			    burst_count == m3_desc->num_normal + m3_desc->num_short) {
-				used_mfnr = isp_spectra_render_still_m3_mf_nv12_ex(isp, f, burst_raws,
+				used_mfnr = isp_spectra_render_still_m3_mf_nv12_v2(isp, f, burst_raws,
 				    m3_desc->num_normal, m3_desc->num_short, m3_desc->metas,
 				    m3_desc->hdr_gain, m3_desc->is_night, still_isz_2x,
+				    m3_desc->preview_brightness, m3_desc->lux_index, m3_desc->cct,
 				    yp, ys, cp, cs, width, height, video_range, &gpu_ms);
 				used_spectra = used_mfnr;
 				if (!used_spectra && !still_isz_2x && m3_desc->num_short > 0u) {
@@ -2737,9 +2748,9 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		}
 	}
 	if (!used_spectra && !used_gpu) {
-		dispatch_apply_f(job.pieces,
-		    dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0),
-		    &job, render_piece);
+		dispatch_qos_class_t rqos = governed ? QOS_CLASS_UTILITY
+		    : (preview_eco ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE);
+		dispatch_apply_f(job.pieces, dispatch_get_global_queue(rqos, 0), &job, render_piece);
 	}
 	if (udc_stageb_raw != NULL) {
 		free(udc_stageb_raw);
@@ -2754,10 +2765,12 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
 		size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
+		uint32_t nr_pieces = preview_eco ? 4u : 8u;
 		struct preview_nr_job nr_sp = {
-			&out->tnr, isp, f, yp, ys, cp, cs, width, height, 8u, video_range
+			&out->tnr, isp, f, yp, ys, cp, cs, width, height, nr_pieces, video_range
 		};
-		dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+		dispatch_queue_t q = dispatch_get_global_queue(
+		    preview_eco ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE, 0);
 		if (out->tnr.tnr_enabled) {
 			uint8_t *in_y = out->tnr.cur_y != NULL ? out->tnr.cur_y : yp;
 			size_t in_ys = out->tnr.cur_y != NULL ? (size_t)width : ys;
@@ -2765,7 +2778,7 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 			size_t in_uvs = out->tnr.cur_uv != NULL ? (size_t)width : cs;
 			isp_tnr_estimate_motion(&out->tnr, isp, f, in_y, in_ys);
 			struct preview_nr_job nr_tnr = {
-				&out->tnr, isp, f, in_y, in_ys, in_uv, in_uvs, width, height, 8u, video_range
+				&out->tnr, isp, f, in_y, in_ys, in_uv, in_uvs, width, height, nr_pieces, video_range
 			};
 			dispatch_apply_f(nr_tnr.pieces, q, &nr_tnr, preview_tnr_piece);
 			isp_tnr_commit(&out->tnr, isp, f);
@@ -2779,7 +2792,13 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		bool skip_hfr_spatial = (cur_fll > 0u && f->line_ns > 0u &&
 		    (uint64_t)cur_fll * (uint64_t)f->line_ns <= 18500000ULL &&
 		    out->tnr.tnr_enabled && out->tnr.prev_y != NULL && out->tnr.prev_uv != NULL);
-		if (skip_hfr_spatial) {
+		/* Wave 38 Thermal/Power Optimization: in 30fps preview_eco at daylight/indoor gain (<=6x, ISO<=600),
+		 * motion-adaptive 3D TNR already smooths preview noise in 0.4ms; skip redundant 4-core full-frame
+		 * spatial bilateral pass (-2.3ms * 4 cores) and engage spatial NR automatically above 6x (dim/night). */
+		bool skip_eco_spatial = (preview_eco &&
+		    out->tnr.tnr_enabled && out->tnr.prev_y != NULL && out->tnr.prev_uv != NULL &&
+		    f->gain_unity > 0u && f->gain <= f->gain_unity * 6u);
+		if (skip_hfr_spatial || skip_eco_spatial) {
 			dispatch_apply_f(nr_sp.pieces, q, &nr_sp, preview_tnr_copy_piece);
 		} else {
 			dispatch_apply_f(nr_sp.pieces, q, &nr_sp, preview_spatial_piece);
@@ -2905,7 +2924,8 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		say("%s: %ux%u %c%c%c%c made of every pixel in %.0f ms (%s, gamut=%s); Y %.0f Cb %.0f Cr %.0f; exposure %u lines gain %.2fx, AE's tone curve %.2f",
 		    out->name, width, height, pf >> 24, pf >> 16 & 255, pf >> 8 & 255, pf & 255,
 		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6,
-		    used_mfnr ? "Spectra Titan 980 5F-MFNR HW ISP" :
+		    used_mfnr ? ((m3_desc != NULL && m3_desc->num_short > 0u)
+		        ? "Spectra Titan 980 DeghostHDR HW ISP" : "Spectra Titan 980 5F-MFNR HW ISP") :
 		    (used_spectra ? "Spectra Titan 980 1F HW ISP" :
 		    (used_gpu ? "Adreno830 GPU Vulkan" : (governed ? "CPU QOS_CLASS_UTILITY" : "CPU QOS_CLASS_USER_INTERACTIVE"))),
 		    target_gamut == ISP_GAMUT_DISPLAY_P3 ? "P3_D65" :
@@ -3329,6 +3349,9 @@ struct still_job {
 	uint32_t        burst_short_count;
 	uint32_t        burst_short_base_off; /* frame-slot offset in burst_buf for short[0] */
 	float           burst_hdr_gain;
+	float           burst_preview_brightness;
+	float           burst_lux;
+	float           burst_cct;
 	bool            burst_night_mode;
 	bool            hw_isz_2x;       /* v58: OV50E40 Mode 0 2x ISZ center crop active on this shot */
 	sp_m3_frame_meta_t burst_metas[SPG4_MAX_RAW_FRAMES];
@@ -3433,12 +3456,15 @@ still_run(void *context)
 				    j->burst_buf + (size_t)(j->burst_short_base_off + si) * j->burst_raw_bytes;
 			}
 			bcnt = j->burst_normal_count + j->burst_short_count;
-			m3_desc.mode       = j->m3_mf_mode;
-			m3_desc.num_normal = j->burst_normal_count;
-			m3_desc.num_short  = j->burst_short_count;
-			m3_desc.hdr_gain   = j->burst_hdr_gain;
-			m3_desc.is_night   = j->burst_night_mode;
-			m3_desc.metas      = j->burst_metas;
+			m3_desc.mode               = j->m3_mf_mode;
+			m3_desc.num_normal         = j->burst_normal_count;
+			m3_desc.num_short          = j->burst_short_count;
+			m3_desc.hdr_gain           = j->burst_hdr_gain;
+			m3_desc.preview_brightness = j->burst_preview_brightness;
+			m3_desc.lux_index          = j->burst_lux;
+			m3_desc.cct                = j->burst_cct;
+			m3_desc.is_night           = j->burst_night_mode;
+			m3_desc.metas              = j->burst_metas;
 		} else if (j->burst_count >= 5u && j->burst_count <= SPG4_MAX_RAW_FRAMES &&
 		    j->burst_buf != NULL && j->burst_raw_bytes > 0u) {
 			for (uint32_t bi = 1u; bi < j->burst_count; bi++) {
@@ -5659,6 +5685,9 @@ worker(void *context)
 	sp_m3_hdr_bracket_state_t hdr_brk;
 	memset(&hdr_brk, 0, sizeof(hdr_brk));
 	float last_bhist_clip_pct = 0.0f;
+	sp_m3_preview_luma_t last_preview_luma;
+	memset(&last_preview_luma, 0, sizeof(last_preview_luma));
+	uint32_t last_preview_luma_sensor = 0u;
 	struct cam3ad_sensor_guard cam3ad_guard;
 	cam3ad_guard_init(&cam3ad_guard);
 	bool live_photo_on = rigging_switch_on("REDWOOD_LIVE_PHOTO", "/private/var/tmp/redwood_live_photo");
@@ -6288,6 +6317,22 @@ worker(void *context)
 							ae_pend = true;
 						}
 					}
+					/* Wave 38 Thermal/Power Optimization: once 3A has converged in steady 30fps preview
+					 * (frame > 24, not flashing, not waiting on exposure readback), decimate full-12MP
+					 * RAW10 BG+BHIST extraction + cam3ad 3A IPC to 15 Hz (even frames, matching Stock
+					 * Android 10-15 Hz 3A cadence), halving single-thread stats CPU while keeping
+					 * instant cold-start convergence & full 30 Hz response on exposure changes. */
+					bool skip_steady_3a = (s->frames > 24u && (s->frames & 1u) != 0u &&
+					    !flash_busy && !still_busy_snap && !ae_pend &&
+					    last_aec_log.aec_valid && isp.awb_frames >= 8u);
+					if (skip_steady_3a) {
+						if (skip_legacy_measure) {
+							fill_isp_stats_from_bg(bg_grid, &st);
+						}
+						used_stock_awb = true;
+						used_stock_aec = true;
+						used_stock_ccm = true;
+					} else {
 					stream_update_fe_lsc(&isp, f->sensor, lux, cct, cur_hw_isz_2x, isp_lsc_isz_applied,
 					    &fe_lsc_probed_static, &fe_lsc_isz_state, &fe_lsc_src,
 					    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
@@ -6407,6 +6452,7 @@ worker(void *context)
 							used_stock_aec = true;
 							used_stock_ccm = true;
 						}
+					}
 					}
 				}
 			}
@@ -6896,10 +6942,13 @@ worker(void *context)
 		}
 		sp_m3_route_decision_t m3_dec;
 		memset(&m3_dec, 0, sizeof(m3_dec));
+		const sp_m3_preview_luma_t *cur_prev_luma =
+		    (last_preview_luma.valid && last_preview_luma_sensor == f->sensor) ? &last_preview_luma : NULL;
 		if (!in_mfnr_burst && s->stills_wanted > 0 && !hold_still) {
-			isp_spectra_plan_m3_still_route_ex(&isp, f, last_bhist_clip_pct,
+			isp_spectra_plan_m3_still_route_v2(&isp, f, last_bhist_clip_pct,
 			    s->still_night_wanted, s->flash_lit || isp.flash_on,
-			    s->still_redeye_wanted, cur_hw_isz_2x, &m3_dec);
+			    s->still_redeye_wanted, cur_hw_isz_2x,
+			    s->last_lux, cur_prev_luma, &m3_dec);
 		}
 		bool want_m3_burst = (m3_dec.mode != SP_M3_STILL_NONE);
 		bool prefer_m4_still = !want_m3_burst && (s->stills_wanted > 0 && !hold_still) &&
@@ -6960,6 +7009,9 @@ worker(void *context)
 						j->m3_mf_mode = want_m3_burst ? m3_dec.mode : SP_M3_STILL_NONE;
 						j->burst_night_mode = s->still_night_wanted;
 						j->burst_hdr_gain = want_m3_burst ? m3_dec.target_hdr_ratio : 1.0f;
+						j->burst_preview_brightness = (cur_prev_luma != NULL) ? cur_prev_luma->mean_y : 0.0f;
+						j->burst_lux = s->last_lux;
+						j->burst_cct = s->last_cct;
 						j->burst_short_base_off = (m3_dec.mode == SP_M3_STILL_HDR_DGHDR_M4 && m3_dec.target_normal > 0u)
 						    ? (m3_dec.target_normal - 1u) : 0u;
 						{
@@ -7073,6 +7125,15 @@ worker(void *context)
 			last_primary_w = primary_ref.width;
 			last_primary_h = primary_ref.height;
 			last_primary_pf = primary_ref.pf;
+			if ((primary_ref.pf == PF_420F || primary_ref.pf == PF_420V) &&
+			    CVPixelBufferLockBaseAddress(primary_ref.pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+				const uint8_t *pyp = CVPixelBufferGetBaseAddressOfPlane(primary_ref.pb, 0);
+				size_t pys = CVPixelBufferGetBytesPerRowOfPlane(primary_ref.pb, 0);
+				sp_m3_measure_preview_luma_nv12(pyp, pys, primary_ref.width, primary_ref.height,
+				    primary_ref.video_range, &last_preview_luma);
+				last_preview_luma_sensor = f->sensor;
+				CVPixelBufferUnlockBaseAddress(primary_ref.pb, kCVPixelBufferLock_ReadOnly);
+			}
 			CVPixelBufferRelease(primary_ref.pb);
 		}
 		if (video_rec_snap || color_space_snap >= 2 || profile.fps_milli >= 55000u) {
@@ -7126,10 +7187,13 @@ worker(void *context)
 				if (sp_m3_hdr_bracket_begin(&hdr_brk, m3_dec.target_normal, m3_dec.target_short,
 				    f->exposure_lines, f->gain, f->frame_lines, f->gain_unity, f->line_ns,
 				    isp.digital, m3_dec.target_hdr_ratio)) {
-					say("still M3+M4 DeghostHDR bracket started: s%u %uN+%uS (seq=%llu exp=%u gain=%#x -> short=%u/%#x adrc=%.2f clip=%.1f%%)",
+					say("still M3+M4 DeghostHDR bracket started: s%u %uN+%uS (seq=%llu exp=%u gain=%#x -> short=%u/%#x adrc=%.2f clip=%.1f%% pb=%.1f dk=%.1f%% br=%.2f%%)",
 					    f->sensor, m3_dec.target_normal, m3_dec.target_short, (unsigned long long)f->sequence,
 					    hdr_brk.base_lines, hdr_brk.base_gain, hdr_brk.short_lines, hdr_brk.short_gain,
-					    isp.drc, last_bhist_clip_pct);
+					    isp.drc, last_bhist_clip_pct,
+					    (cur_prev_luma != NULL) ? cur_prev_luma->mean_y : 0.0f,
+					    (cur_prev_luma != NULL) ? cur_prev_luma->dark_pct : 0.0f,
+					    (cur_prev_luma != NULL) ? cur_prev_luma->bright_pct_245 : 0.0f);
 				} else {
 					burst_m3_mode = SP_M3_STILL_MFNR_M4;
 					burst_target = m3_dec.target_normal;
@@ -7142,8 +7206,9 @@ worker(void *context)
 					    f->sensor, burst_target, (unsigned long long)f->sequence);
 				}
 			} else if (burst_m3_mode == SP_M3_STILL_MFNR_M4) {
-				say("still M3+M4 MFNR burst started: s%u frame 1/%u (seq=%llu, night=%u, adrc=%.2f, 3A/AF locked)",
-				    f->sensor, burst_target, (unsigned long long)f->sequence, s->still_night_wanted ? 1u : 0u, isp.drc);
+				say("still M3+M4 MFNR burst started: s%u frame 1/%u (seq=%llu, night=%u, adrc=%.2f, pb=%.1f, 3A/AF locked)",
+				    f->sensor, burst_target, (unsigned long long)f->sequence, s->still_night_wanted ? 1u : 0u,
+				    isp.drc, (cur_prev_luma != NULL) ? cur_prev_luma->mean_y : 0.0f);
 			} else {
 				say("still MFNR burst started: s%u frame 1/%u (seq=%llu, 3A/AF locked)",
 				    f->sensor, burst_target, (unsigned long long)f->sequence);

@@ -1597,7 +1597,13 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 			resp->digital_gain = dg;
 			resp->lux_index = st->last_lux;
 			resp->avg_luma = isfinite(avg_luma) ? avg_luma : 0.0f;
-			resp->iso = iso;
+			/* Wave 36: st->aec_out1+0x14 is Long-ADRC ISO (out_gain * adrc * 100, e.g. 800 at 2.1x);
+			 * report actual Sensor ISO (100 * out_gain * dg) matching Stock Android EXIF & Auto-Flash! */
+			long s_iso_l = lroundf(100.0f * out_gain * dg);
+			if (s_iso_l < 50L) s_iso_l = 50L;
+			if (s_iso_l > 102400L) s_iso_l = 102400L;
+			(void)iso;
+			resp->iso = (uint32_t)s_iso_l;
 			resp->aec_settled = (st->aec_settled_cnt >= 1u) ? 1u : 0u;
 
 			if (max_aec_iters > 1u) {
@@ -2231,7 +2237,19 @@ release_m4_shm(cam3ad_state_t *st)
 		st->m4_shm = NULL;
 	}
 	if (st->m4_shm_fd >= 0) {
-		(void)ftruncate(st->m4_shm_fd, 0);
+		/* Wave 38: Only ftruncate(0) if no client holds an active POSIX read lock (F_RDLCK),
+		 * preventing concurrent SIGBUS when cameracaptured begins memcpy() right at the 10s idle tick. */
+		struct flock fl;
+		memset(&fl, 0, sizeof(fl));
+		fl.l_type = F_WRLCK;
+		fl.l_whence = SEEK_SET;
+		fl.l_start = 0;
+		fl.l_len = 0;
+		if (fcntl(st->m4_shm_fd, F_SETLK, &fl) == 0) {
+			(void)ftruncate(st->m4_shm_fd, 0);
+			fl.l_type = F_UNLCK;
+			(void)fcntl(st->m4_shm_fd, F_SETLK, &fl);
+		}
 		close(st->m4_shm_fd);
 		st->m4_shm_fd = -1;
 	}
@@ -2841,6 +2859,70 @@ m3_m4_cb_release_m3_session(void *u)
 	}
 }
 
+static bool
+m3_m4_cb_get_hdr_calib(void *u,
+    const cam3ad_m3_mf_req_t *orig_req,
+    float out_ccm[9], bool *out_has_ccm,
+    float *out_lsc_rgba, uint32_t lsc_cap_floats,
+    int32_t *out_lsc_w, int32_t *out_lsc_h)
+{
+	cam3ad_state_t *st = (cam3ad_state_t *)u;
+	if (out_has_ccm != NULL) *out_has_ccm = false;
+	if (out_lsc_w != NULL) *out_lsc_w = 0;
+	if (out_lsc_h != NULL) *out_lsc_h = 0;
+	if (st == NULL || orig_req == NULL) return false;
+
+	const uint32_t sid = cam3ad_mfnr_camera_id_to_sensor_id(orig_req->camera_id);
+	const bool is_isz_2x = (sid == 1u) &&
+	    (orig_req->camera_id == 30u || (orig_req->flags & CAM3AD_M3_MF_F_ISZ_2X) != 0u);
+	bool any = false;
+
+	/* 1. Live 2D (Lux x CCT x Flash) Stock cc14_ipe_v2 3x3 CCM */
+	if (out_ccm != NULL && sid <= 3u) {
+		const float lux = (isfinite(orig_req->lux_index) && orig_req->lux_index > 0.0f)
+		    ? orig_req->lux_index : (st->last_lux > 0.0f ? st->last_lux : 220.0f);
+		const float cct = (isfinite(orig_req->cct) && orig_req->cct >= 1500.0f && orig_req->cct <= 15000.0f)
+		    ? orig_req->cct : ((st->last_cct >= 1500.0f && st->last_cct <= 15000.0f) ? st->last_cct : 5200.0f);
+		const bool flash_on = (orig_req->flags & CAM3AD_M3_MF_F_FLASH_ON) != 0u;
+		float cand[9];
+		bool ccm_ok = false;
+		if (sid == 1u && st->hwliq.ready &&
+		    cam3ad_hwliq_eval_cc141_fast(&st->hwliq, lux, cct, flash_on, cand)) {
+			ccm_ok = true;
+		} else {
+			if (sid != 1u) (void)cam3ad_ensure_sensor_tuning(st, sid);
+			const cam3ad_cc14_table_t *cc14 = &st->sensor_tuning[sid].cc14;
+			if (cc14->loaded && cam3ad_cc14_eval(cc14, lux, cct, flash_on, cand)) {
+				ccm_ok = true;
+			}
+		}
+		if (ccm_ok) {
+			bool all_fin = true;
+			for (int i = 0; i < 9; i++) {
+				if (!isfinite(cand[i])) { all_fin = false; break; }
+			}
+			if (all_fin) {
+				memcpy(out_ccm, cand, sizeof(cand));
+				if (out_has_ccm != NULL) *out_has_ccm = true;
+				any = true;
+			}
+		}
+	}
+
+	/* 2. Factory 17x13 EEPROM LSC converted to Stock [13][17][4] multiplicative gain (>=1.0f) */
+	if (out_lsc_rgba != NULL && lsc_cap_floats >= CAM3AD_M3_HDR_LSC_FLOATS && sid == 1u) {
+		const cam3ad_ofe_eeprom_lsc_t *eep_lsc = cam3ad_ensure_ov50e40_eeprom_lsc(st, sid);
+		if (eep_lsc != NULL && eep_lsc->valid != 0u) {
+			if (cam3ad_m3_convert_eeprom_lsc_to_gain_rgba(
+			    eep_lsc->r, eep_lsc->gr, eep_lsc->gb, eep_lsc->b,
+			    is_isz_2x, out_lsc_rgba, lsc_cap_floats, out_lsc_w, out_lsc_h)) {
+				any = true;
+			}
+		}
+	}
+	return any;
+}
+
 static int
 m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
     const cam3ad_m3_m4_handoff_t *hoff, const uint8_t *fused_raw10, uint32_t fused_raw10_bytes,
@@ -3126,6 +3208,7 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	 * never subtract its size from exec_base_mb, or N=8 under-predicts (339MB vs 379,686KB actual)! */
 	ops.resident_mf_shm_mb = 0u;
 	ops.mfnr_mode = (uint32_t)cam3ad_m3_resolve_mfnr_mode((uint32_t)CAM3AD_M3_MFNR_MODE_AUTO);
+	ops.get_hdr_calib = m3_m4_cb_get_hdr_calib;
 
 	/* When !skip_m4, pass NULL out_dst so m3_m4_cb_render_still maps st->m4_shm lazily AFTER M3
 	 * frees all RAW16 frames (zero dangling pointer after park_m4_warm & saves 20 MiB at M3 peak). */
@@ -3174,7 +3257,7 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	    "cam3ad: M3_MF_STILL sid=%u cam_id=%u route=%u N=%u+%u status=%d stock_so=%u ocl=%u "
 	    "mfnr_init_rc=%d stock_so_init_rc=%d flags=%#x ocl_disp=%u m3=%.1fms(u=%.1f/a=%.1f/p=%.1f) "
 	    "m4=%.1fms tot=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB svm_peak=%uKB rss=%uKB pred=%uMB "
-	    "init=%.1fms rel=%.1fms svm_hits=%llu svm_miss=%llu svm_ev=%llu xnn=%llu/%llu mfnr_mode=%s\n",
+	    "init=%.1fms rel=%.1fms svm_hits=%llu svm_miss=%llu svm_ev=%llu xnn=%llu/%llu mfnr_mode=%s pb=%.1f adrc=%.2f post_drc=%.2f\n",
 	    req_sid, req->camera_id, resp->route_used, resp->normal_used, resp->short_used, resp->status,
 	    used_stock_so, used_ocl_fb, eff_stock_init_rc, eff_stock_init_rc, resp->resp_flags, resp->ocl_dispatches,
 	    (double)(resp->m3_unpack_us + resp->m3_algo_us + resp->m3_pack_us) / 1000.0,
@@ -3188,7 +3271,7 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	    (unsigned long long)ocl_post.svm_cache_evictions,
 	    (unsigned long long)ocl_post.tflite_xnnpack_delegates_applied,
 	    (unsigned long long)ocl_post.tflite_xnnpack_fallbacks,
-	    mfnr_mode_str);
+	    mfnr_mode_str, req->preview_brightness, req->adrc_gain, resp->post_m3_drc_gain);
 	if ((req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u && used_stock_so == 0u &&
 	    resp->route_used != (uint32_t)CAM3AD_M3_ROUTE_BYPASS_1F) {
 		fprintf(stderr,
@@ -5175,6 +5258,7 @@ main(int argc, char **argv)
 				    ? ((double)(now_us - st->m4_last_activity_us) * 1e-6) : 0.0;
 				uint32_t served = 0u, hw_bufs = 0u;
 				cam3ad_m4_teardown_all(st, &served, &hw_bufs);
+				cam3ad_m3_trim_heap();
 				fprintf(stderr,
 				    "cam3ad: M4 idle auto-shutdown after %.1fs (shots=%u live_hw_bufs=%u rss=%uKB)\n",
 				    idle_s, served, hw_bufs, cam3ad_m4_get_rss_kb());

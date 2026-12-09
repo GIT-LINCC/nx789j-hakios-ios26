@@ -274,6 +274,121 @@ m3_svm_free(m3_ocl_runner_t *r, void *ptr)
 	r->svm_free(r->context, ptr);
 }
 
+static float
+m3_bilerp_17x13(const float *grid, float u, float v)
+{
+	const float uc = m3_clamp_f(u, 0.0f, (float)(CAM3AD_M3_HDR_LSC_W - 1u));
+	const float vc = m3_clamp_f(v, 0.0f, (float)(CAM3AD_M3_HDR_LSC_H - 1u));
+	const uint32_t x0 = (uint32_t)uc;
+	const uint32_t y0 = (uint32_t)vc;
+	const uint32_t x1 = (x0 + 1u < CAM3AD_M3_HDR_LSC_W) ? (x0 + 1u) : x0;
+	const uint32_t y1 = (y0 + 1u < CAM3AD_M3_HDR_LSC_H) ? (y0 + 1u) : y0;
+	const float fx = uc - (float)x0;
+	const float fy = vc - (float)y0;
+	const float g00 = grid[y0 * CAM3AD_M3_HDR_LSC_W + x0];
+	const float g01 = grid[y0 * CAM3AD_M3_HDR_LSC_W + x1];
+	const float g10 = grid[y1 * CAM3AD_M3_HDR_LSC_W + x0];
+	const float g11 = grid[y1 * CAM3AD_M3_HDR_LSC_W + x1];
+	return (1.0f - fx) * (1.0f - fy) * g00 +
+	       fx          * (1.0f - fy) * g01 +
+	       (1.0f - fx) * fy          * g10 +
+	       fx          * fy          * g11;
+}
+
+bool
+cam3ad_m3_convert_eeprom_lsc_to_gain_rgba(
+    const float *r_in, const float *gr_in, const float *gb_in, const float *b_in,
+    bool is_isz_2x,
+    float *out_lsc_rgba, uint32_t out_cap_floats,
+    int32_t *out_lsc_w, int32_t *out_lsc_h)
+{
+	if (out_lsc_w != NULL) *out_lsc_w = 0;
+	if (out_lsc_h != NULL) *out_lsc_h = 0;
+	if (r_in == NULL || gr_in == NULL || gb_in == NULL || b_in == NULL ||
+	    out_lsc_rgba == NULL || out_cap_floats < CAM3AD_M3_HDR_LSC_FLOATS) {
+		return false;
+	}
+	const float *chs[4] = { r_in, gr_in, gb_in, b_in };
+	const uint32_t W = CAM3AD_M3_HDR_LSC_W;
+	const uint32_t H = CAM3AD_M3_HDR_LSC_H;
+	const uint32_t N = W * H;
+	const uint32_t ctr_idx = (H / 2u) * W + (W / 2u); /* 6*17 + 8 = 110 */
+	float full_gain[4][CAM3AD_M3_HDR_LSC_W * CAM3AD_M3_HDR_LSC_H];
+
+	for (uint32_t c = 0u; c < 4u; c++) {
+		const float *src = chs[c];
+		float ctr = src[ctr_idx];
+		if (!isfinite(ctr) || ctr <= 1e-3f) {
+			return false;
+		}
+		float c0 = src[0u];
+		float c1 = src[W - 1u];
+		float c2 = src[(H - 1u) * W];
+		float c3 = src[N - 1u];
+		if (!isfinite(c0) || !isfinite(c1) || !isfinite(c2) || !isfinite(c3)) {
+			return false;
+		}
+		const float corner_avg = 0.25f * (c0 + c1 + c2 + c3);
+		const bool is_shading = (corner_avg < ctr);
+		float ref = ctr;
+		if (is_shading) {
+			for (uint32_t i = 0u; i < N; i++) {
+				if (!isfinite(src[i]) || src[i] <= 1e-3f) return false;
+				if (src[i] > ref) ref = src[i];
+			}
+		} else {
+			for (uint32_t i = 0u; i < N; i++) {
+				if (!isfinite(src[i]) || src[i] <= 1e-3f) return false;
+				if (src[i] < ref) ref = src[i];
+			}
+		}
+		for (uint32_t i = 0u; i < N; i++) {
+			float g = is_shading ? (ref / src[i]) : (src[i] / ref);
+			full_gain[c][i] = m3_clamp_f(g, 1.0f, 8.0f);
+		}
+	}
+
+	if (!is_isz_2x) {
+		for (uint32_t y = 0u; y < H; y++) {
+			for (uint32_t x = 0u; x < W; x++) {
+				const uint32_t idx = y * W + x;
+				float *dst = out_lsc_rgba + (size_t)idx * 4u;
+				dst[0] = full_gain[0][idx];
+				dst[1] = full_gain[1][idx];
+				dst[2] = full_gain[2][idx];
+				dst[3] = full_gain[3][idx];
+			}
+		}
+	} else {
+		/* OV50E40 2x ISZ crops sensor center 50% ([25%..75%] in X & Y -> u in [4..12], v in [3..9]):
+		 * resample center 50% bilinearly and re-normalize minimum to 1.0f per channel. */
+		float min_c[4] = { 1e9f, 1e9f, 1e9f, 1e9f };
+		for (uint32_t y = 0u; y < H; y++) {
+			const float v = 3.0f + ((float)y * 6.0f) / (float)(H - 1u);
+			for (uint32_t x = 0u; x < W; x++) {
+				const float u = 4.0f + ((float)x * 8.0f) / (float)(W - 1u);
+				float *dst = out_lsc_rgba + (size_t)(y * W + x) * 4u;
+				for (uint32_t c = 0u; c < 4u; c++) {
+					float g = m3_bilerp_17x13(full_gain[c], u, v);
+					dst[c] = g;
+					if (g < min_c[c]) min_c[c] = g;
+				}
+			}
+		}
+		for (uint32_t i = 0u; i < N; i++) {
+			float *dst = out_lsc_rgba + (size_t)i * 4u;
+			for (uint32_t c = 0u; c < 4u; c++) {
+				float g = (min_c[c] > 1e-3f) ? (dst[c] / min_c[c]) : dst[c];
+				dst[c] = m3_clamp_f(g, 1.0f, 8.0f);
+			}
+		}
+	}
+
+	if (out_lsc_w != NULL) *out_lsc_w = (int32_t)W;
+	if (out_lsc_h != NULL) *out_lsc_h = (int32_t)H;
+	return true;
+}
+
 /* ---- 1. Stock-Aligned Route Selection ---- */
 cam3ad_m3_route_t
 cam3ad_m3_select_route(const cam3ad_m3_mf_req_t *req)
@@ -450,8 +565,16 @@ m3_estimate_ocl_only_mb(cam3ad_m3_route_t route, uint32_t n_norm, uint64_t npix)
 		double base = 48.0 + ((n_norm > 4u) ? (double)(n_norm - 4u) * 6.0 : 0.0);
 		return (uint32_t)ceil(base * scale);
 	}
-	case CAM3AD_M3_ROUTE_STAGE3_HDR:    return (uint32_t)ceil(86.0 * scale);
-	case CAM3AD_M3_ROUTE_STAGE3_DGHDR:  return (uint32_t)ceil(96.0 * scale);
+	case CAM3AD_M3_ROUTE_STAGE3_HDR:
+		/* Wave 39 silicon-verified svmAlloc peak of libmfnr_network.so::mfnr_network_denoising_hdr_in_raw_10:
+		 * Wave 37 measured exact 11-alloc peak = 138,163 KB (134.93 MiB: 2x48 MiB float SVM + 6 MiB
+		 * DenoisingResource + 26-28 MiB AlignMerge + 6 MiB tone_map_raw @ 0x266708). Wave 38's 128 MiB
+		 * estimate let ocl_cap_mb drop to ~130 MiB when post-M4 RSS was 140 MB, starving tone_map_raw's
+		 * 11th 6,144 KB svmAlloc -> NULL -> all-black Y=0! Reserve 140 MiB (N>=2) / 136 MiB (N=1) so
+		 * svmAlloc NEVER returns NULL and post-M4 RSS cleanly trims 2N+1S -> 1N+1S (< 368 MiB RSS). */
+		return (uint32_t)ceil(((n_norm >= 2u) ? 140.0 : 136.0) * scale);
+	case CAM3AD_M3_ROUTE_STAGE3_DGHDR:
+		return (uint32_t)ceil(((n_norm >= 2u) ? 144.0 : 138.0) * scale);
 	default:                            return 0u;
 	}
 }
@@ -481,6 +604,15 @@ m3_plan_route_peak_delta_mb(
 		uint32_t p2_delta = p2_raw_mb + stock_so_extra_mb;
 		if (route == CAM3AD_M3_ROUTE_STAGE1_AI_1F) {
 			p2_delta += ocl_mb;
+		} else if (route == CAM3AD_M3_ROUTE_STAGE3_HDR || route == CAM3AD_M3_ROUTE_STAGE3_DGHDR) {
+			/* Wave 38 silicon-verified RSS model: during Stage 3 HDR Phase 2 (113-node
+			 * XNNPACK inside network_denoising_in_hdr_raw), the float SVM buffers remain
+			 * live alongside XNNPACK activations (~+48 MiB incremental above OCL-only peak).
+			 * Keeps 92 MiB->2N+2S, 104 MiB->2N+1S, and 128..145 MiB->1N+1S cleanly < 368 MiB. */
+			double scale = (double)npix / (4096.0 * 3072.0);
+			if (scale < 0.0625) scale = 0.0625;
+			if (scale > 2.0) scale = 2.0;
+			p2_delta += (uint32_t)ceil(48.0 * scale);
 		}
 		const uint32_t max_delta = (p1_delta >= p2_delta) ? p1_delta : p2_delta;
 		*out_raw16_mb = raw16_mb;
@@ -617,10 +749,19 @@ cam3ad_m3_plan_jetsam_budget_v3(
 		    purge_shm_early, resident_mf_shm_mb, &exec_base_mb);
 	}
 
-	/* Layer 3 Guard: Dynamic burst-depth capping until predicted peak < safe_target_mb (< 368 MiB) */
-	while (route != CAM3AD_M3_ROUTE_BYPASS_1F && peak_mb > safe_strict_max) {
+	/* Layer 3 Guard: Dynamic burst-depth capping until predicted peak < safe_target_mb (< 368 MiB)
+	 * AND remaining OpenCL SVM headroom >= ocl_need_mb (Stock libmfnr_network.so never NULL-checks
+	 * svmAlloc(), so starving ocl_cap_mb below actual peak SVM causes SIGSEGV @ AlignMergeAlgorithm::doFirst!). */
+	uint32_t ocl_need_mb = (route != CAM3AD_M3_ROUTE_BYPASS_1F)
+	    ? m3_estimate_ocl_only_mb(route, n_norm, npix) : 0u;
+	while (route != CAM3AD_M3_ROUTE_BYPASS_1F &&
+	       (peak_mb > safe_strict_max || safe_strict_max < exec_base_mb + raw16_mb + ocl_need_mb)) {
 		capped = true;
-		if (route == CAM3AD_M3_ROUTE_STAGE3_DGHDR && n_short >= 2u) {
+		if (live_safe_cap && route == CAM3AD_M3_ROUTE_STAGE3_DGHDR && n_short >= 2u && n_norm > 2u) {
+			/* Wave 35/36: Under live_safe_cap (<= 350 MiB), trim 4N+2S -> 3N+2S -> 2N+2S BEFORE dropping
+			 * the 2nd short frame so true Stock 2-short DeghostHDR stays active whenever SVM budget permits. */
+			n_norm--;
+		} else if (route == CAM3AD_M3_ROUTE_STAGE3_DGHDR && n_short >= 2u) {
 			n_short = 1u;
 			route = CAM3AD_M3_ROUTE_STAGE3_HDR;
 		} else if (route == CAM3AD_M3_ROUTE_STAGE3_HDR && n_norm > 1u) {
@@ -645,6 +786,8 @@ cam3ad_m3_plan_jetsam_budget_v3(
 		purge_shm_early = (route != CAM3AD_M3_ROUTE_BYPASS_1F) && ((n_norm + n_short) >= 2u);
 		peak_mb = m3_plan_two_phase_peak_mb(base_mb, raw16_mb, delta_mb,
 		    purge_shm_early, resident_mf_shm_mb, &exec_base_mb);
+		ocl_need_mb = (route != CAM3AD_M3_ROUTE_BYPASS_1F)
+		    ? m3_estimate_ocl_only_mb(route, n_norm, npix) : 0u;
 	}
 
 	uint32_t ocl_cap_mb = 16u;
@@ -756,9 +899,11 @@ cam3ad_m3_compute_m4_handoff(
 	case CAM3AD_M3_ROUTE_STAGE3_DGHDR: {
 		const float div = (n >= 2u) ? fmaxf(1.0f, sqrtf((float)n) * 0.85f) : 1.25f;
 		out_handoff->eff_sensor_gain = fmaxf(1.0f, g_in / div);
-		/* Compress M4 LTM203 ADRC after Stage 3 RawHDR tone mapping to prevent double-LTM washout */
-		float drc_post = 1.0f + (drc_in - 1.0f) / fmaxf(hdr_in, 2.0f);
-		out_handoff->eff_drc_gain = m3_clamp_f(drc_post, 1.0f, 1.35f);
+		/* Wave 38: Stock libmfnr_network.so tone_map_raw() already applies full ADRC tone
+		 * mapping in RAW space; keep post-M3 M4 LTM203 ADRC minimal (<=1.15f) to prevent
+		 * double-LTM shadow washout and preserve deep Stock blacks. */
+		float drc_post = 1.0f + 0.15f * m3_clamp_f((drc_in - 1.0f) / fmaxf(hdr_in, 2.0f), 0.0f, 1.0f);
+		out_handoff->eff_drc_gain = m3_clamp_f(drc_post, 1.0f, 1.15f);
 		out_handoff->expected_snr_gain_db = (n >= 2u) ? (10.0f * log10f((float)n) * 0.85f) : 2.5f;
 		break;
 	}
@@ -5138,6 +5283,20 @@ cam3ad_m3_m4_execute_multiframe(
 					}
 				}
 				float stock_ccm[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+				float stock_lsc[CAM3AD_M3_HDR_LSC_FLOATS];
+				bool  has_live_ccm = false;
+				int32_t lsc_w = 0, lsc_h = 0;
+				if (ops != NULL && ops->get_hdr_calib != NULL) {
+					(void)ops->get_hdr_calib(ops->user_ctx, req,
+					    stock_ccm, &has_live_ccm,
+					    stock_lsc, CAM3AD_M3_HDR_LSC_FLOATS, &lsc_w, &lsc_h);
+				}
+				const bool has_live_lsc = (lsc_w >= 3 && lsc_h >= 3 &&
+				    (uint32_t)lsc_w * (uint32_t)lsc_h * 4u <= CAM3AD_M3_HDR_LSC_FLOATS);
+				const float anc_dg = (isfinite(req->slots[norm_idx[0]].digital_gain) &&
+				    req->slots[norm_idx[0]].digital_gain >= 1.0f)
+				    ? req->slots[norm_idx[0]].digital_gain : 1.0f;
+
 				cam3ad_mfnr_hdr_desc_t hdesc;
 				memset(&hdesc, 0, sizeof(hdesc));
 				hdesc.low_raw = primary_short;
@@ -5152,16 +5311,50 @@ cam3ad_m3_m4_execute_multiframe(
 				hdesc.wb_gb = wb4[2];
 				hdesc.wb_b = wb4[3];
 				hdesc.hdr_gain = use_hdr_gain;
-				hdesc.isp_gain = 1.0f;
-				hdesc.adrc_gain = (isfinite(req->adrc_gain) && req->adrc_gain >= 1.0f) ? req->adrc_gain : 1.0f;
-				hdesc.preview_brightness = (isfinite(req->preview_brightness) && req->preview_brightness > 0.0f)
+				hdesc.isp_gain = anc_dg;
+				const float raw_hdr_adrc = (isfinite(req->adrc_gain) && req->adrc_gain >= 1.0f) ? req->adrc_gain : 1.0f;
+				/* Wave 40: Stock libmfnr_network.so::get_custom_gains_with_origin_and_roi_brightness
+				 * compares preview_brightness/255 against XML <Mode name="hdr"> target_brightness=0.20
+				 * (51/255) AND lifts shadows by adrc_gain in RAW space. Our live preview_brightness is
+				 * post-ADRC gamma luma (~71 on dark desks), which exceeded 0.20 and lifted dark p50
+				 * from 95 -> 118. De-bias pb back to pre-ADRC brightness (pb / sqrt(adrc)) and apply a
+				 * gentle soft-knee on hdesc.adrc_gain (<=1.75f) so tone_map_raw preserves deep blacks
+				 * while keeping full 91% highlight recovery! */
+				const float eff_hdr_adrc = (raw_hdr_adrc <= 1.0f) ? 1.0f
+				    : fminf(1.75f, 1.0f + 0.45f * (raw_hdr_adrc - 1.0f));
+				const float raw_pb = (isfinite(req->preview_brightness) && req->preview_brightness > 0.0f)
 				    ? req->preview_brightness : 0.0f;
+				const float debias_pb = (raw_pb > 0.0f)
+				    ? (raw_pb / sqrtf(fmaxf(raw_hdr_adrc, 1.0f))) : 0.0f;
+				hdesc.adrc_gain = eff_hdr_adrc;
+				hdesc.preview_brightness = debias_pb;
 				hdesc.zoom = (isfinite(req->zoom_ratio) && req->zoom_ratio > 1.0f) ? req->zoom_ratio : 1.0f;
+				hdesc.lens_shading_map = has_live_lsc ? stock_lsc : NULL;
+				hdesc.lsc_w = has_live_lsc ? lsc_w : 0;
+				hdesc.lsc_h = has_live_lsc ? lsc_h : 0;
 				hdesc.ccm = stock_ccm;
 
-				if (plan.eff_normal_frames == 1u) {
-					stock_run_rc = cam3ad_mfnr_run_stage3_single_hdr(stock_ctx, &fdesc, &hdesc, norm_u16[0], fused_u16);
-				} else if (plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR && hdesc.low_raw2 != NULL) {
+				fprintf(stderr,
+				    "cam3ad: M3_HDR_CALIB cam_id=%u route=%u N=%u+%u ccm=%u(%.2f,%.2f,%.2f) "
+				    "lsc=%dx%d(tl=%.2f,ctr=%.2f) pb=%.1f adrc=%.2f hdr=%.2f isp_g=%.2f night=%u\n",
+				    req->camera_id, (unsigned)plan.route, plan.eff_normal_frames,
+				    (hdesc.low_raw2 != NULL) ? 2u : 1u,
+				    has_live_ccm ? 1u : 0u, stock_ccm[0], stock_ccm[4], stock_ccm[8],
+				    hdesc.lsc_w, hdesc.lsc_h,
+				    has_live_lsc ? stock_lsc[0] : 1.0f,
+				    has_live_lsc ? stock_lsc[((size_t)(lsc_h / 2) * (size_t)lsc_w + (size_t)(lsc_w / 2)) * 4u] : 1.0f,
+				    hdesc.preview_brightness, hdesc.adrc_gain, hdesc.hdr_gain, hdesc.isp_gain,
+				    hdesc.is_night_hdr ? 1u : 0u);
+				fflush(stderr);
+
+				/* Wave 39 Stock ABI parity (libainativeprocessclient.so::ProcessHdr @ 0x4430 &
+				 * libmfnr_network.so @ 0x25c5a4): Stock always creates DenoisingResource via
+				 * createDenoisingResource (fdesc.mode_name = NULL), and mfnr_network_denoising_hdr_in_raw
+				 * automatically binds <Mode name="hdr"> whenever hdr->is_night_hdr == 0. */
+				/* Wave 37: Both mfnr_network_denoising_hdr_in_raw_10 and deghost_hdr_10 natively support
+				 * num_frames >= 1 (AlignMergeAlgorithm::single_frame_process @ 0x25adf0 when N=1); never
+				 * divert N=1 into float-only network_denoising_in_hdr_raw (24 MiB overflow SIGSEGV!). */
+				if (plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR && hdesc.low_raw2 != NULL) {
 					stock_run_rc = cam3ad_mfnr_run_stage3_deghost_hdr(stock_ctx, &fdesc, &hdesc, norm_u16, fused_u16);
 				} else {
 					stock_run_rc = cam3ad_mfnr_run_stage3_raw_hdr(stock_ctx, &fdesc, &hdesc, norm_u16, fused_u16);
@@ -5369,7 +5562,7 @@ cam3ad_m3_m4_execute_multiframe(
 	const char *env_mfsr_f2 = getenv("CAM3AD_M4_MFSR_FEATURE2");
 	const bool use_mfsr_postfilter = ran_stock_so &&
 	    (env_mfsr_f2 == NULL || strcmp(env_mfsr_f2, "0") != 0) &&
-	    (plan.eff_normal_frames >= 2u) &&
+	    ((plan.eff_normal_frames + handoff_short) >= 2u) &&
 	    (handoff_route == CAM3AD_M3_ROUTE_STAGE2_MFNR ||
 	     handoff_route == CAM3AD_M3_ROUTE_STAGE3_HDR ||
 	     handoff_route == CAM3AD_M3_ROUTE_STAGE3_DGHDR) &&

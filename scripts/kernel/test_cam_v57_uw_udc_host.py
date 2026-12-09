@@ -206,11 +206,12 @@ static void test_uw_routing_matrix(void) {
     sp_m3_decide_still_route(&in, &dec);
     assert(dec.mode == SP_M3_STILL_MFNR_M4 && dec.target_normal == 8u && dec.target_short == 0u);
 
-    /* 7. UW Backlit landscape ADRC=1.42 (>= UW 1.40) -> 4N+2S DeghostHDR */
-    in = make_uw_in(); in.adrc_gain = 1.42f;
+    /* 7. UW Backlit landscape ADRC=1.42 (>= UW 1.40) + dual-end preview -> 4N+2S DeghostHDR */
+    in = make_uw_in(); in.adrc_gain = 1.42f; in.lux_index = 310.0f;
+    in.preview_luma.valid = true; in.preview_luma.dark_pct = 12.0f; in.preview_luma.bright_pct_240 = 1.0f;
     sp_m3_decide_still_route(&in, &dec);
     assert(dec.mode == SP_M3_STILL_HDR_DGHDR_M4 && dec.target_normal == 4u && dec.target_short == 2u);
-    /* Wide at ADRC=1.42 (< 1.45) stays 1F */
+    /* Wide at lux=310 (indoor/normal) without RAW clip stays NONE -> HW 5F-MFSR */
     in.sensor_id = 1u;
     sp_m3_decide_still_route(&in, &dec);
     assert(dec.mode == SP_M3_STILL_NONE);
@@ -220,8 +221,9 @@ static void test_uw_routing_matrix(void) {
     sp_m3_decide_still_route(&in, &dec);
     assert(dec.mode == SP_M3_STILL_HDR_DGHDR_M4 && dec.total_frames == 6u);
 
-    /* 9. UW Night Neon (is_night + ADRC=1.55) -> 4N+2S DeghostHDR */
-    in = make_uw_in(); in.is_night = true; in.adrc_gain = 1.55f;
+    /* 9. UW Night Neon (is_night + ADRC=1.55 + dual-end preview) -> 4N+2S DeghostHDR */
+    in = make_uw_in(); in.is_night = true; in.adrc_gain = 1.55f; in.lux_index = 360.0f;
+    in.preview_luma.valid = true; in.preview_luma.dark_pct = 20.0f; in.preview_luma.bright_pct_240 = 0.8f;
     sp_m3_decide_still_route(&in, &dec);
     assert(dec.mode == SP_M3_STILL_HDR_DGHDR_M4 && dec.target_normal == 4u && dec.target_short == 2u);
 

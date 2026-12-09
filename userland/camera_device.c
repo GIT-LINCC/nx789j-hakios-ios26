@@ -1815,7 +1815,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		    rigging_switch_on("REDWOOD_CAPTURE_DNG", "/private/var/tmp/redwood_capture_dng");
 		s->still_zsl_wanted = zsl_req ||
 		    rigging_switch_on("REDWOOD_ZSL_RING", "/private/var/tmp/redwood_zsl_ring");
-		if ((s->torch >= 0 || s->torch_capable) && (redeye || fm == 1 || (fm == 2 && s->last_lux > 320.0f))) {
+		/* Wave 37: Align Auto-Flash threshold with Stock RedMagic 10 Pro (>= 400.0 lux index = true dark).
+		 * Normal indoor room lighting (Lux 315..345) must use 5F-MFSR / AI MFNR without misfiring LED flash. */
+		if ((s->torch >= 0 || s->torch_capable) && (redeye || fm == 1 || (fm == 2 && s->last_lux >= 400.0f))) {
 			s->still_flash_wanted = true;
 			s->still_night_wanted = false;
 		} else {

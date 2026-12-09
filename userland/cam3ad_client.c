@@ -1606,13 +1606,56 @@ cam3ad_client_eval_isp(struct cam3ad_client *c, const cam3ad_eval_isp_req_t *req
 	return false;
 }
 
+static void cam3ad_client_unmap_m4_shm(struct cam3ad_client *c);
+
+static bool
+client_lock_shm_fd(int fd, short ltype)
+{
+	if (fd < 0) {
+		return false;
+	}
+	struct flock fl;
+	memset(&fl, 0, sizeof(fl));
+	fl.l_type = ltype;
+	fl.l_whence = SEEK_SET;
+	fl.l_start = 0;
+	fl.l_len = 0;
+	int cmd = (ltype == F_UNLCK) ? F_SETLK : F_SETLKW;
+	while (fcntl(fd, cmd, &fl) != 0) {
+		if (errno == EINTR) {
+			continue;
+		}
+		return false;
+	}
+	return true;
+}
+
 static bool
 cam3ad_client_map_m4_shm(struct cam3ad_client *c)
 {
-	if (c->m4_shm != NULL) {
-		return true;
-	}
 	const char *path = (c->m4_shm_path[0] != '\0') ? c->m4_shm_path : CAM3AD_M4_SHM_PATH;
+	if (c->m4_shm != NULL && c->m4_shm_fd >= 0) {
+		/* Wave 38: cam3ad's 10s M4 idle auto-shutdown calls ftruncate(m4_shm, 0) to reclaim
+		 * tmpfs page cache. Always acquire F_RDLCK and verify inode + size >= CAM3AD_M4_SHM_BYTES
+		 * before memcpy(), eliminating SIGBUS on consecutive M4 shots spaced >10s apart! */
+		(void)client_lock_shm_fd(c->m4_shm_fd, F_RDLCK);
+		struct stat fst, pst;
+		if (fstat(c->m4_shm_fd, &fst) == 0 && stat(path, &pst) == 0 &&
+		    fst.st_ino == pst.st_ino && fst.st_dev == pst.st_dev && S_ISREG(fst.st_mode)) {
+			if ((size_t)fst.st_size < CAM3AD_M4_SHM_BYTES) {
+				if (ftruncate(c->m4_shm_fd, (off_t)CAM3AD_M4_SHM_BYTES) != 0) {
+					(void)client_lock_shm_fd(c->m4_shm_fd, F_UNLCK);
+					cam3ad_client_unmap_m4_shm(c);
+					return false;
+				}
+			}
+			return true;
+		}
+		(void)client_lock_shm_fd(c->m4_shm_fd, F_UNLCK);
+		cam3ad_client_unmap_m4_shm(c);
+	} else if (c->m4_shm != NULL) {
+		cam3ad_client_unmap_m4_shm(c);
+	}
 	int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0 && errno == ENOENT) {
 		fd = client_open_shm_rw_creat(path);
@@ -1620,19 +1663,23 @@ cam3ad_client_map_m4_shm(struct cam3ad_client *c)
 	if (fd < 0) {
 		return false;
 	}
+	(void)client_lock_shm_fd(fd, F_RDLCK);
 	struct stat st;
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		(void)client_lock_shm_fd(fd, F_UNLCK);
 		close(fd);
 		return false;
 	}
 	if ((size_t)st.st_size < CAM3AD_M4_SHM_BYTES) {
 		if (ftruncate(fd, (off_t)CAM3AD_M4_SHM_BYTES) != 0) {
+			(void)client_lock_shm_fd(fd, F_UNLCK);
 			close(fd);
 			return false;
 		}
 	}
 	void *p = mmap(NULL, CAM3AD_M4_SHM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (p == MAP_FAILED) {
+		(void)client_lock_shm_fd(fd, F_UNLCK);
 		close(fd);
 		return false;
 	}
@@ -1675,6 +1722,7 @@ cam3ad_client_render_still_m4(struct cam3ad_client *c, const cam3ad_render_still
 	memcpy(c->m4_shm, raw10, raw_bytes);
 
 	if (!cam3ad_client_connect(c)) {
+		(void)client_lock_shm_fd(c->m4_shm_fd, F_UNLCK);
 		return false;
 	}
 	/* First cold M4 shot lazily loads Stock OFE+IPE .so and boots dual-ICP (~1.5-4s);
@@ -1687,6 +1735,9 @@ cam3ad_client_render_still_m4(struct cam3ad_client *c, const cam3ad_render_still
 		struct timeval rtv_fast = { .tv_sec = 0, .tv_usec = 80000 };
 		(void)setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &rtv_fast, sizeof(rtv_fast));
 	}
+	/* cam3ad refreshes m4_last_activity_us immediately before replying (full 10s idle window);
+	 * release F_RDLCK now so future idle auto-shutdown can reclaim tmpfs cleanly. */
+	(void)client_lock_shm_fd(c->m4_shm_fd, F_UNLCK);
 	if (ok && resp_out->status == 0 &&
 	    resp_out->out_bytes > 0u && resp_out->out_bytes <= CAM3AD_M4_SHM_BYTES) {
 		c->ok_render_still++;

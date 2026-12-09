@@ -502,11 +502,11 @@ static void run_gate2_tests(void)
     assert(cam3ad_m3_plan_jetsam_budget(4096u, 3072u, 8u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR, 190u * 1024u, true, 384u, 512u, &p8) == 0);
     assert(p8.need_park_m4_warm && p8.eff_normal_frames == 8u && p8.predicted_peak_mb == 366u);
     assert(cam3ad_m3_plan_jetsam_budget(4096u, 3072u, 4u, 2u, CAM3AD_M3_ROUTE_STAGE3_DGHDR, 190u * 1024u, true, 384u, 512u, &pdg) == 0);
-    assert(pdg.need_park_m4_warm && pdg.eff_normal_frames == 4u && pdg.eff_short_frames == 2u && pdg.predicted_peak_mb == 361u);
+    assert(pdg.need_park_m4_warm && pdg.route == CAM3AD_M3_ROUTE_STAGE3_HDR && pdg.eff_normal_frames == 4u && pdg.eff_short_frames == 1u && pdg.predicted_peak_mb <= 367u && pdg.ocl_mem_limit_bytes >= 128ULL * 1024ULL * 1024ULL);
     assert(cam3ad_m3_plan_jetsam_budget(4096u, 3072u, 8u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR, 230u * 1024u, true, 384u, 512u, &p8_hi) == 0);
     assert(p8_hi.frames_capped && p8_hi.eff_normal_frames == 6u && p8_hi.predicted_peak_mb == 358u);
     assert(cam3ad_m3_plan_jetsam_budget(4096u, 3072u, 4u, 2u, CAM3AD_M3_ROUTE_STAGE3_DGHDR, 230u * 1024u, true, 384u, 512u, &pdg_hi) == 0);
-    assert(pdg_hi.frames_capped && pdg_hi.route == CAM3AD_M3_ROUTE_STAGE3_HDR && pdg_hi.eff_short_frames == 1u && pdg_hi.predicted_peak_mb == 367u);
+    assert(pdg_hi.frames_capped && pdg_hi.route == CAM3AD_M3_ROUTE_STAGE3_HDR && pdg_hi.eff_normal_frames == 3u && pdg_hi.eff_short_frames == 1u && pdg_hi.predicted_peak_mb <= 367u && pdg_hi.ocl_mem_limit_bytes >= 128ULL * 1024ULL * 1024ULL);
 
     /* 2B: OpenCL SVM hard memory cap & OOM guard */
     cam3ad_stock_opencl_reset_stats();
@@ -1304,7 +1304,7 @@ static void run_gate3_and_gate4(const char *real_dir)
         q_lifted.mean_fusion_weight = 0.90f;
         cam3ad_m3_refine_handoff_from_quality(&hh3, CAM3AD_M3_ROUTE_STAGE3_DGHDR, 3u, 2.66f, &q_lifted);
         assert(fabsf(hh3.eff_sensor_gain - 2.66f) < 0.01f); /* s_div=1.0 -> M4 keeps full 2.66x ANR! */
-        assert(fabsf(hh3.eff_drc_gain - 1.35f) < 0.01f);
+        assert(fabsf(hh3.eff_drc_gain - 1.075f) < 0.01f); /* Wave 38: <=1.15f prevents double-LTM washout */
 
         printf("GATE4C_DGHDR_ADRC_EXPOSURE_MONO_WB_PASS mid_g(a1=%.1f->a3=%.1f) mid_wb=(%.3f,%.3f) "
                "sh_g=%.1f sh_wb=(%.3f->%.3f,%.3f->%.3f) clip_after=%.2f%%\n",

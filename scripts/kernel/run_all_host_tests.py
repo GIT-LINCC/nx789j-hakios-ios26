@@ -58,6 +58,7 @@ SUITES_EXPECTING_REPO_ARG = frozenset({
     "test_sysopt_v58_cmdline_diet_host.py",
     "test_sysopt_w8_verify_host.py",
     "test_sysopt_wave22_host.py",
+    "test_sysopt_w35_iosurf_fb_darkwd_host.py",
 })
 
 # Fast tier: zero slow cross-compiles and 100% portable (no /mnt/h or /mnt/l mounts required);
@@ -76,6 +77,7 @@ FAST_TIER_SUITES = frozenset({
     "test_v24_touch_ufs_pwr_host.py",
     "test_v54_bright_power_host.py",
     "test_fb_wake_v57_host.py",
+    "test_sysopt_w35_iosurf_fb_darkwd_host.py",
     "test_sysopt_host.py",
     "test_vision_mrc_host.py",
 })

@@ -332,6 +332,14 @@ typedef struct cam3ad_m3_m4_fusion_ops {
 	uint32_t resident_mf_shm_mb;
 	/* Wave 26: Stock Stage 2 MFNR mode (cam3ad_m3_mfnr_mode_t: 0=AUTO/env, 1=ALIGN, 2=NET). */
 	uint32_t mfnr_mode;
+	/* Wave 35: Optional Stock ProcessHdr calibration provider: populates live 3x3 row-major
+	 * cc14_ipe_v2 CCM and [lsc_h][lsc_w][4] interleaved multiplicative gain LSC map (>=1.0f,
+	 * [R, Gr, Gb, B]) matching libmfnr_network.so::get_lens_shading_map() & tone_map_raw(). */
+	bool (*get_hdr_calib)(void *user_ctx,
+	    const cam3ad_m3_mf_req_t *orig_req,
+	    float out_ccm[9], bool *out_has_ccm,
+	    float *out_lsc_rgba, uint32_t lsc_cap_floats,
+	    int32_t *out_lsc_w, int32_t *out_lsc_h);
 } cam3ad_m3_m4_fusion_ops_t;
 
 /* ---- Quality Telemetry from Stock-OpenCL End-to-End Raw Engines ---- */
@@ -349,6 +357,18 @@ typedef struct cam3ad_m3_raw_quality {
 } cam3ad_m3_raw_quality_t;
 
 /* ---- Public Pure-C API ---- */
+
+/* Wave 35: Convert 17x13 planar shading-intensity (or gain) LSC mesh into Stock
+ * libmfnr_network.so::get_lens_shading_map() [13][17][4] interleaved multiplicative gain
+ * float[884] ([R, Gr, Gb, B], >= 1.0f), with optional bilinear center-50% crop for 2x ISZ. */
+#define CAM3AD_M3_HDR_LSC_W      17u
+#define CAM3AD_M3_HDR_LSC_H      13u
+#define CAM3AD_M3_HDR_LSC_FLOATS (CAM3AD_M3_HDR_LSC_W * CAM3AD_M3_HDR_LSC_H * 4u)
+bool cam3ad_m3_convert_eeprom_lsc_to_gain_rgba(
+    const float *r_in, const float *gr_in, const float *gb_in, const float *b_in,
+    bool is_isz_2x,
+    float *out_lsc_rgba, uint32_t out_cap_floats,
+    int32_t *out_lsc_w, int32_t *out_lsc_h);
 
 /* Route auto-selection aligned with Stock RedMagic 10 Pro adaptive_shutter logic */
 cam3ad_m3_route_t cam3ad_m3_select_route(const cam3ad_m3_mf_req_t *req);

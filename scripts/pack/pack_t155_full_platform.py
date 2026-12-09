@@ -1036,6 +1036,13 @@ for vsym in _H8Register _HEVCH9EncoderRegister _nx789j_vt_register_decoders _nx7
 done
 echo "  [2b/12] libredwood-vt.dylib (3-TU arm64e PAC00 native VT plugin, 0 PrivateFrameworks/Metal) OK ($(stat -c%s "$BIN_OUT/libredwood-vt.dylib") B)"
 
+# Wave 37 thermal fix: compile hot-loop 30fps preview ISP (camera_isp.c) at -O3 instead of -Os
+# to unleash full ARM64 NEON vectorization & inlining (slashing cameracaptured 324% CPU / 75C heat).
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
+  -O3 -fPIC -Wall -Wextra -Werror \
+  -I"$SYS_INC" -I"$DEV_INC" -I"$USR" -I"$VK_INC" \
+  -c "$USR/camera_isp.c" -o "$BIN_OUT/camera_isp.o"
+
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   -Os -fblocks -dynamiclib -Wall -Wextra -Werror \
   -install_name /redwood/lib/libredwood-torch26.dylib \

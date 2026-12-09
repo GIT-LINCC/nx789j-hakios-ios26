@@ -2471,6 +2471,9 @@ spg4_verify_ds4_warp_residual(const uint8_t *anchor_ds4, const uint8_t *ref_ds4,
 			double sum_a = 0.0, sum_r = 0.0;
 			double sum_aa = 0.0, sum_rr = 0.0, sum_ar = 0.0;
 			double sum_g2 = 0.0;
+			double s_xx = 0.0, s_xy = 0.0, s_yy = 0.0;
+			double s_gxa = 0.0, s_gya = 0.0, s_gxr = 0.0, s_gyr = 0.0;
+			double s_gx = 0.0, s_gy = 0.0;
 			uint32_t cnt = 0u;
 
 			for (uint32_t y = r0; y < r1; y += step) {
@@ -2508,6 +2511,15 @@ spg4_verify_ds4_warp_residual(const uint8_t *anchor_ds4, const uint8_t *ref_ds4,
 					sum_rr += rv * rv;
 					sum_ar += av * rv;
 					sum_g2 += gx * gx + gy * gy;
+					s_xx += gx * gx;
+					s_xy += gx * gy;
+					s_yy += gy * gy;
+					s_gxa += gx * av;
+					s_gya += gy * av;
+					s_gxr += gx * rv;
+					s_gyr += gy * rv;
+					s_gx += gx;
+					s_gy += gy;
 					cnt++;
 				}
 			}
@@ -2527,12 +2539,44 @@ spg4_verify_ds4_warp_residual(const uint8_t *anchor_ds4, const uint8_t *ref_ds4,
 			double zncc = cov / sqrt(va * vr);
 			if (zncc > 1.0) zncc = 1.0;
 			if (zncc < -1.0) zncc = -1.0;
-			double omz2 = 1.0 - zncc * zncc;
-			if (omz2 < 0.0) omz2 = 0.0;
-			/* Scale-invariant effective residual displacement in full-resolution pixels */
-			double tile_err_px = full_per_ds4 * (sqrt(omz2) * sqrt(va)) / rms_grad;
+			/* Wave 40: 2x2 Lucas-Kanade gradient-projected residual displacement on affine-matched
+			 * (rv_n - av). Unlike total L2 residual sqrt(1-zncc^2)*std/grad, projecting onto (gx,gy)
+			 * is orthogonal to uncorrelated ISO-445..1600 photon shot noise & display PWM flicker,
+			 * while still catching true sub-pixel mis-registration and parallax >= 1.5 px! */
+			double gain_r = (vr > 1.0) ? (cov / vr) : 1.0;
+			if (gain_r < 0.70) gain_r = 0.70;
+			if (gain_r > 1.40) gain_r = 1.40;
+			double off_r = ma - gain_r * mr;
+			double bx = gain_r * s_gxr + off_r * s_gx - s_gxa;
+			double by = gain_r * s_gyr + off_r * s_gy - s_gya;
+			double trace_g = s_xx + s_yy;
+			double det_g = s_xx * s_yy - s_xy * s_xy;
+			double lk_ds4_px = 0.0;
+			if (det_g > 1e-3 * trace_g * trace_g && trace_g > 1e-6) {
+				double dx = (s_yy * bx - s_xy * by) / det_g;
+				double dy = (-s_xy * bx + s_xx * by) / det_g;
+				lk_ds4_px = hypot(dx, dy);
+			} else if (trace_g > 1e-6) {
+				/* 1D-edge aperture tile: project residual along dominant gradient axis */
+				lk_ds4_px = hypot(bx, by) / trace_g;
+			}
+			double tile_err_px = full_per_ds4 * lk_ds4_px;
+			/* Gross parallax / ghosting / large shift guard where linear LK saturates */
 			if (zncc < 0.0) {
 				tile_err_px = 16.0;
+			} else if (zncc < 0.72) {
+				double omz2 = 1.0 - zncc * zncc;
+				double l2_px = full_per_ds4 * (sqrt(omz2 > 0.0 ? omz2 : 0.0) * sqrt(va)) / rms_grad;
+				if (l2_px > tile_err_px) tile_err_px = l2_px;
+				if (tile_err_px < 4.0) tile_err_px = 4.0;
+			} else if (zncc < 0.85 && tile_err_px < 2.2) {
+				/* Moderate correlation drop (e.g. >3px shift aliasing out of linear LK basin):
+				 * verify whether un-projected residual exceeds 1.8x noise floor before trusting LK. */
+				double omz2 = 1.0 - zncc * zncc;
+				double l2_px = full_per_ds4 * (sqrt(omz2 > 0.0 ? omz2 : 0.0) * sqrt(va)) / rms_grad;
+				if (l2_px > 6.5 && tile_err_px > 0.65) {
+					tile_err_px = fmax(tile_err_px, 2.4);
+				}
 			}
 			tex_tiles++;
 			err_sum += tile_err_px;
@@ -2543,7 +2587,7 @@ spg4_verify_ds4_warp_residual(const uint8_t *anchor_ds4, const uint8_t *ref_ds4,
 				worst_zncc = zncc;
 			}
 			double tile_lim = (max_corner_disp_px > 8.0f) ? 1.80 : 2.20;
-			if (tile_err_px > tile_lim || (zncc < 0.85 && tile_err_px > 1.60)) {
+			if (tile_err_px > tile_lim || (zncc < 0.78 && tile_err_px > 1.50)) {
 				bad_tiles++;
 			}
 		}
@@ -2556,9 +2600,15 @@ spg4_verify_ds4_warp_residual(const uint8_t *anchor_ds4, const uint8_t *ref_ds4,
 	if (global_err_px_out != NULL) *global_err_px_out = (float)global_err;
 	if (worst_tile_err_px_out != NULL) *worst_tile_err_px_out = (float)worst_err;
 
-	/* Reject global mis-registration OR local 3D close-range parallax / rolling-shutter ghosting */
+	/* Reject global mis-registration OR widespread close-range parallax / rolling-shutter ghosting.
+	 * Wave 38/40: Allow isolated local motion (1-2 changing tiles, e.g. live monitor text/cursor or
+	 * swaying foliage) when global residual is clean — Spectra IPE680 HW TF/RNR rejects per-pixel
+	 * local motion natively without throwing away the entire 5F-MFSR burst! */
 	double global_lim = (max_corner_disp_px > 8.0f) ? 1.25 : 1.50;
-	if (global_err > global_lim || bad_tiles >= 1u || worst_zncc < 0.85) {
+	uint32_t max_bad_tiles = (tex_tiles >= 8u) ? (tex_tiles / 4u) : 1u;
+	if (max_bad_tiles > 3u) max_bad_tiles = 3u;
+	if (global_err > global_lim || bad_tiles > max_bad_tiles ||
+	    (worst_zncc < 0.72 && (bad_tiles >= 2u || max_corner_disp_px > 6.0f))) {
 		return false;
 	}
 	return true;
@@ -2617,18 +2667,37 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 					uint32_t ica[9];
 				} cand[SPG4_MAX_RAW_FRAMES];
 				uint32_t ncand = 0u;
+				uint32_t sw_call_or_conf_fails = 0u;
+				out->swreg_min_sharp_ratio = 1.0f;
 				for (uint32_t i = 0u; i < num_frames; i++) {
 					if (i == sw.anchor_index) {
 						continue;
 					}
 					const struct spg4_swreg_frame_info *fi = &sw.frames[i];
+					out->swreg_rej_mask |= fi->reject_flags;
+					if (!fi->accepted && ((fi->reject_flags & 0x3u) != 0u)) {
+						/* CAM3AD_SWREG_REJ_CALL_FAILED (1<<0) | CAM3AD_SWREG_REJ_LOW_CONF (1<<1) */
+						sw_call_or_conf_fails++;
+					}
+					if (anchor_sharp > 10.0f && fi->sharpness_score > 0.0f) {
+						float sr = fi->sharpness_score / anchor_sharp;
+						if (sr < out->swreg_min_sharp_ratio) {
+							out->swreg_min_sharp_ratio = sr;
+						}
+					}
 					bool too_blurry = (anchor_sharp > 10.0f &&
 					    fi->sharpness_score > 0.0f &&
 					    fi->sharpness_score < anchor_sharp * 0.90f);
+					float gerr = 0.0f, werr = 0.0f;
 					bool residual_ok = fi->accepted && !too_blurry &&
 					    spg4_verify_ds4_warp_residual(ds4_ptrs[sw.anchor_index], ds4_ptrs[i],
 					        ds4_w, ds4_h, raw_w, raw_h, fi->ica1_hw, fi->max_corner_disp_px,
-					        NULL, NULL);
+					        &gerr, &werr);
+					if (fi->accepted && !too_blurry) {
+						if (gerr > out->swreg_worst_gerr) out->swreg_worst_gerr = gerr;
+						if (werr > out->swreg_worst_werr) out->swreg_worst_werr = werr;
+						if (!residual_ok) out->swreg_res_fail++;
+					}
 					if (too_blurry) {
 						cand[ncand].idx = sw.anchor_index;
 						cand[ncand].good = false;
@@ -2655,34 +2724,45 @@ spg4_align_burst_frames(const uint8_t *const *raw_frames, uint32_t num_frames,
 					}
 					ncand++;
 				}
-				if (num_frames > 5u) {
-					for (uint32_t a = 0u; a < ncand; a++) {
-						for (uint32_t b = a + 1u; b < ncand; b++) {
-							bool swap = false;
-							if (cand[b].good && !cand[a].good) {
-								swap = true;
-							} else if (cand[b].good == cand[a].good) {
-								if (cand[b].sharp > cand[a].sharp + 1e-3f) {
+				/* Wave 39: If Stock libswregistrationalgo.so itself returned CALL_FAILED/LOW_CONF
+				 * ("Error in registration") on >= 2 frames causing whole-burst rejection, fall through
+				 * to Section 2's hardened DS16 + DS2-LK + RANSAC aligner instead of discarding the burst! */
+				bool swreg_api_collapsed = (sw_call_or_conf_fails >= 2u &&
+				    spg4_should_fallback_to_single_frame(out, num_frames));
+				if (!swreg_api_collapsed) {
+					if (num_frames > 5u) {
+						for (uint32_t a = 0u; a < ncand; a++) {
+							for (uint32_t b = a + 1u; b < ncand; b++) {
+								bool swap = false;
+								if (cand[b].good && !cand[a].good) {
 									swap = true;
-								} else if (fabsf(cand[b].sharp - cand[a].sharp) <= 1e-3f &&
-								    cand[b].disp < cand[a].disp) {
-									swap = true;
+								} else if (cand[b].good == cand[a].good) {
+									if (cand[b].sharp > cand[a].sharp + 1e-3f) {
+										swap = true;
+									} else if (fabsf(cand[b].sharp - cand[a].sharp) <= 1e-3f &&
+									    cand[b].disp < cand[a].disp) {
+										swap = true;
+									}
 								}
-							}
-							if (swap) {
-								__typeof__(cand[0]) tmp = cand[a];
-								cand[a] = cand[b];
-								cand[b] = tmp;
+								if (swap) {
+									__typeof__(cand[0]) tmp = cand[a];
+									cand[a] = cand[b];
+									cand[b] = tmp;
+								}
 							}
 						}
 					}
+					for (uint32_t s = 0u; s < ncand; s++) {
+						out->ordered_src_idx[s + 1u] = cand[s].idx;
+						memcpy(out->ica_mats[s], cand[s].ica, sizeof(id_hw));
+					}
+					free(ds4_pool);
+					return true;
 				}
-				for (uint32_t s = 0u; s < ncand; s++) {
-					out->ordered_src_idx[s + 1u] = cand[s].idx;
-					memcpy(out->ica_mats[s], cand[s].ica, sizeof(id_hw));
-				}
-				free(ds4_pool);
-				return true;
+				/* Reset counters before hardened DS16/DS2-LK fallback, retaining swreg diagnostic mask */
+				uint32_t saved_rej_mask = out->swreg_rej_mask;
+				memset(out, 0, sizeof(*out));
+				out->swreg_rej_mask = saved_rej_mask;
 			}
 			free(ds4_pool);
 		}
@@ -3526,6 +3606,107 @@ sp_isz2x_should_activate(bool want_isz, bool vid_rec, bool hold_mode, float cur_
 }
 
 void
+sp_m3_measure_preview_luma_nv12(const uint8_t *y_plane, size_t y_stride,
+    uint32_t width, uint32_t height, bool video_range, sp_m3_preview_luma_t *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	if (y_plane == NULL || width < 16u || height < 16u || y_stride < width) {
+		return;
+	}
+	const uint32_t step = (width >= 1280u && height >= 720u) ? 16u : 8u;
+	uint64_t sum_y = 0ULL;
+	uint64_t cnt = 0ULL;
+	uint64_t dark_10 = 0ULL;
+	uint64_t bright_245 = 0ULL;
+	uint64_t bright_240 = 0ULL;
+	uint64_t bright_235 = 0ULL;
+
+	for (uint32_t py = step / 2u; py < height; py += step) {
+		const uint8_t *row = y_plane + (size_t)py * y_stride;
+		for (uint32_t px = step / 2u; px < width; px += step) {
+			uint32_t yv = row[px];
+			if (video_range) {
+				if (yv <= 16u) {
+					yv = 0u;
+				} else if (yv >= 235u) {
+					yv = 255u;
+				} else {
+					yv = ((yv - 16u) * 255u + 109u) / 219u;
+				}
+			}
+			sum_y += yv;
+			if (yv < 10u) dark_10++;
+			if (yv > 235u) {
+				bright_235++;
+				if (yv > 240u) {
+					bright_240++;
+					if (yv > 245u) {
+						bright_245++;
+					}
+				}
+			}
+			cnt++;
+		}
+	}
+	if (cnt == 0ULL) {
+		return;
+	}
+	const double inv = 1.0 / (double)cnt;
+	out->valid          = true;
+	out->mean_y         = (float)((double)sum_y * inv);
+	out->dark_pct       = (float)((double)dark_10 * 100.0 * inv);
+	out->bright_pct_245 = (float)((double)bright_245 * 100.0 * inv);
+	out->bright_pct_240 = (float)((double)bright_240 * 100.0 * inv);
+	out->bright_pct_235 = (float)((double)bright_235 * 100.0 * inv);
+}
+
+bool
+sp_m3_adaptive_shutter_hdr_detect(uint32_t sensor_id, float lux_index,
+    const sp_m3_preview_luma_t *luma)
+{
+	if (luma == NULL || !luma->valid ||
+	    !isfinite(luma->dark_pct) || !isfinite(luma->bright_pct_245) ||
+	    !isfinite(luma->bright_pct_240) || !isfinite(luma->bright_pct_235)) {
+		return false;
+	}
+	const float lux = (isfinite(lux_index) && lux_index > 0.0f) ? lux_index : 300.0f;
+	/* Exact Stock RedMagic 10 Pro adaptive_shutter_config.xml HDRdetectParameter thresholds:
+	 *   camera_id=0 (sid=1 OV50E40 Wide/ISZ): lux <= 200/300/350/420, dark<10, bright>245
+	 *   camera_id=2 (sid=3 OV50D40 UW):       lux <= 200/290/345/385, dark<10, bright>235/240 */
+	if (sensor_id == 1u) {
+		if (lux <= 200.0f) {
+			return luma->dark_pct >= 5.0f && luma->bright_pct_245 >= 0.3f;
+		}
+		if (lux <= 350.0f) {
+			return luma->dark_pct >= 4.0f && luma->bright_pct_245 >= 0.4f;
+		}
+		if (lux <= 420.0f) {
+			return luma->dark_pct >= 6.0f && luma->bright_pct_245 >= 0.1f;
+		}
+		return false;
+	}
+	if (sensor_id == 3u) {
+		if (lux <= 200.0f) {
+			return luma->dark_pct >= 5.0f && luma->bright_pct_235 >= 0.3f;
+		}
+		if (lux <= 290.0f) {
+			return luma->dark_pct >= 4.0f && luma->bright_pct_235 >= 0.3f;
+		}
+		if (lux <= 345.0f) {
+			return luma->dark_pct >= 4.0f && luma->bright_pct_240 >= 0.3f;
+		}
+		if (lux <= 385.0f) {
+			return luma->dark_pct >= 6.0f && luma->bright_pct_240 >= 0.25f;
+		}
+		return false;
+	}
+	return false;
+}
+
+void
 sp_m3_decide_still_route(const sp_m3_route_input_t *in, sp_m3_route_decision_t *out)
 {
 	if (out == NULL) {
@@ -3600,14 +3781,30 @@ sp_m3_decide_still_route(const sp_m3_route_input_t *in, sp_m3_route_decision_t *
 	const float clip_thr = (isfinite(in->hdr_clip_thresh) && in->hdr_clip_thresh > 0.0f)
 	    ? in->hdr_clip_thresh : REDWOOD_M3_MF_DEFAULT_HDR_CLIP_PCT;
 
-	const bool hdr_scene = in->m3_hdr_enabled && hdr_headroom_ok &&
-	    ((isfinite(in->adrc_gain) && in->adrc_gain >= adrc_thr) ||
-	     (isfinite(in->hl_clip_pct) && in->hl_clip_pct >= clip_thr));
+	const bool adaptive_hdr = sp_m3_adaptive_shutter_hdr_detect(in->sensor_id, in->lux_index,
+	    &in->preview_luma);
+	const bool raw_clip_hdr = isfinite(in->hl_clip_pct) && in->hl_clip_pct >= clip_thr;
 	const bool lowlight_scene = in->is_night ||
 	    (isfinite(in->eff_iso) && in->eff_iso > max_iso);
+	const bool is_native_1x_wide = (in->sensor_id == 1u && !in->hw_isz_2x);
+	/* Wave 36: Stock RedMagic 10 Pro (stock_camera_logcat.txt IMG_20261209_160629/160632,
+	 * SnapLux=329..330, ISO 250..400) runs pure Titan 980 HW 5F-MFSR (MfsrPrefilter + 3..4x
+	 * MfsrBlend + MfsrEqualization + MfsrPostFilter, ~285ms, zero AI smoothing) on normal indoor
+	 * scenes with zero RAW highlight clip, instead of routing into CPU AI libmfnr_network.so!
+	 * Trigger Stock DeghostHDR on 1x Wide ONLY for genuine RAW highlight clipping (>= 1.5%),
+	 * bright outdoor backlit (lux <= 260 && dual-end adaptive_hdr), or high-ISO/night backlit
+	 * (lowlight_scene && adrc >= 2.20 && adaptive_hdr); let 160..640 indoor fall through to SPG4 HW 5F-MFSR! */
+	const bool outdoor_backlit_hdr = adaptive_hdr &&
+	    isfinite(in->lux_index) && in->lux_index > 0.0f &&
+	    in->lux_index <= (is_native_1x_wide ? 260.0f : 280.0f);
+	const bool high_iso_backlit_hdr = lowlight_scene &&
+	    isfinite(in->adrc_gain) && in->adrc_gain >= 2.20f && adaptive_hdr;
+	const bool non_1x_adrc_hdr = !is_native_1x_wide &&
+	    isfinite(in->adrc_gain) && in->adrc_gain >= adrc_thr && adaptive_hdr;
+	const bool hdr_scene = in->m3_hdr_enabled && hdr_headroom_ok &&
+	    (raw_clip_hdr || outdoor_backlit_hdr || high_iso_backlit_hdr || non_1x_adrc_hdr);
 
-	if (in->is_night && hdr_scene) {
-		/* High-contrast Night scene (neon signs + dark streets): 4N Night MFNR + 2S DeghostHDR. */
+	if (hdr_scene) {
 		out->mode = SP_M3_STILL_HDR_DGHDR_M4;
 		out->target_normal = REDWOOD_M3_MF_HDR_NORMAL_FRAMES;
 		out->target_short = REDWOOD_M3_MF_HDR_SHORT_FRAMES;
@@ -3616,7 +3813,7 @@ sp_m3_decide_still_route(const sp_m3_route_input_t *in, sp_m3_route_decision_t *
 		return;
 	}
 	if (lowlight_scene) {
-		/* Low-light (5F) or Night (8F) MFNR -> M3 Stock OpenCL -> M4 Dual-ICP OFE+IPE680. */
+		/* True low-light (Sensor ISO > 640 / UW > 400 / ISZ > 350) or Night (8F) -> Stock AI MFNR. */
 		out->mode = SP_M3_STILL_MFNR_M4;
 		out->target_normal = in->is_night ? 8u : 5u;
 		out->target_short = 0u;
@@ -3624,16 +3821,7 @@ sp_m3_decide_still_route(const sp_m3_route_input_t *in, sp_m3_route_decision_t *
 		out->target_hdr_ratio = 1.0f;
 		return;
 	}
-	if (hdr_scene) {
-		/* Bright / backlit high-contrast scene: 4N+2S DeghostHDR -> M4 Dual-ICP. */
-		out->mode = SP_M3_STILL_HDR_DGHDR_M4;
-		out->target_normal = REDWOOD_M3_MF_HDR_NORMAL_FRAMES;
-		out->target_short = REDWOOD_M3_MF_HDR_SHORT_FRAMES;
-		out->total_frames = out->target_normal + out->target_short;
-		out->target_hdr_ratio = 4.0f;
-		return;
-	}
-	/* Normal well-lit low-contrast scene: keep ultra-fast ~74ms 1F M4 Dynamic Stock OFE+IPE680! */
+	/* Well-lit daylight (<=160 ISO -> 1F M4) or normal indoor (160..640 ISO -> Titan 980 HW 5F-MFSR SPG4). */
 }
 
 static void
@@ -4791,26 +4979,22 @@ static uint32_t g_m3_mf_last_sensor_id = 0u;
 static bool g_m3_mf_breaker_tripped = false;
 static uint64_t g_swreg_seq = 0ULL;
 
-/* Soft-knee freerun LTM203/SWTMC ADRC ceiling (without HW IFE LTMDC spatial stats):
- * preserves 1:1 up to 1.80x, then gently compresses above 1.80x with 0.50x slope up to 2.40x
- * (aligning route=2 MFNR & 1F M4 midtone exposure with Stage 3 DeghostHDR & Stock Android),
- * while cam3ad_m4_build_live_scene() keeps ofe_drc_gain_dark <= 1.45x to block black washout. */
+/* Wave 39: Pass raw Stock AECXCore ADRC cleanly up to 3.00f into cam3ad M4 so ONLY
+ * cam3ad_m4_build_live_scene() applies the single authoritative soft-knee (1.35 + 0.40*(drc-1.35)
+ * <= 2.00f). Wave 38 double-clamped 3.00 -> 1.65 -> 1.47, darkening 1x Auto by -0.5 EV! */
 static inline float
 sp_clamp_freerun_adrc(float raw_drc)
 {
 	if (!isfinite(raw_drc) || raw_drc < 1.0f) {
 		return 1.0f;
 	}
-	if (raw_drc <= 1.80f) {
-		return raw_drc;
-	}
-	float k = 1.80f + 0.50f * (raw_drc - 1.80f);
-	return (k > 2.40f) ? 2.40f : k;
+	return (raw_drc > 3.00f) ? 3.00f : raw_drc;
 }
 
 void
-isp_spectra_plan_m3_still_route_ex(const struct isp *isp, const struct redwood_camera_frame *f,
+isp_spectra_plan_m3_still_route_v2(const struct isp *isp, const struct redwood_camera_frame *f,
     float hl_clip_pct, bool is_night, bool is_flash, bool is_redeye, bool hw_isz_2x,
+    float lux_index, const sp_m3_preview_luma_t *preview_luma,
     sp_m3_route_decision_t *dec_out)
 {
 	if (dec_out == NULL) {
@@ -4837,8 +5021,10 @@ isp_spectra_plan_m3_still_route_ex(const struct isp *isp, const struct redwood_c
 	    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
 	float dig = (isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
 	float raw_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
-	float clamp_drc = sp_clamp_freerun_adrc(raw_drc);
-	float eff_iso = spg4_effective_noise_iso(sensor_gain, dig, clamp_drc);
+	/* Wave 36: Route M3 AI MFNR by TRUE Sensor ISO (100 * sensor_gain * dig), NOT multiplied
+	 * by ADRC! Multiplying by ADRC inflated clean ISO 250 indoor scenes to ISO 657 > 640 and
+	 * routed sharp indoor shots into blurry CPU AI libmfnr_network.so instead of Titan 980 HW 5F-MFSR. */
+	float eff_iso = 100.0f * sensor_gain * dig;
 
 	sp_m3_route_input_t rin;
 	memset(&rin, 0, sizeof(rin));
@@ -4872,7 +5058,20 @@ isp_spectra_plan_m3_still_route_ex(const struct isp *isp, const struct redwood_c
 	rin.uw_hdr_adrc_thresh   = REDWOOD_M3_UW_DEFAULT_HDR_ADRC;
 	rin.hw_isz_2x            = (f->sensor == 1u) && hw_isz_2x;
 	rin.isz_max_m4_1f_iso    = sp_m3_isz_max_iso();
+	rin.lux_index            = (isfinite(lux_index) && lux_index > 0.0f) ? lux_index : 0.0f;
+	if (preview_luma != NULL) {
+		rin.preview_luma = *preview_luma;
+	}
 	sp_m3_decide_still_route(&rin, dec_out);
+}
+
+void
+isp_spectra_plan_m3_still_route_ex(const struct isp *isp, const struct redwood_camera_frame *f,
+    float hl_clip_pct, bool is_night, bool is_flash, bool is_redeye, bool hw_isz_2x,
+    sp_m3_route_decision_t *dec_out)
+{
+	isp_spectra_plan_m3_still_route_v2(isp, f, hl_clip_pct, is_night, is_flash, is_redeye,
+	    hw_isz_2x, 0.0f, NULL, dec_out);
 }
 
 void
@@ -4901,9 +5100,9 @@ isp_spectra_should_prefer_m4_still_ex(const struct isp *isp, const struct redwoo
 	float sensor_gain = (f->gain_unity > 0u && f->gain > 0u)
 	    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
 	float dig = (isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
-	float want_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
-	want_drc = sp_clamp_freerun_adrc(want_drc);
-	float eff_iso = spg4_effective_noise_iso(sensor_gain, dig, want_drc);
+	/* Wave 36: Compare true Sensor ISO against 1F-M4 -> Titan 980 HW 5F-MFSR (SPG4) handoff
+	 * (160 ISO on 1x OV50E40 when SPG4 is available, unless REDWOOD_M4_MAX_ISO env overrides). */
+	float eff_iso = 100.0f * sensor_gain * dig;
 
 	const bool isz_on = (f->sensor == 1u) && hw_isz_2x;
 	sp_m4_route_input_t rin;
@@ -4924,7 +5123,13 @@ isp_spectra_should_prefer_m4_still_ex(const struct isp *isp, const struct redwoo
 	rin.m4_force_all       = sp_m4_force_all() || isz_on;
 	/* Never route 2x ISZ into legacy full-frame SPG4 (which has 1x 3.0x corner LSC baked in). */
 	rin.mfnr_available     = isz_on ? false : isp_spectra_mfnr_available();
-	rin.max_iso            = isz_on ? sp_m3_isz_max_iso() : sp_m4_max_iso();
+	if (isz_on) {
+		rin.max_iso = sp_m3_isz_max_iso();
+	} else if (f->sensor == 1u && rin.mfnr_available && getenv("REDWOOD_M4_MAX_ISO") == NULL) {
+		rin.max_iso = REDWOOD_M4_1F_TO_HW_MFSR_ISO;
+	} else {
+		rin.max_iso = sp_m4_max_iso();
+	}
 	return (sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_M4);
 }
 
@@ -5086,9 +5291,10 @@ sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera
 }
 
 bool
-isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwood_camera_frame *f,
+isp_spectra_render_still_m3_mf_nv12_v2(const struct isp *isp, const struct redwood_camera_frame *f,
     const uint8_t *const *raw_frames, uint32_t num_normal, uint32_t num_short,
     const sp_m3_frame_meta_t *frame_metas, float hdr_gain, bool is_night, bool hw_isz_2x,
+    float preview_brightness, float lux_index, float cct,
     uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
     uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out)
 {
@@ -5206,6 +5412,15 @@ isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwo
 	req.adrc_gain  = m3_drc;
 	req.hdr_gain   = (num_short > 0u && isfinite(hdr_gain) && hdr_gain > 1.0f) ? hdr_gain : 1.0f;
 	req.zoom_ratio = (isfinite(isp->zoom) && isp->zoom >= 1.0f) ? isp->zoom : 1.0f;
+	if (isfinite(preview_brightness) && preview_brightness > 0.0f) {
+		req.preview_brightness = (preview_brightness > 255.0f) ? 255.0f : preview_brightness;
+	}
+	if (isfinite(lux_index) && lux_index > 0.0f) {
+		req.lux_index = lux_index;
+	}
+	if (isfinite(cct) && cct >= 1500.0f && cct <= 15000.0f) {
+		req.cct = cct;
+	}
 
 	for (uint32_t i = 0u; i < total_frames; i++) {
 		cam3ad_m3_mf_frame_slot_t *sl = &req.slots[i];
@@ -5312,13 +5527,14 @@ isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwo
 	const uint32_t stock_failed  = ((resp.resp_flags & CAM3AD_M3_RESP_F_STOCK_SO_FAILED) != 0u) ? 1u : 0u;
 	redwood_camera_say("spectra-m3: M3+M4 fusion OK sid=%u cam_id=%u route=%u N=%u+%u (used=%u+%u) %ux%u in %.1f ms "
 	    "(stock_so=%u ocl=%u ocl_disp=%u m3=%.1fms m4=%.1fms ipc=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% "
-	    "svm=%uKB rss=%uKB pred=%uMB flags=%#x)",
+	    "svm=%uKB rss=%uKB pred=%uMB pb=%.1f adrc=%.2f->%.2f flags=%#x)",
 	    f->sensor, req.camera_id, resp.route_used, num_normal, num_short, resp.normal_used, resp.short_used,
 	    width, height, total_ms, used_stock_so, used_ocl_fb, resp.ocl_dispatches,
 	    (double)(resp.m3_unpack_us + resp.m3_algo_us + resp.m3_pack_us) / 1000.0,
 	    (double)resp.m4_isp_us / 1000.0, (double)resp.total_us / 1000.0,
 	    resp.m3_snr_gain_db, resp.m3_hl_recovery_pct, resp.m3_ghost_reject_pct,
-	    resp.m3_svm_peak_kb, resp.peak_rss_kb, resp.predicted_peak_mb, resp.resp_flags);
+	    resp.m3_svm_peak_kb, resp.peak_rss_kb, resp.predicted_peak_mb,
+	    req.preview_brightness, req.adrc_gain, resp.post_m3_drc_gain, resp.resp_flags);
 	if (prefer_stock_so && used_stock_so == 0u &&
 	    resp.route_used != (uint32_t)CAM3AD_M3_ROUTE_BYPASS_1F) {
 		redwood_camera_say("spectra-m3: WARN stock_so_fallback (prefer_stock=1 used_stock_so=0 "
@@ -5326,6 +5542,18 @@ isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwo
 		    stock_failed, used_ocl_fb, f->sensor, req.camera_id, resp.route_used, resp.resp_flags);
 	}
 	return true;
+}
+
+bool
+isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *const *raw_frames, uint32_t num_normal, uint32_t num_short,
+    const sp_m3_frame_meta_t *frame_metas, float hdr_gain, bool is_night, bool hw_isz_2x,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out)
+{
+	return isp_spectra_render_still_m3_mf_nv12_v2(isp, f, raw_frames, num_normal, num_short,
+	    frame_metas, hdr_gain, is_night, hw_isz_2x, 0.0f, 0.0f, 0.0f,
+	    y, y_stride, uv, uv_stride, width, height, video_range, spectra_ms_out);
 }
 
 bool
@@ -5623,8 +5851,10 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 
 	/* Extreme handheld shake/blur (>=3 of 4 non-anchor frames rejected or blurry) -> fall back to 1F SPG3! */
 	if (spg4_should_fallback_to_single_frame(&align_res, num_frames)) {
-		redwood_camera_say("spectra-mfnr: rejected %u/%u frames (align_fail=%u blur_drop=%u); falling back to 1F SPG3",
-		    align_failed + blur_dropped, num_frames - 1u, align_failed, blur_dropped);
+		redwood_camera_say("spectra-mfnr: rejected %u/%u frames (align_fail=%u blur_drop=%u swreg=%u rej=%#x res_fail=%u gerr=%.2f werr=%.2f smin=%.3f); falling back to 1F SPG3",
+		    align_failed + blur_dropped, num_frames - 1u, align_failed, blur_dropped,
+		    align_res.used_stock_swreg ? 1u : 0u, align_res.swreg_rej_mask, align_res.swreg_res_fail,
+		    align_res.swreg_worst_gerr, align_res.swreg_worst_werr, align_res.swreg_min_sharp_ratio);
 		return false;
 	}
 

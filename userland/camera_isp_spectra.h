@@ -392,6 +392,12 @@ struct spg4_burst_align_result {
 	float    sharp_scores[SPG4_MAX_RAW_FRAMES];    /* per-frame center-weighted sharpness scores */
 	uint32_t ordered_src_idx[SPG4_MAX_RAW_FRAMES]; /* [0]=anchor, [1..N-1]=non-anchor (or anchor on drop) */
 	uint32_t ica_mats[SPG4_MAX_RAW_FRAMES][9];     /* [b] for non-anchor slot b+1 */
+	/* Wave 39 alignment rejection telemetry (for live diagnosis of Stock SWREG & DS4 residual gates) */
+	uint32_t swreg_rej_mask;
+	uint32_t swreg_res_fail;
+	float    swreg_worst_gerr;
+	float    swreg_worst_werr;
+	float    swreg_min_sharp_ratio;
 };
 
 /* Post-warp DS4 4x3 tile photometric/parallax residual verifier (catches 3D parallax & RS ghosting). */
@@ -512,7 +518,8 @@ void spg4_eval_stock_nr_asf_profile(float eff_iso, float drc_gain, bool is_mfnr,
 bool spg4_nr_target_applies(const struct spg_nr_target *t, bool filter_stage, uint32_t stage_idx);
 
 /* ---- M4 Smart Scene Routing & Default-Enable Guardrails (Host-Testable Pure-C) ---- */
-#define REDWOOD_M4_DEFAULT_MAX_ISO         640.0f
+#define REDWOOD_M4_1F_TO_HW_MFSR_ISO       160.0f /* 1x OV50E40: <=160 fast 1F M4; 160..640 Titan 980 HW 5F-MFSR (Stock parity) */
+#define REDWOOD_M4_DEFAULT_MAX_ISO         640.0f /* 1x OV50E40: >640 low-light -> Stock libmfnr_network.so AI MFNR */
 #define REDWOOD_M4_DEFAULT_FAIL_THRESHOLD  2u
 
 typedef struct sp_m4_route_input {
@@ -570,6 +577,15 @@ typedef enum sp_m3_force_mode {
 	SP_M3_FORCE_HDR  = 3,
 } sp_m3_force_mode_t;
 
+typedef struct sp_m3_preview_luma {
+	bool  valid;
+	float mean_y;          /* Mean full-range 8-bit preview Y [0..255] -> Stock ProcessHdr preview_brightness */
+	float dark_pct;        /* % preview pixels with full-range Y < 10  [0..100] */
+	float bright_pct_245;  /* % preview pixels with full-range Y > 245 [0..100] (OV50E40 adaptive_shutter) */
+	float bright_pct_240;  /* % preview pixels with full-range Y > 240 [0..100] (OV50D40 lux > 290) */
+	float bright_pct_235;  /* % preview pixels with full-range Y > 235 [0..100] (OV50D40 lux <= 290) */
+} sp_m3_preview_luma_t;
+
 typedef struct sp_m3_route_input {
 	uint32_t           sensor_id;         /* 1=OV50E40 Wide, 3=OV50D40 UW (v57 M3+M4) */
 	uint32_t           width;
@@ -605,6 +621,9 @@ typedef struct sp_m3_route_input {
 	/* v58 OV50E40 2x ISZ Mode 0 controls (zero-init keeps v56/v57 non-ISZ compat) */
 	bool               hw_isz_2x;            /* True when OV50E40 Mode 0 CSID 2x center crop active */
 	float              isz_max_m4_1f_iso;    /* <=0 => REDWOOD_M3_ISZ_DEFAULT_MAX_1F_ISO (350.0f) */
+	/* Wave 35: Stock adaptive_shutter_config.xml preview Y dual-end HDR metrics (zero-init => off) */
+	float                lux_index;          /* Live AECXCore lux_index (<=0 => 300.0f default) */
+	sp_m3_preview_luma_t preview_luma;       /* Full-range 8-bit preview Y histogram summary */
 } sp_m3_route_input_t;
 
 typedef struct sp_m3_route_decision {
@@ -661,6 +680,10 @@ bool sp_isz2x_parse_kill_switch(const char *env_val, bool off_file_exists, const
 bool sp_isz2x_should_activate(bool want_isz, bool vid_rec, bool hold_mode, float cur_lux,
     bool currently_isz, bool enabled);
 float sp_m3_bhist_highlight_clip_pct(const uint32_t *bhist_y, uint32_t num_bins);
+void sp_m3_measure_preview_luma_nv12(const uint8_t *y_plane, size_t y_stride,
+    uint32_t width, uint32_t height, bool video_range, sp_m3_preview_luma_t *out);
+bool sp_m3_adaptive_shutter_hdr_detect(uint32_t sensor_id, float lux_index,
+    const sp_m3_preview_luma_t *luma);
 float sp_m3_calc_short_exposure(uint32_t base_lines, uint32_t base_gain, uint32_t gain_unity,
     float target_ratio, uint32_t *short_lines_out, uint32_t *short_gain_out);
 void sp_m3_decide_still_route(const sp_m3_route_input_t *in, sp_m3_route_decision_t *out);
@@ -719,6 +742,10 @@ void isp_spectra_plan_m3_still_route(const struct isp *isp, const struct redwood
 void isp_spectra_plan_m3_still_route_ex(const struct isp *isp, const struct redwood_camera_frame *f,
     float hl_clip_pct, bool is_night, bool is_flash, bool is_redeye, bool hw_isz_2x,
     sp_m3_route_decision_t *dec_out);
+void isp_spectra_plan_m3_still_route_v2(const struct isp *isp, const struct redwood_camera_frame *f,
+    float hl_clip_pct, bool is_night, bool is_flash, bool is_redeye, bool hw_isz_2x,
+    float lux_index, const sp_m3_preview_luma_t *preview_luma,
+    sp_m3_route_decision_t *dec_out);
 
 /*
  * Execute v56 M3+M4 Multi-Frame Fusion (Low-Light/Night MFNR or 4N+2S DeghostHDR) via
@@ -734,6 +761,12 @@ bool isp_spectra_render_still_m3_mf_nv12(const struct isp *isp, const struct red
 bool isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwood_camera_frame *f,
     const uint8_t *const *raw_frames, uint32_t num_normal, uint32_t num_short,
     const sp_m3_frame_meta_t *frame_metas, float hdr_gain, bool is_night, bool hw_isz_2x,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out);
+bool isp_spectra_render_still_m3_mf_nv12_v2(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *const *raw_frames, uint32_t num_normal, uint32_t num_short,
+    const sp_m3_frame_meta_t *frame_metas, float hdr_gain, bool is_night, bool hw_isz_2x,
+    float preview_brightness, float lux_index, float cct,
     uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
     uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out);
 

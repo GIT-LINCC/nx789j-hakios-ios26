@@ -77,8 +77,8 @@ def gate1_static_hygiene():
         assert tok in stream_inc, f"Missing {tok} in camera_device_stream.inc"
 
     isp_c = (ROOT / "userland" / "camera_isp_spectra.c").read_text(encoding="utf-8")
-    assert "sp_clamp_freerun_adrc(" in isp_c and "return (k > 2.40f) ? 2.40f : k;" in isp_c, (
-        "camera_isp_spectra.c must apply sp_clamp_freerun_adrc() soft-knee ceiling (<= 2.40f) on freerun M4/M3-MFNR"
+    assert "sp_clamp_freerun_adrc(" in isp_c and "return (raw_drc > 3.00f) ? 3.00f : raw_drc;" in isp_c, (
+        "camera_isp_spectra.c must clamp sp_clamp_freerun_adrc() to [1.0, 3.00] so cam3ad M4 applies the single soft-knee"
     )
     assert "sp_clamp_freerun_adrc(isp->drc)" in isp_c and "m3_drc = sp_clamp_freerun_adrc(m3_drc);" in isp_c, (
         "camera_isp_spectra.c must route both sp_render_still_m4_via_cam3ad and non-HDR M3 through sp_clamp_freerun_adrc"
@@ -151,8 +151,9 @@ static void test_routing_matrix(void) {
     sp_m3_decide_still_route(&in, &dec);
     assert(dec.mode == SP_M3_STILL_MFNR_M4 && dec.target_normal == 8u && dec.target_short == 0u && dec.total_frames == 8u);
 
-    /* 4. Bright backlit ADRC=1.65 -> 4N+2S DeghostHDR */
-    in = make_base_in(); in.adrc_gain = 1.65f;
+    /* 4. Bright outdoor backlit (lux<=260 + Stock adaptive_shutter dual-end) -> 4N+2S DeghostHDR */
+    in = make_base_in(); in.adrc_gain = 1.65f; in.lux_index = 220.0f;
+    in.preview_luma.valid = true; in.preview_luma.dark_pct = 10.0f; in.preview_luma.bright_pct_245 = 1.2f;
     sp_m3_decide_still_route(&in, &dec);
     assert(dec.mode == SP_M3_STILL_HDR_DGHDR_M4 && dec.target_normal == 4u && dec.target_short == 2u && dec.total_frames == 6u);
     assert(fabsf(dec.target_hdr_ratio - 4.0f) < 1e-3f);
@@ -162,8 +163,9 @@ static void test_routing_matrix(void) {
     sp_m3_decide_still_route(&in, &dec);
     assert(dec.mode == SP_M3_STILL_HDR_DGHDR_M4 && dec.target_normal == 4u && dec.target_short == 2u);
 
-    /* 6. High-contrast Night neon -> 4N+2S Night DeghostHDR */
-    in = make_base_in(); in.is_night = true; in.eff_iso = 2400.0f; in.adrc_gain = 1.80f; in.gain = 1024u;
+    /* 6. High-contrast Night neon (is_night + ADRC>=2.20 + dual-end preview) -> 4N+2S Night DeghostHDR */
+    in = make_base_in(); in.is_night = true; in.eff_iso = 2400.0f; in.adrc_gain = 2.40f; in.gain = 1024u;
+    in.lux_index = 380.0f; in.preview_luma.valid = true; in.preview_luma.dark_pct = 20.0f; in.preview_luma.bright_pct_245 = 0.5f;
     sp_m3_decide_still_route(&in, &dec);
     assert(dec.mode == SP_M3_STILL_HDR_DGHDR_M4 && dec.target_normal == 4u && dec.target_short == 2u);
 

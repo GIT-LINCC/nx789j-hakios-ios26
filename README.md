@@ -2,7 +2,7 @@
 
 > **[简体中文](README.md) | [English](README_EN.md)** · **[GitHub Releases 刷机启动/字体镜像](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 
-> **⚠️ AI 撰写与成果口径声明**：本文档及历史提交/里程碑中的部分成果描述由 **AI 撰写或整理，部分成果表述与指标口径可能存在夸大**，或仅代表受限条件/离线单场景测试结果（例如影像部分的“5/5 原厂一致”仅验证了单场景低反差同 RAW 离线回放与基础元数据，**真实活体高反差/日常实拍目前仍与原厂红魔安卓相机存在肉眼可见差距**，正在专项攻关中）。请勿将文档中的测试通过率直接等同于全场景完美体验，一切效果请以真机实际体验为准。
+> **⚠️ AI 撰写与成果口径声明**：本文档及历史提交/里程碑中的部分成果描述由 **AI 撰写或整理，部分成果表述与指标口径可能存在夸大**，或仅代表受限条件/特定测试场景结果（例如影像模块虽已在 Wave 35–40 完成了主摄 1x Auto / 原厂 HDR / 0.5x 超广角 / 2x ISZ / 前置 UDC 的同机位暗室桌面活体实拍对账并显著缩小了与原厂的观感差距，但受限于测试场景覆盖范围与 `OFEExecuteIn.pLTMStats` 空间局部映射尚未完全接通，**全场景逆光/极端夜景/人像肤色仍可能与原厂红魔安卓相机存在差异**）。请勿将文档中的测试通过率直接等同于全场景完美体验，一切效果请以真机实际体验为准。
 
 本项目为 **努比亚红魔 10 Pro（`NX789J`，Snapdragon 8 Elite / SM8750，Adreno 830）** 运行原生 **iOS 26.6.2（`23G90`，`iPhone18,1` / `V53AP`，XNU `12377.121.6`）** 的开源源码、内核/UEFI/GPU/基带/相机补丁、构建与安全刷机工具链，采用 **Slot A（iOS 26）+ Slot B（原厂 Root Android 15，只读保底）** 无损双系统架构。
 
@@ -29,14 +29,18 @@
      - 落地系统级原生 `libredwood-vt.dylib`（`H8.videodecoder` / `HEVCH9.videoencoder`，零 `PrivateFrameworks`/零 `Metal`），支持 H.264 / HEVC 4K 与 10-bit P010/HLG 硬解硬编、ITU-T H.273 精确 VUI/CICP 透传、动态 COMV 层级与跨 PID DMA 隔离；
      - **Wave 34 根治酷安 10-bit P010 实况偶发绿屏、同步解码 `-12911` 及编码关闭超时**：内核 `iris_dec_collect_output` 在冷启 PSC 激活 `HFI_PORT_RAW` 后重置 `t0` 并将首帧 `NEED_MORE` 阈值调至 60 ms（消除首帧唯一 IDR 被提前判 `NEED_MORE`）；`iris_vt_decoder` `FinishDelayedFrames` 先走无损 `IRIS_FRAME_POLL` 避免中途触发清空 DPB 的 `HFI_CMD_DRAIN`（防止后续 P/B 帧缺失参考帧报错绿屏 `0x2000`），终态错误统一回收 pending 帧杜绝 `FigSemaphoreWaitRelative` 死锁；内核豁免 SM8750 编码器 `HFI_CMD_STOP` 回显 `HFI_CMD_START` `packet_id` 行为，将编码关闭超时由 `38` 清零至 **`0`**；
      - 同 PID SMMU/DMA 复用池 + 位深感知 `OPEN` 批预分配使 `smmu_tlb_syncs` 骤降 `-94.1%`；真机 66 路连续编解码压测（`iris_dec_test --vt` 5/5 全通 + 酷安实况 10 轮冷热态 + 全量 16 缓存视频 + 同步/异步各 10 轮，累计 **750 帧 / 522 帧 10-bit P010**）达成 **`green_hits=0`、`SYNC=10/10`、`ASYNC=10/10`、`corrupt_frames=0`、`timeouts=0`、`faults=0`、`hangs=0`、`active=0`、`dma_live=0`、`dec_avg_us=3.07 ms/f`**。
-  5. **4 摄原厂二进制优先（Stock-First `USED_STOCK_SO=1`）+ 后端同 RAW 离线对账（⚠️ 活体实拍一致仍在攻关）**：
+  5. **4 摄原厂二进制优先（Stock-First `USED_STOCK_SO=1`）+ Wave 35–40 活体实拍对账与预览降温**：
      - **内核与 ISP 原厂二进制接入**：新增只读伴生 ioctl `CAMIOC_G_EEPROM_LSC`（`1792 B`，`FP_ARITH=0`）透传 `OV50E40` 工厂 EEPROM `17×13` LSC 校准表至 `OFEExecuteIn +0x940/+0x948` 与 `lscgolden502_ofe_v2`；修通 `Tintless232` 5 处 ABI 与 `SWTMC201` 暗部双倍增益；修复 `libmfnr_network.so` 两阶段共享 `DenoisingResource`（保留原地更新的 `var_scale ≈ 1/N`）与 `MfsrPostFilter0_IPE3_cam0`（`feature2=13`, `EdgeMode=2`, `CAC=2`），以及 `MAP_SHARED` Jetsam 预算稳控；
-     - **受限口径说明（[scripts/cam_eval/run_stock_parity_5stage.py](scripts/cam_eval/run_stock_parity_5stage.py)）**：
-       - **Stage 1/2（硬件遥测）**：`OV50E40` DW9784 OIS 闭环（`ois_st=active→standby`, `vcm_sync=1`, `ois_err=0`）、原厂曝光延迟 `N+2/N+1`、`CAMIOC_G_EEPROM_LSC` 命中、`tuning_unavail=0`（尚未完成活体 3A 与安卓同机位逐项对账）；
-       - **Stage 3 (`verify_cam_m3_udc_live`)**：**`12/12 PASS`** — 实拍验证 `M3_MF_STILL (USED_STOCK_SO=1, N=6+0, flags=0x6e, svm_live=0KB, peak RSS=319.2 MiB < 368 MiB)` + 屏下前摄 `OV16A1Q` 原厂 TFLite XNNPACK（`113/113` 节点）+ `libdehaze_nvx.so`（`~37 ms`，仅校验运行与内存不崩，非画质盲测）；
-       - **Stage 4A/4B（单场景低反差同 RAW 离线回放）**：在 `slotb_gt` 静态白墙/书架单场景（`ADRC≈1.015`，使用安卓导出 RAW + 安卓 3A 参数离线回放）下，1F `seq69` 达成 `Y PSNR = 53.133 dB / SSIM = 0.9965`、5F MFSR 达成 `Y PSNR = 43.36 dB / SSIM = 0.9680 / IPE DMIs 139/139 0-Diff`；
-       - **Stage 5 (EXIF + Display P3)**：**`10.00/10 PASS`** — 4 镜头 Display P3 (`P3_D65`) 与顶层 EXIF 完整（`1x=24mm / 0.5x=14mm / Front=26mm`）；
-       - **已知实拍差距（当前最高优先级专项攻关）**：真实高反差活体实拍（如暗室发光显示器白字、高 ADRC 场景）因 `OFEExecuteIn.pLTMStats` 尚未注入真实空间分块 LTMDC 统计、高反差未切入原厂 HDR 短帧包围及红魔原生后处理/3A 差异，仍存在深色界面发灰、屏幕白字过曝粘连等与原厂红魔安卓明显不同的观感差距。
+     - **Wave 35–40 活体实拍突破与根因修复（已于 `main` 源码验证）**：
+       - **原厂 HDR（`libmfnr_network.so`, `USED_STOCK_SO=1`）活体实拍打通**：修复 `N=1` 误入浮点 ABI 导致的 `+0x271974` `SIGSEGV`、修正 `STAGE3_HDR` 真实 OpenCL SVM 预算（`140/136 MiB`，彻底消除第 11 次 `tone_map_raw` `svmAlloc` 饿死导致的全黑帧）、为 `1N+1S` 启用 `MfsrPostFilter0`（`feature2=13`）恢复清晰锐度，并对 `preview_brightness` / `adrc_gain` 去偏置与限制 `post_drc <= 1.15f`，彻底根治暗部发灰；
+       - **5F-MFSR 硬件多帧对齐与单级 ADRC 对账**：移除 `sp_clamp_freerun_adrc` 重复限幅，交由 `cam3ad` 单级软拐点（`drc <= 2.00f`）精确对齐原厂亮度；将 `spg4_verify_ds4_warp_residual` 升级为 2×2 Lucas-Kanade 梯度投影残差（免疫高 ISO 散粒噪声与屏幕 PWM 闪烁，保留 `zncc < 0.72` 鬼影拦截），使原厂 `libswregistrationalgo.so` 5F-MFSR 活体连拍零误拒（`658–1170 ms`）；同时修复 `cam3ad` 10s 空闲释放 M4 SHM 后 `cameracaptured` `SIGBUS`（`0` 崩溃）；
+       - **活体桌面高反差实拍对账（P3→sRGB 色彩转换后，剔除原厂底部白色水印条）**：
+         - **原厂红魔安卓 1x（基线）**：`Y=95.9, p50=94.6, R/G=0.975, B/G=1.064, dark_noise=0.75`；
+         - **Wave 40 iOS 1x Auto（Titan 980 5F-MFSR）**：`Y=99.9–101.9, p50=97.3–99.5, R/G=0.970–0.977, B/G=1.045–1.060, dark_noise=0.14–0.25`（色度与明暗和原厂肉眼高度接近，暗噪更低）；
+         - **Wave 40 iOS 1x 原厂 HDR（`USED_STOCK_SO=1, svm=0KB`）**：`Y=100.4, p50=100.5, R/G=0.981, B/G=1.039, clip>=253=0.45%, dk5=1.09%, sharp=14.41`（高光恢复 `90.8%`，100% 裁切显示器中文白字笔画清晰无重影无发灰）；
+         - **多镜头实拍**：`0.5x` 超广角（`OV50D40`, `USED_STOCK_SO=1, snr=+10.20 dB, sharp=16.90`）、`2x ISZ`（`cam_id=30, mode 200, sharp=28.74`，100% 裁切可分辨显示器子像素）、前置屏下 UDC（`OV16A1Q` + 原厂 TFLite + `libdehaze_nvx.so 38.6 ms`）均实拍通过；
+       - **预览 CPU 与温控优化**：优化 `cameracaptured` 30fps 预览去噪热路径后，预览 CPU 占用由 **`323.9%` 降至 `173%–203%`**（单帧渲染 `7.3–9.6 ms`），整轮 6 连拍期间 SoC 最高温由 **`74.6°C` 压降至 `57.6–64.6°C`**（GPU `56–57°C`）；
+       - **离线同 RAW 对账与剩余诚实差距**：单场景静态低反差离线回放保持 `53.133 dB (1F) / 43.36 dB (5F)`，4 镜头 Display P3 + EXIF 完整；**仍待补齐项**：`OFEExecuteIn.pLTMStats` 空间分块 LTMDC 硬件统计尚未接通，大光比户外逆光/极暗夜景/人像肤色尚未覆盖多场景双系统盲测。
   6. **5G/LTE 基带、Wi-Fi 7 (`WCN7860`)、蓝牙 5.4、音频 (`AMIC3`)、USB-C 与深度省电全面硬化**：
      - **基带**：`MPSS 587 ms` 就绪、5G ENDC/LTE/VoLTE/SMS 全通、**`HakiosBaseband wms err = 0`**、`tftp real_err = 0`、`0` SSR，严守 **`LUN 5 (sdf)` 永久只读零写入**；
      - **Wi-Fi (`WCN7860`)**：修复 `ath12k dp.h` 环形缓冲遮蔽，峰值内存 `hp_peak_kib` 压降至 **`39.1 MiB`**、`net:` 日志 `83→3` 行（`-96.4%`）、`L1SS=1`、`tx_drop=0`；补强 WPA2/RSN 4-way 握手 M1 重传 SNonce/PTK 保留与幂等 `install_key()` 短路；
@@ -61,7 +65,7 @@
 | **触控、触感与温控风扇** | ✅ 完整 | Goodix GT9916 暗屏真断电 + 亮屏并行预唤醒（`touch_sleep=2`, `240 Hz`）；AW86927 每周期一阶差分线性振感；物理静音滑块原生 HUD；红魔主动风扇 PWM 迟滞温控（`hw.nx789j_fan_auto=0/1/2`） |
 | **Wi-Fi（WCN7860）** | ✅ 完整 | `ath12k` 80 MHz 2SS + RX A-MPDU、修复 `dp.h` 环形缓冲遮蔽（`hp_peak_kib=39.1 MiB`, `net: 3 行`）、RSN M1 重传与幂等 `install_key()` 加固、Settings 秒扫、WPA2 持久化、PCIe ASPM `L1SS=1`、`tx_drop=0` |
 | **蓝牙 5.4 与音频** | ✅ 完整 | QCC2072 `3.2 Mbps` 批量 rampatch + 静默线排空与 Stage-2 HCI 重同步（**`~1.05 s` 拉起、`0` 重试、`rx_lost=0`**）、`bluetool` `posix_spawn` 零崩溃；双扬声器 `AW88261` + 听筒 + `AMIC3` 主麦 + 15 重静默 DSP 旁路 |
-| **多摄相机与录像** | 🚧 持续调优 | 4 摄已接入原厂二进制链路（`USED_STOCK_SO=1`、`CAMIOC_G_EEPROM_LSC`、Titan 980 7/7 模块、OIS 闭环、Display P3 + EXIF 完整），低反差单场景同 RAW 离线回放可达 `53.13 dB (1F) / 43.36 dB (5F)`；**但高反差/日常真实活体实拍因缺少 `pLTMStats` 空间局部映射与完整原厂多帧/HDR 策略，与红魔原厂安卓仍有明显观感差异，正专项攻关中** |
+| **多摄相机与录像** | ✅ 实拍可用（持续调优） | 4 摄原厂二进制链路（`USED_STOCK_SO=1`、`CAMIOC_G_EEPROM_LSC`、Titan 980 5F-MFSR + `libmfnr_network.so` HDR + `libdehaze_nvx.so` UDC、OIS 闭环、Display P3 + EXIF）；Wave 40 活体桌面高反差实拍 1x Auto（`p50=97.3–99.5, R/G=0.977, dkn=0.14`）与原厂 HDR（`p50=100.5, clip=0.45%, sharp=14.41`）已和原厂安卓（`p50=94.6, R/G=0.975`）高度接近，30fps 预览 CPU 降至 `173–203%` / SoC `57.6–64.6°C`；户外极端逆光/夜景与空间 `pLTMStats` 仍在持续打磨 |
 | **传感器、GNSS 与 NFC** | ✅ 完整 | SM8750 ADSP SSC 5/5 传感器（静止唤醒降 `-98%`、开机 `orient=portrait`、FastRPC `rerr=0`）；L1+L5 GNSS+EKF（`ro_diag` 自愈）；ST21NFC ISO-DEP/FeliCa 桥接；`batt_dc` 温差 `0.0°C` |
 | **待机功耗、安全与门禁** | ✅ 完整 | `core0_idle=2` + Prime CL5 门控（拒绝率 `-89.3%`）+ 暗屏 `~1.36 W`；`MiniAppleKeyStore`（`Argon2id`+`ACM`）+ `MiniMAC` 源头清零 `AppleImage4`；**`com6_forensics --strict-p1` 全绿（`P0=0 / P1=0`）** |
 | **Apple ID 与 App Store（FairPlay 自动解密）** | ✅ 完整 | 纯软件本地回环 `redwood_anisetted`（`127.0.0.1:6969`）支持 Apple ID 登录；配合 [scripts/fairplay/](scripts/fairplay/README.md) 一次性提取个人 `credential.bin`（`0600`）后，`inject_store26` Variant B SINF 透传 + `inject_fp26` 在 `installd` 80% 安装阶段同步触发 `redwood_fpdec` + `ldid` 解密重签，**下载安装结束即开零闪退**（实测 `TestFlight`/`Google One` 全通，见 [docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md)） |

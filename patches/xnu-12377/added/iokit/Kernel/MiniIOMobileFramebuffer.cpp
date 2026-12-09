@@ -583,6 +583,7 @@ public:
 	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
 	MiniIOSurface * fDefaultSurface;
 	uint32_t        fSwapID;
+	uint32_t        fSwapClientGen;         /* v58-w35: monotonic generation of active swap/VSync client */
 	uint32_t        fSwapsShown;
 	uint32_t        fLayersShown;           /* which layers the last swap had a surface in */
 	bool            fGraphics;              /* the text console has been told to stop */
@@ -2826,6 +2827,50 @@ fb_vsync_dark_leeway_ns_w14(bool panel_off, uint64_t period_ns)
 }
 /* ---- End pure v58-w14 dark 0.5Hz VSync background coalescing leeway ---------------------------- */
 
+/* ---- Pure v58-w35 overlapping backboardd crash-respawn handoff helpers (host-testable, FP_ARITH=0) ---- */
+struct fb_client_handoff_plan {
+	bool clear_committed;
+	bool advance_latched;
+	bool kick_vsync_full_rate;
+};
+
+static inline struct fb_client_handoff_plan
+fb_handoff_on_claim_w35(uint32_t prev_owner_gen, bool panel_off)
+{
+	struct fb_client_handoff_plan p;
+
+	/*
+	 * When a respawned backboardd claims swap/VSync ownership while a prior client existed
+	 * (often hundreds of ms BEFORE the dead backboardd finishes clientClose()), immediately
+	 * purge dead committed layers, advance stale unlatched swap IDs, and refresh VSync grace
+	 * so the new display server starts cleanly at full panel Hz.
+	 */
+	p.clear_committed = (prev_owner_gen != 0u);
+	p.advance_latched = (prev_owner_gen != 0u);
+	p.kick_vsync_full_rate = !panel_off;
+	return p;
+}
+
+static inline struct fb_client_handoff_plan
+fb_handoff_on_close_w35(bool used_swap_or_vsync, uint32_t client_gen,
+    uint32_t owner_gen, uint32_t remaining_clients)
+{
+	struct fb_client_handoff_plan p;
+
+	/*
+	 * Never leave an unlatched swap ID when a display server client dies.
+	 * Clear committed layers ONLY if no newer swap client has already taken over
+	 * (or zero clients remain), preventing a late-closing dead backboardd from wiping
+	 * the respawned backboardd's active committed layer table.
+	 */
+	p.clear_committed = (remaining_clients == 0u) ||
+	    (used_swap_or_vsync && client_gen != 0u && client_gen == owner_gen);
+	p.advance_latched = used_swap_or_vsync || (remaining_clients == 0u);
+	p.kick_vsync_full_rate = false;
+	return p;
+}
+/* ---- End pure v58-w35 overlapping backboardd crash-respawn handoff helpers --------------------------- */
+
 class IOMobileFramebufferUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
@@ -2840,15 +2885,20 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	uint64_t                fVSyncCount;
 	uint64_t                fVSyncTime;             /* when the refresh being waited for is due */
 	uint64_t                fVSyncLastSent;         /* timestamp of the last VSync delivered to client */
+	uint32_t                fMySwapGen;             /* v58-w35: generation claimed when swapping/VSyncing */
+	bool                    fUsedSwapOrVSync;
 	bool                    fVSyncRunning;
 	bool                    fClosed;
 
 	static void vsyncFired(thread_call_param_t self, thread_call_param_t unused);
 	void vsync(void);
 	void armVSync(void);
+	void claimSwapClient(void);
 
 public:
 	IOMobileFramebuffer * owner(void) const { return fOwner; }
+	uint32_t swapClientGen(void) const { return __atomic_load_n(&fMySwapGen, __ATOMIC_ACQUIRE); }
+	bool usedSwapOrVSync(void) const { return __atomic_load_n(&fUsedSwapOrVSync, __ATOMIC_ACQUIRE); }
 	void wakeVSyncOnPanelOn(void);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
@@ -2907,9 +2957,59 @@ fbUnregisterClient(IOMobileFramebufferUserClient * client)
 		}
 	}
 	IOLockUnlock(gFBClientsLock);
-	/* v58-w33: clear committed layers ONLY after gFBClientsLock is released (zero lock nesting). */
-	if (removed && remaining == 0u && client->owner() != NULL) {
-		client->owner()->clearCommittedLayers();
+	/* v58-w35: run handoff cleanup strictly AFTER releasing gFBClientsLock (zero lock nesting). */
+	if (removed && client->owner() != NULL) {
+		IOMobileFramebuffer * owner = client->owner();
+		uint32_t ownerGen = __atomic_load_n(&owner->fSwapClientGen, __ATOMIC_ACQUIRE);
+		struct fb_client_handoff_plan plan = fb_handoff_on_close_w35(
+		    client->usedSwapOrVSync(), client->swapClientGen(), ownerGen, remaining);
+
+		if (plan.clear_committed) {
+			owner->clearCommittedLayers();
+		}
+		if (plan.advance_latched) {
+			owner->advanceSwapLatchedToCurrent();
+		}
+	}
+}
+
+void
+IOMobileFramebufferUserClient::claimSwapClient(void)
+{
+	if (__atomic_load_n(&fMySwapGen, __ATOMIC_ACQUIRE) != 0u || fOwner == NULL || fLock == NULL) {
+		return;
+	}
+	uint32_t prevGen = 0u, newGen = 0u;
+	bool claimed = false;
+
+	IOLockLock(fLock);
+	if (!fClosed && __atomic_load_n(&fMySwapGen, __ATOMIC_RELAXED) == 0u) {
+		prevGen = __atomic_fetch_add(&fOwner->fSwapClientGen, 1u, __ATOMIC_ACQ_REL);
+		newGen = prevGen + 1u;
+		__atomic_store_n(&fUsedSwapOrVSync, true, __ATOMIC_RELEASE);
+		__atomic_store_n(&fMySwapGen, newGen, __ATOMIC_RELEASE);
+		claimed = true;
+	}
+	IOLockUnlock(fLock);
+	if (!claimed) {
+		return;
+	}
+	struct fb_client_handoff_plan plan = fb_handoff_on_claim_w35(prevGen, hakios_dada_panel_is_off());
+	if (plan.clear_committed) {
+		fOwner->clearCommittedLayers();
+	}
+	if (plan.advance_latched) {
+		fOwner->advanceSwapLatchedToCurrent();
+	}
+	if (plan.kick_vsync_full_rate) {
+		__atomic_store_n(&gFBLastPresentAbs, mach_absolute_time(), __ATOMIC_RELAXED);
+		__atomic_store_n(&gFBVsyncSlowed, 0u, __ATOMIC_RELEASE);
+	}
+	if (prevGen != 0u) {
+		char procname[32] = "?";
+		proc_selfname(procname, sizeof(procname));
+		IOLog("MiniIOMobileFramebuffer: display handoff gen %u -> %u by %s[%d] (cleared stale layers & latched swaps)\n",
+		    prevGen, newGen, procname, proc_selfpid());
 	}
 }
 
@@ -3250,6 +3350,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		if (args->scalarOutputCount < 1) {
 			return kIOReturnBadArgument;
 		}
+		claimSwapClient();
 		out[0] = OSIncrementAtomic(&fOwner->fSwapID) + 1;
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
@@ -3258,6 +3359,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		if (hakios_dada_panel_is_shutting_down()) {
 			return kIOReturnSuccess;
 		}
+		claimSwapClient();
 		if (args->structureInput == NULL || args->structureInputSize < SWAP_SIZE) {
 			IOLog("MiniIOMobileFramebuffer: swap request of %u bytes, expected %u\n", args->structureInputSize, SWAP_SIZE);
 			return kIOReturnBadArgument;
@@ -3319,6 +3421,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */
 		if (args->scalarInputCount < 3 || in[2] >= kFBNotifyTypes) {
 			return kIOReturnBadArgument;
+		}
+		if (in[2] == kFBNotifyVSync && in[0] != 0) {
+			claimSwapClient();
 		}
 		IOLockLock(fLock);
 		fCallbacks[in[2]] = in[0];
