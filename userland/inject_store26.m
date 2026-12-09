@@ -24,13 +24,16 @@
  */
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -38,6 +41,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -368,6 +372,7 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 	    strcmp(base, "AppStoreDaemon") == 0 ||
 	    strcmp(base, "AccountsDaemon") == 0 ||
 	    strcmp(base, "AuthKit") == 0 ||
+	    strcmp(base, "AuthKitDaemon") == 0 ||
 	    strcmp(base, "AppleAccount") == 0 ||
 	    strcmp(base, "StoreServices") == 0 ||
 	    strcmp(base, "iTunesStore") == 0;
@@ -2097,6 +2102,428 @@ rw_mg_pick_hook_pc(
 		return true;
 	}
 	return false;
+}
+
+/*
+ * Stage 1 non-SEP iCloud auth helpers:
+ *   - Process scoping for BAA exclusion/fill (akd/Preferences/appleaccountd/accountsd)
+ *     and AAAbsintheSigner diagnostics/bridge (Preferences/appleaccountd).
+ *   - Strict APNs device token hex validator (64..128 even hex chars -> lowercase).
+ *   - Optional loopback-only NAC signer config parser (/private/var/hakios_sapd/nac_signer.conf).
+ */
+#define RW_APNS_TOKEN_PATH            "/private/var/hakios_sapd/apns_token.txt"
+#define RW_APNS_TOKEN_MIN_HEX         64u
+#define RW_APNS_TOKEN_MAX_HEX         128u
+#define RW_APNS_TOKEN_MAX_FILE_BYTES  256LL
+#define RW_APNS_TOKEN_CACHE_TTL_MS    5000LL
+
+#define RW_NAC_SIGNER_CONF_PATH       "/private/var/hakios_sapd/nac_signer.conf"
+#define RW_NAC_SIGNER_CONF_MAX_BYTES  512LL
+#define RW_NAC_SIGNER_CONF_CACHE_MS   5000LL
+#define RW_NAC_SIGNER_MAX_BODY_BYTES  (1024u * 1024u)
+#define RW_NAC_SIGNER_MAX_REPLY_BYTES 32768u
+#define RW_NAC_SIGNER_NONCE_MIN_LEN   8u
+#define RW_NAC_SIGNER_NONCE_MAX_LEN   128u
+
+#define RW_POSIX_MODE_IFMT            0170000u
+#define RW_POSIX_MODE_IFREG           0100000u
+#define RW_POSIX_MODE_IWGRP           0000020u
+#define RW_POSIX_MODE_IWOTH           0000002u
+
+static inline __attribute__((unused)) bool
+rw_proc_wants_baa_hooks(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "akd") == 0 ||
+	       strcmp(proc, "Preferences") == 0 ||
+	       strcmp(proc, "appleaccountd") == 0 ||
+	       strcmp(proc, "accountsd") == 0;
+}
+
+static inline __attribute__((unused)) bool
+rw_proc_wants_nac_signer_hooks(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "Preferences") == 0 ||
+	       strcmp(proc, "appleaccountd") == 0;
+}
+
+static inline __attribute__((unused)) bool
+rw_baa_should_exclude(bool is_baa_proc, bool anisette_enabled)
+{
+	return is_baa_proc && anisette_enabled;
+}
+
+typedef enum {
+	RW_BAA_HDRS_PASSTHROUGH = 0,
+	RW_BAA_HDRS_USE_SNAPSHOT = 1,
+	RW_BAA_HDRS_MERGE_SNAPSHOT = 2,
+} rw_baa_hdrs_action_t;
+
+static inline __attribute__((unused)) rw_baa_hdrs_action_t
+rw_baa_all_headers_decide(
+    bool anisette_enabled,
+    bool orig_is_dict,
+    bool orig_has_md,
+    bool orig_has_mdm,
+    bool orig_has_rinfo,
+    bool has_snapshot)
+{
+	if (!anisette_enabled || !has_snapshot) {
+		return RW_BAA_HDRS_PASSTHROUGH;
+	}
+	if (!orig_is_dict) {
+		return RW_BAA_HDRS_USE_SNAPSHOT;
+	}
+	if (!orig_has_md || !orig_has_mdm || !orig_has_rinfo) {
+		return RW_BAA_HDRS_MERGE_SNAPSHOT;
+	}
+	return RW_BAA_HDRS_PASSTHROUGH;
+}
+
+static inline __attribute__((unused)) bool
+rw_aa_should_skip_absinthe_ex(bool anisette_enabled, bool has_completion, bool nac_bridge_active)
+{
+	if (nac_bridge_active) {
+		return false;
+	}
+	return rw_aa_should_skip_absinthe(anisette_enabled, has_completion);
+}
+
+static inline __attribute__((unused)) bool
+rw_cache_is_fresh(int64_t cached_at_ms, int64_t now_ms, int64_t ttl_ms)
+{
+	if (cached_at_ms <= 0LL || ttl_ms <= 0LL || now_ms < cached_at_ms) {
+		return false;
+	}
+	return (now_ms - cached_at_ms) < ttl_ms;
+}
+
+static inline __attribute__((unused)) bool
+rw_apns_token_validate_stat(uint32_t st_mode, int64_t st_size)
+{
+	if ((st_mode & RW_POSIX_MODE_IFMT) != RW_POSIX_MODE_IFREG) {
+		return false;
+	}
+	if ((st_mode & (RW_POSIX_MODE_IWGRP | RW_POSIX_MODE_IWOTH)) != 0u) {
+		return false;
+	}
+	if (st_size < (int64_t)RW_APNS_TOKEN_MIN_HEX || st_size > RW_APNS_TOKEN_MAX_FILE_BYTES) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Strictly validate an APNs device token hex string:
+ *   - 64..128 even hex characters, normalized to lowercase.
+ *   - Rejects leading/embedded/trailing spaces/tabs, non-hex characters, odd lengths,
+ *     multi-line payloads, or out-of-range lengths.
+ *   - Allows at most a single trailing LF or CRLF line terminator (POSIX text file).
+ */
+static inline __attribute__((unused)) bool
+rw_apns_parse_token_hex(const char *raw, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) {
+		out[0] = '\0';
+	}
+	if (raw == NULL || out == NULL || cap <= RW_APNS_TOKEN_MAX_HEX) {
+		return false;
+	}
+	size_t n = 0u;
+	size_t i = 0u;
+	for (; raw[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)raw[i];
+		if (c == '\r' || c == '\n') {
+			if (c == '\r') {
+				if (raw[i + 1u] != '\n' || raw[i + 2u] != '\0') {
+					out[0] = '\0';
+					return false;
+				}
+			} else if (raw[i + 1u] != '\0') {
+				out[0] = '\0';
+				return false;
+			}
+			break;
+		}
+		if (n >= RW_APNS_TOKEN_MAX_HEX) {
+			out[0] = '\0';
+			return false;
+		}
+		if (c >= '0' && c <= '9') {
+			out[n++] = (char)c;
+		} else if (c >= 'a' && c <= 'f') {
+			out[n++] = (char)c;
+		} else if (c >= 'A' && c <= 'F') {
+			out[n++] = (char)(c + ('a' - 'A'));
+		} else {
+			out[0] = '\0';
+			return false;
+		}
+	}
+	if (n < RW_APNS_TOKEN_MIN_HEX || n > RW_APNS_TOKEN_MAX_HEX || (n & 1u) != 0u) {
+		out[0] = '\0';
+		return false;
+	}
+	out[n] = '\0';
+	return true;
+}
+
+typedef struct {
+	bool bridge_enabled;
+	bool diag_enabled;
+	uint16_t port;
+	char nonce[RW_NAC_SIGNER_NONCE_MAX_LEN + 1u];
+} rw_nac_signer_conf_t;
+
+static inline __attribute__((unused)) bool
+rw_nac_conf_validate_stat(uint32_t st_mode, uint32_t st_uid, int64_t st_size)
+{
+	if ((st_mode & RW_POSIX_MODE_IFMT) != RW_POSIX_MODE_IFREG) {
+		return false;
+	}
+	if (st_uid != 0u) {
+		return false;
+	}
+	if ((st_mode & (RW_POSIX_MODE_IWGRP | RW_POSIX_MODE_IWOTH)) != 0u) {
+		return false;
+	}
+	if (st_size <= 0LL || st_size > RW_NAC_SIGNER_CONF_MAX_BYTES) {
+		return false;
+	}
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_nac_parse_loopback_endpoint(const char *val, size_t len, uint16_t *port_out)
+{
+	static const char k_lo[] = "127.0.0.1:";
+	const size_t k_lo_len = sizeof(k_lo) - 1u;
+	if (port_out != NULL) {
+		*port_out = 0u;
+	}
+	if (val == NULL || port_out == NULL || len <= k_lo_len || len > k_lo_len + 5u) {
+		return false;
+	}
+	if (memcmp(val, k_lo, k_lo_len) != 0) {
+		return false;
+	}
+	uint32_t port = 0u;
+	for (size_t i = k_lo_len; i < len; i++) {
+		unsigned char c = (unsigned char)val[i];
+		if (c < '0' || c > '9') {
+			return false;
+		}
+		port = port * 10u + (uint32_t)(c - '0');
+		if (port > 65535u) {
+			return false;
+		}
+	}
+	if (port == 0u || port > 65535u) {
+		return false;
+	}
+	*port_out = (uint16_t)port;
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_nac_validate_nonce(const char *val, size_t len, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) {
+		out[0] = '\0';
+	}
+	if (val == NULL || out == NULL || cap <= RW_NAC_SIGNER_NONCE_MAX_LEN) {
+		return false;
+	}
+	if (len < RW_NAC_SIGNER_NONCE_MIN_LEN || len > RW_NAC_SIGNER_NONCE_MAX_LEN) {
+		return false;
+	}
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)val[i];
+		bool ok = (c >= '0' && c <= '9') ||
+		    (c >= 'a' && c <= 'z') ||
+		    (c >= 'A' && c <= 'Z') ||
+		    c == '-' || c == '_' || c == '.';
+		if (!ok) {
+			out[0] = '\0';
+			return false;
+		}
+		out[i] = (char)c;
+	}
+	out[len] = '\0';
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_nac_parse_bool_tok(const char *val, size_t len, bool *out_val)
+{
+	if (val == NULL || out_val == NULL || len == 0u || len > 5u) {
+		return false;
+	}
+	if (len == 1u && val[0] == '1') {
+		*out_val = true;
+		return true;
+	}
+	if (len == 1u && val[0] == '0') {
+		*out_val = false;
+		return true;
+	}
+	char lo[8];
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)val[i];
+		lo[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : (char)c;
+	}
+	lo[len] = '\0';
+	if (strcmp(lo, "on") == 0 || strcmp(lo, "true") == 0 || strcmp(lo, "yes") == 0) {
+		*out_val = true;
+		return true;
+	}
+	if (strcmp(lo, "off") == 0 || strcmp(lo, "false") == 0 || strcmp(lo, "no") == 0) {
+		*out_val = false;
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Parse /private/var/hakios_sapd/nac_signer.conf:
+ *   Supported key=value lines (comments start with '#', blank lines ignored):
+ *     endpoint=127.0.0.1:<port>
+ *     nonce=<8..128 safe ASCII token>
+ *     diag=0|1|on|off|true|false
+ *     enabled=0|1|on|off|true|false  (optional; defaults to enabled when endpoint+nonce present)
+ *   Also accepts a single-line shorthand: "127.0.0.1:<port> <nonce>"
+ *   Bridge activates ONLY when a valid 127.0.0.1:<port> AND a valid nonce are both configured
+ *   and enabled is not explicitly false. Any malformed endpoint/nonce disables bridge safely.
+ */
+static inline __attribute__((unused)) bool
+rw_nac_signer_parse_conf(const char *raw, size_t raw_len, rw_nac_signer_conf_t *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (raw == NULL || raw_len == 0u || raw_len > (size_t)RW_NAC_SIGNER_CONF_MAX_BYTES) {
+		return false;
+	}
+	bool has_endpoint = false;
+	bool has_nonce = false;
+	bool explicitly_disabled = false;
+	bool invalid_bridge_field = false;
+	uint16_t parsed_port = 0u;
+	char parsed_nonce[RW_NAC_SIGNER_NONCE_MAX_LEN + 1u];
+	parsed_nonce[0] = '\0';
+
+	size_t pos = 0u;
+	while (pos < raw_len) {
+		size_t line_start = pos;
+		while (pos < raw_len && raw[pos] != '\n') {
+			if (raw[pos] == '\0') {
+				memset(out, 0, sizeof(*out));
+				return false;
+			}
+			pos++;
+		}
+		size_t line_end = pos;
+		if (pos < raw_len && raw[pos] == '\n') {
+			pos++;
+		}
+		if (line_end > line_start && raw[line_end - 1u] == '\r') {
+			line_end--;
+		}
+		while (line_start < line_end && (raw[line_start] == ' ' || raw[line_start] == '\t')) {
+			line_start++;
+		}
+		while (line_end > line_start && (raw[line_end - 1u] == ' ' || raw[line_end - 1u] == '\t')) {
+			line_end--;
+		}
+		if (line_start >= line_end || raw[line_start] == '#') {
+			continue;
+		}
+		const char *line = raw + line_start;
+		size_t llen = line_end - line_start;
+
+		const char *eq = (const char *)memchr(line, '=', llen);
+		if (eq != NULL) {
+			size_t klen = (size_t)(eq - line);
+			while (klen > 0u && (line[klen - 1u] == ' ' || line[klen - 1u] == '\t')) {
+				klen--;
+			}
+			const char *val = eq + 1;
+			size_t vlen = llen - (size_t)(val - line);
+			while (vlen > 0u && (*val == ' ' || *val == '\t')) {
+				val++;
+				vlen--;
+			}
+			while (vlen > 0u && (val[vlen - 1u] == ' ' || val[vlen - 1u] == '\t')) {
+				vlen--;
+			}
+			if (klen == 8u && memcmp(line, "endpoint", 8u) == 0) {
+				if (rw_nac_parse_loopback_endpoint(val, vlen, &parsed_port)) {
+					has_endpoint = true;
+				} else {
+					invalid_bridge_field = true;
+				}
+			} else if (klen == 5u && memcmp(line, "nonce", 5u) == 0) {
+				if (rw_nac_validate_nonce(val, vlen, parsed_nonce, sizeof(parsed_nonce))) {
+					has_nonce = true;
+				} else {
+					invalid_bridge_field = true;
+				}
+			} else if (klen == 4u && memcmp(line, "diag", 4u) == 0) {
+				bool dv = false;
+				if (rw_nac_parse_bool_tok(val, vlen, &dv)) {
+					out->diag_enabled = dv;
+				}
+			} else if (klen == 7u && memcmp(line, "enabled", 7u) == 0) {
+				bool ev = false;
+				if (rw_nac_parse_bool_tok(val, vlen, &ev)) {
+					if (!ev) {
+						explicitly_disabled = true;
+					}
+				} else {
+					invalid_bridge_field = true;
+				}
+			}
+		} else {
+			/* Shorthand: "127.0.0.1:<port> <nonce>" */
+			size_t sp = 0u;
+			while (sp < llen && line[sp] != ' ' && line[sp] != '\t') {
+				sp++;
+			}
+			if (sp == 0u || sp >= llen) {
+				bool ev = false;
+				if (rw_nac_parse_bool_tok(line, llen, &ev) && !ev) {
+					explicitly_disabled = true;
+				} else {
+					invalid_bridge_field = true;
+				}
+				continue;
+			}
+			size_t nstart = sp;
+			while (nstart < llen && (line[nstart] == ' ' || line[nstart] == '\t')) {
+				nstart++;
+			}
+			if (rw_nac_parse_loopback_endpoint(line, sp, &parsed_port) &&
+			    rw_nac_validate_nonce(line + nstart, llen - nstart, parsed_nonce, sizeof(parsed_nonce))) {
+				has_endpoint = true;
+				has_nonce = true;
+			} else {
+				invalid_bridge_field = true;
+			}
+		}
+	}
+
+	if (!explicitly_disabled && !invalid_bridge_field && has_endpoint && has_nonce) {
+		out->bridge_enabled = true;
+		out->port = parsed_port;
+		memcpy(out->nonce, parsed_nonce, strlen(parsed_nonce) + 1u);
+	}
+	return out->bridge_enabled || out->diag_enabled;
 }
 /* END RW_V54_AUTH_LOGIC */
 
@@ -5289,6 +5716,237 @@ rw_build_ak_baa_attestation_data(NSDictionary *hdrs)
 	return baa;
 }
 
+_Static_assert(RW_POSIX_MODE_IFMT == (uint32_t)S_IFMT &&
+    RW_POSIX_MODE_IFREG == (uint32_t)S_IFREG &&
+    RW_POSIX_MODE_IWGRP == (uint32_t)S_IWGRP &&
+    RW_POSIX_MODE_IWOTH == (uint32_t)S_IWOTH,
+    "POSIX stat mode bit constants mismatch");
+
+/*
+ * Stage 1 non-SEP iCloud auth BAA exclusion & AKBAAAttestationData population hooks.
+ * Strictly scoped to akd / Preferences / appleaccountd / accountsd when Anisette relay is enabled.
+ */
+static _Thread_local int t_in_baa_hook = 0;
+static uint32_t g_baa_log_cnt = 0;
+
+static bool
+rw_baa_has_mid_otp(id obj)
+{
+	if (obj == nil) {
+		return false;
+	}
+	SEL midSel = sel_registerName("machineID");
+	SEL otpSel = sel_registerName("oneTimePassword");
+	if (![obj respondsToSelector:midSel] || ![obj respondsToSelector:otpSel]) {
+		return false;
+	}
+	id mid = ((id (*)(id, SEL))objc_msgSend)(obj, midSel);
+	id otp = ((id (*)(id, SEL))objc_msgSend)(obj, otpSel);
+	return [mid isKindOfClass:[NSString class]] && [(NSString *)mid length] > 0 &&
+	       [otp isKindOfClass:[NSString class]] && [(NSString *)otp length] > 0;
+}
+
+static void
+rw_baa_fill_from_hdrs(id baa, NSDictionary *hdrs)
+{
+	if (baa == nil || hdrs == nil) {
+		return;
+	}
+	id midObj = hdrs[@"X-Apple-I-MD-M"];
+	id otpObj = hdrs[@"X-Apple-I-MD"];
+	if (![midObj isKindOfClass:[NSString class]] || [(NSString *)midObj length] == 0 ||
+	    ![otpObj isKindOfClass:[NSString class]] || [(NSString *)otpObj length] == 0) {
+		return;
+	}
+	NSString *rinfoStr = [hdrs[@"X-Apple-I-MD-RINFO"] isKindOfClass:[NSString class]]
+	    ? (NSString *)hdrs[@"X-Apple-I-MD-RINFO"] : nil;
+	uint64_t rinfo = rw_anisette_parse_rinfo(rinfoStr != nil ? rinfoStr.UTF8String : NULL);
+
+	SEL setMid = sel_registerName("setMachineID:");
+	SEL setOtp = sel_registerName("setOneTimePassword:");
+	SEL setRi = sel_registerName("setRoutingInfo:");
+	SEL setExcl = sel_registerName("setClientOrHostExcludesBAA:");
+	if ([baa respondsToSelector:setMid]) {
+		((void (*)(id, SEL, id))objc_msgSend)(baa, setMid, midObj);
+	}
+	if ([baa respondsToSelector:setOtp]) {
+		((void (*)(id, SEL, id))objc_msgSend)(baa, setOtp, otpObj);
+	}
+	if ([baa respondsToSelector:setRi]) {
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(baa, setRi, rinfo);
+	}
+	if ([baa respondsToSelector:setExcl]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(baa, setExcl, YES);
+	}
+}
+
+static BOOL (*orig_ak_device_strong_id)(id, SEL);
+static BOOL
+hook_ak_device_strong_id(id self, SEL _cmd)
+{
+	if (rw_baa_should_exclude(rw_proc_wants_baa_hooks(g_proc), rw_anisette_configured_url() != nil)) {
+		if (g_store_verbose && __atomic_fetch_add(&g_baa_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+			rw_log("redwood_store[%s]: AKDevice.isStrongDeviceIdentitySupported -> NO\n", g_proc);
+		}
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ak_device_strong_id, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+static void (*orig_ak_should_exclude_baa)(id, SEL, id, id, void (^)(BOOL, NSError *));
+static void
+hook_ak_should_exclude_baa(id self, SEL _cmd, id procName, id hostName, void (^completion)(BOOL, NSError *))
+{
+	if (rw_baa_should_exclude(rw_proc_wants_baa_hooks(g_proc), rw_anisette_configured_url() != nil)) {
+		if (completion != nil) {
+			void (^cb)(BOOL, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(YES, nil);
+			});
+		}
+		if (g_store_verbose && __atomic_fetch_add(&g_baa_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+			rw_log("redwood_store[%s]: AKStrongDeviceIdentitySigner _shouldExcludeBAA -> YES\n", g_proc);
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL, id, id, void (^)(BOOL, NSError *)) =
+	    __atomic_load_n(&orig_ak_should_exclude_baa, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, procName, hostName, completion);
+	}
+}
+
+static BOOL (*orig_nat_vm_baa_exempt)(id, SEL);
+static BOOL
+hook_nat_vm_baa_exempt(id self, SEL _cmd)
+{
+	if (rw_baa_should_exclude(rw_proc_wants_baa_hooks(g_proc), rw_anisette_configured_url() != nil)) {
+		if (g_store_verbose && __atomic_fetch_add(&g_baa_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+			rw_log("redwood_store[%s]: AKNativeAnisetteService._isProcessExemptedFromVMBAA -> YES\n", g_proc);
+		}
+		return YES;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_nat_vm_baa_exempt, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+static void (*orig_baa_update_from_anisette)(id, SEL, id);
+static void
+hook_baa_update_from_anisette(id self, SEL _cmd, id anisetteData)
+{
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_baa_update_from_anisette, __ATOMIC_ACQUIRE);
+	if (t_in_baa_hook > 0 || !rw_baa_should_exclude(rw_proc_wants_baa_hooks(g_proc),
+	        rw_anisette_configured_url() != nil)) {
+		if (orig_fn != NULL) {
+			orig_fn(self, _cmd, anisetteData);
+		}
+		return;
+	}
+	t_in_baa_hook++;
+	NSDictionary *hdrs = nil;
+	id useData = anisetteData;
+	if (!rw_baa_has_mid_otp(useData)) {
+		hdrs = rw_fetch_anisette_headers();
+		id made = rw_build_ak_anisette_data(hdrs);
+		if (made != nil) {
+			useData = made;
+		}
+	}
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, useData);
+	}
+	if (!rw_baa_has_mid_otp(self)) {
+		if (hdrs == nil) {
+			hdrs = rw_fetch_anisette_headers();
+		}
+		rw_baa_fill_from_hdrs(self, hdrs);
+	}
+	t_in_baa_hook--;
+}
+
+static void (*orig_baa_encode_with_coder)(id, SEL, id);
+static void
+hook_baa_encode_with_coder(id self, SEL _cmd, id coder)
+{
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_baa_encode_with_coder, __ATOMIC_ACQUIRE);
+	if (t_in_baa_hook == 0 && rw_baa_should_exclude(rw_proc_wants_baa_hooks(g_proc),
+	        rw_anisette_configured_url() != nil)) {
+		t_in_baa_hook++;
+		if (!rw_baa_has_mid_otp(self)) {
+			NSDictionary *hdrs = rw_fetch_anisette_headers();
+			if (hdrs != nil) {
+				rw_baa_fill_from_hdrs(self, hdrs);
+				if (__atomic_fetch_add(&g_baa_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+					rw_log("redwood_store[%s]: AKBAAAttestationData encodeWithCoder filled from Anisette snapshot\n",
+					    g_proc);
+				}
+			}
+		}
+		t_in_baa_hook--;
+	}
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, coder);
+	}
+}
+
+static NSDictionary *(*orig_baa_all_headers)(id, SEL);
+static NSDictionary *
+hook_baa_all_headers(id self, SEL _cmd)
+{
+	NSDictionary *(*orig_fn)(id, SEL) = __atomic_load_n(&orig_baa_all_headers, __ATOMIC_ACQUIRE);
+	bool active = (t_in_baa_hook == 0) &&
+	    rw_baa_should_exclude(rw_proc_wants_baa_hooks(g_proc), rw_anisette_configured_url() != nil);
+	if (!active) {
+		return orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	}
+	t_in_baa_hook++;
+	NSDictionary *hdrs = nil;
+	if (!rw_baa_has_mid_otp(self)) {
+		hdrs = rw_fetch_anisette_headers();
+		rw_baa_fill_from_hdrs(self, hdrs);
+	}
+	NSDictionary *origDict = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	bool origIsDict = [origDict isKindOfClass:[NSDictionary class]];
+	bool origHasMd = origIsDict &&
+	    [origDict[@"X-Apple-I-MD"] isKindOfClass:[NSString class]] &&
+	    [(NSString *)origDict[@"X-Apple-I-MD"] length] > 0;
+	bool origHasMdm = origIsDict &&
+	    [origDict[@"X-Apple-I-MD-M"] isKindOfClass:[NSString class]] &&
+	    [(NSString *)origDict[@"X-Apple-I-MD-M"] length] > 0;
+	bool origHasRinfo = origIsDict &&
+	    (([origDict[@"X-Apple-I-MD-RINFO"] isKindOfClass:[NSString class]] &&
+	      [(NSString *)origDict[@"X-Apple-I-MD-RINFO"] length] > 0) ||
+	     [origDict[@"X-Apple-I-MD-RINFO"] isKindOfClass:[NSNumber class]]);
+
+	if ((!origIsDict || !origHasMd || !origHasMdm || !origHasRinfo) && hdrs == nil) {
+		hdrs = rw_fetch_anisette_headers();
+	}
+	rw_baa_hdrs_action_t act = rw_baa_all_headers_decide(
+	    true, origIsDict, origHasMd, origHasMdm, origHasRinfo, hdrs != nil);
+	NSDictionary *result = origDict;
+	if (act == RW_BAA_HDRS_USE_SNAPSHOT) {
+		if (__atomic_fetch_add(&g_baa_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+			rw_log("redwood_store[%s]: AKBAAAttestationData allHeaders orig=nil -> snapshot fallback\n", g_proc);
+		}
+		result = [hdrs copy];
+	} else if (act == RW_BAA_HDRS_MERGE_SNAPSHOT) {
+		NSMutableDictionary *merged = [NSMutableDictionary dictionaryWithDictionary:origDict];
+		for (NSString *k in hdrs) {
+			id v = hdrs[k];
+			if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+				merged[k] = v;
+			}
+		}
+		if (__atomic_fetch_add(&g_baa_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+			rw_log("redwood_store[%s]: AKBAAAttestationData allHeaders merged missing Anisette keys\n", g_proc);
+		}
+		result = [merged copy];
+	}
+	t_in_baa_hook--;
+	return result;
+}
+
 /* AKNativeAnisetteService hooks (inside akd) */
 static void (*orig_nat_fetch)(id, SEL, BOOL, void (^)(id, NSError *));
 static void
@@ -6688,6 +7346,90 @@ hook_ak_public_aps_token(id self, SEL _cmd)
 }
 
 /*
+ * Stage 1 APNs Token injection for -[AKAppleIDPushHelperService publicAPSTokenString].
+ * Reads /private/var/hakios_sapd/apns_token.txt (0644, 64..128 even hex chars) with a
+ * short 5s monotonic TTL cache. When absent or invalid, transparently delegates to orig
+ * without ever fabricating an invalid token string.
+ */
+static pthread_mutex_t g_apns_tok_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_apns_tok_cached_at_ms = 0LL;
+static bool g_apns_tok_valid = false;
+static char g_apns_tok_buf[RW_APNS_TOKEN_MAX_HEX + 1u];
+static uint32_t g_apns_tok_log_cnt = 0;
+
+static bool
+rw_read_cached_apns_token(char *out, size_t cap)
+{
+	if (out == NULL || cap <= RW_APNS_TOKEN_MAX_HEX) {
+		return false;
+	}
+	out[0] = '\0';
+	int64_t now_ms = rw_monotonic_ms();
+	pthread_mutex_lock(&g_apns_tok_mu);
+	if (rw_cache_is_fresh(g_apns_tok_cached_at_ms, now_ms, RW_APNS_TOKEN_CACHE_TTL_MS)) {
+		bool ok = g_apns_tok_valid;
+		if (ok) {
+			strlcpy(out, g_apns_tok_buf, cap);
+		}
+		pthread_mutex_unlock(&g_apns_tok_mu);
+		return ok;
+	}
+	pthread_mutex_unlock(&g_apns_tok_mu);
+
+	char parsed[RW_APNS_TOKEN_MAX_HEX + 1u];
+	parsed[0] = '\0';
+	bool valid = false;
+	int fd = rw_open_retry(RW_APNS_TOKEN_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 &&
+		    rw_apns_token_validate_stat((uint32_t)st.st_mode, (int64_t)st.st_size)) {
+			char raw[RW_APNS_TOKEN_MAX_FILE_BYTES + 1];
+			ssize_t n;
+			do {
+				n = read(fd, raw, (size_t)RW_APNS_TOKEN_MAX_FILE_BYTES);
+			} while (n < 0 && errno == EINTR);
+			if (n > 0) {
+				raw[n] = '\0';
+				valid = rw_apns_parse_token_hex(raw, parsed, sizeof(parsed));
+			}
+		}
+		close(fd);
+	}
+
+	pthread_mutex_lock(&g_apns_tok_mu);
+	g_apns_tok_cached_at_ms = now_ms;
+	g_apns_tok_valid = valid;
+	if (valid) {
+		strlcpy(g_apns_tok_buf, parsed, sizeof(g_apns_tok_buf));
+		strlcpy(out, parsed, cap);
+	} else {
+		g_apns_tok_buf[0] = '\0';
+	}
+	pthread_mutex_unlock(&g_apns_tok_mu);
+	return valid;
+}
+
+static NSString *(*orig_ak_public_aps_token_string)(id, SEL);
+static NSString *
+hook_ak_public_aps_token_string(id self, SEL _cmd)
+{
+	char tok[RW_APNS_TOKEN_MAX_HEX + 1u];
+	if (rw_read_cached_apns_token(tok, sizeof(tok))) {
+		NSString *nsTok = [NSString stringWithUTF8String:tok];
+		if (nsTok != nil && nsTok.length >= RW_APNS_TOKEN_MIN_HEX) {
+			if (__atomic_fetch_add(&g_apns_tok_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+				rw_log("redwood_store[%s]: AKAppleIDPushHelperService publicAPSTokenString -> file (len=%lu)\n",
+				    g_proc, (unsigned long)nsTok.length);
+			}
+			return nsTok;
+		}
+	}
+	NSString *(*orig_fn)(id, SEL) = __atomic_load_n(&orig_ak_public_aps_token_string, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+}
+
+/*
  * AppleAccount (Preferences / appleaccountd / accountsd):
  * 23G90 -[AADeviceProvisioningSession deviceProvisioningInfo] (0x1b953417c) calls static
  * CoreADI _qi864985u0 in-process and returns @{@"mid_data": b64NSString, @"otp_data": b64NSString}
@@ -6733,12 +7475,290 @@ hook_aa_dev_prov_info(id self, SEL _cmd)
 }
 
 /*
+ * Stage 1 AAAbsintheSigner diagnostic observer + optional loopback NAC signer bridge
+ * (Preferences / appleaccountd only). Default OFF: activates only when root-owned
+ * /private/var/hakios_sapd/nac_signer.conf explicitly configures 127.0.0.1:<port> + nonce.
+ * Never logs account identifiers, passwords, nonces, request bodies, or raw signatures.
+ */
+static pthread_mutex_t g_nac_conf_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_nac_conf_cached_at_ms = 0LL;
+static rw_nac_signer_conf_t g_nac_conf_cache;
+static pthread_mutex_t g_nac_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static rw_backoff_state_t g_nac_cb = { 0u, 0LL };
+static uint64_t g_nac_req_seq = 0ULL;
+static uint32_t g_nac_diag_log_cnt = 0;
+
+static void
+rw_read_cached_nac_conf(rw_nac_signer_conf_t *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	int64_t now_ms = rw_monotonic_ms();
+	pthread_mutex_lock(&g_nac_conf_mu);
+	if (rw_cache_is_fresh(g_nac_conf_cached_at_ms, now_ms, RW_NAC_SIGNER_CONF_CACHE_MS)) {
+		*out = g_nac_conf_cache;
+		pthread_mutex_unlock(&g_nac_conf_mu);
+		return;
+	}
+	pthread_mutex_unlock(&g_nac_conf_mu);
+
+	rw_nac_signer_conf_t parsed;
+	memset(&parsed, 0, sizeof(parsed));
+	int fd = rw_open_retry(RW_NAC_SIGNER_CONF_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 &&
+		    rw_nac_conf_validate_stat((uint32_t)st.st_mode, (uint32_t)st.st_uid, (int64_t)st.st_size)) {
+			char raw[RW_NAC_SIGNER_CONF_MAX_BYTES + 1];
+			ssize_t n;
+			do {
+				n = read(fd, raw, (size_t)RW_NAC_SIGNER_CONF_MAX_BYTES);
+			} while (n < 0 && errno == EINTR);
+			if (n > 0) {
+				raw[n] = '\0';
+				(void)rw_nac_signer_parse_conf(raw, (size_t)n, &parsed);
+			}
+		}
+		close(fd);
+	}
+
+	pthread_mutex_lock(&g_nac_conf_mu);
+	g_nac_conf_cached_at_ms = now_ms;
+	g_nac_conf_cache = parsed;
+	*out = parsed;
+	pthread_mutex_unlock(&g_nac_conf_mu);
+}
+
+static bool
+rw_nac_read_all(int fd, void *buf, size_t len)
+{
+	uint8_t *p = (uint8_t *)buf;
+	size_t off = 0u;
+	while (off < len) {
+		ssize_t nr = read(fd, p + off, len - off);
+		if (nr < 0 && errno == EINTR) {
+			continue;
+		}
+		if (nr <= 0) {
+			return false;
+		}
+		off += (size_t)nr;
+	}
+	return true;
+}
+
+static bool
+rw_nac_write_all(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	size_t off = 0u;
+	while (off < len) {
+		ssize_t nw = write(fd, p + off, len - off);
+		if (nw < 0 && errno == EINTR) {
+			continue;
+		}
+		if (nw <= 0) {
+			return false;
+		}
+		off += (size_t)nw;
+	}
+	return true;
+}
+
+static NSData *
+rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
+{
+	if (conf == NULL || !conf->bridge_enabled || conf->port == 0u || conf->nonce[0] == '\0' ||
+	    body == nil || body.length == 0u || body.length > RW_NAC_SIGNER_MAX_BODY_BYTES) {
+		return nil;
+	}
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		return nil;
+	}
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+		close(fd);
+		return nil;
+	}
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_len = sizeof(addr);
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(conf->port);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+	if (rc != 0) {
+		if (errno != EINPROGRESS) {
+			close(fd);
+			return nil;
+		}
+		struct pollfd pfd;
+		pfd.fd = fd;
+		pfd.events = POLLOUT;
+		pfd.revents = 0;
+		int pr;
+		do {
+			pr = poll(&pfd, 1, 2000);
+		} while (pr < 0 && errno == EINTR);
+		int so_err = 0;
+		socklen_t so_len = sizeof(so_err);
+		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+			close(fd);
+			return nil;
+		}
+	}
+	if (fcntl(fd, F_SETFL, flags) != 0) {
+		close(fd);
+		return nil;
+	}
+	struct timeval snd_tv = { 4, 0 };
+	struct timeval rcv_tv = { 8, 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+
+	uint64_t req_id = __atomic_add_fetch(&g_nac_req_seq, 1ULL, __ATOMIC_RELAXED);
+	NSString *nonceStr = [NSString stringWithUTF8String:conf->nonce];
+	NSString *bodyEnc = [body base64EncodedStringWithOptions:0];
+	if (nonceStr == nil || bodyEnc == nil) {
+		close(fd);
+		return nil;
+	}
+	NSDictionary *reqObj = @{
+		@"op": @"nac-sign",
+		@"nonce": nonceStr,
+		@"request": @(req_id),
+		@"body": bodyEnc,
+	};
+	NSData *wireReq = [NSJSONSerialization dataWithJSONObject:reqObj options:0 error:nil];
+	if (wireReq == nil || wireReq.length == 0u || wireReq.length > 1500000u) {
+		close(fd);
+		return nil;
+	}
+	uint32_t reqLenNet = htonl((uint32_t)wireReq.length);
+	if (!rw_nac_write_all(fd, &reqLenNet, sizeof(reqLenNet)) ||
+	    !rw_nac_write_all(fd, wireReq.bytes, wireReq.length)) {
+		close(fd);
+		return nil;
+	}
+
+	uint32_t repLenNet = 0u;
+	if (!rw_nac_read_all(fd, &repLenNet, sizeof(repLenNet))) {
+		close(fd);
+		return nil;
+	}
+	uint32_t repLen = ntohl(repLenNet);
+	if (repLen == 0u || repLen > RW_NAC_SIGNER_MAX_REPLY_BYTES) {
+		close(fd);
+		return nil;
+	}
+	NSMutableData *wireRep = [NSMutableData dataWithLength:repLen];
+	if (wireRep == nil || !rw_nac_read_all(fd, wireRep.mutableBytes, repLen)) {
+		close(fd);
+		return nil;
+	}
+	close(fd);
+
+	id parsed = [NSJSONSerialization JSONObjectWithData:wireRep options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) {
+		return nil;
+	}
+	NSDictionary *rep = (NSDictionary *)parsed;
+	id repNonce = rep[@"nonce"];
+	id repReq = rep[@"request"];
+	id repSig = rep[@"signature"];
+	if (![repNonce isKindOfClass:[NSString class]] || ![(NSString *)repNonce isEqualToString:nonceStr] ||
+	    ![repReq isKindOfClass:[NSNumber class]] || [(NSNumber *)repReq unsignedLongLongValue] != req_id ||
+	    ![repSig isKindOfClass:[NSString class]] || [(NSString *)repSig length] == 0u) {
+		return nil;
+	}
+	NSData *outSig = [[NSData alloc] initWithBase64EncodedString:(NSString *)repSig options:0];
+	if (outSig == nil || outSig.length == 0u || outSig.length > 16384u) {
+		return nil;
+	}
+	return outSig;
+}
+
+static void (*orig_aa_absinthe_signer_sig)(id, SEL, NSData *, void (^)(NSData *, NSError *));
+static void
+hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(NSData *, NSError *))
+{
+	void (*orig_fn)(id, SEL, NSData *, void (^)(NSData *, NSError *)) =
+	    __atomic_load_n(&orig_aa_absinthe_signer_sig, __ATOMIC_ACQUIRE);
+	rw_nac_signer_conf_t conf;
+	rw_read_cached_nac_conf(&conf);
+	bool diag = conf.diag_enabled || g_store_verbose;
+	size_t in_len = [data isKindOfClass:[NSData class]] ? (size_t)data.length : 0u;
+
+	if (conf.bridge_enabled && completion != nil &&
+	    [data isKindOfClass:[NSData class]] && in_len > 0u && in_len <= RW_NAC_SIGNER_MAX_BODY_BYTES &&
+	    !rw_cb_is_open(&g_nac_cb_mu, &g_nac_cb)) {
+		void (^cb)(NSData *, NSError *) = [completion copy];
+		NSData *bodyCopy = [data copy];
+		rw_nac_signer_conf_t confCopy = conf;
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			@autoreleasepool {
+				NSData *outSig = rw_nac_bridge_sign(&confCopy, bodyCopy);
+				if (outSig != nil) {
+					rw_cb_ok(&g_nac_cb_mu, &g_nac_cb);
+					if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+						rw_log("redwood_store[%s]: AAAbsintheSigner bridge OK (in_len=%zu out_len=%lu)\n",
+						    g_proc, in_len, (unsigned long)outSig.length);
+					}
+					cb(outSig, nil);
+					return;
+				}
+				rw_cb_fail(&g_nac_cb_mu, &g_nac_cb, 2000LL, 15000LL);
+				if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					rw_log("redwood_store[%s]: AAAbsintheSigner bridge unavailable/timeout -> orig fallback (in_len=%zu)\n",
+					    g_proc, in_len);
+				}
+				if (orig_fn != NULL) {
+					orig_fn(self, _cmd, bodyCopy, cb);
+				} else {
+					cb(nil, nil);
+				}
+			}
+		});
+		return;
+	}
+
+	if (diag && completion != nil && orig_fn != NULL) {
+		void (^orig_cb)(NSData *, NSError *) = [completion copy];
+		orig_fn(self, _cmd, data, ^(NSData *sigOut, NSError *errOut) {
+			if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+				const char *edom = (errOut != nil && errOut.domain != nil && errOut.domain.UTF8String != NULL)
+				    ? errOut.domain.UTF8String : "none";
+				long ecode = errOut != nil ? (long)errOut.code : 0L;
+				unsigned long slen = [sigOut isKindOfClass:[NSData class]] ? (unsigned long)sigOut.length : 0UL;
+				rw_log("redwood_store[%s]: AAAbsintheSigner orig done (in_len=%zu sig_len=%lu err=%s:%ld)\n",
+				    g_proc, in_len, slen, edom, ecode);
+			}
+			orig_cb(sigOut, errOut);
+		});
+		return;
+	}
+
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, data, completion);
+	}
+}
+
+/*
  * AppleAccount (Preferences / appleaccountd / accountsd):
  * 23G90 -[AAURLSessionContext _additionalAbsintheHeadersForData:withFlowID:completion:] (0x1b950dfd0)
  * runs in-process static NAC _KxmB0CKvgWt (fails -42184) and its callback (0x1b950e0b8) injects
  * poison header X-MMe-Nas-E: -42184. Caller's completion block_invoke_2 (0x1b950de68) calls
  * dispatch_sync(self->_signingQueue, ...), so invoke completion(nil, nil) asynchronously to
  * guarantee zero deadlock while cleanly omitting X-MMe-Nas-E.
+ * When loopback nac_signer.conf bridge is explicitly active in Preferences/appleaccountd,
+ * allow execution to proceed into hooked -[AAAbsintheSigner signatureForData:completion:].
  */
 static void (*orig_aa_absinthe_hdrs)(id, SEL, id, id, void (^)(NSDictionary *, NSError *));
 static uint32_t g_aa_absinthe_log_cnt = 0;
@@ -6746,7 +7766,13 @@ static uint32_t g_aa_absinthe_log_cnt = 0;
 static void
 hook_aa_absinthe_hdrs(id self, SEL _cmd, id data, id flowID, void (^completion)(NSDictionary *, NSError *))
 {
-	if (rw_aa_should_skip_absinthe(rw_anisette_configured_url() != nil, completion != nil)) {
+	bool nac_bridge_active = false;
+	if (rw_proc_wants_nac_signer_hooks(g_proc)) {
+		rw_nac_signer_conf_t nac_conf;
+		rw_read_cached_nac_conf(&nac_conf);
+		nac_bridge_active = nac_conf.bridge_enabled;
+	}
+	if (rw_aa_should_skip_absinthe_ex(rw_anisette_configured_url() != nil, completion != nil, nac_bridge_active)) {
 		if (__atomic_fetch_add(&g_aa_absinthe_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
 			rw_log("redwood_store[%s]: AAURLSessionContext skip local Absinthe (omit X-MMe-Nas-E)\n",
 			    g_proc);
@@ -6777,8 +7803,13 @@ install_anisette_hooks(void)
 	static bool done_ams_kb = false;
 	static bool done_req_ani = false;
 	static bool done_akd_aps = false;
+	static bool done_ak_aps_str = false;
+	static bool done_baa_dev = false;
+	static bool done_baa_signer = false;
+	static bool done_baa_data = false;
 	static bool done_aa_prov = false;
 	static bool done_aa_abs = false;
+	static bool done_aa_nac = false;
 
 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 		done_akd_aps = true;
@@ -6787,6 +7818,55 @@ install_anisette_hooks(void)
 			rw_record_boot_hooks(RW_GRP_AK_APS, 1);
 			if (g_store_verbose) {
 				rw_log("redwood_store[akd]: AKAppleIDPushHelperService _publicAPSToken fast-nil guard armed\n");
+			}
+		}
+	}
+	if (rw_proc_wants_baa_hooks(g_proc)) {
+		if (!done_ak_aps_str && objc_getClass("AKAppleIDPushHelperService") != Nil) {
+			done_ak_aps_str = true;
+			if (rw_hook_method("AKAppleIDPushHelperService", "publicAPSTokenString",
+			        false, (IMP)hook_ak_public_aps_token_string, (IMP *)&orig_ak_public_aps_token_string)) {
+				rw_record_boot_hooks(RW_GRP_AK_APS, 1);
+				if (g_store_verbose) {
+					rw_log("redwood_store[%s]: AKAppleIDPushHelperService publicAPSTokenString token-file hook armed\n",
+					    g_proc);
+				}
+			}
+		}
+		if (!done_baa_dev && objc_getClass("AKDevice") != Nil) {
+			done_baa_dev = true;
+			if (rw_hook_method("AKDevice", "isStrongDeviceIdentitySupported",
+			        false, (IMP)hook_ak_device_strong_id, (IMP *)&orig_ak_device_strong_id)) {
+				rw_record_boot_hooks(RW_GRP_AK_NAT, 1);
+				if (g_store_verbose) {
+					rw_log("redwood_store[%s]: AKDevice isStrongDeviceIdentitySupported->NO armed\n", g_proc);
+				}
+			}
+		}
+		if (!done_baa_signer && objc_getClass("AKStrongDeviceIdentitySigner") != Nil) {
+			done_baa_signer = true;
+			if (rw_hook_method("AKStrongDeviceIdentitySigner",
+			        "_shouldExcludeBAAForProcessName:requestHostName:completion:",
+			        false, (IMP)hook_ak_should_exclude_baa, (IMP *)&orig_ak_should_exclude_baa)) {
+				rw_record_boot_hooks(RW_GRP_AK_NAT, 1);
+				if (g_store_verbose) {
+					rw_log("redwood_store[%s]: AKStrongDeviceIdentitySigner _shouldExcludeBAA->YES armed\n", g_proc);
+				}
+			}
+		}
+		if (!done_baa_data && objc_getClass("AKBAAAttestationData") != Nil) {
+			done_baa_data = true;
+			int bcnt = 0;
+			bcnt += rw_hook_method("AKBAAAttestationData", "updateFromAnisetteData:",
+			    false, (IMP)hook_baa_update_from_anisette, (IMP *)&orig_baa_update_from_anisette) ? 1 : 0;
+			bcnt += rw_hook_method("AKBAAAttestationData", "encodeWithCoder:",
+			    false, (IMP)hook_baa_encode_with_coder, (IMP *)&orig_baa_encode_with_coder) ? 1 : 0;
+			bcnt += rw_hook_method("AKBAAAttestationData", "allHeaders",
+			    false, (IMP)hook_baa_all_headers, (IMP *)&orig_baa_all_headers) ? 1 : 0;
+			rw_record_boot_hooks(RW_GRP_AK_NAT, bcnt);
+			if (g_store_verbose && bcnt > 0) {
+				rw_log("redwood_store[%s]: AKBAAAttestationData Anisette fill/fallback hooks armed (%d)\n",
+				    g_proc, bcnt);
 			}
 		}
 	}
@@ -6812,6 +7892,18 @@ install_anisette_hooks(void)
 			}
 		}
 	}
+	if (rw_proc_wants_nac_signer_hooks(g_proc)) {
+		if (!done_aa_nac && objc_getClass("AAAbsintheSigner") != Nil) {
+			done_aa_nac = true;
+			if (rw_hook_method("AAAbsintheSigner", "signatureForData:completion:",
+			        false, (IMP)hook_aa_absinthe_signer_sig, (IMP *)&orig_aa_absinthe_signer_sig)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+				if (g_store_verbose) {
+					rw_log("redwood_store[%s]: AAAbsintheSigner diag+optional loopback bridge armed\n", g_proc);
+				}
+			}
+		}
+	}
 
 	if (!done_nat && objc_getClass("AKNativeAnisetteService") != Nil) {
 		done_nat = true;
@@ -6826,6 +7918,10 @@ install_anisette_hooks(void)
 		    false, (IMP)hook_nat_legacy, (IMP *)&orig_nat_legacy) ? 1 : 0;
 		cnt += rw_hook_method("AKNativeAnisetteService", "fetchAttestationDataForRequestData:completion:",
 		    false, (IMP)hook_nat_att_req, (IMP *)&orig_nat_att_req) ? 1 : 0;
+		if (rw_proc_wants_baa_hooks(g_proc)) {
+			cnt += rw_hook_method("AKNativeAnisetteService", "_isProcessExemptedFromVMBAA",
+			    false, (IMP)hook_nat_vm_baa_exempt, (IMP *)&orig_nat_vm_baa_exempt) ? 1 : 0;
+		}
 		rw_record_boot_hooks(RW_GRP_AK_NAT, cnt);
 		if (g_store_verbose) {
 			rw_log("redwood_store[%s]: AKNativeAnisetteService opt-in relay armed (%d)\n", g_proc, cnt);
@@ -6944,10 +8040,11 @@ install_anisette_hooks(void)
 			}
 		}
 	}
-	if (g_is_preferences && done_aa_prov && done_aa_abs && done_apc && done_req_ani) {
+	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_nac && done_baa_dev && done_apc && done_req_ani) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
-	if (g_is_akd && done_akd_aps && done_nat && done_svc && done_apc && done_req_ani) {
+	if (g_is_akd && done_akd_aps && done_ak_aps_str && done_baa_dev && done_baa_signer && done_baa_data &&
+	    done_nat && done_svc && done_apc && done_req_ani) {
 		__atomic_store_n(&g_akd_all_done, 1, __ATOMIC_RELEASE);
 	}
 }

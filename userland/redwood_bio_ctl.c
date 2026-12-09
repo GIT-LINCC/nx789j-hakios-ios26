@@ -33,6 +33,11 @@
 #include "redwood_bio_ui_geom.h"
 
 #define RW_FP_DEV_PATH_LOCAL            "/dev/redwood-fp"
+#define RW_APNS_TOKEN_DIR               "/private/var/hakios_sapd"
+#define RW_APNS_TOKEN_PATH              "/private/var/hakios_sapd/apns_token.txt"
+#define RW_APNS_TOKEN_TMP_PATH          "/private/var/hakios_sapd/apns_token.txt.tmp"
+#define RW_APNS_TOKEN_MIN_HEX           64u
+#define RW_APNS_TOKEN_MAX_HEX           128u
 #define RW_FP_IOC_GET_CAPS              _IOR('F', 1, struct rw_fp_caps_local)
 #define RW_FP_IOC_GET_STATE             _IOR('F', 2, struct rw_fp_state_local)
 #define RW_FP_IOC_GET_QTEE_CAPS         _IOR('F', 8, struct rw_fp_qtee_caps_local)
@@ -836,6 +841,155 @@ cmd_doctor(void)
 	return warnings == 0 ? 0 : 1;
 }
 
+static bool
+rw_apns_normalize_hex(const char *raw, char *out, size_t cap, size_t *len_out)
+{
+	if (out != NULL && cap > 0u) out[0] = '\0';
+	if (len_out != NULL) *len_out = 0u;
+	if (raw == NULL || out == NULL || cap <= RW_APNS_TOKEN_MAX_HEX) return false;
+
+	const char *s = raw;
+	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+
+	size_t raw_len = strlen(s);
+	while (raw_len > 0u &&
+	       (s[raw_len - 1u] == ' ' || s[raw_len - 1u] == '\t' ||
+	        s[raw_len - 1u] == '\r' || s[raw_len - 1u] == '\n')) {
+		raw_len--;
+	}
+
+	if (raw_len < RW_APNS_TOKEN_MIN_HEX || raw_len > RW_APNS_TOKEN_MAX_HEX || (raw_len & 1u) != 0u) {
+		return false;
+	}
+	if (raw_len >= cap) return false;
+
+	for (size_t i = 0u; i < raw_len; i++) {
+		unsigned char c = (unsigned char)s[i];
+		if (c >= '0' && c <= '9') {
+			out[i] = (char)c;
+		} else if (c >= 'a' && c <= 'f') {
+			out[i] = (char)c;
+		} else if (c >= 'A' && c <= 'F') {
+			out[i] = (char)(c - 'A' + 'a');
+		} else {
+			out[0] = '\0';
+			return false;
+		}
+	}
+	out[raw_len] = '\0';
+	if (len_out != NULL) *len_out = raw_len;
+	return true;
+}
+
+static int
+cmd_apns_token(int argc, char **argv)
+{
+	const char *sub = (argc >= 3) ? argv[2] : "status";
+
+	if (strcmp(sub, "status") == 0) {
+		int fd = open(RW_APNS_TOKEN_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd < 0) {
+			if (errno == ENOENT) {
+				printf("APNS_TOKEN=absent path=%s\n", RW_APNS_TOKEN_PATH);
+				return 0;
+			}
+			printf("APNS_TOKEN=error errno=%d path=%s\n", errno, RW_APNS_TOKEN_PATH);
+			return 1;
+		}
+		char raw[RW_APNS_TOKEN_MAX_HEX + 32u];
+		ssize_t n = read(fd, raw, sizeof(raw) - 1u);
+		close(fd);
+		if (n <= 0) {
+			printf("APNS_TOKEN=invalid reason=empty path=%s\n", RW_APNS_TOKEN_PATH);
+			return 1;
+		}
+		raw[n] = '\0';
+		char norm[RW_APNS_TOKEN_MAX_HEX + 1u];
+		size_t tlen = 0u;
+		if (!rw_apns_normalize_hex(raw, norm, sizeof(norm), &tlen)) {
+			memset(raw, 0, sizeof(raw));
+			memset(norm, 0, sizeof(norm));
+			printf("APNS_TOKEN=invalid reason=format path=%s\n", RW_APNS_TOKEN_PATH);
+			return 1;
+		}
+		char head4[5], tail4[5];
+		memcpy(head4, norm, 4u);
+		head4[4] = '\0';
+		memcpy(tail4, norm + (tlen - 4u), 4u);
+		tail4[4] = '\0';
+		memset(raw, 0, sizeof(raw));
+		memset(norm, 0, sizeof(norm));
+		printf("APNS_TOKEN=configured len=%zu bytes=%zu preview=%s...%s path=%s\n",
+		    tlen, tlen / 2u, head4, tail4, RW_APNS_TOKEN_PATH);
+		return 0;
+	}
+
+	if (strcmp(sub, "set") == 0) {
+		if (argc < 4) {
+			printf("Usage: redwood_bio_ctl apns-token set <64..128_even_hex>\n");
+			return 2;
+		}
+		char norm[RW_APNS_TOKEN_MAX_HEX + 2u];
+		size_t tlen = 0u;
+		if (!rw_apns_normalize_hex(argv[3], norm, sizeof(norm) - 1u, &tlen)) {
+			memset(norm, 0, sizeof(norm));
+			printf("APNS_TOKEN_SET=fail reason=invalid_hex (expected 64..128 even hex chars)\n");
+			return 2;
+		}
+		if (mkdir(RW_APNS_TOKEN_DIR, 0755) != 0 && errno != EEXIST) {
+			memset(norm, 0, sizeof(norm));
+			perror("mkdir /private/var/hakios_sapd");
+			return 1;
+		}
+		int fd = open(RW_APNS_TOKEN_TMP_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+		if (fd < 0) {
+			memset(norm, 0, sizeof(norm));
+			perror("open apns_token.txt.tmp");
+			return 1;
+		}
+		norm[tlen] = '\n';
+		size_t to_write = tlen + 1u;
+		ssize_t w = write(fd, norm, to_write);
+		int fchmod_rc = fchmod(fd, 0644);
+		(void)fchown(fd, RW_BIO_MOBILE_UID, RW_BIO_MOBILE_GID);
+		int fsync_rc = fsync(fd);
+		int close_rc = close(fd);
+		if (w != (ssize_t)to_write || fchmod_rc != 0 || fsync_rc != 0 || close_rc != 0) {
+			memset(norm, 0, sizeof(norm));
+			unlink(RW_APNS_TOKEN_TMP_PATH);
+			printf("APNS_TOKEN_SET=fail reason=write_error\n");
+			return 1;
+		}
+		if (rename(RW_APNS_TOKEN_TMP_PATH, RW_APNS_TOKEN_PATH) != 0) {
+			memset(norm, 0, sizeof(norm));
+			unlink(RW_APNS_TOKEN_TMP_PATH);
+			perror("rename apns_token.txt");
+			return 1;
+		}
+		char head4[5], tail4[5];
+		memcpy(head4, norm, 4u);
+		head4[4] = '\0';
+		memcpy(tail4, norm + (tlen - 4u), 4u);
+		tail4[4] = '\0';
+		memset(norm, 0, sizeof(norm));
+		printf("APNS_TOKEN_SET=ok len=%zu bytes=%zu preview=%s...%s path=%s\n",
+		    tlen, tlen / 2u, head4, tail4, RW_APNS_TOKEN_PATH);
+		return 0;
+	}
+
+	if (strcmp(sub, "clear") == 0) {
+		if (unlink(RW_APNS_TOKEN_PATH) != 0 && errno != ENOENT) {
+			perror("unlink apns_token.txt");
+			return 1;
+		}
+		printf("APNS_TOKEN_CLEAR=ok path=%s\n", RW_APNS_TOKEN_PATH);
+		return 0;
+	}
+
+	printf("Usage: redwood_bio_ctl apns-token <status|set <hex>|clear>\n");
+	return 2;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1215,6 +1369,9 @@ main(int argc, char **argv)
 		printf("Usage: redwood_bio_ctl store-compat <on|off|status>\n");
 		return 2;
 	}
-	printf("Usage: redwood_bio_ctl <status|doctor|self-check-ro|anisette|test-anisette|probe-front|enroll-face|verify-face|unlock-face|unlock-ufp|probe-qtee|probe-qtee-diag|probe-qtee-services|fp-f2-status|clear-face|test-ufp|mode|lockscreen|store-compat>\n");
+	if (strcmp(cmd, "apns-token") == 0) {
+		return cmd_apns_token(argc, argv);
+	}
+	printf("Usage: redwood_bio_ctl <status|doctor|self-check-ro|anisette|test-anisette|apns-token|probe-front|enroll-face|verify-face|unlock-face|unlock-ufp|probe-qtee|probe-qtee-diag|probe-qtee-services|fp-f2-status|clear-face|test-ufp|mode|lockscreen|store-compat>\n");
 	return 2;
 }

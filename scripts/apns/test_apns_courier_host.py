@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Offline host unit tests for scripts/apns/apns_courier_bridge.py."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import re
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+
+import apns_courier_bridge as apns
+
+
+def _make_synthetic_token_bytes(seed: int, length: int = 32) -> bytes:
+    return bytes(((seed + i * 7) & 0xFF) for i in range(length))
+
+
+class TestFrameCodec(unittest.TestCase):
+    def test_roundtrip_multiple_fields_and_empty_field(self) -> None:
+        fields = [
+            (1, b"\xaa\xbb\xcc"),
+            (2, b""),
+            (16, struct.pack(">H", 11)),
+        ]
+        wire = apns.encode_frame(apns.CMD_CONNECT, fields)
+        # u8 cmd + u32be body_len
+        cmd, blen = struct.unpack_from(">BI", wire, 0)
+        self.assertEqual(cmd, apns.CMD_CONNECT)
+        self.assertEqual(blen, len(wire) - 5)
+
+        frame, rem = apns.decode_frame(wire + b"TAIL")
+        self.assertEqual(rem, b"TAIL")
+        self.assertEqual(frame.command, apns.CMD_CONNECT)
+        self.assertEqual(frame.fields, tuple(fields))
+        self.assertEqual(frame.get_field(1), b"\xaa\xbb\xcc")
+        self.assertEqual(frame.get_field(2), b"")
+        self.assertIsNone(frame.get_field(99))
+
+    def test_rejects_oversized_field_and_body(self) -> None:
+        with self.assertRaises(ValueError):
+            apns.encode_frame(apns.CMD_CONNECT, [(1, b"x" * (apns.MAX_FIELD_VALUE_BYTES + 1))])
+
+        # Construct header claiming > 1 MiB body
+        bad_hdr = struct.pack(">BI", apns.CMD_MESSAGE, apns.MAX_FRAME_BODY_BYTES + 1)
+        with self.assertRaises(apns.CourierProtocolError):
+            apns.decode_frame(bad_hdr)
+
+    def test_rejects_truncated_frames(self) -> None:
+        with self.assertRaises(apns.CourierProtocolError):
+            apns.decode_frame(b"\x07\x00\x00")
+        wire = apns.encode_frame(apns.CMD_CONNECT_ACK, [(1, b"\x00")])
+        with self.assertRaises(apns.CourierProtocolError):
+            apns.decode_frame(wire[:-1])
+        # Truncated TLV header inside body
+        bad_tlv = struct.pack(">BI", apns.CMD_CONNECT_ACK, 2) + b"\x00\x01"
+        with self.assertRaises(apns.CourierProtocolError):
+            apns.decode_frame(bad_tlv)
+
+
+class TestTokenValidationAndRedaction(unittest.TestCase):
+    def test_normalize_valid_64_and_128_hex(self) -> None:
+        raw64 = _make_synthetic_token_bytes(1, 32).hex().upper()
+        norm64 = apns.normalize_apns_token_hex(f"  {raw64}\r\n")
+        self.assertEqual(norm64, raw64.lower())
+        self.assertEqual(len(norm64), 64)
+
+        raw128 = _make_synthetic_token_bytes(2, 64).hex()
+        norm128 = apns.normalize_apns_token_hex(raw128)
+        self.assertEqual(len(norm128), 128)
+
+    def test_normalize_rejects_invalid_inputs(self) -> None:
+        for bad in [
+            "",
+            "ab" * 31,          # 62 chars (< 64)
+            "ab" * 65,          # 130 chars (> 128)
+            "ab" * 32 + "c",    # 65 chars (odd)
+            "zz" * 32,          # non-hex
+            "ab" * 16 + " " + "cd" * 16,
+        ]:
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                apns.normalize_apns_token_hex(bad)
+
+    def test_redact_never_exposes_full_token(self) -> None:
+        tok_hex = _make_synthetic_token_bytes(5, 32).hex()
+        redacted = apns.redact_token_hex(tok_hex)
+        self.assertNotIn(tok_hex, redacted)
+        self.assertNotIn(tok_hex[4:-4], redacted)
+        self.assertIn(f"preview={tok_hex[:4]}...{tok_hex[-4:]}", redacted)
+        self.assertIn("len=64 bytes=32", redacted)
+
+    def test_connect_nonce_layout(self) -> None:
+        nonce = apns.build_connect_nonce(timestamp_ms=0x0102030405060708, rand_bytes=b"\x11" * 8)
+        self.assertEqual(len(nonce), 17)
+        self.assertEqual(nonce[0], 0)
+        self.assertEqual(struct.unpack(">Q", nonce[1:9])[0], 0x0102030405060708)
+        self.assertEqual(nonce[9:], b"\x11" * 8)
+
+
+class TestMockCourierSession(unittest.TestCase):
+    def _dummy_identity(self) -> apns.ActivationIdentity:
+        return apns.ActivationIdentity(
+            cert_der=b"\x30\x82\x00\x10" + b"\x55" * 16,
+            signer=lambda data: hashlib.sha256(b"mock-rsa:" + data).digest(),
+        )
+
+    def test_full_handshake_scoped_subscribe_notify_and_receipt(self) -> None:
+        topic = "com.apple.apsd"
+        want_hash = apns.topic_sha1(topic)
+        base_tok = _make_synthetic_token_bytes(10, 32)
+        scoped_tok = _make_synthetic_token_bytes(20, 32)
+        other_tok = _make_synthetic_token_bytes(30, 32)
+        msg_id = b"\x01\x02\x03\x04"
+        payload = json.dumps({"aps": {"content-available": 1}}).encode("utf-8")
+
+        c_sock, s_sock = socket.socketpair()
+        server_seen: dict[str, object] = {}
+
+        def mock_server() -> None:
+            try:
+                f_conn = apns.read_frame(s_sock)
+                server_seen["connect"] = f_conn
+                # Reply ConnectAck (8) with status=0 and base_tok
+                s_sock.sendall(
+                    apns.encode_frame(
+                        apns.CMD_CONNECT_ACK,
+                        [(1, b"\x00"), (3, base_tok)],
+                    )
+                )
+
+                f_req = apns.read_frame(s_sock)
+                server_seen["scoped_req"] = f_req
+                s_sock.sendall(
+                    apns.encode_frame(
+                        apns.CMD_SCOPED_TOKEN_RESPONSE,
+                        [(1, b"\x00"), (2, scoped_tok), (3, want_hash)],
+                    )
+                )
+
+                f_filter = apns.read_frame(s_sock)
+                f_state = apns.read_frame(s_sock)
+                f_ka = apns.read_frame(s_sock)
+                server_seen["filter"] = f_filter
+                server_seen["set_state"] = f_state
+                server_seen["keepalive"] = f_ka
+                s_sock.sendall(apns.encode_frame(apns.CMD_KEEPALIVE_ACK, []))
+
+                # Send an unrelated notification (wrong token) first -> must be ignored without receipt
+                s_sock.sendall(
+                    apns.encode_frame(
+                        apns.CMD_MESSAGE,
+                        [(1, other_tok), (2, want_hash), (3, b"{}"), (4, b"\x99\x99")],
+                    )
+                )
+                # Send matching notification
+                s_sock.sendall(
+                    apns.encode_frame(
+                        apns.CMD_MESSAGE,
+                        [(1, scoped_tok), (2, want_hash), (3, payload), (4, msg_id)],
+                    )
+                )
+                f_rcpt = apns.read_frame(s_sock)
+                server_seen["receipt"] = f_rcpt
+            finally:
+                s_sock.close()
+
+        t = threading.Thread(target=mock_server, daemon=True)
+        t.start()
+
+        with apns.CourierClient(c_sock, self._dummy_identity()) as client:
+            got_base = client.handshake()
+            self.assertEqual(got_base, base_tok)
+            got_scoped = client.request_scoped_token(topic)
+            self.assertEqual(got_scoped, scoped_tok)
+            client.subscribe(topic)
+            notif = client.wait_for_notification(topic, expected_scoped_token=scoped_tok, timeout=5.0)
+            self.assertEqual(notif.destination_token, scoped_tok)
+            self.assertEqual(notif.topic_hash, want_hash)
+            self.assertEqual(notif.message_id, msg_id)
+            self.assertEqual(notif.payload_json, {"aps": {"content-available": 1}})
+
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+
+        # Verify wire protocol fields sent by client
+        f_conn = server_seen["connect"]
+        assert isinstance(f_conn, apns.CourierFrame)
+        self.assertEqual(f_conn.command, apns.CMD_CONNECT)
+        self.assertIsNone(f_conn.get_field(1))
+        self.assertEqual(f_conn.get_field(2), b"\x01")
+        self.assertEqual(f_conn.get_field(5), struct.pack(">I", 65))
+        self.assertEqual(len(f_conn.get_field(13) or b""), 17)
+        self.assertTrue((f_conn.get_field(14) or b"").startswith(b"\x01\x01"))
+        self.assertEqual(f_conn.get_field(16), struct.pack(">H", 11))
+
+        f_state = server_seen["set_state"]
+        assert isinstance(f_state, apns.CourierFrame)
+        self.assertEqual(f_state.command, apns.CMD_SET_STATE)
+        self.assertEqual(f_state.get_field(2), struct.pack(">I", 0x7FFFFFFF))
+
+        f_rcpt = server_seen["receipt"]
+        assert isinstance(f_rcpt, apns.CourierFrame)
+        self.assertEqual(f_rcpt.command, apns.CMD_RECEIPT)
+        self.assertEqual(f_rcpt.get_field(1), scoped_tok)
+        self.assertEqual(f_rcpt.get_field(4), msg_id)
+        self.assertEqual(f_rcpt.get_field(8), b"\x00")
+
+    def test_reconnect_reuses_base_token_when_ack_omits_field3(self) -> None:
+        existing_base = _make_synthetic_token_bytes(40, 32)
+        c_sock, s_sock = socket.socketpair()
+
+        def mock_server() -> None:
+            try:
+                f_conn = apns.read_frame(s_sock)
+                assert f_conn.get_field(1) == existing_base
+                s_sock.sendall(apns.encode_frame(apns.CMD_CONNECT_ACK, [(1, b"\x00")]))
+            finally:
+                s_sock.close()
+
+        t = threading.Thread(target=mock_server, daemon=True)
+        t.start()
+        with apns.CourierClient(c_sock, self._dummy_identity()) as client:
+            got = client.handshake(existing_base_token=existing_base)
+            self.assertEqual(got, existing_base)
+        t.join(timeout=5.0)
+
+    def test_connect_rejects_nonzero_status(self) -> None:
+        c_sock, s_sock = socket.socketpair()
+
+        def mock_server() -> None:
+            try:
+                apns.read_frame(s_sock)
+                s_sock.sendall(apns.encode_frame(apns.CMD_CONNECT_ACK, [(1, b"\x02")]))
+            finally:
+                s_sock.close()
+
+        t = threading.Thread(target=mock_server, daemon=True)
+        t.start()
+        with apns.CourierClient(c_sock, self._dummy_identity()) as client:
+            with self.assertRaises(apns.CourierProtocolError):
+                client.handshake()
+        t.join(timeout=5.0)
+
+
+class TestAtomicPersistenceAndInjection(unittest.TestCase):
+    def test_save_state_dir_redacts_metadata(self) -> None:
+        base_tok = _make_synthetic_token_bytes(50, 32)
+        scoped_tok = _make_synthetic_token_bytes(60, 32)
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td) / "apns-state"
+            meta_path = apns.save_state_dir(sd, "com.apple.akd", base_tok, scoped_tok)
+            self.assertEqual((sd / "base-token.bin").read_bytes(), base_tok)
+            self.assertEqual((sd / "scoped-token.bin").read_bytes(), scoped_tok)
+            meta_text = meta_path.read_text(encoding="utf-8")
+            self.assertNotIn(base_tok.hex(), meta_text)
+            self.assertNotIn(scoped_tok.hex(), meta_text)
+            meta = json.loads(meta_text)
+            self.assertEqual(meta["topic"], "com.apple.akd")
+            self.assertEqual(meta["base_token_bytes"], 32)
+            self.assertEqual(meta["scoped_token_sha256"], hashlib.sha256(scoped_tok).hexdigest())
+
+    def test_inject_token_via_hot_push_does_not_leak_token_in_argv(self) -> None:
+        tok_hex = _make_synthetic_token_bytes(70, 32).hex()
+        captured_cmds: list[list[str]] = []
+        pushed_content: list[str] = []
+
+        def fake_runner(cmd: list[str]) -> subprocess.CompletedProcess:
+            captured_cmds.append(cmd)
+            if "push" in cmd:
+                idx = cmd.index("push")
+                local_file = Path(cmd[idx + 1])
+                pushed_content.append(local_file.read_text(encoding="ascii"))
+                return subprocess.CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
+            if "status" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=f"APNS_TOKEN=configured len=64 bytes=32 preview={tok_hex[:4]}...{tok_hex[-4:]} path={apns.DEVICE_APNS_TOKEN_PATH}\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+        res = apns.inject_token_via_hot(tok_hex, runner=fake_runner)
+        self.assertEqual(len(captured_cmds), 2)
+        # Ensure raw secret token never appeared in process argv
+        for cmd in captured_cmds:
+            self.assertNotIn(tok_hex, " ".join(cmd))
+        self.assertEqual(pushed_content, [tok_hex + "\n"])
+        self.assertIn("APNS_TOKEN=configured", str(res["device_status"]))
+        self.assertNotIn(tok_hex, json.dumps(res))
+
+    def test_record_notification_event_jsonl(self) -> None:
+        tok = _make_synthetic_token_bytes(80, 32)
+        notif = apns.CourierNotification(
+            destination_token=tok,
+            topic_hash=apns.topic_sha1("com.apple.apsd"),
+            payload_raw=b'{"aps":{"badge":1}}',
+            message_id=b"\xde\xad\xbe\xef",
+            payload_json={"aps": {"badge": 1}},
+        )
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "events.jsonl"
+            rec = apns.record_notification_event(log_path, "com.apple.apsd", notif, include_payload=False)
+            line = log_path.read_text(encoding="utf-8").strip()
+            self.assertNotIn(tok.hex(), line)
+            self.assertNotIn("payload_json", rec)
+            self.assertEqual(rec["message_id_hex"], "deadbeef")
+
+
+class TestZeroSecretsAndLfHygiene(unittest.TestCase):
+    def test_scripts_apns_has_zero_secrets_and_pure_lf(self) -> None:
+        apns_dir = Path(__file__).resolve().parent
+        priv_marker = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        priv_marker2 = "-----BEGIN " + "PRIVATE KEY-----"
+        hex64_re = re.compile(r"\b[0-9a-fA-F]{64,128}\b")
+        for p in sorted(apns_dir.iterdir()):
+            if not p.is_file() or p.suffix not in {".py", ".md"}:
+                continue
+            raw = p.read_bytes()
+            self.assertNotIn(b"\r\n", raw, f"CRLF found in {p.name}")
+            text = raw.decode("utf-8")
+            self.assertNotIn(priv_marker, text, f"Private key marker in {p.name}")
+            self.assertNotIn(priv_marker2, text, f"Private key marker in {p.name}")
+            self.assertIsNone(hex64_re.search(text), f"Long hex literal found in {p.name}")
+
+
+if __name__ == "__main__":
+    unittest.main()

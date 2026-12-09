@@ -186,11 +186,21 @@ def gate1_static_and_lf() -> None:
     assert "g_in_add_image_register" in mtxt and "rw_register_add_image_cb" in mtxt
     assert "rw_mreq_init_fn_t" in mtxt and "hook_mreq_initURL(__attribute__((ns_consumed)) id self" in mtxt
     assert "kRwNbFuncConstsKey" in mtxt
+    # Stage 1 non-SEP iCloud auth: BAA exclusion/fill, APNs token file injection & AAAbsintheSigner diag/loopback bridge
+    assert "AKDevice" in mtxt and "isStrongDeviceIdentitySupported" in mtxt and "hook_ak_device_strong_id" in mtxt
+    assert "AKStrongDeviceIdentitySigner" in mtxt and "_shouldExcludeBAAForProcessName:requestHostName:completion:" in mtxt
+    assert "_isProcessExemptedFromVMBAA" in mtxt and "hook_nat_vm_baa_exempt" in mtxt
+    assert "hook_baa_update_from_anisette" in mtxt and "hook_baa_encode_with_coder" in mtxt and "hook_baa_all_headers" in mtxt
+    assert "encodeWithCoder:" in mtxt and "allHeaders" in mtxt
+    assert "rw_apns_parse_token_hex" in mtxt and "publicAPSTokenString" in mtxt and "/private/var/hakios_sapd/apns_token.txt" in mtxt
+    assert "AAAbsintheSigner" in mtxt and "signatureForData:completion:" in mtxt
+    assert "rw_nac_signer_parse_conf" in mtxt and "/private/var/hakios_sapd/nac_signer.conf" in mtxt
+    assert "rw_aa_should_skip_absinthe_ex" in mtxt
     # Wave 9+11+12 regression guards: no bogus ipatool client header & no raw password fallback for X-Token in PART 4C
     assert "me.majd.ipatool" not in mtxt
     part4c_idx = mtxt.index("PART 4C")
     assert "ams_rawPassword" not in mtxt[part4c_idx:]
-    # Security hygiene: never log raw Cookie, X-Token, GS-Token, DSID, GUID, ADSID, or signed asset URLs
+    # Security hygiene: never log raw Cookie, X-Token, GS-Token, DSID, GUID, ADSID, APNs/NAC secrets, or signed asset URLs
     for ln in mtxt.splitlines():
         if "rw_log(" in ln:
             for bad_tok in (
@@ -198,6 +208,7 @@ def gate1_static_and_lf() -> None:
                 "winBuyCookieRaw", "winBuyHdrs", "winBuyAllHdrs", "winBuyBody", "winBuyBag",
                 "winBuyGuid", "winBuyURL", "winBuyUA", "effGuid", "sigHdr", "sigB64", "sha20",
                 "xtoken", "secToken", "gsToken", "assetURL", "adsid", "dsidStr", "guidStr",
+                "nonceStr", "bodyEnc", "repSig", "nsTok",
             ):
                 assert bad_tok not in ln, f"Forbidden secret/URL logging ({bad_tok}) in {STORE_M}: {ln!r}"
     ani_h = REPO / "userland/redwood_anisette_util.h"
@@ -1252,6 +1263,163 @@ int main(void) {
     assert(rw_arm64_safe_for_mshook(mg_long_fn, 4u) == true);
     assert(rw_mg_pick_hook_pc(0x1bc899100ULL, mg_long_fn, 4u, &picked_pc, &followed) == true);
     assert(followed == false && picked_pc == 0x1bc899100ULL);
+
+    /* Stage 1 non-SEP iCloud auth: BAA scoping/headers, APNs token hex validator & NAC conf parser */
+    assert(rw_proc_wants_baa_hooks("akd") == true);
+    assert(rw_proc_wants_baa_hooks("Preferences") == true);
+    assert(rw_proc_wants_baa_hooks("appleaccountd") == true);
+    assert(rw_proc_wants_baa_hooks("accountsd") == true);
+    assert(rw_proc_wants_baa_hooks("cloudd") == false);
+    assert(rw_proc_wants_baa_hooks("installd") == false);
+    assert(rw_proc_wants_baa_hooks("installcoordinationd") == false);
+    assert(rw_proc_wants_baa_hooks("appstored") == false);
+    assert(rw_proc_wants_baa_hooks("passd") == false);
+    assert(rw_proc_wants_baa_hooks("") == false);
+    assert(rw_proc_wants_baa_hooks(NULL) == false);
+
+    assert(rw_proc_wants_nac_signer_hooks("Preferences") == true);
+    assert(rw_proc_wants_nac_signer_hooks("appleaccountd") == true);
+    assert(rw_proc_wants_nac_signer_hooks("akd") == false);
+    assert(rw_proc_wants_nac_signer_hooks("accountsd") == false);
+    assert(rw_proc_wants_nac_signer_hooks("appstored") == false);
+    assert(rw_proc_wants_nac_signer_hooks(NULL) == false);
+
+    assert(rw_baa_should_exclude(true, true) == true);
+    assert(rw_baa_should_exclude(true, false) == false);
+    assert(rw_baa_should_exclude(false, true) == false);
+    assert(rw_baa_should_exclude(false, false) == false);
+
+    assert(rw_baa_all_headers_decide(false, false, false, false, false, true) == RW_BAA_HDRS_PASSTHROUGH);
+    assert(rw_baa_all_headers_decide(true, false, false, false, false, false) == RW_BAA_HDRS_PASSTHROUGH);
+    assert(rw_baa_all_headers_decide(true, false, false, false, false, true) == RW_BAA_HDRS_USE_SNAPSHOT);
+    assert(rw_baa_all_headers_decide(true, true, false, true, true, true) == RW_BAA_HDRS_MERGE_SNAPSHOT);
+    assert(rw_baa_all_headers_decide(true, true, true, false, true, true) == RW_BAA_HDRS_MERGE_SNAPSHOT);
+    assert(rw_baa_all_headers_decide(true, true, true, true, false, true) == RW_BAA_HDRS_MERGE_SNAPSHOT);
+    assert(rw_baa_all_headers_decide(true, true, true, true, true, true) == RW_BAA_HDRS_PASSTHROUGH);
+
+    assert(rw_aa_should_skip_absinthe_ex(true, true, false) == true);
+    assert(rw_aa_should_skip_absinthe_ex(true, true, true) == false);
+    assert(rw_aa_should_skip_absinthe_ex(false, true, false) == false);
+    assert(rw_aa_should_skip_absinthe_ex(true, false, false) == false);
+
+    assert(rw_cache_is_fresh(1000LL, 1000LL, 5000LL) == true);
+    assert(rw_cache_is_fresh(1000LL, 5999LL, 5000LL) == true);
+    assert(rw_cache_is_fresh(1000LL, 6000LL, 5000LL) == false);
+    assert(rw_cache_is_fresh(1000LL, 999LL, 5000LL) == false);
+    assert(rw_cache_is_fresh(0LL, 1000LL, 5000LL) == false);
+    assert(rw_cache_is_fresh(1000LL, 1001LL, 0LL) == false);
+
+    assert(rw_apns_token_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 64LL) == true);
+    assert(rw_apns_token_validate_stat(RW_POSIX_MODE_IFREG | 0600u, 129LL) == true);
+    assert(rw_apns_token_validate_stat(RW_POSIX_MODE_IFREG | 0664u, 64LL) == false);
+    assert(rw_apns_token_validate_stat(RW_POSIX_MODE_IFREG | 0646u, 64LL) == false);
+    assert(rw_apns_token_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 63LL) == false);
+    assert(rw_apns_token_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 257LL) == false);
+    assert(rw_apns_token_validate_stat(0010000u | 0644u, 64LL) == false); /* FIFO */
+
+    char tok_out[129];
+    const char *hex64_up = "0123456789ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef";
+    const char *hex64_lo = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert(rw_apns_parse_token_hex(hex64_up, tok_out, sizeof(tok_out)) == true);
+    assert(strcmp(tok_out, hex64_lo) == 0);
+
+    char hex64_nl[80];
+    snprintf(hex64_nl, sizeof(hex64_nl), "%s\n", hex64_up);
+    assert(rw_apns_parse_token_hex(hex64_nl, tok_out, sizeof(tok_out)) == true);
+    assert(strcmp(tok_out, hex64_lo) == 0);
+
+    snprintf(hex64_nl, sizeof(hex64_nl), "%s\r\n", hex64_up);
+    assert(rw_apns_parse_token_hex(hex64_nl, tok_out, sizeof(tok_out)) == true);
+    assert(strcmp(tok_out, hex64_lo) == 0);
+
+    char hex128[132];
+    memset(hex128, 'A', 128u);
+    hex128[128] = '\0';
+    assert(rw_apns_parse_token_hex(hex128, tok_out, sizeof(tok_out)) == true);
+    assert(strlen(tok_out) == 128u && tok_out[0] == 'a' && tok_out[127] == 'a');
+
+    /* Reject odd length (65), too short (62), too long (130), whitespace, non-hex, multi-line, small cap */
+    char hex65[66];
+    memset(hex65, 'b', 65u);
+    hex65[65] = '\0';
+    assert(rw_apns_parse_token_hex(hex65, tok_out, sizeof(tok_out)) == false && tok_out[0] == '\0');
+    char hex62[63];
+    memset(hex62, 'c', 62u);
+    hex62[62] = '\0';
+    assert(rw_apns_parse_token_hex(hex62, tok_out, sizeof(tok_out)) == false);
+    char hex130[131];
+    memset(hex130, 'd', 130u);
+    hex130[130] = '\0';
+    assert(rw_apns_parse_token_hex(hex130, tok_out, sizeof(tok_out)) == false);
+    char hex_ws[80];
+    snprintf(hex_ws, sizeof(hex_ws), " %s", hex64_lo);
+    assert(rw_apns_parse_token_hex(hex_ws, tok_out, sizeof(tok_out)) == false);
+    snprintf(hex_ws, sizeof(hex_ws), "%s ", hex64_lo);
+    assert(rw_apns_parse_token_hex(hex_ws, tok_out, sizeof(tok_out)) == false);
+    snprintf(hex_ws, sizeof(hex_ws), "\t%s", hex64_lo);
+    assert(rw_apns_parse_token_hex(hex_ws, tok_out, sizeof(tok_out)) == false);
+    snprintf(hex_ws, sizeof(hex_ws), "%.32s %.32s", hex64_lo, hex64_lo);
+    assert(rw_apns_parse_token_hex(hex_ws, tok_out, sizeof(tok_out)) == false);
+    snprintf(hex_ws, sizeof(hex_ws), "%s\nextra", hex64_lo);
+    assert(rw_apns_parse_token_hex(hex_ws, tok_out, sizeof(tok_out)) == false);
+    snprintf(hex_ws, sizeof(hex_ws), "%s\r", hex64_lo);
+    assert(rw_apns_parse_token_hex(hex_ws, tok_out, sizeof(tok_out)) == false);
+    char hex_bad[65];
+    memcpy(hex_bad, hex64_lo, 65u);
+    hex_bad[10] = 'g';
+    assert(rw_apns_parse_token_hex(hex_bad, tok_out, sizeof(tok_out)) == false);
+    assert(rw_apns_parse_token_hex("", tok_out, sizeof(tok_out)) == false);
+    assert(rw_apns_parse_token_hex(NULL, tok_out, sizeof(tok_out)) == false);
+    assert(rw_apns_parse_token_hex(hex64_lo, tok_out, 64u) == false);
+
+    /* NAC signer stat & config parser */
+    assert(rw_nac_conf_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 0u, 48LL) == true);
+    assert(rw_nac_conf_validate_stat(RW_POSIX_MODE_IFREG | 0600u, 0u, 512LL) == true);
+    assert(rw_nac_conf_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 501u, 48LL) == false);
+    assert(rw_nac_conf_validate_stat(RW_POSIX_MODE_IFREG | 0664u, 0u, 48LL) == false);
+    assert(rw_nac_conf_validate_stat(RW_POSIX_MODE_IFREG | 0646u, 0u, 48LL) == false);
+    assert(rw_nac_conf_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 0u, 0LL) == false);
+    assert(rw_nac_conf_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 0u, 513LL) == false);
+    assert(rw_nac_conf_validate_stat(0040000u | 0755u, 0u, 48LL) == false); /* dir */
+
+    rw_nac_signer_conf_t nconf;
+    const char *nac_kv = "# comment\nendpoint=127.0.0.1:19836\nnonce=AbCdEf0123456789_.-z\ndiag=1\n";
+    assert(rw_nac_signer_parse_conf(nac_kv, strlen(nac_kv), &nconf) == true);
+    assert(nconf.bridge_enabled == true && nconf.diag_enabled == true);
+    assert(nconf.port == 19836u && strcmp(nconf.nonce, "AbCdEf0123456789_.-z") == 0);
+
+    const char *nac_short = "127.0.0.1:18443 test_nonce_9988\r\n";
+    assert(rw_nac_signer_parse_conf(nac_short, strlen(nac_short), &nconf) == true);
+    assert(nconf.bridge_enabled == true && nconf.diag_enabled == false);
+    assert(nconf.port == 18443u && strcmp(nconf.nonce, "test_nonce_9988") == 0);
+
+    const char *nac_diag_only = "diag=true\n";
+    assert(rw_nac_signer_parse_conf(nac_diag_only, strlen(nac_diag_only), &nconf) == true);
+    assert(nconf.bridge_enabled == false && nconf.diag_enabled == true && nconf.port == 0u);
+
+    const char *nac_disabled = "endpoint=127.0.0.1:19836\nnonce=valid_nonce_1234\nenabled=0\n";
+    assert(rw_nac_signer_parse_conf(nac_disabled, strlen(nac_disabled), &nconf) == false);
+    assert(nconf.bridge_enabled == false && nconf.port == 0u && nconf.nonce[0] == '\0');
+
+    /* Reject non-loopback, invalid port, missing/bad nonce, embedded NUL */
+    const char *nac_remote = "endpoint=192.168.1.13:19836\nnonce=valid_nonce_1234\n";
+    assert(rw_nac_signer_parse_conf(nac_remote, strlen(nac_remote), &nconf) == false && !nconf.bridge_enabled);
+    const char *nac_host = "endpoint=localhost:19836\nnonce=valid_nonce_1234\n";
+    assert(rw_nac_signer_parse_conf(nac_host, strlen(nac_host), &nconf) == false && !nconf.bridge_enabled);
+    const char *nac_port0 = "endpoint=127.0.0.1:0\nnonce=valid_nonce_1234\n";
+    assert(rw_nac_signer_parse_conf(nac_port0, strlen(nac_port0), &nconf) == false && !nconf.bridge_enabled);
+    const char *nac_port_hi = "endpoint=127.0.0.1:65536\nnonce=valid_nonce_1234\n";
+    assert(rw_nac_signer_parse_conf(nac_port_hi, strlen(nac_port_hi), &nconf) == false && !nconf.bridge_enabled);
+    const char *nac_no_nonce = "endpoint=127.0.0.1:19836\n";
+    assert(rw_nac_signer_parse_conf(nac_no_nonce, strlen(nac_no_nonce), &nconf) == false && !nconf.bridge_enabled);
+    const char *nac_short_nonce = "endpoint=127.0.0.1:19836\nnonce=short77\n";
+    assert(rw_nac_signer_parse_conf(nac_short_nonce, strlen(nac_short_nonce), &nconf) == false && !nconf.bridge_enabled);
+    const char *nac_bad_nonce = "endpoint=127.0.0.1:19836\nnonce=bad\"quote123\n";
+    assert(rw_nac_signer_parse_conf(nac_bad_nonce, strlen(nac_bad_nonce), &nconf) == false && !nconf.bridge_enabled);
+    const char nac_nul[] = "endpoint=127.0.0.1:19836\0nonce=valid_nonce_1234";
+    assert(rw_nac_signer_parse_conf(nac_nul, sizeof(nac_nul) - 1u, &nconf) == false && !nconf.bridge_enabled);
+    assert(rw_nac_signer_parse_conf("", 0u, &nconf) == false && !nconf.bridge_enabled);
+    assert(rw_nac_signer_parse_conf(NULL, 10u, &nconf) == false && !nconf.bridge_enabled);
 
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;

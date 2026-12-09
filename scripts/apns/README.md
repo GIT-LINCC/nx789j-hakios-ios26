@@ -1,0 +1,78 @@
+# NX789J APNs Courier 桥接与机内 Token 工具链
+
+本目录提供一套**Clean-Room 独立实现、零内置秘密、可审计**的 APNs Courier 客户端与 NX789J 机内 Token 管理脚本，用于为 iOS 26 `akd`（`AKAppleIDPushHelperService.publicAPSTokenString`）及后续 `apsd` 二期桥接提供合法的 APNs 设备令牌。
+
+## 合规与安全红线
+
+1. **仅限本人合法自有设备材料**：只能使用您本人合法拥有或获得明确授权的苹果设备激活身份（`identity.der/pem` + `activation-private.der/pem`）或合法 APNs Token。
+2. **严禁提交任何秘密至 Git**：激活私钥、生成的 `base-token.bin`、`scoped-token.bin` 以及十六进制 APNs Token 均为敏感凭据，必须保存在仓库外受保护目录（如 `$HOME/.local/share/nx789j-apns/`），严禁提交或粘贴至公开日志。
+3. **强制 TLS 校验**：客户端固定开启服务端证书与主机名校验（`courier.push.apple.com:5223`，ALPN `apns-security-v3`），不提供关闭证书校验的开关。
+4. **默认不回显完整 Token**：无论是宿主机 `apns_courier_bridge.py` 还是机内 `redwood_bio_ctl apns-token`，标准输出与 `metadata.json` 均仅展示长度、前 4/后 4 位脱敏预览与 SHA-256 摘要。
+
+---
+
+## 机内接口约定（与 `icloud-auth-core` 对齐）
+
+- **持久化路径**：`/private/var/hakios_sapd/apns_token.txt`
+- **文件格式**：单行小写十六进制字符串（长度 `64..128` 且为偶数，常见 64 hex = 32 字节标准 APNs device token），权限 `0644`（属主 `501:501` 以便 `root` 与 `mobile` 进程读取）。
+- **机内 CLI 控制命令**（`/redwood/bin/redwood_bio_ctl`）：
+  - 查看状态（脱敏）：`redwood_bio_ctl apns-token status`
+  - 原子写入校验：`redwood_bio_ctl apns-token set <64..128_even_hex>`
+  - 清除配置：`redwood_bio_ctl apns-token clear`
+
+---
+
+## 三种运行模式
+
+### 模式 A：自有激活证书直连 Courier 派生并一键注入
+
+使用本人自有设备的激活 X.509 证书与匹配的 RSA 私钥（支持 DER 或 PEM，需安装 `cryptography` 或系统 `openssl` CLI）连接 `courier.push.apple.com:5223`，派生 `base-token` 与指定 topic（默认 `com.apple.apsd`，常用还包括 `com.apple.akd`、`com.apple.icloud.fmfd`）的 `scoped-token`，并一键安全推送至机内：
+
+```bash
+python3 scripts/apns/apns_courier_bridge.py derive \
+  --cert /secure/path/identity.der \
+  --key /secure/path/activation-private.der \
+  --topic com.apple.apsd \
+  --extra-topics com.apple.akd com.apple.icloud.fmfd \
+  --state-dir /secure/path/apns-state \
+  --inject
+```
+
+- 默认 `--inject` 通过受保护临时文件 + `scripts/host/hot.py push` 写入 `/private/var/hakios_sapd/apns_token.txt`，避免敏感 token 出现在宿主机或机内进程命令行参数中，随后自动调用 `redwood_bio_ctl apns-token status` 校验。
+- 如本机系统信任库未包含 Apple Root CA，可通过 `--ca-file /secure/path/AppleRootCA.pem` 显式指定。
+
+### 模式 B：手动导入自有设备合法 APNs Token
+
+已有本人合法设备的 64..128 位十六进制 APNs Token 时，可直接校验并写入机内（推荐 `--token-file` 或 `--stdin` 避免 shell 历史留痕）：
+
+```bash
+python3 scripts/apns/apns_courier_bridge.py import-token \
+  --token-file /secure/path/my_apns_token.txt
+```
+
+支持 `--dry-run` 仅离线验证格式与脱敏预览而不触碰设备。
+
+### 模式 C：监听推送帧与二期转接雏形
+
+连接 Courier，订阅指定 topic、发送保活、接收匹配推送帧并回发 Receipt (`0x0b`)，同时将脱敏元数据记录至 JSONL，并可通过 `--forward-cmd` 将原始载荷交给二期本地桥接程序（例如经 `hot.py tunnel` 转发至机内 `apsd` 代理）：
+
+```bash
+python3 scripts/apns/apns_courier_bridge.py listen \
+  --cert /secure/path/identity.der \
+  --key /secure/path/activation-private.der \
+  --topic com.apple.apsd \
+  --state-dir /secure/path/apns-state \
+  --log-jsonl /secure/path/apns-events.jsonl \
+  --timeout 120 \
+  --max-events 0
+```
+
+---
+
+## 离线单元测试
+
+无需网络、无需真实证书与真机即可验证帧编解码、hex 校验/脱敏、Mock Courier 握手/重连/订阅/回执、原子持久化、安全注入与零秘密/纯 LF 约束：
+
+```bash
+python3 -m unittest discover -s scripts/apns -p "test_*.py" -v
+```
