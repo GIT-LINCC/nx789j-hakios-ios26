@@ -10,7 +10,7 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, build recipes, and cross-p
 
 ## 1. Current Verified Milestone: `v58-wave34` (`RedwoodMetal_gpu35` + Coolapk Tearing & Live Photo Green-Screen Fixes + 5/5 ALL-GREEN Camera Stock Parity + Native Apple ID & App Store Sync Auto-Decrypt + `strict-p1 PASS`)
 
-- **Latest Source-Tree Verified Milestone**: **`v58-wave34`** (`2026-12-09`, **495+ engineering commits** ahead of [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta); pre-built boot images remain available on [Releases](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases), or build directly from `main` per Section 6)
+- **Latest Formal Release**: **[`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34)** (`2026-12-09` stable release, **495+ engineering commits** ahead of [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta); pre-built boot & font images published on GitHub Releases, or build directly from `main` per Section 6)
 - **Key Architectural Breakthroughs (`v24-all-r5-beta → v58-wave34`)**:
   1. **Native Apple ID Sign-In + Synchronous On-Device App Store FairPlay Decryption (No Apple Silicon Mac or Jailbroken iPhone Needed)**:
      - Built-in pure-software loopback `redwood_anisetted` (`127.0.0.1:6969`) handles local Anisette provisioning and Apple ID sign-in; ships a sanitized, parameterized one-time personal `credential.bin` extraction kit ([scripts/fairplay/](scripts/fairplay/README.md)) using an Intel macOS VM `Music.app` pure 4-HWBP relay + `DrWhax/unfairplay` (once extracted, the VM can be shut down permanently);
@@ -41,8 +41,8 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, build recipes, and cross-p
      - **Bluetooth & Audio**: Quiet-line drain + Stage-2 HCI header resync stabilizes QCC2072 bringup at **`~1.05 s` (`0` `HCI_RESET` retries, `rx_lost=0`)**, `bluetool` switched to `posix_spawn` (`0` crashes); default voice mic upgraded to **`AMIC3` (`+20.8 dB`)** + 15-guard idle DSP bypass;
      - **CPU / UFS / Sensors / USB-C / Security**: `core0_idle=2` + Prime CL5 gate (`-89.3%` denials), `batt_dc` `0.0°C` delta, `~1.36 W` dark standby; stationary accel wakeups `-98%`, boot `orient=portrait`, FastRPC `rerr=0`; Dual-CDC USB-C 256 KB pulls 100% POSIX `cksum` bit-exact (`tx_err=0/rx_err=0`); `MiniAppleKeyStore` (`Argon2id` + `ACM`) clean.
 - **Active Follow-Up Tracks**:
-  - ⚡ **Continuous Whole-System Optimization** (remaining 5 `MetalCheck` compatibility tests, planar YUV camera-tile fast compositing, 4K60/HDR video steadiness, and standby/boot efficiency);
-  - 📦 **Publish refreshed `v58-wave33+` pre-built boot images on GitHub Releases**.
+  - ⚡ **Continuous Whole-System Optimization** (remaining `MetalCheck` compatibility tests, Iris VPU automatic soft-recovery after mid-decode client `SIGKILL`, 4K60/HDR video steadiness, and standby/boot efficiency);
+  - 📦 **Maintain stable `v58` series formal GitHub Release boot images**.
 
 ---
 
@@ -103,9 +103,9 @@ All iOS 26 disk storage is strictly confined to `LUN 0 /dev/block/sda13` (`unixn
 All flashing commands below are **single-line, cross-platform commands** (work identically on Windows PowerShell / CMD, macOS, and Linux — **no hardcoded drive letters or machine-specific hashes**). Every host script auto-detects the connected ADB device (pass `--serial <ID>` or set `ADB_SERIAL` if multiple devices are attached).
 
 > **What Release Provides vs. What You Build**:
-> - **[GitHub Pre-release (`v24-all-r5-beta`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)** is the latest pre-built beta Release (`boot.img`, `vendor_boot.img`, and `hkfont01.bin`), saving you from compiling UEFI, XNU, GPU2, and the baseband stack from scratch (for the older stable baseline, see [`trial-121`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-121));
+> - **[GitHub Formal Release (`v58-wave34`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34)** is the latest stable pre-built Release (`boot.img`, `vendor_boot.img`, and `hkfont01.bin`), saving you from compiling UEFI, XNU, GPU2, camera, and baseband stacks from scratch (earlier releases: [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta), [`trial-121`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-121));
 > - The **`7.72 GiB` APFS root filesystem (`system-full-t119.apfs`) is NOT hosted on GitHub Releases** — build it locally in Linux/WSL2 from your own legally obtained **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** (Section 6) and place it into `./release/`.
-> - **Upgrading from `trial-120` / `trial-121`**: `boot.img`, `hkfont01.bin`, and `system-full-t119.apfs` are unchanged; just download and extract `v24-all-r5-beta-boot-images.zip` and run Step 5 (preserving all `/private/var` data and jailbreak packages).
+> - **Upgrading from `v24-all-r5-beta` / `trial-120` / `trial-121`**: `boot.img`, `hkfont01.bin`, and `system-full-t119.apfs` are unchanged; just download and extract `v58-wave34-boot-images.zip` and run Step 5 (preserving all `/private/var` data and jailbreak packages).
 
 ### Step 0: Prerequisites
 
@@ -124,20 +124,20 @@ All flashing commands below are **single-line, cross-platform commands** (work i
 
 ### Step 1: Download Release Boot/Font Assets & Place `system-full-t119.apfs`
 
-Download all assets from **[Releases (`v24-all-r5-beta`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)** into `./release/`:
+Download all assets from **[Releases (`v58-wave34`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34)** into `./release/`:
 
 | Asset | Size | Purpose |
 | :--- | :---: | :--- |
-| `v24-all-r5-beta-boot-images.zip` | `50.78 MiB` | Contains `boot.img` (UEFI, `8cef9672...`), `vendor_boot.img` (`v24-all-r5` full-platform XNU + 5G/VoLTE + GPU11/Turnip10 + deep standby + Files/Share/Wi-Fi fixes, `574a5b10...`), and `payload.json` / `manifest.json` / `vendor_boot.json` |
-| `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK font bundle (flashed at `unixnu @ 20 GiB`, byte-identical to `trial-120/121`) |
+| `v58-wave34-boot-images.zip` | `52.07 MiB` | Contains `boot.img` (UEFI, `8cef9672...`), `vendor_boot.img` (`v58-wave34` formal full-platform release: 5/5 Camera Stock Parity + Native App Store Auto-Decrypt + `RedwoodMetal_gpu35`/Turnip23 + Coolapk tearing & Live Photo green-screen fixes + 5G/VoLTE + `strict-p1 PASS`, `2e31d20c...`), and `payload.json` / `manifest.json` / `vendor_boot.json` |
+| `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK font bundle (flashed at `unixnu @ 20 GiB`, byte-identical to `v24-all-r5-beta`/`trial-120/121`) |
 | `SHA256SUMS.txt` | `< 1 KiB` | Complete SHA-256 manifest for the Release assets above |
 
-Download via `gh` CLI (or browser) and unpack the boot images into `./release/v24-all-r5-beta/`:
+Download via `gh` CLI (or browser) and unpack the boot images into `./release/v58-wave34/`:
 
 ```bash
 mkdir release
-gh release download v24-all-r5-beta -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
-python -m zipfile -e ./release/v24-all-r5-beta-boot-images.zip ./release/v24-all-r5-beta
+gh release download v58-wave34 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
+python -m zipfile -e ./release/v58-wave34-boot-images.zip ./release/v58-wave34
 ```
 
 Then build `system-full-t119.apfs` + `system-full-t119.apfs.sha256` locally from your own **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** (Section 6) and place them into `./release/`.
@@ -203,7 +203,7 @@ python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119
 ### Step 5: Flash Slot A Boot Images & Single-Trial Cold Boot into iOS 26
 
 ```bash
-python scripts/host/run_stage1_trial.py --trial-dir ./release/v24-all-r5-beta --backup-dir ./work/backup --run-dir ./work/run-v24r5
+python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave34 --backup-dir ./work/backup --run-dir ./work/run-v58-wave34
 ```
 > If Slot A already contains an earlier test build of `vendor_boot_a`, append `--allow-any-prior-a` (Slot B golden stock verification remains strictly enforced).
 

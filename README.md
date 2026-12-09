@@ -10,7 +10,7 @@
 
 ## 一、当前验证里程碑：`v58-wave34`（`RedwoodMetal_gpu35` + 酷安显示撕裂/实况绿屏双根治 + 5 级影像原厂一致性 `5/5 ALL-GREEN` + 原生 Apple ID & App Store 同步自动解密 + `strict-p1: P0=0 / P1=0`）
 
-- **当前源码主干实测里程碑**：**`v58-wave34`**（`2026-12-09`，较 [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta) 新增 **495+ 个工程提交**；公开预编译启动镜像仍以 [Releases](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases) 最新包为准，或可按第六节从当前 `main` 源码直接编译打包）
+- **当前正式发布里程碑**：**[`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34)**（`2026-12-09` 正式版，较 [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta) 新增 **495+ 个工程提交**；已同步发布预编译启动/字体镜像包，亦可按第六节从 `main` 源码直接构建）
 - **核心架构与重大突破（`v24-all-r5-beta → v58-wave34`）**：
   1. **原生 Apple ID 登录 + App Store 安装动画同步 FairPlay 自动解密（免 Apple Silicon Mac / 越狱 iPhone）**：
      - 内置纯软件本地回环 `redwood_anisetted`（`127.0.0.1:6969`）完成端侧 Anisette 认证与 Apple ID 登录；提供全脱敏跨机一次性个人 `credential.bin` 提取工具链（[scripts/fairplay/](scripts/fairplay/README.md)，借助自备 Intel macOS VM `Music.app` 纯 4-HWBP 中继与 `DrWhax/unfairplay` 离线恢复 16 字节个人凭证，提取后即可关闭 VM 永久离线复用）；
@@ -41,8 +41,8 @@
      - **蓝牙 & 音频**：静默线排空 + Stage-2 HCI 帧头重同步将 QCC2072 拉起稳控 **`~1.05 s`（`0` `HCI_RESET` 重试、`rx_lost=0`）**，`bluetool` 改 `posix_spawn` 零崩溃；默认主麦切换至 **`AMIC3`（人声 `+20.8 dB`）** + 15 重静默 DSP 旁路省电；
      - **CPU / UFS / 传感器 / USB-C / 安全**：`core0_idle=2` + Prime CL5 门控拒绝率降 **`-89.3%`**、`batt_dc` 温差 `0.0°C`、`~1.36 W` 深度待机；传感器静止唤醒降 `-98%`、开机 `orient=portrait`、FastRPC `rerr=0`；Dual-CDC USB-C 256 KB 大包回传 POSIX `cksum` 100% 匹配零丢包；`MiniAppleKeyStore`（`Argon2id` + `ACM`）无报错。
 - **持续推进中的后续方向**：
-  - ⚡ **整机 GPU / 显示多图层 / 视频录像 / 待机功耗精细化持续优化**（Metal 剩余 5 项兼容测试、平面 YUV 相机预览合成、4K60/HDR 视频稳态与系统能效）；
-  - 📦 **整理新版 `v58-wave33+` GitHub Release 预编译启动镜像发布包**。
+  - ⚡ **整机 GPU / 显示多图层 / 视频与异常自愈 / 待机功耗持续演进**（Metal 剩余兼容测试、客户端中途被 `SIGKILL` 强杀后 Iris VPU 软复位自愈、4K60/HDR 录像稳态与系统能效）；
+  - 📦 **持续维护 `v58` 系列稳定正式版 Release 预编译启动镜像**。
 
 ---
 
@@ -103,9 +103,9 @@
 本节所有刷机命令均为**单行跨平台命令**（Windows PowerShell / CMD、macOS 与 Linux 通用，**无任何本机盘符硬编码**），脚本自动探测唯一连接的 ADB 设备（多设备时附加 `--serial <设备序列号>` 或设置环境变量 `ADB_SERIAL`）。
 
 > **开始前请知悉分工**：
-> - **[GitHub Pre-release (`v24-all-r5-beta`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)** 为最新公开发布的测试版预编译镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），**免去从头编译 UEFI、XNU、GPU2 与基带栈的繁琐过程**；如需稳定旧版可选择 [`trial-121`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-121)；
+> - **[GitHub 正式版 Release (`v58-wave34`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34)** 为最新公开发布的正式版预编译镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），**免去从头编译 UEFI、XNU、GPU2、相机与基带栈的繁琐过程**；历史版本可见 [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta) / [`trial-121`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-121)；
 > - **`7.72 GiB` 的 APFS 系统卷 `system-full-t119.apfs` 不随 Release 分发**，需使用合法自备的 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 在 Linux / WSL2 中按第六节组装生成（并放入 `./release/`），再通过本节脚本安全刷入。
-> - **老用户增量升级（从 `trial-120` / `trial-121`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压 `v24-all-r5-beta-boot-images.zip` 后直接运行第 5 步即可（保留全部 `/private/var` 数据与越狱环境）。
+> - **老用户增量升级（从 `v24-all-r5-beta` / `trial-120` / `trial-121`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压 `v58-wave34-boot-images.zip` 后直接运行第 5 步即可（保留全部 `/private/var` 数据与越狱环境）。
 
 ### 第 0 步：准备软硬件环境
 
@@ -124,20 +124,20 @@
 
 ### 第 1 步：下载 Release 启动/字体镜像，并准备 `system-full-t119.apfs`
 
-前往 **[Releases (`v24-all-r5-beta`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta)**，下载以下全部文件到仓库根目录的 `./release/` 目录：
+前往 **[Releases (`v58-wave34`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34)**，下载以下全部文件到仓库根目录的 `./release/` 目录：
 
 | Release 文件名 | 大小 | 用途 |
 | :--- | :---: | :--- |
-| `v24-all-r5-beta-boot-images.zip` | `50.78 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v24-all-r5` 全平台 XNU + 5G/VoLTE + GPU11/Turnip10 + 深度省电 + Files/分享/Wi-Fi 修复，`574a5b10...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
-| `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK 中日韩字体包（写入 `unixnu @ 20 GiB`，与 `trial-120/121` 比特一致） |
+| `v58-wave34-boot-images.zip` | `52.07 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v58-wave34` 正式版全平台镜像：影像 5/5 原厂一致性 + 原生 App Store 自动解密 + `RedwoodMetal_gpu35`/Turnip23 + 酷安撕裂与实况绿屏双根治 + 5G/VoLTE + `strict-p1 PASS`，`2e31d20c...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
+| `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK 中日韩字体包（写入 `unixnu @ 20 GiB`，与 `v24-all-r5-beta`/`trial-120/121` 比特一致） |
 | `SHA256SUMS.txt` | `< 1 KiB` | 上述全部 Release 文件的 SHA-256 校验清单 |
 
-使用 GitHub CLI 拉取并解压启动镜像到 `./release/v24-all-r5-beta/`（或浏览器手动下载并解压）：
+使用 GitHub CLI 拉取并解压启动镜像到 `./release/v58-wave34/`（或浏览器手动下载并解压）：
 
 ```bash
 mkdir release
-gh release download v24-all-r5-beta -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
-python -m zipfile -e ./release/v24-all-r5-beta-boot-images.zip ./release/v24-all-r5-beta
+gh release download v58-wave34 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
+python -m zipfile -e ./release/v58-wave34-boot-images.zip ./release/v58-wave34
 ```
 
 随后按第六节在 Linux / WSL2 中基于 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 构建出 `system-full-t119.apfs` 与 `system-full-t119.apfs.sha256`，一并放入 `./release/` 目录。
@@ -207,7 +207,7 @@ python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119
 ### 第 5 步：刷入 Slot A 启动镜像并单次试启进入 iOS 26
 
 ```bash
-python scripts/host/run_stage1_trial.py --trial-dir ./release/v24-all-r5-beta --backup-dir ./work/backup --run-dir ./work/run-v24r5
+python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave34 --backup-dir ./work/backup --run-dir ./work/run-v58-wave34
 ```
 > 若之前在 Slot A 刷过其他测试版 `vendor_boot_a`，可追加 `--allow-any-prior-a`（仍会严格校验 Slot B 原厂黄金基线）。
 
