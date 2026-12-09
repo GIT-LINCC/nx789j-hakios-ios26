@@ -1031,8 +1031,15 @@ def compute_ssim(
     mw = min(len(a2[0]), len(b2[0])) if mh > 0 else 0
     if mh == 0 or mw == 0:
         return 0.0
-    a2 = [r[:mw] for r in a2[:mh]]
-    b2 = [r[:mw] for r in b2[:mh]]
+    if max_dim is not None and max(mh, mw) > max_dim:
+        step = max(1, int(math.ceil(max(mh, mw) / float(max_dim))))
+        a2 = [r[:mw:step] for r in a2[:mh:step]]
+        b2 = [r[:mw:step] for r in b2[:mh:step]]
+        mh = len(a2)
+        mw = len(a2[0]) if mh > 0 else 0
+    else:
+        a2 = [r[:mw] for r in a2[:mh]]
+        b2 = [r[:mw] for r in b2[:mh]]
     k = min(win_size, mh if (mh % 2 == 1) else max(1, mh - 1), mw if (mw % 2 == 1) else max(1, mw - 1))
     if k < 3:
         n = float(mh * mw)
@@ -1294,16 +1301,23 @@ def measure_neutral_and_shadow_delta_e00(
             "shadow_pixel_count": int(np.sum(sh_mask)),
         }
 
-    # Pure-Python stdlib fallback for 3D RGB nested sequences
+    # Pure-Python stdlib fallback for 3D RGB nested sequences (aligned with NumPy max_dim & fallback masks)
     mh = min(len(ref_rgb), len(cand_rgb))
     mw = min(len(ref_rgb[0]), len(cand_rgb[0])) if mh > 0 else 0
+    step = 1
+    if max_dim is not None and max(mh, mw) > max_dim:
+        step = max(1, int(math.ceil(max(mh, mw) / float(max_dim))))
     neut_vals: List[float] = []
+    neut_fb_vals: List[float] = []
     sh_vals: List[float] = []
     all_vals: List[float] = []
-    for y in range(mh):
-        for x in range(mw):
-            rp = ref_rgb[y][x]
-            cp = cand_rgb[y][x]
+    all_y: List[float] = []
+    for y in range(0, mh, step):
+        rr_row = ref_rgb[y]
+        cr_row = cand_rgb[y]
+        for x in range(0, mw, step):
+            rp = rr_row[x]
+            cp = cr_row[x]
             rr, rg, rb = float(rp[0]), float(rp[1]), float(rp[2])
             cr, cg, cb = float(cp[0]), float(cp[1]), float(cp[2])
             lab1 = srgb_pixel_to_lab_d65(rr, rg, rb)
@@ -1311,13 +1325,22 @@ def measure_neutral_and_shadow_delta_e00(
             de = ciede2000_scalar(lab1, lab2)
             all_vals.append(de)
             c_ref = math.hypot(lab1[1], lab1[2])
-            if c_ref <= 12.0 and 15.0 <= lab1[0] <= 95.0:
-                neut_vals.append(de)
+            if c_ref <= 18.0:
+                neut_fb_vals.append(de)
+                if c_ref <= 12.0 and 15.0 <= lab1[0] <= 95.0:
+                    neut_vals.append(de)
             yr = 0.299 * rr + 0.587 * rg + 0.114 * rb
+            all_y.append(yr)
             if 6.0 <= yr <= 64.0:
                 sh_vals.append(de)
+    if len(neut_vals) < 16:
+        neut_vals = neut_fb_vals
     if not neut_vals:
         neut_vals = all_vals or [0.0]
+    if len(sh_vals) < 16 and all_y:
+        p25 = _percentile_sorted(sorted(all_y), 25.0)
+        sh_hi = max(p25, 64.0)
+        sh_vals = [de for de, yr in zip(all_vals, all_y) if 6.0 <= yr <= sh_hi]
     if not sh_vals:
         sh_vals = all_vals or [0.0]
     de_n = sum(neut_vals) / float(len(neut_vals))
@@ -1388,7 +1411,44 @@ def _pick_white_text_roi_box(ref_y: Any) -> Tuple[int, int, int, int]:
 
     h = len(ref_y)
     w = len(ref_y[0]) if h > 0 else 0
-    return (0, h, 0, w)
+    if min(h, w) <= 96:
+        return (0, h, 0, w)
+    th = max(64, min(256, h // 3))
+    tw = max(64, min(256, w // 3))
+    sh = max(32, th // 2)
+    sw = max(32, tw // 2)
+    best_score = -1.0
+    best_box = (h // 4, min(h, h // 4 + th), w // 4, min(w, w // 4 + tw))
+    for y0 in range(0, max(1, h - th + 1), sh):
+        y1 = min(h, y0 + th)
+        for x0 in range(0, max(1, w - tw + 1), sw):
+            x1 = min(w, x0 + tw)
+            rows_t = [ref_y[yy][x0:x1] for yy in range(y0, y1)]
+            flat = sorted(v for r in rows_t for v in r)
+            if not flat:
+                continue
+            p25 = _percentile_sorted(flat, 25.0)
+            p98 = _percentile_sorted(flat, 98.0)
+            th_c = len(rows_t)
+            tw_c = len(rows_t[0])
+            gx_sum = 0.0
+            gx_cnt = max(1, th_c * max(0, tw_c - 1))
+            for r in rows_t:
+                for xi in range(tw_c - 1):
+                    gx_sum += abs(r[xi + 1] - r[xi])
+            gy_sum = 0.0
+            gy_cnt = max(1, max(0, th_c - 1) * tw_c)
+            for yi in range(th_c - 1):
+                ra, rb = rows_t[yi], rows_t[yi + 1]
+                for xi in range(tw_c):
+                    gy_sum += abs(rb[xi] - ra[xi])
+            grad = (gx_sum / float(gx_cnt)) + (gy_sum / float(gy_cnt))
+            dark_bonus = 3.0 if (p25 <= 75.0 and p98 >= 190.0) else 1.0
+            score = dark_bonus * max(0.0, p98 - p25) * (1.0 + grad * 0.1)
+            if score > best_score:
+                best_score = score
+                best_box = (y0, y1, x0, x1)
+    return best_box
 
 
 def _measure_profile_stroke_contrasts(
@@ -1462,8 +1522,16 @@ def measure_white_text_roi_metrics(
     if np is not None and isinstance(ref_rgb, np.ndarray) and isinstance(cand_rgb, np.ndarray):
         r_sub, c_sub = _align_pair_for_hard_metrics(ref_rgb, cand_rgb)
         mh, mw = r_sub.shape[0], r_sub.shape[1]
-        ry = rgb_to_ycbcr_bt601(r_sub)[0].astype(np.float64, copy=False) if r_sub.ndim == 3 else r_sub.astype(np.float64, copy=False)
-        cy = rgb_to_ycbcr_bt601(c_sub)[0].astype(np.float64, copy=False) if c_sub.ndim == 3 else c_sub.astype(np.float64, copy=False)
+        if r_sub.ndim == 3:
+            rf64 = r_sub.astype(np.float64, copy=False)
+            ry = 0.299 * rf64[..., 0] + 0.587 * rf64[..., 1] + 0.114 * rf64[..., 2]
+        else:
+            ry = r_sub.astype(np.float64, copy=False)
+        if c_sub.ndim == 3:
+            cf64 = c_sub.astype(np.float64, copy=False)
+            cy = 0.299 * cf64[..., 0] + 0.587 * cf64[..., 1] + 0.114 * cf64[..., 2]
+        else:
+            cy = c_sub.astype(np.float64, copy=False)
         if roi is not None:
             y0, y1, x0, x1 = max(0, int(roi[0])), min(mh, int(roi[1])), max(0, int(roi[2])), min(mw, int(roi[3]))
         else:
@@ -1493,7 +1561,7 @@ def measure_white_text_roi_metrics(
         if roi is not None:
             y0, y1, x0, x1 = max(0, int(roi[0])), min(mh, int(roi[1])), max(0, int(roi[2])), min(mw, int(roi[3]))
         else:
-            y0, y1, x0, x1 = (0, mh, 0, mw)
+            y0, y1, x0, x1 = _pick_white_text_roi_box([row[:mw] for row in r_full[:mh]])
         r_list = [row[x0:x1] for row in r_full[y0:y1]]
         c_list = [row[x0:x1] for row in c_full[y0:y1]]
         rh_r = len(r_list)

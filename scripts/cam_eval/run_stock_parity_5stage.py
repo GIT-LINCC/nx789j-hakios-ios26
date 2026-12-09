@@ -138,7 +138,7 @@ def _compute_laplacian_energy_and_dark_noise(img: Any) -> Tuple[float, float]:
     """Compute Laplacian edge sharpness energy and dark-region [6..64] local noise std (NumPy + stdlib fallback)."""
     if iq.np is not None and isinstance(img, iq.np.ndarray):
         arr = img.astype(iq.np.float64, copy=False)
-        y = iq.rgb_to_ycbcr_bt601(arr)[0].astype(iq.np.float64, copy=False) if arr.ndim == 3 else arr
+        y = (0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]) if arr.ndim == 3 else arr
         h, w = y.shape[:2]
         if h < 3 or w < 3:
             return 0.0, 0.0
@@ -701,17 +701,17 @@ def yuv420_to_rgb(y: Any, u: Any, v: Any, *, subsample: int = 1) -> Any:
     """Convert full-range BT.601 YUV420 (Y, U, V) planes to 8-bit RGB (NumPy + stdlib fallback)."""
     step = max(1, int(subsample))
     if iq.np is not None and isinstance(y, iq.np.ndarray):
-        ys = y[::step, ::step].astype(iq.np.float32, copy=False)
+        ys = y[::step, ::step].astype(iq.np.float64, copy=False)
         u_full = iq.np.repeat(iq.np.repeat(u, 2, axis=0), 2, axis=1)
         v_full = iq.np.repeat(iq.np.repeat(v, 2, axis=0), 2, axis=1)
-        us = u_full[::step, ::step].astype(iq.np.float32, copy=False) - 128.0
-        vs = v_full[::step, ::step].astype(iq.np.float32, copy=False) - 128.0
+        us = u_full[::step, ::step].astype(iq.np.float64, copy=False) - 128.0
+        vs = v_full[::step, ::step].astype(iq.np.float64, copy=False) - 128.0
         mh = min(ys.shape[0], us.shape[0])
         mw = min(ys.shape[1], us.shape[1])
         ys, us, vs = ys[:mh, :mw], us[:mh, :mw], vs[:mh, :mw]
-        r = iq.np.clip(ys + 1.40200 * vs, 0.0, 255.0)
-        g = iq.np.clip(ys - 0.34414 * us - 0.71414 * vs, 0.0, 255.0)
-        b = iq.np.clip(ys + 1.77200 * us, 0.0, 255.0)
+        r = iq.np.rint(iq.np.clip(ys + 1.40200 * vs, 0.0, 255.0))
+        g = iq.np.rint(iq.np.clip(ys - 0.34414 * us - 0.71414 * vs, 0.0, 255.0))
+        b = iq.np.rint(iq.np.clip(ys + 1.77200 * us, 0.0, 255.0))
         return iq.np.stack([r, g, b], axis=-1).astype(iq.np.uint8)
 
     h = len(y)
@@ -1084,6 +1084,7 @@ def evaluate_nv12_pair(
         "width": width,
         "height": height,
         "subsample": step,
+        "math_backend": "numpy" if (iq.np is not None and isinstance(ry, iq.np.ndarray)) else "stdlib",
         "ref_fmt": ref_fmt.lower(),
         "detected_cand_fmt": detected_fmt,
         "y_mae": round(y_mae, 4),
@@ -2171,6 +2172,42 @@ def _load_master_input(src: Any) -> Tuple[Optional[Any], str, Optional[str]]:
     return {"_raw_text": raw, "_filename": p.name}, p.name, None
 
 
+def parse_cam3ad_3a_telemetry(text: str) -> Dict[str, Any]:
+    """Parse live Stage 2 3A (`M4_RENDER_STILL ... 3a(lux=... cct=... g=... drc=... wb=R/B)`) & EEPROM LSC lines."""
+    shots: List[Dict[str, Any]] = []
+    eeprom_lsc_active = False
+    eeprom_lsc_src: Optional[str] = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m_eep = re.search(r"OV50E40 EEPROM LSC17x13\s+(?:active|loaded)\s+src=([^\s]+)", line)
+        if m_eep:
+            eeprom_lsc_active = True
+            eeprom_lsc_src = m_eep.group(1)
+        m3a = re.search(
+            r"3a\(\s*lux=([0-9.]+)\s+cct=([0-9.]+)\s+g=([0-9.]+)\s+drc=([0-9.]+)\s+wb=([0-9.]+)/([0-9.]+)\s*\)",
+            line,
+        )
+        if m3a:
+            shots.append({
+                "lux": float(m3a.group(1)),
+                "cct": float(m3a.group(2)),
+                "gain": float(m3a.group(3)),
+                "adrc": float(m3a.group(4)),
+                "r_gain": float(m3a.group(5)),
+                "b_gain": float(m3a.group(6)),
+            })
+    return {
+        "shots_3a_count": len(shots),
+        "latest_3a": shots[-1] if shots else None,
+        "first_3a": shots[0] if shots else None,
+        "shots": shots,
+        "eeprom_lsc_active": eeprom_lsc_active,
+        "eeprom_lsc_src": eeprom_lsc_src,
+    }
+
+
 def discover_master_summary_inputs(master_dir: pathlib.Path) -> Dict[str, Optional[pathlib.Path]]:
     """Auto-discover standard 5-stage audit artifacts inside a live silicon capture directory (read-only)."""
     def _first(patterns: Sequence[str]) -> Optional[pathlib.Path]:
@@ -2183,13 +2220,15 @@ def discover_master_summary_inputs(master_dir: pathlib.Path) -> Dict[str, Option
 
     return {
         "stage12": _first(["stage12*.json", "verify_cam_live*.json", "live_4cam/cam_stats_idle.txt", "live_4cam/cam_stats_active.txt"]),
-        "stage3": _first(["stage3*.json", "live_4cam/m3_udc*.json", "m3_udc_noflash/m3_udc*.json", "m3_udc*.json"]),
+        "stage12_3a": _first(["stage2_3a*.json", "stage12_3a*.json", "*3a_ref*.json"]),
+        "stage3": _first(["stage3*.json", "stage3_noflash/m3_udc*.json", "live_4cam/m3_udc*.json", "m3_udc_noflash/m3_udc*.json", "m3_udc*.json"]),
         "stage4a": _first(["stage4a*.json", "seq69/*parity*.json", "*seq69*parity*.json"]),
         "stage4b": _first(["stage4b*.json", "mfsr5f/*parity*.json", "*mfsr*parity*.json"]),
         "stage5": _first(["stage5*.json", "live_4cam/exif_p3*.json", "*exif_p3*.json"]),
         "com6": _first(["com6_strict_p1.json", "com6*.json"]),
         "gpu": _first(["gpu_live.json", "verify_gpu*.json"]),
-        "cameracaptured_log": _first(["live_4cam/cameracaptured.log", "cameracaptured.log"]),
+        "cameracaptured_log": _first(["live_4cam/cameracaptured.log", "stage3_noflash/cameracaptured.log", "cameracaptured.log"]),
+        "cam3ad_log": _first(["live_4cam/cam3ad.log", "stage3_noflash/cam3ad.log", "seq69/cam3ad_seq69.log", "cam3ad.log"]),
     }
 
 
@@ -2204,6 +2243,7 @@ def evaluate_master_summary(
     com6: Any = None,
     gpu: Any = None,
     cameracaptured_log: Any = None,
+    cam3ad_log: Any = None,
     require_ois: bool = False,
     require_cdm_zero_diff: bool = False,
     strict_focal_35mm: bool = False,
@@ -2282,14 +2322,46 @@ def evaluate_master_summary(
         if tuning_unavail_hits > 0:
             s12_fail.append(f"cameracaptured 'tuning unavailable' hits={tuning_unavail_hits}")
 
-        # Optional 3A drift (<1.0%) validation
+        # Stage 2 3A extraction & drift (<1.0%) validation:
+        #   1) Paired ref/cand JSON (--stage2-3a-json / --stage12-3a-json or inline three_a) -> drift < 1.0% gate
+        #   2) Single-side reference JSON (`camx_exact_3a` or direct 3A dict) -> record exact 3A telemetry
+        #   3) Fallback: extract live `M4_RENDER_STILL 3a(lux=... cct=... g=... drc=... wb=R/B)` from `cam3ad_log`
+        c3a_log_txt = ""
+        if isinstance(cam3ad_log, (str, pathlib.Path)):
+            lp = pathlib.Path(cam3ad_log)
+            if lp.is_file():
+                c3a_log_txt = lp.read_text(encoding="utf-8", errors="replace")
+            elif isinstance(cam3ad_log, str) and ("\n" in cam3ad_log or "3a(" in cam3ad_log or "EEPROM LSC" in cam3ad_log):
+                c3a_log_txt = cam3ad_log
+        log_3a = parse_cam3ad_3a_telemetry(c3a_log_txt) if c3a_log_txt else None
+
+        def _extract_3a_side(d: Dict[str, Any]) -> Dict[str, Optional[float]]:
+            src_d = d.get("camx_exact_3a") if isinstance(d.get("camx_exact_3a"), dict) else d
+            def _pick(*ks: str) -> Optional[float]:
+                for kk in ks:
+                    if src_d.get(kk) is not None:
+                        return float(src_d[kk])
+                return None
+            return {
+                "r_gain": _pick("r_gain", "awb_r_gain"),
+                "b_gain": _pick("b_gain", "awb_b_gain"),
+                "cct": _pick("cct", "awb_cct_trigger", "awb_cct_gainadj"),
+                "adrc": _pick("adrc", "drc_gain_trigger", "drc_gain_dark"),
+                "lux": _pick("lux", "aec_lux_index"),
+                "gain": _pick("gain", "aec_linear_gain", "sensor_applied_gain"),
+            }
+
         three_a = s12_3a_obj if isinstance(s12_3a_obj, dict) else (s12_obj.get("three_a") if isinstance(s12_obj, dict) else None)
         max_3a_pct = None
+        observed_3a: Optional[Dict[str, Any]] = None
+        three_a_source: Optional[str] = None
         if isinstance(three_a, dict) and isinstance(three_a.get("ref"), dict) and isinstance(three_a.get("cand"), dict):
+            r_side = _extract_3a_side(three_a["ref"])
+            c_side = _extract_3a_side(three_a["cand"])
             drifts = []
             for k3 in ("r_gain", "b_gain", "cct", "adrc"):
-                rv = three_a["ref"].get(k3)
-                cv = three_a["cand"].get(k3)
+                rv = r_side.get(k3)
+                cv = c_side.get(k3)
                 if rv is not None and cv is not None and abs(float(rv)) > 1e-9:
                     pct = abs(float(cv) - float(rv)) / abs(float(rv)) * 100.0
                     drifts.append(pct)
@@ -2297,6 +2369,16 @@ def evaluate_master_summary(
                         s12_fail.append(f"3a_{k3}_drift={pct:.2f}% (>=1.0%)")
             if drifts:
                 max_3a_pct = round(max(drifts), 3)
+            observed_3a = {k: v for k, v in c_side.items() if v is not None}
+            three_a_source = "stage2_3a_diff"
+        elif isinstance(three_a, dict) and "_raw_text" not in three_a:
+            ext = _extract_3a_side(three_a)
+            if any(v is not None for v in ext.values()):
+                observed_3a = {k: v for k, v in ext.items() if v is not None}
+                three_a_source = "stage2_3a_ref"
+        if observed_3a is None and log_3a and log_3a.get("latest_3a"):
+            observed_3a = dict(log_3a["latest_3a"])
+            three_a_source = "cam3ad_log"
 
         s12_metrics.update({
             "live_frames": st_dict.get("live_frames"),
@@ -2306,6 +2388,10 @@ def evaluate_master_summary(
             "ois_st": ois_st,
             "vcm_sync": vcm_sync,
             "max_3a_drift_pct": max_3a_pct,
+            "three_a_source": three_a_source,
+            "three_a_observed": observed_3a,
+            "eeprom_lsc_active": bool(log_3a["eeprom_lsc_active"]) if log_3a else None,
+            "eeprom_lsc_src": log_3a["eeprom_lsc_src"] if log_3a else None,
         })
 
     s12_pass = (s12_obj is not None and len(s12_fail) == 0)
@@ -2573,8 +2659,20 @@ def render_master_summary_markdown(
         sv = st.get(key) or {}
         m = sv.get("metrics") or {}
         if key == "stage12_cam_stats_3a":
-            d3a = f"{m.get('max_3a_drift_pct')}%" if m.get("max_3a_drift_pct") is not None else "n/a"
-            tel = f"frames={m.get('live_frames')} exp_delay={m.get('exp_delay')} ois={m.get('ois_mode')}({m.get('ois_st')}) vcm_sync={m.get('vcm_sync')} 3a_max={d3a} tuning_unavail={m.get('tuning_unavailable_hits', 0)}"
+            obs3 = m.get("three_a_observed") if isinstance(m.get("three_a_observed"), dict) else None
+            if m.get("max_3a_drift_pct") is not None:
+                t3a = f"3a_max={m.get('max_3a_drift_pct')}%"
+                if obs3 and obs3.get("r_gain") is not None and obs3.get("b_gain") is not None:
+                    t3a += f" wb={obs3['r_gain']:.3f}/{obs3['b_gain']:.3f}"
+            elif obs3 and obs3.get("r_gain") is not None and obs3.get("b_gain") is not None:
+                cct_s = f" cct={int(round(obs3['cct']))}K" if obs3.get("cct") is not None else ""
+                lux_s = f" lux={obs3['lux']:.1f}" if obs3.get("lux") is not None else ""
+                drc_s = f" drc={obs3['adrc']:.2f}" if obs3.get("adrc") is not None else ""
+                t3a = f"3a=wb({obs3['r_gain']:.3f}/{obs3['b_gain']:.3f}){cct_s}{lux_s}{drc_s}"
+            else:
+                t3a = "3a_max=n/a"
+            eep_s = f" eep_lsc={m['eeprom_lsc_src']}" if m.get("eeprom_lsc_src") else ""
+            tel = f"frames={m.get('live_frames')} exp_delay={m.get('exp_delay')} ois={m.get('ois_mode')}({m.get('ois_st')}) vcm_sync={m.get('vcm_sync')} {t3a}{eep_s} tuning_unavail={m.get('tuning_unavailable_hits', 0)}"
         elif key == "stage3_m3_udc_12of12":
             tel = f"checks={m.get('checks')} stock_so={m.get('stock_so_enforced')} svm_live={m.get('max_m3_svm_live_kb')}KB svm_peak={m.get('max_m3_svm_peak_kb')}KB rss={m.get('peak_rss_kb')}KB"
         elif key in ("stage4a_seq69_7of7", "stage4b_mfsr5f_7of7"):
@@ -2926,7 +3024,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--master-summary", action="store_true", help="Aggregate 5 live audit deliverables (Stage 1/2, Stage 3, Stage 4A seq69, Stage 4B 5F MFSR, Stage 5 EXIF+P3) into fail-closed sign-off report")
     ap.add_argument("--master-dir", type=pathlib.Path, help="Optional live audit directory for auto-discovering 5-stage JSON artifacts")
     ap.add_argument("--stage12-json", type=pathlib.Path, help="Stage 1/2 cam_stats / verify_cam_live JSON (or raw cam_stats txt)")
-    ap.add_argument("--stage12-3a-json", type=pathlib.Path, help="Optional Stage 2 3A ref-vs-cand diff JSON")
+    ap.add_argument("--stage2-3a-json", "--stage12-3a-json", dest="stage12_3a_json", type=pathlib.Path, help="Optional Stage 2 3A ref-vs-cand diff or reference JSON")
     ap.add_argument("--stage3-json", type=pathlib.Path, help="Stage 3 verify_cam_m3_udc_live JSON (12/12 gate)")
     ap.add_argument("--stage4a-json", type=pathlib.Path, help="Stage 4A seq69 1F parity JSON (7/7 gate)")
     ap.add_argument("--stage4b-json", type=pathlib.Path, help="Stage 4B 5F MFSR parity JSON (7/7 gate)")
@@ -2970,6 +3068,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.master_dir is not None and args.master_dir.is_dir():
             disc = discover_master_summary_inputs(args.master_dir)
         s12_p = args.stage12_json or disc.get("stage12")
+        s12_3a_p = args.stage12_3a_json or disc.get("stage12_3a")
         s3_p = args.stage3_json or disc.get("stage3")
         s4a_p = args.stage4a_json or disc.get("stage4a")
         s4b_p = args.stage4b_json or disc.get("stage4b")
@@ -2977,6 +3076,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         c6_p = args.com6_json or disc.get("com6")
         g_p = args.gpu_json or disc.get("gpu")
         cc_p = args.cameracaptured_log or disc.get("cameracaptured_log")
+        c3_p = args.cam3ad_log or disc.get("cam3ad_log")
         src_lbl = args.master_dir.name if args.master_dir is not None else "cli_master_summary"
         rep = evaluate_master_summary(
             stage12=s12_p,
@@ -2984,10 +3084,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             stage4a=s4a_p,
             stage4b=s4b_p,
             stage5=s5_p,
-            stage12_3a=args.stage12_3a_json,
+            stage12_3a=s12_3a_p,
             com6=c6_p,
             gpu=g_p,
             cameracaptured_log=cc_p,
+            cam3ad_log=c3_p,
             require_ois=args.require_ois,
             require_cdm_zero_diff=args.require_cdm_zero_diff,
             strict_focal_35mm=args.strict_focal_35mm,

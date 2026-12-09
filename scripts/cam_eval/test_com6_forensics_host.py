@@ -2749,6 +2749,165 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             self.assertTrue(jw["platform_context"]["com6_strict_p1"]["pass"])
             self.assertTrue(jw["platform_context"]["gpu_live"]["pass"])
 
+    def test_34_wave52_numpy_vs_stdlib_exact_hard_metric_determinism(self) -> None:
+        # 1) Synthesize 256x256 NV21 pair (>96px so sliding-tile ROI auto-locator runs) with controlled blur/clip/chroma shift.
+        #    Verify NumPy backend and pure-Python stdlib backend (`eiq.np = None`) produce 100.000% identical metrics & ROI box!
+        w_sz, h_sz = 256, 256
+        ref_nv = sp5._make_synthetic_nv21_bytes(w_sz, h_sz)
+        cand_nv = sp5._make_synthetic_nv21_bytes(w_sz, h_sz, corner_u_bias=6.0, shadow_y_lift=4.0, shadow_noise_amp=0.5)
+        r_default = sp5.evaluate_nv12_pair(ref_nv, cand_nv, width=w_sz, height=h_sz, ref_fmt="nv21", cand_fmt="nv21", subsample=1, center_crop_px=0)
+        hm_a = r_default["hard_metrics_raw"]
+
+        orig_np = eiq.np
+        try:
+            eiq.np = None
+            r_stdlib = sp5.evaluate_nv12_pair(ref_nv, cand_nv, width=w_sz, height=h_sz, ref_fmt="nv21", cand_fmt="nv21", subsample=1, center_crop_px=0)
+        finally:
+            eiq.np = orig_np
+        hm_b = r_stdlib["hard_metrics_raw"]
+        self.assertEqual(r_stdlib["math_backend"], "stdlib")
+        for k in (
+            "ssim", "delta_e00_neutral", "delta_e00_shadow", "delta_e00_max",
+            "white_text_clip_253_ref_pct", "white_text_clip_253_cand_pct", "white_text_clip_diff_pct",
+            "stroke_contrast_ratio", "sharpness_ratio", "dark_noise_ratio", "white_text_roi_box",
+        ):
+            self.assertEqual(hm_a[k], hm_b[k], f"NumPy vs stdlib mismatch on {k}: {hm_a[k]} vs {hm_b[k]}")
+
+        # Also prove CLI invariance across --preset / --scene-id flags on identical NV21 files
+        with tempfile.TemporaryDirectory(prefix="test_w52_det_") as td:
+            tdp = pathlib.Path(td)
+            p_r, p_c = tdp / "r.nv21", tdp / "c.nv21"
+            p_r.write_bytes(ref_nv)
+            p_c.write_bytes(cand_nv)
+            j1 = json.loads(subprocess.run(
+                [sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"), "--seq69-replay", "--ref-nv12", str(p_r), "--cand-nv12", str(p_c), "--width", str(w_sz), "--height", str(h_sz), "--subsample", "1", "--center-crop", "0", "--json"],
+                capture_output=True, text=True, check=True,
+            ).stdout)["nv12_parity"]["hard_metrics_raw"]
+            j2 = json.loads(subprocess.run(
+                [sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"), "--seq69-replay", "--preset", "mfsr5f", "--scene-id", "mfsr_5f_hq_same_raw_replay", "--ref-nv12", str(p_r), "--cand-nv12", str(p_c), "--width", str(w_sz), "--height", str(h_sz), "--subsample", "1", "--center-crop", "0", "--json"],
+                capture_output=True, text=True, check=True,
+            ).stdout)["nv12_parity"]["hard_metrics_raw"]
+            self.assertEqual(j1, j2)
+
+        # 2) Real-silicon w32 seq69 7/7 ALL-GREEN milestone (53.133 dB) + mfsr5f determinism (Windows real files, 0 skips)
+        gt = pathlib.Path(r"L:\hakios-artifacts\nx789j\slotb_gt\20261205_103431_S2_v19_cdm")
+        w32 = pathlib.Path(r"C:\Users\lcc\.gemini\antigravity\brain\299eb0a9-eaa1-4397-a5de-29e7587285f0\scratch\cam_parity_w32_live")
+        if (gt / "ebpf_mfnr" / "io_ipe_p71_00a70092.bin").is_file() and (w32 / "seq69" / "w32_seq69_out.nv21").is_file():
+            r69 = sp5.evaluate_seq69_replay(
+                gt / "ebpf_mfnr" / "io_ipe_p71_00a70092.bin",
+                w32 / "seq69" / "w32_seq69_out.nv21",
+                width=4096, height=3072, ref_fmt="nv21", cand_fmt="auto", subsample=2, center_crop_px=1024,
+                golden_manifest_path=gt / "eea_cdm_golden_manifest.json",
+                ebpf_dir=gt / "ebpf_mfnr",
+                ios_cdm_path=w32 / "seq69" / "w32_seq69_cdm.tar",
+            )
+            self.assertEqual(r69["verdict"], "PASS")
+            self.assertTrue(r69["overall_pass"])
+            self.assertGreater(r69["nv12_parity"]["y_psnr_db"], 53.0)
+            hv69 = r69["nv12_parity"]["hard_metrics"]["values"]
+            self.assertGreaterEqual(hv69["ssim"], 0.996)
+            self.assertLess(hv69["delta_e00_max"], 1.0)
+            self.assertEqual(hv69["white_text_clip_diff_pct"], 0.0)
+            self.assertEqual(r69["cdm_diff"]["total_unmapped"], 0)
+            self.assertEqual((r69["cdm_diff"]["ofe"]["dmis_matched"], r69["cdm_diff"]["ofe"]["dmis_total"]), (80, 84))
+            self.assertEqual((r69["cdm_diff"]["ipe"]["dmis_matched"], r69["cdm_diff"]["ipe"]["dmis_total"]), (137, 139))
+
+    def test_35_wave52_v58w32_milestone_baseline_and_master_summary_stage2_3a(self) -> None:
+        # 1) verify_cam_live.py --offline-fixture v58-wave32-live milestone PASS
+        r_v32 = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "v58-wave32-live"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_v32.returncode, 0, r_v32.stdout + r_v32.stderr)
+        j32 = json.loads(r_v32.stdout)
+        self.assertEqual((j32["verdict"], j32["checks_failed"]), ("PASS", 0))
+        self.assertTrue(j32["stock_so_enforced"])
+        self.assertFalse(j32["ois_flagged"])
+        st32 = j32["parsed"]["stats"]
+        self.assertEqual((st32["live_frames"], st32["pd_frames"], st32["exp_delay"]), (1223, 602, 2))
+        self.assertEqual((st32["ois_mode"], st32["ois_st"], st32["vcm_sync"]), (1, "active", 1))
+
+        # 2) --master-summary Stage 2 3A: (a) --stage2-3a-json ref/cand diff (<1% PASS, >=1% FAIL), (b) cam3ad.log fallback
+        s12 = vcl.run_offline_suite("v58-wave32-live")
+        s3 = {
+            "schema": m3u.CAM_M3_UDC_SCHEMA, "verdict": "PASS", "overall_pass": True,
+            "checks_passed": 12, "checks_failed": 0, "stock_so_enforced": True,
+            "ois_closed_loop_verified": True, "udc_zero_jetsam_neg6": True,
+            "peak_rss_kb": 289587, "max_m3_svm_live_kb": 0, "max_m3_svm_peak_kb": 41856, "m3_zero_svm_leak_flag_ok": True,
+        }
+        s4a = {
+            "schema": sp5.STOCK_PARITY_5STAGE_SCHEMA, "verdict": "PASS", "overall_pass": True, "stock_so_enforced": True,
+            "checks_passed": 7, "checks_failed": 0,
+            "nv12_parity": {"y_psnr_db": 53.133, "hard_metrics": {"overall_pass": True, "checks": [{"name": "c", "pass": True}] * 6, "values": {"ssim": 0.9966, "delta_e00_neutral": 0.559, "delta_e00_shadow": 0.923, "white_text_clip_diff_pct": 0.0, "stroke_contrast_ratio": 1.0009, "sharpness_ratio": 1.0115, "dark_noise_ratio": 1.0106}}},
+        }
+        s5 = {
+            "mode": "exif_audit", "file_count": 4, "passed_count": 4, "failed_count": 0, "require_p3": True,
+            "mean_exif_score_10": 10.0, "overall_pass": True,
+            "files": [
+                {"filename": "1x.HEIC", "focal_length_mm": 5.43, "focal_length_35mm": 24.0, "f_number": 1.88, "is_display_p3": True, "exif_score_10": 10.0},
+                {"filename": "05x.HEIC", "focal_length_mm": 2.09, "focal_length_35mm": 14.0, "f_number": 2.2, "is_display_p3": True, "exif_score_10": 10.0},
+                {"filename": "2x.HEIC", "focal_length_mm": 5.43, "focal_length_35mm": 48.0, "f_number": 1.88, "is_display_p3": True, "exif_score_10": 10.0},
+                {"filename": "udc.HEIC", "focal_length_mm": 3.22, "focal_length_35mm": 26.0, "f_number": 2.0, "is_display_p3": True, "exif_score_10": 10.0},
+            ],
+        }
+        # Fallback from cam3ad.log -> populates wb/cct/lux/drc + eeprom_lsc_src
+        log_3a = (
+            "[cam3ad_m4] OV50E40 EEPROM LSC17x13 active src=kernel_ioctl hash=0x13a34f2634b1a3e2 ctr=[1023,1023,1023,1023]\n"
+            "cam3ad: M4_RENDER_STILL shot=#1 sid=1 tl=1 eep_lsc=1 status=0 3a(lux=357.0 cct=4428 g=3.82 drc=1.00 wb=2.238/2.053) rss=90928KB\n"
+        )
+        r_fb = sp5.evaluate_master_summary(stage12=s12, stage3=s3, stage4a=s4a, stage4b=s4a, stage5=s5, cam3ad_log=log_3a, strict_focal_35mm=True)
+        self.assertTrue(r_fb["overall_pass"])
+        m12 = r_fb["stages"]["stage12_cam_stats_3a"]["metrics"]
+        self.assertEqual(m12["three_a_source"], "cam3ad_log")
+        self.assertEqual((m12["three_a_observed"]["cct"], m12["three_a_observed"]["r_gain"], m12["eeprom_lsc_src"]), (4428.0, 2.238, "kernel_ioctl"))
+        md_fb = sp5.render_master_summary_markdown(r_fb)
+        self.assertIn("3a=wb(2.238/2.053) cct=4428K lux=357.0 drc=1.00 eep_lsc=kernel_ioctl", md_fb)
+        self.assertNotIn("3a_max=n/a", md_fb)
+
+        # CLI --stage2-3a-json with <1% PASS and >=1% FAIL
+        with tempfile.TemporaryDirectory(prefix="test_w52_s23a_") as td:
+            tdp = pathlib.Path(td)
+            for fn, obj in (("s12.json", s12), ("s3.json", s3), ("s4a.json", s4a), ("s4b.json", s4a), ("s5.json", s5)):
+                (tdp / fn).write_text(json.dumps(obj) + "\n", encoding="utf-8", newline="\n")
+            p_3a_ok = tdp / "3a_ok.json"
+            p_3a_bad = tdp / "3a_bad.json"
+            p_3a_ok.write_text(json.dumps({"ref": {"awb_r_gain": 2.090, "awb_b_gain": 2.122, "awb_cct_trigger": 4385.0, "drc_gain_trigger": 1.015}, "cand": {"r_gain": 2.095, "b_gain": 2.125, "cct": 4390.0, "adrc": 1.016}}) + "\n", encoding="utf-8", newline="\n")
+            p_3a_bad.write_text(json.dumps({"ref": {"r_gain": 2.090, "b_gain": 2.122, "cct": 4385.0, "adrc": 1.015}, "cand": {"r_gain": 2.150, "b_gain": 2.125, "cct": 4390.0, "adrc": 1.016}}) + "\n", encoding="utf-8", newline="\n")
+            r_cli_ok = subprocess.run(
+                [sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"), "--master-summary", "--stage12-json", str(tdp / "s12.json"), "--stage2-3a-json", str(p_3a_ok), "--stage3-json", str(tdp / "s3.json"), "--stage4a-json", str(tdp / "s4a.json"), "--stage4b-json", str(tdp / "s4b.json"), "--stage5-json", str(tdp / "s5.json"), "--strict-focal-35mm", "--fail-on-regression", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_cli_ok.returncode, 0, r_cli_ok.stdout + r_cli_ok.stderr)
+            jok = json.loads(r_cli_ok.stdout)
+            self.assertLess(jok["stages"]["stage12_cam_stats_3a"]["metrics"]["max_3a_drift_pct"], 0.3)
+            r_cli_bad = subprocess.run(
+                [sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"), "--master-summary", "--stage12-json", str(tdp / "s12.json"), "--stage2-3a-json", str(p_3a_bad), "--stage3-json", str(tdp / "s3.json"), "--stage4a-json", str(tdp / "s4a.json"), "--stage4b-json", str(tdp / "s4b.json"), "--stage5-json", str(tdp / "s5.json"), "--fail-on-regression", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_cli_bad.returncode, 2)
+
+        # 3) Real-silicon cam_parity_w32_live --master-summary --master-dir --strict-focal-35mm (Windows real files, 0 skips)
+        w32 = pathlib.Path(r"C:\Users\lcc\.gemini\antigravity\brain\299eb0a9-eaa1-4397-a5de-29e7587285f0\scratch\cam_parity_w32_live")
+        if w32.is_dir() and (w32 / "seq69" / "seq69_w32_parity.json").is_file():
+            r_w32 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"), "--master-summary", "--master-dir", str(w32), "--strict-focal-35mm", "--fail-on-regression", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_w32.returncode, 2)
+            jw = json.loads(r_w32.stdout)
+            self.assertEqual((jw["stages_passed"], jw["stages_total"]), (3, 5))
+            self.assertTrue(jw["stages"]["stage12_cam_stats_3a"]["pass"])
+            self.assertEqual(jw["stages"]["stage12_cam_stats_3a"]["metrics"]["three_a_source"], "cam3ad_log")
+            self.assertEqual(jw["stages"]["stage12_cam_stats_3a"]["metrics"]["three_a_observed"]["cct"], 4421.0)
+            self.assertEqual(jw["stages"]["stage3_m3_udc_12of12"]["metrics"]["checks"], "11/12")
+            self.assertTrue(jw["stages"]["stage3_m3_udc_12of12"]["metrics"]["stock_so_enforced"])
+            self.assertTrue(jw["stages"]["stage4a_seq69_7of7"]["pass"])
+            self.assertGreater(jw["stages"]["stage4a_seq69_7of7"]["metrics"]["y_psnr_db"], 53.0)
+            self.assertTrue(jw["stages"]["stage5_exif_p3_10of10"]["pass"])
+            self.assertEqual(jw["warnings"], [])
+            self.assertTrue(jw["platform_context"]["com6_strict_p1"]["pass"])
+            self.assertTrue(jw["platform_context"]["gpu_live"]["pass"])
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestCom6ForensicsAndM3UdcHost)
