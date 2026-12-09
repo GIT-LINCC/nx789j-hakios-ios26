@@ -316,6 +316,8 @@ typedef struct {
 	cam3ad_ofe_tintless_stats_t *m4_tintless_buf;
 	bool                 tintless_lib_checked;
 	bool                 tintless_lib_present;
+	cam3ad_ofe_eeprom_lsc_t ov50e40_eeprom_lsc;
+	bool                 ov50e40_eeprom_lsc_logged;
 	uint64_t             m4_last_activity_us;
 	uint32_t             m4_idle_timeout_sec;
 
@@ -396,6 +398,42 @@ typedef struct {
 
 static void cam3ad_reclaim_cross_camera(cam3ad_state_t *st, const char *reason,
     bool park_m4, bool drop_mfnr_models, bool drop_udc_shm, bool drop_m3_shm);
+
+_Static_assert(CAM3AD_M3_IPE_FEATURE2_MFSR_POSTFILTER == CAM3AD_TUNING_FEATURE2_MFSR_POSTFILTER,
+    "M3 and M2 MFSR PostFilter feature2 subMode constants must match");
+
+static const cam3ad_ofe_eeprom_lsc_t *
+cam3ad_ensure_ov50e40_eeprom_lsc(cam3ad_state_t *st, uint32_t sid)
+{
+	if (st == NULL || sid != 1u) {
+		return NULL;
+	}
+	if (st->ov50e40_eeprom_lsc.valid != 0u) {
+		return &st->ov50e40_eeprom_lsc;
+	}
+	const char *src = "none";
+	int rc = cam3ad_m2_acquire_eeprom_lsc(sid, NULL,
+	    CAM3AD_OV50E40_EEPROM_LSC_CACHE_PATH, &st->ov50e40_eeprom_lsc, &src);
+	if (rc == 0 && st->ov50e40_eeprom_lsc.valid != 0u) {
+		fprintf(stderr,
+		    "cam3ad: OV50E40 EEPROM LSC17x13 loaded src=%s hash=0x%016llx "
+		    "ctr=[%.0f,%.0f,%.0f,%.0f] tl=[%.0f,%.0f,%.0f,%.0f]\n",
+		    src, (unsigned long long)st->ov50e40_eeprom_lsc.hash,
+		    st->ov50e40_eeprom_lsc.r[110], st->ov50e40_eeprom_lsc.gr[110],
+		    st->ov50e40_eeprom_lsc.gb[110], st->ov50e40_eeprom_lsc.b[110],
+		    st->ov50e40_eeprom_lsc.r[0], st->ov50e40_eeprom_lsc.gr[0],
+		    st->ov50e40_eeprom_lsc.gb[0], st->ov50e40_eeprom_lsc.b[0]);
+		fflush(stderr);
+		st->ov50e40_eeprom_lsc_logged = true;
+		return &st->ov50e40_eeprom_lsc;
+	}
+	if (!st->ov50e40_eeprom_lsc_logged) {
+		fprintf(stderr, "cam3ad: OV50E40 EEPROM LSC17x13 unavailable src=%s rc=%d\n", src, rc);
+		fflush(stderr);
+		st->ov50e40_eeprom_lsc_logged = true;
+	}
+	return NULL;
+}
 
 static int
 write_all(int fd, const void *buf, size_t len)
@@ -2294,6 +2332,13 @@ cam3ad_handle_render_still(cam3ad_state_t *st, const cam3ad_render_still_req_t *
 	sp.led_sensitivity  = req->led_sensitivity;
 	sp.led_idx          = req->led_idx;
 	sp.is_isz_2x        = (sid == 1u) && ((req->flags & CAM3AD_RENDER_STILL_F_ISZ_2X) != 0u);
+	{
+		const cam3ad_ofe_eeprom_lsc_t *eep_lsc = cam3ad_ensure_ov50e40_eeprom_lsc(st, sid);
+		if (eep_lsc != NULL) {
+			sp.p_eeprom_lsc    = eep_lsc;
+			sp.eeprom_lsc_hash = eep_lsc->hash;
+		}
+	}
 	if (sp.is_isz_2x && isfinite(sp.sensor_gain) && sp.sensor_gain >= 1.0f) {
 		/* Unbinned 0.7um QBC 2x ISZ carries ~1.7-2.0x higher raw noise std than 1x binned
 		 * Mode 1 while IPE680 ANR142/ASF352 runs 1x binned tuning tables: gently scale the
@@ -2383,9 +2428,10 @@ cam3ad_handle_render_still(cam3ad_state_t *st, const cam3ad_render_still_req_t *
 	uint32_t ofe_cpu_us = (sr.ofe_total_us > sr.ofe_rtt_us + sr.ofe_sync_us)
 	    ? (sr.ofe_total_us - sr.ofe_rtt_us - sr.ofe_sync_us) : 0u;
 	fprintf(stderr,
-	    "cam3ad: M4_RENDER_STILL shot=#%u sid=%u tl=%u status=%d warm=%u ofe=%.1fms(cpu=%.1f[pre=%.1f/dn=%.1f/r=%d/ft=%d/rep=%d]) "
+	    "cam3ad: M4_RENDER_STILL shot=#%u sid=%u tl=%u eep_lsc=%u status=%d warm=%u ofe=%.1fms(cpu=%.1f[pre=%.1f/dn=%.1f/r=%d/ft=%d/rep=%d]) "
 	    "ipe=%.1fms tot=%.1fms 3a(lux=%.1f cct=%.0f g=%.2f drc=%.2f wb=%.3f/%.3f) hw_bufs=%u rss=%uKB\n",
-	    resp->shot_seq, sid, (sp.p_tintless_stats != NULL) ? 1u : 0u, resp->status, resp->warm_reused,
+	    resp->shot_seq, sid, (sp.p_tintless_stats != NULL) ? 1u : 0u,
+	    (sp.p_eeprom_lsc != NULL) ? 1u : 0u, resp->status, resp->warm_reused,
 	    (double)resp->ofe_rtt_us / 1000.0,
 	    (double)ofe_cpu_us / 1000.0,
 	    (double)sr.ofe_pre_submit_us / 1000.0,
@@ -2858,6 +2904,15 @@ m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
 	    ? orig_req->led_sensitivity : (sp.flash_on ? 1.0f : 0.0f);
 	sp.led_idx         = sp.flash_on ? 1u : 0u;
 	sp.is_isz_2x       = is_isz_2x;
+	sp.ipe_feature2    = hoff->ipe_feature2;
+	sp.ipe_edge_mode   = hoff->ipe_edge_mode;
+	{
+		const cam3ad_ofe_eeprom_lsc_t *eep_lsc = cam3ad_ensure_ov50e40_eeprom_lsc(st, sid);
+		if (eep_lsc != NULL) {
+			sp.p_eeprom_lsc    = eep_lsc;
+			sp.eeprom_lsc_hash = eep_lsc->hash;
+		}
+	}
 
 	/* Guard Tintless232 off on 2x ISZ; extract pre-LSC 32x24 BG directly from fused RAW10. */
 	if (!sp.is_isz_2x && cam3ad_m4_tintless_available(st)) {
@@ -3067,6 +3122,7 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	ops.release_m3_session = m3_m4_cb_release_m3_session;
 	ops.stock_so_extra_mb = stock_unfaulted_mb;
 	ops.plan_flags = plan_flags;
+	ops.resident_mf_shm_mb = (uint32_t)((st->m3_mf_shm_len + (1024u * 1024u - 1u)) / (1024u * 1024u));
 
 	/* When !skip_m4, pass NULL out_dst so m3_m4_cb_render_still maps st->m4_shm lazily AFTER M3
 	 * frees all RAW16 frames (zero dangling pointer after park_m4_warm & saves 20 MiB at M3 peak). */
@@ -4326,6 +4382,7 @@ m3_replay_cb_render_m4(void *ctx, const cam3ad_m3_mf_req_t *orig_req,
 	sub_cfg.raw10_mem_bytes = fused_raw10_bytes;
 	sub_cfg.out_nv12_path   = rc->rcfg->out_path;
 	sub_cfg.dump_dir        = rc->rcfg->dump_dir;
+	sub_cfg.eeprom_lsc_path = rc->rcfg->eeprom_lsc_path;
 	sub_cfg.warmup_frames   = 1u;
 	sub_cfg.out_format      = (rc->rcfg->out_format == CAM3AD_CAMX_FMT_NV12)
 	    ? CAM3AD_CAMX_FMT_NV12 : CAM3AD_CAMX_FMT_NV21;
@@ -4341,6 +4398,12 @@ m3_replay_cb_render_m4(void *ctx, const cam3ad_m3_mf_req_t *orig_req,
 	sub_cfg.custom_scene.gain           = hoff->eff_sensor_gain;
 	sub_cfg.custom_scene.digital_gain   = hoff->eff_digital_gain;
 	sub_cfg.custom_scene.drc_gain       = hoff->eff_drc_gain;
+	if (hoff->ipe_feature2 != 0u) {
+		sub_cfg.custom_scene.ipe_feature2 = hoff->ipe_feature2;
+	}
+	if (hoff->ipe_edge_mode != 0u) {
+		sub_cfg.custom_scene.ipe_edge_mode = hoff->ipe_edge_mode;
+	}
 	sub_cfg.custom_scene.sensitivity    = (float)((double)sub_cfg.custom_scene.exp_time_ns *
 	    (double)hoff->eff_sensor_gain * (double)hoff->eff_digital_gain);
 
@@ -4389,6 +4452,8 @@ run_m3_m4_replay(cam3ad_state_t *st, const char *lib_dir,
 		base_scene = *m3_scene;
 	} else if (m4_cfg != NULL && m4_cfg->has_custom_scene) {
 		base_scene = m4_cfg->custom_scene;
+	} else if (cam3ad_m2_ref_mfsr_enabled()) {
+		cam3ad_m2_scene_slotb_seq185(&base_scene);
 	} else if (cam3ad_m2_ref_3a_enabled()) {
 		cam3ad_m2_scene_slotb_seq69(&base_scene);
 	} else {
@@ -4513,6 +4578,7 @@ run_m3_m4_replay(cam3ad_state_t *st, const char *lib_dir,
 	ops.release_m3_session = m3_replay_cb_release_m3;
 	ops.stock_so_extra_mb  = stock_unfaulted_mb;
 	ops.plan_flags         = plan_flags;
+	ops.resident_mf_shm_mb = (uint32_t)((req.total_shm_bytes + (1024u * 1024u - 1u)) / (1024u * 1024u));
 
 	uint8_t *raw_tmp = NULL;
 	uint8_t *out_dst = NULL;
@@ -4629,19 +4695,39 @@ main(int argc, char **argv)
 		}
 		else if (strcmp(argv[i], "--m4-warmup-frames") == 0 && i + 1 < argc) {
 			long v = strtol(argv[++i], NULL, 10);
-			if (v < 1L || v > 8L) {
-				fprintf(stderr, "cam3ad: invalid --m4-warmup-frames=%ld (expected 1..8)\n", v);
+			if (v < 1L || v > (long)CAM3AD_M4_MAX_OFE_TINTLESS_WARMUP) {
+				fprintf(stderr, "cam3ad: invalid --m4-warmup-frames=%ld (expected 1..%u)\n",
+				    v, CAM3AD_M4_MAX_OFE_TINTLESS_WARMUP);
 				return 1;
 			}
-			m4_cfg.warmup_frames = (uint32_t)v;
+			if (v <= (long)CAM3AD_M4_MAX_WARMUP_FRAMES) {
+				m4_cfg.warmup_frames = (uint32_t)v;
+				m4_cfg.ofe_tintless_warmup = 0u;
+			} else {
+				m4_cfg.warmup_frames = 1u;
+				m4_cfg.ofe_tintless_warmup = (uint32_t)v;
+			}
 		}
 		else if (strncmp(argv[i], "--m4-warmup-frames=", 19) == 0) {
 			long v = strtol(argv[i] + 19, NULL, 10);
-			if (v < 1L || v > 8L) {
-				fprintf(stderr, "cam3ad: invalid --m4-warmup-frames=%ld (expected 1..8)\n", v);
+			if (v < 1L || v > (long)CAM3AD_M4_MAX_OFE_TINTLESS_WARMUP) {
+				fprintf(stderr, "cam3ad: invalid --m4-warmup-frames=%ld (expected 1..%u)\n",
+				    v, CAM3AD_M4_MAX_OFE_TINTLESS_WARMUP);
 				return 1;
 			}
-			m4_cfg.warmup_frames = (uint32_t)v;
+			if (v <= (long)CAM3AD_M4_MAX_WARMUP_FRAMES) {
+				m4_cfg.warmup_frames = (uint32_t)v;
+				m4_cfg.ofe_tintless_warmup = 0u;
+			} else {
+				m4_cfg.warmup_frames = 1u;
+				m4_cfg.ofe_tintless_warmup = (uint32_t)v;
+			}
+		}
+		else if ((strcmp(argv[i], "--m4-eeprom-lsc") == 0 && i + 1 < argc) ||
+		         strncmp(argv[i], "--m4-eeprom-lsc=", 16) == 0) {
+			const char *ep = (argv[i][15] == '=') ? (argv[i] + 16) : argv[++i];
+			m4_cfg.eeprom_lsc_path = ep;
+			m3_rcfg.eeprom_lsc_path = ep;
 		}
 		else if ((strcmp(argv[i], "--m4-fmt") == 0 && i + 1 < argc) ||
 		         strncmp(argv[i], "--m4-fmt=", 9) == 0) {
@@ -4787,6 +4873,9 @@ main(int argc, char **argv)
 		}
 		else if (strcmp(argv[i], "--m2-ref-3a") == 0) {
 			(void)setenv(CAM3AD_M2_REF_3A_ENV, "1", 1);
+		}
+		else if (strcmp(argv[i], "--m2-ref-mfsr") == 0) {
+			(void)setenv(CAM3AD_M2_REF_MFSR_ENV, "1", 1);
 		}
 		else if (strcmp(argv[i], "--verbose") == 0) verbose = true;
 		else if (argv[i][0] != '-') arg_dir = argv[i];

@@ -121,7 +121,44 @@ _Static_assert(offsetof(cam3ad_chi_tuning_mode_param_t, modes)    == 0x04u, "mod
 _Static_assert(offsetof(cam3ad_chi_tuning_mode_param_t, modes[0].subMode) == 0x08u, "modes[0].subMode @+0x08");
 _Static_assert(offsetof(cam3ad_chi_tuning_mode_param_t, modes[1].subMode) == 0x10u, "modes[1].subMode @+0x10");
 _Static_assert(offsetof(cam3ad_chi_tuning_mode_param_t, modes[3].subMode) == 0x20u, "modes[3].subMode @+0x20");
+_Static_assert(offsetof(cam3ad_chi_tuning_mode_param_t, modes[4].subMode) == 0x28u, "modes[4].subMode @+0x28");
 _Static_assert(offsetof(cam3ad_chi_tuning_mode_param_t, modes[6].subMode) == 0x38u, "modes[6].subMode @+0x38");
+
+/* Binary-verified Stock RedMagic 10 Pro Android 15 Chromatix feature2 subModes
+ * (Slot B camx_full.log L265764: IPE:MfsrPostFilter0_IPE3_cam0 mode : 0.0|1.1|2.1|3.2|4.13|5.0|6.0). */
+#define CAM3AD_TUNING_FEATURE2_SNAPSHOT        0u
+#define CAM3AD_TUNING_FEATURE2_MFSR_POSTFILTER 13u
+
+/* Binary-verified OV50E40 EEPROM 17x13 LSC calibration table & OFEExecuteIn ExtraConfig ABI:
+ *   - libcamxofehwl.so:0x9e758..0x9e838 (TranslateCalibrationTableToCommonLibrary):
+ *       [OFEExecuteIn + 0x940] = uint32_t numExtraConfigs (1u)
+ *       [OFEExecuteIn + 0x948] = const cam3ad_ofe_calib_entry_t *pExtraConfigs (stride 0x28 = 40 B)
+ *   - libhwliqinterface2.so:0x87f6c..0x880a0, 0xbe800, 0xbb280:
+ *       ratio[ch][i] = lscgolden502_ofe_v2[ch][i] / EEPROM[ch][i] (raw 10-bit brightness [0..1023])
+ *       LSC_cal[ch][i] = Chromatix_lsc502[ch][i] * ratio[ch][i] (applied BEFORE Tintless232!)
+ *   - camera.qcom.so:0x5bea44..0x5beb18 (EEPROMData::FormatLSCData):
+ *       221 nodes x 8 B starting at EEPROM 0x0025..0x070C (BE16 {R, Gr, Gb, B}, direct float cast). */
+#define CAM3AD_OFE_EXTRA_CFG_TYPE_LSC_CALIB 1u
+#define CAM3AD_OFE_EEPROM_LSC_GRID_W        17u
+#define CAM3AD_OFE_EEPROM_LSC_GRID_H        13u
+#define CAM3AD_OFE_EEPROM_LSC_NODES         (CAM3AD_OFE_EEPROM_LSC_GRID_W * CAM3AD_OFE_EEPROM_LSC_GRID_H) /* 221u */
+#define CAM3AD_OFE_EEPROM_LSC_RAW_BYTES     (CAM3AD_OFE_EEPROM_LSC_NODES * 4u * 2u) /* 1768u */
+
+typedef struct cam3ad_ofe_calib_entry {
+	uint32_t     type;  /* +0x00: 1u = CAM3AD_OFE_EXTRA_CFG_TYPE_LSC_CALIB */
+	uint32_t     pad04; /* +0x04 */
+	const float *pR;    /* +0x08: 221 floats (R channel 10-bit brightness) */
+	const float *pGr;   /* +0x10: 221 floats (Gr channel 10-bit brightness) */
+	const float *pGb;   /* +0x18: 221 floats (Gb channel 10-bit brightness) */
+	const float *pB;    /* +0x20: 221 floats (B channel 10-bit brightness) */
+} cam3ad_ofe_calib_entry_t;
+
+_Static_assert(sizeof(cam3ad_ofe_calib_entry_t) == 0x28u, "OFE calib extra-config entry must be 40 B (0x28)");
+_Static_assert(offsetof(cam3ad_ofe_calib_entry_t, type) == 0x00u, "calib type @+0x00");
+_Static_assert(offsetof(cam3ad_ofe_calib_entry_t, pR)   == 0x08u, "calib pR @+0x08");
+_Static_assert(offsetof(cam3ad_ofe_calib_entry_t, pGr)  == 0x10u, "calib pGr @+0x10");
+_Static_assert(offsetof(cam3ad_ofe_calib_entry_t, pGb)  == 0x18u, "calib pGb @+0x18");
+_Static_assert(offsetof(cam3ad_ofe_calib_entry_t, pB)   == 0x20u, "calib pB @+0x20");
 
 /* ============================================================================
  * 1. OFEProfileManager::vt[0] FinalizeProfileProperty(this, pIn)
@@ -617,6 +654,8 @@ _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pTintlessStats)            
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pTintlessStatsExp1)         == 0x08f8u, "pTintlessStatsExp1 @+0x8f8");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pTintlessStatsExp2)         == 0x0900u, "pTintlessStatsExp2 @+0x900");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pLTMStats)                  == 0x0938u, "pLTMStats @+0x938");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, numExtraConfigs)            == 0x0940u, "numExtraConfigs @+0x940");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pExtraConfigs)              == 0x0948u, "pExtraConfigs @+0x948");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pSensorMode)                == 0x0950u, "pSensorMode @+0x950");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pExtraIQ0958)               == 0x0958u, "pExtraIQ0958 @+0x958");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, rawPipelineMode)            == 0x09b0u, "rawPipelineMode @+0x9b0");

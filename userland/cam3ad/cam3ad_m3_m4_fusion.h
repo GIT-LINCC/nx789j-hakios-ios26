@@ -56,6 +56,11 @@ extern "C" {
 #define CAM3AD_M3_PLAN_F_DEFERRED_XNNPACK (1u << 0) /* Stage 2 two-phase: Phase 5a OCL & Phase 5c XNNPACK disjoint */
 #define CAM3AD_M3_PLAN_F_XNNPACK_RESIDENT (1u << 1) /* XNNPACK already materialized in cur_rss (0 double-count) */
 
+/* Binary-verified Stock RedMagic 10 Pro MfsrPostFilter0_IPE3_cam0 Chromatix feature2 mode
+ * (camx_full.log L265764: 0.0|1.1|2.1|3.2|4.13|5.0|6.0, L266166: EdgeMode=2, L265860: full raw AEC gain). */
+#define CAM3AD_M3_IPE_FEATURE2_SNAPSHOT        0u
+#define CAM3AD_M3_IPE_FEATURE2_MFSR_POSTFILTER 13u
+
 /* ---- M3 Multi-Frame Computational Routes ---- */
 typedef enum {
 	CAM3AD_M3_ROUTE_AUTO         = 0, /* Auto-select from frame counts + ISO/ADRC/HDR ratio */
@@ -267,10 +272,12 @@ typedef struct cam3ad_m3_jetsam_plan {
 
 /* ---- Post-M3 -> M4 Scene Handoff ---- */
 typedef struct cam3ad_m3_m4_handoff {
-	float eff_sensor_gain;
-	float eff_drc_gain;
-	float eff_digital_gain;
-	float expected_snr_gain_db;
+	float    eff_sensor_gain;
+	float    eff_drc_gain;
+	float    eff_digital_gain;
+	float    expected_snr_gain_db;
+	uint32_t ipe_feature2;  /* 0u=Snapshot (default/legacy), 13u=Stock MfsrPostFilter0_IPE3_cam0 */
+	uint32_t ipe_edge_mode; /* 0u=auto, 1u=Fast, 2u=Stock MfsrPostFilter HighQuality */
 } cam3ad_m3_m4_handoff_t;
 
 /* ---- Decoupled M3+M4 Runtime Callbacks (zero hard link to cam3ad_m2_cdm.c!) ---- */
@@ -303,6 +310,9 @@ typedef struct cam3ad_m3_m4_fusion_ops {
 	uint32_t stock_so_extra_mb;
 	/* Wave 21 planner flags: CAM3AD_M3_PLAN_F_{DEFERRED_XNNPACK,XNNPACK_RESIDENT} (0 = legacy single-phase) */
 	uint32_t plan_flags;
+	/* Wave 25: MiB of multi-frame RAW10 SHM/buffer currently resident in get_rss_kb() that will be
+	 * freed immediately after unpack by release_mf_shm() BEFORE OpenCL/XNNPACK run (0 = legacy). */
+	uint32_t resident_mf_shm_mb;
 } cam3ad_m3_m4_fusion_ops_t;
 
 /* ---- Quality Telemetry from Stock-OpenCL End-to-End Raw Engines ---- */
@@ -353,6 +363,19 @@ int cam3ad_m3_plan_jetsam_budget_v2(
     uint32_t soft_limit_mb, uint32_t hard_limit_mb,
     uint32_t stock_so_extra_mb,
     uint32_t plan_flags,
+    cam3ad_m3_jetsam_plan_t *out_plan);
+
+/* Wave 25 early-SHM-purge aware two-phase Jetsam planner: separates Unpack peak (base + raw16)
+ * from Execute peak ((base - resident_mf_shm_mb) + delta) so 5F MFSR stays uncapped while strictly < 368 MiB. */
+int cam3ad_m3_plan_jetsam_budget_v3(
+    uint32_t width, uint32_t height,
+    uint32_t req_normal, uint32_t req_short,
+    cam3ad_m3_route_t route,
+    uint32_t cur_rss_kb, bool m4_warm_active,
+    uint32_t soft_limit_mb, uint32_t hard_limit_mb,
+    uint32_t stock_so_extra_mb,
+    uint32_t plan_flags,
+    uint32_t resident_mf_shm_mb,
     cam3ad_m3_jetsam_plan_t *out_plan);
 
 /* Immediately return freed heap dirty pages to XNU via malloc_zone_pressure_relief(NULL, 0) on iOS */
@@ -485,6 +508,7 @@ typedef struct cam3ad_m3_replay_cfg {
 	bool        skip_m4_isp;      /* --m3-skip-m4: raw-only output */
 	const char *out_path;         /* --m3-out-nv12 / --m4-out-nv12 */
 	const char *dump_dir;         /* optional --m2-cdm-dump */
+	const char *eeprom_lsc_path;  /* optional --m4-eeprom-lsc <path|none> */
 } cam3ad_m3_replay_cfg_t;
 
 void cam3ad_m3_replay_cfg_default(cam3ad_m3_replay_cfg_t *cfg);

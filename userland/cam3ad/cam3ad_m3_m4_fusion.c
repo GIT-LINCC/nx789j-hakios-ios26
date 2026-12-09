@@ -451,8 +451,32 @@ m3_plan_route_peak_delta_mb(
 	return raw16_mb + internal_mb;
 }
 
+static uint32_t
+m3_plan_two_phase_peak_mb(
+    uint32_t base_mb, uint32_t raw16_mb, uint32_t delta_mb,
+    bool purge_shm_early, uint32_t resident_mf_shm_mb,
+    uint32_t *out_exec_base_mb)
+{
+	const uint32_t unpack_peak = base_mb + raw16_mb;
+	uint32_t exec_base = base_mb;
+	if (purge_shm_early && resident_mf_shm_mb > 0u) {
+		uint32_t shm_rel = resident_mf_shm_mb;
+		if (base_mb <= 32u) {
+			shm_rel = 0u;
+		} else if (base_mb < 32u + shm_rel) {
+			shm_rel = base_mb - 32u;
+		}
+		exec_base = base_mb - shm_rel;
+	}
+	if (out_exec_base_mb != NULL) {
+		*out_exec_base_mb = exec_base;
+	}
+	const uint32_t exec_peak = exec_base + delta_mb;
+	return (unpack_peak >= exec_peak) ? unpack_peak : exec_peak;
+}
+
 int
-cam3ad_m3_plan_jetsam_budget_v2(
+cam3ad_m3_plan_jetsam_budget_v3(
     uint32_t width, uint32_t height,
     uint32_t req_normal, uint32_t req_short,
     cam3ad_m3_route_t route,
@@ -460,6 +484,7 @@ cam3ad_m3_plan_jetsam_budget_v2(
     uint32_t soft_limit_mb, uint32_t hard_limit_mb,
     uint32_t stock_so_extra_mb,
     uint32_t plan_flags,
+    uint32_t resident_mf_shm_mb,
     cam3ad_m3_jetsam_plan_t *out_plan)
 {
 	if (out_plan == NULL || width < 64u || height < 64u || (width & 7u) != 0u || (height & 7u) != 0u) {
@@ -506,11 +531,14 @@ cam3ad_m3_plan_jetsam_budget_v2(
 	uint32_t raw16_mb = 0u, internal_mb = 0u;
 	uint32_t delta_mb = m3_plan_route_peak_delta_mb(route, n_norm, n_short, npix,
 	    stock_so_extra_mb, plan_flags, &raw16_mb, &internal_mb);
+	bool purge_shm_early = (route != CAM3AD_M3_ROUTE_BYPASS_1F) && ((n_norm + n_short) >= 2u);
+	uint32_t exec_base_mb = base_mb;
+	uint32_t peak_mb = m3_plan_two_phase_peak_mb(base_mb, raw16_mb, delta_mb,
+	    purge_shm_early, resident_mf_shm_mb, &exec_base_mb);
 
 	/* Layer 1 Guard: Park M4 warm dual-ICP (~125 MiB) BEFORE multi-frame RAW16 allocations
 	 * whenever keeping M4 warm would push predicted peak past safe_target_mb (368 MiB). */
-	if (m4_warm_active && route != CAM3AD_M3_ROUTE_BYPASS_1F &&
-	    (base_mb + delta_mb) > safe_strict_max) {
+	if (m4_warm_active && route != CAM3AD_M3_ROUTE_BYPASS_1F && peak_mb > safe_strict_max) {
 		park_m4 = true;
 		uint32_t release_mb = CAM3AD_M3_M4_WARM_RSS_EST_MB;
 		if (base_mb <= 64u) {
@@ -519,13 +547,12 @@ cam3ad_m3_plan_jetsam_budget_v2(
 			release_mb = base_mb - 64u;
 		}
 		base_mb -= release_mb;
+		peak_mb = m3_plan_two_phase_peak_mb(base_mb, raw16_mb, delta_mb,
+		    purge_shm_early, resident_mf_shm_mb, &exec_base_mb);
 	}
 
-	/* Layer 2 Guard: Always purge packed RAW10 multi-frame SHM immediately after unpack */
-	const bool purge_shm_early = (route != CAM3AD_M3_ROUTE_BYPASS_1F) && ((n_norm + n_short) >= 2u);
-
 	/* Layer 3 Guard: Dynamic burst-depth capping until predicted peak < safe_target_mb (< 368 MiB) */
-	while (route != CAM3AD_M3_ROUTE_BYPASS_1F && (base_mb + delta_mb) > safe_strict_max) {
+	while (route != CAM3AD_M3_ROUTE_BYPASS_1F && peak_mb > safe_strict_max) {
 		capped = true;
 		if (route == CAM3AD_M3_ROUTE_STAGE3_DGHDR && n_short >= 2u) {
 			n_short = 1u;
@@ -549,12 +576,14 @@ cam3ad_m3_plan_jetsam_budget_v2(
 		}
 		delta_mb = m3_plan_route_peak_delta_mb(route, n_norm, n_short, npix,
 		    stock_so_extra_mb, plan_flags, &raw16_mb, &internal_mb);
+		purge_shm_early = (route != CAM3AD_M3_ROUTE_BYPASS_1F) && ((n_norm + n_short) >= 2u);
+		peak_mb = m3_plan_two_phase_peak_mb(base_mb, raw16_mb, delta_mb,
+		    purge_shm_early, resident_mf_shm_mb, &exec_base_mb);
 	}
 
-	const uint32_t peak_mb = base_mb + delta_mb;
 	uint32_t ocl_cap_mb = 16u;
-	if (safe_strict_max > base_mb + raw16_mb) {
-		ocl_cap_mb = safe_strict_max - (base_mb + raw16_mb);
+	if (safe_strict_max > exec_base_mb + raw16_mb) {
+		ocl_cap_mb = safe_strict_max - (exec_base_mb + raw16_mb);
 	}
 	if (ocl_cap_mb < 16u) ocl_cap_mb = 16u;
 	if (ocl_cap_mb > 224u) ocl_cap_mb = 224u;
@@ -574,6 +603,22 @@ cam3ad_m3_plan_jetsam_budget_v2(
 	out_plan->within_soft_limit = (peak_mb <= soft_limit_mb);
 	out_plan->within_hard_limit = (peak_mb <= hard_limit_mb);
 	return 0;
+}
+
+int
+cam3ad_m3_plan_jetsam_budget_v2(
+    uint32_t width, uint32_t height,
+    uint32_t req_normal, uint32_t req_short,
+    cam3ad_m3_route_t route,
+    uint32_t cur_rss_kb, bool m4_warm_active,
+    uint32_t soft_limit_mb, uint32_t hard_limit_mb,
+    uint32_t stock_so_extra_mb,
+    uint32_t plan_flags,
+    cam3ad_m3_jetsam_plan_t *out_plan)
+{
+	return cam3ad_m3_plan_jetsam_budget_v3(width, height, req_normal, req_short, route,
+	    cur_rss_kb, m4_warm_active, soft_limit_mb, hard_limit_mb, stock_so_extra_mb,
+	    plan_flags, 0u, out_plan);
 }
 
 int
@@ -4678,11 +4723,13 @@ cam3ad_m3_m4_execute_multiframe(
 	    (req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u) ? ops->stock_so_extra_mb : 0u;
 	const uint32_t plan_flags = (ops != NULL &&
 	    (req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u) ? ops->plan_flags : 0u;
+	const uint32_t res_shm_mb = (ops != NULL && ops->release_mf_shm != NULL)
+	    ? ops->resident_mf_shm_mb : 0u;
 	cam3ad_m3_jetsam_plan_t plan;
-	if (cam3ad_m3_plan_jetsam_budget_v2(width, height, n_norm_found, n_short_found, sel_route,
+	if (cam3ad_m3_plan_jetsam_budget_v3(width, height, n_norm_found, n_short_found, sel_route,
 	                                    rss_start_kb, m4_warm,
 	                                    CAM3AD_M3_JETSAM_SOFT_MB, CAM3AD_M3_JETSAM_HARD_MB,
-	                                    stock_extra_mb, plan_flags, &plan) != 0) {
+	                                    stock_extra_mb, plan_flags, res_shm_mb, &plan) != 0) {
 		resp_out->status = -5;
 		return -5;
 	}
@@ -5205,12 +5252,25 @@ cam3ad_m3_m4_execute_multiframe(
 		cam3ad_m3_refine_handoff_from_quality(&hoff, handoff_route, plan.eff_normal_frames,
 		                                      s0->sensor_gain, &raw_q);
 	}
-	/* 2x ISZ unbinned 0.7um QBC sensor parity: Stock camera_id=30 XML exhibits ~2.0x higher raw
-	 * pixel noise std (k1=6.1x, s3=4.1x) than 1x binned camera_id=0, while M4 IPE680 ANR142/ASF352
-	 * runs the 1x binned tuning profile. Modestly lifting post-M3 effective noise gain by 1.45x
-	 * (capped at raw_sensor_gain) aligns 2x ISZ grain & sharpening with 1x Main with 0 EV/AWB shift. */
+	/* Wave 25 Stock-Parity MfsrPostFilter0_IPE3_cam0 alignment (camx_full.log L265764..L266168):
+	 * When genuine Stock libmfnr_network.so fused >= 2 frames on OV50E40/OV50D40, route IPE680
+	 * through Stock Chromatix feature2=13 (0.0|1.1|2.1|3.2|4.13|5.0|6.0) + EdgeMode=2 with full
+	 * raw AEC sensor gain (NOT heavy 1F Snapshot feature2=0 which over-denoised & softened 0.57x!). */
 	const bool is_isz_2x = (req->camera_id == 30u) || ((req->flags & CAM3AD_M3_MF_F_ISZ_2X) != 0u);
-	if (is_isz_2x &&
+	const char *env_mfsr_f2 = getenv("CAM3AD_M4_MFSR_FEATURE2");
+	const bool use_mfsr_postfilter = ran_stock_so &&
+	    (env_mfsr_f2 == NULL || strcmp(env_mfsr_f2, "0") != 0) &&
+	    (plan.eff_normal_frames >= 2u) &&
+	    (handoff_route == CAM3AD_M3_ROUTE_STAGE2_MFNR ||
+	     handoff_route == CAM3AD_M3_ROUTE_STAGE3_HDR ||
+	     handoff_route == CAM3AD_M3_ROUTE_STAGE3_DGHDR) &&
+	    (req->camera_id == 0u || req->camera_id == 2u || req->camera_id == 30u);
+	if (use_mfsr_postfilter) {
+		const float raw_g = (isfinite(s0->sensor_gain) && s0->sensor_gain >= 1.0f) ? s0->sensor_gain : 1.0f;
+		hoff.eff_sensor_gain = raw_g;
+		hoff.ipe_feature2    = CAM3AD_M3_IPE_FEATURE2_MFSR_POSTFILTER;
+		hoff.ipe_edge_mode   = 2u;
+	} else if (is_isz_2x &&
 	    (plan.route == CAM3AD_M3_ROUTE_STAGE2_MFNR ||
 	     plan.route == CAM3AD_M3_ROUTE_STAGE3_HDR ||
 	     plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR)) {

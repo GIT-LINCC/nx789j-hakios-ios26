@@ -36,6 +36,49 @@
 #define CAM3AD_M2_FEATURE_FLAG_PATH "/private/var/tmp/redwood_m2_dynamic_cdm"
 /* Optional Slot B seq=69 converged 3A reference preset (--m2-ref-3a or CAM3AD_M2_REF_3A=1) */
 #define CAM3AD_M2_REF_3A_ENV        "CAM3AD_M2_REF_3A"
+/* Optional Slot B seq=175/185 5F-MFSR converged 3A reference preset (--m2-ref-mfsr or CAM3AD_M2_REF_MFSR=1) */
+#define CAM3AD_M2_REF_MFSR_ENV      "CAM3AD_M2_REF_MFSR"
+/* Optional OV50E40 factory EEPROM 17x13 LSC override path (or "none"/"off" to disable for A/B testing) */
+#define CAM3AD_M4_EEPROM_LSC_ENV    "CAM3AD_M4_EEPROM_LSC"
+#define CAM3AD_OV50E40_EEPROM_LSC_CACHE_PATH "/private/var/hakios/cam3a/ov50e40_eeprom_lsc.bin"
+#define CAM3AD_M4_MAX_WARMUP_FRAMES        8u  /* Legacy sequential warmup_frames cap (1..8) */
+#define CAM3AD_M4_MAX_OFE_TINTLESS_WARMUP 16u  /* Extended OFE-only Tintless232 temporal convergence cap (1..16) */
+
+/* Cross-module read-only ioctl mirror for OV50E40 factory EEPROM 17x13 LSC (0x0024..0x070D).
+ * Exact 1792-byte wire layout agreed with kernel redwood_camera.h (CAMIOC_G_EEPROM_LSC = _IOWR('C', 6, ...))
+ * without modifying any kernel header from userland/cam3ad/. */
+typedef struct cam3ad_eeprom_lsc_ioctl {
+	uint32_t sensor_id;                             /* +0x00: 1 = OV50E40 Wide */
+	uint32_t valid;                                 /* +0x04: 1 if flag==0x01 && checksum_ok */
+	uint8_t  flag;                                  /* +0x08: raw byte at EEPROM 0x0024 */
+	uint8_t  checksum;                              /* +0x09: raw byte at EEPROM 0x070D */
+	uint8_t  checksum_ok;                           /* +0x0a: 1 if nx_eep_csum_match passed */
+	uint8_t  reserved0;                             /* +0x0b */
+	uint32_t data_len;                              /* +0x0c: 1768 (0x0025..0x070C) */
+	uint32_t reserved[2];                           /* +0x10..+0x17 */
+	uint8_t  raw[CAM3AD_OFE_EEPROM_LSC_RAW_BYTES];  /* +0x18..+0x6ff: 1768 B raw EEPROM LSC */
+} cam3ad_eeprom_lsc_ioctl_t;
+
+_Static_assert(sizeof(cam3ad_eeprom_lsc_ioctl_t) == 1792u, "CAMIOC_G_EEPROM_LSC payload must be 1792 B");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, sensor_id)   == 0x00u, "sensor_id @+0x00");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, valid)       == 0x04u, "valid @+0x04");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, flag)        == 0x08u, "flag @+0x08");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, checksum)    == 0x09u, "checksum @+0x09");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, checksum_ok) == 0x0au, "checksum_ok @+0x0a");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, data_len)    == 0x0cu, "data_len @+0x0c");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, raw)         == 0x18u, "raw @+0x18");
+
+/* Decoded OV50E40 17x13 4-channel LSC calibration table (raw 10-bit brightness floats [16..1023],
+ * matching lscgolden502_ofe_v2 units in com.zte.tuned.zte_ov50e40_aston.bin & FormatLSCData @ 0x5bea44). */
+typedef struct cam3ad_ofe_eeprom_lsc {
+	uint32_t valid;                              /* 1u when decoded & sanity-verified */
+	uint32_t sensor_id;                          /* 1u = OV50E40 Wide */
+	uint64_t hash;                               /* FNV-1a 64-bit digest of decoded 884 floats */
+	float    r[CAM3AD_OFE_EEPROM_LSC_NODES];     /* 221 floats */
+	float    gr[CAM3AD_OFE_EEPROM_LSC_NODES];    /* 221 floats */
+	float    gb[CAM3AD_OFE_EEPROM_LSC_NODES];    /* 221 floats */
+	float    b[CAM3AD_OFE_EEPROM_LSC_NODES];     /* 221 floats */
+} cam3ad_ofe_eeprom_lsc_t;
 /* Binary-verified Stock libcamxofehwl.so @ 0xbea48 / 0xc07f4 & libofestriping.so @ 0x43708 / 0x24660:
  *   pSimInputFlags[+0x48] (uint32_t) = OFEStripingDumpMode passed directly into sl_v2_run_striping:
  *     0 = SL_V2_DUMP_ALL (writes ~440 KB StripingDump_OFE_*_{Input,Output}.txt on EVERY shot!),
@@ -238,6 +281,7 @@ typedef struct cam3ad_m2_ofe_exec_scratch {
 	_Alignas(16) uint8_t         tmc_output_data[0x2000]; /* OFEExecuteOut +0x3b8: TMC20OutputData* (0xa6a3c/0xa6660 reads +0x08..+0x1414!) */
 	uint8_t                      sim_flags[0x100];   /* +0xa28: reads +0x04/+0x20/+0x30/+0x40(@0xbccc4)/+0x48(@0xbea48)! */
 	uint64_t                     trigger_mask[2];    /* +0xa30: 16 B EnumTriggerMaskStruct* read @ OFEIQModule::Execute 0x9a834 */
+	cam3ad_ofe_calib_entry_t     lsc_calib_entry;    /* +0x948: 40 B OFEHWLLSC502 EEPROM 17x13 calibration descriptor */
 	uint8_t                      manual_ctrl[0x6400];/* +0xc00: >=0x6000 B; [0..3]=0 read unconditionally @ 0x8c9bc! */
 } cam3ad_m2_ofe_exec_scratch_t;
 
@@ -348,6 +392,10 @@ typedef struct cam3ad_m2_scene_cfg {
 	float    led_sensitivity;  /* Stock CAM3AD_TRIG_LED_SENSITIVITY (0.0f when !flash_on) */
 	uint32_t led_idx;          /* Stock CAM3AD_TRIG_LED_IDX (0u when !flash_on) */
 	bool     is_isz_2x;        /* v58: OV50E40 Mode 0 2x ISZ center crop -> OFE LSC502 sensorCrop */
+	const cam3ad_ofe_eeprom_lsc_t *p_eeprom_lsc; /* optional non-owning factory 17x13 EEPROM LSC table */
+	uint64_t eeprom_lsc_hash;  /* FNV-1a 64-bit digest of p_eeprom_lsc (0 when NULL) */
+	uint32_t ipe_feature2;     /* 0u=Snapshot (default), 13u=MfsrPostFilter0_IPE3_cam0 (post-M3 MFNR!) */
+	uint32_t ipe_edge_mode;    /* 0u=auto (2u for feature2=13, 1u otherwise), or explicit 1u/2u */
 } cam3ad_m2_scene_cfg_t;
 
 /* Full 10-opcode Titan 980 CDM stream audit result */
@@ -480,6 +528,8 @@ typedef struct cam3ad_m4_hw_cfg {
 	cam3ad_m2_scene_cfg_t custom_scene;
 	const uint8_t *raw10_mem;        /* Optional in-memory MIPI_RAW10 buffer (used by --m3-m4-replay) */
 	uint32_t       raw10_mem_bytes;  /* Byte length of raw10_mem */
+	const char    *eeprom_lsc_path;      /* Optional --m4-eeprom-lsc <path|none> override */
+	uint32_t       ofe_tintless_warmup;  /* Optional OFE-only Tintless232 warmup (0=>warmup_frames, 1..16) */
 } cam3ad_m4_hw_cfg_t;
 
 typedef struct cam3ad_m4_nv12_stats {
@@ -527,11 +577,31 @@ bool cam3ad_m2_cdm_feature_enabled(void);
 /* Check Slot B seq=69 reference 3A preset flag (--m2-ref-3a or CAM3AD_M2_REF_3A=1). */
 bool cam3ad_m2_ref_3a_enabled(void);
 
+/* Check Slot B seq=175/185 5F-MFSR reference 3A preset flag (--m2-ref-mfsr or CAM3AD_M2_REF_MFSR=1). */
+bool cam3ad_m2_ref_mfsr_enabled(void);
+
 /* Populate default 12MP OV50E40 1F still scene configuration. */
 void cam3ad_m2_scene_default(cam3ad_m2_scene_cfg_t *cfg);
 
 /* Populate exact Slot B converged Shot#12 (OFE seq=69 / IPE680 seq=71) 3A reference preset. */
 void cam3ad_m2_scene_slotb_seq69(cam3ad_m2_scene_cfg_t *cfg);
+
+/* Populate exact Slot B converged 5F-MFSR (OFE seq=175 / IPE680 seq=185 MfsrPostFilter) 3A preset. */
+void cam3ad_m2_scene_slotb_seq185(cam3ad_m2_scene_cfg_t *cfg);
+
+/* Build IPE680 ChiTuningModeParameter from scene (preserves sensor_id mode + applies scene->ipe_feature2). */
+void cam3ad_m2_init_ipe_tuning_mode(const cam3ad_m2_scene_cfg_t *scene,
+    cam3ad_chi_tuning_mode_param_t *out);
+
+/* OV50E40 factory EEPROM 17x13 LSC checksum, raw-1768B decoder, file cache & live kernel ioctl loader. */
+bool cam3ad_m2_eeprom_lsc_csum_match(const uint8_t *data, uint32_t len, uint8_t expected);
+int  cam3ad_m2_decode_eeprom_lsc_raw1768(const uint8_t *raw1768, size_t len, uint32_t sensor_id,
+    bool check_csum, uint8_t expected_csum, cam3ad_ofe_eeprom_lsc_t *out);
+int  cam3ad_m2_load_eeprom_lsc_file(const char *path, uint32_t sensor_id,
+    cam3ad_ofe_eeprom_lsc_t *out);
+int  cam3ad_m2_save_eeprom_lsc_cache(const char *path, const cam3ad_eeprom_lsc_ioctl_t *pkt);
+int  cam3ad_m2_acquire_eeprom_lsc(uint32_t sensor_id, const char *override_path,
+    const char *cache_path, cam3ad_ofe_eeprom_lsc_t *out, const char **out_source);
 
 /* Populate Stock RedMagic 10 Pro SPG3/SPG4 structural envelope thresholds. */
 void cam3ad_m2_envelope_stock_default(cam3ad_m2_envelope_t *env);
@@ -725,6 +795,10 @@ typedef struct cam3ad_m4_shot_params {
 	const cam3ad_ofe_tintless_stats_t *p_tintless_stats; /* optional LSC502 Tintless232 stats */
 	uint64_t tintless_hash;
 	bool     is_isz_2x;        /* v58: OV50E40 Mode 0 2x ISZ center crop -> OFE LSC502 sensorCrop */
+	const cam3ad_ofe_eeprom_lsc_t *p_eeprom_lsc; /* optional factory 17x13 EEPROM LSC table */
+	uint64_t eeprom_lsc_hash;
+	uint32_t ipe_feature2;     /* 0u=Snapshot, 13u=MfsrPostFilter0_IPE3_cam0 */
+	uint32_t ipe_edge_mode;    /* 0u=auto, 1u=Fast, 2u=HighQuality */
 } cam3ad_m4_shot_params_t;
 
 /* Per-shot warm-session execution telemetry */
@@ -837,6 +911,8 @@ typedef struct cam3ad_m4_session {
 	uint64_t                        ofe_prev_tintless_hash;
 	float                           ofe_prev_trigger_cur[128];
 	bool                            ofe_prev_is_isz_2x;
+	bool                            ofe_prev_has_eeprom_lsc;
+	uint64_t                        ofe_prev_eeprom_lsc_hash;
 } cam3ad_m4_session_t;
 
 void     cam3ad_m2_apply_ofe_warm_state(const cam3ad_m4_session_t *sess,
