@@ -222,6 +222,24 @@ iris_enc_pack_signal_color_info(uint32_t color_flags)
 		primaries = HFI_PRIMARIES_SMPTE_EG431_1;
 		transfer = HFI_TRANSFER_BT709;
 		matrix = HFI_MATRIX_COEFF_BT709;
+	} else if (cs == IRIS_COLOR_SPACE_BT601) {
+		primaries = HFI_PRIMARIES_BT601_525;
+		transfer = HFI_TRANSFER_BT709;
+		matrix = HFI_MATRIX_COEFF_BT601;
+	}
+	if ((color_flags & IRIS_COLOR_FLAG_EXACT_CICP) != 0u) {
+		uint32_t p = (color_flags & IRIS_COLOR_PRIMARIES_MASK) >> IRIS_COLOR_PRIMARIES_SHIFT;
+		uint32_t t = (color_flags & IRIS_COLOR_TRANSFER_MASK) >> IRIS_COLOR_TRANSFER_SHIFT;
+		uint32_t m = (color_flags & IRIS_COLOR_MATRIX_MASK) >> IRIS_COLOR_MATRIX_SHIFT;
+		if (iris_h273_primaries_valid(p)) {
+			primaries = p;
+		}
+		if (iris_h273_transfer_valid(t)) {
+			transfer = t;
+		}
+		if (iris_h273_matrix_valid(m)) {
+			matrix = m;
+		}
 	}
 	return (matrix & 0xffu) |
 	    ((transfer & 0xffu) << 8) |
@@ -527,6 +545,20 @@ iris_hfi_enc_session_open(struct iris_session *s)
 	return 0;
 }
 
+static bool
+iris_enc_has_ready_output(const struct iris_session *s)
+{
+	for (uint32_t pos = s->enc_out_head; pos != s->enc_out_tail; pos++) {
+		uint32_t idx = s->enc_out_fifo[pos % IRIS_ENC_BS_POOL_COUNT];
+		if (idx < s->bs_count &&
+		    s->enc_bs_state[idx] == IRIS_BUF_RETURNED &&
+		    s->enc_bs_done[idx].data_size > 0u) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static int
 iris_enc_take_output(struct iris_session *s, struct iris_encode_frame *req)
 {
@@ -587,6 +619,9 @@ iris_enc_take_output(struct iris_session *s, struct iris_encode_frame *req)
 			s->enc_bs_state[i] = IRIS_BUF_QUEUED;
 		}
 		if (emitted) {
+			if (req != NULL && iris_enc_has_ready_output(s)) {
+				req->flags |= IRIS_ENC_OUT_MORE_READY;
+			}
 			return 1;
 		}
 	}
@@ -782,6 +817,10 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 	uint32_t max_loops = poll ? 8u : iris_4k_p010_timeout_loops(4000u, s->width, s->height, s->is_10bit);
 	for (uint32_t i = 0; i < max_loops; i++) {
 		int received = 0;
+		uint32_t prev_tail = s->enc_out_tail;
+		uint32_t prev_qraw = iris_enc_queued_raw_count(s);
+		bool prev_dlast = s->drain_last;
+		bool prev_dack = s->drain_ack;
 		for (uint32_t burst = 0; burst < 32u; burst++) {
 			if (drain && s->drain_last && s->drain_ack &&
 			    iris_enc_queued_raw_count(s) == 0 && s->enc_out_head == s->enc_out_tail) {
@@ -793,10 +832,13 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 				return -r;
 			}
 			received = r;
-			if (r == 0 || s->enc_out_head != s->enc_out_tail) {
+			if (r == 0) {
 				break;
 			}
 		}
+		bool self_progress = (s->enc_out_tail != prev_tail ||
+		    iris_enc_queued_raw_count(s) != prev_qraw ||
+		    s->drain_last != prev_dlast || s->drain_ack != prev_dack);
 		int out = iris_enc_take_output(s, req);
 		if (out < 0) {
 			return -out;
@@ -832,7 +874,7 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 		if (!drain && !poll && s->enc_stage == 2u &&
 		    iris_enc_queued_raw_count(s) < s->raw_count &&
 		    s->enc_emitted + 1u == s->enc_submitted &&
-		    elapsed_us >= 12000ULL && received == 0) {
+		    elapsed_us >= 12000ULL && (received == 0 || !self_progress)) {
 			req->flags = IRIS_ENC_OUT_NEED_MORE;
 			return 0;
 		}
@@ -870,7 +912,13 @@ iris_hfi_enc_set_runtime_params(struct iris_session *s, const struct iris_enc_ru
 	}
 	uint32_t next_br = req->bitrate_bps;
 	uint32_t next_gop = req->gop_frames;
-	if (next_br == 0u && next_gop == 0u) {
+	bool set_fps = (req->flags & IRIS_ENC_RT_FLAG_SET_FPS) != 0u;
+	bool force_idr = (req->flags & IRIS_ENC_RT_FLAG_FORCE_IDR) != 0u;
+	uint32_t next_fps = set_fps ? (req->flags & IRIS_ENC_RT_FPS_MASK) : 0u;
+	if (set_fps && next_fps == 0u) {
+		return EINVAL;
+	}
+	if (next_br == 0u && next_gop == 0u && !set_fps && !force_idr) {
 		return 0;
 	}
 	if (next_br != 0u) {
@@ -879,6 +927,9 @@ iris_hfi_enc_set_runtime_params(struct iris_session *s, const struct iris_enc_ru
 	}
 	if (next_gop > 600u) {
 		next_gop = 600u;
+	}
+	if (set_fps && next_fps > 240u) {
+		next_fps = 240u;
 	}
 
 	struct iris_pkt_buf b;
@@ -900,6 +951,18 @@ iris_hfi_enc_set_runtime_params(struct iris_session *s, const struct iris_enc_ru
 			return EIO;
 		}
 	}
+	if (set_fps) {
+		if (!pkt_add_u32(&b, HFI_PROP_FRAME_RATE, HFI_HOST_FLAGS_NONE,
+		    HFI_PAYLOAD_Q16, HFI_PORT_BITSTREAM, next_fps << 16)) {
+			return EIO;
+		}
+	}
+	if (force_idr) {
+		if (!pkt_add_u32(&b, HFI_PROP_REQUEST_SYNC_FRAME, HFI_HOST_FLAGS_NONE,
+		    HFI_PAYLOAD_U32_ENUM, HFI_PORT_RAW, HFI_SYNC_FRAME_REQUEST_WITH_PREFIX_SEQ_HDR)) {
+			return EIO;
+		}
+	}
 	if (!iris_cmdq_write(&b)) {
 		return EIO;
 	}
@@ -908,6 +971,9 @@ iris_hfi_enc_set_runtime_params(struct iris_session *s, const struct iris_enc_ru
 	}
 	if (next_gop != 0u) {
 		s->enc_gop = next_gop;
+	}
+	if (set_fps) {
+		s->enc_fps = next_fps;
 	}
 	return 0;
 }

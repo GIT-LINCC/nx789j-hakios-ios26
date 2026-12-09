@@ -258,7 +258,7 @@ STATUSKIT_SINK_MACH_SERVICES = (
     "com.apple.StatusKit.subscribe",
 )
 
-PANDORA_SINK_MAX_SERVICES = 64
+PANDORA_SINK_MAX_SERVICES = 128
 
 # Hard non-regression guard: daemons backing App Store, Settings, Camera, Push/Sign-In,
 # Location, Sharing, Spotlight, Telephony, Audio, or system core must NEVER be disabled by v56.

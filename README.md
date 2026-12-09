@@ -1,4 +1,4 @@
-# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `v58-wave33-camparity` 全平台里程碑（影像 5/5 全绿原厂一致性 `53.13 dB` + 原生 App Store 自动解密 + `strict-p1: P0=0 / P1=0`）
+# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `v58-wave34` 全平台里程碑（`RedwoodMetal_gpu35` + 酷安撕裂与实况绿屏双根治 + 影像 5/5 原厂一致性 + 原生 App Store 自动解密）
 
 > **[简体中文](README.md) | [English](README_EN.md)** · **[GitHub Releases 刷机启动/字体镜像](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 
@@ -8,10 +8,10 @@
 
 ---
 
-## 一、当前验证里程碑：`v58-wave33-camparity`（5 级影像原厂一致性 `5/5 ALL-GREEN` + 原生 Apple ID & App Store 同步自动解密 + `strict-p1: P0=0 / P1=0` + `RedwoodMetal_gpu34` + 多图层显示根治 + Iris VPU 4K/10-bit）
+## 一、当前验证里程碑：`v58-wave34`（`RedwoodMetal_gpu35` + 酷安显示撕裂/实况绿屏双根治 + 5 级影像原厂一致性 `5/5 ALL-GREEN` + 原生 Apple ID & App Store 同步自动解密 + `strict-p1: P0=0 / P1=0`）
 
-- **当前源码主干实测里程碑**：**`v58-wave33-camparity`**（`2026-12-09`，较 [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta) 新增 **490+ 个工程提交**；公开预编译启动镜像仍以 [Releases](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases) 最新包为准，或可按第六节从当前 `main` 源码直接编译打包）
-- **核心架构与重大突破（`v24-all-r5-beta → v58-wave33-camparity`）**：
+- **当前源码主干实测里程碑**：**`v58-wave34`**（`2026-12-09`，较 [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta) 新增 **495+ 个工程提交**；公开预编译启动镜像仍以 [Releases](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases) 最新包为准，或可按第六节从当前 `main` 源码直接编译打包）
+- **核心架构与重大突破（`v24-all-r5-beta → v58-wave34`）**：
   1. **原生 Apple ID 登录 + App Store 安装动画同步 FairPlay 自动解密（免 Apple Silicon Mac / 越狱 iPhone）**：
      - 内置纯软件本地回环 `redwood_anisetted`（`127.0.0.1:6969`）完成端侧 Anisette 认证与 Apple ID 登录；提供全脱敏跨机一次性个人 `credential.bin` 提取工具链（[scripts/fairplay/](scripts/fairplay/README.md)，借助自备 Intel macOS VM `Music.app` 纯 4-HWBP 中继与 `DrWhax/unfairplay` 离线恢复 16 字节个人凭证，提取后即可关闭 VM 永久离线复用）；
      - `libredwood26_store.dylib`（[userland/inject_store26.m](userland/inject_store26.m)）自动改写 Variant B IPA 并将配套 `.sinf` 经有界内存 LRU 与 `0600` 临时文件同步注入 `AppInstallInstallTask`，彻底消除 Variant A/B SINF 错配；
@@ -19,13 +19,14 @@
   2. **全系统 `com6_forensics --strict-p1 PASS (P0=0 / P1=0)` 与冷启全面提速降噪**：
      - 真机冷启 `15/15` 子系统就绪、**`0` 内核 panic、`0` 进程崩溃、`0` `SIGSEGV`/`SIGABRT`**、`9/9` 运行期 CI 门禁全绿；
      - `vktest_w25` 消除开机 `5.0 s` 无条件盲等（`wait=0ms`，Part 1–5 0 失败，日志 `56→2` 行）；`MiniMAC` 通过 `mpo_system_check_sysctlbyname` 从源头清零 `mobileassetd: AppleImage4` `332→0` 行；`UMD_INIT` `50→0` 行；`xpc-sink` 扩展使 `launchd failed lookup` 骤降 `-69.7%`；双屏障禁用冗余 `appleidsetupd` 唤醒并保护 `followupd`；`jb-boot` 2.2 ms 持久戳快路径零冗余 fork。
-  3. **Adreno 830 满血 `1100 MHz` + `RedwoodMetal_gpu34` + `Turnip gpu23` + 多图层增量显示根治**：
-     - 保持 `1100 MHz` 满血与三槽零拷贝 120 Hz 扫出，`GPU pre_wakes` 抢占唤醒率由 `23.97%` 压降至 **`2.05%`（`-91.4%`）**，`0` GPU 故障；新增 250 ms 非触控 GPU 突发 Prime 提频租约与 `short_sample` 温控保护；
-     - **`RedwoodMetal_gpu34`**：在 `gpu33` 4 级 `NBFunction`/CIKL CoreImage 反射（根治 `SBRendererService` `SIGSEGV`，冻结 `NMB_RUNTIME_ID` 零冷启 `gpu-prime`）基础上，补齐 `kernelStartTime`/`kernelEndTime`、线程安全并行渲染编码器 `NBParallelRenderEncoder`、前台应用 MSAA（桌面/守护进程维持单采样零功耗回退）、非致命缓冲对齐跳过与 COM6 SPI 补齐（`ios-system-check` 真机实测 **`Effects 17/17` 全部锁满 `120.0 fps / 0% late / worst 8 ms`**（含 `metal-glass` `64.2 → 120.0 fps`、`camera-tile`/`photo-grid-camera` 均 `120.0 fps`），**`Metal 90/98 PASS`（`+5`，`0` 崩溃，`12.7 s`，`1216×2688` 4x MSAA HDR 屏幕引擎 `39.4 fps`）**）；
-     - **`MiniIOMobileFramebuffer` 增量多图层持久化与 4 线程加速合成**：严格遵循 iOS 26 `SWAP_LAYERS_SET`/`SWAP_LAYERS_CLEARED` 协议跨帧保留未变底层硬件图层（彻底根治定位弹窗内嵌 `MKMapView` 地图忽显忽黑与多图层掉帧，`Maps.app` 真机多图层驱动合成仅 `845 µs` 零闪烁），加入 1:1 非缩放零除法直写与 4 线程条带合成，泛化单活跃全屏层（任意 layer 0..3）零拷贝 DPU 直扫。
-  4. **SM8750 Iris VPU v3.5 原生 VideoToolbox 4K / 10-bit P010 / HLG 硬件编解码**：
-     - 落地系统级原生 `libredwood-vt.dylib`（`H8.videodecoder` / `HEVCH9.videoencoder`，零 `PrivateFrameworks`/零 `Metal`），支持 H.264 / HEVC 4K 与 10-bit P010/HLG 硬解硬编；
-     - 同 PID SMMU/DMA 复用池 + 位深感知 `OPEN` 批预分配 + 2-call 4K 大块 `copyout` 使 `smmu_tlb_syncs` 骤降 **`-94.1%`（`593 → 35`）**；实测 **`ioctl HEVC-4K = 19.54 ms/f`**、**`vt 1080p-P010/HLG = 151–153 fps`**、**`vt 720p = 313–351 fps`**、`0` 故障 `0` 泄漏。
+  3. **Adreno 830 满血 `1100 MHz` + `RedwoodMetal_gpu35` + `Turnip gpu23` + 零拷贝单层合成与多图层防闪根治**：
+     - 保持 `1100 MHz` 满血与三槽零拷贝 120 Hz 扫出，`GPU pre_wakes` 抢占唤醒率压降至 **`2.06%`**，`0` GPU 故障，`verify_gpu_live 17/17 PASS`；新增 250 ms 非触控 GPU 突发 Prime 提频租约与 `short_sample` 温控保护；
+     - **`RedwoodMetal_gpu35`**：在 `gpu34`（4 级 `NBFunction`/CIKL CoreImage 反射、冻结 `NMB_RUNTIME_ID` 零冷启 `gpu-prime`、`kernelStartTime`/`kernelEndTime`、`NBParallelRenderEncoder`、前台应用 MSAA）基础上进一步扩展 Wave 34 Metal 兼容（`ios-system-check` 真机实测 **`Effects 17/17` 锁满 `120.0 fps / 0% late`**、**`Metal 90/98 PASS`（`0` 崩溃）**）；
+     - **`MiniIOMobileFramebuffer` 单层 DPU 零拷贝与酷安防撕裂根治**：准确向 `WindowServer` 声明 `IOMFBNumLayers={MaxNumLayers=1}`、`IOMFBYUVSupportKey=0`、`IOMFBRGBMultiPlaneSupportKey=0`，使视频/多图层统一由 GPU 合成至单全屏层再走 120 Hz 零拷贝 DPU 直扫（实机酷安浏览 **`5,121/5,121` 零拷贝、`fb_fallback=0`、`0` CPU 拷贝**，彻底根治滑动撕裂与闪屏），同时保留 `MiniFramebufferYuv` BT.601/709/2020/P010 增量多图层持久化与 4 线程加速合成能力。
+  4. **SM8750 Iris VPU v3.5 原生 VideoToolbox 4K / 10-bit P010 / HLG 硬件编解码（Wave 34 实况绿屏 / `-12911` / 编码 `HFI_CMD_STOP` 超时根治）**：
+     - 落地系统级原生 `libredwood-vt.dylib`（`H8.videodecoder` / `HEVCH9.videoencoder`，零 `PrivateFrameworks`/零 `Metal`），支持 H.264 / HEVC 4K 与 10-bit P010/HLG 硬解硬编、ITU-T H.273 精确 VUI/CICP 透传、动态 COMV 层级与跨 PID DMA 隔离；
+     - **Wave 34 根治酷安 10-bit P010 实况偶发绿屏、同步解码 `-12911` 及编码关闭超时**：内核 `iris_dec_collect_output` 在冷启 PSC 激活 `HFI_PORT_RAW` 后重置 `t0` 并将首帧 `NEED_MORE` 阈值调至 60 ms（消除首帧唯一 IDR 被提前判 `NEED_MORE`）；`iris_vt_decoder` `FinishDelayedFrames` 先走无损 `IRIS_FRAME_POLL` 避免中途触发清空 DPB 的 `HFI_CMD_DRAIN`（防止后续 P/B 帧缺失参考帧报错绿屏 `0x2000`），终态错误统一回收 pending 帧杜绝 `FigSemaphoreWaitRelative` 死锁；内核豁免 SM8750 编码器 `HFI_CMD_STOP` 回显 `HFI_CMD_START` `packet_id` 行为，将编码关闭超时由 `38` 清零至 **`0`**；
+     - 同 PID SMMU/DMA 复用池 + 位深感知 `OPEN` 批预分配使 `smmu_tlb_syncs` 骤降 `-94.1%`；真机 66 路连续编解码压测（`iris_dec_test --vt` 5/5 全通 + 酷安实况 10 轮冷热态 + 全量 16 缓存视频 + 同步/异步各 10 轮，累计 **750 帧 / 522 帧 10-bit P010**）达成 **`green_hits=0`、`SYNC=10/10`、`ASYNC=10/10`、`corrupt_frames=0`、`timeouts=0`、`faults=0`、`hangs=0`、`active=0`、`dma_live=0`、`dec_avg_us=3.07 ms/f`**。
   5. **4 摄原厂二进制优先（Stock-First `USED_STOCK_SO=1`）+ 5 级原厂一致性 `5/5 ALL-GREEN PASS` 全面达成**：
      - **内核与 ISP 全链路零魔改原厂对齐**：新增只读伴生 ioctl `CAMIOC_G_EEPROM_LSC`（`1792 B`，`FP_ARITH=0`）透传 `OV50E40` 工厂 EEPROM `17×13` LSC 校准表至 `OFEExecuteIn +0x940/+0x948` 与 `lscgolden502_ofe_v2`；修通 `Tintless232` 5 处 ABI 与 `SWTMC201` 暗部双倍增益；修复 `libmfnr_network.so` 两阶段共享 `DenoisingResource`（保留原地更新的 `var_scale ≈ 1/N`）与 `MfsrPostFilter0_IPE3_cam0`（`feature2=13`, `EdgeMode=2`, `CAC=2`），以及 `MAP_SHARED` Jetsam 预算精确稳控；
      - **同 RAW 5 级安卓 Slot B vs iOS Slot A 量化总闸机真机 `5/5 ALL-GREEN PASS`**（[scripts/cam_eval/run_stock_parity_5stage.py](scripts/cam_eval/run_stock_parity_5stage.py)）：
@@ -49,9 +50,9 @@
 
 | 子系统 | 状态 | 实现要点与实测指标 |
 | :--- | :---: | :--- |
-| **显示与动效** | ✅ 完整 | `1216×2688 @ 120 Hz` 三槽零拷贝硬件 DPU 直扫（`FB driver_us = 377 µs`）、`MiniIOMobileFramebuffer` 多图层增量 Swap 持久化 + 1:1/4 线程加速合成（根治定位弹窗 `MKMapView` 黑闪）、真 0-nit OLED 息屏与 `<181 ms` 零残影唤醒、B1-v2 `6.0 pt` 全屏圆角 |
-| **GPU（Adreno 830）** | ✅ 完整 | 满血 **`1100 MHz`** + `RedwoodMetal_gpu34`（4 级 `NBFunction`/CIKL 反射 + `kernelStartTime/EndTime` + `NBParallelRenderEncoder` + 前台 MSAA + 冻结 `NMB_RUNTIME_ID`）+ `Turnip gpu23` + `vktest_w25`（0 失败/`wait=0ms`）；`SystemCheck` **`Effects 17/17 = 120.0 fps (0% late)`**、**`Metal 90/98 PASS`（0 崩溃）**、`pre_wakes=2.05%`、`0 faults`、`verify_gpu_live 13/13 PASS` |
-| **硬件视频编解码（Iris VPU v3.5）** | ✅ 完整 | 原生系统级 `libredwood-vt.dylib`（H.264/HEVC 4K + 10-bit P010/HLG）；同 PID SMMU/DMA 复用池（`tlb_syncs 593→35, -94.1%`）；`ioctl 4K = 19.54 ms/f`、`vt 1080p-P010/HLG = 151–153 fps`、`0 faults/hangs` |
+| **显示与动效** | ✅ 完整 | `1216×2688 @ 120 Hz` 三槽零拷贝硬件 DPU 直扫（`IOMFBNumLayers={MaxNumLayers=1}`、`IOMFBYUVSupportKey=0`，实机酷安 `5,121/5,121` 零拷贝、`fb_fallback=0` 根治撕裂闪屏）、增量多图层持久化与 4 线程 YUV/RGB 合成、真 0-nit OLED 息屏与 `<181 ms` 零残影唤醒、B1-v2 `6.0 pt` 全屏圆角 |
+| **GPU（Adreno 830）** | ✅ 完整 | 满血 **`1100 MHz`** + `RedwoodMetal_gpu35`（4 级 `NBFunction`/CIKL 反射 + `kernelStartTime/EndTime` + `NBParallelRenderEncoder` + 前台 MSAA + 冻结 `NMB_RUNTIME_ID`）+ `Turnip gpu23` + `vktest_w25`（0 失败/`wait=0ms`）；`SystemCheck` **`Effects 17/17 = 120.0 fps (0% late)`**、**`Metal 90/98 PASS`（0 崩溃）**、`pre_wakes=2.06%`、`0 faults`、`verify_gpu_live 17/17 PASS` |
+| **硬件视频编解码（Iris VPU v3.5）** | ✅ 完整 | 原生系统级 `libredwood-vt.dylib`（H.264/HEVC 4K + 10-bit P010/HLG + 精确 H.273 VUI/CICP + 动态 COMV）；Wave 34 根治酷安 10-bit 实况绿屏、同步 `-12911` 与编码 `HFI_CMD_STOP` 超时；66 路 / 750 帧真机压测 **`0` 绿帧、`SYNC/ASYNC 20/20`、`0` corrupt/timeout/fault/hang/leak、`dec_avg_us=3.07 ms/f`** |
 | **5G/LTE 基带与通话** | ✅ 稳健 | `MPSS 587 ms` 就绪、5G ENDC/LTE 双栈数据、VoLTE/IMS、SMS 收发、独立听筒 `Receiver`、`AMIC3` 人声主麦（`+20.8 dB`）、`wms err=0`、`0 SSR`；**`LUN 5` 永久只读零写入** |
 | **存储与持久化** | ✅ 完整 | `7.720 GiB` 四层硬件只读 APFS `/` + `5.5 GiB` 原生可写 HFSX+Journal `/private/var`（含 `Files.app` 只读 APFS syncroot/purgeable 兼容）+ `20 GiB` `HKFONT01` CJK 字体；UFS 4.0 `403↔201.5 MHz` + CX/MX SVS 动态调频与暗屏防泄漏零 EIO |
 | **触控、触感与温控风扇** | ✅ 完整 | Goodix GT9916 暗屏真断电 + 亮屏并行预唤醒（`touch_sleep=2`, `240 Hz`）；AW86927 每周期一阶差分线性振感；物理静音滑块原生 HUD；红魔主动风扇 PWM 迟滞温控（`hw.nx789j_fan_auto=0/1/2`） |

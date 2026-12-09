@@ -1440,8 +1440,34 @@ def test_wave27_g34_banner_and_nonfatal_draw_skip_gate() -> None:
     print("  [PASS] 22. Wave 27 G34-v58 banner + frozen NMB_RUNTIME_ID + benign M34-4 non-fatal draw skip PASS")
 
 
+def test_wave35_g35_banner_and_frozen_runtime_id() -> None:
+    """Wave 35: validate `G35-v58` / `g35-v58` banner preference, frozen `NMB_RUNTIME_ID`,
+    and clean 0-warn PASS snapshot for `RedwoodMetal_gpu35`."""
+    b_g35 = vgl.parse_metal_banner(
+        "[installed-bundle] G11-v24+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58\n"
+        "[installed-bundle] adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g28-v58\n"
+        "[installed-bundle] adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g35-v58\n"
+        f"[installed-bundle] {vgl.DEFAULT_EXPECTED_RUNTIME_ID}\n"
+    )
+    assert b_g35["adrenometal_rev"] == "adrenometal-a4f768f6-pr79-pr84-pr86-pr88-pr89-nx789j-g35-v58", b_g35
+    assert "G35-v58" in b_g35["wave_tags"]
+    assert b_g35["runtime_id_inline"] == vgl.DEFAULT_EXPECTED_RUNTIME_ID
+
+    snap_ok = vgl._make_snapshot_bundle(
+        wave_tag="G26-v58+G27-v58+G28-v58+G29-v58+G30-v58+G31-v58+G32-v58+G33-v58+G34-v58+G35-v58"
+    )
+    r_ok = vgl.verify_gpu_live(
+        stats_text=snap_ok["stats"], prime_text=snap_ok["prime"],
+        log_text=snap_ok["log"], ps_text=snap_ok["ps"],
+    )
+    assert r_ok["verdict"] == "PASS" and r_ok["warnings"] == [], r_ok
+    assert r_ok["nmb_runtime_id"] == vgl.DEFAULT_EXPECTED_RUNTIME_ID
+    assert "G35-v58" in r_ok["parsed"]["banner"]["wave_tags"]
+    print("  [PASS] 23. Wave 35 G35-v58 banner + frozen NMB_RUNTIME_ID + 0-warn snapshot PASS")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-27) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-35) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -1464,6 +1490,7 @@ def main() -> int:
     test_wave25_g32_banner_and_nbfunction_reflection_gate()
     test_wave26_g33_banner_and_sbrendererservice_coreimage_gate()
     test_wave27_g34_banner_and_nonfatal_draw_skip_gate()
+    test_wave35_g35_banner_and_frozen_runtime_id()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 

@@ -41,7 +41,7 @@
 extern kern_return_t bootstrap_check_in(mach_port_t bp, const char *service_name, mach_port_t *sp);
 
 #define LAUNCHD_PLIST "/System/Library/xpc/launchd.plist"
-#define MAX_SERVICES 64
+#define MAX_SERVICES 128
 
 static os_log_t sink_log;
 static int console_fd = -1;
@@ -358,6 +358,23 @@ pandora_sink_log_record_w24(struct pandora_log_tracker_w24 *tr, int32_t svc_idx,
 }
 /* PANDORA_SINK_W24_PURE_END */
 
+/* PANDORA_SINK_W34_PURE_START */
+static inline uint32_t
+pandora_sink_plan_capacity_w34(uint32_t requested, uint32_t max_cap, uint32_t *truncated_out)
+{
+	if (requested > max_cap) {
+		if (truncated_out != NULL) {
+			*truncated_out = requested - max_cap;
+		}
+		return max_cap;
+	}
+	if (truncated_out != NULL) {
+		*truncated_out = 0u;
+	}
+	return requested;
+}
+/* PANDORA_SINK_W34_PURE_END */
+
 static mach_msg_header_t *held[HOLD_MAX];
 static uint64_t held_until[HOLD_MAX];
 static unsigned held_head, held_count;
@@ -568,10 +585,19 @@ main(int argc, char **argv)
 	if (services && CFGetTypeID(services) == CFDictionaryGetTypeID() &&
 	    mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_PORT_SET, &set) == KERN_SUCCESS) {
 		const CFIndex n = CFDictionaryGetCount(services);
+		uint32_t truncated = 0u;
+		const uint32_t req_cnt = (n > 0) ? ((n > (CFIndex)UINT32_MAX) ? UINT32_MAX : (uint32_t)n) : 0u;
+		const uint32_t cap_cnt = pandora_sink_plan_capacity_w34(req_cnt, MAX_SERVICES, &truncated);
+		if (truncated != 0u) {
+			os_log_error(sink_log, "pandora-sink %{public}s: MachServices count %u exceeds MAX_SERVICES=%u (%u truncated)",
+			    job, req_cnt, (unsigned)MAX_SERVICES, truncated);
+			sink_console_log("pandora-sink %s: MachServices count %u exceeds MAX_SERVICES=%u (%u truncated)\n",
+			    job, req_cnt, (unsigned)MAX_SERVICES, truncated);
+		}
 		const void **keys = n > 0 ? calloc((size_t)n, sizeof(void *)) : NULL;
 		if (keys) {
 			CFDictionaryGetKeysAndValues(services, keys, NULL);
-			for (CFIndex i = 0; i < n && count < MAX_SERVICES; i++) {
+			for (CFIndex i = 0; i < n && count < cap_cnt; i++) {
 				char name[128];
 				mach_port_t port = MACH_PORT_NULL;
 				if (!keys[i] || CFGetTypeID(keys[i]) != CFStringGetTypeID() ||

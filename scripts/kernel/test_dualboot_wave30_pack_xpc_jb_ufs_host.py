@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 import plistlib
+import re
 import shutil
 import signal
 import struct
@@ -490,7 +491,8 @@ def extract_c_block(src: str, start_tok: str, end_tok: str) -> str:
 def gate5_pandora_sink_55_services_sanitizers(repo: Path) -> None:
     print("=== Gate 5: Dual-Compiler (clang + gcc) ASan+UBSan + 4T TSan for pandora_sink at 55/64 Services ===")
     sink_src = (repo / "userland/pandora_sink.c").read_text(encoding="utf-8")
-    assert "#define MAX_SERVICES 64" in sink_src
+    m_cap = re.search(r"#define\s+MAX_SERVICES\s+(\d+)\b", sink_src)
+    assert m_cap and int(m_cap.group(1)) >= 64, "pandora_sink.c MAX_SERVICES must be >= 64"
     hold_blk = extract_c_block(sink_src, "/* PANDORA_SINK_HOLD_PURE_START */", "/* PANDORA_SINK_HOLD_PURE_END */")
     w22_blk = extract_c_block(sink_src, "/* PANDORA_SINK_W22_PURE_START */", "/* PANDORA_SINK_W22_PURE_END */")
     log_blk = extract_c_block(sink_src, "/* PANDORA_SINK_W24_PURE_START */", "/* PANDORA_SINK_W24_PURE_END */")

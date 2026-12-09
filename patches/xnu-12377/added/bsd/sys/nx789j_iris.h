@@ -38,11 +38,26 @@
 #define IRIS_COLOR_SPACE_BT2020_HLG     1u      /* HDR BT.2020 + ARIB STD-B67 HLG (transfer=18) */
 #define IRIS_COLOR_SPACE_BT2020_PQ      2u      /* HDR10 BT.2020 + SMPTE ST 2084 PQ (transfer=16) */
 #define IRIS_COLOR_SPACE_P3_D65         3u      /* Display P3 D65 (primaries=12) */
+#define IRIS_COLOR_SPACE_BT601          4u      /* SDR BT.601 (SMPTE-C / EBU-3213, matrix=6) */
 #define IRIS_COLOR_FLAG_10BIT_P010      0x10u   /* bit 4: 10-bit P010 input + HEVC Main10 profile */
+/* Optional exact ITU-T H.273 CICP triplet in unused bits 8..31 (0 = derive from IRIS_COLOR_SPACE_*) */
+#define IRIS_COLOR_MATRIX_SHIFT         8u      /* bits 8..15: matrix_coeffs (H.273) */
+#define IRIS_COLOR_MATRIX_MASK          0x0000ff00u
+#define IRIS_COLOR_TRANSFER_SHIFT       16u     /* bits 16..23: transfer_characteristics (H.273) */
+#define IRIS_COLOR_TRANSFER_MASK        0x00ff0000u
+#define IRIS_COLOR_PRIMARIES_SHIFT      24u     /* bits 24..30: colour_primaries (H.273, 0..127) */
+#define IRIS_COLOR_PRIMARIES_MASK       0x7f000000u
+#define IRIS_COLOR_FLAG_EXACT_CICP      0x80000000u
 #define IRIS_COLOR_PACK(full, cs, is10) \
 	(((full) ? IRIS_COLOR_RANGE_FULL : 0u) | \
 	 (((uint32_t)(cs) & 7u) << IRIS_COLOR_SPACE_SHIFT) | \
 	 ((is10) ? IRIS_COLOR_FLAG_10BIT_P010 : 0u))
+#define IRIS_COLOR_PACK_CICP(full, cs, is10, prim, xfer, mat) \
+	(IRIS_COLOR_PACK((full), (cs), (is10)) | \
+	 IRIS_COLOR_FLAG_EXACT_CICP | \
+	 (((uint32_t)(mat) & 0xffu) << IRIS_COLOR_MATRIX_SHIFT) | \
+	 (((uint32_t)(xfer) & 0xffu) << IRIS_COLOR_TRANSFER_SHIFT) | \
+	 (((uint32_t)(prim) & 0x7fu) << IRIS_COLOR_PRIMARIES_SHIFT))
 
 /* Encoder HEVC / H.264 profile selectors (matching V4L2/HFI Gen2 enums) */
 #define IRIS_HEVC_PROFILE_MAIN          0u
@@ -67,6 +82,12 @@
 #define IRIS_ENC_OUT_KEYFRAME           0x02u
 #define IRIS_ENC_OUT_NEED_MORE          0x04u
 #define IRIS_ENC_OUT_EOS                0x08u
+#define IRIS_ENC_OUT_MORE_READY         0x10u   /* Out: additional encoded frame(s) queued in kernel FIFO */
+
+/* Runtime parameter flags in iris_enc_runtime_params.flags (0 = legacy bitrate/gop only) */
+#define IRIS_ENC_RT_FPS_MASK            0x00ffu /* bits 0..7: target fps (1..240) when SET_FPS set */
+#define IRIS_ENC_RT_FLAG_SET_FPS        0x0100u /* bit 8: dynamically update HFI_PROP_FRAME_RATE */
+#define IRIS_ENC_RT_FLAG_FORCE_IDR      0x0200u /* bit 9: issue HFI_PROP_REQUEST_SYNC_FRAME */
 
 struct iris_device_info {
 	uint32_t version;

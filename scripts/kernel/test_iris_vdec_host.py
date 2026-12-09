@@ -1499,7 +1499,7 @@ static uint32_t g_ioctl_poll_cnt = 0;
 static uint32_t g_ioctl_drain_cnt = 0;
 static uint32_t g_ioctl_flush_cnt = 0;
 static uint32_t g_ioctl_close_cnt = 0;
-static int g_mock_decode_mode = 0; /* 0=1:1, 1=burst(NEED_MORE then 2 frames w/ MORE_READY), 2=fail EIO */
+static int g_mock_decode_mode = 0; /* 0=1:1, 1=burst(NEED_MORE then 2 frames w/ MORE_READY), 2=fail EIO, 3=fail ETIMEDOUT */
 static uint64_t g_held_tag = 0;
 
 static int iris_dec_sys_open(const char *path, int flags) {
@@ -1540,6 +1540,7 @@ static int iris_dec_sys_ioctl(int fd, unsigned long cmd, void *arg) {
 	if (cmd == IRIS_IOC_DECODE_FRAME) {
 		struct iris_decode_frame *req = (struct iris_decode_frame *)arg;
 		if (g_mock_decode_mode == 2) { pthread_mutex_unlock(&g_mock_mtx); errno = EIO; return -1; }
+		if (g_mock_decode_mode == 3) { pthread_mutex_unlock(&g_mock_mtx); errno = ETIMEDOUT; return -1; }
 		if (req->flags & IRIS_FRAME_POLL) {
 			g_ioctl_poll_cnt++;
 			if (g_held_tag != 0) {
@@ -1766,6 +1767,47 @@ static void test_vt_decoder_lifecycle(void) {
 	assert(err_st == kVTVideoDecoderBadDataErr);
 	assert((iflags & kVTDecodeInfo_FrameDropped) != 0);
 	assert(g_emit_count == 1u && g_emits[0].ref == (VTDecodeFrameRef)(uintptr_t)4u && !g_emits[0].has_image);
+
+	/* Wave 34 Live Photo green-screen regression: FinishDelayedFrames MUST recover in-flight frame via
+	 * non-destructive POLL (0 HFI_CMD_DRAIN, 0 FLUSH_SESSION, sent_params preserved) so VPU DPB stays intact! */
+	{
+		struct iris_vt_decoder *dst = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(obj);
+		g_mock_decode_mode = 1;
+		g_held_tag = 0;
+		g_emit_count = 0;
+		g_ioctl_poll_cnt = 0;
+		g_ioctl_drain_cnt = 0;
+		g_ioctl_flush_cnt = 0;
+		assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)(uintptr_t)5u, &smp1, 0, &iflags) == noErr);
+		assert(g_emit_count == 0u && dst->sent_params == true);
+		assert(iris_dec_vt_finish_delayed_frames(obj) == noErr);
+		assert(g_ioctl_poll_cnt == 1u && g_ioctl_drain_cnt == 0u && g_ioctl_flush_cnt == 0u);
+		assert(g_emit_count == 1u && g_emits[0].ref == (VTDecodeFrameRef)(uintptr_t)5u && g_emits[0].has_image);
+		assert(dst->sent_params == true && !iris_dec_pending_any(dst));
+	}
+
+	/* Wave 34 sync-hang regression: fatal terminal decode error (ETIMEDOUT -> MalfunctionErr) MUST
+	 * abort ALL remaining pending frames so FigSemaphoreWaitRelative never deadlocks. */
+	{
+		CFTypeRef obj_err = NULL;
+		assert(g_reg_factory(kCMVideoCodecType_H264, kCFAllocatorDefault, &obj_err) == noErr && obj_err != NULL);
+		assert(iris_dec_vt_start_session(obj_err, borrowed_sess, &fmt_ok) == noErr);
+		struct iris_vt_decoder *dst_err = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(obj_err);
+		g_mock_decode_mode = 1;
+		g_held_tag = 0;
+		g_emit_count = 0;
+		assert(iris_dec_vt_decode_frame(obj_err, (VTDecodeFrameRef)(uintptr_t)61u, &smp1, 0, &iflags) == noErr);
+		assert(g_emit_count == 0u && iris_dec_pending_any(dst_err));
+		g_mock_decode_mode = 3; /* ETIMEDOUT -> fatal kVTVideoDecoderMalfunctionErr */
+		assert(iris_dec_vt_decode_frame(obj_err, (VTDecodeFrameRef)(uintptr_t)62u, &smp1, 0, &iflags) == kVTVideoDecoderMalfunctionErr);
+		assert(!iris_dec_pending_any(dst_err));
+		assert(g_emit_count == 2u);
+		assert(iris_dec_vt_invalidate(obj_err) == noErr);
+		iris_dec_vt_finalize(obj_err);
+		CFRelease(obj_err);
+		g_mock_decode_mode = 0;
+		g_held_tag = 0;
+	}
 
 	/* Full-range HEVC Main 10 selects xf20 */
 	CFTypeRef obj10 = NULL;

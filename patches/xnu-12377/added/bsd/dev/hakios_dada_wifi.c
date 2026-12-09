@@ -5625,6 +5625,34 @@ wifi_wave9_dark_wake_after_moved(uint64_t dark_wake_at_ms, bool dark, int moved)
 }
 /* ---- End pure Wave-9 weak-hold rising-edge counter & dark-wake release helper ------------------- */
 
+/* ---- Pure Wave-17 dark-wake pre-warm probe & beacon-safe SLPOUT holdover (host-testable, FP_ARITH=0) */
+#define WIFI_DARK_WAKE_PROBE_MIN_MS     15000u  /* Only send on-channel wake probe after >=15 s dark standby */
+
+static inline bool
+wifi_wave17_should_wake_probe(bool dark_just_woke, uint32_t eff_stage, uint64_t dark_dur_ms)
+{
+	return dark_just_woke && eff_stage >= 8u && dark_dur_ms >= (uint64_t)WIFI_DARK_WAKE_PROBE_MIN_MS;
+}
+
+static inline uint64_t
+wifi_wave17_dark_wake_after_step(uint64_t dark_wake_at_ms, bool dark, int moved,
+    uint64_t prev_deliv, uint64_t cur_deliv)
+{
+	/*
+	 * Preserve the 1.5 s SLPOUT 2 ms wake holdover across beacon-only moved!=0 ticks
+	 * (where nw_wifi_stats.frames bumped from a background beacon with cur_deliv == prev_deliv);
+	 * release immediately when returning dark or once real data/control RX/TX is delivered.
+	 */
+	if (dark) {
+		return 0ULL;
+	}
+	if (moved != 0 && cur_deliv > prev_deliv) {
+		return 0ULL;
+	}
+	return dark_wake_at_ms;
+}
+/* ---- End pure Wave-17 dark-wake pre-warm probe & beacon-safe SLPOUT holdover -------------------- */
+
 static int wifi_poll_event;
 static volatile uint32_t wifi_tx_wake_pending;
 
@@ -5767,6 +5795,7 @@ driver(void)
 	int err_was = 0;
 	bool was_dark = false;
 	uint64_t stage8_at_ms = 0ULL;
+	uint64_t dark_entered_at_ms = 0ULL;
 	uint64_t dark_wake_at_ms = 0ULL;
 	uint32_t eff_stage_was = 0u;
 	uint32_t last_assoc_epoch = 0u;
@@ -5784,6 +5813,7 @@ driver(void)
 		extern void hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out) __attribute__((weak));
 		extern void hakios_dada_wlan_get_link_hint(struct hakios_dada_wlan_link_hint *out) __attribute__((weak));
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+		extern void nw_wifi_wake_probe(void) __attribute__((weak));
 		uint64_t prev_deliv = 0ULL, prev_drop = 0ULL, cur_deliv = 0ULL, cur_drop = 0ULL;
 		struct hakios_dada_wlan_link_hint hint;
 
@@ -5792,21 +5822,34 @@ driver(void)
 		__atomic_store_n(&wifi_tx_wake_pending, 0u, __ATOMIC_SEQ_CST);
 		bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 		bool dark_just_woke = was_dark && !dark;
+		bool dark_just_entered = !was_dark && dark;
 		was_dark = dark;
 		if (dark) {
+			if (dark_just_entered) {
+				dark_entered_at_ms = now_ms();
+			}
 			dark_wake_at_ms = 0ULL;
 		} else if (dark_just_woke) {
+			uint64_t wake_now = now_ms();
+			uint64_t dark_dur = (dark_entered_at_ms != 0ULL && wake_now >= dark_entered_at_ms) ?
+			    (wake_now - dark_entered_at_ms) : 0ULL;
+
+			dark_entered_at_ms = 0ULL;
 			quiet = 0;
-			dark_wake_at_ms = now_ms();
+			dark_wake_at_ms = wake_now;
 			__atomic_fetch_add(&wifi_dark_wakes, 1u, __ATOMIC_RELAXED);
+			if (wifi_wave17_should_wake_probe(true, eff_stage_was, dark_dur) &&
+			    nw_wifi_wake_probe != NULL) {
+				nw_wifi_wake_probe();
+			}
 		}
-		if (dark && hakios_dada_wlan_get_activity != NULL) {
+		if ((dark || dark_wake_at_ms != 0ULL) && hakios_dada_wlan_get_activity != NULL) {
 			hakios_dada_wlan_get_activity(&prev_deliv, &prev_drop);
 		}
 		int moved = nw_wifi_step();
 
 		hakios_dada_wlan_poll();       /* the station attached once the driver's interface is up */
-		if (dark && moved && hakios_dada_wlan_get_activity != NULL) {
+		if ((dark || dark_wake_at_ms != 0ULL) && moved && hakios_dada_wlan_get_activity != NULL) {
 			hakios_dada_wlan_get_activity(&cur_deliv, &cur_drop);
 		}
 		if (hakios_dada_wlan_get_link_hint != NULL) {
@@ -5883,7 +5926,8 @@ driver(void)
 			}
 		} else {
 			weak_hold_active = false;
-			dark_wake_at_ms = wifi_wave9_dark_wake_after_moved(dark_wake_at_ms, dark, moved);
+			dark_wake_at_ms = wifi_wave17_dark_wake_after_step(dark_wake_at_ms, dark, moved,
+			    prev_deliv, cur_deliv);
 			quiet = wifi_wave5_next_quiet_on_moved(quiet, dark, eff_stage,
 			    prev_deliv, cur_deliv, prev_drop, cur_drop, NULL);
 			burst++;

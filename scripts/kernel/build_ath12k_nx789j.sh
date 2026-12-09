@@ -53,6 +53,15 @@
 #        install_key() when (keyidx, keylen, key) is identical to the active slot (avoiding
 #        unnecessary DISABLE_KEY->SET_KEY multicast blackhole & HW CCMP PN reset on retransmitted
 #        Group Key M1 or unchanged GTK during PTK rekey).
+#  10. Wave-17 RX/TX batching & dark-wake/roam fast-recovery hardening:
+#      - nw_sta.c: arm64 yield inside g_lock spinloop; O(1) whole-batch dequeue in send_queued()
+#        (1 lock/burst vs 1 lock/pkt), TX queue depth 128->256 with atomic fast-reject & teardown
+#        stale-TXQ purge, pure-TX active-step counter nw_sta_tx_submitted() wired into nw_wifi_step()
+#        so upload/ACK bursts immediately reap TX completions; request snapshot under g_lock +
+#        REQ_DISCONNECT cancels g_connect_waits & running scan (no phantom reconnect); AP-scoped
+#        C.ap_rx_frames + active unicast PROBE_REQ liveness check on beacon_miss (2.5 s teardown,
+#        0 neighbor-beacon zombies, C.bmiss_at cleared in teardown/start_connect) + nw_wifi_wake_probe()
+#        pre-warm hook on >=15 s dark->bright wake while associated.
 set -euo pipefail
 
 ORIG="${ATH12K_ORIG:-/root/hakios-nx789j/repo/base/xnu-deps/build/ath12k}"
@@ -226,6 +235,18 @@ patch_file("gen/src/nw_wifi.c", [
         "void nw_wifi_htt_stats(int type) {\n"
         "  extern int hakios_dada_wifi_htt_stats(void);\n"
         "  if (!g_hw || !hakios_dada_wifi_htt_stats()) return;",
+    ),
+    (
+        "int nw_wifi_step(void) {\n"
+        "  static unsigned last_frames; irq_poll(); lx_pump(); nw_sta_run(); wmi_stuck();\n"
+        "  const unsigned f = nw_wifi_stats.frames; const int moved = f != last_frames; last_frames = f;\n"
+        "  return moved || nw_sta_tx_pending(); }",
+        "int nw_wifi_step(void) {\n"
+        "  extern unsigned nw_sta_tx_submitted(void);\n"
+        "  static unsigned last_frames, last_tx; irq_poll(); lx_pump(); nw_sta_run(); wmi_stuck();\n"
+        "  const unsigned f = nw_wifi_stats.frames, t = nw_sta_tx_submitted();\n"
+        "  const int moved = (f != last_frames) || (t != last_tx); last_frames = f; last_tx = t;\n"
+        "  return moved || nw_sta_tx_pending(); }",
     ),
 ])
 
@@ -566,9 +587,19 @@ patch_file("gen/src/nw_net.c", [
 
 patch_file("gen/src/nw_sta.c", [
     (
+        "static void lock(void) { while (__atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) { } }",
+        "static void lock(void) { while (__atomic_exchange_n(&g_lock, 1, __ATOMIC_ACQUIRE)) { __asm__ volatile(\"yield\" ::: \"memory\"); } }",
+    ),
+    (
+        "static struct { int kind; u8 ssid[32]; u8 ssid_len; u8 bssid[6]; int has_bssid; char pass[65]; int pass_len; int has_pass; } g_req;",
+        "struct nw_req_snap { int kind; u8 ssid[32]; u8 ssid_len; u8 bssid[6]; int has_bssid; char pass[65]; int pass_len; int has_pass; };\n"
+        "static struct nw_req_snap g_req, g_conn_req;\n"
+        "static volatile unsigned g_tx_submitted;",
+    ),
+    (
         "  u8 gtk[32]; int gtk_len, gtk_idx; int m4_done; u64 m4_at; u64 hb_at; unsigned hb_frames, hb_beacons, hb_quiet; u64 bmiss_at; unsigned bmiss_frames;",
         "  u8 gtk[32]; int gtk_len, gtk_idx; int m4_done; u64 m4_at; u64 hb_at; unsigned hb_frames, hb_beacons, hb_quiet; u64 bmiss_at; unsigned bmiss_frames;\n"
-        "  u16 rx_ba_mask; u64 quiet_diag_at;",
+        "  u16 rx_ba_mask; u64 quiet_diag_at; unsigned ap_rx_frames; u8 bmiss_probes;",
     ),
     (
         "  sta->link[0] = &sta->deflink; sta->max_rx_aggregation_subframes = 8; sta->deflink.rx_nss = 1; sta->deflink.bandwidth = cap_bandwidth();",
@@ -830,7 +861,10 @@ patch_file("gen/src/nw_sta.c", [
     ),
     (
         "  g_vif->bss_conf.bssid = g_no_bssid; C.ptk_ready = 0; C.hs_stage = 0; C.have_replay = 0; C.chanctx_up = 0;",
-        "  g_vif->bss_conf.bssid = g_no_bssid; C.ptk_ready = 0; C.hs_stage = 0; C.have_replay = 0; C.chanctx_up = 0; C.quiet_diag_at = 0;",
+        "  g_vif->bss_conf.bssid = g_no_bssid; C.ptk_ready = 0; C.hs_stage = 0; C.have_replay = 0; C.chanctx_up = 0;\n"
+        "  C.quiet_diag_at = 0; C.bmiss_at = 0; C.bmiss_probes = 0; C.ap_rx_frames = 0;\n"
+        "  { struct txq_item *stale; lock(); stale = g_txq_head; g_txq_head = g_txq_tail = 0; g_txq_n = 0; unlock();\n"
+        "    while (stale) { struct txq_item *nx = stale->next; lx_free(stale); stale = nx; } }",
     ),
     (
         "void nw_sta_ready(struct ieee80211_hw *hw) {\n  int r; g_hw = hw; g_ops = nw_wifi_ops(); nw_wifi_stats.stage = 3;",
@@ -957,6 +991,171 @@ patch_file("gen/src/nw_sta.c", [
         "      } else { teardown(1, 0); break; }\n"
         "    }\n"
         "    heartbeat(now); beacon_miss_check(now); break;",
+    ),
+    (
+        "void nw_sta_rx(struct sk_buff *skb) {\n"
+        "  { struct ieee80211_rx_status *rs = IEEE80211_SKB_RXCB(skb);",
+        "void nw_sta_rx(struct sk_buff *skb) {\n"
+        "  { struct ieee80211_rx_status *rs = IEEE80211_SKB_RXCB(skb);\n"
+        "    if ((rs->flag & RX_FLAG_8023) && skb->len >= 14 && C.state >= NW_STA_KEYS) C.ap_rx_frames++;",
+    ),
+    (
+        "  struct ieee80211_hdr *h = (void *)skb->data;\n"
+        "  if (ieee80211_is_beacon(h->frame_control) || ieee80211_is_probe_resp(h->frame_control)) {",
+        "  struct ieee80211_hdr *h = (void *)skb->data;\n"
+        "  if (C.state >= NW_STA_AUTH && !memcmp(h->addr2, C.ap.bssid, 6)) C.ap_rx_frames++;\n"
+        "  if (ieee80211_is_beacon(h->frame_control) || ieee80211_is_probe_resp(h->frame_control)) {",
+    ),
+    (
+        "static void start_connect(void) {\n"
+        "  if (C.state != NW_STA_IDLE && C.state != NW_STA_SCANNING) return;\n"
+        "  struct bss *best = 0;\n"
+        "  lock();\n"
+        "  for (int i = 0; i < g_nbss; i++) { struct bss *b = &g_bss[i]; if (b->ssid_len != g_req.ssid_len || memcmp(b->ssid, g_req.ssid, b->ssid_len)) continue;\n"
+        "    if (g_req.has_bssid && memcmp(b->bssid, g_req.bssid, 6)) continue; if (!best || b->signal > best->signal) best = b; }\n"
+        "  if (best) C.ap = *best;\n"
+        "  unlock();\n"
+        "  memcpy(C.ssid, g_req.ssid, 32); C.ssid_len = g_req.ssid_len; C.result = 0;\n"
+        "  if (!best) { lx_log(4, \"wifi: network not in the scan list\"); connect_done(NW_RES_NOT_FOUND); return; }\n"
+        "  const u8 *rsn = find_rsn(C.ap.ie, C.ap.ie_len); C.secure = g_req.has_pass;\n"
+        "  if (C.secure) {\n"
+        "    if (rsn_check(rsn)) { lx_log(4, \"wifi: network security not supported\"); connect_done(NW_RES_UNSUPPORTED); return; }\n"
+        "    if (g_req.pass_len == 64) { for (int i = 0; i < 32; i++) { unsigned v; const char *s = g_req.pass + 2 * i; int hi = (s[0] <= '9' ? s[0] - '0' : (s[0] | 32) - 'a' + 10), lo = (s[1] <= '9' ? s[1] - '0' : (s[1] | 32) - 'a' + 10); v = hi << 4 | lo; C.pmk[i] = v; } }\n"
+        "    else nw_pbkdf2_sha1(g_req.pass, g_req.pass_len, C.ssid, C.ssid_len, 4096, C.pmk, 32);\n"
+        "  } else if (rsn) { lx_log(4, \"wifi: network needs a passphrase\"); connect_done(NW_RES_BAD_KEY); return; }",
+        "static void start_connect(void) {\n"
+        "  if (C.state != NW_STA_IDLE && C.state != NW_STA_SCANNING) return;\n"
+        "  struct nw_req_snap req = g_conn_req;\n"
+        "  memset(&g_conn_req, 0, sizeof g_conn_req);\n"
+        "  C.bmiss_at = 0; C.bmiss_probes = 0; C.ap_rx_frames = 0;\n"
+        "  struct bss *best = 0;\n"
+        "  lock();\n"
+        "  for (int i = 0; i < g_nbss; i++) { struct bss *b = &g_bss[i]; if (b->ssid_len != req.ssid_len || memcmp(b->ssid, req.ssid, b->ssid_len)) continue;\n"
+        "    if (req.has_bssid && memcmp(b->bssid, req.bssid, 6)) continue; if (!best || b->signal > best->signal) best = b; }\n"
+        "  if (best) C.ap = *best;\n"
+        "  unlock();\n"
+        "  memcpy(C.ssid, req.ssid, 32); C.ssid_len = req.ssid_len; C.result = 0;\n"
+        "  if (!best) { memset(&req, 0, sizeof req); lx_log(4, \"wifi: network not in the scan list\"); connect_done(NW_RES_NOT_FOUND); return; }\n"
+        "  const u8 *rsn = find_rsn(C.ap.ie, C.ap.ie_len); C.secure = req.has_pass;\n"
+        "  if (C.secure) {\n"
+        "    if (rsn_check(rsn)) { memset(&req, 0, sizeof req); lx_log(4, \"wifi: network security not supported\"); connect_done(NW_RES_UNSUPPORTED); return; }\n"
+        "    if (req.pass_len == 64) { for (int i = 0; i < 32; i++) { unsigned v; const char *s = req.pass + 2 * i; int hi = (s[0] <= '9' ? s[0] - '0' : (s[0] | 32) - 'a' + 10), lo = (s[1] <= '9' ? s[1] - '0' : (s[1] | 32) - 'a' + 10); v = hi << 4 | lo; C.pmk[i] = v; } }\n"
+        "    else nw_pbkdf2_sha1(req.pass, req.pass_len, C.ssid, C.ssid_len, 4096, C.pmk, 32);\n"
+        "  } else if (rsn) { memset(&req, 0, sizeof req); lx_log(4, \"wifi: network needs a passphrase\"); connect_done(NW_RES_BAD_KEY); return; }\n"
+        "  memset(&req, 0, sizeof req);",
+    ),
+    (
+        "static void send_queued(void) {\n"
+        "  for (;;) {\n"
+        "    lock(); struct txq_item *it = g_txq_head; if (it) { g_txq_head = it->next; if (!g_txq_head) g_txq_tail = 0; g_txq_n--; } unlock();\n"
+        "    if (!it) return;\n"
+        "    if (C.state == NW_STA_UP && it->len >= 14) tx_eth(it->data, it->len);\n"
+        "    lx_free(it); } }\n"
+        "int nw_sta_tx_pending(void) { return g_txq_n != 0; }\n"
+        "int nw_wifi_tx(const uint8_t *eth, size_t len) {\n"
+        "  if (len < 14 || len > 2000) return -1; if (g_txq_n >= 128) return -2;\n"
+        "  struct txq_item *it = lx_plat->alloc(sizeof *it + len); if (!it) return -3; it->len = len; it->next = 0; memcpy(it->data, eth, len);\n"
+        "  lock(); if (g_txq_tail) g_txq_tail->next = it; else g_txq_head = it; g_txq_tail = it; g_txq_n++; unlock(); return 0; }",
+        "/* Wave-17: O(1) whole-batch TX dequeue (1 spinlock/burst), 256-entry queue & pure-TX active counter. */\n"
+        "static void send_queued(void) {\n"
+        "  struct txq_item *batch;\n"
+        "  lock(); batch = g_txq_head; g_txq_head = g_txq_tail = 0; g_txq_n = 0; unlock();\n"
+        "  while (batch) {\n"
+        "    struct txq_item *it = batch; batch = it->next;\n"
+        "    if (C.state == NW_STA_UP && it->len >= 14) { tx_eth(it->data, it->len); __atomic_fetch_add(&g_tx_submitted, 1u, __ATOMIC_RELAXED); }\n"
+        "    lx_free(it); } }\n"
+        "unsigned nw_sta_tx_submitted(void) { return __atomic_load_n(&g_tx_submitted, __ATOMIC_RELAXED); }\n"
+        "int nw_sta_tx_pending(void) { return __atomic_load_n(&g_txq_n, __ATOMIC_RELAXED) != 0; }\n"
+        "int nw_wifi_tx(const uint8_t *eth, size_t len) {\n"
+        "  if (len < 14 || len > 2000) return -1;\n"
+        "  if (__atomic_load_n(&g_txq_n, __ATOMIC_RELAXED) >= 256u) return -2;\n"
+        "  struct txq_item *it = lx_plat->alloc(sizeof *it + len); if (!it) return -3; it->len = (u16)len; it->next = 0; memcpy(it->data, eth, len);\n"
+        "  lock();\n"
+        "  if (g_txq_n >= 256u) { unlock(); lx_free(it); return -2; }\n"
+        "  if (g_txq_tail) g_txq_tail->next = it; else g_txq_head = it;\n"
+        "  g_txq_tail = it; g_txq_n++; unlock(); return 0; }",
+    ),
+    (
+        "void nw_sta_run(void) {\n"
+        "  int kind; lock(); kind = g_req.kind; g_req.kind = REQ_NONE; unlock();\n"
+        "  if (g_vif) {\n"
+        "    if (kind == REQ_SCAN) do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0);\n"
+        "    else if (kind == REQ_CONNECT && g_scan_running) {   /* the radio leaves the channel while it scans: the join waits for the scan's end */\n"
+        "      if (!g_connect_waits) { g_connect_waits = 1; lx_log(6, \"wifi: join waits for the running scan, which is cancelled\"); g_ops->cancel_hw_scan(g_hw, g_vif); } }\n"
+        "    else if (kind == REQ_CONNECT) start_connect();\n"
+        "    if (g_connect_waits && !g_scan_running) { g_connect_waits = 0; start_connect(); }\n"
+        "    else if (kind == REQ_DISCONNECT && C.state >= NW_STA_AUTH) { teardown(0, 0); C.state = NW_STA_IDLE; }\n"
+        "    if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued(); } }",
+        "void nw_sta_run(void) {\n"
+        "  int kind, sdir = 0; u8 sssid[32]; u8 sslen = 0;\n"
+        "  lock();\n"
+        "  kind = g_req.kind; g_req.kind = REQ_NONE;\n"
+        "  if (kind == REQ_SCAN) { sdir = g_scan_directed; sslen = g_scan_ssid_len; if (sslen > 32) sslen = 32; if (sslen) memcpy(sssid, g_scan_ssid, sslen); }\n"
+        "  else if (kind == REQ_CONNECT) { g_conn_req = g_req; memset(&g_req.pass, 0, sizeof g_req.pass); }\n"
+        "  unlock();\n"
+        "  if (g_vif) {\n"
+        "    if (kind == REQ_DISCONNECT) {\n"
+        "      /* Wave-17: cancel any deferred connect & active scan so disconnect never triggers phantom rejoin. */\n"
+        "      g_connect_waits = 0; memset(&g_conn_req, 0, sizeof g_conn_req);\n"
+        "      if (g_scan_running && g_ops->cancel_hw_scan) g_ops->cancel_hw_scan(g_hw, g_vif);\n"
+        "      if (C.state >= NW_STA_AUTH) { teardown(0, 0); C.state = NW_STA_IDLE; }\n"
+        "    } else if (kind == REQ_SCAN) {\n"
+        "      do_scan(sdir ? sssid : 0, sdir ? sslen : 0);\n"
+        "    } else if (kind == REQ_CONNECT && g_scan_running) {\n"
+        "      if (!g_connect_waits) { g_connect_waits = 1; lx_log(6, \"wifi: join waits for the running scan, which is cancelled\"); g_ops->cancel_hw_scan(g_hw, g_vif); }\n"
+        "    } else if (kind == REQ_CONNECT) {\n"
+        "      g_connect_waits = 0; start_connect();\n"
+        "    }\n"
+        "    if (g_connect_waits && !g_scan_running) { g_connect_waits = 0; start_connect(); }\n"
+        "    if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued(); } }",
+    ),
+    (
+        "void nw_sta_link_lost(void) {\n"
+        "  if (C.state == NW_STA_UP) { if (!C.bmiss_at) { C.bmiss_at = lx_now_ms(); C.bmiss_frames = nw_wifi_stats.frames; lx_log(6, \"wifi: beacon miss reported, waiting 5 s for frames\"); } return; }\n"
+        "  if (C.state >= NW_STA_AUTH) teardown(1, 0); }\n"
+        "static void beacon_miss_check(u64 now) {\n"
+        "  if (!C.bmiss_at) return;\n"
+        "  if (nw_wifi_stats.frames - C.bmiss_frames >= 2) { lx_log(6, \"wifi: beacon miss, but %u frames arrived: staying\", nw_wifi_stats.frames - C.bmiss_frames); C.bmiss_at = 0; return; }\n"
+        "  if (now - C.bmiss_at >= 5000) { lx_log(4, \"wifi: beacon miss and nothing received for 5 s: link lost\"); C.bmiss_at = 0; teardown(1, 0); } }",
+        "/* Wave-17: Active unicast PROBE_REQ to C.ap.bssid + AP-scoped liveness check (0 neighbor-beacon zombies, 2.5s dead-link recovery). */\n"
+        "static void send_probe_req_ap(void) {\n"
+        "  if (!g_vif || !C.sta || C.state != NW_STA_UP) return;\n"
+        "  struct sk_buff *skb = new_frame(128); if (!skb) return;\n"
+        "  mgmt_header(skb, IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_PROBE_REQ);\n"
+        "  u8 sl = C.ssid_len > 32 ? 32 : C.ssid_len;\n"
+        "  u8 *e = skb_put(skb, 2 + sl); e[0] = WLAN_EID_SSID; e[1] = sl; if (sl) memcpy(e + 2, C.ssid, sl);\n"
+        "  int five = C.ap.freq >= 4900; const int *r = five ? rates_5g : rates_2g; int nr = five ? 8 : 12;\n"
+        "  int first = nr > 8 ? 8 : nr; e = skb_put(skb, 2 + first); e[0] = WLAN_EID_SUPP_RATES; e[1] = (u8)first;\n"
+        "  for (int i = 0; i < first; i++) e[2 + i] = (u8)r[i];\n"
+        "  if (nr > 8) { e = skb_put(skb, 2 + nr - 8); e[0] = WLAN_EID_EXT_SUPP_RATES; e[1] = (u8)(nr - 8); for (int i = 8; i < nr; i++) e[2 + i - 8] = (u8)r[i]; }\n"
+        "  tx_frame(skb); }\n"
+        "void nw_wifi_wake_probe(void) {\n"
+        "  /* Non-destructive on-channel pre-warm after >=15 s dark standby -> bright wake: wakes L1.2/STA-PS & refreshes RSSI. */\n"
+        "  if (C.state == NW_STA_UP && !C.bmiss_at && !g_scan_running) send_probe_req_ap(); }\n"
+        "void nw_sta_link_lost(void) {\n"
+        "  if (C.state == NW_STA_UP) {\n"
+        "    if (!C.bmiss_at) {\n"
+        "      C.bmiss_at = lx_now_ms(); C.bmiss_frames = C.ap_rx_frames; C.bmiss_probes = 1;\n"
+        "      send_probe_req_ap();\n"
+        "      lx_log(6, \"wifi: beacon miss reported, probing AP (2.5 s timeout)\");\n"
+        "    }\n"
+        "    return;\n"
+        "  }\n"
+        "  if (C.state >= NW_STA_AUTH) teardown(1, 0); }\n"
+        "static void beacon_miss_check(u64 now) {\n"
+        "  if (!C.bmiss_at) return;\n"
+        "  if (C.ap_rx_frames != C.bmiss_frames) {\n"
+        "    lx_log(6, \"wifi: beacon miss cleared (%u AP frames arrived): staying\", C.ap_rx_frames - C.bmiss_frames);\n"
+        "    C.bmiss_at = 0; C.bmiss_probes = 0; return;\n"
+        "  }\n"
+        "  if (C.bmiss_probes < 2 && now - C.bmiss_at >= 1000) { C.bmiss_probes = 2; send_probe_req_ap(); }\n"
+        "  if (now - C.bmiss_at >= 2500) { lx_log(4, \"wifi: beacon miss and 0 AP frames after 2 probes (2.5 s): link lost\"); C.bmiss_at = 0; C.bmiss_probes = 0; teardown(1, 0); } }",
+    ),
+    (
+        "  g_scan_running = 0; g_connect_waits = 0; memset(&C, 0, sizeof C); C.state = NW_STA_OFF;",
+        "  g_scan_running = 0; g_connect_waits = 0; memset(&g_conn_req, 0, sizeof g_conn_req); memset(&C, 0, sizeof C); C.state = NW_STA_OFF;\n"
+        "  { struct txq_item *stale; lock(); stale = g_txq_head; g_txq_head = g_txq_tail = 0; g_txq_n = 0; unlock();\n"
+        "    while (stale) { struct txq_item *nx = stale->next; lx_free(stale); stale = nx; } }",
     ),
 ])
 print("ATH12K_PATCHES_APPLIED_OK")

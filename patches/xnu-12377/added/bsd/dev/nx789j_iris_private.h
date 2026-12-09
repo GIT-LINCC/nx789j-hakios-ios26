@@ -306,15 +306,24 @@ typedef uintptr_t vm_offset_t;
 #define HFI_BIT_DEPTH_10                 ((10u << 16) | 10u)
 
 #define HFI_PRIMARIES_BT709              1u
+#define HFI_PRIMARIES_BT470_BG           5u     /* EBU 3213 */
+#define HFI_PRIMARIES_BT601_525          6u     /* SMPTE-C */
 #define HFI_PRIMARIES_BT2020             9u
+#define HFI_PRIMARIES_SMPTE_RP431_2      11u    /* DCI-P3 */
 #define HFI_PRIMARIES_SMPTE_EG431_1      12u    /* Display P3 D65 */
 
 #define HFI_TRANSFER_BT709               1u
+#define HFI_TRANSFER_BT601               6u
+#define HFI_TRANSFER_SMPTE_ST240M        7u
+#define HFI_TRANSFER_LINEAR              8u
 #define HFI_TRANSFER_SRGB_SYCC           13u
 #define HFI_TRANSFER_SMPTE_ST2084_PQ     16u
 #define HFI_TRANSFER_BT2100_2_HLG        18u
 
 #define HFI_MATRIX_COEFF_BT709           1u
+#define HFI_MATRIX_COEFF_BT470_BG        5u
+#define HFI_MATRIX_COEFF_BT601           6u
+#define HFI_MATRIX_COEFF_SMPTE_ST240     7u
 #define HFI_MATRIX_COEFF_BT2020_NCL      9u
 
 #define HFI_RC_VBR_CFR                   0u
@@ -691,6 +700,24 @@ iris_dec_should_prealloc_open(uint32_t codec_type, bool is_10bit, uint32_t hint_
 {
 	return codec_type == IRIS_CODEC_H264 || is_10bit || hint_fps != 0u;
 }
+
+static inline bool
+iris_h273_primaries_valid(uint32_t p)
+{
+	return p == 1u || (p >= 4u && p <= 12u) || p == 22u;
+}
+
+static inline bool
+iris_h273_transfer_valid(uint32_t t)
+{
+	return t == 1u || (t >= 4u && t <= 18u);
+}
+
+static inline bool
+iris_h273_matrix_valid(uint32_t m)
+{
+	return m == 0u || m == 1u || (m >= 4u && m <= 10u);
+}
 /* REDWOOD_IRIS_W22_PERF_CORE_END */
 
 struct iris_controller {
@@ -783,6 +810,7 @@ void iris_sleep_us(uint32_t us);
 void iris_cache_clean_inval(const void *addr, size_t len);
 bool iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, bool cached);
 bool iris_dma_free_unmap(struct iris_dma_buf *buf);
+static inline int iris_dma_get_owner_pid(void) { return g_iris.dma_owner_pid; }
 #if !defined(NX789J_IRIS_HOST_TEST) || defined(NX789J_IRIS_HOST_TEST_HW)
 void iris_dma_set_owner_pid(int pid);
 void iris_dma_batch_begin(void);

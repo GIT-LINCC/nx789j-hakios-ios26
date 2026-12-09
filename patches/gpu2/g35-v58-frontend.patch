@@ -1,0 +1,619 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -194,6 +194,211 @@
+  }
+ };
+ // ---- M34 pure-C++17 helpers (end) ----
++#include <map>
++
++// ---- M35 pure-C++17 helpers (start) ----
++static constexpr uint32_t kM35VisMaxShadowSlots = 1024u;
++static constexpr uint32_t kM35VisShadowBytes = kM35VisMaxShadowSlots * 8u;
++static constexpr uint32_t kM35VisMaxBatchEntries = 48u;
++static constexpr uint32_t kM35VisMaxBatchSrcWords = 256u;
++static constexpr uint32_t kM35VisFlagBooleanOnly = 1u;
++static constexpr uint32_t kM35VisFlagAccumulateDst = 2u;
++
++// Exact wire layout matching MSL `struct M35VisBatch` (1808 bytes <= 2048 B setBytes budget).
++struct M35VisAccumBatchWire {
++ uint32_t count;
++ uint32_t pad0;
++ uint32_t pad1;
++ uint32_t pad2;
++ uint32_t entries[kM35VisMaxBatchEntries][4]; // [dstWord, srcBegin, srcCount, flags]
++ uint32_t srcWords[kM35VisMaxBatchSrcWords];
++};
++static_assert(sizeof(M35VisAccumBatchWire) == 1808u, "M35VisAccumBatchWire size mismatch");
++
++struct M35VisBlitRun {
++ uint64_t shadowOffset;
++ uint64_t userOffset;
++ uint64_t length;
++};
++
++struct M35VisResolvePlan {
++ void *userHandle = nullptr;
++ void *shadowHandle = nullptr;
++ std::vector<M35VisBlitRun> blitRuns;
++ std::vector<M35VisAccumBatchWire> accumBatches;
++ bool empty() const { return blitRuns.empty() && accumBatches.empty(); }
++};
++
++enum class M35VisMapAction : uint8_t { Forward = 0, NoOp = 1, Refuse = 2 };
++
++struct M35VisMapResult {
++ M35VisMapAction action = M35VisMapAction::NoOp;
++ uint64_t mappedMode = 0ull;
++ uint64_t mappedShadowOffset = 0ull;
++ bool triggeredRevisit = false;
++ const char *refuseReason = nullptr;
++};
++
++struct M35VisSlotGroup {
++ std::vector<uint32_t> shadowSlots;
++ bool allBoolean = true;
++};
++
++// M35-1: Dense monotonic shadow-slot mapper for visibilityResultBuffer passes.
++// Guarantees metal2vulkan never sees a duplicate visibility offset within a single render pass,
++// while resolving single-visit slots via coalesced blits and revisited slots via 64-bit carry sum.
++struct M35VisibilityState {
++ std::mutex lock;
++ void *userHandle = nullptr;
++ void *shadowHandle = nullptr;
++ uint64_t userLength = 0ull;
++ uint32_t maxSlots = kM35VisMaxShadowSlots;
++ uint32_t nextSlot = 0u;
++ uint64_t activeMode = 0ull;
++ uint64_t activeUserOffset = 0ull;
++ bool finalized = false;
++ std::map<uint64_t, M35VisSlotGroup> byUserOffset;
++
++ M35VisibilityState(void *u, void *s, uint64_t uLen, uint32_t cap = kM35VisMaxShadowSlots)
++     : userHandle(u), shadowHandle(s), userLength(uLen), maxSlots(cap) {}
++
++ M35VisMapResult mapCall(uint64_t mode, uint64_t userOffset) {
++  std::lock_guard<std::mutex> g(lock);
++  if(finalized) return {M35VisMapAction::NoOp, 0ull, 0ull, false, nullptr};
++  if(mode == 0ull) {
++   activeMode = 0ull;
++   activeUserOffset = 0ull;
++   return {M35VisMapAction::Forward, 0ull, 0ull, false, nullptr};
++  }
++  if(mode != 1ull && mode != 2ull) {
++   return {M35VisMapAction::Refuse, 0ull, 0ull, false, "invalid visibility result mode"};
++  }
++  if((userOffset & 7ull) != 0ull || userOffset > userLength || (userLength - userOffset) < 8ull) {
++   return {M35VisMapAction::Refuse, 0ull, 0ull, false, "visibility result offset out of range or misaligned"};
++  }
++  if((userOffset >> 2) >= 0xFFFFFFFEull) {
++   return {M35VisMapAction::Refuse, 0ull, 0ull, false, "visibility result offset exceeds 32-bit word index"};
++  }
++  if(activeMode == mode && activeUserOffset == userOffset) {
++   return {M35VisMapAction::NoOp, mode, 0ull, false, nullptr};
++  }
++  if(nextSlot >= maxSlots) {
++   return {M35VisMapAction::Refuse, 0ull, 0ull, false, "visibility result shadow slot capacity exceeded"};
++  }
++  const uint32_t slot = nextSlot++;
++  auto &grp = byUserOffset[userOffset];
++  grp.shadowSlots.push_back(slot);
++  if(mode != 1ull) grp.allBoolean = false;
++  const bool revisited = grp.shadowSlots.size() >= 2u;
++  activeMode = mode;
++  activeUserOffset = userOffset;
++  return {M35VisMapAction::Forward, mode, static_cast<uint64_t>(slot) * 8ull, revisited, nullptr};
++ }
++
++ M35VisResolvePlan *finalize() {
++  std::lock_guard<std::mutex> g(lock);
++  if(finalized) return nullptr;
++  finalized = true;
++  if(byUserOffset.empty()) return nullptr;
++  auto *plan = new M35VisResolvePlan();
++  plan->userHandle = userHandle;
++  plan->shadowHandle = shadowHandle;
++
++  // 1. Single-visit offsets -> coalesced contiguous blit runs (preserves untouched sentinel slots).
++  for(const auto &kv : byUserOffset) {
++   const uint64_t userOff = kv.first;
++   const auto &grp = kv.second;
++   if(grp.shadowSlots.size() != 1u) continue;
++   const uint64_t shOff = static_cast<uint64_t>(grp.shadowSlots[0]) * 8ull;
++   if(!plan->blitRuns.empty()) {
++    auto &last = plan->blitRuns.back();
++    if(last.userOffset + last.length == userOff && last.shadowOffset + last.length == shOff) {
++     last.length += 8ull;
++     continue;
++    }
++   }
++   plan->blitRuns.push_back({shOff, userOff, 8ull});
++  }
++
++  // 2. Revisited offsets (>= 2 visits) -> chunked compute batches (<= 48 entries, <= 256 srcWords).
++  M35VisAccumBatchWire cur{};
++  uint32_t curSrcUsed = 0u;
++  auto flushBatch = [&]() {
++   if(cur.count > 0u) {
++    plan->accumBatches.push_back(cur);
++    cur = M35VisAccumBatchWire{};
++    curSrcUsed = 0u;
++   }
++  };
++  for(const auto &kv : byUserOffset) {
++   const uint64_t userOff = kv.first;
++   const auto &grp = kv.second;
++   if(grp.shadowSlots.size() < 2u) continue;
++   const uint32_t dstWord = static_cast<uint32_t>(userOff >> 2);
++   const size_t total = grp.shadowSlots.size();
++   size_t pos = 0u;
++   bool isContinuation = false;
++   while(pos < total) {
++    const size_t remain = total - pos;
++    const uint32_t chunkLen = static_cast<uint32_t>(
++        remain > kM35VisMaxBatchSrcWords ? kM35VisMaxBatchSrcWords : remain);
++    if(isContinuation || cur.count >= kM35VisMaxBatchEntries ||
++       curSrcUsed + chunkLen > kM35VisMaxBatchSrcWords) {
++     flushBatch();
++    }
++    const uint32_t eIdx = cur.count++;
++    const uint32_t flags = (grp.allBoolean ? kM35VisFlagBooleanOnly : 0u) |
++                           (isContinuation ? kM35VisFlagAccumulateDst : 0u);
++    cur.entries[eIdx][0] = dstWord;
++    cur.entries[eIdx][1] = curSrcUsed;
++    cur.entries[eIdx][2] = chunkLen;
++    cur.entries[eIdx][3] = flags;
++    for(uint32_t i = 0u; i < chunkLen; ++i) {
++     cur.srcWords[curSrcUsed++] = grp.shadowSlots[pos + i] * 2u;
++    }
++    pos += chunkLen;
++    isContinuation = true;
++   }
++  }
++  flushBatch();
++  return plan;
++ }
++};
++
++// M35-2: Supply built-in full-screen quad vertex shader ONLY when vertexFunction is nil,
++// a fragmentFunction is present, no vertex attributes are declared, and NATIVE_METAL_STRICT!=1.
++static inline bool m35ShouldUseFallbackQuadVertex(
++    bool hasVertex, bool hasFragment, bool hasVertexAttributes, bool strictMode) {
++ return !hasVertex && hasFragment && !hasVertexAttributes && !strictMode;
++}
++
++// M35-3: Identify MPSImage.framework 4-tap software FP32 bilinear scale kernels that pass
++// integer floor(pos) pixel coordinates through a shared Linear+ClampToZero runtime sampler.
++static inline bool m35NeedsNearestPixelSampler(const char *funcName) {
++ if(!funcName || !funcName[0]) return false;
++ return strcmp(funcName, "bilinear_scale_r_fp32") == 0 ||
++        strcmp(funcName, "bilinear_scale_rg_fp32") == 0 ||
++        strcmp(funcName, "bilinear_scale_rgba_fp32") == 0;
++}
++
++// M35-3: Convert an unnormalized (pixel-coordinate) Linear/Anisotropic sampler descriptor into
++// Nearest + NotMipmapped + maxAnisotropy=1 so metal2vulkan selects NearestPixelSampler
++// ((floor(x)+0.5)/N) exact texel-center fetches without altering address/border/LOD clamps.
++static inline bool m35MakeNearestPixelSamplerDesc(
++    uint64_t normalized, uint64_t *minFilter, uint64_t *magFilter,
++    uint64_t *mipFilter, uint64_t *maxAnisotropy) {
++ if(!minFilter || !magFilter || !mipFilter || !maxAnisotropy) return false;
++ if(normalized != 0ull) return false;
++ const bool changed = (*minFilter != 0ull) || (*magFilter != 0ull) ||
++                      (*mipFilter != 0ull) || (*maxAnisotropy > 1ull);
++ if(!changed) return false;
++ *minFilter = 0ull;
++ *magFilter = 0ull;
++ *mipFilter = 0ull;
++ *maxAnisotropy = 1ull;
++ return true;
++}
++// ---- M35 pure-C++17 helpers (end) ----
+ #include <thread>
+ 
+ extern "C" int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t timeout_us);
+@@ -2664,6 +2869,7 @@
+ }
+ @interface NBComputePipeline : NBObject
+ @property(nonatomic) NmbComputePipeline *handle;
++@property(nonatomic) BOOL m35NeedsNearestPixel;
+ @end
+ @implementation NBComputePipeline
+ - (BOOL)keepForCommand:(NmbCommandBuffer *)command {return nmb_command_buffer_keep(command,_handle,3);}
+@@ -2691,6 +2897,7 @@
+ @end
+ @implementation NBSampler {
+  NSMutableDictionary<NSString *,NBSampler *> *_clamped;
++ NBSampler *_nearestPixelVariant;
+ }
+ - (BOOL)keepForCommand:(NmbCommandBuffer *)command {return nmb_command_buffer_keep(command,_handle,2);}
+ - (void)dealloc {DetailSpan timing(12,(uintptr_t)_handle);nmb_sampler_release(_handle);}
+@@ -2711,7 +2918,128 @@
+   return sampler;
+  }
+ }
++- (NBSampler *)withNearestPixelFilter {
++ NmbSamplerDescriptor d=_descriptor;
++ if(!m35MakeNearestPixelSamplerDesc(d.normalized,&d.min_filter,&d.mag_filter,&d.mip_filter,&d.max_anisotropy))return self;
++ @synchronized(self) {
++  if(_nearestPixelVariant)return _nearestPixelVariant;
++  NmbSampler *handle=nmb_sampler_new(gDevice,&d);
++  if(!handle){NBLOG(@"native-metal: nearest pixel sampler refused: %@",lastError());return self;}
++  NBSampler *sampler=[NBSampler new];sampler.handle=handle;sampler.descriptor=d;
++  _nearestPixelVariant=sampler;
++  return sampler;
++ }
++}
+ @end
++// ---- M35-1 & M35-2 lazy shader / pipeline caches (caller-thread only, lock-free compile) ----
++static NBComputePipeline *m35VisAccumPipeline() {
++ static std::mutex lock;
++ static NmbDevice *cachedDev = nullptr;
++ static NBComputePipeline *cachedPipe = nil;
++ {
++  std::lock_guard<std::mutex> g(lock);
++  if(cachedDev == gDevice && cachedPipe) return cachedPipe;
++ }
++ id<MTLDevice> dev = (id<MTLDevice>)gDeviceObject;
++ if(!dev) return nil;
++ static NSString *const kSrc =
++     @"#include <metal_stdlib>\n"
++      "using namespace metal;\n"
++      "struct M35VisBatch {\n"
++      " uint count;\n"
++      " uint pad0;\n"
++      " uint pad1;\n"
++      " uint pad2;\n"
++      " uint4 entries[48];\n"
++      " uint srcWords[256];\n"
++      "};\n"
++      "kernel void m35_vis_accum(\n"
++      "    device const uint *shadow [[buffer(0)]],\n"
++      "    device uint *user [[buffer(1)]],\n"
++      "    constant M35VisBatch &batch [[buffer(2)]],\n"
++      "    uint gid [[thread_position_in_grid]]) {\n"
++      " if (gid >= batch.count) return;\n"
++      " uint4 e = batch.entries[gid];\n"
++      " uint lo = (e.w & 2u) ? user[e.x] : 0u;\n"
++      " uint hi = (e.w & 2u) ? user[e.x + 1u] : 0u;\n"
++      " uint anyNz = lo | hi;\n"
++      " for (uint i = 0u; i < e.z; ++i) {\n"
++      "  uint sw = batch.srcWords[e.y + i];\n"
++      "  uint sLo = shadow[sw];\n"
++      "  uint sHi = shadow[sw + 1u];\n"
++      "  anyNz |= (sLo | sHi);\n"
++      "  uint nLo = lo + sLo;\n"
++      "  uint carry = (nLo < lo) ? 1u : 0u;\n"
++      "  lo = nLo;\n"
++      "  hi = hi + sHi + carry;\n"
++      " }\n"
++      " if (e.w & 1u) {\n"
++      "  user[e.x] = (anyNz != 0u) ? 1u : 0u;\n"
++      "  user[e.x + 1u] = 0u;\n"
++      " } else {\n"
++      "  user[e.x] = lo;\n"
++      "  user[e.x + 1u] = hi;\n"
++      " }\n"
++      "}\n";
++ NSError *err = nil;
++ id<MTLLibrary> lib = [dev newLibraryWithSource:kSrc options:nil error:&err];
++ if(!lib) {
++  NBLOG(@"native-metal: M35 visibility accumulator compile failed: %@", err.localizedDescription);
++  return nil;
++ }
++ id<MTLFunction> fn = [lib newFunctionWithName:@"m35_vis_accum"];
++ if(!fn) return nil;
++ id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
++ if(![(id)pso isKindOfClass:[NBComputePipeline class]] || ![(NBComputePipeline *)pso handle]) {
++  NBLOG(@"native-metal: M35 visibility accumulator pipeline failed: %@", err.localizedDescription);
++  return nil;
++ }
++ std::lock_guard<std::mutex> g(lock);
++ if(cachedDev != gDevice || !cachedPipe) {
++  cachedDev = gDevice;
++  cachedPipe = (NBComputePipeline *)pso;
++ }
++ return cachedPipe;
++}
++
++static NBFunction *m35FallbackQuadVertexFunction() {
++ static std::mutex lock;
++ static NmbDevice *cachedDev = nullptr;
++ static NBFunction *cachedFn = nil;
++ {
++  std::lock_guard<std::mutex> g(lock);
++  if(cachedDev == gDevice && cachedFn) return cachedFn;
++ }
++ id<MTLDevice> dev = (id<MTLDevice>)gDeviceObject;
++ if(!dev) return nil;
++ static NSString *const kSrc =
++     @"#include <metal_stdlib>\n"
++      "using namespace metal;\n"
++      "struct M35QuadOut { float4 position [[position]]; };\n"
++      "vertex M35QuadOut m35_fallback_quad_vs(uint vid [[vertex_id]]) {\n"
++      " const float2 pos[4] = {\n"
++      "  float2(-1.0f, -1.0f), float2(1.0f, -1.0f),\n"
++      "  float2(-1.0f,  1.0f), float2(1.0f,  1.0f)\n"
++      " };\n"
++      " M35QuadOut o;\n"
++      " o.position = float4(pos[vid & 3u], 0.0f, 1.0f);\n"
++      " return o;\n"
++      "}\n";
++ NSError *err = nil;
++ id<MTLLibrary> lib = [dev newLibraryWithSource:kSrc options:nil error:&err];
++ if(!lib) {
++  NBLOG(@"native-metal: M35 fallback quad vertex compile failed: %@", err.localizedDescription);
++  return nil;
++ }
++ id<MTLFunction> fn = [lib newFunctionWithName:@"m35_fallback_quad_vs"];
++ if(![(id)fn isKindOfClass:[NBFunction class]] || ![(NBFunction *)fn handle]) return nil;
++ std::lock_guard<std::mutex> g(lock);
++ if(cachedDev != gDevice || !cachedFn) {
++  cachedDev = gDevice;
++  cachedFn = (NBFunction *)fn;
++ }
++ return cachedFn;
++}
+ @implementation NBArgumentEncoder
+ - (void)dealloc {nmb_argument_encoder_release(_handle);}
+ - (NSUInteger)encodedLength {return nmb_argument_encoder_encoded_length(_handle);}
+@@ -3028,6 +3356,7 @@
+  NmbEncoder *_handle;
+  std::vector<SingleSampleCopy> *_resolveCopies;
+  DrawStateNote *_drawNote;
++ M35VisibilityState *_visibilityState;
+ }
+ @property(nonatomic) NmbEncoder *handle;
+ @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
+@@ -3873,6 +4202,7 @@
+  if(e->_handle){nmb_encoder_discard(e->_handle);e->_handle=nullptr;}
+  if(e->_resolveCopies){delete e->_resolveCopies;e->_resolveCopies=nullptr;}
+  if(e->_drawNote){delete e->_drawNote;e->_drawNote=nullptr;}
++ if(e->_visibilityState){delete e->_visibilityState;e->_visibilityState=nullptr;}
+ }
+ @implementation NBEncoder
+ - (void)dealloc {nbEncoderCleanup(self);}
+@@ -3993,8 +4323,27 @@
+  if(_dumpRuns.count>1 || _dumpDraws>6)for(NSArray *run in _dumpRuns)
+   dumpLine(_commandBuffer,[NSString stringWithFormat:@"pass %u run: draws %@..%lu | %@ | depth %@",_commandBuffer.dumpPasses,run[2],
+                            (unsigned long)([run[2] unsignedIntegerValue]+[run[3] unsignedIntegerValue]-1),run[0],run[1]]);
++ M35VisResolvePlan *visPlan=nullptr;
++ NmbComputePipeline *visAccumHandle=nullptr;
++ if(__builtin_expect(_visibilityState!=nullptr,0)) {
++  visPlan=_visibilityState->finalize();
++  delete _visibilityState;
++  _visibilityState=nullptr;
++  if(visPlan && !visPlan->accumBatches.empty()) {
++   NBComputePipeline *accumPipe=m35VisAccumPipeline();
++   if(accumPipe && accumPipe.handle) {
++    [_commandBuffer own:accumPipe];
++    visAccumHandle=accumPipe.handle;
++   } else {
++    delete visPlan;
++    visPlan=nullptr;
++    [_commandBuffer refuse:@"visibility result accumulator pipeline unavailable"];
++   }
++  }
++ }
+  __unsafe_unretained NBEncoder *enc=self;
+- encodeLaterPinned(enc,[enc]{
++ encodeLaterPinned(enc,[enc,visPlan,visAccumHandle]{
++  std::unique_ptr<M35VisResolvePlan> visGuard(visPlan);
+   NmbEncoder *handle=enc->_handle;enc->_handle=nullptr;
+   if(!handle){[enc->_commandBuffer refuse:@"endEncoding twice"];return;}
+   if(__builtin_expect(!nmb_encoder_end(handle),0)){[enc check:false what:"endEncoding"];return;}
+@@ -4011,6 +4360,31 @@
+     encCheck(enc,nmb_encoder_end(blit),"single-sample resolve end");
+    }
+    delete enc->_resolveCopies;enc->_resolveCopies=nullptr;
++  }
++  if(__builtin_expect(visGuard && !visGuard->empty(),0)) {
++   NmbBuffer *userBuf=static_cast<NmbBuffer *>(visGuard->userHandle);
++   NmbBuffer *shadowBuf=static_cast<NmbBuffer *>(visGuard->shadowHandle);
++   if(!visGuard->blitRuns.empty()) {
++    NmbEncoder *blit=nmb_blit_encoder_new(enc->_commandBuffer.handle);
++    if(!blit){[enc check:false what:"visibility resolve blit"];return;}
++    for(const auto &r:visGuard->blitRuns)
++     encCheck(enc,nmb_blit_copy_buffer(blit,shadowBuf,r.shadowOffset,userBuf,r.userOffset,r.length),"visibility resolve copy");
++    encCheck(enc,nmb_encoder_end(blit),"visibility resolve blit end");
++   }
++   if(!visGuard->accumBatches.empty() && visAccumHandle) {
++    NmbEncoder *comp=nmb_compute_encoder_new(enc->_commandBuffer.handle);
++    if(!comp){[enc check:false what:"visibility resolve compute"];return;}
++    encCheck(enc,nmb_compute_set_pipeline(comp,visAccumHandle),"visibility accum pipeline");
++    encCheck(enc,nmb_encoder_set_buffer(comp,0,shadowBuf,0,0),"visibility accum shadow");
++    encCheck(enc,nmb_encoder_set_buffer(comp,0,userBuf,0,1),"visibility accum user");
++    for(const auto &batch:visGuard->accumBatches) {
++     encCheck(enc,nmb_encoder_set_bytes(comp,0,&batch,sizeof(batch),2),"visibility accum params");
++     const uint64_t groups[3]={(uint64_t)((batch.count+31u)/32u),1ull,1ull};
++     const uint64_t tpg[3]={32ull,1ull,1ull};
++     encCheck(enc,nmb_compute_dispatch(comp,groups,tpg,false),"visibility accum dispatch");
++    }
++    encCheck(enc,nmb_encoder_end(comp),"visibility resolve compute end");
++   }
+   }
+  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+ }
+@@ -4191,17 +4565,54 @@
+ 
+ @interface NBComputeEncoder : NBEncoder
+ @property(nonatomic) MTLDispatchType dispatch;
++@property(nonatomic,strong) NBSampler *m35Slot0Sampler;
++@property(nonatomic) BOOL m35NeedsNearestPixel;
++@property(nonatomic) BOOL m35Slot0UsingNearest;
+ @end
+ @implementation NBComputeEncoder
+ - (MTLDispatchType)dispatchType {return self.dispatch;}
++- (void)m35BindComputeSampler:(id<MTLSamplerState>)s index:(NSUInteger)i {
++ if(i!=0){[self sampler:s index:i stage:0];return;}
++ if(s && ![(id)s isKindOfClass:[NBSampler class]]){[self.commandBuffer refuse:@"foreign sampler"];return;}
++ NBSampler *orig=(NBSampler *)s;
++ _m35Slot0Sampler=orig;
++ if(_m35NeedsNearestPixel && orig) {
++  NBSampler *nearest=[orig withNearestPixelFilter];
++  _m35Slot0UsingNearest=(nearest!=orig)?YES:NO;
++  [self sampler:(id<MTLSamplerState>)nearest index:0 stage:0];
++ } else {
++  _m35Slot0UsingNearest=NO;
++  [self sampler:s index:0 stage:0];
++ }
++}
++- (void)m35BindComputeSampler:(id<MTLSamplerState>)s lodMin:(float)a max:(float)b index:(NSUInteger)i {
++ if(i!=0){[self sampler:s lodMin:a max:b index:i stage:0];return;}
++ if(s && ![(id)s isKindOfClass:[NBSampler class]]){[self.commandBuffer refuse:@"foreign sampler"];return;}
++ NBSampler *clamped=s?[(NBSampler *)s withLodMin:a max:b]:nil;
++ if(s && !clamped){[self.commandBuffer refuse:@"sampler with LOD clamps refused"];return;}
++ [self m35BindComputeSampler:(id<MTLSamplerState>)clamped index:0];
++}
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
+  [self.commandBuffer own:state];
++ NBComputePipeline *pipe=(NBComputePipeline *)state;
++ const BOOL wantNearest=pipe.m35NeedsNearestPixel;
++ _m35NeedsNearestPixel=wantNearest;
+  __unsafe_unretained NBEncoder *enc=self;
+- NmbComputePipeline *pHandle=[(NBComputePipeline *)state handle];
++ NmbComputePipeline *pHandle=pipe.handle;
+  encodeLaterPinned(enc,[enc,pHandle]{
+   encCheck(enc,nmb_compute_set_pipeline(enc->_handle,pHandle),"setComputePipelineState");
+  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
++ if(wantNearest && _m35Slot0Sampler && !_m35Slot0UsingNearest) {
++  NBSampler *nearest=[_m35Slot0Sampler withNearestPixelFilter];
++  if(nearest!=_m35Slot0Sampler) {
++   _m35Slot0UsingNearest=YES;
++   [self sampler:(id<MTLSamplerState>)nearest index:0 stage:0];
++  }
++ } else if(!wantNearest && _m35Slot0UsingNearest) {
++  _m35Slot0UsingNearest=NO;
++  [self sampler:(id<MTLSamplerState>)_m35Slot0Sampler index:0 stage:0];
++ }
+ }
+ - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
+ - (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:0];}
+@@ -4213,13 +4624,13 @@
+ - (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+  for(NSUInteger k=0;k<r.length;k++)[self texture:t[k] index:r.location+k stage:0];
+ }
+-- (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:0];}
+-- (void)setSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i {[self sampler:s lodMin:a max:b index:i stage:0];}
++- (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self m35BindComputeSampler:s index:i];}
++- (void)setSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i {[self m35BindComputeSampler:s lodMin:a max:b index:i];}
+ - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r {
+- for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] index:r.location+k stage:0];
++ for(NSUInteger k=0;k<r.length;k++)[self m35BindComputeSampler:s[k] index:r.location+k];
+ }
+ - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float [])a lodMaxClamps:(const float [])b withRange:(NSRange)r {
+- for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:0];
++ for(NSUInteger k=0;k<r.length;k++)[self m35BindComputeSampler:s[k] lodMin:a[k] max:b[k] index:r.location+k];
+ }
+ - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
+  __unsafe_unretained NBEncoder *enc=self;
+@@ -4543,9 +4954,20 @@
+ - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options {(void)options;}
+ - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options {(void)options;}
+ - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
++ uint64_t mappedMode=(uint64_t)mode, mappedOffset=(uint64_t)offset;
++ if(__builtin_expect(_visibilityState!=nullptr,0)) {
++  const M35VisMapResult res=_visibilityState->mapCall(mappedMode,mappedOffset);
++  if(res.action==M35VisMapAction::NoOp)return;
++  if(res.action==M35VisMapAction::Refuse) {
++   [self.commandBuffer refuse:[NSString stringWithFormat:@"setVisibilityResultMode: %s",res.refuseReason?:"invalid"]];
++   return;
++  }
++  mappedMode=res.mappedMode;
++  mappedOffset=res.mappedShadowOffset;
++ }
+  __unsafe_unretained NBEncoder *enc=self;
+- encodeLaterPinned(enc,[enc,mode,offset]{
+-  encCheck(enc,nmb_render_set_visibility_mode(enc->_handle,mode,offset),"setVisibilityResultMode");
++ encodeLaterPinned(enc,[enc,mappedMode,mappedOffset]{
++  encCheck(enc,nmb_render_set_visibility_mode(enc->_handle,mappedMode,mappedOffset),"setVisibilityResultMode");
+  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+ }
+ - (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
+@@ -6223,18 +6645,32 @@
+  }
+  pass.width=d.renderTargetWidth;pass.height=d.renderTargetHeight;pass.array_length=d.renderTargetArrayLength;pass.samples=singleSample() && d.defaultRasterSampleCount?1:d.defaultRasterSampleCount;
+  pass.tile_width=d.tileWidth;pass.tile_height=d.tileHeight;pass.imageblock_sample_length=d.imageblockSampleLength;pass.threadgroup_memory_length=d.threadgroupMemoryLength;
++ M35VisibilityState *visState=nullptr;
+  if(d.visibilityResultBuffer) {
+   if(![(id)d.visibilityResultBuffer isKindOfClass:[NBBuffer class]]){[self refuse:@"foreign visibility result buffer"];return nil;}
+   [self own:d.visibilityResultBuffer];
+-  pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
+- }
+- if(self.committed){[self refuse:@"renderCommandEncoder after commit"];return nil;}
++  NBBuffer *userVis=(NBBuffer *)d.visibilityResultBuffer;
++  const uint64_t userLen=(uint64_t)[userVis length];
++  id<MTLBuffer> shadowObj=(userLen>=8ull && gDeviceObject)
++      ? [(id<MTLDevice>)gDeviceObject newBufferWithLength:kM35VisShadowBytes options:MTLResourceStorageModePrivate]
++      : nil;
++  if(shadowObj && [(id)shadowObj isKindOfClass:[NBBuffer class]]) {
++   [self own:shadowObj];
++   NmbBuffer *shadowHandle=[(NBBuffer *)shadowObj handle];
++   pass.visibility=shadowHandle;
++   visState=new M35VisibilityState(userVis.handle,shadowHandle,userLen,kM35VisMaxShadowSlots);
++  } else {
++   pass.visibility=userVis.handle;
++  }
++ }
++ if(self.committed){delete visState;[self refuse:@"renderCommandEncoder after commit"];return nil;}
+  NmbCommandBuffer *handle=_handle;
+  const uint64_t mkT0=_cpuProf.active?cpuProfNowNs():0;
+  m47_pool::initOnce();
+  NBRenderEncoder *encoder=[NBRenderEncoder new];
+  encoder.commandBuffer=self;
+  if(!resolveCopies.empty())encoder->_resolveCopies=new std::vector<SingleSampleCopy>(std::move(resolveCopies));
++ if(visState)encoder->_visibilityState=visState;
+  if(!gEncodeThread || onEncodeQueue()) {
+   NmbEncoder *eh=nmb_render_encoder_new(handle,&pass);
+   if(!eh)[self refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
+@@ -6863,14 +7299,23 @@
+ struct NBRenderDescriptor : NmbRenderPipelineDescriptor {std::vector<NmbFunction *> linked[4];};
+ static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFunction *> &out);
+ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *p,NSError **error) {
+- if(!d.vertexFunction){if(error)*error=nbError(@"missing vertex function");return false;}
+- if(![(id)d.vertexFunction isKindOfClass:[NBFunction class]] || (d.fragmentFunction && ![(id)d.fragmentFunction isKindOfClass:[NBFunction class]])) {
++ id<MTLFunction> vertexFn=d.vertexFunction;
++ if(!vertexFn) {
++  bool hasVtxAttrs=false;
++  if(MTLVertexDescriptor *vd=d.vertexDescriptor) {
++   for(unsigned i=0;i<31;i++)if(vd.attributes[i].format!=MTLVertexFormatInvalid){hasVtxAttrs=true;break;}
++  }
++  if(m35ShouldUseFallbackQuadVertex(false,d.fragmentFunction!=nil,hasVtxAttrs,m34StrictRefusalEnabled()))
++   vertexFn=(id<MTLFunction>)m35FallbackQuadVertexFunction();
++  if(!vertexFn){if(error)*error=nbError(@"missing vertex function");return false;}
++ }
++ if(![(id)vertexFn isKindOfClass:[NBFunction class]] || (d.fragmentFunction && ![(id)d.fragmentFunction isKindOfClass:[NBFunction class]])) {
+   if(error)*error=nbError(@"foreign function");return false;
+  }
+- if(![(NBFunction *)d.vertexFunction handle] || (d.fragmentFunction && ![(NBFunction *)d.fragmentFunction handle])) {
++ if(![(NBFunction *)vertexFn handle] || (d.fragmentFunction && ![(NBFunction *)d.fragmentFunction handle])) {
+   if(error)*error=nbError(@"a Core Image kernel function is only stitched");return false;
+  }
+- p->vertex=[(NBFunction *)d.vertexFunction handle];p->fragment=d.fragmentFunction?[(NBFunction *)d.fragmentFunction handle]:nullptr;
++ p->vertex=[(NBFunction *)vertexFn handle];p->fragment=d.fragmentFunction?[(NBFunction *)d.fragmentFunction handle]:nullptr;
+  // Each stage's visible functions (MTLRenderPipelineDescriptor vertexLinkedFunctions/fragmentLinkedFunctions): RenderBox's fragment
+  // functions call custom_blend through them; without them the runtime refused the pipeline (MissingInput LinkedFunction) and the render
+  // server aborted in CA::OGL::MetalContext::create_pipeline_state.
+@@ -8992,7 +9437,9 @@
+   NmbComputePipelineDescriptor p={};p.function=built.handle;p.max_call_stack_depth=1;
+   *reflection=(MTLComputePipelineReflection *)computeReflection(&p);
+  }
+- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;return (id<MTLComputePipelineState>)state;
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;
++ {NSString *fn=built.sourceName?:built.name;state.m35NeedsNearestPixel=m35NeedsNearestPixelSampler(fn?fn.UTF8String:nullptr)?YES:NO;}
++ gPipelines++;if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
+                                                        reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error {
+@@ -9039,7 +9486,9 @@
+   return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
+  }
+  if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p);
+- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;
++ {NSString *fn=built.sourceName?:built.name;state.m35NeedsNearestPixel=m35NeedsNearestPixelSampler(fn?fn.UTF8String:nullptr)?YES:NO;}
++ gPipelines++;
+  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
+ }
+ // iPadOS 27's QuartzCore builds its backdrop compute pipelines (Liquid Glass luma, backdrop capture) with this short form: unanswered, the

@@ -226,19 +226,318 @@ fbStreamSingleUnscaledBgraRow(uint8_t * dstRow, const uint32_t * src, uint32_t d
 	}
 }
 
+/* ---- Pure v58-w34 integer YUV420 fixed-point coefficients & zero-sdiv row converters (FP_ARITH=0) ---- */
+struct fb_yuv_coeffs_w34 {
+	int32_t cRV;
+	int32_t cGU;
+	int32_t cGV;
+	int32_t cBU;
+	bool    fullRange;
+};
+
+static inline void
+fbYuvLoadCoeffs(bool fullRange, uint32_t matrix, struct fb_yuv_coeffs_w34 * out)
+{
+	out->fullRange = fullRange;
+	if (fullRange) {
+		if (matrix == 1u) {
+			out->cRV = 403; out->cGU = 48; out->cGV = 120; out->cBU = 475;
+		} else if (matrix == 9u || matrix == 10u) {
+			out->cRV = 378; out->cGU = 42; out->cGV = 146; out->cBU = 482;
+		} else {
+			out->cRV = 359; out->cGU = 88; out->cGV = 183; out->cBU = 454;
+		}
+	} else {
+		if (matrix == 1u) {
+			out->cRV = 459; out->cGU = 55; out->cGV = 136; out->cBU = 541;
+		} else if (matrix == 9u || matrix == 10u) {
+			out->cRV = 430; out->cGU = 48; out->cGV = 166; out->cBU = 548;
+		} else {
+			out->cRV = 409; out->cGU = 100; out->cGV = 208; out->cBU = 516;
+		}
+	}
+}
+
+static inline void
+fbYuvChromaOffsets(const struct fb_yuv_coeffs_w34 * c, uint8_t cb8, uint8_t cr8,
+    int32_t * outR, int32_t * outG, int32_t * outB)
+{
+	int32_t cb = (int32_t) cb8 - 128;
+	int32_t cr = (int32_t) cr8 - 128;
+
+	if (c->fullRange) {
+		*outR = (c->cRV * cr + 128) >> 8;
+		*outG = (c->cGU * cb + c->cGV * cr + 128) >> 8;
+		*outB = (c->cBU * cb + 128) >> 8;
+	} else {
+		*outR = c->cRV * cr + 128;
+		*outG = -(c->cGU * cb) - (c->cGV * cr) + 128;
+		*outB = c->cBU * cb + 128;
+	}
+}
+
+static inline uint32_t
+fbYuvPackFull(uint8_t y8, int32_t dR, int32_t dG, int32_t dB)
+{
+	int32_t y = (int32_t) y8;
+	int32_t r = fbClampU8(y + dR);
+	int32_t g = fbClampU8(y - dG);
+	int32_t b = fbClampU8(y + dB);
+	return (uint32_t) b | ((uint32_t) g << 8) | ((uint32_t) r << 16) | 0xff000000u;
+}
+
+static inline uint32_t
+fbYuvPackVideo(uint8_t y8, int32_t cR, int32_t cG, int32_t cB)
+{
+	int32_t yy = 298 * ((int32_t) y8 - 16);
+	int32_t r = fbClampU8((yy + cR) >> 8);
+	int32_t g = fbClampU8((yy + cG) >> 8);
+	int32_t b = fbClampU8((yy + cB) >> 8);
+	return (uint32_t) b | ((uint32_t) g << 8) | ((uint32_t) r << 16) | 0xff000000u;
+}
+
+static inline bool
+fbIsLayerUnscaledYuv8(const struct fb_comp_layer * L)
+{
+	if (!L->isYuv || L->yuv.wide) {
+		return false;
+	}
+	int64_t dw = (int64_t) L->px1 - L->px0;
+	int64_t dh = (int64_t) L->py1 - L->py0;
+	return dw == (int64_t) L->sw && dh == (int64_t) L->sh;
+}
+
+/* Convert clipped YUV420 span [cx0, cx1) of scanline y into dst[0..(cx1-cx0)-1] with zero per-pixel sdiv.
+ * Bit-exact parity with fbYuvToBgra + (sx + (x - px0) * sw / dw) across 420f/420v/x420/xf20 & BT.601/709/2020. */
+static void
+fbConvertYuvRowToBuf(uint32_t * dst, int32_t y, const struct fb_comp_layer * L)
+{
+	const struct fb_yuv420_plane_view * v = &L->yuv;
+	if (L->cx1 <= L->cx0 || v->yW == 0u || v->yH == 0u || v->uvW == 0u || v->uvH == 0u) {
+		return;
+	}
+	uint32_t n = (uint32_t) (L->cx1 - L->cx0);
+	struct fb_yuv_coeffs_w34 coeffs;
+
+	fbYuvLoadCoeffs(v->fullRange, v->matrix, &coeffs);
+
+	/* Fast path: 1:1 unscaled 8-bit 420f/420v with 2-pixel chroma-pair reuse (0 sdiv per row & per pixel). */
+	if (fbIsLayerUnscaledYuv8(L)) {
+		int64_t sy64 = (int64_t) L->sy + ((int64_t) y - L->py0);
+		int64_t sx64 = (int64_t) L->sx + ((int64_t) L->cx0 - L->px0);
+		if (sy64 >= 0 && (uint64_t) sy64 < v->yH && (((uint64_t) sy64) >> 1) < v->uvH &&
+		    sx64 >= 0 && (uint64_t) sx64 + n <= v->yW &&
+		    ((((uint64_t) sx64 + n - 1u) >> 1) < v->uvW)) {
+			uint32_t sx0 = (uint32_t) sx64;
+			const uint8_t * yPtr = v->yBase + (size_t) sy64 * v->yBPR + sx0;
+			const uint8_t * uvPtr = v->uvBase + (size_t) ((uint32_t) sy64 >> 1) * v->uvBPR;
+			uint32_t k = 0u;
+			int32_t oR, oG, oB;
+
+			if (coeffs.fullRange) {
+				if ((sx0 & 1u) != 0u) {
+					uint32_t uvIdx = (sx0 >> 1) * 2u;
+					fbYuvChromaOffsets(&coeffs, uvPtr[uvIdx], uvPtr[uvIdx + 1u], &oR, &oG, &oB);
+					dst[0] = fbYuvPackFull(yPtr[0], oR, oG, oB);
+					k = 1u;
+					sx0++;
+				}
+				const uint8_t * uvPair = uvPtr + (sx0 >> 1) * 2u;
+				for (; k + 1u < n; k += 2u, uvPair += 2) {
+					fbYuvChromaOffsets(&coeffs, uvPair[0], uvPair[1], &oR, &oG, &oB);
+					dst[k] = fbYuvPackFull(yPtr[k], oR, oG, oB);
+					dst[k + 1u] = fbYuvPackFull(yPtr[k + 1u], oR, oG, oB);
+				}
+				if (k < n) {
+					fbYuvChromaOffsets(&coeffs, uvPair[0], uvPair[1], &oR, &oG, &oB);
+					dst[k] = fbYuvPackFull(yPtr[k], oR, oG, oB);
+				}
+			} else {
+				if ((sx0 & 1u) != 0u) {
+					uint32_t uvIdx = (sx0 >> 1) * 2u;
+					fbYuvChromaOffsets(&coeffs, uvPtr[uvIdx], uvPtr[uvIdx + 1u], &oR, &oG, &oB);
+					dst[0] = fbYuvPackVideo(yPtr[0], oR, oG, oB);
+					k = 1u;
+					sx0++;
+				}
+				const uint8_t * uvPair = uvPtr + (sx0 >> 1) * 2u;
+				for (; k + 1u < n; k += 2u, uvPair += 2) {
+					fbYuvChromaOffsets(&coeffs, uvPair[0], uvPair[1], &oR, &oG, &oB);
+					dst[k] = fbYuvPackVideo(yPtr[k], oR, oG, oB);
+					dst[k + 1u] = fbYuvPackVideo(yPtr[k + 1u], oR, oG, oB);
+				}
+				if (k < n) {
+					fbYuvChromaOffsets(&coeffs, uvPair[0], uvPair[1], &oR, &oG, &oB);
+					dst[k] = fbYuvPackVideo(yPtr[k], oR, oG, oB);
+				}
+			}
+			return;
+		}
+	}
+
+	/* Exact Bresenham rational DDA path (0 sdiv per pixel, cached uvCol chroma, handles scaling & 10-bit x420/xf20). */
+	int64_t dw = (int64_t) L->px1 - L->px0;
+	int64_t dh = (int64_t) L->py1 - L->py0;
+	uint32_t syRow = (uint32_t) (L->sy + (int64_t) (y - L->py0) * L->sh / dh);
+	if (syRow >= v->yH) syRow = v->yH - 1u;
+	uint32_t uvRow = syRow >> 1;
+	if (uvRow >= v->uvH) uvRow = v->uvH - 1u;
+	const uint8_t * yPtr = v->yBase + (size_t) syRow * v->yBPR;
+	const uint8_t * uvPtr = v->uvBase + (size_t) uvRow * v->uvBPR;
+
+	int64_t num0 = (int64_t) (L->cx0 - L->px0) * (int64_t) L->sw;
+	int64_t sxCur = (int64_t) L->sx + num0 / dw;
+	int64_t err = num0 % dw;
+	int64_t stepQ = (int64_t) L->sw / dw;
+	int64_t stepR = (int64_t) L->sw % dw;
+	uint32_t lastUvCol = UINT32_MAX;
+	int32_t oR = 0, oG = 0, oB = 0;
+
+	if (v->wide) {
+		const uint16_t * y16 = (const uint16_t *) yPtr;
+		const uint16_t * uv16 = (const uint16_t *) uvPtr;
+		if (coeffs.fullRange) {
+			for (uint32_t k = 0u; k < n; k++) {
+				uint32_t sxCol = (sxCur >= (int64_t) v->yW) ? (v->yW - 1u) : (uint32_t) sxCur;
+				uint32_t uvCol = sxCol >> 1;
+				if (uvCol >= v->uvW) uvCol = v->uvW - 1u;
+				if (uvCol != lastUvCol) {
+					lastUvCol = uvCol;
+					fbYuvChromaOffsets(&coeffs, (uint8_t) (uv16[uvCol * 2u] >> 8),
+					    (uint8_t) (uv16[uvCol * 2u + 1u] >> 8), &oR, &oG, &oB);
+				}
+				dst[k] = fbYuvPackFull((uint8_t) (y16[sxCol] >> 8), oR, oG, oB);
+				sxCur += stepQ;
+				err += stepR;
+				if (err >= dw) {
+					err -= dw;
+					sxCur++;
+				}
+			}
+		} else {
+			for (uint32_t k = 0u; k < n; k++) {
+				uint32_t sxCol = (sxCur >= (int64_t) v->yW) ? (v->yW - 1u) : (uint32_t) sxCur;
+				uint32_t uvCol = sxCol >> 1;
+				if (uvCol >= v->uvW) uvCol = v->uvW - 1u;
+				if (uvCol != lastUvCol) {
+					lastUvCol = uvCol;
+					fbYuvChromaOffsets(&coeffs, (uint8_t) (uv16[uvCol * 2u] >> 8),
+					    (uint8_t) (uv16[uvCol * 2u + 1u] >> 8), &oR, &oG, &oB);
+				}
+				dst[k] = fbYuvPackVideo((uint8_t) (y16[sxCol] >> 8), oR, oG, oB);
+				sxCur += stepQ;
+				err += stepR;
+				if (err >= dw) {
+					err -= dw;
+					sxCur++;
+				}
+			}
+		}
+	} else if (coeffs.fullRange) {
+		for (uint32_t k = 0u; k < n; k++) {
+			uint32_t sxCol = (sxCur >= (int64_t) v->yW) ? (v->yW - 1u) : (uint32_t) sxCur;
+			uint32_t uvCol = sxCol >> 1;
+			if (uvCol >= v->uvW) uvCol = v->uvW - 1u;
+			if (uvCol != lastUvCol) {
+				lastUvCol = uvCol;
+				fbYuvChromaOffsets(&coeffs, uvPtr[uvCol * 2u], uvPtr[uvCol * 2u + 1u], &oR, &oG, &oB);
+			}
+			dst[k] = fbYuvPackFull(yPtr[sxCol], oR, oG, oB);
+			sxCur += stepQ;
+			err += stepR;
+			if (err >= dw) {
+				err -= dw;
+				sxCur++;
+			}
+		}
+	} else {
+		for (uint32_t k = 0u; k < n; k++) {
+			uint32_t sxCol = (sxCur >= (int64_t) v->yW) ? (v->yW - 1u) : (uint32_t) sxCur;
+			uint32_t uvCol = sxCol >> 1;
+			if (uvCol >= v->uvW) uvCol = v->uvW - 1u;
+			if (uvCol != lastUvCol) {
+				lastUvCol = uvCol;
+				fbYuvChromaOffsets(&coeffs, uvPtr[uvCol * 2u], uvPtr[uvCol * 2u + 1u], &oR, &oG, &oB);
+			}
+			dst[k] = fbYuvPackVideo(yPtr[sxCol], oR, oG, oB);
+			sxCur += stepQ;
+			err += stepR;
+			if (err >= dw) {
+				err -= dw;
+				sxCur++;
+			}
+		}
+	}
+}
+
+/* Stream one full-width 1:1 unscaled 8-bit 420f/420v row directly to panel memory with aligned 64-bit stores
+ * (zero rowBuf round-trip, zero black prefill, zero sdiv, zero DC ZVA). Returns false if caller should fall
+ * back to fbConvertYuvRowToBuf + fbStreamRowToPanel (e.g. scaled/10-bit/odd-sx/unaligned host buffer). */
+static inline bool
+fbStreamSingleUnscaledYuv8Row(uint8_t * dstRow, uint32_t dstW, int32_t y, const struct fb_comp_layer * L)
+{
+	const struct fb_yuv420_plane_view * v = &L->yuv;
+	if (dstW == 0u || !fbIsLayerUnscaledYuv8(L) || L->cx0 != 0 || L->cx1 != (int32_t) dstW ||
+	    (((uintptr_t) dstRow) & 7u) != 0u) {
+		return false;
+	}
+	int64_t sy64 = (int64_t) L->sy + ((int64_t) y - L->py0);
+	int64_t sx64 = (int64_t) L->sx - (int64_t) L->px0;
+	if (sy64 < 0 || (uint64_t) sy64 >= v->yH || (((uint64_t) sy64) >> 1) >= v->uvH ||
+	    sx64 < 0 || (sx64 & 1) != 0 || (uint64_t) sx64 + dstW > v->yW ||
+	    ((((uint64_t) sx64 + dstW - 1u) >> 1) >= v->uvW)) {
+		return false;
+	}
+	struct fb_yuv_coeffs_w34 coeffs;
+	fbYuvLoadCoeffs(v->fullRange, v->matrix, &coeffs);
+	const uint8_t * yPtr = v->yBase + (size_t) sy64 * v->yBPR + (uint32_t) sx64;
+	const uint8_t * uvPtr = v->uvBase + (size_t) ((uint32_t) sy64 >> 1) * v->uvBPR + ((uint32_t) sx64 >> 1) * 2u;
+	volatile uint64_t * out64 = (volatile uint64_t *) dstRow;
+	uint32_t pairs = dstW / 2u;
+	int32_t oR, oG, oB;
+
+	if (coeffs.fullRange) {
+		for (uint32_t i = 0u; i < pairs; i++) {
+			fbYuvChromaOffsets(&coeffs, uvPtr[i * 2u], uvPtr[i * 2u + 1u], &oR, &oG, &oB);
+			uint32_t p0 = fbYuvPackFull(yPtr[i * 2u], oR, oG, oB);
+			uint32_t p1 = fbYuvPackFull(yPtr[i * 2u + 1u], oR, oG, oB);
+			out64[i] = (uint64_t) p0 | ((uint64_t) p1 << 32);
+		}
+		if ((dstW & 1u) != 0u) {
+			fbYuvChromaOffsets(&coeffs, uvPtr[pairs * 2u], uvPtr[pairs * 2u + 1u], &oR, &oG, &oB);
+			((volatile uint32_t *) dstRow)[dstW - 1u] = fbYuvPackFull(yPtr[dstW - 1u], oR, oG, oB);
+		}
+	} else {
+		for (uint32_t i = 0u; i < pairs; i++) {
+			fbYuvChromaOffsets(&coeffs, uvPtr[i * 2u], uvPtr[i * 2u + 1u], &oR, &oG, &oB);
+			uint32_t p0 = fbYuvPackVideo(yPtr[i * 2u], oR, oG, oB);
+			uint32_t p1 = fbYuvPackVideo(yPtr[i * 2u + 1u], oR, oG, oB);
+			out64[i] = (uint64_t) p0 | ((uint64_t) p1 << 32);
+		}
+		if ((dstW & 1u) != 0u) {
+			fbYuvChromaOffsets(&coeffs, uvPtr[pairs * 2u], uvPtr[pairs * 2u + 1u], &oR, &oG, &oB);
+			((volatile uint32_t *) dstRow)[dstW - 1u] = fbYuvPackVideo(yPtr[dstW - 1u], oR, oG, oB);
+		}
+	}
+	return true;
+}
+/* ---- End pure v58-w34 integer YUV420 fixed-point row converters -------------------------------------- */
+
 /* Composite one full scanline y into cached rowBuf[0..dstW-1] from back-to-front layers[0..count-1]. */
 static void
 fbCompositeRow(uint32_t * rowBuf, uint32_t dstW, int32_t y,
     const struct fb_comp_layer * layers, unsigned count)
 {
-	/* Skip initial black pre-fill when the first active layer on this row is a full-width 1:1 BGRA layer. */
+	/* Skip initial black pre-fill when the first active layer on this row covers [0, dstW) opaquely. */
 	bool skipPrefill = false;
 	for (unsigned i = 0; i < count; i++) {
 		const struct fb_comp_layer * L = &layers[i];
 		if (!L->active || y < L->cy0 || y >= L->cy1) {
 			continue;
 		}
-		if (fbIsLayerUnscaledBgra(L) && L->cx0 == 0 && L->cx1 == (int32_t) dstW) {
+		if (L->isYuv && L->cx0 == 0 && L->cx1 == (int32_t) dstW) {
+			skipPrefill = true;
+		} else if (fbIsLayerUnscaledBgra(L) && L->cx0 == 0 && L->cx1 == (int32_t) dstW) {
 			int64_t sy64 = (int64_t) L->sy + ((int64_t) y - L->py0);
 			int64_t sx64 = (int64_t) L->sx + ((int64_t) L->cx0 - L->px0);
 			if (sy64 >= 0 && (uint64_t) sy64 < L->bgraH &&
@@ -262,36 +561,7 @@ fbCompositeRow(uint32_t * rowBuf, uint32_t dstW, int32_t y,
 		int64_t dw = (int64_t) L->px1 - L->px0;
 		int64_t dh = (int64_t) L->py1 - L->py0;
 		if (L->isYuv) {
-			const struct fb_yuv420_plane_view * v = &L->yuv;
-			uint32_t syRow = (uint32_t) (L->sy + (int64_t) (y - L->py0) * L->sh / dh);
-			if (syRow >= v->yH) syRow = v->yH - 1u;
-			uint32_t uvRow = syRow >> 1;
-			if (uvRow >= v->uvH) uvRow = v->uvH - 1u;
-			const uint8_t * yPtr = v->yBase + (size_t) syRow * v->yBPR;
-			const uint8_t * uvPtr = v->uvBase + (size_t) uvRow * v->uvBPR;
-			if (v->wide) {
-				const uint16_t * y16 = (const uint16_t *) yPtr;
-				const uint16_t * uv16 = (const uint16_t *) uvPtr;
-				for (int32_t x = L->cx0; x < L->cx1; x++) {
-					uint32_t sxCol = (uint32_t) (L->sx + (int64_t) (x - L->px0) * L->sw / dw);
-					if (sxCol >= v->yW) sxCol = v->yW - 1u;
-					uint32_t uvCol = sxCol >> 1;
-					if (uvCol >= v->uvW) uvCol = v->uvW - 1u;
-					uint8_t y8 = (uint8_t) (y16[sxCol] >> 8);
-					uint8_t cb8 = (uint8_t) (uv16[uvCol * 2u] >> 8);
-					uint8_t cr8 = (uint8_t) (uv16[uvCol * 2u + 1u] >> 8);
-					rowBuf[x] = fbYuvToBgra(y8, cb8, cr8, v->fullRange, v->matrix);
-				}
-			} else {
-				for (int32_t x = L->cx0; x < L->cx1; x++) {
-					uint32_t sxCol = (uint32_t) (L->sx + (int64_t) (x - L->px0) * L->sw / dw);
-					if (sxCol >= v->yW) sxCol = v->yW - 1u;
-					uint32_t uvCol = sxCol >> 1;
-					if (uvCol >= v->uvW) uvCol = v->uvW - 1u;
-					rowBuf[x] = fbYuvToBgra(yPtr[sxCol], uvPtr[uvCol * 2u], uvPtr[uvCol * 2u + 1u],
-					    v->fullRange, v->matrix);
-				}
-			}
+			fbConvertYuvRowToBuf(rowBuf + L->cx0, y, L);
 			hasPixel = true;
 		} else if (fbIsLayerUnscaledBgra(L)) {
 			/* 1:1 unscaled BGRA fast path: zero per-pixel 64-bit sdiv, bit-exact parity with generic path. */
@@ -330,28 +600,42 @@ fbCompositeRow(uint32_t * rowBuf, uint32_t dstW, int32_t y,
 				hasPixel = true;
 				continue;
 			}
-			/* Defensive fallback if layer struct was manually constructed with out-of-range coords. */
+			/* Defensive zero-sdiv DDA fallback if layer struct was manually constructed with out-of-range coords. */
 			uint32_t syRow = (uint32_t) (L->sy + (int64_t) (y - L->py0) * L->sh / dh);
 			if (syRow >= L->bgraH) syRow = L->bgraH - 1u;
 			const uint32_t * from = (const uint32_t *) (L->bgraBase + (size_t) syRow * L->bgraBPR);
+			int64_t num0 = (int64_t) (L->cx0 - L->px0) * (int64_t) L->sw;
+			int64_t sxCur = (int64_t) L->sx + num0 / dw;
+			int64_t err = num0 % dw;
+			int64_t stepQ = (int64_t) L->sw / dw;
+			int64_t stepR = (int64_t) L->sw % dw;
 			for (int32_t x = L->cx0; x < L->cx1; x++) {
-				uint32_t sxCol = (uint32_t) (L->sx + (int64_t) (x - L->px0) * L->sw / dw);
-				if (sxCol >= L->bgraW) sxCol = L->bgraW - 1u;
+				uint32_t sxCol = (sxCur >= (int64_t) L->bgraW) ? (L->bgraW - 1u) : (uint32_t) sxCur;
 				uint32_t sp = from[sxCol];
-				if (sp == 0u) {
-					continue;
+				if (sp != 0u) {
+					uint32_t sa = sp >> 24;
+					rowBuf[x] = (!hasPixel || sa == 255u) ? sp : fbBlendPremulSrcOver(rowBuf[x], sp);
 				}
-				uint32_t sa = sp >> 24;
-				rowBuf[x] = (!hasPixel || sa == 255u) ? sp : fbBlendPremulSrcOver(rowBuf[x], sp);
+				sxCur += stepQ;
+				err += stepR;
+				if (err >= dw) {
+					err -= dw;
+					sxCur++;
+				}
 			}
 			hasPixel = true;
 		} else {
+			/* Scaled BGRA / l10r: exact Bresenham rational DDA (0 per-pixel sdiv, bit-exact). */
 			uint32_t syRow = (uint32_t) (L->sy + (int64_t) (y - L->py0) * L->sh / dh);
 			if (syRow >= L->bgraH) syRow = L->bgraH - 1u;
 			const uint32_t * from = (const uint32_t *) (L->bgraBase + (size_t) syRow * L->bgraBPR);
+			int64_t num0 = (int64_t) (L->cx0 - L->px0) * (int64_t) L->sw;
+			int64_t sxCur = (int64_t) L->sx + num0 / dw;
+			int64_t err = num0 % dw;
+			int64_t stepQ = (int64_t) L->sw / dw;
+			int64_t stepR = (int64_t) L->sw % dw;
 			for (int32_t x = L->cx0; x < L->cx1; x++) {
-				uint32_t sxCol = (uint32_t) (L->sx + (int64_t) (x - L->px0) * L->sw / dw);
-				if (sxCol >= L->bgraW) sxCol = L->bgraW - 1u;
+				uint32_t sxCol = (sxCur >= (int64_t) L->bgraW) ? (L->bgraW - 1u) : (uint32_t) sxCur;
 				uint32_t sp = from[sxCol];
 				if (L->isL10r) {
 					uint32_t b = ((sp & 0x3ffu) * 255u + 511u) / 1023u;
@@ -360,11 +644,16 @@ fbCompositeRow(uint32_t * rowBuf, uint32_t dstW, int32_t y,
 					uint32_t a = ((sp >> 30) & 0x3u) * 85u;
 					sp = b | (g << 8) | (r << 16) | (a << 24);
 				}
-				if (sp == 0u) {
-					continue;
+				if (sp != 0u) {
+					uint32_t sa = sp >> 24;
+					rowBuf[x] = (!hasPixel || sa == 255u) ? sp : fbBlendPremulSrcOver(rowBuf[x], sp);
 				}
-				uint32_t sa = sp >> 24;
-				rowBuf[x] = (!hasPixel || sa == 255u) ? sp : fbBlendPremulSrcOver(rowBuf[x], sp);
+				sxCur += stepQ;
+				err += stepR;
+				if (err >= dw) {
+					err -= dw;
+					sxCur++;
+				}
 			}
 			hasPixel = true;
 		}
@@ -412,6 +701,15 @@ fbCompositeLayersRange(uint8_t * dstBase, uint32_t dstW, uint32_t y0, uint32_t y
 		}
 		if (activeOnRow == 1u) {
 			const struct fb_comp_layer * L = &layers[singleIdx];
+			if (L->isYuv && L->cx0 == 0 && L->cx1 == (int32_t) dstW) {
+				uint8_t * dstRow = dstBase + (size_t) y * dstRowBytes;
+				if (fbStreamSingleUnscaledYuv8Row(dstRow, dstW, yi, L)) {
+					continue;
+				}
+				fbConvertYuvRowToBuf(rowBuf, yi, L);
+				fbStreamRowToPanel(dstRow, rowBuf, dstW);
+				continue;
+			}
 			if (fbIsLayerUnscaledBgra(L) && L->cx0 == 0 && L->cx1 == (int32_t) dstW) {
 				int64_t sy64 = (int64_t) L->sy + ((int64_t) yi - L->py0);
 				int64_t sx64 = (int64_t) L->sx + ((int64_t) L->cx0 - L->px0);
@@ -425,6 +723,29 @@ fbCompositeLayersRange(uint8_t * dstBase, uint32_t dstW, uint32_t y0, uint32_t y
 		}
 		fbCompositeRow(rowBuf, dstW, yi, layers, count);
 		fbStreamRowToPanel(dstBase + (size_t) y * dstRowBytes, rowBuf, dstW);
+	}
+}
+
+/* Load-balanced 16-row interleaved tiling across stripeCount threads (eliminates 1-thread hotspot
+ * when a 16:9 video, PiP window, or map overlay occupies only one vertical band of the 2688 px panel). */
+#define FB_COMP_STRIPE_ROWS_W34 16u
+static inline void
+fbCompositeLayersStripe(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRowBytes,
+    uint32_t * rowBuf, const struct fb_comp_layer * layers, unsigned count,
+    uint32_t stripeIdx, uint32_t stripeCount)
+{
+	if (dstBase == NULL || rowBuf == NULL || dstW == 0u || dstH == 0u ||
+	    dstRowBytes < dstW * 4u || layers == NULL || count == 0u ||
+	    stripeCount == 0u || stripeIdx >= stripeCount) {
+		return;
+	}
+	uint32_t step = stripeCount * FB_COMP_STRIPE_ROWS_W34;
+	for (uint32_t y0 = stripeIdx * FB_COMP_STRIPE_ROWS_W34; y0 < dstH; y0 += step) {
+		uint32_t y1 = y0 + FB_COMP_STRIPE_ROWS_W34;
+		if (y1 > dstH) {
+			y1 = dstH;
+		}
+		fbCompositeLayersRange(dstBase, dstW, y0, y1, dstRowBytes, rowBuf, layers, count);
 	}
 }
 
@@ -526,6 +847,8 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 			layers |= 1u << layer;
 			activeCount++;
 			singleIdx = (int) layer;
+		} else {
+			bzero(&fFlushed[layer], sizeof(fFlushed[layer]));
 		}
 		for (unsigned i = 0; layer == 0 && sid != 0 && i < 8; i++) {
 			if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid) {
@@ -729,7 +1052,7 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 		fHelperGeneration++;
 		IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 		IOLockUnlock(fHelperLock);
-		compositeRows(&cjob, 0u, (uint32_t) ((uint64_t) fPanelHeight / fThreads), fCompRow);
+		compositeRows(&cjob, 0u, fThreads, fCompRow);
 		IOLockLock(fHelperLock);
 		while (fHelpersBusy != 0) {
 			IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);

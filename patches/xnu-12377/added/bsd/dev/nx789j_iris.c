@@ -62,8 +62,26 @@ iris_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, stru
 }
 
 static void
+iris_reap_dead_pool_entries_locked(void)
+{
+	if (g_iris.dma_pool_count == 0u) {
+		return;
+	}
+	for (uint32_t i = 0; i < IRIS_DMA_POOL_MAX; i++) {
+		if (g_iris.dma_pool[i].in_use &&
+		    g_iris.dma_pool[i].owner_pid > 0 &&
+		    !iris_pid_alive(g_iris.dma_pool[i].owner_pid)) {
+			int dead_pid = g_iris.dma_pool[i].owner_pid;
+			iris_dma_pool_purge_pid(dead_pid);
+		}
+	}
+}
+
+static void
 iris_reap_dead_sessions(void)
 {
+	int saved_owner = iris_dma_get_owner_pid();
+
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		struct iris_session *s = &g_iris.sessions[i];
 		if (!s->active) {
@@ -94,6 +112,8 @@ iris_reap_dead_sessions(void)
 			}
 		}
 	}
+	iris_reap_dead_pool_entries_locked();
+	iris_dma_set_owner_pid(saved_owner);
 }
 
 static uint32_t
@@ -237,6 +257,7 @@ iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, str
 	if (pid > 0) {
 		iris_dma_pool_purge_pid(pid);
 	}
+	iris_reap_dead_pool_entries_locked();
 	if (iris_active_session_count() == 0u) {
 		iris_dma_pool_purge_all();
 	}
@@ -311,6 +332,11 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid)
 		}
 		uint32_t clean_color_flags = params->color_full_range &
 		    (IRIS_COLOR_RANGE_FULL | IRIS_COLOR_SPACE_MASK | IRIS_COLOR_FLAG_10BIT_P010);
+		if ((params->color_full_range & IRIS_COLOR_FLAG_EXACT_CICP) != 0u) {
+			clean_color_flags |= params->color_full_range &
+			    (IRIS_COLOR_FLAG_EXACT_CICP | IRIS_COLOR_PRIMARIES_MASK |
+			     IRIS_COLOR_TRANSFER_MASK | IRIS_COLOR_MATRIX_MASK);
+		}
 		bool want_10bit = ((clean_color_flags & IRIS_COLOR_FLAG_10BIT_P010) != 0u) ||
 		    (slot->codec_type == IRIS_CODEC_HEVC && params->profile == IRIS_HEVC_PROFILE_MAIN10);
 		uint32_t bitrate = params->bitrate_bps;
@@ -450,6 +476,9 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 		struct iris_session *s = iris_find_session(req->session_id, pid);
 		err = (s != NULL && s->domain == IRIS_DOMAIN_ENCODER) ?
 		    iris_hfi_enc_set_runtime_params(s, req) : EINVAL;
+		if (err == 0 && (req->flags & IRIS_ENC_RT_FLAG_SET_FPS) != 0u) {
+			iris_sync_rpmh_activity();
+		}
 		break;
 	}
 	case IRIS_IOC_FLUSH_SESSION: {
@@ -469,6 +498,9 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 				memset(s, 0, sizeof(*s));
 			} else {
 				iris_say("ioctl close retained slot=%u error=%d\n", sid, err);
+			}
+			if (iris_active_session_count() > 0u || g_iris.dma_pool_count > 0u) {
+				iris_reap_dead_sessions();
 			}
 			iris_sync_rpmh_activity();
 		}

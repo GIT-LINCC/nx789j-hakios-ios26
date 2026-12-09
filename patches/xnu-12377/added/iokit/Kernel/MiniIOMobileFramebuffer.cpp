@@ -208,6 +208,23 @@ static TUNABLE(uint32_t, gThreads, "fb_threads", 4);
  * invalidate the GPU-completed next surface in parallel BEFORE waiting for the DPU latch.
  */
 static TUNABLE(uint32_t, gClearOnPresent, "fb_clear_on_present", 0);
+/*
+ * Boot-arg fb_hw_layers=1 (default when DPU scanout is active): advertise single-layer RGB-only
+ * capability (IOMFBNumLayers.MaxNumLayers=1, IOMFBRGBMultiPlaneSupportKey=false,
+ * IOMFBYUVSupportKey=false) to 23G90 QuartzCore so backboardd composites video/Live-Photo YUV
+ * overlays on Adreno 830 GPU straight into the 3-slot zero-copy swapchain at 120 Hz instead of
+ * detaching multi-layer swaps onto the CPU/boot_fb fallback path (fb_hw_layers=4 restores legacy
+ * multi-layer A/B).
+ */
+static TUNABLE(uint32_t, gFBHwLayers, "fb_hw_layers", 1);
+
+/* ---- Pure v58-w34 single-layer capability selector (host-testable, FP_ARITH=0) ----------------- */
+static inline bool
+fb_should_publish_single_layer_caps_w34(bool scanout_active, uint32_t hw_layers)
+{
+	return scanout_active && hw_layers <= 1u;
+}
+/* ---- End pure v58-w34 single-layer capability selector ----------------------------------------- */
 static TUNABLE(uint32_t, gScanOverlapInv, "fb_scan_overlap_inv", 1);
 /*
  * Boot-arg dadascan_zc_pipe=2 (default auto): offload zero-copy DPU wait_latch + previous-surface
@@ -669,7 +686,7 @@ public:
 	void showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set,
 	    bool report, uint32_t * layersOut, MiniIOSurface ** recordedOut);
 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
-	void compositeRows(const struct RowJob * job, uint32_t y0, uint32_t y1, uint32_t * compRow);
+	void compositeRows(const struct RowJob * job, uint32_t stripeIdx, uint32_t stripeCount, uint32_t * compRow);
 	static void helperMain(void * self, wait_result_t result);
 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
 	unsigned        fThreads;
@@ -915,6 +932,18 @@ IOMobileFramebuffer::publishModes(void)
 	setNumber(refresh, "displayRefreshStep", 0);
 	setNumber(refresh, "displayRefreshStepMachTime", 0);
 	setProperty("IOMFBDisplayRefresh", refresh);
+	if (fb_should_publish_single_layer_caps_w34(fScan, gFBHwLayers)) {
+		OSDictionary * numLayers = OSDictionary::withCapacity(1);
+
+		if (numLayers != NULL) {
+			setNumber(numLayers, "MaxNumLayers", 1);
+			setProperty("IOMFBNumLayers", numLayers);
+			numLayers->release();
+		}
+		setProperty("IOMFBRGBMultiPlaneSupportKey", kOSBooleanFalse);
+		setProperty("IOMFBYUVSupportKey", kOSBooleanFalse);
+		IOLog("MiniIOMobileFramebuffer: single-layer GPU-composite mode enabled (fb_hw_layers=%u)\n", gFBHwLayers);
+	}
 	OSSafeReleaseNULL(timings);
 	OSSafeReleaseNULL(colors);
 	OSSafeReleaseNULL(none);
@@ -1374,9 +1403,7 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		} else if (job->scanout_mode == 2u) {
 			scanoutCopyOnlySlice(job->pixels, job->scanout_dst, job->scanout_bytes, index + 1, fb->fThreads);
 		} else if (job->scanout_mode == 3u) {
-			uint32_t cy0 = (uint32_t) ((uint64_t) fb->fPanelHeight * (index + 1) / fb->fThreads);
-			uint32_t cy1 = (uint32_t) ((uint64_t) fb->fPanelHeight * (index + 2) / fb->fThreads);
-			fb->compositeRows(job, cy0, cy1, fb->fHelperCompRow[index]);
+			fb->compositeRows(job, index + 1u, fb->fThreads, fb->fHelperCompRow[index]);
 		} else if (job->scanout_dst != NULL) {
 			scanoutSlice(job->pixels, job->scanout_dst, job->scanout_bytes, index + 1, fb->fThreads);
 		} else {
@@ -2285,12 +2312,13 @@ IOMobileFramebuffer::scanout(MiniIOSurface * s, const int32_t * src, const int32
 #include "MiniFramebufferYuv.inc"
 
 void
-IOMobileFramebuffer::compositeRows(const RowJob * job, uint32_t y0, uint32_t y1, uint32_t * compRow)
+IOMobileFramebuffer::compositeRows(const RowJob * job, uint32_t stripeIdx, uint32_t stripeCount, uint32_t * compRow)
 {
 	if (job == NULL || job->comp_layers == NULL || job->comp_count == 0u || compRow == NULL) {
 		return;
 	}
-	fbCompositeLayersRange(fBase, fPanelWidth, y0, y1, fRowBytes, compRow, job->comp_layers, job->comp_count);
+	fbCompositeLayersStripe(fBase, fPanelWidth, fPanelHeight, fRowBytes, compRow,
+	    job->comp_layers, job->comp_count, stripeIdx, stripeCount);
 }
 
 /* ---- Pure adaptive stale-surface wait budget (host-testable, FP_ARITH=0) ----------------------- */
@@ -2520,22 +2548,31 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint3
 		}
 		scanned = (scanRes > 0);
 	}
-	if (fScan && !scanned) {
-		if (fb_log_cpu_copy_w29(fScanCopied++, gFBTrace)) {
-			IOLog("MiniIOMobileFramebuffer: swap %u is copied by the CPU (surfaces %u %u %u %u)\n", swapID,
-			    swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
-			    swapWord(swap, SWAP_SURFACE(3)));
-		}
-		drainScanRetire();
-		hakios_dada_scanout_panel();
-		releaseScanLiveSurface();
-	}
 	if (scanned) {
 		layers = 1u << (unsigned) singleScanIdx;
 		recorded = surfaces[singleScanIdx];
 		fGraphics = true;
 	} else {
+		if (fScan) {
+			if (fb_log_cpu_copy_w29(fScanCopied++, gFBTrace)) {
+				IOLog("MiniIOMobileFramebuffer: swap %u is copied by the CPU (surfaces %u %u %u %u)\n", swapID,
+				    swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
+				    swapWord(swap, SWAP_SURFACE(3)));
+			}
+			/*
+			 * v58-w34: drain any async latch, finish rendering showLayers() into fBase while
+			 * DPU still scans out the previous clean swapchain slot, barrier, and ONLY THEN
+			 * flip the DPU pipes to boot_fb and release fScanLiveSurface (zero stale-frame flash).
+			 */
+			drainScanRetire();
+			(void) hakios_dada_scanout_wait_latch(12000);
+		}
 		showLayers(swap, surfaces, set, report, &layers, &recorded);
+		if (fScan) {
+			__asm__ volatile ("dsb sy" ::: "memory");
+			hakios_dada_scanout_panel();
+			releaseScanLiveSurface();
+		}
 	}
 	if (!asyncLatch) {
 		markSwapLatched(swapID);

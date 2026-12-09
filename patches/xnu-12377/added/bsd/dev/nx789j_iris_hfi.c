@@ -554,9 +554,35 @@ iris_qc10c_size_wh(uint32_t coded_w, uint32_t coded_h)
 	return iris_align(ym + y + uvm + uv, 4096u);
 }
 
+/* ---- Pure v58-w34 COMV buffer count helper (host-testable, FP_ARITH=0) ----------------------- */
+static inline uint32_t
+iris_dec_comv_count(uint32_t w, uint32_t h)
+{
+	/*
+	 * SM8750 Iris VPU35 HFI_BUFFER_COMV & HFI_PROP_COMV_BUFFER_COUNT sizing:
+	 *   - <=2560x1600 (720p/720x1280/1080p/QHD): 16 slots (matches IRIS_RAW_POOL_MAX so
+	 *     high-ref streams like 720x1280 HEVC PSC min=11 never hit HFI_SESSION_ERROR 0x4000003).
+	 *   - 2.8K..3K (<3840x2160): 12 slots (<310 MiB total inside IRIS_IOVA_SESSION_STRIDE).
+	 *   - >=4K (>=3840x2160): 8 slots so 12x 4K 10-bit QC10C DPB (~192.5 MiB) + internal slab
+	 *     (~120 MiB) stays strictly inside IRIS_IOVA_SESSION_STRIDE (320 MiB).
+	 */
+	uint64_t pixels = (uint64_t)w * (uint64_t)h;
+	if (pixels >= 3840ULL * 2160ULL) {
+		return 8u;
+	}
+	if (pixels > 2560ULL * 1600ULL) {
+		return 12u;
+	}
+	return IRIS_RAW_POOL_MAX;
+}
+/* ---- End pure v58-w34 COMV buffer count helper ----------------------------------------------- */
+
 static void
 iris_dec_internal_sizes(const struct iris_session *s, uint32_t w, uint32_t h, uint32_t sizes[6])
 {
+	uint32_t comv_w = s->width != 0u ? s->width : w;
+	uint32_t comv_h = s->height != 0u ? s->height : h;
+	uint32_t comv_cnt = iris_dec_comv_count(comv_w, comv_h);
 	uint32_t mw = (w + 15u) / 16u, mh = (h + 15u) / 16u;
 	uint32_t pixels = iris_align(w, 16u) * iris_align(h, 16u);
 	uint32_t yuv = (pixels < 1280u * 736u ? 1280u * 736u : pixels) * 3u / 2u;
@@ -573,7 +599,7 @@ iris_dec_internal_sizes(const struct iris_session *s, uint32_t w, uint32_t h, ui
 		uint32_t rows = (mh + 1u) / 2u;
 		uint32_t zero = iris_align(2u * iris_align(iris_align(mw * 4u, 16u) * rows, 64u), 512u);
 		uint32_t mv = iris_align(2u * iris_align(iris_align(mw * 128u, 16u) * rows, 64u), 512u);
-		comv = (zero + mv + 512u) * 8u + 512u;
+		comv = (zero + mv + 512u) * comv_cnt + 512u;
 		uint32_t slices = iris_align(h, 32u) / 16u * 48u;
 		if (slices > 1800u) slices = 1800u;
 		non_comv = iris_align(slices * 128u, 256u) + iris_align(slices * 512u, 256u) + 32u * 2048u;
@@ -583,7 +609,7 @@ iris_dec_internal_sizes(const struct iris_session *s, uint32_t w, uint32_t h, ui
 		    iris_align(384u * mw, 256u) + iris_align(128u * mw, 256u) + 2u * meta + qp;
 		persist = (256u + 32u) * 512u + 3328u * 66u + 32u * 4096u;
 	} else {
-		comv = iris_align(mw * mh * 256u, 512u) * 8u + 512u;
+		comv = iris_align(mw * mh * 256u, 512u) * comv_cnt + 512u;
 		uint32_t lcw = iris_align(w, 64u) / 16u, lch = iris_align(h, 64u) / 16u;
 		uint32_t slices = iris_align(lcw * lch * 32u, 256u);
 		if (slices > 3601u) slices = 3601u;
@@ -702,7 +728,7 @@ iris_dec_psc_geometry_ok(const struct iris_session *s, int *reason_out)
 }
 
 static int
-iris_dec_start_output(struct iris_session *s)
+iris_dec_start_output_inner(struct iris_session *s)
 {
 	/*
 	 * Match upstream Linux drivers/media/platform/qcom/iris: require geometry/depth/count
@@ -863,9 +889,11 @@ iris_dec_start_output(struct iris_session *s)
 	}
 	s->dec_out_head = 0;
 	s->dec_out_tail = 0;
-	iris_say("dec psc ok sid=%u codec=%u coded=%ux%u disp=%ux%u 10bit=%u min=%u y=%ux%u\n",
+	uint32_t ci = (s->psc_seen & (1u << PSC_COLOR)) != 0u ? s->psc_values[PSC_COLOR] : 0u;
+	iris_say("dec psc ok sid=%u codec=%u coded=%ux%u disp=%ux%u 10bit=%u min=%u y=%ux%u vui=%u/%u/%u/%u\n",
 	    s->wire_session_id, s->codec_type, coded_w, coded_h, s->width, s->height,
-	    s->is_10bit ? 1u : 0u, count, s->y_stride, s->y_scanlines);
+	    s->is_10bit ? 1u : 0u, count, s->y_stride, s->y_scanlines,
+	    (ci >> 16) & 0xffu, (ci >> 8) & 0xffu, ci & 0xffu, (ci >> 25) & 1u);
 	if ((iris_is_4k_p010(s->width, s->height, s->is_10bit) ||
 	     iris_dec_post_psc_needs_high_bw(s->width, s->height, s->is_10bit)) &&
 	    g_iris.target_mc0_bw_kbps < (uint32_t)IRIS_BCM_MC0_BW_HIGH_KBPS) {
@@ -899,6 +927,21 @@ iris_dec_start_output(struct iris_session *s)
 		g_iris.p010_sessions_opened++;
 	}
 	return 0;
+}
+
+/*
+ * Always execute decoder PSC DMA allocation/reconfiguration under the target session's
+ * own owner_pid (and restore caller's dma_owner_pid on exit) so draining shared MSGQ
+ * from another concurrent session/PID never causes cross-PID DMA pool aliasing.
+ */
+static int
+iris_dec_start_output(struct iris_session *s)
+{
+	int saved_owner = iris_dma_get_owner_pid();
+	iris_dma_set_owner_pid(s->owner_pid);
+	int err = iris_dec_start_output_inner(s);
+	iris_dma_set_owner_pid(saved_owner);
+	return err;
 }
 
 /* ---- Unified Message Dispatcher (Encoder + Decoder) ------------------------------------------ */
@@ -976,7 +1019,9 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 				}
 			}
 			s->enc_bs_done[hb->index] = ret_hb;
-			s->enc_bs_pic_type[hb->index] = pic_type;
+			uint32_t eff_pic_type = (pic_type != 0u) ? pic_type : s->last_picture_type;
+			s->last_picture_type = 0u;
+			s->enc_bs_pic_type[hb->index] = eff_pic_type;
 			s->enc_bs_state[hb->index] = data_corrupt ? IRIS_BUF_RETURNED_CORRUPT : IRIS_BUF_RETURNED;
 			if (data_corrupt) {
 				g_iris.corrupt_frame_count++;
@@ -1187,6 +1232,8 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 			s->error = iris_return_buffer(s, pkt, data_corrupt, msg_pic_type);
 		}
 		if (wait != NULL && hdr->session_id == wait->session_id && pkt->type == wait->type &&
+		    (wait->type == HFI_CMD_STOP || wait->packet_id == 0u || pkt->packet_id == 0u ||
+		     pkt->packet_id == wait->packet_id) &&
 		    (wait->type == HFI_CMD_CLOSE || wait->type == HFI_CMD_RESUME ||
 		     pkt->port == wait->port || pkt->port == HFI_PORT_NONE)) {
 			if ((pkt->flags & HFI_FW_FLAGS_SUCCESS) != 0 || pkt->type == HFI_CMD_STOP) {
@@ -1352,7 +1399,7 @@ iris_hfi_dec_session_open(struct iris_session *s)
 	    !pkt_add_u32(&b, HFI_PROP_BITSTREAM_RESOLUTION, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, (s->width << 16) | s->height) ||
 	    !pkt_add_u32(&b, HFI_PROP_DECODE_ORDER_OUTPUT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 1u) ||
 	    !pkt_add_u32(&b, HFI_PROP_STAGE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_NONE, 1u) ||
-	    !pkt_add_u32(&b, HFI_PROP_COMV_BUFFER_COUNT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 8u) ||
+	    !pkt_add_u32(&b, HFI_PROP_COMV_BUFFER_COUNT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, iris_dec_comv_count(s->width, s->height)) ||
 	    !iris_cmdq_write(&b)) return EIO;
 
 	const struct iris_dma_buf *qbufs[5] = { &s->intern_persist, &s->intern_bin, &s->intern_comv, &s->intern_non_comv, &s->intern_line };
@@ -1532,6 +1579,8 @@ static int
 iris_dec_collect_output(struct iris_session *s, struct iris_decode_frame *req, bool drain, bool poll)
 {
 	uint32_t loops = poll ? 4u : iris_4k_p010_timeout_loops(3000u, s->width, s->height, s->is_10bit);
+	bool had_raw = (s->started_ports & (1u << HFI_PORT_RAW)) != 0u;
+	bool psc_started_raw = false;
 	uint64_t t0 = iris_now_us();
 	for (uint32_t i = 0; i < loops; i++) {
 		bool drained_empty = false;
@@ -1541,6 +1590,12 @@ iris_dec_collect_output(struct iris_session *s, struct iris_decode_frame *req, b
 			}
 			int received = iris_receive(s, NULL);
 			if (received < 0) return -received;
+			if (!had_raw && (s->started_ports & (1u << HFI_PORT_RAW)) != 0u) {
+				/* Reset decode wait window after PSC allocates/starts RAW output port. */
+				had_raw = true;
+				psc_started_raw = true;
+				t0 = iris_now_us();
+			}
 			if (received == 0) {
 				drained_empty = true;
 				break;
@@ -1560,7 +1615,8 @@ iris_dec_collect_output(struct iris_session *s, struct iris_decode_frame *req, b
 		}
 		uint64_t now = iris_now_us();
 		uint64_t elapsed_us = (now >= t0) ? (now - t0) : 0ULL;
-		if (!drain && !poll && !s->input_queued && elapsed_us >= 6000ULL && drained_empty) {
+		uint64_t need_more_us = (psc_started_raw || s->next_input_idx <= 1u) ? 60000ULL : 20000ULL;
+		if (!drain && !poll && !s->input_queued && elapsed_us >= need_more_us && drained_empty) {
 			if (req != NULL) req->flags = IRIS_FRAME_NEED_MORE;
 			return 0;
 		}
@@ -1606,8 +1662,18 @@ iris_hfi_decode_frame(struct iris_session *s, struct iris_decode_frame *req)
 		if (s->bitstream.size < 512u || req->input_len > s->bitstream.size - 512u) {
 			uint32_t bs_iova = s->bitstream.iova ? s->bitstream.iova :
 			    (IRIS_IOVA_BITSTREAM_BASE + (s->session_id - 1u) * IRIS_IOVA_BITSTREAM_STRIDE);
-			if (!iris_dma_free_unmap(&s->bitstream)) return EIO;
-			if (!iris_dma_alloc_map(&s->bitstream, bs_iova, IRIS_MAX_BITSTREAM_BYTES, true)) return ENOMEM;
+			iris_dma_batch_begin();
+			if (!iris_dma_free_unmap(&s->bitstream)) {
+				(void)iris_dma_batch_end();
+				return EIO;
+			}
+			if (!iris_dma_alloc_map(&s->bitstream, bs_iova, IRIS_MAX_BITSTREAM_BYTES, true)) {
+				(void)iris_dma_batch_end();
+				return ENOMEM;
+			}
+			if (!iris_dma_batch_end()) {
+				return EIO;
+			}
 		}
 		int err = copyin((user_addr_t)req->input_user_addr, (void *)s->bitstream.kva, req->input_len);
 		if (err != 0) return err;

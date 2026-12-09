@@ -63,6 +63,13 @@ redwood_net_should_log_periodic_stats(bool verbose, uint64_t total, uint64_t sai
 	}
 	return dropped > dropped_said;
 }
+
+/* Wave-17: 2-byte Ethernet head alignment so IPv4/IPv6/TCP headers at +14 land on 4-byte boundary. */
+static inline size_t
+redwood_net_rx_align_pad(size_t maxlen, size_t length)
+{
+	return maxlen >= length + 2u ? 2u : 0u;
+}
 /* ---- End redwood_net console noise filter ---- */
 
 static LCK_GRP_DECLARE(net_lck_grp, "redwood-net");
@@ -161,19 +168,25 @@ net_output(ifnet_t ifp, mbuf_t packet)
 	size_t length = mbuf_pkthdr_len(packet);
 	bool sent = false;
 
-	if (length <= REDWOOD_NET_FRAME_MAX && net_link_up) {
+	if (length <= REDWOOD_NET_FRAME_MAX && __atomic_load_n(&net_link_up, __ATOMIC_ACQUIRE)) {
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
 		trace_packet(packet, length);
-		lck_mtx_lock(&net_tx_lock);
-		sent = net_link->transmit(packet, length);
-		lck_mtx_unlock(&net_tx_lock);
+		if (net_link->wireless) {
+			/* Wave-17: wireless link_transmit() is thread-safe & lock-free on single-mbuf TX;
+			 * bypass net_tx_lock so TX backpressure yields never head-of-line block TCP ACKs/DNS/EAPOL. */
+			sent = net_link->transmit(packet, length);
+		} else {
+			lck_mtx_lock(&net_tx_lock);
+			sent = net_link->transmit(packet, length);
+			lck_mtx_unlock(&net_tx_lock);
+		}
 	}
 	if (sent) {
-		net_count.sent++;
-		net_count.sent_bytes += length;
+		__atomic_fetch_add(&net_count.sent, 1ULL, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&net_count.sent_bytes, (uint64_t)length, __ATOMIC_RELAXED);
 		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
 	} else {
-		net_count.dropped_out++;
+		__atomic_fetch_add(&net_count.dropped_out, 1ULL, __ATOMIC_RELAXED);
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
 	}
 	mbuf_freem(packet);
@@ -191,12 +204,34 @@ net_build_rx_mbuf(const uint8_t *frame, size_t length)
 	trace_frame("in ", frame, length, length);
 	if (net_ifp == NULL || length < ETHER_HDR_LEN || length > REDWOOD_NET_FRAME_MAX ||
 	    mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
-		net_count.dropped_in++;
+		__atomic_fetch_add(&net_count.dropped_in, 1ULL, __ATOMIC_RELAXED);
 		return NULL;
 	}
+#if !defined(_STUB_KPI_MBUF_NET_H_)
+	/* Wave-17 contiguous single-cluster RX fast-path: direct memcpy + 2-byte IP alignment, 0 mbuf_copyback(). */
+	if (mbuf_next(packet) == NULL && mbuf_maxlen(packet) >= length) {
+		size_t pad = redwood_net_rx_align_pad(mbuf_maxlen(packet), length);
+
+		header = (char *)mbuf_datastart(packet) + pad;
+		memcpy(header, frame, length);
+		mbuf_pkthdr_setrcvif(packet, net_ifp);
+		mbuf_pkthdr_setheader(packet, header);
+		mbuf_pkthdr_setlen(packet, length - ETHER_HDR_LEN);
+		if (mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN) != 0) {
+			mbuf_freem(packet);
+			__atomic_fetch_add(&net_count.dropped_in, 1ULL, __ATOMIC_RELAXED);
+			return NULL;
+		}
+		mbuf_setnextpkt(packet, NULL);
+		bpf_tap_in(net_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
+		__atomic_fetch_add(&net_count.received, 1ULL, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&net_count.received_bytes, (uint64_t)length, __ATOMIC_RELAXED);
+		return packet;
+	}
+#endif
 	if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) {
 		mbuf_freem(packet);
-		net_count.dropped_in++;
+		__atomic_fetch_add(&net_count.dropped_in, 1ULL, __ATOMIC_RELAXED);
 		return NULL;
 	}
 	/* as every Ethernet driver hands a frame up: the header noted and stepped over */
@@ -207,8 +242,8 @@ net_build_rx_mbuf(const uint8_t *frame, size_t length)
 	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
 	mbuf_setnextpkt(packet, NULL);
 	bpf_tap_in(net_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
-	net_count.received++;
-	net_count.received_bytes += length;
+	__atomic_fetch_add(&net_count.received, 1ULL, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&net_count.received_bytes, (uint64_t)length, __ATOMIC_RELAXED);
 	return packet;
 }
 
@@ -408,7 +443,7 @@ redwood_net_link_state(bool up)
 	if (!up) {
 		redwood_net_input_flush();
 	}
-	net_link_up = up;
+	__atomic_store_n(&net_link_up, up, __ATOMIC_RELEASE);
 	printf("net: the link (%s) is %s\n", net_link->name, up ? "up" : "down");
 	net_link_event(net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }

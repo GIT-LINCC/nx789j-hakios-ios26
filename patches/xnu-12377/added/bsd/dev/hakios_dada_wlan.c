@@ -696,7 +696,10 @@ wlan_format_wifi_stats(char *buf, size_t cap, const struct wlan_wifi_stats_snap 
 
 /* ---- the link behind en0 ---- */
 
-static uint8_t tx_frame[REDWOOD_NET_FRAME_MAX];
+/* Wave-17: 8-slot lock-free CAS linearizer for concurrent scattered multi-mbuf TX (0 mutexes, 0 stack bloat). */
+#define WLAN_TX_LIN_SLOTS 8u
+static uint8_t tx_lin_bufs[WLAN_TX_LIN_SLOTS][REDWOOD_NET_FRAME_MAX];
+static volatile uint32_t tx_lin_busy_mask;
 static uint64_t tx_frames, tx_dropped, rx_frames, dark_mcast_dropped, arp_ndp_rx_frames;
 static uint64_t tx_ring_full, tx_bp_retries, tx_bp_recovered, tx_oom, ctrl_fast_flushes;
 static uint64_t ctrl_tx_frames, ctrl_tx_dropped;
@@ -901,23 +904,73 @@ log_l2_diag(const char *dir, const uint8_t *eth, size_t len)
 	}
 }
 
+static int
+wlan_tx_lin_acquire(void)
+{
+	for (unsigned spins = 0u; ; spins++) {
+		uint32_t mask = __atomic_load_n(&tx_lin_busy_mask, __ATOMIC_ACQUIRE);
+		for (unsigned i = 0u; i < WLAN_TX_LIN_SLOTS; i++) {
+			uint32_t bit = 1u << i;
+			if ((mask & bit) == 0u) {
+				if (__atomic_compare_exchange_n(&tx_lin_busy_mask, &mask, mask | bit,
+				    true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					return (int)i;
+				}
+				break;
+			}
+		}
+		if (spins < 64u) {
+#if defined(__aarch64__) || defined(__arm64__)
+			__asm__ volatile("yield" ::: "memory");
+#endif
+		} else {
+			delay_for_interval(50u, NSEC_PER_USEC);
+		}
+	}
+}
+
+static inline void
+wlan_tx_lin_release(int slot)
+{
+	if (slot >= 0 && (unsigned)slot < WLAN_TX_LIN_SLOTS) {
+		__atomic_fetch_and(&tx_lin_busy_mask, ~(1u << (unsigned)slot), __ATOMIC_RELEASE);
+	}
+}
+
 static bool
 link_transmit(mbuf_t packet, size_t length)
 {
-	bool is_ctrl, weak_sig;
+	const uint8_t *frame_ptr = NULL;
+	int lin_slot = -1;
+	bool is_ctrl, is_dns, weak_sig;
 	bool did_ring_bp = false;
+	bool ok = false;
 	uint32_t bp_attempt = 0u, oom_attempt = 0u;
 
-	if (packet == NULL || length < 14 || length > sizeof(tx_frame) || nw_wifi_tx == NULL ||
-	    mbuf_copydata(packet, 0, length, tx_frame) != 0) {
+	if (packet == NULL || length < 14u || length > REDWOOD_NET_FRAME_MAX || nw_wifi_tx == NULL) {
 		__atomic_fetch_add(&tx_dropped, 1ULL, __ATOMIC_RELAXED);
 		return false;
 	}
-	is_ctrl = wlan_is_ctrl_l2_frame(tx_frame, length);
-	bool is_dns = !is_ctrl && wlan_is_dns_udp_frame(tx_frame, length);
+#if !defined(_STUB_KPI_MBUF_H_)
+	/* Wave-17 zero-copy contiguous single-mbuf TX fast-path (0 mbuf_copydata, 0 locks). */
+	if (mbuf_next(packet) == NULL && mbuf_len(packet) >= length) {
+		frame_ptr = (const uint8_t *)mbuf_data(packet);
+	}
+#endif
+	if (frame_ptr == NULL) {
+		lin_slot = wlan_tx_lin_acquire();
+		if (mbuf_copydata(packet, 0, length, tx_lin_bufs[lin_slot]) != 0) {
+			wlan_tx_lin_release(lin_slot);
+			__atomic_fetch_add(&tx_dropped, 1ULL, __ATOMIC_RELAXED);
+			return false;
+		}
+		frame_ptr = tx_lin_bufs[lin_slot];
+	}
+	is_ctrl = wlan_is_ctrl_l2_frame(frame_ptr, length);
+	is_dns = !is_ctrl && wlan_is_dns_udp_frame(frame_ptr, length);
 	weak_sig = wlan_rssi_is_weak_cached();
 	for (;;) {
-		int rc = nw_wifi_tx(tx_frame, length);
+		int rc = nw_wifi_tx(frame_ptr, length);
 
 		if (rc == 0) {
 			uint64_t now_tx = cont_ms();
@@ -935,13 +988,16 @@ link_transmit(mbuf_t packet, size_t length)
 			if (is_ctrl) {
 				__atomic_fetch_add(&ctrl_tx_frames, 1ULL, __ATOMIC_RELAXED);
 			}
-			log_l2_diag("tx", tx_frame, length);
-			return true;
+			if (__atomic_load_n(&pkt_log_left, __ATOMIC_RELAXED) != 0u) {
+				log_l2_diag("tx", frame_ptr, length);
+			}
+			ok = true;
+			break;
 		}
 		if (rc == -2) {
 			uint32_t wait_us = wlan_tx_backpressure_wait_us_ex(rc, is_ctrl, weak_sig, bp_attempt);
 
-			/* Queue is already full (>=128 frames that each woke driver); avoid spurious wakeups, yield briefly to drain. */
+			/* Queue is full (>=256 frames that each woke driver); avoid spurious wakeups, yield briefly to drain. */
 			__atomic_fetch_add(&tx_ring_full, 1ULL, __ATOMIC_RELAXED);
 			if (wait_us != 0u) {
 				__atomic_fetch_add(&tx_bp_retries, 1ULL, __ATOMIC_RELAXED);
@@ -965,8 +1021,11 @@ link_transmit(mbuf_t packet, size_t length)
 		if (is_ctrl) {
 			__atomic_fetch_add(&ctrl_tx_dropped, 1ULL, __ATOMIC_RELAXED);
 		}
-		return false;
+		ok = false;
+		break;
 	}
+	wlan_tx_lin_release(lin_slot);
+	return ok;
 }
 
 static struct redwood_net_link wlan_link = {
@@ -1095,31 +1154,42 @@ static void
 ev_rx(const uint8_t *eth, size_t len)
 {
 	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
-	bool dark;
+	bool dark, is_ctrl;
 
 	if (eth == NULL || len < 14) {
 		return;
 	}
+	/* Wave-17 single-pass L2 classification + batch-amortized timestamp: avoids 3x header re-parse & 64x cont_ms() per burst. */
 	dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
-	{
-		uint32_t clr = wlan_ctrl_tx_clear_mask_on_rx(dark, eth, len);
-
-		if ((clr & 1u) != 0u && __atomic_load_n(&last_ctrl_tx_ms, __ATOMIC_RELAXED) != 0ULL) {
+	is_ctrl = wlan_is_ctrl_l2_frame(eth, len);
+	if (dark) {
+		if (__atomic_load_n(&last_ctrl_tx_ms, __ATOMIC_RELAXED) != 0ULL) {
 			__atomic_store_n(&last_ctrl_tx_ms, 0ULL, __ATOMIC_RELEASE);
 		}
-		if ((clr & 2u) != 0u && __atomic_load_n(&last_dns_tx_ms, __ATOMIC_RELAXED) != 0ULL) {
+		if (__atomic_load_n(&last_dns_tx_ms, __ATOMIC_RELAXED) != 0ULL) {
 			__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
 		}
-	}
-	if (wlan_dark_should_drop_mcast(dark, eth, len)) {
-		__atomic_fetch_add(&dark_mcast_dropped, 1ULL, __ATOMIC_RELAXED);
-		return;
+		if ((eth[0] & 1u) != 0u && !is_ctrl) {
+			__atomic_fetch_add(&dark_mcast_dropped, 1ULL, __ATOMIC_RELAXED);
+			return;
+		}
+	} else if (is_ctrl) {
+		if (__atomic_load_n(&last_ctrl_tx_ms, __ATOMIC_RELAXED) != 0ULL) {
+			__atomic_store_n(&last_ctrl_tx_ms, 0ULL, __ATOMIC_RELEASE);
+		}
+	} else if (__atomic_load_n(&last_dns_tx_ms, __ATOMIC_RELAXED) != 0ULL &&
+	    wlan_is_dns_udp_frame(eth, len)) {
+		__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
 	}
 	__atomic_fetch_add(&rx_frames, 1ULL, __ATOMIC_RELAXED);
-	__atomic_store_n(&last_traffic_ms, cont_ms(), __ATOMIC_RELAXED);
-	log_l2_diag("rx", eth, len);
+	if (is_ctrl || __atomic_load_n(&rx_batch_pending, __ATOMIC_RELAXED) == 0u) {
+		__atomic_store_n(&last_traffic_ms, cont_ms(), __ATOMIC_RELAXED);
+	}
+	if (__atomic_load_n(&pkt_log_left, __ATOMIC_RELAXED) != 0u) {
+		log_l2_diag("rx", eth, len);
+	}
 	redwood_net_input_queue(eth, len);
-	if (wlan_is_ctrl_l2_frame(eth, len)) {
+	if (is_ctrl) {
 		/* Flush EAPOL/ARP/DHCPv4/ICMPv6-RA/NDP/DHCPv6 immediately so control plane never waits for batching */
 		__atomic_fetch_add(&ctrl_fast_flushes, 1ULL, __ATOMIC_RELAXED);
 		if (wlan_is_arp_ndp_dhcp_frame(eth, len)) {

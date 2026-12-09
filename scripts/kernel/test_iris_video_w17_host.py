@@ -1369,6 +1369,12 @@ static int iris_dec_sys_ioctl(int fd, unsigned long cmd, void *arg) {
 			errno = e;
 			return -1;
 		}
+		if ((req->flags & IRIS_FRAME_POLL) != 0u) {
+			req->flags = 0u;
+			req->out_tag = 0;
+			pthread_mutex_unlock(&g_drv_mtx);
+			return 0;
+		}
 		if ((req->flags & IRIS_FRAME_DRAIN) != 0u) {
 			if (g_hold_tag != 0u) {
 				req->flags = IRIS_FRAME_DECODED;

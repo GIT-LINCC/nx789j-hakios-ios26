@@ -306,6 +306,45 @@ XPC_SINK_WAVE30_IMMEDIATE_SERVICES = (
     "com.apple.awdd",
     "com.apple.spotlightknowledged",
 )
+# Wave 34: Verified ownerless/disabled-daemon MachServices from v58-wave31/32/33 live COM6 cold-boot
+# forensics (0 collisions across 1,536 active stage_root MachServices; cuts v58-wave33 failed_lookup
+# from 117 -> 65, -44.4% while leaving all active/dynamic/forbidden services 100% untouched).
+# Requires pandora_sink MAX_SERVICES=128 (13 base + 42 W30 + 28 W34 = 83 <= 128, 45 headroom).
+XPC_SINK_WAVE34_MAX_SERVICES = 128
+XPC_SINK_WAVE34_IMMEDIATE_SERVICES = (
+    # Tier 1: Repeated disabled-daemon / absent-daemon boot storms (w33: 35 hits)
+    "com.apple.Maps.MapsSync.store",
+    "com.apple.ScreenTimeAgent.persistence",
+    "com.apple.maps.destinationd.sources",
+    "com.apple.remindd",
+    "com.apple.trial.status",
+    "com.apple.geoanalyticsd",
+    "com.apple.diagnosticservicesd",
+    "com.apple.voicebanking.services",
+    "com.apple.proactive.ProactiveSuggestionClientModel.xpc",
+    "com.apple.Maps.mapspushd",
+    # Tier 2: Verified 1x recurring absent daemons across w31/w32/w33 (w33: 11 hits)
+    "com.apple.ScreenTimeAgent.communication",
+    "com.apple.oscard",
+    "com.apple.icloud.findmydeviced",
+    "com.apple.nanoappregistry.workspace",
+    "com.apple.gamed",
+    "com.apple.uiintelligencesupport.agent",
+    "com.apple.atc.xpc",
+    "com.apple.notifications.logging",
+    "com.apple.searchparty.managedperipheral",
+    "com.apple.SecureBackupDaemon.concurrent",
+    "com.apple.accessibility.heard",
+    "com.apple.osanalytics.osanalyticshelper",
+    "com.apple.watchpresenced",
+    # Tier 3: searchd broadcast receivers owned only by disabled/absent daemons (w33: 5 hits)
+    "com.apple.corespotlight.receiver.suggestions",
+    "com.apple.corespotlight.receiver.coreduet",
+    "com.apple.corespotlight.receiver.textunderstandingd",
+    "com.apple.corespotlight.receiver.images",
+    "com.apple.corespotlight.receiver.corespotlight",
+)
+XPC_SINK_ALL_IMMEDIATE_SERVICES = XPC_SINK_WAVE30_IMMEDIATE_SERVICES + XPC_SINK_WAVE34_IMMEDIATE_SERVICES
 # Hard fail-closed denylist: dynamic/active/push-wake/peer-owned services MUST NEVER enter xpc-sink.
 XPC_SINK_FORBIDDEN_EXACT = frozenset({
     "com.apple.accessibility.AXSpringBoardServer",
@@ -423,6 +462,20 @@ def patch_xpc_sink_noise_plist(
         "added_immediate_services": sorted(added_imm),
         "skipped_active_collisions": sorted(skipped_active),
     }
+
+
+def patch_xpc_sink_wave34_plist(
+    raw_bytes: bytes,
+    *,
+    active_mach_services: set[str] | frozenset[str] = frozenset(),
+) -> tuple[bytes, dict]:
+    """Apply full Wave 30 + Wave 34 xpc-sink expansion (13 -> 83 / 128 services, 0 active collisions)."""
+    return patch_xpc_sink_noise_plist(
+        raw_bytes,
+        active_mach_services=active_mach_services,
+        extra_immediate_services=XPC_SINK_ALL_IMMEDIATE_SERVICES,
+        max_services=XPC_SINK_WAVE34_MAX_SERVICES,
+    )
 
 
 JB_BOOT_FASTPATH_MARKER = "# WAVE30_JB_BOOT_STAMP_FASTPATH"
@@ -628,7 +681,7 @@ def build_remote_payload(
     add_args_json = json.dumps(list(add_boot_args or []))
     drop_args_json = json.dumps(list(drop_boot_args or []))
     retired_args_json = json.dumps(list(CMDLINE_RETIRED_DEFAULT_TOKENS))
-    xpc_sink_w30_json = json.dumps(list(XPC_SINK_WAVE30_IMMEDIATE_SERVICES))
+    xpc_sink_w30_json = json.dumps(list(XPC_SINK_ALL_IMMEDIATE_SERVICES))
     xpc_sink_forbid_exact_json = json.dumps(sorted(XPC_SINK_FORBIDDEN_EXACT))
     xpc_sink_forbid_sub_json = json.dumps(list(XPC_SINK_FORBIDDEN_SUBSTRINGS))
     xpc_sink_statuskit_json = json.dumps(sorted(XPC_SINK_STATUSKIT_HELD_ONLY))
@@ -2005,7 +2058,7 @@ python3 "$SYNC/scripts/pack/sysopt_rootfs_patch.py" \
   --launch-daemons-dir "$STAGE/LaunchDaemons" \
   --bt-mode on-demand > "$PACK/sysopt_rootfs_patch_report.json"
 
-# 3b-1. Wave-30 safe xpc-sink failed-lookup reduction (42 ownerless absent-daemon ImmediateReject services, <=64 cap)
+# 3b-1. Wave-30 + Wave-34 safe xpc-sink failed-lookup reduction (70 ownerless absent-daemon ImmediateReject services, <=128 cap)
 #       + /redwood/bin/jb-boot.sh persistent stamp fast-path (0 redundant /var/jb boot forks on steady-state reboot)
 PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" '{xpc_sink_w30_json}' '{xpc_sink_forbid_exact_json}' '{xpc_sink_forbid_sub_json}' '{xpc_sink_statuskit_json}' <<'PYXPC'
 import copy, json, os, plistlib, sys
@@ -2016,7 +2069,7 @@ w30_svcs = json.loads(sys.argv[2])
 forbid_exact = set(json.loads(sys.argv[3]))
 forbid_sub = tuple(json.loads(sys.argv[4]))
 sk_held_only = set(json.loads(sys.argv[5]))
-max_svcs = 64
+max_svcs = 128
 
 def is_forbid(svc: str) -> bool:
     if svc in forbid_exact:

@@ -387,8 +387,87 @@ iris_enc_color_space_from_names(const char *primaries, const char *transfer, con
 	if (primaries != NULL && strstr(primaries, "P3") != NULL) {
 		return IRIS_COLOR_SPACE_P3_D65;
 	}
+	if ((primaries != NULL && (strstr(primaries, "SMPTE_C") != NULL || strstr(primaries, "EBU_3213") != NULL)) ||
+	    (matrix != NULL && strstr(matrix, "601") != NULL &&
+	     (primaries == NULL || strstr(primaries, "709") == NULL))) {
+		return IRIS_COLOR_SPACE_BT601;
+	}
 	return IRIS_COLOR_SPACE_BT709;
 }
+
+/* REDWOOD_IRIS_W17_VUI_ENC_CORE_BEGIN */
+/*
+ * Exact ITU-T H.273 CICP resolver for CoreVideo/VideoToolbox colorimetry names (pure C11):
+ *   - Preserves Display P3 ('P3_D65' = 12) + BT.709/sRGB/BT.601 matrix combinations without
+ *     ever misclassifying 10-bit Display P3 as BT.2020 HLG.
+ *   - Produces canonical non-zero (primaries, transfer, matrix) matching HFI_PROP_SIGNAL_COLOR_INFO
+ *     and CoreMedia CMFormatDescription extensions so VUI and MP4/MOV colr atoms stay 100% aligned.
+ */
+static inline void
+iris_enc_resolve_cicp_from_names(const char *primaries, const char *transfer, const char *matrix,
+    bool is_10bit, uint32_t *out_cs, uint8_t *out_prim, uint8_t *out_xfer, uint8_t *out_mat)
+{
+	uint8_t p = 0u, t = 0u, m = 0u;
+
+	if (primaries != NULL) {
+		if (strstr(primaries, "2020") != NULL) p = 9u;
+		else if (strstr(primaries, "P3_D65") != NULL) p = 12u;
+		else if (strstr(primaries, "DCI_P3") != NULL) p = 11u;
+		else if (strstr(primaries, "P3") != NULL) p = 12u;
+		else if (strstr(primaries, "709") != NULL) p = 1u;
+		else if (strstr(primaries, "EBU_3213") != NULL) p = 5u;
+		else if (strstr(primaries, "SMPTE_C") != NULL) p = 6u;
+	}
+	if (transfer != NULL) {
+		if (strstr(transfer, "2084") != NULL || strstr(transfer, "PQ") != NULL) t = 16u;
+		else if (strstr(transfer, "HLG") != NULL || strstr(transfer, "2100") != NULL ||
+		    strstr(transfer, "STD_B67") != NULL || strstr(transfer, "B67") != NULL) t = 18u;
+		else if (strstr(transfer, "sRGB") != NULL || strstr(transfer, "SRGB") != NULL) t = 13u;
+		else if (strstr(transfer, "Linear") != NULL) t = 8u;
+		else if (strstr(transfer, "240M") != NULL) t = 7u;
+		else if (strstr(transfer, "2020") != NULL) t = 14u;
+		else if (strstr(transfer, "709") != NULL) t = 1u;
+	}
+	if (matrix != NULL) {
+		if (strstr(matrix, "2020") != NULL) m = 9u;
+		else if (strstr(matrix, "601") != NULL) m = 6u;
+		else if (strstr(matrix, "240M") != NULL) m = 7u;
+		else if (strstr(matrix, "709") != NULL) m = 1u;
+	}
+
+	uint32_t cs = iris_enc_color_space_from_names(primaries, transfer, matrix);
+	if (is_10bit && p == 0u && t == 0u && m == 0u) {
+		cs = IRIS_COLOR_SPACE_BT2020_HLG;
+	}
+
+	if (cs == IRIS_COLOR_SPACE_BT2020_PQ) {
+		if (p == 0u) p = 9u;
+		if (t == 0u) t = 16u;
+		if (m == 0u) m = 9u;
+	} else if (cs == IRIS_COLOR_SPACE_BT2020_HLG) {
+		if (p == 0u) p = 9u;
+		if (t == 0u) t = 18u;
+		if (m == 0u) m = 9u;
+	} else if (cs == IRIS_COLOR_SPACE_P3_D65) {
+		if (p == 0u) p = 12u;
+		if (t == 0u) t = 1u;
+		if (m == 0u) m = 1u;
+	} else if (cs == IRIS_COLOR_SPACE_BT601) {
+		if (p == 0u) p = 6u;
+		if (t == 0u) t = 1u;
+		if (m == 0u) m = 6u;
+	} else {
+		if (p == 0u) p = 1u;
+		if (t == 0u) t = 1u;
+		if (m == 0u) m = 1u;
+	}
+
+	if (out_cs != NULL) *out_cs = cs;
+	if (out_prim != NULL) *out_prim = p;
+	if (out_xfer != NULL) *out_xfer = t;
+	if (out_mat != NULL) *out_mat = m;
+}
+/* REDWOOD_IRIS_W17_VUI_ENC_CORE_END */
 
 /* REDWOOD_IRIS_W17_ENC_CORE_BEGIN */
 /*
@@ -699,11 +778,16 @@ struct iris_vt_encoder {
 	uint32_t         height;
 	uint32_t         fps;
 	uint32_t         bitrate_bps;
+	uint32_t         data_rate_limit_bps;
 	uint32_t         gop_frames;
 	double           gop_duration_sec;
 	uint32_t         rc_mode;
 	uint32_t         color_full_range;
-	uint32_t         color_space;       /* IRIS_COLOR_SPACE_* (BT709 / BT2020_HLG / BT2020_PQ / P3_D65) */
+	uint32_t         color_space;       /* IRIS_COLOR_SPACE_* (BT709 / BT2020_HLG / BT2020_PQ / P3_D65 / BT601) */
+	uint32_t         color_vui_packed;  /* Exact packed IRIS_COLOR_PACK_CICP sent to kernel HFI */
+	uint8_t          cicp_primaries;
+	uint8_t          cicp_transfer;
+	uint8_t          cicp_matrix;
 	bool             is_10bit;          /* true for 10-bit P010 ('x420'/'xf20') + HEVC Main10 */
 	bool             real_time;
 	bool             allow_reordering;
@@ -935,6 +1019,23 @@ iris_enc_close_hw_locked(struct iris_vt_encoder *enc)
 	enc->hw_opened = false;
 }
 
+static uint32_t
+iris_enc_effective_bitrate_locked(const struct iris_vt_encoder *enc, uint32_t fps)
+{
+	uint32_t br = enc->bitrate_bps;
+	if (br == 0u) {
+		br = (enc->data_rate_limit_bps != 0u) ? enc->data_rate_limit_bps :
+		    iris_enc_default_bitrate_ex(enc->width, enc->height, fps, enc->iris_codec, enc->is_10bit);
+	} else if (enc->data_rate_limit_bps != 0u && enc->data_rate_limit_bps < br) {
+		br = enc->data_rate_limit_bps;
+	}
+	if (br < 200000u) br = 200000u;
+	if (br > 120000000u) br = 120000000u;
+	return br;
+}
+
+static void iris_vt_refresh_color_space_locked(struct iris_vt_encoder *enc);
+
 static OSStatus
 iris_enc_ensure_hw_open_locked(struct iris_vt_encoder *enc)
 {
@@ -969,20 +1070,12 @@ iris_enc_ensure_hw_open_locked(struct iris_vt_encoder *enc)
 	if (fps < 1u) fps = 1u;
 	if (fps > 240u) fps = 240u;
 
-	uint32_t bitrate = enc->bitrate_bps;
-	if (bitrate == 0) {
-		bitrate = iris_enc_default_bitrate_ex(enc->width, enc->height, fps, enc->iris_codec, enc->is_10bit);
-	}
-	if (bitrate < 200000u) bitrate = 200000u;
-	if (bitrate > 120000000u) bitrate = 120000000u;
-
+	uint32_t bitrate = iris_enc_effective_bitrate_locked(enc, fps);
 	uint32_t gop = iris_enc_compute_gop_frames(enc->gop_frames, enc->gop_duration_sec, fps);
+	iris_vt_refresh_color_space_locked(enc);
 	uint32_t eff_cs = enc->color_space;
-	if (enc->is_10bit && eff_cs == IRIS_COLOR_SPACE_BT709 &&
-	    enc->color_primaries == NULL && enc->transfer_function == NULL) {
-		eff_cs = IRIS_COLOR_SPACE_BT2020_HLG;
-		enc->color_space = eff_cs;
-	}
+	uint32_t packed_color = IRIS_COLOR_PACK_CICP(enc->color_full_range, eff_cs, enc->is_10bit,
+	    enc->cicp_primaries, enc->cicp_transfer, enc->cicp_matrix);
 
 	struct iris_session_params sp;
 	memset(&sp, 0, sizeof(sp));
@@ -994,7 +1087,7 @@ iris_enc_ensure_hw_open_locked(struct iris_vt_encoder *enc)
 	sp.bitrate_bps = bitrate;
 	sp.gop_frames = gop;
 	sp.rc_mode = enc->rc_mode;
-	sp.color_full_range = IRIS_COLOR_PACK(enc->color_full_range, eff_cs, enc->is_10bit);
+	sp.color_full_range = packed_color;
 	sp.profile = (enc->iris_codec == IRIS_CODEC_HEVC && enc->is_10bit) ?
 	    IRIS_HEVC_PROFILE_MAIN10 : 0u;
 
@@ -1019,12 +1112,14 @@ iris_enc_ensure_hw_open_locked(struct iris_vt_encoder *enc)
 	}
 
 	enc->session_id = sp.session_id;
+	enc->color_vui_packed = packed_color;
 	enc->hw_opened = true;
-	iris_enc_log("iris_vt_enc[%d]: opened sid=%u %s %ux%u@%ufps br=%u gop=%u rc=%u full=%u 10b=%u cs=%u\n",
+	iris_enc_log("iris_vt_enc[%d]: opened sid=%u %s %ux%u@%ufps br=%u gop=%u rc=%u full=%u 10b=%u cs=%u cicp=%u/%u/%u\n",
 	    getpid(), enc->session_id,
 	    enc->iris_codec == IRIS_CODEC_HEVC ? "hevc" : "h264",
 	    enc->width, enc->height, fps, bitrate, gop, enc->rc_mode, enc->color_full_range,
-	    enc->is_10bit ? 1u : 0u, eff_cs);
+	    enc->is_10bit ? 1u : 0u, eff_cs,
+	    (unsigned)enc->cicp_primaries, (unsigned)enc->cicp_transfer, (unsigned)enc->cicp_matrix);
 	return noErr;
 }
 
@@ -1040,6 +1135,46 @@ iris_enc_cfdata_exact_len(CFDataRef d, size_t expected)
 	(void)expected;
 	return true;
 #endif
+}
+
+static CFStringRef
+iris_enc_cfstr_for_primaries(uint8_t p)
+{
+	switch (p) {
+	case 9u:  return kCMFormatDescriptionColorPrimaries_ITU_R_2020;
+	case 12u: return CFSTR("P3_D65");
+	case 11u: return CFSTR("DCI_P3");
+	case 6u:  return CFSTR("SMPTE_C");
+	case 5u:  return CFSTR("EBU_3213");
+	default:  return CFSTR("ITU_R_709_2");
+	}
+}
+
+static CFStringRef
+iris_enc_cfstr_for_transfer(uint8_t t)
+{
+	switch (t) {
+	case 16u: return kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ;
+	case 18u: return kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG;
+	case 13u: return CFSTR("IEC_sRGB");
+	case 8u:  return CFSTR("Linear");
+	case 7u:  return CFSTR("SMPTE_240M_1995");
+	case 14u:
+	case 15u: return CFSTR("ITU_R_2020");
+	default:  return CFSTR("ITU_R_709_2");
+	}
+}
+
+static CFStringRef
+iris_enc_cfstr_for_matrix(uint8_t m)
+{
+	switch (m) {
+	case 9u: return kCMFormatDescriptionYCbCrMatrix_ITU_R_2020;
+	case 5u:
+	case 6u: return CFSTR("ITU_R_601_4");
+	case 7u: return CFSTR("SMPTE_240M_1995");
+	default: return CFSTR("ITU_R_709_2");
+	}
 }
 
 static OSStatus
@@ -1073,7 +1208,7 @@ iris_enc_update_format_desc_locked(struct iris_vt_encoder *enc,
 		return st != noErr ? st : kVTVideoEncoderMalfunctionErr;
 	}
 
-	/* Merge hvcC/avcC atom + color/HDR10/HLG extensions via VTEncoderSessionCreateVideoFormatDescription */
+	/* Merge hvcC/avcC atom + exact Display P3 / BT.709 / BT.601 / HDR10 / HLG extensions */
 	CMFormatDescriptionRef vt_desc = NULL;
 	CFDictionaryRef base_ext = CMFormatDescriptionGetExtensions(base_desc);
 	CFMutableDictionaryRef ext = base_ext != NULL ?
@@ -1081,27 +1216,18 @@ iris_enc_update_format_desc_locked(struct iris_vt_encoder *enc,
 	    CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
 	        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	if (ext != NULL) {
-		CFStringRef cp = enc->color_primaries;
-		CFStringRef tf = enc->transfer_function;
-		CFStringRef ym = enc->ycbcr_matrix;
-		if (enc->is_10bit && enc->color_space != IRIS_COLOR_SPACE_BT709) {
-			if (cp == NULL) cp = kCMFormatDescriptionColorPrimaries_ITU_R_2020;
-			if (tf == NULL) {
-				tf = (enc->color_space == IRIS_COLOR_SPACE_BT2020_PQ) ?
-				    kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ :
-				    kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG;
-			}
-			if (ym == NULL) ym = kCMFormatDescriptionYCbCrMatrix_ITU_R_2020;
+		if (enc->cicp_primaries == 0u || enc->cicp_transfer == 0u || enc->cicp_matrix == 0u) {
+			iris_vt_refresh_color_space_locked(enc);
 		}
-		if (cp != NULL) {
-			CFDictionarySetValue(ext, kCMFormatDescriptionExtension_ColorPrimaries, cp);
-		}
-		if (tf != NULL) {
-			CFDictionarySetValue(ext, kCMFormatDescriptionExtension_TransferFunction, tf);
-		}
-		if (ym != NULL) {
-			CFDictionarySetValue(ext, kCMFormatDescriptionExtension_YCbCrMatrix, ym);
-		}
+		CFStringRef cp = enc->color_primaries != NULL ? enc->color_primaries :
+		    iris_enc_cfstr_for_primaries(enc->cicp_primaries);
+		CFStringRef tf = enc->transfer_function != NULL ? enc->transfer_function :
+		    iris_enc_cfstr_for_transfer(enc->cicp_transfer);
+		CFStringRef ym = enc->ycbcr_matrix != NULL ? enc->ycbcr_matrix :
+		    iris_enc_cfstr_for_matrix(enc->cicp_matrix);
+		CFDictionarySetValue(ext, kCMFormatDescriptionExtension_ColorPrimaries, cp);
+		CFDictionarySetValue(ext, kCMFormatDescriptionExtension_TransferFunction, tf);
+		CFDictionarySetValue(ext, kCMFormatDescriptionExtension_YCbCrMatrix, ym);
 		CFDictionarySetValue(ext, CFSTR("CVImageBufferChromaLocationTopField"), CFSTR("Left"));
 		CFDictionarySetValue(ext, CFSTR("CVImageBufferChromaLocationBottomField"), CFSTR("Left"));
 		if (enc->mastering_display != NULL &&
@@ -1121,8 +1247,8 @@ iris_enc_update_format_desc_locked(struct iris_vt_encoder *enc,
 				vt_desc = NULL;
 			}
 		}
-		/* Fallback: if VTEncoderSessionCreateVideoFormatDescription failed on HEVC, rebuild
-		 * base_desc WITH ext so BT.2020/HLG/PQ/mdcv/clli extensions are never silently lost. */
+		/* Fallback: if VTEncoderSessionCreateVideoFormatDescription failed, rebuild desc WITH ext
+		 * so P3_D65/BT.709/BT.2020/HLG/PQ/mdcv/clli extensions are never silently lost. */
 		if (vt_desc == NULL && enc->iris_codec == IRIS_CODEC_HEVC) {
 			CMFormatDescriptionRef fb_desc = NULL;
 			if (CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault,
@@ -1131,6 +1257,16 @@ iris_enc_update_format_desc_locked(struct iris_vt_encoder *enc,
 				vt_desc = fb_desc;
 			}
 		}
+#if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_ENC_W17_VUI_HOST_TEST)
+		if (vt_desc == NULL && enc->iris_codec == IRIS_CODEC_H264) {
+			CMFormatDescriptionRef fb_desc = NULL;
+			if (CMVideoFormatDescriptionCreate(kCFAllocatorDefault, enc->codec,
+			    (int32_t)enc->width, (int32_t)enc->height, ext, &fb_desc) == noErr &&
+			    fb_desc != NULL) {
+				vt_desc = fb_desc;
+			}
+		}
+#endif
 		CFRelease(ext);
 	}
 
@@ -1341,22 +1477,31 @@ iris_vt_refresh_color_space_locked(struct iris_vt_encoder *enc)
 	if (enc->ycbcr_matrix != NULL) {
 		(void)CFStringGetCString(enc->ycbcr_matrix, ym, sizeof(ym), kCFStringEncodingUTF8);
 	}
-	uint32_t next_cs = iris_enc_color_space_from_names(
-	    cp[0] ? cp : NULL, tf[0] ? tf : NULL, ym[0] ? ym : NULL);
-	if (enc->hw_opened && enc->frames_in == 0 && next_cs != enc->color_space) {
+	uint32_t next_cs = IRIS_COLOR_SPACE_BT709;
+	uint8_t next_p = 1u, next_t = 1u, next_m = 1u;
+	iris_enc_resolve_cicp_from_names(
+	    cp[0] ? cp : NULL, tf[0] ? tf : NULL, ym[0] ? ym : NULL,
+	    enc->is_10bit, &next_cs, &next_p, &next_t, &next_m);
+	uint32_t next_packed = IRIS_COLOR_PACK_CICP(enc->color_full_range, next_cs, enc->is_10bit,
+	    next_p, next_t, next_m);
+	if (enc->hw_opened && enc->frames_in == 0 &&
+	    (next_cs != enc->color_space || next_packed != enc->color_vui_packed)) {
 		iris_enc_close_hw_locked(enc);
 	}
 	enc->color_space = next_cs;
+	enc->cicp_primaries = next_p;
+	enc->cicp_transfer = next_t;
+	enc->cicp_matrix = next_m;
 }
 
 static void
 iris_vt_enc_push_runtime_params_locked(struct iris_vt_encoder *enc,
-    uint32_t bitrate_bps, uint32_t gop_frames)
+    uint32_t bitrate_bps, uint32_t gop_frames, uint32_t rt_flags)
 {
 	if (!enc->hw_opened || enc->frames_in == 0 || enc->fd < 0 || enc->session_id == 0) {
 		return;
 	}
-	if (bitrate_bps == 0u && gop_frames == 0u) {
+	if (bitrate_bps == 0u && gop_frames == 0u && rt_flags == 0u) {
 		return;
 	}
 	struct iris_enc_runtime_params rp;
@@ -1364,6 +1509,7 @@ iris_vt_enc_push_runtime_params_locked(struct iris_vt_encoder *enc,
 	rp.session_id = enc->session_id;
 	rp.bitrate_bps = bitrate_bps;
 	rp.gop_frames = gop_frames;
+	rp.flags = rt_flags;
 	/* Best-effort dynamic update (silently tolerated if running on older kernel returning ENOTTY). */
 	(void)iris_enc_sys_ioctl(enc->fd, IRIS_IOC_SET_ENC_PARAM, &rp);
 }
@@ -1379,13 +1525,15 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 		if (iris_cf_number_to_double(val, &br) && br > 0) {
 			if (br < 200000.0) br = 200000.0;
 			if (br > 120000000.0) br = 120000000.0;
-			uint32_t next_br = (uint32_t)br;
-			if (enc->hw_opened && enc->frames_in == 0 && next_br != enc->bitrate_bps) {
+			uint32_t fps = enc->fps ? enc->fps : 30u;
+			uint32_t old_eff = iris_enc_effective_bitrate_locked(enc, fps);
+			enc->bitrate_bps = (uint32_t)br;
+			uint32_t new_eff = iris_enc_effective_bitrate_locked(enc, fps);
+			if (enc->hw_opened && enc->frames_in == 0 && new_eff != old_eff) {
 				iris_enc_close_hw_locked(enc);
-			} else if (enc->hw_opened && enc->frames_in > 0 && next_br != enc->bitrate_bps) {
-				iris_vt_enc_push_runtime_params_locked(enc, next_br, 0u);
+			} else if (enc->hw_opened && enc->frames_in > 0 && new_eff != old_eff) {
+				iris_vt_enc_push_runtime_params_locked(enc, new_eff, 0u, 0u);
 			}
-			enc->bitrate_bps = next_br;
 		}
 		return noErr;
 	}
@@ -1394,15 +1542,18 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 		if (iris_cf_number_to_double(val, &br) && br > 0) {
 			if (br < 200000.0) br = 200000.0;
 			if (br > 120000000.0) br = 120000000.0;
-			uint32_t next_br = (uint32_t)br;
-			if (enc->hw_opened && enc->frames_in == 0 &&
-			    (next_br != enc->bitrate_bps || enc->rc_mode != IRIS_RC_MODE_CBR)) {
-				iris_enc_close_hw_locked(enc);
-			} else if (enc->hw_opened && enc->frames_in > 0 && next_br != enc->bitrate_bps) {
-				iris_vt_enc_push_runtime_params_locked(enc, next_br, 0u);
-			}
+			uint32_t fps = enc->fps ? enc->fps : 30u;
+			uint32_t old_eff = iris_enc_effective_bitrate_locked(enc, fps);
+			uint32_t prev_rc = enc->rc_mode;
 			enc->rc_mode = IRIS_RC_MODE_CBR;
-			enc->bitrate_bps = next_br;
+			enc->bitrate_bps = (uint32_t)br;
+			uint32_t new_eff = iris_enc_effective_bitrate_locked(enc, fps);
+			if (enc->hw_opened && enc->frames_in == 0 &&
+			    (new_eff != old_eff || prev_rc != IRIS_RC_MODE_CBR)) {
+				iris_enc_close_hw_locked(enc);
+			} else if (enc->hw_opened && enc->frames_in > 0 && new_eff != old_eff) {
+				iris_vt_enc_push_runtime_params_locked(enc, new_eff, 0u, 0u);
+			}
 		}
 		return noErr;
 	}
@@ -1414,6 +1565,11 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 			uint32_t next_fps = (uint32_t)(fps + 0.5);
 			if (enc->hw_opened && enc->frames_in == 0 && next_fps != enc->fps) {
 				iris_enc_close_hw_locked(enc);
+			} else if (enc->hw_opened && enc->frames_in > 0 && next_fps != enc->fps) {
+				uint32_t dyn_gop = (enc->gop_frames == 0u && enc->gop_duration_sec > 0.0) ?
+				    iris_enc_compute_gop_frames(0u, enc->gop_duration_sec, next_fps) : 0u;
+				iris_vt_enc_push_runtime_params_locked(enc, 0u, dyn_gop,
+				    IRIS_ENC_RT_FLAG_SET_FPS | (next_fps & IRIS_ENC_RT_FPS_MASK));
 			}
 			enc->fps = next_fps;
 		}
@@ -1427,7 +1583,7 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 				iris_enc_close_hw_locked(enc);
 			} else if (enc->hw_opened && enc->frames_in > 0 &&
 			    next_gop > 0u && next_gop != enc->gop_frames) {
-				iris_vt_enc_push_runtime_params_locked(enc, 0u, next_gop);
+				iris_vt_enc_push_runtime_params_locked(enc, 0u, next_gop, 0u);
 			}
 			enc->gop_frames = next_gop;
 		}
@@ -1443,7 +1599,7 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 				uint32_t fps = enc->fps ? enc->fps : 30u;
 				uint32_t dyn_gop = iris_enc_compute_gop_frames(0u, sec, fps);
 				if (dyn_gop > 0u) {
-					iris_vt_enc_push_runtime_params_locked(enc, 0u, dyn_gop);
+					iris_vt_enc_push_runtime_params_locked(enc, 0u, dyn_gop, 0u);
 				}
 			}
 			enc->gop_duration_sec = sec;
@@ -1567,22 +1723,29 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 		return noErr;
 	}
 	if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
-		/* CFArray of pairs [bytes, duration_sec]: derive target bitrate when AverageBitRate is unset */
-		if (val != NULL && CFGetTypeID(val) == CFArrayGetTypeID()) {
+		/* CFArray of pairs [bytes, duration_sec]: cap effective bitrate pre-open and mid-session */
+		uint32_t fps = enc->fps ? enc->fps : 30u;
+		uint32_t old_eff = iris_enc_effective_bitrate_locked(enc, fps);
+		if (val == NULL) {
+			enc->data_rate_limit_bps = 0u;
+		} else if (CFGetTypeID(val) == CFArrayGetTypeID()) {
 			CFArrayRef arr = (CFArrayRef)val;
 			if (CFArrayGetCount(arr) >= 2) {
 				double lim_bytes = 0.0, lim_sec = 0.0;
 				if (iris_cf_number_to_double(CFArrayGetValueAtIndex(arr, 0), &lim_bytes) &&
 				    iris_cf_number_to_double(CFArrayGetValueAtIndex(arr, 1), &lim_sec)) {
 					uint32_t lim_bps = iris_enc_compute_data_rate_bps(lim_bytes, lim_sec);
-					if (lim_bps > 0u && enc->bitrate_bps == 0u) {
-						if (enc->hw_opened && enc->frames_in == 0) {
-							iris_enc_close_hw_locked(enc);
-						}
-						enc->bitrate_bps = lim_bps;
+					if (lim_bps > 0u) {
+						enc->data_rate_limit_bps = lim_bps;
 					}
 				}
 			}
+		}
+		uint32_t new_eff = iris_enc_effective_bitrate_locked(enc, fps);
+		if (enc->hw_opened && enc->frames_in == 0 && new_eff != old_eff) {
+			iris_enc_close_hw_locked(enc);
+		} else if (enc->hw_opened && enc->frames_in > 0 && new_eff != old_eff) {
+			iris_vt_enc_push_runtime_params_locked(enc, new_eff, 0u, 0u);
 		}
 		return noErr;
 	}
@@ -1663,9 +1826,7 @@ iris_vt_enc_copy_property(CFTypeRef obj, CFStringRef key, CFAllocatorRef allocat
 	}
 	if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) {
 		pthread_mutex_lock(&enc->lock);
-		int32_t br = (int32_t)(enc->bitrate_bps != 0 ? enc->bitrate_bps :
-		    iris_enc_default_bitrate_ex(enc->width, enc->height, enc->fps ? enc->fps : 30u,
-		    enc->iris_codec, enc->is_10bit));
+		int32_t br = (int32_t)iris_enc_effective_bitrate_locked(enc, enc->fps ? enc->fps : 30u);
 		pthread_mutex_unlock(&enc->lock);
 		*(CFTypeRef *)out_val = CFNumberCreate(allocator, kCFNumberSInt32Type, &br);
 		return noErr;
@@ -1846,11 +2007,16 @@ iris_vt_enc_start_session(CFTypeRef encoder, VTEncoderSessionRef session,
 	enc->height = (uint32_t)dimensions.height;
 	enc->fps = 30u;
 	enc->bitrate_bps = 0;
+	enc->data_rate_limit_bps = 0;
 	enc->gop_frames = 0;
 	enc->gop_duration_sec = 0.0;
 	enc->rc_mode = IRIS_RC_MODE_VBR;
 	enc->color_full_range = 0;
 	enc->color_space = IRIS_COLOR_SPACE_BT709;
+	enc->color_vui_packed = 0;
+	enc->cicp_primaries = 1u;
+	enc->cicp_transfer = 1u;
+	enc->cicp_matrix = 1u;
 	enc->is_10bit = false;
 	enc->real_time = true;
 	enc->allow_reordering = false;
@@ -2179,9 +2345,15 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 	bool force_kf = false;
 	if (frame_properties != NULL) {
 		CFTypeRef v = CFDictionaryGetValue(frame_properties, kVTEncodeFrameOptionKey_ForceKeyFrame);
-		if (v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID() &&
-		    CFBooleanGetValue((CFBooleanRef)v)) {
-			force_kf = true;
+		if (v != NULL) {
+			if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
+				force_kf = CFBooleanGetValue((CFBooleanRef)v) ? true : false;
+			} else {
+				double num = 0.0;
+				if (iris_cf_number_to_double(v, &num) && num != 0.0) {
+					force_kf = true;
+				}
+			}
 		}
 	}
 
@@ -2279,8 +2451,10 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 	 * an older pending slot. Eliminates 1 wasted POLL ioctl per steady-state Stage-2 frame.
 	 */
 	uint32_t pending_rem = iris_enc_pending_count(enc);
+	bool more_ready = (ef.flags & IRIS_ENC_OUT_MORE_READY) != 0u;
 	bool run_extra_poll = emitted &&
-	    (pending_rem > 1u || (pending_rem == 1u && ef.out_tag == tag));
+	    (more_ready || pending_rem > 1u ||
+	     (pending_rem == 1u && (ef.out_tag == tag || force_kf)));
 	for (uint32_t p = 0; run_extra_poll && p < 8u && status == noErr && !enc->invalidated &&
 	    enc->hw_opened && enc->fd >= 0 && enc->session_id != 0 && iris_enc_pending_any(enc); p++) {
 		struct iris_encode_frame pf_req;
