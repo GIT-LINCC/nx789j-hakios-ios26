@@ -48,24 +48,26 @@
  * Exact 1792-byte wire layout agreed with kernel redwood_camera.h (CAMIOC_G_EEPROM_LSC = _IOWR('C', 6, ...))
  * without modifying any kernel header from userland/cam3ad/. */
 typedef struct cam3ad_eeprom_lsc_ioctl {
-	uint32_t sensor_id;                             /* +0x00: 1 = OV50E40 Wide */
-	uint32_t valid;                                 /* +0x04: 1 if flag==0x01 && checksum_ok */
-	uint8_t  flag;                                  /* +0x08: raw byte at EEPROM 0x0024 */
-	uint8_t  checksum;                              /* +0x09: raw byte at EEPROM 0x070D */
-	uint8_t  checksum_ok;                           /* +0x0a: 1 if nx_eep_csum_match passed */
-	uint8_t  reserved0;                             /* +0x0b */
-	uint32_t data_len;                              /* +0x0c: 1768 (0x0025..0x070C) */
-	uint32_t reserved[2];                           /* +0x10..+0x17 */
+	uint32_t sensor_id;                             /* +0x00: 0 or 1 = OV50E40 Rear Wide */
+	uint32_t probed;                                /* +0x04: 1 once OV50E40 EEPROM (0x50) cached */
+	uint32_t valid;                                 /* +0x08: 1 if flag(0x0024)==0x01 && non-blank */
+	uint32_t csum_ok;                               /* +0x0c: 1 if nx_eep_csum_match passed */
+	uint8_t  flag;                                  /* +0x10: raw byte at EEPROM 0x0024 */
+	uint8_t  csum_stored;                           /* +0x11: raw byte at EEPROM 0x070D */
+	uint8_t  csum_calc;                             /* +0x12: sum(0x0025..0x070C) & 0xFF */
+	uint8_t  pad0;                                  /* +0x13: 0 */
+	uint32_t reserved;                              /* +0x14: 0 (header=24 B) */
 	uint8_t  raw[CAM3AD_OFE_EEPROM_LSC_RAW_BYTES];  /* +0x18..+0x6ff: 1768 B raw EEPROM LSC */
 } cam3ad_eeprom_lsc_ioctl_t;
 
 _Static_assert(sizeof(cam3ad_eeprom_lsc_ioctl_t) == 1792u, "CAMIOC_G_EEPROM_LSC payload must be 1792 B");
 _Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, sensor_id)   == 0x00u, "sensor_id @+0x00");
-_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, valid)       == 0x04u, "valid @+0x04");
-_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, flag)        == 0x08u, "flag @+0x08");
-_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, checksum)    == 0x09u, "checksum @+0x09");
-_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, checksum_ok) == 0x0au, "checksum_ok @+0x0a");
-_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, data_len)    == 0x0cu, "data_len @+0x0c");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, probed)      == 0x04u, "probed @+0x04");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, valid)       == 0x08u, "valid @+0x08");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, csum_ok)     == 0x0cu, "csum_ok @+0x0c");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, flag)        == 0x10u, "flag @+0x10");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, csum_stored) == 0x11u, "csum_stored @+0x11");
+_Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, csum_calc)   == 0x12u, "csum_calc @+0x12");
 _Static_assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, raw)         == 0x18u, "raw @+0x18");
 
 /* Decoded OV50E40 17x13 4-channel LSC calibration table (raw 10-bit brightness floats [16..1023],

@@ -99,9 +99,16 @@ build_realistic_lsc_raw1768(uint8_t raw[CAM3AD_OFE_EEPROM_LSC_RAW_BYTES], bool l
 static void
 test_2a_eeprom_lsc_and_ofe_wiring(const char *tmp_dir)
 {
-	/* Lock ABI sizes & offsets at runtime too */
+	/* Lock ABI sizes & offsets at runtime too (must match redwood_camera.h byte-for-byte!) */
 	assert(sizeof(cam3ad_eeprom_lsc_ioctl_t) == 1792u);
-	assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, raw) == 0x18u);
+	assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, sensor_id)   == 0x00u);
+	assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, probed)      == 0x04u);
+	assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, valid)       == 0x08u);
+	assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, csum_ok)     == 0x0cu);
+	assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, flag)        == 0x10u);
+	assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, csum_stored) == 0x11u);
+	assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, csum_calc)   == 0x12u);
+	assert(offsetof(cam3ad_eeprom_lsc_ioctl_t, raw)         == 0x18u);
 	assert(sizeof(cam3ad_ofe_calib_entry_t) == 0x28u);
 	assert(offsetof(cam3ad_ofe_hwl_execute_in_t, numExtraConfigs) == 0x0940u);
 	assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pExtraConfigs) == 0x0948u);
@@ -170,11 +177,12 @@ test_2a_eeprom_lsc_and_ofe_wiring(const char *tmp_dir)
 	cam3ad_eeprom_lsc_ioctl_t pkt;
 	memset(&pkt, 0, sizeof(pkt));
 	pkt.sensor_id = 1u;
+	pkt.probed = 1u;
 	pkt.valid = 1u;
+	pkt.csum_ok = 1u;
 	pkt.flag = 0x01u;
-	pkt.checksum = cs256;
-	pkt.checksum_ok = 1u;
-	pkt.data_len = CAM3AD_OFE_EEPROM_LSC_RAW_BYTES;
+	pkt.csum_stored = cs256;
+	pkt.csum_calc = cs256;
 	memcpy(pkt.raw, raw_be, sizeof(raw_be));
 	assert(cam3ad_m2_save_eeprom_lsc_cache(path_ioctl, &pkt) == 0);
 	assert(cam3ad_m2_save_eeprom_lsc_cache(path_ioctl, &pkt) == 0); /* idempotent skip */

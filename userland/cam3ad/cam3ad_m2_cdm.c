@@ -754,13 +754,12 @@ cam3ad_m2_load_eeprom_lsc_file(const char *path, uint32_t sensor_id,
 	if (got == sizeof(cam3ad_eeprom_lsc_ioctl_t)) {
 		cam3ad_eeprom_lsc_ioctl_t pkt;
 		memcpy(&pkt, buf, sizeof(pkt));
-		if (pkt.valid == 0u || pkt.flag != 0x01u || pkt.checksum_ok == 0u ||
-		    pkt.data_len != CAM3AD_OFE_EEPROM_LSC_RAW_BYTES) {
+		if (pkt.probed == 0u || pkt.valid == 0u || pkt.flag != 0x01u || pkt.csum_ok == 0u) {
 			return -3;
 		}
 		uint32_t sid = pkt.sensor_id ? pkt.sensor_id : (sensor_id ? sensor_id : 1u);
 		return cam3ad_m2_decode_eeprom_lsc_raw1768(pkt.raw, sizeof(pkt.raw), sid,
-		    true, pkt.checksum, out);
+		    true, pkt.csum_stored, out);
 	}
 	if (got == CAM3AD_OFE_EEPROM_LSC_RAW_BYTES + 2u) {
 		/* Raw [0x0024 flag, 0x0025..0x070C 1768B, 0x070D csum] */
@@ -794,8 +793,8 @@ cam3ad_m2_load_eeprom_lsc_file(const char *path, uint32_t sensor_id,
 int
 cam3ad_m2_save_eeprom_lsc_cache(const char *path, const cam3ad_eeprom_lsc_ioctl_t *pkt)
 {
-	if (path == NULL || path[0] == '\0' || pkt == NULL || pkt->valid == 0u ||
-	    pkt->data_len != CAM3AD_OFE_EEPROM_LSC_RAW_BYTES) {
+	if (path == NULL || path[0] == '\0' || pkt == NULL || pkt->probed == 0u ||
+	    pkt->valid == 0u || pkt->csum_ok == 0u || pkt->flag != 0x01u) {
 		return -1;
 	}
 	/* Skip redundant flash write if identical 1792 B cache already exists on disk */
@@ -871,10 +870,10 @@ cam3ad_m2_acquire_eeprom_lsc(uint32_t sensor_id, const char *override_path,
 			pkt.sensor_id = eff_sid;
 			int irc = ioctl(fd, CAMIOC_G_EEPROM_LSC, &pkt);
 			close(fd);
-			if (irc == 0 && pkt.valid != 0u && pkt.flag == 0x01u &&
-			    pkt.checksum_ok != 0u && pkt.data_len == CAM3AD_OFE_EEPROM_LSC_RAW_BYTES) {
+			if (irc == 0 && pkt.probed != 0u && pkt.valid != 0u && pkt.flag == 0x01u &&
+			    pkt.csum_ok != 0u) {
 				if (cam3ad_m2_decode_eeprom_lsc_raw1768(pkt.raw, sizeof(pkt.raw),
-				    eff_sid, true, pkt.checksum, out) == 0) {
+				    eff_sid, true, pkt.csum_stored, out) == 0) {
 					const char *cp = (cache_path != NULL && cache_path[0] != '\0')
 					    ? cache_path : CAM3AD_OV50E40_EEPROM_LSC_CACHE_PATH;
 					(void)cam3ad_m2_save_eeprom_lsc_cache(cp, &pkt);
