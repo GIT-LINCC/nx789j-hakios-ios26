@@ -1215,6 +1215,44 @@ int main(void) {
     assert(rw_store_log_plan_write(false, 0u, 64u, RW_STORE_LOG_MAX_BYTES) == RW_STORE_LOG_SKIP);
     assert(rw_store_log_tail_offset((const uint8_t *)"a\nb\nc\n", 6u, 3u) == 4u);
 
+    /* Wave 31: store-compat high-tier capability mapping */
+    assert(rw_store_compat_parse_flag("1\n", 2u) == true);
+    assert(rw_store_compat_parse_flag("  ON \r\n", 7u) == true);
+    assert(rw_store_compat_parse_flag("true", 4u) == true);
+    assert(rw_store_compat_parse_flag("yes", 3u) == true);
+    assert(rw_store_compat_parse_flag("0\n", 2u) == false);
+    assert(rw_store_compat_parse_flag("", 0u) == false);
+    assert(rw_store_compat_parse_flag(NULL, 0u) == false);
+
+    bool compat_b = false;
+    assert(rw_store_compat_bool_override("iphone-performance-gaming-tier", &compat_b) == true && compat_b == true);
+    compat_b = false;
+    assert(rw_store_compat_bool_override("iphone-ipad-minimum-performance-a12", &compat_b) == true && compat_b == true);
+    compat_b = false;
+    assert(rw_store_compat_bool_override("DeviceSupportsRaytracing", &compat_b) == true && compat_b == true);
+    compat_b = false;
+    assert(rw_store_compat_bool_override("front-facing-camera", &compat_b) == true && compat_b == true);
+    assert(rw_store_compat_bool_override("UniqueDeviceID", &compat_b) == false);
+    assert(rw_store_compat_bool_override("ProductType", &compat_b) == false);
+    assert(rw_store_compat_bool_override(NULL, &compat_b) == false);
+
+    int64_t compat_i64 = 0;
+    assert(rw_store_compat_i64_override("ChipID", &compat_i64) == true && compat_i64 == 0x8150LL);
+    assert(rw_store_compat_i64_override("ProductType", &compat_i64) == false);
+    assert(rw_store_compat_i64_override(NULL, &compat_i64) == false);
+
+    /* Wave 31b: ARM64 8-byte MGCopyAnswer thunk guard (must not overwrite MGGetBoolAnswer) */
+    const uint32_t mg_copy_thunk[4] = {0xd2800001u, 0x17fffd55u, 0xd503237fu, 0xd10103ffu};
+    uint64_t picked_pc = 0ULL;
+    bool followed = false;
+    assert(rw_arm64_safe_for_mshook(mg_copy_thunk, 4u) == false);
+    assert(rw_mg_pick_hook_pc(0x1bc899ba8ULL, mg_copy_thunk, 4u, &picked_pc, &followed) == true);
+    assert(followed == true && picked_pc == 0x1bc899100ULL);
+    const uint32_t mg_long_fn[4] = {0xd503237fu, 0xd101c3ffu, 0xa9035ff8u, 0xa90457f6u};
+    assert(rw_arm64_safe_for_mshook(mg_long_fn, 4u) == true);
+    assert(rw_mg_pick_hook_pc(0x1bc899100ULL, mg_long_fn, 4u, &picked_pc, &followed) == true);
+    assert(followed == false && picked_pc == 0x1bc899100ULL);
+
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;
 }

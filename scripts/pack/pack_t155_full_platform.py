@@ -1053,7 +1053,7 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   "$USR/inject_torch26.c" \
   "$USR/camera_device.c" \
   "$USR/camera_m3.c" \
-  "$USR/camera_isp.c" \
+  "$BIN_OUT/camera_isp.o" \
   "$USR/camera_portrait.c" \
   "$USR/camera_isp_gpu.c" \
   "$USR/camera_isp_spectra.c" \
@@ -2000,22 +2000,25 @@ old_store_entry_v2 = old_store_entry_v1 + " Preferences"
 store_entry = old_store_entry_v2 + " passd"
 store_entry_w21 = store_entry + " itunescloudd"
 store_entry_w22 = store_entry_w21 + " amsondevicestoraged adprivacyd promotedcontentd absd"
+store_entry_w31 = store_entry_w22 + " installd installcoordinationd"
 bio_entry = (
     "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences "
     "appstored amsaccountsd amsengagementd storekitd itunesstored"
 )
 ne_entry = "/redwood/lib/libredwood26_ne.dylib nehelper"
-if store_entry_w22 not in ic_txt:
-    if store_entry_w21 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w22, 1)
+if store_entry_w31 not in ic_txt:
+    if store_entry_w22 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w22, store_entry_w31, 1)
+    elif store_entry_w21 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w31, 1)
     elif store_entry in ic_txt:
-        ic_txt = ic_txt.replace(store_entry, store_entry_w22, 1)
+        ic_txt = ic_txt.replace(store_entry, store_entry_w31, 1)
     elif old_store_entry_v2 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w22, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w31, 1)
     elif old_store_entry_v1 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w22, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w31, 1)
     else:
-        ic_txt = ic_txt + " ; " + store_entry_w22
+        ic_txt = ic_txt + " ; " + store_entry_w31
 if bio_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + bio_entry
 if ne_entry not in ic_txt:
@@ -2027,6 +2030,7 @@ assert bb_entry in ic_txt
 assert store_entry in ic_txt
 assert store_entry_w21 in ic_txt
 assert store_entry_w22 in ic_txt
+assert store_entry_w31 in ic_txt
 assert bio_entry in ic_txt
 assert ne_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1

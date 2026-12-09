@@ -1153,6 +1153,68 @@ main(int argc, char **argv)
 		close(fd);
 		return got_hold ? 0 : 1;
 	}
-	printf("Usage: redwood_bio_ctl <status|doctor|self-check-ro|anisette|test-anisette|probe-front|enroll-face|verify-face|unlock-face|unlock-ufp|probe-qtee|probe-qtee-diag|probe-qtee-services|fp-f2-status|clear-face|test-ufp|mode|lockscreen>\n");
+	if (strcmp(cmd, "store-compat") == 0) {
+		const char *flag_dir = "/private/var/hakios_sapd";
+		const char *flag_path = "/private/var/hakios_sapd/store_compat_all.txt";
+		const char *tmp_path = "/private/var/hakios_sapd/store_compat_all.txt.tmp";
+		const char *sub = (argc >= 3) ? argv[2] : "status";
+		if (strcmp(sub, "on") == 0) {
+			if (mkdir(flag_dir, 0755) != 0 && errno != EEXIST) {
+				perror("mkdir /private/var/hakios_sapd");
+				return 1;
+			}
+			int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			if (fd < 0) {
+				perror("open store_compat_all.txt.tmp");
+				return 1;
+			}
+			if (write(fd, "1\n", 2) != 2) {
+				perror("write store_compat_all.txt.tmp");
+				close(fd);
+				unlink(tmp_path);
+				return 1;
+			}
+			fchmod(fd, 0644);
+			close(fd);
+			if (rename(tmp_path, flag_path) != 0) {
+				perror("rename store_compat_all.txt");
+				unlink(tmp_path);
+				return 1;
+			}
+			printf("store-compat: on (ChipID=0x8150, high-tier capabilities)\n");
+			return 0;
+		}
+		if (strcmp(sub, "off") == 0) {
+			if (unlink(flag_path) != 0 && errno != ENOENT) {
+				perror("unlink store_compat_all.txt");
+				return 1;
+			}
+			printf("store-compat: off (using stock device-tree capabilities)\n");
+			return 0;
+		}
+		if (strcmp(sub, "status") == 0) {
+			int fd = open(flag_path, O_RDONLY);
+			int on = 0;
+			if (fd >= 0) {
+				char buf[16];
+				ssize_t n = read(fd, buf, sizeof(buf) - 1);
+				close(fd);
+				if (n > 0) {
+					buf[n] = '\0';
+					for (ssize_t i = 0; i < n; i++) {
+						if (buf[i] == '1') {
+							on = 1;
+							break;
+						}
+					}
+				}
+			}
+			printf("store-compat: %s\n", on ? "on" : "off");
+			return 0;
+		}
+		printf("Usage: redwood_bio_ctl store-compat <on|off|status>\n");
+		return 2;
+	}
+	printf("Usage: redwood_bio_ctl <status|doctor|self-check-ro|anisette|test-anisette|probe-front|enroll-face|verify-face|unlock-face|unlock-ufp|probe-qtee|probe-qtee-diag|probe-qtee-services|fp-f2-status|clear-face|test-ufp|mode|lockscreen|store-compat>\n");
 	return 2;
 }

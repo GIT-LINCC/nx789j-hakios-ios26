@@ -75,6 +75,7 @@ static bool g_is_itunescloudd = false;
 static bool g_is_fp_guard_only = false;
 static bool g_is_akd = false;
 static bool g_is_mad = false;
+static bool g_is_installd = false;
 static bool g_needs_kc_compat = false;
 static bool g_fp_force_probe = false;
 static volatile int g_itunescloudd_all_done = 0;
@@ -1913,6 +1914,189 @@ rw_dd_sinf_file_fresh(int64_t file_mtime, int64_t now_sec, int64_t max_age_sec)
 	}
 	int64_t delta = (now_sec >= file_mtime) ? (now_sec - file_mtime) : (file_mtime - now_sec);
 	return delta <= max_age_sec;
+}
+
+/*
+ * App Store capability compatibility toggle helpers (pure C, host-testable):
+ * When /private/var/hakios_sapd/store_compat_all.txt enables high-tier reporting,
+ * AppStore and appstored see A19 Pro (0x8150) + full gaming/Metal/camera/sensor
+ * capabilities without altering global loader device-tree chip-id (0x8015), which
+ * Camera/ARKit calibration in inject_torch26.c relies on.
+ */
+#define RW_STORE_COMPAT_FLAG_PATH "/private/var/hakios_sapd/store_compat_all.txt"
+#define RW_STORE_COMPAT_CHIP_ID   0x8150LL
+
+static inline __attribute__((unused)) bool
+rw_store_compat_parse_flag(const char *s, size_t len)
+{
+	if (s == NULL || len == 0u) {
+		return false;
+	}
+	size_t i = 0u;
+	while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
+		i++;
+	}
+	size_t j = len;
+	while (j > i && (s[j - 1u] == ' ' || s[j - 1u] == '\t' || s[j - 1u] == '\r' || s[j - 1u] == '\n' || s[j - 1u] == '\0')) {
+		j--;
+	}
+	size_t n = j - i;
+	if (n == 1u && s[i] == '1') {
+		return true;
+	}
+	if (n == 2u && (s[i] == 'o' || s[i] == 'O') && (s[i + 1u] == 'n' || s[i + 1u] == 'N')) {
+		return true;
+	}
+	if (n == 3u && (s[i] == 'y' || s[i] == 'Y') && (s[i + 1u] == 'e' || s[i + 1u] == 'E') && (s[i + 2u] == 's' || s[i + 2u] == 'S')) {
+		return true;
+	}
+	if (n == 4u && (s[i] == 't' || s[i] == 'T') && (s[i + 1u] == 'r' || s[i + 1u] == 'R') && (s[i + 2u] == 'u' || s[i + 2u] == 'U') && (s[i + 3u] == 'e' || s[i + 3u] == 'E')) {
+		return true;
+	}
+	return false;
+}
+
+static inline __attribute__((unused)) bool
+rw_store_compat_bool_override(const char *key, bool *out_val)
+{
+	static const char *const kTrueCaps[] = {
+		"iphone-performance-gaming-tier",
+		"iphone-ipad-minimum-performance-a12",
+		"DeviceSupportsRaytracing",
+		"DeviceSupportsMeshShaders",
+		"DeviceSupportsMetalFX",
+		"DeviceSupports10BitHDR",
+		"DeviceSupportsHDR",
+		"arm64",
+		"arm64e",
+		"64-bit-arm",
+		"metal",
+		"opengles-1",
+		"opengles-2",
+		"opengles-3",
+		"arkit",
+		"gamekit",
+		"gyroscope",
+		"accelerometer",
+		"magnetometer",
+		"front-facing-camera",
+		"rear-facing-camera",
+		"still-camera",
+		"auto-focus-camera",
+		"video-camera",
+		"camera-flash",
+		"wifi",
+		"bluetooth",
+		"bluetooth-le",
+		"location-services",
+		"gps",
+		"nfc",
+		"healthkit",
+		"telephony",
+		"sms",
+		"microphone",
+		"speaker",
+		"peer-peer",
+	};
+	if (key == NULL || key[0] == '\0') {
+		return false;
+	}
+	for (size_t i = 0u; i < sizeof(kTrueCaps) / sizeof(kTrueCaps[0]); i++) {
+		if (strcmp(key, kTrueCaps[i]) == 0) {
+			if (out_val != NULL) {
+				*out_val = true;
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline __attribute__((unused)) bool
+rw_store_compat_i64_override(const char *key, int64_t *out_val)
+{
+	if (key == NULL || key[0] == '\0') {
+		return false;
+	}
+	if (strcmp(key, "ChipID") == 0) {
+		if (out_val != NULL) {
+			*out_val = RW_STORE_COMPAT_CHIP_ID;
+		}
+		return true;
+	}
+	return false;
+}
+
+static inline __attribute__((unused)) bool
+rw_arm64_is_branch_or_ret(uint32_t insn)
+{
+	if ((insn & 0xfc000000u) == 0x14000000u) {
+		return true; /* B <imm26> */
+	}
+	if ((insn & 0xfffffc1fu) == 0xd61f0000u || (insn & 0xfffffc1fu) == 0xd65f0000u) {
+		return true; /* BR / RET Xn */
+	}
+	if (insn == 0xd65f0fffu || insn == 0xd65f0bffu) {
+		return true; /* RETAA / RETAB */
+	}
+	return false;
+}
+
+static inline __attribute__((unused)) bool
+rw_arm64_decode_b(uint64_t pc, uint32_t insn, uint64_t *out_target)
+{
+	if ((insn & 0xfc000000u) != 0x14000000u || out_target == NULL) {
+		return false;
+	}
+	int32_t imm26 = (int32_t)(insn & 0x03ffffffu);
+	if ((imm26 & 0x02000000) != 0) {
+		imm26 |= (int32_t)0xfc000000u;
+	}
+	*out_target = pc + (uint64_t)((int64_t)imm26 << 2);
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_arm64_safe_for_mshook(const uint32_t *insns, size_t count)
+{
+	if (insns == NULL || count < 4u) {
+		return false;
+	}
+	for (size_t i = 0u; i < 4u; i++) {
+		if (rw_arm64_is_branch_or_ret(insns[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_mg_pick_hook_pc(
+    uint64_t sym_pc,
+    const uint32_t *sym_insns,
+    size_t sym_count,
+    uint64_t *out_pc,
+    bool *out_followed_thunk)
+{
+	if (out_followed_thunk != NULL) {
+		*out_followed_thunk = false;
+	}
+	if (sym_pc == 0ULL || sym_insns == NULL || out_pc == NULL) {
+		return false;
+	}
+	if (sym_count >= 4u && rw_arm64_safe_for_mshook(sym_insns, sym_count)) {
+		*out_pc = sym_pc;
+		return true;
+	}
+	/* MGCopyAnswer on iOS 26 is an 8-byte thunk: mov x1, #0; b <MGCopyAnswer_internal> */
+	if (sym_count >= 2u && sym_insns[0] == 0xd2800001u &&
+	    rw_arm64_decode_b(sym_pc + 4ULL, sym_insns[1], out_pc)) {
+		if (out_followed_thunk != NULL) {
+			*out_followed_thunk = true;
+		}
+		return true;
+	}
+	return false;
 }
 /* END RW_V54_AUTH_LOGIC */
 
@@ -4557,6 +4741,278 @@ install_akd_kc_hooks(void)
 	if (g_store_verbose) {
 		rw_log("redwood_store[%s]: installed SecItemAdd/SecItemUpdate protection-class mapping\n", g_proc);
 	}
+}
+
+static pthread_mutex_t g_store_compat_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_store_compat_last_check_ns = -1;
+static bool g_store_compat_cached_on = false;
+static bool g_store_compat_mg_done = false;
+
+static bool
+rw_store_compat_enabled(void)
+{
+	struct timespec ts;
+	int64_t now_ns = 0;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		now_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+	}
+	pthread_mutex_lock(&g_store_compat_mu);
+	if (g_store_compat_last_check_ns >= 0 && now_ns > 0 &&
+	    (now_ns - g_store_compat_last_check_ns) < 3000000000LL) {
+		bool cached = g_store_compat_cached_on;
+		pthread_mutex_unlock(&g_store_compat_mu);
+		return cached;
+	}
+	bool enabled = false;
+	int fd = rw_open_retry(RW_STORE_COMPAT_FLAG_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+			char buf[32];
+			ssize_t n;
+			do {
+				n = read(fd, buf, sizeof(buf) - 1u);
+			} while (n < 0 && errno == EINTR);
+			if (n > 0) {
+				buf[n] = '\0';
+				enabled = rw_store_compat_parse_flag(buf, (size_t)n);
+			}
+		}
+		close(fd);
+	}
+	g_store_compat_cached_on = enabled;
+	g_store_compat_last_check_ns = now_ns;
+	pthread_mutex_unlock(&g_store_compat_mu);
+	return enabled;
+}
+
+static bool
+rw_cfstring_to_cstr(CFStringRef key, char *buf, size_t cap)
+{
+	if (key == NULL || buf == NULL || cap == 0u) {
+		return false;
+	}
+	if (CFGetTypeID(key) != CFStringGetTypeID()) {
+		return false;
+	}
+	return CFStringGetCString(key, buf, (CFIndex)cap, kCFStringEncodingUTF8) ? true : false;
+}
+
+static CFTypeRef (*orig_MGCopyAnswer)(CFStringRef, CFDictionaryRef);
+static CFTypeRef
+hook_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
+{
+	if (rw_store_compat_enabled()) {
+		char kbuf[128];
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf))) {
+			int64_t i64v = 0;
+			if (rw_store_compat_i64_override(kbuf, &i64v)) {
+				return CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &i64v);
+			}
+			bool bval = false;
+			if (rw_store_compat_bool_override(kbuf, &bval)) {
+				CFBooleanRef ref = bval ? kCFBooleanTrue : kCFBooleanFalse;
+				CFRetain(ref);
+				return ref;
+			}
+		}
+	}
+	return orig_MGCopyAnswer != NULL ? orig_MGCopyAnswer(key, options) : NULL;
+}
+
+static CFTypeRef (*orig_MGCopyAnswerWithError)(CFStringRef, CFDictionaryRef, int *);
+static CFTypeRef
+hook_MGCopyAnswerWithError(CFStringRef key, CFDictionaryRef options, int *outError)
+{
+	if (rw_store_compat_enabled()) {
+		char kbuf[128];
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf))) {
+			int64_t i64v = 0;
+			if (rw_store_compat_i64_override(kbuf, &i64v)) {
+				if (outError != NULL) {
+					*outError = 0;
+				}
+				return CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &i64v);
+			}
+			bool bval = false;
+			if (rw_store_compat_bool_override(kbuf, &bval)) {
+				if (outError != NULL) {
+					*outError = 0;
+				}
+				CFBooleanRef ref = bval ? kCFBooleanTrue : kCFBooleanFalse;
+				CFRetain(ref);
+				return ref;
+			}
+		}
+	}
+	return orig_MGCopyAnswerWithError != NULL ? orig_MGCopyAnswerWithError(key, options, outError) : NULL;
+}
+
+static Boolean (*orig_MGGetBoolAnswer)(CFStringRef);
+static Boolean
+hook_MGGetBoolAnswer(CFStringRef key)
+{
+	if (rw_store_compat_enabled()) {
+		char kbuf[128];
+		bool bval = false;
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    rw_store_compat_bool_override(kbuf, &bval)) {
+			return bval ? true : false;
+		}
+	}
+	return orig_MGGetBoolAnswer != NULL ? orig_MGGetBoolAnswer(key) : false;
+}
+
+static SInt32 (*orig_MGGetSInt32Answer)(CFStringRef, SInt32);
+static SInt32
+hook_MGGetSInt32Answer(CFStringRef key, SInt32 defaultVal)
+{
+	if (rw_store_compat_enabled()) {
+		char kbuf[128];
+		int64_t i64v = 0;
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    rw_store_compat_i64_override(kbuf, &i64v)) {
+			return (SInt32)i64v;
+		}
+	}
+	return orig_MGGetSInt32Answer != NULL ? orig_MGGetSInt32Answer(key, defaultVal) : defaultVal;
+}
+
+static SInt64 (*orig_MGGetSInt64Answer)(CFStringRef, SInt64);
+static SInt64
+hook_MGGetSInt64Answer(CFStringRef key, SInt64 defaultVal)
+{
+	if (rw_store_compat_enabled()) {
+		char kbuf[128];
+		int64_t i64v = 0;
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    rw_store_compat_i64_override(kbuf, &i64v)) {
+			return (SInt64)i64v;
+		}
+	}
+	return orig_MGGetSInt64Answer != NULL ? orig_MGGetSInt64Answer(key, defaultVal) : defaultVal;
+}
+
+static void *
+rw_mg_safe_hook_ptr(void *fn)
+{
+	if (fn == NULL) {
+		return NULL;
+	}
+	uint64_t raw_pc = (uint64_t)(uintptr_t)ptrauth_strip(fn, ptrauth_key_function_pointer);
+	const uint32_t *insns = (const uint32_t *)(uintptr_t)raw_pc;
+	uint64_t target_pc = 0ULL;
+	bool followed = false;
+	if (!rw_mg_pick_hook_pc(raw_pc, insns, 4u, &target_pc, &followed)) {
+		return NULL;
+	}
+	if (followed) {
+		const uint32_t *tinsns = (const uint32_t *)(uintptr_t)target_pc;
+		if (!rw_arm64_safe_for_mshook(tinsns, 4u)) {
+			return NULL;
+		}
+		return ptrauth_sign_unauthenticated((void *)(uintptr_t)target_pc,
+		    ptrauth_key_function_pointer, 0);
+	}
+	return fn;
+}
+
+static CFDictionaryRef (*orig_MICheckCapabilitiesMatch)(CFTypeRef, CFDictionaryRef);
+static CFDictionaryRef
+hook_MICheckCapabilitiesMatch(CFTypeRef caps, CFDictionaryRef options)
+{
+	if (rw_store_compat_enabled()) {
+		CFStringRef k = CFSTR("CapabilitiesMatch");
+		CFBooleanRef v = kCFBooleanTrue;
+		return CFDictionaryCreate(kCFAllocatorDefault,
+		    (const void **)&k, (const void **)&v, 1,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+	return orig_MICheckCapabilitiesMatch != NULL ? orig_MICheckCapabilitiesMatch(caps, options) : NULL;
+}
+
+static id (*orig_mi_check_caps)(id, SEL, id, id, NSError *__autoreleasing *);
+static id
+hook_mi_check_caps(id self, SEL _cmd, id caps, id options, NSError *__autoreleasing *error)
+{
+	if (rw_store_compat_enabled()) {
+		if (error != NULL) {
+			*error = nil;
+		}
+		return @{ @"CapabilitiesMatch": @YES };
+	}
+	return orig_mi_check_caps != NULL ? orig_mi_check_caps(self, _cmd, caps, options, error) : nil;
+}
+
+static void
+install_store_compat_mg_hooks(void)
+{
+	if (!g_is_appstore && !g_is_appstored && !g_is_installd) {
+		return;
+	}
+	pthread_mutex_lock(&g_store_compat_mu);
+	if (g_store_compat_mg_done) {
+		pthread_mutex_unlock(&g_store_compat_mu);
+		return;
+	}
+	g_store_compat_mg_done = true;
+	pthread_mutex_unlock(&g_store_compat_mu);
+
+	int hooked = 0;
+	int mi_hooked = 0;
+	rw_mshook_fn_t mshook = rw_resolve_mshook();
+	if (mshook != NULL) {
+		void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY | RTLD_LOCAL);
+		if (mg != NULL) {
+			void *fn_copy = rw_mg_safe_hook_ptr(dlsym(mg, "MGCopyAnswer"));
+			if (fn_copy != NULL) {
+				mshook(fn_copy, (void *)hook_MGCopyAnswer, (void **)&orig_MGCopyAnswer);
+				hooked++;
+			}
+			void *fn_copy_err = rw_mg_safe_hook_ptr(dlsym(mg, "MGCopyAnswerWithError"));
+			if (fn_copy_err != NULL) {
+				mshook(fn_copy_err, (void *)hook_MGCopyAnswerWithError, (void **)&orig_MGCopyAnswerWithError);
+				hooked++;
+			}
+			void *fn_bool = rw_mg_safe_hook_ptr(dlsym(mg, "MGGetBoolAnswer"));
+			if (fn_bool != NULL) {
+				mshook(fn_bool, (void *)hook_MGGetBoolAnswer, (void **)&orig_MGGetBoolAnswer);
+				hooked++;
+			}
+			void *fn_i32 = rw_mg_safe_hook_ptr(dlsym(mg, "MGGetSInt32Answer"));
+			if (fn_i32 != NULL) {
+				mshook(fn_i32, (void *)hook_MGGetSInt32Answer, (void **)&orig_MGGetSInt32Answer);
+				hooked++;
+			}
+			void *fn_i64 = rw_mg_safe_hook_ptr(dlsym(mg, "MGGetSInt64Answer"));
+			if (fn_i64 != NULL) {
+				mshook(fn_i64, (void *)hook_MGGetSInt64Answer, (void **)&orig_MGGetSInt64Answer);
+				hooked++;
+			}
+		} else {
+			rw_log("redwood_store[%s]: dlopen libMobileGestalt failed\n", g_proc);
+		}
+		void *mi = dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation",
+		    RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+		if (mi != NULL) {
+			void *fn_mi = rw_mg_safe_hook_ptr(dlsym(mi, "MobileInstallationCheckCapabilitiesMatch"));
+			if (fn_mi != NULL) {
+				mshook(fn_mi, (void *)hook_MICheckCapabilitiesMatch, (void **)&orig_MICheckCapabilitiesMatch);
+				mi_hooked++;
+			}
+		}
+	} else {
+		rw_log("redwood_store[%s]: libsubstrate not present, skipping store_compat MG hooks\n", g_proc);
+	}
+	if (g_is_installd && objc_getClass("MICapabilitiesManager") != Nil) {
+		if (rw_hook_method("MICapabilitiesManager", "checkCapabilities:withOptions:error:",
+		    false, (IMP)hook_mi_check_caps, (IMP *)&orig_mi_check_caps)) {
+			mi_hooked++;
+		}
+	}
+	bool active = rw_store_compat_enabled();
+	rw_log("redwood_store[%s]: store_compat_all mg=%d mi=%d active=%d (chip=0x%llx)\n",
+	    g_proc, hooked, mi_hooked, active ? 1 : 0, (unsigned long long)RW_STORE_COMPAT_CHIP_ID);
 }
 
 /* ============================================================================
@@ -9445,9 +9901,14 @@ redwood_store26_init(void)
 	g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc);
 	g_is_akd = (strcmp(g_proc, "akd") == 0);
 	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
+	g_is_installd = (strcmp(g_proc, "installd") == 0 || strcmp(g_proc, "installcoordinationd") == 0);
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
 	if (g_is_mad) {
 		install_mad_hooks();
+		return;
+	}
+	if (g_is_installd) {
+		install_store_compat_mg_hooks();
 		return;
 	}
 	if (g_is_passd) {
@@ -9512,6 +9973,7 @@ redwood_store26_init(void)
 	}
 	install_akd_kc_hooks();
 	install_fp_ipc_hooks();
+	install_store_compat_mg_hooks();
 	if (rw_store_should_log_boot_banner(g_is_appstored, g_is_appstore, g_store_verbose)) {
 		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 		rw_log("redwood_store[%s]: loaded (store=%d appstore=%d akd=%d kc=%d sf=%s hooks=%s)\n",
