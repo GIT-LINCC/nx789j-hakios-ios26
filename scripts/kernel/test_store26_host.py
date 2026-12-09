@@ -196,6 +196,20 @@ def gate1_static_and_lf() -> None:
     assert "AAAbsintheSigner" in mtxt and "signatureForData:completion:" in mtxt
     assert "rw_nac_signer_parse_conf" in mtxt and "/private/var/hakios_sapd/nac_signer.conf" in mtxt
     assert "rw_aa_should_skip_absinthe_ex" in mtxt
+    # Stage 1B cdpd non-SEP guard (strictly g_is_cdpd early-return, never hooks clearFollowUp/sign-out)
+    assert 'g_is_cdpd = (strcmp(g_proc, "cdpd") == 0);' in mtxt
+    assert "install_cdpd_hooks" in mtxt and "rw_cdpd_should_short_circuit" in mtxt
+    assert "/private/var/hakios_sapd/cdpd_guard.txt" in mtxt and "rw_cdpd_guard_parse_flag" in mtxt
+    assert "CDPDClientHandler" in mtxt and "handleCloudDataProtectionStateWithContext:uiProvider:completion:" in mtxt
+    assert "repairCloudDataProtectionStateWithContext:uiProvider:completion:" in mtxt
+    assert "repairPDPStateWithContext:uiProvider:completion:" in mtxt
+    assert "shouldPerformRepairForContext:forceFetch:completion:" in mtxt
+    assert "shouldPerformAuthenticatedRepairForContext:forceFetch:completion:" in mtxt
+    assert "shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:" in mtxt
+    assert "postFollowUpWithContext:completion:" in mtxt
+    assert "CDPDStateMachine" in mtxt and "shouldAllowCDPEnrollment" in mtxt
+    assert 'rw_hook_method("CDPDClientHandler",\n\t\t    "clearFollowUpWithContext:completion:"' not in mtxt
+    assert '"clearFollowUpWithContext:completion:"' not in mtxt
     # Wave 9+11+12 regression guards: no bogus ipatool client header & no raw password fallback for X-Token in PART 4C
     assert "me.majd.ipatool" not in mtxt
     part4c_idx = mtxt.index("PART 4C")
@@ -1420,6 +1434,59 @@ int main(void) {
     assert(rw_nac_signer_parse_conf(nac_nul, sizeof(nac_nul) - 1u, &nconf) == false && !nconf.bridge_enabled);
     assert(rw_nac_signer_parse_conf("", 0u, &nconf) == false && !nconf.bridge_enabled);
     assert(rw_nac_signer_parse_conf(NULL, 10u, &nconf) == false && !nconf.bridge_enabled);
+
+    /* Stage 1B cdpd non-SEP guard: process scoping, opt-out flag parser & op decision matrix */
+    assert(rw_proc_is_cdpd_only("cdpd") == true);
+    assert(rw_proc_is_cdpd_only("akd") == false);
+    assert(rw_proc_is_cdpd_only("Preferences") == false);
+    assert(rw_proc_is_cdpd_only("cloudd") == false);
+    assert(rw_proc_is_cdpd_only("") == false);
+    assert(rw_proc_is_cdpd_only(NULL) == false);
+
+    assert(rw_cdpd_guard_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 2LL) == true);
+    assert(rw_cdpd_guard_validate_stat(RW_POSIX_MODE_IFREG | 0600u, 0LL) == true);
+    assert(rw_cdpd_guard_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 64LL) == true);
+    assert(rw_cdpd_guard_validate_stat(RW_POSIX_MODE_IFREG | 0644u, 65LL) == false);
+    assert(rw_cdpd_guard_validate_stat(RW_POSIX_MODE_IFREG | 0664u, 2LL) == false);
+    assert(rw_cdpd_guard_validate_stat(RW_POSIX_MODE_IFREG | 0646u, 2LL) == false);
+    assert(rw_cdpd_guard_validate_stat(0010000u | 0644u, 2LL) == false); /* FIFO */
+
+    /* Default ON when empty/NULL/comment/1/on/true/yes; OFF only on explicit 0/off/false/no */
+    assert(rw_cdpd_guard_parse_flag(NULL, 0u) == true);
+    assert(rw_cdpd_guard_parse_flag("", 0u) == true);
+    assert(rw_cdpd_guard_parse_flag("# disabled?\n", 12u) == true);
+    assert(rw_cdpd_guard_parse_flag("1\n", 2u) == true);
+    assert(rw_cdpd_guard_parse_flag("  ON \r\n", 7u) == true);
+    assert(rw_cdpd_guard_parse_flag("true", 4u) == true);
+    assert(rw_cdpd_guard_parse_flag("yes", 3u) == true);
+    assert(rw_cdpd_guard_parse_flag("garbage", 7u) == true);
+    assert(rw_cdpd_guard_parse_flag("0\n", 2u) == false);
+    assert(rw_cdpd_guard_parse_flag("  0 \r\n", 6u) == false);
+    assert(rw_cdpd_guard_parse_flag("off\n", 4u) == false);
+    assert(rw_cdpd_guard_parse_flag("FALSE", 5u) == false);
+    assert(rw_cdpd_guard_parse_flag("no", 2u) == false);
+
+    /* Decision matrix: interactive UI prompts short-circuited; non-interactive/sign-out/clearFollowUp NEVER blocked */
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_HANDLE_STATE, true) == true);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_HANDLE_STATE, false) == false);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_REPAIR_CDP, true) == true);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_REPAIR_CDP, false) == false);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_REPAIR_PDP, true) == true);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_REPAIR_PDP, false) == false);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_SHOULD_REPAIR, false) == true);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_SHOULD_AUTH_REPAIR, false) == true);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_SHOULD_SILENT_ESCROW, false) == true);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_POST_FOLLOWUP, false) == true);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_ALLOW_ENROLLMENT, false) == true);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_CLEAR_FOLLOWUP, true) == false);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_CLEAR_FOLLOWUP, false) == false);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_SIGN_OUT_CLEANUP, true) == false);
+    assert(rw_cdpd_should_short_circuit(true, true, RW_CDPD_OP_SIGN_OUT_CLEANUP, false) == false);
+    /* Guard disabled ("0") or non-cdpd process -> 100% passthrough */
+    assert(rw_cdpd_should_short_circuit(true, false, RW_CDPD_OP_HANDLE_STATE, true) == false);
+    assert(rw_cdpd_should_short_circuit(true, false, RW_CDPD_OP_SHOULD_REPAIR, false) == false);
+    assert(rw_cdpd_should_short_circuit(false, true, RW_CDPD_OP_HANDLE_STATE, true) == false);
+    assert(rw_cdpd_should_short_circuit(false, true, RW_CDPD_OP_ALLOW_ENROLLMENT, false) == false);
 
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;

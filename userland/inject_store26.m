@@ -80,6 +80,7 @@ static bool g_is_fp_guard_only = false;
 static bool g_is_akd = false;
 static bool g_is_mad = false;
 static bool g_is_installd = false;
+static bool g_is_cdpd = false;
 static bool g_needs_kc_compat = false;
 static bool g_fp_force_probe = false;
 static volatile int g_itunescloudd_all_done = 0;
@@ -2524,6 +2525,112 @@ rw_nac_signer_parse_conf(const char *raw, size_t raw_len, rw_nac_signer_conf_t *
 		memcpy(out->nonce, parsed_nonce, strlen(parsed_nonce) + 1u);
 	}
 	return out->bridge_enabled || out->diag_enabled;
+}
+
+/*
+ * Stage 1B cdpd non-SEP guard helpers (/private/var/hakios_sapd/cdpd_guard.txt).
+ * Default ON when file is absent; writing "0"/"off"/"false"/"no" disables the guard
+ * for 100% native passthrough. Never blocks sign-out, FollowUp clear, or non-interactive queries.
+ */
+#define RW_CDPD_GUARD_PATH            "/private/var/hakios_sapd/cdpd_guard.txt"
+#define RW_CDPD_GUARD_MAX_BYTES       64LL
+#define RW_CDPD_GUARD_CACHE_TTL_MS    5000LL
+
+typedef enum {
+	RW_CDPD_OP_HANDLE_STATE = 0,
+	RW_CDPD_OP_REPAIR_CDP = 1,
+	RW_CDPD_OP_REPAIR_PDP = 2,
+	RW_CDPD_OP_SHOULD_REPAIR = 3,
+	RW_CDPD_OP_SHOULD_AUTH_REPAIR = 4,
+	RW_CDPD_OP_SHOULD_SILENT_ESCROW = 5,
+	RW_CDPD_OP_POST_FOLLOWUP = 6,
+	RW_CDPD_OP_ALLOW_ENROLLMENT = 7,
+	RW_CDPD_OP_CLEAR_FOLLOWUP = 8,
+	RW_CDPD_OP_SIGN_OUT_CLEANUP = 9,
+} rw_cdpd_op_t;
+
+static inline __attribute__((unused)) bool
+rw_proc_is_cdpd_only(const char *proc)
+{
+	return proc != NULL && strcmp(proc, "cdpd") == 0;
+}
+
+static inline __attribute__((unused)) bool
+rw_cdpd_guard_validate_stat(uint32_t st_mode, int64_t st_size)
+{
+	if ((st_mode & RW_POSIX_MODE_IFMT) != RW_POSIX_MODE_IFREG) {
+		return false;
+	}
+	if ((st_mode & (RW_POSIX_MODE_IWGRP | RW_POSIX_MODE_IWOTH)) != 0u) {
+		return false;
+	}
+	if (st_size < 0LL || st_size > RW_CDPD_GUARD_MAX_BYTES) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Parse /private/var/hakios_sapd/cdpd_guard.txt:
+ *   - Default ON (true) when missing/empty/comment-only/unrecognized.
+ *   - Explicit "0" / "off" / "false" / "no" (case-insensitive) -> OFF (false).
+ *   - Explicit "1" / "on" / "true" / "yes" -> ON (true).
+ */
+static inline __attribute__((unused)) bool
+rw_cdpd_guard_parse_flag(const char *raw, size_t len)
+{
+	if (raw == NULL || len == 0u) {
+		return true;
+	}
+	size_t s = 0u;
+	while (s < len && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\r' || raw[s] == '\n')) {
+		s++;
+	}
+	if (s >= len || raw[s] == '#') {
+		return true;
+	}
+	size_t e = s;
+	while (e < len && raw[e] != '\r' && raw[e] != '\n' && raw[e] != ' ' && raw[e] != '\t') {
+		e++;
+	}
+	bool val = true;
+	if (rw_nac_parse_bool_tok(raw + s, e - s, &val)) {
+		return val;
+	}
+	return true;
+}
+
+/*
+ * Decide whether cdpd guard should short-circuit an operation:
+ *   - Strictly limited to cdpd when guard_enabled == true.
+ *   - Interactive state/repair ops (HANDLE_STATE, REPAIR_CDP, REPAIR_PDP) short-circuit
+ *     ONLY when has_ui_provider == true; non-interactive (uiProvider == nil) ALWAYS pass through.
+ *   - Repair-check / silent-escrow / post-followup / enrollment ops short-circuit to prevent
+ *     Octagon interactive prompts and background repair storms.
+ *   - Sign-out, cleanup, and clearFollowUp ops NEVER short-circuit.
+ */
+static inline __attribute__((unused)) bool
+rw_cdpd_should_short_circuit(bool is_cdpd, bool guard_enabled, rw_cdpd_op_t op, bool has_ui_provider)
+{
+	if (!is_cdpd || !guard_enabled) {
+		return false;
+	}
+	switch (op) {
+	case RW_CDPD_OP_HANDLE_STATE:
+	case RW_CDPD_OP_REPAIR_CDP:
+	case RW_CDPD_OP_REPAIR_PDP:
+		return has_ui_provider;
+	case RW_CDPD_OP_SHOULD_REPAIR:
+	case RW_CDPD_OP_SHOULD_AUTH_REPAIR:
+	case RW_CDPD_OP_SHOULD_SILENT_ESCROW:
+	case RW_CDPD_OP_POST_FOLLOWUP:
+	case RW_CDPD_OP_ALLOW_ENROLLMENT:
+		return true;
+	case RW_CDPD_OP_CLEAR_FOLLOWUP:
+	case RW_CDPD_OP_SIGN_OUT_CLEANUP:
+	default:
+		return false;
+	}
 }
 /* END RW_V54_AUTH_LOGIC */
 
@@ -10720,6 +10827,284 @@ install_passd_hooks(void)
 }
 
 /* ============================================================================
+ * PART 4D: cdpd non-SEP interactive CDP/Octagon guard (strictly g_is_cdpd only)
+ *
+ * Verified against 23G90 live CoreCDP/CoreCDPInternal CDPDaemonProtocol:
+ *   - Short-circuits interactive UI prompts during iCloud sign-in/repair so
+ *     Settings never deadlocks on "enter other device passcode / approve iPhone".
+ *   - Preserves ALL non-interactive queries (uiProvider == nil), sign-out,
+ *     local cleanup, and clearFollowUpWithContext:completion: 100% untouched.
+ *   - Default ON; write "0" to /private/var/hakios_sapd/cdpd_guard.txt for
+ *     instant 100% native passthrough without reboot.
+ * ============================================================================ */
+
+static pthread_mutex_t g_cdpd_guard_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_cdpd_guard_cached_at_ms = 0LL;
+static bool g_cdpd_guard_cached_val = true;
+static uint32_t g_cdpd_log_cnt = 0;
+
+static bool
+rw_cdpd_guard_is_enabled(void)
+{
+	int64_t now_ms = rw_monotonic_ms();
+	pthread_mutex_lock(&g_cdpd_guard_mu);
+	if (rw_cache_is_fresh(g_cdpd_guard_cached_at_ms, now_ms, RW_CDPD_GUARD_CACHE_TTL_MS)) {
+		bool val = g_cdpd_guard_cached_val;
+		pthread_mutex_unlock(&g_cdpd_guard_mu);
+		return val;
+	}
+	pthread_mutex_unlock(&g_cdpd_guard_mu);
+
+	bool enabled = true;
+	int fd = rw_open_retry(RW_CDPD_GUARD_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 &&
+		    rw_cdpd_guard_validate_stat((uint32_t)st.st_mode, (int64_t)st.st_size)) {
+			char raw[RW_CDPD_GUARD_MAX_BYTES + 1];
+			ssize_t n;
+			do {
+				n = read(fd, raw, (size_t)RW_CDPD_GUARD_MAX_BYTES);
+			} while (n < 0 && errno == EINTR);
+			if (n > 0) {
+				raw[n] = '\0';
+				enabled = rw_cdpd_guard_parse_flag(raw, (size_t)n);
+			}
+		}
+		close(fd);
+	}
+
+	pthread_mutex_lock(&g_cdpd_guard_mu);
+	g_cdpd_guard_cached_at_ms = now_ms;
+	g_cdpd_guard_cached_val = enabled;
+	pthread_mutex_unlock(&g_cdpd_guard_mu);
+	return enabled;
+}
+
+/* CDPDClientHandler: v40@0:8@"CDPContext"16@"<CDPStateUIProviderInternal>"24@?<v@?BB@"NSError">32 */
+static void (*orig_cdpd_handle_state)(id, SEL, id, id, void (^)(BOOL, BOOL, NSError *));
+static void
+hook_cdpd_handle_state(id self, SEL _cmd, id ctx, id uiProvider,
+    void (^completion)(BOOL, BOOL, NSError *))
+{
+	if (rw_cdpd_should_short_circuit(g_is_cdpd, rw_cdpd_guard_is_enabled(),
+	        RW_CDPD_OP_HANDLE_STATE, uiProvider != nil)) {
+		if (__atomic_fetch_add(&g_cdpd_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+			rw_log("redwood_store[cdpd]: handleCloudDataProtectionState interactive -> short-circuit (complete=1, cdp=0)\n");
+		}
+		if (completion != nil) {
+			void (^cb)(BOOL, BOOL, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(YES, NO, nil);
+			});
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL, id, id, void (^)(BOOL, BOOL, NSError *)) =
+	    __atomic_load_n(&orig_cdpd_handle_state, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, ctx, uiProvider, completion);
+	}
+}
+
+/* CDPDClientHandler: v40@0:8@"CDPContext"16@"<CDPStateUIProviderInternal>"24@?<v@?B@"NSError">32 */
+static void (*orig_cdpd_repair_cdp)(id, SEL, id, id, void (^)(BOOL, NSError *));
+static void
+hook_cdpd_repair_cdp(id self, SEL _cmd, id ctx, id uiProvider,
+    void (^completion)(BOOL, NSError *))
+{
+	if (rw_cdpd_should_short_circuit(g_is_cdpd, rw_cdpd_guard_is_enabled(),
+	        RW_CDPD_OP_REPAIR_CDP, uiProvider != nil)) {
+		if (__atomic_fetch_add(&g_cdpd_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+			rw_log("redwood_store[cdpd]: repairCloudDataProtectionState interactive -> short-circuit (ok=1)\n");
+		}
+		if (completion != nil) {
+			void (^cb)(BOOL, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(YES, nil);
+			});
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL, id, id, void (^)(BOOL, NSError *)) =
+	    __atomic_load_n(&orig_cdpd_repair_cdp, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, ctx, uiProvider, completion);
+	}
+}
+
+/* CDPDClientHandler: v40@0:8@"CDPContext"16@"<CDPStateUIProviderInternal>"24@?<v@?B@"NSError">32 */
+static void (*orig_cdpd_repair_pdp)(id, SEL, id, id, void (^)(BOOL, NSError *));
+static void
+hook_cdpd_repair_pdp(id self, SEL _cmd, id ctx, id uiProvider,
+    void (^completion)(BOOL, NSError *))
+{
+	if (rw_cdpd_should_short_circuit(g_is_cdpd, rw_cdpd_guard_is_enabled(),
+	        RW_CDPD_OP_REPAIR_PDP, uiProvider != nil)) {
+		if (__atomic_fetch_add(&g_cdpd_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+			rw_log("redwood_store[cdpd]: repairPDPState interactive -> short-circuit (ok=1)\n");
+		}
+		if (completion != nil) {
+			void (^cb)(BOOL, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(YES, nil);
+			});
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL, id, id, void (^)(BOOL, NSError *)) =
+	    __atomic_load_n(&orig_cdpd_repair_pdp, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, ctx, uiProvider, completion);
+	}
+}
+
+/* CDPDClientHandler: v36@0:8@"CDPContext"16B24@?<v@?B@"NSError">28 */
+static void (*orig_cdpd_should_repair)(id, SEL, id, BOOL, void (^)(BOOL, NSError *));
+static void
+hook_cdpd_should_repair(id self, SEL _cmd, id ctx, BOOL forceFetch,
+    void (^completion)(BOOL, NSError *))
+{
+	if (rw_cdpd_should_short_circuit(g_is_cdpd, rw_cdpd_guard_is_enabled(),
+	        RW_CDPD_OP_SHOULD_REPAIR, false)) {
+		if (completion != nil) {
+			void (^cb)(BOOL, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(NO, nil);
+			});
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL, id, BOOL, void (^)(BOOL, NSError *)) =
+	    __atomic_load_n(&orig_cdpd_should_repair, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, ctx, forceFetch, completion);
+	}
+}
+
+/* CDPDClientHandler: v36@0:8@"CDPContext"16B24@?<v@?B@"NSError">28 */
+static void (*orig_cdpd_should_auth_repair)(id, SEL, id, BOOL, void (^)(BOOL, NSError *));
+static void
+hook_cdpd_should_auth_repair(id self, SEL _cmd, id ctx, BOOL forceFetch,
+    void (^completion)(BOOL, NSError *))
+{
+	if (rw_cdpd_should_short_circuit(g_is_cdpd, rw_cdpd_guard_is_enabled(),
+	        RW_CDPD_OP_SHOULD_AUTH_REPAIR, false)) {
+		if (completion != nil) {
+			void (^cb)(BOOL, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(NO, nil);
+			});
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL, id, BOOL, void (^)(BOOL, NSError *)) =
+	    __atomic_load_n(&orig_cdpd_should_auth_repair, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, ctx, forceFetch, completion);
+	}
+}
+
+/* CDPDClientHandler: Vv36@0:8@"CDPContext"16B24@?<v@?B@"NSError">28 */
+static void (*orig_cdpd_should_silent_escrow)(id, SEL, id, BOOL, void (^)(BOOL, NSError *));
+static void
+hook_cdpd_should_silent_escrow(id self, SEL _cmd, id ctx, BOOL usingCache,
+    void (^completion)(BOOL, NSError *))
+{
+	if (rw_cdpd_should_short_circuit(g_is_cdpd, rw_cdpd_guard_is_enabled(),
+	        RW_CDPD_OP_SHOULD_SILENT_ESCROW, false)) {
+		if (completion != nil) {
+			void (^cb)(BOOL, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(NO, nil);
+			});
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL, id, BOOL, void (^)(BOOL, NSError *)) =
+	    __atomic_load_n(&orig_cdpd_should_silent_escrow, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, ctx, usingCache, completion);
+	}
+}
+
+/* CDPDClientHandler: v32@0:8@"CDPFollowUpContext"16@?<v@?B@"NSError">24 */
+static void (*orig_cdpd_post_followup)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_cdpd_post_followup(id self, SEL _cmd, id fctx, void (^completion)(BOOL, NSError *))
+{
+	if (rw_cdpd_should_short_circuit(g_is_cdpd, rw_cdpd_guard_is_enabled(),
+	        RW_CDPD_OP_POST_FOLLOWUP, false)) {
+		if (__atomic_fetch_add(&g_cdpd_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+			rw_log("redwood_store[cdpd]: postFollowUpWithContext suppressed (clearFollowUp untouched)\n");
+		}
+		if (completion != nil) {
+			void (^cb)(BOOL, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(YES, nil);
+			});
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL, id, void (^)(BOOL, NSError *)) =
+	    __atomic_load_n(&orig_cdpd_post_followup, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, fctx, completion);
+	}
+}
+
+/* CDPDStateMachine: B16@0:8 */
+static BOOL (*orig_cdpd_allow_enroll)(id, SEL);
+static BOOL
+hook_cdpd_allow_enroll(id self, SEL _cmd)
+{
+	if (rw_cdpd_should_short_circuit(g_is_cdpd, rw_cdpd_guard_is_enabled(),
+	        RW_CDPD_OP_ALLOW_ENROLLMENT, false)) {
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_cdpd_allow_enroll, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd) : NO;
+}
+
+static void
+install_cdpd_hooks(void)
+{
+	if (!g_is_cdpd) {
+		return;
+	}
+	int cnt = 0;
+	if (objc_getClass("CDPDClientHandler") != Nil) {
+		cnt += rw_hook_method("CDPDClientHandler",
+		    "handleCloudDataProtectionStateWithContext:uiProvider:completion:",
+		    false, (IMP)hook_cdpd_handle_state, (IMP *)&orig_cdpd_handle_state) ? 1 : 0;
+		cnt += rw_hook_method("CDPDClientHandler",
+		    "repairCloudDataProtectionStateWithContext:uiProvider:completion:",
+		    false, (IMP)hook_cdpd_repair_cdp, (IMP *)&orig_cdpd_repair_cdp) ? 1 : 0;
+		cnt += rw_hook_method("CDPDClientHandler",
+		    "repairPDPStateWithContext:uiProvider:completion:",
+		    false, (IMP)hook_cdpd_repair_pdp, (IMP *)&orig_cdpd_repair_pdp) ? 1 : 0;
+		cnt += rw_hook_method("CDPDClientHandler",
+		    "shouldPerformRepairForContext:forceFetch:completion:",
+		    false, (IMP)hook_cdpd_should_repair, (IMP *)&orig_cdpd_should_repair) ? 1 : 0;
+		cnt += rw_hook_method("CDPDClientHandler",
+		    "shouldPerformAuthenticatedRepairForContext:forceFetch:completion:",
+		    false, (IMP)hook_cdpd_should_auth_repair, (IMP *)&orig_cdpd_should_auth_repair) ? 1 : 0;
+		cnt += rw_hook_method("CDPDClientHandler",
+		    "shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:",
+		    false, (IMP)hook_cdpd_should_silent_escrow, (IMP *)&orig_cdpd_should_silent_escrow) ? 1 : 0;
+		cnt += rw_hook_method("CDPDClientHandler",
+		    "postFollowUpWithContext:completion:",
+		    false, (IMP)hook_cdpd_post_followup, (IMP *)&orig_cdpd_post_followup) ? 1 : 0;
+	}
+	if (objc_getClass("CDPDStateMachine") != Nil) {
+		cnt += rw_hook_method("CDPDStateMachine",
+		    "shouldAllowCDPEnrollment",
+		    false, (IMP)hook_cdpd_allow_enroll, (IMP *)&orig_cdpd_allow_enroll) ? 1 : 0;
+	}
+	rw_record_boot_hooks(RW_GRP_AA, cnt);
+}
+
+/* ============================================================================
  * dyld image callback & constructor
  * ============================================================================ */
 
@@ -10999,6 +11384,7 @@ redwood_store26_init(void)
 	g_is_akd = (strcmp(g_proc, "akd") == 0);
 	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 	g_is_installd = (strcmp(g_proc, "installd") == 0 || strcmp(g_proc, "installcoordinationd") == 0);
+	g_is_cdpd = (strcmp(g_proc, "cdpd") == 0);
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
 	if (g_is_mad) {
 		install_mad_hooks();
@@ -11006,6 +11392,14 @@ redwood_store26_init(void)
 	}
 	if (g_is_installd) {
 		install_store_compat_mg_hooks();
+		return;
+	}
+	if (g_is_cdpd) {
+		install_cdpd_hooks();
+		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
+			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+			rw_log("redwood_store[cdpd]: loaded (cdpd_guard=1 hooks=%s)\n", hooks_buf);
+		}
 		return;
 	}
 	if (g_is_passd) {

@@ -245,6 +245,19 @@ CLOUDKIT_STORM_DISABLE_LABELS = frozenset({
     "com.apple.transparencyStaticKey",
 })
 
+# Stage 1B iCloud anti-lockout isolation (kept strictly separate from v56's 13-daemon list):
+# Local CoreADI / MidService (com.apple.adid) has no genuine Apple Silicon hardware FairPlay
+# identity on NX789J and returns -43004/-45061, which can trigger Apple account risk lockouts
+# (ec=-20209) during Settings iCloud sign-in while all Anisette requests already route through
+# redwood_anisetted.
+ICLOUD_RISK_ISOLATE_FILES = (
+    "com.apple.adid.plist",
+)
+
+ICLOUD_RISK_ISOLATE_LABELS = frozenset({
+    "com.apple.adid",
+})
+
 # Wave 20: Local client MachServices of com.apple.StatusKitAgent that MUST be sunk by
 # com.redwood.xpc-sink (held in pandora_sink, NEVER ImmediateRejectServices!) whenever
 # com.apple.StatusKitAgent is disabled. Without a live MachService endpoint, MobileSMS
@@ -2026,6 +2039,17 @@ def apply_to_launch_daemons_dir(
                     os.chmod(p, 0o644)
                 cloudkit_disabled[fname] = rep
     result["cloudkit_storm_disabled"] = cloudkit_disabled
+
+    icloud_risk_isolated: dict[str, Any] = {}
+    for fname in ICLOUD_RISK_ISOLATE_FILES:
+        p = ld_dir / fname
+        if p.is_file():
+            new_b, rep = patch_disable_cloudkit_storm_plist(p.read_bytes())
+            if not dry_run:
+                p.write_bytes(new_b)
+                os.chmod(p, 0o644)
+            icloud_risk_isolated[fname] = rep
+    result["icloud_risk_isolated"] = icloud_risk_isolated
 
     if xpc_sink_path.is_file():
         sk_plist_path = ld_dir / "com.apple.StatusKitAgent.plist"

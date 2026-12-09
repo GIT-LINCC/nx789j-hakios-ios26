@@ -69,6 +69,61 @@ python3 scripts/apns/apns_courier_bridge.py listen \
 
 ---
 
+## 四、虚拟机 macOS / 老 Intel Mac 实战步骤
+
+如果您有一台已正常登录 iCloud 的虚拟机 macOS（VMware / QEMU / 黑苹果）或老款 Intel Mac，可同时利用它完成 **APNs Token 探测/导出** 与 **一次性 `AAAbsintheSigner` NAC 登录签名协助**（登录成功落盘 `accountsd` 后即可断开 macOS）。
+
+### 4.1 探测并安全导出 macOS APNs 证书或活跃 Token
+
+将 `scripts/apns/` 拷贝至 macOS（仓库外目录），先做只读诊断：
+
+```bash
+python3 macos_apns_probe.py
+```
+
+- **若检测到活跃的 64-hex APNs Token（最省事，推荐先试模式 B）**：
+  ```bash
+  python3 macos_apns_probe.py --write-token-file /tmp/my_apns_token.txt
+  # 传回 Windows 宿主机后执行模式 B 导入 NX789J：
+  python3 scripts/apns/apns_courier_bridge.py import-token --token-file my_apns_token.txt
+  ```
+- **若检测到软件钥匙串中的 `Apple Push Services` 证书并希望直连 Courier（模式 A）**：
+  ```bash
+  sudo python3 macos_apns_probe.py --export-dir "$HOME/.local/share/nx789j-apns"
+  ```
+  成功导出 `identity.der` 与 `activation-private.der`（`0600`）后即可按上文模式 A 运行 `apns_courier_bridge.py derive --inject`。
+
+### 4.2 编译并运行 macOS `AAAbsintheSigner` 签名中继（Stage 1B）
+
+当 NX789J 真机在「设置 → 登录 Apple 账户」实测 SRP (`ec=0`) 后被 `setup.icloud.com` 要求合法 NAC 签名时，可在 macOS 侧启动 `macos_nac_relay` 协助完成一次性登录签名：
+
+1. **在 macOS 上编译并自检**（支持 `x86_64` 与 `arm64`，可选 `--universal`）：
+   ```bash
+   chmod +x build_macos_nac_relay.sh
+   ./build_macos_nac_relay.sh
+   ./macos_nac_relay --self-test
+   # 预期输出：NAC_RELAY_SELF_TEST=PASS sig_bytes=... sha256_8=... elapsed_ms=...
+   ```
+2. **启动本地 loopback 中继**（默认绑定 `127.0.0.1:19836`，自动生成一次性随机 nonce）：
+   ```bash
+   ./macos_nac_relay --port 19836
+   ```
+   （也可通过 `RW_NAC_NONCE=<8..128安全ASCII> ./macos_nac_relay --port 19836` 指定固定会话 nonce。）
+3. **建立从 NX789J `127.0.0.1:19836` 到 macOS `127.0.0.1:19836` 的反向转发**（经 Windows `hot.py tunnel 2222 127.0.0.1:22` + SSH 反向隧道）：
+   ```bash
+   # 在 macOS 上（通过 Windows 转发的 2222 端口连接 NX789J）：
+   ssh -N -R 19836:127.0.0.1:19836 -p 2222 root@<Windows局域网IP>
+   ```
+4. **在 NX789J 机内写入 root 属主的 `/private/var/hakios_sapd/nac_signer.conf`（权限 `0600`）**：
+   ```ini
+   endpoint=127.0.0.1:19836
+   nonce=<与 macos_nac_relay 一致的 nonce>
+   diag=1
+   ```
+5. 在 NX789J 上用**独立测试小号**完成一次「设置 → 登录 Apple 账户」；账号成功落盘 `accountsd` 后，删除 `/private/var/hakios_sapd/nac_signer.conf` 并关闭 `macos_nac_relay` 即可独立保留登录态。
+
+---
+
 ## 离线单元测试
 
 无需网络、无需真实证书与真机即可验证帧编解码、hex 校验/脱敏、Mock Courier 握手/重连/订阅/回执、原子持久化、安全注入与零秘密/纯 LF 约束：

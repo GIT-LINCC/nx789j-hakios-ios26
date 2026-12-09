@@ -2,6 +2,7 @@
 """Offline host unit tests for scripts/apns/apns_courier_bridge.py."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -14,6 +15,7 @@ import threading
 import unittest
 
 import apns_courier_bridge as apns
+import macos_apns_probe as mac_probe
 
 
 def _make_synthetic_token_bytes(seed: int, length: int = 32) -> bytes:
@@ -311,6 +313,153 @@ class TestAtomicPersistenceAndInjection(unittest.TestCase):
             self.assertEqual(rec["message_id_hex"], "deadbeef")
 
 
+class TestMacosApnsProbe(unittest.TestCase):
+    def test_parse_security_certs_output(self) -> None:
+        sample = (
+            "SHA-1 hash: " + ("AB" * 20) + "\n"
+            '    "labl"<blob>="Apple Push Services: com.apple.apsd"\n'
+            "SHA-1 hash: " + ("CD" * 20) + "\n"
+            '    "labl"<blob>="Some Other Cert"\n'
+        )
+        certs = mac_probe.parse_security_certs_output(sample)
+        self.assertEqual(len(certs), 2)
+        self.assertTrue(certs[0].is_push_cert)
+        self.assertEqual(certs[0].sha1, "ab" * 20)
+        self.assertFalse(certs[1].is_push_cert)
+
+    def test_extract_apns_tokens_skips_sha256_and_deduplicates(self) -> None:
+        tok_a = _make_synthetic_token_bytes(91, 32).hex()
+        tok_b = _make_synthetic_token_bytes(92, 32).hex()
+        fake_sha = _make_synthetic_token_bytes(93, 32).hex()
+        spaced_a = " ".join(tok_a[i : i + 8] for i in range(0, 64, 8)).upper()
+        log_text = (
+            f"apsd: publicToken = <{spaced_a}>\n"
+            f"apsd: sha256={fake_sha}\n"
+            f"apsd: deviceToken: {tok_b}\n"
+            f"apsd: duplicate token={tok_a}\n"
+        )
+        found = mac_probe.extract_apns_tokens_from_text(log_text)
+        self.assertEqual(found, [tok_a, tok_b])
+
+    def test_pem_cert_to_der_roundtrip(self) -> None:
+        der = b"\x30\x82\x00\x08" + b"\x12\x34\x56\x78\x9a\xbc\xde\xf0"
+        pem = (
+            "-----BEGIN CERTIFICATE-----\n"
+            + base64.b64encode(der).decode("ascii")
+            + "\n-----END CERTIFICATE-----\n"
+        )
+        self.assertEqual(mac_probe.pem_cert_to_der(pem), der)
+
+    def test_diagnostic_report_never_exposes_raw_token(self) -> None:
+        tok = _make_synthetic_token_bytes(94, 32).hex()
+        rep = mac_probe.build_diagnostic_report(
+            is_macos=True,
+            apsd_running=True,
+            certs=[mac_probe.KeychainCertSummary("Apple Push Services", "11" * 20, True)],
+            tokens=[tok],
+            export_status="not_requested",
+        )
+        dumped = json.dumps(rep)
+        self.assertNotIn(tok, dumped)
+        self.assertEqual(rep["active_token_count"], 1)
+        self.assertIn("import-token", str(rep["recommended_next_step"]))
+
+
+class TestNacRelayProtocolCompat(unittest.TestCase):
+    @staticmethod
+    def _encode_nac_frame(obj: dict[str, object]) -> bytes:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return struct.pack(">I", len(raw)) + raw
+
+    @staticmethod
+    def _decode_nac_frame(sock: socket.socket) -> dict[str, object]:
+        hdr = apns._recv_exact(sock, 4)
+        (plen,) = struct.unpack(">I", hdr)
+        self.assertGreater(plen, 0) if False else None
+        raw = apns._recv_exact(sock, plen)
+        return json.loads(raw.decode("utf-8"))
+
+    def test_inject_store26_wire_protocol_roundtrip(self) -> None:
+        nonce = "redwood_test_nonce_1234"
+        body = b"synthetic-setup-icloud-payload"
+        fake_sig = b"\x01\x02\x03" * 24
+
+        c_sock, s_sock = socket.socketpair()
+
+        def mock_relay_once() -> None:
+            try:
+                req = self._decode_nac_frame(s_sock)
+                if req.get("nonce") != nonce:
+                    s_sock.sendall(self._encode_nac_frame({"op": "error", "error": "auth:bad_nonce"}))
+                    return
+                if req.get("op") == "hello":
+                    s_sock.sendall(
+                        self._encode_nac_frame(
+                            {"op": "ready", "nonce": nonce, "ok": True, "signer": "AAAbsintheSigner"}
+                        )
+                    )
+                    return
+                if req.get("op") == "nac-sign":
+                    got_body = base64.b64decode(str(req["body"]))
+                    assert got_body == body
+                    s_sock.sendall(
+                        self._encode_nac_frame(
+                            {
+                                "op": "nac-sign-reply",
+                                "nonce": nonce,
+                                "request": req["request"],
+                                "signature": base64.b64encode(fake_sig).decode("ascii"),
+                                "sha256": hashlib.sha256(fake_sig).hexdigest(),
+                            }
+                        )
+                    )
+            finally:
+                s_sock.close()
+
+        t = threading.Thread(target=mock_relay_once, daemon=True)
+        t.start()
+        # Matches inject_store26.m L7633-7685 exact request schema
+        c_sock.sendall(
+            self._encode_nac_frame(
+                {
+                    "op": "nac-sign",
+                    "nonce": nonce,
+                    "request": 7,
+                    "body": base64.b64encode(body).decode("ascii"),
+                }
+            )
+        )
+        rep = self._decode_nac_frame(c_sock)
+        c_sock.close()
+        t.join(timeout=5.0)
+
+        self.assertEqual(rep["op"], "nac-sign-reply")
+        self.assertEqual(rep["nonce"], nonce)
+        self.assertEqual(rep["request"], 7)
+        self.assertEqual(base64.b64decode(str(rep["signature"])), fake_sig)
+        self.assertEqual(rep["sha256"], hashlib.sha256(fake_sig).hexdigest())
+
+    def test_macos_nac_relay_source_matches_inject_store26_contract(self) -> None:
+        src = (Path(__file__).resolve().parent / "macos_nac_relay.m").read_text(encoding="utf-8")
+        for required_tok in [
+            "AppleAccount.framework/AppleAccount",
+            "AAAbsintheSigner",
+            "signatureForData:completion:",
+            '@"nac-sign"',
+            '@"nac-sign-reply"',
+            '@"hello"',
+            '@"ready"',
+            '@"nonce"',
+            '@"request"',
+            '@"body"',
+            '@"signature"',
+            '@"sha256"',
+            "19836u",
+            "--self-test",
+        ]:
+            self.assertIn(required_tok, src, f"Missing contract token {required_tok} in macos_nac_relay.m")
+
+
 class TestZeroSecretsAndLfHygiene(unittest.TestCase):
     def test_scripts_apns_has_zero_secrets_and_pure_lf(self) -> None:
         apns_dir = Path(__file__).resolve().parent
@@ -318,7 +467,7 @@ class TestZeroSecretsAndLfHygiene(unittest.TestCase):
         priv_marker2 = "-----BEGIN " + "PRIVATE KEY-----"
         hex64_re = re.compile(r"\b[0-9a-fA-F]{64,128}\b")
         for p in sorted(apns_dir.iterdir()):
-            if not p.is_file() or p.suffix not in {".py", ".md"}:
+            if not p.is_file() or p.suffix not in {".py", ".md", ".m", ".sh"}:
                 continue
             raw = p.read_bytes()
             self.assertNotIn(b"\r\n", raw, f"CRLF found in {p.name}")
