@@ -2119,8 +2119,8 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             self.assertEqual(obj["verdict"], "PASS")
             self.assertTrue(obj["overall_pass"])
             self.assertTrue(obj["stock_so_enforced"])
-            self.assertEqual(len(obj["scenarios"]), 4)
-            self.assertEqual(len(obj["negative_guards"]), 15)
+            self.assertEqual(len(obj["scenarios"]), 5)
+            self.assertEqual(len(obj["negative_guards"]), 18)
             self.assertEqual(set(obj["negative_guards"].values()), {"CAUGHT"})
             for sc in obj["positive_suite"]["scenes"]:
                 self.assertEqual(sc["pixel_source"], "paired_rgb")
@@ -2464,6 +2464,290 @@ class TestCom6ForensicsAndM3UdcHost(unittest.TestCase):
             self.assertEqual((cdm_r["ipe"]["regs_matched"], cdm_r["ipe"]["regs_total"]), (831, 834))
             self.assertEqual((cdm_r["ipe"]["dmis_matched"], cdm_r["ipe"]["dmis_total"], cdm_r["ipe"]["dmis_unmapped"]), (137, 139, 0))
             self.assertEqual({g["dmi_cfg"] for g in cdm_r["ipe"]["dmi_diff_groups"]}, {"0x05010208", "0x0b011c08"})
+
+    def test_32_wave51_mfsr5f_cdm_keys_replay_log_and_v58w31_live_baseline(self) -> None:
+        # 1) verify_cam_live.py --offline-fixture v58-wave31-live (4-cam P3+EXIF 10/10 + MFSR5F replay baseline)
+        r_v31 = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "v58-wave31-live"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_v31.returncode, 0, r_v31.stdout + r_v31.stderr)
+        j31 = json.loads(r_v31.stdout)
+        self.assertEqual((j31["verdict"], j31["checks_failed"]), ("PASS", 0))
+        self.assertTrue(j31["stock_so_enforced"])
+        self.assertFalse(j31["ois_flagged"])
+        st31 = j31["parsed"]["stats"]
+        self.assertEqual((st31["live_frames"], st31["s1"], st31["s2"], st31["s3"]), (991, 521, 233, 237))
+        self.assertEqual((st31["exp_delay"], st31["ois_st"], st31["vcm_sync"]), (2, "standby", 1))
+        dg31 = j31["parsed"]["diag_json"]
+        self.assertEqual((dg31["neon_kernels"], dg31["daemon_svm_live_kb"], dg31["daemon_svm_peak_kb"]), (23, 0, 40320))
+
+        # 2) --seq69-replay with --preset mfsr5f / --golden-ofe-key ofe_mfsr_seq175 --golden-ipe-key ipe_mfsr_final_seq185
+        #    + CAM3AD_M3_M4_REPLAY_PASS/FAIL fail-closed parsing + dmis_only_android vs dmis_unmapped==0 separation
+        with tempfile.TemporaryDirectory(prefix="test_w51_mfsr_") as td:
+            tdp = pathlib.Path(td)
+            eb_dir = tdp / "ebpf_mfnr"
+            ios_dir = tdp / "ios_cdm"
+            eb_dir.mkdir()
+            ios_dir.mkdir()
+            p_ref = tdp / "ref.nv21"
+            p_cand = tdp / "cand.nv21"
+            nv_raw = sp5._make_synthetic_nv21_bytes(64, 64)
+            p_ref.write_bytes(nv_raw)
+            p_cand.write_bytes(nv_raw)
+
+            lut1 = struct.pack("<8I", 0x02EB4C73, 0x11223344, 0x22334455, 0x33445566, 0x44556677, 0x55667788, 0x66778899, 0x778899AA)
+            lut2 = struct.pack("<8I", 0x0000A8A8, 0xAABBCCDD, 0xBBCCDDEE, 0xCCDDEEFF, 0x01020304, 0x05060708, 0x090A0B0C, 0x0D0E0F10)
+            lut_extra = struct.pack("<8I", 0x10203040, 0x20304050, 0x30405060, 0x40506070, 0x50607080, 0x60708090, 0x708090A0, 0x8090A0B0)
+
+            ofe_cdm = sp5._encode_synthetic_cdm_stream([(0x00D274, 0x044B044A)], [(0x0100D408, 0x81240400, len(lut1))])
+            ofe_buf = bytearray(0x2000)
+            ofe_buf[0:len(ofe_cdm)] = ofe_cdm
+            ofe_buf[0x400:0x400 + len(lut1)] = lut1
+            (eb_dir / "cmd_p175_015200b9.bin").write_bytes(bytes(ofe_buf))
+
+            # Android MFSR IPE emits 2 DMIs (lut2 + lut_extra), iOS emits 2 (exact) or 1 (testing onlyA=1, unmapped=0!)
+            ipe_cdm_a = sp5._encode_synthetic_cdm_stream(
+                [(0x011D00, 0x00000AD9)],
+                [(0x05010208, 0x810C0800, len(lut2)), (0x01004808, 0x810C0900, len(lut_extra))],
+            )
+            ipe_buf = bytearray(0x2000)
+            ipe_buf[0:len(ipe_cdm_a)] = ipe_cdm_a
+            ipe_buf[0x800:0x800 + len(lut2)] = lut2
+            ipe_buf[0x900:0x900 + len(lut_extra)] = lut_extra
+            (eb_dir / "cmd_p185_015000a5.bin").write_bytes(bytes(ipe_buf))
+
+            gman = {
+                "golden_reference_packets": {
+                    "ofe_mfsr_seq175": {"seq": 175, "dev": "OFE", "cdm_streams": [{"file": "cmd_p175_015200b9.bin", "start_off": "0x0", "bytes": len(ofe_cdm)}]},
+                    "ipe_mfsr_final_seq185": {"seq": 185, "dev": "IPE680", "cdm_streams": [{"file": "cmd_p185_015000a5.bin", "start_off": "0x0", "bytes": len(ipe_cdm_a)}]},
+                }
+            }
+            p_gman = tdp / "eea_cdm_golden_manifest.json"
+            p_gman.write_text(json.dumps(gman) + "\n", encoding="utf-8", newline="\n")
+
+            (ios_dir / "pkt_001_ofe.bin").write_bytes(ofe_cdm)
+            (ios_dir / "pkt_001_ofe_d0.bin").write_bytes(lut1)
+            (ios_dir / "pkt_002_ipe.bin").write_bytes(ipe_cdm_a)
+            (ios_dir / "pkt_002_ipe_d0.bin").write_bytes(lut2)
+            (ios_dir / "pkt_002_ipe_d1.bin").write_bytes(lut_extra)
+            ios_man_exact = {
+                "packets": [
+                    {"dev": "ofe", "cdm_streams": [{"file": "pkt_001_ofe.bin", "dmi_luts": [{"dmi_sel": 1, "dmi_addr": "0x00d408", "bytes": len(lut1), "file": "pkt_001_ofe_d0.bin"}]}]},
+                    {"dev": "ipe", "cdm_streams": [{"file": "pkt_002_ipe.bin", "dmi_luts": [
+                        {"dmi_sel": 5, "dmi_addr": "0x010208", "bytes": len(lut2), "file": "pkt_002_ipe_d0.bin"},
+                        {"dmi_sel": 1, "dmi_addr": "0x004808", "bytes": len(lut_extra), "file": "pkt_002_ipe_d1.bin"},
+                    ]}]},
+                ]
+            }
+            (ios_dir / "m2_cdm_manifest.json").write_text(json.dumps(ios_man_exact) + "\n", encoding="utf-8", newline="\n")
+
+            p_log_ok = tdp / "mfsr_ok.log"
+            p_log_ok.write_text(
+                "CAM3AD_M3_M4_REPLAY_PASS N=4+0 route=2 status=0 stock_so=1 ocl=0 stock_so_init_rc=0 flags=0x6e "
+                "fmt=nv21 out=18874368B svm_live=0KB svm_peak=40320KB rss=257269KB snr=+18.94dB m3_ms=3750.8 m4_ms=1061.7 tot_ms=4826.2 out_written=1\n",
+                encoding="utf-8", newline="\n",
+            )
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"),
+                    "--seq69-replay", "--preset", "mfsr5f",
+                    "--ref-nv12", str(p_ref), "--cand-nv12", str(p_cand),
+                    "--width", "64", "--height", "64", "--subsample", "1", "--center-crop", "0",
+                    "--golden-manifest", str(p_gman), "--ebpf-dir", str(eb_dir), "--ios-cdm-dir", str(ios_dir),
+                    "--cam3ad-log", str(p_log_ok), "--require-cdm-zero-diff", "--fail-on-regression", "--json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            jok = json.loads(r_ok.stdout)
+            self.assertEqual((jok["verdict"], jok["golden_ofe_key"], jok["golden_ipe_key"]), ("PASS", "ofe_mfsr_seq175", "ipe_mfsr_final_seq185"))
+            self.assertTrue(jok["cdm_diff"]["zero_diff_ok"])
+            self.assertEqual((jok["cdm_diff"]["total_unmapped"], jok["cdm_diff"]["total_only_android"]), (0, 0))
+            self.assertEqual(jok["m3_m4_replay"]["records"][0]["snr_db"], 18.94)
+            self.assertEqual(jok["m3_m4_replay"]["max_svm_live_kb"], 0)
+
+            # Structural extra Android DMI (iOS drops lut_extra): unmapped MUST stay 0, onlyA==1, zero_diff_ok==False!
+            ios_man_partial = json.loads(json.dumps(ios_man_exact))
+            ios_man_partial["packets"][1]["cdm_streams"][0]["dmi_luts"].pop()
+            (ios_dir / "m2_cdm_manifest.json").write_text(json.dumps(ios_man_partial) + "\n", encoding="utf-8", newline="\n")
+            r_part = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"),
+                    "--seq69-replay", "--golden-ofe-key", "ofe_mfsr_seq175", "--golden-ipe-key", "ipe_mfsr_final_seq185",
+                    "--ref-nv12", str(p_ref), "--cand-nv12", str(p_cand),
+                    "--width", "64", "--height", "64", "--subsample", "1", "--center-crop", "0",
+                    "--golden-manifest", str(p_gman), "--ebpf-dir", str(eb_dir), "--ios-cdm-dir", str(ios_dir),
+                    "--require-cdm-zero-diff", "--fail-on-regression", "--json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_part.returncode, 2)
+            jpart = json.loads(r_part.stdout)
+            self.assertEqual((jpart["cdm_diff"]["total_unmapped"], jpart["cdm_diff"]["total_only_android"]), (0, 1))
+            self.assertFalse(jpart["cdm_diff"]["zero_diff_ok"])
+
+            # Fail-closed replay log violations: REPLAY_FAIL stock_so_unavailable, flags=0x2e (missing 0x40), svm_live=512KB
+            for lbl, bad_txt, exp_br in (
+                ("replay_fail_so", "CAM3AD_M3_M4_REPLAY_FAIL stock_so_unavailable N=4+0\n", "STOCK_SO_BYPASS_VIOLATION"),
+                ("missing_0x40", p_log_ok.read_text(encoding="utf-8").replace("flags=0x6e", "flags=0x2e"), "M3_SVM_LEAK_VIOLATION"),
+                ("svm_live_512", p_log_ok.read_text(encoding="utf-8").replace("svm_live=0KB", "svm_live=512KB"), "M3_SVM_LEAK_VIOLATION"),
+            ):
+                pl = tdp / f"{lbl}.log"
+                pl.write_text(bad_txt, encoding="utf-8", newline="\n")
+                rb = sp5.evaluate_seq69_replay(p_ref, p_cand, width=64, height=64, subsample=1, center_crop_px=0, cam3ad_log_path=pl)
+                self.assertFalse(rb["overall_pass"], lbl)
+                self.assertIn(exp_br, rb["safety_breaches"], lbl)
+
+        # 3) Real-silicon w31 5F MFSR + ofe_mfsr_seq175 / ipe_mfsr_final_seq185 audit (Windows real files; headless already tested above, 0 skips)
+        gt = pathlib.Path(r"L:\hakios-artifacts\nx789j\slotb_gt\20261205_103431_S2_v19_cdm")
+        w31 = pathlib.Path(r"C:\Users\lcc\.gemini\antigravity\brain\299eb0a9-eaa1-4397-a5de-29e7587285f0\scratch\cam_parity_w31_live")
+        if (gt / "ebpf_mfnr" / "io_ipe_p185_00a700b7.bin").is_file() and (w31 / "mfsr5f" / "w31_mfsr5f_out.nv21").is_file():
+            rep_m5 = sp5.evaluate_seq69_replay(
+                gt / "ebpf_mfnr" / "io_ipe_p185_00a700b7.bin",
+                w31 / "mfsr5f" / "w31_mfsr5f_out.nv21",
+                width=4096, height=3072, ref_fmt="nv21", cand_fmt="auto", subsample=2, center_crop_px=1024,
+                golden_manifest_path=gt / "eea_cdm_golden_manifest.json",
+                ebpf_dir=gt / "ebpf_mfnr",
+                ios_cdm_path=w31 / "seq69" / "w31_seq69_cdm.tar",
+                ofe_key="ofe_mfsr_seq175",
+                ipe_key="ipe_mfsr_final_seq185",
+                cam3ad_log_path=w31 / "mfsr5f" / "cam3ad_mfsr5f.log",
+            )
+            self.assertTrue(rep_m5["stock_so_enforced"])
+            self.assertEqual(rep_m5["cdm_diff"]["total_unmapped"], 0)
+            self.assertEqual((rep_m5["cdm_diff"]["ofe"]["dmis_only_android"], rep_m5["cdm_diff"]["ipe"]["dmis_only_android"]), (4, 32))
+            self.assertEqual(rep_m5["m3_m4_replay"]["max_svm_live_kb"], 0)
+            self.assertEqual(rep_m5["m3_m4_replay"]["max_svm_peak_kb"], 40320)
+            self.assertEqual(rep_m5["m3_m4_replay"]["peak_rss_kb"], 257269)
+
+    def test_33_wave51_master_summary_5stage_signoff_gate_and_real_w31_audit(self) -> None:
+        # 1) Synthetic --master-summary CLI end-to-end (5/5 ALL-GREEN PASS + 6 fail-closed negative guards + XSS/LF/CDN)
+        with tempfile.TemporaryDirectory(prefix="test_w51_ms_") as td:
+            tdp = pathlib.Path(td)
+            p_s12 = tdp / "stage12.json"
+            p_s3 = tdp / "stage3.json"
+            p_s4a = tdp / "stage4a.json"
+            p_s4b = tdp / "stage4b.json"
+            p_s5 = tdp / "stage5.json"
+            p_c6 = tdp / "com6.json"
+            p_gpu = tdp / "gpu.json"
+            p_cc = tdp / "cameracaptured.log"
+
+            s12 = vcl.run_offline_suite("v58-wave30-live")
+            s3 = {
+                "schema": m3u.CAM_M3_UDC_SCHEMA, "verdict": "PASS", "overall_pass": True,
+                "checks_passed": 12, "checks_failed": 0, "stock_so_enforced": True,
+                "ois_closed_loop_verified": True, "udc_zero_jetsam_neg6": True,
+                "peak_rss_kb": 257269, "max_m3_svm_live_kb": 0, "max_m3_svm_peak_kb": 40320, "m3_zero_svm_leak_flag_ok": True,
+            }
+            s4a = {
+                "schema": sp5.STOCK_PARITY_5STAGE_SCHEMA, "verdict": "PASS", "overall_pass": True, "stock_so_enforced": True,
+                "checks_passed": 7, "checks_failed": 0, "golden_ofe_key": "ofe_1f_converged_seq69", "golden_ipe_key": "ipe_1f_converged_seq71",
+                "nv12_parity": {"y_psnr_db": 45.0, "hard_metrics": {"overall_pass": True, "checks": [{"name": "c", "pass": True}] * 7, "values": {"ssim": 0.996, "delta_e00_neutral": 1.8, "delta_e00_shadow": 1.7, "white_text_clip_diff_pct": 0.0, "stroke_contrast_ratio": 0.99, "sharpness_ratio": 1.01, "dark_noise_ratio": 1.02, "cam3ad_peak_rss_mb": 210.0}}},
+                "cdm_diff": {"ofe_key": "ofe_1f_converged_seq69", "ipe_key": "ipe_1f_converged_seq71", "ofe": {"regs_matched": 701, "regs_total": 701, "dmis_matched": 84, "dmis_total": 84, "dmis_unmapped": 0}, "ipe": {"regs_matched": 834, "regs_total": 834, "dmis_matched": 139, "dmis_total": 139, "dmis_unmapped": 0}, "total_unmapped": 0, "zero_diff_ok": True},
+            }
+            s4b = json.loads(json.dumps(s4a))
+            s4b["golden_ofe_key"] = "ofe_mfsr_seq175"
+            s4b["golden_ipe_key"] = "ipe_mfsr_final_seq185"
+            s4b["m3_m4_replay"] = {"events": 1, "used_stock_so_enforced": True, "zero_svm_flag_0x40_ok": True, "max_svm_live_kb": 0, "max_svm_peak_kb": 40320, "peak_rss_kb": 257269}
+            s5 = {
+                "mode": "exif_audit", "file_count": 4, "passed_count": 4, "failed_count": 0, "require_p3": True,
+                "mean_exif_score_10": 10.0, "overall_pass": True,
+                "files": [
+                    {"filename": "1x.HEIC", "focal_length_mm": 5.43, "focal_length_35mm": 24.0, "f_number": 1.88, "is_display_p3": True, "exif_score_10": 10.0},
+                    {"filename": "05x.HEIC", "focal_length_mm": 2.09, "focal_length_35mm": 14.0, "f_number": 2.2, "is_display_p3": True, "exif_score_10": 10.0},
+                    {"filename": "2x.HEIC", "focal_length_mm": 5.43, "focal_length_35mm": 48.0, "f_number": 1.88, "is_display_p3": True, "exif_score_10": 10.0},
+                    {"filename": "udc.HEIC", "focal_length_mm": 3.22, "focal_length_35mm": 26.0, "f_number": 2.0, "is_display_p3": True, "exif_score_10": 10.0},
+                ],
+            }
+            p_s12.write_text(json.dumps(s12) + "\n", encoding="utf-8", newline="\n")
+            p_s3.write_text(json.dumps(s3) + "\n", encoding="utf-8", newline="\n")
+            p_s4a.write_text(json.dumps(s4a) + "\n", encoding="utf-8", newline="\n")
+            p_s4b.write_text(json.dumps(s4b) + "\n", encoding="utf-8", newline="\n")
+            p_s5.write_text(json.dumps(s5) + "\n", encoding="utf-8", newline="\n")
+            p_c6.write_text(json.dumps({"verdict": "PASS", "p0_count": 0, "p1_count": 0}) + "\n", encoding="utf-8", newline="\n")
+            p_gpu.write_text(json.dumps({"verdict": "PASS", "checks_passed": 13, "checks_failed": 0}) + "\n", encoding="utf-8", newline="\n")
+            p_cc.write_text("cameracaptured: 4-cam Display P3 capture complete\n", encoding="utf-8", newline="\n")
+
+            j_out, m_out, h_out = tdp / "ms.json", tdp / "ms.md", tdp / "ms.html"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"),
+                    "--master-summary", "--stage12-json", str(p_s12), "--stage3-json", str(p_s3),
+                    "--stage4a-json", str(p_s4a), "--stage4b-json", str(p_s4b), "--stage5-json", str(p_s5),
+                    "--com6-json", str(p_c6), "--gpu-json", str(p_gpu), "--cameracaptured-log", str(p_cc),
+                    "--require-ois", "--require-cdm-zero-diff", "--strict-focal-35mm", "--fail-on-regression", "--json",
+                    "--title", "Wave51 Master <script>m()</script>",
+                    "--json-out", str(j_out), "--md-out", str(m_out), "--html-out", str(h_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            jok = json.loads(r_ok.stdout)
+            self.assertEqual((jok["schema"], jok["verdict"], jok["stages_passed"], jok["stages_total"]), (sp5.MASTER_SUMMARY_SCHEMA, "PASS", 5, 5))
+            self.assertTrue(jok["stock_so_enforced"])
+            for fp in (j_out, m_out, h_out):
+                self.assertEqual(fp.read_bytes().count(b"\r"), 0)
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("<script>m()</script>", ht)
+            self.assertIn("&lt;script&gt;m()&lt;/script&gt;", ht)
+            self.assertNotIn("http://", ht.lower())
+            self.assertNotIn("https://", ht.lower())
+
+            # Negative 1: Missing Stage 4B -> exit 2 FAIL
+            r_miss = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"),
+                    "--master-summary", "--stage12-json", str(p_s12), "--stage3-json", str(p_s3),
+                    "--stage4a-json", str(p_s4a), "--stage5-json", str(p_s5), "--fail-on-regression", "--json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_miss.returncode, 2)
+            self.assertEqual(json.loads(r_miss.stdout)["stages_passed"], 4)
+
+            # Negative 2..6: stock_so bypass, RSS >= 368 MiB, non-P3, UDC 65mm strict vs warn, tuning unavailable
+            s5_65 = json.loads(json.dumps(s5))
+            s5_65["files"][3]["focal_length_35mm"] = 65.0
+            r_warn = sp5.evaluate_master_summary(stage12=s12, stage3=s3, stage4a=s4a, stage4b=s4b, stage5=s5_65, strict_focal_35mm=False)
+            self.assertTrue(r_warn["overall_pass"])
+            self.assertTrue(any("65.0mm" in w for w in r_warn["warnings"]))
+            r_str = sp5.evaluate_master_summary(stage12=s12, stage3=s3, stage4a=s4a, stage4b=s4b, stage5=s5_65, strict_focal_35mm=True)
+            self.assertFalse(r_str["overall_pass"])
+
+            s4b_rss = json.loads(json.dumps(s4b))
+            s4b_rss["nv12_parity"]["hard_metrics"]["values"]["cam3ad_peak_rss_mb"] = 375.0
+            r_rss = sp5.evaluate_master_summary(stage12=s12, stage3=s3, stage4a=s4a, stage4b=s4b_rss, stage5=s5)
+            self.assertFalse(r_rss["overall_pass"])
+            self.assertIn("JETSAM_OR_SVM_BREACH", r_rss["safety_breaches"])
+
+            r_tu = sp5.evaluate_master_summary(
+                stage12=s12, stage3=s3, stage4a=s4a, stage4b=s4b, stage5=s5,
+                cameracaptured_log="cam3ad: s2 tuning unavailable; using built-in C ISP\n",
+            )
+            self.assertFalse(r_tu["overall_pass"])
+            self.assertFalse(r_tu["stages"]["stage12_cam_stats_3a"]["pass"])
+
+        # 2) Real-silicon v58-wave31 --master-summary --master-dir audit (Windows real files; headless already tested above, 0 skips)
+        w31 = pathlib.Path(r"C:\Users\lcc\.gemini\antigravity\brain\299eb0a9-eaa1-4397-a5de-29e7587285f0\scratch\cam_parity_w31_live")
+        if w31.is_dir() and (w31 / "seq69" / "seq69_w31_parity.json").is_file():
+            r_w31 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "run_stock_parity_5stage.py"), "--master-summary", "--master-dir", str(w31), "--fail-on-regression", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_w31.returncode, 2)
+            jw = json.loads(r_w31.stdout)
+            self.assertEqual((jw["verdict"], jw["stages_passed"], jw["stages_total"]), ("FAIL", 2, 5))
+            self.assertTrue(jw["stages"]["stage12_cam_stats_3a"]["pass"])
+            self.assertEqual(jw["stages"]["stage12_cam_stats_3a"]["metrics"]["tuning_unavailable_hits"], 0)
+            self.assertTrue(jw["stages"]["stage5_exif_p3_10of10"]["pass"])
+            self.assertEqual((jw["stages"]["stage5_exif_p3_10of10"]["metrics"]["p3_count"], jw["stages"]["stage5_exif_p3_10of10"]["metrics"]["mean_exif_score_10"]), (4, 10.0))
+            self.assertTrue(any("65.0mm" in w for w in jw["warnings"]))
+            self.assertEqual(jw["stages"]["stage4a_seq69_7of7"]["metrics"]["ofe_cdm"], "700/701r 80/84d")
+            self.assertEqual(jw["stages"]["stage4a_seq69_7of7"]["metrics"]["ipe_cdm"], "831/834r 137/139d")
+            self.assertTrue(jw["platform_context"]["com6_strict_p1"]["pass"])
+            self.assertTrue(jw["platform_context"]["gpu_live"]["pass"])
 
 
 if __name__ == "__main__":

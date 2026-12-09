@@ -23,8 +23,13 @@ Strictly READ-ONLY & Stock-First (per `docs/cam_eval/CAMERA_STOCK_PARITY_RULES.m
 Modes:
   --offline-fixture all [--json-out PATH] [--md-out PATH] [--html-out PATH] [--fail-on-regression]
   --seq69-replay --ref-nv12 PATH --cand-nv12 PATH [--width 4096 --height 3072 --ref-fmt nv21 --cand-fmt auto --subsample 2]
-                 [--golden-manifest PATH --ebpf-dir PATH --ios-cdm-dir PATH] [--ofe-key KEY --ipe-key KEY]
+                 [--golden-manifest PATH --ebpf-dir PATH --ios-cdm-dir PATH]
+                 [--golden-ofe-key KEY --golden-ipe-key KEY | --preset {seq69,mfsr5f}]
                  [--cam3ad-log PATH] [--require-cdm-zero-diff] [--json-out PATH] [--md-out PATH] [--html-out PATH] [--fail-on-regression]
+  --master-summary [--master-dir DIR] [--stage12-json PATH] [--stage3-json PATH] [--stage4a-json PATH]
+                   [--stage4b-json PATH] [--stage5-json PATH] [--com6-json PATH] [--gpu-json PATH]
+                   [--cameracaptured-log PATH] [--require-cdm-zero-diff] [--require-ois] [--strict-focal-35mm]
+                   [--json-out PATH] [--md-out PATH] [--html-out PATH] [--json] [--fail-on-regression]
   --android-scene DIR --ios-scene DIR [--scene-id NAME] [--require-ois] [--json-out PATH] [--md-out PATH] [--html-out PATH]
   --android-root DIR --ios-root DIR [--require-ois] [--json-out PATH] [--md-out PATH] [--html-out PATH]
   --manifest PATH [--require-ois] [--json-out PATH] [--md-out PATH] [--html-out PATH] [--fail-on-regression]
@@ -38,6 +43,7 @@ import html
 import json
 import math
 import pathlib
+import re
 import struct
 import sys
 import tarfile
@@ -52,7 +58,19 @@ import eval_iq as iq  # noqa: E402
 import verify_cam_m3_udc_live as m3u  # noqa: E402
 
 STOCK_PARITY_5STAGE_SCHEMA = "nx789j.cam.stock_parity_5stage.v1"
+MASTER_SUMMARY_SCHEMA = "nx789j.cam.master_summary.v1"
 IMAGE_EXTS = (".heic", ".heif", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
+
+CAM3AD_M3_RESP_F_USED_STOCK_SO = 0x08
+CAM3AD_M3_RESP_F_USED_M4_ICP = 0x20
+CAM3AD_M3_RESP_F_ZERO_SVM_LEAK = 0x40
+JETSAM_PEAK_CEILING_MB = 368
+JETSAM_PEAK_CEILING_KB = JETSAM_PEAK_CEILING_MB * 1024
+
+GOLDEN_CDM_PRESETS: Dict[str, Tuple[str, str, str]] = {
+    "seq69": ("ofe_1f_converged_seq69", "ipe_1f_converged_seq71", "seq69_same_raw_replay"),
+    "mfsr5f": ("ofe_mfsr_seq175", "ipe_mfsr_final_seq185", "mfsr5f_same_raw_replay"),
+}
 
 # Qualcomm Titan 980 (SM8750) CDM command opcodes (verbatim cam3ad_csl_shim.h:L92-L101)
 CDM_CMD_DMI = 0x1
@@ -1358,13 +1376,25 @@ def diff_cdm_device(
     dmis_matched = 0
     dmis_diff = 0
     dmis_unmapped = 0
+    dmis_only_android = 0
+    dmis_only_ios = 0
     dmi_diff_groups: List[Dict[str, Any]] = []
     all_keys = sorted(set(a_buckets) | set(i_buckets))
     for cfg, blen in all_keys:
         al = a_buckets.get((cfg, blen)) or []
         il = i_buckets.get((cfg, blen)) or []
         n_pair = min(len(al), len(il))
-        dmis_unmapped += abs(len(al) - len(il))
+        if len(al) > len(il):
+            dmis_only_android += (len(al) - len(il))
+            # Still verify that extra Android DMI payloads resolved cleanly (no unmapped IOVAs)
+            for extra_p in al[n_pair:]:
+                if extra_p is None:
+                    dmis_unmapped += 1
+        elif len(il) > len(al):
+            dmis_only_ios += (len(il) - len(al))
+            for extra_p in il[n_pair:]:
+                if extra_p is None:
+                    dmis_unmapped += 1
         grp_diffs = 0
         first_w_a: Optional[int] = None
         first_w_i: Optional[int] = None
@@ -1418,8 +1448,17 @@ def diff_cdm_device(
         "dmis_matched": dmis_matched,
         "dmis_diff": dmis_diff,
         "dmis_unmapped": dmis_unmapped,
+        "dmis_only_android": dmis_only_android,
+        "dmis_only_ios": dmis_only_ios,
         "dmi_diff_groups": dmi_diff_groups,
-        "zero_diff_ok": bool(len(reg_diffs) == 0 and dmis_diff == 0 and dmis_unmapped == 0 and regs_total > 0),
+        "zero_diff_ok": bool(
+            len(reg_diffs) == 0
+            and dmis_diff == 0
+            and dmis_unmapped == 0
+            and dmis_only_android == 0
+            and dmis_only_ios == 0
+            and regs_total > 0
+        ),
     }
 
 
@@ -1470,12 +1509,96 @@ def evaluate_cdm_golden_vs_ios(
         results[dev_l]["golden_key"] = gkey
 
     all_unmapped = sum(int(v["dmis_unmapped"]) for v in results.values())
+    all_only_a = sum(int(v.get("dmis_only_android", 0)) for v in results.values())
+    all_only_i = sum(int(v.get("dmis_only_ios", 0)) for v in results.values())
     all_zero_diff = bool(results and all(v["zero_diff_ok"] for v in results.values()))
     return {
+        "ofe_key": ofe_key,
+        "ipe_key": ipe_key,
         "ofe": results.get("ofe"),
         "ipe": results.get("ipe"),
         "total_unmapped": all_unmapped,
+        "total_only_android": all_only_a,
+        "total_only_ios": all_only_i,
         "zero_diff_ok": all_zero_diff,
+    }
+
+
+def parse_m3_m4_replay_log(text: str) -> Dict[str, Any]:
+    """Parse `CAM3AD_M3_M4_REPLAY_PASS` / `CAM3AD_M3_M4_REPLAY_FAIL` lines from cam3ad `--m3-m4-replay` logs."""
+    events: List[Dict[str, Any]] = []
+    fail_events = 0
+    stock_so_bypass = 0
+    zero_svm_flag_ok = True
+    max_svm_live_kb = 0
+    max_svm_peak_kb = 0
+    peak_rss_kb: Optional[int] = None
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if "CAM3AD_M3_M4_REPLAY_FAIL" in line:
+            fail_events += 1
+            if "stock_so" in line.lower():
+                stock_so_bypass += 1
+            events.append({"pass_line": False, "line": c6f._redact_pii_excerpt(line, 180)})
+            continue
+        if "CAM3AD_M3_M4_REPLAY_PASS" not in line:
+            continue
+
+        def _gi(pat: str, default: Optional[int] = None) -> Optional[int]:
+            m = re.search(pat, line)
+            return int(m.group(1), 0) if m else default
+
+        def _gf(pat: str) -> Optional[float]:
+            m = re.search(pat, line)
+            return float(m.group(1)) if m else None
+
+        m_n = re.search(r"\bN=([0-9]+\+[0-9]+|\d+)\b", line)
+        status = _gi(r"\bstatus=(-?\d+)\b", -1)
+        stock_so = _gi(r"\bstock_so=(\d+)\b", 0)
+        flags = _gi(r"\bflags=(0x[0-9a-fA-F]+|\d+)\b", 0) or 0
+        svm_live = _gi(r"\bsvm_live=(\d+)\s*KB\b", 0) or 0
+        svm_peak = _gi(r"\bsvm_peak=(\d+)\s*KB\b", 0) or 0
+        rss_kb = _gi(r"\brss=(\d+)\s*KB\b")
+        has_0x08 = bool(flags & CAM3AD_M3_RESP_F_USED_STOCK_SO)
+        has_0x40 = bool(flags & CAM3AD_M3_RESP_F_ZERO_SVM_LEAK)
+        if stock_so != 1 or not has_0x08 or status != 0:
+            stock_so_bypass += 1
+        if not has_0x40:
+            zero_svm_flag_ok = False
+        max_svm_live_kb = max(max_svm_live_kb, svm_live)
+        max_svm_peak_kb = max(max_svm_peak_kb, svm_peak)
+        if rss_kb is not None:
+            peak_rss_kb = rss_kb if peak_rss_kb is None else max(peak_rss_kb, rss_kb)
+        events.append({
+            "pass_line": True,
+            "n_frames": m_n.group(1) if m_n else None,
+            "route": _gi(r"\broute=(\d+)\b"),
+            "status": status,
+            "stock_so": stock_so,
+            "flags": hex(flags),
+            "flags_has_0x08": has_0x08,
+            "flags_has_0x40": has_0x40,
+            "svm_live_kb": svm_live,
+            "svm_peak_kb": svm_peak,
+            "rss_kb": rss_kb,
+            "snr_db": _gf(r"\bsnr=([+-]?\d+(?:\.\d+)?)dB\b"),
+            "tot_ms": _gf(r"\btot_ms=(\d+(?:\.\d+)?)\b"),
+        })
+
+    enforced = bool(fail_events == 0 and stock_so_bypass == 0 and (len(events) == 0 or all(e.get("pass_line") for e in events)))
+    return {
+        "events": len(events),
+        "fail_events": fail_events,
+        "stock_so_bypass": stock_so_bypass,
+        "used_stock_so_enforced": enforced,
+        "zero_svm_flag_0x40_ok": zero_svm_flag_ok,
+        "max_svm_live_kb": max_svm_live_kb,
+        "max_svm_peak_kb": max_svm_peak_kb,
+        "peak_rss_kb": peak_rss_kb,
+        "records": events,
     }
 
 
@@ -1503,8 +1626,14 @@ def evaluate_seq69_replay(
     thr = thresholds or iq.StockParity5Thresholds()
     log_txt = cam3ad_log_path.read_text(encoding="utf-8", errors="replace") if (cam3ad_log_path and cam3ad_log_path.is_file()) else ""
     m3_tel = iq.parse_m3_stock_so_log(log_txt) if log_txt else None
+    replay_tel = parse_m3_m4_replay_log(log_txt) if log_txt else None
     peak_rss_mb = m3_tel["peak_rss_mb"] if (m3_tel and m3_tel.get("peak_rss_mb") is not None) else None
+    if replay_tel and replay_tel.get("peak_rss_kb") is not None:
+        r_mb = round(float(replay_tel["peak_rss_kb"]) / 1024.0, 2)
+        peak_rss_mb = r_mb if peak_rss_mb is None else max(peak_rss_mb, r_mb)
     stock_so_enforced = bool(m3_tel["used_stock_so_enforced"]) if (m3_tel and m3_tel.get("m3_mf_events", 0) > 0) else True
+    if replay_tel and replay_tel["events"] > 0 and not replay_tel["used_stock_so_enforced"]:
+        stock_so_enforced = False
 
     nv_res = evaluate_nv12_pair(
         ref_nv12_path,
@@ -1537,6 +1666,23 @@ def evaluate_seq69_replay(
     if not stock_so_enforced:
         safety_breaches.append("STOCK_SO_BYPASS_VIOLATION")
         failures.append("stage3_used_stock_so_enforced: USED_STOCK_SO=0 bypass detected in cam3ad log")
+    if replay_tel and replay_tel["events"] > 0:
+        rep_svm_ok = bool(replay_tel["max_svm_live_kb"] == 0 and replay_tel["zero_svm_flag_0x40_ok"])
+        checks.append({
+            "name": "stage3_m3_m4_replay_stock_so_and_zero_svm",
+            "pass": bool(replay_tel["used_stock_so_enforced"] and rep_svm_ok),
+            "detail": (
+                f"events={replay_tel['events']} fail={replay_tel['fail_events']} "
+                f"svm_live={replay_tel['max_svm_live_kb']}KB svm_peak={replay_tel['max_svm_peak_kb']}KB "
+                f"zero_svm_0x40={replay_tel['zero_svm_flag_0x40_ok']} rss_kb={replay_tel['peak_rss_kb']}"
+            ),
+        })
+        if not rep_svm_ok:
+            safety_breaches.append("M3_SVM_LEAK_VIOLATION")
+            failures.append(
+                f"stage3_m3_m4_replay_stock_so_and_zero_svm: svm_live={replay_tel['max_svm_live_kb']}KB "
+                f"zero_svm_0x40={replay_tel['zero_svm_flag_0x40_ok']}"
+            )
     if not nv_res["hard_metrics"]["overall_pass"]:
         safety_breaches.append("HARD_METRIC_PARITY_BREACH")
     if nv_res["spatial_corners"]["radial_chroma_drift_flag"]:
@@ -1580,6 +1726,8 @@ def evaluate_seq69_replay(
         "mode": "seq69-same-raw-nv12-cdm-replay",
         "scene_id": scene_id,
         "source": f"{ref_nv12_path.name}_vs_{cand_nv12_path.name}",
+        "golden_ofe_key": ofe_key,
+        "golden_ipe_key": ipe_key,
         "verdict": "PASS" if overall_pass else "FAIL",
         "overall_pass": overall_pass,
         "stock_so_enforced": stock_so_enforced,
@@ -1591,6 +1739,7 @@ def evaluate_seq69_replay(
         "checks": checks,
         "nv12_parity": nv_res,
         "cdm_diff": cdm_res,
+        "m3_m4_replay": replay_tel if (replay_tel and replay_tel["events"] > 0) else None,
     }
 
 
@@ -1811,9 +1960,150 @@ def run_offline_stock_parity_5stage_suite() -> Dict[str, Any]:
     neg_guards["neg_w50_cdm_ofe_reg_and_lsc502_dmi_diff"] = "CAUGHT" if cdm_caught else "MISSED"
     neg_details["neg_w50_cdm_ofe_reg_and_lsc502_dmi_diff"] = f"regs_diff={cdm_diff['regs_diff']} dmis_diff={cdm_diff['dmis_diff']} unmapped={cdm_diff['dmis_unmapped']}"
 
+    # Wave 51 Positive & Negative Self-Checks: 5F MFSR CDM/DMI (`ofe_mfsr_seq175`/`ipe_mfsr_final_seq185`) + `--master-summary` 5-Stage Gate
+    ms_clean_s12 = {
+        "schema": "nx789j.cam.verify.v1",
+        "verdict": "PASS",
+        "stock_so_enforced": True,
+        "ois_flagged": False,
+        "checks_passed": 21,
+        "checks_failed": 0,
+        "parsed": {
+            "stats": {
+                "present": True, "live_frames": 5742, "pd_frames": 5038, "exp_delay": 2,
+                "ois_mode": 1, "ois_st": "active", "vcm_sync": 1, "ois_err": 0, "ois_fault": 0,
+                "live_err": 0, "pd_err": 0, "live_wdog": 0, "live_ovf": 0,
+            },
+            "crashes": [],
+        },
+        "three_a": {
+            "ref": {"r_gain": 2.294, "b_gain": 1.967, "cct": 4490.0, "adrc": 1.00},
+            "cand": {"r_gain": 2.298, "b_gain": 1.970, "cct": 4495.0, "adrc": 1.002},
+        },
+    }
+    ms_clean_s3 = {
+        "schema": "nx789j.cam_m3_udc.verify.v1",
+        "verdict": "PASS",
+        "overall_pass": True,
+        "checks_passed": 12,
+        "checks_failed": 0,
+        "stock_so_enforced": True,
+        "ois_closed_loop_verified": True,
+        "udc_zero_jetsam_neg6": True,
+        "peak_rss_kb": 257269,
+        "max_m3_svm_live_kb": 0,
+        "max_m3_svm_peak_kb": 40320,
+        "m3_zero_svm_leak_flag_ok": True,
+        "safety_breaches": [],
+        "failures": [],
+    }
+    ms_clean_s4a = {
+        "schema": STOCK_PARITY_5STAGE_SCHEMA,
+        "verdict": "PASS",
+        "overall_pass": True,
+        "stock_so_enforced": True,
+        "checks_passed": 7,
+        "checks_failed": 0,
+        "golden_ofe_key": "ofe_1f_converged_seq69",
+        "golden_ipe_key": "ipe_1f_converged_seq71",
+        "nv12_parity": {
+            "y_psnr_db": 45.2,
+            "hard_metrics": {
+                "overall_pass": True,
+                "checks": [{"name": "m", "pass": True}] * 7,
+                "values": {
+                    "ssim": 0.996, "delta_e00_neutral": 1.85, "delta_e00_shadow": 1.72, "delta_e00_max": 1.85,
+                    "white_text_clip_diff_pct": 0.0, "stroke_contrast_ratio": 0.993, "sharpness_ratio": 1.01,
+                    "dark_noise_ratio": 1.03, "cam3ad_peak_rss_mb": 212.0,
+                },
+            },
+        },
+        "cdm_diff": {
+            "ofe_key": "ofe_1f_converged_seq69", "ipe_key": "ipe_1f_converged_seq71",
+            "ofe": {"dev": "OFE", "regs_matched": 701, "regs_total": 701, "regs_diff": 0, "dmis_matched": 84, "dmis_total": 84, "dmis_diff": 0, "dmis_unmapped": 0, "dmis_only_android": 0, "dmis_only_ios": 0, "zero_diff_ok": True},
+            "ipe": {"dev": "IPE", "regs_matched": 834, "regs_total": 834, "regs_diff": 0, "dmis_matched": 139, "dmis_total": 139, "dmis_diff": 0, "dmis_unmapped": 0, "dmis_only_android": 0, "dmis_only_ios": 0, "zero_diff_ok": True},
+            "total_unmapped": 0, "total_only_android": 0, "total_only_ios": 0, "zero_diff_ok": True,
+        },
+    }
+    ms_clean_s4b = {
+        "schema": STOCK_PARITY_5STAGE_SCHEMA,
+        "verdict": "PASS",
+        "overall_pass": True,
+        "stock_so_enforced": True,
+        "checks_passed": 8,
+        "checks_failed": 0,
+        "golden_ofe_key": "ofe_mfsr_seq175",
+        "golden_ipe_key": "ipe_mfsr_final_seq185",
+        "nv12_parity": {
+            "y_psnr_db": 41.8,
+            "hard_metrics": {
+                "overall_pass": True,
+                "checks": [{"name": "m", "pass": True}] * 7,
+                "values": {
+                    "ssim": 0.981, "delta_e00_neutral": 1.95, "delta_e00_shadow": 1.82, "delta_e00_max": 1.95,
+                    "white_text_clip_diff_pct": 0.12, "stroke_contrast_ratio": 0.985, "sharpness_ratio": 0.98,
+                    "dark_noise_ratio": 0.96, "cam3ad_peak_rss_mb": 251.24,
+                },
+            },
+        },
+        "cdm_diff": {
+            "ofe_key": "ofe_mfsr_seq175", "ipe_key": "ipe_mfsr_final_seq185",
+            "ofe": {"dev": "OFE", "regs_matched": 989, "regs_total": 989, "regs_diff": 0, "dmis_matched": 88, "dmis_total": 88, "dmis_diff": 0, "dmis_unmapped": 0, "dmis_only_android": 0, "dmis_only_ios": 0, "zero_diff_ok": True},
+            "ipe": {"dev": "IPE", "regs_matched": 922, "regs_total": 922, "regs_diff": 0, "dmis_matched": 171, "dmis_total": 171, "dmis_diff": 0, "dmis_unmapped": 0, "dmis_only_android": 0, "dmis_only_ios": 0, "zero_diff_ok": True},
+            "total_unmapped": 0, "total_only_android": 0, "total_only_ios": 0, "zero_diff_ok": True,
+        },
+        "m3_m4_replay": {
+            "events": 1, "fail_events": 0, "stock_so_bypass": 0, "used_stock_so_enforced": True,
+            "zero_svm_flag_0x40_ok": True, "max_svm_live_kb": 0, "max_svm_peak_kb": 40320, "peak_rss_kb": 257269,
+        },
+    }
+    ms_clean_s5 = {
+        "mode": "exif_audit",
+        "file_count": 4,
+        "passed_count": 4,
+        "failed_count": 0,
+        "require_p3": True,
+        "mean_exif_score_10": 10.0,
+        "overall_pass": True,
+        "files": [
+            {"filename": "1x.HEIC", "focal_length_mm": 5.43, "focal_length_35mm": 24.0, "f_number": 1.88, "is_display_p3": True, "exif_score_10": 10.0, "overall_pass": True},
+            {"filename": "05x.HEIC", "focal_length_mm": 2.09, "focal_length_35mm": 14.0, "f_number": 2.2, "is_display_p3": True, "exif_score_10": 10.0, "overall_pass": True},
+            {"filename": "2x.HEIC", "focal_length_mm": 5.43, "focal_length_35mm": 48.0, "f_number": 1.88, "is_display_p3": True, "exif_score_10": 10.0, "overall_pass": True},
+            {"filename": "udc.HEIC", "focal_length_mm": 3.22, "focal_length_35mm": 26.0, "f_number": 2.0, "is_display_p3": True, "exif_score_10": 10.0, "overall_pass": True},
+        ],
+    }
+    ms_ok = evaluate_master_summary(
+        stage12=ms_clean_s12, stage3=ms_clean_s3, stage4a=ms_clean_s4a, stage4b=ms_clean_s4b, stage5=ms_clean_s5,
+        require_ois=True, require_cdm_zero_diff=True, strict_focal_35mm=True,
+    )
+    w51_ms_ok = bool(ms_ok["overall_pass"] and ms_ok["stages_passed"] == 5 and ms_ok["stock_so_enforced"])
+
+    # 16. Wave 51 Negative: Master Summary missing Stage 4B -> fail-closed
+    ms_miss = evaluate_master_summary(stage12=ms_clean_s12, stage3=ms_clean_s3, stage4a=ms_clean_s4a, stage4b=None, stage5=ms_clean_s5)
+    ms_miss_caught = bool((not ms_miss["overall_pass"]) and ms_miss["stages_passed"] == 4)
+    neg_guards["neg_w51_master_summary_missing_stage4b_fail_closed"] = "CAUGHT" if ms_miss_caught else "MISSED"
+    neg_details["neg_w51_master_summary_missing_stage4b_fail_closed"] = f"pass={ms_miss['overall_pass']} stages={ms_miss['stages_passed']}/5"
+
+    # 17. Wave 51 Negative: Master Summary Stage 3 USED_STOCK_SO bypass -> fail-closed STOCK_SO_BYPASS_VIOLATION
+    ms_s3_bad = dict(ms_clean_s3, verdict="FAIL", overall_pass=False, stock_so_enforced=False, checks_passed=10, checks_failed=2)
+    ms_so_bad = evaluate_master_summary(stage12=ms_clean_s12, stage3=ms_s3_bad, stage4a=ms_clean_s4a, stage4b=ms_clean_s4b, stage5=ms_clean_s5)
+    ms_so_caught = bool((not ms_so_bad["overall_pass"]) and (not ms_so_bad["stock_so_enforced"]) and "STOCK_SO_BYPASS_VIOLATION" in ms_so_bad["safety_breaches"])
+    neg_guards["neg_w51_master_summary_stage3_stock_so_bypass"] = "CAUGHT" if ms_so_caught else "MISSED"
+    neg_details["neg_w51_master_summary_stage3_stock_so_bypass"] = f"breaches={ms_so_bad['safety_breaches']}"
+
+    # 18. Wave 51 Negative: Master Summary Stage 5 non-Display-P3 / sub-10 EXIF -> fail-closed STAGE5_EXIF_P3_BREACH
+    ms_s5_bad = json.loads(json.dumps(ms_clean_s5))
+    ms_s5_bad["files"][3]["is_display_p3"] = False
+    ms_s5_bad["mean_exif_score_10"] = 9.25
+    ms_s5_bad["overall_pass"] = False
+    ms_p3_bad = evaluate_master_summary(stage12=ms_clean_s12, stage3=ms_clean_s3, stage4a=ms_clean_s4a, stage4b=ms_clean_s4b, stage5=ms_s5_bad)
+    ms_p3_caught = bool((not ms_p3_bad["overall_pass"]) and "STAGE5_EXIF_P3_BREACH" in ms_p3_bad["safety_breaches"])
+    neg_guards["neg_w51_master_summary_stage5_non_p3_exif_breach"] = "CAUGHT" if ms_p3_caught else "MISSED"
+    neg_details["neg_w51_master_summary_stage5_non_p3_exif_breach"] = f"breaches={ms_p3_bad['safety_breaches']}"
+
     neg_passed = sum(1 for v in neg_guards.values() if v == "CAUGHT")
     neg_failed = len(neg_guards) - neg_passed
-    all_ok = bool(pos_suite["overall_pass"] and w50_nv_cdm_ok and neg_failed == 0)
+    all_ok = bool(pos_suite["overall_pass"] and w50_nv_cdm_ok and w51_ms_ok and neg_failed == 0)
     scenarios = {
         sc["scene_id"]: {
             "verdict": sc["verdict"],
@@ -1833,6 +2123,13 @@ def run_offline_stock_parity_5stage_suite() -> Dict[str, Any]:
         "detected_cand_fmt": nv_ok["detected_cand_fmt"],
         "cdm_zero_diff_ok": cdm_zero["zero_diff_ok"],
     }
+    scenarios["wave51_master_summary_5stage_all_green"] = {
+        "verdict": "PASS" if w51_ms_ok else "FAIL",
+        "checks_passed": 5 if w51_ms_ok else 0,
+        "checks_failed": 0 if w51_ms_ok else 1,
+        "stages_passed": ms_ok["stages_passed"],
+        "stages_total": ms_ok["stages_total"],
+    }
     return {
         "schema": STOCK_PARITY_5STAGE_SCHEMA,
         "readonly": True,
@@ -1842,13 +2139,522 @@ def run_offline_stock_parity_5stage_suite() -> Dict[str, Any]:
         "verdict": "PASS" if all_ok else "FAIL",
         "overall_pass": all_ok,
         "stock_so_enforced": bool(pos_suite["stock_so_enforced"]),
-        "checks_passed": int(pos_suite["checks_passed"]) + (5 if w50_nv_cdm_ok else 0) + neg_passed,
-        "checks_failed": int(pos_suite["checks_failed"]) + (0 if w50_nv_cdm_ok else 1) + neg_failed,
+        "checks_passed": int(pos_suite["checks_passed"]) + (5 if w50_nv_cdm_ok else 0) + (5 if w51_ms_ok else 0) + neg_passed,
+        "checks_failed": int(pos_suite["checks_failed"]) + (0 if w50_nv_cdm_ok else 1) + (0 if w51_ms_ok else 1) + neg_failed,
         "scenarios": scenarios,
         "negative_guards": neg_guards,
         "negative_guard_details": neg_details,
         "positive_suite": pos_suite,
     }
+
+
+# ---------------------------------------------------------------------------
+# Wave 51: Fail-Closed 5-Stage Master Sign-Off Aggregator (`--master-summary`)
+# ---------------------------------------------------------------------------
+
+def _load_master_input(src: Any) -> Tuple[Optional[Any], str, Optional[str]]:
+    """Load JSON dict or raw text from Path / str / dict (strictly read-only)."""
+    if src is None:
+        return None, "missing", None
+    if isinstance(src, dict):
+        return src, "inline_dict", None
+    p = pathlib.Path(src)
+    if not p.is_file():
+        return None, str(p), f"file not found: {p.name}"
+    raw = p.read_text(encoding="utf-8", errors="replace")
+    s = raw.strip()
+    if s.startswith("{") or s.startswith("["):
+        try:
+            return json.loads(s), p.name, None
+        except Exception as exc:
+            return None, p.name, f"invalid JSON in {p.name}: {exc}"
+    return {"_raw_text": raw, "_filename": p.name}, p.name, None
+
+
+def discover_master_summary_inputs(master_dir: pathlib.Path) -> Dict[str, Optional[pathlib.Path]]:
+    """Auto-discover standard 5-stage audit artifacts inside a live silicon capture directory (read-only)."""
+    def _first(patterns: Sequence[str]) -> Optional[pathlib.Path]:
+        for pat in patterns:
+            hits = sorted(master_dir.glob(pat))
+            for h in hits:
+                if h.is_file() and h.stat().st_size > 2:
+                    return h
+        return None
+
+    return {
+        "stage12": _first(["stage12*.json", "verify_cam_live*.json", "live_4cam/cam_stats_idle.txt", "live_4cam/cam_stats_active.txt"]),
+        "stage3": _first(["stage3*.json", "live_4cam/m3_udc*.json", "m3_udc_noflash/m3_udc*.json", "m3_udc*.json"]),
+        "stage4a": _first(["stage4a*.json", "seq69/*parity*.json", "*seq69*parity*.json"]),
+        "stage4b": _first(["stage4b*.json", "mfsr5f/*parity*.json", "*mfsr*parity*.json"]),
+        "stage5": _first(["stage5*.json", "live_4cam/exif_p3*.json", "*exif_p3*.json"]),
+        "com6": _first(["com6_strict_p1.json", "com6*.json"]),
+        "gpu": _first(["gpu_live.json", "verify_gpu*.json"]),
+        "cameracaptured_log": _first(["live_4cam/cameracaptured.log", "cameracaptured.log"]),
+    }
+
+
+def evaluate_master_summary(
+    *,
+    stage12: Any = None,
+    stage3: Any = None,
+    stage4a: Any = None,
+    stage4b: Any = None,
+    stage5: Any = None,
+    stage12_3a: Any = None,
+    com6: Any = None,
+    gpu: Any = None,
+    cameracaptured_log: Any = None,
+    require_ois: bool = False,
+    require_cdm_zero_diff: bool = False,
+    strict_focal_35mm: bool = False,
+    source: str = "master_summary",
+) -> Dict[str, Any]:
+    """Fail-closed read-only 5-Stage Master Sign-Off Aggregator (`nx789j.cam.master_summary.v1`)."""
+    failures: List[str] = []
+    warnings: List[str] = []
+    safety_breaches: List[str] = []
+    stock_so_enforced = True
+
+    def _breach(tag: str) -> None:
+        if tag not in safety_breaches:
+            safety_breaches.append(tag)
+
+    # ---- Stage 1/2: cam_stats + OIS + exp_delay + 3A (<1%) ----
+    s12_obj, s12_src, s12_err = _load_master_input(stage12)
+    s12_3a_obj, _, _ = _load_master_input(stage12_3a)
+    cc_log_txt = ""
+    if isinstance(cameracaptured_log, (str, pathlib.Path)):
+        cp = pathlib.Path(cameracaptured_log)
+        if cp.is_file():
+            cc_log_txt = cp.read_text(encoding="utf-8", errors="replace")
+        elif isinstance(cameracaptured_log, str) and "\n" in cameracaptured_log:
+            cc_log_txt = cameracaptured_log
+    tuning_unavail_hits = len(re.findall(r"tuning unavailable", cc_log_txt, re.I)) if cc_log_txt else 0
+
+    s12_fail: List[str] = []
+    s12_metrics: Dict[str, Any] = {"source": s12_src, "tuning_unavailable_hits": tuning_unavail_hits}
+    if s12_obj is None:
+        s12_fail.append(f"stage12 missing/invalid ({s12_err or 'not provided'})")
+    else:
+        st_dict: Dict[str, Any] = {}
+        crashes_cnt = 0
+        if "_raw_text" in s12_obj:
+            st_dict = m3u.parse_cam_stats_extended(s12_obj["_raw_text"])
+            if not st_dict.get("present"):
+                s12_fail.append("stage12 raw cam_stats missing hw.nx789j_cam_stats payload")
+        elif isinstance(s12_obj.get("parsed"), dict) and isinstance(s12_obj["parsed"].get("stats"), dict):
+            st_dict = dict(s12_obj["parsed"]["stats"])
+            crashes_cnt = len(s12_obj["parsed"].get("crashes") or [])
+            if str(s12_obj.get("verdict") or "").upper() == "FAIL":
+                s12_fail.append(f"verify_cam_live verdict=FAIL ({s12_obj.get('checks_failed', 1)} failed)")
+            if s12_obj.get("stock_so_enforced") is False:
+                stock_so_enforced = False
+                _breach("STOCK_SO_BYPASS_VIOLATION")
+                s12_fail.append("stage12 verify_cam_live stock_so_enforced=False")
+        elif isinstance(s12_obj.get("cam_stats"), str):
+            st_dict = m3u.parse_cam_stats_extended(s12_obj["cam_stats"])
+        elif isinstance(s12_obj.get("stage1"), dict):
+            st_dict = dict(s12_obj["stage1"])
+        else:
+            st_dict = dict(s12_obj)
+
+        exp_d = st_dict.get("exp_delay")
+        ois_m = st_dict.get("ois_mode")
+        ois_st = st_dict.get("ois_st")
+        vcm_sync = st_dict.get("vcm_sync")
+        live_err = int(st_dict.get("live_err") or 0)
+        pd_err = int(st_dict.get("pd_err") or 0)
+        ois_err = int(st_dict.get("ois_err") or 0)
+        ois_fault = int(st_dict.get("ois_fault") or 0)
+        ips_cnt = int(st_dict.get("ips_crashes") or crashes_cnt)
+        if exp_d is not None and int(exp_d) != 2:
+            s12_fail.append(f"exp_delay={exp_d} (expected 2)")
+        if live_err != 0 or pd_err != 0 or ois_err != 0 or ois_fault != 0:
+            s12_fail.append(f"hw_err(live={live_err},pd={pd_err},ois_err={ois_err},ois_fault={ois_fault})")
+        if ois_st == "fault":
+            s12_fail.append("ois_st=fault")
+        if ois_st == "active" and vcm_sync is not None and int(vcm_sync) != 1:
+            s12_fail.append(f"ois_st=active with vcm_sync={vcm_sync}")
+        if require_ois and ois_m is not None and int(ois_m) == 0:
+            s12_fail.append("ois_mode=0 (require_ois=True)")
+        if ips_cnt > 0:
+            s12_fail.append(f"ips_crashes={ips_cnt}")
+        if tuning_unavail_hits > 0:
+            s12_fail.append(f"cameracaptured 'tuning unavailable' hits={tuning_unavail_hits}")
+
+        # Optional 3A drift (<1.0%) validation
+        three_a = s12_3a_obj if isinstance(s12_3a_obj, dict) else (s12_obj.get("three_a") if isinstance(s12_obj, dict) else None)
+        max_3a_pct = None
+        if isinstance(three_a, dict) and isinstance(three_a.get("ref"), dict) and isinstance(three_a.get("cand"), dict):
+            drifts = []
+            for k3 in ("r_gain", "b_gain", "cct", "adrc"):
+                rv = three_a["ref"].get(k3)
+                cv = three_a["cand"].get(k3)
+                if rv is not None and cv is not None and abs(float(rv)) > 1e-9:
+                    pct = abs(float(cv) - float(rv)) / abs(float(rv)) * 100.0
+                    drifts.append(pct)
+                    if pct >= 1.0:
+                        s12_fail.append(f"3a_{k3}_drift={pct:.2f}% (>=1.0%)")
+            if drifts:
+                max_3a_pct = round(max(drifts), 3)
+
+        s12_metrics.update({
+            "live_frames": st_dict.get("live_frames"),
+            "pd_frames": st_dict.get("pd_frames"),
+            "exp_delay": exp_d,
+            "ois_mode": ois_m,
+            "ois_st": ois_st,
+            "vcm_sync": vcm_sync,
+            "max_3a_drift_pct": max_3a_pct,
+        })
+
+    s12_pass = (s12_obj is not None and len(s12_fail) == 0)
+    for f in s12_fail:
+        failures.append(f"stage12_cam_stats_3a: {f}")
+
+    # ---- Stage 3: verify_cam_m3_udc_live 12/12 ----
+    s3_obj, s3_src, s3_err = _load_master_input(stage3)
+    s3_fail: List[str] = []
+    s3_metrics: Dict[str, Any] = {"source": s3_src}
+    if not isinstance(s3_obj, dict) or "_raw_text" in s3_obj:
+        s3_fail.append(f"stage3 missing/invalid JSON ({s3_err or 'not provided'})")
+    else:
+        cp = int(s3_obj.get("checks_passed") or 0)
+        cf = int(s3_obj.get("checks_failed") or 0)
+        ver3 = str(s3_obj.get("verdict") or "FAIL").upper()
+        so3 = bool(s3_obj.get("stock_so_enforced"))
+        svm_l = s3_obj.get("max_m3_svm_live_kb")
+        svm_p = s3_obj.get("max_m3_svm_peak_kb")
+        zflag = s3_obj.get("m3_zero_svm_leak_flag_ok")
+        rss3 = s3_obj.get("peak_rss_kb")
+        ois3 = s3_obj.get("ois_closed_loop_verified")
+        udc3 = s3_obj.get("udc_zero_jetsam_neg6")
+        if ver3 != "PASS" or cf != 0 or cp < 12:
+            s3_fail.append(f"verdict={ver3} checks={cp}/{cp + cf} (need 12/12 PASS)")
+        if not so3:
+            stock_so_enforced = False
+            _breach("STOCK_SO_BYPASS_VIOLATION")
+            s3_fail.append("stock_so_enforced=False (USED_STOCK_SO 0x08 fail-closed)")
+        if (svm_l is not None and int(svm_l) > 0) or (zflag is False):
+            _breach("JETSAM_OR_SVM_BREACH")
+            s3_fail.append(f"svm_live={svm_l}KB zero_svm_0x40={zflag}")
+        if rss3 is not None and int(rss3) >= JETSAM_PEAK_CEILING_KB:
+            _breach("JETSAM_OR_SVM_BREACH")
+            s3_fail.append(f"peak_rss={rss3}KB (>={JETSAM_PEAK_CEILING_KB}KB)")
+        if ois3 is False:
+            s3_fail.append("ois_closed_loop_verified=False")
+        if udc3 is False:
+            s3_fail.append("udc_zero_jetsam_neg6=False")
+        s3_metrics.update({
+            "checks": f"{cp}/{cp + cf}",
+            "stock_so_enforced": so3,
+            "peak_rss_kb": rss3,
+            "max_m3_svm_live_kb": svm_l,
+            "max_m3_svm_peak_kb": svm_p,
+            "m3_zero_svm_leak_flag_ok": zflag,
+            "ois_closed_loop_verified": ois3,
+            "udc_zero_jetsam_neg6": udc3,
+        })
+    s3_pass = (isinstance(s3_obj, dict) and "_raw_text" not in s3_obj and len(s3_fail) == 0)
+    for f in s3_fail:
+        failures.append(f"stage3_m3_udc_12of12: {f}")
+
+    # ---- Helper for Stage 4A (seq69 1F) & Stage 4B (5F MFSR) ----
+    def _eval_stage4(tag: str, raw_src: Any, *, require_m3_replay_ok: bool) -> Tuple[bool, Dict[str, Any], List[str]]:
+        nonlocal stock_so_enforced
+        obj, fname, err = _load_master_input(raw_src)
+        fl: List[str] = []
+        met: Dict[str, Any] = {"source": fname}
+        if not isinstance(obj, dict) or "_raw_text" in obj:
+            fl.append(f"{tag} missing/invalid JSON ({err or 'not provided'})")
+            return False, met, fl
+        ver = str(obj.get("verdict") or "FAIL").upper()
+        op = bool(obj.get("overall_pass"))
+        so = obj.get("stock_so_enforced")
+        nv = obj.get("nv12_parity") if isinstance(obj.get("nv12_parity"), dict) else {}
+        hm = nv.get("hard_metrics") if isinstance(nv.get("hard_metrics"), dict) else {}
+        hv = hm.get("values") if isinstance(hm.get("values"), dict) else {}
+        hm_chks = hm.get("checks") or []
+        hm_passed = sum(1 for c in hm_chks if c.get("pass"))
+        hm_total = len(hm_chks)
+        cdm = obj.get("cdm_diff") if isinstance(obj.get("cdm_diff"), dict) else None
+        rep_tel = obj.get("m3_m4_replay") if isinstance(obj.get("m3_m4_replay"), dict) else None
+
+        if so is False:
+            stock_so_enforced = False
+            _breach("STOCK_SO_BYPASS_VIOLATION")
+            fl.append("stock_so_enforced=False")
+        if ver != "PASS" or not op:
+            sub_f = obj.get("failures") or []
+            fl.append(f"verdict={ver} hard_gates={hm_passed}/{hm_total} failures={sub_f[:3]}")
+        rss_mb = hv.get("cam3ad_peak_rss_mb")
+        if rss_mb is not None and float(rss_mb) >= float(JETSAM_PEAK_CEILING_MB):
+            _breach("JETSAM_OR_SVM_BREACH")
+            fl.append(f"cam3ad_peak_rss_mb={rss_mb} (>={JETSAM_PEAK_CEILING_MB})")
+        if rep_tel is not None:
+            if not rep_tel.get("used_stock_so_enforced", True):
+                stock_so_enforced = False
+                _breach("STOCK_SO_BYPASS_VIOLATION")
+                fl.append("m3_m4_replay stock_so bypass")
+            if int(rep_tel.get("max_svm_live_kb") or 0) > 0 or not rep_tel.get("zero_svm_flag_0x40_ok", True):
+                _breach("JETSAM_OR_SVM_BREACH")
+                fl.append(f"m3_m4_replay svm_live={rep_tel.get('max_svm_live_kb')}KB")
+        if cdm is not None:
+            unm = int(cdm.get("total_unmapped") or 0)
+            if unm > 0:
+                _breach("CDM_UNMAPPED_DMI_BREACH")
+                fl.append(f"cdm total_unmapped={unm}")
+            if require_cdm_zero_diff and not cdm.get("zero_diff_ok"):
+                _breach("STAGE4_CDM_DIFF_BREACH")
+                fl.append("cdm zero_diff_ok=False (require_cdm_zero_diff=True)")
+        ofe_c = cdm.get("ofe") if isinstance(cdm, dict) else None
+        ipe_c = cdm.get("ipe") if isinstance(cdm, dict) else None
+        met.update({
+            "hard_gates": f"{hm_passed}/{hm_total}" if hm_total else f"{obj.get('checks_passed', 0)}/{int(obj.get('checks_passed', 0)) + int(obj.get('checks_failed', 0))}",
+            "y_psnr_db": nv.get("y_psnr_db"),
+            "ssim": hv.get("ssim"),
+            "delta_e00_neutral": hv.get("delta_e00_neutral"),
+            "delta_e00_shadow": hv.get("delta_e00_shadow"),
+            "white_text_clip_diff_pct": hv.get("white_text_clip_diff_pct"),
+            "stroke_contrast_ratio": hv.get("stroke_contrast_ratio"),
+            "sharpness_ratio": hv.get("sharpness_ratio"),
+            "dark_noise_ratio": hv.get("dark_noise_ratio"),
+            "cam3ad_peak_rss_mb": rss_mb,
+            "ofe_cdm": f"{ofe_c['regs_matched']}/{ofe_c['regs_total']}r {ofe_c['dmis_matched']}/{ofe_c['dmis_total']}d" if isinstance(ofe_c, dict) else None,
+            "ipe_cdm": f"{ipe_c['regs_matched']}/{ipe_c['regs_total']}r {ipe_c['dmis_matched']}/{ipe_c['dmis_total']}d" if isinstance(ipe_c, dict) else None,
+            "cdm_total_unmapped": cdm.get("total_unmapped") if isinstance(cdm, dict) else None,
+            "cdm_zero_diff_ok": cdm.get("zero_diff_ok") if isinstance(cdm, dict) else None,
+            "golden_ofe_key": obj.get("golden_ofe_key") or (cdm.get("ofe_key") if isinstance(cdm, dict) else None),
+            "golden_ipe_key": obj.get("golden_ipe_key") or (cdm.get("ipe_key") if isinstance(cdm, dict) else None),
+        })
+        return len(fl) == 0, met, fl
+
+    s4a_pass, s4a_metrics, s4a_fail = _eval_stage4("stage4a_seq69_7of7", stage4a, require_m3_replay_ok=False)
+    for f in s4a_fail:
+        failures.append(f"stage4a_seq69_7of7: {f}")
+
+    s4b_pass, s4b_metrics, s4b_fail = _eval_stage4("stage4b_mfsr5f_7of7", stage4b, require_m3_replay_ok=True)
+    for f in s4b_fail:
+        failures.append(f"stage4b_mfsr5f_7of7: {f}")
+
+    # ---- Stage 5: EXIF + Display P3 10/10 ----
+    s5_obj, s5_src, s5_err = _load_master_input(stage5)
+    s5_fail: List[str] = []
+    s5_metrics: Dict[str, Any] = {"source": s5_src}
+    if not isinstance(s5_obj, dict) or "_raw_text" in s5_obj:
+        s5_fail.append(f"stage5 missing/invalid JSON ({s5_err or 'not provided'})")
+    else:
+        files5 = s5_obj.get("files") if isinstance(s5_obj.get("files"), list) else []
+        fc = int(s5_obj.get("file_count") if s5_obj.get("file_count") is not None else len(files5))
+        failed5 = int(s5_obj.get("failed_count") or 0)
+        mean_sc = float(s5_obj.get("mean_exif_score_10") or 0.0)
+        p3_cnt = sum(1 for x in files5 if x.get("is_display_p3") is True)
+        op5 = bool(s5_obj.get("overall_pass"))
+        if fc < 1:
+            s5_fail.append("file_count=0")
+        if not op5 or failed5 > 0 or mean_sc < 10.0 or p3_cnt < fc:
+            _breach("STAGE5_EXIF_P3_BREACH")
+            s5_fail.append(f"overall_pass={op5} failed={failed5} mean_exif={mean_sc:.2f}/10 p3={p3_cnt}/{fc}")
+        focal_anomalies: List[str] = []
+        for xf in files5:
+            fl_mm = xf.get("focal_length_mm")
+            fl_35 = xf.get("focal_length_35mm")
+            if fl_mm is not None and fl_35 is not None:
+                if 3.0 <= float(fl_mm) <= 3.4 and float(fl_35) > 45.0:
+                    msg = f"{xf.get('filename', '?')}: focal={fl_mm}mm reports FocalLenIn35mmFilm={fl_35}mm (suspected double-multiply)"
+                    focal_anomalies.append(msg)
+                    warnings.append(f"stage5_front_udc_35mm_double_multiply_suspected: {msg}")
+                    if strict_focal_35mm:
+                        s5_fail.append(f"strict_focal_35mm: {msg}")
+        s5_metrics.update({
+            "file_count": fc,
+            "passed_count": int(s5_obj.get("passed_count") or 0),
+            "failed_count": failed5,
+            "p3_count": p3_cnt,
+            "mean_exif_score_10": round(mean_sc, 2),
+            "focal_35mm_anomalies": focal_anomalies,
+            "lenses": [
+                {
+                    "filename": x.get("filename"),
+                    "focal_length_mm": x.get("focal_length_mm"),
+                    "focal_length_35mm": x.get("focal_length_35mm"),
+                    "f_number": x.get("f_number"),
+                    "is_display_p3": x.get("is_display_p3"),
+                    "exif_score_10": x.get("exif_score_10"),
+                }
+                for x in files5
+            ],
+        })
+    s5_pass = (isinstance(s5_obj, dict) and "_raw_text" not in s5_obj and len(s5_fail) == 0)
+    for f in s5_fail:
+        failures.append(f"stage5_exif_p3_10of10: {f}")
+
+    # Optional platform context (`com6_strict_p1.json` / `gpu_live.json`)
+    platform_ctx: Dict[str, Any] = {}
+    if com6 is not None:
+        c6_obj, c6_src, c6_err = _load_master_input(com6)
+        c6_ok = bool(isinstance(c6_obj, dict) and str(c6_obj.get("verdict") or "").upper() == "PASS" and int(c6_obj.get("p0_count") or 0) == 0 and int(c6_obj.get("p1_count") or 0) == 0)
+        platform_ctx["com6_strict_p1"] = {
+            "source": c6_src,
+            "pass": c6_ok,
+            "verdict": c6_obj.get("verdict") if isinstance(c6_obj, dict) else "MISSING",
+            "p0_count": c6_obj.get("p0_count") if isinstance(c6_obj, dict) else None,
+            "p1_count": c6_obj.get("p1_count") if isinstance(c6_obj, dict) else None,
+            "error": c6_err,
+        }
+        if not c6_ok:
+            failures.append(f"platform_com6_strict_p1: verdict={platform_ctx['com6_strict_p1']['verdict']}")
+    if gpu is not None:
+        g_obj, g_src, g_err = _load_master_input(gpu)
+        g_ok = bool(isinstance(g_obj, dict) and str(g_obj.get("verdict") or "").upper() == "PASS" and int(g_obj.get("checks_failed") or 0) == 0)
+        platform_ctx["gpu_live"] = {
+            "source": g_src,
+            "pass": g_ok,
+            "verdict": g_obj.get("verdict") if isinstance(g_obj, dict) else "MISSING",
+            "checks": f"{g_obj.get('checks_passed', 0)}/{int(g_obj.get('checks_passed', 0)) + int(g_obj.get('checks_failed', 0))}" if isinstance(g_obj, dict) else "0/0",
+            "error": g_err,
+        }
+        if not g_ok:
+            failures.append(f"platform_gpu_live: verdict={platform_ctx['gpu_live']['verdict']}")
+
+    stages: Dict[str, Dict[str, Any]] = {
+        "stage12_cam_stats_3a": {"label": "Stage 1/2 (cam_stats + OIS + 3A)", "pass": s12_pass, "verdict": "PASS" if s12_pass else "FAIL", "metrics": s12_metrics, "failures": s12_fail},
+        "stage3_m3_udc_12of12": {"label": "Stage 3 (M3+UDC+OIS 12/12)", "pass": s3_pass, "verdict": "PASS" if s3_pass else "FAIL", "metrics": s3_metrics, "failures": s3_fail},
+        "stage4a_seq69_7of7": {"label": "Stage 4A (seq69 1F 7/7 + CDM)", "pass": s4a_pass, "verdict": "PASS" if s4a_pass else "FAIL", "metrics": s4a_metrics, "failures": s4a_fail},
+        "stage4b_mfsr5f_7of7": {"label": "Stage 4B (5F MFSR 7/7 + CDM)", "pass": s4b_pass, "verdict": "PASS" if s4b_pass else "FAIL", "metrics": s4b_metrics, "failures": s4b_fail},
+        "stage5_exif_p3_10of10": {"label": "Stage 5 (4-Cam EXIF + P3 10/10)", "pass": s5_pass, "verdict": "PASS" if s5_pass else "FAIL", "metrics": s5_metrics, "failures": s5_fail},
+    }
+    stages_passed = sum(1 for v in stages.values() if v["pass"])
+    stages_total = len(stages)
+    plat_ok = all(v["pass"] for v in platform_ctx.values()) if platform_ctx else True
+    overall_pass = bool(stages_passed == stages_total and plat_ok and stock_so_enforced and len(safety_breaches) == 0)
+
+    return {
+        "schema": MASTER_SUMMARY_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "mode": "master-summary-5stage-signoff",
+        "source": str(source),
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "stock_so_enforced": stock_so_enforced,
+        "stages_passed": stages_passed,
+        "stages_failed": stages_total - stages_passed,
+        "stages_total": stages_total,
+        "safety_breaches": safety_breaches,
+        "warnings": warnings,
+        "failures": failures,
+        "stages": stages,
+        "platform_context": platform_ctx if platform_ctx else None,
+    }
+
+
+def render_master_summary_markdown(
+    report: Dict[str, Any],
+    title: str = "NX789J 5-Stage Camera Stock-Parity Master Sign-Off",
+) -> str:
+    """Render concise GFM Markdown executive sign-off board for `--master-summary` (pure LF)."""
+    ver = str(report.get("verdict") or "FAIL")
+    lines = [
+        f"# {title}",
+        (
+            f"- **Master Verdict**: **{ver}** | **Stages**: `{report.get('stages_passed', 0)}/{report.get('stages_total', 5)}` | "
+            f"**USED_STOCK_SO**: `{report.get('stock_so_enforced')}` | **Schema**: `{report.get('schema', MASTER_SUMMARY_SCHEMA)}` | "
+            f"**Read-Only**: `{report.get('readonly', True)}` | **LUN5 Touched**: `{report.get('lun5_touched', False)}`"
+        ),
+        "",
+        "## 5-Stage Master Sign-Off Gate Matrix",
+        "| Gate | Verdict | Key Telemetry / Hard Metrics | Source |",
+        "| --- | :---: | --- | --- |",
+    ]
+    st = report.get("stages") or {}
+    for key in ("stage12_cam_stats_3a", "stage3_m3_udc_12of12", "stage4a_seq69_7of7", "stage4b_mfsr5f_7of7", "stage5_exif_p3_10of10"):
+        sv = st.get(key) or {}
+        m = sv.get("metrics") or {}
+        if key == "stage12_cam_stats_3a":
+            d3a = f"{m.get('max_3a_drift_pct')}%" if m.get("max_3a_drift_pct") is not None else "n/a"
+            tel = f"frames={m.get('live_frames')} exp_delay={m.get('exp_delay')} ois={m.get('ois_mode')}({m.get('ois_st')}) vcm_sync={m.get('vcm_sync')} 3a_max={d3a} tuning_unavail={m.get('tuning_unavailable_hits', 0)}"
+        elif key == "stage3_m3_udc_12of12":
+            tel = f"checks={m.get('checks')} stock_so={m.get('stock_so_enforced')} svm_live={m.get('max_m3_svm_live_kb')}KB svm_peak={m.get('max_m3_svm_peak_kb')}KB rss={m.get('peak_rss_kb')}KB"
+        elif key in ("stage4a_seq69_7of7", "stage4b_mfsr5f_7of7"):
+            tel = (
+                f"gates={m.get('hard_gates')} PSNR={m.get('y_psnr_db')}dB SSIM={m.get('ssim')} "
+                f"dE={m.get('delta_e00_neutral')}/{m.get('delta_e00_shadow')} clip={m.get('white_text_clip_diff_pct')}% "
+                f"sharp={m.get('sharpness_ratio')}x noise={m.get('dark_noise_ratio')}x "
+                f"OFE={m.get('ofe_cdm') or '-'} IPE={m.get('ipe_cdm') or '-'}"
+            )
+        else:
+            tel = f"EXIF={m.get('mean_exif_score_10')}/10 DisplayP3={m.get('p3_count')}/{m.get('file_count')} failed={m.get('failed_count')}"
+        lines.append(f"| {sv.get('label', key)} | **{sv.get('verdict', 'FAIL')}** | `{tel}` | `{m.get('source', '-')}` |")
+
+    pctx = report.get("platform_context")
+    if isinstance(pctx, dict) and pctx:
+        lines.extend(["", "## Platform Context"])
+        for pk, pv in pctx.items():
+            lines.append(f"- `{pk}`: **{pv.get('verdict')}** (`source={pv.get('source')}`)")
+
+    if report.get("safety_breaches"):
+        lines.extend(["", f"- **Safety Breaches**: `{', '.join(report['safety_breaches'])}`"])
+    if report.get("warnings"):
+        lines.extend(["", "## Warnings"])
+        for w in report["warnings"]:
+            lines.append(f"- `{c6f._redact_pii_excerpt(w, 200)}`")
+    if report.get("failures"):
+        lines.extend(["", "## Blocking Failures"])
+        for f in report["failures"]:
+            lines.append(f"- `{c6f._redact_pii_excerpt(f, 200)}`")
+    return "\n".join(lines) + "\n"
+
+
+def render_master_summary_html(
+    report: Dict[str, Any],
+    title: str = "NX789J 5-Stage Camera Stock-Parity Master Sign-Off",
+) -> str:
+    """Render self-contained zero-CDN XSS-safe HTML5 report for `--master-summary` (pure LF)."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    ver = str(report.get("verdict") or "FAIL").upper()
+    b_cls = "badge-pass" if ver == "PASS" else "badge-fail"
+    rows: List[str] = []
+    st = report.get("stages") or {}
+    for key in ("stage12_cam_stats_3a", "stage3_m3_udc_12of12", "stage4a_seq69_7of7", "stage4b_mfsr5f_7of7", "stage5_exif_p3_10of10"):
+        sv = st.get(key) or {}
+        m = sv.get("metrics") or {}
+        ok = bool(sv.get("pass"))
+        pill = "<span class='pill pill-ok'>PASS</span>" if ok else "<span class='pill pill-fail'>FAIL</span>"
+        f_txt = "; ".join(sv.get("failures") or []) or "none"
+        rows.append(
+            f"<tr><td>{esc(sv.get('label', key))}</td><td>{pill}</td>"
+            f"<td><code>{esc(m.get('source', '-'))}</code></td>"
+            f"<td><code>{esc(f_txt)}</code></td></tr>"
+        )
+    css = (
+        "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.45;}"
+        ".wrap{max-width:1200px;margin:0 auto;}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;}"
+        "h1{margin:0;font-size:1.4rem;color:#f8fafc;}h2{margin:0 0 10px 0;font-size:1.0rem;color:#38bdf8;}"
+        ".badge-pass{background:#14532d;color:#86efac;border:1px solid #22c55e;padding:6px 14px;border-radius:999px;font-weight:700;}"
+        ".badge-fail{background:#7f1d1d;color:#fecaca;border:1px solid #ef4444;padding:6px 14px;border-radius:999px;font-weight:700;}"
+        ".card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;margin-bottom:14px;overflow-x:auto;}"
+        "table{width:100%;border-collapse:collapse;font-size:0.84rem;}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #334155;}"
+        "th{color:#94a3b8;background:#162033;}code{background:#0f172a;padding:1px 5px;border-radius:4px;font-family:ui-monospace,Consolas,monospace;font-size:0.82em;color:#cbd5e1;}"
+        ".pill{display:inline-block;padding:2px 7px;border-radius:999px;font-size:0.72rem;font-weight:700;}"
+        ".pill-ok{background:#14532d;color:#86efac;}.pill-fail{background:#7f1d1d;color:#fecaca;}"
+        "footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:16px;}"
+    )
+    return (
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
+        f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(title)}</title>\n"
+        f"<style>{css}</style>\n</head>\n<body><div class=\"wrap\">\n"
+        f"<header><div><h1>{esc(title)}</h1><div>Schema: <code>{MASTER_SUMMARY_SCHEMA}</code> | "
+        f"Stages: <code>{int(report.get('stages_passed', 0))}/{int(report.get('stages_total', 5))}</code> | "
+        f"USED_STOCK_SO: <code>{esc(report.get('stock_so_enforced'))}</code></div></div>"
+        f"<div class=\"{b_cls}\">{esc(ver)}</div></header>\n"
+        "<section class=\"card\"><h2>5-Stage Master Sign-Off Gate Matrix</h2>"
+        "<table><thead><tr><th>Stage</th><th>Verdict</th><th>Source</th><th>Failures</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table></section>\n"
+        "<footer>Generated offline by scripts/cam_eval/run_stock_parity_5stage.py --master-summary (zero external assets).</footer>\n"
+        "</div></body>\n</html>\n"
+    )
 
 
 def render_stock_parity_markdown(
@@ -1924,9 +2730,9 @@ def render_stock_parity_markdown(
     if isinstance(cdm, dict):
         lines.extend([
             "",
-            f"## Titan 980 CDM Register & DMI LUT 0-Diff Audit (`unmapped={cdm.get('total_unmapped', 0)}`, `zero_diff={cdm.get('zero_diff_ok')}`)",
-            "| HW Dev | Golden Key | Regs Matched | Regs Diff | DMIs Matched | DMIs Diff | Unmapped | Differing DMI Modules |",
-            "| :---: | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+            f"## Titan 980 CDM Register & DMI LUT 0-Diff Audit (`unmapped={cdm.get('total_unmapped', 0)}`, `onlyA={cdm.get('total_only_android', 0)}`, `onlyI={cdm.get('total_only_ios', 0)}`, `zero_diff={cdm.get('zero_diff_ok')}`)",
+            "| HW Dev | Golden Key | Regs Matched | Regs Diff | DMIs Matched | DMIs Diff | Unmapped | OnlyA/I | Differing DMI Modules |",
+            "| :---: | --- | ---: | ---: | ---: | ---: | ---: | :---: | --- |",
         ])
         for dk in ("ofe", "ipe"):
             dv = cdm.get(dk)
@@ -1935,7 +2741,8 @@ def render_stock_parity_markdown(
             mods = ", ".join(f"{g['module']}({g['dmi_cfg']}x{g['diff_instances']})" for g in (dv.get("dmi_diff_groups") or [])) or "none"
             lines.append(
                 f"| `{dv['dev']}` | `{dv.get('golden_key', '-')}` | {dv['regs_matched']}/{dv['regs_total']} | {dv['regs_diff']} "
-                f"| {dv['dmis_matched']}/{dv['dmis_total']} | {dv['dmis_diff']} | {dv['dmis_unmapped']} | {mods} |"
+                f"| {dv['dmis_matched']}/{dv['dmis_total']} | {dv['dmis_diff']} | {dv['dmis_unmapped']} "
+                f"| {dv.get('dmis_only_android', 0)}/{dv.get('dmis_only_ios', 0)} | {mods} |"
             )
 
     ngs = report.get("negative_guards")
@@ -2111,10 +2918,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--golden-manifest", type=pathlib.Path, help="Android Stock eea_cdm_golden_manifest.json path")
     ap.add_argument("--ebpf-dir", type=pathlib.Path, help="Android Stock ebpf_mfnr/ directory containing cmd_p*.bin")
     ap.add_argument("--ios-cdm-dir", type=pathlib.Path, help="iOS extracted CDM directory or .tar archive containing m2_cdm_manifest.json")
-    ap.add_argument("--ofe-key", default="ofe_1f_converged_seq69", help="Golden manifest OFE packet key (default: ofe_1f_converged_seq69)")
-    ap.add_argument("--ipe-key", default="ipe_1f_converged_seq71", help="Golden manifest IPE packet key (default: ipe_1f_converged_seq71)")
+    ap.add_argument("--preset", choices=("seq69", "mfsr5f"), help="Preset golden OFE/IPE keys (`seq69` or `mfsr5f`: ofe_mfsr_seq175 / ipe_mfsr_final_seq185)")
+    ap.add_argument("--golden-ofe-key", "--ofe-key", dest="ofe_key", default=None, help="Golden manifest OFE packet key (default: ofe_1f_converged_seq69; e.g. ofe_mfsr_seq175)")
+    ap.add_argument("--golden-ipe-key", "--ipe-key", dest="ipe_key", default=None, help="Golden manifest IPE packet key (default: ipe_1f_converged_seq71; e.g. ipe_mfsr_final_seq185)")
     ap.add_argument("--cam3ad-log", type=pathlib.Path, help="Optional cam3ad log for USED_STOCK_SO & Jetsam RSS linkage")
     ap.add_argument("--require-cdm-zero-diff", action="store_true", help="Fail closed if OFE/IPE CDM registers or DMI LUTs have any non-zero diff")
+    ap.add_argument("--master-summary", action="store_true", help="Aggregate 5 live audit deliverables (Stage 1/2, Stage 3, Stage 4A seq69, Stage 4B 5F MFSR, Stage 5 EXIF+P3) into fail-closed sign-off report")
+    ap.add_argument("--master-dir", type=pathlib.Path, help="Optional live audit directory for auto-discovering 5-stage JSON artifacts")
+    ap.add_argument("--stage12-json", type=pathlib.Path, help="Stage 1/2 cam_stats / verify_cam_live JSON (or raw cam_stats txt)")
+    ap.add_argument("--stage12-3a-json", type=pathlib.Path, help="Optional Stage 2 3A ref-vs-cand diff JSON")
+    ap.add_argument("--stage3-json", type=pathlib.Path, help="Stage 3 verify_cam_m3_udc_live JSON (12/12 gate)")
+    ap.add_argument("--stage4a-json", type=pathlib.Path, help="Stage 4A seq69 1F parity JSON (7/7 gate)")
+    ap.add_argument("--stage4b-json", type=pathlib.Path, help="Stage 4B 5F MFSR parity JSON (7/7 gate)")
+    ap.add_argument("--stage5-json", type=pathlib.Path, help="Stage 5 eval_iq --exif-audit JSON (EXIF + Display P3 10/10 gate)")
+    ap.add_argument("--com6-json", type=pathlib.Path, help="Optional com6_forensics --strict-p1 JSON context")
+    ap.add_argument("--gpu-json", type=pathlib.Path, help="Optional verify_gpu_live JSON context")
+    ap.add_argument("--cameracaptured-log", type=pathlib.Path, help="Optional cameracaptured.log to assert zero 'tuning unavailable'")
+    ap.add_argument("--strict-focal-35mm", action="store_true", help="Fail Stage 5 if front-UDC FocalLenIn35mmFilm double-multiply anomaly is detected")
     ap.add_argument("--manifest", type=pathlib.Path, help="Paired multi-scene JSON manifest (`scenes: [{scene_id, android, ios}]`)")
     ap.add_argument("--android-scene", type=pathlib.Path, help="Single paired Stock Android (Slot B) reference scene directory")
     ap.add_argument("--ios-scene", type=pathlib.Path, help="Single paired iOS (Slot A) candidate scene directory")
@@ -2145,6 +2965,50 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(jtxt.rstrip())
         return 0 if rep["overall_pass"] else 2
 
+    if args.master_summary:
+        disc: Dict[str, Optional[pathlib.Path]] = {}
+        if args.master_dir is not None and args.master_dir.is_dir():
+            disc = discover_master_summary_inputs(args.master_dir)
+        s12_p = args.stage12_json or disc.get("stage12")
+        s3_p = args.stage3_json or disc.get("stage3")
+        s4a_p = args.stage4a_json or disc.get("stage4a")
+        s4b_p = args.stage4b_json or disc.get("stage4b")
+        s5_p = args.stage5_json or disc.get("stage5")
+        c6_p = args.com6_json or disc.get("com6")
+        g_p = args.gpu_json or disc.get("gpu")
+        cc_p = args.cameracaptured_log or disc.get("cameracaptured_log")
+        src_lbl = args.master_dir.name if args.master_dir is not None else "cli_master_summary"
+        rep = evaluate_master_summary(
+            stage12=s12_p,
+            stage3=s3_p,
+            stage4a=s4a_p,
+            stage4b=s4b_p,
+            stage5=s5_p,
+            stage12_3a=args.stage12_3a_json,
+            com6=c6_p,
+            gpu=g_p,
+            cameracaptured_log=cc_p,
+            require_ois=args.require_ois,
+            require_cdm_zero_diff=args.require_cdm_zero_diff,
+            strict_focal_35mm=args.strict_focal_35mm,
+            source=src_lbl,
+        )
+        jtxt = json.dumps(rep, indent=2, ensure_ascii=False) + "\n"
+        mtxt = render_master_summary_markdown(rep, title=args.title)
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(jtxt, encoding="utf-8", newline="\n")
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(mtxt, encoding="utf-8", newline="\n")
+        if args.html_out:
+            args.html_out.parent.mkdir(parents=True, exist_ok=True)
+            args.html_out.write_text(render_master_summary_html(rep, title=args.title), encoding="utf-8", newline="\n")
+        print(jtxt.rstrip() if args.json else mtxt.rstrip())
+        if args.fail_on_regression and not rep["overall_pass"]:
+            return 2
+        return 0
+
     if args.seq69_replay or (args.ref_nv12 is not None and args.cand_nv12 is not None):
         if args.ref_nv12 is None or args.cand_nv12 is None:
             ap.error("--seq69-replay requires both --ref-nv12 PATH and --cand-nv12 PATH")
@@ -2153,10 +3017,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cand_eb = args.golden_manifest.parent / "ebpf_mfnr"
             if cand_eb.is_dir():
                 ebpf_d = cand_eb
+        p_ofe, p_ipe, p_sid = GOLDEN_CDM_PRESETS.get(args.preset or "seq69", GOLDEN_CDM_PRESETS["seq69"])
+        eff_ofe_key = args.ofe_key or p_ofe
+        eff_ipe_key = args.ipe_key or p_ipe
+        eff_scene_id = args.scene_id if args.scene_id != "paired_scene" else p_sid
         rep = evaluate_seq69_replay(
             args.ref_nv12,
             args.cand_nv12,
-            scene_id=args.scene_id if args.scene_id != "paired_scene" else "seq69_same_raw_replay",
+            scene_id=eff_scene_id,
             width=args.width,
             height=args.height,
             ref_fmt=args.ref_fmt,
@@ -2166,8 +3034,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             golden_manifest_path=args.golden_manifest,
             ebpf_dir=ebpf_d,
             ios_cdm_path=args.ios_cdm_dir,
-            ofe_key=args.ofe_key,
-            ipe_key=args.ipe_key,
+            ofe_key=eff_ofe_key,
+            ipe_key=eff_ipe_key,
             cam3ad_log_path=args.cam3ad_log,
             require_cdm_zero_diff=args.require_cdm_zero_diff,
         )
