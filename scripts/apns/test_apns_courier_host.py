@@ -316,6 +316,7 @@ class TestAtomicPersistenceAndInjection(unittest.TestCase):
 class TestMacosApnsProbe(unittest.TestCase):
     def test_parse_security_certs_output(self) -> None:
         sample = (
+            'keychain: "/Library/Keychains/System.keychain"\n'
             "SHA-1 hash: " + ("AB" * 20) + "\n"
             '    "labl"<blob>="Apple Push Services: com.apple.apsd"\n'
             "SHA-1 hash: " + ("CD" * 20) + "\n"
@@ -326,6 +327,65 @@ class TestMacosApnsProbe(unittest.TestCase):
         self.assertTrue(certs[0].is_push_cert)
         self.assertEqual(certs[0].sha1, "ab" * 20)
         self.assertFalse(certs[1].is_push_cert)
+
+    def test_parse_apsd_keychain_iphone_device_ca_cert(self) -> None:
+        sample = (
+            "SHA-1 hash: " + ("EF" * 20) + "\n"
+            'keychain: "/Library/Keychains/apsd.keychain"\n'
+            '    "issu"<blob>=0x305A... "APPLE INC. APPLE IPHONE APPLE IPHONE DEVICE CA"\n'
+            '    "labl"<blob>="09A01B89-9BC3-4EFC-9C8A-64BA9C60E178"\n'
+        )
+        certs = mac_probe.parse_security_certs_output(sample)
+        self.assertEqual(len(certs), 1)
+        self.assertTrue(certs[0].is_push_cert)
+        self.assertEqual(certs[0].keychain, "/Library/Keychains/apsd.keychain")
+        self.assertIn("APPLE IPHONE DEVICE CA", certs[0].issuer_hint)
+
+    def test_parse_apsctl_status_grouped_hex_and_port_priority(self) -> None:
+        tok_dev = _make_synthetic_token_bytes(101, 32).hex()
+        tok_prod_fm = _make_synthetic_token_bytes(102, 32).hex()
+        tok_prod_ak = _make_synthetic_token_bytes(103, 32).hex()
+
+        def _fmt_grouped(h: str) -> str:
+            return " ".join(h[i : i + 8] for i in range(0, 64, 8))
+
+        sample = (
+            "connection environment:                       development\n"
+            "      application port name:                  com.apple.ak.aps\n"
+            f"         token:                               Yes, {{length = 32, bytes=<{_fmt_grouped(tok_dev)}>}}\n"
+            "connection environment:                       production\n"
+            "            server hostname:                  11-courier.push.apple.com\n"
+            "      application port name:                  com.apple.icloud.findmydeviced.aps-production\n"
+            f"         token:                               Yes, {{length = 32, bytes=<{_fmt_grouped(tok_prod_fm)}>}}\n"
+            "            topic:                            com.apple.mobileme.fmip\n"
+            "      application port name:                  com.apple.ak.aps\n"
+            f"         token:                               Yes, {{length = 32, bytes=<{_fmt_grouped(tok_prod_ak)}>}}\n"
+            "            topic:                            com.apple.idmsauth\n"
+        )
+        ports = mac_probe.parse_apsctl_status_output(sample)
+        self.assertEqual(len(ports), 3)
+        pref = mac_probe.select_preferred_port_token(ports, preferred_port="com.apple.ak.aps")
+        assert pref is not None
+        self.assertEqual(pref.environment, "production")
+        self.assertEqual(pref.port_name, "com.apple.ak.aps")
+        self.assertEqual(pref.token_hex, tok_prod_ak)
+        self.assertEqual(pref.topics, ("com.apple.idmsauth",))
+        self.assertEqual(pref.server_hostname, "11-courier.push.apple.com")
+
+        # Diagnostic report must redact all tokens
+        rep = mac_probe.build_diagnostic_report(
+            is_macos=True,
+            apsd_running=True,
+            certs=[],
+            tokens=[tok_prod_ak],
+            port_tokens=ports,
+            export_status="exported_cert_only_key_protected_by_keychain",
+        )
+        dumped = json.dumps(rep)
+        for secret in (tok_dev, tok_prod_fm, tok_prod_ak):
+            self.assertNotIn(secret, dumped)
+        self.assertEqual(rep["apsctl_port_token_count"], 3)
+        self.assertIn("com.apple.ak.aps", str(rep["recommended_next_step"]))
 
     def test_extract_apns_tokens_skips_sha256_and_deduplicates(self) -> None:
         tok_a = _make_synthetic_token_bytes(91, 32).hex()

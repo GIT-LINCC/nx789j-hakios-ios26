@@ -386,11 +386,10 @@ rw_settings_wifi_fix_enabled(const char *env_val)
 /*
  * Wi-Fi details (i) hang guard (23G90 WiFiKit -[WFSettingsController initWithDetailsContext:appearanceProxy:]
  * 0x29cb753b4 -> _WiFiCloudSyncEngineIsRunning 0x29cae6d24 -> -[OTClique fetchUserControllableViewsSyncingEnabled:]):
- * Stock com.apple.cloudd.plist registers BOTH com.apple.cloudd AND com.apple.cloudasset.cloudd
- * (plus com.apple.cloudd.cache-delete), whereas com.redwood.xpc-sink.plist placeholders ONLY
- * com.apple.cloudd. Checking com.apple.cloudd alone would hit xpc-sink and fall through into
- * securityd's blocking CloudKit retry loop. Returning NO immediately when genuine cloudd is absent
- * matches stock iOS with iCloud Keychain sync off, and passes through whenever real cloudd is active.
+ * On a non-SEP device, Octagon/OTClique keychain syncing is unavailable even when genuine
+ * com.apple.cloudd + com.apple.cloudasset.cloudd are enabled for non-ADP Tier 1 iCloud.
+ * Short-circuit unconditionally whenever fix_enabled is true so Wi-Fi details never stall
+ * inside securityd's Octagon retry loop (retaining the legacy 3-arg helper for t113 tests).
  */
 static inline bool
 rw_settings_otclique_should_short_circuit(
@@ -399,6 +398,12 @@ rw_settings_otclique_should_short_circuit(
     bool cloudasset_registered)
 {
 	return fix_enabled && !(cloudd_registered && cloudasset_registered);
+}
+
+static inline bool
+rw_settings_otclique_should_short_circuit_non_sep(bool fix_enabled)
+{
+	return fix_enabled;
 }
 
 /*
@@ -2027,16 +2032,13 @@ rw_settings_otclique_fetch_sync(id self, SEL _cmd, id *out_err)
 {
 	typedef BOOL (*fn_t)(id, SEL, id *);
 	IMP orig_fn;
-	bool cloudd_up = rw_mach_service_available(RW_SETTINGS_CLOUDD_SERVICE);
-	bool cloudasset_up = rw_mach_service_available(RW_SETTINGS_CLOUDD_REAL_SERVICE);
 
-	if (rw_settings_otclique_should_short_circuit(g_wifi_settings_fix_enabled, cloudd_up, cloudasset_up)) {
+	if (rw_settings_otclique_should_short_circuit_non_sep(g_wifi_settings_fix_enabled)) {
 		if (out_err != NULL) {
 			*out_err = nil;
 		}
 		if (__sync_bool_compare_and_swap(&g_log_otclique, 0, 1)) {
-			say("[redwood26-settings] wifi-details: short-circuit OTClique fetchUserControllableViewsSyncingEnabled: (cloudd=%d cloudasset=%d -> NO)\n",
-			    cloudd_up ? 1 : 0, cloudasset_up ? 1 : 0);
+			say("[redwood26-settings] wifi-details: short-circuit OTClique (" RW_SETTINGS_CLOUDD_SERVICE "/" RW_SETTINGS_CLOUDD_REAL_SERVICE " non-sep -> NO)\n");
 		}
 		return NO;
 	}

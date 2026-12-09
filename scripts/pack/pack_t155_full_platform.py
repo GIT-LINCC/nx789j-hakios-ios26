@@ -1861,6 +1861,52 @@ total_ld = len(list(ld_dir.glob("*.plist")))
 print(f"  akd sanitized on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{rep['mach_services_kept']}} MachServices, 0 collisions, RunAtLoad={{rep['run_at_load']}})")
 PYAK
 
+# 3a-1b4b. Restore & sanitize stock 23G90 Tier-1 non-SEP iCloud LaunchDaemons (cloudd, bird, cloudphotod)
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$RO_BB_RE" "$RO_BASE/repo/userland/apfs-work/apfs-tool" "$SYNC/scripts/pack" <<'PYICLOUD'
+import os, plistlib, subprocess, sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+ro_bb_re = Path(sys.argv[2])
+apfs_tool = Path(sys.argv[3])
+sys.path.insert(0, sys.argv[4])
+import sysopt_rootfs_patch as srp  # noqa: E402
+
+ld_dir = stage / "LaunchDaemons"
+la_dir = stage / "LaunchAngels"
+dmg = ro_bb_re / "dmg/rootfs_out/094-95416-090.dmg"
+env = dict(os.environ, APFS_TOOL_VOLUME="0")
+
+for fname in ("com.apple.cloudd.plist", "com.apple.bird.plist", "com.apple.cloudphotod.plist"):
+    cached = ro_bb_re / "extracted" / fname
+    if cached.is_file():
+        raw = cached.read_bytes()
+    else:
+        assert dmg.is_file(), f"Missing {{cached}} and {{dmg}}"
+        r = subprocess.run([str(apfs_tool), "cat", str(dmg), f"/System/Library/LaunchDaemons/{{fname}}"],
+                           capture_output=True, env=env, check=True)
+        raw = r.stdout
+    sanitized, rep = srp.patch_icloud_tier1_daemon_plist(raw)
+    kept_svcs = set(rep["kept_services"])
+    for d in (ld_dir, la_dir):
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.plist")):
+            if p.name in (fname, "com.redwood.xpc-sink.plist", "com.apple.jetsamproperties.V53.plist"):
+                continue
+            od = plistlib.loads(p.read_bytes())
+            if od.get("Disabled") is True:
+                continue
+            oms = od.get("MachServices")
+            if isinstance(oms, dict):
+                ov = kept_svcs & set(oms.keys())
+                assert not ov, f"{{fname}} MachService collision with {{d.name}}/{{p.name}}: {{sorted(ov)}}"
+    dst = ld_dir / fname
+    dst.write_bytes(sanitized)
+    os.chmod(dst, 0o644)
+    print(f"  {{rep['label']}} sanitized on-demand staged OK (kept={{len(rep['kept_services'])}}, dropped={{len(rep['dropped_services'])}}, 0 collisions)")
+PYICLOUD
+
 # 3a-1b5. Restore & sanitize stock 23G90 com.apple.passd.plist (v58 #883: minimal on-demand App Store payment sheet only, 0 cloud-store/aps/alloy/nf-events, 0 collisions)
 PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$RO_BB_RE" "$RO_BASE/repo/userland/apfs-work/apfs-tool" <<'PYPASSD'
 import copy, os, plistlib, subprocess, sys
@@ -2002,26 +2048,29 @@ store_entry_w21 = store_entry + " itunescloudd"
 store_entry_w22 = store_entry_w21 + " amsondevicestoraged adprivacyd promotedcontentd absd"
 store_entry_w31 = store_entry_w22 + " installd installcoordinationd"
 store_entry_w32 = store_entry_w31 + " cdpd"
+store_entry_w33 = store_entry_w32 + " cloudd bird cloudphotod dataaccessd calaccessd"
 bio_entry = (
     "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences "
     "appstored amsaccountsd amsengagementd storekitd itunesstored"
 )
 ne_entry = "/redwood/lib/libredwood26_ne.dylib nehelper"
-if store_entry_w32 not in ic_txt:
-    if store_entry_w31 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w31, store_entry_w32, 1)
+if store_entry_w33 not in ic_txt:
+    if store_entry_w32 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w32, store_entry_w33, 1)
+    elif store_entry_w31 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w31, store_entry_w33, 1)
     elif store_entry_w22 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w22, store_entry_w32, 1)
+        ic_txt = ic_txt.replace(store_entry_w22, store_entry_w33, 1)
     elif store_entry_w21 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w32, 1)
+        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w33, 1)
     elif store_entry in ic_txt:
-        ic_txt = ic_txt.replace(store_entry, store_entry_w32, 1)
+        ic_txt = ic_txt.replace(store_entry, store_entry_w33, 1)
     elif old_store_entry_v2 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w32, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w33, 1)
     elif old_store_entry_v1 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w32, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w33, 1)
     else:
-        ic_txt = ic_txt + " ; " + store_entry_w32
+        ic_txt = ic_txt + " ; " + store_entry_w33
 if bio_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + bio_entry
 if ne_entry not in ic_txt:
@@ -2035,6 +2084,7 @@ assert store_entry_w21 in ic_txt
 assert store_entry_w22 in ic_txt
 assert store_entry_w31 in ic_txt
 assert store_entry_w32 in ic_txt
+assert store_entry_w33 in ic_txt
 assert bio_entry in ic_txt
 assert ne_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
@@ -2119,6 +2169,11 @@ if sink_p.is_file():
     patched = copy.deepcopy(orig)
     ms = dict(patched.get("MachServices") or {{}})
     imm = set(patched.get("ImmediateRejectServices") or [])
+    # Stage 2B: remove any pre-existing sink entry (e.g. com.apple.cloudd) now served by a real active daemon
+    un_sunk = sorted(set(ms.keys()) & active_ms)
+    for svc in un_sunk:
+        ms.pop(svc, None)
+        imm.discard(svc)
     added = 0
     skipped = []
     for svc in w30_svcs:

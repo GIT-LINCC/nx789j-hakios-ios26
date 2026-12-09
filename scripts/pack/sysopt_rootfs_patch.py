@@ -543,6 +543,15 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 48,
         "InactiveHardMemoryLimit": 32,
     },
+    # Stage 2B/3: protect iCloud Photos (cloudphotod, stock 24/24) & APNs (apsd, stock 24/24)
+    "com.apple.cloudphotod": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
+    "com.apple.apsd": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
 }
 
 JETSAM_EXTENSION_UPDATES: dict[str, dict[str, Any]] = {
@@ -1101,6 +1110,71 @@ def patch_disable_cloudkit_storm_plist(raw_bytes: bytes) -> tuple[bytes, dict[st
         "run_at_load": False,
         "removed_keys": removed_keys,
         "mach_services_removed": orig_ms_count,
+    }
+
+
+def patch_icloud_tier1_daemon_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Sanitize a stock 23G90 Tier-1 non-SEP iCloud LaunchDaemon (cloudd / bird / cloudphotod)
+    for strict on-demand execution without background wake storms.
+
+    - Forces Disabled=False, RunAtLoad=False, EnablePressuredExit=True, ThrottleInterval=60.
+    - Strips KeepAlive, LaunchEvents, BackgroundTasks, PublishesEvents, AppIntents, and timers.
+    - Strips .aps / push-wake MachServices while keeping core local XPC MachServices.
+    """
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or not orig.get("Label"):
+        raise ValueError("input plist missing Label")
+    label = str(orig["Label"])
+    allowed = {"com.apple.cloudd", "com.apple.bird", "com.apple.cloudphotod"}
+    if label not in allowed:
+        raise ValueError(f"unsupported Tier-1 iCloud daemon label: {label}")
+
+    patched = copy.deepcopy(orig)
+    removed_keys: list[str] = []
+    for k in (
+        "KeepAlive",
+        "LaunchEvents",
+        "PublishesEvents",
+        "BackgroundTasks",
+        "AppIntents",
+        "StartInterval",
+        "StartCalendarInterval",
+    ):
+        if k in patched:
+            patched.pop(k, None)
+            removed_keys.append(k)
+
+    orig_ms = orig.get("MachServices")
+    kept_ms: dict[str, Any] = {}
+    dropped_ms: list[str] = []
+    if isinstance(orig_ms, dict):
+        for k, v in orig_ms.items():
+            kl = k.lower()
+            if ".aps." in kl or kl.endswith(".aps") or kl.endswith(".push") or "pushnotification" in kl or "usernotifications" in kl:
+                dropped_ms.append(k)
+            else:
+                kept_ms[k] = v
+    assert kept_ms, f"{label} has no core MachServices left after pruning"
+
+    patched["Disabled"] = False
+    patched["RunAtLoad"] = False
+    patched["EnablePressuredExit"] = True
+    patched["ThrottleInterval"] = 60
+    patched["MachServices"] = kept_ms
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == label
+    assert check["Disabled"] is False
+    assert check["RunAtLoad"] is False
+    assert check["EnablePressuredExit"] is True
+    assert "LaunchEvents" not in check and "KeepAlive" not in check
+    return out, {
+        "label": label,
+        "run_at_load": False,
+        "removed_keys": removed_keys,
+        "kept_services": sorted(kept_ms.keys()),
+        "dropped_services": sorted(dropped_ms),
     }
 
 

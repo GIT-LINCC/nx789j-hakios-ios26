@@ -210,6 +210,14 @@ def gate1_static_and_lf() -> None:
     assert "CDPDStateMachine" in mtxt and "shouldAllowCDPEnrollment" in mtxt
     assert 'rw_hook_method("CDPDClientHandler",\n\t\t    "clearFollowUpWithContext:completion:"' not in mtxt
     assert '"clearFollowUpWithContext:completion:"' not in mtxt
+    # Stage 2B Tier-1 non-ADP iCloud daemons akpu->cku keychain-only early-return
+    assert "rw_proc_is_icloud_kc_only" in mtxt and "g_is_icloud_kc_only" in mtxt
+    assert "icloud_kc_only=1 kc=1" in mtxt
+    settings_py = REPO / "scripts/userland/build_settings_fix_t113.py"
+    assert settings_py.is_file() and b"\r\n" not in settings_py.read_bytes()
+    st113 = settings_py.read_text(encoding="utf-8")
+    assert "rw_settings_otclique_should_short_circuit_non_sep" in st113
+    assert "rw_settings_otclique_should_short_circuit_non_sep(g_wifi_settings_fix_enabled)" in st113
     # Wave 9+11+12 regression guards: no bogus ipatool client header & no raw password fallback for X-Token in PART 4C
     assert "me.majd.ipatool" not in mtxt
     part4c_idx = mtxt.index("PART 4C")
@@ -1487,6 +1495,25 @@ int main(void) {
     assert(rw_cdpd_should_short_circuit(true, false, RW_CDPD_OP_SHOULD_REPAIR, false) == false);
     assert(rw_cdpd_should_short_circuit(false, true, RW_CDPD_OP_HANDLE_STATE, true) == false);
     assert(rw_cdpd_should_short_circuit(false, true, RW_CDPD_OP_ALLOW_ENROLLMENT, false) == false);
+
+    /* Stage 2B Tier-1 non-ADP iCloud daemons akpu->cku keychain-only scoping */
+    assert(rw_proc_is_icloud_kc_only("cloudd") == true);
+    assert(rw_proc_is_icloud_kc_only("bird") == true);
+    assert(rw_proc_is_icloud_kc_only("cloudphotod") == true);
+    assert(rw_proc_is_icloud_kc_only("photolibraryd") == true);
+    assert(rw_proc_is_icloud_kc_only("dataaccessd") == true);
+    assert(rw_proc_is_icloud_kc_only("calaccessd") == true);
+    assert(rw_proc_is_icloud_kc_only("akd") == false);
+    assert(rw_proc_is_icloud_kc_only("cdpd") == false);
+    assert(rw_proc_is_icloud_kc_only("passd") == false);
+    assert(rw_proc_is_icloud_kc_only("Preferences") == false);
+    assert(rw_proc_is_icloud_kc_only("appstored") == false);
+    assert(rw_proc_is_icloud_kc_only("installd") == false);
+    assert(rw_proc_is_icloud_kc_only("accountsd") == false);
+    assert(rw_proc_is_icloud_kc_only("appleaccountd") == false);
+    assert(rw_proc_is_icloud_kc_only("itunescloudd") == false);
+    assert(rw_proc_is_icloud_kc_only("") == false);
+    assert(rw_proc_is_icloud_kc_only(NULL) == false);
 
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;

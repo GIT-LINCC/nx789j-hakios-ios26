@@ -81,6 +81,7 @@ static bool g_is_akd = false;
 static bool g_is_mad = false;
 static bool g_is_installd = false;
 static bool g_is_cdpd = false;
+static bool g_is_icloud_kc_only = false;
 static bool g_needs_kc_compat = false;
 static bool g_fp_force_probe = false;
 static volatile int g_itunescloudd_all_done = 0;
@@ -2553,6 +2554,24 @@ static inline __attribute__((unused)) bool
 rw_proc_is_cdpd_only(const char *proc)
 {
 	return proc != NULL && strcmp(proc, "cdpd") == 0;
+}
+
+/*
+ * Stage 2B Tier-1 non-ADP iCloud daemons requiring ONLY akpu->cku keychain compat
+ * (zero AppStore/Mescal/FairPlay/Anisette/VFX/rehook overhead).
+ */
+static inline __attribute__((unused)) bool
+rw_proc_is_icloud_kc_only(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "cloudd") == 0 ||
+	       strcmp(proc, "bird") == 0 ||
+	       strcmp(proc, "cloudphotod") == 0 ||
+	       strcmp(proc, "photolibraryd") == 0 ||
+	       strcmp(proc, "dataaccessd") == 0 ||
+	       strcmp(proc, "calaccessd") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -11385,6 +11404,7 @@ redwood_store26_init(void)
 	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 	g_is_installd = (strcmp(g_proc, "installd") == 0 || strcmp(g_proc, "installcoordinationd") == 0);
 	g_is_cdpd = (strcmp(g_proc, "cdpd") == 0);
+	g_is_icloud_kc_only = rw_proc_is_icloud_kc_only(g_proc);
 	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
 	if (g_is_mad) {
 		install_mad_hooks();
@@ -11399,6 +11419,15 @@ redwood_store26_init(void)
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("redwood_store[cdpd]: loaded (cdpd_guard=1 hooks=%s)\n", hooks_buf);
+		}
+		return;
+	}
+	if (g_is_icloud_kc_only) {
+		g_needs_kc_compat = true;
+		install_akd_kc_hooks();
+		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
+			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+			rw_log("redwood_store[%s]: loaded (icloud_kc_only=1 kc=1 hooks=%s)\n", g_proc, hooks_buf);
 		}
 		return;
 	}

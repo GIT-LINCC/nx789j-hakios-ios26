@@ -75,23 +75,27 @@ python3 scripts/apns/apns_courier_bridge.py listen \
 
 ### 4.1 探测并安全导出 macOS APNs 证书或活跃 Token
 
-将 `scripts/apns/` 拷贝至 macOS（仓库外目录），先做只读诊断：
+将 `scripts/apns/` 拷贝至 macOS（仓库外目录），使用 `sudo` 运行只读诊断（macOS 15+ 的推送设备证书位于 `/Library/Keychains/apsd.keychain`，颁发者 `APPLE IPHONE DEVICE CA`；`apsctl status` 需要 root 权限读取 `production` 段活跃 Token）：
 
 ```bash
-python3 macos_apns_probe.py
+sudo python3 macos_apns_probe.py
 ```
 
-- **若检测到活跃的 64-hex APNs Token（最省事，推荐先试模式 B）**：
+- **推荐路径（模式 B，实测 macOS 15 虚拟机立即可用）**：
+  macOS 15 的 `/Library/Keychains/apsd.keychain` 私钥受不可导出/ACL 保护（`SecKeychainItemExport: The contents of this item cannot be retrieved`），但 `apsctl status` 的 `production` 段已直接提供 `com.apple.ak.aps`（topic `com.apple.idmsauth`）的合法 32 字节（64-hex）APNs Token：
   ```bash
-  python3 macos_apns_probe.py --write-token-file /tmp/my_apns_token.txt
+  sudo python3 macos_apns_probe.py --port-name com.apple.ak.aps --write-token-file /tmp/my_apns_token.txt
   # 传回 Windows 宿主机后执行模式 B 导入 NX789J：
   python3 scripts/apns/apns_courier_bridge.py import-token --token-file my_apns_token.txt
   ```
-- **若检测到软件钥匙串中的 `Apple Push Services` 证书并希望直连 Courier（模式 A）**：
+- **脱离虚拟机直连 Courier（模式 A）**：
+  如果使用的是具备 `kSecAttrIsExtractable=1` 可导出 RSA 私钥的自有设备激活身份（或软件钥匙串可导出），可通过 `--export-dir` 安全导出：
   ```bash
   sudo python3 macos_apns_probe.py --export-dir "$HOME/.local/share/nx789j-apns"
   ```
   成功导出 `identity.der` 与 `activation-private.der`（`0600`）后即可按上文模式 A 运行 `apns_courier_bridge.py derive --inject`。
+- **二期实时推送转发（不导出 `apsd.keychain` 私钥）**：
+  若后续需要持续接收实时推送，可在 macOS 侧运行轻量 `APSConnection` 客户端订阅目标 topic，经 `hot.py tunnel` 转发推送载荷至 NX789J，既遵守 macOS 钥匙串隔离边界又无需提取私钥。
 
 ### 4.2 编译并运行 macOS `AAAbsintheSigner` 签名中继（Stage 1B）
 
