@@ -1,4 +1,4 @@
-# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `v58-wave30-fpinstall` 全平台里程碑（原生 App Store 自动解密 + `strict-p1: P0=0 / P1=0`）
+# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `v58-wave33-camparity` 全平台里程碑（影像 5/5 全绿原厂一致性 `53.13 dB` + 原生 App Store 自动解密 + `strict-p1: P0=0 / P1=0`）
 
 > **[简体中文](README.md) | [English](README_EN.md)** · **[GitHub Releases 刷机启动/字体镜像](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 
@@ -8,10 +8,10 @@
 
 ---
 
-## 一、当前验证里程碑：`v58-wave30-fpinstall`（原生 Apple ID & App Store 同步自动解密 + `strict-p1: P0=0 / P1=0` + `RedwoodMetal_gpu34` + 多图层显示根治 + Iris VPU 4K/10-bit + 原厂 Titan 980 影像栈）
+## 一、当前验证里程碑：`v58-wave33-camparity`（5 级影像原厂一致性 `5/5 ALL-GREEN` + 原生 Apple ID & App Store 同步自动解密 + `strict-p1: P0=0 / P1=0` + `RedwoodMetal_gpu34` + 多图层显示根治 + Iris VPU 4K/10-bit）
 
-- **当前源码主干实测里程碑**：**`v58-wave30-fpinstall`**（`2026-12-09`，较 [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta) 新增 **480+ 个工程提交**；公开预编译启动镜像仍以 [Releases](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases) 最新包为准，或可按第六节从当前 `main` 源码直接编译打包）
-- **核心架构与重大突破（`v24-all-r5-beta → v58-wave30-fpinstall`）**：
+- **当前源码主干实测里程碑**：**`v58-wave33-camparity`**（`2026-12-09`，较 [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta) 新增 **490+ 个工程提交**；公开预编译启动镜像仍以 [Releases](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases) 最新包为准，或可按第六节从当前 `main` 源码直接编译打包）
+- **核心架构与重大突破（`v24-all-r5-beta → v58-wave33-camparity`）**：
   1. **原生 Apple ID 登录 + App Store 安装动画同步 FairPlay 自动解密（免 Apple Silicon Mac / 越狱 iPhone）**：
      - 内置纯软件本地回环 `redwood_anisetted`（`127.0.0.1:6969`）完成端侧 Anisette 认证与 Apple ID 登录；提供全脱敏跨机一次性个人 `credential.bin` 提取工具链（[scripts/fairplay/](scripts/fairplay/README.md)，借助自备 Intel macOS VM `Music.app` 纯 4-HWBP 中继与 `DrWhax/unfairplay` 离线恢复 16 字节个人凭证，提取后即可关闭 VM 永久离线复用）；
      - `libredwood26_store.dylib`（[userland/inject_store26.m](userland/inject_store26.m)）自动改写 Variant B IPA 并将配套 `.sinf` 经有界内存 LRU 与 `0600` 临时文件同步注入 `AppInstallInstallTask`，彻底消除 Variant A/B SINF 错配；
@@ -26,17 +26,22 @@
   4. **SM8750 Iris VPU v3.5 原生 VideoToolbox 4K / 10-bit P010 / HLG 硬件编解码**：
      - 落地系统级原生 `libredwood-vt.dylib`（`H8.videodecoder` / `HEVCH9.videoencoder`，零 `PrivateFrameworks`/零 `Metal`），支持 H.264 / HEVC 4K 与 10-bit P010/HLG 硬解硬编；
      - 同 PID SMMU/DMA 复用池 + 位深感知 `OPEN` 批预分配 + 2-call 4K 大块 `copyout` 使 `smmu_tlb_syncs` 骤降 **`-94.1%`（`593 → 35`）**；实测 **`ioctl HEVC-4K = 19.54 ms/f`**、**`vt 1080p-P010/HLG = 151–153 fps`**、**`vt 720p = 313–351 fps`**、`0` 故障 `0` 泄漏。
-  5. **4 摄原厂二进制优先（Stock-First `USED_STOCK_SO=1`）+ 高通 Titan 980 全管线打通**：
-     - M4 后端完整激活 **Titan 980 (`0x00090800`) 7/7 硬件模块**（`ready_mask=0x7f`: `cc141/cc131/swtmc201/ltm203/gtm133/anr142/asf352`），后摄 `M4_RENDER_STILL` 耗时压降至 **`~77–88 ms`**（`ofe cpu 1.1–2.0 ms`，较早期提速 `3×`），`StripingDump` 磁盘泄漏彻底清零，SHM 全量加固为 `0660 root:mobile`；
-     - 主摄 `OV50E40` 实现 **OIS 光学防抖闭环**（`ois_st=active→standby`, `vcm_sync=1`, `ois_err=0`），四摄严格对齐原厂曝光延迟（`N+2`/`N+1`）；多帧融合默认直跑原厂 `libmfnr_network.so`，屏下前摄 `OV16A1Q` 直跑原厂 TFLite XNNPACK（`113/113` 节点，`+10.0 dB`）+ `libdehaze_nvx.so`（`~40 ms`）；新增安卓 Slot B vs iOS Slot A 5 级原厂画质定量对账脚本（`scripts/cam_eval/run_stock_parity_5stage.py`）。
+  5. **4 摄原厂二进制优先（Stock-First `USED_STOCK_SO=1`）+ 5 级原厂一致性 `5/5 ALL-GREEN PASS` 全面达成**：
+     - **内核与 ISP 全链路零魔改原厂对齐**：新增只读伴生 ioctl `CAMIOC_G_EEPROM_LSC`（`1792 B`，`FP_ARITH=0`）透传 `OV50E40` 工厂 EEPROM `17×13` LSC 校准表至 `OFEExecuteIn +0x940/+0x948` 与 `lscgolden502_ofe_v2`；修通 `Tintless232` 5 处 ABI 与 `SWTMC201` 暗部双倍增益；修复 `libmfnr_network.so` 两阶段共享 `DenoisingResource`（保留原地更新的 `var_scale ≈ 1/N`）与 `MfsrPostFilter0_IPE3_cam0`（`feature2=13`, `EdgeMode=2`, `CAC=2`），以及 `MAP_SHARED` Jetsam 预算精确稳控；
+     - **同 RAW 5 级安卓 Slot B vs iOS Slot A 量化总闸机真机 `5/5 ALL-GREEN PASS`**（[scripts/cam_eval/run_stock_parity_5stage.py](scripts/cam_eval/run_stock_parity_5stage.py)）：
+       - **Stage 1/2**：`OV50E40` DW9784 OIS 闭环（`ois_st=active→standby`, `vcm_sync=1`, `ois_err=0`）、原厂曝光延迟 `N+2/N+1`、`CAMIOC_G_EEPROM_LSC` 命中、`tuning_unavail=0`；
+       - **Stage 3 (`verify_cam_m3_udc_live`)**：**`12/12 PASS`** — 线上实拍 `M3_MF_STILL (USED_STOCK_SO=1, N=6+0, flags=0x6e, svm_live=0KB, peak RSS=319.2 MiB < 368 MiB)` + 背靠背屏下前摄 `OV16A1Q` 原厂 TFLite XNNPACK（`113/113` 节点、`+10.0 dB`）+ `libdehaze_nvx.so`（`chain_pairs=1`, `~37 ms`, `0` 崩溃/泄漏）；
+       - **Stage 4A (`seq69` 1F 同 RAW)**：**`7/7 PASS`** — **`Y PSNR = 53.133 dB`**（`Y/U/V MAE < 0.30`）、`SSIM = 0.9965`、`ΔE00 = 0.571 / 0.886`（肉眼不可分辨）、`TextClip = 0.0%`、`Stroke = 1.0011`、`Sharp = 1.0115x`、`DarkNoise = 1.0107x`；
+       - **Stage 4B (`5F MFSR` 同 RAW vs `io_ipe_p185`)**：**`9/9 PASS`** — `N=5+0` 原厂 `libmfnr_network.so` + Titan 980 `MfsrPostFilter`（**`IPE DMIs 139/139 0-Byte Diff`**），`Y PSNR = 43.36 dB`（`auto` 共享 `res` 模式 `44.46 dB`）、`SSIM = 0.9680`、`ΔE00 = 1.003 / 1.368`、`TextClip = 0.282%`、`Stroke = 0.9978`、`Sharp = 1.0431x`、`DarkNoise = 1.0649x`；
+       - **Stage 5 (4 镜头 EXIF + Display P3)**：**`10.00/10 PASS`** — 经 23G90 `CMCapture` 汇编贯通端到端 **Display P3 (`P3_D65`)**、全部 7 个 `BWPhotoEncoderNode` 顶层 EXIF 键与 `NondisruptiveSwitchingFormatZoomFactor`（根治静图二次裁剪与前摄焦距二次相乘，实拍 `1x=24mm / 0.5x=14mm / Front=26mm` 零警告）。
   6. **5G/LTE 基带、Wi-Fi 7 (`WCN7860`)、蓝牙 5.4、音频 (`AMIC3`)、USB-C 与深度省电全面硬化**：
      - **基带**：`MPSS 587 ms` 就绪、5G ENDC/LTE/VoLTE/SMS 全通、**`HakiosBaseband wms err = 0`**、`tftp real_err = 0`、`0` SSR，严守 **`LUN 5 (sdf)` 永久只读零写入**；
      - **Wi-Fi (`WCN7860`)**：修复 `ath12k dp.h` 环形缓冲遮蔽，峰值内存 `hp_peak_kib` 压降至 **`39.1 MiB`**、`net:` 日志 `83→3` 行（`-96.4%`）、`L1SS=1`、`tx_drop=0`；补强 WPA2/RSN 4-way 握手 M1 重传 SNonce/PTK 保留与幂等 `install_key()` 短路；
      - **蓝牙 & 音频**：静默线排空 + Stage-2 HCI 帧头重同步将 QCC2072 拉起稳控 **`~1.05 s`（`0` `HCI_RESET` 重试、`rx_lost=0`）**，`bluetool` 改 `posix_spawn` 零崩溃；默认主麦切换至 **`AMIC3`（人声 `+20.8 dB`）** + 15 重静默 DSP 旁路省电；
      - **CPU / UFS / 传感器 / USB-C / 安全**：`core0_idle=2` + Prime CL5 门控拒绝率降 **`-89.3%`**、`batt_dc` 温差 `0.0°C`、`~1.36 W` 深度待机；传感器静止唤醒降 `-98%`、开机 `orient=portrait`、FastRPC `rerr=0`；Dual-CDC USB-C 256 KB 大包回传 POSIX `cksum` 100% 匹配零丢包；`MiniAppleKeyStore`（`Argon2id` + `ACM`）无报错。
 - **持续推进中的后续方向**：
-  - 📊 **安卓 Slot B vs iOS Slot A 同 RAW / 同景 5 级原厂相机画质定量对账**（`SSIM >= 0.92`, `ΔE00 < 2.5`）与全摄原厂一致性闭环；
-  - 📦 **整理新版 `v58-wave30+` GitHub Release 预编译启动镜像发布包**。
+  - ⚡ **整机 GPU / 显示多图层 / 视频录像 / 待机功耗精细化持续优化**（Metal 剩余 5 项兼容测试、平面 YUV 相机预览合成、4K60/HDR 视频稳态与系统能效）；
+  - 📦 **整理新版 `v58-wave33+` GitHub Release 预编译启动镜像发布包**。
 
 ---
 
@@ -52,7 +57,7 @@
 | **触控、触感与温控风扇** | ✅ 完整 | Goodix GT9916 暗屏真断电 + 亮屏并行预唤醒（`touch_sleep=2`, `240 Hz`）；AW86927 每周期一阶差分线性振感；物理静音滑块原生 HUD；红魔主动风扇 PWM 迟滞温控（`hw.nx789j_fan_auto=0/1/2`） |
 | **Wi-Fi（WCN7860）** | ✅ 完整 | `ath12k` 80 MHz 2SS + RX A-MPDU、修复 `dp.h` 环形缓冲遮蔽（`hp_peak_kib=39.1 MiB`, `net: 3 行`）、RSN M1 重传与幂等 `install_key()` 加固、Settings 秒扫、WPA2 持久化、PCIe ASPM `L1SS=1`、`tx_drop=0` |
 | **蓝牙 5.4 与音频** | ✅ 完整 | QCC2072 `3.2 Mbps` 批量 rampatch + 静默线排空与 Stage-2 HCI 重同步（**`~1.05 s` 拉起、`0` 重试、`rx_lost=0`**）、`bluetool` `posix_spawn` 零崩溃；双扬声器 `AW88261` + 听筒 + `AMIC3` 主麦 + 15 重静默 DSP 旁路 |
-| **多摄相机与录像** | ✅ 完整 | 4 摄原厂二进制优先（`USED_STOCK_SO=1`）：主摄 `OV50E40` **Titan 980 (`0x00090800`) 7/7 模块全亮（`ready_mask=0x7f` 含 `GTM133`）+ OIS 闭环（`vcm_sync=1`）+ `M4_RENDER_STILL ~77–88 ms`**；屏下前摄 `OV16A1Q` 原厂 TFLite XNNPACK（`+10.0 dB`）+ `libdehaze_nvx.so`；超广角 `OV50D40`；`StripingDump=0`、SHM `0660` |
+| **多摄相机与录像** | ✅ 完整 | 4 摄原厂二进制优先（`USED_STOCK_SO=1`）**5 级原厂一致性 `5/5 ALL-GREEN PASS`**：`CAMIOC_G_EEPROM_LSC` 17×13 工厂 LSC + Titan 980 7/7 模块 + OIS 闭环（`vcm_sync=1`）；**`seq69 1F = 53.133 dB / ΔE00 0.57/0.89 (7/7)`**、**`5F MFSR = 43.36 dB / IPE 139/139 0-Diff (9/9)`**、**`Stage 3 M3+UDC = 12/12 (319.2 MiB)`**、**`Stage 5 4 摄 Display P3 + EXIF = 10.00/10`** |
 | **传感器、GNSS 与 NFC** | ✅ 完整 | SM8750 ADSP SSC 5/5 传感器（静止唤醒降 `-98%`、开机 `orient=portrait`、FastRPC `rerr=0`）；L1+L5 GNSS+EKF（`ro_diag` 自愈）；ST21NFC ISO-DEP/FeliCa 桥接；`batt_dc` 温差 `0.0°C` |
 | **待机功耗、安全与门禁** | ✅ 完整 | `core0_idle=2` + Prime CL5 门控（拒绝率 `-89.3%`）+ 暗屏 `~1.36 W`；`MiniAppleKeyStore`（`Argon2id`+`ACM`）+ `MiniMAC` 源头清零 `AppleImage4`；**`com6_forensics --strict-p1` 全绿（`P0=0 / P1=0`）** |
 | **Apple ID 与 App Store（FairPlay 自动解密）** | ✅ 完整 | 纯软件本地回环 `redwood_anisetted`（`127.0.0.1:6969`）支持 Apple ID 登录；配合 [scripts/fairplay/](scripts/fairplay/README.md) 一次性提取个人 `credential.bin`（`0600`）后，`inject_store26` Variant B SINF 透传 + `inject_fp26` 在 `installd` 80% 安装阶段同步触发 `redwood_fpdec` + `ldid` 解密重签，**下载安装结束即开零闪退**（实测 `TestFlight`/`Google One` 全通，见 [docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md)） |
