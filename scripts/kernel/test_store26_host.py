@@ -230,6 +230,19 @@ def gate1_static_and_lf() -> None:
     assert 'sel_registerName("set_allowsHTTP3:")' in mtxt
     assert 'sel_registerName("set_allowsQUIC:")' in mtxt
     assert 'sel_registerName("set_assumesHTTP3Capable:")' in mtxt
+    # Stage 3 native standalone apsd P12 client identity & BAA opt-out (strictly g_is_apsd)
+    assert "rw_proc_is_apsd_only" in mtxt and "g_is_apsd" in mtxt
+    assert "rw_apsd_p12_validate_stat" in mtxt and "rw_apsd_pass_validate_stat" in mtxt
+    assert "rw_apsd_parse_passphrase" in mtxt and "rw_apsd_should_override_identity" in mtxt
+    assert "/private/var/hakios_sapd/apns_identity.p12" in mtxt
+    assert "/private/var/mobile/Library/ApplePushService/apns_identity.p12" in mtxt
+    assert "SecPKCS12Import" in mtxt and "install_apsd_hooks" in mtxt and "apsd_standalone=1" in mtxt
+    assert '"APSIdentityUtilities"' in mtxt and '"baaPushIdentityEnabled"' in mtxt
+    assert '"useMultiIdentityProvider"' in mtxt and '"deviceIdentitySupported"' in mtxt
+    assert '"albertIdentitySupported"' in mtxt
+    assert '"APSKeychainClientIdentityProvider"' in mtxt
+    assert '"_copyClientIdentityFromKeychain:"' in mtxt and '"hasUnderlyingIdentityChanged"' in mtxt
+    assert "rw_apsd_secure_zero" in mtxt
     settings_py = REPO / "scripts/userland/build_settings_fix_t113.py"
     assert settings_py.is_file() and b"\r\n" not in settings_py.read_bytes()
     st113 = settings_py.read_text(encoding="utf-8")
@@ -247,7 +260,7 @@ def gate1_static_and_lf() -> None:
                 "winBuyCookieRaw", "winBuyHdrs", "winBuyAllHdrs", "winBuyBody", "winBuyBag",
                 "winBuyGuid", "winBuyURL", "winBuyUA", "effGuid", "sigHdr", "sigB64", "sha20",
                 "xtoken", "secToken", "gsToken", "assetURL", "adsid", "dsidStr", "guidStr",
-                "nonceStr", "bodyEnc", "repSig", "nsTok",
+                "nonceStr", "bodyEnc", "repSig", "nsTok", "pass_raw", "pass_clean", "p12Pass", "p12_buf",
             ):
                 assert bad_tok not in ln, f"Forbidden secret/URL logging ({bad_tok}) in {STORE_M}: {ln!r}"
     ani_h = REPO / "userland/redwood_anisette_util.h"
@@ -1523,6 +1536,40 @@ int main(void) {
     assert(rw_proc_is_icloud_kc_only("com.apple.sbd") == true);
     assert(rw_proc_is_icloud_kc_only("ProtectedCloudKeySyncing") == true);
     assert(rw_proc_is_icloud_kc_only("sbd") == false);
+    assert(rw_proc_is_icloud_kc_only("apsd") == false);
+    assert(rw_proc_is_apsd_only("apsd") == true);
+    assert(rw_proc_is_apsd_only("apsd2") == false);
+    assert(rw_proc_is_apsd_only("cloudd") == false);
+    assert(rw_proc_is_apsd_only("") == false);
+    assert(rw_proc_is_apsd_only(NULL) == false);
+    /* Stage 3 apsd P12/pass stat & passphrase parser checks */
+    assert(rw_apsd_p12_validate_stat(0100600u, 2048LL) == true);
+    assert(rw_apsd_p12_validate_stat(0100640u, 2048LL) == true);
+    assert(rw_apsd_p12_validate_stat(0100400u, 128LL) == true);
+    assert(rw_apsd_p12_validate_stat(0100600u, 65536LL) == true);
+    assert(rw_apsd_p12_validate_stat(0100644u, 2048LL) == false); /* world-readable rejected */
+    assert(rw_apsd_p12_validate_stat(0100660u, 2048LL) == false); /* group-writable rejected */
+    assert(rw_apsd_p12_validate_stat(0100602u, 2048LL) == false); /* world-writable rejected */
+    assert(rw_apsd_p12_validate_stat(0040600u, 2048LL) == false); /* directory rejected */
+    assert(rw_apsd_p12_validate_stat(0100600u, 127LL) == false);  /* too small */
+    assert(rw_apsd_p12_validate_stat(0100600u, 65537LL) == false);/* too large */
+    assert(rw_apsd_pass_validate_stat(0100600u, 0LL) == true);
+    assert(rw_apsd_pass_validate_stat(0100640u, 32LL) == true);
+    assert(rw_apsd_pass_validate_stat(0100644u, 32LL) == false);
+    assert(rw_apsd_pass_validate_stat(0100600u, 257LL) == false);
+    char apsd_pass[64];
+    assert(rw_apsd_parse_passphrase(NULL, 0u, apsd_pass, sizeof(apsd_pass)) == true && apsd_pass[0] == '\0');
+    assert(rw_apsd_parse_passphrase("", 0u, apsd_pass, sizeof(apsd_pass)) == true && apsd_pass[0] == '\0');
+    assert(rw_apsd_parse_passphrase("\n", 1u, apsd_pass, sizeof(apsd_pass)) == true && apsd_pass[0] == '\0');
+    assert(rw_apsd_parse_passphrase("tok-pass-1\n", 11u, apsd_pass, sizeof(apsd_pass)) == true && strcmp(apsd_pass, "tok-pass-1") == 0);
+    assert(rw_apsd_parse_passphrase("tok-pass-2\r\n", 12u, apsd_pass, sizeof(apsd_pass)) == true && strcmp(apsd_pass, "tok-pass-2") == 0);
+    assert(rw_apsd_parse_passphrase("line1\nline2", 11u, apsd_pass, sizeof(apsd_pass)) == false && apsd_pass[0] == '\0');
+    assert(rw_apsd_parse_passphrase("abc\0def", 7u, apsd_pass, sizeof(apsd_pass)) == false && apsd_pass[0] == '\0');
+    assert(rw_apsd_parse_passphrase("12345678", 8u, apsd_pass, 8u) == false && apsd_pass[0] == '\0');
+    assert(rw_apsd_should_override_identity(true, true) == true);
+    assert(rw_apsd_should_override_identity(true, false) == false);
+    assert(rw_apsd_should_override_identity(false, true) == false);
+    assert(rw_apsd_should_override_identity(false, false) == false);
     assert(rw_proc_is_icloud_kc_only("akd") == false);
     assert(rw_proc_is_icloud_kc_only("cdpd") == false);
     assert(rw_proc_is_icloud_kc_only("passd") == false);
