@@ -1,4 +1,4 @@
-# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `v58-wave34` 阶段里程碑（`RedwoodMetal_gpu35` + 酷安撕裂与实况绿屏修复 + 原厂 Titan 980 影像链路 + 原生 App Store 自动解密）
+# NX789J iOS 26 (`hakios` / `arm64e`) 双系统移植项目 — `v58-wave40` 阶段里程碑（免 SEP iCloud 与独立 APNs 推送 + 活体原厂 HDR/5F-MFSR 影像与降温 + `RedwoodMetal_gpu35` + 原生 App Store 自动解密）
 
 > **[简体中文](README.md) | [English](README_EN.md)** · **[GitHub Releases 刷机启动/字体镜像](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases)**
 
@@ -10,10 +10,10 @@
 
 ---
 
-## 一、当前验证里程碑：`v58-wave34`（`RedwoodMetal_gpu35` + 酷安显示撕裂/实况绿屏修复 + 原厂 Titan 980 影像后端对账 + 原生 Apple ID & App Store 同步自动解密 + `strict-p1: P0=0 / P1=0`）
+## 一、当前验证里程碑：`v58-wave40`（免 SEP 原生 iCloud 同步 & 独立 APNs 推送 + Wave 40 活体原厂 HDR/5F-MFSR 影像与温控 + `RedwoodMetal_gpu35` + 原生 Apple ID & App Store 同步自动解密 + MPL-2.0）
 
-- **当前正式发布里程碑**：**[`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34)**（`2026-12-09` 正式版，较 [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta) 新增 **495+ 个工程提交**；已同步发布预编译启动/字体镜像包，亦可按第六节从 `main` 源码直接构建）
-- **核心架构与重大突破（`v24-all-r5-beta → v58-wave34`）**：
+- **当前正式发布里程碑**：**[`v58-wave40`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40)**（`2026-12-10` 正式版，在 [`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34) 与 [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta) 基础上持续推进 **510+ 个工程提交**；已同步发布预编译启动/字体镜像包，亦可按第六节从 `main` 源码直接构建）
+- **核心架构与重大突破（`v24-all-r5-beta → v58-wave40`）**：
   1. **原生 Apple ID 登录 + App Store 安装动画同步 FairPlay 自动解密（免 Apple Silicon Mac / 越狱 iPhone）**：
      - 内置纯软件本地回环 `redwood_anisetted`（`127.0.0.1:6969`）完成端侧 Anisette 认证与 Apple ID 登录；提供全脱敏跨机一次性个人 `credential.bin` 提取工具链（[scripts/fairplay/](scripts/fairplay/README.md)，借助自备 Intel macOS VM `Music.app` 纯 4-HWBP 中继与 `DrWhax/unfairplay` 离线恢复 16 字节个人凭证，提取后即可关闭 VM 永久离线复用）；
      - `libredwood26_store.dylib`（[userland/inject_store26.m](userland/inject_store26.m)）自动改写 Variant B IPA 并将配套 `.sinf` 经有界内存 LRU 与 `0600` 临时文件同步注入 `AppInstallInstallTask`，彻底消除 Variant A/B SINF 错配；
@@ -112,9 +112,9 @@
 本节所有刷机命令均为**单行跨平台命令**（Windows PowerShell / CMD、macOS 与 Linux 通用，**无任何本机盘符硬编码**），脚本自动探测唯一连接的 ADB 设备（多设备时附加 `--serial <设备序列号>` 或设置环境变量 `ADB_SERIAL`）。
 
 > **开始前请知悉分工**：
-> - **[GitHub 正式版 Release (`v58-wave34`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34)** 为最新公开发布的正式版预编译镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），**免去从头编译 UEFI、XNU、GPU2、相机与基带栈的繁琐过程**；历史版本可见 [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta) / [`trial-121`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-121)；
+> - **[GitHub 正式版 Release (`v58-wave40`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40)** 为最新公开发布的正式版预编译镜像（含 `boot.img`、`vendor_boot.img` 与 `hkfont01.bin`），**免去从头编译 UEFI、XNU、GPU2、相机与基带栈的繁琐过程**；历史版本可见 [`v58-wave34`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34) / [`v24-all-r5-beta`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v24-all-r5-beta) / [`trial-121`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/trial-121)；
 > - **`7.72 GiB` 的 APFS 系统卷 `system-full-t119.apfs` 不随 Release 分发**，需使用合法自备的 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 在 Linux / WSL2 中按第六节组装生成（并放入 `./release/`），再通过本节脚本安全刷入。
-> - **老用户增量升级（从 `v24-all-r5-beta` / `trial-120` / `trial-121`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压 `v58-wave34-boot-images.zip` 后直接运行第 5 步即可（保留全部 `/private/var` 数据与越狱环境）。
+> - **老用户增量升级（从 `v58-wave34` / `v24-all-r5-beta` / `trial-120` / `trial-121`）**：`boot.img`、`hkfont01.bin` 和 `system-full-t119.apfs` 均未变化，只需下载解压 `v58-wave40-boot-images.zip` 后直接运行第 5 步即可（保留全部 `/private/var` 数据、iCloud/APNs 凭证与越狱环境）。
 
 ### 第 0 步：准备软硬件环境
 
@@ -133,20 +133,20 @@
 
 ### 第 1 步：下载 Release 启动/字体镜像，并准备 `system-full-t119.apfs`
 
-前往 **[Releases (`v58-wave34`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave34)**，下载以下全部文件到仓库根目录的 `./release/` 目录：
+前往 **[Releases (`v58-wave40`)](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave40)**，下载以下全部文件到仓库根目录的 `./release/` 目录：
 
 | Release 文件名 | 大小 | 用途 |
 | :--- | :---: | :--- |
-| `v58-wave34-boot-images.zip` | `52.07 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v58-wave34` 正式版全平台镜像：影像 5/5 原厂一致性 + 原生 App Store 自动解密 + `RedwoodMetal_gpu35`/Turnip23 + 酷安撕裂与实况绿屏双根治 + 5G/VoLTE + `strict-p1 PASS`，`2e31d20c...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
-| `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK 中日韩字体包（写入 `unixnu @ 20 GiB`，与 `v24-all-r5-beta`/`trial-120/121` 比特一致） |
+| `v58-wave40-boot-images.zip` | `52.25 MiB` | 内含 `boot.img`（UEFI，`8cef9672...`）、`vendor_boot.img`（`v58-wave40` 正式版全功能合一镜像：免 SEP iCloud 同步 & 独立 APNs 推送 + Wave 40 活体原厂 HDR/5F-MFSR 与预览降温 + 原生 App Store 自动解密 + `RedwoodMetal_gpu35`/Turnip23 + 酷安撕裂与实况绿屏双根治 + 5G/VoLTE，`de81a630...`）及 `payload.json` / `manifest.json` / `vendor_boot.json` |
+| `hkfont01.bin` + `hkfont01.bin.sha256` | `73.00 MiB` | `HKFONT01` CJK 中日韩字体包（写入 `unixnu @ 20 GiB`，与 `v58-wave34`/`v24-all-r5-beta`/`trial-120/121` 比特一致） |
 | `SHA256SUMS.txt` | `< 1 KiB` | 上述全部 Release 文件的 SHA-256 校验清单 |
 
-使用 GitHub CLI 拉取并解压启动镜像到 `./release/v58-wave34/`（或浏览器手动下载并解压）：
+使用 GitHub CLI 拉取并解压启动镜像到 `./release/v58-wave40/`（或浏览器手动下载并解压）：
 
 ```bash
 mkdir release
-gh release download v58-wave34 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
-python -m zipfile -e ./release/v58-wave34-boot-images.zip ./release/v58-wave34
+gh release download v58-wave40 -R GIT-LINCC/nx789j-hakios-ios26 -D ./release
+python -m zipfile -e ./release/v58-wave40-boot-images.zip ./release/v58-wave40
 ```
 
 随后按第六节在 Linux / WSL2 中基于 **`iPhone18,1_26.6.2_23G90_Restore.ipsw`** 构建出 `system-full-t119.apfs` 与 `system-full-t119.apfs.sha256`，一并放入 `./release/` 目录。
@@ -216,7 +216,7 @@ python scripts/host/flash_system_full_t119.py --image ./release/system-full-t119
 ### 第 5 步：刷入 Slot A 启动镜像并单次试启进入 iOS 26
 
 ```bash
-python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave34 --backup-dir ./work/backup --run-dir ./work/run-v58-wave34
+python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave40 --backup-dir ./work/backup --run-dir ./work/run-v58-wave40
 ```
 > 若之前在 Slot A 刷过其他测试版 `vendor_boot_a`，可追加 `--allow-any-prior-a`（仍会严格校验 Slot B 原厂黄金基线）。
 
