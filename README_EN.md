@@ -317,7 +317,18 @@ Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
 
 ---
 
-## 8. Upstream Acknowledgments
+## 8. License & Multi-License Boundaries
+
+- **Original source code, patches, scripts, and documentation authored in this repository** are licensed under the **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)** (see [LICENSE](LICENSE)). `MPL-2.0` is a file-level weak copyleft license: modifications to original MPL-2.0 files must be shared under MPL-2.0 when distributed, while cleanly allowing linking and coexistence with files under other licenses.
+- **Third-party and upstream-derived components** retain their original licenses and copyright notices:
+  - Apple XNU & HFS derivatives under `patches/xnu-12377/` (e.g., `added/bsd/hfs/`): **`APSL-2.0`** (Apple Public Source License 2.0);
+  - UniXNU / EDK2 UEFI derivatives under `patches/uefi-nx789j/` & `loader/`: **`BSD-2-Clause-Patent`** (font primitives in `dualboot/` derived from `Visor-BootManager`: **`BSD-2-Clause`**);
+  - `usbcdc/`, `patches/xnu-12377/added/bsd/miscfs/apfs/libdeflate/`, and imported files carrying `SPDX-License-Identifier: MIT`: **`MIT`**;
+  - Upstream graphics stack patches under `patches/gpu2/` (`AdrenoMetal`, `metal2vulkan`, `Mesa Turnip`) and external dependencies remain governed by their respective upstream licenses.
+
+---
+
+## 9. Upstream Acknowledgments
 
 This project builds directly upon the open-source Apple-on-Snapdragon ecosystem:
 - [UniXNU](https://github.com/UniXNU/UniXNU) / [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) / [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) / [metal2vulkan](https://github.com/UniXNU/metal2vulkan)
