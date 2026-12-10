@@ -1,0 +1,35 @@
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -4121,6 +4121,8 @@
+ 		uint8_t fakeheader[8];
+ 		uint32_t idlen;
+ 		size_t length;
++		uint32_t csflags;
++		char synth_teamid[CS_MAX_TEAMID_LEN];
+ 
+ 		/*
+ 		 * Make identity have a blob header to make it
+@@ -4134,7 +4136,8 @@
+ 		memset(fakeheader, 0, sizeof(fakeheader));
+ 
+ 		proc_lock(pt);
+-		if ((proc_getcsflags(pt) & (CS_VALID | CS_DEBUGGED)) == 0) {
++		csflags = proc_getcsflags(pt);
++		if ((csflags & (CS_VALID | CS_DEBUGGED)) == 0) {
+ 			proc_unlock(pt);
+ 			error = EINVAL;
+ 			break;
+@@ -4142,6 +4145,13 @@
+ 		identity = ops == CS_OPS_TEAMID ? csproc_get_teamid(pt) : cs_identity_get(pt);
+ 		proc_unlock(pt);
+ 
++		if (ops == CS_OPS_TEAMID && identity == NULL && (csflags & CS_PLATFORM_BINARY) == 0) {
++			extern int miniamfi_copy_teamid(struct proc *proc, char *out_buf, size_t out_size);
++			if (miniamfi_copy_teamid(pt, synth_teamid, sizeof(synth_teamid)) == 0 &&
++			    synth_teamid[0] != '\0') {
++				identity = synth_teamid;
++			}
++		}
+ 		if (identity == NULL) {
+ 			error = ENOENT;
+ 			goto out;

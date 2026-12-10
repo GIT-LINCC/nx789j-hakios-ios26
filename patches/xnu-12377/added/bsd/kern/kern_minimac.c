@@ -49,11 +49,47 @@
 
 _Static_assert(FWRITE == RW_MSBX_FWRITE, "RW_MSBX_FWRITE must match BSD FWRITE");
 _Static_assert(makedev(0, 0) == RW_MSBX_CONSOLE_RDEV, "RW_MSBX_CONSOLE_RDEV must match /dev/console");
+_Static_assert(CS_ADHOC == RW_MSBX_CS_ADHOC, "RW_MSBX_CS_ADHOC must match XNU CS_ADHOC");
+_Static_assert(CS_VALIDATION_CATEGORY_PLATFORM == RW_MSBX_VALCAT_PLATFORM, "VALCAT_PLATFORM mismatch");
+_Static_assert(CS_VALIDATION_CATEGORY_APP_STORE == RW_MSBX_VALCAT_APP_STORE, "VALCAT_APP_STORE mismatch");
+_Static_assert(CS_MAX_TEAMID_LEN == RW_MSBX_MAX_TEAMID_LEN, "MAX_TEAMID_LEN mismatch");
+
+static struct RwMiniSandboxState minisandbox_state;
+static TUNABLE(uint32_t, miniamfi_app_no_platform, "miniamfi_app_no_platform", 1);
+static TUNABLE(uint32_t, hakios_hide_jb_apps, "hakios_hide_jb_apps", 1);
+
+extern int csproc_get_validation_category(struct proc *, unsigned int *);
 
 void minimac_policy_init(void);
+bool rw_minimac_extract_teamid(const char *team_ent, const char *app_id_ent,
+    char *out_buf, size_t out_size);
+bool rw_minimac_should_hide_jb_path(proc_t p, const char *path);
+
+bool
+rw_minimac_extract_teamid(const char *team_ent, const char *app_id_ent,
+    char *out_buf, size_t out_size)
+{
+	return rw_msbx_extract_teamid_from_entitlements(&minisandbox_state,
+	    team_ent, app_id_ent, out_buf, out_size);
+}
+
+bool
+rw_minimac_should_hide_jb_path(proc_t p, const char *path)
+{
+	if (hakios_hide_jb_apps == 0u || p == PROC_NULL ||
+	    !rw_msbx_is_jb_hidden_path(path)) {
+		return false;
+	}
+	unsigned int valcat = CS_VALIDATION_CATEGORY_INVALID;
+	if (csproc_get_validation_category(p, &valcat) != 0) {
+		return false;
+	}
+	return rw_msbx_should_hide_jb_path(&minisandbox_state,
+	    (uint32_t)valcat, path, hakios_hide_jb_apps);
+}
 
 static int
-miniamfi_vnode_check_signature(__unused struct vnode *vp, __unused struct label *label, __unused cpu_type_t cpu_type,
+miniamfi_vnode_check_signature(struct vnode *vp, __unused struct label *label, __unused cpu_type_t cpu_type,
     struct cs_blob *cs_blob, unsigned int *cs_flags, __unused unsigned int *signer_type, __unused int flags,
     __unused unsigned int platform, __unused char **fatal_failure_desc, __unused size_t *fatal_failure_desc_len)
 {
@@ -63,10 +99,36 @@ miniamfi_vnode_check_signature(__unused struct vnode *vp, __unused struct label 
 	/*
 	 * Accepting a signature is what marks the process as signed; the
 	 * kernel consults the signature of a process only when that is set.
+	 * Keep CS_PLATFORM_BINARY for all system binaries, /Applications,
+	 * /redwood and /var/jb, but withhold it for third-party app bundles
+	 * under /private/var/containers/Bundle/Application/ and populate
+	 * CS_VALIDATION_CATEGORY_{PLATFORM,APP_STORE} matching genuine iOS.
 	 */
 	*cs_flags |= CS_SIGNED;
+	char *pathbuf = NULL;
+	const char *vpath = NULL;
+	if (miniamfi_app_no_platform != 0u && vp != NULL) {
+		pathbuf = kalloc_data(MAXPATHLEN, Z_WAITOK);
+		if (pathbuf != NULL) {
+			int pathlen = MAXPATHLEN;
+			if (vn_getpath(vp, pathbuf, &pathlen) == 0) {
+				vpath = pathbuf;
+			}
+		}
+	}
 	if (*cs_flags & CS_ADHOC) {
-		*cs_flags |= CS_PLATFORM_BINARY;
+		if (rw_msbx_should_grant_platform_binary(&minisandbox_state,
+		    *cs_flags, vpath, miniamfi_app_no_platform)) {
+			*cs_flags |= CS_PLATFORM_BINARY;
+		}
+	}
+	uint32_t valcat = rw_msbx_choose_validation_category(&minisandbox_state,
+	    (*cs_flags & CS_PLATFORM_BINARY) != 0u, vpath);
+	if (valcat != RW_MSBX_VALCAT_INVALID) {
+		(void)csblob_set_validation_category(cs_blob, valcat);
+	}
+	if (pathbuf != NULL) {
+		kfree_data(pathbuf, MAXPATHLEN);
 	}
 	return 0;
 }
@@ -308,7 +370,6 @@ struct minimac_sb_consume {
 };
 
 static uint64_t minisandbox_sb_serial;
-static struct RwMiniSandboxState minisandbox_state;
 static int minisandbox_sb_on = -1;
 /* Wave 6: quiet routine success logs & deflect mobileassetd RestoreOS /dev/console flood by default;
  * boot-arg minisandbox_log=1 restores legacy verbose output (0 new default boot-args). */
@@ -645,16 +706,20 @@ nx789j_minimac_stats_sysctl SYSCTL_HANDLER_ARGS
 	(void)oidp;
 	(void)arg1;
 	(void)arg2;
-	char line[192];
+	char line[288];
 	uint64_t deny = __atomic_load_n(&minisandbox_state.img4ConsoleDenied, __ATOMIC_RELAXED);
 	uint64_t ba_deny = __atomic_load_n(&minisandbox_state.img4BootargsDenied, __ATOMIC_RELAXED);
+	uint64_t app_no_plat = __atomic_load_n(&minisandbox_state.appNoPlatformCount, __ATOMIC_RELAXED);
+	uint64_t app_valcat = __atomic_load_n(&minisandbox_state.appValCatCount, __ATOMIC_RELAXED);
+	uint64_t teamid_synth = __atomic_load_n(&minisandbox_state.teamidSynthCount, __ATOMIC_RELAXED);
+	uint64_t jb_hide = __atomic_load_n(&minisandbox_state.jbHideCount, __ATOMIC_RELAXED);
 	uint64_t iss_ok = __atomic_load_n(&minisandbox_state.sbIssueOk, __ATOMIC_RELAXED);
 	uint64_t con_ok = __atomic_load_n(&minisandbox_state.sbConsumeOk, __ATOMIC_RELAXED);
 	uint64_t sb_err = __atomic_load_n(&minisandbox_state.sbErrCount, __ATOMIC_RELAXED);
 	uint64_t mask = __atomic_load_n(&minisandbox_state.seenSyscallMask, __ATOMIC_RELAXED);
 	uint32_t pdeny = __atomic_load_n(&minisandbox_state.privSeenCount, __ATOMIC_RELAXED);
 	int n = snprintf(line, sizeof(line),
-	    "sb_ext=%u log=%u img4_cons_deny=%llu sb_ok=%llu/%llu sb_err=%llu req_mask=0x%llx priv_deny=%u img4_ba_deny=%llu",
+	    "sb_ext=%u log=%u img4_cons_deny=%llu sb_ok=%llu/%llu sb_err=%llu req_mask=0x%llx priv_deny=%u img4_ba_deny=%llu app_no_plat=%llu app_valcat=%llu teamid_synth=%llu jb_hide=%llu",
 	    minisandbox_ext_enabled() ? 1u : 0u,
 	    minisandbox_log_verbose != 0u ? 1u : 0u,
 	    (unsigned long long)deny,
@@ -663,7 +728,11 @@ nx789j_minimac_stats_sysctl SYSCTL_HANDLER_ARGS
 	    (unsigned long long)sb_err,
 	    (unsigned long long)mask,
 	    (unsigned int)pdeny,
-	    (unsigned long long)ba_deny);
+	    (unsigned long long)ba_deny,
+	    (unsigned long long)app_no_plat,
+	    (unsigned long long)app_valcat,
+	    (unsigned long long)teamid_synth,
+	    (unsigned long long)jb_hide);
 	if (n < 0) {
 		return EINVAL;
 	}

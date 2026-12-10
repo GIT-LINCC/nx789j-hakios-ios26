@@ -60,6 +60,21 @@ extern "C" {
 /* Sysctl name queried by stock 23G90 libimage4 bootarg_rd_check (os_parse_boot_arg_*) */
 #define RW_MSBX_BOOTARGS_SYSCTL         "kern.bootargs"
 
+/* Standard XNU CS_ADHOC bit (sys/codesign.h) */
+#define RW_MSBX_CS_ADHOC                0x00000002u
+
+/* Standard XNU CS_VALIDATION_CATEGORY_* values (osfmk/kern/cs_blobs.h) */
+#define RW_MSBX_VALCAT_INVALID          0u
+#define RW_MSBX_VALCAT_PLATFORM         1u
+#define RW_MSBX_VALCAT_APP_STORE        4u
+
+/* Standard XNU CS_MAX_TEAMID_LEN (bsd/sys/codesign.h) */
+#define RW_MSBX_MAX_TEAMID_LEN          64u
+
+/* Canonical third-party App Store / user app bundle container prefixes on iOS */
+#define RW_MSBX_APP_BUNDLE_PREFIX_PRIV  "/private/var/containers/Bundle/Application/"
+#define RW_MSBX_APP_BUNDLE_PREFIX       "/var/containers/Bundle/Application/"
+
 /* Max error lines logged by minisandbox_sb_log (prevents serial flood on fault storms) */
 #define RW_MSBX_SB_LOG_MAX              32u
 
@@ -87,6 +102,10 @@ struct RwMiniSandboxState {
 	uint64_t sbErrCount;
 	uint64_t img4ConsoleDenied;
 	uint64_t img4BootargsDenied;
+	uint64_t appNoPlatformCount;
+	uint64_t appValCatCount;
+	uint64_t teamidSynthCount;
+	uint64_t jbHideCount;
 	uint32_t sbErrLogged;
 	uint32_t sbVerboseLogged;
 	uint32_t privSeenCount;
@@ -274,6 +293,205 @@ rw_msbx_record_priv_refused(struct RwMiniSandboxState *st, int32_t priv)
 		}
 	}
 	return false;
+}
+
+/*
+ * Identify binaries/frameworks/extensions residing inside third-party user app
+ * bundle containers (/private/var/containers/Bundle/Application/ or /var/...).
+ * System binaries (/System, /usr, /Applications, /sbin, /bin, /redwood, /var/jb)
+ * NEVER match this predicate and continue to receive CS_PLATFORM_BINARY.
+ * Lock-free, allocation-free, FP-free.
+ */
+RW_MSBX_INLINE bool
+rw_msbx_is_thirdparty_app_bundle_path(const char *path)
+{
+	if (path == NULL) {
+		return false;
+	}
+	if (strncmp(path, RW_MSBX_APP_BUNDLE_PREFIX_PRIV,
+	    sizeof(RW_MSBX_APP_BUNDLE_PREFIX_PRIV) - 1u) == 0) {
+		return true;
+	}
+	if (strncmp(path, RW_MSBX_APP_BUNDLE_PREFIX,
+	    sizeof(RW_MSBX_APP_BUNDLE_PREFIX) - 1u) == 0) {
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Decide whether miniamfi_vnode_check_signature() should grant CS_PLATFORM_BINARY
+ * for an ad-hoc signed binary:
+ *   - Non-ad-hoc binaries: unchanged (returns false).
+ *   - System binaries or NULL/unavailable paths: fail-safe to true (keeps
+ *     CS_PLATFORM_BINARY intact so launchd & all stock daemons never regress).
+ *   - Third-party app container paths when appNoPlatform != 0: returns false
+ *     (withholds CS_PLATFORM_BINARY, matching real iOS semantics and allowing
+ *     XNU ubc_subr.c to keep csb_platform_binary == 0 & parse TeamID).
+ */
+RW_MSBX_INLINE bool
+rw_msbx_should_grant_platform_binary(struct RwMiniSandboxState *st,
+    uint32_t cs_flags, const char *vnode_path, uint32_t appNoPlatform)
+{
+	if ((cs_flags & RW_MSBX_CS_ADHOC) == 0u) {
+		return false;
+	}
+	if (appNoPlatform != 0u && rw_msbx_is_thirdparty_app_bundle_path(vnode_path)) {
+		if (st != NULL) {
+			(void)__atomic_add_fetch(&st->appNoPlatformCount, 1ULL, __ATOMIC_RELAXED);
+		}
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Choose XNU CS_VALIDATION_CATEGORY_* for a validated vnode signature:
+ *   - Platform binary -> CS_VALIDATION_CATEGORY_PLATFORM (1)
+ *   - Third-party app bundle (non-platform) -> CS_VALIDATION_CATEGORY_APP_STORE (4)
+ *   - Otherwise -> CS_VALIDATION_CATEGORY_INVALID (0, leave unset)
+ * Lock-free, allocation-free, FP-free.
+ */
+RW_MSBX_INLINE uint32_t
+rw_msbx_choose_validation_category(struct RwMiniSandboxState *st,
+    bool isPlatformBinary, const char *vnode_path)
+{
+	if (isPlatformBinary) {
+		return RW_MSBX_VALCAT_PLATFORM;
+	}
+	if (rw_msbx_is_thirdparty_app_bundle_path(vnode_path)) {
+		if (st != NULL) {
+			(void)__atomic_add_fetch(&st->appValCatCount, 1ULL, __ATOMIC_RELAXED);
+		}
+		return RW_MSBX_VALCAT_APP_STORE;
+	}
+	return RW_MSBX_VALCAT_INVALID;
+}
+
+/*
+ * Validate an Apple TeamIdentifier string (strict ASCII [A-Za-z0-9], 1..63 chars).
+ */
+RW_MSBX_INLINE bool
+rw_msbx_is_valid_teamid(const char *s, size_t len)
+{
+	if (s == NULL || len == 0u || len >= RW_MSBX_MAX_TEAMID_LEN) {
+		return false;
+	}
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)s[i];
+		bool ok = (c >= '0' && c <= '9') ||
+		    (c >= 'A' && c <= 'Z') ||
+		    (c >= 'a' && c <= 'z');
+		if (!ok) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * Extract TeamIdentifier from a third-party app's embedded XML entitlements when
+ * its CodeDirectory carries teamOffset == 0 (e.g. ldid 2.1.5 re-sign):
+ *   1. Prefer exact "com.apple.developer.team-identifier" (e.g. "88L2Q4487U").
+ *   2. Fallback to strict 10-char [A-Z0-9] prefix before '.' in
+ *      "application-identifier" (e.g. "532LCLCWL8.com.tencent.xin").
+ * Lock-free, allocation-free, FP-free.
+ */
+RW_MSBX_INLINE bool
+rw_msbx_extract_teamid_from_entitlements(struct RwMiniSandboxState *st,
+    const char *team_ent, const char *app_id_ent, char *out_buf, size_t out_size)
+{
+	if (out_buf == NULL || out_size < 2u) {
+		return false;
+	}
+	out_buf[0] = '\0';
+
+	if (team_ent != NULL) {
+		size_t tlen = strlen(team_ent);
+		if (tlen < out_size && rw_msbx_is_valid_teamid(team_ent, tlen)) {
+			memcpy(out_buf, team_ent, tlen);
+			out_buf[tlen] = '\0';
+			if (st != NULL) {
+				(void)__atomic_add_fetch(&st->teamidSynthCount, 1ULL, __ATOMIC_RELAXED);
+			}
+			return true;
+		}
+	}
+
+	if (app_id_ent != NULL) {
+		const char *dot = strchr(app_id_ent, '.');
+		if (dot != NULL && dot[1] != '\0') {
+			size_t plen = (size_t)(dot - app_id_ent);
+			if (plen == 10u && plen < out_size) {
+				bool upper_alnum = true;
+				for (size_t i = 0u; i < plen; i++) {
+					unsigned char c = (unsigned char)app_id_ent[i];
+					if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'))) {
+						upper_alnum = false;
+						break;
+					}
+				}
+				if (upper_alnum) {
+					memcpy(out_buf, app_id_ent, plen);
+					out_buf[plen] = '\0';
+					if (st != NULL) {
+						(void)__atomic_add_fetch(&st->teamidSynthCount, 1ULL, __ATOMIC_RELAXED);
+					}
+					return true;
+				}
+			}
+		}
+	}
+
+	return false;
+}
+
+/*
+ * Match rootless jailbreak prefix (/var/jb and /private/var/jb, exact or child),
+ * collapsing redundant leading slashes. Never matches /var/hakios*, /var/containers,
+ * /var/mobile, /redwood, /System, or /Applications.
+ * Lock-free, allocation-free, FP-free.
+ */
+RW_MSBX_INLINE bool
+rw_msbx_is_jb_hidden_path(const char *path)
+{
+	if (path == NULL || path[0] != '/') {
+		return false;
+	}
+	while (path[0] == '/' && path[1] == '/') {
+		path++;
+	}
+	if (path[1] == 'v' && strncmp(path, "/var/jb", 7u) == 0 &&
+	    (path[7] == '\0' || path[7] == '/')) {
+		return true;
+	}
+	if (path[1] == 'p' && strncmp(path, "/private/var/jb", 15u) == 0 &&
+	    (path[15] == '\0' || path[15] == '/')) {
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Hide /var/jb strictly from App Store third-party apps (CS_VALIDATION_CATEGORY_APP_STORE).
+ * System daemons (PLATFORM), SSH/shell/jb tools (INVALID/PLATFORM), and boot-arg
+ * hakios_hide_jb_apps=0 are completely unaffected.
+ * Lock-free, allocation-free, FP-free.
+ */
+RW_MSBX_INLINE bool
+rw_msbx_should_hide_jb_path(struct RwMiniSandboxState *st,
+    uint32_t valcat, const char *path, uint32_t hideEnabled)
+{
+	if (hideEnabled == 0u || valcat != RW_MSBX_VALCAT_APP_STORE) {
+		return false;
+	}
+	if (!rw_msbx_is_jb_hidden_path(path)) {
+		return false;
+	}
+	if (st != NULL) {
+		(void)__atomic_add_fetch(&st->jbHideCount, 1ULL, __ATOMIC_RELAXED);
+	}
+	return true;
 }
 
 #ifdef __cplusplus

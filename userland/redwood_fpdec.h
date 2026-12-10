@@ -32,6 +32,7 @@ extern "C" {
 #define RW_FPDEC_MAX_SUPF_BYTES       (64u * 1024u * 1024u)
 #define RW_FPDEC_MAX_SIG_BYTES        (32u * 1024u * 1024u)
 #define RW_FPDEC_MAX_IDENT_BYTES      256u
+#define RW_FPDEC_MAX_TEAMID_BYTES     64u
 #define RW_FPDEC_MAX_CRED_BYTES       8192u
 #define RW_FPDEC_MAX_CREDS_LOADED     32u
 
@@ -151,6 +152,7 @@ int rw_fpdec_aes128_cbc_decrypt(const uint8_t key[16], const uint8_t iv[16],
     const uint8_t *in, uint8_t *out, size_t len);
 void rw_fpdec_md5(const uint8_t *in, size_t len, uint8_t out[16]);
 void rw_fpdec_sha1(const uint8_t *in, size_t len, uint8_t out[20]);
+void rw_fpdec_sha256(const uint8_t *in, size_t len, uint8_t out[32]);
 
 /* Core FairPlay algorithms (100% pure, thread-safe, zero global mutable state) */
 rw_fpdec_err_t rw_fpdec_parse_cred(const uint8_t *buf, size_t len, rw_fpdec_cred_t *out);
@@ -196,6 +198,15 @@ rw_fpdec_err_t rw_fpdec_extract_plist_bundle_id(const uint8_t *buf, size_t len,
     char *ident_out, size_t ident_cap);
 rw_fpdec_err_t rw_fpdec_resolve_resign_ident(const char *orig_path,
     char *ident_out, size_t ident_cap);
+
+/* CodeDirectory TeamIdentifier extraction & on-disk Mach-O stamping helpers */
+bool rw_fpdec_teamid_is_valid(const char *teamid);
+rw_fpdec_err_t rw_fpdec_extract_cd_teamid_fd(int fd, uint64_t file_size,
+    char *team_out, size_t team_cap);
+rw_fpdec_err_t rw_fpdec_extract_ent_teamid(const uint8_t *buf, size_t len,
+    char *team_out, size_t team_cap);
+rw_fpdec_err_t rw_fpdec_stamp_cd_teamid_file(const char *macho_path,
+    const char *teamid);
 
 /* Streaming file decryption + atomic tmp -> optional ldid resign -> rename */
 rw_fpdec_err_t rw_fpdec_decrypt_file_atomic(const char *macho_path,

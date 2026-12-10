@@ -33,6 +33,9 @@ kern_return_t miniamfi_entitlement_boolean(struct proc *proc, const char *name);
 kern_return_t miniamfi_entitlement_string(struct proc *proc, const char *name, const char *value);
 kern_return_t miniamfi_entitlement_object(struct proc *proc, const char *name, void **object);
 int miniamfi_copy_der_entitlements(struct proc *proc, void **out_start, size_t *out_length);
+int miniamfi_copy_teamid(struct proc *proc, char *out_buf, size_t out_size);
+bool rw_minimac_extract_teamid(const char *team_ent, const char *app_id_ent,
+    char *out_buf, size_t out_size);
 }
 
 /* The entitlements of a process as a dictionary, or NULL; the caller releases it. */
@@ -415,4 +418,38 @@ miniamfi_copy_der_entitlements(struct proc *proc, void **out_start, size_t *out_
 	*out_start = buf;
 	*out_length = blob_total;
 	return 0;
+}
+
+/*
+ * Fallback TeamIdentifier resolution for third-party App Store binaries whose
+ * re-signed CodeDirectory carries teamOffset == 0 (ldid 2.1.5 lacks -T).
+ * Reads "com.apple.developer.team-identifier" (preferred) or the 10-char
+ * TeamID prefix of "application-identifier" from the process's embedded
+ * entitlements XML, validates via MiniSandboxPolicyCore, and copies into out_buf.
+ */
+int
+miniamfi_copy_teamid(struct proc *proc, char *out_buf, size_t out_size)
+{
+	if (proc == NULL || out_buf == NULL || out_size < 2) {
+		return EINVAL;
+	}
+	out_buf[0] = '\0';
+
+	OSDictionary *dict = copy_entitlements(proc);
+	if (dict == NULL) {
+		return ENOENT;
+	}
+
+	const char *team_str = NULL;
+	const char *appid_str = NULL;
+	if (const OSString *s = OSDynamicCast(OSString, dict->getObject("com.apple.developer.team-identifier"))) {
+		team_str = s->getCStringNoCopy();
+	}
+	if (const OSString *s = OSDynamicCast(OSString, dict->getObject("application-identifier"))) {
+		appid_str = s->getCStringNoCopy();
+	}
+
+	bool ok = rw_minimac_extract_teamid(team_str, appid_str, out_buf, out_size);
+	dict->release();
+	return ok ? 0 : ENOENT;
 }

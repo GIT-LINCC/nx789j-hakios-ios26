@@ -128,11 +128,26 @@ rd_le32(const uint8_t *p)
 	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static inline uint64_t
+rd_le64(const uint8_t *p)
+{
+	return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
+}
+
 static inline void
 wr_be16(uint8_t *p, uint16_t v)
 {
 	p[0] = (uint8_t)(v >> 8);
 	p[1] = (uint8_t)(v & 0xffu);
+}
+
+static inline void
+wr_be32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24);
+	p[1] = (uint8_t)((v >> 16) & 0xffu);
+	p[2] = (uint8_t)((v >> 8) & 0xffu);
+	p[3] = (uint8_t)(v & 0xffu);
 }
 
 static inline void
@@ -155,6 +170,13 @@ wr_le32(uint8_t *p, uint32_t v)
 	p[1] = (uint8_t)((v >> 8) & 0xffu);
 	p[2] = (uint8_t)((v >> 16) & 0xffu);
 	p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static inline void
+wr_le64(uint8_t *p, uint64_t v)
+{
+	wr_le32(p, (uint32_t)(v & 0xffffffffu));
+	wr_le32(p + 4, (uint32_t)(v >> 32));
 }
 
 static int
@@ -307,6 +329,23 @@ rw_fpdec_sha1(const uint8_t *in, size_t len, uint8_t out[20])
 		off += chunk;
 	}
 	CC_SHA1_Final(out, &ctx);
+	rw_fpdec_secure_zero(&ctx, sizeof(ctx));
+}
+
+void
+rw_fpdec_sha256(const uint8_t *in, size_t len, uint8_t out[32])
+{
+	if (out == NULL || (in == NULL && len > 0u)) return;
+	CC_SHA256_CTX ctx;
+	CC_SHA256_Init(&ctx);
+	size_t off = 0u;
+	while (off < len) {
+		size_t chunk = len - off;
+		if (chunk > (size_t)0x40000000u) chunk = (size_t)0x40000000u;
+		CC_SHA256_Update(&ctx, in + off, (CC_LONG)chunk);
+		off += chunk;
+	}
+	CC_SHA256_Final(out, &ctx);
 	rw_fpdec_secure_zero(&ctx, sizeof(ctx));
 }
 #pragma clang diagnostic pop
@@ -645,6 +684,89 @@ rw_fpdec_sha1(const uint8_t *in, size_t len, uint8_t out[20])
 		out[i * 4u + 1u] = (uint8_t)(st[i] >> 16);
 		out[i * 4u + 2u] = (uint8_t)(st[i] >> 8);
 		out[i * 4u + 3u] = (uint8_t)(st[i] & 0xffu);
+	}
+	rw_fpdec_secure_zero(blk, sizeof(blk));
+	rw_fpdec_secure_zero(st, sizeof(st));
+}
+
+static inline uint32_t
+rotr32(uint32_t x, unsigned n)
+{
+	return (x >> n) | (x << (32u - n));
+}
+
+static void
+sha256_transform(uint32_t st[8], const uint8_t blk[64])
+{
+	static const uint32_t k[64] = {
+		0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+		0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+		0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+		0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+		0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+		0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+		0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+		0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+		0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+		0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+		0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+		0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+		0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+		0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+		0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+		0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+	};
+	uint32_t w[64];
+	for (unsigned i = 0u; i < 16u; i++) {
+		w[i] = rd_be32(blk + i * 4u);
+	}
+	for (unsigned i = 16u; i < 64u; i++) {
+		uint32_t s0 = rotr32(w[i - 15u], 7u) ^ rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3);
+		uint32_t s1 = rotr32(w[i - 2u], 17u) ^ rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10);
+		w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+	}
+	uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+	uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
+	for (unsigned i = 0u; i < 64u; i++) {
+		uint32_t S1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
+		uint32_t ch = (e & f) ^ ((~e) & g);
+		uint32_t t1 = h + S1 + ch + k[i] + w[i];
+		uint32_t S0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
+		uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+		uint32_t t2 = S0 + maj;
+		h = g; g = f; f = e; e = d + t1;
+		d = c; c = b; b = a; a = t1 + t2;
+	}
+	st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+	st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+void
+rw_fpdec_sha256(const uint8_t *in, size_t len, uint8_t out[32])
+{
+	if (out == NULL || (in == NULL && len > 0u)) return;
+	uint32_t st[8] = {
+		0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+		0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+	};
+	size_t off = 0u;
+	while (off + 64u <= len) {
+		sha256_transform(st, in + off);
+		off += 64u;
+	}
+	uint8_t blk[64];
+	memset(blk, 0, sizeof(blk));
+	size_t rem = len - off;
+	if (rem > 0u && in != NULL) memcpy(blk, in + off, rem);
+	blk[rem] = 0x80u;
+	if (rem >= 56u) {
+		sha256_transform(st, blk);
+		memset(blk, 0, sizeof(blk));
+	}
+	wr_be64(blk + 56u, (uint64_t)len * 8ULL);
+	sha256_transform(st, blk);
+	for (unsigned i = 0u; i < 8u; i++) {
+		wr_be32(out + i * 4u, st[i]);
 	}
 	rw_fpdec_secure_zero(blk, sizeof(blk));
 	rw_fpdec_secure_zero(st, sizeof(st));
@@ -2370,6 +2492,558 @@ rw_fpdec_resolve_resign_ident(const char *orig_path, char *ident_out, size_t ide
 	return fallback_ident_from_basename(orig_path, ident_out, ident_cap);
 }
 
+/* ============================================================================
+ * On-Disk CodeDirectory TeamIdentifier Extraction & Cryptographic Stamping
+ * ============================================================================ */
+
+bool
+rw_fpdec_teamid_is_valid(const char *teamid)
+{
+	if (teamid == NULL || teamid[0] == '\0') {
+		return false;
+	}
+	size_t len = 0u;
+	while (teamid[len] != '\0') {
+		if (len + 1u >= RW_FPDEC_MAX_TEAMID_BYTES) {
+			return false;
+		}
+		unsigned char c = (unsigned char)teamid[len];
+		bool ok = (c >= '0' && c <= '9') ||
+		    (c >= 'A' && c <= 'Z') ||
+		    (c >= 'a' && c <= 'z');
+		if (!ok) {
+			return false;
+		}
+		len++;
+	}
+	return len > 0u;
+}
+
+static rw_fpdec_err_t
+extract_cd_teamid_from_slice(rw_read_fn_t rfn, void *opaque, uint64_t file_size,
+    const rw_fpdec_slice_t *sl, char *team_out, size_t team_cap)
+{
+	if (sl->sig_size < 12u ||
+	    sl->slice_offset > file_size ||
+	    (uint64_t)sl->sig_offset > sl->slice_size ||
+	    (uint64_t)sl->sig_size > sl->slice_size - (uint64_t)sl->sig_offset ||
+	    (uint64_t)sl->sig_offset > file_size - sl->slice_offset ||
+	    (uint64_t)sl->sig_size > file_size - sl->slice_offset - (uint64_t)sl->sig_offset) {
+		return RW_FPDEC_ERR_FORMAT;
+	}
+	uint64_t sig_abs = sl->slice_offset + (uint64_t)sl->sig_offset;
+	uint8_t sb_hdr[12];
+	if (rfn(opaque, sb_hdr, sizeof(sb_hdr), sig_abs) != 0) {
+		return RW_FPDEC_ERR_IO;
+	}
+	uint32_t sb_magic = rd_be32(sb_hdr + 0u);
+	uint32_t sb_len = rd_be32(sb_hdr + 4u);
+	uint32_t sb_count = rd_be32(sb_hdr + 8u);
+	if (sb_magic != 0xFADE0CC0u || sb_len < 12u || sb_len > sl->sig_size ||
+	    sb_count == 0u || sb_count > 64u || 12ULL + (uint64_t)sb_count * 8ULL > (uint64_t)sb_len) {
+		return RW_FPDEC_ERR_FORMAT;
+	}
+	uint8_t idx_tbl[64u * 8u];
+	if (rfn(opaque, idx_tbl, (size_t)sb_count * 8u, sig_abs + 12ULL) != 0) {
+		return RW_FPDEC_ERR_IO;
+	}
+	for (unsigned pass = 0u; pass < 2u; pass++) {
+		for (uint32_t i = 0u; i < sb_count; i++) {
+			uint32_t btype = rd_be32(idx_tbl + (size_t)i * 8u);
+			uint32_t boff = rd_be32(idx_tbl + (size_t)i * 8u + 4u);
+			bool match = (pass == 0u) ? (btype == 0u) : (btype >= 0x1000u && btype <= 0x1004u);
+			if (!match || (uint64_t)boff < 12ULL + (uint64_t)sb_count * 8ULL ||
+			    boff >= sb_len || (sb_len - boff) < 52u) {
+				continue;
+			}
+			uint8_t cd_hdr[52];
+			if (rfn(opaque, cd_hdr, sizeof(cd_hdr), sig_abs + (uint64_t)boff) != 0) {
+				return RW_FPDEC_ERR_IO;
+			}
+			uint32_t cd_magic = rd_be32(cd_hdr + 0u);
+			uint32_t cd_len = rd_be32(cd_hdr + 4u);
+			uint32_t cd_ver = rd_be32(cd_hdr + 8u);
+			uint32_t team_off = rd_be32(cd_hdr + 48u);
+			if (cd_magic != 0xFADE0C02u || cd_ver < 0x20200u ||
+			    cd_len < 52u || cd_len > (sb_len - boff) ||
+			    team_off < 52u || team_off >= cd_len) {
+				continue;
+			}
+			uint32_t avail = cd_len - team_off;
+			size_t to_read = (avail < RW_FPDEC_MAX_TEAMID_BYTES)
+			    ? (size_t)avail : (size_t)RW_FPDEC_MAX_TEAMID_BYTES;
+			char raw[RW_FPDEC_MAX_TEAMID_BYTES];
+			if (rfn(opaque, raw, to_read, sig_abs + (uint64_t)boff + (uint64_t)team_off) != 0) {
+				return RW_FPDEC_ERR_IO;
+			}
+			const void *nul = memchr(raw, '\0', to_read);
+			if (nul == NULL) {
+				continue;
+			}
+			size_t tlen = (size_t)((const char *)nul - raw);
+			if (!rw_fpdec_teamid_is_valid(raw)) {
+				continue;
+			}
+			if (tlen + 1u > team_cap) {
+				return RW_FPDEC_ERR_BOUNDS;
+			}
+			memcpy(team_out, raw, tlen + 1u);
+			return RW_FPDEC_OK;
+		}
+	}
+	return RW_FPDEC_ERR_FORMAT;
+}
+
+rw_fpdec_err_t
+rw_fpdec_extract_cd_teamid_fd(int fd, uint64_t file_size, char *team_out, size_t team_cap)
+{
+	if (fd < 0 || team_out == NULL || team_cap < 2u) {
+		return RW_FPDEC_ERR_INVALID_ARG;
+	}
+	team_out[0] = '\0';
+	rw_fpdec_macho_t macho;
+	rw_fpdec_err_t err = parse_macho_common(read_from_fd_cb, &fd, file_size, &macho);
+	if (err != RW_FPDEC_OK) {
+		return err;
+	}
+	for (unsigned pass = 0u; pass < 2u; pass++) {
+		for (size_t i = 0u; i < macho.slice_count; i++) {
+			const rw_fpdec_slice_t *sl = &macho.slices[i];
+			bool is_arm64e = ((sl->cpu_subtype & 0x00ffffffu) == 2u);
+			if ((pass == 0u) != is_arm64e || sl->sig_size < 12u) {
+				continue;
+			}
+			rw_fpdec_err_t serr = extract_cd_teamid_from_slice(read_from_fd_cb, &fd,
+			    file_size, sl, team_out, team_cap);
+			if (serr == RW_FPDEC_OK || serr == RW_FPDEC_ERR_BOUNDS) {
+				return serr;
+			}
+		}
+	}
+	return RW_FPDEC_ERR_FORMAT;
+}
+
+static bool
+extract_xml_plist_string(const uint8_t *buf, size_t len, const char *key_tag,
+    char *val_out, size_t val_cap)
+{
+	const size_t key_len = strlen(key_tag);
+	static const char k_open[] = "<string>";
+	static const char k_close[] = "</string>";
+	const size_t open_len = sizeof(k_open) - 1u;
+	const size_t close_len = sizeof(k_close) - 1u;
+	size_t pos = 0u;
+	while (pos + key_len <= len) {
+		if (memcmp(buf + pos, key_tag, key_len) != 0) {
+			pos++;
+			continue;
+		}
+		size_t cur = pos + key_len;
+		while (cur < len && (buf[cur] == ' ' || buf[cur] == '\t' ||
+		    buf[cur] == '\r' || buf[cur] == '\n')) {
+			cur++;
+		}
+		if (cur + open_len > len || memcmp(buf + cur, k_open, open_len) != 0) {
+			pos += key_len;
+			continue;
+		}
+		size_t vstart = cur + open_len;
+		size_t vend = vstart;
+		while (vend + close_len <= len && (vend - vstart) + 1u < val_cap) {
+			if (memcmp(buf + vend, k_close, close_len) == 0) {
+				size_t vlen = vend - vstart;
+				if (vlen > 0u) {
+					memcpy(val_out, buf + vstart, vlen);
+					val_out[vlen] = '\0';
+					return true;
+				}
+				break;
+			}
+			if (buf[vend] == '<' || buf[vend] == '>' || buf[vend] == '\0') {
+				break;
+			}
+			vend++;
+		}
+		pos += key_len;
+	}
+	return false;
+}
+
+rw_fpdec_err_t
+rw_fpdec_extract_ent_teamid(const uint8_t *buf, size_t len, char *team_out, size_t team_cap)
+{
+	if (buf == NULL || team_out == NULL || team_cap < 2u) {
+		return RW_FPDEC_ERR_INVALID_ARG;
+	}
+	team_out[0] = '\0';
+	if (len == 0u || len > 262144u) {
+		return RW_FPDEC_ERR_FORMAT;
+	}
+	char cand[RW_FPDEC_MAX_IDENT_BYTES];
+	if (extract_xml_plist_string(buf, len, "<key>com.apple.developer.team-identifier</key>",
+	    cand, sizeof(cand)) && rw_fpdec_teamid_is_valid(cand)) {
+		size_t clen = strlen(cand);
+		if (clen + 1u > team_cap) return RW_FPDEC_ERR_BOUNDS;
+		memcpy(team_out, cand, clen + 1u);
+		return RW_FPDEC_OK;
+	}
+	if (extract_xml_plist_string(buf, len, "<key>application-identifier</key>",
+	    cand, sizeof(cand))) {
+		const char *dot = strchr(cand, '.');
+		if (dot != NULL && dot[1] != '\0') {
+			size_t plen = (size_t)(dot - cand);
+			if (plen == 10u) {
+				bool upper_alnum = true;
+				for (size_t i = 0u; i < plen; i++) {
+					unsigned char c = (unsigned char)cand[i];
+					if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'))) {
+						upper_alnum = false;
+						break;
+					}
+				}
+				if (upper_alnum) {
+					if (plen + 1u > team_cap) return RW_FPDEC_ERR_BOUNDS;
+					memcpy(team_out, cand, plen);
+					team_out[plen] = '\0';
+					return RW_FPDEC_OK;
+				}
+			}
+		}
+	}
+	return RW_FPDEC_ERR_FORMAT;
+}
+
+static int
+write_all_at(int fd, const void *buf, size_t len, uint64_t off)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	size_t done = 0u;
+	while (done < len) {
+		ssize_t w = pwrite(fd, p + done, len - done, (off_t)(off + (uint64_t)done));
+		if (w < 0) {
+			if (errno == EINTR) continue;
+			return -1;
+		}
+		if (w == 0) return -1;
+		done += (size_t)w;
+	}
+	return 0;
+}
+
+static int
+read_all_at(int fd, void *buf, size_t len, uint64_t off)
+{
+	uint8_t *p = (uint8_t *)buf;
+	size_t done = 0u;
+	while (done < len) {
+		ssize_t r = pread(fd, p + done, len - done, (off_t)(off + (uint64_t)done));
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			return -1;
+		}
+		if (r == 0) return -1;
+		done += (size_t)r;
+	}
+	return 0;
+}
+
+/*
+ * Stamp TeamIdentifier into an ldid-signed thin arm64/arm64e Mach-O's on-disk
+ * LC_CODE_SIGNATURE CodeDirectory(s), updating SuperBlob offsets, LC_CODE_SIGNATURE
+ * datasize, __LINKEDIT filesize/vmsize, and recomputing SHA-256/SHA-1 code slot
+ * hashes for every header page touched. Fail-closed before any write on format mismatch.
+ */
+rw_fpdec_err_t
+rw_fpdec_stamp_cd_teamid_file(const char *macho_path, const char *teamid)
+{
+	if (macho_path == NULL || !rw_fpdec_teamid_is_valid(teamid)) {
+		return RW_FPDEC_ERR_INVALID_ARG;
+	}
+	size_t tlen = strlen(teamid);
+	size_t add_len = tlen + 1u;
+
+	int fd = open_retry(macho_path, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
+	if (fd < 0) return RW_FPDEC_ERR_IO;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4096) {
+		close(fd);
+		return RW_FPDEC_ERR_FORMAT;
+	}
+	uint64_t file_size = (uint64_t)st.st_size;
+
+	uint8_t mh[32];
+	if (read_all_at(fd, mh, sizeof(mh), 0ULL) != 0) {
+		close(fd);
+		return RW_FPDEC_ERR_IO;
+	}
+	if (rd_le32(mh + 0u) != 0xFEEDFACFu || rd_le32(mh + 4u) != RW_FPDEC_CPU_TYPE_ARM64) {
+		close(fd);
+		return RW_FPDEC_OK; /* FAT or non-arm64 thin: leave valid ldid sig untouched */
+	}
+	uint32_t ncmds = rd_le32(mh + 16u);
+	uint32_t sizeofcmds = rd_le32(mh + 20u);
+	if (ncmds == 0u || ncmds > RW_FPDEC_MAX_NCMDS ||
+	    sizeofcmds == 0u || sizeofcmds > RW_FPDEC_MAX_SIZEOFCMDS ||
+	    32ULL + (uint64_t)sizeofcmds > file_size) {
+		close(fd);
+		return RW_FPDEC_ERR_FORMAT;
+	}
+
+	uint8_t *cmds = (uint8_t *)malloc(sizeofcmds);
+	if (cmds == NULL) {
+		close(fd);
+		return RW_FPDEC_ERR_OOM;
+	}
+	if (read_all_at(fd, cmds, sizeofcmds, 32ULL) != 0) {
+		free(cmds);
+		close(fd);
+		return RW_FPDEC_ERR_IO;
+	}
+
+	bool found_le = false, found_cs = false;
+	uint32_t le_cmd_off = 0u, cs_cmd_off = 0u;
+	uint64_t le_vmsize = 0ULL, le_fileoff = 0ULL, le_filesize = 0ULL;
+	uint32_t sig_off = 0u, sig_sz = 0u;
+	uint32_t pos = 0u;
+	for (uint32_t i = 0u; i < ncmds; i++) {
+		if (pos + 8u > sizeofcmds) break;
+		uint32_t cmd = rd_le32(cmds + pos);
+		uint32_t cmdsz = rd_le32(cmds + pos + 4u);
+		if (cmdsz < 8u || pos + cmdsz > sizeofcmds) break;
+		if (cmd == 0x19u && cmdsz >= 72u && memcmp(cmds + pos + 8u, "__LINKEDIT\0", 11u) == 0) {
+			found_le = true;
+			le_cmd_off = pos;
+			le_vmsize = rd_le64(cmds + pos + 32u);
+			le_fileoff = rd_le64(cmds + pos + 40u);
+			le_filesize = rd_le64(cmds + pos + 48u);
+		} else if (cmd == 0x1Du && cmdsz >= 16u) {
+			found_cs = true;
+			cs_cmd_off = pos;
+			sig_off = rd_le32(cmds + pos + 8u);
+			sig_sz = rd_le32(cmds + pos + 12u);
+		}
+		pos += cmdsz;
+	}
+	free(cmds);
+
+	if (!found_le || !found_cs || sig_sz < 12u || sig_sz > RW_FPDEC_MAX_SIG_BYTES ||
+	    (uint64_t)sig_off < le_fileoff ||
+	    (uint64_t)sig_off + (uint64_t)sig_sz > file_size ||
+	    file_size - ((uint64_t)sig_off + (uint64_t)sig_sz) > 16ULL ||
+	    le_fileoff + le_filesize > file_size) {
+		close(fd);
+		return RW_FPDEC_ERR_FORMAT;
+	}
+
+	uint8_t *old_sb = (uint8_t *)malloc(sig_sz);
+	if (old_sb == NULL) {
+		close(fd);
+		return RW_FPDEC_ERR_OOM;
+	}
+	if (read_all_at(fd, old_sb, sig_sz, (uint64_t)sig_off) != 0) {
+		free(old_sb);
+		close(fd);
+		return RW_FPDEC_ERR_IO;
+	}
+
+	uint32_t sb_magic = rd_be32(old_sb + 0u);
+	uint32_t sb_len = rd_be32(old_sb + 4u);
+	uint32_t sb_count = rd_be32(old_sb + 8u);
+	if (sb_magic != 0xFADE0CC0u || sb_len < 12u || sb_len > sig_sz ||
+	    sb_count == 0u || sb_count > 64u || 12ULL + (uint64_t)sb_count * 8ULL > (uint64_t)sb_len) {
+		free(old_sb);
+		close(fd);
+		return RW_FPDEC_ERR_FORMAT;
+	}
+
+	struct {
+		uint32_t btype;
+		uint32_t old_off;
+		uint32_t old_len;
+		uint32_t new_off;
+		uint32_t new_len;
+		uint32_t ins_pos;
+		uint32_t page_sz;
+		uint8_t  hash_type;
+		uint8_t  hash_size;
+		bool     stamp_cd;
+	} slots[64];
+	memset(slots, 0, sizeof(slots));
+
+	uint32_t cd_stamped_count = 0u;
+	uint32_t max_page_sz = 4096u;
+	uint32_t hdr_size_total = 12u + sb_count * 8u;
+	uint64_t new_sb_len64 = (uint64_t)hdr_size_total;
+
+	for (uint32_t i = 0u; i < sb_count; i++) {
+		uint32_t btype = rd_be32(old_sb + 12u + i * 8u);
+		uint32_t boff = rd_be32(old_sb + 12u + i * 8u + 4u);
+		if (boff < hdr_size_total || boff + 8u > sb_len) {
+			free(old_sb);
+			close(fd);
+			return RW_FPDEC_ERR_FORMAT;
+		}
+		uint32_t blen = rd_be32(old_sb + boff + 4u);
+		if (blen < 8u || (uint64_t)boff + (uint64_t)blen > (uint64_t)sb_len) {
+			free(old_sb);
+			close(fd);
+			return RW_FPDEC_ERR_FORMAT;
+		}
+		slots[i].btype = btype;
+		slots[i].old_off = boff;
+		slots[i].old_len = blen;
+		slots[i].new_len = blen;
+
+		bool is_cd = (btype == 0u || (btype >= 0x1000u && btype <= 0x1004u));
+		if (is_cd && blen >= 52u && rd_be32(old_sb + boff) == 0xFADE0C02u) {
+			const uint8_t *cd = old_sb + boff;
+			uint32_t ver = rd_be32(cd + 8u);
+			uint32_t hash_off = rd_be32(cd + 16u);
+			uint32_t ident_off = rd_be32(cd + 20u);
+			uint32_t n_spec = rd_be32(cd + 24u);
+			uint32_t n_code = rd_be32(cd + 28u);
+			uint32_t code_limit = rd_be32(cd + 32u);
+			uint8_t hsz = cd[36];
+			uint8_t htype = cd[37];
+			uint8_t pshift = cd[39];
+			uint32_t team_off = rd_be32(cd + 48u);
+			bool valid_hash = ((htype == 2u && hsz == 32u) || (htype == 1u && hsz == 20u));
+			if (ver >= 0x20200u && team_off == 0u && valid_hash &&
+			    pshift >= 12u && pshift <= 16u &&
+			    ident_off >= 52u && ident_off < blen &&
+			    (uint64_t)n_spec * (uint64_t)hsz <= (uint64_t)hash_off &&
+			    (uint64_t)hash_off + (uint64_t)n_code * (uint64_t)hsz <= (uint64_t)blen &&
+			    code_limit == sig_off) {
+				const void *nul = memchr(cd + ident_off, '\0', (size_t)(blen - ident_off));
+				if (nul != NULL) {
+					uint32_t ins = ident_off + (uint32_t)((const uint8_t *)nul - (cd + ident_off)) + 1u;
+					uint32_t spec_start = hash_off - n_spec * (uint32_t)hsz;
+					if (ins <= spec_start) {
+						slots[i].stamp_cd = true;
+						slots[i].ins_pos = ins;
+						slots[i].new_len = blen + (uint32_t)add_len;
+						slots[i].page_sz = 1u << pshift;
+						slots[i].hash_type = htype;
+						slots[i].hash_size = hsz;
+						if (slots[i].page_sz > max_page_sz) {
+							max_page_sz = slots[i].page_sz;
+						}
+						cd_stamped_count++;
+					}
+				}
+			}
+		}
+		slots[i].new_off = (uint32_t)new_sb_len64;
+		new_sb_len64 += (uint64_t)slots[i].new_len;
+	}
+
+	if (cd_stamped_count == 0u) {
+		free(old_sb);
+		close(fd);
+		return RW_FPDEC_OK; /* Already has teamID or unsupported CD layout */
+	}
+	if (new_sb_len64 > (uint64_t)RW_FPDEC_MAX_SIG_BYTES) {
+		free(old_sb);
+		close(fd);
+		return RW_FPDEC_ERR_BOUNDS;
+	}
+	uint32_t new_sb_len = (uint32_t)new_sb_len64;
+
+	/* Read full Mach-O header pages to update load commands & recompute header page hashes */
+	uint32_t hdr_bytes_raw = 32u + sizeofcmds;
+	uint32_t hdr_span = ((hdr_bytes_raw + max_page_sz - 1u) / max_page_sz) * max_page_sz;
+	if ((uint64_t)hdr_span > (uint64_t)sig_off) {
+		hdr_span = sig_off;
+	}
+	uint8_t *hdr_buf = (uint8_t *)malloc(hdr_span);
+	uint8_t *new_sb = (uint8_t *)calloc(1u, new_sb_len);
+	if (hdr_buf == NULL || new_sb == NULL) {
+		free(hdr_buf);
+		free(new_sb);
+		free(old_sb);
+		close(fd);
+		return RW_FPDEC_ERR_OOM;
+	}
+	if (read_all_at(fd, hdr_buf, hdr_span, 0ULL) != 0) {
+		free(hdr_buf);
+		free(new_sb);
+		free(old_sb);
+		close(fd);
+		return RW_FPDEC_ERR_IO;
+	}
+
+	/* Update LC_CODE_SIGNATURE.datasize and __LINKEDIT.filesize/vmsize in header buffer */
+	uint64_t new_le_filesz = ((uint64_t)sig_off - le_fileoff) + (uint64_t)new_sb_len;
+	uint64_t new_le_vmsz = le_vmsize;
+	if (new_le_vmsz < new_le_filesz) {
+		new_le_vmsz = (new_le_filesz + 0x3FFFULL) & ~0x3FFFULL;
+	}
+	wr_le32(hdr_buf + 32u + cs_cmd_off + 12u, new_sb_len);
+	wr_le64(hdr_buf + 32u + le_cmd_off + 32u, new_le_vmsz);
+	wr_le64(hdr_buf + 32u + le_cmd_off + 48u, new_le_filesz);
+
+	/* Assemble new SuperBlob with stamped CodeDirectory(s) & recomputed header page hashes */
+	wr_be32(new_sb + 0u, 0xFADE0CC0u);
+	wr_be32(new_sb + 4u, new_sb_len);
+	wr_be32(new_sb + 8u, sb_count);
+	for (uint32_t i = 0u; i < sb_count; i++) {
+		wr_be32(new_sb + 12u + i * 8u, slots[i].btype);
+		wr_be32(new_sb + 12u + i * 8u + 4u, slots[i].new_off);
+		const uint8_t *src = old_sb + slots[i].old_off;
+		uint8_t *dst = new_sb + slots[i].new_off;
+		if (!slots[i].stamp_cd) {
+			memcpy(dst, src, slots[i].old_len);
+			continue;
+		}
+		uint32_t ins = slots[i].ins_pos;
+		memcpy(dst, src, ins);
+		memcpy(dst + ins, teamid, add_len);
+		memcpy(dst + ins + add_len, src + ins, slots[i].old_len - ins);
+
+		uint32_t new_hash_off = rd_be32(src + 16u) + (uint32_t)add_len;
+		uint32_t scatter_off = rd_be32(src + 44u);
+		wr_be32(dst + 4u, slots[i].new_len);
+		wr_be32(dst + 16u, new_hash_off);
+		if (scatter_off >= ins) {
+			wr_be32(dst + 44u, scatter_off + (uint32_t)add_len);
+		}
+		wr_be32(dst + 48u, ins); /* teamOffset */
+
+		/* Recompute code slot hashes for every page overlapping the modified header */
+		uint32_t n_code = rd_be32(src + 28u);
+		uint32_t psz = slots[i].page_sz;
+		uint32_t touched_pages = (hdr_bytes_raw + psz - 1u) / psz;
+		for (uint32_t pg = 0u; pg < touched_pages && pg < n_code; pg++) {
+			uint32_t pg_off = pg * psz;
+			if (pg_off >= hdr_span) break;
+			uint32_t pg_len = psz;
+			if (pg_off + pg_len > sig_off) pg_len = sig_off - pg_off;
+			if (pg_off + pg_len > hdr_span) pg_len = hdr_span - pg_off;
+			uint8_t *slot_dst = dst + new_hash_off + pg * (uint32_t)slots[i].hash_size;
+			if (slots[i].hash_type == 2u) {
+				rw_fpdec_sha256(hdr_buf + pg_off, pg_len, slot_dst);
+			} else {
+				rw_fpdec_sha1(hdr_buf + pg_off, pg_len, slot_dst);
+			}
+		}
+	}
+
+	rw_fpdec_err_t werr = RW_FPDEC_OK;
+	if (write_all_at(fd, hdr_buf, hdr_span, 0ULL) != 0 ||
+	    write_all_at(fd, new_sb, new_sb_len, (uint64_t)sig_off) != 0 ||
+	    ftruncate(fd, (off_t)((uint64_t)sig_off + (uint64_t)new_sb_len)) != 0) {
+		werr = RW_FPDEC_ERR_IO;
+	} else {
+		(void)fsync(fd);
+	}
+
+	free(hdr_buf);
+	free(new_sb);
+	free(old_sb);
+	close(fd);
+	return werr;
+}
+
 static int
 spawn_and_wait(const char *exe, char *const argv[], int stdout_fd)
 {
@@ -2453,12 +3127,25 @@ resign_preserving_entitlements(const char *ldid_path, const char *orig_path, con
 	if (ldid_path == NULL || ldid_path[0] == '\0') return RW_FPDEC_OK;
 	if (access(ldid_path, X_OK) != 0) return RW_FPDEC_ERR_RESIGN;
 
-	/* Resolve original CodeDirectory identifier BEFORE signing tmp_path so ldid never stamps
-	 * tmp_path's basename (*.fpdec.<pid>.<seq>.tmp) into CodeDirectory.identifier (breaks TCC). */
+	/* Resolve original CodeDirectory identifier & TeamIdentifier BEFORE signing tmp_path
+	 * so ldid never stamps tmp_path's basename and on-disk CodeDirectory retains TeamID. */
 	char orig_ident[RW_FPDEC_MAX_IDENT_BYTES];
 	rw_fpdec_err_t ierr = rw_fpdec_resolve_resign_ident(orig_path, orig_ident, sizeof(orig_ident));
 	if (ierr != RW_FPDEC_OK || !rw_fpdec_ident_is_valid(orig_ident)) {
 		return (ierr == RW_FPDEC_ERR_BOUNDS) ? RW_FPDEC_ERR_BOUNDS : RW_FPDEC_ERR_RESIGN;
+	}
+	char orig_teamid[RW_FPDEC_MAX_TEAMID_BYTES];
+	orig_teamid[0] = '\0';
+	{
+		int ofd = open_retry(orig_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+		if (ofd >= 0) {
+			struct stat ost;
+			if (fstat(ofd, &ost) == 0 && S_ISREG(ost.st_mode) && ost.st_size >= 32) {
+				(void)rw_fpdec_extract_cd_teamid_fd(ofd, (uint64_t)ost.st_size,
+				    orig_teamid, sizeof(orig_teamid));
+			}
+			close(ofd);
+		}
 	}
 	char i_flag[RW_FPDEC_MAX_IDENT_BYTES + 4];
 	int in = snprintf(i_flag, sizeof(i_flag), "-I%s", orig_ident);
@@ -2491,6 +3178,10 @@ resign_preserving_entitlements(const char *ldid_path, const char *orig_path, con
 		size_t elen = 0u;
 		if (read_file_strict(ent_path, 262144u, &ebuf, &elen) == RW_FPDEC_OK) {
 			if (elen > 0u && ebuf != NULL) {
+				if (orig_teamid[0] == '\0') {
+					(void)rw_fpdec_extract_ent_teamid(ebuf, elen,
+					    orig_teamid, sizeof(orig_teamid));
+				}
 				/* Look for XML plist marker without requiring NUL inside file */
 				char *sbuf = (char *)malloc(elen + 1u);
 				if (sbuf != NULL) {
@@ -2519,7 +3210,14 @@ resign_preserving_entitlements(const char *ldid_path, const char *orig_path, con
 		s_rc = spawn_and_wait(ldid_path, s_argv, -1);
 	}
 	(void)unlink(ent_path);
-	return (s_rc == 0) ? RW_FPDEC_OK : RW_FPDEC_ERR_RESIGN;
+	if (s_rc != 0) {
+		return RW_FPDEC_ERR_RESIGN;
+	}
+	if (orig_teamid[0] != '\0') {
+		/* Best-effort fail-safe: preserves valid ldid signature if layout is non-thin */
+		(void)rw_fpdec_stamp_cd_teamid_file(tmp_path, orig_teamid);
+	}
+	return RW_FPDEC_OK;
 }
 
 static bool
@@ -3791,7 +4489,8 @@ usage(void)
 	    "  redwood_fpdec --inspect <bundle_or_macho> [--cred <file> | --cred-dir <dir>] [--json]\n"
 	    "  redwood_fpdec --import <cred_or_fpsenr2> [--dir <dir>] [--selector <user:key>] [--json]\n"
 	    "  redwood_fpdec --bundle <App.app> [--cred <file> | --cred-dir <dir>] [--resign <ldid> | --no-resign] [--dry-run] [--json]\n"
-	    "  redwood_fpdec --scan-installed [--apps-root <dir>] [--cred-dir <dir>] [--resign <ldid> | --no-resign] [--dry-run] [--json]\n");
+	    "  redwood_fpdec --scan-installed [--apps-root <dir>] [--cred-dir <dir>] [--resign <ldid> | --no-resign] [--dry-run] [--json]\n"
+	    "  redwood_fpdec --stamp-teamid <teamid> <macho_file>\n");
 }
 
 int
@@ -3800,6 +4499,8 @@ main(int argc, char **argv)
 	const char *mode_inspect = NULL;
 	const char *mode_import = NULL;
 	const char *mode_bundle = NULL;
+	const char *mode_stamp_teamid = NULL;
+	const char *mode_stamp_file = NULL;
 	bool mode_scan = false;
 
 	const char *cred_file = NULL;
@@ -3814,6 +4515,10 @@ main(int argc, char **argv)
 		if (strcmp(argv[i], "--inspect") == 0 && i + 1 < argc) mode_inspect = argv[++i];
 		else if (strcmp(argv[i], "--import") == 0 && i + 1 < argc) mode_import = argv[++i];
 		else if (strcmp(argv[i], "--bundle") == 0 && i + 1 < argc) mode_bundle = argv[++i];
+		else if (strcmp(argv[i], "--stamp-teamid") == 0 && i + 2 < argc) {
+			mode_stamp_teamid = argv[++i];
+			mode_stamp_file = argv[++i];
+		}
 		else if (strcmp(argv[i], "--scan-installed") == 0) mode_scan = true;
 		else if (strcmp(argv[i], "--cred") == 0 && i + 1 < argc) cred_file = argv[++i];
 		else if ((strcmp(argv[i], "--cred-dir") == 0 || strcmp(argv[i], "--dir") == 0) && i + 1 < argc) cred_dir = argv[++i];
@@ -3829,10 +4534,21 @@ main(int argc, char **argv)
 		}
 	}
 
-	int modes = (mode_inspect != NULL) + (mode_import != NULL) + (mode_bundle != NULL) + (mode_scan ? 1 : 0);
+	int modes = (mode_inspect != NULL) + (mode_import != NULL) + (mode_bundle != NULL) +
+	    (mode_stamp_teamid != NULL) + (mode_scan ? 1 : 0);
 	if (modes != 1) {
 		usage();
 		return 2;
+	}
+
+	if (mode_stamp_teamid != NULL) {
+		rw_fpdec_err_t serr = rw_fpdec_stamp_cd_teamid_file(mode_stamp_file, mode_stamp_teamid);
+		if (serr != RW_FPDEC_OK) {
+			fprintf(stderr, "redwood_fpdec: --stamp-teamid failed: %s\n", rw_fpdec_err_str(serr));
+			return 1;
+		}
+		printf("stamped teamid=%s file=%s\n", mode_stamp_teamid, mode_stamp_file);
+		return 0;
 	}
 
 	if (mode_import != NULL) {

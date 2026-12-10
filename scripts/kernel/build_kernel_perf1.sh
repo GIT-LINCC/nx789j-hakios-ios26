@@ -324,6 +324,9 @@ for req in \
   "$SRC/sysopt-wave3-sched-vm.patch" \
   "$SRC/pmap-splash-normal-nc-g10.patch" \
   "$SRC/skywalk-traffic-rule-na-null.patch" \
+  "$SRC/exit-trace-diag.patch" \
+  "$SRC/csops-teamid-entitlement-fallback.patch" \
+  "$SRC/vfs-hide-jb-apps.patch" \
   "$SRC/added"; do
   if [ ! -e "$req" ]; then
     echo "ERROR: Missing required input: $req" >&2
@@ -420,7 +423,10 @@ if [ "$NEED_BASE" -eq 1 ]; then
     psci-idle-cpu-sysopt.patch \
     sysopt-wave3-sched-vm.patch \
     pmap-splash-normal-nc-g10.patch \
-    skywalk-traffic-rule-na-null.patch; do
+    skywalk-traffic-rule-na-null.patch \
+    exit-trace-diag.patch \
+    csops-teamid-entitlement-fallback.patch \
+    vfs-hide-jb-apps.patch; do
     echo "  Applying $pf (--fuzz=0)"
     patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/$pf"
   done
@@ -560,6 +566,24 @@ if ! grep -q "NA(ifp) == NULL || NA(ifp)->nifna_netif == NULL" "$XNU/bsd/skywalk
    ! grep -q "NA(ifp) == NULL || NA(ifp)->nifna_netif == NULL" "$XNU/bsd/skywalk/nexus/nexus_traffic_rule_eth.c"; then
   echo "  Applying skywalk-traffic-rule-na-null.patch (--fuzz=0) to nexus_traffic_rule_{inet,eth}.c"
   patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/skywalk-traffic-rule-na-null.patch"
+fi
+
+# Idempotently apply read-only WeChat voluntary exit(2) caller attribution trace
+if ! grep -q "hk_exit_trace(" "$XNU/bsd/kern/kern_exit.c"; then
+  echo "  Applying exit-trace-diag.patch (--fuzz=0) to bsd/kern/kern_exit.c"
+  patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/exit-trace-diag.patch"
+fi
+
+# Idempotently apply CS_OPS_TEAMID embedded-entitlement fallback for non-platform third-party apps
+if ! grep -q "miniamfi_copy_teamid(" "$XNU/bsd/kern/kern_proc.c"; then
+  echo "  Applying csops-teamid-entitlement-fallback.patch (--fuzz=0) to bsd/kern/kern_proc.c"
+  patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/csops-teamid-entitlement-fallback.patch"
+fi
+
+# Idempotently hide /var/jb from App Store third-party apps in VFS namei()
+if ! grep -q "rw_minimac_should_hide_jb_path(" "$XNU/bsd/vfs/vfs_lookup.c"; then
+  echo "  Applying vfs-hide-jb-apps.patch (--fuzz=0) to bsd/vfs/vfs_lookup.c"
+  patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/vfs-hide-jb-apps.patch"
 fi
 
 # Idempotently apply Phase 1 bsd/conf/files hooks (p1-usb-nfc-hooks.patch --fuzz=0 + redwood_fingerprint.c)

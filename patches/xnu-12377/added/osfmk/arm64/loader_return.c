@@ -1158,6 +1158,74 @@ hk_crash_report(const char *name, int pid, int sig)
 }
 
 /*
+ * Lightweight read-only voluntary exit(2) caller attribution for WeChat
+ * background-exit diagnosis. Zero modification to user memory or registers;
+ * disabled by default (enable via boot-arg hakios_exit_trace=1).
+ */
+static TUNABLE(uint32_t, hakios_exit_trace, "hakios_exit_trace", 0);
+
+void hk_exit_trace(const char *name, int pid, int rval, uint32_t csflags);
+
+void
+hk_exit_trace(const char *name, int pid, int rval, uint32_t csflags)
+{
+	if (hakios_exit_trace == 0u || name == NULL || strcmp(name, "WeChat") != 0) {
+		return;
+	}
+	thread_t thread = current_thread();
+	task_t task = current_task();
+	struct arm_saved_state *ss = find_user_regs(thread);
+	if (ss == NULL || !is_saved_state64(ss)) {
+		printf("hakios_exit: %s[%d] rval=%d csflags=0x%x (no user64 state)\n",
+		    name, pid, rval, csflags);
+		return;
+	}
+	uint64_t pc = HK_USER_ADDR(get_saved_state_pc(ss));
+	uint64_t lr = HK_USER_ADDR(get_saved_state_lr(ss));
+	uint64_t sp = get_saved_state_sp(ss);
+	uint64_t fp = get_saved_state_fp(ss);
+	uint64_t x0 = get_saved_state_reg(ss, 0);
+	uint64_t x16 = get_saved_state_reg(ss, 16);
+	printf("hakios_exit: %s[%d] rval=%d csflags=0x%x pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx x0=0x%llx x16=0x%llx slide=0x%x\n",
+	    name, pid, rval, csflags, pc, lr, sp, fp, x0, x16, task->task_shared_region_slide);
+	uint64_t frame[2];
+	for (int i = 0; i < 16 && fp != 0 && (fp & 7ULL) == 0ULL; i++) {
+		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
+			break;
+		}
+		printf("hakios_exit:   frame %d: 0x%llx\n", i, HK_USER_ADDR(frame[1]));
+		if (frame[0] <= fp) {
+			break;
+		}
+		fp = frame[0];
+	}
+	if (task->all_image_info_addr != 0) {
+		uint32_t head[2];
+		uint64_t array = 0;
+		if (copyin((user_addr_t)task->all_image_info_addr, head, sizeof(head)) == 0 &&
+		    copyin((user_addr_t)task->all_image_info_addr + 8, &array, sizeof(array)) == 0) {
+			for (uint32_t i = 0; i < head[1] && i < 64; i++) {
+				uint64_t info[3];
+				char path[128] = "";
+				if (copyin((user_addr_t)(array + 24ULL * i), info, sizeof(info)) != 0) {
+					break;
+				}
+				if (i != 0 && info[0] >= 0x180000000ULL && info[0] < 0x300000000ULL) {
+					continue;
+				}
+				size_t got = 0;
+				(void)copyinstr((user_addr_t)info[1], path, sizeof(path) - 1, &got);
+				path[sizeof(path) - 1] = '\0';
+				if (i == 0 || strnstr(path, "WeChat.app", sizeof(path)) != NULL ||
+				    strnstr(path, "redwood", sizeof(path)) != NULL) {
+					printf("hakios_exit:   img[%u] 0x%llx %s\n", i, info[0], path);
+				}
+			}
+		}
+	}
+}
+
+/*
  * hakios: where the threads of a few processes are when the run ends: each thread's user pc and lr
  * and the return addresses of its frame chain (read from its own memory), with the shared cache's
  * slide, for naming offline. Boot-arg stacks="name name ..." (p_comm, at most 16 characters each);

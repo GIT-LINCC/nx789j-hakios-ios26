@@ -96,6 +96,23 @@ tsan_worker(void *arg)
 		bool b3 = rw_msbx_should_deny_bootargs_sysctl(st, "kern.osrelease", false, "mobileassetd", "mobileassetd", 0u);
 		assert(!b3);
 
+		/* Wave 42: Concurrent third-party app CS_PLATFORM_BINARY decision */
+		bool gApp = rw_msbx_should_grant_platform_binary(st, RW_MSBX_CS_ADHOC,
+		    "/private/var/containers/Bundle/Application/UUID-1/WeChat.app/WeChat", 1u);
+		assert(!gApp);
+		bool gSys = rw_msbx_should_grant_platform_binary(st, RW_MSBX_CS_ADHOC,
+		    "/System/Library/CoreServices/SpringBoard.app/SpringBoard", 1u);
+		assert(gSys);
+		uint32_t vcApp = rw_msbx_choose_validation_category(st, false,
+		    "/private/var/containers/Bundle/Application/UUID-1/WeChat.app/WeChat");
+		assert(vcApp == RW_MSBX_VALCAT_APP_STORE);
+		char tidBuf[RW_MSBX_MAX_TEAMID_LEN];
+		assert(rw_msbx_extract_teamid_from_entitlements(st, "88L2Q4487U",
+		    "532LCLCWL8.com.tencent.xin", tidBuf, sizeof(tidBuf)));
+		assert(strcmp(tidBuf, "88L2Q4487U") == 0);
+		assert(rw_msbx_should_hide_jb_path(st, RW_MSBX_VALCAT_APP_STORE, "/var/jb/usr/bin/ssh", 1u));
+		assert(!rw_msbx_should_hide_jb_path(st, RW_MSBX_VALCAT_PLATFORM, "/var/jb/usr/bin/ssh", 1u));
+
 		/* Concurrent routine ok & fault sb ops */
 		bool logOk = rw_msbx_record_sb_op(st, (i & 1u) == 0u, 0, 0u);
 		assert(!logOk);
@@ -255,6 +272,10 @@ main(void)
 		}
 		CHECK(st.img4ConsoleDenied == 60000u, "T4.1 exact 60,000 atomic console denials");
 		CHECK(st.img4BootargsDenied == 60000u, "T4.1b exact 60,000 atomic bootargs sysctl denials");
+		CHECK(st.appNoPlatformCount == 60000u, "T4.1c exact 60,000 atomic third-party app no-platform grants");
+		CHECK(st.appValCatCount == 60000u, "T4.1d exact 60,000 atomic third-party app validation category tags");
+		CHECK(st.teamidSynthCount == 60000u, "T4.1e exact 60,000 atomic TeamIdentifier fallback extractions");
+		CHECK(st.jbHideCount == 60000u, "T4.1f exact 60,000 atomic /var/jb hide interceptions");
 		CHECK(st.sbIssueOk + st.sbConsumeOk == 60000u, "T4.2 exact 60,000 atomic sb ok ops");
 		CHECK(st.sbErrCount == 24u && totErrLog == 24u, "T4.3 exact 24 atomic error logs");
 		CHECK(totUnk == 5u, "T4.4 exact 5 distinct unknown syscalls logged once across 6 threads");
@@ -308,6 +329,140 @@ main(void)
 		CHECK(st.img4BootargsDenied == 3u, "T5.11 deny counter unchanged on all allowed queries");
 	}
 
+	/* T6: Third-party app bundle CS_PLATFORM_BINARY scoping (preserves 100% of system/jb/redwood binaries) */
+	{
+		struct RwMiniSandboxState st;
+		rw_msbx_state_init(&st);
+
+		const char *thirdPartyPaths[] = {
+			"/private/var/containers/Bundle/Application/190150CB-E814-4C3B-98BA-D5E86A7F1578/WeChat.app/WeChat",
+			"/private/var/containers/Bundle/Application/190150CB-E814-4C3B-98BA-D5E86A7F1578/WeChat.app/Frameworks/Matrix.framework/Matrix",
+			"/var/containers/Bundle/Application/ABCD-1234/CoolMarket.app/CoolMarket",
+			"/private/var/containers/Bundle/Application/UUID/App.app/PlugIns/Ext.appex/Ext",
+		};
+		for (size_t i = 0; i < sizeof(thirdPartyPaths) / sizeof(thirdPartyPaths[0]); i++) {
+			CHECK(rw_msbx_is_thirdparty_app_bundle_path(thirdPartyPaths[i]),
+			    "T6.1 third-party app bundle path matched");
+			CHECK(!rw_msbx_should_grant_platform_binary(&st, RW_MSBX_CS_ADHOC, thirdPartyPaths[i], 1u),
+			    "T6.2 withhold CS_PLATFORM_BINARY for third-party app");
+			CHECK(rw_msbx_should_grant_platform_binary(&st, RW_MSBX_CS_ADHOC, thirdPartyPaths[i], 0u),
+			    "T6.3 boot-arg miniamfi_app_no_platform=0 restores legacy platform bit");
+		}
+		CHECK(st.appNoPlatformCount == 4u, "T6.4 exact 4 appNoPlatformCount increments");
+
+		const char *systemPaths[] = {
+			"/sbin/launchd",
+			"/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+			"/Applications/MobileSMS.app/MobileSMS",
+			"/usr/libexec/securityd",
+			"/usr/libexec/cloudd",
+			"/redwood/bin/hotd",
+			"/redwood/bin/cam3ad",
+			"/var/jb/usr/bin/ssh",
+			"/private/var/containers/Bundle/Application",
+			"/private/var/containers/Data/Application/UUID/tmp/tool",
+			"",
+			NULL,
+		};
+		for (size_t i = 0; i < sizeof(systemPaths) / sizeof(systemPaths[0]); i++) {
+			CHECK(!rw_msbx_is_thirdparty_app_bundle_path(systemPaths[i]),
+			    "T6.5 system/non-app path never matched");
+			CHECK(rw_msbx_should_grant_platform_binary(&st, RW_MSBX_CS_ADHOC, systemPaths[i], 1u),
+			    "T6.6 system/non-app ad-hoc binary keeps CS_PLATFORM_BINARY");
+		}
+		CHECK(!rw_msbx_should_grant_platform_binary(&st, 0u, "/sbin/launchd", 1u),
+		    "T6.7 non-adhoc binary never gets ad-hoc platform grant");
+		CHECK(st.appNoPlatformCount == 4u, "T6.8 appNoPlatformCount unchanged on system paths");
+	}
+
+	/* T7: Validation category & TeamIdentifier entitlement fallback */
+	{
+		struct RwMiniSandboxState st;
+		rw_msbx_state_init(&st);
+		char buf[RW_MSBX_MAX_TEAMID_LEN];
+
+		CHECK(rw_msbx_choose_validation_category(&st, true, "/sbin/launchd") == RW_MSBX_VALCAT_PLATFORM,
+		    "T7.1 platform binary gets VALCAT_PLATFORM");
+		CHECK(rw_msbx_choose_validation_category(&st, false,
+		    "/private/var/containers/Bundle/Application/3E103DF0/WeChat.app/WeChat") == RW_MSBX_VALCAT_APP_STORE,
+		    "T7.2 third-party app gets VALCAT_APP_STORE");
+		CHECK(rw_msbx_choose_validation_category(&st, false,
+		    "/var/containers/Bundle/Application/C5407230/CoolMarket.app/CoolMarket") == RW_MSBX_VALCAT_APP_STORE,
+		    "T7.3 /var/containers app gets VALCAT_APP_STORE");
+		CHECK(rw_msbx_choose_validation_category(&st, false, "/var/jb/usr/bin/ldid") == RW_MSBX_VALCAT_INVALID,
+		    "T7.4 non-platform non-app keeps VALCAT_INVALID");
+		CHECK(st.appValCatCount == 2u, "T7.5 exact 2 appValCatCount increments");
+
+		/* Primary key: com.apple.developer.team-identifier overrides application-identifier prefix */
+		CHECK(rw_msbx_extract_teamid_from_entitlements(&st, "88L2Q4487U", "532LCLCWL8.com.tencent.xin",
+		    buf, sizeof(buf)) && strcmp(buf, "88L2Q4487U") == 0,
+		    "T7.6 prefers com.apple.developer.team-identifier (WeChat 88L2Q4487U)");
+		/* Fallback: 10-char [A-Z0-9] prefix of application-identifier */
+		CHECK(rw_msbx_extract_teamid_from_entitlements(&st, NULL, "532LCLCWL8.com.tencent.xin",
+		    buf, sizeof(buf)) && strcmp(buf, "532LCLCWL8") == 0,
+		    "T7.7 falls back to 10-char application-identifier prefix");
+		/* Negative guards: invalid chars, empty, too short/long, malformed app-id, tiny buffer */
+		CHECK(!rw_msbx_extract_teamid_from_entitlements(&st, "", NULL, buf, sizeof(buf)),
+		    "T7.8 empty team-id rejected");
+		CHECK(!rw_msbx_extract_teamid_from_entitlements(&st, "BAD-TEAM!", NULL, buf, sizeof(buf)),
+		    "T7.9 non-alnum team-id rejected");
+		CHECK(!rw_msbx_extract_teamid_from_entitlements(&st, NULL, "short.com.app", buf, sizeof(buf)),
+		    "T7.10 non-10-char app-id prefix rejected");
+		CHECK(!rw_msbx_extract_teamid_from_entitlements(&st, NULL, "532LCLCWL8.", buf, sizeof(buf)),
+		    "T7.11 trailing-dot empty bundle-id rejected");
+		CHECK(!rw_msbx_extract_teamid_from_entitlements(&st, "88L2Q4487U", NULL, buf, 4u),
+		    "T7.12 undersized out_buf rejected safely");
+		CHECK(st.teamidSynthCount == 2u, "T7.13 exact 2 teamidSynthCount increments");
+	}
+
+	/* T8: VFS /var/jb hiding scoped strictly to App Store third-party apps */
+	{
+		struct RwMiniSandboxState st;
+		rw_msbx_state_init(&st);
+
+		const char *hiddenPaths[] = {
+			"/var/jb",
+			"/var/jb/",
+			"/var/jb/usr/bin/ssh",
+			"/private/var/jb",
+			"/private/var/jb/",
+			"/private/var/jb/Library/MobileSubstrate",
+			"//var/jb/usr/bin/ldid",
+			"///private/var/jb",
+		};
+		for (size_t i = 0; i < sizeof(hiddenPaths) / sizeof(hiddenPaths[0]); i++) {
+			CHECK(rw_msbx_is_jb_hidden_path(hiddenPaths[i]), "T8.1 jb path matched");
+			CHECK(rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, hiddenPaths[i], 1u),
+			    "T8.2 hidden from App Store app");
+			CHECK(!rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_PLATFORM, hiddenPaths[i], 1u),
+			    "T8.3 visible to platform daemon");
+			CHECK(!rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_INVALID, hiddenPaths[i], 1u),
+			    "T8.4 visible to jb/shell tool");
+			CHECK(!rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, hiddenPaths[i], 0u),
+			    "T8.5 boot-arg hakios_hide_jb_apps=0 disables hiding");
+		}
+		CHECK(st.jbHideCount == 8u, "T8.6 exact 8 jbHideCount increments");
+
+		const char *visiblePaths[] = {
+			"/var/jb2",
+			"/var/jbs",
+			"/private/var/jb_backup",
+			"/private/var/hakios_fonts/PingFangUI.ttc",
+			"/var/containers/Bundle/Application/UUID/WeChat.app/WeChat",
+			"/var/mobile/Library/Preferences",
+			"/redwood/bin/hotd",
+			"/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+			"",
+			NULL,
+		};
+		for (size_t i = 0; i < sizeof(visiblePaths) / sizeof(visiblePaths[0]); i++) {
+			CHECK(!rw_msbx_is_jb_hidden_path(visiblePaths[i]), "T8.7 non-jb path never matched");
+			CHECK(!rw_msbx_should_hide_jb_path(&st, RW_MSBX_VALCAT_APP_STORE, visiblePaths[i], 1u),
+			    "T8.8 non-jb path always visible to App Store app");
+		}
+		CHECK(st.jbHideCount == 8u, "T8.9 jbHideCount unchanged on visible paths");
+	}
+
 	printf("SEC_MINIMAC_W6_HOST_SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
 	if (g_fail != 0) {
 		return 1;
@@ -342,6 +497,15 @@ def gate1_static_audit() -> None:
     assert '#include "MiniSandboxPolicyCore.h"' in mm_s
     assert "_Static_assert(FWRITE == RW_MSBX_FWRITE" in mm_s
     assert "_Static_assert(makedev(0, 0) == RW_MSBX_CONSOLE_RDEV" in mm_s
+    assert "_Static_assert(CS_ADHOC == RW_MSBX_CS_ADHOC" in mm_s
+    assert "rw_msbx_should_grant_platform_binary(" in mm_s
+    assert "rw_msbx_choose_validation_category(" in mm_s
+    assert "rw_msbx_extract_teamid_from_entitlements(" in mm_s
+    assert "rw_msbx_should_hide_jb_path(" in mm_s
+    assert "app_no_plat=%llu" in mm_s
+    assert "app_valcat=%llu" in mm_s
+    assert "teamid_synth=%llu" in mm_s
+    assert "jb_hide=%llu" in mm_s
     assert ".mpo_system_check_sysctlbyname = minisandbox_system_check_sysctlbyname," in mm_s
     assert ".mpo_vnode_check_open = minisandbox_vnode_check_open," in mm_s
     assert "rw_msbx_should_deny_bootargs_sysctl(" in mm_s

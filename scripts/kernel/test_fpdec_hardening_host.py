@@ -687,7 +687,80 @@ int main(void) {
             capture_output=True, text=True,
         )
         assert r_imp_sym.returncode != 0 and '"unsafe_cred_dir"' in r_imp_sym.stdout
-    print(f"  PASS: ASan+strict-UBSan ({Path(cc).name}) malformed Mach-O/FAT, sig-binding, 0444 resign, FIFO, single-shot hung/killed ldid & symlink-dir CLI verified")
+
+        # Wave 42 Route 2: On-disk CodeDirectory TeamIdentifier stamping + Page-0 SHA-256 recomputation
+        page_sz = 4096
+        body = bytearray(page_sz * 2)
+        ident_b = b"com.tencent.xin\x00"
+        ent_xml = b"<plist><dict><key>com.apple.developer.team-identifier</key><string>88L2Q4487U</string></dict></plist>"
+        ent_blob = struct.pack(">II", 0xFADE7171, 8 + len(ent_xml)) + ent_xml
+        # Mach-O 64 header (32B) + LC_SEGMENT_64 __LINKEDIT (72B) + LC_CODE_SIGNATURE (16B) = 120B
+        sig_off = len(body)
+        # Build ldid-style v=0x20400 CodeDirectory (88B header + ident + 1 special slot + 2 code slots)
+        cd_hdr_len = 88
+        ident_off = cd_hdr_len
+        n_spec = 1
+        n_code = 2
+        hash_off = ident_off + len(ident_b) + n_spec * 32
+        cd_len = hash_off + n_code * 32
+        sb_hdr_len = 12 + 2 * 8
+        sb_len = sb_hdr_len + cd_len + len(ent_blob)
+        struct.pack_into("<IIIIIIII", body, 0, 0xFEEDFACF, 0x0100000C, 2, 2, 2, 72 + 16, 0, 0)
+        struct.pack_into("<II16sQQQQIIII", body, 32,
+            0x19, 72, b"__LINKEDIT".ljust(16, b"\x00"),
+            0x100008000, 0x4000, page_sz, page_sz + sb_len, 1, 1, 0, 0)
+        struct.pack_into("<IIII", body, 32 + 72, 0x1D, 16, sig_off, sb_len)
+        body[page_sz:page_sz + 8] = b"CODEPAGE"
+        p0_hash = hashlib.sha256(bytes(body[0:page_sz])).digest()
+        p1_hash = hashlib.sha256(bytes(body[page_sz:page_sz * 2])).digest()
+        spec_hash = hashlib.sha256(ent_blob).digest()
+        cd_hdr = struct.pack(">IIIIIIIIIBBBBIIIIQQQQ",
+            0xFADE0C02, cd_len, 0x20400, 0, hash_off, ident_off, n_spec, n_code,
+            sig_off, 32, 2, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0)
+        assert len(cd_hdr) == 88
+        cd_blob = cd_hdr + ident_b + spec_hash + p0_hash + p1_hash
+        assert len(cd_blob) == cd_len
+        sb_blob = (
+            struct.pack(">III", 0xFADE0CC0, sb_len, 2)
+            + struct.pack(">II", 0, sb_hdr_len)
+            + struct.pack(">II", 5, sb_hdr_len + cd_len)
+            + cd_blob + ent_blob
+        )
+        stamp_macho = Path(td) / "WeChat_synth"
+        stamp_macho.write_bytes(bytes(body) + sb_blob)
+
+        # Negative guard: invalid teamid rejected without mutating file
+        r_bad_tid = subprocess.run([str(cli_exe), "--stamp-teamid", "BAD-TEAM!", str(stamp_macho)], capture_output=True, text=True)
+        assert r_bad_tid.returncode != 0
+        assert stamp_macho.read_bytes() == bytes(body) + sb_blob
+
+        # Positive: stamp 88L2Q4487U & cryptographically verify every field + Page-0 SHA-256
+        r_tid = subprocess.run([str(cli_exe), "--stamp-teamid", "88L2Q4487U", str(stamp_macho)], capture_output=True, text=True, check=True)
+        assert "stamped teamid=88L2Q4487U" in r_tid.stdout
+        stamped = stamp_macho.read_bytes()
+        add = len(b"88L2Q4487U\x00")
+        assert len(stamped) == len(body) + sb_len + add
+        got_cs_sz = struct.unpack_from("<I", stamped, 32 + 72 + 12)[0]
+        got_le_fsz = struct.unpack_from("<Q", stamped, 32 + 48)[0]
+        assert got_cs_sz == sb_len + add and got_le_fsz == page_sz + sb_len + add
+        got_sb_magic, got_sb_len, got_sb_cnt = struct.unpack_from(">III", stamped, sig_off)
+        assert got_sb_magic == 0xFADE0CC0 and got_sb_len == sb_len + add and got_sb_cnt == 2
+        got_cd_off = struct.unpack_from(">I", stamped, sig_off + 12 + 4)[0]
+        got_ent_off = struct.unpack_from(">I", stamped, sig_off + 12 + 8 + 4)[0]
+        assert stamped[sig_off + got_ent_off : sig_off + got_ent_off + len(ent_blob)] == ent_blob
+        cd_base = sig_off + got_cd_off
+        got_hash_off, got_ident_off = struct.unpack_from(">II", stamped, cd_base + 16)
+        got_team_off = struct.unpack_from(">I", stamped, cd_base + 48)[0]
+        assert stamped[cd_base + got_ident_off : cd_base + got_ident_off + len(ident_b)] == ident_b
+        assert stamped[cd_base + got_team_off : cd_base + got_team_off + add] == b"88L2Q4487U\x00"
+        assert stamped[cd_base + got_hash_off - 32 : cd_base + got_hash_off] == spec_hash
+        assert stamped[cd_base + got_hash_off : cd_base + got_hash_off + 32] == hashlib.sha256(stamped[0:page_sz]).digest()
+        assert stamped[cd_base + got_hash_off + 32 : cd_base + got_hash_off + 64] == p1_hash
+
+        # Idempotency: second stamp leaves bytes identical
+        subprocess.run([str(cli_exe), "--stamp-teamid", "88L2Q4487U", str(stamp_macho)], capture_output=True, text=True, check=True)
+        assert stamp_macho.read_bytes() == stamped
+    print(f"  PASS: ASan+strict-UBSan ({Path(cc).name}) malformed Mach-O/FAT, sig-binding, 0444 resign, FIFO, single-shot hung/killed ldid, symlink-dir & TeamID stamping verified")
 
 
 def gate3_tsan_concurrent_atomic_decrypt(cc: str, vec_c: str) -> None:

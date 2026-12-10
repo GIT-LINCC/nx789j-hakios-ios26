@@ -1,0 +1,19 @@
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -422,6 +422,16 @@
+ 				memcpy(cnp->cn_pnbuf, redir, rlen);
+ 				ndp->ni_pathlen = (u_int)rlen;
+ 			}
++		}
++	}
++
++	/* hakios: hide rootless /var/jb from App Store third-party apps (stock iOS sandbox parity) */
++	if (ndp->ni_pathlen >= 8 && cnp->cn_pnbuf[0] == '/' &&
++	    (cnp->cn_pnbuf[1] == 'v' || cnp->cn_pnbuf[1] == 'p')) {
++		extern bool rw_minimac_should_hide_jb_path(proc_t p, const char *path);
++		if (rw_minimac_should_hide_jb_path(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf)) {
++			error = ENOENT;
++			goto error_out;
+ 		}
+ 	}
+ 

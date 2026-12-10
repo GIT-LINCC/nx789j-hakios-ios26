@@ -1,0 +1,14 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1617,8 +1617,11 @@
+ __attribute__((noreturn))
+ void
+ exit(proc_t p, struct exit_args *uap, int *retval)
+ {
++	extern void hk_exit_trace(const char *name, int pid, int rval, uint32_t csflags);
++
++	hk_exit_trace(p->p_comm, proc_getpid(p), uap->rval, proc_getcsflags(p));
+ 	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
+ 	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
+ 
+ 	thread_exception_return();
