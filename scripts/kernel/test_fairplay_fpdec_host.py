@@ -845,14 +845,10 @@ def _create_synthetic_app_bundle(
 def _verify_against_upstream_fpdec_core_if_available(
     enc_thin: bytes, sinf: bytes, supf_v5: bytes, cred: bytes, expected_plain: bytes
 ) -> bool:
-    """If upstream fpdec__core.py and Python cryptography are present, assert verbatim byte parity."""
-    ref_env = os.environ.get("FPDEC_CORE_PY_REF", "")
-    candidates = [Path(ref_env)] if ref_env else []
-    candidates.append(
-        Path(r"C:\Users\lcc\.gemini\antigravity\brain\0261d6ce-6c70-46d1-a807-deb238d86c01\scratch\fairplay_research\src\fpdec__core.py")
-    )
-    ref_path = next((p for p in candidates if p.is_file()), None)
-    if ref_path is None:
+    """If upstream EthanArbuckle/fairplay-decrypt core.py and Python cryptography are present, assert verbatim byte parity."""
+    ref_env = os.environ.get("FPDEC_CORE_PY_REF") or os.environ.get("FPDEC_CORE_PY") or ""
+    ref_path = Path(ref_env) if ref_env else None
+    if ref_path is None or not ref_path.is_file():
         return False
     try:
         import cryptography  # noqa: F401

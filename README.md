@@ -274,7 +274,11 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave40 --backu
    # - https://github.com/UniXNU/uefi-sheng @ 66421cb        (UEFI 基线 + patches/uefi-nx789j/)
    # - https://github.com/apple-oss-distributions/xnu @ 12377.121.6 (+ apple-oss-distributions/hfs @ 715.120.4)
    # - https://github.com/UniXNU/AdrenoMetal @ a4f768f6 + UniXNU/metal2vulkan @ 87a869f7 + Mesa Turnip @ 85fda3b
-   # - https://github.com/superboyyy/hakios-arm64e-dada      (SM8750 同源底座，含 mkapfs.py / apfs-tool / userland)
+   # - https://github.com/superboyyy/hakios-arm64e-dada      (SM8750 同源底座，含 mkapfs.py / apfs-tool / unzbm.c / xnu-clang / codesign / userland)
+   # - https://github.com/linux-apfs/apfsprogs               (apfsck 镜像校验工具)
+   # - https://github.com/UniXNU/UniXNU                      (vendor_boot 打包模块，按需设 UNIXNU_SCRIPTS=/path/to/UniXNU/scripts)
+   # - https://github.com/apple-auth/apple-auth @ v0.1.3 + https://github.com/Mbed-TLS/mbedtls @ v3.6.2 (仅从源码重编 redwood_anisetted 时需要)
+   # - AEA 解密工具（如 https://github.com/blacktop/ipsw `ipsw extract --dmg fs` 或自备 `aea_decrypt`）
    # - 合法自备的 iPhone 17 Pro (iPhone18,1) iOS 26.6.2 (23G90) IPSW (iPhone18,1_26.6.2_23G90_Restore.ipsw) 与 iPhoneOS SDK
    ```
 2. **仅构建 `system-full-t119.apfs`（配合 Release 启动镜像使用）**：

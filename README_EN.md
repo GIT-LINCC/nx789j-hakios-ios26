@@ -267,7 +267,11 @@ Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
    # - https://github.com/UniXNU/uefi-sheng @ 66421cb        (+ patches/uefi-nx789j/)
    # - https://github.com/apple-oss-distributions/xnu @ 12377.121.6 (+ apple-oss-distributions/hfs @ 715.120.4)
    # - https://github.com/UniXNU/AdrenoMetal @ a4f768f6 + UniXNU/metal2vulkan @ 87a869f7 + Mesa Turnip @ 85fda3b
-   # - https://github.com/superboyyy/hakios-arm64e-dada      (SM8750 sibling baseline with mkapfs.py / apfs-tool / userland)
+   # - https://github.com/superboyyy/hakios-arm64e-dada      (SM8750 sibling baseline: mkapfs.py / apfs-tool / unzbm.c / xnu-clang / codesign / userland)
+   # - https://github.com/linux-apfs/apfsprogs               (apfsck image verification tool)
+   # - https://github.com/UniXNU/UniXNU                      (vendor_boot packer module; set UNIXNU_SCRIPTS=/path/to/UniXNU/scripts)
+   # - https://github.com/apple-auth/apple-auth @ v0.1.3 + https://github.com/Mbed-TLS/mbedtls @ v3.6.2 (only when rebuilding redwood_anisetted from source)
+   # - AEA rootfs decryptor (e.g. https://github.com/blacktop/ipsw `ipsw extract --dmg fs` or `aea_decrypt`)
    # - Legally obtained iPhone 17 Pro (iPhone18,1) iOS 26.6.2 (23G90) IPSW (iPhone18,1_26.6.2_23G90_Restore.ipsw) & iPhoneOS SDK
    ```
 2. **Build `system-full-t119.apfs` Only (to Pair with Release Boot Images)**:

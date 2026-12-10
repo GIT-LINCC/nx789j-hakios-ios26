@@ -62,6 +62,16 @@ flowchart TD
 | [scripts/kernel/verify_store_install_live.py](../scripts/kernel/verify_store_install_live.py) | 宿主机只读验收脚本 | `--com7 <COMx>`、`--offline-fixture all`、`--serial-log <log>`、`--report-md <out.md>` |
 | [scripts/kernel/run_all_host_tests.py](../scripts/kernel/run_all_host_tests.py) | 开发者全量主机回归门禁 | `--tier fast\|core\|full`、`--subsystem store`、`--filter <glob>`、`--jobs <N>` |
 
+### 2.4 外部脚本、工具链与源码重编依赖速查（避免“找不到外部脚本”）
+
+| 外部依赖 | 用途与适用阶段 | 确切来源与用法 |
+| :--- | :--- | :--- |
+| `xnu-clang` + `codesign`（或 `ldid`） | **阶段 3.2** `prepare_arm64e_relay.py` 编译 `arm64e` 中继组件 | • **macOS 本机 / VM（推荐，免交叉链）**：安装 Xcode 后直接运行，脚本自动使用 `xcrun -sdk iphoneos clang` 与 `/usr/bin/codesign`；<br>• **Linux / WSL2**：来自 [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) 的 `base/xnu-deps/host/bin/{xnu-clang,codesign}`（配合 `/opt/unixnu-linux` CLT 与自备 `iPhoneOS.sdk`），运行脚本时传 `--extra-path <bin_dir> --sdk <iPhoneOS.sdk>`（也可用 `--cc` / `--codesign` 单独覆盖） |
+| [DrWhax/unfairplay](https://github.com/DrWhax/unfairplay) | **阶段 3.4** 离线恢复 16 字节 `credential.bin` | 需 `Go >= 1.26.0`；上游仓库本身不含 `cmd/probe_arm64e/`，须先执行 `mkdir -p unfairplay/cmd/probe_arm64e` 再复制本仓 `probe_export.go` 与 `probe_arm64e_main.go` |
+| `mkapfs.py` / `apfs-tool.c` / `unzbm.c` / `apfsck` / AEA 解密 | **阶段 1.2** 本地组装 `system-full-t119.apfs` | • `mkapfs.py`、`apfs.py`、`check-image.sh`、`apfs-tool.c`、`unzbm.c`、`mk-jb.sh`、`jb-preinstall.py`：[superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada)；<br>• `apfsck`：[linux-apfs/apfsprogs](https://github.com/linux-apfs/apfsprogs)（不在 `hakios-arm64e-dada` 内）；<br>• `.dmg.aea` 解密：使用支持 AEA/FCS 密钥解包的工具（如 [blacktop/ipsw](https://github.com/blacktop/ipsw) `ipsw extract --dmg fs` 或自备 `aea_decrypt`；不在 `hakios-arm64e-dada` 内） |
+| `apple-auth` + `MbedTLS` + `UniXNU/scripts` | **仅开发者从源码重编 `vendor_boot.img` / `redwood_anisetted` 时需要**（直接用 GitHub Release 启动镜像无需准备） | • [apple-auth/apple-auth](https://github.com/apple-auth/apple-auth)（`v0.1.3` / `98c862f`，MIT）+ [Mbed-TLS/mbedtls](https://github.com/Mbed-TLS/mbedtls)（`v3.6.2` / `107ea89`）：交叉编译为 `$ANI_DEPS/arm64e/{libapple_auth_adi_arm64e.a,libmbedcrypto_arm64e.a}`（默认 `$SYSOPT/deps`）；<br>• [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU)：克隆后设置 `UNIXNU_SCRIPTS=/path/to/UniXNU/scripts` 供 `pack_t155_full_platform.py` 导入 `unixnu.vendor_boot` |
+| `sapd-ios`（`com.redwood.sapd.plist` / `127.0.0.1:8099`） | 历史可选 Mescal 签名回退服务 | **当前 App Store Path B + `redwood_anisetted` 全流程无需部署 `sapd-ios`**；`com.redwood.sapd.plist` 仅按 `PathState` 在二进制存在时才拉起，本仓不包含也不需要 `sapd-ios` |
+
 ---
 
 ## 三、给其他红魔 10 Pro (`NX789J`) 用户的完整分步操作流程
@@ -98,12 +108,12 @@ flowchart TD
    python -m zipfile -e ./release/<BOOT_IMAGES_ZIP> ./release/boot-images
    ```
 2. **本地组装 `system-full-t119.apfs`（Linux / WSL2）**：
-   按仓库 [README.md](../README.md) 第六节准备好 `$WORKDIR` 中的 `hakios-arm64e-dada` 工具链（含 `mkapfs.py`、`apfsck`、`apfs-tool`、`aea_decrypt`、`unzbm`）与 `iPhone18,1_26.6.2_23G90_Restore.ipsw`，将 [build_jb_t114.py](../scripts/userland/build_jb_t114.py) 与 [build_system_full_t119.py](../scripts/userland/build_system_full_t119.py) 头部的 `BASE` / `IPSW` / `OUT_DIR` 指向你的路径后执行：
+   按仓库 [README.md](../README.md) 第六节与上表 2.4 准备好 `$WORKDIR` 中的依赖工具：来自 [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) 的 `mkapfs.py`/`apfs-tool`/`unzbm`、来自 [linux-apfs/apfsprogs](https://github.com/linux-apfs/apfsprogs) 的 `apfsck`、AEA 解密工具（如 `ipsw` / 自备 `aea_decrypt`），以及已完成初始 IPSW 解包的 `ios26pro/` 工作区与 `iPhone18,1_26.6.2_23G90_Restore.ipsw`。将 [build_jb_t114.py](../scripts/userland/build_jb_t114.py) 与 [build_system_full_t119.py](../scripts/userland/build_system_full_t119.py) 头部的 `BASE` / `IPSW` / `OUT_DIR` 指向你的路径后执行：
    ```bash
    python3 scripts/userland/build_jb_t114.py
    python3 scripts/userland/build_system_full_t119.py --local --workers 6
    ```
-   将生成的 `system-full-t119.apfs` 与 `system-full-t119.apfs.sha256` 放入 `./release/`。
+   > 说明：`build_system_full_t119.py` 默认复用先前 `ios26pro/{rootfs,cryptex,fcs-keys.json,rootfs.slt,system.manifest}` 与 `system-zh.manifest` 基线增量产出，将生成的 `system-full-t119.apfs` 与 `system-full-t119.apfs.sha256` 放入 `./release/`。
 3. **黄金备份原厂 Slot A & Slot B（手机在 Android `_b`）**：
    ```bash
    adb devices
@@ -172,10 +182,19 @@ python scripts/host/hot.py run /redwood/bin/redwood_bio_ctl test-anisette
    - `AMPLibraryAgent_arm64e` ← `/System/Library/PrivateFrameworks/AMPLibrary.framework/Versions/A/Support/AMPLibraryAgent`
    - `CoreFP.icxs` ← `/System/Library/PrivateFrameworks/CoreFP.framework/Versions/A/Resources/CoreFP.icxs`
 
-#### 3.2 Linux / WSL2 准备 NX789J 侧一次性中继程序
+#### 3.2 准备 NX789J 侧一次性中继程序（支持 macOS 原生或 Linux / WSL2 交叉编译）
 使用仓库内置脚本 [scripts/fairplay/prepare_arm64e_relay.py](../scripts/fairplay/prepare_arm64e_relay.py) 一键完成所有 `arm64e` 切片重定位、调用桩生成、`libinproc_fpd.dylib` 与 `e2e_arm64e_wait` 编译签名：
 ```bash
+# 方式 A（推荐，直接在装有 Xcode / iPhoneOS SDK 的 macOS 本机或 VM 执行，自动探测 xcrun clang 与 codesign）：
 python3 scripts/fairplay/prepare_arm64e_relay.py --slices-dir /tmp/vm_slices --out-dir /tmp/fp_out
+
+# 方式 B（Linux / WSL2 交叉编译：xnu-clang 与 codesign 来自 superboyyy/hakios-arm64e-dada 的 base/xnu-deps/host/bin/，
+# 也可使用 --cc / --codesign / --sdk 或环境变量 IOS_SDK / XNU_CLANG / CODESIGN 单独指定）：
+python3 scripts/fairplay/prepare_arm64e_relay.py \
+  --slices-dir /tmp/vm_slices \
+  --out-dir /tmp/fp_out \
+  --extra-path "$WORKDIR/hakios-arm64e-dada/base/xnu-deps/host/bin" \
+  --sdk /path/to/iPhoneOS.sdk
 ```
 通过 `hot.py push` 将产物推送至手机 `/tmp/fp_test/`（`CoreFP_ios.dylib` 放到 `/tmp/fp_test/CoreFP.framework/Versions/A/CoreFP`，`CoreFP.icxs` 放到 `/tmp/fp_test/CoreFP.framework/Versions/A/Resources/CoreFP.icxs`）。
 
@@ -186,10 +205,11 @@ python3 scripts/fairplay/prepare_arm64e_relay.py --slices-dir /tmp/vm_slices --o
    ```
    `e2e_arm64e_wait` 在同进程内启动 `fairplayd_ios_bypass` 的 Mach `com.apple.fpsd` 服务，仅生成 **1 次 `tx=2` 的 212 B `arm64e kbsync`**（`kb_tx2.bin`）后保持进程存活以锁住本次一次性会话密钥。用 `hot.py pull` 拉出 `kb_tx2.bin` 并传给 VM（`/tmp/fpd_test/nx_kb_tx2.bin`）。
 2. **在 Intel macOS VM 上挂载纯 4-HWBP（硬断点）脚本 [scripts/fairplay/vm_catch_swap.py](../scripts/fairplay/vm_catch_swap.py)**：
+   - 先将本仓库的 `scripts/fairplay/vm_catch_swap.py` 拷贝到 Intel macOS VM（例如 `/tmp/fpd_test/vm_catch_swap.py`）；
    - 切勿对 `CoreFP` 入口或自校验区设软断点（`0xCC` 会触发反调试 `-42408` 或崩溃），脚本内置 `SetAsync(True)` + **`breakpoint set -H`** 仅设 4 个硬件断点；
    - 在 `Music` 调用 `FPGenerateKBSync` 返回点替换为 `nx_kb_tx2.bin` 并**立即删除该断点**，同时截获苹果服务器返回的 `904 B` `arm64e keybag` 与 `diversity-bag`（约 `200 KB`）落盘，并跳过 VM 写盘以保持 VM 自身 `SC Info.{sidb,sidd}` 原封不动：
      ```bash
-     sudo /usr/bin/python3 vm_catch_swap.py $(pgrep -x Music | head -n 1) --kbsync /tmp/fpd_test/nx_kb_tx2.bin --out-dir /tmp/fpd_test/captured_swap
+     sudo /usr/bin/python3 /tmp/fpd_test/vm_catch_swap.py $(pgrep -x Music | head -n 1) --kbsync /tmp/fpd_test/nx_kb_tx2.bin --out-dir /tmp/fpd_test/captured_swap
      ```
 3. **在 VM 的 `Music.app` 界面手动点击一次授权**：
    点击菜单栏 **`帐户` → `授权` → `授权这台电脑...`**。
@@ -197,8 +217,13 @@ python3 scripts/fairplay/prepare_arm64e_relay.py --slices-dir /tmp/vm_slices --o
    从 VM 拉回捕获到的 `swap_divbag_*.bin` 与 `swap_keybag_*.bin`，趁手机端 `e2e_arm64e_wait` 仍在保活期，通过 `hot.py push` 推入 `/tmp/fp_test/arm64e_enroll/{server_div.bin,server_kb.bin}` 并写入 `go.flag` 唤醒它执行 `FPImportDiversityBag`（`rc=0`）与 `FPImportKeybag`（`rc=0`），随即在手机 `/tmp/fp_test/arm64e_enroll/SC Info/SC Info.sidb` 生成 `864 B` 的真 `arm64e` 凭据库，拉回电脑即可。
 
 #### 3.4 离线解码生成 16 字节 `credential.bin` 并清理 VM
-1. 将仓库中的 [probe_export.go](../scripts/fairplay/probe_export.go)（放入 `unfairplay/internal/recovery/`）与 [probe_arm64e_main.go](../scripts/fairplay/probe_arm64e_main.go)（放入 `unfairplay/cmd/probe_arm64e/main.go`）配合开源 [DrWhax/unfairplay](https://github.com/DrWhax/unfairplay) 运行：
+1. 克隆开源 [DrWhax/unfairplay](https://github.com/DrWhax/unfairplay)（需 `Go >= 1.26.0`），创建 `cmd/probe_arm64e/` 目录并将本仓 [probe_export.go](../scripts/fairplay/probe_export.go) 与 [probe_arm64e_main.go](../scripts/fairplay/probe_arm64e_main.go) 复制到位后运行：
    ```bash
+   git clone https://github.com/DrWhax/unfairplay.git
+   mkdir -p unfairplay/cmd/probe_arm64e
+   cp scripts/fairplay/probe_export.go unfairplay/internal/recovery/probe_export.go
+   cp scripts/fairplay/probe_arm64e_main.go unfairplay/cmd/probe_arm64e/main.go
+   cd unfairplay
    go run ./cmd/probe_arm64e --sinf <阶段2下载App的.sinf> --sidb <SC Info.sidb> --mac <VM_EN0_MAC_HEX> --out credential.bin
    ```
    解码器自动枚举 `key_id ∈ {1, 2}` 与 `accountClassDigest` / `legacyAccountDigest`、`valu` 窗口并验证 SINF，命中后以 **`0600` 权限写出 16 字节个人 `credential.bin`**，同时打印你的账号选择器 `<8hex_user>:<8hex_key>`（`8hex_user` 为 64 位 Apple DSID 的低 32 位十六进制，`8hex_key` 通常为 `00000002`）。

@@ -32,6 +32,7 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -41,7 +42,7 @@ import sys
 import time
 
 REPO = Path(__file__).resolve().parents[2]
-UNIXNU_SCRIPTS = Path(r"H:\UniXNU\scripts")
+UNIXNU_SCRIPTS = Path(os.environ.get("UNIXNU_SCRIPTS", r"H:\UniXNU\scripts"))
 DEFAULT_OUT_DIR = Path(r"L:\hakios-artifacts\nx789j\perf\t155-full-platform")
 STOCK_VENDOR_BOOT = Path(r"M:\unixnu-artifacts\nx789j-21H461\phase5-trials\device-backup-20261116\vendor_boot_a.img")
 GOLDEN_BOOT_IMG = Path(r"L:\hakios-artifacts\nx789j\stage2\trial-153-input\boot.img")
@@ -1403,9 +1404,11 @@ NE_ZLIB="$(python3 -c 'import sys, zlib; data = open(sys.argv[1], "rb").read(); 
 echo "  [10g2/19] libredwood26_ne.dylib (arm64e PAC00 opt-in nehelper compat) OK ($(stat -c%s "$BIN_OUT/libredwood26_ne.dylib") B, zlib=${{NE_ZLIB}} B <= 12288)"
 
 # 2.10h arm64e redwood_anisetted (v47: clean-room MIT apple-auth + MbedTLS loopback 127.0.0.1:6969 Anisette daemon)
-ANI_DEPS="$SYSOPT/deps"
-test -s "$ANI_DEPS/arm64e/libapple_auth_adi_arm64e.a"
-test -s "$ANI_DEPS/arm64e/libmbedcrypto_arm64e.a"
+ANI_DEPS="${{ANI_DEPS:-$SYSOPT/deps}}"
+if [ ! -s "$ANI_DEPS/arm64e/libapple_auth_adi_arm64e.a" ] || [ ! -s "$ANI_DEPS/arm64e/libmbedcrypto_arm64e.a" ]; then
+  echo "MISSING_ANI_DEPS: expected $ANI_DEPS/arm64e/{{libapple_auth_adi_arm64e.a,libmbedcrypto_arm64e.a}} (build from https://github.com/apple-auth/apple-auth v0.1.3 + https://github.com/Mbed-TLS/mbedtls v3.6.2; see docs/fairplay_appstore_guide.md)" >&2
+  exit 1
+fi
 xnu-clang++ -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
   -std=c++20 -Os -fobjc-arc -Wall -Wextra -Werror \
   -I"$ANI_DEPS/apple-auth/include" -I"$ANI_DEPS/arm64e/aa_inc" -I"$ANI_DEPS/mbedtls/include" \
@@ -2818,6 +2821,11 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError(f"Golden boot.img SHA mismatch: {boot_sha} != {GOLDEN_BOOT_SHA}")
     print(f"  [GOLDEN BOOT] boot.img: {boot_dst.stat().st_size} B  sha256={boot_sha}")
 
+    if not (UNIXNU_SCRIPTS / "unixnu").is_dir():
+        raise FileNotFoundError(
+            f"Missing UniXNU scripts dir: {UNIXNU_SCRIPTS} "
+            "(clone https://github.com/UniXNU/UniXNU and set UNIXNU_SCRIPTS=/path/to/UniXNU/scripts)"
+        )
     sys.path.insert(0, str(UNIXNU_SCRIPTS))
     from unixnu import vendor_boot  # noqa: E402
 

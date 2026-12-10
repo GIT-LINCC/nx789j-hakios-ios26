@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Prepare NX789J arm64e FairPlay relay bundles & wait harness from user's VM slices.
 
-Runs on the Linux/WSL2 build host (requires xnu-clang, iPhoneOS.sdk, codesign/ldid).
+Runs on either:
+  - macOS (Xcode / iPhoneOS SDK installed: auto-detects `xcrun -sdk iphoneos clang`
+    and native `/usr/bin/codesign`), OR
+  - Linux / WSL2 cross-compile host (requires `xnu-clang` + `codesign` or `ldid`
+    from `superboyyy/hakios-arm64e-dada/base/xnu-deps/host/bin/` and `iPhoneOS.sdk`).
+
 All device/account identifiers (FP_MAC_HEX, FP_UUID, FP_SERIAL, FP_DSID) are read
 at runtime from environment variables on NX789J; zero private IDs are embedded.
 """
@@ -12,9 +17,11 @@ import glob
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import struct
 import subprocess
+import sys
 
 DEFAULT_PATH = "/root/hakios-nx789j/host-bin:/opt/unixnu-linux/CommandLineTools/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 DEFAULT_SDK = "/root/hakios-nx789j/sdk/iPhoneOS.sdk"
@@ -25,7 +32,91 @@ def run(cmd: list[str], env: dict[str, str]) -> None:
     subprocess.run(cmd, env=env, check=True)
 
 
-def relocate_corefp(src: Path, dst: Path, env: dict[str, str]) -> None:
+def ad_hoc_sign(target: Path, signer: list[str], env: dict[str, str], verify: bool = False) -> None:
+    if Path(signer[0]).name.startswith("ldid"):
+        run([*signer, "-S", str(target)], env)
+    else:
+        run([*signer, "-f", "-s", "-", str(target)], env)
+        if verify:
+            run([*signer, "-v", str(target)], env)
+
+
+def resolve_toolchain(
+    sdk_arg: str | None,
+    cc_arg: str | None,
+    codesign_arg: str | None,
+    extra_path: str | None,
+) -> tuple[str, list[str], list[str], dict[str, str]]:
+    env = os.environ.copy()
+    path_parts: list[str] = []
+    if extra_path:
+        path_parts.append(extra_path)
+    if env.get("PATH"):
+        path_parts.append(env["PATH"])
+    path_parts.append(DEFAULT_PATH)
+    env["PATH"] = os.pathsep.join(path_parts)
+
+    # Resolve iPhoneOS SDK
+    sdk = sdk_arg or env.get("IOS_SDK") or ""
+    if not sdk and sys.platform == "darwin":
+        try:
+            sdk = subprocess.check_output(
+                ["xcrun", "--sdk", "iphoneos", "--show-sdk-path"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        except Exception:
+            sdk = ""
+    if not sdk:
+        sdk = DEFAULT_SDK
+
+    # Resolve arm64e iOS compiler
+    cc_raw = cc_arg or env.get("XNU_CLANG") or ""
+    if cc_raw:
+        cc = shlex.split(cc_raw)
+    elif shutil.which("xnu-clang", path=env["PATH"]):
+        cc = ["xnu-clang"]
+    elif sys.platform == "darwin" and shutil.which("xcrun", path=env["PATH"]):
+        cc = ["xcrun", "-sdk", "iphoneos", "clang"]
+    else:
+        cc = ["xnu-clang"]
+
+    # Resolve ad-hoc signer (codesign or ldid)
+    signer_raw = codesign_arg or env.get("CODESIGN") or ""
+    if signer_raw:
+        signer = shlex.split(signer_raw)
+    elif shutil.which("codesign", path=env["PATH"]):
+        signer = ["codesign"]
+    elif shutil.which("ldid", path=env["PATH"]):
+        signer = ["ldid"]
+    else:
+        signer = ["codesign"]
+
+    if not Path(sdk).is_dir():
+        raise SystemExit(
+            f"ERROR: iPhoneOS.sdk not found at {sdk!r}.\n"
+            "  - macOS: install Xcode and pass --sdk \"$(xcrun --sdk iphoneos --show-sdk-path)\"\n"
+            "  - Linux/WSL2: pass --sdk /path/to/iPhoneOS.sdk (or set IOS_SDK)"
+        )
+    if not shutil.which(cc[0], path=env["PATH"]):
+        raise SystemExit(
+            f"ERROR: Compiler {cc[0]!r} not found in PATH.\n"
+            "  - macOS: run directly on macOS with Xcode installed (uses `xcrun -sdk iphoneos clang`), OR\n"
+            "  - Linux/WSL2: obtain `xnu-clang` from https://github.com/superboyyy/hakios-arm64e-dada "
+            "(base/xnu-deps/host/bin/xnu-clang + /opt/unixnu-linux CLT) and pass --extra-path <bin_dir> or --cc <path>."
+        )
+    if not shutil.which(signer[0], path=env["PATH"]):
+        raise SystemExit(
+            f"ERROR: Code signer {signer[0]!r} not found in PATH.\n"
+            "  - macOS: uses system `/usr/bin/codesign`, OR\n"
+            "  - Linux/WSL2: obtain `codesign` from https://github.com/superboyyy/hakios-arm64e-dada "
+            "(base/xnu-deps/host/bin/codesign) or install `ldid`, then pass --extra-path <bin_dir> or --codesign <path>."
+        )
+
+    return sdk, cc, signer, env
+
+
+def relocate_corefp(src: Path, dst: Path, signer: list[str], env: dict[str, str]) -> None:
     data = bytearray(src.read_bytes())
     replacements = {
         b"/System/Library/PrivateFrameworks/CoreFP.framework/CoreFP": f"{FP_TARGET_DIR}/CoreFP_ios.dylib".encode(),
@@ -55,11 +146,12 @@ def relocate_corefp(src: Path, dst: Path, env: dict[str, str]) -> None:
                 data[off + str_off : off + cmdsize] = new_s + b"\x00" * (cap - len(new_s))
         off += cmdsize
     dst.write_bytes(data)
-    run(["codesign", "-f", "-s", "-", str(dst)], env)
-    run(["codesign", "-v", str(dst)], env)
+    ad_hoc_sign(dst, signer, env, verify=True)
 
 
-def build_fairplayd_bundle(src: Path, work: Path, out: Path, sdk: str, env: dict[str, str]) -> None:
+def build_fairplayd_bundle(
+    src: Path, work: Path, out: Path, sdk: str, cc: list[str], signer: list[str], env: dict[str, str]
+) -> None:
     ba = bytearray(src.read_bytes())
     magic, cputype, cpusubtype, _, ncmds, sizeofcmds, flags, reserved = struct.unpack_from("<IIIIIIII", ba, 0)
     assert magic == 0xfeedfacf
@@ -150,10 +242,10 @@ def build_fairplayd_bundle(src: Path, work: Path, out: Path, sdk: str, env: dict
         encoding="utf-8",
     )
     stub_out = out / "libfpdstub.dylib"
-    run(["xnu-clang", "-arch", "arm64e", "-isysroot", sdk, "-miphoneos-version-min=17.0", "-dynamiclib", "-Os", "-fobjc-arc",
+    run([*cc, "-arch", "arm64e", "-isysroot", sdk, "-miphoneos-version-min=17.0", "-dynamiclib", "-Os", "-fobjc-arc",
          "-install_name", f"{FP_TARGET_DIR}/libfpdstub.dylib", "-compatibility_version", "1.0.0", "-current_version", "5000.0.0",
          "-framework", "Foundation", "-o", str(stub_out), str(stub_m), str(stub_s)], env)
-    run(["codesign", "-f", "-s", "-", str(stub_out)], env)
+    ad_hoc_sign(stub_out, signer, env)
 
     off = 32
     new_cmds = bytearray()
@@ -216,10 +308,21 @@ def build_fairplayd_bundle(src: Path, work: Path, out: Path, sdk: str, env: dict
 
     fpd_out = out / "fairplayd_ios_bypass.bundle"
     fpd_out.write_bytes(ba)
-    run(["codesign", "-f", "-s", "-", str(fpd_out)], env)
+    ad_hoc_sign(fpd_out, signer, env)
 
 
-def build_mac_bundle_stub(src: Path, out_bundle: Path, stub_name: str, out: Path, work: Path, sdk: str, reexport_fws: list[str], env: dict[str, str]) -> None:
+def build_mac_bundle_stub(
+    src: Path,
+    out_bundle: Path,
+    stub_name: str,
+    out: Path,
+    work: Path,
+    sdk: str,
+    reexport_fws: list[str],
+    cc: list[str],
+    signer: list[str],
+    env: dict[str, str],
+) -> None:
     raw = bytearray(src.read_bytes())
     ncmds, sizeofcmds = struct.unpack_from("<II", raw, 16)
     dylibs: list[str] = []
@@ -306,14 +409,14 @@ def build_mac_bundle_stub(src: Path, out_bundle: Path, stub_name: str, out: Path
         encoding="utf-8",
     )
     stub_path = f"{FP_TARGET_DIR}/{stub_name}"
-    cmd = ["xnu-clang", "-arch", "arm64e", "-isysroot", sdk, "-miphoneos-version-min=17.0", "-dynamiclib",
+    cmd = [*cc, "-arch", "arm64e", "-isysroot", sdk, "-miphoneos-version-min=17.0", "-dynamiclib",
            "-install_name", stub_path, "-compatibility_version", "1.0.0", "-current_version", "5000.0.0",
            "-framework", "Foundation"]
     for fw in reexport_fws:
         cmd += ["-Wl,-reexport_framework", fw]
     cmd += ["-o", str(out / stub_name), str(sm), str(ss)]
     run(cmd, env)
-    run(["codesign", "-f", "-s", "-", str(out / stub_name)], env)
+    ad_hoc_sign(out / stub_name, signer, env)
 
     struct.pack_into("<I", raw, 12, 8)  # MH_BUNDLE
     new_cmds = bytearray()
@@ -354,7 +457,7 @@ def build_mac_bundle_stub(src: Path, out_bundle: Path, stub_name: str, out: Path
         struct.pack_into("<I", raw, starts_abs + 4 + i * 4, so)
     struct.pack_into("<I", raw, starts_abs + 4 + (seg_cnt - 1) * 4, 0)
     out_bundle.write_bytes(raw)
-    run(["codesign", "-f", "-s", "-", str(out_bundle)], env)
+    ad_hoc_sign(out_bundle, signer, env)
 
 
 INPROC_C = r'''#include <stdio.h>
@@ -753,11 +856,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--slices-dir", type=Path, required=True, help="Dir containing VM arm64e slices (CoreFP_arm64e.bin, fairplayd_arm64e.bin, storedownloadd_arm64e, AMPLibraryAgent_arm64e, CoreFP.icxs)")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for NX789J /tmp/fp_test artifacts")
-    ap.add_argument("--sdk", default=DEFAULT_SDK, help="iPhoneOS.sdk path")
+    ap.add_argument("--sdk", default=None, help="iPhoneOS.sdk path (default: $IOS_SDK, or macOS xcrun iphoneos SDK, or Linux fallback)")
+    ap.add_argument("--cc", default=None, help="arm64e iOS compiler command (default: $XNU_CLANG, `xnu-clang`, or macOS `xcrun -sdk iphoneos clang`)")
+    ap.add_argument("--codesign", default=None, help="Ad-hoc signer command (default: $CODESIGN, `codesign`, or `ldid`)")
+    ap.add_argument("--extra-path", default=None, help="Optional extra PATH prefix (e.g. $WORKDIR/hakios-arm64e-dada/base/xnu-deps/host/bin)")
     args = ap.parse_args()
 
-    env = os.environ.copy()
-    env["PATH"] = DEFAULT_PATH + ":" + env.get("PATH", "")
+    sdk, cc, signer, env = resolve_toolchain(args.sdk, args.cc, args.codesign, args.extra_path)
 
     req = ("CoreFP_arm64e.bin", "fairplayd_arm64e.bin", "storedownloadd_arm64e", "AMPLibraryAgent_arm64e", "CoreFP.icxs")
     for fn in req:
@@ -769,25 +874,25 @@ def main() -> int:
     work.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
 
-    relocate_corefp(args.slices_dir / "CoreFP_arm64e.bin", out / "CoreFP_ios.dylib", env)
+    relocate_corefp(args.slices_dir / "CoreFP_arm64e.bin", out / "CoreFP_ios.dylib", signer, env)
     shutil.copy2(args.slices_dir / "CoreFP.icxs", out / "CoreFP.icxs")
-    build_fairplayd_bundle(args.slices_dir / "fairplayd_arm64e.bin", work, out, args.sdk, env)
-    build_mac_bundle_stub(args.slices_dir / "storedownloadd_arm64e", out / "storedownloadd_ios.bundle", "libmacstub_sd.dylib", out, work, args.sdk, [], env)
-    build_mac_bundle_stub(args.slices_dir / "AMPLibraryAgent_arm64e", out / "AMPLibraryAgent_ios.bundle", "libmacstub_amp.dylib", out, work, args.sdk, ["CoreFoundation", "Foundation", "Security", "IOKit"], env)
+    build_fairplayd_bundle(args.slices_dir / "fairplayd_arm64e.bin", work, out, sdk, cc, signer, env)
+    build_mac_bundle_stub(args.slices_dir / "storedownloadd_arm64e", out / "storedownloadd_ios.bundle", "libmacstub_sd.dylib", out, work, sdk, [], cc, signer, env)
+    build_mac_bundle_stub(args.slices_dir / "AMPLibraryAgent_arm64e", out / "AMPLibraryAgent_ios.bundle", "libmacstub_amp.dylib", out, work, sdk, ["CoreFoundation", "Foundation", "Security", "IOKit"], cc, signer, env)
 
     inproc_c = work / "libinproc_fpd.c"
     inproc_c.write_text(INPROC_C, encoding="utf-8")
     inproc_so = out / "libinproc_fpd.dylib"
-    run(["xnu-clang", "-arch", "arm64e", "-isysroot", args.sdk, "-miphoneos-version-min=17.0", "-dynamiclib", "-Os", "-Wall", "-Wextra",
+    run([*cc, "-arch", "arm64e", "-isysroot", sdk, "-miphoneos-version-min=17.0", "-dynamiclib", "-Os", "-Wall", "-Wextra",
          "-install_name", f"{FP_TARGET_DIR}/libinproc_fpd.dylib", "-framework", "CoreFoundation", "-framework", "IOKit", "-o", str(inproc_so), str(inproc_c)], env)
-    run(["codesign", "-f", "-s", "-", str(inproc_so)], env)
+    ad_hoc_sign(inproc_so, signer, env)
 
     wait_m = work / "e2e_arm64e_wait.m"
     wait_m.write_text(WAIT_M, encoding="utf-8")
     wait_bin = out / "e2e_arm64e_wait"
-    run(["xnu-clang", "-arch", "arm64e", "-isysroot", args.sdk, "-miphoneos-version-min=17.0", "-fobjc-arc", "-framework", "Foundation",
+    run([*cc, "-arch", "arm64e", "-isysroot", sdk, "-miphoneos-version-min=17.0", "-fobjc-arc", "-framework", "Foundation",
          "-o", str(wait_bin), str(wait_m)], env)
-    run(["codesign", "-f", "-s", "-", str(wait_bin)], env)
+    ad_hoc_sign(wait_bin, signer, env)
     print(f"PREPARED_ARM64E_RELAY_OK out={out}")
     return 0
 
