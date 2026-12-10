@@ -324,7 +324,18 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave34 --backu
 
 ---
 
-## 八、上游社区致谢
+## 八、开源协议与多协议边界说明
+
+- **本仓库原创代码、补丁、脚本与文档**采用 **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)** 开源（见根目录 [LICENSE](LICENSE)）。`MPL-2.0` 为文件级弱 Copyleft 协议：任何对本仓原创文件的修改在分发时均须开源对应文件的改动，同时允许与不同协议的文件合法编译链接。
+- **第三方与上游衍生组件**继续遵循各自的原始开源协议（不改变其原有版权与协议声明）：
+  - `patches/xnu-12377/` 中源自 Apple XNU / HFS（如 `added/bsd/hfs/`）的代码：**`APSL-2.0`**（Apple Public Source License 2.0）；
+  - `patches/uefi-nx789j/`、`loader/` 及 UniXNU / EDK2 UEFI 衍生代码：**`BSD-2-Clause-Patent`**（`dualboot/` 中参考 `Visor-BootManager` 的字体原语为 **`BSD-2-Clause`**）；
+  - `usbcdc/`、`patches/xnu-12377/added/bsd/miscfs/apfs/libdeflate/` 及标注 `SPDX-License-Identifier: MIT` 的引入文件：**`MIT`**；
+  - `patches/gpu2/` 对应的上游图形栈补丁（`AdrenoMetal`、`metal2vulkan`、`Mesa Turnip`）及外部依赖工具：遵循各自上游仓库协议。
+
+---
+
+## 九、上游社区致谢
 
 本项目深度站在开源社区肩膀上推进，特此致谢：
 - [UniXNU](https://github.com/UniXNU/UniXNU) / [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) / [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) / [metal2vulkan](https://github.com/UniXNU/metal2vulkan)
