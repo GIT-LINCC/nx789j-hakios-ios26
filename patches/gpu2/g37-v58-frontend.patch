@@ -1,0 +1,397 @@
+--- a/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -1311,7 +1311,7 @@
+ // =========================================================================
+ static constexpr uint32_t kM36GlirMaxBodyBytes = 64u << 20;
+ static constexpr uint32_t kM36GlirMaxInputsBytes = 16u << 20;
+-static constexpr uint32_t kM36GlvmCacheKeyType = 0x474c5633u; // 'GLV3' (r3 normalized AIR)
++static constexpr uint32_t kM36GlvmCacheKeyType = 0x474c5634u; // 'GLV4' (M37 OpenGL Z remap)
+ static constexpr uint32_t kM36AirMajor = 2u;
+ static constexpr uint32_t kM36AirMinor = 4u;
+ static constexpr uint32_t kM36AirPatch = 0u;
+@@ -1657,6 +1657,32 @@
+  void *(*int32TypeInContext)(void *ctx)=nullptr;
+  void *(*constInt)(void *intTy,unsigned long long n,int signExtend)=nullptr;
+  void (*eraseNamedMD)(void *nmd)=nullptr;
++ // M37-4: OpenGL [-w,+w] -> Metal [0,+w] vertex position Z rewrite (all verified in iOS 26.6.2 libLLVM.dylib)
++ void *(*getFirstFunction)(void *mod)=nullptr;
++ void *(*getNextFunction)(void *fn)=nullptr;
++ void *(*getFirstBasicBlock)(void *fn)=nullptr;
++ void *(*getNextBasicBlock)(void *bb)=nullptr;
++ void *(*getLastInstruction)(void *bb)=nullptr;
++ unsigned (*getInstructionOpcode)(void *inst)=nullptr;
++ int (*getNumOperands)(void *val)=nullptr;
++ void *(*getOperand)(void *val,unsigned idx)=nullptr;
++ void (*setOperand)(void *user,unsigned idx,void *val)=nullptr;
++ void *(*typeOf)(void *val)=nullptr;
++ unsigned (*getTypeKind)(void *ty)=nullptr;
++ unsigned (*getVectorSize)(void *ty)=nullptr;
++ unsigned (*countStructElementTypes)(void *ty)=nullptr;
++ void *(*createBuilderInContext)(void *ctx)=nullptr;
++ void (*disposeBuilder)(void *b)=nullptr;
++ void (*positionBuilderBefore)(void *b,void *inst)=nullptr;
++ void *(*floatTypeInContext)(void *ctx)=nullptr;
++ void *(*constReal)(void *realTy,double n)=nullptr;
++ void *(*buildExtractElement)(void *b,void *vec,void *idx,const char *name)=nullptr;
++ void *(*buildInsertElement)(void *b,void *vec,void *elt,void *idx,const char *name)=nullptr;
++ void *(*buildExtractValue)(void *b,void *agg,unsigned idx,const char *name)=nullptr;
++ void *(*buildInsertValue)(void *b,void *agg,void *elt,unsigned idx,const char *name)=nullptr;
++ void *(*buildFMul)(void *b,void *lhs,void *rhs,const char *name)=nullptr;
++ void *(*buildFAdd)(void *b,void *lhs,void *rhs,const char *name)=nullptr;
++ bool hasVertexZRemap=false;
+  unsigned char pluginUuid[16]={};
+  bool ready=false;
+  std::mutex lock;
+@@ -1697,6 +1723,38 @@
+   st.int32TypeInContext=(void *(*)(void *))dlsym(llvmLib,"LLVMInt32TypeInContext");
+   st.constInt=(void *(*)(void *,unsigned long long,int))dlsym(llvmLib,"LLVMConstInt");
+   st.eraseNamedMD=(void (*)(void *))dlsym(llvmLib,"_ZN4llvm11NamedMDNode15eraseFromParentEv");
++  st.getFirstFunction=(void *(*)(void *))dlsym(llvmLib,"LLVMGetFirstFunction");
++  st.getNextFunction=(void *(*)(void *))dlsym(llvmLib,"LLVMGetNextFunction");
++  st.getFirstBasicBlock=(void *(*)(void *))dlsym(llvmLib,"LLVMGetFirstBasicBlock");
++  st.getNextBasicBlock=(void *(*)(void *))dlsym(llvmLib,"LLVMGetNextBasicBlock");
++  st.getLastInstruction=(void *(*)(void *))dlsym(llvmLib,"LLVMGetLastInstruction");
++  st.getInstructionOpcode=(unsigned (*)(void *))dlsym(llvmLib,"LLVMGetInstructionOpcode");
++  st.getNumOperands=(int (*)(void *))dlsym(llvmLib,"LLVMGetNumOperands");
++  st.getOperand=(void *(*)(void *,unsigned))dlsym(llvmLib,"LLVMGetOperand");
++  st.setOperand=(void (*)(void *,unsigned,void *))dlsym(llvmLib,"LLVMSetOperand");
++  st.typeOf=(void *(*)(void *))dlsym(llvmLib,"LLVMTypeOf");
++  st.getTypeKind=(unsigned (*)(void *))dlsym(llvmLib,"LLVMGetTypeKind");
++  st.getVectorSize=(unsigned (*)(void *))dlsym(llvmLib,"LLVMGetVectorSize");
++  st.countStructElementTypes=(unsigned (*)(void *))dlsym(llvmLib,"LLVMCountStructElementTypes");
++  st.createBuilderInContext=(void *(*)(void *))dlsym(llvmLib,"LLVMCreateBuilderInContext");
++  st.disposeBuilder=(void (*)(void *))dlsym(llvmLib,"LLVMDisposeBuilder");
++  st.positionBuilderBefore=(void (*)(void *,void *))dlsym(llvmLib,"LLVMPositionBuilderBefore");
++  st.floatTypeInContext=(void *(*)(void *))dlsym(llvmLib,"LLVMFloatTypeInContext");
++  st.constReal=(void *(*)(void *,double))dlsym(llvmLib,"LLVMConstReal");
++  st.buildExtractElement=(void *(*)(void *,void *,void *,const char *))dlsym(llvmLib,"LLVMBuildExtractElement");
++  st.buildInsertElement=(void *(*)(void *,void *,void *,void *,const char *))dlsym(llvmLib,"LLVMBuildInsertElement");
++  st.buildExtractValue=(void *(*)(void *,void *,unsigned,const char *))dlsym(llvmLib,"LLVMBuildExtractValue");
++  st.buildInsertValue=(void *(*)(void *,void *,void *,unsigned,const char *))dlsym(llvmLib,"LLVMBuildInsertValue");
++  st.buildFMul=(void *(*)(void *,void *,void *,const char *))dlsym(llvmLib,"LLVMBuildFMul");
++  st.buildFAdd=(void *(*)(void *,void *,void *,const char *))dlsym(llvmLib,"LLVMBuildFAdd");
++  st.hasVertexZRemap=(st.getFirstFunction && st.getNextFunction && st.getFirstBasicBlock &&
++                      st.getNextBasicBlock && st.getLastInstruction && st.getInstructionOpcode &&
++                      st.getNumOperands && st.getOperand && st.setOperand && st.typeOf &&
++                      st.getTypeKind && st.getVectorSize && st.countStructElementTypes &&
++                      st.createBuilderInContext && st.disposeBuilder && st.positionBuilderBefore &&
++                      st.floatTypeInContext && st.constReal && st.buildExtractElement &&
++                      st.buildInsertElement && st.buildExtractValue && st.buildInsertValue &&
++                      st.buildFMul && st.buildFAdd);
+   if(!initFn || !st.generateIR || !st.contextCreate || !st.contextDispose ||
+      !st.disposeModule || !st.writeBitcode || !st.bufStart || !st.bufSize || !st.bufDispose ||
+      !st.getFirstNamedMD || !st.getNextNamedMD || !st.getNamedMDName || !st.getNamedMD ||
+@@ -1799,6 +1857,92 @@
+    if(mn)glvm.addNamedMDOp(mod,"air.compile_options",mn);
+   }
+  }
++ // 5. M37-4: Remap OpenGL vertex clip-space z in [-w,+w] to Metal/Vulkan [0,+w]:
++ //    z_metal = 0.5*z_gl + 0.5*w_gl. Paired with NBRenderEncoder viewport depth remap
++ //    znear_metal = 2*znear_gl - zfar_gl so near-plane clipping & depth tests match OpenGL ES.
++ if(glvm.hasVertexZRemap && glvm.getNamedMD(mod,"air.vertex",10u)) {
++  const unsigned nVert=glvm.getNamedMDNumOps(mod,"air.vertex");
++  bool foundPos=false;
++  unsigned posIdx=0u;
++  if(nVert>=1u && nVert<=16u) {
++   std::vector<void *> vOps(nVert,nullptr);
++   glvm.getNamedMDOps(mod,"air.vertex",vOps.data());
++   void *entry=vOps[0];
++   if(entry && glvm.getMDNodeNumOps(entry)>=2u) {
++    const unsigned eOpsN=glvm.getMDNodeNumOps(entry);
++    std::vector<void *> eOps(eOpsN,nullptr);
++    glvm.getMDNodeOps(entry,eOps.data());
++    void *outputs=eOps[1];
++    if(outputs) {
++     const unsigned outN=glvm.getMDNodeNumOps(outputs);
++     if(outN>0u && outN<=64u) {
++      std::vector<void *> outList(outN,nullptr);
++      glvm.getMDNodeOps(outputs,outList.data());
++      for(unsigned oi=0u;oi<outN && !foundPos;++oi) {
++       void *oNode=outList[oi];
++       if(!oNode)continue;
++       const unsigned fN=glvm.getMDNodeNumOps(oNode);
++       if(fN==0u || fN>32u)continue;
++       std::vector<void *> fOps(fN,nullptr);
++       glvm.getMDNodeOps(oNode,fOps.data());
++       for(unsigned fi=0u;fi<fN;++fi) {
++        unsigned slen=0u;
++        const char *s=fOps[fi]?glvm.getMDString(fOps[fi],&slen):nullptr;
++        if(s && m36StrEq(s,slen,"air.position")){posIdx=oi;foundPos=true;break;}
++       }
++      }
++     }
++    }
++   }
++  }
++  void *f32Ty=glvm.floatTypeInContext(ctx);
++  if(foundPos && i32Ty && f32Ty) {
++   void *b=glvm.createBuilderInContext(ctx);
++   if(b) {
++    void *c2=glvm.constInt(i32Ty,2ull,0);
++    void *c3=glvm.constInt(i32Ty,3ull,0);
++    void *cHalf=glvm.constReal(f32Ty,0.5);
++    for(void *fn=glvm.getFirstFunction(mod);fn;fn=glvm.getNextFunction(fn)) {
++     if(!glvm.getFirstBasicBlock(fn))continue;
++     for(void *bb=glvm.getFirstBasicBlock(fn);bb;bb=glvm.getNextBasicBlock(bb)) {
++      void *term=glvm.getLastInstruction(bb);
++      if(!term || glvm.getInstructionOpcode(term)!=1u || glvm.getNumOperands(term)!=1)continue;
++      void *retVal=glvm.getOperand(term,0u);
++      if(!retVal)continue;
++      void *retTy=glvm.typeOf(retVal);
++      if(!retTy)continue;
++      const unsigned retKind=glvm.getTypeKind(retTy);
++      bool isStruct=false;
++      if(retKind==10u /* LLVMStructTypeKind */) {
++       if(posIdx>=glvm.countStructElementTypes(retTy))continue;
++       isStruct=true;
++      } else if(retKind==13u /* LLVMVectorTypeKind */) {
++       if(posIdx!=0u || glvm.getVectorSize(retTy)!=4u)continue;
++      } else {
++       continue;
++      }
++      glvm.positionBuilderBefore(b,term);
++      void *pos=isStruct?glvm.buildExtractValue(b,retVal,posIdx,"m37.pos"):retVal;
++      if(!pos)continue;
++      void *posTy=glvm.typeOf(pos);
++      if(!posTy || glvm.getTypeKind(posTy)!=13u || glvm.getVectorSize(posTy)!=4u)continue;
++      void *z=glvm.buildExtractElement(b,pos,c2,"m37.z");
++      if(!z || glvm.getTypeKind(glvm.typeOf(z))!=2u /* LLVMFloatTypeKind */)continue;
++      void *w=glvm.buildExtractElement(b,pos,c3,"m37.w");
++      if(!w)continue;
++      void *zh=glvm.buildFMul(b,z,cHalf,"m37.zh");
++      void *wh=glvm.buildFMul(b,w,cHalf,"m37.wh");
++      void *zm=glvm.buildFAdd(b,zh,wh,"m37.zm");
++      void *pos2=glvm.buildInsertElement(b,pos,zm,c2,"m37.posm");
++      if(!pos2)continue;
++      void *newRet=isStruct?glvm.buildInsertValue(b,retVal,pos2,posIdx,"m37.retm"):pos2;
++      if(newRet)glvm.setOperand(term,0u,newRet);
++     }
++    }
++    glvm.disposeBuilder(b);
++   }
++  }
++ }
+ }
+ 
+ static NSData *m36CompileGlirToAirDirect(const void *glirBody,uint32_t bodyLen,
+@@ -3772,9 +3916,103 @@
+  NBArgumentEncoder *encoder=[NBArgumentEncoder new];encoder.handle=nested;return (id<MTLArgumentEncoder>)encoder;
+ }
+ @end
++
++/* M37_PURE_START */
++struct M37DepthStencilFlags {
++    bool readsDepth;
++    bool writesDepth;
++    bool readsStencil;
++    bool writesStencil;
++};
++
++struct M37StencilFaceDesc {
++    bool present;
++    uint32_t compareFunc;     /* MTLCompareFunctionAlways == 7 */
++    uint32_t failOp;          /* Keep=0, Zero=1, Replace=2 */
++    uint32_t depthFailOp;
++    uint32_t passOp;
++    uint32_t readMask;
++    uint32_t writeMask;
++};
++
++static inline void
++m37EvalStencilFace(const M37StencilFaceDesc &f, bool &reads, bool &writes)
++{
++    if (!f.present) {
++        return;
++    }
++    const bool cmpReads = (f.compareFunc != 7u && f.readMask != 0u);
++    const bool anyMod = (f.failOp != 0u || f.depthFailOp != 0u || f.passOp != 0u);
++    const bool faceWrites = (f.writeMask != 0u && anyMod);
++    if (faceWrites) {
++        writes = true;
++    }
++    if (cmpReads) {
++        reads = true;
++    } else if (faceWrites) {
++        const bool opNeedsOld =
++            (f.failOp != 1u && f.failOp != 2u) ||
++            (f.depthFailOp != 1u && f.depthFailOp != 2u) ||
++            (f.passOp != 1u && f.passOp != 2u);
++        const bool partialMask = ((f.writeMask & 0xffu) != 0xffu);
++        if (opNeedsOld || partialMask) {
++            reads = true;
++        }
++    }
++}
++
++static inline M37DepthStencilFlags
++m37DepthStencilAccessFlags(uint32_t depthCompareFunc, bool depthWriteEnabled,
++    const M37StencilFaceDesc &front, const M37StencilFaceDesc &back)
++{
++    M37DepthStencilFlags out = {
++        depthCompareFunc != 7u,
++        depthWriteEnabled,
++        false,
++        false,
++    };
++    m37EvalStencilFace(front, out.readsStencil, out.writesStencil);
++    m37EvalStencilFace(back, out.readsStencil, out.writesStencil);
++    return out;
++}
++
++static inline bool
++m37ComputeTgMemRedundant(uint32_t idx, uint32_t len, uint32_t *cacheLen, uint32_t *validMask)
++{
++    if (idx >= 32u || cacheLen == nullptr || validMask == nullptr) {
++        return false;
++    }
++    const uint32_t bit = 1u << idx;
++    if (((*validMask) & bit) != 0u && cacheLen[idx] == len) {
++        return true;
++    }
++    cacheLen[idx] = len;
++    *validMask |= bit;
++    return false;
++}
++static inline void
++m37RemapOpenGLViewportDepth(double vp[6])
++{
++    if (!vp) {
++        return;
++    }
++    /* AppleMetalGLRenderer passes OpenGL [-1,1] viewport depth as znear=(n+f)/2, zfar=f.
++     * Paired with GLIR vertex z_metal = 0.5*z_gl + 0.5*w_gl, recover Metal [0,1] depth range
++     * [n, f] via n = 2*znear - zfar, preserving normal, sub-range, and reversed-Z ranges. */
++    double n = 2.0 * vp[4] - vp[5];
++    if (n < 0.0) n = 0.0;
++    if (n > 1.0) n = 1.0;
++    vp[4] = n;
++}
++/* M37_PURE_END */
++
+ @interface NBDepthStencil : NBObject
+ @property(nonatomic) NmbDepthStencil *handle;
+ @property(nonatomic,copy) NSString *dumpInfo;   // NATIVE_METAL_DUMP_CB: its depth test and write
++@property(nonatomic) BOOL readsDepth;
++@property(nonatomic) BOOL writesDepth;
++@property(nonatomic) BOOL readsStencil;
++@property(nonatomic) BOOL writesStencil;
+ @end
+ @implementation NBDepthStencil
+ - (void)dealloc {DetailSpan timing(13,(uintptr_t)_handle);nmb_depth_stencil_release(_handle);}
+@@ -5297,7 +5535,12 @@
+ }
+ @end
+ 
+-@interface NBComputeEncoder : NBEncoder
++@interface NBComputeEncoder : NBEncoder {
++ @package
++ NmbComputePipeline *_m37LastPipeline;
++ uint32_t _m37TgMemLen[32];
++ uint32_t _m37TgMemValidMask;
++}
+ @property(nonatomic) MTLDispatchType dispatch;
+ @property(nonatomic,strong) NBSampler *m35Slot0Sampler;
+ @property(nonatomic) BOOL m35NeedsNearestPixel;
+@@ -5330,10 +5573,12 @@
+  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
+  [self.commandBuffer own:state];
+  NBComputePipeline *pipe=(NBComputePipeline *)state;
++ NmbComputePipeline *pHandle=pipe.handle;
++ if(pHandle && pHandle==_m37LastPipeline && !diagOn())return;
++ _m37LastPipeline=pHandle;
+  const BOOL wantNearest=pipe.m35NeedsNearestPixel;
+  _m35NeedsNearestPixel=wantNearest;
+  __unsafe_unretained NBEncoder *enc=self;
+- NmbComputePipeline *pHandle=pipe.handle;
+  encodeLaterPinned(enc,[enc,pHandle]{
+   encCheck(enc,nmb_compute_set_pipeline(enc->_handle,pHandle),"setComputePipelineState");
+  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+@@ -5367,8 +5612,9 @@
+  for(NSUInteger k=0;k<r.length;k++)[self m35BindComputeSampler:s[k] lodMin:a[k] max:b[k] index:r.location+k];
+ }
+ - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
+- __unsafe_unretained NBEncoder *enc=self;
+  const uint32_t len=(uint32_t)n,idx=(uint32_t)i;
++ if(!diagOn() && m37ComputeTgMemRedundant(idx,len,_m37TgMemLen,&_m37TgMemValidMask))return;
++ __unsafe_unretained NBEncoder *enc=self;
+  encodeLaterPinned(enc,[enc,len,idx]{
+   encCheck(enc,nmb_compute_set_threadgroup_memory(enc->_handle,len,idx),"setThreadgroupMemoryLength");
+  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+@@ -5424,6 +5670,7 @@
+  // M36-2/M36-3: AppleMetalGLRenderer yInvert, viewportTransformEnabled & color attachment metadata
+  uint32_t _glTargetW,_glTargetH;
+  bool _glYInvert;
++ bool _glOpenGLMode;
+  bool _viewportTransformEnabled;
+  NmbTexture *_glColorTex[8];
+  uint64_t _glColorLevel[8],_glColorSlice[8],_glColorDepth[8],_glColorFormat[8];
+@@ -5539,6 +5786,7 @@
+  MetalTimeScope mtlScope;
+  std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+  if(__builtin_expect(_glYInvert && _glTargetH>0,0))m36FlipViewportY(values.data(),_glTargetH);
++ if(__builtin_expect(_glOpenGLMode && _viewportTransformEnabled,0))m37RemapOpenGLViewportDepth(values.data());
+  uint64_t bits[6];memcpy(bits,values.data(),sizeof bits);
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
+                                                  v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
+@@ -5559,6 +5807,7 @@
+   double *dst=values.data()+i*6;
+   dst[0]=v[i].originX;dst[1]=v[i].originY;dst[2]=v[i].width;dst[3]=v[i].height;dst[4]=v[i].znear;dst[5]=v[i].zfar;
+   if(__builtin_expect(_glYInvert && _glTargetH>0,0))m36FlipViewportY(dst,_glTargetH);
++  if(__builtin_expect(_glOpenGLMode && _viewportTransformEnabled,0))m37RemapOpenGLViewportDepth(dst);
+  }
+  if(!gEncodeThread || onEncodeQueue()){encCheck(self,nmb_render_set_viewports(_handle,values.data(),count),"setViewports");return;}
+  if(__builtin_expect(!diagOn(),1)) {
+@@ -5703,6 +5952,7 @@
+ - (void)setViewportTransformEnabled:(BOOL)enabled {
+  _viewportTransformEnabled=enabled?true:false;
+ }
++- (void)setPrimitiveRestartEnabled:(BOOL)enabled {(void)enabled;}
+ - (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane
+                          level:(NSUInteger)level yInvert:(BOOL)yInvert atIndex:(NSUInteger)index {
+  if(index>=kM36MaxColorAttachments)return;
+@@ -7553,16 +7803,23 @@
+    [encoder setViewport:(MTLViewport){0.0,0.0,(double)tw,(double)th,0.0,1.0}];
+    [encoder setFrontFacingWinding:MTLWindingClockwise];
+   }
++  static SEL kSelOpenGLMode=sel_registerName("openGLModeEnabled");
++  encoder->_glOpenGLMode=([d respondsToSelector:kSelOpenGLMode] &&
++                          ((BOOL (*)(id,SEL))objc_msgSend)(d,kSelOpenGLMode))?true:false;
+  }
+  return (id<MTLRenderCommandEncoder>)encoder;
+ }
+-// M36-2: AppleMetalGLRenderer calls sampledRenderCommandEncoderWithDescriptor:programInfoBuffer:capacity:
+-// to open every OpenGL render pass; delegate directly to renderCommandEncoderWithDescriptor:.
++// M36-2 + M37-4: AppleMetalGLRenderer calls sampledRenderCommandEncoderWithDescriptor:programInfoBuffer:capacity:
++// to open every OpenGL render pass; enable OpenGL depth-range viewport remap on the returned encoder.
+ - (id<MTLRenderCommandEncoder>)sampledRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d
+                                                        programInfoBuffer:(void *)buf
+                                                                 capacity:(NSUInteger)cap {
+  (void)buf;(void)cap;
+- return [self renderCommandEncoderWithDescriptor:d];
++ id<MTLRenderCommandEncoder> enc=[self renderCommandEncoderWithDescriptor:d];
++ if(enc && [(id)enc isKindOfClass:[NBRenderEncoder class]]) {
++  ((NBRenderEncoder *)enc)->_glOpenGLMode=true;
++ }
++ return enc;
+ }
+ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode {(void)mode;}
+ - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+@@ -10729,6 +10986,18 @@
+  NmbDepthStencil *handle=nmb_depth_stencil_new(gDevice,&s);
+  if(!handle){NBLOG(@"native-metal: depth/stencil state refused: %@",lastError());return nil;}
+  NBDepthStencil *state=[NBDepthStencil new];state.handle=handle;
++ auto mkFace=[](MTLStencilDescriptor *st)->M37StencilFaceDesc {
++  if(!st)return {false,7u,0u,0u,0u,0u,0u};
++  return {true,(uint32_t)st.stencilCompareFunction,(uint32_t)st.stencilFailureOperation,
++          (uint32_t)st.depthFailureOperation,(uint32_t)st.depthStencilPassOperation,
++          (uint32_t)st.readMask,(uint32_t)st.writeMask};
++ };
++ const M37DepthStencilFlags dsFlags=m37DepthStencilAccessFlags((uint32_t)d.depthCompareFunction,
++     d.depthWriteEnabled?true:false,mkFace(d.frontFaceStencil),mkFace(d.backFaceStencil));
++ state.readsDepth=dsFlags.readsDepth?YES:NO;
++ state.writesDepth=dsFlags.writesDepth?YES:NO;
++ state.readsStencil=dsFlags.readsStencil?YES:NO;
++ state.writesStencil=dsFlags.writesStencil?YES:NO;
+  if(dumpRange().first)state.dumpInfo=[NSString stringWithFormat:@"compare %lu write %d%@",(unsigned long)d.depthCompareFunction,d.depthWriteEnabled,
+                                       d.frontFaceStencil.stencilCompareFunction!=MTLCompareFunctionAlways || d.frontFaceStencil.depthStencilPassOperation?@" stencil":@""];
+  return (id<MTLDepthStencilState>)state;

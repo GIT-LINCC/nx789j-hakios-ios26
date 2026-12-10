@@ -162,6 +162,7 @@ HOST_SUITES=(
   scripts/kernel/test_hakios_fairplay_core_host.py
   scripts/kernel/test_sysopt_w46_host.py
   scripts/kernel/test_sysopt_w47_host.py
+  scripts/kernel/test_sysopt_w48_host.py
 )
 
 copy_missing_tree() {

@@ -3629,6 +3629,43 @@ dada_ddr_step_down_ib_w47(int eff_mode, bool panel_dark, uint32_t dark_ticks,
 }
 /* ---- End pure v58-w47 thermal-guarded 1T 4.32 GHz Prime turbo & stock-aligned DDR/LLCC peak IB ---- */
 
+/* ---- Pure v58-w48 Ring-1 GPU compute-burst instant floor & fast saturation ramp (host-testable, FP_ARITH=0) ---- */
+static inline uint32_t
+dada_gpu_next_level_w48(int eff_mode, bool panel_dark, uint32_t touch_stage,
+    bool gpu_burst_active, uint32_t gpu, uint32_t gpu_busy, uint32_t gpu_ema,
+    uint32_t gpu_low, uint32_t gpu_cap, uint32_t eff_boost_lvl, uint32_t mid_idx,
+    uint32_t gpu_speeds, uint32_t *gpu_down)
+{
+	uint32_t want = dada_gpu_next_level_v28(eff_mode, panel_dark, touch_stage, gpu,
+	    gpu_busy, gpu_ema, gpu_low, gpu_cap, eff_boost_lvl, mid_idx, gpu_speeds, gpu_down);
+
+	if (panel_dark || eff_mode <= 0) {
+		return want;
+	}
+	uint32_t eff_mid = mid_idx;
+	if (eff_mid < gpu_low) {
+		eff_mid = gpu_low;
+	}
+	if (eff_mid > gpu_cap) {
+		eff_mid = gpu_cap;
+	}
+	/* Ring-1 heavy compute/3D burst (NEVER Ring-0 UI/reading/video): jump immediately to mid_idx (734 MHz). */
+	if (gpu_burst_active && want < eff_mid) {
+		want = eff_mid;
+		*gpu_down = 0u;
+	}
+	/* Genuine heavy GPU saturation (>=85% busy & >=65% EMA): climb +4 OPP/tick straight to cap (1100 MHz). */
+	if (gpu_busy >= 850u && gpu_ema >= 650u && want < gpu_cap) {
+		uint32_t fast = (gpu + 4u < gpu_cap) ? (gpu + 4u) : gpu_cap;
+		if (fast > want) {
+			want = fast;
+		}
+		*gpu_down = 0u;
+	}
+	return MIN(want, gpu_cap);
+}
+/* ---- End pure v58-w48 Ring-1 GPU compute-burst instant floor & fast saturation ramp ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -4350,10 +4387,11 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		{
 			uint32_t eff_gpu_boost = dada_gpu_touch_boost_idx_v28(eff_mode, g_cpu_profile, gpu_boost, touch_stage);
 			uint32_t eff_gpu_mid = (eff_mode >= 2) ? 8u : 9u;
+			bool gburst_active = (!panel_dark && gburst_since_ns < DADA_GPU_BURST_CPU_WIN_NS_W23E);
 			uint32_t want = (eff_mode <= 0)
 			    ? dada_gpu_next_level(panel_dark, boosted, gpu, gpu_busy,
 			          gpu_low, eff_gpu_cap, gpu_boost, gpu_speeds, &gpu_down)
-			    : dada_gpu_next_level_v28(eff_mode, panel_dark, touch_stage, gpu, gpu_busy, gpu_ema,
+			    : dada_gpu_next_level_w48(eff_mode, panel_dark, touch_stage, gburst_active, gpu, gpu_busy, gpu_ema,
 			          gpu_low, eff_gpu_cap, eff_gpu_boost, eff_gpu_mid, gpu_speeds, &gpu_down);
 			if (short_sample && (touch_woken || gpu_burst_woken)) {
 				want = dada_short_sample_floor_lvl_w32(want, gpu, eff_gpu_cap);
