@@ -1861,7 +1861,8 @@ total_ld = len(list(ld_dir.glob("*.plist")))
 print(f"  akd sanitized on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{rep['mach_services_kept']}} MachServices, 0 collisions, RunAtLoad={{rep['run_at_load']}})")
 PYAK
 
-# 3a-1b4b. Restore & sanitize stock 23G90 Tier-1 non-SEP iCloud LaunchDaemons (cloudd, bird, cloudphotod)
+# 3a-1b4b. Restore & sanitize stock 23G90 Tier-1 non-SEP iCloud LaunchDaemons
+# (cloudd, bird, cloudphotod, SecureBackupDaemon/sbd, ckdiscretionaryd)
 PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$RO_BB_RE" "$RO_BASE/repo/userland/apfs-work/apfs-tool" "$SYNC/scripts/pack" <<'PYICLOUD'
 import os, plistlib, subprocess, sys
 from pathlib import Path
@@ -1877,7 +1878,13 @@ la_dir = stage / "LaunchAngels"
 dmg = ro_bb_re / "dmg/rootfs_out/094-95416-090.dmg"
 env = dict(os.environ, APFS_TOOL_VOLUME="0")
 
-for fname in ("com.apple.cloudd.plist", "com.apple.bird.plist", "com.apple.cloudphotod.plist"):
+for fname in (
+    "com.apple.cloudd.plist",
+    "com.apple.bird.plist",
+    "com.apple.cloudphotod.plist",
+    "com.apple.SecureBackupDaemon.plist",
+    "com.apple.ckdiscretionaryd.plist",
+):
     cached = ro_bb_re / "extracted" / fname
     if cached.is_file():
         raw = cached.read_bytes()
@@ -2049,28 +2056,31 @@ store_entry_w22 = store_entry_w21 + " amsondevicestoraged adprivacyd promotedcon
 store_entry_w31 = store_entry_w22 + " installd installcoordinationd"
 store_entry_w32 = store_entry_w31 + " cdpd"
 store_entry_w33 = store_entry_w32 + " cloudd bird cloudphotod dataaccessd calaccessd"
+store_entry_w34 = store_entry_w33 + " com.apple.sbd ProtectedCloudKeySyncing"
 bio_entry = (
     "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences "
     "appstored amsaccountsd amsengagementd storekitd itunesstored"
 )
 ne_entry = "/redwood/lib/libredwood26_ne.dylib nehelper"
-if store_entry_w33 not in ic_txt:
-    if store_entry_w32 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w32, store_entry_w33, 1)
+if store_entry_w34 not in ic_txt:
+    if store_entry_w33 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w33, store_entry_w34, 1)
+    elif store_entry_w32 in ic_txt:
+        ic_txt = ic_txt.replace(store_entry_w32, store_entry_w34, 1)
     elif store_entry_w31 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w31, store_entry_w33, 1)
+        ic_txt = ic_txt.replace(store_entry_w31, store_entry_w34, 1)
     elif store_entry_w22 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w22, store_entry_w33, 1)
+        ic_txt = ic_txt.replace(store_entry_w22, store_entry_w34, 1)
     elif store_entry_w21 in ic_txt:
-        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w33, 1)
+        ic_txt = ic_txt.replace(store_entry_w21, store_entry_w34, 1)
     elif store_entry in ic_txt:
-        ic_txt = ic_txt.replace(store_entry, store_entry_w33, 1)
+        ic_txt = ic_txt.replace(store_entry, store_entry_w34, 1)
     elif old_store_entry_v2 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w33, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry_w34, 1)
     elif old_store_entry_v1 in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w33, 1)
+        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry_w34, 1)
     else:
-        ic_txt = ic_txt + " ; " + store_entry_w33
+        ic_txt = ic_txt + " ; " + store_entry_w34
 if bio_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + bio_entry
 if ne_entry not in ic_txt:
@@ -2085,6 +2095,7 @@ assert store_entry_w22 in ic_txt
 assert store_entry_w31 in ic_txt
 assert store_entry_w32 in ic_txt
 assert store_entry_w33 in ic_txt
+assert store_entry_w34 in ic_txt
 assert bio_entry in ic_txt
 assert ne_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1

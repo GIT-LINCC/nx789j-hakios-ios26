@@ -552,6 +552,19 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 48,
         "InactiveHardMemoryLimit": 32,
     },
+    # Stage 2C: protect PCS MasterKey (sbd, stock 10/10), ProtectedCloudKeySyncing (stock 12), & ckdiscretionaryd
+    "com.apple.SecureBackupDaemon": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.protectedcloudstorage.protectedcloudkeysyncing": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.ckdiscretionaryd": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
 }
 
 JETSAM_EXTENSION_UPDATES: dict[str, dict[str, Any]] = {
@@ -1113,8 +1126,26 @@ def patch_disable_cloudkit_storm_plist(raw_bytes: bytes) -> tuple[bytes, dict[st
     }
 
 
+ICLOUD_TIER1_DAEMON_FILES = (
+    "com.apple.cloudd.plist",
+    "com.apple.bird.plist",
+    "com.apple.cloudphotod.plist",
+    "com.apple.SecureBackupDaemon.plist",
+    "com.apple.ckdiscretionaryd.plist",
+)
+
+ICLOUD_TIER1_DAEMON_LABELS = frozenset({
+    "com.apple.cloudd",
+    "com.apple.bird",
+    "com.apple.cloudphotod",
+    "com.apple.SecureBackupDaemon",
+    "com.apple.ckdiscretionaryd",
+})
+
+
 def patch_icloud_tier1_daemon_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
-    """Sanitize a stock 23G90 Tier-1 non-SEP iCloud LaunchDaemon (cloudd / bird / cloudphotod)
+    """Sanitize a stock 23G90 Tier-1 non-SEP iCloud LaunchDaemon
+    (cloudd / bird / cloudphotod / SecureBackupDaemon / ckdiscretionaryd)
     for strict on-demand execution without background wake storms.
 
     - Forces Disabled=False, RunAtLoad=False, EnablePressuredExit=True, ThrottleInterval=60.
@@ -1125,8 +1156,7 @@ def patch_icloud_tier1_daemon_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, 
     if not isinstance(orig, dict) or not orig.get("Label"):
         raise ValueError("input plist missing Label")
     label = str(orig["Label"])
-    allowed = {"com.apple.cloudd", "com.apple.bird", "com.apple.cloudphotod"}
-    if label not in allowed:
+    if label not in ICLOUD_TIER1_DAEMON_LABELS:
         raise ValueError(f"unsupported Tier-1 iCloud daemon label: {label}")
 
     patched = copy.deepcopy(orig)
@@ -2110,11 +2140,24 @@ def apply_to_launch_daemons_dir(
     else:
         result["corespotlightservice"] = {"skipped": "file_not_found"}
 
+    cloudd_plist_path = ld_dir / "com.apple.cloudd.plist"
+    cloudd_active = False
+    if cloudd_plist_path.is_file():
+        try:
+            cd_doc0 = plistlib.loads(cloudd_plist_path.read_bytes())
+            cloudd_active = isinstance(cd_doc0, dict) and cd_doc0.get("Disabled") is not True
+        except Exception:
+            cloudd_active = False
+
     disable_set = set(CLOUDKIT_STORM_DISABLE_FILES) if cloudkit_storm_mode == "disable" else set()
+    if cloudd_active:
+        disable_set.discard("com.apple.ckdiscretionaryd.plist")
 
     cloudkit_disabled: dict[str, Any] = {}
     if cloudkit_storm_mode == "disable":
         for fname in CLOUDKIT_STORM_DISABLE_FILES:
+            if fname not in disable_set:
+                continue
             p = ld_dir / fname
             if p.is_file():
                 new_b, rep = patch_disable_cloudkit_storm_plist(p.read_bytes())
@@ -2123,6 +2166,21 @@ def apply_to_launch_daemons_dir(
                     os.chmod(p, 0o644)
                 cloudkit_disabled[fname] = rep
     result["cloudkit_storm_disabled"] = cloudkit_disabled
+
+    # Stage 2C: when cloudd is active, keep ckdiscretionaryd sanitized on-demand for CloudKit/Photos uploads
+    ckdisc_path = ld_dir / "com.apple.ckdiscretionaryd.plist"
+    if cloudd_active and ckdisc_path.is_file():
+        try:
+            ck_raw = ckdisc_path.read_bytes()
+            ck_doc = plistlib.loads(ck_raw)
+            if isinstance(ck_doc, dict) and isinstance(ck_doc.get("MachServices"), dict) and ck_doc["MachServices"]:
+                new_ck, ck_rep = patch_icloud_tier1_daemon_plist(ck_raw)
+                if not dry_run:
+                    ckdisc_path.write_bytes(new_ck)
+                    os.chmod(ckdisc_path, 0o644)
+                result["ckdiscretionaryd_active"] = ck_rep
+        except Exception:
+            pass
 
     icloud_risk_isolated: dict[str, Any] = {}
     for fname in ICLOUD_RISK_ISOLATE_FILES:
@@ -2144,14 +2202,16 @@ def apply_to_launch_daemons_dir(
             except Exception:
                 sk_agent_disabled = False
         unsink_active: set[str] = set()
-        cloudd_plist_path = ld_dir / "com.apple.cloudd.plist"
-        if cloudd_plist_path.is_file():
+        for tier1_fname in ICLOUD_TIER1_DAEMON_FILES:
+            tier1_p = ld_dir / tier1_fname
+            if not tier1_p.is_file():
+                continue
             try:
-                cd_doc = plistlib.loads(cloudd_plist_path.read_bytes())
-                if isinstance(cd_doc, dict) and cd_doc.get("Disabled") is not True:
-                    cd_ms = cd_doc.get("MachServices")
-                    if isinstance(cd_ms, dict):
-                        unsink_active.update(cd_ms.keys())
+                t1_doc = plistlib.loads(tier1_p.read_bytes())
+                if isinstance(t1_doc, dict) and t1_doc.get("Disabled") is not True:
+                    t1_ms = t1_doc.get("MachServices")
+                    if isinstance(t1_ms, dict):
+                        unsink_active.update(t1_ms.keys())
             except Exception:
                 pass
         new_sink, sink_rep = patch_xpc_sink_plist(

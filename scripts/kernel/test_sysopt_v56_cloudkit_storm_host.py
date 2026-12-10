@@ -519,6 +519,60 @@ def test_real_stage2_468_plists() -> None:
             f"sacred_core={len(SACRED_CORE_PLISTS)}/{len(SACRED_CORE_PLISTS)} intact, 0 collisions, 0 risks, 100% idempotent)"
         )
 
+    # Stage 2C synthetic E2E: active cloudd + SecureBackupDaemon + ckdiscretionaryd auto-unsink & keep ckdiscretionaryd on-demand
+    with tempfile.TemporaryDirectory(prefix="v56-stage2c-sbd-") as td_s:
+        ld2 = Path(td_s) / "LaunchDaemons"
+        ld2.mkdir()
+        (ld2 / "com.apple.cloudd.plist").write_bytes(plistlib.dumps({
+            "Label": "com.apple.cloudd",
+            "Disabled": False,
+            "RunAtLoad": False,
+            "EnablePressuredExit": True,
+            "MachServices": {"com.apple.cloudd": True, "com.apple.cloudasset.cloudd": True},
+        }))
+        (ld2 / "com.apple.SecureBackupDaemon.plist").write_bytes(plistlib.dumps({
+            "Label": "com.apple.SecureBackupDaemon",
+            "Disabled": False,
+            "RunAtLoad": False,
+            "EnablePressuredExit": True,
+            "MachServices": {
+                "com.apple.SecureBackupDaemon": True,
+                "com.apple.SecureBackupDaemon.concurrent": True,
+            },
+        }))
+        (ld2 / "com.apple.ckdiscretionaryd.plist").write_bytes(plistlib.dumps({
+            "Label": "com.apple.ckdiscretionaryd",
+            "EnablePressuredExit": True,
+            "MachServices": {"com.apple.ckdiscretionaryd": True},
+        }))
+        (ld2 / "com.apple.homed.plist").write_bytes(plistlib.dumps({
+            "Label": "com.apple.homed",
+            "MachServices": {"com.apple.homed.xpc": True},
+        }))
+        sink_src = plistlib.loads(SINK_PLIST.read_bytes())
+        sink_src["MachServices"]["com.apple.SecureBackupDaemon.concurrent"] = True
+        sink_imm = list(sink_src.get("ImmediateRejectServices") or [])
+        if "com.apple.SecureBackupDaemon.concurrent" not in sink_imm:
+            sink_imm.append("com.apple.SecureBackupDaemon.concurrent")
+        sink_src["ImmediateRejectServices"] = sink_imm
+        (ld2 / "com.redwood.xpc-sink.plist").write_bytes(plistlib.dumps(sink_src, fmt=plistlib.FMT_XML))
+
+        r_s2c = srp.apply_to_launch_daemons_dir(ld2, bt_mode="on-demand", dry_run=False)
+        assert r_s2c["audit"]["mach_collisions"] == {}, r_s2c["audit"]["mach_collisions"]
+        assert r_s2c["audit"]["respawn_risks"] == [], r_s2c["audit"]["respawn_risks"]
+        assert "com.apple.homed.plist" in r_s2c["cloudkit_storm_disabled"]
+        assert "com.apple.ckdiscretionaryd.plist" not in r_s2c["cloudkit_storm_disabled"]
+        ck_out = plistlib.loads((ld2 / "com.apple.ckdiscretionaryd.plist").read_bytes())
+        assert ck_out.get("Disabled") is False and "com.apple.ckdiscretionaryd" in (ck_out.get("MachServices") or {})
+        sink_out = plistlib.loads((ld2 / "com.redwood.xpc-sink.plist").read_bytes())
+        assert "com.apple.cloudd" not in (sink_out.get("MachServices") or {})
+        assert "com.apple.SecureBackupDaemon.concurrent" not in (sink_out.get("MachServices") or {})
+        assert "com.apple.SecureBackupDaemon.concurrent" not in set(sink_out.get("ImmediateRejectServices") or [])
+        snap_s2c = {p.name: p.read_bytes() for p in sorted(ld2.glob("*.plist"))}
+        srp.apply_to_launch_daemons_dir(ld2, bt_mode="on-demand", dry_run=False)
+        assert {p.name: p.read_bytes() for p in sorted(ld2.glob("*.plist"))} == snap_s2c
+        print("  [4b/5] Stage 2C active cloudd + sbd auto-unsink + ckdiscretionaryd on-demand & idempotency PASS")
+
 
 def test_pandora_sink_adaptive_hold_asan() -> None:
     compilers: list[tuple[str, str]] = []

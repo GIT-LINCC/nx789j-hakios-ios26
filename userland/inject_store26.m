@@ -2557,8 +2557,8 @@ rw_proc_is_cdpd_only(const char *proc)
 }
 
 /*
- * Stage 2B Tier-1 non-ADP iCloud daemons requiring ONLY akpu->cku keychain compat
- * (zero AppStore/Mescal/FairPlay/Anisette/VFX/rehook overhead).
+ * Stage 2B/2C Tier-1 non-ADP iCloud & PCS MasterKey daemons requiring ONLY
+ * akpu->cku keychain compat (zero AppStore/Mescal/FairPlay/Anisette/VFX/rehook overhead).
  */
 static inline __attribute__((unused)) bool
 rw_proc_is_icloud_kc_only(const char *proc)
@@ -2571,7 +2571,9 @@ rw_proc_is_icloud_kc_only(const char *proc)
 	       strcmp(proc, "cloudphotod") == 0 ||
 	       strcmp(proc, "photolibraryd") == 0 ||
 	       strcmp(proc, "dataaccessd") == 0 ||
-	       strcmp(proc, "calaccessd") == 0;
+	       strcmp(proc, "calaccessd") == 0 ||
+	       strcmp(proc, "com.apple.sbd") == 0 ||
+	       strcmp(proc, "ProtectedCloudKeySyncing") == 0;
 }
 
 static inline __attribute__((unused)) bool

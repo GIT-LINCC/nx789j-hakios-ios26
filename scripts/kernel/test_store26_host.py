@@ -210,9 +210,10 @@ def gate1_static_and_lf() -> None:
     assert "CDPDStateMachine" in mtxt and "shouldAllowCDPEnrollment" in mtxt
     assert 'rw_hook_method("CDPDClientHandler",\n\t\t    "clearFollowUpWithContext:completion:"' not in mtxt
     assert '"clearFollowUpWithContext:completion:"' not in mtxt
-    # Stage 2B Tier-1 non-ADP iCloud daemons akpu->cku keychain-only early-return
+    # Stage 2B/2C Tier-1 non-ADP iCloud & PCS MasterKey daemons akpu->cku keychain-only early-return
     assert "rw_proc_is_icloud_kc_only" in mtxt and "g_is_icloud_kc_only" in mtxt
     assert "icloud_kc_only=1 kc=1" in mtxt
+    assert '"com.apple.sbd"' in mtxt and '"ProtectedCloudKeySyncing"' in mtxt
     settings_py = REPO / "scripts/userland/build_settings_fix_t113.py"
     assert settings_py.is_file() and b"\r\n" not in settings_py.read_bytes()
     st113 = settings_py.read_text(encoding="utf-8")
@@ -1503,6 +1504,9 @@ int main(void) {
     assert(rw_proc_is_icloud_kc_only("photolibraryd") == true);
     assert(rw_proc_is_icloud_kc_only("dataaccessd") == true);
     assert(rw_proc_is_icloud_kc_only("calaccessd") == true);
+    assert(rw_proc_is_icloud_kc_only("com.apple.sbd") == true);
+    assert(rw_proc_is_icloud_kc_only("ProtectedCloudKeySyncing") == true);
+    assert(rw_proc_is_icloud_kc_only("sbd") == false);
     assert(rw_proc_is_icloud_kc_only("akd") == false);
     assert(rw_proc_is_icloud_kc_only("cdpd") == false);
     assert(rw_proc_is_icloud_kc_only("passd") == false);
@@ -3336,8 +3340,38 @@ def gate3_pack_ast_check() -> None:
     assert "com.apple.mediaplaybackd" in srp.JETSAM_DAEMON_UPDATES
     assert "com.apple.cloudd" in srp.JETSAM_DAEMON_UPDATES
     assert "com.apple.bird" in srp.JETSAM_DAEMON_UPDATES
+    assert "com.apple.SecureBackupDaemon" in srp.JETSAM_DAEMON_UPDATES
+    assert "com.apple.protectedcloudstorage.protectedcloudkeysyncing" in srp.JETSAM_DAEMON_UPDATES
+    assert "com.apple.ckdiscretionaryd" in srp.JETSAM_DAEMON_UPDATES
     assert "com.redwood.anisetted" in srp.JETSAM_DAEMON_UPDATES
     assert "com.redwood.clashmgr" in srp.JETSAM_DAEMON_UPDATES
+    sbd_raw = plistlib.dumps({
+        "Label": "com.apple.SecureBackupDaemon",
+        "EnablePressuredExit": True,
+        "EnableTransactions": True,
+        "POSIXSpawnType": "Adaptive",
+        "ProgramArguments": ["/System/Library/PrivateFrameworks/CloudServices.framework/Helpers/com.apple.sbd"],
+        "LaunchEvents": {"com.apple.notifyd.matching": {"com.apple.security.itembackup": {"Notification": "com.apple.security.itembackup"}}},
+        "MachServices": {
+            "com.apple.SecureBackupDaemon": True,
+            "com.apple.SecureBackupDaemon.concurrent": True,
+        },
+    })
+    sbd_b, sbd_rep = srp.patch_icloud_tier1_daemon_plist(sbd_raw)
+    sbd_d = plistlib.loads(sbd_b)
+    assert sbd_d["Disabled"] is False and sbd_d["RunAtLoad"] is False and sbd_d["ThrottleInterval"] == 60
+    assert "LaunchEvents" not in sbd_d
+    assert sorted(sbd_rep["kept_services"]) == ["com.apple.SecureBackupDaemon", "com.apple.SecureBackupDaemon.concurrent"]
+    ckd_raw = plistlib.dumps({
+        "Label": "com.apple.ckdiscretionaryd",
+        "EnablePressuredExit": True,
+        "ProgramArguments": ["/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/ckdiscretionaryd"],
+        "MachServices": {"com.apple.ckdiscretionaryd": True},
+        "UserName": "mobile",
+    })
+    ckd_b, ckd_rep = srp.patch_icloud_tier1_daemon_plist(ckd_raw)
+    ckd_d = plistlib.loads(ckd_b)
+    assert ckd_d["Disabled"] is False and ckd_d["RunAtLoad"] is False and ckd_rep["kept_services"] == ["com.apple.ckdiscretionaryd"]
     # Verify inject.conf store_entry upgrade keeps single store dylib, includes Preferences + passd, and stays < 4000 B
     old_store_v1 = (
         "/redwood/lib/libredwood26_store.dylib Weather WeatherWidget weatherd "
