@@ -214,6 +214,22 @@ def gate1_static_and_lf() -> None:
     assert "rw_proc_is_icloud_kc_only" in mtxt and "g_is_icloud_kc_only" in mtxt
     assert "icloud_kc_only=1 kc=1" in mtxt
     assert '"com.apple.sbd"' in mtxt and '"ProtectedCloudKeySyncing"' in mtxt
+    # Stage 2D cloudd-only dual-persona normalization & C2 HTTP/3 opt-out for icloud-content.com
+    assert "rw_proc_is_cloudd_only" in mtxt and "g_is_cloudd" in mtxt
+    assert "rw_cloudd_is_legacy_synth_persona" in mtxt and "rw_cloudd_normalize_persona_str" in mtxt
+    assert "rw_cloudd_host_should_disable_http3" in mtxt and "rw_cloudd_c2_cfg_name_should_disable_http3" in mtxt
+    assert "RW_LEGACY_SYNTH_PERSONA_UUID" in mtxt and "11111111-1111-4111-8111-000000000501" in mtxt
+    assert "RW_REAL_PERSONAL_PERSONA_FALLBACK" in mtxt and "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5" in mtxt
+    assert "install_cloudd_compat_hooks" in mtxt and "cloudd_compat=%d" in mtxt
+    assert '"CKPersona"' in mtxt and '"personaWithIdentifier:error:"' in mtxt and '"initWithIdentifier:type:"' in mtxt
+    assert "hook_ckp_init_id_type(__attribute__((ns_consumed)) id self" in mtxt
+    assert '"UMUserPersonaAttributes"' in mtxt and '"personaAttributesForPersonaUniqueString:withError:"' in mtxt
+    assert '"CKDAccountStore"' in mtxt and '"primaryAccountWithPersonaIdentifier:"' in mtxt
+    assert '"C2RequestOptions"' in mtxt and '"sessionConfigurationWithName:"' in mtxt
+    assert '"copyAndDecorateRequest:"' in mtxt and '"decorateTask:"' in mtxt
+    assert 'sel_registerName("set_allowsHTTP3:")' in mtxt
+    assert 'sel_registerName("set_allowsQUIC:")' in mtxt
+    assert 'sel_registerName("set_assumesHTTP3Capable:")' in mtxt
     settings_py = REPO / "scripts/userland/build_settings_fix_t113.py"
     assert settings_py.is_file() and b"\r\n" not in settings_py.read_bytes()
     st113 = settings_py.read_text(encoding="utf-8")
@@ -1518,6 +1534,91 @@ int main(void) {
     assert(rw_proc_is_icloud_kc_only("itunescloudd") == false);
     assert(rw_proc_is_icloud_kc_only("") == false);
     assert(rw_proc_is_icloud_kc_only(NULL) == false);
+
+    /* Stage 2D: cloudd-only dual-persona normalization & C2 HTTP/3 opt-out */
+    assert(rw_proc_is_cloudd_only("cloudd") == true);
+    assert(rw_proc_is_cloudd_only("bird") == false);
+    assert(rw_proc_is_cloudd_only("cloudphotod") == false);
+    assert(rw_proc_is_cloudd_only("containermanagerd") == false);
+    assert(rw_proc_is_cloudd_only("SpringBoard") == false);
+    assert(rw_proc_is_cloudd_only("") == false);
+    assert(rw_proc_is_cloudd_only(NULL) == false);
+
+    assert(rw_cloudd_is_legacy_synth_persona("11111111-1111-4111-8111-000000000501") == true);
+    assert(rw_cloudd_is_legacy_synth_persona("11111111-1111-4111-8111-000000000501") == true);
+    assert(rw_cloudd_is_legacy_synth_persona("FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5") == false);
+    assert(rw_cloudd_is_legacy_synth_persona("11111111-1111-4111-8111-000000000502") == false);
+    assert(rw_cloudd_is_legacy_synth_persona("11111111-1111-4111-8111-000000000501 ") == false);
+    assert(rw_cloudd_is_legacy_synth_persona("") == false);
+    assert(rw_cloudd_is_legacy_synth_persona(NULL) == false);
+
+    char pnorm[64];
+    assert(rw_cloudd_normalize_persona_str(
+        "11111111-1111-4111-8111-000000000501",
+        "AAAAAAAA-BBBB-CCCC-DDDD-0000000001F5",
+        pnorm, sizeof(pnorm)) == true);
+    assert(strcmp(pnorm, "AAAAAAAA-BBBB-CCCC-DDDD-0000000001F5") == 0);
+    /* Fallback to FEEDEEEE when dynamic real_personal is NULL, empty, or legacy itself */
+    assert(rw_cloudd_normalize_persona_str(
+        "11111111-1111-4111-8111-000000000501", NULL, pnorm, sizeof(pnorm)) == true);
+    assert(strcmp(pnorm, "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5") == 0);
+    assert(rw_cloudd_normalize_persona_str(
+        "11111111-1111-4111-8111-000000000501", "", pnorm, sizeof(pnorm)) == true);
+    assert(strcmp(pnorm, "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5") == 0);
+    assert(rw_cloudd_normalize_persona_str(
+        "11111111-1111-4111-8111-000000000501",
+        "11111111-1111-4111-8111-000000000501", pnorm, sizeof(pnorm)) == true);
+    assert(strcmp(pnorm, "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5") == 0);
+    /* Non-legacy / enterprise / real persona must pass through untouched */
+    assert(rw_cloudd_normalize_persona_str(
+        "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5", NULL, pnorm, sizeof(pnorm)) == false);
+    assert(rw_cloudd_normalize_persona_str(
+        "99999999-AAAA-4BBB-8CCC-DDDDDDDDDDDD", NULL, pnorm, sizeof(pnorm)) == false);
+    assert(rw_cloudd_normalize_persona_str(NULL, NULL, pnorm, sizeof(pnorm)) == false);
+    /* Small cap safety */
+    char small_pnorm[10];
+    assert(rw_cloudd_normalize_persona_str(
+        "11111111-1111-4111-8111-000000000501", NULL, small_pnorm, sizeof(small_pnorm)) == false);
+    assert(small_pnorm[0] == '\0');
+
+    /* Host matcher for icloud-content.com (MMCS HTTP/3 opt-out) */
+    assert(rw_cloudd_host_should_disable_http3("icloud-content.com") == true);
+    assert(rw_cloudd_host_should_disable_http3("edge-279.hkhkg2.icloud-content.com") == true);
+    assert(rw_cloudd_host_should_disable_http3("EDGE-279.HKHKG2.ICLOUD-CONTENT.COM.") == true);
+    assert(rw_cloudd_host_should_disable_http3("cvws.icloud-content.com") == true);
+    assert(rw_cloudd_host_should_disable_http3("evil-icloud-content.com") == false);
+    assert(rw_cloudd_host_should_disable_http3("icloud-content.com.evil.com") == false);
+    assert(rw_cloudd_host_should_disable_http3(".icloud-content.com") == false);
+    assert(rw_cloudd_host_should_disable_http3("a..icloud-content.com") == false);
+    assert(rw_cloudd_host_should_disable_http3("edge.icloud-content.com:443") == false);
+    assert(rw_cloudd_host_should_disable_http3("p123-ckdatabasews.icloud.com") == false);
+    assert(rw_cloudd_host_should_disable_http3("gateway.icloud.com") == false);
+    assert(rw_cloudd_host_should_disable_http3("") == false);
+    assert(rw_cloudd_host_should_disable_http3(NULL) == false);
+
+    /* C2RequestOptions sessionConfigurationName parser */
+    assert(rw_cloudd_c2_cfg_name_should_disable_http3(
+        "route=edge-279.hkhkg2.icloud-content.com:outOfProcess=T:powerNap=F:app=com.apple.mobileslideshow:disc=T:duet=withBudgeting:retry=F:pool=com.apple.cloudkit.BackgroundConnectionPool") == true);
+    assert(rw_cloudd_c2_cfg_name_should_disable_http3(
+        "outOfProcess=T:route=cvws.icloud-content.com") == true);
+    assert(rw_cloudd_c2_cfg_name_should_disable_http3(
+        "route=p123-ckdatabasews.icloud.com:outOfProcess=T:app=com.apple.mobileslideshow") == false);
+    /* Must NOT match icloud-content.com inside non-route fields */
+    assert(rw_cloudd_c2_cfg_name_should_disable_http3(
+        "route=gateway.icloud.com:app=com.evil.icloud-content.com") == false);
+    assert(rw_cloudd_c2_cfg_name_should_disable_http3(
+        "route=evil-icloud-content.com:outOfProcess=T") == false);
+    assert(rw_cloudd_c2_cfg_name_should_disable_http3("route=") == false);
+    assert(rw_cloudd_c2_cfg_name_should_disable_http3("") == false);
+    assert(rw_cloudd_c2_cfg_name_should_disable_http3(NULL) == false);
+
+    assert(rw_cloudd_image_wants_rehook("CloudKit") == true);
+    assert(rw_cloudd_image_wants_rehook("CloudKitDaemon") == true);
+    assert(rw_cloudd_image_wants_rehook("C2") == true);
+    assert(rw_cloudd_image_wants_rehook("UserManagement") == true);
+    assert(rw_cloudd_image_wants_rehook("CFNetwork") == false);
+    assert(rw_cloudd_image_wants_rehook("") == false);
+    assert(rw_cloudd_image_wants_rehook(NULL) == false);
 
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;
