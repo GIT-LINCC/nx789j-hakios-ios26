@@ -60,6 +60,8 @@ EXPECTED_METAL_GPU9_SHA = "50cd7b062dc04c9cae18789b96c8a883c1ddf2865c84fb1bd96d4
 EXPECTED_METAL_GPU10_SHA = "c4263015dafb796db400aa7d45a4ceba90d027de7f363931f855b5de2d54df96"
 EXPECTED_TURNIP_GPU14_SHA = "ca946f47d85db7c7828953544e879559a3b4e1e750b61f6d4754fb354b9b8a8a"
 EXPECTED_METAL_GPU18_SHA = "716572e6c49c9522efe5eaecb2b94371399359f281253e87102a8f1ceb4c2853"
+EXPECTED_TURNIP_GPU23_SHA = "3fd18bd711eff8f9f8fa2df029e4062996b72d034f1d9b16c490ddc3059777e6"
+EXPECTED_METAL_GPU35_SHA = "b36c926ba594c745df430d9ed663fa343aab19ef844582f394af4ca65e7af8c6"
 EXPECTED_NFCD_BRIDGE_V17_SHA = "417534fe04060a3ab6d406c657dbde96ff70c7cb63eddb048a5a7a31e95e093c"
 EXPECTED_NFCD_BRIDGE_V18_SHA = "5511e2363784843882ff855814b35d29fc66f7f982b39ed98c56354cc9172da7"
 EXPECTED_AUDIOMXD_DYLIB_SHA = "2d87f458174a13c8dd68d861325ba9a48590e1f5a594ea1a268f925fe396732d"
@@ -2702,28 +2704,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--turnip-remote-path",
-        default="/root/hakios-nx789j-gpu/out/libvulkan_freedreno_gpu4.dylib",
-        help="Read-only remote path on xiaoxin to libvulkan_freedreno dylib (e.g., libvulkan_freedreno_gpu8.dylib)",
+        default="/root/hakios-nx789j-gpu/out/libvulkan_freedreno_gpu23.dylib",
+        help="Read-only remote path on xiaoxin to libvulkan_freedreno dylib (default: gpu23)",
     )
     ap.add_argument(
         "--turnip-sha",
-        default=EXPECTED_TURNIP_GPU4_SHA,
+        default=EXPECTED_TURNIP_GPU23_SHA,
         help="Expected SHA-256 of libvulkan_freedreno dylib",
     )
     ap.add_argument(
         "--metal-remote-path",
-        default="/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu4",
-        help="Read-only remote path on xiaoxin to RedwoodMetal binary (e.g., RedwoodMetal_gpu8)",
+        default="/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu35",
+        help="Read-only remote path on xiaoxin to RedwoodMetal binary (default: gpu35)",
     )
     ap.add_argument(
         "--metal-sha",
-        default=EXPECTED_METAL_GPU4_SHA,
+        default=EXPECTED_METAL_GPU35_SHA,
         help="Expected SHA-256 of RedwoodMetal binary",
     )
     ap.add_argument(
         "--gpu-tier",
-        default="gpu4",
-        help="GPU tier label recorded in manifest (e.g., gpu4, gpu8, or gpu9)",
+        default="gpu35-tu23",
+        help="GPU tier label recorded in manifest (default: gpu35-tu23)",
     )
     ap.add_argument(
         "--nfcd-bridge-remote-path",

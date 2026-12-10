@@ -17,7 +17,8 @@
   1. **原生 Apple ID 登录 + App Store 安装动画同步 FairPlay 自动解密（免 Apple Silicon Mac / 越狱 iPhone）**：
      - 内置纯软件本地回环 `redwood_anisetted`（`127.0.0.1:6969`）完成端侧 Anisette 认证与 Apple ID 登录；提供全脱敏跨机一次性个人 `credential.bin` 提取工具链（[scripts/fairplay/](scripts/fairplay/README.md)，借助自备 Intel macOS VM `Music.app` 纯 4-HWBP 中继与 `DrWhax/unfairplay` 离线恢复 16 字节个人凭证，提取后即可关闭 VM 永久离线复用）；
      - `libredwood26_store.dylib`（[userland/inject_store26.m](userland/inject_store26.m)）自动改写 Variant B IPA 并将配套 `.sinf` 经有界内存 LRU 与 `0600` 临时文件同步注入 `AppInstallInstallTask`，彻底消除 Variant A/B SINF 错配；
-     - `libredwood26_fp.dylib`（[userland/inject_fp26.c](userland/inject_fp26.c)）挂钩 `installd` `-[MIInstallableBundle finalizeInstallationWithError:]`（进度 80%，位于 Apple 签名校验与容器落位之后、`LaunchServices` 注册之前），经回环 `/v1/fairplay/decrypt` 与 0 ms `kqueue` `.rw_fpdec_req_*` 双通道同步调用 `/redwood/bin/redwood_fpdec` + `ldid` 原地解密 `cryptid=1` 4 KB 页并保留 Entitlements 重签——**安装转圈结束即可秒开零闪退**（真机实测 `TestFlight` 3 二进制 `1,608` 页 `trigger=installd_http rc=0 errors=0` 安装完即开零闪退、`Google One` `21,772` 页正常运行）。完整复现指南见 **[docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md)**。
+     - `libredwood26_fp.dylib`（[userland/inject_fp26.c](userland/inject_fp26.c)）挂钩 `installd` `-[MIInstallableBundle finalizeInstallationWithError:]`（进度 80%，位于 Apple 签名校验与容器落位之后、`LaunchServices` 注册之前），经回环 `/v1/fairplay/decrypt` 与 0 ms `kqueue` `.rw_fpdec_req_*` 双通道同步调用 `/redwood/bin/redwood_fpdec` + `ldid` 原地解密 `cryptid=1` 4 KB 页并保留 Entitlements 重签——**安装转圈结束即可秒开零闪退**（真机实测 `TestFlight` 3 二进制 `1,608` 页 `trigger=installd_http rc=0 errors=0` 安装完即开零闪退、`Google One` `21,772` 页正常运行）。完整复现指南见 **[docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md)**；
+     - **免 SEP 原生 iCloud 同步 + 脱离虚拟机的原生独立 APNs 推送（Stage 1–3）**：在 [userland/inject_store26.m](userland/inject_store26.m) 新增进程严格隔离的 `g_is_cdpd`、`g_is_icloud_kc_only`（`akpu->cku`）、`g_is_cloudd`（双 Persona 归一化 + `icloud-content.com` 禁 H3）与 `g_is_apsd`（内存 `SecPKCS12Import` 加载 `/private/var/hakios_sapd/apns_identity.p12` + 跳过无 SEP BAA），配合一次性隔离签发套件 [scripts/apns/mint_macos_apns_identity.sh](scripts/apns/mint_macos_apns_identity.sh)（零触碰 macOS 原 `apsd.keychain`，签完即永久关机）；真机实测 `ProtectedCloudStorage` 33 组标准 PCS 身份落地、原生 **iCloud 备忘录端到端云同步（`ZINCLOUD=1`）**、原生 `apsd` 开机 13 秒直连苹果生产 APNs `:5223`（获发主 Token + Per-App Token、41 个 Topic、`0.0% CPU / 26.6 MiB RSS`、零崩溃）。完整架构与跨项目移植清单见 **[docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)**。
   2. **全系统 `com6_forensics --strict-p1 PASS (P0=0 / P1=0)` 与冷启全面提速降噪**：
      - 真机冷启 `15/15` 子系统就绪、**`0` 内核 panic、`0` 进程崩溃、`0` `SIGSEGV`/`SIGABRT`**、`9/9` 运行期 CI 门禁全绿；
      - `vktest_w25` 消除开机 `5.0 s` 无条件盲等（`wait=0ms`，Part 1–5 0 失败，日志 `56→2` 行）；`MiniMAC` 通过 `mpo_system_check_sysctlbyname` 从源头清零 `mobileassetd: AppleImage4` `332→0` 行；`UMD_INIT` `50→0` 行；`xpc-sink` 扩展使 `launchd failed lookup` 骤降 `-69.7%`；双屏障禁用冗余 `appleidsetupd` 唤醒并保护 `followupd`；`jb-boot` 2.2 ms 持久戳快路径零冗余 fork。
@@ -69,9 +70,10 @@
 | **传感器、GNSS 与 NFC** | ✅ 完整 | SM8750 ADSP SSC 5/5 传感器（静止唤醒降 `-98%`、开机 `orient=portrait`、FastRPC `rerr=0`）；L1+L5 GNSS+EKF（`ro_diag` 自愈）；ST21NFC ISO-DEP/FeliCa 桥接；`batt_dc` 温差 `0.0°C` |
 | **待机功耗、安全与门禁** | ✅ 完整 | `core0_idle=2` + Prime CL5 门控（拒绝率 `-89.3%`）+ 暗屏 `~1.36 W`；`MiniAppleKeyStore`（`Argon2id`+`ACM`）+ `MiniMAC` 源头清零 `AppleImage4`；**`com6_forensics --strict-p1` 全绿（`P0=0 / P1=0`）** |
 | **Apple ID 与 App Store（FairPlay 自动解密）** | ✅ 完整 | 纯软件本地回环 `redwood_anisetted`（`127.0.0.1:6969`）支持 Apple ID 登录；配合 [scripts/fairplay/](scripts/fairplay/README.md) 一次性提取个人 `credential.bin`（`0600`）后，`inject_store26` Variant B SINF 透传 + `inject_fp26` 在 `installd` 80% 安装阶段同步触发 `redwood_fpdec` + `ldid` 解密重签，**下载安装结束即开零闪退**（实测 `TestFlight`/`Google One` 全通，见 [docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md)） |
+| **原生 iCloud 同步与独立 APNs 推送（免 SEP）** | ✅ 完整（非 ADP） | 原生设置登录全绿 + `SecureBackupDaemon (com.apple.sbd)` 33 组标准 PCS 身份落地 + `cloudd` 双 Persona 归一化与 `icloud-content.com` 禁 H3（实测**备忘录 `ZINCLOUD=1` 端到端云同步**）；配合 [scripts/apns/mint_macos_apns_identity.sh](scripts/apns/mint_macos_apns_identity.sh) 一次性签发 `apns_identity.p12` 后，原生 `apsd` 彻底脱离虚拟机直连苹果生产 `:5223` 获取主 Token 与 Per-App Token（零崩溃，`26.6 MiB RSS`，见 [docs/icloud_apns_guide.md](docs/icloud_apns_guide.md)） |
 | **本地化、应用与越狱生态** | ✅ 完整 | 原生简体中文 + 拼音；「文件」/系统分享弹窗正常；`/var/jb` 无根越狱（Procursus/Sileo/ElleKit/OpenSSH/TrollStore Lite，`jb-boot` 2.2 ms 快路径） |
 | **USB 调试与高速通道** | ✅ 完整 | Dual-CDC：控制台串口（`SXNU1`）+ `hotd` 高速通道（256 KB 大包 `cksum` 100% 匹配、`tx_err=0/rx_err=0/rx_ovf=0`、0.2 秒抓屏、16 路并发 TCP/SSH 隧道）+ USB Host 与只读 USB-PD 遥测 |
-| **硬件/平台受限项** | ⚠️ 受限 | iCloud 端到端加密同步与生物识别（Face ID / Touch ID 依赖 Apple SEP）、Apple Intelligence / ANE `.hwx`（无 H18 协处理器）、红魔电容肩键/RGB（遵循零盲写原则暂缓） |
+| **硬件/平台受限项** | ⚠️ 受限 | iCloud 高级数据保护（ADP）与生物识别（Face ID / Touch ID 依赖 Apple SEP）、iCloud 云盘 FPFS（HFSX 缺少 APFS ioctl `0x80044a48`）、Apple Intelligence / ANE `.hwx`（无 H18 协处理器）、红魔电容肩键/RGB（遵循零盲写原则暂缓） |
 
 ---
 
@@ -306,6 +308,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave34 --backu
 | 路径 | 说明 |
 | :--- | :--- |
 | [docs/fairplay_appstore_guide.md](docs/fairplay_appstore_guide.md) & [scripts/fairplay/](scripts/fairplay/README.md) | **原生 Apple ID & App Store 自动解密完整指南**与全脱敏一次性个人 `credential.bin` 跨机提取脚本套件（`prepare_arm64e_relay.py`、`vm_catch_swap.py`、`probe_export.go`、`probe_arm64e_main.go`） |
+| [docs/icloud_apns_guide.md](docs/icloud_apns_guide.md) & [scripts/apns/](scripts/apns/README.md) | **免 SEP 原生 iCloud 同步与独立 APNs 推送完整移植指南**与全脱敏 macOS 一次性独立 `apns_identity.p12` 签发套件（`macos_apns_mint.m`、`mint_macos_apns_identity.sh`、`macos_nac_relay.m`、`apns_courier_bridge.py`） |
 | [docs/issue_tracker.md](docs/issue_tracker.md) | 完整研发演进台账（`trial-41` → `v58`）、上游吸收矩阵与问题闭环记录 |
 | [docs/scanout_sync_t121.md](docs/scanout_sync_t121.md) | `trial-121` 扫描同步双保险、`MiniIOSurfaceSetKernelUse` 与 B1-v2 全屏圆角说明 |
 | [docs/gpu_g2_t120.md](docs/gpu_g2_t120.md) | `trial-120` GPU G2 三层按需 `RW_HOST` 冲刷架构与 120 Hz 实测对比 |
