@@ -126,6 +126,9 @@ sudo python3 macos_apns_probe.py
    ```
 5. 在 NX789J 上用**独立测试小号**完成一次「设置 → 登录 Apple 账户」；账号成功落盘 `accountsd` 后，删除 `/private/var/hakios_sapd/nac_signer.conf` 并关闭 `macos_nac_relay` 即可独立保留登录态。
 
+- **关于 `albert.apple.com` 自签 Push 证书（`albert_push_cert.py`）的 2026-09+ 服务端边界**：
+  仓库提供 Clean-Room 实现的 `albert_push_cert.py`（本地生成 RSA 密钥对 + CSR 向 `albert.apple.com/deviceservices/deviceActivation` 请求签发，需外部 `--fairplay-cert-chain-file`，零内置证书链）。经实测与上游 `JJTech0130/pypush#108`（2026-11-20）核实：**自 2026 年 9 月起苹果 `albert.apple.com` 已强制校验有效 `FairPlayCertChain` 与 `FairPlaySignature`**（缺链返回 HTTP 200 空 `<dict/>`，旧链或无效签名返回 `SIGNATURE_VERIFICATION_FAILED`）。因此**纯无真实 FairPlay 签名私钥的新设备注册已失效**；脱离虚拟机直连 `courier.push.apple.com:5223`（模式 A）需使用自有合法物理设备上已签发且可导出的 `identity.der` + `activation-private.der`，否则推荐使用模式 B（`import-token`）或虚拟机本机 `APSConnection` 转发。
+
 ---
 
 ## 离线单元测试

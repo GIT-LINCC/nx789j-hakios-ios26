@@ -15,6 +15,7 @@ import threading
 import unittest
 
 import apns_courier_bridge as apns
+import albert_push_cert as albert
 import macos_apns_probe as mac_probe
 
 
@@ -518,6 +519,55 @@ class TestNacRelayProtocolCompat(unittest.TestCase):
             "--self-test",
         ]:
             self.assertIn(required_tok, src, f"Missing contract token {required_tok} in macos_nac_relay.m")
+
+
+class TestAlbertPushCert(unittest.TestCase):
+    def test_build_activation_info_plist_and_parse_protocol_cert(self) -> None:
+        profile = albert.DeviceActivationProfile(
+            device_class="Windows",
+            product_type="windows1,1",
+            product_version="10.6.4",
+            build_version="10.6.4",
+            serial_number="TESTSERIAL00",
+            unique_device_id="00000000-0000-4000-8000-000000000001",
+            key_bits=1024,
+        )
+        fake_csr = b"-----BEGIN CERTIFICATE REQUEST-----\nQQ==\n-----END CERTIFICATE REQUEST-----\n"
+        outer_bytes = albert.build_activation_info_plist(
+            profile,
+            fake_csr,
+            activation_randomness="RAND-1234",
+            fairplay_cert_chain=b"CHAIN",
+        )
+        import plistlib
+
+        outer = plistlib.loads(outer_bytes)
+        self.assertTrue(outer["ActivationInfoComplete"])
+        self.assertEqual(outer["FairPlayCertChain"], b"CHAIN")
+        inner = plistlib.loads(outer["ActivationInfoXML"])
+        self.assertEqual(inner["DeviceClass"], "Windows")
+        self.assertEqual(inner["DeviceCertRequest"], fake_csr)
+        self.assertEqual(inner["ActivationRandomness"], "RAND-1234")
+
+        # Parse valid <Protocol> response containing DeviceCertificate
+        fake_cert = b"\x30\x82\x00\x04\xaa\xbb\xcc\xdd"
+        resp_plist = plistlib.dumps(
+            {"device-activation": {"activation-record": {"DeviceCertificate": fake_cert}}},
+            fmt=plistlib.FMT_XML,
+        ).decode("utf-8")
+        resp_xml = f"<HTML><Protocol>{resp_plist}</Protocol></HTML>".encode("utf-8")
+        self.assertEqual(albert.parse_albert_response(resp_xml), fake_cert)
+
+    def test_parse_albert_empty_dict_and_html_error(self) -> None:
+        empty_resp = b'<Protocol><plist version="1.0"><dict/></plist></Protocol>'
+        with self.assertRaises(albert.AlbertActivationError) as ctx:
+            albert.parse_albert_response(empty_resp)
+        self.assertIn("keys=[]", str(ctx.exception))
+
+        html_err = b"<html><body><b>SIGNATURE_VERIFICATION_FAILED</b></body></html>"
+        with self.assertRaises(albert.AlbertActivationError) as ctx2:
+            albert.parse_albert_response(html_err)
+        self.assertIn("SIGNATURE_VERIFICATION_FAILED", str(ctx2.exception))
 
 
 class TestZeroSecretsAndLfHygiene(unittest.TestCase):
