@@ -373,6 +373,84 @@ hakios_gpu_burst_active_pure_w32(uint64_t now, uint64_t last_burst, uint64_t win
 }
 /* W32_GPU_BURST_LEASE_PURE_END */
 
+/* W46_COMPUTE_UPMIGRATE_PURE_START */
+/*
+ * Wave-46 WALT-inspired non-touch sustained-compute Prime lease & running-thread upmigration
+ * (host-testable, lock-free, FP_ARITH=0):
+ *   - Armed ONLY by hakios_dada_cpu.c after >=40 ms continuous bright-screen CPU saturation
+ *     (perf_busy >= 85% or prime_busy >= 80%); self-expires in 300 ms and clears immediately on
+ *     panel_dark (zero impact on dark standby or brief <=20 ms bright-idle timer blips).
+ *   - While compute_burst is active (!panel_dark, mode != 0):
+ *       1. Unlocks Prime CPUs 5/6 for standard foreground compute threads (pri 31..79, including
+ *          BASEPRI_DEFAULT=31 Geekbench/scientific workers) without promoting background (pri<=20)
+ *          or kernel housekeeping (pri 80..96).
+ *       2. Allows AST_QUANTUM Perf->Prime upmigration of an already-running unbound thread onto
+ *          an idle recommended Prime core via sched_prim.c avoid_processor/AST_REBALANCE.
+ */
+#define HAKIOS_COMPUTE_BURST_LEASE_NS_W46   300000000ULL    /* 300 ms self-expiring compute lease */
+
+static inline bool
+hakios_compute_burst_active_pure_w46(uint64_t now, uint64_t last_burst, uint64_t window_ticks)
+{
+	return last_burst != 0ULL && window_ticks != 0ULL && now >= last_burst && (now - last_burst) < window_ticks;
+}
+
+static inline bool
+hakios_should_override_idle_hint_w46(int hint_cpu, uint64_t idle_map, uint64_t prime_mask,
+    int pri, int mode, bool panel_dark, bool touch_active, bool compute_burst)
+{
+	if (!panel_dark && mode != 0 && compute_burst && prime_mask != 0ULL && idle_map != 0ULL &&
+	    hint_cpu >= 0 && hint_cpu < 64 && pri >= 31 && pri < 80) {
+		bool hint_is_prime = ((prime_mask >> (unsigned)hint_cpu) & 1ULL) != 0ULL;
+		if (!hint_is_prime && (idle_map & prime_mask) != 0ULL) {
+			return true;
+		}
+	}
+	return hakios_should_override_idle_hint_v54(hint_cpu, idle_map, prime_mask, pri, mode,
+	    panel_dark, touch_active || compute_burst);
+}
+
+static inline int
+hakios_pick_idle_cpu_w46(uint64_t idle_map, uint64_t prime_mask, int pri, int mode, int *rr_cursor,
+    bool panel_dark, bool touch_active, bool compute_burst)
+{
+	if (!panel_dark && mode != 0 && compute_burst && prime_mask != 0ULL && idle_map != 0ULL &&
+	    pri >= 31 && pri < 80) {
+		uint64_t prime_idle = idle_map & prime_mask;
+		if (prime_idle != 0ULL) {
+			int prev = rr_cursor != NULL ? *rr_cursor : -1;
+			int chosen = hakios_lsb_next64(prime_idle, prev);
+			if (rr_cursor != NULL && chosen >= 0) {
+				*rr_cursor = chosen;
+			}
+			return chosen;
+		}
+	}
+	return hakios_pick_idle_cpu_v54(idle_map, prime_mask, pri, mode, rr_cursor,
+	    panel_dark, touch_active || compute_burst);
+}
+
+static inline bool
+hakios_should_migrate_perf_to_prime_w46(int cur_cpu, uint64_t idle_map, uint64_t prime_mask,
+    int pri, int mode, bool panel_dark, bool compute_burst)
+{
+	if (panel_dark || mode == 0 || prime_mask == 0ULL || idle_map == 0ULL ||
+	    cur_cpu < 0 || cur_cpu >= 64) {
+		return false;
+	}
+	if (mode != 2 && !compute_burst) {
+		return false;
+	}
+	if (pri < 31 || pri >= 80) {
+		return false;
+	}
+	if (((prime_mask >> (unsigned)cur_cpu) & 1ULL) != 0ULL) {
+		return false;   /* already on Prime: never bounce */
+	}
+	return (idle_map & prime_mask) != 0ULL;
+}
+/* W46_COMPUTE_UPMIGRATE_PURE_END */
+
 extern uint64_t redwood_touch_last;     /* bsd/dev/redwood_input.c: mach time of the latest touch report */
 static uint64_t hakios_touch_window_ticks;
 static uint64_t hakios_sched_quiet_keep;        /* v54: Perf->Prime overrides declined on a quiet lit screen */
@@ -383,6 +461,46 @@ static uint32_t hakios_sched_boot_boost = 1u;   /* v58-w29: active during cold b
 static uint64_t hakios_boot_boost_deadline;
 static uint64_t hakios_gpu_burst_last_abs;      /* v58-w32: mach time of latest Ring-1 GPU burst (0=inactive) */
 static uint64_t hakios_gpu_burst_window_ticks;  /* v58-w32: cached 250 ms lease window in mach ticks */
+static uint64_t hakios_compute_burst_last_abs;  /* v58-w46: mach time of latest sustained compute burst */
+static uint64_t hakios_compute_burst_window_ticks; /* v58-w46: cached 300 ms lease window in mach ticks */
+static uint64_t hakios_sched_compute_mig;       /* v58-w46: committed AST_QUANTUM Perf->Prime upmigrations */
+
+static inline uint64_t
+hakios_compute_burst_window_now_w46(void)
+{
+	uint64_t win = os_atomic_load(&hakios_compute_burst_window_ticks, acquire);
+	if (win == 0ULL) {
+		uint64_t span = 0ULL;
+		nanoseconds_to_absolutetime(HAKIOS_COMPUTE_BURST_LEASE_NS_W46, &span);
+		if (span == 0ULL) {
+			span = 1ULL;
+		}
+		(void)os_atomic_cmpxchg(&hakios_compute_burst_window_ticks, 0ULL, span, acq_rel);
+		win = os_atomic_load(&hakios_compute_burst_window_ticks, acquire);
+	}
+	return win;
+}
+
+static inline bool
+hakios_compute_burst_active_now_w46(void)
+{
+	uint64_t last = os_atomic_load(&hakios_compute_burst_last_abs, acquire);
+	if (last == 0ULL) {
+		return false;
+	}
+	uint64_t win = os_atomic_load(&hakios_compute_burst_window_ticks, acquire);
+	if (win == 0ULL) {
+		return false;
+	}
+	uint64_t now = mach_absolute_time();
+	if (hakios_compute_burst_active_pure_w46(now, last, win)) {
+		return true;
+	}
+	if (now >= last) {
+		(void)os_atomic_cmpxchg(&hakios_compute_burst_last_abs, last, 0ULL, acq_rel);
+	}
+	return false;
+}
 
 static inline uint64_t
 hakios_gpu_burst_window_now_w32(void)
@@ -535,6 +653,9 @@ hakios_cpu_idle_set_panel_dark(bool dark)
 	if (dark && os_atomic_load(&hakios_gpu_burst_last_abs, relaxed) != 0ULL) {
 		os_atomic_store(&hakios_gpu_burst_last_abs, 0ULL, release);
 	}
+	if (dark && os_atomic_load(&hakios_compute_burst_last_abs, relaxed) != 0ULL) {
+		os_atomic_store(&hakios_compute_burst_last_abs, 0ULL, release);
+	}
 }
 
 bool hakios_cpu_idle_panel_dark_get(void);
@@ -603,6 +724,58 @@ hakios_cpu_idle_gpu_burst_get(void)
 	return hakios_gpu_burst_active_now_w32();
 }
 
+void hakios_cpu_idle_set_compute_burst(bool active);
+void
+hakios_cpu_idle_set_compute_burst(bool active)
+{
+	if (!active || os_atomic_load(&hakios_sched_panel_dark, acquire) != 0u) {
+		if (os_atomic_load(&hakios_compute_burst_last_abs, relaxed) != 0ULL) {
+			os_atomic_store(&hakios_compute_burst_last_abs, 0ULL, release);
+		}
+		return;
+	}
+	(void)hakios_compute_burst_window_now_w46();
+	uint64_t now = mach_absolute_time();
+	if (now == 0ULL) {
+		now = 1ULL;
+	}
+	os_atomic_store(&hakios_compute_burst_last_abs, now, release);
+}
+
+bool hakios_cpu_idle_compute_burst_get(void);
+bool
+hakios_cpu_idle_compute_burst_get(void)
+{
+	return hakios_compute_burst_active_now_w46();
+}
+
+bool hakios_should_migrate_perf_to_prime(int cur_cpu, uint64_t idle_map, int pri, bool count_mig);
+bool
+hakios_should_migrate_perf_to_prime(int cur_cpu, uint64_t idle_map, int pri, bool count_mig)
+{
+	int mode = os_atomic_load(&hakios_prime_bias_mode, relaxed);
+	bool dark = os_atomic_load(&hakios_sched_panel_dark, relaxed) != 0u;
+	uint64_t pmask = hakios_prime_cpu_mask();
+	bool cburst = (!dark && mode != 0) ? hakios_compute_burst_active_now_w46() : false;
+	bool mig = hakios_should_migrate_perf_to_prime_w46(cur_cpu, idle_map, pmask, pri, mode, dark, cburst);
+	if (mig && count_mig) {
+		os_atomic_inc(&hakios_sched_compute_mig, relaxed);
+	}
+	return mig;
+}
+
+void hakios_prime_sched_stats_w46(uint64_t *compute_mig, uint32_t *compute_burst);
+void
+hakios_prime_sched_stats_w46(uint64_t *compute_mig, uint32_t *compute_burst)
+{
+	if (compute_mig != NULL) {
+		*compute_mig = os_atomic_load(&hakios_sched_compute_mig, relaxed);
+	}
+	if (compute_burst != NULL) {
+		*compute_burst = hakios_compute_burst_active_now_w46() ? 1u : 0u;
+	}
+}
+
 bool hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri);
 bool
 hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri)
@@ -617,9 +790,10 @@ hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri)
 	if (mode == 1 && !dark && !touch && hakios_gpu_burst_active_now_w32()) {
 		touch = true;
 	}
-	bool qlight = (mode == 1 && !dark && !touch) &&
+	bool cburst = (mode != 0 && !dark) ? hakios_compute_burst_active_now_w46() : false;
+	bool qlight = (mode == 1 && !dark && !touch && !cburst) &&
 	    (os_atomic_load(&hakios_sched_quiet_light, relaxed) != 0u);
-	bool ov = hakios_should_override_idle_hint_v54(hint_cpu, idle_map, pmask, pri, mode, dark, touch);
+	bool ov = hakios_should_override_idle_hint_w46(hint_cpu, idle_map, pmask, pri, mode, dark, touch, cburst);
 
 	if (!ov && hakios_v56_should_drain_prime_hint(hint_cpu, idle_map, pmask, pri, mode, dark, touch, qlight)) {
 		ov = true;
@@ -630,7 +804,7 @@ hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri)
 	}
 	if (ov) {
 		os_atomic_inc(&hakios_sched_hint_migr, relaxed);
-	} else if (mode == 1 && !dark && !touch &&
+	} else if (mode == 1 && !dark && !touch && !cburst &&
 	    hakios_should_override_idle_hint_pure_ex(hint_cpu, idle_map, pmask, pri, mode, dark)) {
 		os_atomic_inc(&hakios_sched_quiet_keep, relaxed);
 	}
@@ -651,9 +825,10 @@ hakios_pick_idle_cpu(uint64_t idle_map, int pri, int *rr_cursor)
 	if (mode == 1 && !dark && !touch && hakios_gpu_burst_active_now_w32()) {
 		touch = true;
 	}
-	bool qlight = (mode == 1 && !dark && !touch) &&
+	bool cburst = (mode != 0 && !dark) ? hakios_compute_burst_active_now_w46() : false;
+	bool qlight = (mode == 1 && !dark && !touch && !cburst) &&
 	    (os_atomic_load(&hakios_sched_quiet_light, relaxed) != 0u);
-	int chosen = hakios_pick_idle_cpu_v54(idle_map, pmask, pri, mode, rr_cursor, dark, touch);
+	int chosen = hakios_pick_idle_cpu_w46(idle_map, pmask, pri, mode, rr_cursor, dark, touch, cburst);
 
 	chosen = hakios_v56_filter_quiet_prime_spill(chosen, pmask, pri, mode, dark, touch, qlight);
 	if (chosen >= 0 && mode != 0 && pmask != 0ULL) {
@@ -661,7 +836,7 @@ hakios_pick_idle_cpu(uint64_t idle_map, int pri, int *rr_cursor)
 			os_atomic_inc(&hakios_sched_to_prime, relaxed);
 		} else {
 			os_atomic_inc(&hakios_sched_to_perf, relaxed);
-			if (mode == 1 && !dark && !touch && (idle_map & pmask) != 0ULL &&
+			if (mode == 1 && !dark && !touch && !cburst && (idle_map & pmask) != 0ULL &&
 			    hakios_prime_tier_for_pri(pri, mode) > 0) {
 				os_atomic_inc(&hakios_sched_quiet_perf, relaxed);
 			}

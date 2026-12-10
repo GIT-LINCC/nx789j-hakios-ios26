@@ -160,6 +160,7 @@ HOST_SUITES=(
   scripts/kernel/test_gpu_gles_accel_props_host.py
   scripts/kernel/test_hakios_scm_host.py
   scripts/kernel/test_hakios_fairplay_core_host.py
+  scripts/kernel/test_sysopt_w46_host.py
 )
 
 copy_missing_tree() {
@@ -429,7 +430,8 @@ if [ "$NEED_BASE" -eq 1 ]; then
     exit-trace-diag.patch \
     csops-teamid-entitlement-fallback.patch \
     vfs-hide-jb-apps.patch \
-    vm-apple-protect-decrypt-err.patch; do
+    vm-apple-protect-decrypt-err.patch \
+    sched-w46-upmigrate.patch; do
     echo "  Applying $pf (--fuzz=0)"
     patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/$pf"
   done
@@ -594,6 +596,37 @@ fi
 if ! grep -q "ret == KERN_MEMORY_ERROR" "$XNU/osfmk/vm/vm_apple_protect.c"; then
   echo "  Applying vm-apple-protect-decrypt-err.patch (--fuzz=0) to osfmk/vm/vm_apple_protect.c"
   patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/vm-apple-protect-decrypt-err.patch"
+fi
+
+# Idempotently apply Wave-46 AST_QUANTUM Perf->Prime compute-burst upmigration & base_pri QoS hook
+if ! grep -q "int hakios_pri =" "$XNU/osfmk/kern/sched_prim.c"; then
+  if grep -q "hakios_should_migrate_perf_to_prime" "$XNU/osfmk/kern/sched_prim.c"; then
+    echo "  Refreshing osfmk/kern/sched_prim.c from RO git archive before applying updated sched-w46-upmigrate.patch"
+    git --git-dir="$REF_GIT" show HEAD:osfmk/kern/sched_prim.c > "$XNU/osfmk/kern/sched_prim.c"
+    python3 - "$SRC" "$XNU" <<'PY'
+import subprocess, sys, tempfile
+from pathlib import Path
+src_dir, xnu = Path(sys.argv[1]), Path(sys.argv[2])
+for pname in ("xnu-12377-nx789j.patch", "sysopt-wave3-sched-vm.patch"):
+    lines = (src_dir / pname).read_text(encoding="utf-8").splitlines(keepends=True)
+    out = []
+    keep = False
+    for ln in lines:
+        if ln.startswith("diff "):
+            keep = "osfmk/kern/sched_prim.c" in ln
+        if keep:
+            out.append(ln)
+    if not out:
+        continue
+    with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False) as f:
+        f.write("".join(out))
+        hp = f.name
+    subprocess.run(["patch", "-p1", "--fuzz=0", "-s", "-d", str(xnu), "-i", hp], check=True)
+    Path(hp).unlink(missing_ok=True)
+PY
+  fi
+  echo "  Applying sched-w46-upmigrate.patch (--fuzz=0) to osfmk/kern/sched_prim.c"
+  patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/sched-w46-upmigrate.patch"
 fi
 
 # Idempotently apply Phase 1 bsd/conf/files hooks (p1-usb-nfc-hooks.patch --fuzz=0 + redwood_fingerprint.c)

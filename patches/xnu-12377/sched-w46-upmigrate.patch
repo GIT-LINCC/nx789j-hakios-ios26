@@ -1,0 +1,66 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -2622,6 +2622,20 @@
+ 		bool bound_elsewhere     = thread->bound_processor != PROCESSOR_NULL && thread->bound_processor != processor;
+ 
+ 		bool avoid_processor     = !is_yielding && SCHED(avoid_processor_enabled) && SCHED(thread_avoid_processor)(processor, thread, *reason);
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++		if (!avoid_processor && !is_yielding &&
++		    (*reason & AST_QUANTUM) != 0 &&
++		    thread->bound_processor == PROCESSOR_NULL &&
++		    thread->sched_pri < BASEPRI_RTQUEUES) {
++			extern bool hakios_should_migrate_perf_to_prime(int cur_cpu, uint64_t idle_map, int pri, bool count_mig);
++			int hakios_pri = (thread->base_pri > thread->sched_pri) ? thread->base_pri : thread->sched_pri;
++			if (hakios_should_migrate_perf_to_prime(processor->cpu_id,
++			    pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask,
++			    hakios_pri, true)) {
++				avoid_processor = true;
++			}
++		}
++#endif
+ 
+ 		bool ok_to_run_realtime_thread = sched_ok_to_run_realtime_thread(pset, processor, true);
+ 
+@@ -5185,9 +5199,10 @@
+ 					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
+ 						extern bool hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri);
++						int hakios_pri = (thread->base_pri > thread->sched_pri) ? thread->base_pri : thread->sched_pri;
+ 						if (!(thread->sched_pri < BASEPRI_RTQUEUES &&
+ 						    hakios_should_override_idle_hint(processor->cpu_id,
+-						    non_avoided_idle_map != 0 ? non_avoided_idle_map : idle_map, thread->sched_pri))) {
++						    non_avoided_idle_map != 0 ? non_avoided_idle_map : idle_map, hakios_pri))) {
+ 							return processor;
+ 						}
+ #else
+@@ -5297,7 +5312,8 @@
+ 		 */
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
+ 		extern int hakios_pick_idle_cpu(uint64_t idle_map, int pri, int *rr_cursor);
+-		cpuid = hakios_pick_idle_cpu(idle_map, thread->sched_pri, &pset->cpu_preferred_last_chosen);
++		int hakios_pri = (thread->base_pri > thread->sched_pri) ? thread->base_pri : thread->sched_pri;
++		cpuid = hakios_pick_idle_cpu(idle_map, hakios_pri, &pset->cpu_preferred_last_chosen);
+ #else
+ 		cpuid = lsb_first(idle_map);
+ #endif
+@@ -5853,6 +5869,19 @@
+ 	if (SCHED(avoid_processor_enabled) && SCHED(thread_avoid_processor)(processor, thread, check_reason)) {
+ 		return check_reason | AST_PREEMPT;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if ((check_reason & AST_QUANTUM) != 0 &&
++	    thread->bound_processor == PROCESSOR_NULL &&
++	    thread->sched_pri < BASEPRI_RTQUEUES) {
++		extern bool hakios_should_migrate_perf_to_prime(int cur_cpu, uint64_t idle_map, int pri, bool count_mig);
++		int hakios_pri = (thread->base_pri > thread->sched_pri) ? thread->base_pri : thread->sched_pri;
++		if (hakios_should_migrate_perf_to_prime(processor->cpu_id,
++		    pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask,
++		    hakios_pri, false)) {
++			return check_reason | AST_PREEMPT;
++		}
++	}
++#endif
+ 
+ #if CONFIG_SCHED_SMT
+ 	/*
