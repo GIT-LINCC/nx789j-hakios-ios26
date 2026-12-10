@@ -575,6 +575,8 @@ static volatile int      g_prime_turbo_en = 1;     /* v58-w47: 0=clamp hw_sustai
 static volatile uint32_t g_ddr_peak_ib = 0x3fffu;  /* v58-w47: peak MC0/SH0 IB under heavy Prime/GPU burst */
 static volatile uint32_t g_stat_prime_max_opp_khz; /* v58-w47: highest SCMI OPP kHz reported for domain 1 */
 static volatile uint32_t g_stat_prime_turbo_hits;  /* v58-w47: ticks where 1T >hw_sustained OPP succeeded */
+static volatile int      g_dark_cap_en = 1;        /* v58-w49: 0=off, 1=dark-standby Oryon sweet-spot cap */
+static volatile uint64_t g_stat_dark_caps;         /* v58-w49: dark-standby CPU clock cap clamp hits */
 
 static inline bool dada_cpu_touch_hint_allowed_w22(bool gov_running, bool panel_dark);
 static inline bool dada_gpu_burst_sched_lease_allowed_w32(bool gov_running, bool panel_dark,
@@ -3666,6 +3668,75 @@ dada_gpu_next_level_w48(int eff_mode, bool panel_dark, uint32_t touch_stage,
 }
 /* ---- End pure v58-w48 Ring-1 GPU compute-burst instant floor & fast saturation ramp ---- */
 
+/* ---- Pure v58-w49 dark-standby Oryon efficiency cap & fast post-burst DDR peak release (host-testable, FP_ARITH=0) ---- */
+#define DADA_DARK_PERF_MAX_KHZ_W49      1785600u/* SM8750 Perf L7 efficiency sweet spot while panel is off */
+#define DADA_DARK_PRIME_MAX_KHZ_W49     1958400u/* SM8750 Prime L4 efficiency sweet spot while panel is off */
+#define DADA_DDR_PEAK_DROP_HOLD_MS_W49  100u    /* crisp 100 ms hold when releasing 0x3fff peak into idle */
+
+/*
+ * Wave-49 dark-standby Oryon CPU frequency efficiency ceiling:
+ *   - Active ONLY while panel_dark==true, eff_mode>0, profile!=2, and enabled (hw.nx789j_dark_cap=1).
+ *   - Prevents unattended dark-standby daemon bursts (chronod/CloudKit/SpringBoard) from spiking
+ *     Oryon Prime to 3.51 GHz or Perf to 3.07 GHz (>3x V^2*f power) while the OLED panel is off.
+ *   - 0 ms instant release on !panel_dark (zero bright-screen latency or benchmark impact).
+ */
+static inline uint32_t
+dada_cpu_dark_cap_lvl_w49(bool enabled, int eff_mode, int profile, uint32_t domain, bool panel_dark,
+    uint32_t cur_cap, uint32_t levels, const uint32_t *khz)
+{
+	if (!enabled || !panel_dark || eff_mode <= 0 || profile == 2 || domain > 1u ||
+	    khz == NULL || levels == 0u) {
+		return cur_cap;
+	}
+	uint32_t cap = (cur_cap < levels) ? cur_cap : (levels - 1u);
+	uint32_t lim_khz = (domain == 0u) ? DADA_DARK_PERF_MAX_KHZ_W49 : DADA_DARK_PRIME_MAX_KHZ_W49;
+	while (cap > 0u && khz[cap] > lim_khz) {
+		cap--;
+	}
+	return cap;
+}
+
+/*
+ * Wave-49 fast post-burst DDR peak (0x3fff) release hold & step-down:
+ *   - When cur_ib > ddr_active_ib (0x3fff peak) and bright load has already collapsed to idle
+ *     (target_ib <= ddr_idle_ib, touch_stage == 0), hold only 100 ms and step directly 0x3fff -> 0x1000
+ *     (1 intermediate step before 0x600), cutting elevated LPDDR5X PHY/MC0/SH0 rail dwell by >60%.
+ *   - Active step-downs (target_ib > ddr_idle_ib) and dark standby keep exact Wave 47/26 parity.
+ */
+static inline uint32_t
+dada_ddr_hold_ticks_w49(int eff_mode, bool panel_dark, uint32_t touch_stage,
+    uint32_t cur_ib, uint32_t target_ib, uint32_t ddr_active_ib, uint32_t ddr_idle_ib,
+    uint32_t gpu_ema, uint32_t window_ms)
+{
+	if (!panel_dark && eff_mode > 0 && touch_stage == 0u &&
+	    cur_ib > ddr_active_ib && target_ib <= ddr_idle_ib) {
+		uint32_t w = (window_ms < WINDOW_MS) ? WINDOW_MS : window_ms;
+		uint32_t ticks = (DADA_DDR_PEAK_DROP_HOLD_MS_W49 + w - 1u) / w;
+		return (ticks < 1u) ? 1u : ticks;
+	}
+	return dada_ddr_hold_ticks_v56(eff_mode, panel_dark, touch_stage, target_ib,
+	    ddr_idle_ib, gpu_ema, window_ms);
+}
+
+static inline uint32_t
+dada_ddr_step_down_ib_w49(int eff_mode, bool panel_dark, uint32_t dark_ticks,
+    uint32_t cur_ib, uint32_t target_ib, uint32_t ddr_active_ib, uint32_t ddr_idle_ib, uint32_t ddr_dark_ib)
+{
+	if (!panel_dark && eff_mode > 0 && cur_ib > ddr_active_ib && target_ib <= ddr_idle_ib) {
+		uint32_t mid_ib = 0x1000u;
+		if (mid_ib > ddr_active_ib) {
+			mid_ib = ddr_active_ib;
+		}
+		if (mid_ib < ddr_idle_ib) {
+			mid_ib = ddr_idle_ib;
+		}
+		return mid_ib;
+	}
+	return dada_ddr_step_down_ib_w47(eff_mode, panel_dark, dark_ticks, cur_ib, target_ib,
+	    ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
+}
+/* ---- End pure v58-w49 dark-standby Oryon efficiency cap & fast post-burst DDR peak release ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -4241,6 +4312,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 					eff_cap[d] = b_lvl;
 				}
 			}
+			uint32_t pre_dark_cap = eff_cap[d];
+			eff_cap[d] = dada_cpu_dark_cap_lvl_w49(g_dark_cap_en != 0, eff_mode, g_cpu_profile, d,
+			    panel_dark, eff_cap[d], dom[d].levels, dom[d].khz);
 			uint32_t eff_busy = dada_cpu_eff_busy_v56(eff_mode, g_cpu_profile, d,
 			    busy[d], busy_sum[d], panel_dark, touch_stage);
 			if (!short_sample) {
@@ -4282,6 +4356,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				if (boosted) {
 					want = MAX(want, bwant);
 				}
+			}
+			if (eff_cap[d] < pre_dark_cap && want > eff_cap[d]) {
+				__atomic_add_fetch(&g_stat_dark_caps, 1ull, __ATOMIC_RELAXED);
 			}
 			want = MIN(want, eff_cap[d]);
 			if (d == 1u) {
@@ -4520,10 +4597,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			} else if (target_ib == cur_ddr_ib) {
 				ddr_quiet = 0;
 			} else {
-				uint32_t hold_ticks = dada_ddr_hold_ticks_v56(eff_mode, panel_dark, touch_stage,
-				    target_ib, ddr_idle_ib, gpu_ema, window_ms);
+				uint32_t hold_ticks = dada_ddr_hold_ticks_w49(eff_mode, panel_dark, touch_stage,
+				    cur_ddr_ib, target_ib, ddr_active_ib, ddr_idle_ib, gpu_ema, window_ms);
 				if (panel_dark || ++ddr_quiet >= hold_ticks) {
-					uint32_t next_ib = dada_ddr_step_down_ib_w47(eff_mode, panel_dark, dark_ticks,
+					uint32_t next_ib = dada_ddr_step_down_ib_w49(eff_mode, panel_dark, dark_ticks,
 					    cur_ddr_ib, target_ib, ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
 					if (next_ib != target_ib) {
 						__atomic_add_fetch(&g_stat_ddr_steps, 1ull, __ATOMIC_RELAXED);
@@ -4908,11 +4985,13 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 			hakios_prime_sched_stats_w46(&cmig, &scbst);
 		}
 		int extra5 = snprintf(buf + len, sizeof(buf) - (size_t)len,
-		    " cbst=%u/%u cmig=%llu pmax=%u ptbo=%u/%d ddrpk=%#x",
+		    " cbst=%u/%u cmig=%llu pmax=%u ptbo=%u/%d ddrpk=%#x dcap=%llu/%d",
 		    g_stat_compute_burst, scbst, (unsigned long long)cmig,
 		    g_stat_prime_max_opp_khz,
 		    __atomic_load_n(&g_stat_prime_turbo_hits, __ATOMIC_RELAXED),
-		    g_prime_turbo_en, g_ddr_peak_ib);
+		    g_prime_turbo_en, g_ddr_peak_ib,
+		    (unsigned long long)__atomic_load_n(&g_stat_dark_caps, __ATOMIC_RELAXED),
+		    g_dark_cap_en);
 		if (extra5 > 0) {
 			len += extra5;
 		}
@@ -5054,6 +5133,27 @@ sysctl_nx789j_ddr_peak_ib(__unused struct sysctl_oid *oidp, __unused void *arg1,
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_ddr_peak_ib, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_ddr_peak_ib, "I",
     "NX789J Wave-47 peak MC0/SH0 BCM IB vote under heavy compute/GPU burst (0x2000..0x3fff)");
+
+static int
+sysctl_nx789j_dark_cap(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = g_dark_cap_en;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	g_dark_cap_en = val;
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_dark_cap, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_dark_cap, "I",
+    "NX789J Wave-49 dark-standby Oryon CPU frequency efficiency ceiling (0=off, 1=1.79/1.96G sweet spot)");
 
 /*
  * Wave-25 kern.redwood.thermal* compatibility sysctls for SM8750 (replaces SM7325 redwood_thermal.c):
