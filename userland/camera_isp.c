@@ -2685,6 +2685,20 @@ isp_render_bgra(const struct isp *isp, const struct redwood_camera_frame *f, con
 	if (width == 0 || width > 8192 || height == 0) {
 		return;
 	}
+	if (isp->rotate_deg == 90 || isp->rotate_deg == 270) {
+		for (uint32_t row = first_row; row < end_row && row < height; row++) {
+			uint8_t *o = out + (size_t)row * stride;
+
+			render_line_rot90(isp, f, raw, width, height, row, line);
+			for (uint32_t x = 0; x < width; x++) {
+				o[4 * x] = line[3 * x + 2];
+				o[4 * x + 1] = line[3 * x + 1];
+				o[4 * x + 2] = line[3 * x];
+				o[4 * x + 3] = 255;
+			}
+		}
+		return;
+	}
 	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
 	struct pipe slice_pipe;
 	pipe_init(isp, &slice_pipe, f->black);

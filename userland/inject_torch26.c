@@ -2617,6 +2617,64 @@ video_stabilization_type(__unused id self, __unused SEL selector)
 	return 0;
 }
 
+/*
+ * On V53 (iPhone18,1) without SmartFraming/BWCinematicFramingNode, FigCaptureCameraRequires180DegreesRotation
+ * returns 0 while AVCaptureConnection still advertises videoDeviceOrientationCorrectionSupported=YES.
+ * When Camera.app enables deviceOrientationCorrectionEnabled=YES on its front preview connection,
+ * FigVideoCaptureConnectionConfiguration::_transformWithSourceDimensions: subtracts 180 (0 -> -180)
+ * unnormalized, causing BWPreviewStitcherNode's VTRotation lookup to fail (0 deg pixels) while
+ * AVCaptureVideoPreviewLayer rotates the preview CALayer by +180 deg — splitting live viewfinder
+ * 180 deg away from saved stills, recorded video, and 3rd-party SDKs (WeChat).
+ * Suppressing deviceOrientationCorrectionEnabled -> NO inside cameracaptured keeps preview and
+ * output transforms strictly aligned (0 deg) on upright HAL pixels (REDWOOD_FRONT_ISP_ROT=270).
+ */
+static IMP original_vid_cfg_doc;
+static IMP original_preview_stitcher_set_rot;
+
+static bool
+vid_cfg_keep_doc_override(void)
+{
+	const char *env = getenv("REDWOOD_KEEP_DOC");
+	if (env != NULL && env[0] != '\0' && env[0] != '0') {
+		return true;
+	}
+	return access("/private/var/tmp/redwood_keep_doc", F_OK) == 0;
+}
+
+static BOOL
+vid_cfg_device_orientation_correction_enabled(id self, SEL selector)
+{
+	BOOL orig = NO;
+	if (original_vid_cfg_doc != NULL) {
+		orig = ((BOOL (*)(id, SEL))original_vid_cfg_doc)(self, selector);
+	}
+	if (orig && in_cameracaptured() && !vid_cfg_keep_doc_override()) {
+		static uint32_t suppressed_logged = 0u;
+		if (__atomic_exchange_n(&suppressed_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+			say("redwood: media: suppressed FigVideoCaptureConnectionConfiguration deviceOrientationCorrectionEnabled=1 -> 0 (prevents V53 -180deg preview flip)\n");
+		}
+		return NO;
+	}
+	return orig;
+}
+
+static void
+preview_stitcher_set_rot(id self, SEL selector, int degrees)
+{
+	if (original_preview_stitcher_set_rot != NULL) {
+		((void (*)(id, SEL, int))original_preview_stitcher_set_rot)(self, selector, degrees);
+	}
+	if (in_cameracaptured()) {
+		static int last_deg = 9999;
+		static uint32_t log_cnt = 0u;
+		int prev = __atomic_exchange_n(&last_deg, degrees, __ATOMIC_RELAXED);
+		uint32_t n = __atomic_fetch_add(&log_cnt, 1u, __ATOMIC_RELAXED);
+		if (n < 8u || prev != degrees) {
+			say("redwood: media: BWPreviewStitcherNode setRotationDegrees:%d\n", degrees);
+		}
+	}
+}
+
 #define ERROR_NO_SUCH_THING 1852797029 /* 'nope' */
 
 static IMP original_audio_source_start;
@@ -4536,6 +4594,10 @@ static struct replacement {
 	  (IMP)video_stabilization_method, NULL, true, false },
 	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationType",
 	  (IMP)video_stabilization_type, NULL, true, false },
+	{ "FigVideoCaptureConnectionConfiguration", "deviceOrientationCorrectionEnabled",
+	  (IMP)vid_cfg_device_orientation_correction_enabled, &original_vid_cfg_doc, true, false },
+	{ "BWPreviewStitcherNode", "setRotationDegrees:",
+	  (IMP)preview_stitcher_set_rot, &original_preview_stitcher_set_rot, true, false },
 	{ "FigCaptureStillImageSettings", "qualityPrioritization",
 	  (IMP)quality_prioritization, &original_quality_prioritization, true, false },
 	{ "BWGNRNode", "prepareForCurrentConfigurationToBecomeLive",

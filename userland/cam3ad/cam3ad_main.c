@@ -1102,6 +1102,7 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 	st->aec_settled_cnt = 0u;
 	st->last_aec_exp_ns = req->init_exp_ns > 0u ? req->init_exp_ns : 16665625ULL;
 	st->last_aec_gain = req->init_gain >= 1.0f ? req->init_gain : 3.0f;
+	st->last_digital_gain = 1.0f;
 	st->last_lux = 250.0f;
 	st->last_cct = 5000.0f;
 	st->last_adrc = 1.0f;
@@ -1441,9 +1442,14 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 	/* ---- 1. Stock AEC + AECXCore ---- */
 	if ((req->flags & CAM3AD_F_RUN_AEC) != 0u && st->aec != NULL) {
 		/* Dynamic Auto-FPS ceiling sync: toggle Stock AECXCore FPSRange (type=8) between
-		 * [fps_min..30.0] indoors and [fps_min..fps_max] in bright light without session reset! */
-		float want_fps_max = ((req->flags & CAM3AD_F_CAP_FPS_30) != 0u)
-		    ? fminf(st->last_fps_max, 30.0f) : st->last_fps_max;
+		 * [fps_min..15.0] (Front UDC dim), [fps_min..30.0] (Rear 60fps photo dim), and
+		 * [fps_min..fps_max] in bright light without session reset! */
+		float want_fps_max = st->last_fps_max;
+		if ((req->flags & CAM3AD_F_CAP_FPS_15) != 0u) {
+			want_fps_max = fminf(st->last_fps_max, 15.0f);
+		} else if ((req->flags & CAM3AD_F_CAP_FPS_30) != 0u) {
+			want_fps_max = fminf(st->last_fps_max, 30.0f);
+		}
 		if (want_fps_max < st->last_fps_min) {
 			want_fps_max = st->last_fps_min;
 		}
@@ -1563,15 +1569,32 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 			float dg = (isfinite(exp_items[0].digitalGain) && exp_items[0].digitalGain >= 1.0f && exp_items[0].digitalGain <= 4.0f)
 			    ? exp_items[0].digitalGain : 1.0f;
 
-			/* Hard-clamp AEC linearGain <= sensor max_gain (63.75x) to prevent dark-scene 256x overshoot */
+			/* Hard-clamp AEC linearGain <= sensor max_gain (OV50E40 63.75x, OV16A1Q 15.5x).
+			 * On Front UDC OV16A1Q (sid==2, Stock ISO 6400 = 15.5x analog * 4.0x ISP digital),
+			 * Stock com.qti.stats.aec.so reports combined total linearGain while leaving
+			 * digitalGain=1.0; split overflow above max_g into ISP digital_gain <= 4.0x and
+			 * store total applied EV (exp * out_gain * dg) in aec_hist_ev so AECXCore tracks
+			 * true post-digital-gain luminance without runaway oscillation. */
 			float max_g = (st->max_gain >= 1.0f) ? st->max_gain : 63.75f;
 			float out_gain = exp_items[0].linearGain;
 			if (out_gain > max_g) {
+				if (st->active_sensor_id == 2u) {
+					float over_dg = dg * (out_gain / max_g);
+					if (!isfinite(over_dg) || over_dg < 1.0f) {
+						over_dg = 1.0f;
+					} else if (over_dg > 4.0f) {
+						over_dg = 4.0f;
+					}
+					dg = over_dg;
+				}
 				out_gain = max_g;
 			}
 
-			double prev_ev = (double)st->last_aec_exp_ns * (double)st->last_aec_gain;
-			double next_ev = (double)exp_items[0].exposureTimeNs * (double)out_gain;
+			double prev_dg = (st->active_sensor_id == 2u && isfinite(st->last_digital_gain) &&
+			    st->last_digital_gain >= 1.0f) ? (double)st->last_digital_gain : 1.0;
+			double cur_dg_ev = (st->active_sensor_id == 2u) ? (double)dg : 1.0;
+			double prev_ev = (double)st->last_aec_exp_ns * (double)st->last_aec_gain * prev_dg;
+			double next_ev = (double)exp_items[0].exposureTimeNs * (double)out_gain * cur_dg_ev;
 			if (st->aec_steps > 0u && prev_ev > 1.0 && fabs(next_ev - prev_ev) <= 0.035 * prev_ev) {
 				st->aec_settled_cnt++;
 			} else {

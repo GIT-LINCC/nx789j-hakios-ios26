@@ -1795,6 +1795,8 @@ stream_switch_rot_cached(struct cam_flag_ttl_slot *slot, const char *env_name, c
 	}
 	char buf[16];
 	const char *rv = rigging_switch_value(env_name, path, buf, sizeof(buf));
+	/* NX789J OV16A1Q: silicon-verified with Camera.app (BWPreviewStitcherNode rot=0,
+	 * deviceOrientationCorrectionEnabled=0) that rdeg=90 renders upright in portrait. */
 	int rdeg = 90;
 	if (rv != NULL) {
 		int parsed = atoi(rv);
@@ -5246,6 +5248,7 @@ struct cam_warm_state {
 	float    lux;
 	float    cct;
 	float    drc;
+	float    digital;
 	bool     lowlight_30fps;
 };
 
@@ -5298,6 +5301,7 @@ cam_warm_save(uint32_t sensor, uint32_t active_mode, const struct redwood_camera
 	w.lux = isfinite(lux) ? lux : -1.0f;
 	w.cct = isfinite(cct) ? cct : -1.0f;
 	w.drc = (isfinite(isp->drc) && isp->drc >= 1.0f && isp->drc <= 3.0f) ? isp->drc : 1.0f;
+	w.digital = (isfinite(isp->digital) && isp->digital >= 1.0f && isp->digital <= 4.0f) ? isp->digital : 1.0f;
 	w.lowlight_30fps = lowlight_30fps;
 
 	pthread_mutex_lock(&g_cam_warm_lock);
@@ -5391,7 +5395,7 @@ cam_warm_load_or_cross_sensor(uint32_t sensor, struct cam_warm_state *out, bool 
 
 static bool
 cam_warm_apply_pre(int device, uint32_t sensor, uint32_t active_mode,
-    const struct redwood_camera_profile *profile, bool photo_60fps_dyn,
+    const struct redwood_camera_profile *profile, bool allow_lowlight_autofps,
     const struct cam_warm_state *w, struct isp *isp, struct af *af,
     float *lux_io, float *cct_io, cam3ad_autofps_state_t *auto_fps)
 {
@@ -5409,6 +5413,9 @@ cam_warm_apply_pre(int device, uint32_t sensor, uint32_t active_mode,
 	if (w->drc >= 1.0f) {
 		isp_set_drc_direct(isp, w->drc);
 	}
+	if (sensor == 2u && isfinite(w->digital) && w->digital >= 1.0f && w->digital <= 4.0f) {
+		isp->digital = w->digital;
+	}
 	if (lux_io != NULL && w->lux >= 0.0f) {
 		*lux_io = w->lux;
 	}
@@ -5416,7 +5423,7 @@ cam_warm_apply_pre(int device, uint32_t sensor, uint32_t active_mode,
 		*cct_io = w->cct;
 	}
 	if (auto_fps != NULL) {
-		auto_fps->lowlight_30fps = photo_60fps_dyn && w->lowlight_30fps;
+		auto_fps->lowlight_30fps = allow_lowlight_autofps && w->lowlight_30fps;
 		auto_fps->enter_streak = 0u;
 		auto_fps->exit_streak = 0u;
 	}
@@ -5436,9 +5443,10 @@ cam_warm_apply_pre(int device, uint32_t sensor, uint32_t active_mode,
 	    w->line_ns > 0u && w->fll_min > w->margin) {
 		uint32_t max_fll = 0u;
 		if (sensor == 2u) {
-			max_fll = w->fll_min;
+			max_fll = (allow_lowlight_autofps && auto_fps != NULL && auto_fps->lowlight_30fps)
+			    ? (w->fll_min * 2u) : w->fll_min;
 		} else if (profile->fps_milli >= 55000u) {
-			max_fll = (photo_60fps_dyn && auto_fps != NULL && auto_fps->lowlight_30fps)
+			max_fll = (allow_lowlight_autofps && auto_fps != NULL && auto_fps->lowlight_30fps)
 			    ? (w->fll_min * 2u) : w->fll_min;
 		}
 		uint32_t w_lines = 0u, w_gain = 0u, w_vts = 0u;
@@ -5735,7 +5743,8 @@ worker(void *context)
 	}
 	bool warm_cross_sensor = false;
 	if (cam_warm_load_or_cross_sensor(s->camera->sensor, &warm_snap, &warm_cross_sensor)) {
-		bool init_dyn = (active_mode == 4060u && init_max_fps <= 35.0);
+		bool init_dyn = (active_mode == 4060u && init_max_fps <= 35.0) ||
+		    (s->camera->sensor == 2u && !init_video_rec && init_max_fps <= 35.0);
 		warm_exp_applied = cam_warm_apply_pre(device, s->camera->sensor, active_mode,
 		    &profile, init_dyn, &warm_snap, &isp, &af, &lux, &cct, &auto_fps);
 		if (warm_cross_sensor) {
@@ -5917,8 +5926,10 @@ worker(void *context)
 			if (cam_warm_load_or_cross_sensor(s->camera->sensor, &warm_snap, NULL)) {
 				pthread_mutex_lock(&s->lock);
 				double sw_max_fps = s->max_fps;
+				bool sw_video_rec = s->video_recording;
 				pthread_mutex_unlock(&s->lock);
-				bool sw_dyn = (active_mode == 4060u && sw_max_fps <= 35.0);
+				bool sw_dyn = (active_mode == 4060u && sw_max_fps <= 35.0) ||
+				    (s->camera->sensor == 2u && !sw_video_rec && sw_max_fps <= 35.0);
 				warm_exp_applied = cam_warm_apply_pre(device, s->camera->sensor, active_mode,
 				    &profile, sw_dyn, &warm_snap, &isp, &af, &lux, &cct, &auto_fps);
 			}
@@ -6182,18 +6193,20 @@ worker(void *context)
 		uint32_t a3_div = a3_warmup ? hfr_div : (hfr_div * 2u);
 		bool run_3a = !in_mfnr_burst && (pre_frames == 0 || (pre_frames % a3_div) == 0 || sensor_changed || flash_busy);
 		bool photo_60fps_dyn = (active_mode == 4060u && max_fps_cur <= 35.0);
-		if (!photo_60fps_dyn) {
+		bool front_30fps_dyn = (f->sensor == 2u && !video_rec_snap && max_fps_cur <= 35.0);
+		if (!photo_60fps_dyn && !front_30fps_dyn) {
 			auto_fps.lowlight_30fps = false;
 			auto_fps.enter_streak = 0u;
 			auto_fps.exit_streak = 0u;
 		}
 
-		/* Lock VTS to frame_lines_min in locked 60/120/240fps HFR modes AND on Front UDC OV16A1Q
-		 * (sensor==2) so indoor selfies stay locked at 30.0 fps (never drop to vts=5880 20fps).
-		 * In Smart Auto-FPS Photo mode (4060, max_fps<=35): hold VTS=fll_min (60fps) in bright
-		 * light and dynamically relax up to 2x fll_min (30fps, ET<=33.2ms) indoors! */
+		/* Lock VTS to frame_lines_min in locked 60/120/240fps HFR modes & Front video recording.
+		 * In Smart Auto-FPS modes:
+		 *   - Front UDC OV16A1Q (sensor==2, !video_rec): 30fps bright <-> 15fps dim (VTS<=7840, ET<=66.6ms)
+		 *   - Rear OV50E40 Photo (4060, max_fps<=35):   60fps bright <-> 30fps dim (VTS<=6256, ET<=33.2ms) */
 		if (f->sensor == 2u) {
-			isp.max_frame_lines = f->frame_lines_min;
+			isp.max_frame_lines = (front_30fps_dyn && auto_fps.lowlight_30fps)
+			    ? (f->frame_lines_min * 2u) : f->frame_lines_min;
 		} else if (profile.fps_milli >= 55000u) {
 			isp.max_frame_lines = (photo_60fps_dyn && auto_fps.lowlight_30fps)
 			    ? (f->frame_lines_min * 2u) : f->frame_lines_min;
@@ -6354,7 +6367,8 @@ worker(void *context)
 					    (eff_awb_lock ? 0u : CAM3AD_F_RUN_AWB) |
 					    ((ae_pend || eff_ae_lock) ? 0u : CAM3AD_F_RUN_AEC) |
 					    (isp.flash_on ? CAM3AD_F_FLASH_ON : 0u) |
-					    ((photo_60fps_dyn && auto_fps.lowlight_30fps) ? CAM3AD_F_CAP_FPS_30 : 0u);
+					    ((photo_60fps_dyn && auto_fps.lowlight_30fps) ? CAM3AD_F_CAP_FPS_30 : 0u) |
+					    ((front_30fps_dyn && auto_fps.lowlight_30fps) ? CAM3AD_F_CAP_FPS_15 : 0u);
 					uint64_t cur_exp_ns = (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;
 					cam3ad_step_3a_resp_t r3a;
 					if ((sflags & (CAM3AD_F_RUN_AWB | CAM3AD_F_RUN_AEC)) == 0u) {
@@ -6382,31 +6396,60 @@ worker(void *context)
 							lux = r3a.lux_index;
 							isp_set_drc_direct(&isp, r3a.adrc_gain);
 							bool prev_ll = auto_fps.lowlight_30fps;
-							bool next_ll = cam3ad_autofps_update(&auto_fps,
-							    photo_60fps_dyn && !flash_busy,
-							    r3a.next_exp_ns, r3a.next_gain,
-							    f->frame_lines_min, f->line_ns,
-							    s->frames < 4u);
-							if (photo_60fps_dyn) {
+							bool next_ll = false;
+							if (front_30fps_dyn) {
+								float tot_g = r3a.next_gain *
+								    ((isfinite(r3a.digital_gain) && r3a.digital_gain >= 1.0f)
+								        ? r3a.digital_gain : 1.0f);
+								next_ll = cam3ad_autofps_front_update(&auto_fps, !flash_busy,
+								    r3a.next_exp_ns, tot_g, f->frame_lines_min, f->line_ns,
+								    s->frames < 4u);
 								isp.max_frame_lines = next_ll
 								    ? (f->frame_lines_min * 2u) : f->frame_lines_min;
 								if (next_ll != prev_ll) {
-									say("stream: auto-fps s%u mode %u -> %s (VTS<=%u, raw ET=%.2fms G=%.2fx Lux=%.1f)",
+									say("stream: auto-fps s%u mode %u -> %s (VTS<=%u, raw ET=%.2fms G=%.2fx dg=%.2fx Lux=%.1f)",
 									    f->sensor, active_mode,
-									    next_ll ? "30fps-lowlight" : "60fps-bright",
+									    next_ll ? "15fps-lowlight" : "30fps-bright",
 									    isp.max_frame_lines,
-									    (double)r3a.next_exp_ns * 1e-6, r3a.next_gain, r3a.lux_index);
+									    (double)r3a.next_exp_ns * 1e-6, r3a.next_gain,
+									    r3a.digital_gain, r3a.lux_index);
+								}
+							} else {
+								next_ll = cam3ad_autofps_update(&auto_fps,
+								    photo_60fps_dyn && !flash_busy,
+								    r3a.next_exp_ns, r3a.next_gain,
+								    f->frame_lines_min, f->line_ns,
+								    s->frames < 4u);
+								if (photo_60fps_dyn) {
+									isp.max_frame_lines = next_ll
+									    ? (f->frame_lines_min * 2u) : f->frame_lines_min;
+									if (next_ll != prev_ll) {
+										say("stream: auto-fps s%u mode %u -> %s (VTS<=%u, raw ET=%.2fms G=%.2fx Lux=%.1f)",
+										    f->sensor, active_mode,
+										    next_ll ? "30fps-lowlight" : "60fps-bright",
+										    isp.max_frame_lines,
+										    (double)r3a.next_exp_ns * 1e-6, r3a.next_gain, r3a.lux_index);
+									}
 								}
 							}
 							uint64_t eff_exp_ns = r3a.next_exp_ns;
 							float eff_gain = r3a.next_gain;
-							if (photo_60fps_dyn && next_ll) {
+							float eff_dg = r3a.digital_gain;
+							if (front_30fps_dyn && next_ll) {
+								float eff_tot_g = eff_gain *
+								    ((isfinite(eff_dg) && eff_dg >= 1.0f) ? eff_dg : 1.0f);
+								if (cam3ad_autofps_remap_exposure(true, f,
+								    isp.max_frame_lines, &eff_exp_ns, &eff_tot_g)) {
+									eff_gain = eff_tot_g;
+									eff_dg = 1.0f;
+								}
+							} else if (photo_60fps_dyn && next_ll) {
 								(void)cam3ad_autofps_remap_exposure(true, f,
 								    isp.max_frame_lines, &eff_exp_ns, &eff_gain);
 							}
 							uint32_t q_lines = 0u, q_gain = 0u, q_vts = 0u;
 							float q_dg = 1.0f;
-							if (cam3ad_quantize_exposure(eff_exp_ns, eff_gain, r3a.digital_gain,
+							if (cam3ad_quantize_exposure(eff_exp_ns, eff_gain, eff_dg,
 							    f, isp.max_frame_lines, &q_lines, &q_gain, &q_vts, &q_dg)) {
 								isp.digital = q_dg;
 								isp.asked_lines = q_lines;
@@ -6436,10 +6479,10 @@ worker(void *context)
 						    s->frames == 30 || s->frames == 60 || (s->frames % 300) == 0) {
 							const cam3ad_step_3a_resp_t *al = (r3a.aec_valid || !last_aec_log.aec_valid)
 							    ? &r3a : &last_aec_log;
-							say("cam3ad: s%u f=%llu (%uus) aec=%u(pend=%u Lux=%.1f ISO=%u ET=%.2fms G=%.2fx ADRC=%.2f st=%u) awb=%u(R=%.3f B=%.3f CCT=%uK st=%u) ccm=%u(%.2f,%.2f,%.2f)",
+							say("cam3ad: s%u f=%llu (%uus) aec=%u(pend=%u Lux=%.1f ISO=%u ET=%.2fms G=%.2fx dg=%.2fx ADRC=%.2f st=%u) awb=%u(R=%.3f B=%.3f CCT=%uK st=%u) ccm=%u(%.2f,%.2f,%.2f)",
 							    f->sensor, (unsigned long long)f->sequence, r3a.proc_us,
 							    al->aec_valid, ae_pend ? 1u : 0u, al->lux_index, al->iso,
-							    (double)al->next_exp_ns * 1e-6, al->next_gain, al->adrc_gain, al->aec_settled,
+							    (double)al->next_exp_ns * 1e-6, al->next_gain, isp.digital, al->adrc_gain, al->aec_settled,
 							    r3a.awb_valid, r3a.wb_r, r3a.wb_b, r3a.cct, r3a.awb_state,
 							    r3a.has_ccm, isp.ccm[0][0], isp.ccm[1][1], isp.ccm[2][2]);
 						}

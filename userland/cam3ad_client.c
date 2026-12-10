@@ -897,10 +897,11 @@ cam3ad_quantize_exposure(uint64_t next_exp_ns, float next_gain, float digital_ga
 	double want_gain = (double)next_gain * dg_in * clamp_scale;
 	if (want_gain < 1.0) want_gain = 1.0;
 
+	double max_digital = (f->sensor == 2u) ? 4.0 : 1.25;
 	double digital = 1.0;
 	if (want_gain > max_analog) {
 		digital = want_gain / max_analog;
-		if (digital > 1.25) digital = 1.25;
+		if (digital > max_digital) digital = max_digital;
 		want_gain = max_analog;
 	}
 	uint32_t gain_reg = (uint32_t)(want_gain * (double)f->gain_unity + 0.5);
@@ -954,6 +955,55 @@ cam3ad_autofps_update(cam3ad_autofps_state_t *st, bool enabled,
 			st->enter_streak++;
 			st->exit_streak = 0u;
 			uint32_t need = immediate_enter ? 1u : 4u;
+			if (st->enter_streak >= need) {
+				st->lowlight_30fps = true;
+				st->enter_streak = 0u;
+			}
+		} else {
+			st->enter_streak = 0u;
+		}
+	} else {
+		if (total_ev < exit_ev) {
+			st->exit_streak++;
+			st->enter_streak = 0u;
+			if (st->exit_streak >= 12u) {
+				st->lowlight_30fps = false;
+				st->exit_streak = 0u;
+			}
+		} else {
+			st->exit_streak = 0u;
+		}
+	}
+	return st->lowlight_30fps;
+}
+
+bool
+cam3ad_autofps_front_update(cam3ad_autofps_state_t *st, bool enabled,
+    uint64_t exp_ns, float total_gain, uint32_t fll_min, uint32_t line_ns, bool immediate_enter)
+{
+	if (st == NULL) {
+		return false;
+	}
+	if (!enabled || fll_min <= 16u || line_ns == 0u || exp_ns < 10000ULL ||
+	    !isfinite(total_gain) || total_gain < 0.99f) {
+		st->lowlight_30fps = false;
+		st->enter_streak = 0u;
+		st->exit_streak = 0u;
+		return false;
+	}
+
+	uint64_t base_max_exp_ns = (uint64_t)(fll_min - 16u) * (uint64_t)line_ns;
+	double total_ev = (double)exp_ns * (double)total_gain;
+	double enter_ev = (double)base_max_exp_ns * 12.0;
+	double exit_ev  = (double)base_max_exp_ns * 8.0;
+
+	if (!st->lowlight_30fps) {
+		bool want_enter = (exp_ns >= (base_max_exp_ns * 90ULL) / 100ULL && total_gain >= 12.0f) ||
+		    (total_ev >= enter_ev);
+		if (want_enter) {
+			st->enter_streak++;
+			st->exit_streak = 0u;
+			uint32_t need = immediate_enter ? 1u : 3u;
 			if (st->enter_streak >= need) {
 				st->lowlight_30fps = true;
 				st->enter_streak = 0u;

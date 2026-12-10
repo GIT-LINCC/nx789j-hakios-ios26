@@ -819,13 +819,38 @@ test_exposure_quantization(void)
 	chg = cam3ad_quantize_exposure(same_ns, same_g * 1.005f, 1.0f, &f, f.frame_lines_min, &lines, &gain, &vts, &dg);
 	assert(chg == false);
 
-	/* 5. Extreme dark: analog caps at 63.75x, digital caps at 1.25x */
+	/* 5. Extreme dark: Rear Wide (sensor=1) analog caps at 63.75x, digital caps at 1.25x */
 	chg = cam3ad_quantize_exposure(50000000ULL, 100.0f, 2.0f, &f, f.frame_lines_min, &lines, &gain, &vts, &dg);
 	assert(chg == true);
 	assert(gain == f.gain_max);
 	assert(fabsf(dg - 1.25f) < 1e-4f);
 
-	printf("  [PASS] cam3ad_quantize_exposure (30fps/20fps/HFR-lock/hysteresis/digital-cap)\n");
+	/* 6. Front UDC OV16A1Q (sensor=2): 15.5x analog + up to 4.0x ISP digital (Stock ISO 6400) + 15fps VTS=7840 */
+	struct redwood_camera_frame ff;
+	memset(&ff, 0, sizeof(ff));
+	ff.sensor = 2u;
+	ff.line_ns = 8522u;
+	ff.frame_lines_min = 3920u;
+	ff.frame_lines_max = 65534u;
+	ff.margin = 16u;
+	ff.gain_unity = 256u;
+	ff.gain_max = 3968u; /* 15.50x */
+	ff.exposure_lines = 3904u;
+	ff.gain = 3968u;
+	ff.frame_lines = 3920u;
+
+	chg = cam3ad_quantize_exposure(66600000ULL, 15.5f, 3.5f, &ff, ff.frame_lines_min * 2u, &lines, &gain, &vts, &dg);
+	assert(chg == true);
+	assert(lines >= 7810u && lines <= 7824u);
+	assert(vts == lines + ff.margin);
+	assert(gain == ff.gain_max);
+	assert(fabsf(dg - 3.5f) < 1e-3f);
+
+	chg = cam3ad_quantize_exposure(66600000ULL, 80.0f, 1.0f, &ff, ff.frame_lines_min * 2u, &lines, &gain, &vts, &dg);
+	assert(gain == ff.gain_max);
+	assert(fabsf(dg - 4.0f) < 1e-4f);
+
+	printf("  [PASS] cam3ad_quantize_exposure (30fps/20fps/HFR-lock/hysteresis/digital-cap/front-udc-iso6400)\n");
 }
 
 static uint32_t
@@ -1039,6 +1064,55 @@ test_v12_cxa_guard_autofps_and_warmstart(void)
 	float qd = 0.0f;
 	assert(cam3ad_quantize_exposure((uint64_t)3112u * lns, 2.0f, 1.0f, &f4060, fll60, &ql, &qg, &qv, &qd));
 	assert(qv == 0u); /* kernel restores fll_min=3128 (60fps) */
+
+	/* 2b. Front UDC OV16A1Q Smart Auto-FPS (30fps bright <-> 15fps dim with hysteresis + EV remap + dg<=4x) */
+	cam3ad_autofps_state_t fafps;
+	memset(&fafps, 0, sizeof(fafps));
+	const uint32_t fll_f30 = 3920u, lns_f = 8522u;
+	const uint64_t f30_max_ns = (uint64_t)(fll_f30 - 16u) * (uint64_t)lns_f; /* 33.27ms */
+	/* Bright / normal room stays 30fps */
+	for (int i = 0; i < 10; i++) {
+		assert(!cam3ad_autofps_front_update(&fafps, true, 15000000ULL, 4.0f, fll_f30, lns_f, false));
+		assert(!cam3ad_autofps_front_update(&fafps, true, f30_max_ns, 10.0f, fll_f30, lns_f, false));
+	}
+	/* Dim room (ET=33.27ms, tot_g=46.5x): enters 15fps on tick 3 */
+	assert(!cam3ad_autofps_front_update(&fafps, true, f30_max_ns, 46.5f, fll_f30, lns_f, false));
+	assert(!cam3ad_autofps_front_update(&fafps, true, f30_max_ns, 46.5f, fll_f30, lns_f, false));
+	assert(cam3ad_autofps_front_update(&fafps, true, f30_max_ns, 46.5f, fll_f30, lns_f, false));
+	/* Hysteresis band (EV = 66.54ms * 5.0x = 33.27ms * 10.0x, between 8x and 12x) stays 15fps */
+	for (int i = 0; i < 20; i++) {
+		assert(cam3ad_autofps_front_update(&fafps, true, f30_max_ns * 2ULL, 5.0f, fll_f30, lns_f, false));
+	}
+	/* Bright recovery (EV = 33.27ms * 6.0x < 33.27ms * 8.0x): exits after 12 sustained ticks */
+	for (int i = 0; i < 11; i++) {
+		assert(cam3ad_autofps_front_update(&fafps, true, f30_max_ns, 6.0f, fll_f30, lns_f, false));
+	}
+	assert(!cam3ad_autofps_front_update(&fafps, true, f30_max_ns, 6.0f, fll_f30, lns_f, false));
+	/* Immediate cold-start dim entry + disabled video-recording reset */
+	assert(cam3ad_autofps_front_update(&fafps, true, f30_max_ns, 46.5f, fll_f30, lns_f, true));
+	assert(!cam3ad_autofps_front_update(&fafps, false, f30_max_ns, 46.5f, fll_f30, lns_f, true));
+
+	/* EV-preserving front remap: 33.27ms * (15.5 * 3.0 = 46.5x) -> 66.54ms * 23.25x -> ana=15.5x, dg=1.50x */
+	struct redwood_camera_frame ff2;
+	memset(&ff2, 0, sizeof(ff2));
+	ff2.sensor = 2u;
+	ff2.line_ns = lns_f;
+	ff2.frame_lines_min = fll_f30;
+	ff2.frame_lines_max = 65534u;
+	ff2.margin = 16u;
+	ff2.gain_unity = 256u;
+	ff2.gain_max = 3968u;
+	ff2.exposure_lines = 3904u;
+	ff2.gain = 3968u;
+	ff2.frame_lines = fll_f30;
+	uint64_t fr_exp = f30_max_ns;
+	float fr_tot_g = 46.5f;
+	double fr_orig_ev = (double)fr_exp * (double)fr_tot_g;
+	assert(cam3ad_autofps_remap_exposure(true, &ff2, fll_f30 * 2u, &fr_exp, &fr_tot_g));
+	assert(fabs((double)fr_exp * (double)fr_tot_g - fr_orig_ev) / fr_orig_ev < 0.002);
+	assert(cam3ad_quantize_exposure(fr_exp, fr_tot_g, 1.0f, &ff2, fll_f30 * 2u, &ql, &qg, &qv, &qd));
+	assert(ql >= 7800u && ql <= 7824u && qv == ql + 16u);
+	assert(qg == 3968u && fabsf(qd - 1.50f) < 0.03f);
 
 	/* 3. Warm-start exposure conversion (same mode + cross-mode EV preservation) */
 	uint32_t wl = 0u, wg = 0u, wv = 0u;

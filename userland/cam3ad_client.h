@@ -169,6 +169,11 @@ typedef struct {
 bool cam3ad_autofps_update(cam3ad_autofps_state_t *st, bool enabled,
     uint64_t exp_ns, float gain, uint32_t fll_min, uint32_t line_ns, bool immediate_enter);
 
+/* Front UDC OV16A1Q Smart Auto-FPS (30fps <-> 15fps): enters 15fps (VTS<=7840, ET<=66.6ms)
+ * when total_gain >= 12x near 33.3ms ceiling, exits back to 30fps below 8x EV for 12 ticks. */
+bool cam3ad_autofps_front_update(cam3ad_autofps_state_t *st, bool enabled,
+    uint64_t exp_ns, float total_gain, uint32_t fll_min, uint32_t line_ns, bool immediate_enter);
+
 bool cam3ad_autofps_remap_exposure(bool lowlight_30fps, const struct redwood_camera_frame *f,
     uint32_t max_frame_lines, uint64_t *exp_ns_io, float *gain_io);
 

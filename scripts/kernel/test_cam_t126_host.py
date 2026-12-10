@@ -301,6 +301,41 @@ main(void)
 			isp_render_still_nv12(&isp, &f, raw_sharp, ybuf, 640u, uvbuf, 640u, 640u, 640u, 0u, 640u, false);
 			isp_enhance_still_nv12(&isp, &f, ybuf, 640u, uvbuf, 640u, 640u, 640u, false);
 			assert(ybuf[640u * 320u + 320u] > 10u);
+
+			/* Verify isp_render_bgra honors rotate_deg=90 vs rotate_deg=270 (180 deg apart)
+			 * using an asymmetrical top-left bright RAW10 quadrant! */
+			uint8_t *raw_quad = calloc((size_t)f.stride * f.height, 1);
+			assert(raw_quad != NULL);
+			for (uint32_t ry = 0; ry < f.height; ry++) {
+				uint8_t *dst = raw_quad + (size_t)ry * f.stride;
+				for (uint32_t rx = 0; rx < f.width; rx += 4u) {
+					uint16_t v = (rx < f.width / 4u && ry < f.height / 4u) ? 900u : 80u;
+					uint8_t hi = (uint8_t)(v >> 2);
+					uint8_t lo = (uint8_t)(v & 3u);
+					dst[0] = hi; dst[1] = hi; dst[2] = hi; dst[3] = hi;
+					dst[4] = (uint8_t)(lo | (lo << 2) | (lo << 4) | (lo << 6));
+					dst += 5;
+				}
+			}
+			const uint32_t qw = 128u, qh = 128u;
+			uint8_t *qbgra = calloc((size_t)qw * qh * 4u, 1);
+			assert(qbgra != NULL);
+			/* 270 deg CW (90 deg CCW): top-left raw (x~0,y~0) -> bottom-left output (x~0,y~qh-1) */
+			isp.rotate_deg = 270;
+			isp_render_bgra(&isp, &f, raw_quad, qbgra, qw * 4u, qw, qh, 0u, qh);
+			uint8_t bl270 = qbgra[((qh - 8u) * qw + 8u) * 4u + 1u];
+			uint8_t tr270 = qbgra[(8u * qw + (qw - 8u)) * 4u + 1u];
+			uint8_t tl270 = qbgra[(8u * qw + 8u) * 4u + 1u];
+			assert(bl270 > 120u && tr270 < 60u && tl270 < 60u);
+			/* 90 deg CW: top-left raw (x~0,y~0) -> top-right output (x~qw-1,y~0), 180 deg opposite! */
+			isp.rotate_deg = 90;
+			isp_render_bgra(&isp, &f, raw_quad, qbgra, qw * 4u, qw, qh, 0u, qh);
+			uint8_t bl90 = qbgra[((qh - 8u) * qw + 8u) * 4u + 1u];
+			uint8_t tr90 = qbgra[(8u * qw + (qw - 8u)) * 4u + 1u];
+			uint8_t tl90 = qbgra[(8u * qw + 8u) * 4u + 1u];
+			assert(tr90 > 120u && bl90 < 60u && tl90 < 60u);
+			free(qbgra);
+			free(raw_quad);
 			isp.rotate_deg = 0;
 		}
 
@@ -1649,7 +1684,12 @@ def main():
     assert "cam3ad_lsc_init_ov50e40_ofe_hw(" in c3cli_src and "cam3ad_lsc_init_ov50e40_ofe_hw(" in stream_src, "missing Fix 4 silicon-exact SPG4 OFE_LSC alignment"
     assert "cam3ad_client_step_3a_full(" in stream_src, "missing Fix 3 independent AEC_BG client path"
     assert "cam_warm_apply_pre(" in stream_src and "cam3ad_autofps_update(" in stream_src, "missing v12 warm-start & Auto-FPS in camera_device_stream.inc"
-    print("  trial-155/156 v12 (__cxa_guard + warm-start + Auto-FPS + 1.80f/ltm=80/ofe_hw IQ) invariants PASS")
+    assert "CAM3AD_F_CAP_FPS_15" in cam3ad_src and "CAM3AD_F_CAP_FPS_15" in stream_src, "missing Front UDC 15fps Auto-FPS flag"
+    assert "cam3ad_autofps_front_update(" in c3cli_src and "cam3ad_autofps_front_update(" in stream_src, "missing Front UDC Auto-FPS state machine"
+    assert "int rdeg = 90;" in stream_src, "Front UDC OV16A1Q default ISP rotation must be 90 deg CW (silicon-verified upright)"
+    assert "vid_cfg_device_orientation_correction_enabled" in inj_src and "preview_stitcher_set_rot" in inj_src, "missing V53 preview orientation hook in inject_torch26.c"
+    assert "isp->rotate_deg == 90 || isp->rotate_deg == 270" in isp_src.split("isp_render_bgra(")[1][:600], "isp_render_bgra must honor 90/270 rotation"
+    print("  trial-155/156 v12 + Front UDC low-light/90-orient/BGRA-rot invariants PASS")
 
 
 if __name__ == "__main__":
