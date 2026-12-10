@@ -4487,6 +4487,398 @@ int hfs_vnop_rename (struct vnop_rename_args *args) {
  * been locked.  By taking the rsrc fork vnodes up front we ensure that they 
  * cannot be recycled, and that the situation mentioned above cannot happen.
  */
+static void
+hfs_rename_update_rsrc_identity(struct cnode *cp, struct vnode *vp, struct componentname *cnp)
+{
+	if (cp->c_rsrc_vp != NULLVP) {
+		char *rsrc_path = hfs_malloc_data(MAXPATHLEN);
+		int len = snprintf(rsrc_path, MAXPATHLEN, "%s%s", cnp->cn_nameptr, _PATH_RSRCFORKSPEC);
+		if (len < 0) {
+			len = 0;
+		} else if (len > MAXPATHLEN) {
+			len = MAXPATHLEN;
+		}
+		vnode_update_identity(cp->c_rsrc_vp, vp, rsrc_path, len, 0,
+		    (VNODE_UPDATE_NAME | VNODE_UPDATE_CACHE));
+		hfs_free_data(rsrc_path, MAXPATHLEN);
+	}
+}
+
+/*
+ * Atomic VFS_RENAME_SWAP for HFS+ supporting directories, regular files,
+ * symlinks, and cross-type swaps inside a single journal transaction.
+ */
+static int
+hfs_vnop_renamex_swap(struct vnop_renamex_args *ap)
+{
+	struct vnode *fdvp = ap->a_fdvp;
+	struct vnode *fvp = ap->a_fvp;
+	struct vnode *tdvp = ap->a_tdvp;
+	struct vnode *tvp = ap->a_tvp;
+	struct componentname *fcnp = ap->a_fcnp;
+	struct componentname *tcnp = ap->a_tcnp;
+	struct proc *p = vfs_context_proc(ap->a_context);
+	struct hfsmount *hfsmp = VTOHFS(tdvp);
+	struct cnode *fdcp = NULL, *fcp = NULL, *tdcp = NULL, *tcp = NULL;
+	struct cnode *error_cnode = NULL;
+	struct cat_desc from_desc, to_desc, tmp_desc;
+	struct cat_desc t_to_f_desc, f_to_t_desc;
+	struct cat_desc f_out_desc, t_out_desc;
+	cat_cookie_t cookie;
+	char tmpname[64];
+	int tmplen = 0;
+	int started_tr = 0, got_cookie = 0, dir_mod_set = 0;
+	int lockflags = 0;
+	int error = 0;
+
+	if (tvp == NULLVP) {
+		return ENOENT;
+	}
+	if (fvp == tvp) {
+		return 0;
+	}
+	if (fdvp == fvp || tdvp == fvp || fdvp == tvp || tdvp == tvp) {
+		return EINVAL;
+	}
+
+	error = hfs_lockfour(VTOC(fdvp), VTOC(fvp), VTOC(tdvp), VTOC(tvp),
+	    HFS_EXCLUSIVE_LOCK, &error_cnode);
+	if (error) {
+		return error;
+	}
+
+	fdcp = VTOC(fdvp);
+	fcp = VTOC(fvp);
+	tdcp = VTOC(tdvp);
+	tcp = VTOC(tvp);
+
+	if ((fdcp->c_flag & (C_NOEXISTS | C_DELETED)) ||
+	    (tdcp->c_flag & (C_NOEXISTS | C_DELETED)) ||
+	    (fcp->c_flag & (C_NOEXISTS | C_DELETED)) ||
+	    (tcp->c_flag & (C_NOEXISTS | C_DELETED)) ||
+	    !hfs_valid_cnode(hfsmp, fdvp, fcnp, fcp->c_fileid, NULL, &error) ||
+	    !hfs_valid_cnode(hfsmp, tdvp, tcnp, tcp->c_fileid, NULL, &error)) {
+		error = ENOENT;
+		goto out;
+	}
+
+	fdcp->c_flag |= C_DIR_MODIFICATION;
+	if (fdvp != tdvp) {
+		tdcp->c_flag |= C_DIR_MODIFICATION;
+	}
+	dir_mod_set = 1;
+
+	if (fcp->c_fileid == kHFSRootFolderID || tcp->c_fileid == kHFSRootFolderID) {
+		error = EINVAL;
+		goto out;
+	}
+
+	if ((fcp->c_bsdflags & (IMMUTABLE | APPEND)) ||
+	    (tcp->c_bsdflags & (IMMUTABLE | APPEND)) ||
+	    (fdcp->c_bsdflags & APPEND) ||
+	    (tdcp->c_bsdflags & APPEND)) {
+		error = EPERM;
+		goto out;
+	}
+
+	if ((fdcp->c_mode & S_ISTXT) &&
+	    suser(vfs_context_ucred(ap->a_context), NULL) &&
+	    (kauth_cred_getuid(vfs_context_ucred(ap->a_context)) != fdcp->c_uid) &&
+	    hfs_owner_rights(hfsmp, fcp->c_uid, vfs_context_ucred(ap->a_context), p, false)) {
+		error = EPERM;
+		goto out;
+	}
+	if ((tdcp->c_mode & S_ISTXT) &&
+	    suser(vfs_context_ucred(ap->a_context), NULL) &&
+	    (kauth_cred_getuid(vfs_context_ucred(ap->a_context)) != tdcp->c_uid) &&
+	    hfs_owner_rights(hfsmp, tcp->c_uid, vfs_context_ucred(ap->a_context), p, false)) {
+		error = EPERM;
+		goto out;
+	}
+
+	if (hfs_is_journal_file(hfsmp, fcp) || hfs_is_journal_file(hfsmp, tcp)) {
+		error = EPERM;
+		goto out;
+	}
+
+	if (fdvp != tdvp) {
+		if ((vnode_isdir(fvp) && (fcp->c_flag & C_HARDLINK)) ||
+		    (vnode_isdir(tvp) && (tcp->c_flag & C_HARDLINK))) {
+			error = EPERM;
+			goto out;
+		}
+	}
+
+	cache_purge(fvp);
+	cache_purge(tvp);
+
+	bzero(&from_desc, sizeof(from_desc));
+	from_desc.cd_nameptr = (const u_int8_t *)fcnp->cn_nameptr;
+	from_desc.cd_namelen = fcnp->cn_namelen;
+	from_desc.cd_parentcnid = fdcp->c_fileid;
+	from_desc.cd_flags = fcp->c_desc.cd_flags & ~(CD_HASBUF | CD_DECOMPOSED);
+	from_desc.cd_cnid = fcp->c_cnid;
+
+	bzero(&to_desc, sizeof(to_desc));
+	to_desc.cd_nameptr = (const u_int8_t *)tcnp->cn_nameptr;
+	to_desc.cd_namelen = tcnp->cn_namelen;
+	to_desc.cd_parentcnid = tdcp->c_fileid;
+	to_desc.cd_flags = tcp->c_desc.cd_flags & ~(CD_HASBUF | CD_DECOMPOSED);
+	to_desc.cd_cnid = tcp->c_cnid;
+
+	if ((error = hfs_start_transaction(hfsmp)) != 0) {
+		goto out;
+	}
+	started_tr = 1;
+
+	if ((error = cat_preflight(hfsmp, CAT_RENAME * 3, &cookie, p)) != 0) {
+		goto out;
+	}
+	got_cookie = 1;
+
+	lockflags = hfs_systemfile_lock(hfsmp, SFL_CATALOG, HFS_EXCLUSIVE_LOCK);
+
+	if (fdvp != tdvp) {
+		if (vnode_isdir(fvp) && (fcp->c_attr.ca_recflags & kHFSHasChildLinkMask) &&
+		    cat_check_link_ancestry(hfsmp, tdcp->c_fileid, 0)) {
+			error = EPERM;
+			hfs_systemfile_unlock(hfsmp, lockflags);
+			goto out;
+		}
+		if (vnode_isdir(tvp) && (tcp->c_attr.ca_recflags & kHFSHasChildLinkMask) &&
+		    cat_check_link_ancestry(hfsmp, fdcp->c_fileid, 0)) {
+			error = EPERM;
+			hfs_systemfile_unlock(hfsmp, lockflags);
+			goto out;
+		}
+		if (vnode_isdir(fvp) && cat_is_descendant(hfsmp, fcp->c_fileid, tdcp->c_fileid)) {
+			error = EINVAL;
+			hfs_systemfile_unlock(hfsmp, lockflags);
+			goto out;
+		}
+		if (vnode_isdir(tvp) && cat_is_descendant(hfsmp, tcp->c_fileid, fdcp->c_fileid)) {
+			error = EINVAL;
+			hfs_systemfile_unlock(hfsmp, lockflags);
+			goto out;
+		}
+	}
+
+	if (fcp->c_flag & C_HARDLINK) {
+		struct cat_desc hl_desc;
+		cnid_t real_cnid = 0;
+
+		bzero(&hl_desc, sizeof(hl_desc));
+		hl_desc.cd_nameptr = (const u_int8_t *)fcnp->cn_nameptr;
+		hl_desc.cd_namelen = fcnp->cn_namelen;
+		hl_desc.cd_parentcnid = fdcp->c_fileid;
+		hl_desc.cd_hint = fdcp->c_childhint;
+		hl_desc.cd_flags = fcp->c_desc.cd_flags & CD_ISDIR;
+		if (cat_lookup(hfsmp, &hl_desc, 0, 0, NULL, NULL, NULL, &real_cnid) != 0) {
+			error = ENOENT;
+			hfs_systemfile_unlock(hfsmp, lockflags);
+			goto out;
+		}
+		from_desc.cd_cnid = real_cnid;
+	}
+	if (tcp->c_flag & C_HARDLINK) {
+		struct cat_desc hl_desc;
+		cnid_t real_cnid = 0;
+
+		bzero(&hl_desc, sizeof(hl_desc));
+		hl_desc.cd_nameptr = (const u_int8_t *)tcnp->cn_nameptr;
+		hl_desc.cd_namelen = tcnp->cn_namelen;
+		hl_desc.cd_parentcnid = tdcp->c_fileid;
+		hl_desc.cd_hint = tdcp->c_childhint;
+		hl_desc.cd_flags = tcp->c_desc.cd_flags & CD_ISDIR;
+		if (cat_lookup(hfsmp, &hl_desc, 0, 0, NULL, NULL, NULL, &real_cnid) != 0) {
+			error = ENOENT;
+			hfs_systemfile_unlock(hfsmp, lockflags);
+			goto out;
+		}
+		to_desc.cd_cnid = real_cnid;
+	}
+
+	/* Find an unused temporary name in fdcp for the 3-way catalog swap. */
+	bzero(&tmp_desc, sizeof(tmp_desc));
+	int found_tmp = 0;
+	for (unsigned attempt = 0; attempt < 16; attempt++) {
+		tmplen = snprintf(tmpname, sizeof(tmpname), ".hfs_rswap_%u_%u_%u",
+		    (unsigned)fcp->c_fileid, (unsigned)tcp->c_fileid, attempt);
+		if (tmplen <= 0 || (size_t)tmplen >= sizeof(tmpname)) {
+			break;
+		}
+		tmp_desc.cd_nameptr = (const u_int8_t *)tmpname;
+		tmp_desc.cd_namelen = (size_t)tmplen;
+		tmp_desc.cd_parentcnid = fdcp->c_fileid;
+		tmp_desc.cd_flags = from_desc.cd_flags;
+		tmp_desc.cd_cnid = from_desc.cd_cnid;
+		if (cat_lookup(hfsmp, &tmp_desc, 0, 0, NULL, NULL, NULL, NULL) == ENOENT) {
+			found_tmp = 1;
+			break;
+		}
+	}
+	if (!found_tmp) {
+		error = EEXIST;
+		hfs_systemfile_unlock(hfsmp, lockflags);
+		goto out;
+	}
+
+	bzero(&t_to_f_desc, sizeof(t_to_f_desc));
+	t_to_f_desc.cd_nameptr = (const u_int8_t *)fcnp->cn_nameptr;
+	t_to_f_desc.cd_namelen = fcnp->cn_namelen;
+	t_to_f_desc.cd_parentcnid = fdcp->c_fileid;
+	t_to_f_desc.cd_flags = to_desc.cd_flags;
+	t_to_f_desc.cd_cnid = to_desc.cd_cnid;
+
+	bzero(&f_to_t_desc, sizeof(f_to_t_desc));
+	f_to_t_desc.cd_nameptr = (const u_int8_t *)tcnp->cn_nameptr;
+	f_to_t_desc.cd_namelen = tcnp->cn_namelen;
+	f_to_t_desc.cd_parentcnid = tdcp->c_fileid;
+	f_to_t_desc.cd_flags = from_desc.cd_flags;
+	f_to_t_desc.cd_cnid = from_desc.cd_cnid;
+
+	bzero(&f_out_desc, sizeof(f_out_desc));
+	bzero(&t_out_desc, sizeof(t_out_desc));
+
+	/* Step 1: f -> tmp (same parent fdcp) */
+	error = cat_rename(hfsmp, &from_desc, &fdcp->c_desc, &tmp_desc, NULL);
+	if (error) {
+		hfs_systemfile_unlock(hfsmp, lockflags);
+		goto out;
+	}
+
+	/* Step 2: t -> f's old slot (fdcp, fcnp) */
+	error = cat_rename(hfsmp, &to_desc, &fdcp->c_desc, &t_to_f_desc, &t_out_desc);
+	if (error) {
+		(void)cat_rename(hfsmp, &tmp_desc, &fdcp->c_desc, &from_desc, NULL);
+		hfs_systemfile_unlock(hfsmp, lockflags);
+		goto out;
+	}
+
+	/* Step 3: tmp (f) -> t's old slot (tdcp, tcnp) */
+	error = cat_rename(hfsmp, &tmp_desc, &tdcp->c_desc, &f_to_t_desc, &f_out_desc);
+	if (error) {
+		(void)cat_rename(hfsmp, &t_out_desc, &tdcp->c_desc, &to_desc, NULL);
+		cat_releasedesc(&t_out_desc);
+		(void)cat_rename(hfsmp, &tmp_desc, &fdcp->c_desc, &from_desc, NULL);
+		hfs_systemfile_unlock(hfsmp, lockflags);
+		goto out;
+	}
+
+	hfs_systemfile_unlock(hfsmp, lockflags);
+
+	if (fdcp->c_flag & C_NEG_ENTRIES) {
+		cache_purge_negatives(fdvp);
+		fdcp->c_flag &= ~C_NEG_ENTRIES;
+	}
+	if (fdvp != tdvp && (tdcp->c_flag & C_NEG_ENTRIES)) {
+		cache_purge_negatives(tdvp);
+		tdcp->c_flag &= ~C_NEG_ENTRIES;
+	}
+
+	replace_desc(fcp, &f_out_desc);
+	fcp->c_parentcnid = tdcp->c_fileid;
+	fcp->c_hint = 0;
+	fcp->c_touch_chgtime = TRUE;
+	if (fdvp != tdvp || !ISSET(fcp->c_attr.ca_recflags, kHFSHasDateAddedMask)) {
+		fcp->c_flag |= C_NEEDS_DATEADDED;
+	}
+	(void)hfs_update(fvp, 0);
+
+	replace_desc(tcp, &t_out_desc);
+	tcp->c_parentcnid = fdcp->c_fileid;
+	tcp->c_hint = 0;
+	tcp->c_touch_chgtime = TRUE;
+	if (fdvp != tdvp || !ISSET(tcp->c_attr.ca_recflags, kHFSHasDateAddedMask)) {
+		tcp->c_flag |= C_NEEDS_DATEADDED;
+	}
+	(void)hfs_update(tvp, 0);
+
+	if (fdvp != tdvp) {
+		if (vnode_isdir(fvp) && !vnode_isdir(tvp)) {
+			hfs_volupdate(hfsmp, VOL_RMDIR, (fdcp->c_cnid == kHFSRootFolderID));
+			hfs_volupdate(hfsmp, VOL_MKDIR, (tdcp->c_cnid == kHFSRootFolderID));
+			hfs_volupdate(hfsmp, VOL_RMFILE, (tdcp->c_cnid == kHFSRootFolderID));
+			hfs_volupdate(hfsmp, VOL_MKFILE, (fdcp->c_cnid == kHFSRootFolderID));
+			INC_FOLDERCOUNT(hfsmp, tdcp->c_attr);
+			DEC_FOLDERCOUNT(hfsmp, fdcp->c_attr);
+		} else if (!vnode_isdir(fvp) && vnode_isdir(tvp)) {
+			hfs_volupdate(hfsmp, VOL_RMFILE, (fdcp->c_cnid == kHFSRootFolderID));
+			hfs_volupdate(hfsmp, VOL_MKFILE, (tdcp->c_cnid == kHFSRootFolderID));
+			hfs_volupdate(hfsmp, VOL_RMDIR, (tdcp->c_cnid == kHFSRootFolderID));
+			hfs_volupdate(hfsmp, VOL_MKDIR, (fdcp->c_cnid == kHFSRootFolderID));
+			INC_FOLDERCOUNT(hfsmp, fdcp->c_attr);
+			DEC_FOLDERCOUNT(hfsmp, tdcp->c_attr);
+		}
+		if (vnode_isdir(fvp) &&
+		    (fcp->c_attr.ca_recflags & kHFSHasChildLinkMask) &&
+		    !(tdcp->c_attr.ca_recflags & kHFSHasChildLinkMask)) {
+			tdcp->c_attr.ca_recflags |= kHFSHasChildLinkMask;
+			(void)cat_set_childlinkbit(hfsmp, tdcp->c_parentcnid);
+		}
+		if (vnode_isdir(tvp) &&
+		    (tcp->c_attr.ca_recflags & kHFSHasChildLinkMask) &&
+		    !(fdcp->c_attr.ca_recflags & kHFSHasChildLinkMask)) {
+			fdcp->c_attr.ca_recflags |= kHFSHasChildLinkMask;
+			(void)cat_set_childlinkbit(hfsmp, fdcp->c_parentcnid);
+		}
+		if (ISSET(fcp->c_flag, C_HARDLINK)) {
+			hfs_relorigin(fcp, fdcp->c_fileid);
+			if (fdcp->c_fileid != fdcp->c_cnid) {
+				hfs_relorigin(fcp, fdcp->c_cnid);
+			}
+		}
+		if (ISSET(tcp->c_flag, C_HARDLINK)) {
+			hfs_relorigin(tcp, tdcp->c_fileid);
+			if (tdcp->c_fileid != tdcp->c_cnid) {
+				hfs_relorigin(tcp, tdcp->c_cnid);
+			}
+		}
+
+		tdcp->c_dirchangecnt++;
+		tdcp->c_flag |= C_MODIFIED;
+		tdcp->c_childhint = fcp->c_desc.cd_hint;
+		tdcp->c_touch_chgtime = TRUE;
+		tdcp->c_touch_modtime = TRUE;
+		hfs_incr_gencount(tdcp);
+		(void)hfs_update(tdvp, 0);
+	}
+
+	fdcp->c_dirchangecnt++;
+	fdcp->c_flag |= C_MODIFIED;
+	fdcp->c_childhint = tcp->c_desc.cd_hint;
+	fdcp->c_touch_chgtime = TRUE;
+	fdcp->c_touch_modtime = TRUE;
+	hfs_incr_gencount(fdcp);
+	(void)hfs_update(fdvp, 0);
+
+	vnode_update_identity(fvp, tdvp, tcnp->cn_nameptr, tcnp->cn_namelen,
+	    tcnp->cn_hash, (VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME));
+	vnode_update_identity(tvp, fdvp, fcnp->cn_nameptr, fcnp->cn_namelen,
+	    fcnp->cn_hash, (VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME));
+
+	hfs_rename_update_rsrc_identity(fcp, fvp, tcnp);
+	hfs_rename_update_rsrc_identity(tcp, tvp, fcnp);
+
+out:
+	if (got_cookie) {
+		cat_postflight(hfsmp, &cookie, p);
+	}
+	if (started_tr) {
+		hfs_end_transaction(hfsmp);
+	}
+	if (dir_mod_set) {
+		fdcp->c_flag &= ~C_DIR_MODIFICATION;
+		wakeup((caddr_t)&fdcp->c_flag);
+		if (fdvp != tdvp) {
+			tdcp->c_flag &= ~C_DIR_MODIFICATION;
+			wakeup((caddr_t)&tdcp->c_flag);
+		}
+	}
+	hfs_unlockfour(fdcp, fcp, tdcp, tcp);
+	return error;
+}
+
 int
 hfs_vnop_renamex(struct vnop_renamex_args *ap)
 {
@@ -4538,17 +4930,14 @@ hfs_vnop_renamex(struct vnop_renamex_args *ap)
 	
 	/* Check the flags first, so we can avoid grabbing locks if necessary */
 	if (ap->a_flags) {
-		/* These are the only flags we support for now */
-		if ((ap->a_flags & (VFS_RENAME_EXCL)) == 0) {
-			return ENOTSUP;	
-		}
-		
 		/* The rename flags are mutually exclusive for HFS+ */
 		switch (ap->a_flags & VFS_RENAME_FLAGS_MASK) {
-			case VFS_RENAME_EXCL: 
-				rename_exclusive = true;			
+			case VFS_RENAME_EXCL:
+				rename_exclusive = true;
 				break;
-			default: 
+			case VFS_RENAME_SWAP:
+				return hfs_vnop_renamex_swap(ap);
+			default:
 				return ENOTSUP;
 		}
 	}	

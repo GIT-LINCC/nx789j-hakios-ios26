@@ -1114,6 +1114,57 @@ exit:
 
 
 /*
+ * cat_is_descendant - return non-zero if start_cnid equals ancestor_cnid or
+ * lies inside ancestor_cnid's subtree (or if traversal hits an error/loop).
+ * Caller must hold SFL_CATALOG lock.
+ */
+int
+cat_is_descendant(struct hfsmount *hfsmp, cnid_t ancestor_cnid, cnid_t start_cnid)
+{
+	ExtendedVCB *vcb = HFSTOVCB(hfsmp);
+	FCB *fcb = GetFileControlBlock(vcb->catalogRefNum);
+	struct BTreeIterator *dir_iterator = NULL;
+	CatalogRecord *recp = NULL;
+	FSBufferDescriptor btdata;
+	u_int16_t datasize;
+	cnid_t pathcnid = start_cnid;
+	int result = 0;
+	int depth = 0;
+
+	if (ancestor_cnid == fsRtDirID || ancestor_cnid == pathcnid) {
+		return 1;
+	}
+	if (pathcnid <= fsRtDirID) {
+		return 0;
+	}
+
+	dir_iterator = hfs_malloc_type(struct BTreeIterator);
+	recp = hfs_malloc_type(CatalogRecord);
+	BDINIT(btdata, recp);
+
+	while (pathcnid > fsRtDirID) {
+		if (++depth > 4096) {
+			result = 1;
+			break;
+		}
+		buildthreadkey(pathcnid, (CatalogKey *)&dir_iterator->key);
+		if (BTSearchRecord(fcb, dir_iterator, &btdata, &datasize, NULL) != 0) {
+			result = 1;
+			break;
+		}
+		pathcnid = getparentcnid(recp);
+		if (pathcnid == ancestor_cnid || pathcnid == 0) {
+			result = 1;
+			break;
+		}
+	}
+
+	hfs_free_type(dir_iterator, struct BTreeIterator);
+	hfs_free_type(recp, CatalogRecord);
+	return result;
+}
+
+/*
  * cnode_rename - rename a catalog node
  *
  * Assumes that the target's directory exists.

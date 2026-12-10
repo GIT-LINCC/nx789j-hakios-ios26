@@ -376,6 +376,10 @@ extern int cat_rename (	struct hfsmount * hfsmp,
 			struct cat_desc * to_cdp,
 			struct cat_desc * cdp);
 
+extern int cat_is_descendant(struct hfsmount *hfsmp,
+			cnid_t ancestor_cnid,
+			cnid_t start_cnid);
+
 extern int cat_update (	struct hfsmount *hfsmp,
 			struct cat_desc *descp,
 			struct cat_attr *attrp,

@@ -4170,6 +4170,9 @@ hfs_vfs_getattr(struct mount *mp, struct vfs_attr *fsap, __unused vfs_context_t 
 #if VOL_CAP_INT_RENAME_EXCL
 			VOL_CAP_INT_RENAME_EXCL |
 #endif
+#if VOL_CAP_INT_RENAME_SWAP
+			VOL_CAP_INT_RENAME_SWAP |
+#endif
 #if VOL_CAP_INT_RENAME_SECLUDE
 			VOL_CAP_INT_RENAME_SECLUDE |
 #endif
@@ -4233,6 +4236,9 @@ hfs_vfs_getattr(struct mount *mp, struct vfs_attr *fsap, __unused vfs_context_t 
 			VOL_CAP_INT_MANLOCK |
 #if VOL_CAP_INT_RENAME_EXCL
 			VOL_CAP_INT_RENAME_EXCL |
+#endif
+#if VOL_CAP_INT_RENAME_SWAP
+			VOL_CAP_INT_RENAME_SWAP |
 #endif
 #if VOL_CAP_INT_RENAME_SECLUDE
 			VOL_CAP_INT_RENAME_SECLUDE |
