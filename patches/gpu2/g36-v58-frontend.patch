@@ -1,0 +1,1155 @@
+--- a/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -1302,8 +1302,563 @@
+ }
+ // For refusal texts: the compiler version loaded ("top", "Current", the version directory's number, "none") and stitched libraries made
+ // and refused.
++
++// =========================================================================
++// M36-1r2/M36-2r2/M36-3 (Wave 36 r2): Pure C++17 GLIR payload validator &
++// cache-key codec, write-swizzle / swizzleKey parity, OpenGL yInvert
++// coordinate transforms, blit pixel->NDC conversion, and late color-resolve
++// planning (host dual-compiler ASan+UBSan+TSan verified).
++// =========================================================================
++static constexpr uint32_t kM36GlirMaxBodyBytes = 64u << 20;
++static constexpr uint32_t kM36GlirMaxInputsBytes = 16u << 20;
++static constexpr uint32_t kM36GlvmCacheKeyType = 0x474c5633u; // 'GLV3' (r3 normalized AIR)
++static constexpr uint32_t kM36AirMajor = 2u;
++static constexpr uint32_t kM36AirMinor = 4u;
++static constexpr uint32_t kM36AirPatch = 0u;
++static constexpr size_t kM36MaxColorAttachments = 8u;
++static constexpr size_t kM36BlitQuadByteLength = 96u; // 6 vertices * float4
++static constexpr uint64_t kM36UsageShaderWrite = 2ull;   // MTLTextureUsageShaderWrite
++static constexpr uint64_t kM36UsageRenderTarget = 4ull;  // MTLTextureUsageRenderTarget
++static constexpr uint64_t kM36SwizzleChannelsDefault =
++    2ull | (3ull << 8) | (4ull << 16) | (5ull << 24);    // R=2, G=3, B=4, A=5
++
++static inline uint32_t m36ReadU32LE(const uint8_t *p) {
++ uint32_t v = 0;
++ memcpy(&v, p, sizeof v);
++ return v;
++}
++static inline void m36WriteU32LE(uint8_t *p, uint32_t v) {
++ memcpy(p, &v, sizeof v);
++}
++
++static inline bool m36ValidateGlirPayload(const void *glir,
++                                          const void *inputsData,
++                                          size_t inputsLen,
++                                          uint32_t &outBodyLen,
++                                          std::string *err) {
++ outBodyLen = 0u;
++ if(!glir) {
++  if(err) *err = "null GLIR pointer";
++  return false;
++ }
++ if(inputsLen > 0u && !inputsData) {
++  if(err) *err = "null GLIR inputsDescription with non-zero length";
++  return false;
++ }
++ if(inputsLen > kM36GlirMaxInputsBytes) {
++  if(err) *err = "GLIR inputsDescription exceeds 16 MiB cap";
++  return false;
++ }
++ const uint8_t *raw = static_cast<const uint8_t *>(glir);
++ const uint32_t bodyLen = m36ReadU32LE(raw);
++ if(bodyLen < 4u || bodyLen > kM36GlirMaxBodyBytes) {
++  if(err) *err = "invalid GLIR payload length";
++  return false;
++ }
++ outBodyLen = bodyLen;
++ return true;
++}
++
++static inline bool m36BuildGlirCacheKey(const void *glirBody,
++                                        uint32_t bodyLen,
++                                        const void *inputsData,
++                                        size_t inputsLen,
++                                        bool isGLES,
++                                        std::vector<uint8_t> &outKey,
++                                        std::string *err) {
++ outKey.clear();
++ if(!glirBody || bodyLen < 4u || bodyLen > kM36GlirMaxBodyBytes) {
++  if(err) *err = "invalid GLIR body for cache key";
++  return false;
++ }
++ if(inputsLen > kM36GlirMaxInputsBytes || (inputsLen > 0u && !inputsData)) {
++  if(err) *err = "invalid GLIR inputs for cache key";
++  return false;
++ }
++ const uint64_t total = 16ull + static_cast<uint64_t>(bodyLen) + static_cast<uint64_t>(inputsLen);
++ if(total > 0x10000000ull) {
++  if(err) *err = "GLIR cache key size overflow";
++  return false;
++ }
++ outKey.resize(static_cast<size_t>(total));
++ uint8_t *dst = outKey.data();
++ m36WriteU32LE(dst + 0u, kM36GlvmCacheKeyType);
++ m36WriteU32LE(dst + 4u, isGLES ? 1u : 0u);
++ m36WriteU32LE(dst + 8u, bodyLen);
++ m36WriteU32LE(dst + 12u, static_cast<uint32_t>(inputsLen));
++ memcpy(dst + 16u, glirBody, bodyLen);
++ if(inputsLen > 0u) memcpy(dst + 16u + bodyLen, inputsData, inputsLen);
++ return true;
++}
++
++static inline bool m36HasAirBitcodeMagic(const uint8_t *p, size_t len) {
++ if(!p || len < 4u) return false;
++ // Raw LLVM bitcode: 'B','C',0xc0,0xde
++ if(p[0] == 0x42u && p[1] == 0x43u && p[2] == 0xc0u && p[3] == 0xdeu) return true;
++ // Darwin bitcode wrapper: 0x0b17c0de (little-endian: 0xde,0xc0,0x17,0x0b)
++ if(p[0] == 0xdeu && p[1] == 0xc0u && p[2] == 0x17u && p[3] == 0x0bu) return true;
++ return false;
++}
++
++// M36-1r3: Closed-set AIR metadata normalization rules matching metal2vulkan-air/src/abi/module.rs
++// (strictly 0 metal2vulkan edits; keeps frozen NMB_RUNTIME_ID).
++static inline bool m36StrEq(const char *s, size_t len, const char *lit) {
++ if(!s || !lit) return false;
++ const size_t litLen = strlen(lit);
++ return len == litLen && memcmp(s, lit, litLen) == 0;
++}
++
++static inline bool m36IsAllowedAirNamedMetadata(const char *name, size_t len) {
++ if(!name || len == 0u) return false;
++ static const char *const kAllowed[] = {
++  "air.version",
++  "air.language_version",
++  "air.compile_options",
++  "air.kernel",
++  "air.vertex",
++  "air.fragment",
++  "air.object",
++  "air.mesh",
++  "air.function_constants",
++  "air.sampler_states",
++  "air.global_bindings",
++  "air.visible_function_references",
++  "air.visible",
++  "air.ci",
++  "air.signature",
++  "air.source_file_name",
++  "llvm.module.flags",
++  "llvm.ident",
++  "llvm.commandline",
++  "llvm_utils.workingdir",
++  "llvm_utils.sources",
++  "llvm.dbg.cu",
++ };
++ for(const char *cand : kAllowed) {
++  if(m36StrEq(name, len, cand)) return true;
++ }
++ return false;
++}
++
++static inline bool m36ShouldRewriteLanguageVersion(const char *lang, size_t len) {
++ return !m36StrEq(lang, len, "Metal");
++}
++
++static inline bool m36IsAllowedAirCompileOption(const char *opt, size_t len) {
++ if(!opt || len == 0u) return false;
++ static const char *const kAllowed[] = {
++  "air.compile.fast_math_enable",
++  "air.compile.fast_math_disable",
++  "air.compile.framebuffer_fetch_enable",
++  "air.compile.framebuffer_fetch_disable",
++  "air.compile.denorms_disable",
++ };
++ for(const char *cand : kAllowed) {
++  if(m36StrEq(opt, len, cand)) return true;
++ }
++ return false;
++}
++
++// Filters !air.compile_options operands: drops GL-only keys like air.compile.native_double_disable,
++// deduplicates repeats, and resolves enable/disable pairs (last wins) so metal2vulkan never raises
++// AbiError::UnknownKey or AbiError::BadValue.
++static inline std::vector<std::string> m36FilterCompileOptions(const std::vector<std::string> &rawOpts) {
++ int fastMath = 0;   // 0=unset, 1=enable, -1=disable
++ int fbFetch = 0;    // 0=unset, 1=enable, -1=disable
++ bool denormsDisable = false;
++ for(const auto &opt : rawOpts) {
++  if(opt == "air.compile.fast_math_enable") fastMath = 1;
++  else if(opt == "air.compile.fast_math_disable") fastMath = -1;
++  else if(opt == "air.compile.framebuffer_fetch_enable") fbFetch = 1;
++  else if(opt == "air.compile.framebuffer_fetch_disable") fbFetch = -1;
++  else if(opt == "air.compile.denorms_disable") denormsDisable = true;
++ }
++ std::vector<std::string> out;
++ if(fastMath > 0) out.emplace_back("air.compile.fast_math_enable");
++ else if(fastMath < 0) out.emplace_back("air.compile.fast_math_disable");
++ if(fbFetch > 0) out.emplace_back("air.compile.framebuffer_fetch_enable");
++ else if(fbFetch < 0) out.emplace_back("air.compile.framebuffer_fetch_disable");
++ if(denormsDisable) out.emplace_back("air.compile.denorms_disable");
++ return out;
++}
++
++// M36-2r2: AppleMetalGLRenderer!GLDTextureRec::updateDescriptor sets private SPI
++// [desc setWriteSwizzleEnabled:YES] alongside RenderTarget|ShaderRead usage and non-identity
++// swizzle (e.g. Depth32Float fmt 252, GL_RED/RG/RGB). Stripping base descriptor swizzle ONLY
++// when writeSwizzleEnabled is true prevents metal2vulkan Refusal::TextureSwizzleWithWrites
++// while preserving strict public Metal validation when writeSwizzleEnabled == NO.
++static inline bool m36ShouldStripWriteSwizzle(bool writeSwizzleEnabled,
++                                              uint64_t usage,
++                                              uint64_t packedSwizzleValue) {
++ if(!writeSwizzleEnabled) return false;
++ if((usage & (kM36UsageShaderWrite | kM36UsageRenderTarget)) == 0ull) return false;
++ return (packedSwizzleValue & 0xffffffffull) != kM36SwizzleChannelsDefault;
++}
++
++// M36-2r2: Metal.framework's _MTLTextureSwizzleChannelsToKey / _MTLTextureSwizzleKeyToChannels
++// are identity functions (ret): uint32_t key = r | (g << 8) | (b << 16) | (a << 24).
++static inline uint32_t m36TextureSwizzleKey(uint64_t packedSwizzleValue) {
++ return static_cast<uint32_t>(packedSwizzleValue & 0xffffffffull);
++}
++
++static inline void m36FlipViewportY(double vp[6], uint32_t targetH) {
++ if(!vp || targetH == 0u) return;
++ vp[1] = static_cast<double>(targetH) - vp[1];
++ vp[3] = -vp[3];
++}
++
++static inline void m36FlipScissorY(uint64_t sc[4], uint32_t targetH) {
++ if(!sc || targetH == 0u) return;
++ const uint64_t H = static_cast<uint64_t>(targetH);
++ const uint64_t y = sc[1] < H ? sc[1] : H;
++ const uint64_t maxH = H - y;
++ const uint64_t h = sc[3] < maxH ? sc[3] : maxH;
++ sc[1] = H - (y + h);
++ sc[3] = h;
++}
++
++static inline uint64_t m36FlipWinding(uint64_t winding, bool yInvert) {
++ if(!yInvert) return winding;
++ if(winding == 0ull) return 1ull; // MTLWindingClockwise -> CounterClockwise
++ if(winding == 1ull) return 0ull; // MTLWindingCounterClockwise -> Clockwise
++ return winding;
++}
++
++static inline bool m36TransformBlitVerticesToNdc(const void *srcBytes,
++                                                 size_t length,
++                                                 uint32_t targetW,
++                                                 uint32_t targetH,
++                                                 float outFloats[24]) {
++ if(!srcBytes || !outFloats || length != kM36BlitQuadByteLength || targetW == 0u || targetH == 0u)
++  return false;
++ float inFloats[24];
++ memcpy(inFloats, srcBytes, kM36BlitQuadByteLength);
++ for(size_t v = 0; v < 6u; ++v) {
++  const float x = inFloats[v * 4u + 0u];
++  const float y = inFloats[v * 4u + 1u];
++  const float z = inFloats[v * 4u + 2u];
++  const float w = inFloats[v * 4u + 3u];
++  if(!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(w))
++   return false;
++  if(std::fabs(w - 1.0f) > 1e-4f) return false;
++ }
++ const float invW = 2.0f / static_cast<float>(targetW);
++ const float invH = 2.0f / static_cast<float>(targetH);
++ for(size_t v = 0; v < 6u; ++v) {
++  outFloats[v * 4u + 0u] = inFloats[v * 4u + 0u] * invW - 1.0f;
++  outFloats[v * 4u + 1u] = 1.0f - inFloats[v * 4u + 1u] * invH;
++  outFloats[v * 4u + 2u] = inFloats[v * 4u + 2u];
++  outFloats[v * 4u + 3u] = 1.0f;
++ }
++ return true;
++}
++
++struct M36LateResolveEntry {
++ void *srcTex = nullptr;
++ uint64_t srcLevel = 0;
++ uint64_t srcSlice = 0;
++ uint64_t srcDepth = 0;
++ uint32_t srcSamples = 1;
++ void *dstTex = nullptr;
++ uint64_t dstLevel = 0;
++ uint64_t dstSlice = 0;
++ uint64_t dstDepth = 0;
++ uint32_t dstSamples = 1;
++ uint64_t dstFormat = 0;
++ uint32_t width = 0;
++ uint32_t height = 0;
++ uint8_t slot = 0;
++ bool yInvert = false;
++ bool active = false;
++ void *pipelineHandle = nullptr;
++};
++
++static inline bool m36NeedsShaderResolve(uint32_t srcSamples, uint32_t dstSamples, bool yInvert) {
++ return srcSamples > 1u || dstSamples > 1u || yInvert;
++}
++
++static inline uint64_t m36ResolveStoreActionForSlot(uint64_t rawAction, bool hasLateResolve, bool *outActive) {
++ if(outActive) *outActive = false;
++ if(!hasLateResolve) return rawAction;
++ // MTLStoreAction: DontCare=0, Store=1, MultisampleResolve=2, StoreAndMultisampleResolve=3, Unknown=4
++ if(rawAction == 2ull || rawAction == 3ull || rawAction == 4ull) {
++  if(outActive) *outActive = true;
++  return 1ull; // MTLStoreActionStore so source attachment is preserved for post-pass resolve
++ }
++ return rawAction;
++}
++
++class M36LateResolveState {
++public:
++ void setSlot(const M36LateResolveEntry &e) {
++  if(e.slot >= kM36MaxColorAttachments) return;
++  entries_[e.slot] = e;
++  present_[e.slot] = (e.srcTex != nullptr && e.dstTex != nullptr && e.width > 0u && e.height > 0u);
++ }
++ bool hasSlot(uint8_t slot) const {
++  return slot < kM36MaxColorAttachments && present_[slot];
++ }
++ uint64_t updateStoreAction(uint8_t slot, uint64_t rawAction) {
++  if(!hasSlot(slot)) return rawAction;
++  bool active = false;
++  const uint64_t mapped = m36ResolveStoreActionForSlot(rawAction, true, &active);
++  entries_[slot].active = active;
++  return mapped;
++ }
++ std::vector<M36LateResolveEntry> collectActive() const {
++  std::vector<M36LateResolveEntry> out;
++  for(size_t i = 0; i < kM36MaxColorAttachments; ++i) {
++   if(present_[i] && entries_[i].active) out.push_back(entries_[i]);
++  }
++  return out;
++ }
++private:
++ M36LateResolveEntry entries_[kM36MaxColorAttachments] = {};
++ bool present_[kM36MaxColorAttachments] = {};
++};
++
++static_assert(kM36UsageShaderWrite == (uint64_t)MTLTextureUsageShaderWrite, "M36 ShaderWrite mismatch");
++static_assert(kM36UsageRenderTarget == (uint64_t)MTLTextureUsageRenderTarget, "M36 RenderTarget mismatch");
++static_assert(kM36SwizzleChannelsDefault == ((uint64_t)MTLTextureSwizzleRed | ((uint64_t)MTLTextureSwizzleGreen << 8) |
++                                             ((uint64_t)MTLTextureSwizzleBlue << 16) | ((uint64_t)MTLTextureSwizzleAlpha << 24)),
++              "M36 SwizzleDefault mismatch");
++
+ static char gCompilerLoaded[16]="untried";
+ static std::atomic<uint32_t> gStitchMade,gStitchFailed;
++static std::atomic<uint32_t> gM36GlirCompiled,gM36GlirFailed;
++
++// M36-1r3: Direct in-process Apple libGLVMPlugin.dylib + libLLVM.dylib GLIR -> canonical AIR
++// bitcode compiler. Avoids MTLCompiler's MTLDowngradeModule(type=7) SIGBUS far=0x30 AND normalizes
++// libGLVMPlugin's GL-specific module metadata (!air.language_version "OpenGL ES GLSL" -> "Metal",
++// !air.compile_options stripping air.compile.native_double_disable, synthesizing !air.version,
++// and pruning non-AIR named metadata lists) before serializing bitcode for metal2vulkan.
++struct M36GlvmService {
++ void *(*generateIR)(void *llvmCtx,const void *glirBody,size_t bodyLen)=nullptr;
++ void *(*contextCreate)(void)=nullptr;
++ void (*contextDispose)(void *)=nullptr;
++ void (*disposeModule)(void *)=nullptr;
++ void *(*writeBitcode)(void *)=nullptr;
++ const char *(*bufStart)(void *)=nullptr;
++ size_t (*bufSize)(void *)=nullptr;
++ void (*bufDispose)(void *)=nullptr;
++ // Metadata normalization C-API + NamedMDNode::eraseFromParent (all verified in iOS 26.6.2 libLLVM.dylib)
++ void *(*getFirstNamedMD)(void *mod)=nullptr;
++ void *(*getNextNamedMD)(void *nmd)=nullptr;
++ const char *(*getNamedMDName)(void *nmd,size_t *nameLen)=nullptr;
++ void *(*getNamedMD)(void *mod,const char *name,size_t nameLen)=nullptr;
++ unsigned (*getNamedMDNumOps)(void *mod,const char *name)=nullptr;
++ void (*getNamedMDOps)(void *mod,const char *name,void **dest)=nullptr;
++ void (*addNamedMDOp)(void *mod,const char *name,void *val)=nullptr;
++ unsigned (*getMDNodeNumOps)(void *val)=nullptr;
++ void (*getMDNodeOps)(void *val,void **dest)=nullptr;
++ const char *(*getMDString)(void *val,unsigned *len)=nullptr;
++ void *(*mdStringInContext)(void *ctx,const char *str,unsigned len)=nullptr;
++ void *(*mdNodeInContext)(void *ctx,void **vals,unsigned count)=nullptr;
++ void *(*int32TypeInContext)(void *ctx)=nullptr;
++ void *(*constInt)(void *intTy,unsigned long long n,int signExtend)=nullptr;
++ void (*eraseNamedMD)(void *nmd)=nullptr;
++ unsigned char pluginUuid[16]={};
++ bool ready=false;
++ std::mutex lock;
++};
++static M36GlvmService &m36EnsureGlvmService() {
++ static M36GlvmService st;
++ static dispatch_once_t once;
++ dispatch_once(&once,^{
++  static const char kGlvmPath[]="/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin.dylib";
++  static const char kLlvmPath[]="/usr/lib/libLLVM.dylib";
++  void *glvmLib=dlopen(kGlvmPath,RTLD_NOW);
++  void *llvmLib=dlopen(kLlvmPath,RTLD_NOW);
++  if(!glvmLib || !llvmLib) {
++   NBLOG(@"native-metal: M36 GLVM load failed (glvm=%p llvm=%p err=%s)",glvmLib,llvmLib,dlerror()?:"none");
++   return;
++  }
++  void (*initFn)(void)=(void (*)(void))dlsym(glvmLib,"oglCodeGenServiceInitialize");
++  st.generateIR=(void *(*)(void *,const void *,size_t))dlsym(glvmLib,"oglCodeGenServiceGenerateIR");
++  st.contextCreate=(void *(*)(void))dlsym(llvmLib,"LLVMContextCreate");
++  st.contextDispose=(void (*)(void *))dlsym(llvmLib,"LLVMContextDispose");
++  st.disposeModule=(void (*)(void *))dlsym(llvmLib,"LLVMDisposeModule");
++  st.writeBitcode=(void *(*)(void *))dlsym(llvmLib,"LLVMWriteBitcodeToMemoryBuffer");
++  st.bufStart=(const char *(*)(void *))dlsym(llvmLib,"LLVMGetBufferStart");
++  st.bufSize=(size_t (*)(void *))dlsym(llvmLib,"LLVMGetBufferSize");
++  st.bufDispose=(void (*)(void *))dlsym(llvmLib,"LLVMDisposeMemoryBuffer");
++  st.getFirstNamedMD=(void *(*)(void *))dlsym(llvmLib,"LLVMGetFirstNamedMetadata");
++  st.getNextNamedMD=(void *(*)(void *))dlsym(llvmLib,"LLVMGetNextNamedMetadata");
++  st.getNamedMDName=(const char *(*)(void *,size_t *))dlsym(llvmLib,"LLVMGetNamedMetadataName");
++  st.getNamedMD=(void *(*)(void *,const char *,size_t))dlsym(llvmLib,"LLVMGetNamedMetadata");
++  st.getNamedMDNumOps=(unsigned (*)(void *,const char *))dlsym(llvmLib,"LLVMGetNamedMetadataNumOperands");
++  st.getNamedMDOps=(void (*)(void *,const char *,void **))dlsym(llvmLib,"LLVMGetNamedMetadataOperands");
++  st.addNamedMDOp=(void (*)(void *,const char *,void *))dlsym(llvmLib,"LLVMAddNamedMetadataOperand");
++  st.getMDNodeNumOps=(unsigned (*)(void *))dlsym(llvmLib,"LLVMGetMDNodeNumOperands");
++  st.getMDNodeOps=(void (*)(void *,void **))dlsym(llvmLib,"LLVMGetMDNodeOperands");
++  st.getMDString=(const char *(*)(void *,unsigned *))dlsym(llvmLib,"LLVMGetMDString");
++  st.mdStringInContext=(void *(*)(void *,const char *,unsigned))dlsym(llvmLib,"LLVMMDStringInContext");
++  st.mdNodeInContext=(void *(*)(void *,void **,unsigned))dlsym(llvmLib,"LLVMMDNodeInContext");
++  st.int32TypeInContext=(void *(*)(void *))dlsym(llvmLib,"LLVMInt32TypeInContext");
++  st.constInt=(void *(*)(void *,unsigned long long,int))dlsym(llvmLib,"LLVMConstInt");
++  st.eraseNamedMD=(void (*)(void *))dlsym(llvmLib,"_ZN4llvm11NamedMDNode15eraseFromParentEv");
++  if(!initFn || !st.generateIR || !st.contextCreate || !st.contextDispose ||
++     !st.disposeModule || !st.writeBitcode || !st.bufStart || !st.bufSize || !st.bufDispose ||
++     !st.getFirstNamedMD || !st.getNextNamedMD || !st.getNamedMDName || !st.getNamedMD ||
++     !st.getNamedMDNumOps || !st.getNamedMDOps || !st.addNamedMDOp || !st.getMDNodeNumOps ||
++     !st.getMDNodeOps || !st.getMDString || !st.mdStringInContext || !st.mdNodeInContext ||
++     !st.int32TypeInContext || !st.constInt || !st.eraseNamedMD) {
++   NBLOG(@"native-metal: M36 GLVM missing required libGLVMPlugin/libLLVM symbol(s)");
++   return;
++  }
++  initFn();
++  Dl_info info;
++  if(dladdr((const void *)st.generateIR,&info) && info.dli_fbase) {
++   const mach_header_64 *header=(const mach_header_64 *)info.dli_fbase;
++   const uint8_t *cmd=(const uint8_t *)(header+1);
++   for(uint32_t i=0;i<header->ncmds;i++,cmd+=((const load_command *)cmd)->cmdsize)
++    if(((const load_command *)cmd)->cmd==LC_UUID){memcpy(st.pluginUuid,((const uuid_command *)cmd)->uuid,16);break;}
++  }
++  st.ready=true;
++  GLOG(@"native-metal: M36r3 GLVM+LLVM direct AIR compiler & metadata normalizer ready");
++ });
++ return st;
++}
++
++static void m36NormalizeGlvmModule(M36GlvmService &glvm,void *ctx,void *mod) {
++ // 1. Prune any named metadata list outside metal2vulkan-air's 22-entry allowlist (e.g. opengl.kernel_arg_info).
++ for(void *nmd=glvm.getFirstNamedMD(mod);nmd;) {
++  void *next=glvm.getNextNamedMD(nmd);
++  size_t nameLen=0;
++  const char *name=glvm.getNamedMDName(nmd,&nameLen);
++  if(!m36IsAllowedAirNamedMetadata(name,nameLen)) {
++   glvm.eraseNamedMD(nmd);
++  }
++  nmd=next;
++ }
++ void *i32Ty=glvm.int32TypeInContext(ctx);
++ // 2. Rewrite !air.language_version when absent or non-"Metal" (libGLVMPlugin emits "OpenGL ES GLSL" / "OpenGL ES Program").
++ bool needLangRewrite=true;
++ if(void *langNmd=glvm.getNamedMD(mod,"air.language_version",20u)) {
++  const unsigned nOps=glvm.getNamedMDNumOps(mod,"air.language_version");
++  if(nOps==1u) {
++   void *op0=nullptr;
++   glvm.getNamedMDOps(mod,"air.language_version",&op0);
++   if(op0 && glvm.getMDNodeNumOps(op0)==4u) {
++    void *elems[4]={};
++    glvm.getMDNodeOps(op0,elems);
++    unsigned slen=0u;
++    const char *s=elems[0]?glvm.getMDString(elems[0],&slen):nullptr;
++    if(!m36ShouldRewriteLanguageVersion(s,slen))needLangRewrite=false;
++   }
++  }
++  if(needLangRewrite)glvm.eraseNamedMD(langNmd);
++ }
++ if(needLangRewrite && i32Ty) {
++  void *vals[4]={
++   glvm.mdStringInContext(ctx,"Metal",5u),
++   glvm.constInt(i32Ty,kM36AirMajor,0),
++   glvm.constInt(i32Ty,kM36AirMinor,0),
++   glvm.constInt(i32Ty,kM36AirPatch,0),
++  };
++  if(vals[0] && vals[1] && vals[2] && vals[3]) {
++   void *node=glvm.mdNodeInContext(ctx,vals,4u);
++   if(node)glvm.addNamedMDOp(mod,"air.language_version",node);
++  }
++ }
++ // 3. Synthesize !air.version = !{!{i32 2, i32 4, i32 0}} if absent.
++ if(!glvm.getNamedMD(mod,"air.version",11u) && i32Ty) {
++  void *vals[3]={
++   glvm.constInt(i32Ty,kM36AirMajor,0),
++   glvm.constInt(i32Ty,kM36AirMinor,0),
++   glvm.constInt(i32Ty,kM36AirPatch,0),
++  };
++  if(vals[0] && vals[1] && vals[2]) {
++   void *node=glvm.mdNodeInContext(ctx,vals,3u);
++   if(node)glvm.addNamedMDOp(mod,"air.version",node);
++  }
++ }
++ // 4. Filter !air.compile_options to the 5 Metal AIR options accepted by metal2vulkan
++ //    (strips air.compile.native_double_disable and resolves duplicates/conflicts).
++ if(void *coNmd=glvm.getNamedMD(mod,"air.compile_options",19u)) {
++  const unsigned nOps=glvm.getNamedMDNumOps(mod,"air.compile_options");
++  std::vector<std::string> rawOpts;
++  if(nOps>0u && nOps<=256u) {
++   std::vector<void *> ops(nOps,nullptr);
++   glvm.getNamedMDOps(mod,"air.compile_options",ops.data());
++   for(void *op:ops) {
++    if(!op || glvm.getMDNodeNumOps(op)!=1u)continue;
++    void *c0=nullptr;
++    glvm.getMDNodeOps(op,&c0);
++    unsigned slen=0u;
++    const char *s=c0?glvm.getMDString(c0,&slen):nullptr;
++    if(s && slen>0u && m36IsAllowedAirCompileOption(s,slen))rawOpts.emplace_back(s,slen);
++   }
++  }
++  const std::vector<std::string> kept=m36FilterCompileOptions(rawOpts);
++  glvm.eraseNamedMD(coNmd);
++  for(const auto &opt:kept) {
++   void *ms=glvm.mdStringInContext(ctx,opt.data(),(unsigned)opt.size());
++   if(!ms)continue;
++   void *mn=glvm.mdNodeInContext(ctx,&ms,1u);
++   if(mn)glvm.addNamedMDOp(mod,"air.compile_options",mn);
++  }
++ }
++}
++
++static NSData *m36CompileGlirToAirDirect(const void *glirBody,uint32_t bodyLen,
++                                         const void *inputsPtr,size_t inputsLen,
++                                         bool isGLES,NSString **failure) {
++ M36GlvmService &glvm=m36EnsureGlvmService();
++ if(!glvm.ready){*failure=@"libGLVMPlugin/libLLVM direct GLIR compiler unavailable";return nil;}
++ std::vector<uint8_t> cacheKey;
++ std::string keyErr;
++ if(!m36BuildGlirCacheKey(glirBody,bodyLen,inputsPtr,inputsLen,isGLES,cacheKey,&keyErr)) {
++  *failure=@(keyErr.c_str());
++  return nil;
++ }
++ NSString *cachedName=shaderCacheName(glvm.pluginUuid,kM36GlvmCacheKeyType,cacheKey);
++ NSString *cached=shaderCachePath(cachedName);
++ NSData *kept=nil;NSString *keptWarnings=nil;
++ if(shaderCacheRead(cached,cachedName,&kept,&keptWarnings)) {
++  gCompileCached++;
++  *failure=nil;
++  return kept;
++ }
++ __block NSData *airData=nil;
++ __block NSString *message=nil;
++ {
++  std::lock_guard<std::mutex> guard(glvm.lock);
++  const uint64_t compileBegan=nowUs();
++  onLargeStack(^{
++   void *ctx=glvm.contextCreate();
++   if(!ctx){message=@"LLVMContextCreate failed";return;}
++   void *mod=glvm.generateIR(ctx,glirBody,bodyLen);
++   if(!mod){
++    glvm.contextDispose(ctx);
++    message=@"oglCodeGenServiceGenerateIR returned null module";
++    return;
++   }
++   m36NormalizeGlvmModule(glvm,ctx,mod);
++   void *mb=glvm.writeBitcode(mod);
++   if(!mb) {
++    glvm.disposeModule(mod);
++    glvm.contextDispose(ctx);
++    message=@"LLVMWriteBitcodeToMemoryBuffer returned null";
++    return;
++   }
++   const char *ptr=glvm.bufStart(mb);
++   const size_t len=glvm.bufSize(mb);
++   if(!ptr || len<4u || !m36HasAirBitcodeMagic(reinterpret_cast<const uint8_t *>(ptr),len)) {
++    message=@"GLVM LLVM bitcode output empty or invalid magic";
++   } else {
++    airData=[NSData dataWithBytes:ptr length:len];
++   }
++   glvm.bufDispose(mb);
++   glvm.disposeModule(mod);
++   glvm.contextDispose(ctx);
++  });
++  gTimeCompile.add(compileBegan);
++ }
++ *failure=message;
++ if(!message && airData)shaderCacheWrite(cached,airData,nil);
++ return message?nil:airData;
++}
+ static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,NSString **warnings,NSString **failure) {
+  static void *service;
+  static void (*build)(void *,void *,uint32_t,const void *,size_t,NBCodeGenReply);
+@@ -2130,6 +2685,9 @@
+  if(!d)return false;
+  *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
+        textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable"),packedSwizzle(d.swizzle),(uint64_t)d.allowGPUOptimizedContents};
++ if(m36ShouldStripWriteSwizzle(textureFlag(d,"writeSwizzleEnabled")!=0,out->usage,out->swizzle)) {
++  out->swizzle=kM36SwizzleChannelsDefault;
++ }
+  if(singleSample() && out->samples>1) {
+   out->samples=1;
+   out->type=(uint64_t)normalizeSingleSampleType((MTLTextureType)out->type);
+@@ -2157,6 +2715,10 @@
+  const uint64_t s=_descriptor.swizzle;
+  return MTLTextureSwizzleChannelsMake((MTLTextureSwizzle)(s&255),(MTLTextureSwizzle)((s>>8)&255),(MTLTextureSwizzle)((s>>16)&255),(MTLTextureSwizzle)((s>>24)&255));
+ }
++// M36-2r2: AppleMetalGLRenderer!GLRTextureResource::updateSampleViewIfNeeded queries [tex swizzleKey]
++// and automatically creates a sample-only swizzled view when it differs from the GL swizzle.
++- (uint32_t)swizzleKey {return m36TextureSwizzleKey(_descriptor.swizzle);}
++- (BOOL)isWriteSwizzleEnabled {return NO;}
+ - (BOOL)keepForCommand:(NmbCommandBuffer *)command {return nmb_command_buffer_keep(command,_handle,1);}
+ - (void)dealloc {
+  DetailSpan timing(5,(uintptr_t)_handle);
+@@ -2200,6 +2762,38 @@
+  if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;view.hasSurfaceSeed=_hasSurfaceSeed;view.lastSurfaceSeed=_lastSurfaceSeed;[view countUse];}
+  return (id<MTLTexture>)view;
+ }
++// M36-2: AppleMetalGLRenderer CPU mipmap fallback (GLDTextureRec::generateMipmapsWithCPU).
++- (void)generateMipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
++ if(level==0 || level>=_descriptor.levels || slice>=_descriptor.array_length)return;
++ if(self.storageMode==MTLStorageModePrivate || _descriptor.samples>1)return;
++ const uint64_t fmt=_descriptor.format;
++ const bool is4bpp=(fmt==MTLPixelFormatRGBA8Unorm || fmt==MTLPixelFormatRGBA8Unorm_sRGB ||
++                    fmt==MTLPixelFormatBGRA8Unorm || fmt==MTLPixelFormatBGRA8Unorm_sRGB);
++ if(!is4bpp)return;
++ const NSUInteger sw=std::max<NSUInteger>(1,(NSUInteger)_descriptor.width>>(level-1));
++ const NSUInteger sh=std::max<NSUInteger>(1,(NSUInteger)_descriptor.height>>(level-1));
++ const NSUInteger dw=std::max<NSUInteger>(1,(NSUInteger)_descriptor.width>>level);
++ const NSUInteger dh=std::max<NSUInteger>(1,(NSUInteger)_descriptor.height>>level);
++ if(sw>16384 || sh>16384 || dw>16384 || dh>16384)return;
++ const size_t sRow=sw*4u, dRow=dw*4u;
++ std::vector<uint8_t> srcBuf(sRow*sh,0), dstBuf(dRow*dh,0);
++ [self getBytes:srcBuf.data() bytesPerRow:sRow bytesPerImage:sRow*sh
++     fromRegion:MTLRegionMake2D(0,0,sw,sh) mipmapLevel:level-1 slice:slice];
++ for(NSUInteger y=0;y<dh;++y) {
++  const NSUInteger sy0=std::min(y*2u,sh-1u), sy1=std::min(sy0+1u,sh-1u);
++  for(NSUInteger x=0;x<dw;++x) {
++   const NSUInteger sx0=std::min(x*2u,sw-1u), sx1=std::min(sx0+1u,sw-1u);
++   const uint8_t *p00=&srcBuf[sy0*sRow+sx0*4u];
++   const uint8_t *p10=&srcBuf[sy0*sRow+sx1*4u];
++   const uint8_t *p01=&srcBuf[sy1*sRow+sx0*4u];
++   const uint8_t *p11=&srcBuf[sy1*sRow+sx1*4u];
++   uint8_t *out=&dstBuf[y*dRow+x*4u];
++   for(unsigned c=0;c<4u;++c)out[c]=(uint8_t)(((uint32_t)p00[c]+p10[c]+p01[c]+p11[c]+2u)>>2);
++  }
++ }
++ [self replaceRegion:MTLRegionMake2D(0,0,dw,dh) mipmapLevel:level slice:slice
++           withBytes:dstBuf.data() bytesPerRow:dRow bytesPerImage:dRow*dh];
++}
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
+  const uint32_t origXr10=(_xr10 && isXr10Format(format))?(uint32_t)format:0;
+  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
+@@ -3040,6 +3634,92 @@
+  }
+  return cachedFn;
+ }
++
++// M36-3: Lazy built-in MSL render pipeline for late MSAA resolve / yInvert resolve
++// triggered by AppleMetalGLRenderer setColorResolveTexture:slice:depthPlane:level:[yInvert:]atIndex:.
++// Compiled & cached strictly on the calling thread before encodeLaterPinned so the encode queue
++// never invokes ObjC or MTLCompiler.
++struct M36ResolveParams {
++ uint32_t level;
++ uint32_t yInvert;
++ uint32_t width;
++ uint32_t height;
++};
++@class NBRenderPipeline;
++static NBRenderPipeline *m36LateResolvePipeline(MTLPixelFormat dstFormat,bool isMsaa) {
++ static std::mutex lock;
++ static NmbDevice *cachedDev=nullptr;
++ static id<MTLLibrary> cachedLib=nil;
++ static std::unordered_map<uint64_t,__strong NBRenderPipeline *> cachedPipes;
++ const uint64_t key=((uint64_t)dstFormat<<1)|(isMsaa?1ull:0ull);
++ {
++  std::lock_guard<std::mutex> g(lock);
++  if(cachedDev!=gDevice){cachedDev=gDevice;cachedLib=nil;cachedPipes.clear();}
++  auto it=cachedPipes.find(key);
++  if(it!=cachedPipes.end())return it->second;
++ }
++ id<MTLDevice> dev=(id<MTLDevice>)gDeviceObject;
++ if(!dev)return nil;
++ id<MTLLibrary> lib=nil;
++ {
++  std::lock_guard<std::mutex> g(lock);
++  lib=cachedLib;
++ }
++ if(!lib) {
++  static NSString *const kResolveSrc=
++      @"#include <metal_stdlib>\n"
++       "using namespace metal;\n"
++       "struct M36ResOut { float4 pos [[position]]; };\n"
++       "struct M36ResParams { uint level; uint yInvert; uint width; uint height; };\n"
++       "vertex M36ResOut m36_late_resolve_vs(uint vid [[vertex_id]]) {\n"
++       " const float2 p[4]={float2(-1,-1),float2(1,-1),float2(-1,1),float2(1,1)};\n"
++       " M36ResOut o; o.pos=float4(p[vid&3u],0.0f,1.0f); return o;\n"
++       "}\n"
++       "fragment float4 m36_late_resolve_ms_fs(M36ResOut in [[stage_in]],\n"
++       "                                       texture2d_ms<float> src [[texture(0)]],\n"
++       "                                       constant M36ResParams &p [[buffer(0)]]) {\n"
++       " uint w=src.get_width(), h=src.get_height();\n"
++       " uint x=min((uint)in.pos.x, w>0u?w-1u:0u);\n"
++       " uint y=min((uint)in.pos.y, h>0u?h-1u:0u);\n"
++       " if(p.yInvert && h>0u) y=(h-1u)-y;\n"
++       " uint n=max(src.get_num_samples(),1u);\n"
++       " float4 sum=float4(0.0f);\n"
++       " for(uint s=0u;s<n;++s) sum+=src.read(uint2(x,y),s);\n"
++       " return sum/float(n);\n"
++       "}\n"
++       "fragment float4 m36_late_resolve_2d_fs(M36ResOut in [[stage_in]],\n"
++       "                                       texture2d<float> src [[texture(0)]],\n"
++       "                                       constant M36ResParams &p [[buffer(0)]]) {\n"
++       " uint w=src.get_width(p.level), h=src.get_height(p.level);\n"
++       " uint x=min((uint)in.pos.x, w>0u?w-1u:0u);\n"
++       " uint y=min((uint)in.pos.y, h>0u?h-1u:0u);\n"
++       " if(p.yInvert && h>0u) y=(h-1u)-y;\n"
++       " return src.read(uint2(x,y),p.level);\n"
++       "}\n";
++  NSError *err=nil;
++  lib=[dev newLibraryWithSource:kResolveSrc options:nil error:&err];
++  if(!lib){NBLOG(@"native-metal: M36 late-resolve library compile failed: %@",err.localizedDescription);return nil;}
++  std::lock_guard<std::mutex> g(lock);
++  if(cachedDev==gDevice && !cachedLib)cachedLib=lib;
++  else if(cachedLib)lib=cachedLib;
++ }
++ id<MTLFunction> vs=[lib newFunctionWithName:@"m36_late_resolve_vs"];
++ id<MTLFunction> fs=[lib newFunctionWithName:isMsaa?@"m36_late_resolve_ms_fs":@"m36_late_resolve_2d_fs"];
++ if(!vs || !fs)return nil;
++ MTLRenderPipelineDescriptor *rpd=[MTLRenderPipelineDescriptor new];
++ rpd.vertexFunction=vs;
++ rpd.fragmentFunction=fs;
++ rpd.colorAttachments[0].pixelFormat=dstFormat;
++ NSError *perr=nil;
++ id<MTLRenderPipelineState> pso=[dev newRenderPipelineStateWithDescriptor:rpd error:&perr];
++ if(!pso || ![(id)pso isKindOfClass:[NBRenderPipeline class]]) {
++  NBLOG(@"native-metal: M36 late-resolve pipeline failed (fmt %lu msaa %d): %@",(unsigned long)dstFormat,(int)isMsaa,perr.localizedDescription);
++  return nil;
++ }
++ std::lock_guard<std::mutex> g(lock);
++ if(cachedDev==gDevice)cachedPipes[key]=(NBRenderPipeline *)pso;
++ return (NBRenderPipeline *)pso;
++}
+ @implementation NBArgumentEncoder
+ - (void)dealloc {nmb_argument_encoder_release(_handle);}
+ - (NSUInteger)encodedLength {return nmb_argument_encoder_encoded_length(_handle);}
+@@ -3357,6 +4037,7 @@
+  std::vector<SingleSampleCopy> *_resolveCopies;
+  DrawStateNote *_drawNote;
+  M35VisibilityState *_visibilityState;
++ M36LateResolveState *_m36LateResolves;
+ }
+ @property(nonatomic) NmbEncoder *handle;
+ @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
+@@ -4203,6 +4884,7 @@
+  if(e->_resolveCopies){delete e->_resolveCopies;e->_resolveCopies=nullptr;}
+  if(e->_drawNote){delete e->_drawNote;e->_drawNote=nullptr;}
+  if(e->_visibilityState){delete e->_visibilityState;e->_visibilityState=nullptr;}
++ if(e->_m36LateResolves){delete e->_m36LateResolves;e->_m36LateResolves=nullptr;}
+ }
+ @implementation NBEncoder
+ - (void)dealloc {nbEncoderCleanup(self);}
+@@ -4341,9 +5023,28 @@
+    }
+   }
+  }
++ std::vector<M36LateResolveEntry> *latePlan=nullptr;
++ if(__builtin_expect(_m36LateResolves!=nullptr,0)) {
++  std::vector<M36LateResolveEntry> active=_m36LateResolves->collectActive();
++  delete _m36LateResolves;
++  _m36LateResolves=nullptr;
++  if(!active.empty()) {
++   for(auto &e:active) {
++    if(m36NeedsShaderResolve(e.srcSamples,e.dstSamples,e.yInvert)) {
++     NBRenderPipeline *rp=m36LateResolvePipeline((MTLPixelFormat)e.dstFormat,e.srcSamples>1u);
++     if(rp && rp.handle) {
++      [_commandBuffer own:rp];
++      e.pipelineHandle=rp.handle;
++     }
++    }
++   }
++   latePlan=new std::vector<M36LateResolveEntry>(std::move(active));
++  }
++ }
+  __unsafe_unretained NBEncoder *enc=self;
+- encodeLaterPinned(enc,[enc,visPlan,visAccumHandle]{
++ encodeLaterPinned(enc,[enc,visPlan,visAccumHandle,latePlan]{
+   std::unique_ptr<M35VisResolvePlan> visGuard(visPlan);
++  std::unique_ptr<std::vector<M36LateResolveEntry>> lateGuard(latePlan);
+   NmbEncoder *handle=enc->_handle;enc->_handle=nullptr;
+   if(!handle){[enc->_commandBuffer refuse:@"endEncoding twice"];return;}
+   if(__builtin_expect(!nmb_encoder_end(handle),0)){[enc check:false what:"endEncoding"];return;}
+@@ -4386,6 +5087,39 @@
+     encCheck(enc,nmb_encoder_end(comp),"visibility resolve compute end");
+    }
+   }
++  if(__builtin_expect(lateGuard && !lateGuard->empty(),0)) {
++   for(const auto &lr:*lateGuard) {
++    NmbTexture *srcH=static_cast<NmbTexture *>(lr.srcTex);
++    NmbTexture *dstH=static_cast<NmbTexture *>(lr.dstTex);
++    if(!srcH || !dstH || !lr.width || !lr.height)continue;
++    if(!m36NeedsShaderResolve(lr.srcSamples,lr.dstSamples,lr.yInvert)) {
++     NmbEncoder *blit=nmb_blit_encoder_new(enc->_commandBuffer.handle);
++     if(!blit){[enc check:false what:"late color resolve blit"];continue;}
++     const uint64_t srcOrg[3]={0,0,lr.srcDepth}, dstOrg[3]={0,0,lr.dstDepth}, sz[3]={lr.width,lr.height,1};
++     encCheck(enc,nmb_blit_copy_texture(blit,srcH,lr.srcSlice,lr.srcLevel,srcOrg,sz,dstH,lr.dstSlice,lr.dstLevel,dstOrg),"late color resolve copy");
++     encCheck(enc,nmb_encoder_end(blit),"late color resolve blit end");
++    } else if(lr.pipelineHandle) {
++     NmbRenderPassDescriptor rpd={};
++     rpd.colors[0].texture=dstH;
++     rpd.colors[0].level=lr.dstLevel;
++     rpd.colors[0].slice=lr.dstSlice;
++     rpd.colors[0].depth_plane=lr.dstDepth;
++     rpd.colors[0].load=MTLLoadActionDontCare;
++     rpd.colors[0].store=MTLStoreActionStore;
++     rpd.width=lr.width;
++     rpd.height=lr.height;
++     rpd.samples=1;
++     NmbEncoder *re=nmb_render_encoder_new(enc->_commandBuffer.handle,&rpd);
++     if(!re){[enc check:false what:"late color resolve render"];continue;}
++     encCheck(enc,nmb_render_set_pipeline(re,static_cast<NmbRenderPipeline *>(lr.pipelineHandle)),"late resolve pipeline");
++     encCheck(enc,nmb_encoder_set_texture(re,2,srcH,0),"late resolve src texture");
++     const M36ResolveParams params={(uint32_t)lr.srcLevel,lr.yInvert?1u:0u,lr.width,lr.height};
++     encCheck(enc,nmb_encoder_set_bytes(re,2,&params,sizeof params,0),"late resolve params");
++     encCheck(enc,nmb_render_draw(re,MTLPrimitiveTypeTriangleStrip,0,4,1,0),"late resolve draw");
++     encCheck(enc,nmb_encoder_end(re),"late resolve render end");
++    }
++   }
++  }
+  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+ }
+ - (void)insertDebugSignpost:(NSString *)s {(void)s;}
+@@ -4687,6 +5421,13 @@
+  const void *_lastPipeline;
+  const void *_lastDepthStencil;
+  bool _hasViewport1,_hasScissor1,_hasPipeline,_hasDepthStencil;
++ // M36-2/M36-3: AppleMetalGLRenderer yInvert, viewportTransformEnabled & color attachment metadata
++ uint32_t _glTargetW,_glTargetH;
++ bool _glYInvert;
++ bool _viewportTransformEnabled;
++ NmbTexture *_glColorTex[8];
++ uint64_t _glColorLevel[8],_glColorSlice[8],_glColorDepth[8],_glColorFormat[8];
++ uint32_t _glColorSamples[8],_glColorW[8],_glColorH[8];
+ }
+ @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
+ @end
+@@ -4744,7 +5485,16 @@
+ - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
+  for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:2];
+ }
+-- (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:1];}
++- (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {
++ if(__builtin_expect(!_viewportTransformEnabled && i==0 && n==kM36BlitQuadByteLength,0)) {
++  float ndc[24];
++  if(m36TransformBlitVerticesToNdc(p,n,_glTargetW,_glTargetH,ndc)) {
++   [self bytes:ndc length:sizeof ndc index:i stage:1];
++   return;
++  }
++ }
++ [self bytes:p length:n index:i stage:1];
++}
+ - (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:2];}
+ - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:1];}
+ - (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+@@ -4787,7 +5537,8 @@
+ }
+ - (void)setViewport:(MTLViewport)v {
+  MetalTimeScope mtlScope;
+- const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
++ std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
++ if(__builtin_expect(_glYInvert && _glTargetH>0,0))m36FlipViewportY(values.data(),_glTargetH);
+  uint64_t bits[6];memcpy(bits,values.data(),sizeof bits);
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
+                                                  v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
+@@ -4807,6 +5558,7 @@
+  for(NSUInteger i=0;i<count;i++) {
+   double *dst=values.data()+i*6;
+   dst[0]=v[i].originX;dst[1]=v[i].originY;dst[2]=v[i].width;dst[3]=v[i].height;dst[4]=v[i].znear;dst[5]=v[i].zfar;
++  if(__builtin_expect(_glYInvert && _glTargetH>0,0))m36FlipViewportY(dst,_glTargetH);
+  }
+  if(!gEncodeThread || onEncodeQueue()){encCheck(self,nmb_render_set_viewports(_handle,values.data(),count),"setViewports");return;}
+  if(__builtin_expect(!diagOn(),1)) {
+@@ -4834,6 +5586,7 @@
+  for(NSUInteger i=0;i<count;i++) {
+   uint64_t *dst=values.data()+i*4;
+   dst[0]=r[i].x;dst[1]=r[i].y;dst[2]=r[i].width;dst[3]=r[i].height;
++  if(__builtin_expect(_glYInvert && _glTargetH>0,0))m36FlipScissorY(dst,_glTargetH);
+  }
+  if(!gEncodeThread || onEncodeQueue()){encCheck(self,nmb_render_set_scissors(_handle,values.data(),count),"setScissorRects");return;}
+  if(__builtin_expect(!diagOn(),1)) {
+@@ -4854,7 +5607,11 @@
+ }
+ - (void)setScissorRect:(MTLScissorRect)r {
+  MetalTimeScope mtlScope;
+- const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
++ std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
++ if(__builtin_expect(_glYInvert && _glTargetH>0,0)) {
++  m36FlipScissorY(values.data(),_glTargetH);
++  r.y=(NSUInteger)values[1];r.height=(NSUInteger)values[3];
++ }
+  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u scissor %lu,%lu %lux%lu",self.commandBuffer.dumpPasses,
+                                                  (unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height]);
+  if(drawStatsOn())[self noteState:kDSViewport key:1 object:nullptr value:hashBytes(values.data(),sizeof values)];
+@@ -4884,7 +5641,7 @@
+  _cullMode=v;[self raster];
+ }
+ - (void)setFrontFacingWinding:(MTLWinding)w {
+- const uint64_t v=(uint64_t)w;
++ const uint64_t v=m36FlipWinding((uint64_t)w,_glYInvert);
+  if(feDedupEnabled() && v<=MTLWindingCounterClockwise && _frontFacingWinding==v && !drawStatsOn() && !dumpMaybe(self.commandBuffer))return;
+  _frontFacingWinding=v;[self raster];
+ }
+@@ -4926,14 +5683,62 @@
+  return wantCopy?(uint64_t)MTLStoreActionStore:action;
+ }
+ - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
+- const uint64_t rawAction=(uint64_t)action;
++ uint64_t rawAction=(uint64_t)action;
+  const uint32_t slot=(uint32_t)index;
++ if(__builtin_expect(_m36LateResolves!=nullptr && slot<kM36MaxColorAttachments,0)) {
++  rawAction=_m36LateResolves->updateStoreAction((uint8_t)slot,rawAction);
++ }
+  __unsafe_unretained NBRenderEncoder *enc=self;
+  encodeLaterPinned(enc,[enc,rawAction,slot]{
+   const uint64_t runtimeAction=slot<8?updateSingleSampleStoreAction(enc,(uint8_t)slot,rawAction):rawAction;
+   encCheck(enc,nmb_render_set_color_store_action(enc->_handle,runtimeAction,slot),"setColorStoreAction");
+  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+ }
++// M36-2: AppleMetalGLRenderer private render-encoder SPIs
++- (void)setDepthCleared {}
++- (void)setStencilCleared {}
++- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode {(void)mode;}
++- (void)setProvokingVertexMode:(NSUInteger)mode {(void)mode;}
++- (void)setAlphaTestReferenceValue:(float)value {(void)value;}
++- (void)setViewportTransformEnabled:(BOOL)enabled {
++ _viewportTransformEnabled=enabled?true:false;
++}
++- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane
++                         level:(NSUInteger)level yInvert:(BOOL)yInvert atIndex:(NSUInteger)index {
++ if(index>=kM36MaxColorAttachments)return;
++ if(!texture)return;
++ if(![(id)texture isKindOfClass:[NBTexture class]]){[self.commandBuffer refuse:@"foreign color resolve texture"];return;}
++ NBTexture *dst=(NBTexture *)texture;
++ [self.commandBuffer own:dst];
++ [self.commandBuffer noteSurfaceWrite:dst];
++ if(dst.surface)[self.commandBuffer.surfaces addObject:dst];
++ if(!_glColorTex[index])return;
++ if(!_m36LateResolves)_m36LateResolves=new M36LateResolveState();
++ M36LateResolveEntry e{};
++ e.srcTex=_glColorTex[index];
++ e.srcLevel=_glColorLevel[index];
++ e.srcSlice=_glColorSlice[index];
++ e.srcDepth=_glColorDepth[index];
++ e.srcSamples=_glColorSamples[index]?_glColorSamples[index]:1u;
++ e.dstTex=dst.handle;
++ e.dstLevel=(uint64_t)level;
++ e.dstSlice=(uint64_t)slice;
++ e.dstDepth=(uint64_t)depthPlane;
++ e.dstSamples=dst.sampleCount?(uint32_t)dst.sampleCount:1u;
++ e.dstFormat=(uint64_t)dst.pixelFormat;
++ const uint32_t dstW=std::max<uint32_t>(1u,(uint32_t)(dst.width>>level));
++ const uint32_t dstH=std::max<uint32_t>(1u,(uint32_t)(dst.height>>level));
++ e.width=std::min(_glColorW[index]?_glColorW[index]:dstW,dstW);
++ e.height=std::min(_glColorH[index]?_glColorH[index]:dstH,dstH);
++ e.slot=(uint8_t)index;
++ e.yInvert=yInvert?true:false;
++ e.active=true;
++ _m36LateResolves->setSlot(e);
++}
++- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane
++                         level:(NSUInteger)level atIndex:(NSUInteger)index {
++ [self setColorResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:NO atIndex:index];
++}
+ - (void)setDepthStoreAction:(MTLStoreAction)action {
+  const uint64_t rawAction=(uint64_t)action;
+  __unsafe_unretained NBRenderEncoder *enc=self;
+@@ -6468,6 +7273,11 @@
+  MetalTimeScope mtlScope;
+  NmbRenderPassDescriptor pass={};
+  std::vector<SingleSampleCopy> resolveCopies;
++ bool glYInvert=false;
++ NmbTexture *glColorTex[8]={};
++ uint64_t glColorLevel[8]={},glColorSlice[8]={},glColorDepth[8]={},glColorFormat[8]={};
++ uint32_t glColorSamples[8]={},glColorW[8]={},glColorH[8]={};
++ static SEL kSelYInvert=sel_registerName("yInvert");
+  _dumpPasses++;
+  if(dumpMaybe(self)) {
+   if(!_dumpTargets)_dumpTargets=[NSMutableArray array];
+@@ -6524,6 +7334,19 @@
+   [self own:texture];[self noteSurfaceWrite:texture];
+   const size_t copiesBefore=resolveCopies.size();
+   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
++  if(attachmentIndex<8) {
++   glColorTex[attachmentIndex]=texture.handle;
++   glColorLevel[attachmentIndex]=a.level;
++   glColorSlice[attachmentIndex]=a.slice;
++   glColorDepth[attachmentIndex]=a.depthPlane;
++   glColorFormat[attachmentIndex]=(uint64_t)texture.pixelFormat;
++   glColorSamples[attachmentIndex]=texture.sampleCount?(uint32_t)texture.sampleCount:1u;
++   glColorW[attachmentIndex]=std::max<uint32_t>(1u,(uint32_t)(texture.width>>a.level));
++   glColorH[attachmentIndex]=std::max<uint32_t>(1u,(uint32_t)(texture.height>>a.level));
++   if(attachmentIndex==0 && [a respondsToSelector:kSelYInvert]) {
++    if(((BOOL (*)(id,SEL))objc_msgSend)(a,kSelYInvert))glYInvert=true;
++   }
++  }
+   if(a.resolveTexture) {
+    if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]])return false;
+    NBTexture *resolve=(NBTexture *)a.resolveTexture;
+@@ -6710,8 +7533,38 @@
+  }
+  encoder.passKey=(t0?(uint64_t)t0.pixelFormat:0)|(color0Load<<16)|
+   (uint64_t)([(id)t0 isKindOfClass:[NBTexture class]] && ((NBTexture *)t0).surface?1:0)<<18|big<<19;
++ encoder->_viewportTransformEnabled=true;
++ encoder->_glYInvert=glYInvert;
++ memcpy(encoder->_glColorTex,glColorTex,sizeof glColorTex);
++ memcpy(encoder->_glColorLevel,glColorLevel,sizeof glColorLevel);
++ memcpy(encoder->_glColorSlice,glColorSlice,sizeof glColorSlice);
++ memcpy(encoder->_glColorDepth,glColorDepth,sizeof glColorDepth);
++ memcpy(encoder->_glColorFormat,glColorFormat,sizeof glColorFormat);
++ memcpy(encoder->_glColorSamples,glColorSamples,sizeof glColorSamples);
++ memcpy(encoder->_glColorW,glColorW,sizeof glColorW);
++ memcpy(encoder->_glColorH,glColorH,sizeof glColorH);
++ {
++  const uint32_t tw=pass.width?(uint32_t)pass.width:(glColorW[0]?glColorW[0]:(t0?(uint32_t)t0.width:0u));
++  const uint32_t th=pass.height?(uint32_t)pass.height:(glColorH[0]?glColorH[0]:(t0?(uint32_t)t0.height:0u));
++  encoder->_glTargetW=tw;
++  encoder->_glTargetH=th;
++  if(__builtin_expect(glYInvert && tw>0u && th>0u,0)) {
++   // Default Metal viewport (0,0,tw,th) flipped for PBE yInvert -> (0,th,tw,-th), and default CW winding flipped -> CCW.
++   [encoder setViewport:(MTLViewport){0.0,0.0,(double)tw,(double)th,0.0,1.0}];
++   [encoder setFrontFacingWinding:MTLWindingClockwise];
++  }
++ }
+  return (id<MTLRenderCommandEncoder>)encoder;
+ }
++// M36-2: AppleMetalGLRenderer calls sampledRenderCommandEncoderWithDescriptor:programInfoBuffer:capacity:
++// to open every OpenGL render pass; delegate directly to renderCommandEncoderWithDescriptor:.
++- (id<MTLRenderCommandEncoder>)sampledRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d
++                                                       programInfoBuffer:(void *)buf
++                                                                capacity:(NSUInteger)cap {
++ (void)buf;(void)cap;
++ return [self renderCommandEncoderWithDescriptor:d];
++}
++- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode {(void)mode;}
+ - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+  if(!d)return nil;
+  if(self.committed){[self refuse:@"parallelRenderCommandEncoder after commit"];return nil;}
+@@ -8876,6 +9729,15 @@
+ // same (capabilities::IOSURFACE_ROW_ALIGNMENT). Linear textures over buffers keep the device's linear alignment.
+ - (NSUInteger)iosurfaceTextureAlignmentBytes {return 16;}
+ - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {return 16;}
++// M36-2: AppleMetalGLRenderer required device SPIs (without these, FBO completeness fails with 0
++// storage bits and linear texture stride aligns with &(-0)==0 producing 0-byte buffers).
++- (NSUInteger)maxFramebufferStorageBits {return 512;}
++- (NSUInteger)deviceLinearTextureAlignmentBytes {return 64;}
++- (NSString *)familyName {return gName?:@"Qualcomm Adreno 830";}
++- (id)getShaderCacheKeys {return nil;}
++- (BOOL)mapShaderSampleBufferWithBuffer:(void *)buffer capacity:(size_t)capacity size:(size_t)size {(void)buffer;(void)capacity;(void)size;return NO;}
++- (void)unmapShaderSampleBuffer {}
++- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode {(void)mode;}
+ - (uint64_t)registryID {return gRegistryID;}
+ - (NSUInteger)maxBufferLength {return nmb_device_max_buffer_length(gDevice);}
+ - (BOOL)hasUnifiedMemory {return YES;}
+@@ -9318,6 +10180,118 @@
+  return nil;
+ }
+ - (id<MTLLibrary>)newDefaultLibrary {return [(id<MTLDevice>)self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil];}
++// M36-1r2: Direct in-process libGLVMPlugin + libLLVM GLESIR / GLIR compilation for AppleMetalGLRenderer.
++static id<MTLFunction> m36CompileGlirFunction(void *glir,dispatch_data_t inputs,MTLFunctionType type,bool isGLES) {
++ if(!glir || !gDevice)return nil;
++ const void *inputsPtr=nullptr;
++ size_t inputsLen=0;
++ dispatch_data_t mappedInputs=nil;
++ if(inputs)mappedInputs=dispatch_data_create_map(inputs,&inputsPtr,&inputsLen);
++ uint32_t bodyLen=0u;
++ std::string valErr;
++ if(!m36ValidateGlirPayload(glir,inputsPtr,inputsLen,bodyLen,&valErr)) {
++  gM36GlirFailed++;
++  NBLOG(@"native-metal: M36 GLIR payload invalid: %s",valErr.c_str());
++  (void)mappedInputs;
++  return nil;
++ }
++ const uint8_t *glirBody=static_cast<const uint8_t *>(glir)+4u;
++ NSString *failure=nil;
++ NSData *airData=m36CompileGlirToAirDirect(glirBody,bodyLen,inputsPtr,inputsLen,isGLES,&failure);
++ if(!airData || !airData.length) {
++  gM36GlirFailed++;
++  NBLOG(@"native-metal: M36 GLIR direct compile failed (type=%lu): %@",(unsigned long)type,failure?:@"empty");
++  noteProblem([@"GLIR compile: " stringByAppendingString:[(failure?:@"empty") substringToIndex:MIN((failure?:@"empty").length,(NSUInteger)120)]]);
++  (void)mappedInputs;
++  return nil;
++ }
++ const uint64_t libBegan=nowUs();
++ NmbLibrary *libHandle=nmb_library_new(gDevice,airData.bytes,airData.length,true);
++ gTimeLibrary.add(libBegan);
++ if(!libHandle) {
++  gM36GlirFailed++;
++  NBLOG(@"native-metal: M36 GLIR AIR library load failed (%lu B): %@",(unsigned long)airData.length,lastError());
++  (void)mappedInputs;
++  return nil;
++ }
++ const uint32_t fnCount=nmb_library_function_count(libHandle);
++ NmbFunction *chosenHandle=nullptr;
++ NSString *chosenName=nil;
++ NmbFunction *firstHandle=nullptr;
++ NSString *firstName=nil;
++ for(uint32_t i=0;i<fnCount;++i) {
++  char stackBuf[1024]={};
++  size_t need=nmb_library_function_name(libHandle,i,stackBuf,sizeof stackBuf);
++  std::string fnStr;
++  if(need>0 && need<sizeof stackBuf) {
++   fnStr.assign(stackBuf);
++  } else if(need>=sizeof stackBuf && need<65536u) {
++   std::vector<char> dyn(need+2u,0);
++   nmb_library_function_name(libHandle,i,dyn.data(),dyn.size());
++   fnStr.assign(dyn.data());
++  }
++  if(fnStr.empty())continue;
++  NmbFunction *fh=nmb_function_new(libHandle,fnStr.c_str());
++  if(!fh)continue;
++  NSString *nsName=[NSString stringWithUTF8String:fnStr.c_str()];
++  if(!firstHandle){firstHandle=fh;firstName=nsName;}
++  if(type!=0 && nmb_function_type(fh)==(uint64_t)type) {
++   chosenHandle=fh;chosenName=nsName;
++   if(firstHandle && firstHandle!=fh)nmb_function_release(firstHandle);
++   firstHandle=nullptr;
++   break;
++  }
++  if(fh!=firstHandle)nmb_function_release(fh);
++ }
++ if(!chosenHandle){chosenHandle=firstHandle;chosenName=firstName;}
++ if(!chosenHandle) {
++  nmb_library_release(libHandle);
++  gM36GlirFailed++;
++  NBLOG(@"native-metal: M36 GLIR AIR module yielded 0 usable functions (count=%u, type=%lu)",fnCount,(unsigned long)type);
++  (void)mappedInputs;
++  return nil;
++ }
++ NBLibrary *lib=[NBLibrary new];
++ lib.handle=libHandle;
++ lib.storage=airData;
++ libraryAirBytes(lib,airData.bytes,airData.length);
++ NBFunction *fn=[NBFunction new];
++ fn.handle=chosenHandle;
++ fn.name=chosenName?:(type==MTLFunctionTypeFragment?@"fragmentShader":@"vertexShader");
++ fn.sourceName=fn.name;
++ const uint64_t actualType=nmb_function_type(chosenHandle);
++ fn.functionType=actualType?(MTLFunctionType)actualType:type;
++ fn.library=lib;
++ // Deterministic SHA-256 bitCodeHash over (glirBody, inputsDescription, type, isGLES)
++ // so AppleMetalGLRenderer's GLRFunctionCache deduplicates identical GL shaders cleanly.
++ {
++  CC_SHA256_CTX ctx;
++  CC_SHA256_Init(&ctx);
++  const uint32_t meta[2]={(uint32_t)type,isGLES?1u:0u};
++  CC_SHA256_Update(&ctx,meta,sizeof meta);
++  CC_SHA256_Update(&ctx,glirBody,bodyLen);
++  if(inputsPtr && inputsLen>0)CC_SHA256_Update(&ctx,inputsPtr,(CC_LONG)inputsLen);
++  NSMutableData *digest=[NSMutableData dataWithLength:CC_SHA256_DIGEST_LENGTH];
++  CC_SHA256_Final((unsigned char *)digest.mutableBytes,&ctx);
++  fn.bitCodeHashData=digest;
++ }
++ (void)mappedInputs;
++ gM36GlirCompiled++;
++ return (id<MTLFunction>)fn;
++}
++- (id<MTLFunction>)newFunctionWithGLESIR:(void *)glir inputsDescription:(dispatch_data_t)inputs functionType:(MTLFunctionType)type {
++ return m36CompileGlirFunction(glir,inputs,type,true);
++}
++- (id<MTLFunction>)newFunctionWithGLESIR:(void *)glir functionType:(MTLFunctionType)type {
++ return m36CompileGlirFunction(glir,nil,type,true);
++}
++// Matches iOS 26.6.2 Metal.framework -[_MTLDevice newFunctionWithGLIR:*] which always sets isGLES=1.
++- (id<MTLFunction>)newFunctionWithGLIR:(void *)glir inputsDescription:(dispatch_data_t)inputs functionType:(MTLFunctionType)type {
++ return m36CompileGlirFunction(glir,inputs,type,true);
++}
++- (id<MTLFunction>)newFunctionWithGLIR:(void *)glir functionType:(MTLFunctionType)type {
++ return m36CompileGlirFunction(glir,nil,type,true);
++}
+ - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
+  if(!source){if(error)*error=nbError(@"no source");return nil;}
+  if(options && options.libraryType==MTLLibraryTypeDynamic) {

@@ -5,14 +5,19 @@
  * and device trees for dada / dodge.
  */
 
-#include <mach/machine/vm_types.h>
-#include <mach/machine.h>
+#include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/startup.h>
 #include <libkern/libkern.h>
-#include <pexpert/pexpert.h>
+#include <mach/machine.h>
+#include <mach/machine/vm_types.h>
+#include <machine/machine_routines.h>
 #include <pexpert/device_tree.h>
+#include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <sys/types.h>
 
+#define HAKIOS_SCM_DEFINE_CORE
 #include "hakios_soc.h"
 
 const struct hakios_soc_facts hakios_soc_nx789j_facts = {
@@ -247,3 +252,172 @@ hakios_soc_device_info(void)
 			return &hakios_devices[i];
 	return NULL;
 }
+
+/* ---- Unified Qualcomm SCM SMC Coordinator (upstream Linux qcom_scm-smc.c parity) ------------- */
+static LCK_GRP_DECLARE(hakios_scm_lock_grp, "hakios-scm");
+static LCK_MTX_DECLARE(hakios_scm_lock, &hakios_scm_lock_grp);
+
+static uint64_t g_scm_calls;
+static uint64_t g_scm_atomic_calls;
+static uint64_t g_scm_preempts;
+static uint64_t g_scm_max_preempts;
+static uint64_t g_scm_waitq_sleeps;
+static uint64_t g_scm_ebusy_retries;
+static uint64_t g_scm_failures;
+
+static void
+hakios_scm_hw_smc(__unused void *ctx,
+    uint64_t *px0, uint64_t *px1, uint64_t *px2, uint64_t *px3,
+    uint64_t *px4, uint64_t *px5, uint64_t *px6, uint64_t *px7)
+{
+#if defined(__aarch64__) || defined(__arm64__)
+	register uint64_t x0 __asm__("x0") = *px0;
+	register uint64_t x1 __asm__("x1") = *px1;
+	register uint64_t x2 __asm__("x2") = *px2;
+	register uint64_t x3 __asm__("x3") = *px3;
+	register uint64_t x4 __asm__("x4") = *px4;
+	register uint64_t x5 __asm__("x5") = *px5;
+	register uint64_t x6 __asm__("x6") = *px6;
+	register uint64_t x7 __asm__("x7") = *px7;
+
+	__asm__ volatile ("smc #0"
+	    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3),
+	      "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
+	    :
+	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+
+	*px0 = x0;
+	*px1 = x1;
+	*px2 = x2;
+	*px3 = x3;
+	*px4 = x4;
+	*px5 = x5;
+	*px6 = x6;
+	*px7 = x7;
+#else
+	*px0 = (uint64_t)(int64_t)HAKIOS_SCM_EOPNOTSUPP;
+	*px1 = ~0ULL;
+	*px2 = 0ULL;
+	*px3 = 0ULL;
+	(void)px4; (void)px5; (void)px6; (void)px7;
+#endif
+}
+
+static void
+hakios_scm_hw_lock(__unused void *ctx)
+{
+	lck_mtx_lock(&hakios_scm_lock);
+}
+
+static void
+hakios_scm_hw_unlock(__unused void *ctx)
+{
+	lck_mtx_unlock(&hakios_scm_lock);
+}
+
+static void
+hakios_scm_hw_sleep_ms(__unused void *ctx, uint32_t ms)
+{
+	if (ms == 0u) {
+		return;
+	}
+	if (ml_get_interrupts_enabled()) {
+		delay_for_interval(ms, NSEC_PER_MSEC);
+	} else {
+		delay(ms * 1000u);
+	}
+}
+
+static const struct hakios_scm_ops hakios_scm_hw_ops = {
+	.smc = hakios_scm_hw_smc,
+	.lock = hakios_scm_hw_lock,
+	.unlock = hakios_scm_hw_unlock,
+	.sleep_ms = hakios_scm_hw_sleep_ms,
+	.max_preempts = HAKIOS_SCM_MAX_PREEMPTS,
+	.ebusy_wait_ms = HAKIOS_SCM_EBUSY_WAIT_MS,
+	.ebusy_max_retry = HAKIOS_SCM_EBUSY_MAX_RETRY,
+	.waitq_poll_ms = HAKIOS_SCM_WAITQ_POLL_MS,
+	.max_waitq_polls = HAKIOS_SCM_WAITQ_MAX_POLLS,
+	.max_waitq_sleeps = HAKIOS_SCM_WAITQ_MAX_SLEEPS,
+};
+
+int32_t
+hakios_scm_call_ex(uint64_t fn, uint64_t arginfo,
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+    bool atomic, struct hakios_scm_res *res_out)
+{
+	struct hakios_scm_res res = { ~0ULL, 0ULL, 0ULL };
+	struct hakios_scm_call_trace tr = { 0u, 0u, 0u, false };
+	bool use_atomic = atomic || !ml_get_interrupts_enabled();
+
+	__atomic_fetch_add(&g_scm_calls, 1ULL, __ATOMIC_RELAXED);
+	if (use_atomic) {
+		__atomic_fetch_add(&g_scm_atomic_calls, 1ULL, __ATOMIC_RELAXED);
+	}
+
+	int32_t rc = hakios_scm_core_exec(&hakios_scm_hw_ops, NULL,
+	    fn, arginfo, a0, a1, a2, a3, use_atomic, &res, &tr);
+
+	if (tr.preempts != 0u) {
+		__atomic_fetch_add(&g_scm_preempts, (uint64_t)tr.preempts, __ATOMIC_RELAXED);
+		uint64_t prev = __atomic_load_n(&g_scm_max_preempts, __ATOMIC_RELAXED);
+		while ((uint64_t)tr.preempts > prev &&
+		    !__atomic_compare_exchange_n(&g_scm_max_preempts, &prev, (uint64_t)tr.preempts,
+		        true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		}
+	}
+	if (tr.waitq_sleeps != 0u) {
+		__atomic_fetch_add(&g_scm_waitq_sleeps, (uint64_t)tr.waitq_sleeps, __ATOMIC_RELAXED);
+	}
+	if (tr.ebusy_retries != 0u) {
+		__atomic_fetch_add(&g_scm_ebusy_retries, (uint64_t)tr.ebusy_retries, __ATOMIC_RELAXED);
+	}
+	if (rc != 0) {
+		__atomic_fetch_add(&g_scm_failures, 1ULL, __ATOMIC_RELAXED);
+	}
+	if (tr.preempts >= 100u || tr.waitq_sleeps != 0u || tr.ebusy_retries != 0u || tr.preempt_exhausted) {
+		printf("hakios-scm: fn=%#llx a0=%#llx rc=%d ans=%#llx preempts=%u waitq=%u ebusy=%u atomic=%u\n",
+		    fn, a0, rc, res.a1, tr.preempts, tr.waitq_sleeps, tr.ebusy_retries,
+		    use_atomic ? 1u : 0u);
+	}
+
+	if (res_out != NULL) {
+		*res_out = res;
+	}
+	return rc;
+}
+
+void
+hakios_scm_get_stats(struct hakios_scm_stats *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	out->calls = __atomic_load_n(&g_scm_calls, __ATOMIC_RELAXED);
+	out->atomic_calls = __atomic_load_n(&g_scm_atomic_calls, __ATOMIC_RELAXED);
+	out->preempts = __atomic_load_n(&g_scm_preempts, __ATOMIC_RELAXED);
+	out->max_preempts = __atomic_load_n(&g_scm_max_preempts, __ATOMIC_RELAXED);
+	out->waitq_sleeps = __atomic_load_n(&g_scm_waitq_sleeps, __ATOMIC_RELAXED);
+	out->ebusy_retries = __atomic_load_n(&g_scm_ebusy_retries, __ATOMIC_RELAXED);
+	out->failures = __atomic_load_n(&g_scm_failures, __ATOMIC_RELAXED);
+}
+
+static int
+hakios_scm_stats_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	struct hakios_scm_stats st;
+	char buf[224];
+
+	hakios_scm_get_stats(&st);
+	snprintf(buf, sizeof(buf),
+	    "calls=%llu atomic=%llu preempts=%llu max_preempts=%llu waitq_sleeps=%llu ebusy_retries=%llu failures=%llu",
+	    st.calls, st.atomic_calls, st.preempts, st.max_preempts,
+	    st.waitq_sleeps, st.ebusy_retries, st.failures);
+	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_scm_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, hakios_scm_stats_sysctl, "A",
+    "Unified SM8750 Qualcomm SCM SMC telemetry");

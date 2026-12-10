@@ -31,6 +31,7 @@ extern "C" {
 #define RW_FPDEC_MAX_SINF_BYTES       (1024u * 1024u)
 #define RW_FPDEC_MAX_SUPF_BYTES       (64u * 1024u * 1024u)
 #define RW_FPDEC_MAX_SIG_BYTES        (32u * 1024u * 1024u)
+#define RW_FPDEC_MAX_IDENT_BYTES      256u
 #define RW_FPDEC_MAX_CRED_BYTES       8192u
 #define RW_FPDEC_MAX_CREDS_LOADED     32u
 
@@ -184,6 +185,17 @@ rw_fpdec_err_t rw_fpdec_decrypt_buffer(uint8_t *macho_buf, size_t macho_len,
 int64_t rw_fpdec_spawn_deadline_ms(int64_t now_ms, int64_t timeout_ms);
 long rw_fpdec_spawn_next_nap_ms(long cur_ms);
 bool rw_fpdec_resign_should_abort_on_extract(int extract_rc);
+
+/* CodeDirectory identifier extraction & resign fallback helpers (pure, thread-safe) */
+bool rw_fpdec_ident_is_valid(const char *ident);
+rw_fpdec_err_t rw_fpdec_extract_cd_ident_buf(const uint8_t *buf, size_t len,
+    char *ident_out, size_t ident_cap);
+rw_fpdec_err_t rw_fpdec_extract_cd_ident_fd(int fd, uint64_t file_size,
+    char *ident_out, size_t ident_cap);
+rw_fpdec_err_t rw_fpdec_extract_plist_bundle_id(const uint8_t *buf, size_t len,
+    char *ident_out, size_t ident_cap);
+rw_fpdec_err_t rw_fpdec_resolve_resign_ident(const char *orig_path,
+    char *ident_out, size_t ident_cap);
 
 /* Streaming file decryption + atomic tmp -> optional ldid resign -> rename */
 rw_fpdec_err_t rw_fpdec_decrypt_file_atomic(const char *macho_path,

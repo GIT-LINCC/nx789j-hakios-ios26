@@ -3542,11 +3542,38 @@ publishDisplayNode(void)
  * (10.14 for the measurement that made it a boot-arg).
  */
 
-/* Metal's step 2 reads exactly these two, in this order, off this service (docs/metal.md 1). */
-#define kAcceleratorPluginNameKey      "MetalPluginName"
-#define kAcceleratorPluginClassNameKey "MetalPluginClassName"
+/*
+ * Metal's step 2 reads MetalPluginName and MetalPluginClassName off this service
+ * (docs/metal.md 1). OpenGL ES (libGFXShared!_gfxInitializeLibrary) reads
+ * IOGLESMetalBundleName (and optionally IOGLESBundleName / IOGLESDefaultUseMetal)
+ * off the same IOAcceleratorES registry entry; when only IOGLESMetalBundleName is
+ * published, libGFXShared loads /System/Library/Extensions/<name>.bundle/<name>
+ * unconditionally without requiring a legacy GL plugin or IOGLESDefaultUseMetal.
+ */
+#define kAcceleratorPluginNameKey            "MetalPluginName"
+#define kAcceleratorPluginClassNameKey       "MetalPluginClassName"
+#define kAcceleratorGLESMetalBundleNameKey   "IOGLESMetalBundleName"
+#define kAcceleratorGLESBundleNameKey        "IOGLESBundleName"
+#define kAcceleratorGLESDefaultUseMetalKey   "IOGLESDefaultUseMetal"
+#define kAcceleratorRedwoodMetalPluginName   "RedwoodMetal"
+#define kAcceleratorDefaultGLESMetalBundle   "AppleMetalGLRenderer"
 
 static bool gAcceleratorTakesProperties;        /* boot-arg metal=1 */
+
+static bool
+acceleratorKeyIsString(const OSSymbol * key)
+{
+	return key->isEqualTo(kAcceleratorPluginNameKey) ||
+	       key->isEqualTo(kAcceleratorPluginClassNameKey) ||
+	       key->isEqualTo(kAcceleratorGLESMetalBundleNameKey) ||
+	       key->isEqualTo(kAcceleratorGLESBundleNameKey);
+}
+
+static bool
+acceleratorKeyIsBool(const OSSymbol * key)
+{
+	return key->isEqualTo(kAcceleratorGLESDefaultUseMetalKey);
+}
 
 class IOAcceleratorES : public IOService
 {
@@ -3560,10 +3587,18 @@ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
 
 /*
  * Switch Metal's own device discovery on, from user space: IORegistryEntrySetCFProperties() with
- * MetalPluginName and MetalPluginClassName. Metal reads the first (getMetalPluginClassForService,
+ * MetalPluginName and MetalPluginClassName (and OpenGL ES Metal bridge keys IOGLESMetalBundleName,
+ * IOGLESBundleName, IOGLESDefaultUseMetal). Metal reads the first (getMetalPluginClassForService,
  * 0x181a39ba4), builds "/System/Library/Extensions/" + it + ".bundle", opens that with NSBundle
  * and takes the class the second names; with the first missing it returns nil before it even
  * reads the second, and that single `cbz` is where the chain breaks on this port today.
+ *
+ * When MetalPluginName is set to "RedwoodMetal" and the caller did not explicitly specify
+ * IOGLESMetalBundleName in the same dictionary, IOGLESMetalBundleName = "AppleMetalGLRenderer"
+ * is published automatically so stock /redwood/bin/metal_props enables both Metal and EAGL/GLES
+ * in one step. Conversely, removing MetalPluginName (empty string) automatically removes
+ * IOGLESMetalBundleName unless explicitly specified in the same dictionary, preserving instant
+ * rollback without a reboot; callers may also remove or override IOGLESMetalBundleName on its own.
  *
  * This method is the only thing that was in the way. IORegistryEntry::setProperties is
  * "return kIOReturnUnsupported" (IORegistryEntry.cpp) and IOService does not override it; the
@@ -3595,6 +3630,9 @@ IOAcceleratorES::setProperties(OSObject * properties)
 	OSCollectionIterator * keys;
 	OSObject * next;
 	char who[32] = "?";
+	bool hasExplicitGLESMetal = false;
+	bool setRedwoodMetal = false;
+	bool removedMetalPlugin = false;
 
 	if (!gAcceleratorTakesProperties) {
 		static unsigned said;
@@ -3615,36 +3653,105 @@ IOAcceleratorES::setProperties(OSObject * properties)
 	proc_selfname(who, sizeof(who));
 	while ((next = keys->getNextObject()) != NULL) {
 		const OSSymbol * key = OSDynamicCast(OSSymbol, next);
+		bool isStrKey;
+		bool isBoolKey;
 
-		if (key == NULL || (!key->isEqualTo(kAcceleratorPluginNameKey) &&
-		    !key->isEqualTo(kAcceleratorPluginClassNameKey))) {
-			IOLog("IOAcceleratorES: refusing what %s sent: only " kAcceleratorPluginNameKey " and "
-			    kAcceleratorPluginClassNameKey " are taken here\n", who);
+		if (key == NULL) {
+			IOLog("IOAcceleratorES: refusing non-symbol key from %s\n", who);
 			keys->release();
 			return kIOReturnUnsupported;
 		}
-		if (OSDynamicCast(OSString, dict->getObject(key)) == NULL) {
-			IOLog("IOAcceleratorES: refusing \"%s\" from %s: Metal reads it as a CFString\n",
-			    key->getCStringNoCopy(), who);
+		isStrKey = acceleratorKeyIsString(key);
+		isBoolKey = acceleratorKeyIsBool(key);
+		if (!isStrKey && !isBoolKey) {
+			IOLog("IOAcceleratorES: refusing \"%s\" from %s: only " kAcceleratorPluginNameKey ", "
+			    kAcceleratorPluginClassNameKey ", " kAcceleratorGLESMetalBundleNameKey ", "
+			    kAcceleratorGLESBundleNameKey " and " kAcceleratorGLESDefaultUseMetalKey
+			    " are taken here\n", key->getCStringNoCopy(), who);
 			keys->release();
-			return kIOReturnBadArgument;
+			return kIOReturnUnsupported;
+		}
+		OSObject * val = dict->getObject(key);
+		if (isStrKey) {
+			OSString * sval = OSDynamicCast(OSString, val);
+
+			if (sval == NULL) {
+				IOLog("IOAcceleratorES: refusing \"%s\" from %s: expected CFString\n",
+				    key->getCStringNoCopy(), who);
+				keys->release();
+				return kIOReturnBadArgument;
+			}
+			if (key->isEqualTo(kAcceleratorGLESMetalBundleNameKey)) {
+				hasExplicitGLESMetal = true;
+			} else if (key->isEqualTo(kAcceleratorPluginNameKey)) {
+				if (sval->getLength() == 0) {
+					removedMetalPlugin = true;
+				} else if (sval->isEqualTo(kAcceleratorRedwoodMetalPluginName)) {
+					setRedwoodMetal = true;
+				}
+			}
+		} else {
+			OSBoolean * bval = OSDynamicCast(OSBoolean, val);
+			OSString * sval = OSDynamicCast(OSString, val);
+
+			if (bval == NULL && (sval == NULL || sval->getLength() != 0)) {
+				IOLog("IOAcceleratorES: refusing \"%s\" from %s: expected CFBoolean or empty CFString\n",
+				    key->getCStringNoCopy(), who);
+				keys->release();
+				return kIOReturnBadArgument;
+			}
 		}
 	}
 	keys->reset();
 	while ((next = keys->getNextObject()) != NULL) {
 		const OSSymbol * key = OSDynamicCast(OSSymbol, next);
-		OSString * value = OSDynamicCast(OSString, dict->getObject(key));
+		OSObject * val = dict->getObject(key);
 
-		if (value->getLength() == 0) {
-			removeProperty(key);
-			IOLog("IOAcceleratorES: %s removed by %s\n", key->getCStringNoCopy(), who);
-		} else if (setProperty(key, value)) {
-			IOLog("IOAcceleratorES: %s = %s, set by %s\n", key->getCStringNoCopy(),
-			    value->getCStringNoCopy(), who);
+		if (acceleratorKeyIsBool(key)) {
+			OSBoolean * bval = OSDynamicCast(OSBoolean, val);
+
+			if (bval == NULL) {
+				removeProperty(key);
+				IOLog("IOAcceleratorES: %s removed by %s\n", key->getCStringNoCopy(), who);
+			} else if (setProperty(key, bval)) {
+				IOLog("IOAcceleratorES: %s = %s, set by %s\n", key->getCStringNoCopy(),
+				    bval->getValue() ? "true" : "false", who);
+			} else {
+				IOLog("IOAcceleratorES: %s could not be set\n", key->getCStringNoCopy());
+				keys->release();
+				return kIOReturnNoMemory;
+			}
 		} else {
-			IOLog("IOAcceleratorES: %s could not be set\n", key->getCStringNoCopy());
-			keys->release();
-			return kIOReturnNoMemory;
+			OSString * value = OSDynamicCast(OSString, val);
+
+			if (value->getLength() == 0) {
+				removeProperty(key);
+				IOLog("IOAcceleratorES: %s removed by %s\n", key->getCStringNoCopy(), who);
+			} else if (setProperty(key, value)) {
+				IOLog("IOAcceleratorES: %s = %s, set by %s\n", key->getCStringNoCopy(),
+				    value->getCStringNoCopy(), who);
+			} else {
+				IOLog("IOAcceleratorES: %s could not be set\n", key->getCStringNoCopy());
+				keys->release();
+				return kIOReturnNoMemory;
+			}
+		}
+	}
+	if (!hasExplicitGLESMetal) {
+		if (setRedwoodMetal) {
+			if (setProperty(kAcceleratorGLESMetalBundleNameKey, kAcceleratorDefaultGLESMetalBundle)) {
+				IOLog("IOAcceleratorES: %s = %s, synced with %s by %s\n",
+				    kAcceleratorGLESMetalBundleNameKey, kAcceleratorDefaultGLESMetalBundle,
+				    kAcceleratorRedwoodMetalPluginName, who);
+			} else {
+				IOLog("IOAcceleratorES: %s could not be set\n", kAcceleratorGLESMetalBundleNameKey);
+				keys->release();
+				return kIOReturnNoMemory;
+			}
+		} else if (removedMetalPlugin) {
+			removeProperty(kAcceleratorGLESMetalBundleNameKey);
+			IOLog("IOAcceleratorES: %s removed (synced with %s) by %s\n",
+			    kAcceleratorGLESMetalBundleNameKey, kAcceleratorPluginNameKey, who);
 		}
 	}
 	keys->release();
@@ -3663,8 +3770,10 @@ publishAccelerator(IOService * provider)
 		accelerator->registerService();
 		/* the first line to look for in the log of such a boot: the gate is open, nothing is set yet */
 		if (gAcceleratorTakesProperties) {
-			IOLog("IOAcceleratorES: metal=%u: this service takes " kAcceleratorPluginNameKey
-			    " and " kAcceleratorPluginClassNameKey " from user space\n", metal);
+			IOLog("IOAcceleratorES: metal=%u: this service takes " kAcceleratorPluginNameKey ", "
+			    kAcceleratorPluginClassNameKey ", " kAcceleratorGLESMetalBundleNameKey ", "
+			    kAcceleratorGLESBundleNameKey " and " kAcceleratorGLESDefaultUseMetalKey
+			    " from user space\n", metal);
 		}
 	}
 	OSSafeReleaseNULL(accelerator);

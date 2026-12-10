@@ -161,6 +161,8 @@ iris_mbn_parse(const uint8_t *data, size_t size, struct iris_mbn_image *img)
 
 #ifndef NX789J_IRIS_HOST_TEST
 
+#include "hakios_soc.h"
+
 static inline uint32_t
 mmio_r32(vm_offset_t base, uint32_t off)
 {
@@ -261,36 +263,21 @@ iris_cache_clean_inval(const void *addr, size_t len)
 }
 
 static int32_t
+iris_scm_call_ex(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, bool atomic, uint64_t *ans_out)
+{
+	struct hakios_scm_res res = { ~0ULL, 0ULL, 0ULL };
+	int32_t rc = hakios_scm_call_ex(fn, arginfo, a0, a1, a2, a3, atomic, &res);
+
+	if (ans_out != NULL) {
+		*ans_out = res.a1;
+	}
+	return rc;
+}
+
+static int32_t
 iris_scm_call(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *ans_out)
 {
-	uint64_t session = 0;
-
-	for (int i = 0; i < 100; i++) {
-		register uint64_t x0 __asm__("x0") = (i == 0) ? fn : IRIS_SCM_INTERRUPTED;
-		register uint64_t x1 __asm__("x1") = arginfo;
-		register uint64_t x2 __asm__("x2") = a0;
-		register uint64_t x3 __asm__("x3") = a1;
-		register uint64_t x4 __asm__("x4") = a2;
-		register uint64_t x5 __asm__("x5") = a3;
-		register uint64_t x6 __asm__("x6") = session;
-		register uint64_t x7 __asm__("x7") = 0;
-
-		__asm__ volatile ("smc #0"
-		    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
-		    :
-		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-		session = x6;
-		if (x0 != IRIS_SCM_INTERRUPTED) {
-			if (ans_out != NULL) {
-				*ans_out = x1;
-			}
-			return (int32_t)x0;
-		}
-	}
-	if (ans_out != NULL) {
-		*ans_out = ~0ULL;
-	}
-	return -1;
+	return iris_scm_call_ex(fn, arginfo, a0, a1, a2, a3, false, ans_out);
 }
 
 static const uint8_t *
@@ -1407,16 +1394,22 @@ iris_power_and_clocks(void)
 }
 
 static bool
-iris_pas_call(uint64_t cmd, uint64_t arginfo, uint64_t a1, uint64_t a2)
+iris_pas_call_ex(uint64_t cmd, uint64_t arginfo, uint64_t a1, uint64_t a2, bool atomic)
 {
 	uint64_t ans = ~0ULL;
-	int32_t st = iris_scm_call(cmd, arginfo, IRIS_PAS_ID, a1, a2, 0, &ans);
+	int32_t st = iris_scm_call_ex(cmd, arginfo, IRIS_PAS_ID, a1, a2, 0, atomic, &ans);
 	if (st != 0 || ans != 0) {
 		iris_say("PAS 9 cmd %#llx failed: st=%d ans=%#llx\n",
 		    (unsigned long long)cmd, st, (unsigned long long)ans);
 		return false;
 	}
 	return true;
+}
+
+static bool
+iris_pas_call(uint64_t cmd, uint64_t arginfo, uint64_t a1, uint64_t a2)
+{
+	return iris_pas_call_ex(cmd, arginfo, a1, a2, false);
 }
 
 static bool
@@ -1712,7 +1705,7 @@ nx789j_iris_quiesce(void)
 	}
 	if (g_iris.pas_shutdown_required || g_iris.pas_authed) {
 		g_iris.dma_shutdown_unconfirmed = true;
-		if (iris_pas_call(IRIS_SCM_PAS_SHUTDOWN, 1ULL, 0, 0)) {
+		if (iris_pas_call_ex(IRIS_SCM_PAS_SHUTDOWN, 1ULL, 0, 0, true)) {
 			g_iris.pas_shutdown_required = false;
 			g_iris.pas_authed = false;
 			if (iris_return_power_off()) {

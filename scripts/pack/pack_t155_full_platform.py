@@ -63,6 +63,7 @@ EXPECTED_TURNIP_GPU14_SHA = "ca946f47d85db7c7828953544e879559a3b4e1e750b61f6d475
 EXPECTED_METAL_GPU18_SHA = "716572e6c49c9522efe5eaecb2b94371399359f281253e87102a8f1ceb4c2853"
 EXPECTED_TURNIP_GPU23_SHA = "3fd18bd711eff8f9f8fa2df029e4062996b72d034f1d9b16c490ddc3059777e6"
 EXPECTED_METAL_GPU35_SHA = "b36c926ba594c745df430d9ed663fa343aab19ef844582f394af4ca65e7af8c6"
+EXPECTED_METAL_GPU36_SHA = "11ce7ee079d0d55cd102c81a592f568788f29fd6b4d079db26fa385f8c71d637"
 EXPECTED_NFCD_BRIDGE_V17_SHA = "417534fe04060a3ab6d406c657dbde96ff70c7cb63eddb048a5a7a31e95e093c"
 EXPECTED_NFCD_BRIDGE_V18_SHA = "5511e2363784843882ff855814b35d29fc66f7f982b39ed98c56354cc9172da7"
 EXPECTED_AUDIOMXD_DYLIB_SHA = "2d87f458174a13c8dd68d861325ba9a48590e1f5a594ea1a268f925fe396732d"
@@ -2717,18 +2718,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--metal-remote-path",
-        default="/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu35",
-        help="Read-only remote path on xiaoxin to RedwoodMetal binary (default: gpu35)",
+        default="/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu36",
+        help="Read-only remote path on xiaoxin to RedwoodMetal binary (default: gpu36)",
     )
     ap.add_argument(
         "--metal-sha",
-        default=EXPECTED_METAL_GPU35_SHA,
+        default=EXPECTED_METAL_GPU36_SHA,
         help="Expected SHA-256 of RedwoodMetal binary",
     )
     ap.add_argument(
         "--gpu-tier",
-        default="gpu35-tu23",
-        help="GPU tier label recorded in manifest (default: gpu35-tu23)",
+        default="gpu36-tu23",
+        help="GPU tier label recorded in manifest (default: gpu36-tu23)",
     )
     ap.add_argument(
         "--nfcd-bridge-remote-path",

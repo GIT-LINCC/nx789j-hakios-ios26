@@ -448,6 +448,8 @@ spectra_hfi_build_indirect(struct spectra_hfi_cmd_indirect *cmd, uint32_t core_i
 
 #ifndef NX789J_SPECTRA_HOST_TEST
 
+#include "hakios_soc.h"
+
 /* ---- Kernel MMIO, cache, timer, SMC PAS helpers --------------------------------------------- */
 
 static inline uint32_t
@@ -548,46 +550,28 @@ sp_wcomb_copy(vm_offset_t dst, const uint8_t *src, size_t len)
 }
 
 static int32_t
+sp_scm_call_ex(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, bool atomic, uint64_t *ans_out)
+{
+	struct hakios_scm_res res = { ~0ULL, 0ULL, 0ULL };
+	int32_t st = hakios_scm_call_ex(fn, arginfo, a0, a1, a2, a3, atomic, &res);
+
+	if (ans_out != NULL) {
+		*ans_out = res.a1;
+	}
+	return st;
+}
+
+static int32_t
 sp_scm_call(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *ans_out)
 {
-	uint64_t session = 0;
-
-	for (int i = 0; i < 100; i++) {
-		register uint64_t x0 __asm__("x0") = (i == 0) ? fn : SPECTRA_SCM_INTERRUPTED;
-		register uint64_t x1 __asm__("x1") = arginfo;
-		register uint64_t x2 __asm__("x2") = a0;
-		register uint64_t x3 __asm__("x3") = a1;
-		register uint64_t x4 __asm__("x4") = a2;
-		register uint64_t x5 __asm__("x5") = a3;
-		register uint64_t x6 __asm__("x6") = session;
-
-		__asm__ volatile (
-			"smc #0"
-			: "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6)
-			:
-			: "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory"
-		);
-		int64_t st = (int64_t)x0;
-		if (st == 1) {
-			session = x6;
-			continue;
-		}
-		if (ans_out != NULL) {
-			*ans_out = x1;
-		}
-		return (int32_t)st;
-	}
-	if (ans_out != NULL) {
-		*ans_out = ~0ULL;
-	}
-	return -110;
+	return sp_scm_call_ex(fn, arginfo, a0, a1, a2, a3, false, ans_out);
 }
 
 static bool
-sp_pas_call(uint32_t pas_id, uint64_t cmd, uint64_t arginfo, uint64_t a1, uint64_t a2)
+sp_pas_call_ex(uint32_t pas_id, uint64_t cmd, uint64_t arginfo, uint64_t a1, uint64_t a2, bool atomic)
 {
 	uint64_t ans = ~0ULL;
-	int32_t st = sp_scm_call(cmd, arginfo, pas_id, a1, a2, 0, &ans);
+	int32_t st = sp_scm_call_ex(cmd, arginfo, pas_id, a1, a2, 0, atomic, &ans);
 
 	if (st != 0 || ans != 0) {
 		spectra_say("PAS %#x cmd %#llx failed: st=%d ans=%#llx\n",
@@ -595,6 +579,12 @@ sp_pas_call(uint32_t pas_id, uint64_t cmd, uint64_t arginfo, uint64_t a1, uint64
 		return false;
 	}
 	return true;
+}
+
+static bool
+sp_pas_call(uint32_t pas_id, uint64_t cmd, uint64_t arginfo, uint64_t a1, uint64_t a2)
+{
+	return sp_pas_call_ex(pas_id, cmd, arginfo, a1, a2, false);
 }
 
 /* ---- Firmware Discovery (image file or /redwood/fw VFS fallback) ---------------------------- */
@@ -2530,7 +2520,7 @@ nx789j_spectra_quiesce(void)
 	}
 	for (uint32_t i = 0; i < SPECTRA_CORE_COUNT; i++) {
 		if (g_spectra.cores[i].pas_booted) {
-			(void)sp_pas_call(g_spectra.cores[i].pas_id, SPECTRA_SCM_PAS_SHUTDOWN, 1ULL, 0, 0);
+			(void)sp_pas_call_ex(g_spectra.cores[i].pas_id, SPECTRA_SCM_PAS_SHUTDOWN, 1ULL, 0, 0, true);
 			g_spectra.cores[i].pas_booted = false;
 			g_spectra.cores[i].hfi_ready = false;
 		}

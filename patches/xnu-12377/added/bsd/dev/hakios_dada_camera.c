@@ -3133,32 +3133,13 @@ static vm_offset_t s3_smmu_va, s3_csid_va, s3_vfe_va, s3_tpg_va, s3_camnoc_rt_va
 static int32_t
 s3_scm_call(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *ans)
 {
-	uint64_t session = 0;
+	struct hakios_scm_res res = { ~0ULL, 0ULL, 0ULL };
+	int32_t rc = hakios_scm_call_ex(fn, arginfo, a0, a1, a2, 0ULL, false, &res);
 
-	for (int i = 0; i < 100; i++) {
-		register uint64_t x0 __asm__("x0") = (i == 0) ? fn : S3_SCM_INTERRUPTED;
-		register uint64_t x1 __asm__("x1") = arginfo;
-		register uint64_t x2 __asm__("x2") = a0;
-		register uint64_t x3 __asm__("x3") = a1;
-		register uint64_t x4 __asm__("x4") = a2;
-		register uint64_t x5 __asm__("x5") = 0;
-		register uint64_t x6 __asm__("x6") = session;
-		register uint64_t x7 __asm__("x7") = 0;
-
-		__asm__ volatile ("smc #0"
-		    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3),
-		      "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
-		    :
-		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-		session = x6;
-		if (x0 != S3_SCM_INTERRUPTED) {
-			if (ans != NULL) {
-				*ans = x1;
-			}
-			return (int32_t)x0;
-		}
+	if (ans != NULL) {
+		*ans = res.a1;
 	}
-	return -1;
+	return rc;
 }
 
 static void

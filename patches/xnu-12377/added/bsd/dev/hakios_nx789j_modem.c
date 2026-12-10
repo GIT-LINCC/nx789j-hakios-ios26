@@ -1707,37 +1707,21 @@ io_read_wcomb(uint8_t *dst, vm_offset_t src, size_t len)
 }
 
 static int32_t
+scm_raw_ex(uint64_t func, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t x5_val, bool atomic, uint64_t *ans_out)
+{
+	struct hakios_scm_res res = { ~0ULL, 0ULL, 0ULL };
+	int32_t rc = hakios_scm_call_ex(func | SCM_64 | SCM_SIP, arginfo, a0, a1, a2, x5_val, atomic, &res);
+
+	if (ans_out != NULL) {
+		*ans_out = res.a1;
+	}
+	return rc;
+}
+
+static int32_t
 scm_raw(uint64_t func, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t x5_val, uint64_t *ans_out)
 {
-	uint64_t fn = func | SCM_64 | SCM_SIP;
-	uint64_t session = 0;
-
-	for (int i = 0; i < 100; i++) {
-		register uint64_t x0 __asm__("x0") = (i == 0) ? fn : SCM_INTERRUPTED;
-		register uint64_t x1 __asm__("x1") = arginfo;
-		register uint64_t x2 __asm__("x2") = a0;
-		register uint64_t x3 __asm__("x3") = a1;
-		register uint64_t x4 __asm__("x4") = a2;
-		register uint64_t x5 __asm__("x5") = x5_val;
-		register uint64_t x6 __asm__("x6") = session;
-		register uint64_t x7 __asm__("x7") = 0;
-
-		__asm__ volatile ("smc #0"
-		    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
-		    :
-		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-		session = x6;
-		if (x0 != SCM_INTERRUPTED) {
-			if (ans_out != NULL) {
-				*ans_out = x1;
-			}
-			return (int32_t)x0;
-		}
-	}
-	if (ans_out != NULL) {
-		*ans_out = ~0ULL;
-	}
-	return -1;
+	return scm_raw_ex(func, arginfo, a0, a1, a2, x5_val, false, ans_out);
 }
 
 /* Lockless, sleep-free quiesce entry point for loader_return.c panic/reboot path.
@@ -1754,13 +1738,13 @@ hakios_nx789j_modem_quiesce(void)
 		return;
 	}
 	if ((active & MPSS_PAS_ACTIVE_CORE) != 0U) {
-		(void)scm_raw(SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, MPSS_PAS_CORE, 0, 0, 0, &ans);
+		(void)scm_raw_ex(SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, MPSS_PAS_CORE, 0, 0, 0, true, &ans);
 	}
 	if ((active & MPSS_PAS_ACTIVE_DTB) != 0U) {
-		(void)scm_raw(SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, MPSS_PAS_DTB, 0, 0, 0, &ans);
+		(void)scm_raw_ex(SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, MPSS_PAS_DTB, 0, 0, 0, true, &ans);
 	}
 	if ((active & MPSS_PAS_ACTIVE_IPA) != 0U) {
-		(void)scm_raw(SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, MPSS_PAS_IPA, 0, 0, 0, &ans);
+		(void)scm_raw_ex(SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, MPSS_PAS_IPA, 0, 0, 0, true, &ans);
 	}
 	if (mpss_probe_mode >= 5U) {
 		/* Strictly lockless/UFS-free here: loader_return() calls us after redwood_ufs_quiesce(). */

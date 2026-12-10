@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -60,6 +62,36 @@ def build_embedded_vectors() -> str:
     fake_rec = hashlib.sha256(b"w15_nosig_rec").digest()
     supf_v3_req_sig = fp_oracle.build_synthetic_supf(3, [(fp_oracle.ARM64_CPU, 2, [fake_rec], b"\x77" * 20)])
 
+    # 3. CodeDirectory identifier extraction vectors: Thin arm64e, Alternate slot (0x1000), FAT32, FAT64, polluted CD, bplist00
+    thin_cd, _ = fp_oracle.build_synthetic_thin_macho(2, 4096, 1, cryptid=0, include_codesig=True, seed_tag=b"CD1", cd_ident="com.tencent.xin")
+    thin_polluted, _ = fp_oracle.build_synthetic_thin_macho(2, 4096, 1, cryptid=0, include_codesig=True, seed_tag=b"CD2", cd_ident="WeChat.fpdec.889.1.tmp")
+    thin_badchar, _ = fp_oracle.build_synthetic_thin_macho(2, 4096, 1, cryptid=0, include_codesig=True, seed_tag=b"CD3", cd_ident="com.evil/slash")
+    # Alternate CodeDirectory slot (0x1000) only
+    alt_sig = fp_oracle.build_synthetic_codesig("com.alt.slot", slot_type=0x1000)
+    thin_alt = bytearray(fp_oracle.build_synthetic_thin_macho(0, 4096, 1, cryptid=0, include_codesig=False, seed_tag=b"CDALT")[0])
+    alt_off = len(thin_alt)
+    struct.pack_into("<IIII", thin_alt, 16, 2, 40, 0, 0)
+    struct.pack_into("<IIII", thin_alt, 32 + 24, 0x1D, 16, alt_off, len(alt_sig))
+    thin_alt_bytes = bytes(thin_alt) + alt_sig
+
+    # FAT32 (arm64 + arm64e) and FAT64 (arm64 + arm64e)
+    f32_0, _ = fp_oracle.build_synthetic_thin_macho(0, 4096, 1, cryptid=0, include_codesig=True, seed_tag=b"F32A", cd_ident="com.fat32.arm64")
+    f32_2, _ = fp_oracle.build_synthetic_thin_macho(2, 4096, 1, cryptid=0, include_codesig=True, seed_tag=b"F32B", cd_ident="com.fat32.arm64e")
+    fat32_cd, _ = fp_oracle.wrap_fat32([(fp_oracle.ARM64_CPU, 0, f32_0), (fp_oracle.ARM64_CPU, 2, f32_2)])
+    f64_0, _ = fp_oracle.build_synthetic_thin_macho(0, 4096, 1, cryptid=0, include_codesig=True, seed_tag=b"F64A", cd_ident="com.fat64.arm64")
+    f64_2, _ = fp_oracle.build_synthetic_thin_macho(2, 4096, 1, cryptid=0, include_codesig=True, seed_tag=b"F64B", cd_ident="com.fat64.arm64e")
+    fat64_cd, _ = fp_oracle.wrap_fat64([(fp_oracle.ARM64_CPU, 0, f64_0), (fp_oracle.ARM64_CPU, 2, f64_2)])
+
+    bplist_valid = plistlib.dumps(
+        {
+            "CFBundleName": "WeChatNotificationServiceExtension",
+            "CFBundleShortVersionString": "8.0.81",
+            "CFBundleIdentifier": "com.tencent.xin.NotificationService",
+            "MinimumOSVersion": "15.0",
+        },
+        fmt=plistlib.FMT_BINARY,
+    )
+
     return (
         c_arr("k_cred", cred)
         + c_arr("k_sinf", sinf)
@@ -68,6 +100,13 @@ def build_embedded_vectors() -> str:
         + c_arr("k_supf_v3_sig", supf_v3_sig)
         + c_arr("k_enc_nosig", enc_nosig)
         + c_arr("k_supf_v3_req_sig", supf_v3_req_sig)
+        + c_arr("k_thin_cd", thin_cd)
+        + c_arr("k_thin_polluted", thin_polluted)
+        + c_arr("k_thin_badchar", thin_badchar)
+        + c_arr("k_thin_alt", thin_alt_bytes)
+        + c_arr("k_fat32_cd", fat32_cd)
+        + c_arr("k_fat64_cd", fat64_cd)
+        + c_arr("k_bplist_valid", bplist_valid)
     )
 
 
@@ -93,6 +132,8 @@ def gate1_static_and_lf() -> None:
     assert "rw_fpdec_spawn_deadline_ms" in htxt and "rw_fpdec_spawn_deadline_ms" in ctxt
     assert "rw_fpdec_spawn_next_nap_ms" in htxt and "rw_fpdec_spawn_next_nap_ms" in ctxt
     assert "rw_fpdec_resign_should_abort_on_extract" in htxt and "rw_fpdec_resign_should_abort_on_extract" in ctxt
+    assert "rw_fpdec_extract_cd_ident_fd" in htxt and "rw_fpdec_resolve_resign_ident" in htxt
+    assert '"-I%s"' in ctxt, "ldid -I<ident> flag missing from redwood_fpdec.c"
     assert re.search(r"\bopendir\s*\(", ctxt) is None, "Raw opendir() found in redwood_fpdec.c; must use opendir_nofollow_cloexec()"
     print("  PASS: static & LF invariants verified (Wave 15-18)")
 
@@ -437,6 +478,137 @@ int main(void) {
     }
     unlink(hung_cnt); unlink(hung_bin); unlink(hung_ldid);
 
+    /* 7. CodeDirectory identifier extraction, validation & XML/bplist00/basename fallback matrix */
+    assert(rw_fpdec_ident_is_valid("com.tencent.xin") == true);
+    assert(rw_fpdec_ident_is_valid("com.tencent.xin.WidgetExtension") == true);
+    assert(rw_fpdec_ident_is_valid(NULL) == false);
+    assert(rw_fpdec_ident_is_valid("") == false);
+    assert(rw_fpdec_ident_is_valid(".") == false);
+    assert(rw_fpdec_ident_is_valid("..") == false);
+    assert(rw_fpdec_ident_is_valid("-leading-dash") == false);
+    assert(rw_fpdec_ident_is_valid(" leadspace") == false);
+    assert(rw_fpdec_ident_is_valid("trailspace ") == false);
+    assert(rw_fpdec_ident_is_valid("bad/slash") == false);
+    assert(rw_fpdec_ident_is_valid("bad\\backslash") == false);
+    assert(rw_fpdec_ident_is_valid("bad\nnewline") == false);
+    assert(rw_fpdec_ident_is_valid("bad\x7f" "del") == false);
+    assert(rw_fpdec_ident_is_valid("WeChat.fpdec.889.1.tmp") == false);
+    assert(rw_fpdec_ident_is_valid("App.fpdec.42.9.tmp") == false);
+    {
+        char max255[256];
+        memset(max255, 'a', 255);
+        max255[255] = '\0';
+        assert(rw_fpdec_ident_is_valid(max255) == true);
+        char over256[257];
+        memset(over256, 'a', 256);
+        over256[256] = '\0';
+        assert(rw_fpdec_ident_is_valid(over256) == false);
+    }
+
+    char id_buf[RW_FPDEC_MAX_IDENT_BYTES];
+    assert(rw_fpdec_extract_cd_ident_buf(NULL, 100u, id_buf, sizeof(id_buf)) == RW_FPDEC_ERR_INVALID_ARG);
+    assert(rw_fpdec_extract_cd_ident_buf(k_thin_cd, sizeof(k_thin_cd), NULL, sizeof(id_buf)) == RW_FPDEC_ERR_INVALID_ARG);
+    assert(rw_fpdec_extract_cd_ident_buf(k_thin_cd, sizeof(k_thin_cd), id_buf, 1u) == RW_FPDEC_ERR_INVALID_ARG);
+    assert(rw_fpdec_extract_cd_ident_buf(k_thin_cd, sizeof(k_thin_cd), id_buf, sizeof(id_buf)) == RW_FPDEC_OK);
+    assert(strcmp(id_buf, "com.tencent.xin") == 0);
+    assert(rw_fpdec_extract_cd_ident_buf(k_thin_cd, sizeof(k_thin_cd), id_buf, 8u) == RW_FPDEC_ERR_BOUNDS);
+    assert(rw_fpdec_extract_cd_ident_buf(k_thin_alt, sizeof(k_thin_alt), id_buf, sizeof(id_buf)) == RW_FPDEC_OK);
+    assert(strcmp(id_buf, "com.alt.slot") == 0);
+    assert(rw_fpdec_extract_cd_ident_buf(k_fat32_cd, sizeof(k_fat32_cd), id_buf, sizeof(id_buf)) == RW_FPDEC_OK);
+    assert(strcmp(id_buf, "com.fat32.arm64e") == 0);
+    assert(rw_fpdec_extract_cd_ident_buf(k_fat64_cd, sizeof(k_fat64_cd), id_buf, sizeof(id_buf)) == RW_FPDEC_OK);
+    assert(strcmp(id_buf, "com.fat64.arm64e") == 0);
+    assert(rw_fpdec_extract_cd_ident_buf(k_thin_polluted, sizeof(k_thin_polluted), id_buf, sizeof(id_buf)) == RW_FPDEC_ERR_FORMAT);
+    assert(rw_fpdec_extract_cd_ident_buf(k_thin_badchar, sizeof(k_thin_badchar), id_buf, sizeof(id_buf)) == RW_FPDEC_ERR_FORMAT);
+    assert(rw_fpdec_extract_cd_ident_buf(k_enc_nosig, sizeof(k_enc_nosig), id_buf, sizeof(id_buf)) == RW_FPDEC_ERR_FORMAT);
+    /* Corrupt SuperBlob / CodeDirectory header edge cases */
+    {
+        uint8_t *corrupt = (uint8_t *)malloc(sizeof(k_thin_cd));
+        assert(corrupt != NULL);
+        /* Bad SuperBlob magic */
+        memcpy(corrupt, k_thin_cd, sizeof(k_thin_cd));
+        put_be32(corrupt + 8192u, 0xDEADBEEFu);
+        assert(rw_fpdec_extract_cd_ident_buf(corrupt, sizeof(k_thin_cd), id_buf, sizeof(id_buf)) == RW_FPDEC_ERR_FORMAT);
+        /* Excessive blob count (> 64) */
+        memcpy(corrupt, k_thin_cd, sizeof(k_thin_cd));
+        put_be32(corrupt + 8192u + 8u, 99u);
+        assert(rw_fpdec_extract_cd_ident_buf(corrupt, sizeof(k_thin_cd), id_buf, sizeof(id_buf)) == RW_FPDEC_ERR_FORMAT);
+        /* Bad CodeDirectory magic */
+        memcpy(corrupt, k_thin_cd, sizeof(k_thin_cd));
+        put_be32(corrupt + 8192u + 20u, 0xFADE0C99u);
+        assert(rw_fpdec_extract_cd_ident_buf(corrupt, sizeof(k_thin_cd), id_buf, sizeof(id_buf)) == RW_FPDEC_ERR_FORMAT);
+        /* OOB identOffset >= cd_len */
+        memcpy(corrupt, k_thin_cd, sizeof(k_thin_cd));
+        put_be32(corrupt + 8192u + 20u + 20u, 9999u);
+        assert(rw_fpdec_extract_cd_ident_buf(corrupt, sizeof(k_thin_cd), id_buf, sizeof(id_buf)) == RW_FPDEC_ERR_FORMAT);
+        /* Unterminated identifier (overwrite NUL and trailing hash bytes with non-zero) */
+        memcpy(corrupt, k_thin_cd, sizeof(k_thin_cd));
+        memset(corrupt + 8192u + 20u + 44u, 'Z', sizeof(k_thin_cd) - (8192u + 20u + 44u));
+        assert(rw_fpdec_extract_cd_ident_buf(corrupt, sizeof(k_thin_cd), id_buf, sizeof(id_buf)) == RW_FPDEC_ERR_FORMAT);
+        free(corrupt);
+    }
+
+    /* XML & bplist00 Info.plist extraction + malformed bplist00 boundary guards */
+    {
+        const char *xml_ok =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<plist version=\"1.0\"><dict>\n"
+            "  <key>CFBundleIdentifier</key>\n"
+            "  <string>com.tencent.xin</string>\n"
+            "</dict></plist>\n";
+        assert(rw_fpdec_extract_plist_bundle_id((const uint8_t *)xml_ok, strlen(xml_ok), id_buf, sizeof(id_buf)) == RW_FPDEC_OK);
+        assert(strcmp(id_buf, "com.tencent.xin") == 0);
+        assert(rw_fpdec_extract_plist_bundle_id(k_bplist_valid, sizeof(k_bplist_valid), id_buf, sizeof(id_buf)) == RW_FPDEC_OK);
+        assert(strcmp(id_buf, "com.tencent.xin.NotificationService") == 0);
+        /* Truncated & mutated bplist00 must fail safely without UB/OOB */
+        assert(rw_fpdec_extract_plist_bundle_id(k_bplist_valid, 20u, id_buf, sizeof(id_buf)) == RW_FPDEC_ERR_FORMAT);
+        uint8_t bad_bp[64];
+        memset(bad_bp, 0xFF, sizeof(bad_bp));
+        memcpy(bad_bp, "bplist00", 8u);
+        assert(rw_fpdec_extract_plist_bundle_id(bad_bp, sizeof(bad_bp), id_buf, sizeof(id_buf)) == RW_FPDEC_ERR_FORMAT);
+    }
+
+    /* Full resolve priority chain: CD > XML/bplist Info.plist > original basename */
+    {
+        char rdir[256], bin_p[300], pl_p[300];
+        snprintf(rdir, sizeof(rdir), "%s/res_test", dir);
+        assert(mkdir(rdir, 0700) == 0);
+        snprintf(bin_p, sizeof(bin_p), "%s/WeChat", rdir);
+        snprintf(pl_p, sizeof(pl_p), "%s/Info.plist", rdir);
+
+        /* Priority 1: Signed Mach-O CD wins over Info.plist */
+        {
+            int fd = open(bin_p, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+            assert(fd >= 0 && write(fd, k_thin_cd, sizeof(k_thin_cd)) == (ssize_t)sizeof(k_thin_cd));
+            close(fd);
+            const char *other_xml = "<plist><dict><key>CFBundleIdentifier</key><string>com.other.plist</string></dict></plist>";
+            int pfd = open(pl_p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            assert(pfd >= 0 && write(pfd, other_xml, strlen(other_xml)) == (ssize_t)strlen(other_xml));
+            close(pfd);
+        }
+        assert(rw_fpdec_resolve_resign_ident(bin_p, id_buf, sizeof(id_buf)) == RW_FPDEC_OK);
+        assert(strcmp(id_buf, "com.tencent.xin") == 0);
+
+        /* Priority 2: Polluted CD falls back to bplist00 Info.plist */
+        {
+            int fd = open(bin_p, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+            assert(fd >= 0 && write(fd, k_thin_polluted, sizeof(k_thin_polluted)) == (ssize_t)sizeof(k_thin_polluted));
+            close(fd);
+            int pfd = open(pl_p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            assert(pfd >= 0 && write(pfd, k_bplist_valid, sizeof(k_bplist_valid)) == (ssize_t)sizeof(k_bplist_valid));
+            close(pfd);
+        }
+        assert(rw_fpdec_resolve_resign_ident(bin_p, id_buf, sizeof(id_buf)) == RW_FPDEC_OK);
+        assert(strcmp(id_buf, "com.tencent.xin.NotificationService") == 0);
+
+        /* Priority 3: Polluted CD + no Info.plist falls back to original basename (NEVER *.fpdec.*.tmp) */
+        unlink(pl_p);
+        assert(rw_fpdec_resolve_resign_ident(bin_p, id_buf, sizeof(id_buf)) == RW_FPDEC_OK);
+        assert(strcmp(id_buf, "WeChat") == 0);
+        unlink(bin_p);
+        rmdir(rdir);
+    }
+
     unlink(ro_path); unlink(fifo_path); unlink(trunc_path); unlink(ldid_path); unlink(ldid_mark);
     rmdir(dir);
 
@@ -569,6 +741,16 @@ static void *tsan_worker(void *arg) {
         assert(rw_fpdec_decrypt_buffer(buf, sizeof(k_enc_sig), k_sinf, sizeof(k_sinf),
             k_supf_v3_sig, sizeof(k_supf_v3_sig), &g_cred, &pages) == RW_FPDEC_OK);
         assert(pages == 2ULL && memcmp(buf, k_plain_sig, sizeof(k_plain_sig)) == 0);
+
+        char id[RW_FPDEC_MAX_IDENT_BYTES];
+        assert(rw_fpdec_extract_cd_ident_buf(k_thin_cd, sizeof(k_thin_cd), id, sizeof(id)) == RW_FPDEC_OK);
+        assert(strcmp(id, "com.tencent.xin") == 0);
+        assert(rw_fpdec_extract_cd_ident_buf(k_fat32_cd, sizeof(k_fat32_cd), id, sizeof(id)) == RW_FPDEC_OK);
+        assert(strcmp(id, "com.fat32.arm64e") == 0);
+        assert(rw_fpdec_extract_cd_ident_buf(k_fat64_cd, sizeof(k_fat64_cd), id, sizeof(id)) == RW_FPDEC_OK);
+        assert(strcmp(id, "com.fat64.arm64e") == 0);
+        assert(rw_fpdec_extract_plist_bundle_id(k_bplist_valid, sizeof(k_bplist_valid), id, sizeof(id)) == RW_FPDEC_OK);
+        assert(strcmp(id, "com.tencent.xin.NotificationService") == 0);
     }
     free(buf);
     unlink(path);
@@ -578,6 +760,9 @@ static void *tsan_worker(void *arg) {
 int main(void) {
     (void)k_enc_nosig;
     (void)k_supf_v3_req_sig;
+    (void)k_thin_polluted;
+    (void)k_thin_badchar;
+    (void)k_thin_alt;
     assert(rw_fpdec_parse_cred(k_cred, sizeof(k_cred), &g_cred) == RW_FPDEC_OK);
     strcpy(g_tsan_dir, "/tmp/rw_fpdec_tsan_XXXXXX");
     assert(mkdtemp(g_tsan_dir) != NULL);

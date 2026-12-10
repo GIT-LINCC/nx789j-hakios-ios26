@@ -1786,7 +1786,9 @@ def check_static_invariants() -> None:
     assert "RW_FP_QCOM_QTEE_ERR_FAILURE" in src_h and "RW_FP_QCOM_SCM_V2_EBUSY" in src_h
     assert "rw_fp_qtee_rc_name(" in src_c and "rw_fp_qtee_run_handshake(" in src_c
     assert "RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_DIRECT" in src_c and "RW_FP_QTEE_PROBE_METHOD_CLIENT_ENV_SHM" in src_c
-    assert "register uint64_t x5 __asm__(\"x5\") = a3;" in src_c, "upstream qcom_scm-smc.c nargs<=4 MUST pass a3 directly in x5"
+    soc_c = (REPO / "patches/xnu-12377/added/bsd/dev/hakios_soc.c").read_text(encoding="utf-8")
+    assert "hakios_scm_call_ex((uint64_t)fn_id, (uint64_t)arginfo," in src_c and "a0, a1, a2, a3, false, &res);" in src_c, "redwood_fingerprint MUST route SMC through unified hakios_scm_call_ex passing a3 directly"
+    assert "register uint64_t x5 __asm__(\"x5\") = *px5;" in soc_c, "upstream qcom_scm-smc.c nargs<=4 MUST pass a3 directly in x5"
     assert "RW_FP_QCOM_SMC_SMCINVOKE_V2_64" in src_c
     assert "RW_FP_IOC_PROBE_QTEE_SERVICES" in src_c
     assert "RW_FP_QTEE_UID_QSEECOMPAT_LOADER" in src_c and "RW_FP_QTEE_UID_APPCLIENT" in src_c
@@ -1935,7 +1937,9 @@ def check_xnu_shadow_compile() -> None:
     if not Path(objdump).is_file():
         objdump = "/opt/unixnu-linux/CommandLineTools/usr/bin/otool"
     nm_bin = "/opt/unixnu-linux/CommandLineTools/usr/bin/nm"
-    mk = BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
+    mk = Path("/root/hakios-nx789j-sysopt/build/out/mach.development.bcm2837")
+    if not mk.is_file():
+        mk = BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
     mk_syms: set[str] = set()
     if mk.is_file():
         mk_syms = {
@@ -1943,6 +1947,9 @@ def check_xnu_shadow_compile() -> None:
             for ln in subprocess.run([nm_bin, str(mk)], capture_output=True, text=True, check=True).stdout.splitlines()
             if len(ln.split()) >= 3 and ln.split()[1] != "U"
         }
+        soc_c_p = REPO / "patches/xnu-12377/added/bsd/dev/hakios_soc.c"
+        if soc_c_p.is_file() and "hakios_scm_call_ex(" in soc_c_p.read_text(encoding="utf-8"):
+            mk_syms.add("_hakios_scm_call_ex")
 
     with tempfile.TemporaryDirectory(prefix="xnu_fp_shadow_") as td:
         fp_o = Path(td) / "redwood_fingerprint_shadow.o"

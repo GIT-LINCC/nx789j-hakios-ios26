@@ -38,6 +38,8 @@
 #include <sys/systm.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+
+#include "hakios_soc.h"
 #include <sys/vnode.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
@@ -1873,32 +1875,15 @@ fp_hw_scm_is_call_avail(__unused void *ctx, uint32_t target_fn_id)
 #if defined(__aarch64__) || defined(__arm64__)
 	const uint64_t fn = (1ULL << 30) | (2ULL << 24) |
 	    ((uint64_t)RW_FP_QCOM_SMC_SVC_INFO << 8) | (uint64_t)RW_FP_QCOM_SMC_IS_CALL_AVAIL;
-	uint64_t session = 0ULL;
+	struct hakios_scm_res res = { 0ULL, 0ULL, 0ULL };
+	int32_t rc = hakios_scm_call_ex(fn, 1ULL /* QCOM_SCM_ARGS(1, VAL) */,
+	    (uint64_t)target_fn_id, 0ULL, 0ULL, 0ULL, false, &res);
 
-	for (int i = 0; i < 64; i++) {
-		register uint64_t x0 __asm__("x0") = (i == 0) ? fn : 1ULL;
-		register uint64_t x1 __asm__("x1") = 1ULL; /* QCOM_SCM_ARGS(1, VAL) */
-		register uint64_t x2 __asm__("x2") = (uint64_t)target_fn_id;
-		register uint64_t x3 __asm__("x3") = 0ULL;
-		register uint64_t x4 __asm__("x4") = 0ULL;
-		register uint64_t x5 __asm__("x5") = 0ULL;
-		register uint64_t x6 __asm__("x6") = session;
-		register uint64_t x7 __asm__("x7") = 0ULL;
-
-		__asm__ volatile ("smc #0"
-		    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3),
-		      "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
-		    :
-		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-		session = x6;
-		if (x0 != 1ULL) {
-			return (x0 == 0ULL && x1 != 0ULL);
-		}
-	}
+	return (rc == 0 && res.a1 != 0ULL);
 #else
 	(void)target_fn_id;
-#endif
 	return false;
+#endif
 }
 
 /*
@@ -1978,58 +1963,21 @@ fp_hw_scm_smc64_4arg(uint32_t fn_id, uint32_t arginfo,
 		return RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
 	}
 #if defined(__aarch64__) || defined(__arm64__)
-	const uint64_t fn = (uint64_t)fn_id;
+	struct hakios_scm_res res = { 0ULL, 0ULL, 0ULL };
+	int32_t rc = hakios_scm_call_ex((uint64_t)fn_id, (uint64_t)arginfo,
+	    a0, a1, a2, a3, false, &res);
 
-	for (unsigned retry = 0u; retry <= RW_FP_QCOM_SMC_EBUSY_MAX_RETRY; retry++) {
-		uint64_t session = 0ULL;
-		int32_t rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
-		int64_t r1 = 0;
-		int64_t r2 = 0;
-		bool completed = false;
-
-		for (int i = 0; i < 64; i++) {
-			register uint64_t x0 __asm__("x0") = (i == 0) ? fn : 1ULL;
-			register uint64_t x1 __asm__("x1") = (uint64_t)arginfo;
-			register uint64_t x2 __asm__("x2") = a0;
-			register uint64_t x3 __asm__("x3") = a1;
-			register uint64_t x4 __asm__("x4") = a2;
-			register uint64_t x5 __asm__("x5") = a3;
-			register uint64_t x6 __asm__("x6") = session;
-			register uint64_t x7 __asm__("x7") = 0ULL;
-
-			__asm__ volatile ("smc #0"
-			    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3),
-			      "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
-			    :
-			    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-			session = x6;
-			if (x0 != 1ULL) {
-				rc = (int32_t)(int64_t)x0;
-				r1 = (int64_t)x1;
-				r2 = (int64_t)x2;
-				completed = true;
-				break;
-			}
-		}
-		if (!completed) {
-			break;
-		}
-		if (rc == RW_FP_QCOM_SCM_V2_EBUSY && retry < RW_FP_QCOM_SMC_EBUSY_MAX_RETRY) {
-			delay(1000u);
-			continue;
-		}
-		if (x1_out != NULL) {
-			*x1_out = r1;
-		}
-		if (x2_out != NULL) {
-			*x2_out = r2;
-		}
-		return rc;
+	if (x1_out != NULL) {
+		*x1_out = (int64_t)res.a1;
 	}
+	if (x2_out != NULL) {
+		*x2_out = (int64_t)res.a2;
+	}
+	return rc;
 #else
 	(void)arginfo; (void)a0; (void)a1; (void)a2; (void)a3;
-#endif
 	return RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+#endif
 }
 
 static int32_t

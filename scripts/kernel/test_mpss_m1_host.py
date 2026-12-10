@@ -3908,7 +3908,9 @@ def check_xnu_shadow_compile() -> None:
     llvm_objdump = shutil.which("llvm-objdump-18") or shutil.which("llvm-objdump") or "llvm-objdump"
     llvm_nm = shutil.which("llvm-nm-18") or shutil.which("llvm-nm") or "llvm-nm"
 
-    mk_bin = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
+    mk_bin = Path("/root/hakios-nx789j-sysopt/build/out/mach.development.bcm2837")
+    if not mk_bin.is_file():
+        mk_bin = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
     mk_syms: set[str] = set()
     if mk_bin.is_file():
         nm_mk = subprocess.run([llvm_nm, "--defined-only", str(mk_bin)], capture_output=True, text=True, check=True).stdout

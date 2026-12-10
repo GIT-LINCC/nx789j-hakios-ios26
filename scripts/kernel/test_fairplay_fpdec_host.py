@@ -333,6 +333,37 @@ def build_synthetic_fpsenr1(
     return blob
 
 
+def build_synthetic_codesig(ident: str | bytes, slot_type: int = 0) -> bytes:
+    """Build a minimal valid CS_SuperBlob (0xFADE0CC0) + CS_CodeDirectory (0xFADE0C02)."""
+    ident_b = ident.encode("utf-8") if isinstance(ident, str) else bytes(ident)
+    ident_nul = ident_b + b"\x00"
+    cd_hdr_len = 44
+    cd_len = cd_hdr_len + len(ident_nul) + 32
+    hash_off = cd_hdr_len + len(ident_nul)
+    cd = (
+        struct.pack(
+            ">IIIIIIIII4BI",
+            0xFADE0C02,  # magic
+            cd_len,      # length
+            0x00020400,  # version
+            0,           # flags
+            hash_off,    # hashOffset
+            cd_hdr_len,  # identOffset
+            0,           # nSpecialSlots
+            1,           # nCodeSlots
+            4096,        # codeLimit
+            32, 2, 0, 12,  # hashSize, hashType(SHA256), platform, pageSize(4096)
+            0,           # spare2
+        )
+        + ident_nul
+        + b"\xAA" * 32
+    )
+    assert len(cd) == cd_len
+    sb_hdr_len = 12 + 8
+    sb_len = sb_hdr_len + cd_len
+    return struct.pack(">IIIII", 0xFADE0CC0, sb_len, 1, slot_type, sb_hdr_len) + cd
+
+
 def build_synthetic_thin_macho(
     subtype: int,
     cryptoff: int,
@@ -340,10 +371,17 @@ def build_synthetic_thin_macho(
     cryptid: int = 1,
     include_codesig: bool = True,
     seed_tag: bytes = b"MACH",
+    cd_ident: str | None = None,
 ) -> tuple[bytes, bytes]:
     """Build a synthetic 64-bit arm64 Mach-O slice with LC_ENCRYPTION_INFO_64 + optional LC_CODE_SIGNATURE."""
     cryptsize = num_pages * PAGE_SIZE
-    sig_payload = hashlib.sha256(seed_tag + b":codesig").digest() * 4 if include_codesig else b""
+    if include_codesig:
+        if cd_ident is not None:
+            sig_payload = build_synthetic_codesig(cd_ident)
+        else:
+            sig_payload = hashlib.sha256(seed_tag + b":codesig").digest() * 4
+    else:
+        sig_payload = b""
     sig_offset = cryptoff + cryptsize
     total_size = sig_offset + len(sig_payload)
 
@@ -1027,9 +1065,13 @@ def gate4_mock_ldid_resign_and_atomicity(cc: str) -> None:
             "    with LOG.open('a', encoding='utf-8') as f: f.write(json.dumps(rec) + '\\n')\n"
             "    if MODE == 'with_ent': sys.stdout.write(ENT)\n"
             "    raise SystemExit(0)\n"
-            "if argv and argv[0].startswith('-S'):\n"
-            "    if len(argv[0]) > 2:\n"
-            "        ep = Path(argv[0][2:])\n"
+            "s_arg = next((a for a in argv if a.startswith('-S')), None)\n"
+            "i_arg = next((a for a in argv if a.startswith('-I')), None)\n"
+            "if s_arg is not None:\n"
+            "    rec['s_arg'] = s_arg\n"
+            "    rec['ident'] = i_arg[2:] if i_arg is not None else None\n"
+            "    if len(s_arg) > 2:\n"
+            "        ep = Path(s_arg[2:])\n"
             "        rec['ent_content'] = ep.read_text(encoding='utf-8') if ep.is_file() else ''\n"
             "    with LOG.open('a', encoding='utf-8') as f: f.write(json.dumps(rec) + '\\n')\n"
             "    if MODE == 'fail_sign': raise SystemExit(1)\n"
@@ -1039,10 +1081,29 @@ def gate4_mock_ldid_resign_and_atomicity(cc: str) -> None:
         )
         os.chmod(mock_ldid, 0o755)
 
-        # Case 1: With entitlements XML -> preserved + new inode + zero .tmp residue
+        # Case 1: With entitlements XML + real CodeDirectory identifier -> preserved + -I<orig_ident> + new inode + zero .tmp residue
         ldid_mode.write_text("with_ent", encoding="utf-8")
         app1 = tdp / "AppEnt.app"
         exp1 = _create_synthetic_app_bundle(app1, cred, work16)
+        # Replace main AppEnt binary with a real CS_SuperBlob carrying com.tencent.xin
+        p_cd_c1, sig_cd = build_synthetic_thin_macho(2, 16384, 4, cryptid=1, include_codesig=True, seed_tag=b"CDMAIN", cd_ident="com.tencent.xin")
+        p_cd_c0, _ = build_synthetic_thin_macho(2, 16384, 4, cryptid=0, include_codesig=True, seed_tag=b"CDMAIN", cd_ident="com.tencent.xin")
+        e_cd, v3_cd, v5_cd = encrypt_macho_slices(p_cd_c1, [(0, 2, 16384, 4, sig_cd)], work16, b"cdseed")
+        exp1["AppEnt"][0].write_bytes(e_cd)
+        (app1 / "SC_Info" / "AppEnt.supf").write_bytes(v3_cd)
+        (app1 / "SC_Info" / "AppEnt.v5.supf").write_bytes(v5_cd)
+        exp1["AppEnt"] = (exp1["AppEnt"][0], p_cd_c0, e_cd)
+        # Add binary Info.plist for SpotLike.framework (tests bplist00 fallback when LC_CODE_SIGNATURE is non-SuperBlob)
+        import plistlib
+        (app1 / "Frameworks" / "SpotLike.framework" / "Info.plist").write_bytes(
+            plistlib.dumps({"CFBundleIdentifier": "com.synthetic.SpotLike"}, fmt=plistlib.FMT_BINARY)
+        )
+        # Add XML Info.plist for Fat32Lib.framework
+        (app1 / "Frameworks" / "Fat32Lib.framework" / "Info.plist").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.synthetic.Fat32Lib</string></dict></plist>\n',
+            encoding="utf-8",
+        )
         ino_before = exp1["AppEnt"][0].stat().st_ino
         subprocess.run(
             [str(cli), "--bundle", str(app1), "--cred", str(cred_f), "--resign", str(mock_ldid), "--json"],
@@ -1051,11 +1112,14 @@ def gate4_mock_ldid_resign_and_atomicity(cc: str) -> None:
         assert exp1["AppEnt"][0].stat().st_ino != ino_before, "Expected fresh inode after atomic rename!"
         assert exp1["AppEnt"][0].read_bytes() == exp1["AppEnt"][1]
         calls1 = [json.loads(ln) for ln in ldid_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        s_calls1 = [c for c in calls1 if c["argv"][0].startswith("-S")]
+        s_calls1 = [c for c in calls1 if c.get("s_arg")]
         assert len(s_calls1) == 4 and all(c.get("ent_content") == sample_ent for c in s_calls1)
+        idents1 = {c.get("ident") for c in s_calls1}
+        assert idents1 == {"com.tencent.xin", "com.synthetic.SpotLike", "com.synthetic.Fat32Lib", "Fat64Ext"}, f"Unexpected idents1: {idents1}"
+        assert all(c.get("ident") and ".fpdec." not in c["ident"] and not c["ident"].endswith(".tmp") for c in s_calls1)
         assert not list(app1.rglob("*.tmp")) and not list(app1.rglob("*.ent.plist"))
 
-        # Case 2: Without entitlements -> fallback to plain `-S <tmp>`
+        # Case 2: Without entitlements -> fallback to `-I<ident> -S <tmp>` (never *.fpdec.*.tmp)
         ldid_log.write_text("", encoding="utf-8")
         ldid_mode.write_text("no_ent", encoding="utf-8")
         app2 = tdp / "AppNoEnt.app"
@@ -1065,8 +1129,11 @@ def gate4_mock_ldid_resign_and_atomicity(cc: str) -> None:
             check=True, capture_output=True,
         )
         calls2 = [json.loads(ln) for ln in ldid_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        s_calls2 = [c for c in calls2 if c["argv"][0].startswith("-S")]
-        assert len(s_calls2) == 4 and all(c["argv"][0] == "-S" for c in s_calls2)
+        s_calls2 = [c for c in calls2 if c.get("s_arg")]
+        assert len(s_calls2) == 4 and all(c.get("s_arg") == "-S" for c in s_calls2)
+        idents2 = {c.get("ident") for c in s_calls2}
+        assert idents2 == {"AppNoEnt", "SpotLike", "Fat32Lib", "Fat64Ext"}, f"Unexpected idents2: {idents2}"
+        assert all(c.get("ident") and ".fpdec." not in c["ident"] and not c["ident"].endswith(".tmp") for c in s_calls2)
         assert exp2["AppNoEnt"][0].read_bytes() == exp2["AppNoEnt"][1]
 
         # Case 3: Failing ldid -> original binary SHA-256 & inode 100% untouched + zero .tmp residue!

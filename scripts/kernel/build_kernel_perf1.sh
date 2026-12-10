@@ -157,6 +157,8 @@ HOST_SUITES=(
   scripts/kernel/test_ne26_host.py
   scripts/kernel/test_dualboot_hotd_pull_sync_ufs_host.py
   scripts/kernel/test_dualboot_wave30_pack_xpc_jb_ufs_host.py
+  scripts/kernel/test_gpu_gles_accel_props_host.py
+  scripts/kernel/test_hakios_scm_host.py
 )
 
 copy_missing_tree() {
