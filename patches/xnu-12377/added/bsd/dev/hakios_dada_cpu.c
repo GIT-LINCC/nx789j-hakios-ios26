@@ -571,6 +571,10 @@ static volatile uint64_t g_stat_ddr_steps;         /* total Wave-26 smooth DDR I
 static volatile int      g_thermal_running;        /* kern.redwood.thermal_running (default 0: zero 1Hz dark wakeup) */
 static volatile int      g_thermal_pressure;       /* kern.redwood.thermal_pressure (iOS OSThermalPressureLevel 0..4) */
 static volatile uint32_t g_stat_compute_burst;     /* v58-w46: active WALT sustained compute-burst flag */
+static volatile int      g_prime_turbo_en = 1;     /* v58-w47: 0=clamp hw_sustained (4.09G), 1=cool 1T 4.32G */
+static volatile uint32_t g_ddr_peak_ib = 0x3fffu;  /* v58-w47: peak MC0/SH0 IB under heavy Prime/GPU burst */
+static volatile uint32_t g_stat_prime_max_opp_khz; /* v58-w47: highest SCMI OPP kHz reported for domain 1 */
+static volatile uint32_t g_stat_prime_turbo_hits;  /* v58-w47: ticks where 1T >hw_sustained OPP succeeded */
 
 static inline bool dada_cpu_touch_hint_allowed_w22(bool gov_running, bool panel_dark);
 static inline bool dada_gpu_burst_sched_lease_allowed_w32(bool gov_running, bool panel_dark,
@@ -3529,6 +3533,102 @@ dada_cpu_prime_sc_boost_cap_w46(int profile, bool panel_dark, bool compute_burst
 }
 /* ---- End pure v58-w46 WALT compute-burst, deadlock-free DVFS & thermal headroom helpers ---- */
 
+/* ---- Pure v58-w47 thermal-guarded 1T 4.32 GHz Prime turbo & stock-aligned DDR/LLCC peak IB (host-testable, FP_ARITH=0) ---- */
+#define DADA_PRIME_TURBO_MAX_KHZ_W47    4320000u/* SM8750 L15 official 4.32 GHz single-core Prime turbo */
+#define DADA_PRIME_TURBO_SOC_DC_W47     740     /* <74.0 C SoC required for >hw_sustained 1T turbo */
+#define DADA_PRIME_TURBO_BATT_DC_W47    385     /* <38.5 C battery required for >hw_sustained 1T turbo */
+#define DADA_DDR_PEAK_MIN_IB_W47        0x2000u
+#define DADA_DDR_PEAK_MAX_IB_W47        0x3fffu
+
+/*
+ * Wave-47 cool single-core Prime turbo above hw_sustained (L14 4.20 GHz / L15 4.32 GHz):
+ *   - Strictly single-core (prime_busy_sum <= 1250, perf_busy_sum <= 1500), bright (!panel_dark),
+ *     cool (SoC < 74.0 C, batt < 38.5 C, batt_therm_lvl == 0), unthrottled (cap >= top_sustained),
+ *     no manual prime_override_khz, and active compute_burst (profile==1) or gaming (profile==2).
+ *   - Falls back cleanly to dada_cpu_prime_sc_boost_cap_w46() (4.09 GHz) whenever turbo_en==0,
+ *     multi-core, warm, or dark.
+ */
+static inline uint32_t
+dada_cpu_prime_sc_turbo_cap_w47(bool turbo_en, int profile, bool panel_dark, bool compute_burst,
+    uint32_t cur_cap, uint32_t top_sustained, uint32_t hw_sustained, uint32_t levels,
+    const uint32_t *khz, uint32_t prime_override_khz, uint32_t perf_busy_sum,
+    uint32_t prime_busy_sum, int32_t soc_temp_dc, int32_t batt_dc, uint32_t batt_therm_lvl)
+{
+	uint32_t base_cap = dada_cpu_prime_sc_boost_cap_w46(profile, panel_dark, compute_burst,
+	    cur_cap, top_sustained, hw_sustained, levels, khz, prime_override_khz,
+	    perf_busy_sum, prime_busy_sum, soc_temp_dc, batt_dc, batt_therm_lvl);
+
+	if (!turbo_en || panel_dark || prime_override_khz != 0u || batt_therm_lvl != 0u ||
+	    khz == NULL || levels == 0u || (profile != 1 && profile != 2)) {
+		return base_cap;
+	}
+	if (profile == 1 && !compute_burst) {
+		return base_cap;
+	}
+	if (cur_cap < top_sustained || levels - 1u <= base_cap) {
+		return base_cap;
+	}
+	if (prime_busy_sum > 1250u || perf_busy_sum > 1500u) {
+		return base_cap;
+	}
+	if (soc_temp_dc > -2000 && soc_temp_dc < 1500 && soc_temp_dc >= DADA_PRIME_TURBO_SOC_DC_W47) {
+		return base_cap;
+	}
+	if (batt_dc > -2000 && batt_dc < 1500 && batt_dc >= DADA_PRIME_TURBO_BATT_DC_W47) {
+		return base_cap;
+	}
+	uint32_t top = levels - 1u;
+	while (top > base_cap && khz[top] > DADA_PRIME_TURBO_MAX_KHZ_W47) {
+		top--;
+	}
+	return (top > base_cap) ? top : base_cap;
+}
+
+/*
+ * Wave-47 stock-aligned peak DDR/LLCC BCM IB scaling (wraps dada_ddr_target_ib_v56):
+ *   - Aligns peak MC0/SH0 vote with SM8750 LPDDR5X-9600 (4761 MHz) / LLCC (1211 MHz) during
+ *     sustained heavy Prime (>=3.51 GHz), heavy compute-burst Perf (>=3.07 GHz), or heavy GPU
+ *     (>=900 MHz, idx>=11) bursts ONLY.
+ *   - Preserves 100% bit-exact parity for dark standby (0x200), bright idle (0x600), and
+ *     light/mid active tiers (0x1000 / 0x2000).
+ */
+static inline uint32_t
+dada_ddr_target_ib_w47(int eff_mode, bool panel_dark, bool cam_live, uint32_t touch_stage,
+    bool compute_burst, uint32_t gpu_idx, uint32_t gpu_busy, uint32_t gpu_ema,
+    uint32_t perf_lvl, uint32_t perf_khz, uint32_t perf_busy, uint32_t perf_demand_khz,
+    uint32_t prime_lvl, uint32_t prime_khz, uint32_t prime_busy, uint32_t prime_demand_khz,
+    uint32_t ddr_peak_ib, uint32_t ddr_active_ib, uint32_t ddr_idle_ib, uint32_t ddr_dark_ib)
+{
+	uint32_t base = dada_ddr_target_ib_v56(eff_mode, panel_dark, cam_live, touch_stage,
+	    gpu_idx, gpu_busy, gpu_ema, perf_lvl, perf_khz, perf_busy, perf_demand_khz,
+	    prime_lvl, prime_khz, prime_busy, prime_demand_khz,
+	    ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
+
+	if (panel_dark || eff_mode <= 0 || ddr_peak_ib <= ddr_active_ib) {
+		return base;
+	}
+	uint32_t peak = (ddr_peak_ib > DADA_DDR_PEAK_MAX_IB_W47) ? DADA_DDR_PEAK_MAX_IB_W47 : ddr_peak_ib;
+	bool heavy_peak = (prime_khz >= 3513600u && (prime_busy >= 500u || compute_burst)) ||
+	    (compute_burst && perf_khz >= 3072000u && perf_busy >= 800u) ||
+	    (gpu_idx >= 11u && gpu_ema >= 450u);
+	if (heavy_peak && base >= ddr_active_ib) {
+		return peak;
+	}
+	return base;
+}
+
+static inline uint32_t
+dada_ddr_step_down_ib_w47(int eff_mode, bool panel_dark, uint32_t dark_ticks,
+    uint32_t cur_ib, uint32_t target_ib, uint32_t ddr_active_ib, uint32_t ddr_idle_ib, uint32_t ddr_dark_ib)
+{
+	if (!panel_dark && eff_mode > 0 && cur_ib > ddr_active_ib && target_ib < ddr_active_ib) {
+		return ddr_active_ib;
+	}
+	return dada_ddr_step_down_ib_w26(eff_mode, panel_dark, dark_ticks, cur_ib, target_ib,
+	    ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
+}
+/* ---- End pure v58-w47 thermal-guarded 1T 4.32 GHz Prime turbo & stock-aligned DDR/LLCC peak IB ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -3697,6 +3797,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	for (uint32_t d = 0; d < domains; d++) {
 		level[d] = dada_cpu_init_level_w24(dom[d].now, dom[d].top_sustained, dom[d].levels);
 		cap[d] = dom[d].top_sustained;
+	}
+	if (domains > 1u && dom[1].levels > 0u) {
+		g_stat_prime_max_opp_khz = dom[1].khz[dom[1].levels - 1u];
 	}
 	g_gov_running = true;
 	g_stat_ddr_ib = cur_ddr_ib;
@@ -4088,11 +4191,11 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			uint32_t b_khz = (d == 1u) ? bcaps.prime_max_khz : bcaps.perf_max_khz;
 			eff_cap[d] = cap[d];
 			if (d == 1u) {
-				eff_cap[d] = dada_cpu_prime_sc_boost_cap_w46(g_cpu_profile, panel_dark,
-				    compute_burst, eff_cap[d], dom[d].top_sustained, dom[d].hw_sustained,
-				    dom[d].levels, dom[d].khz, g_prime_max_khz_override,
-				    domains > 0u ? busy_sum[0] : 0u, busy_sum[1], temp, batt_dc,
-				    g_batt_therm_en != 0 ? batt_therm_lvl : 0u);
+				eff_cap[d] = dada_cpu_prime_sc_turbo_cap_w47(g_prime_turbo_en != 0,
+				    g_cpu_profile, panel_dark, compute_burst, eff_cap[d],
+				    dom[d].top_sustained, dom[d].hw_sustained, dom[d].levels, dom[d].khz,
+				    g_prime_max_khz_override, domains > 0u ? busy_sum[0] : 0u, busy_sum[1],
+				    temp, batt_dc, g_batt_therm_en != 0 ? batt_therm_lvl : 0u);
 			}
 			if (b_khz != 0u) {
 				uint32_t b_lvl = dada_cpu_level_for_max_khz(dom[d].khz, dom[d].levels,
@@ -4179,8 +4282,18 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			} else {
 				want = level[d];
 			}
-			if (want != level[d] && set_level(d, want)) {
-				level[d] = want;
+			if (want != level[d]) {
+				if (set_level(d, want)) {
+					level[d] = want;
+					if (d == 1u && level[d] > dom[d].hw_sustained) {
+						__atomic_add_fetch(&g_stat_prime_turbo_hits, 1u, __ATOMIC_RELAXED);
+					}
+				} else if (d == 1u && want > dom[d].hw_sustained) {
+					/* CPUCP refused >hw_sustained turbo OPP: gracefully fall back to hw_sustained */
+					if (level[d] != dom[d].hw_sustained && set_level(d, dom[d].hw_sustained)) {
+						level[d] = dom[d].hw_sustained;
+					}
+				}
 			}
 			if (boost_khz != 0 && level[d] < MIN(s1_bwant, eff_cap[d])) {
 				cpu_below_boost = true;
@@ -4349,9 +4462,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			uint32_t p1_khz = domains > 1 ? dom[1].khz[level[1]] : 0u;
 			uint32_t p1_busy = domains > 1 ? busy[1] : 0u;
 			uint32_t p1_dem = domains > 1 ? cpu_demand_khz[1] : 0u;
-			uint32_t base_target_ib = dada_ddr_target_ib_v56(eff_mode, panel_dark, cam_live, touch_stage,
-			    gpu, gpu_busy, gpu_ema, level[0], p0_khz, busy[0], p0_dem,
-			    p1_lvl, p1_khz, p1_busy, p1_dem, ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
+			uint32_t peak_ib = nx789j ? g_ddr_peak_ib : ddr_active_ib;
+			uint32_t base_target_ib = dada_ddr_target_ib_w47(eff_mode, panel_dark, cam_live, touch_stage,
+			    compute_burst, gpu, gpu_busy, gpu_ema, level[0], p0_khz, busy[0], p0_dem,
+			    p1_lvl, p1_khz, p1_busy, p1_dem, peak_ib, ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
 			uint32_t target_ib = dada_ddr_smooth_target_ib_w26(eff_mode, panel_dark, cam_live, touch_stage,
 			    cur_ddr_ib, base_target_ib, gpu_ema, p0_khz, p0_dem, p1_khz, p1_dem,
 			    ddr_active_ib, ddr_idle_ib);
@@ -4371,7 +4485,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				uint32_t hold_ticks = dada_ddr_hold_ticks_v56(eff_mode, panel_dark, touch_stage,
 				    target_ib, ddr_idle_ib, gpu_ema, window_ms);
 				if (panel_dark || ++ddr_quiet >= hold_ticks) {
-					uint32_t next_ib = dada_ddr_step_down_ib_w26(eff_mode, panel_dark, dark_ticks,
+					uint32_t next_ib = dada_ddr_step_down_ib_w47(eff_mode, panel_dark, dark_ticks,
 					    cur_ddr_ib, target_ib, ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
 					if (next_ib != target_ib) {
 						__atomic_add_fetch(&g_stat_ddr_steps, 1ull, __ATOMIC_RELAXED);
@@ -4756,7 +4870,11 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 			hakios_prime_sched_stats_w46(&cmig, &scbst);
 		}
 		int extra5 = snprintf(buf + len, sizeof(buf) - (size_t)len,
-		    " cbst=%u/%u cmig=%llu", g_stat_compute_burst, scbst, (unsigned long long)cmig);
+		    " cbst=%u/%u cmig=%llu pmax=%u ptbo=%u/%d ddrpk=%#x",
+		    g_stat_compute_burst, scbst, (unsigned long long)cmig,
+		    g_stat_prime_max_opp_khz,
+		    __atomic_load_n(&g_stat_prime_turbo_hits, __ATOMIC_RELAXED),
+		    g_prime_turbo_en, g_ddr_peak_ib);
 		if (extra5 > 0) {
 			len += extra5;
 		}
@@ -4856,6 +4974,48 @@ sysctl_nx789j_cl5_backoff(__unused struct sysctl_oid *oidp, __unused void *arg1,
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_cl5_backoff, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_cl5_backoff, "I",
     "NX789J Wave-22 bright-screen CL5 DENIED-storm hysteresis backoff (0=off, 1=on)");
+
+static int
+sysctl_nx789j_prime_turbo(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = g_prime_turbo_en;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	g_prime_turbo_en = val;
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_prime_turbo, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_prime_turbo, "I",
+    "NX789J Wave-47 cool 1T Prime >hw_sustained 4.32 GHz turbo (0=4.09G cap, 1=4.32G cool 1T)");
+
+static int
+sysctl_nx789j_ddr_peak_ib(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = (int)g_ddr_peak_ib;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < (int)DADA_DDR_PEAK_MIN_IB_W47 || val > (int)DADA_DDR_PEAK_MAX_IB_W47) {
+		return EINVAL;
+	}
+	g_ddr_peak_ib = (uint32_t)val;
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_ddr_peak_ib, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_ddr_peak_ib, "I",
+    "NX789J Wave-47 peak MC0/SH0 BCM IB vote under heavy compute/GPU burst (0x2000..0x3fff)");
 
 /*
  * Wave-25 kern.redwood.thermal* compatibility sysctls for SM8750 (replaces SM7325 redwood_thermal.c):
