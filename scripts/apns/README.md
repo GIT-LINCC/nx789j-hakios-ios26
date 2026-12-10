@@ -1,10 +1,8 @@
 # NX789J APNs Courier 桥接与机内 Token 工具链
 
-本目录提供一套**Clean-Room 独立实现、零内置秘密、可审计**的 APNs Courier 客户端与 NX789J 机内 Token 管理脚本，用于为 iOS 26 `akd`（`AKAppleIDPushHelperService.publicAPSTokenString`）及后续 `apsd` 二期桥接提供合法的 APNs 设备令牌。
+本目录提供一套**Clean-Room 独立实现、零内置秘密、可审计**的 APNs 签发、Courier 客户端与 NX789J 机内 Token 工具链，完整免 SEP iCloud 与原生独立 APNs 架构及跨项目移植指南见 **[docs/icloud_apns_guide.md](../../docs/icloud_apns_guide.md)**。
 
 ## 合规与安全红线
-
-1. **仅限本人合法自有设备材料**：只能使用您本人合法拥有或获得明确授权的苹果设备激活身份（`identity.der/pem` + `activation-private.der/pem`）或合法 APNs Token。
 2. **严禁提交任何秘密至 Git**：激活私钥、生成的 `base-token.bin`、`scoped-token.bin` 以及十六进制 APNs Token 均为敏感凭据，必须保存在仓库外受保护目录（如 `$HOME/.local/share/nx789j-apns/`），严禁提交或粘贴至公开日志。
 3. **强制 TLS 校验**：客户端固定开启服务端证书与主机名校验（`courier.push.apple.com:5223`，ALPN `apns-security-v3`），不提供关闭证书校验的开关。
 4. **默认不回显完整 Token**：无论是宿主机 `apns_courier_bridge.py` 还是机内 `redwood_bio_ctl apns-token`，标准输出与 `metadata.json` 均仅展示长度、前 4/后 4 位脱敏预览与 SHA-256 摘要。
@@ -81,8 +79,15 @@ python3 scripts/apns/apns_courier_bridge.py listen \
 sudo python3 macos_apns_probe.py
 ```
 
-- **推荐路径（模式 B，实测 macOS 15 虚拟机立即可用）**：
-  macOS 15 的 `/Library/Keychains/apsd.keychain` 私钥受不可导出/ACL 保护（`SecKeychainItemExport: The contents of this item cannot be retrieved`），但 `apsctl status` 的 `production` 段已直接提供 `com.apple.ak.aps`（topic `com.apple.idmsauth`）的合法 32 字节（64-hex）APNs Token：
+- **推荐路径（Stage 3 原生独立 APNs，签完即可永久关闭虚拟机）**：
+  在已关闭 SIP（`csrutil status` 为 `disabled`）的 macOS 15 虚拟机或旧 Mac 上，将 `macos_apns_mint.m` 与 `mint_macos_apns_identity.sh` 拷贝至仓库外目录执行一键隔离签发（全程使用独立临时钥匙串，**零触碰 `/Library/Keychains/apsd.keychain`**，退出自动清理中间私钥）：
+  ```bash
+  chmod +x ./mint_macos_apns_identity.sh
+  ./mint_macos_apns_identity.sh --out-dir "$HOME/.local/share/nx789j-apns"
+  ```
+  将生成的 `apns_identity.p12`（`0600 mobile:mobile`）推送至 NX789J `/private/var/hakios_sapd/apns_identity.p12`（同时放一份到 `/private/var/mobile/Library/ApplePushService/apns_identity.p12`）并执行 `redwood_bio_ctl apns-token clear`，NX789J 原生 `apsd` 即可脱离虚拟机独立直连 `courier.push.apple.com:5223`（详参 [docs/icloud_apns_guide.md](../../docs/icloud_apns_guide.md)）。
+- **备用路径（模式 B，无需关 SIP，仅用于 Stage 1 `akd` 静态 Token）**：
+  若无法关闭 macOS SIP，`/Library/Keychains/apsd.keychain` 私钥受不可导出/ACL 保护（`SecKeychainItemExport: The contents of this item cannot be retrieved`），但 `apsctl status` 的 `production` 段已直接提供 `com.apple.ak.aps`（topic `com.apple.idmsauth`）的合法 32 字节（64-hex）APNs Token：
   ```bash
   sudo python3 macos_apns_probe.py --port-name com.apple.ak.aps --write-token-file /tmp/my_apns_token.txt
   # 传回 Windows 宿主机后执行模式 B 导入 NX789J：

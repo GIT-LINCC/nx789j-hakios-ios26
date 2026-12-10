@@ -570,6 +570,65 @@ class TestAlbertPushCert(unittest.TestCase):
         self.assertIn("SIGNATURE_VERIFICATION_FAILED", str(ctx2.exception))
 
 
+class TestMacosApnsMintKit(unittest.TestCase):
+    def test_mint_sources_enforce_isolation_zero_keychain_touch_and_0600(self) -> None:
+        apns_dir = Path(__file__).resolve().parent
+        mint_m = apns_dir / "macos_apns_mint.m"
+        mint_sh = apns_dir / "mint_macos_apns_identity.sh"
+        guide_md = apns_dir.parents[1] / "docs" / "icloud_apns_guide.md"
+        self.assertTrue(mint_m.is_file(), "Missing macos_apns_mint.m")
+        self.assertTrue(mint_sh.is_file(), "Missing mint_macos_apns_identity.sh")
+        self.assertTrue(guide_md.is_file(), "Missing docs/icloud_apns_guide.md")
+
+        m_src = mint_m.read_text(encoding="utf-8")
+        for tok in (
+            "RW_APNS_MINT_OUT_DIR",
+            "RW_APNS_MINT_KC_PATH",
+            "APSCertificateProvisioner",
+            "APSCertificateStorage",
+            "CSSM_KEYATTR_EXTRACTABLE",
+            "SecKeychainCreate",
+            "SecKeychainDelete",
+            "rw_mint_secure_zero",
+            "O_NOFOLLOW | O_CLOEXEC",
+            "_exit(rc)",
+        ):
+            self.assertIn(tok, m_src, f"Missing required token {tok} in macos_apns_mint.m")
+        # Must never open or mutate /Library/Keychains/apsd.keychain directly in code
+        code_lines = [ln for ln in m_src.splitlines() if not ln.lstrip().startswith(("*", "//", "/*"))]
+        self.assertNotIn("/Library/Keychains/apsd.keychain", "\n".join(code_lines))
+
+        sh_src = mint_sh.read_text(encoding="utf-8")
+        for tok in (
+            "set -euo pipefail",
+            "trap cleanup EXIT",
+            "RW_APNS_MINT_OUT_DIR=",
+            "DYLD_INSERT_LIBRARIES=",
+            "PBE-SHA1-3DES",
+            "install -m 0600",
+            "CERT_MOD_SHA",
+            "KEY_MOD_SHA",
+            "modulus_match=YES",
+        ):
+            self.assertIn(tok, sh_src, f"Missing required token {tok} in mint_macos_apns_identity.sh")
+
+        guide_raw = guide_md.read_bytes()
+        self.assertNotIn(b"\r\n", guide_raw, "CRLF found in docs/icloud_apns_guide.md")
+        guide_txt = guide_raw.decode("utf-8")
+        priv_marker = "-----BEGIN " + "PRIVATE KEY-----"
+        self.assertNotIn(priv_marker, guide_txt)
+        for tok in (
+            "g_is_apsd",
+            "SecPKCS12Import",
+            "APSIdentityUtilities",
+            "APSKeychainClientIdentityProvider",
+            "mint_macos_apns_identity.sh",
+            "apns_identity.p12",
+            "courier.push.apple.com:5223",
+        ):
+            self.assertIn(tok, guide_txt, f"Missing key porting section {tok} in docs/icloud_apns_guide.md")
+
+
 class TestZeroSecretsAndLfHygiene(unittest.TestCase):
     def test_scripts_apns_has_zero_secrets_and_pure_lf(self) -> None:
         apns_dir = Path(__file__).resolve().parent
