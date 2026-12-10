@@ -344,4 +344,9 @@ redwood_input_init(void)
 
 		nx789j_spectra_init();         /* Route 3 Phase 1: SM8750 Spectra Titan 980 dual-ICP (/dev/redwood-spectra, lazy) */
 	}
+	{
+		extern void hakios_fairplay_init(void);
+
+		hakios_fairplay_init();        /* Wave 43: In-kernel apple_protect_pager FairPlay crypter (/dev/hakios_fp) */
+	}
 }

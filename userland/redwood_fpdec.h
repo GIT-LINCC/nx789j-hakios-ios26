@@ -42,6 +42,13 @@ extern "C" {
 #define RW_FPDEC_DEFAULT_CRED_DIR     "/private/var/hakios/fairplay"
 #define RW_FPDEC_DEFAULT_APPS_ROOT    "/private/var/containers/Bundle/Application"
 #define RW_FPDEC_DEFAULT_LDID_PATH    "/var/jb/usr/bin/ldid"
+#define RW_FPDEC_DEFAULT_KERNEL_DEV   "/dev/hakios_fp"
+
+typedef enum {
+	RW_FPDEC_BACKEND_AUTO = 0,     /* Register into /dev/hakios_fp if available, else offline decrypt */
+	RW_FPDEC_BACKEND_KERNEL = 1,   /* Require /dev/hakios_fp (fail-closed, zero disk writes) */
+	RW_FPDEC_BACKEND_OFFLINE = 2,  /* Force legacy offline disk decrypt + optional ldid resign */
+} rw_fpdec_backend_t;
 
 typedef enum {
 	RW_FPDEC_OK = 0,
@@ -208,7 +215,16 @@ rw_fpdec_err_t rw_fpdec_extract_ent_teamid(const uint8_t *buf, size_t len,
 rw_fpdec_err_t rw_fpdec_stamp_cd_teamid_file(const char *macho_path,
     const char *teamid);
 
-/* Streaming file decryption + atomic tmp -> optional ldid resign -> rename */
+/* Streaming file decryption or in-kernel /dev/hakios_fp pager registration */
+rw_fpdec_err_t rw_fpdec_decrypt_file_atomic_ex(const char *macho_path,
+    const uint8_t *sinf_buf, size_t sinf_len,
+    const uint8_t *supf_buf, size_t supf_len,
+    const uint8_t *supf_v3_buf, size_t supf_v3_len,
+    const rw_fpdec_cred_t *creds, size_t cred_count,
+    const char *ldid_path, bool dry_run,
+    rw_fpdec_backend_t backend, const char *kernel_dev_path,
+    uint64_t *pages_out, bool *unmatched_out, bool *kernel_registered_out);
+
 rw_fpdec_err_t rw_fpdec_decrypt_file_atomic(const char *macho_path,
     const uint8_t *sinf_buf, size_t sinf_len,
     const uint8_t *supf_buf, size_t supf_len,

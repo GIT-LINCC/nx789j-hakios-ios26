@@ -159,6 +159,7 @@ HOST_SUITES=(
   scripts/kernel/test_dualboot_wave30_pack_xpc_jb_ufs_host.py
   scripts/kernel/test_gpu_gles_accel_props_host.py
   scripts/kernel/test_hakios_scm_host.py
+  scripts/kernel/test_hakios_fairplay_core_host.py
 )
 
 copy_missing_tree() {
@@ -327,6 +328,7 @@ for req in \
   "$SRC/exit-trace-diag.patch" \
   "$SRC/csops-teamid-entitlement-fallback.patch" \
   "$SRC/vfs-hide-jb-apps.patch" \
+  "$SRC/vm-apple-protect-decrypt-err.patch" \
   "$SRC/added"; do
   if [ ! -e "$req" ]; then
     echo "ERROR: Missing required input: $req" >&2
@@ -426,7 +428,8 @@ if [ "$NEED_BASE" -eq 1 ]; then
     skywalk-traffic-rule-na-null.patch \
     exit-trace-diag.patch \
     csops-teamid-entitlement-fallback.patch \
-    vfs-hide-jb-apps.patch; do
+    vfs-hide-jb-apps.patch \
+    vm-apple-protect-decrypt-err.patch; do
     echo "  Applying $pf (--fuzz=0)"
     patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/$pf"
   done
@@ -494,6 +497,7 @@ ordered_bsd = [
     ("bsd/dev/redwood_rm_fan.c\tstandard\n", "bsd/dev/redwood_bt.c\tstandard\n"),
     ("bsd/dev/redwood_bt.c\tstandard\n", "bsd/dev/redwood_sensors.c\tstandard\n"),
     ("bsd/dev/redwood_sensors.c\tstandard\n", "bsd/dev/redwood_gps.c\tstandard\n"),
+    ("bsd/dev/redwood_gps.c\tstandard\n", "bsd/dev/hakios_fairplay.c\tstandard\n"),
 ]
 for anchor, entry in ordered_bsd:
     if entry not in txt:
@@ -586,6 +590,12 @@ if ! grep -q "rw_minimac_should_hide_jb_path(" "$XNU/bsd/vfs/vfs_lookup.c"; then
   patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/vfs-hide-jb-apps.patch"
 fi
 
+# Idempotently honor KERN_MEMORY_ERROR as fatal fault (SIGBUS) in apple_protect_pager_data_request
+if ! grep -q "ret == KERN_MEMORY_ERROR" "$XNU/osfmk/vm/vm_apple_protect.c"; then
+  echo "  Applying vm-apple-protect-decrypt-err.patch (--fuzz=0) to osfmk/vm/vm_apple_protect.c"
+  patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/vm-apple-protect-decrypt-err.patch"
+fi
+
 # Idempotently apply Phase 1 bsd/conf/files hooks (p1-usb-nfc-hooks.patch --fuzz=0 + redwood_fingerprint.c)
 # without invalidating the cached XNU object tree when base patches already match.
 if ! grep -q "bsd/dev/redwood_usb_drd.c" "$XNU/bsd/conf/files"; then
@@ -607,8 +617,22 @@ p.write_text(txt.replace(anchor, anchor + entry, 1), encoding="utf-8")
 PY
   NEED_RECONF=1
 fi
+if ! grep -q "bsd/dev/hakios_fairplay.c" "$XNU/bsd/conf/files"; then
+  echo "  Registering bsd/dev/hakios_fairplay.c in bsd/conf/files"
+  python3 - "$XNU/bsd/conf/files" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+anchor = "bsd/dev/redwood_gps.c\tstandard\n"
+entry = "bsd/dev/hakios_fairplay.c\tstandard\n"
+assert anchor in txt, "redwood_gps.c anchor not found in bsd/conf/files"
+p.write_text(txt.replace(anchor, anchor + entry, 1), encoding="utf-8")
+PY
+  NEED_RECONF=1
+fi
 if [ -f "$OBJ/bsd/DEVELOPMENT/Makefile" ]; then
-  if ! grep -q "redwood_usb_drd" "$OBJ/bsd/DEVELOPMENT/Makefile" || ! grep -q "redwood_fingerprint" "$OBJ/bsd/DEVELOPMENT/Makefile"; then
+  if ! grep -q "redwood_usb_drd" "$OBJ/bsd/DEVELOPMENT/Makefile" || ! grep -q "redwood_fingerprint" "$OBJ/bsd/DEVELOPMENT/Makefile" || ! grep -q "hakios_fairplay" "$OBJ/bsd/DEVELOPMENT/Makefile"; then
     NEED_RECONF=1
   fi
 fi
@@ -1041,6 +1065,8 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/nexus_traffic_rule_inet.o",
     obj_root / "bsd/DEVELOPMENT/nexus_traffic_rule_eth.o",
     obj_root / "bsd/DEVELOPMENT/redwood_fingerprint.o",
+    obj_root / "bsd/DEVELOPMENT/hakios_fairplay.o",
+    obj_root / "osfmk/DEVELOPMENT/vm_apple_protect.o",
     obj_root / "iokit/DEVELOPMENT/MiniAppleKeyStore.cpo",
     obj_root / "iokit/DEVELOPMENT/MiniAppleCredentialManager.cpo",
     obj_root / "iokit/DEVELOPMENT/MiniAppleEffaceableStorage.cpo",
@@ -1096,7 +1122,8 @@ for obj in mandatory:
         assert "_redwood_bt_init" in dis, "redwood_input.o missing call to _redwood_bt_init"
         assert "_redwood_fingerprint_init" in dis, "redwood_input.o missing call to _redwood_fingerprint_init"
         assert "_hakios_ipa_boot_init" in dis, "redwood_input.o missing call to _hakios_ipa_boot_init"
-        extra = ", calls fan+bt+fp+ipa init=OK"
+        assert "_hakios_fairplay_init" in dis, "redwood_input.o missing call to _hakios_fairplay_init"
+        extra = ", calls fan+bt+fp+ipa+fairplay init=OK"
     elif obj.name == "hakios_nx789j_modem.o":
         assert "_redwood_gps_init" in dis and "_redwood_gps_bind_transport" in dis, \
             "hakios_nx789j_modem.o missing inlined GNSS QMI_LOC hooks"
@@ -1331,6 +1358,12 @@ groups = {
         "_MiniAppleKeyStoreVerifyPasscodeKernel",
         "_MiniAppleKeyStoreQueryStateKernel",
         "_MiniAppleEffaceableStorageStart",
+    ],
+    "wave43_fairplay_pager": [
+        "_hakios_fairplay_init",
+        "_sysctl__hw_nx789j_fp_stats",
+        "_text_crypter_create_hook_set",
+        "_apple_protect_pager_setup",
     ],
     "core_baseline": [
         "_redwood_ufs_init",

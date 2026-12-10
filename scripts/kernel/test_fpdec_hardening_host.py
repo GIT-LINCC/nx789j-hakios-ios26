@@ -373,6 +373,32 @@ int main(void) {
         free(vbuf);
     }
 
+    /* 6a. Wave 43 RW_FPDEC_BACKEND_KERNEL fail-closed when /dev/hakios_fp absent (0 disk mutation) */
+    {
+        char konly_path[256];
+        snprintf(konly_path, sizeof(konly_path), "%s/kernel_only_bin", dir);
+        int kfd = open(konly_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        assert(kfd >= 0 && write(kfd, k_enc_sig, sizeof(k_enc_sig)) == (ssize_t)sizeof(k_enc_sig));
+        close(kfd);
+        bool kreg = true;
+        pages = 99ULL;
+        rw_fpdec_err_t kerr = rw_fpdec_decrypt_file_atomic_ex(
+            konly_path, k_sinf, sizeof(k_sinf),
+            k_supf_v3_sig, sizeof(k_supf_v3_sig), NULL, 0u,
+            &cred, 1u, NULL, false,
+            RW_FPDEC_BACKEND_KERNEL, "/nonexistent/hakios_fp",
+            &pages, &unmatched, &kreg);
+        assert(kerr == RW_FPDEC_ERR_IO && !kreg && pages == 0ULL);
+        uint8_t *chk = (uint8_t *)malloc(sizeof(k_enc_sig));
+        assert(chk != NULL);
+        int cfd = open(konly_path, O_RDONLY);
+        assert(cfd >= 0 && read(cfd, chk, sizeof(k_enc_sig)) == (ssize_t)sizeof(k_enc_sig));
+        close(cfd);
+        assert(memcmp(chk, k_enc_sig, sizeof(k_enc_sig)) == 0);
+        free(chk);
+        unlink(konly_path);
+    }
+
     /* FIFO non-hang check (O_NONBLOCK prevents indefinite hang) */
     assert(mkfifo(fifo_path, 0600) == 0);
     rw_fpdec_err_t ferr = rw_fpdec_decrypt_file_atomic(fifo_path, k_sinf, sizeof(k_sinf),
@@ -760,7 +786,58 @@ int main(void) {
         # Idempotency: second stamp leaves bytes identical
         subprocess.run([str(cli_exe), "--stamp-teamid", "88L2Q4487U", str(stamp_macho)], capture_output=True, text=True, check=True)
         assert stamp_macho.read_bytes() == stamped
-    print(f"  PASS: ASan+strict-UBSan ({Path(cc).name}) malformed Mach-O/FAT, sig-binding, 0444 resign, FIFO, single-shot hung/killed ldid, symlink-dir & TeamID stamping verified")
+
+        # Wave 43: --kernel-status and --kernel-register fail closed cleanly when /dev/hakios_fp is absent (0 disk writes)
+        r_kst = subprocess.run([str(cli_exe), "--kernel-status", "--json"], capture_output=True, text=True)
+        assert r_kst.returncode != 0 and "kernel_dev_unavailable" in r_kst.stdout
+
+        kreg_app = Path(td) / "KernelRegTest.app"
+        (kreg_app / "SC_Info").mkdir(parents=True)
+        kreg_bin = kreg_app / "KernelRegTest"
+        # Reuse valid encrypted binary + sinf/supf via library-level RW_FPDEC_BACKEND_KERNEL check below
+        kreg_bin.write_bytes(bytes(body) + sb_blob)
+        orig_kreg = kreg_bin.read_bytes()
+        r_kfl = subprocess.run([str(cli_exe), "--kernel-flush", "--json"], capture_output=True, text=True)
+        assert r_kfl.returncode != 0 and "kernel_dev_unavailable" in r_kfl.stdout
+        assert kreg_bin.read_bytes() == orig_kreg
+
+        # Wave 43: Compile-time UAPI layout parity check between redwood_fpdec.c and HakiosFairPlayCore.h
+        core_h = REPO / "patches/xnu-12377/added/bsd/dev/HakiosFairPlayCore.h"
+        if core_h.is_file():
+            abi_c = Path(td) / "t_uapi_abi.c"
+            abi_exe = Path(td) / "t_uapi_abi"
+            abi_c.write_text(
+                "#define HAKIOS_FP_USERSPACE 1\n"
+                "#include <assert.h>\n"
+                "#include <stddef.h>\n"
+                "#include <stdint.h>\n"
+                "#include <stdio.h>\n"
+                '#include "HakiosFairPlayCore.h"\n'
+                "int main(void) {\n"
+                "  assert(sizeof(struct hakios_fp_reg_req) == 96u);\n"
+                "  assert(offsetof(struct hakios_fp_reg_req, dev) == 12u);\n"
+                "  assert(offsetof(struct hakios_fp_reg_req, ino) == 16u);\n"
+                "  assert(offsetof(struct hakios_fp_reg_req, file_size) == 24u);\n"
+                "  assert(offsetof(struct hakios_fp_reg_req, slice_offset) == 32u);\n"
+                "  assert(offsetof(struct hakios_fp_reg_req, cpu_type) == 40u);\n"
+                "  assert(offsetof(struct hakios_fp_reg_req, cpu_subtype) == 44u);\n"
+                "  assert(offsetof(struct hakios_fp_reg_req, cryptoff) == 48u);\n"
+                "  assert(offsetof(struct hakios_fp_reg_req, cryptsize) == 52u);\n"
+                "  assert(offsetof(struct hakios_fp_reg_req, page_count) == 56u);\n"
+                "  assert(offsetof(struct hakios_fp_reg_req, work16) == 64u);\n"
+                "  assert(offsetof(struct hakios_fp_reg_req, records_user_addr) == 80u);\n"
+                "  assert(offsetof(struct hakios_fp_reg_req, records_bytes) == 88u);\n"
+                "  assert(sizeof(struct hakios_fp_unreg_req) == 32u);\n"
+                "  assert(sizeof(struct hakios_fp_stats) == 80u);\n"
+                '  puts("UAPI_ABI_OK");\n'
+                "  return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run([cc, "-O2", "-Wall", "-Wextra", "-Werror", f"-I{core_h.parent}", str(abi_c), "-o", str(abi_exe)], check=True)
+            r_abi = subprocess.run([str(abi_exe)], capture_output=True, text=True, check=True)
+            assert "UAPI_ABI_OK" in r_abi.stdout
+    print(f"  PASS: ASan+strict-UBSan ({Path(cc).name}) malformed Mach-O/FAT, sig-binding, 0444 resign, FIFO, single-shot hung/killed ldid, symlink-dir, TeamID stamping & Wave 43 UAPI/kernel-register verified")
 
 
 def gate3_tsan_concurrent_atomic_decrypt(cc: str, vec_c: str) -> None:
