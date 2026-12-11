@@ -166,6 +166,7 @@ HOST_SUITES=(
   scripts/kernel/test_sysopt_w49_host.py
   scripts/kernel/test_sysopt_w50_host.py
   scripts/kernel/test_sysopt_w51_host.py
+  scripts/kernel/test_sysopt_w52_host.py
 )
 
 copy_missing_tree() {

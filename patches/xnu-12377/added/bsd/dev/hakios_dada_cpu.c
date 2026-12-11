@@ -3892,6 +3892,354 @@ dada_cpu_target_khz_w51(int eff_mode, int profile, uint32_t domain, uint32_t cur
 }
 /* ---- End pure v58-w51 sustained compute-burst bridge, fan-aware 4.32 GHz turbo & tick-1 Prime snap ---- */
 
+/* ---- Pure v58-w52 smooth per-domain thermal step-down, 3-tier 4.32->4.20->4.09 GHz turbo, calibrated tpress & 160 ms bridge (host-testable, FP_ARITH=0) ---- */
+#define DADA_CBURST_SUST_ARM_MS_W52     160u    /* >=160 ms sustained compute arms 1300 ms bridge (covers short GB5 tests, rejects <150 ms UI blips) */
+#define DADA_CBURST_P2_DOWN_HYST_MS_W52 200u    /* 200 ms gaming compute-burst down-hyst bridges SQLite/MC sync pauses */
+#define DADA_PRIME_TURBO_L14_KHZ_W52    4204800u/* SM8750 Prime L14 intermediate turbo OPP */
+#define DADA_PRIME_TURBO_L15_FAN_DC_W52 920     /* <92.0 C Prime junction for 4.32 GHz with active fan >= 40% */
+#define DADA_PRIME_TURBO_L14_FAN_DC_W52 980     /* <98.0 C Prime junction for 4.20 GHz with active fan >= 40% */
+#define DADA_PRIME_TURBO_L13_FAN_DC_W52 1010    /* <101.0 C Prime junction for profile=1 4.09 GHz with active fan >= 40% */
+#define DADA_PRIME_TURBO_BATT_FAN_W52   415     /* <41.5 C battery for active-fan Prime turbo */
+#define DADA_PRIME_TURBO_L15_PAS_DC_W52 820     /* <82.0 C Prime junction for passive 4.32 GHz */
+#define DADA_PRIME_TURBO_L14_PAS_DC_W52 880     /* <88.0 C Prime junction for passive 4.20 GHz */
+#define DADA_PRIME_TURBO_L13_PAS_DC_W52 920     /* <92.0 C Prime junction for passive profile=1 4.09 GHz */
+#define DADA_PRIME_TURBO_BATT_PAS_W52   395     /* <39.5 C battery for passive Prime turbo */
+#define DADA_THERM_CRIT_HALVE_DC_W52    1150    /* >=115.0 C true critical (10 C under SM8750 DT 125 C critical) halves cap */
+
+/*
+ * Wave-52 SM8750 cross-domain emergency backstop (tenths of a degree):
+ *   - Legacy trial-56 hardcoded any_too_hot=950 (95.0 C), which on 3nm Oryon Prime (stock SM8750
+ *     DT passive 120 C / critical 125 C / HW reset 130 C + CPUCP LMh) fired during normal 4.09/4.32 GHz
+ *     bursts when tsens1-4 (s104) spiked 95-103.5 C for 100 ms, needlessly halving cold 55 C Perf cores
+ *     to 1.78 GHz and cold 50 C GPU to 525 MHz for ~1 full second.
+ *   - Respects explicit dadaanyhot= boot-arg and non-NX789J legacy default unchanged.
+ */
+static inline int32_t
+dada_any_too_hot_dc_w52(bool nx789j, bool explicit_arg, int32_t base_any_too_hot, int profile, int fan_duty)
+{
+	if (!nx789j || explicit_arg) {
+		return base_any_too_hot;
+	}
+	if (profile == 2 || fan_duty >= 40) {
+		return 1120; /* 112.0 C: 13 C under SM8750 critical, 18 C under HW reset */
+	}
+	if (profile == 1) {
+		return 1080; /* 108.0 C passive Performance backstop */
+	}
+	return 1050; /* 105.0 C Balanced backstop */
+}
+
+/*
+ * Wave-52 smooth per-domain CPU thermal ceiling controller (replaces 95 C nuclear halving):
+ *   - Uses per-domain TSENS (tsens0 1-14 for Perf, tsens1 1-6 for Prime) so a single localized
+ *     Prime die hotspot never cripples cold Perf cores unless the true emergency backstop fires.
+ *   - Smooth proportional step-down (-1 OPP over hot, -2 OPPs over too_hot, halve only >=115 C)
+ *     and fast 2x recovery (+2 OPPs/tick when cooled >=8 C below cool_dc) eliminate the 1-second
+ *     post-spike frequency trough while keeping battery thermal L1/L2/L3 safety supreme.
+ */
+static inline uint32_t
+dada_cpu_thermal_step_cap_w52(bool nx789j, bool therm_split, int profile, int fan_duty,
+    uint32_t domain, int32_t dom_temp_dc, int32_t soc_temp_dc,
+    int32_t base_hot_dc, int32_t base_cool_dc, int32_t base_too_hot_dc, int32_t any_too_hot_dc,
+    uint32_t cur_cap, uint32_t top_sustained)
+{
+	(void)domain;
+	int32_t h = base_hot_dc;
+	int32_t k = base_cool_dc;
+	int32_t th = base_too_hot_dc;
+
+	if (nx789j && therm_split) {
+		if (profile == 2) {
+			if (fan_duty >= 40) {
+				h = MAX(h, 1030);
+				k = MAX(k, 940);
+				th = MAX(th, 1100);
+			} else {
+				h = MAX(h, 990);
+				k = MAX(k, 900);
+				th = MAX(th, 1070);
+			}
+		} else if (profile == 1) {
+			if (fan_duty >= 40) {
+				h = MAX(h, 1000);
+				k = MAX(k, 910);
+				th = MAX(th, 1080);
+			} else {
+				h = MAX(h, 950);
+				k = MAX(k, 860);
+				th = MAX(th, 1040);
+			}
+		}
+	}
+
+	bool valid_dom = (dom_temp_dc > -2000 && dom_temp_dc < 1500);
+	bool valid_soc = (soc_temp_dc > -2000 && soc_temp_dc < 1500);
+	int32_t t = valid_dom ? dom_temp_dc : (valid_soc ? soc_temp_dc : -2730);
+	bool any_crit = (therm_split && valid_soc && soc_temp_dc > any_too_hot_dc);
+
+	if ((valid_dom && t >= DADA_THERM_CRIT_HALVE_DC_W52) ||
+	    (therm_split && valid_soc && soc_temp_dc >= DADA_THERM_CRIT_HALVE_DC_W52)) {
+		uint32_t half = top_sustained / 2u;
+		return (cur_cap < half) ? cur_cap : half;
+	}
+	if ((valid_dom && t > th) || any_crit) {
+		if (!nx789j) {
+			uint32_t half = top_sustained / 2u;
+			return (cur_cap < half) ? cur_cap : half;
+		}
+		return (cur_cap > 2u) ? (cur_cap - 2u) : 0u;
+	}
+	if (valid_dom && t > h) {
+		return (cur_cap > 0u) ? (cur_cap - 1u) : 0u;
+	}
+	if (valid_dom && t < k && cur_cap < top_sustained) {
+		uint32_t step = (nx789j && t <= (k - 80)) ? 2u : 1u;
+		uint32_t next = cur_cap + step;
+		return (next > top_sustained) ? top_sustained : next;
+	}
+	return cur_cap;
+}
+
+static inline uint32_t
+dada_gpu_thermal_step_cap_w52(bool therm_split, int32_t gpu_temp_dc, int32_t soc_temp_dc,
+    int32_t hot_dc, int32_t cool_dc, int32_t too_hot_dc, int32_t any_too_hot_dc,
+    uint32_t cur_cap, uint32_t gpu_low, uint32_t gpu_high)
+{
+	bool valid_g = (gpu_temp_dc > -2000 && gpu_temp_dc < 1500);
+	bool valid_s = (soc_temp_dc > -2000 && soc_temp_dc < 1500);
+
+	if ((valid_g && gpu_temp_dc > too_hot_dc) || (therm_split && valid_s && soc_temp_dc > any_too_hot_dc)) {
+		return gpu_low;
+	}
+	if (valid_g && gpu_temp_dc > hot_dc && cur_cap > gpu_low) {
+		return cur_cap - 1u;
+	}
+	if (valid_g && gpu_temp_dc < cool_dc && cur_cap < gpu_high) {
+		return cur_cap + 1u;
+	}
+	return cur_cap;
+}
+
+/*
+ * Wave-52 SM8750-calibrated iOS OSThermalPressureLevel (wraps dada_ios_thermal_pressure_w25):
+ *   - Prevents normal 85-102 C single-core Oryon die junction spikes (on a cool 38 C battery with
+ *     20,000 RPM fan) from broadcasting TRAPPING (3) / SLEEPING (4) thermal emergencies to iOS
+ *     frameworks (WebKit, CoreText, SQLite, GCD).
+ *   - Preserves battery thermal safety (batt_lvl 1/2/3) and non-NX789J behavior identically.
+ */
+static inline int
+dada_ios_thermal_pressure_w52(bool nx789j, int fan_duty, int32_t soc_dc, int32_t gpu_dc,
+    uint32_t batt_lvl, bool perf_throttled, bool prime_throttled, bool gpu_throttled)
+{
+	if (!nx789j) {
+		return dada_ios_thermal_pressure_w25(soc_dc, gpu_dc, batt_lvl,
+		    perf_throttled, prime_throttled, gpu_throttled);
+	}
+	bool s_ok = (soc_dc > -2000 && soc_dc < 1500);
+	bool g_ok = (gpu_dc > -2000 && gpu_dc < 1500);
+	bool active_fan = (fan_duty >= 40);
+	int32_t s4 = active_fan ? 1150 : 1100;
+	int32_t s3 = active_fan ? 1100 : 1040;
+	int32_t s2 = active_fan ? 1050 : 960;
+	int32_t s1 = active_fan ? 980  : 880;
+	int32_t g4 = active_fan ? 950  : 920;
+	int32_t g3 = active_fan ? 900  : 860;
+	int32_t g2 = active_fan ? 840  : 800;
+	int32_t g1 = active_fan ? 760  : 720;
+
+	if ((s_ok && soc_dc >= s4) || (g_ok && gpu_dc >= g4)) {
+		return 4; /* sleeping */
+	}
+	if ((s_ok && soc_dc >= s3) || (g_ok && gpu_dc >= g3) || batt_lvl >= 3u) {
+		return 3; /* trapping */
+	}
+	if ((s_ok && soc_dc >= s2) || (g_ok && gpu_dc >= g2) || batt_lvl >= 2u ||
+	    (perf_throttled && prime_throttled)) {
+		return 2; /* heavy */
+	}
+	if ((s_ok && soc_dc >= s1) || (g_ok && gpu_dc >= g1) || batt_lvl >= 1u ||
+	    perf_throttled || prime_throttled || gpu_throttled) {
+		return 1; /* moderate */
+	}
+	return 0; /* nominal */
+}
+
+/*
+ * Wave-52 sustained compute-burst detector (160 ms sustained arm -> 1300 ms release bridge):
+ *   - Short <150 ms UI/timer blips keep exact 100 ms release (0 bright-idle power regression).
+ *   - 160 ms arm covers short 200-310 ms Geekbench sub-tests (HTML5, SQLite, Camera, Face, Ray Tracing)
+ *     so their 1000 ms inter-workload gap never drops compute_burst / DDR / Prime readiness.
+ */
+static inline bool
+dada_compute_burst_update_w52(struct dada_compute_burst_w51 *st, int eff_mode, bool panel_dark,
+    uint32_t window_ms, uint32_t perf_busy, uint32_t prime_busy)
+{
+	if (st == NULL) {
+		return false;
+	}
+	if (eff_mode <= 0 || panel_dark) {
+		st->base.hi_ms = 0u;
+		st->base.lo_ms = 0u;
+		st->base.active = 0u;
+		st->sust_ms = 0u;
+		st->sustained = 0u;
+		return false;
+	}
+	uint32_t dt = (window_ms < WINDOW_MS) ? WINDOW_MS : (window_ms > 60000u ? 60000u : window_ms);
+	bool sat = (perf_busy >= DADA_CBURST_PERF_HI_W46) || (prime_busy >= DADA_CBURST_PRIME_HI_W46);
+	bool keep = (perf_busy >= DADA_CBURST_KEEP_W46) || (prime_busy >= DADA_CBURST_KEEP_W46);
+
+	if (st->base.active == 0u) {
+		st->sust_ms = 0u;
+		st->sustained = 0u;
+		if (sat) {
+			uint32_t next_hi = (uint32_t)st->base.hi_ms + dt;
+			st->base.hi_ms = (next_hi > 60000u) ? 60000u : (uint16_t)next_hi;
+			if (st->base.hi_ms >= DADA_CBURST_ARM_MS_W46) {
+				st->base.active = 1u;
+				st->base.lo_ms = 0u;
+				st->sust_ms = st->base.hi_ms;
+				if (st->sust_ms >= DADA_CBURST_SUST_ARM_MS_W52) {
+					st->sustained = 1u;
+				}
+			}
+		} else {
+			st->base.hi_ms = 0u;
+		}
+	} else {
+		if (keep) {
+			st->base.lo_ms = 0u;
+			uint32_t next_sust = (uint32_t)st->sust_ms + dt;
+			st->sust_ms = (next_sust > 60000u) ? 60000u : (uint16_t)next_sust;
+			if (st->sust_ms >= DADA_CBURST_SUST_ARM_MS_W52) {
+				st->sustained = 1u;
+			}
+		} else {
+			uint32_t rel_ms = (st->sustained != 0u) ? DADA_CBURST_SUST_REL_MS_W51 : DADA_CBURST_REL_MS_W46;
+			uint32_t next_lo = (uint32_t)st->base.lo_ms + dt;
+			st->base.lo_ms = (next_lo > 60000u) ? 60000u : (uint16_t)next_lo;
+			if (st->base.lo_ms >= rel_ms) {
+				st->base.active = 0u;
+				st->base.hi_ms = 0u;
+				st->base.lo_ms = 0u;
+				st->sust_ms = 0u;
+				st->sustained = 0u;
+			}
+		}
+	}
+	return st->base.active != 0u;
+}
+
+/*
+ * Wave-52 smooth 3-tier 1T Prime turbo glide (4.32 GHz L15 -> 4.20 GHz L14 -> 4.09 GHz L13):
+ *   - Driven by Prime's OWN live junction temp (tsens1 1-6, refreshed every 20 ms while >hw_sustained)
+ *     so sustained NEON/FP bursts smoothly glide 4.32 -> 4.20 -> 4.09 GHz before overheating instead
+ *     of overshooting into a hard thermal throttle.
+ *   - Strictly requires 1T load (prime_sum <= 1250, perf_sum <= 1500), bright panel, batt_therm_lvl==0,
+ *     no manual prime_override_khz, and unthrottled cur_cap >= top_sustained.
+ */
+static inline uint32_t
+dada_cpu_prime_sc_turbo_cap_w52(bool turbo_en, int profile, bool panel_dark, bool compute_burst,
+    uint32_t cur_cap, uint32_t top_sustained, uint32_t hw_sustained, uint32_t levels,
+    const uint32_t *khz, uint32_t prime_override_khz, uint32_t perf_busy_sum,
+    uint32_t prime_busy_sum, int32_t prime_temp_dc, int32_t batt_dc, uint32_t batt_therm_lvl,
+    int fan_duty)
+{
+	if (!turbo_en) {
+		return dada_cpu_prime_sc_boost_cap_w46(profile, panel_dark, compute_burst,
+		    cur_cap, top_sustained, hw_sustained, levels, khz, prime_override_khz,
+		    perf_busy_sum, prime_busy_sum, prime_temp_dc, batt_dc, batt_therm_lvl);
+	}
+	if (panel_dark || prime_override_khz != 0u || batt_therm_lvl != 0u ||
+	    khz == NULL || levels == 0u || (profile != 1 && profile != 2)) {
+		return cur_cap;
+	}
+	if (profile == 1 && !compute_burst) {
+		return cur_cap;
+	}
+	if (cur_cap < top_sustained) {
+		return cur_cap;
+	}
+	if (prime_busy_sum > 1250u || perf_busy_sum > 1500u) {
+		return cur_cap;
+	}
+	bool active_fan = (fan_duty >= 40);
+	int32_t batt_lim = active_fan ? DADA_PRIME_TURBO_BATT_FAN_W52 : DADA_PRIME_TURBO_BATT_PAS_W52;
+	if (batt_dc > -2000 && batt_dc < 1500 && batt_dc >= batt_lim) {
+		return cur_cap;
+	}
+	int32_t l15_lim = active_fan ? DADA_PRIME_TURBO_L15_FAN_DC_W52 : DADA_PRIME_TURBO_L15_PAS_DC_W52;
+	int32_t l14_lim = active_fan ? DADA_PRIME_TURBO_L14_FAN_DC_W52 : DADA_PRIME_TURBO_L14_PAS_DC_W52;
+	int32_t l13_lim = active_fan ? DADA_PRIME_TURBO_L13_FAN_DC_W52 : DADA_PRIME_TURBO_L13_PAS_DC_W52;
+	bool valid_t = (prime_temp_dc > -2000 && prime_temp_dc < 1500);
+	uint32_t target_khz = 0u;
+
+	if (!valid_t || prime_temp_dc < l15_lim) {
+		target_khz = DADA_PRIME_TURBO_MAX_KHZ_W47; /* 4.32 GHz L15 */
+	} else if (prime_temp_dc < l14_lim) {
+		target_khz = DADA_PRIME_TURBO_L14_KHZ_W52; /* 4.20 GHz L14 */
+	} else if (prime_temp_dc < l13_lim) {
+		target_khz = DADA_PRIME_SC_MAX_KHZ_W46;    /* 4.09 GHz L13 hw_sustained */
+	} else {
+		return cur_cap;
+	}
+
+	uint32_t top = levels - 1u;
+	if (target_khz <= DADA_PRIME_SC_MAX_KHZ_W46 && hw_sustained < top) {
+		top = hw_sustained;
+	}
+	while (top > cur_cap && khz[top] > target_khz) {
+		top--;
+	}
+	return (top > cur_cap) ? top : cur_cap;
+}
+
+/*
+ * Wave-52 tick-1 compute snap (wraps dada_cpu_target_khz_w51):
+ *   - Prime (domain 1): snaps immediately at eff_busy >= 600 during profile==2 or compute_burst,
+ *     eliminating 1-tick ramp lag when a short sub-test starts mid-window.
+ *   - Perf (domain 0): snaps immediately to 3.53 GHz ceiling at eff_busy >= 750 during profile==2
+ *     or compute_burst, eliminating 2-tick Perf ramp lag at Multi-Core sub-test launch.
+ *   - Strictly inactive on panel_dark==true or idle/non-compute profile==0/1 (0 idle power impact).
+ */
+static inline uint64_t
+dada_cpu_target_khz_w52(int eff_mode, int profile, uint32_t domain, uint32_t cur_khz,
+    uint32_t eff_busy, uint32_t cpu_ema, uint32_t demand_ema_khz, uint32_t busy_sum,
+    bool panel_dark, uint32_t touch_stage, int32_t batt_dc, int fan_duty, bool compute_burst)
+{
+	uint64_t want_khz = dada_cpu_target_khz_w51(eff_mode, profile, domain, cur_khz,
+	    eff_busy, cpu_ema, demand_ema_khz, busy_sum, panel_dark, touch_stage,
+	    batt_dc, fan_duty, compute_burst);
+
+	if (panel_dark || !(profile == 2 || (eff_mode > 0 && compute_burst))) {
+		return want_khz;
+	}
+	if (domain == 1u && eff_busy >= 600u) {
+		if (want_khz < (uint64_t)DADA_PRIME_TURBO_MAX_KHZ_W47) {
+			want_khz = (uint64_t)DADA_PRIME_TURBO_MAX_KHZ_W47;
+		}
+	} else if (domain == 0u && eff_busy >= 750u) {
+		if (want_khz < 3532800ull) {
+			want_khz = 3532800ull;
+		}
+	}
+	return want_khz;
+}
+
+static inline uint32_t
+dada_cpu_down_hyst_w52(int eff_mode, int profile, bool panel_dark, uint32_t touch_stage,
+    uint32_t cur_khz, uint32_t knee_khz, uint32_t eff_busy, uint32_t window_ms, bool compute_burst)
+{
+	if (!panel_dark && profile == 2 && compute_burst && touch_stage == 0u) {
+		uint32_t w = (window_ms < WINDOW_MS) ? WINDOW_MS : window_ms;
+		uint32_t ticks = (DADA_CBURST_P2_DOWN_HYST_MS_W52 + w - 1u) / w;
+		return (ticks < 1u) ? 1u : ticks;
+	}
+	return dada_cpu_down_hyst_w46(eff_mode, panel_dark, touch_stage, cur_khz, knee_khz,
+	    eff_busy, window_ms, compute_burst);
+}
+/* ---- End pure v58-w52 smooth per-domain thermal step-down, 3-tier turbo, calibrated tpress & 160 ms bridge ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -4006,7 +4354,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		cool = 700;
 		too_hot = 850;
 	}
-	PE_parse_boot_argn("dadaanyhot", &any_too_hot, sizeof(any_too_hot));
+	bool any_too_hot_explicit = PE_parse_boot_argn("dadaanyhot", &any_too_hot, sizeof(any_too_hot));
 	PE_parse_boot_argn("dadahot", &hot, sizeof(hot));
 	PE_parse_boot_argn("dadacool", &cool, sizeof(cool));
 	PE_parse_boot_argn("dadatoohot", &too_hot, sizeof(too_hot));
@@ -4230,6 +4578,10 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			gpu_busy = last_gpu_busy;
 		}
 
+		int fan_duty_now = (redwood_rm_fan_active_duty != NULL) ? redwood_rm_fan_active_duty() : 0;
+		int32_t any_too_hot_eff = dada_any_too_hot_dc_w52(nx789j, any_too_hot_explicit,
+		    any_too_hot, g_cpu_profile, fan_duty_now);
+
 		/* Live CPU profile / frequency ceiling update via sysctl hw.nx789j_cpu_* (0 B cmdline) */
 		{
 			uint32_t gen = g_cpu_cfg_gen;
@@ -4237,6 +4589,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				cfg_gen_seen = gen;
 				dada_cpu_profile_params(g_cpu_profile, boot_max_khz, g_cpu_max_khz_override,
 				    g_prime_max_khz_override, hot, cool, too_hot, therm_split != 0, &pcfg);
+				any_too_hot_eff = dada_any_too_hot_dc_w52(nx789j, any_too_hot_explicit,
+				    any_too_hot, g_cpu_profile, fan_duty_now);
 				for (uint32_t d = 0; d < domains; d++) {
 					uint32_t lim = (d == 1) ? pcfg.prime_max_khz : pcfg.perf_max_khz;
 					uint32_t new_top = dada_cpu_level_for_max_khz(dom[d].khz, dom[d].levels,
@@ -4244,7 +4598,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 					dom[d].top_sustained = new_top;
 					if (cap[d] > new_top) {
 						cap[d] = new_top;
-					} else if (temp <= pcfg.cpu_hot_dc && !(therm_split && temp > ANY_TOO_HOT)) {
+					} else if (temp <= pcfg.cpu_hot_dc && !(therm_split && temp > any_too_hot_eff)) {
 						cap[d] = new_top;
 					}
 				}
@@ -4269,29 +4623,18 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				for (uint32_t d = 0; d < domains; d++) {
 					/* (split: the six by tsens0 1-14, the two by tsens1 1-6; more domains go by everything) */
 					int32_t t = !therm_split ? temp : d == 0 ? hottest_of(0, 1, 14) : d == 1 ? hottest_of(1, 1, 6) : temp;
-					int32_t h = pcfg.cpu_hot_dc, k = pcfg.cpu_cool_dc;
-					int32_t th = pcfg.cpu_too_hot_dc;
 					dom_temp[d] = t;
-
-					if (t > th || (therm_split && temp > ANY_TOO_HOT)) {
-						cap[d] = MIN(cap[d], dom[d].top_sustained / 2);
-					} else if (t > h && cap[d] > 0) {
-						cap[d]--;
-					} else if (t < k && cap[d] < dom[d].top_sustained) {
-						cap[d]++;
-					}
+					cap[d] = dada_cpu_thermal_step_cap_w52(nx789j, therm_split != 0,
+					    g_cpu_profile, fan_duty_now, d, t, temp,
+					    pcfg.cpu_hot_dc, pcfg.cpu_cool_dc, pcfg.cpu_too_hot_dc,
+					    any_too_hot_eff, cap[d], dom[d].top_sustained);
 				}
 				gpu_temp = therm_split ? hottest_of(2, 1, 8) : temp;
 				if (gpu_temp > -2000 && gpu_temp < 1500) {
 					g_gpu_temp_dc = gpu_temp;
 				}
-				if (gpu_temp > too_hot || (therm_split && temp > ANY_TOO_HOT)) {
-					gpu_cap = GPU_LOW;
-				} else if (gpu_temp > hot && gpu_cap > GPU_LOW) {
-					gpu_cap--;
-				} else if (gpu_temp < cool && gpu_cap < gpu_high) {
-					gpu_cap++;
-				}
+				gpu_cap = dada_gpu_thermal_step_cap_w52(therm_split != 0, gpu_temp, temp,
+				    hot, cool, too_hot, any_too_hot_eff, gpu_cap, GPU_LOW, gpu_high);
 				/* Battery / chassis closed-loop thermal state (sampled every 500 ms bright / every deep tick) */
 				if (ticks % 25 == 0 || sleep_ms >= 1000u) {
 					int32_t cap_c = (redwood_battery_temperature != NULL) ? redwood_battery_temperature() : -273;
@@ -4309,16 +4652,15 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 						absolutetime_to_nanoseconds(now - gov_t0, &up_ns);
 						therm_uptime_s = (uint32_t)MIN(up_ns / NSEC_PER_SEC, 0xffffffffull);
 					}
-					int fan_duty = (redwood_rm_fan_active_duty != NULL) ? redwood_rm_fan_active_duty() : 0;
 					uint32_t next_blvl = nx789j
 					    ? dada_batt_therm_next_level_w30(&batt_therm_st, g_batt_therm_en != 0,
-					          g_cpu_profile, fan_duty, batt_dc, therm_uptime_s, batt_therm_lvl)
+					          g_cpu_profile, fan_duty_now, batt_dc, therm_uptime_s, batt_therm_lvl)
 					    : dada_batt_therm_next_level_v56(g_batt_therm_en != 0,
-					          g_cpu_profile, fan_duty, batt_dc, batt_therm_lvl);
+					          g_cpu_profile, fan_duty_now, batt_dc, batt_therm_lvl);
 					if (next_blvl != batt_therm_lvl) {
 						say("the governor: batt_therm L%u -> L%u (batt=%d.%d C iOS_cap=%d C profile=%d fan=%d%%)\n",
 						    batt_therm_lvl, next_blvl, batt_dc / 10,
-						    (batt_dc < 0 ? -batt_dc : batt_dc) % 10, cap_c, g_cpu_profile, fan_duty);
+						    (batt_dc < 0 ? -batt_dc : batt_dc) % 10, cap_c, g_cpu_profile, fan_duty_now);
 						batt_therm_lvl = next_blvl;
 					}
 					__atomic_store_n(&g_batt_therm_lvl, batt_therm_lvl, __ATOMIC_RELEASE);
@@ -4329,12 +4671,19 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 					bool p1_thr = (domains > 1u && cap[1] < dom[1].top_sustained);
 					bool g_thr = (gpu_cap < gpu_high);
 					uint32_t eff_blvl = (g_batt_therm_en != 0) ? batt_therm_lvl : 0u;
-					int tpress = dada_ios_thermal_pressure_w25(temp, gpu_temp, eff_blvl, p0_thr, p1_thr, g_thr);
+					int tpress = dada_ios_thermal_pressure_w52(nx789j, fan_duty_now,
+					    temp, gpu_temp, eff_blvl, p0_thr, p1_thr, g_thr);
 					__atomic_store_n(&g_thermal_pressure, tpress, __ATOMIC_RELEASE);
 					if (hakios_cpu_idle_set_gpu_burst != NULL &&
 					    !dada_gpu_burst_sched_lease_allowed_w32(true, false, tpress, eff_blvl)) {
 						hakios_cpu_idle_set_gpu_burst(false);
 					}
+				}
+			} else if (therm_split && domains > 1u && level[1] > dom[1].hw_sustained) {
+				/* Wave-52 fast 20 ms Prime junction watch while above hw_sustained (6 MMIO reads < 1 us) */
+				int32_t pt = hottest_of(1, 1, 6);
+				if (pt > -2000 && pt < 1500) {
+					dom_temp[1] = pt;
 				}
 			}
 		}
@@ -4360,7 +4709,6 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			gpu_ema = dada_gpu_ema_update(gpu_ema, gpu_busy);
 			gpu_busy_sum += gpu_busy;
 		}
-		int fan_duty_now = (redwood_rm_fan_active_duty != NULL) ? redwood_rm_fan_active_duty() : 0;
 		struct dada_batt_therm_caps bcaps;
 		if (nx789j) {
 			dada_batt_therm_caps_w30(g_batt_therm_en != 0 ? batt_therm_lvl : 0u,
@@ -4391,7 +4739,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			extern void hakios_cpu_idle_set_compute_burst(bool active) __attribute__((weak));
 			uint32_t p0_b = domains > 0u ? busy[0] : 0u;
 			uint32_t p1_b = domains > 1u ? busy[1] : 0u;
-			compute_burst = dada_compute_burst_update_w51(&cburst_st, eff_mode, panel_dark,
+			compute_burst = dada_compute_burst_update_w52(&cburst_st, eff_mode, panel_dark,
 			    short_sample ? 0u : window_ms, p0_b, p1_b);
 			g_stat_compute_burst = compute_burst ? 1u : 0u;
 			if (hakios_cpu_idle_set_compute_burst != NULL) {
@@ -4454,11 +4802,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			uint32_t b_khz = (d == 1u) ? bcaps.prime_max_khz : bcaps.perf_max_khz;
 			eff_cap[d] = cap[d];
 			if (d == 1u) {
-				eff_cap[d] = dada_cpu_prime_sc_turbo_cap_w51(g_prime_turbo_en != 0,
+				int32_t prime_t = (dom_temp[1] > -2000 && dom_temp[1] < 1500) ? dom_temp[1] : temp;
+				eff_cap[d] = dada_cpu_prime_sc_turbo_cap_w52(g_prime_turbo_en != 0,
 				    g_cpu_profile, panel_dark, compute_burst, eff_cap[d],
 				    dom[d].top_sustained, dom[d].hw_sustained, dom[d].levels, dom[d].khz,
 				    g_prime_max_khz_override, domains > 0u ? busy_sum[0] : 0u, busy_sum[1],
-				    temp, batt_dc, g_batt_therm_en != 0 ? batt_therm_lvl : 0u, fan_duty_now);
+				    prime_t, batt_dc, g_batt_therm_en != 0 ? batt_therm_lvl : 0u, fan_duty_now);
 			}
 			if (b_khz != 0u) {
 				uint32_t b_lvl = dada_cpu_level_for_max_khz(dom[d].khz, dom[d].levels,
@@ -4479,9 +4828,9 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			}
 			int32_t knee_batt_dc = nx789j ? dada_batt_dc_for_knee_w30(batt_dc) : batt_dc;
 			uint32_t knee_khz = dada_cpu_knee_khz_v56(eff_mode, d, knee_batt_dc, fan_duty_now);
-			uint32_t down_hyst = dada_cpu_down_hyst_w46(eff_mode, panel_dark, touch_stage,
+			uint32_t down_hyst = dada_cpu_down_hyst_w52(eff_mode, g_cpu_profile, panel_dark, touch_stage,
 			    dom[d].khz[level[d]], knee_khz, eff_busy, window_ms, compute_burst);
-			uint64_t want_khz = dada_cpu_target_khz_w51(eff_mode, g_cpu_profile, d,
+			uint64_t want_khz = dada_cpu_target_khz_w52(eff_mode, g_cpu_profile, d,
 			    dom[d].khz[level[d]], eff_busy, cpu_ema[d], cpu_demand_khz[d], busy_sum[d],
 			    panel_dark, touch_stage, knee_batt_dc, fan_duty_now, compute_burst);
 			uint64_t burst_floor_khz = dada_cpu_burst_floor_khz_w23e(eff_mode, g_cpu_profile, d,
