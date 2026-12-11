@@ -1,0 +1,509 @@
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -879,6 +879,7 @@
+ void *ir3_alloc(struct ir3 *shader, int sz);
+ 
+ unsigned ir3_get_reg_dependent_max_waves(const struct ir3_compiler *compiler,
++                                         mesa_shader_stage stage,
+                                          unsigned reg_count,
+                                          bool double_threadsize);
+ 
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -250,12 +250,33 @@
+ /* Get the maximum number of waves that could be used even if this shader
+  * didn't use any registers.
+  */
++static inline unsigned
++ir3_effective_max_waves(const struct ir3_compiler *compiler)
++{
++   static int ov = -1;
++   if (unlikely(ov < 0)) {
++      const char *e = getenv("TU_IR3_A830_MAX_WAVES");
++      if (e && *e) {
++         ov = atoi(e);
++      } else {
++         /* Upstream Mesa ae269c12: A8XX (Adreno 830/840) keeps up to 32 waves
++          * of 64 fibers resident per RF (fibers_per_sp = 64 * 2 * 32), while
++          * workgroup API limits stay at info->max_waves (16).
++          */
++         ov = 32;
++      }
++   }
++   if (compiler->gen >= 8 && ov > 0 && ov <= 32)
++      return (unsigned)ov;
++   return compiler->info->max_waves;
++}
++
+ unsigned
+ ir3_get_reg_independent_max_waves(struct ir3_shader_variant *v,
+                                   bool double_threadsize)
+ {
+    const struct ir3_compiler *compiler = v->compiler;
+-   unsigned max_waves = compiler->info->max_waves;
++   unsigned max_waves = ir3_effective_max_waves(compiler);
+ 
+    /* Compute the limit based on branchstack */
+    if (v->branchstack > 0) {
+@@ -318,15 +339,25 @@
+ }
+ 
+ /* Get the maximum number of waves that could be launched limited by reg size.
++ * Upstream Mesa 4a8bf17d: on A8XX with WAVE_PAIR_MODE=0, FS waves allocate
++ * registers two pairs (4 waves) at a time unless only one pair fits. Compute
++ * is not limited this way.
+  */
+ unsigned
+ ir3_get_reg_dependent_max_waves(const struct ir3_compiler *compiler,
++                                mesa_shader_stage stage,
+                                 unsigned reg_count, bool double_threadsize)
+ {
+-   return reg_count ? (compiler->reg_size_vec4 /
+-                       (reg_count * (double_threadsize ? 2 : 1)) *
+-                       compiler->info->wave_granularity)
+-                    : compiler->info->max_waves;
++   if (!reg_count)
++      return ir3_effective_max_waves(compiler);
++
++   unsigned pairs = compiler->reg_size_vec4 /
++                    (reg_count * (double_threadsize ? 2 : 1));
++
++   if (stage == MESA_SHADER_FRAGMENT && compiler->gen >= 8 && pairs > 1)
++      pairs = ROUND_DOWN_TO(pairs, 2);
++
++   return pairs * compiler->info->wave_granularity;
+ }
+ 
+ /* Get the minimum number of registers a shader must declare, even if it doesn't
+@@ -603,9 +634,9 @@
+    unsigned reg_independent_max_waves =
+       ir3_get_reg_independent_max_waves(v, info->double_threadsize);
+    unsigned reg_dependent_max_waves = ir3_get_reg_dependent_max_waves(
+-      compiler, regs_count, info->double_threadsize);
++      compiler, v->type, regs_count, info->double_threadsize);
+    info->max_waves = MIN2(reg_independent_max_waves, reg_dependent_max_waves);
+-   assert(info->max_waves <= v->compiler->info->max_waves);
++   assert(info->max_waves <= ir3_effective_max_waves(v->compiler));
+ 
+    ralloc_free(mem_ctx);
+ }
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -2553,13 +2553,13 @@
+    unsigned reg_independent_max_waves =
+       ir3_get_reg_independent_max_waves(v, double_threadsize);
+    unsigned reg_dependent_max_waves = ir3_get_reg_dependent_max_waves(
+-      v->compiler, reg_count, double_threadsize);
++      v->compiler, v->type, reg_count, double_threadsize);
+    unsigned target_waves =
+       MIN2(reg_independent_max_waves, reg_dependent_max_waves);
+ 
+    while (target <= RA_FULL_SIZE / (2 * 4) &&
+           ir3_should_double_threadsize(v, target) == double_threadsize &&
+-          ir3_get_reg_dependent_max_waves(v->compiler, target,
++          ir3_get_reg_dependent_max_waves(v->compiler, v->type, target,
+                                           double_threadsize) >= target_waves)
+       target++;
+ 
+--- a/src/freedreno/ir3/ir3_nir.h
++++ b/src/freedreno/ir3/ir3_nir.h
+@@ -52,7 +52,7 @@
+  * 64b related lowering:
+  */
+ bool ir3_nir_lower_64b_undef(nir_shader *shader);
+-bool ir3_nir_lower_64b_global(nir_shader *shader);
++bool ir3_nir_lower_64b_global(nir_shader *shader, struct ir3_compiler *compiler);
+ bool ir3_nir_lower_64b_regs(nir_shader *shader);
+ bool ir3_nir_lower_64b_image(nir_shader *shader);
+ 
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1576,7 +1576,7 @@
+    };
+ 
+    progress |= OPT(s, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
+-   progress |= OPT(s, ir3_nir_lower_64b_global);
++   progress |= OPT(s, ir3_nir_lower_64b_global, so->compiler);
+    progress |= OPT(s, ir3_nir_lower_64b_undef);
+    progress |= OPT(s, ir3_nir_lower_64b_image);
+    progress |= OPT(s, nir_lower_int64);
+--- a/src/freedreno/ir3/ir3_nir_lower_64b.c
++++ b/src/freedreno/ir3/ir3_nir_lower_64b.c
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdlib.h>
++#include "ir3_compiler.h"
+ #include "ir3_nir.h"
+ #include "nir.h"
+ #include "nir_builder.h"
+@@ -76,10 +78,176 @@
+    }
+ }
+ 
++static inline int
++ir3_bda_ldg_a_mode(void)
++{
++   static int mode = -1;
++   if (unlikely(mode < 0)) {
++      const char *m = getenv("TU_IR3_LDG_A_MODE");
++      if (m && *m) {
++         mode = atoi(m);
++      } else {
++         const char *e = getenv("TU_IR3_NO_BDA_LDG_A");
++         /* Default mode 1 (direct iadd only: stg.a / direct ldg.a with const
++          * base). Mode 2 (bcsel-split GPR-base ldg.a) hurts A830 LSU/RA
++          * occupancy and is opt-in only.
++          */
++         mode = (e && *e == '1') ? 0 : 1;
++      }
++   }
++   return mode;
++}
++
++static nir_scalar
++chase_scalar_movs(nir_def *def)
++{
++   nir_scalar s = nir_get_scalar(def, 0);
++   return nir_scalar_chase_movs(s);
++}
++
+ static nir_def *
+-lower_64b_global(nir_builder *b, nir_instr *instr, void *unused)
+-{
+-   (void)unused;
++extract_u32_offset_term(nir_builder *b, nir_scalar term)
++{
++   term = nir_scalar_chase_movs(term);
++
++   if (nir_scalar_is_const(term)) {
++      uint64_t val = nir_scalar_as_uint(term);
++      if (val > 0 && val <= 0xffffffffull)
++         return nir_imm_int(b, (uint32_t)val);
++      return NULL;
++   }
++
++   if (nir_scalar_is_alu(term) && nir_scalar_alu_op(term) == nir_op_u2u64) {
++      nir_scalar src = nir_scalar_chase_alu_src(term, 0);
++      nir_def *src_def = nir_mov_scalar(b, src);
++      if (src_def->bit_size == 32)
++         return src_def;
++      if (src_def->bit_size < 32)
++         return nir_u2u32(b, src_def);
++   }
++
++   return NULL;
++}
++
++/* Split `addr = iadd_64(base_64, zext(off_32))` or `iadd_64(base_64, const_u32)`.
++ * Returns true if split; `*base_out` is 64-bit, `*off_out` is 32-bit unsigned.
++ */
++static bool
++try_split_direct_uadd32(nir_builder *b, nir_def *addr,
++                        nir_def **base_out, nir_def **off_out)
++{
++   nir_scalar s = chase_scalar_movs(addr);
++   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
++      return false;
++
++   nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
++   nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
++
++   for (unsigned pass = 0; pass < 2; pass++) {
++      for (unsigned i = 0; i < 2; i++) {
++         nir_scalar cand = (i == 0) ? s0 : s1;
++         nir_scalar other = (i == 0) ? s1 : s0;
++         bool is_const = nir_scalar_is_const(nir_scalar_chase_movs(cand));
++         if ((pass == 0) == is_const)
++            continue;
++         nir_def *off = extract_u32_offset_term(b, cand);
++         if (off) {
++            *base_out = nir_mov_scalar(b, other);
++            *off_out = off;
++            return true;
++         }
++      }
++   }
++
++   return false;
++}
++
++/* Split 64-bit global address into `(base_64, off_u32, imm_base_u8)` for a7xx+
++ * byte-addressed `ldg.a` / `stg.a`.
++ */
++static void
++split_global_addr_a7xx(nir_builder *b, nir_def *addr, bool allow_bcsel,
++                       nir_def **base_out, nir_def **off_out,
++                       uint32_t *imm_base_out)
++{
++   *base_out = addr;
++   *off_out = nir_imm_int(b, 0);
++   *imm_base_out = 0;
++
++   /* Optional outer small constant byte offset (0..255), e.g. from
++    * nir_lower_mem_access_bit_sizes splitting a 64-bit/vector access into
++    * `addr` and `addr + 4`. Kept outside any bcsel so it applies uniformly.
++    */
++   nir_def *inner = addr;
++   uint32_t outer_imm = 0;
++   {
++      nir_scalar s = chase_scalar_movs(addr);
++      if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
++         nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
++         nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
++         if (nir_scalar_is_const(s1)) {
++            uint64_t k = nir_scalar_as_uint(s1);
++            if (k > 0 && k <= 255) {
++               inner = nir_mov_scalar(b, s0);
++               outer_imm = (uint32_t)k;
++            }
++         } else if (nir_scalar_is_const(s0)) {
++            uint64_t k = nir_scalar_as_uint(s0);
++            if (k > 0 && k <= 255) {
++               inner = nir_mov_scalar(b, s1);
++               outer_imm = (uint32_t)k;
++            }
++         }
++      }
++   }
++
++   /* Case 1: Direct `base_64 + u2u64(off_32)` or `base_64 + const_u32`. */
++   nir_def *d_base = NULL, *d_off = NULL;
++   if (try_split_direct_uadd32(b, inner, &d_base, &d_off)) {
++      *base_out = d_base;
++      *off_out = d_off;
++      *imm_base_out = outer_imm;
++      return;
++   }
++
++   /* Case 2 (opt-in mode >= 2): Bounds-contained `bcsel(cond, T, F)`. */
++   nir_scalar s = chase_scalar_movs(inner);
++   if (allow_bcsel && nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel) {
++      nir_scalar cond_s = nir_scalar_chase_alu_src(s, 0);
++      nir_def *t_def = nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 1));
++      nir_def *f_def = nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 2));
++
++      nir_def *bt = NULL, *ot = NULL;
++      nir_def *bf = NULL, *of = NULL;
++      bool split_t = try_split_direct_uadd32(b, t_def, &bt, &ot);
++      bool split_f = try_split_direct_uadd32(b, f_def, &bf, &of);
++
++      if (split_t || split_f) {
++         nir_def *cond = nir_mov_scalar(b, cond_s);
++         *base_out = nir_bcsel(b, cond, split_t ? bt : t_def, split_f ? bf : f_def);
++         *off_out = nir_bcsel(b, cond,
++                              split_t ? ot : nir_imm_int(b, 0),
++                              split_f ? of : nir_imm_int(b, 0));
++         *imm_base_out = outer_imm;
++         return;
++      }
++   }
++
++   /* Case 3: Plain `ptr_64 + small_imm` (0 < outer_imm <= 255) -> `ldg g[ptr + imm]`. */
++   if (outer_imm > 0) {
++      *base_out = inner;
++      *off_out = nir_imm_int(b, 0);
++      *imm_base_out = outer_imm;
++   }
++}
++
++static nir_def *
++lower_64b_global(nir_builder *b, nir_instr *instr, void *data)
++{
++   struct ir3_compiler *compiler = data;
++   int ldg_mode = (compiler && compiler->gen >= 7) ? ir3_bda_ldg_a_mode() : 0;
++   bool allow_split = ldg_mode > 0;
++   bool allow_bcsel = ldg_mode >= 2;
+ 
+    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+    if (intr->intrinsic != nir_intrinsic_store_global) {
+@@ -93,22 +261,36 @@
+       if (intr->intrinsic == nir_intrinsic_load_global_constant)
+          access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+ 
++      nir_def *base = intr->src[0].ssa;
++      nir_def *off = nir_imm_int(b, 0);
++      uint32_t imm_base = 0;
++      if (allow_split)
++         split_global_addr_a7xx(b, intr->src[0].ssa, allow_bcsel, &base, &off, &imm_base);
++
+       return nir_load_global_ir3(b, num_comp, intr->def.bit_size,
+-                                 intr->src[0].ssa, nir_imm_int(b, 0),
+-                                 .access = access);
++                                 base, off,
++                                 .access = access,
++                                 .base = imm_base);
+    } else {
+-      nir_store_global_ir3(b, intr->src[0].ssa, intr->src[1].ssa,
+-                           nir_imm_int(b, 0));
++      nir_def *base = intr->src[1].ssa;
++      nir_def *off = nir_imm_int(b, 0);
++      uint32_t imm_base = 0;
++      if (allow_split)
++         split_global_addr_a7xx(b, intr->src[1].ssa, allow_bcsel, &base, &off, &imm_base);
++
++      nir_store_global_ir3(b, intr->src[0].ssa, base, off,
++                           .access = nir_intrinsic_access(intr),
++                           .base = imm_base);
+       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
+    }
+ }
+ 
+ bool
+-ir3_nir_lower_64b_global(nir_shader *shader)
++ir3_nir_lower_64b_global(nir_shader *shader, struct ir3_compiler *compiler)
+ {
+    return nir_shader_lower_instructions(
+          shader, lower_64b_global_filter,
+-         lower_64b_global, NULL);
++         lower_64b_global, compiler);
+ }
+ 
+ /*
+--- a/src/freedreno/ir3/ir3_a6xx.c
++++ b/src/freedreno/ir3/ir3_a6xx.c
+@@ -513,19 +513,19 @@
+ 
+    struct ldg_stg_offset offset = {};
+    nir_src *offset_src = nir_get_io_offset_src(intr);
+-   int32_t base = nir_intrinsic_base(intr);
++   uint32_t base = nir_intrinsic_base(intr);
+    unsigned offset_shift = nir_intrinsic_offset_shift(intr);
+    struct ir3_builder *b = &ctx->build;
+ 
+    if (nir_src_is_const(*offset_src)) {
+-      int32_t full_imm_offset = base + nir_src_as_int(*offset_src);
+-      int32_t full_imm_offset_bytes = full_imm_offset << offset_shift;
+-
+-      /* ldg/stg offset immediate is 13 bits. Note that ldg/stg use byte offsets
+-       * even on a6xx.
++      uint32_t full_imm_offset = base + nir_src_as_uint(*offset_src);
++      uint32_t full_imm_offset_bytes = full_imm_offset << offset_shift;
++
++      /* ldg/stg offset immediate is 13 bits signed but we only get unsigned
++       * offsets out of NIR so we can only use 12 of those bits. Note that
++       * ldg/stg use byte offsets even on a6xx. (Upstream Mesa 16f569e2.)
+        */
+-      if (full_imm_offset_bytes < (1 << 12) &&
+-          full_imm_offset_bytes >= -(1 << 12)) {
++      if (full_imm_offset_bytes < (1 << 12)) {
+          offset.imm = create_immed(b, full_imm_offset_bytes);
+       } else {
+          /* The immediate offset does not fit. Generate ldg/stg.a with the
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -395,9 +395,9 @@
+    if (!(access & ACCESS_NON_WRITEABLE) || !(access & ACCESS_CAN_REORDER))
+       return false;
+ 
+-   if (!nir_src_is_const(intr->src[1]))
+-      return false;
+-   uint32_t off = nir_src_as_uint(intr->src[1]);
++   bool off_is_const = nir_src_is_const(intr->src[1]);
++   uint32_t off = off_is_const ? nir_src_as_uint(intr->src[1]) : 0;
++   uint32_t imm_base = (uint32_t)nir_intrinsic_base(intr);
+ 
+    nir_def *addr = intr->src[0].ssa;
+    if (nir_def_instr_type(addr) != nir_instr_type_alu)
+@@ -424,6 +424,18 @@
+        !ir3_trace_scalar(&hi_def, &hi_comp))
+       return false;
+ 
++   /* Pattern 1B (G26-split): Push-constant SlotGuestBase directly in src[0]
++    * with constant SLOT_ADDRESS_BIAS (0x80000000..0x80010000) in src[1]+base.
++    */
++   if (off_is_const) {
++      uint64_t total_off = (uint64_t)off + (uint64_t)imm_base;
++      if (total_off >= 0x80000000ull && total_off <= 0x80010000ull &&
++          ir3_is_push_const_scalar(lo_def, lo_comp) &&
++          ir3_is_push_const_scalar(hi_def, hi_comp)) {
++         return true;
++      }
++   }
++
+    if (nir_def_instr_type(lo_def) != nir_instr_type_alu ||
+        nir_def_instr_type(hi_def) != nir_instr_type_alu)
+       return false;
+@@ -431,10 +443,13 @@
+    nir_alu_instr *lo_alu = nir_def_as_alu(lo_def);
+    nir_alu_instr *hi_alu = nir_def_as_alu(hi_def);
+ 
+-   /* Pattern 2: Dynamic bounds-contained bcsel(inb, addr, zero_sink), where
+-    * ZeroAddress is a 16-byte push-constant sink.
++   /* Pattern 2 / 2B: Dynamic bounds-contained bcsel(inb, addr, zero_sink),
++    * where ZeroAddress is a 16-byte push-constant sink. Accepts either
++    * src[1] == 0 (unsplit) or src[1] == bcsel(inb, off, 0) (G26 mode 2) with
++    * the exact same condition `inb` and imm_base == 0.
+     */
+-   if (lo_alu->op == nir_op_bcsel && hi_alu->op == nir_op_bcsel && off == 0) {
++   if (lo_alu->op == nir_op_bcsel && hi_alu->op == nir_op_bcsel &&
++       imm_base == 0) {
+       nir_def *c_lo = lo_alu->src[0].src.ssa;
+       unsigned c_lo_c = lo_alu->src[0].swizzle[lo_comp];
+       nir_def *c_hi = hi_alu->src[0].src.ssa;
+@@ -446,15 +461,36 @@
+                                    lo_alu->src[2].swizzle[lo_comp]) &&
+           ir3_is_push_const_scalar(hi_alu->src[2].src.ssa,
+                                    hi_alu->src[2].swizzle[hi_comp])) {
+-         return true;
+-      }
+-   }
+-
+-   /* Pattern 1: Static slot SLOT_ADDRESS_BIAS (0x80000000 + small constant
+-    * field offset <= 65536) added to push-constant SlotGuestBase with 64-bit
+-    * carry into hi_alu.
++         if (off_is_const && off == 0)
++            return true;
++
++         nir_def *off_def = intr->src[1].ssa;
++         unsigned off_comp = 0;
++         if (ir3_trace_scalar(&off_def, &off_comp) &&
++             nir_def_instr_type(off_def) == nir_instr_type_alu) {
++            nir_alu_instr *off_alu = nir_def_as_alu(off_def);
++            if (off_alu->op == nir_op_bcsel) {
++               nir_def *c_off = off_alu->src[0].src.ssa;
++               unsigned c_off_c = off_alu->src[0].swizzle[off_comp];
++               uint32_t fallback_off = 1;
++               if (ir3_trace_scalar(&c_off, &c_off_c) &&
++                   c_off == c_lo && c_off_c == c_lo_c &&
++                   ir3_is_const_u32(off_alu->src[2].src.ssa,
++                                    off_alu->src[2].swizzle[off_comp],
++                                    &fallback_off) &&
++                   fallback_off == 0) {
++                  return true;
++               }
++            }
++         }
++      }
++   }
++
++   /* Pattern 1A: Unsplit static slot SLOT_ADDRESS_BIAS (0x80000000 + small
++    * constant field offset <= 65536) added to push-constant SlotGuestBase with
++    * 64-bit carry into hi_alu.
+     */
+-   if (off <= 65536 &&
++   if (off_is_const && off <= 65536 && imm_base <= 65536 &&
+        (lo_alu->op == nir_op_iadd || lo_alu->op == nir_op_ixor) &&
+        hi_alu->op == nir_op_iadd) {
+       bool lo_ok = false;
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -3567,8 +3567,16 @@
+ 
+    tu_cs_emit_regs(cs, VPC_RAST_CNTL(CHIP, polygon_mode));
+ 
++   /* Upstream Mesa e9532f4a (QCTDD11454083): On A830 without PC_CHICKEN_BITS_3
++    * bit 20, indexed draws with >=32768 degenerate triangles can GPC-fault when
++    * PC_DGEN_RAST_CNTL is TRIANGLES. Passing them as LINES avoids the fault.
++    */
++   enum a6xx_polygon_mode pc_polygon_mode = polygon_mode;
++   if (CHIP == A8XX && pc_polygon_mode == POLYMODE6_TRIANGLES)
++      pc_polygon_mode = POLYMODE6_LINES;
++
+    tu_cs_emit_regs(cs,
+-                   PC_DGEN_RAST_CNTL(CHIP, polygon_mode));
++                   PC_DGEN_RAST_CNTL(CHIP, pc_polygon_mode));
+ 
+    if (CHIP >= A8XX)
+       tu_cs_emit_regs(cs, GRAS_RAST_CNTL(CHIP, polygon_mode));
