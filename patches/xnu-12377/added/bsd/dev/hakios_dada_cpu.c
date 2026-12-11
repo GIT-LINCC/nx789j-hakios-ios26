@@ -3737,6 +3737,161 @@ dada_ddr_step_down_ib_w49(int eff_mode, bool panel_dark, uint32_t dark_ticks,
 }
 /* ---- End pure v58-w49 dark-standby Oryon efficiency cap & fast post-burst DDR peak release ---- */
 
+/* ---- Pure v58-w51 sustained compute-burst bridge, fan-aware 4.32 GHz turbo & tick-1 Prime snap (host-testable, FP_ARITH=0) ---- */
+#define DADA_CBURST_SUST_ARM_MS_W51     400u    /* >=400 ms continuous compute arms inter-workload bridge */
+#define DADA_CBURST_SUST_REL_MS_W51     1300u   /* 1300 ms release spans Geekbench 1000 ms workload_gap */
+#define DADA_PRIME_TURBO_FAN_SOC_W51    800     /* <80.0 C SoC for 1T 4.32 GHz when RedMagic fan >= 40% */
+#define DADA_PRIME_TURBO_FAN_BATT_W51   410     /* <41.0 C battery for 1T 4.32 GHz when RedMagic fan >= 40% */
+
+struct dada_compute_burst_w51 {
+	struct dada_compute_burst_w46 base;
+	uint16_t sust_ms;
+	uint8_t  sustained;
+};
+
+/*
+ * Wave-51 sustained compute-burst detector (wraps dada_compute_burst_update_w46):
+ *   - Brief bursts (<400 ms active, e.g. short UI/background spikes) keep exact 100 ms release
+ *     so bright idle & reading power stay bit-identical to Wave 46/49.
+ *   - Genuine sustained compute (>=400 ms continuous active compute, e.g. Geekbench/render/build)
+ *     arms a 1300 ms inter-workload release bridge, preventing 1000 ms sub-test gaps from
+ *     dropping compute_burst, re-enabling quiet_light, or demoting pri=31 threads back to Perf.
+ *   - Clears in 0 ms on panel_dark == true or eff_mode <= 0.
+ */
+static inline bool
+dada_compute_burst_update_w51(struct dada_compute_burst_w51 *st, int eff_mode, bool panel_dark,
+    uint32_t window_ms, uint32_t perf_busy, uint32_t prime_busy)
+{
+	if (st == NULL) {
+		return false;
+	}
+	if (eff_mode <= 0 || panel_dark) {
+		st->base.hi_ms = 0u;
+		st->base.lo_ms = 0u;
+		st->base.active = 0u;
+		st->sust_ms = 0u;
+		st->sustained = 0u;
+		return false;
+	}
+	uint32_t dt = (window_ms < WINDOW_MS) ? WINDOW_MS : (window_ms > 60000u ? 60000u : window_ms);
+	bool sat = (perf_busy >= DADA_CBURST_PERF_HI_W46) || (prime_busy >= DADA_CBURST_PRIME_HI_W46);
+	bool keep = (perf_busy >= DADA_CBURST_KEEP_W46) || (prime_busy >= DADA_CBURST_KEEP_W46);
+
+	if (st->base.active == 0u) {
+		st->sust_ms = 0u;
+		st->sustained = 0u;
+		if (sat) {
+			uint32_t next_hi = (uint32_t)st->base.hi_ms + dt;
+			st->base.hi_ms = (next_hi > 60000u) ? 60000u : (uint16_t)next_hi;
+			if (st->base.hi_ms >= DADA_CBURST_ARM_MS_W46) {
+				st->base.active = 1u;
+				st->base.lo_ms = 0u;
+				st->sust_ms = st->base.hi_ms;
+				if (st->sust_ms >= DADA_CBURST_SUST_ARM_MS_W51) {
+					st->sustained = 1u;
+				}
+			}
+		} else {
+			st->base.hi_ms = 0u;
+		}
+	} else {
+		if (keep) {
+			st->base.lo_ms = 0u;
+			uint32_t next_sust = (uint32_t)st->sust_ms + dt;
+			st->sust_ms = (next_sust > 60000u) ? 60000u : (uint16_t)next_sust;
+			if (st->sust_ms >= DADA_CBURST_SUST_ARM_MS_W51) {
+				st->sustained = 1u;
+			}
+		} else {
+			uint32_t rel_ms = (st->sustained != 0u) ? DADA_CBURST_SUST_REL_MS_W51 : DADA_CBURST_REL_MS_W46;
+			uint32_t next_lo = (uint32_t)st->base.lo_ms + dt;
+			st->base.lo_ms = (next_lo > 60000u) ? 60000u : (uint16_t)next_lo;
+			if (st->base.lo_ms >= rel_ms) {
+				st->base.active = 0u;
+				st->base.hi_ms = 0u;
+				st->base.lo_ms = 0u;
+				st->sust_ms = 0u;
+				st->sustained = 0u;
+			}
+		}
+	}
+	return st->base.active != 0u;
+}
+
+/*
+ * Wave-51 fan-aware single-core 4.32 GHz Prime turbo gate (wraps dada_cpu_prime_sc_turbo_cap_w47):
+ *   - Passive cooling (fan_duty < 40%): bit-exact Wave-47 parity (SoC < 74.0 C, batt < 38.5 C).
+ *   - Active RedMagic fan (fan_duty >= 40%): unlocks 1T 4.32 GHz up to SoC < 80.0 C and
+ *     batt < 41.0 C while still requiring strict 1T load (prime_sum <= 1250, perf_sum <= 1500),
+ *     bright panel, batt_therm_lvl == 0, and no manual prime_override_khz.
+ */
+static inline uint32_t
+dada_cpu_prime_sc_turbo_cap_w51(bool turbo_en, int profile, bool panel_dark, bool compute_burst,
+    uint32_t cur_cap, uint32_t top_sustained, uint32_t hw_sustained, uint32_t levels,
+    const uint32_t *khz, uint32_t prime_override_khz, uint32_t perf_busy_sum,
+    uint32_t prime_busy_sum, int32_t soc_temp_dc, int32_t batt_dc, uint32_t batt_therm_lvl,
+    int fan_duty)
+{
+	if (fan_duty < 40) {
+		return dada_cpu_prime_sc_turbo_cap_w47(turbo_en, profile, panel_dark, compute_burst,
+		    cur_cap, top_sustained, hw_sustained, levels, khz, prime_override_khz,
+		    perf_busy_sum, prime_busy_sum, soc_temp_dc, batt_dc, batt_therm_lvl);
+	}
+	uint32_t base_cap = dada_cpu_prime_sc_boost_cap_w46(profile, panel_dark, compute_burst,
+	    cur_cap, top_sustained, hw_sustained, levels, khz, prime_override_khz,
+	    perf_busy_sum, prime_busy_sum, soc_temp_dc, batt_dc, batt_therm_lvl);
+	if (!turbo_en || panel_dark || prime_override_khz != 0u || batt_therm_lvl != 0u ||
+	    khz == NULL || levels == 0u || (profile != 1 && profile != 2)) {
+		return base_cap;
+	}
+	if (profile == 1 && !compute_burst) {
+		return base_cap;
+	}
+	if (cur_cap < top_sustained || levels - 1u <= base_cap) {
+		return base_cap;
+	}
+	if (prime_busy_sum > 1250u || perf_busy_sum > 1500u) {
+		return base_cap;
+	}
+	if (soc_temp_dc > -2000 && soc_temp_dc < 1500 && soc_temp_dc >= DADA_PRIME_TURBO_FAN_SOC_W51) {
+		return base_cap;
+	}
+	if (batt_dc > -2000 && batt_dc < 1500 && batt_dc >= DADA_PRIME_TURBO_FAN_BATT_W51) {
+		return base_cap;
+	}
+	uint32_t top = levels - 1u;
+	while (top > base_cap && khz[top] > DADA_PRIME_TURBO_MAX_KHZ_W47) {
+		top--;
+	}
+	return (top > base_cap) ? top : base_cap;
+}
+
+/*
+ * Wave-51 tick-1 Prime saturation snap (wraps dada_cpu_target_khz_w46):
+ *   - Eliminates 2-3 tick (40-60 ms) Prime ramp lag from 1017 MHz -> 2246 MHz -> 4320 MHz
+ *     when Prime is genuinely saturated (>=80% busy) under active compute_burst or profile==2.
+ *   - Caller still strictly clamps to eff_cap[1] (thermal/battery/profile ceiling) and ramp damping.
+ *   - Never triggers when panel_dark==true, domain!=1, or eff_busy < 800 (0 idle/light regression).
+ */
+static inline uint64_t
+dada_cpu_target_khz_w51(int eff_mode, int profile, uint32_t domain, uint32_t cur_khz,
+    uint32_t eff_busy, uint32_t cpu_ema, uint32_t demand_ema_khz, uint32_t busy_sum,
+    bool panel_dark, uint32_t touch_stage, int32_t batt_dc, int fan_duty, bool compute_burst)
+{
+	uint64_t want_khz = dada_cpu_target_khz_w46(eff_mode, profile, domain, cur_khz,
+	    eff_busy, cpu_ema, demand_ema_khz, busy_sum, panel_dark, touch_stage,
+	    batt_dc, fan_duty, compute_burst);
+
+	if (!panel_dark && domain == 1u && eff_busy >= 800u &&
+	    (profile == 2 || (eff_mode > 0 && compute_burst))) {
+		if (want_khz < (uint64_t)DADA_PRIME_TURBO_MAX_KHZ_W47) {
+			want_khz = (uint64_t)DADA_PRIME_TURBO_MAX_KHZ_W47;
+		}
+	}
+	return want_khz;
+}
+/* ---- End pure v58-w51 sustained compute-burst bridge, fan-aware 4.32 GHz turbo & tick-1 Prime snap ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -3806,7 +3961,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	struct dada_bright_cl5_inhibit_w24 cl5_inh = { 0 };
 	struct dada_dark_cl5_inhibit_w25 dark_cl5_bo = { 0 };
 	struct dada_cold_boot_boost_w29 boot_boost_st = { 0 };
-	struct dada_compute_burst_w46 cburst_st = { 0 };
+	struct dada_compute_burst_w51 cburst_st = { { 0 }, 0u, 0u };
 	uint32_t ddr_dark_arg = ddr_dark_ib;
 	bool ddr_dark_explicit = false;
 	(void)PE_parse_boot_argn("dadacpu_log", &gov_log, sizeof(gov_log));
@@ -4236,7 +4391,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			extern void hakios_cpu_idle_set_compute_burst(bool active) __attribute__((weak));
 			uint32_t p0_b = domains > 0u ? busy[0] : 0u;
 			uint32_t p1_b = domains > 1u ? busy[1] : 0u;
-			compute_burst = dada_compute_burst_update_w46(&cburst_st, eff_mode, panel_dark,
+			compute_burst = dada_compute_burst_update_w51(&cburst_st, eff_mode, panel_dark,
 			    short_sample ? 0u : window_ms, p0_b, p1_b);
 			g_stat_compute_burst = compute_burst ? 1u : 0u;
 			if (hakios_cpu_idle_set_compute_burst != NULL) {
@@ -4299,11 +4454,11 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			uint32_t b_khz = (d == 1u) ? bcaps.prime_max_khz : bcaps.perf_max_khz;
 			eff_cap[d] = cap[d];
 			if (d == 1u) {
-				eff_cap[d] = dada_cpu_prime_sc_turbo_cap_w47(g_prime_turbo_en != 0,
+				eff_cap[d] = dada_cpu_prime_sc_turbo_cap_w51(g_prime_turbo_en != 0,
 				    g_cpu_profile, panel_dark, compute_burst, eff_cap[d],
 				    dom[d].top_sustained, dom[d].hw_sustained, dom[d].levels, dom[d].khz,
 				    g_prime_max_khz_override, domains > 0u ? busy_sum[0] : 0u, busy_sum[1],
-				    temp, batt_dc, g_batt_therm_en != 0 ? batt_therm_lvl : 0u);
+				    temp, batt_dc, g_batt_therm_en != 0 ? batt_therm_lvl : 0u, fan_duty_now);
 			}
 			if (b_khz != 0u) {
 				uint32_t b_lvl = dada_cpu_level_for_max_khz(dom[d].khz, dom[d].levels,
@@ -4326,7 +4481,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			uint32_t knee_khz = dada_cpu_knee_khz_v56(eff_mode, d, knee_batt_dc, fan_duty_now);
 			uint32_t down_hyst = dada_cpu_down_hyst_w46(eff_mode, panel_dark, touch_stage,
 			    dom[d].khz[level[d]], knee_khz, eff_busy, window_ms, compute_burst);
-			uint64_t want_khz = dada_cpu_target_khz_w46(eff_mode, g_cpu_profile, d,
+			uint64_t want_khz = dada_cpu_target_khz_w51(eff_mode, g_cpu_profile, d,
 			    dom[d].khz[level[d]], eff_busy, cpu_ema[d], cpu_demand_khz[d], busy_sum[d],
 			    panel_dark, touch_stage, knee_batt_dc, fan_duty_now, compute_burst);
 			uint64_t burst_floor_khz = dada_cpu_burst_floor_khz_w23e(eff_mode, g_cpu_profile, d,

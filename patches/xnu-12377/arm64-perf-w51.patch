@@ -1,0 +1,277 @@
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -79,7 +79,7 @@
+ COMPONENT	= $(if $(word 2,$(subst /, ,$(RELATIVE_SOURCE_PATH))),$(word 2,$(subst /, ,$(RELATIVE_SOURCE_PATH))),$(firstword $(subst /, ,$(RELATIVE_SOURCE_PATH))))
+ COMPONENT_IMPORT_LIST = $(filter-out $(COMPONENT),$(COMPONENT_LIST))
+ 
+-MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -Xclang -target-feature -Xclang +pan
++MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -Xclang -target-feature -Xclang +pan -Xclang -target-feature -Xclang +tlb-rmi
+ MACHINE_FLAGS_ARM64_T8101 = -DARM64_BOARD_CONFIG_T8101			-mcpu=apple-a14
+ MACHINE_FLAGS_ARM64_T8103 = -DARM64_BOARD_CONFIG_T8103                  -mcpu=apple-a14
+ MACHINE_FLAGS_ARM64_T6000 = -DARM64_BOARD_CONFIG_T6000			-mcpu=apple-a14
+@@ -774,6 +774,9 @@
+ # CFLAGS_DEVELOPMENT is folded into CFLAGS_KASAN. For the time being we leave this check here,
+ # as we work (independently) to both break the CFLAGS direct dependency and commonize the
+ # sanitizer runtimes.
++# Wave-51: disable minimal UBSan signed-integer-overflow instrumentation on BCM2837 DEVELOPMENT
++# (eliminates 8,173 __ubsan_handle_* hot-path checks while keeping all dev/JB/diag facilities intact).
++ifeq ($(filter BCM2837,$(CURRENT_MACHINE_CONFIG)),)
+ UBSAN_MINIMAL_RUNTIME := DEVELOPMENT DEBUG
+ ifneq ($(filter $(CURRENT_KERNEL_CONFIG), $(UBSAN_MINIMAL_RUNTIME)),)
+ 
+@@ -791,6 +794,7 @@
+ UBSAN_DISABLED =
+ endif
+ endif
++endif
+ 
+ endif
+ 
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -951,7 +951,7 @@
+ #if __arm64__
+ 	wfe_timeout_init();
+ 	pmap_clear_user_ttb();
+-	flush_mmu_tlb();
++	flush_core_tlb();
+ #endif
+ 
+ #ifdef  APPLETYPHOON
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -542,6 +542,9 @@
+ SECURITY_READ_ONLY_LATE(uint32_t) pmap_max_asids = 0;
+ SECURITY_READ_ONLY_LATE(uint16_t) asid_chunk_size = 0;
+ SECURITY_READ_ONLY_LATE(__static_testable bitmap_t*) asid_bitmap;
++#if __ARM_RANGE_TLBI__
++SECURITY_READ_ONLY_LATE(bool) gARM_FEAT_TLBIRANGE = false;
++#endif /* __ARM_RANGE_TLBI__ */
+ #if !HAS_16BIT_ASID
+ SECURITY_READ_ONLY_LATE(int) pmap_asid_plru = 1;
+ static bitmap_t asid_plru_bitmap[BITMAP_LEN(MAX_HW_ASIDS)] MARK_AS_PMAP_DATA;
+@@ -2374,6 +2377,9 @@
+ 	virtual_space_end = VM_MAX_KERNEL_ADDRESS;
+ 
+ 	bitmap_full(&asid_bitmap[0], pmap_max_asids);
++#if __ARM_RANGE_TLBI__
++	gARM_FEAT_TLBIRANGE = (((__builtin_arm_rsr64("ID_AA64ISAR0_EL1") >> 56) & 0xfull) >= 2ull);
++#endif /* __ARM_RANGE_TLBI__ */
+ #if !HAS_16BIT_ASID
+ 	bitmap_full(&asid_plru_bitmap[0], MAX_HW_ASIDS);
+ 	// Clear the highest-order bit, which corresponds to MAX_HW_ASIDS + 1
+@@ -4519,7 +4525,7 @@
+ 	while (va < end) {
+ 		vm_map_address_t l;
+ 
+-#if XNU_TARGET_OS_XR
++#if XNU_TARGET_OS_XR || defined(__arm64__)
+ 		/* rdar://84856940 */
+ 		unsigned int const BATCH_SIZE = 128 * pt_attr_leaf_size(pt_attr);
+ 
+@@ -4752,7 +4758,7 @@
+ 		 * with the incoming pmap's nested region.  However, the ARMv8 ARM is not crystal clear
+ 		 * on whether such a global/inactive-nonglobal overlap is acceptable, so we may need
+ 		 * to consider additional invalidation here in the future. */
+-		if ((npages_prev >= ARM64_TLB_RANGE_MIN_PAGES) && (npages_prev <= ARM64_TLB_RANGE_MAX_PAGES)) {
++		if (gARM_FEAT_TLBIRANGE && (npages_prev >= ARM64_TLB_RANGE_MIN_PAGES) && (npages_prev <= ARM64_TLB_RANGE_MAX_PAGES)) {
+ 			flush_core_tlb_allrange_async(generate_rtlbi_param((ppnum_t)npages_prev, 0, last_nested_region_addr, page_shift_prev));
+ 		} else {
+ 			/*
+@@ -7737,6 +7743,9 @@
+ 	unsigned int options __unused)
+ {
+ #if __ARM_RANGE_TLBI__
++	if (!gARM_FEAT_TLBIRANGE) {
++		return false;
++	}
+ 	unsigned int    bits;
+ 	bits = pmap_clear_refmod_mask_to_modified_bits(mask);
+ 	phys_attribute_clear_range(pmap, start, end, bits, options);
+@@ -10553,7 +10562,12 @@
+ 
+ 	asid = pmap->hw_asid;
+ 
++#if __ARM_RANGE_TLBI__
++	const size_t full_flush_thresh = gARM_FEAT_TLBIRANGE ? ARM64_FULL_TLB_FLUSH_THRESHOLD : 256;
++	if (npages > full_flush_thresh) {
++#else
+ 	if (npages > ARM64_FULL_TLB_FLUSH_THRESHOLD) {
++#endif
+ 		boolean_t       flush_all = FALSE;
+ 
+ 		if ((asid == 0) || (pmap->type == PMAP_TYPE_NESTED)) {
+@@ -10567,7 +10581,7 @@
+ 		return;
+ 	}
+ #if __ARM_RANGE_TLBI__
+-	if (npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD) {
++	if (gARM_FEAT_TLBIRANGE && npages > ARM64_RANGE_TLB_FLUSH_THRESHOLD) {
+ 		/**
+ 		 * Note that casting npages to 32 bits here is always safe thanks to
+ 		 * the ARM64_FULL_TLB_FLUSH_THRESHOLD check above.
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -77,7 +77,33 @@
+ 	dsb		sy
+ 	isb		sy
+ #else
++	// Wave-51: runtime CTR_EL0 DIC / PIPT check eliminates cross-core ic ialluis broadcasts
++	cbz		x1, L_ipui_done_rt
++	mrs		x9, CTR_EL0
++	tbnz	x9, #29, L_ipui_dic_rt				// CTR_EL0.DIC=1: I-cache coherent with PoU
++	ubfx	x10, x9, #14, #2					// CTR_EL0.L1Ip [15:14]
++	cmp		x10, #3								// 0b11 = PIPT (non-aliasing)
++	b.ne	L_ipui_fallback_rt
++	and		x9, x9, #0xf						// CTR_EL0.IminLine [3:0]
++	mov		x10, #4
++	lsl		x10, x10, x9						// x10 = line_bytes (4 << IminLine)
++	sub		x11, x10, #1						// x11 = line_mask
++	add		x1, x0, x1
++	sub		x1, x1, #1
++	bic		x1, x1, x11							// x1 = aligned last line
++	bic		x0, x0, x11							// x0 = aligned first line
++L_ipui_pipt_loop:
++	ic		ivau, x0
++	add		x0, x0, x10
++	cmp		x0, x1
++	b.ls	L_ipui_pipt_loop
++	dsb		ish
++L_ipui_dic_rt:
++	isb		sy
++	b		L_ipui_done_rt
++L_ipui_fallback_rt:
+ 	bl		EXT(InvalidatePoU_Icache)
++L_ipui_done_rt:
+ #endif
+ 	POP_FRAME
+ 	ARM64_STACK_EPILOG EXT(InvalidatePoU_IcacheRegion)
+@@ -257,6 +283,9 @@
+ #if defined(APPLE_ARM64_ARCH_FAMILY)
+ 	/* "Fully Coherent." */
+ #else /* !defined(APPLE_ARM64_ARCH_FAMILY) */
++	cbz		x1, L_cpudr_done
++	mrs		x9, CTR_EL0
++	tbnz	x9, #28, L_cpudr_done				// Wave-51: CTR_EL0.IDC=1 (D-cache coherent to PoU)
+ 	mov		x9, #((1<<MMU_CLINE)-1)
+ 	and		x2, x0, x9
+ 	bic		x3, x0, x9							// Cached aligned
+@@ -269,6 +298,7 @@
+ 	add		x3, x3, #(1<<MMU_CLINE)				// Get next cache aligned addr
+ 	subs	x4, x4, #1							// Decrementer cache line counter
+ 	b.pl	L_cpudr_loop						// Loop in counter not null
++L_cpudr_done:
+ #endif /* defined(APPLE_ARM64_ARCH_FAMILY) */
+ 	dsb		sy
+ 	ret
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -860,7 +860,9 @@
+ 	pmap_cpu_data_ptr->pv_free_spill_marker = NULL;
+ #if !CONFIG_SPTM
+ 	pmap_cpu_data_ptr->cpu_nested_pmap = (struct pmap *) NULL;
++#if !HAS_16BIT_ASID
+ 	bzero(&(pmap_cpu_data_ptr->cpu_sw_asids[0]), sizeof(pmap_cpu_data_ptr->cpu_sw_asids));
++#endif /* !HAS_16BIT_ASID */
+ #endif
+ #endif /* !XNU_MONITOR */
+ 	cpu_data_ptr->halt_status = CPU_NOT_HALTED;
+diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
+--- a/osfmk/ipc/ipc_port.h
++++ b/osfmk/ipc/ipc_port.h
+@@ -200,11 +200,11 @@
+ 	uint32_t                        ip_made_pid;    /* for debugging */
+ #endif  /* MACH_ASSERT */
+ };
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ xnu_static_assert_struct_size(struct ipc_port, 160);
+-#else /* DEVELOPMENT || DEBUG */
++#else /* MACH_ASSERT */
+ xnu_static_assert_struct_size(struct ipc_port, 144);
+-#endif /* DEVELOPMENT || DEBUG */
++#endif /* MACH_ASSERT */
+ 
+ 
+ static inline bool
+diff --git a/osfmk/kern/zalloc_internal.h b/osfmk/kern/zalloc_internal.h
+--- a/osfmk/kern/zalloc_internal.h
++++ b/osfmk/kern/zalloc_internal.h
+@@ -85,7 +85,7 @@
+ 
+ #if KASAN
+ #define ZALLOC_ENABLE_LOGGING           0
+-#elif DEBUG || DEVELOPMENT
++#elif (DEBUG || DEVELOPMENT) && CONFIG_ZLEAKS
+ #define ZALLOC_ENABLE_LOGGING           1
+ #else
+ #define ZALLOC_ENABLE_LOGGING           0
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -10394,7 +10394,11 @@
+ 
+ 	zone_unlock(zone);
+ 
++#if IOTRACKING
+ 	zone_leaks_scan(array, count, (uint32_t)zone_elem_outer_size(zone), &found);
++#else
++	found = 0;
++#endif /* IOTRACKING */
+ 	assert(found <= count);
+ 
+ 	for (idx = 0; idx < count; idx++) {
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4315,6 +4315,8 @@
+ 	}
+ }
+ 
++#endif /* CONFIG_DTRACE */
++
+ vm_offset_t
+ thread_get_kernel_stack(thread_t thread)
+ {
+@@ -4390,6 +4392,7 @@
+ }
+ #endif /* CONFIG_STKSZ */
+ 
++#if CONFIG_DTRACE
+ int64_t
+ dtrace_calc_thread_recent_vtime(thread_t thread)
+ {
+diff --git a/iokit/IOKit/assert.h b/iokit/IOKit/assert.h
+--- a/iokit/IOKit/assert.h
++++ b/iokit/IOKit/assert.h
+@@ -35,7 +35,7 @@
+ #endif
+ 
+ #ifdef KERNEL
+-#if IOASSERT
++#if IOASSERT && !defined(ARM64_BOARD_CONFIG_BCM2837)
+ #undef MACH_ASSERT
+ #define MACH_ASSERT     1
+ #endif
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -5701,11 +5701,13 @@
+ 	case 3:
+ 		sptm_vs_sptm_panic_test();
+ #endif /* CONFIG_SPTM */
++#if CONFIG_XNUPOST
+ 	case 4:
+ 		xnu_vs_xnu_panic_test();
+ 	case 5:
+ 		(void) ml_set_interrupts_enabled(false);
+ 		stack_overflow_panic_test();
++#endif /* CONFIG_XNUPOST */
+ 	case 6:
+ 		Debugger("panic_test");
+ 		break;

@@ -165,6 +165,7 @@ HOST_SUITES=(
   scripts/kernel/test_sysopt_w48_host.py
   scripts/kernel/test_sysopt_w49_host.py
   scripts/kernel/test_sysopt_w50_host.py
+  scripts/kernel/test_sysopt_w51_host.py
 )
 
 copy_missing_tree() {
@@ -380,6 +381,7 @@ TRACKED_PATCHES=(
   psci-idle-cpu-sysopt.patch
   sysopt-wave3-sched-vm.patch
   arm64-ssbs-ccidx-w50.patch
+  arm64-perf-w51.patch
 )
 
 PATCH_FP="$(
@@ -437,7 +439,8 @@ if [ "$NEED_BASE" -eq 1 ]; then
     vfs-hide-jb-apps.patch \
     vm-apple-protect-decrypt-err.patch \
     sched-w46-upmigrate.patch \
-    arm64-ssbs-ccidx-w50.patch; do
+    arm64-ssbs-ccidx-w50.patch \
+    arm64-perf-w51.patch; do
     echo "  Applying $pf (--fuzz=0)"
     patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/$pf"
   done
@@ -1410,6 +1413,7 @@ groups = {
         "_ufshc_set_write_window",
         "_redwood_adsp_stop",
         "_hakios_dada_camera_init",
+        "_gARM_FEAT_TLBIRANGE",
     ],
 }
 

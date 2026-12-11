@@ -31,6 +31,16 @@
 #define HAS_ARM_FEAT_SSBS2           1
 #define __ARM_V8_CRYPTO_EXTENSIONS__ 1
 
+/*
+ * Wave-51: SM8750 Oryon (ARMv8.7+/v9) supports 16-bit hardware ASIDs (65,535
+ * ASIDs vs 255, eliminating 8-bit ASID PLRU rollover TLB flushes across iOS
+ * daemons/apps) and ARMv8.4 FEAT_TLBIRANGE (collapsing 16 KiB / multi-MB
+ * 4K-PTE TLB flushes into a single tlbi rvale1is; runtime-guarded in pmap.c
+ * on ID_AA64ISAR0_EL1.TLB >= 2 for older ARMv8.0-8.3 fallback safety).
+ */
+#define HAS_16BIT_ASID               1
+#define __ARM_RANGE_TLBI__           1
+
 #define __ARM_ARCH__              8
 #define __ARM_VMSA__              8
 #define __ARM_VFP__               4
