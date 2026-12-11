@@ -1,0 +1,87 @@
+--- a/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -1491,7 +1491,12 @@
+                                               uint64_t usage,
+                                               uint64_t packedSwizzleValue) {
+  if(!writeSwizzleEnabled) return false;
+- if((usage & (kM36UsageShaderWrite | kM36UsageRenderTarget)) == 0ull) return false;
++ // M40-2: MTLTextureUsageUnknown (0) implies ShaderRead|ShaderWrite|RenderTarget|PixelFormatView
++ // (matching metal2vulkan-runtime usage_taken()). AppleMetalGLRenderer passes usage=0 alongside
++ // writeSwizzleEnabled=YES and RRR1/RRRG swizzle for CVOpenGLESTextureCache NV12 planes.
++ const bool mayWrite = (usage == 0ull) ||
++                       ((usage & (kM36UsageShaderWrite | kM36UsageRenderTarget)) != 0ull);
++ if(!mayWrite) return false;
+  return (packedSwizzleValue & 0xffffffffull) != kM36SwizzleChannelsDefault;
+ }
+ 
+@@ -2318,7 +2323,10 @@
+  if(length<=sizeof zero)[invocation setReturnValue:zero];
+ }
+ 
+-@interface NBObject : NSObject
++@interface NBObject : NSObject {
++@public
++ std::atomic<uint32_t> _inFlightUses;
++}
+ @property(atomic,copy) NSString *label;
+ // A command buffer names the object from now on (YES) until it completed or went (NO): a buffer or a texture is not discarded
+ // meanwhile (nmb_buffer_hold). YES where the object is discarded as the hold begins. Nothing for any other object.
+@@ -2431,7 +2439,9 @@
+ - (uint64_t)protectionOptions {return 0;} \
+ - (id<MTLHeap>)heap {return _parentHeap;} \
+ - (int)setOwnerWithIdentity:(unsigned)identity {(void)identity;return 46; /* KERN_NOT_SUPPORTED */} \
+-- (void)waitUntilComplete {waitForResource(self);}
++- (void)waitUntilComplete {waitForResource(self);} \
++- (BOOL)isComplete {return _inFlightUses.load(std::memory_order_acquire)==0;} \
++- (BOOL)isPurgeable {return _purgeCounted!=0;}
+ @interface NBBuffer : NBObject
+ @property(nonatomic) NmbBuffer *handle;
+ @property(nonatomic) MTLResourceOptions options;
+@@ -4202,6 +4212,7 @@
+  // Scheduling, completion and surface retirement must not acquire that monitor.
+  std::mutex _callbackLock;
+  std::mutex _surfaceUseLock;
++ std::mutex _inFlightLock;
+  std::atomic<bool> _schedulingDelivered;
+  std::atomic<uint64_t> _kernelStartNs;
+  std::atomic<uint64_t> _kernelEndNs;
+@@ -7232,6 +7243,7 @@
+ 
+ @implementation NBCommandBuffer {
+  std::vector<IOSurfaceRef> _countedSurfaces;
++ std::vector<NBObject *> _inFlightTracked;
+  std::vector<std::pair<const void *,uint64_t>> _hostTouchRanges;
+  m47_sync::OwnMemo _ownMemo;
+  CpuProfFront _cpuProf;
+@@ -7287,6 +7299,21 @@
+  const NSUInteger before=_resourceOwners.count;
+  [_resourceOwners addObject:resource];
+  if(_resourceOwners.count!=before) {
++  {
++   std::lock_guard<std::mutex> lock(_inFlightLock);
++   auto trackInFlight=[&](NBObject *obj) {
++    if(!obj)return;
++    obj->_inFlightUses.fetch_add(1,std::memory_order_acq_rel);
++    _inFlightTracked.push_back(obj);
++   };
++   if([resource isKindOfClass:[NBObject class]])trackInFlight((NBObject *)resource);
++   if([resource isKindOfClass:[NBTexture class]]) {
++    NBTexture *t=(NBTexture *)resource;
++    if(t.buffer && [t.buffer isKindOfClass:[NBObject class]])trackInFlight((NBObject *)t.buffer);
++    for(id<MTLTexture> p=t.parent; p && [p isKindOfClass:[NBTexture class]]; p=((NBTexture *)p).parent)
++     trackInFlight((NBObject *)p);
++   }
++  }
+   if(gCountsSurfaceUse && surfaceUseCmdbufEnabled() && [resource isKindOfClass:[NBTexture class]]) {
+    IOSurfaceRef s=((NBTexture *)resource).surface;
+    if(s) {
+@@ -7318,6 +7345,9 @@
+  _hostTouchRanges.clear();
+  for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
+  [_resourceOwners removeAllObjects];
++ std::vector<NBObject *> releaseInFlight;
++ {std::lock_guard<std::mutex> lock(_inFlightLock);releaseInFlight.swap(_inFlightTracked);}
++ for(NBObject *obj : releaseInFlight)obj->_inFlightUses.fetch_sub(1,std::memory_order_acq_rel);
+  std::vector<IOSurfaceRef> releaseSurfaces;
+  {std::lock_guard<std::mutex> lock(_surfaceUseLock);releaseSurfaces.swap(_countedSurfaces);}
+  for(IOSurfaceRef s : releaseSurfaces){IOSurfaceDecrementUseCount(s);CFRelease(s);}

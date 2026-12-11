@@ -1,0 +1,221 @@
+--- a/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -1487,6 +1487,135 @@
+ // swizzle (e.g. Depth32Float fmt 252, GL_RED/RG/RGB). Stripping base descriptor swizzle ONLY
+ // when writeSwizzleEnabled is true prevents metal2vulkan Refusal::TextureSwizzleWithWrites
+ // while preserving strict public Metal validation when writeSwizzleEnabled == NO.
++// M42-1: Pure host-testable lowering for AppleMetalGLRenderer private MTLPrimitiveType values:
++//   5 = GL_LINE_LOOP  -> MTLPrimitiveTypeLineStrip (2)
++//   6 = GL_TRIANGLE_FAN -> MTLPrimitiveTypeTriangle (3)
++static constexpr uint64_t kM42PrimitiveLineLoop = 5ull;
++static constexpr uint64_t kM42PrimitiveTriangleFan = 6ull;
++static constexpr uint32_t kM42StaticFanMaxVerts = 4096u;
++static constexpr uint32_t kM42MaxExpandedVerts = 1048576u;
++
++static inline bool m42IsPrivateGlPrimitive(uint64_t prim) {
++ return prim == kM42PrimitiveLineLoop || prim == kM42PrimitiveTriangleFan;
++}
++
++static inline void m42FillStaticFanU16(uint16_t *dst, uint32_t maxVerts) {
++ if (!dst || maxVerts < 3u) return;
++ size_t at = 0u;
++ for (uint32_t i = 1u; i + 1u < maxVerts; ++i) {
++  dst[at++] = 0u;
++  dst[at++] = (uint16_t)i;
++  dst[at++] = (uint16_t)(i + 1u);
++ }
++}
++
++static inline bool m42BuildUnindexedFanU32(uint32_t vertexCount, uint32_t vertexOffset,
++                                           std::vector<uint32_t> &out) {
++ out.clear();
++ if (vertexCount < 3u || vertexCount > kM42MaxExpandedVerts) return false;
++ const size_t tris = (size_t)(vertexCount - 2u);
++ out.reserve(tris * 3u);
++ for (uint32_t i = 1u; i + 1u < vertexCount; ++i) {
++  out.push_back(vertexOffset);
++  out.push_back(vertexOffset + i);
++  out.push_back(vertexOffset + i + 1u);
++ }
++ return !out.empty();
++}
++
++static inline bool m42BuildUnindexedLineLoopU32(uint32_t vertexCount, uint32_t vertexOffset,
++                                                std::vector<uint32_t> &out) {
++ out.clear();
++ if (vertexCount < 2u || vertexCount > kM42MaxExpandedVerts) return false;
++ out.reserve((size_t)vertexCount + 1u);
++ for (uint32_t i = 0u; i < vertexCount; ++i) out.push_back(vertexOffset + i);
++ out.push_back(vertexOffset);
++ return !out.empty();
++}
++
++// Expands an indexed GL_LINE_LOOP (5) or GL_TRIANGLE_FAN (6) index buffer into uint32_t indices
++// for MTLPrimitiveTypeLineStrip (2) or MTLPrimitiveTypeTriangle (3), honoring ES 3.0 primitive
++// restart (0xFFFF for U16, 0xFFFFFFFF for U32). Returns false on OOB/invalid input; returns true
++// with empty `out` when degenerate (<2 / <3 vertices per run).
++static inline bool m42ExpandIndexedGlPrimitive(uint64_t prim, bool isU32,
++                                               const void *bufBase, size_t bufLen,
++                                               size_t byteOffset, uint32_t indexCount,
++                                               std::vector<uint32_t> &out,
++                                               uint64_t *outMtlPrim) {
++ out.clear();
++ if (!outMtlPrim || !m42IsPrivateGlPrimitive(prim)) return false;
++ *outMtlPrim = (prim == kM42PrimitiveTriangleFan) ? 3ull /* Triangle */ : 2ull /* LineStrip */;
++ if (indexCount == 0u) return true;
++ if (indexCount > kM42MaxExpandedVerts) return false;
++ const size_t elemBytes = isU32 ? 4u : 2u;
++ if (!bufBase || byteOffset > bufLen || (size_t)indexCount > (bufLen - byteOffset) / elemBytes)
++  return false;
++ const uint8_t *p = static_cast<const uint8_t *>(bufBase) + byteOffset;
++ const uint32_t restart = isU32 ? 0xffffffffu : 0xffffu;
++ auto readIdx = [&](uint32_t k) -> uint32_t {
++  if (isU32) {
++   uint32_t v = 0u;
++   memcpy(&v, p + (size_t)k * 4u, 4u);
++   return v;
++  }
++  uint16_t v = 0u;
++  memcpy(&v, p + (size_t)k * 2u, 2u);
++  return (uint32_t)v;
++ };
++ if (prim == kM42PrimitiveTriangleFan) {
++  out.reserve(indexCount >= 3u ? (size_t)(indexCount - 2u) * 3u : 0u);
++  bool havePivot = false;
++  uint32_t pivot = 0u;
++  bool havePrev = false;
++  uint32_t prev = 0u;
++  for (uint32_t k = 0u; k < indexCount; ++k) {
++   const uint32_t idx = readIdx(k);
++   if (idx == restart) { havePivot = false; havePrev = false; continue; }
++   if (!havePivot) { pivot = idx; havePivot = true; }
++   else if (!havePrev) { prev = idx; havePrev = true; }
++   else {
++    out.push_back(pivot);
++    out.push_back(prev);
++    out.push_back(idx);
++    prev = idx;
++   }
++  }
++ } else {
++  out.reserve((size_t)indexCount + 4u);
++  bool inRun = false;
++  uint32_t runFirst = 0u;
++  uint32_t runLen = 0u;
++  bool emittedAny = false;
++  auto flushRun = [&]() {
++   if (inRun && runLen >= 2u) {
++    out.push_back(runFirst);
++    emittedAny = true;
++   } else if (inRun && runLen == 1u) {
++    out.pop_back();
++    if (emittedAny && !out.empty() && out.back() == 0xffffffffu) out.pop_back();
++   }
++   inRun = false;
++   runLen = 0u;
++  };
++  for (uint32_t k = 0u; k < indexCount; ++k) {
++   const uint32_t idx = readIdx(k);
++   if (idx == restart) { flushRun(); continue; }
++   if (!inRun) {
++    if (emittedAny) out.push_back(0xffffffffu);
++    runFirst = idx;
++    inRun = true;
++    runLen = 1u;
++    out.push_back(idx);
++   } else {
++    out.push_back(idx);
++    runLen++;
++   }
++  }
++  flushRun();
++ }
++ return true;
++}
++
+ static inline bool m36ShouldStripWriteSwizzle(bool writeSwizzleEnabled,
+                                               uint64_t usage,
+                                               uint64_t packedSwizzleValue) {
+@@ -5135,6 +5264,18 @@
+  if(e->_visibilityState){delete e->_visibilityState;e->_visibilityState=nullptr;}
+  if(e->_m36LateResolves){delete e->_m36LateResolves;e->_m36LateResolves=nullptr;}
+ }
++static id<MTLBuffer> m42StaticFanIndexBuffer(void) {
++ static id<MTLBuffer> buf = nil;
++ static dispatch_once_t once;
++ dispatch_once(&once, ^{
++  if (!gDeviceObject) return;
++  const size_t count = (size_t)(kM42StaticFanMaxVerts - 2u) * 3u;
++  std::vector<uint16_t> idx(count);
++  m42FillStaticFanU16(idx.data(), kM42StaticFanMaxVerts);
++  buf = [gDeviceObject newBufferWithBytes:idx.data() length:count * sizeof(uint16_t) options:MTLResourceStorageModeShared];
++ });
++ return buf;
++}
+ @implementation NBEncoder
+ - (void)dealloc {nbEncoderCleanup(self);}
+ // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
+@@ -6117,6 +6258,39 @@
+  return skip.pass && self.commandBuffer.dumpPasses==skip.pass && index>=skip.first && index<=skip.last;
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
++ if (m42IsPrivateGlPrimitive((uint64_t)t)) {
++  if ((uint64_t)t == kM42PrimitiveTriangleFan) {
++   if (n < 3) return;
++   if (n <= kM42StaticFanMaxVerts && s <= (NSUInteger)INT32_MAX) {
++    id<MTLBuffer> fanBuf = m42StaticFanIndexBuffer();
++    if (fanBuf) {
++     [self drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(n - 2) * 3 indexType:MTLIndexTypeUInt16
++                     indexBuffer:fanBuf indexBufferOffset:0 instanceCount:i baseVertex:(NSInteger)s baseInstance:b];
++     return;
++    }
++   }
++   std::vector<uint32_t> idx;
++   const uint32_t baseOff = (s <= (NSUInteger)INT32_MAX) ? 0u : (uint32_t)s;
++   const NSInteger baseVert = (s <= (NSUInteger)INT32_MAX) ? (NSInteger)s : 0;
++   if (!m42BuildUnindexedFanU32((uint32_t)n, baseOff, idx) || !gDeviceObject) return;
++   id<MTLBuffer> tmp = [gDeviceObject newBufferWithBytes:idx.data() length:idx.size() * sizeof(uint32_t) options:MTLResourceStorageModeShared];
++   if (!tmp) { [self.commandBuffer refuse:@"drawPrimitives: failed to allocate triangle-fan index buffer"]; return; }
++   [self drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:idx.size() indexType:MTLIndexTypeUInt32
++                   indexBuffer:tmp indexBufferOffset:0 instanceCount:i baseVertex:baseVert baseInstance:b];
++   return;
++  } else {
++   if (n < 2) return;
++   std::vector<uint32_t> idx;
++   const uint32_t baseOff = (s <= (NSUInteger)INT32_MAX) ? 0u : (uint32_t)s;
++   const NSInteger baseVert = (s <= (NSUInteger)INT32_MAX) ? (NSInteger)s : 0;
++   if (!m42BuildUnindexedLineLoopU32((uint32_t)n, baseOff, idx) || !gDeviceObject) return;
++   id<MTLBuffer> tmp = [gDeviceObject newBufferWithBytes:idx.data() length:idx.size() * sizeof(uint32_t) options:MTLResourceStorageModeShared];
++   if (!tmp) { [self.commandBuffer refuse:@"drawPrimitives: failed to allocate line-loop index buffer"]; return; }
++   [self drawIndexedPrimitives:MTLPrimitiveTypeLineStrip indexCount:idx.size() indexType:MTLIndexTypeUInt32
++                   indexBuffer:tmp indexBufferOffset:0 instanceCount:i baseVertex:baseVert baseInstance:b];
++   return;
++  }
++ }
+  MetalTimeScope mtlScope;
+  if([self skipDraw])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
+@@ -6136,6 +6310,23 @@
+ }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi {
++ if (m42IsPrivateGlPrimitive((uint64_t)t)) {
++  if (![(id)b isKindOfClass:[NBBuffer class]]) { [self.commandBuffer refuse:@"foreign index buffer"]; return; }
++  std::vector<uint32_t> expanded;
++  uint64_t mtlPrim = (uint64_t)MTLPrimitiveTypeTriangle;
++  if (!m42ExpandIndexedGlPrimitive((uint64_t)t, k == MTLIndexTypeUInt32, b.contents, (size_t)b.length,
++                                   (size_t)o, (uint32_t)n, expanded, &mtlPrim)) {
++   [self.commandBuffer refuse:@"drawIndexedPrimitives: invalid private GL primitive index buffer"];
++   return;
++  }
++  if (expanded.empty()) return;
++  if (!gDeviceObject) return;
++  id<MTLBuffer> tmp = [gDeviceObject newBufferWithBytes:expanded.data() length:expanded.size() * sizeof(uint32_t) options:MTLResourceStorageModeShared];
++  if (!tmp) { [self.commandBuffer refuse:@"drawIndexedPrimitives: failed to allocate expanded GL index buffer"]; return; }
++  [self drawIndexedPrimitives:(MTLPrimitiveType)mtlPrim indexCount:expanded.size() indexType:MTLIndexTypeUInt32
++                  indexBuffer:tmp indexBufferOffset:0 instanceCount:i baseVertex:v baseInstance:bi];
++  return;
++ }
+  MetalTimeScope mtlScope;
+  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
+  [self.commandBuffer own:b];

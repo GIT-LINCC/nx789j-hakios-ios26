@@ -10,15 +10,20 @@ Source code, kernel/UEFI/GPU/baseband/camera patches, and cross-platform flashin
 
 ---
 
-## 1. Current Release: `v58-wave53`
+## 1. Status & Main Branch Progress (`main`: `v59-wave61` / Latest Release: `v58-wave53`)
 
-Latest formal release: **[`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)** (`2026-12-11`). Main updates since `v58-wave40`:
+The `main` branch is now at **`v59-wave61`** (`2026-12-12`; latest published pre-built Release assets remain **[`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)**). Recent highlights:
 
-- **In-Kernel Per-Page FairPlay Decryption (Wave 42–43)**: Added XNU `apple_protect_pager` driver (`/dev/hakios_fp`) so App Store apps keep unmodified `cryptid=1` ciphertext and original Apple signatures on disk without `ldid` re-signing, decrypting transparently in RAM on page-in. Combined with `/var/jb` VFS isolation and `TeamID` attribution, stock App Store apps (such as WeChat, including login and SMS verification app switching) work normally.
-- **Native OpenGL ES 3.0 & Unified TrustZone SCM Lock (Wave 41 & 48)**: `RedwoodMetal_gpu37` wires `AppleMetalGLRenderer` for OpenGL ES 3.0 (`gles3_smoke` 12/12 passing, fixing WeChat post-login crash) and adds compute shader deduplication. All 9 kernel drivers now serialize EL3 calls through `hakios_scm_call_ex()`, fixing intermittent cold-boot loss of battery, cellular, camera, or Bluetooth under load.
-- **CPU Scheduling, Thermal Isolation & Performance (Wave 46–52)**: Enabled `FEAT_SSBS2`, ARMv8 Crypto, 64-bit `FEAT_CCIDX`, 16-bit ASID, and Range TLBI; added WALT burst up-migration, per-domain SM8750 thermal throttling, and smooth 4.32→4.20→4.09 GHz turbo glide. Live Geekbench 5 (`profile=2`, active fan, 7 online cores) reaches **2071 Single-Core / 7375 Multi-Core**, while dark standby stays low-clocked.
-- **Wi-Fi 7 (`WCN7860`) Stability & Instant 5G Failover (Wave 53)**: Defaults to PCIe L1+L1.1 on NX789J (avoiding polled `ath12k` firmware crashes under L1.2) and defers wake probes 60 ms until DDR/ACV restores on screen-on. If firmware RDDM occurs, `en0` carrier drops immediately so iOS fails over to 5G cellular instead of hanging on a dead default route, and crash details are kept in `hw.nx789j_wifi_rddm_info`.
-- **Filesystem & Front Camera Fixes (Wave 44–45)**: Added atomic journaled `VFS_RENAME_SWAP` to HFS+; added low-light auto-FPS/ISO6400 exposure and orientation fixes for the Front UDC (`OV16A1Q`).
+- **Adreno 830 GPU Compute & Wallpaper VSync (Wave 54–57, `Turnip gpu26` + `RedwoodMetal_gpu39`)**: Enabled hardware IO-coherency, Turnip BDA preamble hoisting, A830 32-wave occupancy, and direct `ldg.a/stg.a` addressing, plus `RedwoodMetal` sub-word gate and 64-lane TEW optimizations. Live Geekbench 5 Metal Compute climbed from `11127` to **`~14915`** (stock Android reference runs archived under `docs/bench/android_gb5_20261211/`), and lock-screen live wallpaper VSync stuttering is fixed.
+- **OpenGL ES Video Playback & Stability (Wave 58–61, `RedwoodMetal_gpu42` + Default-On `audiomxd` Stub)**:
+  - `RedwoodMetal_gpu40..42` adds `IOGPUMetalResource` `-isComplete`/`-isPurgeable`, writable swizzle handling, `metal2vulkan-air` support for GLIR `air.mad.*` vector FMAs and legacy `MTLB < 2.2` (omitted `MDSZ`), and frontend lowering of `AppleMetalGLRenderer` private `GL_TRIANGLE_FAN` (`6`) / `GL_LINE_LOOP` (`5`) primitives — fixing black video and hangs in OpenGL ES players such as Bilibili.
+  - `pack_t155_full_platform.py` now builds and injects `libredwood26_audiomxd.dylib` into `etc/inject.conf` by default, eliminating the `com.apple.coremedia.endpointmanager.xpc` retry storm (when `airplayd` is disabled), memory pressure sweeps, and `audiomxd` `SIGTRAP` crashes that froze/crashed video exit.
+- **Unified Trial Flasher**: Added [scripts/host/flash_trial.py](scripts/host/flash_trial.py), which auto-detects whether the phone is currently in iOS (`hotd`) or Android (`adb`), runs offline pre-flight checks, reboots cleanly to Slot B if needed, and flashes Slot A in single-trial (`retry=1`) mode.
+- **Prior Baseline (Wave 41–53, `v58-wave53`)**:
+  - In-kernel per-page FairPlay decryption (`/dev/hakios_fp` + `/var/jb` VFS isolation) preserving stock `cryptid=1` ciphertext and Apple signatures (WeChat login and SMS app-switching work normally);
+  - Native OpenGL ES 3.0 and unified EL3 TrustZone SCM lock (`hakios_scm_call_ex()`);
+  - CPU `FEAT_SSBS2`, ARMv8 Crypto, 64-bit `FEAT_CCIDX`, 16-bit ASID, Range TLBI, and per-domain thermal throttling (Geekbench 5 `profile=2` active fan: **2071 SC / 7375 MC**, 7 online cores);
+  - WCN7860 Wi-Fi 7 PCIe L1+L1.1 default with instant 5G failover on RDDM, atomic HFS+ `VFS_RENAME_SWAP`, and Front UDC (`OV16A1Q`) low-light/orientation fixes.
 
 ---
 
@@ -27,7 +32,7 @@ Latest formal release: **[`v58-wave53`](https://github.com/GIT-LINCC/nx789j-haki
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
 | Display & Touch | Working | 1216×2688 @ 120 Hz single-layer zero-copy DPU scanout, true 0-nit OLED sleep, GT9916 240 Hz touch |
-| GPU (Adreno 830) | Working | Up to 1100 MHz, `RedwoodMetal_gpu37` (Metal + OpenGL ES 3.0) + `Turnip gpu23` |
+| GPU (Adreno 830) | Working | Up to 1100 MHz, `RedwoodMetal_gpu42` (Metal + OpenGL ES 3.0, GB5 Metal `~14915`) + `Turnip gpu26` |
 | Hardware Video Codec | Working | System-wide Iris VPU v3.5 `libredwood-vt.dylib` (H.264/HEVC 4K and 10-bit P010/HLG) |
 | CPU & Cooling Fan | Working | 3 Oryon profiles (`hw.nx789j_cpu_profile`), Geekbench 5 2071 / 7375, PWM fan thermal control |
 | 5G/LTE Baseband & Calls | Working | 5G/LTE data, VoLTE calls, SMS, earpiece + `AMIC3` voice mic; `LUN 5` permanently read-only |
@@ -277,7 +282,7 @@ Use **Linux / WSL2 (Ubuntu 24.04, `≥ 16 GB` RAM, `≥ 60 GB` free disk)**:
 | `patches/xnu-12377/` & `usbcdc/` | XNU `12377.121.6` patches, drivers, and Dual-CDC USB stack |
 | `patches/gpu2/` | `AdrenoMetal`, `metal2vulkan`, and `Mesa Turnip` patches and plugin source |
 | `userland/` | `init`, `hotd`, `cam3ad`, `redwood_anisetted`, `redwood_fpdec`, `inject_store26`, `inject_fp26`, etc. |
-| `scripts/host/` | Cross-platform backup and flashing scripts (`backup_stock_slots.py`, `flash_hkfont01.py`, `flash_system_full_t119.py`, `run_stage1_trial.py`, `hot.py`) |
+| `scripts/host/` | Cross-platform backup and flashing scripts (`backup_stock_slots.py`, `flash_hkfont01.py`, `flash_system_full_t119.py`, `run_stage1_trial.py`, `flash_trial.py`, `hot.py`) |
 
 ---
 

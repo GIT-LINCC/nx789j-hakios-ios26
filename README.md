@@ -10,15 +10,20 @@
 
 ---
 
-## 一、当前版本：`v58-wave53`
+## 一、版本与主分支进展（`main`: `v59-wave61` / 最新 Release: `v58-wave53`）
 
-最新正式版为 **[`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)**（`2026-12-11`）。相比上一版 `v58-wave40`，主要更新如下：
+当前主分支（`main`）已推进至 **`v59-wave61`**（`2026-12-12`，最新已发布预编译 Release 镜像为 **[`v58-wave53`](https://github.com/GIT-LINCC/nx789j-hakios-ios26/releases/tag/v58-wave53)**）。近期主要更新如下：
 
-- **内核按页透明 FairPlay 解密（Wave 42–43）**：新增内核 `apple_protect_pager` 驱动（`/dev/hakios_fp`），App Store 应用安装后不再改写磁盘二进制或用 `ldid` 重签，完整保留原厂 `cryptid=1` 密文与 Apple 签名，由内核在内存按页解密运行；配合 `/var/jb` VFS 隔离与 `TeamID` 标识，实测原版微信登录、切短信验证再切回后台均可正常工作。
-- **OpenGL ES 3.0 与统一 TrustZone SCM 锁（Wave 41 & 48）**：`RedwoodMetal_gpu37` 接入系统 `AppleMetalGLRenderer` 支持 OpenGL ES 3.0（修复微信登录后闪退，`gles3_smoke` 12/12 通过）并增加计算着色器去重；内核 9 个驱动统一经 `hakios_scm_call_ex()` 互斥串行调用 EL3，解决高负载冷启偶发丢电池、蜂窝、相机或蓝牙的问题。
-- **CPU 调度、温控与性能（Wave 46–52）**：启用 `FEAT_SSBS2`、ARMv8 Crypto、64-bit `FEAT_CCIDX`、16-bit ASID 与 Range TLBI，拆分 SM8750 分域温控并改为 4.32→4.20→4.09 GHz 平滑睿频；`profile=2` 开启主动风扇实测 Geekbench 5 达到 **单核 2071 / 多核 7375**（当前 7 核在线），暗屏待机维持低频省电。
-- **Wi-Fi 7 (`WCN7860`) 稳定性与断网秒切 5G（Wave 53）**：默认采用 PCIe L1+L1.1（规避轮询 `ath12k` 在 L1.2 下触发固件崩溃），暗屏唤醒延迟 60 ms 等待 DDR/ACV 恢复后再发 WMI 探测；一旦发生固件 RDDM 异常会立即断开 `en0` 载波切至 5G 蜂窝，不再出现“连着 Wi-Fi 但 App 全断网”的僵尸路由，并通过 `hw.nx789j_wifi_rddm_info` 保存崩溃现场。
-- **文件系统与前摄补齐（Wave 44–45）**：HFS+ 实现原子 `VFS_RENAME_SWAP`；前置屏下摄像头（OV16A1Q）补齐暗光自动降帧提亮与方向修正。
+- **Adreno 830 GPU 算力与壁纸 VSync 优化（Wave 54–57，`Turnip gpu26` + `RedwoodMetal_gpu39`）**：启用硬件 IO 一致性（IO-Coherency），Turnip 补齐 BDA preamble 提升、A830 32-wave 占用率与 `ldg.a/stg.a` 直寻址，`RedwoodMetal` 优化 sub-word gate 与 64-lane TEW；实测 Geekbench 5 Metal Compute 从 `11127` 提升至 **`~14915`**（`docs/bench/android_gb5_20261211/` 留存同机原厂安卓对照基线），并修复锁屏动态壁纸 VSync 掉帧。
+- **OpenGL ES 视频渲染与 B 站播放/退出稳定性修复（Wave 58–61，`RedwoodMetal_gpu42` + `audiomxd` 默认注入）**：
+  - `RedwoodMetal_gpu40..42` 补齐 `IOGPUMetalResource` `-isComplete` / `-isPurgeable`、writable swizzle 放行、`metal2vulkan-air` 对 GLIR `air.mad.*` 向量乘加与旧版 `MTLB < 2.2`（省略 `MDSZ`）的兼容，以及 `AppleMetalGLRenderer` 私有图元 `GL_TRIANGLE_FAN`（`6`）/ `GL_LINE_LOOP`（`5`）前端降阶，解决 B 站等 OpenGL ES 播放器视频黑屏与卡顿；
+  - `pack_t155_full_platform.py` 将 `libredwood26_audiomxd.dylib` 改为默认从源码编译并写入 `etc/inject.conf`，消除 `airplayd` 禁用时 `com.apple.coremedia.endpointmanager.xpc` 死循环导致的内存压爆与 `audiomxd` `SIGTRAP` 崩溃（解决视频播放约 1 分钟后退出卡死与闪退）。
+- **一键单次试跑刷机脚本**：新增 [scripts/host/flash_trial.py](scripts/host/flash_trial.py)，自动识别手机当前处于 iOS（`hotd`）或 Android（`adb`），一键完成离线预检、安全切回 Slot B 与 Slot A 单次试跑（`retry=1`）刷入。
+- **前期基线（Wave 41–53，`v58-wave53`）**：
+  - 内核按页透明 FairPlay 解密（`/dev/hakios_fp` + `/var/jb` VFS 隔离），原版 App Store 应用（含微信登录与短信切后台验证）保留原厂密文与签名正常运行；
+  - `RedwoodMetal` 原生 OpenGL ES 3.0 与统一 EL3 TrustZone SCM 锁；
+  - CPU 启用 `FEAT_SSBS2` / ARMv8 Crypto / 64-bit `FEAT_CCIDX` / 16-bit ASID / Range TLBI 与分域温控，主动风扇 `profile=2` 实测 Geekbench 5 **单核 2071 / 多核 7375**（7 核在线）；
+  - WCN7860 Wi-Fi 7 默认 PCIe L1+L1.1 与固件 RDDM 异常秒切 5G；HFS+ 原子 `VFS_RENAME_SWAP` 与前摄（OV16A1Q）暗光/方向修正。
 
 ---
 
@@ -27,7 +32,7 @@
 | 模块 | 状态 | 说明 |
 | :--- | :---: | :--- |
 | 显示与触控 | 正常 | 1216×2688 @ 120 Hz 单层零拷贝直扫，支持真 0-nit 息屏，GT9916 240 Hz 触控 |
-| GPU（Adreno 830） | 正常 | 最高 1100 MHz，`RedwoodMetal_gpu37`（Metal + OpenGL ES 3.0）+ `Turnip gpu23` |
+| GPU（Adreno 830） | 正常 | 最高 1100 MHz，`RedwoodMetal_gpu42`（Metal + OpenGL ES 3.0，GB5 Metal `~14915`）+ `Turnip gpu26` |
 | 硬件视频编解码 | 正常 | Iris VPU v3.5 系统级 `libredwood-vt.dylib`，支持 H.264/HEVC 4K 及 10-bit P010/HLG |
 | CPU 与温控风扇 | 正常 | Oryon 3 档策略（`hw.nx789j_cpu_profile`），Geekbench 5 实测 2071 / 7375，支持主动风扇温控 |
 | 5G/LTE 基带与通话 | 正常 | 5G/LTE 数据、VoLTE 通话、短信、独立听筒与 `AMIC3` 主麦，`LUN 5` 永久只读 |
@@ -284,7 +289,7 @@ python scripts/host/run_stage1_trial.py --trial-dir ./release/v58-wave53 --backu
 | `patches/xnu-12377/` & `usbcdc/` | XNU `12377.121.6` 补丁、新增驱动与 Dual-CDC USB 栈 |
 | `patches/gpu2/` | `AdrenoMetal`、`metal2vulkan`、`Mesa Turnip` 补丁与插件源码 |
 | `userland/` | `init`、`hotd`、`cam3ad`、`redwood_anisetted`、`redwood_fpdec`、`inject_store26`、`inject_fp26` 等用户态组件 |
-| `scripts/host/` | 跨平台备份与刷机脚本（`backup_stock_slots.py`、`flash_hkfont01.py`、`flash_system_full_t119.py`、`run_stage1_trial.py`、`hot.py`） |
+| `scripts/host/` | 跨平台备份与刷机脚本（`backup_stock_slots.py`、`flash_hkfont01.py`、`flash_system_full_t119.py`、`run_stage1_trial.py`、`flash_trial.py`、`hot.py`） |
 
 ---
 

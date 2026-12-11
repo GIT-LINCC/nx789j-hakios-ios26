@@ -69,6 +69,9 @@ EXPECTED_METAL_GPU35_SHA = "b36c926ba594c745df430d9ed663fa343aab19ef844582f394af
 EXPECTED_METAL_GPU36_SHA = "11ce7ee079d0d55cd102c81a592f568788f29fd6b4d079db26fa385f8c71d637"
 EXPECTED_METAL_GPU37_SHA = "21391a7ac95b4d0257ad6324f90a6ec1fd1522e4ecaec27baacdcd6e9bdad7a9"
 EXPECTED_METAL_GPU39_SHA = "88daee9547dce77787f367d55a4419f522bcf11a8df6a09d9ae064ddeb2cfd62"
+EXPECTED_METAL_GPU40_SHA = "2b134ed2994ca2627e0fdf3e80c23483690a4ee7739b9446821c06f87e8c5f1f"
+EXPECTED_METAL_GPU41_SHA = "3cf19bd25bbea8a7d97539613dd3830e06f417c69c6468150b10049cf6e13465"
+EXPECTED_METAL_GPU42_SHA = "88ca423a7b476bf68530df4b362716d0f74e52d16f4ea768a1a35fb553df9b19"
 EXPECTED_NFCD_BRIDGE_V17_SHA = "417534fe04060a3ab6d406c657dbde96ff70c7cb63eddb048a5a7a31e95e093c"
 EXPECTED_NFCD_BRIDGE_V18_SHA = "5511e2363784843882ff855814b35d29fc66f7f982b39ed98c56354cc9172da7"
 EXPECTED_AUDIOMXD_DYLIB_SHA = "2d87f458174a13c8dd68d861325ba9a48590e1f5a594ea1a268f925fe396732d"
@@ -1409,6 +1412,22 @@ strings "$BIN_OUT/libredwood26_ne.dylib" | grep -q "ne_vpn_compat"
 NE_ZLIB="$(python3 -c 'import sys, zlib; data = open(sys.argv[1], "rb").read(); z = len(zlib.compress(data, 9)); assert z <= 12288, f"ne_dylib zlib={{z}} > 12288"; print(z)' "$BIN_OUT/libredwood26_ne.dylib")"
 echo "  [10g2/19] libredwood26_ne.dylib (arm64e PAC00 opt-in nehelper compat) OK ($(stat -c%s "$BIN_OUT/libredwood26_ne.dylib") B, zlib=${{NE_ZLIB}} B <= 12288)"
 
+# 2.10g3 arm64e libredwood26_audiomxd.dylib (v18/wave61: default-on anonymous XPC stub eliminating 5,421/s endpointmanager.xpc storm & audiomxd SIGTRAP)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Os -fblocks -dynamiclib -Wall -Wextra -Werror \
+  -install_name /redwood/lib/libredwood26_audiomxd.dylib \
+  -framework CoreFoundation \
+  "$USR/inject_audiomxd26.c" -o "$BIN_OUT/libredwood26_audiomxd.dylib"
+"$CODESIGN" -f -s - "$BIN_OUT/libredwood26_audiomxd.dylib"
+"$CODESIGN" -v "$BIN_OUT/libredwood26_audiomxd.dylib"
+file "$BIN_OUT/libredwood26_audiomxd.dylib" | grep -q "arm64e (caps: PAC00)"
+"$OTOOL_BIN" -L "$BIN_OUT/libredwood26_audiomxd.dylib" | grep -q "/redwood/lib/libredwood26_audiomxd.dylib"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_audiomxd.dylib" | grep -q "PrivateFrameworks"
+"$OTOOL_BIN" -l "$BIN_OUT/libredwood26_audiomxd.dylib" | grep -q "__interpose"
+! strings "$BIN_OUT/libredwood26_audiomxd.dylib" | grep -qi "annibale"
+AMX_ZLIB="$(python3 -c 'import sys, zlib; data = open(sys.argv[1], "rb").read(); z = len(zlib.compress(data, 9)); assert z <= 16384, f"audiomxd_dylib zlib={{z}} > 16384"; print(z)' "$BIN_OUT/libredwood26_audiomxd.dylib")"
+echo "  [10g3/20] libredwood26_audiomxd.dylib (arm64e PAC00 endpointmanager.xpc stub) OK ($(stat -c%s "$BIN_OUT/libredwood26_audiomxd.dylib") B, zlib=${{AMX_ZLIB}} B <= 16384)"
+
 # 2.10h arm64e redwood_anisetted (v47: clean-room MIT apple-auth + MbedTLS loopback 127.0.0.1:6969 Anisette daemon)
 ANI_DEPS="${{ANI_DEPS:-$SYSOPT/deps}}"
 if [ ! -s "$ANI_DEPS/arm64e/libapple_auth_adi_arm64e.a" ] || [ ! -s "$ANI_DEPS/arm64e/libmbedcrypto_arm64e.a" ]; then
@@ -2002,7 +2021,7 @@ total_ld = len(list(ld_dir.glob("*.plist")))
 print(f"  passd sanitized minimal on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{len(allowed)}}/{{len(orig_ms)}} MachServices, 0 collisions, RunAtLoad=False, KeepAlive=False, EnablePressuredExit=True)")
 PYPASSD
 
-# 3a-1c. Optional v18 P0 audiomxd anonymous XPC stub dylib (eliminates 5,421/s endpointmanager.xpc storm)
+# 3a-1c. Default-on P0 audiomxd anonymous XPC stub dylib (eliminates 5,421/s endpointmanager.xpc storm & audiomxd SIGTRAP)
 if [ -n "{audiomxd_remote_str}" ]; then
   test -s "{audiomxd_remote_str}"
   if [ -n "{audiomxd_sha_str}" ]; then
@@ -2012,11 +2031,14 @@ if [ -n "{audiomxd_remote_str}" ]; then
   "$CODESIGN" -v "{audiomxd_remote_str}"
   ! "$OTOOL_BIN" -L "{audiomxd_remote_str}" | grep -q "PrivateFrameworks"
   install -m 0755 "{audiomxd_remote_str}" "$STAGE/lib/libredwood26_audiomxd.dylib"
-  echo "  [AUDIOMXD-P0] staged libredwood26_audiomxd.dylib ($(stat -c%s "$STAGE/lib/libredwood26_audiomxd.dylib") B, sha256={audiomxd_sha_str[:16]}...)"
+  echo "  [AUDIOMXD-P0] staged override libredwood26_audiomxd.dylib ($(stat -c%s "$STAGE/lib/libredwood26_audiomxd.dylib") B, sha256={audiomxd_sha_str[:16]}...)"
+else
+  install -m 0755 "$BIN_OUT/libredwood26_audiomxd.dylib" "$STAGE/lib/libredwood26_audiomxd.dylib"
+  echo "  [AUDIOMXD-P0] staged source-built libredwood26_audiomxd.dylib ($(stat -c%s "$STAGE/lib/libredwood26_audiomxd.dylib") B, sha256=$(sha256sum "$STAGE/lib/libredwood26_audiomxd.dylib" | awk '{{print $1}}' | cut -c1-16)...)"
 fi
 
 # 3a-2. Idempotently wire FileProvider + RunningBoard + Baseband + audiomxd dylibs in etc/inject.conf and usermanagerd --init in etc/rc
-python3 - "$STAGE/etc/inject.conf" "$STAGE/etc/rc" "{audiomxd_remote_str}" <<'PYFP'
+python3 - "$STAGE/etc/inject.conf" "$STAGE/etc/rc" <<'PYFP'
 import sys
 from pathlib import Path
 
@@ -2052,11 +2074,10 @@ if fp_entry not in ic_txt:
         ic_txt = ic_txt + " ; " + fp_entry
 if bb_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + bb_entry
-if sys.argv[3]:
-    if amx_entry not in ic_txt:
-        ic_txt = ic_txt + " ; " + amx_entry
-    assert amx_entry in ic_txt
-    assert ic_txt.count("/redwood/lib/libredwood26_audiomxd.dylib") == 1
+if amx_entry not in ic_txt:
+    ic_txt = ic_txt + " ; " + amx_entry
+assert amx_entry in ic_txt
+assert ic_txt.count("/redwood/lib/libredwood26_audiomxd.dylib") == 1
 old_store_entry_v1 = (
     "/redwood/lib/libredwood26_store.dylib Weather WeatherWidget weatherd "
     "AppStore appstored amsaccountsd amsengagementd storekitd itunesstored jetpackassetd accountsd appleaccountd akd mobileactivationd Maps"
@@ -2344,9 +2365,9 @@ test -s "$STAGE/LaunchDaemons/com.redwood.mtpd.plist"
 "$CODESIGN" -v "$STAGE/bin/hotd"
 grep -qaF "libEmbeddedSystemAUs.dylib" "$STAGE/bin/hotd"
 grep -qaF "VoiceProcessor.framework/VoiceProcessor" "$STAGE/bin/hotd"
-if [ -n "{audiomxd_remote_str}" ]; then
+"$CODESIGN" -v "$STAGE/lib/libredwood26_audiomxd.dylib"
+if [ -n "{audiomxd_sha_str}" ]; then
   test "$(sha256sum "$STAGE/lib/libredwood26_audiomxd.dylib" | awk '{{print $1}}')" = "{audiomxd_sha_str}"
-  "$CODESIGN" -v "$STAGE/lib/libredwood26_audiomxd.dylib"
 fi
 test -s "$STAGE/lib/CMCaptureResources/V53/AVCaptureSession.plist"
 test -s "$STAGE/bin/spectra_test"
@@ -2724,18 +2745,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--metal-remote-path",
-        default="/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu39",
-        help="Read-only remote path on xiaoxin to RedwoodMetal binary (default: gpu39)",
+        default="/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu42",
+        help="Read-only remote path on xiaoxin to RedwoodMetal binary (default: gpu42)",
     )
     ap.add_argument(
         "--metal-sha",
-        default=EXPECTED_METAL_GPU39_SHA,
+        default=EXPECTED_METAL_GPU42_SHA,
         help="Expected SHA-256 of RedwoodMetal binary",
     )
     ap.add_argument(
         "--gpu-tier",
-        default="gpu39-tu26",
-        help="GPU tier label recorded in manifest (default: gpu39-tu26)",
+        default="gpu42-tu26",
+        help="GPU tier label recorded in manifest (default: gpu42-tu26)",
     )
     ap.add_argument(
         "--nfcd-bridge-remote-path",

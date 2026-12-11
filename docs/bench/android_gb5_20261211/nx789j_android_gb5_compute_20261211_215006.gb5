@@ -1,0 +1,2423 @@
+{
+  "date": "2026-12-11 13:49:22 +0000",
+  "document_type": 1,
+  "document_version": 5,
+  "branch": "corktown-master-build",
+  "browser": {
+    "url": "https://browser.geekbench.com/v5/compute/6972371"
+  },
+  "build": 503987,
+  "checksum": "4aaf0f0cf8be0f2710f48936103d600a8d8ce722",
+  "commit": "753d06cb27",
+  "options": {
+    "iterations": 20,
+    "cpu_workers": 0,
+    "memory_workers": 0,
+    "workload_gap": 1000
+  },
+  "platform": {
+    "os": "Android",
+    "architecture": "aarch64",
+    "bits": 64
+  },
+  "processor_frequency": {
+    "frequencies": [
+      4298,
+      4289,
+      4297,
+      4296,
+      4293,
+      4295,
+      4293,
+      4292,
+      4303,
+      4298,
+      4293,
+      4296,
+      4298,
+      4298,
+      4297,
+      4302,
+      4295,
+      4300,
+      4303,
+      4298,
+      4293,
+      4297,
+      4299,
+      4297,
+      4301,
+      4295,
+      4237,
+      4298,
+      4301,
+      4302,
+      4305,
+      4301,
+      4295,
+      4299,
+      4293,
+      4300,
+      4300,
+      4299,
+      4298,
+      4302,
+      4299,
+      4306,
+      4300
+    ]
+  },
+  "runtime": 42.593698995000004,
+  "system_uuid": "",
+  "clock": 12.330402026000002,
+  "uuid": "b35656de4fd646edb00c4116ed178426",
+  "version": "Geekbench 5.5.1",
+  "metrics": [
+    {
+      "id": 1,
+      "name": "Platform",
+      "value": "Android AArch64",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 2,
+      "name": "Compiler",
+      "value": "Clang 9.0.8 (https://android.googlesource.com/toolchain/llvm-project 207d7abc1a2abf3ef8d4301736d6a7ebc224a290)",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 3,
+      "name": "Operating System",
+      "value": "Android 15",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 4,
+      "name": "Model ID",
+      "value": "nubia NX789J",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 5,
+      "name": "Model",
+      "value": "nubia NX789J",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 6,
+      "name": "Motherboard",
+      "value": "sun",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 7,
+      "name": "Processor ID",
+      "value": "ARM implementer 81 architecture 8 variant 3 part 1 revision 4",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 8,
+      "name": "Processor Brand",
+      "value": "Qualcomm ARMv8",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 9,
+      "name": "Processor",
+      "value": "Qualcomm ARMv8",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 12,
+      "name": "Threads",
+      "value": "8",
+      "ivalue": 8,
+      "fvalue": 8.0
+    },
+    {
+      "id": 13,
+      "name": "Cores",
+      "value": "8",
+      "ivalue": 8,
+      "fvalue": 8.0
+    },
+    {
+      "id": 14,
+      "name": "Processors",
+      "value": "1",
+      "ivalue": 1,
+      "fvalue": 1.0
+    },
+    {
+      "id": 15,
+      "name": "Processor Frequency",
+      "value": "3.53 GHz",
+      "ivalue": 3532800000,
+      "fvalue": 3532800000.0
+    },
+    {
+      "id": 27,
+      "name": "Bus Frequency",
+      "value": "0.00 Hz",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 29,
+      "name": "Size",
+      "value": "14.8 GB",
+      "ivalue": 15888441344,
+      "fvalue": 15888441344.0
+    },
+    {
+      "id": 30,
+      "name": "Type",
+      "value": "",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 34,
+      "name": "GPU 1",
+      "value": "Adreno (TM) 830",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 40,
+      "name": "Power Mode",
+      "value": "0x0",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 41,
+      "name": "Build",
+      "value": "RedMagicOS10.0.10MR1_NX789J_EEA",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 42,
+      "name": "Build Tags",
+      "value": "release-keys",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 43,
+      "name": "Secure",
+      "value": "0",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 44,
+      "name": "Governor",
+      "value": "walt",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 45,
+      "name": "Cluster Count",
+      "value": "2",
+      "ivalue": 2,
+      "fvalue": 2.0
+    },
+    {
+      "id": 46,
+      "name": "Cluster 1 Description",
+      "value": "6 Cores @ 3.53 GHz",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 47,
+      "name": "Cluster 1 Cores",
+      "value": "6",
+      "ivalue": 6,
+      "fvalue": 6.0
+    },
+    {
+      "id": 48,
+      "name": "Cluster 1 Minimum Frequency",
+      "value": "384 MHz",
+      "ivalue": 384000000,
+      "fvalue": 384000000.0
+    },
+    {
+      "id": 49,
+      "name": "Cluster 1 Maximum Frequency",
+      "value": "3.53 GHz",
+      "ivalue": 3532800000,
+      "fvalue": 3532800000.0
+    },
+    {
+      "id": 51,
+      "name": "Cluster 2 Description",
+      "value": "2 Cores @ 4.32 GHz",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 52,
+      "name": "Cluster 2 Cores",
+      "value": "2",
+      "ivalue": 2,
+      "fvalue": 2.0
+    },
+    {
+      "id": 53,
+      "name": "Cluster 2 Minimum Frequency",
+      "value": "1.02 GHz",
+      "ivalue": 1017600000,
+      "fvalue": 1017600000.0
+    },
+    {
+      "id": 54,
+      "name": "Cluster 2 Maximum Frequency",
+      "value": "4.32 GHz",
+      "ivalue": 4320000000,
+      "fvalue": 4320000000.0
+    },
+    {
+      "id": 74,
+      "name": "OS Release ID",
+      "value": "",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 88,
+      "name": "Compiler Name",
+      "value": "Clang",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 89,
+      "name": "CPU Frequency (MHz)",
+      "value": "3532 MHz",
+      "ivalue": 3532,
+      "fvalue": 3532.0
+    },
+    {
+      "id": 90,
+      "name": "Kernel",
+      "value": "Linux 6.6.30-android15-8-g54dcbfbef792-ab12368803-4k aarch64",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 93,
+      "name": "Cluster 1 Threads",
+      "value": "0",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 94,
+      "name": "Cluster 1 Performance Level",
+      "value": "0x1",
+      "ivalue": 1,
+      "fvalue": 1.0
+    },
+    {
+      "id": 99,
+      "name": "Cluster 2 Threads",
+      "value": "0",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 100,
+      "name": "Cluster 2 Performance Level",
+      "value": "0x2",
+      "ivalue": 2,
+      "fvalue": 2.0
+    },
+    {
+      "id": 5000,
+      "name": "Vulkan Device Name",
+      "value": "Adreno (TM) 830",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 5002,
+      "name": "Vulkan API Version",
+      "value": "1.1.121",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 5018,
+      "name": "Vulkan Driver Version String",
+      "value": "512.800.21",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 5003,
+      "name": "Vulkan Device Version",
+      "value": "2150760469",
+      "ivalue": 2150760469,
+      "fvalue": 2150760448.0
+    },
+    {
+      "id": 5004,
+      "name": "Vulkan Device Maximum Compute Work Group X Dimension",
+      "value": "65535",
+      "ivalue": 65535,
+      "fvalue": 65535.0
+    },
+    {
+      "id": 5005,
+      "name": "Vulkan Device Maximum Compute Work Group Y Dimension",
+      "value": "65535",
+      "ivalue": 65535,
+      "fvalue": 65535.0
+    },
+    {
+      "id": 5006,
+      "name": "Vulkan Device Maximum Compute Work Group Z Dimension",
+      "value": "65535",
+      "ivalue": 65535,
+      "fvalue": 65535.0
+    },
+    {
+      "id": 5007,
+      "name": "Vulkan Device Maximum Compute Work Group Size X Dimension",
+      "value": "1024",
+      "ivalue": 1024,
+      "fvalue": 1024.0
+    },
+    {
+      "id": 5008,
+      "name": "Vulkan Device Maximum Compute Work Group Size Y Dimension",
+      "value": "1024",
+      "ivalue": 1024,
+      "fvalue": 1024.0
+    },
+    {
+      "id": 5009,
+      "name": "Vulkan Device Maximum Compute Work Group Size Z Dimension",
+      "value": "1024",
+      "ivalue": 1024,
+      "fvalue": 1024.0
+    },
+    {
+      "id": 5010,
+      "name": "Vulkan Device Maximum Image Dimension 1D",
+      "value": "16384",
+      "ivalue": 16384,
+      "fvalue": 16384.0
+    },
+    {
+      "id": 5011,
+      "name": "Vulkan Device Maximum Image Dimension 2D",
+      "value": "16384",
+      "ivalue": 16384,
+      "fvalue": 16384.0
+    },
+    {
+      "id": 5012,
+      "name": "Vulkan Device Maximum Image Dimension 3D",
+      "value": "2048",
+      "ivalue": 2048,
+      "fvalue": 2048.0
+    },
+    {
+      "id": 5013,
+      "name": "Vulkan Device Maximum Uniform Buffer Range",
+      "value": "64.0 KB",
+      "ivalue": 65536,
+      "fvalue": 65536.0
+    },
+    {
+      "id": 5014,
+      "name": "Vulkan Device Maximum Storage Buffer Range",
+      "value": "2.00 GB",
+      "ivalue": 2147483647,
+      "fvalue": 2147483648.0
+    },
+    {
+      "id": 5015,
+      "name": "Vulkan Device Staging Buffer Required",
+      "value": "False",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 5016,
+      "name": "Vulkan Supported Image Formats (Destination Image)",
+      "value": "R8_UNORM R8_SNORM R8_UINT R8_SINT R8G8_UNORM R8G8_SNORM R8G8_UINT R8G8_SINT R8G8B8A8_UNORM R8G8B8A8_SNORM R8G8B8A8_UINT R8G8B8A8_SINT B8G8R8A8_UNORM B8G8R8A8_SNORM B8G8R8A8_UINT B8G8R8A8_SINT A8B8G8R8_UNORM_PACK32 A8B8G8R8_SNORM_PACK32 A8B8G8R8_UINT_PACK32 A8B8G8R8_SINT_PACK32 A2R10G10B10_UNORM_PACK32 A2R10G10B10_UINT_PACK32 A2B10G10R10_UNORM_PACK32 A2B10G10R10_UINT_PACK32 R16_UNORM R16_SNORM R16_UINT R16_SINT R16_SFLOAT R16G16_UNORM R16G16_SNORM R16G16_UINT R16G16_SINT R16G16_SFLOAT R16G16B16A16_UNORM R16G16B16A16_SNORM R16G16B16A16_UINT R16G16B16A16_SINT R16G16B16A16_SFLOAT R32_UINT R32_SINT R32_SFLOAT R32G32_UINT R32G32_SINT R32G32_SFLOAT R32G32B32A32_UINT R32G32B32A32_SINT R32G32B32A32_SFLOAT B10G11R11_UFLOAT_PACK32 D16_UNORM D32_SFLOAT S8_UINT",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 5017,
+      "name": "Vulkan Supported Image Formats (Source Image)",
+      "value": "R8_UNORM R8_SNORM R8_UINT R8_SINT R8G8_UNORM R8G8_SNORM R8G8_UINT R8G8_SINT R8G8B8A8_UNORM R8G8B8A8_SNORM R8G8B8A8_UINT R8G8B8A8_SINT B8G8R8A8_UNORM B8G8R8A8_SNORM B8G8R8A8_UINT B8G8R8A8_SINT A8B8G8R8_UNORM_PACK32 A8B8G8R8_SNORM_PACK32 A8B8G8R8_UINT_PACK32 A8B8G8R8_SINT_PACK32 A2R10G10B10_UNORM_PACK32 A2R10G10B10_UINT_PACK32 A2B10G10R10_UNORM_PACK32 A2B10G10R10_UINT_PACK32 R16_UNORM R16_SNORM R16_UINT R16_SINT R16_SFLOAT R16G16_UNORM R16G16_SNORM R16G16_UINT R16G16_SINT R16G16_SFLOAT R16G16B16A16_UNORM R16G16B16A16_SNORM R16G16B16A16_UINT R16G16B16A16_SINT R16G16B16A16_SFLOAT R32_UINT R32_SINT R32_SFLOAT R32G32_UINT R32G32_SINT R32G32_SFLOAT R32G32B32A32_UINT R32G32B32A32_SINT R32G32B32A32_SFLOAT B10G11R11_UFLOAT_PACK32 D16_UNORM D32_SFLOAT S8_UINT",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 84,
+      "name": "",
+      "value": "",
+      "ivalue": 42593,
+      "fvalue": 0.0
+    },
+    {
+      "id": 85,
+      "name": "",
+      "value": "",
+      "ivalue": 43000,
+      "fvalue": 0.0
+    },
+    {
+      "id": 86,
+      "name": "",
+      "value": "",
+      "ivalue": 0,
+      "fvalue": 0.0
+    },
+    {
+      "id": 1000,
+      "name": "Compute Device",
+      "value": "Adreno (TM) 830",
+      "ivalue": 0,
+      "fvalue": 0.0
+    }
+  ],
+  "multicore_rate": 0.0,
+  "multicore_score": 0,
+  "score": 22262,
+  "valid": 1,
+  "sections": [
+    {
+      "name": "Vulkan",
+      "id": 9,
+      "score": 22262,
+      "graph_width": 20,
+      "valid": 1,
+      "workloads": [
+        {
+          "name": "Sobel",
+          "id": 220,
+          "units": 9,
+          "threads": 1,
+          "score": 23422,
+          "graph_width": 21,
+          "factory_clock": 13.855818068000001,
+          "factory_runtime": 0.20686546800000002,
+          "workload_clock": 14.062693432000001,
+          "runtime": 0.0038858195789473692,
+          "runtime_max": 0.0055164580000000001,
+          "runtime_mean": 0.0038858195789473692,
+          "runtime_median": 0.0036765630000000003,
+          "runtime_min": 0.0036264060000000004,
+          "runtime_stddev": 0.00057082993752569653,
+          "runtime_warmup": 0.0039485940000000006,
+          "runtimes": [
+            0.0055164580000000001,
+            0.0036941670000000004,
+            0.0036765630000000003,
+            0.0036751560000000002,
+            0.0054609380000000003,
+            0.0037177080000000001,
+            0.003698125,
+            0.0037775,
+            0.0039914060000000003,
+            0.0037148430000000002,
+            0.0037490630000000004,
+            0.0036695310000000002,
+            0.0036447910000000001,
+            0.0036320830000000004,
+            0.0036264060000000004,
+            0.0036586460000000002,
+            0.0036414060000000002,
+            0.0036348440000000004,
+            0.0036509380000000003
+          ],
+          "valid": 1,
+          "workload_rate": 6060489305.1620932,
+          "work": 23549968,
+          "rate_string": "6.06 Gpixels/sec",
+          "kernels": [
+            {
+              "name": "grayscale",
+              "size": [
+                512,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "sobel",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            }
+          ],
+          "temperatures": []
+        },
+        {
+          "name": "Canny",
+          "id": 221,
+          "units": 9,
+          "threads": 1,
+          "score": 13750,
+          "graph_width": 12,
+          "factory_clock": 15.611762442000002,
+          "factory_runtime": 0.26530640599999999,
+          "workload_clock": 15.877082285,
+          "runtime": 0.027362505421052633,
+          "runtime_max": 0.027790052000000003,
+          "runtime_mean": 0.027362505421052633,
+          "runtime_median": 0.027323698,
+          "runtime_min": 0.027085572000000002,
+          "runtime_stddev": 0.00017210993991739233,
+          "runtime_warmup": 0.027561407000000003,
+          "runtimes": [
+            0.027526511,
+            0.027222968,
+            0.027298281000000001,
+            0.027234375000000002,
+            0.027790052000000003,
+            0.027465313000000002,
+            0.027336875,
+            0.027265469000000001,
+            0.027323698,
+            0.027461562000000002,
+            0.027538906000000002,
+            0.027635625,
+            0.027085572000000002,
+            0.027394115,
+            0.027359374000000002,
+            0.027174792000000003,
+            0.027248542000000001,
+            0.027261979000000002,
+            0.027263594000000002
+          ],
+          "valid": 1,
+          "workload_rate": 860665631.22106218,
+          "work": 23549968,
+          "rate_string": "860.7 Mpixels/sec",
+          "kernels": [
+            {
+              "name": "grayscale",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "blur",
+              "size": [
+                1024,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "gradient",
+              "size": [
+                64,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "non_maximum_suppression",
+              "size": [
+                256,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "hysteresis",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "edge_map_to_image",
+              "size": [
+                128,
+                2,
+                1
+              ]
+            }
+          ],
+          "temperatures": []
+        },
+        {
+          "name": "Stereo Matching",
+          "id": 222,
+          "units": 9,
+          "threads": 1,
+          "score": 37472,
+          "graph_width": 35,
+          "factory_clock": 22.377819366000001,
+          "factory_runtime": 0.072500312000000011,
+          "workload_clock": 22.450334314000003,
+          "runtime": 0.024658544421052635,
+          "runtime_max": 0.026593906,
+          "runtime_mean": 0.024658544421052635,
+          "runtime_median": 0.024543698000000003,
+          "runtime_min": 0.024520468,
+          "runtime_stddev": 0.00046937832125391779,
+          "runtime_warmup": 0.026884323000000002,
+          "runtimes": [
+            0.026593906,
+            0.024526927,
+            0.024564219000000002,
+            0.024542657000000002,
+            0.024555677000000001,
+            0.024597396000000001,
+            0.024544271000000003,
+            0.024535000000000001,
+            0.024609115000000001,
+            0.024585313000000001,
+            0.024521927000000002,
+            0.024581979,
+            0.024541718000000001,
+            0.024520468,
+            0.024553906,
+            0.024543698000000003,
+            0.024538073000000001,
+            0.024525469000000001,
+            0.024530625
+          ],
+          "valid": 1,
+          "workload_rate": 52995828856.966034,
+          "work": 1306800000,
+          "rate_string": "53.0 Gpixels/sec",
+          "kernels": [
+            {
+              "name": "stereo_compute_disparity",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "stereo_compute_disparity",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "stereo_compute_disparity",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "stereo_compute_disparity",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "stereo_compute_disparity",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "stereo_compute_disparity",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "stereo_compute_disparity",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "stereo_compute_disparity",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "stereo_compute_disparity",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "stereo_compute_color",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            }
+          ],
+          "temperatures": []
+        },
+        {
+          "name": "Histogram Equalization",
+          "id": 230,
+          "units": 9,
+          "threads": 1,
+          "score": 18011,
+          "graph_width": 16,
+          "factory_clock": 25.816086188,
+          "factory_runtime": 0.23315869800000003,
+          "workload_clock": 26.049256969000002,
+          "runtime": 0.0074116968947368425,
+          "runtime_max": 0.0089413019999999999,
+          "runtime_mean": 0.0074116968947368425,
+          "runtime_median": 0.0072454170000000005,
+          "runtime_min": 0.0071097400000000007,
+          "runtime_stddev": 0.00054180463211802058,
+          "runtime_warmup": 0.0074059380000000008,
+          "runtimes": [
+            0.0089121349999999998,
+            0.0072810940000000001,
+            0.0071515630000000005,
+            0.0072997400000000007,
+            0.0073300520000000001,
+            0.0072454170000000005,
+            0.0071097400000000007,
+            0.0089413019999999999,
+            0.0071376570000000004,
+            0.0071885940000000004,
+            0.0074310940000000001,
+            0.0071495310000000006,
+            0.0071836980000000005,
+            0.0071416660000000005,
+            0.0071302600000000002,
+            0.0073911460000000003,
+            0.0072700000000000004,
+            0.0073263540000000002,
+            0.0072011980000000007
+          ],
+          "valid": 1,
+          "workload_rate": 3177405705.3956413,
+          "work": 23549968,
+          "rate_string": "3.18 Gpixels/sec",
+          "kernels": [
+            {
+              "name": "grayscale",
+              "size": [
+                512,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "histogram",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "histogram_to_cdf",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "normalize_cdf",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "histogram_equalize",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "color_histogram_equalize",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            }
+          ],
+          "temperatures": []
+        },
+        {
+          "name": "Gaussian Blur",
+          "id": 303,
+          "units": 9,
+          "threads": 1,
+          "score": 30691,
+          "graph_width": 28,
+          "factory_clock": 27.957697854000003,
+          "factory_runtime": 0.24311500000000003,
+          "workload_clock": 28.200827072000003,
+          "runtime": 0.01395910910526316,
+          "runtime_max": 0.014085729000000002,
+          "runtime_mean": 0.01395910910526316,
+          "runtime_median": 0.013971875000000002,
+          "runtime_min": 0.013784063000000001,
+          "runtime_stddev": 8.64443058171591e-05,
+          "runtime_warmup": 0.013888437,
+          "runtimes": [
+            0.013864791000000001,
+            0.013818907,
+            0.013971875000000002,
+            0.014067969000000001,
+            0.014012968000000001,
+            0.014022552000000001,
+            0.013914532,
+            0.013784063000000001,
+            0.013896146000000002,
+            0.013984687000000001,
+            0.014029062,
+            0.014025417,
+            0.013936719,
+            0.014085729000000002,
+            0.01404151,
+            0.013968438000000001,
+            0.013912395000000001,
+            0.014027344000000001,
+            0.013857969000000001
+          ],
+          "valid": 1,
+          "workload_rate": 1687068123.2171679,
+          "work": 23549968,
+          "rate_string": "1.69 Gpixels/sec",
+          "kernels": [
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            }
+          ],
+          "temperatures": []
+        },
+        {
+          "name": "Depth of Field",
+          "id": 304,
+          "units": 9,
+          "threads": 1,
+          "score": 67461,
+          "graph_width": 63,
+          "factory_clock": 33.778524049000005,
+          "factory_runtime": 0.044221510000000006,
+          "workload_clock": 33.822758737000001,
+          "runtime": 0.0030165322631578949,
+          "runtime_max": 0.003073489,
+          "runtime_mean": 0.0030165322631578949,
+          "runtime_median": 0.003016875,
+          "runtime_min": 0.0029449480000000002,
+          "runtime_stddev": 2.2090725021656823e-05,
+          "runtime_warmup": 0.0030345320000000004,
+          "runtimes": [
+            0.0030050000000000003,
+            0.003016875,
+            0.0030202600000000003,
+            0.003019636,
+            0.0030149480000000004,
+            0.0030195830000000002,
+            0.0030194270000000003,
+            0.0030160930000000001,
+            0.0030132820000000004,
+            0.0030150000000000003,
+            0.003073489,
+            0.0030200000000000001,
+            0.0030153650000000003,
+            0.0030178120000000004,
+            0.0030194270000000003,
+            0.003015677,
+            0.0030307290000000002,
+            0.003016562,
+            0.0029449480000000002
+          ],
+          "valid": 1,
+          "workload_rate": 782121918.20887113,
+          "work": 2359296,
+          "rate_string": "782.1 Mpixels/sec",
+          "kernels": [
+            {
+              "name": "lens_blur",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            }
+          ],
+          "temperatures": []
+        },
+        {
+          "name": "Face Detection",
+          "id": 305,
+          "units": 20,
+          "threads": 1,
+          "score": 9621,
+          "graph_width": 8,
+          "factory_clock": 36.165356705000001,
+          "factory_runtime": 0.088136563000000001,
+          "workload_clock": 36.253505767,
+          "runtime": 0.013500847157894739,
+          "runtime_max": 0.013915625000000001,
+          "runtime_mean": 0.013500847157894739,
+          "runtime_median": 0.013475313000000001,
+          "runtime_min": 0.013254948000000001,
+          "runtime_stddev": 0.00017238077863306078,
+          "runtime_warmup": 0.013587291000000001,
+          "runtimes": [
+            0.013400157000000001,
+            0.013699948,
+            0.013589115000000001,
+            0.013539844000000001,
+            0.013390469,
+            0.013342604000000001,
+            0.01351776,
+            0.013475313000000001,
+            0.013542812000000001,
+            0.013429219000000001,
+            0.013254948000000001,
+            0.013314844000000001,
+            0.013282032000000001,
+            0.013622552000000001,
+            0.013443802000000001,
+            0.013802969,
+            0.013425208000000001,
+            0.013526875000000001,
+            0.013915625000000001
+          ],
+          "valid": 1,
+          "workload_rate": 74.069426037109181,
+          "work": 1,
+          "rate_string": "74.1 images/sec",
+          "kernels": [
+            {
+              "name": "square_image",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "sum_horizontal",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "sum_horizontal_squared",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "sum_vertical",
+              "size": [
+                32,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "sum_vertical_squared",
+              "size": [
+                32,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "detect",
+              "size": [
+                32,
+                1,
+                1
+              ]
+            }
+          ],
+          "temperatures": []
+        },
+        {
+          "name": "Horizon Detection",
+          "id": 306,
+          "units": 9,
+          "threads": 1,
+          "score": 21787,
+          "graph_width": 20,
+          "factory_clock": 38.524104308000005,
+          "factory_runtime": 0.17186104200000002,
+          "workload_clock": 38.695979100000002,
+          "runtime": 0.016881178631578949,
+          "runtime_max": 0.017225104000000001,
+          "runtime_mean": 0.016881178631578949,
+          "runtime_median": 0.01683776,
+          "runtime_min": 0.016653594000000001,
+          "runtime_stddev": 0.00015335384104170872,
+          "runtime_warmup": 0.018788490000000001,
+          "runtimes": [
+            0.016873438000000001,
+            0.016907343000000002,
+            0.016876458,
+            0.017225104000000001,
+            0.016817969000000002,
+            0.01675927,
+            0.016914688000000001,
+            0.016898750000000001,
+            0.01679427,
+            0.016785104000000002,
+            0.016782396000000002,
+            0.016819844,
+            0.017207083000000001,
+            0.016818386000000001,
+            0.01683776,
+            0.017156302000000002,
+            0.016767135000000002,
+            0.016847500000000001,
+            0.016653594000000001
+          ],
+          "valid": 1,
+          "workload_rate": 537002314.69869244,
+          "work": 9065232,
+          "rate_string": "537.0 Mpixels/sec",
+          "kernels": [
+            {
+              "name": "grayscale",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "blur",
+              "size": [
+                1024,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "gradient",
+              "size": [
+                64,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "non_maximum_suppression",
+              "size": [
+                256,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "hysteresis",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "edge_map_to_image",
+              "size": [
+                128,
+                2,
+                1
+              ]
+            },
+            {
+              "name": "hough_scores",
+              "size": [
+                1024,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "hough_get_lines",
+              "size": [
+                64,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "image_rotate",
+              "size": [
+                1024,
+                1,
+                1
+              ]
+            }
+          ],
+          "temperatures": []
+        },
+        {
+          "name": "Feature Matching",
+          "id": 311,
+          "units": 9,
+          "threads": 1,
+          "score": 9140,
+          "graph_width": 8,
+          "factory_clock": 41.407670557000003,
+          "factory_runtime": 1.5735959890000002,
+          "workload_clock": 42.981281025000001,
+          "runtime": 0.063220932105263167,
+          "runtime_max": 0.065199844000000007,
+          "runtime_mean": 0.063220932105263167,
+          "runtime_median": 0.06345468700000001,
+          "runtime_min": 0.061738282000000005,
+          "runtime_stddev": 0.0010247281336603876,
+          "runtime_warmup": 0.064538281000000003,
+          "runtimes": [
+            0.065199844000000007,
+            0.063518490000000011,
+            0.06345468700000001,
+            0.063363958999999997,
+            0.063461666999999999,
+            0.063570209000000003,
+            0.063211457999999998,
+            0.063426458000000005,
+            0.061966354000000001,
+            0.062142813000000005,
+            0.065142656000000007,
+            0.063771510000000003,
+            0.063812864000000011,
+            0.061922657000000006,
+            0.063971354000000008,
+            0.063488021000000006,
+            0.062241094000000004,
+            0.061738282000000005,
+            0.061793333000000006
+          ],
+          "valid": 1,
+          "workload_rate": 189060515.27520809,
+          "work": 11952582,
+          "rate_string": "189.1 Mpixels/sec",
+          "kernels": [
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "scale_pyramid",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "fast_corners",
+              "size": [
+                16,
+                32,
+                1
+              ]
+            },
+            {
+              "name": "nonmax_suppression",
+              "size": [
+                128,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "compute_keypoints",
+              "size": [
+                32,
+                8,
+                1
+              ]
+            },
+            {
+              "name": "sort_keypoints",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_horizontal",
+              "size": [
+                8,
+                4,
+                1
+              ]
+            },
+            {
+              "name": "convolve_1d_vertical",
+              "size": [
+                64,
+                16,
+                1
+              ]
+            },
+            {
+              "name": "calculate_descriptors",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "knn_match",
+              "size": [
+                256,
+                1,
+                1
+              ]
+            }
+          ],
+          "temperatures": []
+        },
+        {
+          "name": "Particle Physics",
+          "id": 320,
+          "units": 12,
+          "threads": 1,
+          "score": 107003,
+          "graph_width": 100,
+          "factory_clock": 51.215052428,
+          "factory_runtime": 0.024602656000000001,
+          "workload_clock": 51.239669824000003,
+          "runtime": 0.070172395842105273,
+          "runtime_max": 0.081001302000000011,
+          "runtime_mean": 0.070172395842105273,
+          "runtime_median": 0.069116406000000005,
+          "runtime_min": 0.068173125000000001,
+          "runtime_stddev": 0.0029467873618151479,
+          "runtime_warmup": 0.079038229000000002,
+          "runtimes": [
+            0.081001302000000011,
+            0.072539531000000004,
+            0.068173125000000001,
+            0.072949686999999999,
+            0.071949479000000011,
+            0.068988750000000001,
+            0.06907265700000001,
+            0.068818646000000011,
+            0.069069063,
+            0.069347031000000003,
+            0.069133281000000005,
+            0.068939062000000009,
+            0.068675834000000005,
+            0.068792031000000003,
+            0.068741562000000006,
+            0.069116406000000005,
+            0.069192657000000005,
+            0.069137083000000002,
+            0.06963833400000001
+          ],
+          "valid": 1,
+          "workload_rate": 2850.1235792208017,
+          "work": 200,
+          "rate_string": "2850.1 FPS",
+          "kernels": [
+            {
+              "name": "particle",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            },
+            {
+              "name": "particle_swap",
+              "size": [
+                64,
+                1,
+                1
+              ]
+            }
+          ],
+          "temperatures": []
+        },
+        {
+          "name": "SFFT",
+          "id": 321,
+          "units": 1,
+          "threads": 1,
+          "score": 7216,
+          "graph_width": 6,
+          "factory_clock": 53.728036750000001,
+          "factory_runtime": 0.41415390600000002,
+          "workload_clock": 54.142205188000005,
+          "runtime": 0.016879018578947368,
+          "runtime_max": 0.017212500000000002,
+          "runtime_mean": 0.016879018578947368,
+          "runtime_median": 0.016908333000000001,
+          "runtime_min": 0.015131822000000001,
+          "runtime_stddev": 0.00044840395887925713,
+          "runtime_warmup": 0.016952864000000002,
+          "runtimes": [
+            0.017059219,
+            0.016852709,
+            0.016760261000000002,
+            0.017110521,
+            0.016839063000000001,
+            0.016831301999999999,
+            0.017183281000000002,
+            0.016784271,
+            0.017178854,
+            0.016898229000000001,
+            0.017212500000000002,
+            0.017087656,
+            0.015131822000000001,
+            0.016908333000000001,
+            0.016986093000000001,
+            0.016927187,
+            0.017195938000000001,
+            0.016869739000000002,
+            0.016884375
+          ],
+          "valid": 1,
+          "workload_rate": 99396869086.486206,
+          "work": 1677721600,
+          "rate_string": "99.4 Gflops",
+          "kernels": [
+            {
+              "name": "fft",
+              "size": [
+                128,
+                1,
+                1
+              ]
+            }
+          ],
+          "temperatures": []
+        }
+      ]
+    }
+  ],
+  "complete_benchmark": 1,
+  "compute_api": 6,
+  "compute_platform_id": -1,
+  "compute_device_id": -1,
+  "compute_platform_name": "",
+  "compute_device_name": "Adreno (TM) 830"
+}

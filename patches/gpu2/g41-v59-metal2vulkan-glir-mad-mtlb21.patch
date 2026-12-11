@@ -1,0 +1,192 @@
+--- a/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/math.rs
++++ b/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/math.rs
+@@ -308,6 +308,8 @@
+         ("fmod", F(M::Fmod), Same(2)),
+         ("atan2", F(M::Atan2), Same(2)),
+         ("fma", F(M::Fma), Same(3)),
++        // M41-1: Apple libGLVMPlugin lowers GLSL matrix-vector multiply-adds to `air.mad.<T>`.
++        ("mad", F(M::Fma), Same(3)),
+         ("mix", F(M::Mix), Same(3)),
+         ("clamp", F(M::Clamp), Same(3)),
+         ("fmin3", F(M::FMin3), Same(3)),
+--- a/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/tests.rs
++++ b/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/tests.rs
+@@ -221,6 +221,11 @@
+         "air.ctz.i16",
+         "air.clz.i64",
+         "air.mul_hi.u.i32",
++        "air.mad.f32",
++        "air.mad.v4f32",
++        "air.mad.v3f16",
++        "air.mad.v4f16",
++        "air.fast_mad.v4f32",
+         "air.mad_hi.s.i32",
+         "air.mad_sat.u.i32",
+         "air.add_sat.u.v3i8",
+@@ -1375,3 +1380,33 @@
+         assert_eq!(classify_self(name), DeclClass::Unknown, "{name}");
+     }
+ }
++
++#[test]
++fn air_mad_parses_as_fma_and_rejects_invalid_types() {
++    use super::math::{Math, MathFn, Precision};
++    use super::ty::{Elem, NumTy};
++    for (name, prec, elem, lanes) in [
++        ("air.mad.f32", Precision::Precise, Elem::F32, 1),
++        ("air.mad.v2f32", Precision::Precise, Elem::F32, 2),
++        ("air.mad.v3f32", Precision::Precise, Elem::F32, 3),
++        ("air.mad.v4f32", Precision::Precise, Elem::F32, 4),
++        ("air.mad.f16", Precision::Precise, Elem::F16, 1),
++        ("air.mad.v3f16", Precision::Precise, Elem::F16, 3),
++        ("air.mad.v4f16", Precision::Precise, Elem::F16, 4),
++        ("air.fast_mad.v4f32", Precision::Fast, Elem::F32, 4),
++        ("air.fast_mad.v4f16", Precision::Fast, Elem::F16, 4),
++    ] {
++        assert_eq!(
++            AirIntrinsic::parse(name),
++            Some(AirIntrinsic::Math(Math {
++                f: MathFn::Fma,
++                precision: prec,
++                ty: NumTy { elem, lanes },
++            })),
++            "{name}"
++        );
++    }
++    for bad in ["air.mad.f64", "air.mad.i32", "air.mad.s.i32", "air.mad.u.v4i32"] {
++        assert_eq!(AirIntrinsic::parse(bad), None, "{bad}");
++    }
++}
+--- a/metal2vulkan/crates/metal2vulkan-air/src/container/mtlb.rs
++++ b/metal2vulkan/crates/metal2vulkan-air/src/container/mtlb.rs
+@@ -377,6 +377,37 @@
+         );
+     }
+ 
++    // M41-2: Legacy MTLB < (2, 2) (e.g. v2.1 / AIR 1.6) omits `MDSZ`; derive each entry's
++    // span from its `OFFT` bitcode offset to the next strictly larger offset (or bitcode end),
++    // then verify disjointness and SHA-256 `HASH` identically to modern libraries.
++    if parsed.iter().any(|p| p.bitcode_size.is_none()) {
++        let mut starts: Vec<u64> = parsed.iter().map(|p| p.bitcode_start).collect();
++        starts.sort_unstable();
++        starts.dedup();
++        let bc_end = header.bitcode.end();
++        for p in &mut parsed {
++            if p.bitcode_size.is_none() {
++                let end = starts
++                    .iter()
++                    .copied()
++                    .find(|&s| s > p.bitcode_start)
++                    .unwrap_or(bc_end);
++                if end <= p.bitcode_start || end > bc_end {
++                    return Err(container_error(ContainerError::BadOffset, p.entry));
++                }
++                let (s, e) = (
++                    usize::try_from(p.bitcode_start)
++                        .map_err(|_| container_error(ContainerError::BadOffset, p.entry))?,
++                    usize::try_from(end)
++                        .map_err(|_| container_error(ContainerError::BadOffset, p.entry))?,
++                );
++                p.function.bitcode = file
++                    .get(s..e)
++                    .ok_or_else(|| container_error(ContainerError::BadOffset, p.entry))?;
++            }
++        }
++    }
++
+     // Function bitcode ranges are disjoint, so verifying every hash is linear in the file size. A
+     // dynamic library's functions, and a Core Image kernel library's, may share one range exactly,
+     // which is hashed once. A Core Image kernel library's `HASH` is not its module's SHA-256 (the
+@@ -556,6 +587,8 @@
+     entry: u64,
+     /// The function's bitcode.
+     bitcode_start: u64,
++    /// Explicit `MDSZ` size when present (`None` only in legacy MTLB `< (2, 2)`).
++    bitcode_size: Option<u64>,
+     /// `OFFT`'s public-metadata offset, relative to the section.
+     public_at: u64,
+     /// `OFFT`'s private-metadata offset, relative to the section.
+@@ -606,21 +639,28 @@
+     }
+     let missing = || container_error(ContainerError::MissingTag, entry);
+     let (public_at, private_at, bitcode_at) = offsets.ok_or_else(missing)?;
+-    let size = size.ok_or_else(missing)?;
++    let allow_omitted_mdsz = header.version < (2, 2);
++    if size.is_none() && !allow_omitted_mdsz {
++        return Err(missing());
++    }
+     let (air_version, language_version) = versions.ok_or_else(missing)?;
+ 
+     let bitcode_start = header
+         .bitcode
+         .offset
+         .checked_add(bitcode_at)
++        .filter(|s| *s <= header.bitcode.end())
+         .ok_or_else(|| container_error(ContainerError::BadOffset, entry))?;
+-    let bitcode = bitcode_start
+-        .checked_add(size)
+-        .map(|e| (bitcode_start, e))
+-        .filter(|(_, e)| *e <= header.bitcode.end())
+-        .and_then(|(s, e)| Some((usize::try_from(s).ok()?, usize::try_from(e).ok()?)))
+-        .and_then(|(s, e)| file.get(s..e))
+-        .ok_or_else(|| container_error(ContainerError::BadOffset, entry))?;
++    let bitcode = match size {
++        Some(sz) => bitcode_start
++            .checked_add(sz)
++            .map(|e| (bitcode_start, e))
++            .filter(|(_, e)| *e <= header.bitcode.end())
++            .and_then(|(s, e)| Some((usize::try_from(s).ok()?, usize::try_from(e).ok()?)))
++            .and_then(|(s, e)| file.get(s..e))
++            .ok_or_else(|| container_error(ContainerError::BadOffset, entry))?,
++        None => &[],
++    };
+     Ok(Parsed {
+         function: LibraryFunction {
+             name: name.ok_or_else(missing)?,
+@@ -635,6 +675,7 @@
+         },
+         entry,
+         bitcode_start,
++        bitcode_size: size,
+         public_at,
+         private_at,
+     })
+--- a/metal2vulkan/crates/metal2vulkan-air/src/container/tests.rs
++++ b/metal2vulkan/crates/metal2vulkan-air/src/container/tests.rs
+@@ -1178,3 +1178,36 @@
+         ContainerError::BadTag
+     );
+ }
++
++#[test]
++fn metallib_v21_without_mdsz_derives_span_and_verifies_hash() {
++    let mut b = sample();
++    b.version = (2, 1);
++    b.extended.clear();
++    b.no_extended_header = true;
++    for f in &mut b.functions {
++        f.omit.push(*b"MDSZ");
++    }
++    let bytes = b.build();
++    let lib = metallib(&bytes);
++    assert_eq!(lib.header.version, (2, 1));
++    assert_eq!(lib.functions.len(), 3);
++    assert_eq!(lib.functions[0].bitcode, b.functions[0].bitcode.as_slice());
++    assert_eq!(lib.functions[1].bitcode, b.functions[1].bitcode.as_slice());
++    assert_eq!(lib.functions[2].bitcode, b.functions[2].bitcode.as_slice());
++
++    // Tampering a bitcode byte in v2.1 without MDSZ must still fail SHA-256 verification.
++    let mut bad = bytes.clone();
++    let bc_off = u64::from_le_bytes(bad[72..80].try_into().unwrap()) as usize;
++    bad[bc_off] ^= 0xff;
++    assert_eq!(container_kind(&parse(&bad).unwrap_err()), ContainerError::HashMismatch);
++
++    // Modern MTLB >= (2, 2) must still strictly reject omitted MDSZ.
++    let mut b22 = sample();
++    b22.version = (2, 2);
++    b22.functions[0].omit.push(*b"MDSZ");
++    assert_eq!(
++        container_kind(&parse(&b22.build()).unwrap_err()),
++        ContainerError::MissingTag
++    );
++}
