@@ -1,0 +1,1231 @@
+--- a/crates/metal2vulkan/src/lower/simd/uniform.rs
++++ b/crates/metal2vulkan/src/lower/simd/uniform.rs
+@@ -327,6 +327,12 @@
+     users: Vec<InstId>,
+     /// Blocks whose branch region was already marked.
+     marked: Vec<bool>,
++    /// Instructions whose `AddrSpace::Device` load is proven unaliased, non-atomic, and
++    /// unreached by any write in the function (empty unless supplied by caller).
++    uniform_loads: Vec<bool>,
++    /// Reverse dependencies: when block `b` turns divergent, re-queue these `Phi` instructions
++    /// whose prior uniform evaluation relied on `b` being uniform.
++    phi_deps: Vec<Vec<InstId>>,
+     work: Vec<Item>,
+ }
+ 
+@@ -470,7 +476,103 @@
+     }
+ 
+     /// The divergent lanes of instruction `i` under the current facts.
+-    fn eval(&self, i: InstId) -> u8 {
++    fn is_uniform_load(&self, i: InstId) -> bool {
++        self.uniform_loads.get(i.index()).copied().unwrap_or(false)
++    }
++
++    fn record_phi_dep(&mut self, b: BlockId, phi: InstId) {
++        if let Some(list) = self.phi_deps.get_mut(b.raw() as usize) {
++            if !list.contains(&phi) {
++                list.push(phi);
++            }
++        }
++    }
++
++    /// Whether a `Phi` in block `home` with `incoming` edges is divergent under current facts.
++    ///
++    /// Beyond the basic rule (all incoming values uniform and all incoming blocks uniform), a
++    /// divergent predecessor `(v_i, from_i)` does not taint a `Phi` in a uniform block `B` when:
++    ///   - every incoming value is uniform, and
++    ///   - there exists a uniform dominator `U` of `from_i` (walking `idom` without crossing `B`)
++    ///     such that `B` post-dominates `U` and every incoming edge `(v_j, from_j)` of `B`
++    ///     reachable from `U` in `CFG \ {B}` carries the identical value `v_i`.
++    /// Records `B` and each relied-upon `U` in `phi_deps` so worklist monotonicity holds if any
++    /// later turns divergent.
++    fn phi_divergent(
++        &mut self,
++        phi: InstId,
++        incoming: &[(Value, BlockId)],
++        pdom: &PostDomTree<BlockId>,
++    ) -> bool {
++        if incoming.iter().any(|(v, _)| self.value_divergent(*v)) {
++            return true;
++        }
++        if !incoming.iter().any(|(_, from)| self.block_divergent(*from)) {
++            return false;
++        }
++        let home = self.home_block(phi);
++        if self.block_divergent(home) {
++            return true;
++        }
++        let nb = self.body.blocks.len();
++        let mut relied = Vec::new();
++        for &(v_i, from_i) in incoming {
++            if !self.block_divergent(from_i) {
++                continue;
++            }
++            let mut cur = self.e.dom.idom(from_i);
++            let mut udom = None;
++            while let Some(cand) = cur {
++                if cand == home {
++                    break;
++                }
++                if !self.block_divergent(cand) {
++                    udom = Some(cand);
++                    break;
++                }
++                cur = self.e.dom.idom(cand);
++            }
++            let Some(u) = udom else {
++                return true;
++            };
++            if !pdom.post_dominates(home, u) {
++                return true;
++            }
++            // BFS from `u` in `CFG \ {home}`: every incoming edge `x -> home` reachable from `u`
++            // must supply the exact same uniform value `v_i`.
++            let mut visited = vec![false; nb];
++            let mut stack = vec![u];
++            if let Some(slot) = visited.get_mut(u.raw() as usize) {
++                *slot = true;
++            }
++            while let Some(x) = stack.pop() {
++                for succ in self.body.successors(x) {
++                    if succ == home {
++                        for &(v_j, from_j) in incoming {
++                            if from_j == x && v_j != v_i {
++                                return true;
++                            }
++                        }
++                        continue;
++                    }
++                    if let Some(slot) = visited.get_mut(succ.raw() as usize) {
++                        if !*slot {
++                            *slot = true;
++                            stack.push(succ);
++                        }
++                    }
++                }
++            }
++            relied.push(u);
++        }
++        self.record_phi_dep(home, phi);
++        for u in relied {
++            self.record_phi_dep(u, phi);
++        }
++        false
++    }
++
++    fn eval(&mut self, i: InstId, pdom: &PostDomTree<BlockId>) -> u8 {
+         let Some(inst) = self.body.insts.get(i) else {
+             return ALL;
+         };
+@@ -488,18 +590,16 @@
+                 };
+             }
+         }
+-        match self.eval_whole(i, inst) {
++        match self.eval_whole(i, inst, pdom) {
+             true => ALL,
+             false => 0,
+         }
+     }
+ 
+     /// Whether instruction `i`, `inst`, is divergent as a whole under the current facts.
+-    fn eval_whole(&self, i: InstId, inst: &Inst) -> bool {
++    fn eval_whole(&mut self, i: InstId, inst: &Inst, pdom: &PostDomTree<BlockId>) -> bool {
+         match &inst.kind {
+-            InstKind::Phi { incoming, .. } => incoming
+-                .iter()
+-                .any(|(v, from)| self.value_divergent(*v) || self.block_divergent(*from)),
++            InstKind::Phi { incoming, .. } => self.phi_divergent(i, incoming, pdom),
+             InstKind::Load {
+                 ptr,
+                 volatile,
+@@ -508,7 +608,8 @@
+             } => {
+                 *volatile
+                     || atomic.is_some()
+-                    || self.ptr_space(*ptr) != Some(AddrSpace::Constant)
++                    || (self.ptr_space(*ptr) != Some(AddrSpace::Constant)
++                        && !self.is_uniform_load(i))
+                     || self.value_divergent(*ptr)
+             }
+             InstKind::Alloca { .. } | InstKind::AtomicRmw { .. } | InstKind::CmpXchg { .. } => true,
+@@ -574,18 +675,31 @@
+     /// The uniformity of the blocks of `e`'s entry body. The returned structure stays charged to
+     /// `m` ([`Uniformity::ledger_bytes`]); the analysis' own tables are released.
+     pub fn of(e: &Entry, body: &Body, m: &mut Meter) -> Result<Uniformity, Error> {
+-        Uniformity::analyze(e, body, Among::Workgroup, None, &[], 0, m)
++        Uniformity::analyze(e, body, Among::Workgroup, None, &[], 0, Vec::new(), m)
+     }
+ 
+     /// [`of`](Self::of) for a dispatch whose threadgroups have one thread along the axes `unit`
+     /// (the module docs, "Unit axes").
++    #[allow(dead_code)]
+     pub fn with_unit_axes(
+         e: &Entry,
+         body: &Body,
+         unit: UnitAxes,
+         m: &mut Meter,
+     ) -> Result<Uniformity, Error> {
+-        Uniformity::analyze(e, body, Among::Workgroup, None, &[], unit, m)
++        Uniformity::analyze(e, body, Among::Workgroup, None, &[], unit, Vec::new(), m)
++    }
++
++    /// [`with_unit_axes`](Self::with_unit_axes) with a precomputed table of non-volatile,
++    /// non-atomic `AddrSpace::Device` loads proven unaliased and unreached by any write.
++    pub fn with_unit_axes_and_uniform_loads(
++        e: &Entry,
++        body: &Body,
++        unit: UnitAxes,
++        uniform_loads: Vec<bool>,
++        m: &mut Meter,
++    ) -> Result<Uniformity, Error> {
++        Uniformity::analyze(e, body, Among::Workgroup, None, &[], unit, uniform_loads, m)
+     }
+ 
+     /// The uniformity of the blocks and values of vertex function `e`'s entry body among the
+@@ -598,7 +712,7 @@
+         uniform: &[u32],
+         m: &mut Meter,
+     ) -> Result<Uniformity, Error> {
+-        Uniformity::analyze(e, body, Among::Primitive, None, uniform, 0, m)
++        Uniformity::analyze(e, body, Among::Primitive, None, uniform, 0, Vec::new(), m)
+     }
+ 
+     /// The uniformity of the blocks of `e`'s entry body among the invocations `among` relates,
+@@ -613,7 +727,7 @@
+         loops: &LoopForest<BlockId>,
+         m: &mut Meter,
+     ) -> Result<Uniformity, Error> {
+-        Uniformity::analyze(e, body, among, Some(loops), &[], 0, m)
++        Uniformity::analyze(e, body, among, Some(loops), &[], 0, Vec::new(), m)
+     }
+ 
+     /// The analysis among `among`, with the barrier contract where `contract` gives the loop
+@@ -625,6 +739,7 @@
+         contract: Option<&LoopForest<BlockId>>,
+         uniform: &[u32],
+         unit: UnitAxes,
++        uniform_loads: Vec<bool>,
+         m: &mut Meter,
+     ) -> Result<Uniformity, Error> {
+         let n = body.insts.len();
+@@ -659,7 +774,7 @@
+         let result = PostDomTree::compute(&e.cfg, m)
+             .map_err(Error::from)
+             .and_then(|pdom| {
+-                let r = State::new(e, body, among, uniform, unit, m)
++                let r = State::new(e, body, among, uniform, unit, uniform_loads, m)
+                     .and_then(|st| match contract {
+                         Some(loops) => st.pin(&pdom, loops, m),
+                         None => Ok(st),
+@@ -691,6 +806,7 @@
+         among: Among,
+         uniform: &[u32],
+         unit: UnitAxes,
++        uniform_loads: Vec<bool>,
+         m: &mut Meter,
+     ) -> Result<State<'a>, Error> {
+         let n = body.insts.len();
+@@ -777,6 +893,8 @@
+             start,
+             users,
+             marked: vec![false; nb],
++            uniform_loads,
++            phi_deps: vec![Vec::new(); nb],
+             work: Vec::new(),
+         })
+     }
+@@ -868,7 +986,7 @@
+                     if old == ALL {
+                         continue;
+                     }
+-                    let new = old | self.eval(i);
++                    let new = old | self.eval(i, pdom);
+                     if new == old {
+                         continue;
+                     }
+@@ -901,6 +1019,11 @@
+                             }
+                         }
+                     }
++                    if let Some(deps) = self.phi_deps.get_mut(b.raw() as usize) {
++                        for id in deps.drain(..) {
++                            self.work.push(Item::Inst(id));
++                        }
++                    }
+                     let succs: Vec<BlockId> = body.successors(b).collect();
+                     for s in succs {
+                         let Some(block) = body.blocks.get(s) else {
+--- a/crates/metal2vulkan/src/lower/simd/divergent.rs
++++ b/crates/metal2vulkan/src/lower/simd/divergent.rs
+@@ -56,7 +56,8 @@
+ 
+ use std::collections::BTreeMap;
+ 
+-use crate::air::ir::{BlockId, Idx, InstKind, Value, ValueId};
++use crate::air::ir::{AddrSpace, BlockId, Idx, InstKind, Value, ValueId};
++use crate::memory::provenance::Root;
+ use crate::budget::Meter;
+ use crate::device::subgroup::Tier;
+ use crate::error::{Error, Feature, Location, Needs, Unsupported};
+@@ -359,12 +360,182 @@
+ 
+ /// The workgroup uniformity of `cx`'s entry: a kernel's under the unit axes it is compiled for
+ /// (`LoweringInputs::unit_axes`, `uniform`'s "Unit axes"), every other stage's as it is.
++/// Non-volatile, non-atomic `AddrSpace::Device` loads in `cx` whose pointer statically resolves
++/// solely to an unaliased (`air-buffer-no-alias`), non-atomic, no-wide-write buffer parameter slot
++/// that either has no writes anywhere in the function or has no write that can reach the load
++/// along any CFG path.
++fn uniform_device_loads(cx: &SelectCx<'_>, m: &mut Meter) -> Result<Vec<bool>, Error> {
++    const BUFFER_NO_ALIAS: &[u8] = b"air-buffer-no-alias";
++    let body = cx.body;
++    let module = &cx.entry.module;
++    let Some(func) = module.func(cx.entry.func) else {
++        return Ok(Vec::new());
++    };
++    let unaliased = |param: u32| {
++        func.params.get(param as usize).is_some_and(|p| {
++            p.attrs
++                .strings
++                .iter()
++                .any(|&(key, _)| module.symbols().get(key) == Some(BUFFER_NO_ALIAS))
++        })
++    };
++    let mut unwritten_params: Vec<u32> = Vec::new();
++    let mut rbw_params: Vec<u32> = Vec::new();
++    for plan in &cx.memory.slots {
++        if plan.space != AddrSpace::Device
++            || plan.element.is_some()
++            || plan.atomic
++            || plan.wide.write
++            || !unaliased(plan.param)
++        {
++            continue;
++        }
++        if !plan.access.write {
++            unwritten_params.push(plan.param);
++        } else {
++            rbw_params.push(plan.param);
++        }
++    }
++    if unwritten_params.is_empty() && rbw_params.is_empty() {
++        return Ok(Vec::new());
++    }
++    let mut out = vec![false; body.insts.len()];
++    // Fast path: slots never written anywhere in the function.
++    if !unwritten_params.is_empty() {
++        for (id, inst) in body.insts.iter() {
++            m.tick(1)?;
++            if let InstKind::Load {
++                ptr,
++                volatile: false,
++                atomic: None,
++                ..
++            } = &inst.kind
++            {
++                if let Some(&[Root::Param(param)]) = cx.memory.roots_of(*ptr) {
++                    if unwritten_params.contains(&param) {
++                        if let Some(slot) = out.get_mut(id.index()) {
++                            *slot = true;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    // Read-before-write path: slots written later in the function, e.g. a workgroup reading
++    // `*count` at entry, sorting/barrier-looping, then clamping `*count = max` at exit.
++    if !rbw_params.is_empty() {
++        let nb = body.blocks.len();
++        let inst_may_write_param = |kind: &InstKind, param: u32| -> bool {
++            let root = Root::Param(param);
++            match kind {
++                InstKind::Store { ptr, .. }
++                | InstKind::AtomicRmw { ptr, .. }
++                | InstKind::CmpXchg { ptr, .. } => cx
++                    .memory
++                    .roots_of(*ptr)
++                    .map_or(true, |rs| rs.contains(&root) || rs.contains(&Root::Dynamic)),
++                InstKind::Call(call) => {
++                    // Any call taking a pointer that could reach `param` (or unknown memory
++                    // intrinsic like memcpy/memset) is conservatively treated as a write.
++                    call.args.iter().any(|&a| {
++                        let is_ptr = module
++                            .value_ty(cx.entry.func, a)
++                            .and_then(|ty| module.types().get(ty))
++                            .is_some_and(|t| matches!(t, crate::air::ir::Type::Ptr { .. }));
++                        is_ptr
++                            && cx
++                                .memory
++                                .roots_of(a)
++                                .map_or(true, |rs| rs.contains(&root) || rs.contains(&Root::Dynamic))
++                    })
++                }
++                _ => false,
++            }
++        };
++        for param in rbw_params {
++            let mut block_writes = vec![false; nb];
++            for (b, block) in body.blocks.iter() {
++                for id in block.inst_ids() {
++                    m.tick(1)?;
++                    if body
++                        .insts
++                        .get(id)
++                        .is_some_and(|inst| inst_may_write_param(&inst.kind, param))
++                    {
++                        if let Some(w) = block_writes.get_mut(b.raw() as usize) {
++                            *w = true;
++                        }
++                        break;
++                    }
++                }
++            }
++            // Forward reachability: `reaches_entry[b]` is true iff a block with a write to `param`
++            // has a path of >= 1 edge reaching `b`.
++            let mut reaches_entry = vec![false; nb];
++            let mut stack = Vec::new();
++            for (b, _) in body.blocks.iter() {
++                if block_writes.get(b.raw() as usize).copied().unwrap_or(false) {
++                    for s in body.successors(b) {
++                        if let Some(r) = reaches_entry.get_mut(s.raw() as usize) {
++                            if !*r {
++                                *r = true;
++                                stack.push(s);
++                            }
++                        }
++                    }
++                }
++            }
++            while let Some(cur) = stack.pop() {
++                m.tick(1)?;
++                for s in body.successors(cur) {
++                    if let Some(r) = reaches_entry.get_mut(s.raw() as usize) {
++                        if !*r {
++                            *r = true;
++                            stack.push(s);
++                        }
++                    }
++                }
++            }
++            for (b, block) in body.blocks.iter() {
++                let mut seen_write = reaches_entry.get(b.raw() as usize).copied().unwrap_or(true);
++                for id in block.inst_ids() {
++                    if seen_write {
++                        break;
++                    }
++                    let Some(inst) = body.insts.get(id) else {
++                        continue;
++                    };
++                    if inst_may_write_param(&inst.kind, param) {
++                        seen_write = true;
++                        continue;
++                    }
++                    if let InstKind::Load {
++                        ptr,
++                        volatile: false,
++                        atomic: None,
++                        ..
++                    } = &inst.kind
++                    {
++                        if cx.memory.roots_of(*ptr) == Some(&[Root::Param(param)]) {
++                            if let Some(slot) = out.get_mut(id.index()) {
++                                *slot = true;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++    Ok(out)
++}
++
+ pub fn workgroup_uniformity(cx: &SelectCx<'_>, m: &mut Meter) -> Result<Uniformity, Error> {
+     let unit = match cx.stage {
+         Stage::Kernel => cx.inputs.unit_axes,
+         _ => 0,
+     };
+-    Uniformity::with_unit_axes(cx.entry, cx.body, unit, m)
++    let uloads = uniform_device_loads(cx, m)?;
++    Uniformity::with_unit_axes_and_uniform_loads(cx.entry, cx.body, unit, uloads, m)
+ }
+ 
+ /// The blocks of `cx`'s entry that hold a synchronization of `set` and that `u` does not prove
+@@ -408,8 +579,15 @@
+     if base == 0 {
+         return Ok(0);
+     }
++    let uloads = uniform_device_loads(cx, m)?;
+     let fewer = |axes: u8, m: &mut Meter| -> Result<bool, Error> {
+-        let under = Uniformity::with_unit_axes(cx.entry, cx.body, axes, m)?;
++        let under = Uniformity::with_unit_axes_and_uniform_loads(
++            cx.entry,
++            cx.body,
++            axes,
++            uloads.clone(),
++            m,
++        )?;
+         let n = divergent_syncs(cx, strategy, &under, set);
+         m.release(under.ledger_bytes());
+         Ok(n < base)
+--- a/crates/metal2vulkan/src/lower/emit.rs
++++ b/crates/metal2vulkan/src/lower/emit.rs
+@@ -258,6 +258,11 @@
+     Bounds(SlotRef, bool),
+     /// A checked slot's limit for accesses of a size in bytes ([`EmitCx::slot_limit`]).
+     Limit(SlotRef, u32),
++    /// A checked identity-domain slot's buffer start address (`host_addr - before`, a `u64`).
++    BufferBase(SlotRef),
++    /// A checked identity-domain slot's safe load base for `n`-byte accesses:
++    /// `select(limit != 0, buffer_base, zero_addr)`.
++    CheckedBase(SlotRef, u32),
+     /// A 16-byte line of the function's parameter block ([`EmitCx::block_line`]).
+     BlockLine(u32),
+ }
+@@ -609,6 +614,100 @@
+             }
+         };
+         Ok((before, limit))
++    }
++
++    /// Checked identity-domain slot `slot`'s buffer start address (`host_addr - before`, a `u64`),
++    /// computed once in the function's first block so checked accesses use unsigned offsets
++    /// `at = m + before` directly without `SLOT_ADDRESS_BIAS`.
++    pub(crate) fn slot_buffer_base(
++        &mut self,
++        fb: &mut FunctionBuilder<'_>,
++        slot: SlotRef,
++    ) -> BResult<SValue> {
++        let key = Invariant::BufferBase(slot);
++        if let Some(v) = self.recall(fb, key) {
++            return Ok(v);
++        }
++        let word = self.push_field(fb, PushField::SlotGuestBase(slot))?;
++        let (before, _) = self.slot_bounds(fb, slot)?;
++        let is_biased = self.plan.families.access.identity && !self.plan.families.access.replay;
++        let entry = fb.entry_block();
++        let at_entry = matches!(fb.origin(word)?, ValueOrigin::Inst(b) if Some(b) == entry)
++            && matches!(fb.origin(before)?, ValueOrigin::Inst(b) if Some(b) == entry);
++        let build = |fb: &mut FunctionBuilder<'_>| -> BResult<SValue> {
++            let u64_ = fb.module().ty(crate::spirv::ir::Type::Int {
++                width: 64,
++                signed: false,
++            })?;
++            let base = fb.convert(crate::spirv::ir::ConvOp::Bitcast, word, u64_)?;
++            if is_biased {
++                // `base = host_addr - 2^31`, `before in [0, 2^31]`, so
++                // `delta = 2^31 - before` (u32) and `base + u64(delta) == host_addr - before`.
++                let bias = fb.u32_const(access::SLOT_ADDRESS_BIAS as u32)?;
++                let bias = fb.module().const_value(bias)?;
++                let delta = fb.binary(crate::spirv::ir::BinOp::ISub, bias, before)?;
++                let d64 = fb.convert(crate::spirv::ir::ConvOp::UConvert, delta, u64_)?;
++                fb.binary(crate::spirv::ir::BinOp::IAdd, base, d64)
++            } else {
++                let b64 = fb.convert(crate::spirv::ir::ConvOp::UConvert, before, u64_)?;
++                fb.binary(crate::spirv::ir::BinOp::ISub, base, b64)
++            }
++        };
++        let v = match at_entry && fb.current_block() != entry {
++            true => {
++                let v = fb.in_entry_block(build)?;
++                self.remember_at_entry(fb, key, v);
++                v
++            }
++            false => {
++                let v = build(fb)?;
++                self.remember(fb, key, v);
++                v
++            }
++        };
++        Ok(v)
++    }
++
++    /// Checked identity-domain slot `slot`'s safe load base for `n`-byte accesses:
++    /// `select(limit != 0, slot_buffer_base, ZeroAddress)`, computed once in the first block.
++    /// When `limit != 0`, bytes `[0, n)` at `slot_buffer_base` are guaranteed in-bounds;
++    /// when `limit == 0` (nil or shorter than `n`), bytes `[0, n)` at `ZeroAddress` are valid zeros.
++    pub(crate) fn slot_checked_base(
++        &mut self,
++        fb: &mut FunctionBuilder<'_>,
++        slot: SlotRef,
++        n: u32,
++    ) -> BResult<SValue> {
++        let key = Invariant::CheckedBase(slot, n);
++        if let Some(v) = self.recall(fb, key) {
++            return Ok(v);
++        }
++        let buf_base = self.slot_buffer_base(fb, slot)?;
++        let (_, limit) = self.slot_limit(fb, slot, n)?;
++        let zero_addr = self.push_field(fb, PushField::ZeroAddress)?;
++        let entry = fb.entry_block();
++        let at_entry = matches!(fb.origin(buf_base)?, ValueOrigin::Inst(b) if Some(b) == entry)
++            && matches!(fb.origin(limit)?, ValueOrigin::Inst(b) if Some(b) == entry)
++            && matches!(fb.origin(zero_addr)?, ValueOrigin::Inst(b) if Some(b) == entry);
++        let build = |fb: &mut FunctionBuilder<'_>| -> BResult<SValue> {
++            let z32 = fb.u32_const(0)?;
++            let z32 = fb.module().const_value(z32)?;
++            let ok = fb.binary(crate::spirv::ir::BinOp::INotEqual, limit, z32)?;
++            fb.select(ok, buf_base, zero_addr)
++        };
++        let v = match at_entry && fb.current_block() != entry {
++            true => {
++                let v = fb.in_entry_block(build)?;
++                self.remember_at_entry(fb, key, v);
++                v
++            }
++            false => {
++                let v = build(fb)?;
++                self.remember(fb, key, v);
++                v
++            }
++        };
++        Ok(v)
+     }
+ 
+     /// Line `line` of the function's parameter block at device address `block`
+--- a/crates/metal2vulkan/src/lower/access/emit.rs
++++ b/crates/metal2vulkan/src/lower/access/emit.rs
+@@ -302,6 +302,17 @@
+     m: SValue,
+     (n, read): (u32, bool),
+ ) -> BResult<Prepared> {
++    prepare_impl(cx, fb, t, m, (n, read), false)
++}
++
++fn prepare_impl(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    t: &Target,
++    m: SValue,
++    (n, read): (u32, bool),
++    clamped_direct: bool,
++) -> BResult<Prepared> {
+     let Some(choice) = cx.plan.slots.get(t.slot).copied().flatten() else {
+         return Err(cx.fail("an access names an unplanned slot"));
+     };
+@@ -313,6 +324,44 @@
+         // proven a multiple of 8 or 16 accessed at that alignment; any other from the word below
+         // each access.
+         let aligned = cx.plan.families.access.aligned.contains(&t.slot);
++        let units = cx.plan.families.access.psb_units;
++        let read_only = cx.plan.families.access.unwritten.contains(&t.slot);
++        let checked = cx.plan.families.access.identity
++            && cx.plan.families.access.variable.contains(&choice.slot)
++            && leaf::known(fb, m)?.is_none();
++        // Fast clamped-offset path for checked identity-domain aligned accesses (n <= 16):
++        // computes `checked_base = select(limit != 0, host - before, zero)` once in the entry
++        // block (hoisted to shader preamble), then accesses `checked_base + u64(safe_at)` so
++        // backends fuse direct `base + u32_off` loads/stores without 64-bit carry/select math.
++        if checked && aligned && clamped_direct && n <= 16 {
++            let limit = cx.slot_limit(fb, choice.slot, n)?;
++            let (at, inb) = psb::in_buffer_at(fb, m, limit)?;
++            if read {
++                let zero_off = k32(fb, 0)?;
++                let safe_at = fb.select(inb, at, zero_off)?;
++                let base = cx.slot_checked_base(fb, choice.slot, n)?;
++                let a = psb::prepare_direct_unbiased(base, safe_at);
++                let mem = a.mem.with(ops).with_units(units).read_only(read_only);
++                return Ok(Prepared {
++                    mem: Mem::Psb(mem),
++                    off: a.off,
++                    inb: Some(inb),
++                    guard_store: true,
++                    reads_zero: false,
++                });
++            } else {
++                let base = cx.slot_buffer_base(fb, choice.slot)?;
++                let a = psb::prepare_direct_unbiased(base, at);
++                let mem = a.mem.with(ops).with_units(units).read_only(read_only);
++                return Ok(Prepared {
++                    mem: Mem::Psb(mem),
++                    off: a.off,
++                    inb: Some(inb),
++                    guard_store: true,
++                    reads_zero: false,
++                });
++            }
++        }
+         let a = if cx.plan.families.access.identity {
+             match aligned {
+                 true => {
+@@ -329,11 +378,7 @@
+             let contained = cx.plan.families.access.psb_contained;
+             psb::prepare(fb, table, t.root, m, start, n, contained)?
+         };
+-        let units = cx.plan.families.access.psb_units;
+-        let read_only = cx.plan.families.access.unwritten.contains(&t.slot);
+         let mut mem = a.mem.with(ops).with_units(units).read_only(read_only);
+-        let checked = cx.plan.families.access.variable.contains(&choice.slot)
+-            && leaf::known(fb, m)?.is_none();
+         if checked {
+             let limit = cx.slot_limit(fb, choice.slot, n)?;
+             let inb = psb::in_buffer(fb, m, limit)?;
+@@ -475,9 +520,23 @@
+             .unwrap_or_else(|| crate::lower::sync::memory_model::coherence(cx.plan)),
+         volatile: a.volatile,
+     };
++    let units = cx.plan.families.access.psb_units;
++    let is_read = stored.is_none();
++    // Sub-word (`OneWord`, 1- or 2-byte) loads keep the zero-page path (`ldg.u8`/`ldg.u16`):
++    // on Adreno 830, `ldg.a.u8` suffers ~20-30% LSU throughput loss vs `ldg.u8`, and keeping
++    // a 32-bit `inb` predicate live across batched byte loads adds post-`(sy)` zero-extend +
++    // `sel.b32` latency and GPR pressure. Checked stores (`!is_read`) are already control-flow
++    // guarded by `inb`, so `DirectUnbiased` saves the bias add across all unit widths.
++    let clamped_direct = !a.volatile
++        && a.coherence.is_none()
++        && a.leaf.bytes <= 16
++        && (matches!(
++            a.leaf.path,
++            leaf::Path::Vec4 | leaf::Path::Vec2 | leaf::Path::Aligned
++        ) || (!is_read && a.leaf.path == leaf::Path::OneWord && units.has(a.leaf.bytes)));
+     let mut prepared = Vec::with_capacity(a.targets.len());
+     for t in &a.targets {
+-        let mut p = prepare(cx, fb, t, m, (a.leaf.bytes, stored.is_none()))?;
++        let mut p = prepare_impl(cx, fb, t, m, (a.leaf.bytes, stored.is_none()), clamped_direct)?;
+         p.mem = p.mem.with(ops);
+         prepared.push((t.root, t.slot, p));
+     }
+--- a/crates/metal2vulkan/src/lower/access/psb.rs
++++ b/crates/metal2vulkan/src/lower/access/psb.rs
+@@ -207,6 +207,9 @@
+     /// zero-extended, which a device splits into a scalar base and a vector offset; no shift of
+     /// the offset in 64 bits and no pointer bitcast.
+     Direct,
++    /// Unbiased buffer base (`host_addr - before`, or `ZeroAddress` when `limit == 0`): each unit
++    /// at that base plus its unsigned `u32` byte offset `at`, with no `SLOT_ADDRESS_BIAS`.
++    DirectUnbiased,
+ }
+ 
+ /// Prepare an access of a static slot at the `u32` displacement `m` from its bind offset, read as
+@@ -251,6 +254,19 @@
+     }
+ }
+ 
++/// Unbiased direct PSB access at buffer-start `base` (`host_addr - before` or `ZeroAddress`)
++/// and unsigned byte offset `at`.
++pub fn prepare_direct_unbiased(base: Value, at: Value) -> PsbAccess {
++    PsbAccess {
++        mem: PsbMem {
++            reach: Reach::DirectUnbiased,
++            ..PsbMem::at(base)
++        },
++        off: at,
++        inb: None,
++    }
++}
++
+ /// The limit of an `n`-byte access (`n` at least 1) of a buffer of `length` bytes, an unsigned
+ /// integer: `length - min(length, n - 1)`, so the access at byte `at` of the buffer lies in it
+ /// exactly where `at < limit`, the normative check `(length >= n) && (at <= length - n)`
+@@ -276,8 +292,19 @@
+     m: Value,
+     (before, limit): (Value, Value),
+ ) -> BResult<Value> {
++    let (_, inb) = in_buffer_at(fb, m, (before, limit))?;
++    Ok(inb)
++}
++
++/// Like [`in_buffer`], also returning the unsigned buffer-relative byte offset `at = m + before`.
++pub fn in_buffer_at(
++    fb: &mut FunctionBuilder<'_>,
++    m: Value,
++    (before, limit): (Value, Value),
++) -> BResult<(Value, Value)> {
+     let at = fb.binary(BinOp::IAdd, m, before)?;
+-    fb.binary(BinOp::ULessThan, at, limit)
++    let inb = fb.binary(BinOp::ULessThan, at, limit)?;
++    Ok((at, inb))
+ }
+ 
+ /// The narrow units a device-address memory loads and stores directly on profile `p`: the 1- and
+@@ -403,6 +430,28 @@
+                 let addr = fb.binary(BinOp::IAdd, self.base, d)?;
+                 self.place(fb, addr, ty, load)
+             }
++            Reach::DirectUnbiased => {
++                let shift = bytes.trailing_zeros();
++                let (x, c) = fb.sum_of(index).unwrap_or((index, 0));
++                let at = match shift {
++                    0 => x,
++                    _ => {
++                        let s = k32(fb, shift)?;
++                        u32_op(fb, BinOp::ShiftLeftLogical, x, s)?
++                    }
++                };
++                let at = match c << shift {
++                    0 => at,
++                    k => {
++                        let kc = k32(fb, k)?;
++                        u32_op(fb, BinOp::IAdd, at, kc)?
++                    }
++                };
++                let u64_ = u64_ty(fb)?;
++                let d = fb.convert(ConvOp::UConvert, at, u64_)?;
++                let addr = fb.binary(BinOp::IAdd, self.base, d)?;
++                self.place(fb, addr, ty, load)
++            }
+         }
+     }
+ 
+@@ -496,6 +545,27 @@
+                 let addr = fb.binary(BinOp::IAdd, self.base, d)?;
+                 Ok((self.place(fb, addr, pointee, load)?, align))
+             }
++            Reach::DirectUnbiased => {
++                let (off, align) = match align {
++                    4 | 8 | 16 => (off, align),
++                    _ => {
++                        let mask = k32(fb, !3)?;
++                        (u32_op(fb, BinOp::BitwiseAnd, off, mask)?, 4)
++                    }
++                };
++                let (x, c) = fb.sum_of(off).unwrap_or((off, 0));
++                let off = match c.wrapping_add(at) {
++                    0 => x,
++                    k => {
++                        let kc = k32(fb, k)?;
++                        u32_op(fb, BinOp::IAdd, x, kc)?
++                    }
++                };
++                let u64_ = u64_ty(fb)?;
++                let d = fb.convert(ConvOp::UConvert, off, u64_)?;
++                let addr = fb.binary(BinOp::IAdd, self.base, d)?;
++                Ok((self.place(fb, addr, pointee, load)?, align))
++            }
+         }
+     }
+ 
+--- a/crates/metal2vulkan/src/tests/engine_identity_contain.rs
++++ b/crates/metal2vulkan/src/tests/engine_identity_contain.rs
+@@ -117,6 +117,8 @@
+     const TYPE_POINTER: u32 = 32;
+     const PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+     const CONVERT_U_TO_PTR: u32 = 120;
++    const UCONVERT: u32 = 113;
++    const IADD: u32 = 128;
+     const ACCESS_CHAIN: u32 = 65;
+     const SELECT: u32 = 169;
+     const LOAD: u32 = 61;
+@@ -129,10 +131,25 @@
+         .filter(|(op, i)| *op == TYPE_POINTER && i.get(2) == Some(&PHYSICAL_STORAGE_BUFFER))
+         .map(|(_, i)| i[1])
+         .collect();
+-    let selects: BTreeSet<u32> = insts()
++    let raw_selects: BTreeSet<u32> = insts()
+         .filter(|(op, _)| *op == SELECT)
+         .map(|(_, i)| i[2])
+         .collect();
++    // An identity-domain checked load uses either direct `OpSelect(inb, addr, zero)` or
++    // clamped `OpIAdd(selected_base, OpUConvert(selected_offset))` (both gated by OpSelect).
++    let mut selects = raw_selects.clone();
++    let uconv_sel: BTreeSet<u32> = insts()
++        .filter(|(op, i)| *op == UCONVERT && i.get(3).is_some_and(|v| raw_selects.contains(v)))
++        .map(|(_, i)| i[2])
++        .collect();
++    for (op, i) in insts() {
++        if op == IADD
++            && i.get(3).is_some_and(|v| raw_selects.contains(v))
++            && i.get(4).is_some_and(|v| uconv_sel.contains(v))
++        {
++            selects.insert(i[2]);
++        }
++    }
+     let guarded: BTreeSet<u32> = insts()
+         .filter(|(op, _)| *op == BRANCH_CONDITIONAL)
+         .map(|(_, i)| i[2])
+@@ -420,3 +437,133 @@
+         assert_eq!(zero, vec![0; 16], "{case}: the zero range");
+     }
+ }
++
++/// A checked 1-byte (`i8`) device load stays on the direct zero-page `OpSelect` path (avoiding
++/// `DirectUnbiased` clamped `ldg.a.u8` + post-load `OpSelect`), while a checked 1-byte store
++/// remains control-flow guarded, and out-of-bounds / nil byte loads return zero on the CPU
++/// interpreter without trapping.
++#[test]
++fn subword_byte_load_keeps_direct_zero_page_select_and_contains_oob() {
++    const BYTE_IR: &str = "\
++target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n\
++target triple = \"air64-apple-macosx14.0.0\"\n\
++\n\
++define void @contain_u8(i8 addrspace(1)* %data, i8 addrspace(1)* %out, i32 addrspace(2)* %k, <3 x i32> %tid) {\n\
++entry:\n\
++  %t = extractelement <3 x i32> %tid, i32 0\n\
++  %kv = load i32, i32 addrspace(2)* %k, align 4\n\
++  %i = add i32 %t, %kv\n\
++  %dp = getelementptr inbounds i8, i8 addrspace(1)* %data, i32 %i\n\
++  %v = load i8, i8 addrspace(1)* %dp, align 1\n\
++  %op = getelementptr inbounds i8, i8 addrspace(1)* %out, i32 %t\n\
++  store i8 %v, i8 addrspace(1)* %op, align 1\n\
++  ret void\n\
++}\n\
++\n\
++!air.kernel = !{!10}\n\
++!air.version = !{!17}\n\
++!air.language_version = !{!18}\n\
++!10 = !{void (i8 addrspace(1)*, i8 addrspace(1)*, i32 addrspace(2)*, <3 x i32>)* @contain_u8, !11, !12}\n\
++!11 = !{}\n\
++!12 = !{!13, !14, !15, !16}\n\
++!13 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 1, !\"air.arg_type_align_size\", i32 1, !\"air.arg_type_name\", !\"uchar\", !\"air.arg_name\", !\"data\"}\n\
++!14 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 1, !\"air.arg_type_align_size\", i32 1, !\"air.arg_type_name\", !\"uchar\", !\"air.arg_name\", !\"out\"}\n\
++!15 = !{i32 2, !\"air.buffer\", !\"air.location_index\", i32 2, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"k\"}\n\
++!16 = !{i32 3, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint3\", !\"air.arg_name\", !\"tid\"}\n\
++!17 = !{i32 2, i32 8, i32 0}\n\
++!18 = !{!\"Metal\", i32 4, i32 0, i32 0}\n";
++
++    let dir = std::env::temp_dir().join(format!("m2v-contain-u8-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).expect("scratch");
++    let ll = dir.join("k_u8.ll");
++    std::fs::write(&ll, BYTE_IR).expect("write");
++    let bc = match llvm_assemble(&ll) {
++        Ok(b) => b,
++        Err(AssembleError::Missing(why)) => {
++            let _ = std::fs::remove_dir_all(&dir);
++            eprintln!("SKIPPED: {why}");
++            return;
++        }
++        Err(e) => panic!("contain_u8: {e:?}"),
++    };
++    let _ = std::fs::remove_dir_all(&dir);
++
++    // Structural check: across every identity profile (including those with 8-bit PSB units),
++    // the checked byte load address must come directly from OpSelect (zero-page), NOT from
++    // OpIAdd(checked_base, OpUConvert(safe_at)). Read-only PSB places wrap OpConvertUToPtr in
++    // OpAccessChain into the NonWritable Block struct, so follow both.
++    const SELECT: u32 = 169;
++    const CONVERT_U_TO_PTR: u32 = 120;
++    const ACCESS_CHAIN: u32 = 65;
++    const LOAD: u32 = 61;
++    for (pstem, prof) in identity_profiles() {
++        let (ap, _, _) =
++            compile_kept(&bc, "contain_u8", &prof).unwrap_or_else(|e| panic!("{pstem}: {e}"));
++        link_and_validate(&ap, &prof).unwrap_or_else(|e| panic!("{pstem}: L3: {e}"));
++        assert_eq!(accesses(&ap.module.words), ([1, 1], [1, 0]), "{pstem}");
++        let mut selects = BTreeSet::new();
++        let mut direct_sel_ptrs = BTreeSet::new();
++        let mut direct_sel_loads = 0usize;
++        for (op, i) in insts(&ap.module.words) {
++            match op {
++                SELECT => { selects.insert(i[2]); }
++                CONVERT_U_TO_PTR if selects.contains(&i[3]) => { direct_sel_ptrs.insert(i[2]); }
++                ACCESS_CHAIN if direct_sel_ptrs.contains(&i[3]) => { direct_sel_ptrs.insert(i[2]); }
++                LOAD if direct_sel_ptrs.contains(&i[3]) => { direct_sel_loads += 1; }
++                _ => {}
++            }
++        }
++        assert_eq!(
++            direct_sel_loads, 1,
++            "{pstem}: byte load should stay on direct zero-page OpSelect"
++        );
++    }
++
++    let (stem, p) = identity_profiles()
++        .into_iter()
++        .find(|(s, _)| s == "lavapipe")
++        .expect("lavapipe");
++    let (_, plan, module) =
++        compile_kept(&bc, "contain_u8", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
++
++    // Functional CPU interpreter verification: in-bounds (2 bytes) + past-end OOB (2 bytes -> 0).
++    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
++    for f in &plan.push.fields {
++        let PushLoc::Push { offset } = f.loc else { panic!("spilled"); };
++        let o = offset as usize;
++        match f.field {
++            PushField::SlotGuestBase(s) => {
++                let at = [DATA, OUT, K][s.index as usize];
++                push[o..o + 8].copy_from_slice(&slot_word(at).to_le_bytes());
++            }
++            PushField::SlotBounds(s) => {
++                let (before, length) = [(0u32, 4u32), (0u32, 4u32)][s.index as usize];
++                push[o..o + 4].copy_from_slice(&before.to_le_bytes());
++                push[o + 4..o + 8].copy_from_slice(&length.to_le_bytes());
++            }
++            PushField::ZeroAddress => push[o..o + 8].copy_from_slice(&ZERO.to_le_bytes()),
++            PushField::DispatchRegion => {
++                let region = region_bytes([0; 3], [THREADS, 1, 1], [THREADS, 1, 1]).expect("packs");
++                push[o..o + 32].copy_from_slice(&region);
++            }
++            _ => panic!("unexpected push field {f:?}"),
++        }
++    }
++    let data = vec![0x11u8, 0x22, 0x33, 0x44];
++    let out = vec![0xAAu8; 4];
++    let k_buf = 2u32.to_le_bytes().to_vec();
++    let resources = Resources {
++        buffers: vec![
++            Buffer { slot: None, address: Some(DATA), bytes: data },
++            Buffer { slot: None, address: Some(OUT), bytes: out },
++            Buffer { slot: None, address: Some(K), bytes: k_buf },
++            Buffer { slot: None, address: Some(ZERO), bytes: vec![0u8; 16] },
++        ],
++        push,
++        spec: BTreeMap::from(crate::pipeline::threadgroup_constants([THREADS, 1, 1])),
++    };
++    let done = run(&module, &Config::default(), resources)
++        .unwrap_or_else(|e| panic!("contain_u8 interp: {e:?}"));
++    assert_eq!(done.buffers[1], vec![0x33, 0x44, 0x00, 0x00]);
++    assert!(done.buffers[3].iter().all(|&b| b == 0));
++}
+--- a/crates/metal2vulkan/src/lower/simd/uniform/tests.rs
++++ b/crates/metal2vulkan/src/lower/simd/uniform/tests.rs
+@@ -403,3 +403,104 @@
+         assert_eq!(u, [together], "a loop left per thread: {per_thread}");
+     }
+ }
++
++
++/// A uniform branch wrapping a divergent inner loop whose exit merges into a uniform block's Phi
++/// carrying the same uniform value stays uniform (OPT-1: e.g. FFT stage dispatch with per-thread
++/// butterfly loops), whereas a divergent branch merging two distinct uniform values stays divergent.
++#[test]
++fn phi_from_divergent_subregion_with_identical_uniform_value_is_uniform() {
++    // Positive case: entry --(uniform)--> arm --(divergent loop)--> arm_exit -> merge,
++    //                entry --(uniform)--> skip -> merge,
++    // where Phi in merge receives `c1` from both `arm` (via skip? no: arm_exit & arm_skip) and `c2` from `skip`.
++    let (u, b) = analyze(|fb, t| {
++        let (arm, loop_b, arm_exit, skip, merge, after_then, after_join) = (
++            fb.block(),
++            fb.block(),
++            fb.block(),
++            fb.block(),
++            fb.block(),
++            fb.block(),
++            fb.block(),
++        );
++        let ucond_val = load(fb, t.i32, fb.arg(CONSTANT));
++        let zero = fb.module().const_int(t.i32, 0);
++        let one = fb.module().const_int(t.i32, 1);
++        let two = fb.module().const_int(t.i32, 2);
++        let ucond = icmp(fb, t, IntPredicate::Ne, ucond_val, zero);
++        fb.cond_br(ucond, arm, skip);
++
++        // `arm` is uniform; it branches divergently into `loop_b` or straight to `merge`,
++        // both carrying the exact same uniform value `one` into `merge`.
++        fb.switch_to(arm);
++        let dcond = icmp(fb, t, IntPredicate::Ne, fb.arg(TID), zero);
++        fb.cond_br(dcond, loop_b, merge);
++
++        fb.switch_to(loop_b);
++        fb.br(arm_exit);
++
++        fb.switch_to(arm_exit);
++        fb.br(merge);
++
++        fb.switch_to(skip);
++        fb.br(merge);
++
++        fb.switch_to(merge);
++        let merged = fb.push(
++            t.i32,
++            InstKind::Phi {
++                incoming: Box::new([(one, arm), (one, arm_exit), (two, skip)]),
++                fmf: crate::air::ir::FastMath::NONE,
++            },
++        );
++        let branch_on_phi = icmp(fb, t, IntPredicate::Eq, merged, one);
++        fb.cond_br(branch_on_phi, after_then, after_join);
++
++        fb.switch_to(after_then);
++        fb.br(after_join);
++
++        fb.switch_to(after_join);
++        fb.ret(None);
++        vec![merge, after_then, after_join]
++    });
++    assert!(u.is_uniform(b[0]), "merge block uniform");
++    assert!(u.is_uniform(b[1]), "branch on converged Phi must stay uniform");
++
++    // Negative case: divergent branch from `entry` supplies TWO DIFFERENT uniform values (`one` vs `two`)
++    // into `merge` — must remain divergent!
++    let (u2, b2) = analyze(|fb, t| {
++        let (left, right, merge, after_then, after_join) =
++            (fb.block(), fb.block(), fb.block(), fb.block(), fb.block());
++        let zero = fb.module().const_int(t.i32, 0);
++        let one = fb.module().const_int(t.i32, 1);
++        let two = fb.module().const_int(t.i32, 2);
++        let dcond = icmp(fb, t, IntPredicate::Ne, fb.arg(TID), zero);
++        fb.cond_br(dcond, left, right);
++
++        fb.switch_to(left);
++        fb.br(merge);
++
++        fb.switch_to(right);
++        fb.br(merge);
++
++        fb.switch_to(merge);
++        let merged = fb.push(
++            t.i32,
++            InstKind::Phi {
++                incoming: Box::new([(one, left), (two, right)]),
++                fmf: crate::air::ir::FastMath::NONE,
++            },
++        );
++        let branch_on_phi = icmp(fb, t, IntPredicate::Eq, merged, one);
++        fb.cond_br(branch_on_phi, after_then, after_join);
++
++        fb.switch_to(after_then);
++        fb.br(after_join);
++
++        fb.switch_to(after_join);
++        fb.ret(None);
++        vec![merge, after_then]
++    });
++    assert!(u2.is_uniform(b2[0]), "merge block uniform");
++    assert!(!u2.is_uniform(b2[1]), "Phi merging distinct values across divergent branch MUST be divergent");
++}
+--- a/crates/metal2vulkan/src/library/compiled.rs
++++ b/crates/metal2vulkan/src/library/compiled.rs
+@@ -204,6 +204,12 @@
+     /// is not a kernel.
+     pub fn observes_threadgroup_partition(&self) -> bool {
+         !self.0.kernel.partition_oblivious
++    }
++
++    /// Whether the function, a kernel, observes its SIMD group or quadgroup in any way
++    /// (cross-lane/quad/matrix ops, simdgroup barriers, or simd/quad lane builtins).
++    pub fn observes_simd(&self) -> bool {
++        self.0.kernel.observes_simd
+     }
+ 
+     /// Whether the function, a kernel, is image-only: it samples, gathers or reads a texture, and
+@@ -374,6 +380,9 @@
+     /// `false` for a kernel that does not observe its partition
+     /// ([`partition_oblivious`](Self::partition_oblivious)). Decided as that one is.
+     pub partition_simdgroups: bool,
++    /// The kernel observes its SIMD group or quadgroup (`SimdClass != None` or any simd/quad
++    /// builtin). `false` means the kernel cannot observe SIMD group width.
++    pub observes_simd: bool,
+     /// The kernel reads an image and loads, stores and updates atomically nothing in device
+     /// memory (`pipeline::compile`'s `images`): it samples, gathers or reads a texture, and no
+     /// load, store or atomic, and no call but a texture or sampler operation, goes through a
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -2942,6 +2942,24 @@
+             },
+             partition_oblivious: observed == Partition::Oblivious,
+             partition_simdgroups: observed == Partition::Simdgroups,
++            observes_simd: plan.simd.0 != crate::device::subgroup::SimdClass::None
++                || observed == Partition::Simdgroups
++                || plan.dispatch.as_ref().is_some_and(|d| {
++                    use crate::lower::dispatch::KernelBuiltin as K;
++                    d.builtins.any(|b| {
++                        matches!(
++                            b,
++                            K::ThreadIndexInSimdgroup
++                                | K::SimdgroupIndexInThreadgroup
++                                | K::ThreadsPerSimdgroup
++                                | K::SimdgroupsPerThreadgroup
++                                | K::DispatchSimdgroupsPerThreadgroup
++                                | K::ThreadIndexInQuadgroup
++                                | K::QuadgroupIndexInThreadgroup
++                                | K::QuadgroupsPerThreadgroup
++                        )
++                    })
++                }),
+             image_only: self.image_only,
+         };
+         Ok((plan, kernel))
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1303,7 +1303,7 @@
+     TextureReferenceType { data_type, texture_type, access, depth }
+     KernelFacts {
+         max_total_threads, work_group_size, flat_local_size, static_threadgroup_bytes,
+-        partition_oblivious, partition_simdgroups, image_only,
++        partition_oblivious, partition_simdgroups, observes_simd, image_only,
+     }
+     StrategyCensus { entries }
+     StrategyUse { uses, words }
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -5965,6 +5965,7 @@
+ method	metal2vulkan-runtime::ComputePipelineState::imageblock_memory_length_for_dimensions	pub fn imageblock_memory_length_for_dimensions(&self, _dimensions: [u32; 3]) -> Result<u64, Error>
+ method	metal2vulkan-runtime::ComputePipelineState::max_total_threads_per_threadgroup	pub fn max_total_threads_per_threadgroup(&self) -> u32
+ method	metal2vulkan-runtime::ComputePipelineState::new_visible_function_table	pub fn new_visible_function_table(&self, descriptor: &VisibleFunctionTableDescriptor) -> Result<VisibleFunctionTable, Error>
++method	metal2vulkan-runtime::ComputePipelineState::observes_simd	pub fn observes_simd(&self) -> bool
+ method	metal2vulkan-runtime::ComputePipelineState::precision_notes	pub fn precision_notes(&self) -> Vec<PrecisionNote>
+ method	metal2vulkan-runtime::ComputePipelineState::prepare_dispatch	pub fn prepare_dispatch(&self, dispatch: Dispatch, threads_per_threadgroup: [u32; 3], threadgroup_memory_lengths: &[(u32, u32)], imageblock_size: [u32; 2]) -> Result<(), Error>
+ method	metal2vulkan-runtime::ComputePipelineState::required_threads_per_threadgroup	pub fn required_threads_per_threadgroup(&self) -> [u32; 3]
+@@ -6396,6 +6397,7 @@
+ method	metal2vulkan::library::CompiledFunction::key	pub fn key(&self) -> &FunctionCompileKey
+ method	metal2vulkan::library::CompiledFunction::module_stats	pub fn module_stats(&self) -> ModuleStats
+ method	metal2vulkan::library::CompiledFunction::numbered_samplers	pub fn numbered_samplers(&self) -> &[crate::pipeline::NumberedSampler]
++method	metal2vulkan::library::CompiledFunction::observes_simd	pub fn observes_simd(&self) -> bool
+ method	metal2vulkan::library::CompiledFunction::observes_threadgroup_partition	pub fn observes_threadgroup_partition(&self) -> bool
+ method	metal2vulkan::library::CompiledFunction::precision_notes	pub fn precision_notes(&self) -> &[PrecisionNote]
+ method	metal2vulkan::library::CompiledFunction::reads_resident_roots	pub fn reads_resident_roots(&self) -> bool
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -206,6 +206,8 @@
+     static_threadgroup_memory_length: u32,
+     /// `threadExecutionWidth` (`ComputePipelineMetalInfo`).
+     thread_execution_width: u32,
++    /// Whether the kernel observes its SIMD group or quadgroup (`CompiledFunction::observes_simd`).
++    observes_simd: bool,
+     /// Whether the kernel declares an imageblock, as the compile's kept reflection answers it;
+     /// `None` where the compile kept none.
+     imageblock: Option<bool>,
+@@ -214,11 +216,12 @@
+ }
+ 
+ impl Answers {
+-    /// `pipeline`'s answers, with `imageblock`.
+-    fn of(pipeline: &ComputePipeline, imageblock: Option<bool>) -> Answers {
++    /// `pipeline`'s answers, with `imageblock` and `observes_simd`.
++    fn of(pipeline: &ComputePipeline, imageblock: Option<bool>, observes_simd: bool) -> Answers {
+         Answers {
+             static_threadgroup_memory_length: pipeline.metal_info.static_threadgroup_memory_length,
+             thread_execution_width: pipeline.metal_info.thread_execution_width,
++            observes_simd,
+             imageblock,
+             required_threads_per_threadgroup: [0; 3],
+         }
+@@ -1162,10 +1165,11 @@
+                     // tiles where the variant states them, else at its own size.
+                     Found::Lowered(variant) if !variant.observes_threadgroup_partition() => {
+                         let image_only = variant.is_image_only();
++                        let observes_simd = variant.observes_simd();
+                         let imageblock = declares_imageblock(descriptor, &variant, &budget);
+                         let pipeline = compiled(variant).map_err(Error::translation)?;
+                         let partial = (!grid_tiles(&pipeline)).then_some(Partial::Absent);
+-                        let answers = Answers::of(&pipeline, imageblock);
++                        let answers = Answers::of(&pipeline, imageblock, observes_simd);
+                         let (whole, notes) = made(&core, pipeline, required)?;
+                         (whole, notes, partial, image_only, Some(source), answers)
+                     }
+@@ -1181,9 +1185,10 @@
+                                 );
+                         let plain = (|| {
+                             let plain = lower(&plain).map_err(Error::translation)?;
++                            let observes_simd = plain.observes_simd();
+                             let imageblock = declares_imageblock(descriptor, &plain, &budget);
+                             let plain = compiled(plain).map_err(Error::translation)?;
+-                            let answers = Answers::of(&plain, imageblock);
++                            let answers = Answers::of(&plain, imageblock, observes_simd);
+                             Ok::<_, Error>((made(&core, plain, required)?, answers))
+                         })();
+                         let ((whole, notes), answers) = match plain {
+@@ -1213,7 +1218,7 @@
+                 // the plain module, and runs at its own size.
+                 let partial = (!grid_tiles(&pipeline)).then_some(Partial::Absent);
+                 let imageblock = declares_imageblock(descriptor, function, &budget);
+-                let answers = Answers::of(&pipeline, imageblock);
++                let answers = Answers::of(&pipeline, imageblock, function.observes_simd());
+                 let (whole, notes) = made(&core, pipeline, required)?;
+                 (
+                     whole,
+@@ -2165,6 +2170,11 @@
+         self.inner.compiled.answers.thread_execution_width
+     }
+ 
++    /// Whether the kernel observes its SIMD group or quadgroup (`CompiledFunction::observes_simd`).
++    pub fn observes_simd(&self) -> bool {
++        self.inner.compiled.answers.observes_simd
++    }
++
+     /// `imageblockMemoryLengthForDimensions:`: 0 for a kernel that declares no imageblock, as
+     /// Metal answers, whatever the dimensions.
+     ///
