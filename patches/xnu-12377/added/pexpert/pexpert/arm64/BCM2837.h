@@ -21,6 +21,16 @@
  */
 #define __ARM_PAN_AVAILABLE__     1
 
+/*
+ * Wave-50: SM8750 Oryon (and modern ARMv8.5+ cores) implement FEAT_SSBS2 and
+ * ARMv8 Crypto extensions (AES/PMULL/SHA1/SHA256). Without HAS_ARM_FEAT_SSBS2,
+ * XNU leaves SCTLR_EL1.DSSBS=0 and SPSR_EL1.SSBS=0 for every EL0/EL1 thread,
+ * disabling Speculative Store Bypass hardware-wide (2x-13x IPC loss on Oryon).
+ * Runtime gARM_FEAT_SSBS / ID_AA64PFR1_EL1 guards keep non-SSBS CPUs safe.
+ */
+#define HAS_ARM_FEAT_SSBS2           1
+#define __ARM_V8_CRYPTO_EXTENSIONS__ 1
+
 #define __ARM_ARCH__              8
 #define __ARM_VMSA__              8
 #define __ARM_VFP__               4

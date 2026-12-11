@@ -1,0 +1,272 @@
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -752,9 +752,13 @@
+ 
+ #if __ARM_ARCH_8_5__
+ #define SCTLR_EIS_DEFAULT         (0)
+-#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
+ #else
+ #define SCTLR_EIS_DEFAULT         (SCTLR_EIS)
++#endif
++
++#if __ARM_ARCH_8_5__ || HAS_ARM_FEAT_SSBS2
++#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
++#else
+ #define SCTLR_DSSBS_DEFAULT       (0)
+ #endif
+ 
+@@ -3255,6 +3259,8 @@
+ #define ID_AA64MMFR2_EL1_AT_OFFSET      32
+ #define ID_AA64MMFR2_EL1_AT_MASK        (0xfull << ID_AA64MMFR2_EL1_AT_OFFSET)
+ #define ID_AA64MMFR2_EL1_AT_LSE2_EN     (1ull << ID_AA64MMFR2_EL1_AT_OFFSET)
++#define ID_AA64MMFR2_EL1_CCIDX_OFFSET   20
++#define ID_AA64MMFR2_EL1_CCIDX_MASK     (0xfull << ID_AA64MMFR2_EL1_CCIDX_OFFSET)
+ #define ID_AA64MMFR2_EL1_VARANGE_OFFSET 16
+ #define ID_AA64MMFR2_EL1_VARANGE_MASK   (0xfull << ID_AA64MMFR2_EL1_VARANGE_OFFSET)
+ 
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -949,6 +949,18 @@
+ #endif /* !VMAPPLE */
+ 	LOADER_CHECKPOINT 8		// hakios: MMU enabled and SCTLR read-back matched
+ 
++#if HAS_ARM_FEAT_SSBS2
++	// Wave-50: enable PSTATE.SSBS=1 immediately on cold boot & PSCI wake when FEAT_SSBS2 is present
++	mrs		x0, ID_AA64PFR1_EL1
++	ubfx	x0, x0, #ID_AA64PFR1_EL1_SSBS_OFFSET, #4
++	cmp		x0, #2
++	b.lo	1f
++	mov		x0, #PSR64_SSBS_64
++	msr		S3_3_C4_C2_6, x0
++	isb		sy
++1:
++#endif /* HAS_ARM_FEAT_SSBS2 */
++
+ #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
+ 	/* Watchtower
+ 	 *
+diff --git a/osfmk/arm64/cswitch.s b/osfmk/arm64/cswitch.s
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -59,12 +59,16 @@
+ 	mov		x$1, sp
+ 	str		x$1, [$0, SS64_KERNEL_SP]
+ #if HAS_ARM_FEAT_SSBS2
+-#if APPLEVIRTUALPLATFORM
++#if APPLEVIRTUALPLATFORM || defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	adrp	x$1, EXT(gARM_FEAT_SSBS)@page
+ 	ldrh	w$1, [x$1, EXT(gARM_FEAT_SSBS)@pageoff]
+ 	cbz		x$1, 1f
+ #endif
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	mrs		x$1, S3_3_C4_C2_6
++#else
+ 	mrs		x$1, SSBS
++#endif
+ 	lsr     x$1, x$1, #0 + PSR64_SSBS_SHIFT_64
+ 	strb	w$1, [$0, SS64_KERNEL_SSBS]
+ 1:
+@@ -126,14 +130,18 @@
+ 	ldr		x$1, [$0, SS64_KERNEL_SP]
+ 	mov		sp, x$1
+ #if HAS_ARM_FEAT_SSBS2
+-#if APPLEVIRTUALPLATFORM
++#if APPLEVIRTUALPLATFORM || defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	adrp	x$1, EXT(gARM_FEAT_SSBS)@page
+ 	ldrh	w$1, [x$1, EXT(gARM_FEAT_SSBS)@pageoff]
+ 	cbz		x$1, 1f
+-#endif // APPLEVIRTUALPLATFORM
++#endif // APPLEVIRTUALPLATFORM || ARM64_BOARD_CONFIG_BCM2837
+ 	ldrb	w$1, [$0, SS64_KERNEL_SSBS]
+ 	lsl     x$1, x$1, #0 + PSR64_SSBS_SHIFT_64
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	msr		S3_3_C4_C2_6, x$1
++#else
+ 	msr		SSBS, x$1
++#endif
+ 1:
+ #endif // HAS_ARM_FEAT_SSBS2
+ #if HAS_MTE
+diff --git a/osfmk/arm64/pcb.c b/osfmk/arm64/pcb.c
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -1012,6 +1012,9 @@
+ 	savestate->fp = 0;
+ 	savestate->sp = (uint64_t)kstackptr;
+ 	savestate->pc_was_in_userspace = false;
++#if HAS_ARM_FEAT_SSBS2
++	savestate->ssbs = 1;
++#endif
+ #if defined(HAS_APPLE_PAC)
+ 	/* Sign the initial kernel stack saved state */
+ 	uint64_t intr = ml_pac_safe_interrupts_disable();
+diff --git a/osfmk/arm/cpuid_internal.h b/osfmk/arm/cpuid_internal.h
+--- a/osfmk/arm/cpuid_internal.h
++++ b/osfmk/arm/cpuid_internal.h
+@@ -41,6 +41,7 @@
+ uint32_t machine_read_midr(void);
+ uint32_t machine_read_clidr(void);
+ uint32_t machine_read_ccsidr(void);
++uint64_t machine_read_ccsidr64(void);
+ 
+ // CSSELR_EL1.Level bits position 0b1110.
+ typedef enum {
+diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
+--- a/osfmk/arm/machine_cpuid.c
++++ b/osfmk/arm/machine_cpuid.c
+@@ -61,6 +61,15 @@
+ 	return (uint32_t)ccsidr;
+ }
+ 
++uint64_t
++machine_read_ccsidr64(void)
++{
++	uint64_t ccsidr;
++	__asm__ volatile ("mrs	%0, CCSIDR_EL1"  : "=r" (ccsidr));
++
++	return ccsidr;
++}
++
+ void
+ machine_write_csselr(csselr_cache_level level, csselr_cache_type type)
+ {
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -73,6 +73,46 @@
+ 	uint32_t           value;
+ } arm_cache_ccsidr_info_t;
+ 
++/* W50_CCIDX_PURE_START */
++/*
++ * Wave-50: ARMv8.3+ FEAT_CCIDX 64-bit CCSIDR_EL1 geometry decoder (host-testable, FP_ARITH=0).
++ *   - Legacy 32-bit (ccidx==false): LineSize[2:0], Assoc[12:3], NumSets[27:13], c_type[31:28].
++ *   - FEAT_CCIDX 64-bit (ccidx==true): LineSize[2:0], Assoc[23:3], NumSets[55:32]; [31:28] RES0.
++ */
++static inline uint32_t
++hakios_decode_ccsidr_w50(uint64_t ccsidr, bool ccidx,
++    uint32_t *linesz_out, uint32_t *assoc_out, uint32_t *numsets_out, uint32_t *raw_ctype_out)
++{
++	uint32_t line_exp = (uint32_t)(ccsidr & 0x7ull);
++	uint32_t linesz = 4u * (1u << (line_exp + 2u));
++	uint32_t assoc, numsets, raw_ctype;
++
++	if (ccidx) {
++		assoc = (uint32_t)(((ccsidr >> 3) & 0x1fffffull) + 1ull);
++		numsets = (uint32_t)(((ccsidr >> 32) & 0xffffffull) + 1ull);
++		raw_ctype = 0x4u; /* CACHE_WRITE_BACK: [31:28] are RES0 under FEAT_CCIDX */
++	} else {
++		assoc = (uint32_t)(((ccsidr >> 3) & 0x3ffull) + 1ull);
++		numsets = (uint32_t)(((ccsidr >> 13) & 0x7fffull) + 1ull);
++		raw_ctype = (uint32_t)((ccsidr >> 28) & 0xfull);
++	}
++	if (linesz_out != NULL) {
++		*linesz_out = linesz;
++	}
++	if (assoc_out != NULL) {
++		*assoc_out = assoc;
++	}
++	if (numsets_out != NULL) {
++		*numsets_out = numsets;
++	}
++	if (raw_ctype_out != NULL) {
++		*raw_ctype_out = raw_ctype;
++	}
++	uint64_t total = (uint64_t)numsets * (uint64_t)linesz * (uint64_t)assoc;
++	return (total > 0xffffffffull) ? 0xffffffffu : (uint32_t)total;
++}
++/* W50_CCIDX_PURE_END */
++
+ /* Statics */
+ 
+ static SECURITY_READ_ONLY_LATE(arm_cpu_info_t) cpuid_cpu_info;
+@@ -415,7 +455,12 @@
+ do_cacheid(void)
+ {
+ 	arm_cache_clidr_info_t arm_cache_clidr_info;
+-	arm_cache_ccsidr_info_t arm_cache_ccsidr_info;
++	uint64_t ccsidr_raw;
++	uint32_t c_linesz = 0, c_assoc = 0, c_numsets = 0, raw_ctype = 0, c_size = 0;
++	bool has_ccidx = false;
++#if defined(__arm64__)
++	has_ccidx = ((__builtin_arm_rsr64("ID_AA64MMFR2_EL1") & ID_AA64MMFR2_EL1_CCIDX_MASK) != 0ull);
++#endif
+ 
+ 	/*
+ 	 * We only need to parse cache geometry parameters once per cluster type.
+@@ -444,11 +489,12 @@
+ 	/* Select L1 data/unified cache */
+ 
+ 	machine_write_csselr(CSSELR_L1, CSSELR_DATA_UNIFIED);
+-	arm_cache_ccsidr_info.value = machine_read_ccsidr();
++	ccsidr_raw = has_ccidx ? machine_read_ccsidr64() : (uint64_t)machine_read_ccsidr();
++	c_size = hakios_decode_ccsidr_w50(ccsidr_raw, has_ccidx, &c_linesz, &c_assoc, &c_numsets, &raw_ctype);
+ 
+ 	cpuid_cache_info_p->c_unified = (arm_cache_clidr_info.bits.Ctype1 == 0x4) ? 1 : 0;
+ 
+-	switch (arm_cache_ccsidr_info.bits.c_type) {
++	switch (raw_ctype) {
+ 	case 0x1:
+ 		cpuid_cache_info_p->c_type = CACHE_WRITE_ALLOCATION;
+ 		break;
+@@ -465,14 +511,14 @@
+ 		cpuid_cache_info_p->c_type = CACHE_UNKNOWN;
+ 	}
+ 
+-	cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-	cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++	cpuid_cache_info_p->c_linesz = c_linesz;
++	cpuid_cache_info_p->c_assoc = c_assoc;
+ 
+ 	/* I cache size */
+-	cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_isize = c_size;
+ 
+ 	/* D cache size */
+-	cpuid_cache_info_p->c_dsize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_dsize = c_size;
+ 
+ 
+ 	if ((arm_cache_clidr_info.bits.Ctype3 == 0x4) ||
+@@ -485,11 +531,12 @@
+ 			/* Select L2 data cache */
+ 			machine_write_csselr(CSSELR_L2, CSSELR_DATA_UNIFIED);
+ 		}
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
++		ccsidr_raw = has_ccidx ? machine_read_ccsidr64() : (uint64_t)machine_read_ccsidr();
++		c_size = hakios_decode_ccsidr_w50(ccsidr_raw, has_ccidx, &c_linesz, &c_assoc, &c_numsets, NULL);
+ 
+-		cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+-		cpuid_cache_info_p->c_l2size = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++		cpuid_cache_info_p->c_linesz = c_linesz;
++		cpuid_cache_info_p->c_assoc = c_assoc;
++		cpuid_cache_info_p->c_l2size = c_size;
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+ 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
+ 
+@@ -507,7 +554,7 @@
+ 		 * TODO: Are there any special considerations for our unusual
+ 		 * cache geometries (3MB)?
+ 		 */
+-		vm_cache_geometry_colors = ((arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz) / PAGE_SIZE;
++		vm_cache_geometry_colors = (uint32_t)(((uint64_t)c_numsets * (uint64_t)cpuid_cache_info_p->c_linesz) / PAGE_SIZE);
+ 		kprintf(" vm_cache_geometry_colors: %d\n", vm_cache_geometry_colors);
+ 	} else {
+ 		cpuid_cache_info_p->c_l2size = 0;
+@@ -518,11 +565,9 @@
+ 
+ 	if (cpuid_cache_info_p->c_unified == 0) {
+ 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
+-		uint32_t c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		uint32_t c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++		ccsidr_raw = has_ccidx ? machine_read_ccsidr64() : (uint64_t)machine_read_ccsidr();
+ 		/* I cache size */
+-		cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * c_linesz * c_assoc;
++		cpuid_cache_info_p->c_isize = hakios_decode_ccsidr_w50(ccsidr_raw, has_ccidx, NULL, NULL, NULL, NULL);
+ 	}
+ 
+ 	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {

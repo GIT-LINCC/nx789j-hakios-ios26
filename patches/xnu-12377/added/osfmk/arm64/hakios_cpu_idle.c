@@ -399,7 +399,7 @@ static inline bool
 hakios_should_override_idle_hint_w46(int hint_cpu, uint64_t idle_map, uint64_t prime_mask,
     int pri, int mode, bool panel_dark, bool touch_active, bool compute_burst)
 {
-	if (!panel_dark && mode != 0 && compute_burst && prime_mask != 0ULL && idle_map != 0ULL &&
+	if (!panel_dark && mode != 0 && (compute_burst || mode == 2) && prime_mask != 0ULL && idle_map != 0ULL &&
 	    hint_cpu >= 0 && hint_cpu < 64 && pri >= 31 && pri < 80) {
 		bool hint_is_prime = ((prime_mask >> (unsigned)hint_cpu) & 1ULL) != 0ULL;
 		if (!hint_is_prime && (idle_map & prime_mask) != 0ULL) {

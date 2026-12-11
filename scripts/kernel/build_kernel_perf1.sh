@@ -164,6 +164,7 @@ HOST_SUITES=(
   scripts/kernel/test_sysopt_w47_host.py
   scripts/kernel/test_sysopt_w48_host.py
   scripts/kernel/test_sysopt_w49_host.py
+  scripts/kernel/test_sysopt_w50_host.py
 )
 
 copy_missing_tree() {
@@ -378,6 +379,7 @@ TRACKED_PATCHES=(
   hid-resource-t117.patch
   psci-idle-cpu-sysopt.patch
   sysopt-wave3-sched-vm.patch
+  arm64-ssbs-ccidx-w50.patch
 )
 
 PATCH_FP="$(
@@ -434,7 +436,8 @@ if [ "$NEED_BASE" -eq 1 ]; then
     csops-teamid-entitlement-fallback.patch \
     vfs-hide-jb-apps.patch \
     vm-apple-protect-decrypt-err.patch \
-    sched-w46-upmigrate.patch; do
+    sched-w46-upmigrate.patch \
+    arm64-ssbs-ccidx-w50.patch; do
     echo "  Applying $pf (--fuzz=0)"
     patch -p1 --fuzz=0 -s -d "$XNU" -i "$SRC/$pf"
   done
