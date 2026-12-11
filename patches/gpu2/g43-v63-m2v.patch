@@ -1,0 +1,379 @@
+--- a/metal2vulkan/crates/metal2vulkan-air/src/canon/simd_vote.rs
++++ b/metal2vulkan/crates/metal2vulkan-air/src/canon/simd_vote.rs
+@@ -0,0 +1,318 @@
++//! Expand Apple AIR `simd_vote::all()` / `simd_vote::any()` (and quad equivalents).
++//!
++//! Newer iOS 26 Metal compilers emit:
++//!   - `air.simd_vote_all.i64(i64) -> i1`
++//!   - `air.simd_vote_any.i64(i64) -> i1`
++//!   - `air.quad_vote_all.i16(i16) -> i1`
++//!   - `air.quad_vote_any.i16(i16) -> i1`
++//!
++//! Lowering them here before SCCP keeps `metal2vulkan`'s public API surface untouched and reuses
++//! the existing `air.{simd,quad}_active_threads_mask` handling across uniform, divergent, and
++//! emulated-simdgroup tiers:
++//!   - `*_vote_any(v)` -> `icmp ne v, 0`
++//!   - `*_vote_all(v)` -> `act = *_active_threads_mask(); icmp eq (and v, act), act`
++
++use crate::budget::Meter;
++use crate::error::Error;
++use crate::ir::{
++    ArgIdx, BinOp, Body, CallConv, Callee, FnAttrs, FuncId, Function, InstId, InstKind,
++    IntPredicate, Linkage, ModuleParts, Param, ParamAttrs, Type, TypeId, UnnamedAddr, Value,
++    Visibility,
++};
++
++use super::inline;
++use super::out::Out;
++use super::rewrite::invariant;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++enum VoteOp {
++    SimdAll,
++    SimdAny,
++    QuadAll,
++    QuadAny,
++}
++
++impl VoteOp {
++    fn parse(name: &str) -> Option<Self> {
++        match name {
++            "air.simd_vote_all.i64" => Some(Self::SimdAll),
++            "air.simd_vote_any.i64" => Some(Self::SimdAny),
++            "air.quad_vote_all.i16" => Some(Self::QuadAll),
++            "air.quad_vote_any.i16" => Some(Self::QuadAny),
++            _ => None,
++        }
++    }
++
++    fn bits(self) -> u8 {
++        match self {
++            Self::SimdAll | Self::SimdAny => 64,
++            Self::QuadAll | Self::QuadAny => 16,
++        }
++    }
++
++    fn active_mask_intrinsic(self) -> Option<&'static str> {
++        match self {
++            Self::SimdAll => Some("air.simd_active_threads_mask.i64"),
++            Self::QuadAll => Some("air.quad_active_threads_mask"),
++            Self::SimdAny | Self::QuadAny => None,
++        }
++    }
++}
++
++fn declares_sites(parts: &ModuleParts, m: &mut Meter) -> Result<bool, Error> {
++    for f in parts.funcs.values() {
++        m.tick(1)?;
++        if f.body.is_some() {
++            continue;
++        }
++        let found = parts
++            .symbols
++            .get(f.name)
++            .and_then(|n| std::str::from_utf8(n).ok())
++            .and_then(VoteOp::parse)
++            .is_some();
++        if found {
++            return Ok(true);
++        }
++    }
++    Ok(false)
++}
++
++fn matches_signature(parts: &ModuleParts, ty: TypeId, bits: u8) -> bool {
++    let Some(Type::Function { ret, params, vararg: false }) = parts.types.get(ty) else {
++        return false;
++    };
++    if params.len() != 1 {
++        return false;
++    }
++    matches!(parts.types.get(*ret), Some(Type::Int(1)))
++        && matches!(parts.types.get(params[0]), Some(Type::Int(b)) if *b == bits)
++}
++
++pub(super) fn expand(
++    body: Body,
++    parts: &mut ModuleParts,
++    func: FuncId,
++    m: &mut Meter,
++) -> Result<Body, Error> {
++    if !declares_sites(parts, m)? {
++        return Ok(body);
++    }
++    let mut plans: Vec<(InstId, VoteOp, FuncId)> = Vec::new();
++    for (id, inst) in body.insts.iter() {
++        m.tick(1)?;
++        let InstKind::Call(call) = &inst.kind else {
++            continue;
++        };
++        let Callee::UnknownIntrinsic(decl) = call.callee else {
++            continue;
++        };
++        let Some(f) = parts.funcs.get(decl) else {
++            continue;
++        };
++        let Some(op) = parts
++            .symbols
++            .get(f.name)
++            .and_then(|n| std::str::from_utf8(n).ok())
++            .and_then(VoteOp::parse)
++        else {
++            continue;
++        };
++        if call.args.len() == 1 && matches_signature(parts, f.ty, op.bits()) {
++            m.reserve(&mut plans, 1)?;
++            plans.push((id, op, decl));
++        }
++    }
++    if plans.is_empty() {
++        m.release(plans.capacity() * std::mem::size_of::<(InstId, VoteOp, FuncId)>());
++        return Ok(body);
++    }
++
++    let mut made: Vec<((VoteOp, FuncId), FuncId)> = Vec::new();
++    let mut calls = Vec::new();
++    m.reserve(&mut calls, plans.len())?;
++    for &(id, op, decl) in &plans {
++        let f = match made.iter().find(|(k, _)| *k == (op, decl)) {
++            Some(&(_, f)) => f,
++            None => {
++                let f = build_helper(parts, op, decl, m)?;
++                m.reserve(&mut made, 1)?;
++                made.push(((op, decl), f));
++                f
++            }
++        };
++        calls.push((id, f));
++    }
++    m.release(made.capacity() * std::mem::size_of::<((VoteOp, FuncId), FuncId)>());
++    drop(made);
++    m.release(plans.capacity() * std::mem::size_of::<(InstId, VoteOp, FuncId)>());
++    drop(plans);
++
++    inline::inline_calls(
++        body,
++        parts,
++        func,
++        calls,
++        "an expanded simd vote was not inlined",
++        m,
++    )
++}
++
++fn build_helper(
++    parts: &mut ModuleParts,
++    op: VoteOp,
++    decl: FuncId,
++    m: &mut Meter,
++) -> Result<FuncId, Error> {
++    let ty = parts
++        .funcs
++        .get(decl)
++        .map(|f| f.ty)
++        .ok_or_else(|| invariant("a simd vote declaration out of range"))?;
++    let bits = op.bits();
++    let mut out = Out::new(parts);
++    out.open(None)?;
++    let mask_ty = out.int_ty(bits, m)?;
++    let v = Value::Arg(ArgIdx::new(0));
++    let res = if let Some(active_name) = op.active_mask_intrinsic() {
++        let act = out.intrinsic(active_name, mask_ty, &[], &[], m)?;
++        let masked = out.bin(mask_ty, BinOp::And, v, act, m)?;
++        out.icmp(IntPredicate::Eq, masked, act, m)?
++    } else {
++        let zero = out.int(bits, 0, m)?;
++        out.icmp(IntPredicate::Ne, v, zero, m)?
++    };
++    out.ret(Some(res), m)?;
++    let Out { body, parts, .. } = out;
++    let name = format!("__m2v.simd_vote.{}", parts.funcs.len());
++    let name = parts.symbols.intern(name.as_bytes(), m)?;
++    let f = Function {
++        name,
++        ty,
++        linkage: Linkage::Internal,
++        visibility: Visibility::Default,
++        unnamed_addr: UnnamedAddr::Significant,
++        cconv: CallConv::C,
++        attrs: FnAttrs::default(),
++        ret_attrs: ParamAttrs::default(),
++        params: Box::new([Param::default()]),
++        body: Some(body),
++        section: None,
++        align: None,
++    };
++    parts.funcs.push(f, m)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::budget::Budget;
++    use crate::ir::{Call, FastMath, TailKind};
++
++    fn make_vote_module(intrinsic_name: &str, bits: u8) -> (ModuleParts, FuncId, Body) {
++        let budget = Budget::default();
++        let mut m = Meter::new(&budget);
++        let mut parts = ModuleParts::default();
++        let i1 = parts.types.intern(Type::Int(1), &mut m).unwrap();
++        let it = parts.types.intern(Type::Int(bits), &mut m).unwrap();
++        let fty = parts
++            .types
++            .intern(Type::Function { ret: i1, params: Box::new([it]), vararg: false }, &mut m)
++            .unwrap();
++        let decl_sym = parts.symbols.intern(intrinsic_name.as_bytes(), &mut m).unwrap();
++        let decl = parts
++            .funcs
++            .push(
++                Function {
++                    name: decl_sym,
++                    ty: fty,
++                    linkage: Linkage::External,
++                    visibility: Visibility::Default,
++                    unnamed_addr: UnnamedAddr::Significant,
++                    cconv: CallConv::C,
++                    attrs: FnAttrs::default(),
++                    ret_attrs: ParamAttrs::default(),
++                    params: Box::new([Param::default()]),
++                    body: None,
++                    section: None,
++                    align: None,
++                },
++                &mut m,
++            )
++            .unwrap();
++        let entry_sym = parts.symbols.intern(b"entry", &mut m).unwrap();
++        let body = {
++            let mut out = Out::new(&mut parts);
++            out.open(None).unwrap();
++            let call_val = out
++                .push(
++                    i1,
++                    InstKind::Call(Box::new(Call {
++                        callee: Callee::UnknownIntrinsic(decl),
++                        args: Box::new([Value::Arg(ArgIdx::new(0))]),
++                        fmf: FastMath::default(),
++                        tail: TailKind::default(),
++                        attrs: None,
++                        range: None,
++                    })),
++                    &mut m,
++                )
++                .unwrap();
++            out.ret(Some(call_val), &mut m).unwrap();
++            out.body
++        };
++        let entry = parts
++            .funcs
++            .push(
++                Function {
++                    name: entry_sym,
++                    ty: fty,
++                    linkage: Linkage::External,
++                    visibility: Visibility::Default,
++                    unnamed_addr: UnnamedAddr::Significant,
++                    cconv: CallConv::C,
++                    attrs: FnAttrs::default(),
++                    ret_attrs: ParamAttrs::default(),
++                    params: Box::new([Param::default()]),
++                    body: Some(Body::default()),
++                    section: None,
++                    align: None,
++                },
++                &mut m,
++            )
++            .unwrap();
++        (parts, entry, body)
++    }
++
++    #[test]
++    fn simd_vote_all_and_any_expand_without_unknown_intrinsic() {
++        let budget = Budget::default();
++        for (name, bits, expects_active) in [
++            ("air.simd_vote_all.i64", 64, true),
++            ("air.simd_vote_any.i64", 64, false),
++            ("air.quad_vote_all.i16", 16, true),
++            ("air.quad_vote_any.i16", 16, false),
++        ] {
++            let mut m = Meter::new(&budget);
++            let (mut parts, entry, body) = make_vote_module(name, bits);
++            let expanded = expand(body, &mut parts, entry, &mut m).expect("expand ok");
++            let mut saw_unknown = false;
++            let mut saw_active = false;
++            let mut saw_icmp = false;
++            for (_, inst) in expanded.insts.iter() {
++                match &inst.kind {
++                    InstKind::Call(c) => match c.callee {
++                        Callee::UnknownIntrinsic(_) => saw_unknown = true,
++                        Callee::Air { .. } => saw_active = true,
++                        _ => {}
++                    },
++                    InstKind::ICmp { .. } => saw_icmp = true,
++                    _ => {}
++                }
++            }
++            assert!(!saw_unknown, "{name}: UnknownIntrinsic survived");
++            assert_eq!(saw_active, expects_active, "{name}: active mask mismatch");
++            assert!(saw_icmp, "{name}: expected ICmp");
++        }
++    }
++}
+--- a/metal2vulkan/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/metal2vulkan/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -117,6 +117,7 @@
+ #[cfg(test)]
+ mod dynamic_tests;
+ mod erase;
++mod simd_vote;
+ mod fc;
+ mod fold;
+ mod forward;
+@@ -667,6 +668,8 @@
+     let body = block_read::expand(body, &mut parts, ep.func, m)?;
+     // OpenCL C's vector data loads and stores are their element accesses.
+     let body = vector_data::expand(body, &mut parts, ep.func, m)?;
++    // G43/v63: expand iOS 26 air.{simd,quad}_vote_{all,any} before SCCP & lowering.
++    let body = simd_vote::expand(body, &mut parts, ep.func, m)?;
+     // OpenCL mode: a 1D image's operations are the 2D texture's that Apple's OpenCL binds for it,
+     // but those of an image a 1D texture is bound for.
+     let body = if req.open_cl_mode && matches!(ep.stage, Stage::Kernel { .. }) {
+--- a/metal2vulkan/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/metal2vulkan/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3101,7 +3101,12 @@
+                 continue;
+             }
+             let regions: Vec<vk::ImageCopy> = (copied.iter())
+-                .map(|area| region(area, s.aspects))
++                .flat_map(|area| {
++                    [vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL]
++                        .into_iter()
++                        .filter(move |&aspect| s.aspects.contains(aspect))
++                        .map(move |aspect| region(area, aspect))
++                })
+                 .collect();
+             count += copied.len() as u64;
+             bytes += (copied.iter())
+--- a/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs
++++ b/metal2vulkan/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2155,8 +2155,9 @@
+     fn reads_attachments(&self, core: &Core) -> bool {
+         core.attachment_reads
+             && self.sampled.is_some()
+-            && self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+-            && self.aspects == vk::ImageAspectFlags::COLOR
++            && (self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
++                || (self.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
++                    && self.samples == vk::SampleCountFlags::TYPE_1))
+     }
+ 
+     /// Whether the device makes the shadow of an image of the plan over `shape`: its image format
+@@ -3206,7 +3207,7 @@
+     // it has the attachment feedback loop, else through a copy into the image's shadow. The image
+     // takes the sampled usage for it where shaders do not read the texture.
+     let mut attachment_reads = plan.reads_attachments(core);
+-    let mut looped = attachment_reads && core.feedback_loop;
++    let mut looped = attachment_reads && core.feedback_loop && plan.aspects == vk::ImageAspectFlags::COLOR;
+     let mut image_usage = plan.usage;
+     if attachment_reads {
+         image_usage |= vk::ImageUsageFlags::SAMPLED;

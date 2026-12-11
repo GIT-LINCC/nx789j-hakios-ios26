@@ -1,0 +1,557 @@
+--- a/src/freedreno/vulkan/tu_descriptor_set.h
++++ b/src/freedreno/vulkan/tu_descriptor_set.h
+@@ -426,7 +426,9 @@
+ tu_desc_set_tex_line_offset(uint32_t *desc, uint32_t tex_line_offset)
+ {
+    if (CHIP >= A8XX) {
+-      desc[6] = pkt_field_set(A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET, desc[6], tex_line_offset);
++      /* G27 (r32j): A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET is in bits (matches fd6_view.cc & fd6_gmem.cc),
++       * whereas all tu_desc_set_tex_line_offset callers pass byte pitch. */
++      desc[6] = pkt_field_set(A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET, desc[6], tex_line_offset * 8);
+    } else {
+       desc[2] = pkt_field_set(A6XX_TEX_MEMOBJ_2_PITCH, desc[2], tex_line_offset);
+    }
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -1881,7 +1881,31 @@
+             uint64_t binary_iova)
+ {
+    if (!xs) {
+-      /* shader stage disabled */
++      /* shader stage disabled; G27 (r35b): zero SP_*_BASE on A8XX so HW never fetches stale bases */
++      if (CHIP >= A8XX) {
++         switch (stage) {
++         case MESA_SHADER_VERTEX:
++            crb.add(A6XX_SP_VS_BASE());
++            break;
++         case MESA_SHADER_TESS_CTRL:
++            crb.add(A6XX_SP_HS_BASE());
++            break;
++         case MESA_SHADER_TESS_EVAL:
++            crb.add(A6XX_SP_DS_BASE());
++            break;
++         case MESA_SHADER_GEOMETRY:
++            crb.add(A6XX_SP_GS_BASE());
++            break;
++         case MESA_SHADER_FRAGMENT:
++            crb.add(A6XX_SP_PS_BASE());
++            break;
++         case MESA_SHADER_COMPUTE:
++            crb.add(A6XX_SP_CS_BASE());
++            break;
++         default:
++            break;
++         }
++      }
+       return;
+    }
+ 
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1099,10 +1099,13 @@
+          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
+ 
+-   with_crb (cs, 2 * 5 + 2 * 12) {
++   with_crb (cs, 2 * 5 + 2 * 12 + 2 * 3) {
+       tu6_emit_xs_config<CHIP>(crb, { .vs = vs, .fs = fs });
+       struct tu_pvtmem_config pvtmem = {};
+       tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_VERTEX, vs, &pvtmem, vs_iova);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_TESS_CTRL, NULL, &pvtmem, 0);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_TESS_EVAL, NULL, &pvtmem, 0);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_GEOMETRY, NULL, &pvtmem, 0);
+       tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_FRAGMENT, fs, &pvtmem, fs_iova);
+    }
+ 
+@@ -5220,6 +5223,7 @@
+                        const VkClearRect *pRects)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   cmd->state.rp.clear_attachment_called = true;
+ 
+    for (uint32_t j = 0; j < attachmentCount; j++) {
+       if ((pAttachments[j].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0)
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -520,10 +520,34 @@
+ {
+    /* If there is no format list, we may have to assume that a
+     * UBWC-incompatible format may be used.
+-    * TODO: limit based on compatiblity class
+-    */
+-   if (!fmt_list || !fmt_list->viewFormatCount)
++    * G27 (r28): On A830+ (ubwc_all_formats_compatible), standalone (non-aliased,
++    * single-plane, >=16 bpp uncompressed) mutable color images such as Metal
++    * PixelFormatView render targets remain UBWC-compatible across standard view
++    * formats (opt-out via TU_MUTABLE_UBWC=0).
++    */
++   if (!fmt_list || !fmt_list->viewFormatCount) {
++      static const bool mutable_ubwc = []() {
++         const char *v = getenv("TU_MUTABLE_UBWC");
++         return !v || strcmp(v, "0") != 0;
++      }();
++      if (mutable_ubwc &&
++          dev->physical_device->info->props.ubwc_all_formats_compatible &&
++          !(create_info->flags & (VK_IMAGE_CREATE_ALIAS_BIT |
++                                  VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) &&
++          !vk_format_is_compressed(create_info->format) &&
++          vk_format_get_plane_count(create_info->format) == 1 &&
++          vk_format_get_blocksizebits(create_info->format) >= 16 &&
++          create_info->format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
++          create_info->format != VK_FORMAT_R64_UINT &&
++          create_info->format != VK_FORMAT_R64_SINT &&
++          ubwc_possible(dev, create_info->format, create_info->imageType,
++                        create_info->flags, create_info->usage,
++                        create_info->usage, dev->physical_device->info,
++                        create_info->samples, create_info->mipLevels,
++                        dev->use_z24uint_s8uint))
++         return true;
+       return false;
++   }
+ 
+    for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+       if (!ubwc_possible(dev, fmt_list->pViewFormats[i],
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -333,6 +333,10 @@
+ 
+    /* Track whether conditional predicate for COND_REG_EXEC is changed in draw_cs */
+    bool draw_cs_writes_to_cond_pred;
++   /* G27 (r41-p4): sticky flags for A830 non-FDM tile culling and load/store predication. */
++   bool replay_sensitive;
++   bool clear_attachment_called;
++   bool a830_cond_load_emitted;
+ 
+    /* Track whether there has been a pipeline barrier in the subpass with an
+     * INPUT_ATTACHMENT_READ destination access.
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1593,6 +1593,17 @@
+    } else {
+       /* COND_REG_EXECs are not emitted in non-binning case */
+    }
++}
++
++static inline void
++tu7_test_tile_visibility(struct tu_cs *cs, uint32_t pipe, uint32_t slot)
++{
++   tu_cs_emit_pkt7(cs, CP_REG_TEST, 1);
++   tu_cs_emit(cs, A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET(pipe) |
++                  A6XX_CP_REG_TEST_0_SOURCE(SOURCE_SCRATCH_MEM) |
++                  A6XX_CP_REG_TEST_0_BIT(slot) |
++                  A6XX_CP_REG_TEST_0_PRED_BIT(TU_PREDICATE_LOAD_STORE) |
++                  A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME);
+ }
+ 
+ template <chip CHIP>
+@@ -2190,7 +2201,8 @@
+ 
+ template <chip CHIP>
+ static void
+-tu6_emit_tile_store_cs(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
++tu6_emit_tile_store_cs(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
++                       bool predicate_final_store = false)
+ {
+    const struct tu_render_pass *pass = cmd->state.pass;
+    uint32_t subpass_idx = pass->subpass_count - 1;
+@@ -2206,10 +2218,17 @@
+    tu_set_render_mode<CHIP>(cs, { .mode = RM6_BIN_RESOLVE, .uses_gmem = true });
+ 
+    struct tu_resolve_group resolve_group = {};
++   if (predicate_final_store) {
++      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
++                             CP_COND_REG_EXEC_0_PRED_BIT(TU_PREDICATE_LOAD_STORE));
++   }
+ 
+    tu6_emit_gmem_stores<CHIP>(cmd, cs, &resolve_group, subpass);
+ 
+    tu_emit_resolve_group<CHIP>(cmd, cs, &resolve_group);
++
++   if (predicate_final_store)
++      tu_cond_exec_end(cs);
+ 
+    if (pass->has_fdm)
+       tu_cs_set_writeable(cs, false);
+@@ -3205,6 +3224,14 @@
+    }
+ 
+    cmd->state.fdm_enabled = cmd->state.pass->has_fdm;
++   if (cmd->state.predication_active ||
++       cmd->state.occlusion_query_may_be_running ||
++       cmd->state.prim_counters_running != 0 ||
++       cmd->state.prim_generated_query_running_before_rp ||
++       cmd->state.vtx_stats_query_running_before_rp ||
++       cmd->state.xfb_query_running_before_rp) {
++      cmd->state.rp.replay_sensitive = true;
++   }
+ 
+    cmd->state.fdm_subsampled = false;
+ 
+@@ -3812,7 +3839,9 @@
+                 const struct tu_tile_config *tile,
+                 const VkOffset2D *fdm_offsets,
+                 tu_autotune::rp_ctx_t rp_ctx,
+-                const struct tu_vsc_config *vsc)
++                const struct tu_vsc_config *vsc,
++                bool predicate_final_store = false,
++                bool predicate_final_load = false)
+ {
+    uint32_t tile_idx = (tile->pos.y * vsc->tile_count.width) + tile->pos.x;
+    tu6_emit_tile_select<CHIP>(cmd, &cmd->cs, tile, fdm_offsets);
+@@ -3827,6 +3856,17 @@
+     */
+    if (cmd->state.prim_generated_query_running_before_rp)
+       tu_emit_event_write<CHIP>(cmd, cs, FD_STOP_PRIMITIVE_CTRS);
++
++   if constexpr (CHIP == A8XX) {
++      if (cmd->state.rp.a830_cond_load_emitted) {
++         if (predicate_final_load &&
++             util_is_power_of_two_nonzero(tile->slot_mask)) {
++            tu7_test_tile_visibility(cs, tile->pipe, ffs(tile->slot_mask) - 1);
++         } else {
++            tu7_set_pred_bit(cs, TU_PREDICATE_LOAD_STORE, true);
++         }
++      }
++   }
+ 
+    tu_cs_emit_call(cs, &cmd->draw_cs);
+ 
+@@ -3853,6 +3893,11 @@
+        */
+       tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+       tu_cs_emit(cs, 0x0);
++   }
++
++   if (CHIP >= A7XX && predicate_final_store) {
++      assert(util_is_power_of_two_nonzero(tile->slot_mask));
++      tu7_test_tile_visibility(cs, tile->pipe, ffs(tile->slot_mask) - 1);
+    }
+ 
+    tu_cs_emit_call(cs, &cmd->tile_store_cs);
+@@ -4006,6 +4051,169 @@
+    free(dst);
+ }
+ 
++static bool
++tu_a830_p3_t1_enabled(void)
++{
++   static int cached = -1;
++   if (cached < 0) {
++      const char *v = getenv("TU_A830_P3_T1");
++      cached = (v && strcmp(v, "0") == 0) ? 0 : 1;
++   }
++   return cached != 0;
++}
++
++static bool
++tu_a830_p3_t2_enabled(void)
++{
++   static int cached = -1;
++   if (cached < 0) {
++      const char *v = getenv("TU_A830_P3_T2");
++      cached = (v && strcmp(v, "0") == 0) ? 0 : 1;
++   }
++   return cached != 0;
++}
++
++static bool
++tu_a830_p3_load_enabled(void)
++{
++   static int cached = -1;
++   if (cached < 0) {
++      const char *v = getenv("TU_A830_P3_LOAD");
++      cached = (v && strcmp(v, "0") == 0) ? 0 : 1;
++   }
++   return cached != 0;
++}
++
++template <chip CHIP>
++static bool
++tu_a830_ordinary_single_subpass_eligible(struct tu_cmd_buffer *cmd,
++                                         bool has_fdm)
++{
++   if (CHIP != A8XX)
++      return false;
++   const auto &s = cmd->state;
++   const auto &rp = s.rp;
++   const auto *pass = s.pass;
++   if (!pass || pass->subpass_count != 1)
++      return false;
++   const auto &sp = pass->subpasses[0];
++   const auto &area = s.render_areas[0];
++   return !has_fdm && !pass->has_fdm && !s.fdm_subsampled &&
++          !s.per_layer_render_area && pass->num_views == 0 &&
++          s.framebuffer && s.framebuffer->layers == 1 &&
++          sp.samples == VK_SAMPLE_COUNT_1_BIT && !sp.custom_resolve &&
++          sp.depth_stencil_attachment.attachment == VK_ATTACHMENT_UNUSED &&
++          sp.resolve_count == 0 && sp.unresolve_count == 0 &&
++          !s.suspending && !s.resuming && s.suspend_resume == SR_NONE &&
++          !rp.xfb_used && !rp.has_tess && !rp.replay_sensitive &&
++          !rp.has_prim_generated_query_in_rp && !rp.has_vtx_stats_query_in_rp &&
++          !rp.has_zpass_done_sample_count_write_in_rp &&
++          !s.prim_generated_query_running_before_rp &&
++          !s.vtx_stats_query_running_before_rp &&
++          !s.xfb_query_running_before_rp && s.prim_counters_running == 0 &&
++          !s.occlusion_query_may_be_running && !s.predication_active &&
++          !rp.draw_cs_writes_to_cond_pred &&
++          area.extent.width != 0 && area.extent.height != 0 &&
++          use_hw_binning(cmd);
++}
++
++static uint64_t
++tu_a830_single_backed_lazy_aux_reject_mask(const struct tu_cmd_buffer *cmd,
++                                           uint32_t *out_color0_att)
++{
++   const auto &s = cmd->state;
++   const auto *pass = s.pass;
++   const auto &sp = pass->subpasses[0];
++   uint64_t rej = 0;
++   if (pass->has_cond_load_store) rej |= 1ull << 1;
++   if (s.gmem_layout != TU_GMEM_LAYOUT_FULL) rej |= 1ull << 2;
++   if (sp.color_count == 0) rej |= 1ull << 3;
++   if (rej)
++      return rej;
++   const uint32_t a0 = sp.color_attachments[0].attachment;
++   if (a0 == VK_ATTACHMENT_UNUSED || a0 >= pass->attachment_count)
++      return 1ull << 3;
++   const struct tu_render_pass_attachment &att0 = pass->attachments[a0];
++   const struct tu_image_view *iv0 = s.attachments ? s.attachments[a0] : NULL;
++   if (!iv0 || !iv0->image ||
++       (iv0->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
++       !iv0->image->mem || iv0->image->mem->lazy)
++      return 1ull << 3;
++   if (iv0->image->layout[0].tile_mode == TILE6_LINEAR)
++      return 1ull << 5;
++   if (!att0.gmem || !att0.load || !att0.store || att0.clear_mask != 0 ||
++       att0.load_stencil || att0.store_stencil || att0.will_be_resolved ||
++       att0.samples != VK_SAMPLE_COUNT_1_BIT ||
++       att0.first_subpass_idx != 0 || att0.last_subpass_idx != 0 ||
++       vk_format_is_depth_or_stencil(att0.format))
++      return 1ull << 6;
++   for (uint32_t a = 0; a < pass->attachment_count; ++a) {
++      if (a == a0)
++         continue;
++      const struct tu_render_pass_attachment &att = pass->attachments[a];
++      if (att.store || att.store_stencil || att.will_be_resolved)
++         return 1ull << 4;
++      if (att.gmem) {
++         const struct tu_image_view *iv = s.attachments ? s.attachments[a] : NULL;
++         if (!iv || !iv->image ||
++             (iv->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
++             !iv->image->mem || !iv->image->mem->lazy ||
++             att.load || att.load_stencil ||
++             iv->image == iv0->image)
++            return 1ull << 4;
++      }
++   }
++   if (out_color0_att)
++      *out_color0_att = a0;
++   return 0;
++}
++
++template <chip CHIP>
++static bool
++tu_a830_cond_load_begin_eligible(const struct tu_cmd_buffer *cmd,
++                                 const struct tu_vsc_config *vsc,
++                                 uint32_t *out_color0_att)
++{
++   if (CHIP != A8XX || !tu_a830_p3_load_enabled() || !tu_a830_p3_t2_enabled())
++      return false;
++   if (TU_DEBUG(3D_LOAD) || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
++      return false;
++   if (!vsc || !vsc->binning_possible)
++      return false;
++   const auto &s = cmd->state;
++   const auto *pass = s.pass;
++   if (!pass || pass->subpass_count != 1)
++      return false;
++   const auto &sp = pass->subpasses[0];
++   const auto &area = s.render_areas[0];
++   if (pass->has_fdm || s.fdm_enabled || s.fdm_subsampled ||
++       s.per_layer_render_area || pass->num_views != 0 ||
++       !s.framebuffer || s.framebuffer->layers != 1 ||
++       sp.samples != VK_SAMPLE_COUNT_1_BIT || sp.custom_resolve ||
++       sp.depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED ||
++       sp.resolve_count != 0 || sp.unresolve_count != 0 ||
++       s.suspending || s.resuming || s.suspend_resume != SR_NONE ||
++       s.prim_generated_query_running_before_rp ||
++       s.vtx_stats_query_running_before_rp ||
++       s.xfb_query_running_before_rp || s.prim_counters_running != 0 ||
++       s.occlusion_query_may_be_running || s.predication_active ||
++       area.extent.width == 0 || area.extent.height == 0)
++      return false;
++   return tu_a830_single_backed_lazy_aux_reject_mask(cmd, out_color0_att) == 0;
++}
++
++template <chip CHIP>
++static bool
++tu_a830_predicate_final_store_eligible(const struct tu_cmd_buffer *cmd,
++                                       bool ordinary_eligible)
++{
++   if (!ordinary_eligible || !tu_a830_p3_t2_enabled())
++      return false;
++   uint64_t rej = cmd->state.rp.clear_attachment_called ? (1ull << 0) : 0;
++   rej |= tu_a830_single_backed_lazy_aux_reject_mask(cmd, NULL);
++   return rej == 0;
++}
++
+ template <chip CHIP>
+ static void
+ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
+@@ -4054,13 +4262,21 @@
+    if (has_fdm)
+       tiles = tu_calc_tile_config(cmd, vsc, fdm, fdm_offsets);
+ 
++   const bool ordinary_eligible =
++      tu_a830_ordinary_single_subpass_eligible<CHIP>(cmd, has_fdm);
++   const bool cull_disjoint_bins = ordinary_eligible && tu_a830_p3_t1_enabled();
++   const bool predicate_final_store =
++      tu_a830_predicate_final_store_eligible<CHIP>(cmd, ordinary_eligible);
++   const bool predicate_final_load =
++      cmd->state.rp.a830_cond_load_emitted && predicate_final_store;
++
+    /* Create gmem stores now (at EndRenderPass time)) because they needed to
+     * know whether to allow their conditional execution, which was tied to a
+     * state that was known only at the end of the renderpass.  They will be
+     * called from tu6_render_tile().
+     */
+    tu_cs_begin(&cmd->tile_store_cs);
+-   tu6_emit_tile_store_cs<CHIP>(cmd, &cmd->tile_store_cs);
++   tu6_emit_tile_store_cs<CHIP>(cmd, &cmd->tile_store_cs, predicate_final_store);
+    tu_cs_end(&cmd->tile_store_cs);
+ 
+    tu6_tile_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx, fdm_offsets);
+@@ -4106,10 +4322,13 @@
+                      continue;
+                } else {
+                   tu_calc_bin_visibility(cmd, tile, fdm_offsets);
++                  if (cull_disjoint_bins && tile->visible_views == 0)
++                     continue;
+                   tu_identity_frag_area(cmd, tile);
+                }
+ 
+-               tu6_render_tile<CHIP>(cmd, &cmd->cs, tile, fdm_offsets, rp_ctx, vsc);
++               tu6_render_tile<CHIP>(cmd, &cmd->cs, tile, fdm_offsets, rp_ctx, vsc,
++                                     predicate_final_store, predicate_final_load);
+             }
+             slot_row += tile_row_stride;
+          }
+@@ -5596,6 +5815,12 @@
+    tu_cs_end(&cmd_buffer->draw_cs);
+    tu_cs_end(&cmd_buffer->draw_epilogue_cs);
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++   /* G27 (darwin-gen8-submit-barriers): finish write-combined CS stores on recording core. */
++   if (CHIP >= A8XX)
++      __asm__ volatile("dsb sy" ::: "memory");
++#endif
++
+    return vk_command_buffer_end(&cmd_buffer->vk);
+ }
+ TU_GENX(tu_EndCommandBuffer);
+@@ -6414,6 +6639,9 @@
+    dst->disable_gmem |= src->disable_gmem;
+    dst->sysmem_single_prim_mode |= src->sysmem_single_prim_mode;
+    dst->draw_cs_writes_to_cond_pred |= src->draw_cs_writes_to_cond_pred;
++   dst->replay_sensitive |= src->replay_sensitive;
++   dst->clear_attachment_called |= src->clear_attachment_called;
++   dst->a830_cond_load_emitted |= src->a830_cond_load_emitted;
+    dst->shared_viewport |= src->shared_viewport;
+    dst->read_only_input_attachments |= src->read_only_input_attachments;
+    dst->input_attachment_read_barrier |= src->input_attachment_read_barrier;
+@@ -6884,6 +7112,10 @@
+    }
+ 
+    /* Emit gmem loads that are first used in this subpass. */
++   uint32_t cond_load_att = VK_ATTACHMENT_UNUSED;
++   const bool wrap_color0_load =
++      (subpass_idx == 0) &&
++      tu_a830_cond_load_begin_eligible<CHIP>(cmd, vsc, &cond_load_att);
+    bool emitted_scissor = false;
+    for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
+       struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[i];
+@@ -6892,9 +7124,20 @@
+             tu6_emit_blit_scissor(cmd, cs, 0, true);
+             emitted_scissor = true;
+          }
+-         tu_load_gmem_attachment<CHIP>(cmd, cs, resolve_group, i, i,
+-                                       per_layer_render_area,
+-                                       cond_load_allowed, false);
++         if (wrap_color0_load && i == cond_load_att) {
++            struct tu_resolve_group load_group = {};
++            tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
++                                   CP_COND_REG_EXEC_0_PRED_BIT(TU_PREDICATE_LOAD_STORE));
++            tu_load_gmem_attachment<CHIP>(cmd, cs, &load_group, i, i,
++                                          false, false, false);
++            tu_emit_resolve_group<CHIP>(cmd, cs, &load_group);
++            tu_cond_exec_end(cs);
++            cmd->state.rp.a830_cond_load_emitted = true;
++         } else {
++            tu_load_gmem_attachment<CHIP>(cmd, cs, resolve_group, i, i,
++                                          per_layer_render_area,
++                                          cond_load_allowed, false);
++         }
+       }
+    }
+ 
+@@ -11133,6 +11376,8 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
+    cmd->state.predication_active = true;
++   if (cmd->state.pass)
++      cmd->state.rp.replay_sensitive = true;
+ 
+    struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+ 
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -1439,6 +1439,8 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
+    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
+    assert(query < pool->size);
++   if (cmdbuf->state.pass)
++      cmdbuf->state.rp.replay_sensitive = true;
+ 
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION:
+@@ -2067,6 +2069,8 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
+    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
+    assert(query < pool->size);
++   if (cmdbuf->state.pass)
++      cmdbuf->state.rp.replay_sensitive = true;
+ 
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION:
+@@ -2108,6 +2112,8 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
++   if (cmd->state.pass)
++      cmd->state.rp.replay_sensitive = true;
+ 
+    /* Inside a render pass, just write the timestamp multiple times so that
+     * the user gets the last one if we use GMEM. There isn't really much
+@@ -2189,6 +2195,8 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
++   if (cmd->state.pass)
++      cmd->state.rp.replay_sensitive = true;
+ 
+    struct tu_cs *cs = &cmd->cs;
+ 
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -1127,6 +1127,11 @@
+ 
+    for (unsigned attempt = 0; attempt < 64; attempt++) {
+       NativeAdrenoAbiSubmitReply reply = {};
++#if defined(__aarch64__)
++      /* G27 (darwin-gen8-submit-barriers): complete stores on submitting core before GPU fetch. */
++      if (dev->physical_device->info->chip >= A8XX)
++         __asm__ volatile("dsb sy" ::: "memory");
++#endif
+       kern_return_t kr = dw_call(NativeAdrenoMethodSubmit, &req, sizeof(req), &reply, sizeof(reply));
+       if (kr == KERN_SUCCESS) {
+          *fence = (uint32_t)reply.fence;

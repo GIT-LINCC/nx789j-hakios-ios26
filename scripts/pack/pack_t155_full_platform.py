@@ -65,6 +65,7 @@ EXPECTED_TURNIP_GPU23_SHA = "3fd18bd711eff8f9f8fa2df029e4062996b72d034f1d9b16c49
 EXPECTED_TURNIP_GPU24_SHA = "79a8e9ba4eb1cf229b1fc1030ee9eadec3d81e5d98bc8992f265334427209a38"
 EXPECTED_TURNIP_GPU25_SHA = "0bc454b783f848ae5697d5272323bd644b47f638cb486fbfafb2429dfaaa8b85"
 EXPECTED_TURNIP_GPU26_SHA = "fd0780e142d3f7d8b8144063f32ff137a7dc043cd02c5723958c5d1eede31365"
+EXPECTED_TURNIP_GPU27_SHA = "ada5844c07c73d024170fa7fa17daa08d4501d34b503c8a1a5dea17e9a34e97c"
 EXPECTED_METAL_GPU35_SHA = "b36c926ba594c745df430d9ed663fa343aab19ef844582f394af4ca65e7af8c6"
 EXPECTED_METAL_GPU36_SHA = "11ce7ee079d0d55cd102c81a592f568788f29fd6b4d079db26fa385f8c71d637"
 EXPECTED_METAL_GPU37_SHA = "21391a7ac95b4d0257ad6324f90a6ec1fd1522e4ecaec27baacdcd6e9bdad7a9"
@@ -72,6 +73,7 @@ EXPECTED_METAL_GPU39_SHA = "88daee9547dce77787f367d55a4419f522bcf11a8df6a09d9ae0
 EXPECTED_METAL_GPU40_SHA = "2b134ed2994ca2627e0fdf3e80c23483690a4ee7739b9446821c06f87e8c5f1f"
 EXPECTED_METAL_GPU41_SHA = "3cf19bd25bbea8a7d97539613dd3830e06f417c69c6468150b10049cf6e13465"
 EXPECTED_METAL_GPU42_SHA = "88ca423a7b476bf68530df4b362716d0f74e52d16f4ea768a1a35fb553df9b19"
+EXPECTED_METAL_GPU43_SHA = "7cfb77ca91444075c3bfcbb1f47713d85c79b907820e867aeb60cd5ff4a1e52f"
 EXPECTED_NFCD_BRIDGE_V17_SHA = "417534fe04060a3ab6d406c657dbde96ff70c7cb63eddb048a5a7a31e95e093c"
 EXPECTED_NFCD_BRIDGE_V18_SHA = "5511e2363784843882ff855814b35d29fc66f7f982b39ed98c56354cc9172da7"
 EXPECTED_AUDIOMXD_DYLIB_SHA = "2d87f458174a13c8dd68d861325ba9a48590e1f5a594ea1a268f925fe396732d"
@@ -2785,28 +2787,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--turnip-remote-path",
-        default="/root/hakios-nx789j-gpu/out/libvulkan_freedreno_gpu26.dylib",
-        help="Read-only remote path on xiaoxin to libvulkan_freedreno dylib (default: gpu26)",
+        default="/root/hakios-nx789j-gpu/out/libvulkan_freedreno_gpu27.dylib",
+        help="Read-only remote path on xiaoxin to libvulkan_freedreno dylib (default: gpu27)",
     )
     ap.add_argument(
         "--turnip-sha",
-        default=EXPECTED_TURNIP_GPU26_SHA,
+        default=EXPECTED_TURNIP_GPU27_SHA,
         help="Expected SHA-256 of libvulkan_freedreno dylib",
     )
     ap.add_argument(
         "--metal-remote-path",
-        default="/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu42",
-        help="Read-only remote path on xiaoxin to RedwoodMetal binary (default: gpu42)",
+        default="/root/hakios-nx789j-gpu/out/RedwoodMetal_gpu43",
+        help="Read-only remote path on xiaoxin to RedwoodMetal binary (default: gpu43)",
     )
     ap.add_argument(
         "--metal-sha",
-        default=EXPECTED_METAL_GPU42_SHA,
+        default=EXPECTED_METAL_GPU43_SHA,
         help="Expected SHA-256 of RedwoodMetal binary",
     )
     ap.add_argument(
         "--gpu-tier",
-        default="gpu42-tu26",
-        help="GPU tier label recorded in manifest (default: gpu42-tu26)",
+        default="gpu43-tu27",
+        help="GPU tier label recorded in manifest (default: gpu43-tu27)",
     )
     ap.add_argument(
         "--nfcd-bridge-remote-path",

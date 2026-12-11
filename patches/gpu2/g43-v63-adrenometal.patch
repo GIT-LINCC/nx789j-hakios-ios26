@@ -1,0 +1,435 @@
+--- a/AdrenoMetal/bridge/NativeMetalDepthStencil.rs
++++ b/AdrenoMetal/bridge/NativeMetalDepthStencil.rs
+@@ -0,0 +1,262 @@
++// SPDX-License-Identifier: MIT
++//! Separate Metal depth/stencil attachments over one Vulkan depth/stencil image.
++//! GPU plane copies preserve the original textures; no CPU mapping or format reinterpretation.
++
++use crate::resources::{Buffer, ResourceOptions};
++use crate::texture::{Texture, TextureDescriptor};
++use metal2vulkan::metal::{PixelFormat as P, TextureType, TextureUsage};
++use metal2vulkan::pipeline::RenderPipelineDescriptor;
++use metal2vulkan_runtime as rt;
++use std::sync::{Arc, Mutex};
++
++fn error(what: &'static str) -> impl FnOnce(rt::Error) -> String {
++    move |e| format!("separate depth/stencil {what}: {e:?}")
++}
++
++fn pair(depth: P, stencil: P) -> bool {
++    matches!(depth, P::Depth32Float | P::Depth32FloatStencil8)
++        && matches!(stencil, P::Stencil8 | P::X32Stencil8 | P::Depth32FloatStencil8)
++}
++
++pub fn normalize_pipeline(d: &mut RenderPipelineDescriptor) {
++    if matches!((d.depth_format, d.stencil_format), (Some(a), Some(b)) if a != b && pair(a, b)) {
++        d.depth_format = Some(P::Depth32FloatStencil8);
++        d.stencil_format = Some(P::Depth32FloatStencil8);
++    }
++}
++
++#[derive(Default)]
++pub struct Pool(Mutex<Vec<Arc<Scratch>>>);
++
++struct Scratch {
++    size: [u32; 2],
++    packed: Texture,
++    stencil_view: rt::Texture,
++    _stencil_index: crate::ownership::Reservation,
++    depth_bytes: Buffer,
++    stencil_bytes: Buffer,
++    depth_layout: rt::BufferLayout,
++    stencil_layout: rt::BufferLayout,
++}
++
++impl Scratch {
++    fn new(device: &rt::Device, size: [u32; 2]) -> Result<Self, String> {
++        let mut d = TextureDescriptor::texture_2d(P::Depth32FloatStencil8, size[0] as u64, size[1] as u64, false);
++        d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW;
++        d.resource_options = ResourceOptions::private();
++        let packed = Texture::allocate(device, &d)?;
++        let index = crate::ownership::reserve(device, rt::IndexClass::Texture)?;
++        let stencil_view = (&*packed)
++            .new_texture_view(P::X32Stencil8, TextureType::Type2D, 0..1, 0..1, Some(index.index()))
++            .map_err(error("stencil view"))?;
++        let layout = |bpp: u64| rt::BufferLayout {
++            bytes_per_row: ((size[0] as u64 * bpp + 255) / 256) * 256,
++            ..rt::BufferLayout::default()
++        };
++        let depth_layout = layout(4);
++        let stencil_layout = layout(1);
++        let depth_bytes = Buffer::allocate(device, depth_layout.bytes_per_row * size[1] as u64, ResourceOptions::private(), None)?;
++        let stencil_bytes = Buffer::allocate(device, stencil_layout.bytes_per_row * size[1] as u64, ResourceOptions::private(), None)?;
++        Ok(Self {
++            size,
++            packed,
++            stencil_view,
++            _stencil_index: index,
++            depth_bytes,
++            stencil_bytes,
++            depth_layout,
++            stencil_layout,
++        })
++    }
++}
++
++impl Pool {
++    fn take(&self, device: &rt::Device, size: [u32; 2]) -> Result<Arc<Scratch>, String> {
++        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(at) = cache.iter().position(|entry| entry.size == size) {
++            let entry = cache.remove(at);
++            cache.push(entry.clone());
++            return Ok(entry);
++        }
++        let entry = Arc::new(Scratch::new(device, size)?);
++        // A queue executes its command buffers in order. Reuse across its passes is safe;
++        // every recording keeps its own Arc until completion, including cache eviction.
++        if cache.len() == 2 {
++            cache.remove(0);
++        }
++        cache.push(entry.clone());
++        Ok(entry)
++    }
++}
++
++pub struct Emulation {
++    command: rt::CommandBuffer,
++    scratch: Arc<Scratch>,
++    depth: rt::Texture,
++    stencil: rt::Texture,
++    depth_place: rt::TexturePlace,
++    stencil_place: rt::TexturePlace,
++    depth_identity: usize,
++    stencil_identity: usize,
++    reach: [u32; 3],
++}
++
++impl Emulation {
++    pub fn prepare(
++        pool: &Pool,
++        device: &rt::Device,
++        command: &rt::CommandBuffer,
++        pass: &mut rt::RenderPassDescriptor,
++        depth_identity: usize,
++        stencil_identity: usize,
++    ) -> Result<Self, String> {
++        let depth = pass.depth_attachment.texture.as_ref().ok_or("missing separate depth")?.clone();
++        let stencil = pass.stencil_attachment.texture.as_ref().ok_or("missing separate stencil")?.clone();
++        let (d, s) = (depth.descriptor(), stencil.descriptor());
++        if !pair(d.pixel_format, s.pixel_format) {
++            return Err(format!(
++                "separate depth/stencil formats {:?}/{:?} are not implemented",
++                d.pixel_format, s.pixel_format
++            ));
++        }
++        if d.sample_count != 1
++            || s.sample_count != 1
++            || pass.render_target_array_length > 1
++            || d.texture_type == TextureType::Type3D
++            || s.texture_type == TextureType::Type3D
++            || pass.depth_attachment.resolve_texture.is_some()
++            || pass.stencil_attachment.resolve_texture.is_some()
++        {
++            return Err("separate depth/stencil requires single-sample, non-layered attachments without resolves".into());
++        }
++        let level_size = |t: &rt::Texture, level: u32| {
++            let d = t.descriptor();
++            [
++                d.width.checked_shr(level).unwrap_or(0).max(1),
++                d.height.checked_shr(level).unwrap_or(0).max(1),
++            ]
++        };
++        let ds = level_size(&depth, pass.depth_attachment.level);
++        let ss = level_size(&stencil, pass.stencil_attachment.level);
++        let size = [ds[0].min(ss[0]), ds[1].min(ss[1])];
++        let mut least = size;
++        for color in &pass.color_attachments {
++            if let Some(t) = &color.texture {
++                let own = level_size(t, color.level);
++                least = [least[0].min(own[0]), least[1].min(own[1])];
++            }
++        }
++        let area = [
++            if pass.render_target_width == 0 { least[0] } else { least[0].min(pass.render_target_width) },
++            if pass.render_target_height == 0 { least[1] } else { least[1].min(pass.render_target_height) },
++        ];
++        // Match runtime Pass::reach: preserve all original texels outside the rounded render area.
++        let reach = [
++            ((area[0] + 31) / 32 * 32).min(least[0]),
++            ((area[1] + 31) / 32 * 32).min(least[1]),
++            1,
++        ];
++        let scratch = pool.take(device, size)?;
++        let depth_place = rt::TexturePlace {
++            level: pass.depth_attachment.level,
++            slice: pass.depth_attachment.slice,
++            ..Default::default()
++        };
++        let stencil_place = rt::TexturePlace {
++            level: pass.stencil_attachment.level,
++            slice: pass.stencil_attachment.slice,
++            ..Default::default()
++        };
++        let this = Self {
++            command: command.clone(),
++            scratch,
++            depth,
++            stencil,
++            depth_place,
++            stencil_place,
++            depth_identity,
++            stencil_identity,
++            reach,
++        };
++        // Copy complete source planes even for a Clear load: a shader may read outside the
++        // render area through an attachment's texture, while only reach is cleared/stored.
++        this.copy_planes(false, [size[0], size[1], 1])?;
++        pass.depth_attachment.texture = Some((*this.scratch.packed).clone());
++        pass.stencil_attachment.texture = Some((*this.scratch.packed).clone());
++        pass.depth_attachment.level = 0;
++        pass.depth_attachment.slice = 0;
++        pass.stencil_attachment.level = 0;
++        pass.stencil_attachment.slice = 0;
++        Ok(this)
++    }
++
++    pub fn owner(&self) -> crate::ownership::Owner {
++        self.scratch.clone()
++    }
++
++    pub fn redirected(&self, texture: &Texture) -> Result<Option<&rt::Texture>, String> {
++        let identity = texture.backing_identity();
++        if identity != self.depth_identity && identity != self.stencil_identity {
++            return Ok(None);
++        }
++        if texture.texture_type() != TextureType::Type2D
++            || texture.mipmap_level_count() != 1
++            || texture.array_length() != 1
++            || texture.width() != self.scratch.size[0] as u64
++            || texture.height() != self.scratch.size[1] as u64
++        {
++            return Err("separate depth/stencil attachment feedback view range is not implemented".into());
++        }
++        Ok(Some(if matches!(texture.pixel_format(), P::Stencil8 | P::X32Stencil8) {
++            &self.scratch.stencil_view
++        } else {
++            &self.scratch.packed
++        }))
++    }
++
++    fn copy_planes(&self, back: bool, size: [u32; 3]) -> Result<(), String> {
++        let mut blit = self.command.blit_command_encoder().map_err(error("blit"))?;
++        for (original, place, bytes, layout, option) in [
++            (&self.depth, self.depth_place, &self.scratch.depth_bytes, self.scratch.depth_layout, rt::BlitOption::DepthFromDepthStencil),
++            (&self.stencil, self.stencil_place, &self.scratch.stencil_bytes, self.scratch.stencil_layout, rt::BlitOption::StencilFromDepthStencil),
++        ] {
++            let packed = &*self.scratch.packed;
++            let zero = rt::TexturePlace::default();
++            let (source, from, destination, to) = if back {
++                (packed, zero, original, place)
++            } else {
++                (original, place, packed, zero)
++            };
++            blit.copy_from_texture_to_buffer_with_options(source, from, size, bytes, layout, option)
++                .map_err(error("read plane"))?;
++            blit.copy_from_buffer_with_options(bytes, layout, size, destination, to, option)
++                .map_err(error("write plane"))?;
++        }
++        blit.end_encoding();
++        Ok(())
++    }
++
++    pub fn finish(self) -> Result<(), String> {
++        self.copy_planes(true, self.reach)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_compatible_depth_stencil_pairs_are_normalized() {
++        assert!(pair(P::Depth32Float, P::Stencil8));
++        assert!(pair(P::Depth32FloatStencil8, P::X32Stencil8));
++        assert!(!pair(P::Depth16Unorm, P::Stencil8));
++        assert!(!pair(P::RGBA8Unorm, P::Stencil8));
++        let library = crate::library::Library::from_air(crate::FIXTURE_AIR).unwrap();
++        let vertex = library.new_function_with_name("colored_vertex").unwrap();
++        let mut d = RenderPipelineDescriptor::new(metal2vulkan::pipeline::StageSource::Function(vertex.function_descriptor()));
++        d.depth_format = Some(P::Depth32Float);
++        d.stencil_format = Some(P::Stencil8);
++        normalize_pipeline(&mut d);
++        assert_eq!((d.depth_format, d.stencil_format), (Some(P::Depth32FloatStencil8), Some(P::Depth32FloatStencil8)));
++    }
++}
+--- a/AdrenoMetal/bridge/NativeMetalBridge.rs
++++ b/AdrenoMetal/bridge/NativeMetalBridge.rs
+@@ -34,6 +34,9 @@
+ 
+ #[path = "NativeMetalPipelines.rs"]
+ pub mod pipelines;
++
++#[path = "NativeMetalDepthStencil.rs"]
++pub mod depth_stencil;
+ 
+ #[path = "NativeMetalCapabilities.rs"]
+ pub mod capabilities;
+--- a/AdrenoMetal/bridge/NativeMetalTexture.rs
++++ b/AdrenoMetal/bridge/NativeMetalTexture.rs
+@@ -129,6 +129,10 @@
+     }
+ }
+ impl Texture {
++    pub(crate) fn backing_identity(&self) -> usize {
++        Arc::as_ptr(&self.backing) as usize
++    }
++
+     pub(crate) fn device(&self) -> &rt::Device {
+         &self.device
+     }
+--- a/AdrenoMetal/bridge/NativeMetalObjects.rs
++++ b/AdrenoMetal/bridge/NativeMetalObjects.rs
+@@ -2489,6 +2489,7 @@
+         }
+         out.depth_format = optional_format(d.depth_format)?;
+         out.stencil_format = optional_format(d.stencil_format)?;
++        crate::depth_stencil::normalize_pipeline(&mut out);
+         out.raster_sample_count = d.samples.max(1) as u32;
+         out.input_primitive_topology = raw::<PrimitiveTopologyClass>(d.topology, "topology")?;
+         out.rasterization_enabled = d.rasterization != 0;
+@@ -2990,13 +2991,13 @@
+ 
+ // ---- queues and command buffers ----
+ 
+-pub struct NmbQueue(CommandQueue);
+-pub struct NmbCommandBuffer(CommandBuffer, Device, u64, Arc<Mutex<Vec<Owner>>>, CommandQueue, Mutex<Option<Arc<crate::completion::Completion>>>);
++pub struct NmbQueue(CommandQueue, Arc<crate::depth_stencil::Pool>);
++pub struct NmbCommandBuffer(CommandBuffer, Device, u64, Arc<Mutex<Vec<Owner>>>, CommandQueue, Mutex<Option<Arc<crate::completion::Completion>>>, Arc<crate::depth_stencil::Pool>);
+ static COMMAND_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_queue_new(device: *mut NmbDevice) -> *mut NmbQueue {
+-    guard(std::ptr::null_mut(), || Ok(boxed(NmbQueue(get(device)?.0.new_command_queue(64).map_err(e("queue"))?))))
++    guard(std::ptr::null_mut(), || Ok(boxed(NmbQueue(get(device)?.0.new_command_queue(64).map_err(e("queue"))?, Arc::new(crate::depth_stencil::Pool::default())))))
+ }
+ 
+ #[unsafe(no_mangle)]
+@@ -3032,6 +3033,8 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_new(queue: *mut NmbQueue) -> *mut NmbCommandBuffer {
+     guard(std::ptr::null_mut(), || {
++        let id = COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        let pool = get(queue)?.1.clone();
+         let queue = &get(queue)?.0;
+         let command = queue.command_buffer().map_err(e("command buffer"))?;
+         let owners = Arc::new(Mutex::new(take_owner_vec()));
+@@ -3044,7 +3047,7 @@
+             recycle_owner_vec(taken);
+         }).map_err(e("resource retirement"))?;
+         Ok(boxed(NmbCommandBuffer(command, queue.device().clone(),
+-            COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), owners, queue.clone(), Mutex::new(None))))
++            id, owners, queue.clone(), Mutex::new(None), pool)))
+     })
+ }
+ 
+@@ -3382,6 +3385,7 @@
+     kind: NmbEncoderKind,
+     post_rotate_cb: Option<(CommandBuffer, Device)>,
+     post_rotates: Vec<crate::rotation::PendingRotate>,
++    separated_depth_stencil: Option<crate::depth_stencil::Emulation>,
+ }
+ 
+ enum NmbEncoderKind {
+@@ -3409,6 +3413,7 @@
+             kind: NmbEncoderKind::Compute(cb.0.compute_command_encoder(dispatch).map_err(e("compute encoder"))?),
+             post_rotate_cb: None,
+             post_rotates: Vec::new(),
++            separated_depth_stencil: None,
+         }))
+     })
+ }
+@@ -3422,6 +3427,7 @@
+             kind: NmbEncoderKind::Blit(cb.0.blit_command_encoder().map_err(e("blit encoder"))?),
+             post_rotate_cb: None,
+             post_rotates: Vec::new(),
++            separated_depth_stencil: None,
+         }))
+     })
+ }
+@@ -3557,7 +3563,27 @@
+                 }
+             }
+         }
+-        let encoder = cb.0.render_command_encoder(&pass).map_err(e("render encoder"))?;
++        let mut separated_depth_stencil = None;
++        let encoder = match cb.0.render_command_encoder(&pass) {
++            Ok(encoder) => encoder,
++            Err(metal2vulkan_runtime::Error::Unsupported(metal2vulkan_runtime::Gap::RenderPass {
++                kind: metal2vulkan_runtime::RenderPassKind::DepthStencilViews,
++            })) => {
++                let emulation = crate::depth_stencil::Emulation::prepare(
++                    &cb.6,
++                    &cb.1,
++                    &cb.0,
++                    &mut pass,
++                    get(d.depth.texture)?.0.live()?.backing_identity(),
++                    get(d.stencil.texture)?.0.live()?.backing_identity(),
++                )?;
++                cb.3.lock().unwrap_or_else(|e| e.into_inner()).push(emulation.owner());
++                let encoder = cb.0.render_command_encoder(&pass).map_err(e("packed depth/stencil encoder"))?;
++                separated_depth_stencil = Some(emulation);
++                encoder
++            }
++            Err(error) => return Err(format!("render encoder: {error:?}")),
++        };
+         let post_rotate_cb = if post_rotates.is_empty() {
+             None
+         } else {
+@@ -3568,6 +3594,7 @@
+             kind: NmbEncoderKind::Render(encoder),
+             post_rotate_cb,
+             post_rotates,
++            separated_depth_stencil,
+         }))
+     })
+ }
+@@ -3580,12 +3607,15 @@
+         }
+         // SAFETY: from `boxed`; ending releases it.
+         let encoder = unsafe { Box::from_raw(encoder) };
+-        let NmbEncoder { kind, post_rotate_cb, post_rotates, .. } = *encoder;
++        let NmbEncoder { kind, post_rotate_cb, post_rotates, separated_depth_stencil, .. } = *encoder;
+         match kind {
+             NmbEncoderKind::Compute(c) => c.end_encoding(),
+             NmbEncoderKind::Render(r) => r.end_encoding(),
+             NmbEncoderKind::Blit(b) => b.end_encoding(),
+         };
++        if let Some(separated) = separated_depth_stencil {
++            separated.finish()?;
++        }
+         if let Some((cb, dev)) = post_rotate_cb {
+             for pending in post_rotates {
+                 pending.surface.encode_store(&cb, &dev, &pending.twin)?;
+@@ -3787,7 +3817,11 @@
+         if let Some(ref tex) = texture {
+             tex.refresh_ycbcr_for_use(enc.command_buffer_id)?;
+         }
+-        let texture = texture.as_deref().map(|texture| &**texture);
++        let redirected = match (enc.separated_depth_stencil.as_ref(), texture.as_deref()) {
++            (Some(separated), Some(texture)) => separated.redirected(texture)?,
++            _ => None,
++        };
++        let texture = redirected.or_else(|| texture.as_deref().map(|texture| &**texture));
+         match (&mut enc.kind, stage) {
+             (NmbEncoderKind::Compute(c), COMPUTE) => c.set_texture(texture, index),
+             (NmbEncoderKind::Render(r), VERTEX) => r.set_vertex_texture(texture, index),
+@@ -4398,7 +4432,7 @@
+     guard(std::ptr::null_mut(), || {
+         let count = u32::try_from(count).map_err(e("command queue limit"))?;
+         let queue = get(device)?.0.new_command_queue(count).map_err(e("command queue"))?;
+-        Ok(Box::into_raw(Box::new(NmbQueue(queue))))
++        Ok(Box::into_raw(Box::new(NmbQueue(queue, Arc::new(crate::depth_stencil::Pool::default())))))
+     })
+ }
+ 
