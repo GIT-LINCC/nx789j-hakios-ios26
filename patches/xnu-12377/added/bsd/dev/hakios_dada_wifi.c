@@ -22,6 +22,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include <sys/systm.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
@@ -3669,6 +3670,39 @@ static bool rddm_scanned;
 static const uint8_t *rddm_seg0_va;
 static uint64_t rddm_seg0_pa;
 
+/* Wave-53 persistent RDDM / FW-fault telemetry & instant 5G failover state (zero-PII). */
+LCK_GRP_DECLARE(wifi_rddm_lck_grp, "dwifi_rddm");
+LCK_MTX_DECLARE(wifi_rddm_lock, &wifi_rddm_lck_grp);
+static volatile uint32_t wifi_fw_fault_count;
+static volatile uint32_t wifi_fw_fault_notified;
+static volatile uint32_t wifi_fw_fault_pending;
+static volatile uint32_t wifi_rddm_ee;
+static volatile uint32_t wifi_rddm_mhist;
+static volatile uint32_t wifi_rddm_bhist;
+static volatile uint32_t wifi_rddm_err;
+static volatile uint32_t wifi_rddm_dbg0;
+static volatile uint32_t wifi_rddm_dbg1;
+static volatile uint32_t wifi_rddm_dbg2;
+static volatile uint32_t wifi_rddm_sfr_valid;
+static char wifi_rddm_sfr[128];
+static char wifi_rddm_hint[160];
+
+struct hakios_dada_wifi_rddm_snap {
+	uint32_t rddm_seen;
+	uint32_t fault_count;
+	uint64_t rddm_at_ms;
+	uint32_t last_ee;
+	uint32_t last_mhist;
+	uint32_t last_bhist;
+	uint32_t last_err;
+	uint32_t last_dbg0;
+	uint32_t last_dbg1;
+	uint32_t last_dbg2;
+	uint32_t sfr_valid;
+	char sfr[128];
+	char hint[160];
+};
+
 /* whether `needle` is in `hay` (the kernel has no strstr) */
 static bool
 has(const char *hay, const char *needle)
@@ -3681,6 +3715,163 @@ has(const char *hay, const char *needle)
 		}
 	}
 	return false;
+}
+
+/* ---- Pure Wave-53 WCN7860 L1.1-safe ASPM, deferred dark-wake probe & RDDM telemetry (host-testable, FP_ARITH=0) */
+#define WIFI_W53_WAKE_PROBE_DELAY_MS    60u
+#define WIFI_W53_MHI_EE_RDDM            0x6u
+#define WIFI_W53_EE_POLL_INTERVAL_MS    5000u
+
+static inline bool
+wifi_w53_allow_l12(bool is_nx789j, uint32_t aspm_arg, bool ltr_valid)
+{
+	/*
+	 * Polled ath12k has no Linux mhi_device_get_sync() around MMIO accesses; upstream Linux
+	 * ath12k warns L1.2 REFCLK/PHY power-down triggers MHI M2 bus hangs & MHI_CB_EE_RDDM.
+	 * On NX789J, dadawifi_aspm=2 arms L1 + L1.1 (en=0xa, aspm_armed=1, l1ss=1, <10 us exit);
+	 * dadawifi_aspm>=3 remains explicit opt-in for L1.2.
+	 */
+	return ltr_valid && (!is_nx789j || aspm_arg >= 3u);
+}
+
+static inline bool
+wifi_w53_wake_probe_ready(bool pending, bool dark, bool faulted, uint64_t now_ms_val, uint64_t wake_at_ms)
+{
+	if (!pending || dark || faulted || wake_at_ms == 0ULL || now_ms_val < wake_at_ms) {
+		return false;
+	}
+	return (now_ms_val - wake_at_ms) >= (uint64_t)WIFI_W53_WAKE_PROBE_DELAY_MS;
+}
+
+static inline bool
+wifi_w53_is_mhi_ee_rddm(uint32_t ee)
+{
+	return ee == WIFI_W53_MHI_EE_RDDM;
+}
+
+static inline bool
+wifi_w53_is_fw_fault_log(const char *line)
+{
+	if (line == NULL) {
+		return false;
+	}
+	return has(line, "MHI_CB_EE_RDDM") || has(line, "MHI_CB_FATAL_ERROR") || has(line, "MHI_CB_SYS_ERROR");
+}
+
+static inline void
+wifi_w53_sanitize_ascii(char *dst, size_t dst_sz, const char *src, size_t max_len)
+{
+	size_t out = 0u;
+
+	if (dst == NULL || dst_sz == 0u) {
+		return;
+	}
+	if (src == NULL || max_len == 0u) {
+		dst[0] = '\0';
+		return;
+	}
+	for (size_t i = 0u; i < max_len && src[i] != '\0' && out + 1u < dst_sz; i++) {
+		unsigned char ch = (unsigned char)src[i];
+		if (ch >= 0x20u && ch < 0x7fu && ch != '"' && ch != '\'' && ch != '`' && ch != '\\') {
+			dst[out++] = (char)ch;
+		} else if (ch == '\t' || ch == '\n' || ch == '\r') {
+			if (out > 0u && dst[out - 1u] != ' ') {
+				dst[out++] = ' ';
+			}
+		} else {
+			dst[out++] = '.';
+		}
+	}
+	while (out > 0u && dst[out - 1u] == ' ') {
+		out--;
+	}
+	dst[out] = '\0';
+}
+/* ---- End pure Wave-53 WCN7860 L1.1-safe ASPM, deferred dark-wake probe & RDDM telemetry ---------- */
+
+static void
+wifi_record_mhi_regs(uint32_t ee, uint32_t mhist, uint32_t bhist, uint32_t err,
+    uint32_t dbg0, uint32_t dbg1, uint32_t dbg2)
+{
+	__atomic_store_n(&wifi_rddm_ee, ee, __ATOMIC_RELAXED);
+	__atomic_store_n(&wifi_rddm_mhist, mhist, __ATOMIC_RELAXED);
+	__atomic_store_n(&wifi_rddm_bhist, bhist, __ATOMIC_RELAXED);
+	__atomic_store_n(&wifi_rddm_err, err, __ATOMIC_RELAXED);
+	__atomic_store_n(&wifi_rddm_dbg0, dbg0, __ATOMIC_RELAXED);
+	__atomic_store_n(&wifi_rddm_dbg1, dbg1, __ATOMIC_RELAXED);
+	__atomic_store_n(&wifi_rddm_dbg2, dbg2, __ATOMIC_RELAXED);
+}
+
+static void
+wifi_save_rddm_hint(const char *src, bool overwrite)
+{
+	if (src == NULL || src[0] == '\0') {
+		return;
+	}
+	lck_mtx_lock(&wifi_rddm_lock);
+	if (overwrite || wifi_rddm_hint[0] == '\0') {
+		wifi_w53_sanitize_ascii(wifi_rddm_hint, sizeof(wifi_rddm_hint), src, strlen(src));
+	}
+	lck_mtx_unlock(&wifi_rddm_lock);
+}
+
+static void
+wifi_notify_fw_fault(int reason, const char *src)
+{
+	extern void hakios_dada_wlan_on_fw_fault(int reason) __attribute__((weak));
+	uint64_t ts = now_ms();
+	uint64_t expected = 0ULL;
+
+	if (ts == 0ULL) {
+		ts = 1ULL;
+	}
+	(void)__atomic_compare_exchange_n(&rddm_at, &expected, ts, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	__atomic_store_n(&wifi_fw_fault_pending, 0u, __ATOMIC_RELEASE);
+	if (__atomic_exchange_n(&wifi_fw_fault_notified, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		uint32_t cnt = __atomic_add_fetch(&wifi_fw_fault_count, 1u, __ATOMIC_RELAXED);
+		say("fw-fault (%s, reason=%d, faults=%u): dropping en0 carrier for immediate 5G failover\n",
+		    src != NULL ? src : "rddm", reason, cnt);
+		if (hakios_dada_wlan_on_fw_fault != NULL) {
+			hakios_dada_wlan_on_fw_fault(reason);
+		}
+	}
+}
+
+bool hakios_dada_wifi_is_faulted(void);
+
+bool
+hakios_dada_wifi_is_faulted(void)
+{
+	return __atomic_load_n(&rddm_at, __ATOMIC_ACQUIRE) != 0ULL;
+}
+
+void hakios_dada_wifi_get_rddm_info(struct hakios_dada_wifi_rddm_snap *out);
+
+void
+hakios_dada_wifi_get_rddm_info(struct hakios_dada_wifi_rddm_snap *out)
+{
+	uint64_t at;
+
+	if (out == NULL) {
+		return;
+	}
+	bzero(out, sizeof(*out));
+	at = __atomic_load_n(&rddm_at, __ATOMIC_ACQUIRE);
+	out->rddm_seen = at != 0ULL ? 1u : 0u;
+	out->rddm_at_ms = at;
+	out->fault_count = __atomic_load_n(&wifi_fw_fault_count, __ATOMIC_RELAXED);
+	out->last_ee = __atomic_load_n(&wifi_rddm_ee, __ATOMIC_RELAXED);
+	out->last_mhist = __atomic_load_n(&wifi_rddm_mhist, __ATOMIC_RELAXED);
+	out->last_bhist = __atomic_load_n(&wifi_rddm_bhist, __ATOMIC_RELAXED);
+	out->last_err = __atomic_load_n(&wifi_rddm_err, __ATOMIC_RELAXED);
+	out->last_dbg0 = __atomic_load_n(&wifi_rddm_dbg0, __ATOMIC_RELAXED);
+	out->last_dbg1 = __atomic_load_n(&wifi_rddm_dbg1, __ATOMIC_RELAXED);
+	out->last_dbg2 = __atomic_load_n(&wifi_rddm_dbg2, __ATOMIC_RELAXED);
+	lck_mtx_lock(&wifi_rddm_lock);
+	out->sfr_valid = __atomic_load_n(&wifi_rddm_sfr_valid, __ATOMIC_ACQUIRE);
+	strlcpy(out->sfr, wifi_rddm_sfr, sizeof(out->sfr));
+	strlcpy(out->hint, wifi_rddm_hint, sizeof(out->hint));
+	lck_mtx_unlock(&wifi_rddm_lock);
 }
 
 static void
@@ -3709,6 +3900,10 @@ rddm_scan(void)
 			}
 			sfr[k] = 0;
 			say("rddm: Q6-SFR (+%#x): %s\n", hlen, sfr);
+			lck_mtx_lock(&wifi_rddm_lock);
+			wifi_w53_sanitize_ascii(wifi_rddm_sfr, sizeof(wifi_rddm_sfr), sfr, k);
+			__atomic_store_n(&wifi_rddm_sfr_valid, 1u, __ATOMIC_RELEASE);
+			lck_mtx_unlock(&wifi_rddm_lock);
 		}
 		mem = (const char *)rddm_seg0_va;
 		scan_len = 512u << 10;
@@ -3738,6 +3933,9 @@ rddm_scan(void)
 			line[n] = 0;
 			for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
 				if (has(line, keys[k])) {
+					if (shown == 0u) {
+						wifi_save_rddm_hint(line, true);
+					}
 					say("rddm: +%#llx: %s\n", start, line);
 					shown++;
 					break;
@@ -4006,8 +4204,18 @@ plat_log(int level __unused, const char *line)
 		redwood_tl("dwifi/ath12k: %s\n", line);
 	}
 	trail_keep(line);
-	if (__atomic_load_n(&rddm_at, __ATOMIC_ACQUIRE) == 0 && has(line, "MHI_CB_EE_RDDM")) {
-		__atomic_store_n(&rddm_at, now_ms(), __ATOMIC_RELEASE);
+	if (wifi_w53_is_fw_fault_log(line)) {
+		uint64_t ts = now_ms();
+		if (ts == 0ULL) {
+			ts = 1ULL;
+		}
+		if (!rddm_scanned) {
+			__atomic_store_n(&rddm_at, ts, __ATOMIC_RELEASE);
+		} else if (__atomic_load_n(&rddm_at, __ATOMIC_ACQUIRE) == 0ULL) {
+			__atomic_store_n(&rddm_at, ts, __ATOMIC_RELEASE);
+		}
+		__atomic_store_n(&wifi_fw_fault_pending, 1u, __ATOMIC_RELEASE);
+		wifi_save_rddm_hint(line, false);
 	}
 	if (trace > 0) {
 		link_state(line);
@@ -4843,9 +5051,12 @@ hakios_dada_wifi_post_hot_rst(void)
 		wr(ep_conf + 0x98, rd(ep_conf + 0x98) | 1u << 10);
 		if (rp_l1ss && ep_l1ss && wifi_l1ss_ltr_valid(th)) {
 			uint32_t rp_c1 = 0u, rp_c2 = 0u, ep_c1 = 0u, ep_c2 = 0u;
+			uint32_t aspm_cfg = 0u;
+			(void)PE_parse_boot_argn("dadawifi_aspm", &aspm_cfg, sizeof(aspm_cfg));
+			bool allow_l12 = wifi_w53_allow_l12(is_nx789j_board(), aspm_cfg, true);
 			if (wifi_calc_l1ss_regs_avail_helper(rp_hdr, rd(ep_dbi + 0x180), rd(ep_dbi + 0x184), rd(ep_dbi + 0x188),
 			    ep_hdr, rd(ep_conf + 0x200), rd(ep_conf + 0x204), rd(ep_conf + 0x208),
-			    th, true, &rp_c1, &rp_c2, &ep_c1, &ep_c2)) {
+			    th, allow_l12, &rp_c1, &rp_c2, &ep_c1, &ep_c2)) {
 				/* Keep L1SS enables off during SBL/AMSS boot when ltr==1; driver() re-arms at stage>=6. */
 				if (ltr < 2u) {
 					rp_c1 &= ~0x0fu;
@@ -4906,16 +5117,21 @@ hakios_dada_wifi_quiet_diag(void)
 		if (bhi >= ep_bar_size || bhi == 0xffffffffu) {
 			bhi = 0x100;
 		}
+		uint32_t bhist = rd(ep_mhi + bhi + 0x2c), err = rd(ep_mhi + bhi + 0x30);
+		uint32_t dbg0 = rd(ep_mhi + bhi + 0x34), dbg1 = rd(ep_mhi + bhi + 0x38), dbg2 = rd(ep_mhi + bhi + 0x3c);
 		ee = rd(ep_mhi + bhi + 0x28);
+		wifi_record_mhi_regs(ee, mhist, bhist, err, dbg0, dbg1, dbg2);
 		say("quiet-diag: dev_sol=%u rddm_at=%llu mhist=%#x mhictrl=%#x bhi=%#x ee=%#x bhist=%#x err=%#x dbg=%#x %#x %#x\n",
 		    dev_sol, (unsigned long long)rddm_at, mhist, mhictrl, bhi,
-		    ee, rd(ep_mhi + bhi + 0x2c), rd(ep_mhi + bhi + 0x30),
-		    rd(ep_mhi + bhi + 0x34), rd(ep_mhi + bhi + 0x38), rd(ep_mhi + bhi + 0x3c));
+		    ee, bhist, err, dbg0, dbg1, dbg2);
 		/* Only scan RDDM memory when MHI actually entered RDDM (ee==0x6) or rddm_at was seen;
 		 * NX789J gpio203 (dev_sol) reads 1 even in healthy Mission Mode (ee==0x2). */
-		if ((rddm_at != 0 || ee == 0x6u) && !rddm_scanned) {
-			rddm_scanned = true;
-			rddm_scan();
+		if (rddm_at != 0 || wifi_w53_is_mhi_ee_rddm(ee)) {
+			wifi_notify_fw_fault(-EIO, "quiet-diag");
+			if (!rddm_scanned) {
+				rddm_scanned = true;
+				rddm_scan();
+			}
 		}
 	} else {
 		say("quiet-diag: dev_sol=%u rddm_at=%llu (no ep_mhi)\n",
@@ -4939,12 +5155,19 @@ hakios_dada_wifi_sol_crash(void)
 		uint32_t lnk = rd(ep_dbi + DBI_LINK_CONTROL);
 		uint32_t mhist = rd(ep_mhi + 0x48), mhictrl = rd(ep_mhi + 0x38);
 		uint32_t bhi = rd(ep_mhi + 0x28);
+		uint32_t ee, bhist, err, dbg0, dbg1, dbg2;
 		if (bhi >= ep_bar_size || bhi == 0xffffffffu) {
 			bhi = 0x100;
 		}
+		ee = rd(ep_mhi + bhi + 0x28);
+		bhist = rd(ep_mhi + bhi + 0x2c);
+		err = rd(ep_mhi + bhi + 0x30);
+		dbg0 = rd(ep_mhi + bhi + 0x34);
+		dbg1 = rd(ep_mhi + bhi + 0x38);
+		dbg2 = rd(ep_mhi + bhi + 0x3c);
+		wifi_record_mhi_regs(ee, mhist, bhist, err, dbg0, dbg1, dbg2);
 		say("stuck: diag lnk=%#x mhist=%#x mhictrl=%#x bhi=%#x ee=%#x bhist=%#x err=%#x dbg=%#x %#x %#x\n",
-		    lnk, mhist, mhictrl, bhi, rd(ep_mhi + bhi + 0x28), rd(ep_mhi + bhi + 0x2c),
-		    rd(ep_mhi + bhi + 0x30), rd(ep_mhi + bhi + 0x34), rd(ep_mhi + bhi + 0x38), rd(ep_mhi + bhi + 0x3c));
+		    lnk, mhist, mhictrl, bhi, ee, bhist, err, dbg0, dbg1, dbg2);
 	}
 	/* Never assert gpio202 (HOST_SOL) unless dadawifi_solrddm=1 is explicitly set:
 	 * asserting HOST_SOL drops PCIe0 link and wedges SM8750 USB DWC3 on NX789J.
@@ -4952,9 +5175,11 @@ hakios_dada_wifi_sol_crash(void)
 	 * and instead safely asks MHI for RDDM via MMIO SYS_ERR (capturing Q6-SFR if FW responds). */
 	if (on == 0 || tlmm == 0) {
 		if (norestart != 0) {
+			bool had_rddm = (__atomic_load_n(&rddm_at, __ATOMIC_ACQUIRE) != 0ULL);
 			say("stuck: skipping destructive live PCIe/MHI reset cycle; requesting safe MMIO RDDM capture (dadawifi_norestart=1, dev_sol=%u, rddm_at=%llu)\n",
 			    dev_sol, (unsigned long long)rddm_at);
-			if (rddm_at != 0) {
+			wifi_notify_fw_fault(-EIO, had_rddm ? "wmi-stuck-rddm" : "wmi-stuck-force-rddm");
+			if (had_rddm) {
 				if (!rddm_scanned && now_ms() - rddm_at > 3000 && hp.base_va != 0 && hp.used != 0) {
 					rddm_scanned = true;
 					rddm_scan();
@@ -5182,6 +5407,16 @@ hakios_dada_wifi_cycle(void)
 		(void)cfg_write(0x80000008, 2, ctl & ~0x7000u);
 	}
 	say("ath12k: the chip is back: MHI status %#x, device control %#x\n", rd(ep_mhi + 0x48), ctl & ~0x7000u);
+	{
+		extern void hakios_dada_wlan_on_fw_recovered(void) __attribute__((weak));
+		__atomic_store_n(&rddm_at, 0ULL, __ATOMIC_RELEASE);
+		rddm_scanned = false;
+		__atomic_store_n(&wifi_fw_fault_pending, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&wifi_fw_fault_notified, 0u, __ATOMIC_RELEASE);
+		if (hakios_dada_wlan_on_fw_recovered != NULL) {
+			hakios_dada_wlan_on_fw_recovered();
+		}
+	}
 	say("ath12k: the cycle returns\n");
 }
 
@@ -5800,6 +6035,8 @@ driver(void)
 	uint32_t eff_stage_was = 0u;
 	uint32_t last_assoc_epoch = 0u;
 	bool weak_hold_active = false;
+	bool wake_probe_pending = false;
+	uint64_t last_ee_poll_ms = 0ULL;
 	for (uint32_t i = 0, quiet = 0, burst = 0; ; i++) {
 		struct hakios_dada_wlan_link_hint {
 			uint64_t delivered;
@@ -5813,6 +6050,7 @@ driver(void)
 		extern void hakios_dada_wlan_get_activity(uint64_t *delivered_out, uint64_t *dark_drop_out) __attribute__((weak));
 		extern void hakios_dada_wlan_get_link_hint(struct hakios_dada_wlan_link_hint *out) __attribute__((weak));
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+		extern void hakios_dada_cpu_panel_wake(void) __attribute__((weak));
 		extern void nw_wifi_wake_probe(void) __attribute__((weak));
 		uint64_t prev_deliv = 0ULL, prev_drop = 0ULL, cur_deliv = 0ULL, cur_drop = 0ULL;
 		struct hakios_dada_wlan_link_hint hint;
@@ -5829,6 +6067,7 @@ driver(void)
 				dark_entered_at_ms = now_ms();
 			}
 			dark_wake_at_ms = 0ULL;
+			wake_probe_pending = false;
 		} else if (dark_just_woke) {
 			uint64_t wake_now = now_ms();
 			uint64_t dark_dur = (dark_entered_at_ms != 0ULL && wake_now >= dark_entered_at_ms) ?
@@ -5838,9 +6077,21 @@ driver(void)
 			quiet = 0;
 			dark_wake_at_ms = wake_now;
 			__atomic_fetch_add(&wifi_dark_wakes, 1u, __ATOMIC_RELAXED);
-			if (wifi_wave17_should_wake_probe(true, eff_stage_was, dark_dur) &&
-			    nw_wifi_wake_probe != NULL) {
-				nw_wifi_wake_probe();
+			/* Wave-53: wake CPU governor first so ACV=1 & SN4/MC0/SH0 restore before firing WMI wake probe (60 ms settle). */
+			if (hakios_dada_cpu_panel_wake != NULL) {
+				hakios_dada_cpu_panel_wake();
+			}
+			wake_probe_pending = wifi_wave17_should_wake_probe(true, eff_stage_was, dark_dur);
+		}
+		if (wake_probe_pending) {
+			bool fw_faulted = (__atomic_load_n(&rddm_at, __ATOMIC_ACQUIRE) != 0ULL);
+			if (dark || fw_faulted || dark_wake_at_ms == 0ULL) {
+				wake_probe_pending = false;
+			} else if (wifi_w53_wake_probe_ready(wake_probe_pending, dark, fw_faulted, now_ms(), dark_wake_at_ms)) {
+				wake_probe_pending = false;
+				if (nw_wifi_wake_probe != NULL) {
+					nw_wifi_wake_probe();
+				}
 			}
 		}
 		if ((dark || dark_wake_at_ms != 0ULL) && hakios_dada_wlan_get_activity != NULL) {
@@ -5848,6 +6099,10 @@ driver(void)
 		}
 		int moved = nw_wifi_step();
 
+		/* Wave-53: immediate non-reentrant 5G failover as soon as plat_log() latches MHI RDDM/FATAL/SYS_ERR. */
+		if (__atomic_load_n(&wifi_fw_fault_pending, __ATOMIC_ACQUIRE) != 0u) {
+			wifi_notify_fw_fault(-EIO, "mhi-cb");
+		}
 		hakios_dada_wlan_poll();       /* the station attached once the driver's interface is up */
 		if ((dark || dark_wake_at_ms != 0ULL) && moved && hakios_dada_wlan_get_activity != NULL) {
 			hakios_dada_wlan_get_activity(&cur_deliv, &cur_drop);
@@ -5867,9 +6122,37 @@ driver(void)
 		eff_stage_was = eff_stage;
 		last_assoc_epoch = hint.assoc_epoch;
 
-		if (rddm_at != 0 && !rddm_scanned && now_ms() - rddm_at > 3000) {
-			rddm_scanned = true;
-			rddm_scan();
+		{
+			uint64_t cur_ms = now_ms();
+			uint64_t rddm_ts = __atomic_load_n(&rddm_at, __ATOMIC_ACQUIRE);
+
+			if (rddm_ts != 0ULL) {
+				if (__atomic_load_n(&wifi_fw_fault_notified, __ATOMIC_ACQUIRE) == 0u) {
+					wifi_notify_fw_fault(-EIO, "rddm-latch");
+				}
+				if (!rddm_scanned && cur_ms >= rddm_ts && (cur_ms - rddm_ts) > 3000ULL) {
+					rddm_scanned = true;
+					rddm_scan();
+				}
+			} else if (!dark && eff_stage >= 6u && ep_mhi != 0 && ep_dbi != 0 &&
+			    (last_ee_poll_ms == 0ULL || (cur_ms >= last_ee_poll_ms &&
+			     (cur_ms - last_ee_poll_ms) >= (uint64_t)WIFI_W53_EE_POLL_INTERVAL_MS))) {
+				/* Wave-53 passive 5 s bright-only MHI EE check (0 extra wakeups): catches silent RDDM even without MHI callback log. */
+				last_ee_poll_ms = cur_ms;
+				if (wifi_pcie_link_up_for_cfg(rd(ep_dbi + DBI_PORT_DEBUG1))) {
+					uint32_t bhi = rd(ep_mhi + 0x28);
+					if (bhi >= ep_bar_size || bhi == 0xffffffffu) {
+						bhi = 0x100;
+					}
+					uint32_t ee = rd(ep_mhi + bhi + 0x28);
+					if (wifi_w53_is_mhi_ee_rddm(ee)) {
+						wifi_record_mhi_regs(ee, rd(ep_mhi + 0x48), rd(ep_mhi + bhi + 0x2c),
+						    rd(ep_mhi + bhi + 0x30), rd(ep_mhi + bhi + 0x34),
+						    rd(ep_mhi + bhi + 0x38), rd(ep_mhi + bhi + 0x3c));
+						wifi_notify_fw_fault(-EIO, "mhi-ee-poll");
+					}
+				}
+			}
 		}
 
 		if (!moved) {
@@ -5969,7 +6252,7 @@ driver(void)
 						if (aspm >= 2) {
 							struct wifi_l1ss_plan plan;
 							uint32_t th = is_nx789j_board() ? 0x40960000u : 0x40df0000u;
-							bool allow_l12 = wifi_l1ss_ltr_valid(th);
+							bool allow_l12 = wifi_w53_allow_l12(is_nx789j_board(), aspm, wifi_l1ss_ltr_valid(th));
 							/* PCIe 5.0 sec. 5.5.4: disable ASPM before programming L1SS_CTL2/CTL1. */
 							wr(ep_conf + 0x80, rd(ep_conf + 0x80) & ~3u);
 							wr(ep_dbi + DBI_LINK_CONTROL, rd(ep_dbi + DBI_LINK_CONTROL) & ~3u);

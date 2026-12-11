@@ -85,7 +85,24 @@ struct hakios_dada_wifi_diag {
 	uint32_t boot_ms;
 	uint32_t wake_hold_caps;
 };
+struct hakios_dada_wifi_rddm_snap {
+	uint32_t rddm_seen;
+	uint32_t fault_count;
+	uint64_t rddm_at_ms;
+	uint32_t last_ee;
+	uint32_t last_mhist;
+	uint32_t last_bhist;
+	uint32_t last_err;
+	uint32_t last_dbg0;
+	uint32_t last_dbg1;
+	uint32_t last_dbg2;
+	uint32_t sfr_valid;
+	char sfr[128];
+	char hint[160];
+};
 extern void hakios_dada_wifi_get_diag(struct hakios_dada_wifi_diag *out) __attribute__((weak));
+extern bool hakios_dada_wifi_is_faulted(void) __attribute__((weak));
+extern void hakios_dada_wifi_get_rddm_info(struct hakios_dada_wifi_rddm_snap *out) __attribute__((weak));
 extern int hakios_dada_wifi_verbose(void) __attribute__((weak));
 
 static uint8_t wlan_address[6];
@@ -694,6 +711,79 @@ wlan_format_wifi_stats(char *buf, size_t cap, const struct wlan_wifi_stats_snap 
 }
 /* ---- End pure Wave-2 TX backpressure, roam classifier & telemetry formatter --------------------- */
 
+/* ---- Pure Wave-53 FW-fault / RDDM instant 5G failover helpers (host-testable, FP_ARITH=0) ------- */
+static inline bool __attribute__((unused))
+wlan_w53_should_trigger_failover(bool fw_faulted, bool already_faulted)
+{
+	return fw_faulted && !already_faulted;
+}
+
+static inline int
+wlan_w53_effective_sta_phase(uint32_t raw_state, bool fw_faulted)
+{
+	if (fw_faulted) {
+		return REDWOOD_STA_OFF;
+	}
+	switch (raw_state) {
+	case NW_STA_OFF:
+		return REDWOOD_STA_OFF;
+	case NW_STA_IDLE:
+		return REDWOOD_STA_IDLE;
+	case NW_STA_SCANNING:
+		return REDWOOD_STA_SCANNING;
+	case NW_STA_UP:
+		return REDWOOD_STA_JOINED;
+	default:
+		return REDWOOD_STA_JOINING;
+	}
+}
+
+static inline uint32_t
+wlan_w53_effective_stats_state(uint32_t raw_state, bool fw_faulted)
+{
+	return fw_faulted ? NW_STA_OFF : raw_state;
+}
+
+static inline size_t
+wlan_w53_format_rddm_info(char *buf, size_t cap, bool fw_faulted, uint32_t failovers,
+    const struct hakios_dada_wifi_rddm_snap *rd)
+{
+	int n;
+	uint32_t rddm_seen = rd != NULL ? rd->rddm_seen : 0u;
+	uint32_t faults = rd != NULL ? rd->fault_count : 0u;
+	uint64_t at_ms = rd != NULL ? rd->rddm_at_ms : 0ULL;
+	uint32_t ee = rd != NULL ? rd->last_ee : 0u;
+	uint32_t mhist = rd != NULL ? rd->last_mhist : 0u;
+	uint32_t bhist = rd != NULL ? rd->last_bhist : 0u;
+	uint32_t err = rd != NULL ? rd->last_err : 0u;
+	uint32_t dbg0 = rd != NULL ? rd->last_dbg0 : 0u;
+	uint32_t dbg1 = rd != NULL ? rd->last_dbg1 : 0u;
+	uint32_t dbg2 = rd != NULL ? rd->last_dbg2 : 0u;
+	uint32_t sfr_ok = rd != NULL ? rd->sfr_valid : 0u;
+	const char *sfr = (rd != NULL && rd->sfr[0] != '\0') ? rd->sfr : "none";
+	const char *hint = (rd != NULL && rd->hint[0] != '\0') ? rd->hint : "none";
+
+	if (buf == NULL || cap == 0u) {
+		return 0u;
+	}
+	n = snprintf(buf, cap,
+	    "rddm=%u faulted=%u faults=%u failovers=%u at_ms=%llu "
+	    "ee=%#x mhist=%#x bhist=%#x err=%#x dbg=%#x,%#x,%#x "
+	    "sfr_ok=%u sfr=%s hint=%s",
+	    rddm_seen, fw_faulted ? 1u : 0u, faults, failovers, (unsigned long long)at_ms,
+	    ee, mhist, bhist, err, dbg0, dbg1, dbg2, sfr_ok, sfr, hint);
+	if (n < 0) {
+		buf[0] = '\0';
+		return 0u;
+	}
+	if ((size_t)n >= cap) {
+		buf[cap - 1u] = '\0';
+		return cap - 1u;
+	}
+	return (size_t)n;
+}
+/* ---- End pure Wave-53 FW-fault / RDDM instant 5G failover helpers ------------------------------- */
+
 /* ---- the link behind en0 ---- */
 
 /* Wave-17: 8-slot lock-free CAS linearizer for concurrent scattered multi-mbuf TX (0 mutexes, 0 stack bloat). */
@@ -705,6 +795,7 @@ static uint64_t tx_ring_full, tx_bp_retries, tx_bp_recovered, tx_oom, ctrl_fast_
 static uint64_t ctrl_tx_frames, ctrl_tx_dropped;
 static volatile uint64_t last_ctrl_tx_ms, last_dns_tx_ms, last_traffic_ms, wlan_rssi_ema_state, wlan_rssi_sample_ms;
 static volatile uint32_t rx_batch_pending, wlan_assoc_epoch, wlan_sta_state_cached;
+static volatile uint32_t wlan_fw_faulted, wlan_fw_failover_count;
 static volatile unsigned pkt_log_left, arp_log_left;
 
 static uint64_t cont_ms(void);
@@ -947,7 +1038,8 @@ link_transmit(mbuf_t packet, size_t length)
 	bool ok = false;
 	uint32_t bp_attempt = 0u, oom_attempt = 0u;
 
-	if (packet == NULL || length < 14u || length > REDWOOD_NET_FRAME_MAX || nw_wifi_tx == NULL) {
+	if (packet == NULL || length < 14u || length > REDWOOD_NET_FRAME_MAX || nw_wifi_tx == NULL ||
+	    __atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) != 0u) {
 		__atomic_fetch_add(&tx_dropped, 1ULL, __ATOMIC_RELAXED);
 		return false;
 	}
@@ -1088,7 +1180,7 @@ static void
 ev_join(int result)
 {
 	__atomic_store_n(&ev_join_result, result, __ATOMIC_RELEASE);
-	if (result == NW_RES_OK) {
+	if (result == NW_RES_OK && __atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) == 0u) {
 		bool verbose = hakios_dada_wifi_verbose != NULL && hakios_dada_wifi_verbose() != 0;
 
 		__atomic_store_n(&link_up_ms, cont_ms(), __ATOMIC_RELEASE);
@@ -1148,6 +1240,45 @@ ev_lost(int reason)
 	}
 	say("the network is lost (%d, losses=%u)\n", reason, losses);
 	redwood_sta_lost(ECONNRESET);
+}
+
+void hakios_dada_wlan_on_fw_fault(int reason);
+
+void
+hakios_dada_wlan_on_fw_fault(int reason)
+{
+	if (__atomic_exchange_n(&wlan_fw_faulted, 1u, __ATOMIC_ACQ_REL) != 0u) {
+		return;
+	}
+	uint32_t fo = __atomic_add_fetch(&wlan_fw_failover_count, 1u, __ATOMIC_RELAXED);
+	int32_t code = (reason != 0) ? (int32_t)reason : (int32_t)-EIO;
+
+	__atomic_store_n(&link_up_ms, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&last_air_scan_ms, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&last_ctrl_tx_ms, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&last_dns_tx_ms, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&wlan_rssi_ema_state, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&wlan_rssi_sample_ms, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&wlan_sta_state_cached, NW_STA_OFF, __ATOMIC_RELEASE);
+	__atomic_store_n(&vdev_dirty, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&last_lost_reason, code, __ATOMIC_RELEASE);
+	__atomic_store_n(&last_lost_ms, cont_ms(), __ATOMIC_RELEASE);
+	__atomic_fetch_add(&link_loss_count, 1u, __ATOMIC_RELAXED);
+	redwood_net_link_state(false);
+	say("firmware fault/RDDM (reason=%d, failovers=%u): en0 link downed for immediate 5G failover\n",
+	    code, fo);
+	redwood_sta_lost(EIO);
+}
+
+void hakios_dada_wlan_on_fw_recovered(void);
+
+void
+hakios_dada_wlan_on_fw_recovered(void)
+{
+	if (__atomic_exchange_n(&wlan_fw_faulted, 0u, __ATOMIC_ACQ_REL) != 0u) {
+		__atomic_store_n(&wlan_sta_state_cached, NW_STA_IDLE, __ATOMIC_RELEASE);
+		say("firmware recovered: clearing RDDM fault latch\n");
+	}
 }
 
 static void
@@ -1373,9 +1504,11 @@ sysctl_nx789j_wifi_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 		nw_wifi_status_get(&st);
 	}
 	bool weak_sig = false;
+	bool faulted = (__atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) != 0u) || (wd.rddm_seen != 0u);
+	uint32_t eff_state = wlan_w53_effective_stats_state(st.state, faulted);
 	uint32_t raw_stage = (&nw_wifi_stats != NULL) ? __atomic_load_n(&nw_wifi_stats.stage, __ATOMIC_RELAXED) : 0u;
-	snap.stage = wlan_effective_stage(raw_stage, st.state);
-	snap.state = st.state;
+	snap.stage = wlan_effective_stage(raw_stage, eff_state);
+	snap.state = eff_state;
 	snap.freq_mhz = st.freq_mhz;
 	snap.rssi_dbm = wlan_rssi_sample(&st, &weak_sig, false);
 	snap.aspm_armed = wd.aspm_armed;
@@ -1434,6 +1567,34 @@ sysctl_nx789j_wifi_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_wifi_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_wifi_stats, "A",
     "NX789J WCN7860 Wi-Fi 7 read-only non-PII DMA/ASPM/roam/backpressure telemetry");
+
+static int
+sysctl_nx789j_wifi_rddm_info(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	struct hakios_dada_wifi_rddm_snap rd;
+	char buf[512];
+	size_t len;
+
+	if (req == NULL) {
+		return EINVAL;
+	}
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	bzero(&rd, sizeof(rd));
+	if (hakios_dada_wifi_get_rddm_info != NULL) {
+		hakios_dada_wifi_get_rddm_info(&rd);
+	}
+	len = wlan_w53_format_rddm_info(buf, sizeof(buf),
+	    __atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) != 0u,
+	    __atomic_load_n(&wlan_fw_failover_count, __ATOMIC_RELAXED), &rd);
+	return SYSCTL_OUT(req, buf, len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_wifi_rddm_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_wifi_rddm_info, "A",
+    "NX789J WCN7860 read-only non-PII RDDM/Q6-SFR & 5G failover diagnostics");
 
 /* ---- Pure Wave-1 scan-coalesce & DHCP/RA/handshake guard (host-testable, FP_ARITH=0) ------------ */
 static inline bool
@@ -1538,6 +1699,9 @@ sta_scan(const struct redwood_sta_scan *what)
 	bool touch_active = false;
 	uint32_t sleep_ms = 0;
 
+	if (__atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) != 0u) {
+		return ENETDOWN;
+	}
 	if (what != NULL && what->skip_air) {
 		ms(20);
 		return 0;
@@ -1675,6 +1839,10 @@ sta_join(const struct redwood_sta_join *what)
 
 	if (what == NULL || nw_wifi_connect == NULL) {
 		return what == NULL ? EINVAL : ENXIO;
+	}
+	if (__atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) != 0u) {
+		__atomic_fetch_add(&join_fail_count, 1u, __ATOMIC_RELAXED);
+		return ENETDOWN;
 	}
 	slen = what->ssid_length > 32 ? 32 : what->ssid_length;
 	bssid = memcmp(what->bssid, none, 6) != 0 ? what->bssid : NULL;
@@ -1882,27 +2050,15 @@ sta_state(struct redwood_sta_state *st)
 	struct nw_wifi_status s;
 
 	bzero(st, sizeof(*st));
+	if (__atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) != 0u) {
+		st->phase = wlan_w53_effective_sta_phase(NW_STA_OFF, true);
+		return;
+	}
 	if (nw_wifi_status_get == NULL) {
 		return;
 	}
 	nw_wifi_status_get(&s);
-	switch (s.state) {
-	case NW_STA_OFF:
-		st->phase = REDWOOD_STA_OFF;
-		break;
-	case NW_STA_IDLE:
-		st->phase = REDWOOD_STA_IDLE;
-		break;
-	case NW_STA_SCANNING:
-		st->phase = REDWOOD_STA_SCANNING;
-		break;
-	case NW_STA_UP:
-		st->phase = REDWOOD_STA_JOINED;
-		break;
-	default:
-		st->phase = REDWOOD_STA_JOINING;
-		break;
-	}
+	st->phase = wlan_w53_effective_sta_phase(s.state, false);
 	memcpy(st->bss.bssid, s.bssid, 6);
 	st->bss.ssid_length = s.ssid_len > 32 ? 32 : s.ssid_len;
 	memcpy(st->bss.ssid, s.ssid, st->bss.ssid_length);
@@ -1964,6 +2120,9 @@ hakios_dada_wlan_poll(void)
 	static uint64_t said_at, rssi_at, last_total = ~0ULL;
 	uint64_t now = mach_absolute_time(), ns = 0, rns = 0;
 
+	if (hakios_dada_wifi_is_faulted != NULL && hakios_dada_wifi_is_faulted()) {
+		hakios_dada_wlan_on_fw_fault(-EIO);
+	}
 	/* Wave-5: only acquire net_rx_batch_lock when non-control RX frames were queued since the last flush. */
 	if (__atomic_exchange_n(&rx_batch_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
 		redwood_net_input_flush();
@@ -1977,9 +2136,13 @@ hakios_dada_wlan_poll(void)
 
 			rssi_at = now;
 			bzero(&st, sizeof(st));
-			nw_wifi_status_get(&st);
-			__atomic_store_n(&wlan_sta_state_cached, st.state, __ATOMIC_RELEASE);
-			(void)wlan_rssi_sample(&st, NULL, true);
+			if (__atomic_load_n(&wlan_fw_faulted, __ATOMIC_ACQUIRE) != 0u) {
+				__atomic_store_n(&wlan_sta_state_cached, NW_STA_OFF, __ATOMIC_RELEASE);
+			} else {
+				nw_wifi_status_get(&st);
+				__atomic_store_n(&wlan_sta_state_cached, st.state, __ATOMIC_RELEASE);
+				(void)wlan_rssi_sample(&st, NULL, true);
+			}
 		}
 	}
 	if (!wlan_station_up && &nw_wifi_stats != NULL && nw_wifi_stats.stage >= 6) {
