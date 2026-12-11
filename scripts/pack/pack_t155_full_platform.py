@@ -123,6 +123,55 @@ CMDLINE_RETIRED_DEFAULT_TOKENS = (
     "dadamic=3",
 )
 
+# v58/v59 production live boot-args promoted to default so standard invocations
+# always keep full 1100 MHz Adreno 830, zero-copy scanout, dynamic FB, and Core0 idle
+# (every token remains 100% overridable via --add-boot-arg / --drop-boot-arg).
+DEFAULT_LIVE_ADD_BOOT_ARGS = (
+    "m2v-dyn-fb=1",
+    "tu-autotune=0",
+    "dadagpu_mhz=1100",
+    "dadascan_zc=1",
+    "sample=0",
+    "core0_idle=2",
+)
+DEFAULT_LIVE_DROP_BOOT_ARGS = (
+    "caenv=CA_DISABLE_FILTER_MERGING=1",
+    "dadagpu_mhz=832",
+)
+
+
+def resolve_effective_boot_args(
+    add_boot_args: list[str] | None,
+    drop_boot_args: list[str] | None,
+) -> tuple[list[str], list[str]]:
+    """Merge v58/v59 default live boot-args with explicit CLI overrides."""
+    user_add = list(add_boot_args or [])
+    user_drop = list(drop_boot_args or [])
+    user_drop_set = set(user_drop)
+    user_add_set = set(user_add)
+    user_add_keys = {t.split("=", 1)[0] for t in user_add if "=" in t}
+
+    eff_add: list[str] = []
+    for tok in DEFAULT_LIVE_ADD_BOOT_ARGS:
+        key = tok.split("=", 1)[0] if "=" in tok else tok
+        if tok in user_drop_set or key in user_add_keys:
+            continue
+        eff_add.append(tok)
+    for tok in user_add:
+        if tok not in eff_add:
+            eff_add.append(tok)
+
+    eff_drop: list[str] = []
+    for tok in DEFAULT_LIVE_DROP_BOOT_ARGS:
+        if tok in user_add_set:
+            continue
+        eff_drop.append(tok)
+    for tok in user_drop:
+        if tok not in eff_drop:
+            eff_drop.append(tok)
+
+    return eff_add, eff_drop
+
 # v58 (#883): Minimal on-demand com.apple.passd.plist MachServices required for App Store
 # AMSPaymentSheetTask (strictly strips cloud-store, aps, alloy*, nf-events, and all non-payment services).
 PASSD_ALLOWED_MACH_SERVICES = (
@@ -690,8 +739,9 @@ def build_remote_payload(
     nfcd_sha_str = (nfcd_bridge_expected_sha or "").lower()
     audiomxd_remote_str = audiomxd_dylib_remote_path or ""
     audiomxd_sha_str = (audiomxd_dylib_expected_sha or "").lower()
-    add_args_json = json.dumps(list(add_boot_args or []))
-    drop_args_json = json.dumps(list(drop_boot_args or []))
+    eff_add_boot_args, eff_drop_boot_args = resolve_effective_boot_args(add_boot_args, drop_boot_args)
+    add_args_json = json.dumps(eff_add_boot_args)
+    drop_args_json = json.dumps(eff_drop_boot_args)
     retired_args_json = json.dumps(list(CMDLINE_RETIRED_DEFAULT_TOKENS))
     xpc_sink_w30_json = json.dumps(list(XPC_SINK_ALL_IMMEDIATE_SERVICES))
     xpc_sink_forbid_exact_json = json.dumps(sorted(XPC_SINK_FORBIDDEN_EXACT))
