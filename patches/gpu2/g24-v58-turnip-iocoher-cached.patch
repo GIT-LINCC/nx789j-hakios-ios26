@@ -1,0 +1,115 @@
+--- a/src/freedreno/vulkan/tu_knl_darwin_redwood.h
++++ b/src/freedreno/vulkan/tu_knl_darwin_redwood.h
+@@ -21,6 +21,7 @@
+ #define RW_GEM_CLOSE 0x09u                  /* DRM_IOCTL_GEM_CLOSE */
+ #define RW_SURFACE 0x7eu
+ #define RW_HOST 0x7cu                       /* RedwoodGPU's import of the caller's own pages (kernels from 29 Oct on) */
++#define RW_PARAM_CACHED_COHERENT 0x18u      /* Wave-54: hakios_dada_gpu verified hardware IO-coherency */
+ 
+ struct rw_host_import {                     /* RedwoodGPU.cpp: struct redwood_host */
+    uint64_t address, bytes;
+@@ -44,6 +45,7 @@
+    uint32_t metadata_bytes;
+    bool surface;                            /* an IOSurface's import (selector 0x7e), not a GEM_NEW buffer */
+    bool host;                               /* the caller's own pages (RW_HOST): named in every submission, for the kernel's cache pushes */
++   bool cached;                             /* Wave-54: allocated with MSM_BO_CACHED_COHERENT (CPU kIOMapDefaultCache) */
+    uint32_t refs;                           /* the backend's BOs on this kernel handle: RedwoodGPU gives a surface this client
+                                              * has imported already the same handle again, and one GEM_CLOSE ends it for all */
+    uint64_t submit_gen;                     /* G1/T5: generation tag for O(1) per-submit BO dedup under rw.lock */
+@@ -243,6 +245,27 @@
+    uint64_t iova = b && b->handle ? b->iova : 0;
+    pthread_mutex_unlock(&rw.lock);
+    return iova;
++}
++
++static bool
++rw_bo_is_cached(uint64_t handle)
++{
++   pthread_mutex_lock(&rw.lock);
++   struct rw_bo *b = rw_bo_slot((uint32_t)handle, false);
++   bool cached = b && b->handle && b->cached;
++   pthread_mutex_unlock(&rw.lock);
++   return cached;
++}
++
++static inline bool
++rw_cached_coherent_allowed(void)
++{
++   static int enabled = -1;
++   if (unlikely(enabled < 0)) {
++      const char *e = getenv("TU_DARWIN_NO_CACHED_COHERENT");
++      enabled = (e && *e == '1') ? 0 : 1;
++   }
++   return enabled != 0;
+ }
+ 
+ /* A buffer the kernel made: its address, kept by handle. */
+@@ -499,20 +522,36 @@
+       d->ubwc_swizzle = (uint32_t)rw_param(MSM_PARAM_UBWC_SWIZZLE, 0x6);
+       d->macrotile_mode = (uint32_t)rw_param(MSM_PARAM_MACROTILE_MODE, 1);
+       d->ubwc_version = 0;                  /* no UBWC until the kernel says what the display reads */
+-      d->flags = 0;                         /* the kernel places buffers */
++      d->flags = (rw_cached_coherent_allowed() && rw_param(RW_PARAM_CACHED_COHERENT, 0) != 0)
++                 ? NativeAdrenoDeviceCachedCoherent : 0;
+       return KERN_SUCCESS;
+    }
+    case NativeAdrenoMethodBoAlloc: {
+       const NativeAdrenoAbiBoAlloc *a = (const NativeAdrenoAbiBoAlloc *)in;
+       NativeAdrenoAbiBoAllocReply *r = (NativeAdrenoAbiBoAllocReply *)out;
+-      struct drm_msm_gem_new req = {.size = a->bytes, .flags = MSM_BO_WC};
++      /* Wave-54: contiguous bit 31 is Redwood-internal only (never sent over NativeAdreno wire ABI). */
++      const bool want_cached = (a->contiguous & 0x80000000u) != 0u;
++      bool got_cached = want_cached;
++      struct drm_msm_gem_new req = {.size = a->bytes, .flags = want_cached ? MSM_BO_CACHED_COHERENT : MSM_BO_WC};
+       kern_return_t kr = rw_raw(RW_SEL(DRM_MSM_GEM_NEW), &req, sizeof(req));
++      if (kr != KERN_SUCCESS && want_cached) {
++         got_cached = false;
++         req = (struct drm_msm_gem_new){.size = a->bytes, .flags = MSM_BO_WC};
++         kr = rw_raw(RW_SEL(DRM_MSM_GEM_NEW), &req, sizeof(req));
++      }
+       if (kr != KERN_SUCCESS)
+          return kr;
+       if ((kr = rw_note_bo(req.handle, a->bytes)) != KERN_SUCCESS) {
+          struct drm_gem_close c = {.handle = req.handle};
+          rw_raw(RW_GEM_CLOSE, &c, sizeof(c));
+          return kr;
++      }
++      if (got_cached) {
++         pthread_mutex_lock(&rw.lock);
++         struct rw_bo *b = rw_bo_slot(req.handle, false);
++         if (b && b->handle == req.handle)
++            b->cached = true;
++         pthread_mutex_unlock(&rw.lock);
+       }
+       r->handle = req.handle;
+       return KERN_SUCCESS;
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -478,7 +478,14 @@
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   NativeAdrenoAbiBoAlloc alloc = {.bytes = size, .align_log2 = 12, .contiguous = 0};
++   const bool rw_cached = dw.redwood &&
++                          !!(mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
++                          dev->physical_device->has_cached_coherent_memory;
++   NativeAdrenoAbiBoAlloc alloc = {
++      .bytes = size,
++      .align_log2 = 12,
++      .contiguous = rw_cached ? 0x80000000u : 0u,
++   };
+    NativeAdrenoAbiBoAllocReply reply = {};
+    kern_return_t kr = dw_call(NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply));
+    if (kr != KERN_SUCCESS) {
+@@ -626,7 +633,10 @@
+    /* IOUserClient::mapClientMemory64 takes the cache mode from THESE flags, not from the descriptor the driver returns, so a plain
+     * kIOMapAnywhere would give a cached mapping of memory the GPU reads non-cacheable. Write combine is Normal non-cacheable: the
+     * GPU sees CPU writes after a barrier, and memcpy/unaligned stores stay legal (device-memory mappings fault on those). */
+-   uint32_t options = (placed_addr ? 0 : kIOMapAnywhere) | kIOMapWriteCombineCache;
++   const bool cached_cpu = dw.redwood ? rw_bo_is_cached(bo->darwin_handle)
++                                      : !!(dw.params.flags & NativeAdrenoParamsOwnedCoherent);
++   uint32_t options = (placed_addr ? 0 : kIOMapAnywhere) |
++                      (cached_cpu ? kIOMapDefaultCache : kIOMapWriteCombineCache);
+    kr = IOConnectMapMemory64(dw.conn, reply.token, mach_task_self(), &address, &length, options);
+    if (kr != KERN_SUCCESS || !address || length < bo->size) {
+       NativeAdrenoAbiBoCpuUnmap undo = {.handle = bo->darwin_handle, .token = reply.token};

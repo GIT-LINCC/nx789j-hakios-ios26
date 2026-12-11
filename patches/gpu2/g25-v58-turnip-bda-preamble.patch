@@ -1,0 +1,439 @@
+--- a/src/compiler/nir/nir_opt_preamble.c
++++ b/src/compiler/nir/nir_opt_preamble.c
+@@ -622,6 +622,23 @@
+  * reconstructed_defs being correctly set by analyze_reconstructed.
+  */
+ static bool
++instr_needs_uniform_guard(nir_instr *instr)
++{
++   if (!instr_can_speculate(instr))
++      return true;
++
++   /* Wave-54/gpu25: Preserve enclosing uniform guards (e.g. metal2vulkan
++    * missing-slot / execution-status checks) when a contained load_global_ir3
++    * is speculated across inner divergent grid or bounds checks.
++    */
++   if (instr->type == nir_instr_type_intrinsic &&
++       nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global_ir3)
++      return true;
++
++   return false;
++}
++
++static bool
+ analyze_speculation_for_cf_list(opt_preamble_ctx *ctx, struct exec_list *list)
+ {
+    bool reconstruct_cf_list = false;
+@@ -637,7 +654,7 @@
+             if (!BITSET_TEST(ctx->reconstructed_defs, def->index))
+                continue;
+ 
+-            if (!instr_can_speculate(instr)) {
++            if (instr_needs_uniform_guard(instr)) {
+                reconstruct_cf_list = true;
+                break;
+             }
+@@ -649,22 +666,30 @@
+       case nir_cf_node_if: {
+          nir_if *nif = nir_cf_node_as_if(node);
+ 
+-         /* If we can move the if, we might need to reconstruct */
+-         if (can_move_src(&nif->condition, ctx)) {
+-            bool any = false;
+-            any |= analyze_speculation_for_cf_list(ctx, &nif->then_list);
+-            any |= analyze_speculation_for_cf_list(ctx, &nif->else_list);
+-
+-            if (any)
+-               _mesa_set_add(ctx->reconstructed_ifs, nif);
+-
+-            reconstruct_cf_list |= any;
+-         }
+-
++         bool any = false;
++         any |= analyze_speculation_for_cf_list(ctx, &nif->then_list);
++         any |= analyze_speculation_for_cf_list(ctx, &nif->else_list);
++
++         /* Only uniform if's can be reconstructed; non-uniform if's still
++          * propagate uniform-guard requirements upward to enclosing uniform if's.
++          */
++         if (any && can_move_src(&nif->condition, ctx))
++            _mesa_set_add(ctx->reconstructed_ifs, nif);
++
++         reconstruct_cf_list |= any;
+          break;
+       }
+ 
+-      /* We don't reconstruct loops */
++      case nir_cf_node_loop: {
++         /* We don't reconstruct loops, but propagate uniform-guard requirements
++          * upward to any enclosing uniform if's.
++          */
++         nir_loop *loop = nir_cf_node_as_loop(node);
++         reconstruct_cf_list |=
++            analyze_speculation_for_cf_list(ctx, &loop->body);
++         break;
++      }
++
+       default:
+          break;
+       }
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdlib.h>
+ #include "ir3_compiler.h"
+ #include "ir3_nir.h"
+ #include "nir_instr_set.h"
+@@ -94,6 +95,11 @@
+    return true;
+ }
+ 
++struct ir3_preamble_cb_data {
++   struct ir3_shader_variant *v;
++   bool bda_spec_active;
++};
++
+ static float
+ instr_cost(nir_instr *instr, const void *data)
+ {
+@@ -181,11 +187,13 @@
+       }
+ 
+       case nir_intrinsic_load_global_ir3: {
++         const struct ir3_preamble_cb_data *cb = data;
+          /* If we can lower this to ldg.k, that should be preferred as it can
+-          * use shared sources. Otherwise hoist uniform NonWritable BDA loads
+-          * (e.g. metal2vulkan constant Argument Buffers) into the preamble.
++          * use shared sources. When Wave-54/gpu25 BDA preamble speculation is
++          * active, always hoist via nir_opt_preamble (preserving enclosing
++          * uniform guards) rather than deferring to unconditional ldg.k.
+           */
+-         if (ir3_nir_can_lower_to_ldg_k(intrin))
++         if (!cb->bda_spec_active && ir3_nir_can_lower_to_ldg_k(intrin))
+             return 0;
+          return 8;
+       }
+@@ -224,7 +232,8 @@
+ static float
+ rewrite_cost(nir_def *def, const void *data)
+ {
+-   const struct ir3_shader_variant *v = data;
++   const struct ir3_shader_variant *v =
++      ((const struct ir3_preamble_cb_data *)data)->v;
+ 
+    /* We always have to expand booleans */
+    if (def->bit_size == 1)
+@@ -278,9 +287,217 @@
+    return intrin->intrinsic == nir_intrinsic_bindless_resource_ir3;
+ }
+ 
+-static bool
+-set_speculate(nir_builder *b, nir_instr *instr, UNUSED void *_)
+-{
++static inline bool
++ir3_bda_preamble_enabled(void)
++{
++   static int enabled = -1;
++   if (unlikely(enabled < 0)) {
++      const char *e = getenv("TU_IR3_NO_BDA_PREAMBLE");
++      enabled = (e && *e == '1') ? 0 : 1;
++   }
++   return enabled != 0;
++}
++
++static bool
++ir3_trace_scalar(nir_def **def_io, unsigned *comp_io)
++{
++   nir_def *def = *def_io;
++   unsigned comp = *comp_io;
++   for (unsigned depth = 0; depth < 8; depth++) {
++      if (nir_def_instr_type(def) != nir_instr_type_alu)
++         break;
++      nir_alu_instr *alu = nir_def_as_alu(def);
++      if (alu->op == nir_op_mov) {
++         comp = alu->src[0].swizzle[comp];
++         def = alu->src[0].src.ssa;
++      } else if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
++                 alu->op == nir_op_vec4) {
++         if (comp >= nir_op_infos[alu->op].num_inputs)
++            return false;
++         nir_alu_src *s = &alu->src[comp];
++         comp = s->swizzle[0];
++         def = s->src.ssa;
++      } else {
++         break;
++      }
++   }
++   *def_io = def;
++   *comp_io = comp;
++   return true;
++}
++
++static bool
++ir3_is_push_const_scalar(nir_def *def, unsigned comp)
++{
++   if (!ir3_trace_scalar(&def, &comp))
++      return false;
++   if (nir_def_instr_type(def) != nir_instr_type_intrinsic)
++      return false;
++   nir_intrinsic_instr *intr = nir_def_as_intrinsic(def);
++   if (intr->intrinsic == nir_intrinsic_load_const_ir3 ||
++       intr->intrinsic == nir_intrinsic_load_push_constant) {
++      return nir_src_is_const(intr->src[0]);
++   }
++   return false;
++}
++
++static bool
++ir3_is_const_u32(nir_def *def, unsigned comp, uint32_t *out)
++{
++   if (!ir3_trace_scalar(&def, &comp))
++      return false;
++   if (nir_def_instr_type(def) != nir_instr_type_load_const)
++      return false;
++   nir_load_const_instr *lc = nir_def_as_load_const(def);
++   if (lc->def.bit_size != 32 || comp >= lc->def.num_components)
++      return false;
++   *out = lc->value[comp].u32;
++   return true;
++}
++
++static bool
++ir3_is_carry_for_add(nir_def *def, unsigned comp, nir_def *lo_def, unsigned lo_comp)
++{
++   if (!ir3_trace_scalar(&def, &comp))
++      return false;
++   if (nir_def_instr_type(def) != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_def_as_alu(def);
++   if (alu->op == nir_op_uadd_carry)
++      return true;
++   if (alu->op != nir_op_b2i32)
++      return false;
++
++   nir_def *bdef = alu->src[0].src.ssa;
++   unsigned bcomp = alu->src[0].swizzle[comp];
++   if (!ir3_trace_scalar(&bdef, &bcomp))
++      return false;
++   if (nir_def_instr_type(bdef) != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *cmp = nir_def_as_alu(bdef);
++   if (cmp->op != nir_op_ult)
++      return false;
++
++   nir_def *lhs = cmp->src[0].src.ssa;
++   unsigned lhs_c = cmp->src[0].swizzle[bcomp];
++   if (!ir3_trace_scalar(&lhs, &lhs_c))
++      return false;
++   return lhs == lo_def && lhs_c == lo_comp;
++}
++
++static bool
++ir3_load_global_is_contained_bda(nir_intrinsic_instr *intr)
++{
++   if (intr->intrinsic != nir_intrinsic_load_global_ir3)
++      return false;
++
++   enum gl_access_qualifier access = nir_intrinsic_access(intr);
++   if (!(access & ACCESS_NON_WRITEABLE) || !(access & ACCESS_CAN_REORDER))
++      return false;
++
++   if (!nir_src_is_const(intr->src[1]))
++      return false;
++   uint32_t off = nir_src_as_uint(intr->src[1]);
++
++   nir_def *addr = intr->src[0].ssa;
++   if (nir_def_instr_type(addr) != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *pack = nir_def_as_alu(addr);
++   nir_def *lo_def = NULL, *hi_def = NULL;
++   unsigned lo_comp = 0, hi_comp = 0;
++
++   if (pack->op == nir_op_pack_64_2x32_split) {
++      lo_def = pack->src[0].src.ssa;
++      lo_comp = pack->src[0].swizzle[0];
++      hi_def = pack->src[1].src.ssa;
++      hi_comp = pack->src[1].swizzle[0];
++   } else if (pack->op == nir_op_pack_64_2x32) {
++      lo_def = pack->src[0].src.ssa;
++      lo_comp = pack->src[0].swizzle[0];
++      hi_def = pack->src[0].src.ssa;
++      hi_comp = pack->src[0].swizzle[1];
++   } else {
++      return false;
++   }
++
++   if (!ir3_trace_scalar(&lo_def, &lo_comp) ||
++       !ir3_trace_scalar(&hi_def, &hi_comp))
++      return false;
++
++   if (nir_def_instr_type(lo_def) != nir_instr_type_alu ||
++       nir_def_instr_type(hi_def) != nir_instr_type_alu)
++      return false;
++
++   nir_alu_instr *lo_alu = nir_def_as_alu(lo_def);
++   nir_alu_instr *hi_alu = nir_def_as_alu(hi_def);
++
++   /* Pattern 2: Dynamic bounds-contained bcsel(inb, addr, zero_sink), where
++    * ZeroAddress is a 16-byte push-constant sink.
++    */
++   if (lo_alu->op == nir_op_bcsel && hi_alu->op == nir_op_bcsel && off == 0) {
++      nir_def *c_lo = lo_alu->src[0].src.ssa;
++      unsigned c_lo_c = lo_alu->src[0].swizzle[lo_comp];
++      nir_def *c_hi = hi_alu->src[0].src.ssa;
++      unsigned c_hi_c = hi_alu->src[0].swizzle[hi_comp];
++      if (ir3_trace_scalar(&c_lo, &c_lo_c) &&
++          ir3_trace_scalar(&c_hi, &c_hi_c) &&
++          c_lo == c_hi && c_lo_c == c_hi_c &&
++          ir3_is_push_const_scalar(lo_alu->src[2].src.ssa,
++                                   lo_alu->src[2].swizzle[lo_comp]) &&
++          ir3_is_push_const_scalar(hi_alu->src[2].src.ssa,
++                                   hi_alu->src[2].swizzle[hi_comp])) {
++         return true;
++      }
++   }
++
++   /* Pattern 1: Static slot SLOT_ADDRESS_BIAS (0x80000000 + small constant
++    * field offset <= 65536) added to push-constant SlotGuestBase with 64-bit
++    * carry into hi_alu.
++    */
++   if (off <= 65536 &&
++       (lo_alu->op == nir_op_iadd || lo_alu->op == nir_op_ixor) &&
++       hi_alu->op == nir_op_iadd) {
++      bool lo_ok = false;
++      for (unsigned i = 0; i < 2; i++) {
++         uint32_t bias = 0;
++         if (ir3_is_push_const_scalar(lo_alu->src[i].src.ssa,
++                                      lo_alu->src[i].swizzle[lo_comp]) &&
++             ir3_is_const_u32(lo_alu->src[1 - i].src.ssa,
++                              lo_alu->src[1 - i].swizzle[lo_comp], &bias)) {
++            if ((lo_alu->op == nir_op_iadd &&
++                 bias >= 0x80000000u && bias <= 0x80010000u) ||
++                (lo_alu->op == nir_op_ixor && bias == 0x80000000u)) {
++               lo_ok = true;
++               break;
++            }
++         }
++      }
++      if (lo_ok) {
++         for (unsigned i = 0; i < 2; i++) {
++            if (ir3_is_push_const_scalar(hi_alu->src[i].src.ssa,
++                                         hi_alu->src[i].swizzle[hi_comp]) &&
++                ir3_is_carry_for_add(hi_alu->src[1 - i].src.ssa,
++                                     hi_alu->src[1 - i].swizzle[hi_comp],
++                                     lo_def, lo_comp)) {
++               return true;
++            }
++         }
++      }
++   }
++
++   return false;
++}
++
++struct ir3_speculate_state {
++   bool enable_bda_spec;
++   bool marked_bda_spec;
++};
++
++static bool
++set_speculate(nir_builder *b, nir_instr *instr, void *data)
++{
++   struct ir3_speculate_state *st = data;
++
+    if (instr->type == nir_instr_type_tex) {
+       nir_instr_as_tex(instr)->can_speculate = true;
+       return true;
+@@ -311,6 +528,15 @@
+                                      ACCESS_CAN_SPECULATE);
+       return true;
+ 
++   case nir_intrinsic_load_global_ir3:
++      if (st->enable_bda_spec && ir3_load_global_is_contained_bda(intr)) {
++         nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) |
++                                        ACCESS_CAN_SPECULATE);
++         st->marked_bda_spec = true;
++         return true;
++      }
++      return false;
++
+    default:
+       return false;
+    }
+@@ -333,8 +559,39 @@
+    if (max_size == 0)
+       return false;
+ 
++   bool preexisting_spec_global = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic == nir_intrinsic_load_global_ir3 &&
++                (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE)) {
++               preexisting_spec_global = true;
++               break;
++            }
++         }
++         if (preexisting_spec_global)
++            break;
++      }
++      if (preexisting_spec_global)
++         break;
++   }
++
++   struct ir3_speculate_state spec_state = {
++      .enable_bda_spec = !preexisting_spec_global && ir3_bda_preamble_enabled(),
++      .marked_bda_spec = false,
++   };
++
+    bool progress = nir_shader_instructions_pass(nir, set_speculate,
+-                                                nir_metadata_control_flow, NULL);
++                                                nir_metadata_control_flow,
++                                                &spec_state);
++
++   struct ir3_preamble_cb_data cb_data = {
++      .v = v,
++      .bda_spec_active = spec_state.marked_bda_spec,
++   };
+ 
+    nir_opt_preamble_options options = {
+       .drawid_uniform = true,
+@@ -345,11 +602,31 @@
+       .instr_cost_cb = instr_cost,
+       .avoid_instr_cb = avoid_instr,
+       .rewrite_cost_cb = rewrite_cost,
+-      .cb_data = v,
++      .cb_data = &cb_data,
+    };
+ 
+    unsigned size = 0;
+    progress |= nir_opt_preamble(nir, &options, &size);
++
++   /* Clear temporary BDA ACCESS_CAN_SPECULATE flags so downstream
++    * ir3_nir_lower_const_global_loads (ldg.k) cannot hoist remaining global
++    * loads unconditionally above enclosing uniform guards.
++    */
++   if (spec_state.marked_bda_spec) {
++      nir_foreach_function_impl(impl, nir) {
++         nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++               if (instr->type != nir_instr_type_intrinsic)
++                  continue;
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               if (intr->intrinsic == nir_intrinsic_load_global_ir3) {
++                  nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) &
++                                                 ~ACCESS_CAN_SPECULATE);
++               }
++            }
++         }
++      }
++   }
+ 
+    if (!v->binning_pass) {
+       uint32_t preamble_size_vec4 = DIV_ROUND_UP(size, 4);

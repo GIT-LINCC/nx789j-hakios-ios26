@@ -89,6 +89,10 @@ bool dada_gpu_rings(void);
 uint32_t dada_gpu_last_on(uint32_t ring);
 void dada_gpu_next_ring(uint32_t ring);
 bool dada_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only);
+bool dada_gpu_map_ex(uint64_t address, uint64_t phys, bool read_only, bool coherent);
+bool dada_gpu_map_range_ex(uint64_t address, uint64_t phys, uint64_t size, bool read_only, bool coherent);
+bool dada_gpu_iocoher_ready(void);
+bool hakios_dada_panel_is_off(void) __attribute__((weak));
 void dada_gpu_unmap_deferred(uint64_t address, uint64_t size);
 void dada_gpu_tlb_flush(void);
 void dada_gpu_to_memory_range(void * start, uint64_t size);
@@ -232,6 +236,7 @@ struct redwood_worked {
 #define MSM_INFO_SET_IOVA       4
 #define MSM_INFO_GET_FLAGS      5
 #define MSM_BO_GPU_READONLY     0x00000002
+#define MSM_BO_CACHED_COHERENT  0x00080000u
 #define MSM_PREP_NOSYNC         0x04
 #define MSM_SUBMIT_CMD_BUF      1
 #define MSM_SUBMIT_FENCE_FD_OUT 0x20000000
@@ -264,6 +269,7 @@ static uint64_t gGPURingSyncWaits, gGPURingSyncWaited, gGPURingSyncSkipped;
 static uint32_t gGPURingSyncTimeoutStreak, gGPURingSyncSkipLeft, gGPURingSyncCleanStreak;
 static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
 static TUNABLE(uint32_t, gGPUWaitSpinUs, "gpu_wait_spin_us", 40);
+static TUNABLE(uint32_t, gGPUWaitSpinBrightUs, "gpu_wait_spin_bright_us", 120);
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
 
 /*
@@ -358,7 +364,53 @@ static struct {
 	uint32_t submissions, commands, buffers, surfaces, waits, over;
 	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
 	uint64_t making;                        /* ... and the time it took to make the others */
+	uint64_t coher_made, coher_reused;      /* Wave-54: MSM_BO_CACHED_COHERENT allocations & fKept reuses */
 } gGPUStat;
+
+/* Pure-integer Wave-54 IO-coherent BO classification, zpool isolation & bright-screen wait latency helpers (host-testable, FP_ARITH=0). */
+static inline bool
+redwood_bo_is_coherent_w54(uint32_t flags, bool hw_iocoher_ready)
+{
+	return hw_iocoher_ready && (flags & MSM_BO_CACHED_COHERENT) != 0u;
+}
+
+static inline bool
+redwood_zpool_allows_flags_w54(uint32_t flags, bool gpu_cached)
+{
+	if (gpu_cached) {
+		return false;
+	}
+	return (flags & (GPU_BUFFER_HOST | MSM_BO_CACHED_COHERENT)) == 0u;
+}
+
+static inline uint32_t
+redwood_gpu_wait_spin_budget_us_w54(uint32_t legacy_spin_us, uint32_t bright_spin_us, bool panel_dark)
+{
+	if (panel_dark) {
+		uint32_t s = legacy_spin_us < 20u ? legacy_spin_us : 20u;
+		return s;
+	}
+	uint32_t chosen = bright_spin_us != 0u ? bright_spin_us : legacy_spin_us;
+	return chosen > 250u ? 250u : chosen;
+}
+
+static inline uint32_t
+redwood_gpu_wait_sleep_us_w54(uint32_t attempt, bool panel_dark)
+{
+	if (!panel_dark) {
+		if (attempt == 0u) {
+			return 25u;
+		}
+		if (attempt < 3u) {
+			return 50u;
+		}
+		if (attempt < 5u) {
+			return 100u;
+		}
+		return GPU_ASK_AGAIN_US;
+	}
+	return redwood_gpu_wait_sleep_us(attempt);
+}
 
 /* Wait for the 3D core to be done with submission `fence`; with the lock held, which is let go of while waiting. */
 static bool
@@ -448,7 +500,8 @@ gpuWaitLockFree(uint32_t fence, uint64_t timeout_us)
 	bool done = false;
 
 	nanoseconds_to_absolutetime(timeout_us * NSEC_PER_USEC, &patience);
-	uint32_t spin_us = MIN(gGPUWaitSpinUs, 200u);
+	bool panel_dark = (hakios_dada_panel_is_off != NULL) && hakios_dada_panel_is_off();
+	uint32_t spin_us = redwood_gpu_wait_spin_budget_us_w54(gGPUWaitSpinUs, gGPUWaitSpinBrightUs, panel_dark);
 	if (spin_us != 0) {
 		nanoseconds_to_absolutetime((uint64_t) spin_us * NSEC_PER_USEC, &spin_limit);
 		if (spin_limit > patience) {
@@ -478,7 +531,7 @@ gpuWaitLockFree(uint32_t fence, uint64_t timeout_us)
 		if (rem_us == 0u) {
 			break;
 		}
-		uint32_t sleep_us = redwood_gpu_wait_sleep_us(attempt);
+		uint32_t sleep_us = redwood_gpu_wait_sleep_us_w54(attempt, panel_dark);
 		if ((uint64_t) sleep_us > rem_us) {
 			sleep_us = (uint32_t) rem_us;
 		}
@@ -1261,11 +1314,11 @@ static bool gZeroPoolWorkerRunning;
 static inline bool
 gpuZeroPoolStage(struct gpu_zpool_batch * batch, IOMemoryDescriptor * memory, uint64_t size, uint32_t flags)
 {
-	if (batch == NULL || memory == NULL || gZeroPoolLock == NULL || gGPUZeroPool == 0 || gGPUCached) {
+	if (batch == NULL || memory == NULL || gZeroPoolLock == NULL || gGPUZeroPool == 0 ||
+	    !redwood_zpool_allows_flags_w54(flags, gGPUCached)) {
 		return false;
 	}
-	if ((flags & GPU_BUFFER_HOST) != 0 || !redwood_zpool_size_ok(size) ||
-	    batch->count >= GPU_ZPOOL_BATCH_MAX) {
+	if (!redwood_zpool_size_ok(size) || batch->count >= GPU_ZPOOL_BATCH_MAX) {
 		return false;
 	}
 	IOBufferMemoryDescriptor * buf = OSDynamicCast(IOBufferMemoryDescriptor, memory);
@@ -1680,7 +1733,7 @@ sysctl_redwood_gpu_zpool_stats SYSCTL_HANDLER_ARGS
 	int len = snprintf(buf, sizeof(buf),
 	    "enabled=%u cap_mb=%llu ready=%u(%lluMB) pending=%u(%lluMB) inflight=%lluMB "
 	    "hit=%llu miss=%llu zeroed=%llu enq=%llu drop=%llu drain=%llu "
-	    "hit32=%llu miss32=%llu ready32=%u prewarm=%llu evict_mid=%llu",
+	    "hit32=%llu miss32=%llu ready32=%u prewarm=%llu evict_mid=%llu coher_made=%llu coher_reuse=%llu",
 	    (gGPUZeroPool != 0 && !gGPUCached && !snap.shutdown) ? 1u : 0u,
 	    (unsigned long long)(GPU_ZPOOL_MAX_BYTES >> 20),
 	    readyCount, (unsigned long long)(readyBytes >> 20),
@@ -1696,7 +1749,9 @@ sysctl_redwood_gpu_zpool_stats SYSCTL_HANDLER_ARGS
 	    (unsigned long long)snap.big.miss,
 	    snap.big.ready_count,
 	    (unsigned long long)snap.prewarmed,
-	    (unsigned long long)snap.evicted_mid);
+	    (unsigned long long)snap.evicted_mid,
+	    (unsigned long long)__atomic_load_n(&gGPUStat.coher_made, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gGPUStat.coher_reused, __ATOMIC_RELAXED));
 	if (len < 0) {
 		return EINVAL;
 	}
@@ -2403,6 +2458,7 @@ RedwoodGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 	{
 		bool fastRange = hakios_dada_gpu_ready();
 		bool ro = (flags & MSM_BO_GPU_READONLY) != 0;
+		bool coherent = fastRange && redwood_bo_is_coherent_w54(flags, dada_gpu_iocoher_ready());
 		uint64_t fastLimit = (shift == 0) ? ((length != 0 && length < size) ? (length & ~4095ull) : size) : 0;
 
 		for (uint64_t offset = 0; offset < size && mapped; ) {
@@ -2416,7 +2472,7 @@ RedwoodGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 					if (offset + span > fastLimit) {
 						span = fastLimit - offset;
 					}
-					mapped = dada_gpu_map_range(b->address + offset, phys, span, ro);
+					mapped = dada_gpu_map_range_ex(b->address + offset, phys, span, ro, coherent);
 					offset += span;
 					continue;
 				}
@@ -2439,7 +2495,8 @@ RedwoodGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 				phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
 			}
 
-			mapped = phys != 0 && redwood_gpu_map(b->address + offset, phys, ro);
+			mapped = phys != 0 && (coherent ? dada_gpu_map_ex(b->address + offset, phys, ro, true) :
+			    redwood_gpu_map(b->address + offset, phys, ro));
 			offset += 4096;
 		}
 	}
@@ -2555,6 +2612,10 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 	if (size == 0 || size > GPU_BUFFER_MAX) {
 		return kIOReturnBadArgument;
 	}
+	bool wantCoherent = (request->flags & MSM_BO_CACHED_COHERENT) != 0;
+	if (wantCoherent && !(hakios_dada_gpu_ready() && dada_gpu_iocoher_ready())) {
+		return kIOReturnUnsupported;
+	}
 	/* one kept of this size and kind, if there is one (the one kept last: likeliest still in the caches' way) */
 	IOLockLock(gGPULock);
 	struct gpu_kept * found = NULL;
@@ -2590,6 +2651,9 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 			found->memory = NULL;
 			fKeptBytes -= size;
 			gGPUStat.given_again++;
+			if (wantCoherent) {
+				__atomic_fetch_add(&gGPUStat.coher_reused, 1ull, __ATOMIC_RELAXED);
+			}
 			IOLockUnlock(gGPULock);
 			gpuZeroPoolSubmitBatch(&zbatch);
 			if (gGPUKeep == 2 && b->kernel != NULL) {
@@ -2603,9 +2667,11 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 
 	/*
 	 * Fast path (Phase G11-G1): pop an already-prepared, background-zeroed & dc-civac-flushed
-	 * descriptor from ready_clean, skipping 4.3-9.6 ms synchronous wired alloc + bzero + dc civac.
+	 * WC descriptor from ready_clean. Coherent cached BOs bypass WC zero-pool strictly.
 	 */
-	memory = gpuZeroPoolTake(size);
+	if (!wantCoherent) {
+		memory = gpuZeroPoolTake(size);
+	}
 	if (memory == NULL) {
 		/*
 		 * dada: the memory is no task's (pageable, wired here by prepare(), mapped only into the client that asks for it), not
@@ -2615,7 +2681,7 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 		 */
 		for (int attempt = 0; attempt < 2; attempt++) {
 			memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
-			    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+			    ((gGPUCached || wantCoherent) ? kIOMapDefaultCache : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
 			if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
 				memory->release();
 				memory = NULL;
@@ -2657,6 +2723,9 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
 		b->kernel = NULL;               /* (no kernel mapping is kept: gpu_cached=1 and gpu_keep=2 have nothing to clear) */
 		gGPUStat.made++;
 		gGPUStat.making += mach_absolute_time() - began;
+		if (wantCoherent) {
+			__atomic_fetch_add(&gGPUStat.coher_made, 1ull, __ATOMIC_RELAXED);
+		}
 	}
 	IOLockUnlock(gGPULock);
 	if (b == NULL) {

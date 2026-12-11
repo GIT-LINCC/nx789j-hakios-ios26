@@ -571,6 +571,7 @@ static volatile uint64_t g_stat_ddr_steps;         /* total Wave-26 smooth DDR I
 static volatile int      g_thermal_running;        /* kern.redwood.thermal_running (default 0: zero 1Hz dark wakeup) */
 static volatile int      g_thermal_pressure;       /* kern.redwood.thermal_pressure (iOS OSThermalPressureLevel 0..4) */
 static volatile uint32_t g_stat_compute_burst;     /* v58-w46: active WALT sustained compute-burst flag */
+static volatile uint32_t g_stat_gpu_bridge;        /* v58-w54: sustained Ring-1 GPU compute-bridge active flag */
 static volatile int      g_prime_turbo_en = 1;     /* v58-w47: 0=clamp hw_sustained (4.09G), 1=cool 1T 4.32G */
 static volatile uint32_t g_ddr_peak_ib = 0x3fffu;  /* v58-w47: peak MC0/SH0 IB under heavy Prime/GPU burst */
 static volatile uint32_t g_stat_prime_max_opp_khz; /* v58-w47: highest SCMI OPP kHz reported for domain 1 */
@@ -4240,6 +4241,144 @@ dada_cpu_down_hyst_w52(int eff_mode, int profile, bool panel_dark, uint32_t touc
 }
 /* ---- End pure v58-w52 smooth per-domain thermal step-down, 3-tier turbo, calibrated tpress & 160 ms bridge ---- */
 
+/* ---- Pure v58-w54 sustained Ring-1 GPU compute-burst bridge, instant 1100 MHz snap & DDR peak (host-testable, FP_ARITH=0) ---- */
+/*
+ * Root-cause evidence from live NX789J Geekbench 5 Metal Compute telemetry:
+ *   - Between sub-tests (1.0-1.4 s gap), GPU dropped to 342 MHz and gpu_ema decayed to 0.
+ *   - On short 13-35 ms sub-tests (SFFT 13 ms, Sobel 15 ms, Histogram 22 ms, Face Detection 33 ms),
+ *     dada_gpu_next_level_w48 jumped only to mid_idx (734 MHz) and required gpu_busy>=850 && gpu_ema>=650
+ *     (60-80 ms of 20 ms ticks) to reach 1100 MHz, while DDR peak 0x3fff waited for gpu_ema>=450.
+ *   - Wave-54 mirrors Wave-51/52's proven sustained compute bridge for Ring-1 GPU compute/3D workloads:
+ *       * Arms ONLY after >=140 ms continuous active Ring-1/heavy GPU load (filters out <120 ms UI anims).
+ *       * Holds a 1500 ms inter-workload bridge (clears in 0 ms on panel_dark or eff_mode<=0).
+ *       * Strictly gated by thermal safety (batt_therm_lvl==0 && gpu_temp_dc < 70.0 C): warm/throttled
+ *         states fall back identically to Wave-48 without relaxing any thermal ceiling.
+ */
+#define DADA_GBURST_ARM_MS_W54          140u    /* >=140 ms active Ring-1/heavy GPU load arms sustained bridge */
+#define DADA_GBURST_REL_MS_W54          1500u   /* 1500 ms release spans GB5 Compute inter-test pauses */
+#define DADA_GBURST_GPU_COOL_DC_W54     700     /* <70.0 C GPU junction required for instant 1100 MHz snap */
+
+struct dada_gpu_bridge_w54 {
+	uint16_t hi_ms;
+	uint16_t lo_ms;
+	uint8_t  sustained;
+};
+
+static inline bool
+dada_gpu_bridge_update_w54(struct dada_gpu_bridge_w54 *st, int eff_mode, bool panel_dark,
+    uint32_t window_ms, bool gpu_burst_active, uint32_t gpu_busy)
+{
+	if (st == NULL) {
+		return false;
+	}
+	if (eff_mode <= 0 || panel_dark) {
+		st->hi_ms = 0u;
+		st->lo_ms = 0u;
+		st->sustained = 0u;
+		return false;
+	}
+	uint32_t dt = (window_ms < WINDOW_MS) ? WINDOW_MS : (window_ms > 60000u ? 60000u : window_ms);
+	bool heavy = (gpu_busy >= 500u) || (gpu_burst_active && gpu_busy >= 200u);
+	bool keep = (gpu_busy >= 250u) || gpu_burst_active;
+
+	if (st->sustained == 0u) {
+		st->lo_ms = 0u;
+		if (heavy) {
+			uint32_t next_hi = (uint32_t)st->hi_ms + dt;
+			st->hi_ms = (next_hi > 60000u) ? 60000u : (uint16_t)next_hi;
+			if (st->hi_ms >= DADA_GBURST_ARM_MS_W54) {
+				st->sustained = 1u;
+			}
+		} else {
+			st->hi_ms = 0u;
+		}
+	} else {
+		if (keep) {
+			st->lo_ms = 0u;
+		} else {
+			uint32_t next_lo = (uint32_t)st->lo_ms + dt;
+			st->lo_ms = (next_lo > 60000u) ? 60000u : (uint16_t)next_lo;
+			if (st->lo_ms >= DADA_GBURST_REL_MS_W54) {
+				st->sustained = 0u;
+				st->hi_ms = 0u;
+				st->lo_ms = 0u;
+			}
+		}
+	}
+	return st->sustained != 0u;
+}
+
+static inline uint32_t
+dada_gpu_next_level_w54(int eff_mode, int profile, bool panel_dark, uint32_t touch_stage,
+    bool gpu_burst_active, bool gpu_sustained, uint32_t batt_therm_lvl, int32_t gpu_temp_dc,
+    uint32_t gpu, uint32_t gpu_busy, uint32_t gpu_ema, uint32_t gpu_low, uint32_t gpu_cap,
+    uint32_t eff_boost_lvl, uint32_t mid_idx, uint32_t gpu_speeds, uint32_t *gpu_down)
+{
+	uint32_t want = dada_gpu_next_level_w48(eff_mode, panel_dark, touch_stage, gpu_burst_active,
+	    gpu, gpu_busy, gpu_ema, gpu_low, gpu_cap, eff_boost_lvl, mid_idx, gpu_speeds, gpu_down);
+
+	if (panel_dark || eff_mode <= 0) {
+		return want;
+	}
+	bool cool_ok = (batt_therm_lvl == 0u) &&
+	    (gpu_temp_dc <= -2000 || gpu_temp_dc >= 1500 || gpu_temp_dc < DADA_GBURST_GPU_COOL_DC_W54);
+	if (!cool_ok) {
+		return MIN(want, gpu_cap);
+	}
+	uint32_t eff_mid = mid_idx;
+	if (eff_mid < gpu_low) {
+		eff_mid = gpu_low;
+	}
+	if (eff_mid > gpu_cap) {
+		eff_mid = gpu_cap;
+	}
+	if (gpu_sustained) {
+		if (gpu_burst_active || gpu_busy >= 300u) {
+			/* Active sub-test inside sustained compute/3D workload: snap straight to cap (1100 MHz). */
+			want = gpu_cap;
+			*gpu_down = 0u;
+		} else if (want < eff_mid) {
+			/* Inter-workload pause (<1500 ms): hold warm mid_idx (734 MHz) instead of collapsing to 342 MHz. */
+			want = eff_mid;
+			*gpu_down = 0u;
+		}
+	} else if (gpu_burst_active && want < gpu_cap) {
+		if (profile == 2 || (gpu_busy >= 650u && gpu_ema >= 250u)) {
+			/* Cold-start heavy Ring-1 burst or Gaming profile: fast +4 OPP/tick ramp to cap. */
+			uint32_t fast = (gpu + 4u < gpu_cap) ? (gpu + 4u) : gpu_cap;
+			if (fast > want) {
+				want = fast;
+			}
+			*gpu_down = 0u;
+		}
+	}
+	return MIN(want, gpu_cap);
+}
+
+static inline uint32_t
+dada_ddr_target_ib_w54(int eff_mode, bool panel_dark, bool cam_live, uint32_t touch_stage,
+    bool compute_burst, bool gpu_burst_active, bool gpu_sustained,
+    uint32_t gpu_idx, uint32_t gpu_busy, uint32_t gpu_ema,
+    uint32_t perf_lvl, uint32_t perf_khz, uint32_t perf_busy, uint32_t perf_demand_khz,
+    uint32_t prime_lvl, uint32_t prime_khz, uint32_t prime_busy, uint32_t prime_demand_khz,
+    uint32_t ddr_peak_ib, uint32_t ddr_active_ib, uint32_t ddr_idle_ib, uint32_t ddr_dark_ib)
+{
+	uint32_t base = dada_ddr_target_ib_w47(eff_mode, panel_dark, cam_live, touch_stage,
+	    compute_burst, gpu_idx, gpu_busy, gpu_ema, perf_lvl, perf_khz, perf_busy, perf_demand_khz,
+	    prime_lvl, prime_khz, prime_busy, prime_demand_khz,
+	    ddr_peak_ib, ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
+
+	if (panel_dark || eff_mode <= 0 || ddr_peak_ib <= ddr_active_ib) {
+		return base;
+	}
+	uint32_t peak = (ddr_peak_ib > DADA_DDR_PEAK_MAX_IB_W47) ? DADA_DDR_PEAK_MAX_IB_W47 : ddr_peak_ib;
+	if (gpu_sustained && (gpu_burst_active || gpu_busy >= 300u) && gpu_idx >= 11u && base >= ddr_active_ib) {
+		return peak;
+	}
+	return base;
+}
+/* ---- End pure v58-w54 sustained Ring-1 GPU compute-burst bridge, instant 1100 MHz snap & DDR peak ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -4310,6 +4449,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	struct dada_dark_cl5_inhibit_w25 dark_cl5_bo = { 0 };
 	struct dada_cold_boot_boost_w29 boot_boost_st = { 0 };
 	struct dada_compute_burst_w51 cburst_st = { { 0 }, 0u, 0u };
+	struct dada_gpu_bridge_w54 gbridge_st = { 0u, 0u, 0u };
+	bool gpu_sustained = false;
 	uint32_t ddr_dark_arg = ddr_dark_ib;
 	bool ddr_dark_explicit = false;
 	(void)PE_parse_boot_argn("dadacpu_log", &gov_log, sizeof(gov_log));
@@ -4959,20 +5100,27 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			}
 		}
 
-		/* the 3D core: v28 two-band EMA DVFS + v54 battery thermal cap + bright-screen true-idle slumber */
+		/* the 3D core: v28 two-band EMA DVFS + v54 battery thermal cap + w54 sustained GPU bridge + bright-screen true-idle slumber */
 		uint32_t eff_gpu_cap = gpu_cap;
 		if (bcaps.gpu_max_idx != 0u && bcaps.gpu_max_idx < eff_gpu_cap) {
 			eff_gpu_cap = MAX(bcaps.gpu_max_idx, gpu_low);
 		}
 		uint32_t s1_gpu_boost = dada_gpu_touch_boost_idx_v28(eff_mode, g_cpu_profile, gpu_boost, 1u);
+		bool gburst_active = (!panel_dark && gburst_since_ns < DADA_GPU_BURST_CPU_WIN_NS_W23E);
 		{
 			uint32_t eff_gpu_boost = dada_gpu_touch_boost_idx_v28(eff_mode, g_cpu_profile, gpu_boost, touch_stage);
 			uint32_t eff_gpu_mid = (eff_mode >= 2) ? 8u : 9u;
-			bool gburst_active = (!panel_dark && gburst_since_ns < DADA_GPU_BURST_CPU_WIN_NS_W23E);
+			if (!short_sample || panel_dark) {
+				gpu_sustained = dada_gpu_bridge_update_w54(&gbridge_st, eff_mode, panel_dark,
+				    short_sample ? 0u : window_ms, gburst_active, gpu_busy);
+				g_stat_gpu_bridge = gpu_sustained ? 1u : 0u;
+			}
+			uint32_t eff_blvl_gpu = (g_batt_therm_en != 0) ? batt_therm_lvl : 0u;
 			uint32_t want = (eff_mode <= 0)
 			    ? dada_gpu_next_level(panel_dark, boosted, gpu, gpu_busy,
 			          gpu_low, eff_gpu_cap, gpu_boost, gpu_speeds, &gpu_down)
-			    : dada_gpu_next_level_w48(eff_mode, panel_dark, touch_stage, gburst_active, gpu, gpu_busy, gpu_ema,
+			    : dada_gpu_next_level_w54(eff_mode, g_cpu_profile, panel_dark, touch_stage, gburst_active,
+			          gpu_sustained, eff_blvl_gpu, gpu_temp, gpu, gpu_busy, gpu_ema,
 			          gpu_low, eff_gpu_cap, eff_gpu_boost, eff_gpu_mid, gpu_speeds, &gpu_down);
 			if (short_sample && (touch_woken || gpu_burst_woken)) {
 				want = dada_short_sample_floor_lvl_w32(want, gpu, eff_gpu_cap);
@@ -4982,7 +5130,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			if (!short_sample) {
 				gpu_submits_was = submits_now;
 			}
-			if (panel_dark || boosted || touch_woken || gpu_busy != 0u || gpu_ema != 0u || gpu_new_submit) {
+			if (panel_dark || boosted || touch_woken || gpu_busy != 0u || gpu_ema != 0u || gpu_new_submit || gpu_sustained) {
 				bright_gpu_idle_ticks = 0u;
 			} else if (!short_sample && bright_gpu_idle_ticks < 1000u) {
 				bright_gpu_idle_ticks++;
@@ -5082,8 +5230,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			uint32_t p1_busy = domains > 1 ? busy[1] : 0u;
 			uint32_t p1_dem = domains > 1 ? cpu_demand_khz[1] : 0u;
 			uint32_t peak_ib = nx789j ? g_ddr_peak_ib : ddr_active_ib;
-			uint32_t base_target_ib = dada_ddr_target_ib_w47(eff_mode, panel_dark, cam_live, touch_stage,
-			    compute_burst, gpu, gpu_busy, gpu_ema, level[0], p0_khz, busy[0], p0_dem,
+			uint32_t base_target_ib = dada_ddr_target_ib_w54(eff_mode, panel_dark, cam_live, touch_stage,
+			    compute_burst, gburst_active, gpu_sustained, gpu, gpu_busy, gpu_ema, level[0], p0_khz, busy[0], p0_dem,
 			    p1_lvl, p1_khz, p1_busy, p1_dem, peak_ib, ddr_active_ib, ddr_idle_ib, ddr_dark_ib);
 			uint32_t target_ib = dada_ddr_smooth_target_ib_w26(eff_mode, panel_dark, cam_live, touch_stage,
 			    cur_ddr_ib, base_target_ib, gpu_ema, p0_khz, p0_dem, p1_khz, p1_dem,
@@ -5489,13 +5637,13 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 			hakios_prime_sched_stats_w46(&cmig, &scbst);
 		}
 		int extra5 = snprintf(buf + len, sizeof(buf) - (size_t)len,
-		    " cbst=%u/%u cmig=%llu pmax=%u ptbo=%u/%d ddrpk=%#x dcap=%llu/%d",
+		    " cbst=%u/%u cmig=%llu pmax=%u ptbo=%u/%d ddrpk=%#x dcap=%llu/%d gbr=%u",
 		    g_stat_compute_burst, scbst, (unsigned long long)cmig,
 		    g_stat_prime_max_opp_khz,
 		    __atomic_load_n(&g_stat_prime_turbo_hits, __ATOMIC_RELAXED),
 		    g_prime_turbo_en, g_ddr_peak_ib,
 		    (unsigned long long)__atomic_load_n(&g_stat_dark_caps, __ATOMIC_RELAXED),
-		    g_dark_cap_en);
+		    g_dark_cap_en, g_stat_gpu_bridge);
 		if (extra5 > 0) {
 			len += extra5;
 		}

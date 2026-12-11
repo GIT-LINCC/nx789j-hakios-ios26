@@ -354,12 +354,30 @@ phase_power(void)
 #define PTE_PAGE                3ull
 #define PTE_UNPRIVILEGED        (1ull << 6)
 #define PTE_READ_ONLY           (1ull << 7)
+#define PTE_ATTR_CACHE          (1ull << 2)     /* MAIR0[1] = 0xff: Normal Inner/Outer WB-RWA (Linux ARM_LPAE_MAIR_ATTR_IDX_CACHE) */
 #define PTE_SHARED              (2ull << 8)
+#define PTE_INNER_SHARED        (3ull << 8)     /* SH = 0b11: Inner Shareable (Linux ARM_LPAE_PTE_SH_IS) */
 #define PTE_ACCESSED            (1ull << 10)
 #define PTE_NOT_GLOBAL          (1ull << 11)
 #define PTE_ADDRESS             0x0000fffffffff000ull
 #define PTE_GMU                 (PTE_SHARED | PTE_ACCESSED | PTE_NOT_GLOBAL)
 #define PTE_CORE                (PTE_GMU | PTE_UNPRIVILEGED)
+#define PTE_CORE_COHERENT       (PTE_ATTR_CACHE | PTE_INNER_SHARED | PTE_ACCESSED | PTE_NOT_GLOBAL | PTE_UNPRIVILEGED)
+
+/* Pure-integer Wave-54 SMMU PTE & boot-time hardware IO-coherency verifier (host-testable, FP_ARITH=0). */
+static inline uint64_t
+dada_gpu_pte_for_attrs_w54(bool read_only, bool coherent, bool iocoher_ready)
+{
+	uint64_t base = (coherent && iocoher_ready) ? PTE_CORE_COHERENT : PTE_CORE;
+	return base | (read_only ? PTE_READ_ONLY : 0ull);
+}
+
+static inline bool
+dada_gpu_iocoher_verify_words_w54(uint32_t c2g_got, uint32_t c2g_exp, uint32_t g2c_got, uint32_t g2c_exp,
+    bool smmu_faulted)
+{
+	return !smmu_faulted && c2g_got == c2g_exp && g2c_got == g2c_exp;
+}
 
 #define SMMU_SMR(n)             (0x800 + 4 * (n))
 #define SMMU_S2CR(n)            (0xc00 + 4 * (n))
@@ -1067,6 +1085,8 @@ static TUNABLE(uint32_t, gpu_active_floor_cfg, "dadagpu_active_floor", 7);     /
 static TUNABLE(uint32_t, gpu_active_hold_ms, "dadagpu_active_hold_ms", 400);   /* hold window (ms) after slow GPU submit */
 static TUNABLE(uint32_t, gpu_active_hot_dc, "dadagpu_floor_hot_dc", 810);      /* thermal cutoff in 0.1 C (default 81.0 C < dadahot 85 C) */
 static TUNABLE(uint32_t, gpu_splash_zc_cfg, "dadascan_zc", 0);                 /* opt-in zero-copy DPU splash scanout probe (0=off until verified) */
+static TUNABLE(uint32_t, gpu_iocoher_arg, "dadagpu_iocoher", 1);               /* Wave-54: hardware IO-coherency probe & MSM_BO_CACHED_COHERENT (0=WC only) */
+static bool gpu_iocoher_ok;                                                    /* verified true ONLY after boot-time bidirectional CPU<->GPU snoop self-test */
 static bool gpu_ifpc_ready, gpu_slumbering, gpu_idle_bw, gpu_splash_zc_ok;
 static volatile uint32_t gpu_submit_inflight, gpu_hfi_inflight;
 static volatile uint64_t gpu_slumber_entries, gpu_slumber_wakes;
@@ -1677,6 +1697,8 @@ static void gpu_block_stop(void);
 #define CORE_SCRATCH_SIZE       0x4000u
 #define CORE_PWRUP_ADDRESS      0x01400000u
 #define CORE_PWRUP_SIZE         0x4000u
+#define CORE_IOCOHER_ADDRESS    0x01500000u     /* Wave-54: 4 KiB cached-coherent self-test page (PTE_CORE_COHERENT) */
+#define CORE_IOCOHER_SIZE       0x1000u
 #define GMEM_RANGE_MIN          0x4000000ull
 #define UCHE_TRAP_BASE          0x1fffffffff000ull
 #define RING_WORDS              (CORE_RING_SIZE / 4)
@@ -1697,9 +1719,10 @@ static void gpu_block_stop(void);
 #define CP_MEM_WRITE            0x3d
 #define CP_ME_INIT              0x48
 #define CP_SET_SECURE_MODE      0x66
+#define CP_MEM_TO_MEM           0x73
 
 static struct gpu_space core_space = { .name = "the 3D core", .context = 0, .control = 1u << 8 /* serve after fault */ };
-static struct gpu_block core_ring, core_sqe, core_aqe, core_scratch, core_pwrup;
+static struct gpu_block core_ring, core_sqe, core_aqe, core_scratch, core_pwrup, core_iocoher;
 static vm_offset_t core_scratch_nc;             /* Normal-NC alias for zero-dc-civac fence/rptr/timestamp reads */
 static uint64_t ring_partial_flushes;           /* telemetry: partial ringbuffer flushes */
 static bool core_space_on, core_runs, zap_loaded;
@@ -2160,7 +2183,77 @@ phase_core_commands(void)
 	to_memory(core_scratch.memory + 0x1000, 64);
 	say("6: the word reads %08x: %s\n", *test, *test == 0x600dc0de ? "THE 3D CORE WRITES OUR MEMORY ON COMMAND" :
 	    "not what it was told");
-	return *test == 0x600dc0de;
+	if (*test != 0x600dc0de) {
+		return false;
+	}
+
+	/* Wave-54: Bidirectional hardware IO-coherency self-test on three distinct 64B cache lines.
+	 * Maps one ordinary cached (WB-RWA Inner Shareable) page into SMMU with PTE_CORE_COHERENT
+	 * (MAIR0[1]=0xff WB-RWA | SH=3 Inner Shareable):
+	 *   - Line 0 (+0x00): DRAM holds 0x11111111; CPU writes 0xA55A1234 WITHOUT dc cvac -> GPU CP_MEM_TO_MEM copies to Line 1.
+	 *   - Line 1 (+0x40): Pre-warmed in CPU L1 as 0x22222222; CPU reads WITHOUT dc ivac -> must observe 0xA55A1234 (proves CPU->GPU & GPU->CPU snoop).
+	 *   - Line 2 (+0x80): Pre-warmed in CPU L1 as 0x33333333; GPU CP_MEM_WRITE writes 0xC0DE7E57; CPU reads WITHOUT dc ivac -> must observe 0xC0DE7E57.
+	 * Only if BOTH directions pass with zero SMMU fault is MSM_BO_CACHED_COHERENT advertised to userspace. */
+	gpu_iocoher_ok = false;
+	if (gpu_iocoher_arg != 0) {
+		bool mapped_ok = true;
+		if (core_iocoher.memory == 0) {
+			mapped_ok = block_new(&core_space, &core_iocoher, CORE_IOCOHER_ADDRESS, CORE_IOCOHER_SIZE, PTE_CORE_COHERENT);
+		} else {
+			mapped_ok = space_map(&core_space, CORE_IOCOHER_ADDRESS, kvtophys(core_iocoher.memory), PTE_CORE_COHERENT);
+		}
+		if (mapped_ok) {
+			uint32_t context = smmu_context(&core_space);
+			space_commit(&core_space);
+			wr(smmu + context + SMMU_CB_TLBIASID, core_space.context);
+			wr(smmu + context + SMMU_CB_TLBSYNC, 1);
+			for (int i = 0; i < 1000 && (rd(smmu + context + SMMU_CB_TLBSTATUS) & 1); i++) {
+			}
+
+			volatile uint32_t *w = (volatile uint32_t *)core_iocoher.memory;
+			const uint32_t kC2gExp = 0xa55a1234u;
+			const uint32_t kG2cExp = 0xc0de7e57u;
+
+			/* Seed stale sentinels into DRAM so any missing hardware snoop reads stale DRAM/cache values. */
+			w[0] = 0x11111111u;
+			w[16] = 0x22222222u;
+			w[32] = 0x33333333u;
+			to_memory(core_iocoher.memory, 256);
+
+			/* Warm lines 1 & 2 into CPU L1 D-cache, then dirty line 0 in CPU L1 ONLY (no dc cvac/civac). */
+			uint32_t warm1 = w[16];
+			uint32_t warm2 = w[32];
+			(void)warm1;
+			(void)warm2;
+			w[0] = kC2gExp;
+			__asm__ volatile ("dmb ish" ::: "memory");
+
+			ring_command(CP_MEM_TO_MEM, 5);
+			ring(0);
+			ring(CORE_IOCOHER_ADDRESS + 0x40u);
+			ring(0);
+			ring(CORE_IOCOHER_ADDRESS + 0x00u);
+			ring(0);
+			ring_command(CP_MEM_WRITE, 3);
+			ring(CORE_IOCOHER_ADDRESS + 0x80u);
+			ring(0);
+			ring(kG2cExp);
+			ring_command(CP_WAIT_FOR_IDLE, 0);
+
+			bool ran = ring_run("verify hardware IO-coherency");
+			__asm__ volatile ("dmb ish" ::: "memory");
+			uint32_t c2g_got = w[16];
+			uint32_t g2c_got = w[32];
+			bool faulted = !ran || space_faulted(&core_space);
+			gpu_iocoher_ok = dada_gpu_iocoher_verify_words_w54(c2g_got, kC2gExp, g2c_got, kG2cExp, faulted);
+			say("6: hardware IO-coherency self-test: %s (c2g=%08x/%08x g2c=%08x/%08x fault=%u)\n",
+			    gpu_iocoher_ok ? "PASS (cached-coherent enabled)" : "FAIL (WC fallback)",
+			    c2g_got, kC2gExp, g2c_got, kG2cExp, faulted ? 1u : 0u);
+		} else {
+			say("6: hardware IO-coherency self-test: SKIP (map failed, WC fallback)\n");
+		}
+	}
+	return true;
 }
 
 /* ---- the GPU kept on, for the system to draw with ------------------------------------------------------ */
@@ -2256,6 +2349,13 @@ ring_thread(uint32_t what)
 	ring(what);
 }
 
+bool dada_gpu_iocoher_ready(void);
+bool
+dada_gpu_iocoher_ready(void)
+{
+	return kept && gpu_iocoher_arg != 0 && gpu_iocoher_ok;
+}
+
 bool
 dada_gpu_parameter(uint32_t which, uint64_t *value)
 {
@@ -2269,6 +2369,9 @@ dada_gpu_parameter(uint32_t which, uint64_t *value)
 	case 0x15:                              /* HAS_PRR */
 	case 0x17:                              /* AQE: not used */
 		*value = 0;
+		return true;
+	case 0x18:                              /* Wave-54 DADA_CACHED_COHERENT: verified hardware IO-coherency */
+		*value = dada_gpu_iocoher_ready() ? 1ull : 0ull;
 		return true;
 	case 0x02:                              /* GMEM_SIZE: 12 MB over the three slices */
 		*value = 12 * 1024 * 1024;
@@ -2379,21 +2482,29 @@ dada_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *hole
 	*refused = va_refused;
 }
 
+bool dada_gpu_map_ex(uint64_t address, uint64_t phys, bool read_only, bool coherent);
+bool
+dada_gpu_map_ex(uint64_t address, uint64_t phys, bool read_only, bool coherent)
+{
+	return space_map(&core_space, address, phys,
+	    dada_gpu_pte_for_attrs_w54(read_only, coherent, dada_gpu_iocoher_ready()));
+}
+
 bool
 dada_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 {
-	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
+	return dada_gpu_map_ex(address, phys, read_only, false);
 }
 
 /* Batch-map a contiguous physical span [phys, phys+size) at [address, address+size): 1 L3 lookup per 2 MiB. */
-bool dada_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only);
+bool dada_gpu_map_range_ex(uint64_t address, uint64_t phys, uint64_t size, bool read_only, bool coherent);
 bool
-dada_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only)
+dada_gpu_map_range_ex(uint64_t address, uint64_t phys, uint64_t size, bool read_only, bool coherent)
 {
 	if (size == 0 || ((address | phys | size) & 4095ull) != 0) {
 		return false;
 	}
-	uint64_t attr = PTE_CORE | (read_only ? PTE_READ_ONLY : 0) | PTE_PAGE;
+	uint64_t attr = dada_gpu_pte_for_attrs_w54(read_only, coherent, dada_gpu_iocoher_ready()) | PTE_PAGE;
 	uint64_t off = 0;
 
 	while (off < size) {
@@ -2418,6 +2529,13 @@ dada_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_onl
 		off += (uint64_t)run << 12;
 	}
 	return true;
+}
+
+bool dada_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only);
+bool
+dada_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only)
+{
+	return dada_gpu_map_range_ex(address, phys, size, read_only, false);
 }
 
 void
@@ -5493,7 +5611,7 @@ static int
 sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[512];
+	char buf[640];
 	uint32_t cur_sp = __atomic_load_n(&gpu_cur_speed, __ATOMIC_ACQUIRE);
 	uint32_t idx = cur_sp < GPU_SPEEDS ? cur_sp : 0;
 	bool is_slumb = __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE);
@@ -5517,7 +5635,7 @@ sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "submits_r0=%llu submits_r1=%llu preempts=%llu scratch_nc=%u ring_flushes=%llu "
 	    "min_mhz=%u max_cap_mhz=%u lock_mhz=%u slumber=%u idle_bw=%u floor_hot_dc=%u splash_zc=%u "
 	    "slumb_e=%llu slumb_w=%llu ring_nc=%u rec_nc=%u nc_sub=%llu pre_wakes=%llu dk_sup=%llu spk_flt=%llu "
-	    "sl_def=%llu r1_def=%llu rclm=%u/%u pre_flt=%llu slumber_bus_kbps=%u sl_bw_blk=%llu in_pre=%llu sm_step=%llu wk_coal=%llu",
+	    "sl_def=%llu r1_def=%llu rclm=%u/%u pre_flt=%llu slumber_bus_kbps=%u sl_bw_blk=%llu in_pre=%llu sm_step=%llu wk_coal=%llu iocoher=%u",
 	    kept ? 1u : 0u, gpu_speed_mhz_at(idx), idx, GPU_SPEEDS > 0 ? GPU_SPEEDS - 1u : 0u,
 	    GPU_SPEEDS > 1 ? gpu_speeds[GPU_SPEEDS - 1u].hz / 1000000u : 0u,
 	    bus, bus_kbps, (unsigned long long)hakios_dada_gpu_busy_us(),
@@ -5547,7 +5665,8 @@ sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned long long)__atomic_load_n(&gpu_slumber_bw_blocked, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&gpu_inline_preempts, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&gpu_smooth_steps, __ATOMIC_RELAXED),
-	    (unsigned long long)__atomic_load_n(&gpu_wake_coalesced, __ATOMIC_RELAXED));
+	    (unsigned long long)__atomic_load_n(&gpu_wake_coalesced, __ATOMIC_RELAXED),
+	    dada_gpu_iocoher_ready() ? 1u : 0u);
 
 	if (len < 0) {
 		return EINVAL;
