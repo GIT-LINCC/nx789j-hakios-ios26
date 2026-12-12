@@ -981,6 +981,8 @@ for req in \
   "$SYNC/userland/redwood_nfcd_bridge.c" \
   "$SYNC/userland/redwood_mtpd.c" \
   "$SYNC/userland/com.redwood.mtpd.plist" \
+  "$SYNC/userland/redwood_metal_primer.mm" \
+  "$SYNC/userland/com.redwood.metal-primer.plist" \
   "$SYNC/userland/redwood_fp_f2.c" \
   "$SYNC/userland/redwood_fp_f2.h" \
   "$SYNC/scripts/userland/mk_commcenter_bb.py" \
@@ -1286,6 +1288,7 @@ file "$BIN_OUT/libredwood26_fp.dylib" | grep -q "arm64e (caps: PAC00)"
 strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "LocalStorageFileProvider"
 strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "SharingUIService"
 strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "QuickLookUIExtension"
+strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "com.apple.DocumentManager.Service"
 strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "_userPreferenceIsSpatialCapture"
 strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "rc_channelConfiguration"
 strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "com.apple.MobileInstallationHelperService"
@@ -1549,6 +1552,21 @@ grep -qa "microsoft.com: 1.0;" "$BIN_OUT/redwood_mtpd"
 ! grep -qia "annibale" "$BIN_OUT/redwood_mtpd"
 echo "  [10k/21] redwood_mtpd (arm64e PAC00 zero-power pure-C USB MTP 1.1 responder, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/redwood_mtpd") B)"
 
+# 2.10l arm64e redwood-metal-primer (G50/v71: out-of-process isolated Metal shader cache primer & sweep gate, 0 PrivateFrameworks)
+xnu-clang++ -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -std=c++17 -Os -fobjc-arc -Wall -Wextra -Werror \
+  "$USR/redwood_metal_primer.mm" \
+  -framework Foundation -framework Metal \
+  -o "$BIN_OUT/redwood-metal-primer"
+"$CODESIGN" -f -s - "$BIN_OUT/redwood-metal-primer"
+"$CODESIGN" -v "$BIN_OUT/redwood-metal-primer"
+file "$BIN_OUT/redwood-metal-primer" | grep -q "arm64e (caps: PAC00)"
+! "$OTOOL_BIN" -L "$BIN_OUT/redwood-metal-primer" | grep -q "PrivateFrameworks"
+grep -qa "redwood_metal_prime_worker_run" "$BIN_OUT/redwood-metal-primer"
+grep -qa "NATIVE_METAL_PRIMER_WORKER" "$BIN_OUT/redwood-metal-primer"
+! grep -qia "annibale" "$BIN_OUT/redwood-metal-primer"
+echo "  [10l/22] redwood-metal-primer (arm64e PAC00 OOP Metal shader primer + sweep gate, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/redwood-metal-primer") B)"
+
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"
 PYTHONDONTWRITEBYTECODE=1 python3 "$BB_REPO_ROOT/scripts/userland/mk_commcenter_bb.py" \
@@ -1705,6 +1723,9 @@ install -m 0755 "$BIN_OUT/pandora_sink" "$STAGE/bin/pandora_sink"
 install -m 0755 "$BIN_OUT/redwood_mtpd" "$STAGE/bin/redwood_mtpd"
 "$CODESIGN" -v "$STAGE/bin/redwood_mtpd"
 install -m 0644 "$USR/com.redwood.mtpd.plist" "$STAGE/LaunchDaemons/com.redwood.mtpd.plist"
+install -m 0755 "$BIN_OUT/redwood-metal-primer" "$STAGE/bin/redwood-metal-primer"
+"$CODESIGN" -v "$STAGE/bin/redwood-metal-primer"
+install -m 0644 "$USR/com.redwood.metal-primer.plist" "$STAGE/LaunchDaemons/com.redwood.metal-primer.plist"
 install -m 0644 "$USR/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist"
 install -m 0644 "$USR/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist"
 install -m 0644 "$USR/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist"
@@ -2101,9 +2122,10 @@ old_fp_entry_v3 = (
     "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview"
 )
 old_fp_entry_v4 = old_fp_entry_v3 + " VoiceMemos"
+old_fp_entry_v5 = old_fp_entry_v4 + " com.apple.MobileInstallationHelperService installd installcoordinationd"
 old_fp_entry_v2 = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
 old_fp_entry_v1 = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
-fp_entry = old_fp_entry_v4 + " com.apple.MobileInstallationHelperService installd installcoordinationd"
+fp_entry = old_fp_entry_v5 + " com.apple.DocumentManager.Service"
 bb_entry = "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
 amx_entry = "/redwood/lib/libredwood26_audiomxd.dylib audiomxd"
 old_settings_entry = "/redwood/lib/libredwood26_settings.dylib Preferences"
@@ -2114,7 +2136,9 @@ if settings_entry_v29 not in ic_txt:
     else:
         ic_txt = ic_txt + " ; " + settings_entry_v29
 if fp_entry not in ic_txt:
-    if old_fp_entry_v4 in ic_txt:
+    if old_fp_entry_v5 in ic_txt:
+        ic_txt = ic_txt.replace(old_fp_entry_v5, fp_entry, 1)
+    elif old_fp_entry_v4 in ic_txt:
         ic_txt = ic_txt.replace(old_fp_entry_v4, fp_entry, 1)
     elif old_fp_entry_v3 in ic_txt:
         ic_txt = ic_txt.replace(old_fp_entry_v3, fp_entry, 1)
@@ -2413,6 +2437,8 @@ test -L "$STAGE/videoencoders/HEVCH9.videoencoder"
 "$CODESIGN" -v "$STAGE/bin/redwood_anisetted"
 "$CODESIGN" -v "$STAGE/bin/redwood_mtpd"
 test -s "$STAGE/LaunchDaemons/com.redwood.mtpd.plist"
+"$CODESIGN" -v "$STAGE/bin/redwood-metal-primer"
+test -s "$STAGE/LaunchDaemons/com.redwood.metal-primer.plist"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
 "$CODESIGN" -v "$STAGE/bin/hotd"
 grep -qaF "libEmbeddedSystemAUs.dylib" "$STAGE/bin/hotd"

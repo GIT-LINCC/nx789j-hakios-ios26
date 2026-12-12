@@ -59,6 +59,7 @@ def gate1_static_and_lf() -> str:
         "SharingViewService",
         "QuickLookUIExtension",
         "Preview",
+        "com.apple.DocumentManager.Service",
         "RW_FP_BIG_STACK_MIN",
         "RW_FP_BIG_STACK",
         "__DATA,__interpose",
@@ -155,7 +156,8 @@ def gate1_static_and_lf() -> str:
         "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider ",
         "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview",
         'old_fp_entry_v4 = old_fp_entry_v3 + " VoiceMemos"',
-        'fp_entry = old_fp_entry_v4 + " com.apple.MobileInstallationHelperService installd installcoordinationd"',
+        'old_fp_entry_v5 = old_fp_entry_v4 + " com.apple.MobileInstallationHelperService installd installcoordinationd"',
+        'fp_entry = old_fp_entry_v5 + " com.apple.DocumentManager.Service"',
         "_userPreferenceIsSpatialCapture",
         "com.apple.MobileInstallationHelperService",
         "copyVolumeInfo:forURL:error:",
@@ -281,6 +283,7 @@ int main(void)
 	assert(rw_fp_is_ui_service_prog("SharingViewService") == true);
 	assert(rw_fp_is_ui_service_prog("QuickLookUIExtension") == true);
 	assert(rw_fp_is_ui_service_prog("Preview") == true);
+	assert(rw_fp_is_ui_service_prog("com.apple.DocumentManager.Service") == true);
 	assert(rw_fp_is_ui_service_prog("fileproviderd") == false);
 	assert(rw_fp_is_ui_service_prog("LocalStorageFileProvider") == false);
 	assert(rw_fp_is_ui_service_prog("runningboardd") == false);
@@ -297,6 +300,8 @@ int main(void)
 	assert(rw_fp_should_boost_stack("SharingViewService", RW_FP_BIG_STACK_MIN - 1u) == true);
 	assert(rw_fp_should_boost_stack("QuickLookUIExtension", 1024u * 1024u) == true);
 	assert(rw_fp_should_boost_stack("Preview", 0u) == true);
+	assert(rw_fp_should_boost_stack("com.apple.DocumentManager.Service", 512u * 1024u) == true);
+	assert(rw_fp_should_boost_stack("com.apple.DocumentManager.Service", RW_FP_BIG_STACK_MIN) == false);
 	assert(rw_fp_should_boost_stack("SharingUIService", RW_FP_BIG_STACK_MIN) == false);
 	assert(rw_fp_should_boost_stack("SharingUIService", RW_FP_BIG_STACK) == false);
 	assert(rw_fp_should_boost_stack("Preview", 32u << 20) == false);
@@ -895,11 +900,14 @@ def gate5_packager_rc_inject_contract() -> None:
         "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview"
     )
     old_entry_v4 = old_entry_v3 + " VoiceMemos"
-    entry = old_entry_v4 + " com.apple.MobileInstallationHelperService installd installcoordinationd"
+    old_entry_v5 = old_entry_v4 + " com.apple.MobileInstallationHelperService installd installcoordinationd"
+    entry = old_entry_v5 + " com.apple.DocumentManager.Service"
 
     def apply_fp(ic: str) -> str:
         if entry not in ic:
-            if old_entry_v4 in ic:
+            if old_entry_v5 in ic:
+                ic = ic.replace(old_entry_v5, entry, 1)
+            elif old_entry_v4 in ic:
                 ic = ic.replace(old_entry_v4, entry, 1)
             elif old_entry_v3 in ic:
                 ic = ic.replace(old_entry_v3, entry, 1)
@@ -955,8 +963,8 @@ def gate5_packager_rc_inject_contract() -> None:
 
     # Realistic v58 inject.conf budget check (< 4000 B kernel exec_inject_conf[4096] limit)
     delta = len(entry) - len(old_entry_v2)
-    assert delta == 173
-    assert 1824 + delta == 1997 < 4000
+    assert delta == 207
+    assert 1824 + delta == 2031 < 4000
 
     sample_rc = (
         "# rc\n"

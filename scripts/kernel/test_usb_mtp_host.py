@@ -185,6 +185,9 @@ def test_static_invariants() -> None:
         "MTP_STAGING_TMP_PREFIX",
         "mtpd_cleanup_stale_temps(",
         "mtpd_sync_startup_status(",
+        "MTP_STORAGE_FILES",
+        "mtpd_discover_local_files_root(",
+        "mtpd_plist_matches_local_fp(",
         "open(dev_path, O_RDWR | O_CLOEXEC)",
         "O_EVTONLY | O_NOFOLLOW | O_CLOEXEC",
         "fcntl(ctx->kq_fd, F_SETFD, FD_CLOEXEC)",
@@ -2033,6 +2036,199 @@ static void test_wave27_win11_coldboot_rx16_and_reset_selfheal(void) {
     printf("  [2I] Wave 27 Win11 cold-boot rx=16 OpenSession preservation, 0x66 DATA0 reset & rx_floor PASS\n");
 }
 
+static void test_v74_mtp_files_appgroup_storage(void) {
+    char tmpl[] = "/tmp/nx789j_mtp_v74_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+
+    char dcim[512], dl[512], ag[512], outside[512], out_dir[512];
+    char c_photos[640], c_icloud[640], c_spoof[640], c_sym[640], c_local[640], c_xml[640];
+    char p[1024], fps_local[768], fps_xml[768];
+    snprintf(dcim, sizeof(dcim), "%s/DCIM", root);
+    snprintf(dl, sizeof(dl), "%s/Downloads", root);
+    snprintf(ag, sizeof(ag), "%s/AppGroup", root);
+    snprintf(outside, sizeof(outside), "%s/outside.txt", root);
+    snprintf(out_dir, sizeof(out_dir), "%s/outside_dir", root);
+    assert(mkdir(dcim, 0755) == 0 && mkdir(dl, 0755) == 0 && mkdir(ag, 0755) == 0 && mkdir(out_dir, 0755) == 0);
+    write_file_bytes(outside, (const uint8_t *)"TOP_SECRET", 10u);
+
+    /* Distractor 1: PhotosFileProvider (bplist00) */
+    snprintf(c_photos, sizeof(c_photos), "%s/208DEB08-0C44-47B1-8065-1E42F6AE7532", ag);
+    assert(mkdir(c_photos, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/File Provider Storage", c_photos); assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/.com.apple.mobile_container_manager.metadata.plist", c_photos);
+    {
+        static const uint8_t bp[] = "bplist00\x5F\x10\x32" "group.com.apple.mobileslideshow.PhotosFileProvider\x00";
+        write_file_bytes(p, bp, sizeof(bp) - 1u);
+    }
+
+    /* Distractor 2: iCloudDrive (bplist00) */
+    snprintf(c_icloud, sizeof(c_icloud), "%s/6CDB9D25-880F-4B11-86D7-A30648C6CF2F", ag);
+    assert(mkdir(c_icloud, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/File Provider Storage", c_icloud); assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/.com.apple.mobile_container_manager.metadata.plist", c_icloud);
+    {
+        static const uint8_t bp[] = "bplist00\x5F\x10\x1B" "group.com.apple.iCloudDrive\x00";
+        write_file_bytes(p, bp, sizeof(bp) - 1u);
+    }
+
+    /* Distractor 3: prefix-spoofed bplist00 (length 0x2F != 0x29) MUST NOT match! */
+    snprintf(c_spoof, sizeof(c_spoof), "%s/11111111-2222-3333-4444-555555555555", ag);
+    assert(mkdir(c_spoof, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/File Provider Storage", c_spoof); assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/.com.apple.mobile_container_manager.metadata.plist", c_spoof);
+    {
+        static const uint8_t bp[] = "bplist00\x5F\x10\x2F" "group.com.apple.FileProvider.LocalStorage.Extra\x00";
+        write_file_bytes(p, bp, sizeof(bp) - 1u);
+    }
+
+    /* Distractor 4: symlink container pointing outside MUST be rejected! */
+    snprintf(c_sym, sizeof(c_sym), "%s/99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD", ag);
+    assert(symlink(out_dir, c_sym) == 0);
+
+    struct mock_mtp_bus bus;
+    memset(&bus, 0, sizeof(bus));
+    bus.mps = 512u;
+    struct mtpd_transport io = {
+        .ctx = &bus, .read_fn = mock_bus_read, .write_fn = mock_bus_write,
+        .tx_sync_fn = mock_bus_tx_sync, .flush_fn = mock_bus_flush, .get_status_fn = mock_bus_status,
+    };
+    struct mtpd_ctx *ctx = (struct mtpd_ctx *)calloc(1u, sizeof(*ctx));
+    assert(ctx != NULL);
+    assert(mtpd_init_ctx_ex(ctx, &io, dcim, dl, NULL, ag, "NX789J (iOS)") == 0);
+
+    /* 1. Before real LocalStorage exists: only DCIM + Downloads reported; Files returns InvalidStorageID */
+    uint32_t sid = 1u;
+    run_cmd(ctx, &bus, MTP_OP_OPEN_SESSION, 1u, 1u, &sid, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    run_cmd(ctx, &bus, MTP_OP_GET_STORAGE_IDS, 2u, 0u, NULL, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && rd_le32(bus.xfers[0].data + 12u) == 2u);
+    uint32_t st_files = MTP_STORAGE_FILES;
+    run_cmd(ctx, &bus, MTP_OP_GET_STORAGE_INFO, 3u, 1u, &st_files, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_INVALID_STORAGE_ID);
+
+    /* 2. Real LocalStorage appears later -> lazy discovery exposes 3rd storage on next GetStorageIDs */
+    snprintf(c_local, sizeof(c_local), "%s/A674555F-65B7-4207-91E5-115473CE5E31", ag);
+    snprintf(fps_local, sizeof(fps_local), "%s/File Provider Storage", c_local);
+    assert(mkdir(c_local, 0755) == 0 && mkdir(fps_local, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/.com.apple.mobile_container_manager.metadata.plist", c_local);
+    {
+        static const uint8_t bp[] = "bplist00\x5F\x10\x29" "group.com.apple.FileProvider.LocalStorage\x5F\x10\x04next";
+        write_file_bytes(p, bp, sizeof(bp) - 1u);
+    }
+    snprintf(p, sizeof(p), "%s/TrollApps_\xe4\xb8\x80\xe9\x94\xae.html", fps_local);
+    write_file_bytes(p, (const uint8_t *)"<html>ok</html>", 15u);
+    snprintf(p, sizeof(p), "%s/.Trash", fps_local); assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/.com.apple.fp_internal", fps_local); write_file_bytes(p, (const uint8_t *)"x", 1u);
+    snprintf(p, sizeof(p), "%s/escape.txt", fps_local); assert(symlink(outside, p) == 0);
+
+    run_cmd(ctx, &bus, MTP_OP_GET_STORAGE_IDS, 4u, 0u, NULL, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    assert(rd_le32(bus.xfers[0].data + 12u) == 3u);
+    assert(rd_le32(bus.xfers[0].data + 16u) == MTP_STORAGE_DCIM);
+    assert(rd_le32(bus.xfers[0].data + 20u) == MTP_STORAGE_DOWNLOADS);
+    assert(rd_le32(bus.xfers[0].data + 24u) == MTP_STORAGE_FILES);
+
+    run_cmd(ctx, &bus, MTP_OP_GET_STORAGE_INFO, 5u, 1u, &st_files, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && bus.xfers[0].len > 50u);
+
+    /* 3. Only real user file visible; .Trash, .com.apple.*, and symlink MUST be completely hidden */
+    uint32_t q_files[3] = { MTP_STORAGE_FILES, 0u, 0u };
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT_HANDLES, 6u, 3u, q_files, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && rd_le32(bus.xfers[0].data + 12u) == 1u);
+    uint32_t h_html = rd_le32(bus.xfers[0].data + 16u);
+    struct mtpd_obj *o_html = mtpd_find_obj(ctx, h_html);
+    assert(o_html != NULL && strcmp(o_html->name, "TrollApps_\xe4\xb8\x80\xe9\x94\xae.html") == 0);
+
+    /* 4. Create folder + upload 64 KiB .ipa + GetObject bit-exact + reject traversal/.Trash + DeleteObject */
+    struct mtpd_buf oi;
+    build_objinfo(&oi, MTP_FMT_ASSOCIATION, 0u, "IPA_\xe5\xae\x89\xe8\xa3\x85\xe5\x8c\x85");
+    uint32_t sp_dir[2] = { MTP_STORAGE_FILES, 0xFFFFFFFFu };
+    run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT_INFO, 7u, 2u, sp_dir, oi.data, oi.len);
+    mbuf_free(&oi);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    uint32_t h_dir = rd_le32(bus.xfers[0].data + 20u);
+    assert(h_dir > 0u);
+
+    const size_t ipa_sz = 65536u;
+    uint8_t *ipa = (uint8_t *)malloc(ipa_sz);
+    assert(ipa != NULL);
+    for (size_t i = 0u; i < ipa_sz; ++i) ipa[i] = (uint8_t)((i * 67u + 13u) & 0xffu);
+    build_objinfo(&oi, MTP_FMT_UNDEFINED, (uint32_t)ipa_sz, "demo.ipa");
+    uint32_t sp_ipa[2] = { MTP_STORAGE_FILES, h_dir };
+    run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT_INFO, 8u, 2u, sp_ipa, oi.data, oi.len);
+    mbuf_free(&oi);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    uint32_t h_ipa = rd_le32(bus.xfers[0].data + 20u);
+    run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT, 9u, 0u, NULL, ipa, ipa_sz);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT, 10u, 1u, &h_ipa, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && bus.xfers[0].len == MTP_HDR_BYTES + ipa_sz);
+    assert(memcmp(bus.xfers[0].data + MTP_HDR_BYTES, ipa, ipa_sz) == 0);
+    free(ipa);
+
+    static const char *const bad_names[] = { "../escape.ipa", ".Trash", ".com.apple.evil", "escape.txt" };
+    for (size_t bi = 0u; bi < sizeof(bad_names) / sizeof(bad_names[0]); ++bi) {
+        build_objinfo(&oi, MTP_FMT_UNDEFINED, 4u, bad_names[bi]);
+        run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT_INFO, 20u + (uint32_t)bi, 2u, sp_dir, oi.data, oi.len);
+        mbuf_free(&oi);
+        assert(resp_code_of(&bus, NULL) == MTP_RESP_ACCESS_DENIED);
+    }
+
+    run_cmd(ctx, &bus, MTP_OP_DELETE_OBJECT, 30u, 1u, &h_ipa, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    run_cmd(ctx, &bus, MTP_OP_DELETE_OBJECT, 31u, 1u, &h_dir, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+
+    mtpd_destroy_ctx(ctx);
+    free(ctx);
+
+    /* 5. Remove bplist00 container and test XML plist discovery + auto-creation of File Provider Storage */
+    snprintf(p, sizeof(p), "%s/TrollApps_\xe4\xb8\x80\xe9\x94\xae.html", fps_local); unlink(p);
+    snprintf(p, sizeof(p), "%s/.Trash", fps_local); rmdir(p);
+    snprintf(p, sizeof(p), "%s/.com.apple.fp_internal", fps_local); unlink(p);
+    snprintf(p, sizeof(p), "%s/escape.txt", fps_local); unlink(p);
+    rmdir(fps_local);
+    snprintf(p, sizeof(p), "%s/.com.apple.mobile_container_manager.metadata.plist", c_local); unlink(p);
+    rmdir(c_local);
+
+    snprintf(c_xml, sizeof(c_xml), "%s/BBBBBBBB-1111-2222-3333-444444444444", ag);
+    snprintf(fps_xml, sizeof(fps_xml), "%s/File Provider Storage", c_xml);
+    assert(mkdir(c_xml, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/.com.apple.mobile_container_manager.metadata.plist", c_xml);
+    {
+        static const char xml[] = "<?xml version=\"1.0\"?><plist><dict><key>MCMMetadataIdentifier</key>"
+                                  "<string>group.com.apple.FileProvider.LocalStorage</string></dict></plist>";
+        write_file_bytes(p, (const uint8_t *)xml, sizeof(xml) - 1u);
+    }
+    ctx = (struct mtpd_ctx *)calloc(1u, sizeof(*ctx));
+    assert(ctx != NULL && mtpd_init_ctx_ex(ctx, &io, dcim, dl, NULL, ag, "NX789J XML") == 0);
+    assert(ctx->storages[2].root_ready == 1u);
+    struct stat xsb;
+    assert(lstat(fps_xml, &xsb) == 0 && S_ISDIR(xsb.st_mode));
+    mtpd_destroy_ctx(ctx);
+    free(ctx);
+    bus_free(&bus);
+
+    /* Cleanup */
+    rmdir(fps_xml);
+    snprintf(p, sizeof(p), "%s/.com.apple.mobile_container_manager.metadata.plist", c_xml); unlink(p);
+    rmdir(c_xml);
+    unlink(c_sym);
+    snprintf(p, sizeof(p), "%s/File Provider Storage", c_spoof); rmdir(p);
+    snprintf(p, sizeof(p), "%s/.com.apple.mobile_container_manager.metadata.plist", c_spoof); unlink(p);
+    rmdir(c_spoof);
+    snprintf(p, sizeof(p), "%s/File Provider Storage", c_icloud); rmdir(p);
+    snprintf(p, sizeof(p), "%s/.com.apple.mobile_container_manager.metadata.plist", c_icloud); unlink(p);
+    rmdir(c_icloud);
+    snprintf(p, sizeof(p), "%s/File Provider Storage", c_photos); rmdir(p);
+    snprintf(p, sizeof(p), "%s/.com.apple.mobile_container_manager.metadata.plist", c_photos); unlink(p);
+    rmdir(c_photos);
+    rmdir(ag); rmdir(out_dir); unlink(outside); rmdir(dcim); rmdir(dl); rmdir(root);
+    printf("  [2J] v74 MTP 3rd storage Files (On My iPhone) bplist00/XML discovery + sandbox PASS\n");
+}
+
 int main(void) {
     test_dwc3_mtp_composite_and_ms_os();
     test_mtpd_wpd_e2e_and_security();
@@ -2043,6 +2239,7 @@ int main(void) {
     test_wave23_mtp_128k_coalesced_burst_no_short_hdr();
     test_wave25_mtp_fault_cleanup_and_com6_isolation();
     test_wave27_win11_coldboot_rx16_and_reset_selfheal();
+    test_v74_mtp_files_appgroup_storage();
     printf("ALL_MTP_ASAN_TESTS_PASSED\n");
     return 0;
 }

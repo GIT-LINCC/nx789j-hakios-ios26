@@ -12,11 +12,12 @@
  *       SendObject (0x100D), GetDevicePropDesc (0x1014), GetDevicePropValue (0x1015),
  *       GetPartialObject (0x101B), GetObjectPropsSupported (0x9801),
  *       GetObjectPropDesc (0x9802), GetObjectPropValue (0x9803), GetObjectPropList (0x9805).
- *   - Strict dual-storage sandbox:
+ *   - Strict triple-storage sandbox:
  *       0x00010001 -> /private/var/mobile/Media/DCIM
  *       0x00010002 -> /private/var/mobile/Media/Downloads
+ *       0x00010003 -> iOS "On My iPhone" (dynamically discovered group.com.apple.FileProvider.LocalStorage/File Provider Storage)
  *     Rejects path traversal ("..", "/", "\\", NUL, control chars), skips symlinks (lstat + O_NOFOLLOW),
- *     canonicalizes parent paths with realpath(), never exposes "/".
+ *     canonicalizes parent paths with realpath(), never exposes "/", and preserves root owner uid:gid (mobile:mobile).
  *   - Constant-memory 128 KiB coalesced streaming I/O for GB-scale videos, >4 GiB 0xFFFFFFFF
  *     container framing, and exact 512B/1024B Bulk ZLP + container boundary sync via RWMTP_IOC_TX_SYNC.
  */
@@ -168,10 +169,16 @@
 #define MTP_TYPE_UINT128                0x000Au
 #define MTP_TYPE_STR                    0xFFFFu
 
-/* Dual Storage IDs */
+/* Triple Storage IDs (DCIM + Downloads + iOS "On My iPhone" File Provider Storage) */
 #define MTP_STORAGE_DCIM                0x00010001u
 #define MTP_STORAGE_DOWNLOADS           0x00010002u
-#define MTP_NUM_STORAGES                2u
+#define MTP_STORAGE_FILES               0x00010003u
+#define MTP_NUM_STORAGES                3u
+#define MTP_DEFAULT_APPGROUP_ROOT       "/private/var/mobile/Containers/Shared/AppGroup"
+#define MTP_LOCAL_FP_GROUP_ID           "group.com.apple.FileProvider.LocalStorage"
+#define MTP_LOCAL_FP_SUBDIR             "File Provider Storage"
+#define MTP_MCM_META_FILENAME           ".com.apple.mobile_container_manager.metadata.plist"
+#define MTP_MCM_META_MAX_BYTES          65536u
 
 /* ---- Transport Abstraction (kernel /dev/redwood-mtp or host mock) ---- */
 struct mtpd_transport {
@@ -191,6 +198,10 @@ struct mtpd_storage {
 	char desc[64];
 	char label[32];
 	uint8_t root_ready;
+	uint8_t auto_create_root;
+	uint8_t has_owner;
+	uid_t   owner_uid;
+	gid_t   owner_gid;
 };
 
 struct mtpd_obj {
@@ -211,6 +222,7 @@ struct mtpd_obj {
 struct mtpd_ctx {
 	struct mtpd_transport io;
 	struct mtpd_storage storages[MTP_NUM_STORAGES];
+	char appgroup_scan_root[PATH_MAX];
 	char friendly_name[64];
 	char serial_str[32];
 	uint32_t max_packet;
@@ -493,6 +505,10 @@ static bool mtpd_validate_filename(const char *name)
 	if (!name || name[0] == '\0') return false;
 	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
 	if (mtpd_is_staging_tmp_name(name)) return false;
+	if (strcmp(name, ".Trash") == 0 || strcmp(name, ".TemporaryItems") == 0 ||
+	    strncmp(name, ".com.apple.", 11u) == 0) {
+		return false;
+	}
 	len = strlen(name);
 	if (len == 0u || len > 250u) return false;
 	for (size_t i = 0u; i < len; ++i) {
@@ -621,6 +637,153 @@ static int mtpd_storage_index(const struct mtpd_ctx *ctx, uint32_t storage_id)
 	return -1;
 }
 
+static bool mtpd_memfind(const uint8_t *hay, size_t hlen, const uint8_t *needle, size_t nlen)
+{
+	if (!hay || !needle || nlen == 0u || hlen < nlen) return false;
+	size_t limit = hlen - nlen;
+	for (size_t i = 0u; i <= limit; ++i) {
+		if (hay[i] == needle[0] && memcmp(hay + i, needle, nlen) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool mtpd_join_path_exact(const char *dir, const char *leaf, char out[PATH_MAX])
+{
+	size_t dlen, llen;
+	if (!dir || !leaf || dir[0] != '/' || leaf[0] == '\0') return false;
+	dlen = strlen(dir);
+	llen = strlen(leaf);
+	if (dlen + 1u + llen >= PATH_MAX) return false;
+	memcpy(out, dir, dlen);
+	out[dlen] = '/';
+	memcpy(out + dlen + 1u, leaf, llen + 1u);
+	return true;
+}
+
+static bool mtpd_plist_matches_local_fp(const uint8_t *buf, size_t len)
+{
+	static const char k_gid[] = MTP_LOCAL_FP_GROUP_ID;
+	const size_t gid_len = sizeof(k_gid) - 1u; /* 41 == 0x29 */
+	if (!buf || len < gid_len) return false;
+
+	if (len >= 8u && memcmp(buf, "bplist00", 8u) == 0) {
+		/* Exact bplist00 ASCII string encoding: 0x5F 0x10 <1B len> (or 0x5F 0x11 <2B BE len>). */
+		uint8_t pat1[3u + sizeof(k_gid) - 1u];
+		uint8_t pat2[4u + sizeof(k_gid) - 1u];
+		pat1[0] = 0x5Fu;
+		pat1[1] = 0x10u;
+		pat1[2] = (uint8_t)gid_len;
+		memcpy(pat1 + 3u, k_gid, gid_len);
+		if (mtpd_memfind(buf, len, pat1, sizeof(pat1))) return true;
+
+		pat2[0] = 0x5Fu;
+		pat2[1] = 0x11u;
+		pat2[2] = (uint8_t)((gid_len >> 8) & 0xFFu);
+		pat2[3] = (uint8_t)(gid_len & 0xFFu);
+		memcpy(pat2 + 4u, k_gid, gid_len);
+		return mtpd_memfind(buf, len, pat2, sizeof(pat2));
+	}
+
+	static const char k_xml[] = "<string>" MTP_LOCAL_FP_GROUP_ID "</string>";
+	return mtpd_memfind(buf, len, (const uint8_t *)k_xml, sizeof(k_xml) - 1u);
+}
+
+static void mtpd_fchown_dir_nofollow(const char *path, uid_t uid, gid_t gid)
+{
+	int dfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dfd < 0) return;
+	if (fchown(dfd, uid, gid) != 0) {
+		/* Best-effort: succeeds as root on iOS (mobile:mobile); may EPERM in non-root host tests. */
+	}
+	close(dfd);
+}
+
+static bool mtpd_discover_local_files_root(const char *appgroup_root, char out_path[PATH_MAX])
+{
+	struct stat root_sb;
+	char ag_real[PATH_MAX];
+	DIR *dp;
+	struct dirent *de;
+	bool found = false;
+
+	if (!appgroup_root || !out_path || appgroup_root[0] != '/' || appgroup_root[1] == '\0') {
+		return false;
+	}
+	if (lstat(appgroup_root, &root_sb) != 0 || !S_ISDIR(root_sb.st_mode) || S_ISLNK(root_sb.st_mode)) {
+		return false;
+	}
+	if (!realpath(appgroup_root, ag_real) || ag_real[0] != '/' || ag_real[1] == '\0') {
+		return false;
+	}
+
+	dp = opendir(ag_real);
+	if (!dp) return false;
+
+	while ((de = readdir(dp)) != NULL) {
+		char cont_path[PATH_MAX];
+		char plist_path[PATH_MAX];
+		char fps_path[PATH_MAX];
+		char fps_real[PATH_MAX];
+		struct stat csb, psb, fsb;
+
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+		if (strchr(de->d_name, '/') != NULL) continue;
+		if (!mtpd_join_path_exact(ag_real, de->d_name, cont_path)) continue;
+		if (lstat(cont_path, &csb) != 0 || !S_ISDIR(csb.st_mode) || S_ISLNK(csb.st_mode)) continue;
+		if (!mtpd_join_path_exact(cont_path, MTP_MCM_META_FILENAME, plist_path)) continue;
+
+		int fd = open(plist_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd < 0) continue;
+		if (fstat(fd, &psb) != 0 || !S_ISREG(psb.st_mode) ||
+		    psb.st_size <= 0 || (uint64_t)psb.st_size > MTP_MCM_META_MAX_BYTES) {
+			close(fd);
+			continue;
+		}
+		size_t psz = (size_t)psb.st_size;
+		uint8_t *pbuf = (uint8_t *)malloc(psz);
+		if (!pbuf) {
+			close(fd);
+			continue;
+		}
+		size_t got = 0u;
+		while (got < psz) {
+			ssize_t r = read(fd, pbuf + got, psz - got);
+			if (r < 0) {
+				if (errno == EINTR) continue;
+				break;
+			}
+			if (r == 0) break;
+			got += (size_t)r;
+		}
+		close(fd);
+
+		bool matched = mtpd_plist_matches_local_fp(pbuf, got);
+		free(pbuf);
+		if (!matched) continue;
+
+		if (!mtpd_join_path_exact(cont_path, MTP_LOCAL_FP_SUBDIR, fps_path)) continue;
+		if (lstat(fps_path, &fsb) != 0 && errno == ENOENT) {
+			if (mkdir(fps_path, 0755) == 0 && (csb.st_uid != 0 || csb.st_gid != 0)) {
+				mtpd_fchown_dir_nofollow(fps_path, csb.st_uid, csb.st_gid);
+			}
+		}
+		if (lstat(fps_path, &fsb) != 0 || !S_ISDIR(fsb.st_mode) || S_ISLNK(fsb.st_mode)) continue;
+		if (!realpath(fps_path, fps_real)) continue;
+		if (!mtpd_path_within_root(fps_real, ag_real)) continue;
+
+		size_t rlen = strlen(fps_real);
+		if (rlen > 1u && rlen < PATH_MAX) {
+			memcpy(out_path, fps_real, rlen + 1u);
+			found = true;
+			break;
+		}
+	}
+	closedir(dp);
+	return found;
+}
+
 static void mtpd_refresh_storage_roots(struct mtpd_ctx *ctx)
 {
 	for (uint32_t i = 0u; i < MTP_NUM_STORAGES; ++i) {
@@ -628,14 +791,39 @@ static void mtpd_refresh_storage_roots(struct mtpd_ctx *ctx)
 		struct stat sb;
 		st->root_ready = 0u;
 		st->root_real[0] = '\0';
+		st->has_owner = 0u;
+
+		if (st->id == MTP_STORAGE_FILES && st->auto_create_root == 0u &&
+		    ctx->appgroup_scan_root[0] == '/') {
+			if (st->root_cfg[0] != '\0') {
+				if (lstat(st->root_cfg, &sb) != 0 || !S_ISDIR(sb.st_mode) || S_ISLNK(sb.st_mode)) {
+					st->root_cfg[0] = '\0';
+				}
+			}
+			if (st->root_cfg[0] == '\0') {
+				char discovered[PATH_MAX];
+				if (mtpd_discover_local_files_root(ctx->appgroup_scan_root, discovered)) {
+					size_t dlen = strlen(discovered);
+					if (dlen > 1u && dlen < sizeof(st->root_cfg)) {
+						memcpy(st->root_cfg, discovered, dlen + 1u);
+					}
+				}
+			}
+		}
+
 		if (st->root_cfg[0] != '/' || st->root_cfg[1] == '\0') continue;
-		if (stat(st->root_cfg, &sb) != 0) {
+		if (st->auto_create_root != 0u && stat(st->root_cfg, &sb) != 0) {
 			(void)mkdir(st->root_cfg, 0755);
 		}
 		if (lstat(st->root_cfg, &sb) == 0 && S_ISDIR(sb.st_mode) && !S_ISLNK(sb.st_mode)) {
 			if (realpath(st->root_cfg, st->root_real) != NULL &&
 			    st->root_real[0] == '/' && st->root_real[1] != '\0') {
 				st->root_ready = 1u;
+				if (sb.st_uid != 0 || sb.st_gid != 0) {
+					st->has_owner = 1u;
+					st->owner_uid = sb.st_uid;
+					st->owner_gid = sb.st_gid;
+				}
 			}
 		}
 	}
@@ -1993,12 +2181,16 @@ static int handle_send_object_info(struct mtpd_ctx *ctx, uint32_t txid,
 	}
 
 	if (obj_fmt == MTP_FMT_ASSOCIATION) {
-		if (mkdir(target_path, 0755) != 0 && errno != EEXIST) {
+		int mkrc = mkdir(target_path, 0755);
+		if (mkrc != 0 && errno != EEXIST) {
 			int mkerr = errno;
 			mtpd_unlock(ctx);
 			return mtpd_send_response(ctx,
 			    mkerr == ENOSPC ? MTP_RESP_STORE_FULL : MTP_RESP_ACCESS_DENIED,
 			    txid, 0u, NULL);
+		}
+		if (mkrc == 0 && st->has_owner) {
+			mtpd_fchown_dir_nofollow(target_path, st->owner_uid, st->owner_gid);
 		}
 		struct stat dsb;
 		if (!mtpd_verify_existing_path_safe(st, target_path, &dsb) || !S_ISDIR(dsb.st_mode)) {
@@ -2078,7 +2270,9 @@ static int handle_send_object(struct mtpd_ctx *ctx, uint32_t txid)
 	uint16_t dtype, dcode;
 	uint64_t payload_len;
 	uint32_t pend_handle = 0u, pend_sid = 0u;
-	uint8_t pend_existed = 0u, is_open = 0u, has_pend = 0u;
+	uint8_t pend_existed = 0u, is_open = 0u, has_pend = 0u, has_owner = 0u;
+	uid_t owner_uid = 0;
+	gid_t owner_gid = 0;
 	char pend_path[PATH_MAX];
 	char root_real[PATH_MAX];
 	int rc;
@@ -2120,6 +2314,9 @@ static int handle_send_object(struct mtpd_ctx *ctx, uint32_t txid)
 		struct mtpd_storage *st = mtpd_find_storage(ctx, pend_sid);
 		if (st && st->root_ready) {
 			snprintf(root_real, sizeof(root_real), "%.*s", (int)(sizeof(root_real) - 1u), st->root_real);
+			has_owner = st->has_owner;
+			owner_uid = st->owner_uid;
+			owner_gid = st->owner_gid;
 		}
 	}
 	mtpd_unlock(ctx);
@@ -2209,6 +2406,11 @@ static int handle_send_object(struct mtpd_ctx *ctx, uint32_t txid)
 			}
 		}
 		rem -= chunk;
+	}
+	if (resp_code == MTP_RESP_OK && has_owner) {
+		if (fchown(fd, owner_uid, owner_gid) != 0) {
+			/* Best-effort: succeeds as root on iOS (mobile:mobile); may EPERM in non-root host tests. */
+		}
 	}
 	if (close(fd) != 0 && resp_code == MTP_RESP_OK) {
 		resp_code = (errno == ENOSPC) ? MTP_RESP_STORE_FULL : MTP_RESP_GENERAL_ERROR;
@@ -2815,9 +3017,10 @@ static void mtpd_sync_startup_status(struct mtpd_ctx *ctx)
 	(void)mtpd_current_mps(ctx);
 }
 
-static int mtpd_init_ctx(struct mtpd_ctx *ctx, const struct mtpd_transport *io,
-                         const char *dcim_root, const char *dl_root,
-                         const char *friendly_name)
+static int mtpd_init_ctx_ex(struct mtpd_ctx *ctx, const struct mtpd_transport *io,
+                            const char *dcim_root, const char *dl_root,
+                            const char *files_root, const char *appgroup_scan_root,
+                            const char *friendly_name)
 {
 	if (!ctx || !io || !io->read_fn || !io->write_fn) return -EINVAL;
 	memset(ctx, 0, sizeof(*ctx));
@@ -2832,22 +3035,47 @@ static int mtpd_init_ctx(struct mtpd_ctx *ctx, const struct mtpd_transport *io,
 	         (friendly_name && friendly_name[0]) ? friendly_name : "NX789J (iOS)");
 	snprintf(ctx->serial_str, sizeof(ctx->serial_str), "NX789J000001");
 
+	if (appgroup_scan_root && appgroup_scan_root[0] == '/') {
+		snprintf(ctx->appgroup_scan_root, sizeof(ctx->appgroup_scan_root), "%.*s",
+		         (int)(sizeof(ctx->appgroup_scan_root) - 1u), appgroup_scan_root);
+	}
+
 	ctx->storages[0].id = MTP_STORAGE_DCIM;
+	ctx->storages[0].auto_create_root = 1u;
 	snprintf(ctx->storages[0].root_cfg, sizeof(ctx->storages[0].root_cfg), "%s",
 	         dcim_root ? dcim_root : "/private/var/mobile/Media/DCIM");
 	snprintf(ctx->storages[0].desc, sizeof(ctx->storages[0].desc), "DCIM (Photos)");
 	snprintf(ctx->storages[0].label, sizeof(ctx->storages[0].label), "DCIM");
 
 	ctx->storages[1].id = MTP_STORAGE_DOWNLOADS;
+	ctx->storages[1].auto_create_root = 1u;
 	snprintf(ctx->storages[1].root_cfg, sizeof(ctx->storages[1].root_cfg), "%s",
 	         dl_root ? dl_root : "/private/var/mobile/Media/Downloads");
 	snprintf(ctx->storages[1].desc, sizeof(ctx->storages[1].desc), "Downloads");
 	snprintf(ctx->storages[1].label, sizeof(ctx->storages[1].label), "Downloads");
 
+	ctx->storages[2].id = MTP_STORAGE_FILES;
+	if (files_root && files_root[0] == '/') {
+		ctx->storages[2].auto_create_root = 1u;
+		snprintf(ctx->storages[2].root_cfg, sizeof(ctx->storages[2].root_cfg), "%.*s",
+		         (int)(sizeof(ctx->storages[2].root_cfg) - 1u), files_root);
+	} else {
+		ctx->storages[2].auto_create_root = 0u;
+	}
+	snprintf(ctx->storages[2].desc, sizeof(ctx->storages[2].desc), "Files (On My iPhone)");
+	snprintf(ctx->storages[2].label, sizeof(ctx->storages[2].label), "Files");
+
 	mtpd_refresh_storage_roots(ctx);
 	mtpd_cleanup_stale_temps(ctx);
 	mtpd_sync_startup_status(ctx);
 	return 0;
+}
+
+static int mtpd_init_ctx(struct mtpd_ctx *ctx, const struct mtpd_transport *io,
+                         const char *dcim_root, const char *dl_root,
+                         const char *friendly_name)
+{
+	return mtpd_init_ctx_ex(ctx, io, dcim_root, dl_root, NULL, NULL, friendly_name);
 }
 
 static void mtpd_destroy_ctx(struct mtpd_ctx *ctx)
@@ -3082,6 +3310,7 @@ static int dev_flush(void *vctx)
 static int dev_get_status(void *vctx, struct rwmtp_status *out)
 {
 	struct dev_io_ctx *dc = (struct dev_io_ctx *)vctx;
+	if (!dc || dc->fd < 0) return -ENODEV;
 	if (ioctl(dc->fd, RWMTP_IOC_STATUS, out) < 0) {
 		return -errno;
 	}
@@ -3107,11 +3336,13 @@ int main(int argc, char **argv)
 	const char *dev_path = "/dev/redwood-mtp";
 	const char *dcim_path = "/private/var/mobile/Media/DCIM";
 	const char *dl_path = "/private/var/mobile/Media/Downloads";
+	const char *files_path = NULL;
+	const char *appgroup_dir = MTP_DEFAULT_APPGROUP_ROOT;
 	const char *friendly = "NX789J (iOS)";
 
 	for (int i = 1; i < argc; ++i) {
 		if (strcmp(argv[i], "--version") == 0) {
-			puts("redwood_mtpd 1.0 (NX789J MTP 1.1 zero-power responder)");
+			puts("redwood_mtpd 1.1 (NX789J MTP 1.1 zero-power responder)");
 			return 0;
 		} else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
 			dev_path = argv[++i];
@@ -3119,6 +3350,10 @@ int main(int argc, char **argv)
 			dcim_path = argv[++i];
 		} else if (strcmp(argv[i], "--downloads") == 0 && i + 1 < argc) {
 			dl_path = argv[++i];
+		} else if (strcmp(argv[i], "--files") == 0 && i + 1 < argc) {
+			files_path = argv[++i];
+		} else if (strcmp(argv[i], "--appgroup-dir") == 0 && i + 1 < argc) {
+			appgroup_dir = argv[++i];
 		} else if (strcmp(argv[i], "--friendly-name") == 0 && i + 1 < argc) {
 			friendly = argv[++i];
 		}
@@ -3133,16 +3368,11 @@ int main(int argc, char **argv)
 	(void)sigaction(SIGINT, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
 
-	int fd = open(dev_path, O_RDWR | O_CLOEXEC);
-	if (fd < 0) {
-		fprintf(stderr, "redwood_mtpd: open(%s) failed: %s\n", dev_path, strerror(errno));
-		return 1;
-	}
-
-	struct dev_io_ctx dctx = { .fd = fd };
-	/* Do NOT call dev_flush() on startup: Win11 WpdMtp.dll commonly queues its initial
-	 * 16-byte OpenSession(1) command during early boot before launchd launches redwood_mtpd.
-	 * Stale partial bytes from any SIGKILL'd prior daemon are cleared by kernel rwmtp_close(). */
+	struct dev_io_ctx dctx = { .fd = -1 };
+	/* Prepare all storage roots (AppGroup Files discovery + stale temp sweep) BEFORE
+	 * open("/dev/redwood-mtp") so kernel GET_DEVICE_STATUS stays 0x2019 (Device_Busy)
+	 * under cold-boot I/O load instead of advertising ready too early and timing out
+	 * Win11 WpdMtp.dll's initial OpenSession(1). Do NOT call dev_flush() on startup. */
 	struct mtpd_transport io = {
 		.ctx = &dctx,
 		.read_fn = dev_read,
@@ -3155,20 +3385,29 @@ int main(int argc, char **argv)
 
 	struct mtpd_ctx *ctx = (struct mtpd_ctx *)calloc(1u, sizeof(*ctx));
 	if (!ctx) {
-		close(fd);
 		return 1;
 	}
-	if (mtpd_init_ctx(ctx, &io, dcim_path, dl_path, friendly) != 0) {
+	if (mtpd_init_ctx_ex(ctx, &io, dcim_path, dl_path, files_path, appgroup_dir, friendly) != 0) {
 		free(ctx);
-		close(fd);
 		return 1;
 	}
+
+	int fd = open(dev_path, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		fprintf(stderr, "redwood_mtpd: open(%s) failed: %s\n", dev_path, strerror(errno));
+		mtpd_destroy_ctx(ctx);
+		free(ctx);
+		return 1;
+	}
+	dctx.fd = fd;
+	mtpd_sync_startup_status(ctx);
 #if defined(__APPLE__) && !defined(RWMTPD_HOST_TEST)
 	mtpd_watcher_start(ctx);
 #endif
 
-	fprintf(stderr, "redwood_mtpd: ready on %s (DCIM=%s Downloads=%s, 0 Hz idle + kqueue events)\n",
-	        dev_path, dcim_path, dl_path);
+	fprintf(stderr, "redwood_mtpd: ready on %s (DCIM=%s Downloads=%s Files=%s, 0 Hz idle + kqueue events)\n",
+	        dev_path, dcim_path, dl_path,
+	        ctx->storages[2].root_ready ? ctx->storages[2].root_real : "(pending AppGroup discovery)");
 
 	while (!g_stop_requested) {
 		int rc = mtpd_step(ctx);

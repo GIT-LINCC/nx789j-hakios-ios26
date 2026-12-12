@@ -89,7 +89,8 @@ rw_fp_is_ui_service_prog(const char *progname)
 	return strcmp(progname, "SharingUIService") == 0 ||
 	    strcmp(progname, "SharingViewService") == 0 ||
 	    strcmp(progname, "QuickLookUIExtension") == 0 ||
-	    strcmp(progname, "Preview") == 0;
+	    strcmp(progname, "Preview") == 0 ||
+	    strcmp(progname, "com.apple.DocumentManager.Service") == 0;
 }
 
 static inline bool
